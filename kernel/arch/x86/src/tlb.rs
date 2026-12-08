@@ -92,6 +92,40 @@ static REQ_ROOT: AtomicU64 = AtomicU64::new(0);
 static REQ_VA: AtomicU64 = AtomicU64::new(0);
 static REQ_LEN: AtomicU64 = AtomicU64::new(0);
 
+/// The root each CPU has loaded (2026-12-09, targeted shootdown):
+/// written before every CR3 load ([`note_root`]). Without PCID a CR3
+/// load drops every non-global entry, so a CPU whose root differs from
+/// a request's holds nothing of that address space — it needs neither
+/// the IPI nor a stamp for it.
+static CUR_ROOT: [AtomicU64; MAX_CPUS] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const Z: AtomicU64 = AtomicU64::new(0);
+    [Z; MAX_CPUS]
+};
+
+/// The newest request that named each CPU as a target. A CPU owes a
+/// stamp only while `TARGETED_AT[cpu] > APPLIED[cpu]`, and a missed
+/// slot costs it a full flush only then.
+static TARGETED_AT: [AtomicUsize; MAX_CPUS] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const Z: AtomicUsize = AtomicUsize::new(0);
+    [Z; MAX_CPUS]
+};
+
+/// Records the root this CPU is about to load — called right before the
+/// CR3 write. SeqCst against the publisher's fence: either the
+/// publisher sees this root (and targets us), or our CR3 load comes
+/// after its page-table change and walks the new tables.
+pub fn note_root(root: u64) {
+    if !crate::percpu::ready() {
+        return; // early boot: only the kernel root, no user requests
+    }
+    let cpu = my_cpu();
+    if cpu < MAX_CPUS {
+        CUR_ROOT[cpu].store(root & 0x000F_FFFF_FFFF_F000, Ordering::SeqCst);
+    }
+}
+
 /// Пер-CPU штамп применённого поколения: `APPLIED[cpu] >= epoch` — ядро
 /// гарантированно обработало запрос `epoch` (и все более ранние).
 static APPLIED: [AtomicUsize; MAX_CPUS] = {
@@ -130,22 +164,55 @@ fn my_cpu() -> usize {
 
 /// Физический корень активного CR3 без битов PCID/PCD/PWT.
 fn active_root() -> u64 {
-    (regs::read_cr3() as u64) & 0x000F_FFFF_FFFF_F000
+    #[cfg(not(test))]
+    {
+        (regs::read_cr3() as u64) & 0x000F_FFFF_FFFF_F000
+    }
+    // Host tests: CR3 is privileged; the recorded root stands in.
+    #[cfg(test)]
+    {
+        CUR_ROOT[my_cpu()].load(Ordering::Acquire)
+    }
 }
 
 /// Заполнить слот и опубликовать запрос; вернуть чётный `epoch`.
 /// Издатели сериализованы `REQ_LOCK` (см. структуру): поля пишутся под
 /// нечётным поколением, публикация — чётным.
-fn publish(root: u64, va: usize, len: usize) -> usize {
+fn publish(sender: usize, root: u64, va: usize, len: usize) -> (usize, u64) {
     let _guard = REQ_LOCK.lock();
     let odd = GEN.fetch_add(1, Ordering::AcqRel) + 1; // нечётное: запись
     debug_assert!(odd & 1 == 1, "поколение записи обязано быть нечётным");
+    let targets = targets_for(sender, root);
+    for cpu in 0..MAX_CPUS {
+        if targets & (1 << cpu) != 0 {
+            TARGETED_AT[cpu].fetch_max(odd + 1, Ordering::AcqRel);
+        }
+    }
     REQ_ROOT.store(root, Ordering::Relaxed);
     REQ_VA.store(va as u64, Ordering::Relaxed);
     REQ_LEN.store(len as u64, Ordering::Relaxed);
     // Публикация: чётное — стабильно.
     GEN.fetch_add(1, Ordering::AcqRel);
-    odd + 1
+    (odd + 1, targets)
+}
+
+/// The CPUs a request must reach: every other online CPU for a kernel
+/// range; for a user range only those with that root loaded now. The
+/// caller changed the page tables before this point; the fence orders
+/// that change before reading the roots (see [`note_root`]).
+fn targets_for(sender: usize, root: u64) -> u64 {
+    let others = ONLINE.load(Ordering::Acquire) & !(1u64 << sender.min(63));
+    if root == KERNEL_RANGE {
+        return others;
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let mut mask = 0;
+    for cpu in 0..MAX_CPUS {
+        if others & (1 << cpu) != 0 && CUR_ROOT[cpu].load(Ordering::SeqCst) == root {
+            mask |= 1 << cpu;
+        }
+    }
+    mask
 }
 
 /// Широковещательный shootdown: слот + IPI всем прочим online-ядрам +
@@ -171,13 +238,11 @@ pub fn broadcast_flush_kernel(va: usize, len: usize) {
 }
 
 fn broadcast(root: u64, va: usize, len: usize) {
-    let epoch = publish(root, va, len);
+    let (epoch, targets) = publish(my_cpu(), root, va, len);
     // Локальная инвалидация — ядро-отправитель мог само держать AS.
     invlpg_range(va, len);
-    // IPI всем прочим online-ядрам: маска слов по 64 бита.
-    let online = ONLINE.load(Ordering::Acquire);
-    let self_bit = 1u64 << my_cpu();
-    let targets = online & !self_bit;
+    // IPI only to the CPUs running this address space (2026-12-09; it
+    // went to every online CPU for every unmap).
     if targets != 0 {
         let mask = [targets];
         let _ = crate::apic::lapic().send_ipi(&mask, IrqId::new(TLB_VECTOR as u32));
@@ -187,11 +252,17 @@ fn broadcast(root: u64, va: usize, len: usize) {
     // it, so its range is unknown here — drop everything.
     let me = my_cpu();
     if me < MAX_CPUS {
-        if missed(APPLIED[me].load(Ordering::Acquire), epoch) {
+        let seen = APPLIED[me].load(Ordering::Acquire);
+        if missed(seen, epoch) && owes(me, seen) {
             flush_everything();
         }
         APPLIED[me].fetch_max(epoch, Ordering::AcqRel);
     }
+}
+
+/// Whether a request newer than the stamp `seen` named `cpu`.
+fn owes(cpu: usize, seen: usize) -> bool {
+    TARGETED_AT[cpu].load(Ordering::Acquire) > seen
 }
 
 /// Whether requests between the stamp `seen` and the request `epoch`
@@ -309,12 +380,14 @@ pub fn shootdown_barrier() -> bool {
     done
 }
 
-/// Online-ядра, не подтвердившие `epoch` (маска).
+/// Online-ядра, не подтвердившие `epoch` (маска) — only those a request
+/// since their stamp targeted: the others hold nothing to drop.
 fn lagging(epoch: usize) -> u64 {
     let online = ONLINE.load(Ordering::Acquire);
     let mut mask = 0u64;
     for cpu in 0..MAX_CPUS {
-        if online & (1 << cpu) != 0 && APPLIED[cpu].load(Ordering::Acquire) < epoch {
+        let seen = APPLIED[cpu].load(Ordering::Acquire);
+        if online & (1 << cpu) != 0 && seen < epoch && owes(cpu, seen) {
             mask |= 1 << cpu;
         }
     }
@@ -452,7 +525,10 @@ fn on_shootdown_ipi() {
         return; // already applied (our own request, or a coalesced IPI)
     }
     if missed(seen, epoch) {
-        flush_everything();
+        // A range we never read — it matters only if it was ours.
+        if owes(me, seen) {
+            flush_everything();
+        }
     } else if root == KERNEL_RANGE || active_root() == root {
         invlpg_range(va, len);
     }
@@ -486,15 +562,21 @@ fn stamp_applied(epoch: usize) {
 mod tests {
     use super::*;
 
+    /// A publication by a CPU other than this test's (the sender is
+    /// offline, so CPU 0 is a target as the real receivers would be).
+    fn publish_foreign(root: u64, va: usize, len: usize) -> usize {
+        publish(63, root, va, len).0
+    }
+
     /// Протокол shootdown без железа (глобалы теста — последовательные
     /// проверки в ОДНОЙ функции: параллельные тесты делили бы GEN/APPLIED).
     #[test]
     fn shootdown_protocol_holds_invariants() {
         // 1. Публикация: чётное поколение, монотонность, поля слота.
-        let g0 = publish(0x1000, 0x4000_0000, 0x1000);
+        let g0 = publish_foreign(0x1000, 0x4000_0000, 0x1000);
         assert_eq!(g0 % 2, 0, "публикация — чётное поколение");
         assert!(g0 > 0);
-        let g1 = publish(0x2000, 0x5000_0000, 0x2000);
+        let g1 = publish_foreign(0x2000, 0x5000_0000, 0x2000);
         assert!(g1 > g0, "поколения монотонны");
         assert_eq!(REQ_ROOT.load(Ordering::Acquire), 0x2000);
 
@@ -533,8 +615,8 @@ mod tests {
         // range was overwritten, so it drops everything.
         GEN.store(APPLIED[me].load(Ordering::Acquire), Ordering::Release);
         let full = FULL_FLUSHES.load(Ordering::Acquire);
-        let _first = publish(0x3000, 0x6000_0000, 0x1000);
-        let second = publish(KERNEL_RANGE, 0x7000_0000, 0x1000);
+        let _first = publish_foreign(0x3000, 0x6000_0000, 0x1000);
+        let second = publish_foreign(KERNEL_RANGE, 0x7000_0000, 0x1000);
         on_shootdown_ipi();
         assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 1, "a lost range means a full flush");
         assert_eq!(APPLIED[me].load(Ordering::Acquire), second);
@@ -542,16 +624,21 @@ mod tests {
         // 6. One publication: only its range, whatever this CPU's CR3
         // for a kernel range; a coalesced repeat does nothing.
         let pages = INVLPGS.load(Ordering::Acquire);
-        let third = publish(KERNEL_RANGE, 0x8000_0000, 0x3000);
+        let third = publish_foreign(KERNEL_RANGE, 0x8000_0000, 0x3000);
         on_shootdown_ipi();
         on_shootdown_ipi();
         assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 1);
         assert_eq!(INVLPGS.load(Ordering::Acquire), pages + 3, "three pages, once");
         assert_eq!(APPLIED[me].load(Ordering::Acquire), third);
 
-        // 7. The sender's own stamp: a publication by someone else
-        // since our last stamp is a range we never saw.
-        let _other = publish(0x5000, 0x9000_0000, 0x1000);
+        // 7. The sender's own stamp: a request since our last stamp is a
+        // range we never saw — a full flush only if it named us. Another
+        // address space's request (not loaded here) costs nothing; a
+        // kernel range names every CPU.
+        let _other = publish_foreign(0x5000, 0x9000_0000, 0x1000);
+        broadcast_flush_kernel(0xA000_0000, 0x1000);
+        assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 1, "not our address space");
+        let _kernel = publish_foreign(KERNEL_RANGE, 0x9000_0000, 0x1000);
         broadcast_flush_kernel(0xA000_0000, 0x1000);
         assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 2);
         broadcast_flush_kernel(0xA000_0000, 0x1000);
@@ -561,7 +648,7 @@ mod tests {
         // запрос. Запрос «другого ядра» опубликован, IPI до нас не
         // дошёл (IF=0) — барьер его применяет и проходит.
         let pages = INVLPGS.load(Ordering::Acquire);
-        let foreign = publish(KERNEL_RANGE, 0xB000_0000, 0x2000);
+        let foreign = publish_foreign(KERNEL_RANGE, 0xB000_0000, 0x2000);
         assert!(APPLIED[me].load(Ordering::Acquire) < foreign);
         assert!(shootdown_barrier(), "один online-CPU: барьер проходит");
         assert_eq!(APPLIED[me].load(Ordering::Acquire), foreign, "чужой запрос применён ждущим");
@@ -569,7 +656,7 @@ mod tests {
 
         // 9. Обслуживание из спина на локе: без ждущих барьеров —
         // ничего (быстрый путь), при ждущем — запрос применяется.
-        let pending = publish(KERNEL_RANGE, 0xC000_0000, 0x1000);
+        let pending = publish_foreign(KERNEL_RANGE, 0xC000_0000, 0x1000);
         service_pending();
         assert!(APPLIED[me].load(Ordering::Acquire) < pending, "никто не ждёт — не обслуживаем");
         WAITERS.fetch_add(1, Ordering::AcqRel);
@@ -582,7 +669,7 @@ mod tests {
         let timeouts = barrier_timeouts();
         let resends = RESENDS.load(Ordering::Acquire);
         set_online(1);
-        let _silent = publish(KERNEL_RANGE, 0xD000_0000, 0x1000);
+        let _silent = publish_foreign(KERNEL_RANGE, 0xD000_0000, 0x1000);
         assert!(!shootdown_barrier(), "CPU1 молчит — барьер не завершён");
         ONLINE.fetch_and(!2, Ordering::AcqRel);
         assert_eq!(barrier_timeouts(), timeouts + 1);
@@ -592,15 +679,33 @@ mod tests {
         // 11. Подтверждение поколения для карантина: молчащее ядро —
         // нет; ответило (штамп) — да; своё ядро подтверждает само.
         set_online(1);
-        let later = publish(KERNEL_RANGE, 0xE000_0000, 0x1000);
+        let later = publish_foreign(KERNEL_RANGE, 0xE000_0000, 0x1000);
         assert!(!confirmed(later), "CPU1 не подтвердил");
         assert_eq!(APPLIED[me].load(Ordering::Acquire), later, "своё подтверждение — сразу");
         APPLIED[1].fetch_max(later, Ordering::AcqRel);
         assert!(confirmed(later));
         ONLINE.fetch_and(!2, Ordering::AcqRel);
-        let next = publish(KERNEL_RANGE, 0xF000_0000, 0x1000);
+        let next = publish_foreign(KERNEL_RANGE, 0xF000_0000, 0x1000);
         quiesce();
         assert_eq!(APPLIED[me].load(Ordering::Acquire), next, "точка подтверждения");
+
+        // 12. Targeted shootdown (2026-12-09): a user range reaches only
+        // the CPUs with that root loaded. CPU1 runs another address
+        // space and stays silent — no IPI owed, the barrier and the
+        // quarantine pass; once CPU1 runs the root, it is waited for.
+        set_online(1);
+        CUR_ROOT[1].store(0x7000, Ordering::SeqCst);
+        let (quiet, targets) = publish(0, 0x6000, 0x1234_0000, 0x1000);
+        assert_eq!(targets, 0, "nobody else runs root 0x6000");
+        assert!(shootdown_barrier(), "a silent CPU on another AS is not waited for");
+        assert!(confirmed(quiet));
+        let (_busy, targets) = publish(0, 0x7000, 0x1235_0000, 0x1000);
+        assert_eq!(targets, 0b10, "CPU1 runs root 0x7000");
+        assert!(!shootdown_barrier(), "CPU1 owes this one");
+        APPLIED[1].fetch_max(GEN.load(Ordering::Acquire), Ordering::AcqRel);
+        assert!(shootdown_barrier());
+        ONLINE.fetch_and(!2, Ordering::AcqRel);
+        CUR_ROOT[1].store(0, Ordering::SeqCst);
     }
 
     /// Маска CR3-адресных бит: PCID/PCD/PWT отбрасываются.

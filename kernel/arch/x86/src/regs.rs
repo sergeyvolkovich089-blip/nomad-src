@@ -63,6 +63,8 @@ pub unsafe fn write_cr3(root_phys: usize) {
     // SAFETY: контракт вызывающего (владелец корня и точка свитча).
     let frame = PhysFrame::<Size4KiB>::from_start_address(PhysAddr::new(root_phys as u64))
         .expect("корень не выровнен на 4К");
+    // Targeted shootdowns read which root each CPU runs (2026-12-09).
+    crate::tlb::note_root(root_phys as u64);
     // SAFETY: контракт вызывающего (владелец корня и точка свитча).
     unsafe { Cr3::write(frame, Cr3Flags::empty()) };
 }
