@@ -349,11 +349,11 @@ fn teardown_dead_impl<A>(
                             }
                             let orphaned = spaces.release_owned_by(owner);
                             if !orphaned.is_empty() {
-                                crate::boot::trace(&alloc::format!(
+                                ktrace!(
                                     "kill: процесс {:?} — снято AS-записей по владельцу (AS_CREATE): {}",
                                     owner,
                                     orphaned.len()
-                                ));
+                                );
                             }
                             dead_as.extend(orphaned);
                         }
@@ -384,9 +384,9 @@ fn teardown_dead_impl<A>(
                                 oid,
                             );
                             if revoked != 0 {
-                                crate::boot::trace(&alloc::format!(
+                                ktrace!(
                                     "kill: AS {oid:#x} — погашено чужих REF-капов: {revoked}"
-                                ));
+                                );
                             }
                         }
                         // п.10 (шаг 11): PT-кадры AS — пулу. teardown сам
@@ -398,16 +398,16 @@ fn teardown_dead_impl<A>(
                         // (после него физадресов не прочесть).
                         let anon = release_dead_anon(&mut gone);
                         if anon != 0 {
-                            crate::boot::trace(&alloc::format!(
+                            ktrace!(
                                 "kill: процесс {:?} — анонимных страниц пулу: {}",
                                 owner, anon
-                            ));
+                            );
                         }
                         let freed = gone.teardown_vm();
-                        crate::boot::trace(&alloc::format!(
+                        ktrace!(
                             "kill: процесс {:?} — AS разобран, {} кадров пулу",
                             owner, freed
-                        ));
+                        );
                         drop(gone); // owned-капы дропнуты
                         }
                         Err(e) => crate::boot::trace(&alloc::format!(
@@ -507,9 +507,9 @@ fn retire_owned_objects<A, P>(
         }
     }
     if retired != 0 || queues != 0 {
-        crate::boot::trace(&alloc::format!(
+        ktrace!(
             "kill: процесс {owner:?} — каналов разобрано {retired}, sync-очередей {queues}"
-        ));
+        );
     }
 }
 
@@ -549,9 +549,9 @@ pub fn kstack_free_pending() {
     };
     if let Some(pager) = memory_allocator::page_manager::ALLOCATOR.get() {
         match pager.free_block_at(phys, order) {
-            Ok(()) => crate::boot::trace(&alloc::format!(
+            Ok(()) => ktrace!(
                 "kill: kernel-стек {phys:#x} возвращён пейджеру"
-            )),
+            ),
             Err(e) => crate::boot::trace(&alloc::format!(
                 "kill: возврат стека {phys:#x}: {e:?}"
             )),
@@ -586,9 +586,9 @@ fn free_fpu_frame(area_vma: usize) {
     let area = PhysicalAddress::new(phys);
     uf.scrub(area, order);
     match uf.free_range(area, order) {
-        Ok(()) => crate::boot::trace(&alloc::format!(
+        Ok(()) => ktrace!(
             "kill: XSAVE-кадр {phys:#x} очищен и возвращён пулу"
-        )),
+        ),
         Err(_) => crate::boot::trace(&alloc::format!(
             "kill: возврат XSAVE-кадра {phys:#x} не прошёл"
         )),

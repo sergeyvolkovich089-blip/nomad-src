@@ -6,6 +6,18 @@
 
 extern crate alloc;
 
+/// A diagnostic trace line to serial, compiled only with the
+/// `syscall-trace` feature (2026-12-09): serial is synchronous, and the
+/// per-dispatch/per-preempt lines cost a format and a UART drain on
+/// every context switch. `ktrace!("fmt", args…)`.
+macro_rules! ktrace {
+    ($($arg:tt)*) => {
+        if cfg!(feature = "syscall-trace") {
+            crate::boot::trace(&alloc::format!($($arg)*));
+        }
+    };
+}
+
 pub mod alarm;
 pub mod boot;
 pub mod dispatcher;

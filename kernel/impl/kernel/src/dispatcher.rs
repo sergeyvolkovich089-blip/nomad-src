@@ -352,9 +352,9 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
                 NOTIFICATIONS.get().unwrap(),
                 &mut queue_lock(),
             );
-            crate::boot::trace(&alloc::format!(
+            ktrace!(
                 "core: task exit (status={status}) — kill"
-            ));
+            );
             // Задача мертва: продолжение — idle-континуация (её стек
             // больше не исполняется; возврат kernel-стека и XSAVE-кадра —
             // kill-путь п.10/И11, отложенно-инлайн).
@@ -476,10 +476,10 @@ fn execute_recall(cpu: CpuId, tid: TaskId) -> bool {
     if let Some(procs) = crate::boot::PROCS.get() {
         let _ = procs.with_process(from_proc, |p| p.vm().set_as_current());
     }
-    crate::boot::trace(&alloc::format!(
+    ktrace!(
         "core: recall воркера {:?} — ступень снята, CR3 к {:?}",
         tid, from_proc
-    ));
+    );
     true
 }
 
@@ -641,7 +641,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
         if rec.task.restart_syscall {
             rec.task.ctx.kernel_rip = restart_ipc_entry as *const () as u64;
             rec.task.ctx.kernel_rsp = rec.task.ctx.kstack_top;
-            crate::boot::trace(&alloc::format!(
+            ktrace!(
                 // Полигон 2026-12-06: cpu в трейсе — разводка двойной
                 // диспетчеризации (нулевые кадры: preempt на cpu0 при
                 // dispatch той же задачи на cpu1).
@@ -650,7 +650,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
                 p.id,
                 rec.task.ctx.user_rip,
                 rec.task.ctx.user_rsp,
-            ));
+            );
         } else if rec.task.ctx.frame_tag == 1 {
             // Полигон 2026-12-05: tag=1 — задача вытеснена из userspace:
             // user_rax — ЖИВОЕ состояние вычисления, а не слот результата.
@@ -662,7 +662,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
             // паника → ud2). rax восстановит iretq-эпилог из ctx
             // (maybe_preempt уже сохранил его); бейдж потребляется
             // молча (take_badge swap-нул его).
-            crate::boot::trace(&alloc::format!(
+            ktrace!(
                 // Полигон 2026-12-06: cpu + rdi/rsi — разводка нулевых
                 // кадров (донат-перезапуск против свежего входа).
                 "core: dispatch cpu{} tid={:?} [preempted] rip={:#x} rsp={:#x} rax={:#x} rdi={:#x} rsi={:#x} (badge {:#x} не в кадр)",
@@ -674,12 +674,12 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
                 rec.task.ctx.user_rdi,
                 rec.task.ctx.user_rsi,
                 p.badge,
-            ));
+            );
         } else {
             // tag=0 — syscall-кадр: rax и есть слот результата (И4),
             // бейдж доставки — его значение.
             rec.task.ctx.set_syscall_result(p.badge);
-            crate::boot::trace(&alloc::format!(
+            ktrace!(
                 // Полигон 2026-12-05: rdi/rsi в трейс — разводка
                 // «стартовые аргументы теряются» (srv-net exit(1):
                 // arg0=0 при записанных regs).
@@ -695,7 +695,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
                 rec.task.ctx.user_rdi,
                 rec.task.ctx.user_rsi,
                 rec.task.ctx.kstack_top,
-            ));
+            );
         }
         ptr = &raw mut rec.task.ctx as usize;
         kstack = rec.task.ctx.kstack_top as usize;
@@ -1101,7 +1101,7 @@ pub unsafe fn maybe_preempt(frame: &PreemptFrame) -> bool {
     // теперь едет ТОЛЬКО через ctx.user_rax (сохранён выше) —
     // преамбула tag=1 кадров не трогает, iretq-эпилог восстановит.
 
-    crate::boot::trace(&alloc::format!(
+    ktrace!(
         // Полигон 2026-12-05 (разводка «перезапись кадра»): rip/rdi/rsp
         // СОХРАНЁННОГО кадра — если тут уже мусор (rdi=0 при юзерском
         // cs) — кадр собран в окне загрузки; если честный, а повторный
@@ -1118,7 +1118,7 @@ pub unsafe fn maybe_preempt(frame: &PreemptFrame) -> bool {
         frame.rdx,
         frame.rsp,
         frame.r14
-    ));
+    );
 
     // 4. Преамбула следующей + свитч из IRQ (возврата сюда нет).
     let next = dispatch_preamble(cpu, popped);
