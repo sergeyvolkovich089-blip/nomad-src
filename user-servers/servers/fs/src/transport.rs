@@ -147,6 +147,20 @@ pub trait KernelSeam {
     }
     fn mint_image_page(&mut self, frame: u64, execute: bool) -> Result<u64, KernelError>;
     fn destroy_frame(&mut self, frame: u64);
+    /// The pages this server can still draw from its pool (`POOL_QUERY`,
+    /// 2026-12-09). `None` — the kernel cannot say: the caller keeps the
+    /// fixed window budget.
+    fn pool_left(&mut self) -> Option<u64> {
+        None
+    }
+    /// Whether nobody but this server can touch `frame` any more: no
+    /// other holder of a reference and no live mapping anywhere
+    /// (`CAP_INFO`'s owner words). Only then may a cache release it — a
+    /// release sweeps every mapping, text of running processes included.
+    /// `false` when unknown (never evict blind).
+    fn frame_idle(&mut self, _frame: u64) -> bool {
+        false
+    }
     /// Mints a read-only **sub-window** over `[byte_off, byte_off+len)`
     /// of `frame`'s coverage into the server's own space — the
     /// zero-copy READ/READ_WINDOW shape (the module backing's own
@@ -467,6 +481,30 @@ impl KernelSeam for RealKernel {
         }
     }
 
+    fn pool_left(&mut self) -> Option<u64> {
+        let pool = self.pool as u64;
+        match nomad::mem::pool_query(nomad::caps::handle_of(pool), nomad::caps::kind_of(pool)) {
+            SysResult::Ok(n) => Some(n as u64),
+            SysResult::Err(_) => None,
+        }
+    }
+
+    fn frame_idle(&mut self, frame: u64) -> bool {
+        let mut buf = [0u8; 32];
+        let SysResult::Ok(_) = nomad::cap::cap_info(
+            nomad::caps::handle_of(frame),
+            self.kind_of(frame),
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+        ) else {
+            return false;
+        };
+        let word = |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        // Word 3 low: holders (the owner counts itself); word 2: live
+        // mappings anywhere (the owner's view, 2026-12-09).
+        word(3) & 0xFFFF_FFFF == 1 && word(2) == 0
+    }
+
     fn destroy_frame(&mut self, frame: u64) {
         self.spans.remove(&frame);
         let _ = nomad::cap::cap_destroy_owned(nomad::caps::handle_of(frame));
@@ -637,6 +675,11 @@ pub(crate) mod fake {
         pub mints: BTreeMap<u64, (u64, u64, u64)>,
         /// Every kernel effect after this many fails.
         pub fail_after: usize,
+        /// The pool's remainder (`None` — the kernel has no POOL_QUERY);
+        /// frames draw from it and refund on destroy.
+        pub pool_left: Option<u64>,
+        /// Frames someone still holds or maps (never idle).
+        pub busy: alloc::collections::BTreeSet<u64>,
         next_id: u64,
         next_phys: u64,
     }
@@ -650,6 +693,8 @@ pub(crate) mod fake {
                 frames: BTreeMap::new(),
                 mints: BTreeMap::new(),
                 fail_after: usize::MAX,
+                pool_left: None,
+                busy: alloc::collections::BTreeSet::new(),
                 next_id: 0x7000,
                 next_phys: 0x10_0000,
             }
@@ -727,6 +772,9 @@ pub(crate) mod fake {
 
         fn frame_alloc(&mut self, pages_pow2: u64) -> Result<(u64, u64), KernelError> {
             self.ok()?;
+            if let Some(left) = self.pool_left.as_mut() {
+                *left = left.checked_sub(pages_pow2).ok_or(KernelError(FAKE_ERR))?;
+            }
             self.next_id += 1;
             let cap = self.next_id;
             self.next_phys += pages_pow2 * 4096;
@@ -758,7 +806,19 @@ pub(crate) mod fake {
         }
 
         fn destroy_frame(&mut self, frame: u64) {
-            self.frames.remove(&frame);
+            if let Some(bytes) = self.frames.remove(&frame)
+                && let Some(left) = self.pool_left.as_mut()
+            {
+                *left += bytes.len() as u64 / 4096;
+            }
+        }
+
+        fn pool_left(&mut self) -> Option<u64> {
+            self.pool_left
+        }
+
+        fn frame_idle(&mut self, frame: u64) -> bool {
+            self.frames.contains_key(&frame) && !self.busy.contains(&frame)
         }
 
         fn mint_ro_subwindow(&mut self, src: u64, off: u64, len: u64) -> Result<u64, KernelError> {

@@ -150,12 +150,16 @@ impl Policy {
 // The server
 // ---------------------------------------------------------------------------
 
-/// The default budget on outstanding materialized READ_WINDOW pages
-/// (plan #15, 2026-11-15): one MiB. `MEM_ALLOC` has no free, so
-/// every materialized page is spent for the server's life — the
-/// named budget turns "the pool runs dry and uninvolved clients see
+/// The fallback budget on outstanding materialized window pages (plan
+/// #15, 2026-11-15): one MiB — used only when the kernel cannot answer
+/// `POOL_QUERY`. It turns "the pool runs dry and uninvolved clients see
 /// `FS_E_IO`" into "the caller hears `FS_E_BUSY` at the limit".
 pub const DEFAULT_WINDOW_BUDGET_PAGES: u64 = 256;
+
+/// What the windows always leave in the pool (2026-12-09): the heap,
+/// session rings and media rings draw from the same pool, and they must
+/// not fail because cached file snapshots took everything. One MiB.
+pub const WINDOW_POOL_RESERVE_PAGES: u64 = 256;
 
 /// The FS server: the VFS core, the kernel seam, and the brand policy
 /// — everything the loop needs, nothing the wire says.
@@ -173,11 +177,18 @@ pub struct FsServer<K: KernelSeam> {
     /// The named budget on outstanding materialized READ_WINDOW pages
     /// (plan #15) and its running spend. Minted (module) windows cost
     /// nothing — the module's pages were already the file.
-    window_budget_pages: u64,
+    /// Init's explicit cap on window pages (`set_window_budget`); `None`
+    /// — the pool decides (`POOL_QUERY` minus the reserve), or the
+    /// fallback budget when the kernel cannot answer.
+    window_budget_pages: Option<u64>,
     window_outstanding_pages: u64,
     next_link_brand: u64,
     link_sessions: alloc::collections::BTreeSet<u64>,
-    file_windows: alloc::collections::BTreeMap<(crate::server::FileCacheKey, u64), (u64, u64)>,
+    /// Cached snapshots: key → (frame, valid bytes, frame pages).
+    file_windows: alloc::collections::BTreeMap<(crate::server::FileCacheKey, u64), (u64, u64, u64)>,
+    /// Uncached windows handed out (READ_WINDOW): (frame, pages) — kept
+    /// only to be released once their clients are done with them.
+    loose_windows: Vec<(u64, u64)>,
     image_pages: alloc::collections::BTreeMap<(crate::server::FileCacheKey, u64, u64, u64), u64>,
     /// The timer connect's endpoint cap (план #6): `None` — the
     /// synthetic tick (no connect on this machine, or the loader
@@ -197,11 +208,12 @@ impl<K: KernelSeam> FsServer<K> {
             media_connect: None,
             policy,
             tick: 0,
-            window_budget_pages: DEFAULT_WINDOW_BUDGET_PAGES,
+            window_budget_pages: None,
             window_outstanding_pages: 0,
             next_link_brand: 1 << 40,
             link_sessions: alloc::collections::BTreeSet::new(),
             file_windows: alloc::collections::BTreeMap::new(),
+            loose_windows: Vec::new(),
             image_pages: alloc::collections::BTreeMap::new(),
             timer_ep: None,
             timer_tag: 0,
@@ -255,7 +267,61 @@ impl<K: KernelSeam> FsServer<K> {
     /// The window page budget (plan #15): Init's wiring word, not a
     /// wire op — a small machine may want it small, a big one large.
     pub fn set_window_budget(&mut self, pages: u64) {
-        self.window_budget_pages = pages;
+        self.window_budget_pages = Some(pages);
+    }
+
+    /// Whether `pages` more window pages may be drawn, releasing idle
+    /// cached or handed-out windows until they may (2026-12-09). The
+    /// bound: Init's explicit budget if set; then the pool itself less
+    /// [`WINDOW_POOL_RESERVE_PAGES`]; without `POOL_QUERY`, the fixed
+    /// fallback budget. Only an idle frame is released (no other
+    /// holder, no mapping — `KernelSeam::frame_idle`): eviction never
+    /// tears pages out of a running process.
+    fn window_room(&mut self, pages: u64) -> bool {
+        loop {
+            let pool = self.kernel.pool_left();
+            let cap = self
+                .window_budget_pages
+                .or(if pool.is_none() { Some(DEFAULT_WINDOW_BUDGET_PAGES) } else { None });
+            let under_cap = cap.is_none_or(|cap| self.window_outstanding_pages + pages <= cap);
+            let pool_ok = pool.is_none_or(|left| left >= pages + WINDOW_POOL_RESERVE_PAGES);
+            if under_cap && pool_ok {
+                return true;
+            }
+            if !self.evict_idle_window() {
+                return false;
+            }
+        }
+    }
+
+    /// Releases one idle window: handed-out uncached ones first, then
+    /// single image pages, then cached snapshots. `false` — none idle.
+    fn evict_idle_window(&mut self) -> bool {
+        if let Some(i) = (0..self.loose_windows.len()).find(|&i| self.kernel.frame_idle(self.loose_windows[i].0)) {
+            let (frame, pages) = self.loose_windows.swap_remove(i);
+            return self.release_window(frame, pages);
+        }
+        let idle_page = self.image_pages.iter().map(|(k, &f)| (*k, f)).find(|&(_, f)| self.kernel.frame_idle(f));
+        if let Some((key, frame)) = idle_page {
+            self.image_pages.remove(&key);
+            return self.release_window(frame, 1);
+        }
+        let idle = self
+            .file_windows
+            .iter()
+            .map(|(k, &(f, _, p))| (*k, f, p))
+            .find(|&(_, f, _)| self.kernel.frame_idle(f));
+        if let Some((key, frame, pages)) = idle {
+            self.file_windows.remove(&key);
+            return self.release_window(frame, pages);
+        }
+        false
+    }
+
+    fn release_window(&mut self, frame: u64, pages: u64) -> bool {
+        self.kernel.destroy_frame(frame);
+        self.window_outstanding_pages = self.window_outstanding_pages.saturating_sub(pages);
+        true
     }
 
     /// The synthetic clock's next word.
@@ -1112,13 +1178,13 @@ impl<K: KernelSeam> FsServer<K> {
         } else {
             None
         };
-        if let Some(&(frame, n)) = key.as_ref().and_then(|key| self.file_windows.get(key)) {
+        if let Some(&(frame, n, _)) = key.as_ref().and_then(|key| self.file_windows.get(key)) {
             return self.window_reply(tag, frame, n, pages, exec);
         }
-        // The named budget (plan #15): a pool has no free — the honest
-        // word at the limit is the server's own BUSY, not a later IO
-        // for uninvolved clients when the pool runs dry.
-        if self.window_outstanding_pages + pages as u64 > self.window_budget_pages {
+        // The budget (plan #15, pool-derived since 2026-12-09): the
+        // honest word at the limit is the server's own BUSY, not a later
+        // IO for uninvolved clients when the pool runs dry.
+        if !self.window_room(pages) {
             return Reply::err(tag, FS_E_BUSY);
         }
         let (frame, _phys) = match self.kernel.frame_alloc(pages) {
@@ -1146,8 +1212,11 @@ impl<K: KernelSeam> FsServer<K> {
                 let reply = self.window_reply(tag, frame, u64::from(n), pages, exec);
                 if reply.status == fs::FS_OK {
                     self.window_outstanding_pages += pages;
-                    if let Some(key) = key {
-                        self.file_windows.insert(key, (frame, u64::from(n)));
+                    match key {
+                        Some(key) => {
+                            self.file_windows.insert(key, (frame, u64::from(n), pages));
+                        }
+                        None => self.loose_windows.push((frame, pages)),
                     }
                 } else {
                     self.kernel.destroy_frame(frame);
@@ -1229,7 +1298,7 @@ impl<K: KernelSeam> FsServer<K> {
         let frame = if let Some(&frame) = self.image_pages.get(&key) {
             frame
         } else {
-            if self.window_outstanding_pages >= self.window_budget_pages {
+            if !self.window_room(1) {
                 return Reply::err(tag, FS_E_BUSY);
             }
             let Ok((frame, _)) = self.kernel.frame_alloc(1) else {
@@ -2746,10 +2815,15 @@ mod tests {
         srv.set_window_budget(4);
         let file = open_inline(&mut srv, 7, "/big").result0;
 
+        // The clients keep their windows (held or mapped): not idle.
         let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 3, file, 0], [VOID_CAP; 4]);
         assert_eq!(r.status, fs::FS_OK);
+        let held = srv.kernel.mints[&r.window_cap].0;
+        srv.kernel.busy.insert(held);
         let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 4, file, 0], [VOID_CAP; 4]);
         assert_eq!(r.status, fs::FS_OK, "a 4-page budget fits two 2-page windows");
+        let held = srv.kernel.mints[&r.window_cap].0;
+        srv.kernel.busy.insert(held);
         let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 5, file, 0], [VOID_CAP; 4]);
         assert_eq!(r.status, fs::FS_E_BUSY, "the third hears the server's own word");
 
@@ -2773,6 +2847,66 @@ mod tests {
         );
         assert_eq!(r.status, fs::FS_OK);
         assert_eq!(r.result0, 904, "the tail page — the file's last valid bytes");
+    }
+
+
+    /// The pool decides the window budget (2026-12-09): far past the
+    /// old fixed 256 pages while the pool has room, BUSY only where the
+    /// pool would fall under the reserve — after idle windows were
+    /// released, never a held one.
+    #[test]
+    fn the_pool_sets_the_window_budget_and_idle_windows_make_room() {
+        let mut srv = world();
+        srv.vfs.seed("/a", &[1u8; 8192], 1).unwrap();
+        let file = open_inline(&mut srv, 7, "/a").result0;
+        // Room for 300 two-page windows above the reserve.
+        srv.kernel.pool_left = Some(WINDOW_POOL_RESERVE_PAGES + 600);
+        let mut held = Vec::new();
+        for tag in 0..300u64 {
+            let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 10 + tag, file, 0], [VOID_CAP; 4]);
+            assert_eq!(r.status, fs::FS_OK, "window {tag}: the pool has room");
+            let frame = srv.kernel.mints[&r.window_cap].0;
+            srv.kernel.busy.insert(frame);
+            held.push(frame);
+        }
+        assert_eq!(srv.kernel.pool_left, Some(WINDOW_POOL_RESERVE_PAGES));
+        // At the reserve, every window held: BUSY, nothing released.
+        let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 999, file, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_E_BUSY);
+        assert!(held.iter().all(|f| srv.kernel.frame_bytes(*f).is_some()), "no held window released");
+        // One client lets go: its window is released and the next fits.
+        srv.kernel.busy.remove(&held[7]);
+        let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 1000, file, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK);
+        assert!(srv.kernel.frame_bytes(held[7]).is_none(), "the idle window went");
+        assert!(held.iter().enumerate().all(|(i, f)| i == 7 || srv.kernel.frame_bytes(*f).is_some()));
+    }
+
+    /// A cached image snapshot nobody holds any more is released when
+    /// the pool needs the room, and the next IMAGE_WINDOW re-reads it.
+    #[test]
+    fn an_idle_cached_snapshot_is_released_and_rebuilt_on_demand() {
+        let mut srv = world();
+        srv.vfs.seed("/lib.so", &[3u8; 4096], 1).unwrap();
+        srv.vfs.seed("/other.so", &[4u8; 4096], 1).unwrap();
+        let lib = open_inline(&mut srv, 7, "/lib.so").result0;
+        let other = open_inline(&mut srv, 7, "/other.so").result0;
+        srv.kernel.pool_left = Some(WINDOW_POOL_RESERVE_PAGES + 1);
+        let r = call(&mut srv, 7, [fs::FS_OP_IMAGE_WINDOW, 1, lib, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK);
+        let first = srv.kernel.mints[&r.window_cap].0;
+        // The cache hit while held: the same frame.
+        srv.kernel.busy.insert(first);
+        let r = call(&mut srv, 7, [fs::FS_OP_IMAGE_WINDOW, 2, lib, 0], [VOID_CAP; 4]);
+        assert_eq!(srv.kernel.mints[&r.window_cap].0, first);
+        // Another file at the reserve: BUSY while the snapshot is held…
+        let r = call(&mut srv, 7, [fs::FS_OP_IMAGE_WINDOW, 3, other, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_E_BUSY);
+        // …served once every process let the snapshot go.
+        srv.kernel.busy.remove(&first);
+        let r = call(&mut srv, 7, [fs::FS_OP_IMAGE_WINDOW, 4, other, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK);
+        assert!(srv.kernel.frame_bytes(first).is_none());
     }
 
     /// The timer connect clocks the mutations (план #6): a WRITE/CREATE
