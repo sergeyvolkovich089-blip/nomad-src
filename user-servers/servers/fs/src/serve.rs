@@ -505,54 +505,14 @@ impl<K: KernelSeam> FsServer<K> {
     // -- READ / WRITE: the frame is the quantum --------------------------
 
     fn op_read(&mut self, tag: u64, brand: u64, handle: u64, offset: u64, frame: u64) -> Reply {
-        // The zero-copy plane first: a backing that serves this file's
-        // bytes out of a frame it holds (the module backing) answers a
-        // READ at a page-aligned offset with a sub-window over the
-        // file's own pages — the mode-1 shape (`Reply::window_cap`,
-        // this read's `n` bytes at the window's head) the clients
-        // already consume (dev's fsread, the link server's L3). The
-        // caller's frame is never mapped; the ride it offered is the
-        // protocol's documented waste. Any other shape — a copy
-        // backing, an unaligned offset, at/after EOF — falls to the
-        // frame-fill below, byte-exact as ever.
-        match self.vfs.window(brand, handle) {
-            Err(e) => return Reply::err(tag, e),
-            Ok(Some(facts)) => {
-                if offset < facts.len {
-                    let start = facts.off + offset;
-                    if start % fs::FS_PAGE_SIZE == 0 {
-                        let remaining = facts.len - offset;
-                        let n = remaining.min(fs::FS_PAGE_SIZE);
-                        // The mint's geometry — exactly this read's
-                        // page: the interior full page, or the file's
-                        // last partial one (the tail beyond `n` is the
-                        // module's verified zero padding).
-                        let end = if remaining > fs::FS_PAGE_SIZE {
-                            start + fs::FS_PAGE_SIZE
-                        } else {
-                            (facts.off + facts.len).div_ceil(fs::FS_PAGE_SIZE)
-                                * fs::FS_PAGE_SIZE
-                        };
-                        // A seam that cannot mint this window (no MINT
-                        // right on the module, a narrowing the kernel
-                        // cannot express) is no failure of the read:
-                        // the frame-fill below serves the same bytes.
-                        if let Ok(cap) =
-                            self.kernel.mint_ro_subwindow(facts.frame, start, end - start)
-                        {
-                            return Reply {
-                                tag,
-                                status: fs::FS_OK,
-                                result0: n,
-                                result1: 0,
-                                window_cap: cap,
-                            };
-                        }
-                    }
-                }
-            }
-            Ok(None) => {}
-        }
+        // Always the frame-fill (2026-12-09). A module-backed file once
+        // answered a one-page sub-window here, but every READ client
+        // copies the bytes out (READ is a copy verb): the window cost
+        // the server a slice + mint + close and the client a map +
+        // unmap (a TLB shootdown) + close per 4 KiB, against one map
+        // + unmap here. Zero-copy belongs to READ_WINDOW/IMAGE_WINDOW,
+        // whose clients keep the mapping. The module backing's read is
+        // a copy out of its permanent mapping.
         let mut view = match self.kernel.map_frame(frame, true) {
             Ok(view) => view,
             Err(_) => return Reply::err(tag, FS_E_IO),
@@ -2606,70 +2566,33 @@ mod tests {
     // The zero-copy planes (the module backing)
     // -------------------------------------------------------------------
 
-    /// READ at a page-aligned offset of a module-backed file answers
-    /// the mode-1 sub-window: `n = min(PAGE, remaining)` bytes at the
-    /// minted window's head, the geometry exactly this read's page
-    /// (the interior full page, or the file's last partial one), the
-    /// caller's ride frame never mapped.
+    /// READ of a module-backed file is a frame-fill like any other
+    /// (2026-12-09): the bytes land in the caller's ride frame, no
+    /// sub-window is minted (READ clients copy anyway — see `op_read`).
     #[test]
-    fn read_answers_the_mode1_subwindow_at_aligned_offsets() {
+    fn read_of_a_module_file_fills_the_ride_and_mints_nothing() {
         let (mut srv, frame) = module_world();
         let r = open_inline(&mut srv, 7, "/boot/image.bin");
         assert_eq!(r.status, fs::FS_OK);
         assert_eq!(r.result1, 0x2800, "the open reports the module file's size");
         let file = r.result0;
+        let module = srv.kernel.frame_bytes(frame).unwrap().to_vec();
 
-        // The ride the caller offers: its bytes must stay untouched
-        // (the window branch never maps it — the documented waste is
-        // the draw, not a fill).
-        let ride = srv.kernel.frame(b"");
-        let untouched = srv.kernel.frame_bytes(ride).unwrap().to_vec();
-
-        // offset 0: the file's first page, n = PAGE.
-        let r = call(
-            &mut srv,
-            7,
-            [FS_OP_READ, 2, file, 0],
-            [ride, VOID_CAP, VOID_CAP, VOID_CAP],
-        );
-        assert_eq!(r.status, fs::FS_OK);
-        assert_eq!(r.result0, 4096, "n = min(PAGE, remaining)");
-        assert_ne!(r.window_cap, VOID_CAP, "the mode-1 shape rides the reply");
-        assert_eq!(*srv.kernel.mints.get(&r.window_cap).unwrap(), (frame, 0, 4096));
-        assert_eq!(
-            srv.kernel.frame_bytes(ride).unwrap(),
-            &untouched[..],
-            "the ride was never touched"
-        );
-
-        // An interior page: [4096, 8192).
-        let r = call(
-            &mut srv,
-            7,
-            [FS_OP_READ, 3, file, 4096],
-            [ride, VOID_CAP, VOID_CAP, VOID_CAP],
-        );
-        assert_eq!(r.result0, 4096);
-        assert_eq!(*srv.kernel.mints.get(&r.window_cap).unwrap(), (frame, 4096, 4096));
-
-        // The last partial page: n = 0x800, the window runs to
-        // page_round(EOF) = 0x3000 — the tail beyond n is the module's
-        // verified zero padding.
-        let r = call(
-            &mut srv,
-            7,
-            [FS_OP_READ, 4, file, 0x2000],
-            [ride, VOID_CAP, VOID_CAP, VOID_CAP],
-        );
-        assert_eq!(r.result0, 0x800);
-        assert_eq!(*srv.kernel.mints.get(&r.window_cap).unwrap(), (frame, 0x2000, 0x1000));
-
-        // No mapping ever happened for a minted read: the dialogue
-        // holds mints only.
-        assert!(
-            !srv.kernel.calls.iter().any(|c| matches!(c, crate::transport::fake::Call::MapFrame { .. })),
-            "the caller's frame was never mapped"
-        );
+        for (tag, offset, n) in [(2u64, 0u64, 4096u64), (3, 4096, 4096), (4, 0x2000, 0x800)] {
+            let ride = srv.kernel.frame(b"");
+            let r = call(
+                &mut srv,
+                7,
+                [FS_OP_READ, tag, file, offset],
+                [ride, VOID_CAP, VOID_CAP, VOID_CAP],
+            );
+            assert_eq!(r.status, fs::FS_OK);
+            assert_eq!(r.result0, n, "n = min(PAGE, remaining)");
+            assert_eq!(r.window_cap, VOID_CAP, "no window on READ");
+            let (o, n) = (offset as usize, n as usize);
+            assert_eq!(&srv.kernel.frame_bytes(ride).unwrap()[..n], &module[o..o + n]);
+        }
+        assert!(srv.kernel.mints.is_empty(), "nothing minted for a READ");
     }
 
     /// READ at an unaligned offset (and at/after EOF) takes the copy
