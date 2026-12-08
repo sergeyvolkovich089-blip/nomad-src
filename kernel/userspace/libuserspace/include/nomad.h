@@ -154,6 +154,8 @@ typedef struct nomad_resdesc {
 #define NOMAD_MEM_MOVE_MAX_PAGES    2048
 #define NOMAD_SYS_IPC_CHANNEL_NOTIFY 76 /* ch, ch_kind, sync, sync_kind, badge */
 #define NOMAD_IPC_NOTIFY_NONE       UINT64_MAX
+#define NOMAD_SYS_MEM_MAP_RANGE     77 /* frame, kinds, as, va, word, first|pages<<32 */
+#define NOMAD_SYS_MEM_SLICE_AT      78 /* frame, kind, byte_off, len */
 #define NOMAD_SYS_TIME_REALTIME     66
 #define NOMAD_SYS_TIME_SET_REALTIME 67
 #define NOMAD_SYS_BOOT_CAP_LOOKUP    63
@@ -1440,6 +1442,27 @@ static inline int64_t nomad_ioport_slice(uint64_t range, enum nomad_cap_kind kin
                                         uint64_t offset, uint64_t ports)
 {
     return nomad_syscall4(NOMAD_SYS_IOPORT_SLICE, range, (uint64_t)kind, offset, ports);
+}
+
+/* Pages [first, first+pages) of the cap's own window at va. */
+static inline int64_t nomad_mem_map_range(nomad_cap_t frame,
+                                          enum nomad_cap_kind frame_kind,
+                                          nomad_cap_t aspace,
+                                          enum nomad_cap_kind aspace_kind,
+                                          uint64_t va, nomad_rights_t rights,
+                                          uint64_t first, uint64_t pages)
+{
+    return nomad_syscall6(NOMAD_SYS_MEM_MAP_RANGE, frame,
+                          (uint64_t)frame_kind | ((uint64_t)aspace_kind << 8),
+                          aspace, va, (uint64_t)rights,
+                          (first & 0xFFFFFFFFull) | (pages << 32));
+}
+
+/* A REF over [byte_off, byte_off+len) of the cap's own window. */
+static inline int64_t nomad_mem_slice_at(uint64_t range, enum nomad_cap_kind kind,
+                                         uint64_t byte_off, uint64_t bytes)
+{
+    return nomad_syscall4(NOMAD_SYS_MEM_SLICE_AT, range, (uint64_t)kind, byte_off, bytes);
 }
 
 static inline int64_t nomad_mem_slice(uint64_t range, enum nomad_cap_kind kind,

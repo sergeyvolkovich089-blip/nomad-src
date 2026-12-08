@@ -252,6 +252,35 @@ fn syscall2(nr: usize, a0: usize, a1: usize) -> SysResult {
     crate::syscall::syscall2(nr, a0, a1)
 }
 
+/// `MEM_MAP_RANGE` (2026-12-08): maps `pages` pages of the cap's own
+/// window from page `first` at `va` (no physical address needed).
+pub fn mem_map_range(
+    frame: CapHandle,
+    frame_kind: CapKind,
+    aspace: CapHandle,
+    as_kind: CapKind,
+    va: usize,
+    rights: Rights,
+    first: usize,
+    pages: usize,
+) -> SysResult {
+    syscall6(
+        abi::SYS_MEM_MAP_RANGE,
+        frame.0,
+        frame_kind.to_arg() | as_kind.to_arg() << 8,
+        aspace.0,
+        va,
+        rights.bits(),
+        (first & 0xFFFF_FFFF) | pages << 32,
+    )
+}
+
+/// `MEM_SLICE_AT` (2026-12-08): a REF confined to `[byte_off, byte_off +
+/// len)` of the cap's own window (page-aligned).
+pub fn mem_slice_at(frame: CapHandle, kind: CapKind, byte_off: usize, len: usize) -> SysResult {
+    crate::syscall::syscall4(abi::SYS_MEM_SLICE_AT, frame.0, kind.to_arg(), byte_off, len)
+}
+
 /// Derive a REF confined to a page-aligned physical subrange of the source.
 pub fn mem_slice(
     frame: crate::cap::CapHandle,

@@ -437,18 +437,33 @@ impl KernelSeam for RealKernel {
         let _ = nomad::cap::cap_destroy_owned(nomad::caps::handle_of(frame));
     }
 
-    fn mint_ro_subwindow(&mut self, _frame: u64, _byte_off: u64, _len: u64) -> Result<u64, KernelError> {
-        // KERNEL GAP (PORT.md — window narrowing): this seam could mint
-        // only the WHOLE frame (`MEM_SLICE` wants the frame's physical
-        // base, which no syscall answers for a module frame). A
-        // whole-frame window is untruthful twice over: its head is not
-        // the read's first byte past page 0, and its span is not the
-        // one page the client unmaps — the client's next map at that VA
-        // collides. Until the kernel narrows, READ refuses the window
-        // here and serves the bytes by copy (op_read's fallback);
-        // READ_WINDOW still mints whole frames through
-        // `mint_ro_window`, whose geometry is the frame's own.
-        Err(KernelError(0x101))
+    fn mint_ro_subwindow(&mut self, frame: u64, byte_off: u64, len: u64) -> Result<u64, KernelError> {
+        // MEM_SLICE_AT (2026-12-08) narrows by the offset inside the
+        // frame's own window — no physical base needed (the old gap).
+        // The slice keeps the frame's rights; the client's cap is a
+        // read-only mint of it, and the intermediate slice is closed
+        // (the mint keeps the slice's bounds).
+        let kind = self.kind_of(frame);
+        let slice = match nomad::mem::mem_slice_at(
+            nomad::caps::handle_of(frame),
+            kind,
+            byte_off as usize,
+            len as usize,
+        ) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(c) => return Err(err(c)),
+        };
+        let minted = nomad::cap::cap_mint(
+            slice,
+            CapKind::Ref,
+            Rights::READ.union(Rights::MAP).union(Rights::TRANSFER),
+            0,
+        );
+        let _ = nomad::cap::cap_destroy(slice);
+        match minted {
+            SysResult::Ok(h) => Ok(h as u64),
+            SysResult::Err(c) => Err(err(c)),
+        }
     }
 
     fn send(&mut self, ep: u64, data: &[u64; 4], caps: &[u64; 4]) -> Result<(), KernelError> {

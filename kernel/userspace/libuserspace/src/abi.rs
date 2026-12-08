@@ -168,6 +168,13 @@ pub const MEM_MOVE_MAX_PAGES: usize = 2048;
 pub const SYS_IPC_CHANNEL_NOTIFY: usize = 76;
 /// `sync` для снятия нотификации канала.
 pub const IPC_NOTIFY_NONE: usize = usize::MAX;
+/// `MEM_MAP_RANGE(frame, kinds, as, va, word, range) -> 0` — часть окна
+/// капа: `kinds = frame_kind | as_kind << 8`, `range = first_page |
+/// pages << 32` (страницы от начала окна капа).
+pub const SYS_MEM_MAP_RANGE: usize = 77;
+/// `MEM_SLICE_AT(frame, kind, byte_off, len) -> handle` — срез по
+/// смещению от начала окна капа (не по физадресу).
+pub const SYS_MEM_SLICE_AT: usize = 78;
 /// Read UTC nanoseconds, or Unavailable before RTC synchronization.
 pub const SYS_TIME_REALTIME: usize = 66;
 /// Publish the RTC anchor using the HPET frame capability.
@@ -465,6 +472,8 @@ mod tests {
             SYS_IPC_TRY_RECV,
             SYS_IPC_CHANNEL_CLOSE,
             SYS_IPC_CHANNEL_NOTIFY,
+            SYS_MEM_MAP_RANGE,
+            SYS_MEM_SLICE_AT,
             SYS_DEVICE_REGISTER,
             SYS_DMA_ATTACH,
             SYS_DMA_MAP,

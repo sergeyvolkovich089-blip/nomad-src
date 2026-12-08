@@ -593,6 +593,17 @@ pub const SYS_MEM_MOVE: usize = 75;
 pub const SYS_IPC_CHANNEL_NOTIFY: usize = 76;
 /// Аргумент `sync` для снятия нотификации канала.
 pub const IPC_NOTIFY_NONE: usize = usize::MAX;
+/// Отображение части диапазона (правка 2026-12-08):
+/// `MEM_MAP_RANGE(frame, kinds, as, va, word, range) -> 0`,
+/// `kinds = frame_kind | as_kind << 8`, `word` — как у `MEM_MAP`,
+/// `range = first_page | pages << 32` — страницы ОТ НАЧАЛА окна капа
+/// (физадрес не нужен). Права и учёт — как у `MEM_MAP`.
+pub const SYS_MEM_MAP_RANGE: usize = 77;
+/// Срез по смещению (правка 2026-12-08):
+/// `MEM_SLICE_AT(frame, kind, byte_off, len) -> handle` — как
+/// `MEM_SLICE`, но смещение от начала окна капа, не физадрес (держатель
+/// фрейма модуля физадреса не знает).
+pub const SYS_MEM_SLICE_AT: usize = 78;
 /// Потолок `MEM_MOVE` за один вызов (страниц 4К; 8 МиБ).
 pub const MEM_MOVE_MAX_PAGES: usize = 2048;
 /// Read UTC nanoseconds, or Unavailable before RTC synchronization.
@@ -848,6 +859,11 @@ mod tests {
             SYS_CAP_SAME,
             SYS_RANDOM,
             SYS_RANDOM_ADD,
+            SYS_MEM_ANON,
+            SYS_MEM_MOVE,
+            SYS_IPC_CHANNEL_NOTIFY,
+            SYS_MEM_MAP_RANGE,
+            SYS_MEM_SLICE_AT,
         ];
         for (i, a) in all.iter().enumerate() {
             for (j, b) in all.iter().enumerate() {

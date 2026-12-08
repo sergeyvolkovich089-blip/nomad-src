@@ -647,7 +647,7 @@ mod tests {
         // (2026-12-07, тождество капов); 72/73 — RANDOM/RANDOM_ADD;
         // 74/75 — MEM_ANON/MEM_MOVE (2026-12-08, анонимная память);
         // 76 — IPC_CHANNEL_NOTIFY (2026-12-08, wait-any).
-        for n in [0usize, 77, 78, usize::MAX] {
+        for n in [0usize, 79, 80, usize::MAX] {
             assert_eq!(
                 decode_error(call(&c, n, [0; 6])),
                 Some(code::BAD_SYSCALL),

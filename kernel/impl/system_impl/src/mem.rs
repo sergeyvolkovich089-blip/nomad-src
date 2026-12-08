@@ -302,6 +302,41 @@ impl<'a, A: Arch> Syscall<'a, A> {
         ctx: &SyscallCtx<'a>,
         args: &[usize; 6],
     ) -> Result<usize, SysError> {
+        self.mem_map_window(ctx, args, None)
+    }
+
+    /// `MEM_MAP_RANGE(frame, kinds, as, va, word, range)` — `MEM_MAP` of
+    /// pages `[first, first + n)` of the cap's own window
+    /// (`range = first | n << 32`).
+    pub fn mem_map_range(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
+        let (_, _, rest) = split_kinds(args[1])?;
+        if rest != 0 {
+            return Err(SysError::BadArgument);
+        }
+        let first = args[5] & 0xFFFF_FFFF;
+        let n = args[5] >> 32;
+        if n == 0 {
+            return Err(SysError::Map(MapError::InvalidLength));
+        }
+        let plain = [args[0], args[1] & 0xff, args[2], (args[1] >> 8) & 0xff, args[3], args[4]];
+        self.mem_map_window(ctx, &plain, Some((first, n)))
+    }
+
+    /// `MEM_SLICE_AT(frame, kind, byte_off, len)` — `MEM_SLICE` with the
+    /// offset counted from the cap's own window.
+    pub(crate) fn mem_slice_at(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
+        let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
+        let (_, phys, _, _, _) = self.frame_range(ctx, args[0], kind, Rights::MINT)?;
+        let base = phys.as_usize().checked_add(args[2]).ok_or(SysError::BadArgument)?;
+        self.mem_slice(ctx, &[args[0], args[1], base, args[3], 0, 0])
+    }
+
+    fn mem_map_window(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        args: &[usize; 6],
+        window: Option<(usize, usize)>,
+    ) -> Result<usize, SysError> {
         // Самые дешёвые проверки первыми, до взятия локов.
         let frame_kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let space_kind = CapKind::from_arg(args[3]).ok_or(SysError::BadArgument)?;
@@ -317,7 +352,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 // как в crate::cap). It also makes «not mapped anywhere →
                 // begin_retype» atomic against other maps of the range.
                 let _serial = DERIVATION_LOCK.lock();
-                match self.map_locked(ctx, args, rights, requested, frame_kind, space_kind)? {
+                match self.map_locked(ctx, args, rights, requested, frame_kind, space_kind, window)? {
                     None => return Ok(0),
                     Some(_) if retyped => return Err(SysError::Frame(FrameError::Busy)),
                     Some(plan) => plan,
@@ -342,10 +377,22 @@ impl<'a, A: Arch> Syscall<'a, A> {
         requested: Option<system_types::frames::CacheAttr>,
         frame_kind: CapKind,
         space_kind: CapKind,
+        window: Option<(usize, usize)>,
     ) -> Result<Option<(usize, system_types::frames::CacheAttr)>, SysError> {
         use system_types::frames::MapType;
         // Оба капа принадлежат вызывающему — резолвятся под ОДНИМ локом ячейки.
         let (frame_obj, phys, pages, _, frame_rights) = self.frame_range(ctx, args[0], frame_kind, Rights::MAP)?;
+        // A part of the cap's window (MEM_MAP_RANGE): pages from its start.
+        let (phys, pages) = match window {
+            None => (phys, pages),
+            Some((first, n)) => {
+                let end = first.checked_add(n).ok_or(SysError::Map(MapError::InvalidLength))?;
+                if n == 0 || end > pages {
+                    return Err(SysError::Map(MapError::InvalidLength));
+                }
+                (PhysicalAddress::new(phys.as_usize() + first * PAGE_BYTES), n)
+            }
+        };
         let space_obj = self.procs.with_process_ref(ctx.proc, |p| {
             resolve_in_process::<A, AddressSpaceKObj>(p, args[2], space_kind, Rights::MAP)
         })??;
@@ -1408,6 +1455,42 @@ mod tests {
             !flags.contains(system_types::traits::vm::MemoryFlags::SUPERVISOR),
             "пользовательское отображение не может быть supervisor"
         );
+    }
+
+    #[test]
+    fn mem_map_range_maps_a_part_of_the_window_by_page_offset() {
+        let c = setup();
+        let (_pool_obj, frame) = alloc_frame(&c, 1024, 2); // 4 pages
+        let obj = frame_object_of(&c, frame);
+        let phys = c.env.frames.phys_pages(obj).unwrap().0.as_usize();
+        let kinds = abi::CAP_KIND_OWNED | abi::CAP_KIND_OWNED << 8;
+        // Pages 1..3 of the range at VA.
+        assert_eq!(ok(&c, abi::SYS_MEM_MAP_RANGE, [frame, kinds, c.aspace, VA, rw(), 1 | 2 << 32]), 0);
+        {
+            let st = c.vm.lock();
+            let (va, len, mapped, _) = st.entries[0];
+            assert_eq!((va, len, mapped), (VA, len_of(1), phys + PAGE_BYTES), "the part, not the whole");
+        }
+        // Past the window, or empty: refused, nothing mapped.
+        let before = c.vm.lock().entries.len();
+        err(&c, abi::SYS_MEM_MAP_RANGE, [frame, kinds, c.aspace, VA + 0x10_0000, rw(), 3 | 2 << 32]);
+        err(&c, abi::SYS_MEM_MAP_RANGE, [frame, kinds, c.aspace, VA + 0x10_0000, rw(), 0]);
+        assert_eq!(c.vm.lock().entries.len(), before);
+    }
+
+    #[test]
+    fn mem_slice_at_counts_from_the_window_not_physical_memory() {
+        let c = setup();
+        let (_pool_obj, frame) = alloc_frame(&c, 1024, 2); // 4 pages
+        let slice = ok(&c, abi::SYS_MEM_SLICE_AT, [frame, abi::CAP_KIND_OWNED, PAGE_BYTES, PAGE_BYTES, 0, 0]);
+        let obj = frame_object_of(&c, frame);
+        let phys = c.env.frames.phys_pages(obj).unwrap().0.as_usize();
+        // The slice maps exactly page 1.
+        assert_eq!(ok(&c, abi::SYS_MEM_MAP, [slice, abi::CAP_KIND_REF, c.aspace, abi::CAP_KIND_OWNED, VA, rw()]), 0);
+        let (_, len, mapped, _) = c.vm.lock().entries[0];
+        assert_eq!((len, mapped), (PAGE_BYTES, phys + PAGE_BYTES));
+        // A slice of the slice is relative to the slice; past it refuses.
+        err(&c, abi::SYS_MEM_SLICE_AT, [slice, abi::CAP_KIND_REF, PAGE_BYTES, PAGE_BYTES, 0, 0]);
     }
 
     fn seed_range(c: &Ctx, phys: usize, pages: usize, cache: u64) -> usize {
