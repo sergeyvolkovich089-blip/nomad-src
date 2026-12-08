@@ -883,6 +883,25 @@ fn should_preempt(best: Option<usize>, cur: usize) -> bool {
     best.is_some_and(|b| b < cur)
 }
 
+/// A wake in IRQ context (wake-IPI, a device interrupt) made a task
+/// strictly better than the running one ready on this CPU: fire the
+/// timer now, and its handler preempts through the full frame
+/// (2026-12-09). The woken task used to wait for the next tick — up to
+/// 1 ms for an audio or input thread behind a busy fair task. `q` is
+/// this CPU's queue, held by the caller.
+pub fn preempt_soon_if_better(q: &mut task_manager::carbon_bridge::RunQueue) {
+    let Some((tid, _)) = current_task() else {
+        return; // idle: the idle loop picks right after the IRQ
+    };
+    let reg = REGISTRY.get().unwrap();
+    let Some(cur) = reg.shadow(tid).map(|s| s.prio) else {
+        return;
+    };
+    if should_preempt(q.best_priority(reg, current_cpu()), cur) {
+        crate::boot::timer_fire_now();
+    }
+}
+
 /// Вытеснение текущей задачи из таймер-IRQ (п.9).
 ///
 /// Вызывается таймер-замыканием ПОСЛЕ обычной работы тика (списание

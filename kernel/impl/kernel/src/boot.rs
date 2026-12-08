@@ -1329,6 +1329,14 @@ pub fn timer_rearm_local() {
     }
 }
 
+/// Fires this CPU's timer as soon as possible (a preemption request
+/// from IRQ context); the handler re-arms the regular deadline. IF=0.
+pub fn timer_fire_now() {
+    if let Some(shim) = TIMER_SHIM_REF.get() {
+        let _ = shim.oneshot.set_deadline(arch_x86::regs::read_tsc() + 1);
+    }
+}
+
 /// The idle loop found nothing to run: stop the tick. IF=0.
 pub fn tick_pause(cpu: CpuId) {
     TICKLESS.fetch_or(1u64 << cpu.as_u32(), Ordering::AcqRel);
@@ -1438,6 +1446,7 @@ impl system_types::traits::irq::IpiHandler for WakeDrain {
         // pick_with_wakes ближайшего круга idle-цикла (тело — под cli).
         if let Some(mut q) = queue_of(cpu).try_lock() {
             nt.drain_wakes(reg, cpu, &mut q);
+            crate::dispatcher::preempt_soon_if_better(&mut q);
         }
     }
 }
@@ -1461,7 +1470,11 @@ impl system_types::traits::irq::IrqHandler for IrqNotify {
         let reg = REGISTRY.get().unwrap();
         let nt = NOTIFICATIONS.get().unwrap();
         let report = match queue_of(cpu).try_lock() {
-            Some(mut q) => nt.signal_irq(reg, irq, cpu, &mut q),
+            Some(mut q) => {
+                let r = nt.signal_irq(reg, irq, cpu, &mut q);
+                crate::dispatcher::preempt_soon_if_better(&mut q);
+                r
+            }
             None => {
                 let mut mb = MailboxWake { nt };
                 nt.signal_irq(reg, irq, cpu, &mut mb)
