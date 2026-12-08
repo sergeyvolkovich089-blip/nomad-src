@@ -821,7 +821,7 @@ mod tests {
         let k = Request { opcode: PM_OP_KILL, tag: 1, arg: 12, arg2: 0, caps: [VOID_CAP; 4] };
         k.encode(&mut data, &mut caps);
         assert_eq!(data, [PM_OP_KILL, 1, 12, 0]);
-        assert!(!Request { opcode: 12, tag: 0, arg: 0, arg2: 0, caps: [VOID_CAP; 4] }.known_opcode());
+        assert!(!Request { opcode: 0xFF, tag: 0, arg: 0, arg2: 0, caps: [VOID_CAP; 4] }.known_opcode());
         // The process words: ARGV rides its two blob words, WAIT its
         // pid and flags, RESPAWN its pid.
         let a = Request { opcode: PM_OP_ARGV, tag: 7, arg: 0x4142_4344_4546_4748, arg2: 0x5152, caps: [VOID_CAP; 4] };

@@ -374,7 +374,11 @@ fn connect_disk(ep: u64, pool: u64, as_cap: u64, slot: usize) -> Result<Device, 
     let doorbell = nomad::caps::handle_of(ep);
     let channel = RealGio::connect_conveyed(
         doorbell, nomad::caps::handle_of(pool), nomad::caps::handle_of(as_cap), slot,
-    ).map_err(|_| fs::FS_E_IO)?;
+    ).map_err(|e| match e {
+        // The slot window is spent: a budget, not a device fault.
+        gio_device::channel::ChannelError::Frame("slot") => fs::FS_E_BUSY,
+        _ => fs::FS_E_IO,
+    })?;
     let mut disk = GioDevice::new(channel).map_err(|_| fs::FS_E_IO)?;
     disk.channel_mut().retain_doorbell(doorbell);
     Ok(Device { read_only: disk.media_ro(), disk: Box::new(GioSectors(disk)) })

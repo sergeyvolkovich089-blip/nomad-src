@@ -177,9 +177,8 @@ struct World {
     timer_irq: Option<(CapHandle, u64)>,
     /// The raised children's doorbell channels, by boot-set index
     /// (the service doors' mint sources — the spawner keeps every
-    /// endpoint, the composition mints the clients' sender refs). Sized
-    /// for the biggest stand's table (the guest-a 11) with room to
-    /// grow.
+    /// endpoint, the composition mints the clients' sender refs). One
+    /// per boot-set entry.
     doors: [Option<CapHandle>; MAX_BOOT_SET],
     /// Platform devices (devid with the platform bit): every record,
     /// matched to drivers by PnP-ID — never by address.
@@ -960,9 +959,9 @@ fn door_of(world: &World, want: BootRole) -> Option<CapHandle> {
         .and_then(|index| world.doors.get(index).copied().flatten())
 }
 
-/// The boot-set table this composition can raise (the doors array's
-/// own bound — the biggest stand's table plus room to grow).
-const MAX_BOOT_SET: usize = 16;
+/// The boot-set table this composition can raise — the doors array's
+/// bound is the stand's own table (2026-12-09; it was a hand-set 16).
+const MAX_BOOT_SET: usize = BOOT_SET.len();
 
 /// One child's grant budget: the tranche page's own capacity less the
 /// two entries the spawn adds (the doorbell, the door mint). Derived,

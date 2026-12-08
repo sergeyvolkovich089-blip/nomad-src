@@ -32,12 +32,13 @@
 //! budget never decays back (no timer in the root's birthright — the
 //! same timeless strike clock SRV.Dev's failure budget keeps).
 
-/// How many kept children the registry tracks. The root runs
-/// allocation-free (a static table, not a heap): sixteen covers the
-/// boot bundle's every server plus the first coordinator-raised batch;
-/// the overflow refusal is a loud `INIT_E_TABLE_FULL`, not a silent
-/// drop.
-pub const CHILDREN_MAX: usize = 16;
+/// How many kept children the registry tracks: one per boot-set entry
+/// — derived, not tuned (2026-12-09; it was 16). The root raises only
+/// boot-set entries (`raise_entry`), a restart retires the dead entry
+/// before re-raising, so the table never needs more. The root stays
+/// allocation-free (a static table); an overflow is still the loud
+/// `INIT_E_TABLE_FULL`, never a silent drop.
+pub const CHILDREN_MAX: usize = crate::facts::BOOT_SET.len();
 
 /// One kept child: the task the root raised (or adopted) and can reap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

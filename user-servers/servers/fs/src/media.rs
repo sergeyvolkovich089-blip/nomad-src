@@ -38,8 +38,6 @@ use crate::hadris_backend::{CLOCK, HadrisBackend, MutationClock};
 use crate::hlfs_backend::HlfsBackend;
 use crate::server::Vfs;
 
-pub const MAX_MEDIA: usize = 16;
-
 /// Bytes wiped at each end of a slice before it gets a new layout:
 /// covers a GPT (header and 128 entries) on 512 B and 4 KiB sectors.
 const WIPE_BYTES: u64 = 64 * 1024;
@@ -241,7 +239,10 @@ impl Media {
             return Err(fs::FS_E_EXISTS);
         }
         vfs.check_media_name(name)?;
-        let slot = (0..MAX_MEDIA)
+        // The lowest free connection slot — no count of its own
+        // (2026-12-09; it was 16): the slot picks the device ring's VA,
+        // and the connect answers BUSY when that window is spent.
+        let slot = (0..)
             .find(|&slot| self.entries.values().all(|m| m.slot != slot))
             .ok_or(fs::FS_E_BUSY)?;
         let Device { disk, read_only } = connect(slot)?;

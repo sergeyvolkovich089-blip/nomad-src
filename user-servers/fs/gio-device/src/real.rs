@@ -27,6 +27,12 @@ use nomad::session::ClientSession;
 /// (0x0000_5000_0000_0000).
 pub const GIO_FRAME_WINDOW: u64 = 0x0000_2000_0000_0000;
 
+/// The window's length: one slot per connected device, each slot the
+/// frame page plus the ring (`RING_PAGES + 1` pages). 1 GiB — tens of
+/// thousands of devices; the real ceiling is the pool that draws each
+/// ring (2026-12-09; it was 1 MiB, ~85 slots).
+pub const GIO_FRAME_WINDOW_LEN: usize = 0x4000_0000;
+
 /// Размер страницы ядра (выделение order 0 = одна страница).
 const PAGE: u64 = 0x1000;
 
@@ -76,7 +82,7 @@ impl RealGio {
         let frame_va = slot
             .checked_mul(stride)
             .and_then(|offset| (GIO_FRAME_WINDOW as usize).checked_add(offset))
-            .filter(|&va| va < GIO_FRAME_WINDOW as usize + 0x100_000)
+            .filter(|&va| va + stride <= GIO_FRAME_WINDOW as usize + GIO_FRAME_WINDOW_LEN)
             .ok_or(ChannelError::Frame("slot"))?;
         let frame = match nomad::mem::mem_alloc_kind(pool, as_kind, 0) {
             SysResult::Ok(h) => CapHandle(h),

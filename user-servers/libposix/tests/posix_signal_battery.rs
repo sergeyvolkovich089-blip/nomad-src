@@ -662,7 +662,7 @@ fn termios_gates_and_the_winsize() {
 #[test]
 fn the_conf_row() {
     let mut r = rig();
-    assert_eq!(r.p.sysconf(_SC_OPEN_MAX).unwrap(), 64);
+    assert_eq!(r.p.sysconf(_SC_OPEN_MAX).unwrap(), mimoza_libposix::FD_MAX as i64);
     assert_eq!(r.p.sysconf(_SC_PAGE_SIZE).unwrap(), 4096);
     assert_eq!(r.p.sysconf(_SC_VERSION).unwrap(), 200809);
     assert_eq!(r.p.sysconf(999), Err(Errno::InVal));
@@ -683,7 +683,7 @@ fn the_conf_row() {
     // rlimits.
     let mut lim = Rlimit { rlim_cur: 0, rlim_max: 0 };
     r.p.getrlimit(RLIMIT_NOFILE, &mut lim).unwrap();
-    assert_eq!(lim.rlim_cur, 64);
+    assert_eq!(lim.rlim_cur, mimoza_libposix::FD_MAX as u64);
     r.p.getrlimit(RLIMIT_AS, &mut lim).unwrap();
     assert_eq!(lim.rlim_cur, u64::MAX);
     assert_eq!(r.p.setrlimit(RLIMIT_NOFILE, &lim), Err(Errno::InVal));
@@ -705,7 +705,7 @@ fn the_conf_row() {
     let mut tiny = [0u8; 4];
     assert_eq!(r.p.realpath("/proc/self", &mut tiny), Err(Errno::Range));
     // The module-level conf words (the stateless half).
-    assert_eq!(sysconf(_SC_OPEN_MAX).unwrap(), 64);
+    assert_eq!(sysconf(_SC_OPEN_MAX).unwrap(), mimoza_libposix::FD_MAX as i64);
     assert_eq!(pathconf(_PC_NAME_MAX).unwrap(), 255);
     let mut lim2 = Rlimit { rlim_cur: 0, rlim_max: 0 };
     getrlimit(RLIMIT_STACK, &mut lim2).unwrap();

@@ -2672,7 +2672,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// honest skip, never a silent lie).
     fn inherit_view(&self) -> Vec<crate::task::FdRow> {
         let mut out = Vec::new();
-        for fd in 0..crate::table::FD_MAX as i32 {
+        for fd in 0..self.table.span() as i32 {
             if self.cloexec.contains(&fd) {
                 continue;
             }
@@ -2931,7 +2931,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             SpawnAction::Dup { fd: 1, new: 1 },
             SpawnAction::Dup { fd: 2, new: 2 },
         ];
-        for fd in 3..crate::table::FD_MAX as i32 {
+        for fd in 3..self.table.span() as i32 {
             if self.cloexec.contains(&fd) {
                 continue;
             }

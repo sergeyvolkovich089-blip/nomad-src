@@ -695,8 +695,8 @@ fn the_budgets_answer_their_own_words() {
             }
         }
     }
-    // The wall: 61 descriptors (slots 3..63 of 64), no less.
-    assert_eq!(fds.len(), 61, "the wall is FD_MAX - 3, exactly");
+    // The wall: every slot above the stdio trio, no less.
+    assert_eq!(fds.len(), mimoza_libposix::FD_MAX - 3, "the wall is FD_MAX - 3, exactly");
     // A dup at the wall: EMFILE too.
     assert_eq!(p.dup(fds[0]).unwrap_err(), Errno::MFile);
     for fd in fds {

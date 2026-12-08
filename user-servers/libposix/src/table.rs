@@ -9,11 +9,12 @@
 //! like any other: `close(1)` frees it, `dup2(file, 1)` replaces it
 //! (`cmd > file`), `dup(0)` copies it — the console rides whichever
 //! index holds one, never a hard-coded `fd <= 2`.
-//! The budget is static ([`FD_MAX`] slots, the small-machine honesty
-//! of this port; musl's own limit is the kernel's `RLIMIT_NOFILE`,
-//! here the budget is the table's and `EMFILE` its honest refusal).
+//! The slots grow on demand up to [`FD_MAX`] (2026-12-09; it was a
+//! fixed 64-slot array): a process pays for the descriptors it uses,
+//! the ceiling is the `RLIMIT_NOFILE` word and `EMFILE` its refusal.
 
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 /// The plane a descriptor rides — which backend the row's words
 /// reach (the fd table's own router: `Fs` is srv-fs's handle, the
@@ -48,8 +49,9 @@ pub enum Plane {
     Console,
 }
 
-/// The table's budget (the `EMFILE` wall).
-pub const FD_MAX: usize = 64;
+/// The descriptor ceiling (the `EMFILE` wall, `RLIMIT_NOFILE`): Linux's
+/// default soft limit. Slots are only spent as descriptors open.
+pub const FD_MAX: usize = 1024;
 
 /// One file description (POSIX's own word: the row `dup` shares —
 /// the cursor's home, NOT the descriptor, which is just the table's
@@ -103,12 +105,12 @@ pub enum Slot {
     Free,
 }
 
-/// The table: [`FD_MAX`] slots over a description map, the stdio trio
+/// The table: up to [`FD_MAX`] slots over a description map, the stdio trio
 /// born occupied, `open` allocating the lowest free index (a closed
 /// stdio slot is free like any other — POSIX's own word).
 #[derive(Debug)]
 pub struct FdTable {
-    slots: [Slot; FD_MAX],
+    slots: Vec<Slot>,
     descs: BTreeMap<u64, Description>,
     next_desc: u64,
 }
@@ -117,11 +119,23 @@ impl FdTable {
     /// The born state: 0/1/2 the console plane, the rest free, the
     /// description id counter at 1 (0 is never a description).
     pub fn new() -> Self {
-        let mut slots = [Slot::Free; FD_MAX];
-        slots[0] = Slot::Console;
-        slots[1] = Slot::Console;
-        slots[2] = Slot::Console;
+        let slots = alloc::vec![Slot::Console; 3];
         Self { slots, descs: BTreeMap::new(), next_desc: 1 }
+    }
+
+    /// One past the highest slot ever touched (every fd `>=` this is
+    /// free) — the bound for walks over the table.
+    pub fn span(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The slot `fd`, grown into existence (`fd < FD_MAX`, checked by
+    /// every caller).
+    fn at(&mut self, fd: usize) -> &mut Slot {
+        if fd >= self.slots.len() {
+            self.slots.resize(fd + 1, Slot::Free);
+        }
+        &mut self.slots[fd]
     }
 
     /// The lowest free slot for a fresh description (Linux fs/file.c's
@@ -131,13 +145,18 @@ impl FdTable {
         let id = self.next_desc;
         self.next_desc += 1;
         self.descs.insert(id, d);
-        self.slots[fd] = Slot::File(id);
+        *self.at(fd) = Slot::File(id);
         Ok(fd)
     }
 
     /// The lowest free descriptor (None = the budget is spent).
     fn lowest_free(&self) -> Option<usize> {
-        (0..FD_MAX).find(|&i| self.slots[i] == Slot::Free)
+        self.free_from(0)
+    }
+
+    /// The lowest free descriptor `>= min` below the ceiling.
+    fn free_from(&self, min: usize) -> Option<usize> {
+        (min..FD_MAX).find(|&i| self.slot(i) == Slot::Free)
     }
 
     /// `dup`'s slot: the lowest free index naming THE SAME description
@@ -145,7 +164,7 @@ impl FdTable {
     pub fn dup(&mut self, fd: usize) -> Result<usize, crate::Errno> {
         let slot = self.open_slot(fd)?;
         let new = self.lowest_free().ok_or(crate::Errno::MFile)?;
-        self.slots[new] = slot;
+        *self.at(new) = slot;
         Ok(new)
     }
 
@@ -153,10 +172,8 @@ impl FdTable {
     /// same row (a console slot duplicates as a console slot).
     pub fn dup_at(&mut self, fd: usize, min: usize) -> Result<usize, crate::Errno> {
         let slot = self.open_slot(fd)?;
-        let new = (min..FD_MAX)
-            .find(|&i| self.slots[i] == Slot::Free)
-            .ok_or(crate::Errno::MFile)?;
-        self.slots[new] = slot;
+        let new = self.free_from(min).ok_or(crate::Errno::MFile)?;
+        *self.at(new) = slot;
         Ok(new)
     }
 
@@ -177,11 +194,11 @@ impl FdTable {
         // number is gone, POSIX's own silent-replace word; the
         // server's fid survives until process death, the documented
         // dup2 cost of this v1).
-        let old = match self.slots[new] {
+        let old = match self.slot(new) {
             Slot::File(old_id) => Some(old_id),
             _ => None,
         };
-        self.slots[new] = slot;
+        *self.at(new) = slot;
         if let Some(old_id) = old {
             let _ = self.gc_desc(old_id);
         }
@@ -207,11 +224,11 @@ impl FdTable {
         if fd >= FD_MAX {
             return Err(crate::Errno::BadF);
         }
-        if let Slot::File(old_id) = self.slots[fd] {
+        if let Slot::File(old_id) = self.slot(fd) {
             self.slots[fd] = Slot::Free;
             let _ = self.gc_desc(old_id);
         }
-        self.slots[fd] = Slot::Console;
+        *self.at(fd) = Slot::Console;
         Ok(())
     }
 
@@ -247,14 +264,14 @@ impl FdTable {
         if fd >= FD_MAX {
             return Err(crate::Errno::BadF);
         }
-        if let Slot::File(old_id) = self.slots[fd] {
+        if let Slot::File(old_id) = self.slot(fd) {
             self.slots[fd] = Slot::Free;
             let _ = self.gc_desc(old_id); // a re-adoption replaces
         }
         let id = self.next_desc;
         self.next_desc += 1;
         self.descs.insert(id, d);
-        self.slots[fd] = Slot::File(id);
+        *self.at(fd) = Slot::File(id);
         Ok(())
     }
 
@@ -285,11 +302,11 @@ impl FdTable {
             return Err(crate::Errno::BadF);
         }
         let slot = self.open_slot(src)?;
-        if let Slot::File(old_id) = self.slots[dst] {
+        if let Slot::File(old_id) = self.slot(dst) {
             self.slots[dst] = Slot::Free;
             let _ = self.gc_desc(old_id); // the replaced row retires
         }
-        self.slots[dst] = slot;
+        *self.at(dst) = slot;
         Ok(())
     }
 
