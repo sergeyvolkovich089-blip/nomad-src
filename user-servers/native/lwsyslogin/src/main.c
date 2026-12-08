@@ -101,7 +101,22 @@ struct keyboard {
     struct nm_seat owner, sas;
     struct lw_keys keys;
     bool del;
+    /* The one park point (2026-12-08): the seats' wake lanes, the
+     * session doors and the children's deaths all ring this handle. */
+    struct nm_waiter waiter;
 };
+
+/* Wake bits on the waiter (a child's death rings it with its pid). */
+#define WAKE_KEYS 1u
+#define WAKE_SAS 2u
+#define WAKE_SESSION 4u
+/* The safety net: no source is polled, but a lost wake costs at most
+ * this long; the clock's minute also rides it. */
+#define IDLE_MS 1000u
+
+static void wait_events(struct keyboard *kbd, unsigned ms) {
+    (void)nm_waiter_wait(&kbd->waiter, nm_deadline_ms(ms < IDLE_MS ? ms : IDLE_MS));
+}
 
 struct key_event {
     struct nm_input_event raw;
@@ -140,6 +155,9 @@ static void forget_keys(struct keyboard *kbd) {
 
 extern int64_t nomad_spawn_terminal(const char *path, char *const argv[], const char *const envp[], uint64_t sender);
 extern int64_t nomad_spawn_pad(const char *path, char *const argv[], const char *const envp[], uint64_t sender);
+/* libposix's event-loop waits: a live child arms a wake on the handle. */
+extern int64_t nomad_waitpid_arm(int64_t pid, int *status);
+extern int64_t nomad_wait_handle(void);
 
 /* Each console session (a terminal or a pad) gets its own badge. */
 static uint64_t session_badge;
@@ -193,6 +211,7 @@ static int run_compat(struct shell *s, const char *path, char *const argv[]) {
         return 1;
     }
     int64_t sender = lw_terminal_sender(term);
+    (void)lw_terminal_watch(term, &s->kbd->waiter, WAKE_SESSION);
     char user[64];
     snprintf(user, sizeof user, "USER=%s", s->user);
     const char *env[] = {"TERM=ansi", "HOME=/tmp", user, nullptr};
@@ -233,9 +252,10 @@ static int run_compat(struct shell *s, const char *path, char *const argv[]) {
                 lw_terminal_key(term, &key);
             }
         }
-        if (waitpid((pid_t)pid, &status, WNOHANG) != 0)
+        if (nomad_waitpid_arm(pid, &status) != 0)
             break;
-        nm_sleep_ms(10);
+        if (n == 0)
+            wait_events(s->kbd, lw_terminal_next_ms(term));
     }
     lw_terminal_destroy(term);
     forget_keys(s->kbd);
@@ -257,6 +277,7 @@ static int run_native(struct shell *s, const char *path, char *const argv[]) {
         return 1;
     }
     int64_t sender = lw_padhost_sender(host);
+    (void)lw_padhost_watch(host, &s->kbd->waiter, WAKE_SESSION);
     char user[64], wd[NSH_PATH_MAX + 4];
     snprintf(user, sizeof user, "USER=%s", s->user);
     snprintf(wd, sizeof wd, "PWD=%s", s->sh.wd);
@@ -298,9 +319,10 @@ static int run_native(struct shell *s, const char *path, char *const argv[]) {
                 (void)kill((pid_t)pid, SIGKILL);
             }
         }
-        if (waitpid((pid_t)pid, &status, WNOHANG) != 0)
+        if (nomad_waitpid_arm(pid, &status) != 0)
             break;
-        nm_sleep_ms(10);
+        if (n == 0)
+            wait_events(s->kbd, IDLE_MS);
     }
     lw_padhost_destroy(host, &s->pad);
     if (interrupted)
@@ -379,7 +401,7 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
     for (;;) {
         size_t n = poll_keys(kbd, ev);
         if (n == 0) {
-            nm_sleep_ms(20);
+            wait_events(kbd, IDLE_MS);
             now(&c);
             if (c.min != last_min) {
                 last_min = c.min;
@@ -478,6 +500,15 @@ int main(void) {
     const struct nm_entry *sas = nm_tranche_find(NM_ROLE_SERVICE, NM_INPUT_ROLE_SAS, 0);
     if (!sas || nm_seat_subscribe(&kbd.sas, sas->handle, SESSION_VA + 0x20000, SAS_RING_VA) != 0)
         die("lwsyslogin: no SAS subscription");
+    /* One handle for everything: libposix's own wake handle when it has
+     * one (armed child waits ring it), else a fresh one. */
+    int64_t wake = nomad_wait_handle();
+    if (wake >= 0)
+        kbd.waiter.sync = (uint64_t)wake;
+    else if (nm_waiter_init(&kbd.waiter) != 0)
+        die("lwsyslogin: no sleep handle");
+    if (nm_seat_wake(&kbd.owner, &kbd.waiter, WAKE_KEYS) != 0 || nm_seat_wake(&kbd.sas, &kbd.waiter, WAKE_SAS) != 0)
+        nm_log("lwsyslogin: no input wake lane, keys wait for the idle tick");
     const struct nm_entry *auth_e = nm_tranche_find(NM_ROLE_SERVICE, AUTH_BRAND, 0);
     static struct nm_session auth;
     if (!auth_e || nm_session_open(&auth, auth_e->handle, SESSION_VA + 0x10000) != 0)
@@ -493,7 +524,7 @@ int main(void) {
         size_t n = poll_keys(&kbd, ev);
         bool redraw = false;
         if (n == 0) {
-            nm_sleep_ms(20);
+            wait_events(&kbd, IDLE_MS);
             now(&c);
             if (c.min != last_min) {
                 last_min = c.min;

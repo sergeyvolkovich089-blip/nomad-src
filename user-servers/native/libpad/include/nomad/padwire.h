@@ -43,6 +43,11 @@ enum pad_put {
 enum pad_put pad_ring_put(struct pad_ring *r, unsigned kind, unsigned arg, const void *payload, size_t len,
                           bool *kick);
 
+/* A producer about to wait for room: sets room_wanted (the consumer
+ * clears it and sends ROOM_WORD once tail moves). Returns the tail seen
+ * after setting it, so the caller re-checks before it sleeps. */
+uint64_t pad_ring_want_room(struct pad_ring *r);
+
 /* Records onto the ring. Long text is cut at RECORD_MAX on a UTF-8
  * boundary; table cells are cut so that a row fits one record. */
 void pad_open_wire(struct pad *p, struct pad_ring ring, struct pad_wire_io io);
@@ -65,6 +70,10 @@ void pad_reader_init(struct pad_reader *rd, long max_rows);
  * Clears kick_pending first. Returns the records taken, or -1 once the
  * ring is malformed (the ring is then marked closed). */
 long pad_wire_take(struct pad_ring *r, struct pad_reader *rd, struct pad *out, long budget);
+
+/* The consumer's half of room_wanted: true when a producer waits for
+ * room (the flag is cleared; the caller sends ROOM_WORD). */
+bool pad_ring_room_claim(struct pad_ring *r);
 
 /* The session ends: a table left open is shown as far as it got, the
  * ring is marked closed. */

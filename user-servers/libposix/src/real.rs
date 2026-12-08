@@ -1691,6 +1691,20 @@ impl crate::task::TaskPlane for RealTask {
         }
     }
 
+    fn wait_armed(&mut self, pid: u64) -> Result<Option<crate::task::WaitWord>, Errno> {
+        let mut registered = false;
+        self.wait_poll(pid, false, &mut registered).map(|r| {
+            r.map(|(pid, word)| crate::task::WaitWord {
+                pid,
+                status: crate::task::death_word_to_status(word),
+            })
+        })
+    }
+
+    fn wait_handle(&mut self) -> Option<u64> {
+        self.wake_handle().map(|h| h.0 as u64)
+    }
+
     fn kill(&mut self, pid: u64) -> Result<(), Errno> {
         let Some(pm) = self.pm.as_mut() else {
             return Err(Errno::Perm);
@@ -3893,6 +3907,41 @@ pub mod c {
                 w.pid as i64
             }
             Ok(None) => 0, // WNOHANG's own word: no zombie yet
+            Err(_) => -1,
+        }
+    }
+
+    /// The event loop's `waitpid` (2026-12-08): like `WNOHANG`, but a
+    /// live child also arms a wake on [`nomad_wait_handle`] — the loop
+    /// sleeps on that handle (its channels bound to it too) instead of
+    /// polling. The pid, `0` while the child lives, `-1` + errno.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn nomad_waitpid_arm(pid: i64, status: *mut i32) -> i64 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match answer(st.waitpid_armed(pid as u64)) {
+            Ok(Some(w)) => {
+                if let Some(out) = unsafe { status.as_mut() } {
+                    *out = w.status;
+                }
+                w.pid as i64
+            }
+            Ok(None) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// The process's wake handle (an owned sleep handle): armed waits
+    /// ring it with the dead pid as the badge. `-1` when none.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn nomad_wait_handle() -> i64 {
+        match state() {
+            Ok(st) => st.wait_handle().map_or(-1, |h| h as i64),
             Err(_) => -1,
         }
     }

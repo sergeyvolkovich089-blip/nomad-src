@@ -28,9 +28,10 @@
  *
  * After publishing, the client sends EVENT_KICK when it swapped
  * `kick_pending` from 0 to 1; the provider clears it before draining.
- * A full ring makes the client wait for `tail` to move (v1: by
- * polling; the provider drains at least every 20 ms while the program
- * runs). The provider ends the session on the first malformed record.
+ * A full ring makes the client wait for `tail` to move: it sets
+ * `room_wanted` and sleeps on its reply channel; the provider, after
+ * it moved `tail`, swaps `room_wanted` from 1 to 0 and sends ROOM_WORD
+ * on the reply channel (2026-12-08; no polling on either side). The provider ends the session on the first malformed record.
  *
  * A table is TABLE (its header row), then ROW records, then END. The
  * provider may cap a table's rows; rows past the cap are dropped and
@@ -63,6 +64,11 @@ extern "C" {
  * The ring frame's order (64 KiB).
  */
 #define NM_PAD_RING_ORDER UINT64_C(0x4)
+/*
+ * The provider's word on the client's reply channel: `tail` moved
+ * while the client waited for room.
+ */
+#define NM_PAD_ROOM_WORD UINT64_C(0x524f4f4d)
 /*
  * The largest record, header included.
  */
@@ -168,6 +174,7 @@ static inline bool nm_pad_known_opcode(uint64_t opcode) {
  * [24..32] tail
  * [32..36] kick_pending
  * [36..40] closed
+ * [40..44] room_wanted
  */
 #define NM_PAD_RING_HEADER_LEN 64u
 struct nm_pad_ring_header {
@@ -191,6 +198,11 @@ struct nm_pad_ring_header {
      * a malformed record): the client drops further output.
      */
     uint32_t closed;
+    /*
+     * Set by a client waiting for room; the provider clears it and
+     * sends ROOM_WORD.
+     */
+    uint32_t room_wanted;
 };
 
 /* The bytes `v` encodes to; 0 when a count is out of range. */
@@ -211,6 +223,7 @@ static inline size_t nm_pad_ring_header_encode(const struct nm_pad_ring_header *
     nm_put_le(out + 24, (uint64_t)v->tail, 8);
     nm_put_le(out + 32, (uint64_t)v->kick_pending, 4);
     nm_put_le(out + 36, (uint64_t)v->closed, 4);
+    nm_put_le(out + 40, (uint64_t)v->room_wanted, 4);
     return len;
 }
 
@@ -231,6 +244,8 @@ static inline bool nm_pad_ring_header_decode(struct nm_pad_ring_header *v, const
     v->kick_pending = (uint32_t)nm_get_le(in + 32, 4);
     if (len < 40) return false;
     v->closed = (uint32_t)nm_get_le(in + 36, 4);
+    if (len < 44) return false;
+    v->room_wanted = (uint32_t)nm_get_le(in + 40, 4);
     return true;
 }
 

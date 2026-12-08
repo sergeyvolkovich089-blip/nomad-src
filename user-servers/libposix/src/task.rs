@@ -569,6 +569,21 @@ pub trait TaskPlane {
     /// is the real lever — the server round's item).
     fn wait(&mut self, pid: u64, nohang: bool) -> Result<Option<WaitWord>, Errno>;
 
+    /// The event loop's wait (2026-12-08): never blocks — a zombie is
+    /// reaped like `WNOHANG`, a live child gets a parked wake armed on
+    /// [`Self::wait_handle`] (the death wakes that handle, badged with
+    /// the pid). The default is the plain `WNOHANG` poll.
+    fn wait_armed(&mut self, pid: u64) -> Result<Option<WaitWord>, Errno> {
+        self.wait(pid, true)
+    }
+
+    /// The process's own wake handle the armed waits ring (a sleep
+    /// handle the caller may also bind its channels to). `None` — no
+    /// handle (the fake, or a refused create).
+    fn wait_handle(&mut self) -> Option<u64> {
+        None
+    }
+
     /// `kill(2)`'s `SIGKILL` half: a child's `TASK_KILL` — only a
     /// child the spawner word owns (this v1's real adapter refuses;
     /// the fake serves).

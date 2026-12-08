@@ -12,6 +12,7 @@
 #define HDR_TAIL 24
 #define HDR_KICK 32
 #define HDR_CLOSED 36
+#define HDR_ROOM 40
 #define REC_HDR 8u
 #define PAYLOAD_MAX (NM_PAD_RECORD_MAX - REC_HDR)
 
@@ -89,6 +90,15 @@ enum pad_put pad_ring_put(struct pad_ring *r, unsigned kind, unsigned arg, const
     __atomic_store_n(word64(r, HDR_HEAD), head + adv, __ATOMIC_RELEASE);
     *kick = __atomic_exchange_n(word32(r, HDR_KICK), 1, __ATOMIC_ACQ_REL) == 0;
     return PAD_PUT_OK;
+}
+
+uint64_t pad_ring_want_room(struct pad_ring *r) {
+    __atomic_store_n(word32(r, HDR_ROOM), 1, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(word64(r, HDR_TAIL), __ATOMIC_SEQ_CST);
+}
+
+bool pad_ring_room_claim(struct pad_ring *r) {
+    return __atomic_exchange_n(word32(r, HDR_ROOM), 0, __ATOMIC_SEQ_CST) != 0;
 }
 
 static void wire_put(struct pad *p, unsigned kind, unsigned arg, const void *payload, size_t len) {

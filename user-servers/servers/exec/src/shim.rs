@@ -148,6 +148,7 @@ fn wake_waiters<S: LaunchSeam>(world: &mut LoopWorld<'_>, seam: &mut S, pid: u64
     for (wake, badge) in world.waits.wakees_of(pid) {
         let _ = seam.wake(wake, badge);
         world.waits.retire(wake);
+        let _ = seam.cap_drop(wake);
     }
     // The any-child rows: the wake scan answers them too (wakees_of's
     // pid==0 filter); a foreign-brand death retires nothing — the
@@ -338,7 +339,7 @@ mod tests {
         assert_eq!(row.exit, Some((1 << 60) | 3));
         // A parked waiter under pid 7 wakes at the death — the badge
         // the dead pid (the re-poll's own word).
-        world.waits.register(0xAA, 7, 0x55);
+        world.waits.register(0xAA, 7, 0x55).unwrap();
         on_delivery(&mut world, &mut seam, OPC_NOTIFY, 7, &[3, (1 << 60) | 3, 0, 0]);
         assert_eq!(seam.woken, std::vec![(0x55, 7)]);
         assert_eq!(seam.destroyed.len(), 1, "released once");

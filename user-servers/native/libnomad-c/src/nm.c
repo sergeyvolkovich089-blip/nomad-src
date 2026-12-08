@@ -66,6 +66,38 @@ void nm_sleep_ms(unsigned ms) {
     (void)nomad_futex_wait((uint64_t)(uintptr_t)&word, 0, (uint64_t)sync, NOMAD_CAP_OWNED, deadline);
 }
 
+int nm_waiter_init(struct nm_waiter *w) {
+    int64_t h = nomad_sleep_handle_create();
+    if (h < 0)
+        return -1;
+    w->sync = (uint64_t)h;
+    return 0;
+}
+
+int64_t nm_waiter_watch(struct nm_waiter *w, uint64_t chan, int owned, uint64_t bit) {
+    return nomad_ipc_channel_notify(chan, owned ? NOMAD_CAP_OWNED : NOMAD_CAP_REF, w->sync, NOMAD_CAP_OWNED, bit);
+}
+
+uint64_t nm_deadline_ms(unsigned ms) {
+    uint64_t freq = (uint64_t)nomad_time_freq();
+    return (uint64_t)nomad_time_now() + freq / 1000 * ms;
+}
+
+uint64_t nm_waiter_wait(struct nm_waiter *w, uint64_t deadline) {
+    int64_t word = nomad_sleep_wait_until(w->sync, NOMAD_CAP_OWNED, deadline);
+    /* A refusal (no timer for a finite deadline) reads as a timeout:
+     * the loop re-checks its sources, never spins on an error. */
+    return word < 0 ? NM_WAIT_TIMEOUT : (uint64_t)word;
+}
+
+unsigned nm_drain(uint64_t chan) {
+    unsigned n = 0;
+    uint64_t badge;
+    while (nomad_ipc_try_recv(chan, NOMAD_CAP_OWNED, &badge) >= 0 && n < 4096)
+        n++;
+    return n;
+}
+
 void nm_log(const char *line) {
     char buf[32];
     size_t n = strlen(line);
@@ -296,9 +328,37 @@ int nm_seat_subscribe(struct nm_seat *seat, uint64_t door, uint64_t session_va, 
     return 0;
 }
 
+int nm_seat_wake(struct nm_seat *seat, struct nm_waiter *w, uint64_t bit) {
+    if (seat->capacity == 0)
+        return -1;
+    int64_t lane = nomad_ipc_channel_create(2);
+    if (lane < 0)
+        return -2;
+    int64_t sender = nomad_cap_mint((uint64_t)lane, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, 0);
+    if (sender < 0) {
+        (void)nomad_cap_destroy_owned((uint64_t)lane);
+        return -3;
+    }
+    uint64_t data[4], caps[4], reply[4];
+    struct nm_input_set_wake_request req = {.tag = 3, .wake = (uint64_t)sender};
+    nm_input_set_wake_request_encode(&req, data, caps);
+    if (nm_session_call(&seat->owner, data, caps, nullptr, reply, nullptr) != 0 || reply[1] != NM_INPUT_OK) {
+        (void)nomad_cap_destroy_owned((uint64_t)lane);
+        return -4;
+    }
+    if (nm_waiter_watch(w, (uint64_t)lane, 1, bit) < 0) {
+        (void)nomad_cap_destroy_owned((uint64_t)lane);
+        return -5;
+    }
+    seat->wake = (uint64_t)lane;
+    return 0;
+}
+
 size_t nm_seat_poll(struct nm_seat *seat, struct nm_input_event *out, size_t max) {
     if (seat->capacity == 0)
         return 0;
+    if (seat->wake)
+        (void)nm_drain(seat->wake);
     uint64_t *ctl = (uint64_t *)(uintptr_t)(seat->ring_va + EVENT_CTL);
     uint64_t tail = __atomic_load_n(&ctl[1], __ATOMIC_RELAXED);
     uint64_t head = __atomic_load_n(&ctl[0], __ATOMIC_SEQ_CST);

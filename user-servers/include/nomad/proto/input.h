@@ -228,6 +228,15 @@ extern "C" {
  */
 #define NM_INPUT_OP_INJECT_KICK UINT64_C(9)
 /*
+ * A subscriber's wake lane (2026-12-08): a send-only channel ref
+ * (moved). After records land in the caller's client ring the server
+ * sends one word into it (`IPC_TRY_SEND`; a full lane already holds
+ * a wake), so the consumer sleeps on its own handle
+ * (`IPC_CHANNEL_NOTIFY`) instead of polling the ring. Repeating
+ * replaces the lane; E_REFUSED without an open ring.
+ */
+#define NM_INPUT_OP_SET_WAKE UINT64_C(10)
+/*
  * Admin: hand the seat to a new owner. The old owner receives a
  * FLAG_LEAVE frame of synthetic releases; the new one a FLAG_ENTER
  * frame with the pressed snapshot.
@@ -287,6 +296,7 @@ static inline bool nm_input_known_opcode(uint64_t opcode) {
     case NM_INPUT_OP_UNGRAB:
     case NM_INPUT_OP_CREATE_VIRTUAL:
     case NM_INPUT_OP_INJECT_KICK:
+    case NM_INPUT_OP_SET_WAKE:
     case NM_INPUT_OP_SEAT_ASSIGN:
     case NM_INPUT_OP_MINT_OBSERVER:
     case NM_INPUT_OP_DEVICE_ENABLE:
@@ -1318,6 +1328,62 @@ static inline void nm_input_inject_kick_reply_encode(const struct nm_input_injec
 }
 
 static inline void nm_input_inject_kick_reply_decode(struct nm_input_inject_kick_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * A subscriber's wake lane (2026-12-08): a send-only channel ref
+ * (moved). After records land in the caller's client ring the server
+ * sends one word into it (`IPC_TRY_SEND`; a full lane already holds
+ * a wake), so the consumer sleeps on its own handle
+ * (`IPC_CHANNEL_NOTIFY`) instead of polling the ring. Repeating
+ * replaces the lane; E_REFUSED without an open ring.
+ */
+struct nm_input_set_wake_request {
+    uint64_t tag;
+    /*
+     * A capability.
+     */
+    uint64_t wake;
+};
+
+static inline void nm_input_set_wake_request_encode(const struct nm_input_set_wake_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_INPUT_OP_SET_WAKE;
+    data[1] = m->tag;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = m->wake;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_input_set_wake_request_decode(struct nm_input_set_wake_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_INPUT_OP_SET_WAKE) return false;
+    m->tag = data[1];
+    m->wake = caps[0];
+    return true;
+}
+
+struct nm_input_set_wake_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_input_set_wake_reply_encode(const struct nm_input_set_wake_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_input_set_wake_reply_decode(struct nm_input_set_wake_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     (void)caps;

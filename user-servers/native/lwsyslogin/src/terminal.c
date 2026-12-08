@@ -321,6 +321,21 @@ static void draw_cell(struct gfx_surface *surface, int x, int y, uint64_t cell, 
     }
 }
 
+int64_t lw_terminal_watch(struct lw_terminal *term, struct nm_waiter *w, uint64_t bit) {
+    return nm_waiter_watch(w, term->door, 1, bit);
+}
+
+unsigned lw_terminal_next_ms(const struct lw_terminal *term) {
+    uint64_t now = (uint64_t)nomad_time_now() / term->ticks_per_ms;
+    unsigned next = (unsigned)(500 - now % 500); /* the blink's next edge */
+    if (term->last_bell && now - term->last_bell < 100) {
+        unsigned bell = (unsigned)(100 - (now - term->last_bell));
+        if (bell < next)
+            next = bell;
+    }
+    return next ? next : 1;
+}
+
 bool lw_terminal_draw(struct lw_terminal *term, struct gfx_surface *surface) {
     uint64_t now = (uint64_t)nomad_time_now() / term->ticks_per_ms;
     bool blink = (now / 500 & 1) != 0;

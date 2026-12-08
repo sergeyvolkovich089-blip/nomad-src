@@ -25,9 +25,10 @@
 ///
 /// After publishing, the client sends EVENT_KICK when it swapped
 /// `kick_pending` from 0 to 1; the provider clears it before draining.
-/// A full ring makes the client wait for `tail` to move (v1: by
-/// polling; the provider drains at least every 20 ms while the program
-/// runs). The provider ends the session on the first malformed record.
+/// A full ring makes the client wait for `tail` to move: it sets
+/// `room_wanted` and sleeps on its reply channel; the provider, after
+/// it moved `tail`, swaps `room_wanted` from 1 to 0 and sends ROOM_WORD
+/// on the reply channel (2026-12-08; no polling on either side). The provider ends the session on the first malformed record.
 ///
 /// A table is TABLE (its header row), then ROW records, then END. The
 /// provider may cap a table's rows; rows past the cap are dropped and
@@ -47,6 +48,9 @@ const RING_MAGIC: u64 = 0x3130_4441_5044_4D4E;
 const DATA_OFFSET: usize = 4096;
 /// The ring frame's order (64 KiB).
 const RING_ORDER: usize = 4;
+/// The provider's word on the client's reply channel: `tail` moved
+/// while the client waited for room.
+const ROOM_WORD: u64 = 0x524F4F4D;
 /// The largest record, header included.
 const RECORD_MAX: usize = 4096;
 /// The most columns a table has.
@@ -104,6 +108,9 @@ struct RingHeader size 64 {
     /// Nonzero once the provider stopped reading (the user logged off,
     /// a malformed record): the client drops further output.
     @36 closed: u32;
+    /// Set by a client waiting for room; the provider clears it and
+    /// sends ROOM_WORD.
+    @40 room_wanted: u32;
 }
 
 /// A record's header; the payload follows.

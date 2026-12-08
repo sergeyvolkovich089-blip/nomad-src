@@ -33,7 +33,7 @@ use crate::watch::{KILL_WORD, WatchRefusal, Watches};
 
 /// How many parked `WAIT`s the manager tracks (one per parking caller
 /// — the waits are the CALLER's words; the budget is the honest v1).
-pub const WAITS_MAX: usize = 4;
+pub const WAITS_MAX: usize = 64;
 
 /// One registered parked wait: the badge that asked, the pid it waits
 /// on (`0` = any child of the brand), and the **wake handle** the
@@ -67,14 +67,19 @@ impl PendingWaits {
         }
     }
 
-    /// Registers a parked wait (a full table answers `false` — the
-    /// caller falls back to the poll cadence, the honest word).
-    pub fn register(&mut self, brand: u64, pid: u64, wake: u64) -> bool {
+    /// Registers (or re-arms) a parked wait. A caller re-arming the same
+    /// (brand, pid) replaces its row — an event loop re-arms after each
+    /// wake without filling the table. `Ok(Some(old))` — the replaced
+    /// wake handle, the caller drops it; `Err(())` — the table is full.
+    pub fn register(&mut self, brand: u64, pid: u64, wake: u64) -> Result<Option<u64>, ()> {
+        if let Some(w) = self.rows.iter_mut().flatten().find(|w| w.brand == brand && w.pid == pid) {
+            return Ok(Some(core::mem::replace(&mut w.wake, wake)));
+        }
         let Some(slot) = self.rows.iter_mut().find(|r| r.is_none()) else {
-            return false;
+            return Err(());
         };
         *slot = Some(PendingWait { brand, pid, wake });
-        true
+        Ok(None)
     }
 
     /// The rows a death of `pid` wakes (the dead pid's own row, and the
@@ -407,6 +412,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     for (wake, badge) in state.waits.wakees_of(app.pid) {
                         let _ = seam.wake(wake, badge);
                         state.waits.retire(wake);
+                        let _ = seam.cap_drop(wake);
                     }
                     Reply::killed(req.tag)
                 }
@@ -447,6 +453,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                         for (wake, badge) in state.waits.wakees_of(app.pid) {
                             let _ = seam.wake(wake, badge);
                             state.waits.retire(wake);
+                            let _ = seam.cap_drop(wake);
                         }
                         Reply::killed(req.tag)
                     }
@@ -495,6 +502,9 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 Some(app) => {
                     let word = app.exit.unwrap_or(0);
                     state.registry.remove_by_pid(app.pid);
+                    if req.caps[0] != VOID_CAP {
+                        let _ = seam.cap_drop(req.caps[0]); // no park to arm
+                    }
                     Reply::waited(req.tag, 1, word)
                 }
                 None if req.arg != 0 && state.registry.resolve(brand, req.arg).is_none() => {
@@ -504,13 +514,24 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 None => {
                     // The child lives: the park registration when the
                     // wake handle rode the request — else the poll word.
-                    if req.arg2 & PM_WAIT_FLAG_PARK != 0
-                        && req.caps[0] != VOID_CAP
-                        && state.waits.register(brand, req.arg, req.caps[0])
-                    {
-                        Reply::waited(req.tag, 0, PM_WAIT_PARKED)
-                    } else {
-                        Reply::waited(req.tag, 0, 0)
+                    let parked = req.arg2 & PM_WAIT_FLAG_PARK != 0 && req.caps[0] != VOID_CAP;
+                    match parked.then(|| state.waits.register(brand, req.arg, req.caps[0])) {
+                        Some(Ok(old)) => {
+                            if let Some(old) = old {
+                                let _ = seam.cap_drop(old);
+                            }
+                            Reply::waited(req.tag, 0, PM_WAIT_PARKED)
+                        }
+                        Some(Err(())) => {
+                            let _ = seam.cap_drop(req.caps[0]);
+                            Reply::waited(req.tag, 0, 0)
+                        }
+                        None => {
+                            if req.caps[0] != VOID_CAP {
+                                let _ = seam.cap_drop(req.caps[0]);
+                            }
+                            Reply::waited(req.tag, 0, 0)
+                        }
                     }
                 }
             }
@@ -602,6 +623,20 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
 
 #[cfg(test)]
 mod tests {
+    /// 2026-12-08: an event loop re-arms its wait after every wake — the
+    /// same (brand, pid) replaces its row and hands the old wake back.
+    #[test]
+    fn re_arming_a_wait_replaces_its_row() {
+        let mut w = super::PendingWaits::new();
+        assert_eq!(w.register(0xAA, 7, 0x51), Ok(None));
+        assert_eq!(w.register(0xAA, 7, 0x52), Ok(Some(0x51)), "the old wake is the caller's to drop");
+        assert_eq!(w.wakees_of(7), alloc::vec![(0x52, 7)], "one row, the newest wake");
+        for i in 1..super::WAITS_MAX as u64 {
+            assert_eq!(w.register(0xBB, 100 + i, i), Ok(None));
+        }
+        assert_eq!(w.register(0xCC, 1, 1), Err(()), "a full table refuses");
+    }
+
     extern crate std;
 
     use super::*;
@@ -1472,7 +1507,7 @@ mod tests {
         );
         // SIGKILL routes the destroy lever: the row retires, the parked
         // waiters wake (the badge the dead pid).
-        perm.waits.register(0xAA, pid, 0x55);
+        perm.waits.register(0xAA, pid, 0x55).unwrap();
         let kill = Request {
             opcode: PM_OP_SIGNAL,
             tag: 5,

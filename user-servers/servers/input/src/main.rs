@@ -271,6 +271,11 @@ fn bring_up_tranche(tranche_va: usize) -> Option<InputAuthority> {
 struct ClientSlot {
     badge: u64,
     ring: EventFrame,
+    /// The subscriber's wake lane (SET_WAKE): a send-only channel ref,
+    /// `VOID_CAP` while none.
+    wake: u64,
+    /// Records landed since the last wake.
+    dirty: bool,
 }
 
 /// One source ring slot: the device it drains and its mapped ring
@@ -464,6 +469,23 @@ impl RealWorld {
     /// Sends the staged OUTPUT relays (the request-boundary
     /// discipline — see the module docs). A dead driver's word drops;
     /// its death arrives by the ledger (the hot-plug round).
+    /// Kick every subscriber whose ring gained records (one word per
+    /// batch; a full lane already holds a wake, a dead one is the
+    /// subscriber's own business — its ring reaps with its session).
+    fn flush_wakes(&mut self) {
+        for client in self.client_slots.iter_mut().flatten() {
+            if !client.dirty || client.wake == VOID_CAP {
+                continue;
+            }
+            client.dirty = false;
+            let _ = nomad::ipc::ipc_try_send(
+                nomad::caps::handle_of(client.wake),
+                nomad::caps::kind_of(client.wake),
+                1,
+            );
+        }
+    }
+
     fn drain_outbox(&mut self) {
         if self.outbox.is_empty() {
             return;
@@ -487,21 +509,23 @@ impl RealWorld {
 
 impl Sinks for RealWorld {
     fn deliver(&mut self, badge: u64, ev: &Event) -> bool {
-        let Some(slot) = self.client_slots.iter().find(|s| {
+        let Some(slot) = self.client_slots.iter_mut().find(|s| {
             s.as_ref().is_some_and(|c| c.badge == badge)
         }) else {
             return false;
         };
-        // SAFETY: the slot's ring is mapped for its whole life.
-        let ring = match slot.as_ref() {
-            Some(c) => c.ring.ring(),
-            None => return false,
+        let Some(client) = slot.as_mut() else {
+            return false;
         };
+        // SAFETY: the slot's ring is mapped for its whole life.
+        let ring = client.ring.ring();
         let mut rec = [0u8; Event::LEN];
-        match ev.encode_into(&mut rec) {
+        let written = match ev.encode_into(&mut rec) {
             Some(_) => matches!(ring.write_record(&rec), Ok(true)),
             None => false,
-        }
+        };
+        client.dirty |= written;
+        written
     }
 }
 
@@ -591,7 +615,8 @@ impl World for RealWorld {
             self.burn(cap);
             return Err(inputabi::INPUT_E_NO_MEMORY);
         };
-        if self.client_slots[slot].take().is_some() {
+        if let Some(old) = self.client_slots[slot].take() {
+            self.burn(old.wake);
             self.unmap(CLIENT_RINGS_BASE + (slot as u64) * RING_SPAN as u64, RING_SPAN / PAGE);
         }
         let va = CLIENT_RINGS_BASE + (slot as u64) * RING_SPAN as u64;
@@ -614,7 +639,23 @@ impl World for RealWorld {
         // The conveyed cap is spent: the mapping is the stream, the
         // client holds its own end.
         self.burn(cap);
-        self.client_slots[slot] = Some(ClientSlot { badge, ring });
+        self.client_slots[slot] = Some(ClientSlot { badge, ring, wake: VOID_CAP, dirty: false });
+        Ok(())
+    }
+
+    fn set_client_wake(&mut self, badge: u64, cap: u64) -> Result<(), u64> {
+        let Some(client) = self
+            .client_slots
+            .iter_mut()
+            .find_map(|s| s.as_mut().filter(|c| c.badge == badge))
+        else {
+            self.burn(cap);
+            return Err(inputabi::INPUT_E_REFUSED);
+        };
+        let old = core::mem::replace(&mut client.wake, cap);
+        // Records already waiting: the first wake goes out at the next flush.
+        client.dirty = true;
+        self.burn(old);
         Ok(())
     }
 
@@ -622,7 +663,8 @@ impl World for RealWorld {
         let Some(slot) = self.client_slots.iter().position(|s| s.as_ref().is_some_and(|c| c.badge == badge)) else {
             return;
         };
-        if self.client_slots[slot].take().is_some() {
+        if let Some(old) = self.client_slots[slot].take() {
+            self.burn(old.wake);
             self.unmap(CLIENT_RINGS_BASE + (slot as u64) * RING_SPAN as u64, RING_SPAN / PAGE);
         }
     }
@@ -882,18 +924,21 @@ impl Handler for Composition<'_> {
     fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Reply {
         self.world.drain_outbox();
         let mut inner = InputHandler { server: &mut *self.server, world: &mut *self.world };
-        match Handler::request(&mut inner, badge, data, caps) {
+        let reply = match Handler::request(&mut inner, badge, data, caps) {
             Reply::Sync { r0, data, caps } if caps != [VOID_CAP; 4] => {
                 Reply::Transfer { r0, data, caps }
             }
             other => other,
-        }
+        };
+        self.world.flush_wakes();
+        reply
     }
 
     fn notify(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) {
         self.world.drain_outbox();
         let mut inner = InputHandler { server: &mut *self.server, world: &mut *self.world };
         Handler::notify(&mut inner, badge, data, caps);
+        self.world.flush_wakes();
     }
 
     fn irq(&mut self, line: u64) {
@@ -903,6 +948,7 @@ impl Handler for Composition<'_> {
             self.world.on_catalog_word();
         }
         self.world.drain_outbox();
+        self.world.flush_wakes();
     }
 
     fn connected(&mut self, _badge: u64) {

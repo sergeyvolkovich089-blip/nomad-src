@@ -28,9 +28,10 @@
 //!
 //! After publishing, the client sends EVENT_KICK when it swapped
 //! `kick_pending` from 0 to 1; the provider clears it before draining.
-//! A full ring makes the client wait for `tail` to move (v1: by
-//! polling; the provider drains at least every 20 ms while the program
-//! runs). The provider ends the session on the first malformed record.
+//! A full ring makes the client wait for `tail` to move: it sets
+//! `room_wanted` and sleeps on its reply channel; the provider, after
+//! it moved `tail`, swaps `room_wanted` from 1 to 0 and sends ROOM_WORD
+//! on the reply channel (2026-12-08; no polling on either side). The provider ends the session on the first malformed record.
 //!
 //! A table is TABLE (its header row), then ROW records, then END. The
 //! provider may cap a table's rows; rows past the cap are dropped and
@@ -50,6 +51,9 @@ pub const PAD_RING_MAGIC: u64 = 0x3130_4441_5044_4d4e;
 pub const PAD_DATA_OFFSET: usize = 4096;
 /// The ring frame's order (64 KiB).
 pub const PAD_RING_ORDER: usize = 4;
+/// The provider's word on the client's reply channel: `tail` moved
+/// while the client waited for room.
+pub const PAD_ROOM_WORD: u64 = 0x524f_4f4d;
 /// The largest record, header included.
 pub const PAD_RECORD_MAX: usize = 4096;
 /// The most columns a table has.
@@ -122,6 +126,7 @@ pub mod ops {
 /// `[24..32]` `tail`
 /// `[32..36]` `kick_pending`
 /// `[36..40]` `closed`
+/// `[40..44]` `room_wanted`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingHeader {
     pub magic: u64,
@@ -136,6 +141,9 @@ pub struct RingHeader {
     /// Nonzero once the provider stopped reading (the user logged off,
     /// a malformed record): the client drops further output.
     pub closed: u32,
+    /// Set by a client waiting for room; the provider clears it and
+    /// sends ROOM_WORD.
+    pub room_wanted: u32,
 }
 
 impl Default for RingHeader {
@@ -145,7 +153,7 @@ impl Default for RingHeader {
 }
 
 impl RingHeader {
-    pub const ZERO: Self = Self { magic: 0, version: 0, capacity: 0, head: 0, tail: 0, kick_pending: 0, closed: 0 };
+    pub const ZERO: Self = Self { magic: 0, version: 0, capacity: 0, head: 0, tail: 0, kick_pending: 0, closed: 0, room_wanted: 0 };
     /// The largest encoding.
     pub const LEN: usize = 64;
 
@@ -167,6 +175,7 @@ impl RingHeader {
         out[24..32].copy_from_slice(&self.tail.to_le_bytes());
         out[32..36].copy_from_slice(&self.kick_pending.to_le_bytes());
         out[36..40].copy_from_slice(&self.closed.to_le_bytes());
+        out[40..44].copy_from_slice(&self.room_wanted.to_le_bytes());
         Some(len)
     }
 
@@ -181,6 +190,7 @@ impl RingHeader {
         value.tail = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?);
         value.kick_pending = u32::from_le_bytes(bytes.get(32..36)?.try_into().ok()?);
         value.closed = u32::from_le_bytes(bytes.get(36..40)?.try_into().ok()?);
+        value.room_wanted = u32::from_le_bytes(bytes.get(40..44)?.try_into().ok()?);
         bytes.get(..Self::LEN)?;
         Some(value)
     }

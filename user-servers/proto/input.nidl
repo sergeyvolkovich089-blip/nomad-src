@@ -327,6 +327,18 @@ op INJECT_KICK = 9 {
     }
 }
 
+/// A subscriber's wake lane (2026-12-08): a send-only channel ref
+/// (moved). After records land in the caller's client ring the server
+/// sends one word into it (`IPC_TRY_SEND`; a full lane already holds
+/// a wake), so the consumer sleeps on its own handle
+/// (`IPC_CHANNEL_NOTIFY`) instead of polling the ring. Repeating
+/// replaces the lane; E_REFUSED without an open ring.
+op SET_WAKE = 10 {
+    request {
+        cap0 wake: cap;
+    }
+}
+
 /// Admin: hand the seat to a new owner. The old owner receives a
 /// FLAG_LEAVE frame of synthetic releases; the new one a FLAG_ENTER
 /// frame with the pressed snapshot.

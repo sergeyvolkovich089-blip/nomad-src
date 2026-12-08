@@ -68,6 +68,10 @@ pub trait World: crate::core::Sinks + crate::core::Clock + crate::core::Outputs 
     fn adopt_client_ring(&mut self, badge: u64, cap: u64) -> Result<(), u64>;
     /// Drop a badge's client ring (its subscription died).
     fn drop_client_ring(&mut self, badge: u64);
+    /// Install a badge's wake lane (SET_WAKE): a send-only channel ref,
+    /// kicked after records land in its ring. `Err` — no open ring
+    /// (the cap is burnt either way).
+    fn set_client_wake(&mut self, badge: u64, cap: u64) -> Result<(), u64>;
     /// Map and **attach** a conveyed source ring under `device`
     /// (the producer stamped it — [`nomad::ring::EventFrame::attach`]).
     fn adopt_source_ring(&mut self, device: u32, cap: u64) -> Result<(), u64>;
@@ -255,6 +259,16 @@ impl InputServer {
                 self.kick(badge, req.device as u32, world);
                 Flow::Silent
             }
+            INPUT_OP_SET_WAKE => {
+                let Some(req) = SetWakeRequest::decode(data, caps) else {
+                    return Flow::Reply([tag, INPUT_E_BAD_OPCODE, 0, 0], [VOID; 4]);
+                };
+                let status = match world.set_client_wake(badge, req.wake) {
+                    Ok(()) => INPUT_OK,
+                    Err(code) => code,
+                };
+                self.reply(SetWakeReply { tag, status })
+            }
             INPUT_OP_SEAT_ASSIGN => {
                 let Some(req) = SeatAssignRequest::decode(data, caps) else {
                     return Flow::Reply([tag, INPUT_E_BAD_OPCODE, 0, 0], [VOID; 4]);
@@ -388,6 +402,7 @@ macro_rules! reply_encode {
 
 reply_encode!(
     OpenSeatReply,
+    SetWakeReply,
     ListDevicesReply,
     DescribeReply,
     QueryStateReply,
@@ -450,6 +465,7 @@ mod tests {
         badges: Vec<(u64, u64)>,
         /// The client rings that stood (badge, cap), in order.
         client_rings: Vec<(u64, u64)>,
+        wakes: Vec<(u64, u64)>,
         /// The source rings that stood (device, cap).
         source_rings: Vec<(u32, u64)>,
         /// The devices a drain answers for: (device, records).
@@ -500,6 +516,14 @@ mod tests {
         }
         fn drop_client_ring(&mut self, badge: u64) {
             self.client_rings.retain(|(b, _)| *b != badge);
+        }
+        fn set_client_wake(&mut self, badge: u64, cap: u64) -> Result<(), u64> {
+            if !self.client_rings.iter().any(|(b, _)| *b == badge) {
+                return Err(INPUT_E_REFUSED);
+            }
+            self.wakes.retain(|(b, _)| *b != badge);
+            self.wakes.push((badge, cap));
+            Ok(())
         }
         fn adopt_source_ring(&mut self, device: u32, cap: u64) -> Result<(), u64> {
             self.source_rings.retain(|(d, _)| *d != device);
@@ -599,6 +623,19 @@ mod tests {
         assert_eq!(data, [10, INPUT_OK, 1, 0], "the epoch after one assign");
         assert_eq!(caps, [VOID, VOID, VOID, VOID]);
         assert!(world.client_rings.contains(&(0xBEEF, 0x333)));
+        // SET_WAKE (2026-12-08): the open ring's badge installs its lane.
+        let (data, caps) = req(INPUT_OP_SET_WAKE, 11, 0, 0, [0x444, VOID, VOID, VOID]);
+        assert!(matches!(
+            server.dispatch(0xBEEF, &data, &caps, &mut world),
+            Flow::Reply([11, INPUT_OK, _, _], _)
+        ));
+        assert!(world.wakes.contains(&(0xBEEF, 0x444)));
+        // A badge without a ring is refused.
+        let (data, caps) = req(INPUT_OP_SET_WAKE, 12, 0, 0, [0x445, VOID, VOID, VOID]);
+        assert!(matches!(
+            server.dispatch(0xF00D, &data, &caps, &mut world),
+            Flow::Reply([12, INPUT_E_REFUSED, _, _], _)
+        ));
         // A kick: the source ring's records route to the owner's ring.
         world.sources.push((
             id,

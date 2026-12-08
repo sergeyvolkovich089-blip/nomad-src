@@ -8,34 +8,41 @@
 #define RING_BYTES ((size_t)4096 << NM_PAD_RING_ORDER)
 /* A console that does not drain for this long is gone: give up. */
 #define STALL_MS 5000u
-#define WAIT_MS 2u
 
 struct console {
     uint64_t door;
-    const uint64_t *tail; /* RingHeader.tail */
-    uint64_t last_tail;
-    unsigned stalled_ms;
+    uint64_t reply; /* our reply channel: the console's ROOM_WORD lands here */
+    struct pad_ring ring;
+    struct nm_waiter waiter;
 };
 
 static struct console console;
 
 static void kick(void *ctx) {
     struct console *c = ctx;
-    /* A full channel already holds a kick; the console also polls. */
+    /* A full channel already holds a kick. */
     (void)nomad_ipc_try_send(c->door, NOMAD_CAP_REF, NM_PAD_OP_EVENT_KICK);
 }
 
+/* The ring is full: sleep until the console moves tail (its ROOM_WORD
+ * wakes us), at most STALL_MS of silence. */
 static bool wait_room(void *ctx) {
     struct console *c = ctx;
-    uint64_t tail = __atomic_load_n(c->tail, __ATOMIC_ACQUIRE);
-    if (tail != c->last_tail) {
-        c->last_tail = tail;
-        c->stalled_ms = 0;
-    } else if ((c->stalled_ms += WAIT_MS) >= STALL_MS) {
-        return false;
+    const uint64_t *tailp = (const uint64_t *)(c->ring.base + 24);
+    uint64_t before = __atomic_load_n(tailp, __ATOMIC_ACQUIRE);
+    uint64_t deadline = nm_deadline_ms(STALL_MS);
+    for (;;) {
+        /* Flag first, then look: a drain between the two is seen here,
+         * a drain after sends ROOM_WORD. */
+        if (pad_ring_want_room(&c->ring) != before)
+            return true;
+        uint64_t bits = nm_waiter_wait(&c->waiter, deadline);
+        (void)nm_drain(c->reply);
+        if (__atomic_load_n(tailp, __ATOMIC_ACQUIRE) != before)
+            return true;
+        if (bits & NM_WAIT_TIMEOUT)
+            return false;
     }
-    nm_sleep_ms(WAIT_MS);
-    return true;
 }
 
 int pad_console_open(struct pad *p, uint64_t ring_va) {
@@ -70,10 +77,14 @@ int pad_console_open(struct pad *p, uint64_t ring_va) {
         nm_unmap(ring_va, RING_BYTES);
         goto out;
     }
-    console = (struct console){.door = e->handle, .tail = (const uint64_t *)(uintptr_t)(ring_va + 24)};
-    console.last_tail = __atomic_load_n(console.tail, __ATOMIC_RELAXED);
+    console = (struct console){.door = e->handle, .reply = (uint64_t)reply, .ring = ring};
+    if (nm_waiter_init(&console.waiter) != 0 || nm_waiter_watch(&console.waiter, (uint64_t)reply, 1, 1) < 0) {
+        nm_unmap(ring_va, RING_BYTES);
+        goto out;
+    }
     pad_open_wire(p, ring, (struct pad_wire_io){kick, wait_room, &console});
-    rc = 0;
+    /* The reply channel stays: it is the room lane. */
+    return 0;
 out:
     (void)nomad_ipc_channel_close((uint64_t)reply, NOMAD_CAP_OWNED);
     (void)nomad_cap_destroy_owned((uint64_t)reply);

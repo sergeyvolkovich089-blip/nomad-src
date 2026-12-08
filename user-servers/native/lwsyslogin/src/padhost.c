@@ -15,6 +15,7 @@
 
 struct lw_padhost {
     uint64_t badge, door, frame;
+    uint64_t reply; /* the client's reply lane (a WRITE ref): ROOM_WORD goes here */
     struct pad_ring ring;
     struct pad_reader rd;
     bool opened, closed;
@@ -51,32 +52,40 @@ int64_t lw_padhost_sender(const struct lw_padhost *h) {
     return nomad_cap_mint(h->door, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, h->badge);
 }
 
-static void open_client(struct lw_padhost *h, uint64_t reply, uint64_t version) {
+static bool open_client(struct lw_padhost *h, uint64_t reply, uint64_t version) {
     nomad_cap_info_t info;
     if (nomad_cap_info(reply, NOMAD_CAP_REF, &info, sizeof info) < 0 || info.object_type != NOMAD_KOBJ_CHANNEL ||
         !(info.rights_kind & NOMAD_RIGHT_WRITE))
-        return;
+        return false;
     if (version != NM_PAD_VERSION) {
         (void)nomad_ipc_try_send(reply, NOMAD_CAP_REF, NM_PAD_E_VERSION);
-        return;
+        return false;
     }
     if (h->opened || h->closed) {
         (void)nomad_ipc_try_send(reply, NOMAD_CAP_REF, NM_PAD_E_BUSY);
-        return;
+        return false;
     }
     int64_t ring = nomad_cap_mint(h->frame, NOMAD_CAP_OWNED,
                                   NOMAD_RIGHT_READ | NOMAD_RIGHT_WRITE | NOMAD_RIGHT_MAP | NOMAD_RIGHT_TRANSFER, 0);
     if (ring < 0) {
         (void)nomad_ipc_try_send(reply, NOMAD_CAP_REF, NM_PAD_E_NO_MEMORY);
-        return;
+        return false;
     }
     if (nomad_ipc_try_send(reply, NOMAD_CAP_REF, NM_PAD_OK) < 0 ||
         nomad_syscall6(NOMAD_SYS_IPC_TRY_SEND, reply, NOMAD_CAP_REF, h->ring.capacity, (uint64_t)ring,
                        NOMAD_CAP_REF, 0) < 0) {
         (void)nomad_cap_destroy((uint64_t)ring);
-        return;
+        return false;
     }
     h->opened = true;
+    h->reply = reply; /* kept: the room lane */
+    return true;
+}
+
+/* Tail moved (or the session ended): wake a producer waiting for room. */
+static void room(struct lw_padhost *h) {
+    if (h->reply && pad_ring_room_claim(&h->ring))
+        (void)nomad_ipc_try_send(h->reply, NOMAD_CAP_REF, NM_PAD_ROOM_WORD);
 }
 
 void lw_padhost_service(struct lw_padhost *h, struct pad *out) {
@@ -94,8 +103,8 @@ void lw_padhost_service(struct lw_padhost *h, struct pad *out) {
         if (word < 0)
             break;
         if (badge == h->badge) {
-            if (((uint64_t)word & 255) == NM_PAD_OP_OPEN && cap[0] == 1)
-                open_client(h, cap[1], (uint64_t)word >> 8);
+            if (((uint64_t)word & 255) == NM_PAD_OP_OPEN && cap[0] == 1 && open_client(h, cap[1], (uint64_t)word >> 8))
+                cap[0] = 0; /* the reply ref is the session's now */
             if (word == (int64_t)NM_PAD_OP_CLOSE && cap[0] == 0)
                 h->closed = true;
             /* EVENT_KICK only wakes us: the drain below polls anyway. */
@@ -103,8 +112,12 @@ void lw_padhost_service(struct lw_padhost *h, struct pad *out) {
         if (cap[0] == 1)
             (void)nomad_cap_destroy(cap[1]);
     }
-    if (h->opened && !h->rd.broken)
-        (void)pad_wire_take(&h->ring, &h->rd, out, BATCH);
+    if (h->opened && !h->rd.broken && pad_wire_take(&h->ring, &h->rd, out, BATCH) != 0)
+        room(h);
+}
+
+int64_t lw_padhost_watch(struct lw_padhost *h, struct nm_waiter *w, uint64_t bit) {
+    return nm_waiter_watch(w, h->door, 1, bit);
 }
 
 void lw_padhost_destroy(struct lw_padhost *h, struct pad *out) {
@@ -114,6 +127,10 @@ void lw_padhost_destroy(struct lw_padhost *h, struct pad *out) {
         for (unsigned i = 0; i < 64 && pad_wire_take(&h->ring, &h->rd, out, BATCH) > 0; ++i) {}
     if (h->opened && !h->rd.broken)
         pad_reader_finish(&h->ring, &h->rd, out);
+    if (h->opened)
+        room(h); /* a producer asleep on a full ring sees `closed` */
+    if (h->reply)
+        (void)nomad_cap_destroy(h->reply);
     nm_unmap(RING_VA, RING_BYTES);
     (void)nomad_cap_destroy_owned(h->frame);
     (void)nomad_ipc_channel_close(h->door, NOMAD_CAP_OWNED);

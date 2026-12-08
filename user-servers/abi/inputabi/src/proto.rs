@@ -148,6 +148,13 @@ pub const INPUT_OP_CREATE_VIRTUAL: u64 = 8;
 /// landed in the virtual device's ring. The driver plane's
 /// EVENT_KICK, but the badge is the injector's role word.
 pub const INPUT_OP_INJECT_KICK: u64 = 9;
+/// A subscriber's wake lane (2026-12-08): a send-only channel ref
+/// (moved). After records land in the caller's client ring the server
+/// sends one word into it (`IPC_TRY_SEND`; a full lane already holds
+/// a wake), so the consumer sleeps on its own handle
+/// (`IPC_CHANNEL_NOTIFY`) instead of polling the ring. Repeating
+/// replaces the lane; E_REFUSED without an open ring.
+pub const INPUT_OP_SET_WAKE: u64 = 10;
 /// Admin: hand the seat to a new owner. The old owner receives a
 /// FLAG_LEAVE frame of synthetic releases; the new one a FLAG_ENTER
 /// frame with the pressed snapshot.
@@ -180,10 +187,10 @@ pub const INPUT_OP_OUTPUT: u64 = 44;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 18] = [super::INPUT_OP_OPEN_SEAT, super::INPUT_OP_LIST_DEVICES, super::INPUT_OP_DESCRIBE, super::INPUT_OP_QUERY_STATE, super::INPUT_OP_SET_OUTPUT, super::INPUT_OP_GRAB, super::INPUT_OP_UNGRAB, super::INPUT_OP_CREATE_VIRTUAL, super::INPUT_OP_INJECT_KICK, super::INPUT_OP_SEAT_ASSIGN, super::INPUT_OP_MINT_OBSERVER, super::INPUT_OP_DEVICE_ENABLE, super::INPUT_OP_SET_SAS, super::INPUT_OP_OPEN_SOURCE, super::INPUT_OP_REGISTER, super::INPUT_OP_UNREGISTER, super::INPUT_OP_EVENT_KICK, super::INPUT_OP_OUTPUT];
+    pub const ALL: [u64; 19] = [super::INPUT_OP_OPEN_SEAT, super::INPUT_OP_LIST_DEVICES, super::INPUT_OP_DESCRIBE, super::INPUT_OP_QUERY_STATE, super::INPUT_OP_SET_OUTPUT, super::INPUT_OP_GRAB, super::INPUT_OP_UNGRAB, super::INPUT_OP_CREATE_VIRTUAL, super::INPUT_OP_INJECT_KICK, super::INPUT_OP_SET_WAKE, super::INPUT_OP_SEAT_ASSIGN, super::INPUT_OP_MINT_OBSERVER, super::INPUT_OP_DEVICE_ENABLE, super::INPUT_OP_SET_SAS, super::INPUT_OP_OPEN_SOURCE, super::INPUT_OP_REGISTER, super::INPUT_OP_UNREGISTER, super::INPUT_OP_EVENT_KICK, super::INPUT_OP_OUTPUT];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::INPUT_OP_OPEN_SEAT | super::INPUT_OP_LIST_DEVICES | super::INPUT_OP_DESCRIBE | super::INPUT_OP_QUERY_STATE | super::INPUT_OP_SET_OUTPUT | super::INPUT_OP_GRAB | super::INPUT_OP_UNGRAB | super::INPUT_OP_CREATE_VIRTUAL | super::INPUT_OP_INJECT_KICK | super::INPUT_OP_SEAT_ASSIGN | super::INPUT_OP_MINT_OBSERVER | super::INPUT_OP_DEVICE_ENABLE | super::INPUT_OP_SET_SAS | super::INPUT_OP_OPEN_SOURCE | super::INPUT_OP_REGISTER | super::INPUT_OP_UNREGISTER | super::INPUT_OP_EVENT_KICK | super::INPUT_OP_OUTPUT)
+        matches!(opcode, super::INPUT_OP_OPEN_SEAT | super::INPUT_OP_LIST_DEVICES | super::INPUT_OP_DESCRIBE | super::INPUT_OP_QUERY_STATE | super::INPUT_OP_SET_OUTPUT | super::INPUT_OP_GRAB | super::INPUT_OP_UNGRAB | super::INPUT_OP_CREATE_VIRTUAL | super::INPUT_OP_INJECT_KICK | super::INPUT_OP_SET_WAKE | super::INPUT_OP_SEAT_ASSIGN | super::INPUT_OP_MINT_OBSERVER | super::INPUT_OP_DEVICE_ENABLE | super::INPUT_OP_SET_SAS | super::INPUT_OP_OPEN_SOURCE | super::INPUT_OP_REGISTER | super::INPUT_OP_UNREGISTER | super::INPUT_OP_EVENT_KICK | super::INPUT_OP_OUTPUT)
     }
 }
 
@@ -1100,6 +1107,50 @@ pub mod msg {
     }
 
     impl InjectKickReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// A subscriber's wake lane (2026-12-08): a send-only channel ref
+    /// (moved). After records land in the caller's client ring the server
+    /// sends one word into it (`IPC_TRY_SEND`; a full lane already holds
+    /// a wake), so the consumer sleeps on its own handle
+    /// (`IPC_CHANNEL_NOTIFY`) instead of polling the ring. Repeating
+    /// replaces the lane; E_REFUSED without an open ring.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SetWakeRequest {
+        pub tag: u64,
+        /// A capability.
+        pub wake: u64,
+    }
+
+    impl SetWakeRequest {
+        pub const OPCODE: u64 = INPUT_OP_SET_WAKE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, 0, 0];
+            *caps = [self.wake, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], wake: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SetWakeReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl SetWakeReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
             *data = [self.tag, self.status, 0, 0];
             *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];

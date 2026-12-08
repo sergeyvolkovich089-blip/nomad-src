@@ -48,6 +48,38 @@ void nm_unmap(uint64_t va, uint64_t len);
 /* Sleeps about `ms` milliseconds. */
 void nm_sleep_ms(unsigned ms);
 
+/* --- Waiting on many sources (wait-any) ---------------------------------
+ *
+ * One sleep handle collects every source a loop waits for: channels
+ * bound with nm_waiter_watch (IPC_CHANNEL_NOTIFY — each delivery or
+ * close ORs the source's bit into the handle's word), task deaths
+ * (TASK_EXIT_BIND to w->sync), IRQs. nm_waiter_wait returns the
+ * accumulated bits, or NM_WAIT_TIMEOUT once the deadline passed. A
+ * woken loop drains its sources with try-receives: a bit says "look",
+ * never "exactly one message". */
+
+#define NM_WAIT_TIMEOUT (UINT64_C(1) << 63)
+#define NM_WAIT_FOREVER UINT64_MAX
+
+struct nm_waiter {
+    uint64_t sync; /* the owned sleep handle */
+};
+
+/* 0, or -1 when no handle could be made. */
+int nm_waiter_init(struct nm_waiter *w);
+/* Wakes `w` with `bit` (nonzero, below bit 63) on every delivery into
+ * the channel and on its close. `owned`: the channel cap is owned (else
+ * a reference with READ). 0, or the kernel's negative code. */
+int64_t nm_waiter_watch(struct nm_waiter *w, uint64_t chan, int owned, uint64_t bit);
+/* The bits that woke us (NM_WAIT_TIMEOUT may be among them). `deadline`
+ * is absolute (nm_deadline_ms) or NM_WAIT_FOREVER. */
+uint64_t nm_waiter_wait(struct nm_waiter *w, uint64_t deadline);
+/* The absolute deadline `ms` milliseconds from now. */
+uint64_t nm_deadline_ms(unsigned ms);
+/* Drops every plain word waiting in an owned channel (wake lanes);
+ * returns how many. */
+unsigned nm_drain(uint64_t chan);
+
 /* The kernel log console: one line, cut to the log's budget. */
 void nm_log(const char *line);
 
@@ -88,6 +120,7 @@ struct nm_seat {
     struct nm_session owner;
     uint64_t ring_va; /* the client event ring (order 4) */
     uint64_t capacity;
+    uint64_t wake;    /* the wake lane's receiver (owned), 0 when none */
 };
 
 /* Takes seat0: SEAT_ASSIGN through the admin door (moving one owner
@@ -99,7 +132,13 @@ int nm_seat_open(struct nm_seat *seat, uint64_t admin_door, uint64_t owner_assig
 /* Subscribes without reassigning the seat (e.g. the SAS holder). */
 int nm_seat_subscribe(struct nm_seat *seat, uint64_t door, uint64_t session_va, uint64_t ring_va);
 
-/* Takes up to `max` events from the ring; returns how many. */
+/* Asks srv-input to kick a fresh wake lane after each batch of records
+ * (SET_WAKE) and binds the lane to `w` under `bit`: the loop sleeps in
+ * nm_waiter_wait instead of polling the ring. 0, or a negative step. */
+int nm_seat_wake(struct nm_seat *seat, struct nm_waiter *w, uint64_t bit);
+
+/* Takes up to `max` events from the ring; returns how many (drains the
+ * wake lane first, so a later batch wakes again). */
 size_t nm_seat_poll(struct nm_seat *seat, struct nm_input_event *out, size_t max);
 
 /* --- srv-auth ------------------------------------------------------------ */

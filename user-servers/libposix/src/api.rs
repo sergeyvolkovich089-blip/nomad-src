@@ -3026,7 +3026,31 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if !self.children.iter().any(|c| *c == pid || pid == 0) {
             return Err(Errno::Child);
         }
-        match self.planes.task().wait(pid, nohang) {
+        let got = self.planes.task().wait(pid, nohang);
+        self.reaped(got)
+    }
+
+    /// The event loop's `waitpid` ([`crate::task::TaskPlane::wait_armed`]):
+    /// never blocks; a live child arms a wake on [`Self::wait_handle`].
+    pub fn waitpid_armed(&mut self, pid: u64) -> Result<Option<crate::task::WaitWord>, Errno> {
+        if !self.children.iter().any(|c| *c == pid || pid == 0) {
+            return Err(Errno::Child);
+        }
+        let got = self.planes.task().wait_armed(pid);
+        self.reaped(got)
+    }
+
+    /// The handle armed waits ring (see [`Self::waitpid_armed`]).
+    pub fn wait_handle(&mut self) -> Option<u64> {
+        self.planes.task().wait_handle()
+    }
+
+    /// The reap's bookkeeping, shared by both waits.
+    fn reaped(
+        &mut self,
+        got: Result<Option<crate::task::WaitWord>, Errno>,
+    ) -> Result<Option<crate::task::WaitWord>, Errno> {
+        match got {
             Ok(Some(w)) => {
                 self.children.remove(&w.pid);
                 if let Some(aliases) = self.child_aliases.remove(&w.pid) {
