@@ -236,57 +236,43 @@ mod grant_log {
 /// The child task table: the AS cap → the scheduling context the lift
 /// created (the kill path's lever — nomad kills contexts, not spaces).
 mod tasks {
+    extern crate alloc;
+    use alloc::vec::Vec;
     use core::cell::UnsafeCell;
 
-    const TASKS: usize = 16;
+    /// Every live child's row (grows with the children; the old fixed
+    /// 16 rows silently skipped the 17th live app, whose kill then could
+    /// not stop its context).
+    struct Table(UnsafeCell<Vec<(u64, u64)>>);
 
-    struct Table {
-        slots: UnsafeCell<[(u64, u64); TASKS]>,
-        len: UnsafeCell<usize>,
-    }
-
-    // SAFETY: single-threaded (the owned-caps twin's contract).
+    // SAFETY: single-threaded (the run loop's world).
     unsafe impl Sync for Table {}
 
-    static TABLE: Table = Table {
-        slots: UnsafeCell::new([(0, 0); TASKS]),
-        len: UnsafeCell::new(0),
-    };
+    static TABLE: Table = Table(UnsafeCell::new(Vec::new()));
+
+    fn rows() -> &'static mut Vec<(u64, u64)> {
+        // SAFETY: the single thread; no caller keeps the borrow.
+        unsafe { &mut *TABLE.0.get() }
+    }
 
     pub fn record(as_cap: u64, ctx: u64) {
-        // SAFETY: the single writer.
-        unsafe {
-            let len = &mut *TABLE.len.get();
-            if *len < TASKS {
-                (*TABLE.slots.get())[*len] = (as_cap, ctx);
-                *len += 1;
-            }
+        let t = rows();
+        match t.iter_mut().find(|(a, _)| *a == as_cap) {
+            Some(row) => row.1 = ctx,
+            None => t.push((as_cap, ctx)),
         }
     }
 
     /// Drops the task's row, answering its context (the caller
     /// destroys the context's cap).
     pub fn forget(as_cap: u64) -> Option<u64> {
-        // SAFETY: the single writer.
-        unsafe {
-            let len = &mut *TABLE.len.get();
-            let slots = &mut *TABLE.slots.get();
-            let at = slots[..*len].iter().position(|(a, _)| *a == as_cap)?;
-            let ctx = slots[at].1;
-            slots[at] = slots[*len - 1];
-            *len -= 1;
-            Some(ctx)
-        }
+        let t = rows();
+        let at = t.iter().position(|(a, _)| *a == as_cap)?;
+        Some(t.swap_remove(at).1)
     }
 
     pub fn ctx_of(as_cap: u64) -> Option<u64> {
-        // SAFETY: the single writer's program order; the reference is
-        // created explicitly (no implicit autoref).
-        unsafe {
-            let len = *TABLE.len.get();
-            let slots: &[(u64, u64); TASKS] = &*TABLE.slots.get();
-            slots[..len].iter().find(|(a, _)| *a == as_cap).map(|(_, c)| *c)
-        }
+        rows().iter().find(|(a, _)| *a == as_cap).map(|(_, c)| *c)
     }
 }
 

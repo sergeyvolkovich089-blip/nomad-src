@@ -26,9 +26,10 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 
 use netsockabi::*;
 
-/// The table's bound (one socket per caller-side service lane; the
-/// AUTHR/KDC clients of this plane number two today).
-pub const MAX_SOCKETS: usize = 16;
+/// One client's socket bound (2026-12-08: the table itself grows; the
+/// old global 16 let any one client — or 16 apps — exhaust it for all).
+/// A client past this refuses; others are untouched.
+pub const SOCKETS_PER_CLIENT: usize = 64;
 /// Per-socket receive metadata slots.
 pub const DGRAM_META: usize = 4;
 /// Per-socket receive payload bytes (four full datagrams).
@@ -83,11 +84,23 @@ impl SocketPlane {
     /// An empty plane (the sockets land in the caller's set as they
     /// dial).
     pub fn new() -> Self {
-        let mut entries = Vec::new();
-        for _ in 0..MAX_SOCKETS {
-            entries.push(None);
+        Self { entries: Vec::new(), next: 1 }
+    }
+
+    /// A free row for one more of `owner`'s sockets (the table grows);
+    /// `None` — `owner` already holds [`SOCKETS_PER_CLIENT`].
+    fn free_slot(&mut self, owner: u64) -> Option<usize> {
+        let held = self.entries.iter().flatten().filter(|e| e.owner == owner).count();
+        if held >= SOCKETS_PER_CLIENT {
+            return None;
         }
-        Self { entries, next: 1 }
+        Some(match self.entries.iter().position(|e| e.is_none()) {
+            Some(i) => i,
+            None => {
+                self.entries.push(None);
+                self.entries.len() - 1
+            }
+        })
     }
 
     fn find(&self, owner: u64, handle: u64) -> Option<usize> {
@@ -117,7 +130,7 @@ impl SocketPlane {
         }
         let (o0, o1, o2, o3) = ip_unpack(dst_ip);
         let dst = IpEndpoint::new(IpAddress::v4(o0, o1, o2, o3), dst_port as u16);
-        let Some(slot) = self.entries.iter().position(|e| e.is_none()) else {
+        let Some(slot) = self.free_slot(owner) else {
             return Err(E_REFUSED);
         };
         let meta: Vec<udp::PacketMetadata> = (0..DGRAM_META)
@@ -155,7 +168,7 @@ impl SocketPlane {
         if port == 0 || port > 0xFFFF {
             return Err(E_BAD_ARGS);
         }
-        let Some(slot) = self.entries.iter().position(|e| e.is_none()) else {
+        let Some(slot) = self.free_slot(owner) else {
             return Err(E_REFUSED);
         };
         let meta: Vec<udp::PacketMetadata> = (0..DGRAM_META)
@@ -373,7 +386,7 @@ impl SocketPlane {
         let (o0, o1, o2, o3) = ip_unpack(dst_ip);
         let dst = IpEndpoint::new(IpAddress::v4(o0, o1, o2, o3), dst_port as u16);
 
-        let Some(slot) = self.entries.iter().position(|e| e.is_none()) else {
+        let Some(slot) = self.free_slot(owner) else {
             return Err(E_REFUSED);
         };
 
@@ -410,7 +423,7 @@ impl SocketPlane {
         if port == 0 || port > 0xFFFF {
             return Err(E_BAD_ARGS);
         }
-        let Some(slot) = self.entries.iter().position(|e| e.is_none()) else {
+        let Some(slot) = self.free_slot(owner) else {
             return Err(E_REFUSED);
         };
         let mut socket = Self::stream_socket();
@@ -453,9 +466,10 @@ impl SocketPlane {
         // The peer's word (the accepted lane's own endpoint).
         let peer = socket.remote_endpoint();
         let port = entry.port;
+        let accepted = entry.handle;
         // The accepted stream: the connected socket moves to a fresh
         // slot under a fresh id (POSIX's accepted fd).
-        let Some(free) = self.entries.iter().position(|e| e.is_none()) else {
+        let Some(free) = self.free_slot(owner) else {
             return Err(E_REFUSED);
         };
         let acc_id = self.next;
@@ -465,7 +479,7 @@ impl SocketPlane {
             kind: Kind::Stream,
             dst: peer,
             port,
-            handle: entry.handle,
+            handle: accepted,
         });
         // The fresh listener under the same port — the door stays
         // open at the caller's own id.
@@ -1217,30 +1231,32 @@ mod tests {
     fn the_table_is_bounded_and_honest() {
         let (_iface, _dev, mut set) = stack();
         let mut plane = SocketPlane::new();
-        // Fill the table: one per badge (MAX_SOCKETS lanes).
-        for i in 0..MAX_SOCKETS as u64 {
+        // One client fills its share (the table grows past the old 16).
+        for i in 0..SOCKETS_PER_CLIENT as u64 {
             plane
                 .dial(
                     &mut set,
-                    0x100 + i,
+                    0x100,
                     ip_pack(10, 0, 0, 1),
                     6000,
                     4000 + i as u16 as u64,
                 )
                 .expect("dial fills");
         }
-        // The next dial refuses (the honest full-table word).
+        // Its next dial refuses (the honest full-share word) …
         assert_eq!(
             plane
-                .dial(&mut set, 0x200, ip_pack(10, 0, 0, 1), 6000, 4100)
+                .dial(&mut set, 0x100, ip_pack(10, 0, 0, 1), 6000, 4100)
                 .unwrap_err(),
             E_REFUSED
         );
-        // A close frees the lane.
+        // … while another client still dials.
+        assert!(plane.dial(&mut set, 0x300, ip_pack(10, 0, 0, 1), 6000, 4200).is_ok());
+        // A close frees one of the full client's lanes.
         plane.close(&mut set, 0x100, 1).expect("close");
         assert!(
             plane
-                .dial(&mut set, 0x200, ip_pack(10, 0, 0, 1), 6000, 4100)
+                .dial(&mut set, 0x100, ip_pack(10, 0, 0, 1), 6000, 4100)
                 .is_ok()
         );
     }
