@@ -62,6 +62,12 @@ pub trait KernelTransport {
     fn map_page(&mut self, frame: u64, key: u64, va: u64, flags: u64) -> Result<(), u64> {
         self.map(frame, key, va, 1, flags & crate::memory::WRITE_FLAG != 0)
     }
+    /// Maps pages `[first, first + pages)` of `frame`'s window at `va`
+    /// with the ELF flags (`MEM_MAP_RANGE`, 2026-12-08). Unsupported by
+    /// default: the caller falls back to page grants.
+    fn map_run(&mut self, _frame: u64, _first: u64, _pages: u64, _va: u64, _flags: u64) -> Result<(), u64> {
+        Err(1)
+    }
     /// Closes a reference received from FS without revoking the object.
     fn close_ref(&mut self, _cap: u64) -> Result<(), u64> { Ok(()) }
     /// Removes the mapping at `va` (`pages` = its span).
@@ -166,6 +172,32 @@ impl KernelTransport for RealKernel {
             }
         }
         self.map_rights(frame, va, rights)
+    }
+
+    fn map_run(&mut self, frame: u64, first: u64, pages: u64, va: u64, flags: u64) -> Result<(), u64> {
+        // Shared file pages are never writable, and the cap must not let
+        // anyone write or re-mint them (the page grant's own rule).
+        let rights = match flags & 6 {
+            0 => Rights::READ,
+            4 => Rights::READ.union(Rights::EXEC),
+            _ => return Err(1),
+        };
+        if nomad::caps::kind_of(frame) != CapKind::Ref {
+            return Err(1);
+        }
+        let info = frame_info(frame)?;
+        let forbidden = Rights::WRITE.union(Rights::MINT).bits() as u64;
+        if info.status != 1 || info.rights_kind & forbidden != 0 {
+            return Err(1);
+        }
+        match mem::mem_map_range(
+            nomad::caps::handle_of(frame), nomad::caps::kind_of(frame),
+            nomad::caps::handle_of(self.as_cap), nomad::caps::kind_of(self.as_cap),
+            va as usize, rights, first as usize, pages as usize,
+        ) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(c) => Err(c as u64),
+        }
     }
 
     fn protect_readonly(&mut self, va: u64, len: u64) -> Result<(), u64> {

@@ -212,6 +212,10 @@ impl<F: FsTransport, K: KernelTransport> FsSharedSource<F, K> {
 impl<F: FsTransport, K: KernelTransport> SharedSource for FsSharedSource<F, K> {
     fn shares_file_pages(&self) -> bool { true }
 
+    fn image_cap(&self) -> Option<u64> {
+        self.mapped.map(|(cap, _)| cap)
+    }
+
     fn shared_page(&mut self, offset: u64, prefix: u64, len: u64, execute: bool) -> Result<u64, SharedError> {
         let handle = self.handle.ok_or(SharedError::Io)?;
         if self.mapped.is_none() || offset.checked_add(len).is_none_or(|end| end > self.total) {
@@ -398,6 +402,19 @@ impl<K: KernelTransport> SharedMemory for SysSharedMemory<K> {
             return Err(SharedError::Resources);
         }
         self.placed.push((virt, virt));
+        Ok(())
+    }
+
+    fn map_shared_run(&mut self, cap: u64, first: u64, pages: u64, virt: u64, flags: u64) -> Result<(), SharedError> {
+        if flags & crate::memory::WRITE_FLAG != 0 {
+            return Err(SharedError::Resources);
+        }
+        self.kernel.map_run(cap, first, pages, virt, flags).map_err(|_| SharedError::Resources)?;
+        // One ledger row per page: `unmap` takes pages one at a time.
+        for i in 0..pages {
+            let va = virt + i * SHARED_PAGE;
+            self.placed.push((va, va));
+        }
         Ok(())
     }
 

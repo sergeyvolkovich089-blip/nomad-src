@@ -21,6 +21,13 @@ pub trait SharedSource {
         Err(SharedError::Io)
     }
 
+    /// The cap over the current object's file snapshot (byte 0 = file
+    /// byte 0), for mapping whole runs of segment pages straight from
+    /// it. `None` — no snapshot cap (page grants only).
+    fn image_cap(&self) -> Option<u64> {
+        None
+    }
+
     /// The whole object at `path`. The borrow is the contract: the
     /// slice lives until the next `bytes`/release call on this source —
     /// the core consumes it fully inside one `open`.

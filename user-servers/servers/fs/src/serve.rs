@@ -341,7 +341,7 @@ impl<K: KernelSeam> FsServer<K> {
                 Err(e) => Reply::err(req.tag, e),
             },
             FS_OP_READ_WINDOW => self.op_read_window(req.tag, brand, req.handle, req.offset, false),
-            fs::FS_OP_IMAGE_WINDOW => self.op_read_window(req.tag, brand, req.handle, 0, true),
+            fs::FS_OP_IMAGE_WINDOW => self.op_read_window_as(req.tag, brand, req.handle, 0, true, true),
             fs::FS_OP_CLONE_READ_SESSION => self.op_clone_session(req.tag, brand, true),
             fs::FS_OP_CLONE_SESSION => self.op_clone_session(req.tag, brand, false),
             fs::FS_OP_CACHE_PAGE => self.op_cache_page(req.tag, brand, req.handle, req.offset),
@@ -1082,6 +1082,14 @@ impl<K: KernelSeam> FsServer<K> {
     /// cache's eviction/revoke is §6's seam); a minted window costs
     /// nothing — the module's pages were already the file.
     fn op_read_window(&mut self, tag: u64, brand: u64, handle: u64, offset: u64, cache: bool) -> Reply {
+        self.op_read_window_as(tag, brand, handle, offset, cache, false)
+    }
+
+    /// READ_WINDOW, or IMAGE_WINDOW (`exec`): an image snapshot's cap
+    /// also carries EXEC (never WRITE or MINT — the page grant's rule),
+    /// so a loader maps whole text pages straight from the one cached
+    /// snapshot every process shares (2026-12-08).
+    fn op_read_window_as(&mut self, tag: u64, brand: u64, handle: u64, offset: u64, cache: bool, exec: bool) -> Reply {
         // The zero-copy plane: the module backing's own pages.
         match self.vfs.window(brand, handle) {
             Err(e) => return Reply::err(tag, e),
@@ -1134,7 +1142,7 @@ impl<K: KernelSeam> FsServer<K> {
             None
         };
         if let Some(&(frame, n)) = key.as_ref().and_then(|key| self.file_windows.get(key)) {
-            return self.window_reply(tag, frame, n, pages);
+            return self.window_reply(tag, frame, n, pages, exec);
         }
         // The named budget (plan #15): a pool has no free — the honest
         // word at the limit is the server's own BUSY, not a later IO
@@ -1164,7 +1172,7 @@ impl<K: KernelSeam> FsServer<K> {
         }
         match read {
             Ok(n) => {
-                let reply = self.window_reply(tag, frame, u64::from(n), pages);
+                let reply = self.window_reply(tag, frame, u64::from(n), pages, exec);
                 if reply.status == fs::FS_OK {
                     self.window_outstanding_pages += pages;
                     if let Some(key) = key {
@@ -1182,8 +1190,13 @@ impl<K: KernelSeam> FsServer<K> {
         }
     }
 
-    fn window_reply(&mut self, tag: u64, frame: u64, len: u64, pages: u64) -> Reply {
-        match self.kernel.mint_ro_window(frame, pages * 4096) {
+    fn window_reply(&mut self, tag: u64, frame: u64, len: u64, pages: u64, exec: bool) -> Reply {
+        let minted = if exec {
+            self.kernel.mint_image_page(frame, true)
+        } else {
+            self.kernel.mint_ro_window(frame, pages * 4096)
+        };
+        match minted {
             Ok(window_cap) => Reply {
                 tag,
                 status: fs::FS_OK,

@@ -545,7 +545,27 @@ fn open_object<S: SharedSource, M: SharedMemory>(
         unwind!(e);
     }
 
-    for (virt, flags, offset, prefix, len) in shared_pages {
+    // Whole pages (every byte the segment's own) map in runs straight
+    // from the file snapshot — one MEM_MAP_RANGE per run, no grant per
+    // page, the same physical pages in every process (2026-12-08). Edge
+    // pages, and any run the seam cannot map, take the page grants.
+    let mut rest = Vec::new();
+    for (i, n, whole) in page_runs(&shared_pages) {
+        let (virt, flags, offset, _, _) = shared_pages[i];
+        let mapped = whole
+            && source
+                .image_cap()
+                .is_some_and(|cap| memory.map_shared_run(cap, offset / SHARED_PAGE, n as u64, virt, flags).is_ok());
+        if mapped {
+            for k in 0..n as u64 {
+                let va = virt + k * SHARED_PAGE;
+                objects[my].pages.push(PageSlot { virt: va, phys: va, flags, frame: 0 });
+            }
+        } else {
+            rest.extend_from_slice(&shared_pages[i..i + n]);
+        }
+    }
+    for (virt, flags, offset, prefix, len) in rest {
         let cap = match source.shared_page(offset, prefix, len, flags & 4 != 0) {
             Ok(cap) => cap,
             Err(e) => unwind!(e),
@@ -900,6 +920,36 @@ impl<M: SharedMemory + ?Sized> PatchWriter for MemoryWriter<'_, M> {
     }
 }
 
+/// Splits the shared page list `(virt, flags, file_off, prefix, len)`
+/// into runs `(first index, count, whole)`: a whole run is consecutive
+/// full pages (every byte the segment's own, page-aligned in the file,
+/// contiguous in VA and file, one flag set) — mappable in one go from
+/// the file snapshot; anything else is a run of one for the page grant.
+fn page_runs(pages: &[(u64, u64, u64, u64, u64)]) -> Vec<(usize, usize, bool)> {
+    let whole = |p: &(u64, u64, u64, u64, u64)| p.3 == 0 && p.4 == SHARED_PAGE && p.2 % SHARED_PAGE == 0;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < pages.len() {
+        if !whole(&pages[i]) {
+            out.push((i, 1, false));
+            i += 1;
+            continue;
+        }
+        let (virt, flags, offset, _, _) = pages[i];
+        let mut n = 1;
+        while let Some(next) = pages.get(i + n) {
+            let k = n as u64;
+            if !whole(next) || next.0 != virt + k * SHARED_PAGE || next.1 != flags || next.2 != offset + k * SHARED_PAGE {
+                break;
+            }
+            n += 1;
+        }
+        out.push((i, n, true));
+        i += n;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -926,6 +976,24 @@ mod tests {
 
     fn spec() -> SoSpec {
         SoSpec::default()
+    }
+
+    #[test]
+    fn whole_pages_group_into_runs_and_edges_stay_single() {
+        const P: u64 = SHARED_PAGE;
+        let rx = 4;
+        let pages = [
+            (0x10_000, rx, 0x100, 0x100, P - 0x100), // head: partial
+            (0x11_000, rx, P, 0, P),                 // whole …
+            (0x12_000, rx, 2 * P, 0, P),             // … whole
+            (0x13_000, rx, 3 * P, 0, 0x80),          // tail: partial
+            (0x20_000, 0, 5 * P, 0, P),              // RO whole, apart
+            (0x21_000, rx, 6 * P, 0, P),             // flags differ
+        ];
+        assert_eq!(
+            super::page_runs(&pages),
+            vec![(0, 1, false), (1, 2, true), (3, 1, false), (4, 1, true), (5, 1, true)]
+        );
     }
 
     fn env() -> SharedEnv<TestSource, TestMemory> {

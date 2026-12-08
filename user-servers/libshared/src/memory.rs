@@ -43,6 +43,13 @@ pub trait SharedMemory {
         Err(SharedError::Resources)
     }
 
+    /// Maps `pages` pages of `cap`'s window from page `first` at `virt`
+    /// (whole segment pages straight from the shared file snapshot; the
+    /// cap stays the caller's). Unsupported by default.
+    fn map_shared_run(&mut self, _cap: u64, _first: u64, _pages: u64, _virt: u64, _flags: u64) -> Result<(), SharedError> {
+        Err(SharedError::Resources)
+    }
+
     /// Writes `value` (little-endian u64) at the mapped, writable `virt`
     /// — the relocation plane. The core has already refused targets
     /// outside the object's RW segment; a seam that cannot honor the
