@@ -1035,9 +1035,12 @@ impl KernelSeam for RealKernel {
     }
 
     fn pool_query(&mut self, _pool: u64) -> Result<u64, KernelError> {
-        // KERNEL GAP (PORT.md — pool query): no nomad syscall answers
-        // a pool's remaining budget; the spawn cache degrades to
-        // never re-taking a cut (a fresh reference per spawn).
+        // KERNEL GAP (PORT.md — pool cuts): SYS_POOL_QUERY exists
+        // since 2026-12-09, but a "cut" here is a reference to the
+        // parent pool (`pool_create`), so its answer would be the
+        // parent's remainder, not this cut's — a spent purse would look
+        // full. Refusing keeps the spawn cache honest (a fresh reference
+        // per spawn) until the kernel can cut a pool.
         Err(KernelError(gap::POOL_QUERY))
     }
 
