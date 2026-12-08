@@ -120,6 +120,15 @@ pub fn idle_halt() {
     x86_64::instructions::hlt();
 }
 
+/// `sti; hlt` as one step: the interrupt shadow of `sti` covers `hlt`,
+/// so an interrupt that arrives after the caller's last check for work
+/// wakes the halt instead of running before it (2026-12-09: with the
+/// idle tick stopped, a wake-IPI landing between a separate `sti` and
+/// `hlt` would leave the CPU asleep until its next alarm).
+pub fn enable_interrupts_and_halt() {
+    x86_64::instructions::interrupts::enable_and_hlt();
+}
+
 // ---------- GS-база (per-CPU, п.18) ----------
 
 /// MSR IA32_GS_BASE (значение GS в kernel-режиме после swapgs).

@@ -85,6 +85,11 @@ static LAPIC_AP: ksync::Mutex<alloc::vec::Vec<&'static Lapic>> =
     ksync::Mutex::new(alloc::vec::Vec::new());
 
 /// Получить инициализированный LAPIC (после [`init`]).
+/// Whether the BSP's LAPIC is up (IPIs can be sent).
+pub fn lapic_ready() -> bool {
+    LAPIC.get().is_some()
+}
+
 pub fn lapic() -> &'static Lapic {
     LAPIC.get().expect("LAPIC не инициализирован")
 }

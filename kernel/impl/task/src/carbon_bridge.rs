@@ -646,9 +646,13 @@ impl RunQueue {
     /// другие CPU кластера могут его украсть) и медленный путь
     /// advisor'а. Вызывается из таймер-IRQ ядра (вне спин-лока
     /// очереди! — см. интеграцию dispatcher).
-    pub fn tick_ns(&mut self, delta_ns: i64) {
+    /// Returns whether the tick pushed work to the shared L1 queue
+    /// (overload): an idle CPU should be woken to take it.
+    pub fn tick_ns(&mut self, delta_ns: i64) -> bool {
         let mut src = NoReleases;
+        let before = self.cpu.sheds;
         self.cpu.tick(delta_ns, &mut src);
+        self.cpu.sheds != before
     }
 
     /// Задача блокируется (диспетчер ядра: Running → Blocked).

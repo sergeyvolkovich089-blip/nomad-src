@@ -54,15 +54,11 @@ pub struct Alarms {
     /// Min-куча по `at` (бинарная, sift_up/sift_down руками — no_std
     /// без BinaryHeap из std; размер = числу спящих с дедлайном).
     heap: Vec<Deadline>,
-    /// Точка отсчёта «времени нет» — таймер перевзводится на каждом
-    /// fire; 0 = таймер свободен.
-    armed_at: u64,
 }
 
 impl Alarms {
     const EMPTY: Alarms = Alarms {
         heap: Vec::new(),
-        armed_at: 0,
     };
 
     /// Регистрация дедлайна: `deadline` — АБСОЛЮТНЫЙ тик TimeSource.
@@ -91,7 +87,7 @@ impl Alarms {
                 break;
             }
         }
-        self.rearm(timer, now);
+        let _ = (timer, now);
     }
 
     /// Снять дедлайн задачи (пробуждена signal'ом раньше срока).
@@ -101,8 +97,9 @@ impl Alarms {
             self.heap.swap(pos, last);
             self.heap.pop();
             if pos < self.heap.len() {
-                // Восстановление после замены: sift в обе стороны.
-                sift_down(&mut self.heap);
+                // Восстановление после замены: sift в обе стороны —
+                // from `pos`, not from the root (2026-12-09).
+                sift_down_from(&mut self.heap, pos);
                 let mut i = pos;
                 while i > 0 {
                     let parent = (i - 1) / 2;
@@ -114,33 +111,19 @@ impl Alarms {
                     }
                 }
             }
-            self.rearm(timer, now);
+            let _ = (timer, now);
         }
     }
 
-    /// Перезарядка one-shot на ближайший БУДУЩИЙ дедлайн (или отмена).
-    ///
-    /// Дедлайны в прошлом не взводятся (шторм-баг): fire будит их
-    /// напрямую — rearm вызывается уже после выборки просроченных.
-    fn rearm(&mut self, timer: &dyn OneShotTimer, now: u64) {
-        match self.heap.iter().find(|d| d.at > now) {
-            Some(d) => {
-                let at = d.at;
-                let _ = timer.set_deadline(at);
-                self.armed_at = at;
-            }
-            None => {
-                timer.cancel();
-                self.armed_at = 0;
-            }
-        }
-    }
 
 }
 
 /// Восстановление min-кучи от корня (sift-down).
 fn sift_down(heap: &mut [Deadline]) {
-    let mut i = 0;
+    sift_down_from(heap, 0);
+}
+
+fn sift_down_from(heap: &mut [Deadline], mut i: usize) {
     loop {
         let l = 2 * i + 1;
         let r = 2 * i + 2;
@@ -164,13 +147,20 @@ fn sift_down(heap: &mut [Deadline]) {
 static ALARMS: Mutex<Alarms> = Mutex::new(Alarms::EMPTY);
 
 /// Зарегистрировать таймаут-сон: дедлайн в АБСОЛЮТНЫХ тиках.
+///
+/// The CPU's timer is programmed in one place (2026-12-09,
+/// [`crate::boot::timer_rearm_local`]): the heap used to set it to its
+/// earliest deadline or cancel it outright, which on a running CPU
+/// pushed back or killed the scheduler tick.
 pub fn sleep_at(task: TaskId, queue: WaitQueueId, deadline: u64, timer: &dyn OneShotTimer, now: u64) {
     ALARMS.lock().set(task, queue, deadline, timer, now);
+    crate::boot::timer_rearm_local();
 }
 
 /// Снять дедлайн (ранний signal). No-op, если дедлайна не было.
 pub fn cancel(task: TaskId, timer: &dyn OneShotTimer, now: u64) {
     ALARMS.lock().clear(task, timer, now);
+    crate::boot::timer_rearm_local();
 }
 
 /// Обработка срабатывания таймера: будит просроченных, перевзводит.
@@ -205,7 +195,7 @@ where
             sift_down(&mut al.heap);
             expired.push((top.task, top.queue));
         }
-        al.rearm(timer, now);
+        let _ = timer;
         expired
     };
     // Wake вне лока кучи. Контракт WakeOutcome::Awoke: вызвавший ОБЯЗАН

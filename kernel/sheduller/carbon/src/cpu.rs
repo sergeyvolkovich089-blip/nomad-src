@@ -193,6 +193,9 @@ pub struct Cpu<'a, const N: usize> {
     tick_count: u32,
     /// Счётчик завершённых заданий (для периодичности advisor'а).
     jobs_done: u32,
+    /// Tasks pushed to L1 by overload so far (wrapping). The kernel
+    /// compares it around a tick to wake an idle CPU for them.
+    pub sheds: u32,
     /// Per-slot конфиги SRT-задач (advisor). Индекс — слот арены;
     /// владелец задачи = владелец строки (контракт арены).
     task_cfg: [TaskCfg; N],
@@ -240,6 +243,7 @@ impl<'a, const N: usize> Cpu<'a, N> {
             cfg,
             tick_count: 0,
             jobs_done: 0,
+            sheds: 0,
             task_cfg: [TaskCfg::empty(); N],
             _marker: core::marker::PhantomData,
         }
@@ -547,6 +551,7 @@ impl<'a, const N: usize> Cpu<'a, N> {
         };
         // cycles для feasibility: у Fair/Idle бюджет не смыслен — 0
         self.push_global(victim, 0);
+        self.sheds = self.sheds.wrapping_add(1);
     }
 
     // ---------- advisor: медленный путь (шаг 5) ----------

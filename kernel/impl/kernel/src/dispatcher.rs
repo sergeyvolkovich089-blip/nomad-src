@@ -747,6 +747,7 @@ pub unsafe fn dispatch_first(cpu: CpuId) -> ! {
             p
         };
         if let Some(p) = popped {
+            crate::boot::tick_resume(cpu);
             let next = dispatch_preamble(cpu, p);
             crate::boot::say(&alloc::format!(
                 "nomad kernel: core[{}]: dispatch first task",
@@ -829,6 +830,7 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
         };
 
         if let Some(p) = popped {
+            crate::boot::tick_resume(cpu);
             let next = dispatch_preamble(cpu, p);
             // SAFETY: idle-контекст и next — этого CPU.
             unsafe { (*idle_ctx()).switch_to(&mut *next) };
@@ -841,8 +843,10 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
         // Точка подтверждения shootdown перед сном: запрос, чей IPI
         // пришёл при IF=0, применяется здесь (поздний — разбудит hlt).
         arch_x86::tlb::quiesce();
-        arch_x86::regs::enable_interrupts();
-        arch_x86::regs::idle_halt();
+        // Nothing to run: stop the tick, then sleep. `sti; hlt` in one
+        // step — a wake landing after the pick above must end the halt.
+        crate::boot::tick_pause(cpu);
+        arch_x86::regs::enable_interrupts_and_halt();
     }
 }
 

@@ -63,7 +63,7 @@ use system_types::traits::irq::{
 };
 use system_types::traits::vm::VirtualAddress;
 use system_types::traits::vm::{PhysicalAddress, SystemPageAllocator};
-use task_manager::notification::{NoKick, NotificationTable, NotifyError};
+use task_manager::notification::{NotificationTable, NotifyError};
 use task_manager::ReadyQueueOps;
 use task_manager::carbon_bridge::RunQueue;
 use task_manager::registry::TaskRegistry;
@@ -382,7 +382,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
             64,
             (system_types::traits::irq::MSI_IRQ_BASE + system_types::traits::irq::MSI_IRQ_COUNT)
                 as usize,
-            Box::new(NoKick),
+            Box::new(LapicKick),
         )
     });
     // carbon-планировщик: частота для списания бюджетов (кГц) — the
@@ -830,7 +830,9 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         let b = arch_x86::percpu::current();
         // TSC-частота (Гц) публикует калибровка LAPIC; до неё — 0:
         // тик не списывает (страховка от мусорной частоты).
-        let hz = tsc_freq_fn();
+        // A tickless (idle) CPU woke for an alarm: no tick to account —
+        // the idle loop restarts the grid when it picks work.
+        let hz = if is_tickless(cpu) { 0 } else { tsc_freq_fn() };
         let tsc = arch_x86::regs::read_tsc();
         // SAFETY: per-CPU слоты; мы в IRQ на этом CPU (IF=0).
         let (last, next_tick) = unsafe { (*b.last_tsc.get(), *b.next_tick_tsc.get()) };
@@ -840,7 +842,10 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
                     ((tsc - last) as u128 * 1_000_000_000u128 / hz as u128) as i64;
                 if delta_ns > 0 && delta_ns < 1_000_000_000 {
                     // тик планировщика ЭТОГО CPU (бюджеты/fair/shed)
-                    crate::boot::queue_of(cpu).lock().tick_ns(delta_ns);
+                    let shed = crate::boot::queue_of(cpu).lock().tick_ns(delta_ns);
+                    if shed {
+                        kick_tickless_cpu(cpu);
+                    }
                 }
             }
             // граница очередного тика (1 мс сетка)
@@ -858,23 +863,11 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         let timer = TIMER_SHIM_REF.get().unwrap().oneshot;
         let now = arch_x86::regs::read_tsc();
         crate::alarm::fire(reg, NOTIFICATIONS.get().unwrap(), timer, now, cpu);
-        // перезаряд: min(граница тика, ближайший будильник); будильник
-        // без дедлайнов — просто очередной тик
-        // SAFETY: см. выше.
-        let next_tick = unsafe { *b.next_tick_tsc.get() };
-        let next_alarm = crate::alarm::next_deadline_tsc();
-        let at = match next_alarm {
-            Some(a) if a < next_tick => a,
-            _ => next_tick,
-        };
-        // Взвод ВСЕГДА (one-shot уже сгорел): раньше при at <= now окно
-        // пропускалось — таймер этого CPU умирал навсегда (полигон
-        // 2026-12-02: тики AP затухали на 2.7k/6.7k тиков, CPU0 — на
-        // 35.6k после teardown; в periodic-режиме маскировалось
-        // автоперевзводом QEMU). Опоздали — взводим от now: сетку
-        // нормализует следующий тик (начало замыкания).
-        let at = at.max(now + 1);
-        let _ = timer.set_deadline(at);
+        // перезаряд: min(граница тика, ближайший будильник) — or the
+        // alarm alone on a tickless CPU. Взвод ВСЕГДА (one-shot уже
+        // сгорел): раньше при at <= now окно пропускалось — таймер этого
+        // CPU умирал навсегда (полигон 2026-12-02).
+        timer_rearm_local();
         // EOI (п.9): до возможного свитча — иначе LAPIC держит вектор
         // в-service навсегда и перевзвод не доставится (таймер умрёт).
         arch_x86::apic::lapic().eoi(IrqId::new(arch_x86::irq::TIMER_VECTOR as u32));
@@ -1283,6 +1276,105 @@ fn arm_first_tick(tsc_hz: u64) {
         .expect("arm_first_tick: таймер-шов не поднят")
         .oneshot
         .set_deadline(tsc + tick);
+}
+
+// ---------- Tickless idle (2026-12-09) ----------
+//
+// A CPU with nothing to run stops its 1 ms tick: the idle loop arms the
+// timer for the earliest alarm only (or not at all) and halts. Work
+// reaches it by IPI — wakes (mailbox + `LapicKick`), alarm fires on
+// another CPU, and overload sheds (`kick_tickless_cpu`). The tick grid
+// restarts when the idle loop picks a task. Before, every idle CPU took
+// 1000 interrupts a second.
+
+/// CPUs whose tick is stopped (bit = CPU number).
+static TICKLESS: AtomicU64 = AtomicU64::new(0);
+
+fn is_tickless(cpu: CpuId) -> bool {
+    TICKLESS.load(Ordering::Acquire) & (1u64 << cpu.as_u32()) != 0
+}
+
+/// TSC ticks per scheduler tick (0 before calibration).
+fn tick_period_tsc() -> u64 {
+    (TICK_NS as u128 * tsc_freq_fn() as u128 / 1_000_000_000u128) as u64
+}
+
+/// Programs this CPU's one-shot: the next tick boundary (unless the
+/// tick is stopped) or the earliest alarm, whichever is first; nothing
+/// when tickless with no alarms. The one place the timer is armed after
+/// boot — the alarm heap no longer touches it. IF=0.
+pub fn timer_rearm_local() {
+    let Some(shim) = TIMER_SHIM_REF.get() else {
+        return;
+    };
+    if !arch_x86::percpu::ready() {
+        return;
+    }
+    let cpu = crate::dispatcher::current_cpu();
+    let b = arch_x86::percpu::current();
+    let now = arch_x86::regs::read_tsc();
+    let alarm = crate::alarm::next_deadline_tsc();
+    let at = if is_tickless(cpu) {
+        alarm
+    } else {
+        // SAFETY: per-CPU slot of this CPU, IF=0.
+        let next_tick = unsafe { *b.next_tick_tsc.get() };
+        Some(alarm.map_or(next_tick, |a| a.min(next_tick)))
+    };
+    match at {
+        Some(at) => {
+            let _ = shim.oneshot.set_deadline(at.max(now + 1));
+        }
+        None => shim.oneshot.cancel(),
+    }
+}
+
+/// The idle loop found nothing to run: stop the tick. IF=0.
+pub fn tick_pause(cpu: CpuId) {
+    TICKLESS.fetch_or(1u64 << cpu.as_u32(), Ordering::AcqRel);
+    timer_rearm_local();
+}
+
+/// The idle loop picked a task: restart the tick grid from now (the
+/// idle stretch is not charged to anyone). IF=0.
+pub fn tick_resume(cpu: CpuId) {
+    let bit = 1u64 << cpu.as_u32();
+    if TICKLESS.fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
+        return;
+    }
+    let b = arch_x86::percpu::current();
+    let now = arch_x86::regs::read_tsc();
+    // SAFETY: per-CPU slots of this CPU, IF=0.
+    unsafe {
+        *b.last_tsc.get() = now;
+        *b.next_tick_tsc.get() = now + tick_period_tsc();
+    }
+    timer_rearm_local();
+}
+
+/// This CPU's tick pushed a task to L1: wake one tickless CPU to take
+/// it (it used to find it on its own next tick).
+fn kick_tickless_cpu(me: CpuId) {
+    let idle = TICKLESS.load(Ordering::Acquire) & !(1u64 << me.as_u32());
+    if idle != 0 {
+        let lowest = idle & idle.wrapping_neg();
+        let _ = arch_x86::irq::wake_ipi(&[lowest]);
+    }
+}
+
+/// Wake-IPI for cross-CPU wakes (2026-12-09). The notification table
+/// had `NoKick`: a wake for a task homed on another CPU sat in that
+/// CPU's mailbox until its next tick — up to 1 ms on every cross-CPU
+/// IPC, forever on a tickless CPU. Before the LAPIC is up there is
+/// nobody to kick (boot runs on one CPU).
+struct LapicKick;
+
+impl task_manager::notification::IpiKick for LapicKick {
+    fn kick(&self, cpu: CpuId) {
+        if arch_x86::apic::lapic_ready() {
+            let _ = arch_x86::irq::wake_ipi(&[1u64 << cpu.as_u32()]);
+        }
+    }
 }
 
 // ---------- IRQ-обвязка ----------
