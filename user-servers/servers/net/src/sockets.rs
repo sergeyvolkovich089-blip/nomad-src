@@ -1,0 +1,1428 @@
+//! The datagram socket plane — the frozen NSOCK protocol over the
+//! session model (AUTH-REMOTE-DESIGN.md §1). The v1 drop ("net: CALL
+//! dropped (sockets unfrozen)") is gone: a client CALL arrives as a
+//! REQ-shaped doorbell word through `ServerLoop::poll_once` and the
+//! plane answers it the same poll turn.
+//!
+//! The plane owns a table of smoltcp UDP sockets (handle → socket),
+//! each dialed by one caller badge and aimed at one destination —
+//! the AUTHR (8899) and KDC (88) shapes: short request/reply
+//! exchanges, no park on this plane in v1 (the caller parks in its
+//! own session wait). The datagram payload rides a conveyed frame
+//! (the GIO zero-copy discipline: the frame cap rides the train, the
+//! copy is all-or-nothing; a datagram is under one page, a frame
+//! range is page-multiples — the geometry is safe by construction).
+//!
+//! **Runs only on the target** for the real frame IO; the plane's
+//! logic is pure over `SocketSet` and host-tested against the real
+//! smoltcp stack on a loopback device (the strongest seam the
+//! discipline allows: the protocol itself, not a fake of it).
+
+use alloc::vec::Vec;
+use smoltcp::iface::SocketSet;
+use smoltcp::socket::tcp;
+use smoltcp::socket::udp;
+use smoltcp::wire::{IpAddress, IpEndpoint};
+
+use netsockabi::*;
+
+/// The table's bound (one socket per caller-side service lane; the
+/// AUTHR/KDC clients of this plane number two today).
+pub const MAX_SOCKETS: usize = 16;
+/// Per-socket receive metadata slots.
+pub const DGRAM_META: usize = 4;
+/// Per-socket receive payload bytes (four full datagrams).
+pub const DGRAM_BUF: usize = 4 * MAX_DGRAM as usize;
+/// Per-TCP-lane buffer bytes each way (the echo socket's own shape — 8
+/// KiB, the smoke's own budget).
+pub const STREAM_BUF: usize = 8192;
+
+// ---------------------------------------------------------------------------
+// The plane
+// ---------------------------------------------------------------------------
+
+/// The lane's kind — the v3 word: the datagram plane and the stream
+/// plane share the table, never a verb (the mix refuses
+/// [`E_NOT_STREAM`] — the wall each side of the plane).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// A UDP lane — dialed (aimed) or listen (the v2 server wing).
+    Dgram,
+    /// A TCP door — [`NS_OP_STREAM_LISTEN`]'s word (ACCEPT re-arms it).
+    Listen,
+    /// A TCP lane — dialed or accepted.
+    Stream,
+}
+
+/// One dialed socket: the owner badge (a handle is only ever
+/// answered to the badge that dialed it — a caller cannot reach into
+/// another's lane), the lane's kind, the aimed destination (`None`
+/// on a listen lane — the v2 server wing: RECV answers whoever sent,
+/// SEND_TO aims the reply at the origin; the door's port on a TCP
+/// listener), and the set's handle.
+struct Entry {
+    owner: u64,
+    kind: Kind,
+    dst: Option<IpEndpoint>,
+    /// The TCP door's port (a Listen entry's own word — the re-arm
+    /// needs it after an ACCEPT takes the connection).
+    port: u16,
+    handle: smoltcp::iface::SocketHandle,
+}
+
+/// The socket table: dial, send, recv, close, poll — pure over the
+/// shared `SocketSet` (the main loop polls the same set's interface;
+/// sends ride the next poll's wire, receives land at the poll's
+/// ingress — the stack's own disciplines).
+pub struct SocketPlane {
+    entries: Vec<Option<Entry>>,
+    next: u64,
+}
+
+impl SocketPlane {
+    /// An empty plane (the sockets land in the caller's set as they
+    /// dial).
+    pub fn new() -> Self {
+        let mut entries = Vec::new();
+        for _ in 0..MAX_SOCKETS {
+            entries.push(None);
+        }
+        Self { entries, next: 1 }
+    }
+
+    fn find(&self, owner: u64, handle: u64) -> Option<usize> {
+        // The owner check is the lane's own wall: another caller's
+        // handle is as good as no handle (E_BAD_HANDLE, not a leak).
+        let idx = (handle as usize).checked_sub(1)?;
+        match self.entries.get(idx) {
+            Some(Some(entry)) if entry.owner == owner => Some(idx),
+            _ => None,
+        }
+    }
+
+    /// `DIAL` — bind `src_port`, aim at `dst`, answer a handle.
+    /// Refuses a zero port (the wire's own rule), an out-of-range
+    /// port, and a full table (the honest [`E_REFUSED`] — the caller
+    /// may CLOSE and retry).
+    pub fn dial(
+        &mut self,
+        set: &mut SocketSet,
+        owner: u64,
+        dst_ip: u64,
+        dst_port: u64,
+        src_port: u64,
+    ) -> Result<u64, u64> {
+        if dst_port == 0 || src_port == 0 || dst_port > 0xFFFF || src_port > 0xFFFF {
+            return Err(E_BAD_ARGS);
+        }
+        let (o0, o1, o2, o3) = ip_unpack(dst_ip);
+        let dst = IpEndpoint::new(IpAddress::v4(o0, o1, o2, o3), dst_port as u16);
+        let Some(slot) = self.entries.iter().position(|e| e.is_none()) else {
+            return Err(E_REFUSED);
+        };
+        let meta: Vec<udp::PacketMetadata> = (0..DGRAM_META)
+            .map(|_| udp::PacketMetadata::EMPTY)
+            .collect();
+        let rx = udp::PacketBuffer::new(meta, alloc::vec![0u8; DGRAM_BUF]);
+        let meta: Vec<udp::PacketMetadata> = (0..DGRAM_META)
+            .map(|_| udp::PacketMetadata::EMPTY)
+            .collect();
+        let tx = udp::PacketBuffer::new(meta, alloc::vec![0u8; DGRAM_BUF]);
+        let mut socket = udp::Socket::new(rx, tx);
+        // The bind is the whole listen promise: the source port is
+        // the caller's own lane (a refused bind refuses the dial).
+        socket.bind(src_port as u16).map_err(|_| E_REFUSED)?;
+
+        let handle = set.add(socket);
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+
+        self.entries[slot] = Some(Entry {
+            owner,
+            kind: Kind::Dgram,
+            dst: Some(dst),
+            port: 0,
+            handle,
+        });
+        Ok(id)
+    }
+
+    /// `LISTEN` (v2) — bind `port` with no aimed destination: a
+    /// server's own door. RECV answers whoever sent; SEND_TO aims
+    /// the reply at the origin a RECV reply carried. The same
+    /// refusals as the dial (the wire's own rules).
+    pub fn listen(&mut self, set: &mut SocketSet, owner: u64, port: u64) -> Result<u64, u64> {
+        if port == 0 || port > 0xFFFF {
+            return Err(E_BAD_ARGS);
+        }
+        let Some(slot) = self.entries.iter().position(|e| e.is_none()) else {
+            return Err(E_REFUSED);
+        };
+        let meta: Vec<udp::PacketMetadata> = (0..DGRAM_META)
+            .map(|_| udp::PacketMetadata::EMPTY)
+            .collect();
+        let rx = udp::PacketBuffer::new(meta, alloc::vec![0u8; DGRAM_BUF]);
+        let meta: Vec<udp::PacketMetadata> = (0..DGRAM_META)
+            .map(|_| udp::PacketMetadata::EMPTY)
+            .collect();
+        let tx = udp::PacketBuffer::new(meta, alloc::vec![0u8; DGRAM_BUF]);
+        let mut socket = udp::Socket::new(rx, tx);
+        // The bind is the whole listen promise: the port is the
+        // server's own door.
+        socket.bind(port as u16).map_err(|_| E_REFUSED)?;
+        let handle = set.add(socket);
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        self.entries[slot] = Some(Entry {
+            owner,
+            kind: Kind::Dgram,
+            dst: None,
+            port: 0,
+            handle,
+        });
+        Ok(id)
+    }
+
+    /// `SEND` — copy `len` bytes of the conveyed frame out through
+    /// the handle's socket. The copy is all-or-nothing at the frame
+    /// seam's own error discipline.
+    pub fn send<I: FrameIo>(
+        &mut self,
+        set: &mut SocketSet,
+        io: &mut I,
+        owner: u64,
+        handle: u64,
+        len: u64,
+        frame_cap: u64,
+    ) -> Result<(), u64> {
+        if len == 0 || len > MAX_DGRAM {
+            return Err(if len > MAX_DGRAM {
+                E_TOO_LARGE
+            } else {
+                E_BAD_ARGS
+            });
+        }
+        let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        let mut buf = [0u8; MAX_DGRAM as usize];
+        io.read_frame(frame_cap, len as usize, &mut buf[..len as usize])?;
+        let entry = self.entries[idx].as_ref().expect("checked by find");
+        // SEND demands an aimed (dialed) lane — the mix with a listen
+        // lane refuses (the v2 wing's own wall).
+        let Some(dst) = entry.dst else {
+            return Err(E_BAD_ARGS);
+        };
+        let socket = set.get_mut::<udp::Socket>(entry.handle);
+        // The aimed destination rides the dial — the AUTHR/KDC
+        // shapes never re-aim mid-session.
+        socket
+            .send_slice(&buf[..len as usize], dst)
+            .map_err(|e| match e {
+                udp::SendError::Unaddressable => E_BAD_ARGS,
+                udp::SendError::BufferFull => E_REFUSED,
+            })
+    }
+
+    /// `SEND_TO` (v2) — copy `len` bytes of the conveyed frame out
+    /// through a **listen** handle, aimed at `src` — the origin word
+    /// a RECV reply carried (the server's reply lane: the answer
+    /// goes to whoever asked, not to a dialed destination).
+    pub fn send_to<I: FrameIo>(
+        &mut self,
+        set: &mut SocketSet,
+        io: &mut I,
+        owner: u64,
+        handle: u64,
+        len: u64,
+        src: u64,
+        frame_cap: u64,
+    ) -> Result<(), u64> {
+        if len == 0 || len > MAX_DGRAM {
+            return Err(if len > MAX_DGRAM {
+                E_TOO_LARGE
+            } else {
+                E_BAD_ARGS
+            });
+        }
+        let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        // The origin word: ip (low 32) | port (high 16).
+        let port = recv_src_port(src);
+        let ip = src & 0xFFFF_FFFF;
+        if port == 0 || port > 0xFFFF {
+            return Err(E_BAD_ARGS);
+        }
+        let (o0, o1, o2, o3) = ip_unpack(ip);
+        let dst = IpEndpoint::new(IpAddress::v4(o0, o1, o2, o3), port as u16);
+        let mut buf = [0u8; MAX_DGRAM as usize];
+        io.read_frame(frame_cap, len as usize, &mut buf[..len as usize])?;
+
+        let entry = self.entries[idx].as_ref().expect("checked by find");
+        // SEND_TO demands a listen lane — the mix with an aimed lane
+        // refuses (the v2 wing's own wall).
+        if entry.dst.is_some() {
+            return Err(E_BAD_ARGS);
+        }
+
+        let socket = set.get_mut::<udp::Socket>(entry.handle);
+
+        socket
+            .send_slice(&buf[..len as usize], dst)
+            .map_err(|e| match e {
+                udp::SendError::Unaddressable => E_BAD_ARGS,
+                udp::SendError::BufferFull => E_REFUSED,
+            })
+    }
+
+    /// `RECV` — take the next datagram into the conveyed frame;
+    /// answers `(len, src_ip, src_port)` so a reply can be aimed
+    /// back at the origin.
+    pub fn recv<I: FrameIo>(
+        &mut self,
+        set: &mut SocketSet,
+        io: &mut I,
+        owner: u64,
+        handle: u64,
+        buf_len: u64,
+        frame_cap: u64,
+    ) -> Result<(u64, u64, u64), u64> {
+        if buf_len == 0 || buf_len > MAX_DGRAM {
+            return Err(E_BAD_ARGS);
+        }
+        let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        let entry = self.entries[idx].as_ref().expect("checked by find");
+        let socket = set.get_mut::<udp::Socket>(entry.handle);
+        let mut buf = [0u8; MAX_DGRAM as usize];
+        // The plane's own buffer covers the ceiling; the caller's
+        // frame covers the all-or-nothing rule.
+        // Peek first, dequeue only after the frame took the bytes: a
+        // refused frame (too small, an unmappable cap) leaves the
+        // datagram queued for the next RECV — never a silent loss.
+        let (n, meta) = match socket.peek_slice(&mut buf) {
+            Ok((n, meta)) => (n, *meta),
+            Err(udp::RecvError::Exhausted) => return Err(E_EMPTY),
+            Err(udp::RecvError::Truncated) => {
+                // Past the plane's ceiling: no frame could ever take it
+                // — dropped (left queued, the peek would wedge the lane
+                // on it forever).
+                let _ = socket.recv();
+                return Err(E_TOO_LARGE);
+            }
+        };
+        if n as u64 > buf_len {
+            return Err(E_TOO_SMALL);
+        }
+        io.write_frame(frame_cap, buf_len as usize, &buf[..n])?;
+        // The peeked datagram, consumed (the same one: single-threaded
+        // set, nothing ran in between).
+        let _ = socket.recv();
+        let src_ip = match meta.endpoint.addr {
+            IpAddress::Ipv4(a) => {
+                let o = a.octets();
+                ip_pack(o[0], o[1], o[2], o[3])
+            }
+            // Unreachable while smoltcp is built IPv4-only; kept for an
+            // IPv6-enabled build.
+            #[allow(unreachable_patterns)]
+            _ => return Err(E_BAD_ARGS),
+        };
+        Ok((n as u64, src_ip, meta.endpoint.port as u64))
+    }
+
+    /// `CLOSE` — release the handle and its socket.
+    pub fn close(&mut self, set: &mut SocketSet, owner: u64, handle: u64) -> Result<(), u64> {
+        let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        let entry = self.entries[idx].take().expect("checked by find");
+        set.remove(entry.handle);
+        Ok(())
+    }
+
+    /// `POLL` — is a datagram waiting on the handle?
+    pub fn poll(&mut self, set: &mut SocketSet, owner: u64, handle: u64) -> Result<bool, u64> {
+        let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        let entry = self.entries[idx].as_ref().expect("checked by find");
+        let socket = set.get_mut::<udp::Socket>(entry.handle);
+        Ok(socket.can_recv())
+    }
+
+    // -- the stream wing (v3 — TCP) ------------------------------------
+
+    /// One fresh TCP socket with the plane's own buffer budget each
+    /// way (the echo socket's shape).
+    fn stream_socket() -> tcp::Socket<'static> {
+        let rx = tcp::SocketBuffer::new(alloc::vec![0u8; STREAM_BUF]);
+        let tx = tcp::SocketBuffer::new(alloc::vec![0u8; STREAM_BUF]);
+        tcp::Socket::new(rx, tx)
+    }
+
+    /// `STREAM_DIAL` — open a TCP lane: bind `src_port`, aim at
+    /// `dst_ip:dst_port`, answer a handle. The connect is
+    /// **asynchronous** (the stack's own polls drive the handshake —
+    /// `stream_state` answers its progress; a refused handshake turns
+    /// the state CLOSED).
+    pub fn stream_dial(
+        &mut self,
+        cx: &mut smoltcp::iface::Context,
+        set: &mut SocketSet,
+        owner: u64,
+        dst_ip: u64,
+        dst_port: u64,
+        src_port: u64,
+    ) -> Result<u64, u64> {
+        if dst_port == 0 || src_port == 0 || dst_port > 0xFFFF || src_port > 0xFFFF {
+            return Err(E_BAD_ARGS);
+        }
+        let (o0, o1, o2, o3) = ip_unpack(dst_ip);
+        let dst = IpEndpoint::new(IpAddress::v4(o0, o1, o2, o3), dst_port as u16);
+
+        let Some(slot) = self.entries.iter().position(|e| e.is_none()) else {
+            return Err(E_REFUSED);
+        };
+
+        let mut socket = Self::stream_socket();
+        // The local endpoint: the caller's own port (the lane's word);
+        // the address is the stack's (the interface's own choice —
+        // the port-only shape leaves the address unspecified and the
+        // connect picks the interface's source address).
+        if socket.connect(cx, dst, src_port as u16).is_err() {
+            return Err(E_REFUSED);
+        }
+        let handle = set.add(socket);
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        self.entries[slot] = Some(Entry {
+            owner,
+            kind: Kind::Stream,
+            dst: Some(dst),
+            port: src_port as u16,
+            handle,
+        });
+        Ok(id)
+    }
+
+    /// `STREAM_LISTEN` — bind `port` as a TCP door: the smoltcp
+    /// discipline is one-connection-per-listener, so ACCEPT re-arms a
+    /// fresh listener under the same port (the door never closes).
+    pub fn stream_listen(
+        &mut self,
+        set: &mut SocketSet,
+        owner: u64,
+        port: u64,
+    ) -> Result<u64, u64> {
+        if port == 0 || port > 0xFFFF {
+            return Err(E_BAD_ARGS);
+        }
+        let Some(slot) = self.entries.iter().position(|e| e.is_none()) else {
+            return Err(E_REFUSED);
+        };
+        let mut socket = Self::stream_socket();
+        socket.listen(port as u16).map_err(|_| E_REFUSED)?;
+        let handle = set.add(socket);
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        self.entries[slot] = Some(Entry {
+            owner,
+            kind: Kind::Listen,
+            dst: None,
+            port: port as u16,
+            handle,
+        });
+        Ok(id)
+    }
+
+    /// `STREAM_ACCEPT` — take the next landed connection off a listen
+    /// handle: the listener socket that BECAME the connection turns
+    /// into the accepted stream under a fresh id, and a fresh listener
+    /// re-arms under the same port in its place (the door stays open —
+    /// the id the caller holds keeps serving). Answers the accepted
+    /// handle and the peer's packed address; nothing landed yet →
+    /// [`E_EMPTY`].
+    pub fn stream_accept(
+        &mut self,
+        set: &mut SocketSet,
+        owner: u64,
+        handle: u64,
+    ) -> Result<(u64, u64), u64> {
+        let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        let entry = self.entries[idx].as_ref().expect("checked by find");
+        if entry.kind != Kind::Listen {
+            return Err(E_NOT_STREAM);
+        }
+        let socket = set.get_mut::<tcp::Socket>(entry.handle);
+        if !socket.is_active() {
+            return Err(E_EMPTY); // no connection landed yet
+        }
+        // The peer's word (the accepted lane's own endpoint).
+        let peer = socket.remote_endpoint();
+        let port = entry.port;
+        // The accepted stream: the connected socket moves to a fresh
+        // slot under a fresh id (POSIX's accepted fd).
+        let Some(free) = self.entries.iter().position(|e| e.is_none()) else {
+            return Err(E_REFUSED);
+        };
+        let acc_id = self.next;
+        self.next = self.next.saturating_add(1);
+        self.entries[free] = Some(Entry {
+            owner,
+            kind: Kind::Stream,
+            dst: peer,
+            port,
+            handle: entry.handle,
+        });
+        // The fresh listener under the same port — the door stays
+        // open at the caller's own id.
+        let mut listener = Self::stream_socket();
+        listener.listen(port).map_err(|_| E_REFUSED)?;
+        let lhandle = set.add(listener);
+        self.entries[idx] = Some(Entry {
+            owner,
+            kind: Kind::Listen,
+            dst: None,
+            port,
+            handle: lhandle,
+        });
+        // The peer's packed address (the RECV reply's own shape).
+        let packed = match peer.map(|p| p.addr) {
+            Some(IpAddress::Ipv4(a)) => {
+                let o = a.octets();
+                ip_pack(o[0], o[1], o[2], o[3]) | ((peer.map(|p| p.port as u64).unwrap_or(0)) << 32)
+            }
+            _ => 0,
+        };
+        Ok((acc_id, packed))
+    }
+
+    /// `STREAM_SEND` — copy `len` bytes of the conveyed frame into the
+    /// lane's send buffer: the answer is the count TAKEN (a stream, not
+    /// a datagram — partial sends are the word; `0` = the buffer is
+    /// full, the caller's own retry).
+    pub fn stream_send<I: FrameIo>(
+        &mut self,
+        set: &mut SocketSet,
+        io: &mut I,
+        owner: u64,
+        handle: u64,
+        len: u64,
+        frame_cap: u64,
+    ) -> Result<u64, u64> {
+        if len == 0 || len > MAX_STREAM {
+            return Err(if len > MAX_STREAM {
+                E_TOO_LARGE
+            } else {
+                E_BAD_ARGS
+            });
+        }
+        let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        let entry = self.entries[idx].as_ref().expect("checked by find");
+        if entry.kind != Kind::Stream {
+            return Err(E_NOT_STREAM);
+        }
+        let mut buf = [0u8; MAX_STREAM as usize];
+        io.read_frame(frame_cap, len as usize, &mut buf[..len as usize])?;
+        let socket = set.get_mut::<tcp::Socket>(entry.handle);
+        if !socket.is_open() {
+            return Err(E_CLOSED); // a refused dial or a closed lane
+        }
+        let took = socket.send_slice(&buf[..len as usize]).unwrap_or(0) as u64;
+        Ok(took)
+    }
+
+    /// `STREAM_RECV` — take up to `buf_len` bytes out of the lane into
+    /// the conveyed frame: the answer is the count; nothing landed
+    /// answers [`E_EMPTY`]; a drained-closed lane answers the plain `0`
+    /// (EOF's own word — a FIN'd lane, read out to the end).
+    pub fn stream_recv<I: FrameIo>(
+        &mut self,
+        set: &mut SocketSet,
+        io: &mut I,
+        owner: u64,
+        handle: u64,
+        buf_len: u64,
+        frame_cap: u64,
+    ) -> Result<u64, u64> {
+        if buf_len == 0 || buf_len > MAX_STREAM {
+            return Err(E_BAD_ARGS);
+        }
+        let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        let entry = self.entries[idx].as_ref().expect("checked by find");
+        if entry.kind != Kind::Stream {
+            return Err(E_NOT_STREAM);
+        }
+        let socket = set.get_mut::<tcp::Socket>(entry.handle);
+        if !socket.can_recv() {
+            return if socket.is_open() {
+                Err(E_EMPTY) // live lane, nothing landed yet
+            } else {
+                Ok(0) // EOF: the FIN'd lane, read out to the end
+            };
+        }
+        let mut buf = [0u8; MAX_STREAM as usize];
+        let n = socket.recv_slice(&mut buf[..buf_len as usize]).unwrap_or(0);
+        io.write_frame(frame_cap, buf_len as usize, &buf[..n])?;
+        Ok(n as u64)
+    }
+
+    /// `STREAM_STATE` — the lane's own word: the state (connecting /
+    /// established / closed) and the readiness bits (readable,
+    /// writable — the poll probe's stream sibling).
+    pub fn stream_state(
+        &mut self,
+        set: &mut SocketSet,
+        owner: u64,
+        handle: u64,
+    ) -> Result<(u64, u64), u64> {
+        let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        let entry = self.entries[idx].as_ref().expect("checked by find");
+        if entry.kind != Kind::Stream {
+            return Err(E_NOT_STREAM);
+        }
+        let socket = set.get_mut::<tcp::Socket>(entry.handle);
+        let state = match socket.state() {
+            tcp::State::SynSent | tcp::State::SynReceived => STREAM_CONNECTING,
+            tcp::State::Established => STREAM_ESTABLISHED,
+            _ => STREAM_CLOSED,
+        };
+        let ready = u64::from(socket.can_recv()) * STREAM_READABLE
+            | u64::from(socket.can_send()) * STREAM_WRITABLE;
+        Ok((state, ready))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The frame-IO seam
+// ---------------------------------------------------------------------------
+
+/// The datagram payload seam: a conveyed frame cap → bytes out, bytes
+/// into a conveyed frame. The real half maps the range at a scratch
+/// page and copies; the fake half is the host tests' book.
+pub trait FrameIo {
+    /// Reads `len` bytes of the frame `cap` into `out` (out is
+    /// exactly `len` long — the copy is the plane's own).
+    fn read_frame(&mut self, cap: u64, len: usize, out: &mut [u8]) -> Result<(), u64>;
+    /// Writes `bytes` into the frame `cap` (sized `buf_len` by the
+    /// protocol's geometry word).
+    fn write_frame(&mut self, cap: u64, buf_len: usize, bytes: &[u8]) -> Result<(), u64>;
+    /// Releases the frame cap the request conveyed (the client's
+    /// one-shot REF moved into this server's table — once the copy is
+    /// done it is nobody's). The default keeps it (host fakes).
+    fn release(&mut self, _cap: u64) {}
+}
+
+/// The real frame IO (the nomad target): one scratch page — a
+/// datagram is under one page and a frame range is page-multiples,
+/// so the scratch never overruns by construction; the map/unmap pair
+/// brackets every copy.
+///
+/// **Runs only on the target.**
+pub struct RealFrameIo {
+    /// The server's own AS cap (`ROLE_SELF_AS` — the map authority).
+    pub as_cap: u64,
+}
+
+/// The stack's frame-copy page. Kept above the NIC driver's BAR mapping
+/// window at `0x6000_...`, and below its slab window at `0x6900_...`.
+pub const SCRATCH: u64 = 0x0000_6400_0000_0000;
+
+impl FrameIo for RealFrameIo {
+    fn read_frame(&mut self, cap: u64, len: usize, out: &mut [u8]) -> Result<(), u64> {
+        use nomad::cap::{CapHandle, CapKind, Rights};
+        let map = nomad::mem::mem_map(
+            CapHandle(cap as usize),
+            CapKind::Ref,
+            CapHandle(self.as_cap as usize),
+            CapKind::Ref,
+            SCRATCH as usize,
+            Rights::READ,
+        );
+        if let nomad::SysResult::Err(c) = map {
+            return Err(c as u64);
+        }
+        // SAFETY: the whole conveyed range is mapped at SCRATCH; len
+        // is under one page, the range is page-multiples — the read
+        // stays inside the mapping by construction.
+        unsafe {
+            let src = core::slice::from_raw_parts(SCRATCH as *const u8, len);
+            out.copy_from_slice(src);
+        }
+        let _ = nomad::mem::mem_unmap_kind(
+            CapHandle(self.as_cap as usize),
+            CapKind::Ref,
+            SCRATCH as usize,
+            4096,
+        );
+        Ok(())
+    }
+
+    fn write_frame(&mut self, cap: u64, buf_len: usize, bytes: &[u8]) -> Result<(), u64> {
+        use nomad::cap::{CapHandle, CapKind, Rights};
+        let map = nomad::mem::mem_map(
+            CapHandle(cap as usize),
+            CapKind::Ref,
+            CapHandle(self.as_cap as usize),
+            CapKind::Ref,
+            SCRATCH as usize,
+            Rights::WRITE,
+        );
+        if let nomad::SysResult::Err(c) = map {
+            return Err(c as u64);
+        }
+        // SAFETY: as read_frame — bytes fits buf_len fits the page.
+        unsafe {
+            let dst = core::slice::from_raw_parts_mut(SCRATCH as *mut u8, buf_len);
+            dst[..bytes.len()].copy_from_slice(bytes);
+        }
+        let _ = nomad::mem::mem_unmap_kind(
+            CapHandle(self.as_cap as usize),
+            CapKind::Ref,
+            SCRATCH as usize,
+            4096,
+        );
+        Ok(())
+    }
+
+    fn release(&mut self, cap: u64) {
+        let _ = nomad::cap::cap_destroy(nomad::cap::CapHandle(cap as usize));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The handler (the session model's request wing)
+// ---------------------------------------------------------------------------
+
+/// The NSOCK request handler: one `poll_once` dispatch, the plane
+/// under it. The borrow is per-dispatch (the main loop owns the
+/// interface and polls it between dispatches).
+pub struct SocketsHandler<'a, 's, I: FrameIo> {
+    /// The socket table.
+    pub plane: &'a mut SocketPlane,
+    /// The shared socket set (the interface polls the same set; its
+    /// own storage lifetime is the set's, not the borrow's).
+    pub set: &'a mut SocketSet<'s>,
+    /// The frame IO seam.
+    pub io: &'a mut I,
+    /// The interface context (the stream dial's connect needs it —
+    /// the interface's own source-address pick; the borrow is the
+    /// same per-dispatch discipline as the set's).
+    pub cx: &'a mut smoltcp::iface::Context,
+}
+
+impl<'a, 's, I: FrameIo> nomad::server::Handler for SocketsHandler<'a, 's, I> {
+    fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> nomad::server::Reply {
+        let req = Request::decode(&data);
+        let reply = match req.op {
+            NS_OP_DIAL => {
+                let dst_port = req.a1 & 0xFFFF_FFFF;
+                let src_port = req.a1 >> 32;
+                match self.plane.dial(self.set, badge, req.a0, dst_port, src_port) {
+                    Ok(handle) => Reply::ok(req.tag, handle, 0),
+                    Err(c) => Reply::err(req.tag, c),
+                }
+            }
+            NS_OP_SEND => {
+                if caps[0] == nomad::wire::VOID_CAP {
+                    Reply::err(req.tag, E_BAD_ARGS)
+                } else {
+                    match self
+                        .plane
+                        .send(self.set, self.io, badge, req.a0, req.a1, caps[0])
+                    {
+                        Ok(()) => Reply::ok(req.tag, 0, 0),
+                        Err(c) => Reply::err(req.tag, c),
+                    }
+                }
+            }
+            NS_OP_RECV => {
+                if caps[0] == nomad::wire::VOID_CAP {
+                    Reply::err(req.tag, E_BAD_ARGS)
+                } else {
+                    // The reply: len, then src_ip | src_port<<32.
+                    match self
+                        .plane
+                        .recv(self.set, self.io, badge, req.a0, req.a1, caps[0])
+                    {
+                        Ok((len, src_ip, src_port)) => {
+                            Reply::ok(req.tag, len, recv_src(src_ip, src_port))
+                        }
+                        Err(c) => Reply::err(req.tag, c),
+                    }
+                }
+            }
+            NS_OP_CLOSE => match self.plane.close(self.set, badge, req.a0) {
+                Ok(()) => Reply::ok(req.tag, 0, 0),
+                Err(c) => Reply::err(req.tag, c),
+            },
+            NS_OP_POLL => match self.plane.poll(self.set, badge, req.a0) {
+                Ok(ready) => Reply::ok(req.tag, ready as u64, 0),
+                Err(c) => Reply::err(req.tag, c),
+            },
+            // The v2 server wing: a server's own door, then the
+            // reply aimed at whoever asked.
+            NS_OP_LISTEN => match self.plane.listen(self.set, badge, req.a0) {
+                Ok(handle) => Reply::ok(req.tag, handle, 0),
+                Err(c) => Reply::err(req.tag, c),
+            },
+            NS_OP_SEND_TO => {
+                if caps[0] == nomad::wire::VOID_CAP {
+                    Reply::err(req.tag, E_BAD_ARGS)
+                } else {
+                    let len = send_to_len(req.a1);
+                    let src = send_to_src(req.a1);
+                    match self
+                        .plane
+                        .send_to(self.set, self.io, badge, req.a0, len, src, caps[0])
+                    {
+                        Ok(()) => Reply::ok(req.tag, 0, 0),
+                        Err(c) => Reply::err(req.tag, c),
+                    }
+                }
+            }
+            // The v3 stream wing (TCP): the same four slots, the
+            // stream's own words (the partial-take send, the EOF
+            // recv, the accept's peer).
+            NS_OP_STREAM_DIAL => {
+                let dst_port = req.a1 & 0xFFFF_FFFF;
+                let src_port = req.a1 >> 32;
+                match self
+                    .plane
+                    .stream_dial(self.cx, self.set, badge, req.a0, dst_port, src_port)
+                {
+                    Ok(handle) => Reply::ok(req.tag, handle, 0),
+                    Err(c) => Reply::err(req.tag, c),
+                }
+            }
+            NS_OP_STREAM_LISTEN => match self.plane.stream_listen(self.set, badge, req.a0) {
+                Ok(handle) => Reply::ok(req.tag, handle, 0),
+                Err(c) => Reply::err(req.tag, c),
+            },
+            NS_OP_STREAM_ACCEPT => match self.plane.stream_accept(self.set, badge, req.a0) {
+                Ok((handle, peer)) => Reply::ok(req.tag, handle, peer),
+                Err(c) => Reply::err(req.tag, c),
+            },
+            NS_OP_STREAM_SEND => {
+                if caps[0] == nomad::wire::VOID_CAP {
+                    Reply::err(req.tag, E_BAD_ARGS)
+                } else {
+                    match self
+                        .plane
+                        .stream_send(self.set, self.io, badge, req.a0, req.a1, caps[0])
+                    {
+                        Ok(took) => Reply::ok(req.tag, took, 0),
+                        Err(c) => Reply::err(req.tag, c),
+                    }
+                }
+            }
+            NS_OP_STREAM_RECV => {
+                if caps[0] == nomad::wire::VOID_CAP {
+                    Reply::err(req.tag, E_BAD_ARGS)
+                } else {
+                    match self
+                        .plane
+                        .stream_recv(self.set, self.io, badge, req.a0, req.a1, caps[0])
+                    {
+                        Ok(len) => Reply::ok(req.tag, len, 0),
+                        Err(c) => Reply::err(req.tag, c),
+                    }
+                }
+            }
+            NS_OP_STREAM_STATE => match self.plane.stream_state(self.set, badge, req.a0) {
+                Ok((state, ready)) => Reply::ok(req.tag, state, ready),
+                Err(c) => Reply::err(req.tag, c),
+            },
+            _ => Reply::err(req.tag, E_BAD_OPCODE),
+        };
+        // The conveyed frame REF is ours now (moved by the client's
+        // train) — the copy is done, release it (otherwise every
+        // SEND/RECV leaks a table slot).
+        if caps[0] != nomad::wire::VOID_CAP {
+            self.io.release(caps[0]);
+        }
+        nomad::server::Reply::Sync {
+            r0: reply.status,
+            data: reply.data(),
+            caps: [nomad::wire::VOID_CAP; 4],
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host tests: the real smoltcp stack on a loopback cable, the plane
+// pure over it (the fake frame IO is the only stand-in).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use nomad::server::Handler;
+    use smoltcp::iface::{Config, Interface};
+    use smoltcp::phy::{Loopback, Medium};
+    use smoltcp::time::Instant;
+    use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Address};
+    use std::collections::BTreeMap;
+
+    /// The frame-IO book: cap id → bytes (the host stand-in for the
+    /// scratch page).
+    struct FakeIo {
+        frames: BTreeMap<u64, std::vec::Vec<u8>>,
+        fails: bool,
+    }
+
+    impl FakeIo {
+        fn new() -> Self {
+            Self {
+                frames: BTreeMap::new(),
+                fails: false,
+            }
+        }
+
+        fn put(&mut self, cap: u64, bytes: &[u8]) {
+            self.frames.insert(cap, bytes.to_vec());
+        }
+    }
+
+    impl FrameIo for FakeIo {
+        fn read_frame(&mut self, cap: u64, len: usize, out: &mut [u8]) -> Result<(), u64> {
+            let frame = self.frames.get(&cap).ok_or(E_BAD_ARGS)?;
+            if frame.len() < len {
+                return Err(E_TOO_SMALL);
+            }
+            out.copy_from_slice(&frame[..len]);
+            if self.fails {
+                return Err(E_REFUSED);
+            }
+            Ok(())
+        }
+
+        fn write_frame(&mut self, cap: u64, buf_len: usize, bytes: &[u8]) -> Result<(), u64> {
+            let frame = self.frames.get_mut(&cap).ok_or(E_BAD_ARGS)?;
+            if frame.len() < buf_len || buf_len < bytes.len() {
+                return Err(E_TOO_SMALL);
+            }
+            frame[..bytes.len()].copy_from_slice(bytes);
+            if self.fails {
+                return Err(E_REFUSED);
+            }
+            Ok(())
+        }
+    }
+
+    fn stack() -> (Interface, Loopback, SocketSet<'static>) {
+        let mut device = Loopback::new(Medium::Ethernet);
+        let config = Config::new(HardwareAddress::Ethernet(EthernetAddress([
+            0x02, 0, 0, 0, 0, 1,
+        ])));
+        let mut iface = Interface::new(config, &mut device, Instant::from_millis(0));
+        iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(IpCidr::new(IpAddress::v4(192, 168, 0, 1).into(), 24))
+                .expect("one address fits");
+        });
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(192, 168, 0, 254))
+            .expect("the route table has room");
+        (iface, device, SocketSet::new(alloc::vec![]))
+    }
+
+    fn pump(iface: &mut Interface, device: &mut Loopback, set: &mut SocketSet, n: usize) {
+        for i in 0.. {
+            iface.poll(Instant::from_millis(i), device, set);
+            if i >= n as i64 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn dial_send_recv_closes_over_the_real_stack() {
+        let (mut iface, mut dev, mut set) = stack();
+        let mut plane = SocketPlane::new();
+        let mut io = FakeIo::new();
+
+        // Two lanes: the client 5000 → the server 6000 (the same
+        // machine's loopback — the smoke's own shape).
+        let client = plane
+            .dial(&mut set, 0xAA, ip_pack(192, 168, 0, 1), 6000, 5000)
+            .expect("dial");
+        let server = plane
+            .dial(&mut set, 0xBB, ip_pack(192, 168, 0, 1), 5000, 6000)
+            .expect("dial");
+        assert_ne!(client, server);
+
+        // Nothing to receive yet: POLL honest, RECV E_EMPTY.
+        assert!(!plane.poll(&mut set, 0xBB, server).unwrap());
+        assert_eq!(
+            plane
+                .recv(&mut set, &mut io, 0xBB, server, 1472, 0x40)
+                .unwrap_err(),
+            E_EMPTY
+        );
+
+        // SEND rides the caller's frame; the stack moves it at the
+        // next polls (out, then in).
+        io.put(0x30, b"HELLO-AUTHR");
+        plane
+            .send(&mut set, &mut io, 0xAA, client, 11, 0x30)
+            .expect("send");
+        pump(&mut iface, &mut dev, &mut set, 3);
+        assert!(plane.poll(&mut set, 0xBB, server).unwrap());
+
+        // RECV writes the caller's frame and answers the origin.
+        io.put(0x40, &alloc::vec![0u8; 1472]);
+        let (len, src_ip, src_port) = plane
+            .recv(&mut set, &mut io, 0xBB, server, 1472, 0x40)
+            .expect("recv");
+        assert_eq!(len, 11);
+        assert_eq!(io.frames[&0x40][..11], b"HELLO-AUTHR"[..]);
+        assert_eq!((src_ip, src_port), (ip_pack(192, 168, 0, 1), 5000));
+
+        // CLOSE releases the lane: the handle is nobody's.
+        plane.close(&mut set, 0xBB, server).expect("close");
+        assert_eq!(
+            plane.poll(&mut set, 0xBB, server).unwrap_err(),
+            E_BAD_HANDLE
+        );
+        plane.close(&mut set, 0xAA, client).expect("close");
+    }
+
+    /// The v3 stream wing over the REAL stack: a client dials a
+    /// server's door, the handshake lands at the polls, ACCEPT takes
+    /// the connection (the door re-arms under the same port — a SECOND
+    /// dial lands on the fresh listener), the send/recv words ride the
+    /// lane both ways, the state words answer the lifecycle.
+    #[test]
+    fn the_stream_wing_dials_listens_accepts_and_echoes() {
+        let (mut iface, mut dev, mut set) = stack();
+        let mut plane = SocketPlane::new();
+        let mut io = FakeIo::new();
+        // The server's door first (port 7 — the smoke's own).
+        let door = plane.stream_listen(&mut set, 0xBB, 7).expect("listen");
+        // Nothing to accept yet: the honest empty word.
+        assert_eq!(
+            plane.stream_accept(&mut set, 0xBB, door).unwrap_err(),
+            E_EMPTY
+        );
+        // The client dials: the state is CONNECTING first, then the
+        // polls drive the handshake home.
+        let client = plane
+            .stream_dial(
+                iface.context(),
+                &mut set,
+                0xAA,
+                ip_pack(192, 168, 0, 1),
+                7,
+                5000,
+            )
+            .expect("dial");
+        let (state, _) = plane.stream_state(&mut set, 0xAA, client).unwrap();
+        assert_eq!(state, STREAM_CONNECTING);
+        pump(&mut iface, &mut dev, &mut set, 4);
+        let (state, ready) = plane.stream_state(&mut set, 0xAA, client).unwrap();
+        assert_eq!(state, STREAM_ESTABLISHED);
+        // Nothing has arrived yet: READABLE is honestly 0 (the ABI's
+        // own word — "a RECV would answer bytes").
+        assert_eq!(ready, STREAM_WRITABLE);
+        // The accept: the accepted lane under a fresh id, the peer's
+        // packed address rides the answer, the door stays open.
+        let (accepted, peer) = plane.stream_accept(&mut set, 0xBB, door).expect("accept");
+        assert_ne!(accepted, door);
+        assert_eq!(accept_peer_ip(peer), ip_pack(192, 168, 0, 1));
+        assert_eq!(accept_peer_port(peer), 5000);
+        // The client sends; the polls move it; the accepted lane takes
+        // it out whole.
+        io.put(0x30, b"TCP-ON-NOMAD");
+        let took = plane
+            .stream_send(&mut set, &mut io, 0xAA, client, 12, 0x30)
+            .expect("send");
+        assert_eq!(took, 12);
+        pump(&mut iface, &mut dev, &mut set, 4);
+        io.put(0x40, &alloc::vec![0u8; 64]);
+        let n = plane
+            .stream_recv(&mut set, &mut io, 0xBB, accepted, 64, 0x40)
+            .expect("recv");
+        assert_eq!(n, 12);
+        assert_eq!(&io.frames[&0x40][..12], b"TCP-ON-NOMAD");
+        // The return lane: the accepted end sends, the client recvs.
+        io.put(0x50, b"ACK");
+        assert_eq!(
+            plane
+                .stream_send(&mut set, &mut io, 0xBB, accepted, 3, 0x50)
+                .unwrap(),
+            3
+        );
+        pump(&mut iface, &mut dev, &mut set, 4);
+        io.put(0x60, &alloc::vec![0u8; 64]);
+        assert_eq!(
+            plane
+                .stream_recv(&mut set, &mut io, 0xAA, client, 64, 0x60)
+                .unwrap(),
+            3
+        );
+        assert_eq!(&io.frames[&0x60][..3], b"ACK");
+        // The walls: a datagram verb on a stream lane, a stream verb
+        // on the door, another badge's stream.
+        assert_eq!(
+            plane
+                .stream_recv(&mut set, &mut io, 0xBB, door, 64, 0x60)
+                .unwrap_err(),
+            E_NOT_STREAM
+        );
+        assert_eq!(
+            plane.stream_state(&mut set, 0xCC, accepted).unwrap_err(),
+            E_BAD_HANDLE
+        );
+        // The door re-armed: a SECOND dial lands on the fresh listener.
+        let client2 = plane
+            .stream_dial(
+                iface.context(),
+                &mut set,
+                0xCC,
+                ip_pack(192, 168, 0, 1),
+                7,
+                5001,
+            )
+            .expect("dial two");
+        pump(&mut iface, &mut dev, &mut set, 4);
+        let (accepted2, peer2) = plane
+            .stream_accept(&mut set, 0xBB, door)
+            .expect("accept two");
+        assert_eq!(accept_peer_port(peer2), 5001);
+        // The accepted lane is the DOOR owner's (the accept's own
+        // badge), never the dialer's.
+        assert_eq!(
+            plane.stream_state(&mut set, 0xBB, accepted2).unwrap().0,
+            STREAM_ESTABLISHED
+        );
+        // The close releases the lanes (both planes' own word).
+        plane.stream_state(&mut set, 0xAA, client).unwrap();
+        plane.close(&mut set, 0xAA, client).expect("close client");
+        plane
+            .close(&mut set, 0xCC, client2)
+            .expect("close client two");
+        plane
+            .close(&mut set, 0xBB, accepted)
+            .expect("close accepted");
+        plane
+            .close(&mut set, 0xBB, accepted2)
+            .expect("close accepted two");
+        plane.close(&mut set, 0xBB, door).expect("close door");
+    }
+
+    #[test]
+    fn the_lane_walls_hold() {
+        let (_iface, _dev, mut set) = stack();
+        let mut plane = SocketPlane::new();
+        let mut io = FakeIo::new();
+        let a = plane
+            .dial(&mut set, 0xAA, ip_pack(192, 168, 0, 1), 6000, 5000)
+            .expect("dial");
+        // Another badge's handle is as good as no handle.
+        assert_eq!(plane.poll(&mut set, 0xCC, a).unwrap_err(), E_BAD_HANDLE);
+        // Zero ports refuse; the range check is the wire's own rule.
+        assert_eq!(
+            plane
+                .dial(&mut set, 0xAA, ip_pack(10, 0, 0, 1), 0, 5000)
+                .unwrap_err(),
+            E_BAD_ARGS
+        );
+        assert_eq!(
+            plane
+                .dial(&mut set, 0xAA, ip_pack(10, 0, 0, 1), 6000, 0x1_0000)
+                .unwrap_err(),
+            E_BAD_ARGS
+        );
+        // Size walls: SEND above the ceiling, RECV with a zero
+        // buffer, SEND of nothing.
+        io.put(0x30, &alloc::vec![0u8; 1500]);
+        assert_eq!(
+            plane
+                .send(&mut set, &mut io, 0xAA, a, 1473, 0x30)
+                .unwrap_err(),
+            E_TOO_LARGE
+        );
+        assert_eq!(
+            plane.send(&mut set, &mut io, 0xAA, a, 0, 0x30).unwrap_err(),
+            E_BAD_ARGS
+        );
+        assert_eq!(
+            plane.recv(&mut set, &mut io, 0xAA, a, 0, 0x40).unwrap_err(),
+            E_BAD_ARGS
+        );
+        // A frame the seam cannot read refuses the whole transfer.
+        assert_eq!(
+            plane.send(&mut set, &mut io, 0xAA, a, 4, 0x99).unwrap_err(),
+            E_BAD_ARGS
+        );
+    }
+
+    #[test]
+    fn the_handler_shapes_the_wire() {
+        let (mut iface, _dev, mut set) = stack();
+        let mut plane = SocketPlane::new();
+        let mut io = FakeIo::new();
+        io.put(0x30, b"KRB-AS-REQ");
+        let mut handler = SocketsHandler {
+            plane: &mut plane,
+            set: &mut set,
+            io: &mut io,
+            cx: iface.context(),
+        };
+
+        // DIAL through the handler: the reply rides tag/status.
+        let reply = handler.request(
+            0xAA,
+            Request::dial(0x77, ip_pack(192, 168, 0, 1), 6000, 5000).data(),
+            [nomad::wire::VOID_CAP; 4],
+        );
+        let word = match reply {
+            nomad::server::Reply::Sync { r0, data, .. } => {
+                assert_eq!(r0, NS_OK);
+                data
+            }
+            _ => panic!("the reply must be sync"),
+        };
+        assert_eq!(word[0], 0x77, "the tag echoes");
+        assert_eq!(word[1], NS_OK, "the status rides second");
+        let handle = word[2];
+        assert_ne!(handle, 0);
+
+        // SEND through the handler (the frame cap rides the train).
+        let reply = handler.request(
+            0xAA,
+            Request::send(0x78, handle, 10).data(),
+            [
+                0x30,
+                nomad::wire::VOID_CAP,
+                nomad::wire::VOID_CAP,
+                nomad::wire::VOID_CAP,
+            ],
+        );
+        match reply {
+            nomad::server::Reply::Sync { r0, data, .. } => {
+                assert_eq!((r0, data[0], data[1]), (NS_OK, 0x78, NS_OK));
+            }
+            _ => panic!("the reply must be sync"),
+        }
+
+        // An unknown opcode is the honest refusal, never a drop.
+        let reply = handler.request(0xAA, [99, 0x79, 0, 0], [nomad::wire::VOID_CAP; 4]);
+        match reply {
+            nomad::server::Reply::Sync { r0, data, .. } => {
+                assert_eq!((r0, data[0], data[1]), (E_BAD_OPCODE, 0x79, E_BAD_OPCODE));
+            }
+            _ => panic!("the reply must be sync"),
+        }
+    }
+
+    #[test]
+    fn the_table_is_bounded_and_honest() {
+        let (_iface, _dev, mut set) = stack();
+        let mut plane = SocketPlane::new();
+        // Fill the table: one per badge (MAX_SOCKETS lanes).
+        for i in 0..MAX_SOCKETS as u64 {
+            plane
+                .dial(
+                    &mut set,
+                    0x100 + i,
+                    ip_pack(10, 0, 0, 1),
+                    6000,
+                    4000 + i as u16 as u64,
+                )
+                .expect("dial fills");
+        }
+        // The next dial refuses (the honest full-table word).
+        assert_eq!(
+            plane
+                .dial(&mut set, 0x200, ip_pack(10, 0, 0, 1), 6000, 4100)
+                .unwrap_err(),
+            E_REFUSED
+        );
+        // A close frees the lane.
+        plane.close(&mut set, 0x100, 1).expect("close");
+        assert!(
+            plane
+                .dial(&mut set, 0x200, ip_pack(10, 0, 0, 1), 6000, 4100)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_listen_lane_answers_two_origins() {
+        // The v2 server wing over the real stack: one LISTEN door,
+        // two clients dialing in from their own lanes — the server
+        // RECVs each request (the origin word rides the reply) and
+        // SEND_TOs the answer back at exactly that origin.
+        let (mut iface, mut dev, mut set) = stack();
+        let mut plane = SocketPlane::new();
+        let mut io = FakeIo::new();
+
+        // The server's door on 8899 (the AUTHR port — the smoke's own
+        // shape, the brief's phase-3 word).
+        let door = plane.listen(&mut set, 0xBB, 8899).expect("listen");
+
+        // Two clients on their own aimed lanes.
+        let alice = plane
+            .dial(&mut set, 0xA1, ip_pack(192, 168, 0, 1), 8899, 5001)
+            .expect("alice dials");
+        let bob = plane
+            .dial(&mut set, 0xA2, ip_pack(192, 168, 0, 1), 8899, 5002)
+            .expect("bob dials");
+
+        // Alice asks first.
+        io.put(0x31, b"REQ-ALICE");
+        plane
+            .send(&mut set, &mut io, 0xA1, alice, 9, 0x31)
+            .expect("alice sends");
+        pump(&mut iface, &mut dev, &mut set, 3);
+        assert!(plane.poll(&mut set, 0xBB, door).unwrap());
+        io.put(0x41, &alloc::vec![0u8; 1472]);
+        let (len, src_ip, src_port) = plane
+            .recv(&mut set, &mut io, 0xBB, door, 1472, 0x41)
+            .expect("the door receives");
+        assert_eq!((len, src_ip, src_port), (9, ip_pack(192, 168, 0, 1), 5001));
+
+        // The answer rides the origin word the RECV reply carried.
+        io.put(0x51, b"ANSWER-A1");
+        plane
+            .send_to(
+                &mut set,
+                &mut io,
+                0xBB,
+                door,
+                9,
+                recv_src(src_ip, src_port),
+                0x51,
+            )
+            .expect("send_to the asking origin");
+        pump(&mut iface, &mut dev, &mut set, 3);
+        io.put(0x61, &alloc::vec![0u8; 1472]);
+        let (len, _ip, port) = plane
+            .recv(&mut set, &mut io, 0xA1, alice, 1472, 0x61)
+            .expect("alice receives");
+        assert_eq!(len, 9);
+        assert_eq!(port, 8899);
+        assert_eq!(&io.frames[&0x61][..9], &b"ANSWER-A1"[..]);
+
+        // Bob asks from his own lane: the same door answers him.
+        io.put(0x32, b"REQ-BOB!");
+        plane
+            .send(&mut set, &mut io, 0xA2, bob, 8, 0x32)
+            .expect("bob sends");
+        pump(&mut iface, &mut dev, &mut set, 3);
+        assert!(plane.poll(&mut set, 0xBB, door).unwrap());
+        io.put(0x42, &alloc::vec![0u8; 1472]);
+        let (len, src_ip, src_port) = plane
+            .recv(&mut set, &mut io, 0xBB, door, 1472, 0x42)
+            .expect("the door receives bob's");
+        assert_eq!((len, src_ip, src_port), (8, ip_pack(192, 168, 0, 1), 5002));
+        io.put(0x52, b"ANSWER-B");
+        plane
+            .send_to(
+                &mut set,
+                &mut io,
+                0xBB,
+                door,
+                8,
+                recv_src(src_ip, src_port),
+                0x52,
+            )
+            .expect("send_to bob's origin");
+        pump(&mut iface, &mut dev, &mut set, 3);
+        io.put(0x62, &alloc::vec![0u8; 1472]);
+        let (len, _ip, port) = plane
+            .recv(&mut set, &mut io, 0xA2, bob, 1472, 0x62)
+            .expect("bob receives");
+        assert_eq!(len, 8);
+        assert_eq!(port, 8899);
+        assert_eq!(&io.frames[&0x62][..8], &b"ANSWER-B"[..]);
+
+        // The mix wall: SEND on a listen lane, SEND_TO on an aimed
+        // lane — both refuse (the v2 wing's own discipline).
+        io.put(0x33, b"NO-DOOR-SEND");
+        assert_eq!(
+            plane
+                .send(&mut set, &mut io, 0xBB, door, 12, 0x33)
+                .unwrap_err(),
+            E_BAD_ARGS
+        );
+        let origin = recv_src(ip_pack(192, 168, 0, 1), 5001);
+        assert_eq!(
+            plane
+                .send_to(&mut set, &mut io, 0xA1, alice, 8, origin, 0x52)
+                .unwrap_err(),
+            E_BAD_ARGS
+        );
+        // The listen wall's own refusals: a zero port, an
+        // out-of-range port.
+        assert_eq!(plane.listen(&mut set, 0xCC, 0).unwrap_err(), E_BAD_ARGS);
+        assert_eq!(
+            plane.listen(&mut set, 0xCC, 0x1_0000).unwrap_err(),
+            E_BAD_ARGS
+        );
+    }
+
+    #[test]
+    fn the_listen_wing_rides_the_handler() {
+        // The v2 words through the dispatch: LISTEN answers a
+        // handle, SEND_TO rides the frame cap train — the same
+        // discipline every word of the plane rides.
+        let (mut iface, _dev, mut set) = stack();
+        let mut plane = SocketPlane::new();
+        let mut io = FakeIo::new();
+        io.put(0x30, b"KRB-ERROR");
+        let mut handler = SocketsHandler {
+            plane: &mut plane,
+            set: &mut set,
+            io: &mut io,
+            cx: iface.context(),
+        };
+
+        // LISTEN through the handler.
+        let reply = handler.request(
+            0xBB,
+            Request::listen(0x81, 88).data(),
+            [nomad::wire::VOID_CAP; 4],
+        );
+        let handle = match reply {
+            nomad::server::Reply::Sync { r0, data, .. } => {
+                assert_eq!((r0, data[0], data[1]), (NS_OK, 0x81, NS_OK));
+                assert_ne!(data[2], 0, "the handle rides the third word");
+                data[2]
+            }
+            _ => panic!("the reply must be sync"),
+        };
+
+        // SEND_TO through the handler (the frame cap rides the
+        // train; the packed word carries the length and the origin).
+        let origin = recv_src(ip_pack(192, 168, 0, 1), 5001);
+        let reply = handler.request(
+            0xBB,
+            Request::send_to(0x82, handle, 9, origin).data(),
+            [
+                0x30,
+                nomad::wire::VOID_CAP,
+                nomad::wire::VOID_CAP,
+                nomad::wire::VOID_CAP,
+            ],
+        );
+        match reply {
+            nomad::server::Reply::Sync { r0, data, .. } => {
+                assert_eq!((r0, data[0], data[1]), (NS_OK, 0x82, NS_OK));
+            }
+            _ => panic!("the reply must be sync"),
+        }
+
+        // A SEND_TO without the frame cap refuses at the handler's
+        // own door (the wire's cap discipline).
+        let reply = handler.request(
+            0xBB,
+            Request::send_to(0x83, handle, 9, origin).data(),
+            [nomad::wire::VOID_CAP; 4],
+        );
+        match reply {
+            nomad::server::Reply::Sync { r0, data, .. } => {
+                assert_eq!((r0, data[1]), (E_BAD_ARGS, E_BAD_ARGS));
+            }
+            _ => panic!("the reply must be sync"),
+        }
+    }
+}

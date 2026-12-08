@@ -1,0 +1,17 @@
+[package]
+name = "drv-power"
+version = "0.1.0"
+edition.workspace = true
+description = "DRV.ACPI-POWER — the `power` role over the ACPI fixed-hardware block (platform ID NMD0001): S5 by SLP_TYP then SLP_EN into PM1a/PM1b_CNT, reset by the FADT reset register; the windows and the S5 values ride the platform records (no AML). Host-tested behind the Ports seam."
+
+[features]
+boot = ["dep:nomad"]
+
+[[bin]]
+name = "drv-power"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+platabi = { package = "mimoza-platabi", path = "../../abi/platabi" }
+nomad = { package = "libnomad", path = "../../libnomad", optional = true }

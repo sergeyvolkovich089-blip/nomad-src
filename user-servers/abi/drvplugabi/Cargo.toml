@@ -1,0 +1,7 @@
+[package]
+name = "drvplugabi"
+version = "0.1.0"
+edition.workspace = true
+description = "DRVPLUG_ABI — the driver-plugin descriptor (docs/drivers.md §7a): the one data symbol a driver .so exports (mimoza_plugin) so a plugin host can dlopen it, probe the handed register file, and run its serve loop in-process."
+
+[dependencies]

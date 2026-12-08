@@ -1,0 +1,735 @@
+//! Глобальный реестр задач: директория (SlotMap под одним локом) +
+//! атомарное слово состояния на слот для lock-free wake.
+//!
+//! Разделение ролей (цель — DAW-нагрузка на 128 ядрах без конвоев на
+//! общем локе):
+//!
+//! * `Mutex<SlotMap>` — истина для СТРУКТУРЫ: тело записи (`Task<A>`,
+//!   home, prio), spawn/exit/migrate, owner-мутации через
+//!   [`TaskRegistry::with_task_mut`]. Эти операции редки относительно
+//!   контекст-свитчей: горячий путь свитча touches только per-CPU
+//!   ready-очередь и кэш текущей задачи у диспетчера.
+//! * `shadow: Vec<AtomicU64>` — по слову на слот, упаковка
+//!   `[version:32 | prio:20 | cpu:8 | state:4]`. Истина для lock-free
+//!   чтений и пробуждений: [`TaskRegistry::route`],
+//!   [`TaskRegistry::shadow`], [`TaskRegistry::try_wake`] не берут лок.
+//!
+//! Семантика слова — wake-токен: оно сигнал/фильтр, а не дубль тела
+//! записи. [`TaskRegistry::try_wake`] делает CAS Blocked→Ready прямо по
+//! слову и возвращает home — вызывающий кладёт задачу в ready-очередь
+//! этого ядра; home-ядро уже под локом сверяет тело записи и легализует
+//! переход. Гонка «wake против exit» безвредна: enqueue упрётся в
+//! отсутствующую запись и будет выброшен.
+//!
+//! Version в слове берётся из SlotMap-ключа: после `exit` слот может быть
+//! переиспользован с version+1, и все lock-free операции по устаревшему
+//! `TaskId` отклоняются без обращения к директории.
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use attachable_slab_allocator::{SlabBox, SlabCache, locks::SpinLock};
+use intrusive_collections::{LinkedListLink, RBTreeLink};
+use slotmap::{Key, SlotMap};
+use ksync::Mutex;
+
+use system_types::task::{ProcessId, Task, TaskId, TaskState, WaitQueueId};
+use system_types::traits::arch::Arch;
+use system_types::traits::irq::CpuId;
+
+// ---------- Теневое слово ----------
+
+/// Коды состояний в теневом слове (порядок повторяет [`TaskState`]).
+pub const SH_FREE: u32 = 0;
+pub const SH_INIT: u32 = 1;
+pub const SH_READY: u32 = 2;
+pub const SH_RUNNING: u32 = 3;
+pub const SH_BLOCKED: u32 = 4;
+pub const SH_ZOMBIE: u32 = 5;
+/// Шаг 24 (fault как сообщение): остановлена фолтом, ждёт TASK_RESUME.
+pub const SH_FAULTED: u32 = 6;
+
+/// Поля слова: `[version:32 | prio:20 | cpu:8 | state:4]`.
+const CPU_BITS: u32 = 8;
+const PRIO_BITS: u32 = 20;
+/// Преяд CPU, адресуемых теневым словом (128-ядерная цель влезает).
+pub const MAX_REGISTRY_CPUS: usize = 1 << CPU_BITS;
+/// Потолок приоритета в теневом слове; значения выше насыщаются до
+/// потолка — тень эвристика/сигнал, бо́льшая точность не нужна.
+pub const MAX_SHADOW_PRIO: usize = (1 << PRIO_BITS) - 1;
+
+fn pack_word(state: u32, cpu: CpuId, prio: usize, version: u32) -> u64 {
+    (state as u64)
+        | (((cpu.as_u32() as u64) & ((1 << CPU_BITS) - 1)) << 4)
+        | (((prio as u64).min((1 << PRIO_BITS) - 1)) << (4 + CPU_BITS))
+        | ((version as u64) << 32)
+}
+
+fn unpack_word(w: u64) -> (u32, u32, usize, u32) {
+    (
+        (w & 0xF) as u32,
+        ((w >> 4) & ((1 << CPU_BITS) - 1)) as u32,
+        ((w >> (4 + CPU_BITS)) & ((1 << PRIO_BITS) - 1)) as usize,
+        (w >> 32) as u32,
+    )
+}
+
+fn state_code(state: &TaskState) -> u32 {
+    match state {
+        TaskState::Init => SH_INIT,
+        TaskState::Ready => SH_READY,
+        TaskState::Running => SH_RUNNING,
+        TaskState::Blocked { .. } => SH_BLOCKED,
+        TaskState::Faulted { .. } => SH_FAULTED,
+        TaskState::Zombie { .. } => SH_ZOMBIE,
+    }
+}
+
+/// Индекс теневого слота из ключа (низ 32 бит упаковки KeyData).
+fn slot_of(id: TaskId) -> usize {
+    id.data().as_ffi() as u32 as usize
+}
+
+/// Версия ключа (верх 32 бит упаковки KeyData) — тег живучести слова.
+fn version_of(id: TaskId) -> u32 {
+    (id.data().as_ffi() >> 32) as u32
+}
+
+// ---------- Записи, ошибки, результат wake ----------
+
+/// Запись директории: задача плюс планировочные поля, публикуемые в тень.
+pub struct TaskRecord<A: Arch> {
+    /// Собственный ключ — хранится, чтобы публикация тени не зависела от
+    /// того, кто её вызывает.
+    pub id: TaskId,
+    pub task: Task<A>,
+    /// Виртуальный приоритет (ключ ready-очереди); попадает в тень при
+    /// каждой публикации. Boost (priority inheritance) перезаписывает
+    /// это поле; `base_prio` хранит исходное значение для unboost.
+    pub prio: usize,
+    /// Базовый приоритет задачи: не меняется бустами, `unboost`
+    /// возвращает `prio` к нему.
+    pub base_prio: usize,
+    /// Домашний CPU: единственное ядро, которому разрешены мутации.
+    pub home: CpuId,
+    /// Интрузивная связка wait-очереди нотификаций: запись стоит максимум
+    /// в одной очереди (TaskState::Blocked хранит один queue-id).
+    /// Управление — только под локом своей очереди
+    /// ([`crate::notification`]); удаление записи из очереди ОБЯЗАНО
+    /// предшествовать освобождению (см. [`TaskRegistry::exit`]).
+    pub(crate) wait_link: LinkedListLink,
+    /// Интрузивный узел приоритетной (PI) очереди — [`RBTreeLink`]:
+    /// дерево упорядочено по `prio`, поэтому смена приоритета требует
+    /// снятия и повторной вставки (см. `TaskDescriptor` в
+    /// `system_types::traits::scheduler`). Второй узел нужен именно
+    /// потому, что задача может одновременно ждать в FIFO-очереди
+    /// нотификаций и стоять в PI-очереди мьютекса: разные контейнеры —
+    /// разные связки.
+    pub(crate) pi_link: RBTreeLink,
+    /// Монотонный штамп постановки в PI-очередь: второй компонент ключа,
+    /// разруливает равные приоритеты в FIFO-порядок.
+    pub(crate) pi_stamp: u64,
+}
+
+/// Размер slab-плитки под записи (степень двойки). В плитку должны
+/// влезать заголовок slab'а и ≥2 записи — при разрастании
+/// `A::Context` константу поднять (проверяется compile-time assert'ом
+/// крейта).
+pub const RECORD_SLAB_BYTES: usize = 4096;
+
+/// Запись задачи в slab'е: адрес стабилен (запись не переезжает при
+/// росте директории — предусловие интрузивных очередей), возврат слота
+/// O(1) с любого ядра (`SlabBox` находит свой slab маской выравнивания).
+pub type RecordBox<A> = SlabBox<TaskRecord<A>, SpinLock, RECORD_SLAB_BYTES>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RegistryError {
+    /// Директория заполнена — честный отказ вместо перевыдачи сверх
+    /// предела.
+    Exhausted,
+    /// Задача приписана другому ядру: сначала [`TaskRegistry::route`].
+    NotOwner { home: Option<CpuId> },
+    /// В директории нет такой записи (ещё не создана или уже удалена).
+    Unknown(TaskId),
+}
+
+/// Исход lock-free пробуждения ([`TaskRegistry::try_wake`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeOutcome {
+    /// CAS Blocked→Ready прошёл: вызывающий обязан отдать задачу в
+    /// ready-очередь ядра `home` (enqueue легализует переход под локом).
+    Awoke { home: CpuId },
+    /// Слово живое, но задача не в Blocked — пробуждать нечего.
+    NotBlocked,
+    /// Слово пустое или версия не совпала (устаревший/мёртвый id) —
+    /// при необходимости уточнить под локом ([`TaskRegistry::home`]).
+    Unknown,
+}
+
+/// Снимок теневого слова для балансировщика (lock-free чтение).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowInfo {
+    pub state: u32,
+    pub home: CpuId,
+    pub prio: usize,
+}
+
+// ---------- Реестр ----------
+
+/// Содержимое под директорным локом: карта id → slab-бокс записи и сам
+/// slab-кэш. `map` объявлена ПЕРЕД `cache`: Drop идёт по порядку полей,
+/// записи возвращаются в slab до освобождения master-плитки.
+struct RegistryInner<A: Arch> {
+    map: SlotMap<TaskId, RecordBox<A>>,
+    cache: SlabCache<TaskRecord<A>, SpinLock, RECORD_SLAB_BYTES>,
+}
+
+pub struct TaskRegistry<A: Arch> {
+    /// Директория: один лок на СТРУКТУРНЫЕ операции (spawn/exit/
+    /// migrate/мутации записей). В проде — глобальный статик; hot path
+    /// контекст-свитча и wake сюда не заходят.
+    inner: Mutex<RegistryInner<A>>,
+    /// Теневые слова, индекс = слот SlotMap. Живучесть индекса
+    /// гарантирована тем, что `spawn` не пускает len() выше max_tasks,
+    /// а SlotMap выдаёт новый слот только когда free-список пуст.
+    shadow: Vec<AtomicU64>,
+    /// Бейджи нотификаций на слот (seL4-стиль: будильщик накапливает
+    /// биты до пробуждения, home-ядро забирает их при выборе задачи).
+    /// Lock-free доставка: [`TaskRegistry::post_badge`] проверяет версию
+    /// по теневому слову и делает fetch_or без директорного лока.
+    badges: Vec<AtomicUsize>,
+    max_tasks: usize,
+}
+
+impl<A: Arch> TaskRegistry<A> {
+    pub fn new(cpu_count: usize, max_tasks: usize) -> Self {
+        assert!(
+            cpu_count > 0 && cpu_count <= MAX_REGISTRY_CPUS,
+            "cpu_count {cpu_count} вне диапазона 1..={MAX_REGISTRY_CPUS}"
+        );
+        Self {
+            inner: Mutex::new(RegistryInner {
+                map: SlotMap::with_key(),
+                // Master-плитка slab'а аллоцируется сразу; OOM на старте
+                // ядра — честная паника, деградировать некуда.
+                cache: SlabCache::new().expect("task registry: slab master"),
+            }),
+            // SlotMap держит сентинел в слоте 0: пользовательские
+            // индексы — 1..=max_tasks, поэтому слов на единицу больше.
+            shadow: (0..max_tasks + 1).map(|_| AtomicU64::new(0)).collect(),
+            badges: (0..max_tasks + 1).map(|_| AtomicUsize::new(0)).collect(),
+            max_tasks,
+        }
+    }
+
+    /// Публикация теневого слова из записи (Release: читатели слова
+    /// видят тело записи, согласованное с этим состоянием).
+    fn publish(&self, rec: &TaskRecord<A>) {
+        self.shadow[slot_of(rec.id)].store(
+            pack_word(
+                state_code(&rec.task.state),
+                rec.home,
+                rec.prio,
+                version_of(rec.id),
+            ),
+            Ordering::Release,
+        );
+    }
+
+    /// Зарегистрировать задачу на данном CPU. Запись живёт в slab'е:
+    /// O(1) аллокация, стабильный адрес (нужен интрузивным очередям),
+    /// возврат слота при `exit` с любого ядра.
+    pub fn spawn(&self, cpu: CpuId, task: Task<A>, prio: usize) -> Result<TaskId, RegistryError> {
+        let mut inner = self.inner.lock();
+        if inner.map.len() >= self.max_tasks {
+            return Err(RegistryError::Exhausted);
+        }
+        // OOM slab'а = директория не может принять запись: честный отказ.
+        let bx = inner.cache.alloc().map_err(|_| RegistryError::Exhausted)?;
+        // SAFETY: слот приходит из free-list неинициализированным
+        // (инициализирующего API у SlabBox нет); конструируем запись
+        // `ptr::write` ровно один раз и до любого чтения слота — после
+        // этого `Drop` у `SlabBox` корректно разрушит её и вернёт слот.
+        // id кладём заглушкой: настоящий ключ даст insert, поправим следом.
+        unsafe {
+            core::ptr::write(
+                bx.as_ptr(),
+                TaskRecord {
+                    id: TaskId::default(),
+                    task,
+                    prio,
+                    base_prio: prio,
+                    home: cpu,
+                    wait_link: LinkedListLink::new(),
+                    pi_link: RBTreeLink::new(),
+                    pi_stamp: 0,
+                },
+            );
+        }
+        let id = inner.map.insert(bx);
+        inner.map[id].id = id;
+        // Публикация после вставки: до неё lock-free читатели видят слово
+        // старой версии (или ноль) и получают None — «задачи ещё нет».
+        // Бейдж гасим до публикации: слот мог остаться от прошлой жизни.
+        self.badges[slot_of(id)].store(0, Ordering::Relaxed);
+        self.publish(&inner.map[id]);
+
+        Ok(id)
+    }
+
+    /// Lock-free: домашний CPU из теневого слова. None — слово пустое или
+    /// версия не совпала (устаревший id).
+    pub fn route(&self, id: TaskId) -> Option<CpuId> {
+        self.read_shadow(id).map(|info| info.home)
+    }
+
+    /// Lock-free снимок слова: None при пустом/устаревшем слове.
+    pub fn shadow(&self, id: TaskId) -> Option<ShadowInfo> {
+        self.read_shadow(id)
+    }
+
+    fn read_shadow(&self, id: TaskId) -> Option<ShadowInfo> {
+        let cell = self.shadow.get(slot_of(id))?;
+        let w = cell.load(Ordering::Acquire);
+        let (state, cpu, prio, ver) = unpack_word(w);
+        if state == SH_FREE || ver != version_of(id) {
+            return None;
+        }
+        Some(ShadowInfo {
+            state,
+            home: CpuId::new(cpu),
+            prio,
+        })
+    }
+
+    /// Авторитетный home под локом (слово может отставать; пользоваться
+    /// только когда lock-free чтения недостаточно).
+    pub fn home(&self, id: TaskId) -> Option<CpuId> {
+        self.inner.lock().map.get(id).map(|rec| rec.home)
+    }
+
+    /// Read-only: в какой очереди припаркована задача (None — не
+    /// заблокирована / нет записи). Без owner-проверки: чтение чужой
+    /// записи безопасно (лок директории), нужно межъядерным путям
+    /// вроде priority inheritance.
+    pub fn blocked_queue(&self, id: TaskId) -> Option<WaitQueueId> {
+        match self.inner.lock().map.get(id)?.task.state {
+            TaskState::Blocked { queue } => Some(queue),
+            _ => None,
+        }
+    }
+
+    /// Межъядерное обновление записи БЕЗ owner-проверки — для путей,
+    /// которые inherently кросс-ядерные (priority-inheritance boost:
+    /// будящий поднимает приоритет владельца на СВОЁМ ядре, а владелец
+    /// живёт на своём). Безопасность даёт лок директории; легальность
+    /// переходов состояния — по-прежнему за методами [`Task`]. Тень
+    /// републикуется на выходе.
+    pub fn update_task(
+        &self,
+        id: TaskId,
+        f: impl FnOnce(&mut TaskRecord<A>),
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.inner.lock();
+        let rec = inner.map.get_mut(id).ok_or(RegistryError::Unknown(id))?;
+        f(rec);
+
+        self.publish(rec);
+        Ok(())
+    }
+
+    /// Owner-доступ к записи с повторной публикацией тени на выходе
+    /// (переходы состояний — через методы [`Task`], реестр их фиксирует).
+    /// Только домашнее ядро: чужое получает [`RegistryError::NotOwner`].
+    pub fn with_task_mut(
+        &self,
+        cpu: CpuId,
+        id: TaskId,
+        f: impl FnOnce(&mut TaskRecord<A>),
+    ) -> Result<(), RegistryError> {
+        let mut inner = self.inner.lock();
+        
+        let rec = inner.map.get_mut(id).ok_or(RegistryError::Unknown(id))?;
+
+        if rec.home != cpu {
+            return Err(RegistryError::NotOwner {
+                home: Some(rec.home),
+            });
+        }
+
+        f(rec);
+
+        self.publish(rec);
+        Ok(())
+    }
+
+    /// Lock-free пробуждение: CAS Blocked→Ready по теневому слову, лок не
+    /// берётся. Тело записи не трогается — home-ядро легализует переход
+    /// под локом, когда заберёт задачу из своей ready-очереди (wake-
+    /// токен). Awoke обязывает вызывающего сделать enqueue в очередь
+    /// `home`; при Unknown — уточнить [`TaskRegistry::home`] под локом.
+    pub fn try_wake(&self, id: TaskId) -> WakeOutcome {
+        let Some(cell) = self.shadow.get(slot_of(id)) else {
+            return WakeOutcome::Unknown;
+        };
+        let ver = version_of(id);
+        loop {
+            let w = cell.load(Ordering::Acquire);
+            let (state, cpu, prio, wver) = unpack_word(w);
+            if state == SH_FREE || wver != ver {
+                return WakeOutcome::Unknown;
+            }
+            if state != SH_BLOCKED {
+                return WakeOutcome::NotBlocked;
+            }
+            let next = pack_word(SH_READY, CpuId::new(cpu), prio, ver);
+            match cell.compare_exchange_weak(w, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return WakeOutcome::Awoke {
+                        home: CpuId::new(cpu),
+                    };
+                }
+                // Слово изменили (публикация под локом или чужой wake) —
+                // перечитать и решить заново.
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// Lock-free доставка бейджа: version-проверка по теневому слову +
+    /// fetch_or, директорный лок не берётся. false — id устарел (слово
+    /// пусто или версия не совпала). Между проверкой и fetch_or слот
+    /// теоретически может быть переиспользован (TOCTOU) — для скелета
+    /// безвредно: гонка возможна только с exit+spawn на том же слоте
+    /// одновременно с сигналом, и spawn гасит бейдж до публикации.
+    pub fn post_badge(&self, id: TaskId, badge: usize) -> bool {
+        let (Some(cell), Some(word)) = (self.badges.get(slot_of(id)), self.shadow.get(slot_of(id)))
+        else {
+            return false;
+        };
+        let w = word.load(Ordering::Acquire);
+        let (state, _, _, ver) = unpack_word(w);
+        if state == SH_FREE || ver != version_of(id) {
+            return false;
+        }
+        cell.fetch_or(badge, Ordering::AcqRel);
+        true
+    }
+
+    /// Забрать накопленный бейдж задачи (swap на 0). Вызывается home-ядром
+    /// при выборе задачи из ready-очереди; lock-free.
+    pub fn take_badge(&self, id: TaskId) -> usize {
+        self.badges
+            .get(slot_of(id))
+            .map(|c| c.swap(0, Ordering::AcqRel))
+            .unwrap_or(0)
+    }
+
+    /// Миграция = переставить поле home: запись физически не переезжает
+    /// (директория глобальная). В проде вызывается на owner-ядре как
+    /// обработчик StealReq — owner сам снимает задачу со своей ready-
+    /// очереди до миграции, иначе нарушится приватность очереди.
+    pub fn migrate(&self, from: CpuId, id: TaskId, to: CpuId) -> Result<(), RegistryError> {
+        let mut inner = self.inner.lock();
+        let rec = inner.map.get_mut(id).ok_or(RegistryError::Unknown(id))?;
+        if rec.home != from {
+            return Err(RegistryError::NotOwner {
+                home: Some(rec.home),
+            });
+        }
+        rec.home = to;
+
+        self.publish(rec);
+
+        Ok(())
+    }
+
+    /// Снимок всех живых задач (шаг 24, TASK_GROUP_KILL): (id, владелец,
+    /// home, состояние) под одним директорным локом. Дальнейшие решения
+    /// (отметить kill_pending, поставить в kill-очередь) вызывающий
+    /// принимает ПОВТОРНО проверяя запись под тем же локом — снимок
+    /// только выбирает кандидатов, не исполняет приговор.
+    pub fn snapshot_tasks(&self) -> Vec<(TaskId, ProcessId, CpuId, u32)> {
+        let inner = self.inner.lock();
+        let mut out = Vec::new();
+        for rec in inner.map.values() {
+            out.push((
+                rec.id,
+                rec.task.owner,
+                rec.home,
+                state_code(&rec.task.state),
+            ));
+        }
+        out
+    }
+
+    /// Шаг 24 (TASK_KILL): то же без owner-проверки — казнь
+    /// НЕ-исполняющейся задачи из kill-очереди с ЛЮБОГО ядра. Запись
+    /// никем не исполняется (kill_pending держит выбор мимо неё), её
+    /// кадр и стек не заняты — собственного ядра у разбора нет.
+    pub fn exit_any(&self, id: TaskId) -> Result<RecordBox<A>, RegistryError> {
+        let mut inner = self.inner.lock();
+        let rec = inner.map.get(id).ok_or(RegistryError::Unknown(id))?;
+        if matches!(rec.task.state, TaskState::Running) {
+            // Исполняющуюся с чужого ядра убивает её собственный CPU
+            // (safe-point); сюда такие не попадают — страховка.
+            return Err(RegistryError::NotOwner { home: Some(rec.home) });
+        }
+        let bx = inner.map.remove(id).expect("только что была");
+        debug_assert!(
+            !bx.wait_link.is_linked() && !bx.pi_link.is_linked(),
+            "exit_any припаркованной задачи: используйте NotificationTable::reap_any"
+        );
+        self.shadow[slot_of(id)].store(0, Ordering::Release);
+        self.badges[slot_of(id)].store(0, Ordering::Release);
+        Ok(bx)
+    }
+
+    /// Удалить запись (reap после Zombie): слот освобождается, слово
+    /// гасится, устаревшие id отклоняются версией. Возвращает slab-бокс
+    /// записи: вызвавший читает из неё нужное (стеки, ctx — по ссылкам)
+    /// и дропает — Drop разрушает `Task` и возвращает слот в slab, с
+    /// любого ядра (location-independent free).
+    ///
+    /// ВНИМАНИЕ: низкоуровневый примитив. Если задача припаркована в
+    /// wait-очереди, её интрузивный узел обязан быть отцеплен ДО
+    /// освобождения записи — используйте
+    /// [`crate::notification::NotificationTable::reap`], который делает
+    /// unlink сам. Прямой `exit` припаркованной задачи оставляет в
+    /// списке висящий узел (debug-сборка ловит это assert'ом).
+    pub fn exit(&self, cpu: CpuId, id: TaskId) -> Result<RecordBox<A>, RegistryError> {
+        let mut inner = self.inner.lock();
+        let rec = inner.map.get(id).ok_or(RegistryError::Unknown(id))?;
+        if rec.home != cpu {
+            return Err(RegistryError::NotOwner {
+                home: Some(rec.home),
+            });
+        }
+
+        let bx = inner.map.remove(id).expect("только что была");
+        debug_assert!(
+            !bx.wait_link.is_linked() && !bx.pi_link.is_linked(),
+            "exit припаркованной задачи: используйте NotificationTable::reap"
+        );
+        // Гасим ПОСЛЕ удаления: конкурентный try_wake до этой точки мог
+        // вернуть Awoke — вызванный им enqueue упрётся в отсутствующую
+        // запись и будет выброшен, потеря невозможна.
+        self.shadow[slot_of(id)].store(0, Ordering::Release);
+        self.badges[slot_of(id)].store(0, Ordering::Release);
+
+        Ok(bx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::{MockArch, cpu, task};
+    use system_types::task::WaitQueueId;
+
+    #[test]
+    fn spawn_routes_and_shadows() {
+        let r: TaskRegistry<MockArch> = TaskRegistry::new(4, 16);
+        let id = r.spawn(cpu(2), task(), 7).unwrap();
+        assert_eq!(r.route(id), Some(cpu(2)));
+        assert_eq!(
+            r.shadow(id),
+            Some(ShadowInfo {
+                state: SH_INIT,
+                home: cpu(2),
+                prio: 7
+            })
+        );
+        assert_eq!(r.home(id), Some(cpu(2)));
+    }
+
+    #[test]
+    fn owner_access_rejects_foreign_core() {
+        let r: TaskRegistry<MockArch> = TaskRegistry::new(4, 16);
+        let id = r.spawn(cpu(1), task(), 3).unwrap();
+        assert_eq!(
+            r.with_task_mut(cpu(0), id, |_| ()),
+            Err(RegistryError::NotOwner { home: Some(cpu(1)) })
+        );
+        assert_eq!(
+            r.migrate(cpu(0), id, cpu(2)),
+            Err(RegistryError::NotOwner { home: Some(cpu(1)) })
+        );
+        assert_eq!(
+            r.exit(cpu(3), id).err(),
+            Some(RegistryError::NotOwner { home: Some(cpu(1)) })
+        );
+    }
+
+    #[test]
+    fn state_change_republishes_shadow() {
+        let r: TaskRegistry<MockArch> = TaskRegistry::new(4, 16);
+        let id = r.spawn(cpu(0), task(), 5).unwrap();
+        let q = WaitQueueId(9);
+        r.with_task_mut(cpu(0), id, |rec| {
+            rec.task.transition_init_to_ready();
+            rec.prio = 4;
+        })
+        .unwrap();
+        assert_eq!(r.shadow(id).map(|s| (s.state, s.prio)), Some((SH_READY, 4)));
+        r.with_task_mut(cpu(0), id, |rec| {
+            rec.task.transition_ready_to_running();
+        })
+        .unwrap();
+        assert_eq!(r.shadow(id).map(|s| s.state), Some(SH_RUNNING));
+        r.with_task_mut(cpu(0), id, |rec| {
+            rec.task.transition_running_to_blocked(q);
+        })
+        .unwrap();
+        assert_eq!(r.shadow(id).map(|s| s.state), Some(SH_BLOCKED));
+    }
+
+    #[test]
+    fn lock_free_wake_flow() {
+        let r: TaskRegistry<MockArch> = TaskRegistry::new(4, 16);
+        let id = r.spawn(cpu(3), task(), 2).unwrap();
+        let q = WaitQueueId(1);
+        r.with_task_mut(cpu(3), id, |rec| {
+            rec.task.transition_init_to_ready();
+            rec.task.transition_ready_to_running();
+            rec.task.transition_running_to_blocked(q);
+        })
+        .unwrap();
+        // Wake без лока: слово Blocked→Ready, home отдаётся вызывающему.
+        assert_eq!(r.try_wake(id), WakeOutcome::Awoke { home: cpu(3) });
+        assert_eq!(r.shadow(id).map(|s| s.state), Some(SH_READY));
+        // Повторный wake — уже не Blocked (дедуп шторма).
+        assert_eq!(r.try_wake(id), WakeOutcome::NotBlocked);
+        // Тело записи пока отстаёт (wake-токен): home легализует переход.
+        r.with_task_mut(cpu(3), id, |rec| {
+            assert!(matches!(rec.task.state, TaskState::Blocked { .. }));
+            rec.task.transition_to_ready();
+        })
+        .unwrap();
+        assert_eq!(r.shadow(id).map(|s| s.state), Some(SH_READY));
+    }
+
+    #[test]
+    fn wake_requires_blocked() {
+        let r: TaskRegistry<MockArch> = TaskRegistry::new(4, 16);
+        let id = r.spawn(cpu(0), task(), 1).unwrap();
+        assert_eq!(r.try_wake(id), WakeOutcome::NotBlocked);
+        r.with_task_mut(cpu(0), id, |rec| {
+            rec.task.transition_init_to_ready();
+        })
+        .unwrap();
+        assert_eq!(r.try_wake(id), WakeOutcome::NotBlocked);
+    }
+
+    #[test]
+    fn exit_clears_registry_and_slot_never_reused() {
+        let r: TaskRegistry<MockArch> = TaskRegistry::new(4, 16);
+        let id = r.spawn(cpu(1), task(), 1).unwrap();
+        let rec = r.exit(cpu(1), id).unwrap();
+        assert!(matches!(rec.task.state, TaskState::Init));
+        drop(rec); // слот возвращается в slab
+        assert_eq!(r.route(id), None);
+        assert_eq!(r.shadow(id), None);
+        assert_eq!(r.home(id), None);
+        assert_eq!(r.try_wake(id), WakeOutcome::Unknown);
+        // SlotMap переиспользует слот с version+1: старый id мёртв
+        // навсегда, новый жив.
+        let id2 = r.spawn(cpu(1), task(), 2).unwrap();
+        assert_eq!(r.route(id2), Some(cpu(1)));
+        assert_eq!(r.route(id), None);
+        assert_eq!(r.try_wake(id), WakeOutcome::Unknown);
+    }
+
+    #[test]
+    fn migrate_moves_home_only() {
+        let r: TaskRegistry<MockArch> = TaskRegistry::new(4, 16);
+        let id = r.spawn(cpu(0), task(), 2).unwrap();
+        r.migrate(cpu(0), id, cpu(3)).unwrap();
+        // Запись та же (id не меняется), home переставлен, тень обновлена.
+        assert_eq!(r.route(id), Some(cpu(3)));
+        assert_eq!(r.home(id), Some(cpu(3)));
+        assert_eq!(
+            r.with_task_mut(cpu(0), id, |_| ()),
+            Err(RegistryError::NotOwner { home: Some(cpu(3)) })
+        );
+        r.with_task_mut(cpu(3), id, |rec| {
+            assert!(matches!(rec.task.state, TaskState::Init));
+            assert_eq!(rec.prio, 2);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn records_do_not_move_across_growth() {
+        // Инвариант для интрузивных очередей (фаза 2): адрес записи
+        // стабилен, пока она жива — рост директории и новые slab-плитки
+        // записи не перекладывают.
+        let r: TaskRegistry<MockArch> = TaskRegistry::new(2, 512);
+        let first = r.spawn(cpu(0), task(), 1).unwrap();
+        let mut p1 = core::ptr::null::<TaskRecord<MockArch>>();
+        r.with_task_mut(cpu(0), first, |rec| p1 = rec as *const _)
+            .unwrap();
+        // Рост: больше записей, чем влезает в одну плитку 4096B.
+        for i in 0..300usize {
+            r.spawn(cpu(i as u32 % 2), task(), i % 64).unwrap();
+        }
+        let mut p2 = core::ptr::null::<TaskRecord<MockArch>>();
+        r.with_task_mut(cpu(0), first, |rec| p2 = rec as *const _)
+            .unwrap();
+        assert_eq!(p1, p2, "запись переехала — интрузивность сломается");
+    }
+
+    #[test]
+    fn directory_exhaustion_is_honest() {
+        let r: TaskRegistry<MockArch> = TaskRegistry::new(2, 3);
+        for _ in 0..3 {
+            r.spawn(cpu(0), task(), 0).unwrap();
+        }
+        assert_eq!(r.spawn(cpu(0), task(), 0), Err(RegistryError::Exhausted));
+    }
+
+    #[test]
+    fn prio_above_shadow_ceiling_is_clamped() {
+        let r: TaskRegistry<MockArch> = TaskRegistry::new(2, 4);
+        let id = r.spawn(cpu(0), task(), MAX_SHADOW_PRIO + 123).unwrap();
+        assert_eq!(r.shadow(id).map(|s| s.prio), Some(MAX_SHADOW_PRIO));
+    }
+
+    #[test]
+    fn mt_spawn_wake_exit_storm() {
+        use alloc::sync::Arc;
+        let reg = Arc::new(TaskRegistry::<MockArch>::new(4, 4096));
+        std::thread::scope(|s| {
+            for t in 0..4u32 {
+                let reg = reg.clone();
+                s.spawn(move || {
+                    let me = cpu(t);
+                    let mut ids = Vec::new();
+                    for i in 0..250usize {
+                        ids.push(reg.spawn(me, task(), i % 64).unwrap());
+                    }
+                    for (n, &id) in ids.iter().enumerate() {
+                        // Свои задачи: маршрутизация, переходы, lock-free wake.
+                        assert_eq!(reg.route(id), Some(me));
+                        let q = WaitQueueId(n);
+                        reg.with_task_mut(me, id, |rec| {
+                            rec.task.transition_init_to_ready();
+                            rec.task.transition_ready_to_running();
+                            rec.task.transition_running_to_blocked(q);
+                        })
+                        .unwrap();
+                        assert_eq!(reg.try_wake(id), WakeOutcome::Awoke { home: me });
+                        assert_eq!(reg.try_wake(id), WakeOutcome::NotBlocked);
+                        // Легализация home-ядром.
+                        reg.with_task_mut(me, id, |rec| rec.task.transition_to_ready())
+                            .unwrap();
+                    }
+                    for &id in &ids {
+                        reg.exit(me, id).unwrap();
+                        assert_eq!(reg.route(id), None);
+                    }
+                });
+            }
+        });
+    }
+}

@@ -1,0 +1,37 @@
+[package]
+name = "srv-serial"
+version = "0.1.0"
+edition.workspace = true
+description = "The MMIO 16550 PCI serial driver — the first stream speaker (docs/servers.md §6a): probe by scratch and loopback, bring-up 8N1 with FIFO, the interrupt drain into a bounded ring, the GIO-stream surface over the nomad server loop; the register file behind the UartIo seam, host-tested on the scripted UART."
+
+[features]
+# The bare-metal driver binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = []
+
+[[bin]]
+name = "srv-serial"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+# The stream protocol: the request/reply words the dispatcher serves.
+gio = { package = "mimoza-gio", path = "../../abi/gio" }
+# The PCI library: the config window over the ECAM grant, the BAR
+# decode that names the register file.
+pci = { package = "mimoza-pci", path = "../../abi/pcicfg" }
+# The userspace runtime (the port layer: the server loop, the window
+# manager, the tranche — the real adapters' only kernel dependency).
+nomad = { package = "libnomad", path = "../../libnomad" }
+# The plugin descriptor ABI (the driver-as-shared-object shape,
+# docs/drivers.md §7a — the descriptor `plugin.rs` exports).
+drvplugabi = { path = "../../abi/drvplugabi" }
+
+# NOTE (the port's layout): libdrv — the old runtime this driver spoke
+# (Kit discovery, the endpoint park loop, the CharDev metalanguage) —
+# rides the old kernel's ABI and is mid-port in its own batch (its
+# libshared half still dangles). This crate is self-contained for the
+# nomad round: the metalanguage seam (`chardev`), the register-file
+# window (`mmio`), the frame plumbing (`frame`) and the serve loop
+# (`shim`) live here, vendored from libdrv's pure halves unchanged in
+# shape — the shared home returns when libdrv's round lands (PORT.md).

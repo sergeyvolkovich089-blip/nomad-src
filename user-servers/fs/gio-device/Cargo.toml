@@ -1,0 +1,25 @@
+[package]
+name = "gio-device"
+version = "0.1.0"
+edition.workspace = true
+description = "GioDevice — hlfs::BlockDevice поверх протокола GIO (клиент IOServer.Disk): шов транспорта, ring-3 клиент libmimoza и хост-фейк сервера"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+# The real client (ring 3, over libnomad): собирается для
+# x86_64-unknown-none, исполняется только в Mimoza — на хост-ОС те же
+# номера опколов значат другое (см. libmimoza/raw).
+ring3 = ["dep:nomad"]
+# Хост-фейк GIO-сервера (мини-сервер поверх памяти): для хост-тестов
+# соседних крейтов (srv-fs); собственные тесты крейта получают его через
+# cfg(test) без всякой фичи.
+fake = []
+
+[dependencies]
+# Ядро hlfs — только трейт BlockDevice и ошибки (no_std, без std).
+hlfs = { path = "../hlfs", default-features = false }
+# Протокол GIO — стабильный контракт (слова запроса, коды статусов).
+gio = { package = "mimoza-gio", path = "../../abi/gio" }
+# Userspace-funnel настоящего клиента (см. link-транспорт).
+nomad = { package = "libnomad", path = "../../libnomad", optional = true  }

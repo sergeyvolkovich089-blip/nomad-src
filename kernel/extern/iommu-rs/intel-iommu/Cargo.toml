@@ -1,0 +1,20 @@
+[package]
+name = "intel-iommu"
+description = "no_std library for Intel VT-d (Virtualization Technology for Directed I/O): DMAR ACPI parsing, root/context/PASID structures, register map, queued invalidation, fault recording, interrupt remapping and first/second-stage page tables"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.77"
+categories = ["no-std", "hardware-support", "os"]
+keywords = ["iommu", "intel", "vtd", "virtualization", "no_std"]
+
+[features]
+default = []
+# Enable `std::error::Error` impls and any std-only conveniences.
+std = []
+
+[dependencies]
+zerocopy.workspace = true
+bitflags.workspace = true
+tock-registers.workspace = true
+thiserror.workspace = true

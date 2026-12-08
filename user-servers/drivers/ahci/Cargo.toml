@@ -1,0 +1,36 @@
+[package]
+name = "drv-ahci"
+version = "0.1.0"
+edition.workspace = true
+description = "The SATA/AHCI HBA driver — the first rdif-block speaker (docs/servers.md §6a): the crates.io ahci-driver core over Mimoza's two seams, the DMA slab (pool frames recycled into slots — the pool has no free, the slab has the books) and the BAR answer book; the group state machine steps to Ready in the composition root."
+
+[features]
+# The bare-metal driver binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = []
+
+[[bin]]
+name = "drv-ahci"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+# The AHCI core: registers, command, queue, port state machines —
+# everything but the two OS seams below.
+ahci-driver = "0.2.2"
+# The block runtime types the group's updates speak (the dispatcher
+# integration is the next milestone; the bring-up only steps states).
+rdif-block = "0.13"
+# The two seams the core injects: the aperture mapper and the DMA
+# engine memory.
+mmio-api = "0.3"
+dma-api = "0.10"
+# The driver runtime: birthright discovery, the window mapper, the
+# frame resolver, the IRQ bind, the GIO decode.
+drv = { package = "mimoza-drv", path = "../../libdrv" }
+# The block protocol (GIO-volume opcodes and the frame rule).
+gio = { package = "mimoza-gio", path = "../../abi/gio" }
+# The birthright vocabulary (the IRQ notification's brand).
+devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+# The userspace funnel (the slab's pool/map/dma effects, the replies).
+nomad = { package = "libnomad", path = "../../libnomad" }

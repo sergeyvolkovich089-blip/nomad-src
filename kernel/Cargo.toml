@@ -1,0 +1,49 @@
+[workspace]
+# Члены на edition 2024: резолвер версии 3 (v1 даёт предупреждение
+# сборки и разрешает несовместимые фичи зависимостей между платформами).
+resolver = "3"
+members = ["arch/x86",
+            "ipc",
+            "impl/kernel",
+            "impl/memory",
+            "impl/system_impl",
+            "impl/system_types",
+            "impl/task",
+            "impl/ksync",
+            "impl/font8x16",
+            
+            "extern/klsm-rs",
+            "extern/iommu-rs/intel-iommu",
+            "extern/iommu-rs/amd-iommu", "sheduller/carbon"]
+
+
+[workspace.dependencies]
+bitflags = "2.13.2"
+x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
+uart_16550 = "0.9"
+raw-cpuid = "11"
+slotmap = { version = "1.0", default-features = false }
+intrusive-collections = "0.10"
+spin = { version = "0.12.3", features = ["lock_api"] }
+talc = "5.1.1"
+
+llfree = { git = "https://github.com/luhsra/llfree-rs.git" }
+thiserror = { version = "2", default-features = false }
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+tock-registers = "0.9"
+log = "0.4"
+
+attachable-slab-allocator = "0.1.0"
+
+# kernel-diag (Полигон 2026-12-06): ранний детект порчи REGISTRY-слотов
+# klsm EBR (мусор 0x2 → kernel #PF в try_advance). Хук вывода ставит ядро.
+klsm = { path = "extern/klsm-rs", default-features = false, features = ["kernel-diag"] }
+intel-iommu = { path = "extern/iommu-rs/intel-iommu", default-features = false }
+amd-iommu = { path = "extern/iommu-rs/amd-iommu", default-features = false }
+
+ksync = { path = "impl/ksync" }
+system_types = { path = "impl/system_types" }
+arch_x86 = { path = "arch/x86" }
+memory_allocator = { path = "impl/memory" }
+task_manager = {path = "impl/task"}
+system_impl = { path = "impl/system_impl" }

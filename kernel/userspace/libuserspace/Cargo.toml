@@ -1,0 +1,16 @@
+[package]
+name = "libuserspace"
+description = "Юзерспейс-обёртка ядра nomad: сисколл-стабы, хендлы капов, res_desc, BOOT_INFO_QUERY"
+edition.workspace = true
+version.workspace = true
+
+[features]
+# Тесты на хосте тянут std (cargo test сам его даёт); no_std — всегда вне тестов.
+default = []
+rustc-dep-of-std = ["dep:core"]
+
+[target.'cfg(target_os = "nomad")'.dependencies]
+core = { package = "rustc-std-workspace-core", version = "1.0", optional = true }
+
+[lib]
+name = "libuserspace"

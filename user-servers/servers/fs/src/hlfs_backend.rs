@@ -1,0 +1,1114 @@
+//! The HLFS disk backing — [`FsBackend`] over `hlfs::Volume` (the
+//! first mode-2 seam, INTEGRATION.md §1.1): a mounted HLFS volume's
+//! objects become the VFS's nodes, and the core's walk/stat/read
+//! planes run against real on-media structures instead of a tree.
+//!
+//! ## The mapping
+//!
+//! - **`NodeId` is the object's OID** (hlfs OIDs are stable and never
+//!   reused — §4.8), so the Fid discipline's `(node, generation)`
+//!   pair takes the trait's immortal answer: liveness only, never the
+//!   head's content gen (WRITE bumps the head gen — the qid's version
+//!   half — but the incarnation never moves under a live OID, so a
+//!   Fid survives the writes its own session and others make; the
+//!   strict pair was the read-only era's shape, and the write plane
+//!   broke its assumption — the handoff round's knot, decided
+//!   2026-11-15).
+//! - **`stat`** maps `StatOut`: kind 1→file / 2→dir (anything else —
+//!   a superblock shadow or a future kind — is not representable on
+//!   this wire and reads as not-alive, fail-closed), `version = gen`,
+//!   `ident` rides verbatim (None — "not committed" — zeroes, the
+//!   same fail-closed zeros the wire's decoder accepts), and a
+//!   directory's `size` is its entry count per the Stat contract
+//!   (counted while scanning the directory; hlfs's own size word is the
+//!   resident byte count, a private shape). `mtime` converts hlfs's
+//!   ns-from-the-1601-anchor into unix ms (`EPOCH_OFFSET_UNIX_NS`),
+//!   clamping at 0 — hlfs's "0 = unknown" reads as the epoch, never
+//!   as a date before history.
+//! - **`readdir`** sorts by name. hlfs hands entries back in
+//!   hash-dht order (§4.7); the trait's contract (and READDIR's
+//!   pagination, whose cookie is the served entry's identity) needs
+//!   name order, so the backing sorts — byte-wise, the same order the
+//!   core's merged listing re-sorts into.
+//! - **`read`** clamps to the file's tail before touching hlfs: the
+//!   trait's contract says `0` at/after EOF and a short count at the
+//!   last page, while hlfs's `read` answers `E_RANGE` past the end —
+//!   the clamp is the seam, the caller never sees a bounds word a
+//!   page-quantum read would trip constantly.
+//! - **errors** map one-to-one where the meanings match (§5 ↔ the
+//!   status row): Noent→NoFile, NotDir→NotDir, IsDir→NotFile,
+//!   Inval/Range→BadPath, Unsupported/Unresolved→Unsupported (the
+//!   latter: remote chunks are hlfs-fetch's M5), ReadonlyVersion→
+//!   ReadOnly, Corrupt/Io→[`FsError::Io`] — the new word the disk
+//!   backing needed (a dead device or a failed page CRC is neither an
+//!   era nor a missing feature). Access has no honest target yet
+//!   (hlfs's key plane is unwired); it answers Unsupported until the
+//!   `Perm` variant lands with the write slice.
+//! - **the write plane is live** (the 2026-11-15 round: create /
+//!   write / remove / rename ride `create_in`/`write`/`remove_in`/
+//!   `rename_in` — one hlfs transaction per op, the undo ledger and
+//!   the NoSpace word underneath); `flush` is the journal checkpoint
+//!   (FSYNC's real customer, plan #1). Still absent by hlfs's own
+//!   vocabulary: symlinks (`Unsupported` — the feature never existed
+//!   here, not an era) and `truncate` (no hlfs verb yet — the trait's
+//!   read-only default answers).
+//! - **`window` stays `None`** (the trait's copying-backing default):
+//!   hlfs's bytes live in block-device pages the server does not
+//!   hold frames for; READ_WINDOW materializes through the core, the
+//!   honest mode-2 shape.
+//! - **`statvfs`** rides `Volume::df`: the device's 4096-byte blocks
+//!   are the block budget (free blocks from the AG allocator), and
+//!   the object-table length the node budget — with `nodes_free = 0`
+//!   as truth, not unaccounted: OIDs are never reused, nothing is
+//!   ever free again.
+//!
+//! The volume sits in a `RefCell` because the trait's read plane
+//! answers `&self` while every `Volume` call needs `&mut` (the
+//! `BlockDevice` reads through it); the server is single-threaded, so
+//! a contended borrow is a bug, not a wait. Host tests mount a
+//! `Volume<MemDevice>` over a freshly `mkfs`'d image — the full
+//! dispatcher runs against a real filesystem without QEMU
+//! (INTEGRATION.md §1.3, НФТ-6).
+
+use core::cell::RefCell;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use fs::StatVfs;
+
+use hlfs::block::BlockDevice;
+use hlfs::consts::{EPOCH_OFFSET_UNIX_NS, KIND_DIR, KIND_FILE};
+use hlfs::err::HlfsError;
+use hlfs::volume::{StatOut, Volume};
+
+use crate::backend::{FsBackend, FsError, Kind, NodeId, NodeStat};
+
+/// One mounted HLFS volume as a file tree.
+pub struct HlfsBackend<D: BlockDevice> {
+    vol: RefCell<Volume<D>>,
+    read_only: bool,
+}
+
+impl<D: BlockDevice> HlfsBackend<D> {
+    /// Mount an already-mounted volume (the composition root owns the
+    /// `Volume::mount` — and, later, the GIO device under it).
+    pub fn new(vol: Volume<D>) -> Self {
+        Self::with_read_only(vol, false)
+    }
+
+    pub(crate) fn with_read_only(vol: Volume<D>, read_only: bool) -> Self {
+        Self { vol: RefCell::new(vol), read_only }
+    }
+
+    pub(crate) fn status(error: HlfsError) -> u64 {
+        Self::hlfs_err(error).status()
+    }
+
+    fn require_writable(&self) -> Result<(), FsError> {
+        if self.read_only { Err(FsError::ReadOnly) } else { Ok(()) }
+    }
+
+    /// hlfs's error row onto the ABI status row (the module doc's
+    /// table, one place).
+    fn hlfs_err(e: HlfsError) -> FsError {
+        match e {
+            HlfsError::Noent => FsError::NoFile,
+            HlfsError::NotDir => FsError::NotDir,
+            HlfsError::IsDir => FsError::NotFile,
+            // Inval: a malformed argument; Range: past the object's end
+            // (only reachable past the read clamp — fail as a bad path).
+            HlfsError::Inval(_) | HlfsError::Range => FsError::BadPath,
+            // The key plane is unwired and remote chunks are M5's
+            // hlfs-fetch: features this backing does not have. (Access's
+            // honest home is a future `Perm` variant — the write slice.)
+            HlfsError::Access | HlfsError::Unresolved | HlfsError::Unsupported(_) => {
+                FsError::Unsupported
+            }
+            HlfsError::ReadonlyVersion => FsError::ReadOnly,
+            // The volume is healthy and full — not broken, not an era
+            // (plan #2): the client may free space and retry.
+            HlfsError::NoSpace => FsError::NoSpace,
+            // A dead device or a failed page CRC: the backing itself
+            // failed, the transfer did not happen.
+            HlfsError::Corrupt(_) | HlfsError::Io(_) => FsError::Io,
+        }
+    }
+
+    /// The name check the trait contract calls defence in depth: the
+    /// core already validated the component upstream, the backing
+    /// re-checks (the same rule ConstFs applies — a malformed name is
+    /// a BadPath, never a walk surprise). hlfs's own `;`-version
+    /// grammar (M3) refuses past this as Unsupported.
+    fn check_name(name: &str) -> Result<(), FsError> {
+        if !fs::valid_component(name) {
+            return Err(FsError::BadPath);
+        }
+        Ok(())
+    }
+
+    /// hlfs time (ns from the 1601 anchor) → unix ms, clamped at 0
+    /// (hlfs's "0 = unknown" must not underflow into history).
+    fn mtime_ms(ns: u64) -> u64 {
+        ns.saturating_sub(EPOCH_OFFSET_UNIX_NS) / 1_000_000
+    }
+
+    /// The session's unix ms → hlfs ns (the same anchor, the other
+    /// way; the u128 multiply cannot overflow the round trip).
+    fn set_time(vol: &mut Volume<D>, now_ms: u64) {
+        let ns = (EPOCH_OFFSET_UNIX_NS as u128 + now_ms as u128 * 1_000_000)
+            .min(u64::MAX as u128) as u64;
+        vol.set_time(ns);
+    }
+
+    /// The nameless facts of one OID — the trait's `stat` body, shared
+    /// with `readdir`'s per-child accounting. `None`: not alive, or a
+    /// kind this wire cannot speak (fail-closed — the core reads it as
+    /// not-found, never as a stranger's bytes).
+    fn stat_vol(vol: &mut Volume<D>, oid: u64) -> Option<NodeStat> {
+        let st: StatOut = vol.stat(oid).ok()?;
+        let kind = if st.kind == KIND_FILE as u8 {
+            Kind::File
+        } else if st.kind == KIND_DIR as u8 {
+            Kind::Dir
+        } else {
+            return None;
+        };
+        // The Stat contract's size: bytes for a file, the entry count
+        // for a directory (hlfs's own size word is the resident byte
+        // count — a private shape the wire never sees).
+        let size = if kind == Kind::Dir {
+            vol.dir_entry_count(oid).ok()?
+        } else {
+            st.size
+        };
+        Some(NodeStat {
+            kind,
+            // The mutation counter: the object head's generation (the
+            // qid's version half). (`r#gen` — the field's name is a
+            // reserved word in this crate's edition.)
+            version: u64::from(st.r#gen),
+            // None — the ident is not committed: the zeros the wire's
+            // decoder accepts (fail-closed, never a half-identity).
+            ident: st.ident.unwrap_or([0u8; fs::FS_IDENT_SIZE]),
+            size,
+            mtime_ms: Self::mtime_ms(st.mtime),
+        })
+    }
+}
+
+impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
+    fn root(&self) -> NodeId {
+        // The volume's root OID (§4.8: OID 1). OIDs fit a usize on
+        // every target this server builds for (an OID table past
+        // usize::MAX is not a mountable volume, not a truncation).
+        self.vol.borrow().root_oid() as NodeId
+    }
+
+    fn lookup(&self, dir: NodeId, name: &str) -> Result<NodeId, FsError> {
+        Self::check_name(name)?;
+        let mut vol = self.vol.borrow_mut();
+        let oe = vol.lookup(dir as u64, name.as_bytes()).map_err(Self::hlfs_err)?;
+        usize::try_from(oe.oid).map_err(|_| FsError::Io)
+    }
+
+    fn stat(&self, node: NodeId) -> Option<NodeStat> {
+        Self::stat_vol(&mut self.vol.borrow_mut(), node as u64)
+    }
+
+    fn readdir(&self, dir: NodeId) -> Result<Vec<(String, NodeStat)>, FsError> {
+        let mut vol = self.vol.borrow_mut();
+        let entries = vol.readdir(dir as u64).map_err(Self::hlfs_err)?;
+        let mut out: Vec<(String, NodeStat)> = Vec::with_capacity(entries.len());
+        for e in entries {
+            // Names are bytes on media; the wire speaks UTF-8 — lossy
+            // is the honest round trip (a byte name survives, a broken
+            // one never aliases another file).
+            let name = String::from_utf8_lossy(&e.name).into_owned();
+            let st = Self::stat_vol(&mut vol, e.oid).ok_or(FsError::Io)?;
+            out.push((name, st));
+        }
+        // hlfs streams entries in hash order (§4.7); the trait's
+        // contract — and READDIR's offset cookie — need name order.
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    fn read(&self, node: NodeId, off: u64, out: &mut [u8]) -> Result<u32, FsError> {
+        let mut vol = self.vol.borrow_mut();
+        let st = vol.stat(node as u64).map_err(Self::hlfs_err)?;
+        if st.kind != KIND_FILE as u8 {
+            // hlfs answers IsDir for a directory read — the trait's
+            // NotFile (the readlink plane does not exist here: hlfs
+            // has no symlinks yet).
+            return Err(FsError::NotFile);
+        }
+        if off >= st.size || out.is_empty() {
+            // At/after EOF: the count actually read is 0 — hlfs would
+            // answer Range, the contract wants the honest zero.
+            return Ok(0);
+        }
+        // The last page reads short, never errors: the ask clamps to
+        // the file's tail before hlfs sees it.
+        let want = (st.size - off).min(out.len() as u64) as usize;
+        vol.read(node as u64, off, &mut out[..want])
+            .map_err(Self::hlfs_err)?;
+        Ok(want as u32)
+    }
+
+    fn write(&mut self, node: NodeId, off: u64, data: &[u8], now_ms: u64) -> Result<u32, FsError> {
+        self.require_writable()?;
+        let mut vol = self.vol.borrow_mut();
+        Self::set_time(&mut vol, now_ms);
+        vol.write(node as u64, off, data).map_err(Self::hlfs_err)?;
+        Ok(data.len() as u32)
+    }
+
+    fn create(
+        &mut self,
+        dir: NodeId,
+        name: &str,
+        kind: Kind,
+        _owner: &str,
+        now_ms: u64,
+    ) -> Result<NodeId, FsError> {
+        self.require_writable()?;
+        Self::check_name(name)?;
+        let kind_word = match kind {
+            Kind::File => KIND_FILE,
+            Kind::Dir => KIND_DIR,
+            // hlfs has no third kind of node — the feature never
+            // existed here, `create_symlink` answers the same word.
+            Kind::Symlink => return Err(FsError::Unsupported),
+        };
+        let mut vol = self.vol.borrow_mut();
+        Self::set_time(&mut vol, now_ms);
+        let oid = vol
+            .create_in(dir as u64, name.as_bytes(), kind_word, &[])
+            .map_err(Self::hlfs_err)?;
+        usize::try_from(oid).map_err(|_| FsError::Io)
+    }
+
+    /// hlfs has no symlinks (a future format round's word): the
+    /// honest refusal is the missing feature, not an era.
+    fn create_symlink(
+        &mut self,
+        _dir: NodeId,
+        _name: &str,
+        _target: &str,
+        _owner: &str,
+        _now_ms: u64,
+    ) -> Result<NodeId, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    fn remove(&mut self, dir: NodeId, name: &str, now_ms: u64) -> Result<NodeId, FsError> {
+        self.require_writable()?;
+        Self::check_name(name)?;
+        let mut vol = self.vol.borrow_mut();
+        Self::set_time(&mut vol, now_ms);
+        let oid = vol
+            .remove_in(dir as u64, name.as_bytes())
+            .map_err(Self::hlfs_err)?;
+        usize::try_from(oid).map_err(|_| FsError::Io)
+    }
+
+    fn rename(
+        &mut self,
+        old_dir: NodeId,
+        old_name: &str,
+        new_dir: NodeId,
+        new_name: &str,
+        now_ms: u64,
+    ) -> Result<NodeId, FsError> {
+        self.require_writable()?;
+        Self::check_name(old_name)?;
+        Self::check_name(new_name)?;
+        let mut vol = self.vol.borrow_mut();
+        // The trait's word for a non-empty target dir — checked here
+        // (hlfs's own refusal is an Inval, the wire wants the distinct
+        // status; the check is read-only, the transaction follows).
+        if let Ok(t) = vol.lookup(new_dir as u64, new_name.as_bytes()) {
+            if t.kind == KIND_DIR as u8 {
+                if vol.dir_entry_count(t.oid).map_err(Self::hlfs_err)? != 0 {
+                    return Err(FsError::DirNotEmpty);
+                }
+            }
+        }
+        Self::set_time(&mut vol, now_ms);
+        let oid = vol
+            .rename_in(
+                old_dir as u64,
+                old_name.as_bytes(),
+                new_dir as u64,
+                new_name.as_bytes(),
+            )
+            .map_err(Self::hlfs_err)?;
+        usize::try_from(oid).map_err(|_| FsError::Io)
+    }
+
+    // `window` keeps the trait's copying-backing default (None): the
+    // volume's bytes live in BlockDevice pages, not in a frame the
+    // server holds — READ_WINDOW materializes through the core.
+    // `truncate` keeps the trait's read-only default: hlfs has no
+    // truncate verb yet (a future round's format word).
+    // `release` keeps the no-op default: OIDs are never reused, a
+    // closed handle has nothing to reclaim.
+
+    /// The Fid generation takes the trait's immortal answer
+    /// (backings that never recycle slots): liveness from `stat`, the
+    /// word stable for the node's whole life. The head's `gen` rides
+    /// only `stat`'s `version` — the qid's content half — and moves on
+    /// every write; the incarnation never moves under a live OID, so
+    /// a Fid survives the writes (the OPEN→WRITE→READ round trip is
+    /// the client's primary shape — the read-only era's strict pair
+    /// broke on it, the handoff round's knot, decided 2026-11-15).
+    // (no `node_gen` override: the trait default derives liveness
+    //  from `stat` with the immortal answer)
+
+    fn statvfs(&self) -> Result<StatVfs, FsError> {
+        let df = self.vol.borrow().df();
+        Ok(StatVfs {
+            // The device's block (hlfs BLK = 4096) is the frame page.
+            block_size: fs::FS_PAGE_SIZE,
+            blocks_total: df.vol_blocks,
+            blocks_free: df.free_blocks,
+            nodes_total: df.objects,
+            // Truth, not unaccounted: OIDs are never reused (§4.8),
+            // nothing is ever free again.
+            nodes_free: 0,
+        })
+    }
+
+    /// The durability fence (plan #1): the journal checkpoint. A
+    /// poisoned volume answers `Io` — it needs a remount, not a fence.
+    fn flush(&mut self) -> Result<(), FsError> {
+        if self.read_only {
+            return Ok(());
+        }
+        let mut vol = self.vol.borrow_mut();
+        if vol.poisoned {
+            return Err(FsError::Io);
+        }
+        vol.commit().map_err(Self::hlfs_err)
+    }
+
+    /// Группы реальны (план #4): одна транзакция журнала на батч.
+    /// Отказ операции внутри группы откатывает её целиком на уровне
+    /// тома (атомарность); `group_abort` после этого — no-op.
+    fn group_begin(&mut self) -> Result<bool, FsError> {
+        self.require_writable()?;
+        self.vol.borrow_mut().group_begin().map_err(Self::hlfs_err)?;
+        Ok(true)
+    }
+
+    fn group_commit(&mut self) -> Result<(), FsError> {
+        self.vol.borrow_mut().group_commit().map_err(Self::hlfs_err)
+    }
+
+    fn group_abort(&mut self) {
+        self.vol.borrow_mut().group_abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::backend::FsError;
+    use crate::server::{R_ALL, Vfs};
+    use crate::serve::{FsServer, Invocation, Policy};
+    use crate::transport::fake::FakeKernel;
+    use hlfs::block::MemDevice;
+    use hlfs::mkfs::{mkfs, MkfsOpts};
+
+    use alloc::boxed::Box;
+
+    use fs::{
+        FS_KIND_DIR, FS_KIND_FILE, FS_OK, FS_OP_CREATE, FS_OP_READ, FS_OP_READ_WINDOW,
+        FS_OP_READDIR, FS_OP_STAT, FS_OP_STATVFS, FS_OP_WALK, FS_OP_WRITE, FS_READDIR_END,
+        Reply, VOID_CAP,
+    };
+
+    // -----------------------------------------------------------------
+    // The fixture: a real volume, mkfs'd and grown, over memory.
+    // -----------------------------------------------------------------
+
+    const VOL_BLOCKS: u64 = 4096; // 16 MiB
+    const UUID: [u8; 16] = [
+        0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88,
+    ];
+    // 1970-01-01 + 5 s in hlfs time: converts to unix ms 5000 exactly.
+    const TIME_NS: u64 = EPOCH_OFFSET_UNIX_NS + 5_000_000_000;
+    const READ_ME: &[u8] = b"HLFS: hello, world!\n"; // 20 bytes, resident
+    const BIG_LEN: usize = 500_000; // HLG1 groups across the 256 KiB cluster bound
+
+    /// The deterministic content byte (the module world's pattern).
+    fn byte(i: usize) -> u8 {
+        (i % 251) as u8
+    }
+
+    fn big() -> Vec<u8> {
+        (0..BIG_LEN).map(byte).collect()
+    }
+
+    /// A freshly mounted volume: two resident files, one 500 000-byte
+    /// file (HLG1 groups over the cluster boundary), and a directory
+    /// with a child — grown through hlfs's own write path (the ops
+    /// commit on the way; the mount replays a clean journal).
+    fn volume() -> Volume<MemDevice> {
+        let mut dev = MemDevice::new(VOL_BLOCKS);
+        let opts = MkfsOpts {
+            vol_blocks: VOL_BLOCKS,
+            journal_len_blocks: 0,
+            ag_size_blocks: 0,
+            cluster_cap: 0, // the default 256 KiB
+            uuid: UUID,
+            time_ns: TIME_NS,
+            embed: alloc::vec![
+                (String::from("readme.txt"), READ_ME.to_vec()),
+                (String::from("big.bin"), big()),
+                (String::from("tiny"), b"x".to_vec()),
+            ],
+        };
+        mkfs(&mut dev, &opts).expect("mkfs");
+        let mut vol = Volume::mount(dev).expect("mount");
+        vol.mkdir("/docs").expect("mkdir");
+        vol.create("/docs/note", b"dir-side").expect("create");
+        vol
+    }
+
+    fn backend() -> HlfsBackend<MemDevice> {
+        HlfsBackend::new(volume())
+    }
+
+    /// The root's OID as a NodeId (mkfs's root is OID 1).
+    fn root_of(b: &HlfsBackend<MemDevice>) -> NodeId {
+        b.root()
+    }
+
+    fn oid_of(b: &HlfsBackend<MemDevice>, dir: NodeId, name: &str) -> NodeId {
+        b.lookup(dir, name).expect("lookup")
+    }
+
+    // -----------------------------------------------------------------
+    // The read plane, against the backend directly.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn lookup_found_missing_through_file_and_bad_names() {
+        let b = backend();
+        let root = root_of(&b);
+        let readme = b.lookup(root, "readme.txt").expect("found");
+        assert!(readme > 0);
+        // The missing step and the through-a-file step are different
+        // words (the walk's error contract).
+        assert_eq!(b.lookup(root, "no-such"), Err(FsError::NoFile));
+        let docs = b.lookup(root, "docs").expect("dir");
+        assert_eq!(b.lookup(readme, "x"), Err(FsError::NotDir));
+        // Defence in depth: the core never sends these, the backing
+        // refuses them anyway.
+        assert_eq!(b.lookup(root, ""), Err(FsError::BadPath));
+        assert_eq!(b.lookup(root, "."), Err(FsError::BadPath));
+        assert_eq!(b.lookup(root, ".."), Err(FsError::BadPath));
+        assert_eq!(b.lookup(root, "a/b"), Err(FsError::BadPath));
+        // The dir really holds what the walk needs next.
+        assert_eq!(b.lookup(docs, "note"), Ok(oid_of(&b, docs, "note")));
+    }
+
+    #[test]
+    fn stat_reports_file_and_dir_facts() {
+        let b = backend();
+        let root = root_of(&b);
+        let readme = oid_of(&b, root, "readme.txt");
+        let docs = oid_of(&b, root, "docs");
+
+        let st = b.stat(readme).expect("alive");
+        assert_eq!(st.kind, Kind::File);
+        assert_eq!(st.size, READ_ME.len() as u64, "the file's byte size");
+        assert_eq!(st.version, 1, "gen 1 — the mkfs generation");
+        assert_eq!(st.ident, [0u8; fs::FS_IDENT_SIZE], "uncommitted ident reads zeros");
+        assert_eq!(st.mtime_ms, 5_000, "the 1601 anchor converted to unix ms");
+
+        // A directory's size is its ENTRY COUNT (the Stat contract),
+        // not hlfs's resident byte count.
+        let dst = b.stat(docs).expect("alive");
+        assert_eq!(dst.kind, Kind::Dir);
+        assert_eq!(dst.size, 1, "docs holds one child: note");
+        let rst = b.stat(root).expect("alive");
+        assert_eq!(rst.kind, Kind::Dir);
+        assert_eq!(rst.size, 4, "the root holds big.bin, docs, readme.txt, tiny");
+        // The dir was born through hlfs's write path with no clock
+        // set (wall_ns = 0): the clamp, not a date before history.
+        assert_eq!(dst.mtime_ms, 0);
+
+        // The unknown OID is not alive.
+        assert_eq!(b.stat(9999), None);
+    }
+
+    #[test]
+    fn readdir_is_name_sorted_with_child_facts() {
+        let b = backend();
+        let root = root_of(&b);
+        let entries = b.readdir(root).expect("readdir");
+        // hlfs hands these back in hash order; the contract is name
+        // order.
+        let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["big.bin", "docs", "readme.txt", "tiny"]);
+        // Every entry carries the child's own facts (the sizes are
+        // the children's, not the directory's).
+        assert_eq!(entries[0].1.kind, Kind::File);
+        assert_eq!(entries[0].1.size, BIG_LEN as u64);
+        assert_eq!(entries[1].1.kind, Kind::Dir);
+        assert_eq!(entries[1].1.size, 1);
+        assert_eq!(entries[2].1.size, READ_ME.len() as u64);
+        assert_eq!(entries[3].1.size, 1);
+        // A file is not a directory: the readdir refusal.
+        let readme = oid_of(&b, root, "readme.txt");
+        assert_eq!(b.readdir(readme), Err(FsError::NotDir));
+    }
+
+    #[test]
+    fn read_whole_in_chunks_and_past_eof() {
+        let b = backend();
+        let root = root_of(&b);
+        let readme = oid_of(&b, root, "readme.txt");
+
+        // Whole resident file.
+        let mut buf = [0u8; 64];
+        assert_eq!(b.read(readme, 0, &mut buf).unwrap(), READ_ME.len() as u32);
+        assert_eq!(&buf[..READ_ME.len()], READ_ME);
+        // A mid-file chunk.
+        assert_eq!(b.read(readme, 6, &mut buf[..5]).unwrap(), 5);
+        assert_eq!(&buf[..5], b"hello");
+
+        // The big file across the cluster boundary (256 KiB): the
+        // HLG1 group handoff is invisible to the caller.
+        let big_oid = oid_of(&b, root, "big.bin");
+        let mut page = [0u8; 200];
+        assert_eq!(b.read(big_oid, 262_100, &mut page).unwrap(), 200);
+        assert_eq!(&page, &big()[262_100..262_300]);
+        // The last page reads short (the ask clamps to the tail).
+        let mut over = [0u8; 900];
+        assert_eq!(b.read(big_oid, 499_000, &mut over).unwrap(), 900);
+        assert_eq!(&over, &big()[499_000..499_900]);
+        // At and past EOF: the honest zero, not a Range.
+        assert_eq!(b.read(big_oid, BIG_LEN as u64, &mut buf).unwrap(), 0);
+        assert_eq!(b.read(big_oid, BIG_LEN as u64 + 5, &mut buf).unwrap(), 0);
+        assert_eq!(b.read(readme, 0, &mut []).unwrap(), 0, "an empty ask reads nothing");
+        // A directory read is NotFile.
+        let docs = oid_of(&b, root, "docs");
+        assert_eq!(b.read(docs, 0, &mut buf), Err(FsError::NotFile));
+    }
+
+    #[test]
+    fn node_gen_validates_and_stays_stable() {
+        let mut b = backend();
+        let root = root_of(&b);
+        let readme = oid_of(&b, root, "readme.txt");
+        // The Fid generation is the trait's immortal answer: liveness
+        // only, the word stable for the node's whole life (the head's
+        // gen is the qid's content half, not the incarnation).
+        let generation = b.node_gen(readme).expect("alive");
+        assert_eq!(b.node_gen(readme), Some(generation));
+        assert!(b.validate(readme, generation));
+        assert!(!b.validate(readme, generation + 1), "a wrong pair reads dead");
+        // The unknown OID is dead on both planes.
+        assert_eq!(b.node_gen(9999), None);
+        assert!(!b.validate(9999, b.node_gen(9999).unwrap_or(0)));
+        // The root's generation answers too.
+        assert!(b.node_gen(root).is_some());
+        // The captured pair survives the write plane's version bump:
+        // OPEN→WRITE→READ through one handle is the client's primary
+        // shape, and the incarnation never moves under a live OID.
+        b.write(readme, 0, b"ZZ", 9_001).expect("write");
+        assert!(b.validate(readme, generation), "a Fid survives the writes");
+        let st = b.stat(readme).expect("alive");
+        assert_eq!(st.version, 2, "the qid's version half did move");
+    }
+
+    #[test]
+    fn statvfs_reports_the_volume_facts() {
+        let b = backend();
+        let sv = b.statvfs().expect("df");
+        assert_eq!(sv.block_size, 4096);
+        assert_eq!(sv.blocks_total, VOL_BLOCKS);
+        assert!(sv.blocks_free > 0 && sv.blocks_free < VOL_BLOCKS);
+        // The object table: root + the three system objects + the
+        // three embedded + the grown dir + its child.
+        assert_eq!(sv.nodes_total, 9);
+        assert_eq!(sv.nodes_free, 0, "OIDs are never reused");
+    }
+
+    #[test]
+    fn the_write_plane_rides_hlfs_transactions() {
+        let mut b = backend();
+        let root = root_of(&b);
+        let readme = oid_of(&b, root, "readme.txt");
+
+        // WRITE: resident rewrite, gen bumps, content visible.
+        assert_eq!(b.write(readme, 0, b"XX", 10_000).unwrap(), 2);
+        let st = b.stat(readme).expect("alive");
+        assert_eq!(st.version, 2, "write bumps the head gen");
+        assert_eq!(st.size, READ_ME.len() as u64, "the write stayed in place");
+        let mut buf = [0u8; READ_ME.len()];
+        b.read(readme, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..2], b"XX");
+
+        // CREATE: a born-empty file and a dir.
+        let g = b.create(root, "g", Kind::File, "op", 11_000).expect("create");
+        assert!(g > 0);
+        let d2 = b.create(root, "d2", Kind::Dir, "op", 11_001).expect("mkdir");
+        assert_eq!(b.lookup(root, "d2"), Ok(d2));
+        // A symlink is the missing feature, not an era.
+        assert_eq!(
+            b.create_symlink(root, "l", "target", "op", 1),
+            Err(FsError::Unsupported)
+        );
+        assert_eq!(b.create(root, "bad", Kind::Symlink, "op", 1), Err(FsError::Unsupported));
+
+        // RENAME: same dir, cross dir, and the POSIX replace.
+        let moved = b.rename(root, "g", d2, "moved.bin", 12_000).expect("rename");
+        assert_eq!(moved, g, "the OID survives the move");
+        assert!(b.lookup(root, "g").is_err());
+        assert_eq!(b.lookup(d2, "moved.bin"), Ok(g));
+        let replaced = b.create(root, "victim", Kind::File, "op", 13_000).expect("victim");
+        assert_eq!(b.rename(d2, "moved.bin", root, "victim", 13_001).expect("replace"), g);
+        assert_eq!(b.lookup(root, "victim"), Ok(g), "g took victim's name");
+        assert_eq!(b.stat(replaced), None, "the replaced node is gone");
+        // A non-empty target dir refuses with the trait's own word.
+        let sub = b.create(d2, "sub", Kind::Dir, "op", 13_002).expect("sub");
+        b.create(sub, "inner", Kind::File, "op", 13_003).expect("inner");
+        assert_eq!(
+            b.rename(root, "victim", d2, "sub", 13_004),
+            Err(FsError::DirNotEmpty)
+        );
+
+        // REMOVE: the dir entry goes, space returns (the deferred
+        // frees ride the same transaction).
+        let sv0 = b.statvfs().unwrap();
+        assert_eq!(b.remove(root, "victim", 14_000).unwrap(), g);
+        assert!(b.lookup(root, "victim").is_err());
+        let sv1 = b.statvfs().unwrap();
+        assert!(sv1.blocks_free > sv0.blocks_free, "space returned");
+        assert_eq!(sv1.nodes_total, sv0.nodes_total - 1);
+
+        // TRUNCATE: hlfs has no verb — the trait's read-only default.
+        assert_eq!(b.truncate(readme, 4, 1), Err(FsError::ReadOnly));
+
+        // FSYNC flushes: the checkpoint runs clean.
+        assert_eq!(b.flush(), Ok(()));
+        // Nothing else moved.
+        assert_eq!(b.lookup(d2, "sub"), Ok(sub));
+    }
+
+    #[test]
+    fn nospace_maps_to_the_honest_word() {
+        // A minimum mkfs-able volume (64 + journal + 1024 of service —
+        // the 96-block ask mkfs honestly refuses), filled until the
+        // volume is full: the word is NoSpace (the volume is healthy)
+        // — never Corrupt's Io.
+        let small = 1280u64;
+        let mut dev = MemDevice::new(small);
+        let opts = MkfsOpts {
+            vol_blocks: small,
+            journal_len_blocks: 0,
+            ag_size_blocks: 0,
+            cluster_cap: 0,
+            uuid: UUID,
+            time_ns: TIME_NS,
+            embed: Vec::new(),
+        };
+        mkfs(&mut dev, &opts).expect("mkfs");
+        let mut b = HlfsBackend::new(Volume::mount(dev).expect("mount"));
+        let root = b.root();
+        // The fill: hundred-KB files until the volume refuses — the
+        // honest full.
+        let fill: Vec<u8> = (0..600_000).map(|i| (i % 13) as u8).collect();
+        let mut oid = b.create(root, "seed", Kind::File, "op", 1).unwrap();
+        for i in 0.. {
+            match b.create(root, &alloc::format!("f{i}"), Kind::File, "op", 1) {
+                Ok(o) => match b.write(o, 0, &fill, 2) {
+                    Ok(_) => {}
+                    Err(FsError::NoSpace) => {
+                        oid = o;
+                        break;
+                    }
+                    Err(e) => panic!("unexpected fill outcome: {e:?}"),
+                },
+                Err(FsError::NoSpace) => break,
+                Err(e) => panic!("unexpected fill outcome: {e:?}"),
+            }
+        }
+        let big: Vec<u8> = (0..1_000_000).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            b.write(oid, 0, &big, 2),
+            Err(FsError::NoSpace),
+            "a full volume answers NoSpace, not Io"
+        );
+    }
+
+    #[test]
+    fn windows_are_none_the_copy_backing() {
+        let b = backend();
+        let root = root_of(&b);
+        let readme = oid_of(&b, root, "readme.txt");
+        assert_eq!(b.window(readme), None, "the volume's pages are not frames");
+        let docs = oid_of(&b, root, "docs");
+        assert_eq!(b.window(docs), None);
+    }
+
+    // -----------------------------------------------------------------
+    // The full dispatcher, over the fake kernel: FS_ABI dialogues
+    // against a real on-media filesystem (INTEGRATION.md §1.3).
+    // -----------------------------------------------------------------
+
+    /// The disk world: the HLFS backing as backend 0, the demo
+    /// policy, one registered brand.
+    fn disk_world() -> FsServer<FakeKernel> {
+        let backends: Vec<Box<dyn FsBackend>> = alloc::vec![Box::new(backend())];
+        let mut vfs = Vfs::new(backends);
+        vfs.register_session(7, "alice", R_ALL);
+        FsServer::new(vfs, FakeKernel::new(), Policy::DEMO)
+    }
+
+    /// One CALL-shaped request, served and answered.
+    fn call(srv: &mut FsServer<FakeKernel>, brand: u64, data: [u64; 4], caps: [u64; 4]) -> Reply {
+        let inv = Invocation::call(brand, data, caps);
+        let (d, c) = srv.handle(&inv);
+        Reply::decode(&d, &c)
+    }
+
+    fn open_inline(srv: &mut FsServer<FakeKernel>, brand: u64, path: &str) -> Reply {
+        let slots = fs::encode_path(path).unwrap();
+        call(srv, brand, [fs::FS_OP_OPEN, 1, slots[0], slots[1]], [VOID_CAP; 4])
+    }
+
+    fn sync_batch(srv: &mut FsServer<FakeKernel>, ops: &[fs::BatchOp]) -> (Reply, u64) {
+        let mut frame_bytes = alloc::vec![0u8; ops.len() * fs::FS_BATCH_ENTRY_SIZE];
+        for (index, op) in ops.iter().enumerate() {
+            let mut words = [0u64; fs::FS_BATCH_ENTRY_WORDS];
+            op.encode(&mut words);
+            fs::batch_write_entry(&mut frame_bytes, index, &words);
+        }
+        let frame = srv.kernel.frame(&frame_bytes);
+        let reply = call(
+            srv,
+            7,
+            [fs::FS_OP_BATCH, 20, 0, 0],
+            [frame, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        (reply, frame)
+    }
+
+    #[test]
+    fn walk_stat_read_readwindow_against_the_disk() {
+        let mut srv = disk_world();
+        let brand = 7;
+
+        // OPEN "/": the root directory, born open, size = entry count.
+        let r = open_inline(&mut srv, brand, "/");
+        assert_eq!(r.status, FS_OK);
+        let root = r.result0;
+        assert_eq!(r.result1, 4, "the root's size is its entry count");
+
+        // WALK one component down (the name rides the frame).
+        let nframe = srv.kernel.frame(b"readme.txt\0");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_WALK, 2, root, 0],
+            [nframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+        let file = r.result0;
+        // The qid: kind file, version = the head's gen.
+        let (kind, version) = fs::unpack_qid(r.result1);
+        assert_eq!(kind, FS_KIND_FILE);
+        assert_eq!(version, 1);
+
+        // STAT: the full identity, decoded back from the reply frame.
+        let sframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_STAT, 3, file, 0],
+            [sframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+        let (stat, total) = fs::Stat::decode(srv.kernel.frame_bytes(sframe).unwrap()).unwrap();
+        assert_eq!(total as u64, r.result0);
+        assert_eq!(stat.name, "readme.txt");
+        assert_eq!(stat.kind, FS_KIND_FILE);
+        assert_eq!(stat.size, READ_ME.len() as u64);
+        assert_eq!(stat.version, 1);
+        assert_eq!(stat.mtime_ms, 5_000, "the 1601 anchor became unix ms");
+        assert_eq!(stat.ident, [0u8; fs::FS_IDENT_SIZE]);
+
+        // READ: the frame's coverage is the ask; the file's tail
+        // caps it (21 bytes into a 4096-byte frame).
+        let rframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_READ, 4, file, 0],
+            [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(r.result0, READ_ME.len() as u64);
+        let bytes = srv.kernel.frame_bytes(rframe).unwrap();
+        assert_eq!(&bytes[..READ_ME.len()], READ_ME);
+
+        // READ at/after EOF: the count is 0 (the clamp, not a Range).
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_READ, 5, file, READ_ME.len() as u64],
+            [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(r.result0, 0);
+
+        // READ_WINDOW: no window facts (the copy backing) — the range
+        // materializes into a drawn frame, the mint covers it whole.
+        let r = call(&mut srv, brand, [FS_OP_READ_WINDOW, 6, file, 4], [VOID_CAP; 4]);
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(r.result0, READ_ME.len() as u64 - 4, "the valid bytes from the offset");
+        assert_ne!(r.window_cap, VOID_CAP);
+        let (src, off, len) = *srv.kernel.mints.get(&r.window_cap).unwrap();
+        assert_eq!(off, 0);
+        assert_eq!(len, 4096, "one drawn page (next pow2 of the valid bytes)");
+        let bytes = srv.kernel.frame_bytes(src).unwrap();
+        assert_eq!(&bytes[..READ_ME.len() - 4], &READ_ME[4..]);
+        assert!(bytes[READ_ME.len() - 4..].iter().all(|&b| b == 0), "the zero-padded tail");
+        // Past EOF: the empty window.
+        let r = call(&mut srv, brand, [FS_OP_READ_WINDOW, 7, file, READ_ME.len() as u64], [VOID_CAP; 4]);
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(r.result0, 0);
+        assert_eq!(r.window_cap, VOID_CAP);
+    }
+
+    #[test]
+    fn readdir_streams_the_sorted_volume_listing() {
+        let mut srv = disk_world();
+        let root = open_inline(&mut srv, 7, "/").result0;
+        let dframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READDIR, 2, root, 0],
+            [dframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(r.result1, FS_READDIR_END, "the whole listing fit one page");
+        // The records stream back in name order (the packed byte
+        // count marks where the stream ends — the frame's tail is
+        // its own padding).
+        let packed = r.result0 as usize;
+        let mut bytes = &srv.kernel.frame_bytes(dframe).unwrap()[..packed];
+        let mut names = std::vec::Vec::new();
+        let mut kinds = std::vec::Vec::new();
+        while !bytes.is_empty() {
+            let (stat, total) = fs::Stat::decode(bytes).expect("record");
+            names.push(String::from(stat.name));
+            kinds.push(stat.kind);
+            bytes = &bytes[total..];
+        }
+        assert_eq!(names, ["big.bin", "docs", "readme.txt", "tiny"]);
+        assert_eq!(kinds, [FS_KIND_FILE, FS_KIND_DIR, FS_KIND_FILE, FS_KIND_FILE]);
+    }
+
+    /// The mutation plane through the loop, the v1 frame contract
+    /// kept sharp (the handoff's decided knot): WRITE's whole frame
+    /// coverage is the payload — "a short rider pads its frame's
+    /// tail", there is no count word (a length word is the ABI v4
+    /// batch's question, not this plane's). The 2-byte rider rides a
+    /// 4096-byte frame: the write is 4096 bytes, the padded tail
+    /// zeros.
+    #[test]
+    fn the_disk_serves_the_mutation_plane_through_the_loop() {
+        let mut srv = disk_world();
+        let root = open_inline(&mut srv, 7, "/").result0;
+        let file = open_inline(&mut srv, 7, "/readme.txt").result0;
+
+        // WRITE through the frame: the whole coverage is the payload
+        // — the 2 riding bytes plus the padded tail = 4096 written.
+        let wframe = srv.kernel.frame(b"xx");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_WRITE, 2, file, 0],
+            [wframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(r.result0, 4096, "the frame's coverage is the write — the rider pads its tail");
+
+        // CREATE through the name frame: born-open handle.
+        let nframe = srv.kernel.frame(b"g.txt\0");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_CREATE, 3, root, fs::FS_KIND_FILE as u64],
+            [nframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+
+        // The read plane sees the write: the file is now the whole
+        // frame — the rider at the head, the padded tail behind it.
+        let rframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 4, file, 0],
+            [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(r.result0, 4096, "the rewritten file is the frame's coverage");
+        let bytes = srv.kernel.frame_bytes(rframe).unwrap();
+        assert_eq!(&bytes[..2], b"xx");
+        assert!(bytes[2..].iter().all(|&b| b == 0), "the padded tail rode the write too");
+
+        // FSYNC: the backing's flush rides the loop.
+        let r = call(&mut srv, 7, [fs::FS_OP_FSYNC, 5, file, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, FS_OK);
+    }
+
+    #[test]
+    fn statvfs_rides_the_reply_frame() {
+        let mut srv = disk_world();
+        let root = open_inline(&mut srv, 7, "/").result0;
+        let vframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_STATVFS, 2, root, 0],
+            [vframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(r.result0, 40, "the fixed record rode whole");
+        let (sv, total) = fs::StatVfs::decode(srv.kernel.frame_bytes(vframe).unwrap()).unwrap();
+        assert_eq!(total, 40);
+        assert_eq!(sv.block_size, 4096);
+        assert_eq!(sv.blocks_total, VOL_BLOCKS);
+        assert!(sv.blocks_free > 0);
+        assert_eq!(sv.nodes_total, 9);
+    }
+
+    #[test]
+    fn the_disk_answer_is_a_bounds_refusal_never_a_panic() {
+        // A frame-shaped edge the disk must survive: an empty ask
+        // (READ with a zero-length frame window is the loop's own
+        // clamp — the backing answers the honest zero).
+        let mut srv = disk_world();
+        let file = open_inline(&mut srv, 7, "/tiny").result0;
+        let rframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 2, file, 1],
+            [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(r.result0, 0, "the 1-byte file read from its EOF");
+    }
+
+    /// The pure-mutation sync batch rides ONE journal transaction
+    /// (plan #4): all entries succeed together; a failing entry rolls
+    /// the whole batch back atomically — every slot answers the
+    /// failure's word, nothing survived, the born handles die unseen.
+    #[test]
+    fn the_mutation_batch_groups_into_one_transaction() {
+        let mut srv = disk_world();
+        let root = open_inline(&mut srv, 7, "/").result0;
+        let readme = open_inline(&mut srv, 7, "/readme.txt").result0;
+
+        // One group: CREATE + CREATE + REMOVE — one commit.
+        let ops: [fs::BatchOp; 3] = [
+            fs::BatchOp::with_name(fs::FS_OP_CREATE, 11, root, fs::FS_KIND_FILE as u64, "g1")
+                .unwrap(),
+            fs::BatchOp::with_name(fs::FS_OP_CREATE, 12, root, fs::FS_KIND_FILE as u64, "g2")
+                .unwrap(),
+            fs::BatchOp {
+                opcode: fs::FS_OP_REMOVE,
+                tag: 13,
+                handle: readme,
+                arg: 0,
+                name: [0; 2],
+            },
+        ];
+        let (r, _) = sync_batch(&mut srv, &ops);
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 3, "all three committed together");
+
+        // The effects: g1/g2 exist, readme gone.
+        assert_eq!(open_inline(&mut srv, 7, "/g1").status, fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, 7, "/g2").status, fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, 7, "/readme.txt").status, fs::FS_E_NOT_FOUND);
+        assert_eq!(srv.vfs.close(7, readme), Err(fs::FS_E_BAD_HANDLE));
+
+        // The atomic rollback: a duplicate name (the second CREATE)
+        // fails, the whole batch unwinds — the first entry's file is
+        // NOT there, its slot answers the failure's word, done = 0.
+        let ops: [fs::BatchOp; 2] = [
+            fs::BatchOp::with_name(fs::FS_OP_CREATE, 21, root, fs::FS_KIND_FILE as u64, "g3")
+                .unwrap(),
+            fs::BatchOp::with_name(fs::FS_OP_CREATE, 22, root, fs::FS_KIND_FILE as u64, "g2")
+                .unwrap(),
+        ];
+        let (r, frame) = sync_batch(&mut srv, &ops);
+        assert_eq!(r.status, fs::FS_OK, "the batch served; the GROUP refused");
+        assert_eq!(r.result0, 0, "nothing survived the rollback");
+        let bytes = srv.kernel.frame_bytes(frame).unwrap();
+        let words = fs::batch_read_entry(bytes, 0).unwrap();
+        assert_eq!(
+            [words[0], words[1]],
+            [21, fs::FS_E_BAD_PATH],
+            "the first entry answers the failure's word (atomic)"
+        );
+        let words = fs::batch_read_entry(bytes, 1).unwrap();
+        assert_eq!([words[0], words[1]], [22, fs::FS_E_BAD_PATH]);
+        // g3 never happened; g1/g2 untouched.
+        assert_eq!(open_inline(&mut srv, 7, "/g3").status, fs::FS_E_NOT_FOUND);
+        assert_eq!(open_inline(&mut srv, 7, "/g1").status, fs::FS_OK);
+    }
+
+    #[test]
+    fn batch_truncate_error_rolls_back_changes_and_keeps_removed_handle_live() {
+        let mut srv = disk_world();
+        let root = open_inline(&mut srv, 7, "/").result0;
+        let readme = open_inline(&mut srv, 7, "/readme.txt").result0;
+        let tiny = open_inline(&mut srv, 7, "/tiny").result0;
+        let ops = [
+            fs::BatchOp {
+                opcode: fs::FS_OP_REMOVE,
+                tag: 11,
+                handle: readme,
+                arg: 0,
+                name: [0; 2],
+            },
+            fs::BatchOp::with_name(fs::FS_OP_CREATE, 12, root, fs::FS_KIND_FILE as u64, "new.txt")
+                .unwrap(),
+            fs::BatchOp {
+                opcode: fs::FS_OP_TRUNCATE,
+                tag: 13,
+                handle: tiny,
+                arg: 0,
+                name: [0; 2],
+            },
+        ];
+        let (reply, frame) = sync_batch(&mut srv, &ops);
+        assert_eq!((reply.status, reply.result0), (FS_OK, 0));
+        let replies = srv.kernel.frame_bytes(frame).unwrap();
+        for (index, op) in ops.iter().enumerate() {
+            let words = fs::batch_read_entry(replies, index).unwrap();
+            assert_eq!([words[0], words[1]], [op.tag, fs::FS_E_READ_ONLY]);
+        }
+        assert_eq!(open_inline(&mut srv, 7, "/new.txt").status, fs::FS_E_NOT_FOUND);
+        assert_eq!(srv.vfs.stat(7, readme).unwrap().stat.size, READ_ME.len() as u64);
+
+        let (retry, _) = sync_batch(&mut srv, &ops[..2]);
+        assert_eq!((retry.status, retry.result0), (FS_OK, 2));
+    }
+}

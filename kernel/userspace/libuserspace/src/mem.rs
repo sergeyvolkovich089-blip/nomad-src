@@ -1,0 +1,263 @@
+//! MEM-группа: аллокация диапазонов из пула, отображения и завод нового
+//! адресного пространства (нового процесса) для загрузки кода.
+
+use crate::abi::{self, CapKind};
+use crate::cap::{CapHandle, Rights};
+use crate::syscall::{syscall4, syscall6};
+use crate::SysResult;
+
+/// `AS_CREATE(group, group_kind) -> as_handle` — пустое адресное
+/// пространство (новый процесс) В ГРУППЕ (шаг 22: кап группы с правом
+/// WRITE — явное полномочие, Fuchsia-семантика job → process);
+/// результат — владельческий кап `AddressSpaceKObj` (MAP|TRANSFER) у
+/// вызывающего.
+///
+/// Первый шаг конвейера загрузки исполняемого кода в новый процесс
+/// (загрузчик юзерспейса):
+///
+/// 1. [`as_create`] — новый процесс в группе, его AS-кап у загрузчика;
+/// 2. [`mem_alloc`] — диапазон кадров («vmap» — память будущего кода);
+/// 3. [`mem_map`] диапазона в СВОЁ AS с `READ|WRITE` — окно загрузки
+///    (W^X действует на одно отображение: те же кадры вправе лежать
+///    RX в другом AS);
+/// 4. [`mem_map`] того же диапазона в НОВОЕ AS с `READ|EXEC` — код;
+/// 5. запись кода через окно, при желании [`mem_unmap`] окна;
+/// 6. стек/TLS теми же [`mem_alloc`]+[`mem_map`] в новое AS;
+/// 7. [`crate::task::task_create`] → [`crate::task::task_ctx_create`] →
+///    [`crate::task::task_ctx_regs`] → [`crate::task::task_tls`] →
+///    [`crate::task::task_start`].
+///
+/// Отказы: `MAP_OUT_OF_MEMORY` (кадр под корень таблиц), `PROC_EXHAUSTED`,
+/// `SPACE_EXHAUSTED`, `CAP_LIMIT` (квота кап-таблиц вызывающего) и
+/// `TASK_GROUP_QUOTA` (лимит `TG_QUOTA_PROCS` группы — walk-up).
+pub fn as_create(group: CapHandle, group_kind: CapKind) -> SysResult {
+    syscall2(abi::SYS_AS_CREATE, group.0, group_kind.to_arg())
+}
+
+/// `MEM_ALLOC(pool_handle, pool_kind, order) -> frame_handle`.
+///
+/// Результат — владельческий кап `FrameRangeKObj` (2^order кадров 4К);
+/// квота пула списывается внутри выделения, страницы заряжаются
+/// группе вызывающего (`TG_QUOTA_MEM`, шаг 22).
+pub fn mem_alloc(pool: CapHandle, order: usize) -> SysResult {
+    syscall3_unused(abi::SYS_MEM_ALLOC, pool, order)
+}
+
+/// `MEM_ALLOC` с родом пула явным. Заведомо-Ref пул — форма каждого
+/// порождённого сервера (mint не переносит владение через процессы —
+/// tranche `ROLE_POOL`); [`mem_alloc`] с жёстким `Owned` — форма
+/// модуля 0 (init). Ядро принимает род аргументом (без фолбэка), так
+/// что обёртка не меняет контракт — только exposes его.
+pub fn mem_alloc_kind(pool: CapHandle, pool_kind: CapKind, order: usize) -> SysResult {
+    crate::syscall::syscall3(abi::SYS_MEM_ALLOC, pool.0, pool_kind.to_arg(), order)
+}
+
+/// `MEM_MAP(frame_handle, frame_kind, as_handle, as_kind, va, rights_bits)`.
+///
+/// Отображается ВЕСЬ диапазон кадра; AS может быть чужим (право
+/// посредника — URPC-кольца). Cache-атрибут сид-диапазонов (UC/WC из
+/// res_desc) форсируется ядром при map.
+pub fn mem_map(
+    frame: CapHandle,
+    frame_kind: CapKind,
+    aspace: CapHandle,
+    as_kind: CapKind,
+    va: usize,
+    rights: Rights,
+) -> SysResult {
+    syscall6(
+        abi::SYS_MEM_MAP,
+        frame.0,
+        frame_kind.to_arg(),
+        aspace.0,
+        as_kind.to_arg(),
+        va,
+        rights.bits(),
+    )
+}
+
+/// The memory type of a mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapCache {
+    /// The range's own: writeback for pool memory, the resource
+    /// table's attribute for a device range.
+    Default,
+    /// Write-combining: uncached reads, merged writes. For frame
+    /// buffers, GPU apertures and buffers a device streams from.
+    WriteCombine,
+    /// Uncacheable.
+    Uncached,
+}
+
+impl MapCache {
+    const fn word(self) -> usize {
+        match self {
+            Self::Default => abi::MAP_CACHE_DEFAULT,
+            Self::WriteCombine => abi::MAP_CACHE_WC,
+            Self::Uncached => abi::MAP_CACHE_UC,
+        }
+    }
+}
+
+/// [`mem_map`] with an explicit memory type. The kernel refuses a type
+/// weaker than the range's (`BAD_ARGUMENT`: registers never become
+/// cacheable or write-combined) and cleans the kernel's cached alias
+/// of pool memory before mapping it with another type.
+pub fn mem_map_cache(
+    frame: CapHandle,
+    frame_kind: CapKind,
+    aspace: CapHandle,
+    as_kind: CapKind,
+    va: usize,
+    rights: Rights,
+    cache: MapCache,
+) -> SysResult {
+    syscall6(
+        abi::SYS_MEM_MAP,
+        frame.0,
+        frame_kind.to_arg(),
+        aspace.0,
+        as_kind.to_arg(),
+        va,
+        rights.bits() | cache.word() << abi::MAP_CACHE_SHIFT,
+    )
+}
+
+/// `MEM_UNMAP(as_handle, as_kind, va, len)`.
+pub fn mem_unmap(aspace: CapHandle, va: usize, len: usize) -> SysResult {
+    syscall4(abi::SYS_MEM_UNMAP, aspace.0, abi::CAP_KIND_OWNED, va, len)
+}
+
+/// `MEM_UNMAP` с родом AS-капа явным (Ref для conveyed-серверов —
+/// tranche `ROLE_SELF_AS`; [`mem_unmap`] с жёстким `Owned` — форма
+/// модуля 0). Ядро принимает род аргументом (ABI
+/// `MEM_UNMAP(as, as_kind, …)`), так что обёртка не меняет контракт —
+/// только exposes его.
+pub fn mem_unmap_kind(aspace: CapHandle, as_kind: CapKind, va: usize, len: usize) -> SysResult {
+    syscall4(abi::SYS_MEM_UNMAP, aspace.0, as_kind.to_arg(), va, len)
+}
+
+/// `MEM_ANON` (2026-12-08): `len / 4096` обнулённых страниц из пула
+/// `pool`, отображённых подряд с `va` в AS `aspace` с правами `rights`
+/// (W^X). Любое число страниц, ни одного капа: память принадлежит AS и
+/// возвращается пулу при [`mem_unmap`] любого поддиапазона или смерти
+/// процесса. Заряд `TG_QUOTA_MEM` — группе владельца AS.
+pub fn mem_anon(
+    pool: CapHandle,
+    pool_kind: CapKind,
+    aspace: CapHandle,
+    as_kind: CapKind,
+    va: usize,
+    len: usize,
+    rights: Rights,
+) -> SysResult {
+    syscall6(
+        abi::SYS_MEM_ANON,
+        pool.0,
+        pool_kind.to_arg() | (as_kind.to_arg() << 8),
+        aspace.0,
+        va,
+        len,
+        rights.bits(),
+    )
+}
+
+/// `MEM_MOVE` (2026-12-08): перенести анонимные страницы
+/// `[src_va, +len)` из `src` в `dst` по `dst_va` с правами `rights`, без
+/// копии. Источник — целиком анонимная память, место назначения —
+/// целиком свободно. За вызов не больше [`abi::MEM_MOVE_MAX_PAGES`]
+/// страниц; [`mem_move_all`] режет длинный перенос сам.
+pub fn mem_move(
+    src: CapHandle,
+    src_kind: CapKind,
+    dst: CapHandle,
+    dst_kind: CapKind,
+    src_va: usize,
+    dst_va: usize,
+    len: usize,
+    rights: Rights,
+) -> SysResult {
+    syscall6(
+        abi::SYS_MEM_MOVE,
+        src.0,
+        src_kind.to_arg() | (dst_kind.to_arg() << 8) | (rights.bits() << 16),
+        dst.0,
+        src_va,
+        dst_va,
+        len,
+    )
+}
+
+/// [`mem_move`] любой длины: кусками по [`abi::MEM_MOVE_MAX_PAGES`].
+/// Отказ куска оставляет перенесённые раньше куски в `dst`.
+pub fn mem_move_all(
+    src: CapHandle,
+    src_kind: CapKind,
+    dst: CapHandle,
+    dst_kind: CapKind,
+    src_va: usize,
+    dst_va: usize,
+    len: usize,
+    rights: Rights,
+) -> SysResult {
+    let step = abi::MEM_MOVE_MAX_PAGES * 4096;
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(step);
+        match mem_move(src, src_kind, dst, dst_kind, src_va + done, dst_va + done, n, rights) {
+            SysResult::Ok(_) => done += n,
+            failed => return failed,
+        }
+    }
+    SysResult::Ok(0)
+}
+
+/// `MEM_PROTECT(as_handle, as_kind, va, len, rights_bits)` — №35
+/// (шаг 24): смена прав отображения НА МЕСТЕ (CoW-расщепление,
+/// W^X-переход; окно без отображения не возникает). W^X действует:
+/// WRITE|EXEC — `MAP_PERMISSION_DENIED`.
+pub fn mem_protect(
+    aspace: CapHandle,
+    va: usize,
+    len: usize,
+    rights: Rights,
+) -> SysResult {
+    mem_protect_kind(aspace, CapKind::Owned, va, len, rights)
+}
+
+/// Change mapping rights through an owned or conveyed address-space capability.
+pub fn mem_protect_kind(
+    aspace: CapHandle,
+    kind: CapKind,
+    va: usize,
+    len: usize,
+    rights: Rights,
+) -> SysResult {
+    crate::syscall::syscall5(
+        abi::SYS_MEM_PROTECT,
+        aspace.0,
+        kind.to_arg(),
+        va,
+        len,
+        rights.bits(),
+    )
+}
+
+fn syscall3_unused(nr: usize, pool: CapHandle, order: usize) -> SysResult {
+    crate::syscall::syscall3(nr, pool.0, abi::CAP_KIND_OWNED, order)
+}
+
+/// `syscall` с 2 аргументами (локальный хелпер as_create).
+fn syscall2(nr: usize, a0: usize, a1: usize) -> SysResult {
+    crate::syscall::syscall2(nr, a0, a1)
+}
+
+/// Derive a REF confined to a page-aligned physical subrange of the source.
+pub fn mem_slice(
+    frame: crate::cap::CapHandle,
+    kind: crate::cap::CapKind,
+    base: usize,
+    len: usize,
+) -> crate::SysResult {
+    crate::syscall::syscall4(crate::abi::SYS_MEM_SLICE, frame.0, kind.to_arg(), base, len)
+}

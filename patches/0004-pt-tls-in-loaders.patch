@@ -1,0 +1,2120 @@
+diff --git a/user-servers/SHELL.md b/user-servers/SHELL.md
+index 6551ee7..9aa079d 100644
+--- a/user-servers/SHELL.md
++++ b/user-servers/SHELL.md
+@@ -77,7 +77,7 @@
+ | Что | Сейчас | Нужно |
+ |---|---|---|
+ | Сессии с серверами | `include/nomad/session.h`, реализация **внутри `libposix`**, требует `posix_init` | Вынести в отдельную `libnomad-c` с `nomad_init`, чтобы нативные программы не тянули POSIX-эмуляцию |
+-| Капы | `session.h` ссылается на `nomad.h` (`nomad_cap_mint`), **файла нет** | Создать `nomad.h`: mint/сужение, destroy, info, транш |
++| Капы и сисколлы | `nomad.h` есть в `kernel/userspace/libuserspace/include/` (`nomad_cap_mint` и сисколлы; зеркало ABI ядра, его сверяет `kernel/scripts/check_c_mirror.py`), но в `user-servers/include` его нет | Подключить путь к нативным C-программам; добавить разбор транша (`ROLE_*`, в том числе `ROLE_TLS`) |
+ | Протоколы для C | nidl-схемы только у `fs` и `timer` | Схемы `exec` (permabi), `auth`, `input`, `pad`, `dev` |
+ | Рантайм | `libcrt` (вход, `.init_array`, выход) + llvm-libc | Без изменений |
+ 
+diff --git a/user-servers/libnomad/src/lib.rs b/user-servers/libnomad/src/lib.rs
+index a8a2592..7f3caea 100755
+--- a/user-servers/libnomad/src/lib.rs
++++ b/user-servers/libnomad/src/lib.rs
+@@ -81,9 +81,11 @@ pub mod caps;
+ pub mod demux;
+ pub mod loader;
+ pub mod log;
++pub mod reloc;
+ pub mod server;
+ pub mod session;
+ pub mod tranche;
++pub mod tls;
+ pub mod window;
+ 
+ /// The wire: the message-register file (unchanged Mimoza wire format),
+diff --git a/user-servers/libnomad/src/loader.rs b/user-servers/libnomad/src/loader.rs
+index f738af3..f58a529 100755
+--- a/user-servers/libnomad/src/loader.rs
++++ b/user-servers/libnomad/src/loader.rs
+@@ -22,7 +22,9 @@
+ //! CAP_MINT_INTO × n                every birthright cap, into the
+ //!                                  child's table (badge = identity)
+ //! TASK_CREATE(as)                  the program (TCB)
++//! MEM_ALLOC + MEM_MAP              the main thread's TLS region (RW)
+ //! TASK_CTX_CREATE(tcb, prio)       the main thread
++//! TASK_TLS(ctx, tp)                the FS base (the TCB)
+ //! TASK_CTX_REGS(ctx, entry, stack, arg0 = tranche VA, arg1 = self-AS)
+ //! TASK_START(ctx)                  the lift
+ //! ```
+@@ -35,8 +37,12 @@
+ //! * **W^X**: a segment is mapped `R|X` or `R|W`, never both — the
+ //!   same policy the old spawn held, now enforced by the kernel's
+ //!   `MEM_PROTECT` discipline instead of the loader's discipline.
+-//! * **No TLS** in v1 (the old plan parser refused `PT_TLS` too; the
+-//!   servers are `#[thread_local]`-free).
++//! * **Static TLS** (2026-12-07): every child gets a main-thread TLS
++//!   region at [`crate::tls::MAIN_REGION_VA`] — the `PT_TLS` template
++//!   copied and relocated below the thread pointer, the TCB page at it
++//!   (`fs:[0]` = its own address) — bound with `TASK_TLS` before the
++//!   lift, and a `ROLE_TLS` tranche word describing the template. No
++//!   `PT_TLS`: the TCB page alone, so `fs:[0]` is valid everywhere.
+ //! * **No keeper**: nomad has no keeper slot — supervision is
+ //!   `TASK_FAULT_BIND`/`TASK_EXIT_BIND` onto the loader's own channel,
+ //!   armed by [`Loader::arm_supervision`] after the spawn.
+@@ -46,6 +52,7 @@
+ //! host-pinned by tests, the real adapter drives the nomad syscalls.
+ 
+ use crate::cap::{CapHandle, Rights};
++use crate::tls::{self as stls, Template};
+ use crate::tranche::{self, Entry};
+ 
+ #[cfg(test)]
+@@ -108,6 +115,18 @@ pub struct SpawnPlan<'a> {
+     pub grants: &'a [Entry],
+     /// The main thread's priority (the carbon band, 0..=2^20-1).
+     pub prio: usize,
++    /// The image's `PT_TLS` template, when it has one.
++    pub tls: Option<TlsImage>,
++}
++
++/// A `PT_TLS` template inside the spawn's image.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct TlsImage {
++    /// The template, its `vaddr` in the child's placement (the same
++    /// coordinates as the segments').
++    pub template: Template,
++    /// Where the template's `filesz` bytes start in the image slice.
++    pub init_off: usize,
+ }
+ 
+ /// Why a spawn refused.
+@@ -176,6 +195,8 @@ pub trait LoaderSys {
+     fn task_create(&mut self, as_cap: CapHandle) -> Result<CapHandle, u32>;
+     /// `TASK_CTX_CREATE(tcb, prio)` → the thread cap.
+     fn task_ctx_create(&mut self, tcb: CapHandle, prio: usize) -> Result<CapHandle, u32>;
++    /// `TASK_TLS(ctx, Owned, tp)` — the main thread's FS base.
++    fn task_tls(&mut self, ctx: CapHandle, tp: u64) -> Result<(), u32>;
+     /// `TASK_CTX_REGS(ctx, entry, stack, arg0, arg1)`.
+     fn task_ctx_regs(
+         &mut self,
+@@ -240,6 +261,7 @@ impl<'a> Loader<'a> {
+         seg: &Segment,
+         image: &[u8],
+         image_base: u64,
++        tls: Option<&Template>,
+     ) -> Result<(), SpawnError> {
+         let rights = if seg.executable {
+             Rights::READ.union(Rights::EXEC)
+@@ -300,7 +322,7 @@ impl<'a> Loader<'a> {
+             // получают addend + image_base (placement). Ядро делает
+             // то же для init.elf; раньше спавнер не делал вовсе —
+             // дочерние образы падали на нулевых GOT-слотах.
+-            apply_relatives_windowed(image, dst, va, image_base);
++            apply_relatives_windowed(image, dst, va, image_base, tls);
+             self.sys.unmap_window(win, win_len).map_err(SpawnError::Kernel)?;
+             self.window -= win_len; // the window is returned (bump reuse)
+             placed += n;
+@@ -308,6 +330,47 @@ impl<'a> Loader<'a> {
+         Ok(())
+     }
+ 
++    /// Installs the main thread's TLS region at
++    /// [`stls::MAIN_REGION_VA`]: allocate, map RW into the child, build
++    /// the region through a copy window (template, zero tail, TCB self
++    /// word), relocate the template copy like its segment. Returns the
++    /// thread pointer.
++    fn install_tls(
++        &mut self,
++        as_cap: CapHandle,
++        tls: Option<&TlsImage>,
++        image: &[u8],
++        image_base: u64,
++    ) -> Result<u64, SpawnError> {
++        let t = tls.map(|x| x.template).unwrap_or(Template::NONE);
++        let pages = t.region_len() / 0x1000;
++        let order = order_for(pages);
++        let frame = self.sys.mem_alloc(order).map_err(SpawnError::Kernel)?;
++        self.sys
++            .map_into_child(frame, as_cap, stls::MAIN_REGION_VA, Rights::READ.union(Rights::WRITE))
++            .map_err(SpawnError::Kernel)?;
++        let win_len = (1u64 << order) * 0x1000;
++        let win = self.place_window(win_len)?;
++        self.sys.map_window(frame, win).map_err(SpawnError::Kernel)?;
++        let dst = self.sys.window_slice(win, win_len);
++        let init = match tls {
++            Some(x) => image
++                .get(x.init_off..x.init_off + t.filesz as usize)
++                .ok_or(SpawnError::BadPlan)?,
++            None => &[][..],
++        };
++        let tp = stls::fill_region(dst, stls::MAIN_REGION_VA, &t, init).map_err(|_| SpawnError::BadPlan)?;
++        if t.filesz != 0 {
++            // Pointers in `.tdata` initializers carry RELATIVE records
++            // at the template's own VA: the same pass as its segment.
++            let at = stls::template_offset(&t) as usize;
++            apply_relatives_windowed(image, &mut dst[at..at + t.filesz as usize], t.vaddr, image_base, Some(&t));
++        }
++        self.sys.unmap_window(win, win_len).map_err(SpawnError::Kernel)?;
++        self.window -= win_len;
++        Ok(tp)
++    }
++
+     /// Spawns one module. The image's bytes are the loader's own
+     /// (a mapped module window); `image_base` is the VA the segments'
+     /// `p_vaddr` values are relative to in that window (segments may
+@@ -336,13 +399,20 @@ impl<'a> Loader<'a> {
+         if !entry_ok {
+             return Err(SpawnError::BadPlan);
+         }
++        if let Some(x) = &plan.tls {
++            let end = x.init_off.checked_add(x.template.filesz as usize);
++            if x.template.validate().is_err() || end.is_none_or(|e| e > image.len()) {
++                return Err(SpawnError::BadPlan);
++            }
++        }
++        let tls = plan.tls.as_ref().map(|x| &x.template);
+ 
+         let as_cap = self.sys.as_create(self.group).map_err(SpawnError::Kernel)?;
+ 
+         // Segments.
+         let mut image_end = 0u64;
+         for seg in plan.segments {
+-            self.install_segment(as_cap, seg, image, image_base)?;
++            self.install_segment(as_cap, seg, image, image_base, tls)?;
+             image_end = image_end.max(seg.vaddr + (seg.memsz + 0xFFF) / 0x1000 * 0x1000);
+         }
+ 
+@@ -358,6 +428,10 @@ impl<'a> Loader<'a> {
+             )
+             .map_err(SpawnError::Kernel)?;
+ 
++        // The main thread's TLS region (every child: `fs:[0]` valid).
++        let tp = self.install_tls(as_cap, plan.tls.as_ref(), image, image_base)?;
++        let tls_entry = stls::tranche_entry(&plan.tls.map(|x| x.template).unwrap_or(Template::NONE));
++
+         // The boot tranche: bake the grants into a page, map it RO.
+         let mut page = [0u8; 4096];
+         let mut entries = [Entry {
+@@ -391,9 +465,10 @@ impl<'a> Loader<'a> {
+             handle: self_as_handle,
+             badge: 0,
+             aux: 0,
+-        }; tranche::MAX_ENTRIES + 1];
+-        all[1..1 + n].copy_from_slice(&entries[..n]);
+-        tranche::encode(&mut page, &all[..1 + n]).ok_or(SpawnError::Budget)?;
++        }; tranche::MAX_ENTRIES + 2];
++        all[1] = tls_entry;
++        all[2..2 + n].copy_from_slice(&entries[..n]);
++        tranche::encode(&mut page, &all[..2 + n]).ok_or(SpawnError::Budget)?;
+         let tranche_frame = self.sys.mem_alloc(0).map_err(SpawnError::Kernel)?;
+         self.sys
+             .map_into_child(tranche_frame, as_cap, layout::TRANCHE_VA, Rights::READ)
+@@ -410,6 +485,7 @@ impl<'a> Loader<'a> {
+             .sys
+             .task_ctx_create(tcb, plan.prio)
+             .map_err(SpawnError::Kernel)?;
++        self.sys.task_tls(ctx, tp).map_err(SpawnError::Kernel)?;
+         self.sys
+             .task_ctx_regs(
+                 ctx,
+@@ -430,19 +506,22 @@ impl<'a> Loader<'a> {
+     }
+ }
+ 
+-/// Applies the image's `R_X86_64_RELATIVE` relocations to the copy
+-/// window's slice: every record whose link-time target falls inside
+-/// `[win_va, win_va + dst.len())` becomes `addend + image_base` at
+-/// the window-relative offset. The blob's other relocation kinds
+-/// don't exist in freestanding Rust binaries — anything else is
+-/// skipped (the honest word: nothing else to resolve).
+-fn apply_relatives_windowed(image: &[u8], dst: &mut [u8], win_va: u64, image_base: u64) {
++/// Applies the image's relocations to the copy window's slice: every
++/// record whose link-time target falls inside `[win_va, win_va +
++/// dst.len())` (placement coordinates) is written at the
++/// window-relative offset — `R_X86_64_RELATIVE` as `addend +
++/// image_base`, a local `R_X86_64_TPOFF64` as the thread-pointer
++/// offset (needs `tls`). The flat-image twin of [`crate::reloc`]
++/// (this blob's link VA is its offset). Other kinds don't exist in
++/// freestanding Rust binaries — anything else is skipped.
++fn apply_relatives_windowed(image: &[u8], dst: &mut [u8], win_va: u64, image_base: u64, tls: Option<&Template>) {
+     const DT_NULL: u64 = 0;
+     const DT_RELA: u64 = 7;
+     const DT_RELASZ: u64 = 8;
+     const DT_RELAENT: u64 = 9;
+     const PT_DYNAMIC: u32 = 2;
+     const R_X86_64_RELATIVE: u32 = 8;
++    const R_X86_64_TPOFF64: u32 = 18;
+ 
+     let rd64 = |b: &[u8], off: usize| -> u64 {
+         let mut w = [0u8; 8];
+@@ -525,11 +604,17 @@ fn apply_relatives_windowed(image: &[u8], dst: &mut [u8], win_va: u64, image_bas
+         let r_info = rd64(rela, 8);
+         let addend = rd64(rela, 16);
+         let rtype = (r_info & 0xFFFF_FFFF) as u32;
+-        if rtype == R_X86_64_RELATIVE && r_off >= win_link && r_off - win_link < win_len {
++        // A local-symbol TPOFF64 (symbol index 0) is the template
++        // offset's thread-pointer word ([`stls::tpoff`]).
++        let value = match (rtype, r_info >> 32, tls) {
++            (R_X86_64_RELATIVE, _, _) => addend.wrapping_add(image_base),
++            (R_X86_64_TPOFF64, 0, Some(t)) => stls::tpoff(t, addend),
++            _ => continue,
++        };
++        if r_off >= win_link && r_off - win_link < win_len {
+             let at = (r_off - win_link) as usize;
+             if at + 8 <= dst.len() {
+-                let word = addend.wrapping_add(image_base).to_le_bytes();
+-                dst[at..at + 8].copy_from_slice(&word);
++                dst[at..at + 8].copy_from_slice(&value.to_le_bytes());
+             }
+         }
+     }
+@@ -607,11 +692,18 @@ mod tests {
+         log: Vec<&'static str>,
+         #[allow(dead_code)]
+         fail: Option<u32>,
++        /// Every child mapping's VA, in order.
++        child_vas: Vec<u64>,
++        /// Every window handed out: (va, bytes) — read back after the
++        /// spawn (the leaked buffers outlive it).
++        windows: Vec<(u64, *const u8, usize)>,
++        /// The `TASK_TLS` word.
++        tp: Option<u64>,
+     }
+ 
+     impl FakeSys {
+         fn new() -> Self {
+-            Self { log: Vec::new(), fail: None }
++            Self { log: Vec::new(), fail: None, child_vas: Vec::new(), windows: Vec::new(), tp: None }
+         }
+     }
+ 
+@@ -632,7 +724,7 @@ mod tests {
+             _rights: Rights,
+         ) -> Result<(), u32> {
+             self.log.push("map_into_child");
+-            let _ = va;
++            self.child_vas.push(va);
+             Ok(())
+         }
+         fn map_window(&mut self, _frame: CapHandle, _va: u64) -> Result<(), u32> {
+@@ -649,7 +741,9 @@ mod tests {
+             // zeroed first (the loader expects the window's bytes).
+             let mut v = Vec::new();
+             v.resize(len as usize, 0);
+-            Box::leak(v.into_boxed_slice())
++            let s: &'static mut [u8] = Box::leak(v.into_boxed_slice());
++            self.windows.push((_va, s.as_ptr(), s.len()));
++            s
+         }
+         fn mint_into(
+             &mut self,
+@@ -670,6 +764,11 @@ mod tests {
+             self.log.push("task_ctx_create");
+             Ok(CapHandle(0x51))
+         }
++        fn task_tls(&mut self, _ctx: CapHandle, tp: u64) -> Result<(), u32> {
++            self.log.push("task_tls");
++            self.tp = Some(tp);
++            Ok(())
++        }
+         fn task_ctx_regs(
+             &mut self,
+             _ctx: CapHandle,
+@@ -711,6 +810,7 @@ mod tests {
+                 aux: 0,
+             }],
+             prio: 100,
++            tls: None,
+         }
+     }
+ 
+@@ -741,13 +841,72 @@ mod tests {
+             "mem_alloc", "map_into_child", "map_window", "window_slice", "unmap_window",
+             // stack
+             "mem_alloc", "map_into_child",
++            // the main thread's TLS region (the TCB page alone here)
++            "mem_alloc", "map_into_child", "map_window", "window_slice", "unmap_window",
+             // grants then self-AS
+             "mint_into", "mint_into",
+             // tranche
+             "mem_alloc", "map_into_child", "map_window", "window_slice", "unmap_window",
+-            "task_create", "task_ctx_create", "task_ctx_regs", "task_start",
++            "task_create", "task_ctx_create", "task_tls", "task_ctx_regs", "task_start",
+         ];
+         assert_eq!(sys.log, expected);
++        // No PT_TLS: the TCB page at the region's base, fs:[0] = itself.
++        assert_eq!(sys.tp, Some(stls::MAIN_REGION_VA));
++        assert!(sys.child_vas.contains(&stls::MAIN_REGION_VA));
++    }
++
++    /// Reads a window the fake handed out (the leaked buffer).
++    fn window(sys: &FakeSys, i: usize) -> &'static [u8] {
++        let (_, p, n) = sys.windows[i];
++        // SAFETY: the fake leaked the buffer; nothing writes it after
++        // the spawn returned.
++        unsafe { core::slice::from_raw_parts(p, n) }
++    }
++
++    #[test]
++    fn a_pt_tls_image_gets_its_template_below_the_thread_pointer() {
++        let mut sys = FakeSys::new();
++        let mut loader = Loader::new(&mut sys, CapHandle(1), CapHandle(2), CapHandle(3), 0x5000_0000, 0x6000_0000);
++        // The template: 8 bytes of .tdata at image offset 0x2000 (the
++        // writable segment), 0x20 bytes in all, 16-aligned.
++        let mut image = [0u8; 0x3000];
++        image[0x2000..0x2008].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
++        let t = Template { vaddr: 0x2000, filesz: 8, memsz: 0x20, align: 16 };
++        let segs = [
++            Segment { vaddr: 0x1000, filesz: 0x800, memsz: 0x800, executable: true },
++            Segment { vaddr: 0x2000, filesz: 0x1000, memsz: 0x1000, executable: false },
++        ];
++        let p = SpawnPlan { segments: &segs, tls: Some(TlsImage { template: t, init_off: 0x2000 }), ..plan() };
++        loader.spawn(&p, &image, 0).unwrap();
++        let tp = sys.tp.expect("TASK_TLS ran");
++        assert_eq!(tp, stls::main_tp(&t));
++        assert_eq!(tp, stls::MAIN_REGION_VA + 0x1000);
++        // The TLS window is the third one (two segments first).
++        let region = window(&sys, 2);
++        let tdata = (tp - stls::MAIN_REGION_VA - t.static_size()) as usize;
++        assert_eq!(region[tdata..tdata + 8], 0x1122_3344_5566_7788u64.to_le_bytes());
++        assert!(region[tdata + 8..0x1000].iter().all(|&b| b == 0), ".tbss zero");
++        assert_eq!(region[0x1000..0x1008], tp.to_le_bytes(), "fs:[0] = tp");
++        // The tranche carries the template's word right after self-AS.
++        let tranche_page = window(&sys, 3);
++        let parsed = tranche::Tranche::parse(tranche_page).expect("tranche parses");
++        assert_eq!(parsed.entries()[1].kind, tranche::ROLE_TLS);
++        let word = parsed.first(tranche::ROLE_TLS).and_then(|e| stls::from_entry(&e));
++        assert_eq!(word.map(|x| (x.vaddr, x.filesz, x.memsz, x.alignment())), Some((0x2000, 8, 0x20, 16)));
++    }
++
++    #[test]
++    fn a_bad_template_refuses_before_any_effect() {
++        let mut sys = FakeSys::new();
++        let mut loader = Loader::new(&mut sys, CapHandle(1), CapHandle(2), CapHandle(3), 0x5000_0000, 0x6000_0000);
++        let image = [0u8; 0x2000];
++        let bad_align = Template { vaddr: 0x2000, filesz: 0, memsz: 8, align: 3 };
++        let p = SpawnPlan { tls: Some(TlsImage { template: bad_align, init_off: 0 }), ..plan() };
++        assert_eq!(loader.spawn(&p, &image, 0).err(), Some(SpawnError::BadPlan));
++        let past_end = Template { vaddr: 0x2000, filesz: 0x10, memsz: 0x10, align: 8 };
++        let p = SpawnPlan { tls: Some(TlsImage { template: past_end, init_off: 0x1FF8 }), ..plan() };
++        assert_eq!(loader.spawn(&p, &image, 0).err(), Some(SpawnError::BadPlan));
++        assert!(sys.log.is_empty());
+     }
+ 
+     #[test]
+@@ -769,6 +928,7 @@ mod tests {
+             segments: &[],
+             grants: &[],
+             prio: 1,
++            tls: None,
+         };
+         assert_eq!(loader.spawn(&empty, &image, 0).err(), Some(SpawnError::BadPlan));
+         // Entry outside any executable segment.
+diff --git a/user-servers/libnomad/src/reloc.rs b/user-servers/libnomad/src/reloc.rs
+new file mode 100644
+index 0000000..2a7327e
+--- /dev/null
++++ b/user-servers/libnomad/src/reloc.rs
+@@ -0,0 +1,187 @@
++//! Load-time relocations of a raw ELF image (the file the FS serves,
++//! not a flat memory image): the spawners' shared pass.
++//!
++//! Moved here from `srv-dev` (`spawn::apply_relative_relocs`, which
++//! now delegates) so that every spawner relocates the same way —
++//! `srv-exec` did not relocate at all before (2026-12-07).
++//!
++//! Applied per copy window: `dst` is the window's bytes, its first byte
++//! the link-time VA `link_vaddr`; records whose target falls inside it
++//! are written, everything else is skipped:
++//!
++//! * `R_X86_64_RELATIVE` → `base + addend`;
++//! * `R_X86_64_TPOFF64` against a local symbol (symbol index 0) →
++//!   the thread-pointer offset of `addend` in the static TLS block
++//!   ([`crate::tls::tpoff`]); needs the image's template.
++//!
++//! Other kinds do not occur in freestanding static-PIE images (the
++//! linker relaxes TLS accesses to local-exec in an executable) and are
++//! skipped. A malformed table applies nothing.
++
++use crate::tls::{self, Template};
++
++const PT_LOAD: u32 = 1;
++const PT_DYNAMIC: u32 = 2;
++const DT_NULL: u64 = 0;
++const DT_RELA: u64 = 7;
++const DT_RELASZ: u64 = 8;
++const DT_RELAENT: u64 = 9;
++const R_X86_64_RELATIVE: u64 = 8;
++const R_X86_64_TPOFF64: u64 = 18;
++const RELA_BYTES: usize = 24;
++
++/// Applies the image's relocations landing in one copy window (see the
++/// module docs). `tls` is the image's template, when it has one.
++pub fn apply_raw(image: &[u8], link_vaddr: u64, dst: &mut [u8], base: u64, tls: Option<&Template>) {
++    let rd16 = |off: usize| -> Option<u64> {
++        image.get(off..off + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u64)
++    };
++    let rd32 = |off: usize| -> Option<u32> {
++        image.get(off..off + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++    };
++    let rd64 = |off: usize| -> Option<u64> {
++        let b = image.get(off..off + 8)?;
++        let mut w = [0u8; 8];
++        w.copy_from_slice(b);
++        Some(u64::from_le_bytes(w))
++    };
++    let (Some(phoff), Some(phentsize), Some(phnum)) = (rd64(32), rd16(54), rd16(56)) else {
++        return;
++    };
++    if phentsize != 56 || phnum == 0 || phnum > 64 {
++        return;
++    }
++    let phdr = |i: u64| -> Option<(u32, u64, u64, u64)> {
++        let p = phoff.checked_add(i * 56)? as usize;
++        // (type, offset, vaddr, filesz)
++        Some((rd32(p)?, rd64(p + 8)?, rd64(p + 16)?, rd64(p + 32)?))
++    };
++    // A link-time VA → its file offset (inside some PT_LOAD's file bytes).
++    let file_of = |va: u64| -> Option<u64> {
++        (0..phnum).filter_map(phdr).find_map(|(kind, off, vaddr, filesz)| {
++            (kind == PT_LOAD && va >= vaddr && va - vaddr < filesz).then(|| off + (va - vaddr))
++        })
++    };
++    let Some((_, dyn_off, _, dyn_sz)) =
++        (0..phnum).filter_map(phdr).find(|(kind, ..)| *kind == PT_DYNAMIC)
++    else {
++        return;
++    };
++    let (mut rela_va, mut rela_sz) = (0u64, 0u64);
++    let mut pos = 0u64;
++    while pos + 16 <= dyn_sz {
++        let (Some(tag), Some(val)) = (rd64((dyn_off + pos) as usize), rd64((dyn_off + pos + 8) as usize))
++        else {
++            return;
++        };
++        match tag {
++            DT_RELA => rela_va = val,
++            DT_RELASZ => rela_sz = val,
++            DT_RELAENT if val != RELA_BYTES as u64 => return,
++            DT_NULL => break,
++            _ => {}
++        }
++        pos += 16;
++    }
++    if rela_va == 0 || rela_sz == 0 || rela_sz % RELA_BYTES as u64 != 0 {
++        return;
++    }
++    let Some(rela_off) = file_of(rela_va) else { return };
++    let Some(relas) = rela_off
++        .checked_add(rela_sz)
++        .and_then(|end| image.get(rela_off as usize..end as usize))
++    else {
++        return;
++    };
++    let win_end = link_vaddr.saturating_add(dst.len() as u64);
++    for rela in relas.chunks_exact(RELA_BYTES) {
++        let word = |i: usize| {
++            let mut w = [0u8; 8];
++            w.copy_from_slice(&rela[i * 8..i * 8 + 8]);
++            u64::from_le_bytes(w)
++        };
++        let (r_offset, r_info, addend) = (word(0), word(1), word(2));
++        let value = match (r_info & 0xffff_ffff, r_info >> 32, tls) {
++            (R_X86_64_RELATIVE, _, _) => base.wrapping_add(addend),
++            (R_X86_64_TPOFF64, 0, Some(t)) => tls::tpoff(t, addend),
++            _ => continue,
++        };
++        if r_offset < link_vaddr || r_offset.saturating_add(8) > win_end {
++            continue;
++        }
++        let at = (r_offset - link_vaddr) as usize;
++        dst[at..at + 8].copy_from_slice(&value.to_le_bytes());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A minimal raw ELF: one PT_LOAD (file 0, vaddr 0, 0x2000 bytes)
++    /// and a PT_DYNAMIC at 0x1000 naming a RELA table at 0x1100.
++    fn image(relas: &[(u64, u64, u64)]) -> Vec<u8> {
++        let mut img = vec![0u8; 0x2000];
++        img[32..40].copy_from_slice(&64u64.to_le_bytes()); // phoff
++        img[54..56].copy_from_slice(&56u16.to_le_bytes()); // phentsize
++        img[56..58].copy_from_slice(&2u16.to_le_bytes()); // phnum
++        let ph = |img: &mut Vec<u8>, i: usize, kind: u32, off: u64, va: u64, sz: u64| {
++            let p = 64 + i * 56;
++            img[p..p + 4].copy_from_slice(&kind.to_le_bytes());
++            img[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
++            img[p + 16..p + 24].copy_from_slice(&va.to_le_bytes());
++            img[p + 32..p + 40].copy_from_slice(&sz.to_le_bytes());
++        };
++        ph(&mut img, 0, PT_LOAD, 0, 0, 0x2000);
++        ph(&mut img, 1, PT_DYNAMIC, 0x1000, 0x1000, 0x40);
++        let dynamic = [(DT_RELA, 0x1100u64), (DT_RELASZ, (relas.len() * 24) as u64), (DT_RELAENT, 24), (DT_NULL, 0)];
++        for (i, (tag, val)) in dynamic.iter().enumerate() {
++            let p = 0x1000 + i * 16;
++            img[p..p + 8].copy_from_slice(&tag.to_le_bytes());
++            img[p + 8..p + 16].copy_from_slice(&val.to_le_bytes());
++        }
++        for (i, (off, info, add)) in relas.iter().enumerate() {
++            let p = 0x1100 + i * 24;
++            img[p..p + 8].copy_from_slice(&off.to_le_bytes());
++            img[p + 8..p + 16].copy_from_slice(&info.to_le_bytes());
++            img[p + 16..p + 24].copy_from_slice(&add.to_le_bytes());
++        }
++        img
++    }
++
++    fn rd(b: &[u8], at: usize) -> u64 {
++        u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
++    }
++
++    #[test]
++    fn relative_and_local_tpoff_land_in_their_window() {
++        let img = image(&[
++            (0x1808, R_X86_64_RELATIVE, 0x40),
++            (0x1810, R_X86_64_TPOFF64, 8),
++            (0x1818, R_X86_64_TPOFF64 | 5 << 32, 8), // a named symbol: skipped
++            (0x0008, R_X86_64_RELATIVE, 0x10),       // another window
++        ]);
++        let tm = Template { vaddr: 0, filesz: 0x10, memsz: 0x40, align: 16 };
++        let mut win = vec![0u8; 0x1000];
++        apply_raw(&img, 0x1000, &mut win, 0x1_0000_0000, Some(&tm));
++        assert_eq!(rd(&win, 0x808), 0x1_0000_0040);
++        assert_eq!(rd(&win, 0x810) as i64, -0x38);
++        assert_eq!(rd(&win, 0x818), 0, "named TPOFF needs a symbol table");
++        assert!(win[..0x800].iter().all(|&b| b == 0), "the other window's record stays out");
++    }
++
++    #[test]
++    fn tpoff_without_a_template_is_skipped() {
++        let img = image(&[(0x1810, R_X86_64_TPOFF64, 8)]);
++        let mut win = vec![0u8; 0x1000];
++        apply_raw(&img, 0x1000, &mut win, 0x1_0000_0000, None);
++        assert!(win.iter().all(|&b| b == 0));
++    }
++
++    #[test]
++    fn a_malformed_image_applies_nothing() {
++        let mut win = vec![0u8; 0x100];
++        apply_raw(&[0u8; 16], 0, &mut win, 0x1000, None);
++        assert!(win.iter().all(|&b| b == 0));
++    }
++}
+diff --git a/user-servers/libnomad/src/tls.rs b/user-servers/libnomad/src/tls.rs
+new file mode 100644
+index 0000000..7766578
+--- /dev/null
++++ b/user-servers/libnomad/src/tls.rs
+@@ -0,0 +1,353 @@
++//! Static TLS (`PT_TLS`): the block layout, the main thread's block and
++//! the tranche word that tells a runtime how to build blocks for its
++//! own threads.
++//!
++//! # Layout (x86-64, TLS variant II)
++//!
++//! The thread pointer (the FS base, `TASK_TLS`) points at the **TCB**;
++//! the executable's static TLS lies **below** it:
++//!
++//! ```text
++//! region_va                                  tp = region_va + tp_offset
++//! │ pad │ .tdata (filesz) │ .tbss (zero) │ TCB page: [+0 self = tp] ... │
++//!       └───── static_size = round_up(memsz, align) ─────┘
++//! ```
++//!
++//! * `tp` is page-aligned, so any template alignment up to a page holds
++//!   for the block's start (`tp - static_size`, a multiple of `align`).
++//! * `fs:[0]` is the TCB's own address — the word compilers and
++//!   runtimes read to learn the thread pointer without `rdfsbase`, and
++//!   the word `libposix`'s thread blocks already keep (`tls::SELF`).
++//! * A variable at template offset `o` lives at `tp - static_size + o`:
++//!   the local-exec offset the linker bakes is `o - static_size`, and
++//!   an `R_X86_64_TPOFF64` against a local symbol resolves to the same
++//!   word ([`tpoff`]).
++//!
++//! Every process gets a TCB page, `PT_TLS` or not: `fs:[0]` is valid in
++//! every thread the loaders start, and a runtime tells the main thread
++//! from the others by comparing addresses, never by a zero base.
++//!
++//! # The tranche word ([`crate::tranche::ROLE_TLS`])
++//!
++//! No cap (`handle = 0`, like `ROLE_ARGV`): `badge` = the template's VA
++//! in the child (0 without `PT_TLS`), `aux` = `memsz | filesz << 24 |
++//! log2(align) << 48`. The template is the image's own `.tdata`, inside
++//! a loaded (and relocated) writable segment, so a runtime builds a new
++//! thread's block by copying from there ([`fill_region`]).
++
++use crate::tranche::{self, Entry};
++
++/// Where the loaders place the main thread's region (between the
++/// tranche/argv pages and the servers' fixed windows at
++/// `0x2_1000_0000`).
++pub const MAIN_REGION_VA: u64 = 0x0000_0002_0001_0000;
++/// The largest static TLS a template may ask (`.tdata` + `.tbss`).
++pub const MAX_STATIC: u64 = 0x10_0000;
++/// The TCB the loaders reserve at the thread pointer: one page.
++pub const TCB_BYTES: u64 = 0x1000;
++/// The largest template alignment (the thread pointer's own).
++pub const MAX_ALIGN: u64 = 0x1000;
++/// The main region's reserved span: the largest static area plus the
++/// TCB page (nothing else is placed in it).
++pub const MAIN_REGION_SPAN: u64 = MAX_STATIC + TCB_BYTES;
++
++const PAGE: u64 = 0x1000;
++
++/// Why a template is refused.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum TlsError {
++    /// `filesz > memsz`, or `memsz` above [`MAX_STATIC`].
++    BadSize,
++    /// The alignment is not a power of two or exceeds [`MAX_ALIGN`].
++    BadAlign,
++    /// The region (or the template's source bytes) is too short.
++    Short,
++}
++
++/// A `PT_TLS` template as the loaders and runtimes see it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Template {
++    /// The template's VA in the child (placement included); 0 = none.
++    pub vaddr: u64,
++    /// `.tdata` bytes.
++    pub filesz: u64,
++    /// `.tdata` + `.tbss` bytes.
++    pub memsz: u64,
++    /// The block's alignment (0 and 1 mean none).
++    pub align: u64,
++}
++
++impl Template {
++    /// No `PT_TLS`: the region is the TCB page alone.
++    pub const NONE: Template = Template { vaddr: 0, filesz: 0, memsz: 0, align: 1 };
++
++    /// The effective alignment (0 and 1 are both "none").
++    pub const fn alignment(&self) -> u64 {
++        if self.align == 0 { 1 } else { self.align }
++    }
++
++    /// Checks the sizes and the alignment.
++    pub fn validate(&self) -> Result<(), TlsError> {
++        if self.filesz > self.memsz || self.memsz > MAX_STATIC {
++            return Err(TlsError::BadSize);
++        }
++        let a = self.alignment();
++        if !a.is_power_of_two() || a > MAX_ALIGN {
++            return Err(TlsError::BadAlign);
++        }
++        Ok(())
++    }
++
++    /// The static area below the thread pointer: `memsz` rounded up to
++    /// the alignment (variant II's `tlsoffset`).
++    pub const fn static_size(&self) -> u64 {
++        let a = self.alignment();
++        (self.memsz + a - 1) & !(a - 1)
++    }
++
++    /// Where the thread pointer sits from the region's start (the
++    /// static area rounded up to whole pages).
++    pub const fn tp_offset(&self) -> u64 {
++        (self.static_size() + PAGE - 1) & !(PAGE - 1)
++    }
++
++    /// The region's length: the static pages plus the TCB page.
++    pub const fn region_len(&self) -> u64 {
++        self.tp_offset() + TCB_BYTES
++    }
++}
++
++/// Builds one thread's region in `region` (its first byte is
++/// `region_va`): zeroes the region, copies the template's `filesz`
++/// bytes from `init`, writes the TCB's self word, and returns the
++/// thread pointer (the `TASK_TLS` word).
++pub fn fill_region(region: &mut [u8], region_va: u64, t: &Template, init: &[u8]) -> Result<u64, TlsError> {
++    t.validate()?;
++    let len = t.region_len() as usize;
++    if region.len() < len || (init.len() as u64) < t.filesz {
++        return Err(TlsError::Short);
++    }
++    region[..len].fill(0);
++    let tp_off = t.tp_offset() as usize;
++    let start = tp_off - t.static_size() as usize;
++    let filesz = t.filesz as usize;
++    region[start..start + filesz].copy_from_slice(&init[..filesz]);
++    let tp = region_va + tp_off as u64;
++    region[tp_off..tp_off + 8].copy_from_slice(&tp.to_le_bytes());
++    Ok(tp)
++}
++
++/// The byte offset of the template's first byte inside the region
++/// (where `.tdata` lands — the window a loader relocates).
++pub const fn template_offset(t: &Template) -> u64 {
++    t.tp_offset() - t.static_size()
++}
++
++/// The main thread's thread pointer for a template (the loaders place
++/// the region at [`MAIN_REGION_VA`], so the word is a function of the
++/// template alone).
++pub const fn main_tp(t: &Template) -> u64 {
++    MAIN_REGION_VA + t.tp_offset()
++}
++
++/// `R_X86_64_TPOFF64` against a local symbol: the thread-pointer
++/// offset of template offset `value` (symbol value plus addend).
++pub const fn tpoff(t: &Template, value: u64) -> u64 {
++    value.wrapping_sub(t.static_size())
++}
++
++/// The tranche entry describing the template.
++pub fn tranche_entry(t: &Template) -> Entry {
++    let log2 = t.alignment().trailing_zeros() as u64;
++    Entry {
++        kind: tranche::ROLE_TLS,
++        handle: 0,
++        badge: t.vaddr,
++        aux: (t.memsz & 0xFF_FFFF) | (t.filesz & 0xFF_FFFF) << 24 | log2 << 48,
++    }
++}
++
++/// The template a `ROLE_TLS` entry describes (`None` for another role).
++pub fn from_entry(e: &Entry) -> Option<Template> {
++    if e.kind != tranche::ROLE_TLS {
++        return None;
++    }
++    let log2 = (e.aux >> 48) & 0x3F;
++    Some(Template {
++        vaddr: e.badge,
++        filesz: (e.aux >> 24) & 0xFF_FFFF,
++        memsz: e.aux & 0xFF_FFFF,
++        align: 1u64 << log2,
++    })
++}
++
++/// The template's `.tdata` bytes in a raw ELF file: `loads` are the
++/// image's `PT_LOAD`s as `(file_off, link vaddr, filesz)`, `vaddr` the
++/// template's link VA. `None` when no load's file bytes hold all of
++/// `.tdata` (a lying image).
++pub fn init_bytes<'a>(
++    image: &'a [u8],
++    loads: impl IntoIterator<Item = (u64, u64, u64)>,
++    vaddr: u64,
++    filesz: u64,
++) -> Option<&'a [u8]> {
++    if filesz == 0 {
++        return Some(&[]);
++    }
++    for (off, va, fsz) in loads {
++        if vaddr >= va && (vaddr - va).checked_add(filesz)? <= fsz {
++            let start = off.checked_add(vaddr - va)? as usize;
++            return image.get(start..start.checked_add(filesz as usize)?);
++        }
++    }
++    None
++}
++
++/// Why [`install_main_region`] refused.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum InstallError {
++    /// A kernel effect refused (the code rides along).
++    Kernel(u32),
++    /// The template or its bytes do not fit ([`fill_region`]).
++    Template(TlsError),
++}
++
++/// The main thread's region for the raw-ELF spawners (`srv-exec`,
++/// `srv-dev`; `nomad::loader` has its own over the `LoaderSys` seam):
++/// one frame range from `purse`, mapped RW into `child` at
++/// [`MAIN_REGION_VA`], built through the copy window `window_va` in
++/// `own_as`, then `relocate` runs over the template copy (the image's
++/// RELATIVE/TPOFF records at the template's VA). Returns the thread
++/// pointer for `TASK_TLS`. **Runs only on the nomad target.**
++#[allow(clippy::too_many_arguments)]
++pub fn install_main_region(
++    child: crate::CapHandle,
++    purse: (crate::CapHandle, crate::CapKind),
++    own_as: (crate::CapHandle, crate::CapKind),
++    window_va: usize,
++    t: &Template,
++    init: &[u8],
++    relocate: &dyn Fn(&mut [u8]),
++) -> Result<u64, InstallError> {
++    use crate::{mem, CapHandle, CapKind, Rights, SysResult};
++    t.validate().map_err(InstallError::Template)?;
++    let pages = t.region_len() / PAGE;
++    let order = crate::loader::order_for(pages);
++    let frame = match mem::mem_alloc_kind(purse.0, purse.1, order) {
++        SysResult::Ok(h) => CapHandle(h),
++        SysResult::Err(c) => return Err(InstallError::Kernel(c)),
++    };
++    let rw = Rights::READ.union(Rights::WRITE);
++    if let SysResult::Err(c) = mem::mem_map(frame, CapKind::Owned, child, CapKind::Owned, MAIN_REGION_VA as usize, rw) {
++        return Err(InstallError::Kernel(c));
++    }
++    let len = ((1u64 << order) * PAGE) as usize;
++    if let SysResult::Err(c) = mem::mem_map(frame, CapKind::Owned, own_as.0, own_as.1, window_va, rw) {
++        return Err(InstallError::Kernel(c));
++    }
++    // SAFETY: the window covers exactly the frames just mapped; the
++    // spawner is single-threaded and the window is its own.
++    let region = unsafe { core::slice::from_raw_parts_mut(window_va as *mut u8, len) };
++    let built = fill_region(region, MAIN_REGION_VA, t, init);
++    if let Ok(_) = built
++        && t.filesz != 0
++    {
++        let at = template_offset(t) as usize;
++        relocate(&mut region[at..at + t.filesz as usize]);
++    }
++    if let SysResult::Err(c) = mem::mem_unmap_kind(own_as.0, own_as.1, window_va, len) {
++        return Err(InstallError::Kernel(c));
++    }
++    built.map_err(InstallError::Template)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_template_bytes_come_from_the_load_holding_them() {
++        let mut image = vec![0u8; 0x3000];
++        image[0x2010..0x2018].copy_from_slice(b"TDATA!!!");
++        // Load 0: file 0, VA 0, 0x1000; load 1: file 0x2000, VA 0x5000.
++        let loads = [(0u64, 0u64, 0x1000u64), (0x2000, 0x5000, 0x800)];
++        assert_eq!(init_bytes(&image, loads, 0x5010, 8), Some(&b"TDATA!!!"[..]));
++        assert_eq!(init_bytes(&image, loads, 0x5000, 0), Some(&[][..]));
++        assert_eq!(init_bytes(&image, loads, 0x57FC, 8), None, "crosses the load's file end");
++        assert_eq!(init_bytes(&image, loads, 0x9000, 8), None, "in no load");
++    }
++
++    fn t(filesz: u64, memsz: u64, align: u64) -> Template {
++        Template { vaddr: 0x1_0000_3000, filesz, memsz, align }
++    }
++
++    #[test]
++    fn no_template_is_a_tcb_page() {
++        let n = Template::NONE;
++        assert_eq!(n.validate(), Ok(()));
++        assert_eq!((n.static_size(), n.tp_offset(), n.region_len()), (0, 0, TCB_BYTES));
++        assert_eq!(main_tp(&n), MAIN_REGION_VA);
++        let mut region = [0xFFu8; 0x1000];
++        let tp = fill_region(&mut region, MAIN_REGION_VA, &n, &[]).unwrap();
++        assert_eq!(tp, MAIN_REGION_VA);
++        assert_eq!(region[..8], MAIN_REGION_VA.to_le_bytes(), "fs:[0] is the TCB's own address");
++        assert!(region[8..].iter().all(|&b| b == 0));
++    }
++
++    #[test]
++    fn the_static_area_ends_at_the_thread_pointer() {
++        // 0x10 bytes of .tdata, 0x30 of .tbss, 16-aligned.
++        let tm = t(0x10, 0x40, 16);
++        assert_eq!(tm.static_size(), 0x40);
++        assert_eq!(tm.tp_offset(), 0x1000);
++        assert_eq!(tm.region_len(), 0x2000);
++        let init: Vec<u8> = (1..=0x10).collect();
++        let mut region = vec![0xEEu8; 0x2000];
++        let base = MAIN_REGION_VA;
++        let tp = fill_region(&mut region, base, &tm, &init).unwrap();
++        assert_eq!(tp, base + 0x1000);
++        assert_eq!(tp, main_tp(&tm));
++        let start = (tp - base - tm.static_size()) as usize;
++        assert_eq!(start as u64, template_offset(&tm));
++        assert_eq!(&region[start..start + 0x10], &init[..], ".tdata copied");
++        assert!(region[start + 0x10..0x1000].iter().all(|&b| b == 0), ".tbss zero");
++        assert!(region[..start].iter().all(|&b| b == 0), "padding zero");
++        assert_eq!(region[0x1000..0x1008], tp.to_le_bytes());
++        // A variable at template offset 8 is at tp - 0x40 + 8.
++        assert_eq!(tpoff(&tm, 8) as i64, -0x38);
++    }
++
++    #[test]
++    fn alignment_rounds_the_static_size() {
++        let tm = t(0, 0x41, 64);
++        assert_eq!(tm.static_size(), 0x80);
++        let big = t(0, 0x1001, 8);
++        assert_eq!(big.tp_offset(), 0x2000);
++        assert_eq!(Template { align: 0, ..t(0, 3, 0) }.static_size(), 3, "align 0 = none");
++    }
++
++    #[test]
++    fn bad_templates_refuse() {
++        assert_eq!(t(0x20, 0x10, 8).validate(), Err(TlsError::BadSize));
++        assert_eq!(t(0, MAX_STATIC + 1, 8).validate(), Err(TlsError::BadSize));
++        assert_eq!(t(0, 8, 3).validate(), Err(TlsError::BadAlign));
++        assert_eq!(t(0, 8, 0x2000).validate(), Err(TlsError::BadAlign));
++        let mut short = [0u8; 0x1000];
++        assert_eq!(fill_region(&mut short, 0, &t(8, 8, 8), &[0; 8]), Err(TlsError::Short));
++        let mut ok = [0u8; 0x2000];
++        assert_eq!(fill_region(&mut ok, 0, &t(8, 8, 8), &[0; 4]), Err(TlsError::Short));
++    }
++
++    #[test]
++    fn the_tranche_word_round_trips() {
++        for tm in [Template::NONE, t(0x10, 0x40, 16), t(0, MAX_STATIC, MAX_ALIGN), t(0xF_FFFF, MAX_STATIC, 1)] {
++            let e = tranche_entry(&tm);
++            assert_eq!(e.kind, tranche::ROLE_TLS);
++            assert_eq!(e.handle, 0, "no cap");
++            let back = from_entry(&e).unwrap();
++            assert_eq!((back.vaddr, back.filesz, back.memsz, back.alignment()), (tm.vaddr, tm.filesz, tm.memsz, tm.alignment()));
++        }
++        let other = Entry { kind: tranche::ROLE_ARGV, handle: 0, badge: 0, aux: 0 };
++        assert_eq!(from_entry(&other), None);
++    }
++}
+diff --git a/user-servers/libnomad/src/tranche.rs b/user-servers/libnomad/src/tranche.rs
+index 38aa609..05b3cd1 100755
+--- a/user-servers/libnomad/src/tranche.rs
++++ b/user-servers/libnomad/src/tranche.rs
+@@ -85,6 +85,12 @@ pub const ROLE_DEVICE: u64 = 12;
+ /// argv\0\0envp\0\0fd-map rows, the `LIBPOSIX_FORK_PID` marker row
+ /// inside envp stripped at the parse).
+ pub const ROLE_ARGV: u64 = 13;
++/// The **static TLS** word (`PT_TLS`, 2026-12-07): no cap (`handle =
++/// 0`), `badge` = the template's VA in the child (0 without `PT_TLS`),
++/// `aux` = `memsz | filesz << 24 | log2(align) << 48` — the encoding and
++/// the block layout live in [`crate::tls`]. The loaders bake it for
++/// every child; a runtime builds its other threads' blocks from it.
++pub const ROLE_TLS: u64 = 14;
+ 
+ /// How many entries a tranche page holds (a 4 KiB page: 16-byte
+ /// header + 32-byte entries).
+diff --git a/user-servers/libposix/src/api.rs b/user-servers/libposix/src/api.rs
+index 2b78bb7..15aa7c1 100755
+--- a/user-servers/libposix/src/api.rs
++++ b/user-servers/libposix/src/api.rs
+@@ -3522,6 +3522,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
+     /// process's own TCB, the FS base bound, the trampoline's entry),
+     /// the book's row. The answer rides `out` (the `pthread_t` — the
+     /// TLS block's own address, musl's discipline).
++    /// The process's static TLS template (`nomad::tls`), or the empty
++    /// one: a thread's region is then the TCB page alone.
++    fn tls_template(&mut self) -> nomad::tls::Template {
++        self.planes.thread().tls_template().unwrap_or(nomad::tls::Template::NONE)
++    }
++
+     pub fn pthread_create(
+         &mut self,
+         out: &mut u64,
+@@ -3531,7 +3537,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
+     ) -> Result<(), Errno> {
+         let stack_size = attr.stack_size();
+         // The two blocks: the stack (RW, the size word) and the TLS
+-        // page (RW, one page).
++        // region (RW): the static TLS below the TCB page (2026-12-07,
++        // `nomad::tls`); one page without PT_TLS, as before.
++        let tmpl = self.tls_template();
++        let region_len = tmpl.region_len() as usize;
+         let stack = self.mmap(
+             0,
+             stack_size,
+@@ -3540,20 +3549,44 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
+             -1,
+             0,
+         )?;
+-        let tls = match self.mmap(
++        let region = match self.mmap(
+             0,
+-            crate::mem::PAGE,
++            region_len,
+             crate::mem::PROT_READ | crate::mem::PROT_WRITE,
+             crate::mem::MAP_ANONYMOUS | crate::mem::MAP_PRIVATE,
+             -1,
+             0,
+         ) {
+-            Ok(tls) => tls,
++            Ok(region) => region,
+             Err(err) => {
+                 let _ = self.munmap(stack, stack_size);
+                 return Err(err);
+             }
+         };
++        // The region's bytes: the template copied from the image's own
++        // `.tdata` (loaded and relocated — the pristine initializer),
++        // the rest zero, the TCB's self word. `tls` is the TCB.
++        // SAFETY: the region is THIS process's own fresh mapping; the
++        // template lies inside the image's loaded writable segment.
++        let built = unsafe {
++            let dst = core::slice::from_raw_parts_mut(region as *mut u8, region_len);
++            // No `.tdata` (no PT_TLS: the template's VA is 0) — an
++            // empty slice, never a null-based one.
++            let init: &[u8] = if tmpl.filesz == 0 {
++                &[]
++            } else {
++                core::slice::from_raw_parts(tmpl.vaddr as usize as *const u8, tmpl.filesz as usize)
++            };
++            nomad::tls::fill_region(dst, region as u64, &tmpl, init)
++        };
++        let tls = match built {
++            Ok(tp) => tp as usize,
++            Err(_) => {
++                let _ = self.munmap(region, region_len);
++                let _ = self.munmap(stack, stack_size);
++                return Err(Errno::InVal);
++            }
++        };
+         // The TLS block's words (the thread module's layout).
+         let id = self.threads.fresh_id();
+         // SAFETY: the two pages are THIS process's own fresh mappings,
+@@ -3585,7 +3618,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
+         };
+         if let Err(e) = self.planes.thread().thread_spawn(&spec) {
+             // The spawn refused: the two blocks go home whole.
+-            let _ = self.munmap(tls, crate::mem::PAGE);
++            let _ = self.munmap(region, region_len);
+             let _ = self.munmap(stack, stack_size);
+             return Err(e);
+         }
+@@ -3602,7 +3635,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
+         // now (their threads are gone — nobody runs on them).
+         for row in self.threads.take_sweepable() {
+             let _ = self.munmap(row.stack_base as usize, row.stack_size);
+-            let _ = self.munmap((row.tls & !(crate::mem::PAGE as u64 - 1)) as usize, crate::mem::PAGE);
++            let _ = self.munmap(row.tls as usize - tmpl.tp_offset() as usize, region_len);
+         }
+         Ok(())
+     }
+@@ -3649,7 +3682,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
+         };
+         self.threads.remove(t);
+         let _ = self.munmap(row.stack_base as usize, row.stack_size);
+-        let _ = self.munmap((t & !(crate::mem::PAGE as u64 - 1)) as usize, crate::mem::PAGE);
++        let tmpl = self.tls_template();
++        let _ = self.munmap(t as usize - tmpl.tp_offset() as usize, tmpl.region_len() as usize);
+         Ok(retval)
+     }
+ 
+diff --git a/user-servers/libposix/src/real.rs b/user-servers/libposix/src/real.rs
+index b15ae84..091c336 100755
+--- a/user-servers/libposix/src/real.rs
++++ b/user-servers/libposix/src/real.rs
+@@ -1922,6 +1922,15 @@ impl crate::thread::ThreadPlane for RealThread {
+         if !self.armed {
+             return 0; // the single-threaded word: the caller IS main
+         }
++        // The loader's main-thread TCB (2026-12-07) is the main
++        // thread's word: 0, as before the loaders bound one.
++        let main = |base: u64| {
++            if (nomad::tls::MAIN_REGION_VA..nomad::tls::MAIN_REGION_VA + nomad::tls::MAIN_REGION_SPAN).contains(&base) {
++                0
++            } else {
++                base
++            }
++        };
+         // The FS-relative self word: every spawned thread's base
+         // points at its own TLS block (the +0 word IS the address).
+         // The main thread after a creation needs FSGSBASE (`rdfsbase`
+@@ -1933,14 +1942,14 @@ impl crate::thread::ThreadPlane for RealThread {
+         {
+             if fsgsbase_available() {
+                 let base = unsafe { rdfsbase() };
+-                return base;
++                return main(base);
+             }
+             // The fs-relative word (a spawned thread's own).
+             let p: u64;
+             // SAFETY: the segment read is the architecture's own
+             // instruction — the spawned thread's mapped block.
+             unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) p, options(nostack, readonly)) };
+-            return p;
++            return main(p);
+         }
+         #[cfg(not(target_arch = "x86_64"))]
+         {
+@@ -1951,6 +1960,18 @@ impl crate::thread::ThreadPlane for RealThread {
+     fn futex_bucket(&mut self, uaddr: usize) -> Result<u64, Errno> {
+         Ok(self.bucket(uaddr)?.0 as u64)
+     }
++
++    fn tls_template(&self) -> Option<nomad::tls::Template> {
++        // The loaders map the tranche read-only at the fixed TRANCHE_VA
++        // in every child; its ROLE_TLS word names the template.
++        // SAFETY: the page is mapped for the process's whole life and
++        // nobody writes it.
++        let page = unsafe {
++            core::slice::from_raw_parts(nomad::loader::layout::TRANCHE_VA as *const u8, 4096)
++        };
++        let t = nomad::tranche::Tranche::parse(page)?.first(nomad::tranche::ROLE_TLS)?;
++        nomad::tls::from_entry(&t)
++    }
+ }
+ 
+ /// The lock-free futex seam's real word — the D+ round's own: the
+diff --git a/user-servers/libposix/src/thread.rs b/user-servers/libposix/src/thread.rs
+index 121f71a..5e9dc93 100755
+--- a/user-servers/libposix/src/thread.rs
++++ b/user-servers/libposix/src/thread.rs
+@@ -15,7 +15,14 @@
+ //!
+ //! ## The TLS block (musl's own discipline: `pthread_t` IS the block)
+ //!
+-//! One page, per thread, the FS base pointing at it:
++//! Per thread, the FS base pointing at it. Since 2026-12-07 the block
++//! is the **TCB** of a `nomad::tls` region: an image with `PT_TLS` gets
++//! its static TLS (`.tdata` copied, `.tbss` zero) right below it, the
++//! x86-64 variant II layout; without `PT_TLS` the region is this one
++//! page alone, as before. The main thread's TCB is the loader's (at
++//! `nomad::tls::MAIN_REGION_VA`): `self_tls` reports it as 0, the main
++//! thread's word, so the main/spawned split below is unchanged.
++//!
+ //!
+ //! ```text
+ //! +0   self     the block's own address (fs:[0] — pthread_self's word,
+@@ -236,6 +243,13 @@ pub trait ThreadPlane {
+     /// handle LOCK-FREE — a park under the lock would deadlock the
+     /// waker; the handle is the kernel's own object, safe bare).
+     fn futex_bucket(&mut self, uaddr: usize) -> Result<u64, Errno>;
++
++    /// The process's static TLS template (2026-12-07, `nomad::tls`):
++    /// the real reads the loader's `ROLE_TLS` tranche word; `None` (the
++    /// default, and the fake's) builds one-page blocks — the old shape.
++    fn tls_template(&self) -> Option<nomad::tls::Template> {
++        None
++    }
+ }
+ 
+ // -- the lock-free futex seam (the D+ round's word) ------------------------
+@@ -593,6 +607,9 @@ pub struct FakeThread {
+     pub wakes: core::cell::RefCell<Vec<(usize, usize)>>,
+     /// The waiters ledger (address → count) — the fake's word.
+     pub parked: core::cell::RefCell<Vec<(usize, usize)>>,
++    /// The static TLS template the fake reports (`None`: one-page
++    /// blocks, the old shape).
++    pub tls: Option<nomad::tls::Template>,
+ }
+ 
+ impl FakeThread {
+@@ -604,6 +621,7 @@ impl FakeThread {
+             dead: Vec::new(),
+             wakes: core::cell::RefCell::new(Vec::new()),
+             parked: core::cell::RefCell::new(Vec::new()),
++            tls: None,
+         }
+     }
+ 
+@@ -624,6 +642,10 @@ impl ThreadPlane for FakeThread {
+         self.armed
+     }
+ 
++    fn tls_template(&self) -> Option<nomad::tls::Template> {
++        self.tls
++    }
++
+     fn thread_spawn(&mut self, spec: &ThreadSpec) -> Result<(), Errno> {
+         self.armed = true;
+         self.specs.push(*spec);
+diff --git a/user-servers/libposix/tests/posix_thread_battery.rs b/user-servers/libposix/tests/posix_thread_battery.rs
+index 4da1eaf..b952217 100755
+--- a/user-servers/libposix/tests/posix_thread_battery.rs
++++ b/user-servers/libposix/tests/posix_thread_battery.rs
+@@ -287,6 +287,41 @@ fn the_self_word_and_the_spec() {
+     );
+ }
+ 
++/// Static TLS (2026-12-07): with a `PT_TLS` template the block is the
++/// TCB of a region — `.tdata` copied from the image right below it,
++/// `.tbss` zero, the self word at +0 — and the join frees the region
++/// whole (the next creation reuses the same pages).
++#[test]
++fn a_tls_template_lands_below_the_thread_block() {
++    // The "image's" .tdata: 12 bytes the region must carry.
++    static TDATA: [u8; 12] = *b"tdata-bytes!";
++    let mut w = world(64);
++    let tmpl = nomad::tls::Template {
++        vaddr: TDATA.as_ptr() as u64,
++        filesz: TDATA.len() as u64,
++        memsz: 0x40,
++        align: 16,
++    };
++    w.state.planes_mut().thread.tls = Some(tmpl);
++    let mut t = 0u64;
++    w.state.pthread_create(&mut t, &PthreadAttr::default(), routine, 7).unwrap();
++    assert_eq!(t & 0xfff, 0, "the TCB is page-aligned");
++    let spec = w.state.planes().thread.specs.last().copied().unwrap();
++    assert_eq!(spec.tls_va, t, "the FS base is the TCB");
++    // SAFETY: the fake's mappings are host memory this test owns.
++    let below = unsafe { core::slice::from_raw_parts((t - tmpl.static_size()) as *const u8, 0x40) };
++    assert_eq!(&below[..12], &TDATA[..], ".tdata below the thread pointer");
++    assert!(below[12..].iter().all(|&b| b == 0), ".tbss zero");
++    assert_eq!(unsafe { core::ptr::read_volatile(t as *const u64) }, t, "fs:[0] = the TCB");
++    assert_eq!(unsafe { core::ptr::read_volatile((t as usize + th::tls::ARG) as *const usize) }, 7);
++    // The join frees the whole region; a new thread fits in it again.
++    w.state.planes_mut().thread.die(t);
++    w.state.pthread_join(t).unwrap();
++    let mut t2 = 0u64;
++    w.state.pthread_create(&mut t2, &PthreadAttr::default(), routine, 0).unwrap();
++    assert_eq!(t2 & 0xfff, 0);
++}
++
+ /// The key row: create/delete, the exit pass runs the destructors over
+ /// the dying thread's own slots.
+ #[test]
+diff --git a/user-servers/servers/dev/src/spawn.rs b/user-servers/servers/dev/src/spawn.rs
+index 4745c18..ade6e3f 100755
+--- a/user-servers/servers/dev/src/spawn.rs
++++ b/user-servers/servers/dev/src/spawn.rs
+@@ -359,8 +359,18 @@ impl LoadSeam for RealLoad {
+             elfobj::ImageKind::Dyn => layout::IMAGE_BASE,
+             elfobj::ImageKind::Exec => 0,
+         };
++        // The static TLS template (2026-12-07): placement VA, checked
++        // before the first segment lands.
++        let template = match parsed.tls {
++            Some(t) => nomad::tls::Template { vaddr: base + t.vaddr, filesz: t.filesz, memsz: t.memsz, align: t.align },
++            None => nomad::tls::Template::NONE,
++        };
++        if template.validate().is_err() {
++            return Err(linkabi::LINK_E_FORMAT);
++        }
++        let tls = parsed.tls.is_some().then_some(&template);
+         for seg in parsed.segments.iter().take(parsed.count) {
+-            install_segment(child, seg, base, image.base, image.bytes as usize, purse, as_cap)?;
++            install_segment(child, seg, base, image.base, image.bytes as usize, purse, as_cap, tls)?;
+         }
+         // 5. The stack: one order-2 span, RW, the child's only.
+         let stack_pages = (layout::STACK_BYTES / 4096) as usize;
+@@ -382,6 +392,38 @@ impl LoadSeam for RealLoad {
+         ) {
+             return Err(load_res(3));
+         }
++        // 6. The main thread's TLS region (every child: `fs:[0]` is
++        //    valid; with PT_TLS the template sits below it) and its
++        //    tranche word for the lift (`task_start` binds TASK_TLS).
++        let link_vaddr = parsed.tls.map_or(0, |t| t.vaddr);
++        let init = nomad::tls::init_bytes(
++            bytes,
++            parsed.segments.iter().take(parsed.count).map(|s| (s.file_off, s.vaddr, s.filesz)),
++            link_vaddr,
++            template.filesz,
++        )
++        .ok_or(linkabi::LINK_E_FORMAT)?;
++        nomad::tls::install_main_region(
++            child,
++            (nomad::caps::handle_of(purse), nomad::caps::kind_of(purse)),
++            (nomad::caps::handle_of(as_cap), nomad::caps::kind_of(as_cap)),
++            LOAD_COPY_WINDOW,
++            &template,
++            init,
++            &|dst: &mut [u8]| nomad::reloc::apply_raw(bytes, link_vaddr, dst, base, Some(&template)),
++        )
++        .map_err(|e| match e {
++            nomad::tls::InstallError::Template(_) => linkabi::LINK_E_FORMAT,
++            nomad::tls::InstallError::Kernel(_) => load_res(4),
++        })?;
++        let word = nomad::tls::tranche_entry(&template);
++        crate::transport::grant_log::push(crate::transport::grant_log::Entry {
++            receiver: nomad::caps::owned_word(child.0),
++            role: word.kind,
++            handle: 0, // no cap: the word is pure data
++            badge: word.badge,
++            aux: word.aux,
++        });
+         Ok(LoadOutcome {
+             // The child's AS handle: the unique word the registry's
+             // task book keys on (the TCB does not exist until the
+@@ -407,92 +449,9 @@ impl LoadSeam for RealLoad {
+ /// malformed table applies nothing (the parse already vetted the
+ /// segments the bytes came from).
+ pub fn apply_relative_relocs(image: &[u8], seg_vaddr: u64, dst: &mut [u8], base: u64) {
+-    const PT_LOAD: u32 = 1;
+-    const PT_DYNAMIC: u32 = 2;
+-    const DT_NULL: u64 = 0;
+-    const DT_RELA: u64 = 7;
+-    const DT_RELASZ: u64 = 8;
+-    const DT_RELAENT: u64 = 9;
+-    const R_X86_64_RELATIVE: u64 = 8;
+-    const RELA_BYTES: usize = 24;
+-
+-    let rd16 = |off: usize| -> Option<u64> {
+-        image.get(off..off + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u64)
+-    };
+-    let rd32 = |off: usize| -> Option<u32> {
+-        image.get(off..off + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+-    };
+-    let rd64 = |off: usize| -> Option<u64> {
+-        let b = image.get(off..off + 8)?;
+-        let mut w = [0u8; 8];
+-        w.copy_from_slice(b);
+-        Some(u64::from_le_bytes(w))
+-    };
+-    let (Some(phoff), Some(phentsize), Some(phnum)) = (rd64(32), rd16(54), rd16(56)) else {
+-        return;
+-    };
+-    if phentsize != 56 || phnum == 0 || phnum > 64 {
+-        return;
+-    }
+-    let phdr = |i: u64| -> Option<(u32, u64, u64, u64)> {
+-        let p = phoff.checked_add(i * 56)? as usize;
+-        // (type, offset, vaddr, filesz)
+-        Some((rd32(p)?, rd64(p + 8)?, rd64(p + 16)?, rd64(p + 32)?))
+-    };
+-    // A link-time VA → its file offset (inside some PT_LOAD's file bytes).
+-    let file_of = |va: u64| -> Option<u64> {
+-        (0..phnum).filter_map(phdr).find_map(|(kind, off, vaddr, filesz)| {
+-            (kind == PT_LOAD && va >= vaddr && va - vaddr < filesz).then(|| off + (va - vaddr))
+-        })
+-    };
+-    let Some((_, dyn_off, _, dyn_sz)) =
+-        (0..phnum).filter_map(phdr).find(|(kind, ..)| *kind == PT_DYNAMIC)
+-    else {
+-        return;
+-    };
+-    let (mut rela_va, mut rela_sz) = (0u64, 0u64);
+-    let mut pos = 0u64;
+-    while pos + 16 <= dyn_sz {
+-        let (Some(tag), Some(val)) = (rd64((dyn_off + pos) as usize), rd64((dyn_off + pos + 8) as usize))
+-        else {
+-            return;
+-        };
+-        match tag {
+-            DT_RELA => rela_va = val,
+-            DT_RELASZ => rela_sz = val,
+-            DT_RELAENT if val != RELA_BYTES as u64 => return,
+-            DT_NULL => break,
+-            _ => {}
+-        }
+-        pos += 16;
+-    }
+-    if rela_va == 0 || rela_sz == 0 || rela_sz % RELA_BYTES as u64 != 0 {
+-        return;
+-    }
+-    let Some(rela_off) = file_of(rela_va) else { return };
+-    let Some(relas) = rela_off
+-        .checked_add(rela_sz)
+-        .and_then(|end| image.get(rela_off as usize..end as usize))
+-    else {
+-        return;
+-    };
+-    let win_end = seg_vaddr.saturating_add(dst.len() as u64);
+-    for rela in relas.chunks_exact(RELA_BYTES) {
+-        let word = |i: usize| {
+-            let mut w = [0u8; 8];
+-            w.copy_from_slice(&rela[i * 8..i * 8 + 8]);
+-            u64::from_le_bytes(w)
+-        };
+-        let (r_offset, r_info, addend) = (word(0), word(1), word(2));
+-        if r_info & 0xffff_ffff != R_X86_64_RELATIVE {
+-            continue;
+-        }
+-        if r_offset < seg_vaddr || r_offset.saturating_add(8) > win_end {
+-            continue;
+-        }
+-        let at = (r_offset - seg_vaddr) as usize;
+-        dst[at..at + 8].copy_from_slice(&base.wrapping_add(addend).to_le_bytes());
+-    }
++    // The shared pass (2026-12-07): moved to `nomad::reloc` so every
++    // spawner relocates alike; this name stays for the callers/tests.
++    nomad::reloc::apply_raw(image, seg_vaddr, dst, base, None);
+ }
+ 
+ /// The loader's allocation order covering `pages` (the loader's own
+@@ -665,6 +624,7 @@ fn install_segment(
+     image_len: usize,
+     purse: u64,
+     as_cap: u64,
++    tls: Option<&nomad::tls::Template>,
+ ) -> Result<(), u64> {
+     // A linker's PT_LOAD is congruent to its file offset modulo the
+     // page, not page-aligned (lld's default layout: `vaddr = 0x3130`).
+@@ -734,9 +694,11 @@ fn install_segment(
+         // inside this segment get `base + addend` (the boot loader's
+         // own step — without it every absolute pointer in the image,
+         // vtables and static tables alike, points at link-time zero).
+-        if base != 0 {
++        // A local `R_X86_64_TPOFF64` needs the template (2026-12-07,
++        // `nomad::reloc`), placed or not.
++        if base != 0 || tls.is_some() {
+             let image = core::slice::from_raw_parts(image_base as *const u8, image_len);
+-            apply_relative_relocs(image, page_vaddr, dst, base);
++            nomad::reloc::apply_raw(image, page_vaddr, dst, base, tls);
+         }
+     }
+     if let SysResult::Err(_) = nomad::mem::mem_unmap_kind(
+diff --git a/user-servers/servers/dev/src/transport.rs b/user-servers/servers/dev/src/transport.rs
+index 72ad98b..9de6d36 100755
+--- a/user-servers/servers/dev/src/transport.rs
++++ b/user-servers/servers/dev/src/transport.rs
+@@ -522,14 +522,16 @@ pub mod io_ports {
+ /// drove into one child, in order — the tranche page `task_start`
+ /// bakes (the loader's own discipline, lifted into the seam: the
+ /// child discovers its caps by role, never by `SYS_CAP_ENUM`).
+-mod grant_log {
++/// Crate-visible since 2026-12-07: the load stage (`crate::spawn`)
++/// logs the child's `ROLE_TLS` word here for the lift.
++pub(crate) mod grant_log {
+     use core::cell::UnsafeCell;
+     use super::tranche;
+ 
+     const GRANTS: usize = 24;
+ 
+     #[derive(Clone, Copy)]
+-    pub(super) struct Entry {
++    pub(crate) struct Entry {
+         pub receiver: u64,
+         pub role: u64,
+         pub handle: u64,
+@@ -550,7 +552,7 @@ mod grant_log {
+         slots: UnsafeCell::new([None; GRANTS]),
+     };
+ 
+-    pub(super) fn push(entry: Entry) {
++    pub(crate) fn push(entry: Entry) {
+         // SAFETY: the single writer.
+         unsafe {
+             let slots = &mut *LOG.slots.get();
+@@ -1103,6 +1105,18 @@ impl KernelSeam for RealKernel {
+             SysResult::Err(c) => return Err(KernelError(c as u64)),
+         };
+         tasks::record(proc_cap, ctx.0 as u64);
++        // The FS base (2026-12-07): the main thread's TCB, from the
++        // load's ROLE_TLS word (`nomad::tls`).
++        let tls = grants
++            .iter()
++            .take(n)
++            .find(|g| g.role == tranche::ROLE_TLS)
++            .and_then(|g| nomad::tls::from_entry(&tranche::Entry { kind: g.role, handle: g.handle, badge: g.badge, aux: g.aux }));
++        if let Some(t) = tls
++            && let SysResult::Err(c) = task::task_tls(ctx, CapKind::Owned, nomad::tls::main_tp(&t) as usize)
++        {
++            return Err(KernelError(c as u64));
++        }
+         match task::task_ctx_regs(
+             ctx,
+             CapKind::Owned,
+diff --git a/user-servers/servers/exec/src/main.rs b/user-servers/servers/exec/src/main.rs
+index 00759d4..946e8f6 100755
+--- a/user-servers/servers/exec/src/main.rs
++++ b/user-servers/servers/exec/src/main.rs
+@@ -816,6 +816,19 @@ impl LaunchSeam for RealSeam {
+             SysResult::Err(c) => return Err(c as u64),
+         };
+         tasks::record(proc, ctx.0 as u64);
++        // The FS base (2026-12-07): the main thread's TCB, from the
++        // load's ROLE_TLS word (a child loaded before it has none and
++        // keeps the zero base).
++        let tls = grants
++            .iter()
++            .take(n)
++            .find(|g| g.role == tranche::ROLE_TLS)
++            .and_then(|g| nomad::tls::from_entry(&tranche::Entry { kind: g.role, handle: g.handle, badge: g.badge, aux: g.aux }));
++        if let Some(t) = tls
++            && let SysResult::Err(c) = task::task_tls(ctx, CapKind::Owned, nomad::tls::main_tp(&t) as usize)
++        {
++            return Err(c as u64);
++        }
+         if let SysResult::Err(c) = task::task_ctx_regs(
+             ctx,
+             CapKind::Owned,
+@@ -940,8 +953,18 @@ impl LaunchSeam for RealSeam {
+             elfobj::ImageKind::Dyn => layout::IMAGE_BASE,
+             elfobj::ImageKind::Exec => 0,
+         };
++        // The static TLS template (2026-12-07): placement VA, checked
++        // before the first segment lands.
++        let template = match parsed.tls {
++            Some(t) => nomad::tls::Template { vaddr: base + t.vaddr, filesz: t.filesz, memsz: t.memsz, align: t.align },
++            None => nomad::tls::Template::NONE,
++        };
++        if template.validate().is_err() {
++            return Err(LoadRefusal::Other(linkabi::LINK_E_FORMAT));
++        }
++        let tls = parsed.tls.is_some().then_some(&template);
+         for seg in parsed.segments.iter().take(parsed.count) {
+-            install_segment(self, child, seg, base, image.base)
++            install_segment(self, child, seg, base, image.base, bytes, tls)
+                 .map_err(LoadRefusal::Other)?;
+         }
+         // 6. The stack: one order-2 span, RW, the child's only.
+@@ -964,6 +987,38 @@ impl LaunchSeam for RealSeam {
+         ) {
+             return Err(LoadRefusal::Other(linkabi::LINK_E_RESOURCES));
+         }
++        // 7. The main thread's TLS region (every child: `fs:[0]` is
++        //    valid; with PT_TLS the template sits below it), and its
++        //    tranche word for the lift (`task_start` binds TASK_TLS).
++        let link_vaddr = parsed.tls.map_or(0, |t| t.vaddr);
++        let init = nomad::tls::init_bytes(
++            bytes,
++            parsed.segments.iter().take(parsed.count).map(|s| (s.file_off, s.vaddr, s.filesz)),
++            link_vaddr,
++            template.filesz,
++        )
++        .ok_or(LoadRefusal::Other(linkabi::LINK_E_FORMAT))?;
++        nomad::tls::install_main_region(
++            child,
++            (nomad::caps::handle_of(self.purse as u64), nomad::caps::kind_of(self.purse as u64)),
++            (nomad::caps::handle_of(self.as_cap as u64), nomad::caps::kind_of(self.as_cap as u64)),
++            LOAD_COPY_WINDOW as usize,
++            &template,
++            init,
++            &|dst: &mut [u8]| nomad::reloc::apply_raw(bytes, link_vaddr, dst, base, Some(&template)),
++        )
++        .map_err(|e| match e {
++            nomad::tls::InstallError::Template(_) => LoadRefusal::Other(linkabi::LINK_E_FORMAT),
++            nomad::tls::InstallError::Kernel(_) => LoadRefusal::Other(linkabi::LINK_E_RESOURCES),
++        })?;
++        let word = nomad::tls::tranche_entry(&template);
++        grant_log::push(grant_log::Entry {
++            receiver: nomad::caps::owned_word(child.0),
++            role: word.kind,
++            handle: 0, // no cap: the word is pure data
++            badge: word.badge,
++            aux: word.aux,
++        });
+         Ok((
+             // The child's AS handle: the unique word the registry's
+             // task book keys on (the TCB does not exist until the
+@@ -1099,15 +1154,19 @@ fn read_image(seam: &mut RealSeam, handle: u64) -> Result<LoadedImage, u64> {
+ 
+ /// Installs one segment: the loader's own discipline — allocate, map
+ /// into the child (W^X per segment), open the RW copy window in our
+-/// own space, zero and copy the bytes, close the window. The image
+-/// bytes live at `image_base + file_off` (the FS filled the pages in
+-/// file order).
++/// own space, zero and copy the bytes, apply the image's relocations
++/// (2026-12-07: `nomad::reloc` — RELATIVE and local TPOFF64; this
++/// spawner applied none before), close the window. The image bytes
++/// live at `image_base + file_off` (the FS filled the pages in file
++/// order); `bytes` is the same image as a slice.
+ fn install_segment(
+     seam: &RealSeam,
+     child: CapHandle,
+     seg: &elfobj::Segment,
+     base: u64,
+     image_base: u64,
++    bytes: &[u8],
++    tls: Option<&nomad::tls::Template>,
+ ) -> Result<(), u64> {
+     let pages = seg.memsz.div_ceil(4096);
+     if seg.vaddr & 0xFFF != 0 || seg.filesz > seg.memsz {
+@@ -1160,6 +1219,7 @@ fn install_segment(
+             seg.filesz as usize,
+         );
+         dst[..src.len()].copy_from_slice(src);
++        nomad::reloc::apply_raw(bytes, seg.vaddr, dst, base, tls);
+     }
+     if let SysResult::Err(_) = mem::mem_unmap_kind(
+         nomad::caps::handle_of(seam.as_cap as u64),
+diff --git a/user-servers/servers/init/src/main.rs b/user-servers/servers/init/src/main.rs
+index 61a3641..7c0900e 100755
+--- a/user-servers/servers/init/src/main.rs
++++ b/user-servers/servers/init/src/main.rs
+@@ -381,6 +381,10 @@ impl LoaderSys for RealSys {
+         .map(|_| ())
+     }
+ 
++    fn task_tls(&mut self, ctx: CapHandle, tp: u64) -> Result<(), u32> {
++        checked(nomad::task::task_tls(ctx, CapKind::Owned, tp as usize)).map(|_| ())
++    }
++
+     fn task_start(&mut self, ctx: CapHandle) -> Result<(), u32> {
+         checked(nomad::task::task_start(ctx, CapKind::Owned)).map(|_| ())
+     }
+diff --git a/user-servers/servers/init/src/plan.rs b/user-servers/servers/init/src/plan.rs
+index 83fecd3..33b39e5 100755
+--- a/user-servers/servers/init/src/plan.rs
++++ b/user-servers/servers/init/src/plan.rs
+@@ -30,10 +30,10 @@
+ //! images arrive unplaced, moves placement into the loader role — the
+ //! parser's output grows a base word then.)
+ //!
+-//! `PT_TLS` is refused for now: the boot spawn path conveys the TLS
+-//! template from the protocol's records, which a module window does not
+-//! carry; the servers this round targets ship no TLS template (their
+-//! `R13` is 0 at lift). The refusal is loud, not silent.
++//! `PT_TLS` (2026-12-07) is recorded as a [`TlsPlan`]: the template's
++//! module-relative offset and sizes. The loader copies it below the
++//! main thread's pointer (`nomad::tls`); a malformed template is a loud
++//! [`PlanError::BadTls`].
+ 
+ /// How many `PT_LOAD`s a plan may carry (the loader's own cap — 8).
+ pub const PLAN_MAX_SEGMENTS: usize = 8;
+@@ -103,9 +103,11 @@ pub enum PlanError {
+     /// The image's top segment is not writable — no stack extension,
+     /// no spawn (the loader refuses the same shape at build time).
+     NoWritableTop,
+-    /// The module carries a `PT_TLS` template this spawner cannot
+-    /// convey (the seam above).
+-    TlsUnsupported,
++    /// The `PT_TLS` template is malformed: two of them, `filesz >
++    /// memsz`, a size or alignment the loader refuses
++    /// (`nomad::tls::Template::validate`), or `.tdata` outside the
++    /// module.
++    BadTls,
+ }
+ 
+ /// The spawn plan: everything the executor needs, derived once.
+@@ -126,6 +128,23 @@ pub struct SpawnPlan {
+     pub segments: [SegmentPlan; PLAN_MAX_SEGMENTS],
+     /// How many are live.
+     pub count: usize,
++    /// The `PT_TLS` template, when the module has one.
++    pub tls: Option<TlsPlan>,
++}
++
++/// A module's `PT_TLS` template (module-relative: the flat blob keeps
++/// the link layout, so the offset is also the bytes' offset in the
++/// module window).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct TlsPlan {
++    /// `.tdata`'s offset from the module's start.
++    pub voff: u64,
++    /// `.tdata` bytes.
++    pub filesz: u64,
++    /// `.tdata` + `.tbss` bytes.
++    pub memsz: u64,
++    /// The block's alignment.
++    pub align: u64,
+ }
+ 
+ impl SpawnPlan {
+@@ -155,11 +174,12 @@ impl SpawnPlan {
+             return Err(PlanError::BadPhdrs);
+         }
+ 
+-        // First pass: collect the PT_LOADs, find the link base, refuse
+-        // TLS.
++        // First pass: collect the PT_LOADs, find the link base, record
++        // the TLS template.
+         let mut loads: [(u64, u64, u32); PLAN_MAX_SEGMENTS] = [(0, 0, 0); PLAN_MAX_SEGMENTS];
+         let mut count = 0usize;
+         let mut base_vaddr = u64::MAX;
++        let mut tls_ph: Option<Phdr> = None;
+ 
+         for i in 0..h.phnum as usize {
+             let ph = Phdr::parse(window, h.phoff, h.phentsize, i).ok_or(PlanError::BadPhdrs)?;
+@@ -173,13 +193,36 @@ impl SpawnPlan {
+                     count += 1;
+                     base_vaddr = base_vaddr.min(ph.vaddr);
+                 }
+-                7 => return Err(PlanError::TlsUnsupported), // PT_TLS
++                7 => {
++                    // PT_TLS: at most one.
++                    if tls_ph.is_some() {
++                        return Err(PlanError::BadTls);
++                    }
++                    tls_ph = Some(ph);
++                }
+                 _ => {}
+             }
+         }
+         if count == 0 {
+             return Err(PlanError::NoSegments);
+         }
++        let tls = match tls_ph {
++            None => None,
++            Some(ph) => {
++                let template = nomad::tls::Template {
++                    vaddr: ph.vaddr,
++                    filesz: ph.filesz,
++                    memsz: ph.memsz,
++                    align: ph.align,
++                };
++                template.validate().map_err(|_| PlanError::BadTls)?;
++                let voff = ph.vaddr.checked_sub(base_vaddr).ok_or(PlanError::BadTls)?;
++                if voff.checked_add(ph.filesz).is_none_or(|end| end > module_len) {
++                    return Err(PlanError::BadTls);
++                }
++                Some(TlsPlan { voff, filesz: ph.filesz, memsz: ph.memsz, align: ph.align })
++            }
++        };
+ 
+         // Second pass: page ranges against the link base; the last
+         // writable segment extends to the module's end (the stack).
+@@ -244,6 +287,7 @@ impl SpawnPlan {
+             module_len,
+             segments,
+             count,
++            tls,
+         })
+     }
+ }
+@@ -279,11 +323,14 @@ impl Header {
+ }
+ 
+ /// One 56-byte ELF64 program header.
++#[derive(Clone, Copy)]
+ struct Phdr {
+     ptype: u32,
+     flags: u32,
+     vaddr: u64,
++    filesz: u64,
+     memsz: u64,
++    align: u64,
+ }
+ 
+ impl Phdr {
+@@ -295,7 +342,9 @@ impl Phdr {
+             ptype: u32::from_le_bytes(w[0..4].try_into().ok()?),
+             flags: u32::from_le_bytes(w[4..8].try_into().ok()?),
+             vaddr: u64::from_le_bytes(w[16..24].try_into().ok()?),
++            filesz: u64::from_le_bytes(w[32..40].try_into().ok()?),
+             memsz: u64::from_le_bytes(w[40..48].try_into().ok()?),
++            align: u64::from_le_bytes(w[48..56].try_into().ok()?),
+         })
+     }
+ }
+diff --git a/user-servers/servers/init/src/spawn.rs b/user-servers/servers/init/src/spawn.rs
+index 859b424..a5dfced 100755
+--- a/user-servers/servers/init/src/spawn.rs
++++ b/user-servers/servers/init/src/spawn.rs
+@@ -46,8 +46,9 @@
+ //!
+ //! ## What v1 does not convey (the honest edges)
+ //!
+-//! * **No TLS conveyance** — the plan parser refuses `PT_TLS` outright
+-//!   and the nomad pipeline has `TASK_TLS` for the round that needs it.
++//! * **TLS** (2026-12-07): the plan's `PT_TLS` template travels to the
++//!   loader ([`loader::TlsImage`]), which builds the main thread's
++//!   block and binds it with `TASK_TLS` (`nomad::tls`).
+ //! * **No CPU donation** — the child runs at its plan priority; the
+ //!   scheduler-donation policy arrives with real clients.
+ //! * **The stack is the loader's** (`loader::layout::STACK_TOP`, one
+@@ -243,6 +244,16 @@ pub fn spawn<S: LoaderSys + SupervisorSys>(
+         segments: &segments[..plan.count],
+         grants: &grants[..n],
+         prio,
++        tls: plan.tls.map(|t| loader::TlsImage {
++            template: nomad::tls::Template {
++                vaddr: plan.vaddr(t.voff),
++                filesz: t.filesz,
++                memsz: t.memsz,
++                align: t.align,
++            },
++            // The module window is the image slice: offset = voff.
++            init_off: t.voff as usize,
++        }),
+     };
+     let mut loader = Loader::new(
+         sys,
+diff --git a/user-servers/servers/init/tests/plan.rs b/user-servers/servers/init/tests/plan.rs
+index 2723fe8..cfb8ab5 100755
+--- a/user-servers/servers/init/tests/plan.rs
++++ b/user-servers/servers/init/tests/plan.rs
+@@ -130,6 +130,38 @@ fn the_stack_extension_is_inside_the_planned_rw_pages() {
+     assert_eq!(plan.stack_top, ARENA + blob.len() as u64);
+ }
+ 
++/// Appends a `PT_TLS` program header (the space after the last header
++/// is zero in the blob) and bumps `e_phnum`.
++fn with_tls(blob: &[u8], vaddr: u64, filesz: u64, memsz: u64, align: u64) -> Vec<u8> {
++    let mut out = blob.to_vec();
++    let phnum = u16::from_le_bytes([out[56], out[57]]) as usize;
++    let at = 64 + phnum * 56;
++    let mut ph = Vec::new();
++    ph.extend_from_slice(&7u32.to_le_bytes()); // p_type = PT_TLS
++    ph.extend_from_slice(&4u32.to_le_bytes()); // p_flags = R
++    for word in [vaddr, vaddr, vaddr, filesz, memsz, align] {
++        ph.extend_from_slice(&word.to_le_bytes());
++    }
++    out[at..at + 56].copy_from_slice(&ph);
++    out[56..58].copy_from_slice(&((phnum + 1) as u16).to_le_bytes());
++    out
++}
++
++#[test]
++fn a_tls_template_is_planned_module_relative() {
++    let good = module(&[(0x800, SegmentKind::Ro), (0x1000, SegmentKind::Rw)], 0);
++    // .tdata at the writable segment's start (link VA 0x1000), 0x10
++    // bytes of it, 0x40 in all.
++    let blob = with_tls(&good, 0x1000, 0x10, 0x40, 16);
++    let plan = SpawnPlan::from_module(&blob, ARENA, blob.len() as u64).unwrap();
++    let tls = plan.tls.expect("the template is recorded");
++    assert_eq!((tls.voff, tls.filesz, tls.memsz, tls.align), (0x1000, 0x10, 0x40, 16));
++    assert_eq!(plan.vaddr(tls.voff), ARENA + 0x1000);
++    // Without PT_TLS: none.
++    let plain = SpawnPlan::from_module(&good, ARENA, good.len() as u64).unwrap();
++    assert_eq!(plain.tls, None);
++}
++
+ #[test]
+ fn every_refusal_is_loud() {
+     let good = module(
+@@ -175,12 +207,17 @@ fn every_refusal_is_loud() {
+         Err(PlanError::BadPhdrs)
+     );
+ 
+-    // A PT_TLS: replace the second header's type word.
+-    let mut bad = good.clone();
+-    bad[64 + 56 + 0..64 + 56 + 4].copy_from_slice(&7u32.to_le_bytes());
++    // A malformed PT_TLS (filesz above memsz) is loud.
++    let bad = with_tls(&good, 0x1000, 0x40, 0x20, 16);
+     assert_eq!(
+         SpawnPlan::from_module(&bad, 0, bad.len() as u64),
+-        Err(PlanError::TlsUnsupported)
++        Err(PlanError::BadTls)
++    );
++    // Two templates are a broken image.
++    let two = with_tls(&with_tls(&good, 0x1000, 8, 8, 8), 0x1000, 8, 8, 8);
++    assert_eq!(
++        SpawnPlan::from_module(&two, 0, two.len() as u64),
++        Err(PlanError::BadTls)
+     );
+ 
+     // A segment overhanging the module: memsz beyond the length.
+diff --git a/user-servers/servers/init/tests/spawn.rs b/user-servers/servers/init/tests/spawn.rs
+index 5b9bdfd..3b655bd 100755
+--- a/user-servers/servers/init/tests/spawn.rs
++++ b/user-servers/servers/init/tests/spawn.rs
+@@ -213,6 +213,11 @@ impl LoaderSys for Mock {
+         Ok(())
+     }
+ 
++    fn task_tls(&mut self, ctx: CapHandle, tp: u64) -> Result<(), u32> {
++        self.log.push(format!("task_tls(ctx={}, tp={})", h(ctx.0 as u64), h(tp)));
++        Ok(())
++    }
++
+     fn task_start(&mut self, ctx: CapHandle) -> Result<(), u32> {
+         self.log.push(format!("task_start(ctx={})", h(ctx.0 as u64)));
+         Ok(())
+@@ -324,16 +329,16 @@ fn the_sequence_is_the_nomad_pipeline_with_the_binds_after() {
+ 
+     // The spawned child: the doorbell (0x101, the first supervisor
+     // effect) then the loader's handles (as 0x102, tcb 0x108, ctx
+-    // 0x109 by the mock's id order).
++    // 0x10a by the mock's id order).
+     assert_eq!(out.doorbell, CapHandle(0x101));
+     assert_eq!(out.as_cap, CapHandle(0x102));
+     // Полигон 2026-12-05: сегменты режутся на 2^k-выровненные куски
+     // (MEM_MAP отображает весь FrameRange; один order на 5 страниц
+     // перекрывал соседа) — сегмент 2 теперь три куска: p2/p4 по 2
+     // страницы, p6 одна. Хендлы: c0=0x103, c1=0x104, c2=0x105..0x107,
+-    // стек=0x108, tranche=0x109, tcb=0x10A, ctx=0x10B.
+-    assert_eq!(out.tcb, CapHandle(0x10a));
+-    assert_eq!(out.ctx, CapHandle(0x10b));
++    // стек=0x108, TLS=0x109, tranche=0x10a, tcb=0x10b, ctx=0x10c.
++    assert_eq!(out.tcb, CapHandle(0x10b));
++    assert_eq!(out.ctx, CapHandle(0x10c));
+ 
+     let log = seam.log.join("\n");
+     let expected = [
+@@ -406,6 +411,17 @@ fn the_sequence_is_the_nomad_pipeline_with_the_binds_after() {
+             nomad::loader::layout::STACK_TOP - nomad::loader::layout::STACK_BYTES,
+             (Rights::READ.union(Rights::WRITE)).0
+         ),
++        // The main thread's TLS region (no PT_TLS here: the TCB page
++        // alone, at the loader's fixed region).
++        "mem_alloc(order=0) -> 0x109".to_string(),
++        format!(
++            "map_into_child(frame=0x109, as=0x102, va={:#x}, rights={:#x})",
++            nomad::tls::MAIN_REGION_VA,
++            (Rights::READ.union(Rights::WRITE)).0
++        ),
++        "map_window(frame=0x109, va=0x300000000)".to_string(),
++        "window_slice(va=0x300000000, len=4096)".to_string(),
++        "unmap_window(va=0x300000000, len=0x1000)".to_string(),
+         // The tranche mints, in grant order then the self-AS: the
+         // doorbell (READ, badged with the child's pid), the parent lane (WRITE|TRANSFER,
+         // the child's badge), the MMIO span (READ|WRITE|MAP, badge =
+@@ -431,37 +447,39 @@ fn the_sequence_is_the_nomad_pipeline_with_the_binds_after() {
+             Rights::MAP.0
+         ),
+         // The tranche page itself.
+-        "mem_alloc(order=0) -> 0x109".to_string(),
++        "mem_alloc(order=0) -> 0x10a".to_string(),
+         format!(
+-            "map_into_child(frame=0x109, as=0x102, va={:#x}, rights={:#x})",
++            "map_into_child(frame=0x10a, as=0x102, va={:#x}, rights={:#x})",
+             nomad::loader::layout::TRANCHE_VA,
+             Rights::READ.0
+         ),
+-        "map_window(frame=0x109, va=0x300000000)".to_string(),
++        "map_window(frame=0x10a, va=0x300000000)".to_string(),
+         "window_slice(va=0x300000000, len=4096)".to_string(),
+         "unmap_window(va=0x300000000, len=0x1000)".to_string(),
+         // The program and its main thread.
+-        "task_create(as=0x102) -> 0x10a".to_string(),
+-        format!("task_ctx_create(tcb=0x10a, prio={PRIO}) -> 0x10b"),
++        "task_create(as=0x102) -> 0x10b".to_string(),
++        format!("task_ctx_create(tcb=0x10b, prio={PRIO}) -> 0x10c"),
+         // The start registers: the plan's entry, the loader's stack
+         // top, arg0 = the tranche page, arg1 = the child's self-AS
+         // handle (the mint's result).
++        // The FS base: the TCB at the region's base.
++        format!("task_tls(ctx=0x10c, tp={:#x})", nomad::tls::MAIN_REGION_VA),
+         format!(
+-            "task_ctx_regs(ctx=0x10b, entry={:#x}, stack={:#x}, arg0={:#x}, arg1={:#x})",
++            "task_ctx_regs(ctx=0x10c, entry={:#x}, stack={:#x}, arg0={:#x}, arg1={:#x})",
+             plan.entry,
+             nomad::loader::layout::STACK_TOP,
+             nomad::loader::layout::TRANCHE_VA,
+             0x102 + 0x10_0000
+         ),
+-        "task_start(ctx=0x10b)".to_string(),
++        "task_start(ctx=0x10c)".to_string(),
+         // 3. The supervision binds — after the lift, before the
+         //    caller ever hands the child out.
+         format!(
+-            "fault_bind(ctx=0x10b, target={:#x}, badge={CHILD_BADGE:#x})",
++            "fault_bind(ctx=0x10c, target={:#x}, badge={CHILD_BADGE:#x})",
+             auth().supervision.0 as u64
+         ),
+         format!(
+-            "exit_bind(ctx=0x10b, target={:#x}, badge={CHILD_BADGE:#x})",
++            "exit_bind(ctx=0x10c, target={:#x}, badge={CHILD_BADGE:#x})",
+             auth().supervision.0 as u64
+         ),
+     ]
+diff --git a/user-servers/tools/build-bundle/src/main.rs b/user-servers/tools/build-bundle/src/main.rs
+index 61f24ec..f201aec 100755
+--- a/user-servers/tools/build-bundle/src/main.rs
++++ b/user-servers/tools/build-bundle/src/main.rs
+@@ -312,10 +312,12 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
+ /// (in a flat image a VA *is* a file offset).
+ ///
+ /// Refuses, loudly, everything the loader would refuse downstream:
+-/// non-ELF, non-x86_64, non-ET_DYN, `PT_TLS` (the plan's own rule).
++/// non-ELF, non-x86_64, non-ET_DYN. A `PT_TLS` rides along
++/// (2026-12-07): its `.tdata` lies inside a `PT_LOAD`, so the flat
++/// image already holds the template at its VA, and the plan parser
++/// records it for the loader (`nomad::tls`).
+ fn flatten_memory_image(raw: &[u8]) -> Result<Vec<u8>, String> {
+     const PT_LOAD: u32 = 1;
+-    const PT_TLS: u32 = 7;
+     if raw.len() < 64 {
+         return Err("shorter than an ELF header".into());
+     }
+@@ -346,9 +348,6 @@ fn flatten_memory_image(raw: &[u8]) -> Result<Vec<u8>, String> {
+             return Err("phdr table overruns the file".into());
+         }
+         let ptype = rd_u32(raw, p);
+-        if ptype == PT_TLS {
+-            return Err("PT_TLS carried (the plan refuses it — servers are thread_local-free)".into());
+-        }
+         if ptype != PT_LOAD {
+             continue;
+         }
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -18,8 +18,11 @@
+ | `0001` | Барьер TLB-shootdown на пути revoke больше не ждётся под `DERIVATION_LOCK` (исходный патч проекта). Заодно закрыта гонка: `mem_release_frame` раньше вообще не брал этот лок |
+ | `0002` | **Спин и барьер обслуживают shootdown.** Новый крейт `kernel/impl/ksync`: все спин-локи ядра при ожидании применяют опубликованный запрос, пока кто-то ждёт барьер. Барьер сам применяет чужие запросы, поэтому два одновременных барьера больше не ждут друг друга до таймаута. Повтор IPI отстающим, общий бюджет, `bool` и счётчик таймаутов, трасса `TIMEOUT` вместо ложного «ok». Исправлено неверное утверждение в док-блоке `tlb.rs` («ожидание с IF=1») |
+ | `0003` | **Карантин кадров.** Если инвалидация не подтверждена, кадры не возвращаются в пул (`Fence`, `FrameTable::release_after`, `drain_deferred`). Шов `SHOOTDOWN` вместо `FLUSH_BARRIER_HOOK`. Точки подтверждения — вход в сисколл и idle-цикл |
++| `0004` | **`PT_TLS` в загрузчиках** (этап 1, см. ниже) и общий проход релокаций для всех спавнеров (`user-servers`) |
+ 
+-**Проверено:** host-сборка ядра без предупреждений, 661 тест зелёный. `cargo check -p nomad-kernel --features kernel-bin` даёт ту же ошибку `panic=unwind` хост-таргета, что и до правок.
++**Проверено (ядро, 0001–0003):** host-сборка без предупреждений, 661 тест зелёный. `cargo check -p nomad-kernel --features kernel-bin` даёт ту же ошибку `panic=unwind` хост-таргета, что и до правок.
++
++**Проверено (`user-servers`, 0004):** 1254 host-теста зелёные (новые — 13), бинарники с фичей `boot` проходят проверку типов на хосте; четыре отказа (`drv-ahci`, `drv-usb` — дубль `panic_impl` на хосте, `srv-auth` — `device::real` только под таргет, `libpam` вне workspace) были и до правки.
+ 
+ **Не проверено:** сборка под `x86_64-unknown-none` и стенд QEMU-SMP. Критерий на стенде — нет `tlb: shootdown barrier TIMEOUT` в трассе и `FrameTable::deferred()` не растёт.
+ 
+@@ -41,19 +44,30 @@
+ 
+ ## 3. Этапы
+ 
+-### Этап 1 — `PT_TLS` в загрузчике (приоритет)
++### Этап 1 — `PT_TLS` в загрузчике — **сделан (0004)**
++
++| Что | Где |
++|---|---|
++| Раскладка TLS (x86-64, вариант II): статическая область ниже указателя потока, TCB-страница на нём, `fs:[0]` = её адрес; заполнение блока; слово транша `ROLE_TLS` (14, без капа) | `libnomad/src/tls.rs` (новый) |
++| Общий проход релокаций сырого ELF: `R_X86_64_RELATIVE` и локальный `R_X86_64_TPOFF64` | `libnomad/src/reloc.rs` (новый; перенесён из `srv-dev`) |
++| Блок главного потока у **каждого** ребёнка (с `PT_TLS` или без) по адресу `MAIN_REGION_VA = 0x2_0001_0000`, `TASK_TLS` до `TASK_START`, слово `ROLE_TLS` в транше | `libnomad::loader` (`srv-init`), `srv-exec`, `srv-dev` |
++| `PT_TLS` записывается в план, а не отвергается (`PlanError::BadTls` — только для испорченного шаблона) | `servers/init/src/plan.rs`, `spawn.rs` |
++| Отказ на `PT_TLS` снят | `tools/build-bundle` |
++| Блоки новых потоков — регион с шаблоном из `ROLE_TLS`; TCB главного потока по-прежнему «слово 0» | `libposix` (`thread.rs`, `real.rs`, `api.rs`) |
++
++Попутно исправлено:
++
++- **`srv-exec` не применял релокации вообще** — указатели в данных PIE-приложений оставались непересчитанными. Теперь сегменты проходят `nomad::reloc`.
++- **Главный поток `libposix` без FSGSBASE** раньше падал на `mov fs:[0]` (база FS = 0). Теперь у него есть TCB.
++
++Ограничения:
+ 
+-Сейчас `PT_TLS` отказывают три места. При этом `abi/elfobj` шаблон TLS уже записывает, `libshared` (брокер `.so`) `PT_TLS` уже принимает (свой `__tls_get_addr`, окно `USER_TLS_WINDOW`), а ядро даёт `TASK_TLS` (база FS для контекста).
++- статического TLS — до 1 МиБ, выравнивание — до страницы;
++- `TPOFF64` против именованного символа не поддерживается — в статических PIE его снимает линкер.
+ 
+-| Где | Сейчас | Что сделать |
+-|---|---|---|
+-| `user-servers/libnomad/src/loader.rs` | «No TLS in v1» | Блок TLS главного потока при запуске: копия шаблона (`filesz`), нули до `memsz`, выравнивание `align`. Раскладка x86-64 вариант II: блок исполняемого файла ниже указателя потока, по `%fs:0` — указатель на себя. `TASK_TLS(ctx, kind, tls_va)` до `TASK_START` |
+-| `user-servers/servers/init/src/plan.rs` | `PlanError::TlsUnsupported` | Снять отказ, передать шаблон в план |
+-| `user-servers/tools/build-bundle/src/main.rs` | отказ в `flatten_memory_image` | Снять отказ |
+-| `user-servers/libposix/src/thread.rs` | свой модуль `tls` | Новые потоки получают блок из того же шаблона |
+-| согласование с `libshared` | — | Одно правило раскладки: исполняемый файл — модуль 1 со статическим смещением, `.so` — динамический TLS |
++Демукс-воркер (`libnomad::demux`) и другие самописные потоки серверов TLS пока не получают. Если серверу понадобится `#[thread_local]` во втором потоке, ему нужен блок через `tls::fill_region` и шаблон из `ROLE_TLS`.
+ 
+-Проверка: host-тесты загрузчика (копия, обнуление, выравнивание, указатель на себя). На стенде — сервер с `#[thread_local]` в двух потоках.
++На стенде нужно проверить: сервер с `#[thread_local]` в двух потоках и C-программа через `srv-exec` с указателями в данных.
+ 
+ ### Этап 2 — фреймбуфер в userspace
+ 
+@@ -79,7 +93,7 @@
+ По `SHELL.md` §4:
+ 
+ - вынести реализацию `session.h` из `libposix` в `libnomad-c` с `nomad_init`;
+-- создать `nomad.h` (на него ссылается `session.h`, но файла нет);
++- подключить `nomad.h` к нативным C-программам: он уже есть в `kernel/userspace/libuserspace/include/` (`nomad_cap_mint` и сисколлы, сверяется `check_c_mirror.py`), но не лежит в `user-servers/include`;
+ - nidl-схемы `exec`, `auth`, `dev`, а позже `input` и `pad`.
+ 
+ ### Этап 5 — `srv-dm` и пады
+@@ -128,20 +142,60 @@
+ - **Журнал `EVENTS` у `srv-dev` читается только опросом**, для горячего подключения ввода нужна подписка — `INPUT.md` §6.3.
+ - **Межпроцессных каналов нет**: `pipe` в `libposix` работает внутри одного процесса.
+ 
+-## 5. Открытые решения
++## 5. Решения по открытым вопросам (2026-12-07)
++
++Решения приняты по прецедентам других систем. Если какое-то не устраивает, его можно пересмотреть до кода этапа 7.
++
++**1. Привязка «объект → политика» — расширенный атрибут, но защищённый.**
++
++- *Прецеденты.*
++  - SELinux хранит метку в расширенном атрибуте `security.selinux`; пространство имён `security.` отведено модулям безопасности.
++  - NTFS 3.0 вынес дескрипторы безопасности в общий файл тома `$Secure`, а у файла остался только Security ID — одна копия на все одинаковые дескрипторы.
++  - Для ФС без xattr SELinux даёт всему тому одну метку при монтировании (`mount -o context=`; применяется и к FAT).
++- *Решение:*
++  - На объекте хранится **номер набора политик** (`u32`) — метка без секретов. Это не противоречит HLFS: «на диске нет прав» — права у держателей токенов, а не на диске.
++  - Сами наборы («номер → отсортированный список идентификаторов политик») лежат в служебном объекте тома, по образцу `$Secure` и реестра издателей HLFS (OID 4). Одинаковые наборы хранятся один раз, а смена состава набора — одна запись.
++  - Наружу метка видна как xattr в **зарезервированном пространстве `system.nomad.`** (`system.nomad.policy`). Обычный `XSET`/`XREMOVE` в нём отказывает. Сейчас `srv-fs` принимает любое имя при одном праве записи, и любой, кто может писать в файл, переписал бы метку. Пишет её только отдельная операция `POLICY_BIND` с капом на политику.
++  - В hlfs метка — атрибут уровня объекта с флагом `MUST_UNDERSTAND`: старый читатель откажет, а не пропустит проверку. Сейчас TLV-атрибуты спецификации живут только в кластерах, атрибуты объекта отложены до M4. Это нужно добавить в спецификацию; ключ — из диапазона спецификации `0x0004–0x7FFF`.
++  - Сейчас xattr в `srv-fs` умеет только `ramfs`; бэкенды hlfs и FAT отвечают «только чтение».
++  - FAT, exFAT, `ramfs` и другие тома без атрибутов получают одну метку на весь том — в таблице монтирования NMNT, как `context=` у SELinux.
++- *Проверка* — в `srv-fs` при `OPEN`/`WALK`/`READDIR`: набор объекта сравнивается с токенами сессии.
++
++**2. Выпуск токенов без рута.**
++
++- При установке первый пользователь получает кап «издатель» и дальше делегирует его только сужением.
++- Кап восстановления выдаётся только в режиме восстановления при физическом присутствии: локальная консоль `srv-dm` после SAS. Удалённо его не получить. Им пользуются `salacl` и сброс утерянных учётных данных.
++
++**3. Наследование.**
++
++- Новый объект получает набор **каталога, в котором создан** — как наследуемые записи ACL в Windows и метка по умолчанию у SELinux.
++- Копия — это новый объект, поэтому ей достаётся набор каталога назначения. Сохранить набор источника (`cpf -keep`) можно, только если у вызывающего есть право привязки на все его политики.
++
++**4. Невидимость.**
++
++- `NOT_FOUND` везде: открытие, обход, листинг, путь через невидимый каталог.
++- Исключение, которое честно признаём: создание объекта с именем, занятым невидимым, — `FS_E_EXISTS` выдаёт сам факт имени. Полное решение — полиинстанцирование каталогов (свой `//tmp` на пользователя); оно откладывается.
++
++**5. Имена команд.**
++
++- Нативные — только Domain/OS (`ld`, `cpf`, …).
++- Unix-имена живут в POSIX-мире: портированные утилиты поверх `libposix`.
++
++**6. Встроенный язык шелла** — Lua 5.4; Janet — запасной вариант.
+ 
+-**Ввод** — D1–D7 в `INPUT.md` §10: коды HID, кто к кому подключается, граница механизма и политики, SAS, формат события, общее кольцо, модель мест.
++**7. Парсер VT для compat-окна** — в `srv-dm`. `libposix` остаётся с байтовой семантикой терминала, парсер — один, на стороне экрана.
+ 
+-**Модель доступа:**
++**8. Экран для паники.**
+ 
+-1. Где хранится привязка «объект → политика», если по HLFS «на диске прав нет»? Предложение: на диске только идентификатор политики как метка, без секретов; проверку делает `srv-fs` по токенам вызывающего.
+-2. Кто выпускает токены без рута? Предложение: первый пользователь при установке получает кап издателя и делегирует его сужением. Плюс кап восстановления по физическому присутствию — для `salacl` и утерянных учётных данных.
+-3. Какие политики получает новый объект и копия: каталога или источника?
+-4. Путь через невидимый каталог — «не найдено» везде?
+-5. Только имена Domain/OS или ещё и unix-синонимы?
++- Ядро оставляет за собой отображение фреймбуфера (оно и сейчас его отображает при загрузке).
++- После передачи буфера в userspace ядро в него не пишет. При панике безусловно забирает экран и рисует сообщение; содержимое `srv-dm` теряется — это допустимо.
+ 
+-**Консоль и шелл:**
++**Ввод, D1–D7** (`INPUT.md` §10) — приняты предложения документа:
+ 
+-6. Lua 5.4 или Janet.
+-7. Где живёт парсер VT для compat-окна: в `srv-dm` или в `libposix`.
+-8. Как ядро возвращает себе экран для паники после передачи фреймбуфера.
++- коды HID usage с таблицами evdev;
++- `srv-input` — клиент драйверов через каталог `srv-dev`;
++- политика (раскладки, ускорение, автоповтор) — у потребителя;
++- SAS = Ctrl+Alt+Del, держатель назначается только init;
++- запись события 32 байта, кольцо 64 КиБ;
++- общее кольцо в `libnomad::ring`;
++- одно место `seat0`.

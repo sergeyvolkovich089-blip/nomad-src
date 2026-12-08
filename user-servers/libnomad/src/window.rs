@@ -1,0 +1,412 @@
+//! The frame-window manager: every mapping a server makes, in one place.
+//!
+//! The old kernel's `SYS_MAP`/`SYS_UNMAP` were keyed by physical frame
+//! and the pool handed out frame caps one at a time; nomad maps whole
+//! `FrameRangeKObj` ranges (`MEM_MAP`) and unmaps by virtual span
+//! (`MEM_UNMAP`). The servers' transport seams need exactly three
+//! operations — map a conveyed frame into a scratch window, unmap it,
+//! draw a fresh frame from the pool — so this manager owns:
+//!
+//! * a **bump frontier** for scratch windows (transient mappings of
+//!   client-conveyed frames: GIO buffers, name/stat frames), with
+//!   immediate reuse through a free list — the old disk server's
+//!   window discipline, generalized;
+//! * a **stable span registry** for permanent mappings (the boot
+//!   module windows, MMIO register files, DMA rings) that are never
+//!   bumped;
+//! * the **pool draw** (`MEM_ALLOC` + map) the fs server's
+//!   READ_WINDOW materialization needs.
+//!
+//! All kernel effects sit behind the [`WindowSys`] seam so the whole
+//! manager is host-testable (the fake records maps/unmaps as events).
+
+use crate::abi::CapKind;
+use crate::cap::{CapHandle, Rights};
+use crate::mem;
+use crate::SysResult;
+
+/// One managed mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    /// The window's virtual base.
+    pub va: u64,
+    /// The byte length (the frame range's whole coverage).
+    pub len: u64,
+    /// The frame range's cap handle (the mapping's authority).
+    pub frame: CapHandle,
+    /// Whether the mapping is pinned (stable span) or scratch.
+    pub pinned: bool,
+}
+
+/// Why a window operation refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowError {
+    /// The kernel refused; the code rides along.
+    Kernel(u32),
+    /// The scratch frontier is exhausted (too many live windows).
+    Exhausted,
+    /// The address is not a managed window.
+    NotFound,
+}
+
+/// The kernel-effect seam (the house rule: two implementations, the
+/// core logic knows neither).
+pub trait WindowSys {
+    /// `MEM_MAP(frame, as, va, rights)` — map a whole range.
+    fn map(&mut self, frame: CapHandle, va: u64, rights: Rights) -> Result<(), u32>;
+    /// `MEM_UNMAP(as, va, len)`.
+    fn unmap(&mut self, va: u64, len: u64) -> Result<(), u32>;
+    /// `MEM_ALLOC(pool, order)` — draw `2^order` contiguous frames.
+    fn alloc(&mut self, order: usize) -> Result<CapHandle, u32>;
+}
+
+/// The real adapter: nomad syscalls against this process's own AS cap.
+///
+/// The AS cap is the **conveyed** one (the boot tranche's
+/// `ROLE_SELF_AS`): the loader minted it with `CAP_MINT_INTO`, and a
+/// mint lands a *reference* — ownership never crosses processes — so
+/// every kernel resolve below runs against the **ref** table
+/// (`CAP_KIND_REF`). A process that holds its own AS cap as an owned
+/// handle (init, module 0) must drive `MEM_MAP` itself.
+pub struct RealWindowSys {
+    /// The process's own address-space cap (a tranche-conveyed ref).
+    pub as_cap: CapHandle,
+}
+
+impl WindowSys for RealWindowSys {
+    fn map(&mut self, frame: CapHandle, va: u64, rights: Rights) -> Result<(), u32> {
+        match mem::mem_map(frame, CapKind::Ref, self.as_cap, CapKind::Ref, va as usize, rights) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(c) => Err(c),
+        }
+    }
+
+    fn unmap(&mut self, va: u64, len: u64) -> Result<(), u32> {
+        // The kind-taking variant: the AS cap is a ref here (see the
+        // struct's docs — the kernel's no-fallback rule).
+        match mem::mem_unmap_kind(self.as_cap, CapKind::Ref, va as usize, len as usize) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(c) => Err(c),
+        }
+    }
+
+    fn alloc(&mut self, order: usize) -> Result<CapHandle, u32> {
+        match mem::mem_alloc(self_pool(), order) {
+            SysResult::Ok(h) => Ok(CapHandle(h)),
+            SysResult::Err(c) => Err(c),
+        }
+    }
+}
+
+// The real adapter's pool: set once at composition (the birthright
+// scan finds the pool cap; composition roots install it here).
+use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+static POOL: AtomicUsize = AtomicUsize::new(0);
+
+/// Installs the process's pool cap (composition root, once).
+pub fn set_pool(pool: CapHandle) {
+    POOL.store(pool.0, AtomicOrdering::Release);
+}
+
+/// Reads the installed pool cap.
+pub fn pool() -> CapHandle {
+    CapHandle(POOL.load(AtomicOrdering::Acquire))
+}
+
+fn self_pool() -> CapHandle {
+    pool()
+}
+
+/// The window manager itself: a bump frontier plus a free list, over
+/// the [`WindowSys`] seam.
+///
+/// The frontier starts at `base` (the composition root's choice — the
+/// loader reserves the low half of the placement arena for images and
+/// hands the server the rest) and grows toward `ceiling`. Unmapped
+/// scratch windows return to the free list; pinned spans never do.
+pub struct WindowManager<S: WindowSys> {
+    sys: S,
+    frontier: u64,
+    ceiling: u64,
+    free: [(u64, u64); MAX_WINDOWS],
+    free_len: usize,
+    mappings: [Option<Mapping>; MAX_WINDOWS],
+}
+
+/// The per-process window budget (fixed-size tables, no allocator on
+/// this path — the same discipline the servers' slot arenas hold).
+pub const MAX_WINDOWS: usize = 16;
+
+impl<S: WindowSys> WindowManager<S> {
+    /// A manager over `[base, ceiling)` with an empty free list.
+    pub fn new(sys: S, base: u64, ceiling: u64) -> Self {
+        Self {
+            sys,
+            frontier: base,
+            ceiling,
+            free: [(0, 0); MAX_WINDOWS],
+            free_len: 0,
+            mappings: [None; MAX_WINDOWS],
+        }
+    }
+
+    fn place(&mut self, len: u64) -> Result<u64, WindowError> {
+        // Best fit from the free list (exact match preferred; the list
+        // is short, linear scan is the honest cost).
+        let mut best: Option<usize> = None;
+        for (i, (_, flen)) in self.free[..self.free_len].iter().enumerate() {
+            if *flen >= len && best.map(|b| self.free[b].1 > *flen).unwrap_or(true) {
+                best = Some(i);
+            }
+        }
+        if let Some(i) = best {
+            let (va, flen) = self.free[i];
+            if flen == len {
+                self.free[i] = self.free[self.free_len - 1];
+                self.free_len -= 1;
+            } else {
+                self.free[i].0 = va + len;
+                self.free[i].1 = flen - len;
+            }
+            return Ok(va);
+        }
+        if self.frontier + len > self.ceiling {
+            return Err(WindowError::Exhausted);
+        }
+        let va = self.frontier;
+        self.frontier += len;
+        Ok(va)
+    }
+
+    fn release(&mut self, va: u64, len: u64) {
+        if self.free_len < MAX_WINDOWS {
+            self.free[self.free_len] = (va, len);
+            self.free_len += 1;
+        }
+        // A full free list simply forgets the span (the frontier
+        // keeps growing; the ceiling is the budget).
+    }
+
+    fn record(&mut self, m: Mapping) -> Result<(), WindowError> {
+        for slot in self.mappings.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(m);
+                return Ok(());
+            }
+        }
+        Err(WindowError::Exhausted)
+    }
+
+    /// Maps a conveyed frame as a scratch window (read-write unless
+    /// `rights` narrows): the transient mappings the dispatchers'
+    /// frame plumbing needs. Returns the window.
+    pub fn map_scratch(
+        &mut self,
+        frame: CapHandle,
+        pages: u64,
+        rights: Rights,
+    ) -> Result<Mapping, WindowError> {
+        let len = pages * 4096;
+        let va = self.place(len)?;
+        self.sys.map(frame, va, rights).map_err(WindowError::Kernel)?;
+        let m = Mapping {
+            va,
+            len,
+            frame,
+            pinned: false,
+        };
+        self.record(m)?;
+        Ok(m)
+    }
+
+    /// Maps a frame as a pinned span (module windows, MMIO register
+    /// files, DMA rings): never reused, unmapped only by address.
+    pub fn map_pinned(
+        &mut self,
+        frame: CapHandle,
+        pages: u64,
+        rights: Rights,
+    ) -> Result<Mapping, WindowError> {
+        let len = pages * 4096;
+        let va = self.place(len)?;
+        self.sys.map(frame, va, rights).map_err(WindowError::Kernel)?;
+        let m = Mapping {
+            va,
+            len,
+            frame,
+            pinned: true,
+        };
+        self.record(m)?;
+        Ok(m)
+    }
+
+    /// Unmaps the window at `va` (either kind); its span returns to
+    /// the free list (scratch) or is forgotten (pinned).
+    pub fn unmap(&mut self, va: u64) -> Result<Mapping, WindowError> {
+        let idx = self
+            .mappings
+            .iter()
+            .position(|m| m.map(|m| m.va == va).unwrap_or(false))
+            .ok_or(WindowError::NotFound)?;
+        let m = self.mappings[idx].take().expect("position checked");
+        self.sys.unmap(m.va, m.len).map_err(WindowError::Kernel)?;
+        if !m.pinned {
+            self.release(m.va, m.len);
+        }
+        Ok(m)
+    }
+
+    /// Looks a window up by address (the share-ledger queries).
+    pub fn find(&self, va: u64) -> Option<Mapping> {
+        self.mappings
+            .iter()
+            .find_map(|m| m.filter(|m| m.va <= va && va < m.va + m.len))
+    }
+
+    /// Draws a fresh frame from the pool and maps it read-write (the
+    /// READ_WINDOW materialization path). The caller holds the frame
+    /// cap (the mint source for the read-only sub-window grants).
+    pub fn draw_frame(&mut self, pages: u64) -> Result<(Mapping, CapHandle), WindowError> {
+        let order = order_for(pages);
+        let frame = self.sys.alloc(order).map_err(WindowError::Kernel)?;
+        let m = self.map_scratch(frame, 1 << order, Rights::READ.union(Rights::WRITE))?;
+        Ok((m, frame))
+    }
+
+    /// The frontier's current position (diagnostics).
+    pub fn frontier(&self) -> u64 {
+        self.frontier
+    }
+}
+
+/// The allocation order covering `pages` (whole frames, order ceil).
+pub const fn order_for(pages: u64) -> usize {
+    let mut order = 0;
+    let mut need = 1u64;
+    while need < pages {
+        need <<= 1;
+        order += 1;
+    }
+    order
+}
+
+// ---------------------------------------------------------------------------
+// Host tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fake: records effects, never refuses (refusal paths are
+    /// the real kernel's business; the manager's own limits are the
+    /// tested part).
+    struct FakeSys {
+        maps: Vec<(u64, u64, u32)>,
+        unmaps: Vec<(u64, u64)>,
+        allocs: usize,
+    }
+
+    impl FakeSys {
+        fn new() -> Self {
+            Self {
+                maps: Vec::new(),
+                unmaps: Vec::new(),
+                allocs: 0,
+            }
+        }
+    }
+
+    impl WindowSys for FakeSys {
+        fn map(&mut self, frame: CapHandle, va: u64, rights: Rights) -> Result<(), u32> {
+            self.maps.push((frame.0 as u64, va, rights.0 as u32));
+            Ok(())
+        }
+        fn unmap(&mut self, va: u64, len: u64) -> Result<(), u32> {
+            self.unmaps.push((va, len));
+            Ok(())
+        }
+        fn alloc(&mut self, _order: usize) -> Result<CapHandle, u32> {
+            self.allocs += 1;
+            Ok(CapHandle(0x3000 + self.allocs))
+        }
+    }
+
+    fn manager() -> WindowManager<FakeSys> {
+        WindowManager::new(FakeSys::new(), 0x1000_0000, 0x1100_0000)
+    }
+
+    #[test]
+    fn scratch_windows_reuse_their_spans() {
+        let mut w = manager();
+        let a = w.map_scratch(CapHandle(1), 2, Rights::READ.union(Rights::WRITE)).unwrap();
+        let b = w.map_scratch(CapHandle(2), 1, Rights::READ).unwrap();
+        assert_eq!(a.va, 0x1000_0000);
+        assert_eq!(b.va, 0x1000_2000);
+        // Unmap the first: its span is the best fit for the next
+        // same-size window.
+        let m = w.unmap(a.va).unwrap();
+        assert_eq!(m.len, 8192);
+        let c = w.map_scratch(CapHandle(3), 2, Rights::READ).unwrap();
+        assert_eq!(c.va, a.va);
+        // The free list preferred reuse over frontier growth.
+        assert_eq!(w.frontier(), 0x1000_3000);
+    }
+
+    #[test]
+    fn pinned_spans_do_not_return() {
+        let mut w = manager();
+        let p = w.map_pinned(CapHandle(9), 1, Rights::READ).unwrap();
+        assert!(p.pinned);
+        w.unmap(p.va).unwrap();
+        let c = w.map_scratch(CapHandle(3), 1, Rights::READ).unwrap();
+        // A pinned span's VA never comes back.
+        assert_ne!(c.va, p.va);
+        assert_eq!(w.find(p.va), None);
+    }
+
+    #[test]
+    fn find_covers_the_span() {
+        let mut w = manager();
+        let m = w.map_pinned(CapHandle(7), 4, Rights::READ).unwrap();
+        assert_eq!(w.find(m.va).map(|x| x.frame), Some(CapHandle(7)));
+        assert_eq!(w.find(m.va + 4096 * 3 + 123).map(|x| x.frame), Some(CapHandle(7)));
+        assert_eq!(w.find(m.va + 4096 * 4), None);
+        assert_eq!(w.find(m.va - 1), None);
+    }
+
+    #[test]
+    fn draw_frame_allocates_and_maps() {
+        let mut w = manager();
+        let (m, frame) = w.draw_frame(1).unwrap();
+        assert_eq!(frame, CapHandle(0x3001));
+        assert_eq!(m.frame, frame);
+        assert_eq!(w.sys.allocs, 1);
+        // Two pages round up to order 1.
+        let (_, f2) = w.draw_frame(2).unwrap();
+        assert_eq!(f2, CapHandle(0x3002));
+    }
+
+    #[test]
+    fn order_for_rounds_up() {
+        assert_eq!(order_for(1), 0);
+        assert_eq!(order_for(2), 1);
+        assert_eq!(order_for(3), 2);
+        assert_eq!(order_for(5), 3);
+    }
+
+    #[test]
+    fn exhaustion_is_honest() {
+        let mut w = WindowManager::new(FakeSys::new(), 0x1000, 0x3000);
+        // Budget 0x2000 (two pages): two 1-page windows fit, the
+        // third refuses.
+        assert!(w.map_scratch(CapHandle(1), 1, Rights::READ).is_ok());
+        assert!(w.map_scratch(CapHandle(2), 1, Rights::READ).is_ok());
+        assert_eq!(
+            w.map_scratch(CapHandle(3), 1, Rights::READ).err(),
+            Some(WindowError::Exhausted)
+        );
+        // Unknown address: NotFound.
+        assert_eq!(w.unmap(0xDEAD_0000).err(), Some(WindowError::NotFound));
+    }
+}

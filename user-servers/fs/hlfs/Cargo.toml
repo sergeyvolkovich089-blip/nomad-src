@@ -1,0 +1,10 @@
+[package]
+name = "hlfs"
+version = "0.2.0"
+edition = "2021"
+description = "HLFS core (no_std): disk format, CRC32C, objects, cluster groups, read path, mkfs, fsck L0"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["std"]
+std = []

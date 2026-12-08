@@ -1,0 +1,34 @@
+//! # hlfs — ядро файловой системы HLFS (версия 0.2)
+//!
+//! Спецификация: `HLFS-spec-0.2.md`, раздел 3.4: одна `no_std`-библиотека
+//! со всей логикой формата. M0: формат, CRC32C, SipHash-1-3, головы
+//! (полная `HLH1` / мини `HLS1` в блоках `HLP1`), групповые заголовки
+//! `HLG1` с per-page CRC, каталоги (resident + цепочки `HLD1`), таблица
+//! объектов `HLT1`, трейт `BlockDevice`, mkfs, монтирование и путь чтения.
+//!
+//! M2: журнал WAL (§4.9 — транзакции `HLJD`/`HLJC`, ordered-коммит,
+//! групповой коммит, ленивый checkpoint, воспроизведение при монтировании),
+//! аллокатор AG (§4.8 — B+tree по LBA `HLAL` и по размеру `HLAS`,
+//! best-fit, слияние соседей), путь записи `create`/`write`/`remove`/
+//! `commit` (перезапись — копия при записи, инварианты I1–I7), fsck
+//! уровня 2 и стенд внедрения сбоев `CrashDevice` (§10.1).
+//!
+//! Хеш-дерево, `COMMIT`-версии и `имя;N` — M3 (§11 спецификации).
+
+#![no_std]
+#[cfg(feature = "std")]
+extern crate std;
+extern crate alloc;
+
+pub mod block;
+pub mod consts;
+pub mod crc32c;
+pub mod err;
+pub mod format;
+pub mod allocator;
+pub mod fsck;
+pub mod journal;
+pub mod mkfs;
+pub mod ops;
+pub mod sip;
+pub mod volume;

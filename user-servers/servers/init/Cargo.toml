@@ -1,0 +1,65 @@
+[package]
+name = "srv-init"
+version = "0.1.0"
+edition.workspace = true
+description = "SRV.Sys.Init — the root task: the machine's process keeper and the spawner of user-level servers"
+
+[features]
+# The bare-metal root-task binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = ["dep:authabi", "dep:devabi", "dep:fs", "dep:netsockabi", "dep:permabi", "dep:timerabi", "dep:platabi", "dep:inputabi"]
+# The stand guests (BRIEF-5 §4, the `build-bundle` step's own words):
+# the features embed the guest's bundled images and facts pages —
+# enabled only by `tools/build-bundle` (which writes the image files
+# first); host builds never see them.
+guest-a = ["boot"]
+toolchain-smoke = ["guest-a"]
+guest-b = ["boot"]
+guest-usb = ["boot", "dep:pci"]
+# The console stand (stage 6): PS/2 → srv-input → lwsyslogin, local auth.
+guest-console = ["boot"]
+
+[[bin]]
+name = "srv-init"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+# The userspace funnel: every kernel effect of the spawn path and the
+# keeper loop rides it (the loader pipeline, the supervision binds).
+nomad = { package = "libnomad", path = "../../libnomad" }
+
+# The frozen facts reader (the root's own `init.*` policy window — the
+# same module-form VarTable every server's facts reader parses).
+# Host-only for now: the crate is not `no_std` (its types are
+# core-compatible; the one-line fix belongs to its owner), and the
+# boot binary's v1 path never reads a config window — PORT.md carries
+# the note.
+authabi = { package = "mimoza-authabi", path = "../../abi/authabi", optional = true }
+netsockabi = { package = "mimoza-netsockabi", path = "../../abi/netsockabi", optional = true }
+timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi", optional = true }
+# BRIEF-6's claim-plane vocabulary: the registry door's brand (`devs`),
+# the driver doors' word (`drvs`), the NIC row's ECAM id encoding and
+# the class words (the stand's wiring mints and joins by them).
+devabi = { package = "mimoza-devabi", path = "../../abi/devabi", optional = true }
+# The FS chain's own wiring words (the spine round): the FS door's
+# mint brand (`fses` — srv-link's connect grant, the library files'
+# road) and the perm gate's word (`pgsv` — srv-exec's consult lane).
+fs = { package = "mimoza-fs", path = "../../abi/fs", optional = true }
+permabi = { package = "mimoza-permabi", path = "../../abi/permabi", optional = true }
+platabi = { package = "mimoza-platabi", path = "../../abi/platabi", optional = true }
+inputabi = { package = "mimoza-inputabi", path = "../../abi/inputabi", optional = true }
+pci = { package = "mimoza-pci", path = "../../abi/pcicfg", default-features = false, optional = true }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }
+
+# The lib's unit tests read the same ABI crates the boot binary does.
+[dev-dependencies]
+authabi = { package = "mimoza-authabi", path = "../../abi/authabi" }
+netsockabi = { package = "mimoza-netsockabi", path = "../../abi/netsockabi" }
+timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi" }
+gio = { package = "mimoza-gio", path = "../../abi/gio" }
+devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+fs = { package = "mimoza-fs", path = "../../abi/fs" }
+permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }

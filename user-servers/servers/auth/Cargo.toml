@@ -1,0 +1,87 @@
+[package]
+name = "srv-auth"
+version = "0.1.0"
+edition.workspace = true
+
+[features]
+# The bare-metal server binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = ["dep:gio", "dep:platabi", "dep:devabi", "dep:libdevice"]
+
+[[bin]]
+name = "srv-auth"
+path = "src/main.rs"
+required-features = ["boot"]
+
+# The reference AUTHR server's thin boot binary (BRIEF-5 §4: the
+# tranche, the NSOCK listen wing on 8899, the bump heap — the host
+# module `src/authrem.rs` is the server itself).
+[[bin]]
+name = "authrem"
+path = "src/bin/authrem.rs"
+required-features = ["boot"]
+
+# The reference KDC's thin boot binary (BRIEF-5 §4: the same shape on
+# port 88 over `src/kdcref.rs`).
+[[bin]]
+name = "kdcref"
+path = "src/bin/kdcref.rs"
+required-features = ["boot"]
+
+# The smoke client (BRIEF-5 §4: LOGON sergey/s3cret → the verdict
+# marker through drv-serial to COM1 — the QEMU smoke's observable
+# signal).
+[[bin]]
+name = "smoke-auth"
+path = "src/bin/smoke-auth.rs"
+required-features = ["boot"]
+
+[dependencies]
+# The remote-auth crypto (AUTH-REMOTE-DESIGN §3): HMAC-SHA-384/256,
+# PBKDF2 (string2key), HKDF (the AUTHR session word), AES-256 (the
+# RFC 8009 enctype-20 encryption). RustCrypto, no_std. The none-target
+# build compiles the soft backend (the `aes_force_soft` cfg — see the
+# workspace `.cargo/config.toml`): the AES-NI autodetect wing trips the
+# rustc-LLVM splitter bug the root Cargo.toml's sha2 note pins, and a
+# kernel-side binary carries no CPU-feature dependency anyway.
+hmac = { version = "0.12", default-features = false }
+# The post-quantum wing: ML-KEM-768 (FIPS 203) via the audited
+# RustCrypto implementation (no_std; `alloc` only for its Key types'
+# box-free Array internals — see pq.rs's own note: the first draft
+# hand-wrote the whole construction in-tree, verified component-wise
+# against FIPS 202's own vectors (Keccak, NTT algebra, codec), but
+# the K-PKE keygen composition never reached byte agreement with the
+# reference — the wing rides the audited crate, the draft stays in
+# git history, and the lesson lands in the report).
+ml-kem = { version = "0.3", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }
+pbkdf2 = { version = "0.12", default-features = false }
+hkdf = { version = "0.12", default-features = false }
+aes = { version = "0.8", default-features = false }
+nomad = { package = "libnomad", path = "../../libnomad" }
+authabi = { package = "mimoza-authabi", path = "../../abi/authabi" }
+authcore = { path = "../authcore" }
+# The AUTHR wire (the remote-credential protocol).
+authrabi = { package = "mimoza-authrabi", path = "../../abi/authrabi" }
+# The datagram-socket protocol (the client half of the socket plane —
+# netpool.rs).
+netsockabi = { package = "mimoza-netsockabi", path = "../../abi/netsockabi" }
+# The Kerberos wire (RFC 4120's subset — the KDC round's codec).
+krbabi = { package = "mimoza-krbabi", path = "../../abi/krbabi" }
+# The frozen facts reader (the `auth.*` window). The crate is `no_std`
+# since iteration 2 — the reader rides the common dependencies now (the
+# target reads the `ROLE_CONFIG` window since the remote round).
+boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }
+# The GIO-stream ABI (the smoke client's serial marker write — the
+# drv-serial lane's own words).
+gio = { package = "mimoza-gio", path = "../../abi/gio", optional = true }
+# The smoke binary's platform roles (rtc timestamp, power-off epilogue).
+platabi = { package = "mimoza-platabi", path = "../../abi/platabi", optional = true }
+# The smoke binary's claim road to the serial port: CLAIM_CLASS(stream)
+# at SRV.Dev's door (the device manager spawns the driver on demand).
+devabi = { package = "mimoza-devabi", path = "../../abi/devabi", optional = true }
+# The device object API: the catalog (the `console` by name), the
+# stream, the clock and power objects.
+libdevice = { path = "../../libdevice", optional = true }
+
+

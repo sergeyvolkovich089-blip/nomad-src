@@ -1,0 +1,3281 @@
+//! The entry loop and the FS_ABI dispatcher (docs/fs-abi-v2.md): one
+//! decoded request → one encoded reply, over the seams. The loop and
+//! the register plumbing live here; everything decidable — the word
+//! validation, the session policy, the frame plumbing, the batch
+//! stepping, the window materialization — happens in
+//! [`FsServer::serve`], host-tested above the fake kernel.
+//!
+//! ## The message round trip (the ring transport)
+//!
+//! A client's request rides its conversation ring: the four FS data
+//! words in the ring slot's `r2..r5`, the transferred capabilities on
+//! the doorbell's cap train (`caps[0]` the frame, `caps[1]` the async
+//! completion endpoint — the train moved them into the server's own
+//! table). The reply overwrites the request's in-out slot: `r0` rides
+//! `regs.r[0]` (the transport's own word — always 0 here, the FS
+//! status rides `data[1]`), the four data words `regs.r[1..5]`, the
+//! reply caps `regs.r[5..9]` — a READ_WINDOW success carries its
+//! window cap in reply caps[0] (the train moves it back), every other
+//! slot void.
+//!
+//! ## The async delivery contract (the §7 correction)
+//!
+//! `IPC_SEND` on a full channel blocks the sender (the kernel's
+//! rendezvous rule). A single-threaded server therefore cannot send
+//! completions before replying: the ring's caller is parked awaiting
+//! the DONE word, nobody drains the completion endpoint, and the
+//! server deadlocks mid-request. The async BATCH rides **NOTIFY
+//! delivery** instead: the client fire-and-forgets the request (a
+//! `ClientSession::send` at the service doorbell — the parked server
+//! takes it immediately), then drains its completion endpoint; the
+//! server executes, sends one completion per entry (the requester is
+//! draining its endpoint in a loop — a full channel may park the
+//! server between two completions, never past the client's next
+//! recv), and parks again. A REQ-delivered BATCH with the ASYNC flag
+//! set is the deadlock shape and answers `FS_E_BAD_OPCODE`; it
+//! returns per the spec's literal table the day the kernel grows a
+//! non-blocking endpoint enqueue (the open seam, fs-abi-v2.md §7).
+//!
+//! ## The clock
+//!
+//! `now_ms` is injected (nvfs's discipline): the host tests pass
+//! synthetic times; the run loop's clock is the **timer connect**
+//! (план #6, 2026-11-15): the loader's `tsrv` grant, discovered by
+//! brand in main.rs, and one `TIME_NOW` CALL per served invocation —
+//! monotone milliseconds since boot, real time at last (mtimes stop
+//! being call counters). Absent connect or a refused dialogue — the
+//! synthetic tick (the old contract, a documented degradation):
+//! the seam still takes time as a parameter, so the swap was one
+//! field plus the wiring.
+
+use alloc::format;
+use alloc::vec::Vec;
+use alloc::string::String;
+
+use fs::{
+    Reply, FS_BATCH_FLAG_ASYNC, FS_E_BAD_HANDLE, FS_E_BAD_OPCODE, FS_E_BAD_PATH, FS_E_BOUNDS,
+    FS_E_BUSY, FS_E_IO, FS_E_NAME_TOO_LONG, FS_KIND_SYMLINK, FS_OP_BATCH, FS_OP_CLOSE,
+    FS_OP_CREATE, FS_OP_DUP, FS_OP_EVENTS, FS_OP_FSYNC, FS_OP_GETATTR, FS_OP_OPEN,
+    FS_OP_OPENAT, FS_OP_OPEN_BUF, FS_OP_READ, FS_OP_READ_WINDOW, FS_OP_READDIR, FS_OP_REMOVE,
+    FS_OP_RENAME, FS_OP_SETATTR, FS_OP_SETTIME, FS_OP_STAT, FS_OP_STATVFS, FS_OP_TRUNCATE,
+    FS_OP_WALK, FS_OP_WATCH, FS_OP_WRITE, FS_OP_XGET, FS_OP_XLIST, FS_OP_XREMOVE, FS_OP_XSET,
+    VOID_CAP,
+};
+
+
+use crate::server::{Vfs, R_ALL};
+use crate::transport::KernelSeam;
+use crate::media::{self, Media};
+
+/// The invocation the ring's REQ word hands the handler: a live reply
+/// lane exists (the session's in-out slot), so the async BATCH's
+/// deadlock shape refuses. The value is the tests' own marker (a
+/// non-void, non-zero word — see [`Invocation::call`]).
+const REPLY_LANE_LIVE: u64 = 0x999;
+
+// ---------------------------------------------------------------------------
+// The invocation
+// ---------------------------------------------------------------------------
+
+/// The invocation message the server sees, unpacked into the
+/// protocol's payload shapes (the dev shim's twin).
+pub struct Invocation {
+    /// The caller's brand (`r0` — the raw return word of the blocking
+    /// call; not part of `MsgRegs`, which spans `r1..r10`).
+    pub brand: u64,
+    /// The resume capability id (`r10`) — the reply's route back.
+    /// `VOID_CAP` marks a SEND-delivered invocation: no reply exists,
+    /// only completions (the async delivery contract above).
+    pub resume_cap: u64,
+    /// The request's four data slots (`r2..r5`).
+    pub data: [u64; 4],
+    /// The request's four capability ids in the server's space
+    /// (`r6..r9`): caps[0] the frame, caps[1] the completion endpoint.
+    pub caps: [u64; 4],
+}
+
+impl Invocation {
+    /// Unpacks a delivered register file (`m.r` — logical `r1..r10`).
+    pub fn unpack(regs: &[u64; 10], brand: u64) -> Self {
+        Self {
+            brand,
+            resume_cap: regs[9],
+            data: [regs[1], regs[2], regs[3], regs[4]],
+            caps: [regs[5], regs[6], regs[7], regs[8]],
+        }
+    }
+
+    /// Decodes the FS request from the payload.
+    pub fn request(&self) -> fs::Request {
+        fs::Request::decode(&self.data, &self.caps)
+    }
+
+    /// Builds a CALL-shaped invocation (the tests' and the loop's
+    /// form).
+    pub fn call(brand: u64, data: [u64; 4], caps: [u64; 4]) -> Self {
+        Self { brand, resume_cap: REPLY_LANE_LIVE, data, caps }
+    }
+    /// Builds a SEND-shaped invocation (no resume capability — the
+    /// async delivery contract).
+    pub fn send_delivered(brand: u64, data: [u64; 4], caps: [u64; 4]) -> Self {
+        Self { brand, resume_cap: VOID_CAP, data, caps }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The policy
+// ---------------------------------------------------------------------------
+
+/// The brand policy — who may be heard at all. Init's mint-time wiring
+/// is the real answer (the mint encodes the rights); until that seam
+/// lands, the composition root picks: the demo policy registers every
+/// first-seen brand with full rights, the locked policy refuses every
+/// brand the Vfs does not already know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    /// Register a session for a first-seen brand.
+    pub auto_register: bool,
+    /// The rights mask an auto-registered session gets.
+    pub default_rights: u32,
+}
+
+impl Policy {
+    /// Every first-seen brand serves with full rights (the demo boot).
+    pub const DEMO: Policy = Policy { auto_register: true, default_rights: R_ALL };
+    /// Only pre-registered brands serve (Init's wiring owns the table).
+    pub const LOCKED: Policy = Policy { auto_register: false, default_rights: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// The server
+// ---------------------------------------------------------------------------
+
+/// The default budget on outstanding materialized READ_WINDOW pages
+/// (plan #15, 2026-11-15): one MiB. `MEM_ALLOC` has no free, so
+/// every materialized page is spent for the server's life — the
+/// named budget turns "the pool runs dry and uninvolved clients see
+/// `FS_E_IO`" into "the caller hears `FS_E_BUSY` at the limit".
+pub const DEFAULT_WINDOW_BUDGET_PAGES: u64 = 256;
+
+/// The FS server: the VFS core, the kernel seam, and the brand policy
+/// — everything the loop needs, nothing the wire says.
+pub struct FsServer<K: KernelSeam> {
+    /// The transport-free core (docs/fs-abi-v2.md §5).
+    pub vfs: Vfs,
+    /// The kernel effects (frames, windows, completions).
+    pub kernel: K,
+    pub media: Media,
+    media_connect: Option<alloc::boxed::Box<media::Connect>>,
+    policy: Policy,
+    /// The synthetic clock: one tick per served invocation (replaced
+    /// by the srv-timer wiring — see the module docs).
+    tick: u64,
+    /// The named budget on outstanding materialized READ_WINDOW pages
+    /// (plan #15) and its running spend. Minted (module) windows cost
+    /// nothing — the module's pages were already the file.
+    window_budget_pages: u64,
+    window_outstanding_pages: u64,
+    next_link_brand: u64,
+    link_sessions: alloc::collections::BTreeSet<u64>,
+    file_windows: alloc::collections::BTreeMap<(crate::server::FileCacheKey, u64), (u64, u64)>,
+    image_pages: alloc::collections::BTreeMap<(crate::server::FileCacheKey, u64, u64, u64), u64>,
+    /// The timer connect's endpoint cap (план #6): `None` — the
+    /// synthetic tick (no connect on this machine, or the loader
+    /// granted none — a documented degradation, not a failure).
+    timer_ep: Option<u64>,
+    /// The timer dialogue's correlation tag.
+    timer_tag: u64,
+}
+
+impl<K: KernelSeam> FsServer<K> {
+    /// Composes the core, the seam, and the policy.
+    pub fn new(vfs: Vfs, kernel: K, policy: Policy) -> Self {
+        Self {
+            vfs,
+            kernel,
+            media: Media::default(),
+            media_connect: None,
+            policy,
+            tick: 0,
+            window_budget_pages: DEFAULT_WINDOW_BUDGET_PAGES,
+            window_outstanding_pages: 0,
+            next_link_brand: 1 << 40,
+            link_sessions: alloc::collections::BTreeSet::new(),
+            file_windows: alloc::collections::BTreeMap::new(),
+            image_pages: alloc::collections::BTreeMap::new(),
+            timer_ep: None,
+            timer_tag: 0,
+        }
+    }
+
+    /// The timer connect (план #6): the loader's `tsrv` grant's
+    /// endpoint cap. `None` — the synthetic tick.
+    pub fn set_timer(&mut self, ep: Option<u64>) {
+        self.timer_ep = ep;
+    }
+
+    pub fn set_media_connector(&mut self, connect: impl FnMut(u64, usize) -> Result<media::Device, u64> + 'static) {
+        self.media_connect = Some(alloc::boxed::Box::new(connect));
+    }
+
+    /// The mutation plane's clock. The ladder (the audit's own order):
+    /// the kernel's `SYS_TIME_NOW` first (one syscall — the hot path's
+    /// fast lane; the kernel's clock is the same word srv-auth's
+    /// window check reads), the timer connect second (the old world's
+    /// roundtrip — the fallback when the kernel's clock refuses), the
+    /// synthetic tick last (the host tests' own clock). A refused step
+    /// falls to the next for THIS invocation — a degraded clock beats
+    /// no clock, and the refusal is not the mutation's failure.
+    fn now_ms(&mut self) -> u64 {
+        if let Some(ns) = self.kernel.kernel_time_now() {
+            return ns / 1_000_000;
+        }
+        let Some(ep) = self.timer_ep else {
+            return self.next_tick();
+        };
+        let tag = self.timer_tag;
+        self.timer_tag = self.timer_tag.wrapping_add(1);
+        let (raw, data, _caps) = self.kernel.call(
+            ep,
+            &[timerabi::TIMER_OP_TIME_NOW, tag, 0, 0],
+            &[VOID_CAP; 4],
+        );
+        if raw == 0 {
+            let reply = timerabi::Reply::decode(&data);
+            if reply.tag == tag && reply.status == timerabi::TIMER_OK {
+                return reply.now / 1_000_000;
+            }
+        }
+        // A stolen invocation's re-check is not ours to invent: the
+        // synthetic tick answers honestly (time between invocations
+        // is unknown — 1 ms is the floor, not a lie about ordering).
+        self.next_tick()
+    }
+
+    /// The window page budget (plan #15): Init's wiring word, not a
+    /// wire op — a small machine may want it small, a big one large.
+    pub fn set_window_budget(&mut self, pages: u64) {
+        self.window_budget_pages = pages;
+    }
+
+    /// The synthetic clock's next word.
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    /// Serves one delivered invocation: unpack, dispatch, encode —
+    /// the whole server behavior minus the register-file plumbing,
+    /// host-tested. The reply is dropped by the run loop for a
+    /// SEND-delivered invocation (no resume capability exists; the
+    /// completions were the answer).
+    pub fn handle(&mut self, invocation: &Invocation) -> ([u64; 4], [u64; 4]) {
+        let now = self.now_ms();
+        let reply = self.serve(invocation, now);
+        let (mut data, mut caps) = ([0u64; 4], [VOID_CAP; 4]);
+        reply.encode(&mut data, &mut caps);
+        (data, caps)
+    }
+
+    /// The dispatcher: one request → one reply, the frame plumbing
+    /// included. `now_ms` is the injected time.
+    pub fn serve(&mut self, inv: &Invocation, now_ms: u64) -> Reply {
+        let req = inv.request();
+        let brand = inv.brand;
+        if fs::is_media_opcode(req.opcode) {
+            return self.serve_media(inv, req, now_ms);
+        }
+
+        // The brand gate: a known session, the policy's registration,
+        // or the honest refusal.
+        if !self.vfs.has_session(brand) {
+            if !self.policy.auto_register {
+                return Reply::err(req.tag, FS_E_BAD_HANDLE);
+            }
+            self.vfs.register_session(
+                brand,
+                &format!("brand:{brand:x}"),
+                self.policy.default_rights,
+            );
+        }
+
+        // The word-level shape check (known opcode, frame present
+        // where the op needs one, terminated inline paths, kinds and
+        // flags in range) — before any kernel effect.
+        if let Err(status) = req.validate() {
+            return Reply::err(req.tag, status);
+        }
+
+        let async_mode =
+            req.opcode == FS_OP_BATCH && req.handle & FS_BATCH_FLAG_ASYNC != 0;
+
+        // The delivery contract: async BATCH rides SEND delivery; a
+        // CALL-delivered async BATCH is the deadlock shape (§7).
+        if async_mode && inv.resume_cap != VOID_CAP {
+            return Reply::err(req.tag, FS_E_BAD_OPCODE);
+        }
+        // And SEND delivery carries exactly the async BATCH: anything
+        // else arriving fire-and-forget has no reply route and no
+        // completion endpoint — not executed, not guessed.
+        if inv.resume_cap == VOID_CAP && !async_mode {
+            return Reply::err(req.tag, FS_E_BAD_OPCODE);
+        }
+
+        match req.opcode {
+            FS_OP_OPEN => self.op_open(req.tag, brand, &req.path),
+            FS_OP_OPEN_BUF => self.op_open_buf(req.tag, brand, req.frame_cap),
+            FS_OP_READ => self.op_read(req.tag, brand, req.handle, req.offset, req.frame_cap),
+            FS_OP_WRITE | fs::FS_OP_WRITE_BUF => self.op_write(brand, &req, now_ms),
+            FS_OP_CLOSE => match self.vfs.close(brand, req.handle) {
+                Ok(()) => Reply::ok(req.tag, 0, 0),
+                Err(e) => Reply::err(req.tag, e),
+            },
+            FS_OP_WALK => self.op_walk(req.tag, brand, req.handle, req.frame_cap),
+            FS_OP_STAT => self.op_stat(req.tag, brand, req.handle, req.frame_cap),
+            FS_OP_READDIR => self.op_readdir(req.tag, brand, req.handle, req.offset, req.frame_cap),
+            FS_OP_CREATE => {
+                self.op_create(req.tag, brand, req.handle, req.offset, req.frame_cap, now_ms)
+            }
+            FS_OP_REMOVE => match self.vfs.remove(brand, req.handle, now_ms) {
+                Ok(()) => Reply::ok(req.tag, 0, 0),
+                Err(e) => Reply::err(req.tag, e),
+            },
+            FS_OP_READ_WINDOW => self.op_read_window(req.tag, brand, req.handle, req.offset, false),
+            fs::FS_OP_IMAGE_WINDOW => self.op_read_window(req.tag, brand, req.handle, 0, true),
+            fs::FS_OP_CLONE_READ_SESSION => self.op_clone_session(req.tag, brand, true),
+            fs::FS_OP_CLONE_SESSION => self.op_clone_session(req.tag, brand, false),
+            fs::FS_OP_CACHE_PAGE => self.op_cache_page(req.tag, brand, req.handle, req.offset),
+            FS_OP_BATCH => self.op_batch(inv, async_mode, now_ms),
+            // v3 — the POSIX primitives row (docs/fs-abi-v2.md §11):
+            // the same frame plumbing, six more shapes.
+            FS_OP_OPENAT => self.op_openat(req.tag, brand, req.handle, req.frame_cap),
+            FS_OP_RENAME => self.op_rename(req.tag, brand, req.handle, req.offset, req.frame_cap, now_ms),
+            FS_OP_TRUNCATE => match self.vfs.truncate(brand, req.handle, req.offset, now_ms) {
+                Ok(()) => Reply::ok(req.tag, 0, 0),
+                Err(e) => Reply::err(req.tag, e),
+            },
+            FS_OP_DUP => match self.vfs.dup(brand, req.handle) {
+                Ok(handle) => Reply::ok(req.tag, handle, 0),
+                Err(e) => Reply::err(req.tag, e),
+            },
+            FS_OP_FSYNC => match self.vfs.fsync(brand, req.handle) {
+                Ok(()) => Reply::ok(req.tag, 0, 0),
+                Err(e) => Reply::err(req.tag, e),
+            },
+            FS_OP_STATVFS => self.op_statvfs(req.tag, brand, req.handle, req.frame_cap),
+            // v4 — the attribute plane (HLFS-spec ЗВ-5): the same
+            // frame plumbing, seven more shapes. GETATTR answers a
+            // frame (STAT's own shape); SETATTR/SETTIME read their
+            // request records out of the conveyed frame; the xattr row
+            // rides the frame both ways (XSET's offset word carries
+            // the flags and the value's length).
+            FS_OP_GETATTR => self.op_getattr(req.tag, brand, req.handle, req.frame_cap),
+            FS_OP_SETATTR => self.op_setattr(req.tag, brand, req.handle, req.frame_cap, now_ms),
+            FS_OP_SETTIME => self.op_settime(req.tag, brand, req.handle, req.frame_cap, now_ms),
+            FS_OP_XGET => self.op_xget(req.tag, brand, req.handle, req.frame_cap),
+            FS_OP_XSET => {
+                self.op_xset(req.tag, brand, req.handle, req.offset, req.frame_cap, now_ms)
+            }
+            FS_OP_XLIST => self.op_xlist(req.tag, brand, req.handle, req.frame_cap),
+            FS_OP_XREMOVE => self.op_xremove(req.tag, brand, req.handle, req.frame_cap, now_ms),
+            // v5 — the event plane (HLFS-spec ЗВ-3): WATCH mints the
+            // subscription (the mask rides the offset word), EVENTS
+            // drains its queue a page at a time (the cursor rides the
+            // offset word, the records ride the reply frame).
+            FS_OP_WATCH => match self.vfs.watch(brand, req.handle, req.offset) {
+                Ok((watch, cursor)) => Reply::ok(req.tag, watch, cursor),
+                Err(e) => Reply::err(req.tag, e),
+            },
+            FS_OP_EVENTS => {
+                self.op_events(req.tag, brand, req.handle, req.offset, req.frame_cap)
+            }
+            // Unreachable past validate()'s known-opcode gate.
+            _ => Reply::err(req.tag, FS_E_BAD_OPCODE),
+        }
+    }
+
+    fn serve_media(&mut self, inv: &Invocation, req: fs::Request, now_ms: u64) -> Reply {
+        let tag = req.tag;
+        if inv.brand != fs::FS_MEDIA_BRAND {
+            return Reply::err(tag, fs::FS_E_PERM);
+        }
+        if inv.resume_cap == VOID_CAP
+            && !matches!(req.opcode, fs::FS_OP_MEDIA_ARRIVE | fs::FS_OP_MEDIA_REMOVE)
+        {
+            return Reply::err(tag, FS_E_BAD_OPCODE);
+        }
+        let absent = |cap| cap == VOID_CAP || cap == 0;
+        let cap_count = match req.opcode {
+            fs::FS_OP_MEDIA_ARRIVE => 2,
+            fs::FS_OP_FORMAT | fs::FS_OP_PARTITION => 1,
+            _ => 0,
+        };
+        if inv.caps[cap_count..].iter().any(|&cap| !absent(cap)) {
+            return Reply::err(tag, FS_E_BAD_PATH);
+        }
+        let id = req.handle;
+        let result = match req.opcode {
+            fs::FS_OP_MEDIA_ARRIVE if req.offset == 0 => {
+                if absent(inv.caps[0]) || absent(inv.caps[1]) {
+                    return Reply::err(tag, FS_E_BOUNDS);
+                }
+                let name = match self.frame_name(inv.caps[1]) {
+                    Ok(name) => name,
+                    Err(status) => return Reply::err(tag, status),
+                };
+                let Some(connect) = self.media_connect.as_mut() else {
+                    return Reply::err(tag, fs::FS_E_UNSUPPORTED);
+                };
+                match self.media.arrive(&mut self.vfs, id, &name, |slot| connect(inv.caps[0], slot)) {
+                    Ok(mount) => return Reply::ok(tag, id, mount.err().unwrap_or(fs::FS_OK)),
+                    Err(status) => Err(status),
+                }
+            }
+            fs::FS_OP_MEDIA_REMOVE if req.offset == 0 => self.media.remove(&mut self.vfs, id),
+            fs::FS_OP_MEDIA_EJECT if req.offset == 0 => self.media.eject(&mut self.vfs, id),
+            fs::FS_OP_MEDIA_MOUNT if req.offset == 0 => self.media.mount(&mut self.vfs, id),
+            fs::FS_OP_FORMAT | fs::FS_OP_PARTITION => {
+                if absent(req.frame_cap) {
+                    return Reply::err(tag, FS_E_BOUNDS);
+                }
+                let view = match self.kernel.map_frame(req.frame_cap, false) {
+                    Ok(view) => view,
+                    Err(_) => return Reply::err(tag, FS_E_IO),
+                };
+                let bytes = view.bytes();
+                let (format, table) = if req.opcode == fs::FS_OP_FORMAT {
+                    (fs::FormatFrame::decode(bytes), None)
+                } else {
+                    (None, fs::PartitionFrame::decode(bytes))
+                };
+                if self.kernel.unmap(&view).is_err() {
+                    return Reply::err(tag, FS_E_IO);
+                }
+                match (format, table) {
+                    (Some(frame), _) => self.media.format(&mut self.vfs, id, req.offset, &frame, now_ms),
+                    (_, Some(frame)) => self.media.partition(&mut self.vfs, id, req.offset, &frame),
+                    _ => return Reply::err(tag, FS_E_BOUNDS),
+                }
+            }
+            _ => Err(FS_E_BAD_PATH),
+        };
+        match result {
+            Ok(()) => Reply::ok(tag, id, 0),
+            Err(status) => Reply::err(tag, status),
+        }
+    }
+
+    // -- OPEN: the register fast path -----------------------------------
+
+    fn op_open(&mut self, tag: u64, brand: u64, path: &[u64; 2]) -> Reply {
+        let mut buf = [0u8; 16];
+        match fs::decode_path(path[0], path[1], &mut buf) {
+            Some(path) => match self.vfs.open(brand, path) {
+                Ok((handle, _, size)) => Reply::opened(tag, handle, size),
+                Err(e) => Reply::err(tag, e),
+            },
+            // An unterminated inline path is the OPEN_BUF shape's cue
+            // (the client-side codec says NAME_TOO_LONG; the server
+            // side says the same word).
+            None => Reply::err(tag, FS_E_NAME_TOO_LONG),
+        }
+    }
+
+    // -- OPEN_BUF: the path rides a frame --------------------------------
+
+    fn op_open_buf(&mut self, tag: u64, brand: u64, frame: u64) -> Reply {
+        let view = match self.kernel.map_frame(frame, false) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let reply = match nul_str(view.bytes()) {
+            // The path must be NUL-terminated inside the frame's
+            // coverage — an unterminated path is a malformed word, and
+            // the coverage that cannot hold it is a bounds failure.
+            Some(path) => match self.vfs.open(brand, path) {
+                Ok((handle, _, size)) => Reply::opened(tag, handle, size),
+                Err(e) => Reply::err(tag, e),
+            },
+            None => Reply::err(tag, FS_E_BOUNDS),
+        };
+        let _ = self.kernel.unmap(&view);
+        reply
+    }
+
+    // -- READ / WRITE: the frame is the quantum --------------------------
+
+    fn op_read(&mut self, tag: u64, brand: u64, handle: u64, offset: u64, frame: u64) -> Reply {
+        // The zero-copy plane first: a backing that serves this file's
+        // bytes out of a frame it holds (the module backing) answers a
+        // READ at a page-aligned offset with a sub-window over the
+        // file's own pages — the mode-1 shape (`Reply::window_cap`,
+        // this read's `n` bytes at the window's head) the clients
+        // already consume (dev's fsread, the link server's L3). The
+        // caller's frame is never mapped; the ride it offered is the
+        // protocol's documented waste. Any other shape — a copy
+        // backing, an unaligned offset, at/after EOF — falls to the
+        // frame-fill below, byte-exact as ever.
+        match self.vfs.window(brand, handle) {
+            Err(e) => return Reply::err(tag, e),
+            Ok(Some(facts)) => {
+                if offset < facts.len {
+                    let start = facts.off + offset;
+                    if start % fs::FS_PAGE_SIZE == 0 {
+                        let remaining = facts.len - offset;
+                        let n = remaining.min(fs::FS_PAGE_SIZE);
+                        // The mint's geometry — exactly this read's
+                        // page: the interior full page, or the file's
+                        // last partial one (the tail beyond `n` is the
+                        // module's verified zero padding).
+                        let end = if remaining > fs::FS_PAGE_SIZE {
+                            start + fs::FS_PAGE_SIZE
+                        } else {
+                            (facts.off + facts.len).div_ceil(fs::FS_PAGE_SIZE)
+                                * fs::FS_PAGE_SIZE
+                        };
+                        // A seam that cannot mint this window (no MINT
+                        // right on the module, a narrowing the kernel
+                        // cannot express) is no failure of the read:
+                        // the frame-fill below serves the same bytes.
+                        if let Ok(cap) =
+                            self.kernel.mint_ro_subwindow(facts.frame, start, end - start)
+                        {
+                            return Reply {
+                                tag,
+                                status: fs::FS_OK,
+                                result0: n,
+                                result1: 0,
+                                window_cap: cap,
+                            };
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+        }
+        let mut view = match self.kernel.map_frame(frame, true) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        // The frame's coverage is the read's ask; the count read comes
+        // back (0 — at/after EOF). Mapped writable: the fill is the
+        // point (a read-only mapping would do as well, but the fill
+        // needs the write bit and the kernel is the one to say no).
+        let n = self.vfs.read(brand, handle, offset, view.bytes_mut());
+        let _ = self.kernel.unmap(&view);
+        match n {
+            Ok(n) => Reply::ok(tag, n as u64, 0),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    fn op_write(
+        &mut self,
+        brand: u64,
+        request: &fs::Request,
+        now_ms: u64,
+    ) -> Reply {
+        let tag = request.tag;
+        let view = match self.kernel.map_frame(request.frame_cap, false) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let bytes = view.bytes();
+        let payload = if request.opcode == fs::FS_OP_WRITE_BUF {
+            bytes.split_at_checked(fs::FS_WRITE_BUF_HEADER).and_then(|(header, payload)| {
+                let len = usize::try_from(u64::from_le_bytes(header.try_into().ok()?)).ok()?;
+                payload.get(..len)
+            })
+        } else {
+            Some(bytes)
+        };
+        let n = payload.ok_or(FS_E_BOUNDS).and_then(|payload| {
+            self.vfs.write(brand, request.handle, request.offset, payload, now_ms)
+        });
+        let _ = self.kernel.unmap(&view);
+        match n {
+            Ok(n) => Reply::ok(tag, n as u64, 0),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    // -- WALK / CREATE: the name rides a frame ---------------------------
+
+    fn op_walk(&mut self, tag: u64, brand: u64, handle: u64, frame: u64) -> Reply {
+        let name = match self.frame_name(frame) {
+            Ok(name) => name,
+            Err(status) => return Reply::err(tag, status),
+        };
+        match self.vfs.walk(brand, handle, &name) {
+            Ok((new_handle, qid)) => Reply::ok(tag, new_handle, qid),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    fn op_create(
+        &mut self,
+        tag: u64,
+        brand: u64,
+        dir_handle: u64,
+        kind: u64,
+        frame: u64,
+        now_ms: u64,
+    ) -> Reply {
+        // The v3.1 kind-2 shape: the frame carries `name NUL target NUL`
+        // (the two-name decode is only tried for a symlink; file/dir
+        // keep the single-name frame). A symlink CREATE without the
+        // second name is a malformed word. The target obeys
+        // `valid_target` (v4 — the POSIX round: absolute and
+        // multi-component targets, `.`/`..` still refused).
+        if kind == FS_KIND_SYMLINK as u64 {
+            let (name, target) = match self.frame_name_and_target(frame) {
+                Ok(pair) => pair,
+                Err(status) => return Reply::err(tag, status),
+            };
+            return match self.vfs.create_symlink(brand, dir_handle, &name, &target, now_ms) {
+                Ok((handle, qid)) => Reply::ok(tag, handle, qid),
+                Err(e) => Reply::err(tag, e),
+            };
+        }
+        let name = match self.frame_name(frame) {
+            Ok(name) => name,
+            Err(status) => return Reply::err(tag, status),
+        };
+        match self.vfs.create(brand, dir_handle, &name, kind, now_ms) {
+            Ok((handle, qid)) => Reply::ok(tag, handle, qid),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    /// Maps a name frame and decodes its single component (≤255
+    /// bytes, NUL-terminated, the wire's `encode_name` form). Answers
+    /// the wire status on refusal (an illegal or unterminated name is
+    /// a malformed word; a mapping refusal is the transfer's).
+    fn frame_name(&mut self, frame: u64) -> Result<String, u64> {
+        let view = self.kernel.map_frame(frame, false).map_err(|_| FS_E_IO)?;
+        let name = fs::decode_name(view.bytes()).map(String::from);
+        let _ = self.kernel.unmap(&view);
+        name.ok_or(FS_E_BAD_PATH)
+    }
+
+    /// Maps a frame and decodes its two NUL-terminated components —
+    /// the RENAME frame (`old NUL new NUL`), both names components.
+    fn frame_two_names(&mut self, frame: u64) -> Result<(String, String), u64> {
+        let view = self.kernel.map_frame(frame, false).map_err(|_| FS_E_IO)?;
+        let names = fs::decode_two_names(view.bytes())
+            .map(|(a, b)| (String::from(a), String::from(b)));
+        let _ = self.kernel.unmap(&view);
+        names.ok_or(FS_E_BAD_PATH)
+    }
+
+    /// Maps a frame and decodes `name NUL target NUL` — the v3.1
+    /// symlink CREATE frame (the name a component, the target a whole
+    /// POSIX path: absolute or relative, multi-component allowed).
+    fn frame_name_and_target(&mut self, frame: u64) -> Result<(String, String), u64> {
+        let view = self.kernel.map_frame(frame, false).map_err(|_| FS_E_IO)?;
+        let pair = fs::decode_name_and_target(view.bytes())
+            .map(|(a, b)| (String::from(a), String::from(b)));
+        let _ = self.kernel.unmap(&view);
+        pair.ok_or(FS_E_BAD_PATH)
+    }
+
+    // -- v3: the POSIX primitives row (docs/fs-abi-v2.md §11) ------------
+
+    /// `OPENAT`: the relative path rides the frame (NUL-terminated,
+    /// coverage-bounded — the OPEN_BUF reading rule); the reply is
+    /// OPEN's shape. An unterminated path is a bounds failure, a
+    /// leading `/` or a `.`/`..` component the walk boundary's
+    /// `FS_E_BAD_PATH` (the server refuses, it does not normalize).
+    fn op_openat(&mut self, tag: u64, brand: u64, dir_handle: u64, frame: u64) -> Reply {
+        let view = match self.kernel.map_frame(frame, false) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let path = nul_str(view.bytes()).map(String::from);
+        let _ = self.kernel.unmap(&view);
+        let path = match path {
+            Some(p) => p,
+            None => return Reply::err(tag, FS_E_BOUNDS),
+        };
+        match self.vfs.openat(brand, dir_handle, &path) {
+            Ok((handle, _, size)) => Reply::opened(tag, handle, size),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    /// `RENAME`: the two names ride one frame (`old NUL new NUL`, the
+    /// `decode_two_names` shape); the new parent rides the offset word.
+    /// The reply is the zero-results shape (the move either happened
+    /// or carries its status word).
+    fn op_rename(
+        &mut self,
+        tag: u64,
+        brand: u64,
+        old_dir: u64,
+        new_dir: u64,
+        frame: u64,
+        now_ms: u64,
+    ) -> Reply {
+        let (old_name, new_name) = match self.frame_two_names(frame) {
+            Ok(pair) => pair,
+            Err(status) => return Reply::err(tag, status),
+        };
+        match self.vfs.rename(brand, old_dir, new_dir, &old_name, &new_name, now_ms) {
+            Ok(()) => Reply::ok(tag, 0, 0),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    /// `STATVFS`: the handle's backing answers one fixed StatVfs
+    /// record (40 bytes) into the reply frame — the whole frame is the
+    /// record, `result0` the word.
+    fn op_statvfs(&mut self, tag: u64, brand: u64, handle: u64, frame: u64) -> Reply {
+        let sv = match self.vfs.statvfs(brand, handle) {
+            Ok(sv) => sv,
+            Err(e) => return Reply::err(tag, e),
+        };
+        let mut view = match self.kernel.map_frame(frame, true) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        // The record is 40 bytes: a frame that cannot hold it is a
+        // bounds failure (the frame is the quantum here too).
+        let reply = match sv.encode_into(view.bytes_mut()) {
+            Some(total) => Reply::ok(tag, total as u64, 0),
+            None => Reply::err(tag, FS_E_BOUNDS),
+        };
+        let _ = self.kernel.unmap(&view);
+        reply
+    }
+
+    // -- v4: the attribute plane ----------------------------------------
+
+    /// `GETATTR`: the handle's fixed-attribute row — the 96-byte
+    /// AttrRow into the reply frame, `result0` the word (STATVFS's
+    /// own shape).
+    fn op_getattr(&mut self, tag: u64, brand: u64, handle: u64, frame: u64) -> Reply {
+        let row = match self.vfs.attr_row(brand, handle) {
+            Ok(row) => row,
+            Err(e) => return Reply::err(tag, e),
+        };
+        let mut view = match self.kernel.map_frame(frame, true) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let reply = match row.encode_into(view.bytes_mut()) {
+            Some(total) => Reply::ok(tag, total as u64, 0),
+            None => Reply::err(tag, FS_E_BOUNDS),
+        };
+        let _ = self.kernel.unmap(&view);
+        reply
+    }
+
+    /// `SETATTR`: the 24-byte AttrSet record in the request frame —
+    /// chmod and chown's one verb.
+    fn op_setattr(&mut self, tag: u64, brand: u64, handle: u64, frame: u64, now_ms: u64) -> Reply {
+        let view = match self.kernel.map_frame(frame, false) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let set = fs::AttrSet::decode(view.bytes());
+        let _ = self.kernel.unmap(&view);
+        let Some(set) = set else {
+            // A record the codec refuses is a malformed word — the
+            // shape checks answer before any backing effect.
+            return Reply::err(tag, FS_E_BAD_PATH);
+        };
+        match self.vfs.setattr(brand, handle, &set, now_ms) {
+            Ok(()) => Reply::ok(tag, 0, 0),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    /// `SETTIME`: the 32-byte TimeSet record in the request frame —
+    /// utimensat and futimens's one verb.
+    fn op_settime(&mut self, tag: u64, brand: u64, handle: u64, frame: u64, now_ms: u64) -> Reply {
+        let view = match self.kernel.map_frame(frame, false) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let times = fs::TimeSet::decode(view.bytes());
+        let _ = self.kernel.unmap(&view);
+        let Some(times) = times else {
+            return Reply::err(tag, FS_E_BAD_PATH);
+        };
+        match self.vfs.set_times(brand, handle, &times, now_ms) {
+            Ok(()) => Reply::ok(tag, 0, 0),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    /// `XGET`: the name in the request frame, the value out the reply
+    /// frame (`result0` the value's byte length).
+    fn op_xget(&mut self, tag: u64, brand: u64, handle: u64, frame: u64) -> Reply {
+        let name = match self.frame_name(frame) {
+            Ok(name) => name,
+            Err(status) => return Reply::err(tag, status),
+        };
+        let value = match self.vfs.xattr_get(brand, handle, &name) {
+            Ok(v) => v,
+            Err(e) => return Reply::err(tag, e),
+        };
+        if value.len() > fs::FS_XATTR_MAX_VALUE {
+            // The budget the ABI pins: a value that cannot ride one
+            // frame is a bounds failure, never a silent truncation.
+            return Reply::err(tag, FS_E_BOUNDS);
+        }
+        let mut view = match self.kernel.map_frame(frame, true) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        view.bytes_mut()[..value.len()].copy_from_slice(&value);
+        let _ = self.kernel.unmap(&view);
+        Reply::ok(tag, value.len() as u64, 0)
+    }
+
+    /// `XSET`: the `name NUL value` frame, the offset word carrying
+    /// the flags and the value's byte length — both halves the
+    /// validator's own row upstream. The name and the value bytes are
+    /// taken out of the mapped view as owned data before the unmap
+    /// (the view's borrow ends at the frame's edge — the frame_name
+    /// discipline's own rule).
+    fn op_xset(
+        &mut self,
+        tag: u64,
+        brand: u64,
+        handle: u64,
+        offset: u64,
+        frame: u64,
+        now_ms: u64,
+    ) -> Reply {
+        let flags = fs::xattr_flags(offset);
+        let value_len = fs::xattr_value_len(offset);
+        let pair = {
+            let view = match self.kernel.map_frame(frame, false) {
+                Ok(view) => view,
+                Err(_) => return Reply::err(tag, FS_E_IO),
+            };
+            let pair = (|| {
+                let bytes = view.bytes();
+                let nul = bytes.iter().position(|&b| b == 0)?;
+                if nul == 0 || nul > fs::FS_NAME_MAX {
+                    return None;
+                }
+                let name = core::str::from_utf8(&bytes[..nul]).ok()?;
+                // The value's extent is the wire's word: the bytes are
+                // arbitrary (a NUL cannot delimit them) and the frame's
+                // coverage is page-rounded, so everything past the
+                // declared length is the client's scratch — never the
+                // record.
+                let end = nul + 1 + value_len;
+                if end > bytes.len() {
+                    return None;
+                }
+                Some((
+                    alloc::string::String::from(name),
+                    alloc::vec::Vec::from(&bytes[nul + 1..end]),
+                ))
+            })();
+            let _ = self.kernel.unmap(&view);
+            pair
+        };
+        let Some((name, value)) = pair else {
+            return Reply::err(tag, FS_E_BAD_PATH);
+        };
+        match self.vfs.xattr_set(brand, handle, &name, &value, flags, now_ms) {
+            Ok(()) => Reply::ok(tag, 0, 0),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    /// `XLIST`: the names packed `name NUL name NUL …` into the reply
+    /// frame (`result0` the total bytes). A list that cannot fit its
+    /// frame is a bounds failure — an honest refusal, never a silent
+    /// truncation (a truncated list would lie about completeness).
+    fn op_xlist(&mut self, tag: u64, brand: u64, handle: u64, frame: u64) -> Reply {
+        let names = match self.vfs.xattr_list(brand, handle) {
+            Ok(names) => names,
+            Err(e) => return Reply::err(tag, e),
+        };
+        let total: usize = names.iter().map(|n| n.len() + 1).sum();
+        let mut view = match self.kernel.map_frame(frame, true) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        if total > view.bytes().len() {
+            let _ = self.kernel.unmap(&view);
+            return Reply::err(tag, FS_E_BOUNDS);
+        }
+        let mut at = 0usize;
+        for name in &names {
+            let b = name.as_bytes();
+            view.bytes_mut()[at..at + b.len()].copy_from_slice(b);
+            view.bytes_mut()[at + b.len()] = 0;
+            at += b.len() + 1;
+        }
+        let _ = self.kernel.unmap(&view);
+        Reply::ok(tag, total as u64, 0)
+    }
+
+    /// `XREMOVE`: the name in the request frame.
+    fn op_xremove(&mut self, tag: u64, brand: u64, handle: u64, frame: u64, now_ms: u64) -> Reply {
+        let name = match self.frame_name(frame) {
+            Ok(name) => name,
+            Err(status) => return Reply::err(tag, status),
+        };
+        match self.vfs.xattr_remove(brand, handle, &name, now_ms) {
+            Ok(()) => Reply::ok(tag, 0, 0),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    // -- v5: the event plane (ЗВ-3, FS-UPGRADES.md §14) -----------------
+
+    /// `EVENTS`: one page of records from `cursor` on — the records
+    /// pack greedily into the reply frame (READDIR's own discipline),
+    /// `result0` the packed bytes, `result1` the next cursor (the last
+    /// packed record's seq, the request's own cursor when the page
+    /// emptied — "caught up"; pass it back verbatim). A frame that
+    /// cannot hold a single record cannot serve the plane at all — a
+    /// bounds failure, never a silent cut.
+    fn op_events(
+        &mut self,
+        tag: u64,
+        brand: u64,
+        handle: u64,
+        cursor: u64,
+        frame: u64,
+    ) -> Reply {
+        let records = match self.vfs.events(brand, handle, cursor) {
+            Ok(records) => records,
+            Err(e) => return Reply::err(tag, e),
+        };
+        let mut view = match self.kernel.map_frame(frame, true) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let mut packed = 0usize;
+        let mut next = cursor;
+        for record in &records {
+            match record.as_record().encode_into(&mut view.bytes_mut()[packed..]) {
+                Some(total) => {
+                    packed += total;
+                    next = record.seq();
+                }
+                None => break,
+            }
+        }
+        let _ = self.kernel.unmap(&view);
+        if packed == 0 && !records.is_empty() {
+            // A frame too small for a single record cannot serve the
+            // plane (READDIR's own rule).
+            return Reply::err(tag, FS_E_BOUNDS);
+        }
+        Reply::ok(tag, packed as u64, next)
+    }
+
+    // -- STAT / READDIR: the reply rides a frame -------------------------
+
+    fn op_stat(&mut self, tag: u64, brand: u64, handle: u64, frame: u64) -> Reply {
+        let entry = match self.vfs.stat(brand, handle) {
+            Ok(entry) => entry,
+            Err(e) => return Reply::err(tag, e),
+        };
+        let stat = fs::Stat {
+            kind: entry.stat.kind.as_byte(),
+            version: entry.stat.version,
+            ident: entry.stat.ident,
+            size: entry.stat.size,
+            mtime_ms: entry.stat.mtime_ms,
+            name: &entry.name,
+        };
+        let mut view = match self.kernel.map_frame(frame, true) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        // A stat the frame cannot hold is a bounds failure — the
+        // frame is the quantum here too.
+        let reply = match stat.encode_into(view.bytes_mut()) {
+            Some(total) => Reply::ok(tag, total as u64, 0),
+            None => Reply::err(tag, FS_E_BOUNDS),
+        };
+        let _ = self.kernel.unmap(&view);
+        reply
+    }
+
+    fn op_readdir(
+        &mut self,
+        tag: u64,
+        brand: u64,
+        handle: u64,
+        cookie: u64,
+        frame: u64,
+    ) -> Reply {
+        // The merged listing from the cookie on (the whole page — the
+        // packing below is what the frame's coverage can bear).
+        let (page, end) = match self.vfs.readdir(brand, handle, cookie, usize::MAX) {
+            Ok(pair) => pair,
+            Err(e) => return Reply::err(tag, e),
+        };
+        let mut view = match self.kernel.map_frame(frame, true) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        // Greedy packing: entries stream into the frame until one does
+        // not fit; the next cookie is where the packing stopped (the
+        // cookie is an offset into the listing, not a promise — §3).
+        let mut packed = 0u64;
+        let mut off = 0usize;
+        for entry in &page {
+            let stat = fs::Stat {
+                kind: entry.stat.kind.as_byte(),
+                version: entry.stat.version,
+                ident: entry.stat.ident,
+                size: entry.stat.size,
+                mtime_ms: entry.stat.mtime_ms,
+                name: &entry.name,
+            };
+            match stat.encode_into(&mut view.bytes_mut()[off..]) {
+                Some(total) => {
+                    off += total;
+                    packed += 1;
+                }
+                None => break,
+            }
+        }
+        let _ = self.kernel.unmap(&view);
+        if packed == 0 && !page.is_empty() {
+            // A frame too small for a single entry cannot serve the
+            // plane at all.
+            return Reply::err(tag, FS_E_BOUNDS);
+        }
+        let next = if packed == page.len() as u64 {
+            end
+        } else {
+            // The packing stopped mid-page: the cookie is the last
+            // PACKED entry's identity (plan #5) — an offset races a
+            // listing that grows or shrinks between the calls.
+            crate::server::readdir_cookie(&page[packed as usize - 1].name)
+        };
+        Reply::ok(tag, off as u64, next)
+    }
+
+    // -- READ_WINDOW: the mmap plane, materialized ------------------------
+
+    /// `READ_WINDOW` in two shapes, one wire (§6):
+    ///
+    /// * **the module backing, a page-aligned offset** — the window is
+    ///   *minted* over the file's own pages, `[align(offset),
+    ///   page_round(EOF))`: zero copies by construction, the client's
+    ///   `MEM_MAP(window)` lands the module's very bytes, and the
+    ///   result word is the valid byte count (the tail to the page
+    ///   round is the module's verified zero padding);
+    /// * **everything else** (a copy backing, an unaligned offset) — the
+    ///   range is *materialized*: a fresh pool frame (page-rounded up,
+    ///   zero-padded tail), the file's bytes copied at its head, a
+    ///   read-only window capability minted over the whole frame. This
+    ///   is the mode-2 shape (the page-cache's honest stand-in): the
+    ///   window is a snapshot, not shared physics.
+    ///
+    /// Either way `0` + void is EOF. `MEM_ALLOC` has no free: a
+    /// materialized page is spent for the server's life (the real
+    /// cache's eviction/revoke is §6's seam); a minted window costs
+    /// nothing — the module's pages were already the file.
+    fn op_read_window(&mut self, tag: u64, brand: u64, handle: u64, offset: u64, cache: bool) -> Reply {
+        // The zero-copy plane: the module backing's own pages.
+        match self.vfs.window(brand, handle) {
+            Err(e) => return Reply::err(tag, e),
+            Ok(Some(facts)) => {
+                if offset >= facts.len {
+                    // At/after EOF: the empty window (the spec's EOF shape).
+                    return Reply {
+                        tag,
+                        status: fs::FS_OK,
+                        result0: 0,
+                        result1: 0,
+                        window_cap: VOID_CAP,
+                    };
+                }
+                let start = facts.off + offset;
+                if start % fs::FS_PAGE_SIZE == 0 {
+                    // page_round(EOF): the file's last byte's page end —
+                    // the tail beyond the valid bytes is the module's
+                    // verified zero padding.
+                    let end = (facts.off + facts.len).div_ceil(fs::FS_PAGE_SIZE)
+                        * fs::FS_PAGE_SIZE;
+                    let window_len = facts.len - offset;
+                    if let Ok(cap) = self.kernel.mint_ro_subwindow(facts.frame, start, end - start) {
+                        return Reply { tag, status: fs::FS_OK, result0: window_len, result1: 0, window_cap: cap };
+                    }
+                }
+                // An unaligned offset cannot start a page-granular
+                // window — the byte-exact shape materializes below.
+            }
+            Ok(None) => {}
+        }
+        let entry = match self.vfs.stat(brand, handle) {
+            Ok(entry) => entry,
+            Err(e) => return Reply::err(tag, e),
+        };
+        if offset >= entry.stat.size {
+            // At/after EOF: the empty window (the spec's EOF shape).
+            return Reply { tag, status: fs::FS_OK, result0: 0, result1: 0, window_cap: VOID_CAP };
+        }
+        let valid = entry.stat.size - offset;
+        let Some(pages) = valid.div_ceil(4096).checked_next_power_of_two() else {
+            return Reply::err(tag, FS_E_BOUNDS);
+        };
+        let key = if cache {
+            match self.vfs.cache_key(brand, handle) {
+                Ok(file) => Some((file, offset)),
+                Err(e) => return Reply::err(tag, e),
+            }
+        } else {
+            None
+        };
+        if let Some(&(frame, n)) = key.as_ref().and_then(|key| self.file_windows.get(key)) {
+            return self.window_reply(tag, frame, n, pages);
+        }
+        // The named budget (plan #15): a pool has no free — the honest
+        // word at the limit is the server's own BUSY, not a later IO
+        // for uninvolved clients when the pool runs dry.
+        if self.window_outstanding_pages + pages as u64 > self.window_budget_pages {
+            return Reply::err(tag, FS_E_BUSY);
+        }
+        let (frame, _phys) = match self.kernel.frame_alloc(pages) {
+            Ok(pair) => pair,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let mut view = match self.kernel.map_frame(frame, true) {
+            Ok(view) => view,
+            Err(_) => {
+                self.kernel.destroy_frame(frame);
+                return Reply::err(tag, FS_E_IO);
+            }
+        };
+        // Pool pages are not zeroed — the tail beyond the valid bytes
+        // is this op's own guarantee.
+        let fill = view.bytes_mut();
+        fill.fill(0);
+        let read = self.vfs.read(brand, handle, offset, &mut fill[..valid as usize]);
+        if self.kernel.unmap(&view).is_err() {
+            self.kernel.destroy_frame(frame);
+            return Reply::err(tag, FS_E_IO);
+        }
+        match read {
+            Ok(n) => {
+                let reply = self.window_reply(tag, frame, u64::from(n), pages);
+                if reply.status == fs::FS_OK {
+                    self.window_outstanding_pages += pages;
+                    if let Some(key) = key {
+                        self.file_windows.insert(key, (frame, u64::from(n)));
+                    }
+                } else {
+                    self.kernel.destroy_frame(frame);
+                }
+                reply
+            }
+            Err(e) => {
+                self.kernel.destroy_frame(frame);
+                Reply::err(tag, e)
+            }
+        }
+    }
+
+    fn window_reply(&mut self, tag: u64, frame: u64, len: u64, pages: u64) -> Reply {
+        match self.kernel.mint_ro_window(frame, pages * 4096) {
+            Ok(window_cap) => Reply {
+                tag,
+                status: fs::FS_OK,
+                result0: len,
+                result1: if pages == len.div_ceil(4096) { 0 } else { pages },
+                window_cap,
+            },
+            Err(_) => Reply::err(tag, FS_E_IO),
+        }
+    }
+
+    /// A fresh connection under a brand of its own: read-only (the
+    /// linker's library road — a read clone never clones again), or
+    /// the caller's whole session (a spawned child's; nesting allowed:
+    /// the clone never holds more than its source).
+    fn op_clone_session(&mut self, tag: u64, parent: u64, read_only: bool) -> Reply {
+        if self.link_sessions.len() >= 128 {
+            return Reply::err(tag, FS_E_BUSY);
+        }
+        if read_only && self.link_sessions.contains(&parent) {
+            return Reply::err(tag, fs::FS_E_PERM);
+        }
+        while self.vfs.has_session(self.next_link_brand) {
+            self.next_link_brand += 1;
+        }
+        let brand = self.next_link_brand;
+        let Some(next) = brand.checked_add(1).filter(|n| *n < (1 << 48)) else {
+            return Reply::err(tag, FS_E_BUSY);
+        };
+        let cloned = if read_only {
+            self.vfs.clone_read_session(parent, brand)
+        } else {
+            self.vfs.clone_session(parent, brand)
+        };
+        if let Err(status) = cloned {
+            return Reply::err(tag, status);
+        }
+        match self.kernel.mint_read_session(brand) {
+            Ok(window_cap) => {
+                self.next_link_brand = next;
+                self.link_sessions.insert(brand);
+                Reply { tag, status: fs::FS_OK, result0: 0, result1: 0, window_cap }
+            }
+            Err(_) => {
+                self.vfs.drop_session(brand);
+                Reply::err(tag, FS_E_IO)
+            }
+        }
+    }
+
+    fn op_cache_page(&mut self, tag: u64, brand: u64, handle: u64, arg: u64) -> Reply {
+        let Some((offset, prefix, len, execute)) = fs::decode_cache_page(arg) else {
+            return Reply::err(tag, FS_E_BOUNDS);
+        };
+        let key = match self.vfs.cache_key(brand, handle) {
+            Ok(file) => (file, offset, prefix, len),
+            Err(status) => return Reply::err(tag, status),
+        };
+        let frame = if let Some(&frame) = self.image_pages.get(&key) {
+            frame
+        } else {
+            if self.window_outstanding_pages >= self.window_budget_pages {
+                return Reply::err(tag, FS_E_BUSY);
+            }
+            let Ok((frame, _)) = self.kernel.frame_alloc(1) else {
+                return Reply::err(tag, FS_E_IO);
+            };
+            let result = (|| {
+                let mut view = self.kernel.map_frame(frame, true).map_err(|_| FS_E_IO)?;
+                let bytes = view.bytes_mut();
+                bytes.fill(0);
+                let read = self.vfs.read(brand, handle, offset, &mut bytes[prefix as usize..(prefix + len) as usize]);
+                self.kernel.unmap(&view).map_err(|_| FS_E_IO)?;
+                if u64::from(read?) != len {
+                    return Err(FS_E_BOUNDS);
+                }
+                Ok(())
+            })();
+            if let Err(status) = result {
+                self.kernel.destroy_frame(frame);
+                return Reply::err(tag, status);
+            }
+            self.window_outstanding_pages += 1;
+            self.image_pages.insert(key, frame);
+            frame
+        };
+        match self.kernel.mint_image_page(frame, execute) {
+            Ok(window_cap) => Reply { tag, status: fs::FS_OK, result0: len, result1: 1, window_cap },
+            Err(_) => Reply::err(tag, FS_E_IO),
+        }
+    }
+
+    // -- BATCH: the register plane ---------------------------------------
+
+    /// `BATCH`: validate the whole entry array fail-closed, then
+    /// execute per-entry with per-entry statuses. Sync (CALL
+    /// delivery): replies overwrite the entries in place, the reply
+    /// carries `entries_done`. Async (SEND delivery): one completion
+    /// per entry on caps[1]'s endpoint — the standard reply shape,
+    /// caps included (READ_WINDOW's window rides there, the only road
+    /// home — caps never ride frames). The array ends at the first
+    /// all-zero entry — the client's padding (frames are
+    /// page-granular; the padding rule above).
+    fn op_batch(&mut self, inv: &Invocation, async_mode: bool, now_ms: u64) -> Reply {
+        let req = inv.request();
+        let tag = req.tag;
+        let frame = req.frame_cap;
+        let brand = inv.brand;
+        let completion_ep = inv.caps[1];
+
+        // The async contract's endpoint: the flag without the
+        // endpoint is a malformed word (validate() checks the frame,
+        // this checks the raw slot the Request type does not model).
+        if async_mode && completion_ep == VOID_CAP {
+            return Reply::err(tag, FS_E_BOUNDS);
+        }
+
+        let mut view = match self.kernel.map_frame(frame, true) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        // The entry count: the coverage in 64-byte units, minus the
+        // client's zero padding — frames are page-granular and a short
+        // batch's tail is all-zero words; the first all-zero entry is
+        // the array's end (the padding rule, fs-abi-v2.md §7: an
+        // all-zero word is not an opcode, opcodes start at 1).
+        let full = view.len() / fs::FS_BATCH_ENTRY_SIZE;
+        let mut entries = full;
+        for index in 0..full {
+            let words = fs::batch_read_entry(view.bytes(), index)
+                .expect("the coverage computed the count");
+            if words.iter().all(|&w| w == 0) {
+                entries = index;
+                break;
+            }
+        }
+
+        // Pass 1 — fail-closed validation of the whole array: an
+        // entry the plane does not serve, an unterminated inline
+        // name, a CREATE kind outside the two — the batch refuses
+        // wholesale, nothing runs (§7).
+        for index in 0..entries {
+            let words = fs::batch_read_entry(view.bytes(), index as usize)
+                .expect("the coverage computed the count");
+            let op = fs::BatchOp::decode(&words);
+            if !op.batchable(async_mode) {
+                let _ = self.kernel.unmap(&view);
+                return Reply::err(tag, FS_E_BAD_OPCODE);
+            }
+            let mut buf = [0u8; 16];
+            let shape_ok = match op.opcode {
+                FS_OP_OPEN => fs::decode_path(op.name[0], op.name[1], &mut buf).is_some(),
+                // v3: OPENAT joins the inline-name plane (its relative
+                // path rides the entry's cap words, the WALK/CREATE
+                // trick — a longer path is a frame op and stays out of
+                // batches by construction).
+                FS_OP_WALK | FS_OP_CREATE | FS_OP_OPENAT => {
+                    fs::decode_path(op.name[0], op.name[1], &mut buf).is_some()
+                        && (op.opcode != FS_OP_CREATE || op.arg <= fs::FS_KIND_DIR as u64)
+                }
+                _ => true,
+            };
+            if !shape_ok {
+                let _ = self.kernel.unmap(&view);
+                return Reply::err(tag, FS_E_BAD_PATH);
+            }
+        }
+
+        // Pass 1.5 — the group decision (plan #4, 2026-11-15): a
+        // synchronous batch whose every entry is a mutation
+        // (CREATE/REMOVE/TRUNCATE) of ONE backing that really groups
+        // (the disk one) runs as ONE journal transaction — the FLUSH
+        // barriers amortize and the batch is atomic. Async batches
+        // keep the per-entry discipline (a completion already sent
+        // cannot be unsent); mixed and no-op backings likewise.
+        let group_backend: Option<usize> = if !async_mode && entries > 0 {
+            let all_mutations = (0..entries).all(|index| {
+                let words = fs::batch_read_entry(view.bytes(), index as usize)
+                    .expect("the coverage computed the count");
+                matches!(
+                    fs::BatchOp::decode(&words).opcode,
+                    FS_OP_CREATE | FS_OP_REMOVE | FS_OP_TRUNCATE
+                )
+            });
+            let one_backend = (0..entries)
+                .map(|index| {
+                    let words = fs::batch_read_entry(view.bytes(), index as usize)
+                        .expect("the coverage computed the count");
+                    fs::BatchOp::decode(&words).handle
+                })
+                .try_fold(None::<usize>, |acc, handle| match (acc, self.vfs.handle_backend(brand, handle)) {
+                    (None, Ok(b)) => Ok(Some(b)),
+                    (Some(b), Ok(x)) if b == x => Ok(Some(b)),
+                    // A dead handle or a mixed batch: no group — the
+                    // entry refuses honestly on its own turn.
+                    _ => Err(()),
+                })
+                .ok()
+                .flatten();
+            match (all_mutations, one_backend) {
+                (true, Some(backend)) => match self.vfs.group_begin(backend) {
+                    Ok(true) => Some(backend),
+                    // A refused begin (poisoned volume) is not the
+                    // batch's failure yet — the first entry will say
+                    // it in its own words.
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        // Pass 2 — execution: a runtime failure is the entry's own
+        // status, never the neighbors' — EXCEPT in a group, where the
+        // whole batch rolls back atomically (the semantics upgrade):
+        // the failing entry's status becomes every served entry's
+        // status, handles born in the group are discarded (their
+        // clients never saw them), and the batch stops there.
+        let mut replies: Vec<Reply> = Vec::with_capacity(entries);
+        let mut born_in_group: Vec<u64> = Vec::new();
+        let mut removed_in_group: Vec<u64> = Vec::new();
+        let mut aborted: Option<u64> = None;
+        for index in 0..entries {
+            let words = fs::batch_read_entry(view.bytes(), index as usize)
+                .expect("the coverage computed the count");
+            let op = fs::BatchOp::decode(&words);
+            let reply = self.batch_entry(brand, &op, now_ms, group_backend.is_some());
+            if group_backend.is_some() {
+                if reply.status != fs::FS_OK {
+                    aborted = Some(reply.status);
+                    replies.push(reply);
+                    break;
+                }
+                if op.opcode == FS_OP_CREATE {
+                    born_in_group.push(reply.result0);
+                } else if op.opcode == FS_OP_REMOVE {
+                    removed_in_group.push(op.handle);
+                }
+            }
+            replies.push(reply);
+        }
+        let mut done = replies.len() as u64;
+        if let Some(backend) = group_backend {
+            let failure = if aborted.is_some() {
+                // VFS can reject an entry before the volume sees it.
+                self.vfs.group_abort(backend);
+                aborted
+            } else {
+                self.vfs.group_commit(backend).err()
+            };
+            if let Some(status) = failure {
+                for r in replies.iter_mut() {
+                    *r = Reply::err(r.tag, status);
+                }
+                for h in born_in_group {
+                    self.vfs.discard_handle(brand, h);
+                }
+                done = 0;
+            } else {
+                for h in removed_in_group {
+                    self.vfs.discard_handle(brand, h);
+                }
+            }
+        }
+        if async_mode {
+            // The async contract: one completion per entry on caps[1].
+            // (Grouping never happens here — the per-entry discipline
+            // above kept the replies' honesty one SEND at a time.)
+            for reply in &replies {
+                let (mut data, mut caps) = ([0u64; 4], [VOID_CAP; 4]);
+                reply.encode(&mut data, &mut caps);
+                if self.kernel.send(completion_ep, &data, &caps).is_err() {
+                    let _ = self.kernel.unmap(&view);
+                    return Reply::err(tag, FS_E_IO);
+                }
+            }
+        } else {
+            // The in-place replies: [tag, status, r0, r1] + void cap
+            // words (caps never ride frames — §1.4).
+            for (index, reply) in replies.iter().enumerate() {
+                fs::batch_write_reply(view.bytes_mut(), index, reply);
+            }
+        }
+        let _ = self.kernel.unmap(&view);
+        // entries_done: the count executed (the async reply is dropped
+        // by the loop — the completions were the answer).
+        Reply::ok(tag, done, 0)
+    }
+
+    /// One BATCH entry's execution — the register-plane ops only (the
+    /// frame-carrying ones never reached here: `batchable` refused
+    /// them in pass 1).
+    fn batch_entry(&mut self, brand: u64, op: &fs::BatchOp, now_ms: u64, grouped: bool) -> Reply {
+        let mut buf = [0u8; 16];
+        match op.opcode {
+            FS_OP_OPEN => {
+                let path = fs::decode_path(op.name[0], op.name[1], &mut buf)
+                    .expect("pass 1 checked the shape");
+                match self.vfs.open(brand, path) {
+                    Ok((handle, _, size)) => Reply::opened(op.tag, handle, size),
+                    Err(e) => Reply::err(op.tag, e),
+                }
+            }
+            FS_OP_WALK => {
+                let name = fs::decode_path(op.name[0], op.name[1], &mut buf)
+                    .expect("pass 1 checked the shape");
+                match self.vfs.walk(brand, op.handle, name) {
+                    Ok((handle, qid)) => Reply::ok(op.tag, handle, qid),
+                    Err(e) => Reply::err(op.tag, e),
+                }
+            }
+            FS_OP_CLOSE => match self.vfs.close(brand, op.handle) {
+                Ok(()) => Reply::ok(op.tag, 0, 0),
+                Err(e) => Reply::err(op.tag, e),
+            },
+            FS_OP_CREATE => {
+                let name = fs::decode_path(op.name[0], op.name[1], &mut buf)
+                    .expect("pass 1 checked the shape");
+                match self.vfs.create(brand, op.handle, name, op.arg, now_ms) {
+                    Ok((handle, qid)) => Reply::ok(op.tag, handle, qid),
+                    Err(e) => Reply::err(op.tag, e),
+                }
+            }
+            FS_OP_REMOVE => {
+                let result = if grouped {
+                    self.vfs.remove_entry(brand, op.handle, now_ms)
+                } else {
+                    self.vfs.remove(brand, op.handle, now_ms)
+                };
+                match result {
+                    Ok(()) => Reply::ok(op.tag, 0, 0),
+                    Err(e) => Reply::err(op.tag, e),
+                }
+            }
+            // v3 — the register-plane row rides batches too (the
+            // `batchable` gate let them through pass 1): OPENAT's path
+            // in the entry's cap words, TRUNCATE's size in `arg`, DUP
+            // and FSYNC handle-only.
+            FS_OP_OPENAT => {
+                let path = fs::decode_path(op.name[0], op.name[1], &mut buf)
+                    .expect("pass 1 checked the shape");
+                match self.vfs.openat(brand, op.handle, path) {
+                    Ok((handle, _, size)) => Reply::opened(op.tag, handle, size),
+                    Err(e) => Reply::err(op.tag, e),
+                }
+            }
+            FS_OP_TRUNCATE => match self.vfs.truncate(brand, op.handle, op.arg, now_ms) {
+                Ok(()) => Reply::ok(op.tag, 0, 0),
+                Err(e) => Reply::err(op.tag, e),
+            },
+            FS_OP_DUP => match self.vfs.dup(brand, op.handle) {
+                Ok(handle) => Reply::ok(op.tag, handle, 0),
+                Err(e) => Reply::err(op.tag, e),
+            },
+            FS_OP_FSYNC => match self.vfs.fsync(brand, op.handle) {
+                Ok(()) => Reply::ok(op.tag, 0, 0),
+                Err(e) => Reply::err(op.tag, e),
+            },
+            // Async-only: the materialized window rides the
+            // completion endpoint (the one road home for caps).
+            FS_OP_READ_WINDOW => self.op_read_window(op.tag, brand, op.handle, op.arg, false),
+            _ => Reply::err(op.tag, FS_E_BAD_OPCODE),
+        }
+    }
+
+    // -- The run loop ----------------------------------------------------
+
+    /// The run loop (the port's entry plane): the one park point is
+    /// [`nomad::server::ServerLoop::bind_conveyed`] over the
+    /// birthright doorbell — the ring transport's REQ/NOTIFY words
+    /// drive the [`nomad::server::Handler`] impl below, the reply
+    /// overwrites the request's in-out slot, and the DONE word's cap
+    /// train carries the reply caps home (a READ_WINDOW's window cap
+    /// rides caps[0]). Returns the exit code the composition root
+    /// hands `TASK_EXIT`.
+    pub fn run(&mut self, doorbell: u64, as_cap: u64) -> u32 {
+        let Ok(mut server) = nomad::server::ServerLoop::bind_conveyed(
+            nomad::cap::CapHandle(doorbell as usize),
+            nomad::cap::CapHandle(as_cap as usize),
+        ) else {
+            return 1;
+        };
+        // The supervisor's cue: the doorbell died or the kernel
+        // refused (the disk shim's `loop_exit` table).
+        match server.run(self) {
+            nomad::server::LoopError::Kernel(c) => 0x100 + c,
+            nomad::server::LoopError::Window(_) => 0x200,
+            nomad::server::LoopError::Protocol => 0x201,
+            nomad::server::LoopError::Closed => 0x202,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The ring's handler (the entry loop's other half)
+// ---------------------------------------------------------------------------
+
+impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
+    fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> nomad::server::Reply {
+        // The ring's REQ: a live reply lane exists (the session's
+        // in-out slot) — the old wire's resume-cap shape, reborn — so
+        // the async BATCH's deadlock shape refuses exactly as before.
+        let mut inv = Invocation::call(badge, data, caps);
+        let (data, caps) = self.handle(&inv);
+        if inv.data[0] == fs::FS_OP_MEDIA_ARRIVE && data[1] == fs::FS_OK {
+            inv.caps[0] = VOID_CAP; // The live medium owns the conveyed connection.
+        }
+        destroy_invocation_caps(inv.caps);
+        // `r0` is the transport's own word: 0 — the FS status rides
+        // data[1] (the frozen ABI's rule).
+        // The only caps FS answers with are windows minted for this
+        // reply: moved, never copied (no leftover reference in FS, no
+        // MINT right needed on the window).
+        nomad::server::Reply::Transfer { r0: 0, data, caps }
+    }
+
+    fn notify(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) {
+        // Media providers can announce themselves and then serve the
+        // GIO probe on the same worker. No reply lane is open here.
+        let mut inv = Invocation::send_delivered(badge, data, caps);
+        let (reply, _) = self.handle(&inv);
+        if inv.data[0] == fs::FS_OP_MEDIA_ARRIVE && reply[1] == fs::FS_OK {
+            inv.caps[0] = VOID_CAP;
+            // One line per volume: "+" mounted, "-" left unmounted.
+            for (name, mounted) in self.media.volumes(inv.data[2]) {
+                let mark = if mounted { '+' } else { '-' };
+                nomad::log::log(alloc::format!("fs: {mark} {name}").as_bytes());
+            }
+        } else if inv.data[0] == fs::FS_OP_MEDIA_REMOVE && reply[1] == fs::FS_OK {
+            nomad::log::log(b"fs: removable medium removed");
+        }
+        destroy_invocation_caps(inv.caps);
+    }
+
+    fn disconnected(&mut self, badge: u64) {
+        if self.link_sessions.remove(&badge) {
+            self.vfs.drop_session(badge);
+        } else {
+            self.vfs.clear_session_handles(badge);
+        }
+    }
+}
+
+/// Session trains move REF entries into this process. Once dispatch has
+/// finished mapping/copying their frames (and sending any completion),
+/// close every received reference so repeated calls cannot exhaust the
+/// receiver's cap table.
+fn destroy_invocation_caps(caps: [u64; 4]) {
+    #[cfg(target_os = "none")]
+    for cap in caps {
+        if cap != VOID_CAP && cap != 0 {
+            let _ = nomad::cap::cap_destroy(nomad::cap::CapHandle(cap as usize));
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    let _ = caps;
+}
+
+/// The NUL-terminated string at the head of a frame's bytes (the path
+/// form — multi-component, coverage-bounded). `None` — unterminated
+/// or non-UTF8: a malformed word.
+fn nul_str(bytes: &[u8]) -> Option<&str> {
+    let nul = bytes.iter().position(|&b| b == 0)?;
+    core::str::from_utf8(&bytes[..nul]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use nomad::MsgRegs;
+    use alloc::boxed::Box;
+    use crate::backend::FsBackend;
+    use crate::constfs::{ConstFs, ModuleFile};
+    use crate::ramfs::RamFs;
+    use crate::transport::fake::FakeKernel;
+
+    use fs::{
+    FS_E_BAD_OPCODE, FS_E_NOT_FOUND, FS_E_READ_ONLY, FS_READDIR_END, FS_KIND_DIR, FS_KIND_FILE,
+};
+    use fs::{FS_OP_CLOSE, FS_OP_OPEN, FS_OP_READ_WINDOW, FS_OP_WALK};
+
+    /// The house world: a seeded RamFs, a fake kernel, the demo
+    /// policy, one registered brand.
+    fn world() -> FsServer<FakeKernel> {
+        let mut backends: alloc::vec::Vec<Box<dyn FsBackend>> = alloc::vec::Vec::new();
+        backends.push(Box::new(RamFs::new()));
+        let mut vfs = Vfs::new(backends);
+        vfs.seed("/boot/note.txt", b"boot bytes", 0).unwrap();
+        vfs.register_session(7, "alice", crate::server::R_ALL);
+        FsServer::new(vfs, FakeKernel::new(), Policy::DEMO)
+    }
+
+    /// The module world: a ConstFs backing over a fake module frame
+    /// — the zero-copy plane's fixture. The module is 2.5 pages of
+    /// deterministic content in a 3-page, zero-tailed window (the
+    /// pairing convention's shape); the backing's coverage is the
+    /// leaked host twin of the frame the fake holds (the same bytes,
+    /// the permanent-mapping discipline). Returns the server and the
+    /// module frame's cap id (the mints' expected source).
+    fn module_world() -> (FsServer<FakeKernel>, u64) {
+        let content: std::vec::Vec<u8> = (0..0x2800u32).map(|i| (i % 251) as u8).collect();
+        let coverage: &'static [u8] = {
+            let mut v = content.clone();
+            v.resize(3 * 4096, 0);
+            Box::leak(v.into_boxed_slice())
+        };
+        let mut kernel = FakeKernel::new();
+        let frame = kernel.frame(coverage);
+        let files = [ModuleFile {
+            path: "/boot/image.bin",
+            frame,
+            coverage,
+            len: 0x2800,
+        }];
+        let backend = ConstFs::new(&files);
+        let mut backends: alloc::vec::Vec<Box<dyn FsBackend>> = alloc::vec::Vec::new();
+        backends.push(Box::new(backend));
+        let mut vfs = Vfs::new(backends);
+        vfs.register_session(7, "alice", crate::server::R_ALL);
+        (FsServer::new(vfs, kernel, Policy::DEMO), frame)
+    }
+
+    /// The module world's content byte at `i`.
+    fn mod_byte(i: usize) -> u8 {
+        (i % 251) as u8
+    }
+
+    /// One CALL-shaped request, served and answered.
+    fn call<K: KernelSeam>(srv: &mut FsServer<K>, brand: u64, data: [u64; 4], caps: [u64; 4]) -> Reply {
+        let inv = Invocation::call(brand, data, caps);
+        let (d, c) = srv.handle(&inv);
+        Reply::decode(&d, &c)
+    }
+
+    fn open_inline<K: KernelSeam>(srv: &mut FsServer<K>, brand: u64, path: &str) -> Reply {
+        let slots = fs::encode_path(path).unwrap();
+        call(srv, brand, [FS_OP_OPEN, 1, slots[0], slots[1]], [VOID_CAP; 4])
+    }
+
+    /// A disk image built on the host, handed to FS through the connector.
+    fn image_connector(srv: &mut FsServer<FakeKernel>, image: alloc::vec::Vec<u8>) {
+        let image = core::cell::RefCell::new(Some(image));
+        srv.set_media_connector(move |_, _| {
+            let mut disk = crate::disk::MemDisk::new(0, 512);
+            disk.data = image.borrow_mut().take().ok_or(fs::FS_E_BUSY)?;
+            Ok(media::Device { disk: Box::new(disk), read_only: false })
+        });
+    }
+
+    fn read_all(srv: &mut FsServer<FakeKernel>, path: &str) -> alloc::vec::Vec<u8> {
+        let open = open_inline(srv, 7, path);
+        assert_eq!(open.status, fs::FS_OK, "{path}");
+        let mut buf = [0; 64];
+        let n = srv.vfs.read(7, open.result0, 0, &mut buf).unwrap() as usize;
+        srv.vfs.close(7, open.result0).unwrap();
+        buf[..n].to_vec()
+    }
+
+    fn media_op(srv: &mut FsServer<FakeKernel>, op: u64, id: u64, arg: u64, frame: &[u8]) -> u64 {
+        let caps = if frame.is_empty() { [VOID_CAP; 4] } else { [srv.kernel.frame(frame), VOID_CAP, VOID_CAP, VOID_CAP] };
+        call(srv, fs::FS_MEDIA_BRAND, [op, 90, id, arg], caps).status
+    }
+
+    fn format_frame(partition: u32, label: &str) -> alloc::vec::Vec<u8> {
+        let mut frame = fs::FormatFrame { uuid: [9; 16], partition, label: [0; 16] };
+        frame.label[..label.len()].copy_from_slice(label.as_bytes());
+        let mut out = alloc::vec![0; fs::FormatFrame::LEN];
+        frame.encode_into(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_full_clone_is_the_parents_session_under_its_own_brand() {
+        let mut srv = world();
+        let new = call(&mut srv, 7, [fs::FS_OP_CLONE_SESSION, 1, 0, 0], [VOID_CAP; 4]);
+        assert_eq!(new.status, fs::FS_OK);
+        let brand = new.window_cap;
+        assert_ne!(brand, 7);
+        // The clone writes (the parent's rights, not the read clone's).
+        let child = open_inline(&mut srv, brand, "/boot/note.txt").result0;
+        assert_eq!(srv.vfs.write(brand, child, 0, b"abc", 0), Ok(3));
+        // Nesting: a full clone clones again; a read clone of a clone
+        // still refuses (the linker road's rule).
+        let grand = call(&mut srv, brand, [fs::FS_OP_CLONE_SESSION, 2, 0, 0], [VOID_CAP; 4]);
+        assert_eq!(grand.status, fs::FS_OK);
+        let read = call(&mut srv, brand, [fs::FS_OP_CLONE_READ_SESSION, 3, 0, 0], [VOID_CAP; 4]);
+        assert_eq!(read.status, fs::FS_E_PERM);
+        // The parent's own session is untouched; the clone dies with
+        // its client.
+        assert!(srv.vfs.has_session(7));
+        nomad::server::Handler::disconnected(&mut srv, brand);
+        assert!(!srv.vfs.has_session(brand));
+        assert!(srv.vfs.has_session(7));
+    }
+
+    #[test]
+    fn executable_pages_share_frames_across_scoped_sessions_and_versions_do_not_alias() {
+        let mut srv = world();
+        let parent = open_inline(&mut srv, 7, "/boot/note.txt").result0;
+        let new = call(&mut srv, 7, [fs::FS_OP_CLONE_READ_SESSION, 1, 0, 0], [VOID_CAP; 4]);
+        assert_eq!(new.status, fs::FS_OK);
+        let brand = new.window_cap;
+        let child = open_inline(&mut srv, brand, "/boot/note.txt").result0;
+        assert_eq!(srv.vfs.write(brand, child, 0, b"abc", 0), Err(fs::FS_E_PERM));
+        let grant = |srv: &mut FsServer<FakeKernel>, brand, handle, execute| {
+            let arg = fs::cache_page_arg(0, 2, 3, execute).unwrap();
+            call(srv, brand, [fs::FS_OP_CACHE_PAGE, 2, handle, arg], [VOID_CAP; 4])
+        };
+        let ro = grant(&mut srv, 7, parent, false);
+        let rx = grant(&mut srv, brand, child, true);
+        assert_eq!((ro.status, rx.status), (fs::FS_OK, fs::FS_OK));
+        let frame = srv.kernel.mints[&ro.window_cap].0;
+        assert_eq!(srv.kernel.mints[&rx.window_cap].0, frame);
+        assert!(srv.kernel.calls.contains(&crate::transport::fake::Call::MintImagePage { frame, execute: true }));
+        assert_eq!(&srv.kernel.frame_bytes(frame).unwrap()[..6], b"\0\0boo\0");
+        srv.vfs.write(7, parent, 0, b"new", 2).unwrap();
+        let changed = grant(&mut srv, brand, child, false);
+        let changed_frame = srv.kernel.mints[&changed.window_cap].0;
+        assert_ne!(changed_frame, frame);
+        assert_eq!(&srv.kernel.frame_bytes(changed_frame).unwrap()[..6], b"\0\0new\0");
+        nomad::server::Handler::disconnected(&mut srv, brand);
+        assert!(!srv.vfs.has_session(brand));
+    }
+
+    #[test]
+    fn a_gpt_stick_mounts_each_partition_and_formats_the_blank_one() {
+        use crate::disk::{MemDisk, Slice, shared};
+        use hadris_part::{DiskLayout, Guid, PartitionSpec as Spec, Size, gpt::types};
+
+        // 64 MiB: FAT32 data, an HLFS partition, and a blank tail.
+        let disk = shared(MemDisk::new(64 * 2048, 512));
+        let whole = Slice::whole(disk.clone(), false);
+        let layout = DiskLayout::gpt(Guid::from_bytes([5; 16]))
+            .partition(Spec::new(types::BASIC_DATA, Size::MiB(36)))
+            .partition(Spec::new(types::LINUX_FILESYSTEM, Size::MiB(16)))
+            .partition(Spec::new(types::LINUX_FILESYSTEM, Size::Remaining));
+        let table = hadris_part::sync::create(&mut whole.clone(), &layout).unwrap();
+        let slice = |slot| {
+            let p = table.partition(slot).unwrap();
+            whole.sub(p.start(), p.len()).unwrap()
+        };
+        let mut fat = slice(0);
+        hadris_fat::sync::format(&mut fat, &hadris_fat::FatOptions::new().with_kind(hadris_fat::FatKind::Fat32)).unwrap();
+        {
+            let mount = hadris_fat::sync::FatFs::mount(fat, hadris_fs::MountOptions::new()).ok().unwrap();
+            let mut backend = crate::hadris_backend::HadrisBackend::new(mount);
+            let root = backend.root();
+            let file = backend.create(root, "hi.txt", crate::backend::Kind::File, "", 0).unwrap();
+            backend.write(file, 0, b"from fat32", 0).unwrap();
+            backend.flush().unwrap();
+        }
+        hlfs::mkfs::mkfs(&mut slice(1), &hlfs::mkfs::MkfsOpts {
+            vol_blocks: 16 * 256,
+            journal_len_blocks: 0,
+            ag_size_blocks: 0,
+            cluster_cap: 0,
+            uuid: [1; 16],
+            time_ns: 0,
+            embed: alloc::vec![(String::from("note"), b"from hlfs".to_vec())],
+        }).unwrap();
+        let mut image = alloc::vec![0; 64 << 20];
+        whole.read_sectors(0, &mut image).unwrap();
+        drop(disk);
+
+        let mut srv = world();
+        image_connector(&mut srv, image);
+        let usb = srv.kernel.frame(b"usb\0");
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, 0], [42, usb, VOID_CAP, VOID_CAP]);
+        assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
+        let volumes = |srv: &FsServer<FakeKernel>| srv.media.volumes(4);
+        assert_eq!(volumes(&srv), [("usb.1".into(), true), ("usb.2".into(), true), ("usb.3".into(), false)]);
+        assert_eq!(read_all(&mut srv, "/usb.1/hi.txt"), b"from fat32");
+        assert_eq!(read_all(&mut srv, "/usb.2/note"), b"from hlfs");
+
+        // The blank partition takes exFAT; the label must fit.
+        assert_eq!(media_op(&mut srv, fs::FS_OP_FORMAT, 4, fs::FS_FORMAT_EXFAT, &format_frame(3, "SPARE")), fs::FS_E_BUSY);
+        assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_EJECT, 4, 0, &[]), fs::FS_OK);
+        assert_eq!(media_op(&mut srv, fs::FS_OP_FORMAT, 4, fs::FS_FORMAT_EXFAT, &format_frame(7, "SPARE")), fs::FS_E_NOT_FOUND);
+        assert_eq!(media_op(&mut srv, fs::FS_OP_FORMAT, 4, fs::FS_FORMAT_EXFAT, &format_frame(3, "SPARE")), fs::FS_OK);
+        assert_eq!(volumes(&srv), [("usb.1".into(), false), ("usb.2".into(), false), ("usb.3".into(), true)]);
+        assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_MOUNT, 4, 0, &[]), fs::FS_OK);
+        let spare = open_inline(&mut srv, 7, "/usb.3").result0;
+        let (file, _) = srv.vfs.create(7, spare, "new.bin", u64::from(fs::FS_KIND_FILE), 1_700_000_000_000).unwrap();
+        srv.vfs.write(7, file, 0, b"exfat bytes", 1_700_000_000_000).unwrap();
+        srv.vfs.close(7, file).unwrap();
+        srv.vfs.close(7, spare).unwrap();
+        assert_eq!(read_all(&mut srv, "/usb.3/new.bin"), b"exfat bytes");
+        assert_eq!(read_all(&mut srv, "/usb.1/hi.txt"), b"from fat32");
+
+        // Repartition as MBR: one FAT32 (LBA) partition over the whole stick.
+        let mut kind = [0; 16];
+        kind[0] = 0x0c;
+        let table = fs::PartitionFrame::new([3; 16], &[fs::PartitionSpec { kind, size: 0 }]).unwrap();
+        let mut frame = alloc::vec![0; 4096];
+        table.encode_into(&mut frame).unwrap();
+        assert_eq!(media_op(&mut srv, fs::FS_OP_PARTITION, 4, fs::FS_TABLE_MBR, &frame), fs::FS_E_BUSY);
+        assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_EJECT, 4, 0, &[]), fs::FS_OK);
+        assert_eq!(media_op(&mut srv, fs::FS_OP_PARTITION, 4, fs::FS_TABLE_MBR, &frame), fs::FS_OK);
+        // Both tables align to 1 MiB: the old FAT32 sits at the new start
+        // and comes back, which is how re-creating a lost table rescues data.
+        assert_eq!(volumes(&srv), [("usb.1".into(), true)]);
+        assert_eq!(read_all(&mut srv, "/usb.1/hi.txt"), b"from fat32");
+        assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_EJECT, 4, 0, &[]), fs::FS_OK);
+        assert_eq!(media_op(&mut srv, fs::FS_OP_FORMAT, 4, fs::FS_FORMAT_FAT, &format_frame(1, "STICK")), fs::FS_OK);
+        assert_eq!(volumes(&srv), [("usb.1".into(), true)]);
+        assert_eq!(open_inline(&mut srv, 7, "/usb.1/hi.txt").status, fs::FS_E_NOT_FOUND);
+
+        // HLFS over the whole disk drops the table; the stale MBR loses.
+        assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_EJECT, 4, 0, &[]), fs::FS_OK);
+        assert_eq!(media_op(&mut srv, fs::FS_OP_FORMAT, 4, fs::FS_FORMAT_HLFS, &format_frame(0, "")), fs::FS_OK);
+        assert_eq!(volumes(&srv), [("usb".into(), true)]);
+        assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_REMOVE, 4, 0, &[]), fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, 7, "/usb").status, fs::FS_E_NOT_FOUND);
+    }
+
+    #[test]
+    fn a_superfloppy_fat_stick_mounts_whole() {
+        use crate::disk::{MemDisk, Slice, shared};
+
+        let whole = Slice::whole(shared(MemDisk::new(8 * 2048, 512)), false);
+        hadris_fat::sync::format(&mut whole.clone(), &hadris_fat::FatOptions::new()).unwrap();
+        let mut image = alloc::vec![0; 8 << 20];
+        whole.read_sectors(0, &mut image).unwrap();
+        let mut srv = world();
+        image_connector(&mut srv, image);
+        let name = srv.kernel.frame(b"flash\0");
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, 0], [42, name, VOID_CAP, VOID_CAP]);
+        assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
+        assert_eq!(srv.media.volumes(4), [("flash".into(), true)]);
+        assert_eq!(open_inline(&mut srv, 7, "/flash").status, fs::FS_OK);
+    }
+
+    #[test]
+    fn removable_volumes_mount_format_eject_and_retire_handles() {
+        use crate::disk::MemDisk;
+        use hlfs::mkfs::{MkfsOpts, mkfs};
+
+        let mut srv = world();
+        let supervisor = fs::FS_MEDIA_BRAND;
+        srv.set_media_connector(|ep, _| {
+            let shared = crate::disk::shared(MemDisk::new(2048 * 8, 512));
+            let mut disk = crate::disk::Slice::whole(shared.clone(), false);
+            if ep == 42 {
+                mkfs(&mut disk, &MkfsOpts {
+                    vol_blocks: 2048,
+                    journal_len_blocks: 0,
+                    ag_size_blocks: 0,
+                    cluster_cap: 0,
+                    uuid: [1; 16],
+                    time_ns: 0,
+                    embed: alloc::vec![(String::from("note"), b"before".to_vec())],
+                }).unwrap();
+            }
+            drop(disk);
+            let disk = alloc::rc::Rc::try_unwrap(shared).ok().unwrap().into_inner();
+            Ok(media::Device { disk, read_only: ep == 43 })
+        });
+
+        let flash = srv.kernel.frame(b"flash\0");
+        let args = [fs::FS_OP_MEDIA_ARRIVE, 31, 4, 0];
+        let caps = [42, flash, VOID_CAP, VOID_CAP];
+        assert_eq!(call(&mut srv, 7, args, caps).status, fs::FS_E_PERM);
+        let result = call(&mut srv, supervisor, args, caps);
+        assert_eq!((result.tag, result.status, result.result0, result.result1), (31, fs::FS_OK, 4, fs::FS_OK));
+        assert_eq!(call(&mut srv, supervisor, args, caps).status, fs::FS_E_EXISTS);
+
+        let root = open_inline(&mut srv, 7, "//").result0;
+        assert!(srv.vfs.readdir(7, root, 0, 32).unwrap().0.iter().any(|row| row.name == "flash"));
+        let old = open_inline(&mut srv, 7, "/flash/note");
+        assert_eq!(old.status, fs::FS_OK);
+        let no_caps = [VOID_CAP; 4];
+        let eject = [fs::FS_OP_MEDIA_EJECT, 32, 4, 0];
+        assert_eq!(call(&mut srv, supervisor, eject, no_caps).status, fs::FS_E_BUSY);
+        let format = [fs::FS_OP_FORMAT, 33, 4, fs::FS_FORMAT_HLFS];
+        let uuid = srv.kernel.frame(&[2; 16]);
+        let format_caps = [uuid, VOID_CAP, VOID_CAP, VOID_CAP];
+        assert_eq!(call(&mut srv, supervisor, format, format_caps).status, fs::FS_E_BUSY);
+        // Leave real journal records behind before reformatting the same medium.
+        srv.vfs.write(7, old.result0, 0, b"dirty", 2).unwrap();
+        srv.vfs.close(7, old.result0).unwrap();
+        assert_eq!(call(&mut srv, supervisor, eject, no_caps).status, fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, 7, "/flash").status, fs::FS_E_NOT_FOUND);
+
+        let usb = srv.kernel.frame(b"usb\0");
+        let arrive = [fs::FS_OP_MEDIA_ARRIVE, 37, 6, 0];
+        let caps = [42, usb, VOID_CAP, VOID_CAP];
+        nomad::server::Handler::notify(&mut srv, 7, arrive, caps);
+        assert_eq!(open_inline(&mut srv, 7, "/usb/note").status, FS_E_NOT_FOUND);
+        nomad::server::Handler::notify(&mut srv, supervisor, arrive, caps);
+        let handle = open_inline(&mut srv, 7, "/usb/note").result0;
+        assert!(srv.vfs.stat(7, handle).is_ok());
+        let remove = [fs::FS_OP_MEDIA_REMOVE, 38, 6, 0];
+        nomad::server::Handler::notify(&mut srv, supervisor, remove, no_caps);
+        assert_eq!(srv.vfs.stat(7, handle), Err(FS_E_BAD_HANDLE));
+        assert_eq!(call(&mut srv, supervisor, format, format_caps).status, fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, 7, "/flash/note").status, fs::FS_E_NOT_FOUND);
+        let disk = open_inline(&mut srv, 7, "/flash").result0;
+        let watch = srv.vfs.watch(7, disk, fs::FS_EVT_MASK_CREATE).unwrap().0;
+        assert_eq!(call(&mut srv, supervisor, [fs::FS_OP_MEDIA_REMOVE, 34, 4, 0], no_caps).status, fs::FS_OK);
+        assert_eq!(srv.vfs.stat(7, disk), Err(FS_E_BAD_HANDLE));
+        assert_eq!(srv.vfs.close(7, watch), Err(FS_E_BAD_HANDLE));
+
+        let blank = call(&mut srv, supervisor, [fs::FS_OP_MEDIA_ARRIVE, 35, 5, 0], [43, flash, VOID_CAP, VOID_CAP]);
+        assert_eq!((blank.status, blank.result1), (fs::FS_OK, FS_E_IO));
+        assert_eq!(call(&mut srv, supervisor, [fs::FS_OP_FORMAT, 36, 5, fs::FS_FORMAT_HLFS], format_caps).status, fs::FS_E_READ_ONLY);
+        assert_eq!(open_inline(&mut srv, 7, "/flash").status, fs::FS_E_NOT_FOUND);
+    }
+
+    #[test]
+    fn root_mount_table_routes_inline_and_buffer_opens() {
+        use crate::backend::Kind;
+        use crate::mounts::{self, Mount};
+
+        let data = mounts::encode(&[Mount { point: "/apps", provider: "scratch", root: "/user" }]).unwrap();
+        let len = data.len() as u64;
+        let boot = ConstFs::new(&[ModuleFile {
+            path: mounts::PATH,
+            frame: VOID_CAP,
+            coverage: Box::leak(data.into_boxed_slice()),
+            len,
+        }]);
+        let mut scratch = RamFs::new();
+        let user = scratch.create(scratch.root(), "user", Kind::Dir, "alice", 0).unwrap();
+        let node = scratch.create(user, "demo", Kind::File, "alice", 0).unwrap();
+        scratch.write(node, 0, b"mount target", 0).unwrap();
+        let mut vfs = Vfs::new(alloc::vec![Box::new(boot), Box::new(scratch)]);
+        assert!(vfs.load_mount_table(&[]).is_err());
+        vfs.load_mount_table(&[("scratch", 1)]).unwrap();
+        let mut srv = FsServer::new(vfs, FakeKernel::new(), Policy::DEMO);
+        let brand = 7;
+
+        let root = open_inline(&mut srv, brand, "//");
+        assert_eq!(root.status, fs::FS_OK);
+        assert!(srv.vfs.readdir(brand, root.result0, 0, 16).unwrap().0.iter()
+            .any(|entry| entry.name == "apps"));
+        let (apps, _) = srv.vfs.walk(brand, root.result0, "apps").unwrap();
+        let (from_apps, _, size) = srv.vfs.openat(brand, apps, "demo").unwrap();
+        assert_eq!(size, 12);
+        let file = open_inline(&mut srv, brand, "//apps/demo");
+        assert_eq!(file.status, fs::FS_OK);
+        let mut data = [0; 12];
+        for handle in [file.result0, from_apps] {
+            assert_eq!(srv.vfs.read(brand, handle, 0, &mut data), Ok(12));
+            assert_eq!(&data, b"mount target");
+        }
+
+        let frame = srv.kernel.frame(b"//system/configs/fs.db\0");
+        let table = call(&mut srv, brand, [FS_OP_OPEN_BUF, 2, 0, 0], [frame, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!(table.status, fs::FS_OK);
+        let out = srv.kernel.frame(b"");
+        let read = call(&mut srv, brand, [FS_OP_READ, 3, table.result0, 0], [out, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!(read.status, fs::FS_OK);
+        assert_eq!(read.result0, len);
+        let bytes = srv.kernel.frame_bytes(out).unwrap();
+        assert_eq!(mounts::decode(&bytes[..len as usize]).unwrap()[0].point, "/apps");
+    }
+
+    #[test]
+    fn the_invocation_unpacks_the_register_file() {
+        let mut regs = MsgRegs::ZEROED;
+        regs.r[1] = FS_OP_OPEN; // r2 (data[0])
+        regs.r[2] = 0x7A6; // r3 (data[1], the tag)
+        regs.r[9] = 0x999; // r10 (the resume cap)
+        let inv = Invocation::unpack(&regs.r, 0xBEEF);
+        assert_eq!(inv.brand, 0xBEEF);
+        assert_eq!(inv.resume_cap, 0x999);
+        assert_eq!(inv.data, [FS_OP_OPEN, 0x7A6, 0, 0]);
+        assert_eq!(inv.caps, [0, 0, 0, 0]);
+        assert_eq!(inv.request().frame_cap, VOID_CAP, "a zero slot decodes as the void cap");
+    }
+
+    #[test]
+    fn open_read_write_close_round_trip_through_frames() {
+        let mut srv = world();
+        let brand = 7;
+
+        // CREATE a file through a name frame (the frame plumbing's
+        // first proof: the name rides the mapped bytes).
+        let (root, _, _) = srv.vfs.open(brand, "/").unwrap();
+        let name_frame = srv.kernel.frame(b"log.txt\0");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_CREATE, 5, root, FS_KIND_FILE as u64],
+            [name_frame, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK, "the create answers through the payload");
+        let file = r.result0;
+
+        // WRITE: the frame's coverage is the payload.
+        let wframe = srv.kernel.frame(b"hello frame quantum");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_WRITE, 6, file, 0],
+            [wframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 4096, "the frame's coverage is the write's count");
+
+        // READ into a fresh frame: the server's fill lands in the
+        // client's bytes (asserted through the fake's arena).
+        let rframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_READ, 7, file, 0],
+            [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 4096);
+        assert_eq!(&srv.kernel.frame_bytes(rframe).unwrap()[..19], b"hello frame quantum");
+
+        // OPEN by path, CLOSE retires.
+        let r = open_inline(&mut srv, brand, "/log.txt");
+        assert_eq!(r.status, fs::FS_OK);
+        let h2 = r.result0;
+        let r = call(&mut srv, brand, [FS_OP_CLOSE, 8, h2, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK);
+        let r = call(&mut srv, brand, [FS_OP_READ, 9, h2, 0], [rframe, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!(r.status, fs::FS_E_BAD_HANDLE);
+    }
+
+    #[test]
+    fn write_buf_uses_the_count_and_rejects_a_truncated_payload() {
+        let mut srv = world();
+        let brand = 7;
+        let (root, _, _) = srv.vfs.open(brand, "/").unwrap();
+        let (file, _) = srv.vfs.create(brand, root, "write-buf", FS_KIND_FILE as u64, 0).unwrap();
+        let mut bytes = [0xAA; 16];
+        bytes[..8].copy_from_slice(&3u64.to_le_bytes());
+        bytes[8..11].copy_from_slice(b"abc");
+        let frame = srv.kernel.frame(&bytes);
+        let r = call(&mut srv, brand, [fs::FS_OP_WRITE_BUF, 1, file, 0], [frame, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!((r.status, r.result0), (fs::FS_OK, 3));
+
+        let malformed = srv.kernel.frame(&4096u64.to_le_bytes());
+        let r = call(&mut srv, brand, [fs::FS_OP_WRITE_BUF, 2, file, 0], [malformed, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!(r.status, FS_E_BOUNDS);
+        let mut out = [0; 16];
+        assert_eq!(srv.vfs.read(brand, file, 0, &mut out), Ok(3));
+        assert_eq!(&out[..3], b"abc");
+    }
+
+    #[test]
+    fn open_buf_carries_long_paths() {
+        let mut srv = world();
+        // A path past the 15-byte inline bound rides a frame.
+        let path = "/boot/a-very-long-file-name.txt";
+        assert!(fs::encode_path(path).is_none());
+        let mut bytes = String::from(path).into_bytes();
+        bytes.push(0);
+        let frame = srv.kernel.frame(&bytes);
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_OPEN_BUF, 3, 0, 0],
+            [frame, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_E_NOT_FOUND, "the path resolves, the file does not");
+        // The seeded file opens by its long-path form.
+        srv.vfs.seed(path, b"long", 1).unwrap();
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_OPEN_BUF, 4, 0, 0],
+            [frame, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result1, 4);
+        // An unterminated path is a malformed word — the coverage
+        // bounds failure. The whole page rides without a NUL (the
+        // frame's own padding is zero; a real unterminated path has
+        // none anywhere in the coverage).
+        let mut full = [b'X'; 4096];
+        full[..17].copy_from_slice(b"/boot/no-nul-here");
+        let bare = srv.kernel.frame(&full);
+        let r = call(&mut srv, 7, [FS_OP_OPEN_BUF, 5, 0, 0], [bare, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!(r.status, fs::FS_E_BOUNDS);
+    }
+
+    #[test]
+    fn walk_stat_and_readdir_through_frames() {
+        let mut srv = world();
+        let brand = 7;
+
+        let root = open_inline(&mut srv, brand, "/").result0;
+        // WALK by name frame.
+        let nframe = srv.kernel.frame(b"boot\0");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_WALK, 2, root, 0],
+            [nframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        let boot = r.result0;
+        assert_eq!(fs::unpack_qid(r.result1).0, FS_KIND_DIR);
+
+        // STAT into a reply frame: the record decodes back.
+        let sframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_STAT, 3, boot, 0],
+            [sframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        let bytes = srv.kernel.frame_bytes(sframe).unwrap();
+        let (stat, total) = fs::Stat::decode(bytes).unwrap();
+        assert_eq!(total as u64, r.result0);
+        assert_eq!(stat.name, "boot");
+        assert_eq!(stat.kind, FS_KIND_DIR);
+        assert_eq!(stat.size, 1, "one child: note.txt");
+
+        // READDIR from the root: the merged listing, END cookie.
+        let dframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_READDIR, 4, root, 0],
+            [dframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        let bytes = srv.kernel.frame_bytes(dframe).unwrap();
+        let (stat, _) = fs::Stat::decode(bytes).unwrap();
+        assert_eq!(stat.name, "boot");
+        assert_eq!(r.result1, FS_READDIR_END, "the page emptied the listing");
+        // A lost anchor (99 names no entry) restarts the walk: the
+        // head repacks — duplicates possible, a lost tail never
+        // (plan #5's own trade).
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_READDIR, 5, root, 99],
+            [dframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.result1, FS_READDIR_END);
+        assert_eq!(r.result0, 72, "the restart repacks the listing's head");
+    }
+
+    #[test]
+    fn readdir_packs_greedily_and_resumes_by_cookie() {
+        let mut srv = world();
+        // Sixty three-byte names (a 72-byte Stat record each) plus
+        // "boot": sixty-one entries against a frame that holds
+        // fifty-six — the greedy stop is real, and the cookie resumes
+        // the tail.
+        for n in 0..60 {
+            srv.vfs.seed(&format!("/f{n:02}"), b"x", 1).unwrap();
+        }
+        let root = open_inline(&mut srv, 7, "/").result0;
+        let dframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READDIR, 6, root, 0],
+            [dframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        // 4096 / 72 = 56 records (the last one cannot straddle).
+        assert_eq!(r.result0, 56 * 72, "the greedy stop at fifty-six records");
+        // The cookie is the LAST SERVED entry's name key (plan #5) —
+        // an identity, not an offset; opaque to the client.
+        let cookie = r.result1;
+        assert_ne!(cookie, 0);
+        assert_ne!(cookie, FS_READDIR_END);
+        // The tail: five more entries (four f's and "boot" — the
+        // listing is name-sorted), then end.
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READDIR, 7, root, cookie],
+            [dframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 5 * 72);
+        assert_eq!(r.result1, FS_READDIR_END);
+        let bytes = srv.kernel.frame_bytes(dframe).unwrap();
+        let (stat, _) = fs::Stat::decode(bytes).unwrap();
+        // The sorted listing is [boot, f00..f59]; entry 56 is f55.
+        assert_eq!(stat.name, "f55", "the sorted tail's first record");
+    }
+
+    #[test]
+    fn read_window_materializes_zero_pads_and_mints() {
+        let mut srv = world();
+        let brand = 7;
+
+        let r = open_inline(&mut srv, brand, "/boot/note.txt");
+        let file = r.result0;
+        // A 5000-byte file: the window is 2 pages (next pow2), the
+        // valid word is 5000, the tail is zero.
+        srv.vfs.write(brand, file, 0, &[7u8; 5000], 2).unwrap();
+
+        let r = call(&mut srv, brand, [FS_OP_READ_WINDOW, 7, file, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 5000, "the valid bytes at the window's head");
+        assert_ne!(r.window_cap, VOID_CAP, "the window cap rides the reply");
+        // The mint: over a drawn 2-page frame, read-only.
+        let (src, off, len) = *srv.kernel.mints.get(&r.window_cap).unwrap();
+        assert_eq!(off, 0, "the materialized window covers the whole frame");
+        assert_eq!(len, 2 * 4096);
+        let bytes = srv.kernel.frame_bytes(src).unwrap();
+        assert_eq!(&bytes[..5000], &[7u8; 5000]);
+        assert!(bytes[5000..].iter().all(|&b| b == 0), "the zero-padded tail");
+        // The offset window: the head skips.
+        let r = call(&mut srv, brand, [FS_OP_READ_WINDOW, 8, file, 4998], [VOID_CAP; 4]);
+        assert_eq!(r.result0, 2);
+        let (src, _, _) = *srv.kernel.mints.get(&r.window_cap).unwrap();
+        assert_eq!(&srv.kernel.frame_bytes(src).unwrap()[..2], &[7u8; 2]);
+        // At/after EOF: the empty window.
+        let r = call(&mut srv, brand, [FS_OP_READ_WINDOW, 9, file, 5000], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 0);
+        assert_eq!(r.window_cap, VOID_CAP);
+    }
+
+    #[test]
+    fn batch_sync_executes_and_replies_in_place() {
+        let mut srv = world();
+        let brand = 7;
+
+        // Seed two files; the batch opens both and closes the root.
+        srv.vfs.seed("/a.txt", b"a", 1).unwrap();
+        srv.vfs.seed("/b.txt", b"b", 1).unwrap();
+        let root = open_inline(&mut srv, brand, "/").result0;
+
+        let mut ops: [fs::BatchOp; 3] = [fs::BatchOp {
+            opcode: FS_OP_CLOSE,
+            tag: 0,
+            handle: 0,
+            arg: 0,
+            name: [0; 2],
+        }; 3];
+        ops[0] = fs::BatchOp::with_name(FS_OP_OPEN, 11, 0, 0, "/a.txt").unwrap();
+        ops[1] = fs::BatchOp::with_name(FS_OP_OPEN, 12, 0, 0, "/b.txt").unwrap();
+        ops[2] = fs::BatchOp { opcode: FS_OP_CLOSE, tag: 13, handle: root, arg: 0, name: [0; 2] };
+        let mut frame_bytes = [0u8; fs::FS_BATCH_ENTRY_SIZE * 3];
+        for (i, op) in ops.iter().enumerate() {
+            let mut words = [0u64; fs::FS_BATCH_ENTRY_WORDS];
+            op.encode(&mut words);
+            fs::batch_write_entry(&mut frame_bytes, i, &words);
+        }
+        let frame = srv.kernel.frame(&frame_bytes);
+
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_BATCH, 20, 0, 0],
+            [frame, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 3, "entries_done");
+
+        // The entries are replies in place: tags survive, statuses OK.
+        let bytes = srv.kernel.frame_bytes(frame).unwrap();
+        let words = fs::batch_read_entry(bytes, 0).unwrap();
+        // The session already held the root (handle 1): the batch's
+        // OPENs draw 2 and 3.
+        assert_eq!([words[0], words[1], words[2]], [11, fs::FS_OK, 2], "handle 2, size 1");
+        let words = fs::batch_read_entry(bytes, 2).unwrap();
+        assert_eq!([words[0], words[1]], [13, fs::FS_OK]);
+        // The CLOSE took: the root handle is retired.
+        let dframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_READDIR, 21, root, 0],
+            [dframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_E_BAD_HANDLE);
+    }
+
+    #[test]
+    fn batch_fails_closed_before_any_entry_runs() {
+        let mut srv = world();
+        let brand = 7;
+        srv.vfs.seed("/a.txt", b"a", 1).unwrap();
+
+        // A READ entry cannot batch (its result needs a personal
+        // frame): the whole batch refuses, nothing executes.
+        let ops = [
+            fs::BatchOp::with_name(FS_OP_OPEN, 11, 0, 0, "/a.txt").unwrap(),
+            fs::BatchOp { opcode: FS_OP_READ, tag: 12, handle: 1, arg: 0, name: [0; 2] },
+        ];
+        let mut frame_bytes = [0u8; fs::FS_BATCH_ENTRY_SIZE * 2];
+        for (i, op) in ops.iter().enumerate() {
+            let mut words = [0u64; fs::FS_BATCH_ENTRY_WORDS];
+            op.encode(&mut words);
+            fs::batch_write_entry(&mut frame_bytes, i, &words);
+        }
+        let frame = srv.kernel.frame(&frame_bytes);
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_BATCH, 20, 0, 0],
+            [frame, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_E_BAD_OPCODE);
+        // Nothing ran: the entry words are untouched (the OPEN would
+        // have overwritten its slot with a reply).
+        let bytes = srv.kernel.frame_bytes(frame).unwrap();
+        let words = fs::batch_read_entry(bytes, 0).unwrap();
+        assert_eq!(words[1], 11, "the entry's tag still sits in place");
+    }
+
+    #[test]
+    fn batch_async_rides_send_delivery_with_completions() {
+        let mut srv = world();
+        let brand = 7;
+        srv.vfs.seed("/w.bin", b"windowed", 1).unwrap();
+        let file = open_inline(&mut srv, brand, "/w.bin").result0;
+
+        // The async batch: an OPEN plus a READ_WINDOW, sent
+        // fire-and-forget at the service endpoint, completions to
+        // caps[1].
+        let ops = [
+            fs::BatchOp::with_name(FS_OP_OPEN, 31, 0, 0, "/w.bin").unwrap(),
+            fs::BatchOp { opcode: FS_OP_READ_WINDOW, tag: 32, handle: file, arg: 0, name: [0; 2] },
+        ];
+        let mut frame_bytes = [0u8; fs::FS_BATCH_ENTRY_SIZE * 2];
+        for (i, op) in ops.iter().enumerate() {
+            let mut words = [0u64; fs::FS_BATCH_ENTRY_WORDS];
+            op.encode(&mut words);
+            fs::batch_write_entry(&mut frame_bytes, i, &words);
+        }
+        let frame = srv.kernel.frame(&frame_bytes);
+
+        let inv = Invocation::send_delivered(
+            brand,
+            [FS_OP_BATCH, 30, FS_BATCH_FLAG_ASYNC, 0],
+            [frame, 0xE001, VOID_CAP, VOID_CAP],
+        );
+        let (d, c) = srv.handle(&inv);
+        let reply = Reply::decode(&d, &c);
+        assert_eq!(reply.status, fs::FS_OK);
+        assert_eq!(reply.result0, 2, "entries executed");
+
+        // The CQ: two completions on the endpoint, one per entry —
+        // the second carries the READ_WINDOW's cap.
+        assert_eq!(srv.kernel.completions.len(), 2);
+        let (ep, data, caps) = srv.kernel.completions[0];
+        assert_eq!(ep, 0xE001);
+        assert_eq!([data[0], data[1]], [31, fs::FS_OK]);
+        assert_eq!(caps[0], VOID_CAP);
+        let (ep, data, caps) = srv.kernel.completions[1];
+        assert_eq!(ep, 0xE001);
+        assert_eq!([data[0], data[1], data[2]], [32, fs::FS_OK, 8]);
+        assert_ne!(caps[0], VOID_CAP, "the window cap rides the completion");
+    }
+
+    #[test]
+    fn batch_async_via_call_is_the_refused_deadlock_shape() {
+        let mut srv = world();
+        // CALL delivery + the ASYNC flag: the sender is blocked
+        // awaiting the reply, nobody WAITs the completion endpoint,
+        // and a mid-CALL completion SEND would park this server
+        // forever — refused (fs-abi-v2.md §7's correction).
+        let frame = srv.kernel.frame(&[0u8; fs::FS_BATCH_ENTRY_SIZE]);
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_BATCH, 40, FS_BATCH_FLAG_ASYNC, 0],
+            [frame, 0xE001, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_E_BAD_OPCODE);
+        assert_eq!(srv.kernel.completions.len(), 0, "nothing was sent");
+    }
+
+    #[test]
+    fn send_delivery_serves_exactly_the_async_batch() {
+        let mut srv = world();
+        // A SEND-delivered OPEN: no reply route, no completion
+        // endpoint — not executed, not guessed.
+        let slots = fs::encode_path("/boot/note.txt").unwrap();
+        let inv = Invocation::send_delivered(7, [FS_OP_OPEN, 2, slots[0], slots[1]], [VOID_CAP; 4]);
+        let (d, _) = srv.handle(&inv);
+        assert_eq!(Reply::decode(&d, &[VOID_CAP; 4]).status, FS_E_BAD_OPCODE);
+        // ...and the async flag without the endpoint is malformed.
+        let frame = srv.kernel.frame(&[0u8; fs::FS_BATCH_ENTRY_SIZE]);
+        let inv = Invocation::send_delivered(
+            7,
+            [FS_OP_BATCH, 3, FS_BATCH_FLAG_ASYNC, 0],
+            [frame, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        let (d, _) = srv.handle(&inv);
+        assert_eq!(Reply::decode(&d, &[VOID_CAP; 4]).status, fs::FS_E_BOUNDS);
+    }
+
+    #[test]
+    fn the_read_only_era_refuses_the_mutation_plane() {
+        let mut srv = world();
+        let brand = 7;
+        let file = open_inline(&mut srv, brand, "/boot/note.txt").result0;
+        srv.vfs.set_read_only(true);
+
+        let wframe = srv.kernel.frame(b"xx");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_WRITE, 5, file, 0],
+            [wframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_E_READ_ONLY, "the mode-1 gate answers E_RO");
+        let nframe = srv.kernel.frame(b"new.txt\0");
+        let root = open_inline(&mut srv, brand, "/").result0;
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_CREATE, 6, root, FS_KIND_FILE as u64],
+            [nframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_E_READ_ONLY);
+        // The read plane stays live through the gate.
+        let rframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_READ, 7, file, 0],
+            [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 10);
+    }
+
+    #[test]
+    fn the_brand_policy_registers_or_refuses() {
+        // The demo policy: a first-seen brand serves.
+        let mut srv = world();
+        let r = open_inline(&mut srv, 0x42, "/boot/note.txt");
+        assert_eq!(r.status, fs::FS_OK);
+        assert!(srv.vfs.has_session(0x42));
+
+        // The locked policy: an unknown brand is a bad handle.
+        let mut srv = FsServer::new(srv.vfs, FakeKernel::new(), Policy::LOCKED);
+        let r = open_inline(&mut srv, 0x99, "/boot/note.txt");
+        assert_eq!(r.status, FS_E_BAD_HANDLE);
+        // The pre-registered brand still serves.
+        let r = open_inline(&mut srv, 7, "/boot/note.txt");
+        assert_eq!(r.status, fs::FS_OK);
+    }
+
+    #[test]
+    fn kernel_refusals_answer_io() {
+        let mut srv = world();
+        let r = open_inline(&mut srv, 7, "/boot/note.txt");
+        assert_eq!(r.status, fs::FS_OK, "the register path needs no kernel");
+        let file = r.result0;
+        // The injection counts effects (dev's fake discipline):
+        // fail_after(0) fails from the second effect on — the first
+        // read's map passes (its unmap fails silently), the second
+        // read's map refuses, and the refusal surfaces as FS_E_IO.
+        srv.kernel.fail_after(0);
+        let rframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 2, file, 0],
+            [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 3, file, 0],
+            [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_E_IO, "the mapping's refusal is the transfer's");
+    }
+
+    #[test]
+    fn remove_and_the_namespace_guards_through_the_loop() {
+        let mut srv = world();
+        let brand = 7;
+        srv.vfs.seed("/gone.txt", b"bye", 1).unwrap();
+        let file = open_inline(&mut srv, brand, "/gone.txt").result0;
+
+        let r = call(&mut srv, brand, [FS_OP_REMOVE, 9, file, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK);
+        let r = open_inline(&mut srv, brand, "/gone.txt");
+        assert_eq!(r.status, FS_E_NOT_FOUND);
+
+        // The mount guard: what a binding sits on refuses removal.
+        srv.vfs.bind("/boot", "/", 0).unwrap();
+        let r = open_inline(&mut srv, brand, "/boot");
+        assert_eq!(r.status, fs::FS_OK);
+        let r = call(&mut srv, brand, [FS_OP_REMOVE, 10, r.result0, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_E_BAD_PATH, "the namespace outranks the backing");
+    }
+
+    // -------------------------------------------------------------------
+    // The zero-copy planes (the module backing)
+    // -------------------------------------------------------------------
+
+    /// READ at a page-aligned offset of a module-backed file answers
+    /// the mode-1 sub-window: `n = min(PAGE, remaining)` bytes at the
+    /// minted window's head, the geometry exactly this read's page
+    /// (the interior full page, or the file's last partial one), the
+    /// caller's ride frame never mapped.
+    #[test]
+    fn read_answers_the_mode1_subwindow_at_aligned_offsets() {
+        let (mut srv, frame) = module_world();
+        let r = open_inline(&mut srv, 7, "/boot/image.bin");
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result1, 0x2800, "the open reports the module file's size");
+        let file = r.result0;
+
+        // The ride the caller offers: its bytes must stay untouched
+        // (the window branch never maps it — the documented waste is
+        // the draw, not a fill).
+        let ride = srv.kernel.frame(b"");
+        let untouched = srv.kernel.frame_bytes(ride).unwrap().to_vec();
+
+        // offset 0: the file's first page, n = PAGE.
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 2, file, 0],
+            [ride, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 4096, "n = min(PAGE, remaining)");
+        assert_ne!(r.window_cap, VOID_CAP, "the mode-1 shape rides the reply");
+        assert_eq!(*srv.kernel.mints.get(&r.window_cap).unwrap(), (frame, 0, 4096));
+        assert_eq!(
+            srv.kernel.frame_bytes(ride).unwrap(),
+            &untouched[..],
+            "the ride was never touched"
+        );
+
+        // An interior page: [4096, 8192).
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 3, file, 4096],
+            [ride, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.result0, 4096);
+        assert_eq!(*srv.kernel.mints.get(&r.window_cap).unwrap(), (frame, 4096, 4096));
+
+        // The last partial page: n = 0x800, the window runs to
+        // page_round(EOF) = 0x3000 — the tail beyond n is the module's
+        // verified zero padding.
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 4, file, 0x2000],
+            [ride, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.result0, 0x800);
+        assert_eq!(*srv.kernel.mints.get(&r.window_cap).unwrap(), (frame, 0x2000, 0x1000));
+
+        // No mapping ever happened for a minted read: the dialogue
+        // holds mints only.
+        assert!(
+            !srv.kernel.calls.iter().any(|c| matches!(c, crate::transport::fake::Call::MapFrame { .. })),
+            "the caller's frame was never mapped"
+        );
+    }
+
+    /// READ at an unaligned offset (and at/after EOF) takes the copy
+    /// plane: the caller's frame is filled, the window cap is void —
+    /// the byte-exact contract every client already knew.
+    #[test]
+    fn read_fills_the_frame_when_the_offset_is_unaligned() {
+        let (mut srv, _frame) = module_world();
+        let file = open_inline(&mut srv, 7, "/boot/image.bin").result0;
+
+        // Unaligned: the ride is filled with the file's bytes (the
+        // frame's coverage capped by the remaining tail).
+        let ride = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 2, file, 0x2010],
+            [ride, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 0x7F0, "the frame's coverage is the quantum");
+        assert_eq!(r.window_cap, VOID_CAP, "no window — the fill was the answer");
+        let bytes = srv.kernel.frame_bytes(ride).unwrap();
+        assert_eq!(bytes[0], mod_byte(0x2010));
+        assert_eq!(bytes[16], mod_byte(0x2020));
+        assert_eq!(bytes[0x7EF], mod_byte(0x27FF));
+        assert!(bytes[0x7F0..].iter().all(|&b| b == 0), "the ride's tail untouched");
+
+        // At/after EOF: n = 0, the ride untouched.
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 3, file, 0x2800],
+            [ride, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 0);
+        assert_eq!(r.window_cap, VOID_CAP);
+    }
+
+    /// `READ_WINDOW` over a module-backed file at a page-aligned
+    /// offset mints the file's own pages — `[align(offset),
+    /// page_round(EOF))`, the result word the valid byte count, zero
+    /// copies by construction. Unaligned offsets materialize; EOF
+    /// answers the empty window.
+    #[test]
+    fn read_window_mints_the_modules_own_pages() {
+        let (mut srv, frame) = module_world();
+        let file = open_inline(&mut srv, 7, "/boot/image.bin").result0;
+
+        // The whole file from 0: the window is the module's pages
+        // [0, 0x3000), the valid word the file's whole length.
+        let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 2, file, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 0x2800, "window_len = the valid bytes");
+        assert_eq!(*srv.kernel.mints.get(&r.window_cap).unwrap(), (frame, 0, 0x3000));
+        // Nothing was drawn: the module's pages were already the file.
+        assert!(
+            !srv
+                .kernel
+                .calls
+                .iter()
+                .any(|c| matches!(c, crate::transport::fake::Call::FrameAlloc { .. })),
+            "a minted window draws nothing"
+        );
+
+        // From 0x2000: [0x2000, 0x3000), valid 0x800.
+        let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 3, file, 0x2000], [VOID_CAP; 4]);
+        assert_eq!(r.result0, 0x800);
+        assert_eq!(*srv.kernel.mints.get(&r.window_cap).unwrap(), (frame, 0x2000, 0x1000));
+
+        // An unaligned offset materializes the byte-exact shape: a
+        // drawn frame, the file's tail at its head, a mint over it.
+        let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 4, file, 0x2010], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 0x7F0);
+        let (src, off, len) = *srv.kernel.mints.get(&r.window_cap).unwrap();
+        assert_ne!(src, frame, "a drawn frame, not the module");
+        assert_eq!(off, 0);
+        assert_eq!(len, 4096);
+        let bytes = srv.kernel.frame_bytes(src).unwrap();
+        assert_eq!(bytes[0], mod_byte(0x2010));
+        assert_eq!(bytes[0x7EF], mod_byte(0x27FF));
+        assert!(bytes[0x7F0..].iter().all(|&b| b == 0), "the zero-padded tail");
+
+        // At/after EOF: the empty window.
+        let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 5, file, 0x2800], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 0);
+        assert_eq!(r.window_cap, VOID_CAP);
+    }
+
+    /// The read plane is a read (plan #7 + the window plane): a
+    /// session without `R_READ` cannot even OPEN — but its
+    /// registration-minted attach handle (the 9P Tattach shape, the
+    /// handoff's decided knot) still names the root for CREATE, and a
+    /// handle it legitimately holds (CREATE's born-open one,
+    /// `R_CREATE` only) still refuses READ and READ_WINDOW before any
+    /// kernel effect.
+    #[test]
+    fn the_window_plane_is_a_read() {
+        let mut srv = world();
+        srv.vfs.register_session(8, "bob", crate::server::R_CREATE);
+
+        // OPEN without R_READ: the gate answers before any walk
+        // (plan #7 — existence and size are not free metadata).
+        let r = open_inline(&mut srv, 8, "/boot/note.txt");
+        assert_eq!(r.status, fs::FS_E_PERM);
+
+        // The attach handle: registration minted the root into bob's
+        // own table — no OPEN, no read right spent. CREATE's parent
+        // comes from the session's birthright, not the gated walk.
+        let root = crate::server::ROOT_HANDLE;
+        let name_frame = srv.kernel.frame(b"w.txt\0");
+        let r = call(
+            &mut srv,
+            8,
+            [fs::FS_OP_CREATE, 5, root, fs::FS_KIND_FILE as u64],
+            [name_frame, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        let file = r.result0;
+
+        let ride = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            8,
+            [FS_OP_READ, 2, file, 0],
+            [ride, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_E_PERM);
+        let r = call(&mut srv, 8, [FS_OP_READ_WINDOW, 3, file, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_E_PERM);
+        assert!(
+            !srv.kernel.calls.iter().any(|c| matches!(c, crate::transport::fake::Call::MintRoSubwindow { .. })),
+            "no mint happened for a refused read"
+        );
+    }
+
+    /// The window page budget (plan #15): materialized pages are spent
+    /// for the server's life — the named budget answers BUSY at the
+    /// limit, and the read plane is unaffected (the budget is the
+    /// window's, not the file's). The read plane pages by offset (the
+    /// handoff's decided knot: the v1 frame contract stays — one page
+    /// per CALL; multi-page streaming in one CALL is the ABI v4
+    /// batch's #11, not this plane's).
+    #[test]
+    fn the_window_budget_answers_busy_at_the_limit() {
+        let mut srv = world();
+        srv.vfs.seed("/big", &[7u8; 5000], 1).unwrap();
+        srv.set_window_budget(4);
+        let file = open_inline(&mut srv, 7, "/big").result0;
+
+        let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 3, file, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK);
+        let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 4, file, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_OK, "a 4-page budget fits two 2-page windows");
+        let r = call(&mut srv, 7, [FS_OP_READ_WINDOW, 5, file, 0], [VOID_CAP; 4]);
+        assert_eq!(r.status, fs::FS_E_BUSY, "the third hears the server's own word");
+
+        // The read plane sails through the limit (a copy, not a
+        // window) — paged by offset, the frame's coverage the ask:
+        // 5000 bytes are two CALLs through a one-page frame.
+        let dframe = srv.kernel.frame(b"");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 6, file, 0],
+            [dframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 4096, "the head page — the frame's whole coverage");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 7, file, 4096],
+            [dframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        assert_eq!(r.result0, 904, "the tail page — the file's last valid bytes");
+    }
+
+    /// The timer connect clocks the mutations (план #6): a WRITE/CREATE
+    /// through the loop stamps the timer's TIME_NOW (monotone ms since
+    /// boot), not the invocation counter; absent connect — the old
+    /// synthetic tick.
+    #[test]
+    fn the_timer_connect_clocks_the_mutations() {
+        let mut srv = world();
+        srv.kernel.now_ns = 5_000_000_000; // 5 s since boot → 5000 ms
+        srv.set_timer(Some(0x777));
+
+        let root = open_inline(&mut srv, 7, "/").result0;
+        let name_frame = srv.kernel.frame(b"w.txt\0");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_CREATE, 5, root, FS_KIND_FILE as u64],
+            [name_frame, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        let file = r.result0;
+        let st = srv.vfs.stat(7, file).unwrap();
+        assert_eq!(st.stat.mtime_ms, 5000, "the mutation's clock is the timer's");
+
+        // The dialogue was TIME_NOW on the connect's cap.
+        assert!(srv.kernel.calls.iter().any(|c| matches!(
+            c,
+            crate::transport::fake::Call::TimerCall { ep: 0x777, .. }
+        )));
+
+        // Absent connect: the synthetic tick (one per invocation —
+        // the tick was never consumed while the timer answered, so
+        // this CREATE is the tick's first).
+        srv.set_timer(None);
+        let name_frame = srv.kernel.frame(b"v.txt\0");
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_CREATE, 6, root, FS_KIND_FILE as u64],
+            [name_frame, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, fs::FS_OK);
+        let st = srv.vfs.stat(7, r.result0).unwrap();
+        assert_eq!(st.stat.mtime_ms, 1, "the synthetic tick counts invocations");
+    }
+
+    /// The v4 attribute plane through the wire: GETATTR's row into the
+    /// reply frame, SETATTR's record out of the request frame, the
+    /// xattr row riding the frame both ways — the whole plane's first
+    /// end-to-end proof (the ABI's own codec tests pin the records;
+    /// this one pins the plumbing).
+    #[test]
+   fn the_attribute_plane_serves_through_frames() {
+    let mut srv = world();
+    let brand = 7;
+    let (root, _, _) = srv.vfs.open(brand, "/").unwrap();
+    let name_frame = srv.kernel.frame(b"a.txt\0");
+    let r = call(
+        &mut srv,
+        brand,
+        [FS_OP_CREATE, 5, root, FS_KIND_FILE as u64],
+        [name_frame, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    let file = r.result0;
+
+    // GETATTR: the born row (file 0666 + S_IFREG) rides the frame.
+    let rframe = srv.kernel.frame(&[0u8; 4096]);
+    let r = call(
+        &mut srv,
+        brand,
+        [fs::FS_OP_GETATTR, 6, file, 0],
+        [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    assert_eq!(r.result0, fs::FS_ATTR_ROW_FIXED as u64);
+    let (row, _) = fs::AttrRow::decode(srv.kernel.frame_bytes(rframe).unwrap()).unwrap();
+    assert_eq!(row.mode, 0x8000 | 0o666);
+    assert_eq!(row.nlink, 1);
+
+    // SETATTR: chmod 0600 through the request record (the frame
+    // carries the 24 bytes; the fake pads to the page).
+    let record = {
+        let mut b = [0u8; 24];
+        b[..8].copy_from_slice(&(0o600u64).to_le_bytes());
+        b[8..16].copy_from_slice(&fs::FS_ATTR_UNSET.to_le_bytes());
+        b[16..].copy_from_slice(&fs::FS_ATTR_UNSET.to_le_bytes());
+        b
+    };
+    let sframe = srv.kernel.frame(&record);
+    let r = call(
+        &mut srv,
+        brand,
+        [fs::FS_OP_SETATTR, 7, file, 0],
+        [sframe, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    // SETATTR answers no row (the ABI's own word: the 24-byte AttrSet
+    // rides the request frame) — the change reads back through a
+    // fresh GETATTR.
+    let r = call(
+        &mut srv,
+        brand,
+        [fs::FS_OP_GETATTR, 14, file, 0],
+        [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    let (row, _) = fs::AttrRow::decode(srv.kernel.frame_bytes(rframe).unwrap()).unwrap();
+    assert_eq!(row.mode, 0x8000 | 0o600);
+
+    // XSET through the name-NUL-value frame; XLIST through the
+    // reply; XGET round-trips; XREMOVE answers the missing word.
+    let xframe = srv.kernel.frame(b"user.note\0v1");
+    let r = call(
+        &mut srv,
+        brand,
+        [fs::FS_OP_XSET, 8, file, fs::xattr_offset(0, 2)],
+        [xframe, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    let lframe = srv.kernel.frame(&[0u8; 4096]);
+    let r = call(
+        &mut srv,
+        brand,
+        [fs::FS_OP_XLIST, 9, file, 0],
+        [lframe, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    assert_eq!(r.result0, 10, "user.note NUL — ten bytes");
+    assert_eq!(&srv.kernel.frame_bytes(lframe).unwrap()[..10], b"user.note\0");
+
+    let gframe = srv.kernel.frame(&[0u8; 4096]);
+    let nframe = srv.kernel.frame(b"user.note\0");
+    let r = call(
+        &mut srv,
+        brand,
+        [fs::FS_OP_XGET, 10, file, 0],
+        [nframe, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    assert_eq!(r.result0, 2);
+    assert_eq!(&srv.kernel.frame_bytes(nframe).unwrap()[..2], b"v1");
+    let _ = gframe;
+
+    // The flags row and the missing word, one wire word each.
+    let cframe = srv.kernel.frame(b"user.note\0v2");
+    let r = call(
+        &mut srv,
+        brand,
+        [fs::FS_OP_XSET, 11, file, fs::xattr_offset(fs::FS_XATTR_CREATE, 2)],
+        [cframe, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_E_EXISTS, "create-only on a present name");
+    let absent_frame = srv.kernel.frame(b"absent\0");
+    let r = call(
+        &mut srv,
+        brand,
+        [fs::FS_OP_XGET, 12, file, 0],
+        [absent_frame, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_E_NOATTR, "the POSIX ENODATA word");
+
+    // A malformed SETATTR record (kind bits in the mode word) is a
+    // word-level refusal — no backing effect.
+    let mut bad = [0u8; 24];
+    bad[..8].copy_from_slice(&(0x8000u64 | 0o644).to_le_bytes());
+    let bframe = srv.kernel.frame(&bad);
+    let r = call(
+        &mut srv,
+        brand,
+        [fs::FS_OP_SETATTR, 13, file, 0],
+        [bframe, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_E_BAD_PATH);
+}
+
+// -- v5: the event plane (ЗВ-3) ---------------------------------------
+
+/// Decodes every record off an EVENTS reply frame's packed bytes —
+/// owned `(kind, name)` pairs (the record's name borrows the fake's
+/// arena; the assertions want plain data).
+fn decode_events(
+    srv: &FsServer<FakeKernel>,
+    frame: u64,
+    bytes: u64,
+) -> Vec<(u16, String)> {
+    let raw = srv.kernel.frame_bytes(frame).unwrap();
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < bytes as usize {
+        let (rec, len) = fs::EventRecord::decode(&raw[at..]).unwrap();
+        out.push((rec.kind, String::from(rec.name)));
+        at += len;
+    }
+    out
+}
+
+#[test]
+fn watch_events_drain_pages_through_frames() {
+    let mut srv = world();
+    let watcher = 7;
+    let hand = 8; // auto-registered by the DEMO policy, R_ALL
+
+    // The watcher subscribes the root (every kind), the cursor born 0.
+    let root = open_inline(&mut srv, watcher, "//").result0;
+    let w = call(
+        &mut srv,
+        watcher,
+        [FS_OP_WATCH, 41, root, fs::FS_EVT_MASK_ALL],
+        [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(w.status, fs::FS_OK);
+    assert_eq!(w.result1, 0, "the subscription's birth cursor");
+    let watch = w.result0;
+
+    // Another brand mutates through the wire: a born file, a write,
+    // a truncate, a move, an unlink (the frames ride the caps[0] seam).
+    let hroot = open_inline(&mut srv, hand, "//").result0;
+    let name = srv.kernel.frame(b"log.txt\0");
+    let born = call(
+        &mut srv,
+        hand,
+        [FS_OP_CREATE, 51, hroot, fs::FS_KIND_FILE as u64],
+        [name, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(born.status, fs::FS_OK);
+    let file = born.result0;
+    let payload = srv.kernel.frame(b"payload...");
+    let written = call(
+        &mut srv,
+        hand,
+        [FS_OP_WRITE, 52, file, 0],
+        [payload, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(written.status, fs::FS_OK);
+    let r = call(
+        &mut srv,
+        hand,
+        [FS_OP_TRUNCATE, 53, file, 4],
+        [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    let moved = srv.kernel.frame(b"log.txt\0new.txt\0");
+    let r = call(
+        &mut srv,
+        hand,
+        [FS_OP_RENAME, 54, hroot, hroot],
+        [moved, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    let r = call(
+        &mut srv,
+        hand,
+        [FS_OP_CLOSE, 55, file, 0],
+        [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    // REMOVE rides a handle: walk to the renamed name first.
+    let (hnew, _) = srv.vfs.walk(hand, hroot, "new.txt").unwrap();
+    let r = call(
+        &mut srv,
+        hand,
+        [FS_OP_REMOVE, 56, hnew, 0],
+        [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+
+    // The drain: CREATE/RENAME/REMOVE (the root's structural row — the
+    // write/truncate are the FILE node's own events, a file watch's
+    // row, never the directory's).
+    let out = srv.kernel.frame(b"");
+    let page = call(
+        &mut srv,
+        watcher,
+        [FS_OP_EVENTS, 61, watch, 0],
+        [out, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(page.status, fs::FS_OK);
+    // 12-byte heads: CREATE "log.txt" (7), RENAME "log.txt\0new.txt"
+    // (15), REMOVE "new.txt" (7).
+    assert_eq!(page.result0 as usize, 19 + 27 + 19);
+    assert_eq!(
+        decode_events(&srv, out, page.result0),
+        alloc::vec![
+            (fs::FS_EVT_CREATE, String::from("log.txt")),
+            (fs::FS_EVT_RENAME, String::from("log.txt\0new.txt")),
+            (fs::FS_EVT_REMOVE, String::from("new.txt")),
+        ]
+    );
+    // The next cursor is the last packed record's seq; caught up.
+    assert_eq!(page.result1, 3);
+    let again = call(
+        &mut srv,
+        watcher,
+        [FS_OP_EVENTS, 62, watch, page.result1],
+        [out, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(again.status, fs::FS_OK);
+    assert_eq!(again.result0, 0, "caught up: an empty page");
+    assert_eq!(again.result1, page.result1, "the cursor echoes");
+
+    // A file watch: the node's own row (WRITE/ATTR, nameless records)
+    // rides the same frames.
+    let f7 = srv.kernel.frame(b"mine.txt\0");
+    let born = call(
+        &mut srv,
+        watcher,
+        [FS_OP_CREATE, 71, root, fs::FS_KIND_FILE as u64],
+        [f7, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(born.status, fs::FS_OK);
+    let mine = born.result0;
+    let (fw, _) = srv.vfs.watch(watcher, mine, fs::FS_EVT_MASK_ALL).unwrap();
+    let payload = srv.kernel.frame(b"bytes");
+    let r = call(
+        &mut srv,
+        watcher,
+        [FS_OP_WRITE, 72, mine, 0],
+        [payload, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    let value = srv.kernel.frame(b"k\0v");
+    let r = call(
+        &mut srv,
+        watcher,
+        [fs::FS_OP_XSET, 73, mine, fs::xattr_offset(0, 1)],
+        [value, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    let out2 = srv.kernel.frame(b"");
+    let page = call(
+        &mut srv,
+        watcher,
+        [FS_OP_EVENTS, 74, fw, 0],
+        [out2, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(page.status, fs::FS_OK);
+    assert_eq!(
+        decode_events(&srv, out2, page.result0),
+        alloc::vec![(fs::FS_EVT_WRITE, String::from("")), (fs::FS_EVT_ATTR, String::from(""))]
+    );
+
+    // CLOSE retires the subscription (the fid's own CLOSE untouched —
+    // one counter, one space).
+    let r = call(
+        &mut srv,
+        watcher,
+        [FS_OP_CLOSE, 75, fw, 0],
+        [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    let gone = call(
+        &mut srv,
+        watcher,
+        [FS_OP_EVENTS, 76, fw, 0],
+        [out2, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(gone.status, FS_E_BAD_HANDLE);
+}
+
+#[test]
+fn watch_refuses_its_word_shapes() {
+    let mut srv = world();
+    let brand = 7;
+    let root = open_inline(&mut srv, brand, "//").result0;
+
+    // An unknown mask bit refuses at the word level (the walk plane's
+    // fail-closed rule) — nothing was subscribed.
+    let r = call(
+        &mut srv,
+        brand,
+        [FS_OP_WATCH, 81, root, fs::FS_EVT_MASK_ALL | (1 << 6)],
+        [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, FS_E_BAD_PATH);
+
+    // EVENTS without its reply frame refuses too (the frame IS the
+    // plane's destination).
+    let (w, _) = srv.vfs.watch(brand, root, fs::FS_EVT_MASK_ALL).unwrap();
+    let r = call(
+        &mut srv,
+        brand,
+        [FS_OP_EVENTS, 82, w, 0],
+        [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, FS_E_BOUNDS);
+
+    // A stranger's watch handle never resolves in another brand's
+    // table (the session's own isolation).
+    let r = call(
+        &mut srv,
+        8,
+        [FS_OP_EVENTS, 83, w, 0],
+        [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, FS_E_BOUNDS, "validate runs first: no frame");
+    let out = srv.kernel.frame(b"");
+    let r = call(
+        &mut srv,
+        8,
+        [FS_OP_EVENTS, 84, w, 0],
+        [out, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, FS_E_BAD_HANDLE);
+}
+
+#[test]
+fn a_watched_nodes_death_reaches_the_queue() {
+    let mut srv = world();
+    let brand = 7;
+    let root = open_inline(&mut srv, brand, "//").result0;
+    let name = srv.kernel.frame(b"shortlived\0");
+    let born = call(
+        &mut srv,
+        brand,
+        [FS_OP_CREATE, 91, root, fs::FS_KIND_FILE as u64],
+        [name, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(born.status, fs::FS_OK);
+    let f = born.result0;
+
+    // A WRITE-only mask still earns the death word: GONE rides every
+    // mask (a dead watch must not look alive).
+    let (fw, _) = srv.vfs.watch(brand, f, fs::FS_EVT_MASK_WRITE).unwrap();
+    let r = call(
+        &mut srv,
+        brand,
+        [FS_OP_REMOVE, 92, f, 0],
+        [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(r.status, fs::FS_OK);
+    let out = srv.kernel.frame(b"");
+    let page = call(
+        &mut srv,
+        brand,
+        [FS_OP_EVENTS, 93, fw, 0],
+        [out, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!(page.status, fs::FS_OK);
+    assert_eq!(page.result0 as usize, 12);
+    let recs = decode_events(&srv, out, page.result0);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0], (fs::FS_EVT_GONE, String::from("")));
+    // Inert after GONE: empty pages, never a resurrection.
+    let page = call(
+        &mut srv,
+        brand,
+        [FS_OP_EVENTS, 94, fw, page.result1],
+        [out, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert_eq!((page.status, page.result0), (fs::FS_OK, 0));
+}
+}

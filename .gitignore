@@ -1,0 +1,11 @@
+# build outputs
+target/
+.zig-cache/
+zig-out/
+*.o
+third_party/nethack/host/
+# local tool state
+.serena/cache/
+.qwen/settings.local.json
+restore_session.sh
+restore_sess.sh

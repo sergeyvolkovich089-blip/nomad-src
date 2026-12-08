@@ -1,0 +1,405 @@
+//! LAPIC (xAPIC MMIO-режим): локальный контроллер прерываний CPU.
+//!
+//! Пункт 4 дорожной карты: EOI/IPI (`LocalIntc`), источник времени и
+//! one-shot-таймер (`TimeSource`/`OneShotTimer`) на счётчике LAPIC.
+//!
+//! ## Регистры (MMIO, смещения от базы из MADT/bootinfo)
+//!
+//! `EEOI 0x0B0`, `SIVR 0x0F0`, `LVT_ERROR 0x370`, `ICR 0x300` (lo/hi),
+//! `TIMER_LVT 0x320`, `TIMER_ICR 0x380` (начальное значение),
+//! `TIMER_CCR 0x390` (текущее), `TIMER_DCR 0x3E0` (делитель),
+//! `LINT0/LINT1 0x350/0x360`, `ESR 0x280`. Спящий режим — биты 12-11
+//! `TIMER_LVT`.
+//!
+//! ## Тактирование таймера
+//!
+//! LAPIC-таймер тактируется шиной CPU; частота неизвестна напрямую —
+//! калибруется по TSC (`TimeSource` на `rdtsc`, частота из CPUID
+//! 0x15/0x16 или грубая оценка по HPET-периоду при его наличии).
+//! Классическая схема: замер убывания CCR за известный интервал TSC.
+//!
+//! ## IPI
+//!
+//! `ICR` (0x300): запись lo инициирует отправку (порядок обязателен:
+//! сначала hi с destination, потом lo). Вектор `0xFB` — WAKE_IPI
+//! (task_manager::ipi); прочие векторы диспетчера — см. `crate::irq`.
+//!
+//! QEMU-проверено (смоук 2026-11-29): xAPIC-режим, STRIPE не нужен,
+//! EOI — запись нуля в EEOI.
+
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use spin::Once;
+
+use system_types::traits::irq::{IrqError, IrqId, LocalIntc};
+use system_types::traits::time::{OneShotTimer, TimeSource, TimerError};
+use system_types::traits::vm::SystemPageAllocator;
+
+use crate::state::HhdmView;
+
+// ---------- Смещения регистров ----------
+
+const ID: u64 = 0x020;
+const TPR: u64 = 0x080;
+const EOI: u64 = 0x0B0;
+const SIVR: u64 = 0x0F0;
+/// LVT-запись ошибок APIC. Шаг-15-фикс: маскировка писалась в ESR
+/// (0x280 — read-to-clear статусный регистр, маскирует только его
+/// сброс), а НЕ в LVT ошибки (0x370): настоящая запись оставалась со
+/// значением сброса (QEMU: masked — потому и не стреляло; реальное
+/// железо может подать APIC-error vector 0 в незамаскированном виде).
+const LVT_ERROR: u64 = 0x370;
+const ICR_HI: u64 = 0x310;
+const ICR_LO: u64 = 0x300;
+const TIMER_LVT: u64 = 0x320;
+const TIMER_ICR: u64 = 0x380;
+const TIMER_CCR: u64 = 0x390;
+const TIMER_DCR: u64 = 0x3E0;
+
+/// SIVR: включение APIC + вектор spurious (0xFF — вне диспетчера).
+const SIVR_ENABLE: u32 = 0x100 | 0xFF;
+
+/// Маска LVT-записи (бит 16).
+const LVT_MASKED: u32 = 1 << 16;
+
+/// LAPIC одного CPU. MMIO-режим (xAPIC): база из MADT общая, но каждый
+/// CPU видит СВОИ регистры — структура не делится между ядрами
+/// (экземпляр на CPU, п.18 — per-CPU static).
+pub struct Lapic {
+    /// Физадрес MMIO-блока (общий для всех CPU).
+    pub mmio_phys: u64,
+    hhdm: HhdmView,
+    /// Частота шины LAPIC-таймера, тиков/с (калибровка `init`).
+    bus_hz: AtomicU64,
+    /// Вектор таймера (присваивает IRQ-диспетчер).
+    timer_vector: AtomicU64,
+}
+
+static LAPIC: Once<Lapic> = Once::new();
+
+/// Per-CPU LAPIC-обёртки AP (SMP): xAPIC MMIO-база общая, но каждый
+/// CPU видит свои регистры — обёртка на CPU (bus_hz калибруется
+/// отдельно). Индекс = cpu_id.
+static LAPIC_AP: ksync::Mutex<alloc::vec::Vec<&'static Lapic>> =
+    ksync::Mutex::new(alloc::vec::Vec::new());
+
+/// Получить инициализированный LAPIC (после [`init`]).
+pub fn lapic() -> &'static Lapic {
+    LAPIC.get().expect("LAPIC не инициализирован")
+}
+
+/// Поднять LAPIC для AP `cpu` (BSP уже поднял init'ом): свой
+/// экземпляр-обёртка (общая MMIO-база, свои регистры), калибровка —
+/// отдельно на этом CPU. Возвращает &'static (утечка: per-CPU
+/// объекты ядра вечны).
+pub fn init_for_cpu(
+    cpu: usize,
+    mmio_phys: u64,
+    hhdm: crate::state::HhdmView,
+    timer_vector: u8,
+) -> &'static Lapic {
+    let lap: &'static Lapic = Box::leak(Box::new(Lapic {
+        mmio_phys,
+        hhdm,
+        bus_hz: AtomicU64::new(0),
+        timer_vector: AtomicU64::new(timer_vector as u64),
+    }));
+    lap.init(timer_vector);
+    let mut v = LAPIC_AP.lock();
+    if v.len() <= cpu {
+        v.resize(cpu + 1, lap);
+    }
+    v[cpu] = lap;
+    lap
+}
+
+/// Счётчик отправленных IPI (смоук-диагностика доставки: адресат×вектор).
+pub static IPI_SENT: AtomicU64 = AtomicU64::new(0);
+
+impl Lapic {
+    fn r32(&self, off: u64) -> u32 {
+        // SAFETY: MMIO-блок живого LAPIC; смещения регистра кратны 16.
+        unsafe {
+            core::ptr::read_volatile(
+                (self.hhdm.base() + self.mmio_phys as usize + off as usize) as *const u32,
+            )
+        }
+    }
+
+    fn w32(&self, off: u64, v: u32) {
+        // SAFETY: см. r32.
+        unsafe {
+            core::ptr::write_volatile(
+                (self.hhdm.base() + self.mmio_phys as usize + off as usize) as *mut u32,
+                v,
+            )
+        }
+    }
+
+    /// APIC-ID текущего CPU.
+    pub fn id(&self) -> u32 {
+        self.r32(ID) >> 24
+    }
+
+    /// Программирование: маска локальных линий, делитель 16, SIVR-вкл.
+    ///
+    /// `timer_vector` — вектор IDT для таймера (0 = маскировать);
+    /// фиксируется ДО включения spurious-вектора, чтобы первый тик не
+    /// пришёл в незанятый вектор.
+    pub fn init(&self, timer_vector: u8) {
+        // Task Priority = 0: принимать ВСЕ векторы (сброс может
+        // оставить высокий TPR — таймер молча тонет в IRR; смоук
+        // 2026-11-29: ccr истекал, IRQ не доставлялся).
+        self.w32(TPR, 0);
+        // Локальные линии от Legacy-PIC: маскированы (PIC не используется).
+        self.w32(0x350, LVT_MASKED); // LINT0
+        self.w32(0x360, LVT_MASKED); // LINT1
+        // LVT ошибок (0x370 — не ESR 0x280!): маской (диагностика
+        // APIC-error позже).
+        self.w32(LVT_ERROR, LVT_MASKED);
+        // Таймер: periodic ПОКА не выключим (idle-режим); маска до
+        // установки вектора диспетчером.
+        self.w32(TIMER_DCR, 0b0011); // делитель 16
+        self.w32(TIMER_LVT, LVT_MASKED | (timer_vector as u32));
+        self.bus_hz.store(0, Ordering::Relaxed);
+        self.timer_vector
+            .store(timer_vector as u64, Ordering::Relaxed);
+        // Включение — последним (spurious-вектор 0xFF за пределами
+        // диспетчера; его приём = диагностика «лишний EOI»).
+        self.w32(SIVR, SIVR_ENABLE);
+    }
+
+    /// Калибровка таймера по TSC: bus_hz = убывание CCR за 1мс TSC.
+    ///
+    /// Вызывается после `init` (CCR уже считает с делителем). До
+    /// калибровки `set_deadline` отвечает `TooFar`-отказом через
+    /// bus_hz=0 (дедлайн невозможно пересчитать).
+    pub fn calibrate(&self, tsc_hz: u64) {
+        // Взвести счётчик максимумом: CCR начинает убывать с делителем
+        // (DCR=16 установлен init'ом). Периодический режим не нужен —
+        // окно калибровки короче полного счёта; LVT остаётся
+        // замаскированным (one-shot, бит 17 = 0).
+        self.w32(
+            TIMER_LVT,
+            LVT_MASKED | (self.timer_vector.load(Ordering::Relaxed) as u32),
+        );
+        self.w32(TIMER_ICR, 0xFFFF_FFFF);
+        let t0 = crate::regs::read_tsc();
+        let c0 = self.r32(TIMER_CCR);
+        // Окно ~10мс: достаточно тиков CCR (делитель 16) и не долго
+        // для boot-цепочки.
+        let win = tsc_hz / 100;
+
+        while crate::regs::read_tsc().saturating_sub(t0) < win {
+            core::hint::spin_loop();
+        }
+        let c1 = self.r32(TIMER_CCR);
+
+        let elapsed_tsc = crate::regs::read_tsc().saturating_sub(t0);
+        // CCR убывает; паспортный случай c1 <= c0 (32-битный wrap при
+        // сверхмалом ICR невозможен: ICR ставим 0xFFFFFFFF перед окном).
+        let ticks = c0.wrapping_sub(c1) as u64;
+        // После калибровки — маска: взвод только по set_deadline.
+        self.w32(
+            TIMER_LVT,
+            LVT_MASKED | (self.timer_vector.load(Ordering::Relaxed) as u32),
+        );
+        if ticks > 0 && elapsed_tsc > 0 {
+            // bus_hz = ticks * tsc_hz / elapsed_tsc.
+            let hz = (ticks as u128 * tsc_hz as u128 / elapsed_tsc as u128) as u64;
+            self.bus_hz.store(hz, Ordering::Release);
+        }
+    }
+
+    /// Частота шины таймера (0 до калибровки).
+    pub fn bus_hz(&self) -> u64 {
+        self.bus_hz.load(Ordering::Acquire)
+    }
+
+    /// Диагностика: текущий TIMER_LVT.
+    pub fn debug_lvt(&self) -> u32 {
+        self.r32(TIMER_LVT)
+    }
+
+    /// Диагностика: текущий TIMER_ICR.
+    pub fn debug_icr(&self) -> u32 {
+        self.r32(TIMER_ICR)
+    }
+
+    /// Диагностика: текущий TIMER_CCR.
+    pub fn debug_ccr(&self) -> u32 {
+        self.r32(TIMER_CCR)
+    }
+
+    /// Диагностика: SIVR (software-enable + spurious-вектор).
+    pub fn debug_sivr(&self) -> u32 {
+        self.r32(SIVR)
+    }
+
+    /// Диагностика: VERSION (живой LAPIC всегда отвечает 0x0005xxxx).
+    pub fn debug_version(&self) -> u32 {
+        self.r32(0x030)
+    }
+
+    /// Диагностика: ICR_LO (последний IPI: вектор/статус доставки).
+    pub fn debug_icr_lo(&self) -> u32 {
+        self.r32(ICR_LO)
+    }
+}
+
+impl LocalIntc for Lapic {
+    fn eoi(&self, _irq: IrqId) {
+        // EOI: запись нуля (вектор извлекать не нужно — xAPIC).
+        self.w32(EOI, 0);
+    }
+
+    fn send_ipi(&self, cpu_mask: &[u64], vector: IrqId) -> Result<(), IrqError> {
+        // IPI по одному адресату: fixed, physical destination, edge,
+        // assert (режим 0). Порядок hi -> lo обязателен (lo шлёт).
+        for (word, bits) in cpu_mask.iter().enumerate() {
+            let mut m = *bits;
+            while m != 0 {
+                let bit = m.trailing_zeros();
+                m &= !(1 << bit);
+                let dest = (word as u64 * 64 + bit as u64) as u32;
+                self.w32(ICR_HI, dest << 24);
+                IPI_SENT.fetch_add(1, Ordering::Relaxed);
+                // DeliveryStatus бит 12: подождать готовности (idle).
+                let mut guard = 0u32;
+                while self.r32(ICR_LO) & (1 << 12) != 0 && guard < 100_000 {
+                    core::hint::spin_loop();
+                    guard += 1;
+                }
+                self.w32(ICR_LO, vector.as_u32());
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------- Время: TSC-источник ----------
+
+/// Монотонное время на TSC. Частота — CPUID 0x16 (или калибровка
+/// по HPET при нуле; см. `tsc_hz_estimate`).
+pub struct TscSource {
+    hz: u64,
+}
+
+impl TscSource {
+    pub const fn new(hz: u64) -> Self {
+        Self { hz }
+    }
+}
+
+impl TimeSource for TscSource {
+    fn now(&self) -> u64 {
+        crate::regs::read_tsc()
+    }
+
+    fn frequency(&self) -> u64 {
+        self.hz
+    }
+}
+
+// ---------- One-shot таймер на LAPIC ----------
+
+/// One-shot LAPIC-таймера: LVT one-shot + ICR = отсчёт до дедлайна.
+///
+/// Дедлайн приходит в тиках TSC (`read_tsc`); частота TSC — атомарка
+/// [`TSC_HZ`] (заполняется boot'ом по CPUID), пересчёт в тики шины
+/// LAPIC — по калибровке bus_hz.
+pub struct LapicTimer;
+
+impl LapicTimer {
+    /// Конструктор (частота через атомарку, не полем).
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+/// Частота TSC (тиков/сек): 0 до boot-оценки (CPUID 0x16/0x15).
+pub static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+
+impl OneShotTimer for LapicTimer {
+    fn set_deadline(&self, at: u64) -> Result<(), TimerError> {
+        let lap = lapic();
+        let bus = lap.bus_hz();
+        let freq = TSC_HZ.load(Ordering::Acquire);
+        if bus == 0 || freq == 0 {
+            // Без калибровки/частоты дедлайн пересчитать нельзя.
+            return Err(TimerError::TooFar);
+        }
+        let now = crate::regs::read_tsc();
+        let remaining = at.saturating_sub(now);
+        // bus_hz — ЭФФЕКТИВНАЯ частота CCR (замер убывания с учётом
+        // DCR=16): делить на делитель повторно не нужно (смоук
+        // 2026-11-29: двойной делитель растягивал 1с-дедлайн до 16с).
+        let ticks = (remaining as u128 * bus as u128 / freq as u128) as u64;
+        let ticks = ticks.min(0xFFFF_FFFF) as u32;
+        let ticks = if ticks == 0 { 1 } else { ticks };
+        // LVT: one-shot — биты 18:17 = 00 (ноль!): по Intel SDM бит 17 —
+        // это PERIODIC (18:17=01), автоперевзвод QEMU. Вся схема ядра —
+        // one-shot + ручной перевзвод в обработчике (п.9/п.13/шаг-15-фикс);
+        // periodic давал таймер-шторм: apic_timer_update(s, next_time)
+        // перевзводил по старому графику (полигон 2026-12-02: 159 млн
+        // apic_local_deliver, BQL занят, обработчики висли на MMIO под
+        // ALARMS-локом). Вектор — из слота диспетчера.
+        let vec = lap.timer_vector.load(Ordering::Relaxed) as u32;
+        lap.w32(TIMER_LVT, vec);
+        lap.w32(TIMER_ICR, ticks);
+        Ok(())
+    }
+
+    fn cancel(&self) {
+        let lap = lapic();
+        lap.w32(
+            TIMER_LVT,
+            LVT_MASKED | (lap.timer_vector.load(Ordering::Relaxed) as u32),
+        );
+    }
+}
+
+// ---------- Инициализация ----------
+
+/// Оценка частоты TSC: CPUID 0x16 (заведомо есть на QEMU `-cpu max`),
+/// fallback — CPUID 0x15 (core/crystal), крайний случай — 2ГГц
+/// (консервативно; калибровка уточнит относительные шкалы, а не TSC).
+pub fn tsc_hz_estimate() -> u64 {
+    use raw_cpuid::CpuId;
+    let cpu = CpuId::new();
+    if let Some(psf) = cpu.get_processor_frequency_info() {
+        let mhz = psf.processor_base_frequency();
+        if mhz > 0 {
+            return mhz as u64 * 1_000_000;
+        }
+    }
+    if let Some(tsf) = cpu.get_tsc_info() {
+        if let Some(hz) = tsf.tsc_frequency() {
+            if hz > 0 {
+                return hz;
+            }
+        }
+    }
+    2_000_000_000
+}
+
+/// Поднять LAPIC: MMIO-база из bootinfo, маска локальных линий, SIVR.
+///
+/// `timer_vector` — вектор IDT, по которому таймер будет приходить
+/// (задаёт IRQ-диспетчер; 0 — таймер маскирован).
+pub fn init(
+    mmio_phys: u64,
+    hhdm: HhdmView,
+    timer_vector: u8,
+    _alloc: &'static dyn SystemPageAllocator,
+) -> &'static Lapic {
+    let lap = LAPIC.call_once(|| Lapic {
+        mmio_phys,
+        hhdm,
+        bus_hz: AtomicU64::new(0),
+        timer_vector: AtomicU64::new(timer_vector as u64),
+    });
+    lap.init(timer_vector);
+    lap
+}

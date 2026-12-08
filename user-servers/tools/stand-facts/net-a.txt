@@ -1,0 +1,6 @@
+# Guest A's network plan (the srv-net module facts): 10.0.0.1/24,
+# the gateway 10.0.0.254 (the stand's own address plan — the two
+# guests ride the host-side socket cable).
+u64 net.ip 167772161
+u64 net.prefix 24
+u64 net.gw 167772414

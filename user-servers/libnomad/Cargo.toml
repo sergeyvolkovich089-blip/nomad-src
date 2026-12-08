@@ -1,0 +1,31 @@
+[package]
+name = "libnomad"
+description = "The Mimoza userspace runtime on the nomad kernel: the kernel's own libuserspace (the syscall/ABI plane, re-exported — no vendored copy) plus the port layer — wire, sessions, windows, tranche, loader, log."
+edition.workspace = true
+version.workspace = true
+
+[features]
+# Host tests pull std (cargo forces it); no_std everywhere else — the
+# same rule libuserspace itself carries.
+default = []
+# The `alloc`-linked half of `ring` (the `Vec`-appending `Ring::read`).
+# Consumers with a heap (libwayland, the input servers) enable it;
+# srv-init's allocation-free boot binary does not — without the flag
+# the crate stays alloc-free on target, the discipline `loader.rs`
+# already keeps.
+alloc = []
+rustc-dep-of-std = ["dep:core", "libuserspace/rustc-dep-of-std"]
+
+[lib]
+name = "nomad"
+
+[dependencies]
+# The kernel tree's userspace library: the syscall/ABI plane this crate
+# re-exports (abi/cap/ipc/mem/task/... — one source of truth, no mirror).
+libuserspace = { path = "../../kernel/userspace/libuserspace" }
+
+[target.'cfg(target_os = "nomad")'.dependencies]
+core = { package = "rustc-std-workspace-core", version = "1.0", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nomad"))'] }

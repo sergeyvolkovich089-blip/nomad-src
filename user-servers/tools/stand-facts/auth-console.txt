@@ -1,0 +1,10 @@
+# The console guest's srv-auth facts (stage 6): the local user store,
+# the interactive LOGON mode — lwsyslogin's road. One user, the
+# stand's own (sergey/s3cret, as guest A's degrade record).
+str auth.source local
+str auth.mode logon
+str auth.user.0.name sergey
+u64 auth.user.0.uid 1000
+u64 auth.user.0.gid 100
+u64 auth.user.0.rights 511
+str auth.user.0.cred s3cret

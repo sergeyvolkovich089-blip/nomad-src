@@ -1,0 +1,13 @@
+# Guest B's authrem facts: the reference server's own principal table
+# (the same record the local store holds — the smoke's one user).
+str auth.mode logon
+str auth.user.0.name sergey
+u64 auth.user.0.uid 1000
+u64 auth.user.0.gid 100
+u64 auth.user.0.rights 511
+str auth.user.0.cred s3cret
+# The reference server's post-quantum keygen seed (d ‖ z, hex): the
+# boot mints the ML-KEM-768 pair from it once — the wrapped-session
+# wing's own secret (a lying shape refuses the boot: never a
+# half-armed PQ wing).
+str auth.pqseed 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f

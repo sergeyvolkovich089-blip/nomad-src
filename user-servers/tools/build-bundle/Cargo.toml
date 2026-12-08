@@ -1,0 +1,12 @@
+[package]
+name = "build-bundle"
+version = "0.1.0"
+edition = "2021"
+description = "The boot-bundle step (PORT.md §4 №8): build the boot bins, generate the facts pages, embed them into srv-init"
+
+[dependencies]
+
+[dev-dependencies]
+# The frozen VarTable reader (the self-test runs the real discipline,
+# not a restatement of it).
+boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }

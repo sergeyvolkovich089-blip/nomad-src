@@ -1,0 +1,28 @@
+[package]
+name = "mimoza-drv"
+version = "0.1.0"
+edition.workspace = true
+description = "libdrv — the driver runtime kit: birthright discovery by kind and brand, the MMIO mapper, the GIO-stream serve loop with the IRQ branch, and the C veneer (drv.h / netbsd_compat.h). The UDI environment's Mimoza shape — everything a driver needs except its own registers."
+
+[features]
+# The bare-metal helper set (the real scan/mapper/loop adapters compile
+# everywhere but only run in Mimoza ring 3; the flag reserves the
+# composition pieces that need the target).
+boot = []
+
+[dependencies]
+# The driver birthright contract + the discovery vocabulary.
+devabi = { package = "mimoza-devabi", path = "../abi/devabi" }
+# The request/reply shapes the stream convention rides.
+gio = { package = "mimoza-gio", path = "../abi/gio" }
+# The userspace funnel (the real adapters' only dependency).
+nomad = { package = "libnomad", path = "../libnomad" }
+# The input class's words (the source plane, `inputsrc`).
+inputabi = { package = "mimoza-inputabi", path = "../abi/inputabi" }
+# The keeper's watch words (PM v6) — the class-session module.
+permabi = { package = "mimoza-permabi", path = "../abi/permabi" }
+
+# The plugin descriptor ABI the plugin host validates.
+drvplugabi = { path = "../abi/drvplugabi" }
+# The dlopen core the plugin host drives (the in-process plane).
+libshared = { path = "../libshared" }

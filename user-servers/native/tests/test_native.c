@@ -1,0 +1,576 @@
+/* Host tests for libgfx, libpad, lwsyslogin core and nsh core. */
+#include <nomad/gfx.h>
+#include <nomad/pad.h>
+#include <nomad/padwire.h>
+#include <nomad/proto/pad.h>
+
+#include "../lwsyslogin/src/keymap.h"
+#include "../lwsyslogin/src/login.h"
+#include "../lwsyslogin/src/term.h"
+#include "../nsh/src/nsh.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures, checks;
+
+#define CHECK(cond)                                                                                     \
+    do {                                                                                                \
+        checks++;                                                                                       \
+        if (!(cond)) {                                                                                  \
+            failures++;                                                                                 \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond);                   \
+        }                                                                                               \
+    } while (0)
+
+#define CHECK_STR(got, want)                                                                            \
+    do {                                                                                                \
+        checks++;                                                                                       \
+        if (strcmp((got), (want)) != 0) {                                                               \
+            failures++;                                                                                 \
+            fprintf(stderr, "%s:%d: got\n---\n%s\n---\nwant\n---\n%s\n---\n", __FILE__, __LINE__, (got), \
+                    (want));                                                                            \
+        }                                                                                               \
+    } while (0)
+
+/* A sink collecting into a string. */
+struct buf {
+    char s[8192];
+    size_t n;
+};
+
+static void buf_write(void *ctx, const char *s, size_t n) {
+    struct buf *b = ctx;
+    if (b->n + n >= sizeof b->s)
+        n = sizeof b->s - 1 - b->n;
+    memcpy(b->s + b->n, s, n);
+    b->n += n;
+    b->s[b->n] = 0;
+}
+
+static struct pad_sink sink_of(struct buf *b) {
+    b->n = 0;
+    b->s[0] = 0;
+    return (struct pad_sink){buf_write, b};
+}
+
+/* --- libgfx ---------------------------------------------------------- */
+
+static void test_gfx(void) {
+    uint32_t px[16 * 20];
+    struct gfx_surface s = {px, 16, 16, 20, GFX_FMT_XRGB8888};
+    gfx_fill(&s, (struct gfx_rect){-5, -5, 100, 100}, 0x112233);
+    CHECK(px[0] == 0x112233 && px[16 * 20 - 1] == 0x112233);
+
+    struct gfx_surface b = s;
+    b.format = GFX_FMT_XBGR8888;
+    CHECK(gfx_pixel(&b, 0x112233) == 0x332211);
+
+    gfx_fill(&s, (struct gfx_rect){0, 0, 16, 20}, 0);
+    gfx_frame(&s, (struct gfx_rect){2, 2, 6, 6}, 1, 0xFFFFFF);
+    CHECK(px[2 * 16 + 2] == 0xFFFFFF && px[7 * 16 + 7] == 0xFFFFFF);
+    CHECK(px[4 * 16 + 4] == 0); /* inside stays */
+    CHECK(px[8 * 16 + 8] == 0);
+
+    /* Text: 'A' and 'Я' exist, an emoji falls back to '?'. */
+    CHECK(gfx_glyph('A') != nullptr);
+    CHECK(gfx_glyph(0x042F) != nullptr);
+    CHECK(gfx_glyph(0x1F600) == nullptr);
+    const char *t = "Я";
+    const char *p = t;
+    CHECK(gfx_utf8_next(&p, t + strlen(t)) == 0x042F && p == t + 2);
+    const char bad[] = {(char)0xD0, 'x'};
+    p = bad;
+    CHECK(gfx_utf8_next(&p, bad + 2) == 0xFFFD && p == bad + 1);
+    CHECK(gfx_utf8_cells("Привет", strlen("Привет")) == 6);
+
+    gfx_fill(&s, (struct gfx_rect){0, 0, 16, 20}, 0);
+    CHECK(gfx_text(&s, 0, 0, "AB", 2, 0xFFFFFF, GFX_TRANSPARENT, 16) == 16);
+    CHECK(gfx_text(&s, 0, 0, "ABC", 3, 0xFFFFFF, GFX_TRANSPARENT, 12) == 8); /* clipped at max_x */
+}
+
+/* --- libpad ---------------------------------------------------------- */
+
+static void test_pad_text(void) {
+    struct buf b;
+    struct pad p;
+    pad_open_text(&p, sink_of(&b));
+    pad_text(&p, PAD_ERROR, "a\x1b[31mb %d", 7); /* no control bytes pass */
+    CHECK_STR(b.s, "a [31mb 7\n");
+
+    pad_open_text(&p, sink_of(&b));
+    CHECK(pad_table_begin(&p, 3, (const char *[]){"NAME", "SIZE", "TYPE"}) == 0);
+    pad_table_align(&p, 1, PAD_RIGHT);
+    pad_table_row(&p, (const char *[]){"boot.cfg", "512", "file"});
+    pad_table_row(&p, (const char *[]){"дом", "4096", "dir"});
+    CHECK(pad_table_begin(&p, 1, (const char *[]){"X"}) == -1); /* one at a time */
+    CHECK(pad_table_end(&p) == 0);
+    CHECK(pad_close(&p) == 0);
+    CHECK_STR(b.s, "NAME      SIZE  TYPE\n"
+                   "--------------------\n"
+                   "boot.cfg   512  file\n"
+                   "дом       4096  dir\n");
+
+    pad_open_text(&p, sink_of(&b));
+    CHECK(pad_table_begin(&p, 0, nullptr) == -1);
+    CHECK(pad_table_begin(&p, PAD_MAX_COLS + 1, nullptr) == -1);
+    CHECK(pad_table_end(&p) == -1);
+}
+
+/* --- libpad: the wire ring --------------------------------------------- */
+
+struct wire_test {
+    struct pad_ring ring;  /* the producer's view */
+    struct pad_ring cring; /* the consumer's view of the same memory */
+    struct pad_reader rd;
+    struct pad out;        /* the consumer replays into plain text */
+    int kicks, waits;
+};
+
+static void wt_kick(void *ctx) {
+    ((struct wire_test *)ctx)->kicks++;
+}
+
+/* The ring is full: the "console" drains it, as its loop would. */
+static bool wt_wait(void *ctx) {
+    struct wire_test *w = ctx;
+    w->waits++;
+    return pad_wire_take(&w->cring, &w->rd, &w->out, 1000) >= 0;
+}
+
+static unsigned char *wt_open(struct wire_test *w, struct pad *p, size_t frame, struct buf *b, long max_rows) {
+    unsigned char *mem = calloc(1, frame);
+    *w = (struct wire_test){.ring = {mem, 0}};
+    pad_ring_stamp(&w->ring, frame);
+    w->cring = w->ring;
+    struct pad_ring check = {mem, 0};
+    CHECK(pad_ring_check(&check, frame) == 0 && check.capacity == frame - NM_PAD_DATA_OFFSET);
+    pad_reader_init(&w->rd, max_rows);
+    pad_open_text(&w->out, sink_of(b));
+    pad_open_wire(p, w->ring, (struct pad_wire_io){wt_kick, wt_wait, w});
+    return mem;
+}
+
+static void test_pad_wire(void) {
+    struct buf b;
+    struct wire_test w;
+    struct pad p;
+    unsigned char *mem = wt_open(&w, &p, NM_PAD_DATA_OFFSET + 8192, &b, 100);
+    pad_text(&p, PAD_STRONG, "hello %d", 7);
+    CHECK(w.kicks == 1);
+    pad_text(&p, PAD_ERROR, "line\x1b[2"); /* control bytes never cross */
+    CHECK(w.kicks == 1); /* kick_pending still set: one wake is enough */
+    pad_table_begin(&p, 2, (const char *[]){"NAME", "SIZE"});
+    pad_table_align(&p, 1, PAD_RIGHT);
+    pad_table_row(&p, (const char *[]){"a", "1"});
+    pad_table_row(&p, (const char *[]){"bbb", "22"});
+    pad_table_end(&p);
+    CHECK(pad_close(&p) == 0);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 6);
+    CHECK_STR(b.s, "hello 7\nline [2\nNAME  SIZE\n----------\na        1\nbbb     22\n");
+    pad_text(&p, PAD_NORMAL, "again");
+    CHECK(w.kicks == 2); /* the take cleared kick_pending */
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 1);
+
+    /* Many records lap the 8 KiB ring: SKIPs at the end, waits when full. */
+    sink_of(&b);
+    char want[8192] = "", line[64];
+    for (int i = 0; i < 300; i++) {
+        pad_text(&p, PAD_NORMAL, "record number %03d with some padding text", i);
+        if (i >= 200) {
+            snprintf(line, sizeof line, "record number %03d with some padding text\n", i);
+            strcat(want, line);
+        }
+        if (i == 199) {
+            CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) >= 0);
+            sink_of(&b);
+        }
+    }
+    CHECK(w.waits > 0);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) >= 0);
+    CHECK_STR(b.s, want);
+    CHECK(pad_close(&p) == 0);
+
+    /* A long line is cut to one record on a UTF-8 boundary. */
+    sink_of(&b);
+    char *big = malloc(10000);
+    for (int i = 0; i < 4999; i++)
+        memcpy(big + 2 * i, "Ж", 2);
+    big[9998] = 0;
+    pad_text(&p, PAD_NORMAL, "%s", big);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 1);
+    CHECK(b.n == NM_PAD_RECORD_MAX - 8 + 1 && b.s[b.n - 1] == '\n');
+    free(big);
+
+    /* The provider's row cap: rows past it are counted, not kept. */
+    sink_of(&b);
+    w.rd.max_rows = 2;
+    pad_table_begin(&p, 1, (const char *[]){"N"});
+    for (int i = 0; i < 5; i++)
+        pad_table_row(&p, (const char *[]){"x"});
+    pad_table_end(&p);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 7);
+    CHECK_STR(b.s, "N\n-\nx\nx\n(3 more rows not shown)\n");
+    w.rd.max_rows = 100;
+
+    /* A table left open at the end shows as far as it got. */
+    sink_of(&b);
+    bool kick;
+    unsigned char hdr[] = {0, 'H', 0};
+    CHECK(pad_ring_put(&w.ring, NM_PAD_KIND_TABLE, 1, hdr, sizeof hdr, &kick) == PAD_PUT_OK);
+    CHECK(pad_ring_put(&w.ring, NM_PAD_KIND_ROW, 1, "r", 2, &kick) == PAD_PUT_OK);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 2);
+    pad_reader_finish(&w.cring, &w.rd, &w.out);
+    CHECK_STR(b.s, "H\n-\nr\n");
+    /* ...and the closed ring drops output quietly. */
+    pad_text(&p, PAD_NORMAL, "lost");
+    CHECK(p.closed && pad_close(&p) == 0);
+    free(mem);
+
+    /* Malformed records end the session. */
+    struct {
+        unsigned kind, arg;
+        const char *payload;
+        size_t len;
+    } bad[] = {
+        {NM_PAD_KIND_ROW, 1, "x", 2},         /* a row without a table */
+        {NM_PAD_KIND_END, 0, nullptr, 0},     /* an end without a table */
+        {NM_PAD_KIND_TABLE, 2, "\0\0a", 4},   /* one cell for two columns */
+        {NM_PAD_KIND_TABLE, 17, "", 0},       /* too many columns */
+        {NM_PAD_KIND_TABLE, 1, "\0a", 2},     /* an unterminated cell */
+        {99, 0, "", 0},                        /* an unknown kind */
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        mem = wt_open(&w, &p, NM_PAD_DATA_OFFSET + 8192, &b, 100);
+        CHECK(pad_ring_put(&w.ring, bad[i].kind, bad[i].arg, bad[i].payload, bad[i].len, &kick) == PAD_PUT_OK);
+        CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == -1);
+        CHECK(w.rd.broken);
+        CHECK(pad_ring_put(&w.ring, NM_PAD_KIND_TEXT, 0, "x", 1, &kick) == PAD_PUT_CLOSED);
+        free(mem);
+    }
+    /* Hostile header words: a head past the capacity, a huge length. */
+    mem = wt_open(&w, &p, NM_PAD_DATA_OFFSET + 8192, &b, 100);
+    uint64_t head = 1 << 20;
+    memcpy(mem + 16, &head, 8);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == -1);
+    free(mem);
+    mem = wt_open(&w, &p, NM_PAD_DATA_OFFSET + 8192, &b, 100);
+    unsigned char rec[8] = {0xFF, 0xFF, 0, 0, NM_PAD_KIND_TEXT, 0, 0, 0};
+    memcpy(mem + NM_PAD_DATA_OFFSET, rec, 8);
+    head = 8;
+    memcpy(mem + 16, &head, 8);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == -1);
+    free(mem);
+}
+
+static void test_pad_draw(void) {
+    enum { W = 200, H = 100 };
+    static uint32_t px[W * H];
+    struct gfx_surface s = {px, W, W, H, GFX_FMT_XRGB8888};
+    struct pad_table t = {0};
+    char *cells[] = {"A", "B", "cc", "d"};
+    t.cols = 2, t.rows = 2, t.cells = cells;
+    gfx_fill(&s, (struct gfx_rect){0, 0, W, H}, 0);
+    int h = pad_draw_table(&s, 0, 0, W, &t, &pad_palette_default);
+    CHECK(h == 2 * (16 + 4 + 1) + 1);
+    CHECK(px[0] == pad_palette_default.rule);                    /* the frame's corner */
+    CHECK(px[(h - 1) * W] == pad_palette_default.rule);          /* the bottom line */
+    CHECK(px[3 * W + 1] != 0);                                   /* header filled */
+    /* Too narrow: shrinks, stays within max_w. */
+    gfx_fill(&s, (struct gfx_rect){0, 0, W, H}, 0);
+    char *wide[] = {"0123456789012345678901234567890123456789", "x"};
+    struct pad_table t2 = {.cols = 2, .rows = 1, .cells = wide};
+    pad_draw_table(&s, 0, 0, 120, &t2, &pad_palette_default);
+    for (int x = 121; x < W; x++)
+        CHECK(px[5 * W + x] == 0);
+}
+
+/* --- lwsyslogin ------------------------------------------------------ */
+
+static enum lw_action type(struct lw_login *l, const char *s) {
+    enum lw_action a = LW_NONE;
+    const char *p = s, *end = s + strlen(s);
+    while (p < end)
+        a = lw_login_key(l, LW_KEY_CHAR, gfx_utf8_next(&p, end));
+    return a;
+}
+
+static void test_login(void) {
+    char stamp[32];
+    lw_format_stamp(stamp, sizeof stamp, &(struct lw_clock){2026, 8, 12, 5, 27});
+    CHECK_STR(stamp, "12.8.2026 5.27");
+    lw_format_stamp(stamp, sizeof stamp, &(struct lw_clock){2026, 12, 1, 14, 5});
+    CHECK_STR(stamp, "1.12.2026 14.05");
+
+    struct lw_login l;
+    lw_login_init(&l);
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_NONE); /* empty login */
+    CHECK(lw_login_key(&l, LW_KEY_CHAR, ' ') == LW_NONE);
+    CHECK(lw_login_key(&l, LW_KEY_CHAR, 0x1B) == LW_NONE);
+    CHECK(type(&l, "serж") == LW_ECHO);
+    CHECK_STR(l.login, "serж");
+    CHECK(lw_login_key(&l, LW_KEY_BACKSPACE, 0) == LW_REDRAW);
+    CHECK_STR(l.login, "ser");
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_REDRAW && l.field == LW_FIELD_PASSWORD);
+    CHECK(type(&l, "p w") == LW_NONE); /* no echo, spaces allowed */
+    CHECK_STR(l.pass, "p w");
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_SUBMIT && l.field == LW_FIELD_BUSY);
+    CHECK(lw_login_key(&l, LW_KEY_CHAR, 'x') == LW_NONE); /* busy */
+    lw_login_wipe(&l);
+    CHECK(l.pass_len == 0 && l.pass[0] == 0 && l.pass[1] == 0 && l.pass[2] == 0);
+    lw_login_result(&l, false);
+    CHECK(l.field == LW_FIELD_LOGIN && l.login_len == 0 && l.failures == 1);
+    CHECK_STR(l.msg, "login incorrect");
+    type(&l, "a"); /* typing clears the message */
+    CHECK(l.msg[0] == 0);
+
+    /* Backspace on an empty password returns to the login. */
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    CHECK(lw_login_key(&l, LW_KEY_BACKSPACE, 0) == LW_REDRAW && l.field == LW_FIELD_LOGIN);
+    /* Escape starts over and wipes. */
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    type(&l, "secret");
+    CHECK(lw_login_key(&l, LW_KEY_ESCAPE, 0) == LW_REDRAW);
+    CHECK(l.login_len == 0 && l.pass_len == 0 && l.pass[0] == 0 && l.field == LW_FIELD_LOGIN);
+    lw_login_result(&l, true);
+    CHECK(l.failures == 0 && l.msg[0] == 0);
+
+    /* Login length cap. */
+    lw_login_init(&l);
+    for (int i = 0; i < LW_LOGIN_MAX + 10; i++)
+        lw_login_key(&l, LW_KEY_CHAR, 'x');
+    CHECK(l.login_len == LW_LOGIN_MAX);
+}
+
+static void test_login_plain(void) {
+    struct buf b;
+    struct pad_sink out = sink_of(&b);
+    lw_plain_banner(&out, &(struct lw_clock){2026, 8, 12, 5, 27});
+    CHECK_STR(b.s, "--------------------------------------\n"
+                   "12.8.2026 5.27 NOMAD Low Level user IO\n"
+                   "--------------------------------------\n\n");
+
+    out = sink_of(&b);
+    struct lw_login l;
+    lw_login_init(&l);
+    lw_plain_prompt(&out, &l);
+    const char *keys = "ab\bc\npw\n";
+    for (const char *k = keys; *k; k++) {
+        enum lw_key key = *k == '\n' ? LW_KEY_ENTER : *k == '\b' ? LW_KEY_BACKSPACE : LW_KEY_CHAR;
+        lw_login_key(&l, key, (uint32_t)*k);
+        lw_plain_react(&out, &l);
+    }
+    CHECK_STR(b.s, "login: ab\b \bc\npassword: \n");
+    lw_login_wipe(&l);
+    lw_login_result(&l, false);
+    out = sink_of(&b);
+    lw_plain_prompt(&out, &l);
+    CHECK_STR(b.s, "login incorrect\n\nlogin: ");
+}
+
+static void test_login_screen(void) {
+    enum { W = 320, H = 200 };
+    static uint32_t px[W * H];
+    struct gfx_surface s = {px, W, W, H, GFX_FMT_XRGB8888};
+    struct lw_login l;
+    lw_login_init(&l);
+    type(&l, "sergey");
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    type(&l, "hunter2");
+    lw_draw_screen(&s, &l, &(struct lw_clock){2026, 8, 12, 5, 27});
+    CHECK(px[8 * W + 8] == 0xFFFFFF);         /* header panel */
+    CHECK(px[(8 + 4) * W + W - 9] == 0x3C8C5A); /* its shadow on the right */
+    CHECK(px[(H - 9) * W + 20] == 0x3C8C5A);  /* login panel's shadow below */
+    CHECK(px[(H - 14) * W + 9] == 0xFFFFFF);  /* login panel */
+    CHECK(px[100 * W + 160] == 0);            /* black field */
+    /* No echo: nothing of the password is drawn in its field. */
+    struct lw_login empty = l;
+    empty.pass_len = 0;
+    memset(empty.pass, 0, sizeof empty.pass);
+    static uint32_t px2[W * H];
+    struct gfx_surface s2 = {px2, W, W, H, GFX_FMT_XRGB8888};
+    lw_draw_screen(&s2, &empty, &(struct lw_clock){2026, 8, 12, 5, 27});
+    CHECK(memcmp(px, px2, sizeof px) == 0);
+}
+
+/* --- nsh ------------------------------------------------------------- */
+
+static void test_nsh_parse(void) {
+    char buf[256];
+    struct nsh_pipeline pl;
+    const char *p = "ld  //x 'a b' \"c\\\"d\" e\\ f | where size>1 ; next # tail";
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK);
+    CHECK(pl.stages == 2 && pl.cmd[0].argc == 5 && pl.cmd[1].argc == 2);
+    CHECK_STR(pl.cmd[0].argv[1], "//x");
+    CHECK_STR(pl.cmd[0].argv[2], "a b");
+    CHECK_STR(pl.cmd[0].argv[3], "c\"d");
+    CHECK_STR(pl.cmd[0].argv[4], "e f");
+    CHECK(pl.cmd[0].argv[5] == nullptr);
+    CHECK_STR(pl.cmd[1].argv[1], "size>1");
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK);
+    CHECK(pl.stages == 1 && pl.cmd[0].argc == 1);
+    CHECK_STR(pl.cmd[0].argv[0], "next");
+    CHECK(*p == 0);
+
+    p = "'' x";
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.cmd[0].argc == 2);
+    CHECK_STR(pl.cmd[0].argv[0], "");
+
+    p = "a 'open ; b";
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_QUOTE && *p == 0);
+    p = "a | | b; c";
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK);
+    CHECK_STR(pl.cmd[0].argv[0], "c");
+    p = "a |";
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
+    p = "| a";
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
+    char tiny[4];
+    p = "abcdef";
+    CHECK(nsh_parse(&p, tiny, sizeof tiny, &pl) == NSH_PARSE_TOO_LONG);
+    p = "  ;  ";
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.stages == 0);
+}
+
+static void test_nsh_path(void) {
+    char out[32];
+    CHECK(nsh_path_join("/", "a/b", out, sizeof out) == 0);
+    CHECK_STR(out, "/a/b");
+    CHECK(nsh_path_join("/a/b", "../c/./d//", out, sizeof out) == 0);
+    CHECK_STR(out, "/a/c/d");
+    CHECK(nsh_path_join("/a", "../../..", out, sizeof out) == 0);
+    CHECK_STR(out, "/");
+    CHECK(nsh_path_join("/a/b", "/x", out, sizeof out) == 0);
+    CHECK_STR(out, "/x");
+    char small[4];
+    CHECK(nsh_path_join("/", "abcdef", small, sizeof small) == -1);
+}
+
+struct fake_exec {
+    int calls;
+    char last[64];
+};
+
+static int fake_run(void *ctx, struct nsh *sh, const struct nsh_pipeline *p) {
+    (void)sh;
+    struct fake_exec *f = ctx;
+    if (strcmp(p->cmd[0].argv[0], "missing") == 0)
+        return -1;
+    f->calls++;
+    snprintf(f->last, sizeof f->last, "%s/%d", p->cmd[0].argv[0], p->stages);
+    return 3;
+}
+
+static bool fake_is_dir(void *ctx, const char *path) {
+    (void)ctx;
+    return strcmp(path, "/file") != 0;
+}
+
+static void test_nsh_run(void) {
+    struct buf b;
+    struct pad out;
+    pad_open_text(&out, sink_of(&b));
+    struct fake_exec f = {0};
+    struct nsh sh;
+    nsh_init(&sh, &out, (struct nsh_ops){fake_run, fake_is_dir, &f});
+
+    CHECK(nsh_line(&sh, "args one 'two three'") == 0);
+    CHECK_STR(b.s, "one\ntwo three\n");
+
+    pad_open_text(&out, sink_of(&b));
+    nsh_line(&sh, "wd /a/b; wd ..; wd");
+    CHECK_STR(b.s, "/a\n");
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "wd /file") == 1);
+    CHECK_STR(sh.wd, "/a");
+
+    CHECK(nsh_line(&sh, "ld | catf") == 3 && f.calls == 1);
+    CHECK_STR(f.last, "ld/2");
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "missing x") == 127);
+    CHECK_STR(b.s, "nsh: missing: not found\n");
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "ld | wd") == 2);
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "args 'x") == 2);
+    CHECK_STR(b.s, "nsh: unterminated quote\n");
+
+    pad_open_text(&out, sink_of(&b));
+    nsh_line(&sh, "help");
+    CHECK(strstr(b.s, "COMMAND") == b.s && strstr(b.s, "wd ") != nullptr);
+
+    CHECK(nsh_line(&sh, "exit; args never") == 0 && sh.exit_requested);
+}
+
+static void test_keymap(void) {
+    struct lw_keys k;
+    lw_keys_init(&k);
+    uint32_t cp;
+    CHECK(lw_keys_feed(&k, 0x70004, 1, &cp) == LW_K_CHAR && cp == 'a');
+    CHECK(lw_keys_feed(&k, 0x70004, 0, &cp) == LW_K_NONE);
+    CHECK(lw_keys_feed(&k, 0x700E1, 1, &cp) == LW_K_NONE);
+    CHECK(lw_keys_feed(&k, 0x70004, 1, &cp) == LW_K_CHAR && cp == 'A');
+    CHECK(lw_keys_feed(&k, 0x7001E, 1, &cp) == LW_K_CHAR && cp == '!');
+    CHECK(lw_keys_feed(&k, 0x700E1, 0, &cp) == LW_K_NONE);
+    CHECK(lw_keys_feed(&k, 0x70039, 1, &cp) == LW_K_NONE); /* caps lock */
+    CHECK(lw_keys_feed(&k, 0x70005, 1, &cp) == LW_K_CHAR && cp == 'B');
+    CHECK(lw_keys_feed(&k, 0x7001E, 1, &cp) == LW_K_CHAR && cp == '1');
+    CHECK(lw_keys_feed(&k, 0x70028, 1, &cp) == LW_K_ENTER);
+    CHECK(lw_keys_feed(&k, 0x7002A, 1, &cp) == LW_K_BACKSPACE);
+    CHECK(lw_keys_feed(&k, 0x70038, 1, &cp) == LW_K_CHAR && cp == '/');
+    CHECK(lw_keys_feed(&k, 0x700E0, 1, &cp) == LW_K_NONE);
+    CHECK(lw_keys_feed(&k, 0x70006, 1, &cp) == LW_K_CANCEL);
+    CHECK(lw_keys_feed(&k, 0x90001, 1, &cp) == LW_K_NONE); /* a button page */
+}
+
+static void test_term(void) {
+    enum { W = 200, H = 120 };
+    static uint32_t px[W * H], work[W * H];
+    struct gfx_surface s = {px, W, W, H, GFX_FMT_XRGB8888};
+    struct lw_term t;
+    lw_term_init(&t, &s, work, 20, H);
+    lw_term_clear(&t);
+    int lo, hi;
+    CHECK(lw_term_take_dirty(&t, &lo, &hi) && lo == 20 && hi == H);
+    CHECK(!lw_term_take_dirty(&t, &lo, &hi));
+    struct pad p;
+    pad_open_records(&p, lw_term_records(&t));
+    pad_text(&p, PAD_NORMAL, "hello");
+    CHECK(t.y == 20 + GFX_CELL_H + 2);
+    const char *head[] = {"A", "B"};
+    pad_table_begin(&p, 2, head);
+    const char *row[] = {"1", "2"};
+    pad_table_row(&p, row);
+    pad_table_end(&p);
+    CHECK(t.y > 20 + 2 * GFX_CELL_H);
+    /* Fill past the bottom: the area scrolls, y stays inside. */
+    for (int i = 0; i < 20; i++)
+        pad_text(&p, PAD_NORMAL, "line %d", i);
+    CHECK(t.y <= H && t.y > 20);
+    lw_term_input(&t, "$ ", "ls", 2);
+    CHECK(lw_term_take_dirty(&t, &lo, &hi) && lo == 20);
+    /* The header rows above the area were never touched. */
+    bool clean = true;
+    for (int i = 0; i < W * 20; i++)
+        clean = clean && px[i] == 0;
+    CHECK(clean);
+}
+
+int main(void) {
+    test_gfx();
+    test_keymap();
+    test_term();
+    test_pad_text();
+    test_pad_wire();
+    test_pad_draw();
+    test_login();
+    test_login_plain();
+    test_login_screen();
+    test_nsh_parse();
+    test_nsh_path();
+    test_nsh_run();
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

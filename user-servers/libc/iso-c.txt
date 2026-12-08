@@ -1,0 +1,54 @@
+# The ISO C library (C23, ISO/IEC 9899:2024, Annex B; C11 is a subset of
+# it except `gets`, which C11 already removed). This list, not
+# llvm-libc's yaml tags, decides what libc provides: the yaml marks
+# several POSIX and BSD functions as `stdc`.
+#
+# Format: `header: name name ...`. `@name` means name, namef, namel.
+# Optional parts of the standard declared absent (and not listed):
+#   threads.h  (__STDC_NO_THREADS__)   — later, over libposix threads
+#   complex.h  (__STDC_NO_COMPLEX__)
+#   Annex K bounds-checking (__STDC_LIB_EXT1__ undefined)
+#   decimal floating point (__STDC_IEC_60559_DFP__ undefined)
+# Headers with macros or types only (float.h, limits.h, stdint.h,
+# stdckdint.h, stdalign.h, stdbool.h, stddef.h, stdarg.h, iso646.h,
+# stdnoreturn.h, stdatomic.h) have no functions here.
+
+assert: __assert_fail
+ctype: isalnum isalpha isblank iscntrl isdigit isgraph islower isprint ispunct isspace isupper isxdigit tolower toupper
+errno: __llvm_libc_errno
+fenv: feclearexcept fegetexceptflag feraiseexcept fesetexcept fesetexceptflag fetestexceptflag fetestexcept fegetmode fegetround fesetmode fesetround fegetenv feholdexcept fesetenv feupdateenv
+inttypes: imaxabs imaxdiv strtoimax strtoumax wcstoimax wcstoumax
+locale: setlocale localeconv
+math: @acos @asin @atan @atan2 @cos @sin @tan @acospi @asinpi @atanpi @atan2pi @cospi @sinpi @tanpi
+math: @acosh @asinh @atanh @cosh @sinh @tanh
+math: @exp @exp10 @exp10m1 @exp2 @exp2m1 @expm1 @frexp @ilogb @ldexp @llogb @log @log10 @log10p1 @log1p @logp1 @log2 @log2p1 @logb @modf @scalbn @scalbln
+math: @cbrt @compoundn @fabs @hypot @pow @pown @powr @rootn @rsqrt @sqrt
+math: @erf @erfc @lgamma @tgamma
+math: @ceil @floor @nearbyint @rint @lrint @llrint @round @lround @llround @roundeven @trunc @fromfp @ufromfp @fromfpx @ufromfpx
+math: @fmod @remainder @remquo
+math: @copysign @nan @nextafter @nexttoward @nextup @nextdown @canonicalize
+math: @fdim @fmax @fmin @fmaximum @fminimum @fmaximum_mag @fminimum_mag @fmaximum_num @fminimum_num @fmaximum_mag_num @fminimum_mag_num
+math: @fma @getpayload @setpayload @setpayloadsig @totalorder @totalordermag
+math: fadd faddl daddl fsub fsubl dsubl fmul fmull dmull fdiv fdivl ddivl ffma ffmal dfmal fsqrt fsqrtl dsqrtl
+setjmp: setjmp longjmp
+signal: signal raise
+stdbit: *stdc_
+stdio: remove rename tmpfile tmpnam fclose fflush fopen freopen setbuf setvbuf
+stdio: fprintf fscanf printf scanf snprintf sprintf sscanf vfprintf vfscanf vprintf vscanf vsnprintf vsprintf vsscanf
+stdio: fgetc fgets fputc fputs getc getchar putc putchar puts ungetc fread fwrite
+stdio: fgetpos fseek fsetpos ftell rewind clearerr feof ferror perror
+stdlib: atof atoi atol atoll strfromd strfromf strfroml strtod strtof strtold strtol strtoll strtoul strtoull
+stdlib: rand srand aligned_alloc calloc free free_sized free_aligned_sized malloc realloc memalignment
+stdlib: abort atexit at_quick_exit exit _Exit getenv quick_exit system
+stdlib: bsearch qsort abs labs llabs div ldiv lldiv mblen mbtowc wctomb mbstowcs wcstombs
+string: memcpy memccpy memmove strcpy strncpy strdup strndup strcat strncat memcmp strcmp strcoll strncmp strxfrm
+string: memchr strchr strcspn strpbrk strrchr strspn strstr strtok memset memset_explicit strerror strlen
+time: clock difftime mktime timegm time timespec_get timespec_getres asctime ctime gmtime gmtime_r localtime localtime_r strftime
+uchar: mbrtoc8 c8rtomb mbrtoc16 c16rtomb mbrtoc32 c32rtomb
+wchar: fwprintf fwscanf swprintf swscanf vfwprintf vfwscanf vswprintf vswscanf vwprintf vwscanf wprintf wscanf
+wchar: fgetwc fgetws fputwc fputws fwide getwc getwchar putwc putwchar ungetwc
+wchar: wcstod wcstof wcstold wcstol wcstoll wcstoul wcstoull
+wchar: wcscpy wcsncpy wmemcpy wmemmove wcscat wcsncat wcscmp wcscoll wcsncmp wcsxfrm wmemcmp
+wchar: wcschr wcscspn wcspbrk wcsrchr wcsspn wcsstr wcstok wmemchr wcslen wmemset wcsftime
+wchar: btowc wctob mbsinit mbrlen mbrtowc wcrtomb mbsrtowcs wcsrtombs
+wctype: iswalnum iswalpha iswblank iswcntrl iswdigit iswgraph iswlower iswprint iswpunct iswspace iswupper iswxdigit iswctype wctype towlower towupper towctrans wctrans

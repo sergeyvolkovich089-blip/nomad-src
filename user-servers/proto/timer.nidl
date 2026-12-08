@@ -1,0 +1,56 @@
+/// SRV.Timer: monotonic time and one-shot sleeps. The kernel owns no
+/// timer; this server drives the platform clock (HPET on x86).
+///
+/// A SLEEP's expiry arrives later as a SEND on the endpoint the
+/// request carried: `r0 = 0`, `r1` = the sleep's tag, `r2` = the
+/// deadline it fired past. One notification per accepted SLEEP.
+protocol timer version 1;
+prefix TIMER;
+out rust "abi/timerabi/src/proto.rs";
+out c "include/nomad/proto/timer.h";
+
+/// The brand a client mints its notification endpoint with before
+/// handing it to SLEEP.
+const EP_BRAND: u64 = tag("tmrs");
+/// The brand the server binds its clock line under (server-internal).
+const IRQ_BRAND: u64 = tag("tmri");
+/// The brand the server mints its own service endpoint with.
+const SERVICE_BRAND: u64 = tag("tsrv");
+
+/// Success.
+status OK = 0;
+/// The opcode is not one this server speaks.
+status E_BAD_OPCODE = 1;
+/// The `sleep_tag` of a CANCEL names no pending sleep.
+status E_BAD_TAG = 2;
+/// The server's own bookkeeping ran out of room.
+status E_NO_MEMORY = 3;
+/// A policy refusal: a SLEEP without an endpoint, or a deadline the
+/// clock cannot represent.
+status E_REFUSED = 4;
+
+/// The monotonic nanoseconds since boot.
+op TIME_NOW = 1 {
+    reply {
+        r0 now_ns: u64;
+    }
+}
+
+/// One notification at an absolute deadline. Success means accepted,
+/// not expired.
+op SLEEP = 2 {
+    request {
+        /// Absolute, in nanoseconds since boot: TIME_NOW plus the delay.
+        a deadline_ns: u64;
+        /// The client's endpoint, minted with EP_BRAND (moved).
+        cap0 notify: cap;
+    }
+}
+
+/// Retire a pending sleep.
+op CANCEL = 3 {
+    request {
+        /// The tag of the SLEEP to retire.
+        a sleep_tag: u64;
+    }
+}

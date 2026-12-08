@@ -1,0 +1,15 @@
+[package]
+name = "nomad-init"
+description = "init-пример: BOOT_INFO_QUERY перечисление устройств → TIME → TASK_EXIT"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+libuserspace = { path = "../libuserspace" }
+
+# freestanding-бинарник для x86_64-unknown-none (ELF64, PT_LOAD от 0x40000000).
+# Бинарник без тест-харнеса (panic-handler конфликтует со std-харнесом);
+# тесты юзерспейса живут в libuserspace.
+[[bin]]
+name = "nomad-init"
+test = false

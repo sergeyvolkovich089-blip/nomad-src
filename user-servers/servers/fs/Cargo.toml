@@ -1,0 +1,62 @@
+[package]
+name = "srv-fs"
+version = "0.1.0"
+edition.workspace = true
+description = "SRV.FS — the file server (docs/fs-abi-v2.md): the VFS logic pulled out of nvfs onto the FsBackend seam, the FS_ABI entry loop over libmimoza (frames, BATCH, READ_WINDOW materialization, async completions), the module-window seeding behind the mode-1 read-only gate (the ConstFS decision); host-tested end to end over the fake kernel."
+
+[features]
+# The bare-metal server binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests). `boot`
+# drags in gio-device's real client (ring-3 funnel libmimoza — the host
+# never links it; the lib and its host tests compile the adapter's
+# fake-only half).
+boot = ["gio-device/ring3", "dep:boot_protocol", "dep:gio-device", "dep:gio", "dep:talc"]
+mount-tool = []
+
+[[bin]]
+name = "srv-fs"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[[bin]]
+name = "fs-mount-table"
+path = "src/bin/fs-mount-table.rs"
+required-features = ["mount-tool"]
+
+[dependencies]
+# The heap of the boot binary: a freeing allocator over pool frames
+# (the bump without free leaked every Vec growth: /tmp writes in small
+# pieces spent 16 MiB, polygon 2026-12-08).
+talc = { version = "5.1.1", optional = true }
+# The protocol both sides speak (docs/fs-abi-v2.md).
+fs = { package = "mimoza-fs", path = "../../abi/fs" }
+# The HLFS core (fs/hlfs, INTEGRATION.md §1.1): the disk backing's
+# engine — the HlfsBackend mounts a Volume over a BlockDevice. no_std
+# on the metal (the host tests run it plain).
+hlfs = { path = "../../fs/hlfs", default-features = false }
+# The content idents: SHA-256 over file bytes / dir Merkle roots (the
+# same digest the dev spawn pipeline already trusts).
+sha2 = { version = "0.10", default-features = false }
+# The userspace funnel: the typed wrappers and the ABI constants — the
+# entry loop's and the real adapter's only kernel dependency.
+nomad = { package = "libnomad", path = "../../libnomad" }
+# The timer dialogue (plan #6, 2026-11-15): TIME_NOW over the loader's
+# `tsrv` connect grant — the mutation plane's real clock.
+timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi" }
+# The v5 boot variables: the config channel's frozen reader (the
+# module-window VarTable the loader bakes — the seeding's names).
+boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg", optional = true }
+# The GIO protocol: the disk connect's brand word and the block-IO
+# dialogue's stable contract (abi/gio).
+gio = { package = "mimoza-gio", path = "../../abi/gio", optional = true }
+# The disk adapter (fs/gio-device, INTEGRATION.md §1.2): the
+# composition mounts the HLFS volume through the loader's `gio`
+# connect grant — the real client rides the `boot` feature above.
+gio-device = { path = "../../fs/gio-device", optional = true }
+# Partition tables (MBR, GPT) and the FAT/exFAT engines, mounted in
+# process through `HadrisBackend`. Pinned: 3.0 is a release candidate.
+hadris-part = { version = "=3.0.0-rc.4", default-features = false, features = ["alloc", "sync"] }
+hadris-fat = { version = "=3.0.0-rc.4", default-features = false, features = ["alloc", "sync", "write"] }
+hadris-fs = { version = "=3.0.0-rc.4", default-features = false, features = ["alloc", "sync"] }
+hadris-io = { version = "=3.0.0-rc.4", default-features = false, features = ["alloc", "sync"] }
+hadris-storage = { version = "=3.0.0-rc.4", default-features = false, features = ["alloc", "sync"] }

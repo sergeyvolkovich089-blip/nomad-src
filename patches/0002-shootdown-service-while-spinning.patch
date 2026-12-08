@@ -1,0 +1,1317 @@
+diff --git a/kernel/CHANGES.md b/kernel/CHANGES.md
+index d79f930..0d707bd 100755
+--- a/kernel/CHANGES.md
++++ b/kernel/CHANGES.md
+@@ -1,5 +1,34 @@
+ # kernel_o — полный архив со всеми правками (шаги 1–7)
+ 
++## Дополнение 2026-12-07 (2): спин и барьер — точки обслуживания shootdown
++
++Правка выше вынесла барьер из-под `DERIVATION_LOCK`, но закрыла частный случай. Причина у бага общая: ядро, ждущее с IF=0, на shootdown-IPI не отвечает. Тело сисколла и обработчики прерываний всегда идут с IF=0 (SFMASK), а таких точек ожидания в ядре две — спин на локе и сам барьер. Док-блок `arch_x86::tlb` утверждал обратное («отправитель спин-ждёт с IF=1»); это было неверно.
++
++**Что оставалось после первой правки.**
++
++- *Два барьера одновременно.* Revoke на CPU0 и `MEM_UNMAP` на CPU1 ждали подтверждения друг от друга, оба с IF=0. Каждый выходил по бюджету (~0,5 с), и кадры возвращались в пул при живой записи TLB на соседнем ядре.
++- *Любой другой лок.* Правило «не ждать барьер под локом» держалось на дисциплине и проверялось только чтением кода. Ячейки процессов, таблица кадров, реестр unmap, куча — каждый лок, под которым однажды окажется барьер, давал тот же дедлок до бюджета.
++- *Таймаут молчал.* Бюджет считался на каждое ядро отдельно, по таймауту `break 'wait` прекращал проверку остальных ядер, а трасса хука печатала «barrier ok».
++
++**Правка.**
++
++- Новый крейт `impl/ksync`: `Mutex`/`RwLock` = `spin` с собственной стратегией ожидания `ServiceRelax`. На каждой итерации спина она зовёт хук архитектуры (`ksync::set_relax_hook`, ставит boot). Все ядерные спин-локи (`arch/x86`, `ipc`, `system_types`, `system_impl`, `task`, `kernel`, `memory` — куча тоже) переведены на `ksync`; `spin::Once`/`Lazy` остались из `spin`.
++- `arch_x86::tlb::service_pending` — хук: если хоть один барьер ждёт (`WAITERS`), применяет опубликованный запрос и ставит штамп так же, как обработчик IPI. Быстрый путь — одно атомарное чтение. Хук не берёт локов и не аллоцирует. Готовность per-CPU блока проверяется через `percpu::ready()` (GS-база внутри `BLOCKS`), поэтому хук безопасен на AP до `percpu::init` и на BSP до загрузки GS.
++- `shootdown_barrier`:
++  - на каждой итерации сам применяет чужие запросы (`on_shootdown_ipi`);
++  - держит общий бюджет на весь барьер;
++  - каждые `RESEND_EVERY` итераций повторяет IPI отстающим ядрам;
++  - возвращает `bool`; таймауты считаются в `barrier_timeouts()`.
++- Хук барьера в `boot.rs` печатает `TIMEOUT` вместо `ok`, если барьер не дождался.
++
++**Почему так безопасно.** Применить запрос вне IPI — то же, что получить IPI в этой точке при открытых прерываниях. Обработчик идемпотентен (`fetch_max` штампа, пропуск применённого поколения), и запоздавший IPI просто выйдет. Издатель держит `REQ_LOCK` только на время записи слота. Сервис видит нечётное поколение и выходит, так что рекурсии в этот лок нет.
++
++**Что не закрыто.** Ядро в длинной IF=0-секции, которое не ждёт ни лока, ни барьера, по-прежнему не отвечает. Барьер выйдет по бюджету, и кадры уйдут в пул без подтверждения. Для рабочей системы следующий шаг — по `false` от барьера не освобождать кадры, а ставить их в карантин до подтверждения. На полигоне QEMU-TCG IPI не доставляются вообще, так что таймаут там остаётся штатным.
++
++Правило «барьер — вне `DERIVATION_LOCK`» из правки выше сохранено как практика: держатель лока не задерживает других на время барьера. Условием отсутствия дедлока оно больше не является.
++
++Тесты: `shootdown_protocol_holds_invariants` дополнен шагами 8–10: ждущий применяет чужой запрос; сервис спина работает только при ждущем барьере; при молчащем ядре барьер отдаёт `false`, считает таймаут и повторяет IPI. Новый тест `ksync::waiting_on_a_held_lock_runs_the_hook`. Весь workspace ядра зелёный (655 тестов), host-сборка без предупреждений, `cargo check -p nomad-kernel --features kernel-bin` проходит до той же ошибки `panic=unwind` хост-таргета, что и до правки. Сборка под `x86_64-unknown-none` и полигон QEMU-SMP в этой сессии не прогонялись.
++
+ ## Дополнение 2026-12-07: барьер shootdown больше не ждётся под DERIVATION_LOCK
+ 
+ Правка закрывает пункт «известное, не исправлено» из дополнения о типах памяти в прямом отображении (ниже).
+diff --git a/kernel/Cargo.lock b/kernel/Cargo.lock
+index 2f1820e..39b4a31 100755
+--- a/kernel/Cargo.lock
++++ b/kernel/Cargo.lock
+@@ -24,6 +24,7 @@ version = "0.1.0"
+ dependencies = [
+  "amd-iommu",
+  "intel-iommu",
++ "ksync",
+  "raw-cpuid",
+  "spin",
+  "system_types",
+@@ -102,6 +103,13 @@ checksum = "dbf779187422bc7017cd7ab32523a7fd7457b2ba29ff4b204b80fd855c0e51dd"
+ name = "klsm"
+ version = "0.1.0"
+ 
++[[package]]
++name = "ksync"
++version = "0.1.0"
++dependencies = [
++ "spin",
++]
++
+ [[package]]
+ name = "llfree"
+ version = "0.2.0"
+@@ -131,6 +139,7 @@ name = "memory_allocator"
+ version = "0.1.0"
+ dependencies = [
+  "attachable-slab-allocator",
++ "ksync",
+  "llfree",
+  "spin",
+  "system_types",
+@@ -142,6 +151,7 @@ dependencies = [
+ name = "nipc"
+ version = "0.1.0"
+ dependencies = [
++ "ksync",
+  "spin",
+ ]
+ 
+@@ -153,6 +163,7 @@ dependencies = [
+  "arch_x86",
+  "intel-iommu",
+  "klsm",
++ "ksync",
+  "memory_allocator",
+  "slotmap",
+  "spin",
+@@ -245,6 +256,7 @@ name = "system_impl"
+ version = "0.1.0"
+ dependencies = [
+  "attachable-slab-allocator",
++ "ksync",
+  "slotmap",
+  "spin",
+  "system_types",
+@@ -256,6 +268,7 @@ name = "system_types"
+ version = "0.1.0"
+ dependencies = [
+  "bitflags",
++ "ksync",
+  "nipc",
+  "slotmap",
+  "spin",
+@@ -280,6 +293,7 @@ dependencies = [
+  "carbon",
+  "intrusive-collections",
+  "klsm",
++ "ksync",
+  "slotmap",
+  "spin",
+  "system_types",
+diff --git a/kernel/Cargo.toml b/kernel/Cargo.toml
+index 9cd49c8..40f346e 100755
+--- a/kernel/Cargo.toml
++++ b/kernel/Cargo.toml
+@@ -9,6 +9,7 @@ members = ["arch/x86",
+             "impl/system_impl",
+             "impl/system_types",
+             "impl/task",
++            "impl/ksync",
+             
+             "extern/klsm-rs",
+             "extern/iommu-rs/intel-iommu",
+@@ -39,6 +40,7 @@ klsm = { path = "extern/klsm-rs", default-features = false, features = ["kernel-
+ intel-iommu = { path = "extern/iommu-rs/intel-iommu", default-features = false }
+ amd-iommu = { path = "extern/iommu-rs/amd-iommu", default-features = false }
+ 
++ksync = { path = "impl/ksync" }
+ system_types = { path = "impl/system_types" }
+ arch_x86 = { path = "arch/x86" }
+ memory_allocator = { path = "impl/memory" }
+diff --git a/kernel/arch/x86/Cargo.toml b/kernel/arch/x86/Cargo.toml
+index 9c2c303..87496b0 100755
+--- a/kernel/arch/x86/Cargo.toml
++++ b/kernel/arch/x86/Cargo.toml
+@@ -4,6 +4,7 @@ version = "0.1.0"
+ edition = "2024"
+ 
+ [dependencies]
++ksync = { workspace = true }
+ system_types = { workspace = true }
+ spin = { workspace = true }
+ x86_64 = { workspace = true }
+diff --git a/kernel/arch/x86/src/amd_iommu.rs b/kernel/arch/x86/src/amd_iommu.rs
+index 7992b48..b90f686 100755
+--- a/kernel/arch/x86/src/amd_iommu.rs
++++ b/kernel/arch/x86/src/amd_iommu.rs
+@@ -41,7 +41,7 @@ use amd_iommu::ivrs::IvrsTable;
+ use amd_iommu::regs::{
+     self as aregs, BufferBase, Control, DeviceTableBase, Status,
+ };
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use system_types::traits::iommu::{
+     DeviceId, DmaAddress, DmaFlags, IommuBackend, IommuDomain, IommuError,
+diff --git a/kernel/arch/x86/src/apic.rs b/kernel/arch/x86/src/apic.rs
+index 0327ff7..28a9957 100755
+--- a/kernel/arch/x86/src/apic.rs
++++ b/kernel/arch/x86/src/apic.rs
+@@ -81,8 +81,8 @@ static LAPIC: Once<Lapic> = Once::new();
+ /// Per-CPU LAPIC-обёртки AP (SMP): xAPIC MMIO-база общая, но каждый
+ /// CPU видит свои регистры — обёртка на CPU (bus_hz калибруется
+ /// отдельно). Индекс = cpu_id.
+-static LAPIC_AP: spin::Mutex<alloc::vec::Vec<&'static Lapic>> =
+-    spin::Mutex::new(alloc::vec::Vec::new());
++static LAPIC_AP: ksync::Mutex<alloc::vec::Vec<&'static Lapic>> =
++    ksync::Mutex::new(alloc::vec::Vec::new());
+ 
+ /// Получить инициализированный LAPIC (после [`init`]).
+ pub fn lapic() -> &'static Lapic {
+diff --git a/kernel/arch/x86/src/debug.rs b/kernel/arch/x86/src/debug.rs
+index f6ce3e9..c07ad20 100755
+--- a/kernel/arch/x86/src/debug.rs
++++ b/kernel/arch/x86/src/debug.rs
+@@ -12,7 +12,7 @@
+ 
+ use core::fmt::{self, Write as FmtWrite};
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ use uart_16550::{Config, Uart16550Tty, backend::PioBackend};
+ 
+ use system_types::traits::debug::DebugSink;
+diff --git a/kernel/arch/x86/src/ioapic.rs b/kernel/arch/x86/src/ioapic.rs
+index a24b4c4..17a6d08 100755
+--- a/kernel/arch/x86/src/ioapic.rs
++++ b/kernel/arch/x86/src/ioapic.rs
+@@ -83,7 +83,7 @@ pub struct IoApic {
+     /// Число линий (из регистра версии).
+     lines: u32,
+     /// Линия → вектор (выдаёт bind; единый домен диспетчера).
+-    vectors: spin::Mutex<[u8; 256]>,
++    vectors: ksync::Mutex<[u8; 256]>,
+ }
+ 
+ static IOAPIC: Once<IoApic> = Once::new();
+@@ -233,7 +233,7 @@ pub fn init(mmio_phys: u64, hhdm: HhdmView) -> &'static IoApic {
+             mmio_phys,
+             hhdm,
+             lines: DEFAULT_LINES,
+-            vectors: spin::Mutex::new([0; 256]),
++            vectors: ksync::Mutex::new([0; 256]),
+         };
+         // Число линий: VER[23:16] = max redirect - 1... на QEMU VER
+         // читается до любого программирования — ок.
+@@ -244,7 +244,7 @@ pub fn init(mmio_phys: u64, hhdm: HhdmView) -> &'static IoApic {
+             mmio_phys,
+             hhdm,
+             lines,
+-            vectors: spin::Mutex::new([0; 256]),
++            vectors: ksync::Mutex::new([0; 256]),
+         };
+         // Все линии: маскированы, edge/active-high, вектор 0
+         // (заполнится program'ом диспетчера).
+diff --git a/kernel/arch/x86/src/iommu.rs b/kernel/arch/x86/src/iommu.rs
+index 5cff9b3..725fa8b 100755
+--- a/kernel/arch/x86/src/iommu.rs
++++ b/kernel/arch/x86/src/iommu.rs
+@@ -25,7 +25,7 @@
+ //!
+ //! Драйвер инициализируется boot-цепочкой до старта root-задачи, все
+ //! дальнейшие вызовы идут из сисколлов. Конкуренция юнитов защищена
+-//! [`spin::Mutex`] на уровне владельца ([`Vtd`]); сам домен —
++//! [`ksync::Mutex`] на уровне владельца ([`Vtd`]); сам домен —
+ //! однозадачный ресурс драйвера юзерспейса.
+ //!
+ //! # MMIO
+@@ -887,7 +887,7 @@ impl IrteBook {
+ /// Юниты под мьютексом: сисколлы DMA и MSI идут из задач, boot —
+ /// единственный писатель до раздачи капов.
+ pub struct Vtd {
+-    units: spin::Mutex<Vec<VtdUnit>>,
++    units: ksync::Mutex<Vec<VtdUnit>>,
+     /// HHDM/аллокатор юнитов (держатели для повторной инициализации
+     /// таблиц доменов; читаются через юниты).
+     #[allow(dead_code)]
+@@ -896,7 +896,7 @@ pub struct Vtd {
+     alloc: &'static dyn SystemPageAllocator,
+     /// Реестр IRTE-хендлов (шаг 12): «линия → хендл» + LIFO-пул
+     /// возвращённых — освобождение сообщений по линии.
+-    irq_handles: spin::Mutex<IrteBook>,
++    irq_handles: ksync::Mutex<IrteBook>,
+     /// Вектор IDT для не-MSI сообщений за IR (единая точка входа,
+     /// константа смоука). Линии домена MSI (шаг 25) пишутся СВОИМ
+     /// вектором из пула `crate::irq::msi_vector` — вектор опознаёт
+@@ -905,7 +905,7 @@ pub struct Vtd {
+     /// Живые домены: (корень SS-таблиц -> DID). Мост impl/kernel
+     /// зовёт map/unmap через `dyn IommuDomain`, а QI-инвалидациим
+     /// нужен DID — его даёт эта карта (заполняет new_domain).
+-    domain_roots: spin::Mutex<Vec<(u64, u16)>>,
++    domain_roots: ksync::Mutex<Vec<(u64, u16)>>,
+ }
+ 
+ impl Vtd {
+@@ -929,12 +929,12 @@ impl Vtd {
+             return Err(VtdError::NotPresent);
+         }
+         Ok(Self {
+-            units: spin::Mutex::new(units),
++            units: ksync::Mutex::new(units),
+             hhdm,
+             alloc,
+-            irq_handles: spin::Mutex::new(IrteBook::new()),
++            irq_handles: ksync::Mutex::new(IrteBook::new()),
+             irq_vector,
+-            domain_roots: spin::Mutex::new(Vec::new()),
++            domain_roots: ksync::Mutex::new(Vec::new()),
+         })
+     }
+ 
+diff --git a/kernel/arch/x86/src/irq.rs b/kernel/arch/x86/src/irq.rs
+index f15ac0a..3d51558 100755
+--- a/kernel/arch/x86/src/irq.rs
++++ b/kernel/arch/x86/src/irq.rs
+@@ -26,7 +26,8 @@ use alloc::boxed::Box;
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ 
+-use spin::{Mutex, Once};
++use ksync::Mutex;
++use spin::Once;
+ 
+ use system_types::traits::irq::{IrqError, IrqHandler, IrqId, IrqResult, IpiHandler, LocalIntc};
+ 
+diff --git a/kernel/arch/x86/src/percpu.rs b/kernel/arch/x86/src/percpu.rs
+index 408dbf6..7fa27bf 100755
+--- a/kernel/arch/x86/src/percpu.rs
++++ b/kernel/arch/x86/src/percpu.rs
+@@ -197,6 +197,32 @@ pub fn init(cpu: usize) -> &'static PerCpu {
+     b
+ }
+ 
++/// Включён ли per-CPU блок на ЭТОМ CPU (GS-база указывает внутрь
++/// `BLOCKS`). Для кода, который может исполниться где угодно — в том
++/// числе на AP до его `init` или на BSP до загрузки GS (ожидание
++/// спин-лока, `ksync`): там [`current`] паниковал бы.
++///
++/// Мусор в GS-базе от прошивки внутрь статического массива ядра не
++/// попадает, а чужой блок в GS-базе этого CPU не бывает: GS-базу
++/// пишет только `regs::load_gs_base` своим блоком.
++#[cfg(not(test))]
++#[inline]
++pub fn ready() -> bool {
++    // SAFETY: чтение MSR IA32_GS_BASE из ring0; в ядре GS-база — наша
++    // (swapgs-конвенция модуля), значение только сравнивается.
++    let gs = unsafe { crate::regs::rdmsr(0xC000_0101) } as usize;
++    // Только адрес статика, без ссылки на содержимое.
++    let start = (&raw const BLOCKS) as usize;
++    let end = start + core::mem::size_of::<[UnsafeCell<Option<PerCpu>>; MAX_CPUS]>();
++    gs >= start && gs < end
++}
++
++/// Host-тесты: GS-блока нет, `tlb::my_cpu` отдаёт 0 без GS.
++#[cfg(test)]
++pub fn ready() -> bool {
++    true
++}
++
+ /// Прочитать блок текущего CPU через GS:SELF. До включения GS-базы —
+ /// паника (null-deref невозможен: адрес 0 не замаплен).
+ #[inline]
+diff --git a/kernel/arch/x86/src/tlb.rs b/kernel/arch/x86/src/tlb.rs
+index a8deb0a..3b1a83c 100755
+--- a/kernel/arch/x86/src/tlb.rs
++++ b/kernel/arch/x86/src/tlb.rs
+@@ -21,17 +21,28 @@
+ //!   его — счётчиков «ожидаемых доставок» нет, поэтому коалесценция
+ //!   безопасна.
+ //! * Барьер отправителя ([`shootdown_barrier`]): ждать, пока каждое
+-//!   прочее online-ядро не проштампует `APPLIED[cpu] >= epoch`. Барьер
+-//!   вызывается ВНЕ любых локов (после отпускания ячейки процесса) —
+-//!   дед-лок невозможен: ждущий ничего не держит, приёмник берёт
+-//!   только атомики + invlpg.
++//!   прочее online-ядро не проштампует `APPLIED[cpu] >= epoch`.
++//!   Приёмник берёт только атомики + invlpg.
+ //!
+-//! # Ожидание без ack-интеррупта
++//! # Ожидание без ack-интеррупта: кто отвечает с IF=0
+ //!
+-//! Гарантия своевременности: приёмник обрабатывает IPI с IF=0
+-//! (обработчик — быстрый), отправитель спин-ждёт с IF=1 (сисколл-контекст
+-//! юзера). Ядра в длинных IF=0-секциях ядра коротки по конвенции
+-//! (locking.md task_manager) — прогресс гарантирован.
++//! Тело сисколла и обработчики прерываний исполняются с IF=0 (SFMASK
++//! гасит IF на входе в `syscall`). Прежняя формулировка «отправитель
++//! спин-ждёт с IF=1» была неверна: ядро, крутящееся в ядре, IPI не
++//! принимает. Поэтому (правка 2026-12-07) каждая точка ожидания с IF=0
++//! сама обслуживает запросы:
++//!
++//! * барьер — на каждой итерации ([`shootdown_barrier`]): два
++//!   одновременных барьера подтверждают друг друга;
++//! * спин на ядерном локе (`ksync::Mutex`/`RwLock`) — через хук
++//!   [`service_pending`], пока хоть один барьер ждёт: держатель лока,
++//!   ждущий барьер, не блокируется ядрами, ждущими этот лок.
++//!
++//! Без подтверждения остаётся только ядро в длинной IF=0-секции, не
++//! ждущее ни лока, ни барьера; такие секции коротки по конвенции
++//! (locking.md task_manager). Правило «барьер — вне локов» остаётся
++//! хорошей практикой (держатель не задерживает других на время
++//! барьера), но больше не условие отсутствия дедлока.
+ //!
+ //! # Конфигурация
+ //!
+@@ -73,7 +84,7 @@ static GEN: AtomicUsize = AtomicUsize::new(0);
+ /// чужих процессов на разных ядрах) обязаны идти строго
+ /// «нечётное-запись / чётное-публикация» подряд, иначе чётный epoch
+ /// увидел бы чужие поля. Спин — издатели редки (unmap/ревокация).
+-static REQ_LOCK: spin::Mutex<()> = spin::Mutex::new(());
++static REQ_LOCK: ksync::Mutex<()> = ksync::Mutex::new(());
+ 
+ /// Корень AS запроса (CR3; сравнение после маскирования битов PCID).
+ static REQ_ROOT: AtomicU64 = AtomicU64::new(0);
+@@ -246,33 +257,131 @@ static INVLPGS: AtomicUsize = AtomicUsize::new(0);
+ /// дождаться всех: таймаут трассируется и оставляет ядро живым (лучше
+ /// вернуть кадр в пул с незавершённой инвалидацией на больной платформе,
+ /// чем намертво заморозить машину).
+-pub fn shootdown_barrier() {
++///
++/// Правка 2026-12-07 (барьер — точка обслуживания):
++/// * ждущий САМ применяет опубликованные запросы ([`on_shootdown_ipi`])
++///   на каждой итерации. Он крутится с IF=0 (тело сисколла), и без
++///   этого два одновременных барьера (revoke на CPU0, `MEM_UNMAP` на
++///   CPU1) ждали бы друг друга до бюджета;
++/// * пока барьер ждёт, взведён [`WAITERS`]: ядра, крутящиеся на
++///   спин-локах (`ksync`), обслуживают запросы через
++///   [`service_pending`] — держатель лока может ждать барьер, не
++///   опасаясь ждущих этот лок;
++/// * отстающим ядрам IPI посылается повторно каждые
++///   [`RESEND_EVERY`] итераций (потерянная/коалесцированная доставка);
++/// * бюджет — общий на весь барьер, а не на каждое ядро; таймаут не
++///   обрывает проверку остальных ядер молча: он считается
++///   ([`barrier_timeouts`]) и возвращается `false`.
++///
++/// Возврат: `true` — все online-ядра подтвердили запрос.
++pub fn shootdown_barrier() -> bool {
+     let epoch = GEN.load(Ordering::Acquire);
+     if epoch == 0 {
+-        return; // запросов не было вовсе
++        return true; // запросов не было вовсе
+     }
+-    let online = ONLINE.load(Ordering::Acquire);
+     let self_bit = 1u64 << my_cpu();
+-    let targets = online & !self_bit;
+-    'wait: for cpu in 0..MAX_CPUS {
+-        if targets & (1 << cpu) == 0 {
+-            continue;
++    WAITERS.fetch_add(1, Ordering::AcqRel);
++    let mut budget = SPIN_BUDGET;
++    let done = loop {
++        // Чужие запросы, опубликованные после нашего: их отправители
++        // ждут и нас.
++        on_shootdown_ipi();
++        let lagging = lagging(epoch) & !self_bit;
++        if lagging == 0 {
++            break true;
+         }
+-        let mut budget = SPIN_BUDGET;
+-        while APPLIED[cpu].load(Ordering::Acquire) < epoch {
+-            if budget == 0 {
+-                // Полигонный таймаут: доставка IPI на этой платформе
+-                // не работает — ядро продолжает работу, трасса фиксирует.
+-                break 'wait;
+-            }
+-            budget -= 1;
+-            core::hint::spin_loop();
++        if budget == 0 {
++            break false;
++        }
++        if budget % RESEND_EVERY == 0 && budget != SPIN_BUDGET {
++            resend(lagging);
+         }
++        budget -= 1;
++        core::hint::spin_loop();
++    };
++    WAITERS.fetch_sub(1, Ordering::AcqRel);
++    if !done {
++        // Доставка IPI на этой платформе не работает (QEMU-TCG) либо
++        // ядро застряло в длинной IF=0-секции без спина на локе.
++        // Ядро продолжает работу; счётчик — для трассы вызывающего.
++        TIMEOUTS.fetch_add(1, Ordering::AcqRel);
+     }
++    done
+ }
+ 
++/// Online-ядра, не подтвердившие `epoch` (маска).
++fn lagging(epoch: usize) -> u64 {
++    let online = ONLINE.load(Ordering::Acquire);
++    let mut mask = 0u64;
++    for cpu in 0..MAX_CPUS {
++        if online & (1 << cpu) != 0 && APPLIED[cpu].load(Ordering::Acquire) < epoch {
++            mask |= 1 << cpu;
++        }
++    }
++    mask
++}
++
++/// Обслужить опубликованный запрос shootdown вне обработчика IPI —
++/// хук ожидания ядерных спин-локов (`ksync::set_relax_hook`, boot).
++///
++/// Зовётся из любого спина, поэтому: не берёт локов, не аллоцирует,
++/// тихо выходит, если барьер никто не ждёт (быстрый путь — одно
++/// атомарное чтение) или per-CPU блок этого CPU ещё не включён (AP до
++/// `percpu::init`, BSP до загрузки GS). Применение запроса вне IPI
++/// равносильно IPI, пришедшему в эту точку при открытых прерываниях:
++/// обработчик идемпотентен, а запоздавший IPI увидит свой штамп и
++/// выйдет.
++pub fn service_pending() {
++    if WAITERS.load(Ordering::Acquire) == 0 {
++        return;
++    }
++    if !crate::percpu::ready() {
++        return;
++    }
++    on_shootdown_ipi();
++}
++
++/// Число барьеров, ждущих прямо сейчас (взводит обслуживание в
++/// спинах на локах — [`service_pending`]).
++static WAITERS: AtomicUsize = AtomicUsize::new(0);
++
++/// Сколько барьеров вышло по бюджету, не дождавшись всех ядер.
++static TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
++
++/// Число барьеров, вышедших по бюджету (диагностика/трасса).
++pub fn barrier_timeouts() -> usize {
++    TIMEOUTS.load(Ordering::Acquire)
++}
++
++/// Повторный IPI отстающим ядрам (маска).
++#[cfg(not(test))]
++fn resend(lagging: u64) {
++    let mask = [lagging];
++    let _ = crate::apic::lapic().send_ipi(&mask, IrqId::new(TLB_VECTOR as u32));
++}
++
++/// Host-тесты: LAPIC нет — считаем повторы.
++#[cfg(test)]
++fn resend(_lagging: u64) {
++    RESENDS.fetch_add(1, Ordering::AcqRel);
++}
++
++/// Host-тесты: сколько раз барьер повторил IPI.
++#[cfg(test)]
++static RESENDS: AtomicUsize = AtomicUsize::new(0);
++
+ /// Бюджет ожидания барьера (полигонный таймаут; ~0.5с на 2ГГц).
++#[cfg(not(test))]
+ const SPIN_BUDGET: usize = 1 << 22;
++/// Host-тесты: тот же протокол, короткий бюджет.
++#[cfg(test)]
++const SPIN_BUDGET: usize = 1 << 12;
++
++/// Период повторной отправки IPI отстающим ядрам (итерации спина).
++#[cfg(not(test))]
++const RESEND_EVERY: usize = 1 << 18;
++#[cfg(test)]
++const RESEND_EVERY: usize = 1 << 10;
+ 
+ /// Последнее опубликованное поколение (диагностика; 0 — запросов не было).
+ pub fn requested_epoch() -> usize {
+@@ -398,7 +507,7 @@ mod tests {
+ 
+         // 4. Барьер одного CPU: онлайн-маска = {self} → проход без
+         // ожидания (host: my_cpu()=0, ONLINE=1).
+-        shootdown_barrier();
++        assert!(shootdown_barrier());
+ 
+         // 5. Two publications before this CPU reads the slot: the first
+         // range was overwritten, so it drops everything.
+@@ -427,6 +536,38 @@ mod tests {
+         assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 2);
+         broadcast_flush_kernel(0xA000_0000, 0x1000);
+         assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 2, "back to back: nothing missed");
++
++        // 8. Правка 2026-12-07: ждущий барьер сам применяет чужой
++        // запрос. Запрос «другого ядра» опубликован, IPI до нас не
++        // дошёл (IF=0) — барьер его применяет и проходит.
++        let pages = INVLPGS.load(Ordering::Acquire);
++        let foreign = publish(KERNEL_RANGE, 0xB000_0000, 0x2000);
++        assert!(APPLIED[me].load(Ordering::Acquire) < foreign);
++        assert!(shootdown_barrier(), "один online-CPU: барьер проходит");
++        assert_eq!(APPLIED[me].load(Ordering::Acquire), foreign, "чужой запрос применён ждущим");
++        assert_eq!(INVLPGS.load(Ordering::Acquire), pages + 2);
++
++        // 9. Обслуживание из спина на локе: без ждущих барьеров —
++        // ничего (быстрый путь), при ждущем — запрос применяется.
++        let pending = publish(KERNEL_RANGE, 0xC000_0000, 0x1000);
++        service_pending();
++        assert!(APPLIED[me].load(Ordering::Acquire) < pending, "никто не ждёт — не обслуживаем");
++        WAITERS.fetch_add(1, Ordering::AcqRel);
++        service_pending();
++        WAITERS.fetch_sub(1, Ordering::AcqRel);
++        assert_eq!(APPLIED[me].load(Ordering::Acquire), pending, "ждут — обслуживаем");
++
++        // 10. Молчащее ядро: таймаут считается, отстающему IPI
++        // повторяется, барьер сообщает `false`, ждущий снимается.
++        let timeouts = barrier_timeouts();
++        let resends = RESENDS.load(Ordering::Acquire);
++        set_online(1);
++        let _silent = publish(KERNEL_RANGE, 0xD000_0000, 0x1000);
++        assert!(!shootdown_barrier(), "CPU1 молчит — барьер не завершён");
++        ONLINE.fetch_and(!2, Ordering::AcqRel);
++        assert_eq!(barrier_timeouts(), timeouts + 1);
++        assert!(RESENDS.load(Ordering::Acquire) > resends, "отстающему IPI повторён");
++        assert_eq!(WAITERS.load(Ordering::Acquire), 0);
+     }
+ 
+     /// Маска CR3-адресных бит: PCID/PCD/PWT отбрасываются.
+diff --git a/kernel/arch/x86/src/vm/direct.rs b/kernel/arch/x86/src/vm/direct.rs
+index 9626273..f4df514 100644
+--- a/kernel/arch/x86/src/vm/direct.rs
++++ b/kernel/arch/x86/src/vm/direct.rs
+@@ -38,7 +38,7 @@ use super::{table_at, to_pte_flags};
+ use crate::state;
+ 
+ /// Serializes edits of the shared upper-half tables.
+-static LOCK: spin::Mutex<()> = spin::Mutex::new(());
++static LOCK: ksync::Mutex<()> = ksync::Mutex::new(());
+ 
+ const KB4: usize = 0x1000;
+ const MB2: usize = 0x20_0000;
+diff --git a/kernel/impl/kernel/Cargo.toml b/kernel/impl/kernel/Cargo.toml
+index 8f47f3e..b1d56b5 100755
+--- a/kernel/impl/kernel/Cargo.toml
++++ b/kernel/impl/kernel/Cargo.toml
+@@ -4,6 +4,7 @@ version = "0.1.0"
+ edition = "2024"
+ 
+ [dependencies]
++ksync = { workspace = true }
+ slotmap = { workspace = true }
+ system_types = { workspace = true }
+ system_impl = { workspace = true }
+diff --git a/kernel/impl/kernel/src/alarm.rs b/kernel/impl/kernel/src/alarm.rs
+index c861195..7c371ad 100755
+--- a/kernel/impl/kernel/src/alarm.rs
++++ b/kernel/impl/kernel/src/alarm.rs
+@@ -24,7 +24,7 @@
+ 
+ use alloc::vec::Vec;
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use system_types::task::{TaskId, WaitQueueId};
+ use system_types::traits::irq::CpuId;
+diff --git a/kernel/impl/kernel/src/boot.rs b/kernel/impl/kernel/src/boot.rs
+index 0304f55..defebaf 100755
+--- a/kernel/impl/kernel/src/boot.rs
++++ b/kernel/impl/kernel/src/boot.rs
+@@ -39,7 +39,8 @@ use core::mem::size_of;
+ use core::panic::PanicInfo;
+ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+ 
+-use spin::{Mutex, Once};
++use ksync::Mutex;
++use spin::Once;
+ 
+ use arch_x86::state::HhdmView;
+ use arch_x86::{X86_64, debug, gdt, idt, regs, syscall, usercopy};
+@@ -397,15 +398,24 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
+             crate::boot::trace(&alloc::format!(
+                 "tlb: barrier enter (epoch={epoch}, online={online}, stamps={stamps:?}, ipi_sent={sent})"
+             ));
+-            arch_x86::tlb::shootdown_barrier();
++            let done = arch_x86::tlb::shootdown_barrier();
+             if epoch != 0 {
++                // Таймаут — не «ok»: кадры уйдут в пул при неподтверждённой
++                // инвалидации (полигон QEMU-TCG; на железе — баг).
++                let verdict = if done { "ok" } else { "TIMEOUT" };
+                 crate::boot::trace(&alloc::format!(
+-                    "tlb: shootdown barrier ok (epoch={epoch}, cpus={online}, stamps={:?}, ipi_sent={sent})",
+-                    arch_x86::tlb::applied_dump()
++                    "tlb: shootdown barrier {verdict} (epoch={epoch}, cpus={online}, stamps={:?}, ipi_sent={sent}, timeouts={})",
++                    arch_x86::tlb::applied_dump(),
++                    arch_x86::tlb::barrier_timeouts()
+                 ));
+             }
+         }
+     });
++    // Правка 2026-12-07: ожидание ядерного спин-лока — точка
++    // обслуживания shootdown (ядро крутится с IF=0 и IPI не примет).
++    // Хук сам проверяет готовность per-CPU блока, поэтому ставится до
++    // percpu::init и до старта AP.
++    ksync::set_relax_hook(arch_x86::tlb::service_pending);
+     {
+         let mut qs: Vec<Mutex<RunQueue>> = Vec::new();
+         let (mut rq0, _cluster) = RunQueue::new_shared(0, CPU_KHZ);
+@@ -758,7 +768,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
+     // 0xFFFFFFFF тиков).
+     static TIMER: arch_x86::apic::LapicTimer = arch_x86::apic::LapicTimer::new();
+     static TIMER_SHIM: system_impl::TimerShim = system_impl::TimerShim {
+-        realtime: spin::Mutex::new(None),
++        realtime: ksync::Mutex::new(None),
+         oneshot: &TIMER,
+         now: arch_x86::regs::read_tsc,
+         freq: tsc_freq_fn,
+diff --git a/kernel/impl/kernel/src/dispatcher.rs b/kernel/impl/kernel/src/dispatcher.rs
+index e90f69d..0c920c3 100755
+--- a/kernel/impl/kernel/src/dispatcher.rs
++++ b/kernel/impl/kernel/src/dispatcher.rs
+@@ -492,7 +492,7 @@ fn take_current_task() -> Option<(TaskId, ProcessId)> {
+ }
+ 
+ /// Захват локом своей очереди (per-CPU RunQueue за Mutex).
+-fn queue_lock() -> spin::MutexGuard<'static, task_manager::carbon_bridge::RunQueue> {
++fn queue_lock() -> ksync::MutexGuard<'static, task_manager::carbon_bridge::RunQueue> {
+     let q = QUEUES.get().expect("QUEUES не инициализирована");
+     q[current_cpu().as_u32() as usize].lock()
+ }
+@@ -778,7 +778,7 @@ unsafe extern "sysv64" fn idle_loop_reentry() -> ! {
+ /// pick берёт лок СВОЕЙ очереди, kill/wake — локи реестра; при IF=1
+ /// таймер-IRQ этого же CPU (tick_ns → тот же лок очереди) наступал на
+ /// занятый лок и навсегда засыпал в cmpxchg-спине с IF=0 — все 4 CPU
+-/// разом (классическое IRQ-само-дедлок на spin::Mutex). Единственная
++/// разом (классическое IRQ-само-дедлок на ksync::Mutex). Единственная
+ /// точка ожидания прерывания — hlt (sti рядом с ним).
+ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
+     let reg = REGISTRY.get().unwrap();
+diff --git a/kernel/impl/ksync/Cargo.toml b/kernel/impl/ksync/Cargo.toml
+new file mode 100644
+index 0000000..f517ead
+--- /dev/null
++++ b/kernel/impl/ksync/Cargo.toml
+@@ -0,0 +1,8 @@
++[package]
++name = "ksync"
++version = "0.1.0"
++edition = "2024"
++description = "Спин-локи ядра nomad: ожидание лока — точка обслуживания TLB-shootdown"
++
++[dependencies]
++spin = { workspace = true }
+diff --git a/kernel/impl/ksync/src/lib.rs b/kernel/impl/ksync/src/lib.rs
+new file mode 100644
+index 0000000..c3989ed
+--- /dev/null
++++ b/kernel/impl/ksync/src/lib.rs
+@@ -0,0 +1,136 @@
++//! Спин-локи ядра nomad: ожидание лока — точка обслуживания
++//! TLB-shootdown.
++//!
++//! # Зачем (правка 2026-12-07)
++//!
++//! Тело сисколла исполняется с IF=0 (SFMASK гасит IF на входе в
++//! `syscall`), обработчики прерываний — тоже. Ядро, крутящееся на
++//! спин-локе в таком контексте, не принимает shootdown-IPI. Если
++//! держатель того же лока ждёт TLB-барьер (`shootdown_barrier`), а
++//! барьер ждёт подтверждения от крутящегося ядра, — круговое ожидание:
++//! барьер выходит по бюджету, не дождавшись инвалидации, и кадры
++//! возвращаются в пул при живой записи TLB на чужом ядре.
++//!
++//! Правило «не ждать барьер под локом» (`DERIVATION_LOCK`, шаг 15)
++//! закрывает частные случаи, но держится на дисциплине. Этот крейт
++//! закрывает класс целиком: стратегия ожидания [`ServiceRelax`] на
++//! каждой итерации спина зовёт хук, установленный архитектурой
++//! ([`set_relax_hook`]; на x86 — `arch_x86::tlb::service_pending`).
++//! Ядро, ждущее лок, само применяет опубликованный запрос и штампует
++//! подтверждение — так же, как сделал бы обработчик IPI, если бы
++//! прерывания были открыты.
++//!
++//! # Требования к хуку
++//!
++//! * Не берёт локов (иначе — рекурсия в этот же спин) и не аллоцирует.
++//! * Безопасен в ЛЮБОМ контексте, где берётся лок: ранняя загрузка до
++//!   per-CPU блока, обработчик прерывания, AP до своего `percpu::init`.
++//!   Хук сам проверяет готовность и тихо выходит.
++//! * Дёшев на быстром пути (нет запросов — пара атомарных чтений).
++//!
++//! До установки хука (host-тесты, ранняя загрузка) стратегия — обычный
++//! `spin_loop`, поведение `ksync::Mutex` по умолчанию.
++//!
++//! # Использование
++//!
++//! Все ядерные спин-локи — [`Mutex`] / [`RwLock`] этого крейта, а не
++//! `ksync::Mutex` напрямую. `spin::Once`/`spin::Lazy` (ожидание только
++//! на инициализации) остаются из `spin`.
++
++#![no_std]
++
++use core::sync::atomic::{AtomicPtr, Ordering};
++
++/// Хук обслуживания, вызываемый на каждой итерации ожидания лока.
++/// Null — хука нет (host-тесты, ранняя загрузка).
++static RELAX_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
++
++/// Установить хук обслуживания (boot ядра, один раз; повторный вызов
++/// заменяет хук). Требования к `hook` — см. док-блок крейта.
++pub fn set_relax_hook(hook: fn()) {
++    RELAX_HOOK.store(hook as *mut (), Ordering::Release);
++}
++
++/// Вызвать хук обслуживания, если он установлен. Для самописных циклов
++/// ожидания ядра (не на локах `spin`), которые тоже обязаны отвечать на
++/// shootdown, пока крутятся с IF=0.
++#[inline]
++pub fn service() {
++    let p = RELAX_HOOK.load(Ordering::Acquire);
++    if !p.is_null() {
++        // SAFETY: в RELAX_HOOK пишет только `set_relax_hook`, и только
++        // значение `fn()` — обратное преобразование того же типа.
++        let hook: fn() = unsafe { core::mem::transmute::<*mut (), fn()>(p) };
++        hook();
++    }
++}
++
++/// Стратегия ожидания ядерных локов: обслужить shootdown, затем
++/// `pause`.
++pub struct ServiceRelax;
++
++impl spin::RelaxStrategy for ServiceRelax {
++    #[inline]
++    fn relax() {
++        service();
++        core::hint::spin_loop();
++    }
++}
++
++/// Спин-мьютекс ядра (см. док-блок крейта).
++pub type Mutex<T> = spin::mutex::Mutex<T, ServiceRelax>;
++/// Guard [`Mutex`].
++pub type MutexGuard<'a, T> = spin::mutex::MutexGuard<'a, T, ServiceRelax>;
++/// Спин-RwLock ядра (см. док-блок крейта).
++pub type RwLock<T> = spin::rwlock::RwLock<T, ServiceRelax>;
++/// Guard чтения [`RwLock`].
++pub type RwLockReadGuard<'a, T> = spin::rwlock::RwLockReadGuard<'a, T, ServiceRelax>;
++/// Guard записи [`RwLock`].
++pub type RwLockWriteGuard<'a, T> = spin::rwlock::RwLockWriteGuard<'a, T, ServiceRelax>;
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use core::sync::atomic::AtomicUsize;
++
++    static CALLS: AtomicUsize = AtomicUsize::new(0);
++
++    fn count() {
++        CALLS.fetch_add(1, Ordering::AcqRel);
++    }
++
++    /// Хук зовётся из ожидания занятого лока; без ожидания — нет.
++    /// (Один тест на глобальный хук — без гонок между тестами.)
++    #[test]
++    fn waiting_on_a_held_lock_runs_the_hook() {
++        extern crate std;
++        use std::sync::Arc;
++
++        set_relax_hook(count);
++        let m = Arc::new(Mutex::new(0u32));
++        {
++            let _g = m.lock();
++        }
++        assert_eq!(CALLS.load(Ordering::Acquire), 0, "свободный лок не ждёт");
++
++        let held = m.lock();
++        let m2 = Arc::clone(&m);
++        let t = std::thread::spawn(move || {
++            *m2.lock() += 1;
++        });
++        while CALLS.load(Ordering::Acquire) == 0 {
++            std::thread::yield_now();
++        }
++        drop(held);
++        t.join().unwrap();
++        assert_eq!(*m.lock(), 1);
++
++        let rw = RwLock::new(());
++        let w = rw.write();
++        let before = CALLS.load(Ordering::Acquire);
++        assert!(rw.try_read().is_none());
++        drop(w);
++        let _r = rw.read();
++        assert_eq!(CALLS.load(Ordering::Acquire), before, "свободный RwLock не ждёт");
++    }
++}
+diff --git a/kernel/impl/memory/Cargo.toml b/kernel/impl/memory/Cargo.toml
+index 6aafe85..fb1caaa 100755
+--- a/kernel/impl/memory/Cargo.toml
++++ b/kernel/impl/memory/Cargo.toml
+@@ -4,6 +4,7 @@ version = "0.1.0"
+ edition = "2024"
+ 
+ [dependencies]
++ksync = { workspace = true }
+ llfree =  {workspace = true}
+ spin =   {workspace = true, features = ["lock_api"]}
+ attachable-slab-allocator  = {workspace = true}
+diff --git a/kernel/impl/memory/src/gallocator.rs b/kernel/impl/memory/src/gallocator.rs
+index 4571327..aa91e39 100755
+--- a/kernel/impl/memory/src/gallocator.rs
++++ b/kernel/impl/memory/src/gallocator.rs
+@@ -8,7 +8,7 @@ use talc::{
+ 
+ // Оба нужны только самому глобальному аллокатору, а он под фичей.
+ #[cfg(feature = "kernel-heap")]
+-use spin::Mutex;
++use ksync::Mutex;
+ #[cfg(feature = "kernel-heap")]
+ use talc::TalcLock;
+ 
+diff --git a/kernel/impl/system_impl/Cargo.toml b/kernel/impl/system_impl/Cargo.toml
+index 1b386f4..68c8b04 100755
+--- a/kernel/impl/system_impl/Cargo.toml
++++ b/kernel/impl/system_impl/Cargo.toml
+@@ -4,6 +4,7 @@ version = "0.1.0"
+ edition = "2024"
+ 
+ [dependencies]
++ksync = { workspace = true }
+ task_manager = {workspace = true}
+ system_types = {workspace = true}
+ spin = {workspace = true}
+diff --git a/kernel/impl/system_impl/src/bootinfo.rs b/kernel/impl/system_impl/src/bootinfo.rs
+index 57778f2..64ed94c 100755
+--- a/kernel/impl/system_impl/src/bootinfo.rs
++++ b/kernel/impl/system_impl/src/bootinfo.rs
+@@ -130,7 +130,7 @@ mod tests {
+     use crate::abi;
+     use crate::mock::{call, call_boot, setup_with, Ctx};
+     use crate::syserr::{code, decode_error};
+-    use spin::Mutex;
++    use ksync::Mutex;
+     use system_types::traits::usercopy::UserCopy;
+ 
+     use system_types::boot::{RES_CACHE_UC, RES_MMIO, RES_R, RES_W};
+diff --git a/kernel/impl/system_impl/src/cap.rs b/kernel/impl/system_impl/src/cap.rs
+index 383ab03..eb161da 100755
+--- a/kernel/impl/system_impl/src/cap.rs
++++ b/kernel/impl/system_impl/src/cap.rs
+@@ -35,6 +35,13 @@
+ //! закрыто изъятой фазой 1 владельческой записью: параллельный map/mint
+ //! по мёртвому источнику падает.
+ //!
++//! Правка 2026-12-07 (2, спин — точка обслуживания): ожидание любого
++//! ядерного лока (`ksync::Mutex`) теперь само применяет запросы
++//! shootdown, пока барьер ждёт, а барьер обслуживает чужие запросы.
++//! Ждущее ядро больше не «глухо» к shootdown, и правило выше — не
++//! условие отсутствия дедлока, а практика: держатель лока не должен
++//! задерживать других на время барьера.
++//!
+ //! # Порядок локов
+ //!
+ //! Ячейка процесса вызывающего НИКОГДА не удерживается во время глобального
+@@ -77,7 +84,7 @@ use crate::syserr::SysError;
+ /// стартовые (мапы образа/кучи при spawn — после разогрева процессов
+ /// MEM_MAP выпадает из рабочей нагрузки), так что спин-ожидание на
+ /// локе короткое и редко встречается.
+-pub(crate) static DERIVATION_LOCK: spin::Mutex<()> = spin::Mutex::new(());
++pub(crate) static DERIVATION_LOCK: ksync::Mutex<()> = ksync::Mutex::new(());
+ 
+ /// Пер-типовая диспетчеризация хендла капа.
+ ///
+diff --git a/kernel/impl/system_impl/src/dispatch.rs b/kernel/impl/system_impl/src/dispatch.rs
+index db1759f..1e89d73 100755
+--- a/kernel/impl/system_impl/src/dispatch.rs
++++ b/kernel/impl/system_impl/src/dispatch.rs
+@@ -142,7 +142,7 @@ pub struct Syscall<'a, A: Arch> {
+ /// `sleep_at` регистрирует АБСОЛЮТНЫЙ дедлайн задачи (тики `now`);
+ /// ядро ведёт кучу и будит по срабатыванию one-shot.
+ pub struct TimerShim {
+-    pub realtime: spin::Mutex<Option<crate::realtime::Anchor>>,
++    pub realtime: ksync::Mutex<Option<crate::realtime::Anchor>>,
+     /// One-shot LAPIC-таймера (или иного бэкенда).
+     pub oneshot: &'static dyn system_types::traits::time::OneShotTimer,
+     /// Монотонное «сейчас» (тики TSC).
+diff --git a/kernel/impl/system_impl/src/dma.rs b/kernel/impl/system_impl/src/dma.rs
+index fea4f55..24c7cb1 100755
+--- a/kernel/impl/system_impl/src/dma.rs
++++ b/kernel/impl/system_impl/src/dma.rs
+@@ -34,7 +34,7 @@
+ use alloc::boxed::Box;
+ use alloc::vec::Vec;
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use system_types::capability::{CapabilityData, Rights};
+ use system_types::device::{DeviceError, DeviceTable, DmaError, DmaRecord, DmaTable};
+@@ -227,7 +227,7 @@ pub struct DmaState {
+     pub devices: DeviceTable,
+     pub mappings: DmaTable,
+     /// Домены по object id устройства (лениво при первом attach).
+-    pub domains: spin::Mutex<alloc::vec::Vec<(usize, DeviceDomain)>>,
++    pub domains: ksync::Mutex<alloc::vec::Vec<(usize, DeviceDomain)>>,
+     /// Шов к бэкенду IOMMU.
+     pub bridge: Box<dyn DmaBridge + Send + Sync>,
+     /// Окно ECAM: гейт динамической регистрации `DEVICE_REGISTER`.
+@@ -244,7 +244,7 @@ impl DmaState {
+         Self {
+             devices: DeviceTable::new(32),
+             mappings: DmaTable::new(64),
+-            domains: spin::Mutex::new(alloc::vec::Vec::new()),
++            domains: ksync::Mutex::new(alloc::vec::Vec::new()),
+             bridge,
+             ecam,
+             msi: MsiLines::new(),
+@@ -702,7 +702,7 @@ mod tests {
+     use alloc::vec::Vec;
+     use crate::syserr::decode_error;
+     use alloc::sync::Arc;
+-    use spin::Mutex;
++    use ksync::Mutex;
+     use system_types::capability::{CapabilityData, KernelObjectIndex};
+     use system_types::frames::MAX_ORDER;
+     use system_types::kobject::{DmaMappingKObj, DeviceKObj, MemoryPoolKObj};
+diff --git a/kernel/impl/system_impl/src/lib.rs b/kernel/impl/system_impl/src/lib.rs
+index 0e17f76..27f2dde 100755
+--- a/kernel/impl/system_impl/src/lib.rs
++++ b/kernel/impl/system_impl/src/lib.rs
+@@ -145,7 +145,7 @@ pub const TIMEOUT_BADGE: usize = 1 << 63;
+ /// drain. Содержимое — TaskId + слово смерти (сработает EXIT_BIND).
+ pub mod kill_flow {
+     use alloc::vec::Vec;
+-    use spin::Mutex;
++    use ksync::Mutex;
+ 
+     /// (жертва, слово смерти — TASK_DEATH_* | причина)
+     static PENDING: Mutex<Vec<(system_types::task::TaskId, usize)>> =
+diff --git a/kernel/impl/system_impl/src/mem.rs b/kernel/impl/system_impl/src/mem.rs
+index ab83e5b..283e45c 100755
+--- a/kernel/impl/system_impl/src/mem.rs
++++ b/kernel/impl/system_impl/src/mem.rs
+@@ -40,6 +40,10 @@
+ //! захватывает записи реестра под локом, а вырывание отображений,
+ //! барьер и возврат кадров делает после его отпускания (`unmap_sites`,
+ //! `unmap_derived`).
++//!
++//! Правка 2026-12-07 (2): спин на ядерном локе (`ksync`) и сам барьер
++//! теперь обслуживают shootdown — правило выше остаётся практикой
++//! (не держать лок на время барьера), а не защитой от дедлока.
+ 
+ use system_types::capability::{CapError, CapabilityData, Rights};
+ use system_types::frames::FrameError;
+diff --git a/kernel/impl/system_impl/src/mock.rs b/kernel/impl/system_impl/src/mock.rs
+index 368e02b..d8746bc 100755
+--- a/kernel/impl/system_impl/src/mock.rs
++++ b/kernel/impl/system_impl/src/mock.rs
+@@ -9,7 +9,7 @@ use alloc::boxed::Box;
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use system_types::aspace::AddressSpaceTable;
+ use system_types::capability::CapabilityData;
+diff --git a/kernel/impl/system_impl/src/realtime.rs b/kernel/impl/system_impl/src/realtime.rs
+index 5ec49cc..ada2592 100644
+--- a/kernel/impl/system_impl/src/realtime.rs
++++ b/kernel/impl/system_impl/src/realtime.rs
+@@ -83,7 +83,7 @@ mod tests {
+         }
+         static TIMER: Timer = Timer;
+         let timer = TimerShim {
+-            realtime: spin::Mutex::new(None),
++            realtime: ksync::Mutex::new(None),
+             oneshot: &TIMER,
+             now: || 1600,
+             freq: || 1000,
+diff --git a/kernel/impl/system_impl/src/resources.rs b/kernel/impl/system_impl/src/resources.rs
+index 86a752b..c178a08 100644
+--- a/kernel/impl/system_impl/src/resources.rs
++++ b/kernel/impl/system_impl/src/resources.rs
+@@ -4,7 +4,7 @@ use crate::cap::{DERIVATION_LOCK, resolve_in_process};
+ use crate::dispatch::{Syscall, SyscallCtx};
+ use crate::syserr::SysError;
+ use alloc::vec::Vec;
+-use spin::Mutex;
++use ksync::Mutex;
+ use system_types::boot::*;
+ use system_types::capability::{CapabilityData, KernelObjectIndex, Rights, encode_object_id};
+ use system_types::frames::CacheAttr;
+diff --git a/kernel/impl/system_impl/src/tests_step24.rs b/kernel/impl/system_impl/src/tests_step24.rs
+index e79298a..36d47fd 100755
+--- a/kernel/impl/system_impl/src/tests_step24.rs
++++ b/kernel/impl/system_impl/src/tests_step24.rs
+@@ -33,7 +33,7 @@ use crate::syserr::{code, decode_error, IpcError, SysError, TaskError};
+ /// UserCopy-мок, пишущий в собственный журнал: тесты читают слова прямо.
+ #[derive(Default)]
+ struct MemUserCopy {
+-    writes: spin::Mutex<Vec<(usize, Vec<u8>)>>,
++    writes: ksync::Mutex<Vec<(usize, Vec<u8>)>>,
+ }
+ 
+ impl UserCopy for MemUserCopy {
+@@ -215,7 +215,7 @@ fn ref_alive(c: &Ctx, handle: usize) -> bool {
+ // вытесняют приговоры друг друга (окно между kill и take_all). Лок
+ // ниже сериализует все тесты, которые читают очередь, — их немного,
+ // пул тестов параллельности не замечает.
+-static KILL_QUEUE_LOCK: spin::Mutex<()> = spin::Mutex::new(());
++static KILL_QUEUE_LOCK: ksync::Mutex<()> = ksync::Mutex::new(());
+ 
+ #[test]
+ fn task_kill_marks_and_queues_non_running_victim() {
+diff --git a/kernel/impl/system_impl/src/tests_step25.rs b/kernel/impl/system_impl/src/tests_step25.rs
+index 7ea6c16..d706139 100755
+--- a/kernel/impl/system_impl/src/tests_step25.rs
++++ b/kernel/impl/system_impl/src/tests_step25.rs
+@@ -10,7 +10,7 @@ use alloc::boxed::Box;
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use system_types::capability::{CapabilityData, KernelObjectIndex, Rights};
+ use system_types::kobject::{DeviceKObj, IRQKObj};
+@@ -263,7 +263,7 @@ fn futex_wait_with_deadline_and_timer_parks() {
+     }
+     let timer: &'static MockTimer = Box::leak(Box::new(MockTimer(Mutex::new(0))));
+     let shim = crate::dispatch::TimerShim {
+-        realtime: spin::Mutex::new(None),
++        realtime: ksync::Mutex::new(None),
+         oneshot: timer,
+         now: mock_now,
+         freq: mock_freq,
+diff --git a/kernel/impl/system_types/Cargo.toml b/kernel/impl/system_types/Cargo.toml
+index bd444b8..e948b45 100755
+--- a/kernel/impl/system_types/Cargo.toml
++++ b/kernel/impl/system_types/Cargo.toml
+@@ -4,6 +4,7 @@ version = "0.1.0"
+ edition = "2024"
+ 
+ [dependencies]
++ksync = { workspace = true }
+ bitflags = { workspace = true }
+ spin = { workspace = true }
+ slotmap = { workspace = true }
+diff --git a/kernel/impl/system_types/src/aspace.rs b/kernel/impl/system_types/src/aspace.rs
+index aa17566..dfecc78 100755
+--- a/kernel/impl/system_types/src/aspace.rs
++++ b/kernel/impl/system_types/src/aspace.rs
+@@ -36,7 +36,7 @@
+ use alloc::vec::Vec;
+ use core::sync::atomic::{AtomicUsize, Ordering};
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use crate::capability::{
+     decode_object_index, decode_object_type, encode_object_id, KernelObjectIndex,
+diff --git a/kernel/impl/system_types/src/channel.rs b/kernel/impl/system_types/src/channel.rs
+index 29e2454..1d7e12a 100755
+--- a/kernel/impl/system_types/src/channel.rs
++++ b/kernel/impl/system_types/src/channel.rs
+@@ -494,7 +494,7 @@ mod tests {
+     #[test]
+     fn with_channel_is_reentrant_no_slot_lock() {
+         // LQ-инвариант: путь данных не берёт лок слота. Старый реестр
+-        // висел бы здесь навсегда (spin::Mutex не реентерабелен) —
++        // висел бы здесь навсегда (ksync::Mutex не реентерабелен) —
+         // тест фиксирует отсутствие лока регрессионно.
+         let t = ChannelTable::new(2);
+         let id = t.register(2, qid(0), qid(1)).unwrap();
+diff --git a/kernel/impl/system_types/src/device.rs b/kernel/impl/system_types/src/device.rs
+index ee88bf5..f96ab38 100755
+--- a/kernel/impl/system_types/src/device.rs
++++ b/kernel/impl/system_types/src/device.rs
+@@ -27,7 +27,7 @@
+ use alloc::vec::Vec;
+ use core::sync::atomic::{AtomicUsize, Ordering};
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use crate::capability::{
+     decode_object_index, decode_object_type, encode_object_id, KernelObjectIndex,
+diff --git a/kernel/impl/system_types/src/frames.rs b/kernel/impl/system_types/src/frames.rs
+index efe30ce..3a2972c 100755
+--- a/kernel/impl/system_types/src/frames.rs
++++ b/kernel/impl/system_types/src/frames.rs
+@@ -35,7 +35,7 @@
+ use alloc::vec::Vec;
+ use core::sync::atomic::{AtomicUsize, Ordering};
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use crate::capability::{
+     decode_object_index, decode_object_type, encode_object_id, KernelObjectIndex,
+diff --git a/kernel/impl/system_types/src/pool.rs b/kernel/impl/system_types/src/pool.rs
+index 8a1e6ad..a19c653 100755
+--- a/kernel/impl/system_types/src/pool.rs
++++ b/kernel/impl/system_types/src/pool.rs
+@@ -24,7 +24,7 @@
+ use alloc::vec::Vec;
+ use core::sync::atomic::{AtomicUsize, Ordering};
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use crate::capability::{
+     decode_object_index, decode_object_type, encode_object_id, KernelObjectIndex,
+diff --git a/kernel/impl/system_types/src/process_table.rs b/kernel/impl/system_types/src/process_table.rs
+index 4fbafc3..31e102a 100755
+--- a/kernel/impl/system_types/src/process_table.rs
++++ b/kernel/impl/system_types/src/process_table.rs
+@@ -27,7 +27,7 @@ use alloc::boxed::Box;
+ use alloc::vec::Vec;
+ 
+ use slotmap::{Key, SlotMap};
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use crate::capability::KernelObjectIndex;
+ use crate::task::{Process, ProcessId};
+diff --git a/kernel/impl/system_types/src/task_group.rs b/kernel/impl/system_types/src/task_group.rs
+index 5e3a8fe..518a1ad 100755
+--- a/kernel/impl/system_types/src/task_group.rs
++++ b/kernel/impl/system_types/src/task_group.rs
+@@ -73,7 +73,7 @@
+ use alloc::vec::Vec;
+ use core::sync::atomic::{AtomicUsize, Ordering};
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use crate::capability::{
+     decode_object_index, decode_object_type, encode_object_id, KernelObjectIndex,
+@@ -326,7 +326,7 @@ impl TaskGroupTable {
+         // Локи всех узлов цепочки в порядке «лист -> корень» (см. доку
+         // модуля): канонический порядок исключает цикл. Пропавший по
+         // дороге узел (ревокация капа группы) — честный NoSuchGroup.
+-        let mut guards: Vec<spin::MutexGuard<'_, Option<TaskGroupRecord>>> =
++        let mut guards: Vec<ksync::MutexGuard<'_, Option<TaskGroupRecord>>> =
+             Vec::with_capacity(path.len());
+         for oid in &path {
+             let Ok(cell) = self.slot(*oid) else {
+diff --git a/kernel/impl/system_types/src/tcb.rs b/kernel/impl/system_types/src/tcb.rs
+index a191c76..dd7209f 100755
+--- a/kernel/impl/system_types/src/tcb.rs
++++ b/kernel/impl/system_types/src/tcb.rs
+@@ -41,7 +41,7 @@
+ use alloc::vec::Vec;
+ use core::sync::atomic::{AtomicUsize, Ordering};
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use crate::capability::{
+     decode_object_index, decode_object_type, encode_object_id, KernelObjectIndex,
+diff --git a/kernel/impl/system_types/src/unmap.rs b/kernel/impl/system_types/src/unmap.rs
+index 4466e9a..70d428f 100755
+--- a/kernel/impl/system_types/src/unmap.rs
++++ b/kernel/impl/system_types/src/unmap.rs
+@@ -48,7 +48,7 @@
+ use alloc::collections::BTreeMap;
+ use alloc::vec::Vec;
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ /// Место производного отображения: куда диапазон лёг.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/kernel/impl/task/Cargo.toml b/kernel/impl/task/Cargo.toml
+index 55d79ea..3e22e43 100755
+--- a/kernel/impl/task/Cargo.toml
++++ b/kernel/impl/task/Cargo.toml
+@@ -4,6 +4,7 @@ version = "0.1.0"
+ edition = "2024"
+ 
+ [dependencies]
++ksync = { workspace = true }
+ slotmap = {workspace = true}
+ system_types = {workspace = true}
+ 
+diff --git a/kernel/impl/task/src/carbon_bridge.rs b/kernel/impl/task/src/carbon_bridge.rs
+index ba4b3d7..c8c85b4 100755
+--- a/kernel/impl/task/src/carbon_bridge.rs
++++ b/kernel/impl/task/src/carbon_bridge.rs
+@@ -54,7 +54,7 @@
+ //! ## Владение и гонки
+ //!
+ //! `RunQueue` — владелец одного CPU (как `ReadyQueue`: `&mut`-методы,
+-//! стоит за `spin::Mutex`). Арена/L1 — `&'static` (кластер строится в
++//! стоит за `ksync::Mutex`). Арена/L1 — `&'static` (кластер строится в
+ //! куче и живёт вечно): per-CPU объекты ядра живут вечно.
+ //!
+ //! Гонка «wake против exit» гасится реестром (см. `enqueue_task`):
+diff --git a/kernel/impl/task/src/ipi.rs b/kernel/impl/task/src/ipi.rs
+index 0e4c59b..4549982 100755
+--- a/kernel/impl/task/src/ipi.rs
++++ b/kernel/impl/task/src/ipi.rs
+@@ -23,7 +23,7 @@
+ use alloc::sync::Arc;
+ use core::fmt;
+ 
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use system_types::traits::arch::Arch;
+ use system_types::traits::irq::{
+diff --git a/kernel/impl/task/src/lib.rs b/kernel/impl/task/src/lib.rs
+index e87d810..03396d7 100755
+--- a/kernel/impl/task/src/lib.rs
++++ b/kernel/impl/task/src/lib.rs
+@@ -135,7 +135,7 @@ impl ReadyQueueOps for carbon_bridge::RunQueue {
+     }
+ }
+ 
+-impl<T: ReadyQueueOps + ?Sized> ReadyQueueOps for spin::MutexGuard<'_, T> {
++impl<T: ReadyQueueOps + ?Sized> ReadyQueueOps for ksync::MutexGuard<'_, T> {
+     fn enqueue_wake(
+         &mut self,
+         reg: &registry::TaskRegistry<impl system_types::traits::arch::Arch>,
+diff --git a/kernel/impl/task/src/notification.rs b/kernel/impl/task/src/notification.rs
+index 02ac386..7c53fe5 100755
+--- a/kernel/impl/task/src/notification.rs
++++ b/kernel/impl/task/src/notification.rs
+@@ -56,7 +56,7 @@ use alloc::vec::Vec;
+ use core::sync::atomic::{AtomicUsize, Ordering};
+ 
+ use intrusive_collections::{KeyAdapter, LinkedList, RBTree, UnsafeRef, intrusive_adapter};
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use system_types::capability::{
+     KernelObjectIndex, decode_object_index, decode_object_type, encode_object_id,
+diff --git a/kernel/impl/task/src/registry.rs b/kernel/impl/task/src/registry.rs
+index 93c6ac9..6717ae6 100755
+--- a/kernel/impl/task/src/registry.rs
++++ b/kernel/impl/task/src/registry.rs
+@@ -31,7 +31,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+ use attachable_slab_allocator::{SlabBox, SlabCache, locks::SpinLock};
+ use intrusive_collections::{LinkedListLink, RBTreeLink};
+ use slotmap::{Key, SlotMap};
+-use spin::Mutex;
++use ksync::Mutex;
+ 
+ use system_types::task::{ProcessId, Task, TaskId, TaskState, WaitQueueId};
+ use system_types::traits::arch::Arch;
+diff --git a/kernel/ipc/Cargo.toml b/kernel/ipc/Cargo.toml
+index 6db8bec..6df14bb 100755
+--- a/kernel/ipc/Cargo.toml
++++ b/kernel/ipc/Cargo.toml
+@@ -9,4 +9,5 @@ default = ["std"]
+ std = []
+ 
+ [dependencies]
++ksync = { workspace = true }
+ spin = { workspace = true }
+diff --git a/kernel/ipc/src/cap.rs b/kernel/ipc/src/cap.rs
+index 1ea1e20..f4ac7b1 100755
+--- a/kernel/ipc/src/cap.rs
++++ b/kernel/ipc/src/cap.rs
+@@ -13,7 +13,7 @@ use core::fmt;
+ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ 
+-use spin::{Mutex, RwLock};
++use ksync::{Mutex, RwLock};
+ 
+ use crate::channel::ChannelCore;
+ 

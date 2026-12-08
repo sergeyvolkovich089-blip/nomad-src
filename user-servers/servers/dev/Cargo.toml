@@ -1,0 +1,56 @@
+[package]
+name = "srv-dev"
+version = "0.1.0"
+edition.workspace = true
+description = "SRV.Dev — the device manager (docs/servers.md §6): PCI enumeration over the ECAM window, manifest matching with rank, the in-process driver spawn pipeline over the linker library, the DEV_ABI dispatcher and the entry loop, host-tested over mocks."
+
+[features]
+default = ["manager"]
+manager = ["pci/alloc"]
+# The bare-metal server binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = []
+
+[[bin]]
+name = "srv-dev"
+path = "src/main.rs"
+required-features = ["boot"]
+
+# The stand's Dev registry's thin boot binary (BRIEF-6 §3: the claim
+# plane over the drivers init has already raised — the host module
+# `src/standreg.rs` is the server itself).
+[[bin]]
+name = "devreg"
+path = "src/bin/devreg.rs"
+required-features = ["boot"]
+
+[dependencies]
+# The protocol both sides speak (plus the driver birthright contract).
+devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+# The v5 boot variables: the config channel's frozen reader (the
+# module-window VarTable the loader bakes).
+boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }
+# The fixed-capacity books (the manifest paths' list — no allocator).
+heapless = "0.8"
+# The file protocol the manifest reads speak (docs/servers.md §4).
+fs = { package = "mimoza-fs", path = "../../abi/fs" }
+# The timer protocol: the failure budget's decay clock (TIME_NOW over
+# the "tsrv" connect — the same brand the stack servers use).
+timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi" }
+# The image pin: the manifest's optional sha256 attribute, verified by
+# the spawn pipeline (one ride frame streams any size).
+sha2 = { version = "0.10", default-features = false }
+# The load protocol the spawn pipeline drives (docs/link-server.md §5).
+linkabi = { package = "mimoza-linkabi", path = "../../abi/linkabi" }
+# The ELF parser the real load drives (the loader discipline's
+# segment half — the old srv-link server died, its library role is
+# Dev's own load stage now, on nomad syscalls).
+elfobj = { package = "mimoza-elfobj", path = "../../abi/elfobj" }
+# The PCI library: the ECAM walk (and the driver-side window math the
+# config grant's coordinates come from).
+pci = { package = "mimoza-pci", path = "../../abi/pcicfg", default-features = false }
+# The userspace funnel: the typed wrappers and the ABI constants — the
+# real adapters' only dependency.
+nomad = { package = "libnomad", path = "../../libnomad" }
+
+libshared = { path = "../../libshared" }

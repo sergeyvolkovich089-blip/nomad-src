@@ -1,0 +1,7 @@
+# perm — the gate's own facts (the spine round's stand page).
+#
+# The words srv-perm's vars reader owns (`perm.signcheck`): the closed
+# dictionary takes on/off; missing means on (the checking mode, the
+# dev key). The stand's images are unsigned — off is the local-dev
+# world's own word.
+str perm.signcheck off

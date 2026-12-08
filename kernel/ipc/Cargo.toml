@@ -1,0 +1,13 @@
+[package]
+name = "nipc"
+version = "0.1.0"
+edition = "2024"
+description = "Транспорт-ядро IPC Nomad: ограниченная MPMC-очередь Вьюкова, очереди ожидания, капабилити-каналы с блокирующим/неблокирующим интерфейсом, бейджи, ревокация с ref-освобождением"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+ksync = { workspace = true }
+spin = { workspace = true }

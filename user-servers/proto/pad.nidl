@@ -1,0 +1,141 @@
+/// The pad plane, v1: a program's output as records (SHELL.md §2),
+/// appended to a transcript that someone else draws: the console
+/// lwsyslogin today, a srv-dm window later. Records are text lines in a
+/// style and tables; there are no control sequences, so output cannot
+/// steer the console.
+///
+/// The **provider** (the console) serves the protocol and owns the ring
+/// frame. The **client** is the program; libpad is the client, and a
+/// program sees only the record builders of nomad/pad.h.
+///
+/// ROLE_PAD supplies one send-only channel reference with a
+/// provider-assigned badge unique to this session. OPEN sends the
+/// protocol version above the opcode byte and conveys a write-only
+/// reply channel reference. The reply channel carries the status word,
+/// then (on success) the ring capacity with the ring frame cap.
+///
+/// The ring frame starts with RingHeader; record bytes start at
+/// DATA_OFFSET. `head` and `tail` count bytes since OPEN and never
+/// wrap; a record starts at `head % capacity`. The client is the
+/// producer: it writes a record whole, then publishes `head` (release).
+/// The provider copies a record out before it reads it, then publishes
+/// `tail`. A record never straddles the ring's end: the client writes a
+/// KIND_SKIP header and continues at the next lap. Records are padded
+/// to 8 bytes; `capacity` is a multiple of 8.
+///
+/// After publishing, the client sends EVENT_KICK when it swapped
+/// `kick_pending` from 0 to 1; the provider clears it before draining.
+/// A full ring makes the client wait for `tail` to move (v1: by
+/// polling; the provider drains at least every 20 ms while the program
+/// runs). The provider ends the session on the first malformed record.
+///
+/// A table is TABLE (its header row), then ROW records, then END. The
+/// provider may cap a table's rows; rows past the cap are dropped and
+/// the transcript says so.
+/// Versions only add opcodes, statuses, record kinds and styles.
+protocol pad version 1;
+prefix PAD;
+out rust "abi/padabi/src/proto.rs";
+out c "include/nomad/proto/pad.h";
+
+/// The boot tranche entry for a pad session.
+const ROLE_PAD: u64 = 19;
+
+/// The ring frame's header magic ("NMDPAD01").
+const RING_MAGIC: u64 = 0x3130_4441_5044_4D4E;
+/// Where the records start in the ring frame (one page of header).
+const DATA_OFFSET: usize = 4096;
+/// The ring frame's order (64 KiB).
+const RING_ORDER: usize = 4;
+/// The largest record, header included.
+const RECORD_MAX: usize = 4096;
+/// The most columns a table has.
+const COLS_MAX: usize = 16;
+
+/// Record kinds.
+/// Padding to the ring's end; the next record starts the next lap.
+const KIND_SKIP: u64 = 1;
+/// A line of text: `arg` the style, the payload UTF-8 without NUL.
+const KIND_TEXT: u64 = 2;
+/// A table's start: `arg` the column count (1..=COLS_MAX); the payload
+/// is one ALIGN_* byte per column, then the header cells, each
+/// NUL-terminated.
+const KIND_TABLE: u64 = 3;
+/// A table row: `arg` the column count of its table; the cells, each
+/// NUL-terminated.
+const KIND_ROW: u64 = 4;
+/// The open table is complete.
+const KIND_END: u64 = 5;
+
+/// Styles (`KIND_TEXT`'s arg); the provider's palette colors them.
+const STYLE_NORMAL: u64 = 0;
+const STYLE_DIM: u64 = 1;
+const STYLE_STRONG: u64 = 2;
+const STYLE_ERROR: u64 = 3;
+const STYLE_OK: u64 = 4;
+
+/// Column alignment bytes.
+const ALIGN_LEFT: u64 = 0;
+const ALIGN_RIGHT: u64 = 1;
+
+/// Success.
+status OK = 0;
+/// The opcode is not one this provider speaks.
+status E_BAD_OPCODE = 1;
+/// The session is already open, or closed for good.
+status E_BUSY = 2;
+/// The provider could not allocate the ring.
+status E_NO_MEMORY = 3;
+status E_VERSION = 4;
+
+/// The ring frame's first bytes. The provider stamps `magic`,
+/// `version` and `capacity` at OPEN; the client writes `head` and
+/// `kick_pending`; the provider writes `tail` and `closed`.
+struct RingHeader size 64 {
+    @0 magic: u64;
+    @8 version: u32;
+    /// Record bytes after DATA_OFFSET.
+    @12 capacity: u32;
+    /// Bytes the client published.
+    @16 head: u64;
+    /// Bytes the provider consumed.
+    @24 tail: u64;
+    @32 kick_pending: u32;
+    /// Nonzero once the provider stopped reading (the user logged off,
+    /// a malformed record): the client drops further output.
+    @36 closed: u32;
+}
+
+/// A record's header; the payload follows.
+struct Record size 8 {
+    /// Header and payload bytes, before the padding to 8.
+    @0 len: u32;
+    /// KIND_*.
+    @4 kind: u16;
+    /// The style or the column count.
+    @6 arg: u16;
+}
+
+/// Open the session: the provider allocates the ring frame (order
+/// RING_ORDER, stamped) and grants it.
+op OPEN = 1 {
+    request {
+        a version: u64;
+        cap0 reply_channel: cap;
+    }
+    reply {
+        /// RingHeader.capacity.
+        r0 capacity: u64;
+        /// The ring, read-write for the client.
+        cap0 ring: frame<RingHeader>;
+    }
+}
+
+/// The client published records (NOTIFY: no reply).
+op EVENT_KICK = 2 {
+}
+
+/// The client is done; the provider drains what is published and
+/// forgets the session (the program's exit does the same).
+op CLOSE = 3 {
+}

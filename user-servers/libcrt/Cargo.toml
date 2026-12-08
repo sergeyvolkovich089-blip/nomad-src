@@ -1,0 +1,28 @@
+[package]
+name = "mimoza-libcrt"
+version = "0.1.0"
+edition.workspace = true
+description = "libcrt — the C runtime's Mimoza half (docs/servers.md §15): the crt0 `_start` (the entry contract's r12/r13 words, the init/fini array walks, the exit convention), the `mimoza_syscall4` funnel libposix/llvm-libc link against, and the arming of the process heap (libmalloc) — the pieces every ANSI C binary links exactly once, next to llvm-libc's own `libc.a`."
+
+[features]
+# The bare-metal demo binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = ["dep:fs"]
+
+[[bin]]
+name = "crt-demo"
+path = "demo/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+# The userspace funnel: `mimoza_syscall4` is this crate's own export
+# over the raw shim (one funnel, one ABI — libposix links here, not
+# against the funnel directly).
+nomad = { package = "libnomad", path = "../libnomad" }
+# The process heap: malloc/free/... and the arming call in `_start`.
+libmalloc = { package = "mimoza-libmalloc", path = "../libmalloc" }
+# The demo binary's FS dialogue (boot-only).
+fs = { package = "mimoza-fs", path = "../abi/fs", optional = true }
+# The FS protocol (the demo's OPEN/READ probe — the FS-smoke's client
+# side, INTEGRATION.md step 6): the wire shapes and the status row.
+libshared = { path = "../libshared" }

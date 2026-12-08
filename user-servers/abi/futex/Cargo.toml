@@ -1,0 +1,10 @@
+[package]
+name = "futex"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Port note (PORT.md): the old kernel's LQ syscalls (SYS_LQ_*) have no
+# nomad counterpart — the LqSyscalls seam is the honest stub point. The
+# crate keeps the wire spec and the host-tested mutex/futex logic; the
+# old `interfaces` path-dep is gone with the old kernel.

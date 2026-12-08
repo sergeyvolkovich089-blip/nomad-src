@@ -1,0 +1,11 @@
+[package]
+name = "authcore"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+authabi = { package = "mimoza-authabi", path = "../../abi/authabi" }
+
+[lints.rust]
+# The proofs module's cfg (the Kani verifier's build).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

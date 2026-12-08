@@ -1,0 +1,93 @@
+//! `libposix.a`: libposix's C exports for ported C programs, with
+//! libmalloc's C heap in the same archive (two Rust staticlibs in one
+//! link would each carry core). A ported program links it in place of
+//! `libmalloc.a`: `nomad-clang link --posix`.
+
+#![no_std]
+
+pub use libmalloc::global;
+pub use libposix;
+
+#[cfg(target_os = "none")]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    nomad::task::task_exit(134)
+}
+
+#[cfg(target_os = "none")]
+#[global_allocator]
+static ALLOCATOR: libmalloc::global::System = libmalloc::global::System;
+
+/// libposix's windows (the posix-demo's belts): the FS session ring,
+/// the scratch frame, the read window, then the planes' sessions.
+#[cfg(target_os = "none")]
+mod va {
+    pub const RING: u64 = 0x0000_3F00_0000_0000;
+    pub const SCRATCH: u64 = 0x0000_3F10_0000_0000;
+    pub const WINDOW: u64 = 0x0000_3F20_0000_0000;
+    pub const PLANES: u64 = WINDOW + 0x1000;
+    pub const PLANES_END: u64 = 0x0000_3F80_0000_0000;
+}
+
+#[cfg(target_os = "none")]
+const fn brand(tag: &[u8; 4]) -> u64 {
+    u32::from_le_bytes(*tag) as u64
+}
+
+/// The crt calls it before the constructors (libmalloc.a's twin): the
+/// shared-library link, then libposix's birth from the tranche — the FS
+/// service is required; the device registry (the terminal), the network
+/// and the process manager join when the spawner granted them. A
+/// program without an FS grant runs with libposix unarmed (its calls
+/// answer EINVAL).
+///
+/// # Safety
+/// The pointer must name the process's spawner-supplied boot tranche page.
+#[cfg(target_os = "none")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nomad_link_startup(tranche_va: u64) -> i32 {
+    use nomad::tranche::{ROLE_DOORBELL, ROLE_POOL, ROLE_SELF_AS, ROLE_SERVICE};
+    if tranche_va == 0 || tranche_va & 0xfff != 0 {
+        return 0;
+    }
+    let page = unsafe { core::slice::from_raw_parts(tranche_va as *const u8, 4096) };
+    let Some(tranche) = nomad::tranche::Tranche::parse(page) else { return 0 };
+    if unsafe { libshared::entry::link(&tranche, &[]) }.is_err() {
+        return 127;
+    }
+    let service = |tag: &[u8; 4]| {
+        tranche.all(ROLE_SERVICE).find(|e| e.badge == brand(tag)).map_or(0, |e| e.handle as u64)
+    };
+    let fs = service(b"fses");
+    let (Some(pool), Some(as_cap)) = (tranche.first(ROLE_POOL), tranche.first(ROLE_SELF_AS)) else {
+        return 0;
+    };
+    if fs == 0 {
+        return 0;
+    }
+    let door = tranche.first(ROLE_DOORBELL);
+    let has_terminal = tranche.first(libposix::TERMINAL_ROLE).is_some();
+    let rc = libposix::c::posix_init_full(
+        fs,
+        if has_terminal { 0 } else { service(b"devs") },
+        service(b"nsrv"),
+        service(b"psrv"),
+        pool.handle as u64,
+        as_cap.handle as u64,
+        va::RING,
+        va::SCRATCH,
+        va::WINDOW,
+        va::PLANES,
+        va::PLANES_END,
+        door.map_or(1, |e| e.badge),
+        core::ptr::null(),
+        core::ptr::null(),
+        0,
+        0,
+        door.map_or(0, |e| e.handle as u64),
+    );
+    if rc == 0 && libposix::c::posix_birth_blob(tranche_va) == 0 {
+        return 0;
+    }
+    if has_terminal { 127 } else { 0 }
+}

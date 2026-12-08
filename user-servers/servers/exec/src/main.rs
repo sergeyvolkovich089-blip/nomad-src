@@ -1,0 +1,1605 @@
+//! srv-exec's entry binary — the composition root (the nomad port,
+//! the iter-14 loader split). The decisions live in the library (the
+//! manifest parser, the plan, the pipeline, the dispatcher); this file
+//! only parses the boot tranche, discovers the **gate's door** (the
+//! tranche's `ROLE_SERVICE` entry under SRV.Perm's `pgsv` brand —
+//! the `PM_OP_AUTHORIZE` consult's lane; absent, the compiled-in
+//! local gate answers, loudly logged — the perm-less dev world), arms
+//! the real launch seam on the nomad loader's discipline (the
+//! srv-dev load stage's shape: the in-process load pipeline over the
+//! caller's conveyed FS session and purse) and runs the loop.
+//!
+//! ## The birthright tranche
+//!
+//! | tranche role | authority |
+//! |---|---|
+//! | `ROLE_SELF_AS` | own address space (the read/copy windows) |
+//! | `ROLE_DOORBELL` | the service channel (the loop parks here) |
+//! | `ROLE_POOL` | the memory pool (the heap-free server's transport frames) |
+//! | `ROLE_GROUP` | the task group — the children's `AS_CREATE` authority |
+//! | `ROLE_SERVICE`(`pgsv`) | SRV.Perm's door — the gate consult's lane |
+//!
+//! The heap: the digest chain (`sha2`/`digest`) links `alloc`, so
+//! the loader keeps the srv-link era's pool-backed heap — pages drawn
+//! from the birthright pool and mapped on demand, the pool's quota
+//! the budget (everything else is the fixed-table world: the
+//! registry, the loader discipline's records).
+
+#![no_std]
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use core::alloc::{GlobalAlloc, Layout};
+use core::cell::UnsafeCell;
+
+use permabi::VOID_CAP;
+use permgate::{Admit, GateOracle, GateRequest, LocalGate, DEV_PUBKEY};
+use sha2::{Digest, Sha256};
+
+use nomad::cap::{CapHandle, CapKind, Rights};
+use nomad::ipc;
+use nomad::mem;
+use nomad::task;
+use nomad::tranche;
+use nomad::loader::layout;
+use nomad::SysResult;
+
+use srv_exec::launch::{rights, LaunchAuthority, LaunchSeam, LoadRefusal};
+use srv_exec::registry::Apps;
+use srv_exec::serve::ArgvStore;
+use srv_exec::shim::{run, LoopWorld};
+
+/// The documented, non-returning exit: `TASK_EXIT` — the nomad kill
+/// path (the supervisor's `TASK_EXIT_BIND` watch fires, the process
+/// tears down).
+fn exit(code: u64) -> ! {
+    nomad::task::task_exit(code as usize);
+}
+
+/// The boot failure with a voice: the message rides the log ring
+/// (KERNEL GAP, PORT.md — nomad has no `SYS_LOG`; the in-process ring
+/// is the honest v1), then the exit with its code.
+fn boot_fail(code: u64, msg: &[u8]) -> ! {
+    nomad::log::log(msg);
+    exit(code)
+}
+
+/// Fail-fast: a capability server has nothing to unwind into (the
+/// exit code 8 is the vocabulary's panic word).
+#[cfg_attr(not(test), panic_handler)]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    nomad::log::log(b"perm: panic");
+    exit(8)
+}
+
+// ---------------------------------------------------------------------------
+// The address-space territories (above the loader's fixed area and the
+// server's own window arena — the dev server's placement discipline)
+// ---------------------------------------------------------------------------
+
+/// Where the per-launch session rings map (one 8 KiB ring per FS
+/// session; the launches are strictly sequential, the spans are
+/// permanent — pools have no free).
+const SESSION_RING_BASE: u64 = 0x0000_6100_0000_0000;
+/// The bounded image buffer and its one-page FS scratch mapping.
+const IMAGE_SPAN_BASE: u64 = 0x0000_6200_0000_0000;
+/// The segment copy window: one span at a time, mapped RW while the
+/// bytes move (the loader's own window discipline).
+const LOAD_COPY_WINDOW: u64 = 0x0000_6300_0000_0000;
+/// The tranche bake's copy window: one page (map, write, unmap).
+const TRANCHE_COPY_WINDOW: u64 = 0x0000_6400_0000_0000;
+/// The birth blob's copy window (the argv bake's own page — the same
+/// one-page discipline, a distinct span so a bake and a tranche bake
+/// never share a window mid-launch).
+const ARGV_COPY_WINDOW: u64 = 0x0000_6600_0000_0000;
+
+/// The heap's VA base — above every load territory, bumped one page
+/// at a time as the pool-backed arena grows (the dev server's heap
+/// convention; the digest chain's allocations are small and one-time).
+const HEAP_VA_BASE: u64 = 0x0000_6500_0000_0000;
+
+/// The mapping granularity (the heap's own).
+const HEAP_PAGE: usize = 4096;
+
+/// One page per FS read — the image's page budget (a bigger image
+/// refuses; the dev load stage's own bound).
+const LOAD_IMAGE_ORDER: usize = 10;
+const LOAD_IMAGE_PAGES: usize = 1 << LOAD_IMAGE_ORDER;
+const IMAGE_SCRATCH: u64 = IMAGE_SPAN_BASE + (LOAD_IMAGE_PAGES * 4096) as u64;
+const SIDECAR_SCRATCH: u64 = IMAGE_SCRATCH + 8192;
+/// The sidecar read's page budget (one sidecar is one page — the FS
+/// transfer unit; the counting loop's backstop).
+const SIDECAR_PAGES: usize = 8;
+
+/// The channel object's tag in `CAP_INFO` (`NOMAD_KOBJ_CHANNEL` of
+/// `nomad.h` — the kernel's kobject registry order).
+const KOBJ_CHANNEL: u64 = 7;
+
+/// A reference's kernel badge (`CAP_INFO`).
+fn cap_badge(h: nomad::cap::CapHandle, k: CapKind) -> Option<u64> {
+    let mut buf = [0u8; 32];
+    match nomad::cap::cap_info(h, k, buf.as_mut_ptr() as usize, buf.len()) {
+        SysResult::Ok(32) => Some(nomad::cap::parse_cap_info(&buf).badge),
+        _ => None,
+    }
+}
+
+/// The spawned app's scheduling priority (the carbon band — the
+/// loader's own default for spawned servers, the dev batch's word).
+const APP_PRIO: usize = 100;
+
+/// The honest kernel-gap words — nomad has no counterpart for the old
+/// syscall, the refusal is named and never a silent success (PORT.md's
+/// gap table owns the fixes; the srv-dev transport's vocabulary).
+pub mod gap {
+    /// `SYS_KEEPER_SET`: the fault plane needs the demux worker (a
+    /// channel word would be protocol damage for the loop).
+    pub const KEEPER: u64 = 0x2005;
+    /// `SYS_WATCH`: the death-notification plane needs the demux
+    /// worker too.
+    pub const WATCH: u64 = 0x2004;
+    /// The tranche page did not fit the spawn's grants (the birthright
+    /// budget).
+    pub const TRANCHE: u64 = 0x2007;
+    /// The birth blob's bake refused (the frame draw, the copy window,
+    /// or the child map — the process round's own honest word).
+    pub const ARGV: u64 = 0x2008;
+}
+
+// ---------------------------------------------------------------------------
+// The pool-backed heap (the old PoolBump reshaped): the digest chain
+// allocates, so the arena grows out of the birthright pool — pages
+// drawn (`MEM_ALLOC`) and mapped (`MEM_MAP`) on demand, the pool's
+// quota the budget. Single-threaded by the server's documented world
+// (one run loop, no re-entrancy).
+// ---------------------------------------------------------------------------
+
+struct PoolBump {
+    inner: UnsafeCell<PoolBumpState>,
+}
+
+struct PoolBumpState {
+    as_cap: u64,
+    cursor: usize,
+    mapped: usize,
+}
+
+// SAFETY: the arena is accessed only through the single-threaded
+// bump (the run loop's world).
+unsafe impl Sync for PoolBump {}
+
+impl PoolBump {
+    const fn new() -> Self {
+        Self { inner: UnsafeCell::new(PoolBumpState { as_cap: 0, cursor: 0, mapped: 0 }) }
+    }
+
+    /// Arms the heap with the birthright authority (called once, at
+    /// composition — before the loop, so no allocation can race it).
+    fn arm(&self, as_cap: u64) {
+        // SAFETY: the composition root calls this before the loop —
+        // the single writer's own program order.
+        unsafe {
+            (*self.inner.get()).as_cap = as_cap;
+        }
+    }
+}
+
+unsafe impl GlobalAlloc for PoolBump {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the run loop is single-threaded (the server's
+        // documented world) — the mutable state has one context.
+        let state = unsafe { &mut *self.inner.get() };
+        let align = layout.align().max(1);
+        let Some(aligned) = state.cursor.checked_add(align - 1).map(|a| a & !(align - 1)) else {
+            return core::ptr::null_mut();
+        };
+        let Some(end) = aligned.checked_add(layout.size()) else {
+            return core::ptr::null_mut();
+        };
+        let want = end.next_multiple_of(HEAP_PAGE);
+        if want > state.mapped {
+            // One anonymous run from the birthright pool at the arena's
+            // frontier (no cap per page — 2026-12-08); at least 16 pages
+            // so small growths don't cost a syscall each.
+            let grow = (want - state.mapped).max(16 * HEAP_PAGE);
+            if let SysResult::Err(_) = mem::mem_anon(
+                nomad::window::pool(),
+                CapKind::Ref,
+                nomad::caps::handle_of(state.as_cap as u64),
+                nomad::caps::kind_of(state.as_cap as u64),
+                HEAP_VA_BASE as usize + state.mapped,
+                grow,
+                Rights::READ.union(Rights::WRITE),
+            ) {
+                return core::ptr::null_mut();
+            }
+            state.mapped += grow;
+        }
+        state.cursor = end;
+        (HEAP_VA_BASE + aligned as u64) as *mut u8
+    }
+
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
+        // The pool has no free (the workspace's documented
+        // discipline): every drawn page is permanent, the pool's
+        // quota the budget.
+    }
+}
+
+#[global_allocator]
+static HEAP: PoolBump = PoolBump::new();
+
+// ---------------------------------------------------------------------------
+// The owned-cap oracle and the per-child books (the srv-dev transport's
+// tables, verbatim in shape: single-threaded by construction)
+// ---------------------------------------------------------------------------
+
+// The owned-cap oracle that lived here (a registry of bare handle
+// numbers) is gone: the kernel numbers its owned and reference tables
+// independently, from 0, so a number never said which table it named.
+// Every cap word carries its kind from birth (`nomad::caps`).
+
+/// The birthright grant log: every `CAP_MINT_INTO` the launch pipeline
+/// drove into one child, in order — the tranche page `task_start`
+/// bakes (the loader's own discipline: the child discovers its caps by
+/// role, never by enumeration).
+mod grant_log {
+    use core::cell::UnsafeCell;
+
+    const GRANTS: usize = 24;
+
+    #[derive(Clone, Copy)]
+    pub struct Entry {
+        pub receiver: u64,
+        pub role: u64,
+        pub handle: u64,
+        pub badge: u64,
+        pub aux: u64,
+    }
+
+    const HOLE: Entry = Entry { receiver: 0, role: 0, handle: 0, badge: 0, aux: 0 };
+
+    struct Log {
+        slots: UnsafeCell<[Option<Entry>; GRANTS]>,
+    }
+
+    // SAFETY: single-threaded (the owned-caps twin's contract).
+    unsafe impl Sync for Log {}
+
+    static LOG: Log = Log { slots: UnsafeCell::new([None; GRANTS]) };
+
+    pub fn push(entry: Entry) {
+        // SAFETY: the single writer.
+        unsafe {
+            let slots = &mut *LOG.slots.get();
+            if let Some(free) = slots.iter_mut().find(|s| s.is_none()) {
+                *free = Some(entry);
+            }
+        }
+    }
+
+    /// The grants minted into `receiver`, in mint order (the answer
+    /// rides the caller's stack — the kill path allocates nothing).
+    pub fn take_for(receiver: u64) -> ([Entry; GRANTS], usize) {
+        let mut out = [HOLE; GRANTS];
+        let mut n = 0;
+        // SAFETY: the single writer's program order.
+        unsafe {
+            for slot in (*LOG.slots.get()).iter().flatten() {
+                if slot.receiver == receiver && n < GRANTS {
+                    out[n] = *slot;
+                    n += 1;
+                }
+            }
+        }
+        (out, n)
+    }
+
+    /// Drops the grants of `receiver` (the lift consumed them, or the
+    /// abort never wants them again).
+    pub fn clear_for(receiver: u64) {
+        // SAFETY: the single writer.
+        unsafe {
+            for slot in (*LOG.slots.get()).iter_mut() {
+                if slot.as_ref().is_some_and(|e| e.receiver == receiver) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+}
+
+/// The child task table: the AS cap → the scheduling context the lift
+/// created (the kill path's lever — nomad kills contexts, not spaces).
+mod tasks {
+    use core::cell::UnsafeCell;
+
+    const TASKS: usize = 16;
+
+    struct Table {
+        slots: UnsafeCell<[(u64, u64); TASKS]>,
+        len: UnsafeCell<usize>,
+    }
+
+    // SAFETY: single-threaded (the owned-caps twin's contract).
+    unsafe impl Sync for Table {}
+
+    static TABLE: Table = Table {
+        slots: UnsafeCell::new([(0, 0); TASKS]),
+        len: UnsafeCell::new(0),
+    };
+
+    pub fn record(as_cap: u64, ctx: u64) {
+        // SAFETY: the single writer.
+        unsafe {
+            let len = &mut *TABLE.len.get();
+            if *len < TASKS {
+                (*TABLE.slots.get())[*len] = (as_cap, ctx);
+                *len += 1;
+            }
+        }
+    }
+
+    /// Drops the task's row, answering its context (the caller
+    /// destroys the context's cap).
+    pub fn forget(as_cap: u64) -> Option<u64> {
+        // SAFETY: the single writer.
+        unsafe {
+            let len = &mut *TABLE.len.get();
+            let slots = &mut *TABLE.slots.get();
+            let at = slots[..*len].iter().position(|(a, _)| *a == as_cap)?;
+            let ctx = slots[at].1;
+            slots[at] = slots[*len - 1];
+            *len -= 1;
+            Some(ctx)
+        }
+    }
+
+    pub fn ctx_of(as_cap: u64) -> Option<u64> {
+        // SAFETY: the single writer's program order; the reference is
+        // created explicitly (no implicit autoref).
+        unsafe {
+            let len = *TABLE.len.get();
+            let slots: &[(u64, u64); TASKS] = &*TABLE.slots.get();
+            slots[..len].iter().find(|(a, _)| *a == as_cap).map(|(_, c)| *c)
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// The real launch seam (nomad syscalls; runs only on the target)
+// ---------------------------------------------------------------------------
+
+/// The real launch seam: the libnomad syscalls for the kernel effects,
+/// the nomad loader's discipline for the suspended load (the srv-dev
+/// load stage's shape), armed per request with the caller's conveyed
+/// FS session cap and purse (`armed` — the reads and the frames bill
+/// the session, never the manager).
+pub struct RealSeam {
+    /// The manager's own AS cap (the tranche's `ROLE_SELF_AS` — a
+    /// conveyed reference): the self-mint branch's identity test and
+    /// the mapping-kind oracle for our own windows.
+    as_cap: u64,
+    /// The task group (the tranche's `ROLE_GROUP`) — the children's
+    /// `AS_CREATE` authority; `0` = not granted, the load refuses by
+    /// name.
+    group: u64,
+    /// The armed request (the per-launch conveyance — `armed` sets
+    /// these; the launches are strictly sequential on the one loop).
+    fs_cap: u64,
+    purse: u64,
+    /// The session rings' VA frontier (one 8 KiB ring per read
+    /// session; bumped, permanent).
+    ring_va: u64,
+    /// The watch plane's **anchor** (v6): a private sync object the
+    /// manager owns and never conveys; every ticket is a `TRANSFER`-only
+    /// reference to it, so `CAP_SAME(ticket, anchor)` tells a genuine
+    /// ticket from a forged channel under the same badge. `None` = no
+    /// anchor (the kernel refused at boot): tickets refuse by name.
+    anchor: Option<nomad::cap::CapHandle>,
+}
+
+impl RealSeam {
+    /// Composes with the birthright authorities.
+    pub fn new(as_cap: u64, group: u64) -> Self {
+        Self {
+            as_cap,
+            group,
+            fs_cap: VOID_CAP,
+            purse: VOID_CAP,
+            ring_va: SESSION_RING_BASE,
+            anchor: match nomad::sleep::sleep_handle_create() {
+                SysResult::Ok(h) => Some(nomad::cap::CapHandle(h)),
+                SysResult::Err(_) => {
+                    nomad::log::log(b"exec: no watch anchor (tickets refuse)");
+                    None
+                }
+            },
+        }
+    }
+
+    /// `CAP_MINT_INTO` with the owned-kind oracle for the source (the
+    /// child's AS cap is ours — `AS_CREATE` handed it to us).
+    fn mint_into(
+        &self,
+        child: u64,
+        src: u64,
+        rights: Rights,
+        badge: u64,
+    ) -> Result<u64, u64> {
+        let src_kind = nomad::caps::kind_of(src);
+        match nomad::cap::cap_mint_into(
+            nomad::caps::handle_of(child as u64),
+            CapKind::Owned,
+            nomad::caps::handle_of(src as u64),
+            src_kind,
+            rights,
+            badge as usize,
+        ) {
+            SysResult::Ok(h) => Ok(h as u64),
+            SysResult::Err(c) => Err(c as u64),
+        }
+    }
+
+    /// The seam's mint-rights word → the nomad rights set (the srv-dev
+    /// transport's mapping).
+    fn mint_rights(&self, word: u64, src: u64, receiver: u64) -> Rights {
+        if src == receiver {
+            // The child's own AS cap: the loader's `ROLE_SELF_AS`
+            // discipline (MAP — the window manager's authority).
+            return Rights::MAP;
+        }
+        match word {
+            // A pool's kernel type set is ALLOC|MINT|TRANSFER (no SHARE):
+            // the fund draws, and may be handed on.
+            rights::DELEGATE => Rights::ALLOC.union(Rights::TRANSFER).union(Rights::MINT),
+            // FULL (0): the whole-authority mint (the launcher's
+            // proc-cap view) — the use rights the source actually holds
+            // (an AS cap has no READ/WRITE, a frame has no CAPS), never
+            // a fixed set the kernel would refuse for the type.
+            _ => {
+                let want = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
+                match nomad::caps::Cap::from_word(src).rights() {
+                    Some(held) => Rights(held.0 & want.0),
+                    None => want,
+                }
+            }
+        }
+    }
+
+    /// One page mapped into the manager's own space (the tranche bake's
+    /// copy window) — map, write, unmap.
+    /// One data page into the child at `child_va` (`rights`): an
+    /// anonymous window in our own space, `write` fills it, `MEM_MOVE`
+    /// hands it over (no cap stays behind — the page is the child's).
+    fn bake_into_child(
+        &self,
+        child: CapHandle,
+        window: u64,
+        child_va: u64,
+        rights: Rights,
+        write: &dyn Fn(&mut [u8]),
+    ) -> Result<(), u64> {
+        nomad::loader::anon_install(
+            (nomad::window::pool(), CapKind::Ref),
+            (nomad::caps::handle_of(self.as_cap as u64), CapKind::Ref),
+            (child, CapKind::Owned),
+            window as usize,
+            child_va as usize,
+            4096,
+            rights,
+            &mut |dst| write(dst),
+        )
+        .map_err(|c| c as u64)
+    }
+}
+
+impl LaunchSeam for RealSeam {
+    fn armed(&mut self, fs_cap: u64, purse: u64) {
+        self.fs_cap = fs_cap;
+        self.purse = purse;
+    }
+
+    fn read_file(&mut self, handle: u64, out: &mut [u8]) -> Result<usize, u64> {
+        // A connection of the caller's FS identity for this read (its
+        // own ring — never the caller's), closed when the read ends:
+        // the launches are strictly sequential, so one span serves the
+        // file reads and the next one the image (which lives on with
+        // the load's page asks).
+        let mut conn = ReadConn::open(self.fs_cap, self.as_cap, self.ring_va + 0x2000).ok_or(0x1F1u64)?;
+        let session = conn.get();
+        let void = CapHandle(nomad::wire::VOID_CAP as usize);
+        let mut tag = 0u64;
+        let mut offset = 0u64;
+        let mut stored = 0usize;
+        let mut total = 0usize;
+        for _ in 0..SIDECAR_PAGES {
+            // The purse page: drawn, mapped into our space — the FS's
+            // fill target and our read-back buffer in one.
+            let mapping = ImageMapping::new(self, SIDECAR_SCRATCH, 0).map_err(|_| 0x1F2u64)?;
+            let (frame, va) = (mapping.frame, SIDECAR_SCRATCH);
+            // The conveyed cap: a minted transferable reference (an
+            // owned handle cannot ride the channel itself), moved to
+            // the FS by the train.
+            let ride = match nomad::cap::cap_mint(
+                frame,
+                CapKind::Owned,
+                Rights::READ
+                    .union(Rights::WRITE)
+                    .union(Rights::MAP)
+                    .union(Rights::TRANSFER),
+                0,
+            ) {
+                SysResult::Ok(h) => CapHandle(h),
+                SysResult::Err(_) => return Err(0x1F2),
+            };
+            tag = tag.wrapping_add(1);
+            let mut msg = nomad::MsgRegs::ZEROED;
+            msg.r[1] = fs::FS_OP_READ;
+            msg.r[2] = tag;
+            msg.r[3] = handle;
+            msg.r[4] = offset;
+            let train = [ride, void, void, void];
+            let mut reply_caps = [void; 4];
+            session
+                .call(&mut msg, &train, &mut reply_caps)
+                .map_err(|_| 0x1F1u64)?;
+            let reply = fs::Reply::decode(
+                &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]],
+                &[
+                    reply_caps[0].0 as u64,
+                    reply_caps[1].0 as u64,
+                    reply_caps[2].0 as u64,
+                    reply_caps[3].0 as u64,
+                ],
+            );
+            if reply.tag != tag {
+                return Err(0x1F1);
+            }
+            match reply.status {
+                fs::FS_OK => {}
+                fs::FS_E_NOT_FOUND => return Err(0x1F3),
+                fs::FS_E_BAD_HANDLE => return Err(0x1F4),
+                _ => return Err(0x1F1),
+            }
+            let n = reply.result0;
+            if n > fs::FS_PAGE_SIZE {
+                return Err(0x1F1);
+            }
+            if reply.window_cap != VOID_CAP {
+                copy_fs_window(self.as_cap, reply.window_cap, va, n).map_err(|_| 0x1F1u64)?;
+            }
+            // SAFETY: the window covers exactly the page the FS filled.
+            let page =
+                unsafe { core::slice::from_raw_parts(va as *const u8, n as usize) };
+            let room = out.len().saturating_sub(stored);
+            let take = page.len().min(room);
+            out[stored..stored + take].copy_from_slice(&page[..take]);
+            stored += take;
+            total += n as usize;
+            offset += n;
+            if n < fs::FS_PAGE_SIZE {
+                // The short read: EOF. The sidecar is one page — the
+                // whole file; the answer is the whole byte length,
+                // truncated at the caller's budget (a longer file
+                // truncates — the caller's budget is the sidecar
+                // page).
+                return Ok(total.min(out.len()));
+            }
+        }
+        // A file longer than the counting budget: the truncation
+        // contract's backstop (the sidecar's own budget is one page).
+        Ok(out.len())
+    }
+
+    fn endpoint_create(&mut self, _brand: u64) -> Result<u64, u64> {
+        // The app's service channel. A channel carries no brand — the
+        // brand is the badge of the senders minted from it (the
+        // app's own doorbell grant carries `APP_SERVICE_BRAND`, the
+        // claimers' caps their own identities); the manager keeps the
+        // owned receiver (the mint source — the old "keeps the
+        // endpoint" role).
+        match ipc::ipc_channel_create(16) {
+            SysResult::Ok(h) => {
+                Ok(nomad::caps::owned_word(h))
+            }
+            SysResult::Err(c) => Err(c as u64),
+        }
+    }
+
+    fn cap_mint(&mut self, receiver: u64, src: u64, rights_word: u64) -> Result<u64, u64> {
+        let set = self.mint_rights(rights_word, src, receiver);
+        if receiver == 0 {
+            // The launcher's own view (the old "mint into own space"):
+            // the reply's cap train conveys it to the session owner.
+            let kind = nomad::caps::kind_of(src);
+            // TRANSFER: minted to ride the reply, which moves it
+            // (`Reply::Transfer` — a copy would demand MINT).
+            return match nomad::cap::cap_mint(nomad::caps::handle_of(src as u64), kind, set.union(Rights::TRANSFER), 0) {
+                SysResult::Ok(h) => Ok(h as u64),
+                SysResult::Err(c) => Err(c as u64),
+            };
+        }
+        // The child's endowment: mint into its fresh table, logged for
+        // the tranche bake (the role by the pipeline's shape).
+        let handle = self.mint_into(receiver, src, set, 0)?;
+        let role = if src == receiver {
+            tranche::ROLE_SELF_AS
+        } else if rights_word == rights::DELEGATE {
+            tranche::ROLE_POOL
+        } else {
+            tranche::ROLE_MMIO
+        };
+        grant_log::push(grant_log::Entry { receiver, role, handle, badge: 0, aux: 0 });
+        Ok(handle)
+    }
+
+    fn endpoint_grant(&mut self, receiver: u64, conveyed: u64, brand: u64) -> Result<u64, u64> {
+        // Two shapes share the verb (the owned-kind oracle decides):
+        // * our own channel (the app's service doorbell — `endpoint_create`'s
+        //   receiver, which we own): the child gets the READ-narrowed
+        //   receiver reference (the loader's `ROLE_DOORBELL` discipline
+        //   — the app parks on it), badged with its service identity;
+        // * a conveyed sender (the session's service cap): the child
+        //   gets a WRITE|TRANSFER sender derivation under the
+        //   service's own word brand (the ceiling — a derivation of
+        //   the session's cap, never more), the `ROLE_SERVICE` grant.
+        if nomad::caps::Cap::from_word(conveyed).is_owned() {
+            let handle = self.mint_into(receiver, conveyed, Rights::READ, brand)?;
+            grant_log::push(grant_log::Entry {
+                receiver,
+                role: tranche::ROLE_DOORBELL,
+                handle,
+                badge: brand,
+                aux: 0,
+            });
+            return Ok(handle);
+        }
+        let handle = self.mint_into(
+            receiver,
+            conveyed,
+            Rights::WRITE.union(Rights::TRANSFER),
+            brand,
+        )?;
+        grant_log::push(grant_log::Entry {
+            receiver,
+            role: tranche::ROLE_SERVICE,
+            handle,
+            badge: brand,
+            aux: 0,
+        });
+        Ok(handle)
+    }
+
+    fn manager_grant(&mut self, receiver: u64, sender: u64, pid: u64) -> Result<u64, u64> {
+        let handle = self.mint_into(receiver, sender, Rights::WRITE, pid)?;
+        grant_log::push(grant_log::Entry {
+            receiver, role: tranche::ROLE_SERVICE, handle, badge: permabi::PM_SERVICE_BRAND, aux: 0,
+        });
+        Ok(handle)
+    }
+
+    fn console_grant(&mut self, receiver: u64, sender: u64, role: u64) -> Result<(), u64> {
+        let cap = nomad::caps::Cap::from_word(sender);
+        let mut words = [0u64; 4];
+        let status = nomad::cap::cap_info(
+            cap.handle(), CapKind::Ref, words.as_mut_ptr() as usize, core::mem::size_of_val(&words),
+        );
+        if status.err().is_some() || words[0] != KOBJ_CHANNEL || words[2] == 0 {
+            return Err(0);
+        }
+        let handle = self.mint_into(receiver, sender, Rights::WRITE, words[2])?;
+        grant_log::push(grant_log::Entry {
+            receiver, role, handle, badge: words[2], aux: 0,
+        });
+        Ok(())
+    }
+
+    fn keeper_set(&mut self, _proc: u64, _start_cap: u64) -> Result<(), u64> {
+        // KERNEL GAP (PORT.md — the fault plane): the old keeper
+        // designation has no nomad lift before the child's context
+        // exists, and the fault delivery needs the demux worker (a
+        // second context forwarding fault words — its raw channel
+        // words would be protocol damage for the shared loop). The
+        // refusal is named; the composition arms no self-keeper, so
+        // the launch path never asks (the apps run un-kept: their
+        // first fault is the kernel's own kill, the supervisor's
+        // watch — init's world).
+        Err(gap::KEEPER)
+    }
+
+    fn watch_ctx(&mut self, proc: u64, ep: u64, badge: u64) -> Result<(), u64> {
+        // W1's order fix, landed: the bind rides the CTX the lift
+        // created (`tasks::ctx_of` — the ctx records at the lift),
+        // badged with the caller's word — the pid (the death word
+        // arrives pre-addressed, the reap keys on the badge) or the
+        // pid | PM_DEATH_SUPPRESS (a respawn's relay-exit dies
+        // quietly). The old pre-lift `watch` bound the AS handle
+        // before the ctx existed and the kernel refused `BAD_CAP_TYPE`
+        // under the `let _ =` — the watchless word; this is the word.
+        let Some(ctx) = tasks::ctx_of(proc) else {
+            return Err(gap::WATCH);
+        };
+        match nomad::task::task_exit_bind(
+            nomad::caps::handle_of(ctx as u64),
+            nomad::cap::CapKind::Owned,
+            nomad::caps::handle_of(ep as u64),
+            nomad::caps::kind_of(ep as u64),
+            badge as usize,
+        ) {
+            nomad::SysResult::Ok(_) => Ok(()),
+            nomad::SysResult::Err(c) => Err(c as u64),
+        }
+    }
+
+    fn argv_bake(&mut self, receiver: u64, blob: &[u8]) -> Result<(), u64> {
+        // W2's bake: one frame from the manager's own pool (the
+        // conveyor is the manager's word, not the caller's purse),
+        // the bytes through the copy window, the frame into the
+        // child at the loader's ARGV_VA read-only, and the tranche
+        // entry for the lift's bake — ROLE_ARGV, handle 0 (no cap:
+        // pure data), badge = the byte length, aux = the VA. The
+        // bytes are OPAQUE to the manager: argv\0\0envp\0\0fd-map
+        // rows, the fork marker inside envp — the child's birth
+        // parses and strips it (libposix's environ module's word).
+        if blob.is_empty() || blob.len() > 4096 {
+            return Err(gap::ARGV);
+        }
+        let child = nomad::caps::handle_of(receiver as u64);
+        let bytes = blob;
+        self.bake_into_child(child, ARGV_COPY_WINDOW, layout::ARGV_VA, Rights::READ, &move |dst: &mut [u8]| {
+            // The page is fresh and zeroed: only the live bytes move.
+            dst[..bytes.len()].copy_from_slice(bytes);
+        })?;
+        grant_log::push(grant_log::Entry {
+            receiver,
+            role: tranche::ROLE_ARGV,
+            handle: 0, // no cap: the window is pure data
+            badge: blob.len() as u64,
+            aux: layout::ARGV_VA,
+        });
+        Ok(())
+    }
+
+    fn task_start(
+        &mut self,
+        proc: u64,
+        ip: u64,
+        sp: u64,
+        _arg: u64,
+        _tls: u64,
+    ) -> Result<(), u64> {
+        let child = nomad::caps::handle_of(proc as u64);
+        // 1. The tranche: the birthright grants this launch minted, in
+        //    mint order, baked into one page (the loader's discipline —
+        //    the child discovers its caps by role, never by
+        //    enumeration). `arg` (the old first-granted-id word) and
+        //    `tls` (always 0 on this pipeline) are superseded by the
+        //    start registers below.
+        let (grants, n) = grant_log::take_for(proc);
+        let mut page = [0u8; 4096];
+        let mut entries = [tranche::Entry {
+            kind: 0,
+            handle: 0,
+            badge: 0,
+            aux: 0,
+        }; tranche::MAX_ENTRIES];
+        let self_as_handle = grants
+            .iter()
+            .take(n)
+            .find(|g| g.role == tranche::ROLE_SELF_AS)
+            .map(|g| g.handle)
+            .unwrap_or(0);
+        for (i, g) in grants.iter().take(n).enumerate() {
+            entries[i] = tranche::Entry {
+                kind: g.role,
+                handle: g.handle,
+                badge: g.badge,
+                aux: g.aux,
+            };
+        }
+        tranche::encode(&mut page, &entries[..n]).ok_or(gap::TRANCHE)?;
+        let baked = page;
+        self.bake_into_child(child, TRANCHE_COPY_WINDOW, layout::TRANCHE_VA, Rights::READ, &move |dst: &mut [u8]| {
+            dst.copy_from_slice(&baked);
+        })?;
+        // 2. The program and its main thread (the loader's lift).
+        let tcb = match task::task_create(child, CapKind::Owned) {
+            SysResult::Ok(h) => {
+                CapHandle(h)
+            }
+            SysResult::Err(c) => return Err(c as u64),
+        };
+        let ctx = match task::task_ctx_create(tcb, CapKind::Owned, APP_PRIO) {
+            SysResult::Ok(h) => {
+                CapHandle(h)
+            }
+            SysResult::Err(c) => return Err(c as u64),
+        };
+        tasks::record(proc, ctx.0 as u64);
+        // The FS base (2026-12-07): the main thread's TCB, from the
+        // load's ROLE_TLS word (a child loaded before it has none and
+        // keeps the zero base).
+        let tls = grants
+            .iter()
+            .take(n)
+            .find(|g| g.role == tranche::ROLE_TLS)
+            .and_then(|g| nomad::tls::from_entry(&tranche::Entry { kind: g.role, handle: g.handle, badge: g.badge, aux: g.aux }));
+        let tls_region = if entries[..n].iter().any(|e| e.kind == tranche::ROLE_STARTUP_LINK) {
+            libshared::entry::START_TLS_VA
+        } else {
+            nomad::tls::MAIN_REGION_VA
+        };
+        if let Some(t) = tls
+            && let SysResult::Err(c) = task::task_tls(ctx, CapKind::Owned, (tls_region + t.tp_offset()) as usize)
+        {
+            return Err(c as u64);
+        }
+        if let SysResult::Err(c) = task::task_ctx_regs(
+            ctx,
+            CapKind::Owned,
+            ip as usize,
+            sp as usize,
+            layout::TRANCHE_VA as usize,
+            self_as_handle as usize,
+        ) {
+            return Err(c as u64);
+        }
+        match task::task_start(ctx, CapKind::Owned) {
+            SysResult::Ok(_) => {}
+            SysResult::Err(c) => return Err(c as u64),
+        }
+        grant_log::clear_for(proc);
+        Ok(())
+    }
+
+    fn task_destroy(&mut self, proc: u64) -> Result<(), u64> {
+        // The kill path: the context dies first (nomad kills contexts,
+        // not spaces), then the space's ownership is revoked — the
+        // kernel's reap+teardown refunds the grants — and the frames
+        // the load drew go back to the purse.
+        if let Some(ctx) = tasks::ctx_of(proc) {
+            if let SysResult::Err(c) = task::task_kill(nomad::caps::handle_of(ctx as u64), CapKind::Owned) {
+                return Err(c as u64);
+            }
+        }
+        release_child(proc);
+        Ok(())
+    }
+
+    fn task_release(&mut self, proc: u64) {
+        // Dead already: no context to stop.
+        release_child(proc);
+    }
+
+    fn door_send(&mut self, door: u64, word: u64) -> Result<(), u64> {
+        // The v3 signal word: the manager OWNS the app's service
+        // channel (its `endpoint_create`, its slot the pid) — a plain
+        // `IPC_SEND` on it. The app's libposix drains the door at its
+        // poll points (the marked word's high bit tells it from every
+        // other word the channel can carry).
+        match nomad::ipc::ipc_send(nomad::caps::handle_of(door as u64), CapKind::Owned, word as usize) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(c) => Err(c as u64),
+        }
+    }
+
+    fn wake(&mut self, wake: u64, badge: u64) -> Result<(), u64> {
+        // The parked wait's wake: `SLEEP_WAKE` on the sync-object
+        // reference the caller conveyed (the mint's right word was
+        // SIGNAL — the waker's own), badged with the dead pid — the
+        // parked caller's park ends, its re-poll reaps.
+        match nomad::sleep::sleep_wake(
+            nomad::caps::handle_of(wake as u64),
+            nomad::caps::kind_of(wake as u64),
+            badge as usize,
+        ) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(c) => Err(c as u64),
+        }
+    }
+
+    fn cap_drop(&mut self, cap: u64) -> Result<(), u64> {
+        // The cap-table hygiene word: a conveyed reference the answer
+        // did not spend (a reaped-before-registration wake handle). A
+        // REF destruction is the receiver's own word (the reference
+        // count's release); a refusal is the kernel's own idempotence,
+        // never ours to fail the answer on.
+        let handle = nomad::caps::handle_of(cap as u64);
+        let _ = match nomad::caps::kind_of(cap as u64) {
+            CapKind::Owned => nomad::cap::cap_destroy_owned(handle),
+            _ => nomad::cap::cap_destroy(handle),
+        };
+        Ok(())
+    }
+
+    fn ticket_mint(&mut self, id: u64) -> Result<u64, u64> {
+        // A reference to the private anchor: TRANSFER only — the holder
+        // can move it (to the class server, which moves it back here),
+        // never copy it (no MINT), wait or signal on it. The badge is
+        // the ticket id; derived references keep it (the kernel's
+        // `derive`), so it cannot be re-badged on the way.
+        let anchor = self.anchor.ok_or(srv_exec::launch::WATCH_GAP)?;
+        match nomad::cap::cap_mint(anchor, CapKind::Owned, Rights::TRANSFER, id as usize) {
+            SysResult::Ok(h) => Ok(nomad::caps::Cap::reference(h).word()),
+            SysResult::Err(c) => Err(c as u64),
+        }
+    }
+
+    fn ticket_check(&mut self, ticket: u64) -> Option<u64> {
+        let anchor = self.anchor?;
+        let (h, k) = (nomad::caps::handle_of(ticket), nomad::caps::kind_of(ticket));
+        // Identity first: a reference to OUR anchor, or a forgery.
+        let genuine = matches!(
+            nomad::cap::cap_same(h, k, anchor, CapKind::Owned),
+            SysResult::Ok(1)
+        );
+        let badge = if genuine { cap_badge(h, k) } else { None };
+        // Spent either way (a refused attempt must not leave a
+        // reference behind in the manager's table).
+        let _ = nomad::cap::cap_destroy(h);
+        badge
+    }
+
+    fn sink_badge(&mut self, sink: u64) -> Option<u64> {
+        // A channel reference the manager can send on: the kernel's own
+        // record (type, rights, badge) — never the server's word.
+        let (h, k) = (nomad::caps::handle_of(sink), nomad::caps::kind_of(sink));
+        let mut buf = [0u8; 32];
+        match nomad::cap::cap_info(h, k, buf.as_mut_ptr() as usize, buf.len()) {
+            SysResult::Ok(32) => {}
+            _ => return None,
+        }
+        let info = nomad::cap::parse_cap_info(&buf);
+        let writable = (info.rights_kind as u32) & Rights::WRITE.0 != 0;
+        (info.object_type == KOBJ_CHANNEL && writable).then_some(info.badge)
+    }
+
+    fn sink_send(&mut self, sink: u64, word: u64) -> srv_exec::watch::SinkSend {
+        // Never parks the keeper's loop: a full ring keeps the event
+        // for the next pass, a closed or vanished sink drops the row.
+        match nomad::ipc::ipc_try_send(
+            nomad::caps::handle_of(sink),
+            nomad::caps::kind_of(sink),
+            word as usize,
+        ) {
+            SysResult::Ok(_) => srv_exec::watch::SinkSend::Sent,
+            SysResult::Err(c) if c == nomad::abi::code::IPC_WOULD_BLOCK => srv_exec::watch::SinkSend::Full,
+            SysResult::Err(_) => srv_exec::watch::SinkSend::Dead,
+        }
+    }
+
+    fn load_suspended(
+        &mut self,
+        image_handle: u64,
+        oracle: &dyn GateOracle,
+        ask: &GateRequest,
+    ) -> Result<(u64, u64, u64, u64), LoadRefusal> {
+        // The load's authorities: the group (the child's AS_CREATE)
+        // and the armed request (the reads' session and purse).
+        if self.group == 0 || self.fs_cap == VOID_CAP || self.purse == VOID_CAP {
+            return Err(LoadRefusal::Other(linkabi::LINK_E_NO_AUTHORITY));
+        }
+        // 1. The image: page frames drawn from the purse, each the
+        //    FS's own fill target (zero copy: the session's cap train
+        //    conveys a minted reference, the FS writes the frame, the
+        //    image buffer IS the frames).
+        let mut image = read_image(self, image_handle).map_err(LoadRefusal::Other)?;
+        // SAFETY: the image span covers exactly the pages the reads
+        // filled; the digest and the parse only read.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(image.base as *const u8, image.bytes as usize)
+        };
+        // 2. The gate consult — BEFORE the first map (§3.3: no
+        //    unsigned byte reaches a task's address space). The digest
+        //    is of the very bytes the load would map; the oracle is
+        //    either the local gate or the `PM_OP_AUTHORIZE` round-trip
+        //    (the remote gate — fail-closed is the seam's own law).
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        match oracle.verdict(&digest, ask) {
+            Admit::Refused => return Err(LoadRefusal::Gate),
+            Admit::Admitted | Admit::Unsigned => {}
+        }
+        // 3. Parse (fail-closed: a lying image is a parse error, never
+        //    a half-copied child).
+        let parsed = elfobj::parse(bytes).map_err(|_| LoadRefusal::Other(linkabi::LINK_E_FORMAT))?;
+        let dynamic = elfobj::needs_dynamic_linker(bytes)
+            .map_err(|_| LoadRefusal::Other(linkabi::LINK_E_FORMAT))?;
+        if elfobj::segments_share_page(&parsed)
+            || (dynamic && parsed.kind != elfobj::ImageKind::Dyn)
+        {
+            return Err(LoadRefusal::Other(linkabi::LINK_E_FORMAT));
+        }
+        // 4. The child: a fresh address space in the task group.
+        let child = match mem::as_create(nomad::caps::handle_of(self.group as u64), nomad::caps::kind_of(self.group as u64)) {
+            SysResult::Ok(h) => {
+                CapHandle(h)
+            }
+            SysResult::Err(_) => return Err(LoadRefusal::Other(linkabi::LINK_E_RESOURCES)),
+        };
+        let result = (|| {
+            // 5. The segments: the loader's placement — PIE images at the
+            //    IMAGE_BASE arena (RIP-relative code resolves as
+            //    assembled), static ones at their own vaddrs.
+            let base = match parsed.kind {
+                elfobj::ImageKind::Dyn => layout::IMAGE_BASE,
+                elfobj::ImageKind::Exec => 0,
+            };
+            // The static TLS template (2026-12-07): placement VA, checked
+            // before the first segment lands.
+            let template = match parsed.tls {
+                Some(t) => nomad::tls::Template { vaddr: base + t.vaddr, filesz: t.filesz, memsz: t.memsz, align: t.align },
+                None => nomad::tls::Template::NONE,
+            };
+            if template.validate().is_err() {
+                return Err(LoadRefusal::Other(linkabi::LINK_E_FORMAT));
+            }
+            let tls = parsed.tls.is_some().then_some(&template);
+            for seg in parsed.segments.iter().take(parsed.count) {
+                install_segment(self, child, seg, base, image.base, bytes, tls)
+                    .map_err(LoadRefusal::Other)?;
+            }
+            // 6. The stack: one order-2 span, RW, the child's only.
+            if let SysResult::Err(_) = mem::mem_anon(
+                nomad::caps::handle_of(self.purse as u64),
+                nomad::caps::kind_of(self.purse as u64),
+                child,
+                CapKind::Owned,
+                (layout::STACK_TOP - layout::STACK_BYTES) as usize,
+                layout::STACK_BYTES as usize,
+                Rights::READ.union(Rights::WRITE),
+            ) {
+                return Err(LoadRefusal::Other(linkabi::LINK_E_RESOURCES));
+            }
+            // 7. The main thread's TLS region (every child: `fs:[0]` is
+            //    valid; with PT_TLS the template sits below it), and its
+            //    tranche word for the lift (`task_start` binds TASK_TLS).
+            let link_vaddr = parsed.tls.map_or(0, |t| t.vaddr);
+            let init = nomad::tls::init_bytes(
+                bytes,
+                parsed.segments.iter().take(parsed.count).map(|s| (s.file_off, s.vaddr, s.filesz)),
+                link_vaddr,
+                template.filesz,
+            )
+            .ok_or(LoadRefusal::Other(linkabi::LINK_E_FORMAT))?;
+            let tls_region = if dynamic { libshared::entry::START_TLS_VA } else { nomad::tls::MAIN_REGION_VA };
+            nomad::tls::install_main_region_at(
+                tls_region,
+                child,
+                (nomad::caps::handle_of(self.purse as u64), nomad::caps::kind_of(self.purse as u64)),
+                (nomad::caps::handle_of(self.as_cap as u64), nomad::caps::kind_of(self.as_cap as u64)),
+                LOAD_COPY_WINDOW as usize,
+                &template,
+                init,
+                &|dst: &mut [u8]| nomad::reloc::apply_raw(bytes, link_vaddr, dst, base, Some(&template)),
+            )
+            .map_err(|e| match e {
+                nomad::tls::InstallError::Template(_) => LoadRefusal::Other(linkabi::LINK_E_FORMAT),
+                nomad::tls::InstallError::Kernel(_) => LoadRefusal::Other(linkabi::LINK_E_RESOURCES),
+            })
+            .map(|_| ())?;
+            let word = nomad::tls::tranche_entry(&template);
+            grant_log::push(grant_log::Entry {
+                receiver: nomad::caps::owned_word(child.0),
+                role: word.kind,
+                handle: 0, // no cap: the word is pure data
+                badge: word.badge,
+                aux: word.aux,
+            });
+            if dynamic {
+                let startup = unsafe {
+                    libshared::entry::prepare(
+                        image.session.get(), image_handle, child, nomad::caps::Cap::from_word(self.as_cap),
+                        LOAD_COPY_WINDOW as usize, bytes, base,
+                    )
+                }
+                .map_err(|_| LoadRefusal::Other(linkabi::LINK_E_RESOURCES))?;
+                grant_log::push(grant_log::Entry {
+                    receiver: nomad::caps::owned_word(child.0),
+                    role: startup.kind,
+                    handle: startup.handle,
+                    badge: startup.badge,
+                    aux: startup.aux,
+                });
+            } else if let Some(relro) = parsed.relro.as_ref().filter(|range| !range.is_empty()) {
+                if let SysResult::Err(_) = mem::mem_protect(
+                    child, (base + relro.start) as usize, (relro.end - relro.start) as usize, Rights::READ,
+                ) {
+                    return Err(LoadRefusal::Other(linkabi::LINK_E_RESOURCES));
+                }
+            }
+            Ok((
+                // The child's AS handle: the unique word the registry's
+                // task book keys on (the TCB does not exist until the
+                // lift — the pipeline's own order).
+                // Ours by creation: the owned cap word (`nomad::caps`).
+                nomad::caps::owned_word(child.0),
+                base + parsed.entry,
+                layout::STACK_TOP,
+                nomad::caps::owned_word(child.0),
+            ))
+        })();
+        if result.is_err() {
+            let proc = nomad::caps::owned_word(child.0);
+            let _ = self.task_destroy(proc);
+        }
+        result
+    }
+}
+
+/// Everything the manager holds for a child goes back: the space
+/// (revoked, then dropped — a half-built child with live grant refs
+/// refuses the drop; the revoke already killed them), the context's
+/// cap, the grant log rows.
+fn release_child(proc: u64) {
+    let _ = nomad::cap::cap_revoke(nomad::caps::handle_of(proc as u64));
+    let _ = nomad::cap::cap_destroy_owned(nomad::caps::handle_of(proc as u64));
+    if let Some(ctx) = tasks::forget(proc) {
+        let _ = nomad::cap::cap_destroy_owned(nomad::caps::handle_of(ctx as u64));
+    }
+    // The child's memory is anonymous: it dies with its space.
+    grant_log::clear_for(proc);
+}
+
+
+/// One buffered image: the span's base VA and the total byte count
+/// (the short read's tail).
+struct LoadedImage {
+    _mapping: ImageMapping,
+    base: u64,
+    bytes: u64,
+    /// The read's connection, kept for the load's later page asks
+    /// (closed with the image).
+    session: ReadConn,
+}
+
+fn copy_fs_window(as_cap: u64, frame: u64, dest: u64, len: u64) -> Result<(), u64> {
+    const SUBWINDOW: usize = IMAGE_SCRATCH as usize + 4096;
+    let cap = CapHandle(frame as usize);
+    let aspace = nomad::caps::Cap::from_word(as_cap);
+    let mapped = mem::mem_map(cap, CapKind::Ref, aspace.handle(), aspace.kind(), SUBWINDOW, Rights::READ);
+    if let SysResult::Ok(_) = mapped {
+        // Both windows are mapped and the READ reply was bounded to one page.
+        unsafe { core::ptr::copy_nonoverlapping(SUBWINDOW as *const u8, dest as *mut u8, len as usize) };
+        let _ = mem::mem_unmap_kind(aspace.handle(), aspace.kind(), SUBWINDOW, 4096);
+    }
+    let _ = nomad::cap::cap_destroy(cap);
+    if let SysResult::Err(_) = mapped {
+        return Err(linkabi::LINK_E_RESOURCES);
+    }
+    Ok(())
+}
+
+/// One read's connection to the caller's FS identity: closed (BYE,
+/// the ring unmapped, the connection's sender dropped) when the read
+/// ends, whatever its outcome — the server's connection table and our
+/// ring span are reused by the next launch.
+struct ReadConn {
+    session: Option<nomad::session::ClientSession>,
+    as_cap: u64,
+}
+
+impl ReadConn {
+    fn open(fs_cap: u64, as_cap: u64, ring: u64) -> Option<Self> {
+        let session = nomad::session::ClientSession::connect_conveyed(
+            nomad::caps::handle_of(fs_cap),
+            nomad::caps::kind_of(fs_cap),
+            nomad::window::pool(),
+            nomad::caps::handle_of(as_cap),
+            ring as usize,
+        )
+        .ok()?;
+        Some(Self { session: Some(session), as_cap })
+    }
+
+    fn get(&mut self) -> &mut nomad::session::ClientSession {
+        self.session.as_mut().expect("open until dropped")
+    }
+}
+
+impl Drop for ReadConn {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.disconnect(nomad::caps::handle_of(self.as_cap), nomad::caps::kind_of(self.as_cap));
+        }
+    }
+}
+
+/// Reads the whole image file through the caller's FS session, one
+/// purse page per read (the srv-dev load stage's shape, verbatim).
+fn read_image(seam: &mut RealSeam, handle: u64) -> Result<LoadedImage, u64> {
+    let mut conn = ReadConn::open(seam.fs_cap, seam.as_cap, seam.ring_va)
+        .ok_or(linkabi::LINK_E_NO_AUTHORITY)?;
+    let session = conn.get();
+    let image = ImageMapping::new(seam, IMAGE_SPAN_BASE, LOAD_IMAGE_ORDER)?;
+    let scratch = ImageMapping::new(seam, IMAGE_SCRATCH, 0)?;
+    let void = CapHandle(VOID_CAP as usize);
+    let mut offset = 0u64;
+    loop {
+        let ride = match nomad::cap::cap_mint(
+            scratch.frame, CapKind::Owned,
+            Rights::READ.union(Rights::WRITE).union(Rights::MAP).union(Rights::TRANSFER), 0,
+        ) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(_) => return Err(linkabi::LINK_E_RESOURCES),
+        };
+        let tag = offset / fs::FS_PAGE_SIZE + 1;
+        let mut msg = nomad::MsgRegs::ZEROED;
+        msg.r[1] = fs::FS_OP_READ;
+        msg.r[2] = tag;
+        msg.r[3] = handle;
+        msg.r[4] = offset;
+        let mut reply_caps = [void; 4];
+        if session.call(&mut msg, &[ride, void, void, void], &mut reply_caps).is_err() {
+            let _ = nomad::cap::cap_destroy(ride);
+            return Err(linkabi::LINK_E_RESOURCES);
+        }
+        let reply = fs::Reply::decode(
+            &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]], &reply_caps.map(|cap| cap.0 as u64),
+        );
+        let n = reply.result0;
+        let end = offset + n.min(fs::FS_PAGE_SIZE);
+        let error = if reply.tag != tag || n > fs::FS_PAGE_SIZE {
+            Some(linkabi::LINK_E_RESOURCES)
+        } else {
+            match reply.status {
+                fs::FS_OK if end <= image.len as u64 => None,
+                fs::FS_OK => Some(linkabi::LINK_E_BOUNDS),
+                fs::FS_E_NOT_FOUND => Some(linkabi::LINK_E_NOT_FOUND),
+                fs::FS_E_BAD_HANDLE => Some(linkabi::LINK_E_BAD_HANDLE),
+                _ => Some(linkabi::LINK_E_RESOURCES),
+            }
+        };
+        if let Some(error) = error {
+            if reply.window_cap != VOID_CAP {
+                let _ = nomad::cap::cap_destroy(CapHandle(reply.window_cap as usize));
+            }
+            return Err(error);
+        }
+        let dest = IMAGE_SPAN_BASE + offset;
+        if reply.window_cap != VOID_CAP {
+            copy_fs_window(seam.as_cap, reply.window_cap, dest, n)?;
+        } else if n != 0 {
+            // The FS filled this scratch frame and n fits both mappings.
+            unsafe { core::ptr::copy_nonoverlapping(IMAGE_SCRATCH as *const u8, dest as *mut u8, n as usize) };
+        }
+        offset = end;
+        if n < fs::FS_PAGE_SIZE {
+            return Ok(LoadedImage { base: IMAGE_SPAN_BASE, bytes: offset, session: conn, _mapping: image });
+        }
+    }
+}
+
+struct ImageMapping {
+    aspace: nomad::caps::Cap,
+    /// The image span's own cap: the FS fills it through a minted
+    /// reference (shared memory needs a cap); destroyed on drop.
+    frame: CapHandle,
+    va: usize,
+    len: usize,
+}
+
+impl ImageMapping {
+    fn new(seam: &RealSeam, va: u64, order: usize) -> Result<Self, u64> {
+        let purse = nomad::caps::Cap::from_word(seam.purse);
+        let frame = match mem::mem_alloc_kind(purse.handle(), purse.kind(), order) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(_) => return Err(linkabi::LINK_E_RESOURCES),
+        };
+        let aspace = nomad::caps::Cap::from_word(seam.as_cap);
+        let va = va as usize;
+        let rights = Rights::READ.union(Rights::WRITE);
+        if mem::mem_map(frame, CapKind::Owned, aspace.handle(), aspace.kind(), va, rights).err().is_some() {
+            let _ = nomad::cap::cap_destroy_owned(frame);
+            return Err(linkabi::LINK_E_RESOURCES);
+        }
+        Ok(Self { aspace, frame, va, len: 4096 << order })
+    }
+}
+
+impl Drop for ImageMapping {
+    fn drop(&mut self) {
+        let _ = mem::mem_unmap_kind(self.aspace.handle(), self.aspace.kind(), self.va, self.len);
+        let _ = nomad::cap::cap_destroy_owned(self.frame);
+    }
+}
+
+/// Installs one segment: the loader's own discipline — allocate, map
+/// into the child (W^X per segment), open the RW copy window in our
+/// own space, zero and copy the bytes, apply the image's relocations
+/// (2026-12-07: `nomad::reloc` — RELATIVE and local TPOFF64; this
+/// spawner applied none before), close the window. The image bytes
+/// live at `image_base + file_off` (the FS filled the pages in file
+/// order); `bytes` is the same image as a slice.
+fn install_segment(
+    seam: &RealSeam,
+    child: CapHandle,
+    seg: &elfobj::Segment,
+    base: u64,
+    image_base: u64,
+    bytes: &[u8],
+    tls: Option<&nomad::tls::Template>,
+) -> Result<(), u64> {
+    let lead = seg.vaddr & 0xfff;
+    let page_vaddr = seg.vaddr - lead;
+    let pages = (lead + seg.memsz).div_ceil(4096);
+    let rights = match seg.kind {
+        elfobj::KIND_RX => Rights::READ.union(Rights::EXEC),
+        elfobj::KIND_RW => Rights::READ.union(Rights::WRITE),
+        _ => Rights::READ,
+    };
+    let win_len = (pages * 4096) as usize;
+    let mut fill = |dst: &mut [u8]| {
+        // SAFETY: the image bytes live at `image_base + file_off` (the
+        // FS filled the pages in file order), inside the image mapping.
+        let src = unsafe {
+            core::slice::from_raw_parts((image_base + seg.file_off) as *const u8, seg.filesz as usize)
+        };
+        // The pages arrive zeroed — the memsz tail stays zero.
+        let start = lead as usize;
+        dst[start..start + src.len()].copy_from_slice(src);
+        nomad::reloc::apply_raw(bytes, seg.vaddr, &mut dst[start..start + seg.memsz as usize], base, tls);
+    };
+    // One anonymous window, filled, moved into the child whole (any
+    // page count, no frame cap — 2026-12-08).
+    nomad::loader::anon_install(
+        (nomad::caps::handle_of(seam.purse), nomad::caps::kind_of(seam.purse)),
+        (nomad::caps::handle_of(seam.as_cap), nomad::caps::kind_of(seam.as_cap)),
+        (child, CapKind::Owned),
+        LOAD_COPY_WINDOW as usize,
+        (base + page_vaddr) as usize,
+        win_len,
+        rights,
+        &mut fill,
+    )
+    .map_err(|_| linkabi::LINK_E_RESOURCES)
+}
+
+// ---------------------------------------------------------------------------
+// The remote gate (the AUTHORIZE consult's client — SRV.Perm's door)
+// ---------------------------------------------------------------------------
+
+/// Where the gate consult's session ring maps (one 8 KiB span — the
+/// AUTHORIZE calls' own lane to SRV.Perm's door).
+const GATE_RING_BASE: u64 = 0x0000_6700_0000_0000;
+/// The gate frame's window (the permgate record's page — the consult
+/// writes it here, mapped once at composition).
+const GATE_WINDOW: u64 = 0x0000_6800_0000_0000;
+
+/// The remote gate: SRV.Perm's door behind the [`GateOracle`] seam —
+/// one session, one scratch frame, the `PM_OP_AUTHORIZE` round-trip
+/// per verdict. The consult writes the permgate record into its own
+/// frame, mints a transferable READ reference, conveys it with the
+/// request; the reply's verdict word answers. A refused transport is
+/// [`Admit::Refused`] — fail-closed is the seam's own law (a dead
+/// gate is a refusal, never an unsigned pass).
+struct RemoteGate {
+    /// The consult's whole state — single-threaded by the run loop's
+    /// documented world (the owned-caps tables' own stance).
+    inner: UnsafeCell<RemoteGateInner>,
+}
+
+struct RemoteGateInner {
+    session: nomad::session::ClientSession,
+    frame: CapHandle,
+    tag: u64,
+}
+
+// SAFETY: the consult's only caller is the single-threaded run loop
+// (the server's documented world — one loop, no re-entrancy).
+unsafe impl Sync for RemoteGate {}
+
+impl RemoteGate {
+    /// Composes the consult over the conveyed gate door: one session
+    /// ring, one scratch frame (mapped RW at the window, permanent —
+    /// pools have no free). `None` — the wiring refused (the
+    /// composition falls to the local gate and says so loudly).
+    fn new(perm_door: u64, pool: CapHandle, as_cap: u64) -> Option<Self> {
+        let session = nomad::session::ClientSession::connect_conveyed(
+            nomad::caps::handle_of(perm_door as u64),
+            nomad::caps::kind_of(perm_door as u64),
+            pool,
+            nomad::caps::handle_of(as_cap as u64),
+            GATE_RING_BASE as usize,
+        )
+        .ok()?;
+        let frame = match mem::mem_alloc_kind(pool, CapKind::Ref, 0) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(_) => return None,
+        };
+        if let SysResult::Err(_) = mem::mem_map(
+            frame,
+            CapKind::Owned,
+            nomad::caps::handle_of(as_cap as u64),
+            nomad::caps::kind_of(as_cap as u64),
+            GATE_WINDOW as usize,
+            Rights::READ.union(Rights::WRITE),
+        ) {
+            return None;
+        }
+        Some(Self { inner: UnsafeCell::new(RemoteGateInner { session, frame, tag: 1 }) })
+    }
+}
+
+impl GateOracle for RemoteGate {
+    fn verdict(&self, image_digest: &[u8; 32], ask: &GateRequest) -> Admit {
+        // SAFETY: the single writer (the run loop's documented world —
+        // the consult happens inside a launch, the loop's own step).
+        let inner = unsafe { &mut *self.inner.get() };
+        // 1. The record: the image digest joins the ask's halves in
+        //    the consult's own frame (mapped once, at composition).
+        let record = permgate::GateFrame {
+            image_digest: *image_digest,
+            manifest_digest: ask.manifest_digest,
+            sig: ask.sig,
+        };
+        // SAFETY: the window covers exactly the frame's page; the
+        // single-threaded consult is the mapping's only user.
+        unsafe {
+            permgate::write_frame(
+                core::slice::from_raw_parts_mut(GATE_WINDOW as *mut u8, 4096),
+                &record,
+            );
+        }
+        // 2. The ride: a minted transferable reference (an owned
+        //    handle cannot ride the channel itself) — fresh per call,
+        //    the FS reads' own discipline.
+        let ride = match nomad::cap::cap_mint(
+            inner.frame,
+            CapKind::Owned,
+            Rights::READ.union(Rights::MAP).union(Rights::TRANSFER),
+            0,
+        ) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(_) => {
+                nomad::log::log(b"exec: gate refused: frame mint");
+                return Admit::Refused;
+            }
+        };
+        // 3. The consult: `[op, tag, 0, 0]`, the frame in caps[0].
+        let tag = inner.tag;
+        inner.tag = tag.wrapping_add(1);
+        let mut msg = nomad::MsgRegs::ZEROED;
+        msg.r[1] = permabi::PM_OP_AUTHORIZE;
+        msg.r[2] = tag;
+        let void = CapHandle(nomad::wire::VOID_CAP as usize);
+        let caps = [ride, void, void, void];
+        let mut reply_caps = [void; 4];
+        if inner.session.call(&mut msg, &caps, &mut reply_caps).is_err() {
+            nomad::log::log(b"exec: gate refused: transport");
+            return Admit::Refused; // the transport died: fail-closed
+        }
+        let reply = permabi::Reply::decode(
+            &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]],
+            &[
+                reply_caps[0].0 as u64,
+                reply_caps[1].0 as u64,
+                reply_caps[2].0 as u64,
+                reply_caps[3].0 as u64,
+            ],
+        );
+        if reply.tag != tag || reply.status != permabi::PM_OK {
+            nomad::log::log(if reply.tag != tag {
+                b"exec: gate refused: reply tag" as &[u8]
+            } else {
+                b"exec: gate refused: perm status"
+            });
+            return Admit::Refused;
+        }
+        match reply.word0 {
+            word if word == permabi::PM_AUTH_VERIFIED => Admit::Admitted,
+            word if word == permabi::PM_AUTH_UNSIGNED => Admit::Unsigned,
+            word => {
+                let _ = word;
+                nomad::log::log(b"exec: gate refused: verdict REFUSED");
+                Admit::Refused
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
+    // The loader's start arguments: arg0 = the tranche page's VA (arg1
+    // = the self-AS handle — the same word the tranche's ROLE_SELF_AS
+    // entry records; the tranche is the authority).
+    nomad::log::log(b"exec: up (nomad tranche)");
+    // SAFETY: the loader mapped the tranche page at `arg0` before
+    // TASK_START; the page is the process's own boot protocol.
+    let page = unsafe { core::slice::from_raw_parts(arg0 as *const u8, 4096) };
+    let Some(tranche) = tranche::Tranche::parse(page) else {
+        boot_fail(1, b"exec: tranche incomplete");
+    };
+    let Some(as_entry) = tranche.first(tranche::ROLE_SELF_AS) else {
+        boot_fail(1, b"exec: no self-AS in tranche");
+    };
+    let as_cap = as_entry.handle;
+    let Some(doorbell) = tranche.first(tranche::ROLE_DOORBELL) else {
+        boot_fail(1, b"exec: no doorbell in tranche");
+    };
+    let doorbell = doorbell.handle;
+    let sender = tranche.first(tranche::ROLE_DOOR_MINT).map_or(0, |entry| entry.handle);
+    let Some(pool) = tranche.first(tranche::ROLE_POOL) else {
+        boot_fail(1, b"exec: no pool in tranche");
+    };
+    // The window manager's pool draw (the loop's session rings, the
+    // tranche frames, the heap's pages) — installed once, at
+    // composition, before any allocation can need it.
+    nomad::window::set_pool(nomad::caps::handle_of(pool.handle as u64));
+    // The heap's authority (the digest chain's arena — the pages it
+    // draws come from the same pool).
+    HEAP.arm(as_cap);
+    // The children's AS_CREATE authority; `0` = not granted — the
+    // load stage refuses by name until the loader conveys one.
+    let group = tranche.first(tranche::ROLE_GROUP).map_or(0, |e| e.handle);
+    if group == 0 {
+        nomad::log::log(b"exec: no group (launches refuse)");
+    }
+
+    // The self-keeper conveyance: no tranche role conveys the old
+    // kernel's `server.keeper` start cap, so the composition arms
+    // none — every launched app runs un-kept (the keeper_set seam's
+    // kernel-gap note owns the story; the old code's own "not
+    // granted" world).
+    let keeper_start = 0;
+
+    // The gate's door: SRV.Perm's connect grant — the tranche's
+    // ROLE_SERVICE entry under the gate's own brand ("pgsv"). Present,
+    // the remote consult (the AUTHORIZE round-trip over its session);
+    // absent, the compiled-in local gate answers — the perm-less dev
+    // world, loudly logged (the same dev key the old monolith ran;
+    // the composition's documented fallback, never a silent pass).
+    let perm_door = tranche
+        .all(tranche::ROLE_SERVICE)
+        .find(|e| e.badge == permabi::PM_GATE_BRAND)
+        .map(|e| e.handle);
+    let remote =
+        perm_door.and_then(|d| RemoteGate::new(d, nomad::caps::handle_of(pool.handle as u64), as_cap));
+    let local;
+    let gate: &dyn GateOracle = match &remote {
+        Some(gate) => gate as &dyn GateOracle,
+        None => {
+            nomad::log::log(b"exec: no perm gate (local dev key)");
+            local = LocalGate::new(DEV_PUBKEY, true);
+            &local
+        }
+    };
+
+    let mut apps = Apps::new();
+    let mut pending = ArgvStore::new();
+    let mut waits = srv_exec::serve::PendingWaits::new();
+    let mut watches = srv_exec::watch::Watches::new();
+    let mut seam = RealSeam::new(as_cap, group);
+    let mut world = LoopWorld {
+        registry: &mut apps,
+        // The caller's pending conveyor (the process round's store —
+        // the birth blob and the armed respawn; the stack of a
+        // never-returning root is the server's own permanence).
+        pending: &mut pending,
+        // The parked-waits store (the park round's own — the wake
+        // handles the parking callers conveyed; the same fixed-slot
+        // discipline the registry rides).
+        waits: &mut waits,
+        // The watch plane (v6): the class servers' death/exec
+        // subscriptions — the keeper's deliveries fan out from here.
+        watches: &mut watches,
+        // The death watches' landing zone: the same doorbell the loop
+        // parks on (a notification arriving between requests queues on
+        // it; one parked wait serves both kinds) — the dev server's
+        // wiring. The watch itself is the kernel-gap round's.
+        authority: LaunchAuthority { keeper_start, service_ep: sender, death_ep: doorbell },
+        // The verdict source: SRV.Perm's door when the birthright
+        // conveys it, the compiled-in local gate otherwise.
+        gate,
+    };
+    // The loop: the exit word is the supervisor's cue (the srv-auth
+    // shape; the dead-client discipline is the shared loop's own).
+    let code = run(
+        &mut world,
+        &mut seam,
+        nomad::caps::handle_of(doorbell as u64),
+        nomad::caps::handle_of(as_cap as u64),
+    );
+    exit(code as u64);
+}

@@ -1,0 +1,432 @@
+/// SRV.Input, the input server (INPUT.md): normalized events from
+/// device drivers (providers of DEV_CLASS_INPUT) to one seat owner,
+/// masked observers, the SAS holder and exclusive grabs.
+///
+/// The vocabulary is HID usage (`page << 16 | id`, D1): a new device
+/// class is new usages, never a new ABI. virtio-input and Wayland speak
+/// evdev; the tables live in `inputabi::evdev`, PS/2 scancodes in
+/// `inputabi::ps2` — this schema is the words and the frame records.
+///
+/// Three planes, one endpoint each. The **client plane** and the
+/// **admin plane** ride the server's service endpoint (the cap's badge
+/// names the caller's role: INPUT_ROLE_*). The **driver plane** is
+/// split (D2): srv-input CALLs a claimed driver's service endpoint to
+/// open a source and to send OUTPUTs; the driver CALLs back on the
+/// conveyed badged ref to REGISTER/UNREGISTER devices and to kick the
+/// server when records land in a source ring.
+///
+/// The data plane is one-way event rings in shared frames
+/// (`nomad::ring::EventFrame`, D6): a source ring per device
+/// (conveyed at REGISTER), a client ring per subscription (conveyed at
+/// OPEN_SEAT, 64 KiB, D5). The record is the 32-byte [`Event`]; the
+/// server never waits for a slow consumer — a full ring drops the
+/// event and the next record carries FLAG_SYNC_LOST.
+///
+/// Versions only add opcodes and statuses.
+protocol input version 1;
+prefix INPUT;
+out rust "abi/inputabi/src/proto.rs";
+out c "include/nomad/proto/input.h";
+
+/// The brand SRV.Sys.Init mints the server's service endpoint with
+/// (discovery by `SYS_CAP_ENUM`).
+const SERVICE_BRAND: u64 = tag("insv");
+/// A seat owner's cap badge.
+const ROLE_OWNER: u64 = tag("iown");
+/// An observer's cap badge (the pages mask rides the OPEN_SEAT of the
+/// cap it was minted for — `MINT_OBSERVER` registers the pair).
+const ROLE_OBSERVER: u64 = tag("iobs");
+/// The SAS holder's cap badge (only init mints this role).
+const ROLE_SAS: u64 = tag("isas");
+/// The seat administrator's cap badge.
+const ROLE_SEAT_ADMIN: u64 = tag("iadm");
+/// A virtual-source injector's cap badge.
+const ROLE_INJECT: u64 = tag("iinj");
+
+/// The one seat of v1 (D7: the model carries a word, not an
+/// assumption).
+const SEAT0: u64 = 0;
+/// The client ring's frame order (64 KiB, ~2000 events, D5).
+const CLIENT_RING_ORDER: usize = 4;
+
+/// The registry's device ceiling — the `LIST_DEVICES` frame's ids
+/// capacity (E_NO_MEMORY past it).
+const DEVICES_MAX: usize = 508;
+/// The observer caps one seat administrator may mint (E_LIMIT).
+const OBSERVERS_MAX: usize = 32;
+/// The virtual devices one injector may register (E_LIMIT).
+const VIRTUAL_MAX: usize = 16;
+
+/// The `MINT_OBSERVER` pages mask's default: the system page (0x01),
+/// the Consumer page (0x0C) and the nomad vendor page (bit 63).
+const OBSERVER_PAGES_DEFAULT: u64 = 0x8000_0000_0000_1010;
+/// The `MINT_OBSERVER` mask bit that names the nomad vendor page
+/// (0xFF4E — pages above 62 have no bit of their own).
+const OBSERVER_PAGE_NOMAD: u64 = 0x8000_0000_0000_0000;
+
+/// The device class bits (a hint, never the routing rule — routing is
+/// by elements).
+const CLASS_KEYBOARD: u64 = 1;
+const CLASS_POINTER: u64 = 2;
+const CLASS_TOUCHSCREEN: u64 = 4;
+const CLASS_TOUCHPAD: u64 = 8;
+const CLASS_TABLET_PEN: u64 = 16;
+const CLASS_GAMEPAD: u64 = 32;
+const CLASS_JOYSTICK: u64 = 64;
+const CLASS_PLATFORM_BUTTONS: u64 = 128;
+const CLASS_SWITCH: u64 = 256;
+const CLASS_OTHER: u64 = 512;
+
+/// Element kinds (stable).
+const KIND_KEY: u64 = 0;
+const KIND_ABS: u64 = 1;
+const KIND_REL: u64 = 2;
+const KIND_SWITCH: u64 = 3;
+const KIND_OUTPUT: u64 = 4;
+
+/// Event flags (stable).
+/// The last record of one device report (evdev's SYN_REPORT).
+const FLAG_FRAME_END: u64 = 1;
+/// From a virtual source (the owner may refuse it in a password
+/// field).
+const FLAG_SYNTHETIC: u64 = 2;
+/// Events were dropped (a full ring); the consumer re-syncs via
+/// QUERY_STATE.
+const FLAG_SYNC_LOST: u64 = 4;
+/// The first record the new owner sees (carries the pressed snapshot).
+const FLAG_ENTER: u64 = 8;
+/// The last record the old owner sees (synthetic releases of what it
+/// held pressed).
+const FLAG_LEAVE: u64 = 16;
+
+/// Success.
+status OK = 0;
+/// The opcode is not one this server speaks.
+status E_BAD_OPCODE = 1;
+/// The caller's role refused the op (an observer naming the keyboard, a
+/// non-admin on the admin plane).
+status E_PERM = 2;
+/// No such device id, seat or element.
+status E_NO_INSTANCE = 3;
+/// The server's own bookkeeping ran out of room.
+status E_NO_MEMORY = 4;
+/// A frame record failed its checks (a lying count, a bad layout).
+status E_BAD_FRAME = 5;
+/// The seat is owned, the device is grabbed, or the source is already
+/// open.
+status E_BUSY = 6;
+/// The caller's budget is spent (virtual devices, observers).
+status E_LIMIT = 7;
+/// A driver or the frame geometry refused (an OPEN_SEAT without a
+/// ring, a bad source index).
+status E_REFUSED = 8;
+
+/// One element of a device: a single value it reports or accepts.
+struct Element size 24 {
+    /// What it is: `page << 16 | usage` (HID Usage Tables, D1).
+    @0 usage: u32;
+    /// One of KIND_*.
+    @4 kind: u32;
+    /// The logical range (evdev's abs_info, HID Logical Min/Max).
+    @8 min: i32;
+    @12 max: i32;
+    /// Units per millimeter or radian (HID Units).
+    @16 resolution: u32;
+    /// The HID unit code.
+    @20 unit: u16;
+    /// For indexed elements (multitouch, several pens): how many slots.
+    @22 slots: u16;
+}
+
+/// A device: the immutable descriptor plus the identity words. One
+/// 4 KiB frame; the element table's capacity is ELEMENTS_MAX.
+struct DeviceDescriptor size 4096 {
+    /// The server-assigned id, monotonic, never reused.
+    @0 id: u32;
+    /// The CLASS_* hint bits.
+    @4 classes: u32;
+    /// The identity words (virtio ids(), the USB descriptor).
+    @8 bus: u16;
+    @10 vendor: u16;
+    @12 product: u16;
+    @14 version: u16;
+    /// The provider's own word (the source badge; 0 for a virtual
+    /// device).
+    @16 source: u64;
+    /// The device name, UTF-8, NUL-padded.
+    @24 name: [u8; 64];
+    /// How many elements are used (1 at least).
+    @88 count: u32;
+    @92 elements: [Element; 160] count count min 1;
+}
+
+/// The `LIST_DEVICES` answer frame: the ids of the caller's visible
+/// devices (the owner and observers see all; the grab holder sees its
+/// device).
+struct DeviceList size 2040 {
+    /// How many ids are used.
+    @0 count: u32;
+    @4 reserved: u32;
+    @8 ids: [u32; 508] count count;
+}
+
+/// One recorded event, 32 bytes, little-endian — the event rings'
+/// unit (the frame is a byte stream of these, 32-aligned).
+struct Event size 32 {
+    /// Monotonic nanoseconds; the driver stamps it at IRQ service
+    /// (TSC ticks -> ns through TIME_FREQ).
+    @0 time_ns: u64;
+    /// The device id.
+    @8 device: u32;
+    /// The element's usage again — the consumer needs no table on the
+    /// hot path.
+    @12 usage: u32;
+    /// The value: 0/1 a button, a coordinate, a delta, a switch
+    /// position.
+    @16 value: i32;
+    /// The element's index in the descriptor.
+    @20 element: u16;
+    /// The contact/pen index (0 for the rest; ABS_MT_SLOT's value).
+    @22 slot: u16;
+    /// FLAG_* bits.
+    @24 flags: u32;
+    /// The per-device stream number — the consumer sees gaps.
+    @28 seq: u32;
+}
+
+/// One axis/switch value of a state snapshot.
+struct StateValue size 8 {
+    /// The element's index in the descriptor.
+    @0 element: u16;
+    /// The contact/pen index.
+    @2 slot: u16;
+    /// The last value.
+    @4 value: i32;
+}
+
+/// The QUERY_STATE answer frame: the pressed-keys bitmap over the
+/// descriptor's KEY/BUTTON element indexes (bit i = element i), plus
+/// the ABS/SWITCH values.
+struct DeviceState size 1552 {
+    /// The device id.
+    @0 device: u32;
+    @4 reserved: u32;
+    /// How many bitmap bytes are used (rounded up to the descriptor's
+    /// key/button element count).
+    @8 key_bytes: u32;
+    /// How many value pairs are used.
+    @12 count: u32;
+    @16 keys: [u8; 512];
+    @528 values: [StateValue; 128] count count;
+}
+
+/// A SAS combination (SET_SAS): the usages that must be pressed
+/// together.
+struct SasCombo size 36 {
+    /// How many usages are used (1 at least).
+    @0 count: u32;
+    @4 usages: [u32; 8] count count min 1;
+}
+
+/// The owner subscription: the seat word and the client's event ring.
+/// The reply's epoch is the seat's owner-change counter — a client
+/// that reopens after a SEAT_ASSIGN can tell it is a fresh epoch.
+op OPEN_SEAT = 1 {
+    request {
+        /// SEAT0, the only seat of v1.
+        a seat: u64;
+        /// The client's event ring frame, allocated and mapped by the
+        /// client; the server stamps the layout — it is this stream's
+        /// producer.
+        cap0 ring: frame;
+    }
+    reply {
+        r0 epoch: u64;
+    }
+}
+
+/// The caller's visible devices.
+op LIST_DEVICES = 2 {
+    reply {
+        /// The id count.
+        r0 count: u64;
+        /// The list frame, granted read-only.
+        cap0 list: frame<DeviceList>;
+    }
+}
+
+/// One device's descriptor.
+op DESCRIBE = 3 {
+    request {
+        a device: u64;
+    }
+    reply {
+        /// The descriptor frame, granted read-only.
+        cap0 descriptor: frame<DeviceDescriptor>;
+    }
+}
+
+/// The pressed snapshot of one device.
+op QUERY_STATE = 4 {
+    request {
+        a device: u64;
+    }
+    reply {
+        /// The state frame, granted read-only.
+        cap0 state: frame<DeviceState>;
+    }
+}
+
+/// Set an output element (LED, vibration). Owner or grab holder only.
+op SET_OUTPUT = 5 {
+    request {
+        /// `device << 32 | element`.
+        a device_element: u64;
+        /// The value (an LED: 0/1).
+        b value: u64;
+    }
+}
+
+/// Exclusive access to one device's events (calibration, raw access).
+/// SAS preempts a grab.
+op GRAB = 6 {
+    request {
+        a device: u64;
+    }
+}
+
+/// Release the grab.
+op UNGRAB = 7 {
+    request {
+        a device: u64;
+    }
+}
+
+/// Register a virtual source's device (INJECT role). The events it
+/// injects are stamped FLAG_SYNTHETIC — by the server on relay, the
+/// injector cannot forge the flag off.
+op CREATE_VIRTUAL = 8 {
+    request {
+        /// The descriptor (id 0, source 0; the server fills them).
+        cap0 descriptor: frame<DeviceDescriptor>;
+        /// The injector's event ring, allocated, mapped and stamped by
+        /// the injector — the producer of the source stream.
+        cap1 ring: frame;
+    }
+    reply {
+        r0 device: u64;
+    }
+}
+
+/// The injector's kick (INJECT role, NOTIFY — no reply): records
+/// landed in the virtual device's ring. The driver plane's
+/// EVENT_KICK, but the badge is the injector's role word.
+op INJECT_KICK = 9 {
+    request {
+        a device: u64;
+    }
+}
+
+/// Admin: hand the seat to a new owner. The old owner receives a
+/// FLAG_LEAVE frame of synthetic releases; the new one a FLAG_ENTER
+/// frame with the pressed snapshot.
+op SEAT_ASSIGN = 20 {
+    request {
+        a seat: u64;
+        /// The new owner's role cap — the server adopts its badge as
+        /// the owner's identity.
+        cap0 owner: cap;
+    }
+    reply {
+        /// The previous owner's badge (0 = none).
+        r0 previous: u64;
+    }
+}
+
+/// Admin: bless an observer cap (its badge names it from now on).
+op MINT_OBSERVER = 21 {
+    request {
+        /// The pages mask the observer may see: bit p (0..=62) is HID
+        /// page p, bit 63 is the nomad vendor page (0xFF4E). `0` asks
+        /// for the documented default
+        /// ([`OBSERVER_PAGES_DEFAULT`]). The server always clears the
+        /// keyboard (0x07) and digitizer (0x0D) bits — those pages are
+        /// never observable.
+        a pages: u64;
+        cap0 observer: cap;
+    }
+}
+
+/// Admin: enable or disable a device (a disabled device's events are
+/// dropped at the source).
+op DEVICE_ENABLE = 22 {
+    request {
+        a device: u64;
+        /// 1 = enabled, 0 = disabled.
+        b enable: u64;
+    }
+}
+
+/// Admin: change the SAS combination. The default is Ctrl+Alt+Del
+/// (usages 0x07:0xE0, 0x07:0xE2, 0x07:0x4C).
+op SET_SAS = 23 {
+    request {
+        cap0 combo: frame<SasCombo>;
+    }
+}
+
+/// Driver plane (srv-input -> the claimed driver's endpoint): open
+/// source `index` of a multi-function source (an i8042 with two
+/// ports, a USB hub). The conveyed ref is badged per source; every
+/// later driver-plane word arrives under that badge.
+op OPEN_SOURCE = 40 {
+    request {
+        /// 0-based; E_NO_INSTANCE past the source's device count.
+        a index: u64;
+        /// The server's service ref, badged for this source (moved).
+        cap0 service: cap;
+    }
+}
+
+/// Driver plane (the driver -> the conveyed ref): register one device.
+/// The source ring rides here — a multi-function source registers
+/// several rings.
+op REGISTER = 41 {
+    request {
+        /// The device's descriptor.
+        cap0 descriptor: frame<DeviceDescriptor>;
+        /// The source event ring, allocated, mapped and stamped by the
+        /// driver — the producer of the source stream; the server
+        /// attaches as the consumer.
+        cap1 ring: frame;
+    }
+    reply {
+        /// The assigned device id.
+        r0 device: u64;
+    }
+}
+
+/// Driver plane: the device is gone (the medium left, the port died).
+op UNREGISTER = 42 {
+    request {
+        a device: u64;
+    }
+}
+
+/// Driver plane, NOTIFY (no reply): records landed in `device`'s
+/// source ring.
+op EVENT_KICK = 43 {
+    request {
+        a device: u64;
+    }
+}
+
+/// Driver plane, NOTIFY (no reply — the server relays a SET_OUTPUT
+/// the owner or grab holder made).
+op OUTPUT = 44 {
+    request {
+        /// `device << 32 | element`.
+        a device_element: u64;
+        b value: u64;
+    }
+}

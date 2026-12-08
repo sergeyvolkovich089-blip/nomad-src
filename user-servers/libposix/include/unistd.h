@@ -1,0 +1,58 @@
+#ifndef _NOMAD_POSIX_UNISTD_H
+#define _NOMAD_POSIX_UNISTD_H
+#include <sys/types.h>
+
+#define STDIN_FILENO 0
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+#define F_OK 0
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+
+ssize_t read(int fd, void *buf, size_t n);
+ssize_t write(int fd, const void *buf, size_t n);
+int close(int fd);
+off_t lseek(int fd, off_t off, int whence);
+int unlink(const char *path);
+int rmdir(const char *path);
+int link(const char *old, const char *new_path);
+int access(const char *path, int mode);
+int chdir(const char *path);
+char *getcwd(char *buf, size_t size);
+int dup(int fd);
+int dup2(int fd, int to);
+int isatty(int fd);
+pid_t getpid(void);
+pid_t getppid(void);
+uid_t getuid(void);
+uid_t geteuid(void);
+gid_t getgid(void);
+gid_t getegid(void);
+int setuid(uid_t uid);
+int setgid(gid_t gid);
+char *getlogin(void);
+unsigned sleep(unsigned seconds);
+int usleep(unsigned long usec);
+pid_t fork(void);
+int execl(const char *path, const char *arg, ...);
+int execv(const char *path, char *const argv[]);
+_Noreturn void _exit(int status);
+int gethostname(char *name, size_t len);
+long fpathconf(int fd, int name);
+long pathconf(const char *path, int name);
+#define _PC_LINK_MAX 0
+#define _PC_MAX_CANON 1
+#define _PC_MAX_INPUT 2
+#define _PC_NAME_MAX 3
+#define _PC_PATH_MAX 4
+#define _PC_PIPE_BUF 5
+#define _PC_CHOWN_RESTRICTED 6
+#define _PC_NO_TRUNC 7
+#define _PC_VDISABLE 8
+#endif

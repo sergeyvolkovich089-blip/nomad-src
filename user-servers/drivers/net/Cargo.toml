@@ -1,0 +1,36 @@
+[package]
+name = "drv-net"
+version = "0.1.0"
+edition.workspace = true
+description = "The VirtIO network-card driver — the IOServer.Net NIC role (docs/servers.md §8): the crates.io virtio-drivers core driven by the virtio `Hal` over one contiguous pool run (the queues' DMA memory — the pool has no free, the run is permanent), the BAR answer book for the transport's aperture, the ECAM config window as the transport's ConfigurationAccess; the NIC_ABI surface is dispatch."
+
+[features]
+# The bare-metal driver binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = []
+
+[[bin]]
+name = "drv-net"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+# The VirtIO core: PCI transport, queue machines, the net device.
+virtio-drivers = "0.13"
+# The transport trait's config-space bounds (`platform.rs` wraps the
+# transport — the same zerocopy the core speaks).
+zerocopy = { version = "0.8", default-features = false }
+# The shared PCI vocabulary: the FunctionWindow (the transport's
+# ConfigurationAccess) and the command-register helper.
+pci = { package = "mimoza-pci", path = "../../abi/pcicfg" }
+# The driver birthright contract's vocabulary — the MSI-X notify
+# brand (the message-signaled twin of the IRQ line's).
+devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+# The NIC protocol (opcodes, the all-or-nothing packet rule, the
+# notification events).
+nicabi = { package = "mimoza-nicabi", path = "../../abi/nicabi" }
+# The driver runtime: birthright discovery, the window mapper, the
+# frame resolver.
+drv = { package = "mimoza-drv", path = "../../libdrv" }
+# The userspace funnel (the run's pool/map/dma effects, the replies).
+nomad = { package = "libnomad", path = "../../libnomad" }

@@ -1,0 +1,186 @@
+//! Регистры процессора: тонкие обёртки над `x86_64`-крейтом для мест, где
+//! нужен arch-нейтральный синтаксис ядра (boot-цепочка, контексты).
+//! MSR в x86_64 0.15 — типизированные структуры; сисколл-MSR (STAR/LSTAR/
+//! SFMASK/KernelGsBase/Efer) живут в [`crate::syscall`].
+
+use x86_64::PhysAddr;
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr3Flags, Cr4, Cr4Flags};
+use x86_64::structures::paging::{PhysFrame, Size4KiB};
+
+/// Нормализовать управляющие регистры AP к BSP-набору (шаг-15-фикс).
+///
+/// 16-битный вход SMP-трамплина включает long mode OR'ом в РЕГИСТРЫ
+/// СБРОСА: CR0 остаётся с CD|NW=1 (сброс подаёт их единицами) и без
+/// WP|NE|ET|AM; CR4 — без DE|MCE|OSXMMEXCPT. BSP приходит по UEFI-пути с
+/// полностью настроенными регистрами — разница жила незаметно (TCG
+/// игнорирует CD|NW), но на реальном железе CD|NW = все записи мимо
+/// кэша в WB-страницы, а NE=0 уводит FPU-исключения в PIC вместо #MF.
+/// Ядро не должно зависеть от мусора входа: AP выравнивается явно.
+///
+/// PAE/OSFXSR/OSXSAVE не трогаем — их ставит трамплин (пейджинг) и
+/// `fpu::init_cpu` (per-CPU FPU-часть) своими путями.
+///
+/// # Safety
+/// Вызов из ring0 с выключенными прерываниями, до первого MMIO-LAPIC
+/// доступа; биты только выравниваются к BSP-набору (NE требует
+/// установленного FPU-контекста — он уже сброшен на входе AP).
+pub unsafe fn ap_normalize_system_registers() {
+    // SAFETY: см. контракт функции.
+    unsafe {
+        let cr0 = Cr0::read();
+        Cr0::write(
+            (cr0 - Cr0Flags::CACHE_DISABLE - Cr0Flags::NOT_WRITE_THROUGH)
+                | Cr0Flags::PROTECTED_MODE_ENABLE
+                | Cr0Flags::MONITOR_COPROCESSOR
+                | Cr0Flags::EXTENSION_TYPE
+                | Cr0Flags::NUMERIC_ERROR
+                | Cr0Flags::WRITE_PROTECT
+                | Cr0Flags::ALIGNMENT_MASK
+                | Cr0Flags::PAGING,
+        );
+        let cr4 = Cr4::read();
+        Cr4::write(
+            cr4 | Cr4Flags::DEBUGGING_EXTENSIONS
+                | Cr4Flags::MACHINE_CHECK_EXCEPTION
+                | Cr4Flags::OSXMMEXCPT_ENABLE,
+        );
+    }
+}
+
+/// Текущий корень таблиц (значение CR3).
+#[inline]
+pub fn read_cr3() -> usize {
+    Cr3::read().0.start_address().as_u64() as usize
+}
+
+/// Загрузить CR3 (переключение адресного пространства).
+///
+/// # Safety
+/// Вызывающий гарантирует, что корень валиден и принадлежит задаче,
+/// которую диспетчер собирается исполнить.
+#[inline]
+pub unsafe fn write_cr3(root_phys: usize) {
+    // SAFETY: контракт вызывающего (владелец корня и точка свитча).
+    let frame = PhysFrame::<Size4KiB>::from_start_address(PhysAddr::new(root_phys as u64))
+        .expect("корень не выровнен на 4К");
+    // SAFETY: контракт вызывающего (владелец корня и точка свитча).
+    unsafe { Cr3::write(frame, Cr3Flags::empty()) };
+}
+
+/// Останов ядра: `hlt` в цикле (проснуться может только NMI/SMI — после
+/// возврата снова hlt; MASKABLE-прерывания в скелете отключены).
+pub fn halt() -> ! {
+    loop {
+        x86_64::instructions::interrupts::disable();
+        x86_64::instructions::hlt();
+    }
+}
+
+/// Прочитать TSC (инвариантный на современных x86 счётчик циклов;
+/// частота публикуется калибровкой LAPIC в `apic::TSC_HZ`).
+/// Обёртки в x86_64 0.15 нет — inline asm (как в Linux read_tsc).
+#[inline]
+pub fn read_tsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: rdtsc не имеет пререквизитов (не привилегирован),
+    // побочных эффектов на архитектурное состояние нет.
+    unsafe {
+        core::arch::asm!(
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack),
+        );
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+/// Выключить maskable-прерывания (cli). Пара к [`enable_interrupts`]:
+/// тело idle-цикла диспетчера обязано брать локи очередей под cli —
+/// таймер-IRQ этого же CPU наступает на собственный лок (полигон
+/// 2026-12-02: само-дедлок всех CPU в cmpxchg-спине).
+#[inline]
+pub fn disable_interrupts() {
+    x86_64::instructions::interrupts::disable();
+}
+
+/// Включить maskable-прерывания (sti). Парная [`disable_interrupts`]
+/// — для boot/dispatcher.
+#[inline]
+pub fn enable_interrupts() {
+    x86_64::instructions::interrupts::enable();
+}
+
+/// hlt с ожиданием прерывания (idle: IF уже включён).
+#[inline]
+pub fn idle_halt() {
+    x86_64::instructions::hlt();
+}
+
+// ---------- GS-база (per-CPU, п.18) ----------
+
+/// MSR IA32_GS_BASE (значение GS в kernel-режиме после swapgs).
+const MSR_GS_BASE: u32 = 0xC000_0101;
+/// MSR IA32_KERNEL_GS_BASE (значение GS в user-режиме; при входе
+/// syscall swapgs меняет их местами).
+const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+
+/// Записать MSR (64-бит). inline asm: у x86_64-крейта 0.15 нет
+/// обёрток для GS-баз (wrmsr появился позже).
+///
+/// # Safety
+/// Вызов с валидными MSR-адресом/значением; контекст ring0.
+#[inline]
+pub unsafe fn wrmsr(msr: u32, value: u64) {
+    // SAFETY: wrmsr — привилегированная запись MSR; контракт
+    // вызывающего (адрес валиден).
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") (value & 0xFFFF_FFFF) as u32,
+            in("edx") (value >> 32) as u32,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Прочитать MSR (64-бит).
+///
+/// # Safety
+/// Чтение валидного MSR из ring0.
+#[inline]
+pub unsafe fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: rdmsr — привилегированное чтение MSR.
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") lo,
+            out("edx") hi,
+            options(nostack, preserves_flags),
+        );
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+/// Включить per-CPU блок: GSBASE = `block`, KERNEL_GS_BASE = 0
+/// (конвенция percpu: до первого swapgs user-GS = 0; syscall-вход
+/// засвопит 0↔block, эпилог вернёт).
+///
+/// После этого вызова `percpu::current()` работает на этом CPU.
+///
+/// # Safety
+/// Один вызов на CPU (boot/AP-init), до входа в user и до первого
+/// прерывания из user. `block` — валидный вечный PerCpu этого CPU.
+#[inline]
+pub unsafe fn load_gs_base(block: usize) {
+    // SAFETY: контракт вызывающего (per-CPU init).
+    unsafe {
+        wrmsr(MSR_GS_BASE, block as u64);
+        wrmsr(MSR_KERNEL_GS_BASE, 0);
+    }
+}

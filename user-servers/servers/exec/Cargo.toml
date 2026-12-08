@@ -1,0 +1,49 @@
+[package]
+name = "srv-exec"
+version = "0.1.0"
+edition.workspace = true
+description = "SRV.Exec — the application loader (docs/servers.md §14, the iter-14 loader split): the launcher a session owner asks to raise an application under the pure-capability ceiling — the manifest parse, the grant plan (rights = the manifest ∩ the conveyed caps, never more), the suspended load, the endowment mints, the registry, the argv/respawn/wait/signal words. The signature gate itself lives in SRV.Perm now (the authorization server): the loader consults it per launch through the GateOracle seam — the PM_OP_AUTHORIZE round-trip over the conveyed permgate frame, the verdict before the first map."
+
+[features]
+# The bare-metal server binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = []
+
+[[bin]]
+name = "srv-exec"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+# The process words this server speaks (plus the app birthright
+# contract, the service dictionary, and the AUTHORIZE consult's words).
+permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
+# The gate's shared half: the frame record, the verdict vocabulary,
+# the GateOracle seam, the local dev gate.
+permgate = { package = "mimoza-permgate", path = "../../abi/permgate" }
+# The load protocol's refusal vocabulary (the load stage's codes).
+linkabi = { package = "mimoza-linkabi", path = "../../abi/linkabi" }
+# The ELF parser the real load drives (the loader discipline's
+# segment half).
+elfobj = { package = "mimoza-elfobj", path = "../../abi/elfobj" }
+# The file protocol the sidecar/image reads speak (docs/servers.md §4).
+fs = { package = "mimoza-fs", path = "../../abi/fs" }
+# The manifest digest (the gate request's second half).
+sha2 = { version = "0.10", default-features = false }
+# The userspace funnel: the typed wrappers and the ABI constants —
+# the real adapters' only dependency.
+nomad = { package = "libnomad", path = "../../libnomad" }
+
+libshared = { path = "../../libshared" }
+
+[dev-dependencies]
+# The host tests' sidecar signing (the KeyPair identity the gate's
+# verdicts check against).
+ed25519-compact = { version = "2", default-features = false }
+
+# The lib target never touches the load-stage crates — the
+# composition root (the boot bin) is their only consumer (the
+# in-process load pipeline, `RealSeam::load_suspended`); the lint
+# only sees the lib.
+[lints.cargo]
+unused_dependencies = "allow"

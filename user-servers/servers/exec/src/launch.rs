@@ -1,0 +1,498 @@
+//! The launch pipeline (docs/servers.md §14): sidecar read → split →
+//! parse → signature gate → grant plan → the suspended load (the nomad
+//! loader's segments-and-stack discipline, in-process — the srv-dev
+//! load stage's shape) → the endowment grants (`CAP_MINT_INTO` into
+//! the child's fresh table) → the birth blob's bake (the process
+//! round's W2) → the keeper designation → the lift (the tranche bake
+//! + `TASK_CREATE` + `TASK_CTX_CREATE` + `TASK_CTX_REGS` +
+//! `TASK_START`) → the death watch **on the live ctx** (W1's own
+//! order — the bind needs the context, never the AS handle). Every
+//! kernel effect rides a seam so the host tests pin the exact order;
+//! the composition root's real seam wraps the libnomad syscalls — the
+//! seam's method vocabulary is the old spawn pipeline's (the srv-dev
+//! transport's stance: the pinned order is the port's, the syscalls
+//! under it are nomad's).
+//!
+//! The sequence (the dev-plane spawn pipeline's sibling, the
+//! differences named):
+//!
+//! ```text
+//! read sidecar (the caller's FS session)   → one page, PM_E_BAD_HANDLE
+//! split + parse + plan                     → PM_E_BAD_MANIFEST / PM_E_NO_SERVICE
+//! load_object (suspended, the caller's     → task_id, entry, stack_top,
+//!   purse; the gate rides the pipeline's     proc cap — the digest is
+//!   own verifier seam: the signature         checked BEFORE the first
+//!   verdict → PM_E_SIGNATURE)                map
+//! IPC_CHANNEL_CREATE                       the app's service channel
+//!                                           — its cap-slot index IS
+//!                                           the pid (W1: the reply's
+//!                                           word, the doorbell
+//!                                           badge, the death word's
+//!                                           badge — one number,
+//!                                           three homes)
+//! CAP_MINT_INTO            [+0] the app's own AS cap (ROLE_SELF_AS)
+//! CAP_MINT_INTO            [+1] its service doorbell, BADGED with the
+//!                                  pid (getpid answers what fork saw)
+//! CAP_MINT_INTO (DELEGATE) [+2] its pool — a derivation of the
+//!                                  CONVEYED purse (the app's wallet is
+//!                                  the session's gift, revocable whole)
+//! per planned service       [+3..] CAP_MINT_INTO under the conveyed
+//!                                  cap (ROLE_SERVICE — the derivation
+//!                                  of the session's cap: the ceiling,
+//!                                  by construction)
+//! CAP_MINT_INTO            [+4] the MANAGER's own service doorbell,
+//!                                  badged with the pid — the process
+//!                                  birthright (W1's other half: the
+//!                                  app may ASK; the purse and the
+//!                                  registry gate the asking)
+//! the birth blob            W2: one frame from the manager's pool,
+//!                                  baked, mapped at the loader's
+//!                                  ARGV_VA, a ROLE_ARGV tranche entry
+//!                                  (argv\0\0envp\0\0fd-map — OPAQUE
+//!                                  bytes, the child's birth parses)
+//! SYS_KEEPER_SET            the manager becomes the app's keeper
+//! TASK_START                the lift (the tranche page is arg0)
+//! TASK_EXIT_BIND            the death watch ON THE CTX, badged with
+//!                                  the pid (W1: the word arrives
+//!                                  pre-badged — the reap keys on it)
+//! ```
+//!
+//! A failure after the load destroys the half-built task (the
+//! destroy-with-revocation unwinds its whole cost); the app's registry
+//! row is the caller's to add (the dispatcher does — after the lift,
+//! so a refused registry never orphans a running app).
+
+use permabi::{Request, VOID_CAP};
+use permgate::{GateOracle, GateRequest};
+
+use crate::manifest::{parse, split};
+use crate::policy::GrantPlan;
+use crate::registry::App;
+
+/// The birthright's service-endpoint brand (permabi's word).
+use permabi::APP_SERVICE_BRAND;
+
+/// The seam's mint-rights marker words — the birthright vocabulary
+/// the pipeline speaks (the host tests pin the order; the Real adapter
+/// translates each onto a nomad `Rights` set — the srv-dev transport's
+/// `rights` module's stance).
+pub mod rights {
+    /// The delegable mint (the app's pool: the child may draw from
+    /// the conveyed purse, never re-cut — nomad pools do not cut).
+    pub const DELEGATE: u64 = 2;
+}
+
+/// Why a suspended load refused — the gate's word is the oracle's
+/// own; every other refusal is the load's raw word (the pipeline
+/// already destroyed the half-built task).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadRefusal {
+    /// The gate refused (wrong key, tampered bytes, a missing tail —
+    /// or the consult itself failed closed) — the digest was checked
+    /// before the first map.
+    Gate,
+    /// A load or kernel step refused; the word is the raw detail.
+    Other(u64),
+}
+
+/// The watch plane's gap word (a seam with no anchor: no tickets).
+pub const WATCH_GAP: u64 = 0x2009;
+
+/// The kernel-effect seam: one method per effect the launch drives
+/// (plus the sidecar read), so host tests pin the order. The method
+/// vocabulary is the old spawn pipeline's (the srv-dev transport's
+/// stance — the pinned ORDER/ARGS semantics are the port's contract);
+/// the real implementation wraps the libnomad syscalls (the nomad
+/// loader's discipline), the tests script the world.
+pub trait LaunchSeam {
+    /// Takes the request's per-launch conveyance — the FS session cap
+    /// and the purse every read and frame bills. The real seam
+    /// overrides this (the composition root's arming point); the
+    /// default is the identity (the scripted tests carry their own
+    /// worlds). Called once per `LAUNCH`, after the shape check and
+    /// before any effect — so the pinned effect order never moves.
+    fn armed(&mut self, _fs_cap: u64, _purse: u64) {}
+    /// Reads one file of the caller's session into `out` — `Ok(len)`
+    /// is the file's whole byte length (short files stay short; a
+    /// longer-than-`out` file truncates, the caller's budget is the
+    /// sidecar page). `Err(detail)` is the read's refusal word.
+    fn read_file(&mut self, handle: u64, out: &mut [u8]) -> Result<usize, u64>;
+    /// `IPC_CHANNEL_CREATE`: a fresh channel (the app's service
+    /// channel; the brand is the badge of the sender the grants mint —
+    /// a channel itself carries none). Returns the receiver cap id.
+    fn endpoint_create(&mut self, brand: u64) -> Result<u64, u64>;
+    /// `CAP_MINT` / `CAP_MINT_INTO`: derives from `src` into
+    /// `receiver`'s space with `rights` (the seam's marker
+    /// vocabulary, see [`rights`]); returns the id there (`receiver`
+    /// 0 = the caller's own space).
+    fn cap_mint(&mut self, receiver: u64, src: u64, rights: u64) -> Result<u64, u64>;
+    /// `CAP_MINT_INTO`: derives a `brand`ed sender of the conveyed
+    /// channel into `receiver`'s space (the service grants — the
+    /// derivation of the session's conveyed cap).
+    fn manager_grant(&mut self, receiver: u64, sender: u64, pid: u64) -> Result<u64, u64> {
+        self.endpoint_grant(receiver, sender, pid)
+    }
+
+    /// Grant an explicitly conveyed console sender (a terminal or a
+    /// pad session) into the child's tranche under `role`.
+    fn console_grant(&mut self, _receiver: u64, _sender: u64, _role: u64) -> Result<(), u64> {
+        Err(0)
+    }
+
+    fn endpoint_grant(&mut self, receiver: u64, conveyed: u64, brand: u64) -> Result<u64, u64>;
+    /// The keeper designation: `start_cap` becomes the task named by
+    /// `proc`'s keeper (nomad's fault plane — see the module's gap
+    /// notes).
+    fn keeper_set(&mut self, proc: u64, start_cap: u64) -> Result<(), u64>;
+    /// The **birth blob's bake** (W2): `blob`'s bytes into one page
+    /// frame drawn from the manager's own pool, written through the
+    /// copy window, mapped read-only into `receiver`'s space at the
+    /// loader's `ARGV_VA`, and a `ROLE_ARGV` tranche entry pushed for
+    /// the lift's bake (badge = the byte length, aux = the VA; the
+    /// bytes are OPAQUE — argv\0\0envp\0\0fd-map, the child's birth
+    /// parses).
+    fn argv_bake(&mut self, receiver: u64, blob: &[u8]) -> Result<(), u64>;
+    /// The death watch **on the live ctx** (W1's order fix): the
+    /// `TASK_EXIT_BIND` on the context the lift created (the old
+    /// `watch` word bound the AS handle before the ctx existed — the
+    /// kernel refused `BAD_CAP_TYPE` and the `let _ =` swallowed it:
+    /// the watch was dead on arrival; this word lands after
+    /// `task_start`, keyed on the ctx `tasks::ctx_of(proc)`).
+    /// The badge is the caller's word — the pid (the death word
+    /// arrives pre-badged), or `pid | PM_DEATH_SUPPRESS` for a
+    /// respawn's suppressed relay-exit.
+    fn watch_ctx(&mut self, proc: u64, ep: u64, badge: u64) -> Result<(), u64>;
+    /// The lift: `TASK_CREATE` + `TASK_CTX_*` + `TASK_START` over the
+    /// suspended child (the tranche page is arg0 — the birthright
+    /// contract's port spelling).
+    fn task_start(
+        &mut self,
+        proc: u64,
+        ip: u64,
+        sp: u64,
+        arg: u64,
+        tls: u64,
+    ) -> Result<(), u64>;
+    /// The abort path's teardown: kill the context, revoke the
+    /// half-built space.
+    fn task_destroy(&mut self, proc: u64) -> Result<(), u64>;
+    /// A dead task's release: everything the manager holds for it —
+    /// the space, the context, the frames the load drew — goes back
+    /// (the death word already stored what a WAIT will answer). The
+    /// real seam skips the kill (there is no context to stop).
+    fn task_release(&mut self, proc: u64) {
+        let _ = self.task_destroy(proc);
+    }
+    /// The **signal door word** (v3): `IPC_SEND` onto the app's own
+    /// service channel — the door the pid names (the manager holds it
+    /// whole: it created it, its slot IS the pid). The word is the
+    /// delivery shape (`PM_SIGNAL_MARK | sig`); the app's libposix
+    /// drains the door at its poll points.
+    fn door_send(&mut self, door: u64, word: u64) -> Result<(), u64>;
+    /// The **parked wait's wake** (v3): `SLEEP_WAKE` on the wake handle
+    /// a `WAIT|PARK` caller conveyed (a minted sync-object reference —
+    /// the right is the mint's own word), badged with the dead pid —
+    /// the parked caller's park ends and its re-poll reaps.
+    fn wake(&mut self, wake: u64, badge: u64) -> Result<(), u64>;
+    /// Drops a conveyed reference the request carried but the answer
+    /// did not spend (a reaped-before-registration wake handle, a
+    /// dead session's residue) — the cap-table hygiene word.
+    fn cap_drop(&mut self, cap: u64) -> Result<(), u64>;
+    /// The watch plane (v6): mints a **ticket** — a reference to the
+    /// manager's private anchor, rights `TRANSFER` only, badged `id` —
+    /// riding the reply (moved). Returns the cap word. The default is
+    /// the honest gap (a seam without an anchor issues nothing).
+    fn ticket_mint(&mut self, _id: u64) -> Result<u64, u64> {
+        Err(WATCH_GAP)
+    }
+    /// The watch plane (v6): is the conveyed `ticket` a reference to
+    /// the manager's OWN anchor (`CAP_SAME`)? `Some(id)` = genuine, its
+    /// badge; `None` = forged or void. The reference is released either
+    /// way (a ticket is spent by the attempt).
+    fn ticket_check(&mut self, _ticket: u64) -> Option<u64> {
+        None
+    }
+    /// The watch plane (v6): the conveyed sink's kernel badge, if it is
+    /// a channel reference the manager can write (`CAP_INFO`).
+    fn sink_badge(&mut self, _sink: u64) -> Option<u64> {
+        None
+    }
+    /// The watch plane (v6): `IPC_TRY_SEND` of an event word on a sink —
+    /// never parks the keeper's loop.
+    fn sink_send(&mut self, _sink: u64, _word: u64) -> crate::watch::SinkSend {
+        crate::watch::SinkSend::Dead
+    }
+    /// The suspended load of the image file (the caller's session and
+    /// purse armed by the composition root; the nomad loader's
+    /// segments-and-stack half): the pipeline computes the digest,
+    /// asks the **oracle** (the local gate, or the `PM_OP_AUTHORIZE`
+    /// round-trip the real seam drives — fail-closed is the seam's
+    /// own law), maps nothing before the verdict. Returns
+    /// `(task_id, entry, stack_top, proc_cap)`.
+    fn load_suspended(
+        &mut self,
+        image_handle: u64,
+        oracle: &dyn GateOracle,
+        ask: &GateRequest,
+    ) -> Result<(u64, u64, u64, u64), LoadRefusal>;
+}
+
+/// The manager's own authorities (the composition root discovers
+/// them once): the self-keeper conveyance (every app's keeper) and
+/// the service endpoint (the death watches' landing zone).
+#[derive(Clone, Copy, Debug)]
+pub struct LaunchAuthority {
+    /// The manager's self-keeper conveyance (`SYS_KEEPER_SET`'s
+    /// start cap; `0` = not granted — the apps spawn keeperless,
+    /// their first fault abandoned: the honest refusal, loudly
+    /// logged).
+    pub keeper_start: u64,
+    /// The manager's door-mint (the source of the apps' manager
+    /// sender grants; `0` = none).
+    pub service_ep: u64,
+    /// The death watches' landing zone: the manager's own doorbell —
+    /// the RECEIVE side (`TASK_EXIT_BIND` wants READ on a channel
+    /// target; a sender cannot carry the binding). `0` = no watches.
+    pub death_ep: u64,
+}
+
+/// A successful launch's whole answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Launched {
+    /// The registry row (the dispatcher's to add — or to REKEY onto,
+    /// the respawn's word).
+    pub app: App,
+    /// The proc-cap derivation the launcher's reply conveys (caps[0]
+    /// — the session's own view of the app).
+    pub launcher_proc: u64,
+}
+
+/// Runs the whole pipeline for one `LAUNCH` request. The `brand` is
+/// the delivered CALL's word (the registry's key). `blob` is the
+/// caller's pending **birth blob** (empty = the old plain birth, no
+/// argv conveyance); `pid` is the pid the row answers — a fresh one
+/// from the registry's counter, or the respawn's standing word (the
+/// replacement answers the OLD pid: `getpid` survives an `execve`, the
+/// death watch keys on it, the registry row never moves); `oracle` is the verdict source — the
+/// remote gate (SRV.Perm's door, the `PM_OP_AUTHORIZE` consult) in
+/// the real composition, the compiled-in local gate in the
+/// perm-less dev world. Every refusal answers `(code, detail)` in
+/// the PM table's own words.
+pub fn launch<S: LaunchSeam>(
+    seam: &mut S,
+    auth: &LaunchAuthority,
+    req: &Request,
+    brand: u64,
+    blob: &[u8],
+    pid: u64,
+    oracle: &dyn GateOracle,
+) -> Result<Launched, (u64, u64)> {
+    // The request's shape: the FS cap and the purse must live (the
+    // reads and the load both need them; a void slot is the request
+    // that never armed the server).
+    if req.caps[0] == VOID_CAP || req.caps[1] == VOID_CAP {
+        return Err((permabi::PM_E_NO_AUTHORITY, 0));
+    }
+    // The per-request conveyance: the reads' authority and the purse —
+    // the real seam's every draw bills these, never the manager's own.
+    seam.armed(req.caps[0], req.caps[1]);
+
+    // 1. The sidecar: one page, read with the caller's own FS
+    //    authority (the conveyed cap — the reads never widen the
+    //    manager's).
+    let mut page = [0u8; permabi::SIDECAR_MAX];
+    let len = match seam.read_file(req.arg2, &mut page) {
+        Ok(len) => len.min(page.len()),
+        Err(detail) => return Err((permabi::PM_E_BAD_HANDLE, detail)),
+    };
+    let (text, sig) = match split(&page[..len]) {
+        Ok(pair) => pair,
+        Err(_) => return Err((permabi::PM_E_BAD_MANIFEST, 0)),
+    };
+    let manifest = match parse(text) {
+        Ok(manifest) => manifest,
+        Err(_) => return Err((permabi::PM_E_BAD_MANIFEST, 1)),
+    };
+
+    // 2. The gate's ask: the manifest digest and the tail (the
+    //    verdict itself rides the load pipeline's own oracle seam —
+    //    the digest of the very bytes the load would map joins the
+    //    ask INSIDE the load, and the verdict lands before the first
+    //    map; the ask's bytes pack into the permgate record).
+    use sha2::{Digest, Sha256};
+    let manifest_digest: [u8; 32] = Sha256::digest(text).into();
+    let mut sig_tail = [0u8; 64];
+    sig_tail.copy_from_slice(sig);
+    let ask = GateRequest { manifest_digest, sig: sig_tail };
+
+    // 3. The grant plan: the manifest ∩ the conveyed caps (a
+    //    declared-but-void slot refuses — the session cannot grant
+    //    what it does not hold).
+    let plan = match GrantPlan::plan(&manifest, req) {
+        Ok(plan) => plan,
+        Err(crate::policy::PlanError::NoService(word)) => {
+            // The detail word names which service (the dictionary's
+            // bit — the reply's own vocabulary).
+            return Err((permabi::PM_E_NO_SERVICE, permabi::service_right(word).unwrap_or(0)));
+        }
+    };
+
+    // 4. The suspended load — the oracle rides inside (the pipeline
+    //    computes the digest of the very bytes it would map and asks
+    //    the gate BEFORE the first map; a gate refusal destroys the
+    //    never-started, mapless task).
+    let (task_id, entry, stack_top, app_proc) = match seam.load_suspended(req.arg, oracle, &ask) {
+        Ok(quadruple) => quadruple,
+        Err(LoadRefusal::Gate) => return Err((permabi::PM_E_SIGNATURE, 0)),
+        Err(LoadRefusal::Other(detail)) => {
+            // Resources, format, bounds — the pipeline already
+            // destroyed the half-built task; the raw word rides the
+            // reply's detail slot.
+            return Err((permabi::PM_E_RESOURCES, detail));
+        }
+    };
+
+    // 5. The endowment grants (the entry contract's consecutive
+    //    slots). From here, every failure destroys the task.
+    let abort = |seam: &mut S, proc: u64| {
+        let _ = seam.task_destroy(proc);
+    };
+
+    let service_ep = match seam.endpoint_create(APP_SERVICE_BRAND) {
+        Ok(cap) => cap,
+        Err(e) => {
+            abort(seam, app_proc);
+            return Err((permabi::PM_E_RESOURCES, e));
+        }
+    };
+    // The pid is the caller's word (the registry's counter, or the
+    // respawn's standing pid). One number, three homes: the reply,
+    // the doorbell badge, the death word's badge.
+    let child_self = match seam.cap_mint(app_proc, app_proc, 0) {
+        Ok(cap) => cap,
+        Err(e) => {
+            abort(seam, app_proc);
+            return Err((permabi::PM_E_RESOURCES, e));
+        }
+    };
+    if let Err(e) = seam.endpoint_grant(app_proc, service_ep, pid) {
+        abort(seam, app_proc);
+        return Err((permabi::PM_E_RESOURCES, e));
+    }
+    if let Err(e) = seam.cap_mint(app_proc, req.caps[1], rights::DELEGATE) {
+        abort(seam, app_proc);
+        return Err((permabi::PM_E_RESOURCES, e));
+    }
+    for (word, conveyed) in plan.grants[..plan.len].iter() {
+        let word = word.unwrap_or("");
+        if let Err(e) = seam.endpoint_grant(app_proc, *conveyed, word_brand(word)) {
+            abort(seam, app_proc);
+            return Err((permabi::PM_E_RESOURCES, e));
+        }
+    }
+    if permabi::console_launch(req.opcode) {
+        let role = if req.opcode == permabi::PM_OP_LAUNCH_PAD {
+            nomad::tranche::ROLE_PAD
+        } else {
+            nomad::tranche::ROLE_TERMINAL
+        };
+        if let Err(detail) = seam.console_grant(app_proc, req.caps[2], role) {
+            abort(seam, app_proc);
+            return Err((permabi::PM_E_NO_AUTHORITY, detail));
+        }
+    }
+    // The process birthright (W1's other half): the manager's own
+    // service doorbell, badged with the pid — the app's right to ASK
+    // (its PM-session badge IS its pid: the authority over its own
+    // row, the respawn's own word). Not manifest-gated: the asking is
+    // infrastructure, like the app's own service channel; the purse
+    // and the registry gate the actual launches.
+    if auth.service_ep != 0 {
+        if let Err(e) = seam.manager_grant(app_proc, auth.service_ep, pid) {
+            abort(seam, app_proc);
+            return Err((permabi::PM_E_RESOURCES, e));
+        }
+    }
+    // W2's bake: the birth blob — argv\0\0envp\0\0fd-map bytes,
+    // opaque to the manager, one frame, the loader's ARGV_VA.
+    if !blob.is_empty() {
+        if let Err(e) = seam.argv_bake(app_proc, blob) {
+            abort(seam, app_proc);
+            return Err((permabi::PM_E_RESOURCES, e));
+        }
+    }
+    let arg = child_self;
+
+    // 6. The keeper designation — before the lift, so a task that
+    //    faults on its first instruction is kept (the boot spawn
+    //    path's own rule). `0` = not granted: the app runs keeperless
+    //    (the honest refusal, loudly logged by the composition).
+    if auth.keeper_start != 0 {
+        if let Err(e) = seam.keeper_set(app_proc, auth.keeper_start) {
+            abort(seam, app_proc);
+            return Err((permabi::PM_E_RESOURCES, e));
+        }
+    }
+
+    // 7. The lift.
+    if let Err(e) = seam.task_start(app_proc, entry, stack_top, arg, 0) {
+        abort(seam, app_proc);
+        return Err((permabi::PM_E_RESOURCES, e));
+    }
+
+    // 8. The death watch — ON THE CTX the lift just created, badged
+    //    with the pid (the old pre-lift `watch` bound the AS handle
+    //    before the ctx existed: `BAD_CAP_TYPE`, swallowed — the
+    //    watchless word; W1's own order fix). Best-effort (a
+    //    watchless app still runs; it only loses the exit word).
+    if auth.death_ep != 0 {
+        if let Err(code) = seam.watch_ctx(app_proc, auth.death_ep, pid) {
+            #[cfg(target_os = "none")]
+            {
+                let mut line = *b"exec: dw refused ????????";
+                for (i, b) in line[17..].iter_mut().enumerate() {
+                    *b = b"0123456789abcdef"[((code >> ((7 - i) * 4)) & 0xF) as usize];
+                }
+                nomad::log::log(&line);
+            }
+            #[cfg(not(target_os = "none"))]
+            let _ = code;
+        }
+    }
+
+    // 9. The launcher's own proc-cap view (a derivation the manager
+    //    keeps the source of — the reply conveys this one).
+    let launcher_proc = match seam.cap_mint(0, app_proc, 0) {
+        Ok(cap) => cap,
+        Err(e) => {
+            abort(seam, app_proc);
+            return Err((permabi::PM_E_RESOURCES, e));
+        }
+    };
+
+    Ok(Launched {
+        app: App {
+            brand,
+            pid,
+            service: service_ep,
+            task_id,
+            proc_cap: app_proc,
+            granted_mask: plan.mask,
+            exit: None,
+        },
+        launcher_proc,
+    })
+}
+
+/// The brand a conveyed service's grant carries: the service's own
+/// word (the dictionary's identity — the downstream server's
+/// per-brand table keys on it; the app and its session share the
+/// row, which is the UPM inheritance shape).
+fn word_brand(word: &str) -> u64 {
+    match word {
+        permabi::SERVICE_FS => u32::from_le_bytes(*b"fses") as u64,
+        permabi::SERVICE_NET => u32::from_le_bytes(*b"nete") as u64,
+        permabi::SERVICE_TIMER => u32::from_le_bytes(*b"tmep") as u64,
+        _ => 0,
+    }
+}

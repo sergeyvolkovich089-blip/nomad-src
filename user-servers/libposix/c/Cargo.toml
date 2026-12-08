@@ -1,0 +1,18 @@
+[package]
+name = "mimoza-libposix-c"
+version = "0.1.0"
+edition.workspace = true
+description = "libposix.a — libposix's C exports plus libmalloc's C heap as one static library for ported C programs (it stands in for libmalloc.a at the link)."
+
+[lib]
+name = "posix"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+libposix = { package = "mimoza-libposix", path = ".." }
+libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc", features = ["c-abi"] }
+nomad = { package = "libnomad", path = "../../libnomad" }
+libshared = { path = "../../libshared" }

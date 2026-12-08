@@ -1,0 +1,469 @@
+//! The FsBackend seam — what the VFS core talks to instead of a tree.
+//!
+//! This is the "VFS-ification" of nvfs: its `FileServer` held one
+//! `RamFs` concretely; here the mechanism (walks, handles, rights,
+//! namespaces) lives in `server.rs` above this trait, and every
+//! backing is one implementation — `RamFs` (demo/ramdisk), `ConstFs`
+//! (mode 1: the loader's module windows, zero-copy sub-window facts)
+//! and the mode-2 disk backing to come. The Linux VFS learned this as
+//! an ops-vtable; in Rust it is a trait and the monomorphization is
+//! free.
+//!
+//! `NodeId` is backend-private (the arena index today, an inode
+//! tomorrow) — the core treats it as opaque and only ever passes it
+//! back. Names belong to *directories*, not nodes: the parent's
+//! children map holds them, so `stat` returns the node's facts
+//! nameless and the core stitches the display name back from the
+//! walk. Backends keep their own `owner` bookkeeping (local policy,
+//! not wire surface — FS_ABI's Stat carries no owner).
+//!
+//! ## Reclamation and generations (v3)
+//!
+//! The trait grew the unlink-contract verbs: `remove` returns the node
+//! it detached, `release` retires the slot when the *VFS layer's* open
+//! reference count (which lives above the seam, in the handle tables)
+//! hits zero, and `node_gen`/`validate` let a stale (node, generation) pair —
+//! a Fid captured before the slot was freed and reused — read as dead
+//! instead of aliasing a stranger. A backing with immortal ids
+//! answers `node_gen = 0` forever and the whole plane collapses to
+//! today's behavior; a slot-recycling backing bumps the generation on
+//! free and the discipline holds. The open-reference count itself is
+//! deliberately NOT a backend concern: handles are the VFS layer's
+//! business, and a disk backing will journal deletions, not count
+//! callers.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use fs::{
+    AttrRow, AttrSet, TimeSet, FS_E_BAD_PATH, FS_E_BUSY, FS_E_DIR_NOT_EMPTY, FS_E_EXISTS,
+    FS_E_IO, FS_E_NOSPC, FS_E_NOT_DIR, FS_E_NOT_FILE, FS_E_NOT_FOUND, FS_E_NOATTR,
+    FS_E_READ_ONLY, FS_E_UNSUPPORTED, StatVfs,
+};
+
+/// A file's zero-copy window facts: the backing serves this file's bytes
+/// directly out of a frame the server holds a capability for — the
+/// module backing (the loader's read-only window grants), where every
+/// boot file lives at byte 0 of its own module frame. `frame` is the
+/// frame capability id in the server's space, `off` the file's first
+/// byte inside that frame's coverage, `len` the file's byte length.
+///
+/// The kernel's mint constraint — page-aligned, page-granular
+/// sub-ranges — makes `off` the alignment pivot: a file at a
+/// page-aligned `off` (a module file's is 0 by the loader's window
+/// convention) answers windows at page-aligned read offsets; the
+/// dispatcher checks `(off + offset) % page == 0` before it mints and
+/// falls to the copy/materialized plane otherwise. A backing that
+/// hands out facts also guarantees the frame's tail beyond `len` is
+/// zero (the window contract's padding rule — the module backing
+/// verifies it once, at construction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowFacts {
+    /// The module frame's capability id (the server's space).
+    pub frame: u64,
+    /// The file's first byte inside that frame's coverage.
+    pub off: u64,
+    /// The file's byte length.
+    pub len: u64,
+}
+
+/// The three kinds FS_ABI speaks (the CREATE slot and the Stat kind
+/// byte; v3 added the symlink).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+}
+
+impl Kind {
+    /// The wire byte.
+    pub fn as_byte(self) -> u8 {
+        match self {
+            Kind::File => fs::FS_KIND_FILE,
+            Kind::Dir => fs::FS_KIND_DIR,
+            Kind::Symlink => fs::FS_KIND_SYMLINK,
+        }
+    }
+
+    /// The wire byte back (`None` — anything else is a malformed word,
+    /// refused fail-closed).
+    pub fn from_byte(b: u64) -> Option<Self> {
+        match b {
+            0 => Some(Kind::File),
+            1 => Some(Kind::Dir),
+            2 => Some(Kind::Symlink),
+            _ => None,
+        }
+    }
+}
+
+/// Backend-level failure. These map onto the stable FS status row via
+/// [`FsError::status`] — the same mapping nvfs's `fs_code` did, now
+/// against the ABI codes the row grew in v2 and v3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsError {
+    /// No such node (the walk missed, or the parent lost the name).
+    NoFile,
+    /// A component step through a file.
+    NotDir,
+    /// A read/write of a directory.
+    NotFile,
+    /// The name is taken.
+    Exists,
+    /// A remove of a non-empty directory.
+    DirNotEmpty,
+    /// A malformed name or an offset that wraps the address space.
+    BadPath,
+    /// The backing itself failed: a device error or detected on-media
+    /// corruption (the disk backing's word for a dead block device, a
+    /// failed page CRC — the transfer did not happen). Distinct from
+    /// [`FsError::ReadOnly`] (an era) and [`FsError::Unsupported`] (a
+    /// missing feature): the feature exists, the storage betrayed it.
+    Io,
+    /// A write against a read-only backing (ConstFS, mode-1 FS).
+    ReadOnly,
+    /// The op or kind is one the protocol speaks but this backing does
+    /// not (v3): a symlink CREATE on ConstFs, a WRITE through a
+    /// symlink. Not `ReadOnly` — the backing never had the feature;
+    /// not `NoFile` — the word is known.
+    Unsupported,
+    /// The backing's storage is exhausted (the disk era's honesty
+    /// word, plan #2 2026-11-15): the volume is healthy and full —
+    /// distinct from `Io` (it betrayed) and `ReadOnly` (the era
+    /// refuses). Retryable by freeing space.
+    NoSpace,
+    /// The server's own lazy-resource budget is spent (the window
+    /// page budget, plan #15): the backing is fine, the *server*
+    /// refuses to spend another page right now.
+    Busy,
+    /// No such attribute (v4, the attribute plane): a named attribute
+    /// the node does not carry — the POSIX `ENODATA` word.
+    NoAttr,
+}
+
+impl FsError {
+    /// The stable status word for the reply.
+    pub fn status(self) -> u64 {
+        match self {
+            FsError::NoFile => FS_E_NOT_FOUND,
+            FsError::NotDir => FS_E_NOT_DIR,
+            FsError::NotFile => FS_E_NOT_FILE,
+            FsError::Exists => FS_E_EXISTS,
+            FsError::DirNotEmpty => FS_E_DIR_NOT_EMPTY,
+            FsError::BadPath => FS_E_BAD_PATH,
+            FsError::Io => FS_E_IO,
+            FsError::ReadOnly => FS_E_READ_ONLY,
+            FsError::Unsupported => FS_E_UNSUPPORTED,
+            FsError::NoSpace => FS_E_NOSPC,
+            FsError::Busy => FS_E_BUSY,
+            FsError::NoAttr => FS_E_NOATTR,
+        }
+    }
+}
+
+/// A node's facts, nameless (see the module doc: names belong to the
+/// parent's children map). `size` is bytes for files, the target
+/// length for symlinks, the entry count for directories (the Stat
+/// contract).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeStat {
+    pub kind: Kind,
+    /// The mutation counter — the qid's version half.
+    pub version: u64,
+    /// The content identity (docs/fs-abi-v2.md §5): a stable cache key
+    /// locally, a self-verifying address on the network face.
+    pub ident: [u8; fs::FS_IDENT_SIZE],
+    pub size: u64,
+    pub mtime_ms: u64,
+}
+
+/// One backing. All positions are node ids; all names are single
+/// components (the core validated them against `fs::valid_component`
+/// before they got here — the backends re-check, defence in depth).
+///
+/// Mutations stamp `now_ms` (injected time: host tests use synthetic
+/// clocks, the entry loop uses the srv-timer clock).
+///
+/// The mutation verbs (`write`, `truncate`, `rename`, `create`,
+/// `create_symlink`, `remove`) are the ones a new backing may default
+/// to refusing — the defaults answer read-only/unsupported, so a
+/// minimal read-only backing implements the read plane and inherits
+/// honest refusals for the write plane.
+pub trait FsBackend {
+    /// The backing's root node.
+    fn root(&self) -> NodeId;
+
+    /// The node's zero-copy window facts, when the backing serves this
+    /// file's bytes directly out of a frame it named at construction
+    /// (the module backing — see [`WindowFacts`]). `None` — every
+    /// directory's, and the copy backings' whole answer: READ fills the
+    /// caller's frame and READ_WINDOW materializes, the honest shapes
+    /// they always served.
+    fn window(&self, node: NodeId) -> Option<WindowFacts> {
+        let _ = node;
+        None
+    }
+
+    /// One component down. `Err(NotDir)` — the source is a file;
+    /// `Err(NoFile)` — no such child. (The distinction is the walk's
+    /// error contract: through-a-file and missing-step are different
+    /// words in the reply.)
+    ///
+    /// A backing that knows symlinks resolves a symlink *dir argument*
+    /// to its target (v3: a path may step through a link), while the
+    /// final component hands out the link node itself — READ on it is
+    /// readlink, and the core's stat of it reports kind 2. Resolution
+    /// is the backing's private business (targets are relative to the
+    /// link's parent, depth-capped); the core only ever sees node ids.
+    fn lookup(&self, dir: NodeId, name: &str) -> Result<NodeId, FsError>;
+
+    /// The node's nameless facts (`None` — the node is not of this
+    /// backing, or no longer alive; the core treats that as
+    /// not-found, defensively). Never resolves a symlink dir argument:
+    /// a handle naming a link stats the link (kind 2, size = target).
+    fn stat(&self, node: NodeId) -> Option<NodeStat>;
+
+    /// The whole directory, sorted by name (the arena's BTreeMap order
+    /// is the contract — READDIR streams them in that order).
+    /// `Err(NotDir)` on a file. A symlink dir argument lists its
+    /// target, the same resolution `lookup` applies.
+    fn readdir(&self, dir: NodeId) -> Result<Vec<(String, NodeStat)>, FsError>;
+
+    /// Read into `out` at `off`; the count actually read (0 at/after
+    /// EOF). `Err(NotFile)` on a directory. On a symlink this is
+    /// readlink: the target's bytes (v3).
+    fn read(&self, node: NodeId, off: u64, out: &mut [u8]) -> Result<u32, FsError>;
+
+    /// Write `data` at `off`; bumps the node's version and mtime.
+    /// Returns the count written. `Err(Unsupported)` on a symlink (a
+    /// link's content is its target — rewrite the link with a fresh
+    /// CREATE, not a write).
+    fn write(&mut self, node: NodeId, off: u64, data: &[u8], now_ms: u64) -> Result<u32, FsError>;
+
+    /// Create under `dir`; the new node (born empty, version 0). A
+    /// symlink dir argument creates in its target (the resolution
+    /// `lookup` applies). A symlink is born through
+    /// [`FsBackend::create_symlink`], not here.
+    fn create(
+        &mut self,
+        dir: NodeId,
+        name: &str,
+        kind: Kind,
+        owner: &str,
+        now_ms: u64,
+    ) -> Result<NodeId, FsError>;
+
+    /// Create a symlink whose content is `target` — a single component
+    /// relative to the link's parent dir (the v3 wire decodes exactly
+    /// that shape; a multi-component target is a later round's
+    /// business). The default refusal is the ConstFs answer: the
+    /// module backing cannot grow a third kind of node.
+    fn create_symlink(
+        &mut self,
+        _dir: NodeId,
+        _name: &str,
+        _target: &str,
+        _owner: &str,
+        _now_ms: u64,
+    ) -> Result<NodeId, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Remove the named child of `dir` (bumps the parent's version) —
+    /// and returns the node id it detached (v3 grew the return type:
+    /// the core tracks the node's open references above the seam and
+    /// needs to know WHICH node lost its name). POSIX unlink
+    /// semantics by contract with the core: the dentry detaches here,
+    /// the node's payload stays readable/writable through any open
+    /// handle, and [`FsBackend::release`] reclaims the slot when the
+    /// last reference closes (immediately, if none ever did).
+    fn remove(&mut self, dir: NodeId, name: &str, now_ms: u64) -> Result<NodeId, FsError>;
+
+    /// The VFS layer's last open reference on `node` just closed —
+    /// reclaim whatever the node holds that no dentry and no handle
+    /// can reach anymore. Default: nothing (a backing that never
+    /// recycles slots has nothing to reclaim). RamFs frees the slot
+    /// if the node is detached; an attached node's release is a plain
+    /// close and a no-op.
+    fn release(&mut self, _node: NodeId) {}
+
+    /// The node's generation word, when the node is alive — the
+    /// stale-Fid guard's other half. A backing that recycles slots
+    /// bumps the generation on every free, so a Fid that captured
+    /// `(node, generation)` before the free reads dead against the reused
+    /// slot; a backing with immortal ids may answer 0 forever. The
+    /// default derives liveness from `stat` with the immortal answer.
+    fn node_gen(&self, node: NodeId) -> Option<u64> {
+        if self.stat(node).is_some() {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a Fid's captured `(node, generation)` pair still names
+    /// a live node — every Fid-bearing op validates through this (a
+    /// stale pair answers `FS_E_BAD_HANDLE` at the core, never a
+    /// stranger's bytes). Default: the generation word must match
+    /// exactly.
+    fn validate(&self, node: NodeId, generation: u64) -> bool {
+        self.node_gen(node) == Some(generation)
+    }
+
+    /// Resize the file to `new_size` bytes — down and up; growth
+    /// zero-fills (the sparse-write rule). Bumps the version, stamps
+    /// mtime, marks the ident dirty (v3: TRUNCATE is a mutation). The
+    /// default refusal is the read-only answer: ConstFs's tree cannot
+    /// shrink, and a backing that cannot resize is honest about it.
+    fn truncate(&mut self, _node: NodeId, _new_size: u64, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// Move `old_name` under `old_dir` to `new_name` under `new_dir`
+    /// (same backing, same-directory moves included); returns the
+    /// moved node. The target may be replaced — the overwritten node
+    /// detaches exactly like a `remove` (the core releases it when
+    /// unreferenced). The default refusal is the read-only answer:
+    /// ConstFs's names are baked.
+    fn rename(
+        &mut self,
+        _old_dir: NodeId,
+        _old_name: &str,
+        _new_dir: NodeId,
+        _new_name: &str,
+        _now_ms: u64,
+    ) -> Result<NodeId, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// The backing's capacity facts (v3 STATVFS). The core resolves
+    /// the handle's binding first, so the answer is always the
+    /// mounted backing's own — a mount point answers its target's
+    /// budget. Required: every backing must be able to describe
+    /// itself (the honest zero/zero "unaccounted" blocks beat a
+    /// lying default).
+    fn statvfs(&self) -> Result<StatVfs, FsError>;
+
+    /// The durability fence (FSYNC, plan #1 2026-11-15): flush the
+    /// backing's dirty state to its media — the disk backing's
+    /// checkpoint, `Ok(())` for the backings whose durability is
+    /// structural (RamFs is RAM — always durable; ConstFs is
+    /// immutable — always durable; exactly the old no-op contract,
+    /// now an honest implementation of it). A poisoned disk backing
+    /// answers `Io`.
+    fn flush(&mut self) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    /// Групповая фиксация (план #4, 2026-11-15): `begin` — операции
+    /// копят образы **без коммита**, `commit` — одна транзакция
+    /// (барьеры амортизируются, батч атомарен), `abort` — откат.
+    /// Возврат `begin`: группировка реальна (`true` — бекенд
+    /// группирует, мутации после begin не зафиксированы до commit) или
+    /// no-op (`false` — бекенд без журнала, каждая операция фиксирует
+    /// себя; abort ничего не откатывает, вызывающий не считает
+    /// рождённое откаченным).
+    fn group_begin(&mut self) -> Result<bool, FsError> {
+        Ok(false)
+    }
+
+    fn group_commit(&mut self) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    fn group_abort(&mut self) {}
+
+    // -- v4: the attribute plane (HLFS-spec ЗВ-5) ----------------------
+    // Defaults are the read-only world's honest answers: a backing
+    // that ships no attribute rows of its own still answers the row
+    // (synthesized from its own `stat` — mode 0555/0444, uid/gid 0,
+    // nlink 1), still refuses every set (ReadOnly — the era's own
+    // word, never a guess), and owns no named attributes (NoAttr, the
+    // empty list). RamFs implements the whole plane; the disk era
+    // journals it.
+
+    /// The node's fixed attribute row — mode/uid/gid/nlink/three
+    /// times/size/ino, the GETATTR answer. Default: the backing's own
+    /// `stat` onto the read-only era's words (dirs 0555, files 0444,
+    /// symlinks 0777 — a world you cannot write is a world you cannot
+    /// execute either).
+    fn attr_row(&self, node: NodeId) -> Option<AttrRow> {
+        let st = self.stat(node)?;
+        // The kind's `S_IF*` bits (the wire's kind byte does not map
+        // linearly onto them — the explicit row, the same one the
+        // POSIX side's `from_node` carries).
+        let kind_bits = match st.kind {
+            Kind::Dir => 0x4000,
+            Kind::Symlink => 0xA000,
+            Kind::File => 0x8000,
+        };
+        let perms = match st.kind {
+            Kind::Dir => 0o555,
+            Kind::Symlink => 0o777,
+            Kind::File => 0o444,
+        };
+        let (sec, ms) = (st.mtime_ms / 1000, st.mtime_ms % 1000);
+        Some(AttrRow {
+            mode: kind_bits | perms,
+            uid: 0,
+            gid: 0,
+            nlink: if st.kind == Kind::Dir { 2 } else { 1 },
+            atime_sec: sec,
+            atime_nsec: ms * 1_000_000,
+            mtime_sec: sec,
+            mtime_nsec: ms * 1_000_000,
+            ctime_sec: sec,
+            ctime_nsec: ms * 1_000_000,
+            size: st.size,
+            ino: u64::from_le_bytes(st.ident[..8].try_into().unwrap_or([0; 8])),
+        })
+    }
+
+    /// SETATTR: the mode/uid/gid row (each field `None` = unchanged).
+    /// A mutation: ctime stamps. Default: the read-only answer.
+    fn setattr(&mut self, _node: NodeId, _set: &AttrSet, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// SETTIME: the atime/mtime pair (per-field omit). A mutation:
+    /// ctime stamps. Default: the read-only answer.
+    fn set_times(&mut self, _node: NodeId, _times: &TimeSet, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// XGET: the named attribute's value. Default: no such attribute.
+    fn xattr_get(&self, _node: NodeId, _name: &str) -> Result<Vec<u8>, FsError> {
+        Err(FsError::NoAttr)
+    }
+
+    /// XSET: set the named attribute (`flags`: 0 create-or-replace,
+    /// 1 create-only → `Exists`, 2 replace-only → `NoAttr`). Default:
+    /// the read-only answer.
+    fn xattr_set(
+        &mut self,
+        _node: NodeId,
+        _name: &str,
+        _value: &[u8],
+        _flags: u64,
+        _now_ms: u64,
+    ) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    /// XLIST: the node's attribute names (name order is the backing's;
+    /// RamFs answers the BTreeMap's sorted row). Default: the empty
+    /// list — a backing without named attributes owns none.
+    fn xattr_list(&self, _node: NodeId) -> Result<Vec<String>, FsError> {
+        Ok(Vec::new())
+    }
+
+    /// XREMOVE: remove the named attribute. Default: no such
+    /// attribute (the empty list's own refusal).
+    fn xattr_remove(&mut self, _node: NodeId, _name: &str, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::NoAttr)
+    }
+}
+
+/// The backend-private node handle (opaque to the core).
+pub type NodeId = usize;

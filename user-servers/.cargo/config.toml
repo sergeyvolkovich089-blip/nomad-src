@@ -1,0 +1,8 @@
+# The none-target crypto row's soft-backend switch (srv-auth's Cargo.toml
+# note): the `aes` crate's AES-NI autodetect wing trips the rustc-LLVM
+# splitter bug ("Do not know how to split the result of this operator!")
+# on x86_64-unknown-none. `aes_force_soft` forces the pure-software
+# implementation for the bare-metal target only — host builds keep the
+# default (AES-NI where the CPU offers it).
+[target.x86_64-unknown-none]
+rustflags = ["--cfg", "aes_force_soft"]

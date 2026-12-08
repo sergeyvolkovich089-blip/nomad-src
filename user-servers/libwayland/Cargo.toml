@@ -1,0 +1,14 @@
+[package]
+name = "libwayland"
+description = "Wayland on nomad: the Wayland wire protocol and object model (client and server halves) over the kernel's IPC instead of Linux primitives — a shared two-ring frame replaces the unix socket, the channel is the doorbell and the capability pipe, and `h` (fd) arguments are capabilities. See WAYLAND.md."
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "wayland"
+
+[dependencies]
+# Capability words (`Cap`), the IPC/mem syscall plane for the real link,
+# and the shared-frame rings (the connection transport, D6: the module
+# is libnomad's own — `alloc` turns on its Vec-based reader).
+nomad = { package = "libnomad", path = "../libnomad", features = ["alloc"] }

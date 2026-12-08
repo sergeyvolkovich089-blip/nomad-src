@@ -1,0 +1,450 @@
+//! hlfs-shell: инспекция и изменение тома в духе debugfs (M0+M2).
+//! Запись идёт через журнал (WAL): create/write/rm — транзакции, commit —
+//! checkpoint (§4.9).
+//!
+//! Использование:
+//!   hlfs-shell <image>                — интерактивно
+//!   hlfs-shell <image> "ls /" "..."   — разовые команды
+//!
+//! Команды: info, ls [path], stat <path>, cat <path>, hex <path> <off> <len>,
+//!           verify <path>, df, journal,
+//!           create <path> <text|@file>, append <path> <text|@file>,
+//!           write <path> <off> <text|@file>, mkdir <path>, rm <path>,
+//!           commit, quit
+
+use std::io::{self, BufRead, Read, Write};
+use std::process::ExitCode;
+
+use hlfs::block::file::FileDevice;
+use hlfs::volume::Volume;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        eprintln!("использование: hlfs-shell <image> [команда...]");
+        return ExitCode::from(2);
+    }
+    let image = args[0].clone();
+    let dev = match FileDevice::open(std::path::Path::new(&image), false) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("не удалось открыть {image}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut vol = match Volume::mount(dev) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("монтирование не удалось: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let one_shot: Vec<String> = args[1..].to_vec();
+    if !one_shot.is_empty() {
+        for cmd in &one_shot {
+            if !run(&mut vol, cmd) {
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        print!("hlfs> ");
+        if io::stdout().flush().is_err() {
+            break;
+        }
+        match lines.next() {
+            Some(Ok(line)) => {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t == "quit" || t == "exit" {
+                    break;
+                }
+                run(&mut vol, t);
+            }
+            _ => break,
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.is_empty() {
+        return true;
+    }
+    match parts[0] {
+        "info" => info(vol),
+        "ls" => ls(vol, parts.get(1).copied().unwrap_or("/")),
+        "stat" => {
+            if parts.len() < 2 {
+                eprintln!("stat <path>");
+                return false;
+            }
+            stat(vol, parts[1])
+        }
+        "cat" => {
+            if parts.len() < 2 {
+                eprintln!("cat <path>");
+                return false;
+            }
+            cat(vol, parts[1])
+        }
+        "hex" => {
+            if parts.len() < 4 {
+                eprintln!("hex <path> <off> <len>");
+                return false;
+            }
+            match (parts[2].parse::<u64>(), parts[3].parse::<usize>()) {
+                (Ok(off), Ok(len)) => hex(vol, parts[1], off, len),
+                _ => {
+                    eprintln!("hex: off/len должны быть числами");
+                    false
+                }
+            }
+        }
+        "verify" => {
+            if parts.len() < 2 {
+                eprintln!("verify <path>");
+                return false;
+            }
+            verify(vol, parts[1])
+        }
+        "df" => df(vol),
+        "journal" => journal_info(vol),
+        "create" => {
+            if parts.len() < 3 {
+                eprintln!("create <path> <text|@file>");
+                return false;
+            }
+            create(vol, parts[1], parts[2])
+        }
+        "append" => {
+            if parts.len() < 3 {
+                eprintln!("append <path> <text|@file>");
+                return false;
+            }
+            append(vol, parts[1], parts[2])
+        }
+        "write" => {
+            if parts.len() < 4 {
+                eprintln!("write <path> <off> <text|@file>");
+                return false;
+            }
+            match parts[2].parse::<u64>() {
+                Ok(off) => write_at(vol, parts[1], off, parts[3]),
+                _ => {
+                    eprintln!("write: off должно быть числом");
+                    false
+                }
+            }
+        }
+        "rm" => {
+            if parts.len() < 2 {
+                eprintln!("rm <path>");
+                return false;
+            }
+            rm(vol, parts[1])
+        }
+        "mkdir" => {
+            if parts.len() < 2 {
+                eprintln!("mkdir <path>");
+                return false;
+            }
+            mkdir(vol, parts[1])
+        }
+        "commit" => {
+            match vol.commit() {
+                Ok(()) => {
+                    println!("checkpoint: журнал зафиксирован, суперблок CLEAN");
+                    true
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "help" | "?" => {
+            println!("команды: info | ls [path] | stat <path> | cat <path> | hex <path> <off> <len> |");
+            println!("          verify <path> | df | journal | create <path> <text|@file> |");
+            println!("          append <path> <text|@file> | write <path> <off> <text|@file> |");
+            println!("          mkdir <path> | rm <path> | commit | quit");
+            true
+        }
+        other => {
+            eprintln!("неизвестная команда: {other} (help — список)");
+            false
+        }
+    }
+}
+
+fn info(vol: &mut Volume<FileDevice>) -> bool {
+    let sb = &vol.sb;
+    println!("HLFS 0.2, том {} блоков ({:.1} ГиБ)", sb.vol_blocks, sb.vol_blocks as f64 / (1 << 20) as f64);
+    println!("  UUID: {}", hex16(&sb.uuid));
+    println!("  AG: {} x {} блоков; журнал: {} блоков @{}", sb.ag_count, sb.ag_size, sb.journal_len, sb.journal_off);
+    println!("  корень: OID {}; объектов: {}", sb.root_oid, vol.obj_table().len());
+    println!("  oid_next: {}; cluster_cap: {} КиБ; поколение SB: {}", sb.oid_next, sb.cluster_cap / 1024, sb.generation);
+    true
+}
+
+fn hex16(b: &[u8; 16]) -> String {
+    let mut s = String::new();
+    for x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
+    s
+}
+
+fn ls(vol: &mut Volume<FileDevice>, path: &str) -> bool {
+    let oe = match vol.resolve_path(path) {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    let entries = match vol.readdir(oe.oid) {
+        Ok(es) => es,
+        Err(e) => return fail(e),
+    };
+    println!("{} записей:", entries.len());
+    for e in &entries {
+        let kind = if e.kind == 1 { "file" } else { "dir " };
+        let name = String::from_utf8_lossy(&e.name);
+        let st = vol.stat(e.oid).ok();
+        let size = st.map(|s| s.size).unwrap_or(0);
+        println!("  {kind}  {name:<24} oid={:<4} {size:>10} Б  hash={:#018x}", e.oid, e.hash);
+    }
+    true
+}
+
+fn stat(vol: &mut Volume<FileDevice>, path: &str) -> bool {
+    let oe = match vol.resolve_path(path) {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    let st = match vol.stat(oe.oid) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let kind = if st.kind == 1 { "файл" } else { "каталог" };
+    println!("{kind} oid={} gen={} head@{:#x}", st.oid, st.gen, st.head_lba);
+    println!("  size: {} Б; версия: {}", st.size, st.ver_cur);
+    println!("  ctime: {} (нс от 1601); mtime: {}", st.ctime, st.mtime);
+    match st.ident {
+        Some(id) => {
+            let mut s = String::new();
+            for b in id.iter().take(8) {
+                s.push_str(&format!("{b:02x}"));
+            }
+            println!("  ident: {s}... (SHA-256)");
+        }
+        None => println!("  ident: — (версий нет)"),
+    }
+    true
+}
+
+fn cat(vol: &mut Volume<FileDevice>, path: &str) -> bool {
+    let oe = match vol.resolve_path(path) {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    let st = match vol.stat(oe.oid) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    if st.kind != 1 {
+        eprintln!("это каталог");
+        return false;
+    }
+    let data = match vol.read_to_vec(oe.oid, 0, st.size) {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    let mut out = io::stdout();
+    if out.write_all(&data).is_err() {
+        return false;
+    }
+    let _ = out.flush();
+    true
+}
+
+fn hex(vol: &mut Volume<FileDevice>, path: &str, off: u64, len: usize) -> bool {
+    let oe = match vol.resolve_path(path) {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    let data = match vol.read_to_vec(oe.oid, off, len as u64) {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    for (i, chunk) in data.chunks(16).enumerate() {
+        let mut h = String::new();
+        let mut a = String::new();
+        for b in chunk {
+            h.push_str(&format!("{b:02x} "));
+            a.push(if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' });
+        }
+        println!("{:08x}  {:<48} {}", off as usize + i * 16, h, a);
+    }
+    true
+}
+
+fn verify(vol: &mut Volume<FileDevice>, path: &str) -> bool {
+    let oe = match vol.resolve_path(path) {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    let rep = match vol.verify_file(oe.oid) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    println!("страниц проверено: {}, повреждено: {}", rep.pages_ok, rep.pages_bad.len());
+    for (lba, plen) in &rep.pages_bad {
+        println!("  E_CORRUPT: страница @{lba} ({plen} Б)");
+    }
+    rep.pages_bad.is_empty()
+}
+
+fn fail(e: hlfs::err::HlfsError) -> bool {
+    eprintln!("{e}");
+    false
+}
+
+
+fn arg_data(arg: &str) -> Option<Vec<u8>> {
+    if let Some(path) = arg.strip_prefix('@') {
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut v = Vec::new();
+        f.read_to_end(&mut v).ok()?;
+        Some(v)
+    } else {
+        Some(arg.as_bytes().to_vec())
+    }
+}
+
+fn now_ns() -> u64 {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    hlfs::consts::unix_ns_to_hlfs(dur.as_nanos() as u128)
+}
+
+fn create(vol: &mut Volume<FileDevice>, path: &str, arg: &str) -> bool {
+    let Some(data) = arg_data(arg) else {
+        eprintln!("create: не удалось прочитать {arg}");
+        return false;
+    };
+    vol.set_time(now_ns());
+    match vol.create(path, &data) {
+        Ok(oid) => {
+            println!("создан {path}: oid={oid}, {} Б (транзакция в журнале)", data.len());
+            true
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn append(vol: &mut Volume<FileDevice>, path: &str, arg: &str) -> bool {
+    let Some(data) = arg_data(arg) else {
+        eprintln!("append: не удалось прочитать {arg}");
+        return false;
+    };
+    let oe = match vol.resolve_path(path) {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    let st = match vol.stat(oe.oid) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    vol.set_time(now_ns());
+    match vol.write(oe.oid, st.size, &data) {
+        Ok(()) => {
+            println!("дописано {} Б в {path}", data.len());
+            true
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn write_at(vol: &mut Volume<FileDevice>, path: &str, off: u64, arg: &str) -> bool {
+    let Some(data) = arg_data(arg) else {
+        eprintln!("write: не удалось прочитать {arg}");
+        return false;
+    };
+    let oe = match vol.resolve_path(path) {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    vol.set_time(now_ns());
+    match vol.write(oe.oid, off, &data) {
+        Ok(()) => {
+            println!("записано {} Б в {path}@{off}", data.len());
+            true
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn rm(vol: &mut Volume<FileDevice>, path: &str) -> bool {
+    vol.set_time(now_ns());
+    match vol.remove(path) {
+        Ok(()) => {
+            println!("удалён {path} (блоки освобождены той же транзакцией)");
+            true
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn mkdir(vol: &mut Volume<FileDevice>, path: &str) -> bool {
+    vol.set_time(now_ns());
+    match vol.mkdir(path) {
+        Ok(oid) => {
+            println!("создан каталог {path}: oid={oid} (транзакция в журнале)");
+            true
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn df(vol: &mut Volume<FileDevice>) -> bool {
+    let d = vol.df();
+    println!(
+        "том: {} блоков; AG: {}; объектов: {}",
+        d.vol_blocks, d.ag_count, d.objects
+    );
+    println!(
+        "свободно: {} блоков ({:.1}%), отрезков: {}",
+        d.free_blocks,
+        d.free_blocks as f64 / d.vol_blocks as f64 * 100.0,
+        d.free_extents
+    );
+    println!(
+        "журнал: занято {} / свободно {} блоков",
+        d.journal_used, d.journal_free
+    );
+    true
+}
+
+fn journal_info(vol: &mut Volume<FileDevice>) -> bool {
+    let j = vol.journal.info();
+    println!(
+        "HLJ1: поколение {}, состояние {}, txn_next {}",
+        j.generation,
+        if j.state == 0 { "EMPTY" } else { "ACTIVE" },
+        j.txn_next
+    );
+    println!(
+        "кольцо: tail={}, head={}, занято {} блоков (регион {}..{})",
+        j.tail,
+        j.head,
+        j.used_blocks,
+        vol.sb.journal_off,
+        vol.sb.journal_off + vol.sb.journal_len
+    );
+    true
+}

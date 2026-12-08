@@ -1,0 +1,15 @@
+[package]
+name = "mimoza-permgate"
+version = "0.1.0"
+edition.workspace = true
+description = "PERMGATE — the split's shared half: the AUTHORIZE frame's layout (image digest ‖ manifest digest ‖ signature, one fixed 128-byte record), the verdict vocabulary (Admit), the local verdict machinery (the Ed25519 gate over SHA-256(image)‖SHA-256(manifest) — the dev key or the facts' key), and the GateOracle seam the loader consults before its first map. Spoken by SRV.Perm (the authorization server's verdict) and SRV.Exec (the loader's consult + the host tests' local gate)."
+
+[dependencies]
+# The verify half (verify-only; the signing keys live with the
+# mimoza-sign tool — the dev key is a published reproducible-loop
+# identity, production keys arrive by the facts).
+ed25519-compact = { version = "2", default-features = false }
+
+[dev-dependencies]
+# The host tests' digest half (the signed message's two SHA-256 words).
+sha2 = { version = "0.10", default-features = false }

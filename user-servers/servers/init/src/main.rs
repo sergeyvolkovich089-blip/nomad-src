@@ -1,0 +1,1401 @@
+//! SRV.Sys.Init's composition root — the root task's runnable image
+//! (`--features boot`, target `x86_64-unknown-none`).
+//!
+//! The library holds the tested core (plan, spawn, keeper, proto);
+//! this file only wires the seed authority to it and runs the loop —
+//! the same thin-composition convention every server binary here
+//! follows.
+//!
+//! ## Startup capabilities
+//!
+//! The kernel installs module 0's seed caps before it starts. Init
+//! reads the resource descriptors through BOOT_INFO_QUERY, then asks
+//! BOOT_CAP_LOOKUP for the owned cap corresponding to each resource.
+//! The root group, own address space and pool have named boot keys.
+//!
+//! ## The loop (v1: the keeper)
+//!
+//! One park point: the **supervision channel** (the root's own
+//! channel, created at boot). Every child's fault vector and death
+//! word arrives here badged with the child's id — the keeper's whole
+//! vocabulary. The `init.service` door (the coordinator's SPAWN/PING/
+//! KILL/ENUM plane) is the application round's: serving it needs a
+//! second park point (or the loop merge — PORT.md's design note); the
+//! protocol itself stays host-pinned in [`proto`]. The root never
+//! exits: a dead supervision channel is its own death.
+
+#![no_std]
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use nomad::abi;
+use nomad::boot::{self, ResDesc};
+use nomad::cap::{CapHandle, CapKind, Rights};
+use nomad::ipc;
+use nomad::SysResult;
+use nomad::tranche::{self, Entry};
+
+use srv_init::facts::{self, BootRole, BOOT_SET};
+use srv_init::keeper::{
+    decode_supervision, verdict, Child, Children, CrashVerdict, FaultVerdict, Policy, Supervision,
+};
+use srv_init::plan::SpawnPlan;
+use srv_init::spawn::{self, SpawnAuthority, SpawnError, Spawned, SupervisorSys};
+
+use nomad::loader::LoaderSys;
+
+// ---------------------------------------------------------------------------
+// The loud failure
+// ---------------------------------------------------------------------------
+
+/// Fail-fast: the root has no keeper (a task cannot be its own), so a
+/// broken assumption is a loud fault — the ring keeps the words, the
+/// fault kills the root, and the machine's userspace dies with it
+/// (PORT.md: the kernel has no panic relay for module 0's death).
+#[cfg_attr(not(test), panic_handler)]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    nomad::log::log(b"init: panic");
+    if let Some(loc) = info.location() {
+        // The line's numbers, hex-packed (the ring's 32-byte budget).
+        let mut tag: [u8; 32] = *b"init: panic at line=XXXX........";
+        hex_into(&mut tag[21..25], loc.line() as u64);
+        nomad::log::log(&tag);
+    }
+    // SAFETY: `ud2` is a valid, side-effect-free fault on x86-64.
+    unsafe { core::arch::asm!("ud2", options(nomem, nostack)) };
+    unreachable!()
+}
+
+/// Writes `v` as lowercase hex into `out`, right-aligned (the low
+/// digits for a short slice — the renderer every server's boot tags
+/// share).
+fn hex_into(out: &mut [u8], v: u64) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let n = out.len();
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = DIGITS[((v >> ((n - 1 - i) * 4)) & 0xF) as usize];
+    }
+}
+
+/// One boot-log line from a fixed 32-byte template (no formatting at
+/// boot; the ring's budget is the discipline).
+fn say(tag: &[u8]) {
+    let mut line = [0u8; 32];
+    let n = tag.len().min(32);
+    line[..n].copy_from_slice(&tag[..n]);
+    nomad::log::log(&line);
+}
+
+// ---------------------------------------------------------------------------
+// The resource table (BOOT_INFO_QUERY into a static buffer)
+// ---------------------------------------------------------------------------
+
+/// The resource-table buffer's capacity (a generous machine: the
+/// table holds the chipset spans plus one entry per PCI BAR).
+const RES_MAX: usize = 64;
+
+/// The scanned table. Single-threaded by construction (the root's one
+/// context); the static avoids an allocator in the boot binary.
+static mut RES_TABLE: [ResDesc; RES_MAX] = [ResDesc::ZERO; RES_MAX];
+static mut RES_COUNT: usize = 0;
+
+/// Reads the whole resource table (index selectors until the selection
+/// comes back empty). Returns how many descriptors landed.
+fn scan_resource_table() -> usize {
+    // SAFETY: the boot path is single-threaded; the buffer is the
+    // process's own .bss (addr_of_mut is safe; the raw-pointer
+    // arithmetic below carries the unsafe).
+    let (table, count) = (
+        core::ptr::addr_of_mut!(RES_TABLE) as *mut u8,
+        core::ptr::addr_of_mut!(RES_COUNT),
+    );
+    let mut n = 0usize;
+    while n < RES_MAX {
+        let sel = boot::index_selector(n);
+        let size = match boot::query_size(sel) {
+            SysResult::Ok(bytes) => bytes,
+            SysResult::Err(_) => break,
+        };
+        if size == 0 {
+            break; // past the table's end
+        }
+        // SAFETY: `table` covers RES_MAX descriptors; one descriptor
+        // (48 bytes) fits by the capacity check.
+        let dst = unsafe { core::slice::from_raw_parts_mut(table.add(n * boot::RES_DESC_SIZE), boot::RES_DESC_SIZE) };
+        match boot::query_into(sel, dst) {
+            SysResult::Ok(copied) if copied >= boot::RES_DESC_SIZE => n += 1,
+            _ => break,
+        }
+    }
+    // SAFETY: the single writer (this function) just finished.
+    unsafe { *count = n };
+    n
+}
+
+/// The scanned table as a slice (the discovery's read-only view).
+fn resource_table() -> &'static [ResDesc] {
+    // SAFETY: written once by `scan_resource_table` before any read;
+    // no writer exists afterwards.
+    unsafe {
+        let count = core::ptr::addr_of!(RES_COUNT).read();
+        core::slice::from_raw_parts(core::ptr::addr_of!(RES_TABLE) as *const ResDesc, count)
+    }
+}
+
+/// The root's own cap of one resource-table record (BOOT_CAP_LOOKUP by
+/// the descriptor's key). PCI functions are not in the table: SRV.Dev
+/// walks ECAM and claims their BARs and lines itself.
+fn resource_cap(descriptor: &ResDesc) -> Option<CapHandle> {
+    boot::lookup_resource(descriptor)
+}
+
+// ---------------------------------------------------------------------------
+// The discovered world
+// ---------------------------------------------------------------------------
+
+/// One discovered seed span (a frame range plus its geometry).
+#[derive(Clone, Copy)]
+struct Span {
+    cap: CapHandle,
+    /// The span's physical base (the tranche badge word).
+    phys: u64,
+    /// The span's page count (the tranche aux word).
+    pages: u64,
+}
+
+/// Everything the boot and the keeper run on.
+struct World {
+    group: CapHandle,
+    self_as: CapHandle,
+    pool: Option<CapHandle>,
+    /// The root's supervision channel (created, owned): every child's
+    /// fault vector and death word lands here.
+    supervision: CapHandle,
+    hpet: Option<Span>,
+    ecam: Option<Span>,
+    ecam_bus_lo: u8,
+    timer_irq: Option<(CapHandle, u64)>,
+    /// The raised children's doorbell channels, by boot-set index
+    /// (the service doors' mint sources — the spawner keeps every
+    /// endpoint, the composition mints the clients' sender refs). Sized
+    /// for the biggest stand's table (the guest-a 11) with room to
+    /// grow.
+    doors: [Option<CapHandle>; MAX_BOOT_SET],
+    /// Platform devices (devid with the platform bit): every record,
+    /// matched to drivers by PnP-ID — never by address.
+    platform: [Option<PlatRes>; MAX_PLATFORM],
+    /// The boot framebuffer (the `RES_FB` record: the root's REF, the
+    /// geometry flags word, the span's pages) — the console's grant.
+    framebuffer: Option<(CapHandle, u64, u64)>,
+    children: Children,
+    policy: Policy,
+    /// The next child's supervision badge (nonzero, never reused).
+    next_badge: u64,
+}
+
+/// Resolves the root's seed caps and device resources by their boot keys.
+fn discover_world() -> Option<World> {
+    let group = boot::lookup_seed(abi::BOOT_CAP_ROOT_GROUP)?;
+    let self_as = boot::lookup_seed(abi::BOOT_CAP_SELF_AS)?;
+    let table = resource_table();
+    let pool = boot::lookup_seed(abi::BOOT_CAP_ROOT_POOL);
+
+    let span_of = |badge: u64| -> Option<Span> {
+        let d = table
+            .iter()
+            .find(|d| d.badge == badge && d.kind == boot::RES_MMIO)?;
+        Some(Span {
+            cap: resource_cap(d)?,
+            phys: d.phys,
+            pages: d.len.div_ceil(0x1000),
+        })
+    };
+    let hpet = span_of(boot::badge::HPET);
+    let ecam = span_of(boot::badge::ECAM);
+    let ecam_bus_lo = table.iter().find(|d| d.badge == boot::badge::ECAM).map_or(0, |d| (d.flags >> 48) as u8);
+
+    // HPET's legacy replacement line follows the MADT IRQ0 override.
+    let timer_irq = table.iter()
+        .find(|d| d.kind == boot::RES_IRQ && d.badge == boot::badge::HPET)
+        .and_then(|d| Some((resource_cap(d)?, d.phys)));
+
+    // The supervision channel: the root's own receiver.
+    let supervision = match ipc::ipc_channel_create(spawn::DOORBELL_CAPACITY) {
+        SysResult::Ok(h) => CapHandle(h),
+        SysResult::Err(_) => CapHandle(0), // the keeper loop's own loud death
+    };
+
+    // Platform devices: every record with the platform devid bit, its
+    // own boot cap beside it. The roles' drivers find their windows by
+    // PnP-ID here (`BootRole::Platform`), the addresses stay the
+    // firmware's word.
+    let mut platform: [Option<PlatRes>; MAX_PLATFORM] = [None; MAX_PLATFORM];
+    let mut plat_n = 0usize;
+    for d in table {
+        let Some((eisa, _uid)) = d.platform() else { continue };
+        let Some(cap) = resource_cap(d) else { continue };
+        if plat_n == MAX_PLATFORM {
+            say(b"init: platform records past budget");
+            break;
+        }
+        platform[plat_n] = Some(PlatRes {
+            eisa,
+            kind: d.kind,
+            cap,
+            phys: d.phys,
+            len: d.len,
+            aux: d.plat_aux(),
+        });
+        plat_n += 1;
+    }
+
+    // The boot framebuffer: one RES_FB record when the firmware had GOP.
+    let framebuffer = table
+        .iter()
+        .find(|d| d.kind == boot::RES_FB)
+        .and_then(|d| {
+            // aux: the span's pages, the height in rows above bit 32.
+            let pitch = (d.flags >> boot::RES_FB_PITCH_SHIFT) & 0xFFFF;
+            let rows = if pitch == 0 { 0 } else { d.len / (pitch * 4) };
+            resource_cap(d).map(|cap| (cap, d.flags, d.len.div_ceil(0x1000) | rows << 32))
+        });
+
+    Some(World {
+        group,
+        self_as,
+        pool,
+        supervision,
+        hpet,
+        ecam,
+        ecam_bus_lo,
+        timer_irq,
+        doors: [const { None }; MAX_BOOT_SET],
+        platform,
+        framebuffer,
+        children: Children::new(),
+        policy: Policy::default(),
+        next_badge: 1,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The kernel-effect seam: the spawn path's syscalls (LoaderSys +
+// SupervisorSys over the vendored nomad wrappers)
+// ---------------------------------------------------------------------------
+
+/// The real adapter: nomad syscalls against the root's own owned seed
+/// caps (the one process the kernel provisions directly — every kind
+/// below is `Owned`, unlike the tranche-conveyed refs a spawned server
+/// holds).
+struct RealSys {
+    auth_group: CapHandle,
+    pool: CapHandle,
+    self_as: CapHandle,
+}
+
+fn checked(res: SysResult) -> Result<usize, u32> {
+    match res {
+        SysResult::Ok(v) => Ok(v),
+        SysResult::Err(c) => Err(c),
+    }
+}
+
+impl LoaderSys for RealSys {
+    fn as_create(&mut self, group: CapHandle) -> Result<CapHandle, u32> {
+        checked(nomad::mem::as_create(group, CapKind::Owned)).map(CapHandle)
+    }
+
+    fn anon_window(&mut self, va: u64, len: u64) -> Result<(), u32> {
+        let rw = Rights::READ.union(Rights::WRITE);
+        checked(nomad::mem::mem_anon(self.pool, CapKind::Owned, self.self_as, CapKind::Owned, va as usize, len as usize, rw))
+            .map(|_| ())
+    }
+
+    fn anon_into_child(&mut self, as_cap: CapHandle, va: u64, len: u64, rights: Rights) -> Result<(), u32> {
+        checked(nomad::mem::mem_anon(self.pool, CapKind::Owned, as_cap, CapKind::Owned, va as usize, len as usize, rights))
+            .map(|_| ())
+    }
+
+    fn move_into_child(&mut self, win: u64, as_cap: CapHandle, va: u64, len: u64, rights: Rights) -> Result<(), u32> {
+        checked(nomad::mem::mem_move_all(
+            self.self_as,
+            CapKind::Owned,
+            as_cap,
+            CapKind::Owned,
+            win as usize,
+            va as usize,
+            len as usize,
+            rights,
+        ))
+        .map(|_| ())
+    }
+
+    fn unmap_window(&mut self, va: u64, len: u64) -> Result<(), u32> {
+        checked(nomad::mem::mem_unmap(self.self_as, va as usize, len as usize)).map(|_| ())
+    }
+
+    fn window_slice(&mut self, va: u64, len: u64) -> &'static mut [u8] {
+        // SAFETY: the loader's contract — `va..va+len` is a live
+        // window this adapter just mapped (map_window), exclusive to
+        // the loader for the call's duration.
+        unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len as usize) }
+    }
+
+    fn mint_into(
+        &mut self,
+        child_as: CapHandle,
+        src: CapHandle,
+        src_kind: CapKind,
+        rights: Rights,
+        badge: u64,
+    ) -> Result<u64, u32> {
+        checked(nomad::cap::cap_mint_into(
+            child_as,
+            CapKind::Owned,
+            src,
+            src_kind,
+            rights,
+            badge as usize,
+        ))
+        .map(|h| h as u64)
+    }
+
+    fn task_create(&mut self, as_cap: CapHandle) -> Result<CapHandle, u32> {
+        checked(nomad::task::task_create(as_cap, CapKind::Owned)).map(CapHandle)
+    }
+
+    fn task_ctx_create(&mut self, tcb: CapHandle, prio: usize) -> Result<CapHandle, u32> {
+        checked(nomad::task::task_ctx_create(tcb, CapKind::Owned, prio)).map(CapHandle)
+    }
+
+    fn task_ctx_regs(
+        &mut self,
+        ctx: CapHandle,
+        entry: u64,
+        stack: u64,
+        arg0: u64,
+        arg1: u64,
+    ) -> Result<(), u32> {
+        checked(nomad::task::task_ctx_regs(
+            ctx,
+            CapKind::Owned,
+            entry as usize,
+            stack as usize,
+            arg0 as usize,
+            arg1 as usize,
+        ))
+        .map(|_| ())
+    }
+
+    fn task_tls(&mut self, ctx: CapHandle, tp: u64) -> Result<(), u32> {
+        checked(nomad::task::task_tls(ctx, CapKind::Owned, tp as usize)).map(|_| ())
+    }
+
+    fn task_start(&mut self, ctx: CapHandle) -> Result<(), u32> {
+        checked(nomad::task::task_start(ctx, CapKind::Owned)).map(|_| ())
+    }
+}
+
+impl SupervisorSys for RealSys {
+    fn channel_create(&mut self, capacity: usize) -> Result<CapHandle, u32> {
+        checked(ipc::ipc_channel_create(capacity)).map(CapHandle)
+    }
+
+    fn fault_bind(&mut self, ctx: CapHandle, target: CapHandle, badge: u64) -> Result<(), u32> {
+        checked(nomad::task::task_fault_bind(
+            ctx,
+            CapKind::Owned,
+            target,
+            CapKind::Owned,
+            badge as usize,
+        ))
+        .map(|_| ())
+    }
+
+    fn exit_bind(&mut self, ctx: CapHandle, target: CapHandle, badge: u64) -> Result<(), u32> {
+        checked(nomad::task::task_exit_bind(
+            ctx,
+            CapKind::Owned,
+            target,
+            CapKind::Owned,
+            badge as usize,
+        ))
+        .map(|_| ())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The boot: raise the bundle
+// ---------------------------------------------------------------------------
+
+/// The birthright grants for one boot-set entry (source handles are
+/// the root's own seed caps; the loader mints them into the child,
+/// narrowed by role). `None` when the entry's span is missing from the
+/// machine — a loud skip, never a guess.
+fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<[Option<Entry>; GRANTS_MAX]> {
+    let pool = world.pool?;
+    let role = entry.role;
+    let mut grants: [Option<Entry>; GRANTS_MAX] = [None; GRANTS_MAX];
+    let mut n = 0;
+    let push = |grants: &mut [Option<Entry>; GRANTS_MAX], n: &mut usize, e: Entry| {
+        grants[*n] = Some(e);
+        *n += 1;
+    };
+    // The parent lane: the child reports to the root through this ref
+    // (its badge is the child's identity — the doorbell-badge rule).
+    push(
+        &mut grants,
+        &mut n,
+        Entry {
+            kind: tranche::ROLE_PARENT,
+            handle: world.supervision.0 as u64,
+            badge,
+            aux: 0,
+        },
+    );
+    push(
+        &mut grants,
+        &mut n,
+        Entry {
+            // The device manager re-derives its pool for every driver
+            // it spawns (the load purse, the DMA fund): a delegable
+            // grant. Every other child just draws.
+            kind: if matches!(role, BootRole::Dev | BootRole::Console) {
+                tranche::ROLE_POOL | tranche::GRANT_DELEGATE
+            } else {
+                tranche::ROLE_POOL
+            },
+            handle: pool.0 as u64,
+            badge: 0,
+            aux: 0,
+        },
+    );
+    match role {
+        BootRole::Timer => {
+            if let Some(rtc) = door_of(world, BootRole::Platform { hid: boot::plat::RTC_CMOS }) {
+                push(&mut grants, &mut n, service_grant(rtc, platabi::RTC_SERVICE_BRAND, 0));
+            }
+            let hpet = world.hpet?;
+            let (irq, gsi) = world.timer_irq?;
+            push(
+                &mut grants,
+                &mut n,
+                Entry {
+                    kind: tranche::ROLE_MMIO,
+                    handle: hpet.cap.0 as u64,
+                    badge: hpet.phys,
+                    aux: hpet.pages,
+                },
+            );
+            push(
+                &mut grants,
+                &mut n,
+                Entry {
+                    kind: tranche::ROLE_IRQ,
+                    handle: irq.0 as u64,
+                    badge: gsi,
+                    aux: 0,
+                },
+            );
+        }
+        BootRole::Dev => {
+            // The device manager's authority: the root task group
+            // (RESOURCE_CLAIM of the PCI BARs and lines, the drivers'
+            // AS_CREATE) and the whole ECAM window (the walk, the
+            // DEVICE_REGISTER gate, the drivers' function pages). No
+            // window — no PCI on this machine: a loud skip.
+            push(
+                &mut grants,
+                &mut n,
+                Entry {
+                    kind: tranche::ROLE_GROUP,
+                    handle: world.group.0 as u64,
+                    badge: 0,
+                    aux: 0,
+                },
+            );
+            let ecam = world.ecam?;
+            push(
+                &mut grants,
+                &mut n,
+                Entry {
+                    // Delegable: Dev slices one function page per
+                    // driver out of it (MEM_SLICE wants MINT, the mint
+                    // into the child TRANSFER).
+                    kind: tranche::ROLE_MMIO | tranche::GRANT_DELEGATE,
+                    handle: ecam.cap.0 as u64,
+                    badge: ecam.phys,
+                    aux: tranche::ecam_aux(ecam.pages, world.ecam_bus_lo, 0),
+                },
+            );
+            // The manifests and the driver images (`devf`): SRV.FS
+            // rides earlier in the boot order — a missing door is a
+            // wiring bug, refused loudly.
+            let fs_door = door_of(world, BootRole::SrvFs)?;
+            push(&mut grants, &mut n, service_grant(fs_door, devabi::DEV_BRAND_FS, 0));
+            // The FS media lane Dev re-grants (WRITE only) to the
+            // drivers whose manifest says `<media/>`: storage
+            // controllers announce their media to SRV.FS. Delegable —
+            // Dev holds it only to mint it onward.
+            push(&mut grants, &mut n, Entry {
+                kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE,
+                ..service_grant(fs_door, fs::FS_MEDIA_BRAND, 0)
+            });
+            // The failure budget's decay clock — optional.
+            if let Some(timer_door) = door_of(world, BootRole::Timer) {
+                push(&mut grants, &mut n, service_grant(timer_door, timerabi::TIMER_SERVICE_BRAND, 0));
+            }
+            // The platform providers Init spawned: the catalog serves
+            // them next to the PCI functions (`rtc0`, `power0`).
+            // Delegable — Dev mints every client cap from the door
+            // (MINT) — and badged with the clients' brand (the kernel
+            // keeps it through Dev's mints); aux = the provider flag |
+            // the class.
+            for (hid, class, brand) in [
+                (boot::plat::RTC_CMOS, devabi::DEV_CLASS_RTC, platabi::RTC_SERVICE_BRAND),
+                (boot::plat::ACPI_POWER, devabi::DEV_CLASS_POWER, platabi::POWER_SERVICE_BRAND),
+                (boot::plat::PS2_KBD, devabi::DEV_CLASS_INPUT, inputabi::ps2::SOURCE_BRAND),
+            ] {
+                if let Some(door) = door_of(world, BootRole::Platform { hid }) {
+                    let mut entry = service_grant(
+                        door,
+                        brand,
+                        devabi::DEV_GRANT_PROVIDER | class as u64,
+                    );
+                    entry.kind |= tranche::GRANT_DELEGATE;
+                    push(&mut grants, &mut n, entry);
+                }
+            }
+            // The config page: the manifest paths and the claim door's
+            // brands — required (without it Dev knows no driver).
+            let facts = facts_page(pool, world.self_as, entry.facts?)?;
+            push(
+                &mut grants,
+                &mut n,
+                Entry {
+                    kind: tranche::ROLE_CONFIG,
+                    handle: facts.0 as u64,
+                    badge: 0,
+                    aux: 1,
+                },
+            );
+        }
+        BootRole::SrvNet => {
+            // The module facts page: a fresh pool frame carrying the
+            // bundled VarTable (the srv-fs discipline — drawn, copied,
+            // minted READ into the child's tranche).
+            let facts = facts_page(pool, world.self_as, entry.facts?)?;
+            push(
+                &mut grants,
+                &mut n,
+                Entry {
+                    kind: tranche::ROLE_MODULE,
+                    handle: facts.0 as u64,
+                    badge: 0,
+                    aux: 1,
+                },
+            );
+            // The timer door (`tsrv`): the loop's clock word — the
+            // net stack's own composition. Absent is honest (the
+            // yield-poll degrade, the module docs' own fallback).
+            if let Some(timer_door) = door_of(world, BootRole::Timer) {
+                push(&mut grants, &mut n, service_grant(timer_door, timerabi::TIMER_SERVICE_BRAND, 0));
+            }
+            // SRV.Dev's door (`devs`): CLAIM_CLASS(net) spawns the
+            // NIC driver. The boot order raises dev before srv-net; a
+            // missing door leaves srv-net's own claim refusal as the
+            // honest word.
+            if let Some(dev_door) = door_of(world, BootRole::Dev) {
+                push(&mut grants, &mut n, service_grant(dev_door, devabi::DEV_BRAND_SERVICE, 0));
+            }
+        }
+        BootRole::SrvFs => {
+            push(&mut grants, &mut n, Entry {
+                kind: tranche::ROLE_FS_SESSION_MINT | tranche::GRANT_DELEGATE,
+                handle: 0,
+                badge: 0,
+                aux: 0,
+            });
+            // The FS chain's own server (the attribute round's wiring):
+            // the timer door — optional, the same honest degrade
+            // srv-net's own timer grant carries (the synthetic tick
+            // stands in). The root ConstFs carries the default mount
+            // table and /tmp RamFs carries writable scratch files.
+            if let Some(timer_door) = door_of(world, BootRole::Timer) {
+                push(&mut grants, &mut n, service_grant(timer_door, timerabi::TIMER_SERVICE_BRAND, 0));
+            }
+            // The boot files (the srv-fs mode-1 world): the config page
+            // names them (`fs.file.N`/`fs.len.N`), one READ|MAP module
+            // window per file follows in the same order. An entry
+            // without files serves the bundled mount table alone.
+            if let Some(names) = entry.facts {
+                let facts = facts_page(pool, world.self_as, names)?;
+                push(
+                    &mut grants,
+                    &mut n,
+                    Entry {
+                        kind: tranche::ROLE_CONFIG,
+                        handle: facts.0 as u64,
+                        badge: 0,
+                        aux: 1,
+                    },
+                );
+                for bytes in entry.modules {
+                    if n == GRANTS_MAX {
+                        return None; // a file past the budget: refuse, never truncate
+                    }
+                    let (frame, pages) = module_frames(pool, world.self_as, bytes)?;
+                    push(
+                        &mut grants,
+                        &mut n,
+                        Entry {
+                            kind: tranche::ROLE_MODULE,
+                            handle: frame.0 as u64,
+                            badge: 0,
+                            aux: pages,
+                        },
+                    );
+                }
+            }
+        }
+        #[cfg(feature = "guest-usb")]
+        BootRole::Usb => {
+            let door = door_of(world, BootRole::SrvFs)?;
+            for grant in usb_grants(world)? {
+                push(&mut grants, &mut n, grant);
+            }
+            push(&mut grants, &mut n, service_grant(door, fs::FS_MEDIA_BRAND, 0));
+        }
+        BootRole::SrvPerm => {
+            // The authorization server's config page — REQUIRED (the
+            // gate's own reader refuses a tranche without it; an entry
+            // without a facts page refuses its grant loudly, never
+            // spawns a server that cannot boot).
+            let facts = facts_page(pool, world.self_as, entry.facts?)?;
+            push(
+                &mut grants,
+                &mut n,
+                Entry {
+                    kind: tranche::ROLE_CONFIG,
+                    handle: facts.0 as u64,
+                    badge: 0,
+                    aux: 1,
+                },
+            );
+        }
+        BootRole::SrvExec => {
+            // The application loader: the root task-group cap (the
+            // children's `AS_CREATE` authority — the loader mints the
+            // child its own ref, rights by role) and SRV.Perm's door
+            // under the gate's `pgsv` brand (the consult's lane).
+            push(
+                &mut grants,
+                &mut n,
+                Entry {
+                    kind: tranche::ROLE_GROUP,
+                    handle: world.group.0 as u64,
+                    badge: 0,
+                    aux: 0,
+                },
+            );
+            push(&mut grants, &mut n, Entry {
+                kind: tranche::ROLE_DOOR_MINT | tranche::GRANT_DELEGATE,
+                handle: 0,
+                badge: 0,
+                aux: 0,
+            });
+            let perm_door = door_of(world, BootRole::SrvPerm)?;
+            push(&mut grants, &mut n, service_grant(perm_door, permabi::PM_GATE_BRAND, 0));
+        }
+        BootRole::SrvAuth | BootRole::Authrem | BootRole::Kdcref => {
+            // The remote round's servers: the config facts page plus
+            // the net plane's connect grant (NET_SERVICE_BRAND — the
+            // brief's own wiring words) and the pool (the datagram
+            // frames).
+            let facts = facts_page(pool, world.self_as, entry.facts?)?;
+            push(
+                &mut grants,
+                &mut n,
+                Entry {
+                    kind: tranche::ROLE_CONFIG,
+                    handle: facts.0 as u64,
+                    badge: 0,
+                    aux: 1,
+                },
+            );
+            // The net plane: the remote sources' road. A stand without
+            // srv-net (the console guest's local store) grants none —
+            // srv-auth refuses a remote source without it, loudly.
+            if let Some(net_door) = door_of(world, BootRole::SrvNet) {
+                push(&mut grants, &mut n, service_grant(net_door, netsockabi::NET_SERVICE_BRAND, 0));
+            }
+        }
+        BootRole::SrvInput => {
+            // Mint authority over its own door: the badged source refs
+            // it hands the drivers, the catalog's SUBSCRIBE sender.
+            push(&mut grants, &mut n, Entry {
+                kind: tranche::ROLE_DOOR_MINT | tranche::GRANT_DELEGATE,
+                handle: 0,
+                badge: 0,
+                aux: 0,
+            });
+            // The catalog's door: CLAIM_CLASS(input) walks the input
+            // providers (the PS/2 keyboard here).
+            let dev_door = door_of(world, BootRole::Dev)?;
+            push(&mut grants, &mut n, service_grant(dev_door, devabi::DEV_BRAND_SERVICE, 0));
+        }
+        BootRole::Console => {
+            // The boot framebuffer: required (no screen, no console).
+            let (fb, geometry, pages) = world.framebuffer?;
+            push(
+                &mut grants,
+                &mut n,
+                Entry { kind: tranche::ROLE_DISPLAY, handle: fb.0 as u64, badge: geometry, aux: pages },
+            );
+            // srv-input: the seat admin, and two owner caps (the
+            // SEAT_ASSIGN conveys one away; the other opens the seat).
+            let input = door_of(world, BootRole::SrvInput)?;
+            push(&mut grants, &mut n, service_grant(input, inputabi::INPUT_ROLE_SEAT_ADMIN, 0));
+            push(&mut grants, &mut n, service_grant(input, inputabi::INPUT_ROLE_OWNER, 0));
+            push(&mut grants, &mut n, service_grant(input, inputabi::INPUT_ROLE_OWNER, 0));
+            push(&mut grants, &mut n, service_grant(input, inputabi::INPUT_ROLE_SAS, 0));
+            let fs = door_of(world, BootRole::SrvFs)?;
+            let mut console_fs = service_grant(fs, fs::FS_SERVICE_BRAND, 0);
+            console_fs.kind |= tranche::GRANT_DELEGATE;
+            push(&mut grants, &mut n, console_fs);
+            let exec = door_of(world, BootRole::SrvExec)?;
+            push(&mut grants, &mut n, service_grant(exec, permabi::PM_SERVICE_BRAND, 0));
+            let auth = door_of(world, BootRole::SrvAuth)?;
+            push(&mut grants, &mut n, service_grant(auth, authabi::AUTH_SERVICE_BRAND, 0));
+            if let Some(timer_door) = door_of(world, BootRole::Timer) {
+                push(&mut grants, &mut n, service_grant(timer_door, timerabi::TIMER_SERVICE_BRAND, 0));
+            }
+        }
+        BootRole::SmokeAuth => {
+            // The smoke's two doors: srv-auth's (`asrv` — the LOGON's
+            // road) and SRV.Dev's (`devs` — CLAIM_CLASS(stream) raises
+            // the serial driver, the marker's road).
+            let auth_door = door_of(world, BootRole::SrvAuth)?;
+            push(&mut grants, &mut n, service_grant(auth_door, authabi::AUTH_SERVICE_BRAND, 0));
+            let dev_door = door_of(world, BootRole::Dev)?;
+            push(&mut grants, &mut n, service_grant(dev_door, devabi::DEV_BRAND_SERVICE, 0));
+            // The platform roles (optional — a machine without them
+            // still runs the smoke): the wall clock for the verdict's
+            // timestamp, the power role for the stand's clean exit.
+            if let Some(rtc) = door_of(world, BootRole::Platform { hid: boot::plat::RTC_CMOS }) {
+                push(&mut grants, &mut n, service_grant(rtc, platabi::RTC_SERVICE_BRAND, 0));
+            }
+            if let Some(power) = door_of(world, BootRole::Platform { hid: boot::plat::ACPI_POWER }) {
+                push(&mut grants, &mut n, service_grant(power, platabi::POWER_SERVICE_BRAND, 0));
+            }
+        }
+        #[cfg(feature = "toolchain-smoke")]
+        BootRole::RustSmoke | BootRole::RustStdSmoke => {}
+        #[cfg(feature = "toolchain-smoke")]
+        BootRole::ZigSmoke => {
+            let fs_door = door_of(world, BootRole::SrvFs)?;
+            let scoped_fs = u64::from_le_bytes(*b"fseszig\0");
+            push(&mut grants, &mut n, service_grant(fs_door, scoped_fs, 0));
+        }
+        BootRole::CSmoke => {
+            // The C runtime's one door: SRV.FS (`fses`) for stdio's
+            // files.
+            let fs_door = door_of(world, BootRole::SrvFs)?;
+            push(&mut grants, &mut n, service_grant(fs_door, fs::FS_SERVICE_BRAND, 0));
+        }
+        BootRole::Platform { hid } => {
+            // Every record of the device (windows, lines): the driver
+            // reads the role of each from the extra word riding `aux`
+            // bits 48..64 (`Entry::plat_aux`). No record — the machine
+            // has no such device: a loud skip, never a guess.
+            let mut any = false;
+            for r in world.platform.iter().flatten().filter(|r| r.eisa == hid) {
+                let kind = match r.kind {
+                    boot::RES_IOPORT => tranche::ROLE_IOPORT,
+                    boot::RES_MMIO => tranche::ROLE_MMIO,
+                    boot::RES_IRQ => tranche::ROLE_IRQ,
+                    _ => continue,
+                };
+                if n == GRANTS_MAX {
+                    break;
+                }
+                let span = if r.kind == boot::RES_MMIO { r.len.div_ceil(0x1000) } else { r.len };
+                push(
+                    &mut grants,
+                    &mut n,
+                    Entry {
+                        kind,
+                        handle: r.cap.0 as u64,
+                        badge: r.phys,
+                        aux: span | (u64::from(r.aux) << tranche::PLAT_AUX_SHIFT),
+                    },
+                );
+                any = true;
+            }
+            if !any {
+                return None;
+            }
+        }
+    }
+    let _ = n;
+    Some(grants)
+}
+
+/// The raised child's doorbell channel of one role (the service
+/// doors' mint sources — the boot order guarantees the door exists
+/// before its clients' entries).
+#[cfg(feature = "guest-usb")]
+fn usb_grants(world: &World) -> Option<[Entry; 3]> {
+    use pci::ConfigWindow;
+
+    const ECAM_VA: u64 = 0x0000_0002_7000_0000;
+
+    let ecam = world.ecam?;
+    let lo = world.ecam_bus_lo;
+    let buses = ecam.pages / 256;
+    let hi = u8::try_from(u64::from(lo) + buses.checked_sub(1)?).ok()?;
+    let rw = Rights::READ.union(Rights::WRITE);
+    if !matches!(
+        nomad::mem::mem_map(ecam.cap, CapKind::Owned, world.self_as, CapKind::Owned,
+            ECAM_VA as usize, rw),
+        SysResult::Ok(_)
+    ) {
+        return None;
+    }
+    let mut window = pci::EcamWindow {
+        base: ECAM_VA - (u64::from(lo) << 20),
+        bus_range: hi,
+    };
+    let mut found = None;
+    let _ = pci::visit_functions(&window, lo, hi, |info| {
+        if info.is_endpoint() && info.class_code == 0x0c0330 && found.is_none() {
+            found = Some(info);
+        }
+        Ok::<(), ()>(())
+    });
+    let bar = found.and_then(|info| {
+        let (bus, dev, fun) = (info.bus, info.device, info.function);
+        let command = window.read32(bus, dev, fun, 4) & 0xffff;
+        window.write32(bus, dev, fun, 4, command & !7);
+        let bar = pci::bar::bars(&mut window, bus, dev, fun)[0];
+        // Leave PCI bus mastering off until drv-usb has its DMA domain.
+        window.write32(bus, dev, fun, 4, command & !u32::from(pci::COMMAND_BUS_MASTER));
+        bar
+    });
+    let _ = nomad::mem::mem_unmap(world.self_as, ECAM_VA as usize, ecam.pages as usize * 4096);
+    let Some(info) = found else {
+        say(b"init: xHCI function absent");
+        return None;
+    };
+    let Some(bar) = bar else {
+        say(b"init: xHCI BAR0 absent");
+        return None;
+    };
+    if bar.space != pci::BarSpace::Memory
+        || !bar.base.is_multiple_of(4096)
+        || !bar.size.is_power_of_two()
+        || !(4096..=16 * 1024 * 1024).contains(&bar.size)
+    {
+        say(b"init: invalid xHCI BAR0");
+        return None;
+    }
+
+    let claim = |base, bytes| match nomad::resources::claim(world.group, CapKind::Owned,
+        boot::RES_MMIO, base, bytes, boot::RES_R | boot::RES_W | boot::RES_CACHE_UC) {
+        SysResult::Ok(handle) => Some(Entry {
+            kind: tranche::ROLE_MMIO,
+            handle: handle as u64,
+            badge: base,
+            aux: bytes / 4096,
+        }),
+        SysResult::Err(code) => {
+            let mut msg = *b"init: USB claim XXXXXXXX = XXXX";
+            hex_into(&mut msg[16..24], base);
+            hex_into(&mut msg[27..31], code as u64);
+            say(&msg);
+            None
+        }
+    };
+    let config_base = ecam.phys + pci::EcamWindow::function_offset(info.bus - lo, info.device, info.function);
+    let bar = claim(bar.base, bar.size)?;
+    let bdf = nomad::dma::bdf(u64::from(info.bus), u64::from(info.device), u64::from(info.function));
+    let device = match nomad::dma::device_register(ecam.cap, CapKind::Owned, bdf) {
+        SysResult::Ok(handle) => Entry {
+            kind: tranche::ROLE_DEVICE,
+            handle: handle as u64,
+            badge: bdf as u64,
+            aux: 0,
+        },
+        SysResult::Err(code) => {
+            let mut msg = *b"init: USB register failed XXXX";
+            hex_into(&mut msg[26..30], code as u64);
+            say(&msg);
+            return None;
+        }
+    };
+    let config = match nomad::mem::mem_slice(ecam.cap, CapKind::Owned, config_base as usize, 4096) {
+        SysResult::Ok(handle) => Entry {
+            kind: tranche::ROLE_MMIO | tranche::GRANT_FROM_REF,
+            handle: handle as u64,
+            badge: config_base,
+            aux: 1,
+        },
+        SysResult::Err(_) => {
+            say(b"init: cannot slice xHCI config");
+            return None;
+        }
+    };
+    Some([bar, config, device])
+}
+
+fn door_of(world: &World, want: BootRole) -> Option<CapHandle> {
+    BOOT_SET
+        .iter()
+        .position(|e| e.role == want)
+        .and_then(|index| world.doors.get(index).copied().flatten())
+}
+
+/// The boot-set table this composition can raise (the doors array's
+/// own bound — the biggest stand's table plus room to grow).
+const MAX_BOOT_SET: usize = 16;
+
+/// One child's grant budget besides the doorbell (the spawn staging
+/// holds one more): PARENT + POOL + a platform block's windows, a
+/// client's doors, or SRV.FS's config page and its boot files (one
+/// module window per file: the console stand carries 27). The tranche
+/// page itself holds ~127 entries.
+pub(crate) const GRANTS_MAX: usize = 39;
+
+/// The platform devices' records this composition hands out (all
+/// windows/lines of every PnP-ID'd device the table describes).
+const MAX_PLATFORM: usize = 16;
+
+/// One platform resource: the record and the root's own cap of it.
+#[derive(Clone, Copy)]
+struct PlatRes {
+    eisa: u32,
+    kind: u64,
+    cap: CapHandle,
+    phys: u64,
+    len: u64,
+    aux: u16,
+}
+
+/// The loader mints a badged sender directly from init's owned doorbell.
+fn service_grant(door: CapHandle, brand: u64, aux: u64) -> Entry {
+    Entry {
+        kind: tranche::ROLE_SERVICE,
+        handle: door.0 as u64,
+        badge: brand,
+        aux,
+    }
+}
+
+/// The facts-page scratch window (the draw/copy path's own VA — the
+/// init's space, clear of every fixed window the spawn path keeps).
+const FACTS_SCRATCH: u64 = 0x0000_0002_6000_0000;
+
+/// One facts page: a fresh order-0 frame drawn from the pool, the
+/// bundled VarTable's bytes copied in through the scratch window
+/// (map → copy → unmap), the frame's cap back (the composition mints
+/// it READ into the child's tranche — the srv-fs discipline: the
+/// child's window is the page's own whole grant, never a slice).
+fn facts_page(pool: CapHandle, self_as: CapHandle, bytes: &[u8]) -> Option<CapHandle> {
+    if bytes.is_empty() || bytes.len() > 4096 {
+        return None; // a facts page is exactly the page's own budget
+    }
+    let frame = match nomad::mem::mem_alloc_kind(pool, CapKind::Owned, 0) {
+        SysResult::Ok(h) => CapHandle(h),
+        SysResult::Err(_) => return None,
+    };
+    if let SysResult::Err(_) = nomad::mem::mem_map(
+        frame,
+        CapKind::Owned,
+        self_as,
+        CapKind::Owned,
+        FACTS_SCRATCH as usize,
+        Rights::READ.union(Rights::WRITE),
+    ) {
+        return None;
+    }
+    // SAFETY: the scratch window is init's own live RW mapping of the
+    // drawn frame (one page); the copy below is the page's own budget.
+    unsafe {
+        let window = core::slice::from_raw_parts_mut(FACTS_SCRATCH as *mut u8, 4096);
+        window[..bytes.len()].copy_from_slice(bytes);
+    }
+    let _ = nomad::mem::mem_unmap_kind(self_as, CapKind::Owned, FACTS_SCRATCH as usize, 4096);
+    Some(frame)
+}
+
+/// The boot-file scratch window (above the facts page's; one file at
+/// a time, unmapped after the copy).
+const MODULE_SCRATCH: u64 = 0x0000_0002_7000_0000;
+
+/// One boot file: a fresh contiguous run drawn from the pool, the
+/// bundled bytes copied in through the scratch window, the run's cap
+/// and page count back (the child's `ROLE_MODULE` aux word — srv-fs
+/// maps the window whole and serves `fs.len.N` bytes of it).
+fn module_frames(pool: CapHandle, self_as: CapHandle, bytes: &[u8]) -> Option<(CapHandle, u64)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let pages = (bytes.len() as u64).div_ceil(4096);
+    let order = nomad::loader::order_for(pages);
+    let frame = match nomad::mem::mem_alloc_kind(pool, CapKind::Owned, order) {
+        SysResult::Ok(h) => CapHandle(h),
+        SysResult::Err(_) => return None,
+    };
+    if let SysResult::Err(_) = nomad::mem::mem_map(
+        frame,
+        CapKind::Owned,
+        self_as,
+        CapKind::Owned,
+        MODULE_SCRATCH as usize,
+        Rights::READ.union(Rights::WRITE),
+    ) {
+        return None;
+    }
+    // SAFETY: the scratch window maps the whole drawn run (`1 << order`
+    // pages ≥ the file's); the copy stays inside the file's length.
+    unsafe {
+        let window = core::slice::from_raw_parts_mut(MODULE_SCRATCH as *mut u8, bytes.len());
+        window.copy_from_slice(bytes);
+    }
+    let _ = nomad::mem::mem_unmap_kind(
+        self_as,
+        CapKind::Owned,
+        MODULE_SCRATCH as usize,
+        (4096usize) << order,
+    );
+    Some((frame, 1u64 << order))
+}
+
+/// Raises one boot-set entry: plan the image, spawn through the
+/// pipeline, register the child. The refusal paths are loud (the log
+/// ring carries them; PORT.md's `SYS_LOG` gap).
+fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
+    let entry = &BOOT_SET[index];
+    // The USB stand registers its PCI function once. Recovery from a
+    // failed driver needs to revoke that domain before relaunching it.
+    #[cfg(feature = "guest-usb")]
+    let budget = if entry.role == BootRole::Usb { 0 } else { budget };
+    if entry.image.is_empty() {
+        let mut tag: [u8; 32] = *b"init: boot:        no image.....";
+        let name = entry.name.as_bytes();
+        let take = name.len().min(11);
+        tag[11..11 + take].copy_from_slice(&name[..take]);
+        say(&tag);
+        return None;
+    }
+    let Some(pool) = world.pool else {
+        say(b"init: no pool seed (PORT.md gap)");
+        return None;
+    };
+    let badge = world.next_badge;
+    let Some(grants) = grants_for(world, badge, entry) else {
+        let mut tag: [u8; 32] = *b"init: boot:        span absent..";
+        let name = entry.name.as_bytes();
+        let take = name.len().min(11);
+        tag[11..11 + take].copy_from_slice(&name[..take]);
+        say(&tag);
+        return None;
+    };
+    let grants = alloc_less::GrantList::pack(grants);
+
+    // The plan: the blob is a memory image linked for the loader's
+    // arena — the parser validates, the loader places.
+    let plan = match SpawnPlan::from_module(
+        entry.image,
+        nomad::loader::layout::IMAGE_BASE,
+        entry.image.len() as u64,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let mut tag: [u8; 32] = *b"init: plan refused code=XXXX....";
+            hex_into(&mut tag[23..27], e as u64);
+            say(&tag);
+            return None;
+        }
+    };
+
+    let auth = SpawnAuthority {
+        group: world.group,
+        pool,
+        self_as: world.self_as,
+        supervision: world.supervision,
+    };
+    let mut sys = RealSys {
+        auth_group: world.group,
+        pool,
+        self_as: world.self_as,
+    };
+    let _ = sys.auth_group;
+    let result = spawn::spawn(
+        &mut sys,
+        &auth,
+        &plan,
+        entry.image,
+        grants.as_slice(),
+        badge,
+        entry.prio,
+    );
+    for grant in grants.as_slice() {
+        if grant.kind & tranche::GRANT_FROM_REF != 0 {
+            let _ = nomad::cap::cap_destroy(CapHandle(grant.handle as usize));
+        }
+    }
+    match result {
+        Ok(spawned) => {
+            // The raised child's door: the service doors' mint source
+            // (the spawner keeps every endpoint — the composition's
+            // own rule). The door slot is the boot-set index's own.
+            if let Some(slot) = world.doors.get_mut(index) {
+                *slot = Some(spawned.doorbell);
+            }
+            let registered = world.children.add(Child {
+                badge,
+                ctx: spawned.ctx,
+                module: index as u16,
+                restarts_left: budget,
+            });
+            if registered.is_err() {
+                say(b"init: registry full - unkept...");
+                // The honest refusal: kill what cannot be kept.
+                let _ = nomad::task::task_kill(spawned.ctx, CapKind::Owned);
+                return None;
+            }
+            world.next_badge += 1;
+            let mut tag: [u8; 32] = *b"init: spawn:        badge=XX....";
+            let name = entry.name.as_bytes();
+            let take = name.len().min(10);
+            tag[11..11 + take].copy_from_slice(&name[..take]);
+            hex_into(&mut tag[28..30], badge);
+            say(&tag);
+            Some(spawned)
+        }
+        Err(e) => {
+            let code = match e {
+                SpawnError::Kernel(c) => c as u64,
+                SpawnError::BadPlan => 0x1000,
+                SpawnError::Budget => 0x1001,
+            };
+            let mut tag: [u8; 32] = *b"init: spawn refused code=XXXX...";
+            hex_into(&mut tag[26..30], code);
+            say(&tag);
+            None
+        }
+    }
+}
+
+/// Fixed-capacity grant packing (the boot binary runs allocation-free;
+/// the tranche page's own budget is ~127 entries, a birthright is a
+/// handful).
+mod alloc_less {
+    use nomad::tranche::Entry;
+
+    /// A packed grants list (the `None` padding squeezed out).
+    pub struct GrantList {
+        buf: [Entry; super::GRANTS_MAX],
+        len: usize,
+    }
+
+    impl GrantList {
+        /// Squeezes the `Option` padding out of the staged grants.
+        pub fn pack(staged: [Option<Entry>; super::GRANTS_MAX]) -> Self {
+            let mut buf = [Entry {
+                kind: 0,
+                handle: 0,
+                badge: 0,
+                aux: 0,
+            }; super::GRANTS_MAX];
+            let mut len = 0;
+            for e in staged.into_iter().flatten() {
+                buf[len] = e;
+                len += 1;
+            }
+            Self { buf, len }
+        }
+
+        /// The packed entries.
+        pub fn as_slice(&self) -> &[Entry] {
+            &self.buf[..self.len]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The keeper branch
+// ---------------------------------------------------------------------------
+
+/// The boot-set name of a module index (the log's word for a child).
+fn module_name(index: u16) -> &'static str {
+    BOOT_SET
+        .get(index as usize)
+        .map(|e| e.name)
+        .unwrap_or("child")
+}
+
+/// The x86-64 fault vector's human name (the log's why-word).
+fn fault_cause(vector: u64) -> &'static str {
+    match vector {
+        0 => "div0",
+        6 => "ill",
+        13 => "gp",
+        14 => "pf",
+        _ => "?",
+    }
+}
+
+/// Handles one supervision word: the fault branch (stop → info →
+/// verdict → kill → policy) or the exit branch (retire the entry).
+fn handle_supervision(world: &mut World, badge: u64, sup: Supervision) {
+    match sup {
+        Supervision::Fault { vector } => {
+            let Some(child) = world.children.by_badge(badge) else {
+                // An echo (the kill's own exit bind) or a foreign
+                // bind — not ours to serve.
+                return;
+            };
+            // The fault's voice: which child, why, where.
+            let mut tag: [u8; 32] = *b"flt:        id=XX why=... ......";
+            let name = module_name(child.module).as_bytes();
+            let take = name.len().min(8);
+            tag[5..5 + take].copy_from_slice(&name[..take]);
+            hex_into(&mut tag[19..21], badge);
+            let cause = fault_cause(vector).as_bytes();
+            let ctake = cause.len().min(3);
+            tag[26..26 + ctake].copy_from_slice(&cause[..ctake]);
+            say(&tag);
+            // The fault's detail (RIP and the access address) — the
+            // stopped task's own record, read while it is stopped.
+            let mut info = [0u8; abi::INFO_BUF_BYTES];
+            if let SysResult::Ok(_) = nomad::task::task_fault_info(
+                child.ctx,
+                CapKind::Owned,
+                info.as_mut_ptr() as usize,
+                info.len(),
+            ) {
+                let d = nomad::task::parse_fault_info(&info);
+                let mut raw: [u8; 32] = *b"flt: rip=XXXXXXXX addr=XXXXXXXX ";
+                hex_into(&mut raw[9..17], d.rip);
+                hex_into(&mut raw[23..31], d.addr);
+                say(&raw);
+            }
+            // The verdict (v1: uniformly reap) — RESUME_KILL closes
+            // the fault cycle; the kill path fires the child's exit
+            // bind (TASK_DEATH_KILL, an echo the retire below makes
+            // foreign).
+            match verdict(vector) {
+                FaultVerdict::Reap => {
+                    let _ = nomad::task::task_resume(
+                        child.ctx,
+                        CapKind::Owned,
+                        abi::RESUME_KILL,
+                        0,
+                    );
+                }
+                FaultVerdict::Resume => {
+                    // The pager round's seam — never answered in v1.
+                    let _ = nomad::task::task_resume(
+                        child.ctx,
+                        CapKind::Owned,
+                        abi::RESUME_CONTINUE,
+                        0,
+                    );
+                }
+            }
+            world.children.remove_by_badge(badge);
+            // The restart half: a crash with budget left re-raises
+            // the bundle entry (a fresh child, one notch lower).
+            match world.policy.on_crash(&child) {
+                CrashVerdict::Restart { module, budget } => {
+                    let mut tag: [u8; 32] = *b"init: restart mod=X budget=X....";
+                    tag[18] = b'0' + (module as u64 % 10) as u8;
+                    tag[27] = b'0' + budget % 10;
+                    say(&tag);
+                    if raise_entry(world, module, budget).is_none() {
+                        say(b"init: restart refused...........");
+                    }
+                }
+                CrashVerdict::Dead => {
+                    let mut tag: [u8; 32] = *b"init: child XX dead (budget)....";
+                    hex_into(&mut tag[13..15], badge);
+                    say(&tag);
+                }
+            }
+        }
+        Supervision::Exit { word } => {
+            // A deliberate exit (TASK_DEATH_EXIT | status) or the kill
+            // echo: the kernel's kill path already tore the task down
+            // — the keeper only retires the registry entry, never
+            // restarts (the exit was the child's own decision).
+            let Some(child) = world.children.by_badge(badge) else {
+                return;
+            };
+            let _ = child;
+            world.children.remove_by_badge(badge);
+            let status = word & ((1u64 << 60) - 1);
+            let mut tag: [u8; 32] = *b"init: exit task=XX code=XX......";
+            hex_into(&mut tag[16..18], badge);
+            hex_into(&mut tag[24..26], status);
+            say(&tag);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The loop
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+extern "C" fn _start(_arg0: usize, _arg1: usize) -> ! {
+    // Module 0 starts bare: no tranche (arg0 = 0), no self-AS handle
+    // (arg1 = 0) — the seed caps are the whole birthright, discovered
+    // below. Documented at PORT.md: the manifest ask.
+    say(b"init: root up (nomad module 0)");
+
+    // ---- the birthright ----
+    let scanned = scan_resource_table();
+    if scanned == 0 {
+        say(b"init: empty resource table");
+    }
+    let Some(mut world) = discover_world() else {
+        say(b"init: required seed cap absent");
+        nomad::task::task_exit(1);
+    };
+    if world.pool.is_none() {
+        say(b"init: root pool cap absent");
+    }
+    if world.supervision.0 == 0 {
+        say(b"init: supervision channel refused");
+        // The keeper without a channel is a brick: die loudly.
+        nomad::task::task_exit(1);
+    }
+
+    // ---- the boot bundle ----
+    let fresh_budget = world.policy.fresh_budget();
+    for index in 0..BOOT_SET.len() {
+        raise_entry(&mut world, index, fresh_budget);
+    }
+
+    // ---- the service door (the coordinator round's, honestly) ----
+    say(b"init: service door: coordinator round");
+
+    // ---- the keeper loop: one park point ----
+    loop {
+        let (res, badge) = ipc::ipc_recv(world.supervision, CapKind::Owned);
+        let word = match res {
+            SysResult::Ok(v) => v,
+            SysResult::Err(c) => {
+                // The root's own receiver died: the root's death (the
+                // module docs' stance).
+                let mut tag: [u8; 32] = *b"init: supervision recv XXXX.....";
+                hex_into(&mut tag[23..27], c as u64);
+                say(&tag);
+                nomad::task::task_exit(2);
+            }
+        };
+        handle_supervision(&mut world, badge, decode_supervision(word as u64));
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "mimoza-devabi"
+version = "0.1.0"
+edition.workspace = true
+description = "DEV_ABI v1 — the SRV.Dev protocol (docs/servers.md §6) plus the driver birthright contract: the client surface (ENUM/CLAIM/RELEASE/LOAD) and the grant layout every Dev-spawned driver discovers at its entry."
+
+[lib]
+name = "devabi"

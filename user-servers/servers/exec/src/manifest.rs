@@ -1,0 +1,512 @@
+//! The app manifest — the sidecar's text half, parsed fail-closed.
+//!
+//! The grammar is a **fixed shape**, far tighter than the dev plane's
+//! XML subset: one root, two child types, four attribute names total.
+//! The parser *is* the whitelist — every byte outside the grammar's
+//! alphabet refuses, so the XML attack surface (DOCTYPE, entities,
+//! character references, CDATA) is unreachable by construction, not
+//! by filtering. The signature's digest covers the manifest bytes
+//! (see [`policy`]): integrity is the cryptography's job, the parser
+//! only refuses what it cannot name.
+//!
+//! ```xml
+//! <?xml version="1.0"?>
+//! <app name="hello">
+//!   <grant service="fs"/>
+//!   <grant service="timer"/>
+//!   <lib name="libpng" pin="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"/>
+//! </app>
+//! ```
+//!
+//! * `app` (root, exactly one): `name` — `[a-z0-9._-]{1,31}`,
+//!   required, unique keys refused (no duplicate attributes);
+//! * `grant` (0..=8): `service` — one word of the closed dictionary
+//!   (`fs`/`net`/`timer`, [`permabi`]'s `service_slot`/`service_right`
+//!   the spelling's meaning); duplicates refuse (a doubled grant is a
+//!   lie about the app's shape);
+//! * `lib` (0..=16): `name` — the same name shape as the root's, then
+//!   `pin` — exactly 64 lowercase hex digits, **the content address**
+//!   (the SHA-256 the linker verifies the shared object against; the
+//!   store's entry is `/shared/<name>/<pin>`). Attribute order is
+//!   fixed: `name`, then `pin`. Duplicate names refuse (a doubled
+//!   lib ref is a lie; the same pin under two names is aliased data,
+//!   legal). **Not enforced yet**: the in-process loader resolves
+//!   `DT_NEEDED` as `/lib/<soname>` through the process's own FS
+//!   session; the intended rule — resolve only through this list, the
+//!   pin checked against the object's bytes, no ambient search path —
+//!   is open work (GAPS.md §4.5).
+//! * the optional prolog is exactly `<?xml version="1.0"?>`; every
+//!   other `<?`/`<!` construct rejects; single quotes reject; stray
+//!   text rejects; trailing bytes after the root's close reject.
+//!
+//! The sidecar's split: the **last 64 bytes are the signature**, the
+//! rest is the manifest text (NUL padding between them tolerated —
+//! the signer writes text, then pad, then the tail; the digest covers
+//! the NUL-trimmed text).
+
+use permabi::SIG_BYTES;
+
+/// The `name` attribute's length budget.
+pub const NAME_MAX: usize = 31;
+/// The grant children's budget.
+pub const GRANTS_MAX: usize = 8;
+/// The lib children's budget.
+pub const LIBS_MAX: usize = 16;
+/// The content address's byte width (SHA-256).
+pub const PIN_BYTES: usize = 32;
+/// The content address's text width (lowercase hex).
+pub const PIN_TEXT: usize = PIN_BYTES * 2;
+
+/// One declared library: the human name and the content address
+/// (the pin). The store's entry is `/shared/<name>/<pin>`; the
+/// linker verifies the bytes against the pin before the first map —
+/// the same discipline the signature gate holds for the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LibPin {
+    pub name: [u8; NAME_MAX],
+    pub name_len: usize,
+    /// The SHA-256 the shared object's bytes must hash to.
+    pub pin: [u8; PIN_BYTES],
+}
+
+impl LibPin {
+    /// The name as bytes (the parse already validated the charset).
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+}
+
+/// One parsed manifest: the app's name, its declared services (the
+/// dictionary's mask — the grant order is the dictionary's, not the
+/// file's) and its declared libraries (the manifest's own order —
+/// the linker's resolution order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    pub name: [u8; NAME_MAX],
+    pub name_len: usize,
+    /// The declared services (`permabi::RIGHT_*` bits).
+    pub rights: u64,
+    /// The declared libraries (the manifest's own order).
+    pub libs: [LibPin; LIBS_MAX],
+    pub lib_count: usize,
+}
+
+impl Manifest {
+    /// The name as bytes (the parse already validated the charset).
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+
+    /// The declared services in dictionary order (`fs`, `net`,
+    /// `timer`) — the birthright's grant order.
+    pub fn services(&self) -> [Option<&'static str>; 3] {
+        let mut out = [None; 3];
+        let mut at = 0;
+        for (word, bit) in [
+            (permabi::SERVICE_FS, permabi::RIGHT_FS),
+            (permabi::SERVICE_NET, permabi::RIGHT_NET),
+            (permabi::SERVICE_TIMER, permabi::RIGHT_TIMER),
+        ] {
+            if self.rights & bit != 0 {
+                out[at] = Some(word);
+                at += 1;
+            }
+        }
+        out
+    }
+}
+
+/// Why a parse refused — every message names the construct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParseError(pub &'static str);
+
+/// The split's refusals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitError {
+    /// The sidecar is shorter than the signature tail alone.
+    TooShort,
+    /// The manifest text half is empty (or nothing but padding).
+    Empty,
+}
+
+/// Splits one sidecar page into the manifest text and the 64-byte
+/// signature tail. The text is NUL-trimmed (the signer pads); the
+/// tail is the last `SIG_BYTES` bytes, verbatim.
+pub fn split(page: &[u8]) -> Result<(&[u8], &[u8]), SplitError> {
+    if page.len() < SIG_BYTES {
+        return Err(SplitError::TooShort);
+    }
+    let cut = page.len() - SIG_BYTES;
+    let (text, sig) = page.split_at(cut);
+    let text = trim_nul(text);
+    if text.is_empty() {
+        return Err(SplitError::Empty);
+    }
+    Ok((text, sig))
+}
+
+/// The NUL-trimmed span (the padding between the text and the tail).
+fn trim_nul(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+// ---------------------------------------------------------------------------
+// The parser — a byte-level walk over the fixed shape
+// ---------------------------------------------------------------------------
+
+/// Whether `b` is a name character (`[a-z0-9._-]`).
+const fn name_byte(b: u8) -> bool {
+    matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-')
+}
+
+/// Whether `b` is insignificant whitespace between tokens.
+const fn ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// The exact prolog the grammar permits.
+const PROLOG: &[u8] = b"<?xml version=\"1.0\"?>";
+
+/// Parses the manifest text (the sidecar's first half, already
+/// NUL-trimmed by [`split`]).
+pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
+    let mut rest = text;
+    // The optional prolog — exactly this byte string.
+    if rest.starts_with(PROLOG) {
+        rest = &rest[PROLOG.len()..];
+    }
+    let mut name = [0u8; NAME_MAX];
+    let mut rights = 0u64;
+    let mut grants = 0usize;
+    let mut libs = [LibPin { name: [0u8; NAME_MAX], name_len: 0, pin: [0u8; PIN_BYTES] }; LIBS_MAX];
+    let mut lib_count = 0usize;
+
+    // The root's open tag: `<app name="…">`.
+    rest = skip_ws(rest);
+    rest = tag_open(rest, b"app")?;
+    let (value, after) = attr(rest, b"name")?;
+    if value.is_empty() || value.len() > NAME_MAX || !value.iter().all(|&b| name_byte(b)) {
+        return Err(ParseError("app: the name's shape refuses"));
+    }
+    name[..value.len()].copy_from_slice(value);
+    let name_len = value.len();
+    rest = close_tag(after)?;
+
+    // The children: `<grant service="…"/>` and `<lib name pin/>`
+    // until `</app>` — the order is free, the shapes are not.
+    loop {
+        rest = skip_ws(rest);
+        if let Some(after) = rest.strip_prefix(b"</app>") {
+            rest = after;
+            break;
+        }
+        if rest.starts_with(b"<lib") && lib_boundary(rest) {
+            rest = parse_lib(rest, &mut libs, &mut lib_count)?;
+            continue;
+        }
+        rest = tag_open(rest, b"grant")?;
+        let (word, after) = attr(rest, b"service")?;
+        let bit = permabi::service_right(word_as_str(word)?)
+            .ok_or(ParseError("grant: not a word of the dictionary"))?;
+        if rights & bit != 0 {
+            return Err(ParseError("grant: a doubled grant refuses"));
+        }
+        grants += 1;
+        if grants > GRANTS_MAX {
+            return Err(ParseError("grant: past the budget"));
+        }
+        rights |= bit;
+        rest = self_close(after)?;
+    }
+
+    // Nothing but whitespace may follow the root.
+    rest = skip_ws(rest);
+    if !rest.is_empty() {
+        return Err(ParseError("trailing bytes after the root"));
+    }
+    if name_len == 0 {
+        return Err(ParseError("app: the name is required"));
+    }
+    Ok(Manifest { name, name_len, rights, libs, lib_count })
+}
+
+/// Whether `<lib` opens the lib element (the tag name must end at a
+/// boundary — `<library` is not `<lib`).
+fn lib_boundary(bytes: &[u8]) -> bool {
+    matches!(bytes.get(4), Some(&b' ') | Some(&b'\t') | Some(&b'\r') | Some(&b'\n'))
+}
+
+/// Parses one `<lib name="…" pin="…"/>` into the table. The shape
+/// discipline is the root's; the pin is the content address —
+/// exactly [`PIN_TEXT`] lowercase hex digits, decoded to bytes.
+fn parse_lib<'a>(
+    bytes: &'a [u8],
+    libs: &mut [LibPin; LIBS_MAX],
+    lib_count: &mut usize,
+) -> Result<&'a [u8], ParseError> {
+    if *lib_count == LIBS_MAX {
+        return Err(ParseError("lib: past the budget"));
+    }
+    let rest = tag_open(bytes, b"lib")?;
+    let (name, after) = attr(rest, b"name")?;
+    if name.is_empty() || name.len() > NAME_MAX || !name.iter().all(|&b| name_byte(b)) {
+        return Err(ParseError("lib: the name's shape refuses"));
+    }
+    // A doubled lib name is a lie about the app's shape.
+    let known = libs[..*lib_count]
+        .iter()
+        .any(|l| l.name_len == name.len() && l.name[..l.name_len] == *name);
+    if known {
+        return Err(ParseError("lib: a doubled lib refuses"));
+    }
+    let (pin, after) = attr(skip_ws(after), b"pin")?;
+    if pin.len() != PIN_TEXT || !pin.iter().all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(ParseError("lib: the pin's shape refuses"));
+    }
+    let mut decoded = [0u8; PIN_BYTES];
+    for (at, pair) in pin.chunks_exact(2).enumerate() {
+        let hi = (pair[0] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = (pair[1] as char).to_digit(16).unwrap_or(0) as u8;
+        decoded[at] = hi << 4 | lo;
+    }
+    let mut slot = LibPin { name: [0u8; NAME_MAX], name_len: name.len(), pin: decoded };
+    slot.name[..name.len()].copy_from_slice(name);
+    libs[*lib_count] = slot;
+    *lib_count += 1;
+    self_close(after)
+}
+
+/// The `word` attribute value as a `&str` (the dictionary's words are
+/// ASCII; a non-ASCII value is simply not a word of it).
+fn word_as_str(word: &[u8]) -> Result<&str, ParseError> {
+    core::str::from_utf8(word).map_err(|_| ParseError("grant: not a word of the dictionary"))
+}
+
+fn skip_ws(bytes: &[u8]) -> &[u8] {
+    let mut at = 0;
+    while at < bytes.len() && ws(bytes[at]) {
+        at += 1;
+    }
+    &bytes[at..]
+}
+
+/// `<tag` — the open tag's head (the caller checked it starts with
+/// `<`; every `<!`/`<?` construct here is the rejection point).
+fn tag_open<'a>(bytes: &'a [u8], tag: &[u8]) -> Result<&'a [u8], ParseError> {
+    let rest = bytes
+        .strip_prefix(b"<")
+        .ok_or(ParseError("unterminated document"))?;
+    if matches!(rest.first(), Some(&b'!') | Some(&b'?')) {
+        return Err(ParseError("declaration construct rejected"));
+    }
+    let rest = rest.strip_prefix(tag).ok_or(ParseError("unknown element"))?;
+    // The tag name must end at a boundary (whitespace or the
+    // attribute) — `<application` is not `<app`.
+    match rest.first() {
+        Some(&b' ') | Some(&b'\t') | Some(&b'\r') | Some(&b'\n') => Ok(skip_ws(rest)),
+        _ => Err(ParseError("unknown element")),
+    }
+}
+
+/// `key="value"` — exactly one attribute, double-quoted, `&` refused
+/// (the grammar's values never need escaping).
+fn attr<'a>(bytes: &'a [u8], key: &[u8]) -> Result<(&'a [u8], &'a [u8]), ParseError> {
+    let rest = bytes.strip_prefix(key).ok_or(ParseError("missing attribute"))?;
+    let rest = rest.strip_prefix(b"=\"").ok_or(ParseError("attributes are double-quoted"))?;
+    let end = rest.iter().position(|&b| b == b'"').ok_or(ParseError("unterminated attribute"))?;
+    let value = &rest[..end];
+    if value.contains(&b'&') {
+        return Err(ParseError("character references rejected"));
+    }
+    Ok((value, &rest[end + 1..]))
+}
+
+/// `>` — the open tag's end (a `/>` here is a childless root, which
+/// the app grammar refuses: the grants are the point).
+fn close_tag(bytes: &[u8]) -> Result<&[u8], ParseError> {
+    bytes.strip_prefix(b">").ok_or(ParseError("unterminated tag"))
+}
+
+/// `/>` — the grant's self-close.
+fn self_close(bytes: &[u8]) -> Result<&[u8], ParseError> {
+    let rest = skip_ws(bytes);
+    rest.strip_prefix(b"/>").ok_or(ParseError("unterminated tag"))
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use permabi::MANIFEST_MAX;
+    use std::format;
+    use std::vec::Vec;
+
+    const HELLO: &[u8] = b"<?xml version=\"1.0\"?>\n<app name=\"hello\">\n  <grant service=\"fs\"/>\n  <grant service=\"timer\"/>\n</app>\n";
+
+    #[test]
+    fn the_reference_manifest_parses() {
+        let m = parse(HELLO).unwrap();
+        assert_eq!(m.name(), b"hello");
+        assert_eq!(m.rights, permabi::RIGHT_FS | permabi::RIGHT_TIMER);
+        assert_eq!(
+            m.services(),
+            [Some(permabi::SERVICE_FS), Some(permabi::SERVICE_TIMER), None]
+        );
+        // No lib refs: the empty library set is the legal default.
+        assert_eq!(m.lib_count, 0);
+    }
+
+    const PIN_A: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn the_lib_refs_parse_with_their_pins() {
+        let doc = b"<?xml version=\"1.0\"?>\n<app name=\"editor\">\n  <lib name=\"libcrt\" pin=\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"/>\n  <grant service=\"fs\"/>\n  <lib name=\"libpng\" pin=\"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\"/>\n</app>\n";
+        let m = parse(doc).unwrap();
+        assert_eq!(m.lib_count, 2, "grants and libs interleave freely");
+        assert_eq!(m.libs[0].name(), b"libcrt");
+        // The pin decodes to the bytes (the FIPS empty-string SHA-256
+        // — the same vector the linker's own digest test pins).
+        assert_eq!(
+            m.libs[0].pin,
+            [
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99,
+                0x6f, 0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95,
+                0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55
+            ]
+        );
+        assert_eq!(m.libs[1].name(), b"libpng");
+        assert_eq!(m.libs[1].pin[0], 0x01);
+        assert_eq!(m.libs[1].pin[PIN_BYTES - 1], 0x20);
+    }
+
+    #[test]
+    fn the_lib_shapes_that_refuse() {
+        let pin = PIN_A;
+        let lib = |name: &str, pin_attr: &str| {
+            let mut doc = Vec::from(&b"<app name=\"a\">"[..]);
+            doc.extend_from_slice(format!("<lib name=\"{name}\" pin=\"{pin_attr}\"/>").as_bytes());
+            doc.extend_from_slice(b"</app>");
+            doc
+        };
+        // A doubled lib name; a short / long / uppercase / non-hex
+        // pin; a missing pin; an unknown attribute; `<library` is not
+        // `<lib`.
+        let doubled = Vec::from(
+            format!(
+                "<app name=\"a\"><lib name=\"x\" pin=\"{pin}\"/><lib name=\"x\" pin=\"{pin}\"/></app>"
+            )
+            .as_bytes(),
+        );
+        assert!(parse(&doubled).is_err());
+        assert!(parse(&lib("x", "abcd")).is_err(), "a short pin refuses");
+        let long = format!("{pin}0");
+        assert!(parse(&lib("x", &long)).is_err(), "a long pin refuses");
+        let upper = pin.to_uppercase();
+        assert!(parse(&lib("x", &upper)).is_err(), "uppercase hex refuses");
+        assert!(parse(&lib("x", &"g".repeat(64))).is_err(), "non-hex refuses");
+        assert!(parse(b"<app name=\"a\"><lib name=\"x\"/></app>").is_err());
+        assert!(
+            parse(b"<app name=\"a\"><lib pin=\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"/></app>")
+                .is_err()
+        );
+        assert!(parse(b"<app name=\"a\"><lib name=\"x\" extra=\"y\"/></app>").is_err());
+        assert!(parse(b"<app name=\"a\"><library name=\"x\"/></app>").is_err());
+        // A bad lib name shape (the root's rules apply).
+        assert!(parse(&lib("Big-X", pin)).is_err());
+    }
+
+    #[test]
+    fn the_lib_budget_refuses_past_sixteen() {
+        let pin = PIN_A;
+        let mut doc = Vec::from(&b"<app name=\"a\">"[..]);
+        for i in 0..LIBS_MAX + 1 {
+            doc.extend_from_slice(format!("<lib name=\"lib{i}\" pin=\"{pin}\"/>").as_bytes());
+        }
+        doc.extend_from_slice(b"</app>");
+        assert!(parse(&doc).is_err());
+    }
+
+    #[test]
+    fn the_same_pin_under_two_names_is_legal() {
+        let pin = PIN_A;
+        let doc = format!(
+            "<app name=\"a\"><lib name=\"x\" pin=\"{pin}\"/><lib name=\"y\" pin=\"{pin}\"/></app>"
+        );
+        let m = parse(doc.as_bytes()).unwrap();
+        assert_eq!(m.lib_count, 2, "aliased content is data, not a lie");
+    }
+
+    #[test]
+    fn the_prolog_is_optional_and_every_other_construct_rejects() {
+        let bare = &HELLO[PROLOG.len()..];
+        assert!(parse(bare).is_ok(), "the prolog is optional");
+        for bad in [
+            &b"<!DOCTYPE app [<!ENTITY x \"y\">]><app name=\"a\"/>"[..],
+            b"<?xml-stylesheet href=\"x\"?><app name=\"a\">",
+            b"<app name='a'>",
+            b"<app name=\"a\"><grant service=\"fs\"&gt;/></app>",
+        ] {
+            assert!(parse(bad).is_err(), "the construct must reject: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_shapes_that_refuse() {
+        // No name / a bad name charset / a too-long name.
+        assert!(parse(b"<app name=\"\"><grant service=\"fs\"/></app>").is_err());
+        assert!(parse(b"<app name=\"Hello World\"><grant service=\"fs\"/></app>").is_err());
+        let long = [b'a'; NAME_MAX + 1];
+        let mut doc = Vec::from(&b"<app name=\""[..]);
+        doc.extend_from_slice(&long);
+        doc.extend_from_slice(b"\"><grant service=\"fs\"/></app>");
+        assert!(parse(&doc).is_err());
+        // An unknown service word; a doubled grant; an unknown child;
+        // stray text; trailing bytes.
+        assert!(parse(b"<app name=\"a\"><grant service=\"audio\"/></app>").is_err());
+        assert!(parse(b"<app name=\"a\"><grant service=\"fs\"/><grant service=\"fs\"/></app>")
+            .is_err());
+        assert!(parse(b"<app name=\"a\"><needs service=\"fs\"/></app>").is_err());
+        assert!(parse(b"<app name=\"a\">text</app>").is_err());
+        assert!(parse(b"<app name=\"a\"><grant service=\"fs\"/></app>trailing").is_err());
+        // A childless root: the grants are the point (a no-service app
+        // declares `<app name=\"a\"></app>` — parseable, grants
+        // nothing; the *empty grant list* is a legal shape).
+        assert_eq!(parse(b"<app name=\"a\"></app>").unwrap().rights, 0);
+    }
+
+    #[test]
+    fn the_grant_budget_refuses_past_eight() {
+        // The dictionary is three words and duplicates refuse first,
+        // so the budget check is the future dictionary's backstop —
+        // pinned here by the only shape that can reach it today: a
+        // stream of grants whose first duplicate lands past the
+        // budget (the duplicate's refusal and the budget's are both
+        // `is_err`; the order is the parse's own).
+        let mut doc = Vec::from(&b"<app name=\"a\">"[..]);
+        for _ in 0..GRANTS_MAX + 1 {
+            doc.extend_from_slice(b"<grant service=\"fs\"/>");
+        }
+        doc.extend_from_slice(b"</app>");
+        assert!(parse(&doc).is_err());
+    }
+
+    #[test]
+    fn the_split_takes_the_tail_verbatim_and_trims_the_padding() {
+        let mut page = [0u8; 256];
+        page[..HELLO.len()].copy_from_slice(HELLO);
+        let sig_start = page.len() - SIG_BYTES;
+        page[sig_start..].fill(0xAB);
+        let (text, sig) = split(&page).unwrap();
+        assert_eq!(text, HELLO);
+        assert_eq!(sig, &[0xAB; SIG_BYTES][..]);
+        assert_eq!(split(&page[..SIG_BYTES - 1]), Err(SplitError::TooShort));
+        // Nothing but the tail and padding: the text half is empty.
+        let mut empty = [0u8; 128];
+        let at = empty.len() - SIG_BYTES;
+        empty[at..].fill(1);
+        assert_eq!(split(&empty), Err(SplitError::Empty));
+        assert!(text.len() <= MANIFEST_MAX);
+    }
+}

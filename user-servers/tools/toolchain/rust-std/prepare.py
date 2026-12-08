@@ -1,0 +1,117 @@
+"""Stage the versioned Nomad PAL in a private copy of rust-src."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+RUST_REVISION = "0ef1bc386059596dada8fb65b50425aab2ea637a"
+USER_SERVERS = HERE.parents[2]
+
+
+def replace_once(path, old, new):
+    contents = path.read_text()
+    if contents.count(old) != 1:
+        raise RuntimeError(f"unexpected Rust source in {path}: {old!r}")
+    path.write_text(contents.replace(old, new, 1))
+
+
+def rust_library():
+    version = subprocess.check_output(["rustc", "-Vv"], text=True).splitlines()
+    if f"commit-hash: {RUST_REVISION}" not in version:
+        raise RuntimeError(f"the Nomad PAL requires rustc 1.100.0 ({RUST_REVISION[:9]})")
+    sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+    library = sysroot / "lib/rustlib/src/rust/library"
+    if not library.is_dir():
+        raise RuntimeError("rust-src is missing; install it for the selected Rust toolchain")
+    return library
+
+
+def prepare(library, destination):
+    shutil.copytree(library, destination / "library")
+    std = destination / "library/std"
+
+    manifest = std / "Cargo.toml"
+    with manifest.open("a") as output:
+        output.write("\n[target.'cfg(target_os = \"nomad\")'.dependencies]\n")
+        output.write(f"nomad-rt = {{ path = {json.dumps(str(USER_SERVERS / 'nomad-rt'))}, "
+                     'features = ["rustc-dep-of-std"] }\n')
+    replace_once(std / "build.rs", '        || target_os == "motor"',
+                 '        || target_os == "motor"\n        || target_os == "nomad"')
+
+    sys = std / "src/sys"
+    for name, declaration in {
+        "pal": "mod nomad;\n        pub use self::nomad::*;",
+        "alloc": "use nomad_rt::alloc as imp;",
+        "time": "use nomad_rt::clock as imp;",
+        "random": "mod nomad;\n        pub use nomad::fill_bytes;",
+        "stdio": "mod nomad;\n        pub use nomad::*;",
+        "args": "mod nomad;\n        pub use nomad::*;",
+    }.items():
+        replace_once(sys / name / "mod.rs", '    target_os = "motor" => {',
+                     f'    target_os = "nomad" => {{\n        {declaration}\n    }}\n    target_os = "motor" => {{')
+    replace_once(sys / "args/mod.rs", '    target_os = "motor",',
+                 '    target_os = "motor",\n    target_os = "nomad",')
+    for primitive in ("mutex", "rwlock", "once", "condvar", "thread_parking"):
+        replace_once(sys / f"sync/{primitive}/mod.rs", '        target_os = "motor",',
+                     '        target_os = "motor",\n        target_os = "nomad",')
+    replace_once(sys / "sync/futex/mod.rs", '    target_os = "motor" => {',
+                 '    target_os = "nomad" => {\n        pub use nomad_rt::futex::*;\n    }\n'
+                 '    target_os = "motor" => {')
+    replace_once(sys / "io/error/mod.rs", '    target_os = "motor" => {',
+                 '    target_os = "nomad" => {\n        mod nomad;\n        pub use nomad::*;\n    }\n'
+                 '    target_os = "motor" => {')
+    replace_once(sys / "exit.rs", '        target_os = "motor" => moto_rt::process::exit(code),',
+                 '        target_os = "motor" => moto_rt::process::exit(code),\n'
+                 '        target_os = "nomad" => nomad_rt::exit(code),')
+    replace_once(sys / "thread_local/mod.rs", '        target_os = "solid_asp3" => {\n            mod solid;',
+                 '        target_os = "nomad" => {\n            pub(crate) fn enable() {}\n        }\n'
+                 '        target_os = "solid_asp3" => {\n            mod solid;')
+    shutil.copytree(HERE / "sys", sys, dirs_exist_ok=True)
+
+
+def build(args, core_only=False):
+    parent = USER_SERVERS / "target"
+    parent.mkdir(exist_ok=True)
+    env = os.environ.copy()
+    env["RUSTC_BOOTSTRAP"] = "1"
+    env["CARGO_UNSTABLE_JSON_TARGET_SPEC"] = "true"
+    env.setdefault("CARGO_TARGET_DIR", str(parent))
+    command = [
+        "cargo", "build", "-Zjson-target-spec",
+        "-Zbuild-std=core,alloc" if core_only else "-Zbuild-std=std,panic_abort",
+        "-Zbuild-std-features=compiler-builtins-mem", "--target",
+        str(HERE.parent / "x86_64-unknown-nomad.json"), *args,
+    ]
+    if core_only:
+        return subprocess.call(command, env=env)
+
+    library = rust_library()
+    digest = hashlib.sha256(str(library).encode())
+    for path in [Path(__file__), *sorted((HERE / "sys").rglob("*.rs"))]:
+        digest.update(str(path.relative_to(HERE)).encode())
+        digest.update(path.read_bytes())
+    source = parent / f"nomad-rust-src-{digest.hexdigest()[:16]}"
+    if not source.is_dir():
+        with tempfile.TemporaryDirectory(prefix="nomad-rust-stage-", dir=parent) as directory:
+            staging = Path(directory) / "rust-src"
+            prepare(library, staging)
+            try:
+                staging.rename(source)
+            except OSError:
+                if not source.is_dir():
+                    raise
+    env["__CARGO_TESTS_ONLY_SRC_ROOT"] = str(source / "library")
+    return subprocess.call(command, env=env)
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    core_only = args[:1] == ["--core"]
+    sys.exit(build(args[1:] if core_only else args, core_only))

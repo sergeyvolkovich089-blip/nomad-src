@@ -1,0 +1,11 @@
+# Сборка init.elf: freestanding x86_64, свой линкер-скрипт (контракт
+# modules_target загрузчика: PT_LOAD по p_vaddr, entry = _start).
+# Путь линкер-скрипта — от корня workspace (rustc запускается там).
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "link-arg=-Tinit/init.ld",
+    "-C", "relocation-model=static",
+]

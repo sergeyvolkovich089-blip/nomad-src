@@ -1,0 +1,38 @@
+[package]
+name = "srv-net"
+version = "0.1.0"
+edition.workspace = true
+description = "The network stack server — the IOServer.Net NSR role (docs/servers.md §8): smoltcp over the NIC_ABI client (the Dev claim's service cap), the frame pool drawn from the stack's own pool, the interface configured from the config channel's facts."
+
+[features]
+# The bare-metal server binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = ["dep:boot_protocol"]
+
+[[bin]]
+name = "srv-net"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+# The TCP/IP core: no_std, Sans-I/O — the phy seam is ours.
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "proto-ipv4", "socket-tcp", "socket-udp", "medium-ethernet"] }
+# The socket buffers' storage (smoltcp's own — the ManagedSlice the
+# ring buffers wrap).
+managed = { version = "0.8", default-features = false, features = ["alloc"] }
+# The plugin pipeline's contract (the firewall tranche's hooks).
+netplugabi = { package = "mimoza-netplugabi", path = "../../abi/netplugabi" }
+# The datagram-socket protocol (this server's frozen client plane —
+# AUTH-REMOTE-DESIGN.md §1).
+netsockabi = { package = "mimoza-netsockabi", path = "../../abi/netsockabi" }
+# The NIC protocol (the driver's surface).
+nicabi = { package = "mimoza-nicabi", path = "../../abi/nicabi" }
+# The Dev protocol (the claim's service cap) and the v5 reader.
+devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+# The timer protocol (the composition's tick — TIME_NOW/SLEEP/CANCEL).
+timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi" }
+# The boot VarTable's reader (the bring-up facts: net.ip, net.prefix,
+# net.gw — read_facts's own words).
+boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg", optional = true }
+# The userspace funnel (the pool draws, the CALLs, the replies).
+nomad = { package = "libnomad", path = "../../libnomad" }

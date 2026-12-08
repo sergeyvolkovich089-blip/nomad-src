@@ -1,0 +1,93 @@
+[workspace]
+# The Mimoza userspace, ported to the nomad kernel: the bootstrap
+# servers, the drivers, the user-side libraries, the wire-ABI crates and
+# the tools. All kernel contact rides libnomad: it re-exports the kernel
+# tree's own userspace/libuserspace (the syscall/ABI plane — a path
+# dependency on ../kernel, no vendored copy) and adds the port layer
+# (wire, sessions, windows, tranche, loader, log). See PORT.md §1.1.
+members = [
+    "abi/authabi",
+    "abi/authrabi",
+    "abi/bootcfg",
+    "abi/pcicfg",
+    "abi/devabi",
+    "abi/drvplugabi",
+    "abi/elfobj",
+    "abi/fs",
+    "abi/futex",
+    "abi/gio",
+    "abi/inputabi",
+    "abi/termabi",
+    "abi/padabi",
+    "abi/linkabi",
+    "abi/netplugabi",
+    "abi/netsockabi",
+    "abi/krbabi",
+    "abi/permgate",
+    "abi/permabi",
+    "abi/platabi",
+    "abi/nicabi",
+    "abi/timerabi",
+    "drivers/ahci",
+    "drivers/net",
+    "drivers/power",
+    "drivers/ps2",
+    "drivers/rtc",
+    "drivers/serial",
+    "drivers/usb",
+    "fs/hlfs",
+    "fs/gio-device",
+    "libdrv",
+    "libcrt",
+    "libmalloc",
+    "libmalloc/c",
+    "libposix/c",
+    "libnomad",
+    "libposix",
+    "libwayland",
+    "libdevice",
+    "vendor/dlmalloc",
+    "libshared",
+    "nomad-rt",
+    "servers/auth",
+    "servers/authcore",
+    "servers/dev",
+    "servers/disk",
+    "servers/exec",
+    "servers/fs",
+    "servers/init",
+    "servers/input",
+    "servers/net",
+    "servers/perm",
+    "servers/timer",
+    "tools/mimoza-sign",
+    "tools/hlfs-tools",
+    "tools/build-bundle",
+    "tools/nidl",
+]
+resolver = "3"
+# Patched third-party copy, used through [patch.crates-io] below.
+exclude = ["vendor/crab-usb"]
+
+# Everything here is no_std capability code: there is nothing to unwind
+# into, ever (the library's panic policy is fail-fast `ud2`). Host test
+# binaries are exempt — cargo forces unwind for the test harness itself.
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+
+# sha2's soft backend trips a dev-profile codegen bug on
+# x86_64-unknown-none (rustc-LLVM: "Do not know how to split the result
+# of this operator!" in manifest digest code). One notch of optimization for that crate sidesteps
+# the splitter without touching the workspace's dev defaults.
+[profile.dev.package.sha2]
+opt-level = 1
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+# crab-usb with smaller endpoint rings: vendor/crab-usb/NOMAD-PATCHES.md.
+[patch.crates-io]
+crab-usb = { path = "vendor/crab-usb" }

@@ -1,0 +1,8 @@
+[package]
+name = "mimoza-krbabi"
+version = "0.1.0"
+edition.workspace = true
+description = "The Kerberos wire (RFC 4120's subset, the KDC round's codec): the DER minimum (TLV, definite-length, APPLICATION tags verbatim from §5.2/§7), the AS/TGS/AP message shapes, the local-identity AuthorizationData, and the civil calendar the KerberosTime reads. Pure codec — the crypto rides srv-auth's crypto.rs (the C‖H cipher format), the transport rides the NSOCK plane."
+
+[lib]
+name = "krbabi"

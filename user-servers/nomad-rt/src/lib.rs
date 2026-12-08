@@ -1,0 +1,127 @@
+#![no_std]
+#![cfg(target_os = "nomad")]
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+use nomad::cap::{CapHandle, CapKind};
+use nomad::tranche::{ROLE_ARGV, ROLE_POOL, ROLE_SELF_AS, Tranche};
+
+pub use libmalloc::global::System;
+pub use nomad::{SysResult, log, task, time};
+pub mod alloc;
+pub mod clock;
+pub mod futex;
+
+static TRANCHE_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+
+/// Enter a single-threaded process from the Nomad loader and initialize its heap.
+///
+/// # Safety
+/// `tranche_address` must be the read-only tranche page passed by the loader.
+/// Call this once at process entry, before constructing threads or allocating.
+#[doc(hidden)]
+pub unsafe fn start(tranche_address: usize, main: fn() -> i32) -> ! {
+    unsafe { initialize(tranche_address) };
+    exit(main());
+}
+
+/// Set up the process heap and save the loader's birth information.
+///
+/// # Safety
+/// Same as [`start`]. The page must remain mapped for the process lifetime.
+pub unsafe fn initialize(tranche_address: usize) {
+    let page = unsafe { core::slice::from_raw_parts(tranche_address as *const u8, 4096) };
+    let Some(tranche) = Tranche::parse(page) else {
+        task::task_exit(127);
+    };
+    let (Some(pool), Some(aspace)) = (tranche.first(ROLE_POOL), tranche.first(ROLE_SELF_AS)) else {
+        task::task_exit(127);
+    };
+    if !libmalloc::global::init(
+        CapHandle(pool.handle as usize),
+        CapKind::Ref,
+        CapHandle(aspace.handle as usize),
+        CapKind::Ref,
+    ) {
+        exit(127);
+    }
+    TRANCHE_ADDRESS.store(tranche_address, Ordering::Release);
+}
+
+pub fn exit(status: i32) -> ! {
+    task::task_exit(status as u8 as usize)
+}
+
+pub fn birth_args() -> impl Iterator<Item = &'static [u8]> {
+    birth_blob()
+        .split(|&byte| byte == 0)
+        .take_while(|arg| !arg.is_empty())
+}
+
+fn birth_blob() -> &'static [u8] {
+    let address = TRANCHE_ADDRESS.load(Ordering::Acquire);
+    if address == 0 {
+        return &[];
+    }
+    // SAFETY: initialization retains the loader-provided page for process life.
+    let page = unsafe { core::slice::from_raw_parts(address as *const u8, 4096) };
+    let Some(entry) = Tranche::parse(page).and_then(|tranche| tranche.first(ROLE_ARGV)) else {
+        return &[];
+    };
+    if entry.aux == 0 || entry.badge > 4096 {
+        return &[];
+    }
+    // SAFETY: ROLE_ARGV is the loader's immutable birth-blob mapping.
+    unsafe { core::slice::from_raw_parts(entry.aux as *const u8, entry.badge as usize) }
+}
+
+pub fn random_fill(bytes: &mut [u8]) -> Result<(), u32> {
+    nomad::random::fill(bytes)
+}
+
+/// Write a byte stream to the kernel console, whose records hold 31 bytes.
+pub fn console_write(bytes: &[u8]) {
+    for line in bytes.split(|&byte| byte == b'\n') {
+        for chunk in line.chunks(31) {
+            let mut words = [0; 4];
+            for (index, &byte) in chunk.iter().enumerate() {
+                words[index / 8] |=
+                    usize::from(if byte == 0 { b'?' } else { byte }) << (8 * (index % 8));
+            }
+            let _ = nomad::syscall::syscall4(
+                nomad::abi::SYS_LOG,
+                words[0],
+                words[1],
+                words[2],
+                words[3],
+            );
+        }
+    }
+}
+
+/// Define `_start` and a process allocator. The supplied `fn() -> i32`
+/// runs on the main thread and its return value becomes the exit status.
+#[macro_export]
+macro_rules! entry {
+    ($main:path) => {
+        #[global_allocator]
+        static NOMAD_ALLOCATOR: $crate::System = $crate::System;
+
+        core::arch::global_asm!(
+            ".section .text._start,\"ax\",@progbits",
+            ".p2align 4",
+            ".globl _start",
+            ".type _start,@function",
+            "_start:",
+            "xor ebp, ebp",
+            "and rsp, -16",
+            "call {start}",
+            "ud2",
+            ".size _start, . - _start",
+            start = sym nomad_rust_start,
+        );
+
+        unsafe extern "C" fn nomad_rust_start(tranche_address: usize) -> ! {
+            unsafe { $crate::start(tranche_address, $main) }
+        }
+    };
+}

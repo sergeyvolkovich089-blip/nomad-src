@@ -1,0 +1,132 @@
+//! The launch's plan before anything maps: the **grant plan** — the
+//! manifest ∩ the conveyed caps (the signature gate itself consults
+//! SRV.Perm through the [`permgate`] oracle; the old in-process half
+//! of this module moved there).
+//!
+//! [`GrantPlan`] — the manifest ∩ the conveyed caps: the manifest
+//! only narrows, a declared service whose slot was void refuses
+//! `PM_E_NO_SERVICE` (the session cannot grant what it does not
+//! hold), and the plan's slots are the birthright's grant order.
+
+use permabi::{Request, VOID_CAP};
+
+use crate::manifest::Manifest;
+
+/// The launch's grant plan: which conveyed caps the app's endowment
+/// derives from, in the birthright's order. The manifest only narrows
+/// — the plan is the intersection, and a declared-but-void slot is
+/// the honest refusal (never a silent grant-drop: the session owner
+/// asked for an app the session cannot arm).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantPlan {
+    /// The planned grants, birthright order: `(service word, the
+    /// conveyed cap the derivation mints from)`.
+    pub grants: [(Option<&'static str>, u64); 3],
+    /// How many of `grants` are live.
+    pub len: usize,
+    /// The granted-services mask (the reply's audit word).
+    pub mask: u64,
+}
+
+/// Why a plan refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanError {
+    /// The manifest declared a service whose conveyance slot was
+    /// void — the session cannot grant what it does not hold.
+    NoService(&'static str),
+}
+
+impl GrantPlan {
+    /// Plans the launch: the manifest's declared services against the
+    /// request's conveyed caps. `fs` rides the request's caps[0] (the
+    /// very cap the reads used — the app's `fs` grant shares the
+    /// session's per-brand FS table); `net`/`timer` ride caps[2]/[3].
+    pub fn plan(manifest: &Manifest, req: &Request) -> Result<Self, PlanError> {
+        let mut grants = [(None, VOID_CAP); 3];
+        let mut len = 0usize;
+        let mut mask = 0u64;
+        for word in manifest.services() {
+            let Some(word) = word else { continue };
+            let slot = permabi::service_slot(word).unwrap_or(usize::MAX);
+            let cap = if permabi::console_launch(req.opcode) && slot == 2 {
+                VOID_CAP
+            } else {
+                req.caps.get(slot).copied().unwrap_or(VOID_CAP)
+            };
+            if cap == VOID_CAP {
+                return Err(PlanError::NoService(word));
+            }
+            grants[len] = (Some(word), cap);
+            len += 1;
+            mask |= permabi::service_right(word).unwrap_or(0);
+        }
+        Ok(Self { grants, len, mask })
+    }
+}
+
+/// The rights word the reply audits against the dictionary (a
+/// sanity pin the dispatcher tests hold: the plan's mask and the
+/// manifest's rights agree).
+pub const fn plan_mask_is_coherent(plan: &GrantPlan, manifest: &Manifest) -> bool {
+    plan.mask == manifest.rights
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::manifest::parse;
+    use permabi::{PM_OP_LAUNCH, RIGHT_FS, RIGHT_TIMER, VOID_CAP};
+
+    fn request(caps: [u64; 4]) -> Request {
+        Request { opcode: PM_OP_LAUNCH, tag: 1, arg: 7, arg2: 9, caps }
+    }
+
+    fn manifest_of(text: &[u8]) -> Manifest {
+        parse(text).unwrap()
+    }
+
+    #[test]
+    fn the_plan_is_the_intersection_in_birthright_order() {
+        // fs + timer declared, fs/net/timer conveyed: fs and timer
+        // granted, in the birthright's order (fs first, timer last).
+        let m = manifest_of(
+            b"<app name=\"a\"><grant service=\"timer\"/><grant service=\"fs\"/></app>",
+        );
+        let req = request([0x40, 0x51, 0x62, 0x73]);
+        let plan = GrantPlan::plan(&m, &req).unwrap();
+        assert_eq!(plan.len, 2);
+        assert_eq!(plan.grants[0], (Some(permabi::SERVICE_FS), 0x40));
+        assert_eq!(plan.grants[1], (Some(permabi::SERVICE_TIMER), 0x73));
+        assert_eq!(plan.mask, RIGHT_FS | RIGHT_TIMER);
+        assert!(plan_mask_is_coherent(&plan, &m));
+    }
+
+    #[test]
+    fn the_manifest_only_narrows() {
+        // The session conveyed fs and timer; the manifest declares
+        // only fs: the app gets fs alone (a service the manifest does
+        // not declare never reaches it — narrowing is the manifest's
+        // only power).
+        let m = manifest_of(b"<app name=\"a\"><grant service=\"fs\"/></app>");
+        let req = request([0x40, 0x51, VOID_CAP, 0x73]);
+        let plan = GrantPlan::plan(&m, &req).unwrap();
+        assert_eq!(plan.len, 1);
+        assert_eq!(plan.grants[0], (Some(permabi::SERVICE_FS), 0x40));
+        assert_eq!(plan.mask, RIGHT_FS);
+    }
+
+    #[test]
+    fn a_declared_service_with_a_void_slot_refuses_honestly() {
+        // The manifest declares net; the session conveyed no net cap:
+        // the whole launch refuses (the session cannot grant what it
+        // does not hold — never a silent grant-drop).
+        let m = manifest_of(b"<app name=\"a\"><grant service=\"net\"/></app>");
+        let req = request([0x40, 0x51, VOID_CAP, VOID_CAP]);
+        assert_eq!(GrantPlan::plan(&m, &req), Err(PlanError::NoService(permabi::SERVICE_NET)));
+        // `fs` rides caps[0] — the reads' own authority — so it is
+        // always conveyable when the session can read the sidecar at
+        // all; a void fs cap is the request-shape's own refusal.
+    }
+}

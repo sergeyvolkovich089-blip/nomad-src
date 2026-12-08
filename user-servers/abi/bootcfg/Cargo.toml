@@ -1,0 +1,8 @@
+[package]
+name = "boot-protocol"
+version = "0.1.0"
+edition = "2024"
+description = "The boot VarTable format (the port's userspace-local replacement for the old kernel's shared/boot_protocol): the frozen FNV-1a var ids, the 40-byte header + entry layout, the bounds-checked reader. The format is byte-identical — the loader (srv-init) bakes it, every server's vars module reads it."
+
+[lib]
+name = "boot_protocol"

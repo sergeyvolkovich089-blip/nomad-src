@@ -1,0 +1,219 @@
+//===-- nomad File: streams over the FS client and the log ------*- C++ -*-===//
+
+#include "file.h"
+
+#include "hdr/errno_macros.h"
+#include "hdr/stdio_macros.h"
+#include "hdr/types/FILE.h"
+#include "src/__support/CPP/mutex.h"
+#include "src/__support/CPP/new.h"
+#include "src/__support/File/file.h"
+#include "src/__support/OSUtil/nomad/fs.h"
+#include "src/__support/OSUtil/nomad/sys.h"
+#include "src/__support/alloc-checker.h"
+#include "src/__support/macros/config.h"
+#include "src/__support/threads/mutex.h"
+
+namespace LIBC_NAMESPACE_DECL {
+
+namespace {
+
+// FS files buffer a page: the wire moves a page per call.
+constexpr size_t FS_BUFFER_SIZE = nomad_os::PAGE;
+
+Mutex list_lock(false, false, false, false);
+NomadFile *open_files = nullptr;
+
+void list_add(NomadFile *f) {
+  cpp::lock_guard guard(list_lock);
+  f->next = open_files;
+  if (open_files)
+    open_files->prev = f;
+  open_files = f;
+}
+
+void list_remove(NomadFile *f) {
+  cpp::lock_guard guard(list_lock);
+  if (f->prev)
+    f->prev->next = f->next;
+  else
+    open_files = f->next;
+  if (f->next)
+    f->next->prev = f->prev;
+}
+
+NomadFile *as_nomad(File *f) { return reinterpret_cast<NomadFile *>(f); }
+
+} // namespace
+
+// The standard streams' seam: a program linked with libposix routes
+// stdin/stdout/stderr to its descriptors 0/1/2 (the terminal) through
+// these; without it they stay on the kernel log (stdin empty). The
+// stream's handle is the descriptor. They return the byte count, or
+// -1 with the error in *err.
+extern "C" [[gnu::weak]] long __nomad_stdio_write(int fd, const void *data, size_t size, int *err);
+extern "C" [[gnu::weak]] long __nomad_stdio_read(int fd, void *buf, size_t size, int *err);
+
+FileIOResult nomad_file_write(File *f, const void *data, size_t size) {
+  NomadFile *nf = as_nomad(f);
+  switch (nf->kind) {
+  case NomadFile::Kind::LOG:
+    if (__nomad_stdio_write) {
+      int err = 0;
+      long n = __nomad_stdio_write(static_cast<int>(nf->handle), data, size, &err);
+      return n < 0 ? FileIOResult{0, err} : FileIOResult{static_cast<size_t>(n), 0};
+    }
+    nomad_os::log_write(static_cast<const char *>(data), size);
+    return size;
+  case NomadFile::Kind::EMPTY:
+    return {0, EBADF};
+  case NomadFile::Kind::FS:
+    break;
+  }
+  if (nf->append) {
+    uint64_t end;
+    if (int err = nomad_os::fs_size(nf->handle, &end))
+      return {0, err};
+    nf->offset = end;
+  }
+  size_t put = 0;
+  int err = nomad_os::fs_write(nf->handle, nf->offset, data, size, &put);
+  nf->offset += put;
+  return {put, err};
+}
+
+FileIOResult nomad_file_read(File *f, void *buf, size_t size) {
+  NomadFile *nf = as_nomad(f);
+  if (nf->kind == NomadFile::Kind::EMPTY && __nomad_stdio_read) {
+    int err = 0;
+    long n = __nomad_stdio_read(static_cast<int>(nf->handle), buf, size, &err);
+    return n < 0 ? FileIOResult{0, err} : FileIOResult{static_cast<size_t>(n), 0};
+  }
+  if (nf->kind != NomadFile::Kind::FS)
+    return 0;
+  size_t got = 0;
+  int err = nomad_os::fs_read(nf->handle, nf->offset, buf, size, &got);
+  nf->offset += got;
+  return {got, err};
+}
+
+ErrorOr<off_t> nomad_file_seek(File *f, off_t offset, int whence) {
+  NomadFile *nf = as_nomad(f);
+  if (nf->kind != NomadFile::Kind::FS)
+    return Error(ESPIPE);
+  off_t base;
+  switch (whence) {
+  case SEEK_SET:
+    base = 0;
+    break;
+  case SEEK_CUR:
+    base = static_cast<off_t>(nf->offset);
+    break;
+  case SEEK_END: {
+    uint64_t end;
+    if (int err = nomad_os::fs_size(nf->handle, &end))
+      return Error(err);
+    base = static_cast<off_t>(end);
+    break;
+  }
+  default:
+    return Error(EINVAL);
+  }
+  off_t target;
+  if (__builtin_add_overflow(base, offset, &target) || target < 0)
+    return Error(EINVAL);
+  nf->offset = static_cast<uint64_t>(target);
+  return target;
+}
+
+int nomad_file_close(File *f) {
+  NomadFile *nf = as_nomad(f);
+  if (nf->kind != NomadFile::Kind::FS)
+    return 0; // the standard streams are static
+  list_remove(nf);
+  int err = nomad_os::fs_close(nf->handle);
+  delete nf;
+  return err;
+}
+
+ErrorOr<File *> openfile(const char *path, const char *mode) {
+  using ModeFlags = File::ModeFlags;
+  ModeFlags flags = File::mode_flags(mode);
+  if (flags == 0)
+    return Error(EINVAL);
+  bool write = flags & ModeFlags(File::OpenMode::WRITE);
+  bool append = flags & ModeFlags(File::OpenMode::APPEND);
+  nomad_os::OpenHow how;
+  how.create = write || append;
+  how.truncate = write;
+  how.exclusive = flags & ModeFlags(File::CreateType::EXCLUSIVE);
+
+  uint64_t handle, size;
+  if (int err = nomad_os::fs_open(path, how, &handle, &size))
+    return Error(err);
+
+  AllocChecker ac;
+  uint8_t *buffer = new (ac) uint8_t[FS_BUFFER_SIZE];
+  if (!ac) {
+    nomad_os::fs_close(handle);
+    return Error(ENOMEM);
+  }
+  auto *file = new (ac)
+      NomadFile(NomadFile::Kind::FS, handle, append ? size : 0, append,
+                buffer, FS_BUFFER_SIZE, _IOFBF, true, flags);
+  if (!ac) {
+    delete[] buffer;
+    nomad_os::fs_close(handle);
+    return Error(ENOMEM);
+  }
+  list_add(file);
+  return file;
+}
+
+int get_fileno(File *f) {
+  NomadFile *nf = as_nomad(f);
+  return nf->kind == NomadFile::Kind::FS ? -1 : static_cast<int>(nf->handle);
+}
+
+// The standard streams. stderr is line buffered (ISO C: "not fully
+// buffered"), which keeps the log line-shaped.
+namespace {
+uint8_t stdin_buffer[64];
+uint8_t stdout_buffer[1024];
+uint8_t stderr_buffer[256];
+} // namespace
+
+static NomadFile StdIn(NomadFile::Kind::EMPTY, 0, 0, false, stdin_buffer,
+                       sizeof(stdin_buffer), _IOLBF, false,
+                       File::ModeFlags(File::OpenMode::READ));
+static NomadFile StdOut(NomadFile::Kind::LOG, 1, 0, false, stdout_buffer,
+                        sizeof(stdout_buffer), _IOLBF, false,
+                        File::ModeFlags(File::OpenMode::APPEND));
+static NomadFile StdErr(NomadFile::Kind::LOG, 2, 0, false, stderr_buffer,
+                        sizeof(stderr_buffer), _IOLBF, false,
+                        File::ModeFlags(File::OpenMode::APPEND));
+
+File *stdin = &StdIn;
+File *stdout = &StdOut;
+File *stderr = &StdErr;
+
+} // namespace LIBC_NAMESPACE_DECL
+
+extern "C" {
+
+FILE *stdin = reinterpret_cast<FILE *>(&LIBC_NAMESPACE::StdIn);
+FILE *stdout = reinterpret_cast<FILE *>(&LIBC_NAMESPACE::StdOut);
+FILE *stderr = reinterpret_cast<FILE *>(&LIBC_NAMESPACE::StdErr);
+
+void __nomad_stdio_flush_all(void) {
+  using namespace LIBC_NAMESPACE;
+  {
+    cpp::lock_guard guard(list_lock);
+    for (NomadFile *f = open_files; f; f = f->next)
+      f->flush();
+  }
+  StdOut.flush();
+  StdErr.flush();
+}
+
+} // extern "C"

@@ -1,0 +1,8 @@
+# nomad additions to <stdio.h>: ISO functions llvm-libc 22 lacks.
+functions:
+  - name: rewind
+    standard:
+      - stdc
+    return_type: void
+    arguments:
+      - type: FILE *

@@ -1,0 +1,241 @@
+/// The terminal plane: a program's character screen and keyboard,
+/// independent of who shows them (the console lwsyslogin today, a
+/// srv-dm window, a serial bridge or a recorder later).
+///
+/// The **provider** (the screen side) serves the protocol and owns
+/// everything shared: it allocates the grid frame and the input ring,
+/// keeps the geometry and the focus. The **client** is the program; in
+/// a ported program libposix is the client: it runs termios and the
+/// VT parser (ROADMAP §7), writes cells into the grid, and turns key
+/// events back into bytes. No VT byte crosses the wire, and the
+/// provider never parses what the program wrote.
+///
+/// ROLE_TERMINAL supplies one send-only channel reference, with a
+/// provider-assigned badge unique to this session. OPEN sends the
+/// protocol version and conveys a write-only reply channel reference.
+/// Its reply channel carries status, then (on success) geometry with
+/// the grid cap, features with the input cap, and, if FEATURE_PASTE,
+/// a word with the paste cap. If FEATURE_SCROLLBACK, the history cap
+/// follows (with or without a paste cap).
+/// On the session channel the opcode is in the low byte. OPEN carries
+/// the version above that byte. The remaining opcodes are asynchronous.
+/// SCROLLED, BELL and TITLE can be batched into EVENT_KICK: read their
+/// counters under the same seqlock as the grid and cursor.
+///
+/// The provider uses its own geometry and snapshots the grid only
+/// between matching even generation samples. A KICK is pending until
+/// the provider clears kick_pending before taking a snapshot.
+/// The input ring is a nomad EventFrame of 32-byte TermEvent records.
+/// Versions only add opcodes, statuses, event kinds and feature bits.
+protocol term version 1;
+prefix TERM;
+out rust "abi/termabi/src/proto.rs";
+out c "include/nomad/proto/term.h";
+
+/// The boot tranche entry for a terminal session.
+const ROLE_TERMINAL: u64 = 18;
+
+/// The grid frame's header magic ("NMDTRM01").
+const GRID_MAGIC: u64 = 0x3130_4D52_5444_4D4E;
+/// Where the cells start in the grid frame (one page of header).
+const CELLS_OFFSET: usize = 4096;
+/// The grid frame's order (256 KiB: 32256 cells, 240x134).
+const GRID_ORDER: usize = 6;
+/// The most rows `dirty` can name.
+const ROWS_MAX: usize = 256;
+/// The input ring's frame order (16 KiB).
+const INPUT_RING_ORDER: usize = 2;
+
+/// Feature bits (OPEN's reply).
+/// Cell colors are indexes into the xterm 256-color table (else 16).
+const FEATURE_COLOR256: u64 = 1;
+/// The provider draws double-width cells.
+const FEATURE_WIDE: u64 = 2;
+/// The provider reports focus changes.
+const FEATURE_FOCUS: u64 = 4;
+
+/// OPEN without COLOR256 or TRUECOLOR means 16 indexed colors.
+const FEATURE_TRUECOLOR: u64 = 8;
+const FEATURE_SCROLLBACK: u64 = 16;
+const FEATURE_PASTE: u64 = 32;
+const FEATURE_MOUSE: u64 = 64;
+const RGB_COLORS: usize = 256;
+const PASTE_BYTES: usize = 4096;
+/// Fixed-size writable frame for scrolled cells. For a given epoch,
+/// the row count is the largest power of two fitting whole rows.
+/// Scroll sequence s resides at row s modulo that count. If the
+/// counter passes more rows in one batch, only the newest rows remain.
+const HISTORY_ORDER: usize = 6;
+
+/// Cell attribute bits. The low 16 bits are the colors: bits 0..8 the
+/// foreground index, 8..16 the background index.
+const ATTR_BOLD: u64 = 0x1_0000;
+const ATTR_DIM: u64 = 0x2_0000;
+const ATTR_UNDERLINE: u64 = 0x4_0000;
+const ATTR_REVERSE: u64 = 0x8_0000;
+const ATTR_BLINK: u64 = 0x10_0000;
+const ATTR_INVISIBLE: u64 = 0x20_0000;
+const ATTR_ITALIC: u64 = 0x40_0000;
+/// The right half of the double-width cell to its left (codepoint 0).
+const ATTR_WIDE_TAIL: u64 = 0x80_0000;
+/// The foreground is the provider's default, not the index.
+const ATTR_FG_DEFAULT: u64 = 0x100_0000;
+/// The background is the provider's default, not the index.
+const ATTR_BG_DEFAULT: u64 = 0x200_0000;
+/// Every bit a provider honours; the rest are masked off.
+const ATTR_FG_RGB: u64 = 0x400_0000;
+const ATTR_BG_RGB: u64 = 0x800_0000;
+const ATTR_MASK: u64 = 0xFFF_FFFF;
+
+/// Cursor flags.
+const CURSOR_VISIBLE: u64 = 1;
+const CURSOR_BLOCK: u64 = 2;
+const CURSOR_UNDERLINE: u64 = 4;
+const CURSOR_BAR: u64 = 8;
+
+/// Input event kinds.
+/// A key changed: `usage`, `value` (1 down, 0 up, 2 repeat), `mods`,
+/// and the layout's `codepoint` (0 for a key without one).
+const EVENT_KEY: u64 = 1;
+/// Text without a key (an input method): `codepoint`.
+const EVENT_TEXT: u64 = 2;
+/// The geometry changed: `a` cols, `b` rows, `value` the new epoch.
+/// The client redraws the whole grid in the new geometry.
+const EVENT_RESIZE: u64 = 3;
+/// Focus: `value` 1 gained, 0 lost.
+const EVENT_FOCUS: u64 = 4;
+/// The provider closed the session (the user logged off, the window
+/// closed): the terminal reads EOF from now on.
+const EVENT_HANGUP: u64 = 5;
+/// A UTF-8 span in the paste frame: offset `codepoint`, length `value`.
+/// `usage` identifies the span. The provider keeps it stable until
+/// GridHeader.paste_ack equals that identifier.
+const EVENT_PASTE: u64 = 6;
+
+/// Modifier bits (`mods`).
+const MOD_SHIFT: u64 = 1;
+const MOD_CTRL: u64 = 2;
+const MOD_ALT: u64 = 4;
+const MOD_META: u64 = 8;
+const MOD_CAPS: u64 = 16;
+
+/// Success.
+status OK = 0;
+/// The opcode is not one this provider speaks.
+status E_BAD_OPCODE = 1;
+/// The session is already open, or closed for good.
+status E_BUSY = 2;
+/// The provider could not allocate the frames.
+status E_NO_MEMORY = 3;
+status E_VERSION = 4;
+
+/// One cell, 8 bytes.
+struct Cell size 8 {
+    /// A Unicode scalar value; 0 is blank.
+    @0 codepoint: u32;
+    /// ATTR_* bits and the two color indexes.
+    @4 attr: u32;
+}
+
+/// The grid frame's first page. The provider stamps it at OPEN and on
+/// a resize; the client writes `generation`, `cursor_*`, `dirty`, `title*`
+/// and `bell`.
+struct GridHeader size 4096 {
+    @0 magic: u64;
+    @8 version: u32;
+    /// The geometry of `epoch` (informative: each side keeps its own).
+    @12 cols: u32;
+    @16 rows: u32;
+    /// The cells the frame holds.
+    @20 capacity: u32;
+    @24 epoch: u32;
+    @28 reserved: u32;
+    /// Odd during a batch, even when every client write is published.
+    @32 generation: u64;
+    @40 cursor_x: u16;
+    @42 cursor_y: u16;
+    /// CURSOR_* bits.
+    @44 cursor_flags: u32;
+    /// The epoch the client's cells are drawn in (the provider ignores
+    /// cells of a stale epoch).
+    @48 client_epoch: u32;
+    /// Bumped per bell.
+    @52 bell: u32;
+    /// Bumped per title change.
+    @56 title_gen: u32;
+    @60 title_len: u32;
+    /// The title, UTF-8.
+    @64 title: [u8; 64];
+    /// Row i changed: bit i % 64 of word i / 64. The provider takes
+    /// the bits with atomic exchange and retries them after a torn copy.
+    @128 dirty: [u64; 4];
+    @160 kick_pending: u32;
+    /// Cumulative number of lines scrolled out of the primary screen in
+    /// client_epoch (wrapping). The next history row has this sequence.
+    @164 scrolled: u32;
+    @168 paste_ack: u32;
+    /// RGB entries are 0x00RRGGBB and indexed by either color byte.
+    @192 rgb: [u32; 256];
+}
+
+/// One input record, 32 bytes (the input ring's unit).
+struct TermEvent size 32 {
+    @0 time_ns: u64;
+    /// EVENT_*.
+    @8 kind: u32;
+    /// MOD_* bits at the time of the event.
+    @12 mods: u32;
+    /// The HID usage (`page << 16 | id`) of a key.
+    @16 usage: u32;
+    @20 codepoint: u32;
+    @24 value: i32;
+    /// EVENT_RESIZE's cols and rows.
+    @28 a: u16;
+    @30 b: u16;
+}
+
+/// Open the session: the provider allocates the grid frame (order
+/// GRID_ORDER, stamped) and the input ring (order INPUT_RING_ORDER,
+/// stamped, the provider its producer) and grants both.
+op OPEN = 1 {
+    request {
+        a version: u64;
+        cap0 reply_channel: cap;
+    }
+    reply {
+        /// `cols | rows << 16 | epoch << 32`.
+        r0 geometry: u64;
+        /// FEATURE_* bits.
+        r1 features: u64;
+        /// The grid, read-write for the client.
+        cap0 grid: frame<GridHeader>;
+        /// The input ring, read-write (the consumer moves the tail).
+        cap1 input: frame;
+        /// Optional paste data, read-only for the client.
+        cap2 paste: frame;
+        /// Optional scrollback rows, written by the client.
+        cap3 history: frame;
+    }
+}
+
+/// The client changed the grid (NOTIFY — no reply).
+op EVENT_KICK = 2 {
+}
+
+/// The client is done: the provider unmaps the frames and forgets the
+/// session (the program's exit does the same).
+op CLOSE = 3 {
+}
+
+/// The client published rows scrolled above the top. The provider
+/// derives epoch and count from its last accepted snapshot.
+op SCROLLED = 4 {
+}
+
+/// The client changed GridHeader.bell.
+op BELL = 5 {
+}
+
+/// The client changed GridHeader.title (at most 64 bytes).
+op TITLE = 6 {
+}

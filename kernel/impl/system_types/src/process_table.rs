@@ -1,0 +1,618 @@
+//! Глобальный реестр процессов.
+//!
+//! Слой, который обещали doc-комментарии `crate::task` (`with_two_processes`,
+//! `count_refs`, `decrement_source`, `increment_source_except`): пер-процессные
+//! таблицы капов живут здесь, сисколл-слой приходит за ними по `ProcessId`.
+//!
+//! # Почему вектор ячеек, а не одна карта под локом
+//!
+//! Каждый `SLEEP_WAIT`/`SLEEP_WAKE` резолвит кап из таблицы ВЫЗЫВАЮЩЕГО
+//! процесса. Общий мьютекс на всю таблицу превратил бы шторм пробуждений
+//! (аудио-нагрузка: аппаратное IRQ на период буфера будит сотни потоков) в
+//! конвой, поэтому директорный лок разрешён только структурным операциям
+//! create/destroy, а доступ к процессу идёт прямо в ячейку по индексу слота.
+//! `Arc<Mutex<Process>>` не подходит по той же причине: клонирование `Arc`
+//! потребовало бы директорного лока на каждом сисколле.
+//!
+//! # Порядок локов
+//!
+//! Директория (только create/destroy) -> ячейка процесса (не более двух, в
+//! порядке ВОЗРАСТАНИЯ индекса слота) -> [отпустить] -> очередь нотификаций ->
+//! реестр задач -> ready-очередь. Ячейка процесса никогда не удерживается при
+//! входе в подсистему задач; обратный порядок запрещён. Сканы (`count_refs`,
+//! `decrement_source`, `increment_source_except`) держат не более одного лока
+//! ячейки одновременно, поэтому с `with_two_processes` не циклятся.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use slotmap::{Key, SlotMap};
+use ksync::Mutex;
+
+use crate::capability::KernelObjectIndex;
+use crate::task::{Process, ProcessId};
+use crate::task_group::{TaskGroupTable, TG_QUOTA_MEM};
+use crate::traits::arch::Arch;
+
+/// Отказ реестра процессов.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessError {
+    /// Id мёртв: не создавался, уничтожен или слот уже переиспользован.
+    Unknown(ProcessId),
+    /// Достигнут предел `max_procs` — честный отказ, не алиасинг.
+    Exhausted,
+    /// Операция над двумя процессами вызвана с одним и тем же id:
+    /// spin-mutex не реентерабелен, это защита от самоблокировки.
+    SameProcess,
+}
+
+/// Индекс слота из ключа (низ 32 бит упаковки KeyData).
+fn slot_of(pid: ProcessId) -> usize {
+    pid.data().as_ffi() as u32 as usize
+}
+
+/// Версия ключа (верх 32 бит) — тег живучести ячейки.
+fn version_of(pid: ProcessId) -> u32 {
+    (pid.data().as_ffi() >> 32) as u32
+}
+
+/// Ячейка одного процесса: версия ключа плюс сам процесс в `Box`.
+///
+/// Процесс живёт в куче, чтобы пустые ячейки стоили восемь байт, а не весь
+/// `Process<A>` (в нём `A::Vm` и две таблицы капов).
+struct ProcessSlot<A: Arch> {
+    version: u32,
+    proc: Option<Box<Process<A>>>,
+}
+
+/// Реестр процессов: директория-аллокатор ключей плюс вектор ячеек.
+pub struct ProcessTable<A: Arch> {
+    /// Только структурные операции: выдать и изъять ключ. Доступ к процессу
+    /// через неё не идёт — иначе она стала бы общим локом на wake-пути.
+    directory: Mutex<SlotMap<ProcessId, ()>>,
+    slots: Vec<Mutex<ProcessSlot<A>>>,
+    max_procs: usize,
+    /// Бюджет роста кап-таблиц (правка 2026-12-08): группы задач, с
+    /// которых списываются страницы за рост. `None` — рост выключен
+    /// (квоты фиксированы, как до правки).
+    budget: Option<&'static TaskGroupTable>,
+}
+
+impl<A: Arch> ProcessTable<A> {
+    /// Таблица на `max_procs` процессов.
+    pub fn new(max_procs: usize) -> Self {
+        Self {
+            directory: Mutex::new(SlotMap::with_capacity_and_key(max_procs)),
+            // SlotMap держит сентинел в слоте 0: пользовательские индексы —
+            // 1..=max_procs, поэтому ячеек на единицу больше (тот же приём,
+            // что в TaskRegistry::new).
+            slots: (0..max_procs + 1)
+                .map(|_| {
+                    Mutex::new(ProcessSlot {
+                        version: 0,
+                        proc: None,
+                    })
+                })
+                .collect(),
+            max_procs,
+            budget: None,
+        }
+    }
+
+    /// Подключить бюджет роста кап-таблиц: процессы групп получают слоты
+    /// сверх стартовой квоты, оплачивая их страницами `TG_QUOTA_MEM`.
+    ///
+    /// Порядок локов: ячейка процесса -> слоты групп (лист). Таблица групп
+    /// не обращается к процессам, поэтому обратного порядка нет.
+    pub fn with_cap_budget(mut self, groups: &'static TaskGroupTable) -> Self {
+        self.budget = Some(groups);
+        self
+    }
+
+    /// Дорастить кап-таблицы процесса, если запас слотов мал: заряд
+    /// группе; отказ бюджета — молча, вставка упрётся в `CapError::Limit`.
+    fn top_up(&self, p: &mut Process<A>) {
+        let Some(groups) = self.budget else {
+            return;
+        };
+        if let Some((group, slots, pages)) = p.cap_growth_wanted()
+            && groups.charge(group, TG_QUOTA_MEM, pages).is_ok()
+        {
+            p.cap_grow(slots, pages);
+        }
+    }
+
+    /// Зарегистрировать готовый процесс и вернуть его живой `ProcessId`.
+    pub fn create(&self, proc: Process<A>) -> Result<ProcessId, ProcessError> {
+        let pid = {
+            let mut dir = self.directory.lock();
+            if dir.len() >= self.max_procs {
+                return Err(ProcessError::Exhausted);
+            }
+            dir.insert(())
+        };
+        let Some(cell) = self.slots.get(slot_of(pid)) else {
+            // slotmap не выдаёт индекс за пределом числа живых ключей; сюда
+            // попадаем только при рассогласовании пределов — ключ возвращаем.
+            self.directory.lock().remove(pid);
+            return Err(ProcessError::Exhausted);
+        };
+        let mut slot = cell.lock();
+        slot.version = version_of(pid);
+        slot.proc = Some(Box::new(proc));
+        Ok(pid)
+    }
+
+    /// Изъять процесс и вернуть его владельцу: kill-путь гоняет по нему
+    /// `refs_snapshot`. Берёт тот же лок ячейки, что и любой сисколл, поэтому
+    /// «невидимой мутации обречённого процесса» не возникает.
+    pub fn destroy(&self, pid: ProcessId) -> Result<Box<Process<A>>, ProcessError> {
+        {
+            let mut dir = self.directory.lock();
+            if dir.remove(pid).is_none() {
+                return Err(ProcessError::Unknown(pid));
+            }
+        }
+        let cell = self
+            .slots
+            .get(slot_of(pid))
+            .ok_or(ProcessError::Unknown(pid))?;
+        let mut slot = cell.lock();
+        slot.version = 0;
+        let p = slot.proc.take().ok_or(ProcessError::Unknown(pid))?;
+        if let (Some(groups), Some(group)) = (self.budget, p.group()) {
+            groups.refund(group, TG_QUOTA_MEM, p.cap_pages_charged());
+        }
+        Ok(p)
+    }
+
+    /// Жив ли процесс: версия ключа сверяется под локом ячейки.
+    pub fn alive(&self, pid: ProcessId) -> bool {
+        let Some(cell) = self.slots.get(slot_of(pid)) else {
+            return false;
+        };
+        let slot = cell.lock();
+        slot.version == version_of(pid) && slot.proc.is_some()
+    }
+
+    /// Доступ к процессу на запись под локом его ячейки.
+    pub fn with_process<R>(
+        &self,
+        pid: ProcessId,
+        f: impl FnOnce(&mut Process<A>) -> R,
+    ) -> Result<R, ProcessError> {
+        let cell = self
+            .slots
+            .get(slot_of(pid))
+            .ok_or(ProcessError::Unknown(pid))?;
+        let mut slot = cell.lock();
+        if slot.version != version_of(pid) {
+            return Err(ProcessError::Unknown(pid));
+        }
+        match slot.proc.as_mut() {
+            Some(p) => {
+                self.top_up(p);
+                Ok(f(p))
+            }
+            None => Err(ProcessError::Unknown(pid)),
+        }
+    }
+
+    /// Доступ к процессу на чтение под локом его ячейки.
+    pub fn with_process_ref<R>(
+        &self,
+        pid: ProcessId,
+        f: impl FnOnce(&Process<A>) -> R,
+    ) -> Result<R, ProcessError> {
+        let cell = self
+            .slots
+            .get(slot_of(pid))
+            .ok_or(ProcessError::Unknown(pid))?;
+        let slot = cell.lock();
+        if slot.version != version_of(pid) {
+            return Err(ProcessError::Unknown(pid));
+        }
+        match slot.proc.as_ref() {
+            Some(p) => Ok(f(p)),
+            None => Err(ProcessError::Unknown(pid)),
+        }
+    }
+
+    /// Доступ сразу к двум процессам.
+    ///
+    /// Локи берутся в порядке возрастания индекса слота — защита от взаимной
+    /// блокировки при встречных вызовах, — а `f` получает процессы В ПОРЯДКЕ
+    /// АРГУМЕНТОВ: вызывающему не нужно знать, кто из двух младше.
+    pub fn with_two_processes<R>(
+        &self,
+        a: ProcessId,
+        b: ProcessId,
+        f: impl FnOnce(&mut Process<A>, &mut Process<A>) -> R,
+    ) -> Result<R, ProcessError> {
+        if a == b {
+            return Err(ProcessError::SameProcess);
+        }
+        let (ia, ib) = (slot_of(a), slot_of(b));
+        let (lo_idx, lo_pid, hi_idx, hi_pid) = if ia < ib {
+            (ia, a, ib, b)
+        } else {
+            (ib, b, ia, a)
+        };
+        let lo_cell = self
+            .slots
+            .get(lo_idx)
+            .ok_or(ProcessError::Unknown(lo_pid))?;
+        let hi_cell = self
+            .slots
+            .get(hi_idx)
+            .ok_or(ProcessError::Unknown(hi_pid))?;
+        let mut lo = lo_cell.lock();
+        let mut hi = hi_cell.lock();
+        if lo.version != version_of(lo_pid) {
+            return Err(ProcessError::Unknown(lo_pid));
+        }
+        if hi.version != version_of(hi_pid) {
+            return Err(ProcessError::Unknown(hi_pid));
+        }
+        let (Some(lo_p), Some(hi_p)) = (lo.proc.as_mut(), hi.proc.as_mut()) else {
+            return Err(ProcessError::Unknown(lo_pid));
+        };
+        self.top_up(lo_p);
+        self.top_up(hi_p);
+        if ia < ib {
+            Ok(f(lo_p, hi_p))
+        } else {
+            Ok(f(hi_p, lo_p))
+        }
+    }
+
+    /// Глобальный подсчёт живых ссылок на объект: сумма по всем процессам.
+    pub fn count_refs<O: KernelObjectIndex>(&self, object_id: usize) -> usize {
+        let mut total = 0;
+        for cell in &self.slots {
+            let slot = cell.lock();
+            if let Some(p) = slot.proc.as_ref() {
+                total += p.count_refs_by_object::<O>(object_id);
+            }
+        }
+        total
+    }
+
+    /// Глобальный декремент владельческой записи объекта: обход до первого
+    /// процесса, где запись нашлась (владелец записи уникален).
+    pub fn decrement_source<O: KernelObjectIndex>(&self, object_id: usize) -> bool {
+        for cell in &self.slots {
+            let mut slot = cell.lock();
+            if let Some(p) = slot.proc.as_mut()
+                && p.decrement_owned_reference::<O>(object_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Глобальный инкремент владельческой записи объекта в любом процессе,
+    /// КРОМЕ `except`: шаг mint/grant из уже выданной ссылки, где у самого
+    /// вызывающего записи владельца может не быть.
+    pub fn increment_source_except<O: KernelObjectIndex>(
+        &self,
+        object_id: usize,
+        except: ProcessId,
+    ) -> bool {
+        let skip_idx = slot_of(except);
+        let skip_ver = version_of(except);
+        for (idx, cell) in self.slots.iter().enumerate() {
+            let mut slot = cell.lock();
+            if idx == skip_idx && slot.version == skip_ver {
+                continue;
+            }
+            if let Some(p) = slot.proc.as_mut()
+                && p.increment_owned_reference::<O>(object_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// v3/п.20: глобальное гашение ссылок на объект — revoke-sweep.
+    ///
+    /// Обходит все процессы, изымая ссылки вида `object_type` с
+    /// `object_id` (по одному локу ячейки за раз — своя ячейка НЕ
+    /// удерживается). Возвращает суммарное число изъятых. Вызывается
+    /// ПОСЛЕ изъятия владельческой записи: новые mint'ы падают —
+    /// источника нет; сам вызов и вызывающий mint идут под серий-локом
+    /// деривации в `system_impl::cap` (сериал вместо CDT — план 3.3,
+    /// шаг 9), поэтому довставки после sweep не бывает.
+    pub fn remove_refs_everywhere(&self, object_type: usize, object_id: usize) -> usize {
+        let mut total = 0;
+        for cell in &self.slots {
+            let mut slot = cell.lock();
+            if let Some(p) = slot.proc.as_mut() {
+                total += p.remove_refs_by_object_raw(object_type, object_id);
+            }
+        }
+        total
+    }
+
+    /// Шаг 24 (хендлы-в-сообщении): типо-стёртый инкремент счётчика
+    /// записи-владельца объекта в любом процессе КРОМЕ `except` (копия
+    /// капа из ссылки, чья запись-владелец живёт в другом процессе).
+    /// `true` — запись нашлась и счётчик увеличен.
+    pub fn increment_source_raw(
+        &self,
+        object_type: usize,
+        object_id: usize,
+        except: ProcessId,
+    ) -> bool {
+        let skip_idx = slot_of(except);
+        let skip_ver = version_of(except);
+        for (idx, cell) in self.slots.iter().enumerate() {
+            let mut slot = cell.lock();
+            if idx == skip_idx && slot.version == skip_ver {
+                continue;
+            }
+            if let Some(p) = slot.proc.as_mut()
+                && p.increment_owned_raw(object_type, object_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Шаг 24 (хендлы-в-сообщении): типо-стёртый декремент счётчика
+    /// владельческой записи объекта в любом процессе (смерть капа в
+    /// полёте — ревокация/сброс канала с недоставленными сообщениями).
+    /// `true` — запись нашлась и декрементирована. Обход один-лок-за-раз
+    /// (не циклится с двухъядерными захватами), как у
+    /// [`Self::decrement_source`].
+    pub fn decrement_source_raw(&self, object_type: usize, object_id: usize) -> bool {
+        for cell in &self.slots {
+            let mut slot = cell.lock();
+            if let Some(p) = slot.proc.as_mut()
+                && p.decrement_owned_raw(object_type, object_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Шаг 24 (TASK_GROUP_KILL): живые процессы (pid, группа) — снимок
+    /// по одной ячейке за раз (без удержания директорного лока). Группа
+    /// `None` — процесс вне группового учёта (ранний boot).
+    pub fn group_snapshot(&self) -> Vec<(ProcessId, Option<usize>)> {
+        let mut out = Vec::new();
+        for (idx, cell) in self.slots.iter().enumerate() {
+            let slot = cell.lock();
+            let Some(p) = slot.proc.as_ref() else {
+                continue;
+            };
+            // Версия ячейки — по индексу слота: ключи SlotMap младше
+            // своей ячейки не бывают (create держит директорию).
+            let pid_key = slotmap::KeyData::from_ffi(((slot.version as u64) << 32) | idx as u64);
+            let pid = ProcessId::try_from(pid_key).expect("KeyData живой ячейки валиден");
+            out.push((pid, p.group()));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capability::{CapabilityData, Rights};
+    use crate::kobject::{SyncKObj, TaskKObj};
+    use crate::mock::TestArch;
+    use crate::task::CapId;
+    use alloc::sync::Arc;
+
+    const OBJ: usize = 0x6000;
+
+    fn table() -> ProcessTable<TestArch> {
+        ProcessTable::new(8)
+    }
+
+    /// Процесс с маркером-владением: по нему тест отличает один процесс от другого.
+    fn marked(marker: usize) -> (Process<TestArch>, CapId<TaskKObj>) {
+        let mut p = Process::new();
+        let id = p
+            .insert_owned::<TaskKObj>(CapabilityData::new(marker))
+            .unwrap();
+        (p, id)
+    }
+
+    fn ref_count(t: &ProcessTable<TestArch>, pid: ProcessId, id: CapId<SyncKObj>) -> usize {
+        t.with_process_ref(pid, |p| p.owned_cap(id).unwrap().reference_count())
+            .unwrap()
+    }
+
+    /// Владелец записи в pid1 плюс ссылка, выданная в pid2.
+    fn owner_and_grantee(
+        t: &ProcessTable<TestArch>,
+    ) -> (ProcessId, ProcessId, CapId<SyncKObj>) {
+        let mut p1 = Process::new();
+        let owner = p1
+            .insert_owned::<SyncKObj>(CapabilityData::new(OBJ))
+            .unwrap();
+        let pid1 = t.create(p1).unwrap();
+        let pid2 = t.create(Process::new()).unwrap();
+        t.with_two_processes(pid1, pid2, |from, to| {
+            Process::<TestArch>::grant_reference(owner, from, to, Rights::WAIT, None).unwrap();
+        })
+        .unwrap();
+        (pid1, pid2, owner)
+    }
+
+    #[test]
+    fn create_yields_distinct_live_ids() {
+        let t = table();
+        let a = t.create(Process::new()).unwrap();
+        let b = t.create(Process::new()).unwrap();
+        assert_ne!(a, b);
+        assert!(t.alive(a) && t.alive(b));
+    }
+
+    #[test]
+    fn create_beyond_max_procs_is_exhausted() {
+        let t = ProcessTable::<TestArch>::new(2);
+        t.create(Process::new()).unwrap();
+        t.create(Process::new()).unwrap();
+        assert_eq!(t.create(Process::new()), Err(ProcessError::Exhausted));
+    }
+
+    #[test]
+    fn stale_id_never_aliases_recycled_slot() {
+        let t = table();
+        let (p, _marker) = marked(1);
+        let old = t.create(p).unwrap();
+        t.destroy(old).unwrap();
+        let new = t.create(Process::new()).unwrap();
+        assert!(!t.alive(old), "устаревший id мёртв навсегда");
+        assert!(t.alive(new));
+        assert!(matches!(
+            t.with_process(old, |_| ()),
+            Err(ProcessError::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn destroy_returns_the_process() {
+        let t = table();
+        let (p, marker) = marked(7);
+        let pid = t.create(p).unwrap();
+        let boxed = t.destroy(pid).unwrap();
+        assert_eq!(boxed.owned_cap(marker).unwrap().object_id(), 7);
+        assert!(!t.alive(pid));
+        assert!(matches!(
+            t.destroy(pid),
+            Err(ProcessError::Unknown(_))
+        ), "двойной destroy отклоняется");
+    }
+
+    #[test]
+    fn with_two_processes_hands_processes_in_argument_order() {
+        let t = table();
+        let (pa, ca) = marked(1);
+        let (pb, cb) = marked(2);
+        let a = t.create(pa).unwrap();
+        let b = t.create(pb).unwrap();
+
+        let got = t
+            .with_two_processes(a, b, |x, y| {
+                (
+                    x.owned_cap(ca).unwrap().object_id(),
+                    y.owned_cap(cb).unwrap().object_id(),
+                )
+            })
+            .unwrap();
+        assert_eq!(got, (1, 2), "порядок аргументов обязан соблюдаться");
+
+        let swapped = t
+            .with_two_processes(b, a, |x, y| {
+                (
+                    x.owned_cap(cb).unwrap().object_id(),
+                    y.owned_cap(ca).unwrap().object_id(),
+                )
+            })
+            .unwrap();
+        assert_eq!(swapped, (2, 1));
+    }
+
+    #[test]
+    fn with_two_processes_rejects_same_pid() {
+        let t = table();
+        let a = t.create(Process::new()).unwrap();
+        assert_eq!(
+            t.with_two_processes(a, a, |_, _| ()).err(),
+            Some(ProcessError::SameProcess)
+        );
+    }
+
+    #[test]
+    fn concurrent_two_process_ops_do_not_deadlock() {
+        let t = Arc::new(table());
+        let a = t.create(Process::new()).unwrap();
+        let b = t.create(Process::new()).unwrap();
+        std::thread::scope(|s| {
+            let t1 = Arc::clone(&t);
+            s.spawn(move || {
+                for _ in 0..500 {
+                    t1.with_two_processes(a, b, |_, _| ()).unwrap();
+                }
+            });
+            let t2 = Arc::clone(&t);
+            s.spawn(move || {
+                for _ in 0..500 {
+                    t2.with_two_processes(b, a, |_, _| ()).unwrap();
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn scan_does_not_deadlock_against_two_process_lock() {
+        // скан держит не более одного лока ячейки, поэтомусосуществует с двухлоковым захватом
+        let t = Arc::new(table());
+        let a = t.create(Process::new()).unwrap();
+        let b = t.create(Process::new()).unwrap();
+        std::thread::scope(|s| {
+            let t1 = Arc::clone(&t);
+            s.spawn(move || {
+                for _ in 0..300 {
+                    t1.with_two_processes(a, b, |_, _| ()).unwrap();
+                }
+            });
+            for _ in 0..300 {
+                let _ = t.count_refs::<SyncKObj>(OBJ);
+                let _ = t.decrement_source::<SyncKObj>(OBJ);
+            }
+        });
+    }
+
+    #[test]
+    fn count_refs_sums_across_all_processes() {
+        let t = table();
+        assert_eq!(t.count_refs::<SyncKObj>(OBJ), 0, "пустая таблица");
+        let (pid1, _pid2, owner) = owner_and_grantee(&t);
+        assert_eq!(
+            t.count_refs::<SyncKObj>(OBJ),
+            1,
+            "ссылка в чужом процессе учтена"
+        );
+        assert_eq!(ref_count(&t, pid1, owner), 2);
+    }
+
+    #[test]
+    fn decrement_source_finds_owner_in_foreign_process() {
+        let t = table();
+        let (pid1, _pid2, owner) = owner_and_grantee(&t);
+        assert!(t.decrement_source::<SyncKObj>(OBJ));
+        assert_eq!(ref_count(&t, pid1, owner), 1);
+        assert!(
+            !t.decrement_source::<SyncKObj>(0xDEAD),
+            "несуществующий объект не находится"
+        );
+    }
+
+    #[test]
+    fn increment_source_except_skips_the_caller() {
+        let t = table();
+        let mut p1 = Process::new();
+        let owner = p1
+            .insert_owned::<SyncKObj>(CapabilityData::new(OBJ))
+            .unwrap();
+        let pid1 = t.create(p1).unwrap();
+        assert!(
+            !t.increment_source_except::<SyncKObj>(OBJ, pid1),
+            "свой же процесс пропускается"
+        );
+        assert_eq!(ref_count(&t, pid1, owner), 1);
+
+        let pid2 = t.create(Process::new()).unwrap();
+        assert!(t.increment_source_except::<SyncKObj>(OBJ, pid2));
+        assert_eq!(ref_count(&t, pid1, owner), 2);
+    }
+}

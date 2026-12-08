@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Run a Nomad image in QEMU and attach GDB to the kernel."""
+
+import argparse
+import os
+from pathlib import Path
+import shlex
+import shutil
+from tempfile import mkdtemp
+
+from common import ARTIFACTS, GUESTS, cli, require_file, run
+
+
+FIRMWARE_PAIRS = (
+    ("/usr/share/qemu", "ovmf-x86_64-4m-code.bin", "ovmf-x86_64-4m-vars.bin"),
+    ("/usr/share/OVMF", "OVMF_CODE_4M.fd", "OVMF_VARS_4M.fd"),
+    ("/usr/share/edk2/x64", "OVMF_CODE.4m.fd", "OVMF_VARS.4m.fd"),
+    ("/usr/share/ovmf", "OVMF_CODE_4M.fd", "OVMF_VARS_4M.fd"),
+    ("/usr/share/edk2/ovmf", "OVMF_CODE.fd", "OVMF_VARS.fd"),
+    ("/usr/share/OVMF", "OVMF_CODE.fd", "OVMF_VARS.fd"),
+)
+
+
+def find_firmware(args):
+    code = args.ovmf_code or os.environ.get("OVMF_CODE")
+    variables = args.ovmf_vars or os.environ.get("OVMF_VARS")
+    if code and variables:
+        return require_file(Path(code).resolve()), require_file(Path(variables).resolve())
+    if code or variables:
+        raise RuntimeError("Укажите оба файла OVMF через --ovmf-code и --ovmf-vars.")
+    for directory, code_name, vars_name in FIRMWARE_PAIRS:
+        code_path = Path(directory) / code_name
+        vars_path = Path(directory) / vars_name
+        if code_path.is_file() and vars_path.is_file():
+            return code_path, vars_path
+    raise RuntimeError("Не найдена пара OVMF CODE/VARS. Укажите --ovmf-code и --ovmf-vars.")
+
+
+def qemu_path(path):
+    return str(path).replace(",", ",,")
+
+
+def run_qemu(args, build_dir):
+    image = require_file(build_dir / "esp.img")
+    symbols = require_file(build_dir / "kernel.elf") if args.gdb else None
+    qemu = shutil.which("qemu-system-x86_64")
+    if qemu is None:
+        raise RuntimeError("qemu-system-x86_64 не найден в PATH.")
+    code, variables = find_firmware(args)
+    usb_disk = require_file(args.usb_disk.resolve()) if args.usb_disk else None
+
+    logs = Path(mkdtemp(prefix="qemu-", dir=ARTIFACTS))
+    vars_copy = logs / "OVMF_VARS.fd"
+    shutil.copyfile(variables, vars_copy)
+    command = [
+        qemu,
+        "-machine", "q35,accel=tcg", "-cpu", "max", "-m", str(args.memory),
+        "-smp", str(args.cpus), "-display", "none", "-monitor", "none", "-no-reboot",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(code)}",
+        "-drive", f"if=pflash,format=raw,file={qemu_path(vars_copy)}",
+        "-drive", f"format=raw,snapshot=on,file={qemu_path(image)}",
+        "-chardev", f"file,id=com1,path={qemu_path(logs / 'serial.log')}",
+        "-serial", "chardev:com1",
+        "-chardev", f"file,id=pci,path={qemu_path(logs / 'pci-serial.log')}",
+        "-device", "pci-serial,chardev=pci",
+        "-device", "intel-iommu",
+        "-nic", "none",
+    ]
+    if args.guest in ("a", "b", "toolchain"):
+        command += ["-netdev", "user,id=stand,restrict=on", "-device",
+                    "virtio-net-pci,netdev=stand,iommu_platform=on,disable-legacy=on"]
+    if args.guest == "usb" or usb_disk is not None:
+        command += ["-device", "qemu-xhci,id=xhci"]
+    if usb_disk is not None:
+        command += ["-drive", f"if=none,id=usb,format=raw,snapshot=on,file={qemu_path(usb_disk)}",
+                    "-device", "usb-storage,drive=usb,bus=xhci.0"]
+    print(f"Логи QEMU: {logs}", flush=True)
+    env = os.environ.copy()
+    env.setdefault("TMPDIR", str(logs))
+    if symbols is not None:
+        # GDB owns the QEMU child and exchanges packets over its stdin/stdout.
+        command += ["-S", "-gdb", "stdio"]
+        gdb_commands = Path(__file__).with_name("qemu.gdb").resolve()
+        os.execvpe("gdb", ["gdb", str(symbols), "-ex", f"target remote | exec {shlex.join(command)}",
+                           "-x", str(gdb_commands)], env)
+    run(command, env=env)
+
+
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("ожидается целое число больше нуля")
+    return number
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Запуск и отладка ядра Nomad в QEMU")
+    tasks = parser.add_subparsers(dest="task", required=True)
+    launch = tasks.add_parser("run", help="запустить образ в QEMU")
+    launch.add_argument("--gdb", action="store_true", help="запустить QEMU из GDB с паузой на старте")
+    launch.add_argument("--cpus", type=positive_int, default=4)
+    launch.add_argument("--memory", type=positive_int, default=2048, help="память гостя в МиБ")
+    launch.add_argument("--ovmf-code", type=Path)
+    launch.add_argument("--ovmf-vars", type=Path)
+    launch.add_argument("--usb-disk", type=Path, help="подключить RAW-образ как USB-накопитель")
+    launch.add_argument("--guest", choices=GUESTS, default="synthetic")
+    launch.add_argument("--build-dir", type=Path, help="каталог конкретной сборки")
+    args = parser.parse_args()
+
+    selected = args.build_dir or ARTIFACTS / f"latest-{args.guest}"
+    if not selected.is_dir():
+        raise RuntimeError(f"Сборка не найдена: {selected}. Выполните scripts/build.py image.")
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    run_qemu(args, selected.resolve())
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli(main))

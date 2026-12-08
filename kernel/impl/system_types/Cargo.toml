@@ -1,0 +1,15 @@
+[package]
+name = "system_types"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ksync = { workspace = true }
+bitflags = { workspace = true }
+spin = { workspace = true }
+slotmap = { workspace = true }
+thiserror = { workspace = true }
+# Транспорт IPC (шаг 15): кольцо Вьюкова; только no_std-часть крейта
+# (без фичи std): спин-парковки nipc в ядро не едут — парковка через
+# очереди нотификаций планировщика.
+nipc = { path = "../../ipc", default-features = false }

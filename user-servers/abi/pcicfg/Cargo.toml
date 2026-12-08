@@ -1,0 +1,16 @@
+[package]
+name = "mimoza-pci"
+version = "0.1.0"
+edition = "2024"
+description = "The PCI surface the Mimoza userspace speaks (the port's userspace-local replacement for the old kernel's shared/pci): ECAM enumeration, per-function config windows, BAR decoding, command gating — host-tested over an in-memory ECAM image."
+
+[lib]
+name = "pci"
+
+[features]
+default = ["alloc"]
+alloc = []
+
+[dependencies]
+
+[dev-dependencies]

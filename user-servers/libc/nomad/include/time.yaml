@@ -1,0 +1,9 @@
+# nomad additions to <time.h>: C23 functions llvm-libc 22 lacks.
+functions:
+  - name: timespec_getres
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: struct timespec *
+      - type: int

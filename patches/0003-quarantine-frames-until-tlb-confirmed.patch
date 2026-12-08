@@ -1,0 +1,929 @@
+diff --git a/kernel/CHANGES.md b/kernel/CHANGES.md
+index 0d707bd..e3ee81b 100755
+--- a/kernel/CHANGES.md
++++ b/kernel/CHANGES.md
+@@ -1,5 +1,26 @@
+ # kernel_o — полный архив со всеми правками (шаги 1–7)
+ 
++## Дополнение 2026-12-07 (3): карантин кадров до подтверждения TLB
++
++Закрывает пункт «что не закрыто» из дополнения (2) ниже. Если барьер shootdown выходил по бюджету, кадры всё равно возвращались в пул, хотя на соседнем ядре могла остаться запись TLB. Новый владелец кадра делил бы его со старым отображением — доступ к освобождённой памяти на уровне MMU. Теперь такие кадры в пул не уходят, пока все ядра не подтвердят нужное поколение shootdown.
++
++**Как устроено.**
++
++- `system_types::frames::Fence` — `Done` (все ядра подтвердили) или `Pending(n)` (ждать поколение `n`). Поколения монотонны, `join` берёт старшее.
++- `DirectMap::retype` возвращает `Result<Fence, MapError>`, у трейта появился `confirmed(n)` (по умолчанию `true`).
++- `FrameTable::release_after(…, after: Fence)` снимает запись сразу. Если `after` или барьер возврата типа WB не подтверждены, диапазон идёт в карантин: кадры не освобождены, квота пула списана, никому не выдаются. `release` = `release_after(…, Done)`, остальные вызывающие не менялись. Для диапазона посреди retype поколение едет в слоте `Dying { after }`, и `finish_retype` при освобождении ставит кадры в карантин.
++- `FrameTable::drain_deferred` возвращает в пул подтвердившиеся диапазоны. Быстрый путь — одно атомарное чтение. Лок карантина — лист: под ним только проверка поколения, `scrub`/`free_range` — после него. Нет памяти под запись карантина — кадры утекают с квотой (лучше потерять память, чем отдать её при живой чужой записи TLB).
++- `system_impl`: шов `SHOOTDOWN: Once<ShootdownSeam { barrier, epoch, confirmed }>` вместо `FLUSH_BARRIER_HOOK`. `flush_barrier()` возвращает `Fence`; поколение читается до барьера и покрывает все запросы вызывающего. `unmap_sites`/`unmap_derived` отдают `Fence`. Revoke и `mem_release_frame` освобождают кадры через новый `release_swept` (карантин + попутный дренаж; seed-диапазон — успех, как раньше). `MEM_ALLOC` дренирует карантин перед выдачей.
++- `MEM_UNMAP`/`MEM_PROTECT` кадров не освобождают: при `Pending` кадры остаются за владельцем капа. Их будущий release ждёт барьер последнего поколения, которое покрывает и этот unmap.
++- `arch_x86::tlb::confirmed(n)` — подтвердили ли все online-ядра поколение (своё подтверждение даётся тут же), без локов. `tlb::quiesce()` — точка подтверждения при входе в сисколл (`core_syscall_impl`) и на круге idle-цикла перед `hlt`. Ядро применяет запрос, даже если его IPI потерян или пришёл при IF=0, и карантин не ждёт прерывания.
++
++**Что остаётся.**
++
++- `finish_retype` в тип WC/UC при `Pending`: другое ядро до подтверждения видит старый тип псевдонима прямого отображения. Это несовпадение типов памяти на ядерном псевдониме, а не доступ к освобождённой памяти (диапазон занят), поэтому тип записывается как есть.
++- На платформе, где IPI не доставляются вообще, а idle-ядро спит в `hlt` без таймера, карантин не опустеет. Пул там теряет освобождаемую память, вместо того чтобы отдавать её с риском. До сих пор это был полигон QEMU-TCG; признак в трассе — `tlb: shootdown barrier TIMEOUT` и растущий `FrameTable::deferred()`.
++
++Тесты: `frames` — `fences_join_to_the_later_generation`, `unconfirmed_unmaps_keep_the_frames_out_of_the_pool`, `a_fence_confirmed_by_release_time_frees_at_once`, `an_unconfirmed_writeback_retype_quarantines_the_frames`, `a_fence_given_mid_retype_reaches_the_retype_that_frees`. `system_impl` — сквозной `unconfirmed_sweep_quarantines_frames_until_the_generation_is_confirmed` (`CAP_DESTROY_OWNED` при барьере по бюджету → карантин → `MEM_ALLOC` после подтверждения возвращает кадры). `tlb` — шаг 11 (`confirmed`, `quiesce`). Весь workspace ядра — 661 тест, host-сборка без предупреждений. Сборка под `x86_64-unknown-none` и полигон QEMU-SMP в этой сессии не прогонялись.
++
+ ## Дополнение 2026-12-07 (2): спин и барьер — точки обслуживания shootdown
+ 
+ Правка выше вынесла барьер из-под `DERIVATION_LOCK`, но закрыла частный случай. Причина у бага общая: ядро, ждущее с IF=0, на shootdown-IPI не отвечает. Тело сисколла и обработчики прерываний всегда идут с IF=0 (SFMASK), а таких точек ожидания в ядре две — спин на локе и сам барьер. Док-блок `arch_x86::tlb` утверждал обратное («отправитель спин-ждёт с IF=1»); это было неверно.
+diff --git a/kernel/arch/x86/src/tlb.rs b/kernel/arch/x86/src/tlb.rs
+index 3b1a83c..8fb72fe 100755
+--- a/kernel/arch/x86/src/tlb.rs
++++ b/kernel/arch/x86/src/tlb.rs
+@@ -341,6 +341,26 @@ pub fn service_pending() {
+     on_shootdown_ipi();
+ }
+ 
++/// Подтвердили ли все online-ядра поколение `epoch` к этому моменту
++/// (карантин кадров, `FrameTable::drain_deferred`). Своё подтверждение
++/// вызывающий даёт тут же. Без локов и без ожидания.
++pub fn confirmed(epoch: usize) -> bool {
++    if crate::percpu::ready() {
++        on_shootdown_ipi();
++    }
++    lagging(epoch) == 0
++}
++
++/// Точка подтверждения, через которую ядро проходит регулярно (вход в
++/// сисколл, круг idle-цикла): применить опубликованный запрос, даже
++/// если его IPI потерян или пришёл при IF=0. Без этого кадры в
++/// карантине ждали бы, пока до ядра дойдёт прерывание. Стоимость
++/// без запросов — два атомарных чтения. Требует включённый per-CPU
++/// блок (диспетчер).
++pub fn quiesce() {
++    on_shootdown_ipi();
++}
++
+ /// Число барьеров, ждущих прямо сейчас (взводит обслуживание в
+ /// спинах на локах — [`service_pending`]).
+ static WAITERS: AtomicUsize = AtomicUsize::new(0);
+@@ -568,6 +588,19 @@ mod tests {
+         assert_eq!(barrier_timeouts(), timeouts + 1);
+         assert!(RESENDS.load(Ordering::Acquire) > resends, "отстающему IPI повторён");
+         assert_eq!(WAITERS.load(Ordering::Acquire), 0);
++
++        // 11. Подтверждение поколения для карантина: молчащее ядро —
++        // нет; ответило (штамп) — да; своё ядро подтверждает само.
++        set_online(1);
++        let later = publish(KERNEL_RANGE, 0xE000_0000, 0x1000);
++        assert!(!confirmed(later), "CPU1 не подтвердил");
++        assert_eq!(APPLIED[me].load(Ordering::Acquire), later, "своё подтверждение — сразу");
++        APPLIED[1].fetch_max(later, Ordering::AcqRel);
++        assert!(confirmed(later));
++        ONLINE.fetch_and(!2, Ordering::AcqRel);
++        let next = publish(KERNEL_RANGE, 0xF000_0000, 0x1000);
++        quiesce();
++        assert_eq!(APPLIED[me].load(Ordering::Acquire), next, "точка подтверждения");
+     }
+ 
+     /// Маска CR3-адресных бит: PCID/PCD/PWT отбрасываются.
+diff --git a/kernel/impl/kernel/src/boot.rs b/kernel/impl/kernel/src/boot.rs
+index defebaf..c14dbff 100755
+--- a/kernel/impl/kernel/src/boot.rs
++++ b/kernel/impl/kernel/src/boot.rs
+@@ -389,8 +389,10 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
+     // Шаг 15: барьер shootdown — шов сисколл-слоя (после отпускания
+     // локов mem_unmap/ревокации). Трасса — только при живом запросе
+     // (смоук-маркер полигона: «_broadcast + AP applied_).
+-    system_impl::FLUSH_BARRIER_HOOK.call_once(|| {
+-        || {
++    system_impl::SHOOTDOWN.call_once(|| system_impl::ShootdownSeam {
++        epoch: arch_x86::tlb::requested_epoch,
++        confirmed: arch_x86::tlb::confirmed,
++        barrier: || {
+             let epoch = arch_x86::tlb::requested_epoch();
+             let online = arch_x86::tlb::online_count();
+             let stamps = arch_x86::tlb::applied_dump();
+@@ -400,8 +402,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
+             ));
+             let done = arch_x86::tlb::shootdown_barrier();
+             if epoch != 0 {
+-                // Таймаут — не «ok»: кадры уйдут в пул при неподтверждённой
+-                // инвалидации (полигон QEMU-TCG; на железе — баг).
++                // Таймаут — не «ok»: зависящие кадры уходят в карантин до
++                // подтверждения поколения (`FrameTable::release_after`).
+                 let verdict = if done { "ok" } else { "TIMEOUT" };
+                 crate::boot::trace(&alloc::format!(
+                     "tlb: shootdown barrier {verdict} (epoch={epoch}, cpus={online}, stamps={:?}, ipi_sent={sent}, timeouts={})",
+@@ -409,7 +411,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
+                     arch_x86::tlb::barrier_timeouts()
+                 ));
+             }
+-        }
++            done
++        },
+     });
+     // Правка 2026-12-07: ожидание ядерного спин-лока — точка
+     // обслуживания shootdown (ядро крутится с IF=0 и IPI не примет).
+diff --git a/kernel/impl/kernel/src/dispatcher.rs b/kernel/impl/kernel/src/dispatcher.rs
+index 0c920c3..d6434c6 100755
+--- a/kernel/impl/kernel/src/dispatcher.rs
++++ b/kernel/impl/kernel/src/dispatcher.rs
+@@ -186,6 +186,10 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
+         crate::boot::panic_print("PANIC: syscall: CURRENT пуст — слоты не выставлены (И1)\n");
+     };
+     let cpu = current_cpu();
++    // Точка подтверждения shootdown (правка 2026-12-07): тело сисколла
++    // идёт с IF=0, IPI сюда не доходит — применить запрос здесь, чтобы
++    // кадры в карантине не ждали прерывания.
++    arch_x86::tlb::quiesce();
+     let mut sc = Syscall::new(
+         PROCS.get().unwrap(),
+         REGISTRY.get().unwrap(),
+@@ -826,6 +830,9 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
+         // Idle-континуация наследует RFLAGS без IF: включаем явно —
+         // hlt обязан просыпаться по таймеру/wake-IPI (смоук
+         // 2026-11-29: rflags=0x86, таймер взведён, доставки нет).
++        // Точка подтверждения shootdown перед сном: запрос, чей IPI
++        // пришёл при IF=0, применяется здесь (поздний — разбудит hlt).
++        arch_x86::tlb::quiesce();
+         arch_x86::regs::enable_interrupts();
+         arch_x86::regs::idle_halt();
+     }
+diff --git a/kernel/impl/system_impl/src/cap.rs b/kernel/impl/system_impl/src/cap.rs
+index eb161da..2f0cd40 100755
+--- a/kernel/impl/system_impl/src/cap.rs
++++ b/kernel/impl/system_impl/src/cap.rs
+@@ -51,7 +51,6 @@
+ //! откатом, а не одной операцией под локом.
+ 
+ use system_types::capability::{CapError, KernelObjectIndex, Referenceable, Rights, TypeRights};
+-use system_types::frames::FrameError;
+ use system_types::kobject::{
+     AddressSpaceKObj, ChannelKObj, DmaMappingKObj, DeviceKObj, FrameRangeKObj, IOPortKObj,
+     IRQKObj, MemoryPoolKObj, SyncKObj, TaskGroupKObj, TaskKObj, TcbKObj, OBJECT_TYPE_COUNT,
+@@ -872,12 +871,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
+             let pages = self.frames.range_info(object_id).map(|(_, p, _)| p as u64);
+             // Sweep производных отображений: захват записей реестра + фазы
+             // вырывания и возврата кадров — ВНЕ серий-лока (барьер).
+-            let _unmapped = self.unmap_derived(object_id);
+-            if let Err(e) = self.frames.release(self.pools, self.pages, &crate::ArchDirectMap::<A>::NEW, object_id) {
+-                if e != FrameError::Immortal {
+-                    return Err(SysError::Frame(e));
+-                }
+-            }
++            // Неподтверждённый барьер — кадры в карантин (`release_swept`).
++            let (_unmapped, fence) = self.unmap_derived(object_id);
++            self.release_swept(object_id, fence).map_err(SysError::Frame)?;
+             if let Some(pages) = pages {
+                 self.group_refund_of_proc(ctx.proc, TG_QUOTA_MEM, pages);
+             }
+diff --git a/kernel/impl/system_impl/src/lib.rs b/kernel/impl/system_impl/src/lib.rs
+index 27f2dde..96f4828 100755
+--- a/kernel/impl/system_impl/src/lib.rs
++++ b/kernel/impl/system_impl/src/lib.rs
+@@ -87,15 +87,29 @@ mod tests_step25;
+ #[cfg(test)]
+ mod test_alloc_hooks;
+ 
+-/// Шов барьера TLB-shootdown (шаг 15): дождаться применения последнего
+-/// широковещательного запроса на всех online-ядрах. Вызывается сисколл-
+-/// слоем ПОСЛЕ отпускания всех локов (mem_unmap/ревокация) — барьер
+-/// под локом — потенциал дедлока. Ядро (impl/kernel) подменяет на boot'е
+-/// на `arch_x86::tlb::shootdown_barrier`; host-тесты — no-op.
+-pub static FLUSH_BARRIER_HOOK: spin::Once<fn()> = spin::Once::new();
++/// Шов TLB-shootdown (шаг 15; правка 2026-12-07 — подтверждение).
++///
++/// Ядро (impl/kernel) ставит на boot'е функции `arch_x86::tlb`; без шва
++/// (host-тесты) барьер мгновенно `Done`.
++///
++/// * `barrier` — дождаться применения последнего широковещательного
++///   запроса на всех online-ядрах; `false` — вышел по бюджету.
++/// * `epoch` — последнее опубликованное поколение (до барьера: его
++///   подтверждения и ждут кадры в карантине).
++/// * `confirmed(n)` — все online-ядра подтвердили поколение `n` к этому
++///   моменту. Без локов: зовётся под отложенным локом `FrameTable`.
++pub struct ShootdownSeam {
++    pub barrier: fn() -> bool,
++    pub epoch: fn() -> usize,
++    pub confirmed: fn(usize) -> bool,
++}
++
++/// Шов TLB-shootdown (см. [`ShootdownSeam`]).
++pub static SHOOTDOWN: spin::Once<ShootdownSeam> = spin::Once::new();
+ 
+ /// The frame table's view of the architecture's direct map: a retype
+-/// returns once every CPU uses the new type.
++/// returns once every CPU uses the new type, or with the generation
++/// still to confirm.
+ pub(crate) struct ArchDirectMap<A>(core::marker::PhantomData<A>);
+ 
+ impl<A> ArchDirectMap<A> {
+@@ -108,23 +122,46 @@ impl<A: system_types::traits::arch::Arch> system_types::frames::DirectMap for Ar
+         phys: system_types::traits::vm::PhysicalAddress,
+         len: usize,
+         cache: system_types::frames::CacheAttr,
+-    ) -> Result<(), system_types::traits::vm::MapError> {
++    ) -> Result<system_types::frames::Fence, system_types::traits::vm::MapError> {
+         let done = A::set_direct_map_type(phys, len, cache);
+         // Even a failed retype may have published a flush (some pages split).
+-        flush_barrier();
+-        done
++        let fence = flush_barrier();
++        done.map(|()| fence)
+     }
+ 
+     fn clean(&self, phys: system_types::traits::vm::PhysicalAddress, len: usize) {
+         A::clean_direct_map(phys, len)
+     }
++
++    fn confirmed(&self, epoch: usize) -> bool {
++        fence_confirmed(epoch)
++    }
++}
++
++/// Дождаться применения shootdown-запросов. `Pending(n)` — барьер вышел
++/// по бюджету: кадры, зависящие от этих инвалидаций, отдаются пулу
++/// только после подтверждения поколения `n` (`FrameTable::release_after`).
++///
++/// Вызывается ПОСЛЕ отпускания локов (держатель лока не должен
++/// задерживать других на время барьера; дедлока под локом больше нет —
++/// спин на `ksync`-локе обслуживает shootdown).
++pub fn flush_barrier() -> system_types::frames::Fence {
++    use system_types::frames::Fence;
++    let Some(seam) = SHOOTDOWN.get() else {
++        return Fence::Done;
++    };
++    // Поколение — ДО барьера: оно покрывает все запросы вызывающего.
++    let epoch = (seam.epoch)();
++    if (seam.barrier)() || epoch == 0 {
++        Fence::Done
++    } else {
++        Fence::Pending(epoch)
++    }
+ }
+ 
+-/// Дождаться применения shootdown-запросов (если шов подключен).
+-pub fn flush_barrier() {
+-    const NOOP: fn() = || {};
+-    let f = *FLUSH_BARRIER_HOOK.get().unwrap_or(&NOOP);
+-    f();
++/// Подтвердили ли все ядра поколение `epoch` (без шва — да).
++pub fn fence_confirmed(epoch: usize) -> bool {
++    SHOOTDOWN.get().is_none_or(|seam| (seam.confirmed)(epoch))
+ }
+ 
+ /// Поток выхода задачи (п.7): сисколл TASK_EXIT помечает текущую задачу
+diff --git a/kernel/impl/system_impl/src/mem.rs b/kernel/impl/system_impl/src/mem.rs
+index 283e45c..d9e0994 100755
+--- a/kernel/impl/system_impl/src/mem.rs
++++ b/kernel/impl/system_impl/src/mem.rs
+@@ -163,6 +163,10 @@ impl<'a, A: Arch> Syscall<'a, A> {
+         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
+         let pool = self.resolve_cap_object::<MemoryPoolKObj>(ctx, args[0], kind, Rights::ALLOC)?;
+         // Лок ячейки отпущен resolve_cap_object: дальше пул и кадры.
++        // Карантин (правка 2026-12-07): подтверждённые кадры — обратно в
++        // пул до выдачи новых (быстрый путь — одно атомарное чтение).
++        self.frames
++            .drain_deferred(self.pools, self.pages, &crate::ArchDirectMap::<A>::NEW);
+         let object_id = self.frames.alloc(self.pools, self.pages, pool, args[2])?;
+         // Шаг 22: страниц диапазона — группе вызывающего ДО вставки капа
+         // (deny — без следов в таблицах вызывающего). Число страниц — из
+@@ -354,7 +358,10 @@ impl<'a, A: Arch> Syscall<'a, A> {
+         // Шаг 15: барьер shootdown — ВНЕ локов (яйка процесса отпущена):
+         // чужие ядра могли держать этот AS в CR3; их записи обязаны
+         // умереть до возврата (семантика unmap: доступ фолит).
+-        crate::flush_barrier();
++        // `Pending` (вышел по бюджету) здесь кадров не освобождает: они
++        // остаются за владельцем капа, а их будущий release ждёт
++        // поколение не меньше этого (барьер ждёт последнее).
++        let _ = crate::flush_barrier();
+         Ok(0)
+     }
+ 
+@@ -386,7 +393,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
+         })??;
+         // Барьер shootdown — ВНЕ локов (как MEM_UNMAP): чужие ядра с
+         // этим AS в CR3 обязаны применить новые права до возврата.
+-        crate::flush_barrier();
++        let _ = crate::flush_barrier();
+         Ok(0)
+     }
+ 
+@@ -549,14 +556,10 @@ impl<'a, A: Arch> Syscall<'a, A> {
+         let _ = removed;
+         // Вырывание захваченных мест из живых vspace + барьер shootdown
+         // ВНЕ серий-лока деривации — держать его через барьер нельзя.
+-        let _unmapped = self.unmap_sites(&sites);
+-        if let Err(e) = self.frames.release(self.pools, self.pages, &crate::ArchDirectMap::<A>::NEW, object_id) {
+-            // Память bootloader'а в пул не возвращается по определению, но
+-            // владение снято — для вызывающего это успех, а не ошибка.
+-            if e != FrameError::Immortal {
+-                return Err(SysError::Frame(e));
+-            }
+-        }
++        let (_unmapped, fence) = self.unmap_sites(&sites);
++        // Память bootloader'а в пул не возвращается по определению, но
++        // владение снято — для вызывающего это успех (`release_swept`).
++        self.release_swept(object_id, fence).map_err(SysError::Frame)?;
+         // Сид-диапазоны (immortal) группой не заряжались — их возврат
+         // сатурируется в ноль, но не заряженных страниц не считаем.
+         if let Some(pages) = pages {
+@@ -580,7 +583,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
+     /// его (полигонный таймаут `SPIN_BUDGET`). Порядок «серий-лок →
+     /// реестр (drain) → [ОТПУСТИТЬ] → ячейка процесса» инверсий не имеет.
+     /// Вызывается из `CAP_REVOKE` (фаза 2.5). Возврат — число снятых
+-    /// отображений (диагностика).
++    /// отображений (диагностика) и подтверждение барьера (`Fence`).
+     ///
+     /// Мёртвый владелец AS и `NotMapped` — молча: в первом случае таблицы
+     /// разобраны teardown'ом (запись реестра всё равно дропнута
+@@ -589,16 +592,42 @@ impl<'a, A: Arch> Syscall<'a, A> {
+     /// Живой же держатель получит фолт при следующем обращении к странице —
+     /// это семантика отзыва (seL4: доступ после revoke = fault, гасит
+     /// фолт-контракт п.6, задача-жертва реится).
+-    pub(crate) fn unmap_derived(&self, object_id: usize) -> usize {
++    pub(crate) fn unmap_derived(&self, object_id: usize) -> (usize, system_types::frames::Fence) {
+         let sites = self.unmap.drain_frame(object_id);
+         self.unmap_sites(&sites)
+     }
+ 
++    /// Вернуть диапазон в пул после sweep'а его отображений (revoke,
++    /// `mem_release_frame`). `after` — подтверждение их инвалидации:
++    /// `Pending` — кадры в карантин до подтверждения поколения
++    /// (`FrameTable::release_after`), а не в пул при живой чужой записи
++    /// TLB. Попутно возвращает в пул подтвердившийся карантин.
++    /// Seed-диапазон (immortal) — успех: владение снято.
++    pub(crate) fn release_swept(
++        &self,
++        object_id: usize,
++        after: system_types::frames::Fence,
++    ) -> Result<(), FrameError> {
++        let direct = crate::ArchDirectMap::<A>::NEW;
++        let released = self
++            .frames
++            .release_after(self.pools, self.pages, &direct, object_id, after);
++        self.frames.drain_deferred(self.pools, self.pages, &direct);
++        match released {
++            Err(FrameError::Immortal) => Ok(()),
++            other => other,
++        }
++    }
++
+     /// Вырывание уже захваченных мест sweep'а из ЖИВЫХ vspace +
+     /// барьер shootdown. ВНЕ серий-лока деривации и прочих локов
+     /// (см. [`Self::unmap_derived`]); мёртвый владелец AS и `NotMapped`
+-    /// — молча. Возврат — число снятых отображений (диагностика).
+-    pub(crate) fn unmap_sites(&self, sites: &[system_types::unmap::MappingSite]) -> usize {
++    /// — молча. Возврат — число снятых отображений (диагностика) и
++    /// подтверждение барьера: `Pending` — кадры только в карантин.
++    pub(crate) fn unmap_sites(
++        &self,
++        sites: &[system_types::unmap::MappingSite],
++    ) -> (usize, system_types::frames::Fence) {
+         let mut unmapped = 0;
+         for site in sites {
+             let Some(owner) = self.spaces.owner_of(site.space) else {
+@@ -619,8 +648,10 @@ impl<'a, A: Arch> Syscall<'a, A> {
+         // инвалидации применены чужими ядрами ДО возврата кадров пулу
+         // (вызывающий зовёт frames.release сразу после — переиспользование
+         // кадра чужой записью TLB = доступ к освобождённой памяти).
+-        crate::flush_barrier();
+-        unmapped
++        // Барьер вышел по бюджету — `Pending`: вызывающий отдаёт кадры
++        // в карантин, а не в пул (правка 2026-12-07).
++        let fence = crate::flush_barrier();
++        (unmapped, fence)
+     }
+ }
+ 
+@@ -1287,6 +1318,70 @@ mod tests {
+         assert_eq!(c.env.pools.available(pool_obj), Some(1024), "кадры и квота вернулись");
+     }
+ 
++    /// Шов shootdown для тестов: состояние — на поток теста (шов
++    /// глобален и ставится один раз; у прочих тестов поток «чистый» —
++    /// барьер `Done`, как без шва).
++    mod fence_seam {
++        use std::cell::Cell;
++
++        std::thread_local! {
++            /// Барьер выходит по бюджету.
++            pub static TIMEOUT: Cell<bool> = const { Cell::new(false) };
++            /// Подтверждено всё до этого поколения.
++            pub static CONFIRMED: Cell<usize> = const { Cell::new(usize::MAX) };
++        }
++
++        /// Опубликованное поколение (как у arch: чётное, растёт).
++        pub const EPOCH: usize = 42;
++
++        pub fn install() {
++            crate::SHOOTDOWN.call_once(|| crate::ShootdownSeam {
++                barrier: || !TIMEOUT.with(Cell::get),
++                epoch: || EPOCH,
++                confirmed: |epoch| CONFIRMED.with(Cell::get) >= epoch,
++            });
++        }
++    }
++
++    /// Правка 2026-12-07: барьер sweep'а вышел по бюджету — кадры не
++    /// возвращаются в пул, пока все ядра не подтвердят поколение;
++    /// подтвердилось — следующий `MEM_ALLOC` забирает их из карантина.
++    #[test]
++    fn unconfirmed_sweep_quarantines_frames_until_the_generation_is_confirmed() {
++        use std::cell::Cell;
++        fence_seam::install();
++        fence_seam::TIMEOUT.with(|t| t.set(true));
++        fence_seam::CONFIRMED.with(|c| c.set(0));
++
++        let c = setup();
++        let (pool_obj, pool) = new_pool(&c, 1024);
++        let frame = ok(&c, abi::SYS_MEM_ALLOC, [pool, abi::CAP_KIND_OWNED, 1, 0, 0, 0]);
++        assert_eq!(
++            ok(&c, abi::SYS_MEM_MAP, [frame, abi::CAP_KIND_OWNED, c.aspace, abi::CAP_KIND_OWNED, VA, rw()]),
++            0
++        );
++        assert_eq!(ok(&c, abi::SYS_CAP_DESTROY_OWNED, [frame, 0, 0, 0, 0, 0]), 0, "владение снято — успех");
++        assert!(c.vm.lock().entries.is_empty(), "отображение вырвано сразу");
++        assert_eq!(c.env.frames.deferred(), 1, "кадры в карантине");
++        assert_eq!(c.env.pools.available(pool_obj), Some(1022), "квота пула ждёт кадры");
++
++        // Ещё не подтверждено: MEM_ALLOC карантин не трогает.
++        fence_seam::TIMEOUT.with(|t| t.set(false));
++        let second = ok(&c, abi::SYS_MEM_ALLOC, [pool, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
++        assert_eq!(c.env.frames.deferred(), 1);
++        assert_eq!(c.env.pools.available(pool_obj), Some(1021));
++
++        // Все ядра подтвердили — карантин уходит в пул на следующем MEM_ALLOC.
++        fence_seam::CONFIRMED.with(|c| c.set(fence_seam::EPOCH));
++        let third = ok(&c, abi::SYS_MEM_ALLOC, [pool, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
++        assert_eq!(c.env.frames.deferred(), 0);
++        assert_eq!(c.env.pools.available(pool_obj), Some(1022), "2 страницы вернулись, 1 выдана");
++
++        let _ = (second, third);
++        fence_seam::TIMEOUT.with(|t| t.set(false));
++        fence_seam::CONFIRMED.with(|c: &Cell<usize>| c.set(usize::MAX));
++    }
++
+     /// Реестр переживает отказ map'а: записи нет — нечего ни sweep'ить,
+     /// ни забывать.
+     #[test]
+diff --git a/kernel/impl/system_types/src/frames.rs b/kernel/impl/system_types/src/frames.rs
+index 3a2972c..4f6c355 100755
+--- a/kernel/impl/system_types/src/frames.rs
++++ b/kernel/impl/system_types/src/frames.rs
+@@ -31,6 +31,19 @@
+ //! Ячейка пула -> ячейка диапазона. Обратный порядок запрещён. Аллокатор кадров
+ //! вызывается ВНЕ обеих ячеек: до `claim` (в `alloc`) и после снятия записи (в
+ //! `release`), поэтому медленный `scrub` не держит лок и два ядра не циклятся.
++//!
++//! # Карантин кадров до подтверждения TLB (правка 2026-12-07)
++//!
++//! Кадры, у которых могли остаться записи TLB на других ядрах (снятые
++//! отображения, прямое отображение после возврата типа WB), отдаются
++//! пулу только после того, как каждое ядро подтвердило инвалидацию.
++//! Подтверждение — [`Fence`]: `Done` — все ядра подтвердили; `Pending(n)` —
++//! барьер вышел по бюджету, ждём поколение shootdown `n`
++//! ([`DirectMap::confirmed`]). Пока поколение не подтверждено, диапазон
++//! лежит в отложенном списке: запись снята, квота пула списана, кадры
++//! никому не выдаются. [`FrameTable::drain_deferred`] возвращает в пул
++//! всё, что подтвердилось. Отложенный лок — лист: под ним только
++//! проверка поколения (атомики), `scrub`/`free_range` — после.
+ 
+ use alloc::vec::Vec;
+ use core::sync::atomic::{AtomicUsize, Ordering};
+@@ -127,12 +140,53 @@ impl CacheAttr {
+ /// [`FrameTable::begin_retype`]). The system call layer implements it
+ /// over the architecture.
+ pub trait DirectMap {
+-    /// Gives the direct map over the range the type `cache` and returns
+-    /// once every CPU uses it (TLB flush and barrier included). On
+-    /// failure the range is still writeback for whatever was not done.
+-    fn retype(&self, phys: PhysicalAddress, len: usize, cache: CacheAttr) -> Result<(), MapError>;
++    /// Gives the direct map over the range the type `cache` and waits
++    /// until every CPU uses it (TLB flush and barrier included). The
++    /// fence says whether every CPU confirmed: `Pending` — the barrier
++    /// ran out of budget and stale entries may still live elsewhere.
++    /// On failure the range is still writeback for whatever was not
++    /// done.
++    fn retype(&self, phys: PhysicalAddress, len: usize, cache: CacheAttr) -> Result<Fence, MapError>;
+     /// Evicts the range's cache lines (after a retype away from writeback).
+     fn clean(&self, phys: PhysicalAddress, len: usize);
++    /// Whether every CPU has confirmed the shootdown generation `epoch`
++    /// by now. Takes no locks (called under the deferred list's lock).
++    fn confirmed(&self, _epoch: usize) -> bool {
++        true
++    }
++}
++
++/// Подтверждение TLB-инвалидации, после которого кадры можно отдать
++/// пулу (см. док-блок модуля, «Карантин»).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Fence {
++    /// Все ядра подтвердили.
++    Done,
++    /// Барьер вышел по бюджету: ждать подтверждения поколения shootdown.
++    Pending(usize),
++}
++
++impl Fence {
++    /// Оба условия сразу: поколения монотонны, старшее покрывает младшее.
++    pub fn join(self, other: Fence) -> Fence {
++        match (self, other) {
++            (Fence::Done, f) | (f, Fence::Done) => f,
++            (Fence::Pending(a), Fence::Pending(b)) => Fence::Pending(a.max(b)),
++        }
++    }
++
++    /// Поколение для хранения в слоте (0 — ждать нечего; поколение
++    /// запроса всегда чётное и больше нуля).
++    const fn epoch(self) -> usize {
++        match self {
++            Fence::Done => 0,
++            Fence::Pending(e) => e,
++        }
++    }
++
++    const fn from_epoch(epoch: usize) -> Fence {
++        if epoch == 0 { Fence::Done } else { Fence::Pending(epoch) }
++    }
+ }
+ 
+ /// A direct map that needs nothing: no alias to keep in step (tests,
+@@ -140,8 +194,8 @@ pub trait DirectMap {
+ pub struct NoDirectMap;
+ 
+ impl DirectMap for NoDirectMap {
+-    fn retype(&self, _: PhysicalAddress, _: usize, _: CacheAttr) -> Result<(), MapError> {
+-        Ok(())
++    fn retype(&self, _: PhysicalAddress, _: usize, _: CacheAttr) -> Result<Fence, MapError> {
++        Ok(Fence::Done)
+     }
+     fn clean(&self, _: PhysicalAddress, _: usize) {}
+ }
+@@ -178,6 +232,9 @@ enum FrameSlot {
+         range: FrameRangeKObj,
+         order: u8,
+         pool: usize,
++        /// Поколение shootdown, которого ждут кадры ([`Fence::epoch`];
++        /// 0 — ничего): отложенный `release_after` посреди retype.
++        after: usize,
+     },
+     /// Память bootloader'а: не принадлежит пулу и не возвращается никуда.
+     /// v3: MMIO-спаны таблицы ресурсов несут cache-атрибут дескриптора.
+@@ -216,6 +273,19 @@ impl FrameSlot {
+ pub struct FrameTable {
+     slots: Vec<Mutex<Option<FrameSlot>>>,
+     allocated: AtomicUsize,
++    /// Карантин: снятые с записи кадры, ждущие подтверждения TLB.
++    deferred: Mutex<Vec<Deferred>>,
++    /// Длина `deferred` (быстрый путь `drain_deferred` без лока).
++    deferred_len: AtomicUsize,
++}
++
++/// Кадры в карантине: всё, что нужно `retire`-хвосту.
++#[derive(Debug, Clone, Copy)]
++struct Deferred {
++    phys: PhysicalAddress,
++    order: u8,
++    pool: usize,
++    epoch: usize,
+ }
+ 
+ impl FrameTable {
+@@ -224,6 +294,8 @@ impl FrameTable {
+         Self {
+             slots: (0..max_ranges).map(|_| Mutex::new(None)).collect(),
+             allocated: AtomicUsize::new(0),
++            deferred: Mutex::new(Vec::new()),
++            deferred_len: AtomicUsize::new(0),
+         }
+     }
+ 
+@@ -410,18 +482,23 @@ impl FrameTable {
+             let mut guard = cell.lock();
+             match guard.as_ref() {
+                 Some(FrameSlot::Pooled { range, ram, retyping: true, .. }) => (range.phys(), range.pages(), *ram),
+-                Some(FrameSlot::Dying { range, order, pool }) => {
++                Some(FrameSlot::Dying { range, order, pool, after }) => {
+                     // Released before the retype began: nothing changed yet.
+-                    let (phys, order, pool) = (range.phys(), *order, *pool);
++                    let (phys, order, pool, after) = (range.phys(), *order, *pool, *after);
+                     *guard = None;
+                     drop(guard);
+-                    return Self::retire(pools, frames, direct, phys, order, pool, CacheAttr::Wb);
++                    return self.retire(pools, frames, direct, phys, order, pool, CacheAttr::Wb, Fence::from_epoch(after));
+                 }
+                 _ => return Err(FrameError::NoSuchFrame(object_id)),
+             }
+         };
+         let len = pages * crate::traits::vm::PageSize::Kb4.bytes();
+-        let done = direct.retype(phys, len, to);
++        // A `Pending` fence here leaves another CPU on the old type of
++        // the direct-map alias until it confirms: a memory-type
++        // mismatch on a kernel alias, not a use of freed memory (the
++        // range stays allocated). The type is recorded as written —
++        // the entries already say `to`.
++        let done = direct.retype(phys, len, to).map(|_| ());
+         if done.is_ok() && from == CacheAttr::Wb {
+             direct.clean(phys, len);
+         }
+@@ -436,16 +513,16 @@ impl FrameTable {
+                     *retyping = false;
+                     None
+                 }
+-                Some(FrameSlot::Dying { range, order, pool }) => {
+-                    let taken = (range.phys(), *order, *pool);
++                Some(FrameSlot::Dying { range, order, pool, after }) => {
++                    let taken = (range.phys(), *order, *pool, *after);
+                     *guard = None;
+                     Some(taken)
+                 }
+                 _ => None,
+             }
+         };
+-        if let Some((phys, order, pool)) = dying {
+-            Self::retire(pools, frames, direct, phys, order, pool, to)?;
++        if let Some((phys, order, pool, after)) = dying {
++            self.retire(pools, frames, direct, phys, order, pool, to, Fence::from_epoch(after))?;
+             return Ok(());
+         }
+         done.map_err(FrameError::Allocator)
+@@ -474,6 +551,21 @@ impl FrameTable {
+         frames: &dyn SystemPageAllocator,
+         direct: &dyn DirectMap,
+         object_id: usize,
++    ) -> Result<(), FrameError> {
++        self.release_after(pools, frames, direct, object_id, Fence::Done)
++    }
++
++    /// [`Self::release`] после снятия отображений диапазона: `after` —
++    /// подтверждение их TLB-инвалидации. `Pending` — кадры уходят в
++    /// карантин (запись снята сразу, кадры и квота пула — после
++    /// подтверждения, [`Self::drain_deferred`]).
++    pub fn release_after(
++        &self,
++        pools: &PoolTable,
++        frames: &dyn SystemPageAllocator,
++        direct: &dyn DirectMap,
++        object_id: usize,
++        after: Fence,
+     ) -> Result<(), FrameError> {
+         let cell = self.slot(object_id)?;
+         let (phys, order, pool, ram) = {
+@@ -495,6 +587,7 @@ impl FrameTable {
+                     range: FrameRangeKObj::new(range.phys(), range.pages()),
+                     order: *order,
+                     pool: *pool,
++                    after: after.epoch(),
+                 })
+             } else {
+                 None
+@@ -504,12 +597,16 @@ impl FrameTable {
+             }
+             taken
+         };
+-        Self::retire(pools, frames, direct, phys, order, pool, ram)
++        self.retire(pools, frames, direct, phys, order, pool, ram, after)
+     }
+ 
+     /// Returns a range taken out of its slot to the pool: writeback
+-    /// direct map, scrub, free, refund.
++    /// direct map, scrub, free, refund — or, while a TLB shootdown the
++    /// frames depend on is unconfirmed (`after`, or the writeback
++    /// retype's own barrier), the quarantine.
++    #[allow(clippy::too_many_arguments)]
+     fn retire(
++        &self,
+         pools: &PoolTable,
+         frames: &dyn SystemPageAllocator,
+         direct: &dyn DirectMap,
+@@ -517,16 +614,35 @@ impl FrameTable {
+         order: u8,
+         pool: usize,
+         ram: CacheAttr,
++        after: Fence,
+     ) -> Result<(), FrameError> {
++        let mut fence = after;
+         if ram != CacheAttr::Wb {
+             let len = (1usize << order) * crate::traits::vm::PageSize::Kb4.bytes();
+-            if let Err(e) = direct.retype(phys, len, CacheAttr::Wb) {
++            match direct.retype(phys, len, CacheAttr::Wb) {
++                Ok(f) => fence = fence.join(f),
+                 // The frames cannot go back to a pool that maps them
+                 // writeback while the direct map says otherwise: leak
+                 // them (the quota stays charged) rather than alias.
+-                return Err(FrameError::Allocator(e));
++                Err(e) => return Err(FrameError::Allocator(e)),
+             }
+         }
++        if let Fence::Pending(epoch) = fence
++            && !direct.confirmed(epoch)
++        {
++            return self.defer(Deferred { phys, order, pool, epoch });
++        }
++        Self::free_to_pool(pools, frames, phys, order, pool)
++    }
++
++    /// Хвост `retire`: scrub -> free -> refund (порядок — см. `release`).
++    fn free_to_pool(
++        pools: &PoolTable,
++        frames: &dyn SystemPageAllocator,
++        phys: PhysicalAddress,
++        order: u8,
++        pool: usize,
++    ) -> Result<(), FrameError> {
+         frames.scrub(phys, order as usize);
+         frames
+             .free_range(phys, order as usize)
+@@ -535,6 +651,61 @@ impl FrameTable {
+         Ok(())
+     }
+ 
++    /// Положить кадры в карантин. Нет памяти под запись списка — кадры
++    /// утекают (квота пула остаётся списанной): лучше потерять память,
++    /// чем отдать её при живой чужой записи TLB.
++    fn defer(&self, d: Deferred) -> Result<(), FrameError> {
++        let mut q = self.deferred.lock();
++        if q.try_reserve(1).is_err() {
++            return Err(FrameError::Allocator(MapError::OutOfMemory));
++        }
++        q.push(d);
++        self.deferred_len.store(q.len(), Ordering::Release);
++        Ok(())
++    }
++
++    /// Вернуть в пул кадры карантина, чьё поколение shootdown уже
++    /// подтверждено всеми ядрами. Возврат — сколько диапазонов
++    /// вернулось. Быстрый путь (карантин пуст) — одно атомарное
++    /// чтение; звать можно часто (сисколл-слой: перед `MEM_ALLOC` и
++    /// после освобождений).
++    pub fn drain_deferred(
++        &self,
++        pools: &PoolTable,
++        frames: &dyn SystemPageAllocator,
++        direct: &dyn DirectMap,
++    ) -> usize {
++        if self.deferred_len.load(Ordering::Acquire) == 0 {
++            return 0;
++        }
++        let ready: Vec<Deferred> = {
++            let mut q = self.deferred.lock();
++            let mut ready = Vec::new();
++            let mut i = 0;
++            while i < q.len() {
++                if direct.confirmed(q[i].epoch) && ready.try_reserve(1).is_ok() {
++                    ready.push(q.swap_remove(i));
++                } else {
++                    i += 1;
++                }
++            }
++            self.deferred_len.store(q.len(), Ordering::Release);
++            ready
++        };
++        let mut freed = 0;
++        for d in ready {
++            if Self::free_to_pool(pools, frames, d.phys, d.order, d.pool).is_ok() {
++                freed += 1;
++            }
++        }
++        freed
++    }
++
++    /// Диапазонов в карантине (диагностика, тесты).
++    pub fn deferred(&self) -> usize {
++        self.deferred_len.load(Ordering::Acquire)
++    }
++
+     /// Занять следующий слот. CAS-цикл: два ядра аллоцируют одновременно,
+     /// spurious failure слабой операции просто перечитывает счётчик.
+     fn claim(&self) -> Result<(usize, &Mutex<Option<FrameSlot>>), FrameError> {
+@@ -645,14 +816,124 @@ mod tests {
+     }
+ 
+     impl DirectMap for LogMap {
+-        fn retype(&self, phys: PhysicalAddress, _len: usize, cache: CacheAttr) -> Result<(), MapError> {
++        fn retype(&self, phys: PhysicalAddress, _len: usize, cache: CacheAttr) -> Result<Fence, MapError> {
+             if self.fail {
+                 return Err(MapError::OutOfMemory);
+             }
+             self.log.lock().unwrap().push((phys.as_usize(), cache));
+-            Ok(())
++            Ok(Fence::Done)
++        }
++        fn clean(&self, _: PhysicalAddress, _: usize) {}
++    }
++
++    /// Барьеры, которые не дождались всех ядер: retype отдаёт
++    /// `Pending(retype_epoch)`, подтверждено всё до `upto`.
++    struct FenceMap {
++        retype_epoch: usize,
++        upto: AtomicUsize,
++    }
++
++    impl FenceMap {
++        fn new(retype_epoch: usize) -> Self {
++            Self { retype_epoch, upto: AtomicUsize::new(0) }
++        }
++        fn confirm(&self, epoch: usize) {
++            self.upto.store(epoch, Ordering::Release);
++        }
++    }
++
++    impl DirectMap for FenceMap {
++        fn retype(&self, _: PhysicalAddress, _: usize, _: CacheAttr) -> Result<Fence, MapError> {
++            Ok(Fence::from_epoch(self.retype_epoch))
+         }
+         fn clean(&self, _: PhysicalAddress, _: usize) {}
++        fn confirmed(&self, epoch: usize) -> bool {
++            self.upto.load(Ordering::Acquire) >= epoch
++        }
++    }
++
++    #[test]
++    fn fences_join_to_the_later_generation() {
++        assert_eq!(Fence::Done.join(Fence::Done), Fence::Done);
++        assert_eq!(Fence::Done.join(Fence::Pending(4)), Fence::Pending(4));
++        assert_eq!(Fence::Pending(8).join(Fence::Pending(4)), Fence::Pending(8));
++        assert_eq!(Fence::from_epoch(Fence::Pending(6).epoch()), Fence::Pending(6));
++        assert_eq!(Fence::from_epoch(Fence::Done.epoch()), Fence::Done);
++    }
++
++    /// Снятые отображения не подтверждены: запись снята, но кадры и
++    /// квота ждут в карантине до подтверждения поколения.
++    #[test]
++    fn unconfirmed_unmaps_keep_the_frames_out_of_the_pool() {
++        let e = setup(8, 1024);
++        let id = e.alloc(0).unwrap();
++        let dm = FenceMap::new(0);
++        e.frames.release_after(&e.pools, &e.a, &dm, id, Fence::Pending(4)).unwrap();
++        assert!(e.frames.range_info(id).is_none(), "the record is gone at once");
++        assert_eq!(e.frames.release(&e.pools, &e.a, &dm, id), Err(FrameError::NoSuchFrame(id)));
++        assert_eq!(e.frames.deferred(), 1);
++        assert_eq!(e.budget(), 1023, "quota stays charged");
++        assert_eq!(e.st.lock().unwrap().live.len(), 1, "frames not freed");
++
++        dm.confirm(2);
++        assert_eq!(e.frames.drain_deferred(&e.pools, &e.a, &dm), 0, "an older generation is not enough");
++        assert_eq!(e.frames.deferred(), 1);
++
++        dm.confirm(4);
++        assert_eq!(e.frames.drain_deferred(&e.pools, &e.a, &dm), 1);
++        assert_eq!(e.frames.deferred(), 0);
++        assert_eq!(e.budget(), 1024);
++        assert!(e.st.lock().unwrap().live.is_empty());
++        assert_eq!(e.frames.drain_deferred(&e.pools, &e.a, &dm), 0, "empty: fast path");
++    }
++
++    /// Подтверждение пришло, пока release ещё шёл (барьер вышел по
++    /// бюджету, а ядро успело ответить): карантин не нужен.
++    #[test]
++    fn a_fence_confirmed_by_release_time_frees_at_once() {
++        let e = setup(8, 1024);
++        let id = e.alloc(0).unwrap();
++        let dm = FenceMap::new(0);
++        dm.confirm(4);
++        e.frames.release_after(&e.pools, &e.a, &dm, id, Fence::Pending(4)).unwrap();
++        assert_eq!(e.frames.deferred(), 0);
++        assert_eq!(e.budget(), 1024);
++    }
++
++    /// Возврат WC-диапазона: барьер retype к WB не дождался всех ядер —
++    /// кадры ждут его поколения.
++    #[test]
++    fn an_unconfirmed_writeback_retype_quarantines_the_frames() {
++        let e = setup(8, 1024);
++        let id = e.alloc(0).unwrap();
++        e.frames.begin_retype(id, CacheAttr::Wc).unwrap();
++        e.frames.finish_retype(&e.pools, &e.a, &NoDirectMap, id, CacheAttr::Wc).unwrap();
++        let dm = FenceMap::new(6);
++        e.frames.release(&e.pools, &e.a, &dm, id).unwrap();
++        assert_eq!(e.frames.deferred(), 1);
++        assert_eq!(e.budget(), 1023);
++        dm.confirm(6);
++        assert_eq!(e.frames.drain_deferred(&e.pools, &e.a, &dm), 1);
++        assert_eq!(e.budget(), 1024);
++    }
++
++    /// Отложенный release посреди retype: поколение едет в слоте `Dying`,
++    /// и retype, освобождая кадры, ставит их в карантин.
++    #[test]
++    fn a_fence_given_mid_retype_reaches_the_retype_that_frees() {
++        let e = setup(8, 1024);
++        let id = e.alloc(0).unwrap();
++        e.frames.begin_retype(id, CacheAttr::Wc).unwrap();
++        let dm = FenceMap::new(0);
++        e.frames.release_after(&e.pools, &e.a, &dm, id, Fence::Pending(8)).unwrap();
++        assert_eq!(e.frames.deferred(), 0, "the retype owns it");
++        e.frames.finish_retype(&e.pools, &e.a, &dm, id, CacheAttr::Wc).unwrap();
++        assert_eq!(e.frames.deferred(), 1, "freed by the retype into quarantine");
++        assert_eq!(e.budget(), 1023);
++        dm.confirm(8);
++        assert_eq!(e.frames.drain_deferred(&e.pools, &e.a, &dm), 1);
++        assert_eq!(e.budget(), 1024);
++        assert!(e.st.lock().unwrap().live.is_empty());
+     }
+ 
+     #[test]
+@@ -685,7 +966,7 @@ mod tests {
+     }
+ 
+     impl DirectMap for ReleasingMap<'_> {
+-        fn retype(&self, phys: PhysicalAddress, len: usize, cache: CacheAttr) -> Result<(), MapError> {
++        fn retype(&self, phys: PhysicalAddress, len: usize, cache: CacheAttr) -> Result<Fence, MapError> {
+             if cache != CacheAttr::Wb {
+                 self.env.frames.release(&self.env.pools, &self.env.a, &NoDirectMap, self.id).unwrap();
+                 assert_eq!(self.env.budget(), 1023, "still out: the retype owns it");

@@ -1,0 +1,24 @@
+[package]
+name = "ioserver-disk"
+version = "0.1.0"
+edition.workspace = true
+
+[features]
+# The bare-metal server binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = []
+
+[[bin]]
+name = "ioserver-disk"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+spin = { version = "0.12.3", features = ["ticket_mutex"] }
+gio = { package = "mimoza-gio", path = "../../abi/gio" }
+# The userspace funnel: the real FrameResolver's only dependency (the
+# entry loop's wait/return plumbing rides it too).
+nomad = { package = "libnomad", path = "../../libnomad" }
+virtio-drivers = { version = "0.13.0", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]

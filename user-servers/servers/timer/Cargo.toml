@@ -1,0 +1,26 @@
+[package]
+name = "srv-timer"
+version = "0.1.0"
+edition.workspace = true
+
+[features]
+# The bare-metal server binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = []
+
+[[bin]]
+name = "srv-timer"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+nomad = { package = "libnomad", path = "../../libnomad" }
+platabi = { package = "mimoza-platabi", path = "../../abi/platabi" }
+timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi" }
+
+# The frozen facts reader (the `timer.*` window). Host-only for now:
+# the crate is not `no_std` (its types are core-compatible; the
+# one-line fix belongs to its owner), and the v1 composition derives
+# its facts from the boot tranche — PORT.md carries the note.
+[target.'cfg(not(target_os = "none"))'.dependencies]
+boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }

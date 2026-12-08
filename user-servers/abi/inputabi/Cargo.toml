@@ -1,0 +1,8 @@
+[package]
+name = "mimoza-inputabi"
+version = "0.1.0"
+edition.workspace = true
+description = "INPUT_ABI — the SRV.Input protocol (INPUT.md): the seat/client/admin/driver planes, the 32-byte event record, and the code vocabulary — HID usage constants, the evdev<->HID tables (virtio-input, Wayland) and the PS/2 set-2 scancode table. D1: usage page<<16|id; the tables are data, not policy."
+
+[lib]
+name = "inputabi"

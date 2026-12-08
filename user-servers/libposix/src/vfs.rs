@@ -1,0 +1,222 @@
+//! The Vfs seam — srv-fs's v3 primitive row, typed: every op libposix
+//! needs of the file server, one trait. The host tests drive the REAL
+//! `FsServer` (RamFs backing, a full-rights session) through
+//! [`FakeVfs`](crate::FakeVfs); the target rides
+//! [`RealVfs`](crate::RealVfs) — one `ClientSession` dialogue per call,
+//! the Request/Reply frames of `abi/fs` underneath.
+//!
+//! The seam's contract mirrors the server's own boundary rules:
+//! absolute paths carry no `.`/`**`..`** components (libposix resolves
+//! them lexically — its own POSIX half), the trailing component of an
+//! open is NOT a followed symlink (the server hands the link node
+//! back; libposix follows it itself, bounded by
+//! [`SYMLOOP_MAX`](crate::SYMLOOP_MAX)).
+
+use crate::Errno;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// The v4 attribute row, re-exported as the seam's own record (the
+/// ABI's [`fs::AttrRow`] verbatim — mode/uid/gid/nlink/three
+/// times/size/ino, the whole `struct stat` metadata half in one
+/// GETATTR call).
+pub use fs::{AttrRow, AttrSet, TimeSet};
+
+/// One stat record, the wire's own fields (the layout onto musl's
+/// `struct stat` lives in [`crate::stat`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeStat {
+    /// `0` file, `1` dir, `2` symlink (`FS_KIND_*`).
+    pub kind: u8,
+    /// File: the byte size. Directory: the entry count.
+    pub size: u64,
+    /// The last mutation, ms since boot (the server's own word).
+    pub mtime_ms: u64,
+    /// The content identity's first 8 bytes — the `st_ino` half.
+    pub ino: u64,
+}
+
+/// One directory entry, the wire's own fields (the `dirent` layout
+/// lives in [`crate::stat`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    /// The entry's name (a single component, no `/`).
+    pub name: String,
+    /// `0` file, `1` dir, `2` symlink.
+    pub kind: u8,
+    /// The readdir cookie — the next listing page's anchor.
+    pub cookie: u64,
+}
+
+/// Why a seam call refused: the FS row's status (translated by the
+/// caller), or transport damage (`EIO`), or a reply that failed its
+/// own shape check (`EIO` — protocol damage reads as I/O damage, the
+/// same word a lying disk would get).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VfsError {
+    /// The server's own `FS_E_*` word.
+    Fs(u64),
+    /// The transport refused (the channel died, the dialogue broke).
+    Transport,
+    /// A reply lied about its shape (the tag mismatched, the frame
+    /// short — protocol damage).
+    Protocol,
+}
+
+impl VfsError {
+    /// The errno translation (the seam's two damage words read as
+    /// `EIO`, musl's own answer for a broken channel).
+    pub fn errno(self) -> Errno {
+        match self {
+            VfsError::Fs(e) => Errno::from_fs(e),
+            VfsError::Transport | VfsError::Protocol => Errno::Io,
+        }
+    }
+}
+
+/// The primitive row (srv-fs's own op surface, typed). One method per
+/// wire op libposix speaks — the trait is the whole boundary, so the
+/// host battery exercises exactly the calls the target will make.
+pub trait Vfs {
+    /// `OPEN`/`OPEN_BUF`: resolve an absolute path (no `.`/`..`
+    /// components — the caller's lexical half). The trailing symlink
+    /// is NOT followed (the server's rule); the reply's kind says what
+    /// the final component is. Returns the born-open handle.
+    fn open_abs(&mut self, path: &str) -> Result<(u64, NodeStat), VfsError>;
+
+    /// `OPENAT`: resolve a relative path under a dir handle (no `.`/
+    /// `..` components, no leading `/` — the same lexical rule).
+    fn openat(&mut self, dir: u64, path: &str) -> Result<(u64, NodeStat), VfsError>;
+
+    /// `WALK`: one component down from a handle (mount crossings the
+    /// namespace's own) — the openat plane's stepper. `..` refuses
+    /// client-side before the wire (the server's boundary rule).
+    fn walk(&mut self, dir: u64, name: &str) -> Result<(u64, NodeStat), VfsError>;
+
+    /// `READ`: `out`'s worth at `offset`; the count read (0 = EOF).
+    fn read(&mut self, handle: u64, offset: u64, out: &mut [u8]) -> Result<u32, VfsError>;
+
+    /// `WRITE` (mode-2 files): `data` at `offset` (sparse growth
+    /// zero-fills); the count written.
+    fn write(&mut self, handle: u64, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
+
+    /// `CLOSE`: retire the handle (the server-side fid dies).
+    fn close(&mut self, handle: u64) -> Result<(), VfsError>;
+
+    /// `CREATE` a file/dir under the dir-handle (the new handle born
+    /// open). `kind`: `FS_KIND_FILE`/`FS_KIND_DIR`.
+    fn create(&mut self, dir: u64, name: &str, kind: u8) -> Result<u64, VfsError>;
+
+    /// `CREATE` a symlink (the frame's `name NUL target NUL` shape).
+    fn symlink(&mut self, dir: u64, name: &str, target: &str) -> Result<u64, VfsError>;
+
+    /// `REMOVE`: unlink the handle's node (the POSIX discipline: the
+    /// payload survives until the last aliasing handle closes).
+    fn remove(&mut self, handle: u64) -> Result<(), VfsError>;
+
+    /// `RENAME`: `old_name` under `old_dir` becomes `new_name` under
+    /// `new_dir` (the target may be replaced).
+    fn rename(
+        &mut self,
+        old_dir: u64,
+        old_name: &str,
+        new_dir: u64,
+        new_name: &str,
+    ) -> Result<(), VfsError>;
+
+    /// `TRUNCATE`: resize to `len` bytes (growth zero-fills).
+    fn truncate(&mut self, handle: u64, len: u64) -> Result<(), VfsError>;
+
+    /// `DUP`: a second handle aliasing the same node (the unlink
+    /// ledger's own word).
+    fn dup(&mut self, handle: u64) -> Result<u64, VfsError>;
+
+    /// `STAT`: the handle's own record.
+    fn stat(&mut self, handle: u64) -> Result<NodeStat, VfsError>;
+
+    /// `READDIR`: one page of entries from `cookie` on; the reply
+    /// carries the next cookie ([`FS_READDIR_END`] at the end).
+    fn readdir(&mut self, handle: u64, cookie: u64)
+        -> Result<(Vec<DirEntry>, u64), VfsError>;
+
+    /// `READ` on a link handle: the target's bytes (the server's
+    /// readlink).
+    fn readlink(&mut self, handle: u64) -> Result<String, VfsError>;
+
+    // -- v4: the attribute plane (HLFS-spec ЗВ-5) --------------------
+    // The default row is the honest v3-only word: a seam whose server
+    // never spoke the plane answers `FS_E_BAD_OPCODE`, which is the
+    // version negotiation the stat path itself runs (the attrs call,
+    // then the NodeStat fallback). RealVfs and the v4-speaking fakes
+    // override the whole row.
+
+    /// `GETATTR`: the handle's whole fixed-attribute row (one call for
+    /// the full `struct stat` metadata — mode/uid/gid/nlink/the three
+    /// times).
+    fn attrs(&mut self, handle: u64) -> Result<AttrRow, VfsError> {
+        let _ = handle;
+        Err(VfsError::Fs(fs::FS_E_BAD_OPCODE))
+    }
+
+    /// `SETATTR`: the mode/uid/gid row (each `None` — unchanged);
+    /// chmod and chown's one verb.
+    fn set_attrs(
+        &mut self,
+        handle: u64,
+        mode: Option<u64>,
+        uid: Option<u64>,
+        gid: Option<u64>,
+    ) -> Result<(), VfsError> {
+        let _ = (handle, mode, uid, gid);
+        Err(VfsError::Fs(fs::FS_E_BAD_OPCODE))
+    }
+
+    /// `SETTIME`: the atime/mtime pair (each `None` — that field's
+    /// `UTIME_OMIT`); utimensat and futimens's one verb.
+    fn set_times(
+        &mut self,
+        handle: u64,
+        atime: Option<(u64, u64)>,
+        mtime: Option<(u64, u64)>,
+    ) -> Result<(), VfsError> {
+        let _ = (handle, atime, mtime);
+        Err(VfsError::Fs(fs::FS_E_BAD_OPCODE))
+    }
+
+    /// `XGET`: the named attribute's value (a missing name — the
+    /// server's `FS_E_NOATTR`, the errno side's `ENODATA`).
+    fn xattr_get(&mut self, handle: u64, name: &str) -> Result<Vec<u8>, VfsError> {
+        let _ = (handle, name);
+        Err(VfsError::Fs(fs::FS_E_NOATTR))
+    }
+
+    /// `XSET`: set the named attribute — flags 0 create-or-replace,
+    /// 1 create-only (`EEXIST`), 2 replace-only (`ENODATA`).
+    fn xattr_set(
+        &mut self,
+        handle: u64,
+        name: &str,
+        value: &[u8],
+        flags: u64,
+    ) -> Result<(), VfsError> {
+        let _ = (handle, name, value, flags);
+        Err(VfsError::Fs(fs::FS_E_BAD_OPCODE))
+    }
+
+    /// `XLIST`: the node's attribute names (the backing's sorted row).
+    fn xattr_list(&mut self, handle: u64) -> Result<Vec<String>, VfsError> {
+        let _ = handle;
+        Ok(Vec::new())
+    }
+
+    /// `XREMOVE`: remove the named attribute (missing — `ENODATA`).
+    fn xattr_remove(&mut self, handle: u64, name: &str) -> Result<(), VfsError> {
+        let _ = (handle, name);
+        Err(VfsError::Fs(fs::FS_E_NOATTR))
+    }
+}
+
+/// The readdir end cookie — the listing's last page marker (abi/fs's
+/// own word; re-exported so the API's callers never name `fs::`
+/// themselves).
+pub const READDIR_END: u64 = fs::FS_READDIR_END;

@@ -1,0 +1,5588 @@
+//! RealVfs — the target's [`Vfs`](crate::vfs::Vfs) seam: one
+//! `ClientSession` over the FS service doorbell (the tranche's
+//! `ROLE_SERVICE` entry, badge `fses`), one scratch frame the calls
+//! ride (paths, names, payloads — conveyed by reference, the server
+//! maps it on its side), and the standard Request/Reply dialogues of
+//! `abi/fs`.
+//!
+//! The dialogue shapes are the demo's own (libcrt/demo — the FS-smoke
+//! client): `msg.r[1..4]` = `[opcode, tag, handle, offset]`, the frame
+//! cap riding `caps[0]` of the request train, the reply's
+//! `result0/result1` in `r[2..4]`, a granted read window (the zero-copy
+//! READ shape) in `reply_caps[0]`.
+//!
+//! The C surface (`posix_*`, below) hangs off one process-wide
+//! singleton — the no-threads, one-init world this library serves
+//! (docs/POSIX.md §6).
+
+use crate::errno::Errno;
+use crate::path::PATH_MAX;
+use crate::planes::Planes;
+use crate::time::Clock;
+use crate::vfs::{DirEntry, NodeStat, Vfs, VfsError};
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use fs::{Reply, FS_OK, VOID_CAP};
+use nomad::cap::{CapHandle, CapKind, Rights};
+use nomad::session::ClientSession;
+use nomad::SysResult;
+use nomad::wire::MsgRegs;
+
+/// The FS service's connect brand (the tranche's `ROLE_SERVICE`
+/// badge — permabi's SERVICE_FS row, the crt-demo's own word).
+/// The FS service door's brand — the ABI's own word now (the v4
+/// round promoted libposix's local `fses` to
+/// [`fs::FS_SERVICE_BRAND`], the composition and this library name the
+/// one constant).
+pub const FS_SERVICE_BRAND: u64 = fs::FS_SERVICE_BRAND;
+
+/// One page — the wire's transfer quantum.
+const PAGE: usize = 0x1000;
+
+/// A session train moves REF entries, so persistent scratch frames must
+/// be minted for each call. The receiver destroys the moved reference
+/// after it finishes mapping/copying the frame.
+fn call_with_frame(
+    session: &mut ClientSession,
+    msg: &mut MsgRegs,
+    frame: Option<CapHandle>,
+    reply_caps: &mut [CapHandle; 4],
+) -> Result<u64, ()> {
+    let minted = if let Some(frame) = frame {
+        match nomad::cap::cap_mint(
+            frame,
+            CapKind::Owned,
+            Rights::READ.union(Rights::WRITE).union(Rights::MAP).union(Rights::TRANSFER),
+            0,
+        ) {
+            SysResult::Ok(handle) => Some(CapHandle(handle)),
+            SysResult::Err(_) => return Err(()),
+        }
+    } else {
+        None
+    };
+    let caps = [
+        minted.unwrap_or(CapHandle(VOID_CAP as usize)),
+        CapHandle(VOID_CAP as usize),
+        CapHandle(VOID_CAP as usize),
+        CapHandle(VOID_CAP as usize),
+    ];
+    match session.call(msg, &caps, reply_caps) {
+        Ok(status) => Ok(status),
+        Err(_) => {
+            if let Some(handle) = minted {
+                // If the send was refused, the kernel returned the
+                // moved reference to this table; after a later failure
+                // it may already be gone, which cap_destroy tolerates.
+                let _ = nomad::cap::cap_destroy(handle);
+            }
+            Err(())
+        }
+    }
+}
+
+/// The real seam: a connected session, a scratch frame, a spare
+/// window VA (the zero-copy READ's landing zone).
+pub struct RealVfs {
+    session: ClientSession,
+    as_cap: CapHandle,
+    scratch: CapHandle,
+    scratch_va: usize,
+    window_va: usize,
+    tag: u64,
+}
+
+impl RealVfs {
+    /// Connects: the session over the conveyed FS service sender, the
+    /// scratch frame drawn from the pool and mapped RW (the belt's
+    /// VAs are the caller's word — the demo's convention).
+    pub fn connect(
+        fs_service: CapHandle,
+        pool: CapHandle,
+        as_cap: CapHandle,
+        ring_va: usize,
+        scratch_va: usize,
+        window_va: usize,
+    ) -> Result<Self, VfsError> {
+        let session = ClientSession::connect_conveyed(
+            fs_service,
+            CapKind::Ref,
+            pool,
+            as_cap,
+            ring_va,
+        )
+        .map_err(|_| VfsError::Transport)?;
+        let frame = match nomad::mem::mem_alloc_kind(pool, CapKind::Ref, 0) {
+            nomad::SysResult::Ok(h) => CapHandle(h),
+            nomad::SysResult::Err(_) => return Err(VfsError::Transport),
+        };
+        if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
+            frame,
+            CapKind::Owned,
+            as_cap,
+            CapKind::Ref,
+            scratch_va,
+            Rights::READ.union(Rights::WRITE),
+        ) {
+            return Err(VfsError::Transport);
+        }
+        Ok(RealVfs {
+            session,
+            as_cap,
+            scratch: frame,
+            scratch_va,
+            window_va,
+            tag: 1,
+        })
+    }
+
+    /// One tag (the correlation word every reply must echo).
+    fn next_tag(&mut self) -> u64 {
+        let t = self.tag;
+        self.tag = self.tag.wrapping_add(1);
+        t
+    }
+
+    /// The scratch page as a slice.
+    fn page(&self) -> &[u8] {
+        // SAFETY: the scratch page is mapped for the process's whole
+        // life (the constructor's own mapping); nothing else writes it
+        // between the dialogue's publish and its reply.
+        unsafe { core::slice::from_raw_parts(self.scratch_va as *const u8, PAGE) }
+    }
+
+    /// The scratch page as a mutable slice.
+    fn page_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `page`, and the caller is the only writer between
+        // dialogues.
+        unsafe { core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, PAGE) }
+    }
+
+    /// Writes `payload` (NUL-terminated by the caller's word —
+    /// `[u8]` + the terminating 0) into the scratch page.
+    fn frame_write(&mut self, payload: &[u8]) -> Result<(), VfsError> {
+        if payload.len() + 1 > PAGE {
+            return Err(VfsError::Fs(fs::FS_E_NAME_TOO_LONG));
+        }
+        let page = self.page_mut();
+        page[..payload.len()].copy_from_slice(payload);
+        page[payload.len()] = 0;
+        Ok(())
+    }
+
+    /// One dialogue: the request words, the frame riding `caps[0]`
+    /// when the op takes one. Returns the decoded reply (tag checked,
+    /// status carried — the CALLER translates).
+    fn dialogue(
+        &mut self,
+        opcode: u64,
+        handle: u64,
+        offset: u64,
+        ride_frame: bool,
+    ) -> Result<Reply, VfsError> {
+        let tag = self.next_tag();
+        let mut msg = MsgRegs::ZEROED;
+        msg.r[1] = opcode;
+        msg.r[2] = tag;
+        msg.r[3] = handle;
+        msg.r[4] = offset;
+        let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
+        call_with_frame(
+            &mut self.session,
+            &mut msg,
+            ride_frame.then_some(self.scratch),
+            &mut reply_caps,
+        )
+            .map_err(|_| VfsError::Transport)?;
+        let reply = Reply::decode(
+            &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]],
+            &[reply_caps[0].0 as u64, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        if reply.tag != tag {
+            return Err(VfsError::Protocol);
+        }
+        Ok(reply)
+    }
+
+    /// The reply's refusal translation (status ≠ OK).
+    fn checked(reply: Reply) -> Result<Reply, VfsError> {
+        if reply.status == FS_OK {
+            Ok(reply)
+        } else {
+            Err(VfsError::Fs(reply.status))
+        }
+    }
+
+    /// OPEN_BUF + STAT: the open's own answer plus the node's record
+    /// (the kind/mtime/ident half the open reply does not carry).
+    fn open_shape(&mut self, path: &str) -> Result<(u64, NodeStat), VfsError> {
+        self.frame_write(path.as_bytes())?;
+        let reply = Self::checked(self.dialogue(fs::FS_OP_OPEN_BUF, 0, 0, true)?)?;
+        let handle = reply.result0;
+        let st = self.stat_handle(handle)?;
+        Ok((handle, st))
+    }
+
+    /// STAT into the scratch frame, decoded onto the seam's record.
+    fn stat_handle(&mut self, handle: u64) -> Result<NodeStat, VfsError> {
+        let reply = Self::checked(self.dialogue(fs::FS_OP_STAT, handle, 0, true)?)?;
+        let _ = reply.result0;
+        let page = self.page();
+        let (st, _total) = fs::Stat::decode(page).ok_or(VfsError::Protocol)?;
+        Ok(NodeStat {
+            kind: st.kind,
+            size: st.size,
+            mtime_ms: st.mtime_ms,
+            ino: u64::from_le_bytes(st.ident[..8].try_into().unwrap_or([0; 8])),
+        })
+    }
+
+    /// READ, both reply shapes: the frame-fill (the server copied into
+    /// the conveyed scratch) and the zero-copy window grant (a fresh
+    /// read-only view mapped at the spare VA, copied, retired).
+    fn read_shape(&mut self, handle: u64, offset: u64, out: &mut [u8]) -> Result<u32, VfsError> {
+        let reply = Self::checked(self.dialogue(fs::FS_OP_READ, handle, offset, true)?)?;
+        let n = reply.result0 as usize;
+        if reply.window_cap != VOID_CAP && n > 0 {
+            let n = n.min(out.len());
+            let window = CapHandle(reply.window_cap as usize);
+            if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
+                window,
+                CapKind::Ref,
+                self.as_cap,
+                CapKind::Ref,
+                self.window_va,
+                Rights::READ,
+            ) {
+                return Err(VfsError::Transport);
+            }
+            // SAFETY: the mapping covers the granted window's span;
+            // the copy is this call's own whole use of it.
+            let src = unsafe {
+                core::slice::from_raw_parts(self.window_va as *const u8, PAGE)
+            };
+            out[..n].copy_from_slice(&src[..n]);
+            let _ = nomad::mem::mem_unmap_kind(
+                self.as_cap,
+                CapKind::Ref,
+                self.window_va,
+                PAGE,
+            );
+            let _ = nomad::cap::cap_destroy(window);
+            return Ok(n as u32);
+        }
+        let n = n.min(out.len());
+        out[..n].copy_from_slice(&self.page()[..n]);
+        Ok(n as u32)
+    }
+
+    // -- v4: the attribute plane's dialogue shapes ---------------------
+
+    /// GETATTR: the row into the scratch frame, decoded onto the seam's
+    /// own re-export of the ABI record.
+    fn attrs_handle(&mut self, handle: u64) -> Result<crate::vfs::AttrRow, VfsError> {
+        let reply = Self::checked(self.dialogue(fs::FS_OP_GETATTR, handle, 0, true)?)?;
+        let _ = reply.result0;
+        let (row, _) = fs::AttrRow::decode(self.page()).ok_or(VfsError::Protocol)?;
+        Ok(row)
+    }
+
+    /// SETATTR: the 24-byte AttrSet record into the scratch frame, the
+    /// verb's reply the words alone.
+    fn set_attrs_handle(
+        &mut self,
+        handle: u64,
+        mode: Option<u64>,
+        uid: Option<u64>,
+        gid: Option<u64>,
+    ) -> Result<(), VfsError> {
+        let set = fs::AttrSet { mode, uid, gid };
+        let page = self.page_mut();
+        let wrote = set.encode_into(&mut page[..fs::FS_ATTR_SET_FIXED]).ok_or(VfsError::Protocol)?;
+        let _ = wrote;
+        Self::checked(self.dialogue(fs::FS_OP_SETATTR, handle, 0, true)?)?;
+        Ok(())
+    }
+
+    /// SETTIME: the 32-byte TimeSet record (each `None` field — the
+    /// omit sentinel).
+    fn set_times_handle(
+        &mut self,
+        handle: u64,
+        atime: Option<(u64, u64)>,
+        mtime: Option<(u64, u64)>,
+    ) -> Result<(), VfsError> {
+        let omit = fs::FS_UTIME_OMIT;
+        let times = fs::TimeSet {
+            atime_sec: atime.map(|t| t.0).unwrap_or(0),
+            atime_nsec: atime.map(|t| t.1).unwrap_or(omit),
+            mtime_sec: mtime.map(|t| t.0).unwrap_or(0),
+            mtime_nsec: mtime.map(|t| t.1).unwrap_or(omit),
+        };
+        let page = self.page_mut();
+        times
+            .encode_into(&mut page[..fs::FS_TIME_SET_FIXED])
+            .ok_or(VfsError::Protocol)?;
+        Self::checked(self.dialogue(fs::FS_OP_SETTIME, handle, 0, true)?)?;
+        Ok(())
+    }
+
+    /// XGET: the name into the frame, the value out of it (the same
+    /// conveyed frame, both directions — the READ discipline).
+    fn xattr_get_handle(&mut self, handle: u64, name: &str) -> Result<Vec<u8>, VfsError> {
+        self.frame_write(name.as_bytes())?;
+        let reply = Self::checked(self.dialogue(fs::FS_OP_XGET, handle, 0, true)?)?;
+        let n = (reply.result0 as usize).min(PAGE);
+        Ok(self.page()[..n].to_vec())
+    }
+
+    /// XSET: the `name NUL value` frame, the offset word carrying the
+    /// flags and the value's byte length (the frame's tail past the
+    /// value is this scratch page's residue — the length is what makes
+    /// the record's edge the wire's word).
+    fn xattr_set_handle(
+        &mut self,
+        handle: u64,
+        name: &str,
+        value: &[u8],
+        flags: u64,
+    ) -> Result<(), VfsError> {
+        if name.len() + 1 + value.len() > PAGE {
+            return Err(VfsError::Fs(fs::FS_E_NAME_TOO_LONG));
+        }
+        let page = self.page_mut();
+        page[..name.len()].copy_from_slice(name.as_bytes());
+        page[name.len()] = 0;
+        page[name.len() + 1..name.len() + 1 + value.len()].copy_from_slice(value);
+        let offset = fs::xattr_offset(flags, value.len());
+        Self::checked(self.dialogue(fs::FS_OP_XSET, handle, offset, true)?)?;
+        Ok(())
+    }
+
+    /// XLIST: the names packed `name NUL name NUL …` in the reply
+    /// frame (`result0` the total bytes).
+    fn xattr_list_handle(&mut self, handle: u64) -> Result<Vec<String>, VfsError> {
+        let reply = Self::checked(self.dialogue(fs::FS_OP_XLIST, handle, 0, true)?)?;
+        let total = (reply.result0 as usize).min(PAGE);
+        let bytes = &self.page()[..total];
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while at < total {
+            let end = bytes[at..total]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|p| at + p)
+                .ok_or(VfsError::Protocol)?;
+            let name = core::str::from_utf8(&bytes[at..end]).map_err(|_| VfsError::Protocol)?;
+            out.push(String::from(name));
+            at = end + 1;
+        }
+        Ok(out)
+    }
+
+    /// XREMOVE: the name into the frame.
+    fn xattr_remove_handle(&mut self, handle: u64, name: &str) -> Result<(), VfsError> {
+        self.frame_write(name.as_bytes())?;
+        Self::checked(self.dialogue(fs::FS_OP_XREMOVE, handle, 0, true)?)?;
+        Ok(())
+    }
+}
+
+impl Vfs for RealVfs {
+    fn open_abs(&mut self, path: &str) -> Result<(u64, NodeStat), VfsError> {
+        self.open_shape(path)
+    }
+
+    fn openat(&mut self, dir: u64, path: &str) -> Result<(u64, NodeStat), VfsError> {
+        self.frame_write(path.as_bytes())?;
+        let reply = Self::checked(self.dialogue(fs::FS_OP_OPENAT, dir, 0, true)?)?;
+        let handle = reply.result0;
+        let st = self.stat_handle(handle)?;
+        Ok((handle, st))
+    }
+
+    fn walk(&mut self, dir: u64, name: &str) -> Result<(u64, NodeStat), VfsError> {
+        self.frame_write(name.as_bytes())?;
+        let reply = Self::checked(self.dialogue(fs::FS_OP_WALK, dir, 0, true)?)?;
+        let handle = reply.result0;
+        let st = self.stat_handle(handle)?;
+        Ok((handle, st))
+    }
+
+    fn read(&mut self, handle: u64, offset: u64, out: &mut [u8]) -> Result<u32, VfsError> {
+        self.read_shape(handle, offset, out)
+    }
+
+    fn write(&mut self, handle: u64, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        if data.len() > PAGE {
+            return Err(VfsError::Fs(fs::FS_E_BOUNDS));
+        }
+        let page = self.page_mut();
+        page[..data.len()].copy_from_slice(data);
+        let reply = Self::checked(self.dialogue(fs::FS_OP_WRITE, handle, offset, true)?)?;
+        Ok(reply.result0 as u32)
+    }
+
+    fn close(&mut self, handle: u64) -> Result<(), VfsError> {
+        Self::checked(self.dialogue(fs::FS_OP_CLOSE, handle, 0, false)?)?;
+        Ok(())
+    }
+
+    fn create(&mut self, dir: u64, name: &str, kind: u8) -> Result<u64, VfsError> {
+        self.frame_write(name.as_bytes())?;
+        let reply = Self::checked(self.dialogue(fs::FS_OP_CREATE, dir, kind as u64, true)?)?;
+        Ok(reply.result0)
+    }
+
+    fn symlink(&mut self, dir: u64, name: &str, target: &str) -> Result<u64, VfsError> {
+        if name.len() + target.len() + 2 > PAGE {
+            return Err(VfsError::Fs(fs::FS_E_NAME_TOO_LONG));
+        }
+        let page = self.page_mut();
+        page[..name.len()].copy_from_slice(name.as_bytes());
+        page[name.len()] = 0;
+        page[name.len() + 1..name.len() + 1 + target.len()].copy_from_slice(target.as_bytes());
+        page[name.len() + 1 + target.len()] = 0;
+        let reply =
+            Self::checked(self.dialogue(fs::FS_OP_CREATE, dir, fs::FS_KIND_SYMLINK as u64, true)?)?;
+        Ok(reply.result0)
+    }
+
+    fn remove(&mut self, handle: u64) -> Result<(), VfsError> {
+        Self::checked(self.dialogue(fs::FS_OP_REMOVE, handle, 0, false)?)?;
+        Ok(())
+    }
+
+    fn rename(
+        &mut self,
+        old_dir: u64,
+        old_name: &str,
+        new_dir: u64,
+        new_name: &str,
+    ) -> Result<(), VfsError> {
+        if old_name.len() + new_name.len() + 2 > PAGE {
+            return Err(VfsError::Fs(fs::FS_E_NAME_TOO_LONG));
+        }
+        let page = self.page_mut();
+        page[..old_name.len()].copy_from_slice(old_name.as_bytes());
+        page[old_name.len()] = 0;
+        let mid = old_name.len() + 1;
+        page[mid..mid + new_name.len()].copy_from_slice(new_name.as_bytes());
+        page[mid + new_name.len()] = 0;
+        Self::checked(self.dialogue(fs::FS_OP_RENAME, old_dir, new_dir, true)?)?;
+        Ok(())
+    }
+
+    fn truncate(&mut self, handle: u64, len: u64) -> Result<(), VfsError> {
+        Self::checked(self.dialogue(fs::FS_OP_TRUNCATE, handle, len, false)?)?;
+        Ok(())
+    }
+
+    fn dup(&mut self, handle: u64) -> Result<u64, VfsError> {
+        let reply = Self::checked(self.dialogue(fs::FS_OP_DUP, handle, 0, false)?)?;
+        Ok(reply.result0)
+    }
+
+    fn stat(&mut self, handle: u64) -> Result<NodeStat, VfsError> {
+        self.stat_handle(handle)
+    }
+
+    fn readdir(
+        &mut self,
+        handle: u64,
+        cookie: u64,
+    ) -> Result<(Vec<DirEntry>, u64), VfsError> {
+        let reply = Self::checked(self.dialogue(fs::FS_OP_READDIR, handle, cookie, true)?)?;
+        let next = reply.result1;
+        let page = self.page();
+        let mut off = 0usize;
+        let mut out = Vec::new();
+        let total = (reply.result0 as usize).min(PAGE);
+        while off + fs::FS_STAT_FIXED <= total {
+            let Some((st, used)) = fs::Stat::decode(&page[off..total]) else {
+                break;
+            };
+            // The listing's cookie is the entry's own identity (the
+            // resume anchor — the server's readdir_cookie word).
+            out.push(DirEntry {
+                name: String::from(st.name),
+                kind: st.kind,
+                cookie: server_readdir_cookie(st.name),
+            });
+            off += used;
+        }
+        Ok((out, next))
+    }
+
+    fn readlink(&mut self, handle: u64) -> Result<String, VfsError> {
+        let reply = Self::checked(self.dialogue(fs::FS_OP_READ, handle, 0, true)?)?;
+        let n = (reply.result0 as usize).min(PAGE);
+        let bytes = &self.page()[..n];
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(n);
+        String::from_utf8(bytes[..end].to_vec()).map_err(|_| VfsError::Protocol)
+    }
+
+    // -- v4: the attribute plane (one dialogue per verb) ---------------
+
+    fn attrs(&mut self, handle: u64) -> Result<crate::vfs::AttrRow, VfsError> {
+        self.attrs_handle(handle)
+    }
+
+    fn set_attrs(
+        &mut self,
+        handle: u64,
+        mode: Option<u64>,
+        uid: Option<u64>,
+        gid: Option<u64>,
+    ) -> Result<(), VfsError> {
+        self.set_attrs_handle(handle, mode, uid, gid)
+    }
+
+    fn set_times(
+        &mut self,
+        handle: u64,
+        atime: Option<(u64, u64)>,
+        mtime: Option<(u64, u64)>,
+    ) -> Result<(), VfsError> {
+        self.set_times_handle(handle, atime, mtime)
+    }
+
+    fn xattr_get(&mut self, handle: u64, name: &str) -> Result<Vec<u8>, VfsError> {
+        self.xattr_get_handle(handle, name)
+    }
+
+    fn xattr_set(
+        &mut self,
+        handle: u64,
+        name: &str,
+        value: &[u8],
+        flags: u64,
+    ) -> Result<(), VfsError> {
+        self.xattr_set_handle(handle, name, value, flags)
+    }
+
+    fn xattr_list(&mut self, handle: u64) -> Result<Vec<String>, VfsError> {
+        self.xattr_list_handle(handle)
+    }
+
+    fn xattr_remove(&mut self, handle: u64, name: &str) -> Result<(), VfsError> {
+        self.xattr_remove_handle(handle, name)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The real planes: the dev door (devabi), the claimed GIO-stream
+// sessions, the net door (netsockabi), the clock, the sleeper, the
+// task subset — the target's [`Planes`](crate::planes::Planes) bundle.
+// ---------------------------------------------------------------------------
+
+/// The dev door's session — the devabi dialogue over one
+/// `ClientSession` (the tranche's `ROLE_SERVICE` entry, badge
+/// `devs`), the ENUM table frame mapped at a spare VA when taken.
+pub struct RealDev {
+    session: Option<ClientSession>,
+    as_cap: CapHandle,
+    window_va: usize,
+    tag: u64,
+}
+
+impl RealDev {
+    /// Connects over the dev service sender (the same conveyance
+    /// discipline `RealVfs` rides).
+    pub fn connect(
+        dev_service: Option<CapHandle>,
+        pool: CapHandle,
+        as_cap: CapHandle,
+        ring_va: usize,
+        window_va: usize,
+    ) -> Result<Self, VfsError> {
+        match dev_service {
+            None => Ok(RealDev {
+                session: None,
+                as_cap,
+                window_va,
+                tag: 1,
+            }),
+            Some(door) => {
+                let session = ClientSession::connect_conveyed(
+                    door,
+                    CapKind::Ref,
+                    pool,
+                    as_cap,
+                    ring_va,
+                )
+                .map_err(|_| VfsError::Transport)?;
+                Ok(RealDev { session: Some(session), as_cap, window_va, tag: 1 })
+            }
+        }
+    }
+
+    /// One devabi dialogue: data = `[op, tag, key, aux]`, reply data =
+    /// `[tag, status, result0, result1]` (the reply cap, when the op
+    /// conveys one, lands in `reply_caps[0]`).
+    fn dialogue(
+        &mut self,
+        op: u64,
+        key: u64,
+        aux: u64,
+    ) -> Result<(devabi::Reply, u64), VfsError> {
+        let Some(session) = self.session.as_mut() else {
+            // No door in the tranche: the honest transport refusal.
+            return Err(VfsError::Transport);
+        };
+        let tag = self.tag;
+        self.tag = self.tag.wrapping_add(1);
+        let mut msg = MsgRegs::ZEROED;
+        msg.r[1] = op;
+        msg.r[2] = tag;
+        msg.r[3] = key;
+        msg.r[4] = aux;
+        let caps = [
+            CapHandle(fs::VOID_CAP as usize),
+            CapHandle(fs::VOID_CAP as usize),
+            CapHandle(fs::VOID_CAP as usize),
+            CapHandle(fs::VOID_CAP as usize),
+        ];
+        let mut reply_caps = [CapHandle(fs::VOID_CAP as usize); 4];
+        session
+            .call(&mut msg, &caps, &mut reply_caps)
+            .map_err(|_| VfsError::Transport)?;
+        let reply = devabi::Reply {
+            tag: msg.r[1],
+            status: msg.r[2],
+            result0: msg.r[3],
+            result1: msg.r[4],
+            out_cap: reply_caps[0].0 as u64,
+        };
+        if reply.tag != tag {
+            return Err(VfsError::Protocol);
+        }
+        Ok((reply, reply_caps[0].0 as u64))
+    }
+}
+
+impl crate::devfs::DevRegistry for RealDev {
+    fn enumerate(&mut self) -> Result<Vec<devabi::DevInfoRecord>, Errno> {
+        let (reply, table_cap) = self.dialogue(devabi::DEV_OP_ENUM, 0, 0)
+            .map_err(|e| e.errno())?;
+        if reply.status != devabi::DEV_OK || table_cap == devabi::VOID_CAP {
+            return Err(Errno::Io);
+        }
+        let frame = CapHandle(table_cap as usize);
+        if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
+            frame,
+            CapKind::Ref,
+            self.as_cap,
+            CapKind::Ref,
+            self.window_va,
+            Rights::READ,
+        ) {
+            let _ = nomad::cap::cap_destroy(frame);
+            return Err(Errno::Io);
+        }
+        // SAFETY: the mapped table page — the header plus `count`
+        // 40-byte records, all inside the one page (DEV_ENUM_MAX=63).
+        let page = unsafe { core::slice::from_raw_parts(self.window_va as *const u8, 0x1000) };
+        let out = (|| -> Option<Vec<devabi::DevInfoRecord>> {
+            let hdr = unsafe { &*(page.as_ptr() as *const devabi::DevEnumHeader) };
+            if hdr.magic != devabi::DEV_ENUM_MAGIC || hdr.count > devabi::DEV_ENUM_MAX as u64 {
+                return None;
+            }
+            let base =
+                page.as_ptr() as usize + core::mem::size_of::<devabi::DevEnumHeader>();
+            let recs = unsafe {
+                core::slice::from_raw_parts(
+                    base as *const devabi::DevInfoRecord,
+                    hdr.count as usize,
+                )
+            };
+            Some(recs.iter().copied().collect())
+        })();
+        let _ = nomad::mem::mem_unmap_kind(
+            self.as_cap,
+            CapKind::Ref,
+            self.window_va,
+            0x1000,
+        );
+        let _ = nomad::cap::cap_destroy(frame);
+        out.ok_or(Errno::Io)
+    }
+
+    fn claim(&mut self, device_id: u64) -> Result<u64, Errno> {
+        let (reply, cap) = self.dialogue(devabi::DEV_OP_CLAIM, device_id, 0)
+            .map_err(|e| e.errno())?;
+        if reply.status != devabi::DEV_OK || cap == devabi::VOID_CAP {
+            return Err(Errno::Io);
+        }
+        Ok(cap)
+    }
+
+    fn claim_class(&mut self, class: u32) -> Result<u64, Errno> {
+        let (reply, cap) = self.dialogue(devabi::DEV_OP_CLAIM_CLASS, class as u64, 0)
+            .map_err(|e| e.errno())?;
+        if reply.status != devabi::DEV_OK || cap == devabi::VOID_CAP {
+            return Err(Errno::Io);
+        }
+        Ok(cap)
+    }
+
+    fn claim_named(&mut self, name: &str) -> Result<u64, Errno> {
+        let selector = devabi::dev_selector(devabi::DEV_SEL_NAME, devabi::dev_name_hash(name.as_bytes()));
+        let (reply, cap) = self
+            .dialogue(devabi::DEV_OP_CLAIM_CLASS, devabi::DEV_CLASS_STREAM as u64, selector)
+            .map_err(|e| e.errno())?;
+        match reply.status {
+            devabi::DEV_OK if cap != devabi::VOID_CAP => Ok(cap),
+            devabi::DEV_E_NO_INSTANCE => Err(Errno::NoEnt),
+            // A name of another class (`rtc0`): no byte plane.
+            devabi::DEV_E_CLASS => Err(Errno::NoDev),
+            _ => Err(Errno::Io),
+        }
+    }
+}
+
+/// One claimed STREAM service cap's session — the GIO-stream dialect
+/// (`INFO/READ/WRITE/FLUSH`, the payload riding the conveyed frame).
+pub struct RealStream {
+    session: ClientSession,
+    scratch: CapHandle,
+    scratch_va: usize,
+    tag: u64,
+}
+
+impl RealStream {
+    /// Connects over the claimed service cap (the claim reply's
+    /// conveyed client cap), one scratch frame drawn and mapped RW.
+    pub fn connect(
+        service: CapHandle,
+        pool: CapHandle,
+        as_cap: CapHandle,
+        ring_va: usize,
+        scratch_va: usize,
+    ) -> Result<Self, VfsError> {
+        let session = ClientSession::connect_conveyed(
+            service,
+            CapKind::Ref,
+            pool,
+            as_cap,
+            ring_va,
+        )
+        .map_err(|_| VfsError::Transport)?;
+        let frame = match nomad::mem::mem_alloc_kind(pool, CapKind::Ref, 0) {
+            nomad::SysResult::Ok(h) => CapHandle(h),
+            nomad::SysResult::Err(_) => return Err(VfsError::Transport),
+        };
+        if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
+            frame,
+            CapKind::Owned,
+            as_cap,
+            CapKind::Ref,
+            scratch_va,
+            Rights::READ.union(Rights::WRITE),
+        ) {
+            return Err(VfsError::Transport);
+        }
+        Ok(RealStream { session, scratch: frame, scratch_va, tag: 1 })
+    }
+
+    /// One GIO dialogue: `data = [op, tag, lba, count]`, the frame
+    /// cap riding `caps[0]` when the op takes one; reply =
+    /// `[tag, status, result0, result1]`.
+    fn dialogue(
+        &mut self,
+        op: u64,
+        count: u64,
+        ride_frame: bool,
+    ) -> Result<gio::Reply, VfsError> {
+        let tag = self.tag;
+        self.tag = self.tag.wrapping_add(1);
+        let mut msg = MsgRegs::ZEROED;
+        msg.r[1] = op;
+        msg.r[2] = tag;
+        msg.r[3] = 0; // lba: the stream dialect's unused word
+        msg.r[4] = count;
+        let mut reply_caps = [CapHandle(fs::VOID_CAP as usize); 4];
+        call_with_frame(
+            &mut self.session,
+            &mut msg,
+            ride_frame.then_some(self.scratch),
+            &mut reply_caps,
+        )
+            .map_err(|_| VfsError::Transport)?;
+        let reply = gio::Reply::decode(&[msg.r[1], msg.r[2], msg.r[3], msg.r[4]]);
+        if reply.tag != tag {
+            return Err(VfsError::Protocol);
+        }
+        Ok(reply)
+    }
+
+    /// The scratch page as a slice.
+    fn page_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the scratch page is mapped for the session's whole
+        // life; nothing else writes it between publish and reply.
+        unsafe { core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, 0x1000) }
+    }
+
+    /// The scratch page as a const slice.
+    fn page(&self) -> &[u8] {
+        // SAFETY: as `page_mut`, read-only view.
+        unsafe { core::slice::from_raw_parts(self.scratch_va as *const u8, 0x1000) }
+    }
+}
+
+impl crate::tty::StreamSession for RealStream {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, Errno> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let reply = self
+            .dialogue(gio::GIO_OP_READ, out.len().min(0x1000) as u64, true)
+            .map_err(|e| e.errno())?;
+        if reply.status != gio::GIO_OK {
+            return Err(Errno::Io);
+        }
+        let n = (reply.result0 as usize).min(out.len());
+        out[..n].copy_from_slice(&self.page()[..n]);
+        Ok(n)
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<usize, Errno> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let n = data.len().min(0x1000);
+        self.page_mut()[..n].copy_from_slice(&data[..n]);
+        let reply = self
+            .dialogue(gio::GIO_OP_WRITE, n as u64, true)
+            .map_err(|e| e.errno())?;
+        if reply.status != gio::GIO_OK {
+            return Err(Errno::Io);
+        }
+        Ok(reply.result0 as usize)
+    }
+
+    fn flush(&mut self) -> Result<(), Errno> {
+        let reply = self
+            .dialogue(gio::GIO_OP_FLUSH, 0, false)
+            .map_err(|e| e.errno())?;
+        if reply.status != gio::GIO_OK {
+            return Err(Errno::Io);
+        }
+        Ok(())
+    }
+
+    fn capacity(&mut self) -> Result<u64, Errno> {
+        let reply = self
+            .dialogue(gio::GIO_OP_INFO, 0, false)
+            .map_err(|e| e.errno())?;
+        if reply.status != gio::GIO_OK {
+            return Err(Errno::Io);
+        }
+        Ok(reply.result0)
+    }
+}
+
+/// The net door's session — the netsockabi dialogue (DIAL/LISTEN/
+/// SEND/SEND_TO/RECV/POLL/CLOSE), one scratch frame for the datagram
+/// payloads.
+pub struct RealNet {
+    session: ClientSession,
+    scratch: CapHandle,
+    scratch_va: usize,
+    tag: u64,
+}
+
+impl RealNet {
+    /// Connects over the net service sender (badge `nsrv`).
+    pub fn connect(
+        net_service: CapHandle,
+        pool: CapHandle,
+        as_cap: CapHandle,
+        ring_va: usize,
+        scratch_va: usize,
+    ) -> Result<Self, VfsError> {
+        let session = ClientSession::connect_conveyed(
+            net_service,
+            CapKind::Ref,
+            pool,
+            as_cap,
+            ring_va,
+        )
+        .map_err(|_| VfsError::Transport)?;
+        let frame = match nomad::mem::mem_alloc_kind(pool, CapKind::Ref, 0) {
+            nomad::SysResult::Ok(h) => CapHandle(h),
+            nomad::SysResult::Err(_) => return Err(VfsError::Transport),
+        };
+        if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
+            frame,
+            CapKind::Owned,
+            as_cap,
+            CapKind::Ref,
+            scratch_va,
+            Rights::READ.union(Rights::WRITE),
+        ) {
+            return Err(VfsError::Transport);
+        }
+        Ok(RealNet { session, scratch: frame, scratch_va, tag: 1 })
+    }
+
+    /// One netsockabi dialogue: `data = [op, tag, a0, a1]`, the frame
+    /// riding `caps[0]` when the op takes one.
+    fn dialogue(
+        &mut self,
+        req: netsock::Request,
+        ride_frame: bool,
+    ) -> Result<netsock::Reply, VfsError> {
+        let tag = self.tag;
+        self.tag = self.tag.wrapping_add(1);
+        let mut msg = MsgRegs::ZEROED;
+        let data = req.data();
+        msg.r[1] = data[0];
+        msg.r[2] = tag;
+        msg.r[3] = data[2];
+        msg.r[4] = data[3];
+        let mut reply_caps = [CapHandle(fs::VOID_CAP as usize); 4];
+        call_with_frame(
+            &mut self.session,
+            &mut msg,
+            ride_frame.then_some(self.scratch),
+            &mut reply_caps,
+        )
+            .map_err(|_| VfsError::Transport)?;
+        let reply = netsock::Reply::decode(&[msg.r[1], msg.r[2], msg.r[3], msg.r[4]]);
+        if reply.tag != tag {
+            return Err(VfsError::Protocol);
+        }
+        Ok(reply)
+    }
+
+    /// The scratch page as slices.
+    fn page_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the session's own scratch, no other writer.
+        unsafe { core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, 0x1000) }
+    }
+    fn page(&self) -> &[u8] {
+        // SAFETY: as `page_mut`, read-only view.
+        unsafe { core::slice::from_raw_parts(self.scratch_va as *const u8, 0x1000) }
+    }
+
+    /// The errno translation (the module doc's row — the v3 words
+    /// joined: `E_CLOSED` is `EPIPE`'s stream shape, `E_NOT_STREAM` the
+    /// mix wall).
+    fn tr(status: u64) -> Errno {
+        match status {
+            netsock::NS_OK => Errno::Io, // unreachable (the callers gate)
+            netsock::E_BAD_HANDLE => Errno::BadF,
+            netsock::E_TOO_SMALL | netsock::E_TOO_LARGE => Errno::MsgSize,
+            netsock::E_EMPTY => Errno::Again,
+            netsock::E_REFUSED => Errno::ConnRefused,
+            netsock::E_BAD_ARGS => Errno::InVal,
+            netsock::E_CLOSED => Errno::Pipe,
+            netsock::E_NOT_STREAM => Errno::OpNotSup,
+            _ => Errno::Io,
+        }
+    }
+
+    /// The packed ip word (netsockabi's little-endian-by-octet).
+    fn ip(octets: [u8; 4]) -> u64 {
+        octets[0] as u64
+            | (octets[1] as u64) << 8
+            | (octets[2] as u64) << 16
+            | (octets[3] as u64) << 24
+    }
+}
+
+impl crate::netsock::NetPlane for RealNet {
+    fn dial(&mut self, src_port: u16, dst: [u8; 4], dst_port: u16) -> Result<u64, Errno> {
+        let req = netsock::Request::dial(0, Self::ip(dst), dst_port as u64, src_port as u64);
+        let reply = self.dialogue(req, false).map_err(|e| e.errno())?;
+        if reply.status != netsock::NS_OK {
+            return Err(Self::tr(reply.status));
+        }
+        Ok(reply.r0)
+    }
+
+    fn listen(&mut self, port: u16) -> Result<u64, Errno> {
+        let req = netsock::Request::listen(0, port as u64);
+        let reply = self.dialogue(req, false).map_err(|e| e.errno())?;
+        if reply.status != netsock::NS_OK {
+            return Err(Self::tr(reply.status));
+        }
+        Ok(reply.r0)
+    }
+
+    fn send(&mut self, handle: u64, data: &[u8]) -> Result<usize, Errno> {
+        if data.is_empty() || data.len() > netsock::MAX_DGRAM as usize {
+            return Err(Errno::MsgSize);
+        }
+        self.page_mut()[..data.len()].copy_from_slice(data);
+        let req = netsock::Request::send(0, handle, data.len() as u64);
+        let reply = self.dialogue(req, true).map_err(|e| e.errno())?;
+        if reply.status != netsock::NS_OK {
+            return Err(Self::tr(reply.status));
+        }
+        Ok(data.len())
+    }
+
+    fn send_to(
+        &mut self,
+        handle: u64,
+        dst: [u8; 4],
+        dst_port: u16,
+        data: &[u8],
+    ) -> Result<usize, Errno> {
+        if data.is_empty() || data.len() > netsock::MAX_DGRAM as usize {
+            return Err(Errno::MsgSize);
+        }
+        self.page_mut()[..data.len()].copy_from_slice(data);
+        let src = Self::ip(dst) | (dst_port as u64) << 32;
+        let req = netsock::Request::send_to(0, handle, data.len() as u64, src);
+        let reply = self.dialogue(req, true).map_err(|e| e.errno())?;
+        if reply.status != netsock::NS_OK {
+            return Err(Self::tr(reply.status));
+        }
+        Ok(data.len())
+    }
+
+    fn recv(&mut self, handle: u64, out: &mut [u8]) -> Result<(usize, [u8; 4], u16), Errno> {
+        let cap = out.len().min(0x1000);
+        let req = netsock::Request::recv(0, handle, cap as u64);
+        let reply = self.dialogue(req, true).map_err(|e| e.errno())?;
+        match reply.status {
+            netsock::NS_OK => {}
+            netsock::E_EMPTY => return Err(Errno::Again),
+            s => return Err(Self::tr(s)),
+        }
+        let n = (reply.r0 as usize).min(out.len());
+        out[..n].copy_from_slice(&self.page()[..n]);
+        let ip = reply.r1 & 0xFFFF_FFFF;
+        let port = (reply.r1 >> 32) as u16;
+        let (a, b, c, d) = netsock::ip_unpack(ip);
+        Ok((n, [a, b, c, d], port))
+    }
+
+    fn poll(&mut self, handle: u64) -> Result<bool, Errno> {
+        let req = netsock::Request::poll(0, handle);
+        let reply = self.dialogue(req, false).map_err(|e| e.errno())?;
+        if reply.status != netsock::NS_OK {
+            return Err(Self::tr(reply.status));
+        }
+        Ok(reply.r0 != 0)
+    }
+
+    fn close(&mut self, handle: u64) -> Result<(), Errno> {
+        let req = netsock::Request::close(0, handle);
+        let reply = self.dialogue(req, false).map_err(|e| e.errno())?;
+        if reply.status != netsock::NS_OK {
+            return Err(Self::tr(reply.status));
+        }
+        Ok(())
+    }
+
+    // -- the v3 stream wing (TCP over smoltcp's own sockets) --------
+
+    fn stream_dial(&mut self, src_port: u16, dst: [u8; 4], dst_port: u16) -> Result<u64, Errno> {
+        let req =
+            netsock::Request::stream_dial(0, Self::ip(dst), dst_port as u64, src_port as u64);
+        let reply = self.dialogue(req, false).map_err(|e| e.errno())?;
+        if reply.status != netsock::NS_OK {
+            return Err(Self::tr(reply.status));
+        }
+        Ok(reply.r0)
+    }
+
+    fn stream_listen(&mut self, port: u16) -> Result<u64, Errno> {
+        let req = netsock::Request::stream_listen(0, port as u64);
+        let reply = self.dialogue(req, false).map_err(|e| e.errno())?;
+        if reply.status != netsock::NS_OK {
+            return Err(Self::tr(reply.status));
+        }
+        Ok(reply.r0)
+    }
+
+    fn stream_accept(&mut self, handle: u64) -> Result<(u64, [u8; 4], u16), Errno> {
+        let req = netsock::Request::stream_accept(0, handle);
+        let reply = self.dialogue(req, false).map_err(|e| e.errno())?;
+        match reply.status {
+            netsock::NS_OK => {}
+            netsock::E_EMPTY => return Err(Errno::Again),
+            s => return Err(Self::tr(s)),
+        }
+        let ip = reply.r1 & 0xFFFF_FFFF;
+        let port = (reply.r1 >> 32) as u16;
+        let (a, b, c, d) = netsock::ip_unpack(ip);
+        Ok((reply.r0, [a, b, c, d], port))
+    }
+
+    fn stream_send(&mut self, handle: u64, data: &[u8]) -> Result<usize, Errno> {
+        if data.is_empty() || data.len() > netsock::MAX_STREAM as usize {
+            return Err(Errno::MsgSize);
+        }
+        self.page_mut()[..data.len()].copy_from_slice(data);
+        let req = netsock::Request::stream_send(0, handle, data.len() as u64);
+        let reply = self.dialogue(req, true).map_err(|e| e.errno())?;
+        if reply.status != netsock::NS_OK {
+            return Err(Self::tr(reply.status));
+        }
+        Ok(reply.r0 as usize)
+    }
+
+    fn stream_recv(&mut self, handle: u64, out: &mut [u8]) -> Result<usize, Errno> {
+        let cap = out.len().min(0x1000);
+        let req = netsock::Request::stream_recv(0, handle, cap as u64);
+        let reply = self.dialogue(req, true).map_err(|e| e.errno())?;
+        match reply.status {
+            netsock::NS_OK => {}
+            netsock::E_EMPTY => return Err(Errno::Again),
+            s => return Err(Self::tr(s)),
+        }
+        let n = (reply.r0 as usize).min(out.len());
+        out[..n].copy_from_slice(&self.page()[..n]);
+        Ok(n)
+    }
+
+    fn stream_state(&mut self, handle: u64) -> Result<(u8, bool, bool), Errno> {
+        let req = netsock::Request::stream_state(0, handle);
+        let reply = self.dialogue(req, false).map_err(|e| e.errno())?;
+        if reply.status != netsock::NS_OK {
+            return Err(Self::tr(reply.status));
+        }
+        Ok((reply.r0 as u8, reply.r1 & netsock::STREAM_READABLE != 0, reply.r1 & netsock::STREAM_WRITABLE != 0))
+    }
+}
+
+/// The kernel's own clock (`TIME_NOW`/`TIME_FREQ` — the TSC scale).
+pub struct RealClock;
+
+impl crate::time::Clock for RealClock {
+    fn realtime_ns(&self) -> Result<u64, Errno> {
+        match nomad::time::time_realtime() {
+            nomad::SysResult::Ok(ns) => Ok(ns as u64),
+            nomad::SysResult::Err(_) => Err(Errno::Io),
+        }
+    }
+    fn now_ns(&self) -> Result<u64, Errno> {
+        let (t, f) = (nomad::time::time_now(), nomad::time::time_freq());
+        match (t, f) {
+            (nomad::SysResult::Ok(t), nomad::SysResult::Ok(f)) if f > 0 => {
+                u64::try_from(t as u128 * 1_000_000_000 / f as u128).map_err(|_| Errno::Io)
+            }
+            _ => Err(Errno::Io),
+        }
+    }
+}
+
+/// The real sleeper — the B round's own word: `nanosleep` parks in the
+/// KERNEL, not the spin. The timed park rides the futex plane's own
+/// deadline discipline: a `FUTEX_WAIT` over a never-touched zero word
+/// with an ABSOLUTE deadline (`TIME_NOW` ticks + the ask — nobody ever
+/// wakes the word, so the kernel's timeout badge is the wake; the
+/// alarm's own alarm.rs discipline). The sync object is the process's
+/// ONE sleeper bucket (lazily created under the book's global lock —
+/// the park itself holds nothing).
+pub struct RealSleeper;
+
+/// The sleeper's own zero word — the futex value that never moves
+/// (the timeout is the only wake).
+static SLEEPER_ZERO: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The sleeper's sync bucket (lazily `SLEEP_HANDLE_CREATE`'d — one
+/// per process, under the C module's global lock).
+static SLEEPER_BUCKET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl RealSleeper {
+    /// The sleeper bucket (the lazy word — the C row arms it under the
+    /// global lock before the first sleep).
+    fn bucket() -> Result<usize, Errno> {
+        let known = SLEEPER_BUCKET.load(core::sync::atomic::Ordering::Acquire);
+        if known != 0 {
+            return Ok(known);
+        }
+        let h = match nomad::sleep::sleep_handle_create() {
+            SysResult::Ok(h) => h,
+            SysResult::Err(c) => return Err(crate::mem::errno_from_kernel(c)),
+        };
+        SLEEPER_BUCKET.store(h, core::sync::atomic::Ordering::Release);
+        Ok(h)
+    }
+
+    /// The timed park: `FUTEX_WAIT` on the zero word with the absolute
+    /// deadline — the timeout badge is the wake. A platform without
+    /// the futex timer degrades to the v1 yield cadence (the honest
+    /// fallback word, stated).
+    pub fn park_ns(ns: u64) -> Result<(), Errno> {
+        let bucket = Self::bucket()?;
+        // The deadline: absolute ticks — `now + ns·freq/1e9` (u128
+        // words: a long sleep's multiplication would wrap a u64).
+        let now = match nomad::time::time_now() {
+            SysResult::Ok(t) => t,
+            SysResult::Err(_) => return Err(Errno::Io),
+        };
+        let freq = match nomad::time::time_freq() {
+            SysResult::Ok(f) if f > 0 => f,
+            _ => return Err(Errno::Io),
+        };
+        let ticks = now as u128 + (ns as u128) * (freq as u128) / 1_000_000_000u128;
+        let deadline = if ticks >= usize::MAX as u128 {
+            usize::MAX - 1 // the forever word's own neighbor — a very long sleep
+        } else {
+            ticks as usize
+        };
+        let r = nomad::sleep::futex_wait(
+            &SLEEPER_ZERO as *const _ as usize,
+            0,
+            CapHandle(bucket),
+            CapKind::Owned,
+            deadline,
+        );
+        match r {
+            // The timeout badge is the wake — the sleep's own word.
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(_) => {
+                // A platform without the futex timer (Unavailable) or a
+                // refused park: the v1 yield cadence — busy but correct,
+                // the honest fallback, never a lie.
+                let start = match RealClock.now_ns() {
+                    Ok(t) => t,
+                    Err(e) => return Err(e),
+                };
+                loop {
+                    if let Ok(t) = RealClock.now_ns() {
+                        if t.saturating_sub(start) >= ns {
+                            return Ok(());
+                        }
+                    }
+                    let _ = nomad::task::task_yield();
+                }
+            }
+        }
+    }
+}
+
+impl crate::time::Sleeper for RealSleeper {
+    fn sleep_ms(&mut self, ms: u64) -> Result<(), Errno> {
+        Self::park_ns(ms.saturating_mul(1_000_000))
+    }
+}
+
+/// The task plane's real subset — **live since the process round**: the
+/// doorbell badge word (`getpid`), `TASK_EXIT` verbatim (`_exit`), and
+/// the whole spawn/respawn/wait/kill row over the PM words (the
+/// loader's door since the iter-14 split — SRV.Exec behind the
+/// same "psrv" brand)
+/// (the W1–W4 server side landed with the same round — this adapter
+/// is its client).
+///
+/// The pid discipline the relay rides (the task module's design):
+/// **the pid IS the capability-slot index** — the manager's table's
+/// own word for the child's service channel; the reply's `word0`, the
+/// child's doorbell badge, and the death word's badge are ONE number.
+///
+/// The client's own words:
+/// * **the birth blob conveyor**: the request's argv/envp/fd-map
+///   streams into the manager's pending store in 16-byte
+///   `PM_OP_ARGV` appends (the wire's four data words — the blob is
+///   OPAQUE to the manager; the fork marker row rides inside envp);
+/// * **the image and sidecar**: the module word resolves to TWO file
+///   handles in this process's FS session (the image, `<image>.mf`),
+///   opened here and named in the `LAUNCH` (the manager reads them
+///   with THIS session's authority — the conveyed cap is the session
+///   itself);
+/// * **the purse**: a transferable mint of the birthright pool (the
+///   wallet the child draws from — the manager re-delegates it);
+/// * **the wait**: `PM_OP_WAIT` polls (the manager never parks — the
+///   busy-yield cadence between polls is the same honest word the
+///   sleeper rides; the blocking `waitpid` is the loop);
+/// * **the exec relay**: `PM_OP_RESPAWN` arms the displace word, then
+///   the ordinary `LAUNCH` performs the swap (the row rekeys, the
+///   relay's own exit word dies under the suppression badge).
+pub struct RealTask {
+    pid: u64,
+    /// The manager's session (the "psrv" service cap the tranche
+    /// granted — `None` in a tranche without the process birthright:
+    /// every spawn word refuses `ENOSYS`, the honest word).
+    pm: Option<PmClient>,
+    /// The FS service cap (the image/sidecar opens ride a session over
+    /// it — the SAME session the `LAUNCH` conveys, the per-brand
+    /// inheritance shape). Held for the image opens; not read yet.
+    #[allow(dead_code)]
+    fs_service: CapHandle,
+    /// The birthright pool (the purse mint's source).
+    pool: CapHandle,
+    /// The process's OWN front door — the service channel the manager
+    /// minted and badged with the pid (the tranche's `ROLE_DOORBELL`):
+    /// the cross-process signal words land here, the poll points
+    /// drain them (the F round's own delivery word).
+    door: Option<CapHandle>,
+    /// The process's own sleep handle (lazily created — the parked
+    /// waitpid's park object; the manager's death watch wakes it).
+    wake: Option<CapHandle>,
+}
+
+/// The PM client — one session over the manager's doorbell, a scratch
+/// frame for the path opens, and the tag cursor.
+pub(crate) struct PmClient {
+    session: ClientSession,
+    /// The FS session over the same service cap (the opens' own).
+    fs: Option<ClientSession>,
+    fs_ring_va: [usize; 2],
+    pool: CapHandle,
+    aspace: CapHandle,
+    /// The FS service cap — the `LAUNCH`'s conveyed caps[0] (the
+    /// session's own authority: the manager reads the image and its
+    /// sidecar through THIS session, never sees a path).
+    fs_ep: CapHandle,
+    scratch: CapHandle,
+    scratch_va: usize,
+    tag: u64,
+}
+
+impl PmClient {
+    /// One PM dialogue: `[op, tag, arg, arg2]` with the four-cap
+    /// train; the reply checked (the tag echoed), the PM row decoded.
+    fn call(
+        &mut self,
+        opcode: u64,
+        arg: u64,
+        arg2: u64,
+        caps: [CapHandle; 4],
+    ) -> Result<permabi::Reply, Errno> {
+        let tag = self.tag;
+        self.tag = self.tag.wrapping_add(1);
+        let mut msg = MsgRegs::ZEROED;
+        msg.r[1] = opcode;
+        msg.r[2] = tag;
+        msg.r[3] = arg;
+        msg.r[4] = arg2;
+        let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
+        self.session
+            .call(&mut msg, &caps, &mut reply_caps)
+            .map_err(|_| Errno::Io)?;
+        let reply = permabi::Reply::decode(
+            &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]],
+            &[
+                reply_caps[0].0 as u64,
+                reply_caps[1].0 as u64,
+                reply_caps[2].0 as u64,
+                reply_caps[3].0 as u64,
+            ],
+        );
+        if reply.tag != tag {
+            return Err(Errno::Io);
+        }
+        Ok(reply)
+    }
+
+    fn connect_fs(&mut self) -> Result<(), Errno> {
+        let active = self.fs.as_ref().map(ClientSession::ring_va);
+        let va = if active == Some(self.fs_ring_va[0]) { self.fs_ring_va[1] } else { self.fs_ring_va[0] };
+        let session = ClientSession::connect_conveyed(
+            self.fs_ep, CapKind::Ref, self.pool, self.aspace, va,
+        ).map_err(|_| Errno::Io)?;
+        // The previous spawn's connection: closed (BYE) — each
+        // connection is its own server-side ring, never shared.
+        if let Some(old) = self.fs.replace(session) {
+            old.disconnect(self.aspace, CapKind::Ref);
+        }
+        Ok(())
+    }
+
+    /// Opens one file by path in the caller's own FS session (the
+    /// `FS_OP_OPEN_BUF` dialogue — the path rides the scratch page).
+    fn fs_open(&mut self, path: &str) -> Result<u64, Errno> {
+        let tag = self.tag;
+        self.tag = self.tag.wrapping_add(1);
+        // SAFETY: the scratch page is this client's own — the only
+        // writer between the publish and the reply.
+        let page =
+            unsafe { core::slice::from_raw_parts_mut(self.scratch_va as *mut u8, PAGE) };
+        if path.len() + 1 > page.len() {
+            return Err(Errno::NameTooLong);
+        }
+        page[..path.len()].copy_from_slice(path.as_bytes());
+        page[path.len()] = 0;
+        let mut msg = MsgRegs::ZEROED;
+        msg.r[1] = fs::FS_OP_OPEN_BUF;
+        msg.r[2] = tag;
+        msg.r[3] = 0;
+        msg.r[4] = 0;
+        let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
+        call_with_frame(self.fs.as_mut().ok_or(Errno::Io)?, &mut msg, Some(self.scratch), &mut reply_caps)
+            .map_err(|_| Errno::Io)?;
+        let reply = fs::Reply::decode(
+            &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]], &[VOID_CAP; 4],
+        );
+        if reply.tag != tag {
+            return Err(Errno::Io);
+        }
+        match reply.status {
+            fs::FS_OK => Ok(reply.result0),
+            fs::FS_E_NOT_FOUND | fs::FS_E_BAD_PATH => Err(Errno::NoEnt),
+            _ => Err(Errno::Io),
+        }
+    }
+
+    /// The birth blob's conveyor: 16 bytes per `PM_OP_ARGV` word pair.
+    fn send_blob(&mut self, blob: &[u8]) -> Result<(), Errno> {
+        for chunk in blob.chunks(16) {
+            let mut w0 = [0u8; 8];
+            let mut w1 = [0u8; 8];
+            let n = chunk.len().min(8);
+            w0[..n].copy_from_slice(&chunk[..n]);
+            if chunk.len() > 8 {
+                w1[..chunk.len() - 8].copy_from_slice(&chunk[8..]);
+            }
+            let reply = self.call(
+                permabi::PM_OP_ARGV,
+                u64::from_le_bytes(w0),
+                u64::from_le_bytes(w1),
+                [CapHandle(VOID_CAP as usize); 4],
+            )?;
+            if reply.status != permabi::PM_OK {
+                return Err(Errno::InVal);
+            }
+        }
+        Ok(())
+    }
+
+    /// One `LAUNCH` (the image and sidecar handles, the conveyed
+    /// session and purse): the reply's `word0` IS the pid.
+    fn launch(
+        &mut self,
+        image: u64,
+        sidecar: u64,
+        purse: CapHandle,
+        terminal: Option<(CapHandle, u64)>,
+    ) -> Result<u64, Errno> {
+        let fs = if terminal.is_some() {
+            match nomad::cap::cap_mint(self.fs_ep, CapKind::Ref, Rights::WRITE.union(Rights::TRANSFER), 0) {
+                SysResult::Ok(h) => CapHandle(h),
+                SysResult::Err(_) => return Err(Errno::Perm),
+            }
+        } else {
+            self.fs_ep
+        };
+        let caps = [
+            fs,
+            purse,
+            terminal.map_or(CapHandle(VOID_CAP as usize), |(sender, _)| sender),
+            CapHandle(VOID_CAP as usize),
+        ];
+        let opcode = terminal.map_or(permabi::PM_OP_LAUNCH, |(_, opcode)| opcode);
+        let reply = self.call(opcode, image, sidecar, caps)?;
+        if reply.proc_cap != VOID_CAP {
+            let _ = nomad::cap::cap_destroy(CapHandle(reply.proc_cap as usize));
+        }
+        if reply.status != permabi::PM_OK {
+            nomad::log::log(format!("term spawn {} ({:#x})", reply.status, reply.word0).as_bytes());
+        }
+        pm_errno(reply.status)?;
+        Ok(reply.word0)
+    }
+}
+
+/// The PM status row onto the errno row (the refusal words' own map).
+fn pm_errno(status: u64) -> Result<(), Errno> {
+    match status {
+        s if s == permabi::PM_OK => Ok(()),
+        s if s == permabi::PM_E_NO_TASK => Err(Errno::Srch),
+        s if s == permabi::PM_E_ARGS => Err(Errno::InVal),
+        s if s == permabi::PM_E_SIGNATURE => Err(Errno::Acces),
+        s if s == permabi::PM_E_RESOURCES || s == permabi::PM_E_TABLE_FULL => Err(Errno::NoMem),
+        s if s == permabi::PM_E_NO_AUTHORITY => Err(Errno::Perm),
+        s if s == permabi::PM_E_NO_SERVICE => Err(Errno::NoEnt),
+        _ => Err(Errno::Io),
+    }
+}
+
+impl RealTask {
+    /// The birth over the tranche's words: the doorbell badge (the
+    /// pid), the pm door (None without the process birthright), the fs
+    /// service cap (the image opens' own session), the process's own
+    /// front door (the signal drain's channel — None when the boot
+    /// spawned without one).
+    pub(crate) fn new(
+        pid: u64,
+        pm: Option<PmClient>,
+        fs_service: CapHandle,
+        pool: CapHandle,
+        door: Option<CapHandle>,
+    ) -> Self {
+        RealTask { pid, pm, fs_service, pool, door, wake: None }
+    }
+
+    /// The process's own wake handle (the parked waitpid's object —
+    /// lazily `SLEEP_HANDLE_CREATE`'d, one per process).
+    fn wake_handle(&mut self) -> Option<CapHandle> {
+        if let Some(h) = self.wake {
+            return Some(h);
+        }
+        if let SysResult::Ok(h) = nomad::sleep::sleep_handle_create() {
+            self.wake = Some(CapHandle(h));
+            return self.wake;
+        }
+        None
+    }
+
+    /// The spawn's whole word: the blob (the fork marker row inside
+    /// envp), the image and sidecar handles, the purse mint, the
+    /// `LAUNCH` — the pid answer.
+    fn do_spawn(&mut self, req: &crate::task::SpawnRequest, terminal: Option<(CapHandle, u64)>) -> Result<u64, Errno> {
+        let Some(pm) = self.pm.as_mut() else {
+            return Err(Errno::NoSys); // no psrv grant: the honest word
+        };
+        // 1. The birth blob: argv, envp (+ the marker row when the
+        //    request is a fork-child), the fd map.
+        let mut envp = req.envp.clone();
+        if let Some(parent) = req.fork {
+            envp.push(format!("{}={}", crate::task::FORK_MARK_ENV, parent));
+        }
+        let blob = crate::task::encode_birth_blob(&req.argv, &envp, &req.fd_map);
+        // 2. The image and its sidecar (the `\0`-path discipline: the
+        //    module word IS the image's path).
+        pm.connect_fs()?;
+        let image = pm.fs_open(&req.module)?;
+        let sidecar = pm.fs_open(&format!("{}.mf", req.module))?;
+        // 3. The purse: a transferable mint of the birthright pool —
+        //    the child's wallet (ALLOC|SHARE — the draw and the
+        //    delegation; TRANSFER — the ride).
+        let purse = match nomad::cap::cap_mint(
+            self.pool,
+            CapKind::Ref,
+            Rights::ALLOC.union(Rights::MINT).union(Rights::TRANSFER),
+            0,
+        ) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(_) => return Err(Errno::NoMem),
+        };
+        // 4. Convey the birth blob only after the files have opened.
+        pm.send_blob(&blob)?;
+        pm.launch(image, sidecar, purse, terminal)
+    }
+
+    /// The exec relay: arm the displace word (the pid's own row),
+    /// stream the replacement's blob, launch — `Ok(())` = the caller
+    /// may exit (the server suppresses the relay's own death word).
+    fn do_respawn(&mut self, pid: u64, req: &crate::task::SpawnRequest) -> Result<(), Errno> {
+        let Some(pm) = self.pm.as_mut() else {
+            return Err(Errno::NoSys);
+        };
+        let reply = pm.call(
+            permabi::PM_OP_RESPAWN,
+            pid,
+            0,
+            [CapHandle(VOID_CAP as usize); 4],
+        )?;
+        pm_errno(reply.status)?;
+        self.do_spawn(req, None).map(|_| ())
+    }
+
+    /// One `WAIT` poll: `Ok(Some((pid, death_word)))` when reaped,
+    /// `Ok(None)` while the child lives, `Err` the refusal. The v3
+    /// word: with `PARK` set the request conveys a minted wake
+    /// reference (`SIGNAL|TRANSFER` — the manager's wake right), and
+    /// `registered` answers whether the reply's `word1` was the
+    /// `PM_WAIT_PARKED` marker (the wait is REGISTERED — the caller's
+    /// own park will be woken; a plain zero is the v2 server's
+    /// fallback poll word).
+    fn wait_poll(
+        &mut self,
+        pid: u64,
+        nohang: bool,
+        registered: &mut bool,
+    ) -> Result<Option<(u64, u64)>, Errno> {
+        // Fetched before the session's borrow (the mint above is
+        // this state's own word, the call below the session's).
+        let wake = if nohang { None } else { self.wake_handle() };
+        let Some(pm) = self.pm.as_mut() else {
+            return Err(Errno::NoSys);
+        };
+        let flags = if nohang {
+            permabi::PM_WAIT_FLAG_NOHANG
+        } else {
+            permabi::PM_WAIT_FLAG_PARK
+        };
+        // The wake reference: a mint of the process's own sleep handle
+        // (SIGNAL — the manager's wake right; TRANSFER — the ride);
+        // no handle (or a refused mint) rides the plain v2 poll word.
+        let mut caps = [CapHandle(VOID_CAP as usize); 4];
+        if !nohang {
+            if let Some(wake) = wake {
+                if let SysResult::Ok(h) = nomad::cap::cap_mint(
+                    wake,
+                    CapKind::Owned,
+                    Rights::SIGNAL.union(Rights::TRANSFER),
+                    0,
+                ) {
+                    caps[0] = CapHandle(h);
+                }
+            }
+        }
+        let reply = pm.call(permabi::PM_OP_WAIT, pid, flags, caps)?;
+        pm_errno(reply.status)?;
+        if reply.word0 != 0 {
+            Ok(Some((pid, reply.word1)))
+        } else {
+            *registered = reply.word1 == permabi::PM_WAIT_PARKED;
+            Ok(None)
+        }
+    }
+}
+
+impl crate::task::TaskPlane for RealTask {
+    fn pid(&self) -> u64 {
+        self.pid
+    }
+
+    fn spawn(&mut self, req: &crate::task::SpawnRequest) -> Result<u64, Errno> {
+        self.do_spawn(req, None)
+    }
+
+    fn spawn_terminal(&mut self, req: &crate::task::SpawnRequest, sender: u64, pad: bool) -> Result<u64, Errno> {
+        let opcode = if pad { permabi::PM_OP_LAUNCH_PAD } else { permabi::PM_OP_LAUNCH_TERMINAL };
+        self.do_spawn(req, Some((CapHandle(sender as usize), opcode)))
+    }
+
+    fn respawn(&mut self, pid: u64, req: &crate::task::SpawnRequest) -> Result<(), Errno> {
+        self.do_respawn(pid, req)
+    }
+
+    fn wait(&mut self, pid: u64, nohang: bool) -> Result<Option<crate::task::WaitWord>, Errno> {
+        if nohang {
+            // The single poll (WNOHANG's own word).
+            let mut registered = false;
+            return self.wait_poll(pid, true, &mut registered).map(|r| {
+                r.map(|(pid, word)| crate::task::WaitWord {
+                    pid,
+                    status: crate::task::death_word_to_status(word),
+                })
+            });
+        }
+        // The blocking wait — the B round's own word: the park is the
+        // CALLER's, on its OWN sleep handle (a real kernel park); the
+        // manager's death watch wakes it (the badge the dead pid), the
+        // re-poll reaps the zombie the death stored. A v2 server's
+        // plain "lives" word (or a refused registration) falls back
+        // to the yield cadence — never an unwakeable park.
+        loop {
+            let mut registered = false;
+            if let Some((pid, word)) = self.wait_poll(pid, false, &mut registered)? {
+                return Ok(Some(crate::task::WaitWord {
+                    pid,
+                    status: crate::task::death_word_to_status(word),
+                }));
+            }
+            if registered {
+                if let Some(wake) = self.wake_handle() {
+                    // The real park: the manager's wake (the death's
+                    // badge = the dead pid) is the only exit word.
+                    if let SysResult::Err(c) =
+                        nomad::sleep::sleep_wait(wake, CapKind::Owned)
+                    {
+                        return Err(crate::mem::errno_from_kernel(c));
+                    }
+                    continue; // the wake: the re-poll reaps
+                }
+            }
+            // The v2 fallback cadence (or a refused park registration).
+            let _ = nomad::task::task_yield();
+        }
+    }
+
+    fn kill(&mut self, pid: u64) -> Result<(), Errno> {
+        let Some(pm) = self.pm.as_mut() else {
+            return Err(Errno::Perm);
+        };
+        let reply =
+            pm.call(permabi::PM_OP_KILL, pid, 0, [CapHandle(VOID_CAP as usize); 4])?;
+        pm_errno(reply.status)
+    }
+
+    /// The F round's drain: every signal word sitting on the process's
+    /// own front door — `IPC_TRY_RECV` until the channel runs dry; the
+    /// marked words (the high bit) land in the broker, any foreign
+    /// word drops (the door is the signal word's own reserve — a real
+    /// session CONNECT would refuse here, the documented v1).
+    fn drain_signals(&mut self) -> Vec<i32> {
+        let mut out = Vec::new();
+        let Some(door) = self.door else {
+            return out;
+        };
+        loop {
+            let (res, _badge) = nomad::ipc::ipc_try_recv(door, CapKind::Ref);
+            match res {
+                SysResult::Ok(word) => {
+                    if word as u64 & permabi::PM_SIGNAL_MARK != 0 {
+                        let sig = (word as u64 & 0x7F) as i32;
+                        if (1..=31).contains(&sig) {
+                            out.push(sig);
+                        }
+                    }
+                    // A foreign word on the door: dropped whole (the
+                    // documented discipline — the door is the signal
+                    // plane's own reserve this round).
+                }
+                SysResult::Err(_) => break, // dry (or dead) — either way, drained
+            }
+        }
+        out
+    }
+
+    /// The F round's delivery: `PM_OP_SIGNAL` over the manager's own
+    /// session (the brand-scoped registry: a session signals the apps
+    /// IT launched — the pid alone is not authority; the refusals map
+    /// `PM_E_NO_TASK` → `ESRCH`, the honest no-such-process word).
+    fn signal(&mut self, pid: u64, sig: i32) -> Result<(), Errno> {
+        let Some(pm) = self.pm.as_mut() else {
+            return Err(Errno::NoSys);
+        };
+        let reply = pm.call(
+            permabi::PM_OP_SIGNAL,
+            pid,
+            (sig & 0x7F) as u64,
+            [CapHandle(VOID_CAP as usize); 4],
+        )?;
+        pm_errno(reply.status)
+    }
+
+    fn exit(&self, status: i32) -> ! {
+        nomad::task::task_exit(status as usize)
+    }
+}
+
+/// The real memory plane — the kernel's MEM verbs over the
+/// birthright pool and self-AS caps (the same pair every Real*
+/// adapter rides): `MEM_ALLOC` draws the frame-range cap,
+/// `MEM_MAP` places it at the ledger's chosen VA, `MEM_UNMAP` the
+/// VA word, `MEM_PROTECT` (№35) the on-the-fly rights word,
+/// `CAP_DESTROY_OWNED` the frames' road home. The kernel's error
+/// row rides [`crate::mem::errno_from_kernel`] onto the errno row.
+pub struct RealMem {
+    pool: CapHandle,
+    as_cap: CapHandle,
+}
+
+impl RealMem {
+    /// The birth over the birthright pair.
+    pub fn new(pool: CapHandle, as_cap: CapHandle) -> Self {
+        RealMem { pool, as_cap }
+    }
+
+    /// One syscall's answer onto the errno row.
+    fn res(r: nomad::SysResult) -> Result<usize, Errno> {
+        match r {
+            nomad::SysResult::Ok(v) => Ok(v),
+            nomad::SysResult::Err(c) => Err(crate::mem::errno_from_kernel(c)),
+        }
+    }
+}
+
+impl crate::mem::MemPlane for RealMem {
+    fn anon(&mut self, va: usize, len: usize, rights: crate::mem::MemRights) -> Result<(), Errno> {
+        Self::res(nomad::mem::mem_anon(
+            self.pool,
+            CapKind::Owned,
+            self.as_cap,
+            CapKind::Owned,
+            va,
+            len,
+            Rights(rights.0),
+        ))
+        .map(|_| ())
+    }
+
+    fn unmap(&mut self, va: usize, len: usize) -> Result<(), Errno> {
+        Self::res(nomad::mem::mem_unmap(self.as_cap, va, len)).map(|_| ())
+    }
+
+    fn protect(&mut self, va: usize, len: usize, rights: crate::mem::MemRights) -> Result<(), Errno> {
+        Self::res(nomad::mem::mem_protect(self.as_cap, va, len, Rights(rights.0))).map(|_| ())
+    }
+
+    fn write_page(&mut self, va: usize, data: &[u8]) {
+        // The fill word: the window's own live mapping — a plain copy
+        // through the process's own pages (the target's world; the
+        // pages were mapped RW for exactly this word).
+        // SAFETY: the mapped, writable fill window.
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len());
+        }
+    }
+}
+
+/// The real thread plane — the kernel's own thread words over the
+/// birthright pair: the process's own TCB (lazily `TASK_CREATE`'d —
+/// a process owns its AS cap with `MAP`, the verb's own right), the
+/// per-thread `TASK_CTX_CREATE`/`TASK_TLS`/`TASK_CTX_REGS`/
+/// `TASK_START` lift, the per-thread `TASK_EXIT_BIND` onto a sleep
+/// handle (the join's real kernel park), and the `FUTEX_WAIT`/
+/// `FUTEX_WAKE` pair over per-page buckets of `SLEEP_HANDLE_CREATE`
+/// sync objects (the key IS the sync cap — the address is the WAIT's
+/// own value check only; a bucket collision wakes a wrong waiter,
+/// which re-reads and re-parks: correct, the spurious-wake word).
+pub struct RealThread {
+    as_cap: CapHandle,
+    /// Held for per-thread allocations; not read yet.
+    #[allow(dead_code)]
+    pool: CapHandle,
+    /// The process's own TCB (lazily created — the first thread's
+    /// word; the contexts of one TCB share the address space).
+    tcb: Option<CapHandle>,
+    /// The live threads: (tls VA, ctx cap, join sleep handle).
+    threads: Vec<(u64, CapHandle, CapHandle)>,
+    /// The futex bucket table: 16 sync handles, keyed by
+    /// `(uaddr >> 12) & 15` — lazily created, never freed (the
+    /// process-lifetime word).
+    buckets: [Option<CapHandle>; 16],
+    /// Whether any thread ever spawned (the lock-arming word).
+    armed: bool,
+}
+
+impl RealThread {
+    /// The birth over the birthright pair.
+    pub fn new(as_cap: CapHandle, pool: CapHandle) -> Self {
+        RealThread {
+            as_cap,
+            pool,
+            tcb: None,
+            threads: Vec::new(),
+            buckets: [None; 16],
+            armed: false,
+        }
+    }
+
+    /// One kernel word's answer onto the errno row.
+    fn res(r: nomad::SysResult) -> Result<usize, Errno> {
+        match r {
+            nomad::SysResult::Ok(v) => Ok(v),
+            nomad::SysResult::Err(c) => Err(crate::mem::errno_from_kernel(c)),
+        }
+    }
+
+    /// The process's own TCB (the lazy word — `TASK_CREATE(self_as)`:
+    /// the TCB belongs to THIS process's own address space; the
+    /// self-AS cap is the tranche's REF — the loader's mint shape).
+    fn own_tcb(&mut self) -> Result<CapHandle, Errno> {
+        if let Some(t) = self.tcb {
+            return Ok(t);
+        }
+        let h = Self::res(nomad::task::task_create(self.as_cap, CapKind::Ref))
+            .map(|v| CapHandle(v))?;
+        self.tcb = Some(h);
+        Ok(h)
+    }
+
+    /// The futex bucket's sync handle (lazily `SLEEP_HANDLE_CREATE`'d
+    /// — the WAIT/WAKE pair's key).
+    fn bucket(&mut self, uaddr: usize) -> Result<CapHandle, Errno> {
+        let i = (uaddr >> 12) & 15;
+        if let Some(h) = self.buckets[i] {
+            return Ok(h);
+        }
+        let h = Self::res(nomad::sleep::sleep_handle_create())
+            .map(|v| CapHandle(v))?;
+        self.buckets[i] = Some(h);
+        Ok(h)
+    }
+}
+
+impl crate::thread::ThreadPlane for RealThread {
+    fn armed(&self) -> bool {
+        self.armed
+    }
+
+    fn thread_spawn(&mut self, spec: &crate::thread::ThreadSpec) -> Result<(), Errno> {
+        // 1. The process's own TCB (the lazy word).
+        let tcb = self.own_tcb()?;
+        // 2. The join handle: the per-thread sleep object the death
+        //    bind fires (the join's real kernel park).
+        let join = Self::res(nomad::sleep::sleep_handle_create())
+            .map(|v| CapHandle(v))?;
+        // 3. The context under the TCB.
+        let ctx = Self::res(nomad::task::task_ctx_create(tcb, CapKind::Owned, spec.prio))
+            .map(|v| CapHandle(v))?;
+        // 4. The FS base word: the TLS block (pre-start, exactly
+        //    where `pthread_create` is).
+        Self::res(nomad::task::task_tls(ctx, CapKind::Owned, spec.tls_va as usize))
+            .map(|_| ())?;
+        // 5. The regs: the trampoline's entry, the stack's top, the
+        //    TLS pointer as arg0 (the block carries fn/arg — the
+        //    trampoline's own contract).
+        Self::res(nomad::task::task_ctx_regs(
+            ctx,
+            CapKind::Owned,
+            spec.entry,
+            spec.sp as usize,
+            spec.tls_va as usize,
+            0,
+        ))
+        .map(|_| ())?;
+        // 6. The death bind: the thread's exit word fires the join
+        //    handle (badge = the tls VA — the join's own address word).
+        Self::res(nomad::task::task_exit_bind(
+            ctx,
+            CapKind::Owned,
+            join,
+            CapKind::Owned,
+            spec.tls_va as usize,
+        ))
+        .map(|_| ())?;
+        // 7. The lift.
+        Self::res(nomad::task::task_start(ctx, CapKind::Owned)).map(|_| ())?;
+        self.threads.push((spec.tls_va, ctx, join));
+        self.armed = true;
+        Ok(())
+    }
+
+    fn thread_join(&mut self, tls: u64) -> Result<(), Errno> {
+        let Some(&(_, _, join)) = self.threads.iter().find(|(t, _, _)| *t == tls) else {
+            return Err(Errno::Srch);
+        };
+        // The real park: `SLEEP_WAIT` on the thread's own handle —
+        // the kernel wakes it at the death bind's fire (the
+        // pending-wake-before-sleep word covers the raced exit).
+        Self::res(nomad::sleep::sleep_wait(join, CapKind::Owned)).map(|_| ())?;
+        self.threads.retain(|(t, _, _)| *t != tls);
+        Ok(())
+    }
+
+    fn thread_exit(&self, code: usize) -> ! {
+        nomad::task::task_exit(code)
+    }
+
+    fn self_tls(&self) -> u64 {
+        if !self.armed {
+            return 0; // the single-threaded word: the caller IS main
+        }
+        // The loader's main-thread TCB (2026-12-07) is the main
+        // thread's word: 0, as before the loaders bound one.
+        let main = |base: u64| {
+            if (nomad::tls::MAIN_REGION_VA..nomad::tls::MAIN_REGION_VA + nomad::tls::MAIN_REGION_SPAN).contains(&base) {
+                0
+            } else {
+                base
+            }
+        };
+        // The FS-relative self word: every spawned thread's base
+        // points at its own TLS block (the +0 word IS the address).
+        // The main thread after a creation needs FSGSBASE (`rdfsbase`
+        // — the segment register's own read; qemu `-cpu max` carries
+        // it) — the documented deviation: without it the word
+        // answers only from spawned threads (the base-zero read
+        // would fault).
+        #[cfg(target_arch = "x86_64")]
+        {
+            if fsgsbase_available() {
+                let base = unsafe { rdfsbase() };
+                return main(base);
+            }
+            // The fs-relative word (a spawned thread's own).
+            let p: u64;
+            // SAFETY: the segment read is the architecture's own
+            // instruction — the spawned thread's mapped block.
+            unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) p, options(nostack, readonly)) };
+            return main(p);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    }
+
+    fn futex_bucket(&mut self, uaddr: usize) -> Result<u64, Errno> {
+        Ok(self.bucket(uaddr)?.0 as u64)
+    }
+
+    fn tls_template(&self) -> Option<nomad::tls::Template> {
+        // The loaders map the tranche read-only at the fixed TRANCHE_VA
+        // in every child; its ROLE_TLS word names the template.
+        // SAFETY: the page is mapped for the process's whole life and
+        // nobody writes it.
+        let page = unsafe {
+            core::slice::from_raw_parts(nomad::loader::layout::TRANCHE_VA as *const u8, 4096)
+        };
+        let t = nomad::tranche::Tranche::parse(page)?.first(nomad::tranche::ROLE_TLS)?;
+        nomad::tls::from_entry(&t)
+    }
+}
+
+/// The lock-free futex seam's real word — the D+ round's own: the
+/// wait/wake pair over a CAPTURED bucket handle, bare syscalls, NO
+/// library state (any thread, any time — the parked locker holds
+/// nothing; the state machines ride it whole).
+pub struct RealFutex;
+
+impl crate::thread::RawFutex for RealFutex {
+    fn wait(&self, bucket: u64, uaddr: usize, expected: u32) -> Result<(), Errno> {
+        let r = nomad::sleep::futex_wait(
+            uaddr,
+            expected as usize,
+            CapHandle(bucket as usize),
+            CapKind::Owned,
+            usize::MAX, // FOREVER — the mutex discipline's own word
+        );
+        match r {
+            nomad::SysResult::Ok(_) => Ok(()),
+            // The VALUE-MISMATCH word (819): the caller re-reads and
+            // retries — EAGAIN, musl's own map.
+            nomad::SysResult::Err(c) if c as u64 == 819 => Err(Errno::Again),
+            nomad::SysResult::Err(c) => Err(crate::mem::errno_from_kernel(c)),
+        }
+    }
+
+    fn wake(&self, bucket: u64, count: usize) -> Result<usize, Errno> {
+        match nomad::sleep::futex_wake(CapHandle(bucket as usize), CapKind::Owned, count) {
+            nomad::SysResult::Ok(n) => Ok(n),
+            nomad::SysResult::Err(c) => Err(crate::mem::errno_from_kernel(c)),
+        }
+    }
+}
+
+/// Whether the CPU speaks `rdfsbase` (CPUID leaf 1, ECX bit 27 —
+/// FSGSBASE; qemu's default `qemu64` does NOT, `-cpu max`/`host` do).
+#[cfg(target_arch = "x86_64")]
+fn fsgsbase_available() -> bool {
+    // SAFETY: CPUID is a user-mode instruction; leaf 1 is always
+    // present on x86-64 (the ARCHITECTURED word).
+    // LLVM reserves `rbx` on x86-64 and refuses it as an operand, so
+    // the scratch register saves it around the leaf and swaps cpuid's
+    // EBX output out into itself (the kernel's own `cpuid` shape).
+    let (_, ecx, _, _): (u32, u32, u32, u32);
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, rbx",
+            "cpuid",
+            "xchg {0}, rbx",
+            out(reg) _,
+            inlateout("eax") 1 => _,
+            lateout("ecx") ecx,
+            lateout("edx") _,
+        );
+    }
+    ecx & (1 << 27) != 0
+}
+
+/// `rdfsbase` — the FS segment register's own read (FSGSBASE's word).
+#[cfg(target_arch = "x86_64")]
+unsafe fn rdfsbase() -> u64 {
+    let v: u64;
+    // SAFETY: the guarded instruction (the caller checked the CPUID
+    // bit — the gate's own word).
+    unsafe {
+        core::arch::asm!("rdfsbase {}", out(reg) v, options(nostack, readonly));
+    }
+    v
+}
+
+/// The thread trampoline's address (the `TASK_CTX_REGS` entry word).
+pub fn thread_trampoline_va() -> usize {
+    posix_thread_trampoline as *const () as usize
+}
+
+/// The thread trampoline — the entry every spawned thread starts at
+/// (arg0 = the TLS block's VA): reads its own block's fn/arg words,
+/// runs the routine, and rides the library's `pthread_exit` word (the
+/// retval stored, the destructors run, the book marked, `TASK_EXIT`).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn posix_thread_trampoline(tls: usize, _zero: usize) -> ! {
+    // SAFETY: the block is the CURRENT thread's own, written by its
+    // creator — the trampoline's own contract.
+    let f = unsafe { core::ptr::read_volatile((tls + crate::thread::tls::FUNC) as *const usize) };
+    let arg = unsafe { core::ptr::read_volatile((tls + crate::thread::tls::ARG) as *const usize) };
+    // SAFETY: the fn word was stored from a live `extern "C" fn` by
+    // the creating thread — the same type's own round trip.
+    let f: extern "C" fn(usize) -> usize = unsafe { core::mem::transmute(f) };
+    let retval = f(arg);
+    crate::real::c::posix_pthread_exit(retval)
+}
+
+/// The target's planes bundle: the dev door, the net door (when the
+/// tranche granted it), the clock, the busy sleeper, the LIVE task
+/// plane (the PM client — the process round's word), the memory plane
+/// (the birthright pair), the thread plane (the threads round's), and
+/// the VA cursor the claimed stream sessions draw from.
+pub struct RealPlanes {
+    dev: RealDev,
+    net: Option<RealNet>,
+    clock: RealClock,
+    sleeper: RealSleeper,
+    task: RealTask,
+    mem: RealMem,
+    thread: RealThread,
+    pool: CapHandle,
+    as_cap: CapHandle,
+    va: usize,
+    /// The VA cursor's ceiling (the caller's budget word — the
+    /// window range's own discipline, PORTING-GUIDE's layout).
+    va_ceiling: usize,
+    /// The sessions the C transport surface opened (`nomad_session_*`).
+    sessions: crate::ipc::Sessions<ClientSession>,
+}
+
+impl RealPlanes {
+    /// Whether the dev door exists (the tty arming's own gate — a
+    /// tranche without the grant keeps the log console).
+    pub fn dev_armed(&self) -> bool {
+        self.dev.session.is_some()
+    }
+
+    /// The console claim: the STREAM class's service cap, connected
+    /// as a tty console (the stdio plane's own arming word — the
+    /// `/dev` round's whole claim, `DEV_OP_CLAIM_CLASS(STREAM)` →
+    /// `RealStream` → `TtyConsole`).
+    pub fn claim_console(
+        &mut self,
+    ) -> Result<alloc::boxed::Box<dyn crate::stdio::Console>, Errno> {
+        let cap =
+            crate::devfs::DevRegistry::claim_class(&mut self.dev, devabi::DEV_CLASS_STREAM)?;
+        if self.va + 0x3000 > self.va_ceiling {
+            return Err(Errno::NoMem);
+        }
+        let stream = RealStream::connect(
+            CapHandle(cap as usize),
+            self.pool,
+            self.as_cap,
+            self.va,
+            self.va + 0x2000,
+        )
+        .map_err(|e| e.errno())?;
+        self.va += 0x3000;
+        Ok(alloc::boxed::Box::new(crate::tty::TtyConsole::new(stream)))
+    }
+
+    /// The birth: each present door takes one session (the dev door
+    /// a ring + a table window; the net door a ring + a scratch),
+    /// the PM client two rings + a scratch page (the process
+    /// birthright's own budget — 0x5000), the stream sessions draw
+    /// from the cursor on. The process's own front door (the signal
+    /// drain's channel — the F round) rides whole: no session, no
+    /// scratch — the poll points `TRY_RECV` it bare.
+    pub fn connect(
+        dev_service: Option<CapHandle>,
+        net_service: Option<CapHandle>,
+        pm_service: Option<CapHandle>,
+        fs_service: CapHandle,
+        pool: CapHandle,
+        as_cap: CapHandle,
+        va_base: usize,
+        va_ceiling: usize,
+        pid: u64,
+        door: Option<CapHandle>,
+    ) -> Result<Self, VfsError> {
+        let mut va = va_base;
+        let dev = RealDev::connect(dev_service, pool, as_cap, va, va + 0x2000)?;
+        va += 0x3000;
+        let net = match net_service {
+            None => None,
+            Some(door) => {
+                let n = RealNet::connect(door, pool, as_cap, va, va + 0x2000)?;
+                va += 0x3000;
+                Some(n)
+            }
+        };
+        // The PM client (the process birthright — the "psrv" grant):
+        // the manager's session ring, the FS session ring (the image
+        // and sidecar opens ride it), and the scratch page (the
+        // `FS_OP_OPEN_BUF` path's own window).
+        let pm = match pm_service {
+            Some(door) => {
+                if va + 0x7000 > va_ceiling {
+                    return Err(VfsError::Transport);
+                }
+                let pm_session = ClientSession::connect_conveyed(
+                    door,
+                    CapKind::Ref,
+                    pool,
+                    as_cap,
+                    va,
+                )
+                .map_err(|_| VfsError::Transport)?;
+                let frame = match nomad::mem::mem_alloc_kind(pool, CapKind::Ref, 0) {
+                    nomad::SysResult::Ok(h) => CapHandle(h),
+                    nomad::SysResult::Err(_) => return Err(VfsError::Transport),
+                };
+                if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
+                    frame,
+                    CapKind::Owned,
+                    as_cap,
+                    CapKind::Ref,
+                    va + 0x4000,
+                    Rights::READ.union(Rights::WRITE),
+                ) {
+                    return Err(VfsError::Transport);
+                }
+                let client = PmClient {
+                    session: pm_session,
+                    fs: None,
+                    fs_ring_va: [va + 0x2000, va + 0x5000],
+                    pool,
+                    aspace: as_cap,
+                    fs_ep: fs_service,
+                    scratch: frame,
+                    scratch_va: va + 0x4000,
+                    tag: 1,
+                };
+                va += 0x7000;
+                Some(client)
+            }
+            None => None,
+        };
+        Ok(RealPlanes {
+            dev,
+            net,
+            clock: RealClock,
+            sleeper: RealSleeper,
+            task: RealTask::new(pid, pm, fs_service, pool, door),
+            mem: RealMem::new(pool, as_cap),
+            thread: RealThread::new(as_cap, pool),
+            pool,
+            as_cap,
+            va,
+            va_ceiling,
+            sessions: crate::ipc::Sessions::default(),
+        })
+    }
+
+    /// Opens a session to the server behind `service` (a doorbell
+    /// sender, for example a tranche `ROLE_SERVICE` entry). The ring
+    /// takes the planes' address budget; a closed session's span is
+    /// reused.
+    pub fn session_open(&mut self, service: CapHandle) -> Result<i64, Errno> {
+        let va = self.sessions.ring_va(&mut self.va, self.va_ceiling)?;
+        match ClientSession::connect_conveyed(service, CapKind::Ref, self.pool, self.as_cap, va) {
+            Ok(session) => Ok(self.sessions.insert(session, va)),
+            Err(_) => {
+                self.sessions.unused_ring(va);
+                Err(Errno::Io)
+            }
+        }
+    }
+
+    /// One call: the protocol's four data words and packed capability
+    /// slots out (the capabilities move to the server), its reply's
+    /// words and capabilities back.
+    pub fn session_call(
+        &mut self,
+        handle: i64,
+        data: [u64; 4],
+        caps: [u64; 4],
+    ) -> Result<([u64; 4], [u64; 4]), Errno> {
+        crate::ipc::cap_count(&caps)?;
+        let session = self.sessions.get(handle)?;
+        let mut msg = MsgRegs::invocation(0, data, [crate::ipc::VOID_CAP; 4]);
+        let handles = caps.map(|c| CapHandle(c as usize));
+        let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
+        session.call(&mut msg, &handles, &mut reply_caps).map_err(|_| Errno::Io)?;
+        Ok(([msg.r[1], msg.r[2], msg.r[3], msg.r[4]], reply_caps.map(|c| c.0 as u64)))
+    }
+
+    /// A request without a reply (the protocol's NOTIFY form).
+    pub fn session_send(&mut self, handle: i64, data: [u64; 4], caps: [u64; 4]) -> Result<(), Errno> {
+        crate::ipc::cap_count(&caps)?;
+        let session = self.sessions.get(handle)?;
+        let msg = MsgRegs::invocation(0, data, [crate::ipc::VOID_CAP; 4]);
+        session.send(&msg, &caps.map(|c| CapHandle(c as usize))).map_err(|_| Errno::Io)
+    }
+
+    /// Says goodbye to the server and releases the ring.
+    pub fn session_close(&mut self, handle: i64) -> Result<(), Errno> {
+        let session = self.sessions.remove(handle)?;
+        session.disconnect(self.as_cap, CapKind::Ref);
+        Ok(())
+    }
+}
+
+impl crate::planes::Planes for RealPlanes {
+    fn dev(&mut self) -> &mut dyn crate::devfs::DevRegistry {
+        &mut self.dev
+    }
+
+    fn stream(&mut self, service_cap: u64) -> Result<Box<dyn crate::tty::StreamSession>, Errno> {
+        if self.va + 0x3000 > self.va_ceiling {
+            return Err(Errno::NoMem);
+        }
+        let stream = RealStream::connect(
+            CapHandle(service_cap as usize),
+            self.pool,
+            self.as_cap,
+            self.va,
+            self.va + 0x2000,
+        )
+        .map_err(|e| e.errno())?;
+        self.va += 0x3000;
+        Ok(Box::new(stream))
+    }
+
+    fn clock(&mut self) -> &mut dyn crate::time::Clock {
+        &mut self.clock
+    }
+
+    fn sleeper(&mut self) -> &mut dyn crate::time::Sleeper {
+        &mut self.sleeper
+    }
+
+    fn random(&mut self, out: &mut [u8]) -> Result<(), Errno> {
+        nomad::random::fill(out).map_err(|c| {
+            if c == nomad::abi::code::UNAVAILABLE {
+                Errno::Again
+            } else {
+                Errno::Io
+            }
+        })
+    }
+
+    fn net(&mut self) -> Option<&mut dyn crate::netsock::NetPlane> {
+        self.net.as_mut().map(|n| n as &mut dyn crate::netsock::NetPlane)
+    }
+
+    fn task(&mut self) -> &mut dyn crate::task::TaskPlane {
+        &mut self.task
+    }
+
+    fn mem(&mut self) -> &mut dyn crate::mem::MemPlane {
+        &mut self.mem
+    }
+
+    fn thread(&mut self) -> &mut dyn crate::thread::ThreadPlane {
+        &mut self.thread
+    }
+}
+
+/// The dev door's connect brand (the tranche's `ROLE_SERVICE` badge
+/// — permabi's SERVICE row will grow the dev word; until it does the
+/// composition root conveys the cap it holds).
+pub const DEV_SERVICE_BRAND: u64 = devabi::DEV_BRAND_SERVICE;
+/// The net door's connect brand (`nsrv`).
+pub const NET_SERVICE_BRAND: u64 = netsock::NET_SERVICE_BRAND;
+
+
+/// The C surface: the `posix_*` row over one process-wide
+/// singleton — the no-threads, one-init world this library serves
+/// (docs/POSIX.md §6). Every symbol follows POSIX's own return
+/// conventions: `0`/the count/the fd on success, `-1` with
+/// [`posix_errno`](c::posix_errno) set on refusal. The names carry
+/// the `posix_` prefix — llvm-libc's `libc.a` owns the bare `open`/
+/// `read`/… words; a C program links THESE (or the OSUtil overlay
+/// round aliases them, docs/servers.md §15).
+pub mod c {
+    use super::*;
+    use crate::api::*;
+    use crate::errno::Errno;
+    use crate::stdio::Console;
+
+    /// The target's whole POSIX state: the FS seam, the boxed console
+    /// (the claimed tty when the dev door armed one, the log
+    /// otherwise), the real planes bundle.
+    pub type TargetPosix = Posix<RealVfs, alloc::boxed::Box<dyn Console>, RealPlanes>;
+
+    /// A one-thread shared cell (the no-threads world's own lock:
+    /// one thread, one library, one state — the edition-2024 shape,
+    /// never a bare `static mut` reference).
+    struct Exclusive<T>(core::cell::UnsafeCell<Option<T>>);
+    // SAFETY: the whole C surface runs on the process's one thread
+    // (there is no thread plane yet — docs/POSIX.md §6).
+    unsafe impl<T> Sync for Exclusive<T> {}
+
+    /// The process-wide POSIX state (born by [`posix_init`]).
+    static POSIX: Exclusive<TargetPosix> =
+        Exclusive(core::cell::UnsafeCell::new(None));
+
+    /// The last call's errno (the C `errno` word's own rule: set on
+    /// refusal, `0` on success).
+    static ERRNO: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+    /// The state cell's reference (never None — the inner Option's
+    /// own word).
+    fn set_errno(code: i32) {
+        ERRNO.store(code, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Answers the state, or `EINVAL`'s refusal (an uninit call —
+    /// the caller forgot `posix_init`; the answer is a plain -1 +
+    /// EINVAL, never a crash).
+    fn state() -> Result<&'static mut TargetPosix, i32> {
+        // SAFETY: the no-threads singleton (one thread's whole use).
+        unsafe { (&mut *POSIX.0.get()).as_mut().ok_or(Errno::InVal.code()) }
+    }
+
+    /// One call's wrapper: `Ok(v)` → v, `Err(e)` → -1 + the errno.
+    fn answer<T>(r: Result<T, Errno>) -> Result<T, i32> {
+        match r {
+            Ok(v) => {
+                set_errno(0);
+                Ok(v)
+            }
+            Err(e) => {
+                set_errno(e.code());
+                Err(-1)
+            }
+        }
+    }
+
+    /// Reads a NUL-terminated path (the C world's `*const char`).
+    /// `None` — a missing NUL within `PATH_MAX`, or a bad pointer's
+    /// empty word.
+    fn cstr(p: *const u8) -> Option<&'static str> {
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: the C caller's NUL-terminated string (the C
+        // contract's own word); bounded at PATH_MAX.
+        let bytes = unsafe { core::slice::from_raw_parts(p, PATH_MAX) };
+        let nul = bytes.iter().position(|&b| b == 0)?;
+        core::str::from_utf8(&bytes[..nul]).ok()
+    }
+
+    /// The errno word (the C world reads it after every -1).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_errno() -> i32 {
+        ERRNO.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    // -- the transport surface (include/nomad/session.h) -----------------
+
+    /// The four words at `p`, or `None` for a null pointer.
+    ///
+    /// # Safety
+    /// A non-null `p` points at four readable `u64`s.
+    unsafe fn words(p: *const u64) -> Option<[u64; 4]> {
+        // SAFETY: the caller's contract.
+        (!p.is_null()).then(|| unsafe { core::ptr::read_unaligned(p as *const [u64; 4]) })
+    }
+
+    /// Opens a session to a server's doorbell sender: the handle, or
+    /// -1 and errno (`EIO` when the server refused, `ENOMEM` when the
+    /// session address budget is spent).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn nomad_session_open(service: u64) -> i64 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        answer(st.planes_mut().session_open(CapHandle(service as usize))).unwrap_or(-1)
+    }
+
+    /// One synchronous call. `data` and `caps` are four words each;
+    /// capabilities are packed at the front and `NM_VOID_CAP` fills
+    /// the rest; they move to the server. The reply's words land in
+    /// `reply_data` and `reply_caps` (either may be null to drop them).
+    /// 0, or -1 and errno.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn nomad_session_call(
+        session: i64,
+        data: *const u64,
+        caps: *const u64,
+        reply_data: *mut u64,
+        reply_caps: *mut u64,
+    ) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        // SAFETY: the C contract: four words behind each non-null pointer.
+        let (Some(data), caps) = (unsafe { words(data) }, unsafe { words(caps) }) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        let caps = caps.unwrap_or([crate::ipc::VOID_CAP; 4]);
+        match answer(st.planes_mut().session_call(session, data, caps)) {
+            Ok((out, out_caps)) => {
+                // SAFETY: the C contract: four writable words behind each non-null pointer.
+                unsafe {
+                    if !reply_data.is_null() {
+                        core::ptr::write_unaligned(reply_data as *mut [u64; 4], out);
+                    }
+                    if !reply_caps.is_null() {
+                        core::ptr::write_unaligned(reply_caps as *mut [u64; 4], out_caps);
+                    }
+                }
+                0
+            }
+            Err(code) => code,
+        }
+    }
+
+    /// One request without a reply (the protocol's NOTIFY form).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn nomad_session_send(session: i64, data: *const u64, caps: *const u64) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        // SAFETY: the C contract, as nomad_session_call.
+        let (Some(data), caps) = (unsafe { words(data) }, unsafe { words(caps) }) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        let caps = caps.unwrap_or([crate::ipc::VOID_CAP; 4]);
+        answer(st.planes_mut().session_send(session, data, caps)).map_or_else(|c| c, |()| 0)
+    }
+
+    /// Closes a session. 0, or -1 and `EBADF`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn nomad_session_close(session: i64) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        answer(st.planes_mut().session_close(session)).map_or_else(|c| c, |()| 0)
+    }
+
+    /// The handle of the tranche's `ROLE_SERVICE` entry minted with
+    /// `brand` (a server's four-letter service tag), or 0 when the
+    /// process holds none. `tranche` is the loader's `arg0`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn nomad_service_find(tranche: u64, brand: u64) -> u64 {
+        if tranche == 0 {
+            return 0;
+        }
+        // SAFETY: the tranche page the loader mapped at `arg0`.
+        let page = unsafe { core::slice::from_raw_parts(tranche as *const u8, 4096) };
+        nomad::tranche::Tranche::parse(page)
+            .and_then(|t| t.all(nomad::tranche::ROLE_SERVICE).find(|e| e.badge == brand))
+            .map_or(0, |e| e.handle)
+    }
+
+    /// The library's birth: connects the FS session over the
+    /// tranche's conveyed caps (the FS service sender, the pool, the
+    /// own AS cap) and arms the singleton. `0` on success, `-1` +
+    /// `EIO` when the connect refuses. Idempotent (a second init is
+    /// a plain success against the standing state).
+    ///
+    /// The v1 word: the FS plane alone (the log console, no dev/net
+    /// doors — the `/dev` and `/proc` trees still serve, the device
+    /// nodes refuse `EIO` through the disabled door). The full birth
+    /// is [`posix_init_full`].
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_init(
+        fs_service: u64,
+        pool: u64,
+        as_cap: u64,
+        ring_va: u64,
+        scratch_va: u64,
+        window_va: u64,
+    ) -> i32 {
+        posix_init_full(
+            fs_service,
+            0,
+            0,
+            0, // no pm door: the process words refuse ENOSYS
+            pool,
+            as_cap,
+            ring_va,
+            scratch_va,
+            window_va,
+            window_va.saturating_add(0x1000), // the planes' VA floor
+            0,                                // no ceiling: no sessions
+            1,                                // pid: the module-0 word
+            core::ptr::null(),
+            core::ptr::null(),
+            0,                                // the arena's defaults ride
+            0,
+            0,                                // no front door: the boot-spawned word
+        )
+    }
+
+    /// The library's FULL birth: the FS session, the dev door (the
+    /// /dev plane's registry — `0` = absent, the honest disabled
+    /// door), the net door (`0` = absent), the **pm door** (the
+    /// process birthright — the tranche's "psrv" service grant, `0` =
+    /// absent: the spawn/exec/wait row refuses `ENOSYS`, the honest
+    /// word), the planes' VA budget (`planes_va_base ..
+    /// planes_va_ceiling` — every claimed stream session draws
+    /// `0x3000` from it, the pm client `0x5000`), the doorbell badge
+    /// (the pid word), the environment and cmdline blobs (C-style
+    /// NUL-separated `NAME=VALUE` / argv rows, `NULL` = absent), —
+    /// the v11 word — the **memory arena's own budget**
+    /// (`mem_va_base .. mem_va_ceiling`, `0 0` = the `mem` module's
+    /// `0x7D00…` defaults: the brk takes the lower quarter growing
+    /// up, the mmap arena the rest growing down), and — the v13 word
+    /// — the process's **own front door** (`0` = absent: the cross-
+    /// process signal words never land; the manager-launched app
+    /// carries its tranche's `ROLE_DOORBELL` there).
+    ///
+    /// A fork-child's envp blob carries the relay's marker row
+    /// (`LIBPOSIX_FORK_PID=<parent>` — the task module's protocol
+    /// word): the seeding parses and strips it, arming the one-shot
+    /// `fork()` latch (the first `posix_fork()` answers `0`).
+    ///
+    /// The tty arming is the round's own word: when the dev door is
+    /// present, the birth claims the STREAM class
+    /// (`DEV_OP_CLAIM_CLASS(DEV_CLASS_STREAM)`) and arms the claimed
+    /// session as the stdio console — the write/read of slots 0/1/2
+    /// rides the device from this moment on; a tranche without the
+    /// door (or a refused claim) keeps the kernel-log console, the
+    /// honest fallback.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_init_full(
+        fs_service: u64,
+        dev_service: u64,
+        net_service: u64,
+        pm_service: u64,
+        pool: u64,
+        as_cap: u64,
+        ring_va: u64,
+        scratch_va: u64,
+        window_va: u64,
+        planes_va_base: u64,
+        planes_va_ceiling: u64,
+        pid: u64,
+        envp: *const u8,
+        argv: *const u8,
+        mem_va_base: u64,
+        mem_va_ceiling: u64,
+        door: u64,
+    ) -> i32 {
+        // SAFETY: the no-threads singleton (one thread's whole use).
+        unsafe {
+            let slot = &mut *POSIX.0.get();
+            if slot.is_some() {
+                set_errno(0);
+                return 0;
+            }
+            let dev = (dev_service != 0).then(|| CapHandle(dev_service as usize));
+            let net = (net_service != 0).then(|| CapHandle(net_service as usize));
+            let pm = (pm_service != 0).then(|| CapHandle(pm_service as usize));
+            let pool_h = CapHandle(pool as usize);
+            let as_h = CapHandle(as_cap as usize);
+            let vfs = match RealVfs::connect(
+                CapHandle(fs_service as usize),
+                pool_h,
+                as_h,
+                ring_va as usize,
+                scratch_va as usize,
+                window_va as usize,
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    set_errno(Errno::Io.code());
+                    return -1;
+                }
+            };
+            let mut planes = match RealPlanes::connect(
+                dev,
+                net,
+                pm,
+                CapHandle(fs_service as usize),
+                pool_h,
+                as_h,
+                planes_va_base as usize,
+                planes_va_ceiling as usize,
+                pid,
+                (door != 0).then(|| CapHandle(door as usize)),
+            ) {
+                Ok(p) => p,
+                Err(_) => {
+                    set_errno(Errno::Io.code());
+                    return -1;
+                }
+            };
+            // The console word: the claimed STREAM class when the door
+            // exists and the claim answers, the log otherwise.
+            let console: alloc::boxed::Box<dyn Console> = if planes.dev_armed() {
+                match planes.claim_console() {
+                    Ok(boxed) => boxed,
+                    // A refused claim is not a failed birth: the log
+                    // console is the standing fallback word.
+                    Err(_) => alloc::boxed::Box::new(crate::stdio::LogConsole),
+                }
+            } else {
+                alloc::boxed::Box::new(crate::stdio::LogConsole)
+            };
+            let mut posix = Posix::with_cwd_and_planes(vfs, console, planes, "/");
+            // The v11 word: the caller's own arena budget, the
+            // module's `0x7D00…` defaults otherwise.
+            if mem_va_base != 0 {
+                posix.set_mem_arena(mem_va_base as usize, (mem_va_ceiling.max(mem_va_base + 1)) as usize);
+            }
+            // The environ and cmdline seeds (the C world's own blobs).
+            if !envp.is_null() {
+                let blob = bounded_nul_row(envp, 0x1000);
+                posix.seed_environ(&blob);
+            }
+            if !argv.is_null() {
+                let blob = bounded_nul_row(argv, 0x1000);
+                posix.set_cmdline(&blob);
+            }
+            // The devfs snapshot (the tree's first fill — a refused
+            // snapshot leaves the tree empty, the refresh word's own
+            // retry discipline).
+            let _ = posix.refresh_dev();
+            *slot = Some(posix);
+            set_errno(0);
+            0
+        }
+    }
+
+    /// Reads a bounded NUL-separated row (the C blobs' own word —
+    /// `NAME=VALUE` and argv pairs, ending at the first empty entry
+    /// — a double NUL — or the bound).
+    fn bounded_nul_row(p: *const u8, bound: usize) -> alloc::vec::Vec<u8> {
+        // SAFETY: the C caller's blob, `bound` bytes of it at most.
+        let bytes = unsafe { core::slice::from_raw_parts(p, bound) };
+        let end = bytes
+            .windows(2)
+            .position(|w| w == [0, 0])
+            .map(|i| i + 1)
+            .unwrap_or(bound);
+        bytes[..end.min(bound)].to_vec()
+    }
+
+    // -- the locks (the threads round's own words) ----------------------
+
+    /// The library's one global lock — the book words' own (the
+    /// pthread create/join/detach/exit row, the key table): the
+    /// spin-yield discipline (correct, CPU-burning under contention —
+    /// the same honest word the busy sleeper rides; the futex lock
+    /// is the park round's own item, stated).
+    static GLOBAL_LOCK: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+
+    fn global_lock() {
+        while GLOBAL_LOCK
+            .compare_exchange(
+                0,
+                1,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            let _ = nomad::task::task_yield();
+        }
+    }
+
+    fn global_unlock() {
+        GLOBAL_LOCK.store(0, core::sync::atomic::Ordering::Release);
+    }
+
+
+    // -- the pthread row (the threads round, D) -------------------------
+
+    /// `pthread_attr_init(3)`: the defaults (64 KiB stacks, joinable).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_attr_init(attr: *mut crate::thread::PthreadAttr) -> i32 {
+        if attr.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the caller's out-attribute.
+        unsafe { *attr = crate::thread::PthreadAttr::default() };
+        set_errno(0);
+        0
+    }
+
+    /// `pthread_attr_destroy(3)` — the no-op word (the attribute is a
+    /// plain struct, no resource rides it).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_attr_destroy(_attr: *mut crate::thread::PthreadAttr) -> i32 {
+        set_errno(0);
+        0
+    }
+
+    /// `pthread_attr_setstacksize(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_attr_setstacksize(
+        attr: *mut crate::thread::PthreadAttr,
+        size: usize,
+    ) -> i32 {
+        if attr.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the caller's attribute.
+        let a = unsafe { &mut *attr };
+        match answer(a.set_stacksize(size)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_attr_getstacksize(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_attr_getstacksize(attr: *const crate::thread::PthreadAttr) -> usize {
+        if attr.is_null() {
+            set_errno(Errno::InVal.code());
+            return 0;
+        }
+        // SAFETY: the caller's attribute.
+        unsafe { (*attr).stack_size() }
+    }
+
+    /// `pthread_attr_setdetachstate(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_attr_setdetachstate(
+        attr: *mut crate::thread::PthreadAttr,
+        state: i32,
+    ) -> i32 {
+        if attr.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the caller's attribute.
+        let a = unsafe { &mut *attr };
+        match answer(a.set_detach(state)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_create(3)`: the whole word — the attribute (NULL = the
+    /// defaults), the routine, its argument, the out `pthread_t`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_create(
+        attr: *const crate::thread::PthreadAttr,
+        start: extern "C" fn(usize) -> usize,
+        arg: usize,
+        out: *mut u64,
+    ) -> i32 {
+        if out.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let a = if attr.is_null() {
+            crate::thread::PthreadAttr::default()
+        } else {
+            // SAFETY: the caller's attribute.
+            unsafe { *attr }
+        };
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let mut t = 0u64;
+        global_lock();
+        let r = st.pthread_create(&mut t, &a, start, arg);
+        global_unlock();
+        match answer(r) {
+            Ok(()) => {
+                // SAFETY: the caller's out word.
+                unsafe { *out = t };
+                0
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_join(3)`: the **D+ split** — the book's lookup under
+    /// the global lock, the PARK OUTSIDE it (a parked joiner holding
+    /// the lock starves the dying thread's `pthread_exit_state` —
+ /// the live-lock this round closed), the finish under the lock
+    /// again. The out retval word (NULL = discarded).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_join(t: u64, retval: *mut usize) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        // The first half: the book's word, no park inside.
+        let park = {
+            global_lock();
+            let r = st.pthread_join_begin(t);
+            global_unlock();
+            match r {
+                Ok(park) => park,
+                Err(e) => {
+                    set_errno(e.code());
+                    return -1;
+                }
+            }
+        };
+        // The park: OUTSIDE the lock (the death bind's fire is the
+        // wake — the kernel's own park, the same word the threads
+        // round's join rode; the exit's book words run free).
+        if park {
+            // The park's own refusal is not the join's verdict: the
+            // book (pthread_join_finish) holds the thread's real state.
+            let _ = st.planes_mut().thread().thread_join(t);
+            global_lock();
+            let out = st.pthread_join_finish(t);
+            global_unlock();
+            match answer(out) {
+                Ok(v) => {
+                    if !retval.is_null() {
+                        // SAFETY: the caller's out word.
+                        unsafe { *retval = v };
+                    }
+                    0
+                }
+                Err(_) => -1,
+            }
+        } else {
+            global_lock();
+            let out = st.pthread_join_finish(t);
+            global_unlock();
+            match answer(out) {
+                Ok(v) => {
+                    if !retval.is_null() {
+                        // SAFETY: the caller's out word.
+                        unsafe { *retval = v };
+                    }
+                    0
+                }
+                Err(_) => -1,
+            }
+        }
+    }
+
+    /// `pthread_detach(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_detach(t: u64) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        global_lock();
+        let r = st.pthread_detach(t);
+        global_unlock();
+        match answer(r) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_self(3)` — the plane's own word (the real reads the
+    /// FS base; no lock: the word is the CURRENT thread's own).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_self() -> u64 {
+        match state() {
+            Ok(s) => s.planes_mut().thread().self_tls(),
+            Err(_) => 0,
+        }
+    }
+
+    /// `pthread_equal(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_equal(a: u64, b: u64) -> i32 {
+        (a == b) as i32
+    }
+
+    /// `pthread_exit(3)` — the exit word (the trampoline's own ride):
+    /// the state pass under the global lock, then the thread's own
+    /// `TASK_EXIT` (never returns; the main thread's word — `self_tls
+    /// == 0` — exits the PROCESS, POSIX's own answer for the main).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_exit(retval: usize) -> ! {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                // An uninitialized library: the exit is the caller's own.
+                nomad::task::task_exit(code as usize);
+            }
+        };
+        let t = st.planes_mut().thread().self_tls();
+        if t == 0 {
+            // The main thread: the whole process exits (POSIX's word).
+            st.planes_mut().task().exit(retval as i32);
+        }
+        global_lock();
+        st.pthread_exit_state(t, retval);
+        global_unlock();
+        st.planes_mut().thread().thread_exit(0)
+    }
+
+    /// `pthread_mutex_init(3)` (kind = `PTHREAD_MUTEX_NORMAL`/
+    /// `ERRORCHECK` — the closed row).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_mutex_init(m: *mut crate::thread::Mutex, kind: i32) -> i32 {
+        if m.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the caller's mutex.
+        match answer(crate::thread::mutex_init(unsafe { &mut *m }, kind)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_mutex_destroy(3)` — the no-op word (the mutex is a
+    /// plain word, no kernel object rides it).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_mutex_destroy(_m: *mut crate::thread::Mutex) -> i32 {
+        set_errno(0);
+        0
+    }
+
+    /// The **park slice** — the B round's own word: every blocking C
+    /// row parks in the kernel between its retries (2 ms — the
+    /// readiness latency budget), the poll points riding the api
+    /// layer's own gates (each retry IS one). A real park (the
+    /// futex-deadline word the sleeper owns), never the busy yield.
+    fn park_slice() {
+        let _ = RealSleeper::park_ns(2_000_000);
+    }
+
+    /// `pthread_mutex_lock(3)` — the D+ discipline: the bucket's
+    /// lookup under the book's global lock, then the whole state
+    /// machine over the LOCK-FREE seam (the parked locker holds
+    /// nothing — the waker's book words never starve).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_mutex_lock(m: *mut crate::thread::Mutex) -> i32 {
+        if m.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        // SAFETY: the caller's mutex.
+        let m = unsafe { &mut *m };
+        let tid = crate::thread::thread_id_of(st.planes_mut().thread().self_tls());
+        global_lock();
+        let bucket = st.planes_mut().thread().futex_bucket(crate::thread::lock_addr(m));
+        global_unlock();
+        let bucket = match bucket {
+            Ok(b) => b,
+            Err(e) => {
+                set_errno(e.code());
+                return -1;
+            }
+        };
+        let r = crate::thread::mutex_lock(&RealFutex, tid, bucket, m);
+        match answer(r) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_mutex_trylock(3)` — the plain CAS word (no bucket, no
+    /// park — the tid is the raw FS read).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_mutex_trylock(m: *mut crate::thread::Mutex) -> i32 {
+        if m.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let tid = crate::thread::thread_id_of(st.planes_mut().thread().self_tls());
+        // SAFETY: the caller's mutex.
+        let r = crate::thread::mutex_trylock(tid, unsafe { &mut *m });
+        match answer(r) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_mutex_unlock(3)` — the D+ discipline: the bucket's
+    /// lookup under the book's lock, the release over the lock-free
+    /// seam (the waker's book words never starve).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_mutex_unlock(m: *mut crate::thread::Mutex) -> i32 {
+        if m.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        // SAFETY: the caller's mutex.
+        let m = unsafe { &mut *m };
+        let tid = crate::thread::thread_id_of(st.planes_mut().thread().self_tls());
+        global_lock();
+        let bucket = st.planes_mut().thread().futex_bucket(crate::thread::lock_addr(m));
+        global_unlock();
+        let bucket = match bucket {
+            Ok(b) => b,
+            Err(e) => {
+                set_errno(e.code());
+                return -1;
+            }
+        };
+        let r = crate::thread::mutex_unlock(&RealFutex, tid, bucket, m);
+        match answer(r) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_cond_init(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_cond_init(c: *mut crate::thread::Cond) -> i32 {
+        if c.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the caller's cond.
+        crate::thread::cond_init(unsafe { &mut *c });
+        set_errno(0);
+        0
+    }
+
+    /// `pthread_cond_destroy(3)` — the no-op word.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_cond_destroy(_c: *mut crate::thread::Cond) -> i32 {
+        set_errno(0);
+        0
+    }
+
+    /// `pthread_cond_wait(3)` — the D+ discipline: BOTH buckets
+    /// resolved under the book's lock (the mutex's and the cond's —
+    /// the pair's own pages), the unlock/park/relock over the
+    /// lock-free seam (the parked waiter holds nothing).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_cond_wait(
+        c: *mut crate::thread::Cond,
+        m: *mut crate::thread::Mutex,
+    ) -> i32 {
+        if c.is_null() || m.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        // SAFETY: the caller's own pair.
+        let (c, m) = unsafe { (&*c, &mut *m) };
+        let tid = crate::thread::thread_id_of(st.planes_mut().thread().self_tls());
+        let maddr = crate::thread::lock_addr(m);
+        let caddr = (&c.seq as *const core::sync::atomic::AtomicU32) as usize;
+        global_lock();
+        let mb = st.planes_mut().thread().futex_bucket(maddr);
+        let cb = st.planes_mut().thread().futex_bucket(caddr);
+        global_unlock();
+        let (mb, cb) = match (mb, cb) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                set_errno(e.code());
+                return -1;
+            }
+        };
+        let r = crate::thread::cond_wait(&RealFutex, tid, mb, cb, c, m);
+        match answer(r) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_cond_signal(3)` — the bucket under the book's lock,
+    /// the wake over the lock-free seam.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_cond_signal(c: *mut crate::thread::Cond) -> i32 {
+        if c.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        // SAFETY: the caller's cond.
+        let c = unsafe { &*c };
+        let addr = (&c.seq as *const core::sync::atomic::AtomicU32) as usize;
+        global_lock();
+        let bucket = st.planes_mut().thread().futex_bucket(addr);
+        global_unlock();
+        let bucket = match bucket {
+            Ok(b) => b,
+            Err(e) => {
+                set_errno(e.code());
+                return -1;
+            }
+        };
+        let r = crate::thread::cond_signal(&RealFutex, bucket, c);
+        match answer(r) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_cond_broadcast(3)` — the bucket under the book's
+    /// lock, the wake over the lock-free seam.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_cond_broadcast(c: *mut crate::thread::Cond) -> i32 {
+        if c.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        // SAFETY: the caller's cond.
+        let c = unsafe { &*c };
+        let addr = (&c.seq as *const core::sync::atomic::AtomicU32) as usize;
+        global_lock();
+        let bucket = st.planes_mut().thread().futex_bucket(addr);
+        global_unlock();
+        let bucket = match bucket {
+            Ok(b) => b,
+            Err(e) => {
+                set_errno(e.code());
+                return -1;
+            }
+        };
+        let r = crate::thread::cond_broadcast(&RealFutex, bucket, c);
+        match answer(r) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_once(3)` — the bucket under the book's lock, the
+    /// state machine over the lock-free seam (the parked waiter holds
+    /// nothing — the runner's book words run free).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_once(
+        o: *mut crate::thread::Once,
+        init: extern "C" fn(),
+    ) -> i32 {
+        if o.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        // SAFETY: the caller's once word.
+        let o = unsafe { &mut *o };
+        let addr = (&o.state as *const core::sync::atomic::AtomicU32) as usize;
+        global_lock();
+        let bucket = st.planes_mut().thread().futex_bucket(addr);
+        global_unlock();
+        let bucket = match bucket {
+            Ok(b) => b,
+            Err(e) => {
+                set_errno(e.code());
+                return -1;
+            }
+        };
+        let r = crate::thread::once(&RealFutex, bucket, o, init);
+        match answer(r) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_key_create(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_key_create(
+        key: *mut usize,
+        dtor: Option<extern "C" fn(*mut core::ffi::c_void)>,
+    ) -> i32 {
+        if key.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        global_lock();
+        let r = st.pthread_key_create(dtor);
+        global_unlock();
+        match answer(r) {
+            Ok(k) => {
+                // SAFETY: the caller's out key.
+                unsafe { *key = k };
+                0
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_key_delete(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_key_delete(key: usize) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        global_lock();
+        let r = st.pthread_key_delete(key);
+        global_unlock();
+        match answer(r) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_setspecific(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_setspecific(key: usize, value: usize) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        global_lock();
+        let r = st.pthread_setspecific(key, value);
+        global_unlock();
+        match answer(r) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `pthread_getspecific(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_getspecific(key: usize) -> usize {
+        let st = match state() {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        global_lock();
+        let v = st.pthread_getspecific(key);
+        global_unlock();
+        v
+    }
+
+    // -- the birth blob's adoption (W2's consumer half) ------------------
+
+    /// The birth blob's adoption: reads the boot tranche at
+    /// `tranche_va` (the loader's `arg0`), finds the `ROLE_ARGV`
+    /// window (the process round's conveyor — one page at the
+    /// loader's `ARGV_VA`, the byte length in the entry's badge), and
+    /// adopts it whole (argv rows seed the cmdline, envp rows the
+    /// environment — the fork marker row strips, arming the latch —
+    /// the fd rows adopt as open descriptors). The composition root
+    /// calls it right after `posix_init_full`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_birth_blob(tranche_va: u64) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        // SAFETY: the tranche page the loader mapped at `arg0` before
+        // TASK_START — the process's own boot protocol.
+        let page = unsafe { core::slice::from_raw_parts(tranche_va as *const u8, 4096) };
+        let Some(tranche) = nomad::tranche::Tranche::parse(page) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        #[cfg(target_os = "none")]
+        if let Some(entry) = tranche.first(termabi::TERM_ROLE_TERMINAL) {
+            let Some(aspace) = tranche.first(nomad::tranche::ROLE_SELF_AS) else {
+                set_errno(Errno::InVal.code());
+                return -1;
+            };
+            match crate::terminal::Terminal::open(
+                CapHandle(entry.handle as usize), CapHandle(aspace.handle as usize),
+            ) {
+                Ok(terminal) => st.attach_terminal(alloc::boxed::Box::new(terminal)),
+                Err(e) => {
+                    set_errno(e.code());
+                    return -1;
+                }
+            }
+        }
+        let Some(entry) = tranche.first(nomad::tranche::ROLE_ARGV) else {
+            // No conveyor: the plain birth (the v11 world) — a plain
+            // success, never a failure of what never rode.
+            set_errno(0);
+            return 0;
+        };
+        let len = (entry.badge as usize).min(4096);
+        // SAFETY: the blob's window — the mapped page the manager
+        // baked (the entry's aux word).
+        let blob = unsafe { core::slice::from_raw_parts(entry.aux as *const u8, len) };
+        match answer(st.adopt_birth_blob(blob)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    // -- the pipe/socket plane ----------------------------------------
+
+    /// `pipe(2)`: `fds[0]` the read end, `fds[1]` the write end.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pipe(fds: *mut i32) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        if fds.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        match answer(st.pipe()) {
+            Ok((r, w)) => {
+                // SAFETY: the caller's two-int array.
+                unsafe {
+                    *fds = r;
+                    *fds.add(1) = w;
+                }
+                0
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// `socket(2)`: AF_INET datagram slots only (the vocabulary
+    /// gate's own refusals ride the errno row).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_socket(domain: i32, ty: i32, proto: i32) -> i32 {
+        match state() {
+            Ok(st) => match answer(st.socket(domain, ty, proto)) {
+                Ok(fd) => fd,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `connect(2)` — the B round's blocking word: a stream lane's
+    /// handshake is asynchronous (the stack's own polls drive it), so
+    /// the C row parks between the probes until the lane establishes
+    /// (or dies — `ECONNREFUSED`); a datagram lane's dial answers at
+    /// once (the probe's `EOPNOTSUPP` word — the mix wall — is the
+    /// dgram connect's own success).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_connect(
+        fd: i32,
+        addr: *const crate::netsock::SockaddrIn,
+        _len: usize,
+    ) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let Some(a) = (unsafe { addr.as_ref() }) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        if let Err(e) = st.connect(fd, a) {
+            set_errno(e.code());
+            return -1;
+        }
+        loop {
+            match st.stream_connect_pending(fd) {
+                Ok(true) => {
+                    set_errno(0);
+                    return 0; // established — the connect's success word
+                }
+                Ok(false) => park_slice(),
+                // A datagram lane (the mix wall) or a lane-less slot:
+                // the dial already answered — the connect's own word.
+                Err(e) if e == Errno::OpNotSup || e == Errno::NoTConn => {
+                    set_errno(0);
+                    return 0;
+                }
+                Err(e) => {
+                    set_errno(e.code());
+                    return -1; // refused, dead, or interrupted — the honest words
+                }
+            }
+        }
+    }
+
+    /// `listen(2)` — the stream door's word (the port the bind stored;
+    /// the backlog is inert this v1 — the door's own budget is the
+    /// server's fixed one).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_listen(fd: i32, _backlog: i32) -> i32 {
+        match state() {
+            Ok(st) => match answer(st.listen(fd)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `accept(2)` — the B round's blocking word: the single-shot
+    /// probe (`EAGAIN` when nothing landed) parks between the retries
+    /// until a connection lands; the accepted fd and the peer's
+    /// address ride home.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_accept(
+        fd: i32,
+        addr: *mut crate::netsock::SockaddrIn,
+        _alen: usize,
+    ) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let mut a = unsafe { addr.as_mut() };
+        loop {
+            match st.accept(fd, a.as_deref_mut()) {
+                Ok(out) => {
+                    set_errno(0);
+                    return out;
+                }
+                Err(Errno::Again) => park_slice(),
+                Err(Errno::Intr) => {
+                    set_errno(Errno::Intr.code());
+                    return -1;
+                }
+                Err(e) => {
+                    set_errno(e.code());
+                    return -1;
+                }
+            }
+        }
+    }
+
+    /// `bind(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_bind(
+        fd: i32,
+        addr: *const crate::netsock::SockaddrIn,
+        _len: usize,
+    ) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let Some(a) = (unsafe { addr.as_ref() }) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        match answer(st.bind(fd, a)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `sendto(2)` (`addr == NULL` rides the dialed lane — `send`'s
+    /// own word).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_sendto(
+        fd: i32,
+        buf: *const u8,
+        len: usize,
+        _flags: i32,
+        addr: *const crate::netsock::SockaddrIn,
+        _alen: usize,
+    ) -> isize {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        if buf.is_null() && len > 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the C caller's buffer, `len` bytes of it.
+        let data = unsafe { core::slice::from_raw_parts(buf, len) };
+        let a = unsafe { addr.as_ref() };
+        match answer(st.send_to(fd, data, a)) {
+            Ok(n) => n as isize,
+            Err(_) => -1,
+        }
+    }
+
+    /// `recvfrom(2)` (`addr == NULL` is `recv`'s own word — the
+    /// origin still comes home, the caller just ignores it) — the B
+    /// round's blocking word: the dry lane's `EAGAIN` parks between
+    /// the retries (a real kernel park — the park slice), every
+    /// retry a poll point; `O_NONBLOCK` answers the dry word at once.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_recvfrom(
+        fd: i32,
+        buf: *mut u8,
+        len: usize,
+        _flags: i32,
+        addr: *mut crate::netsock::SockaddrIn,
+        _alen: usize,
+    ) -> isize {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        if buf.is_null() && len > 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the C caller's buffer, `len` bytes of it.
+        let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+        let mut a = unsafe { addr.as_mut() };
+        let nonblock = match st.fcntl(fd, F_GETFL, 0) {
+            Ok(f) => f & O_NONBLOCK != 0,
+            Err(_) => false,
+        };
+        loop {
+            match st.recv_from(fd, out, a.as_deref_mut()) {
+                Ok(n) => {
+                    set_errno(0);
+                    return n as isize;
+                }
+                Err(Errno::Again) if !nonblock => park_slice(),
+                Err(e) => {
+                    set_errno(e.code());
+                    return -1;
+                }
+            }
+        }
+    }
+
+    // -- the fcntl/poll/time planes -------------------------------------
+
+    /// `fcntl(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
+        match state() {
+            Ok(st) => match answer(st.fcntl(fd, cmd, arg)) {
+                Ok(v) => v,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `isatty(3)`: 1 = the tty word, 0 + `ENOTTY` the refusal.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_isatty(fd: i32) -> i32 {
+        match state() {
+            Ok(st) => match answer(st.isatty(fd)) {
+                Ok(()) => 1,
+                Err(_) => 0,
+            },
+            Err(_) => 0,
+        }
+    }
+
+    /// `poll(2)` — the B round's blocking word: the readiness
+    /// snapshot first; a none-ready word parks between the re-probes
+    /// (the park slice — a real kernel park), each retry a poll
+    /// point, until something readies, the timeout spends, or a
+    /// handler interrupts (`EINTR`). A negative timeout is the
+    /// forever word; zero answers the snapshot at once.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_poll(
+        fds: *mut PollFd,
+        nfds: usize,
+        timeout: i32,
+    ) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        if fds.is_null() && nfds > 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the caller's pollfd array, `nfds` rows of it.
+        let rows = if nfds == 0 {
+            &mut []
+        } else {
+            unsafe { core::slice::from_raw_parts_mut(fds, nfds) }
+        };
+        let mut left = if timeout < 0 {
+            None // forever — the INFTIM word
+        } else {
+            Some(timeout as u32) // milliseconds remaining
+        };
+        loop {
+            match st.poll(rows) {
+                Ok(n) if n > 0 => {
+                    set_errno(0);
+                    return n as i32;
+                }
+                Ok(_) => {}
+                Err(Errno::Intr) => {
+                    set_errno(Errno::Intr.code());
+                    return -1;
+                }
+                Err(e) => {
+                    set_errno(e.code());
+                    return -1;
+                }
+            }
+            match left {
+                None => park_slice(), // INFTIM: the slice parks forever-loop
+                Some(0) => {
+                    set_errno(0);
+                    return 0; // spent — the timeout's own word
+                }
+                Some(ms) => {
+                    park_slice();
+                    left = Some(ms.saturating_sub(2));
+                }
+            }
+        }
+    }
+
+    /// `clock_gettime(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_clock_gettime(
+        clock_id: i32,
+        ts: *mut crate::stat::Timespec,
+    ) -> i32 {
+        match state() {
+            Ok(st) => {
+                if ts.is_null() {
+                    set_errno(Errno::InVal.code());
+                    return -1;
+                }
+                // SAFETY: the caller's timespec word.
+                let out = unsafe { &mut *ts };
+                match answer(st.clock_gettime(clock_id, out)) {
+                    Ok(()) => 0,
+                    Err(_) => -1,
+                }
+            }
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `clock_getres(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_clock_getres(
+        clock_id: i32,
+        ts: *mut crate::stat::Timespec,
+    ) -> i32 {
+        if ts.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the caller's timespec word.
+        let out = unsafe { &mut *ts };
+        match crate::time::clock_getres(clock_id, out) {
+            Ok(()) => {
+                set_errno(0);
+                0
+            }
+            Err(e) => {
+                set_errno(e.code());
+                -1
+            }
+        }
+    }
+
+    /// `nanosleep(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_nanosleep(
+        req: *const crate::stat::Timespec,
+        rem: *mut crate::stat::Timespec,
+    ) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let Some(r) = (unsafe { req.as_ref() }) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        let m = unsafe { rem.as_mut() };
+        match answer(st.nanosleep(r, m)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    // -- the process/environ planes -------------------------------------
+
+    /// `getpid(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getpid() -> i64 {
+        match state() {
+            Ok(st) => st.getpid() as i64,
+            Err(_) => -1,
+        }
+    }
+
+    /// `waitpid(2)` (`WNOHANG` is the flags' bit 1; a `NULL` status
+    /// is a plain success; the status comes home in the `W*`-encoded
+    /// shape — `WEXITSTATUS` decodes it). `-1` + `ENOSYS` until the
+    /// park-point round (the task plane's own doc).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_waitpid(pid: i64, status: *mut i32, flags: i32) -> i64 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let nohang = flags & crate::task::WNOHANG != 0;
+        match answer(st.waitpid(pid as u64, nohang)) {
+            Ok(Some(w)) => {
+                if let Some(out) = unsafe { status.as_mut() } {
+                    *out = w.status;
+                }
+                w.pid as i64
+            }
+            Ok(None) => 0, // WNOHANG's own word: no zombie yet
+            Err(_) => -1,
+        }
+    }
+
+    /// `kill(2)` — the signal round's own split (the api module's
+    /// doc: self-signals through the broker, `SIGKILL` to a child
+    /// through the kernel's `TASK_KILL`, the rest the honest
+    /// refusals).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_kill(pid: i64, sig: i32) -> i32 {
+        match state() {
+            Ok(st) => match answer(st.kill(pid, sig)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `getenv(3)`: the value into the one-thread scratch buffer (the
+    /// C contract's own word — the pointer lives until the next
+    /// `getenv`), `NULL` when absent.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getenv(name: *const u8) -> *const u8 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(_) => return core::ptr::null(),
+        };
+        let Some(n) = cstr(name) else {
+            return core::ptr::null();
+        };
+        let Some(v) = st.environ().get(n) else {
+            return core::ptr::null();
+        };
+        // SAFETY: the one-thread getenv buffer (the no-threads
+        // world's own lock — the same discipline the singleton
+        // rides).
+        static ENVBUF: Exclusive<[u8; 4096]> =
+            Exclusive(core::cell::UnsafeCell::new(Some([0; 4096])));
+        // SAFETY: same one-thread word; the slot is born `Some` and
+        // never cleared.
+        let buf = match unsafe { (&mut *ENVBUF.0.get()).as_mut() } {
+            Some(b) => b,
+            None => return core::ptr::null(),
+        };
+        let n = v.len().min(4095);
+        buf[..n].copy_from_slice(&v.as_bytes()[..n]);
+        buf[n] = 0;
+        buf.as_ptr()
+    }
+
+    /// `setenv(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_setenv(name: *const u8, value: *const u8, _overwrite: i32) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match (cstr(name), cstr(value)) {
+            (Some(n), Some(v)) => match st.environ().set(n, v) {
+                Ok(()) => 0,
+                Err(()) => {
+                    set_errno(Errno::InVal.code());
+                    -1
+                }
+            },
+            _ => {
+                set_errno(Errno::InVal.code());
+                -1
+            }
+        }
+    }
+
+    /// `unsetenv(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_unsetenv(name: *const u8) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match cstr(name) {
+            Some(n) => {
+                st.environ().unset(n);
+                set_errno(0);
+                0
+            }
+            None => {
+                set_errno(Errno::InVal.code());
+                -1
+            }
+        }
+    }
+
+    /// The devfs refresh word: re-takes the ENUM snapshot (the
+    /// hotplug ledger's arrival/departure events land here).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_dev_refresh() -> i32 {
+        match state() {
+            Ok(st) => match answer(st.refresh_dev()) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    // -- the signal plane (v9) ----------------------------------------
+
+    /// One `struct sigaction` in the C shape (the handler word: 0 =
+    /// `SIG_DFL`, 1 = `SIG_IGN`, anything else the handler's address —
+    /// musl's own sentinels).
+    #[repr(C)]
+    pub struct CSigaction {
+        /// The handler word (`sa_handler`'s sentinel row).
+        pub handler: usize,
+        /// The mask worn while the handler runs (the u32 bitset).
+        pub mask: u32,
+        /// The flag row (`sa_flags`).
+        pub flags: i32,
+    }
+
+    /// `sigaction(2)`: install (`act != NULL`) and/or query (`old !=
+    /// NULL`) — the previous row comes home whole.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_sigaction(
+        sig: i32,
+        act: *const CSigaction,
+        old: *mut CSigaction,
+    ) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let new = if act.is_null() {
+            None
+        } else {
+            // SAFETY: the caller's sigaction word.
+            let a = unsafe { &*act };
+            Some(crate::signal::Sigaction {
+                handler: crate::signal::SigHandler::from_word(a.handler),
+                mask: crate::signal::Sigset::from_bits(a.mask),
+                flags: a.flags,
+            })
+        };
+        match answer(st.sigaction(sig, new)) {
+            Ok(prev) => {
+                if let Some(o) = unsafe { old.as_mut() } {
+                    *o = CSigaction {
+                        handler: prev.handler.to_word(),
+                        mask: prev.mask.bits(),
+                        flags: prev.flags,
+                    };
+                }
+                0
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// `sigprocmask(2)` (the set word a `u32` bitset — musl's own
+    /// one-word `sigset_t` shape for the standard row).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_sigprocmask(how: i32, set: *const u32, old: *mut u32) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let new = if set.is_null() {
+            None
+        } else {
+            // SAFETY: the caller's set word.
+            Some(crate::signal::Sigset::from_bits(unsafe { core::ptr::read(set) }))
+        };
+        let mut oldv = crate::signal::Sigset::empty();
+        match answer(st.sigprocmask(how, new.as_ref(), Some(&mut oldv))) {
+            Ok(()) => {
+                if let Some(o) = unsafe { old.as_mut() } {
+                    *o = oldv.bits();
+                }
+                0
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// `sigpending(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_sigpending(set: *mut u32) -> i32 {
+        if set.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        match state() {
+            Ok(st) => {
+                // SAFETY: the caller's set word.
+                unsafe { *set = st.sigpending().bits() };
+                set_errno(0);
+                0
+            }
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// The explicit poll point — a program's own pump word: `1`
+    /// when a catch handler ran, `0` when calm.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_sigpoll() -> i32 {
+        match state() {
+            Ok(st) => {
+                let ran = st.sigpoll();
+                set_errno(0);
+                ran as i32
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// `raise(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_raise(sig: i32) -> i32 {
+        match state() {
+            Ok(st) => match answer(st.raise(sig)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `alarm(2)`: the previous remaining seconds come home.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_alarm(seconds: u32) -> u32 {
+        match state() {
+            Ok(st) => st.alarm(seconds),
+            Err(_) => 0,
+        }
+    }
+
+    /// `pause(2)` — always `-1`/`EINTR` when it returns at all (the
+    /// poll-point wait).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pause() -> i32 {
+        match state() {
+            Ok(st) => match answer(st.pause()) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    // -- the spawn plane (v9) -------------------------------------------
+
+    /// One `posix_spawn_file_actions` entry in the C shape.
+    #[repr(C)]
+    pub struct CSpawnAction {
+        /// 0 = `adddup2`, 1 = `addopen`, 2 = `addclose`.
+        pub kind: u32,
+        /// dup: the source fd; open: the target fd; close: the fd.
+        pub fd: i32,
+        /// dup: the new fd; open: the `O_*` flags row.
+        pub arg: i32,
+        /// open: the path (`NULL` for the other kinds).
+        pub path: *const u8,
+    }
+
+    /// Reads a NUL-terminated pointer row (the `argv`/`envp` shape).
+    fn cstr_array(p: *const *const u8) -> Vec<String> {
+        use alloc::string::ToString;
+        let mut out = Vec::new();
+        if p.is_null() {
+            return out;
+        }
+        // SAFETY: the caller's NULL-terminated pointer row.
+        unsafe {
+            let mut i = 0usize;
+            loop {
+                let s = *p.add(i);
+                if s.is_null() {
+                    break;
+                }
+                if let Some(word) = cstr(s) {
+                    out.push(word.to_string());
+                }
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// The terminal provider transfers a sender for this child only.
+    #[cfg(target_os = "none")]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn nomad_spawn_terminal(
+        path: *const u8, argv: *const *const u8, envp: *const *const u8, sender: u64,
+    ) -> i64 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -(code as i64);
+            }
+        };
+        let Some(path) = cstr(path) else {
+            set_errno(Errno::InVal.code());
+            return -(Errno::InVal.code() as i64);
+        };
+        answer(st.spawn_terminal(path, cstr_array(argv), cstr_array(envp), sender, false))
+            .map_or_else(|code| -(i64::from(code)), |pid| pid as i64)
+    }
+
+    /// The pad provider transfers a sender for this child only
+    /// (proto/pad.nidl): the child's records land in the provider's
+    /// transcript. The child's fds 0..2 stay on the console plane.
+    #[cfg(target_os = "none")]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn nomad_spawn_pad(
+        path: *const u8, argv: *const *const u8, envp: *const *const u8, sender: u64,
+    ) -> i64 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -(code as i64);
+            }
+        };
+        let Some(path) = cstr(path) else {
+            set_errno(Errno::InVal.code());
+            return -(Errno::InVal.code() as i64);
+        };
+        answer(st.spawn_terminal(path, cstr_array(argv), cstr_array(envp), sender, true))
+            .map_or_else(|code| -(i64::from(code)), |pid| pid as i64)
+    }
+
+    /// `posix_spawn(2)` (the `spawnattr` word: NULL only — there is no
+    /// attribute plane yet; the file actions ride whole). `0` on
+    /// success with the pid in `*pid`, `-1` + errno otherwise.
+    // The name is glibc's own on a host build, and the host's libc
+    // binds to it with the 3-arg POSIX shape — exporting it there
+    // breaks the host process's allocator. The C surface is the
+    // target's word: llvm-libc links these, a host build does not.
+    #[cfg_attr(target_os = "none", unsafe(no_mangle))]
+    pub extern "C" fn posix_spawn(
+        pid: *mut i64,
+        path: *const u8,
+        argv: *const *const u8,
+        envp: *const *const u8,
+        actions: *const CSpawnAction,
+        n_actions: usize,
+    ) -> i32 {
+        use alloc::string::ToString;
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let Some(p) = cstr(path) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        if actions.is_null() && n_actions > 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let mut acts = Vec::new();
+        for i in 0..n_actions {
+            // SAFETY: the caller's action row, `n_actions` of it.
+            let a = unsafe { &*actions.add(i) };
+            match a.kind {
+                0 => acts.push(crate::task::SpawnAction::Dup { fd: a.fd, new: a.arg }),
+                1 => {
+                    let Some(open_path) = cstr(a.path) else {
+                        set_errno(Errno::InVal.code());
+                        return -1;
+                    };
+                    acts.push(crate::task::SpawnAction::Open {
+                        fd: a.fd,
+                        path: open_path.to_string(),
+                        flags: a.arg,
+                    });
+                }
+                2 => acts.push(crate::task::SpawnAction::Close { fd: a.fd }),
+                _ => {
+                    set_errno(Errno::InVal.code());
+                    return -1;
+                }
+            }
+        }
+        let argv = cstr_array(argv);
+        let envp = cstr_array(envp);
+        match answer(st.posix_spawn(p, &argv, &envp, &acts)) {
+            Ok(kid) => {
+                if let Some(out) = unsafe { pid.as_mut() } {
+                    *out = kid as i64;
+                }
+                0
+            }
+            Err(_) => -1,
+        }
+    }
+
+    // -- the fork/exec relay (v10) --------------------------------------
+
+    /// `fork(2)`: the relay's C word — the child latch's `0`, or the
+    /// pid (the capability-slot index the child's TCB-IPC lever
+    /// landed in), or `-1` + errno (`ENOSYS` until the spawner
+    /// server grows the pid reply word — the task module's SERVER
+    /// GAP list). On the target the spawned fork-child's own first
+    /// `posix_fork()` answers `0` (the birth marker's one-shot
+    /// latch — the `LIBPOSIX_FORK_PID` envp row the seeding strips).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fork() -> i64 {
+        match state() {
+            Ok(st) => match answer(st.fork()) {
+                Ok(pid) => pid as i64,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `execve(2)`: the respawn relay's C word — `-1` + errno on the
+    /// refused launch (the caller keeps running); on success it
+    /// never returns (the new image launched under the same pid,
+    /// this task exits — the task module's design). The `path` is a
+    /// module image id in this world (no exec of arbitrary files,
+    /// the honest word `posix_spawn`'s own doc spells).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_execve(
+        path: *const u8,
+        argv: *const *const u8,
+        envp: *const *const u8,
+    ) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let Some(p) = cstr(path) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        let argv = cstr_array(argv);
+        let envp = cstr_array(envp);
+        match answer(st.execve(p, &argv, &envp)) {
+            Ok(()) => 0, // unreachable on the target (the relay exits)
+            Err(_) => -1,
+        }
+    }
+
+    // -- the termios plane (v9) ------------------------------------------
+
+    /// `tcgetattr(3)` into the caller's `struct termios`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_tcgetattr(fd: i32, out: *mut crate::tty::Termios) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        if out.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the caller's termios word (the musl layout's own).
+        let o = unsafe { &mut *out };
+        match answer(st.tcgetattr(fd)) {
+            Ok(t) => {
+                *o = t;
+                0
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// `tcsetattr(3)` (`opt`: `TCSANOW` 0 / `TCSADRAIN` 1 /
+    /// `TCSAFLUSH` 2).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_tcsetattr(
+        fd: i32,
+        opt: i32,
+        t: *const crate::tty::Termios,
+    ) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let Some(t) = (unsafe { t.as_ref() }) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        match answer(st.tcsetattr(fd, opt, *t)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `ioctl(2)`: `TIOCGWINSZ` the stub window; an unknown request
+    /// on a tty answers `ENOSYS` (the honest "no such ioctl here"),
+    /// a non-tty fd `ENOTTY`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_ioctl(fd: i32, req: i64, arg: *mut u8) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match req {
+            crate::tty::TIOCGWINSZ => {
+                if arg.is_null() {
+                    set_errno(Errno::InVal.code());
+                    return -1;
+                }
+                // SAFETY: the caller's winsize word.
+                let out = unsafe { &mut *(arg as *mut crate::tty::Winsize) };
+                match answer(st.ioctl_winsize(fd, out)) {
+                    Ok(()) => 0,
+                    Err(_) => -1,
+                }
+            }
+            _ => {
+                set_errno(Errno::NoSys.code());
+                -1
+            }
+        }
+    }
+
+    // -- the conf plane (level 0) ------------------------------------------
+
+    /// `sysconf(3)`: the value, `-1` the honest "not supported",
+    /// `-1` + `EINVAL` the unknown name (the C side reads errno).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_sysconf(name: i32) -> i64 {
+        match state() {
+            Ok(st) => match st.sysconf(name) {
+                Ok(v) => {
+                    set_errno(0);
+                    v
+                }
+                Err(e) => {
+                    set_errno(e.code());
+                    -1
+                }
+            },
+            Err(_) => -1,
+        }
+    }
+
+    /// `pathconf(3)` (the path itself is inert — the budgets are the
+    /// router's own; the word rides the C shape anyway).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pathconf(_path: *const u8, name: i32) -> i64 {
+        match state() {
+            Ok(st) => match st.pathconf(name) {
+                Ok(v) => {
+                    set_errno(0);
+                    v
+                }
+                Err(e) => {
+                    set_errno(e.code());
+                    -1
+                }
+            },
+            Err(_) => -1,
+        }
+    }
+
+    /// `fpathconf(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fpathconf(fd: i32, name: i32) -> i64 {
+        match state() {
+            Ok(st) => match st.fpathconf(fd, name) {
+                Ok(v) => {
+                    set_errno(0);
+                    v
+                }
+                Err(e) => {
+                    set_errno(e.code());
+                    -1
+                }
+            },
+            Err(_) => -1,
+        }
+    }
+
+    /// `uname(2)` into the caller's `struct utsname`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_uname(out: *mut crate::conf::Utsname) -> i32 {
+        match state() {
+            Ok(st) => {
+                if out.is_null() {
+                    set_errno(Errno::InVal.code());
+                    return -1;
+                }
+                // SAFETY: the caller's utsname record.
+                let o = unsafe { &mut *out };
+                st.uname(o);
+                set_errno(0);
+                0
+            }
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `getrlimit(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getrlimit(resource: i32, out: *mut crate::conf::Rlimit) -> i32 {
+        match state() {
+            Ok(st) => {
+                if out.is_null() {
+                    set_errno(Errno::InVal.code());
+                    return -1;
+                }
+                // SAFETY: the caller's rlimit word.
+                let o = unsafe { &mut *out };
+                match answer(st.getrlimit(resource, o)) {
+                    Ok(()) => 0,
+                    Err(_) => -1,
+                }
+            }
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `setrlimit(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_setrlimit(resource: i32, new: *const crate::conf::Rlimit) -> i32 {
+        match state() {
+            Ok(st) => {
+                let Some(n) = (unsafe { new.as_ref() }) else {
+                    set_errno(Errno::InVal.code());
+                    return -1;
+                };
+                match answer(st.setrlimit(resource, n)) {
+                    Ok(()) => 0,
+                    Err(_) => -1,
+                }
+            }
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    // -- the pure words (no state at all) ------------------------------------
+
+    /// `fnmatch(3)`: `0` = match, `FNM_NOMATCH` (1) = no match,
+    /// `-1` + `EINVAL` a bad pointer.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fnmatch(
+        pattern: *const u8,
+        string: *const u8,
+        flags: i32,
+    ) -> i32 {
+        match (cstr(pattern), cstr(string)) {
+            (Some(p), Some(s)) => {
+                set_errno(0);
+                if crate::fnmatch::fnmatch(p, s, flags) {
+                    0
+                } else {
+                    crate::fnmatch::FNM_NOMATCH
+                }
+            }
+            _ => {
+                set_errno(Errno::InVal.code());
+                -1
+            }
+        }
+    }
+
+    /// `realpath(3)`: the resolved buffer on success, `NULL` +
+    /// errno otherwise.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_realpath(path: *const u8, buf: *mut u8, size: usize) -> *mut u8 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return core::ptr::null_mut();
+            }
+        };
+        let Some(p) = cstr(path) else {
+            set_errno(Errno::InVal.code());
+            return core::ptr::null_mut();
+        };
+        if buf.is_null() || size == 0 {
+            set_errno(Errno::InVal.code());
+            return core::ptr::null_mut();
+        }
+        // SAFETY: the caller's buffer, `size` bytes of it.
+        let out = unsafe { core::slice::from_raw_parts_mut(buf, size) };
+        match answer(st.realpath(p, out)) {
+            Ok(_) => buf,
+            Err(_) => core::ptr::null_mut(),
+        }
+    }
+
+    /// `open(2)`: the fd, or -1 + errno.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_open(path: *const u8, flags: i32) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match cstr(path) {
+            Some(p) => match answer(st.open(p, flags)) {
+                Ok(fd) => fd,
+                Err(_) => -1,
+            },
+            None => {
+                set_errno(Errno::InVal.code());
+                -1
+            }
+        }
+    }
+
+    /// `close(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_close(fd: i32) -> i32 {
+        match state() {
+            Ok(st) => match answer(st.close(fd)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `getrandom(2)` over the kernel CSPRNG.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getrandom(buf: *mut u8, count: usize, _flags: u32) -> isize {
+        // getrandom(2): the kernel CSPRNG; EAGAIN until seeded (the
+        // GRND_NONBLOCK word for every caller — no thread parks here).
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        if buf.is_null() && count > 0 {
+            set_errno(Errno::Io.code());
+            return -1;
+        }
+        // SAFETY: the C caller's buffer, `count` bytes of it.
+        let out = unsafe { core::slice::from_raw_parts_mut(buf, count) };
+        answer(st.random_bytes(out).map(|()| count as isize)).unwrap_or(-1)
+    }
+
+    /// getentropy(3): at most 256 bytes (`EIO` beyond, POSIX 2024).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getentropy(buf: *mut u8, count: usize) -> i32 {
+        if count > 256 {
+            set_errno(Errno::Io.code());
+            return -1;
+        }
+        if posix_getrandom(buf, count, 0) < 0 { -1 } else { 0 }
+    }
+
+    /// `read(2)` — the B round's blocking word: the api row's
+    /// `EAGAIN` (the dry pipe, the tty's nothing-yet, the dry socket)
+    /// parks between the retries when the descriptor is not
+    /// `O_NONBLOCK` (the park slice — a real kernel park; each retry
+    /// a poll point). EOF and the refusals answer at once.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_read(fd: i32, buf: *mut u8, count: usize) -> isize {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        if buf.is_null() && count > 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the C caller's buffer, `count` bytes of it.
+        let out = unsafe { core::slice::from_raw_parts_mut(buf, count) };
+        // The blocking gate: the descriptor's own `O_NONBLOCK` bit (the
+        // console trio parks always — the spawner's own word).
+        let nonblock = if (0..3).contains(&fd) {
+            false
+        } else {
+            match st.fcntl(fd, F_GETFL, 0) {
+                Ok(f) => f & O_NONBLOCK != 0,
+                Err(_) => false,
+            }
+        };
+        loop {
+            match st.read(fd, out) {
+                Ok(n) => {
+                    set_errno(0);
+                    return n as isize;
+                }
+                Err(Errno::Again) if !nonblock => park_slice(),
+                Err(e) => {
+                    set_errno(e.code());
+                    return -1;
+                }
+            }
+        }
+    }
+    /// `write(2)`: the count written, or -1.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_write(fd: i32, buf: *const u8, count: usize) -> isize {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        if buf.is_null() && count > 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the C caller's buffer, `count` bytes of it.
+        let data = unsafe { core::slice::from_raw_parts(buf, count) };
+        match answer(st.write(fd, data)) {
+            Ok(n) => n as isize,
+            Err(_) => -1,
+        }
+    }
+
+    /// `lseek(2)`: the new position, or -1.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_lseek(fd: i32, offset: i64, whence: i32) -> isize {
+        match state() {
+            Ok(st) => match answer(st.lseek(fd, offset, whence)) {
+                Ok(pos) => pos as isize,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `dup(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_dup(fd: i32) -> i32 {
+        match state() {
+            Ok(st) => match answer(st.dup(fd)) {
+                Ok(fd) => fd,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `dup2(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_dup2(fd: i32, new: i32) -> i32 {
+        match state() {
+            Ok(st) => match answer(st.dup2(fd, new)) {
+                Ok(fd) => fd,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `unlink(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_unlink(path: *const u8) -> i32 {
+        wrap_unit(state(), path, |st, p| st.unlink(p))
+    }
+
+    /// `mkdir(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_mkdir(path: *const u8) -> i32 {
+        wrap_unit(state(), path, |st, p| st.mkdir(p))
+    }
+
+    /// `rmdir(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_rmdir(path: *const u8) -> i32 {
+        wrap_unit(state(), path, |st, p| st.rmdir(p))
+    }
+
+    /// `chdir(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_chdir(path: *const u8) -> i32 {
+        wrap_unit(state(), path, |st, p| st.chdir(p))
+    }
+
+    /// `readlink(2)`: the copied count, or -1.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_readlink(path: *const u8, buf: *mut u8, size: usize) -> isize {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let Some(p) = cstr(path) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        if buf.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the C caller's buffer, `size` bytes of it.
+        let out = unsafe { core::slice::from_raw_parts_mut(buf, size) };
+        match answer(st.readlink(p, out)) {
+            Ok(n) => n as isize,
+            Err(_) => -1,
+        }
+    }
+
+    /// `rename(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_rename(old: *const u8, new: *const u8) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match (cstr(old), cstr(new)) {
+            (Some(o), Some(n)) => match answer(st.rename(o, n)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            _ => {
+                set_errno(Errno::InVal.code());
+                -1
+            }
+        }
+    }
+
+    /// `stat(2)` into the caller's `struct stat` buffer.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_stat(path: *const u8, out: *mut crate::stat::Stat) -> i32 {
+        wrap_stat(state(), path, out, |st, p, o| st.stat(p, o))
+    }
+
+    /// `lstat(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_lstat(path: *const u8, out: *mut crate::stat::Stat) -> i32 {
+        wrap_stat(state(), path, out, |st, p, o| st.lstat(p, o))
+    }
+
+    // -- the v4 attribute plane's C row (the metadata round) ----------
+
+    /// `chmod(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_chmod(path: *const u8, mode: u32) -> i32 {
+        wrap_unit(state(), path, |st, p| st.chmod(p, mode))
+    }
+
+    /// `fchmod(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fchmod(fd: i32, mode: u32) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match answer(st.fchmod(fd, mode)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `fchmodat(2)` (`AT_SYMLINK_NOFOLLOW` names the link itself).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fchmodat(path: *const u8, mode: u32, flag: i32) -> i32 {
+        wrap_unit(state(), path, |st, p| st.fchmodat(p, mode, flag))
+    }
+
+    /// `lchmod`'s row (the BSD word the C world still names).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_lchmod(path: *const u8, mode: u32) -> i32 {
+        wrap_unit(state(), path, |st, p| st.lchmod(p, mode))
+    }
+
+    /// `umask(2)`: the old mask is the answer.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_umask(mask: u32) -> u32 {
+        match state() {
+            Ok(st) => st.umask(mask),
+            Err(_) => 0o022,
+        }
+    }
+
+    /// `chown(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_chown(path: *const u8, uid: i32, gid: i32) -> i32 {
+        wrap_unit(state(), path, |st, p| st.chown(p, uid, gid))
+    }
+
+    /// `lchown(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_lchown(path: *const u8, uid: i32, gid: i32) -> i32 {
+        wrap_unit(state(), path, |st, p| st.lchown(p, uid, gid))
+    }
+
+    /// `fchown(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fchown(fd: i32, uid: i32, gid: i32) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match answer(st.fchown(fd, uid, gid)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `fchownat(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fchownat(path: *const u8, uid: i32, gid: i32, flag: i32) -> i32 {
+        wrap_unit(state(), path, |st, p| st.fchownat(p, uid, gid, flag))
+    }
+
+    /// `utimensat(2)`: `times` is the two-timespec row (NULL — the
+    /// current clock stamps both).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_utimensat(
+        path: *const u8,
+        times: *const crate::stat::Timespec,
+        flag: i32,
+    ) -> i32 {
+        let row = if times.is_null() {
+            None
+        } else {
+            // SAFETY: the C caller's two-timespec row (two elements —
+            // the NULL check above already refused the empty word).
+            let a = unsafe { &*times };
+            let m = unsafe { &*(times.add(1)) };
+            Some([(a.tv_sec, a.tv_nsec), (m.tv_sec, m.tv_nsec)])
+        };
+        wrap_unit(state(), path, |st, p| st.utimensat(p, row, flag))
+    }
+
+    /// `futimens(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_futimens(fd: i32, times: *const crate::stat::Timespec) -> i32 {
+        let row = if times.is_null() {
+            None
+        } else {
+            // SAFETY: the C caller's two-timespec row.
+            let t = unsafe { &*times };
+            let m = unsafe { &*(times.add(1)) };
+            Some([(t.tv_sec, t.tv_nsec), (m.tv_sec, m.tv_nsec)])
+        };
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match answer(st.futimens(fd, row)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `setxattr(2)` (flags: 0, `XATTR_CREATE` 1, `XATTR_REPLACE` 2).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_setxattr(
+        path: *const u8,
+        name: *const u8,
+        value: *const u8,
+        size: usize,
+        flags: i32,
+    ) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let v = if value.is_null() || size == 0 {
+            &[][..]
+        } else {
+            // SAFETY: the C caller's value, `size` bytes of it.
+            unsafe { core::slice::from_raw_parts(value, size) }
+        };
+        match (cstr(path), cstr(name)) {
+            (Some(p), Some(n)) => match answer(st.setxattr(p, n, v, flags)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            _ => {
+                set_errno(Errno::InVal.code());
+                -1
+            }
+        }
+    }
+
+    /// `getxattr(2)`: the value's byte count, or -1 (a missing name —
+    /// ENODATA; a too-small buffer — ERANGE's EINVAL-shaped word here).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getxattr(
+        path: *const u8,
+        name: *const u8,
+        buf: *mut u8,
+        size: usize,
+    ) -> isize {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match (cstr(path), cstr(name)) {
+            (Some(p), Some(n)) => match answer(st.getxattr(p, n)) {
+                Ok(v) => {
+                    if v.len() > size {
+                        set_errno(Errno::Range.code());
+                        return -1;
+                    }
+                    if !buf.is_null() && !v.is_empty() {
+                        // SAFETY: the C caller's buffer, `size` bytes of
+                        // it (size >= the value's length above).
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(v.as_ptr(), buf, v.len());
+                        }
+                    }
+                    v.len() as isize
+                }
+                Err(_) => -1,
+            },
+            _ => {
+                set_errno(Errno::InVal.code());
+                -1
+            }
+        }
+    }
+
+    /// `listxattr(2)`: the names' packed byte count (name NUL name NUL
+    /// …), or -1.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_listxattr(path: *const u8, list: *mut u8, size: usize) -> isize {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match cstr(path) {
+            Some(p) => match answer(st.listxattr(p)) {
+                Ok(names) => {
+                    let total: usize = names.iter().map(|n| n.len() + 1).sum();
+                    if total > size {
+                        set_errno(Errno::Range.code());
+                        return -1;
+                    }
+                    if !list.is_null() {
+                        // SAFETY: the C caller's buffer, `size` bytes of
+                        // it (size >= the total above).
+                        let out = unsafe { core::slice::from_raw_parts_mut(list, size) };
+                        let mut at = 0usize;
+                        for name in &names {
+                            let b = name.as_bytes();
+                            out[at..at + b.len()].copy_from_slice(b);
+                            out[at + b.len()] = 0;
+                            at += b.len() + 1;
+                        }
+                    }
+                    total as isize
+                }
+                Err(_) => -1,
+            },
+            None => {
+                set_errno(Errno::InVal.code());
+                -1
+            }
+        }
+    }
+
+    /// `removexattr(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_removexattr(path: *const u8, name: *const u8) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match (cstr(path), cstr(name)) {
+            (Some(p), Some(n)) => match answer(st.removexattr(p, n)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            _ => {
+                set_errno(Errno::InVal.code());
+                -1
+            }
+        }
+    }
+
+    /// `getcwd(2)`: the buffer, or NULL + errno.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getcwd(buf: *mut u8, size: usize) -> *mut u8 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return core::ptr::null_mut();
+            }
+        };
+        if buf.is_null() || size == 0 {
+            set_errno(Errno::InVal.code());
+            return core::ptr::null_mut();
+        }
+        // SAFETY: the C caller's buffer, `size` bytes of it.
+        let out = unsafe { core::slice::from_raw_parts_mut(buf, size) };
+        match answer(st.getcwd(out)) {
+            Ok(_) => buf,
+            Err(_) => core::ptr::null_mut(),
+        }
+    }
+
+    /// `getdents(2)`-shaped: the packed records' byte count (0 =
+    /// the end), or -1.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getdents(fd: i32, buf: *mut u8, size: usize) -> isize {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        if buf.is_null() && size > 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the C caller's buffer, `size` bytes of it.
+        let out = unsafe { core::slice::from_raw_parts_mut(buf, size) };
+        match answer(st.getdents(fd, out)) {
+            Ok(n) => n as isize,
+            Err(_) => -1,
+        }
+    }
+
+    // -- the memory row (the v11 word) ----------------------------------
+
+    /// `MAP_FAILED`'s own word — `(void *)-1`, exactly the C row.
+    const C_MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
+
+    /// The C `(void *)-1` word for the brk row's refusal.
+    const C_BRK_FAILED: *mut u8 = usize::MAX as *mut u8;
+
+    /// `mmap(2)`: the placed VA, `MAP_FAILED` + the errno word on
+    /// refusal. `PROT_*`/`MAP_*` are the `mem` module's own musl row.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_mmap(
+        addr: usize,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        off: usize,
+    ) -> *mut u8 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return C_MAP_FAILED;
+            }
+        };
+        match st.mmap(addr, len, prot, flags, fd, off as u64) {
+            Ok(va) => {
+                set_errno(0);
+                va as *mut u8
+            }
+            Err(e) => {
+                set_errno(e.code());
+                C_MAP_FAILED
+            }
+        }
+    }
+
+    /// `munmap(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_munmap(addr: usize, len: usize) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match answer(st.munmap(addr, len)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `mprotect(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_mprotect(addr: usize, len: usize, prot: i32) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match answer(st.mprotect(addr, len, prot)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `msync(2)` — the C+ word: a span inside a live mapping answers
+    /// the plain success (the anonymous shared frames ARE the mapping —
+    /// nothing to flush; `MS_*` rides accepted-and-inert); an
+    /// unmapped span answers `ENOMEM`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_msync(addr: usize, len: usize, flags: i32) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match answer(st.msync(addr, len, flags)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
+    /// `getpeername(2)`: the stream lane's peer word (the dial's or
+    /// the accept's own row — the C surface reads it back).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getpeername(
+        fd: i32,
+        addr: *mut crate::netsock::SockaddrIn,
+        _alen: usize,
+    ) -> i32 {
+        match state() {
+            Ok(st) => {
+                let Some(out) = (unsafe { addr.as_mut() }) else {
+                    set_errno(Errno::InVal.code());
+                    return -1;
+                };
+                match answer(st.getpeername(fd)) {
+                    Ok(Some((ip, port))) => {
+                        *out = crate::netsock::SockaddrIn::new(ip, port);
+                        0
+                    }
+                    Ok(None) => {
+                        set_errno(Errno::NoTConn.code());
+                        -1
+                    }
+                    Err(_) => -1,
+                }
+            }
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `getsockname(2)`: the lane's bound port word.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getsockname(
+        fd: i32,
+        addr: *mut crate::netsock::SockaddrIn,
+        _alen: usize,
+    ) -> i32 {
+        match state() {
+            Ok(st) => {
+                let Some(out) = (unsafe { addr.as_mut() }) else {
+                    set_errno(Errno::InVal.code());
+                    return -1;
+                };
+                match answer(st.getsockname(fd)) {
+                    Ok(port) => {
+                        *out = crate::netsock::SockaddrIn::new([0, 0, 0, 0], port as u16);
+                        0
+                    }
+                    Err(_) => -1,
+                }
+            }
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `brk(2)`: the new break, `(void *)-1` + `ENOMEM` on refusal.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_brk(addr: usize) -> *mut u8 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return C_BRK_FAILED;
+            }
+        };
+        match st.brk(addr) {
+            Ok(v) => {
+                set_errno(0);
+                v as *mut u8
+            }
+            Err(e) => {
+                set_errno(e.code());
+                C_BRK_FAILED
+            }
+        }
+    }
+
+    /// `sbrk(2)`: the OLD break on success, `(void *)-1` +
+    /// `ENOMEM` on refusal.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_sbrk(incr: isize) -> *mut u8 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return C_BRK_FAILED;
+            }
+        };
+        match st.sbrk(incr) {
+            Ok(v) => {
+                set_errno(0);
+                v as *mut u8
+            }
+            Err(e) => {
+                set_errno(e.code());
+                C_BRK_FAILED
+            }
+        }
+    }
+
+    // -- the malloc row: libmalloc's process heap ----------------------
+    //
+    // The heap is libmalloc's (one per process, shared with libc and
+    // Rust code, its own lock). These names stay for C code written
+    // against libposix; they only add the errno word.
+
+    fn alloc_answer(p: *mut u8) -> *mut u8 {
+        set_errno(if p.is_null() { Errno::NoMem.code() } else { 0 });
+        p
+    }
+
+    /// `malloc(3)`: `NULL` + `ENOMEM` the refusal word.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_malloc(size: usize) -> *mut u8 {
+        alloc_answer(libmalloc::global::malloc(size))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_calloc(n: usize, size: usize) -> *mut u8 {
+        alloc_answer(libmalloc::global::calloc(n, size))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_realloc(mem: *mut u8, size: usize) -> *mut u8 {
+        let p = libmalloc::global::realloc(mem, size);
+        if p.is_null() && size != 0 {
+            set_errno(Errno::NoMem.code());
+        } else {
+            set_errno(0);
+        }
+        p
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_free(mem: *mut u8) {
+        libmalloc::global::free(mem);
+    }
+
+    // As posix_spawn's: glibc owns this name on a host build (and its
+    // own 3-arg shape) — the export is the target's alone.
+    #[cfg_attr(target_os = "none", unsafe(no_mangle))]
+    pub extern "C" fn posix_memalign(align: usize, size: usize) -> *mut u8 {
+        alloc_answer(libmalloc::global::aligned_alloc(align, size))
+    }
+
+    /// `posix_memalign(3)`: `EINVAL` for an alignment that is not a
+    /// power of two at least `sizeof(void *)`, `ENOMEM` for a dry heap.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_posix_memalign(
+        memptr: *mut *mut u8,
+        align: usize,
+        size: usize,
+    ) -> i32 {
+        if memptr.is_null() || align < core::mem::size_of::<usize>() || !align.is_power_of_two() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let p = alloc_answer(libmalloc::global::aligned_alloc(align, size));
+        if p.is_null() {
+            return -1;
+        }
+        // SAFETY: the caller's out-pointer.
+        unsafe { *memptr = p };
+        0
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_malloc_usable_size(mem: *mut u8) -> usize {
+        libmalloc::global::usable_size(mem)
+    }
+
+    /// `mallopt`: the trim threshold only (this dlmalloc port has no
+    /// separate mmap threshold — `ENOSYS` for it).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_mallopt(mmap_threshold: usize, trim_threshold: usize) -> i32 {
+        if mmap_threshold != 0 {
+            set_errno(Errno::NoSys.code());
+            return -1;
+        }
+        if trim_threshold != 0 {
+            libmalloc::global::set_trim_threshold(trim_threshold);
+        }
+        set_errno(0);
+        0
+    }
+
+    /// The unit-return row's shared shape (unlink/mkdir/rmdir/chdir).
+    fn wrap_unit(
+        st: Result<&'static mut TargetPosix, i32>,
+        path: *const u8,
+        f: impl FnOnce(&mut TargetPosix, &str) -> Result<(), Errno>,
+    ) -> i32 {
+        let st = match st {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match cstr(path) {
+            Some(p) => match answer(f(st, p)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            None => {
+                set_errno(Errno::InVal.code());
+                -1
+            }
+        }
+    }
+
+    /// The stat row's shared shape.
+    fn wrap_stat(
+        st: Result<&'static mut TargetPosix, i32>,
+        path: *const u8,
+        out: *mut crate::stat::Stat,
+        f: impl FnOnce(
+            &mut TargetPosix,
+            &str,
+            &mut crate::stat::Stat,
+        ) -> Result<(), Errno>,
+    ) -> i32 {
+        let st = match st {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        if out.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let Some(p) = cstr(path) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        // SAFETY: the C caller's stat buffer (the musl layout's own
+        // shape — 144 bytes of it).
+        let o = unsafe { &mut *out };
+        match answer(f(st, p, o)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The readdir cookie — the server's own word, linked (never mirrored:
+// hlfs::sip::siphash13 with the server's fixed key; a resumed listing
+// depends on the identity staying identical, so the seam links the
+// same implementation the server links).
+// ---------------------------------------------------------------------------
+
+/// The listing cookie of a name (the resume anchor — the same word
+/// srv-fs's `readdir_cookie` builds; the mirror rule does not apply
+/// here because there is no mirror: one implementation, two linkers).
+pub fn server_readdir_cookie(name: &str) -> u64 {
+    let key: [u8; 16] = [
+        0x4d, 0x49, 0x4d, 0x4f, 0x5a, 0x2d, 0x72, 0x65, 0x61, 0x64, 0x64, 0x69, 0x72, 0x2d,
+        0x63, 0x6b,
+    ];
+    match hlfs::sip::siphash13(&key, name.as_bytes()) {
+        0 | u64::MAX => 1,
+        c => c,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The linked cookie is the server's own word (the same
+    /// implementation, the same key — the integration battery drives
+    /// the resumed listings end to end).
+    #[test]
+    fn the_cookie_is_the_servers_own_word() {
+        let a = server_readdir_cookie("mimoza");
+        let b = server_readdir_cookie("mimoza");
+        assert_eq!(a, b);
+        assert_ne!(server_readdir_cookie("a"), server_readdir_cookie("b"));
+    }
+}

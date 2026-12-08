@@ -1,0 +1,37 @@
+[package]
+name = "srv-perm"
+version = "0.1.0"
+edition.workspace = true
+description = "SRV.Perm — the authorization server (docs/servers.md §14, the iter-14 loader split): the signature gate the loader consults per launch — PM_OP_AUTHORIZE over the conveyed permgate record (image digest ‖ manifest digest ‖ signature), the Ed25519 verdict before the loader's first map, the key custody (`perm.key.w0..w3` facts, `perm.signcheck`'s documented dev mode). The loading half of the old monolith is SRV.Exec's now."
+
+[features]
+# The bare-metal server binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = []
+
+[[bin]]
+name = "srv-perm"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+# The protocol's words (the AUTHORIZE op, the verdict words, the
+# refusal row) plus the gate's brand.
+permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
+# The verdict machinery itself: the frame record, the local gate, the
+# dev key — the shared half both sides of the split speak.
+permgate = { package = "mimoza-permgate", path = "../../abi/permgate" }
+# The userspace funnel: the typed wrappers and the ABI constants —
+# the real adapters' only dependency.
+nomad = { package = "libnomad", path = "../../libnomad" }
+
+# The v5 boot variables: the config channel's frozen reader (the
+# module-window VarTable the loader bakes) — host and target alike
+# (bootcfg is `no_std`; srv-fs and srv-dev read it on target too).
+boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }
+
+[dev-dependencies]
+# The host tests' sidecar signing (the KeyPair identity the verdicts
+# check against) and the digest half.
+ed25519-compact = { version = "2", default-features = false }
+sha2 = { version = "0.10", default-features = false }

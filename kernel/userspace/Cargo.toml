@@ -1,0 +1,18 @@
+[workspace]
+# userspace — отдельный cargo-workspace (как bootloader — отдельный zig-проект):
+# юзерспейс-крейты не собираются в no_std-дерево ядра, но живут в том же
+# дереве репозитория. resolver 3 — edition 2024.
+resolver = "3"
+members = ["libuserspace", "init"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+# Профили — ТОЛЬКО из корня workspace (профили non-root members cargo
+# игнорирует); panic=abort обязателен для freestanding-цели без std.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

@@ -1,0 +1,326 @@
+//! Суперблок тома (§4.2). Три копии: A (LBA 0), C (vol/2), B (vol−1);
+//! монтируется валидная с наибольшим `generation`.
+
+use crate::consts::*;
+use crate::err::{HlfsError, HlfsResult};
+use crate::format::{check_crc, check_zero, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, seal_crc};
+
+pub const SB_OFF_INCOMPAT: usize = 8;
+pub const SB_OFF_RO_COMPAT: usize = 12;
+pub const SB_OFF_COMPAT: usize = 16;
+pub const SB_OFF_UUID: usize = 20;
+pub const SB_OFF_VOL_BLOCKS: usize = 36;
+pub const SB_OFF_AG_SIZE: usize = 44;
+pub const SB_OFF_JOURNAL_OFF: usize = 52;
+pub const SB_OFF_JOURNAL_LEN: usize = 60;
+pub const SB_OFF_OBJ_ROOT: usize = 68;
+pub const SB_OFF_ROOT_OID: usize = 76;
+pub const SB_OFF_GENERATION: usize = 84;
+pub const SB_OFF_MOUNT_COUNT: usize = 88;
+pub const SB_OFF_STATE: usize = 92;
+pub const SB_OFF_OID_NEXT: usize = 96;
+pub const SB_OFF_CLUSTER_CAP: usize = 104;
+pub const SB_OFF_AG_COUNT: usize = 108;
+pub const SB_OFF_SB_C_LBA: usize = 112;
+pub const SB_RSV_BEGIN: usize = 120;
+
+#[derive(Debug, Clone)]
+pub struct Superblock {
+    pub incompat: u32,
+    pub ro_compat: u32,
+    pub compat: u32,
+    pub uuid: [u8; 16],
+    pub vol_blocks: u64,
+    pub ag_size: u64,
+    pub journal_off: u64,
+    pub journal_len: u64,
+    pub obj_root: u64,
+    pub root_oid: u64,
+    pub generation: u32,
+    pub mount_count: u32,
+    pub state: u32,
+    pub oid_next: u64,
+    pub cluster_cap: u32,
+    pub ag_count: u32,
+    pub sb_c_lba: u64,
+}
+
+impl Default for Superblock {
+    fn default() -> Self {
+        Superblock {
+            incompat: 0,
+            ro_compat: 0,
+            compat: 0,
+            uuid: [0u8; 16],
+            vol_blocks: 0,
+            ag_size: ag_default_blocks(),
+            journal_off: JOURNAL_OFF,
+            journal_len: JOURNAL_DEFAULT_BLOCKS,
+            obj_root: 0,
+            root_oid: OID_ROOT,
+            generation: 1,
+            mount_count: 0,
+            state: SB_CLEAN,
+            oid_next: OID_FIRST_FREE,
+            cluster_cap: CLUSTER_CAP_DEFAULT,
+            ag_count: 1,
+            sb_c_lba: 0,
+        }
+    }
+}
+
+impl Superblock {
+    /// Упаковать в блок 4096 (с CRC).
+    pub fn pack_into(&self, buf: &mut [u8; BLK]) {
+        buf.fill(0);
+        put_u32(buf, 0, MAGIC_HLFS);
+        put_u16(buf, 4, FMT);
+        put_u16(buf, 6, KIND_SUPER);
+        put_u32(buf, SB_OFF_INCOMPAT, self.incompat);
+        put_u32(buf, SB_OFF_RO_COMPAT, self.ro_compat);
+        put_u32(buf, SB_OFF_COMPAT, self.compat);
+        buf[SB_OFF_UUID..SB_OFF_UUID + 16].copy_from_slice(&self.uuid);
+        put_u64(buf, SB_OFF_VOL_BLOCKS, self.vol_blocks);
+        put_u64(buf, SB_OFF_AG_SIZE, self.ag_size);
+        put_u64(buf, SB_OFF_JOURNAL_OFF, self.journal_off);
+        put_u64(buf, SB_OFF_JOURNAL_LEN, self.journal_len);
+        put_u64(buf, SB_OFF_OBJ_ROOT, self.obj_root);
+        put_u64(buf, SB_OFF_ROOT_OID, self.root_oid);
+        put_u32(buf, SB_OFF_GENERATION, self.generation);
+        put_u32(buf, SB_OFF_MOUNT_COUNT, self.mount_count);
+        put_u32(buf, SB_OFF_STATE, self.state);
+        put_u64(buf, SB_OFF_OID_NEXT, self.oid_next);
+        put_u32(buf, SB_OFF_CLUSTER_CAP, self.cluster_cap);
+        put_u32(buf, SB_OFF_AG_COUNT, self.ag_count);
+        put_u64(buf, SB_OFF_SB_C_LBA, self.sb_c_lba);
+        seal_crc(buf);
+    }
+
+    /// Разобрать блок 4096. Fail-closed: магия, fmt, kind, CRC, резервы,
+    /// границы геометрии.
+    pub fn parse(buf: &[u8; BLK]) -> HlfsResult<Superblock> {
+        if get_u32(buf, 0) != MAGIC_HLFS {
+            return Err(HlfsError::Corrupt("superblock: bad magic".into()));
+        }
+        if get_u16(buf, 4) != FMT {
+            return Err(HlfsError::Corrupt(alloc::format!(
+                "superblock: fmt {:#x} != {FMT:#x}",
+                get_u16(buf, 4)
+            )));
+        }
+        if get_u16(buf, 6) != KIND_SUPER {
+            return Err(HlfsError::Corrupt("superblock: bad kind".into()));
+        }
+        if !check_crc(buf) {
+            return Err(HlfsError::Corrupt("superblock: CRC mismatch".into()));
+        }
+        check_zero(&buf[SB_RSV_BEGIN..BLK - 4], "superblock reserve")?;
+        let sb = Superblock {
+            incompat: get_u32(buf, SB_OFF_INCOMPAT),
+            ro_compat: get_u32(buf, SB_OFF_RO_COMPAT),
+            compat: get_u32(buf, SB_OFF_COMPAT),
+            uuid: {
+                let mut u = [0u8; 16];
+                u.copy_from_slice(&buf[SB_OFF_UUID..SB_OFF_UUID + 16]);
+                u
+            },
+            vol_blocks: get_u64(buf, SB_OFF_VOL_BLOCKS),
+            ag_size: get_u64(buf, SB_OFF_AG_SIZE),
+            journal_off: get_u64(buf, SB_OFF_JOURNAL_OFF),
+            journal_len: get_u64(buf, SB_OFF_JOURNAL_LEN),
+            obj_root: get_u64(buf, SB_OFF_OBJ_ROOT),
+            root_oid: get_u64(buf, SB_OFF_ROOT_OID),
+            generation: get_u32(buf, SB_OFF_GENERATION),
+            mount_count: get_u32(buf, SB_OFF_MOUNT_COUNT),
+            state: get_u32(buf, SB_OFF_STATE),
+            oid_next: get_u64(buf, SB_OFF_OID_NEXT),
+            cluster_cap: get_u32(buf, SB_OFF_CLUSTER_CAP),
+            ag_count: get_u32(buf, SB_OFF_AG_COUNT),
+            sb_c_lba: get_u64(buf, SB_OFF_SB_C_LBA),
+        };
+        sb.validate()?;
+        Ok(sb)
+    }
+
+    /// Геометрия и лимиты (приложение A).
+    fn validate(&self) -> HlfsResult<()> {
+        if self.vol_blocks == 0 || self.vol_blocks * BLK as u64 > MAX_VOLUME_BYTES {
+            return Err(HlfsError::Corrupt(alloc::format!(
+                "superblock: vol_blocks {}",
+                self.vol_blocks
+            )));
+        }
+        if self.journal_off != JOURNAL_OFF {
+            return Err(HlfsError::Corrupt("superblock: journal_off".into()));
+        }
+        if self.journal_len < 8 || self.journal_off + self.journal_len >= self.vol_blocks {
+            return Err(HlfsError::Corrupt("superblock: journal region".into()));
+        }
+        if self.ag_size < 1024 {
+            return Err(HlfsError::Corrupt("superblock: ag_size".into()));
+        }
+        if self.ag_count == 0
+            || ((self.ag_count as u64)
+                .checked_mul(self.ag_size as u64)
+                .is_none_or(|total| total > self.vol_blocks.saturating_mul(2)))
+        {
+            return Err(HlfsError::Corrupt("superblock: ag_count".into()));
+        }
+        if self.obj_root == 0 || self.obj_root >= self.vol_blocks {
+            return Err(HlfsError::Corrupt("superblock: obj_root".into()));
+        }
+        if self.root_oid != OID_ROOT {
+            return Err(HlfsError::Corrupt("superblock: root_oid".into()));
+        }
+        if self.oid_next < OID_FIRST_FREE || self.oid_next > MAX_OBJECTS * 4 {
+            return Err(HlfsError::Corrupt("superblock: oid_next".into()));
+        }
+        if !cluster_cap_valid(self.cluster_cap) {
+            return Err(HlfsError::Corrupt("superblock: cluster_cap".into()));
+        }
+        if self.state > SB_DIRTY {
+            return Err(HlfsError::Corrupt("superblock: state".into()));
+        }
+        if self.sb_c_lba != self.vol_blocks / 2 {
+            return Err(HlfsError::Corrupt("superblock: sb_c_lba".into()));
+        }
+        Ok(())
+    }
+
+    /// Позиции трёх копий: (A, C, B).
+    pub fn copies(vol_blocks: u64) -> (u64, u64, u64) {
+        (0, vol_blocks / 2, vol_blocks - 1)
+    }
+}
+
+/// Суперблок журнала `HLJ1` (§4.9). Поколение — поколение суперблока
+/// тома на момент сброса журнала; `head == tail` — журнал пуст.
+/// M0-образы имеют head=tail=0: воспринимается как «пусто, легаси» и
+/// нормализуется при первом коммите M2.
+pub mod journal_sb {
+    use super::*;
+
+    pub struct JournalSb {
+        pub generation: u32,
+        pub state: u32,
+        pub head: u64,
+        pub tail: u64,
+        /// Номер следующей транзакции (монотонный, §4.9).
+        pub txn_next: u64,
+    }
+
+    impl JournalSb {
+        pub fn empty(generation: u32) -> Self {
+            JournalSb {
+                generation,
+                state: JOURNAL_EMPTY,
+                head: 0,
+                tail: 0,
+                txn_next: 1,
+            }
+        }
+
+        pub fn pack_into(&self, buf: &mut [u8; BLK]) {
+            buf.fill(0);
+            put_u32(buf, 0, MAGIC_HLJ1);
+            put_u16(buf, 4, FMT);
+            put_u16(buf, 6, KIND_SUPER);
+            put_u32(buf, 8, self.generation);
+            put_u32(buf, 12, self.state);
+            put_u64(buf, 16, self.head);
+            put_u64(buf, 24, self.tail);
+            put_u64(buf, 32, self.txn_next);
+            seal_crc(buf);
+        }
+
+        pub fn parse(buf: &[u8; BLK]) -> HlfsResult<JournalSb> {
+            if get_u32(buf, 0) != MAGIC_HLJ1 {
+                return Err(HlfsError::Corrupt("journal sb: bad magic".into()));
+            }
+            if get_u16(buf, 4) != FMT {
+                return Err(HlfsError::Corrupt("journal sb: fmt".into()));
+            }
+            if !check_crc(buf) {
+                return Err(HlfsError::Corrupt("journal sb: CRC".into()));
+            }
+            check_zero(&buf[40..BLK - 4], "journal sb reserve")?;
+            let state = get_u32(buf, 12);
+            if state > JOURNAL_ACTIVE {
+                return Err(HlfsError::Corrupt("journal sb: state".into()));
+            }
+            Ok(JournalSb {
+                generation: get_u32(buf, 8),
+                state,
+                head: get_u64(buf, 16),
+                tail: get_u64(buf, 24),
+                txn_next: get_u64(buf, 32),
+            })
+        }
+    }
+}
+
+/// Заголовок группы выделения `HLA1` (§4.8). Корни деревьев свободного
+/// места: `free_root` — B+tree по LBA (HLAL), `free_size_root` — B+tree по
+/// (размер, LBA) (HLAS); `refcount_root` — дерево счётчиков ссылок для
+/// SHARED (M3+, 0 = нет). M0-образы: все корни 0 — образ без аллокатора.
+pub mod ag_header {
+    use super::*;
+
+    pub struct AgHeader {
+        pub ag_index: u32,
+        pub ag_base: u64,
+        /// Корень B+tree свободного места по LBA (HLAL).
+        pub free_root: u64,
+        /// Корень B+tree по (размер, LBA) (HLAS).
+        pub free_size_root: u64,
+        /// Корень дерева счётчиков ссылок SHARED (зарезервировано, M3+).
+        pub refcount_root: u64,
+    }
+
+    impl AgHeader {
+        pub fn pack_into(&self, buf: &mut [u8; BLK]) {
+            buf.fill(0);
+            put_u32(buf, 0, MAGIC_HLA1);
+            put_u16(buf, 4, FMT);
+            put_u16(buf, 6, KIND_SUPER);
+            put_u32(buf, 8, self.ag_index);
+            put_u64(buf, 16, self.ag_base);
+            put_u64(buf, 24, self.free_root);
+            put_u64(buf, 32, self.free_size_root);
+            put_u64(buf, 40, self.refcount_root);
+            seal_crc(buf);
+        }
+
+        pub fn parse(buf: &[u8; BLK], at_lba: u64) -> HlfsResult<AgHeader> {
+            if get_u32(buf, 0) != MAGIC_HLA1 {
+                return Err(HlfsError::Corrupt(alloc::format!(
+                    "AG header @{at_lba}: bad magic"
+                )));
+            }
+            if get_u16(buf, 4) != FMT {
+                return Err(HlfsError::Corrupt("AG header: fmt".into()));
+            }
+            if !check_crc(buf) {
+                return Err(HlfsError::Corrupt(alloc::format!(
+                    "AG header @{at_lba}: CRC"
+                )));
+            }
+            check_zero(&buf[12..16], "AG header rsv")?;
+            check_zero(&buf[48..BLK - 4], "AG header reserve")?;
+            let h = AgHeader {
+                ag_index: get_u32(buf, 8),
+                ag_base: get_u64(buf, 16),
+                free_root: get_u64(buf, 24),
+                free_size_root: get_u64(buf, 32),
+                refcount_root: get_u64(buf, 40),
+            };
+            if h.ag_base != at_lba {
+                return Err(HlfsError::Corrupt(alloc::format!(
+                    "AG header @{at_lba}: self_lba mismatch ({})",
+                    h.ag_base
+                )));
+            }
+            Ok(h)
+        }
+    }
+}

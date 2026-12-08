@@ -1,0 +1,22 @@
+[package]
+name = "mimoza-libmalloc"
+version = "0.1.0"
+edition.workspace = true
+description = "libmalloc — the process heap: dlmalloc over the kernel's frame verbs (MEM_ALLOC/MEM_MAP/MEM_UNMAP/CAP_DESTROY_OWNED) in an arena of its own. The ISO C allocation functions (malloc, calloc, realloc, free, aligned_alloc, free_sized, free_aligned_sized) and a Rust GlobalAlloc over the same heap. Split out of libposix (2026-12-08) so libc, libposix and Rust programs share one heap."
+
+[lib]
+name = "libmalloc"
+
+[features]
+# Export the C symbols (malloc, free, ...). On by default; a Rust-only
+# program that must not own those names turns it off.
+default = ["c-abi"]
+c-abi = []
+rustc-dep-of-std = ["dep:core", "dlmalloc/rustc-dep-of-std", "nomad/rustc-dep-of-std"]
+
+[dependencies]
+dlmalloc = { path = "../vendor/dlmalloc" }
+nomad = { package = "libnomad", path = "../libnomad" }
+
+[target.'cfg(target_os = "nomad")'.dependencies]
+core = { package = "rustc-std-workspace-core", version = "1.0", optional = true }

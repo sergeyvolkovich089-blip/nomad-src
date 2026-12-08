@@ -1,0 +1,217 @@
+//! [`Link`] on the nomad kernel's syscalls.
+//!
+//! * sends: `IPC_TRY_SEND` (with cap-in-message `COPY`/`TRANSFER`);
+//! * receives: `IPC_RECV` / `IPC_TRY_RECV` with a one-slot cap buffer;
+//! * channels: `IPC_CHANNEL_CREATE`, senders: `CAP_MINT` (WRITE|TRANSFER
+//!   plus the badge);
+//! * frames: `MEM_ALLOC` from the process pool, `MEM_MAP`/`MEM_UNMAP` in
+//!   this process's address space at addresses from a [`VaArena`];
+//! * the frame's real size: `CAP_INFO` — for a frame range the kernel
+//!   reports the page count in bits 32.. of the status word.
+//!
+//! The library never trusts a page count a peer announces: mapping a
+//! frame first asks the kernel how big it really is, because `MEM_MAP`
+//! maps the whole range and a lie would map over neighbouring windows.
+
+use alloc::vec::Vec;
+
+use super::{Convey, Envelope, Link, LinkError, Mapped};
+use nomad::SysResult;
+use nomad::abi::{CapKind, code};
+use nomad::cap::{self, CapHandle, Rights};
+use nomad::caps::Cap;
+use nomad::{ipc, mem};
+
+/// A first-fit allocator of virtual windows inside `[base, ceiling)`.
+pub struct VaArena {
+    frontier: usize,
+    ceiling: usize,
+    free: Vec<(usize, usize)>,
+}
+
+impl VaArena {
+    /// An arena over `[base, ceiling)` (page aligned).
+    pub fn new(base: usize, ceiling: usize) -> Self {
+        VaArena { frontier: base, ceiling, free: Vec::new() }
+    }
+
+    /// Reserve `len` bytes (page multiple), leaving one guard page after.
+    pub fn take(&mut self, len: usize) -> Option<usize> {
+        let span = len + 4096;
+        if let Some(i) = self.free.iter().position(|&(_, l)| l >= span) {
+            let (va, l) = self.free[i];
+            if l == span {
+                self.free.swap_remove(i);
+            } else {
+                self.free[i] = (va + span, l - span);
+            }
+            return Some(va);
+        }
+        let va = self.frontier;
+        let end = va.checked_add(span)?;
+        if end > self.ceiling {
+            return None;
+        }
+        self.frontier = end;
+        Some(va)
+    }
+
+    /// Return a window from [`VaArena::take`].
+    pub fn give_back(&mut self, va: usize, len: usize) {
+        self.free.push((va, len + 4096));
+    }
+}
+
+/// The real link.
+pub struct NomadLink {
+    /// The memory pool frames come from, and its kind.
+    pub pool: Cap,
+    /// This process's own address-space cap.
+    pub aspace: Cap,
+    /// Where windows go.
+    pub arena: VaArena,
+    /// Kernel channel capacity for new channels (power of two).
+    pub channel_capacity: usize,
+}
+
+/// `CAP_INFO` status bit where a frame range's page count starts.
+pub const FRAME_PAGES_SHIFT: u32 = 32;
+
+fn err(code: u32) -> LinkError {
+    match code {
+        code::IPC_WOULD_BLOCK => LinkError::WouldBlock,
+        code::IPC_CLOSED => LinkError::Closed,
+        c => LinkError::Kernel(c),
+    }
+}
+
+fn ok(r: SysResult) -> Result<usize, LinkError> {
+    match r {
+        SysResult::Ok(v) => Ok(v),
+        SysResult::Err(c) => Err(err(c)),
+    }
+}
+
+impl NomadLink {
+    pub fn new(pool: Cap, aspace: Cap, arena: VaArena) -> Self {
+        NomadLink { pool, aspace, arena, channel_capacity: 256 }
+    }
+}
+
+impl Link for NomadLink {
+    fn try_send(&mut self, door: Cap, word: u64, cap: Option<(Cap, Convey)>) -> Result<(), LinkError> {
+        let r = match cap {
+            None => ipc::ipc_try_send(door.handle(), door.kind(), word as usize),
+            Some((c, how)) => ipc::ipc_try_send_cap(
+                door.handle(),
+                door.kind(),
+                word as usize,
+                c.handle(),
+                c.kind(),
+                how == Convey::Copy,
+            ),
+        };
+        ok(r).map(|_| ())
+    }
+
+    fn send(&mut self, door: Cap, word: u64, cap: Option<(Cap, Convey)>) -> Result<(), LinkError> {
+        let r = match cap {
+            None => ipc::ipc_send(door.handle(), door.kind(), word as usize),
+            Some((c, how)) => ipc::ipc_send_cap(
+                door.handle(),
+                door.kind(),
+                word as usize,
+                c.handle(),
+                c.kind(),
+                how == Convey::Copy,
+            ),
+        };
+        ok(r).map(|_| ())
+    }
+
+    fn recv(&mut self, inbox: Cap, block: bool) -> Result<Option<Envelope>, LinkError> {
+        // [count, handle]: one cap per kernel message.
+        let mut buf = [0usize; 2];
+        let (r, badge) = if block {
+            ipc::ipc_recv_buf(inbox.handle(), inbox.kind(), buf.as_mut_ptr() as usize, buf.len())
+        } else {
+            ipc::ipc_try_recv_buf(inbox.handle(), inbox.kind(), buf.as_mut_ptr() as usize, buf.len())
+        };
+        let word = match r {
+            SysResult::Ok(v) => v as u64,
+            SysResult::Err(code::IPC_WOULD_BLOCK) if !block => return Ok(None),
+            SysResult::Err(c) => return Err(err(c)),
+        };
+        let cap = (buf[0] >= 1).then(|| Cap::reference(buf[1]));
+        Ok(Some(Envelope { word, badge, cap }))
+    }
+
+    fn create_channel(&mut self) -> Result<Cap, LinkError> {
+        ok(ipc::ipc_channel_create(self.channel_capacity)).map(Cap::owned)
+    }
+
+    fn mint_sender(&mut self, chan: Cap, badge: u64) -> Result<Cap, LinkError> {
+        let rights = Rights::WRITE.union(Rights::TRANSFER);
+        ok(cap::cap_mint(chan.handle(), chan.kind(), rights, badge as usize)).map(Cap::reference)
+    }
+
+    fn alloc_frame(&mut self, order: usize) -> Result<Cap, LinkError> {
+        ok(mem::mem_alloc_kind(self.pool.handle(), self.pool.kind(), order)).map(Cap::owned)
+    }
+
+    fn frame_pages(&mut self, frame: Cap) -> Result<usize, LinkError> {
+        let mut buf = [0u8; 32];
+        ok(cap::cap_info(frame.handle(), frame.kind(), buf.as_mut_ptr() as usize, buf.len()))?;
+        let info = cap::parse_cap_info(&buf);
+        if info.object_type != cap::kobj::FRAME_RANGE as u64 {
+            return Err(LinkError::Kernel(code::BAD_ARGUMENT));
+        }
+        let pages = (info.status >> FRAME_PAGES_SHIFT) as usize;
+        if pages == 0 {
+            // A kernel without the frame-size report.
+            return Err(LinkError::Kernel(code::BAD_ARGUMENT));
+        }
+        Ok(pages)
+    }
+
+    fn map(&mut self, frame: Cap, pages: usize, writable: bool) -> Result<Mapped, LinkError> {
+        let len = pages.checked_mul(4096).ok_or(LinkError::Kernel(code::BAD_ARGUMENT))?;
+        let va = self.arena.take(len).ok_or(LinkError::Kernel(code::BAD_ARGUMENT))?;
+        let rights = if writable { Rights::READ.union(Rights::WRITE) } else { Rights::READ };
+        if let Err(e) = ok(mem::mem_map(frame.handle(), frame.kind(), self.aspace.handle(), self.aspace.kind(), va, rights)) {
+            self.arena.give_back(va, len);
+            return Err(e);
+        }
+        Ok(Mapped { base: va as *mut u8, len })
+    }
+
+    fn unmap(&mut self, m: Mapped) {
+        let va = m.base as usize;
+        let _ = mem::mem_unmap_kind(self.aspace.handle(), self.aspace.kind(), va, m.len);
+        self.arena.give_back(va, m.len);
+    }
+
+    fn release(&mut self, c: Cap) {
+        let h: CapHandle = c.handle();
+        let _ = match c.kind() {
+            CapKind::Owned => cap::cap_destroy_owned(h),
+            CapKind::Ref => cap::cap_destroy(h),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arena_reuses_and_guards() {
+        let mut a = VaArena::new(0x1000_0000, 0x1001_0000);
+        let x = a.take(0x2000).unwrap();
+        let y = a.take(0x1000).unwrap();
+        assert_eq!(y, x + 0x3000, "one guard page between windows");
+        a.give_back(x, 0x2000);
+        assert_eq!(a.take(0x1000), Some(x));
+        assert!(a.take(0x10_0000).is_none());
+    }
+}

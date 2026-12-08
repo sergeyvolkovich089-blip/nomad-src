@@ -1,0 +1,13 @@
+[package]
+name = "mimoza-sign"
+version = "0.1.0"
+edition.workspace = true
+description = "The ESP inventory signer (host tool): refresh walks esp/mimoza, hashes every payload (SHA-256), emits manifest.json; sign produces the detached Ed25519 manifest.sig with the dev key (sign/dev.key — the compiled-in pubkey). generate mints a fresh dev keypair."
+
+[[bin]]
+name = "mimoza-sign"
+path = "src/main.rs"
+
+[dependencies]
+ed25519-compact = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"

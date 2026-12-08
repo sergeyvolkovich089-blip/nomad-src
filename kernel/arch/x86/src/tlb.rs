@@ -1,0 +1,612 @@
+//! Межпроцессорный TLB-shootdown (шаг 15, план §3.3/3.6.6).
+//!
+//! `VirtualMemory::flush` инвалидирует TLB ТОЛЬКО текущего ядра; когда
+//! умирающее отображение принадлежит AS, загруженному на других ядрах
+//! (чужой vspace при ревокации живому процессу, многопоточный
+//! MEM_UNMAP), их записи TLB остаются живыми — доступ к снятой
+//! странице продолжает работать (доступ к освобождённой памяти на
+//! уровне MMU). Директива шага 15: «TLB-shootdown (поставь qemu)» —
+//! механика «переиспользовать wake_ipi, не изобретать» (план 3.6.6).
+//!
+//! # Протокол (seqlock-запрос + пер-CPU подтверждение)
+//!
+//! * Глобальный слот запроса: `(root, va, len)` под нечётным `epoch`
+//!   (запись), публикация — чётным `epoch` (стабильно).
+//! * Отправитель: заполняет слот, шлёт IPI вектором [`TLB_VECTOR`]
+//!   всем прочим ONLINE-ядрам, локально инвалидирует сам (invlpg).
+//! * Обработчик на приёмнике: читает чётный `epoch`, если собственный
+//!   CR3 совпадает с корнем запроса — инвалидирует `[va, va+len)`;
+//!   штампует `APPLIED[cpu] = epoch`. IPI LAPIC коалесцируются: один
+//!   доставленный вектор обрабатывает запрос ПОСЛЕДНЕГО epoch и штампует
+//!   его — счётчиков «ожидаемых доставок» нет, поэтому коалесценция
+//!   безопасна.
+//! * Барьер отправителя ([`shootdown_barrier`]): ждать, пока каждое
+//!   прочее online-ядро не проштампует `APPLIED[cpu] >= epoch`.
+//!   Приёмник берёт только атомики + invlpg.
+//!
+//! # Ожидание без ack-интеррупта: кто отвечает с IF=0
+//!
+//! Тело сисколла и обработчики прерываний исполняются с IF=0 (SFMASK
+//! гасит IF на входе в `syscall`). Прежняя формулировка «отправитель
+//! спин-ждёт с IF=1» была неверна: ядро, крутящееся в ядре, IPI не
+//! принимает. Поэтому (правка 2026-12-07) каждая точка ожидания с IF=0
+//! сама обслуживает запросы:
+//!
+//! * барьер — на каждой итерации ([`shootdown_barrier`]): два
+//!   одновременных барьера подтверждают друг друга;
+//! * спин на ядерном локе (`ksync::Mutex`/`RwLock`) — через хук
+//!   [`service_pending`], пока хоть один барьер ждёт: держатель лока,
+//!   ждущий барьер, не блокируется ядрами, ждущими этот лок.
+//!
+//! Без подтверждения остаётся только ядро в длинной IF=0-секции, не
+//! ждущее ни лока, ни барьера; такие секции коротки по конвенции
+//! (locking.md task_manager). Правило «барьер — вне локов» остаётся
+//! хорошей практикой (держатель не задерживает других на время
+//! барьера), но больше не условие отсутствия дедлока.
+//!
+//! # Конфигурация
+//!
+//! CPU-число и online-маску выставляет boot ядра ([`set_cpu_count`],
+//! [`set_online`]): BSP — до включения SMP; каждый AP — своим
+//! `ap_init` до входа в диспетчер. До старта AP broadcast уходит в
+//! «никому», барьер проходит мгновенно (online-маска = BSP).
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+#[cfg(not(test))]
+use x86_64::instructions::tlb;
+#[cfg(not(test))]
+use x86_64::VirtAddr;
+
+use system_types::traits::irq::{IpiHandler, IrqId, LocalIntc as _};
+
+use crate::regs;
+
+/// Вектор IPI shootdown: под WAKE (0xFB), рядом с таймером (0x40).
+pub const TLB_VECTOR: usize = 0xFA;
+/// Тот же вектор в формате IRQ-диспетчера (u8).
+pub const TLB_VECTOR_U8: u8 = 0xFA;
+
+/// Максимум ядер конфигурации (APPLIED-массив — статик).
+const MAX_CPUS: usize = 64;
+
+/// Число CPU (bootinfo; BSP до SMP-гейта, AP — ap_init).
+static CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
+
+/// Online-маска (бит на CPU): AP ставит свой бит последним действием
+/// своей инициализации — до этого IPI ему не шлют и барьер его не ждёт.
+static ONLINE: AtomicU64 = AtomicU64::new(1); // BSP online с рождения
+
+/// Поколение запроса: нечётное — запись, чётное — стабильно.
+static GEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Сериализация издателей: два параллельных `broadcast_flush` (unmap
+/// чужих процессов на разных ядрах) обязаны идти строго
+/// «нечётное-запись / чётное-публикация» подряд, иначе чётный epoch
+/// увидел бы чужие поля. Спин — издатели редки (unmap/ревокация).
+static REQ_LOCK: ksync::Mutex<()> = ksync::Mutex::new(());
+
+/// Корень AS запроса (CR3; сравнение после маскирования битов PCID).
+static REQ_ROOT: AtomicU64 = AtomicU64::new(0);
+/// Диапазон запроса.
+static REQ_VA: AtomicU64 = AtomicU64::new(0);
+static REQ_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// Пер-CPU штамп применённого поколения: `APPLIED[cpu] >= epoch` — ядро
+/// гарантированно обработало запрос `epoch` (и все более ранние).
+static APPLIED: [AtomicUsize; MAX_CPUS] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const Z: AtomicUsize = AtomicUsize::new(0);
+    [Z; MAX_CPUS]
+};
+
+/// Число CPU конфигурации (kmain из bootinfo).
+pub fn set_cpu_count(n: usize) {
+    let n = n.clamp(1, MAX_CPUS);
+    CPU_COUNT.store(n, Ordering::Release);
+}
+
+/// AP дошёл до диспетчера: с этого момента ему шлют shootdown-IPI.
+pub fn set_online(cpu: u32) {
+    if (cpu as usize) < MAX_CPUS {
+        ONLINE.fetch_or(1 << cpu, Ordering::AcqRel);
+    }
+}
+
+/// Собственный CPU (номер GS-блока).
+///
+/// Host-тесты: GS-блока нет — 0 (BSP): online-маска по умолчанию = {BSP},
+/// широковещание уходит в «никому», барьер проходит мгновенно.
+fn my_cpu() -> usize {
+    #[cfg(test)]
+    {
+        0
+    }
+    #[cfg(not(test))]
+    {
+        crate::percpu::current_cpu()
+    }
+}
+
+/// Физический корень активного CR3 без битов PCID/PCD/PWT.
+fn active_root() -> u64 {
+    (regs::read_cr3() as u64) & 0x000F_FFFF_FFFF_F000
+}
+
+/// Заполнить слот и опубликовать запрос; вернуть чётный `epoch`.
+/// Издатели сериализованы `REQ_LOCK` (см. структуру): поля пишутся под
+/// нечётным поколением, публикация — чётным.
+fn publish(root: u64, va: usize, len: usize) -> usize {
+    let _guard = REQ_LOCK.lock();
+    let odd = GEN.fetch_add(1, Ordering::AcqRel) + 1; // нечётное: запись
+    debug_assert!(odd & 1 == 1, "поколение записи обязано быть нечётным");
+    REQ_ROOT.store(root, Ordering::Relaxed);
+    REQ_VA.store(va as u64, Ordering::Relaxed);
+    REQ_LEN.store(len as u64, Ordering::Relaxed);
+    // Публикация: чётное — стабильно.
+    GEN.fetch_add(1, Ordering::AcqRel);
+    odd + 1
+}
+
+/// Широковещательный shootdown: слот + IPI всем прочим online-ядрам +
+/// ЛОКАЛЬНАЯ инвалидация (вызывается из `X86Vm::flush`, лок — только
+/// ячейка владельца AS; LAPIC-запись лока не берёт).
+///
+/// Не ждёт завершения — барьер отдельный ([`shootdown_barrier`]),
+/// ВНЕ локов, перед возвратом кадров пулу.
+pub fn broadcast_flush(root: u64, va: usize, len: usize) {
+    broadcast(root & 0x000F_FFFF_FFFF_F000, va, len);
+}
+
+/// The request's root for a kernel range (the shared upper half, such
+/// as the direct map): every CPU applies it whatever its CR3. Never a
+/// real root, which is page-aligned.
+const KERNEL_RANGE: u64 = 1;
+
+/// [`broadcast_flush`] for a kernel range: every online CPU drops its
+/// entries for `[va, va + len)`, global ones included (`invlpg` ignores
+/// the G bit).
+pub fn broadcast_flush_kernel(va: usize, len: usize) {
+    broadcast(KERNEL_RANGE, va, len);
+}
+
+fn broadcast(root: u64, va: usize, len: usize) {
+    let epoch = publish(root, va, len);
+    // Локальная инвалидация — ядро-отправитель мог само держать AS.
+    invlpg_range(va, len);
+    // IPI всем прочим online-ядрам: маска слов по 64 бита.
+    let online = ONLINE.load(Ordering::Acquire);
+    let self_bit = 1u64 << my_cpu();
+    let targets = online & !self_bit;
+    if targets != 0 {
+        let mask = [targets];
+        let _ = crate::apic::lapic().send_ipi(&mask, IrqId::new(TLB_VECTOR as u32));
+    }
+    // Our own stamp follows the receivers' rule: a request published
+    // between our last stamp and ours overwrote the slot before we read
+    // it, so its range is unknown here — drop everything.
+    let me = my_cpu();
+    if me < MAX_CPUS {
+        if missed(APPLIED[me].load(Ordering::Acquire), epoch) {
+            flush_everything();
+        }
+        APPLIED[me].fetch_max(epoch, Ordering::AcqRel);
+    }
+}
+
+/// Whether requests between the stamp `seen` and the request `epoch`
+/// went by unread: each publication advances the generation by two.
+fn missed(seen: usize, epoch: usize) -> bool {
+    epoch > seen.saturating_add(2)
+}
+
+/// Drops every TLB entry of this CPU, global ones included.
+fn flush_everything() {
+    #[cfg(not(test))]
+    {
+        use x86_64::registers::control::{Cr4, Cr4Flags};
+        let cr4 = Cr4::read();
+        if cr4.contains(Cr4Flags::PAGE_GLOBAL) {
+            // SAFETY: clearing and restoring PGE flushes all entries; no
+            // other state changes.
+            unsafe {
+                Cr4::write(cr4 - Cr4Flags::PAGE_GLOBAL);
+                Cr4::write(cr4);
+            }
+        } else {
+            tlb::flush_all();
+        }
+    }
+    #[cfg(test)]
+    FULL_FLUSHES.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Host tests: how many times a CPU fell back to a full flush.
+#[cfg(test)]
+static FULL_FLUSHES: AtomicUsize = AtomicUsize::new(0);
+
+fn invlpg_range(va: usize, len: usize) {
+    #[cfg(test)]
+    {
+        // Host tests: invlpg is privileged; count the pages instead.
+        INVLPGS.fetch_add(len.div_ceil(0x1000), Ordering::AcqRel);
+        let _ = va;
+    }
+    #[cfg(not(test))]
+    {
+        let end = va.saturating_add(len);
+        let mut a = va & !0xFFF;
+        while a < end {
+            tlb::flush(VirtAddr::new(a as u64));
+            a += 0x1000;
+        }
+    }
+}
+
+/// Host tests: pages `invlpg_range` was asked to drop.
+#[cfg(test)]
+static INVLPGS: AtomicUsize = AtomicUsize::new(0);
+
+/// Барьер shootdown: ждать применения запроса прочими online-ядрами.
+///
+/// Ожидание ОГРАНИЧЕНО (`SPIN_BUDGET`): полигон-смоук обязан завершаться
+/// даже на платформе, где доставка IPI не работает (смоук 2026-12-02:
+/// QEMU-TCG q35 — IPI отправлены (IPI_SENT=3), но не доставлены; LAPIC-
+/// прерывания после boot'а не доставлялись вовсе — включая таймер BSP;
+/// расследование доставки — отдельная задача). Продуктовая семантика —
+/// дождаться всех: таймаут трассируется и оставляет ядро живым (лучше
+/// вернуть кадр в пул с незавершённой инвалидацией на больной платформе,
+/// чем намертво заморозить машину).
+///
+/// Правка 2026-12-07 (барьер — точка обслуживания):
+/// * ждущий САМ применяет опубликованные запросы ([`on_shootdown_ipi`])
+///   на каждой итерации. Он крутится с IF=0 (тело сисколла), и без
+///   этого два одновременных барьера (revoke на CPU0, `MEM_UNMAP` на
+///   CPU1) ждали бы друг друга до бюджета;
+/// * пока барьер ждёт, взведён [`WAITERS`]: ядра, крутящиеся на
+///   спин-локах (`ksync`), обслуживают запросы через
+///   [`service_pending`] — держатель лока может ждать барьер, не
+///   опасаясь ждущих этот лок;
+/// * отстающим ядрам IPI посылается повторно каждые
+///   [`RESEND_EVERY`] итераций (потерянная/коалесцированная доставка);
+/// * бюджет — общий на весь барьер, а не на каждое ядро; таймаут не
+///   обрывает проверку остальных ядер молча: он считается
+///   ([`barrier_timeouts`]) и возвращается `false`.
+///
+/// Возврат: `true` — все online-ядра подтвердили запрос.
+pub fn shootdown_barrier() -> bool {
+    let epoch = GEN.load(Ordering::Acquire);
+    if epoch == 0 {
+        return true; // запросов не было вовсе
+    }
+    let self_bit = 1u64 << my_cpu();
+    WAITERS.fetch_add(1, Ordering::AcqRel);
+    let mut budget = SPIN_BUDGET;
+    let done = loop {
+        // Чужие запросы, опубликованные после нашего: их отправители
+        // ждут и нас.
+        on_shootdown_ipi();
+        let lagging = lagging(epoch) & !self_bit;
+        if lagging == 0 {
+            break true;
+        }
+        if budget == 0 {
+            break false;
+        }
+        if budget % RESEND_EVERY == 0 && budget != SPIN_BUDGET {
+            resend(lagging);
+        }
+        budget -= 1;
+        core::hint::spin_loop();
+    };
+    WAITERS.fetch_sub(1, Ordering::AcqRel);
+    if !done {
+        // Доставка IPI на этой платформе не работает (QEMU-TCG) либо
+        // ядро застряло в длинной IF=0-секции без спина на локе.
+        // Ядро продолжает работу; счётчик — для трассы вызывающего.
+        TIMEOUTS.fetch_add(1, Ordering::AcqRel);
+    }
+    done
+}
+
+/// Online-ядра, не подтвердившие `epoch` (маска).
+fn lagging(epoch: usize) -> u64 {
+    let online = ONLINE.load(Ordering::Acquire);
+    let mut mask = 0u64;
+    for cpu in 0..MAX_CPUS {
+        if online & (1 << cpu) != 0 && APPLIED[cpu].load(Ordering::Acquire) < epoch {
+            mask |= 1 << cpu;
+        }
+    }
+    mask
+}
+
+/// Обслужить опубликованный запрос shootdown вне обработчика IPI —
+/// хук ожидания ядерных спин-локов (`ksync::set_relax_hook`, boot).
+///
+/// Зовётся из любого спина, поэтому: не берёт локов, не аллоцирует,
+/// тихо выходит, если барьер никто не ждёт (быстрый путь — одно
+/// атомарное чтение) или per-CPU блок этого CPU ещё не включён (AP до
+/// `percpu::init`, BSP до загрузки GS). Применение запроса вне IPI
+/// равносильно IPI, пришедшему в эту точку при открытых прерываниях:
+/// обработчик идемпотентен, а запоздавший IPI увидит свой штамп и
+/// выйдет.
+pub fn service_pending() {
+    if WAITERS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if !crate::percpu::ready() {
+        return;
+    }
+    on_shootdown_ipi();
+}
+
+/// Подтвердили ли все online-ядра поколение `epoch` к этому моменту
+/// (карантин кадров, `FrameTable::drain_deferred`). Своё подтверждение
+/// вызывающий даёт тут же. Без локов и без ожидания.
+pub fn confirmed(epoch: usize) -> bool {
+    if crate::percpu::ready() {
+        on_shootdown_ipi();
+    }
+    lagging(epoch) == 0
+}
+
+/// Точка подтверждения, через которую ядро проходит регулярно (вход в
+/// сисколл, круг idle-цикла): применить опубликованный запрос, даже
+/// если его IPI потерян или пришёл при IF=0. Без этого кадры в
+/// карантине ждали бы, пока до ядра дойдёт прерывание. Стоимость
+/// без запросов — два атомарных чтения. Требует включённый per-CPU
+/// блок (диспетчер).
+pub fn quiesce() {
+    on_shootdown_ipi();
+}
+
+/// Число барьеров, ждущих прямо сейчас (взводит обслуживание в
+/// спинах на локах — [`service_pending`]).
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Сколько барьеров вышло по бюджету, не дождавшись всех ядер.
+static TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Число барьеров, вышедших по бюджету (диагностика/трасса).
+pub fn barrier_timeouts() -> usize {
+    TIMEOUTS.load(Ordering::Acquire)
+}
+
+/// Повторный IPI отстающим ядрам (маска).
+#[cfg(not(test))]
+fn resend(lagging: u64) {
+    let mask = [lagging];
+    let _ = crate::apic::lapic().send_ipi(&mask, IrqId::new(TLB_VECTOR as u32));
+}
+
+/// Host-тесты: LAPIC нет — считаем повторы.
+#[cfg(test)]
+fn resend(_lagging: u64) {
+    RESENDS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Host-тесты: сколько раз барьер повторил IPI.
+#[cfg(test)]
+static RESENDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Бюджет ожидания барьера (полигонный таймаут; ~0.5с на 2ГГц).
+#[cfg(not(test))]
+const SPIN_BUDGET: usize = 1 << 22;
+/// Host-тесты: тот же протокол, короткий бюджет.
+#[cfg(test)]
+const SPIN_BUDGET: usize = 1 << 12;
+
+/// Период повторной отправки IPI отстающим ядрам (итерации спина).
+#[cfg(not(test))]
+const RESEND_EVERY: usize = 1 << 18;
+#[cfg(test)]
+const RESEND_EVERY: usize = 1 << 10;
+
+/// Последнее опубликованное поколение (диагностика; 0 — запросов не было).
+pub fn requested_epoch() -> usize {
+    GEN.load(Ordering::Acquire)
+}
+
+/// Число online-ядер (диагностика/смоук-трасса).
+pub fn online_count() -> u64 {
+    ONLINE.load(Ordering::Acquire).count_ones() as u64
+}
+
+/// Дамп штампов первых 4 ядер (смоук-диагностика барьера).
+pub fn applied_dump() -> [usize; 4] {
+    [
+        APPLIED[0].load(Ordering::Acquire),
+        APPLIED[1].load(Ordering::Acquire),
+        APPLIED[2].load(Ordering::Acquire),
+        APPLIED[3].load(Ordering::Acquire),
+    ]
+}
+
+/// Обработчик IPI вектора [`TLB_VECTOR`]: применить запрос, если CR3
+/// совпадает; штамп применённого epoch. Регистрируется в IRQ-таблице
+/// boot'ом рядом с wake-IPI (`bind_ipi` — `IpiHandler::execute_state`).
+pub struct ShootdownIpi;
+
+impl IpiHandler for ShootdownIpi {
+    fn execute_state(&self) {
+        on_shootdown_ipi();
+    }
+}
+
+/// Тело обработчика (выделено для юнит-теста протокола без железа).
+///
+/// The slot holds only the latest request. A CPU that reads it after
+/// a second publication never sees the first one's range; the gap
+/// between its stamp and the epoch read shows that, and it flushes
+/// everything instead (correct, merely slower). Reading during a
+/// publication returns without a stamp: the publisher's own IPI
+/// follows and runs this again.
+fn on_shootdown_ipi() {
+    let Some((root, va, len, epoch)) = read_stable_request() else {
+        return;
+    };
+    let me = my_cpu();
+    let seen = if me < MAX_CPUS { APPLIED[me].load(Ordering::Acquire) } else { 0 };
+    if epoch <= seen {
+        return; // already applied (our own request, or a coalesced IPI)
+    }
+    if missed(seen, epoch) {
+        flush_everything();
+    } else if root == KERNEL_RANGE || active_root() == root {
+        invlpg_range(va, len);
+    }
+    stamp_applied(epoch);
+}
+
+/// Стабильный (чётный) запрос либо None — запись в полёте/запросов не
+/// было. A seqlock read: the generation is checked again after the
+/// fields, so they all belong to the request it names.
+fn read_stable_request() -> Option<(u64, usize, usize, usize)> {
+    let epoch = GEN.load(Ordering::Acquire);
+    if epoch == 0 || epoch & 1 == 1 {
+        return None;
+    }
+    let root = REQ_ROOT.load(Ordering::Acquire);
+    let va = REQ_VA.load(Ordering::Acquire) as usize;
+    let len = REQ_LEN.load(Ordering::Acquire) as usize;
+    (GEN.load(Ordering::Acquire) == epoch).then_some((root, va, len, epoch))
+}
+
+/// Штамп применённого поколения: монотонный (`fetch_max`) — a stamp
+/// never moves back past a request this CPU already applied.
+fn stamp_applied(epoch: usize) {
+    let cpu = my_cpu();
+    if cpu < MAX_CPUS {
+        APPLIED[cpu].fetch_max(epoch, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Протокол shootdown без железа (глобалы теста — последовательные
+    /// проверки в ОДНОЙ функции: параллельные тесты делили бы GEN/APPLIED).
+    #[test]
+    fn shootdown_protocol_holds_invariants() {
+        // 1. Публикация: чётное поколение, монотонность, поля слота.
+        let g0 = publish(0x1000, 0x4000_0000, 0x1000);
+        assert_eq!(g0 % 2, 0, "публикация — чётное поколение");
+        assert!(g0 > 0);
+        let g1 = publish(0x2000, 0x5000_0000, 0x2000);
+        assert!(g1 > g0, "поколения монотонны");
+        assert_eq!(REQ_ROOT.load(Ordering::Acquire), 0x2000);
+
+        // 2. Стабильный запрос читается целиком; полёт записи — нет.
+        let req = read_stable_request();
+        assert_eq!(
+            req,
+            Some((0x2000, 0x5000_0000, 0x2000, g1)),
+            "стабильный запрос читается целиком"
+        );
+        GEN.store(g1 + 1, Ordering::Release); // имитация записи в полёте
+        assert!(read_stable_request().is_none(), "полёт записи не читается");
+        GEN.store(g1, Ordering::Release); // вернуть стабильность
+
+        // 3. Штамп применённого поколения: поздний IPI старого запроса
+        // (GEN уже ушёл вперёд) не приписывает себе новое поколение.
+        stamp_applied(g1);
+        let me = my_cpu();
+        assert_eq!(APPLIED[me].load(Ordering::Acquire), g1, "штамп применён");
+        GEN.store(g1 + 2, Ordering::Release); // новый запрос опубликован
+        stamp_applied(g1); // поздняя доставка старого IPI
+        assert_eq!(
+            APPLIED[me].load(Ordering::Acquire),
+            g1,
+            "поздний IPI не приписывает чужое поколение"
+        );
+        stamp_applied(g1 + 2); // актуальная доставка
+        assert_eq!(APPLIED[me].load(Ordering::Acquire), g1 + 2, "штамп идёт вперёд");
+        GEN.store(g1, Ordering::Release); // вернуть для шага 4
+
+        // 4. Барьер одного CPU: онлайн-маска = {self} → проход без
+        // ожидания (host: my_cpu()=0, ONLINE=1).
+        assert!(shootdown_barrier());
+
+        // 5. Two publications before this CPU reads the slot: the first
+        // range was overwritten, so it drops everything.
+        GEN.store(APPLIED[me].load(Ordering::Acquire), Ordering::Release);
+        let full = FULL_FLUSHES.load(Ordering::Acquire);
+        let _first = publish(0x3000, 0x6000_0000, 0x1000);
+        let second = publish(KERNEL_RANGE, 0x7000_0000, 0x1000);
+        on_shootdown_ipi();
+        assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 1, "a lost range means a full flush");
+        assert_eq!(APPLIED[me].load(Ordering::Acquire), second);
+
+        // 6. One publication: only its range, whatever this CPU's CR3
+        // for a kernel range; a coalesced repeat does nothing.
+        let pages = INVLPGS.load(Ordering::Acquire);
+        let third = publish(KERNEL_RANGE, 0x8000_0000, 0x3000);
+        on_shootdown_ipi();
+        on_shootdown_ipi();
+        assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 1);
+        assert_eq!(INVLPGS.load(Ordering::Acquire), pages + 3, "three pages, once");
+        assert_eq!(APPLIED[me].load(Ordering::Acquire), third);
+
+        // 7. The sender's own stamp: a publication by someone else
+        // since our last stamp is a range we never saw.
+        let _other = publish(0x5000, 0x9000_0000, 0x1000);
+        broadcast_flush_kernel(0xA000_0000, 0x1000);
+        assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 2);
+        broadcast_flush_kernel(0xA000_0000, 0x1000);
+        assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 2, "back to back: nothing missed");
+
+        // 8. Правка 2026-12-07: ждущий барьер сам применяет чужой
+        // запрос. Запрос «другого ядра» опубликован, IPI до нас не
+        // дошёл (IF=0) — барьер его применяет и проходит.
+        let pages = INVLPGS.load(Ordering::Acquire);
+        let foreign = publish(KERNEL_RANGE, 0xB000_0000, 0x2000);
+        assert!(APPLIED[me].load(Ordering::Acquire) < foreign);
+        assert!(shootdown_barrier(), "один online-CPU: барьер проходит");
+        assert_eq!(APPLIED[me].load(Ordering::Acquire), foreign, "чужой запрос применён ждущим");
+        assert_eq!(INVLPGS.load(Ordering::Acquire), pages + 2);
+
+        // 9. Обслуживание из спина на локе: без ждущих барьеров —
+        // ничего (быстрый путь), при ждущем — запрос применяется.
+        let pending = publish(KERNEL_RANGE, 0xC000_0000, 0x1000);
+        service_pending();
+        assert!(APPLIED[me].load(Ordering::Acquire) < pending, "никто не ждёт — не обслуживаем");
+        WAITERS.fetch_add(1, Ordering::AcqRel);
+        service_pending();
+        WAITERS.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(APPLIED[me].load(Ordering::Acquire), pending, "ждут — обслуживаем");
+
+        // 10. Молчащее ядро: таймаут считается, отстающему IPI
+        // повторяется, барьер сообщает `false`, ждущий снимается.
+        let timeouts = barrier_timeouts();
+        let resends = RESENDS.load(Ordering::Acquire);
+        set_online(1);
+        let _silent = publish(KERNEL_RANGE, 0xD000_0000, 0x1000);
+        assert!(!shootdown_barrier(), "CPU1 молчит — барьер не завершён");
+        ONLINE.fetch_and(!2, Ordering::AcqRel);
+        assert_eq!(barrier_timeouts(), timeouts + 1);
+        assert!(RESENDS.load(Ordering::Acquire) > resends, "отстающему IPI повторён");
+        assert_eq!(WAITERS.load(Ordering::Acquire), 0);
+
+        // 11. Подтверждение поколения для карантина: молчащее ядро —
+        // нет; ответило (штамп) — да; своё ядро подтверждает само.
+        set_online(1);
+        let later = publish(KERNEL_RANGE, 0xE000_0000, 0x1000);
+        assert!(!confirmed(later), "CPU1 не подтвердил");
+        assert_eq!(APPLIED[me].load(Ordering::Acquire), later, "своё подтверждение — сразу");
+        APPLIED[1].fetch_max(later, Ordering::AcqRel);
+        assert!(confirmed(later));
+        ONLINE.fetch_and(!2, Ordering::AcqRel);
+        let next = publish(KERNEL_RANGE, 0xF000_0000, 0x1000);
+        quiesce();
+        assert_eq!(APPLIED[me].load(Ordering::Acquire), next, "точка подтверждения");
+    }
+
+    /// Маска CR3-адресных бит: PCID/PCD/PWT отбрасываются.
+    #[test]
+    fn cr3_mask_drops_pcid_bits() {
+        let raw = 0x00AB_CDEF_1234_5211u64; // младшие 12 бит — PCID/PCD/PWT
+        assert_eq!(raw & 0x000F_FFFF_FFFF_F000, 0x000B_CDEF_1234_5000);
+    }
+}

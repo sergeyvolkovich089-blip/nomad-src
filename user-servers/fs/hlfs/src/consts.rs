@@ -1,0 +1,194 @@
+//! Константы формата HLFS 0.2 (приложение A спецификации).
+
+use core::mem::size_of;
+
+/// Размер блока: единица адресации и выделения (байт).
+pub const BLK: usize = 4096;
+/// Версия формата: major << 8 | minor → 0.2.
+pub const FMT: u16 = 0x0002;
+
+/// Магические значения структур (little-endian u32 из 4 ASCII-байт).
+pub const MAGIC_HLFS: u32 = magic(b"HLFS"); // суперблок
+pub const MAGIC_HLH1: u32 = magic(b"HLH1"); // полная голова
+pub const MAGIC_HLP1: u32 = magic(b"HLP1"); // блок мини-голов
+pub const MAGIC_HLS1: u32 = magic(b"HLS1"); // слот мини-головы (256 Б)
+pub const MAGIC_HLC1: u32 = magic(b"HLC1"); // полный кластер (с TLV)
+pub const MAGIC_HLG1: u32 = magic(b"HLG1"); // групповой заголовок кластеров
+pub const MAGIC_HLD1: u32 = magic(b"HLD1"); // узел каталога
+pub const MAGIC_HLJ1: u32 = magic(b"HLJ1"); // суперблок журнала
+pub const MAGIC_HLJD: u32 = magic(b"HLJD"); // дескриптор транзакции журнала (M2, §4.9)
+pub const MAGIC_HLJC: u32 = magic(b"HLJC"); // коммит-блок транзакции журнала (M2, §4.9)
+pub const MAGIC_HLX1: u32 = magic(b"HLX1"); // узел экстентов (M3+)
+pub const MAGIC_HLV1: u32 = magic(b"HLV1"); // узел версий (M3+)
+pub const MAGIC_HLT1: u32 = magic(b"HLT1"); // узел таблицы объектов
+pub const MAGIC_HLA1: u32 = magic(b"HLA1"); // заголовок AG
+pub const MAGIC_HLAL: u32 = magic(b"HLAL"); // узел B+tree свободного места по LBA (M2, §4.8)
+pub const MAGIC_HLAS: u32 = magic(b"HLAS"); // узел B+tree по (размер, LBA) (M2, §4.8)
+
+pub const fn magic(s: &[u8; 4]) -> u32 {
+    u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+}
+
+// ---- Виды структур ---------------------------------------------------------
+
+pub const KIND_FILE: u16 = 1;
+pub const KIND_DIR: u16 = 2;
+pub const KIND_SUPER: u16 = 0;
+pub const KIND_DATA: u16 = 1; // HLC1 / HLG1
+pub const KIND_REMOTE: u16 = 2; // HLC1
+pub const KIND_LINKS: u16 = 3; // HLC1
+pub const KIND_NODE_LEAF: u16 = 1;
+pub const KIND_NODE_INTERNAL: u16 = 2;
+
+// ---- Флаги головы ----------------------------------------------------------
+
+pub const HEAD_RESIDENT: u32 = 1 << 0;
+pub const HEAD_FRAGMENTED: u32 = 1 << 1;
+pub const HEAD_VERSIONED: u32 = 1 << 2;
+pub const HEAD_AUTOCOMMIT_CLOSE: u32 = 1 << 3;
+pub const HEAD_HOT: u32 = 1 << 4;
+pub const HEAD_REMOTE_CHUNKS: u32 = 1 << 5;
+/// Домен хешей: 0 — логические байты, 1 — хранимые (CAP-контент, §4.6).
+pub const HEAD_IDENT_DOMAIN: u32 = 1 << 6;
+
+// ---- Флаги экстента ---------------------------------------------------------
+
+pub const EXT_UNWRITTEN: u32 = 1 << 0;
+pub const EXT_SHARED: u32 = 1 << 1;
+pub const EXT_REMOTE: u32 = 1 << 2;
+pub const EXT_CACHED: u32 = 1 << 3;
+pub const EXT_HOLE: u32 = 1 << 4;
+/// Экстент указывает на групповой заголовок HLG1 (§4.4).
+pub const EXT_GROUPED: u32 = 1 << 5;
+
+// ---- Флаги суперблока -------------------------------------------------------
+
+pub const INCOMPAT_COMPRESSION: u32 = 1 << 0;
+pub const INCOMPAT_DEDUP: u32 = 1 << 1;
+pub const INCOMPAT_ENC: u32 = 1 << 2;
+pub const INCOMPAT_COPIES: u32 = 1 << 3;
+pub const INCOMPAT_PARITY: u32 = 1 << 4;
+/// Известные, но не реализованные incompat-флаги: том с ними не монтируется.
+pub const INCOMPAT_KNOWN_UNIMPL: u32 = INCOMPAT_COMPRESSION
+    | INCOMPAT_DEDUP
+    | INCOMPAT_ENC
+    | INCOMPAT_COPIES
+    | INCOMPAT_PARITY;
+
+pub const SB_CLEAN: u32 = 0;
+pub const SB_DIRTY: u32 = 1;
+
+pub const JOURNAL_EMPTY: u32 = 0;
+pub const JOURNAL_ACTIVE: u32 = 1;
+
+// ---- Журнал (WAL, §4.9; M2) -----------------------------------------------
+
+/// Число целей образов в дескрипторе: (4092 − 24) / 8.
+pub const JDESC_MAX_IMAGES: usize = 508;
+/// Минимальный размер журнала (блоков): HLJ1 + одна транзакция.
+pub const JOURNAL_MIN_BLOCKS: u64 = 16;
+/// Порог свободного места в кольце (доля), ниже которого коммит
+/// переключается в режим «сначала checkpoint».
+pub const JOURNAL_LOWMARK_FRAC: u64 = 4; // 1/4
+
+// ---- Деревья свободного места AG (§4.8; M2) --------------------------------
+
+/// Заголовок узла дерева (байт).
+pub const AGT_HDR: usize = 48;
+/// Запись листа: (lba, len).
+pub const AGT_LEAF_REC: usize = 16;
+/// Запись внутреннего узла: (key_a, key_b, child_lba).
+pub const AGT_INT_REC: usize = 24;
+/// Ёмкость листа: (4092 − 48) / 16.
+pub const AGT_LEAF_MAX: usize = (BLK - 4 - AGT_HDR) / AGT_LEAF_REC;
+/// Ёмкость внутреннего узла: (4092 − 48) / 24.
+pub const AGT_INT_MAX: usize = (BLK - 4 - AGT_HDR) / AGT_INT_REC;
+/// Предел глубины дерева (§9).
+pub const AGT_DEPTH_MAX: u32 = 8;
+/// Предохранитель цикла назначения LBA новым узлам.
+pub const AGT_ASSIGN_GUARD: usize = 4096;
+
+/// Максимум кластеров K в одной группе HLG1 (§4.4): 42 + 28K + 4·K·pages ≤ 4092.
+/// Для cap 256 КиБ → 14, для 64 КиБ → 43, для 16 КиБ → 92 (формула §4.4).
+pub fn group_k_max(cap: u32) -> u32 {
+    let pages_per_cluster = (cap as u64 / BLK as u64) as u32; // cap — степень 2 ≥ 16 КиБ
+    let denom = 28 + 4 * pages_per_cluster;
+    ((BLK - 4 - GRP_NEED_MIN) as u32) / denom.max(1)
+}
+const GRP_NEED_MIN: usize = 42;
+
+// ---- Резервные OID (§4.8) ---------------------------------------------------
+
+pub const OID_ROOT: u64 = 1;
+pub const OID_DEFECTS: u64 = 2;
+pub const OID_TYPES: u64 = 3;
+pub const OID_KEYS: u64 = 4;
+pub const OID_FIRST_FREE: u64 = 5;
+
+// ---- Пределы (приложение A: валидатор обязан проверять) --------------------
+
+pub const MAX_FILE_BYTES: u64 = 1 << 46; // 64 ТиБ
+pub const MAX_VOLUME_BYTES: u64 = 1 << 46;
+pub const MAX_OBJECTS: u64 = 64_000_000;
+pub const MAX_NAME: usize = 255;
+/// Максимальный размер resident-данных в полной голове (байт).
+pub const RESIDENT_MAX: usize = 4092 - 256; // 3836
+/// Записей в кеше голов (план №12 от 2026-11-15): разобранные головы
+/// по OID, LRU; мутация любого объекта чистит кеш целиком (простой
+/// и заведомо честный инвариант — READDIR/lookup/stat падают в память
+/// между мутациями, а не во время).
+pub const HEAD_CACHE_MAX: usize = 64;
+/// Слотов мини-голов в блоке HLP1.
+pub const HLP1_SLOTS: usize = 15;
+/// Экстентов в мини-голове.
+pub const MINI_EXTS: usize = 6;
+/// Экстентов в полной голове: (4092-256)/24.
+pub const FULL_EXTS: usize = 159;
+/// Записей в листе HLT1: (4092-32)/24.
+pub const HLT1_ENTRIES: usize = 168;
+
+// ---- Время: u64 нс от 1601-01-01 UTC (не Unix; 0 = неизвестно) ---------------
+
+/// Смещение якоря относительно Unix-эпохи в наносекундах.
+pub const EPOCH_OFFSET_UNIX_NS: u64 = 11_644_473_600 * 1_000_000_000;
+
+/// Перевод наносекунд Unix-времени в представление HLFS.
+pub fn unix_ns_to_hlfs(unix_ns: u128) -> u64 {
+    (unix_ns + EPOCH_OFFSET_UNIX_NS as u128) as u64
+}
+
+// ---- Геометрия тома по умолчанию --------------------------------------------
+
+pub const JOURNAL_OFF: u64 = 64;
+pub const JOURNAL_DEFAULT_BLOCKS: u64 = (64 << 20) / BLK as u64; // 64 МиБ
+pub const CLUSTER_CAP_DEFAULT: u32 = 256 << 10; // 256 КиБ
+pub const CLUSTER_CAP_MIN: u32 = 16 << 10;
+pub const CLUSTER_CAP_MAX: u32 = 4 << 20;
+
+/// Размер AG в блоках (по умолчанию 1 ГиБ), безопасно для no_std-математики.
+pub const fn ag_default_blocks() -> u64 {
+    (1u64 << 30) / BLK as u64
+}
+
+/// Проверка: cluster_cap — степень двойки в допустимом диапазоне (§4.3).
+pub fn cluster_cap_valid(cap: u32) -> bool {
+    (cap >= CLUSTER_CAP_MIN && cap <= CLUSTER_CAP_MAX) && cap.is_power_of_two()
+}
+
+/// ceil(a / b) для u64.
+pub const fn div_ceil(a: u64, b: u64) -> u64 {
+    (a + b - 1) / b
+}
+
+// Смещения внутри полной головы (§4.3) — для тестов золотых байтов.
+pub const HEAD_OFF_OID: usize = 8;
+pub const HEAD_OFF_GEN: usize = 16;
+pub const HEAD_OFF_FLAGS: usize = 20;
+pub const HEAD_OFF_SELF_LBA: usize = 24;
+pub const HEAD_OFF_SIZE: usize = 32;
+pub const HEAD_OFF_CAP: usize = 40;
+pub const HEAD_OFF_MTIME: usize = 48;
+pub const HEAD_OFF_IDENT: usize = 104;
+pub const HEAD_AREA: usize = 256; // начало resident/экстентов
+
+pub const _SIZE_CHECK: () = assert!(size_of::<u64>() == 8);

@@ -1,0 +1,17 @@
+[package]
+name = "mimoza-libmalloc-c"
+version = "0.1.0"
+edition.workspace = true
+description = "libmalloc.a — libmalloc's C symbols as a static library for C programs (crt1.o + objects + libc.a + libmalloc.a)."
+
+[lib]
+name = "malloc"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+libmalloc = { package = "mimoza-libmalloc", path = "..", features = ["c-abi"] }
+nomad = { package = "libnomad", path = "../../libnomad" }
+libshared = { path = "../../libshared" }

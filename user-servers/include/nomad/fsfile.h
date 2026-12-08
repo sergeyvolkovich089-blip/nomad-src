@@ -1,0 +1,47 @@
+/*
+ * The file plane of the FS protocol used by the C runtime and native utilities
+ * (C mirror of abi/fs/src/lib.rs). The status codes (NM_FS_OK,
+ * NM_FS_E_*) come from the generated <nomad/proto/fs.h>.
+ * tools/ring-mirror/check_ring_mirror.py checks every number here.
+ *
+ * A request is one session call: r[1] = opcode, r[2] = tag,
+ * r[3] = handle, r[4] = offset; a path or name rides a scratch frame in
+ * caps[0], NUL-terminated. The reply: r[1] = tag, r[2] = status,
+ * r[3] = result0, r[4] = result1; caps[0] may carry a read-only window.
+ */
+#ifndef NOMAD_FSFILE_H
+#define NOMAD_FSFILE_H
+
+#include <stdint.h>
+
+/* The service brand: a ROLE_SERVICE tranche entry's badge. tag("fses") */
+#define NM_FS_SERVICE_BRAND UINT64_C(0x73657366)
+
+#define NM_FS_OP_READ     UINT64_C(2)   /* handle, offset -> n bytes (one page) */
+#define NM_FS_OP_WRITE    UINT64_C(3)   /* handle, offset, frame -> n bytes */
+#define NM_FS_OP_CLOSE    UINT64_C(4)   /* handle */
+#define NM_FS_OP_OPEN_BUF UINT64_C(5)   /* frame: absolute path -> handle, size */
+#define NM_FS_OP_STAT     UINT64_C(7)   /* handle -> one stat record in the frame */
+#define NM_FS_OP_READDIR  UINT64_C(8)   /* handle, cookie -> bytes, next cookie */
+#define NM_FS_OP_CREATE   UINT64_C(9)   /* dir handle, kind, frame: name -> handle */
+#define NM_FS_OP_REMOVE   UINT64_C(10)  /* handle (retired by the call) */
+#define NM_FS_OP_WRITE_BUF UINT64_C(13) /* handle, offset, frame: u64 count + data */
+#define NM_FS_OP_RENAME   UINT64_C(152) /* old dir, new dir, frame: old NUL new NUL */
+#define NM_FS_OP_TRUNCATE UINT64_C(154) /* handle, length */
+#define NM_FS_OP_STATVFS  UINT64_C(160) /* handle -> five u64 capacity fields */
+#define NM_FS_WRITE_BUF_HEADER 8
+#define NM_FS_STATVFS_FIXED    40
+#define NM_FS_READDIR_END      UINT64_MAX
+
+#define NM_FS_KIND_FILE    0
+#define NM_FS_KIND_DIR     1
+#define NM_FS_KIND_SYMLINK 2
+
+/* The stat record: kind at byte 0, size at byte 48. */
+#define NM_FS_STAT_FIXED       64
+#define NM_FS_STAT_KIND_OFFSET 0
+#define NM_FS_STAT_SIZE_OFFSET 48
+
+#define NM_FS_NAME_MAX 255
+
+#endif /* NOMAD_FSFILE_H */

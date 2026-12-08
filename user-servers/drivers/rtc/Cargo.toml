@@ -1,0 +1,17 @@
+[package]
+name = "drv-rtc"
+version = "0.1.0"
+edition.workspace = true
+description = "DRV.RTC-CMOS — the `rtc` role over an MC146818-compatible clock (PnP PNP0B00): the UIP wait, the stable-snapshot read, BCD/binary and 12/24-hour decoding, the century register; the register file behind the Cmos seam, host-tested on a scripted CMOS. No addresses: the port window and the century index ride the platform record."
+
+[features]
+boot = ["dep:nomad"]
+
+[[bin]]
+name = "drv-rtc"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+platabi = { package = "mimoza-platabi", path = "../../abi/platabi" }
+nomad = { package = "libnomad", path = "../../libnomad", optional = true }

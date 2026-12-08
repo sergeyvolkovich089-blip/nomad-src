@@ -1,0 +1,172 @@
+/// SRV.FS, the file server. This schema covers the statuses, the media
+/// plane (opcodes 180 and up) and its frame records. The file plane's
+/// opcodes 1 to 178 are still declared by hand in `abi/fs` and move
+/// here next; SERVER-IPC.md describes them meanwhile.
+///
+/// Versions only add: v1 is opcodes 1-5 and statuses 1-7, v2 opcodes
+/// 6-12 and statuses 8-13, v3 opcodes 150+ and status 14, v4 the
+/// attribute plane at 162+, v5 the event plane at 176+, v6 the media
+/// plane at 180+. An older server answers a newer opcode with
+/// E_BAD_OPCODE; there is no other negotiation.
+protocol fs version 6;
+prefix FS;
+out rust "abi/fs/src/proto.rs";
+out c "include/nomad/proto/fs.h";
+
+/// The badge of the storage supervisor's FS sender: only it may use
+/// the media plane.
+const MEDIA_BRAND: u64 = tag("fsmd");
+/// FORMAT engines.
+const FORMAT_HLFS: u64 = tag("HLFS");
+const FORMAT_FAT: u64 = tag("FAT");
+const FORMAT_EXFAT: u64 = tag("EXFAT");
+/// PARTITION tables.
+const TABLE_GPT: u64 = tag("GPT");
+const TABLE_MBR: u64 = tag("MBR");
+/// Partitions one PARTITION request may lay out.
+const PART_MAX: usize = 16;
+
+/// Success.
+status OK = 0;
+/// The opcode is not one this server speaks.
+status E_BAD_OPCODE = 1;
+/// No such file, medium, volume or partition.
+status E_NOT_FOUND = 2;
+/// The handle does not resolve (wrong session, closed handle).
+status E_BAD_HANDLE = 3;
+/// The frame does not cover the transfer, or `offset` leaves the file.
+status E_BOUNDS = 4;
+/// A write against a read-only backing.
+status E_READ_ONLY = 5;
+/// The backing itself failed; the transfer did not happen.
+status E_IO = 6;
+/// The inline path does not fit (and it was not an OPEN_BUF).
+status E_NAME_TOO_LONG = 7;
+/// The name already exists.
+status E_EXISTS = 8;
+/// A walk, create or readdir through a file, or a readdir of one.
+status E_NOT_DIR = 9;
+/// A read or write of a directory.
+status E_NOT_FILE = 10;
+/// A remove of a non-empty directory.
+status E_DIR_NOT_EMPTY = 11;
+/// A malformed name or label, a CREATE kind outside the three, or
+/// reserved flag bits.
+status E_BAD_PATH = 12;
+/// The badge's rights refused the op.
+status E_PERM = 13;
+/// The protocol speaks the op but this backing does not (a symlink on
+/// FAT, a rename across volumes).
+status E_UNSUPPORTED = 14;
+/// The volume is full, or a partition layout does not fit the disk.
+status E_NOSPC = 15;
+/// Something is in use: an open handle on a volume being ejected or
+/// formatted, or a server budget is spent. Retryable.
+status E_BUSY = 16;
+/// No such named attribute (POSIX ENODATA).
+status E_NOATTR = 17;
+
+/// The FORMAT request record.
+struct FormatFrame size 36 {
+    /// The volume UUID; FAT and exFAT take their serial number from
+    /// its first four bytes. All zero is refused.
+    @0 uuid: [u8; 16];
+    /// 0 formats the whole medium and drops any partition table.
+    @16 partition: u32;
+    /// UTF-8, NUL-padded; empty for no label.
+    @20 label: [u8; 16];
+}
+
+/// One partition of a PartitionFrame.
+struct PartitionSpec size 32 {
+    /// The GPT type GUID in on-disk byte order; for MBR the type code
+    /// in byte 0 and the rest zero.
+    @0 kind: [u8; 16];
+    /// Bytes; 0 takes the rest of the disk and only the last entry may.
+    @16 size: u64;
+}
+
+/// The PARTITION request record.
+struct PartitionFrame size 544 {
+    /// The disk GUID (GPT); MBR takes its disk signature from the first
+    /// four bytes.
+    @0 disk: [u8; 16];
+    @16 count: u32;
+    @32 entries: [PartitionSpec; 16] count count min 1;
+}
+
+/// Register a medium the supervisor found. Also accepted as NOTIFY,
+/// so a USB driver can keep serving GIO while FS probes the medium.
+op MEDIA_ARRIVE = 180 {
+    request {
+        /// The provider's GIO connect endpoint; FS keeps it on success.
+        cap0 gio: cap;
+        /// `name NUL`, read-only.
+        cap1 name: frame;
+    }
+    reply {
+        r0 media_id: u64;
+        /// FS_OK when at least one volume mounted.
+        r1 mount_status: u64;
+    }
+}
+
+/// The medium is gone: revoke its handles. Also accepted as NOTIFY.
+op MEDIA_REMOVE = 182 {
+    request {
+        a media_id: u64;
+    }
+    reply {
+        r0 media_id: u64;
+    }
+}
+
+/// Flush and unmount every volume of a medium, keeping it registered.
+/// Any open handle refuses the whole eject with E_BUSY.
+op MEDIA_EJECT = 184 {
+    request {
+        a media_id: u64;
+    }
+    reply {
+        r0 media_id: u64;
+    }
+}
+
+/// Format one volume of a medium whose volumes are all unmounted, then
+/// mount it.
+op FORMAT = 186 {
+    request {
+        a media_id: u64;
+        /// FORMAT_HLFS, FORMAT_FAT or FORMAT_EXFAT.
+        b engine: u64;
+        cap0 frame: frame<FormatFrame>;
+    }
+    reply {
+        r0 media_id: u64;
+    }
+}
+
+/// Probe again and mount every unmounted volume.
+op MEDIA_MOUNT = 188 {
+    request {
+        a media_id: u64;
+    }
+    reply {
+        r0 media_id: u64;
+    }
+}
+
+/// Write a partition table (entries aligned to 1 MiB) over an
+/// unmounted medium and rescan it. A layout that does not fit fails
+/// with E_NOSPC before anything is written.
+op PARTITION = 190 {
+    request {
+        a media_id: u64;
+        /// TABLE_GPT or TABLE_MBR.
+        b table: u64;
+        cap0 frame: frame<PartitionFrame>;
+    }
+    reply {
+        r0 media_id: u64;
+    }
+}

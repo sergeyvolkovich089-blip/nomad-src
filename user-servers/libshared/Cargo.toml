@@ -1,0 +1,23 @@
+[package]
+name = "libshared"
+version = "0.1.0"
+edition.workspace = true
+description = "The dlopen analog (docs/link-server.md §10.4–§10.5, realized in-process): the Shared* API — objects from SRV.FS through READ_WINDOW, frames from the caller's pool, eager W^X placement, host-tested over the seams."
+
+[dependencies]
+# The one ELF implementation (docs/link-server.md §9): parse/refuse,
+# the relocation handler tables (RELATIVE + the v2 symbolic half).
+elfobj = { package = "mimoza-elfobj", path = "../abi/elfobj" }
+boot_protocol = { package = "boot-protocol", path = "../abi/bootcfg" }
+# The file protocol the FsSharedSource adapter speaks (READ_WINDOW).
+fs = { package = "mimoza-fs", path = "../abi/fs" }
+# The userspace funnel: the raw syscall shim, the ABI constants (map
+# flags) — the real adapters' only kernel dependency.
+nomad = { package = "libnomad", path = "../libnomad" }
+# ELF64 zero-copy parsing underneath elfobj's Image (dynamic-table
+# views: DT_* entries, dynsym, strtab).
+elf = { version = "0.8.0", default-features = false }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nomad"))'] }

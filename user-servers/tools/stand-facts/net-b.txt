@@ -1,0 +1,5 @@
+# Guest B's network plan: 10.0.0.2/24 (the AUTHR/KDC side of the
+# same cable).
+u64 net.ip 167772162
+u64 net.prefix 24
+u64 net.gw 167772414

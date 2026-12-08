@@ -1,0 +1,880 @@
+//! PM_ABI — the loader's protocol (docs/servers.md §14): the words
+//! **SRV.Exec** — the application loader the iter-14 split raised out
+//! of the old monolith — speaks to a session owner (the process round's
+//! door the clients always knew). SRV.Perm remains the **authorization
+//! server**: the signature gate, the key custody, and this protocol's
+//! one word the loader itself consults — `PM_OP_AUTHORIZE` (the verdict
+//! over a conveyed frame; the split's own story lives in the `permgate`
+//! crate, the record both sides share).
+//!
+//! ## The ceiling, by construction
+//!
+//! An application never receives a capability the launching session
+//! did not itself hold and choose to convey: every grant the manager
+//! mints is a derivation of a cap that rode the `LAUNCH` call, and —
+//! since invocation-conveyed capabilities are derivation roots — a
+//! revoke from the session owner withdraws what the application
+//! holds, however it traveled. The **manifest only narrows**: a
+//! service the manifest does not declare never reaches the app, and a
+//! declared service whose conveyance slot is void refuses the whole
+//! launch (the honest `PM_E_NO_SERVICE` — a session cannot grant what
+//! it does not hold). The rights word SRV.Auth projects
+//! (`AUTH_OP_RIGHTS`) is the *session owner's* ceiling word — the
+//! dictionary bits below are the same bits; the manager enforces the
+//! conveyed-caps ceiling, the policy word advises the conveiance.
+//!
+//! ## The process words (v2 — the pid discipline)
+//!
+//! The **pid**: the index of the launched app's own service channel in
+//! the manager's cap table (a `CapHandle`'s low 48 bits). One number,
+//! three homes: the LAUNCH reply's `word0`, the app's own doorbell
+//! badge (the child's `getpid()` answers the number its parent's
+//! `fork()` saw), and the `TASK_EXIT_BIND` badge — the death word
+//! arrives **pre-badged with the pid**, so the wait needs no registry
+//! of its own. The pid table IS the capability table: unique while
+//! the cap lives, dense, reaped when the row is.
+//!
+//! The **birth blob** (the argv/envp conveyor): the wire's four data
+//! words cannot carry a string, so the blob rides ahead of the launch
+//! in 16-byte `PM_OP_ARGV` appends into a per-brand pending buffer
+//! (the launches are strictly sequential on the one loop — one
+//! pending slot is the whole truth), and the next `LAUNCH` of that
+//! brand consumes it: the manager bakes the bytes into a page frame,
+//! maps it into the child at the loader's `ARGV_VA`, and leaves a
+//! `ROLE_ARGV` tranche entry pointing at it. The blob is OPAQUE to
+//! the manager (argv\0envp\0fd-map — the fork marker row rides
+//! inside envp; the child's birth parses and strips it, libposix's
+//! `environ` module's own word). A failed launch consumes it too
+//! (the retry re-sends — the honest word).
+//!
+//! The **exec relay** (`PM_OP_RESPAWN`): an `execve` cannot swap an
+//! image in place, so the caller arms a respawn of ITS OWN pid (the
+//! badge IS the pid — the app's authority over its own row, minted by
+//! the manager itself), then issues a normal `LAUNCH` with the new
+//! image; the manager relaunches under the same pid, rekeys the
+//! registry row onto the new ctx, and re-binds the OLD ctx's death
+//! word to the [`PM_DEATH_SUPPRESS`] badge — the relay's own exit is
+//! the row's continuation, never a death. `PM_OP_WAIT` is the death
+//! relay home: a zombie row answers its exit word and retires.
+//!
+//! ## Message layout (the invocation convention: 4 data + 4 cap slots)
+//!
+//! ```text
+//! LAUNCH:  data = [op, tag, image_handle, sidecar_handle]
+//!          caps  = [fs_ep, purse, service_a?, service_b?]
+//!          reply data = [tag, status, pid, granted_mask]
+//!          reply caps = [proc_cap (a derivation), -, -, -]
+//! KILL:    data = [op, tag, pid, 0]           reply = killed
+//! STATUS:  data = [op, tag, pid, 0]           reply = alive + mask
+//! ARGV:    data = [op, tag, word0, word1]    (16 blob bytes)
+//!          reply = err/ok — the blob's budget word rides word0 on
+//!          refusal (`PM_E_ARGS`)
+//! RESPAWN: data = [op, tag, pid, 0]           (arm the displace)
+//!          reply = ok — the NEXT launch of the brand respawns pid
+//! WAIT:    data = [op, tag, pid, flags]        flags bit0 = NOHANG,
+//!          bit1 = PARK (v3 — the caller conveys a wake handle in
+//!          caps[0]; the reply’s word1 = PM_WAIT_PARKED once the
+//!          wait is registered — the client parks on its own handle,
+//!          the death’s wake is the server’s word)
+//!          reply data = [tag, status, reaped, death_word]
+//! SIGNAL:  data = [op, tag, pid, sig]           (v3 — the cross-
+//!          process delivery: the door word PM_SIGNAL_MARK|sig rides
+//!          the app’s own service channel; SIGKILL routes the destroy
+//!          lever)
+//!          reply = killed / the refusal
+//! AUTHORIZE (v4 — the loader’s consult, exec→perm):
+//!          data = [op, tag, 0, 0]
+//!          caps  = [gate frame (a conveyed READ|TRANSFER reference
+//!          to a page whose head carries permgate’s 128-byte record:
+//!          image digest ‖ manifest digest ‖ signature), -, -, -]
+//!          reply data = [tag, status, verdict, 0] — the verdict word
+//!          is PM_AUTH_VERIFIED / PM_AUTH_UNSIGNED / PM_AUTH_REFUSED;
+//!          a refused frame (wrong object, refused map) answers
+//!          PM_E_BAD_FRAME — a refusal, never a pass (fail-closed is
+//!          the gate’s own law)
+//! ```
+//!
+//! The `image_handle`/`sidecar_handle` name files **in the caller's
+//! FS session**: the FS-endpoint cap riding caps[0] carries the
+//! session's brand, so the manager reads the image and its sidecar
+//! with the session's authority and never sees a path. The purse
+//! (caps[1]) is the application's whole wallet — the load's frames,
+//! and the app's own spending money after it, all draw there.
+//!
+//! The **service slots**: caps[2]/caps[3] carry (in dictionary order)
+//! the service caps the session conveys for the manifest's declared
+//! services beyond `fs` — `net` first, then `timer`. `fs` itself
+//! rides caps[0] (the very cap the reads used): a declared `fs` grant
+//! is a derivation of it, so the application appears to SRV.FS as the
+//! session itself (the per-brand table is the session's — the UPM
+//! inheritance shape).
+//!
+//! ## The sidecar (one page)
+//!
+//! `<image>.mf` — the manifest text (the grammar below) followed by
+//! the 64-byte raw Ed25519 signature tail. The signed message is
+//! `SHA-256(image bytes) || SHA-256(manifest text)`: the signature
+//! covers the program **and its permission declaration** (a swapped
+//! manifest cannot widen the grants — it breaks the signature). The
+//! public key is the compiled-in dev key, overridable by the
+//! `perm.key.w0..w3` facts; `perm.signcheck` = `off` (the documented
+//! dev mode) disables the check.
+//!
+//! ## The app birthright (entry slots, consecutive)
+//!
+//! | slot | grant |
+//! |---|---|
+//! | `arg + 0` | the app's own proc cap |
+//! | `arg + 1` | its service endpoint (brand [`APP_SERVICE_BRAND`]) |
+//! | `arg + 2` | its pool — a `DELEGATE` derivation of the conveyed purse |
+//! | `arg + 3..` | the granted services, dictionary order (`fs`, `net`, `timer`) |
+//!
+//! The launcher's `proc_cap` reply is a derivation the manager keeps
+//! the source of (a revoke reclaims it).
+//!
+//! ## The manifest grammar (fail-closed)
+//!
+//! ```xml
+//! <?xml version="1.0"?>
+//! <app name="hello">
+//!   <grant service="fs"/>
+//!   <grant service="net"/>
+//! </app>
+//! ```
+//!
+//! One root `app` (a `name` attribute, `[a-z0-9._-]{1,31}`), up to 8
+//! `grant` children (a `service` attribute from the closed
+//! dictionary), nothing else — no text, no unknown elements, no
+//! unknown attributes, no duplicates. The grammar's alphabet is so
+//! small the parser *is* the whitelist (the dev-plane XML subset's
+//! fail-closed discipline, tightened to this fixed shape; the
+//! signature's digest covers the bytes).
+
+#![no_std]
+
+//! The protocol version this crate speaks (v6: the **watch plane** —
+//! `PM_OP_WATCH_TICKET`/`WATCH`/`UNWATCH`, a class server's
+//! subscription to a client's death and exec on top of the keeper's
+//! own delivery, DRIVER-MODEL.md §4.1; v5: the manager's own pid
+//! counter — [`PM_PID_FIRST`]; v4: the loader split’s
+//! round — `PM_OP_AUTHORIZE`, the exec→perm gate consult over the
+//! conveyed frame, and the verdict words `PM_AUTH_*`; v3 answered the
+//! park-and-signal round — `PM_OP_WAIT`’s `PARK` bit with the conveyed
+//! wake handle, and `PM_OP_SIGNAL`’s doorbell delivery; v2 answered
+//! the pid discipline, v1 the kernel task id).
+pub const PM_VERSION: u64 = 6;
+
+/// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
+pub const VOID_CAP: u64 = u64::MAX;
+
+// ---------------------------------------------------------------------------
+// Request opcodes (stable — never renumber)
+// ---------------------------------------------------------------------------
+
+/// `LAUNCH`: read the sidecar, verify the signature, load the image
+/// suspended through the linker pipeline, grant the manifest ∩
+/// conveyance rights, lift the task.
+pub const PM_OP_LAUNCH: u64 = 1;
+/// `KILL`: destroy an app this brand launched (the registry is
+/// per-brand — another session's task id is `PM_E_NO_TASK`).
+pub const PM_OP_KILL: u64 = 2;
+/// `STATUS`: an app's liveness and granted-services mask (the
+/// launching brand's own apps only).
+pub const PM_OP_STATUS: u64 = 3;
+/// `ARGV`: append 16 bytes (`word0`, `word1` little-endian) to the
+/// calling brand's pending **birth blob** — the argv/envp/fd-map
+/// conveyor the next `LAUNCH` of the brand bakes into the child (the
+/// process round's W2). The first append claims the pending slot for
+/// the brand; a foreign brand's append while a blob is pending
+/// refuses `PM_E_ARGS` (the launches are sequential — one slot).
+pub const PM_OP_ARGV: u64 = 4;
+/// `RESPAWN`: arm the exec relay — the NEXT `LAUNCH` of this brand
+/// relaunches its image **under the same pid** (the registry row
+/// rekeys onto the new ctx; the old ctx's death word is re-badged to
+/// [`PM_DEATH_SUPPRESS`] — the row's continuation, never a death).
+/// The authority is the badge: an app's PM-session badge IS its own
+/// pid (the manager's own mint), so only the app itself — or the
+/// session that launched it — can arm its respawn.
+pub const PM_OP_RESPAWN: u64 = 5;
+/// `WAIT`: the death relay — a zombie row answers its death word and
+/// retires (`waitpid`'s server half, W4). `flags` bit0 = `NOHANG`
+/// (the poll word: a living child answers `reaped = 0`; the CALLER
+/// parks — the server's one loop never may).
+pub const PM_OP_WAIT: u64 = 6;
+/// `SIGNAL` (v3): the cross-process signal word — the delivery is a
+/// doorbell word (`PM_SIGNAL_MARK|sig`) the manager SENDs onto the
+/// target app's own service channel (its front door, the channel the
+/// pid names); the app's libposix drains the door at its poll points
+/// and the signal lands in the broker. `SIGKILL` routes the destroy
+/// lever (the kill word's own shape); `sig == 0` is the existence
+/// probe. The registry is brand-scoped as ever: a session signals
+/// the apps it launched (the pid alone is not authority).
+pub const PM_OP_SIGNAL: u64 = 7;
+/// `AUTHORIZE` (v4 — the loader split's own word): the exec→perm
+/// consult — the loader conveys the gate frame (permgate's 128-byte
+/// record: the image digest of the very bytes it would map, the
+/// manifest digest, the signature tail) and the authorization server
+/// answers the verdict word. The consult rides SRV.Perm's own door
+/// (the [`PM_GATE_BRAND`] grant in exec's birthright); the loader's
+/// clients never speak this word — PM_ABI's process words stay their
+/// lane, unchanged since v3.
+pub const PM_OP_AUTHORIZE: u64 = 8;
+/// `WATCH_TICKET` (v6): the CALLING app asks for a **watch ticket** on
+/// itself — its consent to be watched by whoever it hands the ticket
+/// to. The authority is the badge (an app's PM badge IS its pid; a
+/// caller that is no live app refuses `PM_E_NO_TASK`). The reply's
+/// cap slot carries the ticket: a reference to the manager's private
+/// anchor object, rights `TRANSFER` only (it can move, never copy,
+/// wait or signal), badged with the ticket id. `word0` = the pid.
+pub const PM_OP_WATCH_TICKET: u64 = 9;
+/// `WATCH` (v6): a class server redeems a ticket its client conveyed.
+/// `caps[0]` = the ticket (moved), `caps[1]` = the **sink** — a
+/// reference to the server's own doorbell channel, rights
+/// `WRITE|TRANSFER`, badged by the server with [`PM_WATCH_SINK_BADGE`]
+/// set (the server's session key in the low bits). `arg` = flags
+/// ([`PM_WATCH_FLAG_QUIESCE`] is reserved, refused in v6). The manager
+/// checks the ticket is a reference to ITS anchor (`CAP_SAME` — a
+/// forged channel with the same badge fails), consumes it, and stores
+/// the sink. Reply: `word0` = the **attested pid** of the ticket's
+/// issuer, `word1` = the watch id. Events then land on the sink as
+/// raw death-shaped words ([`PM_WATCH_EXEC`], or the death word).
+pub const PM_OP_WATCH: u64 = 10;
+/// `UNWATCH` (v6): `arg` = the watch id; only the brand that created
+/// the watch may drop it. The sink reference is released.
+pub const PM_OP_UNWATCH: u64 = 11;
+/// LAUNCH with a foreground terminal sender in caps[2], in place of net.
+pub const PM_OP_LAUNCH_TERMINAL: u64 = 12;
+/// LAUNCH with a pad sender (proto/pad.nidl) in caps[2], in place of
+/// net: the child's tranche gets it as `ROLE_PAD`.
+pub const PM_OP_LAUNCH_PAD: u64 = 13;
+
+/// Whether a launch opcode conveys a console sender in caps[2].
+pub const fn console_launch(opcode: u64) -> bool {
+    opcode == PM_OP_LAUNCH_TERMINAL || opcode == PM_OP_LAUNCH_PAD
+}
+
+// ---------------------------------------------------------------------------
+// Reply status codes (stable — never renumber)
+// ---------------------------------------------------------------------------
+
+/// Success.
+pub const PM_OK: u64 = 0;
+/// The opcode is not one this server speaks.
+pub const PM_E_BAD_OPCODE: u64 = 1;
+/// The request lacks the authority it needs (no/void FS cap or purse).
+pub const PM_E_NO_AUTHORITY: u64 = 2;
+/// A file read refused (no such handle, a closed session, a short or
+/// oversized sidecar — the detail word names which).
+pub const PM_E_BAD_HANDLE: u64 = 3;
+/// The sidecar's manifest did not parse (the grammar is closed).
+pub const PM_E_BAD_MANIFEST: u64 = 4;
+/// The signature check refused (no key match — or no signature at
+/// all, in the checking mode).
+pub const PM_E_SIGNATURE: u64 = 5;
+/// The manifest declared a service whose conveyance slot was void —
+/// the session cannot grant what it does not hold.
+pub const PM_E_NO_SERVICE: u64 = 6;
+/// A load or kernel effect refused mid-launch (the half-built task
+/// was destroyed; the raw word rides the reply).
+pub const PM_E_RESOURCES: u64 = 7;
+/// The per-brand registry is full.
+pub const PM_E_TABLE_FULL: u64 = 8;
+/// `KILL`/`STATUS` named a task this brand did not launch.
+pub const PM_E_NO_TASK: u64 = 9;
+/// Reserved flag bits in a `LAUNCH`.
+pub const PM_E_BAD_FLAGS: u64 = 10;
+/// The birth blob's refusal: an append past [`PM_ARGV_MAX`], a
+/// foreign brand's append over a pending blob, or a blob a launch
+/// was asked to bake with none pending (the detail word is the
+/// pending length, or the budget).
+pub const PM_E_ARGS: u64 = 11;
+/// The AUTHORIZE consult's frame refusal (v4): a void frame cap, a
+/// wrong object type, or a refused read-only map (the detail word
+/// rides the kernel's code). Fail-closed is the gate's own law — an
+/// unreadable frame is never an unsigned pass.
+pub const PM_E_BAD_FRAME: u64 = 12;
+/// The watch plane's refusal (v6): the conveyed ticket is void, is not
+/// a reference to the manager's anchor (`CAP_SAME` said no), or names
+/// a ticket already redeemed or retired; or the sink is void.
+pub const PM_E_BAD_TICKET: u64 = 13;
+
+// ---------------------------------------------------------------------------
+// Brands
+// ---------------------------------------------------------------------------
+
+/// The brand the **loader's** service endpoint carries (the discovery
+/// word; consumers' connect grants mint their own views). The door is
+/// SRV.Exec's since the iter-14 split — the word never moved: every
+/// client that ever asked for "psrv" asks the same brand, the body
+/// behind it did.
+pub const PM_SERVICE_BRAND: u64 = u32::from_le_bytes(*b"psrv") as u64;
+
+/// The brand the **authorization server's** own service endpoint
+/// carries (SRV.Perm's door since the split — the AUTHORIZE consult's
+/// destination; the loader's birthright carries the connect grant
+/// under this word, and nothing else ever needed it).
+pub const PM_GATE_BRAND: u64 = u32::from_le_bytes(*b"pgsv") as u64;
+
+/// The brand of every launched application's own service endpoint
+/// (the app's front door; the manager keeps the mint source).
+pub const APP_SERVICE_BRAND: u64 = u32::from_le_bytes(*b"apsv") as u64;
+
+/// The brand of the manager's death-watch notifications (an app that
+/// exits deliberately — the ud2-exit convention — never faults to its
+/// keeper; the kernel blocks it and fires the watch).
+pub const PM_BRAND_DEATH: u64 = u32::from_le_bytes(*b"pmex") as u64;
+
+// ---------------------------------------------------------------------------
+// The process words' constants (the v2 round)
+// ---------------------------------------------------------------------------
+
+/// The birth blob's budget (the argv/envp/fd-map conveyor's page —
+/// one frame bakes whole; argv+envp+fd rows of a real spawn fit with
+/// room to spare, the budget's own word).
+pub const PM_ARGV_MAX: usize = 2048;
+
+/// The first pid the manager hands out (v5). Pids are the manager's
+/// own counter — the **identity lives in the manager, not in a
+/// capability slot** (v2–v4 used the service channel's slot index:
+/// per-type cap tables start every kind at index 0, so the first
+/// launch answered pid 0 — `fork()`'s child word and `waitpid`'s
+/// any-child word at once). Below this line are the boot set's pids:
+/// SRV.Sys.Init badges each boot task's doorbell with its supervision
+/// id (small, nonzero), so `getpid` never answers 0 anywhere.
+pub const PM_PID_FIRST: u64 = 0x1000;
+/// The last pid (C's `pid_t` is a signed 32-bit word); the counter
+/// wraps back to [`PM_PID_FIRST`], skipping the pids still live in the
+/// registry (zombies included — a pid is reusable only once reaped).
+pub const PM_PID_MAX: u64 = 0x7FFF_FFFF;
+
+/// `PM_OP_WAIT`'s poll bit (the caller parks, never the server).
+pub const PM_WAIT_FLAG_NOHANG: u64 = 1;
+
+/// `PM_OP_WAIT`'s **park bit** (v3): the CALLER conveys a wake handle
+/// (a minted sync-object reference) in `caps[0]`; the manager
+/// registers the wait and answers `word1 = PM_WAIT_PARKED` — the
+/// client parks on its own handle (`SLEEP_WAIT`, the real kernel
+/// park), the manager's death watch wakes it with the dead pid as
+/// the badge, and the re-poll reaps the zombie. A refused park (no
+/// handle conveyed, or the table full) answers the plain "lives"
+/// word — the v2 caller's poll cadence is the fallback discipline,
+/// stated.
+pub const PM_WAIT_FLAG_PARK: u64 = 2;
+
+/// The `WAIT`-with-PARK reply's marker (v3): `word1` answers this
+/// word once the wait is REGISTERED — a v2 server's "lives" reply
+/// carries `word1 = 0` (the death-word slot's zero), so the client
+/// knows the difference and parks only on the real word (a v2
+/// server never strands a v3 caller on an unwakeable park).
+pub const PM_WAIT_PARKED: u64 = 1;
+
+/// The cross-process **signal door word's** marker (v3): the high
+/// bit of the word the manager SENDs onto the app's own service
+/// channel — no doorbell kind (bits 56..58) and no death word (bits
+/// 60..62) ever sets it, so the app's drain tells the signal word
+/// from every other word the channel can carry. The signal number
+/// rides the low 7 bits.
+pub const PM_SIGNAL_MARK: u64 = 1 << 63;
+
+/// The signal word's number half (the low 7 bits — the POSIX row's
+/// own budget, 1..=31).
+pub const fn pm_signal_number(word: u64) -> u64 {
+    word & 0x7F
+}
+
+/// Shapes the delivery word (`PM_SIGNAL_MARK | sig`).
+pub const fn pm_signal_word(sig: u64) -> u64 {
+    PM_SIGNAL_MARK | (sig & 0x7F)
+}
+
+/// The relay-suppression badge bit: a respawn re-binds the OLD ctx's
+/// death word to `pid | PM_DEATH_SUPPRESS` — the exec relay's own
+/// `_exit` arrives under it and the reap branch ignores it (the
+/// row's continuation, never a death; the badge's own high bit,
+/// mirroring the kernel's own timeout-badge discipline).
+pub const PM_DEATH_SUPPRESS: u64 = 1 << 63;
+
+/// The AUTHORIZE reply's verdict words (v4 — the loader split's
+/// vocabulary; permgate's `Admit` on the wire):
+/// 1 — the signature verified against the configured key.
+pub const PM_AUTH_VERIFIED: u64 = 1;
+/// 2 — the gate is off (`perm.signcheck = off`): the launch proceeds
+/// unverified, the reply says so (the documented dev mode's own word).
+pub const PM_AUTH_UNSIGNED: u64 = 2;
+/// 3 — the signature refused (wrong key, tampered bytes, no tail) —
+/// or the consult failed closed (a dead gate is a refusal, never a
+/// silent pass; the gate's own law).
+pub const PM_AUTH_REFUSED: u64 = 3;
+
+/// The watch event marker (v6): an **exec** of the watched pid — the
+/// image was replaced under the same pid, every session of the old
+/// image is dead. The event word is `TASK_DEATH_EXIT | PM_WATCH_EXEC`,
+/// so it routes through the server loop's death branch (bits 60..62)
+/// like any death word; the payload bit tells it apart (real exit
+/// statuses are 32-bit). Any other event word IS the death word.
+pub const PM_WATCH_EXEC: u64 = 1 << 59;
+
+/// The kernel's death kinds (mirrors of `TASK_DEATH_*`, the top three
+/// bits of every death word — permabi stays free of the syscall crate).
+pub const PM_DEATH_EXIT: u64 = 1 << 60;
+pub const PM_DEATH_KILL: u64 = 1 << 61;
+pub const PM_DEATH_FAULT: u64 = 1 << 62;
+
+/// The sink badge namespace (v6 convention): a class server badges
+/// every sink it hands the manager with this bit, and the root line
+/// never mints a client door with it. A death-shaped word arriving on
+/// the server's doorbell under a badge WITHOUT the bit came through
+/// some client's door — a forgery, dropped. Badges of derived
+/// references cannot be changed (`derive` keeps the source badge), so
+/// a client cannot re-badge its door into the namespace.
+pub const PM_WATCH_SINK_BADGE: u64 = 1 << 62;
+
+/// `WATCH` flag (reserved for tier H, DRIVER-MODEL.md §4.1): stop the
+/// keeper's verdict on a fault until the subscriber quiesced the
+/// device. v6 refuses it with `PM_E_BAD_FLAGS`.
+pub const PM_WATCH_FLAG_QUIESCE: u64 = 1;
+
+/// Is this sink event an exec (else it is the death word itself)?
+pub const fn pm_watch_is_exec(word: u64) -> bool {
+    word & PM_WATCH_EXEC != 0 && word & PM_DEATH_EXIT != 0
+}
+
+/// The exec event's word.
+pub const fn pm_watch_exec_word() -> u64 {
+    PM_DEATH_EXIT | PM_WATCH_EXEC
+}
+
+/// The death word's exit-code band (`TASK_DEATH_EXIT | code` — the
+/// code rides the low 60 bits; the kind the top three).
+pub const PM_DEATH_MASK: u64 = (1 << 60) - 1;
+
+// ---------------------------------------------------------------------------
+// The service dictionary (the manifest's grant words)
+// ---------------------------------------------------------------------------
+
+/// The `fs` service: the session's own FS endpoint (caps[0] of the
+/// `LAUNCH`) — a declared grant is a derivation of it, so the app
+/// shares the session's per-brand FS table.
+pub const SERVICE_FS: &str = "fs";
+/// The `net` service: SRV.Net's endpoint, conveyed in caps[2].
+pub const SERVICE_NET: &str = "net";
+/// The `timer` service: SRV.Timer's endpoint, conveyed in caps[3].
+pub const SERVICE_TIMER: &str = "timer";
+
+/// The dictionary's bit for `fs` (the same bit `AUTH_OP_RIGHTS`
+/// projects — the session owner's ceiling word and the manager's
+/// dictionary share the alphabet).
+pub const RIGHT_FS: u64 = 1;
+/// The dictionary's bit for `net`.
+pub const RIGHT_NET: u64 = 2;
+/// The dictionary's bit for `timer`.
+pub const RIGHT_TIMER: u64 = 4;
+
+/// The cap slot of a service's conveyance in the `LAUNCH` request
+/// (`fs` rides caps[0] — the reads' own authority; the two optional
+/// services ride the remaining slots in dictionary order).
+pub fn service_slot(service: &str) -> Option<usize> {
+    match service {
+        SERVICE_FS => Some(0),
+        SERVICE_NET => Some(2),
+        SERVICE_TIMER => Some(3),
+        _ => None,
+    }
+}
+
+/// The dictionary's bit for a service word (`None` — not a word of
+/// the dictionary; the manifest parse refuses it before this matters).
+pub fn service_right(service: &str) -> Option<u64> {
+    match service {
+        SERVICE_FS => Some(RIGHT_FS),
+        SERVICE_NET => Some(RIGHT_NET),
+        SERVICE_TIMER => Some(RIGHT_TIMER),
+        _ => None,
+    }
+}
+
+/// The rights word of a granted-services mask (the reply's audit
+/// word: which services actually landed in the app's endowment).
+pub fn mask_of(services: &[&str]) -> u64 {
+    let mut mask = 0;
+    for s in services {
+        if let Some(bit) = service_right(s) {
+            mask |= bit;
+        }
+    }
+    mask
+}
+
+// ---------------------------------------------------------------------------
+// The sidecar's shape
+// ---------------------------------------------------------------------------
+
+/// One sidecar is one page — the FS transfer unit.
+pub const SIDECAR_MAX: usize = 4096;
+/// The raw Ed25519 signature tail's length.
+pub const SIG_BYTES: usize = 64;
+/// The manifest text's budget (the sidecar minus the signature).
+pub const MANIFEST_MAX: usize = SIDECAR_MAX - SIG_BYTES;
+
+// ---------------------------------------------------------------------------
+// Variables (the `perm.*` facts the loader publishes)
+// ---------------------------------------------------------------------------
+
+/// `perm.signcheck` — the closed dictionary `on`/`off` (default
+/// `on`): the signature gate's mode. `off` is the documented dev
+/// mode — unsigned apps launch, the check skipped loudly.
+pub const VAR_SIGNCHECK: &str = "perm.signcheck";
+/// The signature dictionary's words.
+pub const SIGNCHECK_ON: &str = "on";
+pub const SIGNCHECK_OFF: &str = "off";
+/// The verifying key's words (u64, little-endian across the four
+/// facts = the 32-byte Ed25519 public key; absent = the compiled-in
+/// dev key).
+pub const VAR_KEY_W0: &str = "perm.key.w0";
+pub const VAR_KEY_W1: &str = "perm.key.w1";
+pub const VAR_KEY_W2: &str = "perm.key.w2";
+pub const VAR_KEY_W3: &str = "perm.key.w3";
+
+// ---------------------------------------------------------------------------
+// Request / reply
+// ---------------------------------------------------------------------------
+
+/// One decoded request. The word meanings are per-opcode (the wire
+/// shape is uniform — four data words, four cap slots).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub opcode: u64,
+    /// The caller's correlation id (echoed in the reply).
+    pub tag: u64,
+    /// `LAUNCH`: the image file's handle in the caller's FS session.
+    /// `KILL`/`STATUS`/`WAIT`/`RESPAWN`: the pid. Else zero.
+    pub arg: u64,
+    /// `LAUNCH`: the sidecar file's handle. `WAIT`: the flags word
+    /// (`PM_WAIT_FLAG_NOHANG`). Else zero.
+    pub arg2: u64,
+    /// The request's four conveyed caps, normalized (0 = void):
+    /// `LAUNCH`: `[fs_ep, purse, service_a, service_b]`.
+    pub caps: [u64; 4],
+}
+
+impl Request {
+    /// Encodes the request into the invocation payload (the client's
+    /// side).
+    pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+        *data = match self.opcode {
+            PM_OP_LAUNCH | PM_OP_LAUNCH_TERMINAL | PM_OP_LAUNCH_PAD => [self.opcode, self.tag, self.arg, self.arg2],
+            PM_OP_ARGV => [self.opcode, self.tag, self.arg, self.arg2],
+            PM_OP_WAIT => [self.opcode, self.tag, self.arg, self.arg2],
+            PM_OP_SIGNAL => [self.opcode, self.tag, self.arg, self.arg2],
+            PM_OP_WATCH => [self.opcode, self.tag, self.arg, 0],
+            PM_OP_KILL | PM_OP_STATUS | PM_OP_RESPAWN | PM_OP_AUTHORIZE | PM_OP_UNWATCH => {
+                [self.opcode, self.tag, self.arg, 0]
+            }
+            _ => [self.opcode, self.tag, 0, 0],
+        };
+        *caps = self.caps;
+    }
+
+    /// Decodes a delivered invocation (the four data slots and cap
+    /// slots — the cap ids are already **the server's own** views:
+    /// the kernel's cap transfer granted them into the callee's
+    /// table). Zero cap slots normalize to `VOID_CAP`.
+    pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Self {
+        let opcode = data[0];
+        Self {
+            opcode,
+            tag: data[1],
+            arg: data[2],
+            arg2: data[3],
+            caps: [
+                normalize(caps[0]),
+                normalize(caps[1]),
+                normalize(caps[2]),
+                normalize(caps[3]),
+            ],
+        }
+    }
+
+    /// Whether the opcode is one this protocol defines.
+    pub const fn known_opcode(&self) -> bool {
+        matches!(
+            self.opcode,
+            PM_OP_LAUNCH
+                | PM_OP_LAUNCH_TERMINAL
+                | PM_OP_LAUNCH_PAD
+                | PM_OP_KILL
+                | PM_OP_STATUS
+                | PM_OP_ARGV
+                | PM_OP_RESPAWN
+                | PM_OP_WAIT
+                | PM_OP_SIGNAL
+                | PM_OP_AUTHORIZE
+                | PM_OP_WATCH_TICKET
+                | PM_OP_WATCH
+                | PM_OP_UNWATCH
+        )
+    }
+}
+
+/// A zero cap slot means absent (a capability id of zero is the
+/// caller's own and never names a granted cap here).
+const fn normalize(cap: u64) -> u64 {
+    match cap {
+        0 => VOID_CAP,
+        cap => cap,
+    }
+}
+
+/// One reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reply {
+    /// The echoed request tag.
+    pub tag: u64,
+    /// `PM_OK` or one of the `PM_E_*` codes.
+    pub status: u64,
+    /// `LAUNCH`: the **pid** (v2 — the app's service-channel slot
+    /// index; the child's doorbell badge and the death word's badge
+    /// answer the same number). `STATUS`: alive (1/0). `WAIT`: the
+    /// reaped flag (1 = a zombie answered, 0 = the child lives). An
+    /// error's detail word rides here too.
+    pub word0: u64,
+    /// `LAUNCH`/`STATUS`: the granted-services mask (the audit word).
+    /// `WAIT`: the raw **death word** (the kernel's own
+    /// `TASK_DEATH_*|payload` — the kind in the top three bits, the
+    /// exit code / vector in the low sixty; the caller's own decode).
+    pub word1: u64,
+    /// `LAUNCH` success: the proc-cap derivation riding caps[0] (a
+    /// raw capability id, not a data word).
+    pub proc_cap: u64,
+}
+
+impl Reply {
+    pub const fn err(tag: u64, status: u64) -> Self {
+        Self { tag, status, word0: 0, word1: 0, proc_cap: VOID_CAP }
+    }
+
+    /// A refusal whose detail word rides `word0` (the raw kernel word
+    /// of a refused load step, the refused read's code).
+    pub const fn err_detail(tag: u64, status: u64, detail: u64) -> Self {
+        Self { tag, status, word0: detail, word1: 0, proc_cap: VOID_CAP }
+    }
+
+    /// `LAUNCH`'s success: the **pid** (the app's service-channel slot
+    /// index — v2's word where v1 answered the task id), the granted
+    /// mask, and the proc-cap derivation in caps[0].
+    pub const fn launched(tag: u64, pid: u64, granted_mask: u64, proc_cap: u64) -> Self {
+        Self { tag, status: PM_OK, word0: pid, word1: granted_mask, proc_cap }
+    }
+
+    /// `KILL`'s success.
+    pub const fn killed(tag: u64) -> Self {
+        Self { tag, status: PM_OK, word0: 0, word1: 0, proc_cap: VOID_CAP }
+    }
+
+    /// `STATUS`'s answer.
+    pub const fn status(tag: u64, alive: u64, granted_mask: u64) -> Self {
+        Self { tag, status: PM_OK, word0: alive, word1: granted_mask, proc_cap: VOID_CAP }
+    }
+
+    /// `WAIT`'s answer: `reaped` (1 = a zombie row answered and
+    /// retired; 0 = the child lives, the poll word), and the raw
+    /// **death word** (zero when `reaped` is — the kind rides the top
+    /// three bits, the payload the low sixty; the CALLER decodes it
+    /// onto its `W*` row).
+    pub const fn waited(tag: u64, reaped: u64, death_word: u64) -> Self {
+        Self { tag, status: PM_OK, word0: reaped, word1: death_word, proc_cap: VOID_CAP }
+    }
+
+    /// `WATCH_TICKET`'s success (v6): the issuer's pid and the ticket
+    /// reference riding cap slot 0 (moved — the ticket carries no MINT).
+    pub const fn ticket(tag: u64, pid: u64, ticket: u64) -> Self {
+        Self { tag, status: PM_OK, word0: pid, word1: 0, proc_cap: ticket }
+    }
+
+    /// `WATCH`'s success (v6): the attested pid and the watch id.
+    pub const fn watching(tag: u64, pid: u64, watch_id: u64) -> Self {
+        Self { tag, status: PM_OK, word0: pid, word1: watch_id, proc_cap: VOID_CAP }
+    }
+
+    /// Encodes the reply into the return payload (the proc cap rides
+    /// cap slot 0 on a launch).
+    pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+        *data = [self.tag, self.status, self.word0, self.word1];
+        *caps = [self.proc_cap, VOID_CAP, VOID_CAP, VOID_CAP];
+    }
+
+    /// Decodes a reply from a return payload (the encode's mirror).
+    pub const fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Self {
+        Self {
+            tag: data[0],
+            status: data[1],
+            word0: data[2],
+            word1: data[3],
+            proc_cap: normalize(caps[0]),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+
+    #[test]
+    fn watch_events_route_as_death_words_and_stay_apart() {
+        // Both event shapes carry a death kind bit (60..62): the server
+        // loop's death branch picks them up, never the doorbell decode.
+        let exec = pm_watch_exec_word();
+        assert!(exec & (PM_DEATH_EXIT | PM_DEATH_KILL | PM_DEATH_FAULT) != 0);
+        assert!(pm_watch_is_exec(exec));
+        // A real exit status never reaches bit 59 (32-bit statuses).
+        assert!(!pm_watch_is_exec(PM_DEATH_EXIT | 0xFFFF_FFFF));
+        assert!(!pm_watch_is_exec(PM_DEATH_KILL));
+        assert!(!pm_watch_is_exec(PM_DEATH_FAULT | 14));
+        // The sink namespace bit is no death-kind bit's neighbour that
+        // a word could confuse: it lives in the BADGE, not the word.
+        assert_eq!(PM_WATCH_SINK_BADGE, 1 << 62);
+        // The ticket and watch replies carry their words.
+        let t = Reply::ticket(5, 0x1001, 0x77);
+        let (mut d, mut c) = ([0u64; 4], [0u64; 4]);
+        t.encode(&mut d, &mut c);
+        assert_eq!((d[2], c[0]), (0x1001, 0x77));
+        assert_eq!(Reply::watching(5, 0x1001, 3).word1, 3);
+        let req = Request { opcode: PM_OP_WATCH, tag: 1, arg: PM_WATCH_FLAG_QUIESCE, arg2: 9, caps: [1, 2, 0, 0] };
+        assert!(req.known_opcode());
+        let (mut d, mut c) = ([0u64; 4], [0u64; 4]);
+        req.encode(&mut d, &mut c);
+        assert_eq!(d, [PM_OP_WATCH, 1, PM_WATCH_FLAG_QUIESCE, 0], "arg2 is not a WATCH word");
+    }
+
+    #[test]
+    fn the_words_are_stable() {
+        assert_eq!(PM_OP_LAUNCH, 1);
+        assert_eq!(PM_OP_KILL, 2);
+        assert_eq!(PM_OP_STATUS, 3);
+        assert_eq!(PM_OP_ARGV, 4);
+        assert_eq!(PM_OP_RESPAWN, 5);
+        assert_eq!(PM_OP_WAIT, 6);
+        assert_eq!(PM_OP_SIGNAL, 7, "the park-and-signal round’s word");
+        assert_eq!(PM_OP_AUTHORIZE, 8, "the loader split’s word");
+        assert_eq!(PM_OP_WATCH_TICKET, 9, "the watch plane's words");
+        assert_eq!(PM_OP_WATCH, 10);
+        assert_eq!(PM_OP_UNWATCH, 11);
+        assert_eq!(PM_E_BAD_TICKET, 13);
+        assert_eq!(PM_OK, 0);
+        assert_eq!(PM_E_SIGNATURE, 5);
+        assert_eq!(PM_E_NO_SERVICE, 6);
+        assert_eq!(PM_E_NO_TASK, 9);
+        assert_eq!(PM_E_ARGS, 11);
+        assert_eq!(PM_E_BAD_FRAME, 12, "the AUTHORIZE frame’s refusal");
+        assert_eq!(PM_ARGV_MAX, 2048);
+        assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
+        assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
+        assert_eq!(PM_VERSION, 6, "the watch plane's word");
+        assert_eq!(PM_PID_FIRST, 0x1000, "the manager's first pid");
+        assert_eq!(PM_PID_MAX, 0x7FFF_FFFF, "the wrap word (C's pid_t)");
+        assert_eq!(PM_WAIT_FLAG_NOHANG, 1);
+        assert_eq!(PM_WAIT_FLAG_PARK, 2);
+        assert_eq!(PM_WAIT_PARKED, 1);
+        assert_eq!(PM_SIGNAL_MARK, 1 << 63);
+        assert_eq!(pm_signal_number(pm_signal_word(15)), 15);
+        assert_eq!(pm_signal_word(9) & PM_SIGNAL_MARK, PM_SIGNAL_MARK);
+        assert_eq!(PM_SERVICE_BRAND, u32::from_le_bytes(*b"psrv") as u64);
+        assert_eq!(PM_GATE_BRAND, u32::from_le_bytes(*b"pgsv") as u64);
+        assert_eq!(APP_SERVICE_BRAND, u32::from_le_bytes(*b"apsv") as u64);
+        assert_eq!(PM_BRAND_DEATH, u32::from_le_bytes(*b"pmex") as u64);
+        assert_eq!(PM_AUTH_VERIFIED, 1);
+        assert_eq!(PM_AUTH_UNSIGNED, 2);
+        assert_eq!(PM_AUTH_REFUSED, 3);
+    }
+
+    #[test]
+    fn the_dictionary_maps_words_to_slots_and_bits() {
+        assert_eq!(service_slot(SERVICE_FS), Some(0));
+        assert_eq!(service_slot(SERVICE_NET), Some(2));
+        assert_eq!(service_slot(SERVICE_TIMER), Some(3));
+        assert_eq!(service_slot("audio"), None, "not a word of the dictionary");
+        assert_eq!(service_right(SERVICE_FS), Some(RIGHT_FS));
+        assert_eq!(mask_of(&[SERVICE_FS, SERVICE_TIMER]), RIGHT_FS | RIGHT_TIMER);
+        assert_eq!(mask_of(&[]), 0);
+    }
+
+    #[test]
+    fn requests_round_trip_the_invocation_payload() {
+        let req = Request {
+            opcode: PM_OP_LAUNCH,
+            tag: 0xC0FFEE,
+            arg: 7,   // the image handle
+            arg2: 9,  // the sidecar handle
+            caps: [0x40, 0x51, 0x62, VOID_CAP],
+        };
+        let (mut data, mut caps) = ([0u64; 4], [0u64; 4]);
+        req.encode(&mut data, &mut caps);
+        assert_eq!(data, [PM_OP_LAUNCH, 0xC0FFEE, 7, 9]);
+        assert_eq!(caps, [0x40, 0x51, 0x62, VOID_CAP]);
+        // The decode is the encode's mirror; a zero cap slot is void.
+        let back = Request::decode(&data, &[0x40, 0x51, 0, 0]);
+        assert_eq!(back.caps, [0x40, 0x51, VOID_CAP, VOID_CAP]);
+        assert!(back.known_opcode());
+        // KILL carries the pid in the first argument slot.
+        let k = Request { opcode: PM_OP_KILL, tag: 1, arg: 12, arg2: 0, caps: [VOID_CAP; 4] };
+        k.encode(&mut data, &mut caps);
+        assert_eq!(data, [PM_OP_KILL, 1, 12, 0]);
+        assert!(!Request { opcode: 12, tag: 0, arg: 0, arg2: 0, caps: [VOID_CAP; 4] }.known_opcode());
+        // The process words: ARGV rides its two blob words, WAIT its
+        // pid and flags, RESPAWN its pid.
+        let a = Request { opcode: PM_OP_ARGV, tag: 7, arg: 0x4142_4344_4546_4748, arg2: 0x5152, caps: [VOID_CAP; 4] };
+        a.encode(&mut data, &mut caps);
+        assert_eq!(data, [PM_OP_ARGV, 7, 0x4142_4344_4546_4748, 0x5152]);
+        let w = Request { opcode: PM_OP_WAIT, tag: 8, arg: 0x21, arg2: PM_WAIT_FLAG_NOHANG, caps: [VOID_CAP; 4] };
+        w.encode(&mut data, &mut caps);
+        assert_eq!(data, [PM_OP_WAIT, 8, 0x21, PM_WAIT_FLAG_NOHANG]);
+        let r = Request { opcode: PM_OP_RESPAWN, tag: 9, arg: 0x21, arg2: 0, caps: [VOID_CAP; 4] };
+        r.encode(&mut data, &mut caps);
+        assert_eq!(data, [PM_OP_RESPAWN, 9, 0x21, 0]);
+        assert!(a.known_opcode() && w.known_opcode() && r.known_opcode());
+        // The loader split's word: the AUTHORIZE consult rides its
+        // frame cap (the conveyed permgate record), no data words
+        // beyond the op and the tag.
+        let z = Request {
+            opcode: PM_OP_AUTHORIZE,
+            tag: 10,
+            arg: 0,
+            arg2: 0,
+            caps: [0x77, VOID_CAP, VOID_CAP, VOID_CAP],
+        };
+        z.encode(&mut data, &mut caps);
+        assert_eq!(data, [PM_OP_AUTHORIZE, 10, 0, 0]);
+        assert_eq!(caps[0], 0x77);
+        assert!(z.known_opcode());
+    }
+
+    #[test]
+    fn replies_encode_their_words_and_cap() {
+        let (mut data, mut caps) = ([0u64; 4], [0u64; 4]);
+        Reply::launched(5, 0x21, RIGHT_FS | RIGHT_NET, 0x99).encode(&mut data, &mut caps);
+        assert_eq!(data, [5, PM_OK, 0x21, RIGHT_FS | RIGHT_NET]);
+        assert_eq!(caps, [0x99, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!(
+            Reply::decode(&data, &caps),
+            Reply::launched(5, 0x21, RIGHT_FS | RIGHT_NET, 0x99)
+        );
+        // WAIT answers the reaped flag and the raw death word (the
+        // kind in the top bits — here a TASK_DEATH_EXIT|3 shape).
+        Reply::waited(7, 1, (1 << 60) | 3).encode(&mut data, &mut caps);
+        assert_eq!(data, [7, PM_OK, 1, (1 << 60) | 3]);
+        assert_eq!(caps, [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!(Reply::decode(&data, &caps).word1, (1 << 60) | 3);
+        // An error's cap slot is void; the decode of a zero slot too.
+        Reply::err_detail(6, PM_E_RESOURCES, 0x1F3).encode(&mut data, &mut caps);
+        assert_eq!(caps, [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!(Reply::decode(&data, &[0, 0, 0, 0]).status, PM_E_RESOURCES);
+    }
+
+    #[test]
+    fn the_sidecar_budgets_are_coherent() {
+        assert_eq!(MANIFEST_MAX + SIG_BYTES, SIDECAR_MAX);
+        assert_eq!(SIG_BYTES, 64, "the raw Ed25519 signature length");
+    }
+}

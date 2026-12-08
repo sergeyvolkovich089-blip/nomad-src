@@ -1,0 +1,21 @@
+[package]
+name = "libdevice"
+version = "0.1.0"
+edition.workspace = true
+description = "libdevice — the object API to devices: interfaces (Stream, Clock, Power) as typed clients over the device protocols (GIO-stream, PLAT_ABI), the catalog (srv-dev's CLAIM_CLASS with instance selectors and names, PROVIDE), and a C ABI for libc. Every library — libc, a language's std — talks to the servers directly over IPC through it; no emulation layer in between."
+
+[lib]
+name = "device"
+
+[features]
+# The C veneer (`nomad_device_*`) llvm-libc's OS layer links against.
+capi = []
+
+[dependencies]
+devabi = { package = "mimoza-devabi", path = "../abi/devabi" }
+gio = { package = "mimoza-gio", path = "../abi/gio" }
+platabi = { package = "mimoza-platabi", path = "../abi/platabi" }
+
+# The real adapters (the nomad target only).
+[target.'cfg(target_os = "none")'.dependencies]
+nomad = { package = "libnomad", path = "../libnomad" }

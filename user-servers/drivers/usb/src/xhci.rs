@@ -1,0 +1,383 @@
+//! CrabUSB transport for one USB Mass Storage Bulk-Only interface.
+
+use core::{
+    future::Future,
+    pin::pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+
+use crab_usb::{
+    Device, DeviceInfo, EndpointHandle, Event, EventHandler, InterfaceSession, KernelOp, USBHost,
+    usb_if::{
+        descriptor::EndpointType,
+        endpoint::{TransferRequest, TransferStatus},
+        err::{TransferError as UsbTransferError, USBError},
+        host::ControlSetup,
+        transfer::{Recipient, Request, RequestType},
+    },
+};
+use drv_usb::bot::{BulkTransport, TransferError};
+use nomad::{SysResult, task, time};
+
+pub struct Clock {
+    pub frequency: u64,
+}
+
+impl Clock {
+    pub fn ticks(&self) -> u64 {
+        match time::time_now() {
+            SysResult::Ok(ticks) => ticks as u64,
+            SysResult::Err(_) => crate::fail("clock"),
+        }
+    }
+
+    /// `duration` in clock ticks.
+    pub fn ticks_in(&self, duration: Duration) -> u64 {
+        (duration.as_nanos() * u128::from(self.frequency) / 1_000_000_000) as u64
+    }
+
+    pub fn elapsed(&self, since: u64, duration: Duration) -> bool {
+        let ticks = u128::from(self.ticks().wrapping_sub(since));
+        ticks * 1_000_000_000 >= duration.as_nanos() * u128::from(self.frequency)
+    }
+}
+
+impl KernelOp for Clock {
+    fn delay(&self, duration: Duration) {
+        let start = self.ticks();
+        while !self.elapsed(start, duration) {
+            let _ = task::task_yield();
+        }
+    }
+}
+
+/// A root-hub port changed since the driver last looked. Set by
+/// [`pump`], including inside a transfer, and consumed by the port probe.
+static PORT_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Drains the event ring until it is empty, noting port changes.
+pub fn pump(events: &EventHandler) {
+    loop {
+        match events.handle_event() {
+            Event::Nothing => return,
+            Event::PortChange { .. } => PORT_CHANGED.store(true, Ordering::Relaxed),
+            Event::TransferActivity { .. } | Event::Stopped => {}
+        }
+    }
+}
+
+/// Whether a port changed since the last call.
+pub fn take_port_change() -> bool {
+    PORT_CHANGED.swap(false, Ordering::Relaxed)
+}
+
+pub fn drive<F: Future>(future: F, events: &EventHandler, clock: &Clock) -> F::Output {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    let start = clock.ticks();
+    loop {
+        pump(events);
+        if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+            return result;
+        }
+        if clock.elapsed(start, Duration::from_secs(5)) {
+            // Requests can retain pointers into the caller's frame. Task teardown
+            // revokes its IOMMU mappings before its memory can be recycled.
+            crate::fail("controller or transfer timed out");
+        }
+        let _ = task::task_yield();
+    }
+}
+
+pub struct Bulk<'a> {
+    device: Device,
+    _claimed: InterfaceSession,
+    interface: u8,
+    input: EndpointHandle,
+    output: EndpointHandle,
+    events: &'a EventHandler,
+    clock: &'a Clock,
+}
+
+impl<'a> Bulk<'a> {
+    pub async fn claim(
+        host: &mut USBHost,
+        info: &DeviceInfo,
+        events: &'a EventHandler,
+        clock: &'a Clock,
+    ) -> Result<Option<Self>, USBError> {
+        let selection = info.configurations().iter().find_map(|config| {
+            config.interfaces.iter().flat_map(|interface| &interface.alt_settings).find_map(|alt| {
+                if (alt.class, alt.subclass, alt.protocol) != (0x08, 0x06, 0x50) {
+                    return None;
+                }
+                let bulk = |input| {
+                    alt.endpoints.iter()
+                        .find(|ep| ep.transfer_type == EndpointType::Bulk && (ep.address & 0x80 != 0) == input)
+                        .map(|ep| ep.address)
+                };
+                Some((config.configuration_value, alt.interface_number, alt.alternate_setting, bulk(true)?, bulk(false)?))
+            })
+        });
+        let Some((config, interface, alternate, input, output)) = selection else {
+            return Ok(None);
+        };
+
+        let mut device = host.open_device(info).await?;
+        device.set_configuration(config).await?;
+        let claimed = device.claim_interface(interface, alternate).await?;
+        Ok(Some(Self {
+            input: claimed.endpoint(input)?,
+            output: claimed.endpoint(output)?,
+            device,
+            _claimed: claimed,
+            interface,
+            events,
+            clock,
+        }))
+    }
+
+    fn transfer(&self, endpoint: &EndpointHandle, request: TransferRequest) -> Result<usize, TransferError> {
+        let result = drive(endpoint.wait(request), self.events, self.clock).map_err(transfer_error)?;
+        match result.status {
+            TransferStatus::Completed => Ok(result.actual_length),
+            TransferStatus::Stalled => Err(TransferError::Stall),
+            _ => Err(TransferError::Io),
+        }
+    }
+
+    fn control(&mut self, setup: ControlSetup) -> Result<(), TransferError> {
+        drive(self.device.control_out(setup, &[]), self.events, self.clock)
+            .map(|_| ())
+            .map_err(transfer_error)
+    }
+}
+
+impl BulkTransport for Bulk<'_> {
+    fn bulk_out(&mut self, bytes: &[u8]) -> Result<usize, TransferError> {
+        self.transfer(&self.output, TransferRequest::bulk_out(bytes))
+    }
+
+    fn bulk_in(&mut self, bytes: &mut [u8]) -> Result<usize, TransferError> {
+        self.transfer(&self.input, TransferRequest::bulk_in(bytes))
+    }
+
+    fn clear_halt(&mut self, input: bool) -> Result<(), TransferError> {
+        let endpoint = if input { self.input.clone() } else { self.output.clone() };
+        self.control(ControlSetup {
+            request_type: RequestType::Standard,
+            recipient: Recipient::Endpoint,
+            request: Request::ClearFeature,
+            value: 0, // ENDPOINT_HALT
+            index: u16::from(endpoint.info().address.raw()),
+        })?;
+        drive(endpoint.reset(), self.events, self.clock).map_err(transfer_error)
+    }
+
+    fn reset(&mut self) -> Result<(), TransferError> {
+        self.control(ControlSetup {
+            request_type: RequestType::Class,
+            recipient: Recipient::Interface,
+            request: Request::Other(0xff), // Bulk-Only Mass Storage Reset
+            value: 0,
+            index: u16::from(self.interface),
+        })
+    }
+
+    fn max_lun(&mut self) -> Result<u8, TransferError> {
+        let mut lun = [0];
+        let setup = ControlSetup {
+            request_type: RequestType::Class,
+            recipient: Recipient::Interface,
+            request: Request::Other(0xfe), // Get Max LUN
+            value: 0,
+            index: u16::from(self.interface),
+        };
+        match drive(self.device.control_in(setup, &mut lun), self.events, self.clock) {
+            Ok(1) => Ok(lun[0]),
+            Ok(_) => Ok(0),
+            Err(UsbTransferError::Stall) => {
+                // A STALL halts the default pipe in the xHC until reset.
+                drive(self.device.ctrl_ep_ref().reset(), self.events, self.clock).map_err(transfer_error)?;
+                Err(TransferError::Stall)
+            }
+            Err(error) => Err(transfer_error(error)),
+        }
+    }
+}
+
+fn transfer_error(error: UsbTransferError) -> TransferError {
+    match error {
+        UsbTransferError::Disconnected | UsbTransferError::NoDevice => TransferError::Disconnected,
+        UsbTransferError::Stall => TransferError::Stall,
+        _ => TransferError::Io,
+    }
+}
+
+/// HID class requests (HID 1.11 §7.2).
+const HID_SET_REPORT: u8 = 0x09;
+const HID_SET_IDLE: u8 = 0x0A;
+const HID_SET_PROTOCOL: u8 = 0x0B;
+/// The class descriptor type of a report descriptor.
+const HID_REPORT_DESCRIPTOR: u16 = 0x22;
+/// The longest report descriptor read (the request returns what the
+/// device has; real ones are a few hundred bytes).
+const REPORT_DESCRIPTOR_MAX: usize = 4096;
+
+/// One HID interface: the parsed device, its interrupt IN endpoint and
+/// the report transfer kept in flight between interrupts.
+pub struct HidInterface {
+    _claimed: InterfaceSession,
+    pub interface: u8,
+    pub hid: drv_usb::hid::HidDevice,
+    input: EndpointHandle,
+    /// The report buffer; the controller writes it while `pending` is
+    /// set, so it lives (and does not move) as long as the interface.
+    buffer: alloc::boxed::Box<[u8]>,
+    pending: Option<crab_usb::usb_if::endpoint::RequestId>,
+}
+
+/// Every HID interface of one device (a keyboard with a media-key
+/// interface, a combo receiver).
+pub struct HidPort<'a> {
+    device: Device,
+    pub interfaces: alloc::vec::Vec<HidInterface>,
+    events: &'a EventHandler,
+    clock: &'a Clock,
+}
+
+/// What [`HidPort::poll`] found on one interface.
+pub enum Report<'r> {
+    Data(&'r [u8]),
+    /// The device left.
+    Gone,
+}
+
+impl<'a> HidPort<'a> {
+    /// Opens `info` if it has HID interfaces with an interrupt IN
+    /// endpoint: report protocol, no idle repeat, descriptor parsed.
+    /// `Ok(None)` — not a HID device (or nothing the driver can read).
+    pub async fn claim(
+        host: &mut USBHost,
+        info: &DeviceInfo,
+        events: &'a EventHandler,
+        clock: &'a Clock,
+    ) -> Result<Option<Self>, USBError> {
+        let Some(config) = info.configurations().first() else { return Ok(None) };
+        let candidates: alloc::vec::Vec<(u8, u8, u8, u8, usize)> = config.interfaces.iter()
+            .filter_map(|interface| interface.alt_settings.first())
+            .filter(|alt| alt.class == 0x03)
+            .filter_map(|alt| {
+                let ep = alt.endpoints.iter().find(|ep| {
+                    ep.transfer_type == EndpointType::Interrupt && ep.address & 0x80 != 0
+                })?;
+                Some((alt.interface_number, alt.alternate_setting, alt.subclass, ep.address,
+                    usize::from(ep.max_packet_size).max(8)))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let mut device = host.open_device(info).await?;
+        device.set_configuration(config.configuration_value).await?;
+        let mut interfaces = alloc::vec::Vec::new();
+        for (number, alternate, subclass, address, packet) in candidates {
+            let claimed = device.claim_interface(number, alternate).await?;
+            let class_out = |request, value| ControlSetup {
+                request_type: RequestType::Class,
+                recipient: Recipient::Interface,
+                request: Request::Other(request),
+                value,
+                index: u16::from(number),
+            };
+            // A boot-subclass device starts in whatever protocol the
+            // firmware left; the report protocol is what the descriptor
+            // describes. Devices that refuse are told nothing more.
+            if subclass == 1 {
+                let _ = device.control_out(class_out(HID_SET_PROTOCOL, 1), &[]).await;
+            }
+            // Idle 0: report on change only (no repeats from the device;
+            // autorepeat is the consumer's policy — INPUT.md D3).
+            let _ = device.control_out(class_out(HID_SET_IDLE, 0), &[]).await;
+            let mut descriptor = alloc::vec![0u8; REPORT_DESCRIPTOR_MAX];
+            let setup = ControlSetup {
+                request_type: RequestType::Standard,
+                recipient: Recipient::Interface,
+                request: Request::GetDescriptor,
+                value: HID_REPORT_DESCRIPTOR << 8,
+                index: u16::from(number),
+            };
+            let length = match device.control_in(setup, &mut descriptor).await {
+                Ok(length) => length,
+                Err(_) => continue,
+            };
+            let Ok(hid) = drv_usb::hid::HidDevice::new(&descriptor[..length]) else { continue };
+            interfaces.push(HidInterface {
+                input: claimed.endpoint(address)?,
+                _claimed: claimed,
+                interface: number,
+                hid,
+                buffer: alloc::vec![0u8; packet].into_boxed_slice(),
+                pending: None,
+            });
+        }
+        if interfaces.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self { device, interfaces, events, clock }))
+    }
+
+    pub fn vendor_product(&self) -> (u16, u16) {
+        (self.device.vendor_id(), self.device.product_id())
+    }
+
+    /// Keeps one report transfer in flight on interface `index` and
+    /// hands a completed one to `sink`. Never blocks.
+    pub fn poll(&mut self, index: usize, mut sink: impl FnMut(&mut drv_usb::hid::HidDevice, Report<'_>)) {
+        let Some(i) = self.interfaces.get_mut(index) else { return };
+        if let Some(id) = i.pending {
+            match i.input.reclaim(id) {
+                Ok(None) => return,
+                Ok(Some(done)) => {
+                    i.pending = None;
+                    match done.status {
+                        TransferStatus::Completed => {
+                            let n = done.actual_length.min(i.buffer.len());
+                            sink(&mut i.hid, Report::Data(&i.buffer[..n]));
+                        }
+                        // A stall or error: resubmit below; a dead
+                        // device answers the next submit with an error.
+                        _ => {}
+                    }
+                }
+                Err(UsbTransferError::Disconnected | UsbTransferError::NoDevice) => {
+                    i.pending = None;
+                    sink(&mut i.hid, Report::Gone);
+                    return;
+                }
+                Err(_) => i.pending = None,
+            }
+        }
+        match i.input.submit(TransferRequest::interrupt_in(&mut i.buffer)) {
+            Ok(id) => i.pending = Some(id),
+            Err(UsbTransferError::Disconnected | UsbTransferError::NoDevice) => sink(&mut i.hid, Report::Gone),
+            Err(_) => {}
+        }
+    }
+
+    /// Sends interface `index`'s LED report (SET_REPORT, output type).
+    pub fn send_leds(&mut self, index: usize) {
+        let Some(i) = self.interfaces.get(index) else { return };
+        let Some((id, bytes)) = i.hid.led_report() else { return };
+        let setup = ControlSetup {
+            request_type: RequestType::Class,
+            recipient: Recipient::Interface,
+            request: Request::Other(HID_SET_REPORT),
+            value: 0x0200 | u16::from(id), // report type 2 = output
+            index: u16::from(i.interface),
+        };
+        let _ = drive(self.device.control_out(setup, &bytes), self.events, self.clock);
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "memory_allocator"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ksync = { workspace = true }
+llfree =  {workspace = true}
+spin =   {workspace = true, features = ["lock_api"]}
+attachable-slab-allocator  = {workspace = true}
+thiserror =  {workspace = true}
+
+talc = {workspace = true}
+
+system_types = {workspace = true}
+
+# Гранула MMU для aarch64 (см. page_manager/geom.rs); 16k пробрасывается в llfree.
+[features]
+default = []
+# Глобальный аллокатор ядра: включает только финальный бинарник.
+kernel-heap = []
+granule-16k = ["llfree/16K"]
+granule-64k = []

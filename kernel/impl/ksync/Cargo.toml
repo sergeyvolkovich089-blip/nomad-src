@@ -1,0 +1,8 @@
+[package]
+name = "ksync"
+version = "0.1.0"
+edition = "2024"
+description = "Спин-локи ядра nomad: ожидание лока — точка обслуживания TLB-shootdown"
+
+[dependencies]
+spin = { workspace = true }

@@ -1,0 +1,28 @@
+[package]
+name = "drv-usb"
+version = "0.1.0"
+edition.workspace = true
+
+[features]
+boot = ["dep:devabi", "dep:ax-crate-interface", "dep:ax-sync", "dep:crab-usb", "dep:dma-api", "dep:drv-ahci", "dep:fs", "dep:nomad", "dep:talc", "dep:libdrv"]
+
+[[bin]]
+name = "drv-usb"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+gio = { package = "mimoza-gio", path = "../../abi/gio" }
+ioserver-disk = { path = "../../servers/disk" }
+hidparser = { version = "1.0.4", default-features = false }
+inputabi = { package = "mimoza-inputabi", path = "../../abi/inputabi" }
+devabi = { package = "mimoza-devabi", path = "../../abi/devabi", optional = true }
+ax-crate-interface = { version = "=0.5.8", optional = true }
+ax-sync = { version = "=0.6.0", optional = true }
+crab-usb = { version = "=0.12.1", default-features = false, optional = true }
+dma-api = { version = "0.10", optional = true }
+drv-ahci = { path = "../ahci", optional = true }
+fs = { package = "mimoza-fs", path = "../../abi/fs", optional = true }
+nomad = { package = "libnomad", path = "../../libnomad", optional = true }
+talc = { version = "5.1.1", optional = true }
+libdrv = { package = "mimoza-drv", path = "../../libdrv", optional = true }

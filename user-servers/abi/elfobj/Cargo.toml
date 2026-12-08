@@ -1,0 +1,13 @@
+[package]
+name = "mimoza-elfobj"
+version = "0.1.0"
+edition.workspace = true
+description = "ELF64 object loading shared by the loader, SRV.Link and librtld (docs/link-server.md §9)."
+
+[lib]
+name = "elfobj"
+
+[dependencies]
+# Zero-alloc, zero-copy ELF64 parsing — the one ELF implementation in
+# the system (the loader's own hand-spliced readers moved here).
+elf = { version = "0.8.0", default-features = false }

@@ -1,0 +1,7 @@
+[package]
+name = "font8x16"
+version = "0.1.0"
+edition = "2024"
+description = "Растровый шрифт 8x16 (ASCII + кириллица) и вывод текста в линейный фреймбуфер 32 бит: экран паники ядра, позже консоль srv-dm"
+
+[dependencies]

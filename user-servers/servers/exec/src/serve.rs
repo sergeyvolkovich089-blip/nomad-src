@@ -1,0 +1,1729 @@
+//! The PM_ABI dispatcher: one pure function from a decoded request
+//! to the reply — no kernel effects of its own (the launch rides the
+//! seam, the kill/status/wait ride the registry and the pending
+//! store), so the host tests cover the whole protocol surface.
+//!
+//! The process round's own words ride here: the **pending store**
+//! (`ArgvStore` — the birth blob the caller streams in 16-byte
+//! `PM_OP_ARGV` appends, plus the armed respawn word), the **pid
+//! coordinates** (KILL/STATUS/WAIT/RESPAWN address the pid, the
+//! cap-slot index), and the **zombie discipline** (a death sets the
+//! row's exit word, a WAIT consumes it — the row retires only then;
+//! a respawn REKEYS the standing row onto the replacement, the old
+//! ctx's death word re-badged to the suppression bit dies quietly).
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use permabi::{
+    PM_ARGV_MAX, PM_DEATH_SUPPRESS, PM_E_ARGS, PM_E_BAD_FLAGS, PM_E_BAD_OPCODE, PM_E_BAD_TICKET,
+    PM_E_NO_TASK, PM_E_RESOURCES, PM_E_TABLE_FULL, PM_OP_ARGV, PM_OP_KILL, PM_OP_LAUNCH,
+    PM_OP_RESPAWN, PM_OP_SIGNAL, PM_OP_STATUS, PM_OP_UNWATCH, PM_OP_WAIT, PM_OP_WATCH,
+    PM_OP_WATCH_TICKET, PM_SIGNAL_MARK, PM_WAIT_FLAG_NOHANG, PM_WAIT_FLAG_PARK, PM_WAIT_PARKED,
+    Reply, Request, VOID_CAP,
+};
+
+use crate::launch::{LaunchAuthority, LaunchSeam, launch};
+use crate::registry::{App, Apps, Retired};
+use crate::watch::{KILL_WORD, WatchRefusal, Watches};
+
+// ---------------------------------------------------------------------------
+// The parked-waits table (the v3 park round)
+// ---------------------------------------------------------------------------
+
+/// How many parked `WAIT`s the manager tracks (one per parking caller
+/// — the waits are the CALLER's words; the budget is the honest v1).
+pub const WAITS_MAX: usize = 4;
+
+/// One registered parked wait: the badge that asked, the pid it waits
+/// on (`0` = any child of the brand), and the **wake handle** the
+/// caller conveyed (a minted sync-object reference — the death's wake
+/// is the manager's own word: the badge the wake carries is the dead
+/// pid, the caller's re-poll reaps the zombie).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingWait {
+    /// The waiting caller's badge (the re-poll's identity word).
+    brand: u64,
+    /// The waited pid (`0` = any child of the brand).
+    pid: u64,
+    /// The conveyed wake handle (the manager's own view — the reference
+    /// the CALLER minted off its own sleep object).
+    wake: u64,
+}
+
+/// The parked-waits table (the fixed-slot discipline — the registry's
+/// own shape): the `WAIT|PARK` registration, the death's wake scan, the
+/// kill/reap retire scans. Pure over its rows; the composition root
+/// owns one alongside the registry.
+#[derive(Debug)]
+pub struct PendingWaits {
+    rows: [Option<PendingWait>; WAITS_MAX],
+}
+
+impl PendingWaits {
+    pub const fn new() -> Self {
+        Self {
+            rows: [None; WAITS_MAX],
+        }
+    }
+
+    /// Registers a parked wait (a full table answers `false` — the
+    /// caller falls back to the poll cadence, the honest word).
+    pub fn register(&mut self, brand: u64, pid: u64, wake: u64) -> bool {
+        let Some(slot) = self.rows.iter_mut().find(|r| r.is_none()) else {
+            return false;
+        };
+        *slot = Some(PendingWait { brand, pid, wake });
+        true
+    }
+
+    /// The rows a death of `pid` wakes (the dead pid's own row, and the
+    /// any-child rows — `pid == 0`'s word; the any-child rows wake on
+    /// ANY child of the registering brand, the caller's re-poll sorts
+    /// whose zombie it was). The caller drives the wakes and drops the
+    /// rows.
+    pub fn wakees_of(&self, dead_pid: u64) -> Vec<(u64, u64)> {
+        self.rows
+            .iter()
+            .flatten()
+            .filter(|w| w.pid == dead_pid || w.pid == 0)
+            .map(|w| (w.wake, dead_pid))
+            .collect()
+    }
+
+    /// Retires the rows whose wake handle is `handle` (the wake's own
+    /// second half — one wake, one row).
+    pub fn retire(&mut self, handle: u64) {
+        for r in self.rows.iter_mut() {
+            if let Some(w) = r {
+                if w.wake == handle {
+                    *r = None;
+                }
+            }
+        }
+    }
+
+    /// Retires every row of `brand` (a dead session's cleanup — the
+    /// conveyed wake references die with it).
+    pub fn retire_brand(&mut self, brand: u64) {
+        for r in self.rows.iter_mut() {
+            if let Some(w) = r {
+                if w.brand == brand {
+                    *r = None;
+                }
+            }
+        }
+    }
+
+    /// How many rows live (the verification surface).
+    pub fn len(&self) -> usize {
+        self.rows.iter().flatten().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for PendingWaits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The caller's pending conveyor: the **birth blob** (the
+/// argv/envp/fd-map bytes streamed in ahead of a launch — one slot,
+/// the launches are strictly sequential on the one loop; the first
+/// append claims the slot for the calling brand, a foreign brand's
+/// append over a pending blob refuses) and the **armed respawn**
+/// (the pid the NEXT launch of this brand displaces — the exec
+/// relay's word). A launch attempt consumes both (a failed launch
+/// re-sends — the honest word, never a stale blob riding twice).
+pub struct ArgvStore {
+    /// The claiming brand (the blob's owner — `0` when empty).
+    brand: u64,
+    /// The armed respawn's pid (`None` = a plain launch next).
+    displace: Option<u64>,
+    /// The blob bytes.
+    blob: [u8; PM_ARGV_MAX],
+    /// The blob's live length.
+    len: usize,
+}
+
+impl ArgvStore {
+    pub const fn new() -> Self {
+        Self {
+            brand: 0,
+            displace: None,
+            blob: [0; PM_ARGV_MAX],
+            len: 0,
+        }
+    }
+
+    /// Appends one 16-byte chunk (two little-endian words). The first
+    /// append on an empty store claims it for `brand`; a foreign
+    /// brand's append over a pending blob refuses (the detail word =
+    /// the pending length); an append past the budget refuses (the
+    /// detail = the budget).
+    pub fn append(&mut self, brand: u64, w0: u64, w1: u64) -> Result<usize, usize> {
+        if self.len == 0 {
+            self.brand = brand;
+        } else if self.brand != brand {
+            return Err(self.len as usize);
+        }
+        if self.len + 16 > PM_ARGV_MAX {
+            return Err(PM_ARGV_MAX);
+        }
+        self.blob[self.len..self.len + 8].copy_from_slice(&w0.to_le_bytes());
+        self.blob[self.len + 8..self.len + 16].copy_from_slice(&w1.to_le_bytes());
+        self.len += 16;
+        Ok(self.len)
+    }
+
+    /// Arms the respawn word: the NEXT launch of this brand displaces
+    /// `pid`'s row (the authority was the caller's own — the badge or
+    /// the launching brand; the dispatcher checked before arming).
+    pub fn arm(&mut self, brand: u64, pid: u64) {
+        self.brand = brand;
+        self.displace = Some(pid);
+    }
+
+    /// Takes the whole pending word — the blob (copied to the
+    /// caller's stack; the budget is one page), its length, and the
+    /// armed respawn. The store resets: a launch attempt, success or
+    /// refusal, consumes everything.
+    pub fn consume(&mut self) -> ([u8; PM_ARGV_MAX], usize, Option<u64>) {
+        let blob = self.blob;
+        let len = self.len;
+        let displace = self.displace;
+        self.len = 0;
+        self.displace = None;
+        (blob, len, displace)
+    }
+
+    /// The pending length (the progress word an `ARGV` reply answers).
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Default for ArgvStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The loader's whole state the dispatcher runs on: the registry, the
+/// pending conveyor, the parked-waits table (the v3 word), the launch
+/// authorities, and the **gate oracle** — the verdict source (the
+/// remote `PM_OP_AUTHORIZE` consult in the real composition, the
+/// compiled-in local gate in the perm-less dev world and the host
+/// tests).
+pub struct Perm<'a> {
+    pub registry: &'a mut Apps,
+    /// The caller's pending birth blob and respawn word (the process
+    /// round's conveyor — the composition root owns the store; the
+    /// host tests hand one in).
+    pub pending: &'a mut ArgvStore,
+    /// The parked `WAIT|PARK` rows (the park round's own conveyor).
+    pub waits: &'a mut PendingWaits,
+    /// The watch plane (v6): tickets and the class servers' death/exec
+    /// subscriptions.
+    pub watches: &'a mut Watches,
+    pub authority: LaunchAuthority,
+    /// The verdict source the launch consults before the first map
+    /// (the loader split's own word: the signature check lives in
+    /// SRV.Perm now, the consult is the seam).
+    pub gate: &'a dyn permgate::GateOracle,
+}
+
+/// Serves one request. `brand` is the delivered CALL's word (the
+/// registry's key — the identity, never a client-chosen word; an
+/// app's PM-session badge is its own pid, the manager's own mint).
+pub fn serve<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, brand: u64) -> Reply {
+    let reply = serve_one(state, seam, req, brand);
+    // The watch plane's delivery rides every pass of the loop: an
+    // event a request produced (a kill, an exec) leaves now, an event a
+    // full sink held back retries (the keeper never parks on a sink).
+    flush_watches(state.watches, seam);
+    reply
+}
+
+/// Delivers the watch plane's pending events through the seam (the
+/// loop's every pass; one compare when nothing is pending).
+pub fn flush_watches<S: LaunchSeam>(watches: &mut Watches, seam: &mut S) {
+    struct Port<'s, S: LaunchSeam>(&'s mut S);
+    impl<S: LaunchSeam> crate::watch::SinkPort for Port<'_, S> {
+        fn send(&mut self, sink: u64, word: u64) -> crate::watch::SinkSend {
+            self.0.sink_send(sink, word)
+        }
+        fn release(&mut self, sink: u64) {
+            let _ = self.0.cap_drop(sink);
+        }
+    }
+    watches.flush(&mut Port(seam));
+}
+
+fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, brand: u64) -> Reply {
+    if !req.known_opcode() {
+        return Reply::err(req.tag, PM_E_BAD_OPCODE);
+    }
+    match req.opcode {
+        PM_OP_ARGV => match state.pending.append(brand, req.arg, req.arg2) {
+            // The progress word: the pending blob's new length.
+            Ok(len) => Reply::status(req.tag, len as u64, 0),
+            Err(detail) => Reply::err_detail(req.tag, PM_E_ARGS, detail as u64),
+        },
+
+        PM_OP_RESPAWN => {
+            // Arm the exec relay: the pid the caller's next launch
+            // displaces. The authority is the badge — the app itself
+            // (its PM badge IS its pid) or the brand that launched.
+            match state.registry.resolve_respawn(brand, req.arg) {
+                Some(row) => {
+                    state.pending.arm(brand, req.arg);
+                    // The armed word: alive (1) + the standing mask.
+                    Reply::status(req.tag, 1, row.granted_mask)
+                }
+                None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
+            }
+        }
+
+        PM_OP_LAUNCH | permabi::PM_OP_LAUNCH_TERMINAL | permabi::PM_OP_LAUNCH_PAD => {
+            // The conveyor consumes whole: the blob and the armed
+            // respawn word, success or refusal (a retry re-sends).
+            let (blob, blob_len, displace) = state.pending.consume();
+            // The respawn's standing row (the authority word the
+            // dispatcher re-checks at the arm, re-checked here: the
+            // row may have died between the arm and the launch).
+            let old_row = displace.and_then(|pid| state.registry.resolve_respawn(brand, pid));
+            if displace.is_some() && old_row.is_none() {
+                return Reply::err_detail(req.tag, PM_E_NO_TASK, displace.unwrap_or(0));
+            }
+            // The relay's own exit must die quietly: re-badge the OLD
+            // ctx's death word to the suppression bit BEFORE the
+            // replacement exists (the old ctx's word is the row's
+            // continuation, never a death).
+            // The pid: the respawn's standing word, or a fresh one
+            // from the manager's own counter (never a cap-slot index).
+            let pid = match old_row {
+                Some(old) => old.pid,
+                None => match state.registry.alloc_pid() {
+                    Some(pid) => pid,
+                    None => return Reply::err(req.tag, PM_E_TABLE_FULL),
+                },
+            };
+            if let Some(old) = old_row {
+                let _ = seam.watch_ctx(
+                    old.proc_cap,
+                    state.authority.death_ep,
+                    old.pid | PM_DEATH_SUPPRESS,
+                );
+            }
+            let launched = match launch(
+                seam,
+                &state.authority,
+                &req,
+                brand,
+                &blob[..blob_len],
+                pid,
+                state.gate,
+            ) {
+                Ok(launched) => launched,
+                Err((code, detail)) => {
+                    // A refused respawn: the row keeps running — the
+                    // bind's suppression must come OFF (the old ctx's
+                    // eventual death is a death again, the honest
+                    // `execve` failure word: the caller keeps running).
+                    if let Some(old) = old_row {
+                        let _ = seam.watch_ctx(old.proc_cap, state.authority.death_ep, old.pid);
+                    }
+                    return Reply::err_detail(req.tag, code, detail);
+                }
+            };
+            if let Some(old) = old_row {
+                // The respawn's whole registry word: the row continues
+                // under the replacement (the pid and brand survive the
+                // swap; the levers move; the death word resets).
+                return match state.registry.rekey(old.task_id, launched.app) {
+                    Some(row) => {
+                        // The watch plane: the old image is gone under
+                        // the same pid — its sessions end (the exec
+                        // event), its unredeemed tickets retire.
+                        state.watches.on_exec(row.pid);
+                        // The displaced image's levers: still the
+                        // manager's caps, released at its relay exit
+                        // (the suppressed death word) — a full store
+                        // releases the channel now (the old task holds
+                        // its own end; the proc cap waits for nobody).
+                        let gone = Retired { pid: old.pid, proc_cap: old.proc_cap, service: old.service };
+                        if !state.registry.retire(gone) {
+                            let _ = seam.cap_drop(old.service);
+                        }
+                        Reply::launched(
+                        req.tag,
+                        row.pid,
+                        launched.app.granted_mask,
+                        launched.launcher_proc,
+                    )
+                    }
+                    None => {
+                        // The old row vanished mid-flight (a concurrent
+                        // reap — the single loop's own impossibility,
+                        // answered loudly): destroy the replacement.
+                        let _ = seam.task_destroy(launched.app.proc_cap);
+                        Reply::err(req.tag, PM_E_NO_TASK)
+                    }
+                };
+            }
+            match state.registry.add(launched.app) {
+                Ok(()) => Reply::launched(
+                    req.tag,
+                    launched.app.pid,
+                    launched.app.granted_mask,
+                    launched.launcher_proc,
+                ),
+                Err(_) => {
+                    // Registered nowhere: the app would run untracked
+                    // (a KILL could not name it, the exit's reap
+                    // could not find it). Destroy it — the honest
+                    // refusal — and say so.
+                    let _ = seam.task_destroy(launched.app.proc_cap);
+                    Reply::err(req.tag, PM_E_TABLE_FULL)
+                }
+            }
+        }
+
+        PM_OP_KILL => match state.registry.resolve(brand, req.arg) {
+            Some(app) if app.exit.is_none() => match seam.task_destroy(app.proc_cap) {
+                Ok(()) => {
+                    state.registry.remove_by_pid(app.pid);
+                    let _ = seam.cap_drop(app.service);
+                    state.watches.on_death(app.pid, KILL_WORD);
+                    // The parked waiters of the killed pid wake (the
+                    // row never zombies — the death word died with the
+                    // lever; the waiter's re-poll answers NO_TASK, the
+                    // honest ECHILD word, never a stranded park).
+                    for (wake, badge) in state.waits.wakees_of(app.pid) {
+                        let _ = seam.wake(wake, badge);
+                        state.waits.retire(wake);
+                    }
+                    Reply::killed(req.tag)
+                }
+                Err(detail) => Reply::err_detail(req.tag, PM_E_NO_TASK, detail),
+            },
+            // A zombie (or no row at all): nothing to kill — the
+            // zombie's row retires at the word, the honest refusal.
+            Some(app) => {
+                state.registry.remove_by_pid(app.pid);
+                Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg)
+            }
+            None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
+        },
+
+        PM_OP_SIGNAL => {
+            // The cross-process signal word (v3): the delivery is a
+            // door word onto the target's OWN service channel — the
+            // channel the pid names, the manager's own mint (the app's
+            // libposix drains the door at its poll points and the
+            // broker lands the signal). `sig == 0` is the existence
+            // probe; `SIGKILL` routes the destroy lever (the kill
+            // word's own shape); the registry is brand-scoped as ever
+            // (a session signals the apps it launched — the pid alone
+            // is not authority).
+            let sig = req.arg2 & 0x7F;
+            match state.registry.resolve(brand, req.arg) {
+                Some(_app) if sig == 0 => Reply::killed(req.tag),
+                Some(app) if app.exit.is_some() => {
+                    // A zombie: nothing to signal — the row retires at
+                    // its WAIT (the kill word's own refusal).
+                    Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg)
+                }
+                Some(app) if sig == 9 => match seam.task_destroy(app.proc_cap) {
+                    Ok(()) => {
+                        state.registry.remove_by_pid(app.pid);
+                        let _ = seam.cap_drop(app.service);
+                        state.watches.on_death(app.pid, KILL_WORD);
+                        for (wake, badge) in state.waits.wakees_of(app.pid) {
+                            let _ = seam.wake(wake, badge);
+                            state.waits.retire(wake);
+                        }
+                        Reply::killed(req.tag)
+                    }
+                    Err(detail) => Reply::err_detail(req.tag, PM_E_NO_TASK, detail),
+                },
+                Some(app) => match seam.door_send(app.service, PM_SIGNAL_MARK | sig) {
+                    Ok(()) => Reply::killed(req.tag),
+                    Err(detail) => Reply::err_detail(req.tag, PM_E_NO_TASK, detail),
+                },
+                None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
+            }
+        }
+
+        PM_OP_STATUS => match state.registry.resolve(brand, req.arg) {
+            // The liveness word: alive while the row holds no death
+            // word (a zombie answers dead — the books' own truth).
+            Some(app) => Reply::status(req.tag, u64::from(app.exit.is_none()), app.granted_mask),
+            None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
+        },
+
+        PM_OP_WAIT => {
+            // The death relay. `pid = 0` names any zombie of the
+            // brand (POSIX's any-child word); a named pid must be the
+            // brand's own. The server NEVER parks on its own loop —
+            // the park is the CALLER's word (the flag is the client's;
+            // a living child answers `reaped = 0`).
+            //
+            // The v3 `PARK` bit: a live child plus a conveyed wake
+            // handle registers the wait — the caller parks on its OWN
+            // sleep object (the real kernel park), the manager's death
+            // watch wakes it (the badge the dead pid — the re-poll
+            // reaps the zombie the death stored). The reply answers
+            // `PM_WAIT_PARKED` so the client knows the wait REGISTERED
+            // (a v2 server's "lives" word carries the plain zero — the
+            // fallback poll cadence, never an unwakeable park).
+            let _ = req.arg2 & PM_WAIT_FLAG_NOHANG;
+            let target: Option<App> = if req.arg == 0 {
+                state.registry.first_zombie(brand)
+            } else {
+                state
+                    .registry
+                    .resolve(brand, req.arg)
+                    .filter(|a| a.exit.is_some())
+            };
+            match target {
+                Some(app) => {
+                    let word = app.exit.unwrap_or(0);
+                    state.registry.remove_by_pid(app.pid);
+                    Reply::waited(req.tag, 1, word)
+                }
+                None if req.arg != 0 && state.registry.resolve(brand, req.arg).is_none() => {
+                    // Not ours to wait on (or never was).
+                    Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg)
+                }
+                None => {
+                    // The child lives: the park registration when the
+                    // wake handle rode the request — else the poll word.
+                    if req.arg2 & PM_WAIT_FLAG_PARK != 0
+                        && req.caps[0] != VOID_CAP
+                        && state.waits.register(brand, req.arg, req.caps[0])
+                    {
+                        Reply::waited(req.tag, 0, PM_WAIT_PARKED)
+                    } else {
+                        Reply::waited(req.tag, 0, 0)
+                    }
+                }
+            }
+        }
+
+        PM_OP_WATCH_TICKET => {
+            // The caller's consent to be watched: the badge IS the pid
+            // of an app (the RESPAWN authority's own word); a caller
+            // that is no live app has nothing to consent for.
+            match state.registry.by_pid(brand) {
+                Some(app) if app.exit.is_none() => {}
+                _ => return Reply::err_detail(req.tag, PM_E_NO_TASK, brand),
+            }
+            let id = match state.watches.issue(brand) {
+                Ok(id) => id,
+                Err(_) => return Reply::err(req.tag, PM_E_TABLE_FULL),
+            };
+            match seam.ticket_mint(id) {
+                Ok(cap) => Reply::ticket(req.tag, brand, cap),
+                Err(detail) => {
+                    state.watches.cancel(id);
+                    Reply::err_detail(req.tag, PM_E_RESOURCES, detail)
+                }
+            }
+        }
+
+        PM_OP_WATCH => {
+            // A class server redeems its client's ticket. Every conveyed
+            // cap is spent or released on every path (the hygiene word).
+            let (ticket, sink) = (req.caps[0], req.caps[1]);
+            let refuse = |seam: &mut S, status: u64, detail: u64| {
+                if sink != VOID_CAP {
+                    let _ = seam.cap_drop(sink);
+                }
+                Reply::err_detail(req.tag, status, detail)
+            };
+            if req.arg != 0 {
+                // QUIESCE is tier H's word (DRIVER-MODEL §4.1): refused
+                // in v6 — a silent accept would promise a stop it never
+                // gives. The ticket stays the caller's to retry with.
+                if ticket != VOID_CAP {
+                    let _ = seam.cap_drop(ticket);
+                }
+                return refuse(seam, PM_E_BAD_FLAGS, req.arg);
+            }
+            if ticket == VOID_CAP || sink == VOID_CAP {
+                if ticket != VOID_CAP {
+                    let _ = seam.cap_drop(ticket);
+                }
+                return refuse(seam, PM_E_BAD_TICKET, 0);
+            }
+            // Genuine (a reference to OUR anchor) or nothing; the
+            // reference is spent either way.
+            let Some(id) = seam.ticket_check(ticket) else {
+                return refuse(seam, PM_E_BAD_TICKET, 1);
+            };
+            let pid = match state.watches.redeem(id) {
+                Ok(pid) => pid,
+                Err(_) => return refuse(seam, PM_E_BAD_TICKET, 2),
+            };
+            // The issuer may have died between the issue and now (its
+            // tickets retire at the death — redeem would have refused);
+            // a zombie row is still no client.
+            match state.registry.by_pid(pid) {
+                Some(app) if app.exit.is_none() => {}
+                _ => return refuse(seam, PM_E_NO_TASK, pid),
+            }
+            let Some(badge) = seam.sink_badge(sink) else {
+                return refuse(seam, PM_E_BAD_TICKET, 3);
+            };
+            match state.watches.add(pid, brand, sink, badge) {
+                Ok(watch) => Reply::watching(req.tag, pid, watch),
+                Err(WatchRefusal::BadSink) => refuse(seam, PM_E_BAD_TICKET, 4),
+                Err(_) => refuse(seam, PM_E_TABLE_FULL, 0),
+            }
+        }
+
+        PM_OP_UNWATCH => match state.watches.remove(brand, req.arg) {
+            Ok(sink) => {
+                let _ = seam.cap_drop(sink);
+                Reply::killed(req.tag)
+            }
+            Err(_) => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
+        },
+
+        _ => Reply::err(req.tag, PM_E_BAD_OPCODE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::launch::LoadRefusal;
+    use permabi::PM_OK;
+    use permgate::{Admit, LocalGate};
+    use std::vec;
+    use std::vec::Vec;
+
+    /// The scripted launch seam: every effect recorded, the world
+    /// answered by tables.
+    struct FakeSeam {
+        /// The sidecar's bytes keyed by handle.
+        files: Vec<(u64, Vec<u8>)>,
+        /// The image digest keyed by handle (the load's view).
+        images: Vec<(u64, [u8; 32])>,
+        /// The load's raw refusal (if any).
+        load_refused: Option<u64>,
+        /// The mint counter (the cap ids the fake hands out).
+        next_cap: u64,
+        /// The effect log (the order pin).
+        log: Vec<&'static str>,
+        /// The baked birth blobs (receiver, bytes).
+        baked: Vec<(u64, Vec<u8>)>,
+        /// The ctx binds (task, badge) — the watch_ctx word.
+        binds: Vec<(u64, u64)>,
+        /// The door words SENT (the v3 signal word's log).
+        doors: Vec<(u64, u64)>,
+        /// The wakes DRIVEN (the v3 park word's log).
+        wakes: Vec<(u64, u64)>,
+        /// The dropped conveyed caps (the hygiene word's log).
+        drops: Vec<u64>,
+        /// The watch plane: tickets minted off the anchor (cap → id).
+        tickets: Vec<(u64, u64)>,
+        /// Sinks the fake knows (cap → kernel badge).
+        sinks: Vec<(u64, u64)>,
+        /// Events sent on sinks (sink, word).
+        events: Vec<(u64, u64)>,
+    }
+
+    impl FakeSeam {
+        fn new() -> Self {
+            Self {
+                files: Vec::new(),
+                images: Vec::new(),
+                load_refused: None,
+                next_cap: 0x100,
+                log: Vec::new(),
+                baked: Vec::new(),
+                binds: Vec::new(),
+                doors: Vec::new(),
+                wakes: Vec::new(),
+                drops: Vec::new(),
+                tickets: Vec::new(),
+                sinks: Vec::new(),
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl LaunchSeam for FakeSeam {
+        fn read_file(&mut self, handle: u64, out: &mut [u8]) -> Result<usize, u64> {
+            let Some((_, bytes)) = self.files.iter().find(|(h, _)| *h == handle) else {
+                return Err(0x1F1);
+            };
+            let len = bytes.len().min(out.len());
+            out[..len].copy_from_slice(&bytes[..len]);
+            self.log.push("read");
+            Ok(len)
+        }
+        fn endpoint_create(&mut self, _brand: u64) -> Result<u64, u64> {
+            self.log.push("ep");
+            let cap = self.next_cap;
+            self.next_cap += 1;
+            Ok(cap)
+        }
+        fn cap_mint(&mut self, receiver: u64, src: u64, _rights: u64) -> Result<u64, u64> {
+            self.log.push(if receiver == 0 {
+                "mint-launcher"
+            } else {
+                "mint"
+            });
+            let _ = src;
+            let cap = self.next_cap;
+            self.next_cap += 1;
+            Ok(cap)
+        }
+        fn endpoint_grant(
+            &mut self,
+            _receiver: u64,
+            _conveyed: u64,
+            _brand: u64,
+        ) -> Result<u64, u64> {
+            self.log.push("grant");
+            let cap = self.next_cap;
+            self.next_cap += 1;
+            Ok(cap)
+        }
+        fn keeper_set(&mut self, _proc: u64, _start: u64) -> Result<(), u64> {
+            self.log.push("keeper");
+            Ok(())
+        }
+        fn argv_bake(&mut self, receiver: u64, blob: &[u8]) -> Result<(), u64> {
+            self.log.push("argv");
+            self.baked.push((receiver, blob.to_vec()));
+            Ok(())
+        }
+        fn watch_ctx(&mut self, proc: u64, _ep: u64, badge: u64) -> Result<(), u64> {
+            self.log.push("watch-ctx");
+            self.binds.push((proc, badge));
+            Ok(())
+        }
+        fn task_start(
+            &mut self,
+            _proc: u64,
+            _ip: u64,
+            _sp: u64,
+            _arg: u64,
+            _tls: u64,
+        ) -> Result<(), u64> {
+            self.log.push("start");
+            Ok(())
+        }
+        fn task_destroy(&mut self, proc: u64) -> Result<(), u64> {
+            self.log.push("destroy");
+            let _ = proc;
+            Ok(())
+        }
+        fn door_send(&mut self, door: u64, word: u64) -> Result<(), u64> {
+            self.doors.push((door, word));
+            Ok(())
+        }
+        fn wake(&mut self, wake: u64, badge: u64) -> Result<(), u64> {
+            self.wakes.push((wake, badge));
+            Ok(())
+        }
+        fn cap_drop(&mut self, cap: u64) -> Result<(), u64> {
+            self.drops.push(cap);
+            Ok(())
+        }
+        fn ticket_mint(&mut self, id: u64) -> Result<u64, u64> {
+            let cap = self.next_cap;
+            self.next_cap += 1;
+            self.tickets.push((cap, id));
+            Ok(cap)
+        }
+        fn ticket_check(&mut self, ticket: u64) -> Option<u64> {
+            // CAP_SAME against the anchor: only a reference the fake
+            // minted is genuine; the reference is spent either way.
+            let pos = self.tickets.iter().position(|(c, _)| *c == ticket);
+            self.drops.push(ticket);
+            pos.map(|i| self.tickets.remove(i).1)
+        }
+        fn sink_badge(&mut self, sink: u64) -> Option<u64> {
+            self.sinks.iter().find(|(c, _)| *c == sink).map(|(_, b)| *b)
+        }
+        fn sink_send(&mut self, sink: u64, word: u64) -> crate::watch::SinkSend {
+            self.events.push((sink, word));
+            crate::watch::SinkSend::Sent
+        }
+        fn load_suspended(
+            &mut self,
+            image_handle: u64,
+            oracle: &dyn permgate::GateOracle,
+            ask: &permgate::GateRequest,
+        ) -> Result<(u64, u64, u64, u64), LoadRefusal> {
+            // The pipeline's own order: the digest, the oracle's
+            // verdict BEFORE any map, then the (fake) task build —
+            // the consult's discipline the remote gate answers too.
+            let digest = self
+                .images
+                .iter()
+                .find(|(h, _)| *h == image_handle)
+                .map(|(_, d)| *d)
+                .unwrap_or([0u8; 32]);
+            if oracle.verdict(&digest, ask) == Admit::Refused {
+                self.log.push("gate-refused");
+                return Err(LoadRefusal::Gate);
+            }
+            if let Some(word) = self.load_refused {
+                self.log.push("load-refused");
+                return Err(LoadRefusal::Other(word));
+            }
+            self.log.push("load");
+            Ok((0x21, 0x1000, 0x2000, 0x99))
+        }
+    }
+
+    /// One signed sidecar over a manifest, with a host identity.
+    fn signed_sidecar(manifest_text: &[u8], image: &[u8]) -> Vec<u8> {
+        use ed25519_compact::{KeyPair, Seed};
+        use sha2::{Digest, Sha256};
+        let kp = KeyPair::from_seed(Seed::new([7u8; 32]));
+        let mut msg = [0u8; 64];
+        msg[..32].copy_from_slice(&Sha256::digest(image));
+        msg[32..].copy_from_slice(&Sha256::digest(manifest_text));
+        let sig = kp.sk.sign(&msg, None);
+        let mut page = vec![0u8; 4096];
+        page[..manifest_text.len()].copy_from_slice(manifest_text);
+        page[4096 - 64..].copy_from_slice(&sig[..]);
+        page
+    }
+
+    fn dev_key() -> [u8; 32] {
+        // The host identity the sidecar builder used ([7u8; 32]'s
+        // public half is derived below — the fake gate only needs the
+        // key the tests sign with, taken from the same KeyPair).
+        use ed25519_compact::{KeyPair, Seed};
+        let kp = KeyPair::from_seed(Seed::new([7u8; 32]));
+        kp.pk[..].try_into().unwrap()
+    }
+
+    fn image_digest(image: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(image).into()
+    }
+
+    /// The tests' shared gate: the local oracle over the dev identity
+    /// (the host identity the sidecar builder signs with) — a static,
+    /// so every `state()` construction borrows the same verdict source
+    /// the way the composition borrows its own.
+    fn gate() -> &'static LocalGate {
+        static GATE: std::sync::OnceLock<LocalGate> = std::sync::OnceLock::new();
+        GATE.get_or_init(|| LocalGate::new(dev_key(), true))
+    }
+
+    fn state<'a>(
+        registry: &'a mut Apps,
+        pending: &'a mut ArgvStore,
+        waits: &'a mut PendingWaits,
+    ) -> Perm<'a> {
+        Perm {
+            registry,
+            pending,
+            waits,
+            // The tests' watch plane: a fresh table per state (leaked —
+            // the test process is short-lived).
+            watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
+            authority: LaunchAuthority {
+                keeper_start: 0x50,
+                service_ep: 0x60,
+                death_ep: 0x60,
+            },
+            gate: gate(),
+        }
+    }
+
+    const MANIFEST: &[u8] =
+        b"<app name=\"hello\"><grant service=\"fs\"/><grant service=\"timer\"/></app>";
+
+    fn launch_req() -> Request {
+        Request {
+            opcode: PM_OP_LAUNCH,
+            tag: 5,
+            arg: 7,
+            arg2: 9,
+            caps: [0x40, 0x51, 0x62, 0x73],
+        }
+    }
+
+    /// Streams a blob into the pending store over the `PM_OP_ARGV`
+    /// wire (the real client's own discipline).
+    fn stream_argv(
+        state: &mut Perm<'_>,
+        seam: &mut FakeSeam,
+        brand: u64,
+        blob: &[u8],
+    ) -> Vec<Reply> {
+        let mut out = Vec::new();
+        for chunk in blob.chunks(16) {
+            let mut w0 = [0u8; 8];
+            let mut w1 = [0u8; 8];
+            // The wire pads the last chunk to the 16-byte word.
+            let head = chunk.len().min(8);
+            w0[..head].copy_from_slice(&chunk[..head]);
+            if chunk.len() > 8 {
+                w1[..chunk.len() - 8].copy_from_slice(&chunk[8..]);
+            }
+            let req = Request {
+                opcode: PM_OP_ARGV,
+                tag: 1,
+                arg: u64::from_le_bytes(w0),
+                arg2: u64::from_le_bytes(w1),
+                caps: [permabi::VOID_CAP; 4],
+            };
+            out.push(serve(state, seam, req, brand));
+        }
+        out
+    }
+
+    #[test]
+    fn a_full_launch_answers_and_registries() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        assert_eq!(reply.status, PM_OK);
+        // The pid: the manager's own counter (v5 — never a cap slot,
+        // whose per-type index starts at 0).
+        assert_eq!(reply.word0, permabi::PM_PID_FIRST, "the pid, not the task id");
+        assert_eq!(
+            reply.word1,
+            permabi::RIGHT_FS | permabi::RIGHT_TIMER,
+            "the granted mask"
+        );
+        assert_ne!(
+            reply.proc_cap,
+            permabi::VOID_CAP,
+            "the launcher's proc view rides caps[0]"
+        );
+        // The effect order (the pipeline's contract): read → load →
+        // ep → mint(+0) → grant(+1 doorbell, badged pid) → mint(+2
+        // pool) → grant(fs) → grant(timer) → grant(pm) → keeper →
+        // start → watch-ctx (ON the ctx) → mint-launcher.
+        assert_eq!(
+            seam.log,
+            vec![
+                "read",
+                "load",
+                "ep",
+                "mint",
+                "grant",
+                "mint",
+                "grant",
+                "grant",
+                "grant",
+                "keeper",
+                "start",
+                "watch-ctx",
+                "mint-launcher",
+            ]
+        );
+        assert_eq!(apps.len(), 1);
+        let row = apps.by_pid(permabi::PM_PID_FIRST).unwrap();
+        assert_eq!(row.brand, 0xAA);
+        assert_eq!(row.granted_mask, reply.word1);
+        assert_eq!(row.exit, None, "born alive");
+        // The death bind: the ctx under the proc cap, badged with the pid.
+        assert_eq!(seam.binds, vec![(row.proc_cap, permabi::PM_PID_FIRST)]);
+    }
+
+    #[test]
+    fn the_birth_blob_streams_and_bakes() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        // The blob: argv rows, the empty row, envp rows, the empty
+        // row, the fd map — the fork marker rides inside envp.
+        let blob: &[u8] = b"prog\0-v\0\0HOME=/\0LIBPOSIX_FORK_PID=42\0\0fd=1:17\0fd=2:18\0";
+        let replies = stream_argv(&mut perm, &mut seam, 0xAA, blob);
+        assert!(replies.iter().all(|r| r.status == PM_OK));
+        // Four 16-byte chunks on the wire (the last padded) — 64 bytes.
+        assert_eq!(perm.pending.len(), 64);
+        // A foreign brand's append over the pending blob refuses.
+        let reply = serve(
+            &mut perm,
+            &mut seam,
+            Request {
+                opcode: PM_OP_ARGV,
+                tag: 2,
+                arg: 0x4142,
+                arg2: 0x4344,
+                caps: [permabi::VOID_CAP; 4],
+            },
+            0xBB,
+        );
+        assert_eq!(reply.status, PM_E_ARGS);
+        assert_eq!(
+            reply.word0 as usize, 64,
+            "the pending length rides the detail"
+        );
+        // The launch consumes the blob whole and bakes it verbatim
+        // (the wire pads the last chunk to the 16-byte word).
+        let mut padded = blob.to_vec();
+        padded.resize(64, 0);
+        let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        assert_eq!(reply.status, PM_OK);
+        // The bake's receiver is the child's proc cap (the fake's 0x99).
+        assert_eq!(seam.baked, vec![(0x99, padded)], "baked verbatim, opaque");
+        // The store is empty again — a second launch carries nothing.
+        assert_eq!(perm.pending.len(), 0);
+        let reply = serve(
+            &mut perm,
+            &mut seam,
+            Request {
+                opcode: PM_OP_LAUNCH,
+                tag: 6,
+                arg: 7,
+                arg2: 9,
+                caps: [0x40, 0x51, 0, 0],
+            },
+            0xAA,
+        );
+        assert_eq!(reply.status, PM_OK);
+        assert_eq!(seam.baked.len(), 1, "no stale blob rides twice");
+    }
+
+    #[test]
+    fn the_argv_budget_refuses_loudly() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        for _ in 0..(PM_ARGV_MAX / 16) {
+            let r = serve(
+                &mut perm,
+                &mut seam,
+                Request {
+                    opcode: PM_OP_ARGV,
+                    tag: 1,
+                    arg: 1,
+                    arg2: 1,
+                    caps: [permabi::VOID_CAP; 4],
+                },
+                0xAA,
+            );
+            assert_eq!(r.status, PM_OK);
+        }
+        // One chunk past the budget: the loud refusal, the detail the
+        // budget itself.
+        let reply = serve(
+            &mut perm,
+            &mut seam,
+            Request {
+                opcode: PM_OP_ARGV,
+                tag: 1,
+                arg: 1,
+                arg2: 1,
+                caps: [permabi::VOID_CAP; 4],
+            },
+            0xAA,
+        );
+        assert_eq!(reply.status, PM_E_ARGS);
+        assert_eq!(reply.word0 as usize, PM_ARGV_MAX);
+    }
+
+    #[test]
+    fn a_tampered_image_refuses_the_signature() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        // The sidecar signs `image bytes`; the file the load sees is
+        // `other bytes` — the digest mismatches, the gate refuses
+        // before the first map.
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"other bytes")));
+        let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        assert_eq!(reply.status, permabi::PM_E_SIGNATURE);
+        assert!(apps.is_empty(), "a refused launch registers nothing");
+        assert_eq!(
+            seam.log,
+            vec!["read", "gate-refused"],
+            "nothing mapped, nothing granted"
+        );
+    }
+
+    #[test]
+    fn the_gate_off_signs_nothing_but_launches() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        // The off gate: the local oracle, checking = false (the same
+        // world the remote gate's `perm.signcheck = off` answers).
+        let off = LocalGate::new(dev_key(), false);
+        let mut perm = Perm {
+            registry: &mut apps,
+            pending: &mut pending,
+            waits: &mut waits,
+            watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
+            authority: LaunchAuthority {
+                keeper_start: 0x50,
+                service_ep: 0x60,
+                death_ep: 0x60,
+            },
+            gate: &off,
+        };
+        let mut seam = FakeSeam::new();
+        // A garbage tail: the gate is off, the verdict is Unsigned.
+        let mut page = vec![0u8; 4096];
+        page[..MANIFEST.len()].copy_from_slice(MANIFEST);
+        page[4096 - 64..].fill(0xEE);
+        seam.files.push((9, page));
+        seam.images.push((7, [0u8; 32]));
+        let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        assert_eq!(
+            reply.status, PM_OK,
+            "the documented dev mode launches unverified"
+        );
+        assert_eq!(apps.len(), 1);
+    }
+
+    #[test]
+    fn a_declared_service_the_session_lacks_refuses() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        // The manifest declares net; the session conveyed no net cap
+        // (caps[2] void) — the honest refusal, before any load.
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        let req = Request {
+            opcode: PM_OP_LAUNCH,
+            tag: 5,
+            arg: 7,
+            arg2: 9,
+            caps: [0x40, 0x51, permabi::VOID_CAP, permabi::VOID_CAP],
+        };
+        let reply = serve(&mut perm, &mut seam, req, 0xAA);
+        assert_eq!(reply.status, permabi::PM_E_NO_SERVICE);
+        assert_eq!(
+            reply.word0,
+            permabi::RIGHT_TIMER,
+            "the detail names which service"
+        );
+        // The sidecar read happened (the manifest had to parse to name
+        // its grants); nothing else did — no load, no grants, no lift.
+        assert_eq!(
+            seam.log,
+            vec!["read"],
+            "the refusal precedes every load effect"
+        );
+    }
+
+    #[test]
+    fn kill_status_and_wait_scope_by_brand() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        let pid = reply.word0; // 0x100
+        // STATUS from the launching brand answers; a foreign brand's
+        // same pid refuses (the pid is not authority).
+        let status = Request {
+            opcode: PM_OP_STATUS,
+            tag: 2,
+            arg: pid,
+            arg2: 0,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        let reply = serve(&mut perm, &mut seam, status, 0xAA);
+        assert_eq!(reply.status, PM_OK);
+        assert_eq!(reply.word0, 1, "alive");
+        assert_eq!(reply.word1, permabi::RIGHT_FS | permabi::RIGHT_TIMER);
+        let reply = serve(&mut perm, &mut seam, status, 0xBB);
+        assert_eq!(reply.status, PM_E_NO_TASK);
+        // WAIT while the child lives: the poll word (reaped = 0).
+        let wait = Request {
+            opcode: PM_OP_WAIT,
+            tag: 2,
+            arg: pid,
+            arg2: 0,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        let reply = serve(&mut perm, &mut seam, wait, 0xAA);
+        assert_eq!(reply, Reply::waited(2, 0, 0));
+
+        // The death word arrives (badge = pid, the raw word in
+        // data[1]): the row zombies, the death word stores whole.
+        // Poke the store through perm's own borrow — apps is already
+        // mutably borrowed for perm's whole lifetime.
+        perm.registry.set_exit(pid, (1 << 60) | 3);
+        // A foreign brand's WAIT refuses; the launcher's reaps.
+        let reply = serve(&mut perm, &mut seam, wait, 0xBB);
+        assert_eq!(reply.status, PM_E_NO_TASK);
+        let reply = serve(&mut perm, &mut seam, wait, 0xAA);
+        assert_eq!(reply, Reply::waited(2, 1, (1 << 60) | 3));
+        assert!(
+            perm.registry.by_pid(pid).is_none(),
+            "reaped — the row retired"
+        );
+        // A second WAIT: the child is gone.
+        let reply = serve(&mut perm, &mut seam, wait, 0xAA);
+        assert_eq!(reply.status, PM_E_NO_TASK);
+        // KILL from the foreign brand refuses; from the launcher it
+        // destroys, unregisters, answers.
+        let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        let pid2 = reply.word0;
+        let kill = Request {
+            opcode: PM_OP_KILL,
+            tag: 3,
+            arg: pid2,
+            arg2: 0,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        let reply = serve(&mut perm, &mut seam, kill, 0xBB);
+        assert_eq!(reply.status, PM_E_NO_TASK);
+        let reply = serve(&mut perm, &mut seam, kill, 0xAA);
+        assert_eq!(reply.status, PM_OK);
+        assert!(perm.registry.is_empty(), "the kill unregistered the app");
+        // The dead pid answers for the launcher too.
+        let status = Request {
+            opcode: PM_OP_STATUS,
+            tag: 2,
+            arg: pid2,
+            arg2: 0,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        let reply = serve(&mut perm, &mut seam, status, 0xAA);
+        assert_eq!(reply.status, PM_E_NO_TASK);
+    }
+
+    #[test]
+    fn the_any_child_wait_reaps_the_first_zombie() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        let a = serve(&mut perm, &mut seam, launch_req(), 0xAA).word0;
+        let b = serve(
+            &mut perm,
+            &mut seam,
+            Request {
+                opcode: PM_OP_LAUNCH,
+                tag: 6,
+                arg: 7,
+                arg2: 9,
+                caps: [0x40, 0x51, 0, 0],
+            },
+            0xAA,
+        )
+        .word0;
+        // pid = 0 with no zombies: the poll word.
+        let any = Request {
+            opcode: PM_OP_WAIT,
+            tag: 2,
+            arg: 0,
+            arg2: 0,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        assert_eq!(
+            serve(&mut perm, &mut seam, any, 0xAA),
+            Reply::waited(2, 0, 0)
+        );
+        // Only b dies: the any-word reaps b (the first zombie), a lives.
+        perm.registry.set_exit(b, (1 << 60) | 7);
+        assert_eq!(
+            serve(&mut perm, &mut seam, any, 0xAA),
+            Reply::waited(2, 1, (1 << 60) | 7)
+        );
+        assert!(perm.registry.by_pid(a).is_some());
+        assert!(perm.registry.by_pid(b).is_none());
+    }
+
+    #[test]
+    fn the_exec_relay_arms_rekeys_and_suppresses() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        let pid = reply.word0; // 0x100
+        let proc0 = perm.registry.by_pid(pid).unwrap().proc_cap; // 0x99
+        // Arm the respawn: the app itself (badge = its own pid) can —
+        // the authority word; a foreign brand cannot.
+        let arm = Request {
+            opcode: PM_OP_RESPAWN,
+            tag: 3,
+            arg: pid,
+            arg2: 0,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        let reply = serve(&mut perm, &mut seam, arm, 0x77);
+        assert_eq!(reply.status, PM_E_NO_TASK);
+        let reply = serve(&mut perm, &mut seam, arm, pid);
+        assert_eq!(reply.status, PM_OK, "the app's own badge arms its respawn");
+        // The watch plane: a class server watches the old image, and
+        // the old image holds one more (unredeemed) ticket.
+        let watch = arm_watch(&mut perm, &mut seam, pid);
+        assert_eq!(watch.status, PM_OK);
+        let stale = serve(&mut perm, &mut seam, req(PM_OP_WATCH_TICKET, 0, [VOID_CAP; 4]), pid);
+        // Stream the replacement's argv, then the launch: the row
+        // REKEYS (same pid, new task id), the old ctx's bind re-badges
+        // to the suppression bit BEFORE the lift.
+        stream_argv(&mut perm, &mut seam, pid, b"newprog\0\0\0\0");
+        let reply = serve(&mut perm, &mut seam, launch_req(), pid);
+        assert_eq!(reply.status, PM_OK);
+        assert_eq!(reply.word0, pid, "the replacement answers the OLD pid");
+        let row = perm.registry.by_pid(pid).unwrap();
+        assert_eq!(row.brand, 0xAA, "the row's brand survives the swap");
+        assert_eq!(row.exit, None, "the replacement lives");
+        // The exec event left for the watcher (the old image's sessions
+        // are dead), and the old image's ticket redeems nothing.
+        assert_eq!(seam.events, vec![(SINK_CAP, permabi::pm_watch_exec_word())]);
+        seam.sinks.push((0x903, SINK_BADGE));
+        let late = serve(&mut perm, &mut seam, req(PM_OP_WATCH, 0, [stale.proc_cap, 0x903, VOID_CAP, VOID_CAP]), SERVER);
+        assert_eq!(late.status, PM_E_BAD_TICKET);
+        // The binds, all on the proc cap (the ctx's own coordinate):
+        // the first launch's watch, the suppression bind (old ctx,
+        // pid|SUPPRESS), then the new ctx's bind (the pid alone).
+        assert_eq!(seam.binds[0], (proc0, pid));
+        assert_eq!(seam.binds[1], (proc0, pid | PM_DEATH_SUPPRESS));
+        assert_eq!(seam.binds[2], (row.proc_cap, pid));
+        // The displaced image's levers park until its relay exit.
+        let parked = perm.registry.pop_retired(pid).unwrap();
+        assert_eq!(parked.proc_cap, proc0);
+        assert_ne!(parked.service, row.service);
+        // A plain death of the replacement: the row zombies under the
+        // same pid; the parent's WAIT reaps it.
+        perm.registry.set_exit(pid, (1 << 60) | 5);
+        let wait = Request {
+            opcode: PM_OP_WAIT,
+            tag: 4,
+            arg: pid,
+            arg2: 0,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        let reply = serve(&mut perm, &mut seam, wait, 0xAA);
+        assert_eq!(reply, Reply::waited(4, 1, (1 << 60) | 5));
+    }
+
+    #[test]
+    fn a_refused_respawn_unsuppresses_the_old_bind() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        let pid = reply.word0;
+        let row0 = perm.registry.by_pid(pid).unwrap();
+        let (task0, proc0) = (row0.task_id, row0.proc_cap);
+        // Arm + a launch that refuses mid-load: the old bind's
+        // suppression must come OFF (the old ctx's eventual death is a
+        // death again).
+        serve(
+            &mut perm,
+            &mut seam,
+            Request {
+                opcode: PM_OP_RESPAWN,
+                tag: 3,
+                arg: pid,
+                arg2: 0,
+                caps: [permabi::VOID_CAP; 4],
+            },
+            pid,
+        );
+        seam.load_refused = Some(0x1F3);
+        let reply = serve(&mut perm, &mut seam, launch_req(), pid);
+        assert_eq!(reply.status, permabi::PM_E_RESOURCES);
+        // The binds, all on the old ctx's proc cap: the first
+        // launch's watch, the suppression arm, the un-suppression.
+        assert_eq!(
+            seam.binds,
+            vec![
+                (proc0, pid),
+                (proc0, pid | PM_DEATH_SUPPRESS),
+                (proc0, pid)
+            ]
+        );
+        // The old row keeps running — the honest execve failure word.
+        assert!(perm.registry.by_pid(pid).is_some());
+        assert_eq!(perm.registry.by_pid(pid).unwrap().task_id, task0);
+    }
+
+    #[test]
+    fn an_unknown_opcode_and_a_void_authority_refuse_first() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        let bad = Request {
+            opcode: u64::MAX,
+            tag: 1,
+            arg: 0,
+            arg2: 0,
+            caps: [1, 1, 1, 1],
+        };
+        assert_eq!(
+            serve(&mut perm, &mut seam, bad, 0xAA).status,
+            PM_E_BAD_OPCODE
+        );
+        // A LAUNCH without the FS cap or the purse: the request that
+        // never armed the server.
+        let bare = Request {
+            opcode: PM_OP_LAUNCH,
+            tag: 1,
+            arg: 7,
+            arg2: 9,
+            caps: [permabi::VOID_CAP, 0x51, 0, 0],
+        };
+        assert_eq!(
+            serve(&mut perm, &mut seam, bare, 0xAA).status,
+            permabi::PM_E_NO_AUTHORITY
+        );
+        assert!(seam.log.is_empty());
+    }
+
+    /// The v3 signal word: the delivery rides the app's OWN door (the
+    /// channel the pid names), the number the low bits of the marked
+    /// word; a foreign brand's pid is nobody's (NO_TASK).
+    #[test]
+    fn the_signal_word_rides_the_apps_own_door() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        let launched = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        let pid = launched.word0;
+        // The word: SIGUSR2 (12) onto the door the pid names.
+        let req = Request {
+            opcode: PM_OP_SIGNAL,
+            tag: 2,
+            arg: pid,
+            arg2: 12,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        let reply = serve(&mut perm, &mut seam, req, 0xAA);
+        assert_eq!(reply.status, PM_OK);
+        assert_eq!(seam.doors, vec![(0x100, permabi::PM_SIGNAL_MARK | 12)]);
+        // The existence probe (sig 0): the plain success, no door word.
+        let probe = Request {
+            opcode: PM_OP_SIGNAL,
+            tag: 3,
+            arg: pid,
+            arg2: 0,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        assert_eq!(serve(&mut perm, &mut seam, probe, 0xAA).status, PM_OK);
+        assert_eq!(seam.doors.len(), 1);
+        // A foreign brand's pid: NO_TASK (the pid is not authority).
+        let foreign = Request {
+            opcode: PM_OP_SIGNAL,
+            tag: 4,
+            arg: pid,
+            arg2: 12,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        assert_eq!(
+            serve(&mut perm, &mut seam, foreign, 0xBB).status,
+            permabi::PM_E_NO_TASK
+        );
+        // SIGKILL routes the destroy lever: the row retires, the parked
+        // waiters wake (the badge the dead pid).
+        perm.waits.register(0xAA, pid, 0x55);
+        let kill = Request {
+            opcode: PM_OP_SIGNAL,
+            tag: 5,
+            arg: pid,
+            arg2: 9,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        assert_eq!(serve(&mut perm, &mut seam, kill, 0xAA).status, PM_OK);
+        assert_eq!(seam.log.last(), Some(&"destroy"));
+        assert_eq!(seam.wakes, vec![(0x55, pid)]);
+        assert!(perm.waits.is_empty());
+        assert_eq!(apps.len(), 0);
+    }
+
+    /// The v3 parked wait: a live child plus a conveyed wake handle
+    /// registers — the reply answers `PM_WAIT_PARKED` (the word a v2
+    /// server never says); a full table falls back to the poll word; a
+    /// zombie answers the plain reap (the handle drops, the hygiene
+    /// word).
+    #[test]
+    fn the_parked_wait_registers_and_marks_the_reply() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        let launched = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        let pid = launched.word0;
+        // The park registration: the wake handle rides caps[0].
+        let req = Request {
+            opcode: PM_OP_WAIT,
+            tag: 6,
+            arg: pid,
+            arg2: permabi::PM_WAIT_FLAG_PARK,
+            caps: [
+                0x55,
+                permabi::VOID_CAP,
+                permabi::VOID_CAP,
+                permabi::VOID_CAP,
+            ],
+        };
+        let reply = serve(&mut perm, &mut seam, req, 0xAA);
+        assert_eq!(reply.status, PM_OK);
+        assert_eq!(reply.word0, 0, "the child lives");
+        assert_eq!(
+            reply.word1,
+            permabi::PM_WAIT_PARKED,
+            "the registered-park marker"
+        );
+        assert_eq!(perm.waits.len(), 1);
+        // No handle conveyed: the plain v2 poll word.
+        let bare = Request {
+            opcode: PM_OP_WAIT,
+            tag: 7,
+            arg: pid,
+            arg2: permabi::PM_WAIT_FLAG_PARK,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        let bare_reply = serve(&mut perm, &mut seam, bare, 0xAA);
+        assert_eq!(bare_reply.word1, 0, "the fallback poll word");
+        // The zombie's reap: the death stored, the plain reaped reply.
+        perm.registry.set_exit(pid, (1 << 60) | 3);
+        let reaper = Request {
+            opcode: PM_OP_WAIT,
+            tag: 8,
+            arg: pid,
+            arg2: 0,
+            caps: [permabi::VOID_CAP; 4],
+        };
+        let reaped = serve(&mut perm, &mut seam, reaper, 0xAA);
+        assert_eq!(reaped.word0, 1);
+        assert_eq!(reaped.word1, (1 << 60) | 3);
+        assert_eq!(perm.registry.len(), 0);
+    }
+
+    #[test]
+    fn a_full_registry_refuses_and_destroys_the_launched_app() {
+        let mut apps = Apps::new();
+        for i in 0..crate::registry::APPS_MAX as u64 {
+            apps.add(crate::registry::App {
+                brand: 0xEE,
+                pid: 0x100 + i,
+                service: 0x300 + i,
+                task_id: 0x100 + i,
+                proc_cap: 0,
+                granted_mask: 0,
+                exit: None,
+            })
+            .unwrap();
+        }
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        assert_eq!(reply.status, PM_E_TABLE_FULL);
+        assert_eq!(
+            seam.log.last(),
+            Some(&"destroy"),
+            "the untracked app is destroyed"
+        );
+        assert_eq!(apps.len(), crate::registry::APPS_MAX);
+    }
+
+    // ---------------------------------------------------------------
+    // The watch plane (v6)
+    // ---------------------------------------------------------------
+
+    const SERVER: u64 = 0xBB;
+    const SINK_CAP: u64 = 0x900;
+    const SINK_BADGE: u64 = permabi::PM_WATCH_SINK_BADGE | 0x2A;
+
+    fn live_app(apps: &mut Apps, pid: u64) {
+        apps.add(App {
+            brand: 0xAA,
+            pid,
+            service: 0x97,
+            task_id: pid + 0x100,
+            proc_cap: pid + 0x200,
+            granted_mask: 1,
+            exit: None,
+        })
+        .unwrap();
+    }
+
+    fn req(opcode: u64, arg: u64, caps: [u64; 4]) -> Request {
+        Request { opcode, tag: 3, arg, arg2: 0, caps }
+    }
+
+    /// The client asks a ticket (badge = its pid), the server redeems.
+    fn arm_watch(perm: &mut Perm<'_>, seam: &mut FakeSeam, pid: u64) -> Reply {
+        let t = serve(perm, seam, req(PM_OP_WATCH_TICKET, 0, [VOID_CAP; 4]), pid);
+        assert_eq!(t.status, PM_OK);
+        assert_eq!(t.word0, pid);
+        seam.sinks.push((SINK_CAP, SINK_BADGE));
+        serve(perm, seam, req(PM_OP_WATCH, 0, [t.proc_cap, SINK_CAP, VOID_CAP, VOID_CAP]), SERVER)
+    }
+
+    #[test]
+    fn a_redeemed_ticket_attests_the_pid_and_a_kill_reaches_the_sink() {
+        let mut apps = Apps::new();
+        live_app(&mut apps, 0x1001);
+        let (mut pending, mut waits) = (ArgvStore::new(), PendingWaits::new());
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        let w = arm_watch(&mut perm, &mut seam, 0x1001);
+        assert_eq!(w.status, PM_OK);
+        assert_eq!(w.word0, 0x1001, "the keeper attests who opened the session");
+        assert!(seam.events.is_empty(), "armed, quiet");
+        // The launching session kills the app: the event leaves in the
+        // same pass, the sink reference is released.
+        let k = serve(&mut perm, &mut seam, req(PM_OP_KILL, 0x1001, [VOID_CAP; 4]), 0xAA);
+        assert_eq!(k.status, PM_OK);
+        assert_eq!(seam.events, vec![(SINK_CAP, crate::watch::KILL_WORD)]);
+        assert!(seam.drops.contains(&SINK_CAP));
+        assert_eq!(perm.watches.watch_count(), 0);
+    }
+
+    #[test]
+    fn a_forged_ticket_is_refused_and_both_caps_are_spent() {
+        let mut apps = Apps::new();
+        live_app(&mut apps, 0x1001);
+        let (mut pending, mut waits) = (ArgvStore::new(), PendingWaits::new());
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.sinks.push((SINK_CAP, SINK_BADGE));
+        // A client's own channel under a ticket-looking badge: CAP_SAME
+        // says no.
+        let w = serve(&mut perm, &mut seam, req(PM_OP_WATCH, 0, [0x777, SINK_CAP, VOID_CAP, VOID_CAP]), SERVER);
+        assert_eq!(w.status, PM_E_BAD_TICKET);
+        assert!(seam.drops.contains(&0x777) && seam.drops.contains(&SINK_CAP));
+        assert_eq!(perm.watches.watch_count(), 0);
+    }
+
+    #[test]
+    fn a_ticket_redeems_once() {
+        let mut apps = Apps::new();
+        live_app(&mut apps, 0x1001);
+        let (mut pending, mut waits) = (ArgvStore::new(), PendingWaits::new());
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        let t = serve(&mut perm, &mut seam, req(PM_OP_WATCH_TICKET, 0, [VOID_CAP; 4]), 0x1001);
+        seam.sinks.push((SINK_CAP, SINK_BADGE));
+        // The fake "re-mints" the same cap word as if the reference were
+        // still held: the table row is gone after the first redeem.
+        let first = serve(&mut perm, &mut seam, req(PM_OP_WATCH, 0, [t.proc_cap, SINK_CAP, VOID_CAP, VOID_CAP]), SERVER);
+        assert_eq!(first.status, PM_OK);
+        seam.tickets.push((t.proc_cap, 1));
+        let again = serve(&mut perm, &mut seam, req(PM_OP_WATCH, 0, [t.proc_cap, 0x901, VOID_CAP, VOID_CAP]), SERVER);
+        assert_eq!(again.status, PM_E_BAD_TICKET);
+    }
+
+    #[test]
+    fn only_a_live_app_gets_a_ticket_on_itself() {
+        let mut apps = Apps::new();
+        live_app(&mut apps, 0x1001);
+        let (mut pending, mut waits) = (ArgvStore::new(), PendingWaits::new());
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        // A session that is no app (its badge names no row).
+        let r = serve(&mut perm, &mut seam, req(PM_OP_WATCH_TICKET, 0, [VOID_CAP; 4]), 0xAA);
+        assert_eq!(r.status, PM_E_NO_TASK);
+        // A zombie is no client either.
+        perm.registry.set_exit(0x1001, permabi::PM_DEATH_EXIT);
+        let z = serve(&mut perm, &mut seam, req(PM_OP_WATCH_TICKET, 0, [VOID_CAP; 4]), 0x1001);
+        assert_eq!(z.status, PM_E_NO_TASK);
+        assert!(seam.tickets.is_empty());
+    }
+
+    #[test]
+    fn a_sink_outside_the_namespace_and_quiesce_are_refused() {
+        let mut apps = Apps::new();
+        live_app(&mut apps, 0x1001);
+        let (mut pending, mut waits) = (ArgvStore::new(), PendingWaits::new());
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        // QUIESCE is tier H's word: refused in v6, nothing armed.
+        let t = serve(&mut perm, &mut seam, req(PM_OP_WATCH_TICKET, 0, [VOID_CAP; 4]), 0x1001);
+        let q = serve(&mut perm, &mut seam, req(PM_OP_WATCH, permabi::PM_WATCH_FLAG_QUIESCE, [t.proc_cap, SINK_CAP, VOID_CAP, VOID_CAP]), SERVER);
+        assert_eq!(q.status, PM_E_BAD_FLAGS);
+        // A sink whose badge lacks the namespace bit: a client door
+        // could forge words under such a badge — refused.
+        let t = serve(&mut perm, &mut seam, req(PM_OP_WATCH_TICKET, 0, [VOID_CAP; 4]), 0x1001);
+        seam.sinks.push((0x902, 0x2A));
+        let b = serve(&mut perm, &mut seam, req(PM_OP_WATCH, 0, [t.proc_cap, 0x902, VOID_CAP, VOID_CAP]), SERVER);
+        assert_eq!(b.status, PM_E_BAD_TICKET);
+        assert!(seam.drops.contains(&0x902));
+        assert_eq!(perm.watches.watch_count(), 0);
+    }
+
+    #[test]
+    fn only_the_redeeming_brand_unwatches() {
+        let mut apps = Apps::new();
+        live_app(&mut apps, 0x1001);
+        let (mut pending, mut waits) = (ArgvStore::new(), PendingWaits::new());
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        let w = arm_watch(&mut perm, &mut seam, 0x1001);
+        let foreign = serve(&mut perm, &mut seam, req(PM_OP_UNWATCH, w.word1, [VOID_CAP; 4]), 0xCC);
+        assert_eq!(foreign.status, PM_E_NO_TASK);
+        let own = serve(&mut perm, &mut seam, req(PM_OP_UNWATCH, w.word1, [VOID_CAP; 4]), SERVER);
+        assert_eq!(own.status, PM_OK);
+        assert!(seam.drops.contains(&SINK_CAP));
+        // Unwatched: a later kill sends nothing.
+        serve(&mut perm, &mut seam, req(PM_OP_KILL, 0x1001, [VOID_CAP; 4]), 0xAA);
+        assert!(seam.events.is_empty());
+    }
+}

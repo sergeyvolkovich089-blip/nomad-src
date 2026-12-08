@@ -1,0 +1,32 @@
+[package]
+name = "nomad-kernel"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ksync = { workspace = true }
+slotmap = { workspace = true }
+system_types = { workspace = true }
+system_impl = { workspace = true }
+task_manager = { workspace = true }
+memory_allocator = { workspace = true }
+arch_x86 = { workspace = true }
+spin = { workspace = true }
+intel-iommu = { workspace = true }
+amd-iommu = { workspace = true }
+# Полигон 2026-12-06: хук диагностики klsm EBR (kernel-diag).
+klsm = { workspace = true }
+font8x16 = { path = "../font8x16" }
+
+[features]
+default = []
+# Freestanding-бинарник ядра (сборка под x86_64-unknown-none). Включает и
+# kernel-heap: глобальный аллокатор (PagerSource) обязан жить только в
+# финальном бинарнике — host-сборка/тесты этого крейта без фичи остаются
+# с обычной кучей тестового харнесса (см. memory_allocator::gallocator).
+kernel-bin = ["memory_allocator/kernel-heap"]
+
+[[bin]]
+name = "nomad_kernel"
+path = "src/main.rs"
+required-features = ["kernel-bin"]

@@ -1,0 +1,32 @@
+#!/bin/sh
+# Host build of the native C cores (libgfx, libpad, lwsyslogin, nsh) and
+# their tests, with the host compiler in strict ISO C23 and sanitizers.
+#
+#   native/host-test.sh            build and run the tests
+#   native/host-test.sh demo DIR   also draw the screens into DIR/*.ppm
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+out=${TMPDIR:-/tmp}/nomad-native-host
+mkdir -p "$out"
+CC=${CC:-cc}
+flags="-std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wvla -g -O1 -fno-omit-frame-pointer"
+# ASan + UBSan when the host has their runtimes; else UBSan as traps.
+echo 'int main(void){return 0;}' > "$out/probe.c"
+if $CC -fsanitize=address,undefined "$out/probe.c" -o "$out/probe" 2>/dev/null; then
+    flags="$flags -fsanitize=address,undefined"
+else
+    flags="$flags -fsanitize=undefined -fsanitize-undefined-trap-on-error"
+    echo "host-test: no ASan runtime; UBSan in trap mode" >&2
+fi
+inc="-I$here/libgfx/include -I$here/libpad/include -I$here/../include"
+src="$here/libgfx/src/gfx.c $here/libgfx/src/font8x16.c $here/libpad/src/pad.c $here/libpad/src/wire.c $here/libpad/src/draw.c $here/lwsyslogin/src/login.c $here/lwsyslogin/src/keymap.c $here/lwsyslogin/src/term.c $here/nsh/src/nsh.c"
+
+# shellcheck disable=SC2086
+$CC $flags $inc $src "$here/tests/test_native.c" -o "$out/test_native"
+"$out/test_native"
+
+if [ "${1:-}" = demo ]; then
+    # shellcheck disable=SC2086
+    $CC $flags $inc $src "$here/tests/demo.c" -o "$out/demo"
+    "$out/demo" "${2:-.}"
+fi

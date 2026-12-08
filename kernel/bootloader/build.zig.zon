@@ -1,0 +1,18 @@
+.{
+    .name = .nomad_bootloader,
+    .version = "0.1.0",
+    .fingerprint = 0x822bbbf96e333839,
+    .minimum_zig_version = "0.17.1",
+
+    // Загрузчик nomad: UEFI-first, модульный с изоляцией (см. serena-память
+    // `bootloader`, раздел «Модульная структура v2»). Отдельный git-репозиторий,
+    // НЕ member Cargo workspace ядра.
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "core",
+        "entry",
+        "modules",
+        "tests",
+    },
+}

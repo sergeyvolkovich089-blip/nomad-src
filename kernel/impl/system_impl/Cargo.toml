@@ -1,0 +1,16 @@
+[package]
+name = "system_impl"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ksync = { workspace = true }
+task_manager = {workspace = true}
+system_types = {workspace = true}
+spin = {workspace = true}
+# Упаковка TaskId в object id капов task-группы (версия слота против
+# устаревших хендлов — как impl/kernel делает для GS-слотов).
+slotmap = {workspace = true}
+
+[dev-dependencies]
+attachable-slab-allocator = {workspace = true}

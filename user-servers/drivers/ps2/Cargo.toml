@@ -1,0 +1,18 @@
+[package]
+name = "drv-ps2"
+version = "0.1.0"
+edition.workspace = true
+description = "DRV.PS2 — the i8042 keyboard port (PnP PNP0303) as a source of the input class: the controller bring-up (translation off, set 2), the set-2 decoder from inputabi, the LED output; the port pair behind the Ports seam, host-tested on a scripted controller. No addresses: the windows and the line ride the platform record."
+
+[features]
+boot = ["dep:nomad", "dep:libdrv"]
+
+[[bin]]
+name = "drv-ps2"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+inputabi = { package = "mimoza-inputabi", path = "../../abi/inputabi" }
+nomad = { package = "libnomad", path = "../../libnomad", optional = true }
+libdrv = { package = "mimoza-drv", path = "../../libdrv", optional = true }

@@ -1,0 +1,286 @@
+//! Sector-level media and their slices.
+//!
+//! A provider's disk is a run of sectors (512 B or 4 KiB). Partition
+//! tables and FAT address it at that granularity, and a partition may
+//! start on any sector (classic MBR partitions start at sector 63), so
+//! the 4 KiB block translation hlfs wants happens above the partition
+//! offset, in [`Slice`], never below it.
+//!
+//! [`Slice`] is a window of one shared disk: the whole medium or one
+//! partition. It is a block device for both engines: `hlfs` (4 KiB
+//! blocks) and `hadris` (the disk's own sectors).
+
+use alloc::{boxed::Box, rc::Rc, vec, vec::Vec};
+use core::cell::RefCell;
+use core::fmt;
+
+use hadris_io::{Error, ErrorKind, ErrorType};
+use hadris_storage::{BlockIndex, BlockSize};
+use hlfs::consts::BLK;
+use hlfs::err::{HlfsError, HlfsResult};
+
+/// Why a sector transfer failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskError {
+    Io,
+    Bounds,
+    ReadOnly,
+}
+
+impl fmt::Display for DiskError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DiskError::Io => "disk transfer failed",
+            DiskError::Bounds => "sector range outside the slice",
+            DiskError::ReadOnly => "medium is read-only",
+        })
+    }
+}
+
+impl core::error::Error for DiskError {}
+
+/// A medium addressed in sectors.
+pub trait Sectors {
+    /// Bytes per sector: a power of two from 512 to 4096.
+    fn sector_size(&self) -> u32;
+    fn sectors(&self) -> u64;
+    /// `buf` holds whole sectors; implementations split large transfers.
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError>;
+    fn write(&mut self, lba: u64, data: &[u8], fua: bool) -> Result<(), DiskError>;
+    fn flush(&mut self) -> Result<(), DiskError>;
+}
+
+pub type SharedDisk = Rc<RefCell<Box<dyn Sectors>>>;
+
+/// A window of a shared disk, in the disk's sectors.
+#[derive(Clone)]
+pub struct Slice {
+    disk: SharedDisk,
+    start: u64,
+    len: u64,
+    sector: u32,
+    read_only: bool,
+}
+
+impl Slice {
+    pub fn whole(disk: SharedDisk, read_only: bool) -> Self {
+        let (sector, len) = {
+            let d = disk.borrow();
+            (d.sector_size(), d.sectors())
+        };
+        Self { disk, start: 0, len, sector, read_only }
+    }
+
+    /// The sub-window `[start, start + len)` in this slice's sectors.
+    pub fn sub(&self, start: u64, len: u64) -> Option<Self> {
+        let end = start.checked_add(len)?;
+        (len > 0 && end <= self.len).then(|| Self { start: self.start + start, len, ..self.clone() })
+    }
+
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    pub fn sectors(&self) -> u64 {
+        self.len
+    }
+
+    pub fn sector_size(&self) -> u32 {
+        self.sector
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        let at = self.locate(lba, buf.len())?;
+        self.disk.borrow_mut().read(at, buf)
+    }
+
+    pub fn write_sectors(&self, lba: u64, data: &[u8], fua: bool) -> Result<(), DiskError> {
+        if self.read_only {
+            return Err(DiskError::ReadOnly);
+        }
+        let at = self.locate(lba, data.len())?;
+        self.disk.borrow_mut().write(at, data, fua)
+    }
+
+    pub fn flush_disk(&self) -> Result<(), DiskError> {
+        self.disk.borrow_mut().flush()
+    }
+
+    /// Zeroes `count` sectors from `lba`, clamped to the slice.
+    pub fn zero(&self, lba: u64, count: u64) -> Result<(), DiskError> {
+        let count = count.min(self.len.saturating_sub(lba));
+        let per = (BLK as u32 / self.sector).max(1) as u64;
+        let chunk = vec![0u8; (per * u64::from(self.sector)) as usize];
+        let mut done = 0;
+        while done < count {
+            let n = per.min(count - done);
+            self.write_sectors(lba + done, &chunk[..(n * u64::from(self.sector)) as usize], false)?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn locate(&self, lba: u64, bytes: usize) -> Result<u64, DiskError> {
+        let sector = u64::from(self.sector);
+        let count = bytes as u64 / sector;
+        if bytes as u64 % sector != 0 || lba.checked_add(count).is_none_or(|end| end > self.len) {
+            return Err(DiskError::Bounds);
+        }
+        Ok(self.start + lba)
+    }
+
+    fn per_block(&self) -> Option<u64> {
+        (self.sector as usize <= BLK && BLK % self.sector as usize == 0).then(|| (BLK / self.sector as usize) as u64)
+    }
+}
+
+fn hlfs_error(error: DiskError) -> HlfsError {
+    match error {
+        DiskError::Bounds => HlfsError::Range,
+        other => HlfsError::Io(alloc::string::ToString::to_string(&other)),
+    }
+}
+
+impl hlfs::block::BlockDevice for Slice {
+    fn nblocks(&self) -> u64 {
+        self.per_block().map_or(0, |per| self.len / per)
+    }
+
+    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLK]) -> HlfsResult<()> {
+        self.check_lba(lba)?;
+        let per = self.per_block().ok_or(HlfsError::Range)?;
+        self.read_sectors(lba * per, buf).map_err(hlfs_error)
+    }
+
+    fn write_block(&mut self, lba: u64, data: &[u8; BLK], fua: bool) -> HlfsResult<()> {
+        self.check_lba(lba)?;
+        let per = self.per_block().ok_or(HlfsError::Range)?;
+        self.write_sectors(lba * per, data, fua).map_err(hlfs_error)
+    }
+
+    fn flush(&mut self) -> HlfsResult<()> {
+        self.flush_disk().map_err(hlfs_error)
+    }
+}
+
+fn hadris_error(error: DiskError) -> Error<DiskError> {
+    let kind = match error {
+        DiskError::Io => ErrorKind::Io,
+        DiskError::Bounds => ErrorKind::InvalidInput,
+        DiskError::ReadOnly => ErrorKind::ReadOnly,
+    };
+    Error::device(error, "disk transfer").with_kind(kind)
+}
+
+impl ErrorType for Slice {
+    type Error = DiskError;
+}
+
+impl hadris_storage::sync::BlockDevice for Slice {
+    fn block_size(&self) -> BlockSize {
+        BlockSize::new(self.sector).unwrap_or(BlockSize::new(512).unwrap())
+    }
+
+    fn block_count(&self) -> u64 {
+        self.len
+    }
+
+    fn writable(&self) -> bool {
+        !self.read_only
+    }
+
+    fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<DiskError>> {
+        self.read_sectors(first.get(), buf).map_err(hadris_error)
+    }
+
+    fn write_blocks(&mut self, first: BlockIndex, buf: &[u8]) -> Result<(), Error<DiskError>> {
+        self.write_sectors(first.get(), buf, false).map_err(hadris_error)
+    }
+
+    fn flush(&mut self) -> Result<(), Error<DiskError>> {
+        self.flush_disk().map_err(hadris_error)
+    }
+}
+
+/// A disk in memory, for host tests and RAM-backed media.
+pub struct MemDisk {
+    pub data: Vec<u8>,
+    sector: u32,
+}
+
+impl MemDisk {
+    pub fn new(sectors: u64, sector: u32) -> Self {
+        Self { data: vec![0; (sectors * u64::from(sector)) as usize], sector }
+    }
+
+    fn range(&self, lba: u64, len: usize) -> Result<core::ops::Range<usize>, DiskError> {
+        let start = lba.checked_mul(u64::from(self.sector)).ok_or(DiskError::Bounds)? as usize;
+        let end = start.checked_add(len).ok_or(DiskError::Bounds)?;
+        if len % self.sector as usize != 0 || end > self.data.len() {
+            return Err(DiskError::Bounds);
+        }
+        Ok(start..end)
+    }
+}
+
+impl Sectors for MemDisk {
+    fn sector_size(&self) -> u32 {
+        self.sector
+    }
+
+    fn sectors(&self) -> u64 {
+        self.data.len() as u64 / u64::from(self.sector)
+    }
+
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        let range = self.range(lba, buf.len())?;
+        buf.copy_from_slice(&self.data[range]);
+        Ok(())
+    }
+
+    fn write(&mut self, lba: u64, data: &[u8], _fua: bool) -> Result<(), DiskError> {
+        let range = self.range(lba, data.len())?;
+        self.data[range].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DiskError> {
+        Ok(())
+    }
+}
+
+/// A [`MemDisk`] handed out as a shared disk, with a handle to inspect it.
+pub fn shared(disk: MemDisk) -> SharedDisk {
+    Rc::new(RefCell::new(Box::new(disk)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hlfs::block::BlockDevice as _;
+
+    #[test]
+    fn a_partition_at_an_odd_sector_still_serves_whole_blocks() {
+        let whole = Slice::whole(shared(MemDisk::new(200, 512)), false);
+        let mut part = whole.sub(63, 80).unwrap();
+        assert_eq!(part.nblocks(), 10);
+        part.write_block(1, &[7; BLK], false).unwrap();
+        let mut sector = [0; 512];
+        whole.read_sectors(63 + 8, &mut sector).unwrap();
+        assert_eq!(sector, [7; 512]);
+        assert!(part.read_block(10, &mut [0; BLK]).is_err());
+        assert!(whole.sub(150, 51).is_none());
+        assert_eq!(part.read_sectors(79, &mut [0; 1024]), Err(DiskError::Bounds));
+    }
+
+    #[test]
+    fn a_read_only_slice_refuses_writes_before_the_disk_sees_them() {
+        let whole = Slice::whole(shared(MemDisk::new(16, 512)), true);
+        assert_eq!(whole.write_sectors(0, &[1; 512], false), Err(DiskError::ReadOnly));
+        assert!(!hadris_storage::sync::BlockDevice::writable(&whole));
+    }
+}

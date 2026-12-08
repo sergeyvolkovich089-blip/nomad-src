@@ -1,0 +1,658 @@
+//! Sessions: the client and server halves of the hybrid transport.
+//!
+//! # The life of a session
+//!
+//! ```text
+//! client                                   server (doorbell owner)
+//! ------                                   -----------------------
+//! MEM_ALLOC ring frame (8 KiB, order 1)
+//! MEM_MAP it RW into own AS
+//! IPC_CHANNEL_CREATE reply channel
+//! CAP_MINT reply-sender
+//! ── CONNECT (service door; cap: reply sender, MOVE) ──▶
+//!                                              CAP_MINT the connection's
+//!                                              own sender (badge = a fresh
+//!                                              connection id, CONN_BADGE)
+//! ◀─ ACCEPT (reply lane; cap: that sender, MOVE) ──────
+//! ── CONNECT_REPLY (connection sender; cap: ring frame, COPY) ──▶
+//!                                              MEM_MAP ring into own window
+//!                                              table[conn] = (ring, lane,
+//!                                                             identity)
+//!
+//! Every connection is its own badge, so two connections of one
+//! identity (a process and the child it lent its service sender to,
+//! a second ring of the same process) never share — or replace — a
+//! ring. The identity (the service sender's badge) is what the handler
+//! sees. A server without door-mint authority answers ACCEPT without a
+//! cap: the client stays on the service sender (one connection per
+//! identity — the old shape).
+//!
+//! call():
+//!   frame → ring slot (userspace, no syscall)
+//!   caps  → train sends (IPC_SEND cap-in-message, MOVE)
+//!   ── REQ (aux=slot, caps=k) ──────────────▶  take() frame + train caps
+//!                                              dispatch
+//!                                              reply → same in-out slot
+//!   ◀─ DONE (aux=slot, r0, caps=k') ─────────  train sends for reply caps
+//!   IPC_RECV(reply) — the blocking half
+//!   peek(slot) → r1..r10
+//! ```
+//!
+//! The **badge** on every doorbell message is the badge of the cap the
+//! client used to send — init bakes it at mint time — so the server
+//! keys its session table exactly like the old brand-keyed sessions,
+//! and a client cannot forge another's identity (it would need a cap
+//! minted with that badge).
+//!
+//! # The cap train
+//!
+//! The kernel's channel carries one capability per message, the Mimoza
+//! wire carries four slots — so a request with `k` caps is announced by
+//! one `REQ` word (cap 0 riding it) followed by `k-1` `TRAIN` words
+//! (caps 1..k riding each). Replies are symmetric. `IPC_SEND` blocks
+//! on a full channel, so trains cannot tear; `MOVE` (transfer) is used
+//! for request caps (the old ABI's frame-convey semantics: the receiver
+//! owns the reference), `COPY` for reply caps a server wants to keep
+//! (a minted read-only window is still the client's to hold).
+//!
+//! # What is intentionally v1
+//!
+//! * One frame in flight per publisher (`publish_lock`) — the kernel
+//!   URPC runtime's own v1 rule; a multi-frame client queues at its
+//!   own door, never blocks the server.
+//! * The reply channel is per *client process* (one per session), not
+//!   per call — calls are strictly sequential on one session (the old
+//!   ABI's own discipline: one blocking CALL per thread).
+
+use crate::abi::CapKind;
+use crate::cap::{CapHandle, Rights};
+use crate::ipc;
+use crate::mem;
+use crate::SysResult;
+use crate::wire::{self, RingConsume, RingError, RingHeader, RingPublish, SlotFrame, MsgRegs};
+
+/// Why a session operation refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionError {
+    /// A kernel call refused; the code rides along.
+    Kernel(u32),
+    /// The ring frame did not validate.
+    Ring(RingError),
+    /// The server closed the doorbell / the reply channel went away.
+    Closed,
+    /// Protocol damage (an unexpected doorbell kind mid-train).
+    Protocol,
+}
+
+impl From<u32> for SessionError {
+    fn from(c: u32) -> Self {
+        SessionError::Kernel(c)
+    }
+}
+
+impl From<RingError> for SessionError {
+    fn from(e: RingError) -> Self {
+        SessionError::Ring(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The client half
+// ---------------------------------------------------------------------------
+
+/// A connected client session: the conversation ring (mapped here),
+/// the doorbell sender, and the reply channel (recv side).
+pub struct ClientSession {
+    ring_va: usize,
+    ring_frame: CapHandle,
+    doorbell: CapHandle,
+    doorbell_kind: CapKind,
+    /// Whether `doorbell` is the connection's own sender (ACCEPT's —
+    /// ours to destroy), not the caller's service sender.
+    own_door: bool,
+    reply: CapHandle,
+    seq: u64,
+}
+
+impl ClientSession {
+    /// Connects to a server: allocates and maps the ring, creates the
+    /// reply channel, and drives the two-message CONNECT train.
+    ///
+    /// * `doorbell` — the minted sender cap of the service (its badge
+    ///   is the client's identity);
+    /// * `pool` — the client's memory pool cap (the ring comes from
+    ///   it);
+    /// * `as_cap` — the client's own address-space cap (mapping the
+    ///   ring);
+    /// * `va` — where to map the ring in the client's space.
+    pub fn connect(
+        doorbell: CapHandle,
+        doorbell_kind: CapKind,
+        pool: CapHandle,
+        as_cap: CapHandle,
+        va: usize,
+    ) -> Result<Self, SessionError> {
+        // The module-0 shape: both the pool and the own AS cap are
+        // owned handles (init's own endowment).
+        Self::connect_with_kinds(
+            doorbell,
+            doorbell_kind,
+            pool,
+            CapKind::Owned,
+            as_cap,
+            CapKind::Owned,
+            va,
+        )
+    }
+
+    /// [`connect`](Self::connect) for the **conveyed** shape — every
+    /// spawned server's: the boot tranche's `ROLE_POOL` and
+    /// `ROLE_SELF_AS` are *references* (a mint never moves ownership
+    /// across processes), so the ring's draw and its mapping resolve
+    /// against the ref table. The doorbell kind stays the caller's
+    /// (a tranche `ROLE_SERVICE` sender is a ref).
+    pub fn connect_conveyed(
+        doorbell: CapHandle,
+        doorbell_kind: CapKind,
+        pool: CapHandle,
+        as_cap: CapHandle,
+        va: usize,
+    ) -> Result<Self, SessionError> {
+        Self::connect_with_kinds(
+            doorbell,
+            doorbell_kind,
+            pool,
+            CapKind::Ref,
+            as_cap,
+            CapKind::Ref,
+            va,
+        )
+    }
+
+    /// The connect pipeline with the pool/AS cap kinds explicit (the
+    /// two public constructors' shared body).
+    fn connect_with_kinds(
+        doorbell: CapHandle,
+        doorbell_kind: CapKind,
+        pool: CapHandle,
+        pool_kind: CapKind,
+        as_cap: CapHandle,
+        as_kind: CapKind,
+        va: usize,
+    ) -> Result<Self, SessionError> {
+        // The conversation ring: order-1 (8 KiB) holds the header and
+        // every slot with room to spare.
+        let frame = match mem::mem_alloc_kind(pool, pool_kind, wire::RING_ORDER) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(c) => return Err(SessionError::Kernel(c)),
+        };
+        if let SysResult::Err(c) = mem::mem_map(
+            frame,
+            CapKind::Owned,
+            as_cap,
+            as_kind,
+            va,
+            Rights::READ.union(Rights::WRITE),
+        ) {
+            let _ = crate::cap::cap_destroy_owned(frame);
+            return Err(SessionError::Kernel(c));
+        }
+        // Stamp the contract (the frame arrives zeroed).
+        // SAFETY: freshly mapped, exclusive to this process.
+        unsafe {
+            let h = RingHeader::at_mut(va);
+            h.magic = wire::RING_MAGIC;
+            h.slots = wire::SLOTS as u64;
+            h.slot_bytes = wire::SLOT_BYTES as u64;
+            h.head.store(0, core::sync::atomic::Ordering::Relaxed);
+            h.tail.store(0, core::sync::atomic::Ordering::Relaxed);
+            h.publish_lock.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        let reply = match ipc::ipc_channel_create(16) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(c) => {
+                let _ = mem::mem_unmap_kind(as_cap, as_kind, va, wire::RING_PAGES * 4096);
+                let _ = crate::cap::cap_destroy_owned(frame);
+                return Err(SessionError::Kernel(c));
+            }
+        };
+        // The reply sender: a WRITE-narrowed reference (the server only
+        // sends on it; the client keeps the receive side).
+        let release = |reply: CapHandle| {
+            let _ = crate::cap::cap_destroy_owned(reply);
+            let _ = mem::mem_unmap_kind(as_cap, as_kind, va, wire::RING_PAGES * 4096);
+            let _ = crate::cap::cap_destroy_owned(frame);
+        };
+        let reply_sender = match crate::cap::cap_mint(
+            reply,
+            CapKind::Owned,
+            Rights::WRITE.union(Rights::TRANSFER),
+            0,
+        ) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(c) => {
+                release(reply);
+                return Err(SessionError::Kernel(c));
+            }
+        };
+
+        // CONNECT on the service door: the reply sender (MOVE — the
+        // server owns the lane from here).
+        let word = wire::doorbell(wire::door::CONNECT, 1, 0, 0);
+        if let Err(error) = check(ipc::ipc_send_cap(
+            doorbell,
+            doorbell_kind,
+            word as usize,
+            reply_sender,
+            CapKind::Ref,
+            false,
+        )) {
+            let _ = crate::cap::cap_destroy(reply_sender);
+            release(reply);
+            return Err(error);
+        }
+        // ACCEPT on the reply lane: the connection's own sender, or
+        // none (stay on the service sender).
+        let mut capbuf = [0usize; 5];
+        let accept = loop {
+            let (res, _) = ipc::ipc_recv_buf(reply, CapKind::Owned, capbuf.as_mut_ptr() as usize, capbuf.len());
+            match check(res) {
+                Ok(word) => {
+                    let (kind, caps, _, aux) = wire::doorbell_split(word as u64);
+                    match kind {
+                        wire::door::PROBE => continue,
+                        // aux = 1: the server refused (its table is full).
+                        wire::door::ACCEPT if aux != 0 => {
+                            release(reply);
+                            return Err(SessionError::Closed);
+                        }
+                        wire::door::ACCEPT => break caps,
+                        _ => {
+                            release(reply);
+                            return Err(SessionError::Protocol);
+                        }
+                    }
+                }
+                Err(error) => {
+                    release(reply);
+                    return Err(error);
+                }
+            }
+        };
+        let (door, door_kind, own_door) = if accept >= 1 && capbuf[0] >= 1 {
+            (CapHandle(capbuf[1]), CapKind::Ref, true)
+        } else {
+            (doorbell, doorbell_kind, false)
+        };
+        let session = Self {
+            ring_va: va,
+            ring_frame: frame,
+            doorbell: door,
+            doorbell_kind: door_kind,
+            own_door,
+            reply,
+            seq: 0,
+        };
+        // The ring on the connection's own sender (COPY — the server
+        // maps it, the client keeps ownership and frees it at drop).
+        let word = wire::doorbell(wire::door::CONNECT_REPLY, 1, 0, wire::RING_PAGES as u64);
+        if let Err(error) = check(ipc::ipc_send_cap(
+            door,
+            door_kind,
+            word as usize,
+            frame,
+            CapKind::Owned,
+            true,
+        )) {
+            session.disconnect(as_cap, as_kind);
+            return Err(error);
+        }
+
+        Ok(session)
+    }
+
+    /// A synchronous call: publishes the frame, sends the cap train,
+    /// blocks for the reply, reads `r1..r10` back into `msg`.
+    ///
+    /// `r0` of the reply (the status word) is returned; `caps` carries
+    /// the caller's capability handles to convey (moved to the server),
+    /// and `reply_caps` receives the handles the server conveyed back.
+    pub fn call(
+        &mut self,
+        msg: &mut MsgRegs,
+        caps: &[CapHandle; 4],
+        reply_caps: &mut [CapHandle; 4],
+    ) -> Result<u64, SessionError> {
+        // How many caps actually ride (VOID_CAP marks empty slots).
+        let k = caps.iter().filter(|c| c.0 != wire::VOID_CAP as usize).count();
+        let frame = SlotFrame {
+            kind: wire::door::REQ,
+            seq: self.seq,
+            no_reply: false,
+            regs: *msg,
+            // The publisher's cap words are placeholders; the real
+            // handles travel by train and the server records its own.
+            caps: [wire::VOID_CAP; 4],
+        };
+        let counter = RingPublish::bind(unsafe { RingHeader::at(self.ring_va) }).publish(&frame)?;
+        self.seq = self.seq.wrapping_add(1) & 0xFFFF;
+
+        // The train: cap 0 rides the REQ word itself.
+        let aux = (counter & 0xFFFF_FFFF) as u64;
+        if k > 0 {
+            let word = wire::doorbell(wire::door::REQ, k as u64, frame.seq, aux);
+            check(ipc::ipc_send_cap(
+                self.doorbell,
+                self.doorbell_kind,
+                word as usize,
+                caps[0],
+                CapKind::Ref,
+                false,
+            ))?;
+            for c in caps[1..k].iter() {
+                let word = wire::doorbell(wire::door::TRAIN, 1, frame.seq, aux);
+                check(ipc::ipc_send_cap(
+                    self.doorbell,
+                    self.doorbell_kind,
+                    word as usize,
+                    *c,
+                    CapKind::Ref,
+                    false,
+                ))?;
+            }
+        } else {
+            let word = wire::doorbell(wire::door::REQ, 0, frame.seq, aux);
+            check(ipc::ipc_send(self.doorbell, self.doorbell_kind, word as usize))?;
+        }
+
+        // Block for the reply; the DONE word carries r0 in AUX and the
+        // reply caps ride the train.
+        let mut capbuf = [0usize; 5];
+        let (res, _badge) = ipc::ipc_recv_buf(
+            self.reply,
+            CapKind::Owned,
+            capbuf.as_mut_ptr() as usize,
+            capbuf.len(),
+        );
+        let mut value = check(res)?;
+        // The server's liveness probes are dropped wherever we wait.
+        while wire::doorbell_split(value as u64).0 == wire::door::PROBE {
+            capbuf = [0usize; 5];
+            let (res, _badge) = ipc::ipc_recv_buf(
+                self.reply,
+                CapKind::Owned,
+                capbuf.as_mut_ptr() as usize,
+                capbuf.len(),
+            );
+            value = check(res)?;
+        }
+        let (kind, kreply, _seq, aux) = wire::doorbell_split(value as u64);
+        if kind != wire::door::DONE {
+            return Err(SessionError::Protocol);
+        }
+        // Reply caps: the first rode the DONE word (capbuf[1..]), the
+        // rest arrived as TRAIN words on the reply channel.
+        let n = (capbuf[0] as usize).min(4);
+        let mut got = [CapHandle(wire::VOID_CAP as usize); 4];
+        for i in 0..n {
+            got[i] = CapHandle(capbuf[1 + i]);
+        }
+        for i in n..kreply as usize {
+            let (res, _) = ipc::ipc_recv_buf(
+                self.reply,
+                CapKind::Owned,
+                capbuf.as_mut_ptr() as usize,
+                capbuf.len(),
+            );
+            check(res)?;
+            if capbuf[0] < 1 {
+                return Err(SessionError::Protocol);
+            }
+            got[i] = CapHandle(capbuf[1]);
+        }
+        *reply_caps = got;
+
+        // The reply body: our own in-out slot — r0 rides regs.r[0]
+        // (lossless for every u64 the old ABI could return).
+        // SAFETY: the slot was published by this session and the
+        // server wrote its reply into exactly that slot.
+        let back = unsafe {
+            RingConsume::bind(RingHeader::at(self.ring_va)).peek(counter, None)
+        }
+        .ok_or(SessionError::Protocol)?;
+        msg.r = back.regs.r;
+        let _ = aux; // the slot index (diagnostics)
+        Ok(back.regs.r[0])
+    }
+
+    /// A fire-and-forget send (the old `SYS_SEND`): publishes the
+    /// frame with the no-reply flag and doorbells; never blocks
+    /// waiting for the server.
+    pub fn send(&mut self, msg: &MsgRegs, caps: &[CapHandle; 4]) -> Result<(), SessionError> {
+        let k = caps.iter().filter(|c| c.0 != wire::VOID_CAP as usize).count();
+        let frame = SlotFrame {
+            kind: wire::door::NOTIFY,
+            seq: self.seq,
+            no_reply: true,
+            regs: *msg,
+            caps: [wire::VOID_CAP; 4],
+        };
+        let counter = RingPublish::bind(unsafe { RingHeader::at(self.ring_va) }).publish(&frame)?;
+        self.seq = self.seq.wrapping_add(1) & 0xFFFF;
+        let aux = (counter & 0xFFFF_FFFF) as u64;
+        if k > 0 {
+            let word = wire::doorbell(wire::door::NOTIFY, k as u64, frame.seq, aux);
+            check(ipc::ipc_send_cap(
+                self.doorbell,
+                self.doorbell_kind,
+                word as usize,
+                caps[0],
+                CapKind::Ref,
+                false,
+            ))?;
+            for c in caps[1..k].iter() {
+                let word = wire::doorbell(wire::door::TRAIN, 1, frame.seq, aux);
+                check(ipc::ipc_send_cap(
+                    self.doorbell,
+                    self.doorbell_kind,
+                    word as usize,
+                    *c,
+                    CapKind::Ref,
+                    false,
+                ))?;
+            }
+        } else {
+            let word = wire::doorbell(wire::door::NOTIFY, 0, frame.seq, aux);
+            check(ipc::ipc_send(self.doorbell, self.doorbell_kind, word as usize))?;
+        }
+        Ok(())
+    }
+
+    /// The session's ring VA (for window bookkeeping at teardown).
+    pub fn ring_va(&self) -> usize {
+        self.ring_va
+    }
+
+    /// Retire a connection and release its local resources (the
+    /// connection's own sender included). The caller still owns the
+    /// service sender it originally supplied.
+    pub fn disconnect(self, as_cap: CapHandle, as_kind: CapKind) {
+        let word = wire::doorbell(wire::door::BYE, 0, 0, 0);
+        let _ = ipc::ipc_send(self.doorbell, self.doorbell_kind, word as usize);
+        self.release_local(as_cap, as_kind);
+    }
+
+    /// Release the local end after the server has replaced this connection.
+    pub fn release_local(self, as_cap: CapHandle, as_kind: CapKind) {
+        if self.own_door {
+            let _ = crate::cap::cap_destroy(self.doorbell);
+        }
+        let _ = crate::cap::cap_destroy_owned(self.reply);
+        let _ = mem::mem_unmap_kind(as_cap, as_kind, self.ring_va, wire::RING_PAGES * 4096);
+        let _ = crate::cap::cap_destroy_owned(self.ring_frame);
+    }
+}
+
+fn check(res: SysResult) -> Result<usize, SessionError> {
+    match res {
+        SysResult::Ok(v) => Ok(v),
+        SysResult::Err(c) => Err(SessionError::Kernel(c)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The server half
+// ---------------------------------------------------------------------------
+
+/// One connected client, as the server sees it: the mapped ring, the
+/// reply lane, and the identity the connection speaks for.
+#[derive(Clone, Copy)]
+pub struct ServerSession {
+    /// The ring's VA in the server's window.
+    pub ring_va: usize,
+    /// The reply channel's sender cap (conveyed at CONNECT).
+    pub reply_sender: CapHandle,
+    /// The identity (the service sender's badge the CONNECT arrived
+    /// under): the handler's `badge` — policy keys on it, never on the
+    /// connection's own badge.
+    pub principal: u64,
+}
+
+/// How many connections a server holds at once.
+pub const CONNECTIONS: usize = 64;
+
+/// The server's connection table, keyed by the connection's badge (the
+/// server-minted sender's — or, without door-mint authority, the
+/// identity's own).
+pub struct SessionTable {
+    sessions: [Option<(u64, ServerSession)>; CONNECTIONS],
+}
+
+impl SessionTable {
+    /// An empty table.
+    pub const fn new() -> Self {
+        Self {
+            sessions: [None; CONNECTIONS],
+        }
+    }
+
+    /// Registers (or replaces) the connection under `badge`; `false`
+    /// when the table is full (the caller refuses the connection —
+    /// never a silent eviction of a live one).
+    pub fn put(&mut self, badge: u64, session: ServerSession) -> bool {
+        if let Some(slot) = self.sessions.iter_mut().flatten().find(|(b, _)| *b == badge) {
+            slot.1 = session;
+            return true;
+        }
+        match self.sessions.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => {
+                *slot = Some((badge, session));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Looks the connection up.
+    pub fn get(&self, badge: u64) -> Option<ServerSession> {
+        self.sessions
+            .iter()
+            .find_map(|s| s.filter(|(b, _)| *b == badge).map(|(_, sess)| sess))
+    }
+
+    /// Drops a connection (a BYE or a dead client).
+    pub fn remove(&mut self, badge: u64) -> Option<ServerSession> {
+        let slot = self.sessions.iter_mut().find(|s| s.is_some_and(|(b, _)| b == badge))?;
+        slot.take().map(|(_, s)| s)
+    }
+
+    /// How many live connections speak for `principal`.
+    pub fn principal_count(&self, principal: u64) -> usize {
+        self.sessions.iter().flatten().filter(|(_, s)| s.principal == principal).count()
+    }
+
+    /// The live connections' badges and reply lanes (the liveness
+    /// sweep's walk).
+    pub fn lanes(&self) -> impl Iterator<Item = (u64, CapHandle)> + '_ {
+        self.sessions.iter().flatten().map(|(b, s)| (*b, s.reply_sender))
+    }
+
+    /// How many connections are live.
+    pub fn len(&self) -> usize {
+        self.sessions.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// Whether the table is full.
+    pub fn is_full(&self) -> bool {
+        self.len() == CONNECTIONS
+    }
+
+    /// Whether no connection is live.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for SessionTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_table_roundtrip() {
+        let mut t = SessionTable::new();
+        assert!(t.is_empty());
+        let sess = ServerSession {
+            ring_va: 0x1000,
+            reply_sender: CapHandle(7),
+            principal: 0x77,
+        };
+        assert!(t.put(0xA, sess));
+        assert!(t.put(0xB, sess));
+        assert_eq!(t.principal_count(0x77), 2);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.get(0xA).map(|s| s.ring_va), Some(0x1000));
+        assert!(t.get(0xC).is_none());
+        // Replace is in place.
+        let sess2 = ServerSession {
+            ring_va: 0x2000,
+            reply_sender: CapHandle(8),
+            principal: 0x78,
+        };
+        assert!(t.put(0xA, sess2));
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.get(0xA).map(|s| s.ring_va), Some(0x2000));
+        // Remove returns the session.
+        assert_eq!(t.remove(0xA).map(|s| s.ring_va), Some(0x2000));
+        assert!(t.remove(0xA).is_none());
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.principal_count(0x77), 1);
+        // A full table refuses instead of evicting.
+        for b in 0..CONNECTIONS as u64 {
+            let _ = t.put(0x100 + b, sess);
+        }
+        assert!(t.is_full());
+        assert!(!t.put(0x9999, sess));
+        assert_eq!(t.get(0xB).map(|s| s.ring_va), Some(0x1000));
+    }
+
+    #[test]
+    fn void_cap_marks_empty_train_slots() {
+        // The train's cap count: only non-VOID handles ride.
+        let caps = [
+            CapHandle(1),
+            CapHandle(wire::VOID_CAP as usize),
+            CapHandle(3),
+            CapHandle(wire::VOID_CAP as usize),
+        ];
+        assert_eq!(
+            caps.iter().filter(|c| c.0 != wire::VOID_CAP as usize).count(),
+            2
+        );
+    }
+}
