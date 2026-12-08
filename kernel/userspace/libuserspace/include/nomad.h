@@ -152,6 +152,8 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_MEM_ANON          74 /* pool, kinds, as, va, len, rights: anon pages, no cap */
 #define NOMAD_SYS_MEM_MOVE          75 /* src_as, kinds|rights<<16, dst_as, src_va, dst_va, len */
 #define NOMAD_MEM_MOVE_MAX_PAGES    2048
+#define NOMAD_SYS_IPC_CHANNEL_NOTIFY 76 /* ch, ch_kind, sync, sync_kind, badge */
+#define NOMAD_IPC_NOTIFY_NONE       UINT64_MAX
 #define NOMAD_SYS_TIME_REALTIME     66
 #define NOMAD_SYS_TIME_SET_REALTIME 67
 #define NOMAD_SYS_BOOT_CAP_LOOKUP    63
@@ -162,7 +164,7 @@ typedef struct nomad_resdesc {
 /* Футекс (шаг 25): слово пробуждения signal'а очереди и бейдж
  * таймаута в результате FUTEX_WAIT (сработал дедлайн, не wake). */
 #define NOMAD_FUTEX_WAKE_WORD        1
-#define NOMAD_FUTEX_TIMEOUT_BADGE    (1u << 63)
+#define NOMAD_FUTEX_TIMEOUT_BADGE    (1ull << 63)
 /* `cpu` «на усмотрение ядра» для MSI_ALLOC (цель по умолчанию). */
 #define NOMAD_MSI_CPU_DEFAULT        UINT64_MAX
 /* Группы задач (шаг 22): создание/удаление/лимиты/запросы квот. */
@@ -700,7 +702,7 @@ static inline int64_t nomad_boot_info_query_into(uint64_t selector,
 /* Sleep/IRQ                                                           */
 /* ------------------------------------------------------------------ */
 
-/** «Ждать вечно» — единственный поддержанный срок SLEEP_WAIT. */
+/** «Ждать вечно» для SLEEP_WAIT (иначе — абсолютный дедлайн TIME_NOW). */
 #define NOMAD_SLEEP_DEADLINE_FOREVER UINT64_MAX
 
 /** Бит результата SLEEP_WAKE: разбужен ровно один ожидающий. */
@@ -721,6 +723,15 @@ static inline int64_t nomad_sleep_wait(nomad_cap_t handle,
 {
     return nomad_syscall3(NOMAD_SYS_SLEEP_WAIT, handle, (uint64_t)kind,
                          NOMAD_SLEEP_DEADLINE_FOREVER);
+}
+
+/** `SLEEP_WAIT` с абсолютным дедлайном (тики TIME_NOW); истечение —
+ *  слово с битом NOMAD_FUTEX_TIMEOUT_BADGE. */
+static inline int64_t nomad_sleep_wait_until(nomad_cap_t handle,
+                                             enum nomad_cap_kind kind,
+                                             uint64_t deadline)
+{
+    return nomad_syscall3(NOMAD_SYS_SLEEP_WAIT, handle, (uint64_t)kind, deadline);
 }
 
 /** `SLEEP_WAKE(handle, kind, badge_word)`; биты результата — WAKE_*. */
@@ -1350,6 +1361,18 @@ static inline int64_t nomad_ipc_recv_buf(nomad_cap_t chan,
         : "rcx", "r11", "memory");
     *badge = rdx;
     return (int64_t)rax;
+}
+
+/** `IPC_CHANNEL_NOTIFY`: доставки в канал и его close будят хендл сна
+ *  `sync` словом `badge` (ненулевым) — wait-any по многим каналам. */
+static inline int64_t nomad_ipc_channel_notify(nomad_cap_t chan,
+                                               enum nomad_cap_kind chan_kind,
+                                               nomad_cap_t sync,
+                                               enum nomad_cap_kind sync_kind,
+                                               uint64_t badge)
+{
+    return nomad_syscall5(NOMAD_SYS_IPC_CHANNEL_NOTIFY, chan, (uint64_t)chan_kind,
+                          sync, (uint64_t)sync_kind, badge);
 }
 
 /** `IPC_CHANNEL_CLOSE(chan, kind)` — graceful: новые отправки CLOSED,

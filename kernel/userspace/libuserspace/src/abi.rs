@@ -161,6 +161,13 @@ pub const SYS_MEM_ANON: usize = 74;
 pub const SYS_MEM_MOVE: usize = 75;
 /// Потолок `MEM_MOVE` за вызов (страниц 4К; 8 МиБ).
 pub const MEM_MOVE_MAX_PAGES: usize = 2048;
+/// Нотификация приёмника канала: `IPC_CHANNEL_NOTIFY(ch, ch_kind, sync,
+/// sync_kind, badge) -> 0` (право READ на канале, WAIT на хендле). Каждая
+/// доставка и close будят хендл словом `badge` — wait-any по многим
+/// каналам на одном хендле (`SLEEP_WAIT` с дедлайном).
+pub const SYS_IPC_CHANNEL_NOTIFY: usize = 76;
+/// `sync` для снятия нотификации канала.
+pub const IPC_NOTIFY_NONE: usize = usize::MAX;
 /// Read UTC nanoseconds, or Unavailable before RTC synchronization.
 pub const SYS_TIME_REALTIME: usize = 66;
 /// Publish the RTC anchor using the HPET frame capability.
@@ -457,6 +464,7 @@ mod tests {
             SYS_IPC_TRY_SEND,
             SYS_IPC_TRY_RECV,
             SYS_IPC_CHANNEL_CLOSE,
+            SYS_IPC_CHANNEL_NOTIFY,
             SYS_DEVICE_REGISTER,
             SYS_DMA_ATTACH,
             SYS_DMA_MAP,

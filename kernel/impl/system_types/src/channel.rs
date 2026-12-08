@@ -136,6 +136,11 @@ pub struct KernelChannel {
     /// гаснут, дренаж кольца делает teardown. В отличие от graceful
     /// `closed`, «дочитывания остатка» больше нет.
     revoked: core::sync::atomic::AtomicBool,
+    /// Нотификация приёмника (`IPC_CHANNEL_NOTIFY`, правка 2026-12-08):
+    /// очередь хендла сна и бейдж. Каждая успешная доставка и close
+    /// будят её бейджем — приёмник ждёт много источников на одном
+    /// хендле (wait-any) вместо опроса `IPC_TRY_RECV`.
+    notify: Mutex<Option<(WaitQueueId, usize)>>,
 }
 
 /// Исход [`KernelChannel::push_guarded`].
@@ -231,6 +236,16 @@ impl KernelChannel {
             residue.push(m);
         }
         (false, residue)
+    }
+
+    /// Привязать/снять нотификацию приёмника (повторная — перезапись).
+    pub fn set_notify(&self, target: Option<(WaitQueueId, usize)>) {
+        *self.notify.lock() = target;
+    }
+
+    /// Текущая нотификация: кого будить после доставки/close.
+    pub fn notify_target(&self) -> Option<(WaitQueueId, usize)> {
+        *self.notify.lock()
     }
 
     /// Пометить слот мёртвым (шаг teardown ДО дренажа): отправители в
@@ -353,6 +368,7 @@ impl ChannelTable {
             recv_q,
             closed: core::sync::atomic::AtomicBool::new(false),
             revoked: core::sync::atomic::AtomicBool::new(false),
+            notify: Mutex::new(None),
         }));
         Ok(Self::channel_object_id_at(index, slot.generation))
     }

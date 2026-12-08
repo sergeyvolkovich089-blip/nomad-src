@@ -470,6 +470,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 .map(HandlerOutcome::Value),
             abi::SYS_IPC_RECV => self.ipc_recv(ctx, args, queue),
             abi::SYS_IPC_TRY_RECV => self.ipc_try_recv(ctx, args, queue),
+            abi::SYS_IPC_CHANNEL_NOTIFY => self
+                .ipc_channel_notify(ctx, args, queue)
+                .map(HandlerOutcome::Value),
             abi::SYS_IPC_CHANNEL_CLOSE => self
                 .ipc_channel_close(ctx, args, queue)
                 .map(HandlerOutcome::Value),

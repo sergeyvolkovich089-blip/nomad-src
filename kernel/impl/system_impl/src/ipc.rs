@@ -62,7 +62,8 @@
 
 use system_types::capability::{CapError, CapabilityReference, KernelObjectIndex, Rights};
 use system_types::channel::{Message, PushOutcome};
-use system_types::kobject::{ChannelKObj, OBJECT_TYPE_COUNT};
+use system_types::kobject::{ChannelKObj, SyncKObj, OBJECT_TYPE_COUNT};
+use task_manager::notification::NotificationTable;
 use system_types::task::{cap_handle_index, cap_handle_type, CapId, WaitQueueId};
 use system_types::task_group::TG_QUOTA_CHANNELS;
 use system_types::traits::arch::Arch;
@@ -218,6 +219,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             match out {
                 PushOutcome::Pushed => {
                     self.wake_one(recv_q, ctx, queue);
+                    self.notify_receiver(object_id, ctx, queue);
                     return Ok(HandlerOutcome::Value(0));
                 }
                 PushOutcome::Full => {
@@ -276,6 +278,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         match out {
             PushOutcome::Pushed => {
                 self.wake_one(recv_q, ctx, queue);
+                self.notify_receiver(object_id, ctx, queue);
                 Ok(0)
             }
             PushOutcome::Full => {
@@ -689,6 +692,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             .channels
             .with_channel(object_id, |ch| (ch.send_q, ch.recv_q))?;
         self.channels.with_channel(object_id, |ch| ch.close())?;
+        self.notify_receiver(object_id, ctx, queue);
         let mut woken = 0;
         for qid in [send_q, recv_q] {
             loop {
@@ -700,6 +704,54 @@ impl<'a, A: Arch> Syscall<'a, A> {
             }
         }
         Ok(woken)
+    }
+
+    /// `IPC_CHANNEL_NOTIFY(ch, ch_kind, sync, sync_kind, badge)` —
+    /// привязать хендл сна к приёму канала (см. `abi`). Оба капа —
+    /// вызывающего, резолв под одним локом ячейки (как `IRQ_BIND`).
+    pub fn ipc_channel_notify(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        args: &[usize; 6],
+        queue: &mut impl ReadyQueueOps,
+    ) -> Result<usize, SysError> {
+        let ch_kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
+        let object_id = self.resolve_channel_cap(ctx, args[0], ch_kind, Rights::READ)?.0;
+        if args[2] == crate::abi::IPC_NOTIFY_NONE {
+            self.channels.with_channel(object_id, |ch| ch.set_notify(None))?;
+            return Ok(0);
+        }
+        let sync_kind = CapKind::from_arg(args[3]).ok_or(SysError::BadArgument)?;
+        let sync_object =
+            self.resolve_cap_object::<SyncKObj>(ctx, args[2], sync_kind, Rights::WAIT)?;
+        let qid = NotificationTable::<A>::qid_from_sync_cap(sync_object)
+            .ok_or(SysError::BadCapHandle(args[2]))?;
+        let badge = args[4];
+        if badge == 0 {
+            // Нулевое слово не накапливается в очереди — пробуждение
+            // потерялось бы.
+            return Err(SysError::BadArgument);
+        }
+        self.channels
+            .with_channel(object_id, |ch| ch.set_notify(Some((qid, badge))))?;
+        // Сообщения могли прийти до привязки: одно пробуждение сразу
+        // (лишнее безвредно — ждущий дочитывает каналы `IPC_TRY_RECV`).
+        self.notify_receiver(object_id, ctx, queue);
+        Ok(0)
+    }
+
+    /// Разбудить хендл нотификации приёмника канала (если привязан).
+    pub(crate) fn notify_receiver(
+        &self,
+        object_id: usize,
+        ctx: &SyscallCtx<'a>,
+        queue: &mut impl ReadyQueueOps,
+    ) {
+        if let Ok(Some((qid, badge))) =
+            self.channels.with_channel(object_id, |ch| ch.notify_target())
+        {
+            let _ = self.nt.signal(self.reg, qid, badge, ctx.cpu, queue);
+        }
     }
 
     /// Разбудить одного ждущего на очереди канала (сигнал накапливается
@@ -838,6 +890,48 @@ mod tests {
         assert_eq!(
             ok(c, abi::SYS_IPC_TRY_SEND, [handle, abi::CAP_KIND_OWNED, value, 0, 0, 0]),
             0
+        );
+    }
+
+    /// Правка 2026-12-08: `IPC_CHANNEL_NOTIFY` — доставка и close будят
+    /// привязанный хендл сна бейджем (wait-any по многим каналам),
+    /// снятие привязки глушит, только приёмник (READ) вправе привязать.
+    #[test]
+    fn channel_notify_wakes_sleep_handle_on_send_and_close() {
+        use system_types::capability::Rights;
+        let c = crate::mock::setup_with(8);
+        let wait = |c: &Ctx, s: usize| {
+            ok(c, abi::SYS_SLEEP_WAIT, [s, abi::CAP_KIND_OWNED, abi::SLEEP_DEADLINE_FOREVER, 0, 0, 0])
+        };
+        let s = ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
+        let a = channel(&c, 4);
+        let b = channel(&c, 4);
+        for (h, bit) in [(a, 0b10), (b, 0b100)] {
+            ok(&c, abi::SYS_IPC_CHANNEL_NOTIFY, [h, abi::CAP_KIND_OWNED, s, abi::CAP_KIND_OWNED, bit, 0]);
+        }
+        assert_eq!(wait(&c, s), 0b110, "привязка будит сразу (сообщения до неё не теряются)");
+        send(&c, a, 1);
+        send(&c, b, 2);
+        assert_eq!(wait(&c, s), 0b110, "две доставки — два бита в одном пробуждении");
+        ok(&c, abi::SYS_IPC_CHANNEL_CLOSE, [a, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert_eq!(wait(&c, s), 0b10, "close будит приёмника");
+        ok(&c, abi::SYS_IPC_CHANNEL_NOTIFY, [b, abi::CAP_KIND_OWNED, abi::IPC_NOTIFY_NONE, 0, 0, 0]);
+        send(&c, b, 3);
+        ok(&c, abi::SYS_SLEEP_WAKE, [s, abi::CAP_KIND_OWNED, 1, 0, 0, 0]);
+        assert_eq!(wait(&c, s), 1, "снятая привязка не будит");
+        // Отправитель (без READ) привязать не может; нулевой бейдж — отказ.
+        let writer = ok(
+            &c,
+            abi::SYS_CAP_MINT,
+            [b, abi::CAP_KIND_OWNED, Rights::WRITE.bits() as usize, 0, 0, 0],
+        );
+        assert_eq!(
+            err(&c, abi::SYS_IPC_CHANNEL_NOTIFY, [writer, abi::CAP_KIND_REF, s, abi::CAP_KIND_OWNED, 1, 0]),
+            code::CAP_RIGHTS_MISMATCH
+        );
+        assert_eq!(
+            err(&c, abi::SYS_IPC_CHANNEL_NOTIFY, [b, abi::CAP_KIND_OWNED, s, abi::CAP_KIND_OWNED, 0, 0]),
+            code::BAD_ARGUMENT
         );
     }
 

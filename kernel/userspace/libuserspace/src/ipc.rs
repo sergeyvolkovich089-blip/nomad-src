@@ -145,6 +145,36 @@ pub fn ipc_channel_close(chan: CapHandle, kind: CapKind) -> SysResult {
     syscall2(abi::SYS_IPC_CHANNEL_CLOSE, chan.0, kind.to_arg())
 }
 
+/// `IPC_CHANNEL_NOTIFY(ch, ch_kind, sync, sync_kind, badge)`: доставки
+/// в канал и его close будят хендл сна `sync` словом `badge` (ненулевым).
+/// Привязка сразу будит хендл один раз (сообщения до неё не теряются).
+pub fn ipc_channel_notify(
+    chan: CapHandle,
+    chan_kind: CapKind,
+    sync: CapHandle,
+    sync_kind: CapKind,
+    badge: usize,
+) -> SysResult {
+    crate::syscall::syscall5(
+        abi::SYS_IPC_CHANNEL_NOTIFY,
+        chan.0,
+        chan_kind.to_arg(),
+        sync.0,
+        sync_kind.to_arg(),
+        badge,
+    )
+}
+
+/// Снять нотификацию канала.
+pub fn ipc_channel_unnotify(chan: CapHandle, chan_kind: CapKind) -> SysResult {
+    crate::syscall::syscall3(
+        abi::SYS_IPC_CHANNEL_NOTIFY,
+        chan.0,
+        chan_kind.to_arg(),
+        abi::IPC_NOTIFY_NONE,
+    )
+}
+
 /// `UPCALL_REGISTER(entry, stack)` (шаг 23) — зарегистрировать upcall-точку
 /// СВОЕГО процесса: сюда ядро заводит донат-воркеров
 /// ([`worker_donate`]). Вход получает rdi = бейдж донат-капа,

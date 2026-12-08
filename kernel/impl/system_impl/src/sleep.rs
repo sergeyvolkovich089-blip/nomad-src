@@ -90,15 +90,17 @@ impl<'a, A: Arch> Syscall<'a, A> {
 
     /// `SLEEP_WAIT(handle, kind, deadline) -> badge_word` либо блокирует.
     ///
-    /// `deadline` зарезервирован: поддержан только «ждать вечно», любое другое
-    /// значение отклоняется ДО резолва капа — самая дешёвая проверка первой.
+    /// `deadline` — абсолютный `TIME_NOW` (будильник ядра, как у
+    /// `FUTEX_WAIT`) или «вечно»; без таймера — только «вечно».
     pub fn sleep_wait(
         &self,
         ctx: &SyscallCtx<'a>,
         args: &[usize; 6],
     ) -> Result<HandlerOutcome, SysError> {
-        if args[2] != abi::SLEEP_DEADLINE_FOREVER {
-            return Err(SysError::UnsupportedDeadline(args[2] as u64));
+        let deadline = args[2];
+        if deadline != abi::SLEEP_DEADLINE_FOREVER && self.timer.is_none() {
+            // Платформа без таймера: только вечный сон.
+            return Err(SysError::UnsupportedDeadline(deadline as u64));
         }
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let object_id =
@@ -111,7 +113,17 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Лок ячейки уже отпущен resolve_cap_object: дальше очередь и реестр.
         match self.nt.wait(self.reg, qid, ctx.cpu, ctx.task) {
             Ok(WaitOutcome::Delivered(word)) => Ok(HandlerOutcome::Value(word)),
-            Ok(WaitOutcome::Parked) => Ok(HandlerOutcome::Blocked),
+            Ok(WaitOutcome::Parked) => {
+                // Будильник — как у FUTEX_WAIT (правка 2026-12-08): только
+                // для запаркованной задачи; истечение отдаёт
+                // FUTEX_TIMEOUT_BADGE.
+                if deadline != abi::SLEEP_DEADLINE_FOREVER {
+                    if let Some(t) = self.timer.as_ref() {
+                        crate::alarm_hook()(ctx.task, qid, deadline as u64, t.oneshot, (t.now)());
+                    }
+                }
+                Ok(HandlerOutcome::Blocked)
+            }
             Err(e) => Err(SysError::Notify(e)),
         }
     }
@@ -619,6 +631,7 @@ mod tests {
             abi::SYS_RANDOM_ADD,
             abi::SYS_MEM_ANON,
             abi::SYS_MEM_MOVE,
+            abi::SYS_IPC_CHANNEL_NOTIFY,
         ];
         for n in routed {
             assert_ne!(
@@ -632,8 +645,9 @@ mod tests {
         // занял футекс/MSI (55..=59), лог, I/O-порты и поиск boot-капов
         // (60..=63), широкий доступ к портам (64, 65); 71 — CAP_SAME
         // (2026-12-07, тождество капов); 72/73 — RANDOM/RANDOM_ADD;
-        // 74/75 — MEM_ANON/MEM_MOVE (2026-12-08, анонимная память).
-        for n in [0usize, 76, 77, usize::MAX] {
+        // 74/75 — MEM_ANON/MEM_MOVE (2026-12-08, анонимная память);
+        // 76 — IPC_CHANNEL_NOTIFY (2026-12-08, wait-any).
+        for n in [0usize, 77, 78, usize::MAX] {
             assert_eq!(
                 decode_error(call(&c, n, [0; 6])),
                 Some(code::BAD_SYSCALL),

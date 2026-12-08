@@ -202,6 +202,13 @@ pub fn fire_task_bind<A>(
                 channels.with_channel(object_id, |ch| ch.try_push(msg).is_ok()).unwrap_or(false);
             if pushed {
                 let _ = nt.signal(reg, recv_q, 1, cpu, queue);
+                // Нотификация приёмника (IPC_CHANNEL_NOTIFY): супервизор
+                // ждёт смерть на своём хендле wait-any.
+                if let Ok(Some((qid, badge))) =
+                    channels.with_channel(object_id, |ch| ch.notify_target())
+                {
+                    let _ = nt.signal(reg, qid, badge, cpu, queue);
+                }
             }
         }
     }

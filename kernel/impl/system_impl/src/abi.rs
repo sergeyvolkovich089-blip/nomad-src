@@ -46,6 +46,8 @@ pub const SYS_BOOT_INFO_QUERY: usize = 6;
 /// Создать хендл сна: `SLEEP_HANDLE_CREATE() -> owned_handle`.
 pub const SYS_SLEEP_HANDLE_CREATE: usize = 16;
 /// Уснуть на хендле: `SLEEP_WAIT(handle, kind, deadline) -> badge_word` либо блокирует.
+/// `deadline` — абсолютный `TIME_NOW` или [`SLEEP_DEADLINE_FOREVER`];
+/// истечение — слово [`FUTEX_TIMEOUT_BADGE`] (правка 2026-12-08).
 pub const SYS_SLEEP_WAIT: usize = 17;
 /// Разбудить: `SLEEP_WAKE(handle, kind, badge_word)`; биты результата — [`WAKE_WOKE`], [`WAKE_CROSS_CORE`].
 pub const SYS_SLEEP_WAKE: usize = 18;
@@ -578,6 +580,19 @@ pub const SYS_MEM_ANON: usize = 74;
 /// отказ возвращает всё на место). Конвейер загрузчика: `MEM_ANON` в своё
 /// AS (RW), запись образа, `MEM_MOVE` в AS ребёнка (RX/R/RW).
 pub const SYS_MEM_MOVE: usize = 75;
+/// Нотификация приёмника канала (правка 2026-12-08):
+/// `IPC_CHANNEL_NOTIFY(ch, ch_kind, sync, sync_kind, badge) -> 0` —
+/// право `READ` на канале (только приёмник), `WAIT` на хендле сна.
+///
+/// Каждая успешная доставка в канал и его close будят хендл словом
+/// `badge` (OR-накопление очереди хендла): процесс ждёт много каналов,
+/// смерти детей (`TASK_EXIT_BIND`), IRQ и таймаут на ОДНОМ хендле
+/// (`SLEEP_WAIT` с дедлайном), затем дочитывает каналы `IPC_TRY_RECV`.
+/// Привязка к непустому каналу будит сразу (событие не теряется).
+/// `sync == IPC_NOTIFY_NONE` снимает привязку. Повтор — перезапись.
+pub const SYS_IPC_CHANNEL_NOTIFY: usize = 76;
+/// Аргумент `sync` для снятия нотификации канала.
+pub const IPC_NOTIFY_NONE: usize = usize::MAX;
 /// Потолок `MEM_MOVE` за один вызов (страниц 4К; 8 МиБ).
 pub const MEM_MOVE_MAX_PAGES: usize = 2048;
 /// Read UTC nanoseconds, or Unavailable before RTC synchronization.

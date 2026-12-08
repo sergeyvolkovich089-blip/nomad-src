@@ -12,15 +12,15 @@ pub fn sleep_handle_create() -> SysResult {
 
 /// `SLEEP_WAIT(handle, kind, deadline) -> badge_word` — либо блокирует.
 ///
-/// Поддержан только [`abi::SLEEP_DEADLINE_FOREVER`]; проснувшись, задача
-/// получает в результате бейдж побудки (старший бит — таймаут п.8).
+/// Ждёт вечно; проснувшись, задача получает в результате бейдж побудки.
 pub fn sleep_wait(handle: CapHandle, kind: CapKind) -> SysResult {
-    syscall3(
-        abi::SYS_SLEEP_WAIT,
-        handle.0,
-        kind.to_arg(),
-        abi::SLEEP_DEADLINE_FOREVER,
-    )
+    sleep_wait_until(handle, kind, abi::SLEEP_DEADLINE_FOREVER)
+}
+
+/// `SLEEP_WAIT` с абсолютным дедлайном (`TIME_NOW`-тики; правка
+/// 2026-12-08). Истечение — слово с битом [`abi::FUTEX_TIMEOUT_BADGE`].
+pub fn sleep_wait_until(handle: CapHandle, kind: CapKind, deadline: usize) -> SysResult {
+    syscall3(abi::SYS_SLEEP_WAIT, handle.0, kind.to_arg(), deadline)
 }
 
 /// `SLEEP_WAKE(handle, kind, badge_word)`; биты результата — WAKE_*.
