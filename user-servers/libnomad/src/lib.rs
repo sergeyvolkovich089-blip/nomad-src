@@ -85,6 +85,7 @@ pub mod reloc;
 pub mod ring;
 pub mod server;
 pub mod session;
+pub mod thread;
 pub mod tranche;
 pub mod tls;
 pub mod window;

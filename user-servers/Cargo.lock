@@ -1471,6 +1471,7 @@ dependencies = [
  "mimoza-pci",
  "mimoza-timerabi",
  "sha2",
+ "spin",
 ]
 
 [[package]]

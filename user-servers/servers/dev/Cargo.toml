@@ -25,6 +25,8 @@ path = "src/bin/devreg.rs"
 required-features = ["boot"]
 
 [dependencies]
+# The loop/worker shared tables (short locks).
+spin = { version = "0.12.3", features = ["ticket_mutex"] }
 # The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
 libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
 # The protocol both sides speak (plus the driver birthright contract).

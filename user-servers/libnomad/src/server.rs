@@ -95,6 +95,33 @@ pub enum Reply {
     /// No reply (the request was a NOTIFY, or the handler already
     /// answered asynchronously by its own means).
     None,
+    /// The answer comes later (2026-12-08): the handler kept the
+    /// request's [`ReplyToken`] (from [`Handler::request_token`]) and
+    /// hands the reply back through [`Handler::take_completed`]. The
+    /// client stays parked; the loop serves everyone else meanwhile.
+    Deferred,
+}
+
+/// Where a deferred reply goes: the connection, the request's ring slot
+/// and its frame (the reply overwrites the slot in place).
+#[derive(Clone, Copy)]
+pub struct ReplyToken {
+    conn: u64,
+    counter: u64,
+    seq: u64,
+    regs: crate::wire::MsgRegs,
+}
+
+impl ReplyToken {
+    /// The connection the reply goes to (tests, diagnostics).
+    pub fn conn(&self) -> u64 {
+        self.conn
+    }
+
+    /// A token for host tests of handlers (no ring behind it).
+    pub fn for_test(conn: u64, counter: u64) -> Self {
+        Self { conn, counter, seq: 0, regs: crate::wire::MsgRegs::ZEROED }
+    }
 }
 
 impl Reply {
@@ -124,6 +151,24 @@ pub trait Handler {
     /// brand). The caps are the server's own handles (moved by the
     /// train); `VOID_CAP` marks empty slots.
     fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Reply;
+    /// The request with its reply token: a handler that answers later
+    /// keeps `token` and returns [`Reply::Deferred`]. The default
+    /// answers synchronously through [`Self::request`].
+    fn request_token(&mut self, token: ReplyToken, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Reply {
+        let _ = token;
+        self.request(badge, data, caps)
+    }
+    /// A finished deferred reply, if any — the loop asks after every
+    /// doorbell word (a worker's completion rides an `IRQ` word to
+    /// self, so the loop wakes for it).
+    fn take_completed(&mut self) -> Option<(ReplyToken, Reply)> {
+        None
+    }
+    /// A deferred reply whose client went away before it was ready:
+    /// its caps are the handler's to drop.
+    fn undelivered(&mut self, reply: Reply) {
+        let _ = reply;
+    }
     /// A fire-and-forget notification arrived.
     fn notify(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) {
         let _ = (badge, data, caps);
@@ -342,7 +387,11 @@ impl ServerLoop {
                 SysResult::Ok(v) => v,
                 SysResult::Err(c) => return LoopError::Kernel(c),
             };
-            match self.dispatch(handler, word as u64, badge as u64, capbuf) {
+            let dispatched = self.dispatch(handler, word as u64, badge as u64, capbuf);
+            if let Err(e) = self.flush_deferred(handler) {
+                return e;
+            }
+            match dispatched {
                 Ok(()) => {}
                 // One client's broken word (a train out of step, a
                 // ring slot that is not there, an unknown kind) is that
@@ -499,114 +548,14 @@ impl ServerLoop {
                     let is_request = kind == wire::door::REQ;
                     let principal = session.principal;
                     let reply = if is_request {
-                        handler.request(principal, data, frame.caps)
+                        let token = ReplyToken { conn: badge, counter: _counter, seq: frame.seq, regs: frame.regs };
+                        handler.request_token(token, principal, data, frame.caps)
                     } else {
                         handler.notify(principal, data, frame.caps);
                         Reply::None
                     };
-                    let reply = match reply {
-                        Reply::Sync { r0, data, caps } => Some((r0, data, caps, true)),
-                        Reply::Transfer { r0, data, caps } => Some((r0, data, caps, false)),
-                        Reply::MoveCap { data, cap } => {
-                            let mut caps = [wire::VOID_CAP; 4];
-                            caps[0] = cap;
-                            Some((0, data, caps, false))
-                        }
-                        Reply::None => None,
-                    };
-                    if let Some((r0, data, caps, copy_caps)) = reply {
-                        // The reply frame overwrites the request's
-                        // slot (in-out) — r0 rides regs.r[0].
-                        let out = SlotFrame {
-                            kind: wire::door::DONE,
-                            seq: frame.seq,
-                            no_reply: true,
-                            regs: {
-                                let mut r = frame.regs;
-                                r.r[0] = r0;
-                                r.r[1] = data[0];
-                                r.r[2] = data[1];
-                                r.r[3] = data[2];
-                                r.r[4] = data[3];
-                                r.r[5] = caps[0];
-                                r.r[6] = caps[1];
-                                r.r[7] = caps[2];
-                                r.r[8] = caps[3];
-                                r
-                            },
-                            caps: [wire::VOID_CAP; 4],
-                        };
-                        // SAFETY: the slot belongs to the validated
-                        // session ring; the server is its only writer
-                        // between head and tail.
-                        unsafe {
-                            let words = core::slice::from_raw_parts_mut(
-                                RingHeader::at(session.ring_va).slot_addr(_counter) as *mut u64,
-                                wire::SLOT_WORDS,
-                            );
-                            out.encode(words).expect("slot geometry is fixed");
-                        }
-                        // The DONE word (+ the reply cap train).
-                        let k = caps
-                            .iter()
-                            .filter(|c| **c != wire::VOID_CAP)
-                            .count();
-                        let word =
-                            wire::doorbell(wire::door::DONE, k as u64, frame.seq, _counter);
-                        if k > 0 {
-                            // Each cap word carries its kind
-                            // (`crate::caps`): an owned cap is always
-                            // copied (ownership never moves), a
-                            // reference moves or copies by the reply.
-                            let first = crate::caps::Cap::from_word(
-                                caps.iter().copied().find(|c| *c != wire::VOID_CAP)
-                                    .unwrap_or(wire::VOID_CAP),
-                            );
-                            if let SysResult::Err(_) = ipc::ipc_send_cap(
-                                session.reply_sender,
-                                CapKind::Ref,
-                                word as usize,
-                                first.handle(),
-                                first.kind(),
-                                copy_caps || first.is_owned(),
-                            ) {
-                                // The reply lane is dead (the client
-                                // died between REQ and DONE): tear the
-                                // session down, tell the handler, park
-                                // again — a dead client never kills the
-                                // server (the port's dead-client
-                                // discipline, restored).
-                                self.teardown_dead(handler, badge, session.ring_va);
-                                return Ok(());
-                            }
-                            for c in caps.iter().skip(1).filter(|c| **c != wire::VOID_CAP) {
-                                let word =
-                                    wire::doorbell(wire::door::TRAIN, 1, frame.seq, _counter);
-                                let cap = crate::caps::Cap::from_word(*c);
-                                if let SysResult::Err(_) = ipc::ipc_send_cap(
-                                    session.reply_sender,
-                                    CapKind::Ref,
-                                    word as usize,
-                                    cap.handle(),
-                                    cap.kind(),
-                                    copy_caps || cap.is_owned(),
-                                ) {
-                                // (the train's word dies with the same
-                                // dead lane — one teardown, both halves)
-                                self.teardown_dead(handler, badge, session.ring_va);
-                                return Ok(());
-                            }
-                            }
-                        } else if let SysResult::Err(_) = ipc::ipc_send(
-                            session.reply_sender,
-                            CapKind::Ref,
-                            word as usize,
-                        ) {
-                            // The wordless DONE died on the same dead
-                            // lane — the same teardown.
-                            self.teardown_dead(handler, badge, session.ring_va);
-                        }
-                    }
+                    let token = ReplyToken { conn: badge, counter: _counter, seq: frame.seq, regs: frame.regs };
+                    let _ = self.deliver(handler, token, reply);
                 }
                 wire::door::IRQ => handler.irq(aux as u64),
                 wire::door::BYE => {
@@ -621,6 +570,135 @@ impl ServerLoop {
                 }
                 _ => return Err(LoopError::Protocol),
             }
+        Ok(())
+    }
+
+    /// Writes a reply into its request's slot and sends DONE (+ the cap
+    /// train). `Ok(false)` — the connection is gone (a deferred reply
+    /// that outlived its client): nothing was sent, the reply's caps
+    /// are still the caller's to drop.
+    fn deliver<H: Handler>(&mut self, handler: &mut H, token: ReplyToken, reply: Reply) -> Result<bool, LoopError> {
+        if matches!(reply, Reply::None | Reply::Deferred) {
+            return Ok(true);
+        }
+        let Some(session) = self.table.get(token.conn) else {
+            return Ok(false);
+        };
+        let reply = match reply {
+            Reply::Sync { r0, data, caps } => Some((r0, data, caps, true)),
+            Reply::Transfer { r0, data, caps } => Some((r0, data, caps, false)),
+            Reply::MoveCap { data, cap } => {
+                let mut caps = [wire::VOID_CAP; 4];
+                caps[0] = cap;
+                Some((0, data, caps, false))
+            }
+            Reply::None | Reply::Deferred => None,
+        };
+        if let Some((r0, data, caps, copy_caps)) = reply {
+            // The reply frame overwrites the request's
+            // slot (in-out) — r0 rides regs.r[0].
+            let out = SlotFrame {
+                kind: wire::door::DONE,
+                seq: token.seq,
+                no_reply: true,
+                regs: {
+                    let mut r = token.regs;
+                    r.r[0] = r0;
+                    r.r[1] = data[0];
+                    r.r[2] = data[1];
+                    r.r[3] = data[2];
+                    r.r[4] = data[3];
+                    r.r[5] = caps[0];
+                    r.r[6] = caps[1];
+                    r.r[7] = caps[2];
+                    r.r[8] = caps[3];
+                    r
+                },
+                caps: [wire::VOID_CAP; 4],
+            };
+            // SAFETY: the slot belongs to the validated
+            // session ring; the server is its only writer
+            // between head and tail.
+            unsafe {
+                let words = core::slice::from_raw_parts_mut(
+                    RingHeader::at(session.ring_va).slot_addr(token.counter) as *mut u64,
+                    wire::SLOT_WORDS,
+                );
+                out.encode(words).expect("slot geometry is fixed");
+            }
+            // The DONE word (+ the reply cap train).
+            let k = caps
+                .iter()
+                .filter(|c| **c != wire::VOID_CAP)
+                .count();
+            let word =
+                wire::doorbell(wire::door::DONE, k as u64, token.seq, token.counter);
+            if k > 0 {
+                // Each cap word carries its kind
+                // (`crate::caps`): an owned cap is always
+                // copied (ownership never moves), a
+                // reference moves or copies by the reply.
+                let first = crate::caps::Cap::from_word(
+                    caps.iter().copied().find(|c| *c != wire::VOID_CAP)
+                        .unwrap_or(wire::VOID_CAP),
+                );
+                if let SysResult::Err(_) = ipc::ipc_send_cap(
+                    session.reply_sender,
+                    CapKind::Ref,
+                    word as usize,
+                    first.handle(),
+                    first.kind(),
+                    copy_caps || first.is_owned(),
+                ) {
+                    // The reply lane is dead (the client
+                    // died between REQ and DONE): tear the
+                    // session down, tell the handler, park
+                    // again — a dead client never kills the
+                    // server (the port's dead-client
+                    // discipline, restored).
+                    self.teardown_dead(handler, token.conn, session.ring_va);
+                    return Ok(true);
+                }
+                for c in caps.iter().skip(1).filter(|c| **c != wire::VOID_CAP) {
+                    let word =
+                        wire::doorbell(wire::door::TRAIN, 1, token.seq, token.counter);
+                    let cap = crate::caps::Cap::from_word(*c);
+                    if let SysResult::Err(_) = ipc::ipc_send_cap(
+                        session.reply_sender,
+                        CapKind::Ref,
+                        word as usize,
+                        cap.handle(),
+                        cap.kind(),
+                        copy_caps || cap.is_owned(),
+                    ) {
+                    // (the train's word dies with the same
+                    // dead lane — one teardown, both halves)
+                    self.teardown_dead(handler, token.conn, session.ring_va);
+                    return Ok(true);
+                }
+                }
+            } else if let SysResult::Err(_) = ipc::ipc_send(
+                session.reply_sender,
+                CapKind::Ref,
+                word as usize,
+            ) {
+                // The wordless DONE died on the same dead
+                // lane — the same teardown.
+                self.teardown_dead(handler, token.conn, session.ring_va);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Delivers the handler's finished deferred replies
+    /// ([`Handler::take_completed`]). A reply whose client went away
+    /// meanwhile goes back through [`Handler::undelivered`].
+    fn flush_deferred<H: Handler>(&mut self, handler: &mut H) -> Result<(), LoopError> {
+        while let Some((token, reply)) = handler.take_completed() {
+            if !self.deliver(handler, token, reply)? {
+                handler.undelivered(reply);
+            }
+        }
         Ok(())
     }
 
@@ -757,7 +835,9 @@ impl ServerLoop {
         );
         match res {
             SysResult::Ok(v) => {
-                match self.dispatch(handler, v as u64, badge as u64, capbuf) {
+                let dispatched = self.dispatch(handler, v as u64, badge as u64, capbuf);
+                self.flush_deferred(handler)?;
+                match dispatched {
                     // The same rule as run(): a client's protocol
                     // damage drops its word, never the server.
                     Ok(()) | Err(LoopError::Protocol) => Ok(true),

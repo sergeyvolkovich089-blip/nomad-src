@@ -358,6 +358,87 @@ pub struct StopReport {
     pub quiesce: Option<quiesce::QuiesceReport>,
 }
 
+// ---------------------------------------------------------------------------
+// The spawn worker (2026-12-08): a driver spawn is a long FS + loader
+// dialogue; on the loop it stalled every other client (ENUM, EVENTS, a
+// second CLAIM) for its whole length. The loop now hands the spawn to a
+// worker thread and answers the claimer when the result comes back.
+// ---------------------------------------------------------------------------
+
+/// One spawn for the worker: everything the pipeline reads, owned (the
+/// worker never touches the registry).
+pub struct SpawnJob {
+    pub id: u64,
+    pub manifest: Manifest,
+    pub dev_cap: u64,
+    pub info: crate::pci::FunctionInfo,
+    pub bars: Vec<BarSpan>,
+}
+
+/// A finished spawn.
+pub struct SpawnDone {
+    pub id: u64,
+    pub result: Result<crate::spawn::SpawnedDriver, u64>,
+}
+
+/// The loop's side of the worker: hand a job over, collect results.
+pub trait SpawnWorker {
+    /// `false` — the queue is full (the loop spawns inline instead).
+    fn submit(&mut self, job: SpawnJob) -> bool;
+    /// One finished spawn, if any.
+    fn take(&mut self) -> Option<SpawnDone>;
+}
+
+/// The worker's own half of the pipeline: its own FS client (its own
+/// window and sessions — `transport::lanes`), load seam and pool cache;
+/// the boot-fixed facts (authority, BAR windows, routes) copied once.
+pub struct SpawnEngine<C: CallTransport, K: KernelSeam> {
+    pub fs: FsClient<C, K>,
+    pub load: Box<dyn LoadSeam>,
+    pub auth: Authority,
+    pub bar_frames: Vec<BarWindow>,
+    pub routes: Vec<RouteFact>,
+    pub pool_cache: crate::spawn::PoolCache,
+}
+
+impl<C: CallTransport, K: KernelSeam> SpawnEngine<C, K> {
+    /// Runs one job through the claim's own pipeline.
+    pub fn run(&mut self, job: &SpawnJob) -> SpawnDone {
+        let result = spawn_driver_via(
+            &mut self.fs,
+            &mut *self.load,
+            &self.auth,
+            &self.bar_frames,
+            &self.routes,
+            &job.manifest,
+            job.dev_cap,
+            &job.info,
+            &job.bars,
+            &mut self.pool_cache,
+        );
+        SpawnDone { id: job.id, result }
+    }
+}
+
+/// A claimer parked on an in-flight spawn.
+struct Waiter {
+    token: nomad::server::ReplyToken,
+    tag: u64,
+    brand: u64,
+}
+
+/// A spawn the worker is running.
+struct InFlight {
+    id: u64,
+    idx: usize,
+    driver: usize,
+    /// The claimers to answer (the first one owns the device); empty
+    /// for a respawn.
+    waiters: Vec<Waiter>,
+    /// A respawn after a death (the device id, for the ledger).
+    respawn: Option<u64>,
+}
+
 /// One served device manager: the registry, the FS client (which owns
 /// the two transports — every kernel effect and every CALL goes
 /// through its seams) and the authority. The generic parameters are
@@ -449,6 +530,17 @@ pub struct Dev<C: CallTransport, K: KernelSeam> {
     /// C3: источник скана — продакшн обходит ECAM-окно, тесты
     /// подставляют сценарные миры.
     scan: Option<ScanSource>,
+    /// The spawn worker (`None`: spawns run inline on the loop — boot,
+    /// host tests).
+    worker: Option<Box<dyn SpawnWorker>>,
+    inflight: Vec<InFlight>,
+    next_job: u64,
+    /// Finished deferred replies for the loop to send.
+    finished: alloc::collections::VecDeque<(nomad::server::ReplyToken, Reply)>,
+    /// The request being served, while the loop can defer its reply.
+    token: Option<nomad::server::ReplyToken>,
+    /// The request just served chose to answer later.
+    deferred: bool,
 }
 
 /// C3: источник периодического скана шины.
@@ -486,6 +578,147 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             drain_ep: None,
             rewalk_ms: 0,
             scan: None,
+            worker: None,
+            inflight: Vec::new(),
+            next_job: 1,
+            finished: alloc::collections::VecDeque::new(),
+            token: None,
+            deferred: false,
+        }
+    }
+
+    /// Drops a cap Dev holds (see [`KernelSeam::cap_drop`]).
+    pub fn drop_cap(&mut self, cap: u64) {
+        self.fs.kernel.cap_drop(cap);
+    }
+
+    /// Hands spawns to `worker` from now on.
+    pub fn set_worker(&mut self, worker: Box<dyn SpawnWorker>) {
+        self.worker = Some(worker);
+    }
+
+    /// The worker's copy of the boot-fixed spawn facts.
+    pub fn engine_facts(&self) -> (Authority, Vec<BarWindow>, Vec<RouteFact>) {
+        (self.auth, self.bar_frames.clone(), self.routes.clone())
+    }
+
+    /// Serves one request whose reply may be deferred: `None` — the
+    /// answer comes later through [`Self::take_finished`].
+    pub fn serve_deferrable(
+        &mut self,
+        token: nomad::server::ReplyToken,
+        request: Request,
+        brand: u64,
+    ) -> Option<Reply> {
+        self.token = Some(token);
+        self.deferred = false;
+        let reply = self.serve(request, brand);
+        self.token = None;
+        if core::mem::take(&mut self.deferred) {
+            None
+        } else {
+            Some(reply)
+        }
+    }
+
+    /// One finished deferred reply (the worker's results are folded in
+    /// first).
+    pub fn take_finished(&mut self) -> Option<(nomad::server::ReplyToken, Reply)> {
+        while let Some(done) = self.worker.as_mut().and_then(|w| w.take()) {
+            self.finish(done);
+        }
+        self.finished.pop_front()
+    }
+
+    /// Defers a claim of `idx` with `driver` to the worker: `Some` — the
+    /// claim is answered later (or refused now); `None` — spawn inline.
+    /// A claim of a device already being spawned joins that spawn.
+    fn defer_claim(&mut self, idx: usize, driver: usize, tag: u64, brand: u64) -> Option<Reply> {
+        let token = self.token?;
+        self.worker.as_ref()?;
+        if let Some(job) = self.inflight.iter_mut().find(|j| j.idx == idx) {
+            if job.driver != driver || job.respawn.is_some() {
+                return Some(Reply::err(tag, DEV_E_REFUSED));
+            }
+            job.waiters.push(Waiter { token, tag, brand });
+            self.deferred = true;
+            return Some(Reply::err(tag, DEV_OK));
+        }
+        let id = self.submit_spawn(idx, driver)?;
+        self.inflight.push(InFlight { id, idx, driver, waiters: alloc::vec![Waiter { token, tag, brand }], respawn: None });
+        self.deferred = true;
+        Some(Reply::err(tag, DEV_OK))
+    }
+
+    /// Queues the spawn job of `idx` with `driver`; `None` — no worker
+    /// or a full queue.
+    fn submit_spawn(&mut self, idx: usize, driver: usize) -> Option<u64> {
+        let id = self.next_job;
+        let job = SpawnJob {
+            id,
+            manifest: self.registry.drivers[driver].manifest.clone(),
+            dev_cap: self.registry.devices[idx].dev_cap,
+            info: self.registry.devices[idx].info,
+            bars: self.registry.devices[idx].bars.clone(),
+        };
+        if !self.worker.as_mut()?.submit(job) {
+            return None;
+        }
+        self.next_job += 1;
+        Some(id)
+    }
+
+    /// Whether `idx` has a spawn in flight (other paths leave it be).
+    fn spawning(&self, idx: usize) -> bool {
+        self.inflight.iter().any(|j| j.idx == idx)
+    }
+
+    /// Folds one worker result into the books and answers its waiters.
+    fn finish(&mut self, done: SpawnDone) {
+        let Some(pos) = self.inflight.iter().position(|j| j.id == done.id) else {
+            // Not ours (cannot happen): a live orphan is killed.
+            if let Ok(spawned) = done.result {
+                let _ = self.fs.kernel.task_destroy(spawned.proc_cap);
+            }
+            return;
+        };
+        let job = self.inflight.remove(pos);
+        let device_id = self.registry.devices[job.idx].info.ecam_id();
+        match done.result {
+            Ok(spawned) if matches!(self.registry.devices[job.idx].state, DevState::Present) => {
+                self.registry.mark_running(job.idx, job.driver, spawned.task_id, spawned.proc_cap, spawned.service_ep);
+                if let Some(first) = job.waiters.first() {
+                    self.registry.devices[job.idx].claimer = first.brand;
+                }
+                self.arm_death_watch(job.idx, spawned.task_id, spawned.proc_cap);
+                if job.respawn.is_some() {
+                    self.log_event(DEV_EVT_RESPAWN, DEV_OK as u32, device_id, spawned.task_id, StopReport::default());
+                }
+                for w in job.waiters {
+                    let reply = self.mint_service(w.tag, job.idx, w.brand);
+                    self.finished.push_back((w.token, reply));
+                }
+            }
+            Ok(spawned) => {
+                // The device left Present while the worker ran (a
+                // re-walk saw it go): the fresh driver has nothing to
+                // drive.
+                let _ = self.fs.kernel.task_destroy(spawned.proc_cap);
+                for w in job.waiters {
+                    self.finished.push_back((w.token, Reply::err(w.tag, DEV_E_REFUSED)));
+                }
+            }
+            Err(code) => {
+                let mut line: [u8; 32] = *b"dev: spawn fail code=XXXXXXXX...";
+                hex_into(&mut line[20..28], spawn_error_word(&code));
+                nomad::log::log(&line);
+                if job.respawn.is_some() {
+                    self.log_event(DEV_EVT_RESPAWN, code as u32, device_id, 0, StopReport::default());
+                }
+                for w in job.waiters {
+                    self.finished.push_back((w.token, Reply::err(w.tag, code)));
+                }
+            }
         }
     }
 
@@ -900,6 +1133,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         let Some((driver, _rank)) = self.registry.best_match(idx) else {
             return self.log_refuse(tag, "nodrv", DEV_E_NO_DRIVER);
         };
+        if let Some(reply) = self.defer_claim(idx, driver, tag, brand) {
+            return reply;
+        }
         let dev_cap = self.registry.devices[idx].dev_cap;
         match spawn_driver_via(
             &mut self.fs,
@@ -1119,6 +1355,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             return None;
         }
         let (driver, _rank) = self.registry.best_match_of_class(idx, class)?;
+        if let Some(reply) = self.defer_claim(idx, driver, tag, brand) {
+            return Some(reply);
+        }
         Some(match spawn_driver_via(
             &mut self.fs,
             &mut *self.load,
@@ -1375,7 +1614,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         // order — deterministic, the loader controls the walk's
         // ordering by the ECAM layout itself).
         for idx in 0..self.registry.devices.len() {
-            if !matches!(self.registry.devices[idx].state, DevState::Present) {
+            if !matches!(self.registry.devices[idx].state, DevState::Present) || self.spawning(idx) {
                 continue;
             }
             if let Some((best, _)) = self.registry.best_match(idx) {
@@ -1607,6 +1846,15 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         let Some((driver, _rank)) = self.registry.best_match(idx) else {
             return Err(DEV_E_NO_DRIVER);
         };
+        if self.spawning(idx) {
+            return Err(DEV_E_REFUSED);
+        }
+        if let Some(id) = self.submit_spawn(idx, driver) {
+            // The worker spawns; `finish` books it and writes the
+            // ledger's RESPAWN line.
+            self.inflight.push(InFlight { id, idx, driver, waiters: Vec::new(), respawn: Some(device_id) });
+            return Ok(0);
+        }
         let dev_cap = self.registry.devices[idx].dev_cap;
         match spawn_driver_via(
             &mut self.fs,
@@ -2330,6 +2578,107 @@ mod tests {
         assert_eq!(reply.status, DEV_OK);
         assert_eq!(reply.result0, 0);
         assert_eq!(reply.out_cap, VOID_CAP);
+    }
+
+    /// The test worker: jobs wait in a shared queue; the test answers
+    /// them by hand (the real worker is a thread).
+    #[derive(Default)]
+    struct Queue {
+        jobs: Vec<SpawnJob>,
+        done: Vec<SpawnDone>,
+    }
+    struct TestWorker(std::rc::Rc<core::cell::RefCell<Queue>>);
+    impl SpawnWorker for TestWorker {
+        fn submit(&mut self, job: SpawnJob) -> bool {
+            self.0.borrow_mut().jobs.push(job);
+            true
+        }
+        fn take(&mut self) -> Option<SpawnDone> {
+            self.0.borrow_mut().done.pop()
+        }
+    }
+
+    fn with_worker(dev: &mut Dev<FakeCalls, FakeKernel>) -> std::rc::Rc<core::cell::RefCell<Queue>> {
+        let q = std::rc::Rc::new(core::cell::RefCell::new(Queue::default()));
+        dev.set_worker(Box::new(TestWorker(q.clone())));
+        q
+    }
+
+    fn claim(tag: u64) -> Request {
+        Request { opcode: DEV_OP_CLAIM, tag, key: VBLK, aux: 0, fs_cap: VOID_CAP }
+    }
+
+    #[test]
+    fn a_claim_defers_to_the_worker_and_a_second_claim_joins_it() {
+        let (_world, mut dev) = dev_server();
+        let q = with_worker(&mut dev);
+        let t1 = nomad::server::ReplyToken::for_test(0x101, 1);
+        let t2 = nomad::server::ReplyToken::for_test(0x102, 2);
+        assert!(dev.serve_deferrable(t1, claim(9), 0xC0FFEE).is_none(), "the claim waits for the spawn");
+        assert!(dev.serve_deferrable(t2, claim(10), 0xD00D).is_none(), "a second claim joins it");
+        assert_eq!(q.borrow().jobs.len(), 1, "one spawn for both claimers");
+        // The loop keeps serving meanwhile.
+        let enum_reply = dev
+            .serve_deferrable(t1, Request { opcode: DEV_OP_ENUM, tag: 11, key: 0, aux: 0, fs_cap: VOID_CAP }, 0xBEEF)
+            .expect("ENUM answers at once");
+        assert_eq!(enum_reply.status, DEV_OK);
+        assert!(dev.take_finished().is_none(), "nothing is done yet");
+
+        let id = q.borrow().jobs[0].id;
+        q.borrow_mut().done.push(SpawnDone {
+            id,
+            result: Ok(crate::spawn::SpawnedDriver { task_id: 7, proc_cap: 0xA001, service_ep: 0xE001 }),
+        });
+        let (a, ra) = dev.take_finished().expect("the first claimer's answer");
+        let (b, rb) = dev.take_finished().expect("the joiner's answer");
+        assert!(dev.take_finished().is_none());
+        assert_eq!((a.conn(), ra.tag, ra.status), (0x101, 9, DEV_OK));
+        assert_eq!((b.conn(), rb.tag, rb.status), (0x102, 10, DEV_OK));
+        assert_ne!(ra.out_cap, VOID_CAP);
+        assert_ne!(rb.out_cap, VOID_CAP);
+        let idx = dev.registry.device_index(VBLK).unwrap();
+        assert_eq!(dev.registry.devices[idx].state, DevState::Running);
+        assert_eq!(dev.registry.devices[idx].claimer, 0xC0FFEE, "the first claimer owns it");
+        assert_eq!(dev.registry.drivers[0].claims, 2);
+    }
+
+    #[test]
+    fn a_failed_deferred_spawn_answers_every_waiter_with_its_code() {
+        let (_world, mut dev) = dev_server();
+        let q = with_worker(&mut dev);
+        let t1 = nomad::server::ReplyToken::for_test(0x101, 1);
+        assert!(dev.serve_deferrable(t1, claim(9), 0xC0FFEE).is_none());
+        let id = q.borrow().jobs[0].id;
+        q.borrow_mut().done.push(SpawnDone { id, result: Err(DEV_E_SPAWN) });
+        let (_, r) = dev.take_finished().unwrap();
+        assert_eq!((r.tag, r.status), (9, DEV_E_SPAWN));
+        let idx = dev.registry.device_index(VBLK).unwrap();
+        assert_eq!(dev.registry.devices[idx].state, DevState::Present, "still claimable");
+        // The next claim spawns again.
+        assert!(dev.serve_deferrable(t1, claim(12), 0xC0FFEE).is_none());
+        assert_eq!(q.borrow().jobs.len(), 2);
+    }
+
+    #[test]
+    fn the_engine_runs_the_claims_own_pipeline() {
+        let (_world, mut dev) = dev_server();
+        // The worker's half: its own fakes, scripted like a claim's.
+        script_spawn(&mut dev);
+        let (auth, bar_frames, routes) = dev.engine_facts();
+        let fs = core::mem::replace(&mut dev.fs, FsClient::new(FakeCalls::new(), FakeKernel::new(), PROC, OWN_POOL));
+        let load = core::mem::replace(&mut dev.load, Box::new(FakeLoad::new()));
+        let mut engine = SpawnEngine { fs, load, auth, bar_frames, routes, pool_cache: crate::spawn::PoolCache::new() };
+        let idx = dev.registry.device_index(VBLK).unwrap();
+        let job = SpawnJob {
+            id: 3,
+            manifest: dev.registry.drivers[0].manifest.clone(),
+            dev_cap: dev.registry.devices[idx].dev_cap,
+            info: dev.registry.devices[idx].info,
+            bars: dev.registry.devices[idx].bars.clone(),
+        };
+        let done = engine.run(&job);
+        assert_eq!(done.id, 3);
+        assert_eq!(done.result.map(|s| s.task_id), Ok(7));
     }
 
     #[test]

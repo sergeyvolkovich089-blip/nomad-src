@@ -129,6 +129,10 @@ struct Birthrights {
     ecam_bus_lo: u8,
     /// The config VarTable's frame: `(cap, pages)`.
     config: Option<(u64, u64)>,
+    /// Mint authority over the own doorbell (`ROLE_DOOR_MINT`): the
+    /// spawn worker's wake-the-loop sender is minted from it; `0` — no
+    /// worker, spawns run on the loop.
+    door_mint: u64,
 }
 
 /// Parses the birthright tranche (`arg0`'s page). Fail-closed: a
@@ -185,7 +189,9 @@ fn bring_up_tranche(tranche_va: usize) -> Option<Birthrights> {
     let config = tranche
         .first(nomad::tranche::ROLE_CONFIG)
         .map(|e| (e.handle, e.aux));
+    let door_mint = tranche.first(nomad::tranche::ROLE_DOOR_MINT).map_or(0, |e| e.handle);
     Some(Birthrights {
+        door_mint,
         as_cap,
         pool_cap,
         doorbell,
@@ -585,6 +591,16 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
     let media = dev.start_media();
     srv_dev::fsread::hex_stage(b"dev: media drivers=XXXXXXXX.....", media as u64, 19);
 
+    // The spawn worker: CLAIMs that need a driver spawned run there,
+    // the loop keeps serving (no worker → spawns stay on the loop).
+    match spawn_worker::start(&br, &dev) {
+        Ok(worker) => {
+            dev.set_worker(worker);
+            nomad::log::log(b"dev: spawn worker up");
+        }
+        Err(code) => srv_dev::fsread::hex_stage(b"dev: no spawn worker XXXXXXXX...", code as u64, 21),
+    }
+
     // The loop: park on the doorbell, serve DEV_ABI, reply, repeat.
     // An error return (doorbell dead, kernel refusal) exits — the
     // supervisor's restart policy is the call.
@@ -605,4 +621,151 @@ fn boot_fail(tag: &[u8]) -> ! {
 /// watch fires, the process tears down).
 fn exit(code: u32) -> ! {
     nomad::task::task_exit(code as usize);
+}
+
+/// The spawn worker thread (2026-12-08): one more context in Dev's own
+/// space, on its own stack — the transport's lane 1 (its own session
+/// rings, load span and copy windows; `transport::lanes`). Jobs come in
+/// through `JOBS` with a `SLEEP_WAKE` on `WAKE`; results go out through
+/// `DONE` with an `IRQ` word on Dev's own doorbell, so the loop wakes
+/// and sends the deferred replies.
+mod spawn_worker {
+    use alloc::boxed::Box;
+    use alloc::collections::VecDeque;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use nomad::cap::{CapHandle, CapKind, Rights};
+    use nomad::SysResult;
+    use spin::Mutex;
+    use srv_dev::fsread::FsClient;
+    use srv_dev::serve::{SpawnDone, SpawnEngine, SpawnJob, SpawnWorker};
+    use srv_dev::spawn::RealLoad;
+    use srv_dev::transport::{lanes, RealCalls, RealKernel};
+
+    /// Jobs queued past this run inline (backpressure, not a failure).
+    const QUEUE_MAX: usize = 16;
+    /// The worker's stack (the spawn pipeline: FS dialogue, ELF load,
+    /// SHA-256 — comfortably inside).
+    const STACK_BYTES: usize = 256 * 1024;
+    /// The IRQ line word the worker's wake rides (Dev's `irq` ignores
+    /// it; the loop drains completions after every word).
+    const WORKER_LINE: u64 = 0xD0E;
+
+    #[repr(C, align(16))]
+    struct Stack([u8; STACK_BYTES]);
+    static mut STACK: Stack = Stack([0; STACK_BYTES]);
+
+    static JOBS: Mutex<VecDeque<SpawnJob>> = Mutex::new(VecDeque::new());
+    static DONE: Mutex<VecDeque<SpawnDone>> = Mutex::new(VecDeque::new());
+    static WAKE: AtomicUsize = AtomicUsize::new(0);
+    static LOOP_SENDER: AtomicUsize = AtomicUsize::new(0);
+
+    type Engine = SpawnEngine<RealCalls, RealKernel>;
+
+    struct RealWorker;
+
+    impl SpawnWorker for RealWorker {
+        fn submit(&mut self, job: SpawnJob) -> bool {
+            {
+                let mut jobs = JOBS.lock();
+                if jobs.len() >= QUEUE_MAX {
+                    return false;
+                }
+                jobs.push_back(job);
+            }
+            // The wake latches: a worker not yet parked finds it on its
+            // next wait.
+            let _ = nomad::sleep::sleep_wake(CapHandle(WAKE.load(Ordering::Relaxed)), CapKind::Owned, 1);
+            true
+        }
+
+        fn take(&mut self) -> Option<SpawnDone> {
+            DONE.lock().pop_front()
+        }
+    }
+
+    extern "C" fn worker_main(arg: u64) -> ! {
+        // SAFETY: `start` leaked the engine for this thread alone.
+        let engine = unsafe { &mut *(arg as *mut Engine) };
+        let wake = CapHandle(WAKE.load(Ordering::Acquire));
+        let sender = CapHandle(LOOP_SENDER.load(Ordering::Acquire));
+        loop {
+            let job = JOBS.lock().pop_front();
+            match job {
+                Some(job) => {
+                    let done = engine.run(&job);
+                    drop(job);
+                    DONE.lock().push_back(done);
+                    // A full doorbell is fine: the loop drains every
+                    // completion after any word it serves.
+                    let _ = nomad::server::irq_notify(sender, WORKER_LINE);
+                }
+                None => {
+                    let _ = nomad::sleep::sleep_wait(wake, CapKind::Owned);
+                }
+            }
+        }
+    }
+
+    /// Builds the worker's half and starts the thread. `Err` — the code
+    /// of the refusal (no door mint, a kernel refusal).
+    pub(super) fn start<C: srv_dev::transport::CallTransport, K: srv_dev::transport::KernelSeam>(
+        br: &super::Birthrights,
+        dev: &srv_dev::serve::Dev<C, K>,
+    ) -> Result<Box<dyn SpawnWorker>, u32> {
+        if br.door_mint == 0 {
+            return Err(0xD00);
+        }
+        let sender = match nomad::cap::cap_mint(
+            nomad::caps::handle_of(br.door_mint),
+            nomad::caps::kind_of(br.door_mint),
+            Rights::WRITE,
+            0,
+        ) {
+            SysResult::Ok(h) => h,
+            SysResult::Err(c) => return Err(c),
+        };
+        let wake = match nomad::sleep::sleep_handle_create() {
+            SysResult::Ok(h) => h,
+            SysResult::Err(c) => {
+                let _ = nomad::cap::cap_destroy(CapHandle(sender));
+                return Err(c);
+            }
+        };
+        LOOP_SENDER.store(sender, Ordering::Release);
+        WAKE.store(wake, Ordering::Release);
+
+        let (auth, bar_frames, routes) = dev.engine_facts();
+        let mut fs = FsClient::new(
+            RealCalls::new(br.pool_cap, br.as_cap),
+            RealKernel::new(br.as_cap),
+            auth.proc_cap,
+            auth.pool_cap,
+        );
+        fs.set_window(srv_dev::fsread::FS_WINDOW + lanes::LANE_VA_STRIDE as u64);
+        let engine: &'static mut Engine = Box::leak(Box::new(SpawnEngine {
+            fs,
+            load: Box::new(RealLoad),
+            auth,
+            bar_frames,
+            routes,
+            pool_cache: srv_dev::spawn::PoolCache::new(),
+        }));
+
+        let lo = core::ptr::addr_of_mut!(STACK) as usize;
+        let hi = lo + STACK_BYTES;
+        lanes::set_worker_stack(lo, hi);
+        nomad::thread::spawn(
+            nomad::caps::handle_of(br.as_cap),
+            nomad::caps::kind_of(br.as_cap),
+            nomad::demux::DEFAULT_PRIO,
+            worker_main,
+            engine as *mut Engine as u64,
+            hi,
+        )
+        .map_err(|c| {
+            lanes::set_worker_stack(0, 0);
+            c
+        })?;
+        Ok(Box::new(RealWorker))
+    }
 }

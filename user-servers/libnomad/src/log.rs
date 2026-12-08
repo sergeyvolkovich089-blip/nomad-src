@@ -33,11 +33,11 @@ struct Ring {
     slots: UnsafeCell<[[u8; LINE]; LINES]>,
 }
 
-// SAFETY (the single-writer contract): every Mimoza server is
-// single-threaded by construction, and the IRQ demux worker is the
-// port's one second thread — it never logs (its notifications are the
-// log). One writer, no readers during writes: plain interior
-// mutability is the honest cost model.
+// SAFETY: every writer claims its own slot with `fetch_add` on `next`
+// (threads of one process — srv-dev's spawn worker logs beside its loop
+// since 2026-12-08 — write different slots); two writers meet only after
+// the ring wraps 128 lines within one write, and then a line is garbled,
+// nothing else. Readers (`snapshot`) are host tests.
 unsafe impl Sync for Ring {}
 
 static RING: Ring = Ring {

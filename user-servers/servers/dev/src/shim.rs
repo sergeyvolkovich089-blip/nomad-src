@@ -146,6 +146,14 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     }
 }
 
+/// A devabi reply on the wire: every cap Dev answers with was minted
+/// for this reply, so it moves (see `request`).
+fn encode_transfer(reply: devabi::Reply) -> nomad::server::Reply {
+    let (mut data, mut caps) = ([0u64; 4], [VOID_CAP; 4]);
+    reply.encode(&mut data, &mut caps);
+    nomad::server::Reply::Transfer { r0: 0, data, caps }
+}
+
 impl<C: CallTransport, K: KernelSeam> nomad::server::Handler for Dev<C, K> {
     fn request(
         &mut self,
@@ -174,6 +182,41 @@ impl<C: CallTransport, K: KernelSeam> nomad::server::Handler for Dev<C, K> {
         // — Dev keeps no leftover reference, and the minted cap needs
         // no MINT right (a copy demands one).
         nomad::server::Reply::Transfer { r0: 0, data, caps }
+    }
+
+    fn request_token(
+        &mut self,
+        token: nomad::server::ReplyToken,
+        badge: u64,
+        data: [u64; 4],
+        caps: [u64; 4],
+    ) -> nomad::server::Reply {
+        let mut t1: [u8; 32] = *b"d: r1=XXXXXXXX r2=XXXXXXXXXXXXXX";
+        crate::fsread::hex_into(&mut t1[5..13], data[0]);
+        crate::fsread::hex_into(&mut t1[18..26], data[1]);
+        nomad::log::log(&t1);
+        let invocation = Invocation { brand: badge, resume_cap: 0, data, caps };
+        // A CLAIM that needs a spawn is answered when the worker is
+        // done (`take_completed`); the loop serves others meanwhile.
+        match self.serve_deferrable(token, invocation.request(), badge) {
+            Some(reply) => encode_transfer(reply),
+            None => nomad::server::Reply::Deferred,
+        }
+    }
+
+    fn take_completed(&mut self) -> Option<(nomad::server::ReplyToken, nomad::server::Reply)> {
+        self.take_finished().map(|(token, reply)| (token, encode_transfer(reply)))
+    }
+
+    fn undelivered(&mut self, reply: nomad::server::Reply) {
+        // The claimer left before its driver came up: the service cap
+        // minted for it goes nowhere — drop it (the driver keeps
+        // running for the next claimer).
+        if let nomad::server::Reply::Transfer { caps, .. } = reply {
+            for cap in caps.into_iter().filter(|c| *c != VOID_CAP && *c != 0) {
+                self.drop_cap(cap);
+            }
+        }
     }
 
     fn notify(&mut self, badge: u64, data: [u64; 4], _caps: [u64; 4]) {

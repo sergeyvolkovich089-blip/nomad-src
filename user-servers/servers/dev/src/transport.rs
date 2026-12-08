@@ -117,6 +117,47 @@ pub trait CallTransport {
         -> (u64, [u64; 4], [u64; 4]);
 }
 
+/// The threads' lanes (2026-12-08): Dev runs its loop on lane 0 and
+/// the spawn worker on lane 1. State that must not be shared between
+/// them — client session rings, the load's VA frontier, the copy
+/// windows — is kept per lane; the lane is told by the stack pointer
+/// (the worker runs on its own static stack), so no TLS is needed.
+pub mod lanes {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The lane count (the loop and one spawn worker).
+    pub const LANES: usize = 2;
+    /// The worker's VA offset inside each Dev window region (regions
+    /// sit 1 TiB apart; the worker takes the upper half of each).
+    pub const LANE_VA_STRIDE: usize = 0x0080_0000_0000;
+
+    static WORKER_LO: AtomicUsize = AtomicUsize::new(0);
+    static WORKER_HI: AtomicUsize = AtomicUsize::new(0);
+
+    /// Names the worker's stack (the composition root, before the
+    /// worker starts).
+    pub fn set_worker_stack(lo: usize, hi: usize) {
+        WORKER_LO.store(lo, Ordering::Relaxed);
+        WORKER_HI.store(hi, Ordering::Release);
+    }
+
+    /// The calling thread's lane.
+    pub fn current() -> usize {
+        let hi = WORKER_HI.load(Ordering::Acquire);
+        if hi == 0 {
+            return 0;
+        }
+        let probe = 0u8;
+        let sp = core::ptr::addr_of!(probe) as usize;
+        usize::from(sp >= WORKER_LO.load(Ordering::Relaxed) && sp < hi)
+    }
+
+    /// `base` moved into the calling lane's half of its region.
+    pub fn va(base: usize) -> usize {
+        base + current() * LANE_VA_STRIDE
+    }
+}
+
 /// How many services the client half keeps sessions to (the FS server
 /// and the timer — more than the composition root ever wires).
 const REAL_SESSIONS: usize = 4;
@@ -128,11 +169,12 @@ const REAL_SESSIONS: usize = 4;
 /// under the same badge replaces the first, and the first's next REQ
 /// lands on the second's ring (the FS's loop then sees an empty slot —
 /// the old "two Dev sessions kill srv-fs" failure). Single-threaded by
-/// construction (Dev's loop is one thread), the same discipline as
-/// `spawn::loader_env`.
+/// lane (one table per thread lane — [`lanes`]; the server keys by badge,
+/// so the two lanes' sessions under one cap are separate connections).
 pub mod shared_sessions {
     use core::cell::UnsafeCell;
     use nomad::session::ClientSession;
+    use super::lanes;
 
     struct Table {
         /// The rings' VA frontier (one 8 KiB ring per session, bumped).
@@ -140,27 +182,31 @@ pub mod shared_sessions {
         slots: [Option<(u64, ClientSession)>; super::REAL_SESSIONS],
     }
 
-    struct Cell(UnsafeCell<Table>);
-    // SAFETY: Dev is single-threaded; no reentrant `with` (the closure
-    // gets the session, never the table).
+    struct Cell([UnsafeCell<Table>; lanes::LANES]);
+    // SAFETY: one table per lane, and a lane is one thread
+    // ([`lanes::current`]); no reentrant `with` (the closure gets the
+    // session, never the table).
     unsafe impl Sync for Cell {}
 
-    static TABLE: Cell = Cell(UnsafeCell::new(Table {
-        va: super::SESSION_RING_BASE,
-        slots: [const { None }; super::REAL_SESSIONS],
-    }));
+    static TABLE: Cell = Cell([
+        UnsafeCell::new(Table { va: super::SESSION_RING_BASE, slots: [const { None }; super::REAL_SESSIONS] }),
+        UnsafeCell::new(Table {
+            va: super::SESSION_RING_BASE + lanes::LANE_VA_STRIDE,
+            slots: [const { None }; super::REAL_SESSIONS],
+        }),
+    ]);
 
-    /// Runs `f` over the connected session for `ep_cap`, connecting on
-    /// first sight (the ring drawn from `pool`, mapped through
-    /// `as_cap`). `None` — the connect was refused.
+    /// Runs `f` over the calling lane's connected session for `ep_cap`,
+    /// connecting on first sight (the ring drawn from `pool`, mapped
+    /// through `as_cap`). `None` — the connect was refused.
     pub fn with<R>(
         ep_cap: u64,
         pool: u64,
         as_cap: u64,
         f: impl FnOnce(&mut ClientSession) -> R,
     ) -> Option<R> {
-        // SAFETY: see `Cell` — one thread, no reentry.
-        let t = unsafe { &mut *TABLE.0.get() };
+        // SAFETY: see `Cell` — the lane's own table, no reentry.
+        let t = unsafe { &mut *TABLE.0[lanes::current()].get() };
         let idx = match t
             .slots
             .iter()
@@ -391,6 +437,9 @@ pub trait KernelSeam {
     ) -> Result<(), KernelError>;
     /// The abort path's teardown (kill, revoke, refund).
     fn task_destroy(&mut self, proc_cap: u64) -> Result<(), KernelError>;
+    /// Drops a cap Dev holds (a deferred reply's cap whose claimer is
+    /// gone). The default keeps it (the fake's books).
+    fn cap_drop(&mut self, _cap: u64) {}
     /// `SYS_KEEPER_SET` — the keeper designation. **Kernel gap**: the
     /// fault plane needs the demux worker (PORT.md); the Real adapter
     /// refuses by name and the composition root arms no keeper.
@@ -548,8 +597,8 @@ pub mod io_ports {
 /// Crate-visible since 2026-12-07: the load stage (`crate::spawn`)
 /// logs the child's `ROLE_TLS` word here for the lift.
 pub(crate) mod grant_log {
-    use core::cell::UnsafeCell;
     use super::tranche;
+    use spin::Mutex;
 
     const GRANTS: usize = 24;
 
@@ -564,21 +613,13 @@ pub(crate) mod grant_log {
 
     const HOLE: Entry = Entry { receiver: 0, role: 0, handle: 0, badge: 0, aux: 0 };
 
-    struct Log {
-        slots: UnsafeCell<[Option<Entry>; GRANTS]>,
-    }
-
-    // SAFETY: single-threaded (the owned-caps twin's contract).
-    unsafe impl Sync for Log {}
-
-    static LOG: Log = Log {
-        slots: UnsafeCell::new([None; GRANTS]),
-    };
+    /// The loop (kill path) and the spawn worker (mint, lift) both
+    /// touch the log: a short lock, never held across a syscall.
+    static LOG: Mutex<[Option<Entry>; GRANTS]> = Mutex::new([None; GRANTS]);
 
     pub(crate) fn push(entry: Entry) {
-        // SAFETY: the single writer.
-        unsafe {
-            let slots = &mut *LOG.slots.get();
+        {
+            let mut slots = LOG.lock();
             if let Some(free) = slots.iter_mut().find(|s| s.is_none()) {
                 *free = Some(entry);
             }
@@ -586,9 +627,8 @@ pub(crate) mod grant_log {
     }
 
     pub(super) fn annotate_ecam(receiver: u64, handle: u64, base: u64, aux: u64) {
-        // SAFETY: same single writer as push/take_for.
-        unsafe {
-            if let Some(entry) = (*LOG.slots.get()).iter_mut().flatten()
+        {
+            if let Some(entry) = LOG.lock().iter_mut().flatten()
                 .find(|e| e.receiver == receiver && e.handle == handle && e.role == tranche::ROLE_MMIO)
             {
                 entry.badge = base;
@@ -602,9 +642,8 @@ pub(crate) mod grant_log {
     pub(super) fn take_for(receiver: u64) -> ([Entry; GRANTS], usize) {
         let mut out = [HOLE; GRANTS];
         let mut n = 0;
-        // SAFETY: the single writer's program order.
-        unsafe {
-            for slot in (*LOG.slots.get()).iter().flatten() {
+        {
+            for slot in LOG.lock().iter().flatten() {
                 if slot.receiver == receiver && n < GRANTS {
                     out[n] = *slot;
                     n += 1;
@@ -617,9 +656,8 @@ pub(crate) mod grant_log {
     /// Drops the grants of `receiver` (the lift consumed them, or the
     /// abort never wants them again).
     pub(super) fn clear_for(receiver: u64) {
-        // SAFETY: the single writer.
-        unsafe {
-            for slot in (*LOG.slots.get()).iter_mut() {
+        {
+            for slot in LOG.lock().iter_mut() {
                 if slot.as_ref().is_some_and(|e| e.receiver == receiver) {
                     *slot = None;
                 }
@@ -631,42 +669,29 @@ pub(crate) mod grant_log {
 /// The child task table: the AS cap → the scheduling context the lift
 /// created (the kill path's lever — nomad kills contexts, not spaces).
 mod tasks {
-    use core::cell::UnsafeCell;
+    use alloc::vec::Vec;
+    use spin::Mutex;
 
-    const TASKS: usize = 8;
-
-    struct Table {
-        slots: UnsafeCell<[(u64, u64); TASKS]>,
-        len: UnsafeCell<usize>,
-    }
-
-    // SAFETY: single-threaded (the owned-caps twin's contract).
-    unsafe impl Sync for Table {}
-
-    static TABLE: Table = Table {
-        slots: UnsafeCell::new([(0, 0); TASKS]),
-        len: UnsafeCell::new(0),
-    };
+    /// AS cap → context, for every live child (grows with the children;
+    /// the old fixed 8 rows silently stopped recording the ninth spawn,
+    /// whose kill then could not stop its context). Locked: the worker
+    /// records, the loop's kill path reads and forgets.
+    static TABLE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
     pub(super) fn record(as_cap: u64, ctx: u64) {
-        // SAFETY: the single writer.
-        unsafe {
-            let len = &mut *TABLE.len.get();
-            if *len < TASKS {
-                (*TABLE.slots.get())[*len] = (as_cap, ctx);
-                *len += 1;
-            }
+        let mut t = TABLE.lock();
+        match t.iter_mut().find(|(a, _)| *a == as_cap) {
+            Some(row) => row.1 = ctx,
+            None => t.push((as_cap, ctx)),
         }
     }
 
     pub(super) fn ctx_of(as_cap: u64) -> Option<u64> {
-        // SAFETY: the single writer's program order; the reference is
-        // created explicitly (no implicit autoref).
-        unsafe {
-            let len = *TABLE.len.get();
-            let slots: &[(u64, u64); TASKS] = &*TABLE.slots.get();
-            slots[..len].iter().find(|(a, _)| *a == as_cap).map(|(_, c)| *c)
-        }
+        TABLE.lock().iter().find(|(a, _)| *a == as_cap).map(|(_, c)| *c)
+    }
+
+    pub(super) fn forget(as_cap: u64) {
+        TABLE.lock().retain(|(a, _)| *a != as_cap);
     }
 }
 
@@ -765,12 +790,13 @@ impl RealKernel {
     ) -> Result<(), KernelError> {
         let me = nomad::caps::handle_of(self.as_cap as u64);
         let kind = self.as_kind(self.as_cap);
+        let window = lanes::va(TRANCHE_COPY_WINDOW);
         match mem::mem_map(
             frame,
             CapKind::Owned,
             me,
             kind,
-            TRANCHE_COPY_WINDOW,
+            window,
             Rights::READ.union(Rights::WRITE),
         ) {
             SysResult::Ok(_) => {}
@@ -780,11 +806,11 @@ impl RealKernel {
         // the single-threaded bake is the mapping's only user.
         unsafe {
             write(core::slice::from_raw_parts_mut(
-                TRANCHE_COPY_WINDOW as *mut u8,
+                window as *mut u8,
                 4096,
             ));
         }
-        match mem::mem_unmap_kind(me, kind, TRANCHE_COPY_WINDOW, 4096) {
+        match mem::mem_unmap_kind(me, kind, window, 4096) {
             SysResult::Ok(_) => Ok(()),
             SysResult::Err(c) => Err(KernelError(c as u64)),
         }
@@ -1213,6 +1239,15 @@ impl KernelSeam for RealKernel {
         Ok(())
     }
 
+    fn cap_drop(&mut self, cap: u64) {
+        let handle = nomad::caps::handle_of(cap);
+        let _ = if nomad::caps::kind_of(cap) == CapKind::Owned {
+            nomad::cap::cap_destroy_owned(handle)
+        } else {
+            nomad::cap::cap_destroy(handle)
+        };
+    }
+
     fn task_destroy(&mut self, proc_cap: u64) -> Result<(), KernelError> {
         // The kill path: the context dies first (nomad kills contexts,
         // not spaces), then the space's ownership is revoked — the
@@ -1231,6 +1266,7 @@ impl KernelSeam for RealKernel {
             SysResult::Err(_) => {}
         }
         grant_log::clear_for(proc_cap);
+        tasks::forget(proc_cap);
         Ok(())
     }
 

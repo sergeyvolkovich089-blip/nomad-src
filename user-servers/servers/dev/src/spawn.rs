@@ -239,17 +239,23 @@ pub mod loader_env {
     struct Env {
         group: UnsafeCell<u64>,
         as_cap: UnsafeCell<u64>,
-        frontier: UnsafeCell<usize>,
+        /// One frontier per thread lane (`transport::lanes`): the
+        /// loop and the spawn worker load into disjoint spans.
+        frontier: [UnsafeCell<usize>; crate::transport::lanes::LANES],
     }
 
-    // SAFETY: single-threaded (the run loop's world; the loader runs
-    // inside its requests).
+    // SAFETY: `group`/`as_cap` are written once by the composition root
+    // before any second thread exists; each frontier belongs to one
+    // lane, and a lane is one thread.
     unsafe impl Sync for Env {}
 
     static ENV: Env = Env {
         group: UnsafeCell::new(0),
         as_cap: UnsafeCell::new(0),
-        frontier: UnsafeCell::new(SPAN_BASE),
+        frontier: [
+            UnsafeCell::new(SPAN_BASE),
+            UnsafeCell::new(SPAN_BASE + crate::transport::lanes::LANE_VA_STRIDE),
+        ],
     };
 
     /// Arms the loader (the composition root, once): the task-group
@@ -276,8 +282,8 @@ pub mod loader_env {
     pub(super) fn take(len: usize) -> usize {
         // SAFETY: the single writer's program order.
         unsafe {
-            let at = *ENV.frontier.get();
-            *ENV.frontier.get() = at + len;
+            let at = *ENV.frontier[crate::transport::lanes::current()].get();
+            *ENV.frontier[crate::transport::lanes::current()].get() = at + len;
             at
         }
     }
@@ -287,14 +293,14 @@ pub mod loader_env {
     /// pages one by one).
     pub(super) fn mark() -> usize {
         // SAFETY: the single writer's program order.
-        unsafe { *ENV.frontier.get() }
+        unsafe { *ENV.frontier[crate::transport::lanes::current()].get() }
     }
 
     /// Returns the span from `at` on (the image buffer, released after
     /// the load): the next load reuses the same VAs.
     pub(super) fn rewind(at: usize) {
         // SAFETY: the single writer's program order.
-        unsafe { *ENV.frontier.get() = at }
+        unsafe { *ENV.frontier[crate::transport::lanes::current()].get() = at }
     }
 }
 
@@ -416,7 +422,7 @@ impl LoadSeam for RealLoad {
                 child,
                 (nomad::caps::handle_of(purse), nomad::caps::kind_of(purse)),
                 (nomad::caps::handle_of(as_cap), nomad::caps::kind_of(as_cap)),
-                LOAD_COPY_WINDOW,
+                crate::transport::lanes::va(LOAD_COPY_WINDOW),
                 &template,
                 init,
                 &|dst: &mut [u8]| nomad::reloc::apply_raw(bytes, link_vaddr, dst, base, Some(&template)),
@@ -437,7 +443,7 @@ impl LoadSeam for RealLoad {
                 let startup = crate::transport::shared_sessions::with(fs_cap, purse, as_cap, |session| unsafe {
                     libshared::entry::prepare(
                         session, exec_handle, child, nomad::caps::Cap::from_word(as_cap),
-                        LOAD_COPY_WINDOW, bytes, base,
+                        crate::transport::lanes::va(LOAD_COPY_WINDOW), bytes, base,
                     )
                 })
                 .ok_or(linkabi::LINK_E_NO_AUTHORITY)?
@@ -646,7 +652,7 @@ fn read_image(
                 CapKind::Ref,
                 nomad::caps::handle_of(as_cap as u64),
                 nomad::caps::kind_of(as_cap as u64),
-                LOAD_SUBWINDOW,
+                crate::transport::lanes::va(LOAD_SUBWINDOW),
                 Rights::READ,
             ) {
                 return Err(load_res(11));
@@ -655,7 +661,7 @@ fn read_image(
             // sub-window RO at the scratch); `n` ≤ one page.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    LOAD_SUBWINDOW as *const u8,
+                    crate::transport::lanes::va(LOAD_SUBWINDOW) as *const u8,
                     va as *mut u8,
                     n as usize,
                 );
@@ -663,7 +669,7 @@ fn read_image(
             let _ = nomad::mem::mem_unmap_kind(
                 nomad::caps::handle_of(as_cap as u64),
                 nomad::caps::kind_of(as_cap as u64),
-                LOAD_SUBWINDOW,
+                crate::transport::lanes::va(LOAD_SUBWINDOW),
                 fs::FS_PAGE_SIZE as usize,
             );
             let _ = nomad::cap::cap_destroy(window);
@@ -731,7 +737,7 @@ fn install_segment(
         (nomad::caps::handle_of(purse), nomad::caps::kind_of(purse)),
         (nomad::caps::handle_of(as_cap), nomad::caps::kind_of(as_cap)),
         (child, CapKind::Owned),
-        LOAD_COPY_WINDOW,
+        crate::transport::lanes::va(LOAD_COPY_WINDOW),
         vaddr as usize,
         win_len,
         rights,
