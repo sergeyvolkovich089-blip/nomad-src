@@ -25,6 +25,9 @@ default = []
 # финальном бинарнике — host-сборка/тесты этого крейта без фичи остаются
 # с обычной кучей тестового харнесса (см. memory_allocator::gallocator).
 kernel-bin = ["memory_allocator/kernel-heap"]
+# Every IPC/MEM/SLEEP/DMA syscall and every TLB barrier to serial (debug
+# only: serial is synchronous). `NOMAD_SYSCALL_TRACE=1 build.py kernel`.
+syscall-trace = []
 
 [[bin]]
 name = "nomad_kernel"

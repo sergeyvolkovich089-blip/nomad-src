@@ -402,13 +402,16 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         barrier: || {
             let epoch = arch_x86::tlb::requested_epoch();
             let online = arch_x86::tlb::online_count();
-            let stamps = arch_x86::tlb::applied_dump();
             let sent = arch_x86::apic::IPI_SENT.load(core::sync::atomic::Ordering::Acquire);
-            crate::boot::trace(&alloc::format!(
-                "tlb: barrier enter (epoch={epoch}, online={online}, stamps={stamps:?}, ipi_sent={sent})"
-            ));
+            if cfg!(feature = "syscall-trace") {
+                let stamps = arch_x86::tlb::applied_dump();
+                crate::boot::trace(&alloc::format!(
+                    "tlb: barrier enter (epoch={epoch}, online={online}, stamps={stamps:?}, ipi_sent={sent})"
+                ));
+            }
             let done = arch_x86::tlb::shootdown_barrier();
-            if epoch != 0 {
+            // A timeout is always reported; a clean barrier only traced.
+            if epoch != 0 && (!done || cfg!(feature = "syscall-trace")) {
                 // Таймаут — не «ok»: зависящие кадры уходят в карантин до
                 // подтверждения поколения (`FrameTable::release_after`).
                 let verdict = if done { "ok" } else { "TIMEOUT" };

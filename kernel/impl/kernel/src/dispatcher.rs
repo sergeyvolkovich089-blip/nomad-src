@@ -261,7 +261,12 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
     // полевых испытаний IOMMU — включена до стабильного IRQ-пути).
     // Номер берём ДО dispatch: set_syscall_result пишет результат в
     // user_rax — то же поле, что и номер.
-    let dma_trace_no = {
+    // 2026-12-09: per-syscall trace only with the `syscall-trace`
+    // feature (serial is synchronous — every syscall paid a format and a
+    // UART drain). Release kernels skip the whole block.
+    let dma_trace_no = if !cfg!(feature = "syscall-trace") {
+        None
+    } else {
         let n = unsafe { (*ctx).syscall_number() };
         if (48..=52).contains(&n) {
             let args = unsafe { (*ctx).syscall_args() };

@@ -98,7 +98,10 @@ def build_kernel(env):
         "CARGO_PROFILE_RELEASE_STRIP": "none",
         "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO": "off",
     }
-    run(["cargo", "build", "-p", "nomad-kernel", "--features", "kernel-bin",
+    features = "kernel-bin"
+    if os.environ.get("NOMAD_SYSCALL_TRACE") == "1":
+        features += ",syscall-trace"
+    run(["cargo", "build", "-p", "nomad-kernel", "--features", features,
          "--release", "--target", TARGET], KERNEL, env)
     return require_file(KERNEL_ELF)
 
