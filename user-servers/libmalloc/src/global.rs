@@ -111,6 +111,30 @@ pub fn init(pool: CapHandle, pool_kind: CapKind, aspace: CapHandle, as_kind: Cap
     true
 }
 
+/// Arm from the loader's tranche page (`arg0` of every spawned server):
+/// its `ROLE_POOL` and `ROLE_SELF_AS` entries, conveyed references. The
+/// servers' first word at `_start`, before anything allocates.
+///
+/// # Safety
+/// `tranche` is the read-only tranche page the loader mapped for the
+/// process's life.
+pub unsafe fn init_from_tranche(tranche: usize) -> bool {
+    // SAFETY: the caller's contract.
+    let page = unsafe { core::slice::from_raw_parts(tranche as *const u8, 4096) };
+    let Some(t) = nomad::tranche::Tranche::parse(page) else {
+        return false;
+    };
+    match (t.first(nomad::tranche::ROLE_POOL), t.first(nomad::tranche::ROLE_SELF_AS)) {
+        (Some(pool), Some(aspace)) => init(
+            nomad::caps::handle_of(pool.handle),
+            nomad::caps::kind_of(pool.handle),
+            nomad::caps::handle_of(aspace.handle),
+            nomad::caps::kind_of(aspace.handle),
+        ),
+        _ => false,
+    }
+}
+
 /// Arm with a custom arena range (before the first allocation).
 pub fn init_range(base: usize, ceiling: usize) -> bool {
     if GLOBAL.armed.load(Ordering::Acquire) {

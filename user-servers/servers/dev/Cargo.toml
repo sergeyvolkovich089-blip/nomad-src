@@ -25,6 +25,8 @@ path = "src/bin/devreg.rs"
 required-features = ["boot"]
 
 [dependencies]
+# The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
+libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
 # The protocol both sides speak (plus the driver birthright contract).
 devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
 # The v5 boot variables: the config channel's frozen reader (the

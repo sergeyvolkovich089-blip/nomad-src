@@ -857,6 +857,7 @@ version = "0.1.0"
 dependencies = [
  "libnomad",
  "mimoza-gio",
+ "mimoza-libmalloc",
  "spin",
  "virtio-drivers",
 ]
@@ -1446,6 +1447,7 @@ dependencies = [
  "mimoza-devabi",
  "mimoza-gio",
  "mimoza-krbabi",
+ "mimoza-libmalloc",
  "mimoza-netsockabi",
  "mimoza-platabi",
  "ml-kem",
@@ -1464,6 +1466,7 @@ dependencies = [
  "mimoza-devabi",
  "mimoza-elfobj",
  "mimoza-fs",
+ "mimoza-libmalloc",
  "mimoza-linkabi",
  "mimoza-pci",
  "mimoza-timerabi",
@@ -1479,6 +1482,7 @@ dependencies = [
  "libshared",
  "mimoza-elfobj",
  "mimoza-fs",
+ "mimoza-libmalloc",
  "mimoza-linkabi",
  "mimoza-permabi",
  "mimoza-permgate",
@@ -1541,6 +1545,7 @@ dependencies = [
  "libnomad",
  "managed",
  "mimoza-devabi",
+ "mimoza-libmalloc",
  "mimoza-netplugabi",
  "mimoza-netsockabi",
  "mimoza-nicabi",
@@ -1576,6 +1581,7 @@ version = "0.1.0"
 dependencies = [
  "boot-protocol",
  "libnomad",
+ "mimoza-libmalloc",
  "mimoza-platabi",
  "mimoza-timerabi",
 ]

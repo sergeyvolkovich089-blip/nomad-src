@@ -37,6 +37,8 @@ path = "src/bin/smoke-auth.rs"
 required-features = ["boot"]
 
 [dependencies]
+# The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
+libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
 # The remote-auth crypto (AUTH-REMOTE-DESIGN §3): HMAC-SHA-384/256,
 # PBKDF2 (string2key), HKDF (the AUTHR session word), AES-256 (the
 # RFC 8009 enctype-20 encryption). RustCrypto, no_std. The none-target

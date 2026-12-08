@@ -60,66 +60,17 @@
 
 extern crate alloc;
 
-use alloc::alloc::{GlobalAlloc, Layout};
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use srv_timer::clock::{HpetClock, HpetRegs};
 use srv_timer::serve::DeadlineServer;
 use nomad::cap::{CapHandle, CapKind, Rights};
 use nomad::SysResult;
 
-/// The smoke's heap: a static bump arena (the disk server's
-/// convention — the deadline list's records). The real heap seam — a
-/// `GlobalAlloc` over the birthright pool's mapped frames — lands with
-/// the heap-grant work; 64 KiB covers the deadline list generously.
-const HEAP_SIZE: usize = 64 * 1024;
-
-struct Bump {
-    offset: AtomicUsize,
-    arena: UnsafeCell<[u8; HEAP_SIZE]>,
-}
-
-// SAFETY: the arena is accessed only through the atomic-offset bump.
-unsafe impl Sync for Bump {}
-
-unsafe impl GlobalAlloc for Bump {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the arena raw pointer is dereferenced only here, under
-        // the atomic-offset bump: single-owner mutation, no aliasing.
-        unsafe {
-            let arena = &mut *self.arena.get();
-            let align = layout.align().max(1);
-            let mut old = self.offset.load(Ordering::Relaxed);
-            loop {
-                let aligned = (old + align - 1) & !(align - 1);
-                let next = match aligned.checked_add(layout.size()) {
-                    Some(next) if next <= arena.len() => next,
-                    _ => return core::ptr::null_mut(),
-                };
-                match self.offset.compare_exchange_weak(
-                    old,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return arena.as_mut_ptr().add(aligned),
-                    Err(seen) => old = seen,
-                }
-            }
-        }
-    }
-
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
-        // Bump: freed memory is reclaimed wholesale by the pool-backed
-        // allocator (the seam above).
-    }
-}
-
+/// The heap: libmalloc (dlmalloc over `MEM_ANON`, 2026-12-08) — it
+/// frees and reuses memory; the bump arena before it never freed, so a
+/// long-lived server ran out after enough requests. Armed first thing
+/// in `_start`, before any allocation.
 #[global_allocator]
-static HEAP_ALLOC: Bump = Bump {
-    offset: AtomicUsize::new(0),
-    arena: UnsafeCell::new([0; HEAP_SIZE]),
-};
+static HEAP: libmalloc::global::System = libmalloc::global::System;
 
 /// Fail-fast: a capability server has nothing to unwind into.
 #[cfg_attr(not(test), panic_handler)]
@@ -236,6 +187,11 @@ fn bring_up_tranche(tranche_va: usize) -> Option<ClockAuthority> {
 
 #[unsafe(no_mangle)]
 extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
+    // The heap first (the loader's tranche page at arg0).
+    // SAFETY: the loader mapped the tranche page before TASK_START.
+    if !unsafe { libmalloc::global::init_from_tranche(arg0) } {
+        nomad::task::task_exit(3);
+    }
     // The loader's start arguments: arg0 = the tranche page's VA,
     // arg1 = the self-AS handle (the same word the tranche's
     // `ROLE_SELF_AS` entry records — the tranche is the authority).

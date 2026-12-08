@@ -57,9 +57,7 @@
 
 extern crate alloc;
 
-use alloc::alloc::{GlobalAlloc, Layout};
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 
 use devabi::DEV_BRAND_FS;
 use srv_dev::manifest::{Manifest, RouteFact};
@@ -71,49 +69,13 @@ use srv_dev::transport::{io_ports, irq_lines, RealCalls, RealKernel};
 use srv_dev::fsread::FsClient;
 use timerabi::TIMER_SERVICE_BRAND;
 
-/// The server's heap: the **growing bump** (`srv_dev::heap`) — pages
-/// drawn from the birthright pool and mapped on demand, the VA
-/// frontier walking forward, the pool's own quota the ceiling (the
-/// 256 KiB static arena was a silent one: a registry that outgrew it
-/// died mid-boot with no word). Armed in `_start`'s first breath —
-/// the tranche's pool and self-AS handles, before the first
-/// allocation can happen.
-struct HeapAlloc {
-    heap: UnsafeCell<Option<srv_dev::heap::MappingBump>>,
-    /// The Real kernel seam, constructed once (it carries the self-AS
-    /// handle — the mapping-kind oracle).
-    kernel: UnsafeCell<Option<RealKernel>>,
-}
-
-// SAFETY: the run loop is single-threaded (the server's documented
-// world) and the heap is armed once, before the first allocation.
-unsafe impl Sync for HeapAlloc {}
-
-unsafe impl GlobalAlloc for HeapAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: single-threaded (above); an unarmed heap answers
-        // null — the caller's failure is the supervisor's cue.
-        unsafe {
-            let heap = &mut *self.heap.get();
-            let kernel = &mut *self.kernel.get();
-            match (heap, kernel) {
-                (Some(heap), Some(kernel)) => heap.alloc(kernel, layout) as *mut u8,
-                _ => core::ptr::null_mut(),
-            }
-        }
-    }
-
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
-        // The pool has no free: the pages are the server's life-long
-        // arena, reclaimed with the task (the pool's own rule).
-    }
-}
-
+/// The server's heap: libmalloc (dlmalloc over `MEM_ANON`, 2026-12-08)
+/// — frees and reuses memory (the growing bump before it never freed:
+/// a long-lived manager leaked every request's allocations) and is
+/// thread-safe (the spawn worker allocates beside the loop). Armed in
+/// `_start`'s first breath, before the first allocation.
 #[global_allocator]
-static HEAP_ALLOC: HeapAlloc = HeapAlloc {
-    heap: UnsafeCell::new(None),
-    kernel: UnsafeCell::new(None),
-};
+static HEAP_ALLOC: libmalloc::global::System = libmalloc::global::System;
 
 /// Fail-fast: a capability server has nothing to unwind into.
 #[cfg_attr(not(test), panic_handler)]
@@ -410,7 +372,7 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
     // bump over the birthright pool, the Real kernel seam beside it
     // (the mapping-kind oracle). The full parse below collects Vecs —
     // it must find the heap armed.
-    let (as_cap, pool_cap) = {
+    let (as_cap, _pool_cap) = {
         // SAFETY: the loader mapped the tranche page at `arg0` before
         // TASK_START; the page is the process's own boot protocol.
         let page = unsafe { core::slice::from_raw_parts(arg0 as *const u8, 4096) };
@@ -428,11 +390,10 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
     if as_cap != arg1 as u64 {
         boot_fail(b"dev: tranche self-as mismatch");
     }
-    // SAFETY: single-threaded (the run loop's world); armed once,
-    // before the first allocation below.
-    unsafe {
-        *HEAP_ALLOC.heap.get() = Some(srv_dev::heap::MappingBump::new(as_cap, pool_cap));
-        *HEAP_ALLOC.kernel.get() = Some(RealKernel::new(as_cap));
+    // SAFETY: the loader's tranche page at arg0; armed once, before
+    // the first allocation below.
+    if !unsafe { libmalloc::global::init_from_tranche(arg0) } {
+        boot_fail(b"dev: heap unarmed.............");
     }
     // Birthrights by the boot tranche (arg0's page).
     let Some(br) = bring_up_tranche(arg0) else {

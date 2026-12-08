@@ -29,7 +29,6 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 
 use permabi::VOID_CAP;
@@ -93,13 +92,6 @@ const TRANCHE_COPY_WINDOW: u64 = 0x0000_6400_0000_0000;
 /// never share a window mid-launch).
 const ARGV_COPY_WINDOW: u64 = 0x0000_6600_0000_0000;
 
-/// The heap's VA base — above every load territory, bumped one page
-/// at a time as the pool-backed arena grows (the dev server's heap
-/// convention; the digest chain's allocations are small and one-time).
-const HEAP_VA_BASE: u64 = 0x0000_6500_0000_0000;
-
-/// The mapping granularity (the heap's own).
-const HEAP_PAGE: usize = 4096;
 
 /// One page per FS read — the image's page budget (a bigger image
 /// refuses; the dev load stage's own bound).
@@ -154,80 +146,12 @@ pub mod gap {
 // (one run loop, no re-entrancy).
 // ---------------------------------------------------------------------------
 
-struct PoolBump {
-    inner: UnsafeCell<PoolBumpState>,
-}
-
-struct PoolBumpState {
-    as_cap: u64,
-    cursor: usize,
-    mapped: usize,
-}
-
-// SAFETY: the arena is accessed only through the single-threaded
-// bump (the run loop's world).
-unsafe impl Sync for PoolBump {}
-
-impl PoolBump {
-    const fn new() -> Self {
-        Self { inner: UnsafeCell::new(PoolBumpState { as_cap: 0, cursor: 0, mapped: 0 }) }
-    }
-
-    /// Arms the heap with the birthright authority (called once, at
-    /// composition — before the loop, so no allocation can race it).
-    fn arm(&self, as_cap: u64) {
-        // SAFETY: the composition root calls this before the loop —
-        // the single writer's own program order.
-        unsafe {
-            (*self.inner.get()).as_cap = as_cap;
-        }
-    }
-}
-
-unsafe impl GlobalAlloc for PoolBump {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the run loop is single-threaded (the server's
-        // documented world) — the mutable state has one context.
-        let state = unsafe { &mut *self.inner.get() };
-        let align = layout.align().max(1);
-        let Some(aligned) = state.cursor.checked_add(align - 1).map(|a| a & !(align - 1)) else {
-            return core::ptr::null_mut();
-        };
-        let Some(end) = aligned.checked_add(layout.size()) else {
-            return core::ptr::null_mut();
-        };
-        let want = end.next_multiple_of(HEAP_PAGE);
-        if want > state.mapped {
-            // One anonymous run from the birthright pool at the arena's
-            // frontier (no cap per page — 2026-12-08); at least 16 pages
-            // so small growths don't cost a syscall each.
-            let grow = (want - state.mapped).max(16 * HEAP_PAGE);
-            if let SysResult::Err(_) = mem::mem_anon(
-                nomad::window::pool(),
-                CapKind::Ref,
-                nomad::caps::handle_of(state.as_cap as u64),
-                nomad::caps::kind_of(state.as_cap as u64),
-                HEAP_VA_BASE as usize + state.mapped,
-                grow,
-                Rights::READ.union(Rights::WRITE),
-            ) {
-                return core::ptr::null_mut();
-            }
-            state.mapped += grow;
-        }
-        state.cursor = end;
-        (HEAP_VA_BASE + aligned as u64) as *mut u8
-    }
-
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
-        // The pool has no free (the workspace's documented
-        // discipline): every drawn page is permanent, the pool's
-        // quota the budget.
-    }
-}
-
+/// The heap: libmalloc (dlmalloc over `MEM_ANON`, 2026-12-08) — it
+/// frees and reuses memory; the bump arena before it never freed, so a
+/// long-lived server ran out after enough requests. Armed first thing
+/// in `_start`, before any allocation.
 #[global_allocator]
-static HEAP: PoolBump = PoolBump::new();
+static HEAP: libmalloc::global::System = libmalloc::global::System;
 
 // ---------------------------------------------------------------------------
 // The owned-cap oracle and the per-child books (the srv-dev transport's
@@ -1501,6 +1425,11 @@ impl GateOracle for RemoteGate {
 
 #[unsafe(no_mangle)]
 extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
+    // The heap first (the loader's tranche page at arg0).
+    // SAFETY: the loader mapped the tranche page before TASK_START.
+    if !unsafe { libmalloc::global::init_from_tranche(arg0) } {
+        nomad::task::task_exit(3);
+    }
     // The loader's start arguments: arg0 = the tranche page's VA (arg1
     // = the self-AS handle — the same word the tranche's ROLE_SELF_AS
     // entry records; the tranche is the authority).
@@ -1527,9 +1456,6 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     // tranche frames, the heap's pages) — installed once, at
     // composition, before any allocation can need it.
     nomad::window::set_pool(nomad::caps::handle_of(pool.handle as u64));
-    // The heap's authority (the digest chain's arena — the pages it
-    // draws come from the same pool).
-    HEAP.arm(as_cap);
     // The children's AS_CREATE authority; `0` = not granted — the
     // load stage refuses by name until the loader conveys one.
     let group = tranche.first(tranche::ROLE_GROUP).map_or(0, |e| e.handle);

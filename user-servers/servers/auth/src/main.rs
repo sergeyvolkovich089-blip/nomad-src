@@ -43,56 +43,12 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-// The server's heap (the disk/net servers' convention — the remote
-// rounds' small Vecs: string2key's saltp, the CTS blocks). The
-// credentials and the FSM stay fixed-array; only the crypto's
-// transient buffers live here.
-const HEAP_SIZE: usize = 64 * 1024;
-
-struct Bump {
-    offset: core::sync::atomic::AtomicUsize,
-    arena: core::cell::UnsafeCell<[u8; HEAP_SIZE]>,
-}
-
-// SAFETY: the arena is accessed only through the atomic-offset bump.
-unsafe impl core::marker::Sync for Bump {}
-
-unsafe impl core::alloc::GlobalAlloc for Bump {
-    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        unsafe {
-            let arena = &mut *self.arena.get();
-            let align = layout.align().max(1);
-            let mut old = self.offset.load(core::sync::atomic::Ordering::Relaxed);
-            loop {
-                let aligned = (old + align - 1) & !(align - 1);
-                let next = match aligned.checked_add(layout.size()) {
-                    Some(next) if next <= arena.len() => next,
-                    _ => return core::ptr::null_mut(),
-                };
-                match self.offset.compare_exchange_weak(
-                    old,
-                    next,
-                    core::sync::atomic::Ordering::Relaxed,
-                    core::sync::atomic::Ordering::Relaxed,
-                ) {
-                    Ok(_) => return arena.as_mut_ptr().add(aligned),
-                    Err(seen) => old = seen,
-                }
-            }
-        }
-    }
-
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: core::alloc::Layout) {
-        // Bump: the heap's own convention (the net server's twin —
-        // wholesale reclamation at process death).
-    }
-}
-
+/// The heap: libmalloc (dlmalloc over `MEM_ANON`, 2026-12-08) — it
+/// frees and reuses memory; the bump arena before it never freed, so a
+/// long-lived server ran out after enough requests. Armed first thing
+/// in `_start`, before any allocation.
 #[global_allocator]
-static HEAP: Bump = Bump {
-    offset: core::sync::atomic::AtomicUsize::new(0),
-    arena: core::cell::UnsafeCell::new([0u8; HEAP_SIZE]),
-};
+static HEAP: libmalloc::global::System = libmalloc::global::System;
 
 use authcore::{AuthCore, CRED_MAX, FixedStore};
 use nomad::cap::{CapHandle, CapKind, Rights};
@@ -235,6 +191,11 @@ impl FrameReadSeam for FrameReadReal {
 
 #[unsafe(no_mangle)]
 extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
+    // The heap first (the loader's tranche page at arg0).
+    // SAFETY: the loader mapped the tranche page before TASK_START.
+    if !unsafe { libmalloc::global::init_from_tranche(arg0) } {
+        nomad::task::task_exit(3);
+    }
     // The loader's start arguments: arg0 = the tranche page's VA (arg1
     // = the self-AS handle — the same word the tranche's ROLE_SELF_AS
     // entry records; the tranche is the authority).
