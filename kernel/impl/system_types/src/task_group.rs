@@ -294,6 +294,21 @@ impl TaskGroupTable {
         Ok(())
     }
 
+    /// How much of `kind` the group `object_id` can still be charged:
+    /// the smallest `limit - usage` on its chain to the root (the walk
+    /// `charge` checks). A snapshot, no locks held: a concurrent charge
+    /// may take part of it (`POOL_QUERY`'s word, 2026-12-09).
+    pub fn headroom(&self, object_id: usize, kind: usize) -> Option<u64> {
+        if kind >= TG_QUOTA_KINDS {
+            return None;
+        }
+        let path = self.chain(object_id).ok()?;
+        path.iter().try_fold(u64::MAX, |least, oid| {
+            let rec = self.record_of(*oid)?;
+            Some(least.min(rec.limit[kind].saturating_sub(rec.usage[kind])))
+        })
+    }
+
     /// Заряд `amount` единиц вида `kind` группе и всем её предкам
     /// (walk-up): цепочка собирается без локов (родительство иммутабельно),
     /// затем локи всех узлов берутся снизу вверх, лимиты проверяются на

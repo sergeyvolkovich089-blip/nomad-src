@@ -604,6 +604,13 @@ pub const SYS_MEM_MAP_RANGE: usize = 77;
 /// `MEM_SLICE`, но смещение от начала окна капа, не физадрес (держатель
 /// фрейма модуля физадреса не знает).
 pub const SYS_MEM_SLICE_AT: usize = 78;
+/// Остаток пула (правка 2026-12-09):
+/// `POOL_QUERY(pool, kind) -> pages` — сколько страниц 4К вызывающий
+/// ещё может взять из пула: меньшее из остатка пула и запаса
+/// `TG_QUOTA_MEM` его группы (по всей цепочке). Нужно право ALLOC —
+/// кто может тратить пул, тот может знать его остаток. Снимок: чужой
+/// заряд может съесть часть ответа.
+pub const SYS_POOL_QUERY: usize = 79;
 /// Потолок `MEM_MOVE` за один вызов (страниц 4К; 8 МиБ).
 pub const MEM_MOVE_MAX_PAGES: usize = 2048;
 /// Read UTC nanoseconds, or Unavailable before RTC synchronization.
@@ -864,6 +871,7 @@ mod tests {
             SYS_IPC_CHANNEL_NOTIFY,
             SYS_MEM_MAP_RANGE,
             SYS_MEM_SLICE_AT,
+            SYS_POOL_QUERY,
         ];
         for (i, a) in all.iter().enumerate() {
             for (j, b) in all.iter().enumerate() {

@@ -488,6 +488,21 @@ impl<'a, A: Arch> Syscall<'a, A> {
         if object_type == FrameRangeKObj::OBJID {
             let (_, _, pages, _, _) = self.frame_range(ctx, handle, kind, Rights::empty())?;
             words[3] |= (pages as u64) << 32;
+            // The owner's view (2026-12-09): word 2 — how many live user
+            // mappings the range has anywhere. With the reference count
+            // (word 3, low half) the owner knows when nobody can still
+            // touch the pages: refs == 1 (itself) and no mapping — a
+            // cache may then release the range without tearing text out
+            // of a running process (srv-fs's window eviction). The owner
+            // learns only a count of its own object's uses.
+            if kind == CapKind::Owned {
+                let object_id = self
+                    .procs
+                    .with_process_ref(ctx.proc, |p| p.owned_cap_raw(object_type, index).map(|(oid, _)| oid))?;
+                if let Some(oid) = object_id {
+                    words[2] = self.unmap.sites_of(oid).len() as u64;
+                }
+            }
         }
         let copy = len.min(crate::abi::INFO_BUF_BYTES);
         let usercopy = self.usercopy.ok_or(SysError::Unavailable)?;

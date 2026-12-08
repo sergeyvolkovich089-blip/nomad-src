@@ -156,6 +156,7 @@ typedef struct nomad_resdesc {
 #define NOMAD_IPC_NOTIFY_NONE       UINT64_MAX
 #define NOMAD_SYS_MEM_MAP_RANGE     77 /* frame, kinds, as, va, word, first|pages<<32 */
 #define NOMAD_SYS_MEM_SLICE_AT      78 /* frame, kind, byte_off, len */
+#define NOMAD_SYS_POOL_QUERY        79 /* pool, kind -> pages left */
 #define NOMAD_SYS_TIME_REALTIME     66
 #define NOMAD_SYS_TIME_SET_REALTIME 67
 #define NOMAD_SYS_BOOT_CAP_LOOKUP    63
@@ -1463,6 +1464,12 @@ static inline int64_t nomad_mem_slice_at(uint64_t range, enum nomad_cap_kind kin
                                          uint64_t byte_off, uint64_t bytes)
 {
     return nomad_syscall4(NOMAD_SYS_MEM_SLICE_AT, range, (uint64_t)kind, byte_off, bytes);
+}
+
+/* The 4 KiB pages the caller can still draw from the pool. */
+static inline int64_t nomad_pool_query(uint64_t pool, enum nomad_cap_kind kind)
+{
+    return nomad_syscall2(NOMAD_SYS_POOL_QUERY, pool, (uint64_t)kind);
 }
 
 static inline int64_t nomad_mem_slice(uint64_t range, enum nomad_cap_kind kind,

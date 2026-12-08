@@ -175,6 +175,10 @@ pub const SYS_MEM_MAP_RANGE: usize = 77;
 /// `MEM_SLICE_AT(frame, kind, byte_off, len) -> handle` — срез по
 /// смещению от начала окна капа (не по физадресу).
 pub const SYS_MEM_SLICE_AT: usize = 78;
+/// `POOL_QUERY(pool, kind) -> pages` — the pages the caller can still
+/// draw from the pool (the pool's remainder, capped by its group's
+/// memory headroom). Needs ALLOC on the pool.
+pub const SYS_POOL_QUERY: usize = 79;
 /// Read UTC nanoseconds, or Unavailable before RTC synchronization.
 pub const SYS_TIME_REALTIME: usize = 66;
 /// Publish the RTC anchor using the HPET frame capability.
@@ -474,6 +478,7 @@ mod tests {
             SYS_IPC_CHANNEL_NOTIFY,
             SYS_MEM_MAP_RANGE,
             SYS_MEM_SLICE_AT,
+            SYS_POOL_QUERY,
             SYS_DEVICE_REGISTER,
             SYS_DMA_ATTACH,
             SYS_DMA_MAP,

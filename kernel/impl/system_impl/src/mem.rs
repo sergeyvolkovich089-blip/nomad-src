@@ -331,6 +331,24 @@ impl<'a, A: Arch> Syscall<'a, A> {
         self.mem_slice(ctx, &[args[0], args[1], base, args[3], 0, 0])
     }
 
+    /// `POOL_QUERY(pool, kind)` — the pages the caller can still draw
+    /// from `pool`: the pool's own remainder, capped by the caller's
+    /// task-group memory headroom (every MEM_ALLOC/MEM_ANON pays both).
+    pub(crate) fn pool_query(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
+        let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
+        let pool = self.resolve_cap_object::<MemoryPoolKObj>(ctx, args[0], kind, Rights::ALLOC)?;
+        let left = self
+            .pools
+            .available(pool)
+            .ok_or(SysError::Pool(system_types::pool::PoolError::NoSuchPool(pool)))?;
+        let group = self.procs.with_process_ref(ctx.proc, |p| p.group()).map_err(SysError::Process)?;
+        let headroom = match (self.groups, group) {
+            (Some(groups), Some(g)) => groups.headroom(g, TG_QUOTA_MEM).unwrap_or(0),
+            _ => u64::MAX,
+        };
+        Ok(left.min(usize::try_from(headroom).unwrap_or(usize::MAX)))
+    }
+
     fn mem_map_window(
         &self,
         ctx: &SyscallCtx<'a>,
@@ -1476,6 +1494,19 @@ mod tests {
         err(&c, abi::SYS_MEM_MAP_RANGE, [frame, kinds, c.aspace, VA + 0x10_0000, rw(), 3 | 2 << 32]);
         err(&c, abi::SYS_MEM_MAP_RANGE, [frame, kinds, c.aspace, VA + 0x10_0000, rw(), 0]);
         assert_eq!(c.vm.lock().entries.len(), before);
+    }
+
+    #[test]
+    fn pool_query_answers_the_remainder_and_follows_allocations() {
+        let c = setup();
+        let (_pool_obj, pool) = new_pool(&c, 1024);
+        let frame = ok(&c, abi::SYS_MEM_ALLOC, [pool, abi::CAP_KIND_OWNED, 2, 0, 0, 0]); // 4 pages
+        let left = ok(&c, abi::SYS_POOL_QUERY, [pool, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert_eq!(left, 1024 - 4);
+        ok(&c, abi::SYS_MEM_ALLOC, [pool, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert_eq!(ok(&c, abi::SYS_POOL_QUERY, [pool, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), left - 1);
+        // A frame is not a pool: the query refuses it.
+        err(&c, abi::SYS_POOL_QUERY, [frame, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
     }
 
     #[test]

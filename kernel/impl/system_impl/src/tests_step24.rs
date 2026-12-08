@@ -1202,6 +1202,26 @@ fn cap_info_reports_frame_pages() {
         32
     );
     assert_eq!(user_words(&uc, 3) >> 32, 4);
+    // The owner's view: holders (itself + the ref) and live mappings.
+    ok(&c, abi::SYS_CAP_DESTROY, [r, abi::CAP_KIND_REF, 0, 0, 0, 0]);
+    let r = ok(
+        &c,
+        abi::SYS_CAP_MINT,
+        [frame, abi::CAP_KIND_OWNED, Rights::READ.union(Rights::MAP).bits() as usize, 0, 0, 0],
+    );
+    call_uc(&c, &uc, abi::SYS_CAP_INFO, [frame, abi::CAP_KIND_OWNED, BUF, 32, 0, 0]);
+    assert_eq!(user_words(&uc, 3) & 0xFFFF_FFFF, 2, "owner + one ref");
+    assert_eq!(user_words(&uc, 2), 0, "mapped nowhere yet");
+    ok(&c, abi::SYS_MEM_MAP, [r, abi::CAP_KIND_REF, c.aspace, abi::CAP_KIND_OWNED, 0x7000_0000, Rights::READ.bits() as usize]);
+    call_uc(&c, &uc, abi::SYS_CAP_INFO, [frame, abi::CAP_KIND_OWNED, BUF, 32, 0, 0]);
+    assert_eq!(user_words(&uc, 2), 1, "one live mapping");
+    // The ref closed, the mapping lives on: still not idle.
+    ok(&c, abi::SYS_CAP_DESTROY, [r, abi::CAP_KIND_REF, 0, 0, 0, 0]);
+    call_uc(&c, &uc, abi::SYS_CAP_INFO, [frame, abi::CAP_KIND_OWNED, BUF, 32, 0, 0]);
+    assert_eq!((user_words(&uc, 3) & 0xFFFF_FFFF, user_words(&uc, 2)), (1, 1));
+    ok(&c, abi::SYS_MEM_UNMAP, [c.aspace, abi::CAP_KIND_OWNED, 0x7000_0000, 0x4000, 0, 0]);
+    call_uc(&c, &uc, abi::SYS_CAP_INFO, [frame, abi::CAP_KIND_OWNED, BUF, 32, 0, 0]);
+    assert_eq!((user_words(&uc, 3) & 0xFFFF_FFFF, user_words(&uc, 2)), (1, 0), "idle");
 }
 
 #[test]

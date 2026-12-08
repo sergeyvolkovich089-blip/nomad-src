@@ -460,6 +460,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             abi::SYS_MEM_ANON => self.mem_anon(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_MAP_RANGE => self.mem_map_range(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_SLICE_AT => self.mem_slice_at(ctx, args).map(HandlerOutcome::Value),
+            abi::SYS_POOL_QUERY => self.pool_query(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_MOVE => self.mem_move(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_UNMAP => self.mem_unmap(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_AS_CREATE => self.as_create(ctx, args).map(HandlerOutcome::Value),

@@ -281,6 +281,12 @@ pub fn mem_slice_at(frame: CapHandle, kind: CapKind, byte_off: usize, len: usize
     crate::syscall::syscall4(abi::SYS_MEM_SLICE_AT, frame.0, kind.to_arg(), byte_off, len)
 }
 
+/// `POOL_QUERY` (2026-12-09): the 4 KiB pages the caller can still draw
+/// from `pool` — a snapshot (a concurrent draw may take part of it).
+pub fn pool_query(pool: CapHandle, kind: CapKind) -> SysResult {
+    crate::syscall::syscall2(abi::SYS_POOL_QUERY, pool.0, kind.to_arg())
+}
+
 /// Derive a REF confined to a page-aligned physical subrange of the source.
 pub fn mem_slice(
     frame: crate::cap::CapHandle,
