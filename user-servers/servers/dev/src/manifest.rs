@@ -124,7 +124,20 @@ pub const DMA_BITS_DEFAULT: u8 = 64;
 /// file, ≈ 620 KB memsz) draws ≈ 2·151 + 2·155 + 43 ≈ 655: 1024 covers
 /// it with headroom. The purse is transient (the load's own currency,
 /// cached between spawns), never the driver's.
-pub const LOAD_PURSE_PAGES: u32 = 1024;
+///
+/// Derived from the image's own size (2026-12-08; it was a fixed 1024,
+/// raised by hand as drivers grew): the read pages + the segment pages
+/// (≈ the file again, a quarter more for `.bss`) + stack, page tables
+/// and cap blocks. drv-net (19 file pages) → 144, drv-usb (151) → 705.
+pub const fn load_purse_pages(image_bytes: u64) -> u64 {
+    let file = image_bytes.div_ceil(4096);
+    2 * file + 2 * file + file / 4 + LOAD_PURSE_FIXED
+}
+
+/// The image-independent part of the purse: the 64 KiB stack (16),
+/// TLS (≤ 8), the new task's page tables (≈ 8), cap blocks (≈ 3) and
+/// headroom.
+pub const LOAD_PURSE_FIXED: u64 = 64;
 
 /// The specificity penalties (UDI's exact > subsystem > class).
 pub const PENALTY_CLASS24: u32 = 1000;

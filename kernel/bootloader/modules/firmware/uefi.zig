@@ -50,6 +50,7 @@ pub const Uefi = struct {
             .framebufferFn = framebufferFn,
             .rsdpFn = rsdpFn,
             .readFileSyncFn = readFileSyncFn,
+            .loadFileFn = loadFileFn,
         };
     }
 
@@ -169,6 +170,31 @@ pub const Uefi = struct {
         if (d) |l| l.write("fs: volume ok\n");
         self.volume = vol;
         return vol;
+    }
+
+    fn loadFileFn(ctx: *anyopaque, path: []const u8) anyerror![]u8 {
+        const self: *Uefi = @ptrCast(@alignCast(ctx));
+        const vol = try self.volumeOf();
+        var wide: [PATH_MAX]u16 = undefined;
+        const wpath = try toWide(path, &wide);
+        if (self.dbg) |l| l.print("fs: load {s}\n", .{path});
+        const file = try vol.open(wpath, .read, .{});
+        defer file.close() catch {};
+        // Размер: позиция «конец файла» (UEFI: 0xFFFF…FFFF) → getPosition.
+        try file.setPosition(0xFFFF_FFFF_FFFF_FFFF);
+        const size: usize = @intCast(try file.getPosition());
+        try file.setPosition(0);
+        const pages = @max(1, (size + 4095) / 4096);
+        const mem = try self.bs.allocatePages(.any, .loader_data, pages);
+        errdefer self.bs.freePages(mem) catch {};
+        const buf: [*]u8 = @ptrCast(mem.ptr);
+        var total: usize = 0;
+        while (total < size) {
+            const got = try file.read(buf[total..size]);
+            if (got == 0) return error.UnexpectedEof;
+            total += got;
+        }
+        return buf[0..size];
     }
 
     fn readFileSyncFn(ctx: *anyopaque, path: []const u8, buf: []u8) anyerror![]u8 {

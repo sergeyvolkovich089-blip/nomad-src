@@ -58,6 +58,10 @@ pub trait WindowSys {
     fn unmap(&mut self, va: u64, len: u64) -> Result<(), u32>;
     /// `MEM_ALLOC(pool, order)` — draw `2^order` contiguous frames.
     fn alloc(&mut self, order: usize) -> Result<CapHandle, u32>;
+    /// The own AS cap (a ref) the manager's growable tables map into.
+    fn as_cap(&self) -> CapHandle {
+        CapHandle(0)
+    }
 }
 
 /// The real adapter: nomad syscalls against this process's own AS cap.
@@ -74,6 +78,10 @@ pub struct RealWindowSys {
 }
 
 impl WindowSys for RealWindowSys {
+    fn as_cap(&self) -> CapHandle {
+        self.as_cap
+    }
+
     fn map(&mut self, frame: CapHandle, va: u64, rights: Rights) -> Result<(), u32> {
         match mem::mem_map(frame, CapKind::Ref, self.as_cap, CapKind::Ref, va as usize, rights) {
             SysResult::Ok(_) => Ok(()),
@@ -128,25 +136,26 @@ pub struct WindowManager<S: WindowSys> {
     sys: S,
     frontier: u64,
     ceiling: u64,
-    free: [(u64, u64); MAX_WINDOWS],
+    free: crate::grow::GrowTable<(u64, u64)>,
     free_len: usize,
-    mappings: [Option<Mapping>; MAX_WINDOWS],
+    mappings: crate::grow::GrowTable<Option<Mapping>>,
 }
 
-/// The per-process window budget (fixed-size tables, no allocator on
-/// this path — the same discipline the servers' slot arenas hold).
-pub const MAX_WINDOWS: usize = 16;
+// No MAX_WINDOWS (2026-12-08; it was 16, so a server held at most 16
+// session rings): the tables grow a page at a time from the pool
+// (`crate::grow`), no allocator on this path.
 
 impl<S: WindowSys> WindowManager<S> {
     /// A manager over `[base, ceiling)` with an empty free list.
     pub fn new(sys: S, base: u64, ceiling: u64) -> Self {
+        let as_cap = sys.as_cap();
         Self {
             sys,
             frontier: base,
             ceiling,
-            free: [(0, 0); MAX_WINDOWS],
+            free: crate::grow::GrowTable::new(as_cap, (0, 0)),
             free_len: 0,
-            mappings: [None; MAX_WINDOWS],
+            mappings: crate::grow::GrowTable::new(as_cap, None),
         }
     }
 
@@ -154,19 +163,20 @@ impl<S: WindowSys> WindowManager<S> {
         // Best fit from the free list (exact match preferred; the list
         // is short, linear scan is the honest cost).
         let mut best: Option<usize> = None;
-        for (i, (_, flen)) in self.free[..self.free_len].iter().enumerate() {
-            if *flen >= len && best.map(|b| self.free[b].1 > *flen).unwrap_or(true) {
+        let free = self.free.slots_mut();
+        for (i, (_, flen)) in free[..self.free_len].iter().enumerate() {
+            if *flen >= len && best.map(|b| free[b].1 > *flen).unwrap_or(true) {
                 best = Some(i);
             }
         }
         if let Some(i) = best {
-            let (va, flen) = self.free[i];
+            let (va, flen) = free[i];
             if flen == len {
-                self.free[i] = self.free[self.free_len - 1];
+                free[i] = free[self.free_len - 1];
                 self.free_len -= 1;
             } else {
-                self.free[i].0 = va + len;
-                self.free[i].1 = flen - len;
+                free[i].0 = va + len;
+                free[i].1 = flen - len;
             }
             return Ok(va);
         }
@@ -179,8 +189,8 @@ impl<S: WindowSys> WindowManager<S> {
     }
 
     fn release(&mut self, va: u64, len: u64) {
-        if self.free_len < MAX_WINDOWS {
-            self.free[self.free_len] = (va, len);
+        if self.free_len < self.free.capacity() || self.free.grow() {
+            self.free.slots_mut()[self.free_len] = (va, len);
             self.free_len += 1;
         }
         // A full free list simply forgets the span (the frontier
@@ -188,13 +198,17 @@ impl<S: WindowSys> WindowManager<S> {
     }
 
     fn record(&mut self, m: Mapping) -> Result<(), WindowError> {
-        for slot in self.mappings.iter_mut() {
-            if slot.is_none() {
+        loop {
+            if let Some(slot) = self.mappings.slots_mut().iter_mut().find(|s| s.is_none()) {
                 *slot = Some(m);
                 return Ok(());
             }
+            // Every row taken: a page more from the pool, or the
+            // budget is spent.
+            if !self.mappings.grow() {
+                return Err(WindowError::Exhausted);
+            }
         }
-        Err(WindowError::Exhausted)
     }
 
     /// Maps a conveyed frame as a scratch window (read-write unless
@@ -245,10 +259,11 @@ impl<S: WindowSys> WindowManager<S> {
     pub fn unmap(&mut self, va: u64) -> Result<Mapping, WindowError> {
         let idx = self
             .mappings
+            .slots()
             .iter()
             .position(|m| m.map(|m| m.va == va).unwrap_or(false))
             .ok_or(WindowError::NotFound)?;
-        let m = self.mappings[idx].take().expect("position checked");
+        let m = self.mappings.slots_mut()[idx].take().expect("position checked");
         self.sys.unmap(m.va, m.len).map_err(WindowError::Kernel)?;
         if !m.pinned {
             self.release(m.va, m.len);
@@ -259,6 +274,7 @@ impl<S: WindowSys> WindowManager<S> {
     /// Looks a window up by address (the share-ledger queries).
     pub fn find(&self, va: u64) -> Option<Mapping> {
         self.mappings
+            .slots()
             .iter()
             .find_map(|m| m.filter(|m| m.va <= va && va < m.va + m.len))
     }

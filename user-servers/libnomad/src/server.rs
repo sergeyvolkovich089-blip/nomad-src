@@ -297,7 +297,7 @@ impl ServerLoop {
             doorbell,
             doorbell_kind: CapKind::Owned,
             self_sender,
-            table: SessionTable::new(),
+            table: SessionTable::new(as_cap),
             pending: [None; PENDING],
             windows: WindowManager::new(
                 RealWindowSys { as_cap },
@@ -341,7 +341,7 @@ impl ServerLoop {
             // A void handle: never sent on (the worker is v2); reads
             // as "no lane", not as a real cap id.
             self_sender: CapHandle(0),
-            table: SessionTable::new(),
+            table: SessionTable::new(as_cap),
             pending: [None; PENDING],
             windows: WindowManager::new(
                 RealWindowSys { as_cap },
@@ -731,7 +731,9 @@ impl ServerLoop {
             let _ = ipc::ipc_try_send(lane, CapKind::Ref, word as usize);
             let _ = crate::cap::cap_destroy(lane);
         };
-        if self.table.is_full() {
+        // A free row, or a new page of rows from the pool; neither — the
+        // budget is spent and the connection is refused.
+        if !self.table.reserve() {
             refuse(reply_sender);
             return;
         }
@@ -796,19 +798,16 @@ impl ServerLoop {
     /// connection tears down like BYE. A full lane is a live client
     /// that has not drained its probes yet.
     fn sweep<H: Handler>(&mut self, handler: &mut H) {
-        let mut dead = [0u64; crate::session::CONNECTIONS];
-        let mut n = 0;
         let word = wire::doorbell(wire::door::PROBE, 0, 0, 0);
-        for (conn, lane) in self.table.lanes() {
+        // Row by row: a dead row is torn down in place (the walk needs
+        // no side list, however many rows the table grew to).
+        for i in 0..self.table.rows() {
+            let Some((conn, lane)) = self.table.lane_at(i) else { continue };
             if let SysResult::Err(code) = ipc::ipc_try_send(lane, CapKind::Ref, word as usize) {
                 if code != IPC_WOULD_BLOCK {
-                    dead[n] = conn;
-                    n += 1;
+                    self.teardown_dead(handler, conn, 0);
                 }
             }
-        }
-        for &conn in &dead[..n] {
-            self.teardown_dead(handler, conn, 0);
         }
     }
 
@@ -886,7 +885,7 @@ mod tests {
             doorbell: CapHandle(9),
             doorbell_kind: CapKind::Ref,
             self_sender: CapHandle(8),
-            table: SessionTable::new(),
+            table: SessionTable::new(CapHandle(7)),
             pending: [None; PENDING],
             windows: WindowManager::new(
                 RealWindowSys { as_cap: CapHandle(7) },

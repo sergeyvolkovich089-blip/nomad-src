@@ -518,33 +518,34 @@ pub struct ServerSession {
     pub principal: u64,
 }
 
-/// How many connections a server holds at once.
-pub const CONNECTIONS: usize = 64;
-
 /// The server's connection table, keyed by the connection's badge (the
 /// server-minted sender's — or, without door-mint authority, the
-/// identity's own).
+/// identity's own). It grows a page of rows at a time from the pool
+/// (2026-12-08; it was a fixed 64 rows): the pool's budget is the
+/// ceiling.
 pub struct SessionTable {
-    sessions: [Option<(u64, ServerSession)>; CONNECTIONS],
+    sessions: crate::grow::GrowTable<Option<(u64, ServerSession)>>,
 }
 
 impl SessionTable {
-    /// An empty table.
-    pub const fn new() -> Self {
-        Self {
-            sessions: [None; CONNECTIONS],
-        }
+    /// An empty table; the rows map into `as_cap` (the own AS, a ref).
+    pub const fn new(as_cap: CapHandle) -> Self {
+        Self { sessions: crate::grow::GrowTable::new(as_cap, None) }
     }
 
     /// Registers (or replaces) the connection under `badge`; `false`
-    /// when the table is full (the caller refuses the connection —
-    /// never a silent eviction of a live one).
+    /// when there is no free row and the pool refuses a new page (the
+    /// caller refuses the connection — never a silent eviction of a
+    /// live one).
     pub fn put(&mut self, badge: u64, session: ServerSession) -> bool {
-        if let Some(slot) = self.sessions.iter_mut().flatten().find(|(b, _)| *b == badge) {
+        if let Some(slot) = self.sessions.slots_mut().iter_mut().flatten().find(|(b, _)| *b == badge) {
             slot.1 = session;
             return true;
         }
-        match self.sessions.iter_mut().find(|s| s.is_none()) {
+        if !self.reserve() {
+            return false;
+        }
+        match self.sessions.slots_mut().iter_mut().find(|s| s.is_none()) {
             Some(slot) => {
                 *slot = Some((badge, session));
                 true
@@ -553,49 +554,56 @@ impl SessionTable {
         }
     }
 
+    /// Makes sure one free row exists (growing if needed); `false` — the
+    /// budget is spent.
+    pub fn reserve(&mut self) -> bool {
+        self.sessions.slots().iter().any(|s| s.is_none()) || self.sessions.grow()
+    }
+
     /// Looks the connection up.
     pub fn get(&self, badge: u64) -> Option<ServerSession> {
         self.sessions
+            .slots()
             .iter()
             .find_map(|s| s.filter(|(b, _)| *b == badge).map(|(_, sess)| sess))
     }
 
     /// Drops a connection (a BYE or a dead client).
     pub fn remove(&mut self, badge: u64) -> Option<ServerSession> {
-        let slot = self.sessions.iter_mut().find(|s| s.is_some_and(|(b, _)| b == badge))?;
+        let slot = self.sessions.slots_mut().iter_mut().find(|s| s.is_some_and(|(b, _)| b == badge))?;
         slot.take().map(|(_, s)| s)
     }
 
     /// How many live connections speak for `principal`.
     pub fn principal_count(&self, principal: u64) -> usize {
-        self.sessions.iter().flatten().filter(|(_, s)| s.principal == principal).count()
+        self.sessions.slots().iter().flatten().filter(|(_, s)| s.principal == principal).count()
     }
 
-    /// The live connections' badges and reply lanes (the liveness
-    /// sweep's walk).
-    pub fn lanes(&self) -> impl Iterator<Item = (u64, CapHandle)> + '_ {
-        self.sessions.iter().flatten().map(|(b, s)| (*b, s.reply_sender))
+    /// The row `i`'s badge and reply lane, if live (the liveness sweep
+    /// walks rows by index so it can tear down as it goes).
+    pub fn lane_at(&self, i: usize) -> Option<(u64, CapHandle)> {
+        self.sessions.slots().get(i).copied().flatten().map(|(b, s)| (b, s.reply_sender))
+    }
+
+    /// How many rows there are (live or free).
+    pub fn rows(&self) -> usize {
+        self.sessions.capacity()
     }
 
     /// How many connections are live.
     pub fn len(&self) -> usize {
-        self.sessions.iter().filter(|s| s.is_some()).count()
+        self.sessions.slots().iter().filter(|s| s.is_some()).count()
     }
 
-    /// Whether the table is full.
+    /// Whether every existing row is live (a sweep may free some before
+    /// the table grows).
     pub fn is_full(&self) -> bool {
-        self.len() == CONNECTIONS
+        self.len() == self.rows()
     }
 
     /// Whether no connection is live.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-}
-
-impl Default for SessionTable {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -605,7 +613,7 @@ mod tests {
 
     #[test]
     fn session_table_roundtrip() {
-        let mut t = SessionTable::new();
+        let mut t = SessionTable::new(CapHandle(0));
         assert!(t.is_empty());
         let sess = ServerSession {
             ring_va: 0x1000,
@@ -632,12 +640,12 @@ mod tests {
         assert!(t.remove(0xA).is_none());
         assert_eq!(t.len(), 1);
         assert_eq!(t.principal_count(0x77), 1);
-        // A full table refuses instead of evicting.
-        for b in 0..CONNECTIONS as u64 {
-            let _ = t.put(0x100 + b, sess);
+        // No fixed row count: the table grows past the old 64.
+        for b in 0..200u64 {
+            assert!(t.put(0x100 + b, sess));
         }
-        assert!(t.is_full());
-        assert!(!t.put(0x9999, sess));
+        assert_eq!(t.len(), 201);
+        assert!(t.rows() >= 201);
         assert_eq!(t.get(0xB).map(|s| s.ring_va), Some(0x1000));
     }
 

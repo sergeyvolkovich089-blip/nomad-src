@@ -222,7 +222,7 @@ fn spawn_driver_via<C: CallTransport, K: KernelSeam>(
         spawn_stage_line(b"dev: refuse library shape.......");
         return Err(DEV_E_REFUSED);
     }
-    let (handle, _size) = match fs.open(auth.fs_cap.unwrap_or(0), &manifest.exec) {
+    let (handle, image_bytes) = match fs.open(auth.fs_cap.unwrap_or(0), &manifest.exec) {
         Ok(pair) => pair,
         Err(FsError::NotFound) => return Err(DEV_E_NO_DRIVER),
         Err(FsError::BadHandle) => {
@@ -287,6 +287,7 @@ fn spawn_driver_via<C: CallTransport, K: KernelSeam>(
         &irqs[..irq_live],
         auth.fs_cap.unwrap_or(0),
         handle,
+        image_bytes,
         dev_cap,
         function,
         auth.ecam(),

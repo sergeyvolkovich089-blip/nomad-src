@@ -14,7 +14,7 @@
 //! IPC_CHANNEL_CREATE       → the driver's service doorbell (Dev keeps
 //!                            the cap: the mint source of every client
 //!                            cap the claimers take)
-//! pool cut (gap-shaped)    → the load purse: LOAD_PURSE_PAGES — the
+//! pool cut (gap-shaped)    → the load purse: load_purse_pages(image) — the
 //!                            whole upper bound of one image's load
 //!                            draw, the load's own currency
 //! pool cut (gap-shaped)    → the driver's DMA fund: manifest.dma pages
@@ -59,7 +59,7 @@
 //! Either way the registry stays `Present` and the caller sees the
 //! mapped DEV code.
 
-use crate::manifest::{Manifest, LOAD_PURSE_PAGES};
+use crate::manifest::{load_purse_pages, Manifest};
 use alloc::vec::Vec;
 use crate::pci::FunctionInfo;
 use crate::transport::{rights, KernelError, KernelSeam};
@@ -80,7 +80,7 @@ use nomad::SysResult;
 /// спавну.
 #[derive(Default)]
 pub struct PoolCache {
-    /// Полный кошелёк загрузки (LOAD_PURSE_PAGES), если есть.
+    /// Непотраченный кошелёк загрузки (его размер — `pool_query`), если есть.
     purse: Option<u64>,
     /// DMA-фонды по размеру: (страницы, кап).
     funds: Vec<(u64, u64)>,
@@ -95,10 +95,17 @@ impl PoolCache {
     /// остатка — паранойя против чужих трат между возвратом и взятием.
     fn take_purse<K: KernelSeam>(&mut self, kernel: &mut K, pages: u64) -> Option<u64> {
         let cap = self.purse?;
-        self.purse = None;
         match kernel.pool_query(cap) {
-            Ok(remaining) if remaining >= pages => Some(cap),
-            _ => None, // истрачен мимо кеша — не наш больше
+            Ok(remaining) if remaining >= pages => {
+                self.purse = None;
+                Some(cap)
+            }
+            // Мал для этого образа: остаётся в кеше для меньшего.
+            Ok(_) => None,
+            Err(_) => {
+                self.purse = None; // истрачен мимо кеша — не наш больше
+                None
+            }
         }
     }
 
@@ -314,10 +321,6 @@ const LOAD_COPY_WINDOW: usize = 0x0000_5100_0000_0000;
 /// here for the copy, unmapped after (one page per READ).
 const LOAD_SUBWINDOW: usize = 0x0000_5200_0000_0000;
 
-/// One page per FS read — the upper bound of a driver image's page
-/// count the load buffers (a bigger image refuses; LOAD_PURSE_PAGES
-/// is the purse's own bound anyway).
-const LOAD_IMAGE_PAGES: usize = 256;
 
 /// The real load: the nomad loader's segments-and-stack discipline
 /// over the spawner's own authority. **Runs only on the nomad
@@ -568,9 +571,8 @@ fn read_image(
     let mut offset = 0u64;
     let mut page = 0usize;
     loop {
-        if page == LOAD_IMAGE_PAGES {
-            return Err(linkabi::LINK_E_BOUNDS);
-        }
+        // No page ceiling of its own: the purse (sized from the file)
+        // is the bound — a draw past it refuses below.
         // The purse page: drawn, mapped into our space — the FS's
         // fill target and the image's own storage in one.
         let frame = match nomad::mem::mem_alloc_kind(
@@ -785,6 +787,7 @@ pub fn spawn_driver<K: KernelSeam>(
     irqs: &[u32],
     fs_cap: u64,
     exec_handle: u64,
+    image_bytes: u64,
     dev_cap: u64,
     function: &FunctionInfo,
     ecam: Option<EcamAuthority>,
@@ -811,10 +814,11 @@ pub fn spawn_driver<K: KernelSeam>(
     //    construction, not by calibration.
     //    Кеш вырезов (план C1): нетронутая пара с прошлого отказа
     //    обслуживает этот спавн — новых вырезов нет.
-    let purse = match pool_cache.take_purse(kernel, LOAD_PURSE_PAGES as u64) {
+    let purse_pages = load_purse_pages(image_bytes);
+    let purse = match pool_cache.take_purse(kernel, purse_pages) {
         Some(cap) => cap,
         None => kernel
-            .pool_create(own_pool, LOAD_PURSE_PAGES as u64)
+            .pool_create(own_pool, purse_pages)
             .map_err(SpawnError::Grant)?,
     };
     let driver_pool = match pool_cache.take_fund(kernel, manifest.dma_pages as u64) {
@@ -846,7 +850,7 @@ pub fn spawn_driver<K: KernelSeam>(
         bar_frames,
     );
     if spawned.is_err() {
-        pool_cache.put_purse(kernel, purse, LOAD_PURSE_PAGES as u64);
+        pool_cache.put_purse(kernel, purse, purse_pages);
         pool_cache.put_fund(kernel, driver_pool, manifest.dma_pages as u64);
     }
     spawned
@@ -1071,6 +1075,9 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    /// The image size the spawn tests' purse derives from.
+    const TEST_IMAGE_BYTES: u64 = 0x1000;
     use crate::manifest::Manifest;
     use crate::transport::fake::{Call as KCall, FakeKernel, FakeLoad};
     use alloc::vec;
@@ -1123,7 +1130,7 @@ mod tests {
         let mut cache = PoolCache::new();
         let m = manifest(&[], 16);
         spawn_driver(
-            &mut kernel, &mut load, PROC, KEEPER, OWN_POOL, IRQC, &m, &[], FS, 5, DEV,
+            &mut kernel, &mut load, PROC, KEEPER, OWN_POOL, IRQC, &m, &[], FS, 5, TEST_IMAGE_BYTES, DEV,
             &fn_info(), None, &[], &mut cache,
         )
         .expect("the pipeline completes");
@@ -1168,6 +1175,7 @@ mod tests {
             &[32, 33],
             FS,
             5,
+            TEST_IMAGE_BYTES,
             DEV,
             &fn_info(),
             Some(EcamAuthority { frame_cap: ECAM_CAP, base: ECAM_BASE, pages: 256, bus_lo: 0 }),
@@ -1190,7 +1198,7 @@ mod tests {
         assert_eq!(dialogue[0], KCall::EndpointCreate { ep: 0xE001 });
         assert_eq!(
             dialogue[1],
-            KCall::PoolCreate { parent: OWN_POOL, pages: LOAD_PURSE_PAGES as u64, out: 0x6001 },
+            KCall::PoolCreate { parent: OWN_POOL, pages: load_purse_pages(TEST_IMAGE_BYTES), out: 0x6001 },
             "the load purse: the whole upper bound of the image's draw"
         );
         assert_eq!(
@@ -1303,6 +1311,7 @@ mod tests {
             &[],
             FS,
             5,
+            TEST_IMAGE_BYTES,
             DEV,
             &fn_info(),
             None,
@@ -1340,6 +1349,7 @@ mod tests {
                 &[],
                 FS,
                 5,
+                TEST_IMAGE_BYTES,
                 DEV,
                 &fn_info(),
                 None,
@@ -1377,6 +1387,7 @@ mod tests {
                 &[],
                 FS,
                 5,
+                TEST_IMAGE_BYTES,
                 DEV,
                 &fn_info(),
                 None,
@@ -1405,6 +1416,7 @@ mod tests {
                 &[],
                 FS,
                 5,
+                TEST_IMAGE_BYTES,
                 DEV,
                 &fn_info(),
                 None,
@@ -1435,6 +1447,7 @@ mod tests {
                 &[],
                 FS,
                 5,
+                TEST_IMAGE_BYTES,
                 0,
                 &fn_info(),
                 None,
@@ -1469,6 +1482,7 @@ mod tests {
             &[32, 33],
             FS,
             5,
+            TEST_IMAGE_BYTES,
             DEV,
             &fn_info(),
             None,

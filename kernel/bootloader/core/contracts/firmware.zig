@@ -30,6 +30,12 @@ pub const Firmware = struct {
     /// заполненный префикс buf. Ошибка, если файла нет/не влез.
     readFileSyncFn: *const fn (ctx: *anyopaque, path: []const u8, buf: []u8) anyerror![]u8,
 
+    /// Файл целиком в буфер ровно по его размеру, выделенный прошивкой
+    /// (UEFI: страницы LoaderData — memory map, снятый ПОСЛЕ, не отдаёт
+    /// их как Usable). Без потолка размера (правка 2026-12-08: был
+    /// статический 16-МиБ буфер, поднимавшийся руками).
+    loadFileFn: *const fn (ctx: *anyopaque, path: []const u8) anyerror![]u8,
+
     pub fn memoryMap(self: Firmware, buf: []bootinfo.MemoryRegion) anyerror![]bootinfo.MemoryRegion {
         return self.memoryMapFn(self.ctx, buf);
     }
@@ -40,6 +46,10 @@ pub const Firmware = struct {
 
     pub fn rsdpPhys(self: Firmware) ?u64 {
         return self.rsdpFn(self.ctx);
+    }
+
+    pub fn loadFile(self: Firmware, path: []const u8) anyerror![]u8 {
+        return self.loadFileFn(self.ctx, path);
     }
 
     pub fn readFileSync(self: Firmware, path: []const u8, buf: []u8) anyerror![]u8 {

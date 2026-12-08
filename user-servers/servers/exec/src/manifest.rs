@@ -44,14 +44,15 @@
 //! the signer writes text, then pad, then the tail; the digest covers
 //! the NUL-trimmed text).
 
+extern crate alloc;
+
 use permabi::SIG_BYTES;
 
 /// The `name` attribute's length budget.
 pub const NAME_MAX: usize = 31;
-/// The grant children's budget.
-pub const GRANTS_MAX: usize = 8;
-/// The lib children's budget.
-pub const LIBS_MAX: usize = 16;
+// No GRANTS_MAX / LIBS_MAX (2026-12-08; they were 8 and 16): a grant
+// is a dictionary bit and a doubled one refuses, so the dictionary is
+// the bound; libs are bounded by the one-page sidecar itself.
 /// The content address's byte width (SHA-256).
 pub const PIN_BYTES: usize = 32;
 /// The content address's text width (lowercase hex).
@@ -80,14 +81,14 @@ impl LibPin {
 /// dictionary's mask — the grant order is the dictionary's, not the
 /// file's) and its declared libraries (the manifest's own order —
 /// the linker's resolution order).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub name: [u8; NAME_MAX],
     pub name_len: usize,
     /// The declared services (`permabi::RIGHT_*` bits).
     pub rights: u64,
     /// The declared libraries (the manifest's own order).
-    pub libs: [LibPin; LIBS_MAX],
+    pub libs: alloc::vec::Vec<LibPin>,
     pub lib_count: usize,
 }
 
@@ -178,8 +179,7 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
     }
     let mut name = [0u8; NAME_MAX];
     let mut rights = 0u64;
-    let mut grants = 0usize;
-    let mut libs = [LibPin { name: [0u8; NAME_MAX], name_len: 0, pin: [0u8; PIN_BYTES] }; LIBS_MAX];
+    let mut libs = alloc::vec::Vec::new();
     let mut lib_count = 0usize;
 
     // The root's open tag: `<app name="…">`.
@@ -212,10 +212,6 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
         if rights & bit != 0 {
             return Err(ParseError("grant: a doubled grant refuses"));
         }
-        grants += 1;
-        if grants > GRANTS_MAX {
-            return Err(ParseError("grant: past the budget"));
-        }
         rights |= bit;
         rest = self_close(after)?;
     }
@@ -242,12 +238,9 @@ fn lib_boundary(bytes: &[u8]) -> bool {
 /// exactly [`PIN_TEXT`] lowercase hex digits, decoded to bytes.
 fn parse_lib<'a>(
     bytes: &'a [u8],
-    libs: &mut [LibPin; LIBS_MAX],
+    libs: &mut alloc::vec::Vec<LibPin>,
     lib_count: &mut usize,
 ) -> Result<&'a [u8], ParseError> {
-    if *lib_count == LIBS_MAX {
-        return Err(ParseError("lib: past the budget"));
-    }
     let rest = tag_open(bytes, b"lib")?;
     let (name, after) = attr(rest, b"name")?;
     if name.is_empty() || name.len() > NAME_MAX || !name.iter().all(|&b| name_byte(b)) {
@@ -272,7 +265,7 @@ fn parse_lib<'a>(
     }
     let mut slot = LibPin { name: [0u8; NAME_MAX], name_len: name.len(), pin: decoded };
     slot.name[..name.len()].copy_from_slice(name);
-    libs[*lib_count] = slot;
+    libs.push(slot);
     *lib_count += 1;
     self_close(after)
 }
@@ -418,14 +411,14 @@ mod tests {
     }
 
     #[test]
-    fn the_lib_budget_refuses_past_sixteen() {
+    fn many_libs_parse_with_no_fixed_budget() {
         let pin = PIN_A;
         let mut doc = Vec::from(&b"<app name=\"a\">"[..]);
-        for i in 0..LIBS_MAX + 1 {
+        for i in 0..40 {
             doc.extend_from_slice(format!("<lib name=\"lib{i}\" pin=\"{pin}\"/>").as_bytes());
         }
         doc.extend_from_slice(b"</app>");
-        assert!(parse(&doc).is_err());
+        assert_eq!(parse(&doc).unwrap().lib_count, 40);
     }
 
     #[test]
@@ -485,7 +478,7 @@ mod tests {
         // budget (the duplicate's refusal and the budget's are both
         // `is_err`; the order is the parse's own).
         let mut doc = Vec::from(&b"<app name=\"a\">"[..]);
-        for _ in 0..GRANTS_MAX + 1 {
+        for _ in 0..9 {
             doc.extend_from_slice(b"<grant service=\"fs\"/>");
         }
         doc.extend_from_slice(b"</app>");

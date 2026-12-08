@@ -432,13 +432,15 @@ impl SupervisorSys for RealSys {
 /// the root's own seed caps; the loader mints them into the child,
 /// narrowed by role). `None` when the entry's span is missing from the
 /// machine — a loud skip, never a guess.
-fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<[Option<Entry>; GRANTS_MAX]> {
+fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<alloc_less::GrantList> {
     let pool = world.pool?;
     let role = entry.role;
-    let mut grants: [Option<Entry>; GRANTS_MAX] = [None; GRANTS_MAX];
+    let mut grants = alloc_less::GrantList::new();
     let mut n = 0;
-    let push = |grants: &mut [Option<Entry>; GRANTS_MAX], n: &mut usize, e: Entry| {
-        grants[*n] = Some(e);
+    // Past the tranche page's capacity the list marks itself overflowed
+    // and the child is refused below — never truncated, never a panic.
+    let push = |grants: &mut alloc_less::GrantList, n: &mut usize, e: Entry| {
+        grants.push(e);
         *n += 1;
     };
     // The parent lane: the child reports to the root through this ref
@@ -838,6 +840,9 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<[Op
         }
     }
     let _ = n;
+    if grants.overflowed() {
+        return None;
+    }
     Some(grants)
 }
 
@@ -959,12 +964,11 @@ fn door_of(world: &World, want: BootRole) -> Option<CapHandle> {
 /// own bound — the biggest stand's table plus room to grow).
 const MAX_BOOT_SET: usize = 16;
 
-/// One child's grant budget besides the doorbell (the spawn staging
-/// holds one more): PARENT + POOL + a platform block's windows, a
-/// client's doors, or SRV.FS's config page and its boot files (one
-/// module window per file: the console stand carries 27). The tranche
-/// page itself holds ~127 entries.
-pub(crate) const GRANTS_MAX: usize = 39;
+/// One child's grant budget: the tranche page's own capacity less the
+/// two entries the spawn adds (the doorbell, the door mint). Derived,
+/// not tuned (2026-12-08; it was 39, raised by hand as SRV.FS's boot
+/// files grew — one module window per file).
+pub(crate) const GRANTS_MAX: usize = nomad::tranche::MAX_ENTRIES - 2;
 
 /// The platform devices' records this composition hands out (all
 /// windows/lines of every PnP-ID'd device the table describes).
@@ -1101,7 +1105,6 @@ fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
         say(&tag);
         return None;
     };
-    let grants = alloc_less::GrantList::pack(grants);
 
     // The plan: the blob is a memory image linked for the loader's
     // arena — the parser validates, the loader places.
@@ -1198,23 +1201,27 @@ mod alloc_less {
     pub struct GrantList {
         buf: [Entry; super::GRANTS_MAX],
         len: usize,
+        overflowed: bool,
     }
 
     impl GrantList {
-        /// Squeezes the `Option` padding out of the staged grants.
-        pub fn pack(staged: [Option<Entry>; super::GRANTS_MAX]) -> Self {
-            let mut buf = [Entry {
-                kind: 0,
-                handle: 0,
-                badge: 0,
-                aux: 0,
-            }; super::GRANTS_MAX];
-            let mut len = 0;
-            for e in staged.into_iter().flatten() {
-                buf[len] = e;
-                len += 1;
+        pub fn new() -> Self {
+            Self { buf: [Entry { kind: 0, handle: 0, badge: 0, aux: 0 }; super::GRANTS_MAX], len: 0, overflowed: false }
+        }
+
+        /// Appends one grant; past capacity the list is marked overflowed.
+        pub fn push(&mut self, e: Entry) {
+            match self.buf.get_mut(self.len) {
+                Some(slot) => {
+                    *slot = e;
+                    self.len += 1;
+                }
+                None => self.overflowed = true,
             }
-            Self { buf, len }
+        }
+
+        pub fn overflowed(&self) -> bool {
+            self.overflowed
         }
 
         /// The packed entries.

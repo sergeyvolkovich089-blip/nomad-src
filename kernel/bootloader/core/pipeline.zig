@@ -65,15 +65,9 @@ pub const Limits = struct {
     pub const FW_REGIONS = 128;
     pub const MODULES = 8;
     pub const CPUS = 128;
-    pub const KERNEL_ELF = 1 << 20;
-    /// srv-init несёт весь boot-набор через include_bytes (release-бандл
-    /// гостя A — 1.5 МиБ), так что мегабайта модулю мало: readFileSync
-    /// честно отвечал NoSpaceLeft. Debug-бандл (44 МиБ) сюда не влезает
-    /// намеренно — загрузочный путь release, как и ядро выше.
-    /// 2026-12-08: 16 МиБ — консольный стенд несёт в boot-ФС NetHack и
-    /// нативные утилиты /bin (release srv-init 10.6 МиБ: 8 МиБ давали
-    /// NoSpaceLeft). Рост идёт от вшитой в srv-init boot-ФС.
-    pub const MODULE_ELF = 16 << 20;
+    // KERNEL_ELF/MODULE_ELF (статические 1 и 16 МиБ, поднимались руками
+    // по мере роста srv-init) убраны 2026-12-08: ELF'ы читаются в буферы
+    // прошивки ровно по размеру файла (`Firmware.loadFile`).
     pub const LOADER_SPANS = 64;
     pub const AP_STACK_PAGES: u64 = 4; // 16 КиБ на AP
     pub const HANDOFF_STACK_PAGES: u64 = 4;
@@ -92,8 +86,6 @@ const Pipeline = struct {
 
     regions_fw: [Limits.FW_REGIONS]bootinfo.MemoryRegion = undefined,
     cpus: [Limits.CPUS]bootinfo.CpuInfo = undefined,
-    kernel_elf: [Limits.KERNEL_ELF]u8 align(8) = undefined,
-    module_elf: [Limits.MODULE_ELF]u8 align(8) = undefined,
     ksegs: [16]paging.LoadSeg = undefined,
     module_segs: [Limits.MODULES][16]bootinfo.SegmentInfo = undefined,
     module_lsegs: [Limits.MODULES][16]paging.LoadSeg = undefined,
@@ -506,6 +498,18 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
     }
     l.write("pipeline: start\n");
 
+    // 0. План и файлы — ДО memory map: буферы прошивки (LoaderData)
+    //    попадают в карту занятыми, и frames их не раздаёт.
+    const plan = try pol.plan(&.{});
+    if (plan.module_paths.len > Limits.MODULES) return error.NoSpaceLeft;
+    l.print("pipeline: читаю {s}\n", .{plan.kernel_path});
+    const kbytes = try fw.loadFile(plan.kernel_path);
+    var module_bytes: [Limits.MODULES][]u8 = undefined;
+    for (plan.module_paths, 0..) |path, i| {
+        l.print("pipeline: читаю {s}\n", .{path});
+        module_bytes[i] = try fw.loadFile(path);
+    }
+
     // 1. Memory map прошивки.
     const fw_regions = try fw.memoryMap(self.regions_fw[0..]);
     l.print("pipeline: map ok, регионов: {d}\n", .{fw_regions.len});
@@ -540,12 +544,9 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
     self.res_n = species.len;
     l.print("res: platform records={d}\n", .{species.len});
 
-    // 3. policy -> пути.
-    const plan = try pol.plan(&.{});
+    // 3. policy -> пути: план прочитан в шаге 0.
 
     // 4. Kernel ELF: план + контракт HHDM.
-    l.print("pipeline: читаю {s}\n", .{plan.kernel_path});
-    const kbytes = try fw.readFileSync(plan.kernel_path, self.kernel_elf[0..]);
     l.print("pipeline: kernel elf: {d}Б\n", .{kbytes.len});
     const kinfo = try kernel_target.plan(kbytes, self.ksegs[0..]);
     if (kinfo.hhdm_base != hhdm_base) return error.HhdmMismatch;
@@ -574,10 +575,8 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
 
     // 6. Модули: план+copyIn+install.
     var nmods: usize = 0;
-    for (plan.module_paths) |path| {
-        if (nmods >= Limits.MODULES) return error.NoSpaceLeft;
-        l.print("pipeline: читаю {s}\n", .{path});
-        const mbytes = try fw.readFileSync(path, self.module_elf[0..]);
+    for (plan.module_paths, 0..) |path, mi| {
+        const mbytes = module_bytes[mi];
         l.print("pipeline: модуль elf: {d}Б\n", .{mbytes.len});
 
         // 6а. Манифест модуля (п.19/план 4.5): «<путь>.manifest» рядом с ELF.

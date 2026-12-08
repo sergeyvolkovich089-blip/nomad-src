@@ -20,6 +20,7 @@ pub const MockFirmware = struct {
             .framebufferFn = framebufferFn,
             .rsdpFn = rsdpFn,
             .readFileSyncFn = readFileSyncFn,
+            .loadFileFn = loadFileFn,
         };
     }
 
@@ -38,6 +39,16 @@ pub const MockFirmware = struct {
     fn rsdpFn(ctx: *anyopaque) ?u64 {
         const self: *MockFirmware = @ptrCast(@alignCast(ctx));
         return self.rsdp;
+    }
+
+    fn loadFileFn(ctx: *anyopaque, path: []const u8) anyerror![]u8 {
+        const self: *MockFirmware = @ptrCast(@alignCast(ctx));
+        for (self.files) |f| {
+            if (std.mem.eql(u8, f.path, path)) {
+                return std.heap.page_allocator.dupe(u8, f.contents);
+            }
+        }
+        return error.FileNotFound;
     }
 
     fn readFileSyncFn(ctx: *anyopaque, path: []const u8, buf: []u8) anyerror![]u8 {

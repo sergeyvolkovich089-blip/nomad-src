@@ -198,9 +198,9 @@ pub fn doorbell_grant(doorbell: CapHandle, badge: u64) -> Entry {
     }
 }
 
-/// The spawn staging: the doorbell plus the caller's grants (init's
-/// GRANTS_MAX + 1; a longer list is cut, so callers stay within it).
-pub const SPAWN_GRANTS: usize = 41;
+/// The spawn staging: the tranche page's whole capacity (the doorbell,
+/// the caller's grants, the door mint).
+pub const SPAWN_GRANTS: usize = nomad::tranche::MAX_ENTRIES;
 
 /// Runs the whole sequence: doorbell → grants → the loader pipeline →
 /// the supervision binds. `extra_grants` are the caller's birthright
