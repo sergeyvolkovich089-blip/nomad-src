@@ -69,6 +69,11 @@ pub enum FpuMode {
 const XCR0_X87: u64 = 1 << 0;
 const XCR0_SSE: u64 = 1 << 1;
 const XCR0_AVX: u64 = 1 << 2;
+/// AVX-512 state (2026-12-09): opmask k0-k7, the upper halves of
+/// ZMM0-15, ZMM16-31. Enabled all three or none (xsetbv refuses a
+/// partial set), and only on top of AVX. AMX is left off: its tile
+/// data is 8 KiB per task and wants XFD-based lazy allocation.
+const XCR0_AVX512: u64 = (1 << 5) | (1 << 6) | (1 << 7);
 
 /// MXCSR init-состояние (все исключения замаскированы, округление
 /// nearest-even) — для fninit-пути режима Fxsave. Слово в статике:
@@ -102,16 +107,20 @@ struct FpuGlobals {
     area_bytes: usize,
     /// Маска компонентов для xsave/xrstor (EDX:EAX).
     components: u64,
+    /// XSAVEOPT is available: the save skips components unchanged since
+    /// the area's last XRSTOR and those in their init state.
+    opt: bool,
 }
 
 static FPU: Once<FpuGlobals> = Once::new();
 
 /// Запись глобального состояния (BSP).
-fn publish(mode: FpuMode, area_bytes: usize, components: u64) -> &'static FpuGlobals {
+fn publish(mode: FpuMode, area_bytes: usize, components: u64, opt: bool) -> &'static FpuGlobals {
     FPU.call_once(|| FpuGlobals {
         mode,
         area_bytes,
         components,
+        opt,
     });
     FPU.get().expect("только что заполнили")
 }
@@ -132,21 +141,30 @@ pub fn init_cpu() -> FpuMode {
             let mut mask = XCR0_X87 | XCR0_SSE;
             let fi = cpu.get_feature_info();
             let has_avx = fi.is_some_and(|f| f.has_avx());
-            if has_avx && cpuid_0d_eax() & XCR0_AVX != 0 {
+            let allowed = cpuid_0d_eax();
+            if has_avx && allowed & XCR0_AVX != 0 {
                 mask |= XCR0_AVX;
+                let has_avx512 = cpu.get_extended_feature_info().is_some_and(|f| f.has_avx512f());
+                if has_avx512 && allowed & XCR0_AVX512 == XCR0_AVX512 {
+                    mask |= XCR0_AVX512;
+                }
             }
             enable_cr4_osxsave();
             set_xcr0(mask);
             // Размер — под ТЕКУЩИЙ XCR0 (читать строго после xsetbv).
             let size = cpuid_0d_size().max(XSAVE_MIN);
-            publish(FpuMode::Xsave, size, mask);
+            // Every run of a task starts with XRSTOR from its own area
+            // (switch_in), and the kernel never writes an area between
+            // its XRSTOR and the next save — XSAVEOPT's condition.
+            let opt = raw_cpuid::native_cpuid::cpuid_count(0x0D, 1).eax & 1 != 0;
+            publish(FpuMode::Xsave, size, mask, opt);
         }
         FpuMode::Fxsave => {
             enable_cr4_osfxsr();
-            publish(FpuMode::Fxsave, 512, 0);
+            publish(FpuMode::Fxsave, 512, 0, false);
         }
         FpuMode::Off => {
-            publish(FpuMode::Off, 0, 0);
+            publish(FpuMode::Off, 0, 0, false);
         }
     }
     mode
@@ -249,6 +267,11 @@ pub fn enabled() -> bool {
     mode() != FpuMode::Off
 }
 
+/// The XCR0 components saved and restored per task (0 — not XSAVE).
+pub fn components() -> u64 {
+    FPU.get().map(|g| g.components).unwrap_or(0)
+}
+
 /// Размер XSAVE-кадра юзера в байтах (0 — FPU недоступен).
 pub fn area_bytes() -> usize {
     FPU.get().map(|g| g.area_bytes).unwrap_or(0)
@@ -279,8 +302,20 @@ pub fn frame_count() -> usize {
 /// # Safety
 /// Память кадра принадлежит задаче, выровнена на 64Б (гарантирует
 /// страничная гранулярность выдачи) и живёт до конца задачи.
-unsafe fn save_xsave(area: *mut u8, components: u64) {
+unsafe fn save_xsave(area: *mut u8, components: u64, opt: bool) {
     debug_assert_eq!(area as usize & 63, 0, "XSAVE-кадр не выровнен на 64Б");
+    if opt {
+        // SAFETY: as below; XSAVEOPT has the same operands.
+        unsafe {
+            core::arch::asm!(
+                "xsaveopt64 [rdi]",
+                in("rdi") area,
+                in("rax") (components & 0xFFFF_FFFF) as u32,
+                in("rdx") (components >> 32) as u32,
+            );
+        }
+        return;
+    }
     // SAFETY: контракт кадра; маска компонентов — из XCR0.
     unsafe {
         core::arch::asm!(
@@ -352,7 +387,7 @@ pub unsafe fn switch_out(ctx: &mut Context) {
         FpuMode::Xsave => {
             let g = FPU.get().expect("init_cpu обязан был заполнить");
             // SAFETY: контракт кадра уходящей задачи.
-            unsafe { save_xsave(area as *mut u8, g.components) };
+            unsafe { save_xsave(area as *mut u8, g.components, g.opt) };
         }
         FpuMode::Fxsave => {
             // SAFETY: контракт кадра уходящей задачи.
@@ -403,6 +438,7 @@ pub unsafe fn switch_in(ctx: &mut Context) {
 /// Режим для трассировки boot'а (BSP).
 pub fn describe() -> &'static str {
     match mode() {
+        FpuMode::Xsave if FPU.get().is_some_and(|g| g.opt) => "xsaveopt",
         FpuMode::Xsave => "xsave",
         FpuMode::Fxsave => "fxsave",
         FpuMode::Off => "off",
@@ -490,7 +526,7 @@ mod tests {
         unsafe {
             // Значение «задачи» в xmm0.
             core::arch::asm!("movq xmm0, {v}", v = in(reg) MARKER, options(nostack));
-            super::save_xsave(base, mask);
+            super::save_xsave(base, mask, false);
             // «Ядро» затирает xmm0 (в реальном ядре без SSE этого не
             // бывает — симуляция чужой задачи).
             core::arch::asm!("pxor xmm0, xmm0", options(nostack));
@@ -498,6 +534,36 @@ mod tests {
             let got: u64;
             core::arch::asm!("movq {got}, xmm0", got = out(reg) got, options(nostack));
             assert_eq!(got, MARKER, "xmm0 не пережил свитч");
+        }
+    }
+
+    /// XSAVEOPT, as the switch uses it: xrstor from the area, a live
+    /// register changed, xsaveopt, another task's value, xrstor — the
+    /// change survives; an unchanged run (nothing modified since the
+    /// xrstor) also restores the same value.
+    #[test]
+    fn xsaveopt_roundtrip_preserves_xmm() {
+        if !std::arch::is_x86_feature_detected!("xsaveopt") {
+            return;
+        }
+        let mask = raw_cpuid::native_cpuid::cpuid_count(0x0D, 0).eax as u64 & 0b111;
+        #[repr(align(64))]
+        struct Area([u8; 4096]);
+        let area = Box::leak(Box::new(Area([0u8; 4096])));
+        let base = area.0.as_mut_ptr();
+        // SAFETY: as in the XSAVE test above.
+        unsafe {
+            super::restore_xsave(base, mask); // the task's run begins
+            core::arch::asm!("movq xmm0, {v}", v = in(reg) 0x1111u64, options(nostack));
+            super::save_xsave(base, mask, true);
+            core::arch::asm!("pxor xmm0, xmm0", options(nostack));
+            super::restore_xsave(base, mask);
+            super::save_xsave(base, mask, true); // nothing changed
+            core::arch::asm!("pxor xmm0, xmm0", options(nostack));
+            super::restore_xsave(base, mask);
+            let got: u64;
+            core::arch::asm!("movq {got}, xmm0", got = out(reg) got, options(nostack));
+            assert_eq!(got, 0x1111, "xmm0 survives xsaveopt");
         }
     }
 
@@ -527,7 +593,7 @@ mod tests {
         // SAFETY: кадр теста выровнен и обнулён.
         unsafe {
             super::restore_xsave(base, mask); // init-состояние в регистры
-            super::save_xsave(base, mask); // и обратно в кадр
+            super::save_xsave(base, mask, false); // и обратно в кадр
         }
         assert_eq!(fcw(base), 0x037F, "init-FCW в легаси-области кадра");
         assert_eq!(xstate_bv(base), 0, "init-компоненты: XSTATE_BV=0");
@@ -535,7 +601,7 @@ mod tests {
         // SAFETY: кадр валиден; xmm-регистры caller-saved.
         unsafe {
             core::arch::asm!("movq xmm0, {v}", v = in(reg) 1u64, options(nostack));
-            super::save_xsave(base, mask);
+            super::save_xsave(base, mask, false);
         }
         assert_ne!(xstate_bv(base), 0, "живое состояние обязано маркироваться");
     }

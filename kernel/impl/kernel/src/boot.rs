@@ -314,9 +314,10 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // кадры не выдаются, юзерский FPU-код умирает по фолт-контракту.
     let _fpu_mode = arch_x86::fpu::init_cpu();
     say(&alloc::format!(
-        "nomad kernel: fpu {} (кадр {} Б)",
+        "nomad kernel: fpu {} (кадр {} Б, xcr0={:#x})",
         arch_x86::fpu::describe(),
-        arch_x86::fpu::area_bytes()
+        arch_x86::fpu::area_bytes(),
+        arch_x86::fpu::components()
     ));
 
     // 6. Глобальные таблицы ядра.
