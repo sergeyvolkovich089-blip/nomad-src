@@ -1112,7 +1112,18 @@ impl<K: KernelSeam> FsServer<K> {
                     let end = (facts.off + facts.len).div_ceil(fs::FS_PAGE_SIZE)
                         * fs::FS_PAGE_SIZE;
                     let window_len = facts.len - offset;
-                    if let Ok(cap) = self.kernel.mint_ro_subwindow(facts.frame, start, end - start) {
+                    // An image snapshot carries EXEC when the module's
+                    // frame allows it; else the read-only window (the
+                    // loader then takes page grants for text).
+                    let len = end - start;
+                    let minted = if exec {
+                        self.kernel
+                            .mint_image_subwindow(facts.frame, start, len)
+                            .or_else(|_| self.kernel.mint_ro_subwindow(facts.frame, start, len))
+                    } else {
+                        self.kernel.mint_ro_subwindow(facts.frame, start, len)
+                    };
+                    if let Ok(cap) = minted {
                         return Reply { tag, status: fs::FS_OK, result0: window_len, result1: 0, window_cap: cap };
                     }
                 }

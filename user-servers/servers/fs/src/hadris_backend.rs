@@ -33,17 +33,43 @@ use crate::backend::{FsBackend, FsError, Kind, NodeId, NodeStat};
 /// carried (hadris asks a `'static` clock, the VFS hands time per call).
 pub struct MutationClock;
 
+#[cfg(not(test))]
 static NOW_MS: AtomicU64 = AtomicU64::new(0);
+
+// Host tests run in parallel threads, each its own "server": one shared
+// clock word let a neighbour's mutation stamp this test's file (the
+// flaky mtime assert, 2026-12-09). Per-thread there. NOTE: once srv-fs
+// runs per-volume workers, the target needs the same (a per-lane word).
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+std::thread_local! {
+    static NOW_MS: AtomicU64 = const { AtomicU64::new(0) };
+}
+
+fn now_store(ms: u64) {
+    #[cfg(not(test))]
+    NOW_MS.store(ms, Ordering::Relaxed);
+    #[cfg(test)]
+    NOW_MS.with(|w| w.store(ms, Ordering::Relaxed));
+}
+
+fn now_load() -> u64 {
+    #[cfg(not(test))]
+    return NOW_MS.load(Ordering::Relaxed);
+    #[cfg(test)]
+    return NOW_MS.with(|w| w.load(Ordering::Relaxed));
+}
 
 impl MutationClock {
     pub fn set(now_ms: u64) {
-        NOW_MS.store(now_ms, Ordering::Relaxed);
+        now_store(now_ms);
     }
 }
 
 impl Clock for MutationClock {
     fn now(&self) -> DateTime {
-        let ms = NOW_MS.load(Ordering::Relaxed);
+        let ms = now_load();
         DateTime::new((ms / 1000) as i64, (ms % 1000) as u32 * 1_000_000)
             .unwrap_or_else(|_| DateTime::from_unix_seconds(0).unwrap())
     }

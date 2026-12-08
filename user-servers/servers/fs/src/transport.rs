@@ -161,6 +161,12 @@ pub trait KernelSeam {
     /// `result0` = this read's n, READ_WINDOW's `result0` = the valid
     /// byte count) — dev's documented approach.
     fn mint_ro_subwindow(&mut self, frame: u64, byte_off: u64, len: u64) -> Result<u64, KernelError>;
+    /// The same window for an image snapshot: READ|MAP|EXEC|TRANSFER,
+    /// never WRITE or MINT (the page grant's rule). Unsupported by
+    /// default — the caller falls back to the read-only window.
+    fn mint_image_subwindow(&mut self, _frame: u64, _byte_off: u64, _len: u64) -> Result<u64, KernelError> {
+        Err(KernelError(0x101))
+    }
     /// Sends one completion to `ep` (the async BATCH plane): the
     /// standard reply shape, caps included. The Real adapter speaks a
     /// nomad channel's word train — four `IPC_SEND`s (one per data
@@ -235,6 +241,35 @@ pub struct RealKernel {
 }
 
 impl RealKernel {
+    fn subwindow(&mut self, frame: u64, byte_off: u64, len: u64, rights: Rights) -> Result<u64, KernelError> {
+        // MEM_SLICE_AT (2026-12-08) narrows by the offset inside the
+        // frame's own window — no physical base needed (the old gap).
+        // The slice keeps the frame's rights; the client's cap is a
+        // read-only mint of it, and the intermediate slice is closed
+        // (the mint keeps the slice's bounds).
+        let kind = self.kind_of(frame);
+        let slice = match nomad::mem::mem_slice_at(
+            nomad::caps::handle_of(frame),
+            kind,
+            byte_off as usize,
+            len as usize,
+        ) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(c) => return Err(err(c)),
+        };
+        let minted = nomad::cap::cap_mint(
+            slice,
+            CapKind::Ref,
+            rights,
+            0,
+        );
+        let _ = nomad::cap::cap_destroy(slice);
+        match minted {
+            SysResult::Ok(h) => Ok(h as u64),
+            SysResult::Err(c) => Err(err(c)),
+        }
+    }
+
     /// Armed with the birthright authorities (the tranche's
     /// `ROLE_SELF_AS` and `ROLE_POOL` — both conveyed references).
     pub fn new(as_cap: u64, pool: u64) -> Self {
@@ -438,32 +473,12 @@ impl KernelSeam for RealKernel {
     }
 
     fn mint_ro_subwindow(&mut self, frame: u64, byte_off: u64, len: u64) -> Result<u64, KernelError> {
-        // MEM_SLICE_AT (2026-12-08) narrows by the offset inside the
-        // frame's own window — no physical base needed (the old gap).
-        // The slice keeps the frame's rights; the client's cap is a
-        // read-only mint of it, and the intermediate slice is closed
-        // (the mint keeps the slice's bounds).
-        let kind = self.kind_of(frame);
-        let slice = match nomad::mem::mem_slice_at(
-            nomad::caps::handle_of(frame),
-            kind,
-            byte_off as usize,
-            len as usize,
-        ) {
-            SysResult::Ok(h) => CapHandle(h),
-            SysResult::Err(c) => return Err(err(c)),
-        };
-        let minted = nomad::cap::cap_mint(
-            slice,
-            CapKind::Ref,
-            Rights::READ.union(Rights::MAP).union(Rights::TRANSFER),
-            0,
-        );
-        let _ = nomad::cap::cap_destroy(slice);
-        match minted {
-            SysResult::Ok(h) => Ok(h as u64),
-            SysResult::Err(c) => Err(err(c)),
-        }
+        self.subwindow(frame, byte_off, len, Rights::READ.union(Rights::MAP).union(Rights::TRANSFER))
+    }
+
+    fn mint_image_subwindow(&mut self, frame: u64, byte_off: u64, len: u64) -> Result<u64, KernelError> {
+        let rights = Rights::READ.union(Rights::MAP).union(Rights::EXEC).union(Rights::TRANSFER);
+        self.subwindow(frame, byte_off, len, rights)
     }
 
     fn send(&mut self, ep: u64, data: &[u64; 4], caps: &[u64; 4]) -> Result<(), KernelError> {
