@@ -384,11 +384,14 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
             Box::new(NoKick),
         )
     });
-    // carbon-планировщик: частота CPU для списания бюджетов (кГц).
-    // До калибровки TSC — номинал платформы; уточняется tick'ом.
+    // carbon-планировщик: частота для списания бюджетов (кГц) — the
+    // measured TSC rate (2026-12-09; budgets are TSC cycles). It was a
+    // fixed 2 GHz. The LAPIC calibration below reuses the same value.
     // Кластер ОБЩИЙ (арена + L1 + доска advisor'а): shed/steal между
     // всеми CPU; каждому CPU — свой RunQueue за Mutex.
-    const CPU_KHZ: u32 = 2_000_000;
+    let tsc_hz = arch_x86::apic::tsc_hz_estimate();
+    arch_x86::apic::TSC_HZ.store(tsc_hz, Ordering::Release);
+    let cpu_khz: u32 = (tsc_hz / 1000).min(u32::MAX as u64) as u32;
     CPU_COUNT.store(core_count, Ordering::Release);
     // Шаг 15: число CPU для TLB-shootdown (IPI-маска/барьер). BSP в
     // online-маске с рождения (статик); каждый AP — см. ap_init (5.5).
@@ -431,12 +434,12 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     ksync::set_relax_hook(arch_x86::tlb::service_pending);
     {
         let mut qs: Vec<Mutex<RunQueue>> = Vec::new();
-        let (mut rq0, _cluster) = RunQueue::new_shared(0, CPU_KHZ);
+        let (mut rq0, _cluster) = RunQueue::new_shared(0, cpu_khz);
         rq0.bind_registry(4096);
         qs.push(Mutex::new(*rq0));
         for cpu in 1..core_count {
             let cluster = qs[0].lock().cluster();
-            let mut rq = RunQueue::new_in_cluster(cluster, cpu as u8, CPU_KHZ);
+            let mut rq = RunQueue::new_in_cluster(cluster, cpu as u8, cpu_khz);
             rq.bind_registry(4096);
             qs.push(Mutex::new(*rq));
         }
@@ -772,8 +775,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         arch_x86::ioapic::init(bi.ioapic_phys, hhdm_view);
     }
     // Калибровка таймера LAPIC по TSC (boot-задержка ~10мс).
-    let tsc_hz = arch_x86::apic::tsc_hz_estimate();
-    arch_x86::apic::TSC_HZ.store(tsc_hz, Ordering::Release);
+    let tsc_hz = arch_x86::apic::TSC_HZ.load(Ordering::Acquire);
     _lapic.calibrate(tsc_hz);
     say(&alloc::format!(
         "nomad kernel: apic ok: lapic={:#x} ioapic={:#x} bus={}_Гц tsc={}_МГц",

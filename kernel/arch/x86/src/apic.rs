@@ -362,26 +362,96 @@ impl OneShotTimer for LapicTimer {
 
 // ---------- Инициализация ----------
 
-/// Оценка частоты TSC: CPUID 0x16 (заведомо есть на QEMU `-cpu max`),
-/// fallback — CPUID 0x15 (core/crystal), крайний случай — 2ГГц
-/// (консервативно; калибровка уточнит относительные шкалы, а не TSC).
+/// TSC frequency (2026-12-09, measured rather than guessed). In order:
+/// CPUID 0x15 when it names the crystal (exact); a measurement against
+/// the PIT (1.193182 MHz, on every PC and every hypervisor); CPUID
+/// 0x16, the nominal base frequency, which is not the TSC rate on every
+/// part; 2 GHz last. Before, 0x16 came first and its absence (most AMD
+/// parts, many hypervisors) meant a fixed 2 GHz: every deadline and
+/// scheduler budget scaled by the error.
 pub fn tsc_hz_estimate() -> u64 {
     use raw_cpuid::CpuId;
     let cpu = CpuId::new();
+    if let Some(hz) = cpu.get_tsc_info().and_then(|t| t.tsc_frequency()) {
+        if plausible_tsc_hz(hz) {
+            return hz;
+        }
+    }
+    if let Some(hz) = pit_calibrate_tsc() {
+        return hz;
+    }
     if let Some(psf) = cpu.get_processor_frequency_info() {
         let mhz = psf.processor_base_frequency();
         if mhz > 0 {
             return mhz as u64 * 1_000_000;
         }
     }
-    if let Some(tsf) = cpu.get_tsc_info() {
-        if let Some(hz) = tsf.tsc_frequency() {
-            if hz > 0 {
-                return hz;
-            }
-        }
-    }
     2_000_000_000
+}
+
+/// A TSC rate a real machine could have: 100 MHz to 20 GHz.
+fn plausible_tsc_hz(hz: u64) -> bool {
+    (100_000_000..=20_000_000_000).contains(&hz)
+}
+
+/// The PIT's input clock, Hz.
+const PIT_HZ: u64 = 1_193_182;
+
+/// TSC ticks over `PIT_HZ / 100` PIT periods (10 ms), three runs, the
+/// shortest kept: an SMI or a host preemption only ever lengthens a run.
+/// PIT channel 2, gated by port 0x61 with the speaker off, in mode 0:
+/// OUT2 (bit 5 of 0x61) rises when the count reaches zero. None when
+/// OUT2 never rises (no PIT) or the result is implausible.
+#[cfg(not(test))]
+fn pit_calibrate_tsc() -> Option<u64> {
+    use x86_64::instructions::port::Port;
+    const COUNT: u64 = PIT_HZ / 100;
+    /// Ticks after which a run is abandoned: 1 s at 20 GHz.
+    const GIVE_UP: u64 = 20_000_000_000;
+    let mut gate: Port<u8> = Port::new(0x61);
+    let mut cmd: Port<u8> = Port::new(0x43);
+    let mut ch2: Port<u8> = Port::new(0x42);
+    let mut best = u64::MAX;
+    for _ in 0..3 {
+        // SAFETY: the PIT and port 0x61 belong to the kernel at boot; no
+        // driver has been started yet.
+        let delta = unsafe {
+            let g = gate.read();
+            gate.write((g & !0x02) | 0x01); // gate on, speaker off
+            cmd.write(0b1011_0000); // channel 2, lo/hi, mode 0, binary
+            ch2.write((COUNT & 0xFF) as u8);
+            ch2.write((COUNT >> 8) as u8);
+            let t0 = rdtsc();
+            loop {
+                let now = rdtsc();
+                if gate.read() & 0x20 != 0 {
+                    break now - t0;
+                }
+                if now - t0 > GIVE_UP {
+                    return None;
+                }
+            }
+        };
+        best = best.min(delta);
+    }
+    let hz = best * 100;
+    plausible_tsc_hz(hz).then_some(hz)
+}
+
+/// Host tests: no PIT.
+#[cfg(test)]
+fn pit_calibrate_tsc() -> Option<u64> {
+    None
+}
+
+#[cfg(not(test))]
+fn rdtsc() -> u64 {
+    // SAFETY: rdtsc has no side effects; lfence keeps it from running
+    // ahead of the port read before it.
+    unsafe {
+        core::arch::x86_64::_mm_lfence();
+        core::arch::x86_64::_rdtsc()
+    }
 }
 
 /// Поднять LAPIC: MMIO-база из bootinfo, маска локальных линий, SIVR.
