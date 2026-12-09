@@ -553,7 +553,13 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
         let end = va.checked_add(len).ok_or(SysError::Map(MapError::OutOfRegion))?;
         let batch_bytes = ANON_BATCH * PAGE_BYTES;
-        if len > batch_bytes {
+        // More than one batch (the batches end on 2 MiB boundaries, so a
+        // short range across one is two): check the whole range first,
+        // a refusal must come before any batch is gone. A split refused
+        // for want of a frame (a 2 MiB leaf cut at either end) can still
+        // stop a later batch: the earlier ones stay unmapped, the
+        // registry agrees, the caller sees `OutOfMemory`.
+        if len > batch_bytes || va / LEAF_SPAN != (end - 1) / LEAF_SPAN {
             let mapped = self.procs.with_process_ref(owner, |p| p.range_mapped(va, len))?;
             if !mapped {
                 return Err(SysError::Map(MapError::NotMapped));
@@ -1453,6 +1459,21 @@ mod tests {
         }
         assert_eq!(c.env.pools.available(pool_obj), Some(64), "бюджет пула вернулся целиком");
         assert_eq!(group_mem(&c), mem_before);
+        assert_eq!(anon_bytes(&c, c.pid), 0);
+    }
+
+    /// A short unmap across a 2 MiB boundary runs as two batches: a hole
+    /// in the second is refused before the first goes.
+    #[test]
+    fn mem_unmap_across_a_batch_boundary_is_all_or_nothing() {
+        let c = setup();
+        let (_pool_obj, pool) = new_pool(&c, 4);
+        let at = VA + LEAF_SPAN - PAGE;
+        assert_eq!(anon(&c, pool, at, 1, rw()), 0);
+        assert_eq!(err(&c, abi::SYS_MEM_UNMAP, [c.aspace, abi::CAP_KIND_OWNED, at, 2 * PAGE, 0, 0]), code::MAP_NOT_MAPPED);
+        assert_eq!(anon_bytes(&c, c.pid), PAGE, "the first batch's page is still there");
+        assert_eq!(anon(&c, pool, at + PAGE, 1, rw()), 0);
+        assert_eq!(ok(&c, abi::SYS_MEM_UNMAP, [c.aspace, abi::CAP_KIND_OWNED, at, 2 * PAGE, 0, 0]), 0);
         assert_eq!(anon_bytes(&c, c.pid), 0);
     }
 
