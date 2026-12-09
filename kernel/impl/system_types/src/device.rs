@@ -259,6 +259,28 @@ impl DmaTable {
         self.slots.lock(index)?.take()
     }
 
+    /// Remove every mapping into `device_obj`'s domain (its device is
+    /// retired), handing each record to `f` with its object id. The
+    /// caller holds the domains lock, so no `DMA_MAP` can insert a new
+    /// record for the device meanwhile. Returns how many were removed.
+    pub fn drain_device(
+        &self,
+        device_obj: usize,
+        mut f: impl FnMut(usize, DmaRecord),
+    ) -> usize {
+        let mut n = 0;
+        self.slots.for_each_live(|g| {
+            if g.as_ref().is_some_and(|r| r.device_obj == device_obj) {
+                let object_id = Self::dma_object_id(g.index());
+                if let Some(r) = g.take() {
+                    f(object_id, r);
+                    n += 1;
+                }
+            }
+        });
+        n
+    }
+
     /// Сколько слотов когда-либо выдано (фронтир).
     pub fn allocated(&self) -> usize {
         self.slots.frontier()
@@ -351,6 +373,25 @@ mod tests {
         let removed = d.remove(obj).unwrap();
         assert_eq!(removed.frame_obj, 9);
         assert!(d.get(obj).is_none(), "double-unmap не находит запись");
+    }
+
+    #[test]
+    fn drain_device_takes_only_that_device() {
+        let d = DmaTable::new(8);
+        let rec = |dev, frame| DmaRecord { device_obj: dev, frame_obj: frame, iova: 0x1000, len: 4096 };
+        let a = d.insert(rec(7, 1)).unwrap();
+        let b = d.insert(rec(7, 2)).unwrap();
+        let c = d.insert(rec(8, 1)).unwrap();
+        let mut seen = alloc::vec::Vec::new();
+        assert_eq!(d.drain_device(7, |id, r| seen.push((id, r.frame_obj))), 2);
+        seen.sort_unstable();
+        let mut want = alloc::vec![(a, 1), (b, 2)];
+        want.sort_unstable();
+        assert_eq!(seen, want);
+        assert!(d.get(a).is_none() && d.get(b).is_none());
+        assert!(d.get(c).is_some());
+        assert!(d.maps_frame(1) && !d.maps_frame(2));
+        assert_eq!(d.drain_device(7, |_, _| {}), 0);
     }
 
     #[test]

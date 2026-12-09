@@ -101,6 +101,12 @@ pub trait DmaBridge {
     ) -> Result<system_types::traits::vm::PhysicalAddress, IommuError>;
     /// Окно IOVA для арены.
     fn iova_window(&self) -> (DmaAddress, usize);
+    /// Detach the device from `domain` (its owner died): the device's
+    /// requests are blocked from now on, and the domain's translation
+    /// caches (IOTLB, paging-structure caches) are invalidated
+    /// synchronously — after the call no cached translation of the
+    /// domain can reach memory, so its pages may go back to a pool.
+    fn detach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError>;
 
     // ---------- Шаг 25: MSI-X (линии домена MSI + IRTE бэкенда) ----------
 
@@ -250,6 +256,125 @@ impl DmaState {
             msi: MsiLines::new(),
         }
     }
+
+    /// Break one mapping by object id (DMA_UNMAP, rollback, the death
+    /// of its owner): domain unmap + IOTLB invalidation through the
+    /// bridge (synchronous), IOVA back to the arena. `None` — no such
+    /// mapping (already gone: double unmap, or its device retired).
+    pub fn retire_mapping(&self, object_id: usize) -> Option<DmaRecord> {
+        let rec = self.mappings.remove(object_id)?;
+        let mut domains = self.domains.lock();
+        if let Some((_, dd)) = domains.iter_mut().find(|(o, _)| *o == rec.device_obj) {
+            match self.bridge.unmap(dd.domain.as_mut(), DmaAddress::new(rec.iova), rec.len) {
+                Ok(_) => {
+                    let _ = dd.arena.free(DmaAddress::new(rec.iova));
+                }
+                Err(_) => {
+                    // Not proven unreachable (entry or invalidation
+                    // failed): keep an ownerless record so the frame
+                    // stays pinned (`maps_frame`) and the IOVA stays
+                    // taken; retiring the device clears it.
+                    let _ = self.mappings.insert(rec);
+                    return Some(rec);
+                }
+            }
+        }
+        self.devices.bump_mappings(rec.device_obj, -1);
+        Some(rec)
+    }
+
+    /// The DMA a dead process leaves behind (kill path, 2026-12-09):
+    /// its devices are retired ([`Self::retire_device`]: detach, every
+    /// mapping into their domains dropped), then its own mappings into
+    /// devices it did not own are broken ([`Self::retire_mapping`]).
+    /// When this returns no device reaches the dead process's frames
+    /// through a mapping it owned — `DmaTable::maps_frame` answers for
+    /// what others still map. The caller revokes foreign references
+    /// first (no new resolve of the dead objects).
+    pub fn retire_dead_owner<A: Arch>(&self, gone: &system_types::task::Process<A>) -> DeadDma {
+        let mut out = DeadDma::default();
+        for oid in gone.owned_object_ids::<DeviceKObj>() {
+            match self.retire_device(oid) {
+                Ok(n) => {
+                    out.devices += 1;
+                    out.mappings += n;
+                }
+                Err(DmaSysError::Device(_)) => {} // already gone
+                Err(_) => out.stuck += 1,
+            }
+        }
+        for oid in gone.owned_object_ids::<DmaMappingKObj>() {
+            if self.retire_mapping(oid).is_some() {
+                out.mappings += 1;
+            }
+        }
+        out
+    }
+
+    /// Retire a device whose owner died (2026-12-09). Under the
+    /// domains lock, in this order:
+    ///
+    /// 1. detach through the bridge — context cleared, the domain's
+    ///    translation caches invalidated synchronously: from here the
+    ///    device reaches no page through this domain;
+    /// 2. the record goes (its BDF can be registered again — a
+    ///    restarted driver);
+    /// 3. every mapping into the domain is dropped — whoever owns it:
+    ///    a process holding a REF to the device may have mapped too.
+    ///    The page entries are cleared without a flush each: the
+    ///    device is already detached and the caches flushed.
+    ///
+    /// A `DMA_MAP`/`DMA_ATTACH` that resolved the device before the
+    /// record went either finished before us (we see its work) or
+    /// finds no domain/record after us. After `Ok` the frames the
+    /// device mapped may go back to their pools. On a bridge failure
+    /// nothing changes (`Err`): the mappings stay recorded, so their
+    /// frames stay allocated — never handed out while a device might
+    /// still write them.
+    ///
+    /// `Ok(n)` — mappings torn down. Their capabilities stay with their
+    /// holders as dead handles: `DMA_ADDRESS` answers `DMA_NOT_MAPPED`,
+    /// `DMA_UNMAP` succeeds as a double unmap.
+    pub fn retire_device(&self, device_obj: usize) -> Result<usize, DmaSysError> {
+        let mut domains = self.domains.lock();
+        let rec = self
+            .devices
+            .get(device_obj)
+            .ok_or(DmaSysError::Device(DeviceError::NoSuchDevice(device_obj)))?;
+        let pos = domains.iter().position(|(o, _)| *o == device_obj);
+        if let Some(pos) = pos {
+            let (_, dd) = &mut domains[pos];
+            self.bridge
+                .detach(rec.device_id, dd.domain.as_mut())
+                .map_err(DmaSysError::Iommu)?;
+        }
+        let _ = self.devices.remove(device_obj);
+        let Some(pos) = pos else {
+            // Never attached: no domain, hence no mappings.
+            return Ok(self.mappings.drain_device(device_obj, |_, _| {}));
+        };
+        let (_, mut dd) = domains.swap_remove(pos);
+        let n = self.mappings.drain_device(device_obj, |_, r| {
+            let _ = dd.domain.unmap(DmaAddress::new(r.iova), r.len);
+        });
+        drop(domains);
+        // The domain object goes; the backend keeps its tables (they
+        // are never reused while a cache could still name them).
+        drop(dd);
+        Ok(n)
+    }
+}
+
+/// What [`DmaState::retire_dead_owner`] tore down.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DeadDma {
+    /// Devices retired (detached, records removed).
+    pub devices: usize,
+    /// Mappings broken (into retired devices and the owner's own).
+    pub mappings: usize,
+    /// Devices the bridge failed to detach: left as they were, their
+    /// mappings stay recorded and their frames stay allocated.
+    pub stuck: usize,
 }
 
 /// Код ABI ошибок DMA/устройств (полоса 900..=999 — новая).
@@ -449,6 +574,12 @@ impl<'a, A: Arch> Syscall<'a, A> {
         if domains.iter().any(|(o, _)| *o == obj) {
             return Err(SysError::Dma(dma_code::DMA_ALREADY_ATTACHED));
         }
+        // Re-check under the domains lock: the device may have been
+        // retired (its owner died) since it was resolved above — a
+        // domain attached now would outlive the record.
+        if dma.devices.get(obj).is_none() {
+            return Err(SysError::Dma(dma_code::DEVICE_NOT_FOUND));
+        }
         crate::trace_point("attach: арена");
         let (base, len) = dma.bridge.iova_window();
         let mut arena = IovaArena::new(base.as_usize() as u64, len as u64);
@@ -529,7 +660,10 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 SysError::Dma(dma_code_of(e))
             })?;
         dma.devices.bump_mappings(dev_obj, 1);
-        let inserted = self.procs.with_process(ctx.proc, |p| {
+        // The rollback below (`dma_unmap_record`) takes the domains lock
+        // itself: a spinlock held here would deadlock this CPU.
+        drop(domains);
+        let inserted =self.procs.with_process(ctx.proc, |p| {
             p.insert_owned::<DmaMappingKObj>(CapabilityData::new(object_id))
         });
         match inserted {
@@ -547,18 +681,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
 
     /// Внутренний разрыв мапы по object id (общий путь unmap/отвката).
     fn dma_unmap_record(&self, dma: &DmaState, object_id: usize) -> Option<DmaRecord> {
-        let rec = dma.mappings.remove(object_id)?;
-        let mut domains = dma.domains.lock();
-        if let Some((_, dd)) = domains.iter_mut().find(|(o, _)| *o == rec.device_obj) {
-            let _ = dma.bridge.unmap(
-                dd.domain.as_mut(),
-                DmaAddress::new(rec.iova),
-                rec.len,
-            );
-            let _ = dd.arena.free(DmaAddress::new(rec.iova));
-        }
-        dma.devices.bump_mappings(rec.device_obj, -1);
-        Some(rec)
+        dma.retire_mapping(object_id)
     }
 
     /// `DMA_ADDRESS(map_handle, kind) -> iova`.
@@ -717,6 +840,10 @@ mod tests {
     struct MockDomainState {
         entries: Vec<(u64, u64, u64, DmaFlags)>, // (iova, len, phys, flags)
         unmaps: Vec<(u64, u64)>,
+        /// The bridge detached the device (context cleared + flush).
+        detached: bool,
+        /// Entries cleared after the detach (no flush each needed).
+        unmapped_after_detach: usize,
     }
 
     struct MockDomain {
@@ -751,6 +878,9 @@ mod tests {
                 .ok_or(IommuError::NotMapped)?;
             let (_, _, phys, _) = st.entries.remove(idx);
             st.unmaps.push((iova.as_usize() as u64, len as u64));
+            if st.detached {
+                st.unmapped_after_detach += 1;
+            }
             Ok(PhysicalAddress::new(phys as usize))
         }
         fn translate(&self, iova: DmaAddress) -> Option<(PhysicalAddress, DmaFlags)> {
@@ -768,6 +898,18 @@ mod tests {
     struct MockBridge {
         domains_created: AtomicUsizeLike,
         maps: Arc<Mutex<Vec<(u64, u64, u64)>>>,
+        obs: Arc<Mutex<Obs>>,
+    }
+
+    /// What the mock bridge saw of domains and detaches.
+    #[derive(Default)]
+    struct Obs {
+        /// (device, domain state) per attach.
+        domains: Vec<(u32, Arc<Mutex<MockDomainState>>)>,
+        /// Devices detached, in order.
+        detached: Vec<u32>,
+        /// Make `detach` fail (a broken IOMMU).
+        fail_detach: bool,
     }
 
     type AtomicUsizeLike = core::sync::atomic::AtomicUsize;
@@ -779,6 +921,7 @@ mod tests {
                 Self {
                     domains_created: AtomicUsizeLike::new(0),
                     maps: maps.clone(),
+                    obs: Arc::new(Mutex::new(Obs::default())),
                 },
                 maps,
             )
@@ -791,9 +934,9 @@ mod tests {
         }
         fn attach_new_domain(&self, _dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
             self.domains_created.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            Ok(Box::new(MockDomain {
-                state: Arc::new(Mutex::new(MockDomainState::default())),
-            }))
+            let state = Arc::new(Mutex::new(MockDomainState::default()));
+            self.obs.lock().domains.push((_dev.as_u32(), state.clone()));
+            Ok(Box::new(MockDomain { state }))
         }
         fn map(
             &self,
@@ -817,6 +960,19 @@ mod tests {
         fn iova_window(&self) -> (DmaAddress, usize) {
             (DmaAddress::new(0x10_0000), 1 << 32) // окно 4Г от 1М
         }
+        fn detach(&self, dev: DeviceId, _domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
+            let mut obs = self.obs.lock();
+            if obs.fail_detach {
+                return Err(IommuError::NotSupported);
+            }
+            obs.detached.push(dev.as_u32());
+            for (d, st) in obs.domains.iter() {
+                if *d == dev.as_u32() {
+                    st.lock().detached = true;
+                }
+            }
+            Ok(())
+        }
     }
 
     /// Окружение с DMA-подсистемой на мок-бэкенде.
@@ -826,6 +982,7 @@ mod tests {
         task: system_types::task::TaskId,
         dma: DmaState,
         maps: Arc<Mutex<Vec<(u64, u64, u64)>>>,
+        obs: Arc<Mutex<Obs>>,
         /// Хендл owned-капа видового ECAM-спана (гейт п.12); 0 — окна
         /// нет (dma_setup_window(None)).
         ecam_cap: usize,
@@ -878,6 +1035,7 @@ mod tests {
             })
             .unwrap_or(0);
         let (bridge, maps) = MockBridge::new();
+        let obs = bridge.obs.clone();
         let dma = DmaState::new(Box::new(bridge), ecam);
         DmaCtx {
             env,
@@ -885,17 +1043,27 @@ mod tests {
             task,
             dma,
             maps,
+            obs,
             ecam_cap,
         }
     }
 
     impl DmaCtx {
         fn call(&self, number: usize, args: [usize; 6]) -> usize {
+            self.call_as(self.task, self.pid, number, args)
+        }
+        fn call_as(
+            &self,
+            task: system_types::task::TaskId,
+            pid: system_types::task::ProcessId,
+            number: usize,
+            args: [usize; 6],
+        ) -> usize {
             let sc = self
                 .env
                 .syscall()
                 .with_dma(&self.dma);
-            let ctx = self.env.ctx(self.task, self.pid);
+            let ctx = self.env.ctx(task, pid);
             let mut f = frame(number, args);
             assert_eq!(
                 sc.dispatch(&ctx, &mut f, &mut self.env.queue.lock()),
@@ -1117,6 +1285,211 @@ mod tests {
         );
         let iova2 = c.ok(abi::SYS_DMA_ADDRESS, [map2, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
         assert_eq!(iova2, iova, "арена вернула тот же диапазон (first-fit)");
+    }
+
+
+    // ---------- Death of a DMA owner (2026-12-09) ----------
+
+    /// A second process with its own task and a MAP reference to the
+    /// first process's device (srv-dev hands devices to drivers so).
+    fn peer_with_device_ref(
+        c: &DmaCtx,
+        dev: usize,
+    ) -> (system_types::task::TaskId, system_types::task::ProcessId, usize) {
+        let peer = c.env.procs.create(Process::new()).unwrap();
+        let task = c.env.spawn_running(peer, 10);
+        let src = CapId::<DeviceKObj>::new(system_types::task::cap_handle_index(dev));
+        let r = c
+            .env
+            .procs
+            .with_two_processes(c.pid, peer, |from, to| {
+                Process::grant_reference::<DeviceKObj>(src, from, to, Rights::MAP, None)
+            })
+            .unwrap()
+            .unwrap();
+        (task, peer, r.handle())
+    }
+
+    /// A frame owned by `pid` (pool + MEM_ALLOC as that process).
+    fn frame_of(c: &DmaCtx, task: system_types::task::TaskId, pid: system_types::task::ProcessId) -> usize {
+        let pool_obj = c.env.seed_pool(1024, MAX_ORDER);
+        let pool = c
+            .env
+            .procs
+            .with_process(pid, |p| {
+                p.insert_owned::<MemoryPoolKObj>(CapabilityData::new(pool_obj))
+                    .unwrap()
+                    .handle()
+            })
+            .unwrap();
+        let v = c.call_as(task, pid, abi::SYS_MEM_ALLOC, [pool, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert_eq!(decode_error(v), None);
+        v
+    }
+
+    fn mapped_frames(c: &DmaCtx, pid: system_types::task::ProcessId) -> Vec<usize> {
+        c.env
+            .procs
+            .with_process(pid, |p| p.owned_object_ids::<DmaMappingKObj>())
+            .unwrap()
+            .into_iter()
+            .map(|m| c.dma.mappings.get(m).unwrap().frame_obj)
+            .collect()
+    }
+
+    /// The driver that registered a device dies: the device is detached
+    /// (one flush), every mapping into its domain goes — its own and a
+    /// peer's made through a REF — before anything else; the frames are
+    /// no longer DMA-pinned, the BDF can be registered again, and the
+    /// peer's dead handles answer honestly.
+    #[test]
+    fn dead_device_owner_detaches_and_drops_every_mapping() {
+        let c = dma_setup();
+        let dev = c.ok(
+            abi::SYS_DEVICE_REGISTER,
+            [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0],
+        );
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let fr = c.seed_frame();
+        c.ok(
+            abi::SYS_DMA_MAP,
+            [dev, abi::CAP_KIND_OWNED, fr, abi::CAP_KIND_OWNED, RW, 0],
+        );
+        let (ptask, peer, pdev) = peer_with_device_ref(&c, dev);
+        let pfr = frame_of(&c, ptask, peer);
+        let pmap = c.call_as(
+            ptask,
+            peer,
+            abi::SYS_DMA_MAP,
+            [pdev, abi::CAP_KIND_REF, pfr, abi::CAP_KIND_OWNED, RW, 0],
+        );
+        assert_eq!(decode_error(pmap), None);
+        let frames: Vec<usize> = mapped_frames(&c, c.pid)
+            .into_iter()
+            .chain(mapped_frames(&c, peer))
+            .collect();
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|f| c.dma.mappings.maps_frame(*f)));
+
+        let dead = c
+            .env
+            .procs
+            .with_process(c.pid, |p| c.dma.retire_dead_owner(p))
+            .unwrap();
+        assert_eq!(dead, DeadDma { devices: 1, mappings: 2, stuck: 0 });
+
+        let obs = c.obs.lock();
+        assert_eq!(obs.detached, [0x0010]);
+        let st = obs.domains[0].1.lock();
+        assert!(st.entries.is_empty(), "no page of the domain is left mapped");
+        assert_eq!(st.unmapped_after_detach, 2, "entries cleared after the detach");
+        drop(st);
+        drop(obs);
+        assert!(frames.iter().all(|f| !c.dma.mappings.maps_frame(*f)));
+        assert!(c.dma.domains.lock().is_empty());
+
+        // The peer's handles are dead, not someone else's.
+        assert_eq!(
+            decode_error(c.call_as(ptask, peer, abi::SYS_DMA_ADDRESS, [pmap, abi::CAP_KIND_OWNED, 0, 0, 0, 0])),
+            Some(crate::syserr::code::DMA_NOT_MAPPED)
+        );
+        assert_eq!(
+            decode_error(c.call_as(ptask, peer, abi::SYS_DMA_UNMAP, [pmap, abi::CAP_KIND_OWNED, 0, 0, 0, 0])),
+            None,
+            "unmap of a retired mapping is a double unmap"
+        );
+        assert!(decode_error(c.call_as(
+            ptask,
+            peer,
+            abi::SYS_DMA_ATTACH,
+            [pdev, abi::CAP_KIND_REF, 0, 0, 0, 0],
+        ))
+        .is_some());
+        // A restarted driver registers the BDF again.
+        c.ok(
+            abi::SYS_DEVICE_REGISTER,
+            [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0],
+        );
+    }
+
+    /// A driver that mapped through a REF dies: only its mappings go
+    /// (each unmapped with its flush), the device and the owner's
+    /// mappings stay.
+    #[test]
+    fn dead_ref_holder_drops_only_its_mappings() {
+        let c = dma_setup();
+        let dev = c.ok(
+            abi::SYS_DEVICE_REGISTER,
+            [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0],
+        );
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let fr = c.seed_frame();
+        let map = c.ok(
+            abi::SYS_DMA_MAP,
+            [dev, abi::CAP_KIND_OWNED, fr, abi::CAP_KIND_OWNED, RW, 0],
+        );
+        let (ptask, peer, pdev) = peer_with_device_ref(&c, dev);
+        let pfr = frame_of(&c, ptask, peer);
+        let pmap = c.call_as(
+            ptask,
+            peer,
+            abi::SYS_DMA_MAP,
+            [pdev, abi::CAP_KIND_REF, pfr, abi::CAP_KIND_OWNED, RW, 0],
+        );
+        assert_eq!(decode_error(pmap), None);
+        let pframe = mapped_frames(&c, peer)[0];
+
+        let dead = c
+            .env
+            .procs
+            .with_process(peer, |p| c.dma.retire_dead_owner(p))
+            .unwrap();
+        assert_eq!(dead, DeadDma { devices: 0, mappings: 1, stuck: 0 });
+        assert!(!c.dma.mappings.maps_frame(pframe));
+        let obs = c.obs.lock();
+        assert!(obs.detached.is_empty(), "the device lives on");
+        assert_eq!(obs.domains[0].1.lock().entries.len(), 1);
+        drop(obs);
+        c.ok(abi::SYS_DMA_ADDRESS, [map, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+    }
+
+    /// The bridge cannot detach (broken IOMMU): the device is left as
+    /// it was — the peer's mapping stays recorded, so its frame stays
+    /// pinned, and the record stays.
+    #[test]
+    fn failed_detach_keeps_frames_pinned() {
+        let c = dma_setup();
+        let dev = c.ok(
+            abi::SYS_DEVICE_REGISTER,
+            [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0],
+        );
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let (ptask, peer, pdev) = peer_with_device_ref(&c, dev);
+        let pfr = frame_of(&c, ptask, peer);
+        let pmap = c.call_as(
+            ptask,
+            peer,
+            abi::SYS_DMA_MAP,
+            [pdev, abi::CAP_KIND_REF, pfr, abi::CAP_KIND_OWNED, RW, 0],
+        );
+        assert_eq!(decode_error(pmap), None);
+        let pframe = mapped_frames(&c, peer)[0];
+        c.obs.lock().fail_detach = true;
+        let dead = c
+            .env
+            .procs
+            .with_process(c.pid, |p| c.dma.retire_dead_owner(p))
+            .unwrap();
+        assert_eq!(dead, DeadDma { devices: 0, mappings: 0, stuck: 1 });
+        assert!(c.dma.mappings.maps_frame(pframe));
+        assert_eq!(c.obs.lock().domains[0].1.lock().entries.len(), 1);
+        assert_eq!(c.dma.domains.lock().len(), 1);
+        let dev_obj = c
+            .env
+            .procs
+            .with_process(c.pid, |p| p.owned_object_ids::<DeviceKObj>())
+            .unwrap()[0];
+        assert!(c.dma.devices.get(dev_obj).is_some());
     }
 
     #[test]

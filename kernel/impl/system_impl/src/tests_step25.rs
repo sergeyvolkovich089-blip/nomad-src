@@ -356,6 +356,13 @@ impl DmaBridge for MsiBridge {
     > {
         unreachable!("MSI-тесты анмап не делают")
     }
+    fn detach(
+        &self,
+        _dev: DeviceId,
+        _domain: &mut dyn system_types::traits::iommu::IommuDomain,
+    ) -> Result<(), system_types::traits::iommu::IommuError> {
+        unreachable!("MSI-тесты домены не поднимают")
+    }
     fn iova_window(&self) -> (system_types::traits::iommu::DmaAddress, usize) {
         (system_types::traits::iommu::DmaAddress::new(0x10_0000), 1 << 32)
     }

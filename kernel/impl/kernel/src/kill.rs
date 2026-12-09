@@ -324,6 +324,10 @@ fn teardown_dead_impl<A>(
                             // получателя), ждущие просыпаются, слоты и
                             // очереди возвращаются в таблицы.
                             retire_owned_objects(&gone, owner, procs, cpu, reg, nt, queue);
+                            // 2026-12-09: its devices and DMA mappings —
+                            // IOMMU unmap + invalidation now, long before
+                            // `dead_frames` below hands frames back.
+                            retire_dead_dma(&gone, owner, procs);
                             // PROCS (шаг 22): процесс покинул группу — квота
                             // вернулась по полю группы умершего.
                             if let Some(g) = gone.group()
@@ -537,6 +541,43 @@ fn release_orphans(orphans: &[system_types::unmap::Orphan]) {
             o,
             fence,
         );
+    }
+}
+
+/// The DMA a dead process leaves (2026-12-09): devices it registered
+/// are retired — foreign REFs revoked, the device detached with a
+/// synchronous domain-wide invalidation, every mapping into its domain
+/// dropped (also those a REF holder made) — and its own mappings into
+/// other devices are unmapped with their IOTLB flush. Runs before
+/// `dead_frames`: a frame goes back to a pool only once no device can
+/// reach it (what others still map stays pinned by `maps_frame`).
+/// References to the dead mappings are not swept: their records are
+/// gone, and a generation-checked id never resolves to a new one.
+fn retire_dead_dma<P: Arch>(
+    gone: &system_types::task::Process<P>,
+    owner: ProcessId,
+    procs: &system_types::process_table::ProcessTable<P>,
+) {
+    use system_types::kobject::DeviceKObj;
+    let Some(dma) = crate::boot::DMA.get() else {
+        return;
+    };
+    for oid in gone.owned_object_ids::<DeviceKObj>() {
+        let _ = revoke_refs_of_dead_owner(procs, DeviceKObj::OBJID, oid);
+    }
+    let dead = dma.retire_dead_owner(gone);
+    if dead == system_impl::dma::DeadDma::default() {
+        return;
+    }
+    ktrace!(
+        "kill: процесс {owner:?} — DMA: устройств {}, мап {}, не отвязано {}",
+        dead.devices, dead.mappings, dead.stuck
+    );
+    if dead.stuck != 0 {
+        crate::boot::trace(&alloc::format!(
+            "kill: {owner:?} — IOMMU не отвязал устройств: {} (их кадры остаются занятыми)",
+            dead.stuck
+        ));
     }
 }
 

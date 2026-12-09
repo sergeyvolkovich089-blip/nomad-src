@@ -316,6 +316,16 @@ impl<B: FlushHost + IommuBackend + MsiController + 'static> DmaBridge for Backen
         (DmaAddress::new(0x1000), 1 << 47)
     }
 
+    fn detach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
+        // Context (VT-d: + context-cache invalidation; AMD-Vi: DTE V=0),
+        // then the domain's IOTLB and paging-structure caches — both
+        // synchronous (QI wait / completion wait), so on return no
+        // cached translation of the domain is left.
+        self.backend.detach(dev)?;
+        let (base, len) = self.iova_window();
+        self.backend.flush_unmap(domain, base, len)
+    }
+
     // ---------- Шаг 25: MSI-X ----------
 
     fn alloc_msi(
