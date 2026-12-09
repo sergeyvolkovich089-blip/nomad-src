@@ -445,6 +445,16 @@ impl X86Vm {
                 table[PageTableIndex::new(i as u16)].set_unused();
             }
         }
+        // 2.5 (2026-12-09) Another CPU may still have this root in CR3 —
+        //     an idle CPU keeps the last task's. It leaves for the kernel
+        //     root before the root and the tables go back to the pool; if
+        //     one does not answer in time, they leak instead.
+        if !crate::tlb::evict_root(self.root as u64) {
+            self.tables.clear();
+            self.root = 0;
+            self.adopted = true;
+            return 0;
+        }
         // 3. Учтённые таблицы — пулу.
         for f in self.tables.drain(..) {
             // SAFETY: кадры сняты с этого же пула (map_page → alloc_range).

@@ -191,6 +191,18 @@ pub fn set_enabled(on: bool) {
     s.stale.store(1 << KERNEL, Ordering::Relaxed);
 }
 
+/// Host tests: this CPU's slot for address space `id` — (slot,
+/// generation, stale) — and the loaded slot.
+#[cfg(test)]
+pub(crate) fn slot_state(id: u64) -> (Option<(usize, u64, bool)>, usize) {
+    let s = slots();
+    let stale = s.stale.load(Ordering::Relaxed);
+    let hit = (0..NSLOTS)
+        .find(|&i| s.id[i].load(Ordering::Relaxed) == id)
+        .map(|i| (i, s.generation[i].load(Ordering::Relaxed), stale & (1 << i) != 0));
+    (hit, s.cur.load(Ordering::Relaxed))
+}
+
 /// Loads the user address space `root` identified by `tlb`.
 ///
 /// # Safety
@@ -233,6 +245,7 @@ pub unsafe fn load_user(root: usize, tlb: &AsTlb) {
         let value = (root as u64 & ADDR) | (slot as u64 + 1) | if flush { 0 } else { NOFLUSH };
         // SAFETY: the caller's contract; PCIDE is on.
         unsafe { write_raw(value) };
+        crate::tlb::note_loaded(root as u64);
         #[cfg(test)]
         LOADS.fetch_add(if flush { 1 << 32 } else { 1 }, Ordering::Relaxed);
     });
@@ -244,6 +257,9 @@ pub unsafe fn load_user(root: usize, tlb: &AsTlb) {
 /// # Safety
 /// `root` is the kernel root.
 pub unsafe fn load_kernel(root: usize) {
+    // PCID 0 must only ever hold the kernel root's entries.
+    #[cfg(not(test))]
+    assert!(root == crate::state::get().kernel_root, "pcid: load_kernel of a user root");
     if !enabled() {
         // SAFETY: the caller's contract.
         unsafe { legacy_load(root) };
@@ -257,6 +273,7 @@ pub unsafe fn load_kernel(root: usize) {
         let value = (root as u64 & ADDR) | if flush { 0 } else { NOFLUSH };
         // SAFETY: the caller's contract; PCIDE is on.
         unsafe { write_raw(value) };
+        crate::tlb::note_loaded(root as u64);
     });
 }
 
@@ -373,6 +390,7 @@ unsafe fn legacy_load(root: usize) {
     crate::tlb::note_root(root as u64);
     // SAFETY: the caller's contract.
     unsafe { write_raw(root as u64 & ADDR) };
+    crate::tlb::note_loaded(root as u64);
 }
 
 #[cfg(not(test))]

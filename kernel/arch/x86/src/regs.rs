@@ -58,7 +58,12 @@ pub fn read_cr3() -> usize {
 /// `root_phys` is the kernel root.
 #[inline]
 pub unsafe fn write_cr3(root_phys: usize) {
-    assert!(root_phys & 0xFFF == 0, "корень не выровнен на 4К");
+    // A user root here would load under PCID 0 and leave its entries
+    // there for the next kernel-root load (no flush): never allowed.
+    assert!(
+        root_phys == crate::state::get().kernel_root,
+        "write_cr3: only the kernel root (user roots: pcid::load_user)"
+    );
     // SAFETY: the caller's contract.
     unsafe { crate::pcid::load_kernel(root_phys) };
 }

@@ -134,6 +134,27 @@ pub fn note_root(root: u64) {
     }
 }
 
+/// The root in each CPU's CR3, written right *after* the CR3 write
+/// ([`note_loaded`]); [`CUR_ROOT`] is written before it. Between the two
+/// a CPU still walks the old root: an eviction waits until neither
+/// names the dead one.
+static LOADED: [AtomicU64; MAX_CPUS] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const Z: AtomicU64 = AtomicU64::new(0);
+    [Z; MAX_CPUS]
+};
+
+/// Records the root this CPU has just loaded (after the CR3 write).
+pub fn note_loaded(root: u64) {
+    if !crate::percpu::ready() {
+        return;
+    }
+    let cpu = my_cpu();
+    if cpu < MAX_CPUS {
+        LOADED[cpu].store(root & 0x000F_FFFF_FFFF_F000, Ordering::SeqCst);
+    }
+}
+
 /// Пер-CPU штамп применённого поколения: `APPLIED[cpu] >= epoch` — ядро
 /// гарантированно обработало запрос `epoch` (и все более ранние).
 static APPLIED: [AtomicUsize; MAX_CPUS] = {
@@ -162,12 +183,28 @@ pub fn set_online(cpu: u32) {
 pub(crate) fn my_cpu() -> usize {
     #[cfg(test)]
     {
-        0
+        TEST_CPU.with(|c| c.get())
     }
     #[cfg(not(test))]
     {
         crate::percpu::current_cpu()
     }
+}
+
+// Host tests: the CPU this thread plays (0 unless a test says so).
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_CPU: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Host tests: the TLB/PCID globals are shared — tests that touch them
+/// take this lock.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Физический корень активного CR3 без битов PCID/PCD/PWT.
@@ -280,6 +317,131 @@ fn broadcast(root: u64, space: Option<&AsTlb>, va: usize, len: usize) {
         APPLIED[me].fetch_max(epoch, Ordering::AcqRel);
     }
 }
+
+/// Roots other CPUs must leave (2026-12-09). An idle CPU keeps the CR3
+/// of the last task it ran. When that address space dies on another
+/// CPU, its root and tables go back to the pool; a kernel walk on the
+/// idle CPU through a reused root would read garbage, and its current
+/// PCID would keep entries of freed tables. One pending eviction per
+/// CPU (0: none); the target takes it in [`on_shootdown_ipi`].
+static EVICT: [AtomicU64; MAX_CPUS] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const Z: AtomicU64 = AtomicU64::new(0);
+    [Z; MAX_CPUS]
+};
+
+/// Evictions that ran out of budget (the caller leaked the tables).
+static EVICT_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Evictions that ran out of budget (diagnostics).
+pub fn evict_timeouts() -> usize {
+    EVICT_TIMEOUTS.load(Ordering::Acquire)
+}
+
+/// Other online CPUs with `root` loaded now.
+fn holders(sender: usize, root: u64) -> u64 {
+    let others = ONLINE.load(Ordering::Acquire) & !(1u64 << sender.min(63));
+    let mut mask = 0;
+    for cpu in 0..MAX_CPUS {
+        if others & (1 << cpu) != 0
+            && (CUR_ROOT[cpu].load(Ordering::SeqCst) == root || LOADED[cpu].load(Ordering::SeqCst) == root)
+        {
+            mask |= 1 << cpu;
+        }
+    }
+    mask
+}
+
+/// Makes every other CPU that still has the dead address space `root`
+/// loaded switch to the kernel root. Called by teardown before the root
+/// and its tables go back to the pool; nobody loads `root` again (its
+/// process is gone), so once no CPU records it, none uses it — and the
+/// entries its PCID keeps are never used again either (the id dies).
+///
+/// Returns `false` when a CPU did not answer within the budget: the
+/// caller must not free the root or its tables (leak rather than let a
+/// live CR3 point into reused memory).
+pub fn evict_root(root: u64) -> bool {
+    let root = root & 0x000F_FFFF_FFFF_F000;
+    let me = my_cpu();
+    // The caller's writes (the zeroed user half) before the roots.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let mut pending = holders(me, root);
+    if pending == 0 {
+        return true;
+    }
+    let mut asked = 0u64;
+    // Spinners on kernel locks serve us while we wait (service_pending).
+    WAITERS.fetch_add(1, Ordering::AcqRel);
+    let mut budget = SPIN_BUDGET;
+    let done = loop {
+        asked |= pending;
+        for cpu in 0..MAX_CPUS {
+            if pending & (1 << cpu) != 0 {
+                // A slot taken by another eviction frees up: retry then.
+                let _ = EVICT[cpu].compare_exchange(0, root, Ordering::SeqCst, Ordering::SeqCst);
+            }
+        }
+        if budget == SPIN_BUDGET || budget % RESEND_EVERY == 0 {
+            resend(pending);
+        }
+        // Serve requests (and evictions) aimed at this CPU meanwhile.
+        on_shootdown_ipi();
+        pending = holders(me, root);
+        if pending == 0 {
+            break true;
+        }
+        if budget == 0 {
+            break false;
+        }
+        budget -= 1;
+        core::hint::spin_loop();
+    };
+    WAITERS.fetch_sub(1, Ordering::AcqRel);
+    // Take back what nobody took (a CPU may have left on its own after
+    // the last ask): once the root is freed it may come back as another
+    // address space's root, and a stale eviction would move a CPU off a
+    // live one.
+    for cpu in 0..MAX_CPUS {
+        if asked & (1 << cpu) != 0 {
+            let _ = EVICT[cpu].compare_exchange(root, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+    if !done {
+        EVICT_TIMEOUTS.fetch_add(1, Ordering::AcqRel);
+    }
+    done
+}
+
+/// Takes this CPU's pending eviction: if the root it names is loaded
+/// here, switch to the kernel root.
+fn serve_eviction() {
+    let me = my_cpu();
+    if me >= MAX_CPUS || EVICT[me].load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let root = EVICT[me].swap(0, Ordering::SeqCst);
+    if root != 0 && active_root() == root {
+        leave_to_kernel();
+    }
+}
+
+#[cfg(not(test))]
+fn leave_to_kernel() {
+    // SAFETY: the kernel root is valid forever; the upper half is the
+    // same in every address space, so the kernel keeps running.
+    unsafe { crate::pcid::load_kernel(crate::state::get().kernel_root) };
+}
+
+/// Host tests: the kernel root is the stand-in [`TEST_KERNEL_ROOT`].
+#[cfg(test)]
+fn leave_to_kernel() {
+    // SAFETY: host test stand-in (CR3 writes are recorded only).
+    unsafe { crate::pcid::load_kernel(TEST_KERNEL_ROOT as usize) };
+}
+
+#[cfg(test)]
+pub(crate) const TEST_KERNEL_ROOT: u64 = 0xF000;
 
 /// Whether a request newer than the stamp `seen` named `cpu`.
 fn owes(cpu: usize, seen: usize) -> bool {
@@ -590,6 +752,7 @@ impl IpiHandler for ShootdownIpi {
 /// publication returns without a stamp: the publisher's own IPI
 /// follows and runs this again.
 fn on_shootdown_ipi() {
+    serve_eviction();
     let Some((root, va, len, epoch, id, asgen)) = read_stable_request() else {
         return;
     };
@@ -652,8 +815,11 @@ mod tests {
     /// проверки в ОДНОЙ функции: параллельные тесты делили бы GEN/APPLIED).
     #[test]
     fn shootdown_protocol_holds_invariants() {
-        // The VM tests' flushes publish into the same slot.
+        // The VM tests' flushes publish into the same slot; the PCID
+        // tests share the per-CPU slots. Always arena first, then tlb.
         let _arena = crate::test_support::arena_lock();
+        let _tlb = test_lock();
+        crate::pcid::set_enabled(false);
         // 1. Публикация: чётное поколение, монотонность, поля слота.
         let g0 = publish_foreign(0x1000, 0x4000_0000, 0x1000);
         assert_eq!(g0 % 2, 0, "публикация — чётное поколение");
@@ -808,6 +974,247 @@ mod tests {
         broadcast_flush(0x8000, &space, 0x4000_0000, INVLPG_CEILING * 0x1000);
         assert_eq!(INVLPGS.load(Ordering::Acquire), pages + INVLPG_CEILING);
         CUR_ROOT[me].store(0, Ordering::SeqCst);
+    }
+
+    use crate::pcid::{self, LAST_CR3, LOADS, slot_state};
+
+    const NOFLUSH: u64 = 1 << 63;
+
+    /// (loads with a flush, loads without) so far.
+    fn loads() -> (u64, u64) {
+        let v = LOADS.load(Ordering::Relaxed);
+        (v >> 32, v & 0xFFFF_FFFF)
+    }
+
+    /// This CPU's stamp catches up with the last publication: the next
+    /// request is read, not missed.
+    fn caught_up() {
+        APPLIED[my_cpu()].fetch_max(GEN.load(Ordering::Acquire), Ordering::AcqRel);
+    }
+
+    fn load(root: usize, space: &AsTlb) {
+        // SAFETY: host test — CR3 writes are recorded only.
+        unsafe { pcid::load_user(root, space) };
+    }
+
+    /// PCID bookkeeping (2026-12-09): which loads flush, and why a CPU
+    /// never uses an entry a shootdown dropped elsewhere.
+    #[test]
+    fn pcid_slots_follow_shootdowns() {
+        let _arena = crate::test_support::arena_lock();
+        let _tlb = test_lock();
+        pcid::set_enabled(true);
+        const RA: usize = 0x10_0000;
+        const RB: usize = 0x20_0000;
+        let a = AsTlb::new();
+        let b = AsTlb::new();
+        assert!(b.id() > a.id(), "ids grow");
+
+        // 1. First load of A: a slot, with a flush; again: no CR3 write.
+        let l = loads();
+        load(RA, &a);
+        assert_eq!(loads(), (l.0 + 1, l.1));
+        let cr3 = LAST_CR3.load(Ordering::Relaxed);
+        let pcid_a = cr3 & 0xFFF;
+        assert!(cr3 & NOFLUSH == 0 && (1..=16).contains(&pcid_a));
+        assert_eq!(cr3 & !0xFFF & !NOFLUSH, RA as u64);
+        load(RA, &a);
+        assert_eq!(loads(), (l.0 + 1, l.1), "loaded and fresh: no CR3 write");
+        // B, then back to A: A's entries are kept (bit 63, same PCID).
+        load(RB, &b);
+        load(RA, &a);
+        assert_eq!(loads(), (l.0 + 2, l.1 + 1));
+        assert_eq!(LAST_CR3.load(Ordering::Relaxed), RA as u64 | pcid_a | NOFLUSH);
+        assert_eq!(CUR_ROOT[0].load(Ordering::SeqCst), RA as u64, "the loader records its root");
+
+        // 2. Targeted: CPU 0 runs A; CPU 1's unmap in A reaches it, its
+        //    handler drops the range in A's PCID, and A's slot stays fresh.
+        caught_up();
+        let pages = INVLPGS.load(Ordering::Acquire);
+        let (epoch, targets, asgen) = publish(1, RA as u64, Some(&a), 0x4000, 0x2000);
+        assert_eq!(targets & 1, 1, "CPU 0 runs A");
+        on_shootdown_ipi();
+        assert_eq!(APPLIED[0].load(Ordering::Acquire), epoch);
+        assert_eq!(INVLPGS.load(Ordering::Acquire), pages + 2);
+        assert_eq!(slot_state(a.id()).0.unwrap().1, asgen, "the slot reflects the shootdown");
+        let l = loads();
+        load(RB, &b);
+        load(RA, &a);
+        assert_eq!(loads(), (l.0, l.1 + 2), "both still fresh");
+
+        // 3. Lazy CPU: CPU 0 runs B now. An unmap in A does not target it
+        //    (no IPI, no stamp owed), but A's slot fell behind: the next
+        //    load of A flushes its PCID.
+        load(RB, &b);
+        caught_up();
+        let pages = INVLPGS.load(Ordering::Acquire);
+        let (lazy, targets, asgen) = publish(1, RA as u64, Some(&a), 0x8000, 0x1000);
+        assert_eq!(targets & 1, 0, "CPU 0 does not run A: not a target");
+        assert!(confirmed(lazy), "the quarantine does not wait for a lazy CPU");
+        on_shootdown_ipi();
+        assert_eq!(INVLPGS.load(Ordering::Acquire), pages, "B's PCID holds nothing of A");
+        assert!(slot_state(a.id()).0.unwrap().1 < asgen, "A's slot is behind");
+        let l = loads();
+        load(RA, &a);
+        assert_eq!(loads(), (l.0 + 1, l.1), "behind: the load flushes");
+        assert_eq!(LAST_CR3.load(Ordering::Relaxed), RA as u64 | pcid_a, "same slot, no bit 63");
+        assert_eq!(slot_state(a.id()).0.unwrap().1, asgen);
+
+        // 4. The Dekker pair: a load after the generation moved sees it,
+        //    even if the publisher read the old root (CPU 0 on B).
+        load(RB, &b);
+        let _ = a.advance(); // a publisher advanced A, CPU 0 not a target
+        let l = loads();
+        load(RA, &a);
+        assert_eq!(loads(), (l.0 + 1, l.1));
+
+        // 5. Two requests before the handler reads the slot: the first
+        //    range is lost, so everything goes (every PCID); A's slot does
+        //    not claim the lost generation, and loads flush once more.
+        caught_up();
+        let full = FULL_FLUSHES.load(Ordering::Acquire);
+        let _ = publish(1, RA as u64, Some(&a), 0xA000, 0x1000);
+        let (_, _, last) = publish(1, RA as u64, Some(&a), 0xB000, 0x1000);
+        on_shootdown_ipi();
+        assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 1);
+        assert!(slot_state(a.id()).0.unwrap().1 < last);
+        load(RB, &b);
+        let l = loads();
+        load(RA, &a);
+        assert_eq!(loads(), (l.0 + 1, l.1));
+        // A non-consecutive generation never advances a slot.
+        let have = slot_state(a.id()).0.unwrap().1;
+        pcid::applied(a.id(), have + 2);
+        assert_eq!(slot_state(a.id()).0.unwrap().1, have, "a gap: not applied");
+        pcid::applied(a.id(), have + 1);
+        assert_eq!(slot_state(a.id()).0.unwrap().1, have + 1);
+        pcid::applied(b.id(), 99);
+        assert_eq!(slot_state(b.id()).0.unwrap().1, 0, "only the loaded slot");
+
+        // 6. A kernel range: invlpg in the current PCID, every other PCID
+        //    (and the kernel's, PCID 0) flushes on its next load.
+        caught_up();
+        let _ = publish(1, KERNEL_RANGE, None, 0xFFFF_8000_0000_0000, 0x1000);
+        on_shootdown_ipi();
+        assert!(slot_state(b.id()).0.unwrap().2, "B is stale");
+        assert!(!slot_state(a.id()).0.unwrap().2, "A is loaded: not stale");
+        let l = loads();
+        load(RB, &b);
+        assert_eq!(loads(), (l.0 + 1, l.1));
+        assert!(!slot_state(b.id()).0.unwrap().2);
+        // SAFETY: host test.
+        unsafe { pcid::load_kernel(TEST_KERNEL_ROOT as usize) };
+        assert_eq!(LAST_CR3.load(Ordering::Relaxed), TEST_KERNEL_ROOT, "PCID 0, flushed");
+        // SAFETY: host test.
+        unsafe { pcid::load_kernel(TEST_KERNEL_ROOT as usize) };
+        assert_eq!(LAST_CR3.load(Ordering::Relaxed), TEST_KERNEL_ROOT | NOFLUSH, "then kept");
+
+        // 7. Slot recycling: seventeen address spaces on sixteen slots.
+        //    A victim is never the loaded slot; a recycled slot always
+        //    loads with a flush; a reloaded victim flushes again.
+        let many: alloc::vec::Vec<AsTlb> = (0..pcid::NSLOTS + 1).map(|_| AsTlb::new()).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for (k, sp) in many.iter().enumerate() {
+            let l = loads();
+            load(0x100_0000 + k * 0x1000, sp);
+            assert_eq!(loads(), (l.0 + 1, l.1), "a new id always flushes");
+            let (slot, cur) = slot_state(sp.id());
+            assert_eq!(slot.unwrap().0, cur);
+            seen.insert(cur);
+        }
+        assert_eq!(seen.len(), pcid::NSLOTS, "every slot used, PCIDs 1..=16");
+        let resident = many.iter().filter(|sp| slot_state(sp.id()).0.is_some()).count();
+        assert_eq!(resident, pcid::NSLOTS, "one was recycled");
+        let gone = many.iter().find(|sp| slot_state(sp.id()).0.is_none()).unwrap();
+        let l = loads();
+        load(0x200_0000, gone);
+        assert_eq!(loads(), (l.0 + 1, l.1), "a recycled id comes back with a flush");
+
+        // 8. A dead address space: forget frees its slot here (not the
+        //    loaded one); a new space on the same root is a new id.
+        let last = many.last().unwrap();
+        pcid::forget(last);
+        assert!(slot_state(last.id()).0.is_none() || slot_state(last.id()).0.unwrap().0 == slot_state(0).1);
+        let reborn = AsTlb::new();
+        assert!(reborn.id() > many.iter().map(AsTlb::id).max().unwrap(), "ids are never reused");
+        let l = loads();
+        load(RA, &reborn);
+        assert_eq!(loads(), (l.0 + 1, l.1), "same root, new id: a flush");
+
+        pcid::set_enabled(false);
+        LOADS.store(0, Ordering::Relaxed);
+    }
+
+    /// Teardown on one CPU while another still has the dead root in CR3
+    /// (an idle CPU keeps the last task's): the other CPU leaves for the
+    /// kernel root before the tables are freed; a silent CPU makes the
+    /// eviction fail (the caller leaks the tables).
+    #[test]
+    fn eviction_moves_idle_cpus_off_a_dead_root() {
+        let _arena = crate::test_support::arena_lock();
+        let _tlb = test_lock();
+        const DEAD: u64 = 0x7_FFFF_0000_0000; // no arena root of a parallel vm test
+        // Nobody holds it: nothing to wait for.
+        assert!(evict_root(DEAD));
+
+        // CPU 1 idles with the dead root loaded and answers IPIs.
+        set_online(1);
+        CUR_ROOT[1].store(DEAD, Ordering::SeqCst);
+        LOADED[1].store(DEAD, Ordering::SeqCst);
+        let stop = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let cpu1 = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                TEST_CPU.with(|c| c.set(1));
+                while !stop.load(Ordering::Acquire) {
+                    on_shootdown_ipi();
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let before = evict_timeouts();
+        let mut ok = false;
+        for _ in 0..64 {
+            ok = evict_root(DEAD);
+            if ok {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Release);
+        cpu1.join().unwrap();
+        assert!(ok, "CPU 1 left the dead root");
+        assert_eq!(CUR_ROOT[1].load(Ordering::SeqCst), TEST_KERNEL_ROOT);
+        assert_eq!(LOADED[1].load(Ordering::SeqCst), TEST_KERNEL_ROOT);
+        assert_eq!(EVICT[1].load(Ordering::SeqCst), 0);
+        let _ = before;
+
+        // An eviction never moves a CPU running another root.
+        CUR_ROOT[1].store(0x7_FFFE_0000_0000, Ordering::SeqCst);
+        EVICT[1].store(DEAD, Ordering::SeqCst);
+        TEST_CPU.with(|c| c.set(1));
+        on_shootdown_ipi();
+        TEST_CPU.with(|c| c.set(0));
+        assert_eq!(CUR_ROOT[1].load(Ordering::SeqCst), 0x7_FFFE_0000_0000);
+        assert_eq!(EVICT[1].load(Ordering::SeqCst), 0, "taken, ignored");
+
+        // Mid-switch: CUR_ROOT already names the next root, CR3 still
+        // holds the dead one — still a holder.
+        CUR_ROOT[1].store(0x7_FFFE_0000_0000, Ordering::SeqCst);
+        LOADED[1].store(DEAD, Ordering::SeqCst);
+        assert_eq!(holders(0, DEAD), 0b10);
+        LOADED[1].store(0x7_FFFE_0000_0000, Ordering::SeqCst);
+        assert_eq!(holders(0, DEAD), 0);
+
+        // A silent CPU: the budget runs out, the caller is told.
+        CUR_ROOT[1].store(DEAD, Ordering::SeqCst);
+        let timeouts = evict_timeouts();
+        assert!(!evict_root(DEAD));
+        assert_eq!(evict_timeouts(), timeouts + 1);
+        assert_eq!(WAITERS.load(Ordering::Acquire), 0);
+        assert_eq!(EVICT[1].load(Ordering::SeqCst), 0, "a timed-out ask is taken back");
+        ONLINE.fetch_and(!2, Ordering::AcqRel);
+        CUR_ROOT[1].store(0, Ordering::SeqCst);
+        LOADED[1].store(0, Ordering::SeqCst);
     }
 
     /// Маска CR3-адресных бит: PCID/PCD/PWT отбрасываются.
