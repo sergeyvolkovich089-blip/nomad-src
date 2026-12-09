@@ -101,22 +101,29 @@ pub struct PanicSink;
 
 impl FmtWrite for PanicSink {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for _ in 0..PANIC_LOCK_TRIES {
-            if let Some(mut slot) = PORT.try_lock() {
-                match slot.as_mut().map(|p| p.write_str(s)) {
-                    Some(Ok(())) => {}
-                    _ => fallback_write(s.as_bytes()),
+        if !FATAL_RAW.load(core::sync::atomic::Ordering::Relaxed) {
+            for _ in 0..PANIC_LOCK_TRIES {
+                if let Some(mut slot) = PORT.try_lock() {
+                    match slot.as_mut().map(|p| p.write_str(s)) {
+                        Some(Ok(())) => {}
+                        _ => fallback_write(s.as_bytes()),
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
+            // The lock did not come: every later fatal write (this
+            // dump's other pieces, another CPU's) goes raw at once.
+            FATAL_RAW.store(true, core::sync::atomic::Ordering::Relaxed);
         }
         fallback_write(s.as_bytes());
         Ok(())
     }
 }
 
-/// About a millisecond of spinning before a fatal path stops waiting.
+/// Set once a fatal path gave up on the port lock.
+static FATAL_RAW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 const PANIC_LOCK_TRIES: usize = 1 << 20;
 
 /// Глобальный serial ядра. Полон до кучи: boot-цепочка печатает баннер
