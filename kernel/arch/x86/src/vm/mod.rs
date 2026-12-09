@@ -168,12 +168,25 @@ unsafe fn level_entry(cur: usize, idx: PageTableIndex) -> LevelEntry {
 const E_PRESENT: u64 = 1;
 /// PS on a PDPT/PD entry: the entry is a leaf (1 GiB / 2 MiB).
 const E_HUGE: u64 = 1 << 7;
+/// PAT on a 4 KiB leaf (the same bit as PS one level up).
+const E_PAT_4K: u64 = 1 << 7;
+/// The memory-type bits of a 4 KiB leaf: PWT, PCD, PAT.
+const E_TYPE_4K: u64 = (1 << 3) | (1 << 4) | E_PAT_4K;
 /// Frame of a table or a 4 KiB leaf.
 const ADDR_4K: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// A 2 MiB leaf's span (one PD entry).
 pub const LARGE: usize = 1 << 21;
 const SMALL: usize = 1 << 12;
+
+/// A protect's new leaf attributes: rights from `new` (a 4 KiB leaf's
+/// bits), the memory type kept from `old`. The type belongs to the
+/// frame range and was settled at map time (the direct-map alias was
+/// retyped to match); a rights change never makes registers or a
+/// write-combined buffer cacheable.
+const fn reprotect(old: u64, new: u64) -> u64 {
+    (new & !E_TYPE_4K) | (old & E_TYPE_4K)
+}
 
 /// Index of `va` in the table of `level` (0 = PML4 .. 3 = PT).
 const fn ix(va: usize, level: usize) -> usize {
@@ -733,8 +746,10 @@ unsafe impl VirtualMemory for X86Vm {
                 return Err(MapError::UnsupportedSize);
             }
         }
-        let pte_flags = to_pte_flags(flags);
-        // Мутация: переписать флаги листовых записей, адрес не трогаем.
+        let new = to_pte_flags(flags).bits();
+        // Мутация: переписать права листовых записей; адрес и тип памяти
+        // (PWT/PCD/PAT) не трогаем — до 2026-12-09 protect сбрасывал WC/UC
+        // в WB.
         for va in (virt.as_usize()..end).step_by(granule) {
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va as u64));
             let idx = page_indices(page);
@@ -745,10 +760,12 @@ unsafe impl VirtualMemory for X86Vm {
                 cur = entry.phys;
             }
             // SAFETY: PT валидна (предпроверка), пишет владелец AS.
-            let leaf_table = unsafe { &mut *table_at(cur) };
-            let leaf = &mut leaf_table[idx[3]];
-            let addr = leaf.addr();
-            leaf.set_addr(addr, pte_flags);
+            let i = usize::from(idx[3]);
+            // SAFETY: as above.
+            unsafe {
+                let e = get(cur, i);
+                set(cur, i, (e & ADDR_4K) | reprotect(e & !ADDR_4K, new));
+            }
         }
         // Инвалидация: локальная + широковещательный shootdown-запрос
         // (как у `flush`; барьер — вызывающий, снаружи всех локов).
@@ -908,6 +925,30 @@ mod tests {
         );
         assert_eq!(vm.translate(VirtualAddress::new(base + 3 * KB4)), None);
         assert_eq!(vm.translate(VirtualAddress::new(base + LARGE)), None);
+    }
+
+    /// MEM_PROTECT changes rights only: a write-combined or uncached
+    /// mapping keeps its memory type (it used to fall back to WB).
+    #[test]
+    fn protect_keeps_memory_type() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        crate::pat::set_wc_ready_for_tests(true);
+        let base = va_base(13);
+        let mut vm = X86Vm::empty();
+        let wc = MemoryFlags::NO_EXEC | MemoryFlags::WRITE_COMBINE;
+        let uc = MemoryFlags::NO_EXEC | MemoryFlags::NO_CACHE;
+        vm.map(VirtualAddress::new(base), PhysicalAddress::new(0xD000_0000), 2 * KB4, PageSize::Kb4, wc).unwrap();
+        vm.map(VirtualAddress::new(base + 2 * KB4), PhysicalAddress::new(0xD100_0000), KB4, PageSize::Kb4, uc).unwrap();
+        vm.protect(VirtualAddress::new(base), 3 * KB4, flags_user_ro()).unwrap();
+        let wc_ro = flags_user_ro() | MemoryFlags::WRITE_COMBINE;
+        let uc_ro = flags_user_ro() | MemoryFlags::NO_CACHE;
+        assert_eq!(vm.translate(VirtualAddress::new(base + KB4)).unwrap(), (PhysicalAddress::new(0xD000_1000), wc_ro));
+        assert_eq!(vm.translate(VirtualAddress::new(base + 2 * KB4)).unwrap(), (PhysicalAddress::new(0xD100_0000), uc_ro));
+        // A cache flag in the request does not change the type either.
+        vm.protect(VirtualAddress::new(base), KB4, MemoryFlags::NO_EXEC | MemoryFlags::NO_CACHE).unwrap();
+        assert_eq!(vm.translate(VirtualAddress::new(base)).unwrap().1, MemoryFlags::NO_EXEC | MemoryFlags::WRITE_COMBINE);
+        crate::pat::set_wc_ready_for_tests(false);
     }
 
     /// Отказ аллокатора посреди map откатывает созданные уровни: после
