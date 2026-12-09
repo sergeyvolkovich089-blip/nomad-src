@@ -946,11 +946,7 @@ impl Vfs {
         }
         let comps = split_comps(&local);
         let node = self.walk_backend_checked(backend, &comps, self.session(brand)?.namespace.is_some())?;
-        let st = self
-            .backends
-            .get(backend)
-            .and_then(|b| b.stat(node))
-            .ok_or(FS_E_NOT_FOUND)?;
+        let st = self.client_stat(backend, node).ok_or(FS_E_NOT_FOUND)?;
         let qid = fs::pack_qid(st.kind.as_byte(), st.version).ok_or(FS_E_IO)?;
         let size = st.size;
         let generation = self.generation_of(backend, node)?;
@@ -1031,11 +1027,7 @@ impl Vfs {
         if self.session(brand)?.rights & R_READ == 0 {
             return Err(FS_E_PERM);
         }
-        let st = self
-            .backends
-            .get(fid.backend)
-            .and_then(|b| b.stat(fid.node))
-            .ok_or(FS_E_NOT_FOUND)?;
+        let st = self.client_stat(fid.backend, fid.node).ok_or(FS_E_NOT_FOUND)?;
         Ok(Entry { name: display_name(&fid.global), stat: st })
     }
 
@@ -1074,7 +1066,14 @@ impl Vfs {
             .into_iter()
             .filter(|(name, _)| fid.global != "/" || !name.contains(':'))
             .filter(|(name, _)| name != FORK_DIR)
-            .map(|(name, stat)| Entry { name, stat })
+            .map(|(name, mut stat)| {
+                if stat.kind == Kind::Dir {
+                    if let Some(st) = backend.lookup(fid.node, &name).ok().and_then(|n| self.client_stat(fid.backend, n)) {
+                        stat.size = st.size;
+                    }
+                }
+                Entry { name, stat }
+            })
             .collect();
         // The mounts one component below (deepest bindings first — a
         // shallower binding replaces a deeper one's entry for the same
@@ -1890,6 +1889,17 @@ impl Vfs {
         Ok(())
     }
 
+    /// The node's stat as clients see it: a directory's entry count
+    /// leaves out its hidden fork home.
+    fn client_stat(&self, backend: usize, node: NodeId) -> Option<NodeStat> {
+        let b = self.backends.get(backend)?;
+        let mut st = b.stat(node)?;
+        if st.kind == Kind::Dir && b.lookup(node, FORK_DIR).is_ok() {
+            st.size = st.size.saturating_sub(1);
+        }
+        Some(st)
+    }
+
     // -- Emulated forks (backings without native ones) ---------------
 
     /// The fork home of the entry at `local`: `<parent>/.forks/<name>`,
@@ -2282,6 +2292,9 @@ mod tests {
         // Hidden: never listed, never walked to, never created.
         let names: Vec<String> = v.readdir(7, bin, 0, 16).unwrap().0.into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["tool"]);
+        assert_eq!(v.stat(7, bin).unwrap().stat.size, 1, "the fork home is not an entry");
+        let listed = v.readdir(7, root, 0, 16).unwrap().0;
+        assert_eq!(listed.iter().find(|e| e.name == "bin").unwrap().stat.size, 1);
         assert_eq!(v.open(7, "/bin/.forks/tool/user.tag"), Err(FS_E_NOT_FOUND));
         assert_eq!(v.walk(7, bin, FORK_DIR), Err(FS_E_NOT_FOUND));
         assert_eq!(v.create(7, bin, FORK_DIR, fs::FS_KIND_DIR as u64, 6), Err(FS_E_BAD_PATH));

@@ -1568,6 +1568,8 @@ fn pm_errno(status: u64) -> Result<(), Errno> {
         s if s == permabi::PM_E_RESOURCES || s == permabi::PM_E_TABLE_FULL => Err(Errno::NoMem),
         s if s == permabi::PM_E_NO_AUTHORITY => Err(Errno::Perm),
         s if s == permabi::PM_E_NO_SERVICE => Err(Errno::NoEnt),
+        // No manifest fork on the image, or one that does not parse.
+        s if s == permabi::PM_E_BAD_HANDLE || s == permabi::PM_E_BAD_MANIFEST => Err(Errno::NoExec),
         _ => Err(Errno::Io),
     }
 }
@@ -4372,8 +4374,10 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -(Errno::InVal.code() as i64);
         };
-        answer(st.spawn_terminal(path, cstr_array(argv), cstr_array(envp), sender, false))
-            .map_or_else(|code| -(i64::from(code)), |pid| pid as i64)
+        match answer(st.spawn_terminal(path, cstr_array(argv), cstr_array(envp), sender, false)) {
+            Ok(pid) => pid as i64,
+            Err(_) => -i64::from(ERRNO.load(core::sync::atomic::Ordering::Relaxed)),
+        }
     }
 
     /// The pad provider transfers a sender for this child only
@@ -4395,8 +4399,13 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -(Errno::InVal.code() as i64);
         };
-        answer(st.spawn_terminal(path, cstr_array(argv), cstr_array(envp), sender, true))
-            .map_or_else(|code| -(i64::from(code)), |pid| pid as i64)
+        // The refusal answers `-errno` (the documented shape): `answer`
+        // folds every error into -1, which this negation turned into a
+        // "pid 1" the shell then waited on (2026-12-09).
+        match answer(st.spawn_terminal(path, cstr_array(argv), cstr_array(envp), sender, true)) {
+            Ok(pid) => pid as i64,
+            Err(_) => -i64::from(ERRNO.load(core::sync::atomic::Ordering::Relaxed)),
+        }
     }
 
     /// `posix_spawn(2)` (the `spawnattr` word: NULL only — there is no

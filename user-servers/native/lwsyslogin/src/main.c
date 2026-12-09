@@ -289,7 +289,10 @@ static int run_native(struct shell *s, const char *path, char *const argv[]) {
             shell_present(s);
             return -1;
         }
-        pad_text(&s->pad, PAD_ERROR, "nsh: %s: cannot start (error %d)", argv[0], (int)-pid);
+        if (pid == -8) /* ENOEXEC: no manifest fork (nomad.manifest), or a bad one */
+            pad_text(&s->pad, PAD_ERROR, "nsh: %s: not a program (no valid manifest)", argv[0]);
+        else
+            pad_text(&s->pad, PAD_ERROR, "nsh: %s: cannot start (error %d)", argv[0], (int)-pid);
         shell_present(s);
         return 126;
     }

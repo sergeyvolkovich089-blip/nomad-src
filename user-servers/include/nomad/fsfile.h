@@ -32,6 +32,13 @@
 #define NM_FS_OP_BIND_DATA  UINT64_C(18) /* frame kept as the session's data area -> bytes */
 #define NM_FS_OP_READ_DATA  UINT64_C(19) /* handle | count << 32, offset -> n bytes into the area */
 #define NM_FS_OP_WRITE_DATA UINT64_C(20) /* handle | count << 32, offset -> n bytes from the area */
+/* The named forks (xattrs) of a file — the name NUL-terminated in the
+ * frame; XSET's frame is `name NUL value`, its offset word the flags
+ * (low half: 0 set, 1 create-only, 2 replace-only) | value length << 32. */
+#define NM_FS_OP_XGET       UINT64_C(168) /* -> value in the frame, result0 = length */
+#define NM_FS_OP_XSET       UINT64_C(170)
+#define NM_FS_OP_XLIST      UINT64_C(172) /* -> `name NUL name NUL ...`, result0 = bytes */
+#define NM_FS_OP_XREMOVE    UINT64_C(174)
 #define NM_FS_OP_COPY       UINT64_C(21) /* from | to << 32, offset -> n bytes copied in the server */
 #define NM_FS_DATA_MAX_PAGES 16
 #define NM_FS_WRITE_BUF_HEADER 8
