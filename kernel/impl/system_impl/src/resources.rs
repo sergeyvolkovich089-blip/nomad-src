@@ -1,6 +1,6 @@
 //! Runtime resource registration by the boot root-group holder.
 use crate::abi::{self, CapKind};
-use crate::cap::{DERIVATION_LOCK, resolve_in_process};
+use crate::cap::resolve_in_process;
 use crate::dispatch::{Syscall, SyscallCtx};
 use crate::syserr::SysError;
 use alloc::vec::Vec;
@@ -60,7 +60,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         ctx: &SyscallCtx<'a>,
         args: &[usize; 6],
     ) -> Result<usize, SysError> {
-        let _serial = DERIVATION_LOCK.lock();
+        // No object lock: the claims table's own mutex serializes claims.
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let authority = self.procs.with_process_ref(ctx.proc, |process| {
             resolve_in_process::<A, TaskGroupKObj>(process, args[0], kind, Rights::WRITE)

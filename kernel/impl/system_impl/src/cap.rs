@@ -7,25 +7,23 @@
 //!   индекс из чужой пер-типовой таблицы не резолвится в кап;
 //! * род капа (владение или ссылка) задан явно — см. `crate::abi`.
 //!
-//! # Сериал деривации (DERIVATION_LOCK)
+//! # Object locks (OBJECT_LOCKS, 2026-12-09)
 //!
-//! Один глобальный лок сериализует операции, опирающиеся на ЧУЖУЮ
-//! владельческую запись: `CAP_REVOKE` (фазы 1–2), межпроцессный mint
-//! из ссылки (фазы 2–3) и гашение чужих REF-капов при смерти владельца
-//! ([`revoke_refs_of_dead_owner`] — kill-каскад, шаг 12). С шага 14
-//! сюда же встала пара «map → запись в unmap-реестр» (`crate::mem`):
-//! материализация производного отображения и её учёт не расходятся во
-//! времени с отзывом. Это идея seL4 — там операции дерева деривации идут
-//! под единым локом, — но самого дерева (CDT) в модели НЕТ:
-//! решение 2026-12-01, план 3.3 — при глубине делегации ≤ 2 деривация
-//! вырождается в звезду «init → держатели», и глобальный sweep по
-//! object_id покрывает её целиком (NOVA-родительские списки на этой
-//! глубине — тот же sweep). Порядок лока: DERIVATION_LOCK → ячейка
-//! процесса, никогда наоборот. Любой будущий путь вставки чужой ссылки
-//! (grant/move по IPC, п.11/п.12) обязан держать тот же лок вокруг пары
-//! «инкремент источника → вставка» — иначе в нём откроется то же окно.
+//! Operations that rely on ANOTHER holder's view of an object take that
+//! object's striped lock ([`OBJECT_LOCKS`]; until 2026-12-09 one global
+//! OBJECT_LOCKS): `CAP_REVOKE` (phases 1–2), cross-process mint from
+//! a reference (phases 2–3), `CAP_MINT_INTO`, the dead owner's ref sweep
+//! ([`revoke_refs_of_dead_owner`]), and `MEM_MAP`'s "map → record in
+//! the unmap registry" (frame range + address space locks, `crate::mem`).
+//! Keyed by object id: there is no derivation tree (CDT), and none is
+//! needed at any delegation depth — every reference carries its
+//! object's id, and the owner's end of the object takes that id's lock.
+//! Order: object lock → process cell, never the reverse. Any future
+//! path that inserts a reference to another holder's object (grant/move
+//! over IPC) must hold the object's lock around "increment the source →
+//! insert".
 //!
-//! Правка 2026-12-07 (барьер вне DERIVATION_LOCK): под локом запрещено
+//! Правка 2026-12-07 (барьер вне лока деривации): под локом запрещено
 //! ждать TLB-барьер (`flush_barrier`/`DirectMap::retype`). Тело сисколла
 //! исполняется с IF=0 (SFMASK гасит IF на входе в syscall), и ядро,
 //! спинящее на этом локе в чужом сисколле, не ответит на shootdown-IPI:
@@ -67,23 +65,24 @@ use crate::abi::{self, CapKind};
 use crate::dispatch::{Syscall, SyscallCtx};
 use crate::syserr::SysError;
 
-/// Сериал деривации: единая точка сериализации операций с ЧУЖОЙ
-/// владельческой записью — revoke (фазы 1–2), межпроцессный mint
-/// (фазы 2–3) и пара «map → запись в unmap-реестр» (`crate::mem`,
-/// шаг 14) — вместо дерева деривации (CDT исключён из модели
-/// 2026-12-01, см. док-блок модуля и план 3.3). Публичен внутри
-/// крейта именно ради `crate::mem`. Взятие: ТОЛЬКО на верхнем
-/// уровне сисколла, до любых ячеек процесса (порядок DERIVATION_LOCK →
-/// ячейка). Под локом НЕЛЬЗЯ ждать TLB-барьер (`flush_barrier`,
-/// `DirectMap::retype`): сисколл-тело всегда с IF=0 (SFMASK), и ядро,
-/// ждущее этот лок, не ответит на shootdown-IPI — барьер выйдет по
-/// бюджету ожидания (правка 2026-12-07; раньше путь revoke ждал
-/// `unmap_derived` под локом — см. CHANGES.md). Покрытые пути —
-/// редкие (boot-раздача init, отзыв ресурса, смерть владельца) либо
-/// стартовые (мапы образа/кучи при spawn — после разогрева процессов
-/// MEM_MAP выпадает из рабочей нагрузки), так что спин-ожидание на
-/// локе короткое и редко встречается.
-pub(crate) static DERIVATION_LOCK: ksync::Mutex<()> = ksync::Mutex::new(());
+/// Striped per-object locks (2026-12-09), in place of the global
+/// derivation lock: operations that depend on another holder's view of
+/// ONE object take that object's stripe (see
+/// [`system_types::objlock`]):
+///
+/// * frame range: `MEM_MAP`'s "resolve → map → record" against revoke,
+///   destroy and the owner's death ("take owner → sweep refs/sites");
+/// * any object: cross-process mint / `CAP_MINT_INTO` ("increment the
+///   source → insert") against revoke's "take owner → remove refs";
+/// * address space: "map → record" against "unmap → forget",
+///   `MEM_PROTECT` and the kill path's `forget_space`.
+///
+/// Taken at the top of a syscall, before any process cell; at most one
+/// guard (or one `lock_two`) per CPU. No TLB barrier under a guard
+/// (syscall bodies run with IF=0): barrier-waiting phases run after the
+/// guard is dropped. Keyed by object id, not by a star-shaped
+/// derivation: deeper delegation needs no change.
+pub static OBJECT_LOCKS: system_types::objlock::ObjectLocks = system_types::objlock::ObjectLocks::new();
 
 /// Пер-типовая диспетчеризация хендла капа.
 ///
@@ -255,7 +254,6 @@ impl<'a, A: Arch> Syscall<'a, A> {
         if cap_handle_type(handle) >= OBJECT_TYPE_COUNT {
             return Err(SysError::BadCapHandle(handle));
         }
-        let _serial = DERIVATION_LOCK.lock();
         by_cap_type!(
             self,
             handle,
@@ -500,7 +498,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                     .procs
                     .with_process_ref(ctx.proc, |p| p.owned_cap_raw(object_type, index).map(|(oid, _)| oid))?;
                 if let Some(oid) = object_id {
-                    words[2] = self.unmap.sites_of(oid).len() as u64;
+                    words[2] = self.unmap.site_count(oid) as u64;
                 }
             }
         }
@@ -562,7 +560,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// Revoke БЕЗ дерева деривации (CDT исключён из модели — решение
     /// 2026-12-01, план 3.3): при глубине делегации ≤ 2 «дерево» — звезда
     /// «init → держатели», глобальный sweep по object_id покрывает её
-    /// целиком. Порядок: под DERIVATION_LOCK — изъять владельческую
+    /// целиком. Порядок: под OBJECT_LOCKS — изъять владельческую
     /// запись (новые mint падают — источника нет) и sweep ссылок; ЗАТЕМ,
     /// после отпускания лока, — для `FrameRangeKObj` sweep производных
     /// отображений из ЖИВЫХ vspace (шаг 14: unmap-реестр) и возврат
@@ -586,7 +584,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
     ///   (контракт `VirtualMemory::flush`); межпроцессорный shootdown по
     ///   маске CPU (механика wake_ipi в арсенале) — за runtime-полигоном;
     /// * атомарность против параллельного mint/map закрыта тем же
-    ///   серий-локом DERIVATION_LOCK (seL4-идея: операции деривации под
+    ///   серий-локом OBJECT_LOCKS (seL4-идея: операции деривации под
     ///   одним локом).
     pub fn cap_revoke(
         &self,
@@ -665,12 +663,22 @@ impl<'a, A: Arch> Syscall<'a, A> {
         O: KernelObjectIndex + Referenceable + TypeRights,
     {
         let src = CapId::<O>::new(cap_handle_index(handle));
+        // The source object's lock: "increment → insert" against revoke.
+        let peeked = self
+            .procs
+            .with_process_ref(ctx.proc, |p| resolve_with_rights::<A, O>(p, handle, kind, Rights::empty()))??
+            .0;
+        let _object = OBJECT_LOCKS.lock(peeked);
         if kind == CapKind::Ref {
             let (reference, local) = self.procs.with_process(ctx.proc, |p| {
                 resolve_with_rights::<A, O>(p, handle, kind, Rights::TRANSFER.union(rights))?;
                 let source = *p
                     .ref_cap::<O>(src)
                     .ok_or(SysError::Cap(CapError::NotFound))?;
+                if source.object_id() != peeked {
+                    // The handle's slot was reused meanwhile.
+                    return Err(SysError::Cap(CapError::NotFound));
+                }
                 let local = p.increment_owned_reference::<O>(source.object_id());
                 Ok::<_, SysError>((source.derive(rights, badge), local))
             })??;
@@ -707,6 +715,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let new = self
             .procs
             .with_two_processes(ctx.proc, target, |from, to| {
+                if from.owned_cap::<O>(src).map(|d| d.object_id()) != Some(peeked) {
+                    return Err(CapError::NotFound);
+                }
                 Process::grant_reference::<O>(src, from, to, rights, badge)
             })??;
         Ok(new.handle())
@@ -762,7 +773,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 // фазы под тем же локом) не может врезаться между инкрементом
                 // источника и вставкой ссылки — окно «довставки после sweep»
                 // закрыто (план 3.3, шаг 9).
-                let _serial = DERIVATION_LOCK.lock();
+                let _object = OBJECT_LOCKS.lock(object_id);
                 // Фаза 2: глобальный инкремент без удержания лока ячейки.
                 if !self
                     .procs
@@ -875,18 +886,18 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// ресурс (для FrameRange — в пул, как destroy_owned).
     ///
     /// Результат — число погашенных ссылок. Фазы 1–2 идут под
-    /// DERIVATION_LOCK: параллельный межпроцессный mint сериализован с
+    /// OBJECT_LOCKS: параллельный межпроцессный mint сериализован с
     /// отзывом — довставить ссылку после sweep он не может (его фазы 2–3
     /// под тем же локом, а инкремент при отсутствии источника падает).
     ///
-    /// Правка 2026-12-07 (барьер вне DERIVATION_LOCK): фаза 2.5 (sweep
+    /// Правка 2026-12-07 (барьер вне лока деривации): фаза 2.5 (sweep
     /// производных отображений) и фаза 3 (возврат ресурса) вынесены ЗА
     /// отпирание серий-лока. Обе ждут TLB-барьер (`unmap_sites` —
     /// shootdown снятых отображений; `frames.release` — возврат
     /// псевдонима WB в прямом отображении, `DirectMap::retype` ждёт
     /// барьер на всех ядрах), а тело сисколла исполняется с IF=0
     /// (SFMASK гасит IF на входе в syscall): ядро, спинящее на
-    /// `DERIVATION_LOCK` в чужом MEM_MAP/MINT, не ответило бы на
+    /// `OBJECT_LOCKS` в чужом MEM_MAP/MINT, не ответило бы на
     /// shootdown-IPI, и барьер выходил бы по бюджету (~0,5 с) без него.
     /// Окна при этом нет: владельческая запись изъята фазой 1 ПОД локом,
     /// поэтому параллельный MEM_MAP между отпиранием и release видит
@@ -906,15 +917,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Сериал деривации: чужой mint и отзыв не перемежаются. Держится
         // ТОЛЬКО на фазах 1–2 (барьеров нет); фазы 2.5/3 — после drop.
         let (object_id, revoked) = {
-            let _serial = DERIVATION_LOCK.lock();
             // Фаза 1: изъять владельческую запись БЕЗ HasReferences-проверки —
-            // смысл revoke именно в отзыве при живых ссылках.
-            let taken = self
-                .procs
-                .with_process(ctx.proc, |p| p.take_owned_capability::<O>(id))
-                .map_err(SysError::Process)?
-                .ok_or(SysError::Cap(CapError::NotFound))?;
-            let object_id = taken.object_id();
+            // смысл revoke именно в отзыве при живых ссылках. Under the
+            // object's lock, with the cap still naming that object.
+            let (_object, object_id, _taken) =
+                self.with_owned_locked::<O, _>(ctx.proc, id, |p| p.take_owned_capability::<O>(id))?;
             // Фаза 2: глобальное гашение ссылок во всех процессах (включая
             // вызывающего — init мог наминтить ссылок и себе).
             let revoked = self.procs.remove_refs_everywhere(O::OBJID, object_id);
@@ -1013,6 +1020,40 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
     }
 
+    /// Runs `f` under `proc`'s cell with `id` (an owned cap) still
+    /// naming the object whose lock is held; returns the guard, the
+    /// object id and `f`'s result. The id is peeked first, then locked
+    /// and re-checked: a slot reused in between starts over, so the
+    /// operation never runs under the wrong object's lock.
+    pub(crate) fn with_owned_locked<O, R>(
+        &self,
+        proc: ProcessId,
+        id: CapId<O>,
+        f: impl FnOnce(&mut Process<A>) -> R,
+    ) -> Result<(system_types::objlock::ObjectGuard<'static>, usize, R), SysError>
+    where
+        O: KernelObjectIndex,
+    {
+        let mut f = Some(f);
+        loop {
+            let peeked = self
+                .procs
+                .with_process_ref(proc, |p| p.owned_cap::<O>(id).map(|d| d.object_id()))?
+                .ok_or(SysError::Cap(CapError::NotFound))?;
+            let guard = OBJECT_LOCKS.lock(peeked);
+            let done = self.procs.with_process(proc, |p| {
+                match p.owned_cap::<O>(id).map(|d| d.object_id()) {
+                    Some(now) if now == peeked => Ok(f.take().map(|f| f(p))),
+                    Some(_) => Ok(None),
+                    None => Err(SysError::Cap(CapError::NotFound)),
+                }
+            })??;
+            if let Some(r) = done {
+                return Ok((guard, peeked, r));
+            }
+        }
+    }
+
     /// Резолв хендла в глобальный id объекта под локом ОДНОЙ ячейки.
     ///
     /// `need` проверяется как подмножество имеющихся прав. Лок ячейки
@@ -1101,7 +1142,7 @@ pub fn revoke_refs_of_dead_owner<A: Arch>(
     object_type: usize,
     object_id: usize,
 ) -> usize {
-    let _serial = DERIVATION_LOCK.lock();
+    let _object = OBJECT_LOCKS.lock(object_id);
     procs.remove_refs_everywhere(object_type, object_id)
 }
 

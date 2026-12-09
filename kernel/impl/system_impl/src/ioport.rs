@@ -18,7 +18,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         args: &[usize; 6],
     ) -> Result<usize, SysError> {
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
-        let (base, rights) = self.procs.with_process_ref(ctx.proc, |p| {
+        let (object, base, rights) = self.procs.with_process_ref(ctx.proc, |p| {
             let (object, rights) =
                 crate::cap::resolve_with_rights::<A, IOPortKObj>(p, args[0], kind, Rights::MINT)?;
             let range = decode_object_index(object);
@@ -33,10 +33,10 @@ impl<'a, A: Arch> Syscall<'a, A> {
             if args[3] == 0 || end > len {
                 return Err(SysError::BadArgument);
             }
-            Ok::<_, SysError>((base + args[2], rights))
+            Ok::<_, SysError>((object, base + args[2], rights))
         })??;
         let handle = self.cap_mint(ctx, &[args[0], args[1], rights.bits() as usize, 0, 0, 0])?;
-        let _serial = crate::cap::DERIVATION_LOCK.lock();
+        let _object = crate::cap::OBJECT_LOCKS.lock(object);
         self.procs.with_process(ctx.proc, |p| {
             p.restrict_range_reference(
                 CapId::<IOPortKObj>::new(cap_handle_index(handle)),

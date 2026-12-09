@@ -28,13 +28,13 @@
 //! AS. Две процессные ячейки одновременно не удерживаются никогда: резолв
 //! возвращает числа, а не заимствования.
 //!
-//! `MEM_MAP` дополнительно держит серий-лок деривации (`DERIVATION_LOCK`)
+//! `MEM_MAP` дополнительно держит серий-лок деривации (`OBJECT_LOCKS`)
 //! вокруг пары «map → запись в реестр»: параллельный `CAP_REVOKE` на другом
 //! ядре под тем же локом изымает и кап, и записи реестра — материализация
 //! производной и её учёт не расходятся во времени. Порядок «серий-лок →
 //! ячейка процесса» — как у всех операций деривации (`crate::cap`).
 //!
-//! Правка 2026-12-07: под `DERIVATION_LOCK` запрещено ждать TLB-барьер —
+//! Правка 2026-12-07: под `OBJECT_LOCKS` запрещено ждать TLB-барьер —
 //! сисколл-тело исполняется с IF=0 (SFMASK), и ядро, спинящее на локе,
 //! не ответит на shootdown-IPI. Отзыв (revoke/`mem_release_frame`)
 //! захватывает записи реестра под локом, а вырывание отображений,
@@ -55,7 +55,7 @@ use system_types::traits::vm::{MapError, MemoryFlags, PageSize, PhysicalAddress,
 use alloc::vec::Vec;
 
 use crate::abi::CapKind;
-use crate::cap::{resolve_in_process, resolve_with_rights, rights_from_arg, DERIVATION_LOCK};
+use crate::cap::{resolve_in_process, resolve_with_rights, rights_from_arg, OBJECT_LOCKS};
 use crate::dispatch::{Syscall, SyscallCtx};
 use crate::syserr::SysError;
 use system_types::kobject::TaskGroupKObj;
@@ -235,7 +235,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         if args[3] == 0 || args[2] % PAGE_BYTES != 0 || args[3] % PAGE_BYTES != 0 {
             return Err(SysError::BadArgument);
         }
-        let (_, phys, pages, _, rights) = self.frame_range(ctx, args[0], kind, Rights::MINT)?;
+        let (frame_obj, phys, pages, _, rights) = self.frame_range(ctx, args[0], kind, Rights::MINT)?;
         let end = args[2].checked_add(args[3]).ok_or(SysError::BadArgument)?;
         let limit = phys
             .as_usize()
@@ -245,7 +245,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             return Err(SysError::BadArgument);
         }
         let handle = self.cap_mint(ctx, &[args[0], args[1], rights.bits() as usize, 0, 0, 0])?;
-        let _serial = DERIVATION_LOCK.lock();
+        let _object = OBJECT_LOCKS.lock(frame_obj);
         self.procs.with_process(ctx.proc, |p| {
             p.restrict_range_reference(
                 system_types::task::CapId::<FrameRangeKObj>::new(system_types::task::cap_handle_index(
@@ -328,10 +328,10 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// же локом изымает и кап (фаза 2), и записи реестра (фаза 2.5) —
     /// между материализацией отображения и его учётом нет окна.
     ///
-    /// Правка 2026-12-07 (барьер вне DERIVATION_LOCK): путь revoke больше
+    /// Правка 2026-12-07 (барьер вне OBJECT_LOCKS): путь revoke больше
     /// НЕ ждёт TLB-барьер под серий-локом. Тело сисколла исполняется с
     /// IF=0 (SFMASK гасит IF на входе в syscall), и ядро, спинящее на
-    /// `DERIVATION_LOCK` в чужом сисколле, не ответило бы на shootdown-IPI
+    /// `OBJECT_LOCKS` в чужом сисколле, не ответило бы на shootdown-IPI
     /// — барьер выходил бы по бюджету (~0,5 с) без этого ядра. Теперь
     /// ждущие барьер куски (sweep `unmap_derived`-хвост, retype псевдонима)
     /// разнесены за отпирание лока; лок держит только поиск+захват
@@ -403,16 +403,25 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // retyped again in between is someone else's race to win.
         let mut retyped = false;
         loop {
+            // The ids the two handles name now; locked, then resolved
+            // again under the locks (a reused slot starts over).
+            let expect = self.procs.with_process_ref(ctx.proc, |p| {
+                let frame = resolve_with_rights::<A, FrameRangeKObj>(p, args[0], frame_kind, Rights::MAP)?.0;
+                let space = resolve_in_process::<A, AddressSpaceKObj>(p, args[2], space_kind, Rights::MAP)?;
+                Ok::<_, SysError>((frame, space))
+            })??;
             let (frame_obj, to) = {
-                // Сериал деривации: пара «map → запись в реестр» атомарна
-                // против `CAP_REVOKE` (порядок DERIVATION_LOCK → ячейки —
-                // как в crate::cap). It also makes «not mapped anywhere →
+                // The frame range's and the space's locks: «map → record»
+                // is atomic against revoke/destroy of the range (sweep
+                // under the range's lock) and against unmap/protect of
+                // the space. It also makes «not mapped anywhere →
                 // begin_retype» atomic against other maps of the range.
-                let _serial = DERIVATION_LOCK.lock();
-                match self.map_locked(ctx, args, word, frame_kind, space_kind, window)? {
-                    None => return Ok(0),
-                    Some(_) if retyped => return Err(SysError::Frame(FrameError::Busy)),
-                    Some(plan) => plan,
+                let _objects = OBJECT_LOCKS.lock_two(expect.0, expect.1);
+                match self.map_locked(ctx, args, word, frame_kind, space_kind, window, expect)? {
+                    MapStep::Mapped => return Ok(0),
+                    MapStep::Moved => continue,
+                    MapStep::Retype(..) if retyped => return Err(SysError::Frame(FrameError::Busy)),
+                    MapStep::Retype(frame, to) => (frame, to),
                 }
             };
             self.frames
@@ -421,7 +430,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
     }
 
-    /// `MEM_MAP` under `DERIVATION_LOCK`: maps and records the mapping
+    /// `MEM_MAP` under `OBJECT_LOCKS`: maps and records the mapping
     /// (`None`), or, when pool memory asks for another memory type than
     /// it has, starts the retype and returns what to finish outside the
     /// lock. A range mapped anywhere keeps its type: its mappings were
@@ -434,7 +443,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
         frame_kind: CapKind,
         space_kind: CapKind,
         window: Option<(usize, usize)>,
-    ) -> Result<Option<(usize, system_types::frames::CacheAttr)>, SysError> {
+        expect: (usize, usize),
+    ) -> Result<MapStep, SysError> {
         use system_types::frames::MapType;
         let (rights, requested) = (word.rights, word.cache);
         // Оба капа принадлежат вызывающему — резолвятся под ОДНИМ локом ячейки.
@@ -453,6 +463,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let space_obj = self.procs.with_process_ref(ctx.proc, |p| {
             resolve_in_process::<A, AddressSpaceKObj>(p, args[2], space_kind, Rights::MAP)
         })??;
+        if (frame_obj, space_obj) != expect {
+            return Ok(MapStep::Moved);
+        }
         if !frame_rights.contains(rights) {
             return Err(SysError::Cap(CapError::RightsMismatch));
         }
@@ -463,11 +476,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
             MapType::Ready(cache) => cache,
             MapType::Weaker => return Err(SysError::BadArgument),
             MapType::Retype(to) => {
-                if !self.unmap.sites_of(frame_obj).is_empty() {
+                if self.unmap.site_count(frame_obj) != 0 {
                     return Err(SysError::Frame(FrameError::Busy));
                 }
                 self.frames.begin_retype(frame_obj, to)?;
-                return Ok(Some((frame_obj, to)));
+                return Ok(MapStep::Retype(frame_obj, to));
             }
         };
         let owner = self
@@ -499,7 +512,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Реестр (шаг 14): производная материализована — фиксируем место.
         // Ревокация снимет его sweep'ом из ЖИВОГО vspace держателя.
         self.unmap.record_with(frame_obj, space_obj, args[4], len, frame_rights, word.pinned);
-        Ok(None)
+        Ok(MapStep::Mapped)
     }
 
     /// `MEM_UNMAP(as_handle, as_kind, va, len)`.
@@ -534,7 +547,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// кадров в куче ядра ограничен, а лок ячейки процесса не держится
     /// через весь гигабайт. Интервал длиннее пакета сначала проверяется
     /// целиком (всё отображено) — отказ без мутаций, как раньше. Каждый
-    /// пакет: под `DERIVATION_LOCK` — unmap + сбор анонимных кадров +
+    /// пакет: под `OBJECT_LOCKS` — unmap + сбор анонимных кадров +
     /// вычерк из реестра; ВНЕ локов — барьер shootdown, затем кадры
     /// пулу (`Pending` — в карантин) и возврат заряда группам.
     ///
@@ -574,7 +587,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             let cut = at.saturating_add(batch_bytes) & !(LEAF_SPAN - 1);
             let n = if cut > at { cut.min(end) - at } else { (end - at).min(batch_bytes) };
             let orphans = {
-                let _serial = DERIVATION_LOCK.lock();
+                let _space = OBJECT_LOCKS.lock(space_obj);
                 self.procs.with_process(owner, |p| {
                     p.unmap_user_collect(VirtualAddress::new(at), n, &mut freed)
                 })??;
@@ -849,7 +862,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // при любом состоянии таблиц).
         MemoryFlags::for_rights(rights.union(Rights::MAP))?;
         {
-            let _serial = DERIVATION_LOCK.lock();
+            let _space = OBJECT_LOCKS.lock(space_obj);
             self.procs.with_process(owner, |p| {
                 self.protect_allowed(p, space_obj, args[2], args[3], rights)?;
                 p.protect_user(VirtualAddress::new(args[2]), args[3], rights)
@@ -865,7 +878,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// Каждая страница `[va, va + len)` — анонимная память AS (права
     /// любые с W^X: она своя) либо кадровое отображение, чей кап кадра
     /// разрешал `rights`. Не отображённое — `NotMapped`, кадр без
-    /// нужных прав — `RightsMismatch`. Под `DERIVATION_LOCK` и ячейкой
+    /// нужных прав — `RightsMismatch`. Под `OBJECT_LOCKS` и ячейкой
     /// владельца (реестр — листовой лок).
     fn protect_allowed(
         &self,
@@ -1014,14 +1027,14 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// Шаг 22: страницы диапазона возвращаются группе владельца капа
     /// (вызывающего) — симметрично заряду в `mem_alloc`.
     ///
-    /// Правка 2026-12-07 (барьер вне DERIVATION_LOCK): sweep снимаемых
+    /// Правка 2026-12-07 (барьер вне OBJECT_LOCKS): sweep снимаемых
     /// отображений и возврат кадров идут под серий-локом деривации, но
     /// БЕЗ ожидания TLB-барьера: `unmap_derived` разнесён на «захват
     /// записей» (drain) под локом и «вырывание + барьер» после его
     /// отпускания, а `frames.release` (возврат псевдонима WB в прямом
     /// отображении ждёт барьер в `DirectMap::retype`) зовётся тоже вне
     /// лока. Иначе: тело сисколла всегда с IF=0 (SFMASK), ядро, ждущее
-    /// `DERIVATION_LOCK` в MEM_MAP/MINT, не отвечало бы на shootdown-IPI,
+    /// `OBJECT_LOCKS` в MEM_MAP/MINT, не отвечало бы на shootdown-IPI,
     /// и барьер выходил бы по бюджету (~0,5 с). Владельческой записи уже
     /// нет, поэтому MEM_MAP между отпиранием лока и release переходит в
     /// Busy — вырванные адреса не вернутся.
@@ -1035,13 +1048,12 @@ impl<'a, A: Arch> Syscall<'a, A> {
             // Сериал деривации: захват записей реестра атомарен против
             // «map → запись» (MEM_MAP под тем же локом). Барьера внутри
             // нет — см. док-блок.
-            let _serial = DERIVATION_LOCK.lock();
-            let removed = self
-                .procs
-                .with_process(ctx.proc, |p| {
-                    p.remove_owned_capability::<FrameRangeKObj>(id)
-                })??;
-            let object_id = removed.object_id();
+            let (_object, object_id, removed) = self.with_owned_locked::<FrameRangeKObj, _>(
+                ctx.proc,
+                id,
+                |p| p.remove_owned_capability::<FrameRangeKObj>(id),
+            )?;
+            let removed = removed?;
             // Число страниц — ДО возврата кадров (запись реестра умирает).
             let pages = self.frames.range_info(object_id).map(|(_, p, _)| p as u64);
             // Sweep производных отображений ДО возврата кадров пулу:
@@ -1148,6 +1160,17 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let fence = crate::flush_barrier();
         (unmapped, fence)
     }
+}
+
+/// What one `map_locked` attempt did.
+enum MapStep {
+    /// Mapped and recorded.
+    Mapped,
+    /// A handle names another object than the one locked: start over.
+    Moved,
+    /// Pool memory needs another memory type: finish the retype of the
+    /// range outside the locks, then map again.
+    Retype(usize, system_types::frames::CacheAttr),
 }
 
 /// Unmaps the runs of `[va, va + len)` whose pages are backed by
@@ -2067,6 +2090,62 @@ mod tests {
         let sweep = c.env.unmap.sweep(obj, Keep::Pinned, orphan);
         let (torn, _) = c.env.syscall().unmap_sites(obj, &sweep.torn);
         assert_eq!(torn, 1);
+        assert!(c.vm.lock().entries.is_empty());
+    }
+
+    /// OBJECT_LOCKS (2026-12-09): MEM_MAP racing CAP_REVOKE of the same
+    /// range on two threads. The map either lands before the sweep (and
+    /// is torn) or finds the cap gone — never a mapping or a registry
+    /// record left behind after the revoke.
+    #[test]
+    fn mem_map_racing_revoke_leaves_nothing_behind() {
+        let c = setup();
+        let (_, pool) = new_pool(&c, 4096);
+        for round in 0..300 {
+            let frame = ok(&c, abi::SYS_MEM_ALLOC, [pool, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+            let va = VA + round * len_of(4);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let sc = c.env.syscall();
+                    let ctx = c.env.ctx(c.task, c.pid);
+                    let _ = sc.mem_map(&ctx, &[frame, abi::CAP_KIND_OWNED, c.aspace, abi::CAP_KIND_OWNED, va, rw()]);
+                });
+                s.spawn(|| {
+                    let sc = c.env.syscall();
+                    let ctx = c.env.ctx(c.task, c.pid);
+                    let mut q = c.env.queue.lock();
+                    sc.cap_revoke(&ctx, &[frame, 0, 0, 0, 0, 0], &mut *q).unwrap();
+                });
+            });
+            assert_eq!(c.env.unmap.total(), 0, "round {round}: no record outlives the revoke");
+            assert!(c.vm.lock().entries.is_empty(), "round {round}: no mapping outlives the revoke");
+        }
+    }
+
+    /// OBJECT_LOCKS: maps and unmaps in one space from two threads keep
+    /// the registry in step with the page tables.
+    #[test]
+    fn concurrent_map_and_unmap_in_one_space_stay_consistent() {
+        let c = setup();
+        let (_, pool) = new_pool(&c, 64);
+        let frames: Vec<usize> =
+            (0..4).map(|_| ok(&c, abi::SYS_MEM_ALLOC, [pool, abi::CAP_KIND_OWNED, 0, 0, 0, 0])).collect();
+        std::thread::scope(|s| {
+            for (t, &frame) in frames.iter().enumerate() {
+                let c = &c;
+                s.spawn(move || {
+                    let sc = c.env.syscall();
+                    let ctx = c.env.ctx(c.task, c.pid);
+                    let va = VA + t * len_of(4);
+                    for _ in 0..200 {
+                        sc.mem_map(&ctx, &[frame, abi::CAP_KIND_OWNED, c.aspace, abi::CAP_KIND_OWNED, va, rw()])
+                            .unwrap();
+                        sc.mem_unmap(&ctx, &[c.aspace, abi::CAP_KIND_OWNED, va, len_of(0), 0, 0]).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(c.env.unmap.total(), 0);
         assert!(c.vm.lock().entries.is_empty());
     }
 

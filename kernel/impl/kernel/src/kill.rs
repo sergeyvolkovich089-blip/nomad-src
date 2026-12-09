@@ -372,6 +372,9 @@ fn teardown_dead_impl<A>(
                         let mut orphans = alloc::vec::Vec::new();
                         if let Some(unmap) = crate::boot::UNMAP.get() {
                             for oid in dead_as.iter() {
+                                // The space's lock: a MEM_MAP into it
+                                // records before this or not at all.
+                                let _space = system_impl::cap::OBJECT_LOCKS.lock(*oid);
                                 orphans.extend(unmap.forget_space(*oid));
                             }
                         }
