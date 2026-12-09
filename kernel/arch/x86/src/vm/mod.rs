@@ -678,7 +678,7 @@ unsafe impl VirtualMemory for X86Vm {
     }
 
 
-    /// Шаг 15: flush — ПОЛНАЯ инвалидация: локальные invlpg + межпроцессорный
+    /// Шаг 15: flush — ПОЛНАЯ инвалидация: локальная + межпроцессорный
     /// shootdown (запрос в слот + IPI вектором [`crate::tlb::TLB_VECTOR`]
     /// всем прочим online-ядрам; барьер подтверждений — отдельно, ВНЕ локов,
     /// см. `system_impl::FLUSH_BARRIER` и `crate::tlb::shootdown_barrier`).
@@ -686,14 +686,10 @@ unsafe impl VirtualMemory for X86Vm {
     /// ячейкой процесса-владельца, а барьер под локом — потенциал дедлока
     /// (приёмник с IF=0 в чужом спине). Контракт trait'а обновлён
     /// (`VirtualMemory::flush`).
+    ///
+    /// The local invalidation is `broadcast_flush`'s own (2026-12-09:
+    /// a second `invlpg` loop here ran every unmap's local pass twice).
     fn flush(&mut self, virt: VirtualAddress, len: usize) {
-        let granule = PageSize::Kb4.bytes();
-        let end = virt.as_usize().saturating_add(len);
-        for va in (virt.as_usize()..end).step_by(granule) {
-            x86_64::instructions::tlb::flush(VirtAddr::new(va as u64));
-        }
-        // Широковещательный запрос: чужие ядра с этим корнем в CR3
-        // инвалидируют свои записи; локальный ран уже сделан выше.
         crate::tlb::broadcast_flush(self.root as u64, virt.as_usize(), len);
     }
 
