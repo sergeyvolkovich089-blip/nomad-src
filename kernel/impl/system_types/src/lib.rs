@@ -12,6 +12,7 @@ pub mod gen_slots;
 pub mod iova;
 pub mod irq;
 pub mod kobject;
+pub mod objlock;
 pub mod pool;
 pub mod process_table;
 pub mod tcb;

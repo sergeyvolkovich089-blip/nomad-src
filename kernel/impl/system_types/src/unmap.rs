@@ -21,13 +21,15 @@
 //!
 //! # Атомарность против ревокации
 //!
-//! Запись (`record`) и дренаж (`drain_frame`) вызываются под
-//! серий-локом деривации `DERIVATION_LOCK` (system_impl): `MEM_MAP`
-//! держит лок вокруг пары «map → record», `CAP_REVOKE` — вокруг
-//! «drain → unmap». Поэтому между materialизацией производной и её
-//! учётом нет окна, в котором revoke мог бы пропустить отображение.
-//! Сам реестр лочит только собственный `Mutex` (листовой лок): порядок
-//! «DERIVATION_LOCK → ячейка процесса → реестр» инверсий не даёт.
+//! `MEM_MAP` holds the range's object lock ([`crate::objlock`]; until
+//! 2026-12-09 one global `DERIVATION_LOCK`) around "resolve → map →
+//! record"; the owner's end of the range (revoke, destroy, death)
+//! takes the same lock while it makes the range unresolvable (owner
+//! record and references gone) and only then sweeps. Поэтому между
+//! materialизацией производной и её учётом нет окна, в котором revoke
+//! мог бы пропустить отображение. The registry's own locks are shards
+//! (see [`UnmapRegistry`]), leaf locks: order "object locks → process
+//! cell → space shard → frame shard".
 //!
 //! # Гигиена
 //!
@@ -44,7 +46,7 @@
 //! (см. [`crate::gen_slots`]): переиспользованный слот получает новый
 //! id, поэтому числовые ключи не могут начать означать чужой объект.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use ksync::Mutex;
@@ -108,45 +110,64 @@ pub struct Sweep {
     pub orphaned: bool,
 }
 
-struct Inner {
-    /// AS → (va → record).
-    spaces: BTreeMap<usize, BTreeMap<usize, Rec>>,
-    /// Ranges waiting for their last mapping to go.
-    orphans: BTreeMap<usize, Orphan>,
+/// Shards of the per-space record maps and of the per-frame index
+/// (powers of two). Map/unmap of different address spaces and frames
+/// take different shard locks (2026-12-09: the registry had one lock,
+/// taken by every MEM_MAP, MEM_UNMAP batch and MEM_PROTECT run).
+const SPACE_SHARDS: usize = 32;
+const FRAME_SHARDS: usize = 32;
+
+/// AS → (va → record).
+type Spaces = BTreeMap<usize, BTreeMap<usize, Rec>>;
+
+/// The per-frame index: where the range is mapped, and its orphan
+/// record once its owner is gone.
+#[derive(Default)]
+struct FrameEntry {
+    /// `(space, va)` of every record of the range.
+    sites: BTreeSet<(usize, usize)>,
+    /// Set while the range waits for its last mapping to go.
+    orphan: Option<Orphan>,
 }
 
-impl Inner {
-    fn has_sites(&self, frame: usize) -> bool {
-        self.spaces.values().any(|b| b.values().any(|r| r.frame == frame))
-    }
+type Frames = BTreeMap<usize, FrameEntry>;
 
-    /// The orphans among `touched` that no mapping backs any more,
-    /// removed from the orphan set.
-    fn settle(&mut self, touched: &mut Vec<usize>) -> Vec<Orphan> {
-        let mut done = Vec::new();
-        if self.orphans.is_empty() {
-            return done;
-        }
-        touched.sort_unstable();
-        touched.dedup();
-        for &frame in touched.iter() {
-            if self.orphans.contains_key(&frame) && !self.has_sites(frame) {
-                if let Some(o) = self.orphans.remove(&frame) {
-                    done.push(o);
-                }
-            }
-        }
-        done
-    }
+#[repr(align(64))]
+struct SpaceShard(Mutex<Spaces>);
+
+#[repr(align(64))]
+struct FrameShard(Mutex<Frames>);
+
+fn shard_of(id: usize, shards: usize) -> usize {
+    let h = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> (64 - shards.trailing_zeros())) as usize
 }
 
 /// Реестр производных отображений: object id диапазона → места.
 ///
-/// Внутреннее представление — два вложенных `BTreeMap`
-/// «space → va → запись»: прямая проекция «одно место на
-/// (AS, va)» следует из `MapError::AlreadyMapped` (VM не даёт
-/// двум отображениям пересечься), а расщепление при частичном
-/// unmap'е сохраняет точный интервал каждой живой записи.
+/// Внутреннее представление — «space → va → запись» (прямая проекция
+/// «одно место на (AS, va)» следует из `MapError::AlreadyMapped`: VM
+/// не даёт двум отображениям пересечься; расщепление при частичном
+/// unmap'е сохраняет точный интервал каждой живой записи), sharded by
+/// space, plus an index «frame → sites + orphan», sharded by frame.
+/// A revoke reads its range's sites from the index instead of scanning
+/// every record of every address space.
+///
+/// # Locking
+///
+/// Order: space shard → frame shard (never the reverse). Every change
+/// of a space's records updates the index while the space shard is
+/// still held, so anyone holding a space shard sees records and index
+/// agree for that space. A sweep reads the index, drops it, then takes
+/// the space shards one at a time and re-checks each record; the
+/// orphan decision is made under the frame shard, where unmaps
+/// decrement — so "pins remain → orphan recorded" and "last pin
+/// unmapped → orphan returned" cannot both miss each other.
+///
+/// Atomicity against concurrent maps of the SAME range is not the
+/// registry's job: callers hold the range's object lock
+/// ([`crate::objlock`]) around "map → record" and around the owner's
+/// end of the range.
 ///
 /// Pinned mappings (`MAP_PIN`, 2026-12-09): a server maps a client's
 /// session ring once and reads it on every request. If the client's
@@ -155,18 +176,46 @@ impl Inner {
 /// instead; the range becomes an [`Orphan`] and returns to its pool
 /// when the mapper unmaps it (session end) or dies.
 pub struct UnmapRegistry {
-    inner: Mutex<Inner>,
+    spaces: [SpaceShard; SPACE_SHARDS],
+    frames: [FrameShard; FRAME_SHARDS],
 }
 
 impl UnmapRegistry {
     /// Пустой реестр.
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(Inner {
-                spaces: BTreeMap::new(),
-                orphans: BTreeMap::new(),
-            }),
+            spaces: core::array::from_fn(|_| SpaceShard(Mutex::new(BTreeMap::new()))),
+            frames: core::array::from_fn(|_| FrameShard(Mutex::new(BTreeMap::new()))),
         }
+    }
+
+    fn space_shard(&self, space: usize) -> &Mutex<Spaces> {
+        &self.spaces[shard_of(space, SPACE_SHARDS)].0
+    }
+
+    fn frame_shard(&self, frame: usize) -> &Mutex<Frames> {
+        &self.frames[shard_of(frame, FRAME_SHARDS)].0
+    }
+
+    /// Index: `(space, va)` now holds a record of `frame`.
+    fn index_add(&self, frame: usize, space: usize, va: usize) {
+        self.frame_shard(frame).lock().entry(frame).or_default().sites.insert((space, va));
+    }
+
+    /// Index: `(space, va)` no longer holds a record of `frame`. With
+    /// `settle`, an orphan left without sites is taken out and returned;
+    /// without, it stays (the sweep decides it itself).
+    fn index_remove(&self, frame: usize, space: usize, va: usize, settle: bool) -> Option<Orphan> {
+        let mut shard = self.frame_shard(frame).lock();
+        let entry = shard.get_mut(&frame)?;
+        entry.sites.remove(&(space, va));
+        if !entry.sites.is_empty() {
+            return None;
+        }
+        if entry.orphan.is_some() && !settle {
+            return None;
+        }
+        shard.remove(&frame).and_then(|e| e.orphan)
     }
 
     /// Записать производное отображение (после успешного `MEM_MAP`).
@@ -188,20 +237,25 @@ impl UnmapRegistry {
         rights: Rights,
         pinned: bool,
     ) {
-        let mut inner = self.inner.lock();
-        inner
-            .spaces
+        let mut spaces = self.space_shard(space).lock();
+        let old = spaces
             .entry(space)
             .or_default()
             .insert(va, Rec { frame, len, rights, pinned });
+        if let Some(old) = old {
+            // An orphan whose only site this was stays an orphan: the
+            // collision is a VM invariant violation, keep it visible.
+            let _ = self.index_remove(old.frame, space, va, false);
+        }
+        self.index_add(frame, space, va);
     }
 
     /// Every page in the range must be backed by a live mapping whose
     /// original frame capability allowed the requested permissions.
     pub fn permits(&self, space: usize, va: usize, len: usize, rights: Rights) -> bool {
         let Some(end) = va.checked_add(len) else { return false };
-        let inner = self.inner.lock();
-        let Some(bucket) = inner.spaces.get(&space) else { return false };
+        let spaces = self.space_shard(space).lock();
+        let Some(bucket) = spaces.get(&space) else { return false };
         let mut cursor = va;
         while cursor < end {
             let Some((&start, rec)) = bucket.range(..=cursor).next_back() else {
@@ -220,8 +274,8 @@ impl UnmapRegistry {
     /// диапазонов, где кадровые отображения чередуются с анонимной
     /// памятью (её учёт — в процессе, [`crate::anon`]).
     pub fn covering(&self, space: usize, at: usize) -> Option<(usize, usize, Rights)> {
-        let inner = self.inner.lock();
-        let (&start, rec) = inner.spaces.get(&space)?.range(..=at).next_back()?;
+        let spaces = self.space_shard(space).lock();
+        let (&start, rec) = spaces.get(&space)?.range(..=at).next_back()?;
         (start + rec.len > at).then_some((start, rec.len, rec.rights))
     }
 
@@ -239,11 +293,12 @@ impl UnmapRegistry {
     /// Returns the orphans whose last mapping this was: the caller
     /// releases them once the unmap's TLB barrier is confirmed.
     pub fn forget(&self, space: usize, va: usize, len: usize) -> Vec<Orphan> {
+        let mut done = Vec::new();
         if len == 0 {
-            return Vec::new();
+            return done;
         }
-        let mut inner = self.inner.lock();
-        let Some(bucket) = inner.spaces.get_mut(&space) else { return Vec::new() };
+        let mut spaces = self.space_shard(space).lock();
+        let Some(bucket) = spaces.get_mut(&space) else { return done };
         let lo = va;
         let hi = va.saturating_add(len);
         let mut hit: Vec<(usize, Rec)> = Vec::new();
@@ -255,26 +310,36 @@ impl UnmapRegistry {
                 hit.push((rva, *rec));
             }
         }
-        let mut touched = Vec::with_capacity(hit.len());
         for (rva, rec) in hit {
             let rhi = rva.saturating_add(rec.len);
             bucket.remove(&rva);
-            touched.push(rec.frame);
-            // Остаток слева: [rva, min(rhi, lo))
+            // Remainders are indexed before the old site goes: the
+            // range never looks unmapped while part of it still is.
+            // Остаток слева: [rva, min(rhi, lo)) — keeps the key `rva`.
             let left_end = rhi.min(lo);
-            if rva < left_end {
+            let left = rva < left_end;
+            if left {
                 bucket.insert(rva, Rec { len: left_end - rva, ..rec });
             }
             // Остаток справа: [max(rva, hi), rva+rlen)
             let begin = rva.max(hi);
             if begin < rhi {
-                bucket.insert(begin, Rec { len: rhi - begin, ..rec });
+                let stale = bucket.insert(begin, Rec { len: rhi - begin, ..rec });
+                if let Some(stale) = stale {
+                    // Only with overlapping records (a VM invariant
+                    // violation): the overwritten one leaves the index.
+                    done.extend(self.index_remove(stale.frame, space, begin, true));
+                }
+                self.index_add(rec.frame, space, begin);
+            }
+            if !left {
+                done.extend(self.index_remove(rec.frame, space, rva, true));
             }
         }
         if bucket.is_empty() {
-            inner.spaces.remove(&space);
+            spaces.remove(&space);
         }
-        inner.settle(&mut touched)
+        done
     }
 
     /// Ронять все записи данного AS (teardown kill-каскадом).
@@ -284,82 +349,117 @@ impl UnmapRegistry {
     /// больше нет, записи о его местах — мусор. Returns the orphans
     /// this space was the last to map.
     pub fn forget_space(&self, space: usize) -> Vec<Orphan> {
-        let mut inner = self.inner.lock();
-        let Some(bucket) = inner.spaces.remove(&space) else { return Vec::new() };
-        let mut touched: Vec<usize> = bucket.values().map(|r| r.frame).collect();
-        inner.settle(&mut touched)
+        let mut spaces = self.space_shard(space).lock();
+        let Some(bucket) = spaces.remove(&space) else { return Vec::new() };
+        let mut done = Vec::new();
+        for (va, rec) in bucket {
+            done.extend(self.index_remove(rec.frame, space, va, true));
+        }
+        done
     }
 
     /// Изъять ВСЕ места производных отображений диапазона (sweep
     /// ревокации без учёта закрепления). Вызывающий вырывает их из
     /// vspace и возвращает кадры пулу только после.
     pub fn drain_frame(&self, frame: usize) -> Vec<MappingSite> {
-        let mut inner = self.inner.lock();
-        Self::take(&mut inner, frame, |_| true)
+        self.take(frame, |_| true)
     }
 
     /// The owner's end of a range (revoke, destroy, death): takes out
     /// the sites `keep` does not protect and, when any remain, records
-    /// the range as `orphan` — atomically, so an unmap racing the sweep
-    /// cannot slip between "pins remain" and "orphan recorded".
+    /// the range as `orphan` — so an unmap racing the sweep cannot slip
+    /// between "pins remain" and "orphan recorded" (both decide under
+    /// the range's frame shard).
+    ///
+    /// The caller holds the range's object lock, or has made the range
+    /// unresolvable (no owner record, no references): no new site of
+    /// it can appear during the sweep.
     pub fn sweep(&self, frame: usize, keep: Keep, orphan: Orphan) -> Sweep {
-        let mut inner = self.inner.lock();
         let torn = match keep {
-            Keep::Pinned => Self::take(&mut inner, frame, |r| !r.pinned),
+            Keep::Pinned => self.take(frame, |r| !r.pinned),
             Keep::All => Vec::new(),
         };
-        let orphaned = inner.has_sites(frame);
+        let mut shard = self.frame_shard(frame).lock();
+        let orphaned = shard.get(&frame).is_some_and(|e| !e.sites.is_empty());
         if orphaned {
-            inner.orphans.insert(frame, Orphan { frame, ..orphan });
+            if let Some(e) = shard.get_mut(&frame) {
+                e.orphan = Some(Orphan { frame, ..orphan });
+            }
+        } else {
+            shard.remove(&frame);
         }
         Sweep { torn, orphaned }
     }
 
-    fn take(inner: &mut Inner, frame: usize, pick: impl Fn(&Rec) -> bool) -> Vec<MappingSite> {
+    /// Take out the records of `frame` that `pick` selects: the index
+    /// names the candidates, each is re-checked under its space shard.
+    fn take(&self, frame: usize, pick: impl Fn(&Rec) -> bool) -> Vec<MappingSite> {
+        let candidates: Vec<(usize, usize)> = match self.frame_shard(frame).lock().get(&frame) {
+            Some(e) => e.sites.iter().copied().collect(),
+            None => return Vec::new(),
+        };
         let mut sites = Vec::new();
-        for (space, bucket) in inner.spaces.iter_mut() {
-            let hit: Vec<(usize, usize)> = bucket
-                .iter()
-                .filter(|&(_, r)| r.frame == frame && pick(r))
-                .map(|(va, r)| (*va, r.len))
-                .collect();
-            for (va, len) in hit {
-                bucket.remove(&va);
-                sites.push(MappingSite { space: *space, va, len });
+        for (space, va) in candidates {
+            let mut spaces = self.space_shard(space).lock();
+            let Some(bucket) = spaces.get_mut(&space) else { continue };
+            match bucket.get(&va) {
+                Some(rec) if rec.frame == frame && pick(rec) => {
+                    let len = rec.len;
+                    bucket.remove(&va);
+                    // The orphan decision is the sweep's own.
+                    let _ = self.index_remove(frame, space, va, false);
+                    sites.push(MappingSite { space, va, len });
+                }
+                _ => {}
+            }
+            if bucket.is_empty() {
+                spaces.remove(&space);
             }
         }
-        inner.spaces.retain(|_, b| !b.is_empty());
         sites
     }
 
     /// Снимок мест производных отображений диапазона (диагностика
     /// и тесты; sweep не делает — для него есть `drain_frame`).
     pub fn sites_of(&self, frame: usize) -> Vec<MappingSite> {
-        let inner = self.inner.lock();
+        let candidates: Vec<(usize, usize)> = match self.frame_shard(frame).lock().get(&frame) {
+            Some(e) => e.sites.iter().copied().collect(),
+            None => return Vec::new(),
+        };
         let mut sites = Vec::new();
-        for (space, bucket) in inner.spaces.iter() {
-            for (va, rec) in bucket.iter() {
-                if rec.frame == frame {
-                    sites.push(MappingSite { space: *space, va: *va, len: rec.len });
-                }
+        for (space, va) in candidates {
+            let spaces = self.space_shard(space).lock();
+            if let Some(rec) = spaces.get(&space).and_then(|b| b.get(&va))
+                && rec.frame == frame
+            {
+                sites.push(MappingSite { space, va, len: rec.len });
             }
         }
         sites
     }
 
+    /// How many records the range has (live mappings; split pieces
+    /// count apart): one index lookup, no scan.
+    pub fn site_count(&self, frame: usize) -> usize {
+        self.frame_shard(frame).lock().get(&frame).map_or(0, |e| e.sites.len())
+    }
+
     /// Is the range waiting for its last mapping to go?
     pub fn is_orphan(&self, frame: usize) -> bool {
-        self.inner.lock().orphans.contains_key(&frame)
+        self.frame_shard(frame).lock().get(&frame).is_some_and(|e| e.orphan.is_some())
     }
 
     /// Общее число записей (квота-диагностика).
     pub fn total(&self) -> usize {
-        self.inner.lock().spaces.values().map(|b| b.len()).sum()
+        self.spaces
+            .iter()
+            .map(|s| s.0.lock().values().map(|b| b.len()).sum::<usize>())
+            .sum()
     }
 
     /// Число зарегистрированных AS (диагностика).
     pub fn spaces(&self) -> usize {
-        self.inner.lock().spaces.len()
+        self.spaces.iter().map(|s| s.0.lock().len()).sum()
     }
 }
 
@@ -594,5 +694,97 @@ mod tests {
         assert!(reg.covering(SPACE, 0x4000_6000).is_none());
         assert!(reg.covering(SPACE, 0x4000_2000).is_some());
         assert!(reg.covering(SPACE, 0x4000_8000).is_some());
+    }
+
+    #[test]
+    fn site_count_follows_splits_and_sweeps() {
+        let reg = UnmapRegistry::new();
+        reg.record(FRAME, SPACE, 0x4000_0000, 0x8000, Rights::READ);
+        reg.record(FRAME, SPACE2, 0x4000_0000, 0x1000, Rights::READ);
+        assert_eq!(reg.site_count(FRAME), 2);
+        reg.forget(SPACE, 0x4000_1000, 0x1000);
+        assert_eq!(reg.site_count(FRAME), 3, "a hole splits one record in two");
+        assert_eq!(reg.sites_of(FRAME).len(), 3);
+        reg.forget(SPACE, 0x4000_0000, 0x1000);
+        assert_eq!(reg.site_count(FRAME), 2);
+        let s = reg.sweep(FRAME, Keep::Pinned, ORPHAN);
+        assert_eq!(s.torn.len(), 2);
+        assert_eq!(reg.site_count(FRAME), 0);
+        assert_eq!(reg.total(), 0);
+    }
+
+    /// Threads map and unmap in their own spaces, sharing frames: the
+    /// index and the records agree at the end (nothing lost, nothing
+    /// stale).
+    #[test]
+    fn concurrent_maps_and_unmaps_keep_the_index_exact() {
+        use std::sync::Arc;
+        let reg = Arc::new(UnmapRegistry::new());
+        let threads: Vec<_> = (0..8usize)
+            .map(|t| {
+                let reg = Arc::clone(&reg);
+                std::thread::spawn(move || {
+                    let space = 0x7000_0000 + t;
+                    for round in 0..2_000usize {
+                        let frame = 0x6000_0000 + (round % 5);
+                        let va = 0x4000_0000 + (round % 64) * 0x10_000;
+                        reg.record(frame, space, va, 0x4000, Rights::READ);
+                        if round % 3 == 0 {
+                            // Partial unmap: split, then the rest.
+                            reg.forget(space, va + 0x1000, 0x1000);
+                        }
+                        if round % 2 == 0 {
+                            reg.forget(space, va, 0x4000);
+                        }
+                    }
+                    for i in 0..64usize {
+                        if i % 2 == 1 {
+                            reg.forget(space, 0x4000_0000 + i * 0x10_000, 0x4000);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let indexed: usize = (0..5).map(|f| reg.site_count(0x6000_0000 + f)).sum();
+        assert_eq!(indexed, reg.total(), "index and records agree");
+        assert_eq!(reg.total(), 0, "every mapping was unmapped");
+    }
+
+    /// The owner's sweep races the mapper's unmap of the last pinned
+    /// mapping: the range is released exactly once — by the sweep (not
+    /// orphaned) or by the unmap (orphan returned), never both, never
+    /// neither.
+    #[test]
+    fn sweep_racing_the_last_unmap_releases_exactly_once() {
+        use std::sync::{Arc, Barrier};
+        for round in 0..2_000usize {
+            let reg = Arc::new(UnmapRegistry::new());
+            let frame = 0x6000_0000 + round;
+            reg.record_with(frame, SPACE, 0x4000_0000, 0x2000, Rights::READ, true);
+            reg.record_with(frame, SPACE2, 0x5000_0000, 0x1000, Rights::READ, true);
+            let go = Arc::new(Barrier::new(2));
+            let unmapper = {
+                let (reg, go) = (Arc::clone(&reg), Arc::clone(&go));
+                std::thread::spawn(move || {
+                    go.wait();
+                    let mut back = reg.forget(SPACE, 0x4000_0000, 0x1000);
+                    back.extend(reg.forget(SPACE2, 0x5000_0000, 0x1000));
+                    back.extend(reg.forget(SPACE, 0x4000_1000, 0x1000));
+                    back
+                })
+            };
+            go.wait();
+            let s = reg.sweep(frame, Keep::Pinned, ORPHAN);
+            let back = unmapper.join().unwrap();
+            assert!(s.torn.is_empty(), "pinned sites are never torn");
+            let released = usize::from(!s.orphaned) + back.len();
+            assert_eq!(released, 1, "round {round}: orphaned={} back={back:?}", s.orphaned);
+            assert!(back.iter().all(|o| o.frame == frame));
+            assert!(!reg.is_orphan(frame));
+            assert_eq!(reg.total(), 0);
+        }
     }
 }
