@@ -953,8 +953,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     return Err(Errno::IsDir);
                 }
                 let mut total = 0;
+                let chunk = self.vfs.io_chunk();
                 while total < buf.len() {
-                    let want = (buf.len() - total).min(fs::FS_PAGE_SIZE as usize);
+                    let want = (buf.len() - total).min(chunk);
                     let n = self
                         .vfs
                         .read(d.handle, d.cursor, &mut buf[total..total + want])
@@ -1066,8 +1067,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     d.cursor = d.size;
                 }
                 let mut total = 0;
+                let chunk = self.vfs.io_chunk();
                 while total < data.len() {
-                    let want = (data.len() - total).min(fs::FS_PAGE_SIZE as usize);
+                    let want = (data.len() - total).min(chunk);
                     let n = self
                         .vfs
                         .write(d.handle, d.cursor, &data[total..total + want])

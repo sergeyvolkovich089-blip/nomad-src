@@ -161,6 +161,9 @@ pub const DEFAULT_WINDOW_BUDGET_PAGES: u64 = 256;
 /// not fail because cached file snapshots took everything. One MiB.
 pub const WINDOW_POOL_RESERVE_PAGES: u64 = 256;
 
+/// One read/write step of COPY inside the server.
+const COPY_STEP: usize = 64 * 1024;
+
 /// The FS server: the VFS core, the kernel seam, and the brand policy
 /// — everything the loop needs, nothing the wire says.
 pub struct FsServer<K: KernelSeam> {
@@ -196,6 +199,9 @@ pub struct FsServer<K: KernelSeam> {
     timer_ep: Option<u64>,
     /// The timer dialogue's correlation tag.
     timer_tag: u64,
+    /// Bound data areas (`FS_OP_BIND_DATA`), by connection brand:
+    /// mapped once, pinned, until the connection ends.
+    data_areas: alloc::collections::BTreeMap<u64, crate::transport::MapView>,
 }
 
 impl<K: KernelSeam> FsServer<K> {
@@ -217,6 +223,7 @@ impl<K: KernelSeam> FsServer<K> {
             image_pages: alloc::collections::BTreeMap::new(),
             timer_ep: None,
             timer_tag: 0,
+            data_areas: alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -392,6 +399,10 @@ impl<K: KernelSeam> FsServer<K> {
             FS_OP_OPEN_BUF => self.op_open_buf(req.tag, brand, req.frame_cap),
             FS_OP_READ => self.op_read(req.tag, brand, req.handle, req.offset, req.frame_cap),
             FS_OP_WRITE | fs::FS_OP_WRITE_BUF => self.op_write(brand, &req, now_ms),
+            fs::FS_OP_BIND_DATA => self.op_bind_data(req.tag, brand, req.frame_cap),
+            fs::FS_OP_READ_DATA => self.op_read_data(req.tag, brand, req.handle, req.offset),
+            fs::FS_OP_WRITE_DATA => self.op_write_data(req.tag, brand, req.handle, req.offset, now_ms),
+            fs::FS_OP_COPY => self.op_copy(req.tag, brand, req.handle, req.offset, now_ms),
             FS_OP_CLOSE => match self.vfs.close(brand, req.handle) {
                 Ok(()) => Reply::ok(req.tag, 0, 0),
                 Err(e) => Reply::err(req.tag, e),
@@ -623,6 +634,87 @@ impl<K: KernelSeam> FsServer<K> {
             Ok(n) => Reply::ok(tag, n as u64, 0),
             Err(e) => Reply::err(tag, e),
         }
+    }
+
+    // -- The session data area (2026-12-09) -------------------------------
+
+    /// BIND_DATA: map the client's frame once, pinned, as this
+    /// connection's data area (a second bind replaces the first).
+    fn op_bind_data(&mut self, tag: u64, brand: u64, frame: u64) -> Reply {
+        if frame == VOID_CAP {
+            return Reply::err(tag, fs::FS_E_BOUNDS);
+        }
+        let view = match self.kernel.map_data_area(frame) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let len = view.pages * 4096;
+        if let Some(old) = self.data_areas.insert(brand, view) {
+            let _ = self.kernel.unmap(&old);
+        }
+        Reply::ok(tag, len, 0)
+    }
+
+    /// READ_DATA: up to `len` bytes at `offset` into the data area.
+    fn op_read_data(&mut self, tag: u64, brand: u64, word: u64, offset: u64) -> Reply {
+        let (handle, len) = fs::decode_data_arg(word);
+        let Some(area) = self.data_areas.get_mut(&brand) else {
+            return Reply::err(tag, fs::FS_E_BAD_OPCODE);
+        };
+        let Some(out) = area.bytes_mut().get_mut(..len) else {
+            return Reply::err(tag, fs::FS_E_BOUNDS);
+        };
+        match self.vfs.read(brand, handle, offset, out) {
+            Ok(n) => Reply::ok(tag, n as u64, 0),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    /// WRITE_DATA: the data area's first `len` bytes at `offset`.
+    fn op_write_data(&mut self, tag: u64, brand: u64, word: u64, offset: u64, now_ms: u64) -> Reply {
+        let (handle, len) = fs::decode_data_arg(word);
+        let Some(area) = self.data_areas.get(&brand) else {
+            return Reply::err(tag, fs::FS_E_BAD_OPCODE);
+        };
+        let Some(payload) = area.bytes().get(..len) else {
+            return Reply::err(tag, fs::FS_E_BOUNDS);
+        };
+        match self.vfs.write(brand, handle, offset, payload, now_ms) {
+            Ok(n) => Reply::ok(tag, n as u64, 0),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    /// COPY: up to `FS_COPY_MAX` bytes from one handle to another at
+    /// `offset`, inside the server (the VFS path: any two backings).
+    fn op_copy(&mut self, tag: u64, brand: u64, word: u64, offset: u64, now_ms: u64) -> Reply {
+        let (from, to) = fs::decode_copy_arg(word);
+        let mut buf = alloc::vec![0u8; COPY_STEP];
+        let mut done = 0u64;
+        while done < fs::FS_COPY_MAX {
+            let at = offset + done;
+            let n = match self.vfs.read(brand, from, at, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => n as usize,
+                Err(e) if done == 0 => return Reply::err(tag, e),
+                Err(_) => break,
+            };
+            let mut put = 0;
+            while put < n {
+                match self.vfs.write(brand, to, at + put as u64, &buf[put..n], now_ms) {
+                    Ok(0) => return Reply::err(tag, FS_E_IO),
+                    Ok(w) => put += w as usize,
+                    // Bytes already copied stand: the count says how far.
+                    Err(e) if done == 0 && put == 0 => return Reply::err(tag, e),
+                    Err(_) => return Reply::ok(tag, done + put as u64, 0),
+                }
+            }
+            done += n as u64;
+            if n < buf.len() {
+                break;
+            }
+        }
+        Reply::ok(tag, done, 0)
     }
 
     // -- WALK / CREATE: the name rides a frame ---------------------------
@@ -1673,6 +1765,9 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
     }
 
     fn disconnected(&mut self, badge: u64) {
+        if let Some(area) = self.data_areas.remove(&badge) {
+            let _ = self.kernel.unmap(&area);
+        }
         if self.link_sessions.remove(&badge) {
             self.vfs.drop_session(badge);
         } else {
@@ -2182,6 +2277,66 @@ mod tests {
         let mut out = [0; 16];
         assert_eq!(srv.vfs.read(brand, file, 0, &mut out), Ok(3));
         assert_eq!(&out[..3], b"abc");
+    }
+
+    #[test]
+    fn data_area_moves_file_bytes_without_a_frame_per_call() {
+        let mut srv = world();
+        let brand = 7;
+        let (root, _, _) = srv.vfs.open(brand, "/").unwrap();
+        let (file, _) = srv.vfs.create(brand, root, "data-area", FS_KIND_FILE as u64, 0).unwrap();
+        let none = [VOID_CAP; 4];
+        // No area bound yet: the data verbs refuse.
+        let r = call(&mut srv, brand, [fs::FS_OP_READ_DATA, 1, fs::data_arg(file, 4).unwrap(), 0], none);
+        assert_eq!(r.status, fs::FS_E_BAD_OPCODE);
+
+        let area = srv.kernel.frame(&[0u8; 8192]);
+        let r = call(&mut srv, brand, [fs::FS_OP_BIND_DATA, 2, 0, 0], [area, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!((r.status, r.result0), (fs::FS_OK, 8192));
+
+        // The client writes into its area, then WRITE_DATA.
+        srv.data_areas.get_mut(&brand).unwrap().bytes_mut()[..5].copy_from_slice(b"hello");
+        let r = call(&mut srv, brand, [fs::FS_OP_WRITE_DATA, 3, fs::data_arg(file, 5).unwrap(), 0], none);
+        assert_eq!((r.status, r.result0), (fs::FS_OK, 5));
+        let mut out = [0; 8];
+        assert_eq!(srv.vfs.read(brand, file, 0, &mut out), Ok(5));
+        assert_eq!(&out[..5], b"hello");
+
+        // READ_DATA fills the area from byte 0.
+        srv.data_areas.get_mut(&brand).unwrap().bytes_mut()[..5].fill(0);
+        let r = call(&mut srv, brand, [fs::FS_OP_READ_DATA, 4, fs::data_arg(file, 100).unwrap(), 1], none);
+        assert_eq!((r.status, r.result0), (fs::FS_OK, 4));
+        assert_eq!(&srv.data_areas[&brand].bytes()[..4], b"ello");
+
+        // Past the area: refused.
+        let r = call(&mut srv, brand, [fs::FS_OP_READ_DATA, 5, fs::data_arg(file, 8193).unwrap(), 0], none);
+        assert_eq!(r.status, FS_E_BOUNDS);
+
+        // The connection ends: the area is unmapped.
+        nomad::server::Handler::disconnected(&mut srv, brand);
+        assert!(srv.data_areas.is_empty());
+    }
+
+    #[test]
+    fn copy_moves_bytes_inside_the_server_and_loops_by_count() {
+        let mut srv = world();
+        let brand = 7;
+        let (root, _, _) = srv.vfs.open(brand, "/").unwrap();
+        let (src, _) = srv.vfs.create(brand, root, "src", FS_KIND_FILE as u64, 0).unwrap();
+        let (dst, _) = srv.vfs.create(brand, root, "dst", FS_KIND_FILE as u64, 0).unwrap();
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i * 7) as u8).collect();
+        assert_eq!(srv.vfs.write(brand, src, 0, &body, 0), Ok(body.len() as u32));
+        let none = [VOID_CAP; 4];
+        let r = call(&mut srv, brand, [fs::FS_OP_COPY, 1, fs::copy_arg(src, dst).unwrap(), 0], none);
+        assert_eq!((r.status, r.result0), (fs::FS_OK, body.len() as u64));
+        let r = call(&mut srv, brand, [fs::FS_OP_COPY, 2, fs::copy_arg(src, dst).unwrap(), body.len() as u64], none);
+        assert_eq!((r.status, r.result0), (fs::FS_OK, 0), "the source's end");
+        let mut out = alloc::vec![0u8; body.len() + 10];
+        assert_eq!(srv.vfs.read(brand, dst, 0, &mut out), Ok(body.len() as u32));
+        assert_eq!(&out[..body.len()], &body[..]);
+        // A bad source handle: refused.
+        let r = call(&mut srv, brand, [fs::FS_OP_COPY, 3, fs::copy_arg(999, dst).unwrap(), 0], none);
+        assert_ne!(r.status, fs::FS_OK);
     }
 
     #[test]

@@ -240,6 +240,11 @@ pub const MAP_CACHE_DEFAULT: usize = 0;
 pub const MAP_CACHE_WC: usize = 1;
 /// Uncacheable.
 pub const MAP_CACHE_UC: usize = 2;
+/// `MEM_MAP`'s rights word, bit 34: a pinned mapping (mirror of the
+/// kernel's `abi::MAP_PIN`). A server maps a client's frame with it;
+/// the client revoking the frame or dying leaves the mapping and its
+/// frames alone until the server unmaps it.
+pub const MAP_PIN: usize = 1 << 34;
 
 /// Единственный поддерживаемый срок `SLEEP_WAIT` — «ждать вечно».
 pub const SLEEP_DEADLINE_FOREVER: usize = usize::MAX;

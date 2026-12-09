@@ -29,6 +29,11 @@
 #define NM_FS_OP_RENAME   UINT64_C(152) /* old dir, new dir, frame: old NUL new NUL */
 #define NM_FS_OP_TRUNCATE UINT64_C(154) /* handle, length */
 #define NM_FS_OP_STATVFS  UINT64_C(160) /* handle -> five u64 capacity fields */
+#define NM_FS_OP_BIND_DATA  UINT64_C(18) /* frame kept as the session's data area -> bytes */
+#define NM_FS_OP_READ_DATA  UINT64_C(19) /* handle | count << 32, offset -> n bytes into the area */
+#define NM_FS_OP_WRITE_DATA UINT64_C(20) /* handle | count << 32, offset -> n bytes from the area */
+#define NM_FS_OP_COPY       UINT64_C(21) /* from | to << 32, offset -> n bytes copied in the server */
+#define NM_FS_DATA_MAX_PAGES 16
 #define NM_FS_WRITE_BUF_HEADER 8
 #define NM_FS_STATVFS_FIXED    40
 #define NM_FS_READDIR_END      UINT64_MAX

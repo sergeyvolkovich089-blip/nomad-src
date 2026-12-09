@@ -76,6 +76,29 @@ pub fn mem_map(
     )
 }
 
+/// [`mem_map`] pinned (`MAP_PIN`): the mapping outlives the frame
+/// owner's revoke or death — the frames stay until this side unmaps it.
+/// For a server's long-lived view of a client's frame (a session's
+/// data area).
+pub fn mem_map_pinned(
+    frame: CapHandle,
+    frame_kind: CapKind,
+    aspace: CapHandle,
+    as_kind: CapKind,
+    va: usize,
+    rights: Rights,
+) -> SysResult {
+    syscall6(
+        abi::SYS_MEM_MAP,
+        frame.0,
+        frame_kind.to_arg(),
+        aspace.0,
+        as_kind.to_arg(),
+        va,
+        rights.bits() | abi::MAP_PIN,
+    )
+}
+
 /// The memory type of a mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapCache {

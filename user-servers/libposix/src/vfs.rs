@@ -95,6 +95,12 @@ pub trait Vfs {
 
     /// `READ`: `out`'s worth at `offset`; the count read (0 = EOF).
     fn read(&mut self, handle: u64, offset: u64, out: &mut [u8]) -> Result<u32, VfsError>;
+    /// The largest piece one `read`/`write` moves (the posix layer's
+    /// loop step): a page by default; a transport with a bigger shared
+    /// data area answers its size.
+    fn io_chunk(&self) -> usize {
+        fs::FS_PAGE_SIZE as usize
+    }
 
     /// `WRITE` (mode-2 files): `data` at `offset` (sparse growth
     /// zero-fills); the count written.

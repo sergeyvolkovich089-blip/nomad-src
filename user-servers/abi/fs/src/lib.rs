@@ -213,6 +213,55 @@ pub const FS_OP_BATCH: u64 = 12;
 pub const FS_OP_WRITE_BUF: u64 = 13;
 pub const FS_WRITE_BUF_HEADER: usize = 8;
 
+// Session data area (2026-12-09) ---------------------------------------------
+
+/// `BIND_DATA`: caps[0] carries a frame the client keeps; the server
+/// maps it once, pinned, as this connection's data area and answers its
+/// byte length in `result0`. A second bind replaces the first. The area
+/// lives until the connection ends. READ_DATA/WRITE_DATA then move file
+/// bytes through it with no cap, map or TLB shootdown per call.
+pub const FS_OP_BIND_DATA: u64 = 18;
+/// `READ_DATA`: like [`FS_OP_READ`], into the data area from byte 0;
+/// the handle word is [`data_arg`] (handle and byte count).
+pub const FS_OP_READ_DATA: u64 = 19;
+/// `WRITE_DATA`: like [`FS_OP_WRITE`], from the data area's first
+/// bytes; the handle word is [`data_arg`].
+pub const FS_OP_WRITE_DATA: u64 = 20;
+/// `COPY`: the server copies file bytes from one open handle to
+/// another at the same offset, without the bytes crossing IPC. The
+/// handle word is [`copy_arg`] (source, destination); the offset word
+/// is where both start. One call copies up to [`FS_COPY_MAX`] bytes and
+/// answers the count (0 — the source's end): the client loops, so one
+/// big copy never holds the server for long.
+pub const FS_OP_COPY: u64 = 21;
+/// The most one `COPY` moves.
+pub const FS_COPY_MAX: u64 = 4 << 20;
+
+/// The handle word of COPY: source in the low 32 bits, destination in
+/// the high 32. None if either does not fit.
+pub fn copy_arg(from: u64, to: u64) -> Option<u64> {
+    (from >> 32 == 0 && to >> 32 == 0).then_some(from | to << 32)
+}
+
+/// [`copy_arg`] back into (source, destination).
+pub fn decode_copy_arg(word: u64) -> (u64, u64) {
+    (word & 0xFFFF_FFFF, word >> 32)
+}
+
+/// The largest data area a server maps (pages).
+pub const FS_DATA_MAX_PAGES: u64 = 16;
+
+/// The handle word of READ_DATA/WRITE_DATA: the handle in the low 32
+/// bits, the byte count in the high 32. None if the handle does not fit.
+pub fn data_arg(handle: u64, len: u32) -> Option<u64> {
+    (handle >> 32 == 0).then_some(handle | (len as u64) << 32)
+}
+
+/// [`data_arg`] back into (handle, byte count).
+pub fn decode_data_arg(word: u64) -> (u64, usize) {
+    (word & 0xFFFF_FFFF, (word >> 32) as usize)
+}
+
 // v3 (docs/fs-abi-v2.md §11) — the POSIX primitives row ---------------
 // The block opens at 150: the v2 rows are frozen where they stand, and
 // the 14..=149 gap is reserve for further additive rounds — nothing
@@ -331,6 +380,12 @@ pub const fn is_media_opcode(opcode: u64) -> bool {
 }
 
 const _: () = assert!(!is_media_opcode(FS_OP_WRITE_BUF));
+const _: () = assert!(
+    !is_media_opcode(FS_OP_BIND_DATA)
+        && !is_media_opcode(FS_OP_READ_DATA)
+        && !is_media_opcode(FS_OP_WRITE_DATA)
+        && !is_media_opcode(FS_OP_COPY)
+);
 
 impl FormatFrame {
     /// The label up to its first NUL; `None` when empty or not UTF-8.
@@ -1181,6 +1236,7 @@ impl Request {
                 | FS_OP_GETATTR | FS_OP_SETATTR | FS_OP_SETTIME
                 | FS_OP_XGET | FS_OP_XSET | FS_OP_XLIST | FS_OP_XREMOVE
                 | FS_OP_WATCH | FS_OP_EVENTS
+                | FS_OP_BIND_DATA | FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY
         )
     }
 
@@ -1194,7 +1250,7 @@ impl Request {
             return Err(FS_E_BAD_OPCODE);
         }
         match self.opcode {
-            FS_OP_READ | FS_OP_WRITE | FS_OP_WRITE_BUF | FS_OP_OPEN_BUF => {
+            FS_OP_READ | FS_OP_WRITE | FS_OP_WRITE_BUF | FS_OP_OPEN_BUF | FS_OP_BIND_DATA => {
                 if self.frame_cap == VOID_CAP {
                     return Err(FS_E_BOUNDS);
                 }
@@ -1268,6 +1324,8 @@ impl Request {
             FS_OP_CACHE_PAGE if decode_cache_page(self.offset).is_none() => Err(FS_E_BOUNDS),
             FS_OP_CLOSE | FS_OP_REMOVE | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE
                 | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_TRUNCATE | FS_OP_DUP | FS_OP_FSYNC => Ok(()),
+            // The byte count is the server's check (the area's size).
+            FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY => Ok(()),
             _ => Err(FS_E_BAD_OPCODE), // unreachable past known_opcode
         }
     }

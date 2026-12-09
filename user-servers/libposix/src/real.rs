@@ -92,6 +92,11 @@ pub struct RealVfs {
     scratch_va: usize,
     window_va: usize,
     tag: u64,
+    /// The bound data area (`FS_OP_BIND_DATA`): its VA here and its
+    /// byte length; 0 — none (an older server, or no VA budget), and
+    /// file bytes ride the scratch frame a page per call.
+    data_va: usize,
+    data_len: usize,
 }
 
 impl RealVfs {
@@ -135,7 +140,57 @@ impl RealVfs {
             scratch_va,
             window_va,
             tag: 1,
+            data_va: 0,
+            data_len: 0,
         })
+    }
+
+    /// Binds a data area at `va` (`FS_DATA_MAX_PAGES` pages of VA the
+    /// caller reserved): one frame from `pool`, mapped here and handed
+    /// to the server once; file reads and writes then move up to its
+    /// size per call with no frame, map or TLB shootdown each. A refusal
+    /// leaves the page-per-call path.
+    pub fn bind_data(&mut self, pool: CapHandle, va: usize) -> bool {
+        let pages = fs::FS_DATA_MAX_PAGES as usize;
+        let order = pages.trailing_zeros() as usize;
+        let frame = match nomad::mem::mem_alloc_kind(pool, CapKind::Ref, order) {
+            nomad::SysResult::Ok(h) => CapHandle(h),
+            nomad::SysResult::Err(_) => return false,
+        };
+        if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
+            frame,
+            CapKind::Owned,
+            self.as_cap,
+            CapKind::Ref,
+            va,
+            Rights::READ.union(Rights::WRITE),
+        ) {
+            let _ = nomad::cap::cap_destroy_owned(frame);
+            return false;
+        }
+        let tag = self.next_tag();
+        let mut msg = MsgRegs::ZEROED;
+        msg.r[1] = fs::FS_OP_BIND_DATA;
+        msg.r[2] = tag;
+        let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
+        let ok = call_with_frame(&mut self.session, &mut msg, Some(frame), &mut reply_caps).is_ok();
+        let reply = Reply::decode(&[msg.r[1], msg.r[2], msg.r[3], msg.r[4]], &[VOID_CAP; 4]);
+        if !ok || reply.tag != tag || reply.status != FS_OK || reply.result0 == 0 {
+            let _ = nomad::mem::mem_unmap_kind(self.as_cap, CapKind::Ref, va, pages * PAGE);
+            let _ = nomad::cap::cap_destroy_owned(frame);
+            return false;
+        }
+        self.data_va = va;
+        self.data_len = (reply.result0 as usize).min(pages * PAGE);
+        true
+    }
+
+    /// The bound data area's first `len` bytes.
+    fn data_mut(&mut self, len: usize) -> &mut [u8] {
+        // SAFETY: the area stays mapped for the process's life once
+        // bound; only this client writes it between dialogues, and the
+        // server only during one.
+        unsafe { core::slice::from_raw_parts_mut(self.data_va as *mut u8, len.min(self.data_len)) }
     }
 
     /// One tag (the correlation word every reply must echo).
@@ -412,10 +467,30 @@ impl Vfs for RealVfs {
     }
 
     fn read(&mut self, handle: u64, offset: u64, out: &mut [u8]) -> Result<u32, VfsError> {
+        if self.data_len > 0 {
+            let want = out.len().min(self.data_len);
+            if let Some(word) = fs::data_arg(handle, want as u32) {
+                let reply = Self::checked(self.dialogue(fs::FS_OP_READ_DATA, word, offset, false)?)?;
+                let n = (reply.result0 as usize).min(want);
+                out[..n].copy_from_slice(&self.data_mut(n)[..n]);
+                return Ok(n as u32);
+            }
+        }
         self.read_shape(handle, offset, out)
     }
 
+    fn io_chunk(&self) -> usize {
+        self.data_len.max(PAGE)
+    }
+
     fn write(&mut self, handle: u64, offset: u64, data: &[u8]) -> Result<u32, VfsError> {
+        if self.data_len > 0 && data.len() <= self.data_len {
+            if let Some(word) = fs::data_arg(handle, data.len() as u32) {
+                self.data_mut(data.len()).copy_from_slice(data);
+                let reply = Self::checked(self.dialogue(fs::FS_OP_WRITE_DATA, word, offset, false)?)?;
+                return Ok(reply.result0 as u32);
+            }
+        }
         if data.len() > PAGE {
             return Err(VfsError::Fs(fs::FS_E_BOUNDS));
         }
@@ -2136,6 +2211,18 @@ pub struct RealPlanes {
 }
 
 impl RealPlanes {
+    /// Reserves `len` bytes of the planes' VA budget (None past the
+    /// ceiling).
+    pub fn take_va(&mut self, len: usize) -> Option<usize> {
+        let va = self.va;
+        let end = va.checked_add(len)?;
+        if end > self.va_ceiling {
+            return None;
+        }
+        self.va = end;
+        Some(va)
+    }
+
     /// Whether the dev door exists (the tty arming's own gate — a
     /// tranche without the grant keeps the log console).
     pub fn dev_armed(&self) -> bool {
@@ -2705,6 +2792,13 @@ pub mod c {
                     return -1;
                 }
             };
+            // The FS data area (2026-12-09): file bytes in 64 KiB
+            // pieces through one pinned shared frame; no VA budget or an
+            // older server keeps the page-per-call path.
+            let mut vfs = vfs;
+            if let Some(va) = planes.take_va(fs::FS_DATA_MAX_PAGES as usize * PAGE) {
+                let _ = vfs.bind_data(pool_h, va);
+            }
             // The console word: the claimed STREAM class when the door
             // exists and the claim answers, the log otherwise.
             let console: alloc::boxed::Box<dyn Console> = if planes.dev_armed() {

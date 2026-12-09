@@ -126,6 +126,13 @@ pub trait KernelSeam {
     /// syscall): the tranche-seeded geometry, the server's own draws,
     /// or the wire's v1 one-page-per-CALL contract.
     fn map_frame(&mut self, frame: u64, writable: bool) -> Result<MapView, KernelError>;
+    /// Maps a client's data-area frame read-write for the life of its
+    /// connection (`FS_OP_BIND_DATA`): the whole frame, pinned, so the
+    /// client revoking it or dying never pulls it from under a request
+    /// in flight. Undone by [`Self::unmap`].
+    fn map_data_area(&mut self, frame: u64) -> Result<MapView, KernelError> {
+        self.map_frame(frame, true)
+    }
     /// Unmaps a view `map_frame` answered (the mapping's VA is the
     /// key — nomad's `MEM_UNMAP` discipline).
     fn unmap(&mut self, view: &MapView) -> Result<(), KernelError>;
@@ -217,6 +224,8 @@ pub trait KernelSeam {
 /// dev's `0x0000_4…` windows and the heap's `0x0000_7D…` arena (the
 /// per-server VA discipline; the frontier walks forward, never back).
 pub const FRAME_VA_BASE: u64 = 0x0000_5000_0000_0000;
+/// Freed spans kept for reuse.
+const FREE_VA_CAP: usize = 256;
 
 /// Where the real adapter's timer conversation ring maps (one 8 KiB
 /// ring per session, above the frame bump's growth headroom and below
@@ -239,9 +248,12 @@ pub struct RealKernel {
     /// The server's pool (the tranche's `ROLE_POOL`) — the
     /// READ_WINDOW draws and the heap pages.
     pool: u64,
-    /// The bump frontier (never rewinds — VA is not the scarce
-    /// resource, simplicity is).
+    /// The bump frontier for spans never seen before.
     va: u64,
+    /// Unmapped spans (base, pages) for the next map of that size: a
+    /// per-request map once took fresh VA every time, so the server's
+    /// page tables only ever grew and every request touched cold ones.
+    free_va: alloc::vec::Vec<(u64, u64)>,
     /// The ring frontier for the timer session.
     ring_va: u64,
     /// The seeded frame geometry (frame → page count): the tranche's
@@ -255,6 +267,39 @@ pub struct RealKernel {
 }
 
 impl RealKernel {
+    /// A span of `pages` for a new mapping: a freed one of that size,
+    /// else fresh VA.
+    fn take_va(&mut self, pages: u64) -> Result<u64, KernelError> {
+        if let Some(i) = self.free_va.iter().position(|&(_, p)| p == pages) {
+            return Ok(self.free_va.swap_remove(i).0);
+        }
+        let va = self.va;
+        self.va = va.checked_add(pages * 4096).ok_or(KernelError(0x100))?;
+        Ok(va)
+    }
+
+    /// An unmapped span back for reuse (bounded: past the cap the span
+    /// is simply forgotten).
+    fn give_va(&mut self, va: u64, pages: u64) {
+        if self.free_va.len() < FREE_VA_CAP {
+            self.free_va.push((va, pages));
+        }
+    }
+
+    /// A frame's page count from `CAP_INFO` (word 3, high half).
+    fn frame_pages(&self, frame: u64) -> Option<u64> {
+        let mut buf = [0u8; 32];
+        let SysResult::Ok(_) = nomad::cap::cap_info(
+            nomad::caps::handle_of(frame),
+            self.kind_of(frame),
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+        ) else {
+            return None;
+        };
+        Some(u64::from_le_bytes(buf[24..32].try_into().ok()?) >> 32)
+    }
+
     fn subwindow(&mut self, frame: u64, byte_off: u64, len: u64, rights: Rights) -> Result<u64, KernelError> {
         // MEM_SLICE_AT (2026-12-08) narrows by the offset inside the
         // frame's own window — no physical base needed (the old gap).
@@ -291,6 +336,7 @@ impl RealKernel {
             as_cap,
             pool,
             va: FRAME_VA_BASE,
+            free_va: alloc::vec::Vec::new(),
             ring_va: SESSION_RING_BASE,
             spans: alloc::collections::BTreeMap::new(),
             session_mint: None,
@@ -384,7 +430,7 @@ impl KernelSeam for RealKernel {
         } else {
             Rights::READ
         };
-        let va = self.va;
+        let va = self.take_va(pages)?;
         match mem::mem_map(
             nomad::caps::handle_of(frame as u64),
             kind,
@@ -394,12 +440,36 @@ impl KernelSeam for RealKernel {
             rights,
         ) {
             SysResult::Ok(_) => {}
-            SysResult::Err(c) => return Err(err(c)),
+            SysResult::Err(c) => {
+                self.give_va(va, pages);
+                return Err(err(c));
+            }
         }
-        self.va = va
-            .checked_add(pages * 4096)
-            .ok_or(KernelError(0x100))?;
         Ok(MapView { base: va, phys: 0, pages, ptr: va as *mut u8 })
+    }
+
+    fn map_data_area(&mut self, frame: u64) -> Result<MapView, KernelError> {
+        // The frame's own page count (CAP_INFO word 3, high half): the
+        // client chose the area's size.
+        let pages = self.frame_pages(frame).ok_or(KernelError(0x101))?;
+        if pages == 0 || pages > fs::FS_DATA_MAX_PAGES {
+            return Err(KernelError(0x102));
+        }
+        let va = self.take_va(pages)?;
+        match mem::mem_map_pinned(
+            nomad::caps::handle_of(frame),
+            self.kind_of(frame),
+            nomad::caps::handle_of(self.as_cap),
+            nomad::caps::kind_of(self.as_cap),
+            va as usize,
+            Rights::READ.union(Rights::WRITE),
+        ) {
+            SysResult::Ok(_) => Ok(MapView { base: va, phys: 0, pages, ptr: va as *mut u8 }),
+            SysResult::Err(c) => {
+                self.give_va(va, pages);
+                Err(err(c))
+            }
+        }
     }
 
     fn unmap(&mut self, view: &MapView) -> Result<(), KernelError> {
@@ -411,7 +481,10 @@ impl KernelSeam for RealKernel {
             view.base as usize,
             (view.pages * 4096) as usize,
         ) {
-            SysResult::Ok(_) => Ok(()),
+            SysResult::Ok(_) => {
+                self.give_va(view.base, view.pages);
+                Ok(())
+            }
             SysResult::Err(c) => Err(err(c)),
         }
     }

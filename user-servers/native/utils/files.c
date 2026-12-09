@@ -14,11 +14,18 @@
 #define FS_RING_VA UINT64_C(0x620000000000)
 #define FS_SCRATCH_VA (FS_RING_VA + 0x10000)
 #define FS_READ_VA (FS_RING_VA + 0x20000)
+#define FS_DATA_VA (FS_RING_VA + 0x40000)
+#define FS_DATA_BYTES ((size_t)NM_FS_DATA_MAX_PAGES * PAGE)
 
 struct fs {
     struct nm_session session;
     uint64_t frame;
     unsigned char *page;
+    /* The bound data area (NM_FS_OP_BIND_DATA): 0 bytes — none (an
+     * older server), and file bytes ride the scratch page per call. */
+    uint64_t data_frame;
+    unsigned char *data;
+    size_t data_len;
 };
 
 struct path_parts {
@@ -81,6 +88,7 @@ static int fs_connect(struct fs *fs, struct pad *out, const char *cmd) {
             if (nm_session_open(&fs->session, entry->handle, FS_RING_VA) == 0) {
                 fs->frame = (uint64_t)frame;
                 fs->page = (unsigned char *)(uintptr_t)FS_SCRATCH_VA;
+                fs->data_len = 0;
                 return 0;
             }
             nm_unmap(FS_SCRATCH_VA, PAGE);
@@ -95,15 +103,20 @@ static void fs_disconnect(struct fs *fs) {
     nm_session_close(&fs->session);
     nm_unmap(FS_SCRATCH_VA, PAGE);
     nomad_cap_destroy_owned(fs->frame);
+    if (fs->data_len) {
+        nm_unmap(FS_DATA_VA, FS_DATA_BYTES);
+        nomad_cap_destroy_owned(fs->data_frame);
+    }
 }
 
-static uint64_t request(struct fs *fs, uint64_t op, uint64_t a, uint64_t b, bool frame,
-                        uint64_t result[2], uint64_t *read_window) {
+static uint64_t request_with(struct fs *fs, uint64_t op, uint64_t a, uint64_t b, uint64_t frame_cap,
+                             uint64_t result[2], uint64_t *read_window) {
     uint64_t caps[4] = {NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP};
+    bool frame = frame_cap != NM_VOID_CAP;
     if (read_window)
         *read_window = NM_VOID_CAP;
     if (frame) {
-        int64_t ref = nomad_cap_mint(fs->frame, NOMAD_CAP_OWNED,
+        int64_t ref = nomad_cap_mint(frame_cap, NOMAD_CAP_OWNED,
                                      NOMAD_RIGHT_READ | NOMAD_RIGHT_WRITE | NOMAD_RIGHT_MAP |
                                          NOMAD_RIGHT_TRANSFER,
                                      0);
@@ -129,6 +142,38 @@ static uint64_t request(struct fs *fs, uint64_t op, uint64_t a, uint64_t b, bool
         nomad_cap_destroy(cap);
     }
     return status;
+}
+
+static uint64_t request(struct fs *fs, uint64_t op, uint64_t a, uint64_t b, bool frame,
+                        uint64_t result[2], uint64_t *read_window) {
+    return request_with(fs, op, a, b, frame ? fs->frame : NM_VOID_CAP, result, read_window);
+}
+
+/* Binds a 64 KiB data area: file bytes then move a whole area per call
+ * with no cap mint, server map or TLB shootdown each. Refused — the
+ * page-per-call path stays. */
+static void bind_data(struct fs *fs) {
+    fs->data_len = 0;
+    unsigned order = 0;
+    while ((1u << order) < NM_FS_DATA_MAX_PAGES)
+        order++;
+    int64_t frame = nm_frame_alloc(order);
+    if (frame < 0)
+        return;
+    if (nm_map((uint64_t)frame, 1, FS_DATA_VA, NOMAD_MAP_CACHE_DEFAULT) < 0) {
+        nomad_cap_destroy_owned((uint64_t)frame);
+        return;
+    }
+    uint64_t result[2];
+    if (request_with(fs, NM_FS_OP_BIND_DATA, 0, 0, (uint64_t)frame, result, nullptr) != NM_FS_OK ||
+        result[0] == 0) {
+        nm_unmap(FS_DATA_VA, FS_DATA_BYTES);
+        nomad_cap_destroy_owned((uint64_t)frame);
+        return;
+    }
+    fs->data_frame = (uint64_t)frame;
+    fs->data = (unsigned char *)(uintptr_t)FS_DATA_VA;
+    fs->data_len = result[0] < FS_DATA_BYTES ? (size_t)result[0] : FS_DATA_BYTES;
 }
 
 static void close_file(struct fs *fs, uint64_t handle) {
@@ -380,7 +425,65 @@ int catf(struct pad *out, int argc, char **argv) {
     return report(out, "catf", argv[0], status);
 }
 
+/* The data-area copy: a whole area per READ_DATA and WRITE_DATA. */
+static uint64_t copy_file_data(struct fs *fs, uint64_t from, uint64_t to, bool *writing) {
+    uint64_t offset = 0;
+    if (from >> 32 || to >> 32)
+        return NM_FS_E_IO;
+    for (;;) {
+        uint64_t result[2];
+        *writing = false;
+        uint64_t word = from | (uint64_t)fs->data_len << 32;
+        uint64_t status = request(fs, NM_FS_OP_READ_DATA, word, offset, false, result, nullptr);
+        if (status != NM_FS_OK || result[0] == 0)
+            return status;
+        if (result[0] > fs->data_len)
+            return NM_FS_E_IO;
+        size_t left = (size_t)result[0];
+        *writing = true;
+        while (left) {
+            word = to | (uint64_t)left << 32;
+            status = request(fs, NM_FS_OP_WRITE_DATA, word, offset, false, result, nullptr);
+            if (status != NM_FS_OK)
+                return status;
+            uint64_t written = result[0];
+            if (written == 0 || written > left || offset > UINT64_MAX - written)
+                return NM_FS_E_IO;
+            offset += written;
+            left -= (size_t)written;
+            if (left)
+                memmove(fs->data, fs->data + written, left);
+        }
+    }
+}
+
+/* The server-side copy: the bytes never leave srv-fs. NM_FS_E_BAD_OPCODE
+ * on the first call — an older server; the caller falls back. */
+static uint64_t copy_file_server(struct fs *fs, uint64_t from, uint64_t to, bool *writing) {
+    uint64_t offset = 0;
+    *writing = true;
+    if (from >> 32 || to >> 32)
+        return NM_FS_E_BAD_OPCODE;
+    for (;;) {
+        uint64_t result[2];
+        uint64_t status = request(fs, NM_FS_OP_COPY, from | to << 32, offset, false, result, nullptr);
+        if (status != NM_FS_OK)
+            return status;
+        if (result[0] == 0)
+            return NM_FS_OK;
+        if (offset > UINT64_MAX - result[0])
+            return NM_FS_E_IO;
+        offset += result[0];
+    }
+}
+
 static uint64_t copy_file(struct fs *fs, uint64_t from, uint64_t to, bool *writing) {
+    uint64_t status = copy_file_server(fs, from, to, writing);
+    if (status != NM_FS_E_BAD_OPCODE)
+        return status;
+    bind_data(fs);
+    if (fs->data_len)
+        return copy_file_data(fs, from, to, writing);
     uint64_t offset = 0;
     for (;;) {
         size_t len;
