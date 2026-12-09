@@ -505,6 +505,10 @@ impl FsBackend for RamFs {
         }
         let n = self.live_mut(node)?;
         if end > n.data.len() {
+            // A refused growth is the client's ENOSPC, never an
+            // allocation abort of the whole server (2026-12-09: a 3 MiB
+            // copy into /tmp killed srv-fs).
+            n.data.try_reserve(end - n.data.len()).map_err(|_| FsError::NoSpace)?;
             n.data.resize(end, 0);
         }
         n.data[off..end].copy_from_slice(data);
