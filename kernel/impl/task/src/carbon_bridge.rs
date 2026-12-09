@@ -148,6 +148,13 @@ pub struct RunQueue {
     /// (И9: вытеснений нет, Running-задача в очереди не числится) —
     /// поэтому выдача запоминается здесь и возвращается put_prev'ом.
     outstanding: Option<THandle>,
+    /// Resched hint (2026-12-09): a wake on this queue made ready a
+    /// task strictly better (lower prio) than the outstanding one. The
+    /// syscall exit path reads it ([`Self::take_resched`]) and confirms
+    /// with [`Self::best_priority`] before preempting — the hint only
+    /// spares the common syscall that woke nobody better. Cleared by
+    /// every pick and block (the decision is moot after them).
+    resched: bool,
 }
 
 impl RunQueue {
@@ -215,6 +222,7 @@ impl RunQueue {
                 id_of: alloc::vec![None; 0].into_boxed_slice(),
                 approx_len: 0,
                 outstanding: None,
+                resched: false,
             });
             b.assume_init()
         }
@@ -334,7 +342,24 @@ impl RunQueue {
         }
         self.requeue(h);
         self.approx_len += 1;
+        // Resched hint: the woken task beats the running one (strictly —
+        // equal prio never preempts, no ping-pong).
+        if let Some(cur) = self.outstanding {
+            if let Some(cid) = self.id_of[cur.slot as usize] {
+                if reg.shadow(cid).is_some_and(|s| prio < s.prio) {
+                    self.resched = true;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Take the resched hint (see the field): `true` — since the last
+    /// pick a local wake readied a task strictly better than the
+    /// outstanding one. A hint, not a decision: confirm with
+    /// [`Self::best_priority`].
+    pub fn take_resched(&mut self) -> bool {
+        core::mem::take(&mut self.resched)
     }
 
     /// Поставить задачу в кучи (путь spawn/wake): если задача не
@@ -383,6 +408,8 @@ impl RunQueue {
         reg: &TaskRegistry<A>,
         cpu: CpuId,
     ) -> Option<Popped> {
+        // A pick settles any pending resched hint.
+        self.resched = false;
         let skip = self.outstanding.map(|h| h.slot).unwrap_or(NONE);
         // ---- Фаза 1: свои кучи (цикл ограничен: retire каждого
         // устаревшего уменьшает кучи, новых записей не появляется) ----
@@ -664,6 +691,7 @@ impl RunQueue {
         if let Some(h) = self.slot_of[idx] {
             if self.outstanding == Some(h) {
                 self.outstanding = None;
+                self.resched = false;
                 self.cpu.local.current = THandle { slot: NONE, generation: 0 };
                 // снять с куч: charge больше не идёт, а ключи
                 // переставит wake (enqueue_task)
@@ -850,6 +878,37 @@ mod tests {
         let p = rq.pop_task(&reg, me).unwrap();
         assert_eq!(p.id, id);
         assert_eq!(reg.shadow(id).map(|s| s.state), Some(SH_RUNNING));
+    }
+
+    #[test]
+    fn resched_hint_only_for_strictly_better_wake() {
+        let (reg, mut rq) = env(16);
+        let me = cpu(0);
+        let cur = reg.spawn(me, task(), 200).unwrap();
+        rq.enqueue_task(&reg, me, cur).unwrap();
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, cur);
+        // nothing woken: no hint
+        assert!(!rq.take_resched());
+        // equal prio: no hint (no ping-pong)
+        let same = reg.spawn(me, task(), 200).unwrap();
+        rq.enqueue_task(&reg, me, same).unwrap();
+        assert!(!rq.take_resched());
+        // worse: no hint
+        let worse = reg.spawn(me, task(), 300).unwrap();
+        rq.enqueue_task(&reg, me, worse).unwrap();
+        assert!(!rq.take_resched());
+        // strictly better: hint, consumed once
+        let better = reg.spawn(me, task(), 10).unwrap();
+        rq.enqueue_task(&reg, me, better).unwrap();
+        assert!(rq.take_resched());
+        assert!(!rq.take_resched());
+        assert_eq!(rq.best_priority(&reg, me), Some(10));
+        // a pick clears a pending hint
+        let better2 = reg.spawn(me, task(), 5).unwrap();
+        rq.enqueue_task(&reg, me, better2).unwrap();
+        rq.put_prev(&reg, me, cur).unwrap();
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, better2);
+        assert!(!rq.take_resched());
     }
 
     #[test]

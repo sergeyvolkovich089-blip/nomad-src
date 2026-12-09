@@ -307,7 +307,15 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
             None
         }
     };
-    let mut flow = sc.dispatch(&sctx, unsafe { &mut *ctx }, &mut queue_lock());
+    // Resched hint (2026-12-09): taken under the same queue lock the
+    // syscall body used for its wakes — no extra lock on the hot path.
+    let mut resched;
+    let mut flow = {
+        let mut q = queue_lock();
+        let f = sc.dispatch(&sctx, unsafe { &mut *ctx }, &mut q);
+        resched = q.take_resched();
+        f
+    };
     if let Some(n) = dma_trace_no {
         let r = unsafe { (*ctx).user_rax };
         let tag = if (48..=52).contains(&n) {
@@ -329,7 +337,9 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
     while flow == SyscallFlow::Blocked {
         unsafe { dispatch_until_switch(cpu, ctx) };
         if take_restart_flag(cpu, tid) {
-            flow = sc.dispatch(&sctx, unsafe { &mut *ctx }, &mut queue_lock());
+            let mut q = queue_lock();
+            flow = sc.dispatch(&sctx, unsafe { &mut *ctx }, &mut q);
+            resched = q.take_resched();
         } else {
             break; // чистое пробуждение (SLEEP_WAIT): бейдж уже в кадре (И4)
         }
@@ -413,7 +423,12 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
 
     // TASK_YIELD (шаг 24): добровольная сдача кванта — то же
     // продолжение, что у заблокированной задачи (результат уже в кадре).
-    if system_impl::yield_flow::take_on(cpu.as_u32() as usize) {
+    let yielded = system_impl::yield_flow::take_on(cpu.as_u32() as usize);
+    if !yielded && resched {
+        // SAFETY: ctx — контекст текущей задачи этого CPU (И8/И12).
+        unsafe { preempt_at_syscall_exit(cpu, ctx) };
+    }
+    if yielded {
         // Полигон 2026-12-06: сдающая задача — Running, не Blocked: без
         // возврата в очередь (как у maybe_preempt) выбор её не видит и
         // она теряется навсегда — её никто не разбудит (authrem после
@@ -906,6 +921,41 @@ pub fn preempt_soon_if_better(q: &mut task_manager::carbon_bridge::RunQueue) {
     if should_preempt(q.best_priority(reg, current_cpu()), cur) {
         crate::boot::timer_fire_now();
     }
+}
+
+/// Preempt at syscall return (2026-12-09): the syscall's wake readied,
+/// on this CPU, a task strictly better than the caller (the queue's
+/// resched hint). Same decision as the timer path ([`should_preempt`]
+/// on carbon's next pick), but switched right here — the syscall frame
+/// is a plain kernel continuation, so no timer round trip and no IRQ
+/// frame: put_prev + the dispatcher, as TASK_YIELD does. The caller
+/// resumes at the syscall epilogue with its own result: the pick's
+/// preamble writes the (noise) badge into rax of a tag-0 frame, so the
+/// result is saved around the switch.
+///
+/// # Safety
+/// ctx — the current task's context on this CPU (И8/И12), IF=0.
+unsafe fn preempt_at_syscall_exit(cpu: CpuId, ctx: *mut Context) {
+    let Some((tid, _)) = current_task() else {
+        return;
+    };
+    let reg = REGISTRY.get().unwrap();
+    let Some(cur) = reg.shadow(tid).map(|s| s.prio) else {
+        return;
+    };
+    let requeued = {
+        let mut q = queue_lock();
+        should_preempt(q.best_priority(reg, cpu), cur) && q.put_prev(reg, cpu, tid).is_ok()
+    };
+    if !requeued {
+        return;
+    }
+    // SAFETY: ctx is ours; read before and written after our own switch.
+    let result = unsafe { (*ctx).user_rax };
+    // SAFETY: see the contract — we leave by a pick and come back picked.
+    unsafe { dispatch_until_switch(cpu, ctx) };
+    // SAFETY: picked again: ctx is ours (И1).
+    unsafe { (*ctx).user_rax = result };
 }
 
 /// Вытеснение текущей задачи из таймер-IRQ (п.9).
