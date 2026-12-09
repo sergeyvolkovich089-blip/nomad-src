@@ -1313,7 +1313,7 @@ pub fn timer_rearm_local() {
     let cpu = crate::dispatcher::current_cpu();
     let b = arch_x86::percpu::current();
     let now = arch_x86::regs::read_tsc();
-    let alarm = crate::alarm::next_deadline_tsc();
+    let alarm = crate::alarm::next_deadline_tsc(cpu);
     let at = if is_tickless(cpu) {
         alarm
     } else {

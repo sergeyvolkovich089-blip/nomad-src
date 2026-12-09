@@ -618,6 +618,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
     let mut ptr: usize = 0;
     let mut kstack: usize = 0;
     let mut eff: ProcessId = p.proc;
+    let mut alarm = task_manager::registry::AlarmCookie::NONE;
     // И11: XSAVE уходящей задачи — ЕЁ кадр ещё в GS-слоте (Регистры XMM
     // юзера живы: ядро без SSE их не трогало — любое место до xrstor
     // следующей валидно, делаем первым делом). Уходящая = None (idle/
@@ -633,6 +634,8 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
         // владелец; читается ПОД локом вместе с кадром (согласовано с
         // WORKER_DONATE/RETURN, которые пишут стек донатов там же).
         eff = rec.task.effective_proc();
+        // Cancel on wake: the wait this alarm guarded is over.
+        alarm = core::mem::take(&mut rec.alarm);
         // И4: результат SLEEP_WAIT — бейдж (Entry-задача: badge=0, rax уже 0).
         // Шаг 15 (IPC): рестарт-задача кадр НЕ трогаем — номер и аргументы
         // припаркованного IPC_SEND/RECV обязаны пережить переисполнение
@@ -700,6 +703,9 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
         ptr = &raw mut rec.task.ctx as usize;
         kstack = rec.task.ctx.kstack_top as usize;
     });
+    if alarm.is_set() {
+        crate::alarm::cancel_on_wake(p.id, alarm);
+    }
     // И11: XSAVE приходящей — до switch_to (кадр выставлен spawn-клеем;
     // обнулённый кадр легален: XRSTOR кладёт init-состояние).
     // SAFETY: ptr — живая slab-запись (не переезжает) выбранной задачи.

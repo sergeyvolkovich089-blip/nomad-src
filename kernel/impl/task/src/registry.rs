@@ -129,6 +129,32 @@ pub struct TaskRecord<A: Arch> {
     /// Монотонный штамп постановки в PI-очередь: второй компонент ключа,
     /// разруливает равные приоритеты в FIFO-порядок.
     pub(crate) pi_stamp: u64,
+    /// Park counter: bumped each time the task parks in a FIFO wait
+    /// queue ([`crate::notification::NotificationTable::wait`]). An alarm
+    /// remembers the value of the wait it belongs to; a later wait on
+    /// the same queue has a different one, so a stale alarm is inert.
+    pub(crate) wait_seq: u64,
+    /// The kernel alarm armed for the current wait (`at == 0`: none).
+    /// Owned by the kernel's alarm module; cleared when the alarm fires
+    /// or is cancelled on wake.
+    pub alarm: AlarmCookie,
+}
+
+/// Where a task's pending alarm lives: the CPU whose deadline map
+/// holds it, its deadline and the wait it belongs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlarmCookie {
+    pub cpu: u32,
+    pub at: u64,
+    pub seq: u64,
+}
+
+impl AlarmCookie {
+    pub const NONE: AlarmCookie = AlarmCookie { cpu: 0, at: 0, seq: 0 };
+
+    pub fn is_set(&self) -> bool {
+        self.at != 0
+    }
 }
 
 /// Размер slab-плитки под записи (степень двойки). В плитку должны
@@ -263,6 +289,8 @@ impl<A: Arch> TaskRegistry<A> {
                     wait_link: LinkedListLink::new(),
                     pi_link: RBTreeLink::new(),
                     pi_stamp: 0,
+                    wait_seq: 0,
+                    alarm: AlarmCookie::NONE,
                 },
             );
         }
@@ -317,6 +345,38 @@ impl<A: Arch> TaskRegistry<A> {
             TaskState::Blocked { queue } => Some(queue),
             _ => None,
         }
+    }
+
+    /// Records an alarm for the task's current wait: only if the task is
+    /// still parked in `queue`. Returns the wait's sequence number and
+    /// the alarm cookie it replaces (to cancel). `None`: the task is no
+    /// longer parked there (woken already) — no alarm is needed.
+    pub fn arm_alarm(
+        &self,
+        id: TaskId,
+        queue: WaitQueueId,
+        cpu: u32,
+        at: u64,
+    ) -> Option<(u64, AlarmCookie)> {
+        let mut inner = self.inner.lock();
+        let rec = inner.map.get_mut(id)?;
+        if !matches!(rec.task.state, TaskState::Blocked { queue: q } if q == queue) {
+            return None;
+        }
+        let seq = rec.wait_seq;
+        let prev = core::mem::replace(&mut rec.alarm, AlarmCookie { cpu, at: at.max(1), seq });
+        Some((seq, prev))
+    }
+
+    /// Takes the task's alarm cookie (cancel on wake). No-op result for
+    /// a task without an alarm.
+    pub fn take_alarm(&self, id: TaskId) -> AlarmCookie {
+        let mut inner = self.inner.lock();
+        inner
+            .map
+            .get_mut(id)
+            .map(|rec| core::mem::take(&mut rec.alarm))
+            .unwrap_or_default()
     }
 
     /// Межъядерное обновление записи БЕЗ owner-проверки — для путей,

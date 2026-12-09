@@ -469,6 +469,7 @@ impl<A: Arch> NotificationTable<A> {
         reg.with_task_mut(cpu, id, |rec| {
             if matches!(rec.task.state, TaskState::Running) {
                 rec.task.transition_running_to_blocked(qid);
+                rec.wait_seq = rec.wait_seq.wrapping_add(1);
                 // SAFETY: запись pinned в slab'е и жива, пока припаркована
                 // (reap отцепляет узел до освобождения); UnsafeRef
                 // невладеющий —Drop записи остаётся за slab-боксом.
@@ -904,14 +905,28 @@ impl<A: Arch> NotificationTable<A> {
     /// `waiters`, и следующий `wait` вставлял его второй раз (паника
     /// intrusive-collections «already linked»). Порядок локов — как у
     /// [`Self::wait`]: очередь, затем реестр.
-    pub fn cancel_wait(&self, reg: &TaskRegistry<A>, id: TaskId, qid: WaitQueueId) -> bool {
+    ///
+    /// `seq` is the wait the alarm belongs to ([`TaskRegistry::arm_alarm`]):
+    /// a task that was woken and parked again on the same queue is in a
+    /// newer wait, and the old alarm must not cut it short.
+    pub fn cancel_wait(
+        &self,
+        reg: &TaskRegistry<A>,
+        id: TaskId,
+        qid: WaitQueueId,
+        seq: u64,
+    ) -> bool {
         let Ok(queue) = self.queue(qid) else {
             return false;
         };
         let mut st = queue.lock();
         let mut unlinked = false;
         let _ = reg.update_task(id, |rec| {
+            if rec.alarm.is_set() && rec.alarm.seq == seq {
+                rec.alarm = crate::registry::AlarmCookie::NONE;
+            }
             if matches!(rec.task.state, TaskState::Blocked { queue } if queue == qid)
+                && rec.wait_seq == seq
                 && rec.wait_link.is_linked()
             {
                 // SAFETY: запись жива (мы под локом реестра) и связана
@@ -1073,7 +1088,7 @@ mod tests {
     use super::*;
     use crate::mock::{MockArch, cpu, task};
     use crate::ready_queue::ReadyQueue;
-    use crate::registry::{SH_BLOCKED, SH_RUNNING};
+    use crate::registry::{AlarmCookie, SH_BLOCKED, SH_RUNNING};
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
@@ -1304,8 +1319,10 @@ mod tests {
         let me = cpu(0);
         let a = running_task(&reg, &mut q, me, 1);
         assert_eq!(nt.wait(&reg, qid, me, a).unwrap(), WaitOutcome::Parked);
+        let (seq, _) = reg.arm_alarm(a, qid, 0, 100).unwrap();
         // The alarm fires: unlink first, then wake (alarm::fire's order).
-        assert!(nt.cancel_wait(&reg, a, qid));
+        assert!(nt.cancel_wait(&reg, a, qid, seq));
+        assert!(!reg.take_alarm(a).is_set(), "fire clears the cookie");
         assert!(matches!(reg.try_wake(a), WakeOutcome::Awoke { .. }));
         let _ = crate::ReadyQueueOps::enqueue_wake(&mut q, &reg, me, a);
         assert_eq!(q.pop_task(&reg, me).unwrap().id, a);
@@ -1313,7 +1330,7 @@ mod tests {
         assert_eq!(nt.wait(&reg, qid, me, a).unwrap(), WaitOutcome::Parked);
         assert_eq!(nt.signal(&reg, qid, 4, me, &mut q).unwrap().woken, Some(a));
         // The signal won this round: the stale alarm leaves the task alone.
-        assert!(!nt.cancel_wait(&reg, a, qid));
+        assert!(!nt.cancel_wait(&reg, a, qid, seq));
     }
 
     #[test]
@@ -1326,8 +1343,40 @@ mod tests {
         let me = cpu(0);
         let a = running_task(&reg, &mut q, me, 1);
         assert_eq!(nt.wait(&reg, other, me, a).unwrap(), WaitOutcome::Parked);
-        assert!(!nt.cancel_wait(&reg, a, first));
+        assert!(!nt.cancel_wait(&reg, a, first, 0));
+        assert!(!nt.cancel_wait(&reg, a, first, 1));
         assert_eq!(nt.signal(&reg, other, 1, me, &mut q).unwrap().woken, Some(a));
+    }
+
+    /// The bug: an alarm from an earlier wait cut a later wait on the
+    /// SAME queue short (TIMEOUT_BADGE early). The wait sequence ties the
+    /// alarm to its own wait.
+    #[test]
+    fn stale_alarm_ignores_a_later_wait_on_the_same_queue() {
+        let reg: TaskRegistry<MockArch> = TaskRegistry::new(1, 8);
+        let nt = NotificationTable::<MockArch>::new(1, 4, 2, 0, Box::new(NoKick));
+        let qid = nt.alloc_queue().unwrap();
+        let mut q = ReadyQueue::new(0);
+        let me = cpu(0);
+        let a = running_task(&reg, &mut q, me, 1);
+        assert_eq!(nt.wait(&reg, qid, me, a).unwrap(), WaitOutcome::Parked);
+        let (old, prev) = reg.arm_alarm(a, qid, 0, 100).unwrap();
+        assert!(!prev.is_set());
+        // A signal wins; the alarm stays in the deadline map (no cancel).
+        assert_eq!(nt.signal(&reg, qid, 1, me, &mut q).unwrap().woken, Some(a));
+        assert_eq!(q.pop_task(&reg, me).unwrap().id, a);
+        // The task parks again on the same queue, with a later deadline.
+        assert_eq!(nt.wait(&reg, qid, me, a).unwrap(), WaitOutcome::Parked);
+        let (new, prev) = reg.arm_alarm(a, qid, 0, 500).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(prev, AlarmCookie { cpu: 0, at: 100, seq: old }, "the stale cookie is handed back to cancel");
+        // The stale alarm fires: the task stays parked.
+        assert!(!nt.cancel_wait(&reg, a, qid, old));
+        assert_eq!(reg.shadow(a).map(|s| s.state), Some(SH_BLOCKED));
+        assert!(reg.take_alarm(a).is_set(), "the live alarm is untouched");
+        // A woken task arms nothing.
+        assert_eq!(nt.signal(&reg, qid, 2, me, &mut q).unwrap().woken, Some(a));
+        assert!(reg.arm_alarm(a, qid, 0, 900).is_none());
     }
 
     #[test]

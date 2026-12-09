@@ -1,8 +1,20 @@
 //! Tickless-будильщик (п.8 дорожной карты): дедлайны SLEEP_WAIT.
 //!
-//! Куча абсолютных дедлайнов (TSC-тики) + перезарядка LAPIC-таймера
-//! на ближайший (`OneShotTimer`). По срабатыванию будит задачи
-//! `try_wake` (CAS Blocked→Ready) и перекладывает следующую границу.
+//! Per-CPU deadline maps (2026-12-09): an alarm lives in the map of the
+//! CPU that armed it (the waiter's CPU), keyed by (deadline, task, wait
+//! seq). Each CPU's timer IRQ fires only its own map, and
+//! [`crate::boot::timer_rearm_local`] reads only its own map's earliest
+//! deadline — no global lock on the sleep/fire/rearm paths.
+//!
+//! ## Stale alarms
+//!
+//! An alarm belongs to one wait: the task's `wait_seq` (bumped on every
+//! park) is part of the key and is checked under the wait queue's lock
+//! when it fires ([`NotificationTable::cancel_wait`]). An alarm whose
+//! wait already ended — the task was signalled and parked again on the
+//! same queue — does nothing. The alarm is also removed eagerly when its
+//! task is dispatched again (cancel on wake, [`cancel_on_wake`]), and
+//! when the same task arms its next alarm.
 //!
 //! ## Интеграция
 //!
@@ -22,7 +34,7 @@
 //! как результат. Слово 0 означало бы «разбудили зря» — занято
 //! зарезервированным значением.
 
-use alloc::vec::Vec;
+use alloc::collections::BTreeMap;
 
 use ksync::Mutex;
 
@@ -31,204 +43,113 @@ use system_types::traits::irq::CpuId;
 use system_types::traits::time::OneShotTimer;
 
 use task_manager::notification::NotificationTable;
-use task_manager::registry::{TaskRegistry, WakeOutcome};
+use task_manager::registry::{AlarmCookie, TaskRegistry, WakeOutcome};
 
 /// Бейдж пробуждения по таймауту (зарезервированный бит).
 pub const TIMEOUT_BADGE: usize = 1 << 63;
 
-// ---------- Дедлайн ----------
+/// CPUs with an alarm map (the tickless mask is a u64 as well).
+const MAX_CPUS: usize = 64;
 
-#[derive(Clone, Copy, Debug)]
-struct Deadline {
-    /// Абсолютный срок (тики TimeSource).
-    at: u64,
-    task: TaskId,
-    /// Очередь, в которой задача ждёт: будильник снимает её оттуда.
-    queue: WaitQueueId,
+/// (deadline, task, wait seq) → the queue the task waits in.
+type Key = (u64, TaskId, u64);
+
+/// One CPU's deadlines, on its own cache line.
+#[repr(align(64))]
+struct CpuAlarms {
+    map: Mutex<BTreeMap<Key, WaitQueueId>>,
 }
 
-// ---------- Будильщик ----------
-
-/// Состояние кучи дедлайнов.
-pub struct Alarms {
-    /// Min-куча по `at` (бинарная, sift_up/sift_down руками — no_std
-    /// без BinaryHeap из std; размер = числу спящих с дедлайном).
-    heap: Vec<Deadline>,
-}
-
-impl Alarms {
-    const EMPTY: Alarms = Alarms {
-        heap: Vec::new(),
-    };
-
-    /// Регистрация дедлайна: `deadline` — АБСОЛЮТНЫЙ тик TimeSource.
-    /// Перевзвод таймера, если новый срок — ближайший.
-    pub fn set(
-        &mut self,
-        task: TaskId,
-        queue: WaitQueueId,
-        deadline: u64,
-        timer: &dyn OneShotTimer,
-        now: u64,
-    ) {
-        self.heap.push(Deadline {
-            at: deadline,
-            task,
-            queue,
-        });
-        // Восстановление кучи: sift-up последнего элемента.
-        let mut i = self.heap.len() - 1;
-        while i > 0 {
-            let parent = (i - 1) / 2;
-            if self.heap[i].at < self.heap[parent].at {
-                self.heap.swap(i, parent);
-                i = parent;
-            } else {
-                break;
-            }
-        }
-        let _ = (timer, now);
+static ALARMS: [CpuAlarms; MAX_CPUS] = [const {
+    CpuAlarms {
+        map: Mutex::new(BTreeMap::new()),
     }
+}; MAX_CPUS];
 
-    /// Снять дедлайн задачи (пробуждена signal'ом раньше срока).
-    pub fn clear(&mut self, task: TaskId, timer: &dyn OneShotTimer, now: u64) {
-        if let Some(pos) = self.heap.iter().position(|d| d.task == task) {
-            let last = self.heap.len() - 1;
-            self.heap.swap(pos, last);
-            self.heap.pop();
-            if pos < self.heap.len() {
-                // Восстановление после замены: sift в обе стороны —
-                // from `pos`, not from the root (2026-12-09).
-                sift_down_from(&mut self.heap, pos);
-                let mut i = pos;
-                while i > 0 {
-                    let parent = (i - 1) / 2;
-                    if self.heap[i].at < self.heap[parent].at {
-                        self.heap.swap(i, parent);
-                        i = parent;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            let _ = (timer, now);
-        }
-    }
-
-
+fn map_of(cpu: u32) -> &'static Mutex<BTreeMap<Key, WaitQueueId>> {
+    &ALARMS[cpu as usize % MAX_CPUS].map
 }
 
-/// Восстановление min-кучи от корня (sift-down).
-fn sift_down(heap: &mut [Deadline]) {
-    sift_down_from(heap, 0);
-}
-
-fn sift_down_from(heap: &mut [Deadline], mut i: usize) {
-    loop {
-        let l = 2 * i + 1;
-        let r = 2 * i + 2;
-        let mut m = i;
-        if l < heap.len() && heap[l].at < heap[m].at {
-            m = l;
-        }
-        if r < heap.len() && heap[r].at < heap[m].at {
-            m = r;
-        }
-        if m == i {
-            break;
-        }
-        heap.swap(i, m);
-        i = m;
+fn remove(task: TaskId, c: AlarmCookie) {
+    if c.is_set() {
+        map_of(c.cpu).lock().remove(&(c.at, task, c.seq));
     }
 }
-
-// ---------- Глобальное состояние ядра ----------
-
-static ALARMS: Mutex<Alarms> = Mutex::new(Alarms::EMPTY);
 
 /// Зарегистрировать таймаут-сон: дедлайн в АБСОЛЮТНЫХ тиках.
 ///
-/// The CPU's timer is programmed in one place (2026-12-09,
-/// [`crate::boot::timer_rearm_local`]): the heap used to set it to its
-/// earliest deadline or cancel it outright, which on a running CPU
-/// pushed back or killed the scheduler tick.
-pub fn sleep_at(task: TaskId, queue: WaitQueueId, deadline: u64, timer: &dyn OneShotTimer, now: u64) {
-    ALARMS.lock().set(task, queue, deadline, timer, now);
+/// The alarm goes into this CPU's map, tagged with the task's current
+/// wait; nothing is armed if the task is no longer parked in `queue`
+/// (a signal won already). The CPU's timer is programmed in one place
+/// ([`crate::boot::timer_rearm_local`]).
+pub fn sleep_at(task: TaskId, queue: WaitQueueId, deadline: u64, _timer: &dyn OneShotTimer, _now: u64) {
+    let Some(reg) = crate::boot::REGISTRY.get() else {
+        return;
+    };
+    let cpu = crate::dispatcher::current_cpu().as_u32();
+    let at = deadline.max(1);
+    let Some((seq, prev)) = reg.arm_alarm(task, queue, cpu, at) else {
+        return;
+    };
+    remove(task, prev);
+    map_of(cpu).lock().insert((at, task, seq), queue);
     crate::boot::timer_rearm_local();
 }
 
-/// Снять дедлайн (ранний signal). No-op, если дедлайна не было.
-pub fn cancel(task: TaskId, timer: &dyn OneShotTimer, now: u64) {
-    ALARMS.lock().clear(task, timer, now);
-    crate::boot::timer_rearm_local();
+/// Cancel on wake: the dispatcher took the task's alarm cookie (under
+/// the registry lock it already holds) — drop the alarm from its map.
+/// The remote CPU's timer may still fire once for it: harmless.
+pub fn cancel_on_wake(task: TaskId, cookie: AlarmCookie) {
+    remove(task, cookie);
 }
 
-/// Обработка срабатывания таймера: будит просроченных, перевзводит.
+/// Обработка срабатывания таймера: будит просроченных ЭТОГО CPU.
 ///
-/// Зовётся IRQ-диспетчером (TIMER_VECTOR), IF=0. `try_wake` —
-/// атомарный CAS в реестре; home-ядро подберёт задачу drain'ом
-/// (single-CPU: очередь та же).
+/// Зовётся IRQ-диспетчером (TIMER_VECTOR), IF=0. One alarm at a time
+/// under the map lock (no allocation in IRQ); the wake runs without it.
+/// The wake goes to the task's home queue (+ wake-IPI if remote).
 pub fn fire<A>(
     reg: &TaskRegistry<A>,
     nt: &NotificationTable<A>,
-    timer: &dyn OneShotTimer,
+    _timer: &dyn OneShotTimer,
     now: u64,
-    _cpu: CpuId,
+    cpu: CpuId,
 )
 where
     A: system_types::traits::arch::Arch,
     A::Context: Send + Sync,
 {
-    let expired: Vec<(TaskId, WaitQueueId)> = {
-        let mut al = ALARMS.lock();
-        let mut expired = Vec::new();
-        // Просроченные (at <= now): снять с кучи — будить будем вне
-        // лока. Рекурсии нет: fire сам приходит только из IRQ, а
-        // повторный взвод — лишь на строгие будущие сроки.
-        while let Some(top) = al.heap.first().copied() {
-            if top.at > now {
-                break;
+    let map = map_of(cpu.as_u32());
+    loop {
+        let expired = {
+            let mut m = map.lock();
+            match m.first_key_value() {
+                Some((&(at, _, _), _)) if at <= now => m.pop_first(),
+                _ => None,
             }
-            let last = al.heap.len() - 1;
-            al.heap.swap(0, last);
-            al.heap.pop();
-            sift_down(&mut al.heap);
-            expired.push((top.task, top.queue));
-        }
-        let _ = timer;
-        expired
-    };
-    // Wake вне лока кучи. Контракт WakeOutcome::Awoke: вызвавший ОБЯЗАН
-    // отдать задачу в ready-очередь home-ядра (enqueue легализует
-    // Blocked→Ready). SMP: home может быть чужим — отдаём в ЕГО
-    // очередь (Mutex на очередь; реестровая легализация под
-    // owner-локом home) и шлём wake-IPI, чтобы home тут же увидел
-    // работу (idle-hlt / пустой pick_next).
-    for (task, queue) in expired {
-        // Сначала снять узел с очереди ожидания (под её локом): иначе
-        // следующий wait вставил бы его повторно. Не снялся — signal
-        // успел первым или задача уже ждёт другого: будильник устарел.
-        if !nt.cancel_wait(reg, task, queue) {
+        };
+        let Some(((_, task, seq), queue)) = expired else {
+            break;
+        };
+        // Unlink from the wait queue under its lock — only if the task
+        // still waits there IN THE SAME WAIT (seq): a signal that won,
+        // or a newer wait, makes this alarm stale.
+        if !nt.cancel_wait(reg, task, queue, seq) {
             continue;
         }
         if let WakeOutcome::Awoke { home } = reg.try_wake(task) {
             reg.post_badge(task, TIMEOUT_BADGE);
             let q = crate::boot::queue_of(home);
             let _ = q.lock().enqueue_task(reg, home, task);
-            if home != _cpu {
-                // разбудить home-ядро (IPI вектора WAKE): его idle
-                // выйдет из hlt и выберет задачу
+            if home != cpu {
+                // разбудить home-ядро (IPI вектора WAKE)
                 let _ = arch_x86::irq::wake_ipi(&[1u64 << home.as_u32()]);
             }
         }
-        // NotBlocked/Unknown: signal выиграл гонку или задача ушла —
-        // дубль будильника безвреден (бейдж читается только с awake).
     }
 }
 
-/// Ближайший БУДУЩИЙ дедлайн будильников в тиках TSC (для перезаряда
-/// таймера: min(граница тика, будильник)). None — будильников нет.
-pub fn next_deadline_tsc() -> Option<u64> {
-    let al = ALARMS.lock();
-    al.heap.first().map(|d| d.at)
+/// This CPU's earliest alarm (TSC ticks), for the timer re-arm.
+pub fn next_deadline_tsc(cpu: CpuId) -> Option<u64> {
+    map_of(cpu.as_u32()).lock().first_key_value().map(|(k, _)| k.0)
 }
