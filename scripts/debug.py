@@ -77,6 +77,15 @@ def run_qemu(args, build_dir):
     print(f"Логи QEMU: {logs}", flush=True)
     env = os.environ.copy()
     env.setdefault("TMPDIR", str(logs))
+    if args.catch_panic:
+        # Unattended: GDB runs QEMU without a start pause and only stops
+        # on a kernel panic, writing every CPU's state to panic.log.
+        command += ["-gdb", "stdio"]
+        env["NOMAD_PANIC_LOG"] = str(logs / "panic.log")
+        script = Path(__file__).with_name("catch_panic.py").resolve()
+        os.execvpe("gdb", ["gdb", "-q", "-batch", str(require_file(build_dir / "kernel.elf")),
+                           "-ex", f"target remote | exec {shlex.join(command)}",
+                           "-x", str(script)], env)
     if symbols is not None:
         # GDB owns the QEMU child and exchanges packets over its stdin/stdout.
         command += ["-S", "-gdb", "stdio"]
@@ -98,6 +107,8 @@ def main():
     tasks = parser.add_subparsers(dest="task", required=True)
     launch = tasks.add_parser("run", help="запустить образ в QEMU")
     launch.add_argument("--gdb", action="store_true", help="запустить QEMU из GDB с паузой на старте")
+    launch.add_argument("--catch-panic", action="store_true",
+                        help="под GDB без паузы: при панике ядра стек и регистры всех CPU в panic.log")
     launch.add_argument("--cpus", type=positive_int, default=4)
     launch.add_argument("--memory", type=positive_int, default=2048, help="память гостя в МиБ")
     launch.add_argument("--ovmf-code", type=Path)

@@ -71,6 +71,9 @@ pub unsafe fn write_cr3(root_phys: usize) {
 
 /// Останов ядра: `hlt` в цикле (проснуться может только NMI/SMI — после
 /// возврата снова hlt; MASKABLE-прерывания в скелете отключены).
+/// Every fatal path ends here: never inlined, so `debug.py run
+/// --catch-panic` can break on it.
+#[inline(never)]
 pub fn halt() -> ! {
     loop {
         x86_64::instructions::interrupts::disable();
