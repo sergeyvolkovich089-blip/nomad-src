@@ -66,7 +66,8 @@ use fs::{
     FS_EVT_TRUNCATE, FS_EVT_WRITE, FS_READDIR_END, StatVfs,
 };
 
-use crate::backend::{FsBackend, Kind, NodeId, NodeStat, WindowFacts};
+use fs::FS_E_NOATTR;
+use crate::backend::{FsBackend, FsError, Kind, NodeId, NodeStat, WindowFacts};
 use crate::mounts;
 use crate::namespace::{normalize, Namespace};
 
@@ -269,6 +270,12 @@ pub const BOOT_PREFIX: &str = "/boot";
 
 /// Join a single component (both sides are server-internal and
 /// normalized).
+/// The hidden directory that holds the emulated forks of a directory's
+/// entries: `<dir>/.forks/<entry>/<fork>` (only on backings without
+/// native forks). Reserved on every backing: no client walks to it,
+/// creates it, renames to or from it, or sees it listed.
+pub const FORK_DIR: &str = ".forks";
+
 fn join_path(base: &str, name: &str) -> String {
     if base == "/" {
         format!("/{}", name)
@@ -478,6 +485,9 @@ impl Vfs {
         let comps = split_comps(path);
         if comps.is_empty() || comps.iter().any(|&c| !fs::valid_component(c)) {
             return Err(FS_E_BAD_PATH);
+        }
+        if comps.contains(&FORK_DIR) {
+            return Err(FS_E_NOT_FOUND);
         }
         let mut cur = self.walk_backend(0, &[])?;
         for c in &comps[..comps.len() - 1] {
@@ -931,6 +941,9 @@ impl Vfs {
             let (b, rest) = self.namespace(brand)?.resolve(path).ok_or(FS_E_NOT_FOUND)?;
             (b.backend, join_rest(&b.root, &rest))
         };
+        if split_comps(path).contains(&FORK_DIR) {
+            return Err(FS_E_NOT_FOUND);
+        }
         let comps = split_comps(&local);
         let node = self.walk_backend_checked(backend, &comps, self.session(brand)?.namespace.is_some())?;
         let st = self
@@ -961,6 +974,9 @@ impl Vfs {
         }
         if !fs::valid_component(name) {
             return Err(FS_E_BAD_PATH);
+        }
+        if name == FORK_DIR {
+            return Err(FS_E_NOT_FOUND);
         }
         let (global, local, backend, node) = {
             let fid = self.directory_fid(brand, handle)?;
@@ -1057,6 +1073,7 @@ impl Vfs {
             .map_err(|e| e.status())?
             .into_iter()
             .filter(|(name, _)| fid.global != "/" || !name.contains(':'))
+            .filter(|(name, _)| name != FORK_DIR)
             .map(|(name, stat)| Entry { name, stat })
             .collect();
         // The mounts one component below (deepest bindings first — a
@@ -1200,7 +1217,7 @@ impl Vfs {
         if self.read_only {
             return Err(FS_E_READ_ONLY);
         }
-        if !fs::valid_component(name) {
+        if !fs::valid_component(name) || name == FORK_DIR {
             return Err(FS_E_BAD_PATH);
         }
         if target.is_some_and(|t| !fs::valid_target(t)) {
@@ -1321,11 +1338,25 @@ impl Vfs {
         let parent = self.walk_backend_checked(backend, &comps, scoped)?;
         Self::require_directory(self.backends[backend].as_ref(), parent, scoped)?;
         let parent_generation = self.generation_of(backend, parent)?;
+        let emulated = !self.backends[backend].native_forks();
+        if emulated {
+            // A directory that holds nothing but its entries' fork
+            // home is empty to every client: the home goes first.
+            let only_forks = self.backends[backend]
+                .readdir(node)
+                .is_ok_and(|e| !e.is_empty() && e.iter().all(|(n, _)| n == FORK_DIR));
+            if only_forks {
+                self.drop_fork_tree(backend, node, now_ms);
+            }
+        }
         self.backends
             .get_mut(backend)
             .ok_or(FS_E_NOT_FOUND)?
             .remove(parent, &name, now_ms)
             .map_err(|e| e.status())?;
+        if emulated {
+            self.drop_entry_forks(backend, parent, &name, now_ms);
+        }
         // The event plane rides AFTER the detach: the parent's
         // subscription earns REMOVE (the name rides), and every
         // subscription on the removed node itself earns GONE — once,
@@ -1374,6 +1405,9 @@ impl Vfs {
         let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
         if comps.is_empty() || comps.iter().any(|&c| !fs::valid_component(c)) {
             return Err(FS_E_BAD_PATH);
+        }
+        if comps.contains(&FORK_DIR) {
+            return Err(FS_E_NOT_FOUND);
         }
         let (mut global, mut local, mut backend, mut node) = {
             let fid = self.directory_fid(brand, dir_handle)?;
@@ -1441,7 +1475,8 @@ impl Vfs {
         if self.read_only {
             return Err(FS_E_READ_ONLY);
         }
-        if !fs::valid_component(old_name) || !fs::valid_component(new_name) {
+        if !fs::valid_component(old_name) || !fs::valid_component(new_name) || old_name == FORK_DIR || new_name == FORK_DIR
+        {
             return Err(FS_E_BAD_PATH);
         }
         let (
@@ -1520,6 +1555,9 @@ impl Vfs {
             .ok_or(FS_E_NOT_FOUND)?
             .rename(old_node, old_name, new_node, new_name, now_ms)
             .map_err(|e| e.status())?;
+        if !self.backends[old_backend].native_forks() && (old_node, old_name) != (new_node, new_name) {
+            self.move_entry_forks(old_backend, old_node, old_name, new_node, new_name, now_ms);
+        }
         // The event plane rides AFTER the move: one RENAME per affected
         // directory (a same-dir move is one event — the directory's own
         // before-and-after, not two), the record carrying
@@ -1767,11 +1805,11 @@ impl Vfs {
         if self.session(brand)?.rights & R_READ == 0 {
             return Err(FS_E_PERM);
         }
-        self.backends
-            .get(fid.backend)
-            .ok_or(FS_E_NOT_FOUND)?
-            .xattr_get(fid.node, name)
-            .map_err(|e| e.status())
+        let b = self.backends.get(fid.backend).ok_or(FS_E_NOT_FOUND)?;
+        if b.native_forks() {
+            return b.xattr_get(fid.node, name).map_err(|e| e.status());
+        }
+        self.fork_get(fid.backend, &fid.local, name)
     }
 
     /// `XSET`: set the named attribute. The write plane's gates.
@@ -1787,19 +1825,20 @@ impl Vfs {
         if self.read_only {
             return Err(FS_E_READ_ONLY);
         }
-        let (backend, node, generation) = {
+        let (backend, node, generation, local) = {
             let session = self.session(brand)?;
             if session.rights & R_WRITE == 0 {
                 return Err(FS_E_PERM);
             }
             let fid = self.fid(brand, handle)?;
-            (fid.backend, fid.node, fid.generation)
+            (fid.backend, fid.node, fid.generation, fid.local.clone())
         };
-        self.backends
-            .get_mut(backend)
-            .ok_or(FS_E_NOT_FOUND)?
-            .xattr_set(node, name, value, flags, now_ms)
-            .map_err(|e| e.status())?;
+        let b = self.backends.get_mut(backend).ok_or(FS_E_NOT_FOUND)?;
+        if b.native_forks() {
+            b.xattr_set(node, name, value, flags, now_ms).map_err(|e| e.status())?;
+        } else {
+            self.fork_set(backend, &local, name, value, flags, now_ms)?;
+        }
         self.record_event(backend, node, generation, FS_EVT_ATTR, "");
         Ok(())
     }
@@ -1810,11 +1849,11 @@ impl Vfs {
         if self.session(brand)?.rights & R_READ == 0 {
             return Err(FS_E_PERM);
         }
-        self.backends
-            .get(fid.backend)
-            .ok_or(FS_E_NOT_FOUND)?
-            .xattr_list(fid.node)
-            .map_err(|e| e.status())
+        let b = self.backends.get(fid.backend).ok_or(FS_E_NOT_FOUND)?;
+        if b.native_forks() {
+            return b.xattr_list(fid.node).map_err(|e| e.status());
+        }
+        self.fork_list(fid.backend, &fid.local)
     }
 
     /// `XREMOVE`: remove the named attribute. The write plane's gates.
@@ -1822,21 +1861,220 @@ impl Vfs {
         if self.read_only {
             return Err(FS_E_READ_ONLY);
         }
-        let (backend, node, generation) = {
+        let (backend, node, generation, local) = {
             let session = self.session(brand)?;
             if session.rights & R_WRITE == 0 {
                 return Err(FS_E_PERM);
             }
             let fid = self.fid(brand, handle)?;
-            (fid.backend, fid.node, fid.generation)
+            (fid.backend, fid.node, fid.generation, fid.local.clone())
         };
-        self.backends
-            .get_mut(backend)
-            .ok_or(FS_E_NOT_FOUND)?
-            .xattr_remove(node, name, now_ms)
-            .map_err(|e| e.status())?;
+        let b = self.backends.get_mut(backend).ok_or(FS_E_NOT_FOUND)?;
+        if b.native_forks() {
+            b.xattr_remove(node, name, now_ms).map_err(|e| e.status())?;
+        } else {
+            self.fork_remove(backend, &local, name, now_ms)?;
+        }
         self.record_event(backend, node, generation, FS_EVT_ATTR, "");
         Ok(())
+    }
+
+    /// The source's forks onto the destination (COPY's first step: a
+    /// copied file carries its manifest and tags). The destination's
+    /// write gates apply; the source's read gate.
+    pub fn copy_forks(&mut self, brand: u64, from: u64, to: u64, now_ms: u64) -> Result<(), u64> {
+        for name in self.xattr_list(brand, from)? {
+            let value = self.xattr_get(brand, from, &name)?;
+            self.xattr_set(brand, to, &name, &value, 0, now_ms)?;
+        }
+        Ok(())
+    }
+
+    // -- Emulated forks (backings without native ones) ---------------
+
+    /// The fork home of the entry at `local`: `<parent>/.forks/<name>`,
+    /// missing levels created. The root has no parent and no forks.
+    fn fork_home_create(&mut self, backend: usize, local: &str, now_ms: u64) -> Result<NodeId, u64> {
+        let (parent_local, name) = split_parent(local).ok_or(FS_E_NOATTR)?;
+        let parent = self.walk_backend(backend, &split_comps(&parent_local))?;
+        let b = self.backends.get_mut(backend).ok_or(FS_E_NOT_FOUND)?;
+        let mut cur = parent;
+        for step in [FORK_DIR, name.as_str()] {
+            cur = match b.lookup(cur, step) {
+                Ok(n) => n,
+                Err(FsError::NoFile) => b.create(cur, step, Kind::Dir, "fs", now_ms).map_err(|e| e.status())?,
+                Err(e) => return Err(e.status()),
+            };
+        }
+        Ok(cur)
+    }
+
+    /// The fork home if it exists: `FS_E_NOATTR` when the entry carries
+    /// no forks.
+    fn fork_home(&self, backend: usize, local: &str) -> Result<NodeId, u64> {
+        let (parent_local, name) = split_parent(local).ok_or(FS_E_NOATTR)?;
+        let parent = self.walk_backend(backend, &split_comps(&parent_local))?;
+        let b = self.backends.get(backend).ok_or(FS_E_NOT_FOUND)?;
+        let forks = b.lookup(parent, FORK_DIR).map_err(|_| FS_E_NOATTR)?;
+        b.lookup(forks, &name).map_err(|_| FS_E_NOATTR)
+    }
+
+    fn check_fork_name(name: &str) -> Result<(), u64> {
+        if !fs::valid_component(name) || name == FORK_DIR {
+            return Err(FS_E_BAD_PATH);
+        }
+        Ok(())
+    }
+
+    fn fork_get(&self, backend: usize, local: &str, name: &str) -> Result<Vec<u8>, u64> {
+        Self::check_fork_name(name)?;
+        let home = self.fork_home(backend, local)?;
+        let b = self.backends.get(backend).ok_or(FS_E_NOT_FOUND)?;
+        let node = b.lookup(home, name).map_err(|_| FS_E_NOATTR)?;
+        let size = b.stat(node).ok_or(FS_E_NOATTR)?.size as usize;
+        if size > fs::FS_XATTR_MAX_VALUE {
+            return Err(FS_E_IO);
+        }
+        let mut out = alloc::vec![0u8; size];
+        let mut got = 0;
+        while got < size {
+            match b.read(node, got as u64, &mut out[got..]).map_err(|e| e.status())? {
+                0 => break,
+                n => got += n as usize,
+            }
+        }
+        out.truncate(got);
+        Ok(out)
+    }
+
+    fn fork_list(&self, backend: usize, local: &str) -> Result<Vec<String>, u64> {
+        let home = match self.fork_home(backend, local) {
+            Ok(home) => home,
+            Err(FS_E_NOATTR) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let b = self.backends.get(backend).ok_or(FS_E_NOT_FOUND)?;
+        Ok(b.readdir(home).map_err(|e| e.status())?.into_iter().map(|(n, _)| n).collect())
+    }
+
+    fn fork_set(
+        &mut self,
+        backend: usize,
+        local: &str,
+        name: &str,
+        value: &[u8],
+        flags: u64,
+        now_ms: u64,
+    ) -> Result<(), u64> {
+        Self::check_fork_name(name)?;
+        if value.len() > fs::FS_XATTR_MAX_VALUE {
+            return Err(FS_E_BAD_PATH);
+        }
+        let present = self
+            .fork_home(backend, local)
+            .ok()
+            .is_some_and(|home| self.backends[backend].lookup(home, name).is_ok());
+        match flags {
+            1 if present => return Err(fs::FS_E_EXISTS),
+            2 if !present => return Err(FS_E_NOATTR),
+            _ => {}
+        }
+        let home = self.fork_home_create(backend, local, now_ms)?;
+        let b = self.backends.get_mut(backend).ok_or(FS_E_NOT_FOUND)?;
+        if !present && b.readdir(home).map_err(|e| e.status())?.len() >= fs::FS_XATTR_MAX_NAMES {
+            return Err(fs::FS_E_NOSPC);
+        }
+        // Replace by recreate: every backing can remove and create; not
+        // every one truncates.
+        if present {
+            b.remove(home, name, now_ms).map_err(|e| e.status())?;
+        }
+        let node = b.create(home, name, Kind::File, "fs", now_ms).map_err(|e| e.status())?;
+        let mut put = 0;
+        while put < value.len() {
+            match b.write(node, put as u64, &value[put..], now_ms).map_err(|e| e.status())? {
+                0 => return Err(FS_E_IO),
+                n => put += n as usize,
+            }
+        }
+        Ok(())
+    }
+
+    fn fork_remove(&mut self, backend: usize, local: &str, name: &str, now_ms: u64) -> Result<(), u64> {
+        Self::check_fork_name(name)?;
+        let home = self.fork_home(backend, local)?;
+        let b = self.backends.get_mut(backend).ok_or(FS_E_NOT_FOUND)?;
+        b.remove(home, name, now_ms).map_err(|e| match e {
+            FsError::NoFile => FS_E_NOATTR,
+            e => e.status(),
+        })?;
+        // An empty home goes with its last fork.
+        if b.readdir(home).is_ok_and(|e| e.is_empty()) {
+            if let Some((parent_local, entry)) = split_parent(local) {
+                if let Ok(parent) = self.walk_backend(backend, &split_comps(&parent_local)) {
+                    self.drop_entry_forks(backend, parent, &entry, now_ms);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The removed entry `name` of `dir` takes its forks along (best
+    /// effort: the home is invisible to clients either way).
+    fn drop_entry_forks(&mut self, backend: usize, dir: NodeId, name: &str, now_ms: u64) {
+        let b = &mut self.backends[backend];
+        let Ok(forks) = b.lookup(dir, FORK_DIR) else { return };
+        if let Ok(home) = b.lookup(forks, name) {
+            for (fork, _) in b.readdir(home).unwrap_or_default() {
+                let _ = b.remove(home, &fork, now_ms);
+            }
+            let _ = b.remove(forks, name, now_ms);
+        }
+        if b.readdir(forks).is_ok_and(|e| e.is_empty()) {
+            let _ = b.remove(dir, FORK_DIR, now_ms);
+        }
+    }
+
+    /// The whole `.forks` tree of `dir` (before the directory goes).
+    fn drop_fork_tree(&mut self, backend: usize, dir: NodeId, now_ms: u64) {
+        let entries = {
+            let b = &self.backends[backend];
+            let Ok(forks) = b.lookup(dir, FORK_DIR) else { return };
+            b.readdir(forks).unwrap_or_default()
+        };
+        for (entry, _) in entries {
+            self.drop_entry_forks(backend, dir, &entry, now_ms);
+        }
+        let _ = self.backends[backend].remove(dir, FORK_DIR, now_ms);
+    }
+
+    /// A renamed entry's forks follow it; the overwritten target's go.
+    fn move_entry_forks(
+        &mut self,
+        backend: usize,
+        old_dir: NodeId,
+        old_name: &str,
+        new_dir: NodeId,
+        new_name: &str,
+        now_ms: u64,
+    ) {
+        self.drop_entry_forks(backend, new_dir, new_name, now_ms);
+        let b = &mut self.backends[backend];
+        let Ok(old_forks) = b.lookup(old_dir, FORK_DIR) else { return };
+        if b.lookup(old_forks, old_name).is_err() {
+            return;
+        }
+        let new_forks = match b.lookup(new_dir, FORK_DIR) {
+            Ok(n) => n,
+            Err(_) => match b.create(new_dir, FORK_DIR, Kind::Dir, "fs", now_ms) {
+                Ok(n) => n,
+                Err(_) => return,
+            },
+        };
+        let _ = b.rename(old_forks, old_name, new_forks, new_name, now_ms);
+        if b.readdir(old_forks).is_ok_and(|e| e.is_empty()) {
+            let _ = b.remove(old_dir, FORK_DIR, now_ms);
+        }
     }
 
     // -- v5: the event plane (ЗВ-3, FS-UPGRADES.md §2/§14) -----------
@@ -2021,6 +2259,60 @@ mod tests {
         assert_eq!(v.open(9, "/9p:[::1]:564/notes"), Err(FS_E_NOT_FOUND));
         assert_eq!(v.open(8, "/9p:[::1]:0/notes"), Err(FS_E_NOT_FOUND));
         assert_eq!(v.open(8, "/9p:[::1]:564/../notes"), Err(FS_E_BAD_PATH));
+    }
+
+    #[test]
+    fn emulated_forks_live_hidden_beside_the_file_and_follow_it() {
+        let mut v = Vfs::new(alloc::vec![Box::new(RamFs::new().without_native_forks()) as Box<dyn FsBackend>]);
+        v.register_session(7, "alice", R_ALL);
+        let (root, _, _) = v.open(7, "/").unwrap();
+        let bin = dir(&mut v, 7, root, "bin", 1);
+        let tool = file(&mut v, 7, bin, "tool", 2);
+        assert_eq!(v.write(7, tool, 0, b"\x7fELF", 3).unwrap(), 4);
+        assert_eq!(v.xattr_get(7, tool, "nomad.manifest"), Err(FS_E_NOATTR));
+        assert_eq!(v.xattr_list(7, tool), Ok(Vec::new()));
+        v.xattr_set(7, tool, "nomad.manifest", b"<app name=\"tool\"/>sig", 0, 4).unwrap();
+        v.xattr_set(7, tool, "user.tag", b"red", 0, 4).unwrap();
+        assert_eq!(v.xattr_set(7, tool, "user.tag", b"x", 1, 4), Err(fs::FS_E_EXISTS));
+        assert_eq!(v.xattr_get(7, tool, "nomad.manifest").unwrap(), b"<app name=\"tool\"/>sig");
+        v.xattr_set(7, tool, "user.tag", b"blue", 2, 5).unwrap();
+        assert_eq!(v.xattr_get(7, tool, "user.tag").unwrap(), b"blue");
+        assert_eq!(v.xattr_list(7, tool).unwrap(), ["nomad.manifest", "user.tag"]);
+
+        // Hidden: never listed, never walked to, never created.
+        let names: Vec<String> = v.readdir(7, bin, 0, 16).unwrap().0.into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["tool"]);
+        assert_eq!(v.open(7, "/bin/.forks/tool/user.tag"), Err(FS_E_NOT_FOUND));
+        assert_eq!(v.walk(7, bin, FORK_DIR), Err(FS_E_NOT_FOUND));
+        assert_eq!(v.create(7, bin, FORK_DIR, fs::FS_KIND_DIR as u64, 6), Err(FS_E_BAD_PATH));
+
+        // A rename carries the forks; a rename over a file drops the
+        // victim's.
+        let other = file(&mut v, 7, root, "other", 7);
+        v.xattr_set(7, other, "user.tag", b"victim", 0, 7).unwrap();
+        v.rename(7, bin, root, "tool", "other", 8).unwrap();
+        let (moved, _, _) = v.open(7, "/other").unwrap();
+        assert_eq!(v.xattr_get(7, moved, "user.tag").unwrap(), b"blue");
+        assert_eq!(v.xattr_get(7, moved, "nomad.manifest").unwrap(), b"<app name=\"tool\"/>sig");
+
+        // A new file of the old name starts bare.
+        let again = file(&mut v, 7, bin, "tool", 9);
+        assert_eq!(v.xattr_list(7, again), Ok(Vec::new()));
+
+        // Removing the last fork leaves nothing behind; a directory
+        // whose only content is fork homes is empty to its owner.
+        let (bin_again, _, _) = v.open(7, "/bin").unwrap();
+        v.xattr_set(7, again, "user.tag", b"x", 0, 10).unwrap();
+        v.remove(7, again, 11).unwrap();
+        v.remove(7, bin_again, 12).unwrap();
+        assert_eq!(v.open(7, "/bin"), Err(FS_E_NOT_FOUND));
+
+        // Remove the moved file: its forks go too (a new one is bare).
+        v.remove(7, moved, 13).unwrap();
+        let fresh = file(&mut v, 7, root, "other", 14);
+        assert_eq!(v.xattr_get(7, fresh, "user.tag"), Err(FS_E_NOATTR));
+        let names: Vec<String> = v.readdir(7, root, 0, 16).unwrap().0.into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["other"]);
     }
 
     #[test]

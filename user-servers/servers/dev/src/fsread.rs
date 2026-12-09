@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use crate::transport::{map_flags, CallTransport, KernelSeam};
 use fs::{
     Reply, FS_E_BAD_HANDLE, FS_E_NAME_TOO_LONG, FS_E_NOT_FOUND, FS_OP_CLOSE, FS_OP_OPEN,
-    FS_OP_OPEN_BUF, FS_OP_READ, FS_PAGE_SIZE, VOID_CAP,
+    FS_OP_OPEN_BUF, FS_OP_READ, FS_OP_XGET, FS_PAGE_SIZE, VOID_CAP, FS_E_NOATTR,
 };
 
 /// The read window in Dev's own address space: disjoint from the link
@@ -54,6 +54,11 @@ pub fn hex_stage(text: &[u8; 32], v: u64, at: usize) {
     hex_into(&mut line[at..at + 8], v);
     nomad::log::log(&line);
 }
+
+/// The fork of a driver image that carries its driver manifest
+/// (`<driver …>` XML): `dev.manifest.N` names the image, the manifest
+/// rides with it through copy, rename and remove.
+pub const DRIVER_FORK: &str = "nomad.driver";
 
 /// Why an FS dialogue refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,6 +392,53 @@ impl<C: CallTransport, K: KernelSeam> FsClient<C, K> {
     pub fn read_file(&mut self, fs_cap: u64, path: &str) -> Result<Vec<u8>, FsError> {
         let (handle, _size) = self.open(fs_cap, path)?;
         let bytes = self.read_all(fs_cap, handle);
+        let _ = self.close(fs_cap, handle);
+        bytes
+    }
+
+    /// `XGET` of the named fork of an open file: one frame carries the
+    /// name in and the value back. `NotFound` when the file carries no
+    /// such fork.
+    pub fn read_fork(&mut self, fs_cap: u64, handle: u64, name: &str) -> Result<Vec<u8>, FsError> {
+        if name.len() + 1 > FS_PAGE_SIZE as usize {
+            return Err(FsError::NameTooLong);
+        }
+        let frame = self.kernel.pool_alloc(self.pool, 0).map_err(|_| FsError::NoMemory)?;
+        let virt = self.take_window();
+        if self.kernel.map(self.proc, virt, 1, map_flags::READ | map_flags::WRITE, frame).is_err() {
+            return Err(FsError::Io);
+        }
+        // SAFETY: the window page covers the frame just mapped, valid
+        // until the unmap below; the name fits (checked above).
+        unsafe {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), virt as *mut u8, name.len());
+            core::ptr::write_volatile((virt + name.len() as u64) as *mut u8, 0);
+        }
+        let reply = self.call(fs_cap, [FS_OP_XGET, 0, handle, 0], [frame, VOID_CAP, VOID_CAP, VOID_CAP]);
+        let out = match reply {
+            Ok(r) if r.status == fs::FS_OK && r.result0 <= FS_PAGE_SIZE => {
+                // SAFETY: the FS wrote `result0` bytes at the frame's head.
+                Ok(unsafe { core::slice::from_raw_parts(virt as *const u8, r.result0 as usize) }.to_vec())
+            }
+            Ok(r) if r.status == FS_E_NOATTR || r.status == FS_E_NOT_FOUND => Err(FsError::NotFound),
+            Ok(r) if r.status == FS_E_BAD_HANDLE => Err(FsError::BadHandle),
+            Ok(_) => Err(FsError::Io),
+            Err(e) => Err(e),
+        };
+        let _ = self.kernel.unmap(self.proc, virt, 1);
+        out
+    }
+
+    /// A driver's manifest: the [`DRIVER_FORK`] of the file at `path`
+    /// (the driver image itself — the manifest travels with it), or,
+    /// when the file carries none, the file's own bytes (the legacy
+    /// config that names a `.drv` file).
+    pub fn read_manifest(&mut self, fs_cap: u64, path: &str) -> Result<Vec<u8>, FsError> {
+        let (handle, _size) = self.open(fs_cap, path)?;
+        let bytes = match self.read_fork(fs_cap, handle, DRIVER_FORK) {
+            Err(FsError::NotFound) => self.read_all(fs_cap, handle),
+            other => other,
+        };
         let _ = self.close(fs_cap, handle);
         bytes
     }

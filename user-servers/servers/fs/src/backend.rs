@@ -432,6 +432,14 @@ pub trait FsBackend {
         Err(FsError::ReadOnly)
     }
 
+    /// Whether the backing stores named forks (xattrs) itself. A
+    /// backing that does not (FAT, ISO, HLFS until its format grows
+    /// them, the boot module tree) gets them from the core: a hidden
+    /// `.forks/<file>/<fork>` tree beside the file (server.rs).
+    fn native_forks(&self) -> bool {
+        false
+    }
+
     /// XGET: the named attribute's value. Default: no such attribute.
     fn xattr_get(&self, _node: NodeId, _name: &str) -> Result<Vec<u8>, FsError> {
         Err(FsError::NoAttr)

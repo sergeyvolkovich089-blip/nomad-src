@@ -367,14 +367,21 @@ fn bundle_pci_drivers(root: &Path, target_dir: &Path, images_dir: &Path, release
         let raw = fs::read(target_dir.join(bin)).expect("read the driver ELF");
         let image = trim_elf(&raw).unwrap_or_else(|e| panic!("trim {bin}: {e}"));
         let sidecar = fs::read(root.join(manifest)).expect("read the driver manifest");
-        for (name, bytes) in [(*elf_name, &image), (*manifest_name, &sidecar)] {
+        // The driver manifest is the image's own fork (srv-fs serves
+        // `.forks/<file>/<fork>` as the file's named fork): staged
+        // under its own name, served at the fork's path.
+        let fork_path = format!("/system/drv/.forks/{elf_name}/{DRIVER_FORK}");
+        for (name, served, bytes) in [
+            (*elf_name, format!("/system/drv/{elf_name}"), &image),
+            (*manifest_name, fork_path, &sidecar),
+        ] {
             let n = fs_facts.len() / 2;
             fs::write(fs_dir.join(name), bytes).expect("write an fs boot file");
-            fs_facts.push(Fact::Str(format!("fs.file.{n}"), format!("/system/drv/{name}")));
+            fs_facts.push(Fact::Str(format!("fs.file.{n}"), served.clone()));
             fs_facts.push(Fact::U64(format!("fs.len.{n}"), bytes.len() as u64));
-            println!("fsfile /system/drv/{name} ({} bytes)", bytes.len());
+            println!("fsfile {served} ({} bytes)", bytes.len());
         }
-        dev_facts.push(Fact::Str(format!("dev.manifest.{index}"), format!("/system/drv/{manifest_name}")));
+        dev_facts.push(Fact::Str(format!("dev.manifest.{index}"), format!("/system/drv/{elf_name}")));
     }
     if console {
         run_checked(Command::new("python3").arg(root.join("ports/nethack/build.py")), "NetHack build");
@@ -803,6 +810,11 @@ fn root_volume_guid() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
+/// The fork names srv-fs serves (permabi::MANIFEST_FORK, srv-dev's
+/// DRIVER_FORK): an app's signed sidecar, a driver's manifest.
+const MANIFEST_FORK: &str = "nomad.manifest";
+const DRIVER_FORK: &str = "nomad.driver";
+
 fn stage_root_tree(images_dir: &Path) {
     let fs_dir = images_dir.join("fs");
     let tree = images_dir.join("root");
@@ -816,16 +828,26 @@ fn stage_root_tree(images_dir: &Path) {
             fs::copy(fs_dir.join(name), at.join(name)).expect("copy into the root tree");
         }
     };
-    let mut commands = Vec::new();
-    for cmd in ["ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date"] {
-        commands.push(cmd.to_string());
-        commands.push(format!("{cmd}.mf"));
+    // A file's fork: the staged bytes at `<dir>/.forks/<file>/<fork>`
+    // (srv-fs's emulation on a backing without native forks).
+    let fork = |dir: &str, file: &str, fork: &str, staged: &str| {
+        let at = tree.join(dir).join(".forks").join(file);
+        fs::create_dir_all(&at).expect("create a fork home");
+        fs::copy(fs_dir.join(staged), at.join(fork)).expect("copy a fork");
+    };
+    let commands = ["ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date"];
+    place("system", &commands);
+    for cmd in commands {
+        fork("system", cmd, MANIFEST_FORK, &format!("{cmd}.mf"));
     }
-    place("system", &commands.iter().map(String::as_str).collect::<Vec<_>>());
-    place("system/drv", &["net.elf", "net.drv", "serial.elf", "pci-serial.drv", "usb.elf", "usb.drv"]);
+    place("system/drv", &["net.elf", "serial.elf", "usb.elf"]);
+    for (elf, drv) in [("net.elf", "net.drv"), ("serial.elf", "pci-serial.drv"), ("usb.elf", "usb.drv")] {
+        fork("system/drv", elf, DRIVER_FORK, drv);
+    }
     place("system/configs", &[]);
     place("system/lib", &[]);
-    place("games/nethack", &["nethack", "nethack.mf", "nhdat", "license", "symbols"]);
+    place("games/nethack", &["nethack", "nhdat", "license", "symbols"]);
+    fork("games/nethack", "nethack", MANIFEST_FORK, "nethack.mf");
     place("home/sergey", &[]);
     println!("root tree {}", tree.display());
 }

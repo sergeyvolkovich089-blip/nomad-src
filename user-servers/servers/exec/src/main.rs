@@ -503,6 +503,66 @@ impl LaunchSeam for RealSeam {
         Ok(out.len())
     }
 
+    fn read_fork(&mut self, handle: u64, name: &str, out: &mut [u8]) -> Result<usize, u64> {
+        // XGET: the name NUL rides the frame in, the value comes back in
+        // the same frame (the FS writes it through its own mapping).
+        if name.len() + 1 > fs::FS_PAGE_SIZE as usize {
+            return Err(0x1F1);
+        }
+        let mut conn = ReadConn::open(self.fs_cap, self.as_cap, self.ring_va + 0x2000).ok_or(0x1F1u64)?;
+        let session = conn.get();
+        let void = CapHandle(nomad::wire::VOID_CAP as usize);
+        let mapping = ImageMapping::new(self, SIDECAR_SCRATCH, 0).map_err(|_| 0x1F2u64)?;
+        let va = SIDECAR_SCRATCH;
+        // SAFETY: the page is freshly mapped RW and ours alone.
+        let page = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, fs::FS_PAGE_SIZE as usize) };
+        page[..name.len()].copy_from_slice(name.as_bytes());
+        page[name.len()] = 0;
+        let ride = match nomad::cap::cap_mint(
+            mapping.frame,
+            CapKind::Owned,
+            Rights::READ.union(Rights::WRITE).union(Rights::MAP).union(Rights::TRANSFER),
+            0,
+        ) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(_) => return Err(0x1F2),
+        };
+        let mut msg = nomad::MsgRegs::ZEROED;
+        msg.r[1] = fs::FS_OP_XGET;
+        msg.r[2] = 1;
+        msg.r[3] = handle;
+        msg.r[4] = 0;
+        let train = [ride, void, void, void];
+        let mut reply_caps = [void; 4];
+        session.call(&mut msg, &train, &mut reply_caps).map_err(|_| 0x1F1u64)?;
+        let reply = fs::Reply::decode(
+            &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]],
+            &[
+                reply_caps[0].0 as u64,
+                reply_caps[1].0 as u64,
+                reply_caps[2].0 as u64,
+                reply_caps[3].0 as u64,
+            ],
+        );
+        if reply.tag != 1 {
+            return Err(0x1F1);
+        }
+        match reply.status {
+            fs::FS_OK => {}
+            fs::FS_E_NOATTR | fs::FS_E_NOT_FOUND => return Err(0x1F3),
+            fs::FS_E_BAD_HANDLE => return Err(0x1F4),
+            _ => return Err(0x1F1),
+        }
+        let n = reply.result0 as usize;
+        if n > page.len() {
+            return Err(0x1F1);
+        }
+        let take = n.min(out.len());
+        out[..take].copy_from_slice(&page[..take]);
+        drop(mapping);
+        Ok(take)
+    }
+
     fn endpoint_create(&mut self, _brand: u64) -> Result<u64, u64> {
         // The app's service channel. A channel carries no brand — the
         // brand is the badge of the senders minted from it (the

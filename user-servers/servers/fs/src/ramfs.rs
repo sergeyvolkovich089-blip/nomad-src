@@ -148,6 +148,9 @@ pub struct RamFs {
     /// Reusable slot ids (freed by `release`, popped by `create`) —
     /// the reclamation pool the leak used to skip.
     free: Vec<usize>,
+    /// Leave forks to the core's emulation (tests of the `.forks`
+    /// tree on a writable backing).
+    emulated_forks: bool,
 }
 
 fn file_ident(data: &[u8]) -> [u8; fs::FS_IDENT_SIZE] {
@@ -182,7 +185,15 @@ impl RamFs {
                 }),
             }]),
             free: Vec::new(),
+            emulated_forks: false,
         }
+    }
+
+    /// The same backing answering `native_forks() == false`: the core
+    /// keeps its forks in `.forks` (the FAT/HLFS path, testable).
+    pub fn without_native_forks(mut self) -> Self {
+        self.emulated_forks = true;
+        self
     }
 
     /// The node, when its slot is alive (`None` — freed or never was;
@@ -801,6 +812,10 @@ impl FsBackend for RamFs {
         }
         n.attrs.ctime = stamp(now_ms);
         Ok(())
+    }
+
+    fn native_forks(&self) -> bool {
+        !self.emulated_forks
     }
 
     fn xattr_get(&self, node: NodeId, name: &str) -> Result<Vec<u8>, FsError> {

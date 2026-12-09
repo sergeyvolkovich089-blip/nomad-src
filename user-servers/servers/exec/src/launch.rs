@@ -117,6 +117,12 @@ pub trait LaunchSeam {
     /// longer-than-`out` file truncates, the caller's budget is the
     /// sidecar page). `Err(detail)` is the read's refusal word.
     fn read_file(&mut self, handle: u64, out: &mut [u8]) -> Result<usize, u64>;
+    /// `XGET`: the named fork of the file at `handle` (the caller's FS
+    /// session), into `out`. `Err(detail)` when absent or refused.
+    /// Default: absent (a seam that predates forks).
+    fn read_fork(&mut self, _handle: u64, _name: &str, _out: &mut [u8]) -> Result<usize, u64> {
+        Err(0x1F3)
+    }
     /// `IPC_CHANNEL_CREATE`: a fresh channel (the app's service
     /// channel; the brand is the badge of the sender the grants mint —
     /// a channel itself carries none). Returns the receiver cap id.
@@ -301,8 +307,15 @@ pub fn launch<S: LaunchSeam>(
     //    authority (the conveyed cap — the reads never widen the
     //    manager's).
     let mut page = [0u8; permabi::SIDECAR_MAX];
-    let len = match seam.read_file(req.arg2, &mut page) {
+    //    The image's own manifest fork first; a caller that conveyed a
+    //    separate sidecar handle (the legacy `<image>.mf`) is read when
+    //    the image carries none.
+    let len = match seam.read_fork(req.arg, permabi::MANIFEST_FORK, &mut page) {
         Ok(len) => len.min(page.len()),
+        Err(_) if req.arg2 != req.arg => match seam.read_file(req.arg2, &mut page) {
+            Ok(len) => len.min(page.len()),
+            Err(detail) => return Err((permabi::PM_E_BAD_HANDLE, detail)),
+        },
         Err(detail) => return Err((permabi::PM_E_BAD_HANDLE, detail)),
     };
     let (text, sig) = match split(&page[..len]) {

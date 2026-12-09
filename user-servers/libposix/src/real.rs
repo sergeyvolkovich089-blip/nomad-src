@@ -1619,7 +1619,9 @@ impl RealTask {
         //    module word IS the image's path).
         pm.connect_fs()?;
         let image = pm.fs_open(&req.module)?;
-        let sidecar = pm.fs_open(&format!("{}.mf", req.module))?;
+        // The manifest is the image's own fork (`nomad.manifest`, read
+        // by the manager with XGET): one handle fills both slots.
+        let sidecar = image;
         // 3. The purse: a transferable mint of the birthright pool —
         //    the child's wallet (ALLOC|SHARE — the draw and the
         //    delegation; TRANSFER — the ride).

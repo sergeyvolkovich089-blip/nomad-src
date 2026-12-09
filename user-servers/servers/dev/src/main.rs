@@ -345,7 +345,7 @@ fn install_config_manifests(dev: &mut Dev<RealCalls, RealKernel>, config: (u64, 
                 // a driver the machine silently lacks otherwise.
                 let mut line: [u8; 32] = *b"dev: manifest N ................";
                 line[14] = b'0' + (index as u8 % 10);
-                let word: &[u8] = match dev.fs.read_file(fs_cap, path) {
+                let word: &[u8] = match dev.fs.read_manifest(fs_cap, path) {
                     Ok(bytes) => match Manifest::parse(&bytes) {
                         Ok(manifest) => {
                             dev.registry.install(manifest);

@@ -689,6 +689,11 @@ impl<K: KernelSeam> FsServer<K> {
     /// `offset`, inside the server (the VFS path: any two backings).
     fn op_copy(&mut self, tag: u64, brand: u64, word: u64, offset: u64, now_ms: u64) -> Reply {
         let (from, to) = fs::decode_copy_arg(word);
+        if offset == 0 {
+            // The file's forks travel with its bytes (best effort: a
+            // destination that cannot hold them still gets the data).
+            let _ = self.vfs.copy_forks(brand, from, to, now_ms);
+        }
         let mut buf = alloc::vec![0u8; COPY_STEP];
         let mut done = 0u64;
         while done < fs::FS_COPY_MAX {
@@ -2327,7 +2332,9 @@ mod tests {
         let body: Vec<u8> = (0..200_000u32).map(|i| (i * 7) as u8).collect();
         assert_eq!(srv.vfs.write(brand, src, 0, &body, 0), Ok(body.len() as u32));
         let none = [VOID_CAP; 4];
+        srv.vfs.xattr_set(brand, src, "nomad.manifest", b"<app/>", 0, 0).unwrap();
         let r = call(&mut srv, brand, [fs::FS_OP_COPY, 1, fs::copy_arg(src, dst).unwrap(), 0], none);
+        assert_eq!(srv.vfs.xattr_get(brand, dst, "nomad.manifest").unwrap(), b"<app/>", "forks travel");
         assert_eq!((r.status, r.result0), (fs::FS_OK, body.len() as u64));
         let r = call(&mut srv, brand, [fs::FS_OP_COPY, 2, fs::copy_arg(src, dst).unwrap(), body.len() as u64], none);
         assert_eq!((r.status, r.result0), (fs::FS_OK, 0), "the source's end");

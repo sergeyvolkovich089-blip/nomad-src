@@ -509,6 +509,13 @@ pub fn mask_of(services: &[&str]) -> u64 {
 // The sidecar's shape
 // ---------------------------------------------------------------------------
 
+/// The fork that carries an image's sidecar (manifest text + signature
+/// tail): the FS's named fork of the image file itself (native, or the
+/// FS server's `.forks` emulation on FAT/ISO), read with `XGET` on the
+/// image's own handle — the manifest travels with the file through
+/// copy, rename and remove. `<image>.mf` beside it is the legacy home.
+pub const MANIFEST_FORK: &str = "nomad.manifest";
+
 /// One sidecar is one page — the FS transfer unit.
 pub const SIDECAR_MAX: usize = 4096;
 /// The raw Ed25519 signature tail's length.

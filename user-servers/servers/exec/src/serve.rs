@@ -651,6 +651,8 @@ mod tests {
     struct FakeSeam {
         /// The sidecar's bytes keyed by handle.
         files: Vec<(u64, Vec<u8>)>,
+        /// Manifest forks by image handle.
+        forks: Vec<(u64, Vec<u8>)>,
         /// The image digest keyed by handle (the load's view).
         images: Vec<(u64, [u8; 32])>,
         /// The load's raw refusal (if any).
@@ -681,6 +683,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 files: Vec::new(),
+                forks: Vec::new(),
                 images: Vec::new(),
                 load_refused: None,
                 next_cap: 0x100,
@@ -705,6 +708,16 @@ mod tests {
             let len = bytes.len().min(out.len());
             out[..len].copy_from_slice(&bytes[..len]);
             self.log.push("read");
+            Ok(len)
+        }
+        fn read_fork(&mut self, handle: u64, name: &str, out: &mut [u8]) -> Result<usize, u64> {
+            assert_eq!(name, permabi::MANIFEST_FORK);
+            let Some((_, bytes)) = self.forks.iter().find(|(h, _)| *h == handle) else {
+                return Err(0x1F3);
+            };
+            let len = bytes.len().min(out.len());
+            out[..len].copy_from_slice(&bytes[..len]);
+            self.log.push("fork");
             Ok(len)
         }
         fn endpoint_create(&mut self, _brand: u64) -> Result<u64, u64> {
@@ -981,6 +994,37 @@ mod tests {
         assert_eq!(row.exit, None, "born alive");
         // The death bind: the ctx under the proc cap, badged with the pid.
         assert_eq!(seam.binds, vec![(row.proc_cap, permabi::PM_PID_FIRST)]);
+    }
+
+    #[test]
+    fn the_manifest_rides_the_images_own_fork() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.forks.push((7, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        // One handle in both slots: no sidecar file at all.
+        let req = Request { arg2: 7, ..launch_req() };
+        let reply = serve(&mut perm, &mut seam, req, 0xAA);
+        assert_eq!(reply.status, PM_OK);
+        assert_eq!(seam.log[0], "fork");
+        assert!(!seam.log.contains(&"read"), "no sidecar read");
+
+        // No fork and no separate sidecar: the bad-handle refusal.
+        let mut seam = FakeSeam::new();
+        seam.images.push((7, image_digest(b"image bytes")));
+        let reply = serve(&mut perm, &mut seam, Request { arg2: 7, ..launch_req() }, 0xAA);
+        assert_eq!(reply.status, permabi::PM_E_BAD_HANDLE);
+
+        // No fork, a legacy sidecar handle: read as before.
+        let mut seam = FakeSeam::new();
+        seam.files.push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        assert_eq!(reply.status, PM_OK);
+        assert_eq!(seam.log[0], "read");
     }
 
     #[test]
