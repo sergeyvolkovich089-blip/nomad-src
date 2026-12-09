@@ -63,8 +63,11 @@ use fs::{
 };
 
 
+use crate::backend::NodeId;
+use crate::lanes::{Done, Job, Lanes, Work};
 use crate::server::{Vfs, R_ALL};
-use crate::transport::KernelSeam;
+use crate::shared::BackendCell;
+use crate::transport::{KernelSeam, MapView};
 use crate::media::{self, Media};
 
 /// The invocation the ring's REQ word hands the handler: a live reply
@@ -202,7 +205,74 @@ pub struct FsServer<K: KernelSeam> {
     /// Bound data areas (`FS_OP_BIND_DATA`), by connection brand:
     /// mapped once, pinned, until the connection ends.
     data_areas: alloc::collections::BTreeMap<u64, crate::transport::MapView>,
+    /// The media workers (`crate::lanes`); `None`: every byte moves on
+    /// this thread.
+    lanes: Option<alloc::boxed::Box<dyn Lanes>>,
+    /// Mounted media volumes by VFS backend index: (lane, engine).
+    routes: alloc::collections::BTreeMap<usize, (usize, BackendCell)>,
+    /// Replies waiting for their worker, by job id.
+    pending: alloc::collections::BTreeMap<u64, Pending>,
+    next_job: u64,
+    /// The current request's reply token while its reply may still be
+    /// deferred (a ring REQ outside a batch).
+    defer: Option<nomad::server::ReplyToken>,
+    /// The job the current request deferred its reply to.
+    deferred: Option<u64>,
+    /// Replies finished while draining a lane, for the loop to send.
+    finished: alloc::collections::VecDeque<(nomad::server::ReplyToken, nomad::server::Reply)>,
+    /// Data areas whose connection went (or rebound) while a job still
+    /// wrote into them: unmapped when the brand's last job is done.
+    retired_areas: Vec<(u64, MapView)>,
 }
+
+/// A data request's resolved target and its lane.
+struct Target {
+    backend: usize,
+    node: NodeId,
+    generation: u64,
+    lane: usize,
+    cell: BackendCell,
+}
+
+/// A reply deferred to a worker.
+struct Pending {
+    token: nomad::server::ReplyToken,
+    /// The request's conveyed caps: dropped with the reply, not before
+    /// (a client frame stays ours while a worker fills it).
+    caps: [u64; 4],
+    job: JobState,
+}
+
+/// What finishing a job's reply needs (the front's half of the job).
+struct JobState {
+    tag: u64,
+    brand: u64,
+    lane: usize,
+    backend: usize,
+    node: NodeId,
+    /// The engine the job ran on: a pin or an event lands only while
+    /// the backend index still names this mount.
+    cell: BackendCell,
+    /// A client frame mapped for the job (unmapped when it is done).
+    view: Option<MapView>,
+    /// The job reads or writes the brand's data area.
+    area: bool,
+    then: Then,
+}
+
+enum Then {
+    /// The count is the answer (READ, READ_DATA).
+    Count,
+    /// A write: the count, and the event on success.
+    Write { generation: u64 },
+    /// A window snapshot filled: `frame` (mapped by `view`) is minted.
+    Window { frame: u64, pages: u64, exec: bool, key: Option<WindowKey> },
+    /// An image page filled.
+    Page { frame: u64, key: PageKey, len: u64, execute: bool },
+}
+
+type WindowKey = (crate::server::FileCacheKey, u64);
+type PageKey = (crate::server::FileCacheKey, u64, u64, u64);
 
 impl<K: KernelSeam> FsServer<K> {
     /// Composes the core, the seam, and the policy.
@@ -224,7 +294,32 @@ impl<K: KernelSeam> FsServer<K> {
             timer_ep: None,
             timer_tag: 0,
             data_areas: alloc::collections::BTreeMap::new(),
+            lanes: None,
+            routes: alloc::collections::BTreeMap::new(),
+            pending: alloc::collections::BTreeMap::new(),
+            next_job: 1,
+            defer: None,
+            deferred: None,
+            finished: alloc::collections::VecDeque::new(),
+            retired_areas: Vec::new(),
         }
+    }
+
+    /// The media workers: from now on a mounted medium's data requests
+    /// run on its lane and their replies are deferred.
+    pub fn set_lanes(&mut self, lanes: alloc::boxed::Box<dyn Lanes>) {
+        self.lanes = Some(lanes);
+        self.refresh_routes();
+    }
+
+    /// Re-reads the mounted volumes' lanes (after any media change).
+    pub fn refresh_routes(&mut self) {
+        self.routes = self.media.routes().into_iter().map(|(backend, slot, cell)| (backend, (slot, cell))).collect();
+    }
+
+    /// Replies waiting for a worker (tests, diagnostics).
+    pub fn pending_jobs(&self) -> usize {
+        self.pending.len()
     }
 
     /// The timer connect (план #6): the loader's `tsrv` grant's
@@ -395,6 +490,10 @@ impl<K: KernelSeam> FsServer<K> {
 
         let async_mode =
             req.opcode == FS_OP_BATCH && req.handle & FS_BATCH_FLAG_ASYNC != 0;
+        if req.opcode == FS_OP_BATCH {
+            // A batch answers once, for all its entries: none defers.
+            self.defer = None;
+        }
 
         // The delivery contract: async BATCH rides SEND delivery; a
         // CALL-delivered async BATCH is the deadlock shape (§7).
@@ -486,6 +585,12 @@ impl<K: KernelSeam> FsServer<K> {
     }
 
     fn serve_media(&mut self, inv: &Invocation, req: fs::Request, now_ms: u64) -> Reply {
+        let reply = self.serve_media_op(inv, req, now_ms);
+        self.refresh_routes();
+        reply
+    }
+
+    fn serve_media_op(&mut self, inv: &Invocation, req: fs::Request, now_ms: u64) -> Reply {
         let tag = req.tag;
         if inv.brand != fs::FS_MEDIA_BRAND {
             return Reply::err(tag, fs::FS_E_PERM);
@@ -604,6 +709,22 @@ impl<K: KernelSeam> FsServer<K> {
         // + unmap here. Zero-copy belongs to READ_WINDOW/IMAGE_WINDOW,
         // whose clients keep the mapping. The module backing's read is
         // a copy out of its permanent mapping.
+        if let Some(target) = self.lane_target(brand, handle, false) {
+            let target = match target {
+                Ok(target) => target,
+                Err(e) => return Reply::err(tag, e),
+            };
+            // Pinned: the client cannot pull the frame from under the
+            // worker that fills it.
+            let mut view = match self.kernel.map_frame_pinned(frame, true) {
+                Ok(view) => view,
+                Err(_) => return Reply::err(tag, FS_E_IO),
+            };
+            let out = view.bytes_mut();
+            let work = Work::Read { dst: out.as_mut_ptr(), len: out.len(), fill: false };
+            let job = self.job_state(tag, brand, target, Some(view), false, Then::Count);
+            return self.launch(job, offset, work);
+        }
         let mut view = match self.kernel.map_frame(frame, true) {
             Ok(view) => view,
             Err(_) => return Reply::err(tag, FS_E_IO),
@@ -627,7 +748,17 @@ impl<K: KernelSeam> FsServer<K> {
         now_ms: u64,
     ) -> Reply {
         let tag = request.tag;
-        let view = match self.kernel.map_frame(request.frame_cap, false) {
+        let target = match self.lane_target(brand, request.handle, true) {
+            Some(Err(e)) => return Reply::err(tag, e),
+            Some(Ok(target)) => Some(target),
+            None => None,
+        };
+        let mapped = if target.is_some() {
+            self.kernel.map_frame_pinned(request.frame_cap, false)
+        } else {
+            self.kernel.map_frame(request.frame_cap, false)
+        };
+        let view = match mapped {
             Ok(view) => view,
             Err(_) => return Reply::err(tag, FS_E_IO),
         };
@@ -640,6 +771,16 @@ impl<K: KernelSeam> FsServer<K> {
         } else {
             Some(bytes)
         };
+        if let Some(target) = target {
+            let Some(payload) = payload else {
+                let _ = self.kernel.unmap(&view);
+                return Reply::err(tag, FS_E_BOUNDS);
+            };
+            let work = Work::Write { src: payload.as_ptr(), len: payload.len(), now_ms };
+            let generation = target.generation;
+            let job = self.job_state(tag, brand, target, Some(view), false, Then::Write { generation });
+            return self.launch(job, request.offset, work);
+        }
         let n = payload.ok_or(FS_E_BOUNDS).and_then(|payload| {
             self.vfs.write(brand, request.handle, request.offset, payload, now_ms)
         });
@@ -664,7 +805,7 @@ impl<K: KernelSeam> FsServer<K> {
         };
         let len = view.pages * 4096;
         if let Some(old) = self.data_areas.insert(brand, view) {
-            let _ = self.kernel.unmap(&old);
+            self.retire_area(brand, old);
         }
         Reply::ok(tag, len, 0)
     }
@@ -676,6 +817,19 @@ impl<K: KernelSeam> FsServer<K> {
             return Reply::err(tag, fs::FS_E_BAD_OPCODE);
         };
         let Some(out) = area.bytes_mut().get_mut(..len) else {
+            return Reply::err(tag, fs::FS_E_BOUNDS);
+        };
+        let work = Work::Read { dst: out.as_mut_ptr(), len, fill: false };
+        if let Some(target) = self.lane_target(brand, handle, false) {
+            return match target {
+                Ok(target) => {
+                    let job = self.job_state(tag, brand, target, None, true, Then::Count);
+                    self.launch(job, offset, work)
+                }
+                Err(e) => Reply::err(tag, e),
+            };
+        }
+        let Some(out) = self.data_areas.get_mut(&brand).and_then(|area| area.bytes_mut().get_mut(..len)) else {
             return Reply::err(tag, fs::FS_E_BOUNDS);
         };
         match self.vfs.read(brand, handle, offset, out) {
@@ -691,6 +845,20 @@ impl<K: KernelSeam> FsServer<K> {
             return Reply::err(tag, fs::FS_E_BAD_OPCODE);
         };
         let Some(payload) = area.bytes().get(..len) else {
+            return Reply::err(tag, fs::FS_E_BOUNDS);
+        };
+        let work = Work::Write { src: payload.as_ptr(), len, now_ms };
+        if let Some(target) = self.lane_target(brand, handle, true) {
+            return match target {
+                Ok(target) => {
+                    let generation = target.generation;
+                    let job = self.job_state(tag, brand, target, None, true, Then::Write { generation });
+                    self.launch(job, offset, work)
+                }
+                Err(e) => Reply::err(tag, e),
+            };
+        }
+        let Some(payload) = self.data_areas.get(&brand).and_then(|area| area.bytes().get(..len)) else {
             return Reply::err(tag, fs::FS_E_BOUNDS);
         };
         match self.vfs.write(brand, handle, offset, payload, now_ms) {
@@ -1313,30 +1481,241 @@ impl<K: KernelSeam> FsServer<K> {
         // is this op's own guarantee.
         let fill = view.bytes_mut();
         fill.fill(0);
+        if let Some(target) = self.lane_target(brand, handle, false) {
+            let target = match target {
+                Ok(target) => target,
+                Err(e) => {
+                    let _ = self.kernel.unmap(&view);
+                    self.kernel.destroy_frame(frame);
+                    return Reply::err(tag, e);
+                }
+            };
+            let work = Work::Read { dst: view.bytes_mut().as_mut_ptr(), len: valid as usize, fill: true };
+            // Counted while it fills: concurrent fills share the budget.
+            self.window_outstanding_pages += pages;
+            let job = self.job_state(tag, brand, target, Some(view), false, Then::Window { frame, pages, exec, key });
+            return self.launch(job, offset, work);
+        }
         let read = self.vfs.read(brand, handle, offset, &mut fill[..valid as usize]);
         if self.kernel.unmap(&view).is_err() {
             self.kernel.destroy_frame(frame);
             return Reply::err(tag, FS_E_IO);
         }
-        match read {
-            Ok(n) => {
-                let reply = self.window_reply(tag, frame, u64::from(n), pages, exec);
-                if reply.status == fs::FS_OK {
-                    self.window_outstanding_pages += pages;
-                    match key {
-                        Some(key) => {
-                            self.file_windows.insert(key, (frame, u64::from(n), pages));
-                        }
-                        None => self.loose_windows.push((frame, pages)),
-                    }
-                } else {
-                    self.kernel.destroy_frame(frame);
-                }
-                reply
-            }
+        self.window_filled(tag, frame, pages, exec, key, read)
+    }
+
+    /// A materialized window's frame holds its bytes (`read`): mint it,
+    /// keep it (cached under `key`, or loose), or drop it.
+    fn window_filled(&mut self, tag: u64, frame: u64, pages: u64, exec: bool, key: Option<WindowKey>, read: Result<u32, u64>) -> Reply {
+        let n = match read {
+            Ok(n) => u64::from(n),
             Err(e) => {
                 self.kernel.destroy_frame(frame);
-                Reply::err(tag, e)
+                return Reply::err(tag, e);
+            }
+        };
+        // Two fills of one snapshot raced (workers): the first stays.
+        if let Some(&(cached, len, cached_pages)) = key.as_ref().and_then(|key| self.file_windows.get(key)) {
+            self.kernel.destroy_frame(frame);
+            return self.window_reply(tag, cached, len, cached_pages, exec);
+        }
+        let reply = self.window_reply(tag, frame, n, pages, exec);
+        if reply.status == fs::FS_OK {
+            self.window_outstanding_pages += pages;
+            match key {
+                Some(key) => {
+                    self.file_windows.insert(key, (frame, n, pages));
+                }
+                None => self.loose_windows.push((frame, pages)),
+            }
+        } else {
+            self.kernel.destroy_frame(frame);
+        }
+        reply
+    }
+
+    /// An image page's frame holds its bytes (a worker's fill).
+    fn page_filled(&mut self, tag: u64, frame: u64, key: PageKey, len: u64, execute: bool, read: Result<u32, u64>) -> Reply {
+        let status = match read {
+            Ok(n) if u64::from(n) == len => None,
+            Ok(_) => Some(FS_E_BOUNDS),
+            Err(e) => Some(e),
+        };
+        if let Some(status) = status {
+            self.kernel.destroy_frame(frame);
+            return Reply::err(tag, status);
+        }
+        let frame = match self.image_pages.get(&key) {
+            Some(&cached) => {
+                self.kernel.destroy_frame(frame);
+                cached
+            }
+            None => {
+                self.window_outstanding_pages += 1;
+                self.image_pages.insert(key, frame);
+                frame
+            }
+        };
+        match self.kernel.mint_image_page(frame, execute) {
+            Ok(window_cap) => Reply { tag, status: fs::FS_OK, result0: len, result1: 1, window_cap },
+            Err(_) => Reply::err(tag, FS_E_IO),
+        }
+    }
+
+    // -- The media lanes (crate::lanes) ----------------------------------
+
+    /// Where a data request's bytes move: `None` on this thread (no
+    /// workers, a reply that cannot wait, a backing that is not a
+    /// medium's — RAM and boot files are memory copies), else the
+    /// medium's lane, or the gate's refusal.
+    fn lane_target(&self, brand: u64, handle: u64, write: bool) -> Option<Result<Target, u64>> {
+        if self.lanes.is_none() || self.defer.is_none() {
+            return None;
+        }
+        let backend = self.vfs.handle_backend(brand, handle).ok()?;
+        let (lane, cell) = self.routes.get(&backend)?.clone();
+        Some(
+            self.vfs
+                .data_target(brand, handle, write)
+                .map(|(backend, node, generation)| Target { backend, node, generation, lane, cell }),
+        )
+    }
+
+    fn job_state(&self, tag: u64, brand: u64, target: Target, view: Option<MapView>, area: bool, then: Then) -> JobState {
+        JobState {
+            tag,
+            brand,
+            lane: target.lane,
+            backend: target.backend,
+            node: target.node,
+            cell: target.cell,
+            view,
+            area,
+            then,
+        }
+    }
+
+    /// Hands the transfer to its lane and defers the reply; a lane that
+    /// refuses (a full queue) or a reply that cannot wait runs it here.
+    fn launch(&mut self, state: JobState, offset: u64, work: Work) -> Reply {
+        let id = self.next_job;
+        self.next_job += 1;
+        let job = Job { id, lane: state.lane, cell: state.cell.clone(), node: state.node, offset, work };
+        self.vfs.pin(state.backend, state.node);
+        let submitted = match (self.defer.take(), self.lanes.as_mut()) {
+            (Some(token), Some(lanes)) => lanes.submit(job).map(|()| token),
+            _ => Err(job),
+        };
+        match submitted {
+            Ok(token) => {
+                let tag = state.tag;
+                self.pending.insert(id, Pending { token, caps: [VOID_CAP; 4], job: state });
+                self.deferred = Some(id);
+                Reply::ok(tag, 0, 0)
+            }
+            Err(job) => {
+                let result = job.run();
+                self.finish(state, result)
+            }
+        }
+    }
+
+    /// The reply of a job that ran.
+    fn finish(&mut self, state: JobState, result: Result<u32, u64>) -> Reply {
+        let JobState { tag, brand, backend, node, cell, view, area, then, .. } = state;
+        // A medium removed meanwhile took its handles and pins with it;
+        // the index may name another mount now.
+        let live = self.routes.get(&backend).is_some_and(|(_, c)| alloc::sync::Arc::ptr_eq(c, &cell));
+        if live {
+            self.vfs.unpin(backend, node);
+        }
+        let unmapped = view.as_ref().is_none_or(|view| self.kernel.unmap(view).is_ok());
+        let count = |result: Result<u32, u64>| match result {
+            Ok(n) => Reply::ok(tag, u64::from(n), 0),
+            Err(e) => Reply::err(tag, e),
+        };
+        let reply = match then {
+            Then::Count => count(result),
+            Then::Write { generation } => {
+                if result.is_ok() && live {
+                    self.vfs.note_write(backend, node, generation);
+                }
+                count(result)
+            }
+            Then::Window { frame, pages, exec, key } => {
+                self.window_outstanding_pages = self.window_outstanding_pages.saturating_sub(pages);
+                let result = if unmapped { result } else { Err(FS_E_IO) };
+                self.window_filled(tag, frame, pages, exec, key, result)
+            }
+            Then::Page { frame, key, len, execute } => {
+                self.window_outstanding_pages = self.window_outstanding_pages.saturating_sub(1);
+                let result = if unmapped { result } else { Err(FS_E_IO) };
+                self.page_filled(tag, frame, key, len, execute, result)
+            }
+        };
+        if area {
+            self.release_retired(brand);
+        }
+        reply
+    }
+
+    /// A worker's `Done`, as the loop's deferred reply.
+    fn complete(&mut self, done: Done) -> Option<(nomad::server::ReplyToken, nomad::server::Reply)> {
+        let pending = self.pending.remove(&done.id)?;
+        let reply = self.finish(pending.job, done.result);
+        destroy_invocation_caps(pending.caps);
+        let (mut data, mut caps) = ([0u64; 4], [VOID_CAP; 4]);
+        reply.encode(&mut data, &mut caps);
+        Some((pending.token, nomad::server::Reply::Transfer { r0: 0, data, caps }))
+    }
+
+    /// Waits until the lane of `backend` has no job in flight (its
+    /// replies queue for the loop).
+    fn quiesce(&mut self, backend: usize) {
+        let Some(lane) = self.routes.get(&backend).map(|(lane, _)| *lane) else {
+            return;
+        };
+        while self.pending.values().any(|p| p.job.lane == lane) {
+            let next = match self.lanes.as_mut() {
+                Some(lanes) => lanes.take(),
+                None => return,
+            };
+            match next {
+                Some(done) => {
+                    if let Some(reply) = self.complete(done) {
+                        self.finished.push_back(reply);
+                    }
+                }
+                None => {
+                    if let Some(lanes) = self.lanes.as_mut() {
+                        lanes.wait();
+                    }
+                }
+            }
+        }
+    }
+
+    /// A data area leaves its connection: unmapped now, or when the
+    /// last job moving bytes through it is done.
+    fn retire_area(&mut self, brand: u64, area: MapView) {
+        if self.pending.values().any(|p| p.job.area && p.job.brand == brand) {
+            self.retired_areas.push((brand, area));
+        } else {
+            let _ = self.kernel.unmap(&area);
+        }
+    }
+
+    fn release_retired(&mut self, brand: u64) {
+        if self.pending.values().any(|p| p.job.area && p.job.brand == brand) {
+            return;
+        }
+        let mut i = 0;
+        while i < self.retired_areas.len() {
+            if self.retired_areas[i].0 == brand {
+                let (_, area) = self.retired_areas.swap_remove(i);
+                let _ = self.kernel.unmap(&area);
+            } else {
+                i += 1;
             }
         }
     }
@@ -1415,6 +1794,34 @@ impl<K: KernelSeam> FsServer<K> {
             let Ok((frame, _)) = self.kernel.frame_alloc(1) else {
                 return Reply::err(tag, FS_E_IO);
             };
+            if let Some(target) = self.lane_target(brand, handle, false) {
+                let target = match target {
+                    Ok(target) => target,
+                    Err(status) => {
+                        self.kernel.destroy_frame(frame);
+                        return Reply::err(tag, status);
+                    }
+                };
+                let mut view = match self.kernel.map_frame(frame, true) {
+                    Ok(view) => view,
+                    Err(_) => {
+                        self.kernel.destroy_frame(frame);
+                        return Reply::err(tag, FS_E_IO);
+                    }
+                };
+                let bytes = view.bytes_mut();
+                bytes.fill(0);
+                let Some(out) = bytes.get_mut(prefix as usize..(prefix + len) as usize) else {
+                    let _ = self.kernel.unmap(&view);
+                    self.kernel.destroy_frame(frame);
+                    return Reply::err(tag, FS_E_BOUNDS);
+                };
+                let work = Work::Read { dst: out.as_mut_ptr(), len: out.len(), fill: true };
+                self.window_outstanding_pages += 1;
+                let then = Then::Page { frame, key, len, execute };
+                let job = self.job_state(tag, brand, target, Some(view), false, then);
+                return self.launch(job, offset, work);
+            }
             let result = (|| {
                 let mut view = self.kernel.map_frame(frame, true).map_err(|_| FS_E_IO)?;
                 let bytes = view.bytes_mut();
@@ -1548,7 +1955,11 @@ impl<K: KernelSeam> FsServer<K> {
                 .ok()
                 .flatten();
             match (all_mutations, one_backend) {
-                (true, Some(backend)) => match self.vfs.group_begin(backend) {
+                (true, Some(backend)) => match {
+                    // No worker write may land inside the group.
+                    self.quiesce(backend);
+                    self.vfs.group_begin(backend)
+                } {
                     Ok(true) => Some(backend),
                     // A refused begin (poisoned volume) is not the
                     // batch's failure yet — the first entry will say
@@ -1746,13 +2157,21 @@ impl<K: KernelSeam> FsServer<K> {
 // The ring's handler (the entry loop's other half)
 // ---------------------------------------------------------------------------
 
-impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
-    fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> nomad::server::Reply {
+impl<K: KernelSeam> FsServer<K> {
+    /// A ring REQ: served now, or deferred to a medium's worker (the
+    /// conveyed caps then wait with the reply).
+    fn ring_request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> nomad::server::Reply {
         // The ring's REQ: a live reply lane exists (the session's
         // in-out slot) — the old wire's resume-cap shape, reborn — so
         // the async BATCH's deadlock shape refuses exactly as before.
         let mut inv = Invocation::call(badge, data, caps);
         let (data, caps) = self.handle(&inv);
+        if let Some(id) = self.deferred.take() {
+            if let Some(pending) = self.pending.get_mut(&id) {
+                pending.caps = inv.caps;
+            }
+            return nomad::server::Reply::Deferred;
+        }
         if inv.data[0] == fs::FS_OP_MEDIA_ARRIVE && data[1] == fs::FS_OK {
             inv.caps[0] = VOID_CAP; // The live medium owns the conveyed connection.
         }
@@ -1763,6 +2182,45 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
         // reply: moved, never copied (no leftover reference in FS, no
         // MINT right needed on the window).
         nomad::server::Reply::Transfer { r0: 0, data, caps }
+    }
+}
+
+impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
+    fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> nomad::server::Reply {
+        self.ring_request(badge, data, caps)
+    }
+
+    fn request_token(
+        &mut self,
+        token: nomad::server::ReplyToken,
+        badge: u64,
+        data: [u64; 4],
+        caps: [u64; 4],
+    ) -> nomad::server::Reply {
+        self.defer = Some(token);
+        let reply = self.ring_request(badge, data, caps);
+        self.defer = None;
+        reply
+    }
+
+    fn take_completed(&mut self) -> Option<(nomad::server::ReplyToken, nomad::server::Reply)> {
+        if let Some(reply) = self.finished.pop_front() {
+            return Some(reply);
+        }
+        loop {
+            let done = self.lanes.as_mut()?.take()?;
+            if let Some(reply) = self.complete(done) {
+                return Some(reply);
+            }
+        }
+    }
+
+    /// The client left before its deferred reply: the window caps
+    /// minted for it are ours to drop.
+    fn undelivered(&mut self, reply: nomad::server::Reply) {
+        if let nomad::server::Reply::Transfer { caps, .. } = reply {
+            destroy_invocation_caps(caps);
+        }
     }
 
     fn notify(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) {
@@ -1785,7 +2243,7 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
 
     fn disconnected(&mut self, badge: u64) {
         if let Some(area) = self.data_areas.remove(&badge) {
-            let _ = self.kernel.unmap(&area);
+            self.retire_area(badge, area);
         }
         if self.link_sessions.remove(&badge) {
             self.vfs.drop_session(badge);
@@ -2138,7 +2596,7 @@ mod tests {
                 }).unwrap();
             }
             drop(disk);
-            let disk = alloc::rc::Rc::try_unwrap(shared).ok().unwrap().into_inner();
+            let disk = alloc::sync::Arc::try_unwrap(shared).ok().unwrap().into_inner();
             Ok(media::Device { disk, read_only: ep == 43 })
         });
 
@@ -2190,6 +2648,162 @@ mod tests {
         assert_eq!((blank.status, blank.result1), (fs::FS_OK, FS_E_IO));
         assert_eq!(call(&mut srv, supervisor, [fs::FS_OP_FORMAT, 36, 5, fs::FS_FORMAT_HLFS], format_caps).status, fs::FS_E_READ_ONLY);
         assert_eq!(open_inline(&mut srv, 7, "/flash").status, fs::FS_E_NOT_FOUND);
+    }
+
+    /// A mounted HLFS stick behind queue lanes: the media world of the
+    /// worker tests ("/flash/note" holds "before").
+    fn laned_world() -> (FsServer<FakeKernel>, crate::lanes::QueueLanes) {
+        use crate::disk::MemDisk;
+        use hlfs::mkfs::{MkfsOpts, mkfs};
+
+        let mut srv = world();
+        srv.set_media_connector(|_, _| {
+            let shared = crate::disk::shared(MemDisk::new(2048 * 8, 512));
+            let mut disk = crate::disk::Slice::whole(shared.clone(), false);
+            mkfs(&mut disk, &MkfsOpts {
+                vol_blocks: 2048,
+                journal_len_blocks: 0,
+                ag_size_blocks: 0,
+                cluster_cap: 0,
+                uuid: [1; 16],
+                time_ns: 0,
+                embed: alloc::vec![(String::from("note"), b"before".to_vec())],
+            })
+            .unwrap();
+            drop(disk);
+            let disk = alloc::sync::Arc::try_unwrap(shared).ok().unwrap().into_inner();
+            Ok(media::Device { disk, read_only: false })
+        });
+        let flash = srv.kernel.frame(b"flash\0");
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, 4, 0], [42, flash, VOID_CAP, VOID_CAP]);
+        assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
+        let lanes = crate::lanes::QueueLanes::default();
+        srv.set_lanes(lanes.boxed());
+        (srv, lanes)
+    }
+
+    /// A ring REQ with a reply token (the loop's road to deferral).
+    fn ring(srv: &mut FsServer<FakeKernel>, counter: u64, data: [u64; 4], caps: [u64; 4]) -> nomad::server::Reply {
+        nomad::server::Handler::request_token(srv, nomad::server::ReplyToken::for_test(7, counter), 7, data, caps)
+    }
+
+    /// The next deferred reply the loop would send.
+    fn completed(srv: &mut FsServer<FakeKernel>) -> Option<Reply> {
+        let (_, reply) = nomad::server::Handler::take_completed(srv)?;
+        let nomad::server::Reply::Transfer { r0: 0, data, caps } = reply else {
+            panic!("a deferred FS reply is a transfer");
+        };
+        Some(Reply::decode(&data, &caps))
+    }
+
+    fn unmaps(srv: &FsServer<FakeKernel>) -> usize {
+        srv.kernel.calls.iter().filter(|c| matches!(c, crate::transport::fake::Call::Unmap { .. })).count()
+    }
+
+    #[test]
+    fn media_reads_and_writes_run_on_the_lane_and_answer_later() {
+        let (mut srv, lanes) = laned_world();
+        let note = open_inline(&mut srv, 7, "/flash/note").result0;
+
+        // READ: deferred; the node stays pinned through a CLOSE.
+        let out = srv.kernel.frame(b"");
+        let deferred = ring(&mut srv, 1, [FS_OP_READ, 3, note, 0], [out, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert!(matches!(deferred, nomad::server::Reply::Deferred));
+        assert_eq!((lanes.queued(), srv.pending_jobs()), (1, 1));
+        assert!(completed(&mut srv).is_none(), "nothing ran yet");
+        assert_eq!(call(&mut srv, 7, [FS_OP_CLOSE, 4, note, 0], [VOID_CAP; 4]).status, fs::FS_OK);
+        let eject = [fs::FS_OP_MEDIA_EJECT, 5, 4, 0];
+        assert_eq!(call(&mut srv, fs::FS_MEDIA_BRAND, eject, [VOID_CAP; 4]).status, fs::FS_E_BUSY);
+        assert_eq!(lanes.run_all(), 1);
+        let reply = completed(&mut srv).unwrap();
+        assert_eq!((reply.tag, reply.status, reply.result0), (3, fs::FS_OK, 6));
+        assert_eq!(&srv.kernel.frame_bytes(out).unwrap()[..6], b"before");
+        assert_eq!(srv.pending_jobs(), 0);
+
+        // WRITE: deferred; the bytes and the event land on completion.
+        let note = open_inline(&mut srv, 7, "/flash/note").result0;
+        let watch = srv.vfs.watch(7, note, fs::FS_EVT_MASK_WRITE).unwrap().0;
+        let payload = srv.kernel.frame(b"after!");
+        let deferred = ring(&mut srv, 2, [FS_OP_WRITE, 6, note, 0], [payload, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert!(matches!(deferred, nomad::server::Reply::Deferred));
+        lanes.run_all();
+        let reply = completed(&mut srv).unwrap();
+        assert_eq!((reply.tag, reply.status, reply.result0), (6, fs::FS_OK, 4096));
+        let mut back = [0u8; 6];
+        srv.vfs.read(7, note, 0, &mut back).unwrap();
+        assert_eq!(&back, b"after!");
+        let events = srv.kernel.frame(b"");
+        let r = call(&mut srv, 7, [FS_OP_EVENTS, 7, watch, 0], [events, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!((r.status, r.result0), (fs::FS_OK, 12), "the worker's write is one event record");
+
+        // A gate refusal answers at once, nothing queued.
+        let r = ring(&mut srv, 3, [FS_OP_READ, 8, 999, 0], [out, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert!(matches!(r, nomad::server::Reply::Transfer { .. }));
+        assert_eq!(lanes.queued(), 0);
+
+        // A full lane: the front moves the bytes itself.
+        lanes.refuse(true);
+        let r = ring(&mut srv, 4, [FS_OP_READ, 9, note, 0], [out, VOID_CAP, VOID_CAP, VOID_CAP]);
+        let nomad::server::Reply::Transfer { data, caps, .. } = r else { panic!("answered inline") };
+        assert_eq!(Reply::decode(&data, &caps).result0, 4096, "the whole written frame");
+        lanes.refuse(false);
+
+        // RAM files never queue.
+        let boot = open_inline(&mut srv, 7, "/boot/note.txt").result0;
+        let r = ring(&mut srv, 5, [FS_OP_READ, 10, boot, 0], [out, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert!(matches!(r, nomad::server::Reply::Transfer { .. }));
+        assert_eq!(lanes.queued(), 0);
+    }
+
+    #[test]
+    fn a_data_area_outlives_its_connection_while_a_worker_uses_it() {
+        let (mut srv, lanes) = laned_world();
+        let note = open_inline(&mut srv, 7, "/flash/note").result0;
+        let area = srv.kernel.frame(&[0u8; 8192]);
+        assert_eq!(call(&mut srv, 7, [fs::FS_OP_BIND_DATA, 1, 0, 0], [area, VOID_CAP, VOID_CAP, VOID_CAP]).status, fs::FS_OK);
+        let arg = fs::data_arg(note, 100).unwrap();
+        let r = ring(&mut srv, 1, [fs::FS_OP_READ_DATA, 2, arg, 0], [VOID_CAP; 4]);
+        assert!(matches!(r, nomad::server::Reply::Deferred));
+        let before = unmaps(&srv);
+        nomad::server::Handler::disconnected(&mut srv, 7);
+        assert_eq!(unmaps(&srv), before, "the area stays mapped under the job");
+        lanes.run_all();
+        let reply = completed(&mut srv).unwrap();
+        assert_eq!((reply.status, reply.result0), (fs::FS_OK, 6));
+        assert_eq!(unmaps(&srv), before + 1, "and goes with the job");
+        assert_eq!(&srv.kernel.frame_bytes(area).unwrap()[..6], b"before");
+    }
+
+    #[test]
+    fn a_window_fills_on_the_lane_and_a_removed_medium_drops_its_jobs() {
+        let (mut srv, lanes) = laned_world();
+        let note = open_inline(&mut srv, 7, "/flash/note").result0;
+        let r = ring(&mut srv, 1, [fs::FS_OP_IMAGE_WINDOW, 2, note, 0], [VOID_CAP; 4]);
+        assert!(matches!(r, nomad::server::Reply::Deferred));
+        lanes.run_all();
+        let reply = completed(&mut srv).unwrap();
+        assert_eq!((reply.status, reply.result0), (fs::FS_OK, 6));
+        assert_ne!(reply.window_cap, VOID_CAP);
+        // The second ask hits the cached snapshot: no job.
+        let r = ring(&mut srv, 2, [fs::FS_OP_IMAGE_WINDOW, 3, note, 0], [VOID_CAP; 4]);
+        assert!(matches!(r, nomad::server::Reply::Transfer { .. }));
+        assert_eq!(lanes.queued(), 0);
+
+        // The medium goes while a read waits: the reply still comes,
+        // and a new medium in the same backend slot keeps its counts.
+        let out = srv.kernel.frame(b"");
+        let r = ring(&mut srv, 3, [FS_OP_READ, 4, note, 0], [out, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert!(matches!(r, nomad::server::Reply::Deferred));
+        assert_eq!(call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_REMOVE, 5, 4, 0], [VOID_CAP; 4]).status, fs::FS_OK);
+        let flash = srv.kernel.frame(b"flash\0");
+        let back = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 6, 4, 0], [42, flash, VOID_CAP, VOID_CAP]);
+        assert_eq!(back.status, fs::FS_OK);
+        let fresh = open_inline(&mut srv, 7, "/flash/note").result0;
+        lanes.run_all();
+        assert_eq!(completed(&mut srv).unwrap().tag, 4);
+        assert_eq!(call(&mut srv, 7, [FS_OP_CLOSE, 7, fresh, 0], [VOID_CAP; 4]).status, fs::FS_OK);
+        // The old job's end did not take the new mount's last reference.
+        assert_eq!(call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_EJECT, 8, 4, 0], [VOID_CAP; 4]).status, fs::FS_OK);
     }
 
     #[test]

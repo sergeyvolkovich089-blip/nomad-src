@@ -22,8 +22,7 @@
 //! (table copies at both ends, the three HLFS superblocks), so a stale
 //! layout can never win over the new one.
 
-use alloc::{boxed::Box, collections::BTreeMap, format, rc::Rc, string::String, vec, vec::Vec};
-use core::cell::RefCell;
+use alloc::{boxed::Box, collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
 
 use fs::{FormatFrame, PartitionFrame};
 use hadris_fat::exfat::sync::ExFatFs;
@@ -37,6 +36,7 @@ use crate::disk::{Sectors, Slice};
 use crate::hadris_backend::{CLOCK, HadrisBackend, MutationClock};
 use crate::hlfs_backend::HlfsBackend;
 use crate::server::Vfs;
+use crate::shared::{BackendCell, SharedBackend};
 
 /// Bytes wiped at each end of a slice before it gets a new layout:
 /// covers a GPT (header and 128 entries) on 512 B and 4 KiB sectors.
@@ -46,11 +46,15 @@ const WIPE_BYTES: u64 = 64 * 1024;
 pub type Connect = dyn FnMut(u64, usize) -> Result<Device, u64>;
 
 pub struct Device {
-    pub disk: Box<dyn Sectors>,
+    pub disk: Box<dyn Sectors + Send>,
     pub read_only: bool,
 }
 
-type Opened = Result<Box<dyn FsBackend>, u64>;
+/// A volume's engine: `Send`, because the medium's worker reads and
+/// writes through it beside the front (`crate::shared`).
+type Backing = Box<dyn FsBackend + Send>;
+
+type Opened = Result<Backing, u64>;
 
 struct Vol {
     name: String,
@@ -60,6 +64,8 @@ struct Vol {
     guid: Option<[u8; 16]>,
     slice: Slice,
     backend: Option<usize>,
+    /// The mounted engine, shared with the VFS's face of it.
+    cell: Option<BackendCell>,
 }
 
 struct Medium {
@@ -89,7 +95,7 @@ fn hadris_status(kind: ErrorKind) -> u64 {
     }
 }
 
-fn open_hlfs(slice: &Slice) -> Option<Box<dyn FsBackend>> {
+fn open_hlfs(slice: &Slice) -> Option<Backing> {
     // The block cache (2026-12-09): directories, heads and group
     // headers re-read from the cache; sequential reads ride readahead.
     let volume = Volume::mount(hlfs::cache::CachedDevice::new(slice.clone())).ok()?;
@@ -101,7 +107,7 @@ fn mount_options(slice: &Slice) -> MountOptions {
     if slice.read_only() { options.read_only() } else { options }
 }
 
-fn open_fat(slice: &Slice) -> Option<Box<dyn FsBackend>> {
+fn open_fat(slice: &Slice) -> Option<Backing> {
     if let Ok(fat) = FatFs::mount(slice.clone(), mount_options(slice)) {
         return Some(Box::new(HadrisBackend::new(fat)));
     }
@@ -114,7 +120,7 @@ fn open(slice: &Slice) -> Opened {
 }
 
 /// The medium's volumes, with any backend the probe already opened.
-fn layout(whole: &Slice) -> Vec<(u32, Option<[u8; 16]>, Slice, Option<Box<dyn FsBackend>>)> {
+fn layout(whole: &Slice) -> Vec<(u32, Option<[u8; 16]>, Slice, Option<Backing>)> {
     if let Some(backend) = open_hlfs(whole) {
         return vec![(0, None, whole.clone(), Some(backend))];
     }
@@ -170,7 +176,7 @@ impl Medium {
             .into_iter()
             .map(|(part, guid, slice, backend)| {
                 opened.push(backend);
-                Vol { name: self.volume_name(part), part, guid, slice, backend: None }
+                Vol { name: self.volume_name(part), part, guid, slice, backend: None, cell: None }
             })
             .collect();
         self.mount(vfs, opened, None)
@@ -178,7 +184,7 @@ impl Medium {
 
     /// Mounts every unmounted volume (or only partition `only`).
     /// Succeeds if any volume is mounted.
-    fn mount(&mut self, vfs: &mut Vfs, mut opened: Vec<Option<Box<dyn FsBackend>>>, only: Option<u32>) -> Result<(), u64> {
+    fn mount(&mut self, vfs: &mut Vfs, mut opened: Vec<Option<Backing>>, only: Option<u32>) -> Result<(), u64> {
         opened.resize_with(self.volumes.len(), || None);
         let mut failure = None;
         for (vol, opened) in self.volumes.iter_mut().zip(opened) {
@@ -187,8 +193,16 @@ impl Medium {
             }
             let attempt = vfs.check_media_name(&vol.name).and_then(|()| opened.map_or_else(|| open(&vol.slice), Ok));
             match attempt {
-                Ok(backend) if vfs.wants_root(vol.guid) => vol.backend = Some(vfs.mount_root(&vol.name, backend)),
-                Ok(backend) => vol.backend = Some(vfs.mount_media(&vol.name, backend)),
+                Ok(backend) => {
+                    let cell = crate::shared::cell(backend);
+                    let face: Box<dyn FsBackend> = Box::new(SharedBackend(cell.clone()));
+                    vol.backend = Some(if vfs.wants_root(vol.guid) {
+                        vfs.mount_root(&vol.name, face)
+                    } else {
+                        vfs.mount_media(&vol.name, face)
+                    });
+                    vol.cell = Some(cell);
+                }
                 Err(status) => {
                     failure.get_or_insert(status);
                 }
@@ -208,6 +222,7 @@ impl Medium {
             if let Some(backend) = vol.backend {
                 vfs.unmount_media(backend, eject)?;
                 vol.backend = None;
+                vol.cell = None;
             }
         }
         Ok(())
@@ -250,7 +265,7 @@ impl Media {
         let Device { disk, read_only } = connect(slot)?;
         let mut medium = Medium {
             name: String::from(name),
-            whole: Slice::whole(Rc::new(RefCell::new(disk)), read_only),
+            whole: Slice::whole(Arc::new(crate::sync::Lock::new(disk)), read_only),
             slot,
             volumes: Vec::new(),
         };
@@ -274,6 +289,15 @@ impl Media {
     pub fn remove(&mut self, vfs: &mut Vfs, id: u64) -> Result<(), u64> {
         let mut medium = self.entries.remove(&id).ok_or(fs::FS_E_NOT_FOUND)?;
         medium.unmount(vfs, false)
+    }
+
+    /// The mounted volumes' data-plane routes: (VFS backend index, the
+    /// medium's connection slot — its worker lane's key, the engine).
+    pub fn routes(&self) -> Vec<(usize, usize, BackendCell)> {
+        self.entries
+            .values()
+            .flat_map(|m| m.volumes.iter().filter_map(move |v| Some((v.backend?, m.slot, v.cell.clone()?))))
+            .collect()
     }
 
     /// Volume names of a medium and whether each is mounted (diagnostics, tests).

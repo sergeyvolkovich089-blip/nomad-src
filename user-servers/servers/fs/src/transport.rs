@@ -133,6 +133,12 @@ pub trait KernelSeam {
     fn map_data_area(&mut self, frame: u64) -> Result<MapView, KernelError> {
         self.map_frame(frame, true)
     }
+    /// [`Self::map_frame`], pinned: a mapping a worker writes through
+    /// after the request's turn (`crate::lanes`) must outlive anything
+    /// the client does to its frame meanwhile. Undone by [`Self::unmap`].
+    fn map_frame_pinned(&mut self, frame: u64, writable: bool) -> Result<MapView, KernelError> {
+        self.map_frame(frame, writable)
+    }
     /// Unmaps a view `map_frame` answered (the mapping's VA is the
     /// key — nomad's `MEM_UNMAP` discipline).
     fn unmap(&mut self, view: &MapView) -> Result<(), KernelError>;
@@ -412,8 +418,8 @@ fn err(c: u32) -> KernelError {
     KernelError(c as u64)
 }
 
-impl KernelSeam for RealKernel {
-    fn map_frame(&mut self, frame: u64, writable: bool) -> Result<MapView, KernelError> {
+impl RealKernel {
+    fn map_frame_as(&mut self, frame: u64, writable: bool, pinned: bool) -> Result<MapView, KernelError> {
         // KERNEL GAP (PORT.md — frame geometry): nomad's CAP_INFO
         // answers no page count, so the span rides the protocol — the
         // tranche-seeded geometry (set_span), the adapter's own draws
@@ -431,7 +437,8 @@ impl KernelSeam for RealKernel {
             Rights::READ
         };
         let va = self.take_va(pages)?;
-        match mem::mem_map(
+        let map = if pinned { mem::mem_map_pinned } else { mem::mem_map };
+        match map(
             nomad::caps::handle_of(frame as u64),
             kind,
             nomad::caps::handle_of(self.as_cap as u64),
@@ -446,6 +453,16 @@ impl KernelSeam for RealKernel {
             }
         }
         Ok(MapView { base: va, phys: 0, pages, ptr: va as *mut u8 })
+    }
+}
+
+impl KernelSeam for RealKernel {
+    fn map_frame(&mut self, frame: u64, writable: bool) -> Result<MapView, KernelError> {
+        self.map_frame_as(frame, writable, false)
+    }
+
+    fn map_frame_pinned(&mut self, frame: u64, writable: bool) -> Result<MapView, KernelError> {
+        self.map_frame_as(frame, writable, true)
     }
 
     fn map_data_area(&mut self, frame: u64) -> Result<MapView, KernelError> {

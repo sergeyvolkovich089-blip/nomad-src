@@ -1176,6 +1176,40 @@ impl Vfs {
 
     // -- READ / WRITE ---------------------------------------------------
 
+    /// A data request's target, for the worker that moves its bytes
+    /// (`crate::lanes`): the same gates as [`Self::read`] and
+    /// [`Self::write`] (the era's read-only word, the handle, the
+    /// rights), answered as (backend, node, generation).
+    pub(crate) fn data_target(&self, brand: u64, handle: u64, write: bool) -> Result<(usize, NodeId, u64), u64> {
+        if write && self.read_only {
+            return Err(FS_E_READ_ONLY);
+        }
+        let fid = self.fid(brand, handle)?;
+        let need = if write { R_WRITE } else { R_READ };
+        if self.session(brand)?.rights & need == 0 {
+            return Err(FS_E_PERM);
+        }
+        Ok((fid.backend, fid.node, fid.generation))
+    }
+
+    /// Holds a node open while a worker moves its bytes: a CLOSE (or a
+    /// remove) in the meantime does not release it under the job, and
+    /// an eject answers BUSY.
+    pub(crate) fn pin(&mut self, backend: usize, node: NodeId) {
+        *self.open_refs.entry((backend, node)).or_insert(0) += 1;
+    }
+
+    /// The pin's end (the job's reply is out).
+    pub(crate) fn unpin(&mut self, backend: usize, node: NodeId) {
+        self.unref_node(backend, node);
+    }
+
+    /// A worker's write landed: the event [`Self::write`] records.
+    pub(crate) fn note_write(&mut self, backend: usize, node: NodeId, generation: u64) {
+        self.record_event(backend, node, generation, FS_EVT_WRITE, "");
+    }
+
+
     /// The zero-copy window facts of the file a handle names, when its
     /// backing serves the file's bytes directly out of a frame it
     /// holds (the module backing) — READ's mode-1 shape and

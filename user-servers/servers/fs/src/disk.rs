@@ -10,8 +10,9 @@
 //! partition. It is a block device for both engines: `hlfs` (4 KiB
 //! blocks) and `hadris` (the disk's own sectors).
 
-use alloc::{boxed::Box, rc::Rc, vec, vec::Vec};
-use core::cell::RefCell;
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+
+use crate::sync::Lock;
 use core::fmt;
 
 use hadris_io::{Error, ErrorKind, ErrorType};
@@ -55,7 +56,9 @@ pub trait Sectors {
     }
 }
 
-pub type SharedDisk = Rc<RefCell<Box<dyn Sectors>>>;
+/// One medium, shared by its slices and by the threads that reach it
+/// (the front and the medium's worker, `serve::Lanes`).
+pub type SharedDisk = Arc<Lock<Box<dyn Sectors + Send>>>;
 
 /// A window of a shared disk, in the disk's sectors.
 #[derive(Clone)]
@@ -70,7 +73,7 @@ pub struct Slice {
 impl Slice {
     pub fn whole(disk: SharedDisk, read_only: bool) -> Self {
         let (sector, len) = {
-            let d = disk.borrow();
+            let d = disk.lock();
             (d.sector_size(), d.sectors())
         };
         Self { disk, start: 0, len, sector, read_only }
@@ -100,7 +103,7 @@ impl Slice {
 
     pub fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError> {
         let at = self.locate(lba, buf.len())?;
-        self.disk.borrow_mut().read(at, buf)
+        self.disk.lock().read(at, buf)
     }
 
     pub fn write_sectors(&self, lba: u64, data: &[u8], fua: bool) -> Result<(), DiskError> {
@@ -108,11 +111,11 @@ impl Slice {
             return Err(DiskError::ReadOnly);
         }
         let at = self.locate(lba, data.len())?;
-        self.disk.borrow_mut().write(at, data, fua)
+        self.disk.lock().write(at, data, fua)
     }
 
     pub fn flush_disk(&self) -> Result<(), DiskError> {
-        self.disk.borrow_mut().flush()
+        self.disk.lock().flush()
     }
 
     /// Zeroes `count` sectors from `lba`, clamped to the slice.
@@ -177,7 +180,7 @@ impl hlfs::block::BlockDevice for Slice {
     }
 
     fn max_transfer_blocks(&self) -> usize {
-        (self.disk.borrow().max_transfer() / BLK).max(1)
+        (self.disk.lock().max_transfer() / BLK).max(1)
     }
 
     fn flush(&mut self) -> HlfsResult<()> {
@@ -277,7 +280,7 @@ impl Sectors for MemDisk {
 
 /// A [`MemDisk`] handed out as a shared disk, with a handle to inspect it.
 pub fn shared(disk: MemDisk) -> SharedDisk {
-    Rc::new(RefCell::new(Box::new(disk)))
+    Arc::new(Lock::new(Box::new(disk)))
 }
 
 #[cfg(test)]

@@ -65,6 +65,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use srv_fs::constfs::{ConstFs, ModuleFile};
 use srv_fs::disk::{DiskError, Sectors};
@@ -174,30 +175,54 @@ unsafe impl talc::source::Source for PoolHeap {
 /// The largest frame one heap growth step draws (2 MiB: a large leaf).
 const MAX_PIECE_PAGES: usize = 512;
 
-struct HeapAlloc(UnsafeCell<Option<talc::TalcCell<PoolHeap>>>);
+/// The heap and its lock: the front and the media workers allocate
+/// (2026-12-10; the heap was the single-threaded loop's alone).
+struct HeapAlloc {
+    held: AtomicBool,
+    heap: UnsafeCell<Option<talc::TalcCell<PoolHeap>>>,
+}
 
-// SAFETY: the run loop is single-threaded (the server's documented
-// world) and the cell is armed once, before the first allocation.
+impl HeapAlloc {
+    /// Runs `f` on the heap under the lock. A waiter spins briefly,
+    /// then yields (the holder may be growing the heap: system calls).
+    fn with<R>(&self, f: impl FnOnce(&talc::TalcCell<PoolHeap>) -> R, unarmed: R) -> R {
+        let mut spins = 0u32;
+        while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            spins += 1;
+            if spins < 64 {
+                core::hint::spin_loop();
+            } else {
+                srv_fs::sync::relax();
+            }
+        }
+        // SAFETY: the flag makes this thread the heap's only user; the
+        // cell is armed once, before the first allocation.
+        let result = match unsafe { (&*self.heap.get()).as_ref() } {
+            Some(heap) => f(heap),
+            None => unarmed,
+        };
+        self.held.store(false, Ordering::Release);
+        result
+    }
+}
+
+// SAFETY: every access goes through `with`'s lock.
 unsafe impl Sync for HeapAlloc {}
 
 unsafe impl GlobalAlloc for HeapAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: single-threaded (above); an unarmed heap answers null.
-        unsafe { (&*self.0.get()).as_ref().map_or(core::ptr::null_mut(), |h| h.alloc(layout)) }
+        // SAFETY: the lock (above); an unarmed heap answers null.
+        self.with(|h| unsafe { h.alloc(layout) }, core::ptr::null_mut())
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: `ptr` came from `alloc` above with this layout.
-        unsafe {
-            if let Some(h) = (&*self.0.get()).as_ref() {
-                h.dealloc(ptr, layout);
-            }
-        }
+        self.with(|h| unsafe { h.dealloc(ptr, layout) }, ())
     }
 }
 
 #[global_allocator]
-static HEAP_ALLOC: HeapAlloc = HeapAlloc(UnsafeCell::new(None));
+static HEAP_ALLOC: HeapAlloc = HeapAlloc { held: AtomicBool::new(false), heap: UnsafeCell::new(None) };
 
 /// Fail-fast: a capability server has nothing to unwind into. The
 /// panic's voice rides the log ring (the honest nomad v1 — no `SYS_LOG`
@@ -235,6 +260,9 @@ struct Birthrights {
     /// The service channel (`ROLE_DOORBELL`).
     doorbell: u64,
     session_mint: Option<u64>,
+    /// Mint authority over the own doorbell (`ROLE_DOOR_MINT`): the
+    /// media workers' completion word to self. `None`: no workers.
+    door_mint: Option<u64>,
     /// The timer connect (план #6): the loader's `tsrv` grant, found
     /// by badge. `None` — this machine wires no clock: the synthetic
     /// tick (documented).
@@ -279,7 +307,8 @@ fn parse_tranche(tranche_va: usize) -> Option<Birthrights> {
         .map(|e| (e.handle, e.aux.max(1)))
         .collect();
     let session_mint = tranche.first(nomad::tranche::ROLE_FS_SESSION_MINT).map(|entry| entry.handle);
-    Some(Birthrights { as_cap, pool, doorbell, session_mint, timer_ep, disks, config, modules })
+    let door_mint = tranche.first(nomad::tranche::ROLE_DOOR_MINT).map(|entry| entry.handle);
+    Some(Birthrights { as_cap, pool, doorbell, session_mint, door_mint, timer_ep, disks, config, modules })
 }
 
 /// The heap's bootstrap: the tranche's self-AS and pool alone, **no
@@ -289,7 +318,7 @@ fn arm_heap(as_cap: u64, pool: u64) {
     // SAFETY: single-threaded (the run loop's world); armed once,
     // before the first allocation of the composition below.
     unsafe {
-        *HEAP_ALLOC.0.get() = Some(talc::TalcCell::new(PoolHeap { pool, as_cap, top: heap::HEAP_VA_BASE as usize, end: None }));
+        *HEAP_ALLOC.heap.get() = Some(talc::TalcCell::new(PoolHeap { pool, as_cap, top: heap::HEAP_VA_BASE as usize, end: None }));
     }
 }
 
@@ -382,6 +411,15 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let (pool, as_cap) = (br.pool, br.as_cap);
     server.set_media_connector(move |ep, slot| connect_disk(ep, pool, as_cap, slot));
     server.set_timer(br.timer_ep);
+    // The media data plane off this thread (srv_fs::lanes). Without
+    // the workers every byte still moves here: slower, not broken.
+    match workers::start(br.as_cap, br.door_mint) {
+        Ok(lanes) => {
+            server.set_lanes(lanes);
+            nomad::log::log(b"fs: media workers up");
+        }
+        Err(code) => nomad::log::log(format!("fs: no media workers ({code:x}): one thread").as_bytes()),
+    }
     nomad::log::log(if vol_mounted {
         b"fs: up (nomad tranche, hlfs)"
     } else {
@@ -412,6 +450,155 @@ fn connect_disk(ep: u64, pool: u64, as_cap: u64, slot: usize) -> Result<Device, 
 
 /// A GIO disk addressed in its own sectors (partitions and FAT need them).
 struct GioSectors(GioDevice<RealGio>);
+
+// SAFETY: the device (its session ring, its frame window) is used by
+// one thread at a time: the medium's `SharedDisk` lock is the only road
+// to it, from the front or from the medium's worker.
+unsafe impl Send for GioSectors {}
+
+/// The media workers (srv_fs::lanes): threads in this space, each on its
+/// own stack, one queue each. A job comes in with a `SLEEP_WAKE`; its
+/// `Done` goes out through `DONE` with an `IRQ` word on the server's own
+/// doorbell, so the loop wakes and sends the deferred reply.
+mod workers {
+    use alloc::boxed::Box;
+    use alloc::collections::VecDeque;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use nomad::cap::{CapHandle, CapKind, Rights};
+    use nomad::SysResult;
+    use srv_fs::lanes::{Done, Job, Lanes};
+    use srv_fs::sync::Lock;
+
+    /// Workers: media take lane `slot % LANES` (two sticks in parallel;
+    /// a third shares a lane).
+    const LANES: usize = 2;
+    /// Jobs queued past this run on the front (backpressure).
+    const QUEUE_MAX: usize = 64;
+    /// A worker's stack: the HLFS and FAT read/write paths.
+    const STACK_BYTES: usize = 256 * 1024;
+    /// The IRQ word a completion rides (the loop drains completions
+    /// after every word; the line itself means nothing).
+    const WORKER_LINE: u64 = 0xF5;
+
+    #[repr(C, align(16))]
+    struct Stack([u8; STACK_BYTES]);
+    static mut STACKS: [Stack; LANES] = [const { Stack([0; STACK_BYTES]) }; LANES];
+
+    static JOBS: [Lock<VecDeque<Job>>; LANES] = [const { Lock::new(VecDeque::new()) }; LANES];
+    static DONE: Lock<VecDeque<Done>> = Lock::new(VecDeque::new());
+    static WAKE: [AtomicUsize; LANES] = [const { AtomicUsize::new(0) }; LANES];
+    static SENDER: AtomicUsize = AtomicUsize::new(0);
+
+    struct RealLanes;
+
+    impl Lanes for RealLanes {
+        fn submit(&mut self, job: Job) -> Result<(), Job> {
+            let lane = job.lane % LANES;
+            {
+                let mut jobs = JOBS[lane].lock();
+                if jobs.len() >= QUEUE_MAX {
+                    return Err(job);
+                }
+                jobs.push_back(job);
+            }
+            // The wake latches: a worker not yet parked finds it.
+            let _ = nomad::sleep::sleep_wake(CapHandle(WAKE[lane].load(Ordering::Relaxed)), CapKind::Owned, 1);
+            Ok(())
+        }
+
+        fn take(&mut self) -> Option<Done> {
+            DONE.lock().pop_front()
+        }
+    }
+
+    extern "C" fn worker_main(lane: u64) -> ! {
+        let lane = lane as usize;
+        let wake = CapHandle(WAKE[lane].load(Ordering::Acquire));
+        let sender = CapHandle(SENDER.load(Ordering::Acquire));
+        loop {
+            let job = JOBS[lane].lock().pop_front();
+            match job {
+                Some(job) => {
+                    let done = job.done();
+                    drop(job);
+                    DONE.lock().push_back(done);
+                    // A full doorbell is fine: the loop drains every
+                    // completion after any word it serves.
+                    let _ = nomad::server::irq_notify(sender, WORKER_LINE);
+                }
+                None => {
+                    let _ = nomad::sleep::sleep_wait(wake, CapKind::Owned);
+                }
+            }
+        }
+    }
+
+    /// Starts the workers. `Err`: the refusal's code (no door mint, a
+    /// kernel refusal); the server then moves every byte itself.
+    pub(super) fn start(as_cap: u64, door_mint: Option<u64>) -> Result<Box<dyn Lanes>, u32> {
+        let door_mint = door_mint.ok_or(0xD00u32)?;
+        let sender = match nomad::cap::cap_mint(
+            nomad::caps::handle_of(door_mint),
+            nomad::caps::kind_of(door_mint),
+            Rights::WRITE,
+            0,
+        ) {
+            SysResult::Ok(h) => h,
+            SysResult::Err(c) => return Err(c),
+        };
+        SENDER.store(sender, Ordering::Release);
+        for wake in &WAKE {
+            match nomad::sleep::sleep_handle_create() {
+                SysResult::Ok(h) => wake.store(h, Ordering::Release),
+                SysResult::Err(c) => return Err(c),
+            }
+        }
+        // From here a busy lock is another thread's.
+        srv_fs::sync::set_threaded();
+        let mut started = 0;
+        for lane in 0..LANES {
+            // SAFETY: each worker gets its own stack, once.
+            let lo = unsafe { core::ptr::addr_of_mut!(STACKS[lane]) } as usize;
+            let spawned = nomad::thread::spawn(
+                nomad::caps::handle_of(as_cap),
+                nomad::caps::kind_of(as_cap),
+                nomad::demux::DEFAULT_PRIO,
+                worker_main,
+                lane as u64,
+                lo + STACK_BYTES,
+            );
+            match spawned {
+                // The thread runs on its own; its handle is not needed.
+                Ok(_) => started += 1,
+                Err(c) if started == 0 => return Err(c),
+                // Fewer lanes than planned: their jobs would never run.
+                Err(_) => break,
+            }
+        }
+        if started < LANES {
+            return Ok(Box::new(Partial { inner: RealLanes, lanes: started }));
+        }
+        Ok(Box::new(RealLanes))
+    }
+
+    /// Some workers failed to start: jobs of the missing lanes go to
+    /// the started ones.
+    struct Partial {
+        inner: RealLanes,
+        lanes: usize,
+    }
+
+    impl Lanes for Partial {
+        fn submit(&mut self, mut job: Job) -> Result<(), Job> {
+            job.lane %= self.lanes;
+            self.inner.submit(job)
+        }
+
+        fn take(&mut self) -> Option<Done> {
+            self.inner.take()
+        }
+    }
+}
 
 impl Sectors for GioSectors {
     fn sector_size(&self) -> u32 {
