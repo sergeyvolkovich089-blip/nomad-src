@@ -161,6 +161,20 @@ pub fn flush_barrier() -> system_types::frames::Fence {
     }
 }
 
+/// The fence of every shootdown published so far, without waiting for
+/// it: frames released with it stay in quarantine until all CPUs have
+/// applied those flushes. For a path that cannot know which flushes its
+/// frames depend on — a process's death racing a server's unmap of its
+/// ring: the server took the mapping out of the registry and published
+/// the flush, but its barrier is not confirmed yet.
+pub fn pending_fence() -> system_types::frames::Fence {
+    use system_types::frames::Fence;
+    match SHOOTDOWN.get().map(|seam| (seam.epoch)()) {
+        Some(epoch) if epoch != 0 => Fence::Pending(epoch),
+        _ => Fence::Done,
+    }
+}
+
 /// Подтвердили ли все ядра поколение `epoch` (без шва — да).
 pub fn fence_confirmed(epoch: usize) -> bool {
     SHOOTDOWN.get().is_none_or(|seam| (seam.confirmed)(epoch))

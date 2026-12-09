@@ -509,10 +509,16 @@ fn dead_frames<P: Arch>(
     free
 }
 
-/// Returns ranges nothing maps any more to their pools. No barrier:
-/// their last mappings were in address spaces already torn down (no
-/// task runs there — the `release_dead_anon` argument).
+/// Returns ranges nothing maps any more to their pools. Not with
+/// `Fence::Done`: a server may have just unmapped the dead client's
+/// ring — the registry no longer shows the mapping, but the server's
+/// shootdown may not be confirmed yet, and another CPU running the
+/// server could still write through a stale TLB entry. The frames wait
+/// in quarantine for every flush published so far (no barrier here).
 fn release_orphans(orphans: &[system_types::unmap::Orphan]) {
+    if orphans.is_empty() {
+        return;
+    }
     let (Some(frames), Some(pools), Some(uf)) = (
         crate::boot::FRAMES.get(),
         crate::boot::POOLS.get(),
@@ -521,6 +527,7 @@ fn release_orphans(orphans: &[system_types::unmap::Orphan]) {
         return;
     };
     let groups = crate::boot::TASK_GROUPS.get();
+    let fence = system_impl::pending_fence();
     for o in orphans {
         system_impl::mem::release_orphan::<arch_x86::X86_64>(
             frames,
@@ -528,7 +535,7 @@ fn release_orphans(orphans: &[system_types::unmap::Orphan]) {
             uf,
             groups,
             o,
-            system_types::frames::Fence::Done,
+            fence,
         );
     }
 }
