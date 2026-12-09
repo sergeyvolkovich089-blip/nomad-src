@@ -4,10 +4,14 @@
 //!
 //! # Дизайн
 //!
-//! * Только гранула 4К (`PageSize::Kb4`): весь user-путь ядра (`map_user`,
-//!   `SYS_MEM_MAP`) оперирует страницами 4К. Крупные листы (2М/1Г от
-//!   bootloader'а) `translate` читает корректно, а `unmap`/`map` отвергает:
-//!   частично разорвать крупный лист нельзя.
+//! * Гранула вызывающего — 4К (`PageSize::Kb4`): весь user-путь ядра
+//!   (`map_user`, `SYS_MEM_MAP`) оперирует страницами 4К. Листы — 2 МиБ
+//!   там, где VA, кадр и длина выровнены на 2 МиБ и слот PD пуст
+//!   (2026-12-09: framebuffer и крупные буферы — одна запись на 2 МиБ
+//!   вместо таблицы); иначе 4К. `unmap`/`protect` части 2 МиБ-листа
+//!   сначала расщепляют его (таблица с теми же трансляциями); нет кадра —
+//!   отказ без изменений (`unmap_covering` снимает лист целиком). 1Г-листы
+//!   (только от bootloader'а) `translate` читает, мутации отвергают.
 //! * [`map`](VirtualMemory::map) атомарен в три прохода: проверить, что
 //!   все цели свободны, и посчитать недостающие таблицы; взять кадры под
 //!   них (несвязанными: отказ — вернуть, никто их не видел); записать.
@@ -41,7 +45,7 @@ use alloc::vec::Vec;
 use system_types::traits::vm::{
     MapError, MemoryFlags, PageSize, PhysicalAddress, VirtualAddress, VirtualMemory,
 };
-use x86_64::structures::paging::{Page, PageTable, PageTableFlags, PageTableIndex, Size4KiB};
+use x86_64::structures::paging::{PageTable, PageTableFlags, PageTableIndex};
 use x86_64::VirtAddr;
 
 use crate::state;
@@ -125,44 +129,12 @@ unsafe fn table_at(phys: usize) -> *mut PageTable {
     unsafe { state::get().hhdm.ptr(phys).cast::<PageTable>() }
 }
 
-/// Индексы страницы по уровням: PML4, PDPT, PD, PT.
-fn page_indices(page: Page<Size4KiB>) -> [PageTableIndex; 4] {
-    [
-        page.p4_index(),
-        page.p3_index(),
-        page.p2_index(),
-        page.p1_index(),
-    ]
-}
-
-/// Читаемая запись уровня. `huge` — PS-лист (1Г на PDPT, 2М на PD;
-/// на PML4 архитектурно зарезервирован и не бывает).
-struct LevelEntry {
-    phys: usize,
-    flags: PageTableFlags,
-    huge: bool,
-}
-
-/// Прочитать запись уровня i таблицы cur.
-///
-/// # Safety
-/// `cur` — валидная таблица (см. [`table_at`]).
-unsafe fn level_entry(cur: usize, idx: PageTableIndex) -> LevelEntry {
-    // SAFETY: валидная таблица; читаем, не пишем.
-    let table = unsafe { &*table_at(cur) };
-    let entry = &table[idx];
-    let flags = entry.flags();
-    LevelEntry {
-        phys: entry.addr().as_u64() as usize & !0xFFF,
-        flags,
-        huge: flags.contains(PageTableFlags::HUGE_PAGE),
-    }
-}
-
 // ---------- Raw entries ----------
 //
-// The map path reads and writes entries as raw words: one 8-byte store
-// per entry, so the MMU never sees half of one.
+// The walker reads and writes entries as raw words: one 8-byte store per
+// entry, so the MMU never sees half of one; and a 2 MiB leaf keeps its
+// PAT bit at 12, where the `x86_64` crate's address accessor would count
+// it as part of the frame.
 
 /// Present.
 const E_PRESENT: u64 = 1;
@@ -170,23 +142,24 @@ const E_PRESENT: u64 = 1;
 const E_HUGE: u64 = 1 << 7;
 /// PAT on a 4 KiB leaf (the same bit as PS one level up).
 const E_PAT_4K: u64 = 1 << 7;
+/// PAT on a 2 MiB / 1 GiB leaf.
+const E_PAT_HUGE: u64 = 1 << 12;
 /// The memory-type bits of a 4 KiB leaf: PWT, PCD, PAT.
 const E_TYPE_4K: u64 = (1 << 3) | (1 << 4) | E_PAT_4K;
 /// Frame of a table or a 4 KiB leaf.
 const ADDR_4K: u64 = 0x000F_FFFF_FFFF_F000;
+/// Frame of a 2 MiB leaf.
+const ADDR_2M: u64 = 0x000F_FFFF_FFE0_0000;
+/// Frame of a 1 GiB leaf.
+const ADDR_1G: u64 = 0x000F_FFFF_C000_0000;
 
 /// A 2 MiB leaf's span (one PD entry).
 pub const LARGE: usize = 1 << 21;
 const SMALL: usize = 1 << 12;
 
-/// A protect's new leaf attributes: rights from `new` (a 4 KiB leaf's
-/// bits), the memory type kept from `old`. The type belongs to the
-/// frame range and was settled at map time (the direct-map alias was
-/// retyped to match); a rights change never makes registers or a
-/// write-combined buffer cacheable.
-const fn reprotect(old: u64, new: u64) -> u64 {
-    (new & !E_TYPE_4K) | (old & E_TYPE_4K)
-}
+/// Whether `map` may use 2 MiB leaves. On by default; a switch so the
+/// cost of the 4 KiB-only layout can be measured on the same build.
+pub static LARGE_LEAVES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Index of `va` in the table of `level` (0 = PML4 .. 3 = PT).
 const fn ix(va: usize, level: usize) -> usize {
@@ -196,6 +169,11 @@ const fn ix(va: usize, level: usize) -> usize {
 /// The end of the 2 MiB chunk that holds `va`, capped at `end`.
 fn chunk_end(va: usize, end: usize) -> usize {
     ((va | (LARGE - 1)) + 1).min(end)
+}
+
+/// Whether `[va, next)` is one whole 2 MiB chunk.
+fn whole_chunk(va: usize, next: usize) -> bool {
+    va.is_multiple_of(LARGE) && next - va == LARGE
 }
 
 /// Entry `i` of the table at `table`.
@@ -217,6 +195,29 @@ unsafe fn set(table: usize, i: usize, value: u64) {
     unsafe { table_at(table).cast::<u64>().add(i).write_volatile(value) }
 }
 
+/// The attributes of a 4 KiB leaf (`attrs`: its non-address bits) on a
+/// 2 MiB leaf: PS set, the PAT bit moved from bit 7 to bit 12.
+const fn large_attrs(attrs: u64) -> u64 {
+    let pat = if attrs & E_PAT_4K != 0 { E_PAT_HUGE } else { 0 };
+    (attrs & !E_PAT_4K) | E_HUGE | pat
+}
+
+/// The inverse of [`large_attrs`]: a large leaf's attributes (its bits
+/// outside the frame) as a 4 KiB leaf's.
+const fn small_attrs(attrs: u64) -> u64 {
+    let pat = if attrs & E_PAT_HUGE != 0 { E_PAT_4K } else { 0 };
+    (attrs & !(E_HUGE | E_PAT_HUGE)) | pat
+}
+
+/// A protect's new leaf attributes: rights from `new` (a 4 KiB leaf's
+/// bits), the memory type kept from `old`. The type belongs to the
+/// frame range and was settled at map time (the direct-map alias was
+/// retyped to match); a rights change never makes registers or a
+/// write-combined buffer cacheable.
+const fn reprotect(old: u64, new: u64) -> u64 {
+    (new & !E_TYPE_4K) | (old & E_TYPE_4K)
+}
+
 /// What sits at a 2 MiB chunk of the user half.
 #[derive(Clone, Copy)]
 enum Chunk {
@@ -224,8 +225,8 @@ enum Chunk {
     NoPd { pdpt_missing: bool },
     /// A 1 GiB leaf covers it.
     Giant,
-    /// The PD's entry for the chunk is `pde`.
-    Pd { pde: u64 },
+    /// The PD at `pd`; its entry for the chunk is `pde`.
+    Pd { pd: usize, pde: u64 },
 }
 
 /// Finds the PD entry for `va` under `root` without changing anything.
@@ -247,8 +248,35 @@ unsafe fn chunk_at(root: usize, va: usize) -> Chunk {
             return Chunk::Giant;
         }
         let pd = (l3 & ADDR_4K) as usize;
-        Chunk::Pd { pde: get(pd, ix(va, 2)) }
+        Chunk::Pd { pd, pde: get(pd, ix(va, 2)) }
     }
+}
+
+/// What one `map` did (the boot trace of large mappings, tests).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MapStats {
+    /// 2 MiB leaves written.
+    pub large: usize,
+    /// 4 KiB leaves written.
+    pub small: usize,
+    /// Page-table frames the map took from the pool.
+    pub tables: usize,
+}
+
+/// Validates a range for `unmap`/`protect`: 4 KiB granular, non-empty,
+/// inside the user half. Returns its end.
+fn user_range(virt: VirtualAddress, len: usize) -> Result<usize, MapError> {
+    if len == 0 || !len.is_multiple_of(SMALL) {
+        return Err(MapError::InvalidLength);
+    }
+    if !virt.as_usize().is_multiple_of(SMALL) {
+        return Err(MapError::NotAligned);
+    }
+    let end = virt.as_usize().checked_add(len).ok_or(MapError::OutOfRegion)?;
+    if end > USER_VA_LIMIT {
+        return Err(MapError::OutOfRegion);
+    }
+    Ok(end)
 }
 
 /// Fresh zeroed table frames from the pool, `n` of them, all or none.
@@ -275,6 +303,16 @@ fn take_frames(n: usize) -> Result<Vec<usize>, MapError> {
     // The zeroing stores come before any store that links a frame.
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     Ok(frames)
+}
+
+/// How [`X86Vm::unmap_range`] treats a 2 MiB leaf it covers in part
+/// when there is no frame to split it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Partial {
+    /// Refuse the whole unmap (`OutOfMemory`), nothing changed.
+    Refuse,
+    /// Drop the whole leaf: more goes than asked, never less.
+    Widen,
 }
 
 // ---------- VM ----------
@@ -450,7 +488,12 @@ impl X86Vm {
     }
 
     /// Maps `[virt, virt + len)` onto `phys..` with leaf attributes
-    /// `pte` (a 4 KiB leaf's bits).
+    /// `pte` (a 4 KiB leaf's bits). With `large`, where the VA, the
+    /// frame and the length line up on 2 MiB and the PD slot is empty,
+    /// one 2 MiB leaf goes in place of a page table; elsewhere 4 KiB
+    /// leaves. A slot that holds a page table (even an empty one) keeps
+    /// it: a re-map there needs no memory (MEM_MOVE's rollback relies on
+    /// that).
     ///
     /// Three passes, so a failure changes nothing: check every target
     /// is free and count the tables to make; take that many frames
@@ -461,8 +504,9 @@ impl X86Vm {
     /// mapped but never recorded by the caller (a use-after-free once
     /// the frames went back to the pool). Its rollback also freed
     /// linked tables without a TLB flush.
-    fn map_range(&mut self, virt: usize, phys: usize, len: usize, pte: u64) -> Result<(), MapError> {
+    fn map_range(&mut self, virt: usize, phys: usize, len: usize, pte: u64, large: bool) -> Result<MapStats, MapError> {
         let end = virt + len;
+        let eligible = |va: usize, next: usize| large && whole_chunk(va, next) && (phys + (va - virt)).is_multiple_of(LARGE);
         // Pass 1: everything free, tables counted.
         let mut need = 0usize;
         let (mut last_pdpt, mut last_pd) = (usize::MAX, usize::MAX);
@@ -481,9 +525,15 @@ impl X86Vm {
                         last_pd = va >> 30;
                         need += 1;
                     }
-                    need += 1;
+                    if !eligible(va, next) {
+                        need += 1;
+                    }
                 }
-                Chunk::Pd { pde, .. } if pde & E_PRESENT == 0 => need += 1,
+                Chunk::Pd { pde, .. } if pde & E_PRESENT == 0 => {
+                    if !eligible(va, next) {
+                        need += 1;
+                    }
+                }
                 Chunk::Pd { pde, .. } if pde & E_HUGE != 0 => return Err(MapError::AlreadyMapped),
                 Chunk::Pd { pde, .. } => {
                     let pt = (pde & ADDR_4K) as usize;
@@ -501,6 +551,7 @@ impl X86Vm {
         self.tables.try_reserve(need).map_err(|_| MapError::OutOfMemory)?;
         let mut fresh = take_frames(need)?;
         // Pass 3: write. Nothing here can fail.
+        let mut stats = MapStats { tables: need, ..MapStats::default() };
         let mut va = virt;
         while va < end {
             let next = chunk_end(va, end);
@@ -510,28 +561,147 @@ impl X86Vm {
             unsafe {
                 let pdpt = self.descend(self.root, ix(va, 0), &mut fresh);
                 let pd = self.descend(pdpt, ix(va, 1), &mut fresh);
-                let pt = self.descend(pd, ix(va, 2), &mut fresh);
-                let mut a = va;
-                while a < next {
-                    set(pt, ix(a, 3), (pa + (a - va)) as u64 | pte);
-                    a += SMALL;
+                let i2 = ix(va, 2);
+                if eligible(va, next) && get(pd, i2) & E_PRESENT == 0 {
+                    set(pd, i2, pa as u64 | large_attrs(pte));
+                    stats.large += 1;
+                } else {
+                    let pt = self.descend(pd, i2, &mut fresh);
+                    let mut a = va;
+                    while a < next {
+                        set(pt, ix(a, 3), (pa + (a - va)) as u64 | pte);
+                        a += SMALL;
+                    }
+                    stats.small += (next - va) / SMALL;
                 }
             }
             va = next;
         }
         debug_assert!(fresh.is_empty(), "map: the count pass overcounted tables");
-        Ok(())
+        Ok(stats)
+    }
+
+    /// Pass 1 of `unmap`/`protect`: every page of `[virt, end)` mapped,
+    /// no 1 GiB leaf. Returns how many 2 MiB leaves the range covers in
+    /// part (each needs a page table to split into) and the first
+    /// page's frame.
+    fn covered(&self, virt: usize, end: usize) -> Result<(usize, usize), MapError> {
+        let mut splits = 0;
+        let mut first = None;
+        let mut va = virt;
+        while va < end {
+            let next = chunk_end(va, end);
+            // SAFETY: root is live; va < USER_VA_LIMIT (`user_range`).
+            match unsafe { chunk_at(self.root, va) } {
+                Chunk::NoPd { .. } => return Err(MapError::NotMapped),
+                Chunk::Giant => return Err(MapError::UnsupportedSize),
+                Chunk::Pd { pde, .. } if pde & E_PRESENT == 0 => return Err(MapError::NotMapped),
+                Chunk::Pd { pde, .. } if pde & E_HUGE != 0 => {
+                    if !whole_chunk(va, next) {
+                        splits += 1;
+                    }
+                    first.get_or_insert((pde & ADDR_2M) as usize + (va & (LARGE - 1)));
+                }
+                Chunk::Pd { pde, .. } => {
+                    let pt = (pde & ADDR_4K) as usize;
+                    for a in (va..next).step_by(SMALL) {
+                        // SAFETY: the PT is live.
+                        let e = unsafe { get(pt, ix(a, 3)) };
+                        if e & E_PRESENT == 0 {
+                            return Err(MapError::NotMapped);
+                        }
+                        first.get_or_insert((e & ADDR_4K) as usize);
+                    }
+                }
+            }
+            va = next;
+        }
+        Ok((splits, first.expect("range is non-empty")))
+    }
+
+    /// Replaces the 2 MiB leaf `pde` at entry `i2` of `pd` with the page
+    /// table `frame` holding the same 512 translations, attributes and
+    /// all, so a CPU still holding the 2 MiB entry and one walking the
+    /// new table agree on every address.
+    ///
+    /// The split window: until the caller's flush (an `invlpg` of any
+    /// address inside drops the whole 2 MiB entry) a CPU may hold the
+    /// old large entry and fetch 4 KiB entries from the new table for
+    /// the same addresses. Intel allows that while the translations
+    /// agree (SDM vol. 3A §4.10.2.3), which they do here up to the
+    /// pages the caller then clears or reprotects. AMD erratum 383
+    /// (family 10h) raised a machine check for exactly such a pair of
+    /// sizes; the strict order (clear the PDE, flush everywhere, then
+    /// link the table) would avoid it at the price of faults on the
+    /// rest of the leaf meanwhile, which a live thread of the process
+    /// would take as fatal. Kept as is; revisit if that family matters.
+    ///
+    /// # Safety
+    /// `pd` is a live PD of this VM, `frame` a zeroed frame of the pool;
+    /// `self.tables` has room reserved for it.
+    unsafe fn split(&mut self, pd: usize, i2: usize, pde: u64, frame: usize) -> usize {
+        let base = pde & ADDR_2M;
+        let attrs = small_attrs(pde & !ADDR_2M);
+        // SAFETY: caller's contract.
+        unsafe {
+            for i in 0..512usize {
+                set(frame, i, (base + (i * SMALL) as u64) | attrs);
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            set(pd, i2, frame as u64 | PARENT_FLAGS.bits());
+        }
+        self.tables.push(PhysicalAddress::new(frame));
+        frame
+    }
+
+    /// `unmap` proper; `partial` says what a 2 MiB leaf covered in part
+    /// does when there is no frame to split it.
+    fn unmap_range(&mut self, virt: VirtualAddress, len: usize, partial: Partial) -> Result<PhysicalAddress, MapError> {
+        let end = user_range(virt, len)?;
+        let virt = virt.as_usize();
+        let (splits, first) = self.covered(virt, end)?;
+        let mut fresh = match self.tables.try_reserve(splits).map_err(|_| MapError::OutOfMemory).and_then(|()| take_frames(splits)) {
+            Ok(f) => f,
+            Err(e) if partial == Partial::Refuse => return Err(e),
+            Err(_) => Vec::new(),
+        };
+        let mut va = virt;
+        while va < end {
+            let next = chunk_end(va, end);
+            // SAFETY: pass 1 walked this path; the tables are ours.
+            unsafe {
+                let Chunk::Pd { pd, pde } = chunk_at(self.root, va) else { unreachable!("checked by covered") };
+                let i2 = ix(va, 2);
+                let pt = if pde & E_HUGE == 0 {
+                    Some((pde & ADDR_4K) as usize)
+                } else if whole_chunk(va, next) {
+                    None
+                } else {
+                    fresh.pop().map(|f| self.split(pd, i2, pde, f))
+                };
+                match pt {
+                    Some(pt) => {
+                        for a in (va..next).step_by(SMALL) {
+                            set(pt, ix(a, 3), 0);
+                        }
+                    }
+                    // The whole leaf goes (covered, or `Partial::Widen`).
+                    None => set(pd, i2, 0),
+                }
+            }
+            va = next;
+        }
+        Ok(PhysicalAddress::new(first))
     }
 
     /// Трансляция с признаком крупного листа. Внутренний механизм
-    /// `translate` и предпроверки `unmap`.
+    /// `translate` и тестов.
     fn probe(
         &self,
         virt: VirtualAddress,
     ) -> Result<(PhysicalAddress, MemoryFlags, bool), MapError> {
-        // Неканонические адреса: VirtAddr::new паникует — отсекаем ДО
-        // конструирования (probe достигает translate/userptr —
-        // user-controlled; P1-1).
+        // Неканонические и ядерные адреса отсекаем ДО обхода (probe
+        // достигает translate/userptr — user-controlled; P1-1).
         if virt.as_usize() >= USER_VA_LIMIT {
             return Err(MapError::OutOfRegion);
         }
@@ -539,80 +709,62 @@ impl X86Vm {
     }
 }
 
-/// Translates a canonical address through the tables under `root`; the
-/// third value says whether the leaf is a large page.
+/// Translates a canonical address (either half: the direct map uses it
+/// on the kernel root) through the tables under `root`; the third value
+/// says whether the leaf is a large page.
 fn walk(root: usize, virt: VirtualAddress) -> Result<(PhysicalAddress, MemoryFlags, bool), MapError> {
-    {
-        let addr = VirtAddr::try_new(virt.as_usize() as u64).map_err(|_| MapError::OutOfRegion)?;
-        let page = Page::<Size4KiB>::containing_address(addr);
-        let idx = page_indices(page);
-        let mut cur = root;
-
-        // PML4 -> PDPT: PS на записи PDPT = 1Г-лист.
-        // SAFETY: корень и таблицы пути — валидные кадры.
-        for (level, index) in idx.iter().enumerate().take(2) {
-            let entry = unsafe { level_entry(cur, *index) };
-            if entry.flags.contains(PageTableFlags::PRESENT) {
-                if level == 1 && entry.huge {
-                    let off = virt.as_usize() & ((1 << 30) - 1);
-                    return Ok((
-                        PhysicalAddress::new(entry.phys + off),
-                        from_pte_flags(entry.flags),
-                        true,
-                    ));
-                }
-                cur = entry.phys;
-            } else {
-                return Err(MapError::NotMapped);
-            }
-        }
-        // PD: PS = 2М-лист, иначе путь на PT.
-        let pd = unsafe { level_entry(cur, idx[2]) };
-        if !pd.flags.contains(PageTableFlags::PRESENT) {
+    let va = virt.as_usize();
+    if VirtAddr::try_new(va as u64).is_err() {
+        return Err(MapError::OutOfRegion);
+    }
+    let attrs = |a: u64| from_pte_flags(PageTableFlags::from_bits_truncate(a));
+    // SAFETY: root and the tables on the path are live frames.
+    unsafe {
+        let l4 = get(root, ix(va, 0));
+        if l4 & E_PRESENT == 0 {
             return Err(MapError::NotMapped);
         }
-        if pd.huge {
-            let off = virt.as_usize() & ((1 << 21) - 1);
-            return Ok((
-                PhysicalAddress::new(pd.phys + off),
-                from_pte_flags(pd.flags),
-                true,
-            ));
-        }
-        // PT: 4К-лист.
-        let leaf = unsafe { level_entry(pd.phys, idx[3]) };
-        if !leaf.flags.contains(PageTableFlags::PRESENT) {
+        let l3 = get((l4 & ADDR_4K) as usize, ix(va, 1));
+        if l3 & E_PRESENT == 0 {
             return Err(MapError::NotMapped);
         }
-        Ok((
-            PhysicalAddress::new(leaf.phys + (virt.as_usize() & 0xFFF)),
-            from_pte_flags(leaf.flags),
-            false,
-        ))
+        if l3 & E_HUGE != 0 {
+            let phys = (l3 & ADDR_1G) as usize + (va & ((1 << 30) - 1));
+            return Ok((PhysicalAddress::new(phys), attrs(small_attrs(l3 & !ADDR_1G)), true));
+        }
+        let l2 = get((l3 & ADDR_4K) as usize, ix(va, 2));
+        if l2 & E_PRESENT == 0 {
+            return Err(MapError::NotMapped);
+        }
+        if l2 & E_HUGE != 0 {
+            let phys = (l2 & ADDR_2M) as usize + (va & (LARGE - 1));
+            return Ok((PhysicalAddress::new(phys), attrs(small_attrs(l2 & !ADDR_2M)), true));
+        }
+        let l1 = get((l2 & ADDR_4K) as usize, ix(va, 3));
+        if l1 & E_PRESENT == 0 {
+            return Err(MapError::NotMapped);
+        }
+        let phys = (l1 & ADDR_4K) as usize + (va & (SMALL - 1));
+        Ok((PhysicalAddress::new(phys), attrs(l1 & !ADDR_4K), false))
     }
 }
 
-impl X86Vm {
-    /// Снять 4К-лист.
-    ///
-    /// # Safety
-    /// Лист жив и является страницей 4К (гарантия предпроверки `unmap`).
-    unsafe fn clear_leaf(&mut self, page: Page<Size4KiB>) -> PhysicalAddress {
-        let idx = page_indices(page);
-        let mut cur = self.root;
-        for index in idx.iter().take(3) {
-            // SAFETY: путь жив после предпроверки.
-            let entry = unsafe { level_entry(cur, *index) };
-            debug_assert!(!entry.huge, "крупный лист не должен дойти до clear_leaf");
-            cur = entry.phys;
-        }
-        // SAFETY: PT валидна.
-        let leaf_table = unsafe { &mut *table_at(cur) };
-        let leaf = &mut leaf_table[idx[3]];
-        let phys = leaf.addr().as_u64() as usize & !0xFFF;
-        leaf.set_unused();
-        PhysicalAddress::new(phys)
+/// Large mappings traced at boot (the first few: the framebuffer and
+/// the big buffers): leaves, tables and the cost of the map.
+#[cfg(not(test))]
+fn trace_large_map(virt: usize, len: usize, stats: &MapStats, cycles: u64) {
+    use core::fmt::Write as _;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static TRACED: AtomicUsize = AtomicUsize::new(0);
+    if TRACED.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
     }
+    let mut sink = crate::debug::SerialSink;
+    let _ = writeln!(
+        sink,
+        "vm: map {:#x}+{:#x}: {} x 2M + {} x 4K leaves, +{} tables, {} cycles",
+        virt, len, stats.large, stats.small, stats.tables, cycles
+    );
 }
 
 /// # Safety
@@ -620,6 +772,9 @@ impl X86Vm {
 /// владельца (см. модульную доку): мутации под локом процесса, TLB —
 /// локальный, межъядерный shootdown — уровень задач.
 unsafe impl VirtualMemory for X86Vm {
+    /// `page` is the granule the caller works in (4 KiB only); the
+    /// leaves may be larger where the range allows (see
+    /// [`X86Vm::map_range`]).
     fn map(
         &mut self,
         virt: VirtualAddress,
@@ -631,11 +786,10 @@ unsafe impl VirtualMemory for X86Vm {
         if page != PageSize::Kb4 {
             return Err(MapError::UnsupportedSize);
         }
-        let granule = PageSize::Kb4.bytes();
-        if len == 0 || !len.is_multiple_of(granule) {
+        if len == 0 || !len.is_multiple_of(SMALL) {
             return Err(MapError::InvalidLength);
         }
-        if !virt.as_usize().is_multiple_of(granule) || !phys.as_usize().is_multiple_of(granule) {
+        if !virt.as_usize().is_multiple_of(SMALL) || !phys.as_usize().is_multiple_of(SMALL) {
             return Err(MapError::NotAligned);
         }
         let end = virt
@@ -646,54 +800,37 @@ unsafe impl VirtualMemory for X86Vm {
             return Err(MapError::OutOfRegion);
         }
         phys.as_usize().checked_add(len).ok_or(MapError::OutOfRegion)?;
-        self.map_range(virt.as_usize(), phys.as_usize(), len, to_pte_flags(flags).bits())
+        let large = LARGE_LEAVES.load(core::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let t0 = crate::regs::read_tsc();
+        let stats = self.map_range(virt.as_usize(), phys.as_usize(), len, to_pte_flags(flags).bits(), large)?;
+        #[cfg(not(test))]
+        if len >= LARGE {
+            trace_large_map(virt.as_usize(), len, &stats, crate::regs::read_tsc().wrapping_sub(t0));
+        }
+        let _ = stats;
+        Ok(())
     }
 
+    /// A 2 MiB leaf the range covers in part is split first (one page
+    /// table each, at most two per call); without a frame for that the
+    /// unmap refuses, `OutOfMemory`, and nothing changes.
     fn unmap(&mut self, virt: VirtualAddress, len: usize) -> Result<PhysicalAddress, MapError> {
-        let granule = PageSize::Kb4.bytes();
-        if len == 0 || !len.is_multiple_of(granule) {
-            return Err(MapError::InvalidLength);
-        }
-        if !virt.as_usize().is_multiple_of(granule) {
-            return Err(MapError::NotAligned);
-        }
-        let end = virt
-            .as_usize()
-            .checked_add(len)
-            .ok_or(MapError::OutOfRegion)?;
-        if end > USER_VA_LIMIT {
-            return Err(MapError::OutOfRegion);
-        }
+        self.unmap_range(virt, len, Partial::Refuse)
+    }
 
-        // Предпроверка: весь диапазон замаплен 4К-листами (без мутаций);
-        // крупный лист — честный отказ (частично не разрывается).
-        for va in (virt.as_usize()..end).step_by(granule) {
-            let (_, _, huge) = self.probe(VirtualAddress::new(va))?;
-            if huge {
-                return Err(MapError::UnsupportedSize);
-            }
-        }
-        // Мутация: снять листы. Параллельных writers нет (контракт trait'а).
-        let mut first = None;
-        for va in (virt.as_usize()..end).step_by(granule) {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va as u64));
-            // SAFETY: предпроверка установила живой 4К-лист.
-            let phys = unsafe { self.clear_leaf(page) };
-            if first.is_none() {
-                first = Some(phys);
-            }
-        }
-        Ok(first.expect("диапазон непуст (len != 0)"))
+    /// Never refuses for want of a split frame: the leaf goes whole.
+    fn unmap_covering(&mut self, virt: VirtualAddress, len: usize) -> Result<PhysicalAddress, MapError> {
+        self.unmap_range(virt, len, Partial::Widen)
     }
 
     fn translate(&self, virt: VirtualAddress) -> Option<(PhysicalAddress, MemoryFlags)> {
         self.probe(virt).ok().map(|(phys, flags, _)| (phys, flags))
     }
 
-
     /// Шаг 15: flush — ПОЛНАЯ инвалидация: локальная + межпроцессорный
     /// shootdown (запрос в слот + IPI вектором [`crate::tlb::TLB_VECTOR`]
-    /// всем прочим online-ядрам; барьер подтверждений — отдельно, ВНЕ локов,
+    /// ядрам с этим корнем; барьер подтверждений — отдельно, ВНЕ локов,
     /// см. `system_impl::FLUSH_BARRIER` и `crate::tlb::shootdown_barrier`).
     /// Ожидание чужих применений здесь НЕ делается: flush вызывается под
     /// ячейкой процесса-владельца, а барьер под локом — потенциал дедлока
@@ -702,6 +839,8 @@ unsafe impl VirtualMemory for X86Vm {
     ///
     /// The local invalidation is `broadcast_flush`'s own (2026-12-09:
     /// a second `invlpg` loop here ran every unmap's local pass twice).
+    /// A 2 MiB leaf leaves the TLB on an `invlpg` of any address inside
+    /// it, so the walk over the range covers large leaves too.
     fn flush(&mut self, virt: VirtualAddress, len: usize) {
         crate::tlb::broadcast_flush(self.root as u64, virt.as_usize(), len);
     }
@@ -713,62 +852,51 @@ unsafe impl VirtualMemory for X86Vm {
     }
 
     /// Шаг 24 (MEM_PROTECT, номер 35): смена прав НА МЕСТЕ. Предпроверка
-    /// (весь диапазон — живые 4К-листы, без мутаций), затем проход с
-    /// переписыванием флагов листовых PTE (адрес остаётся тем же — окно
-    /// без отображения не возникает, соседний поток не фолит), затем
-    /// инвалидация — локальная invlpg + широковещательный shootdown
-    /// (`flush`); подтверждающий барьер — сисколл-слой, ВНЕ локов.
+    /// (весь диапазон жив, без мутаций), кадры под расщепление 2 МиБ-
+    /// листов, задетых частично (нет кадра — отказ без изменений), затем
+    /// переписывание прав листов (адрес остаётся тем же — окно без
+    /// отображения не возникает, соседний поток не фолит), затем
+    /// инвалидация (`flush`); подтверждающий барьер — сисколл-слой, ВНЕ
+    /// локов. Тип памяти (PWT/PCD/PAT) остаётся тем, с которым диапазон
+    /// отображён ([`reprotect`]; до 2026-12-09 protect сбрасывал WC/UC в WB).
     fn protect(
         &mut self,
         virt: VirtualAddress,
         len: usize,
         flags: MemoryFlags,
     ) -> Result<(), MapError> {
-        let granule = PageSize::Kb4.bytes();
-        if len == 0 || !len.is_multiple_of(granule) {
-            return Err(MapError::InvalidLength);
-        }
-        if !virt.as_usize().is_multiple_of(granule) {
-            return Err(MapError::NotAligned);
-        }
-        let end = virt
-            .as_usize()
-            .checked_add(len)
-            .ok_or(MapError::OutOfRegion)?;
-        if end > USER_VA_LIMIT {
-            return Err(MapError::OutOfRegion);
-        }
-        // Предпроверка: весь диапазон — живые 4К-листы (huge — отказ:
-        // частично права на крупный лист не меняются).
-        for va in (virt.as_usize()..end).step_by(granule) {
-            let (_, _, huge) = self.probe(VirtualAddress::new(va))?;
-            if huge {
-                return Err(MapError::UnsupportedSize);
-            }
-        }
+        let end = user_range(virt, len)?;
+        let start = virt.as_usize();
+        let (splits, _) = self.covered(start, end)?;
+        self.tables.try_reserve(splits).map_err(|_| MapError::OutOfMemory)?;
+        let mut fresh = take_frames(splits)?;
         let new = to_pte_flags(flags).bits();
-        // Мутация: переписать права листовых записей; адрес и тип памяти
-        // (PWT/PCD/PAT) не трогаем — до 2026-12-09 protect сбрасывал WC/UC
-        // в WB.
-        for va in (virt.as_usize()..end).step_by(granule) {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va as u64));
-            let idx = page_indices(page);
-            let mut cur = self.root;
-            for index in idx.iter().take(3) {
-                // SAFETY: путь жив после предпроверки.
-                let entry = unsafe { level_entry(cur, *index) };
-                cur = entry.phys;
-            }
-            // SAFETY: PT валидна (предпроверка), пишет владелец AS.
-            let i = usize::from(idx[3]);
-            // SAFETY: as above.
+        let mut va = start;
+        while va < end {
+            let next = chunk_end(va, end);
+            // SAFETY: pass 1 walked this path; the tables are ours.
             unsafe {
-                let e = get(cur, i);
-                set(cur, i, (e & ADDR_4K) | reprotect(e & !ADDR_4K, new));
+                let Chunk::Pd { pd, pde } = chunk_at(self.root, va) else { unreachable!("checked by covered") };
+                let i2 = ix(va, 2);
+                let pt = if pde & E_HUGE == 0 {
+                    (pde & ADDR_4K) as usize
+                } else if whole_chunk(va, next) {
+                    let old = small_attrs(pde & !ADDR_2M);
+                    set(pd, i2, (pde & ADDR_2M) | large_attrs(reprotect(old, new)));
+                    va = next;
+                    continue;
+                } else {
+                    let f = fresh.pop().expect("protect: a frame for every split");
+                    self.split(pd, i2, pde, f)
+                };
+                for a in (va..next).step_by(SMALL) {
+                    let i = ix(a, 3);
+                    let e = get(pt, i);
+                    set(pt, i, (e & ADDR_4K) | reprotect(e & !ADDR_4K, new));
+                }
             }
+            va = next;
         }
-        // Инвалидация: локальная + широковещательный shootdown-запрос
-        // (как у `flush`; барьер — вызывающий, снаружи всех локов).
         self.flush(virt, len);
         Ok(())
     }
@@ -787,6 +915,7 @@ mod tests {
     use core::sync::atomic::Ordering;
 
     use super::*;
+    use x86_64::structures::paging::{Page, Size4KiB};
     use x86_64::PhysAddr;
     use system_types::traits::vm::SystemPageAllocator;
     use crate::test_support::{alloc, setup, va_base};
@@ -1059,9 +1188,10 @@ mod tests {
     }
 
     /// Huge-лист от bootloader'а: translate читает 2М-страницу со
-    /// смещением, unmap честно отказывается.
+    /// смещением; частичный unmap расщепляет его (2026-12-09: раньше —
+    /// отказ).
     #[test]
-    fn huge_page_translate_reads_and_unmap_refuses() {
+    fn huge_page_translate_reads_and_partial_unmap_splits() {
         setup();
         let _arena = crate::test_support::arena_lock();
         let base = va_base(5);
@@ -1101,11 +1231,13 @@ mod tests {
             .expect("2М-лист обязан транслироваться");
         assert!(huge);
         assert_eq!(phys.as_usize(), 0x6000_0000 + 0x123_456);
-        assert_eq!(
-            vm.unmap(VirtualAddress::new(base), KB4),
-            Err(MapError::UnsupportedSize),
-            "частично разорвать 2М-лист нельзя"
-        );
+        let tables = vm.table_frames();
+        assert_eq!(vm.unmap(VirtualAddress::new(base), KB4).unwrap().as_usize(), 0x6000_0000);
+        assert_eq!(vm.table_frames(), tables + 1, "one page table for the split");
+        assert_eq!(vm.translate(VirtualAddress::new(base)), None);
+        let (phys, _flags, huge) = vm.probe(VirtualAddress::new(base + 0x123_456)).unwrap();
+        assert!(!huge);
+        assert_eq!(phys.as_usize(), 0x6000_0000 + 0x123_456, "the rest keeps its translation");
     }
 
     /// 1Г-лист (PDPT-PS — так bootloader строит HHDM-окно): probe читает
@@ -1162,6 +1294,8 @@ mod tests {
     /// Флаги: отрицательная кодировка MemoryFlags <-> PTE, полный круг.
     #[test]
     fn pte_flags_conversion_roundtrip() {
+        // WC decoding reads the PAT readiness other tests toggle.
+        let _arena = crate::test_support::arena_lock();
         // Политика W^X фиксируется unit-тестами system_types (for_rights);
         // здесь — механика перевода: все 16 комбинаций бит кодировки
         // обязаны переживать круг без потерь.
@@ -1335,5 +1469,204 @@ mod tests {
         }
         // Отдача: ровно один кадр — наш корень.
         assert_eq!(vm.teardown(), 1);
+    }
+
+    // ---------- 2 MiB leaves ----------
+
+    const MB2: usize = LARGE;
+
+    fn rw() -> MemoryFlags {
+        MemoryFlags::NO_EXEC
+    }
+
+    fn is_huge(vm: &X86Vm, va: usize) -> bool {
+        vm.probe(VirtualAddress::new(va)).unwrap().2
+    }
+
+    /// A framebuffer-sized mapping (8 MiB, aligned): four 2 MiB leaves
+    /// and two tables (PDPT, PD) against 2048 leaves in four page tables.
+    #[test]
+    fn aligned_map_uses_2m_leaves() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        let base = va_base(14);
+        let phys = 0x4000_0000;
+        let mut vm = X86Vm::empty();
+        let stats = vm.map_range(base, phys, 4 * MB2, to_pte_flags(rw()).bits(), true).unwrap();
+        assert_eq!(stats, MapStats { large: 4, small: 0, tables: 2 });
+        assert_eq!(vm.table_frames(), 2);
+        for off in [0, 0x1234, MB2 + 0x5000, 4 * MB2 - KB4] {
+            let (p, f, huge) = vm.probe(VirtualAddress::new(base + off)).unwrap();
+            assert!(huge);
+            assert_eq!(p.as_usize(), phys + off);
+            assert_eq!(f, rw());
+        }
+        assert_eq!(vm.translate(VirtualAddress::new(base + 4 * MB2)), None);
+
+        let mut small = X86Vm::empty();
+        let stats = small.map_range(base, phys, 4 * MB2, to_pte_flags(rw()).bits(), false).unwrap();
+        assert_eq!(stats, MapStats { large: 0, small: 2048, tables: 6 });
+        assert!(!is_huge(&small, base));
+        assert_eq!(vm.teardown(), 3, "root + PDPT + PD");
+        assert_eq!(small.teardown(), 7);
+    }
+
+    /// Unaligned ends take 4 KiB leaves, the aligned middle 2 MiB ones;
+    /// a frame off the 2 MiB grid relative to the VA takes 4 KiB all over.
+    #[test]
+    fn mixed_map_and_alignment_rules() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        let base = va_base(15);
+        let mut vm = X86Vm::empty();
+        let half = MB2 / 2;
+        let stats = vm.map_range(base + half, 0x4010_0000, 3 * MB2, to_pte_flags(rw()).bits(), true).unwrap();
+        assert_eq!(stats, MapStats { large: 2, small: 512, tables: 4 });
+        assert!(!is_huge(&vm, base + half));
+        assert!(is_huge(&vm, base + MB2));
+        assert!(is_huge(&vm, base + 2 * MB2 + 0x7000));
+        assert!(!is_huge(&vm, base + 3 * MB2));
+        assert_eq!(vm.translate(VirtualAddress::new(base + 3 * MB2 + half - KB4)).unwrap().0.as_usize(), 0x4010_0000 + 3 * MB2 - KB4);
+        assert_eq!(vm.translate(VirtualAddress::new(base + 3 * MB2 + half)), None);
+
+        let base = base + 8 * MB2;
+        let stats = vm.map_range(base, 0x4000_1000, MB2, to_pte_flags(rw()).bits(), true).unwrap();
+        assert_eq!((stats.large, stats.small), (0, 512), "frame off the grid");
+        // A slot holding a page table (emptied) keeps it: no memory for a re-map.
+        vm.unmap(VirtualAddress::new(base), MB2).unwrap();
+        let stats = vm.map_range(base, 0x4000_0000, MB2, to_pte_flags(rw()).bits(), true).unwrap();
+        assert_eq!(stats, MapStats { large: 0, small: 512, tables: 0 });
+    }
+
+    /// `map` through the trait picks the leaves itself; overlapping a
+    /// 2 MiB leaf is refused with nothing changed.
+    #[test]
+    fn map_over_a_large_leaf_is_refused() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        let base = va_base(16);
+        let mut vm = X86Vm::empty();
+        vm.map(VirtualAddress::new(base), PhysicalAddress::new(0x4000_0000), MB2, PageSize::Kb4, rw()).unwrap();
+        assert!(is_huge(&vm, base));
+        let tables = vm.table_frames();
+        assert_eq!(
+            vm.map(VirtualAddress::new(base - KB4), PhysicalAddress::new(0x5000_0000), 2 * KB4, PageSize::Kb4, rw()),
+            Err(MapError::AlreadyMapped)
+        );
+        assert_eq!(vm.translate(VirtualAddress::new(base - KB4)), None);
+        assert_eq!(vm.table_frames(), tables);
+    }
+
+    /// A partial unmap splits each 2 MiB leaf it cuts (at most two) and
+    /// leaves the rest translating as before; whole leaves just go.
+    #[test]
+    fn partial_unmap_splits_large_leaves() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        let base = va_base(17);
+        let phys = 0x4000_0000;
+        let mut vm = X86Vm::empty();
+        vm.map(VirtualAddress::new(base), PhysicalAddress::new(phys), 3 * MB2, PageSize::Kb4, rw()).unwrap();
+        let tables = vm.table_frames();
+        let first = vm.unmap(VirtualAddress::new(base + MB2 - KB4), 2 * KB4).unwrap();
+        assert_eq!(first.as_usize(), phys + MB2 - KB4);
+        assert_eq!(vm.table_frames(), tables + 2);
+        assert_eq!(vm.translate(VirtualAddress::new(base + MB2 - KB4)), None);
+        assert_eq!(vm.translate(VirtualAddress::new(base + MB2)), None);
+        for off in [0, MB2 - 2 * KB4, MB2 + KB4, 2 * MB2 - KB4] {
+            let (p, f, huge) = vm.probe(VirtualAddress::new(base + off)).unwrap();
+            assert!(!huge);
+            assert_eq!((p.as_usize(), f), (phys + off, rw()));
+        }
+        assert!(is_huge(&vm, base + 2 * MB2), "the third leaf is untouched");
+        // Unmap everything left: the split tables and the whole leaf.
+        vm.unmap(VirtualAddress::new(base), MB2 - KB4).unwrap();
+        vm.unmap(VirtualAddress::new(base + MB2 + KB4), 2 * MB2 - KB4).unwrap();
+        assert_eq!(vm.table_frames(), tables + 2, "a whole leaf needs no table");
+        assert_eq!(vm.translate(VirtualAddress::new(base + 2 * MB2)), None);
+        // Not mapped any more: refused, nothing changed.
+        assert_eq!(vm.unmap(VirtualAddress::new(base + 2 * MB2), KB4), Err(MapError::NotMapped));
+        assert_eq!(vm.teardown(), tables + 3);
+    }
+
+    /// No frame to split: `unmap` refuses with nothing changed,
+    /// `unmap_covering` drops the whole leaf.
+    #[test]
+    fn split_without_memory_refuses_or_widens() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        let base = va_base(18);
+        let mut vm = X86Vm::empty();
+        vm.map(VirtualAddress::new(base), PhysicalAddress::new(0x4000_0000), 2 * MB2, PageSize::Kb4, rw()).unwrap();
+        let a = alloc();
+        a.fail_after.store(a.issued_frames(), Ordering::Relaxed);
+        let refused = vm.unmap(VirtualAddress::new(base + KB4), KB4);
+        let refused_protect = vm.protect(VirtualAddress::new(base + KB4), KB4, flags_user_ro());
+        let widened = vm.unmap_covering(VirtualAddress::new(base + KB4), KB4);
+        a.fail_after.store(0, Ordering::Relaxed);
+        assert_eq!(refused, Err(MapError::OutOfMemory));
+        assert_eq!(refused_protect, Err(MapError::OutOfMemory));
+        assert_eq!(widened.unwrap().as_usize(), 0x4000_1000);
+        assert_eq!(vm.translate(VirtualAddress::new(base)), None, "the whole leaf went");
+        assert_eq!(vm.translate(VirtualAddress::new(base + MB2 - KB4)), None);
+        assert!(is_huge(&vm, base + MB2), "the next leaf stays");
+    }
+
+    /// protect: a whole leaf changes in place; a part splits; the memory
+    /// type (PAT included, bit 12 on the large leaf) survives both.
+    #[test]
+    fn protect_on_large_leaves() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        crate::pat::set_wc_ready_for_tests(true);
+        let base = va_base(19);
+        let mut vm = X86Vm::empty();
+        let wc = rw() | MemoryFlags::WRITE_COMBINE;
+        vm.map(VirtualAddress::new(base), PhysicalAddress::new(0x4000_0000), 2 * MB2, PageSize::Kb4, wc).unwrap();
+        // Mark the second leaf's PAT bit by hand: the type must ride
+        // through a split onto bit 7 of each 4 KiB leaf.
+        let pd = match unsafe { chunk_at(vm.root_phys(), base) } {
+            Chunk::Pd { pd, .. } => pd,
+            _ => unreachable!(),
+        };
+        unsafe { set(pd, ix(base + MB2, 2), get(pd, ix(base + MB2, 2)) | E_PAT_HUGE) };
+        let tables = vm.table_frames();
+        vm.protect(VirtualAddress::new(base), MB2, flags_user_ro()).unwrap();
+        assert!(is_huge(&vm, base), "a whole leaf stays one leaf");
+        assert_eq!(vm.translate(VirtualAddress::new(base + 0x3000)).unwrap().1, flags_user_ro() | MemoryFlags::WRITE_COMBINE);
+        vm.protect(VirtualAddress::new(base + MB2 + KB4), KB4, flags_user_ro()).unwrap();
+        assert_eq!(vm.table_frames(), tables + 1);
+        assert!(!is_huge(&vm, base + MB2));
+        let leaf = |va: usize| unsafe {
+            let Chunk::Pd { pde, .. } = chunk_at(vm.root_phys(), va) else { unreachable!() };
+            get((pde & ADDR_4K) as usize, ix(va, 3))
+        };
+        for va in [base + MB2, base + MB2 + KB4, base + 2 * MB2 - KB4] {
+            assert_eq!(leaf(va) & E_TYPE_4K, E_PAT_4K | (1 << 3), "PAT + PWT kept at {va:#x}");
+        }
+        assert_eq!(leaf(base + MB2 + KB4) & PageTableFlags::WRITABLE.bits(), 0);
+        assert_ne!(leaf(base + MB2) & PageTableFlags::WRITABLE.bits(), 0);
+        crate::pat::set_wc_ready_for_tests(false);
+    }
+
+    /// The PAT bit moves between bit 7 (4 KiB) and bit 12 (2 MiB); PS is
+    /// set only on the large form.
+    #[test]
+    fn large_and_small_attrs_round_trip() {
+        for bits in [0u64, E_PAT_4K, (1 << 3) | (1 << 4), E_TYPE_4K | (1 << 63) | 0b111] {
+            let large = large_attrs(bits);
+            assert_ne!(large & E_HUGE, 0);
+            assert_eq!(large & E_PAT_HUGE != 0, bits & E_PAT_4K != 0);
+            assert_eq!(small_attrs(large), bits);
+        }
+    }
+
+    /// The walker serves the kernel half too (the direct map's retype
+    /// reads the kernel root through it).
+    #[test]
+    fn walk_reads_the_kernel_half() {
+        setup();
+        assert_eq!(walk(crate::state::get().kernel_root, VirtualAddress::new(KERNEL_VA_BASE)), Err(MapError::NotMapped));
+        assert_eq!(walk(crate::state::get().kernel_root, VirtualAddress::new(0x0000_F000_0000_0000)), Err(MapError::OutOfRegion));
     }
 }

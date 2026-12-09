@@ -118,6 +118,10 @@ const PAGE_BYTES: usize = PageSize::Kb4.bytes();
 /// `MEM_UNMAP` возвращает за один заход под локом ячейки (2 МиБ).
 pub(crate) const ANON_BATCH: usize = 512;
 
+/// The span of a large leaf the arch pager may use (x86: 2 MiB); the
+/// batches of [`Syscall::unmap_range`] align to it.
+const LEAF_SPAN: usize = 2 << 20;
+
 /// `kinds`-слово `MEM_ANON`/`MEM_MOVE`: род первого капа (биты 0..8),
 /// род второго (8..16), остаток (16..).
 fn split_kinds(word: usize) -> Result<(CapKind, CapKind, usize), SysError> {
@@ -558,7 +562,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let mut freed = Vec::new();
         let mut at = va;
         while at < end {
-            let n = (end - at).min(batch_bytes);
+            // Batches end on a 2 MiB VA boundary, so none cuts a large
+            // leaf the range covers whole (a cut would split it: a table
+            // frame for nothing, and a refusal without one).
+            let cut = at.saturating_add(batch_bytes) & !(LEAF_SPAN - 1);
+            let n = if cut > at { cut.min(end) - at } else { (end - at).min(batch_bytes) };
             let orphans = {
                 let _serial = DERIVATION_LOCK.lock();
                 self.procs.with_process(owner, |p| {
@@ -1153,7 +1161,10 @@ fn unmap_backed_by<A: Arch>(p: &mut Process<A>, va: usize, len: usize, lo: usize
         match (ours, run) {
             (true, None) => run = Some(at),
             (false, Some(start)) => {
-                if p.unmap_user(VirtualAddress::new(start), at - start).is_ok() {
+                // Covering: a revoked range must not stay mapped for want
+                // of a frame to split a 2 MiB leaf (one leaf is one
+                // mapping of one range, so the whole leaf is ours).
+                if p.unmap_user_covering(VirtualAddress::new(start), at - start).is_ok() {
                     torn += 1;
                 }
                 run = None;

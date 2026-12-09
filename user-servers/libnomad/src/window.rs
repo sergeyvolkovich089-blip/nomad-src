@@ -125,6 +125,10 @@ fn self_pool() -> CapHandle {
     pool()
 }
 
+/// The span of the kernel's large leaf (x86: 2 MiB); windows this big
+/// or bigger start on it.
+const LARGE_SPAN: u64 = 2 << 20;
+
 /// The window manager itself: a bump frontier plus a free list, over
 /// the [`WindowSys`] seam.
 ///
@@ -159,32 +163,46 @@ impl<S: WindowSys> WindowManager<S> {
         }
     }
 
+    /// A span of `len` bytes. One of 2 MiB or more starts on a 2 MiB
+    /// boundary, so the kernel can map an aligned frame with 2 MiB leaves
+    /// (a framebuffer, a big buffer: one entry per 2 MiB instead of a
+    /// page table); the pieces cut off by the alignment go to the free
+    /// list for small windows.
     fn place(&mut self, len: u64) -> Result<u64, WindowError> {
+        let align = if len >= LARGE_SPAN { LARGE_SPAN } else { 4096 };
+        let up = |va: u64| (va + align - 1) & !(align - 1);
         // Best fit from the free list (exact match preferred; the list
         // is short, linear scan is the honest cost).
         let mut best: Option<usize> = None;
         let free = self.free.slots_mut();
-        for (i, (_, flen)) in free[..self.free_len].iter().enumerate() {
-            if *flen >= len && best.map(|b| free[b].1 > *flen).unwrap_or(true) {
+        for (i, &(fva, flen)) in free[..self.free_len].iter().enumerate() {
+            if up(fva) + len <= fva + flen && best.map(|b| free[b].1 > flen).unwrap_or(true) {
                 best = Some(i);
             }
         }
         if let Some(i) = best {
-            let (va, flen) = free[i];
-            if flen == len {
+            let (fva, flen) = free[i];
+            let va = up(fva);
+            let tail = (va + len, fva + flen - (va + len));
+            if va > fva {
+                free[i].1 = va - fva;
+            } else {
                 free[i] = free[self.free_len - 1];
                 self.free_len -= 1;
-            } else {
-                free[i].0 = va + len;
-                free[i].1 = flen - len;
+            }
+            if tail.1 > 0 {
+                self.release(tail.0, tail.1);
             }
             return Ok(va);
         }
-        if self.frontier + len > self.ceiling {
+        let va = up(self.frontier);
+        if va + len > self.ceiling {
             return Err(WindowError::Exhausted);
         }
-        let va = self.frontier;
-        self.frontier += len;
+        if va > self.frontier {
+            self.release(self.frontier, va - self.frontier);
+        }
+        self.frontier = va + len;
         Ok(va)
     }
 
@@ -409,6 +427,28 @@ mod tests {
         assert_eq!(order_for(2), 1);
         assert_eq!(order_for(3), 2);
         assert_eq!(order_for(5), 3);
+    }
+
+    /// Windows of 2 MiB or more start on 2 MiB (the kernel maps them
+    /// with large leaves); the skipped piece serves small windows.
+    #[test]
+    fn big_windows_are_2m_aligned() {
+        let mut w = WindowManager::new(FakeSys::new(), 0x1000_0000, 0x2000_0000);
+        let a = w.map_scratch(CapHandle(1), 1, Rights::READ).unwrap();
+        let big = w.map_scratch(CapHandle(2), 1024, Rights::READ).unwrap();
+        assert_eq!(big.va, 0x1020_0000);
+        assert_eq!(w.frontier(), 0x1060_0000);
+        let small = w.map_scratch(CapHandle(3), 2, Rights::READ).unwrap();
+        assert_eq!(small.va, a.va + 4096, "the gap before the big window is reused");
+        // A freed big window splits around an aligned start too.
+        w.unmap(big.va).unwrap();
+        let s = w.map_scratch(CapHandle(4), 1, Rights::READ).unwrap();
+        assert_eq!(s.va, 0x1000_3000, "best fit: the rest of the gap");
+        let again = w.map_scratch(CapHandle(5), 512, Rights::READ).unwrap();
+        assert_eq!(again.va % LARGE_SPAN, 0);
+        assert_eq!(again.va, 0x1020_0000);
+        let next = w.map_scratch(CapHandle(6), 512, Rights::READ).unwrap();
+        assert_eq!(next.va, 0x1040_0000, "the tail went back to the list");
     }
 
     #[test]

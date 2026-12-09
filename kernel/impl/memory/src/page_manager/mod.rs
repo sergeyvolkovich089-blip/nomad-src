@@ -124,8 +124,13 @@ impl SystemPager {
         if base >= end {
             return Err(InitError::NoUsableMemory);
         }
-        let phys_base = base;
-        let total_frames = (end - base) >> PAGE_SHIFT;
+        // LLFree aligns a block of order k on its frame number: the base
+        // rounds down to the largest block so order-k blocks are also
+        // physically aligned (a 2 MiB block on a 2 MiB boundary can take a
+        // 2 MiB leaf). The frames below the first Usable region stay
+        // allocated (Init::AllocAll) like any hole.
+        let phys_base = align_down(base, FRAME_SIZE << MAX_ORDER);
+        let total_frames = (end - phys_base) >> PAGE_SHIFT;
 
         reserved.sort_unstable_by_key(|s| s.start);
         let reserved: &'static [PhysSpan] = reserved;

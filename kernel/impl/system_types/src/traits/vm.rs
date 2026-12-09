@@ -182,7 +182,23 @@ pub unsafe trait VirtualMemory {
     ) -> Result<(), MapError>;
 
     /// Разорвать отображение диапазона `[virt, virt + len)`.
+    ///
+    /// The leaves may be larger than the caller's granule (x86: 2 MiB
+    /// leaves where `map` could use them). A range that covers such a
+    /// leaf in part splits it first; with no memory for that, the unmap
+    /// refuses (`OutOfMemory`) and changes nothing.
     fn unmap(&mut self, virt: VirtualAddress, len: usize) -> Result<PhysicalAddress, MapError>;
+
+    /// [`Self::unmap`] that never refuses for want of memory: a large
+    /// leaf the range covers in part goes whole when it cannot be split.
+    /// More is unmapped than asked, never less: for teardown paths that
+    /// must not leave a mapping behind (the revoke sweep, a rollback).
+    /// The caller's flush of `[virt, virt + len)` drops such a leaf from
+    /// every TLB (an invalidation of any address inside drops a large
+    /// entry whole).
+    fn unmap_covering(&mut self, virt: VirtualAddress, len: usize) -> Result<PhysicalAddress, MapError> {
+        self.unmap(virt, len)
+    }
 
     /// Трансляция виртуального адреса через таблицы страниц.
     fn translate(&self, virt: VirtualAddress) -> Option<(PhysicalAddress, MemoryFlags)>;

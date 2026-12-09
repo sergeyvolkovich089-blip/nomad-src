@@ -1654,6 +1654,20 @@ impl<A: Arch> Process<A> {
         Ok(phys)
     }
 
+    /// [`Self::unmap_user`] for the revoke sweep: never refuses for want
+    /// of a frame to split a large leaf, it drops the leaf whole
+    /// ([`VirtualMemory::unmap_covering`]). A revoked range must not stay
+    /// mapped.
+    pub fn unmap_user_covering(
+        &mut self,
+        va: VirtualAddress,
+        len: usize,
+    ) -> Result<PhysicalAddress, MapError> {
+        let phys = self.vm.unmap_covering(va, len)?;
+        self.vm.flush(va, len);
+        Ok(phys)
+    }
+
     /// `MEM_ANON`/`MEM_MOVE`: отобразить анонимные кадры `phys` подряд с
     /// `va` (writeback) и записать экстент за `owner`. Физически смежные
     /// кадры идут одним `map`. Отказ — снятие уже отображённого префикса:
@@ -1688,7 +1702,7 @@ impl<A: Arch> Process<A> {
             let at = VirtualAddress::new(va.as_usize() + i * page);
             if let Err(e) = self.vm.map(at, phys[i], (j - i) * page, PageSize::Kb4, flags) {
                 if i > 0 {
-                    let _ = self.vm.unmap(va, i * page);
+                    let _ = self.vm.unmap_covering(va, i * page);
                     self.vm.flush(va, i * page);
                 }
                 return Err(e);

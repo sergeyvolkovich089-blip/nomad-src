@@ -240,7 +240,7 @@ pub fn broadcast_flush_kernel(va: usize, len: usize) {
 fn broadcast(root: u64, va: usize, len: usize) {
     let (epoch, targets) = publish(my_cpu(), root, va, len);
     // Локальная инвалидация — ядро-отправитель мог само держать AS.
-    invlpg_range(va, len);
+    invalidate(root, va, len);
     // IPI only to the CPUs running this address space (2026-12-09; it
     // went to every online CPU for every unmap).
     if targets != 0 {
@@ -295,6 +295,53 @@ fn flush_everything() {
 /// Host tests: how many times a CPU fell back to a full flush.
 #[cfg(test)]
 static FULL_FLUSHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Above this many pages one flush of the whole address space beats an
+/// `invlpg` per page: each costs a few hundred cycles and the TLB holds
+/// a few thousand entries at most, so past ~64 pages the refill is the
+/// cheaper side (Linux draws the line at 33). An unmap of a large
+/// buffer or a revoke of a big mapping went page by page before.
+const INVLPG_CEILING: usize = 64;
+
+/// Drops this CPU's entries for `[va, va + len)` of `root`: page by page
+/// for a short range; past [`INVLPG_CEILING`], everything at once — a
+/// CR3 reload (non-global entries of the loaded root) when `root` is the
+/// one loaded here, the full flush (global entries too) for a kernel
+/// range. A user range of a root not loaded here has nothing to drop:
+/// the CR3 load that left it dropped its entries (and `invlpg` never
+/// reaches another root's entries anyway).
+fn invalidate(root: u64, va: usize, len: usize) {
+    let pages = ((va & 0xFFF) + len).div_ceil(0x1000);
+    if pages > INVLPG_CEILING {
+        if root == KERNEL_RANGE {
+            flush_everything();
+            return;
+        }
+        if active_root() == root {
+            reload_cr3();
+        }
+        return;
+    }
+    invlpg_range(va, len);
+}
+
+/// Reloads CR3 with its own value: the non-global entries of the loaded
+/// root go. The raw value keeps the PCID bits; bit 63 (no-flush) always
+/// reads as 0, so the reload flushes that PCID's entries.
+fn reload_cr3() {
+    #[cfg(not(test))]
+    // SAFETY: writing CR3 back with the value it holds changes no
+    // translation; only cached entries go.
+    unsafe {
+        core::arch::asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags));
+    }
+    #[cfg(test)]
+    CR3_RELOADS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Host tests: CR3 reloads by [`invalidate`].
+#[cfg(test)]
+static CR3_RELOADS: AtomicUsize = AtomicUsize::new(0);
 
 fn invlpg_range(va: usize, len: usize) {
     #[cfg(test)]
@@ -530,7 +577,7 @@ fn on_shootdown_ipi() {
             flush_everything();
         }
     } else if root == KERNEL_RANGE || active_root() == root {
-        invlpg_range(va, len);
+        invalidate(root, va, len);
     }
     stamp_applied(epoch);
 }
@@ -572,6 +619,8 @@ mod tests {
     /// проверки в ОДНОЙ функции: параллельные тесты делили бы GEN/APPLIED).
     #[test]
     fn shootdown_protocol_holds_invariants() {
+        // The VM tests' flushes publish into the same slot.
+        let _arena = crate::test_support::arena_lock();
         // 1. Публикация: чётное поколение, монотонность, поля слота.
         let g0 = publish_foreign(0x1000, 0x4000_0000, 0x1000);
         assert_eq!(g0 % 2, 0, "публикация — чётное поколение");
@@ -706,6 +755,25 @@ mod tests {
         assert!(shootdown_barrier());
         ONLINE.fetch_and(!2, Ordering::AcqRel);
         CUR_ROOT[1].store(0, Ordering::SeqCst);
+
+        // 13. Past the invlpg ceiling: one CR3 reload for the loaded
+        // root, nothing for another, a full flush for a kernel range;
+        // at the ceiling, page by page.
+        let (pages, reloads, full) = (
+            INVLPGS.load(Ordering::Acquire),
+            CR3_RELOADS.load(Ordering::Acquire),
+            FULL_FLUSHES.load(Ordering::Acquire),
+        );
+        CUR_ROOT[me].store(0x8000, Ordering::SeqCst);
+        broadcast_flush(0x8000, 0x4000_0000, (INVLPG_CEILING + 1) * 0x1000);
+        assert_eq!(CR3_RELOADS.load(Ordering::Acquire), reloads + 1);
+        broadcast_flush(0x9000, 0x4000_0000, 2 << 20);
+        assert_eq!(CR3_RELOADS.load(Ordering::Acquire), reloads + 1, "not loaded here");
+        broadcast_flush_kernel(0xFFFF_9000_0000_0000, 2 << 20);
+        assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 1);
+        broadcast_flush(0x8000, 0x4000_0000, INVLPG_CEILING * 0x1000);
+        assert_eq!(INVLPGS.load(Ordering::Acquire), pages + INVLPG_CEILING);
+        CUR_ROOT[me].store(0, Ordering::SeqCst);
     }
 
     /// Маска CR3-адресных бит: PCID/PCD/PWT отбрасываются.
