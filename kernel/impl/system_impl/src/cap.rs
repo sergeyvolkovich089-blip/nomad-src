@@ -679,7 +679,14 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 return Err(SysError::Cap(CapError::NotFound));
             }
             let result = self.procs.with_two_processes(ctx.proc, target, |from, to| {
-                resolve_with_rights::<A, O>(from, handle, kind, Rights::TRANSFER.union(rights))?;
+                // The handle must still name the object incremented above
+                // (its slot may have been reused in between).
+                if resolve_with_rights::<A, O>(from, handle, kind, Rights::TRANSFER.union(rights))?
+                    .0
+                    != object_id
+                {
+                    return Err(SysError::Cap(CapError::NotFound));
+                }
                 to.insert_reference_value::<O>(reference)
                     .map(|id| id.handle())
                     .map_err(SysError::Cap)
@@ -766,14 +773,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 // Фаза 3: перепроверить источник (между фазами ссылку могли
                 // уничтожить) и вставить ссылку на чужого владельца.
                 let inserted = self.procs.with_process(ctx.proc, |p| {
-                    let Some(r) = p.ref_cap::<O>(src) else {
-                        return Err(CapError::NotFound);
-                    };
-                    if !r.rights().contains(Rights::MINT) || !r.rights().contains(rights) {
-                        return Err(CapError::RightsMismatch);
-                    }
-                    let derived = r.derive(rights, badge);
-                    p.insert_reference_value::<O>(derived)
+                    insert_derived_if_same::<A, O>(p, src, object_id, rights, badge)
                 });
                 match inserted {
                     Ok(Ok(id)) => Ok(id.handle()),
@@ -1032,6 +1032,38 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 resolve_in_process::<A, O>(p, handle, kind, need)
             })?
     }
+}
+
+/// Phase 3 of a cross-process mint from a reference: re-check the
+/// source under the caller's cell lock and insert the derived reference.
+///
+/// The handle must still name the object phase 2 incremented: between
+/// the phases the reference may be destroyed and its table slot reused
+/// for another object of the same type. Inserting a reference to that
+/// other object would leave the first owner's count one too high (and
+/// the second one's one too low) — so a changed object is `NotFound`,
+/// and the caller rolls back its increment.
+fn insert_derived_if_same<A: Arch, O>(
+    p: &mut Process<A>,
+    src: CapId<O>,
+    object_id: usize,
+    rights: Rights,
+    badge: Option<usize>,
+) -> Result<CapId<O>, CapError>
+where
+    O: KernelObjectIndex + Referenceable + TypeRights,
+{
+    let Some(r) = p.ref_cap::<O>(src) else {
+        return Err(CapError::NotFound);
+    };
+    if r.object_id() != object_id {
+        return Err(CapError::NotFound);
+    }
+    if !r.rights().contains(Rights::MINT) || !r.rights().contains(rights) {
+        return Err(CapError::RightsMismatch);
+    }
+    let derived = r.derive(rights, badge);
+    p.insert_reference_value::<O>(derived)
 }
 
 // ---------- Ревокация по смерти владельца (kill-каскад, шаг 12) ----------
@@ -1553,6 +1585,82 @@ mod tests {
                 p.count_refs_by_object::<SyncKObj>(object_id)
             })
             .unwrap()
+    }
+
+    /// Bug 2026-12-09: phase 3 of a cross-process mint re-read the
+    /// handle but not the object behind it. A reference destroyed between
+    /// the phases and its slot reused for another object made phase 3
+    /// insert a reference to THAT object, while phase 2 had counted the
+    /// first one.
+    #[test]
+    fn mint_phase3_rejects_a_reused_ref_slot() {
+        type F = FrameRangeKObj;
+        const OTHER: usize = OBJ + 0x1000;
+        let c = setup();
+        let seed = |obj: usize| {
+            c.env
+                .procs
+                .with_process(c.pid, |p| p.insert_owned::<F>(CapabilityData::new(obj)).unwrap())
+                .unwrap()
+        };
+        let (a, b) = (seed(OBJ), seed(OTHER));
+        let other = c.env.procs.create(Process::new()).unwrap();
+        let grant = |owned: CapId<F>| {
+            c.env
+                .procs
+                .with_two_processes(c.pid, other, |from, to| {
+                    Process::grant_reference::<F>(owned, from, to, Rights::MAP.union(Rights::MINT), None)
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let count = |id: CapId<F>| ref_count_frame(&c, c.pid, id);
+        let src = grant(a);
+        // Phase 1 saw OBJ; then the ref dies and its slot names OTHER.
+        c.env
+            .procs
+            .with_process(other, |p| p.take_reference::<F>(src))
+            .unwrap()
+            .unwrap();
+        assert!(c.env.procs.decrement_source::<F>(OBJ));
+        // The slot is reused for a reference to OTHER.
+        let reused = grant(b);
+        c.env
+            .procs
+            .with_process(other, |p| {
+                let r = p.take_reference::<F>(reused).unwrap();
+                p.restore_reference::<F>(src.index(), r).unwrap();
+            })
+            .unwrap();
+        let (ca, cb) = (count(a), count(b));
+        let refs = |pid| {
+            c.env
+                .procs
+                .with_process_ref(pid, |p| {
+                    p.count_refs_by_object::<F>(OBJ) + p.count_refs_by_object::<F>(OTHER)
+                })
+                .unwrap()
+        };
+        let held = refs(other);
+        let r = c
+            .env
+            .procs
+            .with_process(other, |p| {
+                insert_derived_if_same::<MockArch, F>(p, src, OBJ, Rights::MAP, None)
+            })
+            .unwrap();
+        assert!(matches!(r, Err(CapError::NotFound)));
+        assert_eq!(refs(other), held, "nothing inserted");
+        assert_eq!((count(a), count(b)), (ca, cb));
+        // The same object still mints.
+        let r = c
+            .env
+            .procs
+            .with_process(other, |p| {
+                insert_derived_if_same::<MockArch, F>(p, src, OTHER, Rights::MAP, None)
+            })
+            .unwrap();
+        assert!(r.is_ok());
     }
 
     #[test]
