@@ -136,7 +136,7 @@ pub fn note_root(root: u64) {
 
 /// The root in each CPU's CR3, written right *after* the CR3 write
 /// ([`note_loaded`]); [`CUR_ROOT`] is written before it. Between the two
-/// a CPU still walks the old root: an eviction waits until neither
+/// a CPU still walks the old root: a retirement waits until neither
 /// names the dead one.
 static LOADED: [AtomicU64; MAX_CPUS] = {
     #[allow(clippy::declare_interior_mutable_const)]
@@ -318,29 +318,199 @@ fn broadcast(root: u64, space: Option<&AsTlb>, va: usize, len: usize) {
     }
 }
 
-/// Roots other CPUs must leave (2026-12-09). An idle CPU keeps the CR3
-/// of the last task it ran. When that address space dies on another
-/// CPU, its root and tables go back to the pool; a kernel walk on the
-/// idle CPU through a reused root would read garbage, and its current
-/// PCID would keep entries of freed tables. One pending eviction per
-/// CPU (0: none); the target takes it in [`on_shootdown_ipi`].
-static EVICT: [AtomicU64; MAX_CPUS] = {
+/// Dead roots (2026-12-09): an address space torn down on one CPU may
+/// still be in another CPU's CR3 — one mid-switch, or running the dying
+/// process's last thread in the kernel. Its root and tables must not go
+/// back to the pool while any CPU can walk them (a kernel walk through
+/// a reused root reads garbage; a PCID keeps entries of freed tables).
+///
+/// No CPU waits for that. [`retire_root`] lists the root here, publishes
+/// a request to the CPUs holding it and parks the frames with the
+/// request's epoch; a holder leaves for the kernel root when it takes
+/// the request ([`on_shootdown_ipi`], from the IPI, a syscall entry or
+/// the idle loop) and stamps the epoch; [`reap_retired`] frees the
+/// frames once every holder stamped it. An idle CPU never holds a user
+/// root ([`park_idle`]), so nothing waits on a CPU asleep in `hlt`.
+///
+/// Slots are scanned lock-free by the handler; 0 marks a free one.
+const DEAD_SLOTS: usize = 64;
+static DEAD: [AtomicU64; DEAD_SLOTS] = {
     #[allow(clippy::declare_interior_mutable_const)]
     const Z: AtomicU64 = AtomicU64::new(0);
-    [Z; MAX_CPUS]
+    [Z; DEAD_SLOTS]
 };
+/// Occupied [`DEAD`] slots (the handler's fast path).
+static DEAD_LIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// Evictions that ran out of budget (the caller leaked the tables).
-static EVICT_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+/// Frames of one retired address space, freed by [`reap_retired`].
+struct Retired {
+    epoch: usize,
+    root: u64,
+    frames: alloc::vec::Vec<usize>,
+    free: fn(usize),
+}
 
-/// Evictions that ran out of budget (diagnostics).
-pub fn evict_timeouts() -> usize {
-    EVICT_TIMEOUTS.load(Ordering::Acquire)
+static RETIRED: ksync::Mutex<alloc::vec::Vec<Retired>> = ksync::Mutex::new(alloc::vec::Vec::new());
+
+/// Retires the dead address space `root`: `frames` (its root and
+/// tables, physical addresses) go to `free` once no CPU can walk them.
+/// Never waits for another CPU. The caller already left `root` on this
+/// CPU and cleared its user half.
+pub fn retire_root(root: u64, frames: alloc::vec::Vec<usize>, free: fn(usize)) {
+    let root = root & 0x000F_FFFF_FFFF_F000;
+    let me = my_cpu();
+    if frames.is_empty() {
+        return;
+    }
+    // A slot first: a holder that sees the request below sees the slot.
+    if !claim_dead_slot(root) {
+        reap_retired();
+        if !claim_dead_slot(root) {
+            // Every slot is taken by a retirement still waiting: this
+            // one waits for its holders here instead (rare; correct).
+            let (epoch, targets) = publish_dead(me, root);
+            send(targets);
+            stamp_own(epoch);
+            while !confirmed(epoch) {
+                core::hint::spin_loop();
+            }
+            for f in frames {
+                free(f);
+            }
+            return;
+        }
+    }
+    let (epoch, targets) = publish_dead(me, root);
+    RETIRED.lock().push(Retired { epoch, root, frames, free });
+    send(targets);
+    stamp_own(epoch);
+    reap_retired();
+}
+
+fn claim_dead_slot(root: u64) -> bool {
+    for slot in &DEAD {
+        if slot.compare_exchange(0, root, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            DEAD_LIVE.fetch_add(1, Ordering::SeqCst);
+            return true;
+        }
+    }
+    false
+}
+
+fn release_dead_slot(root: u64) {
+    for slot in &DEAD {
+        if slot.compare_exchange(root, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            DEAD_LIVE.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+    }
+}
+
+/// A request naming the dead root, targeted at its holders: CR3 or the
+/// recorded root (a CPU mid-switch away from it still walks it).
+fn publish_dead(me: usize, root: u64) -> (usize, u64) {
+    let _guard = REQ_LOCK.lock();
+    let odd = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let targets = holders(me, root);
+    for cpu in 0..MAX_CPUS {
+        if targets & (1 << cpu) != 0 {
+            TARGETED_AT[cpu].fetch_max(odd + 1, Ordering::AcqRel);
+        }
+    }
+    REQ_ROOT.store(root, Ordering::Relaxed);
+    REQ_VA.store(0, Ordering::Relaxed);
+    REQ_LEN.store(0, Ordering::Relaxed);
+    REQ_ID.store(0, Ordering::Relaxed);
+    REQ_ASGEN.store(0, Ordering::Relaxed);
+    GEN.fetch_add(1, Ordering::AcqRel);
+    (odd + 1, targets)
+}
+
+#[cfg(not(test))]
+fn send(targets: u64) {
+    if targets != 0 {
+        let mask = [targets];
+        let _ = crate::apic::lapic().send_ipi(&mask, IrqId::new(TLB_VECTOR as u32));
+    }
+}
+
+#[cfg(test)]
+fn send(_targets: u64) {}
+
+/// The sender's own stamp, as in [`broadcast`].
+fn stamp_own(epoch: usize) {
+    let me = my_cpu();
+    if me < MAX_CPUS {
+        let seen = APPLIED[me].load(Ordering::Acquire);
+        if missed(seen, epoch) && owes(me, seen) {
+            flush_everything();
+        }
+        APPLIED[me].fetch_max(epoch, Ordering::AcqRel);
+    }
+}
+
+/// Frees the frames of every retired address space all its holders
+/// have left. Takes no lock it would wait for; called at points that
+/// hold none (syscall entry, idle loop, [`retire_root`]).
+pub fn reap_retired() {
+    if DEAD_LIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(mut list) = RETIRED.try_lock() else {
+        return;
+    };
+    let mut i = 0;
+    while i < list.len() {
+        if confirmed(list[i].epoch) {
+            let r = list.swap_remove(i);
+            for &f in &r.frames {
+                (r.free)(f);
+            }
+            release_dead_slot(r.root);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Address spaces retired and not yet freed (diagnostics).
+pub fn retired_pending() -> usize {
+    DEAD_LIVE.load(Ordering::Acquire)
+}
+
+/// Leaves a dead root for the kernel root (the handler, after reading
+/// a request: a request published after a slot was claimed is seen
+/// together with the slot).
+fn leave_dead_root() {
+    if DEAD_LIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let cur = active_root();
+    if cur == 0 {
+        return;
+    }
+    if DEAD.iter().any(|slot| slot.load(Ordering::Acquire) == cur) {
+        leave_to_kernel();
+    }
+}
+
+/// The idle loop, before `hlt`: an idle CPU holds no user root, so a
+/// retirement never waits on a sleeping CPU. Costs a CR3 write only
+/// when a user root is loaded.
+#[cfg(not(test))]
+pub fn park_idle() {
+    let kernel = crate::state::get().kernel_root as u64;
+    if active_root() != kernel {
+        leave_to_kernel();
+    }
 }
 
 /// Other online CPUs with `root` loaded now.
 fn holders(sender: usize, root: u64) -> u64 {
     let others = ONLINE.load(Ordering::Acquire) & !(1u64 << sender.min(63));
+    // Orders the caller's teardown before reading the roots (as in
+    // [`targets_for`]).
+    core::sync::atomic::fence(Ordering::SeqCst);
     let mut mask = 0;
     for cpu in 0..MAX_CPUS {
         if others & (1 << cpu) != 0
@@ -350,80 +520,6 @@ fn holders(sender: usize, root: u64) -> u64 {
         }
     }
     mask
-}
-
-/// Makes every other CPU that still has the dead address space `root`
-/// loaded switch to the kernel root. Called by teardown before the root
-/// and its tables go back to the pool; nobody loads `root` again (its
-/// process is gone), so once no CPU records it, none uses it — and the
-/// entries its PCID keeps are never used again either (the id dies).
-///
-/// Returns `false` when a CPU did not answer within the budget: the
-/// caller must not free the root or its tables (leak rather than let a
-/// live CR3 point into reused memory).
-pub fn evict_root(root: u64) -> bool {
-    let root = root & 0x000F_FFFF_FFFF_F000;
-    let me = my_cpu();
-    // The caller's writes (the zeroed user half) before the roots.
-    core::sync::atomic::fence(Ordering::SeqCst);
-    let mut pending = holders(me, root);
-    if pending == 0 {
-        return true;
-    }
-    let mut asked = 0u64;
-    // Spinners on kernel locks serve us while we wait (service_pending).
-    WAITERS.fetch_add(1, Ordering::AcqRel);
-    let mut budget = SPIN_BUDGET;
-    let done = loop {
-        asked |= pending;
-        for cpu in 0..MAX_CPUS {
-            if pending & (1 << cpu) != 0 {
-                // A slot taken by another eviction frees up: retry then.
-                let _ = EVICT[cpu].compare_exchange(0, root, Ordering::SeqCst, Ordering::SeqCst);
-            }
-        }
-        if budget == SPIN_BUDGET || budget % RESEND_EVERY == 0 {
-            resend(pending);
-        }
-        // Serve requests (and evictions) aimed at this CPU meanwhile.
-        on_shootdown_ipi();
-        pending = holders(me, root);
-        if pending == 0 {
-            break true;
-        }
-        if budget == 0 {
-            break false;
-        }
-        budget -= 1;
-        core::hint::spin_loop();
-    };
-    WAITERS.fetch_sub(1, Ordering::AcqRel);
-    // Take back what nobody took (a CPU may have left on its own after
-    // the last ask): once the root is freed it may come back as another
-    // address space's root, and a stale eviction would move a CPU off a
-    // live one.
-    for cpu in 0..MAX_CPUS {
-        if asked & (1 << cpu) != 0 {
-            let _ = EVICT[cpu].compare_exchange(root, 0, Ordering::SeqCst, Ordering::SeqCst);
-        }
-    }
-    if !done {
-        EVICT_TIMEOUTS.fetch_add(1, Ordering::AcqRel);
-    }
-    done
-}
-
-/// Takes this CPU's pending eviction: if the root it names is loaded
-/// here, switch to the kernel root.
-fn serve_eviction() {
-    let me = my_cpu();
-    if me >= MAX_CPUS || EVICT[me].load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let root = EVICT[me].swap(0, Ordering::SeqCst);
-    if root != 0 && active_root() == root {
-        leave_to_kernel();
-    }
 }
 
 #[cfg(not(test))]
@@ -668,6 +764,7 @@ pub fn confirmed(epoch: usize) -> bool {
 /// блок (диспетчер).
 pub fn quiesce() {
     on_shootdown_ipi();
+    reap_retired();
 }
 
 /// Число барьеров, ждущих прямо сейчас (взводит обслуживание в
@@ -752,10 +849,12 @@ impl IpiHandler for ShootdownIpi {
 /// publication returns without a stamp: the publisher's own IPI
 /// follows and runs this again.
 fn on_shootdown_ipi() {
-    serve_eviction();
     let Some((root, va, len, epoch, id, asgen)) = read_stable_request() else {
         return;
     };
+    // Before the stamp: a holder of a dead root leaves it, whichever
+    // request this is (the dead root's own may have been overwritten).
+    leave_dead_root();
     let me = my_cpu();
     let seen = if me < MAX_CPUS { APPLIED[me].load(Ordering::Acquire) } else { 0 };
     if epoch <= seen {
@@ -1145,75 +1244,70 @@ mod tests {
         LOADS.store(0, Ordering::Relaxed);
     }
 
-    /// Teardown on one CPU while another still has the dead root in CR3
-    /// (an idle CPU keeps the last task's): the other CPU leaves for the
-    /// kernel root before the tables are freed; a silent CPU makes the
-    /// eviction fail (the caller leaks the tables).
+    static FREED: std::sync::Mutex<alloc::vec::Vec<usize>> = std::sync::Mutex::new(alloc::vec::Vec::new());
+    fn record_free(f: usize) {
+        FREED.lock().unwrap().push(f);
+    }
+    fn freed(f: usize) -> bool {
+        FREED.lock().unwrap().contains(&f)
+    }
+
+    /// A retired root's frames wait for the CPUs holding it, without the
+    /// retiring CPU waiting: a holder leaves for the kernel root when it
+    /// takes the request, then the frames go; a CPU running another
+    /// root, or none of the dead one, is not waited for.
     #[test]
-    fn eviction_moves_idle_cpus_off_a_dead_root() {
+    fn retired_roots_wait_for_holders_without_spinning() {
         let _arena = crate::test_support::arena_lock();
         let _tlb = test_lock();
         const DEAD: u64 = 0x7_FFFF_0000_0000; // no arena root of a parallel vm test
-        // Nobody holds it: nothing to wait for.
-        assert!(evict_root(DEAD));
+        const OTHER: u64 = 0x7_FFFE_0000_0000;
+        // Nobody holds it: freed at once.
+        retire_root(DEAD, alloc::vec![0xA000, 0xB000], record_free);
+        assert!(freed(0xA000) && freed(0xB000));
+        assert_eq!(retired_pending(), 0);
 
-        // CPU 1 idles with the dead root loaded and answers IPIs.
+        // CPU 1 runs the dead root, CPU 2 another one.
         set_online(1);
+        set_online(2);
         CUR_ROOT[1].store(DEAD, Ordering::SeqCst);
-        LOADED[1].store(DEAD, Ordering::SeqCst);
-        let stop = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
-        let cpu1 = {
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                TEST_CPU.with(|c| c.set(1));
-                while !stop.load(Ordering::Acquire) {
-                    on_shootdown_ipi();
-                    std::thread::yield_now();
-                }
-            })
-        };
-        let before = evict_timeouts();
-        let mut ok = false;
-        for _ in 0..64 {
-            ok = evict_root(DEAD);
-            if ok {
-                break;
-            }
-        }
-        stop.store(true, Ordering::Release);
-        cpu1.join().unwrap();
-        assert!(ok, "CPU 1 left the dead root");
-        assert_eq!(CUR_ROOT[1].load(Ordering::SeqCst), TEST_KERNEL_ROOT);
-        assert_eq!(LOADED[1].load(Ordering::SeqCst), TEST_KERNEL_ROOT);
-        assert_eq!(EVICT[1].load(Ordering::SeqCst), 0);
-        let _ = before;
+        CUR_ROOT[2].store(OTHER, Ordering::SeqCst);
+        retire_root(DEAD, alloc::vec![0xC000], record_free);
+        assert!(!freed(0xC000), "CPU 1 has not left it yet");
+        assert_eq!(retired_pending(), 1);
+        reap_retired();
+        assert!(!freed(0xC000));
 
-        // An eviction never moves a CPU running another root.
-        CUR_ROOT[1].store(0x7_FFFE_0000_0000, Ordering::SeqCst);
-        EVICT[1].store(DEAD, Ordering::SeqCst);
+        // CPU 2 takes the request: not a holder, stays on its root.
+        TEST_CPU.with(|c| c.set(2));
+        on_shootdown_ipi();
+        assert_eq!(CUR_ROOT[2].load(Ordering::SeqCst), OTHER);
+        // CPU 1 takes it: leaves for the kernel root and stamps.
+        TEST_CPU.with(|c| c.set(1));
+        on_shootdown_ipi();
+        assert_eq!(CUR_ROOT[1].load(Ordering::SeqCst), TEST_KERNEL_ROOT);
+        TEST_CPU.with(|c| c.set(0));
+        reap_retired();
+        assert!(freed(0xC000), "every holder left: the frames go");
+        assert_eq!(retired_pending(), 0);
+
+        // Mid-switch: CUR_ROOT names the next root, CR3 (LOADED) still
+        // the dead one — still a holder.
+        CUR_ROOT[1].store(OTHER, Ordering::SeqCst);
+        LOADED[1].store(DEAD, Ordering::SeqCst);
+        retire_root(DEAD, alloc::vec![0xD000], record_free);
+        assert!(!freed(0xD000));
+        LOADED[1].store(OTHER, Ordering::SeqCst);
         TEST_CPU.with(|c| c.set(1));
         on_shootdown_ipi();
         TEST_CPU.with(|c| c.set(0));
-        assert_eq!(CUR_ROOT[1].load(Ordering::SeqCst), 0x7_FFFE_0000_0000);
-        assert_eq!(EVICT[1].load(Ordering::SeqCst), 0, "taken, ignored");
+        assert_eq!(CUR_ROOT[1].load(Ordering::SeqCst), OTHER, "switched away: not moved");
+        reap_retired();
+        assert!(freed(0xD000));
 
-        // Mid-switch: CUR_ROOT already names the next root, CR3 still
-        // holds the dead one — still a holder.
-        CUR_ROOT[1].store(0x7_FFFE_0000_0000, Ordering::SeqCst);
-        LOADED[1].store(DEAD, Ordering::SeqCst);
-        assert_eq!(holders(0, DEAD), 0b10);
-        LOADED[1].store(0x7_FFFE_0000_0000, Ordering::SeqCst);
-        assert_eq!(holders(0, DEAD), 0);
-
-        // A silent CPU: the budget runs out, the caller is told.
-        CUR_ROOT[1].store(DEAD, Ordering::SeqCst);
-        let timeouts = evict_timeouts();
-        assert!(!evict_root(DEAD));
-        assert_eq!(evict_timeouts(), timeouts + 1);
-        assert_eq!(WAITERS.load(Ordering::Acquire), 0);
-        assert_eq!(EVICT[1].load(Ordering::SeqCst), 0, "a timed-out ask is taken back");
-        ONLINE.fetch_and(!2, Ordering::AcqRel);
+        ONLINE.fetch_and(!6, Ordering::AcqRel);
         CUR_ROOT[1].store(0, Ordering::SeqCst);
+        CUR_ROOT[2].store(0, Ordering::SeqCst);
         LOADED[1].store(0, Ordering::SeqCst);
     }
 

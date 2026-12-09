@@ -445,30 +445,17 @@ impl X86Vm {
                 table[PageTableIndex::new(i as u16)].set_unused();
             }
         }
-        // 2.5 (2026-12-09) Another CPU may still have this root in CR3 —
-        //     an idle CPU keeps the last task's. It leaves for the kernel
-        //     root before the root and the tables go back to the pool; if
-        //     one does not answer in time, they leak instead.
-        if !crate::tlb::evict_root(self.root as u64) {
-            self.tables.clear();
-            self.root = 0;
-            self.adopted = true;
-            return 0;
-        }
-        // 3. Учтённые таблицы — пулу.
-        for f in self.tables.drain(..) {
-            // SAFETY: кадры сняты с этого же пула (map_page → alloc_range).
-            let _ = state::get().page_alloc.free_range(f, 0);
-            freed += 1;
-        }
-        // 4. Корень — пулу, если наш.
+        // 3. Tables and the root (if ours) go back to the pool once no
+        //    CPU can walk them (2026-12-09): another CPU may still have
+        //    this root in CR3 (mid-switch, or a thread of this process
+        //    in the kernel). Nobody waits: the frames wait for the
+        //    holders to leave (crate::tlb::retire_root).
+        let mut frames: Vec<usize> = self.tables.drain(..).map(|f| f.as_usize()).collect();
         if !self.adopted {
-            // SAFETY: корень выделен empty() из этого же пула.
-            let _ = state::get()
-                .page_alloc
-                .free_range(PhysicalAddress::new(self.root), 0);
-            freed += 1;
+            frames.push(self.root);
         }
+        freed += frames.len();
+        crate::tlb::retire_root(self.root as u64, frames, free_table_frame);
         // VM мёртв: root=0 — маркер (root_phys() больше недействителен),
         // дальнейшие входы teardown — no-op, double-free невозможен.
         self.root = 0;
@@ -928,6 +915,13 @@ unsafe impl VirtualMemory for X86Vm {
 }
 
 // ---------- Тесты (host): арена вместо физпамяти, см. test_support ----------
+
+/// Frees one page-table frame (a retired address space's root or table).
+fn free_table_frame(f: usize) {
+    // SAFETY: the frame came from this pool (empty/map_page) and no CPU
+    // can walk it any more (crate::tlb::retire_root).
+    let _ = state::get().page_alloc.free_range(PhysicalAddress::new(f), 0);
+}
 
 #[cfg(test)]
 mod tests {

@@ -863,6 +863,9 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
         // 2026-11-29: rflags=0x86, таймер взведён, доставки нет).
         // Точка подтверждения shootdown перед сном: запрос, чей IPI
         // пришёл при IF=0, применяется здесь (поздний — разбудит hlt).
+        // An idle CPU holds no user root (2026-12-09): a dead address
+        // space's frames never wait on a CPU asleep in hlt.
+        arch_x86::tlb::park_idle();
         arch_x86::tlb::quiesce();
         // Nothing to run: stop the tick, then sleep. `sti; hlt` in one
         // step — a wake landing after the pick above must end the halt.
