@@ -967,6 +967,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // Шлюз SMP: AP загрузчика начинают per-CPU init (п.18) — все
     // глобальные таблицы и IRQ-обвязка уже живут.
     SMP_GATE.store(1, Ordering::Release);
+    maybe_enable_heap_front();
     say(&alloc::format!(
         "nomad kernel: smp gate open ({} cpus)",
         CPU_COUNT.load(Ordering::Acquire)
@@ -1239,9 +1240,19 @@ fn ap_init(cpu: usize) -> ! {
     // dispatch_first (sti idle-цикла), гонок с рассинхроном нет: до sti
     // запросов к нему быть не может (broadcast шлёт только online-ядрам).
     arch_x86::tlb::set_online(cpu as u32);
+    maybe_enable_heap_front();
     // 8. Диспетчер (не возвращается): idle-континуация этого CPU.
     // SAFETY: все per-CPU структуры готовы; очередь cpu существует.
     unsafe { crate::dispatcher::dispatch_first(CpuId::new(cpu as u32)) }
+}
+
+/// The per-CPU heap front reads the CPU id from GS: turned on by the
+/// last CPU to come online (every per-CPU block is live by then).
+fn maybe_enable_heap_front() {
+    #[cfg(feature = "kernel-bin")]
+    if arch_x86::tlb::online_count() >= CPU_COUNT.load(Ordering::Acquire) as u64 {
+        memory_allocator::gallocator::enable_cpu_front(arch_x86::percpu::current_cpu);
+    }
 }
 
 /// TSC-частота для TimerShim::freq (делегирует apic::TSC_HZ).

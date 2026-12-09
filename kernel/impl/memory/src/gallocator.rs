@@ -62,6 +62,19 @@ unsafe impl Source for PagerSource {
 /// кадры из `ALLOCATOR`, а тот инициализируется только на старте ядра,
 /// поэтому любой тестовый бинарник, слинковавший этот крейт, получил бы
 /// SIGABRT на первой же аллокации.
+///
+/// 2026-12-09: small blocks go through a per-CPU front
+/// ([`crate::front::FrontHeap`]) before talc's single lock; it is off
+/// until [`enable_cpu_front`].
 #[cfg(feature = "kernel-heap")]
 #[global_allocator]
-pub static HEAP: TalcLock<Mutex<()>, PagerSource> = TalcLock::new(PagerSource);
+pub static HEAP: crate::front::FrontHeap<TalcLock<Mutex<()>, PagerSource>> =
+    crate::front::FrontHeap::new(TalcLock::new(PagerSource));
+
+/// Turns on the per-CPU heap front. `cpu` returns the current CPU and
+/// must work on every CPU that allocates from now on (call it once all
+/// CPUs' per-CPU blocks are live).
+#[cfg(feature = "kernel-heap")]
+pub fn enable_cpu_front(cpu: fn() -> usize) {
+    HEAP.enable(cpu);
+}
