@@ -90,6 +90,35 @@ impl DebugSink for SerialSink {
     }
 }
 
+/// Sink for fatal paths (exception dumps, kernel panic): never waits on
+/// the port lock for long. The CPU that faulted may itself hold it (a
+/// fault inside a log write), or another CPU may hold it and never let
+/// go: a dump stuck on that lock looked like a silent hang
+/// (2026-12-09). After a bounded wait the bytes go straight to the
+/// 16550 registers; a line may interleave with another CPU's output,
+/// which beats losing the panic.
+pub struct PanicSink;
+
+impl FmtWrite for PanicSink {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for _ in 0..PANIC_LOCK_TRIES {
+            if let Some(mut slot) = PORT.try_lock() {
+                match slot.as_mut().map(|p| p.write_str(s)) {
+                    Some(Ok(())) => {}
+                    _ => fallback_write(s.as_bytes()),
+                }
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        fallback_write(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// About a millisecond of spinning before a fatal path stops waiting.
+const PANIC_LOCK_TRIES: usize = 1 << 20;
+
 /// Глобальный serial ядра. Полон до кучи: boot-цепочка печатает баннер
 /// до ALLOCATOR.
 pub static SERIAL: SerialSink = SerialSink;

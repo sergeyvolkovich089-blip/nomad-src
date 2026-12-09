@@ -1777,7 +1777,7 @@ pub fn panic_print(msg: &str) -> ! {
 
 /// panic-handler ядра: сериализация PanicInfo в serial.
 pub fn panic_info(info: &PanicInfo) -> ! {
-    let mut sink = debug::SerialSink;
+    let mut sink = debug::PanicSink;
     let _ = writeln!(sink, "PANIC: {info}");
     crate::panic_screen::show(format_args!("{info}"));
     regs::halt()

@@ -453,7 +453,7 @@ extern "sysv64" fn fault_dump(frame: *mut FaultFrame, vector: u32) -> ! {
             // (контракт хука); на случай бага — честная паника.
         }
     }
-    let mut sink = crate::debug::SerialSink;
+    let mut sink = crate::debug::PanicSink;
     use core::fmt::Write;
     let _ = writeln!(
         sink,
@@ -467,7 +467,7 @@ extern "sysv64" fn fault_dump(frame: *mut FaultFrame, vector: u32) -> ! {
 extern "sysv64" fn irq_dump(frame: *mut FaultFrame) -> ! {
     // SAFETY: кадр построен ассемблером стаба.
     let f = unsafe { &*frame };
-    let mut sink = crate::debug::SerialSink;
+    let mut sink = crate::debug::PanicSink;
     use core::fmt::Write;
     let _ = writeln!(
         sink,
@@ -502,7 +502,7 @@ extern "sysv64" fn page_fault_handler(frame: *mut FaultFrame) {
         }
     }
 
-    let mut sink = crate::debug::SerialSink;
+    let mut sink = crate::debug::PanicSink;
     use core::fmt::Write;
 
     // Полигон 2026-12-06 (klsm EBR NULL-participant): адрес фолта (CR2),

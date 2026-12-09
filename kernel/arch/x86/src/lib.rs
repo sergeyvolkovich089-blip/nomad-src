@@ -77,7 +77,7 @@ pub mod vm;
 mod test_support;
 
 pub use context::Context;
-pub use debug::{SERIAL, SerialSink};
+pub use debug::{PanicSink, SERIAL, SerialSink};
 pub use ioport::{PORT_IO, X86PortIo};
 pub use usercopy::X86UserCopy;
 pub use vm::X86Vm;
