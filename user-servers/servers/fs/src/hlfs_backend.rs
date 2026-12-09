@@ -188,7 +188,9 @@ impl<D: BlockDevice> HlfsBackend<D> {
             // The mutation counter: the object head's generation (the
             // qid's version half). (`r#gen` — the field's name is a
             // reserved word in this crate's edition.)
-            version: u64::from(st.r#gen),
+            // Appends still in the volume's tail (hlfs::tail) change
+            // the content without a new generation yet: each counts.
+            version: u64::from(st.r#gen) | (u64::from(st.pending) << 32),
             // None — the ident is not committed: the zeros the wire's
             // decoder accepts (fail-closed, never a half-identity).
             ident: st.ident.unwrap_or([0u8; fs::FS_IDENT_SIZE]),
@@ -255,6 +257,15 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
         vol.read(node as u64, off, &mut out[..want])
             .map_err(Self::hlfs_err)?;
         Ok(want as u32)
+    }
+
+    /// The last handle closed: the file's append tail goes to the disk
+    /// (hlfs::tail; a later error would have no one to answer to, so
+    /// it is the volume's own poison word if the write failed).
+    fn release(&mut self, node: NodeId) {
+        if !self.read_only {
+            let _ = self.vol.borrow_mut().settle(node as u64);
+        }
     }
 
     fn write(&mut self, node: NodeId, off: u64, data: &[u8], now_ms: u64) -> Result<u32, FsError> {

@@ -261,7 +261,7 @@ fn create_write_read_roundtrip() {
     assert_eq!(vol.read_to_vec(oid_s, 0, small2.len() as u64).unwrap(), small2);
 
     // Перемонтаж: всё на месте, fsck2 цел.
-    let dev = vol.dev;
+    let dev = vol.into_device(); // хвосты дописывания — на диск
     let mut vol2 = Volume::mount(dev).expect("remount");
     let oid_s = vol2.lookup(1, b"small.txt").unwrap().oid;
     assert_eq!(

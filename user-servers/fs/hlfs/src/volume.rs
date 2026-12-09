@@ -105,6 +105,8 @@ pub struct StatOut {
     pub ver_cur: u32,
     pub ident: Option<[u8; 32]>, // None = не зафиксировано
     pub head_lba: u64,
+    /// Дописываний в хвосте с его последнего сброса (0 — хвоста нет).
+    pub pending: u32,
 }
 
 /// Отчёт `verify`: страницы и ошибки (8.4).
@@ -144,6 +146,10 @@ pub struct Volume<D: BlockDevice> {
     /// совпадении gen из таблицы объектов (застраховано от смены
     /// поколения). Мутация чистит кеш целиком.
     pub(crate) heads: Vec<(u64, u32, HeadRef)>,
+    /// Хвосты дописывания (спецификация 0.3, §4.8; `crate::tail`).
+    pub(crate) tails: alloc::collections::BTreeMap<u64, crate::tail::Tail>,
+    /// Байт во всех хвостах.
+    pub(crate) tail_bytes: usize,
 }
 
 /// Выбрать валидную копию с наибольшим поколением и вернуть её LBA.
@@ -221,6 +227,8 @@ impl<D: BlockDevice> Volume<D> {
             txn_undo: Vec::new(),
             group: None,
             heads: Vec::new(),
+            tails: alloc::collections::BTreeMap::new(),
+            tail_bytes: 0,
         })
     }
 
@@ -257,7 +265,9 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The device back (unmount without a checkpoint: what is durable
     /// is what the journal already committed).
-    pub fn into_device(self) -> D {
+    pub fn into_device(mut self) -> D {
+        // Хвосты дописывания — на диск, сколько получится.
+        let _ = self.settle_all();
         self.dev
     }
 
@@ -272,12 +282,14 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Голова объекта (fsck/утилиты).
     pub fn head_of(&mut self, oid: u64) -> HlfsResult<HeadRef> {
+        self.settle(oid)?;
         let oe = self.entry_of(oid)?;
         self.load_head(&oe)
     }
 
     /// Экстенты объекта (fsck/утилиты).
     pub fn extents_of(&mut self, oid: u64) -> HlfsResult<Vec<Extent>> {
+        self.settle(oid)?;
         let oe = self.entry_of(oid)?;
         let hr = self.load_head(&oe)?;
         Ok(match &hr {
@@ -437,7 +449,19 @@ impl<D: BlockDevice> Volume<D> {
         self.heads.clear();
     }
 
+    /// `stat` (§5) с учётом хвоста дописывания: размер — до его конца,
+    /// `pending` — дописываний в нём (версия меняется с каждым).
     pub fn stat(&mut self, oid: u64) -> HlfsResult<StatOut> {
+        let mut st = self.stat_stored(oid)?;
+        if let Some(end) = self.tail_end(oid) {
+            st.size = end;
+            st.pending = self.tail_appends(oid);
+        }
+        Ok(st)
+    }
+
+    /// `stat` того, что на диске.
+    pub(crate) fn stat_stored(&mut self, oid: u64) -> HlfsResult<StatOut> {
         let oe = self.entry_of(oid)?;
         let hr = self.load_head(&oe)?;
         let head_lba = oe.lba;
@@ -463,6 +487,7 @@ impl<D: BlockDevice> Volume<D> {
                 _ => None,
             },
             head_lba,
+            pending: 0,
         })
     }
 
@@ -565,7 +590,16 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Чтение файла в буфер (§5). Гранулярность ошибки — страница (ФТ-11).
+    /// С учётом хвоста дописывания (`crate::tail`).
     pub fn read(&mut self, oid: u64, off: u64, out: &mut [u8]) -> HlfsResult<()> {
+        if self.read_with_tail(oid, off, out)? {
+            return Ok(());
+        }
+        self.read_stored(oid, off, out)
+    }
+
+    /// Чтение того, что на диске.
+    pub(crate) fn read_stored(&mut self, oid: u64, off: u64, out: &mut [u8]) -> HlfsResult<()> {
         let oe = self.entry_of(oid)?;
         let hr = self.load_head(&oe)?;
         if hr.kind() != KIND_FILE {
@@ -723,6 +757,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Полная проверка целостности файла (scrub одной страницы нет, но для
     /// утилит): все страницы payload по всем экстентам.
     pub fn verify_file(&mut self, oid: u64) -> HlfsResult<VerifyReport> {
+        self.settle(oid)?;
         let oe = self.entry_of(oid)?;
         let hr = self.load_head(&oe)?;
         if hr.kind() != KIND_FILE {

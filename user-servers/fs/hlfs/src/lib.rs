@@ -32,4 +32,5 @@ pub mod journal;
 pub mod mkfs;
 pub mod ops;
 pub mod sip;
+pub mod tail;
 pub mod volume;

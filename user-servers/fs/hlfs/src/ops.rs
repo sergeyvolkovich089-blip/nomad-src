@@ -680,7 +680,9 @@ impl<D: BlockDevice> Volume<D> {
     /// нетронутые края затронутых прогонов копируются (COW), старые блоки
     /// освобождаются той же транзакцией (НФТ-3, I4). Новые блоки всегда
     /// выделяются до освобождения старых.
-    pub fn write(&mut self, oid: u64, off: u64, data: &[u8]) -> HlfsResult<()> {
+    /// Запись одной транзакцией, мимо хвоста (`crate::tail` зовёт её
+    /// для сброса и для записи не в конец).
+    pub(crate) fn write_direct(&mut self, oid: u64, off: u64, data: &[u8]) -> HlfsResult<()> {
         self.txn_begin();
         let r = self.write_inner(oid, off, data);
         self.txn_finish(r)
@@ -870,7 +872,9 @@ impl<D: BlockDevice> Volume<D> {
     pub fn remove_in(&mut self, dir_oid: u64, name: &[u8]) -> HlfsResult<u64> {
         self.txn_begin();
         let r = self.remove_in_inner(dir_oid, name);
-        self.txn_finish(r)
+        let removed = self.txn_finish(r)?;
+        self.drop_tail(removed);
+        Ok(removed)
     }
 
     fn remove_in_inner(&mut self, dir_oid: u64, name: &[u8]) -> HlfsResult<u64> {
@@ -1095,6 +1099,7 @@ impl<D: BlockDevice> Volume<D> {
     /// `commit` (§5, ЗВ-4 базовая форма): checkpoint журнала, поворот
     /// копии суперблока, состояние CLEAN.
     pub fn commit(&mut self) -> HlfsResult<()> {
+        self.settle_all()?;
         self.sb.mount_count = self.mount_count;
         Journal::checkpoint(&mut self.dev, &mut self.journal, &mut self.sb, &mut self.sb_rot)
     }
@@ -1115,6 +1120,9 @@ impl<D: BlockDevice> Volume<D> {
         if self.group.is_some() {
             return Err(HlfsError::Inval("group_begin внутри группы".into()));
         }
+        // Хвосты — до группы: сброс внутри неё откатился бы вместе с
+        // группой, а хвоста в памяти уже нет.
+        self.settle_all()?;
         self.group = Some(Group::default());
         self.txn_begin();
         Ok(())
