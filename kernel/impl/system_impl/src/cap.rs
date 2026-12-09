@@ -941,7 +941,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             // and refunded with its last pinned mapping.
             let orphan = self.orphan_of(ctx, object_id, pages);
             let sweep = self.unmap.sweep(object_id, system_types::unmap::Keep::Pinned, orphan);
-            let (_unmapped, fence) = self.unmap_sites(&sweep.torn);
+            let (_unmapped, fence) = self.unmap_sites(object_id, &sweep.torn);
             if !sweep.orphaned {
                 self.release_swept(object_id, fence).map_err(SysError::Frame)?;
                 if let Some(pages) = pages {

@@ -51,7 +51,7 @@ use system_types::traits::vm::SystemPageAllocator;
 use system_types::kobject::{AddressSpaceKObj, FrameRangeKObj, MemoryPoolKObj};
 use system_types::task::{cap_handle_index, CapId, Process};
 use system_types::traits::arch::Arch;
-use system_types::traits::vm::{MapError, MemoryFlags, PageSize, PhysicalAddress, VirtualAddress};
+use system_types::traits::vm::{MapError, MemoryFlags, PageSize, PhysicalAddress, VirtualAddress, VirtualMemory};
 use alloc::vec::Vec;
 
 use crate::abi::CapKind;
@@ -1039,7 +1039,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let _ = removed;
         // Вырывание захваченных мест из живых vspace + барьер shootdown
         // ВНЕ серий-лока деривации — держать его через барьер нельзя.
-        let (_unmapped, fence) = self.unmap_sites(&sweep.torn);
+        let (_unmapped, fence) = self.unmap_sites(object_id, &sweep.torn);
         if sweep.orphaned {
             // Released (and refunded) with its last pinned mapping.
             return Ok(0);
@@ -1097,23 +1097,33 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// подтверждение барьера: `Pending` — кадры только в карантин.
     pub(crate) fn unmap_sites(
         &self,
+        frame: usize,
         sites: &[system_types::unmap::MappingSite],
     ) -> (usize, system_types::frames::Fence) {
         let mut unmapped = 0;
+        // The swept records are gone from the registry, so between the
+        // sweep and here the holder may have unmapped a site and mapped
+        // something else at the same va (2026-12-09 bug: revoke tore that
+        // newer mapping out). Only pages that still map THIS range's
+        // memory are torn — checked and unmapped under the holder's cell
+        // lock, which every map of its space takes. No other cap can map
+        // this range's pages any more (owner taken, refs swept), so a
+        // page backed by them belongs to the swept mapping.
+        let range = self
+            .frames
+            .range_info(frame)
+            .map(|(base, pages, _)| (base.as_usize(), base.as_usize() + pages * PAGE_BYTES));
         for site in sites {
+            let Some((lo, hi)) = range else {
+                break;
+            };
             let Some(owner) = self.spaces.owner_of(site.space) else {
                 continue;
             };
-            let torn = self
+            unmapped += self
                 .procs
-                .with_process(owner, |p| {
-                    p.unmap_user(VirtualAddress::new(site.va), site.len)
-                })
-                .map(|r| r.is_ok())
-                .unwrap_or(false);
-            if torn {
-                unmapped += 1;
-            }
+                .with_process(owner, |p| unmap_backed_by(p, site.va, site.len, lo, hi))
+                .unwrap_or(0);
         }
         // Шаг 15: барьер shootdown — ВНЕ локов: все запрошенные
         // инвалидации применены чужими ядрами ДО возврата кадров пулу
@@ -1124,6 +1134,38 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let fence = crate::flush_barrier();
         (unmapped, fence)
     }
+}
+
+/// Unmaps the runs of `[va, va + len)` whose pages are backed by
+/// physical memory in `[lo, hi)`; other pages (unmapped, or a newer
+/// mapping of other memory) stay. Returns the number of runs torn.
+fn unmap_backed_by<A: Arch>(p: &mut Process<A>, va: usize, len: usize, lo: usize, hi: usize) -> usize {
+    let end = va.saturating_add(len);
+    let mut torn = 0;
+    let mut run: Option<usize> = None;
+    let mut at = va;
+    loop {
+        let ours = at < end
+            && p
+                .vm()
+                .translate(VirtualAddress::new(at))
+                .is_some_and(|(pa, _)| (lo..hi).contains(&pa.as_usize()));
+        match (ours, run) {
+            (true, None) => run = Some(at),
+            (false, Some(start)) => {
+                if p.unmap_user(VirtualAddress::new(start), at - start).is_ok() {
+                    torn += 1;
+                }
+                run = None;
+            }
+            _ => {}
+        }
+        if at >= end {
+            break;
+        }
+        at += PAGE_BYTES;
+    }
+    torn
 }
 
 #[cfg(test)]
@@ -1961,6 +2003,39 @@ mod tests {
         assert_eq!(sites[0].va, VA + len_of(0));
         assert_eq!(sites[0].len, len_of(2) - len_of(0));
         assert_eq!(c.vm.lock().entries.len(), 1, "в таблицах тоже остаток");
+    }
+
+    /// Bug 2026-12-09: revoke's teardown runs after the sweep took the
+    /// records, outside every lock. A holder that unmapped the site and
+    /// mapped other memory at the same va in between lost that newer
+    /// mapping. Only pages still backed by the swept range are torn.
+    #[test]
+    fn revoke_teardown_spares_a_newer_mapping_at_the_same_va() {
+        let c = setup();
+        let (_, first) = alloc_frame(&c, 1024, 1);
+        let (_, second) = alloc_frame(&c, 1024, 1);
+        let obj = frame_object_of(&c, first);
+        let map = |frame| {
+            ok(&c, abi::SYS_MEM_MAP, [frame, abi::CAP_KIND_OWNED, c.aspace, abi::CAP_KIND_OWNED, VA, rw()])
+        };
+        map(first);
+        let orphan = system_types::unmap::Orphan { frame: obj, group: None, pages: None };
+        let sweep = c.env.unmap.sweep(obj, Keep::Pinned, orphan);
+        assert_eq!(sweep.torn.len(), 1);
+        // The holder races the teardown: unmap, then map other memory.
+        ok(&c, abi::SYS_MEM_UNMAP, [c.aspace, abi::CAP_KIND_OWNED, VA, len_of(1), 0, 0]);
+        map(second);
+        let newer = c.vm.lock().entries.clone();
+        let (torn, _) = c.env.syscall().unmap_sites(obj, &sweep.torn);
+        assert_eq!(torn, 0);
+        assert_eq!(c.vm.lock().entries, newer, "the newer mapping survives");
+        // Without the race the swept mapping is torn.
+        ok(&c, abi::SYS_MEM_UNMAP, [c.aspace, abi::CAP_KIND_OWNED, VA, len_of(1), 0, 0]);
+        map(first);
+        let sweep = c.env.unmap.sweep(obj, Keep::Pinned, orphan);
+        let (torn, _) = c.env.syscall().unmap_sites(obj, &sweep.torn);
+        assert_eq!(torn, 1);
+        assert!(c.vm.lock().entries.is_empty());
     }
 
     /// CAP_DESTROY_OWNED при своих собственных мапах: sweep вырывает их
