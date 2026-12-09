@@ -46,7 +46,8 @@
 //! (не держать лок на время барьера), а не защитой от дедлока.
 
 use system_types::capability::{CapError, CapabilityData, Rights};
-use system_types::frames::FrameError;
+use system_types::frames::{FrameError, FrameTable};
+use system_types::traits::vm::SystemPageAllocator;
 use system_types::kobject::{AddressSpaceKObj, FrameRangeKObj, MemoryPoolKObj};
 use system_types::task::{cap_handle_index, CapId, Process};
 use system_types::traits::arch::Arch;
@@ -59,21 +60,55 @@ use crate::dispatch::{Syscall, SyscallCtx};
 use crate::syserr::SysError;
 use system_types::kobject::TaskGroupKObj;
 use system_types::task_group::{TG_QUOTA_MEM, TG_QUOTA_PROCS};
+use system_types::unmap::Keep;
 
-/// Splits `MEM_MAP`'s rights word: the rights, and the memory type the
-/// caller asks for (`None`: the range's own).
-fn map_word(word: usize) -> Result<(Rights, Option<system_types::frames::CacheAttr>), SysError> {
-    use crate::abi::{MAP_CACHE_DEFAULT, MAP_CACHE_SHIFT, MAP_CACHE_UC, MAP_CACHE_WC};
+/// `MEM_MAP`'s rights word, split.
+#[derive(Clone, Copy)]
+struct MapWord {
+    rights: Rights,
+    /// The memory type the caller asks for (`None`: the range's own).
+    cache: Option<system_types::frames::CacheAttr>,
+    /// [`crate::abi::MAP_PIN`].
+    pinned: bool,
+}
+
+/// Splits `MEM_MAP`'s rights word.
+fn map_word(word: usize) -> Result<MapWord, SysError> {
+    use crate::abi::{MAP_CACHE_DEFAULT, MAP_CACHE_MASK, MAP_CACHE_SHIFT, MAP_CACHE_UC, MAP_CACHE_WC, MAP_PIN};
     use system_types::frames::CacheAttr;
-    let word = word as u64;
-    let rights = rights_from_arg((word & u64::from(u32::MAX)) as usize)?;
-    let cache = match (word >> MAP_CACHE_SHIFT) as usize {
+    let known = u32::MAX as usize | MAP_CACHE_MASK << MAP_CACHE_SHIFT | MAP_PIN;
+    if word & !known != 0 {
+        return Err(SysError::BadArgument);
+    }
+    let rights = rights_from_arg(word & u32::MAX as usize)?;
+    let cache = match (word >> MAP_CACHE_SHIFT) & MAP_CACHE_MASK {
         MAP_CACHE_DEFAULT => None,
         MAP_CACHE_WC => Some(CacheAttr::Wc),
         MAP_CACHE_UC => Some(CacheAttr::Uc),
         _ => return Err(SysError::BadArgument),
     };
-    Ok((rights, cache))
+    Ok(MapWord { rights, cache, pinned: word & MAP_PIN != 0 })
+}
+
+/// Returns an orphaned range to its pool once nothing maps it
+/// (`after`: the TLB barrier of its last unmap) and its pages to the
+/// owner's group. A free function: the kill path has no `Syscall`.
+pub fn release_orphan<A: system_types::traits::arch::Arch>(
+    frames: &FrameTable,
+    pools: &system_types::pool::PoolTable,
+    pages: &dyn SystemPageAllocator,
+    groups: Option<&system_types::task_group::TaskGroupTable>,
+    orphan: &system_types::unmap::Orphan,
+    after: system_types::frames::Fence,
+) {
+    let direct = crate::ArchDirectMap::<A>::NEW;
+    let released = frames.release_after(pools, pages, &direct, orphan.frame, after);
+    frames.drain_deferred(pools, pages, &direct);
+    if released.is_ok()
+        && let (Some(groups), Some(group), Some(n)) = (groups, orphan.group, orphan.pages)
+    {
+        groups.refund(group, TG_QUOTA_MEM, n);
+    }
 }
 
 /// Гранулярность, в которой живут и кадры, и квоты пулов.
@@ -358,7 +393,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Самые дешёвые проверки первыми, до взятия локов.
         let frame_kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let space_kind = CapKind::from_arg(args[3]).ok_or(SysError::BadArgument)?;
-        let (rights, requested) = map_word(args[5])?;
+        let word = map_word(args[5])?;
         // A retype of pool memory waits for every CPU, so it runs outside
         // every lock and the map starts over afterwards. Once: a range
         // retyped again in between is someone else's race to win.
@@ -370,7 +405,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 // как в crate::cap). It also makes «not mapped anywhere →
                 // begin_retype» atomic against other maps of the range.
                 let _serial = DERIVATION_LOCK.lock();
-                match self.map_locked(ctx, args, rights, requested, frame_kind, space_kind, window)? {
+                match self.map_locked(ctx, args, word, frame_kind, space_kind, window)? {
                     None => return Ok(0),
                     Some(_) if retyped => return Err(SysError::Frame(FrameError::Busy)),
                     Some(plan) => plan,
@@ -391,13 +426,13 @@ impl<'a, A: Arch> Syscall<'a, A> {
         &self,
         ctx: &SyscallCtx<'a>,
         args: &[usize; 6],
-        rights: Rights,
-        requested: Option<system_types::frames::CacheAttr>,
+        word: MapWord,
         frame_kind: CapKind,
         space_kind: CapKind,
         window: Option<(usize, usize)>,
     ) -> Result<Option<(usize, system_types::frames::CacheAttr)>, SysError> {
         use system_types::frames::MapType;
+        let (rights, requested) = (word.rights, word.cache);
         // Оба капа принадлежат вызывающему — резолвятся под ОДНИМ локом ячейки.
         let (frame_obj, phys, pages, _, frame_rights) = self.frame_range(ctx, args[0], frame_kind, Rights::MAP)?;
         // A part of the cap's window (MEM_MAP_RANGE): pages from its start.
@@ -459,7 +494,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         })??;
         // Реестр (шаг 14): производная материализована — фиксируем место.
         // Ревокация снимет его sweep'ом из ЖИВОГО vspace держателя.
-        self.unmap.record(frame_obj, space_obj, args[4], len, frame_rights);
+        self.unmap.record_with(frame_obj, space_obj, args[4], len, frame_rights, word.pinned);
         Ok(None)
     }
 
@@ -524,15 +559,20 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let mut at = va;
         while at < end {
             let n = (end - at).min(batch_bytes);
-            {
+            let orphans = {
                 let _serial = DERIVATION_LOCK.lock();
                 self.procs.with_process(owner, |p| {
                     p.unmap_user_collect(VirtualAddress::new(at), n, &mut freed)
                 })??;
-                self.unmap.forget(space_obj, at, n);
-            }
+                self.unmap.forget(space_obj, at, n)
+            };
             let fence = crate::flush_barrier();
             self.release_anon(&freed, fence);
+            // The last mapping of a range whose owner is gone: its
+            // memory goes back now (`MAP_PIN`).
+            for o in &orphans {
+                release_orphan::<A>(self.frames, self.pools, self.pages, self.groups, o, fence);
+            }
             freed.clear();
             at += n;
         }
@@ -977,7 +1017,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         handle: usize,
     ) -> Result<usize, SysError> {
         let id = CapId::<FrameRangeKObj>::new(cap_handle_index(handle));
-        let (removed, object_id, pages, sites) = {
+        let (removed, object_id, pages, sweep) = {
             // Сериал деривации: захват записей реестра атомарен против
             // «map → запись» (MEM_MAP под тем же локом). Барьера внутри
             // нет — см. док-блок.
@@ -992,13 +1032,18 @@ impl<'a, A: Arch> Syscall<'a, A> {
             let pages = self.frames.range_info(object_id).map(|(_, p, _)| p as u64);
             // Sweep производных отображений ДО возврата кадров пулу:
             // записи изымаются здесь, вырывание и барьер — вне лока.
-            let sites = self.unmap.drain_frame(object_id);
-            (removed, object_id, pages, sites)
+            // Pinned mappings stay: the range is then an orphan.
+            let sweep = self.unmap.sweep(object_id, Keep::Pinned, self.orphan_of(ctx, object_id, pages));
+            (removed, object_id, pages, sweep)
         };
         let _ = removed;
         // Вырывание захваченных мест из живых vspace + барьер shootdown
         // ВНЕ серий-лока деривации — держать его через барьер нельзя.
-        let (_unmapped, fence) = self.unmap_sites(&sites);
+        let (_unmapped, fence) = self.unmap_sites(&sweep.torn);
+        if sweep.orphaned {
+            // Released (and refunded) with its last pinned mapping.
+            return Ok(0);
+        }
         // Память bootloader'а в пул не возвращается по определению, но
         // владение снято — для вызывающего это успех (`release_swept`).
         self.release_swept(object_id, fence).map_err(SysError::Frame)?;
@@ -1010,33 +1055,17 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(0)
     }
 
-    /// Sweep производных отображений диапазона (шаг 14): изъять записи
-    /// unmap-реестра и вырвать их из ЖИВЫХ vspace ДО возврата кадров пулу.
-    ///
-    /// Правка 2026-12-07 (барьер вне DERIVATION_LOCK): метод разнесён на
-    /// две фазы. Захват записей реестра (`UnmapRegistry::drain_frame`)
-    /// делает вызывающий ПОД серий-локом деривации — атомарно против
-    /// «map → запись» (MEM_MAP под тем же локом). Вырывание мест и
-    /// барьер shootdown ([`Self::unmap_sites`]) идут ПОСЛЕ отпускания
-    /// лока. Держать лок через барьер нельзя: тело сисколла исполняется
-    /// с IF=0 (SFMASK гасит IF на входе в syscall), и ядро, спинящее на
-    /// `DERIVATION_LOCK` в чужом MEM_MAP/MINT, не ответит на
-    /// shootdown-IPI — барьер выйдет по бюджету (~0,5 с), не дождавшись
-    /// его (полигонный таймаут `SPIN_BUDGET`). Порядок «серий-лок →
-    /// реестр (drain) → [ОТПУСТИТЬ] → ячейка процесса» инверсий не имеет.
-    /// Вызывается из `CAP_REVOKE` (фаза 2.5). Возврат — число снятых
-    /// отображений (диагностика) и подтверждение барьера (`Fence`).
-    ///
-    /// Мёртвый владелец AS и `NotMapped` — молча: в первом случае таблицы
-    /// разобраны teardown'ом (запись реестра всё равно дропнута
-    /// `forget_space` — здесь остаётся лишь гонка окна kill'а), во втором
-    /// держатель успел снять отображение сам — оба сходятся в ноль.
-    /// Живой же держатель получит фолт при следующем обращении к странице —
-    /// это семантика отзыва (seL4: доступ после revoke = fault, гасит
-    /// фолт-контракт п.6, задача-жертва реится).
-    pub(crate) fn unmap_derived(&self, object_id: usize) -> (usize, system_types::frames::Fence) {
-        let sites = self.unmap.drain_frame(object_id);
-        self.unmap_sites(&sites)
+
+    /// The [`Orphan`](system_types::unmap::Orphan) record of a range the
+    /// caller is giving up: its pages go back to the caller's group.
+    pub(crate) fn orphan_of(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        object_id: usize,
+        pages: Option<u64>,
+    ) -> system_types::unmap::Orphan {
+        let group = self.procs.with_process_ref(ctx.proc, |p| p.group()).ok().flatten();
+        system_types::unmap::Orphan { frame: object_id, group, pages }
     }
 
     /// Вернуть диапазон в пул после sweep'а его отображений (revoke,
@@ -1063,7 +1092,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
 
     /// Вырывание уже захваченных мест sweep'а из ЖИВЫХ vspace +
     /// барьер shootdown. ВНЕ серий-лока деривации и прочих локов
-    /// (см. [`Self::unmap_derived`]); мёртвый владелец AS и `NotMapped`
+    /// (sweep `UnmapRegistry::sweep`); мёртвый владелец AS и `NotMapped`
     /// — молча. Возврат — число снятых отображений (диагностика) и
     /// подтверждение барьера: `Pending` — кадры только в карантин.
     pub(crate) fn unmap_sites(

@@ -362,9 +362,13 @@ fn teardown_dead_impl<A>(
                         // этого AS перестают означать что-либо (см.
                         // `UnmapRegistry::forget_space`). Идемпотентно, как
                         // release выше; вырывать отображения не надо — их нет.
+                        // `MAP_PIN` (2026-12-09): ranges whose owner is
+                        // gone and whose last mapping lived here come back
+                        // after the teardown below.
+                        let mut orphans = alloc::vec::Vec::new();
                         if let Some(unmap) = crate::boot::UNMAP.get() {
                             for oid in dead_as.iter() {
-                                unmap.forget_space(*oid);
+                                orphans.extend(unmap.forget_space(*oid));
                             }
                         }
                         // Шаг 12 (ревокация REF, план §3.3): мёртвый
@@ -408,6 +412,11 @@ fn teardown_dead_impl<A>(
                             "kill: процесс {:?} — AS разобран, {} кадров пулу",
                             owner, freed
                         );
+                        // Its own frame ranges (rings, buffers): they used to
+                        // stay allocated forever. Ranges others still map
+                        // become orphans; the rest go back now.
+                        orphans.extend(dead_frames(&gone, procs));
+                        release_orphans(&orphans);
                         drop(gone); // owned-капы дропнуты
                         }
                         Err(e) => crate::boot::trace(&alloc::format!(
@@ -465,6 +474,63 @@ fn release_dead_anon<P: Arch>(gone: &mut system_types::task::Process<P>) -> usiz
         t.refund(g, TG_QUOTA_MEM, n);
     }
     count
+}
+
+/// The frame ranges a dead process owned: references to them are
+/// revoked (no new mappings), every mapping still recorded keeps its
+/// range alive as an orphan ([`system_types::unmap::Keep::All`]).
+/// Returns the ranges nothing maps — the caller releases them. A range
+/// a device still DMAs into stays allocated (the old behaviour).
+fn dead_frames<P: Arch>(
+    gone: &system_types::task::Process<P>,
+    procs: &system_types::process_table::ProcessTable<P>,
+) -> alloc::vec::Vec<system_types::unmap::Orphan> {
+    use system_types::kobject::FrameRangeKObj;
+    use system_types::unmap::{Keep, Orphan};
+    let mut free = alloc::vec::Vec::new();
+    let (Some(unmap), Some(frames)) = (crate::boot::UNMAP.get(), crate::boot::FRAMES.get()) else {
+        return free;
+    };
+    let dma = crate::boot::DMA.get();
+    let group = gone.group();
+    for oid in gone.owned_object_ids::<FrameRangeKObj>() {
+        if dma.is_some_and(|d| d.mappings.maps_frame(oid)) {
+            continue;
+        }
+        let _ = revoke_refs_of_dead_owner(procs, FrameRangeKObj::OBJID, oid);
+        let pages = frames.range_info(oid).map(|(_, p, _)| p as u64);
+        let orphan = Orphan { frame: oid, group, pages };
+        let orphaned = unmap.sweep(oid, Keep::All, orphan).orphaned;
+        ktrace!("kill: frame {oid:#x} pages={pages:?} orphaned={orphaned}");
+        if !orphaned {
+            free.push(orphan);
+        }
+    }
+    free
+}
+
+/// Returns ranges nothing maps any more to their pools. No barrier:
+/// their last mappings were in address spaces already torn down (no
+/// task runs there — the `release_dead_anon` argument).
+fn release_orphans(orphans: &[system_types::unmap::Orphan]) {
+    let (Some(frames), Some(pools), Some(uf)) = (
+        crate::boot::FRAMES.get(),
+        crate::boot::POOLS.get(),
+        crate::boot::USER_FRAMES.get(),
+    ) else {
+        return;
+    };
+    let groups = crate::boot::TASK_GROUPS.get();
+    for o in orphans {
+        system_impl::mem::release_orphan::<arch_x86::X86_64>(
+            frames,
+            pools,
+            uf,
+            groups,
+            o,
+            system_types::frames::Fence::Done,
+        );
+    }
 }
 
 /// Разбор owned-каналов и sync-объектов умершего процесса (см. вызов).

@@ -231,6 +231,16 @@ impl DmaTable {
         *self.slots.lock(index)?
     }
 
+    /// Does any live DMA mapping use the range? A device may still
+    /// write it: its frames must not go back to a pool.
+    pub fn maps_frame(&self, frame_obj: usize) -> bool {
+        let mut found = false;
+        self.slots.for_each_live(|g| {
+            found |= g.as_ref().is_some_and(|r| r.frame_obj == frame_obj);
+        });
+        found
+    }
+
     /// Есть ли живая мапа пары (устройство, кадр) — предпроверка
     /// `DMA_MAP` до аллокации IOVA.
     pub fn has_pair(&self, device_obj: usize, frame_obj: usize) -> bool {

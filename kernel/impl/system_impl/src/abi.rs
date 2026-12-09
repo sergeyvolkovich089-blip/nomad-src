@@ -729,8 +729,9 @@ pub const CAP_KIND_REF: usize = 1;
 /// Бейдж не передан: нулевой бейдж неотличим от отсутствия.
 pub const NO_BADGE: usize = 0;
 
-/// `MEM_MAP`'s rights word carries the rights in bits 0..32 and the
-/// requested memory type in bits 32..34; nothing above.
+/// `MEM_MAP`'s rights word carries the rights in bits 0..32, the
+/// requested memory type in bits 32..34 and [`MAP_PIN`] in bit 34;
+/// nothing above.
 pub const MAP_CACHE_SHIFT: u32 = 32;
 /// The range's own type (pool memory: writeback; a seeded range: its
 /// res_desc attribute).
@@ -739,6 +740,15 @@ pub const MAP_CACHE_DEFAULT: usize = 0;
 pub const MAP_CACHE_WC: usize = 1;
 /// Uncacheable.
 pub const MAP_CACHE_UC: usize = 2;
+/// Mask of the memory-type field (bits 32..34).
+pub const MAP_CACHE_MASK: usize = 0b11;
+/// Bit 34 of `MEM_MAP`'s rights word: pin the mapping. A pinned mapping
+/// outlives the range owner's revoke, destroy and death — the range
+/// becomes an orphan and returns to its pool (and its pages to the
+/// owner's group) when the mapper unmaps it or dies. For a server that
+/// maps a client's memory for a whole session (the session ring): the
+/// client cannot pull the pages out from under it and crash it.
+pub const MAP_PIN: usize = 1 << 34;
 
 /// Единственный поддерживаемый срок в `SLEEP_WAIT` — «ждать вечно».
 ///

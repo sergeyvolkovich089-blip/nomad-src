@@ -935,10 +935,18 @@ impl<'a, A: Arch> Syscall<'a, A> {
             // Sweep производных отображений: захват записей реестра + фазы
             // вырывания и возврата кадров — ВНЕ серий-лока (барьер).
             // Неподтверждённый барьер — кадры в карантин (`release_swept`).
-            let (_unmapped, fence) = self.unmap_derived(object_id);
-            self.release_swept(object_id, fence).map_err(SysError::Frame)?;
-            if let Some(pages) = pages {
-                self.group_refund_of_proc(ctx.proc, TG_QUOTA_MEM, pages);
+            // `MAP_PIN` (2026-12-09): pinned mappings outlive the revoke —
+            // a server reading a client's ring must not fault because the
+            // client took it back. The range is then an orphan, released
+            // and refunded with its last pinned mapping.
+            let orphan = self.orphan_of(ctx, object_id, pages);
+            let sweep = self.unmap.sweep(object_id, system_types::unmap::Keep::Pinned, orphan);
+            let (_unmapped, fence) = self.unmap_sites(&sweep.torn);
+            if !sweep.orphaned {
+                self.release_swept(object_id, fence).map_err(SysError::Frame)?;
+                if let Some(pages) = pages {
+                    self.group_refund_of_proc(ctx.proc, TG_QUOTA_MEM, pages);
+                }
             }
         }
         if O::OBJID == ChannelKObj::OBJID {
@@ -2082,6 +2090,47 @@ mod tests {
         assert!(c.vm.lock().entries.is_empty(), "AS посредника не тронуто");
         assert_eq!(c.env.pools.available(pool_obj), Some(1024));
         assert_eq!(c.env.unmap.total(), 0);
+    }
+
+    /// `MAP_PIN`: a pinned mapping in a foreign AS outlives the owner's
+    /// revoke (the server keeps reading the client's ring); the range is
+    /// an orphan until that mapping goes, then frames and quota return.
+    #[test]
+    fn revoke_keeps_pinned_foreign_mapping_until_it_is_unmapped() {
+        let c = setup();
+        let (pool_obj, frame) = alloc_frame(&c, 1);
+        let (server_vm, server_as) = {
+            let (vm, state) = crate::mock::MockVm::new(0);
+            let pid = c.env.procs.create(Process::with_vm(vm)).unwrap();
+            let obj = c.env.register_aspace(pid);
+            (state, seed_as_cap(&c, obj))
+        };
+        let pinned = rw() | abi::MAP_PIN;
+        assert_eq!(
+            ok(&c, abi::SYS_MEM_MAP, [frame, abi::CAP_KIND_OWNED, server_as, abi::CAP_KIND_OWNED, UVA, pinned]),
+            0
+        );
+        assert_eq!(map_own(&c, frame, abi::CAP_KIND_OWNED, UVA2, rw()), 0);
+        assert_eq!(ok(&c, abi::SYS_CAP_REVOKE, [frame, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(server_vm.lock().entries.len(), 1, "the pinned mapping stays");
+        assert!(c.vm.lock().entries.is_empty(), "the owner's own unpinned mapping is torn");
+        assert_eq!(c.env.pools.available(pool_obj), Some(1022), "frames stay out of the pool");
+        // The mapper lets go: the orphan returns.
+        ok(&c, abi::SYS_MEM_UNMAP, [server_as, abi::CAP_KIND_OWNED, UVA, 8192, 0, 0]);
+        assert!(server_vm.lock().entries.is_empty());
+        assert_eq!(c.env.pools.available(pool_obj), Some(1024), "frames and quota are back");
+        assert_eq!(c.env.unmap.total(), 0);
+    }
+
+    /// Unknown bits above `MAP_PIN` are refused.
+    #[test]
+    fn map_word_refuses_unknown_bits() {
+        let c = setup();
+        let (_pool, frame) = alloc_frame(&c, 0);
+        assert_eq!(
+            err(&c, abi::SYS_MEM_MAP, [frame, abi::CAP_KIND_OWNED, c.aspace, abi::CAP_KIND_OWNED, UVA, rw() | 1 << 35]),
+            code::BAD_ARGUMENT
+        );
     }
 
     /// Seed-диапазон MMIO (immortal): отзыв живому снимает отображения,
