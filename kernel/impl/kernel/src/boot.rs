@@ -478,6 +478,13 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // блок вечен (static).
     unsafe { regs::load_gs_base(cpu0_block as *const _ as usize) };
 
+    // 6.6 PCID (2026-12-09): an address-space switch keeps the TLB of
+    //     recently run spaces. Per-CPU block first (slots are per CPU),
+    //     before any user address space is loaded.
+    // SAFETY: BSP, interrupts off, kernel root loaded.
+    unsafe { arch_x86::pcid::init_cpu(true, true) };
+    say(&alloc::format!("nomad kernel: tlb: {}", arch_x86::pcid::describe()));
+
     // 7. GDT/TSS, IDT, syscall-вход.
     gdt::init(boot_stack_top());
     // TSS CPU0 в per-CPU наборе (set_rsp0 адресует по GS):
@@ -1184,6 +1191,9 @@ fn ap_init(cpu: usize) -> ! {
     let block = arch_x86::percpu::init(cpu);
     // SAFETY: прерывания выключены; блок вечен.
     unsafe { regs::load_gs_base(block as *const _ as usize) };
+    // 1.5 PCID as the BSP chose (crate arch_x86::pcid).
+    // SAFETY: interrupts off, per-CPU block loaded, kernel root.
+    unsafe { arch_x86::pcid::init_cpu(false, true) };
 
     // 2. GDT/TSS этого CPU (rsp0 = idle-стек AP до первого dispatch).
     let idle_stack = idle_stack_of(CpuId::new(cpu as u32));

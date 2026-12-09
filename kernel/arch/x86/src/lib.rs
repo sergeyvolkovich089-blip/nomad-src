@@ -68,6 +68,7 @@ pub mod regs;
 pub mod rng;
 pub mod state;
 pub mod syscall;
+pub mod pcid;
 pub mod tlb;
 pub mod usercopy;
 pub mod vm;

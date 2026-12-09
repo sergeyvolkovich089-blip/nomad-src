@@ -60,6 +60,7 @@ use x86_64::VirtAddr;
 
 use system_types::traits::irq::{IpiHandler, IrqId, LocalIntc as _};
 
+use crate::pcid::AsTlb;
 use crate::regs;
 
 /// Вектор IPI shootdown: под WAKE (0xFB), рядом с таймером (0x40).
@@ -91,12 +92,19 @@ static REQ_ROOT: AtomicU64 = AtomicU64::new(0);
 /// Диапазон запроса.
 static REQ_VA: AtomicU64 = AtomicU64::new(0);
 static REQ_LEN: AtomicU64 = AtomicU64::new(0);
+/// The request's address space ([`AsTlb`] id; 0 for a kernel range) and
+/// the generation it advanced that address space to (PCID bookkeeping).
+static REQ_ID: AtomicU64 = AtomicU64::new(0);
+static REQ_ASGEN: AtomicU64 = AtomicU64::new(0);
 
 /// The root each CPU has loaded (2026-12-09, targeted shootdown):
 /// written before every CR3 load ([`note_root`]). Without PCID a CR3
 /// load drops every non-global entry, so a CPU whose root differs from
 /// a request's holds nothing of that address space — it needs neither
-/// the IPI nor a stamp for it.
+/// the IPI nor a stamp for it. With PCID it may still hold entries
+/// under a PCID that is not loaded; the address space's generation,
+/// advanced before the roots are read, makes its next load flush them
+/// (see [`crate::pcid`]).
 static CUR_ROOT: [AtomicU64; MAX_CPUS] = {
     #[allow(clippy::declare_interior_mutable_const)]
     const Z: AtomicU64 = AtomicU64::new(0);
@@ -151,7 +159,7 @@ pub fn set_online(cpu: u32) {
 ///
 /// Host-тесты: GS-блока нет — 0 (BSP): online-маска по умолчанию = {BSP},
 /// широковещание уходит в «никому», барьер проходит мгновенно.
-fn my_cpu() -> usize {
+pub(crate) fn my_cpu() -> usize {
     #[cfg(test)]
     {
         0
@@ -178,10 +186,13 @@ fn active_root() -> u64 {
 /// Заполнить слот и опубликовать запрос; вернуть чётный `epoch`.
 /// Издатели сериализованы `REQ_LOCK` (см. структуру): поля пишутся под
 /// нечётным поколением, публикация — чётным.
-fn publish(sender: usize, root: u64, va: usize, len: usize) -> (usize, u64) {
+fn publish(sender: usize, root: u64, space: Option<&AsTlb>, va: usize, len: usize) -> (usize, u64, u64) {
     let _guard = REQ_LOCK.lock();
     let odd = GEN.fetch_add(1, Ordering::AcqRel) + 1; // нечётное: запись
     debug_assert!(odd & 1 == 1, "поколение записи обязано быть нечётным");
+    // The address space's generation moves before the roots are read
+    // (PCID: a CPU loading it after this flushes its old entries).
+    let asgen = space.map_or(0, AsTlb::advance);
     let targets = targets_for(sender, root);
     for cpu in 0..MAX_CPUS {
         if targets & (1 << cpu) != 0 {
@@ -191,9 +202,11 @@ fn publish(sender: usize, root: u64, va: usize, len: usize) -> (usize, u64) {
     REQ_ROOT.store(root, Ordering::Relaxed);
     REQ_VA.store(va as u64, Ordering::Relaxed);
     REQ_LEN.store(len as u64, Ordering::Relaxed);
+    REQ_ID.store(space.map_or(0, AsTlb::id), Ordering::Relaxed);
+    REQ_ASGEN.store(asgen, Ordering::Relaxed);
     // Публикация: чётное — стабильно.
     GEN.fetch_add(1, Ordering::AcqRel);
-    (odd + 1, targets)
+    (odd + 1, targets, asgen)
 }
 
 /// The CPUs a request must reach: every other online CPU for a kernel
@@ -221,8 +234,8 @@ fn targets_for(sender: usize, root: u64) -> u64 {
 ///
 /// Не ждёт завершения — барьер отдельный ([`shootdown_barrier`]),
 /// ВНЕ локов, перед возвратом кадров пулу.
-pub fn broadcast_flush(root: u64, va: usize, len: usize) {
-    broadcast(root & 0x000F_FFFF_FFFF_F000, va, len);
+pub fn broadcast_flush(root: u64, space: &AsTlb, va: usize, len: usize) {
+    broadcast(root & 0x000F_FFFF_FFFF_F000, Some(space), va, len);
 }
 
 /// The request's root for a kernel range (the shared upper half, such
@@ -234,13 +247,21 @@ const KERNEL_RANGE: u64 = 1;
 /// entries for `[va, va + len)`, global ones included (`invlpg` ignores
 /// the G bit).
 pub fn broadcast_flush_kernel(va: usize, len: usize) {
-    broadcast(KERNEL_RANGE, va, len);
+    broadcast(KERNEL_RANGE, None, va, len);
 }
 
-fn broadcast(root: u64, va: usize, len: usize) {
-    let (epoch, targets) = publish(my_cpu(), root, va, len);
+fn broadcast(root: u64, space: Option<&AsTlb>, va: usize, len: usize) {
+    let (epoch, targets, asgen) = publish(my_cpu(), root, space, va, len);
     // Локальная инвалидация — ядро-отправитель мог само держать AS.
+    // With PCID the local pass reaches only the loaded PCID: the
+    // bookkeeping says which (another PCID of this address space is
+    // behind its generation now and flushes on its next load). Above the
+    // ceiling `invalidate` reloads CR3, which flushes the loaded PCID.
     invalidate(root, va, len);
+    match space {
+        Some(space) => crate::pcid::applied(space.id(), asgen),
+        None => crate::pcid::kernel_range_done(),
+    }
     // IPI only to the CPUs running this address space (2026-12-09; it
     // went to every online CPU for every unmap).
     if targets != 0 {
@@ -273,6 +294,12 @@ fn missed(seen: usize, epoch: usize) -> bool {
 
 /// Drops every TLB entry of this CPU, global ones included.
 fn flush_everything() {
+    if crate::pcid::enabled() {
+        crate::pcid::flush_all_contexts();
+        #[cfg(test)]
+        FULL_FLUSHES.fetch_add(1, Ordering::AcqRel);
+        return;
+    }
     #[cfg(not(test))]
     {
         use x86_64::registers::control::{Cr4, Cr4Flags};
@@ -563,7 +590,7 @@ impl IpiHandler for ShootdownIpi {
 /// publication returns without a stamp: the publisher's own IPI
 /// follows and runs this again.
 fn on_shootdown_ipi() {
-    let Some((root, va, len, epoch)) = read_stable_request() else {
+    let Some((root, va, len, epoch, id, asgen)) = read_stable_request() else {
         return;
     };
     let me = my_cpu();
@@ -576,8 +603,12 @@ fn on_shootdown_ipi() {
         if owes(me, seen) {
             flush_everything();
         }
-    } else if root == KERNEL_RANGE || active_root() == root {
+    } else if root == KERNEL_RANGE {
         invalidate(root, va, len);
+        crate::pcid::kernel_range_done();
+    } else if active_root() == root {
+        invalidate(root, va, len);
+        crate::pcid::applied(id, asgen);
     }
     stamp_applied(epoch);
 }
@@ -585,7 +616,7 @@ fn on_shootdown_ipi() {
 /// Стабильный (чётный) запрос либо None — запись в полёте/запросов не
 /// было. A seqlock read: the generation is checked again after the
 /// fields, so they all belong to the request it names.
-fn read_stable_request() -> Option<(u64, usize, usize, usize)> {
+fn read_stable_request() -> Option<(u64, usize, usize, usize, u64, u64)> {
     let epoch = GEN.load(Ordering::Acquire);
     if epoch == 0 || epoch & 1 == 1 {
         return None;
@@ -593,7 +624,9 @@ fn read_stable_request() -> Option<(u64, usize, usize, usize)> {
     let root = REQ_ROOT.load(Ordering::Acquire);
     let va = REQ_VA.load(Ordering::Acquire) as usize;
     let len = REQ_LEN.load(Ordering::Acquire) as usize;
-    (GEN.load(Ordering::Acquire) == epoch).then_some((root, va, len, epoch))
+    let id = REQ_ID.load(Ordering::Acquire);
+    let asgen = REQ_ASGEN.load(Ordering::Acquire);
+    (GEN.load(Ordering::Acquire) == epoch).then_some((root, va, len, epoch, id, asgen))
 }
 
 /// Штамп применённого поколения: монотонный (`fetch_max`) — a stamp
@@ -612,7 +645,7 @@ mod tests {
     /// A publication by a CPU other than this test's (the sender is
     /// offline, so CPU 0 is a target as the real receivers would be).
     fn publish_foreign(root: u64, va: usize, len: usize) -> usize {
-        publish(63, root, va, len).0
+        publish(63, root, None, va, len).0
     }
 
     /// Протокол shootdown без железа (глобалы теста — последовательные
@@ -633,7 +666,7 @@ mod tests {
         let req = read_stable_request();
         assert_eq!(
             req,
-            Some((0x2000, 0x5000_0000, 0x2000, g1)),
+            Some((0x2000, 0x5000_0000, 0x2000, g1, 0, 0)),
             "стабильный запрос читается целиком"
         );
         GEN.store(g1 + 1, Ordering::Release); // имитация записи в полёте
@@ -744,11 +777,11 @@ mod tests {
         // quarantine pass; once CPU1 runs the root, it is waited for.
         set_online(1);
         CUR_ROOT[1].store(0x7000, Ordering::SeqCst);
-        let (quiet, targets) = publish(0, 0x6000, 0x1234_0000, 0x1000);
+        let (quiet, targets, _) = publish(0, 0x6000, None, 0x1234_0000, 0x1000);
         assert_eq!(targets, 0, "nobody else runs root 0x6000");
         assert!(shootdown_barrier(), "a silent CPU on another AS is not waited for");
         assert!(confirmed(quiet));
-        let (_busy, targets) = publish(0, 0x7000, 0x1235_0000, 0x1000);
+        let (_busy, targets, _) = publish(0, 0x7000, None, 0x1235_0000, 0x1000);
         assert_eq!(targets, 0b10, "CPU1 runs root 0x7000");
         assert!(!shootdown_barrier(), "CPU1 owes this one");
         APPLIED[1].fetch_max(GEN.load(Ordering::Acquire), Ordering::AcqRel);
@@ -765,13 +798,14 @@ mod tests {
             FULL_FLUSHES.load(Ordering::Acquire),
         );
         CUR_ROOT[me].store(0x8000, Ordering::SeqCst);
-        broadcast_flush(0x8000, 0x4000_0000, (INVLPG_CEILING + 1) * 0x1000);
+        let space = crate::pcid::AsTlb::new();
+        broadcast_flush(0x8000, &space, 0x4000_0000, (INVLPG_CEILING + 1) * 0x1000);
         assert_eq!(CR3_RELOADS.load(Ordering::Acquire), reloads + 1);
-        broadcast_flush(0x9000, 0x4000_0000, 2 << 20);
+        broadcast_flush(0x9000, &space, 0x4000_0000, 2 << 20);
         assert_eq!(CR3_RELOADS.load(Ordering::Acquire), reloads + 1, "not loaded here");
         broadcast_flush_kernel(0xFFFF_9000_0000_0000, 2 << 20);
         assert_eq!(FULL_FLUSHES.load(Ordering::Acquire), full + 1);
-        broadcast_flush(0x8000, 0x4000_0000, INVLPG_CEILING * 0x1000);
+        broadcast_flush(0x8000, &space, 0x4000_0000, INVLPG_CEILING * 0x1000);
         assert_eq!(INVLPGS.load(Ordering::Acquire), pages + INVLPG_CEILING);
         CUR_ROOT[me].store(0, Ordering::SeqCst);
     }

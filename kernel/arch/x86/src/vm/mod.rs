@@ -334,6 +334,9 @@ pub struct X86Vm {
     /// невозможен; unmap таблицы НЕ возвращает (пустые безвредны, запись
     /// в учёте остаётся).
     tables: Vec<PhysicalAddress>,
+    /// TLB identity (PCID slots, shootdown generations): never reused,
+    /// so a root freed and taken again starts with no stale entries.
+    tlb: crate::pcid::AsTlb,
 }
 
 impl X86Vm {
@@ -368,6 +371,7 @@ impl X86Vm {
             root: root.as_usize(),
             adopted: false,
             tables: Vec::new(),
+            tlb: crate::pcid::AsTlb::new(),
         })
     }
 
@@ -379,6 +383,7 @@ impl X86Vm {
             root: cr3,
             adopted: true,
             tables: Vec::new(),
+            tlb: crate::pcid::AsTlb::new(),
         }
     }
 
@@ -426,8 +431,11 @@ impl X86Vm {
         if Self::current_cr3() == self.root {
             // SAFETY: kernel_root — валидный вечный корень (boot-протокол);
             // верхняя половина идентична нашей — ядро продолжает исполнение.
-            unsafe { crate::regs::write_cr3(state::get().kernel_root) };
+            unsafe { crate::pcid::load_kernel(state::get().kernel_root) };
         }
+        // This CPU's PCID slot is free again; other CPUs recycle theirs
+        // with a flush (the id never comes back).
+        crate::pcid::forget(&self.tlb);
         // 2. Юзерская половина корня в ноль (записи [0..256)).
         // SAFETY: корень — живой кадр этого VM; пишет владелец AS
         // (контракт: мутации под локом процесса — kill-путь и есть он).
@@ -842,13 +850,14 @@ unsafe impl VirtualMemory for X86Vm {
     /// A 2 MiB leaf leaves the TLB on an `invlpg` of any address inside
     /// it, so the walk over the range covers large leaves too.
     fn flush(&mut self, virt: VirtualAddress, len: usize) {
-        crate::tlb::broadcast_flush(self.root as u64, virt.as_usize(), len);
+        crate::tlb::broadcast_flush(self.root as u64, &self.tlb, virt.as_usize(), len);
     }
 
     fn set_as_current(&self) {
         // SAFETY: корень принадлежит этому VM; переключение — точка свитча
         // диспетчера, другого исполняющегося AS на CPU в этот момент нет.
-        unsafe { crate::regs::write_cr3(self.root) };
+        // PCID (2026-12-09): a fresh slot of this AS loads without a flush.
+        unsafe { crate::pcid::load_user(self.root, &self.tlb) };
     }
 
     /// Шаг 24 (MEM_PROTECT, номер 35): смена прав НА МЕСТЕ. Предпроверка

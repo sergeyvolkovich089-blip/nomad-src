@@ -3,9 +3,7 @@
 //! MSR в x86_64 0.15 — типизированные структуры; сисколл-MSR (STAR/LSTAR/
 //! SFMASK/KernelGsBase/Efer) живут в [`crate::syscall`].
 
-use x86_64::PhysAddr;
-use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr3Flags, Cr4, Cr4Flags};
-use x86_64::structures::paging::{PhysFrame, Size4KiB};
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr4, Cr4Flags};
 
 /// Нормализовать управляющие регистры AP к BSP-набору (шаг-15-фикс).
 ///
@@ -53,20 +51,16 @@ pub fn read_cr3() -> usize {
     Cr3::read().0.start_address().as_u64() as usize
 }
 
-/// Загрузить CR3 (переключение адресного пространства).
+/// Load the kernel root (PCID 0 when PCID is on). User address spaces
+/// load through [`crate::pcid::load_user`] (`X86Vm::set_as_current`).
 ///
 /// # Safety
-/// Вызывающий гарантирует, что корень валиден и принадлежит задаче,
-/// которую диспетчер собирается исполнить.
+/// `root_phys` is the kernel root.
 #[inline]
 pub unsafe fn write_cr3(root_phys: usize) {
-    // SAFETY: контракт вызывающего (владелец корня и точка свитча).
-    let frame = PhysFrame::<Size4KiB>::from_start_address(PhysAddr::new(root_phys as u64))
-        .expect("корень не выровнен на 4К");
-    // Targeted shootdowns read which root each CPU runs (2026-12-09).
-    crate::tlb::note_root(root_phys as u64);
-    // SAFETY: контракт вызывающего (владелец корня и точка свитча).
-    unsafe { Cr3::write(frame, Cr3Flags::empty()) };
+    assert!(root_phys & 0xFFF == 0, "корень не выровнен на 4К");
+    // SAFETY: the caller's contract.
+    unsafe { crate::pcid::load_kernel(root_phys) };
 }
 
 /// Останов ядра: `hlt` в цикле (проснуться может только NMI/SMI — после
