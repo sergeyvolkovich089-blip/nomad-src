@@ -8,10 +8,11 @@
 //!   `SYS_MEM_MAP`) оперирует страницами 4К. Крупные листы (2М/1Г от
 //!   bootloader'а) `translate` читает корректно, а `unmap`/`map` отвергает:
 //!   частично разорвать крупный лист нельзя.
-//! * [`map`](VirtualMemory::map) атомарен: страницы создаются однопроходно,
-//!   созданные промежуточные таблицы регистрируются, при любом отказе
-//!   записи снимаются, кадры возвращаются аллокатору — таблицы остаются
-//!   ровно в исходном состоянии.
+//! * [`map`](VirtualMemory::map) атомарен в три прохода: проверить, что
+//!   все цели свободны, и посчитать недостающие таблицы; взять кадры под
+//!   них (несвязанными: отказ — вернуть, никто их не видел); записать.
+//!   Отказ любого прохода не меняет таблиц (2026-12-09: прежний
+//!   однопроходный откат оставлял листы в уже существовавших таблицах).
 //! * Промежуточные таблицы при unmap НЕ освобождаются (пустые безвредны),
 //!   но УЧТЕНЫ (`tables`) и возвращаются пулу разом — [`X86Vm::teardown`]
 //!   из kill-каскада (п.10, шаг 11): kernel-стек и XSAVE-кадр задачи
@@ -41,7 +42,7 @@ use system_types::traits::vm::{
     MapError, MemoryFlags, PageSize, PhysicalAddress, VirtualAddress, VirtualMemory,
 };
 use x86_64::structures::paging::{Page, PageTable, PageTableFlags, PageTableIndex, Size4KiB};
-use x86_64::{PhysAddr, VirtAddr};
+use x86_64::VirtAddr;
 
 use crate::state;
 
@@ -158,11 +159,109 @@ unsafe fn level_entry(cur: usize, idx: PageTableIndex) -> LevelEntry {
     }
 }
 
-/// Снятые при map промежуточные таблицы: для отката.
-struct CreatedTable {
-    parent_phys: usize,
-    index: PageTableIndex,
-    frame: PhysicalAddress,
+// ---------- Raw entries ----------
+//
+// The map path reads and writes entries as raw words: one 8-byte store
+// per entry, so the MMU never sees half of one.
+
+/// Present.
+const E_PRESENT: u64 = 1;
+/// PS on a PDPT/PD entry: the entry is a leaf (1 GiB / 2 MiB).
+const E_HUGE: u64 = 1 << 7;
+/// Frame of a table or a 4 KiB leaf.
+const ADDR_4K: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// A 2 MiB leaf's span (one PD entry).
+pub const LARGE: usize = 1 << 21;
+const SMALL: usize = 1 << 12;
+
+/// Index of `va` in the table of `level` (0 = PML4 .. 3 = PT).
+const fn ix(va: usize, level: usize) -> usize {
+    (va >> (39 - 9 * level)) & 511
+}
+
+/// The end of the 2 MiB chunk that holds `va`, capped at `end`.
+fn chunk_end(va: usize, end: usize) -> usize {
+    ((va | (LARGE - 1)) + 1).min(end)
+}
+
+/// Entry `i` of the table at `table`.
+///
+/// # Safety
+/// `table` is a live table frame (see [`table_at`]).
+unsafe fn get(table: usize, i: usize) -> u64 {
+    // SAFETY: caller's contract; the index is < 512.
+    unsafe { table_at(table).cast::<u64>().add(i).read_volatile() }
+}
+
+/// Writes entry `i` of the table at `table` (one 8-byte store).
+///
+/// # Safety
+/// `table` is a live table frame of this address space, written by its
+/// owner (mutations run under the process lock).
+unsafe fn set(table: usize, i: usize, value: u64) {
+    // SAFETY: caller's contract; the index is < 512.
+    unsafe { table_at(table).cast::<u64>().add(i).write_volatile(value) }
+}
+
+/// What sits at a 2 MiB chunk of the user half.
+#[derive(Clone, Copy)]
+enum Chunk {
+    /// No PD on the path yet (`pdpt_missing`: no PDPT either).
+    NoPd { pdpt_missing: bool },
+    /// A 1 GiB leaf covers it.
+    Giant,
+    /// The PD's entry for the chunk is `pde`.
+    Pd { pde: u64 },
+}
+
+/// Finds the PD entry for `va` under `root` without changing anything.
+///
+/// # Safety
+/// `root` is a live root; `va` is below [`USER_VA_LIMIT`].
+unsafe fn chunk_at(root: usize, va: usize) -> Chunk {
+    // SAFETY: tables on the path are live frames (caller's contract).
+    unsafe {
+        let l4 = get(root, ix(va, 0));
+        if l4 & E_PRESENT == 0 {
+            return Chunk::NoPd { pdpt_missing: true };
+        }
+        let l3 = get((l4 & ADDR_4K) as usize, ix(va, 1));
+        if l3 & E_PRESENT == 0 {
+            return Chunk::NoPd { pdpt_missing: false };
+        }
+        if l3 & E_HUGE != 0 {
+            return Chunk::Giant;
+        }
+        let pd = (l3 & ADDR_4K) as usize;
+        Chunk::Pd { pde: get(pd, ix(va, 2)) }
+    }
+}
+
+/// Fresh zeroed table frames from the pool, `n` of them, all or none.
+fn take_frames(n: usize) -> Result<Vec<usize>, MapError> {
+    let mut frames = Vec::new();
+    frames.try_reserve_exact(n).map_err(|_| MapError::OutOfMemory)?;
+    for _ in 0..n {
+        match state::get().page_alloc.alloc_range(0) {
+            Ok(f) => {
+                // SAFETY: the frame left the pool just now, HHDM covers it,
+                // nobody else holds it.
+                unsafe { (*table_at(f.as_usize())).zero() };
+                frames.push(f.as_usize());
+            }
+            Err(_) => {
+                for f in frames {
+                    // Never linked: no walker can have cached it.
+                    let _ = state::get().page_alloc.free_range(PhysicalAddress::new(f), 0);
+                }
+                return Err(MapError::OutOfMemory);
+            }
+        }
+    }
+    // The zeroing stores come before any store that links a frame.
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    Ok(frames)
 }
 
 // ---------- VM ----------
@@ -313,75 +412,102 @@ impl X86Vm {
         self.root
     }
 
-    /// Однопроходный map одной 4К-страницы; `created` накапливает созданные
-    /// промежуточные таблицы для [`Self::rollback`].
-    fn map_page(
-        &mut self,
-        page: Page<Size4KiB>,
-        frame_phys: PhysicalAddress,
-        flags: PageTableFlags,
-        created: &mut Vec<CreatedTable>,
-    ) -> Result<(), MapError> {
-        let idx = page_indices(page);
-        let mut cur = self.root;
-
-        // Три уровня пути (PML4 -> PDPT -> PD). Отсутствующий — создаём
-        // немедленно (регистрируя в `created`); HUGE_PAGE — цель уже
-        // покрыта крупным листом.
-        for level in 0..3 {
-            // SAFETY: корень и таблицы пути — валидные кадры.
-            let entry = unsafe { level_entry(cur, idx[level]) };
-            if entry.huge {
-                return Err(MapError::AlreadyMapped);
-            }
-            if entry.flags.contains(PageTableFlags::PRESENT) {
-                cur = entry.phys;
-            } else {
-                let frame = state::get()
-                    .page_alloc
-                    .alloc_range(0)
-                    .map_err(|_| MapError::OutOfMemory)?;
-                // SAFETY: кадр снят с пула, покрыт HHDM, никому не отдан.
-                unsafe {
-                    (*table_at(frame.as_usize())).zero();
-                    let parent_table = &mut *table_at(cur);
-                    let parent = &mut parent_table[idx[level]];
-                    parent.set_addr(PhysAddr::new(frame.as_usize() as u64), PARENT_FLAGS);
-                }
-                created.push(CreatedTable {
-                    parent_phys: cur,
-                    index: idx[level],
-                    frame,
-                });
-                cur = frame.as_usize();
-            }
-        }
-
-        // Лист: обязан быть свободен.
-        // SAFETY: PT существует — путь построен.
-        let leaf_table = unsafe { &mut *table_at(cur) };
-        let leaf = &mut leaf_table[idx[3]];
-        if !leaf.is_unused() {
-            return Err(MapError::AlreadyMapped);
-        }
-        leaf.set_addr(PhysAddr::new(frame_phys.as_usize() as u64), flags);
-        Ok(())
+    /// Page-table frames this VM took from the pool (diagnostics, tests).
+    pub fn table_frames(&self) -> usize {
+        self.tables.len()
     }
 
-    /// Откат созданных таблиц: снять записи, вернуть кадры аллокатору.
-    /// Порядок обратный созданию — глубже-created родитель мог опираться
-    /// на более поверхностный; снятие сверху вниз нечувствительно к этому
-    /// (каждый откат чистит свою запись в уже существовавшей таблице).
-    fn rollback(created: &mut Vec<CreatedTable>) {
-        for c in created.drain(..).rev() {
-            // SAFETY: таблицы-родители созданы нами же при этом map и
-            // остались валидными кадрами.
-            unsafe {
-                let parent = &mut *table_at(c.parent_phys);
-                parent[c.index].set_unused();
-                let _ = state::get().page_alloc.free_range(c.frame, 0);
-            }
+    /// Links the table under entry `i` of `table`, taking a frame from
+    /// `fresh` when there is none yet. Returns the child table.
+    ///
+    /// # Safety
+    /// `table` is a live table of this VM; `fresh` holds zeroed frames;
+    /// `self.tables` has room reserved for every frame of `fresh`.
+    unsafe fn descend(&mut self, table: usize, i: usize, fresh: &mut Vec<usize>) -> usize {
+        // SAFETY: caller's contract.
+        let e = unsafe { get(table, i) };
+        if e & E_PRESENT != 0 {
+            return (e & ADDR_4K) as usize;
         }
+        let frame = fresh.pop().expect("map: the count pass undercounted tables");
+        // SAFETY: as above; the frame is zeroed and ours.
+        unsafe { set(table, i, frame as u64 | PARENT_FLAGS.bits()) };
+        self.tables.push(PhysicalAddress::new(frame));
+        frame
+    }
+
+    /// Maps `[virt, virt + len)` onto `phys..` with leaf attributes
+    /// `pte` (a 4 KiB leaf's bits).
+    ///
+    /// Three passes, so a failure changes nothing: check every target
+    /// is free and count the tables to make; take that many frames
+    /// (out of memory: hand them back, never linked); write. The old
+    /// one-pass map wrote leaves as it went and on a late failure
+    /// (`AlreadyMapped` at the tail) took back only the tables it had
+    /// made: leaves written into tables that existed before stayed,
+    /// mapped but never recorded by the caller (a use-after-free once
+    /// the frames went back to the pool). Its rollback also freed
+    /// linked tables without a TLB flush.
+    fn map_range(&mut self, virt: usize, phys: usize, len: usize, pte: u64) -> Result<(), MapError> {
+        let end = virt + len;
+        // Pass 1: everything free, tables counted.
+        let mut need = 0usize;
+        let (mut last_pdpt, mut last_pd) = (usize::MAX, usize::MAX);
+        let mut va = virt;
+        while va < end {
+            let next = chunk_end(va, end);
+            // SAFETY: root is live; va < USER_VA_LIMIT (checked by `map`).
+            match unsafe { chunk_at(self.root, va) } {
+                Chunk::Giant => return Err(MapError::AlreadyMapped),
+                Chunk::NoPd { pdpt_missing } => {
+                    if pdpt_missing && last_pdpt != va >> 39 {
+                        last_pdpt = va >> 39;
+                        need += 1;
+                    }
+                    if last_pd != va >> 30 {
+                        last_pd = va >> 30;
+                        need += 1;
+                    }
+                    need += 1;
+                }
+                Chunk::Pd { pde, .. } if pde & E_PRESENT == 0 => need += 1,
+                Chunk::Pd { pde, .. } if pde & E_HUGE != 0 => return Err(MapError::AlreadyMapped),
+                Chunk::Pd { pde, .. } => {
+                    let pt = (pde & ADDR_4K) as usize;
+                    for a in (va..next).step_by(SMALL) {
+                        // SAFETY: the PT is live.
+                        if unsafe { get(pt, ix(a, 3)) } != 0 {
+                            return Err(MapError::AlreadyMapped);
+                        }
+                    }
+                }
+            }
+            va = next;
+        }
+        // Pass 2: the frames, and room to account them.
+        self.tables.try_reserve(need).map_err(|_| MapError::OutOfMemory)?;
+        let mut fresh = take_frames(need)?;
+        // Pass 3: write. Nothing here can fail.
+        let mut va = virt;
+        while va < end {
+            let next = chunk_end(va, end);
+            let pa = phys + (va - virt);
+            // SAFETY: pass 1 saw no large leaf and only free targets; the
+            // tables are ours.
+            unsafe {
+                let pdpt = self.descend(self.root, ix(va, 0), &mut fresh);
+                let pd = self.descend(pdpt, ix(va, 1), &mut fresh);
+                let pt = self.descend(pd, ix(va, 2), &mut fresh);
+                let mut a = va;
+                while a < next {
+                    set(pt, ix(a, 3), (pa + (a - va)) as u64 | pte);
+                    a += SMALL;
+                }
+            }
+            va = next;
+        }
+        debug_assert!(fresh.is_empty(), "map: the count pass overcounted tables");
+        Ok(())
     }
 
     /// Трансляция с признаком крупного листа. Внутренний механизм
@@ -506,23 +632,8 @@ unsafe impl VirtualMemory for X86Vm {
         if end > USER_VA_LIMIT {
             return Err(MapError::OutOfRegion);
         }
-        let pte_flags = to_pte_flags(flags);
-
-        // Однопроходный map с откатом: любой отказ возвращает таблицы
-        // в исходное состояние (контракт атомарности trait'а).
-        let mut created: Vec<CreatedTable> = Vec::new();
-        for (i, va) in (virt.as_usize()..end).step_by(granule).enumerate() {
-            let target = Page::<Size4KiB>::containing_address(VirtAddr::new(va as u64));
-            let frame = PhysicalAddress::new(phys.as_usize() + i * granule);
-            if let Err(e) = self.map_page(target, frame, pte_flags, &mut created) {
-                Self::rollback(&mut created);
-                return Err(e);
-            }
-        }
-        // п.10: успешный map — созданные таблицы переходят из «отката»
-        // в учёт VM (teardown вернёт их пулу при смерти AS).
-        self.tables.extend(created.drain(..).map(|c| c.frame));
-        Ok(())
+        phys.as_usize().checked_add(len).ok_or(MapError::OutOfRegion)?;
+        self.map_range(virt.as_usize(), phys.as_usize(), len, to_pte_flags(flags).bits())
     }
 
     fn unmap(&mut self, virt: VirtualAddress, len: usize) -> Result<PhysicalAddress, MapError> {
@@ -663,6 +774,7 @@ mod tests {
     use core::sync::atomic::Ordering;
 
     use super::*;
+    use x86_64::PhysAddr;
     use system_types::traits::vm::SystemPageAllocator;
     use crate::test_support::{alloc, setup, va_base};
 
@@ -765,6 +877,41 @@ mod tests {
         // Замапленные страницы живы, новые не появились.
         assert!(vm.translate(VirtualAddress::new(base + KB4)).is_some());
         assert!(vm.translate(VirtualAddress::new(base + 2 * KB4)).is_none());
+    }
+
+    /// A map whose tail overlaps a live page fails with nothing changed:
+    /// the pages before the overlap, in a page table that already
+    /// existed, stay unmapped (the old one-pass map left them mapped and
+    /// unrecorded), and no table frame is taken.
+    #[test]
+    fn map_overlap_at_tail_leaves_no_leaves() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        let base = va_base(12);
+        let mut vm = X86Vm::empty();
+        vm.map(VirtualAddress::new(base + 2 * KB4), PhysicalAddress::new(0xB000_0000), KB4, PageSize::Kb4, flags_user_ro())
+            .unwrap();
+        let tables = vm.table_frames();
+        let issued = alloc().issued_frames();
+        assert_eq!(
+            vm.map(VirtualAddress::new(base), PhysicalAddress::new(0xC000_0000), 3 * KB4, PageSize::Kb4, flags_user_ro()),
+            Err(MapError::AlreadyMapped)
+        );
+        assert_eq!(vm.translate(VirtualAddress::new(base)), None, "no leaf before the overlap");
+        assert_eq!(vm.translate(VirtualAddress::new(base + KB4)), None);
+        assert_eq!(vm.translate(VirtualAddress::new(base + 2 * KB4)).unwrap().0.as_usize(), 0xB000_0000);
+        assert_eq!(vm.table_frames(), tables);
+        assert_eq!(alloc().issued_frames(), issued, "a refused map takes no frame");
+        // Overlap in a later 2 MiB chunk whose path is missing: the
+        // earlier chunks stay clean too.
+        vm.map(VirtualAddress::new(base + LARGE + KB4), PhysicalAddress::new(0xB010_0000), KB4, PageSize::Kb4, flags_user_ro())
+            .unwrap();
+        assert_eq!(
+            vm.map(VirtualAddress::new(base + 3 * KB4), PhysicalAddress::new(0xC000_0000), LARGE, PageSize::Kb4, flags_user_ro()),
+            Err(MapError::AlreadyMapped)
+        );
+        assert_eq!(vm.translate(VirtualAddress::new(base + 3 * KB4)), None);
+        assert_eq!(vm.translate(VirtualAddress::new(base + LARGE)), None);
     }
 
     /// Отказ аллокатора посреди map откатывает созданные уровни: после
