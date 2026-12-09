@@ -24,6 +24,7 @@ use crate::err::{HlfsError, HlfsResult};
 use crate::format::journal::{validate_target, TxnCommit, TxnDesc};
 use crate::format::superblock::journal_sb::JournalSb;
 use crate::format::superblock::Superblock;
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 /// Состояние журнала в памяти (без устройства: методы принимают `&mut D`).
@@ -41,6 +42,13 @@ pub struct Journal {
     pub state: u32,
     /// После ошибки записи том обязан перейти в read-only (§8.6).
     pub poisoned: bool,
+    /// The home LBAs that have an image in the live ring [tail, head)
+    /// (a superset is fine). Replay — and the lazy checkpoint — write
+    /// those images home again, so such a block must not take
+    /// unjournaled data (a freed metadata block reused for file bytes)
+    /// until a checkpoint retires the images: the revoke problem,
+    /// solved by checkpointing first ([`Journal::holds_image`]).
+    pub ring_lbas: BTreeSet<u64>,
 }
 
 /// Размер полезного кольца (блоков).
@@ -90,12 +98,18 @@ impl Journal {
             generation,
             state: JOURNAL_EMPTY,
             poisoned: false,
+            ring_lbas: BTreeSet::new(),
         }
     }
 
     /// Занято блоков кольца.
     pub fn used_ring(&self) -> u64 {
         ring(self) - free_ring(self)
+    }
+
+    /// Whether `lba` has an image in the live ring (see `ring_lbas`).
+    pub fn holds_image(&self, lba: u64) -> bool {
+        self.ring_lbas.contains(&lba)
     }
 
     /// Нужен ли checkpoint перед партией из `need` блоков.
@@ -113,7 +127,11 @@ impl Journal {
     pub fn replay<D: BlockDevice>(dev: &mut D, sb: &Superblock) -> HlfsResult<Journal> {
         let mut buf = [0u8; BLK];
         dev.read_block(sb.journal_off, &mut buf)?;
-        let jsb = JournalSb::parse(&buf)?;
+        let jsb = match JournalSb::parse(&buf) {
+            Ok(jsb) => jsb,
+            Err(HlfsError::Corrupt(_)) => return Self::replay_without_jsb(dev, sb),
+            Err(e) => return Err(e),
+        };
         let mut j = Journal {
             j_off: sb.journal_off,
             j_len: sb.journal_len,
@@ -123,6 +141,7 @@ impl Journal {
             generation: jsb.generation,
             state: jsb.state,
             poisoned: false,
+            ring_lbas: BTreeSet::new(),
         };
         // Легаси-нули (M0): кольцо начинается с j_off+1. Скан всё равно
         // нужен: HLJ1 не обновляется на каждый коммит (только на checkpoint),
@@ -161,6 +180,37 @@ impl Journal {
             j.state = JOURNAL_EMPTY;
             write_jsb(dev, &j, JOURNAL_EMPTY)?;
         }
+        Ok(j)
+    }
+
+    /// Mount over a damaged HLJ1 (a torn write of the one copy — it is
+    /// written at every checkpoint, so a power cut there must not brick
+    /// the volume). Without the tail the ring's live range is unknown,
+    /// but only the NEWEST committed transaction can matter: every
+    /// commit flushes before its commit block, which makes the previous
+    /// transaction's home writes durable. Older images are already home,
+    /// and re-applying them could overwrite blocks reused since (the
+    /// revoke problem), so only the newest is applied.
+    fn replay_without_jsb<D: BlockDevice>(dev: &mut D, sb: &Superblock) -> HlfsResult<Journal> {
+        let mut j = Journal::empty(sb.journal_off, sb.journal_len, sb.generation);
+        let mut newest: Option<(u64, u64, u64)> = None; // (txn, pos, next)
+        let mut pos = j.j_off + 1;
+        while pos < j.j_off + j.j_len {
+            if let Some((txn, next)) = read_txn(dev, &j, pos, sb.vol_blocks)? {
+                if newest.is_none_or(|(t, _, _)| txn > t) {
+                    newest = Some((txn, pos, next));
+                }
+            }
+            pos += 1;
+        }
+        if let Some((txn, at, next)) = newest {
+            apply_txn(dev, &j, at)?;
+            dev.flush()?;
+            j.head = next;
+            j.tail = next;
+            j.txn_next = txn + 1;
+        }
+        write_jsb(dev, &j, JOURNAL_EMPTY)?;
         Ok(j)
     }
 
@@ -204,6 +254,11 @@ impl Journal {
             )));
         }
 
+        // Recorded before the ring is touched: a failed commit leaves a
+        // superset, which costs at most an early checkpoint.
+        for t in txns {
+            j.ring_lbas.extend(t.iter().map(|&(target, _)| target));
+        }
         let start_head = j.head;
         let mut pos = j.head;
         let first_txn = j.txn_next;
@@ -311,8 +366,19 @@ impl Journal {
             return Ok(());
         }
         let (pos, applied, last_txn) = walk(dev, j, Some(j.head), sb.vol_blocks, None)?;
-        debug_assert_eq!(pos, j.head, "checkpoint дошёл до head");
         let _ = (applied, last_txn);
+        if pos != j.head {
+            // The ring on the media is not what this journal committed
+            // (a write the device dropped or tore): the committed state
+            // cannot be retired honestly — read-only, never a guess
+            // (§8.6). Was a debug assertion that more frequent
+            // checkpoints (the revoke fix) made reachable.
+            j.poisoned = true;
+            return Err(HlfsError::Corrupt(alloc::format!(
+                "checkpoint: ring stops at {pos}, committed head is {}",
+                j.head
+            )));
+        }
         dev.flush()?;
 
         // Поворот копии суперблока (§4.2): поколение + 1, CLEAN.
@@ -333,6 +399,7 @@ impl Journal {
         j.state = JOURNAL_EMPTY;
         j.generation = sb.generation;
         write_jsb(dev, j, JOURNAL_EMPTY)?;
+        j.ring_lbas.clear();
         Ok(())
     }
 }
@@ -374,6 +441,49 @@ fn write_jsb<D: BlockDevice>(dev: &mut D, j: &Journal, state: u32) -> HlfsResult
     let mut buf = [0u8; BLK];
     jsb.pack_into(&mut buf);
     dev.write_block(j.j_off, &buf, true)?;
+    Ok(())
+}
+
+/// The complete transaction whose descriptor sits at `pos`: its number
+/// and the ring position after its commit block. `None` — no valid
+/// transaction starts there (images, targets and the commit's CRC are
+/// all checked); a device refusal to read is `Err`.
+fn read_txn<D: BlockDevice>(dev: &mut D, j: &Journal, pos: u64, vol_blocks: u64) -> HlfsResult<Option<(u64, u64)>> {
+    let mut buf = [0u8; BLK];
+    dev.read_block(pos, &mut buf).map_err(|e| corrupt_stop(e, pos))?;
+    let Ok(desc) = TxnDesc::parse(&buf) else { return Ok(None) };
+    let mut cur = pos;
+    let mut crc = 0u32;
+    for &target in &desc.targets {
+        cur = ring_next(j, cur);
+        if dev.read_block(cur, &mut buf).is_err() || validate_target(target, vol_blocks, j.j_off, j.j_len).is_err() {
+            return Ok(None);
+        }
+        crc = crc32c_chain(crc, &buf);
+    }
+    cur = ring_next(j, cur);
+    if dev.read_block(cur, &mut buf).is_err() {
+        return Ok(None);
+    }
+    match TxnCommit::parse(&buf) {
+        Ok(com) if com.txn == desc.txn && com.count as usize == desc.targets.len() && com.images_crc == crc => {
+            Ok(Some((desc.txn, ring_next(j, cur))))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Writes the images of the (validated) transaction at `pos` home.
+fn apply_txn<D: BlockDevice>(dev: &mut D, j: &Journal, pos: u64) -> HlfsResult<()> {
+    let mut buf = [0u8; BLK];
+    dev.read_block(pos, &mut buf)?;
+    let desc = TxnDesc::parse(&buf)?;
+    let mut cur = pos;
+    for &target in &desc.targets {
+        cur = ring_next(j, cur);
+        dev.read_block(cur, &mut buf)?;
+        dev.write_block(target, &buf, false)?;
+    }
     Ok(())
 }
 

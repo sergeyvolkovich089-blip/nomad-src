@@ -233,7 +233,7 @@ impl ConstFs {
             ident: n.ident,
             size: match n.kind {
                 Kind::File => n.len,
-                Kind::Dir => n.children.len() as u64,
+                Kind::Dir => n.children.keys().filter(|k| k.as_str() != crate::server::FORK_DIR).count() as u64,
                 // No link node ever exists here (the constructor plants
                 // none) — the arm is exhaustiveness; a link's size would
                 // ride the same field, the Stat contract's shape.

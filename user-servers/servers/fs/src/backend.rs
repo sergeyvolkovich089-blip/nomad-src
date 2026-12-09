@@ -224,6 +224,15 @@ pub trait FsBackend {
     /// a handle naming a link stats the link (kind 2, size = target).
     fn stat(&self, node: NodeId) -> Option<NodeStat>;
 
+    /// [`Self::stat`] without the content ident (zeros allowed): kind,
+    /// version, size and mtime only — the core's OPEN, WALK and
+    /// directory checks need no more. A backing whose ident costs work
+    /// (RamFs hashes content lazily, and a dirty directory re-hashes
+    /// its Merkle row) answers here without it (2026-12-09).
+    fn stat_brief(&self, node: NodeId) -> Option<NodeStat> {
+        self.stat(node)
+    }
+
     /// The whole directory, sorted by name (the arena's BTreeMap order
     /// is the contract — READDIR streams them in that order).
     /// `Err(NotDir)` on a file. A symlink dir argument lists its

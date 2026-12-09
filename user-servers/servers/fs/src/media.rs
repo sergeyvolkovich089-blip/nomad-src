@@ -90,7 +90,9 @@ fn hadris_status(kind: ErrorKind) -> u64 {
 }
 
 fn open_hlfs(slice: &Slice) -> Option<Box<dyn FsBackend>> {
-    let volume = Volume::mount(slice.clone()).ok()?;
+    // The block cache (2026-12-09): directories, heads and group
+    // headers re-read from the cache; sequential reads ride readahead.
+    let volume = Volume::mount(hlfs::cache::CachedDevice::new(slice.clone())).ok()?;
     Some(Box::new(HlfsBackend::with_read_only(volume, slice.read_only())))
 }
 

@@ -20,6 +20,23 @@ pub trait BlockDevice {
     /// Барьер FLUSH: все предыдущие записи достигли носителя.
     fn flush(&mut self) -> HlfsResult<()>;
 
+    /// Several consecutive blocks into `buf` (a whole multiple of
+    /// 4096 bytes). A device with a wider transfer answers in one
+    /// round trip; the default reads block by block.
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> HlfsResult<()> {
+        for (i, chunk) in buf.chunks_exact_mut(BLK).enumerate() {
+            let block: &mut [u8; BLK] = chunk.try_into().expect("exact chunk");
+            self.read_block(lba + i as u64, block)?;
+        }
+        Ok(())
+    }
+
+    /// The most blocks one [`Self::read_blocks`] moves in one device
+    /// round trip (the cache's readahead ceiling).
+    fn max_transfer_blocks(&self) -> usize {
+        1
+    }
+
     fn check_lba(&self, lba: u64) -> HlfsResult<()> {
         if lba >= self.nblocks() {
             return Err(HlfsError::Corrupt(alloc::format!("LBA {lba} out of range ({} blocks)", self.nblocks())));
@@ -53,6 +70,10 @@ impl MemDevice {
 impl BlockDevice for MemDevice {
     fn nblocks(&self) -> u64 {
         self.data.len() as u64 / BLK as u64
+    }
+
+    fn max_transfer_blocks(&self) -> usize {
+        64
     }
 
     fn read_block(&mut self, lba: u64, buf: &mut [u8; BLK]) -> HlfsResult<()> {

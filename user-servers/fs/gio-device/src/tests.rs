@@ -390,7 +390,7 @@ fn out_of_bounds_refuses_without_panicking() {
     assert_eq!(gio::Reply::decode(&out).status, gio::GIO_E_BOUNDS);
     // передача шире фрейма → E_BUFFER_RANGE (правило покрытия).
     let out = fake
-        .call([gio::GIO_OP_READ, 0, 0, 16], caps)
+        .call([gio::GIO_OP_READ, 0, 0, crate::fake::FAKE_FRAME_BLOCKS as u64 * 8 + 1], caps)
         .expect("call");
     assert_eq!(gio::Reply::decode(&out).status, gio::GIO_E_BUFFER_RANGE);
     // инъекция GIO_E_IO — отказ самого устройства после валидации.
@@ -539,4 +539,20 @@ fn sector_io_crosses_frame_pages_at_any_sector() {
     assert!(dev.read_sectors(0, &mut [0; 100]).is_err());
     let backing = dev.into_channel();
     assert_eq!(backing.flushes(), 1);
+}
+
+#[test]
+fn multi_block_transfers_ride_one_request_per_frame() {
+    use crate::fake::FAKE_FRAME_BLOCKS;
+    let mut dev = GioDevice::new(FakeChannel::new(VOL_BLOCKS, 512, false)).expect("INFO");
+    let blocks = FAKE_FRAME_BLOCKS * 2 + 1;
+    let data: alloc::vec::Vec<u8> = (0..blocks * BLK).map(|i| (i % 251) as u8).collect();
+    dev.write_sectors(80, &data, false).expect("write");
+    let mut back = alloc::vec![0u8; data.len()];
+    let before = dev.channel_mut().calls.len();
+    hlfs::block::BlockDevice::read_blocks(&mut dev, 10, &mut back).expect("read");
+    assert_eq!(back, data);
+    // Three frame-fulls, not nine single blocks.
+    assert_eq!(dev.channel_mut().calls.len() - before, 3);
+    assert_eq!(hlfs::block::BlockDevice::max_transfer_blocks(&dev), FAKE_FRAME_BLOCKS);
 }

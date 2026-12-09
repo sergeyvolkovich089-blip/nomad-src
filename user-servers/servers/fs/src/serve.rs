@@ -304,9 +304,21 @@ impl<K: KernelSeam> FsServer<K> {
     /// Releases one idle window: handed-out uncached ones first, then
     /// single image pages, then cached snapshots. `false` — none idle.
     fn evict_idle_window(&mut self) -> bool {
-        if let Some(i) = (0..self.loose_windows.len()).find(|&i| self.kernel.frame_idle(self.loose_windows[i].0)) {
-            let (frame, pages) = self.loose_windows.swap_remove(i);
-            return self.release_window(frame, pages);
+        // Handed-out windows: every idle one goes in this one pass (one
+        // CAP_INFO each) — the caller's loop used to rescan the list
+        // from the start for each release.
+        let mut released = false;
+        let mut i = 0;
+        while i < self.loose_windows.len() {
+            if self.kernel.frame_idle(self.loose_windows[i].0) {
+                let (frame, pages) = self.loose_windows.swap_remove(i);
+                released |= self.release_window(frame, pages);
+            } else {
+                i += 1;
+            }
+        }
+        if released {
+            return true;
         }
         let idle_page = self.image_pages.iter().map(|(k, &f)| (*k, f)).find(|&(_, f)| self.kernel.frame_idle(f));
         if let Some((key, frame)) = idle_page {
@@ -343,7 +355,9 @@ impl<K: KernelSeam> FsServer<K> {
     /// SEND-delivered invocation (no resume capability exists; the
     /// completions were the answer).
     pub fn handle(&mut self, invocation: &Invocation) -> ([u64; 4], [u64; 4]) {
-        let now = self.now_ms();
+        // The clock is a system call (or a timer round trip): only the
+        // ops that stamp anything pay it (2026-12-09).
+        let now = if reads_no_clock(invocation.request().opcode) { 0 } else { self.now_ms() };
         let reply = self.serve(invocation, now);
         let (mut data, mut caps) = ([0u64; 4], [VOID_CAP; 4]);
         reply.encode(&mut data, &mut caps);
@@ -1779,6 +1793,36 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
             self.vfs.clear_session_handles(badge);
         }
     }
+}
+
+/// The ops that never stamp a time (the read plane): `handle` skips the
+/// clock for them. Anything not listed gets the clock.
+fn reads_no_clock(opcode: u64) -> bool {
+    matches!(
+        opcode,
+        FS_OP_OPEN
+            | FS_OP_OPEN_BUF
+            | FS_OP_READ
+            | fs::FS_OP_READ_DATA
+            | fs::FS_OP_BIND_DATA
+            | FS_OP_CLOSE
+            | FS_OP_WALK
+            | FS_OP_STAT
+            | FS_OP_READDIR
+            | FS_OP_READ_WINDOW
+            | fs::FS_OP_IMAGE_WINDOW
+            | fs::FS_OP_CACHE_PAGE
+            | fs::FS_OP_CLONE_READ_SESSION
+            | fs::FS_OP_CLONE_SESSION
+            | FS_OP_OPENAT
+            | FS_OP_DUP
+            | FS_OP_STATVFS
+            | FS_OP_GETATTR
+            | FS_OP_XGET
+            | FS_OP_XLIST
+            | FS_OP_WATCH
+            | FS_OP_EVENTS
+    )
 }
 
 /// Session trains move REF entries into this process. Once dispatch has

@@ -21,6 +21,10 @@ use hlfs::consts::BLK;
 /// Кап «фрейма» фейка (для диалоговых тестов: он же в `caps[0]`).
 pub const FAKE_FRAME_CAP: u64 = 0x00C0_0000;
 
+/// The fake's frame in 4096-byte blocks (multi-block transfers, as the
+/// real client's frame).
+pub const FAKE_FRAME_BLOCKS: usize = 4;
+
 /// Мини-сервер как шов: [`crate::channel::GioChannel`].
 pub struct FakeChannel {
     /// Диалоговая запись: каждый декодированный запрос в порядке прихода.
@@ -29,7 +33,7 @@ pub struct FakeChannel {
     backing: Vec<u8>,
     block_size: u64,
     media_ro: bool,
-    /// «Замапленный» постоянный фрейм — одна страница 4096.
+    /// «Замапленный» постоянный фрейм — [`FAKE_FRAME_BLOCKS`] блоков.
     frame: Vec<u8>,
     /// Сколько ещё устройствых операций отказать с GIO_E_IO.
     io_failures_left: u32,
@@ -55,7 +59,7 @@ impl FakeChannel {
             backing,
             block_size,
             media_ro,
-            frame: vec![0u8; BLK],
+            frame: vec![0u8; FAKE_FRAME_BLOCKS * BLK],
             io_failures_left: 0,
         }
     }

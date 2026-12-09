@@ -109,6 +109,12 @@ fn error(kind: ErrorKind) -> FsError {
     }
 }
 
+/// A directory's entry count as clients see it: the VFS's hidden fork
+/// home is not one.
+fn visible_count(entries: &[hadris_fs::DirEntry]) -> u64 {
+    entries.iter().filter(|e| e.name().as_bytes() != crate::server::FORK_DIR.as_bytes()).count() as u64
+}
+
 fn node(id: NodeId) -> Result<HNode, FsError> {
     HNode::new(id as u64).ok_or(FsError::NoFile)
 }
@@ -254,7 +260,7 @@ impl<F: FileSystem> FsBackend for HadrisBackend<F> {
         let meta = inner.fs.stat(n).ok()?;
         let mut row = inner.row(id as u64, &meta)?;
         if row.kind == Kind::Dir {
-            row.size = inner.entries(n).ok()?.len() as u64;
+            row.size = visible_count(&inner.entries(n).ok()?);
         }
         Some(row)
     }
@@ -277,7 +283,10 @@ impl<F: FileSystem> FsBackend for HadrisBackend<F> {
             };
             if let Some(mut row) = inner.row(id, &meta) {
                 if row.kind == Kind::Dir {
-                    row.size = 0;
+                    // The entry count the VFS used to fetch per subdir
+                    // with a parent re-scan (2026-12-09); unreadable
+                    // reads as empty, as before.
+                    row.size = inner.entries(entry.node()).map_or(0, |e| visible_count(&e));
                 }
                 out.push((String::from_utf8_lossy(entry.name().as_bytes()).into_owned(), row));
             }

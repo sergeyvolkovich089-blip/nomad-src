@@ -255,6 +255,12 @@ impl<D: BlockDevice> Volume<D> {
         Ok(out)
     }
 
+    /// The device back (unmount without a checkpoint: what is durable
+    /// is what the journal already committed).
+    pub fn into_device(self) -> D {
+        self.dev
+    }
+
     pub fn root_oid(&self) -> u64 {
         self.sb.root_oid
     }
@@ -289,11 +295,17 @@ impl<D: BlockDevice> Volume<D> {
         1 + pages
     }
 
+    /// The object's position in the table. `objs` is sorted by OID at
+    /// every moment (the load checks it, every edit keeps it), so the
+    /// lookup is a binary search — it was a linear scan on every stat,
+    /// read and lookup (2026-12-09).
+    pub(crate) fn obj_index(&self, oid: u64) -> Option<usize> {
+        self.objs.binary_search_by_key(&oid, |e| e.oid).ok()
+    }
+
     pub(crate) fn entry_of(&self, oid: u64) -> HlfsResult<ObjEntry> {
-        self.objs
-            .iter()
-            .find(|e| e.oid == oid)
-            .cloned()
+        self.obj_index(oid)
+            .map(|i| self.objs[i].clone())
             .ok_or(HlfsError::Noent)
     }
 
@@ -459,6 +471,14 @@ impl<D: BlockDevice> Volume<D> {
         let mut entries = Vec::new();
         self.visit_dir(oid, |entry| entries.push(entry.into_owned()))?;
         Ok(entries)
+    }
+
+    /// The entry count less the entries named `skip` (a server's
+    /// reserved names — srv-fs hides its `.forks` homes).
+    pub fn dir_entry_count_excluding(&mut self, oid: u64, skip: &[u8]) -> HlfsResult<u64> {
+        let mut count = 0;
+        self.visit_dir(oid, |entry| count += u64::from(entry.name != skip))?;
+        Ok(count)
     }
 
     /// Число записей проверенного каталога.

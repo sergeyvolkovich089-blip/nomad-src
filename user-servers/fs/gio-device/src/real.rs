@@ -28,7 +28,7 @@ use nomad::session::ClientSession;
 pub const GIO_FRAME_WINDOW: u64 = 0x0000_2000_0000_0000;
 
 /// The window's length: one slot per connected device, each slot the
-/// frame page plus the ring (`RING_PAGES + 1` pages). 1 GiB — tens of
+/// frame plus the ring (`RING_PAGES + FRAME_PAGES_MAX` pages). 1 GiB — tens of
 /// thousands of devices; the real ceiling is the pool that draws each
 /// ring (2026-12-09; it was 1 MiB, ~85 slots).
 pub const GIO_FRAME_WINDOW_LEN: usize = 0x4000_0000;
@@ -36,12 +36,20 @@ pub const GIO_FRAME_WINDOW_LEN: usize = 0x4000_0000;
 /// Размер страницы ядра (выделение order 0 = одна страница).
 const PAGE: u64 = 0x1000;
 
+/// The frame's largest order: 16 pages, 64 KiB — one GIO request moves
+/// up to 16 blocks (2026-12-09; was one page, one block per round trip
+/// plus a mint and the provider's map/unmap). A fragmented pool gets a
+/// smaller frame, down to one page.
+const FRAME_ORDER_MAX: usize = 4;
+const FRAME_PAGES_MAX: usize = 1 << FRAME_ORDER_MAX;
+
 /// Настоящий GIO-клиент: сессия с дисковым сервером (кольцо + дверной
 /// канал + полоса ответов) + окно постоянного фрейма.
 pub struct RealGio {
     session: Option<ClientSession>,
     frame_cap: CapHandle,
     frame_va: usize,
+    frame_len: usize,
     as_cap: CapHandle,
     as_kind: CapKind,
     retained_doorbell: Option<CapHandle>,
@@ -78,16 +86,21 @@ impl RealGio {
         as_kind: CapKind,
         slot: usize,
     ) -> Result<Self, ChannelError> {
-        let stride = (nomad::wire::RING_PAGES + 1) * PAGE as usize;
+        let stride = (nomad::wire::RING_PAGES + FRAME_PAGES_MAX) * PAGE as usize;
         let frame_va = slot
             .checked_mul(stride)
             .and_then(|offset| (GIO_FRAME_WINDOW as usize).checked_add(offset))
             .filter(|&va| va + stride <= GIO_FRAME_WINDOW as usize + GIO_FRAME_WINDOW_LEN)
             .ok_or(ChannelError::Frame("slot"))?;
-        let frame = match nomad::mem::mem_alloc_kind(pool, as_kind, 0) {
-            SysResult::Ok(h) => CapHandle(h),
-            SysResult::Err(_) => return Err(ChannelError::Frame("MEM_ALLOC")),
+        let mut order = FRAME_ORDER_MAX;
+        let frame = loop {
+            match nomad::mem::mem_alloc_kind(pool, as_kind, order) {
+                SysResult::Ok(h) => break CapHandle(h),
+                SysResult::Err(_) if order > 0 => order -= 1,
+                SysResult::Err(_) => return Err(ChannelError::Frame("MEM_ALLOC")),
+            }
         };
+        let frame_len = (PAGE as usize) << order;
         if let SysResult::Err(_) = nomad::mem::mem_map(
             frame,
             CapKind::Owned,
@@ -99,7 +112,9 @@ impl RealGio {
             let _ = nomad::cap::cap_destroy_owned(frame);
             return Err(ChannelError::Frame("MEM_MAP"));
         }
-        let ring_va = frame_va + PAGE as usize;
+        // The ring sits past the largest frame (the slot's layout does
+        // not depend on the order the pool granted).
+        let ring_va = frame_va + FRAME_PAGES_MAX * PAGE as usize;
         let session = match as_kind {
             CapKind::Owned => {
                 ClientSession::connect(doorbell, doorbell_kind, pool, as_cap, ring_va)
@@ -111,7 +126,7 @@ impl RealGio {
         let session = match session {
             Ok(session) => session,
             Err(_) => {
-                let _ = nomad::mem::mem_unmap_kind(as_cap, as_kind, frame_va, PAGE as usize);
+                let _ = nomad::mem::mem_unmap_kind(as_cap, as_kind, frame_va, frame_len);
                 let _ = nomad::cap::cap_destroy_owned(frame);
                 return Err(ChannelError::Frame("CONNECT"));
             }
@@ -120,6 +135,7 @@ impl RealGio {
             session: Some(session),
             frame_cap: frame,
             frame_va,
+            frame_len,
             as_cap,
             as_kind,
             retained_doorbell: None,
@@ -137,7 +153,7 @@ impl Drop for RealGio {
         if let Some(session) = self.session.take() {
             session.disconnect(self.as_cap, self.as_kind);
         }
-        let _ = nomad::mem::mem_unmap_kind(self.as_cap, self.as_kind, self.frame_va, PAGE as usize);
+        let _ = nomad::mem::mem_unmap_kind(self.as_cap, self.as_kind, self.frame_va, self.frame_len);
         let _ = nomad::cap::cap_destroy_owned(self.frame_cap);
         if let Some(doorbell) = self.retained_doorbell {
             let _ = nomad::cap::cap_destroy(doorbell);
@@ -151,10 +167,10 @@ impl GioChannel for RealGio {
     }
 
     fn frame(&mut self) -> &mut [u8] {
-        // SAFETY: окно [frame_va, +PAGE) замаплено RW
+        // SAFETY: окно [frame_va, +frame_len) замаплено RW
         // в `new` и живёт вместе с устройством; `&mut self` исключает
         // наложение читателя и писателя.
-        unsafe { core::slice::from_raw_parts_mut(self.frame_va as *mut u8, PAGE as usize) }
+        unsafe { core::slice::from_raw_parts_mut(self.frame_va as *mut u8, self.frame_len) }
     }
 
     fn call(&mut self, data: [u64; 4], caps: [u64; 4]) -> CallResult {

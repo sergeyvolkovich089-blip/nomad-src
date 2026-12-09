@@ -48,6 +48,11 @@ pub trait Sectors {
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError>;
     fn write(&mut self, lba: u64, data: &[u8], fua: bool) -> Result<(), DiskError>;
     fn flush(&mut self) -> Result<(), DiskError>;
+    /// The most bytes one device round trip moves (reads of more are
+    /// split by the device itself; this only sizes readahead).
+    fn max_transfer(&self) -> usize {
+        BLK
+    }
 }
 
 pub type SharedDisk = Rc<RefCell<Box<dyn Sectors>>>;
@@ -162,6 +167,19 @@ impl hlfs::block::BlockDevice for Slice {
         self.write_sectors(lba * per, data, fua).map_err(hlfs_error)
     }
 
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> HlfsResult<()> {
+        let blocks = (buf.len() / BLK) as u64;
+        if buf.len() % BLK != 0 || lba.checked_add(blocks).is_none_or(|end| end > self.nblocks()) {
+            return Err(HlfsError::Range);
+        }
+        let per = self.per_block().ok_or(HlfsError::Range)?;
+        self.read_sectors(lba * per, buf).map_err(hlfs_error)
+    }
+
+    fn max_transfer_blocks(&self) -> usize {
+        (self.disk.borrow().max_transfer() / BLK).max(1)
+    }
+
     fn flush(&mut self) -> HlfsResult<()> {
         self.flush_disk().map_err(hlfs_error)
     }
@@ -250,6 +268,10 @@ impl Sectors for MemDisk {
 
     fn flush(&mut self) -> Result<(), DiskError> {
         Ok(())
+    }
+
+    fn max_transfer(&self) -> usize {
+        16 * BLK
     }
 }
 

@@ -433,6 +433,10 @@ impl Sectors for GioSectors {
     fn flush(&mut self) -> Result<(), DiskError> {
         hlfs::block::BlockDevice::flush(&mut self.0).map_err(disk_error)
     }
+
+    fn max_transfer(&self) -> usize {
+        hlfs::block::BlockDevice::max_transfer_blocks(&self.0) * 4096
+    }
 }
 
 fn disk_error(error: hlfs::err::HlfsError) -> DiskError {

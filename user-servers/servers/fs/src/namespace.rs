@@ -78,13 +78,29 @@ pub fn normalize(path: &str) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Namespace {
     bindings: Vec<Binding>,
+    /// A stamp unique to this binding set (process-wide counter, fresh
+    /// on every change): equal stamps mean equal bindings, so a cached
+    /// listing that merged the mounts stays valid while it holds.
+    epoch: u64,
+}
+
+static EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn next_epoch() -> u64 {
+    EPOCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 impl Namespace {
     pub fn new() -> Self {
         Namespace {
             bindings: Vec::new(),
+            epoch: next_epoch(),
         }
+    }
+
+    /// The binding set's stamp (see the field).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Component count of a prefix — the longest-prefix ordering key.
@@ -98,6 +114,7 @@ impl Namespace {
     pub fn bind(&mut self, prefix: &str, root: &str, backend: usize) {
         let prefix = normalize(prefix);
         let root = normalize(root);
+        self.epoch = next_epoch();
         self.bindings.retain(|b| b.prefix != prefix);
         self.bindings.push(Binding {
             prefix,
@@ -111,6 +128,7 @@ impl Namespace {
 
     pub fn unbind(&mut self, prefix: &str) -> bool {
         let prefix = normalize(prefix);
+        self.epoch = next_epoch();
         let before = self.bindings.len();
         self.bindings.retain(|b| b.prefix != prefix);
         before != self.bindings.len()
@@ -121,6 +139,7 @@ impl Namespace {
     }
 
     pub(crate) fn unbind_backend(&mut self, backend: usize) {
+        self.epoch = next_epoch();
         self.bindings.retain(|b| b.backend != backend);
     }
 

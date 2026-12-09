@@ -21,6 +21,7 @@ extern crate std;
 extern crate alloc;
 
 pub mod block;
+pub mod cache;
 pub mod consts;
 pub mod crc32c;
 pub mod err;

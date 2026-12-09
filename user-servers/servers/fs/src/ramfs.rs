@@ -153,6 +153,12 @@ pub struct RamFs {
     emulated_forks: bool,
 }
 
+/// A directory's entry count as clients see it: without the VFS's
+/// hidden fork home (present when forks are emulated).
+fn visible_children(n: &Node) -> u64 {
+    (n.children.len() - usize::from(n.children.contains_key(crate::server::FORK_DIR))) as u64
+}
+
 fn file_ident(data: &[u8]) -> [u8; fs::FS_IDENT_SIZE] {
     Sha256::digest(data).into()
 }
@@ -332,7 +338,7 @@ impl RamFs {
             size: match n.kind {
                 Kind::File => n.data.len() as u64,
                 Kind::Symlink => n.target.len() as u64,
-                Kind::Dir => n.children.len() as u64,
+                Kind::Dir => visible_children(n),
             },
             mtime_ms: n.mtime_ms,
         }
@@ -455,6 +461,21 @@ impl FsBackend for RamFs {
     fn stat(&self, node: NodeId) -> Option<NodeStat> {
         self.nodes.get(node)?.node.as_ref()?;
         Some(self.node_stat(node))
+    }
+
+    fn stat_brief(&self, node: NodeId) -> Option<NodeStat> {
+        let n = self.nodes.get(node)?.node.as_ref()?;
+        Some(NodeStat {
+            kind: n.kind,
+            version: n.version,
+            ident: [0; fs::FS_IDENT_SIZE],
+            size: match n.kind {
+                Kind::File => n.data.len() as u64,
+                Kind::Symlink => n.target.len() as u64,
+                Kind::Dir => visible_children(n),
+            },
+            mtime_ms: n.mtime_ms,
+        })
     }
 
     fn readdir(&self, dir: NodeId) -> Result<Vec<(String, NodeStat)>, FsError> {
@@ -777,9 +798,13 @@ impl FsBackend for RamFs {
             size: match n.kind {
                 Kind::File => n.data.len() as u64,
                 Kind::Symlink => n.target.len() as u64,
-                Kind::Dir => n.children.len() as u64,
+                Kind::Dir => visible_children(n),
             },
-            ino: u64::from_le_bytes(self.ident_of(node)[..8].try_into().unwrap_or([0; 8])),
+            // The node's identity, not its content: the slot and its
+            // generation (2026-12-09 — the ino was the content hash's
+            // first word, so it moved on every write and hashed the
+            // whole file to answer GETATTR). Never 0.
+            ino: ((self.nodes[node].generation & 0xFFFF_FFFF) << 32 | node as u64).wrapping_add(1),
         })
     }
 

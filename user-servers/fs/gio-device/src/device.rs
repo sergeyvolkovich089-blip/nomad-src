@@ -22,6 +22,9 @@ pub struct GioDevice<C: GioChannel> {
     nblocks: u64,
     /// Монотонный счётчик тегов (эхо-проверка каждого ответа).
     tag: u64,
+    /// The persistent frame's length (whole 4096-byte blocks): one
+    /// request moves at most this much (2026-12-09: multi-block).
+    frame_len: usize,
 }
 
 impl<C: GioChannel> GioDevice<C> {
@@ -72,12 +75,14 @@ impl<C: GioChannel> GioDevice<C> {
             .checked_mul(info.block_size)
             .ok_or_else(|| HlfsError::Inval("GIO: переполнение ёмкости тома".into()))?
             / BLK as u64;
+        let frame_len = (ch.frame().len() / BLK).max(1) * BLK;
         Ok(Self {
             ch,
             info,
             spb,
             nblocks,
             tag: 1,
+            frame_len,
         })
     }
 
@@ -87,9 +92,10 @@ impl<C: GioChannel> GioDevice<C> {
     pub fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> HlfsResult<()> {
         self.check_sectors(lba, buf.len())?;
         let size = self.info.block_size;
-        for (i, chunk) in buf.chunks_mut(BLK).enumerate() {
+        let step = self.frame_len;
+        for (i, chunk) in buf.chunks_mut(step).enumerate() {
             let count = chunk.len() as u64 / size;
-            let reply = self.rpc(gio::GIO_OP_READ, lba + i as u64 * self.spb, count, true)?;
+            let reply = self.rpc(gio::GIO_OP_READ, lba + (i * step) as u64 / size, count, true)?;
             Self::transferred(reply, count)?;
             chunk.copy_from_slice(&self.ch.frame()[..chunk.len()]);
         }
@@ -103,10 +109,11 @@ impl<C: GioChannel> GioDevice<C> {
         }
         self.check_sectors(lba, data.len())?;
         let size = self.info.block_size;
-        for (i, chunk) in data.chunks(BLK).enumerate() {
+        let step = self.frame_len;
+        for (i, chunk) in data.chunks(step).enumerate() {
             let count = chunk.len() as u64 / size;
             self.ch.frame()[..chunk.len()].copy_from_slice(chunk);
-            let reply = self.rpc(gio::GIO_OP_WRITE, lba + i as u64 * self.spb, count, true)?;
+            let reply = self.rpc(gio::GIO_OP_WRITE, lba + (i * step) as u64 / size, count, true)?;
             Self::transferred(reply, count)?;
         }
         if fua {
@@ -218,6 +225,22 @@ fn status_err(status: u64) -> HlfsError {
 impl<C: GioChannel> BlockDevice for GioDevice<C> {
     fn nblocks(&self) -> u64 {
         self.nblocks
+    }
+
+    /// Consecutive blocks, one GIO READ per frame-full.
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> HlfsResult<()> {
+        let blocks = (buf.len() / BLK) as u64;
+        if buf.len() % BLK != 0 || lba.checked_add(blocks).is_none_or(|end| end > self.nblocks) {
+            return Err(HlfsError::Range);
+        }
+        let sector = lba
+            .checked_mul(self.spb)
+            .ok_or_else(|| HlfsError::Io("GIO: переполнение секторного lba".into()))?;
+        self.read_sectors(sector, buf)
+    }
+
+    fn max_transfer_blocks(&self) -> usize {
+        self.frame_len / BLK
     }
 
     /// Один блок 4096 = GIO READ `spb` секторов с `lba = lba4k * spb` в

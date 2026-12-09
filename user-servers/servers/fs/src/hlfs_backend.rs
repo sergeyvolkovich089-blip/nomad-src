@@ -178,7 +178,8 @@ impl<D: BlockDevice> HlfsBackend<D> {
         // for a directory (hlfs's own size word is the resident byte
         // count — a private shape the wire never sees).
         let size = if kind == Kind::Dir {
-            vol.dir_entry_count(oid).ok()?
+            // The hidden fork home is not an entry clients see.
+            vol.dir_entry_count_excluding(oid, crate::server::FORK_DIR.as_bytes()).ok()?
         } else {
             st.size
         };

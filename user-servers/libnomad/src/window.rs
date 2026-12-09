@@ -54,6 +54,14 @@ pub enum WindowError {
 pub trait WindowSys {
     /// `MEM_MAP(frame, as, va, rights)` — map a whole range.
     fn map(&mut self, frame: CapHandle, va: u64, rights: Rights) -> Result<(), u32>;
+    /// `MEM_MAP_RANGE(frame, as, va, rights, 0, pages)` — map only the
+    /// first `pages` pages of the frame's range (a client's frame may be
+    /// larger than the transfer it asked for). The default maps the
+    /// whole range (host fakes).
+    fn map_range(&mut self, frame: CapHandle, va: u64, rights: Rights, pages: u64) -> Result<(), u32> {
+        let _ = pages;
+        self.map(frame, va, rights)
+    }
     /// `MEM_UNMAP(as, va, len)`.
     fn unmap(&mut self, va: u64, len: u64) -> Result<(), u32>;
     /// `MEM_ALLOC(pool, order)` — draw `2^order` contiguous frames.
@@ -84,6 +92,22 @@ impl WindowSys for RealWindowSys {
 
     fn map(&mut self, frame: CapHandle, va: u64, rights: Rights) -> Result<(), u32> {
         match mem::mem_map(frame, CapKind::Ref, self.as_cap, CapKind::Ref, va as usize, rights) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(c) => Err(c),
+        }
+    }
+
+    fn map_range(&mut self, frame: CapHandle, va: u64, rights: Rights, pages: u64) -> Result<(), u32> {
+        match mem::mem_map_range(
+            frame,
+            CapKind::Ref,
+            self.as_cap,
+            CapKind::Ref,
+            va as usize,
+            rights,
+            0,
+            pages as usize,
+        ) {
             SysResult::Ok(_) => Ok(()),
             SysResult::Err(c) => Err(c),
         }
@@ -240,7 +264,11 @@ impl<S: WindowSys> WindowManager<S> {
     ) -> Result<Mapping, WindowError> {
         let len = pages * 4096;
         let va = self.place(len)?;
-        self.sys.map(frame, va, rights).map_err(WindowError::Kernel)?;
+        // Exactly `pages`: the reservation is `len` bytes, and a frame
+        // larger than the ask (a GIO client's 64 KiB frame under a 4 KiB
+        // READ) mapped whole ran past it into the neighbors (2026-12-09).
+        // A frame smaller than the ask is the kernel's refusal.
+        self.sys.map_range(frame, va, rights, pages).map_err(WindowError::Kernel)?;
         let m = Mapping {
             va,
             len,

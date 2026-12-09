@@ -263,6 +263,22 @@ pub struct Vfs {
     /// The backend serving `//` after the pivot (`None`: the boot
     /// ConstFs still does).
     pivot: Option<usize>,
+    /// The last merged directory listing READDIR built, for the pages
+    /// after the first (see `readdir`). One entry: listings are walked
+    /// page after page by one client at a time in practice.
+    listing: core::cell::RefCell<Option<(ListingKey, Vec<Entry>)>>,
+}
+
+/// What a cached listing is valid for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ListingKey {
+    brand: u64,
+    handle: u64,
+    backend: usize,
+    node: NodeId,
+    generation: u64,
+    version: u64,
+    epoch: u64,
 }
 
 /// Where the boot ConstFs stays reachable after the root pivot.
@@ -374,6 +390,7 @@ impl Vfs {
             group: None,
             root_volume: None,
             pivot: None,
+            listing: core::cell::RefCell::new(None),
         }
     }
 
@@ -907,7 +924,7 @@ impl Vfs {
     // argument using the backing's root. Scoped views must never invoke
     // that traversal. A final symlink is still available for READLINK.
     fn require_directory(backend: &dyn FsBackend, node: NodeId, scoped: bool) -> Result<(), u64> {
-        if scoped && !backend.stat(node).is_some_and(|s| s.kind == Kind::Dir) {
+        if scoped && !backend.stat_brief(node).is_some_and(|s| s.kind == Kind::Dir) {
             return Err(fs::FS_E_NOT_DIR);
         }
         Ok(())
@@ -946,7 +963,7 @@ impl Vfs {
         }
         let comps = split_comps(&local);
         let node = self.walk_backend_checked(backend, &comps, self.session(brand)?.namespace.is_some())?;
-        let st = self.client_stat(backend, node).ok_or(FS_E_NOT_FOUND)?;
+        let st = self.backends.get(backend).and_then(|b| b.stat_brief(node)).ok_or(FS_E_NOT_FOUND)?;
         let qid = fs::pack_qid(st.kind.as_byte(), st.version).ok_or(FS_E_IO)?;
         let size = st.size;
         let generation = self.generation_of(backend, node)?;
@@ -1007,7 +1024,7 @@ impl Vfs {
         let st = self
             .backends
             .get(backend)
-            .and_then(|b| b.stat(node))
+            .and_then(|b| b.stat_brief(node))
             .ok_or(FS_E_NOT_FOUND)?;
         let qid = fs::pack_qid(st.kind.as_byte(), st.version).ok_or(FS_E_IO)?;
         let generation = self.generation_of(backend, node)?;
@@ -1060,20 +1077,69 @@ impl Vfs {
             return Err(FS_E_PERM);
         }
         let backend = self.backends.get(fid.backend).ok_or(FS_E_NOT_FOUND)?;
+        // The listing cache (2026-12-09): a paged READDIR rebuilt the
+        // whole merged listing for every page — O(n²) over a big
+        // directory. A resumed page (cookie ≠ 0) reuses the listing the
+        // first page built while the directory's version and the
+        // namespace's binding set are unchanged; the first page always
+        // rebuilds.
+        let version = backend.stat_brief(fid.node).map_or(u64::MAX, |s| s.version);
+        let key = ListingKey {
+            brand,
+            handle,
+            backend: fid.backend,
+            node: fid.node,
+            generation: fid.generation,
+            version,
+            epoch: self.namespace(brand)?.epoch(),
+        };
+        let mut cache = self.listing.borrow_mut();
+        let hit = cookie != 0 && cookie != FS_READDIR_END && cache.as_ref().is_some_and(|(k, _)| *k == key);
+        if !hit {
+            let entries = self.build_listing(brand, fid)?;
+            *cache = Some((key, entries));
+        }
+        let entries = &cache.as_ref().expect("filled above").1;
+        // Cookie = идентичность последней выданной записи (план №5):
+        // поиск якоря по ключу, страница — сразу после него.
+        let start = if cookie == 0 || cookie == FS_READDIR_END {
+            0
+        } else {
+            match entries.iter().position(|e| readdir_cookie(&e.name) == cookie) {
+                Some(i) => i + 1,
+                // Якорь исчез (листинг поредел) — с начала: возможны
+                // дубликаты, но не потерянный хвост.
+                None => 0,
+            }
+        };
+        let end = start.saturating_add(max).min(entries.len());
+        let next = if end >= entries.len() {
+            FS_READDIR_END
+        } else if end == 0 {
+            0 // пустой ask (max == 0): клиент начинает заново
+        } else {
+            readdir_cookie(&entries[end - 1].name)
+        };
+        let page = entries[start.min(end)..end].to_vec();
+        Ok((page, next))
+    }
+
+    /// The whole merged listing of a directory: the backing's sorted
+    /// children (the fork home hidden) plus the mounts one component
+    /// below (a mount replaces a same-named child).
+    fn build_listing(&self, brand: u64, fid: &Fid) -> Result<Vec<Entry>, u64> {
+        let backend = self.backends.get(fid.backend).ok_or(FS_E_NOT_FOUND)?;
         let mut entries: Vec<Entry> = backend
             .readdir(fid.node)
             .map_err(|e| e.status())?
             .into_iter()
             .filter(|(name, _)| fid.global != "/" || !name.contains(':'))
             .filter(|(name, _)| name != FORK_DIR)
-            .map(|(name, mut stat)| {
-                if stat.kind == Kind::Dir {
-                    if let Some(st) = backend.lookup(fid.node, &name).ok().and_then(|n| self.client_stat(fid.backend, n)) {
-                        stat.size = st.size;
-                    }
-                }
-                Entry { name, stat }
-            })
+            // The backings count a subdirectory's entries themselves,
+            // the fork home left out (2026-12-09): the per-subdir
+            // lookup + stat + `.forks` lookup here re-scanned the parent
+            // and each child.
+            .map(|(name, stat)| Entry { name, stat })
             .collect();
         // The mounts one component below (deepest bindings first — a
         // shallower binding replaces a deeper one's entry for the same
@@ -1098,28 +1164,7 @@ impl Vfs {
                 }
             }
         }
-        // Cookie = идентичность последней выданной записи (план №5):
-        // поиск якоря по ключу, страница — сразу после него.
-        let start = if cookie == 0 || cookie == FS_READDIR_END {
-            0
-        } else {
-            match entries.iter().position(|e| readdir_cookie(&e.name) == cookie) {
-                Some(i) => i + 1,
-                // Якорь исчез (листинг поредел) — с начала: возможны
-                // дубликаты, но не потерянный хвост.
-                None => 0,
-            }
-        };
-        let end = start.saturating_add(max).min(entries.len());
-        let next = if end >= entries.len() {
-            FS_READDIR_END
-        } else if end == 0 {
-            0 // пустой ask (max == 0): клиент начинает заново
-        } else {
-            readdir_cookie(&entries[end - 1].name)
-        };
-        let page = entries.into_iter().skip(start).take(end - start).collect();
-        Ok((page, next))
+        Ok(entries)
     }
 
     /// Identifies an open file and its current version for cached snapshots.
@@ -1258,7 +1303,7 @@ impl Vfs {
         let st = self
             .backends
             .get(backend)
-            .and_then(|b| b.stat(node))
+            .and_then(|b| b.stat_brief(node))
             .ok_or(FS_E_NOT_FOUND)?;
         let qid = fs::pack_qid(st.kind.as_byte(), st.version).ok_or(FS_E_IO)?;
         let generation = self.generation_of(backend, node)?;
@@ -1441,7 +1486,7 @@ impl Vfs {
         let st = self
             .backends
             .get(backend)
-            .and_then(|b| b.stat(node))
+            .and_then(|b| b.stat_brief(node))
             .ok_or(FS_E_NOT_FOUND)?;
         let qid = fs::pack_qid(st.kind.as_byte(), st.version).ok_or(FS_E_IO)?;
         let size = st.size;
@@ -1889,15 +1934,10 @@ impl Vfs {
         Ok(())
     }
 
-    /// The node's stat as clients see it: a directory's entry count
-    /// leaves out its hidden fork home.
+    /// The node's stat as clients see it (a directory's entry count
+    /// leaves out its hidden fork home — the backings' own count does).
     fn client_stat(&self, backend: usize, node: NodeId) -> Option<NodeStat> {
-        let b = self.backends.get(backend)?;
-        let mut st = b.stat(node)?;
-        if st.kind == Kind::Dir && b.lookup(node, FORK_DIR).is_ok() {
-            st.size = st.size.saturating_sub(1);
-        }
-        Some(st)
+        self.backends.get(backend)?.stat(node)
     }
 
     // -- Emulated forks (backings without native ones) ---------------

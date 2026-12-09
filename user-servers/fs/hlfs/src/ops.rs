@@ -82,12 +82,16 @@ impl<D: BlockDevice> Volume<D> {
             match step {
                 Undo::Run { lba, n } => self.alloc.free_run(lba, n),
                 Undo::ObjHead { oid, lba, gen } => {
-                    if let Some(e) = self.objs.iter_mut().find(|e| e.oid == oid) {
+                    if let Some(e) = self.obj_index(oid).map(|i| &mut self.objs[i]) {
                         e.lba = lba;
                         e.gen = gen;
                     }
                 }
-                Undo::ObjPush { oid } => self.objs.retain(|e| e.oid != oid),
+                Undo::ObjPush { oid } => {
+                    if let Some(i) = self.obj_index(oid) {
+                        self.objs.remove(i);
+                    }
+                }
                 Undo::ObjRemove { entry } => {
                     match self.objs.binary_search_by_key(&entry.oid, |e| e.oid) {
                         Ok(_) => {} // чужая правка — не затираем
@@ -136,6 +140,16 @@ impl<D: BlockDevice> Volume<D> {
     /// (§8.6/план №3: «исход неизвестен» — честное состояние) и `Err`;
     /// откат операции допишет остальное.
     fn txn_write_data(&mut self, lba: u64, buf: &[u8; BLK]) -> HlfsResult<()> {
+        // A block whose older metadata image still sits in the ring
+        // would be overwritten by that image at the next checkpoint or
+        // replay (freed metadata reused for data — found 2026-12-09 by
+        // a remount after an overwrite). Retire the ring first.
+        if self.journal.holds_image(lba) {
+            if let Err(e) = Journal::checkpoint(&mut self.dev, &mut self.journal, &mut self.sb, &mut self.sb_rot) {
+                self.poisoned = true;
+                return Err(e);
+            }
+        }
         if let Err(e) = self.dev.write_block(lba, buf, false) {
             self.poisoned = true;
             return Err(e);
@@ -145,7 +159,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Правка головы в таблице объектов (старая пара запоминается).
     fn txn_set_obj_head(&mut self, oid: u64, lba: u64, gen: u32) {
-        if let Some(e) = self.objs.iter_mut().find(|e| e.oid == oid) {
+        if let Some(e) = self.obj_index(oid).map(|i| &mut self.objs[i]) {
             self.txn_undo.push(Undo::ObjHead { oid, lba: e.lba, gen: e.gen });
             e.lba = lba;
             e.gen = gen;
@@ -155,13 +169,21 @@ impl<D: BlockDevice> Volume<D> {
     /// Push в таблицу объектов (откат снимает).
     fn txn_push_obj(&mut self, entry: ObjEntry) {
         self.txn_undo.push(Undo::ObjPush { oid: entry.oid });
-        self.objs.push(entry);
-        self.objs.sort_by_key(|e| e.oid);
+        // Sorted insert (the table's invariant; the push + sort it
+        // replaced was O(n log n) per birth).
+        let at = match self.objs.binary_search_by_key(&entry.oid, |e| e.oid) {
+            Ok(i) => {
+                self.objs[i] = entry;
+                return;
+            }
+            Err(i) => i,
+        };
+        self.objs.insert(at, entry);
     }
 
     /// Снять объект из таблицы (откат возвращает).
     fn txn_retain_obj(&mut self, oid: u64) {
-        if let Some(i) = self.objs.iter().position(|e| e.oid == oid) {
+        if let Some(i) = self.obj_index(oid) {
             self.txn_undo.push(Undo::ObjRemove { entry: self.objs[i].clone() });
             self.objs.remove(i);
         }
@@ -500,10 +522,8 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Подсказка размещения: голова родителя (§4.8).
     fn head_hint(&self, oid: u64) -> u64 {
-        self.objs
-            .iter()
-            .find(|e| e.oid == oid)
-            .map(|e| e.head_block())
+        self.obj_index(oid)
+            .map(|i| self.objs[i].head_block())
             .unwrap_or(self.sb.journal_off + self.sb.journal_len)
     }
 
