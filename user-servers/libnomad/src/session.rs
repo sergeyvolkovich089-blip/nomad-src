@@ -50,7 +50,9 @@
 //! wire carries four slots — so a request with `k` caps is announced by
 //! one `REQ` word (cap 0 riding it) followed by `k-1` `TRAIN` words
 //! (caps 1..k riding each). Replies are symmetric. `IPC_SEND` blocks
-//! on a full channel, so trains cannot tear; `MOVE` (transfer) is used
+//! on a full channel, so one sender's train stays in order; other
+//! clients' words may land inside it on the shared doorbell — the
+//! server loop holds those aside until the train is in; `MOVE` (transfer) is used
 //! for request caps (the old ABI's frame-convey semantics: the receiver
 //! owns the reference), `COPY` for reply caps a server wants to keep
 //! (a minted read-only window is still the client's to hold).

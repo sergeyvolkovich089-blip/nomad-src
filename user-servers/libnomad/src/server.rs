@@ -230,6 +230,49 @@ struct PendingConnect {
 /// ring loses its slot to the next CONNECT).
 const PENDING: usize = 8;
 
+/// Doorbell words held while one client's cap train is collected.
+const STASH: usize = 16;
+
+/// One received doorbell message: (word, badge, cap buffer).
+type Word = (u64, u64, [usize; 5]);
+
+/// Words of other clients that arrived in the middle of a cap train
+/// (2026-12-09). The kernel keeps one sender's messages in order, but a
+/// doorbell is shared: once a client's `REQ` wakes the server, the
+/// client may be preempted before its `TRAIN` words follow, and another
+/// client's word lands in between. Held in arrival order and served
+/// before the next receive.
+struct Stash {
+    words: [Option<Word>; STASH],
+    len: usize,
+}
+
+impl Stash {
+    const fn new() -> Self {
+        Self { words: [None; STASH], len: 0 }
+    }
+
+    /// `false`: full — the word is dropped (protocol damage).
+    fn push(&mut self, w: Word) -> bool {
+        if self.len == STASH {
+            return false;
+        }
+        self.words[self.len] = Some(w);
+        self.len += 1;
+        true
+    }
+
+    /// The oldest held word of `badge` (or of anyone: `None`).
+    fn take(&mut self, badge: Option<u64>) -> Option<Word> {
+        let i = (0..self.len).find(|&i| badge.is_none_or(|b| self.words[i].is_some_and(|w| w.1 == b)))?;
+        let w = self.words[i].take();
+        self.words.copy_within(i + 1..self.len, i);
+        self.len -= 1;
+        self.words[self.len] = None;
+        w
+    }
+}
+
 /// Every this many accepted connections the loop probes the live ones
 /// (a dead client never says BYE: its process just ends).
 const SWEEP_EVERY: u32 = 16;
@@ -277,6 +320,8 @@ pub struct ServerLoop {
     next_conn: u64,
     /// Connections accepted since the last liveness sweep.
     accepted: u32,
+    /// Other clients' words that arrived inside a cap train.
+    stash: Stash,
 }
 
 impl ServerLoop {
@@ -308,6 +353,7 @@ impl ServerLoop {
             door_mint: Some((doorbell, CapKind::Owned)),
             next_conn: 1,
             accepted: 0,
+            stash: Stash::new(),
         })
     }
 
@@ -351,6 +397,7 @@ impl ServerLoop {
             door_mint: conveyed_door_mint(),
             next_conn: 1,
             accepted: 0,
+            stash: Stash::new(),
         })
     }
 
@@ -376,18 +423,23 @@ impl ServerLoop {
     /// rides the seams it already holds.
     pub fn run<H: Handler>(&mut self, handler: &mut H) -> LoopError {
         loop {
-            let mut capbuf = [0usize; 5];
-            let (res, badge) = ipc::ipc_recv_buf(
-                self.doorbell,
-                self.doorbell_kind,
-                capbuf.as_mut_ptr() as usize,
-                capbuf.len(),
-            );
-            let word = match res {
-                SysResult::Ok(v) => v,
-                SysResult::Err(c) => return LoopError::Kernel(c),
+            let (word, badge, capbuf) = match self.stash.take(None) {
+                Some(w) => w,
+                None => {
+                    let mut capbuf = [0usize; 5];
+                    let (res, badge) = ipc::ipc_recv_buf(
+                        self.doorbell,
+                        self.doorbell_kind,
+                        capbuf.as_mut_ptr() as usize,
+                        capbuf.len(),
+                    );
+                    match res {
+                        SysResult::Ok(v) => (v as u64, badge as u64, capbuf),
+                        SysResult::Err(c) => return LoopError::Kernel(c),
+                    }
+                }
             };
-            let dispatched = self.dispatch(handler, word as u64, badge as u64, capbuf);
+            let dispatched = self.dispatch(handler, word, badge, capbuf);
             if let Err(e) = self.flush_deferred(handler) {
                 return e;
             }
@@ -517,17 +569,30 @@ impl ServerLoop {
                         got[i] = capbuf[1 + i] as u64;
                     }
                     for i in n..caps as usize {
-                        let mut train = [0usize; 5];
-                        let (res, _) = ipc::ipc_recv_buf(
-                            self.doorbell,
-                            self.doorbell_kind,
-                            train.as_mut_ptr() as usize,
-                            train.len(),
-                        );
-                        match res {
-                            SysResult::Ok(_) => {}
-                            SysResult::Err(c) => return Err(LoopError::Kernel(c)),
-                        }
+                        // This client's next word; other clients'
+                        // words wait in the stash (see `Stash`).
+                        let train = match self.stash.take(Some(badge)) {
+                            Some((_, _, buf)) => buf,
+                            None => loop {
+                                let mut buf = [0usize; 5];
+                                let (res, b) = ipc::ipc_recv_buf(
+                                    self.doorbell,
+                                    self.doorbell_kind,
+                                    buf.as_mut_ptr() as usize,
+                                    buf.len(),
+                                );
+                                let w = match res {
+                                    SysResult::Ok(v) => v as u64,
+                                    SysResult::Err(c) => return Err(LoopError::Kernel(c)),
+                                };
+                                if b as u64 == badge {
+                                    break buf;
+                                }
+                                if !self.stash.push((w, b as u64, buf)) {
+                                    return Err(LoopError::Protocol);
+                                }
+                            },
+                        };
                         if train[0] < 1 || i >= 4 {
                             return Err(LoopError::Protocol);
                         }
@@ -825,16 +890,25 @@ impl ServerLoop {
     /// park). The sockets server (srv-net) drives its whole session
     /// plane through this wing between NIC polls.
     pub fn poll_once<H: Handler>(&mut self, handler: &mut H) -> Result<bool, LoopError> {
-        let mut capbuf = [0usize; 5];
-        let (res, badge) = ipc::ipc_try_recv_buf(
-            self.doorbell,
-            self.doorbell_kind,
-            capbuf.as_mut_ptr() as usize,
-            capbuf.len(),
-        );
-        match res {
-            SysResult::Ok(v) => {
-                let dispatched = self.dispatch(handler, v as u64, badge as u64, capbuf);
+        let next = match self.stash.take(None) {
+            Some(w) => Some(w),
+            None => {
+                let mut capbuf = [0usize; 5];
+                let (res, badge) = ipc::ipc_try_recv_buf(
+                    self.doorbell,
+                    self.doorbell_kind,
+                    capbuf.as_mut_ptr() as usize,
+                    capbuf.len(),
+                );
+                match res {
+                    SysResult::Ok(v) => Some((v as u64, badge as u64, capbuf)),
+                    SysResult::Err(_) => None,
+                }
+            }
+        };
+        match next {
+            Some((word, badge, capbuf)) => {
+                let dispatched = self.dispatch(handler, word, badge, capbuf);
                 self.flush_deferred(handler)?;
                 match dispatched {
                     // The same rule as run(): a client's protocol
@@ -843,7 +917,7 @@ impl ServerLoop {
                     Err(e) => Err(e),
                 }
             }
-            SysResult::Err(_) => Ok(false),
+            None => Ok(false),
         }
     }
 }
@@ -861,6 +935,23 @@ pub fn irq_notify(self_sender: CapHandle, line: u64) -> Result<(), u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stash_serves_by_badge_then_in_arrival_order() {
+        let mut st = Stash::new();
+        assert!(st.push((1, 0xA, [0; 5])));
+        assert!(st.push((2, 0xB, [0; 5])));
+        assert!(st.push((3, 0xA, [0; 5])));
+        assert_eq!(st.take(Some(0xB)).map(|w| w.0), Some(2));
+        assert_eq!(st.take(Some(0xC)), None);
+        assert_eq!(st.take(None).map(|w| w.0), Some(1));
+        assert_eq!(st.take(None).map(|w| w.0), Some(3));
+        assert_eq!(st.take(None), None);
+        for i in 0..STASH {
+            assert!(st.push((i as u64, 0, [0; 5])));
+        }
+        assert!(!st.push((99, 0, [0; 5])), "full: the word is refused");
+    }
 
     #[test]
     fn a_task_death_word_lands_in_notify_not_protocol() {
@@ -895,6 +986,7 @@ mod tests {
             door_mint: None,
             next_conn: 1,
             accepted: 0,
+            stash: Stash::new(),
         };
         let mut reaper = Reaper { badge: 0, data: [0; 4], calls: 0 };
         // EXIT | 0x42 under the arming's badge 0x777: the payload
