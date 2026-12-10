@@ -107,8 +107,8 @@ Nomad — нативная capability-ОС с моделью боксов (в д
 
 #### Фаза 4. Нативные утилиты и ФС (под модель боксов)
 - [ ] **4.1 Нативные утилиты (`user-servers/native/utils/`, `build-utils.sh`):**
-  - [ ] Добавить `chpass` поверх `NM_USERS_OP_USER_PASSWORD` и `pst` (снапшот `NM_PM_OP_LIST`/`INFO` без 500 мс паузы).
-  - [ ] Добавить `NM_PM_OP_SIGNAL = 7` в `user-servers/native/libnomad-c/include/nomad/nm.h`, реализовать `sigp` как встроенную команду `nsh` и расширить `PM_OP_SIGNAL` в `srv-exec` на работу по переданному `proc_cap` (межбоксовая capability-модель).
+  - [x] Добавить `chpass` поверх `NM_USERS_OP_USER_PASSWORD` и `pst` (снапшот `NM_PM_OP_LIST`/`INFO` без 500 мс паузы). *(2026-12-11, `d968610`; собраны и положены в образ консоли, на живой консоли не запускались.)*
+  - [x] *(частично, `c0c36f7`: `NM_PM_OP_SIGNAL` в `nm.h`, `sigp` в `nsh` + `lwsyslogin`, 374 host-проверки; расширение `PM_OP_SIGNAL` на работу по `proc_cap` не сделано — сигналить можно только приложениям своей сессии.)* Добавить `NM_PM_OP_SIGNAL = 7` в `user-servers/native/libnomad-c/include/nomad/nm.h`, реализовать `sigp` как встроенную команду `nsh` и расширить `PM_OP_SIGNAL` в `srv-exec` на работу по переданному `proc_cap` (межбоксовая capability-модель).
   - [ ] Добавить `FS_OP_MEDIA_LIST` и `FS_OP_FSCK` (на базе `hlfs::fsck::fsck_level0`/`fsck_level2`) в `proto/fs.nidl`, `abi/fs`, `servers/fs/src/media.rs`, `serve.rs`.
   - [ ] Добавить манифестный грант `<grant service="media"/>` для доверенных утилит, реализовать `invol` и `salvol`.
 - [ ] **4.2 `FS_OP_MOUNT` / `FS_OP_UMOUNT` (per-session под модель боксов):**

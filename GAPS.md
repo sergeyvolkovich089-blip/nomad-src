@@ -46,7 +46,7 @@
 - Нет `mount`/`umount` на таргете, нет жёстких ссылок (`FS_OP_LINK`) и дисковых квот.
 
 ### 3.4 Пользовательское окружение (не графическое)
-- Шелл и утилиты: ядро `nsh` (`user-servers/native/nsh`) и базовые нативные утилиты (`ld`, `catf`, `cpf`, `crd`, `dlf`, `mvf`, `chn`, `lvolfs`, `date`, `shut`, `load`, `tasks`, `usr` в `user-servers/native/utils`) есть; нет интеграции Lua 5.4 в `nsh` и оставшихся утилит (`chpass`, `invol`, `salvol`, `pst`, `sigp`), не проверено вживую на стенде.
+- Шелл и утилиты: ядро `nsh` (`user-servers/native/nsh`) и базовые нативные утилиты (`ld`, `catf`, `cpf`, `crd`, `dlf`, `mvf`, `chn`, `lvolfs`, `date`, `shut`, `load`, `tasks`, `usr` в `user-servers/native/utils`) есть; нет интеграции Lua 5.4 в `nsh` и оставшихся утилит (`invol`, `salvol`), не проверено вживую на стенде.
 - Нет TTY/PTY-сервера (`libposix/src/tty.rs` — эмуляция над serial, `pty`/`ptmx` отсутствуют) — без PTY не будет терминального эмулятора в оболочке.
 - Нет `getpw*`/`getgr*`, `/etc/passwd`-плоскости и NSS; пользователи — только в фактах `srv-auth`. PAM — один модуль.
 - Нет управления сервисами кроме статического плана `srv-init` (нет запуска/остановки/рестарта по запросу, нет журналирования логов в файл).
@@ -63,7 +63,7 @@
 
 **Этап 2 — то, на что встанет оболочка:**
 2. `virtio-input` (плагин `srv-input`); `virtio-gpu` и подключение композитора к `srv-display`.
-3. PTY-сервер + Lua 5.4 в `nsh` + оставшиеся утилиты (`chpass`, `invol`, `salvol`, `pst`, `sigp`).
+3. PTY-сервер + Lua 5.4 в `nsh` + оставшиеся утилиты (`invol`, `salvol`).
 4. Проверка DNS-запроса и TCP на стенде; клиенты `NS_OP_DNS_*` (`getaddrinfo`).
 
 **Этап 3 — полноценность:**
