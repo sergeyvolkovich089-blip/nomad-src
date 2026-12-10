@@ -403,6 +403,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
             abi::SYS_TASK_SET_PRIO => {
                 self.task_set_prio(ctx, args, queue).map(HandlerOutcome::Value)
             }
+            abi::SYS_TASK_INTERRUPT => {
+                self.task_interrupt(ctx, args, queue).map(HandlerOutcome::Value)
+            }
             abi::SYS_TASK_GROUP_KILL => {
                 self.task_group_kill(ctx, args).map(HandlerOutcome::Value)
             }

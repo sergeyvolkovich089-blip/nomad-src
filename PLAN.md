@@ -125,8 +125,9 @@ Nomad — нативная capability-ОС с моделью боксов (в д
   - [x] Добавить IRQ-безопасные `try_get` / `try_notify_target` (на `try_lock`) в `ChannelTable`, в `IrqNotify::on_irq` (`kernel/impl/kernel/src/boot.rs:1538-1564`) доставлять `Message::plain(irq, badge)`, будить `recv_q` и цепочку `notify_target()`.
   - [x] Добавить host-тесты в `kernel/impl/system_impl/src/tests_step25.rs`.
   - *(2026-12-11: вместо `NotifyTarget` привязка хранит `IrqTarget::{Sleep, Channel(Arc<KernelChannel>)}` — IRQ-путь не берёт слот-лок таблицы каналов и не клонирует `Arc`; нотификация приёмника канала стала двумя атомиками (раньше Mutex). Host-тесты + QEMU гость a; на реальном IRQ-под-нагрузкой не проверено. Потребители (srv-net/drv-nic) пока на старом пути.)*
-- [ ] **5.2 `SYS_TASK_INTERRUPT` (отмена блокирующих ожиданий для любого бокса):**
-  - [ ] Добавить сисколл на базе `NotificationTable::cancel_wait` + `try_wake` + `INTR_BADGE`, плюс проверку флага отмены перед авто-перезапуском `IPC_RECV`/`IPC_SEND` в `kernel/impl/kernel/src/dispatcher.rs:401-410`.
+- [x] **5.2 `SYS_TASK_INTERRUPT` (отмена блокирующих ожиданий для любого бокса):**
+  - [x] Добавить сисколл на базе `NotificationTable::cancel_wait` + `try_wake` + `INTR_BADGE`, плюс проверку флага отмены перед авто-перезапуском `IPC_RECV`/`IPC_SEND` в `kernel/impl/kernel/src/dispatcher.rs:401-410`.
+  - *(2026-12-11, `SYS_TASK_INTERRUPT`=83, право SCHED. Отличие от плана: правки `dispatcher.rs` не понадобились — защёлка `intr_pending` на задаче и прерываемая парковка (`wait_interruptible`) проверяются в `park_on`/SLEEP_WAIT/FUTEX_WAIT под тем же апдейтом записи, что переводит в Blocked, и покрывают оба пути рестарта. SLEEP/FUTEX → бейдж `SLEEP_INTR_BADGE`=1<<62, IPC → `IPC_INTERRUPTED`=819; готовые данные выигрывают, защёлка переживает до следующего ожидания. Не прерывает бегущую задачу и не запускает обработчики. Host-тесты + QEMU гость a; на реальном EINTR-потребителе (libposix) не проверено.)*
 
 ---
 

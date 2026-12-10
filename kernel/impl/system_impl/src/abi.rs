@@ -631,6 +631,17 @@ pub const SYS_AS_CPU_TIME: usize = 81;
 /// нового пула с этой квотой (`max_order == usize::MAX` наследует потолок
 /// родителя). Уничтожение/ревокация субпула возвращает остаток родителю.
 pub const SYS_POOL_SPLIT: usize = 82;
+/// `TASK_INTERRUPT(task, task_kind)` (2026-12-11) — право `SCHED`.
+///
+/// Обрывает ОДНО блокирующее ожидание задачи: SLEEP_WAIT/FUTEX_WAIT
+/// возвращают [`SLEEP_INTR_BADGE`], IPC_SEND/IPC_RECV — код
+/// `IPC_INTERRUPTED` (если данные уже есть, они выигрывают). Вызов
+/// защёлкивает прерывание: придя до парковки, оно оборвёт ближайшее
+/// ожидание. Бегущую (не ждущую) задачу не останавливает и обработчиков
+/// не запускает. Приговорённой (`kill_pending`) задаче — успех без
+/// эффекта: kill сильнее. Возврат: 1 — задача разбужена из парковки,
+/// 0 — иначе (защёлка стоит).
+pub const SYS_TASK_INTERRUPT: usize = 83;
 /// `CPU_STATS(STATS_MEMORY) -> (rax = свободно, rdx = всего)` — кадры 4К
 /// пользовательского бюджета машины (тот же агрегат без имён).
 pub const STATS_MEMORY: usize = usize::MAX - 1;
@@ -654,6 +665,11 @@ pub const FUTEX_WAKE_WORD: usize = 1;
 /// Бейдж таймаута в результате `FUTEX_WAIT` (зеркало
 /// `impl/kernel::alarm::TIMEOUT_BADGE`): сработал дедлайн, а не wake.
 pub const FUTEX_TIMEOUT_BADGE: usize = 1 << 63;
+/// Бейдж прерывания в результате `SLEEP_WAIT`/`FUTEX_WAIT`: ожидание
+/// оборвал `TASK_INTERRUPT`, а не wake и не дедлайн. (Бейджи, которые
+/// шлют сами пользователи — SLEEP_WAKE, привязки — не маскируются:
+/// подделать его, как и таймаут, может любой владелец права SIGNAL.)
+pub const SLEEP_INTR_BADGE: usize = 1 << 62;
 /// `cpu` «на усмотрение ядра» для `MSI_ALLOC` (цель по умолчанию).
 pub const MSI_CPU_DEFAULT: usize = usize::MAX;
 
@@ -856,6 +872,7 @@ mod tests {
             SYS_IRQ_BIND,
             SYS_IRQ_UNBIND,
             SYS_IRQ_ACK,
+            SYS_TASK_INTERRUPT,
             SYS_MEM_ALLOC,
             SYS_MEM_MAP,
             SYS_MEM_UNMAP,

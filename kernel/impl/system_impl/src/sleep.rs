@@ -111,8 +111,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // блокировки приёмника — парковка возвращает базовый приоритет.
         let _ = self.nt.unboost(self.reg, ctx.task);
         // Лок ячейки уже отпущен resolve_cap_object: дальше очередь и реестр.
-        match self.nt.wait(self.reg, qid, ctx.cpu, ctx.task) {
+        match self.nt.wait_interruptible(self.reg, qid, ctx.cpu, ctx.task) {
             Ok(WaitOutcome::Delivered(word)) => Ok(HandlerOutcome::Value(word)),
+            Ok(WaitOutcome::Interrupted) => Ok(HandlerOutcome::Value(abi::SLEEP_INTR_BADGE)),
             Ok(WaitOutcome::Parked) => {
                 // Будильник — как у FUTEX_WAIT (правка 2026-12-08): только
                 // для запаркованной задачи; истечение отдаёт
@@ -275,8 +276,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
         // PI-буст живёт до блокировки: парковка возвращает базу.
         let _ = self.nt.unboost(self.reg, ctx.task);
-        match self.nt.wait(self.reg, qid, ctx.cpu, ctx.task) {
+        match self.nt.wait_interruptible(self.reg, qid, ctx.cpu, ctx.task) {
             Ok(WaitOutcome::Delivered(word)) => Ok(HandlerOutcome::Value(word)),
+            Ok(WaitOutcome::Interrupted) => Ok(HandlerOutcome::Value(abi::SLEEP_INTR_BADGE)),
             Ok(WaitOutcome::Parked) => {
                 // Будильник — только для действительно запаркованной
                 // задачи: при доставке без парковки он остался бы
@@ -720,7 +722,7 @@ mod tests {
         // 76 — IPC_CHANNEL_NOTIFY (2026-12-08, wait-any).
         // 79 — POOL_QUERY (2026-12-09); 80/81 — CPU_STATS/AS_CPU_TIME
         // (2026-12-10, учёт нагрузки).
-        for n in [0usize, 83, 84, usize::MAX] {
+        for n in [0usize, 84, 85, usize::MAX] {
             assert_eq!(
                 decode_error(call(&c, n, [0; 6])),
                 Some(code::BAD_SYSCALL),

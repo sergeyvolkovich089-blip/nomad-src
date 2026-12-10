@@ -160,6 +160,7 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_CPU_STATS         80 /* cpu -> busy, rdx = idle (MAX: count) */
 #define NOMAD_SYS_AS_CPU_TIME       81 /* as, kind -> ticks the process ran */
 #define NOMAD_SYS_POOL_SPLIT        82 /* parent, kind, pages, max_order -> owned subpool */
+#define NOMAD_SYS_TASK_INTERRUPT    83 /* task, kind -> 1 woke a parked wait, 0 latched */
 #define NOMAD_STATS_MEMORY          (UINT64_MAX - 1) /* CPU_STATS: free, rdx = total frames */
 #define NOMAD_SYS_TIME_REALTIME     66
 #define NOMAD_SYS_TIME_SET_REALTIME 67
@@ -172,6 +173,7 @@ typedef struct nomad_resdesc {
  * таймаута в результате FUTEX_WAIT (сработал дедлайн, не wake). */
 #define NOMAD_FUTEX_WAKE_WORD        1
 #define NOMAD_FUTEX_TIMEOUT_BADGE    (1ull << 63)
+#define NOMAD_SLEEP_INTR_BADGE       (1ull << 62) /* SLEEP_WAIT/FUTEX_WAIT broken by TASK_INTERRUPT */
 /* `cpu` «на усмотрение ядра» для MSI_ALLOC (цель по умолчанию). */
 #define NOMAD_MSI_CPU_DEFAULT        UINT64_MAX
 /* Группы задач (шаг 22): создание/удаление/лимиты/запросы квот. */
@@ -297,6 +299,7 @@ typedef struct nomad_resdesc {
 #define NOMAD_E_IPC_DONATE_DEPTH       816 /* шаг 23: цепочка A->B->C и глубже */
 #define NOMAD_E_IPC_CAP_OVERFLOW       817 /* буфер хендлов мал (шаг 24) */
 #define NOMAD_E_IPC_HAS_CAPS           818 /* сообщение с капами — приёмнику без буфера */
+#define NOMAD_E_IPC_INTERRUPTED        819 /* блокирующий SEND/RECV прерван TASK_INTERRUPT */
 #define NOMAD_E_FUTEX_VALUE_MISMATCH   819 /* шаг 25: слово сменили до парковки (EAGAIN) */
 
 /* DMA/устройства (900..=916; п.12 — гейт ECAM). */
@@ -1076,6 +1079,18 @@ static inline int64_t nomad_task_kill(nomad_cap_t task,
                                        enum nomad_cap_kind kind)
 {
     return nomad_syscall2(NOMAD_SYS_TASK_KILL, task, (uint64_t)kind);
+}
+
+/** `TASK_INTERRUPT(task, kind)` (право SCHED): оборвать ОДНО блокирующее
+ *  ожидание задачи (SLEEP_WAIT/FUTEX_WAIT -> NOMAD_SLEEP_INTR_BADGE,
+ *  IPC_SEND/IPC_RECV -> NOMAD_E_IPC_INTERRUPTED; готовые данные
+ *  выигрывают). Защёлкивается: пришедшее до парковки оборвёт ближайшее
+ *  ожидание. Не останавливает бегущую задачу, обработчиков не запускает.
+ *  Возврат: 1 — задача разбужена из парковки, 0 — иначе. */
+static inline int64_t nomad_task_interrupt(nomad_cap_t task,
+                                            enum nomad_cap_kind kind)
+{
+    return nomad_syscall2(NOMAD_SYS_TASK_INTERRUPT, task, (uint64_t)kind);
 }
 
 /** `TASK_EXIT_BIND(task, kind, target, target_kind, badge)` (право

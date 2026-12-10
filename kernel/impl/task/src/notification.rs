@@ -200,6 +200,9 @@ pub enum WaitOutcome {
     /// Задача переведена в Blocked и стоит в списке ожидания; разбудит
     /// [`NotificationTable::signal`] / [`NotificationTable::signal_irq`].
     Parked,
+    /// Прерываемое ожидание нашло защёлку `TASK_INTERRUPT`: защёлка
+    /// снята, задача НЕ парковалась (остаётся Running).
+    Interrupted,
 }
 
 /// Отчёт [`NotificationTable::signal`] — для диспетчера и тестов.
@@ -467,6 +470,32 @@ impl<A: Arch> NotificationTable<A> {
         cpu: CpuId,
         id: TaskId,
     ) -> Result<WaitOutcome, NotifyError> {
+        self.wait_with(reg, qid, cpu, id, false)
+    }
+
+    /// То же, но прерываемое (`TASK_INTERRUPT`): накопленное слово
+    /// по-прежнему выигрывает; иначе взведённая защёлка снимается и
+    /// возвращается [`WaitOutcome::Interrupted`] без парковки. Проверка —
+    /// под тем же апдейтом записи, что переводит задачу в Blocked, поэтому
+    /// прерывание, пришедшее до парковки, не теряется.
+    pub fn wait_interruptible(
+        &self,
+        reg: &TaskRegistry<A>,
+        qid: WaitQueueId,
+        cpu: CpuId,
+        id: TaskId,
+    ) -> Result<WaitOutcome, NotifyError> {
+        self.wait_with(reg, qid, cpu, id, true)
+    }
+
+    fn wait_with(
+        &self,
+        reg: &TaskRegistry<A>,
+        qid: WaitQueueId,
+        cpu: CpuId,
+        id: TaskId,
+        interruptible: bool,
+    ) -> Result<WaitOutcome, NotifyError> {
         let mut st = self.live(qid)?;
         if st.badge_word != 0 {
             let word = core::mem::take(&mut st.badge_word);
@@ -475,9 +504,13 @@ impl<A: Arch> NotificationTable<A> {
         // Запись ещё не блокирована — сначала легальный переход, потом
         // список ожидания (всё под локом очереди, одной операцией).
         let mut blocked = false;
+        let mut interrupted = false;
 
         reg.with_task_mut(cpu, id, |rec| {
-            if matches!(rec.task.state, TaskState::Running) {
+            if interruptible && rec.task.intr_pending {
+                rec.task.intr_pending = false;
+                interrupted = true;
+            } else if matches!(rec.task.state, TaskState::Running) {
                 rec.task.transition_running_to_blocked(qid);
                 rec.wait_seq = rec.wait_seq.wrapping_add(1);
                 // SAFETY: запись pinned в slab'е и жива, пока припаркована
@@ -488,10 +521,76 @@ impl<A: Arch> NotificationTable<A> {
                 blocked = true;
             }
         })?;
+        if interrupted {
+            return Ok(WaitOutcome::Interrupted);
+        }
         if !blocked {
             return Err(NotifyError::BadState);
         }
         Ok(WaitOutcome::Parked)
+    }
+
+    /// `TASK_INTERRUPT`: взвести защёлку и, если задача припаркована в
+    /// FIFO-очереди ожидания, снять её оттуда и разбудить.
+    ///
+    /// * Приговорённая (`kill_pending`) задача не трогается — kill
+    ///   сильнее.
+    /// * Припаркованная IPC-путём (`restart_syscall`): защёлка остаётся,
+    ///   сисколл переисполнится, сначала заберёт данные (они выигрывают),
+    ///   иначе его прерываемая парковка заберёт защёлку.
+    /// * Припаркованная SLEEP/FUTEX: защёлка снимается здесь, результат
+    ///   ожидания — `intr_badge`.
+    /// * Задача, которую успел разбудить signal/будильник (`cancel_wait`
+    ///   вернул `false`), не будится второй раз: защёлка прервёт
+    ///   следующее ожидание.
+    ///
+    /// Возврат: разбуженная задача (если будили).
+    pub fn interrupt(
+        &self,
+        reg: &TaskRegistry<A>,
+        id: TaskId,
+        intr_badge: usize,
+        local_cpu: CpuId,
+        local_q: &mut impl crate::ReadyQueueOps,
+    ) -> Result<Option<TaskId>, RegistryError> {
+        let mut parked: Option<(WaitQueueId, u64, bool)> = None;
+        let mut doomed = false;
+        reg.update_task(id, |rec| {
+            if rec.task.kill_pending {
+                doomed = true;
+                return;
+            }
+            rec.task.intr_pending = true;
+            if let TaskState::Blocked { queue } = rec.task.state {
+                parked = Some((queue, rec.wait_seq, rec.task.restart_syscall));
+            }
+        })?;
+        if doomed {
+            return Ok(None);
+        }
+        // Реестровый лок отпущен: cancel_wait берёт лок очереди, затем реестр.
+        let Some((queue, seq, restart)) = parked else {
+            return Ok(None);
+        };
+        if !self.cancel_wait(reg, id, queue, seq) {
+            return Ok(None); // signal/будильник выиграли: защёлка ждёт следующего
+        }
+        if !restart {
+            let _ = reg.update_task(id, |rec| rec.task.intr_pending = false);
+            reg.post_badge(id, intr_badge);
+        }
+        match reg.try_wake(id) {
+            WakeOutcome::Awoke { home } => {
+                if home != local_cpu {
+                    self.mailbox(home).lock().push_back(id);
+                    self.kick.kick(home);
+                } else {
+                    let _ = local_q.enqueue_wake(reg, home, id);
+                }
+                Ok(Some(id))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Сигнал на очередь: накопить бейдж, разбудить одного ожидающего

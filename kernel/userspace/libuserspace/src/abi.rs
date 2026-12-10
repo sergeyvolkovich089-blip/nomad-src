@@ -198,6 +198,9 @@ pub const SYS_AS_CPU_TIME: usize = 81;
 /// inherits the parent's max_order). Destroying/revoking the sub-pool
 /// refunds remaining pages back to the parent.
 pub const SYS_POOL_SPLIT: usize = 82;
+/// `TASK_INTERRUPT(task, kind)` (2026-12-11, право SCHED): оборвать одно
+/// блокирующее ожидание задачи — см. `system_impl::abi::SYS_TASK_INTERRUPT`.
+pub const SYS_TASK_INTERRUPT: usize = 83;
 /// `CPU_STATS(STATS_MEMORY) -> (rax = свободно, rdx = всего)` — кадры 4К
 /// пользовательского бюджета машины (тот же агрегат без имён).
 pub const STATS_MEMORY: usize = usize::MAX - 1;
@@ -216,6 +219,8 @@ pub const BOOT_CAP_PACK: usize = 0x103;
 pub const FUTEX_WAKE_WORD: usize = 1;
 /// Бейдж таймаута в результате `FUTEX_WAIT` (сработал дедлайн).
 pub const FUTEX_TIMEOUT_BADGE: usize = 1 << 63;
+/// Бейдж прерывания в результате `SLEEP_WAIT`/`FUTEX_WAIT` (`TASK_INTERRUPT`).
+pub const SLEEP_INTR_BADGE: usize = 1 << 62;
 /// `cpu` «на усмотрение ядра» для `MSI_ALLOC` (цель по умолчанию).
 pub const MSI_CPU_DEFAULT: usize = usize::MAX;
 
@@ -406,6 +411,8 @@ pub mod code {
     pub const IPC_CAP_OVERFLOW: u32 = 817;
     /// Сообщение с капами — приёмнику без буфера хендлов (шаг 24).
     pub const IPC_HAS_CAPS: u32 = 818;
+    /// Блокирующий IPC_SEND/IPC_RECV прерван `TASK_INTERRUPT` (EINTR).
+    pub const IPC_INTERRUPTED: u32 = 819;
     /// Слово футекса не совпало с ожидаемым (шаг 25: EAGAIN-семантика
     /// Linux — конкурент успел сменить слово до парковки).
     pub const FUTEX_VALUE_MISMATCH: u32 = 819;
@@ -510,6 +517,7 @@ mod tests {
             SYS_MEM_SLICE_AT,
             SYS_POOL_QUERY,
             SYS_POOL_SPLIT,
+            SYS_TASK_INTERRUPT,
             SYS_DEVICE_REGISTER,
             SYS_DMA_ATTACH,
             SYS_DMA_MAP,

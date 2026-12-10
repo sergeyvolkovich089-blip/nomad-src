@@ -180,6 +180,13 @@ pub struct Task<A: Arch> {
     /// `false` — семантика SLEEP_WAIT (бейдж = результат, И4).
     pub restart_syscall: bool,
 
+    /// `TASK_INTERRUPT` (2026-12-11): прерывание ожидания, защёлка.
+    /// Ставится вызовом; снимается тем прерываемым ожиданием
+    /// (SLEEP_WAIT/FUTEX_WAIT/IPC_SEND/IPC_RECV), которое её забрало,
+    /// — паркуется ли задача уже или только собирается. Одно прерывание
+    /// ломает одно ожидание.
+    pub intr_pending: bool,
+
     /// Шаг 23 (URPC): стек донатов воркера. Пуст — воркер исполняется в
     /// своём процессе; непуст — воркер «одолжен» чужим адресным
     /// пространствам (эффективный процесс — вершина стека, см.
@@ -304,6 +311,7 @@ impl<A: Arch> Task<A> {
             death_bind: None,
             fault_bind: None,
             restart_syscall: false,
+            intr_pending: false,
             donations: DonationStack::new(),
             ctx: A::Context::default(),
         }

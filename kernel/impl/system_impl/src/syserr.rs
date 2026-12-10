@@ -32,6 +32,8 @@ pub enum IpcError {
     WouldBlock,
     /// Канал закрыт (graceful): отправка запрещена, приём дочитал остаток.
     Closed,
+    /// Блокирующий приём/отправка прерван `TASK_INTERRUPT` (2026-12-11).
+    Interrupted,
     /// Донат в процесс без зарегистрированной upcall-точки
     /// (`WORKER_DONATE`; шаг 23).
     NoUpcall,
@@ -194,6 +196,8 @@ pub mod code {
     pub const IPC_CAP_OVERFLOW: u32 = 817;
     /// Сообщение с капами — приёмнику без буфера хендлов (шаг 24).
     pub const IPC_HAS_CAPS: u32 = 818;
+    /// Блокирующий IPC_SEND/IPC_RECV прерван `TASK_INTERRUPT` (EINTR).
+    pub const IPC_INTERRUPTED: u32 = 819;
 
     // DMA/устройства: 900..=999 (коды — crate::dma::dma_code)
     /// Реестр устройств исчерпан.
@@ -330,6 +334,7 @@ impl SysError {
             Self::Ipc(e) => match e {
                 IpcError::WouldBlock => code::IPC_WOULD_BLOCK,
                 IpcError::Closed => code::IPC_CLOSED,
+                IpcError::Interrupted => code::IPC_INTERRUPTED,
                 IpcError::NoUpcall => code::IPC_NO_UPCALL,
                 IpcError::NoDonation => code::IPC_NO_DONATION,
                 IpcError::DonateDepth => code::IPC_DONATE_DEPTH,

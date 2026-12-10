@@ -800,11 +800,17 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 rec.task.restart_syscall = true;
             })
             .map_err(SysError::Registry)?;
-        match self.nt.wait(self.reg, qid, ctx.cpu, ctx.task) {
+        match self.nt.wait_interruptible(self.reg, qid, ctx.cpu, ctx.task) {
             Ok(WaitOutcome::Delivered(_word)) => {
                 // Накопленный сигнал: ретрай сейчас, рестарта не будет.
                 self.clear_restart(ctx);
                 Ok(true)
+            }
+            // TASK_INTERRUPT: данные уже проверены вызывающим (pop шёл
+            // первым) — ожидание обрывается кодом EINTR, рестарта нет.
+            Ok(WaitOutcome::Interrupted) => {
+                self.clear_restart(ctx);
+                Err(SysError::Ipc(IpcError::Interrupted))
             }
             Ok(WaitOutcome::Parked) => Ok(false),
             // Очередь освобождена между чтением qid и парковкой: канал

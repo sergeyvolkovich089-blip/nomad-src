@@ -112,6 +112,15 @@ pub fn task_kill(task: CapHandle, task_kind: CapKind) -> SysResult {
     syscall2(abi::SYS_TASK_KILL, task.0, task_kind.to_arg())
 }
 
+/// `TASK_INTERRUPT(task, kind)` (право SCHED): оборвать ОДНО блокирующее
+/// ожидание задачи. SLEEP_WAIT/FUTEX_WAIT вернут [`abi::SLEEP_INTR_BADGE`],
+/// IPC_SEND/IPC_RECV — [`abi::code::IPC_INTERRUPTED`] (готовые данные
+/// выигрывают). Прерывание защёлкивается: пришедшее до парковки оборвёт
+/// ближайшее ожидание. Ответ: 1 — задача разбужена из парковки, иначе 0.
+pub fn task_interrupt(task: CapHandle, task_kind: CapKind) -> SysResult {
+    syscall2(abi::SYS_TASK_INTERRUPT, task.0, task_kind.to_arg())
+}
+
 /// `TASK_EXIT_BIND(task, kind, target, target_kind, badge)` — право
 /// `WRITE` на капе задачи: подписка на смерть.
 ///

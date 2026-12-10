@@ -1382,3 +1382,133 @@ fn random_add_needs_a_device_cap_and_credits_half() {
         Some(code::BAD_ARGUMENT)
     );
 }
+
+// ---------- TASK_INTERRUPT (2026-12-11) ----------
+
+/// Кап SCHED на вызывающую задачу (самоприменение: она Running).
+fn self_task_cap(c: &Ctx) -> usize {
+    c.env
+        .procs
+        .with_process(c.pid, |p| {
+            p.insert_owned::<TaskKObj>(CapabilityData::new(crate::task::pack_task_id(c.task)))
+                .unwrap()
+                .handle()
+        })
+        .unwrap()
+}
+
+fn latch_of(c: &Ctx, tid: system_types::task::TaskId) -> bool {
+    let mut flag = false;
+    c.env.reg.update_task(tid, |rec| flag = rec.task.intr_pending).unwrap();
+    flag
+}
+
+#[test]
+fn interrupt_wakes_a_parked_sleeper_with_the_interrupt_badge() {
+    let c = setup_with(8);
+    let victim = spawn_victim(&c, 50);
+    let tid = tid_of(&c, victim);
+    assert_eq!(c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap().id, tid);
+    let h = ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
+    park_on(&c, tid, qid_of(&c, h));
+    assert!(c.env.reg.blocked_queue(tid).is_some());
+    // Без права SCHED — отказ.
+    let weak = ok(
+        &c,
+        abi::SYS_CAP_MINT,
+        [victim, abi::CAP_KIND_OWNED, Rights::READ.bits() as usize, 0, 0, 0],
+    );
+    assert_eq!(
+        decode_error(call(&c, abi::SYS_TASK_INTERRUPT, [weak, abi::CAP_KIND_REF, 0, 0, 0, 0])),
+        Some(code::CAP_RIGHTS_MISMATCH)
+    );
+    assert_eq!(ok(&c, abi::SYS_TASK_INTERRUPT, [victim, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 1);
+    assert!(c.env.reg.blocked_queue(tid).is_none(), "снята с очереди ожидания");
+    let popped = c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap();
+    assert_eq!((popped.id, popped.badge), (tid, abi::SLEEP_INTR_BADGE));
+    assert!(!latch_of(&c, tid), "SLEEP-ожидание забрало прерывание само");
+    // Второй вызов по бегущей задаче защёлкивает без пробуждения.
+    assert_eq!(ok(&c, abi::SYS_TASK_INTERRUPT, [victim, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    assert!(latch_of(&c, tid));
+}
+
+#[test]
+fn an_interrupt_before_the_wait_breaks_exactly_the_next_wait() {
+    let c = setup();
+    let me = self_task_cap(&c);
+    let h = ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
+    let wait = |c: &Ctx| {
+        ok(c, abi::SYS_SLEEP_WAIT, [h, abi::CAP_KIND_OWNED, abi::SLEEP_DEADLINE_FOREVER, 0, 0, 0])
+    };
+    assert_eq!(ok(&c, abi::SYS_TASK_INTERRUPT, [me, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    assert!(latch_of(&c, c.task));
+    assert_eq!(wait(&c), abi::SLEEP_INTR_BADGE, "ожидание оборвано без парковки");
+    assert!(!latch_of(&c, c.task), "одно прерывание — одно ожидание");
+    // Накопленное слово выигрывает у защёлки, защёлка ждёт следующего.
+    ok(&c, abi::SYS_SLEEP_WAKE, [h, abi::CAP_KIND_OWNED, 0b1, 0, 0, 0]);
+    assert_eq!(ok(&c, abi::SYS_TASK_INTERRUPT, [me, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    assert_eq!(wait(&c), 0b1);
+    assert!(latch_of(&c, c.task));
+    assert_eq!(wait(&c), abi::SLEEP_INTR_BADGE);
+}
+
+#[test]
+fn an_interrupted_ipc_recv_returns_eintr_but_data_wins() {
+    let c = setup_with(8);
+    let me = self_task_cap(&c);
+    let ch = ok(&c, abi::SYS_IPC_CHANNEL_CREATE, [4, 0, 0, 0, 0, 0]);
+    // Данные есть — приём их возвращает, защёлка остаётся.
+    assert_eq!(ok(&c, abi::SYS_IPC_TRY_SEND, [ch, abi::CAP_KIND_OWNED, 9, 0, 0, 0]), 0);
+    ok(&c, abi::SYS_TASK_INTERRUPT, [me, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+    assert_eq!(ok(&c, abi::SYS_IPC_RECV, [ch, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 9);
+    assert!(latch_of(&c, c.task), "данные выиграли, прерывание ждёт");
+    // Пусто — вместо парковки код EINTR; рестарта нет.
+    assert_eq!(
+        decode_error(call(&c, abi::SYS_IPC_RECV, [ch, abi::CAP_KIND_OWNED, 0, 0, 0, 0])),
+        Some(code::IPC_INTERRUPTED)
+    );
+    assert!(!latch_of(&c, c.task));
+    let mut restart = true;
+    c.env.reg.update_task(c.task, |rec| restart = rec.task.restart_syscall).unwrap();
+    assert!(!restart, "рестарт снят");
+}
+
+#[test]
+fn an_ipc_parked_task_keeps_the_latch_for_its_restart() {
+    let c = setup_with(8);
+    let victim = spawn_victim(&c, 50);
+    let tid = tid_of(&c, victim);
+    assert_eq!(c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap().id, tid);
+    let h = ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
+    c.env.reg.update_task(tid, |rec| rec.task.restart_syscall = true).unwrap();
+    park_on(&c, tid, qid_of(&c, h));
+    assert_eq!(ok(&c, abi::SYS_TASK_INTERRUPT, [victim, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 1);
+    assert!(latch_of(&c, tid), "переисполненный сисколл заберёт её сам");
+    let popped = c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap();
+    assert_eq!((popped.id, popped.badge), (tid, 0), "бейджа нет: результат даст рестарт");
+}
+
+#[test]
+fn interrupt_leaves_a_doomed_task_alone_and_loses_to_a_signal() {
+    let _kill_guard = KILL_QUEUE_LOCK.lock();
+    let c = setup_with(8);
+    let victim = spawn_victim(&c, 50);
+    let tid = tid_of(&c, victim);
+    assert_eq!(c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap().id, tid);
+    let h = ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
+    park_on(&c, tid, qid_of(&c, h));
+    // signal разбудил первым: прерывание не будит второй раз.
+    ok(&c, abi::SYS_SLEEP_WAKE, [h, abi::CAP_KIND_OWNED, 0b10, 0, 0, 0]);
+    assert_eq!(ok(&c, abi::SYS_TASK_INTERRUPT, [victim, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    assert!(latch_of(&c, tid), "защёлка ждёт следующего ожидания");
+    let popped = c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap();
+    assert_eq!((popped.id, popped.badge), (tid, 0b10));
+    assert!(c.env.queue.lock().pop_task(&c.env.reg, c.env.me).is_none(), "ровно одна постановка");
+    // Приговорённая задача: успех без эффекта.
+    let doomed = spawn_victim(&c, 60);
+    let dtid = tid_of(&c, doomed);
+    assert_eq!(ok(&c, abi::SYS_TASK_KILL, [doomed, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    assert_eq!(ok(&c, abi::SYS_TASK_INTERRUPT, [doomed, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    assert!(!latch_of(&c, dtid), "kill сильнее");
+    let _ = crate::kill_flow::take_all();
+}

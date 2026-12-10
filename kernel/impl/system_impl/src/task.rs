@@ -565,6 +565,24 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(0)
     }
 
+    /// `TASK_INTERRUPT(task, task_kind)` — право `SCHED`; подробности —
+    /// [`crate::abi::SYS_TASK_INTERRUPT`].
+    pub fn task_interrupt(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        args: &[usize; 6],
+        queue: &mut impl ReadyQueueOps,
+    ) -> Result<usize, SysError> {
+        let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
+        let object_id = self.resolve_cap_object::<TaskKObj>(ctx, args[0], kind, Rights::SCHED)?;
+        let tid = unpack_task_id(object_id).ok_or(SysError::BadCapHandle(args[0]))?;
+        let woke = self
+            .nt
+            .interrupt(self.reg, tid, crate::abi::SLEEP_INTR_BADGE, ctx.cpu, queue)
+            .map_err(SysError::Registry)?;
+        Ok(usize::from(woke.is_some()))
+    }
+
     /// `TASK_KILL(task, task_kind)` — право `SCHED`.
     ///
     /// Асинхронно (модель безопасных точек): подробности — [`Self::mark_kill`]

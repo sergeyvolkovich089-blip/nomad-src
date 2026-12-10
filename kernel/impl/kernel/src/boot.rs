@@ -768,6 +768,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         death_bind: None,
         fault_bind: None,
         restart_syscall: false,
+        intr_pending: false,
         donations: system_types::task::DonationStack::new(),
         ctx: arch_x86::Context::default(),
     };
