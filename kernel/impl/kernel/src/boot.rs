@@ -78,6 +78,15 @@ unsafe extern "C" {
     static __kernel_start_phys: u8;
     /// Конец образа ядра по физике.
     static __kernel_end_phys: u8;
+    /// Границы секций образа ядра (VMA) для проверки W^X/NX.
+    static __text_start: u8;
+    static __text_end: u8;
+    static __rodata_start: u8;
+    static __rodata_end: u8;
+    static __data_start: u8;
+    static __kernel_end_virt: u8;
+    /// Guard-страница под boot-стеком (размапливается на boot).
+    static __boot_stack_guard: u8;
     /// Вершина boot-стека (16 КиБ в .bss).
     static __boot_stack_top: u8;
 }
@@ -262,6 +271,13 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
                 bi.dtb_phys as usize + (bi.dtb_pages << 12) as usize,
             );
         }
+        // v5: boot pack — буфер прошивки, init получает его капом
+        // (BOOT_CAP_PACK); вне пула независимо от пометок загрузчика.
+        if bi.pack_phys != 0 && bi.pack_len != 0 {
+            let start = bi.pack_phys as usize & !0xFFF;
+            let end = (bi.pack_phys as usize + bi.pack_len as usize + 0xFFF) & !0xFFF;
+            push(start, end);
+        }
         // Сегменты модулей: код/данные начального userspace вне пула
         // независимо от пометок загрузчика (аудит P1-3) — иначе heap/
         // kernel-стек/UserFrames затирают код модуля 0 на первом boot.
@@ -313,6 +329,16 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // per-CPU часть CR4/XCR0 в ap_init). Без XSAVE/FXSR — режим off:
     // кадры не выдаются, юзерский FPU-код умирает по фолт-контракту.
     let _fpu_mode = arch_x86::fpu::init_cpu();
+    // 5.6 Харденинг CPU: SMEP/SMAP/UMIP (AP повторяют в ap_init).
+    let cpu_guard = arch_x86::harden::init_cpu();
+    say(&alloc::format!("nomad kernel: cpu guard {}", arch_x86::harden::describe(cpu_guard)));
+    // 5.7 Проверка W^X/NX образа ядра + guard-страница под boot-стеком +
+    // арена kernel-стеков с guard-страницами под каждым стеком задачи.
+    verify_kernel_wx_nx(kernel_root as u64, hhdm_base);
+    let mod_cr3s: alloc::vec::Vec<u64> = modules.iter().map(|m| m.aspace_cr3).collect();
+    if crate::spawn::init_kstack_arena(kernel_root as u64, &mod_cr3s) {
+        say("nomad kernel: kstack guard arena ok");
+    }
     say(&alloc::format!(
         "nomad kernel: fpu {} (кадр {} Б, xcr0={:#x})",
         arch_x86::fpu::describe(),
@@ -322,7 +348,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
 
     // 6. Глобальные таблицы ядра.
     FRAMES.call_once(|| FrameTable::new(4096));
-    POOLS.call_once(|| PoolTable::new(64));
+    POOLS.call_once(|| PoolTable::new(256));
     SPACES.call_once(|| AddressSpaceTable::new(1024));
     // Шаг 20: программы (TCB) для task-группы — как AS, монотонные
     // индексы, квоты не нужны (контейнер — не ресурс).
@@ -653,6 +679,29 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         [system_impl::abi::BOOT_CAP_ROOT_POOL, 0, 0, 0],
         pool_oid,
     );
+    // v5: boot pack — образы серверов, их страницы фактов и план
+    // загрузки одним регионом (загрузчик проверил раскладку,
+    // core/bootpak.zig). init — единственный читатель: кап владельца на
+    // immortal-диапазон, как сегменты модуля 0. Нет пака — нет капа,
+    // init скажет об этом сам.
+    if bi.pack_phys != 0 && bi.pack_len != 0 {
+        if bi.pack_phys & 0xFFF != 0 {
+            fatal("PANIC: boot pack не выровнен на страницу");
+        }
+        let pages = (bi.pack_len as usize).div_ceil(4096);
+        let oid = FRAMES
+            .get()
+            .unwrap()
+            .seed(PhysicalAddress::new(bi.pack_phys as usize), pages)
+            .unwrap_or_else(|e| fatal_err("PANIC: seed boot pack: ", &e));
+        seed_boot_cap::<FrameRangeKObj>(
+            pid,
+            &mut boot_caps,
+            [system_impl::abi::BOOT_CAP_PACK, 0, 0, 0],
+            oid,
+        );
+        say("nomad kernel: boot pack seeded");
+    }
     BOOT_CAPS.call_once(|| BootCaps {
         owner: pid,
         entries: boot_caps,
@@ -677,11 +726,12 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         seeded += 1;
     }
 
-    // Задача модуля 0: kernel-стек из пейджера (16 КиБ, HHDM).
+    // Задача модуля 0: kernel-стек из пейджера (16 КиБ, с guard-страницей).
     let ks = pager
         .alloc_frames(4)
         .unwrap_or_else(|e| fatal_err("PANIC: kernel-стек: ", &e));
-    let ks_top = (pager.virt(ks.phys()) as usize) + (4 << 12);
+    let ks_top = crate::spawn::alloc_guarded_kstack(ks.phys())
+        .unwrap_or_else(|| (pager.virt(ks.phys()) as usize) + (4 << 12));
     // XSAVE-кадр юзера (И11, шаг 11): 4К-выровненный обнулённый блок из
     // пейджера (порядок по размеру кадра; XRSTOR из чистого кадра =
     // init-состояние — см. arch_x86::fpu). Пейджер выдаёт кадры как есть —
@@ -804,6 +854,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         oneshot: &TIMER,
         now: arch_x86::regs::read_tsc,
         freq: tsc_freq_fn,
+        cpu_stats: crate::dispatcher::cpu_stats,
     };
     TIMER_SHIM_REF.call_once(|| &TIMER_SHIM);
 
@@ -1203,6 +1254,7 @@ fn ap_init(cpu: usize) -> ! {
     // регистры; глобальные параметры (режим/размер кадра) уже заполнены
     // BSP (init_cpu — call_once на них, per-CPU часть выполняется всегда).
     let _ = arch_x86::fpu::init_cpu();
+    let _ = arch_x86::harden::init_cpu();
 
     // 3. IDT общий (статичен после idt::init BSP; адрес один на
     //    машину — загружаем его и на AP).
@@ -1795,6 +1847,88 @@ pub(crate) fn fatal_err<T: core::fmt::Debug>(prefix: &str, e: &T) -> ! {
     debug::log(&msg);
     crate::panic_screen::show(format_args!("{msg}"));
     regs::halt()
+}
+
+/// Проверяет W^X и NX на страницах образа ядра и размапливает
+/// guard-страницу под boot-стеком (`__boot_stack_guard`).
+fn verify_kernel_wx_nx(kernel_cr3: u64, hhdm_base: usize) {
+    const PTE_PRESENT: u64 = 1 << 0;
+    const PTE_WRITABLE: u64 = 1 << 1;
+    const PTE_HUGE: u64 = 1 << 7;
+    const PTE_NX: u64 = 1 << 63;
+    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+    let text_start = addr_of(&raw const __text_start);
+    let text_end = addr_of(&raw const __text_end);
+    let rodata_start = addr_of(&raw const __rodata_start);
+    let rodata_end = addr_of(&raw const __rodata_end);
+    let data_start = addr_of(&raw const __data_start);
+    let kern_end = addr_of(&raw const __kernel_end_virt);
+    let boot_guard = addr_of(&raw const __boot_stack_guard);
+
+    let lookup_pte = |va: usize| -> Option<(*mut u64, bool)> {
+        let pml4_i = (va >> 39) & 0x1FF;
+        let pdpt_i = (va >> 30) & 0x1FF;
+        let pd_i = (va >> 21) & 0x1FF;
+        let pt_i = (va >> 12) & 0x1FF;
+        // SAFETY: kernel_cr3 and intermediate page tables live in HHDM.
+        unsafe {
+            let pml4 = (hhdm_base + ((kernel_cr3 & ADDR_MASK) as usize)) as *mut u64;
+            let e4 = *pml4.add(pml4_i);
+            if e4 & PTE_PRESENT == 0 { return None; }
+            let pdpt = (hhdm_base + ((e4 & ADDR_MASK) as usize)) as *mut u64;
+            let e3 = *pdpt.add(pdpt_i);
+            if e3 & PTE_PRESENT == 0 { return None; }
+            if e3 & PTE_HUGE != 0 { return Some((pdpt.add(pdpt_i), true)); }
+            let pd = (hhdm_base + ((e3 & ADDR_MASK) as usize)) as *mut u64;
+            let e2 = *pd.add(pd_i);
+            if e2 & PTE_PRESENT == 0 { return None; }
+            if e2 & PTE_HUGE != 0 { return Some((pd.add(pd_i), true)); }
+            let pt = (hhdm_base + ((e2 & ADDR_MASK) as usize)) as *mut u64;
+            let e1 = *pt.add(pt_i);
+            if e1 & PTE_PRESENT == 0 { return None; }
+            Some((pt.add(pt_i), false))
+        }
+    };
+
+    let mut checked: usize = 0;
+    let mut va = text_start & !0xFFF;
+    let end = (kern_end + 0xFFF) & !0xFFF;
+    while va < end {
+        let Some((pte_ptr, _huge)) = lookup_pte(va) else {
+            fatal(&alloc::format!("PANIC: kernel W^X: unmapped page {va:#x}"));
+        };
+        // SAFETY: valid PTE pointer from lookup_pte.
+        let pte = unsafe { *pte_ptr };
+        let w = pte & PTE_WRITABLE != 0;
+        let nx = pte & PTE_NX != 0;
+        if w && !nx {
+            fatal(&alloc::format!("PANIC: kernel W^X violation at {va:#x} (pte={pte:#x})"));
+        }
+        if va >= text_start && va < text_end && (w || nx) {
+            fatal(&alloc::format!("PANIC: kernel .text must be RX at {va:#x} (pte={pte:#x})"));
+        }
+        if va >= rodata_start && va < rodata_end && (w || !nx) {
+            fatal(&alloc::format!("PANIC: kernel .rodata must be RO+NX at {va:#x} (pte={pte:#x})"));
+        }
+        if va >= data_start && !nx {
+            fatal(&alloc::format!("PANIC: kernel .data/.bss must be NX at {va:#x} (pte={pte:#x})"));
+        }
+        checked += 1;
+        va += 4096;
+    }
+
+    // Unmap the 4 KiB guard page right below __boot_stack_bottom.
+    if let Some((guard_pte, false)) = lookup_pte(boot_guard) {
+        // SAFETY: __boot_stack_guard is a dedicated 4 KiB page below the boot stack.
+        unsafe {
+            core::ptr::write_volatile(guard_pte, 0);
+            core::arch::asm!("invlpg [{}]", in(reg) boot_guard, options(nostack, preserves_flags));
+        }
+        say(&alloc::format!("nomad kernel: W^X+NX ok ({checked} pages), boot stack guard unmapped"));
+    } else {
+        say(&alloc::format!("nomad kernel: W^X+NX ok ({checked} pages)"));
+    }
 }
 
 /// Idle: hlt-цикл (MASKABLE-прерывания отключены; проснёт только NMI —

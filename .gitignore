@@ -7,5 +7,6 @@ third_party/nethack/host/
 # local tool state
 .serena/cache/
 .qwen/settings.local.json
+.backups/
 restore_session.sh
 restore_sess.sh

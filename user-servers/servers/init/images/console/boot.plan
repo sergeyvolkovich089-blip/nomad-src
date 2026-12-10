@@ -1,0 +1,13 @@
+# boot plan, guest console (build-bundle)
+# name role prio image [facts=] [modules=]
+rtc platform:PNP0B00 125 drv-rtc
+timer timer 120 srv-timer
+fs fs 110 srv-fs facts=facts-fs.bin modules=net.elf,net.drv,nic.elf,nic.drv,rng.elf,rng.drv,serial.elf,pci-serial.drv,usb.elf,usb.drv
+power platform:NMD0001 97 drv-power
+ps2 platform:PNP0303 115 drv-ps2
+dev dev 105 srv-dev facts=facts-dev.bin
+input input 112 srv-input
+srv-auth auth 74 srv-auth facts=facts-auth.bin
+perm perm 82 srv-perm facts=facts-perm.bin
+exec exec 80 srv-exec
+lwsyslogin console 100 lwsyslogin

@@ -21,6 +21,7 @@
 
 int posix_errno(void);
 int posix_open(const char *path, int flags);
+int posix_open_mode(const char *path, int flags, unsigned mode);
 int posix_close(int fd);
 long posix_read(int fd, void *buf, size_t n);
 long posix_write(int fd, const void *buf, size_t n);
@@ -30,11 +31,13 @@ int posix_dup2(int fd, int to);
 int posix_unlink(const char *path);
 int posix_rmdir(const char *path);
 int posix_mkdir(const char *path);
+int posix_mkdir_mode(const char *path, unsigned mode);
 int posix_chdir(const char *path);
 int posix_chmod(const char *path, unsigned mode);
 unsigned posix_umask(unsigned mask);
 int posix_stat(const char *path, struct stat *st);
 int posix_lstat(const char *path, struct stat *st);
+int posix_fstat(int fd, struct stat *st);
 char *posix_getcwd(char *buf, size_t size);
 int posix_isatty(int fd);
 long posix_getpid(void);
@@ -152,8 +155,10 @@ int dup(int fd) { CHECK(posix_dup(fd)); }
 int dup2(int fd, int to) { CHECK(posix_dup2(fd, to)); }
 int isatty(int fd) {
     int r = posix_isatty(fd);
-    if (!r)
-        errno = ENOTTY;
+    if (!r) {
+        int e = posix_errno();
+        errno = e ? e : ENOTTY;
+    }
     return r;
 }
 pid_t getpid(void) { return (pid_t)posix_getpid(); }
@@ -191,8 +196,24 @@ int gethostname(char *name, size_t len) {
     memcpy(name, uts[1], n + 1);
     return 0;
 }
-long fpathconf(int fd, int name) { CHECK(posix_fpathconf(fd, name)); }
-long pathconf(const char *path, int name) { CHECK(posix_pathconf(path, name)); }
+long fpathconf(int fd, int name) {
+    long r = posix_fpathconf(fd, name);
+    if (r < 0) {
+        int e = posix_errno();
+        if (e)
+            errno = e;
+    }
+    return r;
+}
+long pathconf(const char *path, int name) {
+    long r = posix_pathconf(path, name);
+    if (r < 0) {
+        int e = posix_errno();
+        if (e)
+            errno = e;
+    }
+    return r;
+}
 
 unsigned sleep(unsigned seconds) {
     struct timespec ts = {seconds, 0};
@@ -219,34 +240,34 @@ _Noreturn void _exit(int status) { _Exit(status); }
 /* --- <fcntl.h>, <sys/stat.h> ------------------------------------------- */
 
 int open(const char *path, int flags, ...) {
-    /* srv-fs creates with its own default mode; the mode word is not
-     * on libposix's open yet. */
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        unsigned mode = va_arg(ap, unsigned);
+        va_end(ap);
+        CHECK(posix_open_mode(path, flags, mode));
+    }
     CHECK(posix_open(path, flags));
 }
 int creat(const char *path, mode_t mode) {
-    (void)mode;
-    return open(path, O_CREAT | O_WRONLY | O_TRUNC);
+    CHECK(posix_open_mode(path, O_CREAT | O_WRONLY | O_TRUNC, mode));
 }
 int fcntl(int fd, int cmd, ...) {
-    va_list ap;
-    va_start(ap, cmd);
-    int arg = (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW) ? 0 : va_arg(ap, int);
-    va_end(ap);
     if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW)
         return nosys(); /* no record locks yet */
+    int arg = 0;
+    if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC || cmd == F_SETFD || cmd == F_SETFL) {
+        va_list ap;
+        va_start(ap, cmd);
+        arg = va_arg(ap, int);
+        va_end(ap);
+    }
     CHECK(posix_fcntl(fd, cmd, arg));
 }
 int stat(const char *path, struct stat *st) { CHECK(posix_stat(path, st)); }
 int lstat(const char *path, struct stat *st) { CHECK(posix_lstat(path, st)); }
-int fstat(int fd, struct stat *st) {
-    (void)fd;
-    (void)st;
-    return nosys(); /* not on libposix's surface yet */
-}
-int mkdir(const char *path, mode_t mode) {
-    (void)mode;
-    CHECK(posix_mkdir(path));
-}
+int fstat(int fd, struct stat *st) { CHECK(posix_fstat(fd, st)); }
+int mkdir(const char *path, mode_t mode) { CHECK(posix_mkdir_mode(path, mode)); }
 int chmod(const char *path, mode_t mode) { CHECK(posix_chmod(path, mode)); }
 mode_t umask(mode_t mask) { return posix_umask(mask); }
 
@@ -298,15 +319,23 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
 }
 static int bad_sig(int sig) { return sig <= 0 || sig >= NSIG; }
 int sigemptyset(sigset_t *set) {
+    if (!set) {
+        errno = EINVAL;
+        return -1;
+    }
     *set = 0;
     return 0;
 }
 int sigfillset(sigset_t *set) {
+    if (!set) {
+        errno = EINVAL;
+        return -1;
+    }
     *set = ~0ul;
     return 0;
 }
 int sigaddset(sigset_t *set, int sig) {
-    if (bad_sig(sig)) {
+    if (!set || bad_sig(sig)) {
         errno = EINVAL;
         return -1;
     }
@@ -314,20 +343,28 @@ int sigaddset(sigset_t *set, int sig) {
     return 0;
 }
 int sigdelset(sigset_t *set, int sig) {
-    if (bad_sig(sig)) {
+    if (!set || bad_sig(sig)) {
         errno = EINVAL;
         return -1;
     }
     *set &= ~(1ul << (sig - 1));
     return 0;
 }
-int sigismember(const sigset_t *set, int sig) { return bad_sig(sig) ? 0 : (int)((*set >> (sig - 1)) & 1); }
+int sigismember(const sigset_t *set, int sig) {
+    if (!set || bad_sig(sig)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return (int)((*set >> (sig - 1)) & 1);
+}
 int kill(pid_t pid, int sig) { CHECK(posix_kill(pid, sig)); }
 
 /* --- <sys/time.h>, <sys/wait.h> ---------------------------------------- */
 
 int gettimeofday(struct timeval *tv, void *tz) {
     (void)tz;
+    if (!tv)
+        return 0;
     struct timespec ts;
     if (posix_clock_gettime(0, &ts) < 0)
         return fail();
@@ -361,6 +398,8 @@ struct passwd *getpwuid(uid_t uid) {
 }
 struct passwd *getpwnam(const char *name) {
     static struct passwd pw;
+    if (!name)
+        return nullptr;
     pw = session_user();
     return strcmp(name, pw.pw_name) == 0 ? &pw : nullptr;
 }

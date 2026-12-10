@@ -1,10 +1,10 @@
 //! build-bundle — the boot-bundle step (PORT.md §4 №8, BRIEF-5 §4):
 //! builds the boot binaries for the nomad target, generates the
 //! page-aligned VarTable facts pages out of the readable stand
-//! manifests (`tools/stand-facts/`, two guests: A and B), places the
-//! images where `srv-init` embeds them (`servers/init/images/`,
-//! `include_bytes!`), and rebuilds the init binary with the guest's
-//! feature (`guest-a` / `guest-b`).
+//! manifests (`tools/stand-facts/`), writes the guest's boot plan and
+//! packs everything into `servers/init/images/<guest>/boot.pak` — the
+//! file the loader reads from the ESP (`/nomad/boot.pak`). init itself
+//! embeds nothing and is the same binary for every guest.
 //!
 //! Usage (run from the workspace root, cargo in PATH):
 //!
@@ -15,7 +15,7 @@
 //! The step is deliberately a plain std script (no build-system
 //! surgery): the images land in `servers/init/images/<guest>/<bin>`
 //! and the facts pages in `servers/init/images/<guest>/facts-*.bin`;
-//! `srv-init`'s `guest-a`/`guest-b` features embed them. The kernel
+//! `boot.pak` carries the ones the plan names. The kernel
 //! image is NOT this step's word (the smoke takes its path as an
 //! argument — the kernel build is outside the brief).
 //!
@@ -54,6 +54,8 @@ const GUEST_B_BINS: &[&str] = &[
 /// files' (`fs.file.N`) and init's `FS_MODULES_*` order.
 const DRIVERS: &[(&str, &str, &str, &str, &str)] = &[
     ("drv-net", "drv-net", "net.elf", "drivers/net/net.drv", "net.drv"),
+    ("drv-net", "drv-nic", "nic.elf", "drivers/net/nic.drv", "nic.drv"),
+    ("drv-net", "drv-rng", "rng.elf", "drivers/net/rng.drv", "rng.drv"),
     ("srv-serial", "srv-serial", "serial.elf", "drivers/serial/pci-serial.drv", "pci-serial.drv"),
     ("drv-usb", "drv-usb", "usb.elf", "drivers/usb/usb.drv", "usb.drv"),
 ];
@@ -67,7 +69,7 @@ const CRATE_BINS: &[(&str, &[&str])] = &[
     ("srv-auth", &["srv-auth", "authrem", "kdcref", "smoke-auth"]),
     ("srv-timer", &["srv-timer"]),
     ("srv-serial", &["srv-serial"]),
-    ("drv-net", &["drv-net"]),
+    ("drv-net", &["drv-net", "drv-nic", "drv-rng"]),
     ("drv-rtc", &["drv-rtc"]),
     ("drv-power", &["drv-power"]),
     ("drv-usb", &["drv-usb"]),
@@ -84,6 +86,9 @@ const CRATE_BINS: &[(&str, &[&str])] = &[
     // The input chain: the PS/2 keyboard and the seat server.
     ("drv-ps2", &["drv-ps2"]),
     ("srv-input", &["srv-input"]),
+    // The display class server (no stand lists it yet: the console
+    // stand is the recovery world, lwsyslogin on the framebuffer).
+    ("srv-display", &["srv-display"]),
 ];
 
 /// The facts pages each guest carries (the manifest base names; the
@@ -229,13 +234,15 @@ fn build_guest(guest: &str, bins: &[&str], facts: &[(&str, &str)], release: bool
         println!("facts  {} -> {} ({} bytes)", manifest, to.display(), page.len());
     }
 
-    // 4. Rebuild init with the guest's feature (the images embed).
+    // 4. The boot plan and the pack: every file the plan names.
+    write_boot_pack(guest, &images_dir, toolchain_smoke);
+
+    // 5. init: one binary for every guest (it embeds nothing).
     let mut cmd = Command::new("cargo");
-    let feature = if toolchain_smoke { "toolchain-smoke".into() } else { format!("guest-{guest}") };
     cmd.arg("build")
         .arg("-p").arg("srv-init")
         .arg("--target").arg("x86_64-unknown-none")
-        .arg("--features").arg(feature);
+        .arg("--features").arg("boot");
     if release {
         cmd.arg("--release");
     }
@@ -246,6 +253,109 @@ fn build_guest(guest: &str, bins: &[&str], facts: &[(&str, &str)], release: bool
     }
     let init_image = target_dir.join("srv-init");
     println!("bundle guest-{guest}: init {}", init_image.display());
+}
+
+/// SRV.FS's boot files in the plan's `modules=` form: every driver's
+/// image and manifest, in `DRIVERS` order (the facts page names them so).
+fn fs_modules() -> String {
+    DRIVERS
+        .iter()
+        .flat_map(|(_, _, elf, _, drv)| [*elf, *drv])
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The guest's boot plan (`boot.plan`, grammar: srv_init::facts::
+/// parse_plan_line). The order is the doors': a server's clients come
+/// after it.
+fn boot_plan(guest: &str, toolchain_smoke: bool) -> String {
+    let fs_line = format!("fs fs 110 srv-fs facts=facts-fs.bin modules={}", fs_modules());
+    let spine = [
+        "rtc platform:PNP0B00 125 drv-rtc",
+        "timer timer 120 srv-timer",
+        fs_line.as_str(),
+        "power platform:NMD0001 97 drv-power",
+    ];
+    let mut lines: Vec<String> = Vec::new();
+    match guest {
+        "usb" => {
+            lines.push("fs fs 110 srv-fs".into());
+            lines.push("usb usb 105 drv-usb".into());
+        }
+        "a" | "b" => {
+            lines.extend(spine.iter().map(|l| l.to_string()));
+            lines.push("dev dev 105 srv-dev facts=facts-dev.bin".into());
+            lines.push("srv-net net 90 srv-net facts=facts-net.bin".into());
+            // srv-auth before exec: Init hands the manager its door.
+            if guest == "a" {
+                lines.push("srv-auth auth 74 srv-auth facts=facts-auth.bin".into());
+            }
+            lines.push("perm perm 82 srv-perm facts=facts-perm.bin".into());
+            lines.push("exec exec 80 srv-exec".into());
+            if guest == "a" {
+                lines.push("smoke-auth smoke-auth 70 smoke-auth".into());
+                lines.push("c-smoke c-smoke 60 c-smoke".into());
+                if toolchain_smoke {
+                    lines.push("zig-smoke zig-smoke 60 zig-smoke".into());
+                    lines.push("rust-smoke rust-smoke 60 rust-smoke".into());
+                    lines.push("rust-std-smoke rust-std-smoke 60 rust-std-smoke".into());
+                }
+            } else {
+                lines.push("authrem authrem 74 authrem facts=facts-authrem.bin".into());
+            }
+        }
+        "console" => {
+            lines.extend(spine.iter().map(|l| l.to_string()));
+            lines.push("ps2 platform:PNP0303 115 drv-ps2".into());
+            lines.push("dev dev 105 srv-dev facts=facts-dev.bin".into());
+            lines.push("input input 112 srv-input".into());
+            lines.push("srv-auth auth 74 srv-auth facts=facts-auth.bin".into());
+            lines.push("perm perm 82 srv-perm facts=facts-perm.bin".into());
+            lines.push("exec exec 80 srv-exec".into());
+            lines.push("lwsyslogin console 100 lwsyslogin".into());
+        }
+        other => panic!("no boot plan for guest {other}"),
+    }
+    let mut text = format!("# boot plan, guest {guest} (build-bundle)\n# name role prio image [facts=] [modules=]\n");
+    for l in lines {
+        text.push_str(&l);
+        text.push('\n');
+    }
+    text
+}
+
+/// Writes `images/<guest>/boot.plan` and `boot.pak`: the plan plus every
+/// image, facts page and boot file it names (images and facts from the
+/// guest's directory, boot files from its `fs/`).
+fn write_boot_pack(guest: &str, images_dir: &Path, toolchain_smoke: bool) {
+    let plan = boot_plan(guest, toolchain_smoke);
+    fs::write(images_dir.join("boot.plan"), &plan).expect("write boot.plan");
+    let mut files: Vec<(String, Vec<u8>)> = vec![(bootpak::PLAN.to_string(), plan.clone().into_bytes())];
+    let mut add = |name: &str, path: PathBuf| {
+        if files.iter().any(|(n, _)| n == name) {
+            return;
+        }
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("boot pack: read {}: {e}", path.display()));
+        files.push((name.to_string(), bytes));
+    };
+    for line in plan.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        add(words[3], images_dir.join(words[3]));
+        for opt in &words[4..] {
+            if let Some(f) = opt.strip_prefix("facts=") {
+                add(f, images_dir.join(f));
+            } else if let Some(list) = opt.strip_prefix("modules=") {
+                for m in list.split(',').filter(|m| !m.is_empty()) {
+                    add(m, images_dir.join("fs").join(m));
+                }
+            }
+        }
+    }
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let pack = bootpak::write(&refs).unwrap_or_else(|e| panic!("boot pack: {e:?}"));
+    let to = images_dir.join("boot.pak");
+    fs::write(&to, &pack).expect("write boot.pak");
+    println!("bootpak {} ({} files, {} bytes)", to.display(), refs.len(), pack.len());
 }
 
 fn run_checked(cmd: &mut Command, what: &str) {
@@ -761,6 +871,10 @@ mod tests {
     }
 }
 
+/// The commands `native/build-utils.sh` builds that land in
+/// //system/binaries (`shut` needs a power grant: not in the image).
+const NATIVE_COMMANDS: &[&str] = &["ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date", "load", "tasks", "usr"];
+
 /// The native utilities (`native/utils`, SHELL.md §9.3) for the root
 /// volume's //system: each ELF with its sidecar manifest (unsigned:
 /// the stand's development gate). `shut` needs a power grant the manifest
@@ -773,7 +887,7 @@ fn bundle_native_utils(root: &Path, images_dir: &Path) {
         "native utilities build",
     );
     let fs_dir = images_dir.join("fs");
-    for cmd in ["ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date"] {
+    for cmd in NATIVE_COMMANDS {
         let raw = fs::read(out.join(cmd)).expect("read a native utility");
         let mut manifest = fs::read(out.join(format!("{cmd}.xml"))).expect("read a utility manifest");
         while manifest.last() == Some(&b'\n') {
@@ -789,7 +903,7 @@ fn bundle_native_utils(root: &Path, images_dir: &Path) {
 
 
 /// The root volume's tree for the USB stick (`scripts/build.py usb`):
-/// `//system` holds the commands (system32-like), `//system/drv` the
+/// `//system/binaries` holds the commands, `//system/drv` the
 /// drivers, `//system/configs` the configuration, `//games` and
 /// `//home` the rest. Built from the boot files staged above, so the
 /// disk and the boot set carry the same bytes.
@@ -835,16 +949,31 @@ fn stage_root_tree(images_dir: &Path) {
         fs::create_dir_all(&at).expect("create a fork home");
         fs::copy(fs_dir.join(staged), at.join(fork)).expect("copy a fork");
     };
-    let commands = ["ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date"];
-    place("system", &commands);
-    for cmd in commands {
-        fork("system", cmd, MANIFEST_FORK, &format!("{cmd}.mf"));
+    place("system/binaries", NATIVE_COMMANDS);
+    for cmd in NATIVE_COMMANDS {
+        fork("system/binaries", cmd, MANIFEST_FORK, &format!("{cmd}.mf"));
     }
-    place("system/drv", &["net.elf", "serial.elf", "usb.elf"]);
-    for (elf, drv) in [("net.elf", "net.drv"), ("serial.elf", "pci-serial.drv"), ("usb.elf", "usb.drv")] {
+    place("system/drv", &["net.elf", "nic.elf", "rng.elf", "serial.elf", "usb.elf"]);
+    for (elf, drv) in [
+        ("net.elf", "net.drv"),
+        ("nic.elf", "nic.drv"),
+        ("rng.elf", "rng.drv"),
+        ("serial.elf", "pci-serial.drv"),
+        ("usb.elf", "usb.drv"),
+    ] {
         fork("system/drv", elf, DRIVER_FORK, drv);
     }
     place("system/configs", &[]);
+    // The login script of every console session (lwsyslogin runs it,
+    // then /home/<user>/session.nsh): nsh builtins, one per line.
+    fs::write(
+        tree.join("system/configs/session.nsh"),
+        "# Every session runs this at login, then /home/<user>/session.nsh.\n\
+         # nsh builtins: path add|first|del|set DIR..., env NAME=value, env del NAME.\n\
+         path set /system/binaries /games/nethack\n\
+         env LANG=C.UTF-8\n",
+    )
+    .expect("write the session script");
     place("system/lib", &[]);
     place("games/nethack", &["nethack", "nhdat", "license", "symbols"]);
     fork("games/nethack", "nethack", MANIFEST_FORK, "nethack.mf");

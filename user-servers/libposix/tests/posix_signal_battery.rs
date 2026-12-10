@@ -461,7 +461,7 @@ fn blocked_signals_wait() {
     let mut r = rig();
     CAUGHT.store(0, Ordering::Relaxed);
     r.p.sigaction(SIGUSR1, Some(catch())).unwrap();
-    let block = Sigset::from_bits(1 << SIGUSR1);
+    let block = Sigset::from_bits(1 << (SIGUSR1 - 1));
     let mut old = Sigset::empty();
     r.p.sigprocmask(0, Some(&block), Some(&mut old)).unwrap(); // SIG_BLOCK
     assert_eq!(old, Sigset::empty());
@@ -686,7 +686,13 @@ fn the_conf_row() {
     assert_eq!(lim.rlim_cur, mimoza_libposix::FD_MAX as u64);
     r.p.getrlimit(RLIMIT_AS, &mut lim).unwrap();
     assert_eq!(lim.rlim_cur, u64::MAX);
-    assert_eq!(r.p.setrlimit(RLIMIT_NOFILE, &lim), Err(Errno::InVal));
+    // NOFILE: the hard wall never rises (EPERM), soft above hard is
+    // EINVAL, a lowering holds.
+    assert_eq!(r.p.setrlimit(RLIMIT_NOFILE, &lim), Err(Errno::Perm));
+    assert_eq!(r.p.setrlimit(RLIMIT_NOFILE, &Rlimit { rlim_cur: 64, rlim_max: 32 }), Err(Errno::InVal));
+    r.p.setrlimit(RLIMIT_NOFILE, &Rlimit { rlim_cur: 64, rlim_max: 512 }).unwrap();
+    r.p.getrlimit(RLIMIT_NOFILE, &mut lim).unwrap();
+    assert_eq!((lim.rlim_cur, lim.rlim_max), (64, 512));
     // The pure fnmatch word.
     assert!(fnmatch("*.rs", "lib.rs", 0));
     assert!(!fnmatch("*.rs", "lib.c", 0));

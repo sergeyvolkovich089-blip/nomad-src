@@ -152,7 +152,8 @@
 
 #![no_std]
 
-//! The protocol version this crate speaks (v6: the **watch plane** —
+//! The protocol version this crate speaks (v7: the process view —
+//! `PM_OP_LIST`/`PM_OP_INFO`; v6: the **watch plane** —
 //! `PM_OP_WATCH_TICKET`/`WATCH`/`UNWATCH`, a class server's
 //! subscription to a client's death and exec on top of the keeper's
 //! own delivery, DRIVER-MODEL.md §4.1; v5: the manager's own pid
@@ -162,7 +163,7 @@
 //! park-and-signal round — `PM_OP_WAIT`’s `PARK` bit with the conveyed
 //! wake handle, and `PM_OP_SIGNAL`’s doorbell delivery; v2 answered
 //! the pid discipline, v1 the kernel task id).
-pub const PM_VERSION: u64 = 6;
+pub const PM_VERSION: u64 = 7;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -247,6 +248,27 @@ pub const PM_OP_LAUNCH_TERMINAL: u64 = 12;
 /// LAUNCH with a pad sender (proto/pad.nidl) in caps[2], in place of
 /// net: the child's tranche gets it as `ROLE_PAD`.
 pub const PM_OP_LAUNCH_PAD: u64 = 13;
+/// `LIST` (v7, 2026-12-10): walks every app the manager keeps — the
+/// read-only process view (`ps`): every client may list, none may
+/// steer a foreign app by it (KILL/SIGNAL stay brand-scoped). `arg` =
+/// the cursor (0 first). Reply: `word0` = the pid (0 — the walk is
+/// over), `word1` = the next cursor (low 32 bits) | [`PM_LIST_ALIVE`]
+/// | [`PM_LIST_MINE`].
+pub const PM_OP_LIST: u64 = 14;
+/// `INFO` (v7): one listed app's detail. `arg` = the pid, `arg2` = the
+/// field: [`PM_INFO_CPU`] — `word0` = run time in `TIME_FREQ` ticks,
+/// `word1` = the granted mask; [`PM_INFO_NAME`] — `word0`/`word1` =
+/// the name's 16 bytes (argv[0]'s last path element, NUL-padded).
+pub const PM_OP_INFO: u64 = 15;
+
+/// `LIST`'s `word1`: the app lives (else a zombie awaiting WAIT).
+pub const PM_LIST_ALIVE: u64 = 1 << 32;
+/// `LIST`'s `word1`: the caller's own brand launched the app (it may
+/// kill or signal it).
+pub const PM_LIST_MINE: u64 = 1 << 33;
+/// `INFO` fields.
+pub const PM_INFO_CPU: u64 = 0;
+pub const PM_INFO_NAME: u64 = 1;
 
 /// Whether a launch opcode conveys a console sender in caps[2].
 pub const fn console_launch(opcode: u64) -> bool {
@@ -460,6 +482,19 @@ pub const SERVICE_FS: &str = "fs";
 pub const SERVICE_NET: &str = "net";
 /// The `timer` service: SRV.Timer's endpoint, conveyed in caps[3].
 pub const SERVICE_TIMER: &str = "timer";
+/// The `auth` service (2026-12-10): SRV.Auth's user plane (the user
+/// list, account management under per-call credentials). Not conveyed
+/// by the launcher: the manager holds SRV.Auth's door from Init
+/// ([`PM_AUTH_BRAND`]) and mints each app its own brand of it
+/// ([`auth_app_brand`]).
+pub const SERVICE_AUTH: &str = "auth";
+/// The brand of the SRV.Auth door Init grants the manager.
+pub const PM_AUTH_BRAND: u64 = u32::from_le_bytes(*b"aupm") as u64;
+
+/// An app's own brand at SRV.Auth: the pid under the `au` tag.
+pub const fn auth_app_brand(pid: u64) -> u64 {
+    (u16::from_le_bytes(*b"au") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
 
 /// The dictionary's bit for `fs` (the same bit `AUTH_OP_RIGHTS`
 /// projects — the session owner's ceiling word and the manager's
@@ -469,6 +504,8 @@ pub const RIGHT_FS: u64 = 1;
 pub const RIGHT_NET: u64 = 2;
 /// The dictionary's bit for `timer`.
 pub const RIGHT_TIMER: u64 = 4;
+/// The dictionary's bit for `auth`.
+pub const RIGHT_AUTH: u64 = 8;
 
 /// The cap slot of a service's conveyance in the `LAUNCH` request
 /// (`fs` rides caps[0] — the reads' own authority; the two optional
@@ -489,6 +526,7 @@ pub fn service_right(service: &str) -> Option<u64> {
         SERVICE_FS => Some(RIGHT_FS),
         SERVICE_NET => Some(RIGHT_NET),
         SERVICE_TIMER => Some(RIGHT_TIMER),
+        SERVICE_AUTH => Some(RIGHT_AUTH),
         _ => None,
     }
 }
@@ -574,7 +612,8 @@ impl Request {
             PM_OP_WAIT => [self.opcode, self.tag, self.arg, self.arg2],
             PM_OP_SIGNAL => [self.opcode, self.tag, self.arg, self.arg2],
             PM_OP_WATCH => [self.opcode, self.tag, self.arg, 0],
-            PM_OP_KILL | PM_OP_STATUS | PM_OP_RESPAWN | PM_OP_AUTHORIZE | PM_OP_UNWATCH => {
+            PM_OP_INFO => [self.opcode, self.tag, self.arg, self.arg2],
+            PM_OP_KILL | PM_OP_STATUS | PM_OP_RESPAWN | PM_OP_AUTHORIZE | PM_OP_UNWATCH | PM_OP_LIST => {
                 [self.opcode, self.tag, self.arg, 0]
             }
             _ => [self.opcode, self.tag, 0, 0],
@@ -619,6 +658,8 @@ impl Request {
                 | PM_OP_WATCH_TICKET
                 | PM_OP_WATCH
                 | PM_OP_UNWATCH
+                | PM_OP_LIST
+                | PM_OP_INFO
         )
     }
 }
@@ -696,6 +737,11 @@ impl Reply {
     /// reference riding cap slot 0 (moved — the ticket carries no MINT).
     pub const fn ticket(tag: u64, pid: u64, ticket: u64) -> Self {
         Self { tag, status: PM_OK, word0: pid, word1: 0, proc_cap: ticket }
+    }
+
+    /// A two-word answer (`LIST`, `INFO`).
+    pub const fn words(tag: u64, word0: u64, word1: u64) -> Self {
+        Self { tag, status: PM_OK, word0, word1, proc_cap: VOID_CAP }
     }
 
     /// `WATCH`'s success (v6): the attested pid and the watch id.
@@ -778,7 +824,7 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 2048);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 6, "the watch plane's word");
+        assert_eq!(PM_VERSION, 7, "the process view (LIST/INFO)");
         assert_eq!(PM_PID_FIRST, 0x1000, "the manager's first pid");
         assert_eq!(PM_PID_MAX, 0x7FFF_FFFF, "the wrap word (C's pid_t)");
         assert_eq!(PM_WAIT_FLAG_NOHANG, 1);

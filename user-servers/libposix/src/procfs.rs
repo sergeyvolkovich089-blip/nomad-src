@@ -92,7 +92,7 @@ impl ProcFs {
 
     /// Whether the path is one of the tree's directories.
     pub fn is_dir(path: &str) -> bool {
-        matches!(path, "/proc" | "/proc/self" | "/proc/")
+        matches!(path, "/proc" | "/proc/self" | "/proc/" | "/proc/self/")
     }
 
     /// The whole path is mine? (the router's first word)
@@ -117,10 +117,10 @@ impl ProcFs {
             "/proc/mounts" => facts.mounts().into_bytes(),
             _ => return Err(Errno::NoEnt),
         };
-        if matches!(path, "/proc/uptime" | "/proc/version" | "/proc/mounts") {
+        if matches!(path, "/proc/uptime" | "/proc/version" | "/proc/mounts" | "/proc/self/status") {
             // The text nodes end in their newline already (the facts'
             // own contract); no extra NUL for the binaries' rows.
-        } else if !out.ends_with(b"\0") {
+        } else if !out.is_empty() && !out.ends_with(b"\0") {
             out.push(0);
         }
         Ok(out)

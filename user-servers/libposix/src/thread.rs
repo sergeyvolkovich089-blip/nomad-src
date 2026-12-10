@@ -299,11 +299,11 @@ pub struct ThreadBook {
     rows: Vec<ThreadRow>,
     /// The id cursor (never 0 — 0 is the main thread's word).
     next_id: u64,
-    /// The key table: id → destructor (the global table — the TLS
-    /// blocks hold the values, the book holds the words).
-    keys: Vec<Option<KeyDtor>>,
-    /// The next key id.
-    next_key: usize,
+    /// The key table: `None` = free slot (reusable after `key_delete`),
+    /// `Some(dtor)` = allocated key with optional destructor.
+    keys: Vec<Option<Option<KeyDtor>>>,
+    /// Threads currently being joined (prevents concurrent double-join).
+    joining: alloc::collections::BTreeSet<u64>,
 }
 
 /// A key's destructor (the exit pass runs it over each non-null slot).
@@ -313,7 +313,12 @@ pub struct KeyDtor(pub extern "C" fn(*mut core::ffi::c_void));
 impl ThreadBook {
     /// The born book (the main thread's own word: id 0, no rows).
     pub fn new() -> Self {
-        Self { rows: Vec::new(), next_id: 1, keys: Vec::new(), next_key: 0 }
+        Self {
+            rows: Vec::new(),
+            next_id: 1,
+            keys: Vec::new(),
+            joining: alloc::collections::BTreeSet::new(),
+        }
     }
 
     /// Adds a row (the create's second half).
@@ -338,8 +343,14 @@ impl ThreadBook {
         }
     }
 
+    /// Marks a thread as currently being joined (`false` if already being joined).
+    pub fn mark_joining(&mut self, tls: u64) -> bool {
+        self.joining.insert(tls)
+    }
+
     /// Removes the row (the join's reaping word).
     pub fn remove(&mut self, tls: u64) -> Option<ThreadRow> {
+        self.joining.remove(&tls);
         let i = self.rows.iter().position(|r| r.tls == tls)?;
         Some(self.rows.remove(i))
     }
@@ -368,30 +379,39 @@ impl ThreadBook {
     }
 
     /// `pthread_key_create`: one fresh key id (≤ [`KEYS_MAX`] — else
-    /// `EAGAIN`'s own word).
+    /// `EAGAIN`'s own word), reusing deleted slots first.
     pub fn key_create(&mut self, dtor: Option<KeyDtor>) -> Result<usize, Errno> {
+        if let Some(id) = self.keys.iter().position(|slot| slot.is_none()) {
+            self.keys[id] = Some(dtor);
+            return Ok(id);
+        }
         if self.keys.len() >= KEYS_MAX {
             return Err(Errno::Again);
         }
-        let id = self.next_key;
-        self.next_key += 1;
-        self.keys.push(dtor);
+        let id = self.keys.len();
+        self.keys.push(Some(dtor));
         Ok(id)
+    }
+
+    /// Whether `key` is currently allocated.
+    pub fn key_active(&self, key: usize) -> bool {
+        matches!(self.keys.get(key), Some(Some(_)))
     }
 
     /// The key's destructor (the exit pass's own lookup).
     pub fn key_dtor(&self, key: usize) -> Option<KeyDtor> {
-        self.keys.get(key).copied().flatten()
+        self.keys.get(key).copied().flatten().flatten()
     }
 
-    /// `pthread_key_delete` (the slot VALUES stay for the exit pass —
-    /// POSIX's own mercy; the destructor table row drops).
+    /// `pthread_key_delete`: frees the key slot for reuse and clears its destructor.
     pub fn key_delete(&mut self, key: usize) -> Result<(), Errno> {
-        if self.keys.get(key).is_none() {
-            return Err(Errno::InVal);
+        match self.keys.get_mut(key) {
+            Some(slot) if slot.is_some() => {
+                *slot = None;
+                Ok(())
+            }
+            _ => Err(Errno::InVal),
         }
-        self.keys[key] = None;
-        Ok(())
     }
 }
 
@@ -504,11 +524,19 @@ pub fn cond_wait(
 ) -> Result<(), Errno> {
     let seen = c.seq.load(Ordering::Acquire);
     c.waiters.fetch_add(1, Ordering::AcqRel);
-    mutex_unlock(f, tid, mutex_bucket, m)?;
+    if let Err(e) = mutex_unlock(f, tid, mutex_bucket, m) {
+        c.waiters.fetch_sub(1, Ordering::AcqRel);
+        return Err(e);
+    }
     let r = f.wait(cond_bucket, (&c.seq as *const AtomicU32) as usize, seen);
     c.waiters.fetch_sub(1, Ordering::AcqRel);
     mutex_lock(f, tid, mutex_bucket, m)?;
-    r // the mismatch word is the spurious wake — the caller re-checks
+    // Value mismatch (EAGAIN) means cond_signal/broadcast raced between unlock
+    // and futex_wait — that is a valid wakeup, not an error.
+    match r {
+        Ok(()) | Err(Errno::Again) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// `pthread_cond_signal` — one waiter's wake (the lock-free seam).

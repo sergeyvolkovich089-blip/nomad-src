@@ -3,6 +3,7 @@
 
 #include <nomad/pad.h>
 
+#include <stdlib.h>
 #include <string.h>
 
 /* --- Parser ---------------------------------------------------------- */
@@ -244,10 +245,356 @@ static int b_exit(struct nsh *sh, int argc, char *const *argv) {
     return 0;
 }
 
+/* kill: by pid, as tasks lists them; only programs this shell started. */
+static int b_kill(struct nsh *sh, int argc, char *const *argv) {
+    if (argc < 2) {
+        pad_text(sh->out, PAD_ERROR, "usage: kill pid...");
+        return 2;
+    }
+    if (!sh->ops.kill) {
+        pad_text(sh->out, PAD_ERROR, "kill: not available here");
+        return 1;
+    }
+    int status = 0;
+    for (int i = 1; i < argc; i++) {
+        char *end;
+        long pid = strtol(argv[i], &end, 10);
+        if (argv[i][0] == 0 || *end != 0 || pid <= 0) {
+            pad_text(sh->out, PAD_ERROR, "kill: %s: not a pid", argv[i]);
+            status = 2;
+        } else if (sh->ops.kill(sh->ops.ctx, pid) != 0) {
+            pad_text(sh->out, PAD_ERROR, "kill: %ld: no program of this shell", pid);
+            status = 1;
+        }
+    }
+    return status;
+}
+
+/* path: the command search list.
+ *   path              show it, one directory per line, in search order
+ *   path add DIR...   append (a directory already listed stays put)
+ *   path first DIR    put DIR at the front (moved if listed)
+ *   path del DIR...   remove
+ *   path set DIR...   replace the whole list
+ * DIR is taken from the working directory like wd's argument and must
+ * be a directory. */
+static int path_index(const struct nsh *sh, const char *dir) {
+    for (int i = 0; i < sh->path_n; i++)
+        if (strcmp(sh->path[i], dir) == 0)
+            return i;
+    return -1;
+}
+
+static void path_remove(struct nsh *sh, int i) {
+    memmove(sh->path[i], sh->path[i + 1], (size_t)(sh->path_n - i - 1) * sizeof sh->path[0]);
+    sh->path_n--;
+}
+
+static int path_dir(struct nsh *sh, const char *arg, char *out) {
+    if (nsh_path_join(sh->wd, arg, out, NSH_PATH_MAX) != 0) {
+        pad_text(sh->out, PAD_ERROR, "path: %s: too long", arg);
+        return -1;
+    }
+    if (sh->ops.is_dir && !sh->ops.is_dir(sh->ops.ctx, out)) {
+        pad_text(sh->out, PAD_ERROR, "path: %s: not a directory", arg);
+        return -1;
+    }
+    return 0;
+}
+
+static int path_insert(struct nsh *sh, int at, const char *dir) {
+    if (sh->path_n == NSH_PATH_DIRS) {
+        pad_text(sh->out, PAD_ERROR, "path: at most %d directories", NSH_PATH_DIRS);
+        return -1;
+    }
+    memmove(sh->path[at + 1], sh->path[at], (size_t)(sh->path_n - at) * sizeof sh->path[0]);
+    memcpy(sh->path[at], dir, strlen(dir) + 1);
+    sh->path_n++;
+    return 0;
+}
+
+static int b_path(struct nsh *sh, int argc, char *const *argv) {
+    if (argc == 1) {
+        for (int i = 0; i < sh->path_n; i++)
+            pad_text(sh->out, PAD_NORMAL, "%s", sh->path[i]);
+        return 0;
+    }
+    const char *op = argv[1];
+    char dir[NSH_PATH_MAX];
+    if (strcmp(op, "set") == 0) {
+        /* Check every directory before the list changes. */
+        char next[NSH_PATH_DIRS][NSH_PATH_MAX];
+        int n = 0;
+        for (int i = 2; i < argc; i++) {
+            if (path_dir(sh, argv[i], dir) != 0)
+                return 1;
+            bool dup = false;
+            for (int j = 0; j < n; j++)
+                dup |= strcmp(next[j], dir) == 0;
+            if (dup)
+                continue;
+            if (n == NSH_PATH_DIRS) {
+                pad_text(sh->out, PAD_ERROR, "path: at most %d directories", NSH_PATH_DIRS);
+                return 1;
+            }
+            memcpy(next[n++], dir, strlen(dir) + 1);
+        }
+        memcpy(sh->path, next, (size_t)n * sizeof next[0]);
+        sh->path_n = n;
+        return 0;
+    }
+    if (argc < 3) {
+        pad_text(sh->out, PAD_ERROR, "usage: path [add|first|del|set] dir...");
+        return 2;
+    }
+    if (strcmp(op, "add") == 0) {
+        for (int i = 2; i < argc; i++) {
+            if (path_dir(sh, argv[i], dir) != 0)
+                return 1;
+            if (path_index(sh, dir) < 0 && path_insert(sh, sh->path_n, dir) != 0)
+                return 1;
+        }
+        return 0;
+    }
+    if (strcmp(op, "first") == 0) {
+        if (argc != 3) {
+            pad_text(sh->out, PAD_ERROR, "usage: path first dir");
+            return 2;
+        }
+        if (path_dir(sh, argv[2], dir) != 0)
+            return 1;
+        int at = path_index(sh, dir);
+        if (at >= 0)
+            path_remove(sh, at);
+        return path_insert(sh, 0, dir) == 0 ? 0 : 1;
+    }
+    if (strcmp(op, "del") == 0) {
+        int status = 0;
+        for (int i = 2; i < argc; i++) {
+            /* No directory check: a vanished directory must be removable. */
+            int at = nsh_path_join(sh->wd, argv[i], dir, sizeof dir) == 0 ? path_index(sh, dir) : -1;
+            if (at < 0) {
+                pad_text(sh->out, PAD_ERROR, "path: %s: not in the list", argv[i]);
+                status = 1;
+                continue;
+            }
+            path_remove(sh, at);
+        }
+        return status;
+    }
+    pad_text(sh->out, PAD_ERROR, "path: %s: unknown; use add, first, del or set", op);
+    return 2;
+}
+
+int nsh_resolve(const struct nsh *sh, const char *name, char *out, size_t n) {
+    if (!name[0])
+        return -1;
+    if (strchr(name, '/'))
+        return nsh_path_join(sh->wd, name, out, n);
+    if (!sh->ops.is_file)
+        return -1;
+    for (int i = 0; i < sh->path_n; i++) {
+        const char *dir = sh->path[i];
+        size_t dl = strlen(dir), nl = strlen(name);
+        size_t sep = (dl > 0 && dir[dl - 1] == '/') ? 0 : 1;
+        if (dl + sep + nl + 1 > n)
+            continue;
+        memcpy(out, dir, dl);
+        if (sep)
+            out[dl] = '/';
+        memcpy(out + dl + sep, name, nl + 1);
+        if (sh->ops.is_file(sh->ops.ctx, out))
+            return 0;
+    }
+    return -1;
+}
+
+int nsh_path_env(const struct nsh *sh, char *out, size_t n) {
+    size_t len = 0;
+    const char *head = "PATH=";
+    if (n < 6)
+        return -1;
+    memcpy(out, head, 5);
+    len = 5;
+    for (int i = 0; i < sh->path_n; i++) {
+        size_t dl = strlen(sh->path[i]);
+        if (len + (i ? 1 : 0) + dl + 1 > n)
+            return -1;
+        if (i)
+            out[len++] = ':';
+        memcpy(out + len, sh->path[i], dl);
+        len += dl;
+    }
+    out[len] = 0;
+    return 0;
+}
+
+/* --- The session environment ---------------------------------------- */
+
+static bool env_name_ok(const char *name, size_t len) {
+    if (len == 0)
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        char c = name[i];
+        bool alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+        if (!alpha && !(i > 0 && c >= '0' && c <= '9'))
+            return false;
+    }
+    return true;
+}
+
+static bool env_reserved(const char *name, size_t len) {
+    return (len == 4 && !memcmp(name, "PATH", 4)) || (len == 3 && !memcmp(name, "PWD", 3));
+}
+
+static int env_find(const struct nsh *sh, const char *name, size_t len) {
+    for (int i = 0; i < sh->env_n; i++)
+        if (!strncmp(sh->env[i], name, len) && sh->env[i][len] == '=')
+            return i;
+    return -1;
+}
+
+int nsh_env_set(struct nsh *sh, const char *name, const char *value) {
+    size_t nl = strlen(name), vl = strlen(value);
+    if (!env_name_ok(name, nl) || env_reserved(name, nl) || nl + 1 + vl + 1 > NSH_ENV_LEN)
+        return -1;
+    int at = env_find(sh, name, nl);
+    if (at < 0) {
+        if (sh->env_n == NSH_ENV_MAX)
+            return -1;
+        at = sh->env_n++;
+    }
+    memcpy(sh->env[at], name, nl);
+    sh->env[at][nl] = '=';
+    memcpy(sh->env[at] + nl + 1, value, vl + 1);
+    return 0;
+}
+
+const char *nsh_env_get(const struct nsh *sh, const char *name) {
+    size_t nl = strlen(name);
+    int at = env_find(sh, name, nl);
+    return at < 0 ? nullptr : sh->env[at] + nl + 1;
+}
+
+/* env: the session environment the started programs get.
+ *   env                  show it (PATH and PWD come from path and wd)
+ *   env NAME=value...    set
+ *   env del NAME...      remove */
+static int b_env(struct nsh *sh, int argc, char *const *argv) {
+    if (argc == 1) {
+        if (sh->env_n == 0)
+            return 0;
+        if (pad_table_begin(sh->out, 2, (const char *[]){"NAME", "VALUE"}) != 0)
+            return 1;
+        for (int i = 0; i < sh->env_n; i++) {
+            char name[NSH_ENV_LEN];
+            const char *eq = strchr(sh->env[i], '=');
+            size_t nl = (size_t)(eq - sh->env[i]);
+            memcpy(name, sh->env[i], nl);
+            name[nl] = 0;
+            pad_table_row(sh->out, (const char *[]){name, eq + 1});
+        }
+        pad_table_end(sh->out);
+        return 0;
+    }
+    if (!strcmp(argv[1], "del")) {
+        if (argc < 3) {
+            pad_text(sh->out, PAD_ERROR, "usage: env del NAME...");
+            return 2;
+        }
+        int status = 0;
+        for (int i = 2; i < argc; i++) {
+            int at = env_find(sh, argv[i], strlen(argv[i]));
+            if (at < 0) {
+                pad_text(sh->out, PAD_ERROR, "env: %s: not set", argv[i]);
+                status = 1;
+                continue;
+            }
+            memmove(sh->env[at], sh->env[at + 1], (size_t)(sh->env_n - at - 1) * sizeof sh->env[0]);
+            sh->env_n--;
+        }
+        return status;
+    }
+    for (int i = 1; i < argc; i++) {
+        const char *eq = strchr(argv[i], '=');
+        if (!eq) {
+            pad_text(sh->out, PAD_ERROR, "usage: env NAME=value... | env del NAME...");
+            return 2;
+        }
+        size_t nl = (size_t)(eq - argv[i]);
+        char name[NSH_ENV_LEN];
+        if (nl >= sizeof name || !env_name_ok(argv[i], nl)) {
+            pad_text(sh->out, PAD_ERROR, "env: %.*s: not a name", (int)(nl < 64 ? nl : 64), argv[i]);
+            return 2;
+        }
+        memcpy(name, argv[i], nl);
+        name[nl] = 0;
+        if (env_reserved(name, nl)) {
+            pad_text(sh->out, PAD_ERROR, "env: %s is set by %s", name, nl == 4 ? "path" : "wd");
+            return 2;
+        }
+        if (nsh_env_set(sh, name, eq + 1) != 0) {
+            pad_text(sh->out, PAD_ERROR, "env: %s: too long or too many variables", name);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* --- Scripts --------------------------------------------------------- */
+
+int nsh_source(struct nsh *sh, const char *path, bool missing_ok) {
+    if (!sh->ops.read_text) {
+        if (!missing_ok)
+            pad_text(sh->out, PAD_ERROR, "source: not available here");
+        return missing_ok ? 0 : 1;
+    }
+    if (sh->source_depth >= NSH_SOURCE_DEPTH) {
+        pad_text(sh->out, PAD_ERROR, "source: %s: nested too deep", path);
+        return 1;
+    }
+    char *text = malloc(NSH_SCRIPT_MAX);
+    if (!text)
+        return 1;
+    long n = sh->ops.read_text(sh->ops.ctx, path, text, NSH_SCRIPT_MAX);
+    if (n < 0) {
+        free(text);
+        if (missing_ok)
+            return 0;
+        pad_text(sh->out, PAD_ERROR, "source: %s: cannot read", path);
+        return 1;
+    }
+    text[n] = 0;
+    bool was_exit = sh->exit_requested;
+    sh->source_depth++;
+    int st = nsh_line(sh, text);
+    sh->source_depth--;
+    sh->exit_requested = was_exit; /* exit ends the script only */
+    free(text);
+    return st;
+}
+
+static int b_source(struct nsh *sh, int argc, char *const *argv) {
+    if (argc != 2) {
+        pad_text(sh->out, PAD_ERROR, "usage: source FILE");
+        return 2;
+    }
+    char path[NSH_PATH_MAX];
+    if (nsh_path_join(sh->wd, argv[1], path, sizeof path) != 0) {
+        pad_text(sh->out, PAD_ERROR, "source: path too long");
+        return 1;
+    }
+    return nsh_source(sh, path, false);
+}
+
 static const struct builtin BUILTINS[] = {
     {"args", "print each argument on its own line", b_args},
+    {"env", "show or change the session environment", b_env},
     {"exit", "end the session", b_exit},
     {"help", "list the builtins", b_help},
+    {"kill", "stop programs this shell started (pids from tasks)", b_kill},
+    {"path", "show or change where commands are looked up", b_path},
+    {"source", "run the commands of a script file", b_source},
     {"wd", "show or set the working directory", b_wd},
 };
 
@@ -271,6 +618,8 @@ static const struct builtin *find_builtin(const char *name) {
 void nsh_init(struct nsh *sh, struct pad *out, struct nsh_ops ops) {
     *sh = (struct nsh){.out = out, .ops = ops};
     sh->wd[0] = '/';
+    memcpy(sh->path[0], NSH_PATH_DEFAULT, sizeof NSH_PATH_DEFAULT);
+    sh->path_n = 1;
 }
 
 static int run_pipeline(struct nsh *sh, const struct nsh_pipeline *pl) {

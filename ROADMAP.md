@@ -74,7 +74,7 @@
 ### Этап 2 — фреймбуфер в userspace
 
 - **Сделано в дереве.** Загрузчик публикует `RES_FB` с геометрией и атрибутом WC, ядро готовит экран паники, `srv-init` выдаёт GOP через `ROLE_DISPLAY` консоли `lwsyslogin`.
-- **Первый срез `srv-display`.** `srv-init` выдаёт GOP-кап серверу класса. `lwsyslogin` становится первым мастером и рисует в обычный RAM-буфер, который сервер копирует в GOP.
+- **Первый срез `srv-display`** — **код в дереве (9 декабря 2026), host-тесты.** Мастер — Wayland-композитор графической сессии. `lwsyslogin` остаётся консолью восстановления на прямом GOP. Осталось: роль композитора в `srv-init`, стенд обычной загрузки, прогон в QEMU ([DISPLAY.md, §9](user-servers/DISPLAY.md#9-первый-срез-9-декабря-2026)).
 - **Следом** атомарные транзакции режимов и отдельный драйвер virtio-gpu 2D. Порядок и критерии готовности описаны в [DISPLAY.md, §7](user-servers/DISPLAY.md#7-порядок-реализации).
 
 ### Этап 3 — ввод
@@ -138,7 +138,7 @@
 
 ### Параллельно (из `GAPS.md`, по-прежнему актуально)
 
-- ~~Энтропия: `SYS_RANDOM`~~ — сделано 2026-12-08 (ядерный CSPRNG, RDSEED/RDRAND; libposix и srv-auth переведены). Хвосты: драйвер virtio-rng через `RANDOM_ADD` (в virtio-drivers 0.13 есть `VirtIORng`; нужен автозапуск драйвера в srv-dev), ASLR.
+- ~~Энтропия: `SYS_RANDOM`~~ — сделано 2026-12-08 (ядерный CSPRNG, RDSEED/RDRAND; libposix и srv-auth переведены). Дополнено 2026-12-10: драйвер `drv-rng` (VirtIO RNG, `1af4:1044`/`1005`, `RANDOM_ADD`), ASLR (системные серверы `srv-init`, `srv-exec`, TLS, кольца сессий в `ServerLoop`, область `SYS_VA` в `libc`), RELRO (`-z now -z relro` в `nomad-clang` + `MEM_PROTECT` в `libnomad::loader`), харденинг ядра (`clac` на входе в прерывания/исключения, проверка W^X/NX образа ядра на boot, guard-страницы под boot-стеком и под каждым kernel-стеком задачи в `kstack_arena`), квоты и отзыв (`SYS_POOL_SPLIT=82`, per-app субпулы и per-brand квота процессов в `srv-exec`, per-brand квоты FS-операций и хендлов в `srv-fs`, per-app копии FS-сессий в `srv-exec`, пользовательские FS-сессии и `/home/<name>` с меткой `u<uid>` в `srv-auth` + `lwsyslogin`, фоновый поток хеширования паролей в `srv-auth`, исправление `error 12` в `srv-exec::read_image` через `MEM_ANON` вместо order-10). Осталось: автозапуск `drv-rng` без `CLAIM` в `srv-dev`.
 - Ядерная трасса за фичей `kernel-trace`.
 - `git init` и скрипт стенда в `tools/`.
 - Запись в MSI-X PBA.

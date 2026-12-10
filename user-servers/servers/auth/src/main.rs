@@ -58,7 +58,15 @@ use srv_auth::boot::{cred_len, Sources};
 use srv_auth::kdc::{KdcGate, KDC_PORT};
 use srv_auth::netpool::{NetPool, NsClient, NsTransport};
 use srv_auth::remote::{FallbackGate, RemoteGate};
-use srv_auth::run::{run, FrameReadSeam, MintSeam};
+use srv_auth::run::{run, FrameReadSeam, FsSessionSeam, HashOffloadSeam, MintSeam, UserPlaneSeam};
+use srv_auth::fsstore::FsStore;
+use srv_auth::userdb::{Env, Plane, Seed, StoreIo};
+use srv_auth::userplane::{DbGate, UsersServe};
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+extern crate alloc;
 use srv_auth::vars::{remote_from_config, store_from_config};
 
 /// The documented, non-returning exit (the supervisor's vocabulary,
@@ -187,6 +195,12 @@ impl FrameReadSeam for FrameReadReal {
         let _ = nomad::mem::mem_unmap_kind(self.as_cap, CapKind::Ref, CRED_WINDOW as usize, PAGE);
         Some(len)
     }
+
+    fn drop_cap(&mut self, cap: u64) {
+        if cap != authabi::VOID_CAP {
+            let _ = nomad::cap::cap_destroy(CapHandle(cap as usize));
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -232,7 +246,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     // crate has been `no_std`-clean since iteration 2 — the target
     // reads the same window the host does. The absent window's own
     // world is the documented default (below).
-    let (mode, store) = match store_from_config(&tranche, as_cap) {
+    let (mode, store, seeds) = match store_from_config(&tranche, as_cap) {
         Ok(facts) => facts,
         // The closed dictionary's refusal — an unknown `auth.mode`
         // word is the loader and the server disagreeing (exit 2, the
@@ -242,7 +256,10 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         // An absent window is the documented default's own world (the
         // loader that ships no ROLE_CONFIG means the BETA owner's
         // local world — the composition's documented path).
-        Err(srv_auth::vars::FactsError::NoWindow) => default_facts(),
+        Err(srv_auth::vars::FactsError::NoWindow) => {
+            let (mode, store) = default_facts();
+            (mode, store, default_seeds())
+        }
         Err(_) => boot_fail(1, b"auth: bad config window"),
     };
     // The remote-source facts out of the same window (the source's
@@ -261,16 +278,56 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
 
     let mut mint = MintReal;
     let mut frames = FrameReadReal { as_cap };
+    // The user store: srv-fs under `fsau` (absent: the facts stay the
+    // only store, the plane read-only).
+    let pool = tranche.first(nomad::tranche::ROLE_POOL).map(|e| CapHandle(e.handle as usize));
+    let fs_door = tranche
+        .all(nomad::tranche::ROLE_SERVICE)
+        .find(|e| e.badge == fs::FS_AUTH_BRAND)
+        .map(|e| CapHandle(e.handle as usize));
+    let shared_fs = Rc::new(RefCell::new(match (fs_door, pool) {
+        (Some(door), Some(pool)) => Some(FsStore::new(door, pool, as_cap)),
+        _ => {
+            nomad::log::log(b"auth: no FS road, facts only");
+            None
+        }
+    }));
+    let store_io = UserStore(shared_fs.clone());
+    let mut fs_sessions = UserFsSessions { fs: shared_fs, active: Vec::new() };
+    let read_only = !matches!(remote.source, Source::Local);
+    let source_word: &'static [u8] = match remote.source {
+        Source::Local => b"local",
+        Source::Authr => b"authr",
+        Source::Kerberos => b"kerberos",
+        Source::KerberosLocal => b"kerberos+local",
+    };
+    let plane = Rc::new(RefCell::new(Plane::new(
+        store_io,
+        Env { now: unix_now, random: fill_random },
+        seeds,
+        read_only,
+    )));
+    let mut users = UsersServe::new(plane.clone(), as_cap, source_word);
+    let door_mint = tranche.first(nomad::tranche::ROLE_DOOR_MINT).map(|e| e.handle);
+    let worker_up = hash_worker::start(as_cap, door_mint).is_ok();
+    if worker_up {
+        nomad::log::log(b"auth: hash worker up");
+    }
+    let mut hash_offload = RealHashOffload { plane: plane.clone(), worker_up };
     // The composition: the source's word picks the gate (the brief's
     // §2 table — the local store today, the AUTHR walk with its
     // degrade, the KDC worlds' two words).
     match remote.source {
         Source::Local => {
-            let mut core = match AuthCore::new(store, mode, sources.as_slice()) {
+            // The local source: the store's hashes (the facts until it
+            // opens).
+            let _ = store;
+            let gate = DbGate { plane };
+            let mut core = match AuthCore::new(gate, mode, sources.as_slice()) {
                 Ok(core) => core,
                 Err(_) => boot_fail(1, b"auth: too many bundle sources"),
             };
-            exit(run(&mut core, &mut mint, &mut frames, doorbell, as_cap) as u64);
+            exit(run(&mut core, &mut mint, &mut frames, &mut users, &mut fs_sessions, &mut hash_offload, doorbell, as_cap) as u64);
         }
         Source::Authr => {
             let (lane, pool) = net_wiring(&tranche);
@@ -296,7 +353,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
                 store,
                 srv_auth::remote::degrade::AUTHR,
             );
-            run_gate(gate, mode, &sources, &mut mint, &mut frames, doorbell, as_cap);
+            run_gate(gate, mode, &sources, &mut mint, &mut frames, &mut users, &mut fs_sessions, &mut hash_offload, doorbell, as_cap);
         }
         Source::Kerberos => {
             let (lane, pool) = net_wiring(&tranche);
@@ -308,7 +365,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
             );
             // Fail-closed: a refusal is the answer, no degrade.
             let gate = KdcGate::new(transport, 1, remote.realm_str().as_bytes(), &remote.hostkey);
-            run_gate(gate, mode, &sources, &mut mint, &mut frames, doorbell, as_cap);
+            run_gate(gate, mode, &sources, &mut mint, &mut frames, &mut users, &mut fs_sessions, &mut hash_offload, doorbell, as_cap);
         }
         Source::KerberosLocal => {
             let (lane, pool) = net_wiring(&tranche);
@@ -320,7 +377,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
             );
             let kdc = KdcGate::new(transport, 1, remote.realm_str().as_bytes(), &remote.hostkey);
             let gate = FallbackGate::new(kdc, store, srv_auth::remote::degrade::KDC);
-            run_gate(gate, mode, &sources, &mut mint, &mut frames, doorbell, as_cap);
+            run_gate(gate, mode, &sources, &mut mint, &mut frames, &mut users, &mut fs_sessions, &mut hash_offload, doorbell, as_cap);
         }
     }
 }
@@ -369,6 +426,9 @@ fn run_gate<G: authcore::Gate, M: MintSeam, F: FrameReadSeam>(
     sources: &Sources,
     mint: &mut M,
     frames: &mut F,
+    users: &mut dyn UserPlaneSeam,
+    fs_sessions: &mut dyn FsSessionSeam,
+    hash_offload: &mut dyn HashOffloadSeam,
     doorbell: CapHandle,
     as_cap: CapHandle,
 ) -> ! {
@@ -378,7 +438,195 @@ fn run_gate<G: authcore::Gate, M: MintSeam, F: FrameReadSeam>(
     };
     // The loop: the exit word is the supervisor's cue (4+ in the
     // module docs' table).
-    exit(run(&mut core, mint, frames, doorbell, as_cap) as u64);
+    exit(run(&mut core, mint, frames, users, fs_sessions, hash_offload, doorbell, as_cap) as u64);
+}
+
+struct RealHashOffload {
+    plane: Rc<RefCell<Plane<UserStore>>>,
+    worker_up: bool,
+}
+
+impl HashOffloadSeam for RealHashOffload {
+    fn logon_params(&mut self, name: Option<&[u8]>) -> Option<([u8; 16], u32)> {
+        if !self.worker_up {
+            return None;
+        }
+        self.plane.borrow_mut().logon_hash_params(name)
+    }
+
+    fn submit(&mut self, id: u64, password: &[u8], salt: [u8; 16], iterations: u32) -> bool {
+        if !self.worker_up {
+            return false;
+        }
+        hash_worker::submit(id, password, salt, iterations)
+    }
+
+    fn take(&mut self) -> Option<(u64, [u8; 16], u32, [u8; 48])> {
+        if !self.worker_up {
+            return None;
+        }
+        hash_worker::take()
+    }
+
+    fn set_precomputed(&mut self, salt: [u8; 16], iterations: u32, hash: [u8; 48]) {
+        self.plane.borrow_mut().set_precomputed(salt, iterations, hash);
+    }
+}
+
+/// Dedicated background thread for PBKDF2-SHA384 password hashing so
+/// `srv-auth`'s main IPC loop never stalls during LOGON. Zero heap
+/// allocations on the worker thread.
+mod hash_worker {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use nomad::cap::{CapHandle, CapKind, Rights};
+    use nomad::SysResult;
+
+    const QUEUE_MAX: usize = 8;
+    const STACK_BYTES: usize = 64 * 1024;
+    const WORKER_LINE: u64 = 0xA1;
+    const PASS_MAX: usize = authcore::CRED_MAX + 1;
+
+    #[repr(C, align(16))]
+    struct Stack([u8; STACK_BYTES]);
+    static mut STACK: Stack = Stack([0; STACK_BYTES]);
+
+    #[derive(Clone, Copy)]
+    struct Job {
+        id: u64,
+        pass: [u8; PASS_MAX],
+        pass_len: usize,
+        salt: [u8; 16],
+        iterations: u32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Done {
+        id: u64,
+        salt: [u8; 16],
+        iterations: u32,
+        hash: [u8; 48],
+    }
+
+    struct Spin<T> {
+        held: AtomicBool,
+        val: UnsafeCell<T>,
+    }
+    unsafe impl<T: Send> Sync for Spin<T> {}
+    impl<T> Spin<T> {
+        const fn new(v: T) -> Self {
+            Self { held: AtomicBool::new(false), val: UnsafeCell::new(v) }
+        }
+        fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+            while self.held.swap(true, Ordering::Acquire) {
+                let _ = nomad::task::task_yield();
+            }
+            // SAFETY: exclusive access under `held`.
+            let out = f(unsafe { &mut *self.val.get() });
+            self.held.store(false, Ordering::Release);
+            out
+        }
+    }
+
+    static JOBS: Spin<[Option<Job>; QUEUE_MAX]> = Spin::new([None; QUEUE_MAX]);
+    static DONE: Spin<[Option<Done>; QUEUE_MAX]> = Spin::new([None; QUEUE_MAX]);
+    static WAKE: AtomicUsize = AtomicUsize::new(0);
+    static SENDER: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn submit(id: u64, password: &[u8], salt: [u8; 16], iterations: u32) -> bool {
+        if password.len() > PASS_MAX {
+            return false;
+        }
+        let mut pass = [0u8; PASS_MAX];
+        pass[..password.len()].copy_from_slice(password);
+        let job = Job { id, pass, pass_len: password.len(), salt, iterations };
+        let queued = JOBS.with(|q| {
+            if let Some(slot) = q.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(job);
+                true
+            } else {
+                false
+            }
+        });
+        if queued {
+            let _ = nomad::sleep::sleep_wake(CapHandle(WAKE.load(Ordering::Acquire)), CapKind::Owned, 1);
+        }
+        queued
+    }
+
+    pub(super) fn take() -> Option<(u64, [u8; 16], u32, [u8; 48])> {
+        DONE.with(|q| {
+            for slot in q.iter_mut() {
+                if let Some(d) = slot.take() {
+                    return Some((d.id, d.salt, d.iterations, d.hash));
+                }
+            }
+            None
+        })
+    }
+
+    extern "C" fn worker_main(_arg: u64) -> ! {
+        let wake = CapHandle(WAKE.load(Ordering::Acquire));
+        let sender = CapHandle(SENDER.load(Ordering::Acquire));
+        loop {
+            let next = JOBS.with(|q| {
+                for slot in q.iter_mut() {
+                    if let Some(j) = slot.take() {
+                        return Some(j);
+                    }
+                }
+                None
+            });
+            match next {
+                Some(job) => {
+                    let hash = srv_auth::userdb::hash_password(
+                        &job.pass[..job.pass_len],
+                        &job.salt,
+                        job.iterations,
+                    );
+                    let done = Done { id: job.id, salt: job.salt, iterations: job.iterations, hash };
+                    DONE.with(|q| {
+                        if let Some(slot) = q.iter_mut().find(|s| s.is_none()) {
+                            *slot = Some(done);
+                        }
+                    });
+                    let _ = nomad::server::irq_notify(sender, WORKER_LINE);
+                }
+                None => {
+                    let _ = nomad::sleep::sleep_wait(wake, CapKind::Owned);
+                }
+            }
+        }
+    }
+
+    pub(super) fn start(as_cap: CapHandle, door_mint: Option<u64>) -> Result<(), u32> {
+        let door_mint = door_mint.ok_or(0xD00u32)?;
+        let sender = match nomad::cap::cap_mint(
+            nomad::caps::handle_of(door_mint),
+            nomad::caps::kind_of(door_mint),
+            Rights::WRITE,
+            0,
+        ) {
+            SysResult::Ok(h) => h,
+            SysResult::Err(c) => return Err(c),
+        };
+        SENDER.store(sender, Ordering::Release);
+        match nomad::sleep::sleep_handle_create() {
+            SysResult::Ok(h) => WAKE.store(h, Ordering::Release),
+            SysResult::Err(c) => return Err(c),
+        }
+        // SAFETY: dedicated static stack, spawned once.
+        let lo = unsafe { core::ptr::addr_of_mut!(STACK) } as usize;
+        nomad::thread::spawn(
+            as_cap,
+            CapKind::Ref,
+            nomad::demux::DEFAULT_PRIO,
+            worker_main,
+            0,
+            lo + STACK_BYTES,
+        )?;
+        Ok(())
+    }
 }
 
 /// The default facts (the empty-window world): `auto` mode, one
@@ -386,6 +634,101 @@ fn run_gate<G: authcore::Gate, M: MintSeam, F: FrameReadSeam>(
 /// rights dictionary. The reader's own documented default for absent
 /// facts, stated at the composition for the v1 target build (the
 /// module docs' facts note).
+/// The store road, when Init granted one (none: never a store).
+struct UserStore(Rc<RefCell<Option<FsStore>>>);
+
+impl StoreIo for UserStore {
+    fn load(&mut self) -> Result<Option<Vec<u8>>, ()> {
+        self.0.borrow_mut().as_mut().ok_or(())?.load()
+    }
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), ()> {
+        self.0.borrow_mut().as_mut().ok_or(())?.write_at(offset, bytes)
+    }
+    fn sync(&mut self) -> Result<(), ()> {
+        self.0.borrow_mut().as_mut().ok_or(())?.sync()
+    }
+}
+
+/// Per-user FS sessions managed by srv-auth on LOGON / LOGOFF.
+struct UserFsSessions {
+    fs: Rc<RefCell<Option<FsStore>>>,
+    active: Vec<(u64, CapHandle)>,
+}
+
+impl FsSessionSeam for UserFsSessions {
+    fn on_logon(&mut self, session_id: u64, uid: u32, name: &str) -> Option<u64> {
+        let mut guard = self.fs.borrow_mut();
+        let fs = guard.as_mut()?;
+        // Best-effort: `/` may be read-only on boot images without a writable root volume.
+        let _ = fs.ensure_home(name, uid);
+        let cap = fs.open_user_session(uid).ok()?;
+        self.active.push((session_id, cap));
+        nomad::log::log(b"auth: user fs session opened");
+        Some(cap.0 as u64)
+    }
+
+    fn retain_sessions(&mut self, is_live: &dyn Fn(u64) -> bool) {
+        let mut guard = self.fs.borrow_mut();
+        let mut i = 0;
+        while i < self.active.len() {
+            if is_live(self.active[i].0) {
+                i += 1;
+            } else {
+                let (_, cap) = self.active.swap_remove(i);
+                if let Some(fs) = guard.as_mut() {
+                    fs.close_user_session(cap);
+                } else {
+                    let _ = nomad::cap::cap_destroy(cap);
+                }
+            }
+        }
+    }
+}
+
+/// Unix seconds (0 until srv-timer has read the RTC).
+fn unix_now() -> u64 {
+    match nomad::time::time_realtime() {
+        SysResult::Ok(ns) => ns as u64 / 1_000_000_000,
+        SysResult::Err(_) => 0,
+    }
+}
+
+/// Salts: the kernel CSPRNG.
+fn fill_random(out: &mut [u8]) {
+    use sha2::Digest;
+    static COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    // The derived floor first (unique per call: the cycle clock and a
+    // counter), the kernel CSPRNG XOR-ed over it: never a zero salt,
+    // uniform whenever the kernel generator is seeded.
+    let ticks = match nomad::time::time_now() {
+        SysResult::Ok(t) => t as u64,
+        SysResult::Err(_) => 0,
+    };
+    let n = COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut h = sha2::Sha256::new();
+    h.update(b"nomad-auth-salt");
+    h.update(ticks.to_le_bytes());
+    h.update(n.to_le_bytes());
+    let floor: [u8; 32] = h.finalize().into();
+    for (o, f) in out.iter_mut().zip(floor.iter().cycle()) {
+        *o = *f;
+    }
+    if !srv_auth::crypto::fresh(out) {
+        nomad::log::log(b"auth: no kernel randomness: derived salt");
+    }
+}
+
+/// The default facts' one user, as a store seed.
+fn default_seeds() -> Vec<Seed> {
+    alloc::vec![Seed {
+        name: authabi::DEFAULT_USER_NAME.as_bytes().to_vec(),
+        uid: authabi::DEFAULT_USER_UID,
+        gid: authabi::DEFAULT_USER_GID,
+        rights: authabi::AUTH_RIGHTS_ALL as u32,
+        credential: None,
+    }]
+}
+
 #[cfg(target_os = "none")]
 fn default_facts() -> (authabi::Mode, FixedStore) {
     let recs = [authcore::RecSpec {

@@ -117,11 +117,14 @@ pub trait MsixSys {
 
 /// The MSI-X capability's id (the config-space walk's target).
 const CAP_ID_MSIX: u8 = 0x11;
-/// The MSI-X capability's message-control register (its +4).
-const REG_MSIX_CTRL: u8 = 4;
-/// The MSI-X capability's table word (its +8): bits 2:0 = the BIR,
-/// bits 31:3 = the table's offset in the BAR.
-const REG_MSIX_TABLE: u8 = 8;
+/// The MSI-X capability's message control: the upper half of the
+/// cap's first dword (PCI 3.0 §6.8.2). Read as that dword, shifted.
+const REG_MSIX_CTRL: u8 = 0;
+/// The MSI-X capability's table word (its +4): bits 2:0 = the BIR,
+/// bits 31:3 = the table's offset in the BAR. (+8 is the PBA's word;
+/// this module once read the table from there and wrote the vectors
+/// into the pending-bit array.)
+const REG_MSIX_TABLE: u8 = 4;
 /// One MSI-X table entry's byte size (address, data, control).
 const MSIX_ENTRY_BYTES: u64 = 16;
 /// The entry's control word bit 0 — the masked bit (the kernel's
@@ -158,7 +161,7 @@ pub fn find_msix_table<W: ConfigWindow>(
             return None;
         }
         if (head & 0xFF) as u8 == CAP_ID_MSIX {
-            let ctrl = window.read32(bus, device, function, offset + REG_MSIX_CTRL);
+            let ctrl = window.read32(bus, device, function, offset + REG_MSIX_CTRL) >> 16;
             let table = window.read32(bus, device, function, offset + REG_MSIX_TABLE);
             let bir = (table & 0x7) as u8;
             if bir >= 6 {
@@ -309,7 +312,7 @@ pub struct Armed {
 /// common cfg's span the wiring touches is 32 bytes, and the device's
 /// MSI-X table is looked up by the capability's own BIR/offset words.
 pub fn wire<W: ConfigWindow, S: MsixSys>(
-    window: &W,
+    window: &mut W,
     bus: u8,
     device: u8,
     function: u8,
@@ -378,6 +381,13 @@ pub fn wire<W: ConfigWindow, S: MsixSys>(
         core::ptr::write_volatile(u16_at(OFF_QUEUE_MSIX), 0);
         core::ptr::write_volatile(u16_at(OFF_QUEUE_SELECT), 1);
         core::ptr::write_volatile(u16_at(OFF_QUEUE_MSIX), 1);
+    }
+    // The capability itself: enable (control bit 15), the function
+    // mask off (bit 14) — without this the table is never consulted
+    // and the device keeps signalling on its INTx pin.
+    if let Some(cap) = crate::pcinic::find_cap(window, bus, device, function, CAP_ID_MSIX) {
+        let head = window.read32(bus, device, function, cap);
+        window.write32(bus, device, function, cap, (head | 1 << 31) & !(1 << 30));
     }
     let _ = DRIVER_MSIX_BRAND; // the entry words' wake ride the lines
     Ok(Armed { rx_entry: 0, tx_entry: 1, rx_cap: rx.line, tx_cap: tx.line })
@@ -553,9 +563,9 @@ mod tests {
         // dword 3: the length (any)
         cfg.put32(cap_off + 12, 56);
         // The MSI-X capability: id 0x11, the chain's end after it.
-        cfg.put32(msix_off, CAP_ID_MSIX as u32);
-        // message control: table size = 2 entries (size-1 in the field)
-        cfg.put32(msix_off + REG_MSIX_CTRL, 1);
+        // message control (the dword's upper half): table size = 2
+        // entries (size-1 in the field)
+        cfg.put32(msix_off, CAP_ID_MSIX as u32 | 1 << 16);
         // the table word: the BIR + the offset (the BAR's head)
         cfg.put32(msix_off + REG_MSIX_TABLE, (bar as u32 & 0x7) | 0);
     }
@@ -594,7 +604,7 @@ mod tests {
     fn the_walk_finds_the_common_cfg_and_the_wire_arms_both_queues() {
         // A 32-bit memory BAR at 0xF000_0000, the common cfg at +0x100,
         // the MSI-X table at the BAR's head.
-        let (cfg, _page, bars) = armed_world(4, 0xF000_0000, 0);
+        let (mut cfg, _page, bars) = armed_world(4, 0xF000_0000, 0);
         let (b, d, f) = bus();
         assert_eq!(
             find_common_cfg(&cfg, b, d, f),
@@ -608,7 +618,7 @@ mod tests {
         );
 
         let mut msix = FakeMsix::new();
-        let armed = wire(&cfg, b, d, f, &bars, &mut msix).expect("the wiring arms");
+        let armed = wire(&mut cfg, b, d, f, &bars, &mut msix).expect("the wiring arms");
         // The caps ride home too: the worker's bind levers (the
         // claims' own handles — 0x3000/0x3001 from the fake).
         assert_eq!(armed, Armed { rx_entry: 0, tx_entry: 1, rx_cap: 0x3000, tx_cap: 0x3001 });
@@ -672,14 +682,14 @@ mod tests {
 
     #[test]
     fn a_sixty_four_bit_bar_decodes_through_both_halves() {
-        let (cfg, _page, bars) = armed_world(2, 0x4000_0004, 0x1);
+        let (mut cfg, _page, bars) = armed_world(2, 0x4000_0004, 0x1);
         let (b, d, f) = bus();
         assert_eq!(bar_phys(&cfg, b, d, f, 2), Some(0x1_4000_0000));
         // The wiring still resolves the book: the pages were mapped at
         // 0xF000_0000 — a different BAR base refuses honestly.
         let mut msix = FakeMsix::new();
         assert_eq!(
-            wire(&cfg, b, d, f, &bars, &mut msix),
+            wire(&mut cfg, b, d, f, &bars, &mut msix),
             Err(WireError::UnmappedBar),
             "the book never guesses a grant it was not given"
         );
@@ -689,11 +699,11 @@ mod tests {
     fn every_refusal_degrades_never_dies() {
         let (b, d, f) = bus();
         // No chain at all.
-        let cfg = FakeCfg::new();
+        let mut cfg = FakeCfg::new();
         let bars = Bars::new();
         let mut msix = FakeMsix::new();
         assert_eq!(
-            wire(&cfg, b, d, f, &bars, &mut msix),
+            wire(&mut cfg, b, d, f, &bars, &mut msix),
             Err(WireError::NoCommonCfg)
         );
         assert!(msix.dialogue.is_empty(), "nothing was claimed");
@@ -702,16 +712,16 @@ mod tests {
         let (mut cfg, _page, bars) = armed_world(4, 0xF000_0000, 0);
         cfg.put32(REG_BAR0 + 4 * 4, 0xF000_0001); // bit 0: I/O
         assert_eq!(
-            wire(&cfg, b, d, f, &bars, &mut msix),
+            wire(&mut cfg, b, d, f, &bars, &mut msix),
             Err(WireError::IoBar)
         );
 
         // A kernel that refuses the vector claim.
-        let (cfg, _page, bars) = armed_world(4, 0xF000_0000, 0);
+        let (mut cfg, _page, bars) = armed_world(4, 0xF000_0000, 0);
         let mut msix = FakeMsix::new();
         msix.fail_alloc = true;
         assert_eq!(
-            wire(&cfg, b, d, f, &bars, &mut msix),
+            wire(&mut cfg, b, d, f, &bars, &mut msix),
             Err(WireError::Kernel(0x100))
         );
         // The claim refused at the first entry: nothing armed, no
@@ -725,7 +735,7 @@ mod tests {
         cfg.put32(0x40, CAP_ID_VENDOR as u32 | ((VIRTIO_CFG_COMMON as u32) << 24));
         let mut msix = FakeMsix::new();
         assert_eq!(
-            wire(&cfg, b, d, f, &bars, &mut msix),
+            wire(&mut cfg, b, d, f, &bars, &mut msix),
             Err(WireError::NoMsixTable)
         );
         assert!(msix.dialogue.is_empty());

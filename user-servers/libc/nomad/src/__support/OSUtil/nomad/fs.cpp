@@ -47,8 +47,8 @@ struct Reply {
 
 bool failed(int64_t r) { return r < 0; }
 
-nm_ring_header *ring() { return reinterpret_cast<nm_ring_header *>(RING_VA); }
-unsigned char *scratch() { return reinterpret_cast<unsigned char *>(SCRATCH_VA); }
+nm_ring_header *ring() { return reinterpret_cast<nm_ring_header *>(ring_va()); }
+unsigned char *scratch() { return reinterpret_cast<unsigned char *>(scratch_va()); }
 
 int64_t alloc_frame(uint64_t order) {
   return nomad_syscall3(NOMAD_SYS_MEM_ALLOC, boot.pool, NOMAD_CAP_REF, order);
@@ -71,7 +71,7 @@ int connect_once() {
   int64_t ring_frame = alloc_frame(NM_RING_ORDER);
   if (failed(ring_frame))
     return ENOMEM;
-  if (failed(map_rw(ring_frame, RING_VA))) {
+  if (failed(map_rw(ring_frame, ring_va()))) {
     nomad_cap_destroy_owned(ring_frame);
     return EIO;
   }
@@ -91,26 +91,56 @@ int connect_once() {
                        : nomad_cap_mint(reply, NOMAD_CAP_OWNED,
                                         NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER,
                                         0);
-  if (!failed(sender) && failed(map_rw(scratch_frame, SCRATCH_VA)))
-    sender = -1;
-  // CONNECT: the ring frame (a copy: the server maps it, it stays ours);
-  // CONNECT_REPLY: the reply sender (moved: the server owns that lane).
-  if (!failed(sender) &&
-      failed(nomad_ipc_send_cap(
-          boot.fs_service, NOMAD_CAP_REF,
-          nm_doorbell(NM_DOOR_CONNECT, 1, 0, NM_RING_PAGES), ring_frame,
-          NOMAD_CAP_OWNED, 1)))
-    sender = -1;
-  if (!failed(sender) &&
-      failed(nomad_ipc_send_cap(boot.fs_service, NOMAD_CAP_REF,
-                                nm_doorbell(NM_DOOR_CONNECT_REPLY, 1, 0, 0),
-                                sender, NOMAD_CAP_REF, 0))) {
+  if (!failed(sender) && failed(map_rw(scratch_frame, scratch_va()))) {
     nomad_cap_destroy(sender);
     sender = -1;
   }
-  if (failed(sender)) {
-    unmap(SCRATCH_VA, PAGE);
-    unmap(RING_VA, NM_RING_PAGES * PAGE);
+  uint64_t conn = 0;
+  bool own_door = false;
+  bool connected = false;
+  if (!failed(sender)) {
+    // CONNECT on the service door: the reply sender (moved). The
+    // server answers ACCEPT on that lane with the connection's own
+    // sender; the ring (a copy: the server maps it, it stays ours)
+    // then rides CONNECT_REPLY on that sender.
+    if (!failed(nomad_ipc_send_cap(
+            boot.fs_service, NOMAD_CAP_REF,
+            nm_doorbell(NM_DOOR_CONNECT, 1, 0, 0), sender, NOMAD_CAP_REF, 0))) {
+      uint64_t capbuf[5] = {};
+      uint64_t badge = 0;
+      int64_t word = -1;
+      do {
+        capbuf[0] = 0;
+        word = nomad_ipc_recv_buf(reply, NOMAD_CAP_OWNED,
+                                  reinterpret_cast<uint64_t>(capbuf), 5,
+                                  &badge);
+      } while (!failed(word) &&
+               nm_doorbell_kind(static_cast<uint64_t>(word)) == NM_DOOR_PROBE);
+      if (!failed(word) &&
+          nm_doorbell_kind(static_cast<uint64_t>(word)) == NM_DOOR_ACCEPT &&
+          (static_cast<uint64_t>(word) & 0xFFFFFFFFu) == 0) {
+        own_door =
+            nm_doorbell_caps(static_cast<uint64_t>(word)) >= 1 && capbuf[0] >= 1;
+        conn = own_door ? capbuf[1] : boot.fs_service;
+        if (!failed(nomad_ipc_send_cap(
+                conn, NOMAD_CAP_REF,
+                nm_doorbell(NM_DOOR_CONNECT_REPLY, 1, 0, NM_RING_PAGES),
+                ring_frame, NOMAD_CAP_OWNED, 1))) {
+          connected = true;
+        } else {
+          (void)nomad_ipc_send(conn, NOMAD_CAP_REF,
+                               nm_doorbell(NM_DOOR_BYE, 0, 0, 0));
+          if (own_door)
+            nomad_cap_destroy(conn);
+        }
+      }
+    } else {
+      nomad_cap_destroy(sender);
+    }
+  }
+  if (!connected) {
+    unmap(scratch_va(), PAGE);
+    unmap(ring_va(), NM_RING_PAGES * PAGE);
     if (!failed(reply))
       nomad_cap_destroy_owned(reply);
     if (!failed(scratch_frame))
@@ -118,7 +148,7 @@ int connect_once() {
     nomad_cap_destroy_owned(ring_frame);
     return EIO;
   }
-  session.doorbell = boot.fs_service;
+  session.doorbell = conn;
   session.reply = reply;
   session.scratch = scratch_frame;
   return 0;
@@ -150,7 +180,7 @@ int call(uint64_t regs[10], uint64_t cap, uint64_t *reply_cap) {
   }
   uint64_t seq = session.seq;
   uint64_t *slot = reinterpret_cast<uint64_t *>(
-      RING_VA + NM_RING_HEADER_BYTES +
+      ring_va() + NM_RING_HEADER_BYTES +
       (tail & (NM_RING_SLOTS - 1)) * NM_RING_SLOT_BYTES);
   slot[0] = seq & 0xFFFFFFFFu; // flags 0: a reply is wanted
   slot[1] = NM_DOOR_REQ;
@@ -175,9 +205,13 @@ int call(uint64_t regs[10], uint64_t cap, uint64_t *reply_cap) {
 
   uint64_t capbuf[5] = {};
   uint64_t badge;
-  int64_t word = nomad_ipc_recv_buf(session.reply, NOMAD_CAP_OWNED,
-                                    reinterpret_cast<uint64_t>(capbuf), 5,
-                                    &badge);
+  int64_t word;
+  do {
+    capbuf[0] = 0;
+    word = nomad_ipc_recv_buf(session.reply, NOMAD_CAP_OWNED,
+                              reinterpret_cast<uint64_t>(capbuf), 5, &badge);
+  } while (!failed(word) &&
+           nm_doorbell_kind(static_cast<uint64_t>(word)) == NM_DOOR_PROBE);
   if (failed(word) ||
       nm_doorbell_kind(static_cast<uint64_t>(word)) != NM_DOOR_DONE)
     return EIO;
@@ -241,6 +275,10 @@ int status_errno(uint64_t status) {
     return ENOSPC;
   case NM_FS_E_BUSY:
     return EBUSY;
+  case NM_FS_E_HANDLES:
+    return EMFILE;
+  case NM_FS_E_NFILE:
+    return ENFILE;
   default:
     return EIO;
   }
@@ -462,15 +500,15 @@ int read_unlocked(uint64_t handle, uint64_t offset, void *buf, size_t n,
       // The zero-copy reply: a read-only view of the page.
       if (k > 0) {
         if (failed(nomad_mem_map(r.window, NOMAD_CAP_REF, boot.self_as,
-                                 NOMAD_CAP_REF, WINDOW_VA,
+                                 NOMAD_CAP_REF, window_va(),
                                  NOMAD_RIGHT_READ))) {
           nomad_cap_destroy(r.window);
           *got = done;
           return EIO;
         }
-        __builtin_memcpy(out + done, reinterpret_cast<const void *>(WINDOW_VA),
+        __builtin_memcpy(out + done, reinterpret_cast<const void *>(window_va()),
                          k);
-        unmap(WINDOW_VA, PAGE);
+        unmap(window_va(), PAGE);
       }
       nomad_cap_destroy(r.window);
     } else {

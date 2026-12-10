@@ -25,6 +25,7 @@
 /* This program's own windows (below libc's 0x7D00_0000_0000). */
 #define FB_VA UINT64_C(0x610000000000)
 #define SESSION_VA UINT64_C(0x620000000000) /* rings, 2 pages each */
+#define PM_SESSION_VA (SESSION_VA + 0x30000) /* kill's short session */
 #define RING_VA UINT64_C(0x621000000000)
 #define SAS_RING_VA (RING_VA + 0x10000)
 #define SCRATCH_VA UINT64_C(0x622000000000)
@@ -148,13 +149,14 @@ static bool secure_attention(struct keyboard *kbd, const struct nm_input_event *
 
 static void forget_keys(struct keyboard *kbd) {
     struct key_event discarded[2 * KEY_BATCH];
-    for (unsigned i = 0; i < 16 && poll_keys(kbd, discarded) == 2 * KEY_BATCH; ++i) {}
+    for (unsigned i = 0; i < 128 && poll_keys(kbd, discarded) > 0; ++i) {}
     lw_keys_init(&kbd->keys);
     kbd->del = false;
 }
 
 extern int64_t nomad_spawn_terminal(const char *path, char *const argv[], const char *const envp[], uint64_t sender);
 extern int64_t nomad_spawn_pad(const char *path, char *const argv[], const char *const envp[], uint64_t sender);
+extern int nomad_set_fs_session(uint64_t fs_cap);
 /* libposix's event-loop waits: a live child arms a wake on the handle. */
 extern int64_t nomad_waitpid_arm(int64_t pid, int *status);
 extern int64_t nomad_wait_handle(void);
@@ -200,6 +202,33 @@ static void shell_header(struct shell *s) {
 
 /* A ported program in the compat window: the whole screen is its VT
  * grid (proto/term.nidl) until it exits. */
+/* The environment a started program gets: PWD and PATH from the shell's
+ * wd and search list, then the session environment (env; USER and HOME
+ * are set at login), then `extra` (words the session did not set
+ * itself). The words point into s->sh and the two buffers. */
+#define ENV_WORDS (NSH_ENV_MAX + 8)
+static void child_env(struct shell *s, const char *envp[ENV_WORDS], char wd[NSH_PATH_MAX + 4],
+                      char search[NSH_PATH_DIRS * (NSH_PATH_MAX + 1) + 8], const char *const *extra) {
+    int n = 0;
+    snprintf(wd, NSH_PATH_MAX + 4, "PWD=%s", s->sh.wd);
+    envp[n++] = wd;
+    if (nsh_path_env(&s->sh, search, NSH_PATH_DIRS * (NSH_PATH_MAX + 1) + 8) == 0)
+        envp[n++] = search;
+    for (int i = 0; i < s->sh.env_n; i++)
+        envp[n++] = s->sh.env[i];
+    for (; extra && *extra && n < ENV_WORDS - 1; extra++) {
+        size_t nl = (size_t)(strchr(*extra, '=') - *extra);
+        char name[32];
+        if (nl >= sizeof name)
+            continue;
+        memcpy(name, *extra, nl);
+        name[nl] = 0;
+        if (!nsh_env_get(&s->sh, name))
+            envp[n++] = *extra;
+    }
+    envp[n] = nullptr;
+}
+
 static int run_compat(struct shell *s, const char *path, char *const argv[]) {
     struct gfx_surface shell_surface = s->sc->back;
     uint32_t *pixels = malloc((size_t)shell_surface.width * (size_t)shell_surface.height * sizeof *pixels);
@@ -212,9 +241,9 @@ static int run_compat(struct shell *s, const char *path, char *const argv[]) {
     }
     int64_t sender = lw_terminal_sender(term);
     (void)lw_terminal_watch(term, &s->kbd->waiter, WAKE_SESSION);
-    char user[64];
-    snprintf(user, sizeof user, "USER=%s", s->user);
-    const char *env[] = {"TERM=ansi", "HOME=/tmp", user, nullptr};
+    static char wd[NSH_PATH_MAX + 4], search[NSH_PATH_DIRS * (NSH_PATH_MAX + 1) + 8];
+    const char *env[ENV_WORDS];
+    child_env(s, env, wd, search, (const char *const[]){"TERM=ansi", "HOME=/tmp", nullptr});
     int64_t pid = sender < 0 ? -1 : nomad_spawn_terminal(path, argv, env, (uint64_t)sender);
     if (pid < 0) {
         char error[32];
@@ -278,10 +307,9 @@ static int run_native(struct shell *s, const char *path, char *const argv[]) {
     }
     int64_t sender = lw_padhost_sender(host);
     (void)lw_padhost_watch(host, &s->kbd->waiter, WAKE_SESSION);
-    char user[64], wd[NSH_PATH_MAX + 4];
-    snprintf(user, sizeof user, "USER=%s", s->user);
-    snprintf(wd, sizeof wd, "PWD=%s", s->sh.wd);
-    const char *env[] = {wd, user, nullptr};
+    static char wd[NSH_PATH_MAX + 4], search[NSH_PATH_DIRS * (NSH_PATH_MAX + 1) + 8];
+    const char *env[ENV_WORDS];
+    child_env(s, env, wd, search, nullptr);
     int64_t pid = sender < 0 ? -1 : nomad_spawn_pad(path, argv, env, (uint64_t)sender);
     if (pid < 0) {
         lw_padhost_destroy(host, &s->pad);
@@ -296,9 +324,11 @@ static int run_native(struct shell *s, const char *path, char *const argv[]) {
         shell_present(s);
         return 126;
     }
-    /* The input panel shows who holds the console meanwhile. */
-    snprintf(s->prompt, sizeof s->prompt, "%s:%s $ ", s->user, s->sh.wd);
-    lw_draw_prompt_panel(&s->sc->back, s->prompt, s->line, s->len);
+    /* The input panel shows who holds the console meanwhile: the
+     * keyboard belongs to the program until it returns (keys typed now
+     * are dropped, never replayed into the next command line). */
+    snprintf(s->prompt, sizeof s->prompt, "running %s - Ctrl+C stops", argv[0]);
+    lw_draw_prompt_panel(&s->sc->back, s->prompt, "", 0);
     present(s->sc, lw_prompt_panel_top(&s->sc->back), s->sc->back.height);
 
     int status = 0;
@@ -334,8 +364,9 @@ static int run_native(struct shell *s, const char *path, char *const argv[]) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (status & 0x7f);
 }
 
-/* nsh's hook. A bare name is a program in /system; a name with '/' is a
- * path from the working directory. "!name" runs a ported program in
+/* nsh's hook. A bare name is looked up in the shell's search list (the
+ * path builtin; /system/binaries by default); a name with '/' is a path
+ * from the working directory. "!name" runs a ported program in
  * the compat window (SHELL.md §6), and nethack is one by name. */
 static int run_external(void *ctx, struct nsh *sh, const struct nsh_pipeline *p) {
     struct shell *s = ctx;
@@ -357,14 +388,8 @@ static int run_external(void *ctx, struct nsh *sh, const struct nsh_pipeline *p)
     if (!name[0])
         return -1;
     char path[NSH_PATH_MAX];
-    if (!strchr(name, '/')) {
-        /* Bare names are commands in //system (no //bin: the
-           system32 model, see FS-NAMESPACE.md). */
-        if (snprintf(path, sizeof path, "/system/%s", name) >= (int)sizeof path)
-            return -1;
-    } else if (nsh_path_join(sh->wd, name, path, sizeof path) != 0) {
+    if (nsh_resolve(sh, name, path, sizeof path) != 0)
         return -1;
-    }
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
         return -1;
@@ -372,11 +397,63 @@ static int run_external(void *ctx, struct nsh *sh, const struct nsh_pipeline *p)
     return compat ? run_compat(s, path, argv) : run_native(s, path, argv);
 }
 
+/* source's reader: the whole file, ISO C stdio. */
+static long read_text(void *ctx, const char *path, char *buf, size_t n) {
+    (void)ctx;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    size_t got = fread(buf, 1, n - 1, f);
+    bool bad = ferror(f) != 0;
+    fclose(f);
+    return bad ? -1 : (long)got;
+}
+
+/* The login scripts: the system's for every session, then the user's
+ * own; both optional. They see USER and HOME already set. */
+#define SYSTEM_SESSION_SCRIPT "/system/configs/session.nsh"
+#define USER_SESSION_SCRIPT "session.nsh"
+
+static bool is_dir(void *ctx, const char *path);
+
+static void login_scripts(struct shell *s) {
+    char home[NSH_PATH_MAX];
+    snprintf(home, sizeof home, "/home/%s", s->user);
+    (void)nsh_env_set(&s->sh, "USER", s->user);
+    (void)nsh_env_set(&s->sh, "HOME", is_dir(s, home) ? home : "/tmp");
+    nsh_source(&s->sh, SYSTEM_SESSION_SCRIPT, true);
+    char mine[NSH_PATH_MAX];
+    if (snprintf(mine, sizeof mine, "%s/%s", home, USER_SESSION_SCRIPT) < (int)sizeof mine)
+        nsh_source(&s->sh, mine, true);
+    s->sh.status = 0;
+}
+
+/* The search list's test: a regular file. */
+static bool is_file(void *ctx, const char *path) {
+    (void)ctx;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
 /* wd: only into directories that exist. */
 static bool is_dir(void *ctx, const char *path) {
     (void)ctx;
     struct stat st;
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* kill: srv-exec stops only the programs this session launched (KILL
+ * is scoped to the launching door's brand). Straight over the psrv door,
+ * no libposix. */
+static int kill_program(void *ctx, long pid) {
+    (void)ctx;
+    struct nm_pm pm;
+    if (nm_pm_open(&pm, PM_SESSION_VA) != 0)
+        return -1;
+    uint64_t reply[2];
+    int64_t status = nm_pm_call(&pm, NM_PM_OP_KILL, (uint64_t)pid, 0, reply);
+    nm_pm_close(&pm);
+    return status == 0 ? 0 : -1;
 }
 
 /* Returns when the user leaves the shell ("exit"). */
@@ -393,9 +470,16 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
     lw_term_init(&s.term, &sc->back, work, top, lw_prompt_panel_top(&sc->back) - 8);
     s.term.pal = &lw_console_palette;
     pad_open_records(&s.pad, lw_term_records(&s.term));
-    nsh_init(&s.sh, &s.pad, (struct nsh_ops){.run = run_external, .is_dir = is_dir, .ctx = &s});
+    nsh_init(&s.sh, &s.pad,
+             (struct nsh_ops){.run = run_external,
+                              .is_dir = is_dir,
+                              .ctx = &s,
+                              .kill = kill_program,
+                              .is_file = is_file,
+                              .read_text = read_text});
     present(sc, 0, sc->back.height);
-    pad_text(&s.pad, PAD_STRONG, "welcome, %s. Try help, ld /system or nethack.", user);
+    login_scripts(&s);
+    pad_text(&s.pad, PAD_STRONG, "welcome, %s. Try help, ld, path, env, tasks, load or nethack.", user);
     shell_prompt(&s);
     shell_present(&s);
 
@@ -414,6 +498,10 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
         }
         bool changed = false;
         for (size_t i = 0; i < n; i++) {
+            if (ev[i].raw.flags & 2u) {
+                lw_keys_init(&kbd->keys);
+                kbd->del = false;
+            }
             if (ev[i].reserved) {
                 if (secure_attention(kbd, &ev[i].raw)) {
                     free(work);
@@ -459,7 +547,6 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
                     return;
                 }
                 changed = true;
-                i = n;
                 break;
             }
             default:
@@ -535,6 +622,10 @@ int main(void) {
             }
         }
         for (size_t i = 0; i < n; i++) {
+            if (ev[i].raw.flags & 2u) {
+                lw_keys_init(&kbd.keys);
+                kbd.del = false;
+            }
             if (ev[i].reserved) {
                 (void)secure_attention(&kbd, &ev[i].raw);
                 continue;
@@ -570,13 +661,22 @@ int main(void) {
             char user[LW_LOGIN_MAX + 1];
             memcpy(user, login.login, login.login_len + 1);
             uint64_t session = 0;
-            int64_t status = nm_auth_logon(&auth, login.login, login.pass, login.pass_len, SCRATCH_VA, &session);
+            uint64_t user_fs_cap = NM_VOID_CAP;
+            int64_t status = nm_auth_logon_fs(&auth, login.login, login.pass, login.pass_len, SCRATCH_VA, &session, &user_fs_cap);
             lw_login_wipe(&login);
             bool ok = status == 0;
             nm_log(ok ? "lwsyslogin: logon ok" : "lwsyslogin: logon refused");
             lw_login_result(&login, ok);
             if (ok) {
+                if (user_fs_cap != NM_VOID_CAP) {
+                    if (nomad_set_fs_session(user_fs_cap) != 0)
+                        nm_log("lwsyslogin: user fs session switch failed");
+                }
                 run_shell(&sc, &kbd, user);
+                if (user_fs_cap != NM_VOID_CAP) {
+                    (void)nomad_set_fs_session(0);
+                    nomad_cap_destroy(user_fs_cap);
+                }
                 forget_keys(&kbd);
                 i = n;
                 /* LOGOFF: [op 3, tag, session, 0]. */
@@ -584,6 +684,8 @@ int main(void) {
                          reply[4];
                 (void)nm_session_call(&auth, data, caps, nullptr, reply, nullptr);
                 lw_login_init(&login);
+            } else if (user_fs_cap != NM_VOID_CAP) {
+                nomad_cap_destroy(user_fs_cap);
             }
             now(&c);
         }

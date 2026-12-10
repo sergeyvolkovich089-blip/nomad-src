@@ -14,6 +14,19 @@ name = "drv-net"
 path = "src/main.rs"
 required-features = ["boot"]
 
+# Intel e1000/e1000e and Realtek RTL8111/8168 (src/e1000.rs,
+# src/rtl8168.rs) over the same pcinic + dispatch layers.
+[[bin]]
+name = "drv-nic"
+path = "src/bin/nic.rs"
+required-features = ["boot"]
+
+# VirtIO entropy device (virtio-rng): feeds hardware entropy into SYS_RANDOM_ADD.
+[[bin]]
+name = "drv-rng"
+path = "src/bin/rng.rs"
+required-features = ["boot"]
+
 [dependencies]
 # The VirtIO core: PCI transport, queue machines, the net device.
 virtio-drivers = "0.13"

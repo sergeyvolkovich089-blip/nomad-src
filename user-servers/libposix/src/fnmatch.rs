@@ -55,17 +55,9 @@ pub fn fnmatch(pattern: &str, name: &str, flags: i32) -> bool {
     // FNM_LEADING_DIR: the pattern matches a complete leading
     // directory component (or the whole name).
     if flags & FNM_LEADING_DIR != 0 && !str.is_empty() {
-        if !path {
-            for i in 0..str.len() {
-                if match_span(pat, &str[..i], path, fold, period, esc) {
-                    return true;
-                }
-            }
-        } else {
-            for i in 1..=str.len() {
-                if str[i - 1] == b'/' && match_span(pat, &str[..i - 1], path, fold, period, esc) {
-                    return true;
-                }
+        for i in 1..=str.len() {
+            if str[i - 1] == b'/' && match_span(pat, &str[..i - 1], path, fold, period, esc) {
+                return true;
             }
         }
     }

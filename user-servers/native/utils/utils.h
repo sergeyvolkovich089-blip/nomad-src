@@ -13,5 +13,8 @@ int chn(struct pad *out, int argc, char **argv);
 int lvolfs(struct pad *out, int argc, char **argv);
 int nomad_date(struct pad *out, int argc, char **argv);
 int shut(struct pad *out, int argc, char **argv);
+int load(struct pad *out, int argc, char **argv);
+int tasks(struct pad *out, int argc, char **argv);
+int usr(struct pad *out, int argc, char **argv);
 
 #endif

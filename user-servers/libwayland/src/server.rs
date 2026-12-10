@@ -104,6 +104,10 @@ struct Global {
     live: bool,
 }
 
+/// Decides whether a client sees a global (`wl_display_set_global_filter`):
+/// `(client, interface, name) -> visible`.
+pub type GlobalFilter = alloc::boxed::Box<dyn Fn(ClientId, &'static Interface, u32) -> bool>;
+
 /// A Wayland server.
 pub struct Server<L: Link> {
     link: L,
@@ -116,6 +120,7 @@ pub struct Server<L: Link> {
     ready: VecDeque<ClientId>,
     serial: u32,
     max_clients: usize,
+    filter: Option<GlobalFilter>,
 }
 
 impl<L: Link> Server<L> {
@@ -132,6 +137,7 @@ impl<L: Link> Server<L> {
             ready: VecDeque::new(),
             serial: 0,
             max_clients: 1024,
+            filter: None,
         })
     }
 
@@ -147,6 +153,27 @@ impl<L: Link> Server<L> {
         self.serial
     }
 
+    /// The current serial (`wl_display_get_serial`).
+    pub fn serial(&self) -> u32 {
+        self.serial
+    }
+
+    /// Installs (or clears) the filter that hides globals from clients.
+    /// It applies to the `global` events sent from now on and to every
+    /// bind.
+    pub fn set_global_filter(&mut self, filter: Option<GlobalFilter>) {
+        self.filter = filter;
+    }
+
+    fn visible(&self, client: ClientId, iface: &'static Interface, name: u32) -> bool {
+        self.filter.as_ref().is_none_or(|f| f(client, iface, name))
+    }
+
+    /// The name the next [`Server::create_global`] will return.
+    pub fn globals_next_name(&self) -> u32 {
+        self.globals.len() as u32 + 1
+    }
+
     /// Advertises a global; returns its name.
     pub fn create_global(&mut self, iface: &'static Interface, version: u32) -> u32 {
         let name = self.globals.len() as u32 + 1;
@@ -154,6 +181,9 @@ impl<L: Link> Server<L> {
         // Announce to every registry already bound.
         let regs: Vec<(ClientId, u32)> = self.registries();
         for (c, reg) in regs {
+            if !self.visible(c, iface, name) {
+                continue;
+            }
             let args = alloc::vec![Arg::Uint(name), Arg::str(iface.name()), Arg::Uint(version)];
             let _ = self.send_event(c, reg, wl_registry::evt::GLOBAL, args);
         }
@@ -164,7 +194,11 @@ impl<L: Link> Server<L> {
     pub fn remove_global(&mut self, name: u32) {
         let Some(g) = self.globals.iter_mut().find(|g| g.name == name && g.live) else { return };
         g.live = false;
+        let iface = g.iface;
         for (c, reg) in self.registries() {
+            if !self.visible(c, iface, name) {
+                continue;
+            }
             let _ = self.send_event(c, reg, wl_registry::evt::GLOBAL_REMOVE, alloc::vec![Arg::Uint(name)]);
         }
     }
@@ -195,8 +229,23 @@ impl<L: Link> Server<L> {
     /// `block`), reads every ready client and decodes its requests, and
     /// flushes. Returns the number of new [`ServerEvent`]s.
     pub fn dispatch(&mut self, block: bool) -> Result<usize, ServerError> {
+        self.dispatch_until(if block { None } else { Some(0) })
+    }
+
+    /// [`Server::dispatch`] waiting at most `timeout_ms` for the first
+    /// message (`None`: no limit, `Some(0)`: no wait).
+    pub fn dispatch_until(&mut self, timeout_ms: Option<u32>) -> Result<usize, ServerError> {
         let before = self.events.len();
-        self.drain_listener(block)?;
+        if timeout_ms != Some(0) && self.ready.is_empty() {
+            if let Some(env) = self.link.recv_until(self.listener, timeout_ms)? {
+                if let Some(c) = self.route(env)
+                    && !self.ready.contains(&c)
+                {
+                    self.ready.push_back(c);
+                }
+            }
+        }
+        self.drain_listener(false)?;
         while let Some(c) = self.ready.pop_front() {
             self.read_client(c);
         }
@@ -427,8 +476,12 @@ impl<L: Link> Server<L> {
             }
             wl_display::req::GET_REGISTRY => {
                 let reg = args[0].as_object().unwrap_or(0);
-                let globals: Vec<(u32, &'static Interface, u32)> =
-                    self.globals.iter().filter(|g| g.live).map(|g| (g.name, g.iface, g.version)).collect();
+                let globals: Vec<(u32, &'static Interface, u32)> = self
+                    .globals
+                    .iter()
+                    .filter(|g| g.live && self.visible(cid, g.iface, g.name))
+                    .map(|g| (g.name, g.iface, g.version))
+                    .collect();
                 for (name, iface, version) in globals {
                     let a = alloc::vec![Arg::Uint(name), Arg::str(iface.name()), Arg::Uint(version)];
                     let _ = self.send_event(cid, reg, wl_registry::evt::GLOBAL, a);
@@ -446,7 +499,7 @@ impl<L: Link> Server<L> {
             self.post_error(cid, registry, display_error::INVALID_METHOD, "malformed bind");
             return;
         };
-        let Some(g) = self.globals.iter().find(|g| g.name == name && g.live) else {
+        let Some(g) = self.globals.iter().find(|g| g.name == name && g.live && self.visible(cid, g.iface, g.name)) else {
             self.post_error(cid, registry, display_error::INVALID_OBJECT, "invalid global");
             return;
         };
@@ -463,8 +516,36 @@ impl<L: Link> Server<L> {
         self.events.push_back(ServerEvent::Bind { client: cid, global: name, interface: iface, id, version });
     }
 
-    /// Queues an event. Every `Arg::NewId` placeholder becomes a new
-    /// server-allocated resource of the event's table interface; the
+    /// Creates a resource (`wl_resource_create`). With `id == 0` the
+    /// server allocates one in its own range. A client-chosen `id` names
+    /// the object the client created with a request's or a bind's
+    /// `new_id`: the library already reserved it, and this call confirms
+    /// its interface and sets its version. Returns the id.
+    pub fn create_resource(&mut self, client: ClientId, iface: &'static Interface, version: u32, id: u32) -> Result<u32, ServerError> {
+        let c = self.clients.get_mut(&client).ok_or(ServerError::NoClient(client))?;
+        if id == 0 {
+            return Ok(c.objects.alloc(Range::Server, Resource { iface, version }));
+        }
+        if let Some(r) = c.objects.get_mut(id) {
+            if !r.iface.same(iface) {
+                return Err(ServerError::NoObject(id));
+            }
+            r.version = version;
+            return Ok(id);
+        }
+        c.objects.insert_at(id, Resource { iface, version }).map_err(|_| ServerError::NoObject(id))?;
+        Ok(id)
+    }
+
+    /// The resources of a client (ids, ascending by range).
+    pub fn resources(&self, client: ClientId) -> Vec<u32> {
+        self.clients.get(&client).map(|c| c.objects.iter().map(|(id, _)| id).collect()).unwrap_or_default()
+    }
+
+    /// Queues an event. An `Arg::NewId(0)` placeholder becomes a new
+    /// server-allocated resource of the event's table interface; a
+    /// non-zero `Arg::NewId` names a resource made beforehand with
+    /// [`Server::create_resource`] (the libwayland-server order). The
     /// last new id is returned.
     pub fn send_event(&mut self, client: ClientId, object: u32, opcode: u16, mut args: Vec<Arg>) -> Result<Option<u32>, ServerError> {
         let c = self.clients.get_mut(&client).ok_or(ServerError::NoClient(client))?;
@@ -480,18 +561,27 @@ impl<L: Link> Server<L> {
                 c.objects.remove(id);
             }
         };
+        let mut new_id = None;
         for (i, a) in args.iter_mut().enumerate() {
-            if let Arg::NewId(_) = a {
+            if let Arg::NewId(existing) = a {
                 let Some(child) = msg.arg_interface(i) else {
                     unwind(c, &allocated);
                     return Err(ServerError::BadEvent);
                 };
+                if *existing != 0 {
+                    if !c.objects.get(*existing).is_some_and(|r| r.iface.same(child)) {
+                        unwind(c, &allocated);
+                        return Err(ServerError::NoObject(*existing));
+                    }
+                    new_id = Some(*existing);
+                    continue;
+                }
                 let id = c.objects.alloc(Range::Server, Resource { iface: child, version });
                 *a = Arg::NewId(id);
                 allocated.push(id);
+                new_id = Some(id);
             }
         }
-        let new_id = allocated.last().copied();
         let Some(conn) = c.conn.as_mut() else {
             unwind(c, &allocated);
             return Err(ServerError::NoClient(client));

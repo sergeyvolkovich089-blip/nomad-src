@@ -20,6 +20,10 @@
 /// handful of children parked as zombies between birth and reap.
 pub const APPS_MAX: usize = 64;
 
+/// Maximum tracked apps per launching brand (per-brand process quota so
+/// one app/session cannot exhaust the global process table).
+pub const BRAND_APPS_MAX: usize = 16;
+
 /// One launched app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct App {
@@ -49,6 +53,28 @@ pub struct App {
     /// the app lives). A death sets it; a `PM_OP_WAIT` consumes it
     /// and retires the row.
     pub exit: Option<u64>,
+    /// The app's name for the process view (`PM_OP_INFO`): argv[0]'s
+    /// last path element, NUL-padded ([`app_name`]).
+    pub name: [u8; 16],
+    /// The app's own cloned FS session sender cap (`FS_OP_CLONE_SESSION`),
+    /// closed with `FS_OP_END_SESSION` and dropped when the app dies
+    /// (normal exit, crash, kill, or respawn). `0` = none.
+    pub fs_session: u64,
+    /// The app's own bounded memory sub-pool (`POOL_SPLIT`), revoked and
+    /// refunded back to the parent pool after the app's address space is
+    /// torn down. `0` = none (direct parent pool mint).
+    pub app_pool: u64,
+}
+
+/// The process view's name: argv[0] of a birth blob (the first
+/// NUL-terminated row), its last `/` element, cut to 16 bytes.
+pub fn app_name(blob: &[u8]) -> [u8; 16] {
+    let argv0 = blob.split(|&b| b == 0).next().unwrap_or(&[]);
+    let base = argv0.rsplit(|&b| b == b'/').next().unwrap_or(&[]);
+    let mut name = [0u8; 16];
+    let n = base.len().min(16);
+    name[..n].copy_from_slice(&base[..n]);
+    name
 }
 
 /// Why a registry call refused.
@@ -56,6 +82,8 @@ pub struct App {
 pub enum RegistryError {
     /// The fixed table is full.
     Full,
+    /// The launching brand reached its per-brand process quota.
+    BrandQuota,
     /// The pid is already tracked (a duplicate registration — a
     /// coordinator bug worth a loud word).
     AlreadyTracked(u64),
@@ -75,6 +103,8 @@ pub struct Retired {
     pub pid: u64,
     pub proc_cap: u64,
     pub service: u64,
+    pub fs_session: u64,
+    pub app_pool: u64,
 }
 
 #[derive(Debug)]
@@ -132,6 +162,10 @@ impl Apps {
     pub fn add(&mut self, app: App) -> Result<(), RegistryError> {
         if self.by_pid(app.pid).is_some() {
             return Err(RegistryError::AlreadyTracked(app.pid));
+        }
+        let brand_count = self.slots.iter().flatten().filter(|a| a.brand == app.brand).count();
+        if brand_count >= BRAND_APPS_MAX {
+            return Err(RegistryError::BrandQuota);
         }
         let Some(slot) = self.slots.iter_mut().find(|s| s.is_none()) else {
             return Err(RegistryError::Full);
@@ -221,6 +255,7 @@ impl Apps {
         row.service = fresh.service;
         row.proc_cap = fresh.proc_cap;
         row.granted_mask = fresh.granted_mask;
+        row.name = fresh.name;
         row.exit = None; // the replacement lives
         Some(*row)
     }
@@ -232,6 +267,16 @@ impl Apps {
             .flatten()
             .find(|a| a.brand == brand && a.exit.is_some())
             .copied()
+    }
+
+    /// The process view's walk: the first app at slot `cursor` or past
+    /// it, with the cursor of the slot after it.
+    pub fn walk(&self, cursor: usize) -> Option<(App, usize)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .skip(cursor)
+            .find_map(|(i, s)| s.map(|a| (a, i + 1)))
     }
 
     /// How many apps are tracked.
@@ -268,6 +313,9 @@ mod tests {
             proc_cap: 0x40 + pid,
             granted_mask: 1,
             exit: None,
+            name: [0; 16],
+            fs_session: 0,
+            app_pool: 0,
         }
     }
 
@@ -309,6 +357,9 @@ mod tests {
             proc_cap: 0x99,
             granted_mask: 2,
             exit: None,
+            name: [0; 16],
+            fs_session: 0,
+            app_pool: 0,
         };
         let rekeyed = apps.rekey(0x47, fresh).unwrap();
         assert_eq!(rekeyed.pid, 7);
@@ -332,10 +383,10 @@ mod tests {
         assert_eq!(apps.alloc_pid(), Some(permabi::PM_PID_MAX));
         assert_eq!(apps.alloc_pid(), Some(permabi::PM_PID_FIRST));
         // A retired image's pid stays taken until its relay exit.
-        assert!(apps.retire(Retired { pid: permabi::PM_PID_FIRST + 1, proc_cap: 1, service: 2 }));
+        assert!(apps.retire(Retired { pid: permabi::PM_PID_FIRST + 1, proc_cap: 1, service: 2, fs_session: 0, app_pool: 0 }));
         apps.remove_by_pid(a + 1);
         assert_eq!(apps.alloc_pid(), Some(a + 2));
-        assert_eq!(apps.pop_retired(a + 1), Some(Retired { pid: a + 1, proc_cap: 1, service: 2 }));
+        assert_eq!(apps.pop_retired(a + 1), Some(Retired { pid: a + 1, proc_cap: 1, service: 2, fs_session: 0, app_pool: 0 }));
         assert_eq!(apps.pop_retired(a + 1), None);
     }
 
@@ -343,14 +394,25 @@ mod tests {
     fn the_table_refuses_loudly_at_capacity() {
         let mut apps = Apps::new();
         for i in 0..APPS_MAX as u64 {
-            apps.add(app(0xAA, i)).unwrap();
+            apps.add(app(0xAA + (i / BRAND_APPS_MAX as u64), i)).unwrap();
         }
-        assert_eq!(apps.add(app(0xAA, 100)), Err(RegistryError::Full));
+        assert_eq!(apps.add(app(0xFF, 100)), Err(RegistryError::Full));
         assert_eq!(apps.add(app(0xBB, 0)), Err(RegistryError::AlreadyTracked(0)));
         // A removal frees exactly one slot.
         assert!(apps.remove_by_task(0x43), "app()'s task id is 0x40 + pid");
-        apps.add(app(0xBB, 100)).unwrap();
+        apps.add(app(0xFF, 100)).unwrap();
         assert_eq!(apps.len(), APPS_MAX);
+    }
+
+    #[test]
+    fn per_brand_process_quota_refuses_at_ceiling() {
+        let mut apps = Apps::new();
+        for i in 0..BRAND_APPS_MAX as u64 {
+            apps.add(app(0xAA, i)).unwrap();
+        }
+        assert_eq!(apps.add(app(0xAA, 100)), Err(RegistryError::BrandQuota));
+        // Another brand still has its own quota.
+        apps.add(app(0xBB, 101)).unwrap();
     }
 
     #[test]

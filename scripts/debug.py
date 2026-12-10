@@ -55,7 +55,8 @@ def run_qemu(args, build_dir):
     command = [
         qemu,
         "-machine", "q35,accel=tcg", "-cpu", "max", "-m", str(args.memory),
-        "-smp", str(args.cpus), "-display", "none", "-monitor", "none", "-no-reboot",
+        "-smp", str(args.cpus), "-display", "gtk" if args.window else "none",
+        "-monitor", "none", "-no-reboot",
         "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(code)}",
         "-drive", f"if=pflash,format=raw,file={qemu_path(vars_copy)}",
         "-drive", f"format=raw,snapshot=on,file={qemu_path(image)}",
@@ -67,8 +68,13 @@ def run_qemu(args, build_dir):
         "-nic", "none",
     ]
     if args.guest in ("a", "b", "toolchain"):
-        command += ["-netdev", "user,id=stand,restrict=on", "-device",
-                    "virtio-net-pci,netdev=stand,iommu_platform=on,disable-legacy=on"]
+        # Slot 03.0: the stand's baked INTA route (dev.route) names it.
+        nic = {
+            "virtio": "virtio-net-pci,netdev=stand,iommu_platform=on,disable-legacy=on,addr=03.0",
+            "e1000": "e1000,netdev=stand,addr=03.0",
+            "e1000e": "e1000e,netdev=stand,addr=03.0",
+        }[args.nic]
+        command += ["-netdev", "user,id=stand,restrict=on", "-device", nic]
     if args.guest == "usb" or usb_disk is not None:
         command += ["-device", "qemu-xhci,id=xhci"]
     if usb_disk is not None:
@@ -109,11 +115,15 @@ def main():
     launch.add_argument("--gdb", action="store_true", help="запустить QEMU из GDB с паузой на старте")
     launch.add_argument("--catch-panic", action="store_true",
                         help="под GDB без паузы: при панике ядра стек и регистры всех CPU в panic.log")
+    launch.add_argument("--window", action="store_true",
+                        help="показать экран гостя в окне (GTK) и принимать клавиатуру")
     launch.add_argument("--cpus", type=positive_int, default=4)
     launch.add_argument("--memory", type=positive_int, default=2048, help="память гостя в МиБ")
     launch.add_argument("--ovmf-code", type=Path)
     launch.add_argument("--ovmf-vars", type=Path)
     launch.add_argument("--usb-disk", type=Path, help="подключить RAW-образ как USB-накопитель")
+    launch.add_argument("--nic", choices=("virtio", "e1000", "e1000e"), default="virtio",
+                        help="сетевая карта гостей a/b (drv-net или drv-nic)")
     launch.add_argument("--guest", choices=GUESTS, default="synthetic")
     launch.add_argument("--build-dir", type=Path, help="каталог конкретной сборки")
     args = parser.parse_args()

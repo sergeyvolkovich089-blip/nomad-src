@@ -226,12 +226,11 @@ struct PendingConnect {
     reply_sender: CapHandle,
 }
 
-/// Pending connections held at once (a client that never sends its
-/// ring loses its slot to the next CONNECT).
-const PENDING: usize = 8;
+/// Pending connections held at once.
+const PENDING: usize = 32;
 
 /// Doorbell words held while one client's cap train is collected.
-const STASH: usize = 16;
+const STASH: usize = 64;
 
 /// One received doorbell message: (word, badge, cap buffer).
 type Word = (u64, u64, [usize; 5]);
@@ -338,6 +337,10 @@ impl ServerLoop {
             SysResult::Ok(h) => CapHandle(h),
             SysResult::Err(c) => return Err(LoopError::Kernel(c)),
         };
+        let (ring_lo, ring_hi) = match crate::random::u64() {
+            Ok(w) => crate::loader::layout::aslr_ring_window(w),
+            Err(_) => (crate::loader::layout::WINDOW_BASE, crate::loader::layout::WINDOW_CEILING),
+        };
         Ok(Self {
             doorbell,
             doorbell_kind: CapKind::Owned,
@@ -346,8 +349,8 @@ impl ServerLoop {
             pending: [None; PENDING],
             windows: WindowManager::new(
                 RealWindowSys { as_cap },
-                crate::loader::layout::WINDOW_BASE,
-                crate::loader::layout::WINDOW_CEILING,
+                ring_lo,
+                ring_hi,
             ),
             // Our own channel: we mint its senders ourselves.
             door_mint: Some((doorbell, CapKind::Owned)),
@@ -381,6 +384,10 @@ impl ServerLoop {
     /// v1 composition roots do not spawn (PORT.md's gap table owns
     /// both halves: the role's rights and the worker pipeline).
     pub fn bind_conveyed(doorbell: CapHandle, as_cap: CapHandle) -> Result<Self, LoopError> {
+        let (ring_lo, ring_hi) = match crate::random::u64() {
+            Ok(w) => crate::loader::layout::aslr_ring_window(w),
+            Err(_) => (crate::loader::layout::WINDOW_BASE, crate::loader::layout::WINDOW_CEILING),
+        };
         Ok(Self {
             doorbell,
             doorbell_kind: CapKind::Ref,
@@ -391,8 +398,8 @@ impl ServerLoop {
             pending: [None; PENDING],
             windows: WindowManager::new(
                 RealWindowSys { as_cap },
-                crate::loader::layout::WINDOW_BASE,
-                crate::loader::layout::WINDOW_CEILING,
+                ring_lo,
+                ring_hi,
             ),
             door_mint: conveyed_door_mint(),
             next_conn: 1,
@@ -555,10 +562,20 @@ impl ServerLoop {
                     handler.connected(pending.principal);
                 }
                 wire::door::REQ | wire::door::NOTIFY => {
+                    let drop_caps = |buf: &[usize; 5]| {
+                        let k = buf[0].min(4);
+                        for idx in 0..k {
+                            let c = buf[1 + idx];
+                            if c != wire::VOID_CAP as usize && c != 0 {
+                                let _ = crate::cap::cap_destroy(CapHandle(c));
+                            }
+                        }
+                    };
                     let Some(session) = self.table.get(badge) else {
                         // A request from an unknown badge: protocol
                         // damage (the connect train was refused or
                         // torn). Drop it — never serve a ghost.
+                        drop_caps(&capbuf);
                         return Ok(());
                     };
                     // Collect the cap train (the first cap rode the
@@ -568,6 +585,13 @@ impl ServerLoop {
                     for i in 0..n {
                         got[i] = capbuf[1 + i] as u64;
                     }
+                    let drop_got = |got: &[u64; 4]| {
+                        for &c in got.iter() {
+                            if c != wire::VOID_CAP && c != 0 {
+                                let _ = crate::cap::cap_destroy(CapHandle(c as usize));
+                            }
+                        }
+                    };
                     for i in n..caps as usize {
                         // This client's next word; other clients'
                         // words wait in the stash (see `Stash`).
@@ -583,17 +607,24 @@ impl ServerLoop {
                                 );
                                 let w = match res {
                                     SysResult::Ok(v) => v as u64,
-                                    SysResult::Err(c) => return Err(LoopError::Kernel(c)),
+                                    SysResult::Err(c) => {
+                                        drop_got(&got);
+                                        return Err(LoopError::Kernel(c));
+                                    }
                                 };
                                 if b as u64 == badge {
                                     break buf;
                                 }
                                 if !self.stash.push((w, b as u64, buf)) {
+                                    drop_caps(&buf);
+                                    drop_got(&got);
                                     return Err(LoopError::Protocol);
                                 }
                             },
                         };
                         if train[0] < 1 || i >= 4 {
+                            drop_caps(&train);
+                            drop_got(&got);
                             return Err(LoopError::Protocol);
                         }
                         got[i] = train[1] as u64;
@@ -602,6 +633,7 @@ impl ServerLoop {
                     // SAFETY: the ring belongs to a validated session.
                     let consume = unsafe { RingConsume::bind(RingHeader::at(session.ring_va)) };
                     let Some((_counter, frame)) = consume.take(Some(got)) else {
+                        drop_got(&got);
                         return Err(LoopError::Protocol);
                     };
                     let data = [
@@ -816,10 +848,19 @@ impl ServerLoop {
             None => (principal, None),
         };
         // A stale pending of the same connection badge (the no-mint
-        // shape's reconnect), else the oldest, gives way.
+        // shape's reconnect), else a free slot; never evict another live handshake.
         let slot = match self.pending.iter().position(|p| p.is_some_and(|p| p.conn == conn)) {
             Some(i) => i,
-            None => self.pending.iter().position(|p| p.is_none()).unwrap_or(0),
+            None => match self.pending.iter().position(|p| p.is_none()) {
+                Some(i) => i,
+                None => {
+                    if let Some(s) = sender {
+                        let _ = crate::cap::cap_destroy(s);
+                    }
+                    refuse(reply_sender);
+                    return;
+                }
+            },
         };
         if let Some(old) = self.pending[slot].take() {
             let _ = crate::cap::cap_destroy(old.reply_sender);

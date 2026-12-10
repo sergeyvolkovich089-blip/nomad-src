@@ -20,11 +20,9 @@ namespace nomad_os {
 
 constexpr size_t PAGE = 4096;
 
-// libc's own pages, below libmalloc's arena (0x7E00_0000_0000).
-constexpr uint64_t SYS_VA = 0x7D0000000000;
-constexpr uint64_t RING_VA = SYS_VA;              // the FS session ring
-constexpr uint64_t SCRATCH_VA = SYS_VA + 0x10000; // the request frame
-constexpr uint64_t WINDOW_VA = SYS_VA + 0x20000;  // a read window
+// libc's own pages, randomized below libmalloc's arena (0x7E00_0000_0000).
+constexpr uint64_t SYS_VA_DEFAULT = 0x7D0000000000;
+constexpr uint64_t SYS_VA_ASLR_LO = 0x7C0000000000;
 
 // Tranche roles (libnomad/src/tranche.rs).
 constexpr uint64_t ROLE_SELF_AS = 1;
@@ -38,12 +36,18 @@ struct Boot {
   uint64_t pool;
   uint64_t self_as;
   uint64_t fs_service;
+  uint64_t sys_va;
   int argc;
   char **argv;
   char **envp;
 };
 
 extern Boot boot;
+
+inline uint64_t sys_va() { return boot.sys_va ? boot.sys_va : SYS_VA_DEFAULT; }
+inline uint64_t ring_va() { return sys_va(); }
+inline uint64_t scratch_va() { return sys_va() + 0x10000; }
+inline uint64_t window_va() { return sys_va() + 0x20000; }
 
 // Reads the tranche page at `tranche_va` and the birth blob it names;
 // builds argv/envp on the heap (the heap must be armed). Never fails:

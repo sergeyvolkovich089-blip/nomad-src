@@ -96,7 +96,6 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec;
 use alloc::vec::Vec;
 
 /// `O_RDONLY` (musl: 0).
@@ -174,6 +173,8 @@ pub const POLLIN: i16 = 0x001;
 pub const POLLOUT: i16 = 0x004;
 /// `POLLERR` (musl: 0x008).
 pub const POLLERR: i16 = 0x008;
+/// `POLLHUP` (musl: 0x010).
+pub const POLLHUP: i16 = 0x010;
 /// `POLLNVAL` (musl: 0x020) — a bad descriptor's own word.
 pub const POLLNVAL: i16 = 0x020;
 
@@ -272,7 +273,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     }
 
     /// The born state with a named CWD (Init's spawn word).
-    pub fn with_cwd_and_planes(vfs: V, console: C, mut planes: P, cwd: &str) -> Self {
+    pub fn with_cwd_and_planes(mut vfs: V, console: C, mut planes: P, cwd: &str) -> Self {
+        let mut table = FdTable::new();
+        if let Some(quota) = vfs.handle_quota() {
+            table.fit_handle_quota(quota);
+        }
         // The entropy well's seed: the clock's own ticks (the weak
         // word the devfs module documents).
         let seed = planes.clock().now_ns().unwrap_or(0x1) ^ (cwd.as_ptr() as u64);
@@ -280,7 +285,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             vfs,
             console,
             planes,
-            table: FdTable::new(),
+            table,
             cwd: cwd.to_string(),
             devfs: DevFs::new(),
             procfs: ProcFs::new(),
@@ -326,6 +331,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// The mutable planes seam.
     pub fn planes_mut(&mut self) -> &mut P {
         &mut self.planes
+    }
+
+    /// The mutable VFS seam.
+    pub fn vfs_mut(&mut self) -> &mut V {
+        &mut self.vfs
     }
 
     /// The CWD (a copy — the string is the process's own).
@@ -487,7 +497,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let session = self.planes.stream(cap)?;
         let id = self.next_row_id();
         self.streams.insert(id, session);
-        let fd = self.table.alloc(Description {
+        match self.table.alloc(Description {
             handle: id,
             kind: NODE_CHAR,
             plane: Plane::Dev,
@@ -499,8 +509,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             writable: flags & O_ACCMODE != O_RDONLY,
             readable: flags & O_ACCMODE != O_WRONLY,
             cookie: 0,
-        })?;
-        Ok(fd as i32)
+        }) {
+            Ok(fd) => Ok(fd as i32),
+            Err(e) => {
+                self.streams.remove(&id);
+                Err(e)
+            }
+        }
     }
 
     /// One synthetic directory fd (the /dev and /proc dirs — the
@@ -509,7 +524,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let plane = if Self::is_dev(abs) { Plane::Dev } else { Plane::Proc };
         let id = self.reg_path(abs);
         let count = self.synth_dir_len(abs);
-        let fd = self.table.alloc(Description {
+        match self.table.alloc(Description {
             handle: id,
             kind: fs::FS_KIND_DIR,
             plane,
@@ -521,8 +536,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             writable: false,
             readable: true,
             cookie: 0,
-        })?;
-        Ok(fd as i32)
+        }) {
+            Ok(fd) => Ok(fd as i32),
+            Err(e) => {
+                self.paths.remove(&id);
+                Err(e)
+            }
+        }
     }
 
     /// The /proc open: the router's other half.
@@ -547,7 +567,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
         let id = self.reg_path(abs);
         let size = self.proc_size(abs);
-        let fd = self.table.alloc(Description {
+        match self.table.alloc(Description {
             handle: id,
             kind: fs::FS_KIND_FILE,
             plane: Plane::Proc,
@@ -559,8 +579,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             writable: false,
             readable: true,
             cookie: 0,
-        })?;
-        Ok(fd as i32)
+        }) {
+            Ok(fd) => Ok(fd as i32),
+            Err(e) => {
+                self.paths.remove(&id);
+                Err(e)
+            }
+        }
     }
 
     /// The facts view — the /proc renderer's own source (copies, the
@@ -627,7 +652,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if Self::is_proc(&resolved.abs) {
             return self.open_proc(&resolved.abs, flags);
         }
-        let (handle, st) = self.open_core(&resolved.abs, flags, 0, creat_mode)?;
+        let (handle, mut st) = self.open_core(&resolved.abs, flags, 0, creat_mode)?;
+        // O_NOFOLLOW on a symlink refuses ELOOP (open_core keeps the
+        // symlink handle for lstat/readlink, never for open(2)).
+        if st.kind == fs::FS_KIND_SYMLINK {
+            let _ = self.vfs.close(handle);
+            return Err(Errno::Loop);
+        }
         // O_DIRECTORY: the followed node must be a dir.
         if flags & O_DIRECTORY != 0 && st.kind != fs::FS_KIND_DIR {
             let _ = self.vfs.close(handle);
@@ -639,9 +670,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 let _ = self.vfs.close(handle);
                 return Err(Errno::InVal);
             }
-            self.vfs.truncate(handle, 0).map_err(|e| e.errno())?;
+            if let Err(e) = self.vfs.truncate(handle, 0) {
+                let _ = self.vfs.close(handle);
+                return Err(e.errno());
+            }
+            st.size = 0;
         }
-        let fd = self.table.alloc(Description {
+        let fd = match self.table.alloc(Description {
             handle,
             kind: st.kind,
             plane: Plane::Fs,
@@ -653,7 +688,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             writable: flags & O_ACCMODE != O_RDONLY,
             readable: flags & O_ACCMODE != O_WRONLY,
             cookie: 0,
-        })?;
+        }) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = self.vfs.close(handle);
+                return Err(e);
+            }
+        };
         Ok(fd as i32)
     }
 
@@ -685,7 +726,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                         let _ = self.vfs.close(handle);
                         return Err(Errno::Loop);
                     }
-                    let target = self.vfs.readlink(handle).map_err(|e| e.errno())?;
+                    let target = match self.vfs.readlink(handle) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let _ = self.vfs.close(handle);
+                            return Err(e.errno());
+                        }
+                    };
                     let _ = self.vfs.close(handle);
                     let (parent, _) = path::split_parent(abs)?;
                     let base = if target.starts_with('/') { "/".to_string() } else { parent };
@@ -723,7 +770,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 // node's own (SETATTR's permission half).
                 let narrowed = (mode as u64) & !(self.umask as u64) & 0o7777;
                 let _ = self.vfs.set_attrs(h, Some(narrowed), None, None);
-                let st = self.vfs.stat(h).map_err(|e| e.errno())?;
+                let st = match self.vfs.stat(h) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        let _ = self.vfs.close(h);
+                        return Err(e.errno());
+                    }
+                };
                 Ok((h, st))
             }
             // A concurrent creator won the race: the plain-O_CREAT
@@ -764,36 +817,39 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         // (the handle's last alias has not gone away). `Some` = the
         // last alias: the plane's own retirement.
         match self.table.free(fd)? {
-            Some(handle) => match plane {
-                Plane::Fs => self.vfs.close(handle).map_err(|e| e.errno()),
-                Plane::Dev => {
-                    // A stream row: retire the claimed session; a
-                    // dir row: retire the path — both ride the same
-                    // registry.
-                    if self.streams.remove(&handle).is_none() {
-                        self.paths.remove(&handle);
-                    }
-                    Ok(())
-                }
-                Plane::Proc => {
-                    self.paths.remove(&handle);
-                    Ok(())
-                }
-                Plane::PipeRead => {
-                    self.pipes.close_end(handle, false);
-                    Ok(())
-                }
-                Plane::PipeWrite => {
-                    self.pipes.close_end(handle, true);
-                    Ok(())
-                }
-                Plane::Sock => match self.planes.net() {
-                    Some(net) => self.socks.close(handle, net),
-                    None => Err(Errno::Io),
-                },
-                _ => Ok(()),
-            },
+            Some(handle) => self.retire_description(plane, handle),
             None => Ok(()),
+        }
+    }
+
+    /// Retire the backend resource of a description whose last fd has
+    /// been closed or overwritten by `dup2`.
+    fn retire_description(&mut self, plane: Plane, handle: u64) -> Result<(), Errno> {
+        match plane {
+            Plane::Fs => self.vfs.close(handle).map_err(|e| e.errno()),
+            Plane::Dev => {
+                if self.streams.remove(&handle).is_none() {
+                    self.paths.remove(&handle);
+                }
+                Ok(())
+            }
+            Plane::Proc => {
+                self.paths.remove(&handle);
+                Ok(())
+            }
+            Plane::PipeRead => {
+                self.pipes.close_end(handle, false);
+                Ok(())
+            }
+            Plane::PipeWrite => {
+                self.pipes.close_end(handle, true);
+                Ok(())
+            }
+            Plane::Sock => match self.planes.net() {
+                Some(net) => self.socks.close(handle, net),
+                None => Err(Errno::Io),
+            },
+            _ => Ok(()),
         }
     }
 
@@ -956,15 +1012,15 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 let chunk = self.vfs.io_chunk();
                 while total < buf.len() {
                     let want = (buf.len() - total).min(chunk);
-                    let n = self
-                        .vfs
-                        .read(d.handle, d.cursor, &mut buf[total..total + want])
-                        .map_err(|e| e.errno())?;
-                    if n == 0 {
-                        break;
+                    match self.vfs.read(d.handle, d.cursor, &mut buf[total..total + want]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            d.cursor += n as u64;
+                            total += n as usize;
+                        }
+                        Err(_) if total > 0 => break,
+                        Err(e) => return Err(e.errno()),
                     }
-                    d.cursor += n as u64;
-                    total += n as usize;
                 }
                 self.table.set(fd, d)?;
                 Ok(total)
@@ -1028,10 +1084,14 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     let Some(net) = self.planes.net() else {
                         return Err(Errno::Io);
                     };
-                    self.socks.recv(d.handle, buf, net)
+                    if d.kind == crate::netsock::FS_KIND_STREAM {
+                        self.socks.stream_recv(d.handle, buf, net)
+                    } else {
+                        self.socks.recv(d.handle, buf, net).map(|(n, _, _)| n)
+                    }
                 };
                 match r {
-                    Ok((n, _origin, _port)) => {
+                    Ok(n) => {
                         d.cursor += n as u64;
                         self.table.set(fd, d)?;
                         Ok(n)
@@ -1048,7 +1108,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// answers `EPIPE` (no `SIGPIPE` exists to deliver).
     pub fn write(&mut self, fd: i32, data: &[u8]) -> Result<usize, Errno> {
         if self.is_console_fd(fd) {
-            if self.console.framed() {
+            if self.console.framed() || self.console.is_tty() {
                 return self.write_console(data);
             }
             return self.console.write(data);
@@ -1070,15 +1130,20 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 let chunk = self.vfs.io_chunk();
                 while total < data.len() {
                     let want = (data.len() - total).min(chunk);
-                    let n = self
-                        .vfs
-                        .write(d.handle, d.cursor, &data[total..total + want])
-                        .map_err(|e| e.errno())?;
-                    if n == 0 {
-                        return Err(Errno::Io);
+                    match self.vfs.write(d.handle, d.cursor, &data[total..total + want]) {
+                        Ok(0) => {
+                            if total > 0 {
+                                break;
+                            }
+                            return Err(Errno::Io);
+                        }
+                        Ok(n) => {
+                            d.cursor += n as u64;
+                            total += n as usize;
+                        }
+                        Err(_) if total > 0 => break,
+                        Err(e) => return Err(e.errno()),
                     }
-                    d.cursor += n as u64;
-                    total += n as usize;
                 }
                 if d.cursor > d.size {
                     d.size = d.cursor;
@@ -1112,7 +1177,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 let Some(net) = self.planes.net() else {
                     return Err(Errno::Io);
                 };
-                let n = self.socks.send(d.handle, data, net)?;
+                let n = if d.kind == crate::netsock::FS_KIND_STREAM {
+                    self.socks.stream_send(d.handle, data, net)?
+                } else {
+                    self.socks.send(d.handle, data, net)?
+                };
                 d.cursor += n as u64;
                 self.table.set(fd, d)?;
                 Ok(n)
@@ -1179,8 +1248,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         // Into or out of a console slot alike: the table moves the
         // slot whole (`cmd > file` is `dup2(file, 1)`, `2>&1` is
         // `dup2(1, 2)`).
-        self.table.dup2(fd as usize, new as usize)?;
-        self.cloexec.remove(&new);
+        let retired = self.table.dup2(fd as usize, new as usize)?;
+        if new != fd {
+            self.cloexec.remove(&new);
+            if let Some(d) = retired {
+                let _ = self.retire_description(d.plane, d.handle);
+            }
+        }
         Ok(new)
     }
 
@@ -1379,10 +1453,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             // 0o777 stands).
             let narrowed = (mode as u64) & !(self.umask as u64) & 0o7777;
             let _ = self.vfs.set_attrs(h, Some(narrowed), None, None);
-            h
+            let _ = self.vfs.close(h);
         });
         let _ = self.vfs.close(dir);
-        r.map(|_| ()).map_err(|e| e.errno())
+        r.map_err(|e| e.errno())
     }
 
     /// The unlink/rmdir core: walk the FINAL component from the opened
@@ -1612,8 +1686,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
         let follow = flag & AT_SYMLINK_NOFOLLOW == 0;
         let flags = if follow { O_RDONLY } else { O_RDONLY | O_NOFOLLOW };
+        let pair = self.times_pair(times)?;
         let (handle, _) = self.open_core(&resolved.abs, flags, 0, 0)?;
-        let pair = self.times_pair(times);
         let r = self.vfs.set_times(handle, pair.0, pair.1);
         let _ = self.vfs.close(handle);
         r.map_err(|e| e.errno())
@@ -1621,33 +1695,42 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// `futimens(2)`: the descriptor's own node.
     pub fn futimens(&mut self, fd: i32, times: Option<[(i64, i64); 2]>) -> Result<(), Errno> {
+        let pair = self.times_pair(times)?;
         let handle = self.fs_handle_of(fd)?;
-        let pair = self.times_pair(times);
         self.vfs.set_times(handle, pair.0, pair.1).map_err(|e| e.errno())
     }
 
     /// The times row onto the seam's pair: `None` — both fields the
     /// current clock; `UTIME_NOW` — that field the clock's own word;
     /// `UTIME_OMIT` — that field untouched.
-    fn times_pair(&mut self, times: Option<[(i64, i64); 2]>) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
-        let now = self.planes.clock().now_ns().unwrap_or(0);
+    fn times_pair(
+        &mut self,
+        times: Option<[(i64, i64); 2]>,
+    ) -> Result<(Option<(u64, u64)>, Option<(u64, u64)>), Errno> {
+        let now = self
+            .planes
+            .clock()
+            .realtime_ns()
+            .or_else(|_| self.planes.clock().now_ns())
+            .unwrap_or(0);
         let now_pair = (now / 1_000_000_000, now % 1_000_000_000);
-        let field = |t: (i64, i64)| -> Option<(u64, u64)> {
+        let field = |t: (i64, i64)| -> Result<Option<(u64, u64)>, Errno> {
             let (sec, nsec) = (t.0 as i128, t.1 as i128);
             // The sentinels: the musl words, the clock's own stamps.
             if nsec == UTIME_OMIT as i128 {
-                return None;
+                return Ok(None);
             }
-            let (sec, nsec) = if nsec == UTIME_NOW as i128 {
-                now_pair
-            } else {
-                (sec.max(0) as u64, nsec.max(0) as u64)
-            };
-            Some((sec, nsec))
+            if nsec == UTIME_NOW as i128 {
+                return Ok(Some(now_pair));
+            }
+            if !(0..1_000_000_000).contains(&nsec) {
+                return Err(Errno::InVal);
+            }
+            Ok(Some((sec.max(0) as u64, nsec as u64)))
         };
         match times {
-            None => (Some(now_pair), Some(now_pair)),
-            Some([a, m]) => (field(a), field(m)),
+            None => Ok((Some(now_pair), Some(now_pair))),
+            Some([a, m]) => Ok((field(a)?, field(m)?)),
         }
     }
 
@@ -1861,7 +1944,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
         let (parent, name) = path::split_parent(&resolved.abs)?;
         let (dir, _) = self.open_core(&parent, O_RDONLY | O_DIRECTORY, 0, 0)?;
-        let r = self.vfs.symlink(dir, &name, target).map(|_| ());
+        let r = self.vfs.symlink(dir, &name, target).map(|h| {
+            let _ = self.vfs.close(h);
+        });
         let _ = self.vfs.close(dir);
         r.map_err(|e| e.errno())
     }
@@ -1941,7 +2026,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// pipe module's words: EAGAIN/EPIPE/EOF the discipline).
     pub fn pipe(&mut self) -> Result<(i32, i32), Errno> {
         let (r, w) = self.pipes.create();
-        let rf = self.table.alloc(Description {
+        let rf = match self.table.alloc(Description {
             handle: r,
             kind: fs::FS_KIND_FILE,
             plane: Plane::PipeRead,
@@ -1953,8 +2038,15 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             writable: false,
             readable: true,
             cookie: 0,
-        })? as i32;
-        let wf = self.table.alloc(Description {
+        }) {
+            Ok(fd) => fd as i32,
+            Err(e) => {
+                self.pipes.close_end(r, false);
+                self.pipes.close_end(w, true);
+                return Err(e);
+            }
+        };
+        let wf = match self.table.alloc(Description {
             handle: w,
             kind: fs::FS_KIND_FILE,
             plane: Plane::PipeWrite,
@@ -1966,7 +2058,14 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             writable: true,
             readable: false,
             cookie: 0,
-        })? as i32;
+        }) {
+            Ok(fd) => fd as i32,
+            Err(e) => {
+                let _ = self.close(rf);
+                self.pipes.close_end(w, true);
+                return Err(e);
+            }
+        };
         Ok((rf, wf))
     }
 
@@ -1986,7 +2085,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
         let stream = ty == crate::netsock::SOCK_STREAM;
         let id = self.socks.alloc(stream);
-        let fd = self.table.alloc(Description {
+        match self.table.alloc(Description {
             handle: id,
             kind: if stream { crate::netsock::FS_KIND_STREAM } else { fs::FS_KIND_FILE },
             plane: Plane::Sock,
@@ -1998,8 +2097,15 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             writable: true,
             readable: true,
             cookie: 0,
-        })? as i32;
-        Ok(fd)
+        }) {
+            Ok(fd) => Ok(fd as i32),
+            Err(e) => {
+                if let Some(net) = self.planes.net() {
+                    let _ = self.socks.close(id, net);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// `connect(2)`: the dial word — a datagram lane DIALs aimed, a
@@ -2083,7 +2189,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                         port as u16,
                     );
                 }
-                let fd = self.table.alloc(Description {
+                let fd = match self.table.alloc(Description {
                     handle: id,
                     kind: crate::netsock::FS_KIND_STREAM,
                     plane: Plane::Sock,
@@ -2095,7 +2201,15 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     writable: true,
                     readable: true,
                     cookie: 0,
-                })? as i32;
+                }) {
+                    Ok(fd) => fd as i32,
+                    Err(e) => {
+                        if let Some(net) = self.planes.net() {
+                            let _ = self.socks.close(id, net);
+                        }
+                        return Err(e);
+                    }
+                };
                 Ok(fd)
             }
             Err(e) => Err(self.eintr_word(e, intr)),
@@ -2227,22 +2341,14 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     pub fn fcntl(&mut self, fd: i32, cmd: i32, arg: i32) -> Result<i32, Errno> {
         match cmd {
             F_DUPFD | F_DUPFD_CLOEXEC => {
-                if fd < 0 || arg < 0 {
+                if fd < 0 {
+                    return Err(Errno::BadF);
+                }
+                if arg < 0 || arg as usize >= self.table.rlimit().0 {
                     return Err(Errno::InVal);
                 }
-                if arg as usize >= crate::table::FD_MAX {
-                    return Err(Errno::MFile);
-                }
-                // The 2026-12-06 fix: F_DUPFD is the lowest-free-AT-OR-
-                // ABOVE word (dup_at), NOT dup2 — dup2 honestly refuses
-                // a console-slot `arg` (0..2), but POSIX asks for the
-                // lowest free descriptor ≥ arg (3 here, the console
-                // trio's own ceiling), never EBADF.
                 let out = self.table.dup_at(fd as usize, arg as usize)? as i32;
-                if cmd == F_DUPFD_CLOEXEC && out > 2 {
-                    // The CLOEXEC bit on the new descriptor — the exec
-                    // relay's live word (per-fd, never the shared
-                    // description's).
+                if cmd == F_DUPFD_CLOEXEC {
                     self.cloexec.insert(out);
                 }
                 Ok(out)
@@ -2271,14 +2377,26 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Ok(0)
             }
             F_GETFL => {
+                if self.is_console_fd(fd) {
+                    return Ok(O_RDWR);
+                }
+                if fd < 0 {
+                    return Err(Errno::BadF);
+                }
                 let d = self.table.get(fd as usize)?;
                 Ok(d.flags & (O_ACCMODE | O_APPEND | O_NONBLOCK))
             }
             F_SETFL => {
+                if self.is_console_fd(fd) {
+                    return Ok(0);
+                }
+                if fd < 0 {
+                    return Err(Errno::BadF);
+                }
                 let fd = fd as usize;
                 let mut d = self.table.get(fd)?;
-                let keep = d.flags & !(O_ACCMODE | O_APPEND | O_NONBLOCK);
-                d.flags = keep | (arg & (O_ACCMODE | O_APPEND | O_NONBLOCK));
+                let keep = d.flags & !(O_APPEND | O_NONBLOCK);
+                d.flags = keep | (arg & (O_APPEND | O_NONBLOCK));
                 d.append = d.flags & O_APPEND != 0;
                 self.table.set(fd, d)?;
                 Ok(0)
@@ -2314,50 +2432,63 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let mut ready = 0;
         for f in fds.iter_mut() {
             f.revents = 0;
+            if f.fd < 0 {
+                continue;
+            }
             let console = self.is_console_fd(f.fd).then(|| self.console_description());
             let Some(d) = console.or_else(|| self.table.get(f.fd as usize).ok()) else {
                 f.revents = POLLNVAL;
                 ready += 1;
                 continue;
             };
-            let (rin, rout) = match d.plane {
-                Plane::Fs => (true, d.writable),
-                Plane::Proc => (true, false),
-                Plane::Null | Plane::Zero | Plane::Random => (true, true),
+            let (rin, rout, hup, err) = match d.plane {
+                Plane::Fs => (true, d.writable, false, false),
+                Plane::Proc => (true, false, false, false),
+                Plane::Null | Plane::Zero | Plane::Random => (true, true, false, false),
                 Plane::Console => {
                     if self.console.framed() {
                         let eof = f.events & POLLIN != 0 && !self.editor.has_ready()
                             && self.pump_console(256, &mut intr) == Ok(0);
-                        (eof || self.editor.has_ready(), true)
+                        (eof || self.editor.has_ready(), true, false, false)
                     } else if self.console.is_tty() {
                         if self.termios.canon() {
-                            // The line's own readiness word (the
-                            // editor's, not the session's).
-                            (self.editor.has_ready(), true)
+                            (self.editor.has_ready(), true, false, false)
                         } else {
-                            (true, true)
+                            (true, true, false, false)
                         }
                     } else {
-                        (false, false)
+                        (false, false, false, false)
                     }
                 }
-                Plane::Dev => (true, d.writable),
-                Plane::PipeRead => self.pipes.poll_ready(d.handle, false),
-                Plane::PipeWrite => self.pipes.poll_ready(d.handle, true),
+                Plane::Dev => (true, d.writable, false, false),
+                Plane::PipeRead => self.pipes.poll_state(d.handle, false),
+                Plane::PipeWrite => self.pipes.poll_state(d.handle, true),
                 Plane::Sock => match self.planes.net() {
+                    Some(net) if d.kind == crate::netsock::FS_KIND_STREAM => {
+                        match self.socks.stream_poll(d.handle, net) {
+                            Ok((r, w, h)) => (r, w, h, false),
+                            Err(_) => (false, false, false, false),
+                        }
+                    }
                     Some(net) => match self.socks.poll(d.handle, net) {
-                        Ok(true) => (true, true),
-                        Ok(false) => (false, true),
-                        Err(_) => (false, false),
+                        Ok(true) => (true, true, false, false),
+                        Ok(false) => (false, true, false, false),
+                        Err(_) => (false, false, false, false),
                     },
-                    None => (false, false),
-                }
+                    None => (false, false, false, false),
+                },
             };
             if f.events & POLLIN != 0 && rin {
                 f.revents |= POLLIN;
             }
             if f.events & POLLOUT != 0 && rout {
                 f.revents |= POLLOUT;
+            }
+            if hup {
+                f.revents |= POLLHUP;
+            }
+            if err {
+                f.revents |= POLLERR;
             }
             if f.revents != 0 {
                 ready += 1;
@@ -2384,7 +2515,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         req: &crate::stat::Timespec,
         rem: Option<&mut crate::stat::Timespec>,
     ) -> Result<(), Errno> {
+        if req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1_000_000_000 {
+            return Err(Errno::InVal);
+        }
         if self.poll_gate() {
+            if let Some(r) = rem {
+                *r = *req;
+            }
             return Err(Errno::Intr);
         }
         crate::time::nanosleep(req, rem, self.planes.sleeper())
@@ -2928,11 +3065,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// own conveyor — the real one rides the compiled fd map
     /// ([`build_child_map`]).
     fn inherit_actions(&self) -> Vec<SpawnAction> {
-        let mut out = vec![
-            SpawnAction::Dup { fd: 0, new: 0 },
-            SpawnAction::Dup { fd: 1, new: 1 },
-            SpawnAction::Dup { fd: 2, new: 2 },
-        ];
+        let mut out = Vec::new();
+        for fd in 0..3 {
+            if self.fd_exists(fd) && !self.cloexec.contains(&fd) {
+                out.push(SpawnAction::Dup { fd, new: fd });
+            }
+        }
         for fd in 3..self.table.span() as i32 {
             if self.cloexec.contains(&fd) {
                 continue;
@@ -3025,6 +3163,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         pid: u64,
         nohang: bool,
     ) -> Result<Option<crate::task::WaitWord>, Errno> {
+        let pid = if pid == u64::MAX { 0 } else { pid };
         if !self.children.iter().any(|c| *c == pid || pid == 0) {
             return Err(Errno::Child);
         }
@@ -3035,6 +3174,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// The event loop's `waitpid` ([`crate::task::TaskPlane::wait_armed`]):
     /// never blocks; a live child arms a wake on [`Self::wait_handle`].
     pub fn waitpid_armed(&mut self, pid: u64) -> Result<Option<crate::task::WaitWord>, Errno> {
+        let pid = if pid == u64::MAX { 0 } else { pid };
         if !self.children.iter().any(|c| *c == pid || pid == 0) {
             return Err(Errno::Child);
         }
@@ -3138,6 +3278,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// `sysconf(3)`.
     pub fn sysconf(&mut self, name: i32) -> Result<i64, Errno> {
+        if name == crate::conf::_SC_OPEN_MAX {
+            return Ok(self.table.rlimit().0 as i64);
+        }
         crate::conf::sysconf(name)
     }
 
@@ -3174,12 +3317,22 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     }
 
     /// `getrlimit(2)`.
+    /// `NOFILE` is the fd table's own pair (srv-fs's quota fitted at
+    /// birth, `setrlimit` after).
     pub fn getrlimit(&mut self, res: i32, out: &mut crate::conf::Rlimit) -> Result<(), Errno> {
+        if res == crate::conf::RLIMIT_NOFILE {
+            let (soft, hard) = self.table.rlimit();
+            *out = crate::conf::Rlimit { rlim_cur: soft as u64, rlim_max: hard as u64 };
+            return Ok(());
+        }
         crate::conf::getrlimit(res, out)
     }
 
     /// `setrlimit(2)`.
     pub fn setrlimit(&mut self, res: i32, new: &crate::conf::Rlimit) -> Result<(), Errno> {
+        if res == crate::conf::RLIMIT_NOFILE {
+            return self.table.set_rlimit(new.rlim_cur, new.rlim_max);
+        }
         crate::conf::setrlimit(res, new)
     }
 
@@ -3386,6 +3539,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             return Err(Errno::Acces);
         }
         let pages = len.div_ceil(PAGE);
+        let map_len = pages.checked_mul(PAGE).ok_or(Errno::InVal)?;
         // The fd word: a readable regular file on the FS plane, the
         // offset page-aligned — anything else is its own refusal.
         let fill: Option<(u64, u64)> = if anon {
@@ -3447,7 +3601,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     plane.write_page(va + i * PAGE, &scratch);
                 }
                 if map_prot != prot {
-                    self.mem.protect_span(plane, va, pages * PAGE, prot)?;
+                    if let Err(e) = self.mem.protect_span(plane, va, map_len, prot) {
+                        let _ = self.mem.unmap_span(plane, va, map_len);
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -3555,9 +3712,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         arg: usize,
     ) -> Result<(), Errno> {
         let stack_size = attr.stack_size();
-        // The two blocks: the stack (RW, the size word) and the TLS
-        // region (RW): the static TLS below the TCB page (2026-12-07,
-        // `nomad::tls`); one page without PT_TLS, as before.
         let tmpl = self.tls_template();
         let region_len = tmpl.region_len() as usize;
         let stack = self.mmap(
@@ -3582,15 +3736,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 return Err(err);
             }
         };
-        // The region's bytes: the template copied from the image's own
-        // `.tdata` (loaded and relocated — the pristine initializer),
-        // the rest zero, the TCB's self word. `tls` is the TCB.
         // SAFETY: the region is THIS process's own fresh mapping; the
         // template lies inside the image's loaded writable segment.
         let built = unsafe {
             let dst = core::slice::from_raw_parts_mut(region as *mut u8, region_len);
-            // No `.tdata` (no PT_TLS: the template's VA is 0) — an
-            // empty slice, never a null-based one.
             let init: &[u8] = if tmpl.filesz == 0 {
                 &[]
             } else {
@@ -3606,11 +3755,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 return Err(Errno::InVal);
             }
         };
-        // The TLS block's words (the thread module's layout).
         let id = self.threads.fresh_id();
-        // SAFETY: the two pages are THIS process's own fresh mappings,
-        // written here before any thread reads them — the creator's
-        // own hand.
+        // SAFETY: the two pages are THIS process's own fresh mappings.
         unsafe {
             core::ptr::write_volatile((tls + crate::thread::tls::SELF) as *mut u64, tls as u64);
             core::ptr::write_volatile((tls + crate::thread::tls::FUNC) as *mut usize, func as usize);
@@ -3694,8 +3840,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let Some(row) = self.threads.by_tls(t) else {
             return Err(Errno::Srch);
         };
-        // SAFETY: the dead thread's TLS block — readable from here
-        // (the shared address space; the thread is gone).
         let retval = unsafe {
             core::ptr::read_volatile((t as usize + crate::thread::tls::RETVAL) as *const usize)
         };
@@ -3706,17 +3850,25 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         Ok(retval)
     }
 
-    /// `pthread_detach(3)`: the book's word (a live, joinable row
-    /// becomes detached — its death frees its own stack at the next
-    /// sweep).
+    /// `pthread_detach(3)`: marks a joinable thread as detached. If it has
+    /// already exited, its stack and TLS are reaped immediately.
     pub fn pthread_detach(&mut self, t: u64) -> Result<(), Errno> {
-        let Some(row) = self.threads.by_tls_mut(t) else {
+        let Some(row) = self.threads.by_tls(t) else {
             return Err(Errno::Srch);
         };
-        if row.detached || row.dead {
+        if row.detached {
             return Err(Errno::InVal);
         }
-        row.detached = true;
+        if row.dead {
+            self.threads.remove(t);
+            let _ = self.munmap(row.stack_base as usize, row.stack_size);
+            let tmpl = self.tls_template();
+            let _ = self.munmap(t as usize - tmpl.tp_offset() as usize, tmpl.region_len() as usize);
+            return Ok(());
+        }
+        if let Some(r) = self.threads.by_tls_mut(t) {
+            r.detached = true;
+        }
         Ok(())
     }
 
@@ -3733,31 +3885,24 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// book's dead word. The thread's own `TASK_EXIT` is the CALLER's
     /// (the plane's) word after.
     pub fn pthread_exit_state(&mut self, t: u64, retval: usize) {
-        // SAFETY: the CURRENT thread's own block — its own write.
         unsafe {
             core::ptr::write_volatile(
                 (t as usize + crate::thread::tls::RETVAL) as *mut usize,
                 retval,
             );
         }
-        // The key destructors' passes (POSIX's own loop: until a
-        // whole pass runs nothing — the values' own word).
-        loop {
+        // POSIX PTHREAD_DESTRUCTOR_ITERATIONS = 4.
+        const PTHREAD_DESTRUCTOR_ITERATIONS: usize = 4;
+        for _ in 0..PTHREAD_DESTRUCTOR_ITERATIONS {
             let mut ran = 0;
             for k in 0..crate::thread::KEYS_MAX {
-                // SAFETY: the current thread's own slot reads.
-                let v = unsafe {
-                    core::ptr::read_volatile(
-                        (t as usize + crate::thread::tls::KEYS + k * 8) as *const usize,
-                    )
-                };
+                let slot = (t as usize + crate::thread::tls::KEYS + k * 8) as *mut usize;
+                let v = unsafe { core::ptr::read_volatile(slot) };
                 if v == 0 {
                     continue;
                 }
                 if let Some(d) = self.threads.key_dtor(k) {
-                    // SAFETY: the caller's own value — the destructor's
-                    // own contract.
-                    unsafe { core::ptr::write_volatile((t as usize + crate::thread::tls::KEYS + k * 8) as *mut usize, 0) };
+                    unsafe { core::ptr::write_volatile(slot, 0) };
                     (d.0)(v as *mut core::ffi::c_void);
                     ran += 1;
                 }
@@ -3786,14 +3931,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// `pthread_setspecific(3)`: the CURRENT thread's own slot (the
     /// block is the plane's `self_tls` word).
     pub fn pthread_setspecific(&mut self, key: usize, value: usize) -> Result<(), Errno> {
-        if key >= crate::thread::KEYS_MAX {
+        if !self.threads.key_active(key) {
             return Err(Errno::InVal);
         }
         let t = self.planes.thread().self_tls() as usize;
         if t == 0 {
             return Err(Errno::Srch); // no TLS plane on the main thread's word
         }
-        // SAFETY: the current thread's own slot.
         unsafe {
             core::ptr::write_volatile(
                 (t + crate::thread::tls::KEYS + key * 8) as *mut usize,
@@ -3809,7 +3953,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if t == 0 || key >= crate::thread::KEYS_MAX {
             return 0;
         }
-        // SAFETY: the current thread's own slot.
         unsafe {
             core::ptr::read_volatile((t + crate::thread::tls::KEYS + key * 8) as *const usize)
         }
@@ -3887,6 +4030,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     } else {
                         let writable = r.flags & (O_WRONLY | O_RDWR) != 0;
                         let readable = r.flags & O_WRONLY == 0;
+                        let size = self.vfs.stat(r.handle).map(|s| s.size).unwrap_or(0);
                         self.table.install(
                             fd,
                             Description {
@@ -3896,7 +4040,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                                 flags: r.flags,
                                 rdev: 0,
                                 cursor: r.cursor,
-                                size: 0, // the server's STAT word answers the size
+                                size,
                                 append: r.flags & O_APPEND != 0,
                                 writable,
                                 readable,

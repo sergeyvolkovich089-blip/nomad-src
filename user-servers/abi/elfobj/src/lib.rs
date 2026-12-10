@@ -153,6 +153,12 @@ pub fn parse(bytes: &[u8]) -> Result<Image, &'static str> {
         if out.count == 8 {
             return Err("elf: more than 8 load segments");
         }
+        // Hardening, strict W^X: no segment is both writable and
+        // executable (it would have to be mapped one way or the other —
+        // a silent downgrade hides a broken link; refuse instead).
+        if seg.p_flags & PF_W != 0 && seg.p_flags & PF_X != 0 {
+            return Err("elf: a writable and executable segment (W^X)");
+        }
         // Hardening: link-time ranges must not overlap — two segments
         // naming the same pages would leave the placement's records
         // disagreeing with what memory actually holds.
@@ -160,6 +166,13 @@ pub fn parse(bytes: &[u8]) -> Result<Image, &'static str> {
             .p_vaddr
             .checked_add(seg.p_memsz)
             .ok_or("elf: segment end overflows")?;
+        let kind = if seg.p_flags & PF_X != 0 {
+            KIND_RX
+        } else if seg.p_flags & PF_W != 0 {
+            KIND_RW
+        } else {
+            KIND_RO
+        };
         for s in &out.segments[..out.count] {
             if seg.p_vaddr < s.vaddr + s.memsz && s.vaddr < seg_end {
                 return Err("elf: overlapping load segments");
@@ -170,13 +183,7 @@ pub fn parse(bytes: &[u8]) -> Result<Image, &'static str> {
             vaddr: seg.p_vaddr,
             filesz: seg.p_filesz,
             memsz: seg.p_memsz,
-            kind: if seg.p_flags & PF_X != 0 {
-                KIND_RX
-            } else if seg.p_flags & PF_W != 0 {
-                KIND_RW
-            } else {
-                KIND_RO
-            },
+            kind,
         };
         out.count += 1;
         out.base_vaddr = out.base_vaddr.min(seg.p_vaddr);
@@ -342,6 +349,17 @@ mod tests {
             ],
         );
         assert_eq!(parse(&f).unwrap_err(), "elf: overlapping load segments");
+    }
+
+    #[test]
+    fn strict_w_xor_x_refuses_wx_segments() {
+        let wx = elf64(
+            ET_EXEC,
+            TEXT + 0x100,
+            &[(PT_LOAD_T, PF_R_T | PF_W_T | PF_X_T, 0x1000, TEXT, 0x2000, 0x2000)],
+        );
+        assert_eq!(parse(&wx).unwrap_err(), "elf: a writable and executable segment (W^X)");
+        // Shared pages are the loaders' refusal (segments_share_page).
     }
 
     #[test]

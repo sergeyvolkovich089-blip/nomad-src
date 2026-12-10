@@ -204,6 +204,40 @@ pub trait LaunchSeam {
     /// did not spend (a reaped-before-registration wake handle, a
     /// dead session's residue) — the cap-table hygiene word.
     fn cap_drop(&mut self, cap: u64) -> Result<(), u64>;
+    /// The process view (v7): how long the app behind `proc` (its
+    /// address space) has run, in `TIME_FREQ` ticks (`AS_CPU_TIME`).
+    /// The default answers 0 (a seam without the kernel's clock).
+    fn cpu_time(&mut self, proc: u64) -> u64 {
+        let _ = proc;
+        0
+    }
+    /// Clones the launcher's FS session (`fs_cap`) into a per-app FS
+    /// session (`FS_OP_CLONE_SESSION`). `Ok(Some((cap, brand)))` gives
+    /// the app its own session cap; `Ok(None)` falls back to granting
+    /// `fs_cap` directly (used by unit-test seams without FS cloning).
+    /// `handles`: the app's handle quota from its manifest (`0` = the
+    /// launcher's own; srv-fs never gives more than that).
+    fn fs_clone_session(&mut self, fs_cap: u64, handles: u32) -> Result<Option<(u64, u64)>, u64> {
+        let _ = (fs_cap, handles);
+        Ok(None)
+    }
+    /// Closes a per-app FS session (`FS_OP_END_SESSION`) and drops its
+    /// cap. Called when the app exits, faults, is killed, or its launch
+    /// or respawn is torn down.
+    fn fs_end_session(&mut self, fs_cap: u64) {
+        let _ = fs_cap;
+    }
+    /// Carves a bounded memory sub-pool for one app from `parent_pool`
+    /// (`POOL_SPLIT`). `None` falls back to direct delegation.
+    fn pool_split(&mut self, parent_pool: u64) -> Option<u64> {
+        let _ = parent_pool;
+        None
+    }
+    /// Revokes and destroys an app's sub-pool, refunding remaining pages
+    /// back to the parent pool. Must be called AFTER `task_destroy`/`task_release`.
+    fn pool_drop(&mut self, pool: u64) {
+        let _ = pool;
+    }
     /// The watch plane (v6): mints a **ticket** — a reference to the
     /// manager's private anchor, rights `TRANSFER` only, badged `id` —
     /// riding the reply (moved). Returns the cap word. The default is
@@ -260,6 +294,9 @@ pub struct LaunchAuthority {
     /// the RECEIVE side (`TASK_EXIT_BIND` wants READ on a channel
     /// target; a sender cannot carry the binding). `0` = no watches.
     pub death_ep: u64,
+    /// SRV.Auth's door (Init's grant under `PM_AUTH_BRAND`, delegable):
+    /// the source of the apps' `auth` grants. `0` = none.
+    pub auth_door: u64,
 }
 
 /// A successful launch's whole answer.
@@ -341,7 +378,7 @@ pub fn launch<S: LaunchSeam>(
     // 3. The grant plan: the manifest ∩ the conveyed caps (a
     //    declared-but-void slot refuses — the session cannot grant
     //    what it does not hold).
-    let plan = match GrantPlan::plan(&manifest, req) {
+    let plan = match GrantPlan::plan(&manifest, req, auth.auth_door) {
         Ok(plan) => plan,
         Err(crate::policy::PlanError::NoService(word)) => {
             // The detail word names which service (the dictionary's
@@ -366,15 +403,24 @@ pub fn launch<S: LaunchSeam>(
     };
 
     // 5. The endowment grants (the entry contract's consecutive
-    //    slots). From here, every failure destroys the task.
-    let abort = |seam: &mut S, proc: u64| {
+    //    slots). From here, every failure destroys the task and closes
+    //    any cloned FS session.
+    let mut app_fs_session: u64 = 0;
+    let mut app_pool: u64 = 0;
+    let abort = |seam: &mut S, proc: u64, fs_session: u64, pool: u64| {
+        if fs_session != 0 {
+            seam.fs_end_session(fs_session);
+        }
         let _ = seam.task_destroy(proc);
+        if pool != 0 {
+            seam.pool_drop(pool);
+        }
     };
 
     let service_ep = match seam.endpoint_create(APP_SERVICE_BRAND) {
         Ok(cap) => cap,
         Err(e) => {
-            abort(seam, app_proc);
+            abort(seam, app_proc, app_fs_session, app_pool);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     };
@@ -384,22 +430,45 @@ pub fn launch<S: LaunchSeam>(
     let child_self = match seam.cap_mint(app_proc, app_proc, 0) {
         Ok(cap) => cap,
         Err(e) => {
-            abort(seam, app_proc);
+            abort(seam, app_proc, app_fs_session, app_pool);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     };
     if let Err(e) = seam.endpoint_grant(app_proc, service_ep, pid) {
-        abort(seam, app_proc);
+        abort(seam, app_proc, app_fs_session, app_pool);
         return Err((permabi::PM_E_RESOURCES, e));
     }
-    if let Err(e) = seam.cap_mint(app_proc, req.caps[1], rights::DELEGATE) {
-        abort(seam, app_proc);
+    app_pool = seam.pool_split(req.caps[1]).unwrap_or(0);
+    let pool_src = if app_pool != 0 { app_pool } else { req.caps[1] };
+    if let Err(e) = seam.cap_mint(app_proc, pool_src, rights::DELEGATE) {
+        abort(seam, app_proc, app_fs_session, app_pool);
         return Err((permabi::PM_E_RESOURCES, e));
     }
     for (word, conveyed) in plan.grants[..plan.len].iter() {
         let word = word.unwrap_or("");
-        if let Err(e) = seam.endpoint_grant(app_proc, *conveyed, word_brand(word)) {
-            abort(seam, app_proc);
+        // `fs`: each app gets its own cloned FS session (`FS_OP_CLONE_SESSION`)
+        // instead of sharing the launcher's session; closed on death/respawn.
+        let (grant_cap, brand) = if word == permabi::SERVICE_FS {
+            match seam.fs_clone_session(*conveyed, manifest.fs_handles) {
+                Ok(Some((cloned_cap, _cloned_brand))) => {
+                    app_fs_session = cloned_cap;
+                    (cloned_cap, word_brand(word))
+                }
+                Ok(None) => (*conveyed, word_brand(word)),
+                Err(e) => {
+                    abort(seam, app_proc, app_fs_session, app_pool);
+                    return Err((permabi::PM_E_RESOURCES, e));
+                }
+            }
+        } else if word == permabi::SERVICE_AUTH {
+            // `auth`: each app its own brand (SRV.Auth's sessions and rate
+            // limits are per brand).
+            (*conveyed, permabi::auth_app_brand(pid))
+        } else {
+            (*conveyed, word_brand(word))
+        };
+        if let Err(e) = seam.endpoint_grant(app_proc, grant_cap, brand) {
+            abort(seam, app_proc, app_fs_session, app_pool);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     }
@@ -410,7 +479,7 @@ pub fn launch<S: LaunchSeam>(
             nomad::tranche::ROLE_TERMINAL
         };
         if let Err(detail) = seam.console_grant(app_proc, req.caps[2], role) {
-            abort(seam, app_proc);
+            abort(seam, app_proc, app_fs_session, app_pool);
             return Err((permabi::PM_E_NO_AUTHORITY, detail));
         }
     }
@@ -422,7 +491,7 @@ pub fn launch<S: LaunchSeam>(
     // and the registry gate the actual launches.
     if auth.service_ep != 0 {
         if let Err(e) = seam.manager_grant(app_proc, auth.service_ep, pid) {
-            abort(seam, app_proc);
+            abort(seam, app_proc, app_fs_session, app_pool);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     }
@@ -430,7 +499,7 @@ pub fn launch<S: LaunchSeam>(
     // opaque to the manager, one frame, the loader's ARGV_VA.
     if !blob.is_empty() {
         if let Err(e) = seam.argv_bake(app_proc, blob) {
-            abort(seam, app_proc);
+            abort(seam, app_proc, app_fs_session, app_pool);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     }
@@ -442,14 +511,14 @@ pub fn launch<S: LaunchSeam>(
     //    (the honest refusal, loudly logged by the composition).
     if auth.keeper_start != 0 {
         if let Err(e) = seam.keeper_set(app_proc, auth.keeper_start) {
-            abort(seam, app_proc);
+            abort(seam, app_proc, app_fs_session, app_pool);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     }
 
     // 7. The lift.
     if let Err(e) = seam.task_start(app_proc, entry, stack_top, arg, 0) {
-        abort(seam, app_proc);
+        abort(seam, app_proc, app_fs_session, app_pool);
         return Err((permabi::PM_E_RESOURCES, e));
     }
 
@@ -478,7 +547,7 @@ pub fn launch<S: LaunchSeam>(
     let launcher_proc = match seam.cap_mint(0, app_proc, 0) {
         Ok(cap) => cap,
         Err(e) => {
-            abort(seam, app_proc);
+            abort(seam, app_proc, app_fs_session, app_pool);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     };
@@ -492,6 +561,9 @@ pub fn launch<S: LaunchSeam>(
             proc_cap: app_proc,
             granted_mask: plan.mask,
             exit: None,
+            name: crate::registry::app_name(blob),
+            fs_session: app_fs_session,
+            app_pool,
         },
         launcher_proc,
     })

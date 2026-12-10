@@ -24,6 +24,8 @@ const NOW: u64 = 1_700_000_000_000;
 /// host twin of `RealVfs` (the same ops, the same boundary rules).
 struct FakeVfs {
     server: FsServer,
+    /// The quota `handle_quota` reports (`None`: an older server).
+    quota: Option<u64>,
 }
 
 impl FakeVfs {
@@ -32,7 +34,7 @@ impl FakeVfs {
         backends.push(Box::new(RamFs::new()));
         let mut server = FsServer::new(backends);
         server.register_session(BRAND, "root", R_ALL);
-        FakeVfs { server }
+        FakeVfs { server, quota: None }
     }
 
     /// The server's record onto the seam's own.
@@ -131,6 +133,10 @@ impl Vfs for FakeVfs {
             })
             .collect();
         Ok((out, next))
+    }
+
+    fn handle_quota(&mut self) -> Option<u64> {
+        self.quota
     }
 
     fn readlink(&mut self, handle: u64) -> Result<String, VfsError> {
@@ -489,12 +495,8 @@ fn symlinks_follow_and_bound() {
     assert_eq!(st.st_mode & 0xF000, mimoza_libposix::stat::S_IFREG);
     p.lstat("/link", &mut st).unwrap();
     assert_eq!(st.st_mode & 0xF000, mimoza_libposix::stat::S_IFLNK);
-    // O_NOFOLLOW: the link itself opens (readlink's own handle).
-    let fd = p.open("/link", O_RDONLY | O_NOFOLLOW).unwrap();
-    let mut buf = [0u8; 32];
-    let n = p.read(fd, &mut buf).unwrap();
-    assert_eq!(&buf[..n], b"/real");
-    p.close(fd).unwrap();
+    // O_NOFOLLOW on a symlink refuses ELOOP (POSIX open(2)).
+    assert_eq!(p.open("/link", O_RDONLY | O_NOFOLLOW).unwrap_err(), Errno::Loop);
     // readlink on a non-link: EINVAL.
     assert_eq!(p.readlink("/real", &mut out).unwrap_err(), Errno::InVal);
     p.unlink("/link").unwrap();
@@ -726,4 +728,39 @@ fn the_multi_page_read_and_write() {
     let mut tail = [0u8; 8];
     assert_eq!(p.read(fd, &mut tail).unwrap(), 0);
     p.close(fd).unwrap();
+}
+
+/// A small session quota: the library's wall comes first (EMFILE, the
+/// process's own word), sysconf and getrlimit say the same number.
+#[test]
+fn a_small_handle_quota_is_the_processs_own_wall() {
+    let mut vfs = FakeVfs::new();
+    vfs.quota = Some(mimoza_libposix::table::HANDLE_RESERVE + 10);
+    let mut p = Posix::with_planes(
+        vfs,
+        Rec::default(),
+        NullPlanes {
+            dev: NullDev,
+            clock: NullClock(0),
+            sleeper: NullSleeper,
+            task: NullTask,
+            mem: FakeMem::new(0),
+            thread: mimoza_libposix::thread::FakeThread::new(),
+        },
+    );
+    assert_eq!(p.sysconf(mimoza_libposix::conf::_SC_OPEN_MAX).unwrap(), 10);
+    let mut r = mimoza_libposix::conf::Rlimit { rlim_cur: 0, rlim_max: 0 };
+    p.getrlimit(mimoza_libposix::conf::RLIMIT_NOFILE, &mut r).unwrap();
+    assert_eq!((r.rlim_cur, r.rlim_max), (10, 10));
+    let mut n = 0;
+    loop {
+        match p.open(&format!("/q-{n}"), O_WRONLY | O_CREAT) {
+            Ok(_) => n += 1,
+            Err(e) => {
+                assert_eq!(e, Errno::MFile);
+                break;
+            }
+        }
+    }
+    assert_eq!(n, 7, "10 less the stdio trio");
 }

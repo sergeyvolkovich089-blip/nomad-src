@@ -217,6 +217,12 @@ pub enum IrqSpec {
     /// pin (0 = INTA … 3 = INTD), resolved against the baked routing
     /// facts at spawn time.
     Route(u8),
+    /// `<irq route="inta" optional="yes"/>` — the same pin, but a
+    /// machine without the routing fact drops the line instead of
+    /// refusing the spawn: for drivers that wire MSI/MSI-X themselves
+    /// and keep INTx only as a fallback (real boards often bake no
+    /// INTx route at all).
+    RouteIfKnown(u8),
 }
 
 /// One routing fact the loader bakes as config data (`dev.route.N`,
@@ -306,14 +312,16 @@ pub fn resolved_lines(
     let mut lines = [0u32; devabi::DRIVER_BIRTHRIGHT_IRQ_MAX];
     let mut live = 0usize;
     for irq in &manifest.irqs {
+        let route = |pin: u8| {
+            routes.iter().find(|fact| fact.ecam == ecam && fact.pin == pin).map(|fact| fact.gsi)
+        };
         let line = match irq {
             IrqSpec::Line(line) => *line,
-            IrqSpec::Route(pin) => {
-                routes
-                    .iter()
-                    .find(|fact| fact.ecam == ecam && fact.pin == *pin)
-                    .map(|fact| fact.gsi)?
-            }
+            IrqSpec::Route(pin) => route(*pin)?,
+            IrqSpec::RouteIfKnown(pin) => match route(*pin) {
+                Some(gsi) => gsi,
+                None => continue,
+            },
         };
         lines[live] = line;
         live += 1;
@@ -387,20 +395,29 @@ impl Manifest {
                 match tag {
                     "match" => rules.push(parse_match(&doc, child)?),
                     "irq" => {
-                        check_keys(&doc, child, &["line", "route"])?;
+                        check_keys(&doc, child, &["line", "route", "optional"])?;
+                        let optional = match doc.attr_opt(child, "optional")? {
+                            None | Some(b"no") => false,
+                            Some(b"yes") => true,
+                            Some(_) => return Err(ParseError("irq optional is yes or no")),
+                        };
                         if irqs.len() >= devabi::DRIVER_BIRTHRIGHT_IRQ_MAX {
                             return Err(ParseError("too many irq lines"));
                         }
                         // Exactly one of the two forms — a claim with
                         // both (or neither) is a typo, not a policy.
                         match (doc.attr_opt(child, "line")?, doc.attr_opt(child, "route")?) {
+                            (Some(_), None) if optional => {
+                                return Err(ParseError("an irq line cannot be optional"));
+                            }
                             (Some(value), None) => {
                                 // GSI lines fit 24 bits on every
                                 // machine we boot.
                                 irqs.push(IrqSpec::Line(parse_u32(value, 1 << 24)?));
                             }
                             (None, Some(value)) => {
-                                irqs.push(IrqSpec::Route(parse_pin(value)?));
+                                let pin = parse_pin(value)?;
+                                irqs.push(if optional { IrqSpec::RouteIfKnown(pin) } else { IrqSpec::Route(pin) });
                             }
                             (Some(_), Some(_)) => {
                                 return Err(ParseError("irq has both line and route"));
@@ -1265,6 +1282,28 @@ mod tests {
         .unwrap();
         assert!(resolved_lines(&m, devabi::ecam_id(0, 3, 0), &[]).is_none(),
             "the manifest claimed a routing the machine never baked");
+    }
+
+    #[test]
+    fn optional_route_drops_out_instead_of_refusing() {
+        let m = parse(
+            "<driver name=\"n\" exec=\"/n.elf\"><match bus=\"pci\" id=\"10ec:8168\"/><irq route=\"inta\" optional=\"yes\"/></driver>",
+        )
+        .unwrap();
+        assert_eq!(m.irqs, alloc::vec![IrqSpec::RouteIfKnown(0)]);
+        let (_, live) = resolved_lines(&m, devabi::ecam_id(7, 0, 0), &[]).expect("spawns without INTx");
+        assert_eq!(live, 0);
+        let facts = [RouteFact { ecam: devabi::ecam_id(7, 0, 0), pin: 0, gsi: 40 }];
+        let (lines, live) = resolved_lines(&m, devabi::ecam_id(7, 0, 0), &facts).unwrap();
+        assert_eq!(&lines[..live], &[40]);
+        assert_eq!(
+            parse("<driver name=\"n\" exec=\"/n.elf\"><match bus=\"pci\" id=\"1:1\"/><irq line=\"5\" optional=\"yes\"/></driver>"),
+            Err(ParseError("an irq line cannot be optional"))
+        );
+        assert_eq!(
+            parse("<driver name=\"n\" exec=\"/n.elf\"><match bus=\"pci\" id=\"1:1\"/><irq route=\"inta\" optional=\"maybe\"/></driver>"),
+            Err(ParseError("irq optional is yes or no"))
+        );
     }
 
     #[test]

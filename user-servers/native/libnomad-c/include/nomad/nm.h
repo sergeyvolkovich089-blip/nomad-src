@@ -112,6 +112,31 @@ void nm_session_close(struct nm_session *s);
 int nm_session_call(struct nm_session *s, const uint64_t data[4], const uint64_t caps[4], const int modes[4],
                     uint64_t reply[4], uint64_t *reply_cap);
 
+/* --- SRV.Exec, the process manager (the "psrv" door) ------------------- *
+ * Every app is born with the door; abi/permabi/src/lib.rs has the words.
+ * No libposix needed: system tools speak the protocol directly. */
+
+#define NM_PM_BRAND NM_TAG('p', 's', 'r', 'v')
+#define NM_PM_OP_KILL UINT64_C(2)
+#define NM_PM_OP_LIST UINT64_C(14)
+#define NM_PM_OP_INFO UINT64_C(15)
+#define NM_PM_LIST_ALIVE (UINT64_C(1) << 32)
+#define NM_PM_LIST_MINE (UINT64_C(1) << 33)
+#define NM_PM_INFO_CPU UINT64_C(0)
+#define NM_PM_INFO_NAME UINT64_C(1)
+
+struct nm_pm {
+    struct nm_session s;
+    uint64_t tag;
+};
+
+/* Connects over the tranche's psrv door; the ring maps at ring_va. 0, or -1. */
+int nm_pm_open(struct nm_pm *pm, uint64_t ring_va);
+void nm_pm_close(struct nm_pm *pm);
+/* One request; the reply's two words in out[2]. Returns the PM status
+ * (0 = PM_OK), or -1 on a transport failure. */
+int64_t nm_pm_call(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t arg2, uint64_t out[2]);
+
 /* --- srv-input seat0 ---------------------------------------------------- */
 
 struct nm_input_event;
@@ -151,6 +176,25 @@ size_t nm_seat_poll(struct nm_seat *seat, struct nm_input_event *out, size_t max
  * transport failure; *session gets the session id. */
 int64_t nm_auth_logon(struct nm_session *auth, const char *name, const char *pass, size_t pass_len,
                       uint64_t scratch_va, uint64_t *session);
+
+/* Same as nm_auth_logon, and also returns the user's FS session cap
+ * (from reply caps[0], or NM_VOID_CAP if srv-auth had no FS road). */
+int64_t nm_auth_logon_fs(struct nm_session *auth, const char *name, const char *pass, size_t pass_len,
+                         uint64_t scratch_va, uint64_t *session, uint64_t *fs_cap);
+
+/* --- SRV.Auth's user plane (proto/users.nidl) -------------------------- *
+ * Apps whose manifest grants service "auth" are born with SRV.Auth's
+ * door under their own brand ("au" << 48 | pid). */
+
+/* Connects over the tranche's auth door. 0, or -1. */
+int nm_users_open(struct nm_session *s, uint64_t ring_va);
+
+/* One user-plane call: data = {op, tag, a, b}; `frame` (len bytes, may be
+ * NULL) rides a fresh page that the server may fill: its content comes
+ * back into `frame` (the page is wiped either way). Returns the status,
+ * or -1 on a transport failure; out[0..1] = the reply's r0, r1. */
+int64_t nm_users_call(struct nm_session *s, uint64_t op, uint64_t a, uint64_t b, void *frame, size_t len,
+                      uint64_t scratch_va, uint64_t out[2]);
 
 #ifdef __cplusplus
 }

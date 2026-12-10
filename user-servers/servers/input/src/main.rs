@@ -182,6 +182,25 @@ fn say(tag: &[u8]) {
     nomad::log::log(&line);
 }
 
+fn say_fmt(args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    let mut buf = [0u8; 64];
+    struct W<'a>(&'a mut [u8], usize);
+    impl core::fmt::Write for W<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let b = s.as_bytes();
+            let n = b.len().min(self.0.len() - self.1);
+            self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
+            self.1 += n;
+            Ok(())
+        }
+    }
+    let mut w = W(&mut buf, 0);
+    let _ = w.write_fmt(args);
+    let len = w.1;
+    nomad::log::log(&buf[..len]);
+}
+
 fn exit(code: u64) -> ! {
     nomad::task::task_exit(code as usize);
 }
@@ -500,7 +519,7 @@ impl RealWorld {
             msg.r[2] = 0; // the tag: a NOTIFY, nobody correlates
             msg.r[3] = word;
             msg.r[4] = value as u64;
-            let _ = session.send(&msg, &[CapHandle(VOID_CAP as usize); 4]);
+            let _ = session.try_send(&msg, &[CapHandle(VOID_CAP as usize); 4]);
         }
     }
 }
@@ -792,9 +811,10 @@ impl RealWorld {
         msg.r[3] = data[2];
         msg.r[4] = data[3];
         let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
-        session
-            .call(&mut msg, &[CapHandle(VOID_CAP as usize); 4], &mut reply_caps)
-            .ok()?;
+        if let Err(e) = session.call(&mut msg, &[CapHandle(VOID_CAP as usize); 4], &mut reply_caps) {
+            say_fmt(format_args!("inp: dev_claim({}) call err {:?}", index, e));
+            return None;
+        }
         let reply = devabi::Reply::decode(
             &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]],
             &[
@@ -839,15 +859,19 @@ impl RealWorld {
             SysResult::Err(_) => return None,
         };
         let va = (DRIVER_RINGS_BASE + (self.drivers.len() as u64) * 0x2000) as usize;
-        let mut session =
-            ClientSession::connect_conveyed(
-                nomad::caps::handle_of(driver_cap),
-                nomad::caps::kind_of(driver_cap),
-                self.pool,
-                self.as_cap,
-                va,
-            )
-            .ok()?;
+        let mut session = match ClientSession::connect_conveyed(
+            nomad::caps::handle_of(driver_cap),
+            nomad::caps::kind_of(driver_cap),
+            self.pool,
+            self.as_cap,
+            va,
+        ) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = nomad::cap::cap_destroy(CapHandle(badged as usize));
+                return None;
+            }
+        };
         // OPEN_SOURCE: a NOTIFY — the op has no reply by design.
         let mut msg = MsgRegs::ZEROED;
         msg.r[1] = INPUT_OP_OPEN_SOURCE;
@@ -863,6 +887,8 @@ impl RealWorld {
             ])
             .is_err()
         {
+            let _ = nomad::cap::cap_destroy(CapHandle(badged as usize));
+            session.disconnect(self.as_cap, CapKind::Ref);
             return None;
         }
         // The driver's death takes the session with it (a later
@@ -922,7 +948,6 @@ struct Composition<'a> {
 
 impl Handler for Composition<'_> {
     fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Reply {
-        self.world.drain_outbox();
         let mut inner = InputHandler { server: &mut *self.server, world: &mut *self.world };
         let reply = match Handler::request(&mut inner, badge, data, caps) {
             Reply::Sync { r0, data, caps } if caps != [VOID_CAP; 4] => {
@@ -930,14 +955,15 @@ impl Handler for Composition<'_> {
             }
             other => other,
         };
+        self.world.drain_outbox();
         self.world.flush_wakes();
         reply
     }
 
     fn notify(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) {
-        self.world.drain_outbox();
         let mut inner = InputHandler { server: &mut *self.server, world: &mut *self.world };
         Handler::notify(&mut inner, badge, data, caps);
+        self.world.drain_outbox();
         self.world.flush_wakes();
     }
 
@@ -955,8 +981,10 @@ impl Handler for Composition<'_> {
         self.world.drain_outbox();
     }
 
-    fn disconnected(&mut self, _badge: u64) {
+    fn disconnected(&mut self, badge: u64) {
+        self.world.drop_client_ring(badge);
         self.world.drain_outbox();
+        self.world.flush_wakes();
     }
 }
 
@@ -1001,16 +1029,15 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         Err(_) => boot_fail(b"inp: dev catalog refused.....", 2),
     };
 
-    // The boot claim round: every input-class driver, one badged
-    // source each. A machine with no input devices is honest — the
-    // server stands with an empty registry and serves.
+    // The boot claim round first: a failed SUBSCRIBE call leaves a
+    // published-but-unrung frame in the dev session's ring, which would
+    // desynchronize every later CLAIM_CLASS on the same session.
     while world.claim_one() {}
     if world.claims == 0 {
         say(b"inp: no input drivers claimed");
     }
 
-    // The hot lane: subscribe to the ledger (srv-dev's SUBSCRIBE) —
-    // the doorbell's own IRQ word, `Handler::irq`'s round above.
+    // The hot lane: subscribe to the ledger (srv-dev's SUBSCRIBE).
     {
         let sub = devabi::Request {
             opcode: devabi::DEV_OP_SUBSCRIBE,
@@ -1018,11 +1045,12 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
             key: 0,
             aux: 0,
             // The subscriber's endpoint: this server's own doorbell
-            // (a sender of it — the mint the loader's grant allows).
+            // (a sender of it — the mint the loader's grant allows;
+            // TRANSFER is required to convey it over ipc_send_cap).
             fs_cap: match nomad::cap::cap_mint(
                 auth.door_mint,
                 CapKind::Ref,
-                Rights::WRITE,
+                Rights::WRITE.union(Rights::TRANSFER),
                 0,
             ) {
                 SysResult::Ok(h) => h as u64,
@@ -1038,21 +1066,31 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
             msg.r[3] = data[2];
             msg.r[4] = data[3];
             let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
-            if let Ok(_) = session.call(
+            match session.call(
                 &mut msg,
                 &[CapHandle(caps[0] as usize), CapHandle(VOID_CAP as usize),
                     CapHandle(VOID_CAP as usize), CapHandle(VOID_CAP as usize)],
                 &mut reply_caps,
             ) {
-                if msg.r[2] == devabi::DEV_OK {
-                    world.events_since = msg.r[4];
-                    say(b"inp: catalog lane subscribed");
-                } else {
-                    say(b"inp: catalog lane refused");
+                Ok(_) => {
+                    for c in reply_caps.iter().filter(|c| c.0 != VOID_CAP as usize) {
+                        let _ = nomad::cap::cap_destroy(*c);
+                    }
+                    if msg.r[2] == devabi::DEV_OK {
+                        world.events_since = msg.r[4];
+                        say(b"inp: catalog lane subscribed");
+                    } else {
+                        say_fmt(format_args!("inp: catalog lane refused: {}", msg.r[2]));
+                    }
+                }
+                Err(e) => {
+                    say_fmt(format_args!("inp: subscribe call err: {:?}", e));
                 }
             }
         }
     }
+
+
 
     // The loop over the service doorbell: clients, drivers, and the
     // catalog's wake all park here.

@@ -49,9 +49,16 @@ pub enum Plane {
     Console,
 }
 
-/// The descriptor ceiling (the `EMFILE` wall, `RLIMIT_NOFILE`): Linux's
-/// default soft limit. Slots are only spent as descriptors open.
+/// The descriptor ceiling: Linux's default soft limit and the most the
+/// table ever allows. The process's own wall (`RLIMIT_NOFILE`,
+/// [`FdTable::rlimit`]) is at most this, and less when srv-fs gave its
+/// session a smaller handle quota ([`FdTable::fit_handle_quota`]).
+/// Slots are only spent as descriptors open.
 pub const FD_MAX: usize = 1024;
+
+/// Server handles the library keeps for itself beyond the descriptors:
+/// the cwd, the walks of a path resolution, a spawn's conveyed rows.
+pub const HANDLE_RESERVE: u64 = 16;
 
 /// One file description (POSIX's own word: the row `dup` shares —
 /// the cursor's home, NOT the descriptor, which is just the table's
@@ -113,6 +120,10 @@ pub struct FdTable {
     slots: Vec<Slot>,
     descs: BTreeMap<u64, Description>,
     next_desc: u64,
+    /// `RLIMIT_NOFILE`: the soft wall new descriptors stop at, and the
+    /// hard one the soft may rise to (both `<= FD_MAX`).
+    soft: usize,
+    hard: usize,
 }
 
 impl FdTable {
@@ -120,7 +131,39 @@ impl FdTable {
     /// description id counter at 1 (0 is never a description).
     pub fn new() -> Self {
         let slots = alloc::vec![Slot::Console; 3];
-        Self { slots, descs: BTreeMap::new(), next_desc: 1 }
+        Self { slots, descs: BTreeMap::new(), next_desc: 1, soft: FD_MAX, hard: FD_MAX }
+    }
+
+    /// Fits the walls to the session's handle quota (srv-fs's
+    /// `FS_OP_SESSION_LIMITS`, read at birth): the quota less
+    /// [`HANDLE_RESERVE`], never above `FD_MAX`, never below the stdio
+    /// trio. A smaller quota means EMFILE here, before the server's own
+    /// refusal.
+    pub fn fit_handle_quota(&mut self, quota: u64) {
+        let fit = quota.saturating_sub(HANDLE_RESERVE).clamp(3, FD_MAX as u64) as usize;
+        self.soft = fit;
+        self.hard = fit;
+    }
+
+    /// `getrlimit(RLIMIT_NOFILE)`: (soft, hard).
+    pub fn rlimit(&self) -> (usize, usize) {
+        (self.soft, self.hard)
+    }
+
+    /// `setrlimit(RLIMIT_NOFILE)`: the soft wall anywhere up to the
+    /// hard one; the hard one may only come down (EPERM to raise it,
+    /// EINVAL for soft above hard). Descriptors already above a lowered
+    /// wall stay open; only new ones see it.
+    pub fn set_rlimit(&mut self, soft: u64, hard: u64) -> Result<(), crate::Errno> {
+        if soft > hard {
+            return Err(crate::Errno::InVal);
+        }
+        if hard > self.hard as u64 {
+            return Err(crate::Errno::Perm);
+        }
+        self.soft = soft as usize;
+        self.hard = hard as usize;
+        Ok(())
     }
 
     /// One past the highest slot ever touched (every fd `>=` this is
@@ -156,7 +199,7 @@ impl FdTable {
 
     /// The lowest free descriptor `>= min` below the ceiling.
     fn free_from(&self, min: usize) -> Option<usize> {
-        (min..FD_MAX).find(|&i| self.slot(i) == Slot::Free)
+        (min..self.soft).find(|&i| self.slot(i) == Slot::Free)
     }
 
     /// `dup`'s slot: the lowest free index naming THE SAME description
@@ -178,31 +221,25 @@ impl FdTable {
     }
 
     /// `dup2`'s slot: `new` names `fd`'s row — any index, the stdio
-    /// trio included (`cmd > file` is `dup2(file, 1)`); the old target
-    /// retires silently.
-    pub fn dup2(&mut self, fd: usize, new: usize) -> Result<(), crate::Errno> {
+    /// trio included (`cmd > file` is `dup2(file, 1)`); if `new` was
+    /// the last descriptor of its previous description, that retired
+    /// `Description` is returned so the caller can close its backend
+    /// handle.
+    pub fn dup2(&mut self, fd: usize, new: usize) -> Result<Option<Description>, crate::Errno> {
         let slot = self.open_slot(fd)?;
         if new == fd {
-            return Ok(());
+            return Ok(None);
         }
-        if new >= FD_MAX {
+        if new >= self.soft {
             return Err(crate::Errno::BadF);
         }
-        // The target's own row retires first: if `new` was the last
-        // descriptor of its description, that row dies right here
-        // (the caller cannot send the server CLOSE for it — the fd
-        // number is gone, POSIX's own silent-replace word; the
-        // server's fid survives until process death, the documented
-        // dup2 cost of this v1).
         let old = match self.slot(new) {
             Slot::File(old_id) => Some(old_id),
             _ => None,
         };
         *self.at(new) = slot;
-        if let Some(old_id) = old {
-            let _ = self.gc_desc(old_id);
-        }
-        Ok(())
+        let retired = old.and_then(|old_id| self.gc_desc_row(old_id));
+        Ok(retired)
     }
 
     /// The slot an open descriptor holds (`EBADF` when free).
@@ -329,10 +366,16 @@ impl FdTable {
     /// to send the CLOSE): its handle, or `None` if a `dup`'d sibling
     /// keeps the row alive.
     fn gc_desc(&mut self, id: u64) -> Option<u64> {
+        self.gc_desc_row(id).map(|d| d.handle)
+    }
+
+    /// Retire description `id` if no slot names it, returning the whole
+    /// retired `Description`.
+    fn gc_desc_row(&mut self, id: u64) -> Option<Description> {
         if self.slots.iter().any(|s| *s == Slot::File(id)) {
             return None;
         }
-        self.descs.remove(&id).map(|d| d.handle)
+        self.descs.remove(&id)
     }
 
     /// How many descriptors are open (the `/proc/self/status` page's
@@ -392,6 +435,32 @@ mod tests {
             assert!(t.alloc(d(i as u64)).is_ok());
         }
         assert_eq!(t.alloc(d(99)).unwrap_err(), crate::Errno::MFile);
+    }
+
+    /// The session's handle quota sets the wall: quota less the
+    /// library's reserve, capped at FD_MAX; setrlimit moves the soft
+    /// wall under the hard one and may only lower the hard one.
+    #[test]
+    fn the_handle_quota_fits_the_wall_and_setrlimit_moves_it() {
+        let mut t = FdTable::new();
+        t.fit_handle_quota(4096);
+        assert_eq!(t.rlimit(), (FD_MAX, FD_MAX));
+        t.fit_handle_quota(HANDLE_RESERVE + 8);
+        assert_eq!(t.rlimit(), (8, 8));
+        for i in 0..5 {
+            assert!(t.alloc(d(i)).is_ok());
+        }
+        assert_eq!(t.alloc(d(9)).unwrap_err(), crate::Errno::MFile);
+        assert_eq!(t.dup2(3, 8).unwrap_err(), crate::Errno::BadF);
+        assert_eq!(t.set_rlimit(9, 9).unwrap_err(), crate::Errno::Perm);
+        assert_eq!(t.set_rlimit(8, 6).unwrap_err(), crate::Errno::InVal);
+        t.set_rlimit(4, 8).unwrap();
+        t.free(3).unwrap();
+        assert_eq!(t.alloc(d(10)).unwrap(), 3);
+        assert_eq!(t.alloc(d(11)).unwrap_err(), crate::Errno::MFile);
+        // Never below the stdio trio.
+        t.fit_handle_quota(0);
+        assert_eq!(t.rlimit(), (3, 3));
     }
 
     /// dup: one row, two indexes — the cursor set through one is seen

@@ -27,17 +27,24 @@ SECTIONS {
     /* Секции выровнены на страницу 4К: контракт загрузчика проверяет
        p_paddr/p_vaddr % 4096 == 0 и mem_pages = ceil(memsz/4096) точен. */
     .text : ALIGN(4096) {
+        __text_start = .;
         /* Входные точки — контракт загрузчика, gc-sections их не режет. */
         KEEP(*(.text.__kstart))
         KEEP(*(.text.__ap_kstart))
         *(.text .text.*)
+        . = ALIGN(4096);
+        __text_end = .;
     } > RAM AT> PHYS
 
     .rodata : ALIGN(4096) {
+        __rodata_start = .;
         *(.rodata .rodata.*)
+        . = ALIGN(4096);
+        __rodata_end = .;
     } > RAM AT> PHYS
 
     .data : ALIGN(4096) {
+        __data_start = .;
         *(.data .data.*)
         /* GOT/RELRO-части lld добавляет сам — обязаны лечь ДО .bss,
            иначе p_filesz накрывает NOBITS-дыру и .bss перестаёт быть
@@ -54,7 +61,9 @@ SECTIONS {
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
-        . = ALIGN(16);
+        . = ALIGN(4096);
+        __boot_stack_guard = .;
+        . += 0x1000;
         __boot_stack_bottom = .;
         /* Шаг 15 (полигон QEMU): крлин-кадр kmain в release достигает
            ~148 КиБ (инлайн format/конструкторов таблиц) — 16 КиБ

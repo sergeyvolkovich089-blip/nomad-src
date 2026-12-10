@@ -85,6 +85,69 @@ pub mod layout {
     pub const WINDOW_BASE: u64 = 0x0000_0003_0000_0000;
     /// The window frontier's ceiling.
     pub const WINDOW_CEILING: u64 = 0x0000_0003_1000_0000;
+
+    /// ASLR (2026-12-10), apps under SRV.Exec: a PIE image's base lies
+    /// in `[ASLR_IMAGE_LO, ASLR_IMAGE_HI)` at 64 KiB steps (2^27 slots,
+    /// 8 TiB; an image up to 4 GiB never reaches the stack range).
+    pub const ASLR_IMAGE_LO: u64 = 0x0000_1000_0000_0000;
+    /// The image range's end.
+    pub const ASLR_IMAGE_HI: u64 = 0x0000_1800_0000_0000;
+    /// The main stack's top lies in `[ASLR_STACK_LO, ASLR_STACK_LO +
+    /// 2 TiB)` at page steps (2^29 slots) inside `[25 TiB, 27 TiB)` —
+    /// strictly above `ASLR_IMAGE_HI` (24 TiB) and strictly below
+    /// `0x2000_0000_0000` (32 TiB: `gio-device`, `libshared`, `disk`,
+    /// `wayland`, `libposix`).
+    pub const ASLR_STACK_LO: u64 = 0x0000_1900_0010_0000;
+
+    /// The randomized placement: `(image base, stack top)` from one
+    /// random word (low 27 bits the image slot, the next 29 the stack).
+    pub const fn aslr(random: u64) -> (u64, u64) {
+        let image = ASLR_IMAGE_LO + (random & ((1 << 27) - 1)) * 0x1_0000;
+        let stack = ASLR_STACK_LO + ((random >> 27) & ((1 << 29) - 1)) * 0x1000;
+        (image, stack)
+    }
+
+    /// ASLR for the main thread's TLS region: 2^28 page-aligned slots
+    /// (1 TiB span in `[28 TiB, 29 TiB)` — disjoint from image, stack,
+    /// rings, `gio-device`, `libshared`, `libc` and `libmalloc`).
+    pub const ASLR_TLS_LO: u64 = 0x0000_1C00_0000_0000;
+
+    /// Randomized main-thread TLS region VA.
+    pub const fn aslr_tls(random: u64) -> u64 {
+        ASLR_TLS_LO + (random & ((1 << 28) - 1)) * 0x1000
+    }
+
+    /// ASLR for server session-ring windows: 256 MiB window placed at
+    /// 64 KiB granularity in `[30 TiB, 31 TiB)` (2^24 slots — strictly
+    /// below `0x2000_0000_0000` so no server window can collide).
+    pub const ASLR_RING_LO: u64 = 0x0000_1E00_0000_0000;
+    pub const ASLR_RING_SPAN: u64 = 0x0000_0000_1000_0000; // 256 MiB
+
+    /// Randomized `(window_base, window_ceiling)` for `ServerLoop` session rings.
+    pub const fn aslr_ring_window(random: u64) -> (u64, u64) {
+        let base = ASLR_RING_LO + (random & ((1 << 24) - 1)) * 0x1_0000;
+        (base, base + ASLR_RING_SPAN)
+    }
+}
+
+/// Optional randomized stack/TLS placement and RELRO range for [`Loader::spawn_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub stack_top: u64,
+    pub tls_region: u64,
+    /// Page-aligned `[start, end)` in the child's VA space to seal read-only
+    /// (`PT_GNU_RELRO`) after segment relocations.
+    pub relro: Option<(u64, u64)>,
+}
+
+impl Placement {
+    pub const fn fixed() -> Self {
+        Self {
+            stack_top: layout::STACK_TOP,
+            tls_region: stls::MAIN_REGION_VA,
+            relro: None,
+        }
+    }
 }
 
 /// One `PT_LOAD` segment, already validated (page-aligned vaddr and
@@ -206,6 +269,11 @@ pub trait LoaderSys {
     ) -> Result<(), u32>;
     /// `TASK_START(ctx)`.
     fn task_start(&mut self, ctx: CapHandle) -> Result<(), u32>;
+    /// `MEM_PROTECT(as_cap, va, len, rights)` — used to seal `PT_GNU_RELRO`
+    /// read-only after relocations. Default no-op for minimal test seams.
+    fn mem_protect(&mut self, _as_cap: CapHandle, _va: u64, _len: u64, _rights: Rights) -> Result<(), u32> {
+        Ok(())
+    }
 }
 
 /// The loader: drives a [`SpawnPlan`] through a [`LoaderSys`].
@@ -341,6 +409,7 @@ impl<'a> Loader<'a> {
         tls: Option<&TlsImage>,
         image: &[u8],
         image_base: u64,
+        tls_region: u64,
     ) -> Result<u64, SpawnError> {
         let t = tls.map(|x| x.template).unwrap_or(Template::NONE);
         let len = t.region_len().next_multiple_of(0x1000);
@@ -351,8 +420,8 @@ impl<'a> Loader<'a> {
             None => &[][..],
         };
         let mut tp = 0;
-        self.install_piece(as_cap, stls::MAIN_REGION_VA, len, Rights::READ.union(Rights::WRITE), |dst| {
-            tp = stls::fill_region(dst, stls::MAIN_REGION_VA, &t, init).map_err(|_| SpawnError::BadPlan)?;
+        self.install_piece(as_cap, tls_region, len, Rights::READ.union(Rights::WRITE), |dst| {
+            tp = stls::fill_region(dst, tls_region, &t, init).map_err(|_| SpawnError::BadPlan)?;
             if t.filesz != 0 {
                 // Pointers in `.tdata` initializers carry RELATIVE records
                 // at the template's own VA: the same pass as its segment.
@@ -364,11 +433,20 @@ impl<'a> Loader<'a> {
         Ok(tp)
     }
 
-    /// Spawns one module. The image's bytes are the loader's own
-    /// (a mapped module window); `image_base` is the VA the segments'
-    /// `p_vaddr` values are relative to in that window (segments may
-    /// carry absolute vaddrs — the plan's business).
+    /// Spawns one module at the fixed stack/TLS layout.
     pub fn spawn(&mut self, plan: &SpawnPlan, image: &[u8], image_base: u64) -> Result<Spawned, SpawnError> {
+        self.spawn_with(plan, image, image_base, Placement::fixed())
+    }
+
+    /// Spawns one module with explicit stack/TLS placement (ASLR) and optional
+    /// `PT_GNU_RELRO` sealing.
+    pub fn spawn_with(
+        &mut self,
+        plan: &SpawnPlan,
+        image: &[u8],
+        image_base: u64,
+        placement: Placement,
+    ) -> Result<Spawned, SpawnError> {
         // Plan validation: at least one segment, ascending
         // non-overlapping page-aligned vaddrs, entry inside an
         // executable segment.
@@ -409,18 +487,29 @@ impl<'a> Loader<'a> {
             image_end = image_end.max(seg.vaddr + (seg.memsz + 0xFFF) / 0x1000 * 0x1000);
         }
 
+        // Seal PT_GNU_RELRO read-only after segment relocations.
+        if let Some((start, end)) = placement.relro
+            && end > start
+            && start & 0xFFF == 0
+            && end & 0xFFF == 0
+        {
+            self.sys
+                .mem_protect(as_cap, start, end - start, Rights::READ)
+                .map_err(SpawnError::Kernel)?;
+        }
+
         // The stack: zeroed pages straight into the child, RW.
         self.sys
             .anon_into_child(
                 as_cap,
-                layout::STACK_TOP - layout::STACK_BYTES,
+                placement.stack_top - layout::STACK_BYTES,
                 layout::STACK_BYTES,
                 Rights::READ.union(Rights::WRITE),
             )
             .map_err(SpawnError::Kernel)?;
 
         // The main thread's TLS region (every child: `fs:[0]` valid).
-        let tp = self.install_tls(as_cap, plan.tls.as_ref(), image, image_base)?;
+        let tp = self.install_tls(as_cap, plan.tls.as_ref(), image, image_base, placement.tls_region)?;
         let tls_entry = stls::tranche_entry(&plan.tls.map(|x| x.template).unwrap_or(Template::NONE));
 
         // The boot tranche: bake the grants into a page, map it RO.
@@ -476,7 +565,7 @@ impl<'a> Loader<'a> {
             .task_ctx_regs(
                 ctx,
                 plan.entry,
-                layout::STACK_TOP,
+                placement.stack_top,
                 layout::TRANCHE_VA,
                 self_as_handle,
             )
@@ -715,6 +804,27 @@ pub const fn order_for(pages: u64) -> usize {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    #[test]
+    fn aslr_stays_inside_its_ranges() {
+        for r in [0u64, u64::MAX, 0x1234_5678_9abc_def0, 1 << 27, (1 << 27) - 1] {
+            let (image, stack) = layout::aslr(r);
+            assert!(image >= layout::ASLR_IMAGE_LO && image % 0x1_0000 == 0);
+            // A 4 GiB image still ends below the image range's end.
+            assert!(image < layout::ASLR_IMAGE_HI);
+            assert!(image + (4 << 30) < layout::ASLR_STACK_LO - layout::STACK_BYTES);
+            assert!(stack >= layout::ASLR_STACK_LO && stack % 0x1000 == 0);
+            assert!(stack < layout::ASLR_STACK_LO + (2 << 40));
+            // Strictly below 32 TiB (gio-device, libshared, disk, wayland, libposix).
+            assert!(stack < 0x0000_1C00_0000_0000);
+            let tls = layout::aslr_tls(r);
+            assert!(tls >= layout::ASLR_TLS_LO && tls < 0x0000_1E00_0000_0000);
+            let (rlo, rhi) = layout::aslr_ring_window(r);
+            assert!(rlo >= layout::ASLR_RING_LO && rhi <= 0x0000_2000_0000_0000);
+        }
+        assert_ne!(layout::aslr(1), layout::aslr(2));
+        assert_ne!(layout::aslr(1).1, layout::aslr(1 | 1 << 27).1);
+    }
 
     /// The recording fake: every effect lands in a log the tests read
     /// back (the srv-init SpawnSeam discipline, carried over).

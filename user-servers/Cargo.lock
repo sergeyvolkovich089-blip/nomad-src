@@ -156,6 +156,7 @@ name = "build-bundle"
 version = "0.1.0"
 dependencies = [
  "boot-protocol",
+ "mimoza-bootpak",
 ]
 
 [[package]]
@@ -889,6 +890,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libcompose"
+version = "0.1.0"
+
+[[package]]
 name = "libdevice"
 version = "0.1.0"
 dependencies = [
@@ -968,7 +973,15 @@ name = "mimoza-authrabi"
 version = "0.1.0"
 
 [[package]]
+name = "mimoza-bootpak"
+version = "0.1.0"
+
+[[package]]
 name = "mimoza-devabi"
+version = "0.1.0"
+
+[[package]]
+name = "mimoza-displayabi"
 version = "0.1.0"
 
 [[package]]
@@ -1033,6 +1046,7 @@ dependencies = [
  "libnomad",
  "libshared",
  "mimoza-libmalloc",
+ "wayland-c",
 ]
 
 [[package]]
@@ -1059,6 +1073,7 @@ dependencies = [
  "libshared",
  "mimoza-libmalloc",
  "mimoza-libposix",
+ "wayland-c",
 ]
 
 [[package]]
@@ -1445,6 +1460,7 @@ dependencies = [
  "mimoza-authabi",
  "mimoza-authrabi",
  "mimoza-devabi",
+ "mimoza-fs",
  "mimoza-gio",
  "mimoza-krbabi",
  "mimoza-libmalloc",
@@ -1472,6 +1488,15 @@ dependencies = [
  "mimoza-timerabi",
  "sha2",
  "spin",
+]
+
+[[package]]
+name = "srv-display"
+version = "0.1.0"
+dependencies = [
+ "libnomad",
+ "mimoza-displayabi",
+ "mimoza-libmalloc",
 ]
 
 [[package]]
@@ -1517,6 +1542,7 @@ dependencies = [
  "boot-protocol",
  "libnomad",
  "mimoza-authabi",
+ "mimoza-bootpak",
  "mimoza-devabi",
  "mimoza-fs",
  "mimoza-gio",
@@ -1752,6 +1778,14 @@ dependencies = [
  "safe-mmio",
  "thiserror",
  "zerocopy",
+]
+
+[[package]]
+name = "wayland-c"
+version = "0.1.0"
+dependencies = [
+ "libnomad",
+ "libwayland",
 ]
 
 [[package]]

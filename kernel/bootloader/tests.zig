@@ -5,6 +5,7 @@
 
 test {
     _ = @import("core/bootinfo.zig");
+    _ = @import("core/bootpak.zig");
     _ = @import("core/contracts/log.zig");
     _ = @import("core/contracts/firmware.zig");
     _ = @import("core/contracts/policy.zig");

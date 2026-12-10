@@ -305,3 +305,30 @@ fn many_clients_share_one_listener() {
     sorted.dedup();
     assert_eq!(sorted.len(), 5, "distinct badges, distinct clients");
 }
+
+#[test]
+fn shm_pools_check_sizes_against_the_kernel() {
+    use crate::shm::{ShmBuffer, ShmPool};
+    let k = HostKernel::new();
+    let mut client = k.link();
+    let mut server = k.link();
+    // A two-page frame handed to the "compositor".
+    let frame = client.alloc_frame(1).unwrap();
+    let theirs = k.give(&client, frame, &server);
+    assert!(ShmPool::open(&mut server, theirs, 3 * 4096).is_err(), "bigger than the frame");
+    let frame = client.alloc_frame(1).unwrap();
+    let theirs = k.give(&client, frame, &server);
+    let mut pool = ShmPool::open(&mut server, theirs, 4096).unwrap();
+    let ok = ShmBuffer { offset: 0, width: 32, height: 32, stride: 128, format: 1 };
+    assert_eq!(pool.check_buffer(&ok), Ok(()));
+    let tall = ShmBuffer { height: 33, ..ok };
+    assert!(pool.check_buffer(&tall).is_err(), "past the declared size");
+    assert!(pool.resize(2048).is_err(), "pools never shrink");
+    assert_eq!(pool.resize(8192), Ok(()));
+    assert_eq!(pool.check_buffer(&tall), Ok(()));
+    assert!(pool.resize(8193).is_err(), "never past the frame");
+    assert!(pool.check_buffer(&ShmBuffer { stride: 64, ..ok }).is_err(), "stride below the width");
+    assert!(pool.check_buffer(&ShmBuffer { format: 0x1234, ..ok }).is_err(), "unknown format");
+    pool.close(&mut server);
+    let _ = &mut client;
+}

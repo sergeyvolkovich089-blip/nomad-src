@@ -72,18 +72,26 @@ impl FrameBudget {
 pub struct UserFrames {
     pager: &'static SystemPager,
     budget: FrameBudget,
+    /// Весь пользовательский бюджет на старте (CPU_STATS: память).
+    total: usize,
 }
 
 impl UserFrames {
     /// `watermark_frames` — неснижаемый остаток, зарезервированный за кучей ядра.
     pub fn new(pager: &'static SystemPager, watermark_frames: usize) -> Self {
+        let total = pager.total_frames().saturating_sub(watermark_frames);
         let budget = FrameBudget::new(pager.total_frames(), watermark_frames);
-        Self { pager, budget }
+        Self { pager, budget, total }
     }
 
     /// Остаток пользовательского бюджета в кадрах.
     pub fn available(&self) -> usize {
         self.budget.available()
+    }
+
+    /// Весь пользовательский бюджет (кадры): `available` от него — занятое.
+    pub fn total(&self) -> usize {
+        self.total
     }
 }
 

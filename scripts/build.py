@@ -19,11 +19,15 @@ KERNEL_ELF = KERNEL / "target" / TARGET / "release" / "nomad_kernel"
 def build_userspace(guest, env):
     env = {**env, "CARGO_TARGET_DIR": str(USERSPACE / "target")}
     run(["cargo", "run", "-p", "build-bundle", "--", guest, "--release"], USERSPACE, env)
-    return require_file(USERSPACE / "target" / TARGET / "release" / "srv-init")
+    init = require_file(USERSPACE / "target" / TARGET / "release" / "srv-init")
+    # The servers ride the boot pack (/nomad/boot.pak), not init.
+    images = "a" if guest == "toolchain" else guest
+    pack = require_file(USERSPACE / "servers" / "init" / "images" / images / "boot.pak")
+    return init, pack
 
 
 def build_image(guest, env):
-    init = build_userspace(guest, env) if guest != "synthetic" else None
+    init, pack = build_userspace(guest, env) if guest != "synthetic" else (None, None)
     kernel = build_kernel(env)
     run(["zig", "build", "image-tools"], BOOTLOADER, env)
     tools = BOOTLOADER / "zig-out" / "bin"
@@ -39,7 +43,7 @@ def build_image(guest, env):
         run(["objcopy", "--strip-debug", symbols, payload])
         command = [tools / "mkimage", stage / "esp.img", tools / "BOOTX64.efi", payload]
         if init is not None:
-            command.append(init)
+            command += [init, pack]
         run(command)
         payload.unlink()
         stage.rename(result)

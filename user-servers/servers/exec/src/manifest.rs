@@ -1,7 +1,7 @@
 //! The app manifest — the sidecar's text half, parsed fail-closed.
 //!
 //! The grammar is a **fixed shape**, far tighter than the dev plane's
-//! XML subset: one root, two child types, four attribute names total.
+//! XML subset: one root, two child types, five attribute names total.
 //! The parser *is* the whitelist — every byte outside the grammar's
 //! alphabet refuses, so the XML attack surface (DOCTYPE, entities,
 //! character references, CDATA) is unreachable by construction, not
@@ -23,7 +23,11 @@
 //! * `grant` (0..=8): `service` — one word of the closed dictionary
 //!   (`fs`/`net`/`timer`, [`permabi`]'s `service_slot`/`service_right`
 //!   the spelling's meaning); duplicates refuse (a doubled grant is a
-//!   lie about the app's shape);
+//!   lie about the app's shape). The `fs` grant alone may carry
+//!   `handles="N"` after `service`: the app's FS handle quota, decimal
+//!   1..=[`HANDLES_MAX`] without leading zeros (srv-fs cuts it to the
+//!   launcher's own; libposix's `RLIMIT_NOFILE` follows it). Absent:
+//!   the launcher's quota;
 //! * `lib` (0..=16): `name` — the same name shape as the root's, then
 //!   `pin` — exactly 64 lowercase hex digits, **the content address**
 //!   (the SHA-256 the linker verifies the shared object against; the
@@ -53,6 +57,9 @@ pub const NAME_MAX: usize = 31;
 // No GRANTS_MAX / LIBS_MAX (2026-12-08; they were 8 and 16): a grant
 // is a dictionary bit and a doubled one refuses, so the dictionary is
 // the bound; libs are bounded by the one-page sidecar itself.
+/// The largest `handles` word a manifest may write (srv-fs's own
+/// per-session ceiling).
+pub const HANDLES_MAX: u32 = 65_536;
 /// The content address's byte width (SHA-256).
 pub const PIN_BYTES: usize = 32;
 /// The content address's text width (lowercase hex).
@@ -90,6 +97,9 @@ pub struct Manifest {
     /// The declared libraries (the manifest's own order).
     pub libs: alloc::vec::Vec<LibPin>,
     pub lib_count: usize,
+    /// The `fs` grant's `handles` word (`0`: absent — the launcher's
+    /// quota).
+    pub fs_handles: u32,
 }
 
 impl Manifest {
@@ -100,13 +110,14 @@ impl Manifest {
 
     /// The declared services in dictionary order (`fs`, `net`,
     /// `timer`) — the birthright's grant order.
-    pub fn services(&self) -> [Option<&'static str>; 3] {
-        let mut out = [None; 3];
+    pub fn services(&self) -> [Option<&'static str>; 4] {
+        let mut out = [None; 4];
         let mut at = 0;
         for (word, bit) in [
             (permabi::SERVICE_FS, permabi::RIGHT_FS),
             (permabi::SERVICE_NET, permabi::RIGHT_NET),
             (permabi::SERVICE_TIMER, permabi::RIGHT_TIMER),
+            (permabi::SERVICE_AUTH, permabi::RIGHT_AUTH),
         ] {
             if self.rights & bit != 0 {
                 out[at] = Some(word);
@@ -181,6 +192,7 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
     let mut rights = 0u64;
     let mut libs = alloc::vec::Vec::new();
     let mut lib_count = 0usize;
+    let mut fs_handles = 0u32;
 
     // The root's open tag: `<app name="…">`.
     rest = skip_ws(rest);
@@ -213,6 +225,16 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
             return Err(ParseError("grant: a doubled grant refuses"));
         }
         rights |= bit;
+        let mut after = after;
+        let spaced = skip_ws(after);
+        if spaced.len() < after.len() && spaced.starts_with(b"handles") {
+            if bit != permabi::RIGHT_FS {
+                return Err(ParseError("grant: handles belongs to the fs grant"));
+            }
+            let (value, tail) = attr(spaced, b"handles")?;
+            fs_handles = handles_word(value)?;
+            after = tail;
+        }
         rest = self_close(after)?;
     }
 
@@ -224,7 +246,20 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
     if name_len == 0 {
         return Err(ParseError("app: the name is required"));
     }
-    Ok(Manifest { name, name_len, rights, libs, lib_count })
+    Ok(Manifest { name, name_len, rights, libs, lib_count, fs_handles })
+}
+
+/// The `handles` word: decimal, no sign, no leading zero, 1..=HANDLES_MAX.
+fn handles_word(value: &[u8]) -> Result<u32, ParseError> {
+    const BAD: ParseError = ParseError("grant: handles is a count 1..=65536");
+    if value.is_empty() || value.len() > 5 || value[0] == b'0' || !value.iter().all(u8::is_ascii_digit) {
+        return Err(BAD);
+    }
+    let n = value.iter().fold(0u32, |n, &d| n * 10 + u32::from(d - b'0'));
+    if n > HANDLES_MAX {
+        return Err(BAD);
+    }
+    Ok(n)
 }
 
 /// Whether `<lib` opens the lib element (the tag name must end at a
@@ -345,7 +380,7 @@ mod tests {
         assert_eq!(m.rights, permabi::RIGHT_FS | permabi::RIGHT_TIMER);
         assert_eq!(
             m.services(),
-            [Some(permabi::SERVICE_FS), Some(permabi::SERVICE_TIMER), None]
+            [Some(permabi::SERVICE_FS), Some(permabi::SERVICE_TIMER), None, None]
         );
         // No lib refs: the empty library set is the legal default.
         assert_eq!(m.lib_count, 0);
@@ -372,6 +407,26 @@ mod tests {
         assert_eq!(m.libs[1].name(), b"libpng");
         assert_eq!(m.libs[1].pin[0], 0x01);
         assert_eq!(m.libs[1].pin[PIN_BYTES - 1], 0x20);
+    }
+
+    #[test]
+    fn the_fs_grant_carries_a_handle_quota() {
+        let m = parse(b"<app name=\"a\"><grant service=\"fs\" handles=\"256\"/><grant service=\"timer\"/></app>").unwrap();
+        assert_eq!(m.fs_handles, 256);
+        assert_eq!(parse(b"<app name=\"a\"><grant service=\"fs\"/></app>").unwrap().fs_handles, 0);
+        assert_eq!(parse(b"<app name=\"a\"><grant service=\"fs\" handles=\"65536\" /></app>").unwrap().fs_handles, 65536);
+        for bad in [
+            &b"<app name=\"a\"><grant service=\"timer\" handles=\"8\"/></app>"[..],
+            b"<app name=\"a\"><grant service=\"fs\" handles=\"0\"/></app>",
+            b"<app name=\"a\"><grant service=\"fs\" handles=\"010\"/></app>",
+            b"<app name=\"a\"><grant service=\"fs\" handles=\"65537\"/></app>",
+            b"<app name=\"a\"><grant service=\"fs\" handles=\"-1\"/></app>",
+            b"<app name=\"a\"><grant service=\"fs\" handles=\"\"/></app>",
+            b"<app name=\"a\"><grant service=\"fs\"handles=\"8\"/></app>",
+            b"<app name=\"a\"><grant service=\"fs\" handles=\"8\" handles=\"9\"/></app>",
+        ] {
+            assert!(parse(bad).is_err(), "{}", core::str::from_utf8(bad).unwrap());
+        }
     }
 
     #[test]

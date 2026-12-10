@@ -267,6 +267,7 @@ fn futex_wait_with_deadline_and_timer_parks() {
         oneshot: timer,
         now: mock_now,
         freq: mock_freq,
+        cpu_stats: |_| None,
     };
 
     let c = setup();

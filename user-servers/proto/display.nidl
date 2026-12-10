@@ -1,0 +1,171 @@
+/// SRV.Display, the display class server (DISPLAY.md): outputs, modes,
+/// server-owned scanout buffers and PRESENT. The master client is the
+/// graphical session's compositor (a Wayland server). It allocates
+/// buffers here, composes into them and presents them on the output.
+/// lwsyslogin, the recovery console, does not use this server. It
+/// draws straight into the boot framebuffer.
+///
+/// **Roles.** The badge of the service cap names the caller: the low 32
+/// bits are the role's brand, the high 32 bits tell apart the clients
+/// a broker minted the same brand for. A cap whose brand is
+/// MASTER_BRAND may change what the output shows (PRESENT). Any holder
+/// of the service endpoint may read the output's state and allocate
+/// buffers. Buffers belong to the whole badge that created them, and
+/// another badge's buffer ids answer E_BAD_BUFFER. When the badge's
+/// last connection goes, its buffers are freed.
+///
+/// **Buffers.** The server owns every buffer's memory, so a client
+/// cannot pull pages out from under a scanout or a copy. The client
+/// gets references (READ | WRITE | MAP) to the buffer's **pieces**.
+/// These are frames of `1 << piece_order` pages each (the last one
+/// may be smaller). The client maps piece `i` at
+/// `base + i * (4096 << piece_order)` and sees one linear image:
+/// `pitch` pixels per row, 4 bytes per pixel, rows top to bottom.
+/// One frame of the kernel holds at most 4 MiB. A full-HD image does
+/// not fit in one, so pieces are the rule, not an exception.
+/// BUF_DESTROY revokes every reference and every mapping of the pieces.
+///
+/// **Revisions.** GET_INFO answers the device instance generation and
+/// the configuration revision. PRESENT names the revision it was drawn
+/// for. A mismatch is E_STALE: the client re-reads GET_INFO. A restart
+/// of the server or a device reset changes the generation. Every buffer
+/// id of the old generation is then dead.
+///
+/// **Words.** A size word is `width | height << 32`. A rectangle word
+/// is `x | y << 16 | w << 32 | h << 48` in pixels; zero means the whole
+/// buffer.
+///
+/// Versions only add opcodes and statuses.
+protocol display version 1;
+prefix DISPLAY;
+out rust "abi/displayabi/src/proto.rs";
+out c "include/nomad/proto/display.h";
+
+/// The brand of an ordinary client's service cap.
+const SERVICE_BRAND: u64 = tag("dsrv");
+/// The brand of the master's service cap. Only srv-init mints it,
+/// for the graphical session's compositor.
+const MASTER_BRAND: u64 = tag("dmst");
+
+/// 32-bit pixels, blue in the lowest byte (`B, G, R, X` in memory).
+const FORMAT_XRGB8888: u64 = 1;
+/// 32-bit pixels, red in the lowest byte (`R, G, B, X` in memory).
+const FORMAT_XBGR8888: u64 = 2;
+
+/// The largest piece: 512 pages (2 MiB, one large leaf when aligned).
+const PIECE_ORDER_MAX: u64 = 9;
+/// The smallest piece the server falls back to on a fragmented pool.
+const PIECE_ORDER_MIN: u64 = 4;
+/// The widest and tallest buffer, in pixels.
+const DIMENSION_MAX: u64 = 8192;
+/// The buffer rows' alignment, in pixels (64 bytes, one cache line).
+const PITCH_ALIGN: u64 = 16;
+/// The buffers one identity may hold at once.
+const BUFFERS_MAX: u64 = 16;
+/// The bytes of buffer memory one identity may hold at once (128 MiB).
+const BYTES_MAX: u64 = 134217728;
+
+/// The output capability bits of GET_INFO.
+/// PRESENT completes before its reply: the image is on the output (or
+/// in the copy the output scans) when the call returns, and the buffer
+/// is free for the next frame.
+const FEATURE_PRESENT_SYNC: u64 = 1;
+/// The caller holds the master role.
+const FEATURE_MASTER: u64 = 2;
+
+/// Success.
+status OK = 0;
+/// The opcode is not one this server speaks.
+status E_BAD_OPCODE = 1;
+/// The caller's role does not allow the operation (a PRESENT without
+/// the master role).
+status E_DENIED = 2;
+/// A malformed argument: a zero or too large size, a rectangle outside
+/// the buffer, an unknown format.
+status E_BAD_ARG = 3;
+/// The buffer id names no live buffer of this caller.
+status E_BAD_BUFFER = 4;
+/// The request was built for another configuration revision or device
+/// generation. Re-read GET_INFO.
+status E_STALE = 5;
+/// The caller's buffer count or byte budget is spent.
+status E_LIMIT = 6;
+/// The memory pool refused the allocation.
+status E_NO_MEMORY = 7;
+/// The output is changing state; retry later.
+status E_BUSY = 8;
+/// The backend cannot do this (a format other than the output's).
+status E_NOT_SUPPORTED = 9;
+
+/// The output's state: its one mode and the revision words.
+op GET_INFO = 1 {
+    reply {
+        /// `width | height << 16 | format << 32 | features << 40`
+        /// (FEATURE_*).
+        r0 mode: u64;
+        /// `generation << 32 | config_revision`.
+        r1 revision: u64;
+    }
+}
+
+/// Allocate a buffer. The reply carries the first pieces (up to four);
+/// BUF_PIECES hands out the rest.
+op BUF_CREATE = 2 {
+    request {
+        /// `width | height << 32`, in pixels.
+        a size: u64;
+        /// FORMAT_*. The first backend accepts only the output's own.
+        b format: u64;
+    }
+    reply {
+        /// The buffer's id.
+        r0 buffer: u64;
+        /// `pitch | pieces << 32 | piece_order << 48`: the row stride in
+        /// pixels, the piece count, the pages of a piece as a power of
+        /// two.
+        r1 layout: u64;
+        cap0 piece0: frame;
+        cap1 piece1: frame;
+        cap2 piece2: frame;
+        cap3 piece3: frame;
+    }
+}
+
+/// More pieces of a buffer: up to four, from index `first`.
+op BUF_PIECES = 3 {
+    request {
+        a buffer: u64;
+        b first: u64;
+    }
+    reply {
+        /// How many caps the reply carries.
+        r0 count: u64;
+        cap0 piece0: frame;
+        cap1 piece1: frame;
+        cap2 piece2: frame;
+        cap3 piece3: frame;
+    }
+}
+
+/// Free a buffer: every reference and mapping of its pieces dies.
+op BUF_DESTROY = 4 {
+    request {
+        a buffer: u64;
+    }
+}
+
+/// Show a buffer on the output (master only). The buffer covers the
+/// output from its top-left corner; the part past the mode's edge is
+/// not shown. Only the damaged rectangle is guaranteed to be updated.
+op PRESENT = 5 {
+    request {
+        /// `buffer | config_revision << 32`.
+        a target: u64;
+        /// The damaged rectangle (zero: the whole buffer).
+        b damage: u64;
+    }
+    reply {
+        /// The output's present sequence number after this one.
+        r0 sequence: u64;
+    }
+}

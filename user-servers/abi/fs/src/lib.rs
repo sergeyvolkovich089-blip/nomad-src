@@ -183,8 +183,30 @@ pub const FS_OP_CLONE_READ_SESSION: u64 = 15;
 /// namespace under a brand of its own (a spawned child's session: a
 /// shared brand would share — and break — the parent's session ring).
 /// Never widens: the clone holds exactly what the caller holds; it
-/// dies with its client's disconnect. caps[0] of the reply = the sender.
+/// lives until FS_OP_END_SESSION. caps[0] of the reply = the sender,
+/// result0 = its brand.
 pub const FS_OP_CLONE_SESSION: u64 = 17;
+/// SRV.Auth only (the `fsau` brand): a fresh connection for a logged-on
+/// user — user `u<uid>`, full rights, the one label `u<uid>` (the
+/// user's home is labeled so; nobody else sees it). The handle word
+/// carries the uid; caps[0] of the reply = the sender, result0 = its
+/// brand. Like a clone, it lives until FS_OP_END_SESSION.
+pub const FS_OP_USER_SESSION: u64 = 192;
+/// Ends the caller's own link session (a clone or a user session): its
+/// handles close and its brand is free. The session survives its
+/// connections coming and going — this word, sent by the one who made
+/// it (SRV.Exec at the program's death, the logon shell at logout),
+/// ends it. A boot session refuses (`FS_E_PERM`).
+pub const FS_OP_END_SESSION: u64 = 193;
+/// The caller's own handle limits: result0 = the session's handle
+/// quota (how many handles it may hold at once), result1 = how many it
+/// holds now. Any rights; no handle, no frame. libposix reads it at
+/// birth: `RLIMIT_NOFILE` is the quota less a few handles of its own.
+pub const FS_OP_SESSION_LIMITS: u64 = 194;
+/// FS_OP_CLONE_SESSION's handle word: the clone's handle quota. `0`
+/// takes the source's; a larger word than the source holds is cut to
+/// the source's (a clone never widens).
+pub const FS_CLONE_HANDLES_INHERIT: u64 = 0;
 /// Return a cached file snapshot. result1 is the mapped page count when padded.
 pub const FS_OP_IMAGE_WINDOW: u64 = 16;
 
@@ -534,6 +556,46 @@ pub const FS_XATTR_MAX_NAMES: usize = 64;
 /// own constant this round: the composition, the library and the
 /// tests all name the one word).
 pub const FS_SERVICE_BRAND: u64 = u32::from_le_bytes(*b"fses") as u64;
+
+/// SRV.Auth's own FS door (2026-12-10): a session in the global
+/// namespace that holds the `auth` visibility label — the user store
+/// lives in entries labeled so, invisible to every other session.
+pub const FS_AUTH_BRAND: u64 = u32::from_le_bytes(*b"fsau") as u64;
+/// The label SRV.Auth's store carries.
+pub const FS_AUTH_LABEL: &str = "auth";
+/// The label that holds every label (SRV.Auth's session: it labels the
+/// users' homes).
+pub const FS_LABEL_ALL: &str = "*";
+
+/// A user's label: `u<uid>` into `out`; the length.
+pub fn user_label(uid: u32, out: &mut [u8; 11]) -> usize {
+    out[0] = b'u';
+    let mut digits = [0u8; 10];
+    let mut n = 0;
+    let mut v = uid;
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for i in 0..n {
+        out[1 + i] = digits[n - 1 - i];
+    }
+    n + 1
+}
+
+/// Whether a service badge is an FS session of the `fses` family: the
+/// shared one, or a per-program/per-user clone (`fses | n << 32`).
+pub const fn is_fs_service(badge: u64) -> bool {
+    badge & 0xFFFF_FFFF == FS_SERVICE_BRAND
+}
+
+/// The fork naming an entry's visibility label: a session that does
+/// not hold the label does not see the entry (nor anything under it).
+pub const FS_LABEL_FORK: &str = "nomad.label";
 
 /// The xattr flag row (XSET's offset word's low half; POSIX's
 /// `XATTR_*`).
@@ -1230,7 +1292,7 @@ impl Request {
             self.opcode,
             FS_OP_OPEN | FS_OP_READ | FS_OP_WRITE | FS_OP_WRITE_BUF | FS_OP_CLOSE | FS_OP_OPEN_BUF
                 | FS_OP_WALK | FS_OP_STAT | FS_OP_READDIR | FS_OP_CREATE | FS_OP_REMOVE
-                | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_BATCH
+                | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_BATCH
                 | FS_OP_OPENAT | FS_OP_RENAME | FS_OP_TRUNCATE | FS_OP_DUP
                 | FS_OP_FSYNC | FS_OP_STATVFS
                 | FS_OP_GETATTR | FS_OP_SETATTR | FS_OP_SETTIME
@@ -1323,7 +1385,8 @@ impl Request {
                 | FS_OP_FORMAT | FS_OP_MEDIA_MOUNT | FS_OP_PARTITION => Ok(()),
             FS_OP_CACHE_PAGE if decode_cache_page(self.offset).is_none() => Err(FS_E_BOUNDS),
             FS_OP_CLOSE | FS_OP_REMOVE | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE
-                | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_TRUNCATE | FS_OP_DUP | FS_OP_FSYNC => Ok(()),
+                | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_TRUNCATE | FS_OP_DUP
+                | FS_OP_FSYNC => Ok(()),
             // The byte count is the server's check (the area's size).
             FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY => Ok(()),
             _ => Err(FS_E_BAD_OPCODE), // unreachable past known_opcode
@@ -1701,8 +1764,10 @@ mod tests {
         // frozen, 6–12 and 8–13 the v2 bytes frozen, 150+ the v3/v4
         // planes, 176+ the v5 plane — a v4-only server answers 176+
         // with FS_E_BAD_OPCODE, which is the whole negotiation there
-        // ever was.
-        assert_eq!(FS_VERSION, 6);
+        // ever was. v7 (the handle budget) adds statuses 18-19 and
+        // opcode 194.
+        assert_eq!(FS_VERSION, 7);
+        assert_eq!((FS_E_HANDLES, FS_E_NFILE, FS_OP_SESSION_LIMITS), (18, 19, 194));
         assert_eq!(
             (FS_OP_OPEN, FS_OP_READ, FS_OP_WRITE, FS_OP_CLOSE, FS_OP_OPEN_BUF),
             (1, 2, 3, 4, 5)

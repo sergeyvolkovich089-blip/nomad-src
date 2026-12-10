@@ -637,6 +637,10 @@ fn defer_kstack_free(top_vma: usize) {
     if top_vma == 0 {
         return; // Entry-заглушка (idle): стека задачи нет
     }
+    if let Some(phys) = crate::spawn::kstack_phys_of(top_vma) {
+        arch_x86::percpu::defer_stack_free(phys);
+        return;
+    }
     // SAFETY: hhdm-объект статичен (init boot'а); ptr(0) — база HHDM
     // (чистое вычисление над указателем без разыменования).
     let hhdm_base = unsafe { arch_x86::state::hhdm().ptr(0) as usize };
@@ -665,6 +669,7 @@ pub fn kstack_free_pending() {
         return;
     };
     if let Some(pager) = memory_allocator::page_manager::ALLOCATOR.get() {
+        crate::spawn::kstack_unmap_by_phys(phys);
         match pager.free_block_at(phys, order) {
             Ok(()) => ktrace!(
                 "kill: kernel-стек {phys:#x} возвращён пейджеру"

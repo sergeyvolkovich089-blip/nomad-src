@@ -242,7 +242,13 @@ pub fn worker_loop(cfg: &WorkerCfg, lane: &mut impl WorkerLane) -> ! {
         };
         let word = match result {
             SysResult::Ok(word) => word as u64,
-            SysResult::Err(_) => continue, // a refused park — retry
+            SysResult::Err(_) => {
+                // Advance past a missed/refused deadline so we don't spin on a stale timestamp.
+                if let (Some(tick), Some(at)) = (cfg.tick, deadline.as_mut()) {
+                    *at = next_deadline(*at, tick.period, lane.now());
+                }
+                continue;
+            }
         };
         if let (Some(tick), Some(at)) = (cfg.tick, deadline.as_mut()) {
             if word & crate::abi::FUTEX_TIMEOUT_BADGE as u64 != 0 {
@@ -396,6 +402,7 @@ pub fn spawn(sys: &mut impl DemuxSys, plan: &SpawnPlan) -> Result<Spawned, Spawn
         for line in &plan.lines[..bound] {
             let _ = sys.irq_unbind(line);
         }
+        let _ = sys.cap_destroy(sync);
         return Err(SpawnError::Bind(c));
     }
     // The context pipeline: every refusal unbinds the lines and
@@ -414,21 +421,21 @@ pub fn spawn(sys: &mut impl DemuxSys, plan: &SpawnPlan) -> Result<Spawned, Spawn
     let tcb = match sys.task_create(plan.as_cap, plan.as_kind) {
         Ok(tcb) => tcb,
         Err(c) => {
-            rollback(sys, plan.lines, &[]);
+            rollback(sys, plan.lines, &[sync]);
             return Err(SpawnError::Context(c));
         }
     };
     let ctx = match sys.task_ctx_create(tcb, plan.prio) {
         Ok(ctx) => ctx,
         Err(c) => {
-            rollback(sys, plan.lines, &[tcb]);
+            rollback(sys, plan.lines, &[tcb, sync]);
             return Err(SpawnError::Context(c));
         }
     };
     // SAFETY: the address of a static — stable for the worker's life.
     let cfg_ptr = core::ptr::addr_of!(WORKER_CFG) as usize;
     if let Err(c) = sys.task_ctx_regs(ctx, entry, stack_top, cfg_ptr) {
-        rollback(sys, plan.lines, &[ctx, tcb]);
+        rollback(sys, plan.lines, &[ctx, tcb, sync]);
         return Err(SpawnError::Context(c));
     }
     // Freeze the worker's world as the last state change before the
@@ -449,7 +456,7 @@ pub fn spawn(sys: &mut impl DemuxSys, plan: &SpawnPlan) -> Result<Spawned, Spawn
         });
     }
     if let Err(c) = sys.task_start(ctx) {
-        rollback(sys, plan.lines, &[ctx, tcb]);
+        rollback(sys, plan.lines, &[ctx, tcb, sync]);
         return Err(SpawnError::Context(c));
     }
     Ok(Spawned { sync, tcb, ctx })
@@ -520,7 +527,7 @@ impl DemuxSys for RealDemuxSys {
     }
 
     fn cap_destroy(&mut self, handle: CapHandle) -> Result<(), u32> {
-        checked(crate::cap::cap_destroy(handle)).map(|_| ())
+        checked(crate::cap::cap_destroy_owned(handle)).map(|_| ())
     }
 
     fn entry_addr(&mut self) -> usize {
@@ -729,6 +736,7 @@ mod tests {
                 "bind:0x11",
                 "bind:0x300000000022",
                 "unbind:0x11",
+                "destroy:0x10",
             ]
         );
         assert!(frozen().is_none());
@@ -757,27 +765,31 @@ mod tests {
                 sys.log.iter().filter(|s| s.starts_with("destroy")).collect();
             match step {
                 "task_create" => {
-                    assert!(destroys.is_empty());
+                    assert_eq!(destroys.len(), 1);
+                    assert!(destroys[0].contains("0x10")); // sync
                     assert!(frozen().is_none()); // froze nothing yet
                 }
                 "task_ctx_create" => {
-                    assert_eq!(destroys.len(), 1);
+                    assert_eq!(destroys.len(), 2);
                     assert!(destroys[0].contains("0x11")); // the TCB
+                    assert!(destroys[1].contains("0x10")); // sync
                     assert!(frozen().is_none());
                 }
                 "task_ctx_regs" => {
-                    assert_eq!(destroys.len(), 2); // ctx then TCB
+                    assert_eq!(destroys.len(), 3); // ctx, TCB, sync
                     assert!(destroys[0].contains("0x12"));
                     assert!(destroys[1].contains("0x11"));
+                    assert!(destroys[2].contains("0x10"));
                     assert!(frozen().is_none());
                 }
                 _ => {
                     // A refused start leaves a frozen world behind —
                     // benign: no worker reads it (the documented
                     // degradation path).
-                    assert_eq!(destroys.len(), 2);
+                    assert_eq!(destroys.len(), 3);
                     assert!(destroys[0].contains("0x12"));
                     assert!(destroys[1].contains("0x11"));
+                    assert!(destroys[2].contains("0x10"));
                     assert!(frozen().is_some());
                 }
             }

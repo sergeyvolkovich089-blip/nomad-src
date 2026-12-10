@@ -152,6 +152,9 @@ pub struct TimerShim {
     pub now: fn() -> u64,
     /// Частота шкалы (тики/сек) — для пересчёта юзерских дедлайнов.
     pub freq: fn() -> u64,
+    /// Учёт ядер (CPU_STATS): `Some((busy, idle))` в тиках шкалы для
+    /// ядра `cpu`; `usize::MAX` — `Some((число ядер, 0))`.
+    pub cpu_stats: fn(usize) -> Option<(u64, u64)>,
 }
 
 impl TimerShim {
@@ -461,6 +464,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
             abi::SYS_MEM_MAP_RANGE => self.mem_map_range(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_SLICE_AT => self.mem_slice_at(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_POOL_QUERY => self.pool_query(ctx, args).map(HandlerOutcome::Value),
+            abi::SYS_POOL_SPLIT => self.pool_split(ctx, args).map(HandlerOutcome::Value),
+            abi::SYS_CPU_STATS => self
+                .cpu_stats(args)
+                .map(|(busy, idle)| HandlerOutcome::ValueWithAux(busy as usize, idle)),
+            abi::SYS_AS_CPU_TIME => self.as_cpu_time(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_MOVE => self.mem_move(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_UNMAP => self.mem_unmap(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_AS_CREATE => self.as_create(ctx, args).map(HandlerOutcome::Value),

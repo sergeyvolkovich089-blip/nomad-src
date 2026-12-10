@@ -1,0 +1,212 @@
+/// SRV.Auth's user plane: the local user store as a service. The
+/// graphical settings, the login screen and the `usr` command are
+/// equal clients of these words; nobody edits the store's file (it
+/// lives in entries labeled `auth`, invisible to every other FS
+/// session). Opcodes 32 and up share SRV.Auth's door with the session
+/// words of AUTH_ABI (LOGON and the rest, 1..=5).
+///
+/// Reading (USER_LIST, SETTINGS_GET) is open to every holder of the
+/// door and never shows a password hash. Changing anything carries the
+/// acting user's own credential in the request frame (`actor`,
+/// `actor_password`): the server verifies it on every call — there is
+/// no elevated session to steal. An actor whose rights hold
+/// RIGHT_USERS manages every account; any other actor manages only its
+/// own password and its own presentation fields (display name, avatar,
+/// session, locale, keymap). Failed proofs count toward the target's
+/// lockout like failed logons.
+///
+/// The store is the root volume's: before the root is mounted (or with
+/// no writable root) the server answers from the boot facts read-only
+/// and every change refuses E_NO_STORE.
+protocol users version 1;
+prefix USERS;
+out rust "abi/authabi/src/users.rs";
+out c "include/nomad/proto/users.h";
+
+/// The rights bit that makes a user an account administrator.
+const RIGHT_USERS: u64 = 65536;
+
+/// The account flags.
+const FLAG_LOCKED: u64 = 1;
+/// The user must choose a new password at the next logon.
+const FLAG_MUST_CHANGE: u64 = 2;
+/// The account is locked out after failed proofs (read-only: the
+/// server sets and clears it).
+const FLAG_LOCKED_OUT: u64 = 4;
+
+/// USER_UPDATE's field mask.
+const FIELD_DISPLAY: u64 = 1;
+const FIELD_AVATAR: u64 = 2;
+const FIELD_SESSION: u64 = 4;
+const FIELD_LOCALE: u64 = 8;
+const FIELD_KEYMAP: u64 = 16;
+/// Administrator-only fields.
+const FIELD_GID: u64 = 32;
+const FIELD_RIGHTS: u64 = 64;
+const FIELD_FLAGS: u64 = 128;
+
+/// The change events a WATCH delivers (the word's high half).
+const EVENT_ADDED: u64 = 1;
+const EVENT_CHANGED: u64 = 2;
+const EVENT_REMOVED: u64 = 3;
+const EVENT_SETTINGS: u64 = 4;
+/// The store became writable (the root volume arrived).
+const EVENT_STORE: u64 = 5;
+
+/// Success.
+status OK = 0;
+/// The opcode is not one this server speaks.
+status E_BAD_OPCODE = 1;
+/// No writable store yet: the boot facts answer read-only.
+status E_NO_STORE = 32;
+/// The actor's credential did not verify, or the actor may not do this.
+status E_DENIED = 33;
+/// The name is taken.
+status E_EXISTS = 34;
+/// No such user.
+status E_NO_USER = 35;
+/// The new password breaks the policy (SETTINGS' min_password).
+status E_WEAK_PASSWORD = 36;
+/// The change would leave no account administrator.
+status E_LAST_ADMIN = 37;
+/// The actor is locked out; retry after the lockout.
+status E_LOCKED = 38;
+/// A field is malformed (a name outside [a-z0-9_-], an unterminated
+/// string, an unknown field bit).
+status E_BAD_FIELD = 39;
+/// The store is full.
+status E_FULL = 40;
+/// The store could not be written.
+status E_IO = 41;
+/// The request frame is missing or unreadable.
+status E_BAD_FRAME = 42;
+
+/// One user as everyone may see it (no hash, no failure count).
+struct UserInfo size 512 {
+    @0 uid: u32;
+    @4 gid: u32;
+    @8 rights: u32;
+    /// FLAG_* bits.
+    @12 flags: u32;
+    /// Unix seconds of the last logon; 0 never.
+    @16 last_logon: u64;
+    /// NUL-padded UTF-8 strings.
+    @24 name: [u8; 32];
+    @56 display: [u8; 64];
+    @120 avatar: [u8; 128];
+    /// "desktop" or "console".
+    @248 session: [u8; 16];
+    @264 locale: [u8; 16];
+    @280 keymap: [u8; 16];
+}
+
+/// A change: the actor's proof and the user's fields. Strings are
+/// NUL-padded UTF-8; USER_UPDATE reads only the fields its mask names.
+struct UserEdit size 768 {
+    @0 actor: [u8; 32];
+    @32 actor_password: [u8; 64];
+    @96 name: [u8; 32];
+    /// USER_ADD's first password, USER_PASSWORD's new one.
+    @128 password: [u8; 64];
+    /// USER_ADD: 0 picks the next free uid.
+    @192 uid: u32;
+    @196 gid: u32;
+    @200 rights: u32;
+    @204 flags: u32;
+    @208 display: [u8; 64];
+    @272 avatar: [u8; 128];
+    @400 session: [u8; 16];
+    @416 locale: [u8; 16];
+    @432 keymap: [u8; 16];
+}
+
+/// The server's policy.
+struct Settings size 128 {
+    /// The shortest password a change accepts.
+    @0 min_password: u32;
+    /// Failed proofs before a lockout (0: never).
+    @4 lockout_attempts: u32;
+    /// How long a lockout lasts.
+    @8 lockout_seconds: u32;
+    /// PBKDF2 iterations for new hashes.
+    @12 hash_iterations: u32;
+    /// The users source (`local`, `authr`, `kerberos`, `kerberos+local`),
+    /// read-only here: the boot facts choose it.
+    @16 source: [u8; 16];
+    /// SETTINGS_SET only: the actor's proof.
+    @32 actor: [u8; 32];
+    @64 actor_password: [u8; 64];
+}
+
+/// One user's public record, by cursor (0 first). Fills the frame;
+/// the reply's `next` is the cursor of the next user, 0 at the end.
+op USER_LIST = 32 {
+    request {
+        a cursor: u64;
+        cap0 out: frame<UserInfo>;
+    }
+    reply {
+        r0 next: u64;
+        r1 uid: u64;
+    }
+}
+
+/// Create an account (RIGHT_USERS).
+op USER_ADD = 33 {
+    request {
+        cap0 edit: frame<UserEdit>;
+    }
+    reply {
+        r0 uid: u64;
+    }
+}
+
+/// Change the fields `fields` names (FIELD_*) of `uid`.
+op USER_UPDATE = 34 {
+    request {
+        a uid: u64;
+        b fields: u64;
+        cap0 edit: frame<UserEdit>;
+    }
+}
+
+/// Delete an account (RIGHT_USERS; never the last administrator).
+op USER_REMOVE = 35 {
+    request {
+        a uid: u64;
+        cap0 edit: frame<UserEdit>;
+    }
+}
+
+/// Set `uid`'s password to `edit.password`: the user itself proving
+/// the old one as actor_password, or an administrator.
+op USER_PASSWORD = 36 {
+    request {
+        a uid: u64;
+        cap0 edit: frame<UserEdit>;
+    }
+}
+
+/// The policy (the actor fields come back empty).
+op SETTINGS_GET = 37 {
+    request {
+        cap0 out: frame<Settings>;
+    }
+}
+
+/// Change the policy (RIGHT_USERS); `source` is ignored.
+op SETTINGS_SET = 38 {
+    request {
+        cap0 settings: frame<Settings>;
+    }
+}
+
+/// Subscribe to changes: each lands as one word on `notify` (a
+/// channel sender): `kind << 32 | uid`, kind an EVENT_*. The server
+/// never blocks on a watcher: a full or dead channel ends the
+/// subscription.
+op WATCH = 39 {
+    request {
+        cap0 notify: cap;
+    }
+}

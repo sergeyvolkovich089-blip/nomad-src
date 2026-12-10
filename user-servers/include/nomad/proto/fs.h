@@ -9,8 +9,9 @@
  * Versions only add: v1 is opcodes 1-5 and statuses 1-7, v2 opcodes
  * 6-12 and statuses 8-13, v3 opcodes 150+ and status 14, v4 the
  * attribute plane at 162+, v5 the event plane at 176+, v6 the media
- * plane at 180+. An older server answers a newer opcode with
- * E_BAD_OPCODE; there is no other negotiation.
+ * plane at 180+, v7 the handle budget (statuses 18-19, opcode 194).
+ * An older server answers a newer opcode with E_BAD_OPCODE; there is
+ * no other negotiation.
  */
 #ifndef NOMAD_PROTO_FS_H
 #define NOMAD_PROTO_FS_H
@@ -21,7 +22,7 @@
 extern "C" {
 #endif
 
-#define NM_FS_VERSION UINT64_C(6)
+#define NM_FS_VERSION UINT64_C(7)
 /*
  * The badge of the storage supervisor's FS sender: only it may use
  * the media plane.
@@ -119,6 +120,17 @@ extern "C" {
  * No such named attribute (POSIX ENODATA).
  */
 #define NM_FS_E_NOATTR UINT64_C(17)
+/*
+ * The session's own handle quota is spent: its handle count or its
+ * share of the server's handle memory (POSIX EMFILE). Closing one of
+ * its own handles makes room.
+ */
+#define NM_FS_E_HANDLES UINT64_C(18)
+/*
+ * The server's whole handle budget is spent: no session may open
+ * more until someone closes (POSIX ENFILE).
+ */
+#define NM_FS_E_NFILE UINT64_C(19)
 
 /* Opcodes: stable, never renumbered. */
 /*

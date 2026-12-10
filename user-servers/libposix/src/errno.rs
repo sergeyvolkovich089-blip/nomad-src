@@ -51,6 +51,9 @@ pub enum Errno {
     IsDir = 21,
     /// Invalid argument (`EINVAL`, musl 22).
     InVal = 22,
+    /// Too many open files in the system (`ENFILE`, musl 23): srv-fs's
+    /// whole handle budget is spent.
+    NFile = 23,
     /// Too many open files in this process (`EMFILE`, musl 24).
     MFile = 24,
     /// Not a tty (`ENOTTY`, musl 25) — the isatty word's refusal.
@@ -83,8 +86,8 @@ pub enum Errno {
     /// (getxattr/removexattr's missing-name word, XATTR_REPLACE's
     /// refusal — the FS_E_NOATTR row's errno).
     NoData = 61,
-    /// The socket is not connected (`ENOTCONN`, musl 89).
-    NoTConn = 89,
+    /// The socket is not connected (`ENOTCONN`, musl 107).
+    NoTConn = 107,
     /// The descriptor is not a socket (`ENOTSOCK`, musl 88).
     NotSock = 88,
     /// Message too long (`EMSGSIZE`, musl 90) — the datagram plane's
@@ -100,6 +103,8 @@ pub enum Errno {
     ConnRefused = 111,
     /// Address in use (`EADDRINUSE`, musl 112).
     AddrInUse = 112,
+    /// Operation now in progress (`EINPROGRESS`, musl 115).
+    InProgress = 115,
 }
 
 impl Errno {
@@ -127,8 +132,13 @@ impl Errno {
             fs::FS_E_PERM => Errno::Acces,
             fs::FS_E_UNSUPPORTED => Errno::NoSys,
             fs::FS_E_NOSPC => Errno::NoSpc,
-            fs::FS_E_BUSY => Errno::Io,
+            fs::FS_E_BUSY => Errno::Busy,
             fs::FS_E_NOATTR => Errno::NoData,
+            // The handle budget's two walls (fs v7): the session's own
+            // quota is the process's EMFILE, the server's whole budget
+            // the system's ENFILE.
+            fs::FS_E_HANDLES => Errno::MFile,
+            fs::FS_E_NFILE => Errno::NFile,
             // The opcode row the client never speaks stays EIO — a
             // protocol-grade refusal is transport damage, not a name.
             _ => Errno::Io,
@@ -158,6 +168,9 @@ mod tests {
         assert_eq!(Errno::IsDir.code(), 21);
         assert_eq!(Errno::InVal.code(), 22);
         assert_eq!(Errno::MFile.code(), 24);
+        assert_eq!(Errno::NFile.code(), 23);
+        assert_eq!(Errno::from_fs(fs::FS_E_HANDLES), Errno::MFile);
+        assert_eq!(Errno::from_fs(fs::FS_E_NFILE), Errno::NFile);
         assert_eq!(Errno::NoTTY.code(), 25);
         assert_eq!(Errno::Pipe.code(), 32);
         assert_eq!(Errno::NoSpc.code(), 28);
@@ -170,7 +183,7 @@ mod tests {
         assert_eq!(Errno::Loop.code(), 40);
         assert_eq!(Errno::NoData.code(), 61);
         assert_eq!(Errno::NotSock.code(), 88);
-        assert_eq!(Errno::NoTConn.code(), 89);
+        assert_eq!(Errno::NoTConn.code(), 107);
         assert_eq!(Errno::MsgSize.code(), 90);
         assert_eq!(Errno::AfNoSup.code(), 97);
         assert_eq!(Errno::OpNotSup.code(), 95);

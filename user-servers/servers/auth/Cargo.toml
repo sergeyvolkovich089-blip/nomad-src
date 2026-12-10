@@ -63,6 +63,8 @@ aes = { version = "0.8", default-features = false }
 nomad = { package = "libnomad", path = "../../libnomad" }
 authabi = { package = "mimoza-authabi", path = "../../abi/authabi" }
 authcore = { path = "../authcore" }
+# The user store's road (users.db through srv-fs).
+fs = { package = "mimoza-fs", path = "../../abi/fs" }
 # The AUTHR wire (the remote-credential protocol).
 authrabi = { package = "mimoza-authrabi", path = "../../abi/authrabi" }
 # The datagram-socket protocol (the client half of the socket plane —

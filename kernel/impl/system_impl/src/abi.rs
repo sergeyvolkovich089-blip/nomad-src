@@ -611,6 +611,29 @@ pub const SYS_MEM_SLICE_AT: usize = 78;
 /// кто может тратить пул, тот может знать его остаток. Снимок: чужой
 /// заряд может съесть часть ответа.
 pub const SYS_POOL_QUERY: usize = 79;
+/// Загрузка CPU (правка 2026-12-10):
+/// `CPU_STATS(cpu) -> (rax = busy, rdx = idle)` — накопленное время
+/// ядра `cpu` в тиках шкалы `TIME_FREQ` с его старта: занят (задачи и
+/// ядро) и простой (hlt). `cpu = usize::MAX` — `rax` = число ядер.
+/// Без капа: агрегаты по ядру не называют ни задачу, ни процесс (то же,
+/// что видно по собственному TIME_NOW); номер за пределом —
+/// `BAD_ARGUMENT`.
+pub const SYS_CPU_STATS: usize = 80;
+/// Время CPU процесса (правка 2026-12-10):
+/// `AS_CPU_TIME(as, kind) -> ticks` — сколько процесс-владелец
+/// адресного пространства исполнялся, в тиках `TIME_FREQ`. Право
+/// `READ` на кап AS: время процесса видит тот, кто его держит
+/// (супервизор, SRV.Exec), не любой.
+pub const SYS_AS_CPU_TIME: usize = 81;
+/// Субпул памяти с квотой (2026-12-10):
+/// `POOL_SPLIT(parent_pool, kind, pages, max_order) -> owned_subpool` —
+/// списывает `pages` страниц 4К из `parent_pool` и выдаёт владельческий кап
+/// нового пула с этой квотой (`max_order == usize::MAX` наследует потолок
+/// родителя). Уничтожение/ревокация субпула возвращает остаток родителю.
+pub const SYS_POOL_SPLIT: usize = 82;
+/// `CPU_STATS(STATS_MEMORY) -> (rax = свободно, rdx = всего)` — кадры 4К
+/// пользовательского бюджета машины (тот же агрегат без имён).
+pub const STATS_MEMORY: usize = usize::MAX - 1;
 /// Потолок `MEM_MOVE` за один вызов (страниц 4К; 8 МиБ).
 pub const MEM_MOVE_MAX_PAGES: usize = 2048;
 /// Read UTC nanoseconds, or Unavailable before RTC synchronization.
@@ -621,6 +644,9 @@ pub const SYS_TIME_SET_REALTIME: usize = 67;
 pub const BOOT_CAP_ROOT_GROUP: usize = 0x100;
 pub const BOOT_CAP_SELF_AS: usize = 0x101;
 pub const BOOT_CAP_ROOT_POOL: usize = 0x102;
+/// v5: the boot pack (`/nomad/boot.pak`) — one frame range over the
+/// whole pack, module 0's only (init maps it and finds files by name).
+pub const BOOT_CAP_PACK: usize = 0x103;
 
 /// Слово пробуждения футекса: ненулевой бейдж signal'а (слово 0
 /// означало бы «разбудили зря» — накопление очереди требует ненуля).
@@ -882,6 +908,9 @@ mod tests {
             SYS_MEM_MAP_RANGE,
             SYS_MEM_SLICE_AT,
             SYS_POOL_QUERY,
+            SYS_POOL_SPLIT,
+            SYS_CPU_STATS,
+            SYS_AS_CPU_TIME,
         ];
         for (i, a) in all.iter().enumerate() {
             for (j, b) in all.iter().enumerate() {

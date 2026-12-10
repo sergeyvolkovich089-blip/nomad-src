@@ -86,8 +86,11 @@ fn call_with_frame(
 /// The real seam: a connected session, a scratch frame, a spare
 /// window VA (the zero-copy READ's landing zone).
 pub struct RealVfs {
-    session: ClientSession,
+    session: Option<ClientSession>,
+    boot_fs: CapHandle,
+    pool: CapHandle,
     as_cap: CapHandle,
+    ring_va: usize,
     scratch: CapHandle,
     scratch_va: usize,
     window_va: usize,
@@ -97,6 +100,7 @@ pub struct RealVfs {
     /// file bytes ride the scratch frame a page per call.
     data_va: usize,
     data_len: usize,
+    data_frame: Option<CapHandle>,
 }
 
 impl RealVfs {
@@ -121,7 +125,10 @@ impl RealVfs {
         .map_err(|_| VfsError::Transport)?;
         let frame = match nomad::mem::mem_alloc_kind(pool, CapKind::Ref, 0) {
             nomad::SysResult::Ok(h) => CapHandle(h),
-            nomad::SysResult::Err(_) => return Err(VfsError::Transport),
+            nomad::SysResult::Err(_) => {
+                session.disconnect(as_cap, CapKind::Ref);
+                return Err(VfsError::Transport);
+            }
         };
         if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
             frame,
@@ -131,18 +138,62 @@ impl RealVfs {
             scratch_va,
             Rights::READ.union(Rights::WRITE),
         ) {
+            let _ = nomad::cap::cap_destroy_owned(frame);
+            session.disconnect(as_cap, CapKind::Ref);
             return Err(VfsError::Transport);
         }
         Ok(RealVfs {
-            session,
+            session: Some(session),
+            boot_fs: fs_service,
+            pool,
             as_cap,
+            ring_va,
             scratch: frame,
             scratch_va,
             window_va,
             tag: 1,
             data_va: 0,
             data_len: 0,
+            data_frame: None,
         })
+    }
+
+    /// Switches the active FS session to `fs_cap` (or restores the boot
+    /// FS session when `fs_cap` is `None`). Used by `lwsyslogin` on
+    /// user LOGON/LOGOFF. Re-binds the pinned data area on the new
+    /// connection when one was previously allocated.
+    pub fn set_fs_session(&mut self, fs_cap: Option<CapHandle>) -> Result<(), VfsError> {
+        let target = fs_cap.unwrap_or(self.boot_fs);
+        if let Some(old) = self.session.take() {
+            old.disconnect(self.as_cap, CapKind::Ref);
+        }
+        self.data_len = 0;
+        let session = ClientSession::connect_conveyed(
+            target,
+            CapKind::Ref,
+            self.pool,
+            self.as_cap,
+            self.ring_va,
+        )
+        .map_err(|_| VfsError::Transport)?;
+        self.session = Some(session);
+        if let Some(frame) = self.data_frame {
+            let tag = self.next_tag();
+            let mut msg = MsgRegs::ZEROED;
+            msg.r[1] = fs::FS_OP_BIND_DATA;
+            msg.r[2] = tag;
+            let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
+            if let Some(sess) = self.session.as_mut()
+                && call_with_frame(sess, &mut msg, Some(frame), &mut reply_caps).is_ok()
+            {
+                let reply = Reply::decode(&[msg.r[1], msg.r[2], msg.r[3], msg.r[4]], &[VOID_CAP; 4]);
+                if reply.tag == tag && reply.status == FS_OK && reply.result0 > 0 {
+                    let max_bytes = (fs::FS_DATA_MAX_PAGES as usize) * PAGE;
+                    self.data_len = (reply.result0 as usize).min(max_bytes);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Binds a data area at `va` (`FS_DATA_MAX_PAGES` pages of VA the
@@ -173,7 +224,10 @@ impl RealVfs {
         msg.r[1] = fs::FS_OP_BIND_DATA;
         msg.r[2] = tag;
         let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
-        let ok = call_with_frame(&mut self.session, &mut msg, Some(frame), &mut reply_caps).is_ok();
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let ok = call_with_frame(session, &mut msg, Some(frame), &mut reply_caps).is_ok();
         let reply = Reply::decode(&[msg.r[1], msg.r[2], msg.r[3], msg.r[4]], &[VOID_CAP; 4]);
         if !ok || reply.tag != tag || reply.status != FS_OK || reply.result0 == 0 {
             let _ = nomad::mem::mem_unmap_kind(self.as_cap, CapKind::Ref, va, pages * PAGE);
@@ -182,6 +236,7 @@ impl RealVfs {
         }
         self.data_va = va;
         self.data_len = (reply.result0 as usize).min(pages * PAGE);
+        self.data_frame = Some(frame);
         true
     }
 
@@ -244,8 +299,9 @@ impl RealVfs {
         msg.r[3] = handle;
         msg.r[4] = offset;
         let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
+        let session = self.session.as_mut().ok_or(VfsError::Transport)?;
         call_with_frame(
-            &mut self.session,
+            session,
             &mut msg,
             ride_frame.then_some(self.scratch),
             &mut reply_caps,
@@ -276,8 +332,13 @@ impl RealVfs {
         self.frame_write(path.as_bytes())?;
         let reply = Self::checked(self.dialogue(fs::FS_OP_OPEN_BUF, 0, 0, true)?)?;
         let handle = reply.result0;
-        let st = self.stat_handle(handle)?;
-        Ok((handle, st))
+        match self.stat_handle(handle) {
+            Ok(st) => Ok((handle, st)),
+            Err(e) => {
+                let _ = self.close(handle);
+                Err(e)
+            }
+        }
     }
 
     /// STAT into the scratch frame, decoded onto the seam's record.
@@ -301,7 +362,7 @@ impl RealVfs {
         let reply = Self::checked(self.dialogue(fs::FS_OP_READ, handle, offset, true)?)?;
         let n = reply.result0 as usize;
         if reply.window_cap != VOID_CAP && n > 0 {
-            let n = n.min(out.len());
+            let n = n.min(out.len()).min(PAGE);
             let window = CapHandle(reply.window_cap as usize);
             if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
                 window,
@@ -311,6 +372,7 @@ impl RealVfs {
                 self.window_va,
                 Rights::READ,
             ) {
+                let _ = nomad::cap::cap_destroy(window);
                 return Err(VfsError::Transport);
             }
             // SAFETY: the mapping covers the granted window's span;
@@ -328,7 +390,7 @@ impl RealVfs {
             let _ = nomad::cap::cap_destroy(window);
             return Ok(n as u32);
         }
-        let n = n.min(out.len());
+        let n = n.min(out.len()).min(PAGE);
         out[..n].copy_from_slice(&self.page()[..n]);
         Ok(n as u32)
     }
@@ -454,16 +516,26 @@ impl Vfs for RealVfs {
         self.frame_write(path.as_bytes())?;
         let reply = Self::checked(self.dialogue(fs::FS_OP_OPENAT, dir, 0, true)?)?;
         let handle = reply.result0;
-        let st = self.stat_handle(handle)?;
-        Ok((handle, st))
+        match self.stat_handle(handle) {
+            Ok(st) => Ok((handle, st)),
+            Err(e) => {
+                let _ = self.close(handle);
+                Err(e)
+            }
+        }
     }
 
     fn walk(&mut self, dir: u64, name: &str) -> Result<(u64, NodeStat), VfsError> {
         self.frame_write(name.as_bytes())?;
         let reply = Self::checked(self.dialogue(fs::FS_OP_WALK, dir, 0, true)?)?;
         let handle = reply.result0;
-        let st = self.stat_handle(handle)?;
-        Ok((handle, st))
+        match self.stat_handle(handle) {
+            Ok(st) => Ok((handle, st)),
+            Err(e) => {
+                let _ = self.close(handle);
+                Err(e)
+            }
+        }
     }
 
     fn read(&mut self, handle: u64, offset: u64, out: &mut [u8]) -> Result<u32, VfsError> {
@@ -495,8 +567,17 @@ impl Vfs for RealVfs {
             return Err(VfsError::Fs(fs::FS_E_BOUNDS));
         }
         let page = self.page_mut();
-        page[..data.len()].copy_from_slice(data);
-        let reply = Self::checked(self.dialogue(fs::FS_OP_WRITE, handle, offset, true)?)?;
+        if data.len() == PAGE {
+            page.copy_from_slice(data);
+            let reply = Self::checked(self.dialogue(fs::FS_OP_WRITE, handle, offset, true)?)?;
+            return Ok(reply.result0 as u32);
+        }
+        // Fallback for < PAGE writes: FS_OP_WRITE writes the entire 4 KiB
+        // scratch frame, so use FS_OP_WRITE_BUF (8-byte LE length + payload).
+        let n = data.len().min(PAGE - fs::FS_WRITE_BUF_HEADER);
+        page[..fs::FS_WRITE_BUF_HEADER].copy_from_slice(&(n as u64).to_le_bytes());
+        page[fs::FS_WRITE_BUF_HEADER..fs::FS_WRITE_BUF_HEADER + n].copy_from_slice(&data[..n]);
+        let reply = Self::checked(self.dialogue(fs::FS_OP_WRITE_BUF, handle, offset, true)?)?;
         Ok(reply.result0 as u32)
     }
 
@@ -558,6 +639,11 @@ impl Vfs for RealVfs {
     fn dup(&mut self, handle: u64) -> Result<u64, VfsError> {
         let reply = Self::checked(self.dialogue(fs::FS_OP_DUP, handle, 0, false)?)?;
         Ok(reply.result0)
+    }
+
+    fn handle_quota(&mut self) -> Option<u64> {
+        let reply = Self::checked(self.dialogue(fs::FS_OP_SESSION_LIMITS, 0, 0, false).ok()?).ok()?;
+        Some(reply.result0)
     }
 
     fn stat(&mut self, handle: u64) -> Result<NodeStat, VfsError> {
@@ -821,10 +907,21 @@ impl crate::devfs::DevRegistry for RealDev {
 /// One claimed STREAM service cap's session — the GIO-stream dialect
 /// (`INFO/READ/WRITE/FLUSH`, the payload riding the conveyed frame).
 pub struct RealStream {
-    session: ClientSession,
+    session: Option<ClientSession>,
+    as_cap: CapHandle,
     scratch: CapHandle,
     scratch_va: usize,
     tag: u64,
+}
+
+impl Drop for RealStream {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.disconnect(self.as_cap, CapKind::Ref);
+        }
+        let _ = nomad::mem::mem_unmap_kind(self.as_cap, CapKind::Ref, self.scratch_va, 0x1000);
+        let _ = nomad::cap::cap_destroy_owned(self.scratch);
+    }
 }
 
 impl RealStream {
@@ -847,7 +944,10 @@ impl RealStream {
         .map_err(|_| VfsError::Transport)?;
         let frame = match nomad::mem::mem_alloc_kind(pool, CapKind::Ref, 0) {
             nomad::SysResult::Ok(h) => CapHandle(h),
-            nomad::SysResult::Err(_) => return Err(VfsError::Transport),
+            nomad::SysResult::Err(_) => {
+                session.disconnect(as_cap, CapKind::Ref);
+                return Err(VfsError::Transport);
+            }
         };
         if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
             frame,
@@ -857,9 +957,11 @@ impl RealStream {
             scratch_va,
             Rights::READ.union(Rights::WRITE),
         ) {
+            let _ = nomad::cap::cap_destroy_owned(frame);
+            session.disconnect(as_cap, CapKind::Ref);
             return Err(VfsError::Transport);
         }
-        Ok(RealStream { session, scratch: frame, scratch_va, tag: 1 })
+        Ok(RealStream { session: Some(session), as_cap, scratch: frame, scratch_va, tag: 1 })
     }
 
     /// One GIO dialogue: `data = [op, tag, lba, count]`, the frame
@@ -879,8 +981,9 @@ impl RealStream {
         msg.r[3] = 0; // lba: the stream dialect's unused word
         msg.r[4] = count;
         let mut reply_caps = [CapHandle(fs::VOID_CAP as usize); 4];
+        let session = self.session.as_mut().ok_or(VfsError::Transport)?;
         call_with_frame(
-            &mut self.session,
+            session,
             &mut msg,
             ride_frame.then_some(self.scratch),
             &mut reply_caps,
@@ -918,7 +1021,7 @@ impl crate::tty::StreamSession for RealStream {
         if reply.status != gio::GIO_OK {
             return Err(Errno::Io);
         }
-        let n = (reply.result0 as usize).min(out.len());
+        let n = (reply.result0 as usize).min(out.len()).min(0x1000);
         out[..n].copy_from_slice(&self.page()[..n]);
         Ok(n)
     }
@@ -988,7 +1091,10 @@ impl RealNet {
         .map_err(|_| VfsError::Transport)?;
         let frame = match nomad::mem::mem_alloc_kind(pool, CapKind::Ref, 0) {
             nomad::SysResult::Ok(h) => CapHandle(h),
-            nomad::SysResult::Err(_) => return Err(VfsError::Transport),
+            nomad::SysResult::Err(_) => {
+                session.disconnect(as_cap, CapKind::Ref);
+                return Err(VfsError::Transport);
+            }
         };
         if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
             frame,
@@ -998,6 +1104,8 @@ impl RealNet {
             scratch_va,
             Rights::READ.union(Rights::WRITE),
         ) {
+            let _ = nomad::cap::cap_destroy_owned(frame);
+            session.disconnect(as_cap, CapKind::Ref);
             return Err(VfsError::Transport);
         }
         Ok(RealNet { session, scratch: frame, scratch_va, tag: 1 })
@@ -1089,7 +1197,7 @@ impl crate::netsock::NetPlane for RealNet {
     }
 
     fn send(&mut self, handle: u64, data: &[u8]) -> Result<usize, Errno> {
-        if data.is_empty() || data.len() > netsock::MAX_DGRAM as usize {
+        if data.len() > netsock::MAX_DGRAM as usize {
             return Err(Errno::MsgSize);
         }
         self.page_mut()[..data.len()].copy_from_slice(data);
@@ -1108,7 +1216,7 @@ impl crate::netsock::NetPlane for RealNet {
         dst_port: u16,
         data: &[u8],
     ) -> Result<usize, Errno> {
-        if data.is_empty() || data.len() > netsock::MAX_DGRAM as usize {
+        if data.len() > netsock::MAX_DGRAM as usize {
             return Err(Errno::MsgSize);
         }
         self.page_mut()[..data.len()].copy_from_slice(data);
@@ -1130,7 +1238,7 @@ impl crate::netsock::NetPlane for RealNet {
             netsock::E_EMPTY => return Err(Errno::Again),
             s => return Err(Self::tr(s)),
         }
-        let n = (reply.r0 as usize).min(out.len());
+        let n = (reply.r0 as usize).min(cap);
         out[..n].copy_from_slice(&self.page()[..n]);
         let ip = reply.r1 & 0xFFFF_FFFF;
         let port = (reply.r1 >> 32) as u16;
@@ -1192,11 +1300,12 @@ impl crate::netsock::NetPlane for RealNet {
     }
 
     fn stream_send(&mut self, handle: u64, data: &[u8]) -> Result<usize, Errno> {
-        if data.is_empty() || data.len() > netsock::MAX_STREAM as usize {
-            return Err(Errno::MsgSize);
+        if data.is_empty() {
+            return Ok(0);
         }
-        self.page_mut()[..data.len()].copy_from_slice(data);
-        let req = netsock::Request::stream_send(0, handle, data.len() as u64);
+        let chunk = &data[..data.len().min(netsock::MAX_STREAM as usize)];
+        self.page_mut()[..chunk.len()].copy_from_slice(chunk);
+        let req = netsock::Request::stream_send(0, handle, chunk.len() as u64);
         let reply = self.dialogue(req, true).map_err(|e| e.errno())?;
         if reply.status != netsock::NS_OK {
             return Err(Self::tr(reply.status));
@@ -1213,7 +1322,7 @@ impl crate::netsock::NetPlane for RealNet {
             netsock::E_EMPTY => return Err(Errno::Again),
             s => return Err(Self::tr(s)),
         }
-        let n = (reply.r0 as usize).min(out.len());
+        let n = (reply.r0 as usize).min(cap);
         out[..n].copy_from_slice(&self.page()[..n]);
         Ok(n)
     }
@@ -1279,8 +1388,18 @@ impl RealSleeper {
             SysResult::Ok(h) => h,
             SysResult::Err(c) => return Err(crate::mem::errno_from_kernel(c)),
         };
-        SLEEPER_BUCKET.store(h, core::sync::atomic::Ordering::Release);
-        Ok(h)
+        match SLEEPER_BUCKET.compare_exchange(
+            0,
+            h,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(h),
+            Err(existing) => {
+                let _ = nomad::cap::cap_destroy_owned(CapHandle(h));
+                Ok(existing)
+            }
+        }
     }
 
     /// The timed park: `FUTEX_WAIT` on the zero word with the absolute
@@ -1384,6 +1503,7 @@ pub struct RealTask {
     /// inheritance shape). Held for the image opens; not read yet.
     #[allow(dead_code)]
     fs_service: CapHandle,
+    boot_fs: CapHandle,
     /// The birthright pool (the purse mint's source).
     pool: CapHandle,
     /// The process's OWN front door — the service channel the manager
@@ -1531,13 +1651,14 @@ impl PmClient {
         purse: CapHandle,
         terminal: Option<(CapHandle, u64)>,
     ) -> Result<u64, Errno> {
-        let fs = if terminal.is_some() {
-            match nomad::cap::cap_mint(self.fs_ep, CapKind::Ref, Rights::WRITE.union(Rights::TRANSFER), 0) {
-                SysResult::Ok(h) => CapHandle(h),
-                SysResult::Err(_) => return Err(Errno::Perm),
-            }
-        } else {
-            self.fs_ep
+        let fs = match nomad::cap::cap_mint(
+            self.fs_ep,
+            CapKind::Ref,
+            Rights::WRITE.union(Rights::TRANSFER),
+            0,
+        ) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(_) => return Err(Errno::Perm),
         };
         let caps = [
             fs,
@@ -1587,7 +1708,20 @@ impl RealTask {
         pool: CapHandle,
         door: Option<CapHandle>,
     ) -> Self {
-        RealTask { pid, pm, fs_service, pool, door, wake: None }
+        RealTask { pid, pm, fs_service, boot_fs: fs_service, pool, door, wake: None }
+    }
+
+    /// Switches the FS session cap used for spawning children (or
+    /// restores the boot cap when `None`).
+    pub(crate) fn set_fs_session(&mut self, fs_cap: Option<CapHandle>) {
+        let target = fs_cap.unwrap_or(self.boot_fs);
+        self.fs_service = target;
+        if let Some(pm) = self.pm.as_mut() {
+            if let Some(old_fs) = pm.fs.take() {
+                old_fs.disconnect(pm.aspace, CapKind::Ref);
+            }
+            pm.fs_ep = target;
+        }
     }
 
     /// The process's own wake handle (the parked waitpid's object —
@@ -1607,26 +1741,26 @@ impl RealTask {
     /// envp), the image and sidecar handles, the purse mint, the
     /// `LAUNCH` — the pid answer.
     fn do_spawn(&mut self, req: &crate::task::SpawnRequest, terminal: Option<(CapHandle, u64)>) -> Result<u64, Errno> {
+        self.do_spawn_inner(req, terminal, None)
+    }
+
+    fn do_spawn_inner(
+        &mut self,
+        req: &crate::task::SpawnRequest,
+        terminal: Option<(CapHandle, u64)>,
+        respawn_pid: Option<u64>,
+    ) -> Result<u64, Errno> {
         let Some(pm) = self.pm.as_mut() else {
             return Err(Errno::NoSys); // no psrv grant: the honest word
         };
-        // 1. The birth blob: argv, envp (+ the marker row when the
-        //    request is a fork-child), the fd map.
         let mut envp = req.envp.clone();
         if let Some(parent) = req.fork {
             envp.push(format!("{}={}", crate::task::FORK_MARK_ENV, parent));
         }
         let blob = crate::task::encode_birth_blob(&req.argv, &envp, &req.fd_map);
-        // 2. The image and its sidecar (the `\0`-path discipline: the
-        //    module word IS the image's path).
         pm.connect_fs()?;
         let image = pm.fs_open(&req.module)?;
-        // The manifest is the image's own fork (`nomad.manifest`, read
-        // by the manager with XGET): one handle fills both slots.
         let sidecar = image;
-        // 3. The purse: a transferable mint of the birthright pool —
-        //    the child's wallet (ALLOC|SHARE — the draw and the
-        //    delegation; TRANSFER — the ride).
         let purse = match nomad::cap::cap_mint(
             self.pool,
             CapKind::Ref,
@@ -1636,8 +1770,30 @@ impl RealTask {
             SysResult::Ok(h) => CapHandle(h),
             SysResult::Err(_) => return Err(Errno::NoMem),
         };
-        // 4. Convey the birth blob only after the files have opened.
-        pm.send_blob(&blob)?;
+        if let Err(e) = pm.send_blob(&blob) {
+            let _ = nomad::cap::cap_destroy(purse);
+            return Err(e);
+        }
+        // Arm PM_OP_RESPAWN only after opening the executable and sending the
+        // birth blob, so a failed execve (e.g. ENOENT) never leaves respawn armed.
+        if let Some(pid) = respawn_pid {
+            let reply = match pm.call(
+                permabi::PM_OP_RESPAWN,
+                pid,
+                0,
+                [CapHandle(VOID_CAP as usize); 4],
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = nomad::cap::cap_destroy(purse);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = pm_errno(reply.status) {
+                let _ = nomad::cap::cap_destroy(purse);
+                return Err(e);
+            }
+        }
         pm.launch(image, sidecar, purse, terminal)
     }
 
@@ -1645,17 +1801,7 @@ impl RealTask {
     /// stream the replacement's blob, launch — `Ok(())` = the caller
     /// may exit (the server suppresses the relay's own death word).
     fn do_respawn(&mut self, pid: u64, req: &crate::task::SpawnRequest) -> Result<(), Errno> {
-        let Some(pm) = self.pm.as_mut() else {
-            return Err(Errno::NoSys);
-        };
-        let reply = pm.call(
-            permabi::PM_OP_RESPAWN,
-            pid,
-            0,
-            [CapHandle(VOID_CAP as usize); 4],
-        )?;
-        pm_errno(reply.status)?;
-        self.do_spawn(req, None).map(|_| ())
+        self.do_spawn_inner(req, None, Some(pid)).map(|_| ())
     }
 
     /// One `WAIT` poll: `Ok(Some((pid, death_word)))` when reaped,
@@ -1895,9 +2041,6 @@ impl crate::mem::MemPlane for RealMem {
     }
 
     fn write_page(&mut self, va: usize, data: &[u8]) {
-        // The fill word: the window's own live mapping — a plain copy
-        // through the process's own pages (the target's world; the
-        // pages were mapped RW for exactly this word).
         // SAFETY: the mapped, writable fill window.
         unsafe {
             core::ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len());
@@ -2030,14 +2173,13 @@ impl crate::thread::ThreadPlane for RealThread {
     }
 
     fn thread_join(&mut self, tls: u64) -> Result<(), Errno> {
-        let Some(&(_, _, join)) = self.threads.iter().find(|(t, _, _)| *t == tls) else {
+        let Some(&(_, ctx, join)) = self.threads.iter().find(|(t, _, _)| *t == tls) else {
             return Err(Errno::Srch);
         };
-        // The real park: `SLEEP_WAIT` on the thread's own handle —
-        // the kernel wakes it at the death bind's fire (the
-        // pending-wake-before-sleep word covers the raced exit).
         Self::res(nomad::sleep::sleep_wait(join, CapKind::Owned)).map(|_| ())?;
         self.threads.retain(|(t, _, _)| *t != tls);
+        let _ = nomad::cap::cap_destroy_owned(ctx);
+        let _ = nomad::cap::cap_destroy_owned(join);
         Ok(())
     }
 
@@ -2125,36 +2267,50 @@ impl crate::thread::RawFutex for RealFutex {
         }
     }
 
-    fn wake(&self, bucket: u64, count: usize) -> Result<usize, Errno> {
-        match nomad::sleep::futex_wake(CapHandle(bucket as usize), CapKind::Owned, count) {
+    fn wake(&self, bucket: u64, _count: usize) -> Result<usize, Errno> {
+        // Buckets are shared across (uaddr >> 12) & 15, so waking only 1 waiter
+        // can wake a thread parked on an unrelated mutex/condvar in the same
+        // bucket and lose the wakeup. Wake all waiters on the shared bucket;
+        // unrelated waiters re-check their futex word and re-park.
+        match nomad::sleep::futex_wake(CapHandle(bucket as usize), CapKind::Owned, i32::MAX as usize) {
             nomad::SysResult::Ok(n) => Ok(n),
             nomad::SysResult::Err(c) => Err(crate::mem::errno_from_kernel(c)),
         }
     }
 }
 
-/// Whether the CPU speaks `rdfsbase` (CPUID leaf 1, ECX bit 27 —
+/// Whether the CPU speaks `rdfsbase` (CPUID leaf 7, subleaf 0, EBX bit 0 —
 /// FSGSBASE; qemu's default `qemu64` does NOT, `-cpu max`/`host` do).
 #[cfg(target_arch = "x86_64")]
 fn fsgsbase_available() -> bool {
-    // SAFETY: CPUID is a user-mode instruction; leaf 1 is always
-    // present on x86-64 (the ARCHITECTURED word).
-    // LLVM reserves `rbx` on x86-64 and refuses it as an operand, so
-    // the scratch register saves it around the leaf and swaps cpuid's
-    // EBX output out into itself (the kernel's own `cpuid` shape).
-    let (_, ecx, _, _): (u32, u32, u32, u32);
+    let max_leaf: u32;
     unsafe {
         core::arch::asm!(
             "mov {0}, rbx",
             "cpuid",
             "xchg {0}, rbx",
             out(reg) _,
-            inlateout("eax") 1 => _,
-            lateout("ecx") ecx,
+            inlateout("eax") 0u32 => max_leaf,
+            lateout("ecx") _,
             lateout("edx") _,
         );
     }
-    ecx & (1 << 27) != 0
+    if max_leaf < 7 {
+        return false;
+    }
+    let ebx_val: u64;
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, rbx",
+            "cpuid",
+            "xchg {0}, rbx",
+            out(reg) ebx_val,
+            inlateout("eax") 7u32 => _,
+            inlateout("ecx") 0u32 => _,
+            lateout("edx") _,
+        );
+    }
+    (ebx_val as u32) & 1 != 0
 }
 
 /// `rdfsbase` — the FS segment register's own read (FSGSBASE's word).
@@ -2533,11 +2689,18 @@ pub mod c {
         if p.is_null() {
             return None;
         }
-        // SAFETY: the C caller's NUL-terminated string (the C
-        // contract's own word); bounded at PATH_MAX.
-        let bytes = unsafe { core::slice::from_raw_parts(p, PATH_MAX) };
-        let nul = bytes.iter().position(|&b| b == 0)?;
-        core::str::from_utf8(&bytes[..nul]).ok()
+        // Scan byte-by-byte up to PATH_MAX so we never read past the NUL
+        // terminator or assert dereferenceability of 4096 bytes.
+        let mut len = 0usize;
+        while len < PATH_MAX {
+            // SAFETY: caller passed a NUL-terminated C string.
+            if unsafe { p.add(len).read() } == 0 {
+                let bytes = unsafe { core::slice::from_raw_parts(p, len) };
+                return core::str::from_utf8(bytes).ok();
+            }
+            len += 1;
+        }
+        None
     }
 
     /// The errno word (the C world reads it after every -1).
@@ -3628,11 +3791,19 @@ pub mod c {
             set_errno(e.code());
             return -1;
         }
+        let nonblock = match st.fcntl(fd, F_GETFL, 0) {
+            Ok(f) => f & O_NONBLOCK != 0,
+            Err(_) => false,
+        };
         loop {
             match st.stream_connect_pending(fd) {
                 Ok(true) => {
                     set_errno(0);
                     return 0; // established — the connect's success word
+                }
+                Ok(false) if nonblock => {
+                    set_errno(Errno::InProgress.code());
+                    return -1;
                 }
                 Ok(false) => park_slice(),
                 // A datagram lane (the mix wall) or a lane-less slot:
@@ -3684,17 +3855,17 @@ pub mod c {
             }
         };
         let mut a = unsafe { addr.as_mut() };
+        let nonblock = match st.fcntl(fd, F_GETFL, 0) {
+            Ok(f) => f & O_NONBLOCK != 0,
+            Err(_) => false,
+        };
         loop {
             match st.accept(fd, a.as_deref_mut()) {
                 Ok(out) => {
                     set_errno(0);
                     return out;
                 }
-                Err(Errno::Again) => park_slice(),
-                Err(Errno::Intr) => {
-                    set_errno(Errno::Intr.code());
-                    return -1;
-                }
+                Err(Errno::Again) if !nonblock => park_slice(),
                 Err(e) => {
                     set_errno(e.code());
                     return -1;
@@ -3749,8 +3920,12 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        // SAFETY: the C caller's buffer, `len` bytes of it.
-        let data = unsafe { core::slice::from_raw_parts(buf, len) };
+        let data = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: non-null C buffer of `len` bytes.
+            unsafe { core::slice::from_raw_parts(buf, len) }
+        };
         let a = unsafe { addr.as_ref() };
         match answer(st.send_to(fd, data, a)) {
             Ok(n) => n as isize,
@@ -3783,8 +3958,12 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        // SAFETY: the C caller's buffer, `len` bytes of it.
-        let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+        let out = if len == 0 {
+            &mut []
+        } else {
+            // SAFETY: non-null C buffer of `len` bytes.
+            unsafe { core::slice::from_raw_parts_mut(buf, len) }
+        };
         let mut a = unsafe { addr.as_mut() };
         let nonblock = match st.fcntl(fd, F_GETFL, 0) {
             Ok(f) => f & O_NONBLOCK != 0,
@@ -3830,7 +4009,10 @@ pub mod c {
                 Ok(()) => 1,
                 Err(_) => 0,
             },
-            Err(_) => 0,
+            Err(code) => {
+                set_errno(code);
+                0
+            }
         }
     }
 
@@ -3863,10 +4045,13 @@ pub mod c {
         } else {
             unsafe { core::slice::from_raw_parts_mut(fds, nfds) }
         };
-        let mut left = if timeout < 0 {
+        let deadline = if timeout < 0 {
             None // forever — the INFTIM word
+        } else if timeout == 0 {
+            Some(0u64)
         } else {
-            Some(timeout as u32) // milliseconds remaining
+            let now = crate::time::Clock::now_ns(&RealClock).unwrap_or(0);
+            Some(now.saturating_add((timeout as u64).saturating_mul(1_000_000)))
         };
         loop {
             match st.poll(rows) {
@@ -3884,15 +4069,19 @@ pub mod c {
                     return -1;
                 }
             }
-            match left {
-                None => park_slice(), // INFTIM: the slice parks forever-loop
+            match deadline {
+                None => park_slice(),
                 Some(0) => {
                     set_errno(0);
-                    return 0; // spent — the timeout's own word
+                    return 0;
                 }
-                Some(ms) => {
+                Some(dl) => {
+                    let now = crate::time::Clock::now_ns(&RealClock).unwrap_or(dl);
+                    if now >= dl {
+                        set_errno(0);
+                        return 0;
+                    }
                     park_slice();
-                    left = Some(ms.saturating_sub(2));
                 }
             }
         }
@@ -4096,7 +4285,7 @@ pub mod c {
 
     /// `setenv(3)`.
     #[unsafe(no_mangle)]
-    pub extern "C" fn posix_setenv(name: *const u8, value: *const u8, _overwrite: i32) -> i32 {
+    pub extern "C" fn posix_setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32 {
         let st = match state() {
             Ok(s) => s,
             Err(code) => {
@@ -4105,13 +4294,22 @@ pub mod c {
             }
         };
         match (cstr(name), cstr(value)) {
-            (Some(n), Some(v)) => match st.environ().set(n, v) {
-                Ok(()) => 0,
-                Err(()) => {
+            (Some(n), Some(v)) => {
+                if n.is_empty() || n.contains('=') {
                     set_errno(Errno::InVal.code());
-                    -1
+                    return -1;
                 }
-            },
+                if overwrite == 0 && st.environ().get(n).is_some() {
+                    return 0;
+                }
+                match st.environ().set(n, v) {
+                    Ok(()) => 0,
+                    Err(()) => {
+                        set_errno(Errno::InVal.code());
+                        -1
+                    }
+                }
+            }
             _ => {
                 set_errno(Errno::InVal.code());
                 -1
@@ -4130,12 +4328,12 @@ pub mod c {
             }
         };
         match cstr(name) {
-            Some(n) => {
+            Some(n) if !n.is_empty() && !n.contains('=') => {
                 st.environ().unset(n);
                 set_errno(0);
                 0
             }
-            None => {
+            _ => {
                 set_errno(Errno::InVal.code());
                 -1
             }
@@ -4406,6 +4604,29 @@ pub mod c {
             Ok(pid) => pid as i64,
             Err(_) => -i64::from(ERRNO.load(core::sync::atomic::Ordering::Relaxed)),
         }
+    }
+
+    /// Switches libposix's active FS session (both VFS and spawned
+    /// children's FS grant) to `fs_cap`, or restores the boot FS
+    /// session when `fs_cap == 0`. Returns 0 on success, -1 on error.
+    #[cfg(target_os = "none")]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn nomad_set_fs_session(fs_cap: u64) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let target = (fs_cap != 0 && fs_cap != nomad::wire::VOID_CAP)
+            .then(|| CapHandle(fs_cap as usize));
+        if st.vfs_mut().set_fs_session(target).is_err() {
+            set_errno(Errno::Io.code());
+            return -1;
+        }
+        st.planes_mut().task.set_fs_session(target);
+        0
     }
 
     /// `posix_spawn(2)` (the `spawnattr` word: NULL only — there is no
@@ -4792,6 +5013,26 @@ pub mod c {
         }
     }
 
+    /// `open(2)` with explicit creation mode (`O_CREAT`): the fd, or -1 + errno.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_open_mode(path: *const u8, flags: i32, mode: u32) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let Some(p) = cstr(path) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        match answer(st.open_mode(p, flags, mode)) {
+            Ok(fd) => fd,
+            Err(_) => -1,
+        }
+    }
+
     /// `open(2)`: the fd, or -1 + errno.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_open(path: *const u8, flags: i32) -> i32 {
@@ -4845,8 +5086,12 @@ pub mod c {
             set_errno(Errno::Io.code());
             return -1;
         }
-        // SAFETY: the C caller's buffer, `count` bytes of it.
-        let out = unsafe { core::slice::from_raw_parts_mut(buf, count) };
+        let out = if count == 0 {
+            &mut []
+        } else {
+            // SAFETY: non-null C buffer of `count` bytes.
+            unsafe { core::slice::from_raw_parts_mut(buf, count) }
+        };
         answer(st.random_bytes(out).map(|()| count as isize)).unwrap_or(-1)
     }
 
@@ -4878,17 +5123,15 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        // SAFETY: the C caller's buffer, `count` bytes of it.
-        let out = unsafe { core::slice::from_raw_parts_mut(buf, count) };
-        // The blocking gate: the descriptor's own `O_NONBLOCK` bit (the
-        // console trio parks always — the spawner's own word).
-        let nonblock = if (0..3).contains(&fd) {
-            false
+        let out = if count == 0 {
+            &mut []
         } else {
-            match st.fcntl(fd, F_GETFL, 0) {
-                Ok(f) => f & O_NONBLOCK != 0,
-                Err(_) => false,
-            }
+            // SAFETY: non-null C buffer of `count` bytes.
+            unsafe { core::slice::from_raw_parts_mut(buf, count) }
+        };
+        let nonblock = match st.fcntl(fd, F_GETFL, 0) {
+            Ok(f) => f & O_NONBLOCK != 0,
+            Err(_) => false,
         };
         loop {
             match st.read(fd, out) {
@@ -4918,11 +5161,28 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        // SAFETY: the C caller's buffer, `count` bytes of it.
-        let data = unsafe { core::slice::from_raw_parts(buf, count) };
-        match answer(st.write(fd, data)) {
-            Ok(n) => n as isize,
-            Err(_) => -1,
+        let data = if count == 0 {
+            &[]
+        } else {
+            // SAFETY: non-null C buffer of `count` bytes.
+            unsafe { core::slice::from_raw_parts(buf, count) }
+        };
+        let nonblock = match st.fcntl(fd, F_GETFL, 0) {
+            Ok(f) => f & O_NONBLOCK != 0,
+            Err(_) => false,
+        };
+        loop {
+            match st.write(fd, data) {
+                Ok(n) => {
+                    set_errno(0);
+                    return n as isize;
+                }
+                Err(Errno::Again) if !nonblock => park_slice(),
+                Err(e) => {
+                    set_errno(e.code());
+                    return -1;
+                }
+            }
         }
     }
 
@@ -4975,6 +5235,12 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_unlink(path: *const u8) -> i32 {
         wrap_unit(state(), path, |st, p| st.unlink(p))
+    }
+
+    /// `mkdir(2)` with explicit mode.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_mkdir_mode(path: *const u8, mode: u32) -> i32 {
+        wrap_unit(state(), path, |st, p| st.mkdir_mode(p, mode))
     }
 
     /// `mkdir(2)`.
@@ -5053,6 +5319,26 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_lstat(path: *const u8, out: *mut crate::stat::Stat) -> i32 {
         wrap_stat(state(), path, out, |st, p, o| st.lstat(p, o))
+    }
+
+    /// `fstat(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fstat(fd: i32, out: *mut crate::stat::Stat) -> i32 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let Some(o) = (unsafe { out.as_mut() }) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        match answer(st.fstat(fd, o)) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
     }
 
     // -- the v4 attribute plane's C row (the metadata round) ----------
@@ -5231,6 +5517,9 @@ pub mod c {
         match (cstr(path), cstr(name)) {
             (Some(p), Some(n)) => match answer(st.getxattr(p, n)) {
                 Ok(v) => {
+                    if size == 0 {
+                        return v.len() as isize;
+                    }
                     if v.len() > size {
                         set_errno(Errno::Range.code());
                         return -1;
@@ -5268,6 +5557,9 @@ pub mod c {
             Some(p) => match answer(st.listxattr(p)) {
                 Ok(names) => {
                     let total: usize = names.iter().map(|n| n.len() + 1).sum();
+                    if size == 0 {
+                        return total as isize;
+                    }
                     if total > size {
                         set_errno(Errno::Range.code());
                         return -1;
@@ -5354,8 +5646,12 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        // SAFETY: the C caller's buffer, `size` bytes of it.
-        let out = unsafe { core::slice::from_raw_parts_mut(buf, size) };
+        let out = if size == 0 {
+            &mut []
+        } else {
+            // SAFETY: non-null C buffer of `size` bytes.
+            unsafe { core::slice::from_raw_parts_mut(buf, size) }
+        };
         match answer(st.getdents(fd, out)) {
             Ok(n) => n as isize,
             Err(_) => -1,

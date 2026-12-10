@@ -1,0 +1,8 @@
+[package]
+name = "libcompose"
+description = "Software composition for the compositor: images in shared memory, SRC copy with format conversion, premultiplied OVER, solid fills and damage regions. no_std, no allocation in the pixel paths."
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "compose"

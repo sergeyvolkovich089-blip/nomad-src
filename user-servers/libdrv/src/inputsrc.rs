@@ -29,7 +29,7 @@ use inputabi::{
 };
 use nomad::{
     CapHandle, CapKind, MsgRegs, Rights, SysResult,
-    cap::{cap_destroy, cap_mint},
+    cap::{cap_destroy, cap_destroy_owned, cap_mint},
     mem,
     ring::EventFrame,
     session::ClientSession,
@@ -100,6 +100,7 @@ impl InputPlane {
         let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
         let sent = caps.map(|c| CapHandle(c as usize));
         if dev.call(&mut msg, &sent, &mut reply_caps).is_err() {
+            let _ = cap_destroy(CapHandle(ep));
             return false;
         }
         for c in reply_caps.iter().filter(|c| c.0 != VOID_CAP as usize) {
@@ -122,6 +123,24 @@ impl InputPlane {
         let session = ClientSession::connect_conveyed(
             CapHandle(badged as usize), CapKind::Ref, self.pool, self.as_cap, self.layout.session_va,
         );
+        if let Err(e) = &session {
+            let mut buf = [0u8; 64];
+            struct W<'a>(&'a mut [u8], usize);
+            impl core::fmt::Write for W<'_> {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let b = s.as_bytes();
+                    let n = b.len().min(self.0.len() - self.1);
+                    self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
+                    self.1 += n;
+                    Ok(())
+                }
+            }
+            use core::fmt::Write;
+            let mut w = W(&mut buf, 0);
+            let _ = write!(w, "inputsrc: open({:#x}) err: {:?}", badged, e);
+            let len = w.1;
+            nomad::log::log(&buf[..len]);
+        }
         self.session = session.ok();
         self.session.is_some()
     }
@@ -163,7 +182,7 @@ impl InputPlane {
         let Some(page) = self.alloc(0) else { return false };
         let rw = Rights::READ.union(Rights::WRITE);
         if !self.map(page, self.layout.scratch_va, rw) {
-            let _ = cap_destroy(page);
+            let _ = cap_destroy_owned(page);
             return false;
         }
         // SAFETY: the scratch window maps exactly this one page.
@@ -186,9 +205,17 @@ impl InputPlane {
 
         let device = match (encoded, desc_ref, ring_ref) {
             (true, Some(d), Some(r)) => self.call(INPUT_OP_REGISTER, 0, [d as u64, r as u64]),
-            _ => None,
+            (_, d_opt, r_opt) => {
+                if let Some(d) = d_opt {
+                    let _ = cap_destroy(CapHandle(d));
+                }
+                if let Some(r) = r_opt {
+                    let _ = cap_destroy(CapHandle(r));
+                }
+                None
+            }
         };
-        let _ = cap_destroy(page);
+        let _ = cap_destroy_owned(page);
         match (device, ring, ring_frame) {
             (Some(device), Some(ring), Some(frame)) => {
                 self.slots[slot] = true;
@@ -200,7 +227,7 @@ impl InputPlane {
                     let _ = mem::mem_unmap_kind(self.as_cap, CapKind::Ref, ring_va, RING_BYTES);
                 }
                 if let Some(f) = frame {
-                    let _ = cap_destroy(f);
+                    let _ = cap_destroy_owned(f);
                 }
                 false
             }
@@ -247,7 +274,7 @@ impl InputPlane {
             msg.r[1] = INPUT_OP_EVENT_KICK;
             msg.r[3] = device;
             let sent = match self.session.as_mut() {
-                Some(session) => session.send(&msg, &[CapHandle(VOID_CAP as usize); 4]).is_ok(),
+                Some(session) => session.try_send(&msg, &[CapHandle(VOID_CAP as usize); 4]).is_ok(),
                 None => false,
             };
             if !sent {
@@ -260,7 +287,7 @@ impl InputPlane {
         let va = self.layout.rings_va + s.slot * RING_BYTES;
         // The ring view is plain words over the mapping: unmapping ends it.
         let _ = mem::mem_unmap_kind(self.as_cap, CapKind::Ref, va, RING_BYTES);
-        let _ = cap_destroy(s.frame);
+        let _ = cap_destroy_owned(s.frame);
         self.slots[s.slot] = false;
     }
 
@@ -273,7 +300,11 @@ impl InputPlane {
         msg.r[3] = a;
         let sent = [caps[0], caps[1], VOID_CAP, VOID_CAP].map(|c| CapHandle(c as usize));
         let mut reply_caps = [CapHandle(VOID_CAP as usize); 4];
-        session.call(&mut msg, &sent, &mut reply_caps).ok()?;
+        let res = session.call(&mut msg, &sent, &mut reply_caps);
+        for c in reply_caps.iter().filter(|c| c.0 != VOID_CAP as usize) {
+            let _ = cap_destroy(*c);
+        }
+        res.ok()?;
         // The reply words: [tag, status, device, 0].
         (msg.r[2] == INPUT_OK).then_some(msg.r[3])
     }

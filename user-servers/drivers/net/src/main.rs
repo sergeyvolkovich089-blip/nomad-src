@@ -538,7 +538,7 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     let msix = unsafe {
         let bars = HAL.net_ref().bars();
         drv_net::msix::wire(
-            &fw,
+            &mut fw,
             bus,
             device,
             function,
@@ -552,6 +552,10 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     // inside run forwards it — a refused spawn degrades to the
     // request-boundary poll).
     let mut resolver = FrameResolverReal::new(as_cap);
-    let code = drv_net::dispatch::run(&mut volume, &mut resolver, &auth, msix.as_ref().ok());
+    let msi_lines: Vec<u64> = match msix {
+        Ok(armed) => alloc::vec![armed.rx_cap, armed.tx_cap],
+        Err(_) => Vec::new(),
+    };
+    let code = drv_net::dispatch::run(&mut volume, &mut resolver, &auth, &msi_lines);
     exit(code);
 }

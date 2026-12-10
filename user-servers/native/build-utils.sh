@@ -31,19 +31,22 @@ compile "$here/libpad/src/console.c" -o "$work/console.o"
 compile "$here/libnomad-c/src/nm.c" -o "$work/nm.o"
 compile "$here/utils/files.c" -o "$work/files.o"
 compile "$here/utils/system.c" -o "$work/system.o"
+compile "$here/utils/proc.c" -o "$work/proc.o"
+compile "$here/utils/usr.c" -o "$work/usr.o"
 
-commands="ld catf cpf crd dlf mvf chn lvolfs date shut"
+commands="ld catf cpf crd dlf mvf chn lvolfs date shut load tasks usr"
 for cmd in $commands; do
     entry=$cmd
     if [ "$cmd" = date ]; then
         entry=nomad_date
     fi
     compile -DNOMAD_UTILITY="$entry" "$here/utils/main.c" -o "$work/main.o"
-    "$driver" link "$work/main.o" "$work/files.o" "$work/system.o" "$work/nm.o" "$work/pad.o" "$work/wire.o" "$work/console.o" "$work/gfx.o" \
+    "$driver" link "$work/main.o" "$work/files.o" "$work/system.o" "$work/proc.o" "$work/usr.o" "$work/nm.o" "$work/pad.o" "$work/wire.o" "$work/console.o" "$work/gfx.o" \
         -o "$work/$cmd"
     case $cmd in
         shut) ;; # srv-exec's manifest supports fs, net and timer; power is a platform grant.
-        date) printf '<app name="%s"></app>\n' "$cmd" > "$work/$cmd.xml" ;;
+        usr) printf '<app name="usr"><grant service="auth"/></app>\n' > "$work/usr.xml" ;;
+        date | load | tasks) printf '<app name="%s"></app>\n' "$cmd" > "$work/$cmd.xml" ;;
         *) printf '<app name="%s"><grant service="fs"/></app>\n' "$cmd" > "$work/$cmd.xml" ;;
     esac
 done

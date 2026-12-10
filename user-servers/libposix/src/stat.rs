@@ -191,6 +191,7 @@ impl Stat {
     pub fn from_synth(kind_bits: u32, ino: u64, rdev: u64, size: u64) -> Self {
         let mut st = Self::zeroed();
         st.st_ino = ino;
+        st.st_nlink = if kind_bits == S_IFDIR { 2 } else { 1 };
         st.st_mode = kind_bits | MODE_PERMS;
         st.st_rdev = rdev;
         st.st_size = size as i64;
@@ -253,6 +254,8 @@ pub fn dirent_type(kind: u8) -> u8 {
         fs::FS_KIND_DIR => DT_DIR,
         fs::FS_KIND_SYMLINK => DT_LNK,
         fs::FS_KIND_FILE => DT_REG,
+        3 => DT_CHR, // NODE_CHAR
+        4 => DT_BLK, // NODE_BLOCK
         _ => DT_UNKNOWN,
     }
 }

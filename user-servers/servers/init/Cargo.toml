@@ -6,18 +6,10 @@ description = "SRV.Sys.Init — the root task: the machine's process keeper and 
 
 [features]
 # The bare-metal root-task binary: built for x86_64-unknown-none only
-# (`required-features` keeps it out of host builds and tests).
-boot = ["dep:authabi", "dep:devabi", "dep:fs", "dep:netsockabi", "dep:permabi", "dep:timerabi", "dep:platabi", "dep:inputabi"]
-# The stand guests (BRIEF-5 §4, the `build-bundle` step's own words):
-# the features embed the guest's bundled images and facts pages —
-# enabled only by `tools/build-bundle` (which writes the image files
-# first); host builds never see them.
-guest-a = ["boot"]
-toolchain-smoke = ["guest-a"]
-guest-b = ["boot"]
-guest-usb = ["boot", "dep:pci"]
-# The console stand (stage 6): PS/2 → srv-input → lwsyslogin, local auth.
-guest-console = ["boot"]
+# (`required-features` keeps it out of host builds and tests). One init
+# for every stand: what it raises comes from the boot pack's plan
+# (facts.rs), never from build features.
+boot = ["dep:authabi", "dep:devabi", "dep:fs", "dep:netsockabi", "dep:permabi", "dep:timerabi", "dep:platabi", "dep:inputabi", "dep:pci", "dep:bootpak"]
 
 [[bin]]
 name = "srv-init"
@@ -50,6 +42,8 @@ permabi = { package = "mimoza-permabi", path = "../../abi/permabi", optional = t
 platabi = { package = "mimoza-platabi", path = "../../abi/platabi", optional = true }
 inputabi = { package = "mimoza-inputabi", path = "../../abi/inputabi", optional = true }
 pci = { package = "mimoza-pci", path = "../../abi/pcicfg", default-features = false, optional = true }
+# The boot pack's reader (the servers, their facts pages, the plan).
+bootpak = { package = "mimoza-bootpak", path = "../../abi/bootpak", optional = true }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }

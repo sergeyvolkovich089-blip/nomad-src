@@ -553,7 +553,7 @@ impl KernelSeam for RealKernel {
         let door = self.session_mint.ok_or(KernelError(0x101))?;
         match nomad::cap::cap_mint(
             nomad::caps::handle_of(door), nomad::caps::kind_of(door),
-            Rights::WRITE.union(Rights::TRANSFER), brand as usize,
+            Rights::WRITE.union(Rights::TRANSFER).union(Rights::MINT), brand as usize,
         ) {
             SysResult::Ok(h) => Ok(h as u64),
             SysResult::Err(c) => Err(err(c)),

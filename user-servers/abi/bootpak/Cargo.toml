@@ -1,0 +1,13 @@
+[package]
+name = "mimoza-bootpak"
+version = "0.1.0"
+edition.workspace = true
+description = "The boot pack (/nomad/boot.pak): the files the loader hands init as one read-only region — the servers' images, their facts pages, srv-fs's boot files and the boot plan. Mirrored by kernel/bootloader/core/bootpak.zig."
+
+[lib]
+name = "bootpak"
+path = "src/lib.rs"
+
+[features]
+# The writer (build-bundle); the reader is no_std and allocation-free.
+std = []

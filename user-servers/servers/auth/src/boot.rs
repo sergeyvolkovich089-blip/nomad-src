@@ -44,9 +44,11 @@ impl Sources {
 
     /// The walk's filter: a service-sender tranche role (the loader's
     /// connect grants — the badge is the service's brand word), never
-    /// the server's own service identity.
+    /// the server's own service identity, and never the server's own
+    /// store road (the `fsau` FS session holds the `auth` label: a
+    /// bundle carrying it would hand every session the user store).
     pub fn accepts(role: u64, brand: u64) -> bool {
-        role == ROLE_SERVICE && brand != AUTH_SERVICE_BRAND
+        role == ROLE_SERVICE && brand != AUTH_SERVICE_BRAND && brand != fs::FS_AUTH_BRAND
     }
 
     pub fn as_slice(&self) -> &[u64] {
@@ -92,6 +94,7 @@ mod tests {
         assert!(!Sources::accepts(nomad::tranche::ROLE_SELF_AS, u32::from_le_bytes(*b"fsrv") as u64));
         // The escalation decoy: the server's own service brand.
         assert!(!Sources::accepts(ROLE_SERVICE, AUTH_SERVICE_BRAND));
+        assert!(!Sources::accepts(ROLE_SERVICE, fs::FS_AUTH_BRAND));
     }
 
     #[test]

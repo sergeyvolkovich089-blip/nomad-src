@@ -49,6 +49,8 @@ static const char *status_text(uint64_t status) {
     case NM_FS_E_BUSY: return "filesystem busy";
     case NM_FS_E_BOUNDS: return "invalid offset or transfer size";
     case NM_FS_E_NOATTR: return "no such fork";
+    case NM_FS_E_HANDLES: return "too many open files";
+    case NM_FS_E_NFILE: return "too many open files in system";
     default: return "filesystem I/O error";
     }
 }

@@ -87,6 +87,7 @@ mod tests {
             oneshot: &TIMER,
             now: || 1600,
             freq: || 1000,
+            cpu_stats: |_| None,
         };
         let c = setup();
         let object = c

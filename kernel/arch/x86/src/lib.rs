@@ -57,6 +57,7 @@ pub mod apic;
 pub mod debug;
 pub mod fpu;
 pub mod gdt;
+pub mod harden;
 pub mod idt;
 pub mod iommu;
 pub mod ioport;

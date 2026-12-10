@@ -90,6 +90,12 @@ pub fn on_delivery<S: LaunchSeam>(
                 if app.exit.is_none() {
                     let _ = seam.task_destroy(app.proc_cap);
                     let _ = seam.cap_drop(app.service);
+                    if app.fs_session != 0 {
+                        seam.fs_end_session(app.fs_session);
+                    }
+                    if app.app_pool != 0 {
+                        seam.pool_drop(app.app_pool);
+                    }
                 }
                 world.registry.set_exit(app.pid, word);
                 world.watches.on_death(app.pid, word);
@@ -113,6 +119,12 @@ pub fn on_delivery<S: LaunchSeam>(
                 while let Some(r) = world.registry.pop_retired(pid) {
                     seam.task_release(r.proc_cap);
                     let _ = seam.cap_drop(r.service);
+                    if r.fs_session != 0 {
+                        seam.fs_end_session(r.fs_session);
+                    }
+                    if r.app_pool != 0 {
+                        seam.pool_drop(r.app_pool);
+                    }
                 }
                 return;
             }
@@ -128,6 +140,12 @@ pub fn on_delivery<S: LaunchSeam>(
             if let Some(app) = row.filter(|a| a.exit.is_none()) {
                 seam.task_release(app.proc_cap);
                 let _ = seam.cap_drop(app.service);
+                if app.fs_session != 0 {
+                    seam.fs_end_session(app.fs_session);
+                }
+                if app.app_pool != 0 {
+                    seam.pool_drop(app.app_pool);
+                }
             }
             let _ = world.registry.set_exit(brand, data[1]);
             wake_waiters(world, seam, brand);
@@ -315,6 +333,9 @@ mod tests {
             proc_cap: 0x99,
             granted_mask: 1,
             exit: None,
+            name: [0; 16],
+            fs_session: 0,
+            app_pool: 0,
         })
         .unwrap();
         let mut pending = ArgvStore::new();
@@ -324,7 +345,7 @@ mod tests {
             pending: &mut pending,
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
-            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0 },
+            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0 },
             gate: gate(),
         };
         let mut seam = DestroyOnly { sent: std::vec::Vec::new(), destroyed: std::vec::Vec::new(), woken: std::vec::Vec::new(), doors: std::vec::Vec::new() };
@@ -347,7 +368,7 @@ mod tests {
         // The suppressed relay-exit: the badge rides the high bit — no
         // death for the row, but the displaced image's parked levers
         // (an execve's old proc cap) are released now.
-        assert!(world.registry.retire(crate::registry::Retired { pid: 7, proc_cap: 0x66, service: 0x67 }));
+        assert!(world.registry.retire(crate::registry::Retired { pid: 7, proc_cap: 0x66, service: 0x67, fs_session: 0, app_pool: 0 }));
         on_delivery(&mut world, &mut seam, OPC_NOTIFY, 7 | PM_DEATH_SUPPRESS, &[0, 0, 0, 0]);
         assert_eq!(world.registry.by_pid(7).unwrap().exit, Some((1 << 60) | 3));
         assert_eq!(seam.destroyed, std::vec![0x66], "the husk of the displaced image");
@@ -368,6 +389,9 @@ mod tests {
             proc_cap: 0x98,
             granted_mask: 1,
             exit: None,
+            name: [0; 16],
+            fs_session: 0,
+            app_pool: 0,
         })
         .unwrap();
         let mut pending = ArgvStore::new();
@@ -377,7 +401,7 @@ mod tests {
             pending: &mut pending,
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
-            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0 },
+            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0 },
             gate: gate(),
         };
         let mut seam = DestroyOnly { sent: std::vec::Vec::new(), destroyed: std::vec::Vec::new(), woken: std::vec::Vec::new(), doors: std::vec::Vec::new() };
@@ -392,7 +416,7 @@ mod tests {
     #[test]
     fn a_keeper_death_fans_out_to_the_watchers_and_a_suppressed_one_does_not() {
         let mut apps = Apps::new();
-        apps.add(App { brand: 0xAA, pid: 9, service: 0x90, task_id: 0x91, proc_cap: 0x92, granted_mask: 1, exit: None })
+        apps.add(App { brand: 0xAA, pid: 9, service: 0x90, task_id: 0x91, proc_cap: 0x92, granted_mask: 1, exit: None, name: [0; 16], fs_session: 0, app_pool: 0 })
             .unwrap();
         let mut pending = ArgvStore::new();
         let mut waits = PendingWaits::new();
@@ -401,7 +425,7 @@ mod tests {
             pending: &mut pending,
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
-            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0 },
+            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0 },
             gate: gate(),
         };
         let sink_badge = permabi::PM_WATCH_SINK_BADGE | 1;

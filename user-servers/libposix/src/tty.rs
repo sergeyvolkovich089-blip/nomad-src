@@ -64,6 +64,15 @@ pub const TOSTOP: u32 = 0x0100;
 /// raw, the module doc says so).
 pub const IEXTEN: u32 = 0x8000;
 
+/// `ISTRIP` (x86-64: 0o0040) — strip 8th bit on input.
+pub const ISTRIP: u32 = 0o0040;
+/// `INLCR` (x86-64: 0o0100) — translate NL to CR on input.
+pub const INLCR: u32 = 0o0100;
+/// `IGNCR` (x86-64: 0o0200) — ignore CR on input.
+pub const IGNCR: u32 = 0o0200;
+/// `ICRNL` (x86-64: 0o0400) — translate CR to NL on input.
+pub const ICRNL: u32 = 0o0400;
+
 /// `OPOST` (x86-64: 0x1) — the output processing bit.
 pub const OPOST: u32 = 0x0001;
 /// `ONLCR` (x86-64: 0x4) — NL-to-CRNL on output.
@@ -280,26 +289,37 @@ impl LineEditor {
     pub fn feed(&mut self, raw: &[u8], t: &Termios) -> FeedOut {
         let mut out = FeedOut::default();
         let echo_bit = t.c_lflag & ECHO != 0;
-        for &b in raw {
-            // ISIG: the control trio (VINTR/VQUIT enqueue, VSUSP is
-            // consumed and dropped — the job-control plane does not
-            // exist, the honest word; the line is NOT flushed either
-            // when NOFLSH is set, else it is).
-            if t.isig() && b == t.c_cc[VINTR] {
+        for &orig in raw {
+            let mut b = orig;
+            if t.c_iflag & ISTRIP != 0 {
+                b &= 0x7f;
+            }
+            if b == b'\r' {
+                if t.c_iflag & IGNCR != 0 {
+                    continue;
+                }
+                if t.c_iflag & ICRNL != 0 {
+                    b = b'\n';
+                }
+            } else if b == b'\n' && t.c_iflag & INLCR != 0 {
+                b = b'\r';
+            }
+            // ISIG: the control trio (0 = _POSIX_VDISABLE, disabled).
+            if t.isig() && b != 0 && b == t.c_cc[VINTR] {
                 out.signal = Some(SIGINT);
                 if t.c_lflag & NOFLSH == 0 {
                     self.line.clear();
                 }
                 continue;
             }
-            if t.isig() && b == t.c_cc[VQUIT] {
+            if t.isig() && b != 0 && b == t.c_cc[VQUIT] {
                 out.signal = Some(SIGQUIT);
                 if t.c_lflag & NOFLSH == 0 {
                     self.line.clear();
                 }
                 continue;
             }
-            if t.isig() && b == t.c_cc[VSUSP] {
+            if t.isig() && b != 0 && b == t.c_cc[VSUSP] {
                 // No SIGTSTP exists to raise: consumed, dropped.
                 continue;
             }
@@ -312,21 +332,21 @@ impl LineEditor {
                 self.ready.push(b);
                 continue;
             }
-            // The canonical words.
-            if b == t.c_cc[VERASE] {
+            // The canonical words (0 = _POSIX_VDISABLE, disabled).
+            if b != 0 && b == t.c_cc[VERASE] {
                 if self.line.pop().is_some() && t.c_lflag & ECHOE != 0 {
                     out.echo.extend_from_slice(b"\x08 \x08");
                 }
                 continue;
             }
-            if b == t.c_cc[VKILL] {
+            if b != 0 && b == t.c_cc[VKILL] {
                 self.line.clear();
                 if t.c_lflag & ECHOK != 0 {
                     out.echo.push(b'\n');
                 }
                 continue;
             }
-            if b == t.c_cc[VWERASE] {
+            if b != 0 && b == t.c_cc[VWERASE] {
                 // The word-erase word (the 2026-12-06 fix): erase
                 // the word, the blanks after it AND the blanks before
                 // it — the classic WERASE discipline (musl/termios:
@@ -352,7 +372,7 @@ impl LineEditor {
                 }
                 continue;
             }
-            if b == t.c_cc[VEOF] {
+            if b != 0 && b == t.c_cc[VEOF] {
                 if !self.line.is_empty() {
                     self.ready.append(&mut self.line);
                 } else {

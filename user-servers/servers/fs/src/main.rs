@@ -402,6 +402,12 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     }
     vfs.register_session(fs::FS_SERVICE_BRAND, "system", R_ALL);
     vfs.register_session(u32::from_le_bytes(*b"devf") as u64, "srv-dev", R_READ);
+    // SRV.Auth: the whole tree, plus the entries labeled `auth` (the
+    // user store) that no other session can see.
+    vfs.register_session(fs::FS_AUTH_BRAND, "srv-auth", R_ALL);
+    // `*`: srv-auth labels the users' homes (`u<uid>`) and keeps its
+    // own store under `auth`.
+    let _ = vfs.grant_labels(fs::FS_AUTH_BRAND, &[fs::FS_AUTH_LABEL, fs::FS_LABEL_ALL]);
     if let Err(err) = load_sessions(&mut kernel, br.config, &mut vfs) {
         boot_fail(&format!("fs: session table: {err}"), 4);
     }

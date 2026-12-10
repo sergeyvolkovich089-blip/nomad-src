@@ -45,6 +45,7 @@ static WL_DISPLAY_EVENTS: [Message; 2] = [
     Message { name: c"delete_id".as_ptr(), signature: c"u".as_ptr(), types: WL_DISPLAY_EVENTS_1_TYPES.as_ptr() },
 ];
 /// `wl_display` version 1.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_display_interface"))]
 pub static WL_DISPLAY_INTERFACE: Interface = Interface {
     name: c"wl_display".as_ptr(),
     version: 1,
@@ -94,6 +95,7 @@ static WL_REGISTRY_EVENTS: [Message; 2] = [
     Message { name: c"global_remove".as_ptr(), signature: c"u".as_ptr(), types: WL_REGISTRY_EVENTS_1_TYPES.as_ptr() },
 ];
 /// `wl_registry` version 1.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_registry_interface"))]
 pub static WL_REGISTRY_INTERFACE: Interface = Interface {
     name: c"wl_registry".as_ptr(),
     version: 1,
@@ -129,6 +131,7 @@ static WL_CALLBACK_EVENTS: [Message; 1] = [
     Message { name: c"done".as_ptr(), signature: c"u".as_ptr(), types: WL_CALLBACK_EVENTS_0_TYPES.as_ptr() },
 ];
 /// `wl_callback` version 1.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_callback_interface"))]
 pub static WL_CALLBACK_INTERFACE: Interface = Interface {
     name: c"wl_callback".as_ptr(),
     version: 1,
@@ -165,6 +168,7 @@ static WL_COMPOSITOR_REQUESTS: [Message; 3] = [
 static WL_COMPOSITOR_EVENTS: [Message; 0] = [
 ];
 /// `wl_compositor` version 7.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_compositor_interface"))]
 pub static WL_COMPOSITOR_INTERFACE: Interface = Interface {
     name: c"wl_compositor".as_ptr(),
     version: 7,
@@ -203,6 +207,7 @@ static WL_SHM_POOL_REQUESTS: [Message; 3] = [
 static WL_SHM_POOL_EVENTS: [Message; 0] = [
 ];
 /// `wl_shm_pool` version 3.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_shm_pool_interface"))]
 pub static WL_SHM_POOL_INTERFACE: Interface = Interface {
     name: c"wl_shm_pool".as_ptr(),
     version: 3,
@@ -248,6 +253,7 @@ static WL_SHM_EVENTS: [Message; 1] = [
     Message { name: c"format".as_ptr(), signature: c"u".as_ptr(), types: WL_SHM_EVENTS_0_TYPES.as_ptr() },
 ];
 /// `wl_shm` version 3.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_shm_interface"))]
 pub static WL_SHM_INTERFACE: Interface = Interface {
     name: c"wl_shm".as_ptr(),
     version: 3,
@@ -441,6 +447,7 @@ static WL_BUFFER_EVENTS: [Message; 1] = [
     Message { name: c"release".as_ptr(), signature: c"".as_ptr(), types: core::ptr::null() },
 ];
 /// `wl_buffer` version 1.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_buffer_interface"))]
 pub static WL_BUFFER_INTERFACE: Interface = Interface {
     name: c"wl_buffer".as_ptr(),
     version: 1,
@@ -487,6 +494,7 @@ static WL_DATA_OFFER_EVENTS: [Message; 3] = [
     Message { name: c"action".as_ptr(), signature: c"3u".as_ptr(), types: WL_DATA_OFFER_EVENTS_2_TYPES.as_ptr() },
 ];
 /// `wl_data_offer` version 4.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_data_offer_interface"))]
 pub static WL_DATA_OFFER_INTERFACE: Interface = Interface {
     name: c"wl_data_offer".as_ptr(),
     version: 4,
@@ -548,6 +556,7 @@ static WL_DATA_SOURCE_EVENTS: [Message; 6] = [
     Message { name: c"action".as_ptr(), signature: c"3u".as_ptr(), types: WL_DATA_SOURCE_EVENTS_5_TYPES.as_ptr() },
 ];
 /// `wl_data_source` version 4.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_data_source_interface"))]
 pub static WL_DATA_SOURCE_INTERFACE: Interface = Interface {
     name: c"wl_data_source".as_ptr(),
     version: 4,
@@ -609,6 +618,7 @@ static WL_DATA_DEVICE_EVENTS: [Message; 6] = [
     Message { name: c"selection".as_ptr(), signature: c"?o".as_ptr(), types: WL_DATA_DEVICE_EVENTS_5_TYPES.as_ptr() },
 ];
 /// `wl_data_device` version 4.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_data_device_interface"))]
 pub static WL_DATA_DEVICE_INTERFACE: Interface = Interface {
     name: c"wl_data_device".as_ptr(),
     version: 4,
@@ -660,6 +670,7 @@ static WL_DATA_DEVICE_MANAGER_REQUESTS: [Message; 3] = [
 static WL_DATA_DEVICE_MANAGER_EVENTS: [Message; 0] = [
 ];
 /// `wl_data_device_manager` version 4.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_data_device_manager_interface"))]
 pub static WL_DATA_DEVICE_MANAGER_INTERFACE: Interface = Interface {
     name: c"wl_data_device_manager".as_ptr(),
     version: 4,
@@ -704,6 +715,7 @@ static WL_SHELL_REQUESTS: [Message; 1] = [
 static WL_SHELL_EVENTS: [Message; 0] = [
 ];
 /// `wl_shell` version 1.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_shell_interface"))]
 pub static WL_SHELL_INTERFACE: Interface = Interface {
     name: c"wl_shell".as_ptr(),
     version: 1,
@@ -765,6 +777,7 @@ static WL_SHELL_SURFACE_EVENTS: [Message; 3] = [
     Message { name: c"popup_done".as_ptr(), signature: c"".as_ptr(), types: core::ptr::null() },
 ];
 /// `wl_shell_surface` version 1.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_shell_surface_interface"))]
 pub static WL_SHELL_SURFACE_INTERFACE: Interface = Interface {
     name: c"wl_shell_surface".as_ptr(),
     version: 1,
@@ -861,6 +874,7 @@ static WL_SURFACE_EVENTS: [Message; 4] = [
     Message { name: c"preferred_buffer_transform".as_ptr(), signature: c"6u".as_ptr(), types: WL_SURFACE_EVENTS_3_TYPES.as_ptr() },
 ];
 /// `wl_surface` version 7.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_surface_interface"))]
 pub static WL_SURFACE_INTERFACE: Interface = Interface {
     name: c"wl_surface".as_ptr(),
     version: 7,
@@ -929,6 +943,7 @@ static WL_SEAT_EVENTS: [Message; 2] = [
     Message { name: c"name".as_ptr(), signature: c"2s".as_ptr(), types: WL_SEAT_EVENTS_1_TYPES.as_ptr() },
 ];
 /// `wl_seat` version 11.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_seat_interface"))]
 pub static WL_SEAT_INTERFACE: Interface = Interface {
     name: c"wl_seat".as_ptr(),
     version: 11,
@@ -1002,6 +1017,7 @@ static WL_POINTER_EVENTS: [Message; 12] = [
     Message { name: c"warp".as_ptr(), signature: c"11ff".as_ptr(), types: WL_POINTER_EVENTS_11_TYPES.as_ptr() },
 ];
 /// `wl_pointer` version 11.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_pointer_interface"))]
 pub static WL_POINTER_INTERFACE: Interface = Interface {
     name: c"wl_pointer".as_ptr(),
     version: 11,
@@ -1083,6 +1099,7 @@ static WL_KEYBOARD_EVENTS: [Message; 6] = [
     Message { name: c"repeat_info".as_ptr(), signature: c"4ii".as_ptr(), types: WL_KEYBOARD_EVENTS_5_TYPES.as_ptr() },
 ];
 /// `wl_keyboard` version 11.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_keyboard_interface"))]
 pub static WL_KEYBOARD_INTERFACE: Interface = Interface {
     name: c"wl_keyboard".as_ptr(),
     version: 11,
@@ -1145,6 +1162,7 @@ static WL_TOUCH_EVENTS: [Message; 7] = [
     Message { name: c"orientation".as_ptr(), signature: c"6if".as_ptr(), types: WL_TOUCH_EVENTS_6_TYPES.as_ptr() },
 ];
 /// `wl_touch` version 11.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_touch_interface"))]
 pub static WL_TOUCH_INTERFACE: Interface = Interface {
     name: c"wl_touch".as_ptr(),
     version: 11,
@@ -1195,6 +1213,7 @@ static WL_OUTPUT_EVENTS: [Message; 6] = [
     Message { name: c"description".as_ptr(), signature: c"4s".as_ptr(), types: WL_OUTPUT_EVENTS_5_TYPES.as_ptr() },
 ];
 /// `wl_output` version 4.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_output_interface"))]
 pub static WL_OUTPUT_INTERFACE: Interface = Interface {
     name: c"wl_output".as_ptr(),
     version: 4,
@@ -1262,6 +1281,7 @@ static WL_REGION_REQUESTS: [Message; 3] = [
 static WL_REGION_EVENTS: [Message; 0] = [
 ];
 /// `wl_region` version 7.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_region_interface"))]
 pub static WL_REGION_INTERFACE: Interface = Interface {
     name: c"wl_region".as_ptr(),
     version: 7,
@@ -1298,6 +1318,7 @@ static WL_SUBCOMPOSITOR_REQUESTS: [Message; 2] = [
 static WL_SUBCOMPOSITOR_EVENTS: [Message; 0] = [
 ];
 /// `wl_subcompositor` version 1.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_subcompositor_interface"))]
 pub static WL_SUBCOMPOSITOR_INTERFACE: Interface = Interface {
     name: c"wl_subcompositor".as_ptr(),
     version: 1,
@@ -1346,6 +1367,7 @@ static WL_SUBSURFACE_REQUESTS: [Message; 6] = [
 static WL_SUBSURFACE_EVENTS: [Message; 0] = [
 ];
 /// `wl_subsurface` version 1.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_subsurface_interface"))]
 pub static WL_SUBSURFACE_INTERFACE: Interface = Interface {
     name: c"wl_subsurface".as_ptr(),
     version: 1,
@@ -1393,6 +1415,7 @@ static WL_FIXES_REQUESTS: [Message; 3] = [
 static WL_FIXES_EVENTS: [Message; 0] = [
 ];
 /// `wl_fixes` version 2.
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "wl_fixes_interface"))]
 pub static WL_FIXES_INTERFACE: Interface = Interface {
     name: c"wl_fixes".as_ptr(),
     version: 2,

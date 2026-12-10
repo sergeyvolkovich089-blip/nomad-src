@@ -361,9 +361,21 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                         // (the suppressed death word) — a full store
                         // releases the channel now (the old task holds
                         // its own end; the proc cap waits for nobody).
-                        let gone = Retired { pid: old.pid, proc_cap: old.proc_cap, service: old.service };
+                        let gone = Retired {
+                            pid: old.pid,
+                            proc_cap: old.proc_cap,
+                            service: old.service,
+                            fs_session: old.fs_session,
+                            app_pool: old.app_pool,
+                        };
                         if !state.registry.retire(gone) {
                             let _ = seam.cap_drop(old.service);
+                            if old.fs_session != 0 {
+                                seam.fs_end_session(old.fs_session);
+                            }
+                            if old.app_pool != 0 {
+                                seam.pool_drop(old.app_pool);
+                            }
                         }
                         Reply::launched(
                         req.tag,
@@ -376,7 +388,13 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                         // The old row vanished mid-flight (a concurrent
                         // reap — the single loop's own impossibility,
                         // answered loudly): destroy the replacement.
+                        if launched.app.fs_session != 0 {
+                            seam.fs_end_session(launched.app.fs_session);
+                        }
                         let _ = seam.task_destroy(launched.app.proc_cap);
+                        if launched.app.app_pool != 0 {
+                            seam.pool_drop(launched.app.app_pool);
+                        }
                         Reply::err(req.tag, PM_E_NO_TASK)
                     }
                 };
@@ -393,7 +411,13 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     // (a KILL could not name it, the exit's reap
                     // could not find it). Destroy it — the honest
                     // refusal — and say so.
+                    if launched.app.fs_session != 0 {
+                        seam.fs_end_session(launched.app.fs_session);
+                    }
                     let _ = seam.task_destroy(launched.app.proc_cap);
+                    if launched.app.app_pool != 0 {
+                        seam.pool_drop(launched.app.app_pool);
+                    }
                     Reply::err(req.tag, PM_E_TABLE_FULL)
                 }
             }
@@ -404,6 +428,12 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 Ok(()) => {
                     state.registry.remove_by_pid(app.pid);
                     let _ = seam.cap_drop(app.service);
+                    if app.fs_session != 0 {
+                        seam.fs_end_session(app.fs_session);
+                    }
+                    if app.app_pool != 0 {
+                        seam.pool_drop(app.app_pool);
+                    }
                     state.watches.on_death(app.pid, KILL_WORD);
                     // The parked waiters of the killed pid wake (the
                     // row never zombies — the death word died with the
@@ -449,6 +479,12 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     Ok(()) => {
                         state.registry.remove_by_pid(app.pid);
                         let _ = seam.cap_drop(app.service);
+                        if app.fs_session != 0 {
+                            seam.fs_end_session(app.fs_session);
+                        }
+                        if app.app_pool != 0 {
+                            seam.pool_drop(app.app_pool);
+                        }
                         state.watches.on_death(app.pid, KILL_WORD);
                         for (wake, badge) in state.waits.wakees_of(app.pid) {
                             let _ = seam.wake(wake, badge);
@@ -466,6 +502,34 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
             }
         }
+
+        // The process view (v7): every client lists, read-only.
+        permabi::PM_OP_LIST => match state.registry.walk(req.arg as usize) {
+            Some((app, next)) => {
+                let mut word1 = next as u64 & 0xFFFF_FFFF;
+                if app.exit.is_none() {
+                    word1 |= permabi::PM_LIST_ALIVE;
+                }
+                if app.brand == brand {
+                    word1 |= permabi::PM_LIST_MINE;
+                }
+                Reply::words(req.tag, app.pid, word1)
+            }
+            None => Reply::words(req.tag, 0, 0),
+        },
+        permabi::PM_OP_INFO => match state.registry.by_pid(req.arg) {
+            Some(app) if req.arg2 == permabi::PM_INFO_CPU => {
+                let ticks = if app.exit.is_none() { seam.cpu_time(app.proc_cap) } else { 0 };
+                Reply::words(req.tag, ticks, app.granted_mask)
+            }
+            Some(app) if req.arg2 == permabi::PM_INFO_NAME => Reply::words(
+                req.tag,
+                u64::from_le_bytes(app.name[..8].try_into().unwrap()),
+                u64::from_le_bytes(app.name[8..].try_into().unwrap()),
+            ),
+            Some(_) => Reply::err(req.tag, permabi::PM_E_BAD_FLAGS),
+            None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
+        },
 
         PM_OP_STATUS => match state.registry.resolve(brand, req.arg) {
             // The liveness word: alive while the row holds no death
@@ -677,6 +741,8 @@ mod tests {
         sinks: Vec<(u64, u64)>,
         /// Events sent on sinks (sink, word).
         events: Vec<(u64, u64)>,
+        /// The handle quotas the FS clones were asked for.
+        fs_quotas: Vec<u32>,
     }
 
     impl FakeSeam {
@@ -696,11 +762,16 @@ mod tests {
                 tickets: Vec::new(),
                 sinks: Vec::new(),
                 events: Vec::new(),
+                fs_quotas: Vec::new(),
             }
         }
     }
 
     impl LaunchSeam for FakeSeam {
+        fn fs_clone_session(&mut self, _fs_cap: u64, handles: u32) -> Result<Option<(u64, u64)>, u64> {
+            self.fs_quotas.push(handles);
+            Ok(None)
+        }
         fn read_file(&mut self, handle: u64, out: &mut [u8]) -> Result<usize, u64> {
             let Some((_, bytes)) = self.files.iter().find(|(h, _)| *h == handle) else {
                 return Err(0x1F1);
@@ -773,6 +844,10 @@ mod tests {
             self.log.push("start");
             Ok(())
         }
+        fn cpu_time(&mut self, proc: u64) -> u64 {
+            proc * 10
+        }
+
         fn task_destroy(&mut self, proc: u64) -> Result<(), u64> {
             self.log.push("destroy");
             let _ = proc;
@@ -892,6 +967,7 @@ mod tests {
                 keeper_start: 0x50,
                 service_ep: 0x60,
                 death_ep: 0x60,
+                auth_door: 0,
             },
             gate: gate(),
         }
@@ -938,6 +1014,26 @@ mod tests {
             out.push(serve(state, seam, req, brand));
         }
         out
+    }
+
+    #[test]
+    fn the_manifests_handle_quota_rides_the_fs_clone() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        let text = b"<app name=\"hello\"><grant service=\"fs\" handles=\"300\"/></app>";
+        seam.files.push((9, signed_sidecar(text, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        assert_eq!(serve(&mut perm, &mut seam, launch_req(), 0xAA).status, PM_OK);
+        assert_eq!(seam.fs_quotas, [300]);
+        // Without the word: 0, the launcher's own quota.
+        let mut seam = FakeSeam::new();
+        seam.files.push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        assert_eq!(serve(&mut perm, &mut seam, launch_req(), 0xAA).status, PM_OK);
+        assert_eq!(seam.fs_quotas, [0]);
     }
 
     #[test]
@@ -1168,6 +1264,7 @@ mod tests {
                 keeper_start: 0x50,
                 service_ep: 0x60,
                 death_ep: 0x60,
+                auth_door: 0,
             },
             gate: &off,
         };
@@ -1635,13 +1732,16 @@ mod tests {
         let mut apps = Apps::new();
         for i in 0..crate::registry::APPS_MAX as u64 {
             apps.add(crate::registry::App {
-                brand: 0xEE,
+                brand: 0xEE + (i / crate::registry::BRAND_APPS_MAX as u64),
                 pid: 0x100 + i,
                 service: 0x300 + i,
                 task_id: 0x100 + i,
                 proc_cap: 0,
                 granted_mask: 0,
                 exit: None,
+                name: [0; 16],
+                fs_session: 0,
+                app_pool: 0,
             })
             .unwrap();
         }
@@ -1679,6 +1779,9 @@ mod tests {
             proc_cap: pid + 0x200,
             granted_mask: 1,
             exit: None,
+            name: [0; 16],
+            fs_session: 0,
+            app_pool: 0,
         })
         .unwrap();
     }
@@ -1805,4 +1908,51 @@ mod tests {
         serve(&mut perm, &mut seam, req(PM_OP_KILL, 0x1001, [VOID_CAP; 4]), 0xAA);
         assert!(seam.events.is_empty());
     }
+
+    #[test]
+    fn the_process_view_lists_every_brand_and_reads_cpu_and_name() {
+        let mut apps = Apps::new();
+        live_app(&mut apps, 0x1001);
+        apps.add(App {
+            brand: 0xCC,
+            pid: 0x1002,
+            service: 0x98,
+            task_id: 0x1102,
+            proc_cap: 0x40,
+            granted_mask: 2,
+            exit: Some(1 << 60),
+            name: crate::registry::app_name(b"/system/binaries/nethack\0-u\0\0"),
+            fs_session: 0,
+            app_pool: 0,
+        })
+        .unwrap();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        // The walk: both brands' apps, the caller's own marked.
+        let first = serve(&mut perm, &mut seam, req(permabi::PM_OP_LIST, 0, [VOID_CAP; 4]), 0xAA);
+        assert_eq!(first.word0, 0x1001);
+        assert!(first.word1 & permabi::PM_LIST_ALIVE != 0 && first.word1 & permabi::PM_LIST_MINE != 0);
+        let second = serve(&mut perm, &mut seam, req(permabi::PM_OP_LIST, first.word1 & 0xFFFF_FFFF, [VOID_CAP; 4]), 0xAA);
+        assert_eq!(second.word0, 0x1002);
+        assert_eq!(second.word1 & (permabi::PM_LIST_ALIVE | permabi::PM_LIST_MINE), 0, "a foreign zombie");
+        let end = serve(&mut perm, &mut seam, req(permabi::PM_OP_LIST, second.word1 & 0xFFFF_FFFF, [VOID_CAP; 4]), 0xAA);
+        assert_eq!(end.word0, 0);
+        // INFO: the run time through the seam, the name's 16 bytes.
+        let mut info = req(permabi::PM_OP_INFO, 0x1001, [VOID_CAP; 4]);
+        let cpu = serve(&mut perm, &mut seam, info, 0xAA);
+        assert_eq!((cpu.word0, cpu.word1), ((0x1001 + 0x200) * 10, 1));
+        info.arg = 0x1002;
+        info.arg2 = permabi::PM_INFO_NAME;
+        let name = serve(&mut perm, &mut seam, info, 0xAA);
+        assert_eq!(&name.word0.to_le_bytes(), b"nethack\0");
+        assert_eq!(name.word1, 0);
+        info.arg2 = 7;
+        assert_eq!(serve(&mut perm, &mut seam, info, 0xAA).status, permabi::PM_E_BAD_FLAGS);
+        // KILL stays brand-scoped: the view is not authority.
+        let kill = serve(&mut perm, &mut seam, req(permabi::PM_OP_KILL, 0x1002, [VOID_CAP; 4]), 0xAA);
+        assert_eq!(kill.status, PM_E_NO_TASK);
+    }
+
 }

@@ -240,10 +240,24 @@ impl<L: Link> Display<L> {
             if spec.ty != ArgType::NewId {
                 continue;
             }
-            let Some(Arg::NewId(_)) = args.get(i) else {
+            let Some(&Arg::NewId(existing)) = args.get(i) else {
                 self.unwind(&allocated);
                 return Err(ClientError::BadArgs);
             };
+            if existing != 0 {
+                // An object made beforehand with `reserve` (the legacy
+                // `wl_proxy_create` + `wl_proxy_marshal` order).
+                match self.objects.get_mut(existing) {
+                    // Sent now: the compositor owes a delete_id for it.
+                    Some(p) if !p.zombie => p.id_deleted = false,
+                    _ => {
+                        self.unwind(&allocated);
+                        return Err(ClientError::BadArgs);
+                    }
+                }
+                new_id = Some(existing);
+                continue;
+            }
             let (child_iface, child_version) = match (msg.arg_interface(i), child) {
                 (_, Some(c)) => c,
                 (Some(t), None) => (t, version),
@@ -262,6 +276,14 @@ impl<L: Link> Display<L> {
             return Err(e.into());
         }
         Ok(new_id)
+    }
+
+    /// Allocates an object id without sending anything; a later
+    /// [`Display::send`] names it in its `Arg::NewId` slot. A reserved id
+    /// that is never sent is freed at once by [`Display::destroy`] (no
+    /// `delete_id` will come for it).
+    pub fn reserve(&mut self, iface: &'static Interface, version: u32) -> u32 {
+        self.objects.alloc(Range::Client, Proxy { iface, version, zombie: false, id_deleted: true })
     }
 
     fn unwind(&mut self, ids: &[u32]) {
@@ -301,6 +323,14 @@ impl<L: Link> Display<L> {
     /// Flushes, receives and decodes. With `block`, waits until at
     /// least one event is queued. Returns the number of new events.
     pub fn dispatch(&mut self, block: bool) -> Result<usize, ClientError> {
+        self.dispatch_until(if block { None } else { Some(0) })
+    }
+
+    /// [`Display::dispatch`] waiting at most `timeout_ms` for the first
+    /// event (`None`: no limit, `Some(0)`: no wait). Returns the number
+    /// of new events; 0 when the time ran out.
+    pub fn dispatch_until(&mut self, timeout_ms: Option<u32>) -> Result<usize, ClientError> {
+        let block = timeout_ms != Some(0);
         let before = self.events.len();
         loop {
             if let Some(e) = &self.error {
@@ -320,7 +350,22 @@ impl<L: Link> Display<L> {
                 return Err(ClientError::Conn(ConnError::Closed));
             }
             // Nothing yet: sleep on the event channel.
-            self.drain_inbox(true)?;
+            if !self.wait_inbox(timeout_ms)? {
+                return Ok(0);
+            }
+        }
+    }
+
+    /// Waits for one channel message (handled like `drain_inbox`'s);
+    /// `false` when the time ran out.
+    fn wait_inbox(&mut self, timeout_ms: Option<u32>) -> Result<bool, ClientError> {
+        match self.link.recv_until(self.inbox, timeout_ms)? {
+            Some(env) => {
+                self.conn.deliver(env, &mut self.link);
+                self.drain_inbox(false)?;
+                Ok(true)
+            }
+            None => Ok(false),
         }
     }
 

@@ -96,14 +96,11 @@ impl SockaddrIn {
         SockaddrIn { sin_family: AF_INET as u16, sin_port: 0, sin_addr: 0, sin_zero: [0; 8] }
     }
 
-    /// Builds a row from (octets, port) — the port stored the wire
-    /// way (big-endian).
+    /// Builds a row from (octets, port) — both port and IPv4 address
+    /// stored in network byte order (big-endian bytes in memory).
     pub const fn new(addr: [u8; 4], port: u16) -> Self {
-        let sin_port = (port >> 8) | (port << 8);
-        let sin_addr = (addr[0] as u32) << 24
-            | (addr[1] as u32) << 16
-            | (addr[2] as u32) << 8
-            | (addr[3] as u32);
+        let sin_port = port.to_be();
+        let sin_addr = u32::from_ne_bytes(addr);
         SockaddrIn {
             sin_family: AF_INET as u16,
             sin_port,
@@ -114,17 +111,12 @@ impl SockaddrIn {
 
     /// The port in host order.
     pub const fn port(&self) -> u16 {
-        (self.sin_port >> 8) | (self.sin_port << 8)
+        u16::from_be(self.sin_port)
     }
 
-    /// The four octets in host order.
+    /// The four octets in network order (`a.b.c.d` -> `[a, b, c, d]`).
     pub const fn octets(&self) -> [u8; 4] {
-        [
-            (self.sin_addr >> 24) as u8,
-            (self.sin_addr >> 16) as u8,
-            (self.sin_addr >> 8) as u8,
-            self.sin_addr as u8,
-        ]
+        self.sin_addr.to_ne_bytes()
     }
 }
 
@@ -271,8 +263,12 @@ impl SockTable {
         dst_port: u16,
         net: &mut dyn NetPlane,
     ) -> Result<(), Errno> {
+        let old = self.row(id)?.server_id;
         let src_port = EPHEMERAL_BASE + (id as u16 % 16000);
         let handle = net.dial(src_port, dst, dst_port)?;
+        if let Some(prev) = old {
+            let _ = net.close(prev);
+        }
         let row = self.socks.get_mut(&id).ok_or(Errno::BadF)?;
         row.server_id = Some(handle);
         row.peer = Some((dst, dst_port));
@@ -285,7 +281,11 @@ impl SockTable {
         if port == 0 {
             return Err(Errno::InVal);
         }
+        let old = self.row(id)?.server_id;
         let handle = net.listen(port)?;
+        if let Some(prev) = old {
+            let _ = net.close(prev);
+        }
         let row = self.socks.get_mut(&id).ok_or(Errno::BadF)?;
         row.server_id = Some(handle);
         row.bound = port;
@@ -488,6 +488,23 @@ impl SockTable {
             return Err(Errno::NoTConn);
         };
         net.stream_recv(handle, out)
+    }
+
+    /// `poll(2)` readiness for a TCP stream lane: `(readable, writable, hup)`.
+    pub fn stream_poll(
+        &self,
+        id: u64,
+        net: &mut dyn NetPlane,
+    ) -> Result<(bool, bool, bool), Errno> {
+        let row = self.row(id)?;
+        let Some(handle) = row.server_id else {
+            return Ok((false, false, false));
+        };
+        let (state, readable, writable) = net.stream_state(handle)?;
+        let hup = state == stream_state::CLOSED;
+        let rin = readable || hup;
+        let rout = state == stream_state::ESTABLISHED && writable;
+        Ok((rin, rout, hup))
     }
 
     /// The peer word (`getpeername`'s own row — the C surface reads

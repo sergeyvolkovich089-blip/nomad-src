@@ -11,7 +11,7 @@ extern "C" void *malloc(size_t);
 namespace LIBC_NAMESPACE_DECL {
 namespace nomad_os {
 
-Boot boot = {0, 0, 0, 0, nullptr, nullptr};
+Boot boot = {0, 0, 0, 0, 0, nullptr, nullptr};
 
 namespace {
 
@@ -133,6 +133,13 @@ void adopt_tranche(uint64_t tranche_va) {
     default:
       break;
     }
+  }
+  uint64_t rnd = 0;
+  if (nomad_random(&rnd, sizeof(rnd)) == 0) {
+    // 2^25 slots at 64 KiB granularity in [0x7C00_0000_0000, 0x7D80_0000_0000).
+    boot.sys_va = SYS_VA_ASLR_LO + (rnd & ((1ULL << 25) - 1)) * 0x10000ULL;
+  } else {
+    boot.sys_va = SYS_VA_DEFAULT;
   }
 }
 

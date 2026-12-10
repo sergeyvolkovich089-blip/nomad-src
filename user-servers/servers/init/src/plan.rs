@@ -130,6 +130,9 @@ pub struct SpawnPlan {
     pub count: usize,
     /// The `PT_TLS` template, when the module has one.
     pub tls: Option<TlsPlan>,
+    /// The `PT_GNU_RELRO` range in the child's VA space (`[start, end)` page-aligned),
+    /// sealed read-only after segment relocations.
+    pub relro: Option<(u64, u64)>,
 }
 
 /// A module's `PT_TLS` template (module-relative: the flat blob keeps
@@ -180,6 +183,7 @@ impl SpawnPlan {
         let mut count = 0usize;
         let mut base_vaddr = u64::MAX;
         let mut tls_ph: Option<Phdr> = None;
+        let mut relro_ph: Option<Phdr> = None;
 
         for i in 0..h.phnum as usize {
             let ph = Phdr::parse(window, h.phoff, h.phentsize, i).ok_or(PlanError::BadPhdrs)?;
@@ -199,6 +203,12 @@ impl SpawnPlan {
                         return Err(PlanError::BadTls);
                     }
                     tls_ph = Some(ph);
+                }
+                0x6474_e552 => {
+                    // PT_GNU_RELRO.
+                    if ph.memsz != 0 {
+                        relro_ph = Some(ph);
+                    }
                 }
                 _ => {}
             }
@@ -280,6 +290,16 @@ impl SpawnPlan {
         if (window.len() as u64) < 32 || h.entry >= module_len {
             return Err(PlanError::BadSegment);
         }
+        let relro = relro_ph.and_then(|ph| {
+            let voff = ph.vaddr.checked_sub(base_vaddr)?;
+            let end_off = voff.checked_add(ph.memsz)?;
+            // Page-aligned interior: start rounds down to page, end rounds down to
+            // page (matching elfobj/glibc RELRO convention so partial trailing RW
+            // data on the last page stays writable).
+            let start = (module_base + voff) & !0xFFF;
+            let end = (module_base + end_off) & !0xFFF;
+            (end > start).then_some((start, end))
+        });
         Ok(Self {
             base: module_base,
             entry: module_base + h.entry,
@@ -288,6 +308,7 @@ impl SpawnPlan {
             segments,
             count,
             tls,
+            relro,
         })
     }
 }

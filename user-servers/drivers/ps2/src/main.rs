@@ -23,7 +23,7 @@ use alloc::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use drv_ps2::{Change, Controller, Keyboard, Ports};
+use drv_ps2::{Change, Controller, Keyboard, LedState, Ports};
 use inputabi::{INPUT_CLASS_KEYBOARD, VOID_CAP};
 use libdrv::inputsrc::{InputPlane, Layout as PlaneLayout, BUS_I8042};
 use nomad::boot::plat;
@@ -84,8 +84,9 @@ const SCRATCH_VA: usize = 0x0000_0002_3001_0000;
 const RINGS_VA: usize = 0x0000_0002_3100_0000;
 
 /// The demux words: the IRQ line's (its GSI rides the badge) and the
-/// poll tick's.
-const LINE_TICK: u64 = 1 << 62;
+/// poll tick's. Must fit in 32 bits because `demux::irq_word` truncates
+/// the line aux word to `u32`.
+const LINE_TICK: u64 = 0xFFFF_FFFF;
 /// The device key in the source plane (one keyboard port).
 const KEY: (usize, usize) = (0, 0);
 
@@ -118,10 +119,11 @@ impl Ports for PortPair {
 struct Driver {
     ctl: Controller<PortPair>,
     kbd: Keyboard,
+    leds: LedState,
     plane: InputPlane,
     irq: Option<CapHandle>,
     freq: u64,
-    changes: alloc::vec::Vec<(u16, u32, i32)>,
+    changes: [(u16, u32, i32); 64],
 }
 
 impl Driver {
@@ -133,25 +135,43 @@ impl Driver {
         (ticks * 1_000_000_000 / u128::from(self.freq.max(1))) as u64
     }
 
-    /// Drains the controller into the source ring (one frame per pass).
+    /// Drains the controller into the source ring (bounded per pass so a
+    /// stuck status register or key burst never starves the server loop).
     fn drain(&mut self) {
-        self.changes.clear();
+        let mut count = 0usize;
         let mut lost = false;
-        while let Some(byte) = self.ctl.poll() {
+        let mut reset = false;
+        for _ in 0..self.changes.len() {
+            let Some(byte) = self.ctl.poll() else { break };
+            if self.leds.on_byte(&mut self.ctl, byte) {
+                continue;
+            }
             match self.kbd.feed(byte) {
-                Some(Change::Key { element, usage, value }) => self.changes.push((element, usage, value)),
+                Some(Change::Key { element, usage, value }) => {
+                    self.changes[count] = (element, usage, value);
+                    count += 1;
+                }
                 Some(Change::Overrun) => lost = true,
+                Some(Change::Reset) => reset = true,
                 None => {}
             }
         }
         if lost {
             nomad::log::log(b"ps2: keyboard overrun");
         }
-        if !self.changes.is_empty() && self.plane.is_open() {
+        if reset {
+            nomad::log::log(b"ps2: keyboard reset, rearming");
+            let _ = self.ctl.rearm_keyboard();
+            let mask = self.kbd.led_mask();
+            if mask != 0 {
+                self.leds.request(&mut self.ctl, mask);
+            }
+        }
+        if count > 0 && self.plane.is_open() {
             let now = self.now_ns();
             // Every key change is its own frame: a press and a release
             // seen in one drain stay two reports, as the keyboard sent them.
-            for i in 0..self.changes.len() {
+            for i in 0..count {
                 let one = [self.changes[i]];
                 self.plane.emit(KEY, now, &one);
             }
@@ -168,9 +188,13 @@ impl Driver {
                     }
                 }
                 if badged == VOID_CAP || !self.plane.open(badged) {
+                    if badged != VOID_CAP && badged != 0 {
+                        let _ = nomad::cap::cap_destroy(CapHandle(badged as usize));
+                    }
                     nomad::log::log(b"ps2: OPEN_SOURCE: cannot connect");
                     return;
                 }
+                let _ = nomad::cap::cap_destroy(CapHandle(badged as usize));
                 let elements = self.kbd.elements();
                 if self.plane.register(KEY, "i8042 keyboard", BUS_I8042, (0, 0), INPUT_CLASS_KEYBOARD as u32, elements) {
                     nomad::log::log(b"ps2: keyboard registered");
@@ -181,7 +205,7 @@ impl Driver {
             inputabi::INPUT_OP_OUTPUT => {
                 let element = data[2] as u16;
                 if let Some(mask) = self.kbd.output(element, data[3] as i32) {
-                    let _ = self.ctl.set_leds(mask);
+                    self.leds.request(&mut self.ctl, mask);
                 }
             }
             _ => {
@@ -208,10 +232,10 @@ impl Handler for Driver {
 
     fn irq(&mut self, line: u64) {
         self.drain();
-        if line != LINE_TICK {
-            if let Some(irq) = self.irq {
-                let _ = nomad::sleep::irq_ack(irq, CapKind::Ref);
-            }
+        if line == LINE_TICK {
+            self.leds.on_tick(&mut self.ctl);
+        } else if let Some(irq) = self.irq {
+            let _ = nomad::sleep::irq_ack(irq, CapKind::Ref);
         }
     }
 }
@@ -247,10 +271,29 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         SysResult::Err(_) => 1,
     };
 
+    // Bring up with IRQ1 disabled first; enable CFG_IRQ_KBD only after
+    // demux::spawn() has bound IRQ1 so no edge is lost before binding.
     let mut ctl = Controller::new(PortPair { data, cmd });
-    let up = match ctl.bring_up(irq_entry.is_some()) {
+    let up = match ctl.bring_up(false) {
         Ok(up) => up,
-        Err(_) => boot_fail(2, b"ps2: controller bring-up failed"),
+        Err(e) => {
+            use core::fmt::Write;
+            let mut buf = [0u8; 64];
+            struct Buf<'a>(&'a mut [u8], usize);
+            impl core::fmt::Write for Buf<'_> {
+                fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                    let b = s.as_bytes();
+                    let n = b.len().min(self.0.len() - self.1);
+                    self.0[self.1..self.1 + n].copy_from_slice(&b[..n]);
+                    self.1 += n;
+                    Ok(())
+                }
+            }
+            let mut w = Buf(&mut buf, 0);
+            let _ = write!(w, "ps2: controller bring-up failed: {:?}", e);
+            let len = w.1;
+            boot_fail(2, &buf[..len]);
+        }
     };
     nomad::log::log(if up.keyboard { b"ps2: up (PNP0303), keyboard ok" } else { b"ps2: up (PNP0303), no BAT" });
 
@@ -274,6 +317,9 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         tick: Some(Tick { period: (freq / 1000).max(1) * period_ms, line: LINE_TICK }),
     };
     let worker = demux::spawn(&mut RealDemuxSys, &plan);
+    if worker.is_ok() && lines.is_some() {
+        let _ = ctl.enable_irq();
+    }
     nomad::log::log(match (&worker, &lines) {
         (Ok(_), Some(_)) => b"ps2: IRQ1 + tick",
         (Ok(_), None) => b"ps2: polled by tick",
@@ -283,6 +329,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let mut driver = Driver {
         ctl,
         kbd: Keyboard::new(),
+        leds: LedState::new(),
         plane: InputPlane::new(
             CapHandle(pool.handle as usize),
             as_cap,
@@ -290,7 +337,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         ),
         irq: irq_entry.map(|e| CapHandle(e.handle as usize)),
         freq,
-        changes: alloc::vec::Vec::with_capacity(16),
+        changes: [(0, 0, 0); 64],
     };
 
     if worker.is_ok() {

@@ -56,6 +56,9 @@
 
 #![no_std]
 
+/// The user plane (proto/users.nidl): opcodes 32 and up on the same door.
+pub mod users;
+
 /// The protocol version this crate speaks.
 pub const AUTH_VERSION: u64 = 1;
 

@@ -97,6 +97,16 @@ pub trait Link {
     /// Receive on the channel `inbox`; `Ok(None)` when nothing is
     /// waiting and `block` is false.
     fn recv(&mut self, inbox: Cap, block: bool) -> Result<Option<Envelope>, LinkError>;
+    /// Receive on `inbox`, waiting at most `timeout_ms` (`None`: as long
+    /// as it takes); `Ok(None)` when the time ran out. The default waits
+    /// for nothing but the two ends of the range, which is what a model
+    /// without a clock can do.
+    fn recv_until(&mut self, inbox: Cap, timeout_ms: Option<u32>) -> Result<Option<Envelope>, LinkError> {
+        match timeout_ms {
+            None => self.recv(inbox, true),
+            Some(_) => self.recv(inbox, false),
+        }
+    }
     /// Create a channel (owned: send and receive rights).
     fn create_channel(&mut self) -> Result<Cap, LinkError>;
     /// Mint a send-only reference to `chan` carrying `badge`.
@@ -105,7 +115,10 @@ pub trait Link {
     fn alloc_frame(&mut self, order: usize) -> Result<Cap, LinkError>;
     /// The real page count of a frame (never the peer's claim).
     fn frame_pages(&mut self, frame: Cap) -> Result<usize, LinkError>;
-    /// Map a whole frame into this address space.
+    /// Map a whole frame into this address space. The mapping is
+    /// pinned: it outlives the frame owner's revoke or death, so a peer
+    /// that pulls its frame cannot fault the reader (the pages stay
+    /// until [`Link::unmap`]).
     fn map(&mut self, frame: Cap, pages: usize, writable: bool) -> Result<Mapped, LinkError>;
     /// Undo a [`Link::map`].
     fn unmap(&mut self, m: Mapped);

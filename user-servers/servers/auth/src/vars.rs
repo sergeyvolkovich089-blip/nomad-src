@@ -16,6 +16,8 @@
 //! must be *granted* its bits. The dictionary strings and the `Mode`
 //! type live together in `authabi` — one artifact, no drift.
 
+extern crate alloc;
+
 use boot_protocol::vars::VarWindow;
 use boot_protocol::VarError;
 use authabi::{
@@ -839,7 +841,7 @@ pub const CONFIG_WINDOW: u64 = 0x0000_0002_1000_0000;
 pub fn store_from_config(
     tranche: &nomad::tranche::Tranche<'_>,
     as_cap: nomad::cap::CapHandle,
-) -> Result<(Mode, authcore::FixedStore), FactsError> {
+) -> Result<(Mode, authcore::FixedStore, alloc::vec::Vec<crate::userdb::Seed>), FactsError> {
     use nomad::cap::{CapKind, Rights};
     use nomad::SysResult;
 
@@ -876,7 +878,15 @@ pub fn store_from_config(
         authcore::RecSpec { name: b"", uid: 0, gid: 0, rights: 0, credential: None }
     });
     let mut recs_len = 0usize;
+    let mut seeds = alloc::vec::Vec::new();
     for (at, spec) in facts.specs().iter().flatten().enumerate() {
+        seeds.push(crate::userdb::Seed {
+            name: spec.name.as_bytes().to_vec(),
+            uid: spec.uid,
+            gid: spec.gid,
+            rights: spec.rights,
+            credential: spec.cred.map(|c| c.as_bytes().to_vec()),
+        });
         recs[at] = authcore::RecSpec {
             name: spec.name.as_bytes(),
             uid: spec.uid,
@@ -898,7 +908,7 @@ pub fn store_from_config(
         CONFIG_WINDOW as usize,
         pages.saturating_mul(4096) as usize,
     );
-    Ok((facts.mode, store))
+    Ok((facts.mode, store, seeds))
 }
 
 /// Reads the remote-source facts out of the same `ROLE_CONFIG` frame

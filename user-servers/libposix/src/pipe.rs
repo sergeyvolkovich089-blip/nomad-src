@@ -41,10 +41,15 @@ struct Pipe {
 
 /// The pipe table: one row per `pipe(2)`, keyed by the id the
 /// fd table's `Description.handle` carries.
-#[derive(Default)]
 pub struct PipeTable {
     pipes: BTreeMap<u64, Rc<RefCell<Pipe>>>,
     next: u64,
+}
+
+impl Default for PipeTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PipeTable {
@@ -78,6 +83,9 @@ impl PipeTable {
     /// words above.
     pub fn read(&self, id: u64, out: &mut [u8]) -> Result<usize, Errno> {
         let pipe = self.row(id)?;
+        if out.is_empty() {
+            return Ok(0);
+        }
         let mut p = pipe.borrow_mut();
         if p.buf.is_empty() {
             // Empty: EOF when no writers stand, EAGAIN when they do
@@ -95,6 +103,9 @@ impl PipeTable {
     /// room, all-or-what-fits — a partial count is legal).
     pub fn write(&self, id: u64, data: &[u8]) -> Result<usize, Errno> {
         let pipe = self.row(id)?;
+        if data.is_empty() {
+            return Ok(0);
+        }
         let mut p = pipe.borrow_mut();
         if p.readers == 0 {
             return Err(Errno::Pipe);
@@ -112,14 +123,22 @@ impl PipeTable {
 
     /// `poll(2)`'s readiness word for one end: `(readable, writable)`.
     pub fn poll_ready(&self, id: u64, writer: bool) -> (bool, bool) {
+        let (rin, rout, _, _) = self.poll_state(id, writer);
+        (rin, rout)
+    }
+
+    /// `poll(2)`'s full state for one end: `(readable, writable, hup, err)`.
+    /// Read end sets `hup` (`POLLHUP`) when all writers have closed;
+    /// write end sets `err` (`POLLERR`) when all readers have closed.
+    pub fn poll_state(&self, id: u64, writer: bool) -> (bool, bool, bool, bool) {
         let Ok(pipe) = self.row(id) else {
-            return (false, false);
+            return (false, false, false, false);
         };
         let p = pipe.borrow();
         if writer {
-            (false, p.readers > 0 && p.buf.len() < PIPE_CAP)
+            (false, p.readers > 0 && p.buf.len() < PIPE_CAP, false, p.readers == 0)
         } else {
-            (!p.buf.is_empty(), false)
+            (!p.buf.is_empty(), false, p.writers == 0, false)
         }
     }
 

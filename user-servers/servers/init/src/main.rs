@@ -13,6 +13,13 @@
 //! BOOT_CAP_LOOKUP for the owned cap corresponding to each resource.
 //! The root group, own address space and pool have named boot keys.
 //!
+//! ## The boot set
+//!
+//! init embeds no server: the kernel seeds it one cap over the boot
+//! pack (`BOOT_CAP_PACK`, `/nomad/boot.pak` from the ESP). [`load_plan`]
+//! maps it, reads `boot.plan` and resolves every line's files; the
+//! grants per role stay here, in code.
+//!
 //! ## The loop (v1: the keeper)
 //!
 //! One park point: the **supervision channel** (the root's own
@@ -35,7 +42,7 @@ use nomad::ipc;
 use nomad::SysResult;
 use nomad::tranche::{self, Entry};
 
-use srv_init::facts::{self, BootRole, BOOT_SET};
+use srv_init::facts::{self, BootEntry, BootRole, PLAN_MAX};
 use srv_init::keeper::{
     decode_supervision, verdict, Child, Children, CrashVerdict, FaultVerdict, Policy, Supervision,
 };
@@ -150,6 +157,133 @@ fn resource_cap(descriptor: &ResDesc) -> Option<CapHandle> {
 }
 
 // ---------------------------------------------------------------------------
+// The boot pack and its plan
+// ---------------------------------------------------------------------------
+
+/// Where init maps the boot pack (read-only, for life): far above the
+/// loader's arena and the scratch windows.
+const PACK_VA: u64 = 0x0000_0040_0000_0000;
+
+static mut PACK: Option<bootpak::Pack<'static>> = None;
+static mut PLAN: [BootEntry; PLAN_MAX] = [BootEntry::EMPTY; PLAN_MAX];
+static mut PLAN_LEN: usize = 0;
+
+/// The raised plan (empty before [`load_plan`]).
+fn plan() -> &'static [BootEntry] {
+    // SAFETY: written once by `load_plan` on the single boot thread
+    // before any reader runs; never written again.
+    unsafe {
+        let len = core::ptr::addr_of!(PLAN_LEN).read();
+        core::slice::from_raw_parts(core::ptr::addr_of!(PLAN) as *const BootEntry, len)
+    }
+}
+
+/// One pack file by name.
+fn pack_file(name: &str) -> Option<&'static [u8]> {
+    // SAFETY: as `plan` — written once before readers.
+    let pack = unsafe { core::ptr::addr_of!(PACK).read() }?;
+    pack.find(name).map(|f| f.data)
+}
+
+/// "init: <what> <name>" in one log line (names cut to fit).
+fn say_named(what: &[u8], name: &str) {
+    let mut line = [b' '; 32];
+    let mut n = 0;
+    for &b in b"init: ".iter().chain(what).chain(b" ").chain(name.as_bytes()) {
+        if n == line.len() {
+            break;
+        }
+        line[n] = b;
+        n += 1;
+    }
+    nomad::log::log(&line);
+}
+
+/// Maps the boot pack and resolves its plan. A missing pack or plan is
+/// an empty boot set (loud), a bad line skips that line only (loud).
+fn load_plan(self_as: CapHandle) -> usize {
+    let Some(cap) = boot::lookup_seed(abi::BOOT_CAP_PACK) else {
+        say(b"init: no boot pack (BOOT.PAK)");
+        return 0;
+    };
+    if let SysResult::Err(_) =
+        nomad::mem::mem_map(cap, CapKind::Owned, self_as, CapKind::Owned, PACK_VA as usize, Rights::READ)
+    {
+        say(b"init: boot pack map refused");
+        return 0;
+    }
+    // SAFETY: the mapping covers at least the header page (the loader
+    // validated the pack; its length rides the header).
+    let total = unsafe {
+        let header = core::slice::from_raw_parts(PACK_VA as *const u8, bootpak::HEADER_LEN);
+        u64::from_le_bytes(header[16..24].try_into().unwrap()) as usize
+    };
+    // SAFETY: the kernel's cap spans `total` rounded up to pages — the
+    // whole pack, mapped read-only for init's life.
+    let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(PACK_VA as *const u8, total) };
+    let pack = match bootpak::Pack::open(bytes) {
+        Ok(p) => p,
+        Err(_) => {
+            say(b"init: boot pack corrupt");
+            return 0;
+        }
+    };
+    // SAFETY: the single boot thread, before any reader.
+    unsafe { core::ptr::addr_of_mut!(PACK).write(Some(pack)) };
+    let Some(text) = pack.find(bootpak::PLAN).and_then(|f| core::str::from_utf8(f.data).ok()) else {
+        say(b"init: boot pack has no plan");
+        return 0;
+    };
+    let mut n = 0usize;
+    for line in text.lines() {
+        let parsed = match facts::parse_plan_line(line) {
+            Ok(Some(l)) => l,
+            Ok(None) => continue,
+            Err(_) => {
+                say_named(b"plan line refused:", line);
+                continue;
+            }
+        };
+        if n == PLAN_MAX {
+            say(b"init: plan past PLAN_MAX");
+            break;
+        }
+        let Some(image) = pack.find(parsed.image).map(|f| f.data) else {
+            say_named(b"no image", parsed.image);
+            continue;
+        };
+        let facts = match parsed.facts {
+            None => None,
+            Some(name) => match pack.find(name) {
+                Some(f) => Some(f.data),
+                None => {
+                    say_named(b"no facts", name);
+                    continue;
+                }
+            },
+        };
+        if let Some(missing) = parsed.modules.split(',').filter(|m| !m.is_empty()).find(|m| pack.find(m).is_none()) {
+            say_named(b"no module", missing);
+            continue;
+        }
+        let entry = BootEntry {
+            name: parsed.name,
+            role: parsed.role,
+            prio: parsed.prio,
+            image,
+            facts,
+            modules: parsed.modules,
+        };
+        // SAFETY: the single boot thread, before any reader.
+        unsafe { (*core::ptr::addr_of_mut!(PLAN))[n] = entry };
+        n += 1;
+    }
+    // SAFETY: as above.
+    unsafe { core::ptr::addr_of_mut!(PLAN_LEN).write(n) };
+    n
+}
+
+// ---------------------------------------------------------------------------
 // The discovered world
 // ---------------------------------------------------------------------------
 
@@ -179,7 +313,7 @@ struct World {
     /// (the service doors' mint sources — the spawner keeps every
     /// endpoint, the composition mints the clients' sender refs). One
     /// per boot-set entry.
-    doors: [Option<CapHandle>; MAX_BOOT_SET],
+    doors: [Option<CapHandle>; PLAN_MAX],
     /// Platform devices (devid with the platform bit): every record,
     /// matched to drivers by PnP-ID — never by address.
     platform: [Option<PlatRes>; MAX_PLATFORM],
@@ -268,7 +402,7 @@ fn discover_world() -> Option<World> {
         ecam,
         ecam_bus_lo,
         timer_irq,
-        doors: [const { None }; MAX_BOOT_SET],
+        doors: [const { None }; PLAN_MAX],
         platform,
         framebuffer,
         children: Children::new(),
@@ -392,6 +526,11 @@ impl LoaderSys for RealSys {
 
     fn task_start(&mut self, ctx: CapHandle) -> Result<(), u32> {
         checked(nomad::task::task_start(ctx, CapKind::Owned)).map(|_| ())
+    }
+
+    fn mem_protect(&mut self, as_cap: CapHandle, va: u64, len: u64, rights: Rights) -> Result<(), u32> {
+        checked(nomad::mem::mem_protect(as_cap, va as usize, len as usize, rights))
+            .map(|_| ())
     }
 }
 
@@ -641,10 +780,11 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                         aux: 1,
                     },
                 );
-                for bytes in entry.modules {
+                for name in entry.modules.split(',').filter(|m| !m.is_empty()) {
                     if n == GRANTS_MAX {
                         return None; // a file past the budget: refuse, never truncate
                     }
+                    let bytes = pack_file(name)?;
                     let (frame, pages) = module_frames(pool, world.self_as, bytes)?;
                     push(
                         &mut grants,
@@ -659,7 +799,6 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 }
             }
         }
-        #[cfg(feature = "guest-usb")]
         BootRole::Usb => {
             let door = door_of(world, BootRole::SrvFs)?;
             for grant in usb_grants(world)? {
@@ -707,6 +846,14 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             });
             let perm_door = door_of(world, BootRole::SrvPerm)?;
             push(&mut grants, &mut n, service_grant(perm_door, permabi::PM_GATE_BRAND, 0));
+            // SRV.Auth's door, delegable: the apps' `auth` grants
+            // (manifest-declared). Absent on a stand without srv-auth.
+            if let Some(auth_door) = door_of(world, BootRole::SrvAuth) {
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE,
+                    ..service_grant(auth_door, permabi::PM_AUTH_BRAND, 0)
+                });
+            }
         }
         BootRole::SrvAuth | BootRole::Authrem | BootRole::Kdcref => {
             // The remote round's servers: the config facts page plus
@@ -730,6 +877,21 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             if let Some(net_door) = door_of(world, BootRole::SrvNet) {
                 push(&mut grants, &mut n, service_grant(net_door, netsockabi::NET_SERVICE_BRAND, 0));
             }
+            // The user store's road (2026-12-10): SRV.Auth's own FS
+            // brand, the one session holding the `auth` label.
+            if entry.role == BootRole::SrvAuth {
+                if let Some(fs_door) = door_of(world, BootRole::SrvFs) {
+                    push(&mut grants, &mut n, service_grant(fs_door, fs::FS_AUTH_BRAND, 0));
+                }
+                // Mint authority over its own door: the password-hashing
+                // worker's completion wake to self.
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_DOOR_MINT | tranche::GRANT_DELEGATE,
+                    handle: 0,
+                    badge: 0,
+                    aux: 0,
+                });
+            }
         }
         BootRole::SrvInput => {
             // Mint authority over its own door: the badged source refs
@@ -744,6 +906,23 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             // providers (the PS/2 keyboard here).
             let dev_door = door_of(world, BootRole::Dev)?;
             push(&mut grants, &mut n, service_grant(dev_door, devabi::DEV_BRAND_SERVICE, 0));
+        }
+        BootRole::SrvDisplay => {
+            // The boot framebuffer: required (no screen, no server).
+            let (fb, geometry, pages) = world.framebuffer?;
+            push(
+                &mut grants,
+                &mut n,
+                Entry { kind: tranche::ROLE_DISPLAY, handle: fb.0 as u64, badge: geometry, aux: pages },
+            );
+            // A sender per connection: the compositor's reconnects and
+            // its helpers never share a ring.
+            push(&mut grants, &mut n, Entry {
+                kind: tranche::ROLE_DOOR_MINT | tranche::GRANT_DELEGATE,
+                handle: 0,
+                badge: 0,
+                aux: 0,
+            });
         }
         BootRole::Console => {
             // The boot framebuffer: required (no screen, no console).
@@ -790,9 +969,7 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 push(&mut grants, &mut n, service_grant(power, platabi::POWER_SERVICE_BRAND, 0));
             }
         }
-        #[cfg(feature = "toolchain-smoke")]
         BootRole::RustSmoke | BootRole::RustStdSmoke => {}
-        #[cfg(feature = "toolchain-smoke")]
         BootRole::ZigSmoke => {
             let fs_door = door_of(world, BootRole::SrvFs)?;
             let scoped_fs = u64::from_le_bytes(*b"fseszig\0");
@@ -848,7 +1025,6 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
 /// The raised child's doorbell channel of one role (the service
 /// doors' mint sources — the boot order guarantees the door exists
 /// before its clients' entries).
-#[cfg(feature = "guest-usb")]
 fn usb_grants(world: &World) -> Option<[Entry; 3]> {
     use pci::ConfigWindow;
 
@@ -953,15 +1129,11 @@ fn usb_grants(world: &World) -> Option<[Entry; 3]> {
 }
 
 fn door_of(world: &World, want: BootRole) -> Option<CapHandle> {
-    BOOT_SET
+    plan()
         .iter()
         .position(|e| e.role == want)
         .and_then(|index| world.doors.get(index).copied().flatten())
 }
-
-/// The boot-set table this composition can raise — the doors array's
-/// bound is the stand's own table (2026-12-09; it was a hand-set 16).
-const MAX_BOOT_SET: usize = BOOT_SET.len();
 
 /// One child's grant budget: the tranche page's own capacity less the
 /// two entries the spawn adds (the doorbell, the door mint). Derived,
@@ -1078,10 +1250,9 @@ fn module_frames(pool: CapHandle, self_as: CapHandle, bytes: &[u8]) -> Option<(C
 /// pipeline, register the child. The refusal paths are loud (the log
 /// ring carries them; PORT.md's `SYS_LOG` gap).
 fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
-    let entry = &BOOT_SET[index];
+    let entry = &plan()[index];
     // The USB stand registers its PCI function once. Recovery from a
     // failed driver needs to revoke that domain before relaunching it.
-    #[cfg(feature = "guest-usb")]
     let budget = if entry.role == BootRole::Usb { 0 } else { budget };
     if entry.image.is_empty() {
         let mut tag: [u8; 32] = *b"init: boot:        no image.....";
@@ -1105,11 +1276,20 @@ fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
         return None;
     };
 
-    // The plan: the blob is a memory image linked for the loader's
-    // arena — the parser validates, the loader places.
+    // ASLR for every system server launched by init: randomize image base,
+    // stack top, and TLS region from the kernel CSPRNG (falls back to the
+    // fixed layout if entropy is not yet seeded).
+    let (image_base, placement) = match (nomad::random::u64(), nomad::random::u64()) {
+        (Ok(r1), Ok(r2)) => {
+            let (base, stack_top) = nomad::loader::layout::aslr(r1);
+            let tls_region = nomad::loader::layout::aslr_tls(r2);
+            (base, nomad::loader::Placement { stack_top, tls_region, relro: None })
+        }
+        _ => (nomad::loader::layout::IMAGE_BASE, nomad::loader::Placement::fixed()),
+    };
     let plan = match SpawnPlan::from_module(
         entry.image,
-        nomad::loader::layout::IMAGE_BASE,
+        image_base,
         entry.image.len() as u64,
     ) {
         Ok(p) => p,
@@ -1133,7 +1313,7 @@ fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
         self_as: world.self_as,
     };
     let _ = sys.auth_group;
-    let result = spawn::spawn(
+    let result = spawn::spawn_with(
         &mut sys,
         &auth,
         &plan,
@@ -1141,6 +1321,7 @@ fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
         grants.as_slice(),
         badge,
         entry.prio,
+        placement,
     );
     for grant in grants.as_slice() {
         if grant.kind & tranche::GRANT_FROM_REF != 0 {
@@ -1236,7 +1417,7 @@ mod alloc_less {
 
 /// The boot-set name of a module index (the log's word for a child).
 fn module_name(index: u16) -> &'static str {
-    BOOT_SET
+    plan()
         .get(index as usize)
         .map(|e| e.name)
         .unwrap_or("child")
@@ -1379,9 +1560,13 @@ extern "C" fn _start(_arg0: usize, _arg1: usize) -> ! {
         nomad::task::task_exit(1);
     }
 
-    // ---- the boot bundle ----
+    // ---- the boot set: the pack's plan ----
+    let planned = load_plan(world.self_as);
+    let mut tag: [u8; 32] = *b"init: plan entries=XX...........";
+    hex_into(&mut tag[19..21], planned as u64);
+    say(&tag);
     let fresh_budget = world.policy.fresh_budget();
-    for index in 0..BOOT_SET.len() {
+    for index in 0..planned {
         raise_entry(&mut world, index, fresh_budget);
     }
 

@@ -64,6 +64,17 @@ struct Global {
 // SAFETY: every access to `heap` holds `lock`.
 unsafe impl Sync for Global {}
 
+/// `init_range` chose the arena: no random slide.
+static CUSTOM_RANGE: AtomicBool = AtomicBool::new(false);
+
+/// The arena's random slide: 64 KiB steps, the 64 GiB arena kept below
+/// `DEFAULT_BASE + 1 TiB` (2^24 slots minus the arena's own span).
+pub const fn heap_shift(word: u64) -> usize {
+    const STEP: usize = crate::GRANULARITY;
+    const SLOTS: usize = ((1 << 40) - (DEFAULT_CEILING - DEFAULT_BASE)) / STEP;
+    (word as usize % SLOTS) * STEP
+}
+
 static GLOBAL: Global = Global {
     lock: AtomicU32::new(0),
     armed: AtomicBool::new(false),
@@ -107,6 +118,16 @@ pub fn init(pool: CapHandle, pool_kind: CapKind, aspace: CapHandle, as_kind: Cap
     // the runtime arms once, before any thread exists.
     let heap = unsafe { &mut *GLOBAL.heap.get() };
     *heap.source().frames() = KernelFrames { pool, pool_kind, aspace, as_kind };
+    // ASLR (2026-12-10): the default arena slides by a random multiple
+    // of its granularity inside [DEFAULT_BASE, DEFAULT_BASE + 1 TiB)
+    // (nothing else maps there); a custom range stays as set, and an
+    // unseeded kernel generator leaves the arena where it was.
+    if !CUSTOM_RANGE.load(Ordering::Acquire)
+        && let Ok(word) = nomad::random::u64()
+    {
+        let shift = heap_shift(word);
+        let _ = heap.source().set_range(DEFAULT_BASE + shift, DEFAULT_CEILING + shift);
+    }
     GLOBAL.armed.store(true, Ordering::Release);
     true
 }
@@ -140,6 +161,7 @@ pub fn init_range(base: usize, ceiling: usize) -> bool {
     if GLOBAL.armed.load(Ordering::Acquire) {
         return false;
     }
+    CUSTOM_RANGE.store(true, Ordering::Release);
     // SAFETY: as in `init`.
     unsafe { &mut *GLOBAL.heap.get() }.source().set_range(base, ceiling)
 }
@@ -287,5 +309,20 @@ mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn __nomad_malloc_trim_threshold(size: usize) {
         super::set_trim_threshold(size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_heap_slide_keeps_the_arena_inside_its_terabyte() {
+        for w in [0u64, 1, u64::MAX, 0xdead_beef_cafe_f00d] {
+            let s = heap_shift(w);
+            assert_eq!(s % crate::GRANULARITY, 0);
+            assert!(DEFAULT_CEILING + s <= DEFAULT_BASE + (1 << 40));
+        }
+        assert_ne!(heap_shift(1), heap_shift(2));
     }
 }

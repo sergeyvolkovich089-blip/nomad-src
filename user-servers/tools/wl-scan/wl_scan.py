@@ -7,11 +7,17 @@ Reads a Wayland protocol XML and emits a Rust module for libwayland:
   exactly like libwayland's `struct wl_interface` / `struct wl_message`
   (see libwayland/src/iface.rs), so the same tables can later be handed
   to C code compiled against `wayland-client.h`;
+* with `--c-names`, every table is also exported under its C name
+  (`wl_surface_interface`) when libwayland's `c-abi` feature is on, the
+  symbol `wayland-scanner`'s headers declare, so C and Rust share one
+  table per interface. Only the core protocol uses it, as only
+  libwayland-client/-server export the core tables: a C program brings
+  an extension's tables itself (`wayland-scanner private-code`);
 * per-interface modules with request/event opcodes (`wl_surface::req::ATTACH`),
   the destructor mask and the enum values.
 
 Usage:
-    wl_scan.py PROTOCOL.xml OUT.rs [--import RUST_PATH]...
+    wl_scan.py PROTOCOL.xml OUT.rs [--c-names] [--import RUST_PATH]...
 
 `--import` adds `use RUST_PATH;` lines for interfaces defined by another
 protocol module (e.g. `--import super::wayland::*` for xdg-shell).
@@ -75,7 +81,7 @@ def rust_str(s):
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def emit(xml_path, out_path, imports):
+def emit(xml_path, out_path, imports, c_names=False):
     root = ET.parse(xml_path).getroot()
     proto = root.get("name")
     out = []
@@ -124,6 +130,8 @@ def emit(xml_path, out_path, imports):
         nreq = len(iface.findall("request"))
         nevt = len(iface.findall("event"))
         w(f"/// `{name}` version {version}.")
+        if c_names:
+            w(f"#[cfg_attr(feature = \"c-abi\", unsafe(export_name = \"{name}_interface\"))]")
         w(f"pub static {iface_static(name)}: Interface = Interface {{")
         w(f"    name: c\"{name}\".as_ptr(),")
         w(f"    version: {version},")
@@ -179,16 +187,19 @@ def main(argv):
     args = argv[1:]
     imports = []
     pos = []
+    c_names = False
     while args:
         a = args.pop(0)
-        if a == "--import":
+        if a == "--c-names":
+            c_names = True
+        elif a == "--import":
             imports.append(args.pop(0))
         else:
             pos.append(a)
     if len(pos) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    emit(pos[0], pos[1], imports)
+    emit(pos[0], pos[1], imports, c_names)
     return 0
 
 

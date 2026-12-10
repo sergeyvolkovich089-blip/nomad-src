@@ -310,6 +310,12 @@ pub fn pool_query(pool: CapHandle, kind: CapKind) -> SysResult {
     crate::syscall::syscall2(abi::SYS_POOL_QUERY, pool.0, kind.to_arg())
 }
 
+/// Carves a bounded sub-pool (`pages` 4 KiB pages) out of `pool`.
+/// Pass `usize::MAX` for `max_order` to inherit the parent's max order.
+pub fn pool_split(pool: CapHandle, kind: CapKind, pages: usize, max_order: usize) -> SysResult {
+    crate::syscall::syscall4(abi::SYS_POOL_SPLIT, pool.0, kind.to_arg(), pages, max_order)
+}
+
 /// Derive a REF confined to a page-aligned physical subrange of the source.
 pub fn mem_slice(
     frame: crate::cap::CapHandle,

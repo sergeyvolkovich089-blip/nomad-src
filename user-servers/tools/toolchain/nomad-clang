@@ -31,7 +31,7 @@ def main():
         command = [
             zig, "clang", "--target=x86_64-unknown-none-elf", "-std=c17",
             "-ffreestanding", "-nostdinc", "-fPIE", "-mno-red-zone",
-            "-fstack-protector-strong", "-ftls-model=local-exec",
+            "-fstack-protector-strong", "-Xclang", "-fstack-clash-protection", "-ftls-model=local-exec",
             *(["-isystem", str(sdk / "posix/include")] if posix else []),
             "-isystem", str(sdk / "include"),
             "-isystem", str(Path(lib_dir[1]) / "include"), "-c", *args,
@@ -49,7 +49,7 @@ def main():
             zig, "ld.lld", *([] if dynamic else ["-static"]), "-pie",
             "--no-dynamic-linker", "-e", "_start",
             "-z", "max-page-size=4096", "-z", "noexecstack", "--gc-sections",
-            *(["-z", "separate-code", "-z", "now", "-z", "relro"] if dynamic else []),
+            "-z", "separate-code", "-z", "now", "-z", "relro",
             crt, *args, libc, malloc,
         ]
     os.execvp(zig, command)

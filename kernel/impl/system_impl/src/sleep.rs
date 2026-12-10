@@ -635,6 +635,9 @@ mod tests {
             abi::SYS_MEM_MAP_RANGE,
             abi::SYS_MEM_SLICE_AT,
             abi::SYS_POOL_QUERY,
+            abi::SYS_POOL_SPLIT,
+            abi::SYS_CPU_STATS,
+            abi::SYS_AS_CPU_TIME,
         ];
         for n in routed {
             assert_ne!(
@@ -650,8 +653,9 @@ mod tests {
         // (2026-12-07, тождество капов); 72/73 — RANDOM/RANDOM_ADD;
         // 74/75 — MEM_ANON/MEM_MOVE (2026-12-08, анонимная память);
         // 76 — IPC_CHANNEL_NOTIFY (2026-12-08, wait-any).
-        // 79 — POOL_QUERY (2026-12-09).
-        for n in [0usize, 80, 81, usize::MAX] {
+        // 79 — POOL_QUERY (2026-12-09); 80/81 — CPU_STATS/AS_CPU_TIME
+        // (2026-12-10, учёт нагрузки).
+        for n in [0usize, 83, 84, usize::MAX] {
             assert_eq!(
                 decode_error(call(&c, n, [0; 6])),
                 Some(code::BAD_SYSCALL),

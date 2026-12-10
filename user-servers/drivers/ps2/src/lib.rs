@@ -110,8 +110,15 @@ impl<P: Ports> Controller<P> {
 
     fn wait_read(&mut self, spin: u32) -> Result<u8, Error> {
         for _ in 0..spin {
-            if self.ports.status() & STATUS_OBF != 0 {
-                return Ok(self.ports.read());
+            let status = self.ports.status();
+            if status == 0xFF {
+                return Err(Error::Timeout);
+            }
+            if status & STATUS_OBF != 0 {
+                let byte = self.ports.read();
+                if status & STATUS_AUX == 0 {
+                    return Ok(byte);
+                }
             }
         }
         Err(Error::Timeout)
@@ -134,7 +141,8 @@ impl<P: Ports> Controller<P> {
     /// Drops whatever waits in the output buffer (bounded).
     pub fn flush(&mut self) {
         for _ in 0..64 {
-            if self.ports.status() & STATUS_OBF == 0 {
+            let status = self.ports.status();
+            if status == 0xFF || status & STATUS_OBF == 0 {
                 return;
             }
             let _ = self.ports.read();
@@ -151,14 +159,24 @@ impl<P: Ports> Controller<P> {
         self.send(config)
     }
 
-    /// One keyboard command answered by ACK (a RESEND retries, twice).
+    /// One keyboard command answered by ACK (a RESEND retries, twice;
+    /// up to a few stray scancodes/BAT bytes before ACK are skipped).
     fn keyboard(&mut self, byte: u8) -> Result<(), Error> {
         for _ in 0..3 {
             self.send(byte)?;
-            match self.wait_read(SPIN)? {
-                ps2::resp::ACK => return Ok(()),
-                ps2::resp::RESEND => continue,
-                _ => return Err(Error::Refused(byte)),
+            let mut resending = false;
+            for _ in 0..8 {
+                match self.wait_read(SPIN)? {
+                    ps2::resp::ACK => return Ok(()),
+                    ps2::resp::RESEND => {
+                        resending = true;
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+            if !resending {
+                return Err(Error::Refused(byte));
             }
         }
         Err(Error::Refused(byte))
@@ -205,12 +223,32 @@ impl<P: Ports> Controller<P> {
         Ok(BringUp { keyboard, config })
     }
 
-    /// The next keyboard byte, if one waits (aux bytes are dropped: the
-    /// aux port stays disabled, a stray one is noise).
+    /// Enables keyboard IRQ1 in the controller config byte (called after
+    /// `IRQ_BIND` so no edge is lost before the handler is armed).
+    pub fn enable_irq(&mut self) -> Result<u8, Error> {
+        let config = (self.read_config()?
+            & !(CFG_IRQ_AUX | CFG_TRANSLATE | CFG_KBD_DISABLED))
+            | CFG_AUX_DISABLED
+            | CFG_IRQ_KBD;
+        self.write_config(config)?;
+        self.flush();
+        Ok(config)
+    }
+
+    /// Re-initializes the keyboard after an unexpected hot-reset (`BAT_OK`):
+    /// restores scancode set 2 and re-enables scanning.
+    pub fn rearm_keyboard(&mut self) -> Result<(), Error> {
+        self.keyboard(KBD_SCANCODE_SET)?;
+        self.keyboard(2)?;
+        self.keyboard(KBD_ENABLE)
+    }
+
+    /// The next keyboard byte, if one waits (aux bytes are dropped;
+    /// bounded so a stuck `STATUS_AUX` or floating `0xFF` bus never hangs).
     pub fn poll(&mut self) -> Option<u8> {
-        loop {
+        for _ in 0..64 {
             let status = self.ports.status();
-            if status & STATUS_OBF == 0 {
+            if status == 0xFF || status & STATUS_OBF == 0 {
                 return None;
             }
             let byte = self.ports.read();
@@ -218,12 +256,114 @@ impl<P: Ports> Controller<P> {
                 return Some(byte);
             }
         }
+        None
     }
 
-    /// Sends the LED mask ([`Keyboard::output`]'s answer).
+    /// Sends the LED mask ([`Keyboard::output`]'s answer) synchronously.
+    /// Prefer [`LedState`] on the IRQ-driven runtime path so `0xED` and
+    /// `mask` are handshaked with `ACK` without blocking or wedging.
     pub fn set_leds(&mut self, mask: u8) -> Result<(), Error> {
         self.send(KBD_SET_LEDS)?;
         self.send(mask)
+    }
+}
+
+/// Non-blocking handshake state machine for `KBD_SET_LEDS` (`0xED` → `ACK`
+/// → `mask` → `ACK`). Never blocks waiting for the keyboard and times out
+/// cleanly on ticks so a missing ACK cannot wedge scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LedState {
+    phase: LedPhase,
+    pending: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LedPhase {
+    #[default]
+    Idle,
+    WaitCmdAck { mask: u8, retries: u8, ticks: u8 },
+    WaitDataAck { mask: u8, retries: u8, ticks: u8 },
+}
+
+impl LedState {
+    pub const fn new() -> Self {
+        Self { phase: LedPhase::Idle, pending: None }
+    }
+
+    /// Queues a new LED mask. Starts the `0xED` handshake immediately if idle.
+    pub fn request<P: Ports>(&mut self, ctl: &mut Controller<P>, mask: u8) {
+        match self.phase {
+            LedPhase::Idle => {
+                if ctl.send(KBD_SET_LEDS).is_ok() {
+                    self.phase = LedPhase::WaitCmdAck { mask, retries: 0, ticks: 0 };
+                }
+            }
+            _ => {
+                self.pending = Some(mask);
+            }
+        }
+    }
+
+    /// Feeds an incoming keyboard byte. Returns `true` if the byte was an
+    /// `ACK`/`RESEND` consumed by an in-flight LED handshake.
+    pub fn on_byte<P: Ports>(&mut self, ctl: &mut Controller<P>, byte: u8) -> bool {
+        match self.phase {
+            LedPhase::Idle => false,
+            LedPhase::WaitCmdAck { mask, retries, .. } => match byte {
+                ps2::resp::ACK => {
+                    if ctl.send(mask).is_ok() {
+                        self.phase = LedPhase::WaitDataAck { mask, retries: 0, ticks: 0 };
+                    } else {
+                        self.finish(ctl);
+                    }
+                    true
+                }
+                ps2::resp::RESEND => {
+                    if retries < 2 && ctl.send(KBD_SET_LEDS).is_ok() {
+                        self.phase = LedPhase::WaitCmdAck { mask, retries: retries + 1, ticks: 0 };
+                    } else {
+                        self.finish(ctl);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            LedPhase::WaitDataAck { mask, retries, .. } => match byte {
+                ps2::resp::ACK => {
+                    self.finish(ctl);
+                    true
+                }
+                ps2::resp::RESEND => {
+                    if retries < 2 && ctl.send(mask).is_ok() {
+                        self.phase = LedPhase::WaitDataAck { mask, retries: retries + 1, ticks: 0 };
+                    } else {
+                        self.finish(ctl);
+                    }
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Periodic tick (~100 ms): abandons a stalled handshake after 5 ticks.
+    pub fn on_tick<P: Ports>(&mut self, ctl: &mut Controller<P>) {
+        match &mut self.phase {
+            LedPhase::Idle => {}
+            LedPhase::WaitCmdAck { ticks, .. } | LedPhase::WaitDataAck { ticks, .. } => {
+                *ticks = ticks.saturating_add(1);
+                if *ticks >= 5 {
+                    self.finish(ctl);
+                }
+            }
+        }
+    }
+
+    fn finish<P: Ports>(&mut self, ctl: &mut Controller<P>) {
+        self.phase = LedPhase::Idle;
+        if let Some(next) = self.pending.take() {
+            self.request(ctl, next);
+        }
     }
 }
 
@@ -237,6 +377,9 @@ pub enum Change {
     Key { element: u16, usage: u32, value: i32 },
     /// The keyboard overran: the next record carries SYNC_LOST.
     Overrun,
+    /// The keyboard sent `BAT_OK` (`0xAA`) unexpectedly (hot-reset/glitch):
+    /// caller should re-arm scancode set 2, scanning, and LEDs.
+    Reset,
 }
 
 pub struct Keyboard {
@@ -289,16 +432,33 @@ impl Keyboard {
     /// One byte from the controller.
     pub fn feed(&mut self, byte: u8) -> Option<Change> {
         use ps2::resp::*;
-        if matches!(byte, ACK | RESEND | ECHO | BAT_OK | BAT_FAIL | 0xFD | ERROR) {
-            return None;
+        match byte {
+            BAT_OK => {
+                self.decoder = Decoder::new();
+                return Some(Change::Reset);
+            }
+            ERROR | BAT_FAIL | 0xFD => {
+                self.decoder = Decoder::new();
+                return Some(Change::Overrun);
+            }
+            ACK | RESEND | ECHO => return None,
+            _ => {}
         }
         match self.decoder.feed(byte)? {
-            Step::Overrun => Some(Change::Overrun),
+            Step::Overrun => {
+                self.decoder = Decoder::new();
+                Some(Change::Overrun)
+            }
             Step::Key { usage, down } => {
                 let element = self.element_of(usage)?;
                 Some(Change::Key { element, usage, value: down as i32 })
             }
         }
+    }
+
+    /// Current LED bitmask (for re-syncing after a keyboard reset).
+    pub fn led_mask(&self) -> u8 {
+        self.led_mask
     }
 
     /// `SET_OUTPUT` on an element: the new LED mask to send (the
@@ -453,5 +613,49 @@ mod tests {
         let mut c = Controller::new(Aux(VecDeque::from([(STATUS_OBF | STATUS_AUX, 9), (STATUS_OBF, 0x1C)])));
         assert_eq!(c.poll(), Some(0x1C));
         assert_eq!(c.poll(), None);
+    }
+
+    #[test]
+    fn poll_bails_on_floating_bus_and_stuck_aux() {
+        struct Stuck(u8);
+        impl Ports for Stuck {
+            fn status(&mut self) -> u8 { self.0 }
+            fn read(&mut self) -> u8 { 0xFF }
+            fn command(&mut self, _: u8) {}
+            fn write(&mut self, _: u8) {}
+        }
+        assert_eq!(Controller::new(Stuck(0xFF)).poll(), None);
+        assert_eq!(Controller::new(Stuck(STATUS_OBF | STATUS_AUX)).poll(), None);
+    }
+
+    #[test]
+    fn led_state_handshakes_ack_coalesces_and_times_out() {
+        let mut c = Controller::new(Fake::default());
+        let mut leds = LedState::new();
+        leds.request(&mut c, 0x04);
+        assert_eq!(c.ports.to_keyboard, [KBD_SET_LEDS]);
+        // Coalesce a second LED change while waiting for ACK.
+        leds.request(&mut c, 0x06);
+        assert_eq!(c.ports.to_keyboard, [KBD_SET_LEDS]);
+        // ACK for 0xED -> sends 0x04.
+        assert!(leds.on_byte(&mut c, ps2::resp::ACK));
+        assert_eq!(c.ports.to_keyboard, [KBD_SET_LEDS, 0x04]);
+        // ACK for 0x04 -> immediately starts queued 0x06.
+        assert!(leds.on_byte(&mut c, ps2::resp::ACK));
+        assert_eq!(c.ports.to_keyboard, [KBD_SET_LEDS, 0x04, KBD_SET_LEDS]);
+        // Timeout after 5 ticks without ACK returns to Idle cleanly.
+        for _ in 0..5 {
+            leds.on_tick(&mut c);
+        }
+        assert!(!leds.on_byte(&mut c, ps2::resp::ACK));
+    }
+
+    #[test]
+    fn bat_ok_signals_reset_and_clears_partial_prefix() {
+        let mut k = Keyboard::new();
+        assert_eq!(k.feed(0xF0), None); // partial break prefix
+        assert_eq!(k.feed(ps2::resp::BAT_OK), Some(Change::Reset));
+        // Next make code is decoded as a press, not a stale break.
+        assert!(matches!(k.feed(0x1C), Some(Change::Key { value: 1, .. })));
     }
 }

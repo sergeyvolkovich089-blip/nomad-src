@@ -90,13 +90,36 @@ MEM_ALLOC frame; MEM_MAP; Frame::init
 - `NomadLink` (`IPC_TRY_SEND`/`IPC_RECV` с буфером капов, `CAP_MINT`, `MEM_ALLOC`/`MEM_MAP`, `CAP_INFO`, окна из `VaArena` с guard-страницей);
 - `HostKernel`/`HostLink` — модель ядра для хост-тестов: отдельные таблицы хендлов на «процесс», ограниченные каналы, общие кадры.
 
+## C ABI (`libwayland/c`, крейт `wayland-c`)
+
+C-программа собирается со **стоковыми заголовками** libwayland 1.26 (`c/include/`, MIT, правка одна: `<sys/types.h>` в `wayland-server-core.h` под `__has_include`, т.к. нативный мир — чистый ISO C) и с выводом стокового `wayland-scanner`. Набор экспортируемых `wl_*` совпадает с `libwayland-client.so` + `libwayland-server.so` (проверено `nm` по системным библиотекам).
+
+- **Rust-половина** (`src/`) — rlib, входит в `libposix.a` и `libmalloc.a` (два Rust staticlib в одной линковке невозможны: у каждого свой core). `__nomad_link_startup` обоих архивов зовёт `wayland_c::startup(tranche)`.
+- **C-половина** `wayland-c.c` — variadic-входы (`wl_proxy_marshal_flags`, `wl_resource_post_event`, `post_error`…: в stable Rust нет C variadics), `wl_list_*`, `wl_array_*`, `wl_signal_emit_mutable`, лог-хендлеры. `libc/build.py --sdk` компилирует её nomad-clang и добавляет в оба архива, заголовки кладёт в `sdk/include`.
+- **Таблицы интерфейсов** ядра протокола — те же Rust-статики, экспортированные под C-именами (`wl_surface_interface`; фича `c-abi`, `wl_scan.py --c-names`). Таблицы расширений (xdg-shell…) программа приносит сама из `wayland-scanner private-code`, как и на Linux.
+- **Вызов слушателей** без libffi: все аргументы Wayland целочисленного класса, функция зовётся как `f(a0, a1, w0..w19)` по x86-64 SysV (лишние слова игнорируются вызываемой стороной). На другой архитектуре крейт не собирается намеренно.
+
+Отличия от Linux (`wayland-nomad.h`):
+
+- `wl_display_get_fd`/`wl_event_loop_get_fd` → -1; ждать через `wl_display_dispatch_timeout` / `wl_event_loop_dispatch(timeout)` (ядро: sleep-хендл, привязанный `IPC_CHANNEL_NOTIFY` к входящему каналу, + `SLEEP_WAIT_UNTIL`). `prepare_read`/`read_events` работают, `read_events` блокирует.
+- `wl_event_loop_add_fd`/`add_signal` → NULL; idle и таймеры есть.
+- `h`-аргумент — кап за дескриптором собственной таблицы (с `0x40000000`, не пересекается с libposix): `wl_nomad_fd_from_cap`, `_cap`, `_take`, `_close`. Полученный дескриптор закрывает программа; отправленный остаётся у неё. Временное решение до memfd↔кап в libposix.
+- Подключение: `WAYLAND_DISPLAY=cap:N` или грант спаунера `ROLE_SERVICE` с брендом `wayl`; `wl_nomad_display_connect_door(cap)`. Сервер: `wl_display_add_socket*` ничего не биндят, двери раздаёт `wl_nomad_display_public_door()`.
+- `wl_client_get_credentials` → нули, `wl_client_create(fd)` → NULL.
+- `wl_shm` сервера: пул отображается **pinned** (`MEM_MAP_PIN`), размер пула проверяется по реальному числу страниц кадра, `resize` — только в пределах кадра. Поэтому `begin_access`/`end_access` — пустышки: SIGBUS-аналога нет.
+- Версия 0, которую сгенерированный код передаёт для объектов от `wl_display`, приравнивается к 1 (upstream пропускает проверки для 0).
+
+Ядро для этого получило: `Link::recv_until` (таймаут), pinned `NomadLink::map`, `Display::{dispatch_until, reserve}` (legacy `wl_proxy_create`), `Server::{dispatch_until, create_resource, resources, set_global_filter, serial}`, `NewId(id≠0)` в `send_event` для ресурса, созданного заранее (порядок libwayland-server), модуль `shm` (общий для Rust- и C-композиторов), idle-хук `HostKernel::set_idle` — блокирующий приём на пустом канале сначала прокачивает другую сторону, так клиент и сервер живут в одном потоке теста.
+
+Проверено: `tests/e2e.c` (собирается build.rs системным cc со стоковыми заголовками) — C-композитор (`wl_compositor` + `wl_shm`) и C-клиент в одном потоке: registry/bind с версиями, форматы shm, пул из frame-капа, чтение пикселя композитором на commit, `wl_buffer.release`, frame-callback, `wl_resource_post_error` → `-1`/`EPROTO`/код/интерфейс/id у клиента, destroy-listener клиента. Под nomad: SDK собирается, клиент с xdg-shell линкуется и в native, и в `--posix` без неразрешённых символов. В QEMU не запускалось.
+
 ## Изменение ядра
 
 `CAP_INFO` для `FrameRangeKObj` теперь отдаёт число страниц в битах 32+ слова статуса (см. `kernel/CHANGES.md`, 2026-12-07). Без этого композитор узнавал бы размер буфера клиента только из протокола. `MEM_MAP` же отображает диапазон целиком, и ложный размер накрыл бы соседние окна.
 
 ## Проверено
 
-Хост-тесты: 20 в крейте. Среди них:
+Хост-тесты: 18 в крейте (плюс сквозной C-тест в `wayland-c`). Среди них:
 
 - байты `wl_registry.global` совпадают с libwayland;
 - рукопожатие, registry и `sync`, повторное использование id после `delete_id`;
@@ -107,7 +130,8 @@ MEM_ALLOC frame; MEM_MAP; Frame::init
 - ошибки протокола с разрывом;
 - 4000 запросов через полное кольцо без потерь и по порядку, один пинок на кольцо;
 - освобождение капов при отключении;
-- пять клиентов на одном слушателе.
+- пять клиентов на одном слушателе;
+- `shm`: размер пула против реального кадра, рост только в пределах кадра, проверка буферов.
 
 Сборка `--target x86_64-unknown-none` чистая. Тест ядра: `cap_info_reports_frame_pages`.
 
@@ -115,10 +139,10 @@ MEM_ALLOC frame; MEM_MAP; Frame::init
 
 ## Дальше
 
-1. **C ABI libwayland-client/server**: `wl_display_connect`, `wl_proxy_marshal_array_flags`, `wl_proxy_add_listener`, `wl_display_dispatch`/`roundtrip`, `wl_resource_*`, `wl_global_create`. Таблицы `wl_interface` из стокового `wayland-scanner` подходят напрямую. Интерфейсы находятся по имени через `Interface::same`.
-2. **libposix: fd ↔ кап.** Нужны `memfd_create` → frame-кап, `ftruncate`, `mmap(MAP_SHARED)` по этому fd, и fd-строка типа «кап» для `h`-аргументов. Сейчас `MAP_SHARED` с файлом даёт `ENOSYS`, а межпроцессного shm в libposix нет. Это блокер для C-клиентов `wl_shm`.
+1. ~~C ABI~~ — сделано (раздел выше). Осталось: запуск в QEMU; потокобезопасность (сейчас один дисплей — один поток за раз, как libwayland без своих замков).
+2. **libposix: fd ↔ кап.** Тогда таблица дескрипторов wayland-c уходит в libposix. Нужны `memfd_create` → frame-кап, `ftruncate`, `mmap(MAP_SHARED)` по этому fd, и fd-строка типа «кап» для `h`-аргументов. Сейчас `MAP_SHARED` с файлом даёт `ENOSYS`, а межпроцессного shm в libposix нет. Это блокер для C-клиентов `wl_shm`.
 3. **Где клиент берёт публичную дверь.** Аналог `WAYLAND_DISPLAY`: кап в наборе сервисов сессии (srv-auth `BUNDLE_CAP`) или в траншe при запуске через srv-exec.
-4. **xdg-shell и прочие расширения**: `wl_scan.py xdg-shell.xml … --import super::wayland::*`.
+4. ~~xdg-shell~~ — `src/protocol/xdg_shell.rs` сгенерирован; прочие расширения так же.
 5. **Типизированные Rust-обёртки** поверх `send`/`Event`.
 6. **Смерть клиента.** Сейчас её замечают по `IPC_CLOSED` при следующей отправке в канал событий. Подписка на смерть задачи через srv-exec дала бы немедленную уборку.
 7. **Освобождение кадра клиентом.** `CAP_DESTROY_OWNED` отказывает, пока у сервера жива ссылка. После `BYE` сервер ссылку снимает, но клиент мог уже выйти. Нужен повтор или `CAP_REVOKE` при закрытии.

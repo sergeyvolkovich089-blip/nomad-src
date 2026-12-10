@@ -31,6 +31,7 @@ pub mod link;
 pub mod map;
 pub mod protocol;
 pub mod server;
+pub mod shm;
 pub mod wire;
 
 /// The shared-frame rings, moved to libnomad (D6, 2026-12-08): one

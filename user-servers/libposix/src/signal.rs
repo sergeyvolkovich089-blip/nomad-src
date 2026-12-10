@@ -186,14 +186,14 @@ impl Sigset {
         Sigset(0)
     }
 
-    /// The full set (every signal 1..=31).
+    /// The full set (every signal 1..=31, POSIX/musl 0-based bit layout).
     pub fn full() -> Self {
-        Sigset(0xFFFF_FFFE) // bit 0 unused: the signal row starts at 1
+        Sigset(0x7FFF_FFFF)
     }
 
-    /// The set from the raw word (the C `sigset_t`'s own bits).
+    /// The set from the raw word (the C `sigset_t`'s own bits: signal `n` at bit `n - 1`).
     pub fn from_bits(bits: u32) -> Self {
-        Sigset(bits & 0xFFFF_FFFE)
+        Sigset(bits & 0x7FFF_FFFF)
     }
 
     /// The raw word (the C world's shape).
@@ -205,20 +205,20 @@ impl Sigset {
     /// validated the range first).
     pub fn add(&mut self, sig: i32) {
         if (1..=SIG_WALL).contains(&sig) {
-            self.0 |= 1 << sig;
+            self.0 |= 1 << (sig - 1);
         }
     }
 
     /// Removes `sig`.
     pub fn del(&mut self, sig: i32) {
         if (1..=SIG_WALL).contains(&sig) {
-            self.0 &= !(1 << sig);
+            self.0 &= !(1 << (sig - 1));
         }
     }
 
     /// Whether `sig` is in the set.
     pub fn has(self, sig: i32) -> bool {
-        (1..=SIG_WALL).contains(&sig) && (self.0 >> sig) & 1 == 1
+        (1..=SIG_WALL).contains(&sig) && (self.0 >> (sig - 1)) & 1 == 1
     }
 
     /// The member row, ascending (the delivery order's own source).
@@ -347,6 +347,13 @@ impl SignalBroker {
         }
         let old = self.actions[sig as usize];
         self.actions[sig as usize] = act;
+        // POSIX: setting SIG_IGN (or SIG_DFL for a signal whose default is ignore)
+        // discards any pending instance immediately.
+        if act.handler == SigHandler::Ignore
+            || (act.handler == SigHandler::Default && !default_terminates(sig))
+        {
+            self.pending.del(sig);
+        }
         Ok(old)
     }
 
@@ -368,16 +375,12 @@ impl SignalBroker {
         new: Option<&Sigset>,
         old: Option<&mut Sigset>,
     ) -> Result<(), Errno> {
+        if !matches!(how, SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK) {
+            return Err(Errno::InVal);
+        }
         let was = self.blocked;
         if let Some(out) = old {
             *out = was;
-        }
-        // The 2026-12-06 fix: `how` validates FIRST — the old code
-        // returned Ok before looking at it when `new` was None, so
-        // set_mask(9, None, None) slipped through as success instead
-        // of EINVAL.
-        if !matches!(how, SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK) {
-            return Err(Errno::InVal);
         }
         let Some(set) = new else {
             return Ok(());
@@ -451,20 +454,20 @@ impl SignalBroker {
         match act.handler {
             SigHandler::Ignore => Outcome::Dropped, // raced an un-ignore: quiet
             SigHandler::Catch(h) => {
-                // The mask worn while the handler runs (SA_NODEFER's
-                // own exception), the handler itself, then the restore
-                // and the SA_RESETHAND word.
-                let was = self.blocked;
-                self.blocked = if act.flags & SA_NODEFER != 0 {
-                    was.union(act.mask)
-                } else {
-                    was.union(act.mask).union(Sigset::from_bits(1 << sig))
-                };
-                h(sig);
-                self.blocked = was;
+                // POSIX: SA_RESETHAND resets to SIG_DFL BEFORE invoking the handler,
+                // so a handler that reinstalls itself via sigaction is not clobbered.
                 if act.flags & SA_RESETHAND != 0 {
                     self.actions[sig as usize] = Sigaction::new();
                 }
+                let was = self.blocked;
+                self.blocked = was.union(act.mask);
+                if act.flags & SA_NODEFER == 0 {
+                    self.blocked.add(sig);
+                }
+                self.blocked.del(SIGKILL);
+                self.blocked.del(19);
+                h(sig);
+                self.blocked = was;
                 Outcome::Ran
             }
             SigHandler::Default => {
@@ -529,18 +532,22 @@ mod tests {
     fn the_mask_words() {
         let mut b = SignalBroker::new();
         let mut old = Sigset::empty();
-        b.set_mask(SIG_BLOCK, Some(&Sigset::from_bits(1 << SIGINT)), Some(&mut old))
+        b.set_mask(SIG_BLOCK, Some(&Sigset::from_bits(1 << (SIGINT - 1))), Some(&mut old))
             .unwrap();
         assert_eq!(old, Sigset::empty());
         assert!(b.blocked_set().has(SIGINT));
-        b.set_mask(SIG_BLOCK, Some(&Sigset::from_bits(1 << SIGKILL | 1 << 19)), None)
+        b.set_mask(
+            SIG_BLOCK,
+            Some(&Sigset::from_bits(1 << (SIGKILL - 1) | 1 << (19 - 1))),
+            None,
+        )
             .unwrap();
         assert!(!b.blocked_set().has(SIGKILL)); // never blocked
         let mut old2 = Sigset::full();
         b.set_mask(SIG_SETMASK, Some(&Sigset::empty()), Some(&mut old2))
             .unwrap();
         assert!(old2.has(SIGINT));
-        b.set_mask(SIG_UNBLOCK, Some(&Sigset::from_bits(1 << SIGTERM)), None)
+        b.set_mask(SIG_UNBLOCK, Some(&Sigset::from_bits(1 << (SIGTERM - 1))), None)
             .unwrap();
         assert_eq!(b.set_mask(9, None, None), Err(Errno::InVal));
     }
@@ -575,7 +582,7 @@ mod tests {
         RAN.store(0, Ordering::Relaxed);
         b.set_action(SIGUSR1, Sigaction {
             handler: SigHandler::Catch(mark),
-            mask: Sigset::from_bits(1 << SIGUSR2),
+            mask: Sigset::from_bits(1 << (SIGUSR2 - 1)),
             flags: 0,
         })
         .unwrap();
@@ -590,12 +597,12 @@ mod tests {
         assert_eq!(RAN.load(Ordering::Relaxed), SIGUSR1);
         assert_eq!(b.deliver(), Outcome::Term(SIGTERM)); // default terminates
         // Blocked: stays pending, sigpending answers it.
-        b.set_mask(SIG_BLOCK, Some(&Sigset::from_bits(1 << SIGUSR1)), None)
+        b.set_mask(SIG_BLOCK, Some(&Sigset::from_bits(1 << (SIGUSR1 - 1))), None)
             .unwrap();
         b.enqueue(SIGUSR1).unwrap();
         assert_eq!(b.deliver(), Outcome::Calm);
         assert!(b.pending().has(SIGUSR1));
-        b.set_mask(SIG_UNBLOCK, Some(&Sigset::from_bits(1 << SIGUSR1)), None)
+        b.set_mask(SIG_UNBLOCK, Some(&Sigset::from_bits(1 << (SIGUSR1 - 1))), None)
             .unwrap();
         assert_eq!(b.deliver(), Outcome::Ran);
         // The quiet row drops.
@@ -623,6 +630,6 @@ mod tests {
         assert_eq!(a.iter(), alloc::vec![SIGINT]);
         a.del(SIGINT);
         assert!(a.iter().is_empty());
-        assert_eq!(Sigset::from_bits(0xFFFF_FFFF).bits(), 0xFFFF_FFFE);
+        assert_eq!(Sigset::from_bits(0xFFFF_FFFF).bits(), 0x7FFF_FFFF);
     }
 }

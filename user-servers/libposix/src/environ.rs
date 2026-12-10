@@ -93,9 +93,11 @@ impl Environ {
     /// `unsetenv(3)`: drop every `NAME=` pair (a missing name is a
     /// plain success — POSIX's own word).
     pub fn unset(&mut self, name: &str) {
-        if let Some(i) = self.index_of(name) {
-            self.entries.remove(i);
-        }
+        self.entries.retain(|e| {
+            !e.as_bytes()
+                .strip_prefix(name.as_bytes())
+                .is_some_and(|rest| rest.starts_with(b"="))
+        });
     }
 
     /// `putenv(3)`'s own discipline: the string IS the pair (`NAME=`

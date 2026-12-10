@@ -325,8 +325,15 @@ impl ClientSession {
         caps: &[CapHandle; 4],
         reply_caps: &mut [CapHandle; 4],
     ) -> Result<u64, SessionError> {
-        // How many caps actually ride (VOID_CAP marks empty slots).
-        let k = caps.iter().filter(|c| c.0 != wire::VOID_CAP as usize).count();
+        // Compact non-VOID_CAP handles so the cap train matches `[0..k]`.
+        let mut packed = [CapHandle(wire::VOID_CAP as usize); 4];
+        let mut k = 0usize;
+        for &c in caps.iter() {
+            if c.0 != wire::VOID_CAP as usize {
+                packed[k] = c;
+                k += 1;
+            }
+        }
         let frame = SlotFrame {
             kind: wire::door::REQ,
             seq: self.seq,
@@ -347,11 +354,11 @@ impl ClientSession {
                 self.doorbell,
                 self.doorbell_kind,
                 word as usize,
-                caps[0],
+                packed[0],
                 CapKind::Ref,
                 false,
             ))?;
-            for c in caps[1..k].iter() {
+            for c in packed[1..k].iter() {
                 let word = wire::doorbell(wire::door::TRAIN, 1, frame.seq, aux);
                 check(ipc::ipc_send_cap(
                     self.doorbell,
@@ -431,7 +438,24 @@ impl ClientSession {
     /// frame with the no-reply flag and doorbells; never blocks
     /// waiting for the server.
     pub fn send(&mut self, msg: &MsgRegs, caps: &[CapHandle; 4]) -> Result<(), SessionError> {
-        let k = caps.iter().filter(|c| c.0 != wire::VOID_CAP as usize).count();
+        self.send_inner(msg, caps, false)
+    }
+
+    /// Non-blocking fire-and-forget send for `k == 0` notifications:
+    /// uses `ipc_try_send` so a full doorbell queue never stalls the caller.
+    pub fn try_send(&mut self, msg: &MsgRegs, caps: &[CapHandle; 4]) -> Result<(), SessionError> {
+        self.send_inner(msg, caps, true)
+    }
+
+    fn send_inner(&mut self, msg: &MsgRegs, caps: &[CapHandle; 4], nonblocking: bool) -> Result<(), SessionError> {
+        let mut packed = [CapHandle(wire::VOID_CAP as usize); 4];
+        let mut k = 0usize;
+        for &c in caps.iter() {
+            if c.0 != wire::VOID_CAP as usize {
+                packed[k] = c;
+                k += 1;
+            }
+        }
         let frame = SlotFrame {
             kind: wire::door::NOTIFY,
             seq: self.seq,
@@ -448,11 +472,11 @@ impl ClientSession {
                 self.doorbell,
                 self.doorbell_kind,
                 word as usize,
-                caps[0],
+                packed[0],
                 CapKind::Ref,
                 false,
             ))?;
-            for c in caps[1..k].iter() {
+            for c in packed[1..k].iter() {
                 let word = wire::doorbell(wire::door::TRAIN, 1, frame.seq, aux);
                 check(ipc::ipc_send_cap(
                     self.doorbell,
@@ -465,7 +489,12 @@ impl ClientSession {
             }
         } else {
             let word = wire::doorbell(wire::door::NOTIFY, 0, frame.seq, aux);
-            check(ipc::ipc_send(self.doorbell, self.doorbell_kind, word as usize))?;
+            let res = if nonblocking {
+                ipc::ipc_try_send(self.doorbell, self.doorbell_kind, word as usize)
+            } else {
+                ipc::ipc_send(self.doorbell, self.doorbell_kind, word as usize)
+            };
+            check(res)?;
         }
         Ok(())
     }

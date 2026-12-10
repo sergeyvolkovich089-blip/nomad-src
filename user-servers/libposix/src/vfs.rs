@@ -149,6 +149,13 @@ pub trait Vfs {
     /// readlink).
     fn readlink(&mut self, handle: u64) -> Result<String, VfsError>;
 
+    /// The session's handle quota (`FS_OP_SESSION_LIMITS`): how many
+    /// server handles this process may hold at once. `None`: the
+    /// server does not say (an older one), `FD_MAX` stands.
+    fn handle_quota(&mut self) -> Option<u64> {
+        None
+    }
+
     // -- v4: the attribute plane (HLFS-spec ЗВ-5) --------------------
     // The default row is the honest v3-only word: a seam whose server
     // never spoke the plane answers `FS_E_BAD_OPCODE`, which is the

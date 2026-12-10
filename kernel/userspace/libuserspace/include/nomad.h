@@ -157,6 +157,10 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_MEM_MAP_RANGE     77 /* frame, kinds, as, va, word, first|pages<<32 */
 #define NOMAD_SYS_MEM_SLICE_AT      78 /* frame, kind, byte_off, len */
 #define NOMAD_SYS_POOL_QUERY        79 /* pool, kind -> pages left */
+#define NOMAD_SYS_CPU_STATS         80 /* cpu -> busy, rdx = idle (MAX: count) */
+#define NOMAD_SYS_AS_CPU_TIME       81 /* as, kind -> ticks the process ran */
+#define NOMAD_SYS_POOL_SPLIT        82 /* parent, kind, pages, max_order -> owned subpool */
+#define NOMAD_STATS_MEMORY          (UINT64_MAX - 1) /* CPU_STATS: free, rdx = total frames */
 #define NOMAD_SYS_TIME_REALTIME     66
 #define NOMAD_SYS_TIME_SET_REALTIME 67
 #define NOMAD_SYS_BOOT_CAP_LOOKUP    63
@@ -1040,6 +1044,19 @@ static inline int64_t nomad_time_now(void)
 static inline int64_t nomad_time_freq(void)
 {
     return nomad_syscall0(NOMAD_SYS_TIME_FREQ);
+}
+
+/** `CPU_STATS(cpu) -> busy`, `*idle` — тики TIME_FREQ с старта ядра;
+ *  `cpu = UINT64_MAX` — число ядер. < 0 — номер вне ядер. */
+static inline int64_t nomad_cpu_stats(uint64_t cpu, uint64_t *idle)
+{
+    return nomad_syscall3_aux(NOMAD_SYS_CPU_STATS, cpu, 0, 0, idle);
+}
+
+/** `AS_CPU_TIME(as, kind) -> тики` процесса-владельца AS (право READ). */
+static inline int64_t nomad_as_cpu_time(uint64_t as, uint64_t kind)
+{
+    return nomad_syscall2(NOMAD_SYS_AS_CPU_TIME, as, kind);
 }
 
 /** `TASK_EXIT(status)` — не возвращается (kill-путь: reap + teardown). */

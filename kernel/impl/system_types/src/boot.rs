@@ -16,7 +16,7 @@ pub const BOOT_MAGIC: u64 = 0x484E_4F4D_4144_0001;
 /// (BootResourceTable/res_desc). Старое ядро честно отвергнет v3
 /// (BadVersion) — защита от расползания протокола; миграций нет,
 /// версия идёт вверх.
-pub const BOOT_VERSION: u64 = 4;
+pub const BOOT_VERSION: u64 = 5;
 
 /// Регион memory_map: пригоден для аллокатора кадров.
 pub const REGION_USABLE: u64 = 1;
@@ -365,16 +365,18 @@ pub struct BootInfo {
     pub framebuffer: FramebufferInfo,
     /// Физический адрес MMIO LAPIC (EOI/IPI).
     pub lapic_mmio: u64,
-    /// Зарезервировано (смещение 112, бывшее неиспользуемое поле).
-    pub reserved_112: u64,
+    /// v5: физадрес boot pack (`/nomad/boot.pak`; 0 — пака нет).
+    /// Загрузчик проверил раскладку; память — REGION_RESERVED. Ядро
+    /// отдаёт init один кап только-чтения на весь пак (BOOT_CAP_PACK).
+    pub pack_phys: u64,
     /// Физический адрес RSDP (v2, 0 — ACPI нет).
     pub acpi_rsdp: u64,
     /// Физический адрес device tree (v2, 0 — нет).
     pub dtb_phys: u64,
     /// Число страниц 4К DTB (v2).
     pub dtb_pages: u64,
-    /// Reserved ABI slot. New loaders write zero.
-    pub reserved_144: u64,
+    /// v5: длина boot pack в байтах.
+    pub pack_len: u64,
     /// Физический адрес IOAPIC (v2, 0 — нет).
     pub ioapic_phys: u64,
     /// Физический адрес HPET (v2, 0 — нет).

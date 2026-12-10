@@ -97,7 +97,9 @@ pub fn nanosleep(
     if req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1_000_000_000 {
         return Err(Errno::InVal);
     }
-    let ms = req.tv_sec as u64 * 1000 + (req.tv_nsec as u64).div_ceil(1_000_000);
+    let ms = (req.tv_sec as u64)
+        .saturating_mul(1000)
+        .saturating_add((req.tv_nsec as u64).div_ceil(1_000_000));
     sleeper.sleep_ms(ms)?;
     if let Some(rem) = rem {
         rem.tv_sec = 0;

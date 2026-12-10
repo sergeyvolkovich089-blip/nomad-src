@@ -1,0 +1,167 @@
+# PLAN — план продолжения работ Nomad
+
+**Дата:** 2026-12-10  
+**Связанные документы:** [GAPS.md](GAPS.md) (текущие пробелы), [ROADMAP.md](ROADMAP.md) (общая дорожная карта)
+
+## Архитектурный контекст
+
+Nomad — нативная capability-ОС с моделью боксов (в духе MorphOS / Quark), где приложения могут использовать разнородные API-боксы поверх единого ядра и системных серверов.
+
+- **POSIX (`libposix`) — опциональное расширение (один из боксов), а не основа ОС.**
+- **Ядро не перегружается Unix-спецификой:** без COW `fork`, без Unix signal-фреймов на стеке пользователя и без `SYS_SIGRETURN`. В ядро добавляются только общие capability-примитивы, полезные всем боксам (`SYS_IRQ_BIND` на канал, `SYS_TASK_INTERRUPT`).
+- **Приоритет:** сначала нативная база (драйверы, `.so`, сеть, нативные утилиты, ФС с изоляцией боксов), затем доводка POSIX-бокса в пределах его слоя.
+
+---
+
+## Состояние рабочего дерева перед стартом
+
+> **Важно:** в рабочем дереве присутствуют незакоммиченные изменения прошлых сессий (`drv-nic` с `e1000`/`rtl8168`, `drv-rng`, `srv-display`, исправление офсетов `msix.rs`, правки `GAPS.md`/`ROADMAP.md` и др.). Перед началом Фазы 1 рекомендуется сделать контрольный коммит текущего состояния.
+
+---
+
+## Ключевые находки и скрытые баги (проверено в коде)
+
+1. **MSI-X PBA (`user-servers/drivers/net/src/msix.rs:122-127, 363-391`):**
+   - Офсеты `REG_MSIX_CTRL = 0` и `REG_MSIX_TABLE = 4` (вместо прежних сдвинутых `4`/`8`, из-за которых запись попадала в PBA) **уже исправлены в незакоммиченном рабочем дереве**.
+   - **Остаются дефекты:** на строке `363` используется не-volatile `*control = MSIX_VEC_MASKED`, 64-битная запись `claim.addr` делается одним `write_volatile` (надёжнее разбить на две 32-битные), MSI-X в PCI config space включается после записи векторов, отсутствует `COMMAND_INTX_DISABLE`, вектор запрашивается на жёстко заданный `cpu = 0` вместо `MSI_CPU_DEFAULT`, а тест `FakeCfg` не выставляет бит 4 PCI Status (ветка включения MSI-X не покрыта).
+2. **Критическая ошибка слотов и смешения протоколов в `srv-net` (`user-servers/servers/net/src/sockets.rs:92-114, 221, 271, 304, 354`):**
+   - При переиспользовании слота из `free_slot` новый сокет кладётся в освобождённый индекс, но получает монотонно растущий `id`, тогда как `SocketPlane::find()` ищет по `entries[handle - 1]`. После закрытия любого сокета все последующие созданные сокеты ломаются (`E_BAD_HANDLE` или попадание в чужой слот).
+   - UDP-методы `send`, `send_to`, `recv`, `poll` не проверяют `entry.kind == Kind::Dgram` и **паникуют** в `smoltcp::AnySocket` при вызове на TCP-хендле.
+   - `stream_state` отклоняет `Kind::Listen` с `E_NOT_STREAM`, поэтому `poll(POLLIN)` на слушающем TCP-сокете никогда не срабатывает.
+3. **Баг в `libshared` (`user-servers/libshared/src/transport.rs:190`):**
+   - `RealKernel::map_run` проверяет `info.status != 1` (скопировано из `map_page`), из-за чего `MEM_MAP_RANGE` падает для **любого многостраничного `.so`** и молча откатывается на постраничный `FS_OP_CACHE_PAGE`.
+4. **Утечка кучи в `drv-net` (`user-servers/drivers/net/src/dispatch.rs:378, 391` + `user-servers/drivers/net/src/main.rs:98-159`):**
+   - `dispatch.rs` вызывает `alloc::format!` на каждые 8 пустых RX-проверок и каждый RX-кадр, тогда как `drv-net` использует 512 КиБ `Bump`-аллокатор без `dealloc`.
+5. **Блокеры в `servers/disk` (`user-servers/servers/disk/src/virtio.rs:289-297`, `user-servers/servers/disk/src/main.rs:94-168`):**
+   - `VirtioHal::mmio_phys_to_virt` делает identity-каст вместо поиска по замапленным BAR.
+   - `main.rs` хардкодит `SMOKE_DEVICE_FUNCTION = (0, 5, 0)`, передаёт `CapKind::Owned` вместо `CapKind::Ref` для `as_cap` и всегда вызывает `device_register` вместо использования `ROLE_DEVICE` из транша.
+6. **Жёсткие ссылки и HLFS (`user-servers/fs/hlfs/src/fsck.rs:398`, `user-servers/fs/hlfs/src/format/head.rs:124-142`):**
+   - Ондисковый формат `HLH1` не содержит поля `nlink`, а `fsck` проверяет инвариант `I7` (ровно одна ссылка на живой объект). Поэтому `FS_OP_LINK` в `HlfsBackend` должен честно возвращать `FS_E_UNSUPPORTED`.
+7. **Запуск динамических бинарников в QEMU (`user-servers/servers/init/src/main.rs:978`):**
+   - `srv-init` не вызывает `libshared::entry::prepare` и не готовит `ROLE_STARTUP_LINK` — это делают только `srv-exec` и `srv-dev`. Поэтому QEMU smoke-тест с `.so` должен запускаться через `srv-exec` (`PM_OP_LAUNCH`).
+
+---
+
+## Чеклист работ
+
+### Блок A. Нативное ядро и системные серверы (база для всех боксов)
+
+#### Фаза 1. База драйверов и `srv-dev`
+- [ ] **1.1 Автозапуск `drv-rng` в `srv-dev` без `CLAIM`:**
+  - [ ] Добавить `pub autostart: bool` и парсинг `<autostart/>` в `user-servers/servers/dev/src/manifest.rs`.
+  - [ ] Добавить `<autostart/>` в `user-servers/drivers/net/rng.drv`.
+  - [ ] Реализовать `start_autostart(&mut self)` в `user-servers/servers/dev/src/serve.rs` (через `registry.best_match(idx)` с `claimer = 0`) и вызвать после `start_media()` в `user-servers/servers/dev/src/main.rs` (подняв лимит `manifest_paths` с `8` до `16`).
+  - [ ] Добавить опцию `--rng` (`-device virtio-rng-pci,iommu_platform=on,disable-legacy=on`) в `scripts/debug.py`.
+- [ ] **1.2 Запуск `bus="platform" hid=...` драйверов из `srv-dev`:**
+  - [ ] Делегировать `world.platform` капы (`ROLE_IOPORT`/`ROLE_MMIO`/`ROLE_IRQ` с `GRANT_DELEGATE`) и RO-страницу с метаданными `(eisa, uid, kind, phys, len, plat_aux)` из `user-servers/servers/init/src/main.rs` в `srv-dev`.
+  - [ ] Добавить `"input" => DEV_CLASS_INPUT` в `parse_serving_class` (`user-servers/servers/dev/src/manifest.rs`).
+  - [ ] Добавить `PlatformDeviceRecord`, `best_platform_match` / `best_platform_match_of_class` и интеграцию в `enum_devices`, `claim_class`, `release`, `note_death_at`, `start_autostart` в `user-servers/servers/dev/src/registry.rs`.
+  - [ ] Добавить platform-ветку спавна в `user-servers/servers/dev/src/spawn.rs` и `transport.rs` (без `ROLE_DEVICE`/ECAM/BARs, с сохранением `plat_aux << PLAT_AUX_SHIFT` в `aux` для `ROLE_IOPORT`/`ROLE_MMIO`/`ROLE_IRQ`).
+  - [ ] Добавить `.drv`-манифесты для `drv-rtc` (`PNP0B00`), `drv-power` (`NMD0001`), `drv-ps2` (`PNP0303`) и сохранить корректный порядок старта `srv-timer`.
+- [ ] **1.3 `virtio-blk` с `VIRTIO_F_ACCESS_PLATFORM` и доводка `servers/disk`:**
+  - [ ] Вынести `PlatformTransport` из `user-servers/drivers/net/src/platform.rs` в общий модуль `libdrv` (или подключить в `servers/disk`).
+  - [ ] Обернуть `PciTransport` в `PlatformTransport::new(transport)` в `user-servers/servers/disk/src/virtio.rs:469, 489`.
+  - [ ] Исправить `VirtioHal::mmio_phys_to_virt` (`virtio.rs:289-297`) через таблицу замапленных BAR и перевести `dma_attach`/`mem_alloc`/`dma_map` на `CapKind::Ref`.
+  - [ ] Убрать хардкод `SMOKE_DEVICE_FUNCTION = (0, 5, 0)` и исправить `as_cap`/`ROLE_DEVICE` в `user-servers/servers/disk/src/main.rs`.
+  - [ ] Добавить `disk.drv` (`1af4:1042`/`1001`, `<media/>`), подключить в `user-servers/tools/build-bundle/src/main.rs` и добавить `--virtio-disk` в `scripts/debug.py` (`virtio-blk-pci,iommu_platform=on,disable-legacy=on`).
+- [ ] **1.4 Доводка MSI-X в `drv-net`:**
+  - [ ] Заменить `*control = MSIX_VEC_MASKED` на `write_volatile` (`msix.rs:363`) и разбить запись `claim.addr` на две 32-битные `write_volatile`.
+  - [ ] Включать MSI-X в PCI config space до записи `OFF_MSIX_CONFIG`/`OFF_QUEUE_MSIX`, выставлять `COMMAND_INTX_DISABLE` и использовать `MSI_CPU_DEFAULT` вместо `cpu = 0`.
+  - [ ] Обновить `FakeCfg` в тестах `msix.rs` (бит 4 PCI Status) для покрытия ветки включения MSI-X.
+
+#### Фаза 2. Динамическая линковка `.so`
+- [ ] **2.1 Тулчейн `user-servers/tools/toolchain/nomad-clang`:**
+  - [ ] Добавить `compile --pic` (`-fPIC`, `-ftls-model=global-dynamic`).
+  - [ ] Добавить `shared` (или `link --shared --soname NAME`): `zig ld.lld -shared -soname NAME -z max-page-size=4096 -z noexecstack -z separate-code -z now -z relro` без `-static`, `-pie`, `-e _start`, `crt1.o`, `libc.a`.
+- [ ] **2.2 Фиксы `libshared` и экспорты рантайма:**
+  - [ ] Исправить `RealKernel::map_run` (`user-servers/libshared/src/transport.rs:190`): `first.checked_add(pages).is_none_or(|end| end > info.status)`.
+  - [ ] Экспортировать `__stack_chk_guard` и `__stack_chk_fail` через `RuntimeVtable` в `user-servers/libmalloc/c/src/lib.rs` и `user-servers/libposix/c/src/lib.rs`.
+- [ ] **2.3 Проверка списка библиотек и SHA-256 пинов манифеста:**
+  - [ ] Согласовать единое правило пути `/lib/<soname>` и `<lib name="libfoo.so" pin="<64 hex>"/>` между `servers/exec/src/manifest.rs` и `libshared/src/lib.rs`.
+  - [ ] Передать `&manifest.libs` в `load_suspended` (`servers/exec/src/launch.rs`, `main.rs`), проверять заявленные `DT_NEEDED` и запекать RO-таблицу пинов (`ROLE_LIB_PINS`) в стартовый пакет.
+  - [ ] В `libshared` (с зависимостью `sha2`) при наличии таблицы пинов проверять SHA-256 байтов `FS_OP_IMAGE_WINDOW` для каждого загружаемого `.so`.
+- [ ] **2.4 Smoke-тесты `.so`:**
+  - [ ] Добавить host-тест в `user-servers/libshared/src/toolchain.rs` со сборкой реального `libsmoke.so` и dynamic PIE через `nomad-clang`.
+  - [ ] Добавить QEMU smoke (`libsmoke.so` в `/lib/libsmoke.so` + `dyn-smoke` с `<lib ... pin="..."/>`), запускаемый через `srv-exec` (`PM_OP_LAUNCH`).
+
+#### Фаза 3. Сеть (без 100 мс поллинга, DHCP, DNS, багфиксы `srv-net`)
+- [ ] **3.1 Событийное пробуждение `drv-net` → `srv-net`:**
+  - [ ] Реализовать неблокирующий `RealNotifyRoute::send` (`user-servers/drivers/net/src/dispatch.rs:127-150`), освобождать старый `notify_ep` в `op_bind`, убрать `alloc::format!` на горячем пути RX / перевести `drv-net` с `Bump` на `libmalloc`.
+  - [ ] В `user-servers/servers/net/src/main.rs` создать `SyncKObj`, привязать `doorbell` и `nic_notify` через `ipc_channel_notify`, вызывать `phy.client.bind(nic_notify)` и заменить 100 мс `srv-timer` + `ipc_recv_buf` на `sleep_wait_until(sync, iface.poll_delay(...))`.
+- [ ] **3.2 Критические фиксы `user-servers/servers/net/src/sockets.rs`:**
+  - [ ] Исправить рассинхрон `free_slot`/`find` (хранить `id` в `Entry` / `BTreeMap` или generation-таблице) + добавить регрессионный тест `dial → close → dial → send/recv`.
+  - [ ] Проверять `entry.kind == Kind::Dgram` в UDP-методах (`send`, `send_to`, `recv`, `poll`), возвращая `E_NOT_STREAM` вместо паники.
+  - [ ] Поддержать `stream_state` на `Kind::Listen` (отдавать `STREAM_READABLE` при наличии входящего соединения).
+- [ ] **3.3 DHCPv4 и DNS:**
+  - [ ] Включить `socket-dhcpv4`, `socket-dns`, `dns-max-server-count-4`, `dns-max-result-count-4` для `smoltcp 0.14.0` в `user-servers/servers/net/Cargo.toml`.
+  - [ ] Сделать статические `net.ip`/`net.prefix`/`net.gw` опциональными в `servers/net/src/main.rs`; при отсутствии фактов запускать `dhcpv4::Socket` и применять конфигурацию по `dhcpv4::Event::Configured`.
+  - [ ] Добавить v4-опкоды `NS_OP_DNS_START`, `NS_OP_DNS_POLL`, `NS_OP_IFACE_INFO` в `user-servers/abi/netsockabi/src/lib.rs` и их обработчики в `srv-net`.
+
+#### Фаза 4. Нативные утилиты и ФС (под модель боксов)
+- [ ] **4.1 Нативные утилиты (`user-servers/native/utils/`, `build-utils.sh`):**
+  - [ ] Добавить `chpass` поверх `NM_USERS_OP_USER_PASSWORD` и `pst` (снапшот `NM_PM_OP_LIST`/`INFO` без 500 мс паузы).
+  - [ ] Добавить `NM_PM_OP_SIGNAL = 7` в `user-servers/native/libnomad-c/include/nomad/nm.h`, реализовать `sigp` как встроенную команду `nsh` и расширить `PM_OP_SIGNAL` в `srv-exec` на работу по переданному `proc_cap` (межбоксовая capability-модель).
+  - [ ] Добавить `FS_OP_MEDIA_LIST` и `FS_OP_FSCK` (на базе `hlfs::fsck::fsck_level0`/`fsck_level2`) в `proto/fs.nidl`, `abi/fs`, `servers/fs/src/media.rs`, `serve.rs`.
+  - [ ] Добавить манифестный грант `<grant service="media"/>` для доверенных утилит, реализовать `invol` и `salvol`.
+- [ ] **4.2 `FS_OP_MOUNT` / `FS_OP_UMOUNT` (per-session под модель боксов):**
+  - [ ] Добавить опкоды `FS_OP_MOUNT` (bind из открытого хендла / локальный `ramfs`) и `FS_OP_UMOUNT` в `user-servers/abi/fs/src/lib.rs`.
+  - [ ] Реализовать в `servers/fs/src/server.rs` (`Vfs::mount`/`umount`): при первом `MOUNT` клонировать `Vfs::ns` в `session.namespace` (изолированное пространство имён бокса), с защитой `/`, `//system/configs/fs.db` и проверкой `FS_E_BUSY`.
+- [ ] **4.3 Жёсткие ссылки (`FS_OP_LINK`):**
+  - [ ] Добавить `FS_OP_LINK` в `abi/fs/src/lib.rs`, `FsBackend::link` (дефолт `Unsupported` для `HlfsBackend`/`HadrisBackend`, `ReadOnly` для `ConstFs`) и проброс в `SharedBackend`.
+  - [ ] В `servers/fs/src/ramfs.rs`: добавить `nlink` и мульти-родительский учёт для `mark_dirty`, ставить `detached = true` только при `nlink == 0`, починить no-op `rename` на тот же `NodeId`, отдавать честный `nlink` в `attr_row`, в `Vfs::remove_entry` слать `FS_EVT_GONE` только при `nlink == 0`.
+
+#### Фаза 5. Общие примитивы ядра (box-agnostic)
+- [ ] **5.1 `SYS_IRQ_BIND` на IPC-канал:**
+  - [ ] Перевести `IrqBinding` (`kernel/impl/task/src/notification.rs`) на `system_types::task::NotifyTarget`.
+  - [ ] Использовать `resolve_notify_target_in_process` в `Syscall::irq_bind` (`kernel/impl/system_impl/src/sleep.rs`), проверяя живость канала.
+  - [ ] Добавить IRQ-безопасные `try_get` / `try_notify_target` (на `try_lock`) в `ChannelTable`, в `IrqNotify::on_irq` (`kernel/impl/kernel/src/boot.rs:1538-1564`) доставлять `Message::plain(irq, badge)`, будить `recv_q` и цепочку `notify_target()`.
+  - [ ] Добавить host-тесты в `kernel/impl/system_impl/src/tests_step25.rs`.
+- [ ] **5.2 `SYS_TASK_INTERRUPT` (отмена блокирующих ожиданий для любого бокса):**
+  - [ ] Добавить сисколл на базе `NotificationTable::cancel_wait` + `try_wake` + `INTR_BADGE`, плюс проверку флага отмены перед авто-перезапуском `IPC_RECV`/`IPC_SEND` в `kernel/impl/kernel/src/dispatcher.rs:401-410`.
+
+---
+
+### Блок B. Опциональный POSIX-бокс (`user-servers/libposix`)
+
+- [ ] **B.1 Физический `..` после симлинка:**
+  - [ ] Заменить лексическое схлопывание в `libposix/src/path.rs` + `api.rs` на покомпонентный резолвер `Posix::resolve_physical` поверх `vfs.walk` + `readlink` (чинит также `realpath(3)` и `chdir(2)`).
+  - [ ] Разделить `valid_target` для тела симлинка (разрешить `.`/`..` при `CREATE(SYMLINK)`) и валидацию wire-путей `OPEN` в `abi/fs/src/lib.rs:706-717`.
+- [ ] **B.2 Сеть и ФС в `libposix`:**
+  - [ ] Удалить мёртвое поле `Sock.stream`, поддержать `SOCK_NONBLOCK`/`SOCK_CLOEXEC` в `socket()`, `port == 0` в `bind_port`, `EAGAIN`/ожидание при полном TX-буфере в `posix_sendto`, не вызывать `stream_connect_pending` на UDP, добавить `shutdown()` и `getsockopt(SO_ERROR)`.
+  - [ ] Добавить `posix_getaddrinfo` / `getaddrinfo` / `freeaddrinfo` поверх `NS_OP_DNS_*`.
+  - [ ] Подключить `posix_link` в `libposix/c/names.c:137-141` (`EXDEV` между бэкендами, `EPERM` для каталогов) и `mount`/`umount` поверх `FS_OP_MOUNT`/`UMOUNT`.
+- [ ] **B.3 Сигналы и процессы в POSIX-боксе:**
+  - [ ] Привязать `self.door` к локальному `SyncKObj` через `IPC_CHANNEL_NOTIFY` + `sleep_wait_until` (убрать busy-loop в `pause`/`nanosleep`/`poll`), использовать `SYS_TASK_INTERRUPT` (`EINTR`/`SA_RESTART`) и `SYS_TASK_FAULT_BIND` (`SIGSEGV`/`SIGILL`).
+  - [ ] Зафиксировать честный отказ `fork()` → `ENOSYS` вместо эмуляции перезапуска `argv[0]` и довести `posix_spawn` + `fd_map` (файлы, пайпы, сокеты, `CLOEXEC`).
+
+---
+
+## Команды верификации
+
+```bash
+# 1. Host-тесты ядра и userspace
+cargo test --manifest-path kernel/Cargo.toml
+cargo test --manifest-path user-servers/Cargo.toml --workspace
+
+# 2. Сборка C SDK и нативных утилит
+python3 user-servers/libc/build.py --sdk user-servers/target/sdk
+sh user-servers/native/build-utils.sh
+
+# 3. Сборка загрузочных образов
+python3 scripts/build.py image --guest a
+python3 scripts/build.py usb --guest console
+
+# 4. Прогоны в QEMU
+python3 scripts/debug.py run --guest a --catch-panic
+python3 scripts/debug.py run --guest console --usb-disk <path/to/nomad-console-usb.img> --catch-panic
+```
+
+При проверке стенда `a`: убедиться в автозапуске `drv-rng`, отсутствии `attempt to write to MSI-X PBA`, работе `dyn-smoke` (`.so` через `srv-exec`) и отсутствии строки деграда `auth: authr down, local path`.
+
+---
+
+## Как возобновлять работу после прерывания сессии
+
+1. Отметить выполненные пункты в этом файле (`- [ ]` → `- [x]`) сразу после завершения и проверки каждого подпункта.
+2. По завершении фазы удалить закрытые пробелы из [GAPS.md](GAPS.md).
+3. При старте новой сессии прочитать `PLAN.md` и продолжить с первого незакрытого `- [ ]` пункта.

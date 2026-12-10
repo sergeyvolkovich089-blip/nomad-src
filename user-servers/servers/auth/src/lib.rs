@@ -44,6 +44,9 @@ pub mod pq;
 pub mod remote;
 pub mod run;
 pub mod sso;
+pub mod fsstore;
+pub mod userdb;
+pub mod userplane;
 
 /// The `auth.*` facts reader. The bootcfg crate has been `no_std` since
 /// iteration 2 — the old host-only gate was a stale comment, lifted by

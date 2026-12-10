@@ -164,6 +164,17 @@ pub const DEFAULT_WINDOW_BUDGET_PAGES: u64 = 256;
 /// not fail because cached file snapshots took everything. One MiB.
 pub const WINDOW_POOL_RESERVE_PAGES: u64 = 256;
 
+/// The handle budget's share of the pool srv-fs is born with: an
+/// eighth, between 4 MiB and 256 MiB (the handle tables are heap, and
+/// the heap shares the pool with the windows and the rings). Without
+/// `POOL_QUERY`: the VFS default.
+pub fn handle_budget_for(pool_left_pages: Option<u64>) -> u64 {
+    match pool_left_pages {
+        Some(pages) => (pages.saturating_mul(4096) / 8).clamp(4 << 20, 256 << 20),
+        None => crate::server::HANDLE_BUDGET_DEFAULT,
+    }
+}
+
 /// One read/write step of COPY inside the server.
 const COPY_STEP: usize = 64 * 1024;
 
@@ -188,8 +199,15 @@ pub struct FsServer<K: KernelSeam> {
     /// fallback budget when the kernel cannot answer.
     window_budget_pages: Option<u64>,
     window_outstanding_pages: u64,
+    /// The next link brand's counter (`link_brand`).
     next_link_brand: u64,
     link_sessions: alloc::collections::BTreeSet<u64>,
+    /// The read clones among them (die with their client).
+    read_clones: alloc::collections::BTreeSet<u64>,
+    /// Per-brand FS operation quota: `brand -> (window_id, ops_in_window)`.
+    /// Non-system brands exceeding `FS_BRAND_OPS_PER_WINDOW` in one window
+    /// receive `FS_E_BUSY` (CLOSE and END_SESSION are always permitted).
+    brand_ops: alloc::collections::BTreeMap<u64, (u64, u32)>,
     /// Cached snapshots: key → (frame, valid bytes, frame pages).
     file_windows: alloc::collections::BTreeMap<(crate::server::FileCacheKey, u64), (u64, u64, u64)>,
     /// Uncached windows handed out (READ_WINDOW): (frame, pages) — kept
@@ -276,7 +294,8 @@ type PageKey = (crate::server::FileCacheKey, u64, u64, u64);
 
 impl<K: KernelSeam> FsServer<K> {
     /// Composes the core, the seam, and the policy.
-    pub fn new(vfs: Vfs, kernel: K, policy: Policy) -> Self {
+    pub fn new(mut vfs: Vfs, mut kernel: K, policy: Policy) -> Self {
+        vfs.set_handle_budget(handle_budget_for(kernel.pool_left()));
         Self {
             vfs,
             kernel,
@@ -286,8 +305,10 @@ impl<K: KernelSeam> FsServer<K> {
             tick: 0,
             window_budget_pages: None,
             window_outstanding_pages: 0,
-            next_link_brand: 1 << 40,
+            next_link_brand: 1,
             link_sessions: alloc::collections::BTreeSet::new(),
+            read_clones: alloc::collections::BTreeSet::new(),
+            brand_ops: alloc::collections::BTreeMap::new(),
             file_windows: alloc::collections::BTreeMap::new(),
             loose_windows: Vec::new(),
             image_pages: alloc::collections::BTreeMap::new(),
@@ -507,6 +528,32 @@ impl<K: KernelSeam> FsServer<K> {
             return Reply::err(req.tag, FS_E_BAD_OPCODE);
         }
 
+        // Per-brand FS-op quota: prevent a runaway app from starving the
+        // server with an unbounded metadata storm. System brands (boot/auth/dev),
+        // teardown ops (CLOSE / END_SESSION), and bulk data-plane ops
+        // (READ_DATA / WRITE_DATA / CACHE_PAGE) are exempt so legitimate
+        // high-throughput file copies never hit false EBUSY.
+        const FS_BRAND_OPS_PER_WINDOW: u32 = 65_536;
+        let quota_exempt = brand == fs::FS_AUTH_BRAND
+            || brand == fs::FS_SERVICE_BRAND
+            || brand == (u32::from_le_bytes(*b"devf") as u64)
+            || req.opcode == FS_OP_CLOSE
+            || req.opcode == fs::FS_OP_END_SESSION
+            || req.opcode == fs::FS_OP_READ_DATA
+            || req.opcode == fs::FS_OP_WRITE_DATA
+            || req.opcode == fs::FS_OP_CACHE_PAGE;
+        if !quota_exempt {
+            let window = if now_ms != 0 { now_ms / 1000 } else { self.tick / 16384 };
+            let entry = self.brand_ops.entry(brand).or_insert((window, 0));
+            if entry.0 != window {
+                *entry = (window, 1);
+            } else if entry.1 >= FS_BRAND_OPS_PER_WINDOW {
+                return Reply::err(req.tag, FS_E_BUSY);
+            } else {
+                entry.1 += 1;
+            }
+        }
+
         match req.opcode {
             FS_OP_OPEN => self.op_open(req.tag, brand, &req.path),
             FS_OP_OPEN_BUF => self.op_open_buf(req.tag, brand, req.frame_cap),
@@ -532,8 +579,23 @@ impl<K: KernelSeam> FsServer<K> {
             },
             FS_OP_READ_WINDOW => self.op_read_window(req.tag, brand, req.handle, req.offset, false),
             fs::FS_OP_IMAGE_WINDOW => self.op_read_window_as(req.tag, brand, req.handle, 0, true, true),
-            fs::FS_OP_CLONE_READ_SESSION => self.op_clone_session(req.tag, brand, true),
-            fs::FS_OP_CLONE_SESSION => self.op_clone_session(req.tag, brand, false),
+            fs::FS_OP_CLONE_READ_SESSION => self.op_clone_session(req.tag, brand, true, 0),
+            fs::FS_OP_CLONE_SESSION => self.op_clone_session(req.tag, brand, false, req.handle),
+            fs::FS_OP_SESSION_LIMITS => match self.vfs.session_limits(brand) {
+                Ok((quota, held)) => Reply::ok(req.tag, u64::from(quota), held as u64),
+                Err(e) => Reply::err(req.tag, e),
+            },
+            fs::FS_OP_USER_SESSION => self.op_user_session(req.tag, brand, req.handle),
+            fs::FS_OP_END_SESSION => {
+                if self.link_sessions.remove(&brand) {
+                    self.read_clones.remove(&brand);
+                    self.brand_ops.remove(&brand);
+                    self.vfs.drop_session(brand);
+                    Reply::ok(req.tag, 0, 0)
+                } else {
+                    Reply::err(req.tag, fs::FS_E_PERM)
+                }
+            }
             fs::FS_OP_CACHE_PAGE => self.op_cache_page(req.tag, brand, req.handle, req.offset),
             FS_OP_BATCH => self.op_batch(inv, async_mode, now_ms),
             // v3 — the POSIX primitives row (docs/fs-abi-v2.md §11):
@@ -1742,39 +1804,79 @@ impl<K: KernelSeam> FsServer<K> {
     /// linker's library road — a read clone never clones again), or
     /// the caller's whole session (a spawned child's; nesting allowed:
     /// the clone never holds more than its source).
-    fn op_clone_session(&mut self, tag: u64, parent: u64, read_only: bool) -> Reply {
-        if self.link_sessions.len() >= 128 {
+    /// The next free link brand: `fses | n << 32` (the clients find
+    /// their FS door by the low word, `fs::is_fs_service`), n in
+    /// 1..2^16 (badges are 48-bit), round-robin. `None` — all taken.
+    fn link_brand(&mut self) -> Option<u64> {
+        for _ in 0..(1u64 << 16) {
+            let n = self.next_link_brand;
+            self.next_link_brand = if n + 1 >= (1 << 16) { 1 } else { n + 1 };
+            let brand = fs::FS_SERVICE_BRAND | n << 32;
+            if !self.vfs.has_session(brand) {
+                return Some(brand);
+            }
+        }
+        None
+    }
+
+    /// Mints the sender of a just-registered link session (`brand`);
+    /// the reply carries it in caps[0] and the brand in result0.
+    fn link_reply(&mut self, tag: u64, brand: u64) -> Reply {
+        match self.kernel.mint_read_session(brand) {
+            Ok(window_cap) => {
+                self.link_sessions.insert(brand);
+                Reply { tag, status: fs::FS_OK, result0: brand, result1: 0, window_cap }
+            }
+            Err(_) => {
+                self.read_clones.remove(&brand);
+                self.vfs.drop_session(brand);
+                Reply::err(tag, FS_E_IO)
+            }
+        }
+    }
+
+    fn op_clone_session(&mut self, tag: u64, parent: u64, read_only: bool, handles: u64) -> Reply {
+        if self.link_sessions.len() >= LINK_SESSIONS_MAX {
             return Reply::err(tag, FS_E_BUSY);
         }
         if read_only && self.link_sessions.contains(&parent) {
             return Reply::err(tag, fs::FS_E_PERM);
         }
-        while self.vfs.has_session(self.next_link_brand) {
-            self.next_link_brand += 1;
-        }
-        let brand = self.next_link_brand;
-        let Some(next) = brand.checked_add(1).filter(|n| *n < (1 << 48)) else {
+        let Some(brand) = self.link_brand() else {
             return Reply::err(tag, FS_E_BUSY);
         };
         let cloned = if read_only {
             self.vfs.clone_read_session(parent, brand)
         } else {
-            self.vfs.clone_session(parent, brand)
+            self.vfs.clone_session(parent, brand, handles)
         };
         if let Err(status) = cloned {
             return Reply::err(tag, status);
         }
-        match self.kernel.mint_read_session(brand) {
-            Ok(window_cap) => {
-                self.next_link_brand = next;
-                self.link_sessions.insert(brand);
-                Reply { tag, status: fs::FS_OK, result0: 0, result1: 0, window_cap }
-            }
-            Err(_) => {
-                self.vfs.drop_session(brand);
-                Reply::err(tag, FS_E_IO)
-            }
+        if read_only {
+            self.read_clones.insert(brand);
         }
+        self.link_reply(tag, brand)
+    }
+
+    /// FS_OP_USER_SESSION: SRV.Auth's word only.
+    fn op_user_session(&mut self, tag: u64, caller: u64, uid: u64) -> Reply {
+        if caller != fs::FS_AUTH_BRAND {
+            return Reply::err(tag, fs::FS_E_PERM);
+        }
+        let Ok(uid) = u32::try_from(uid) else {
+            return Reply::err(tag, fs::FS_E_BOUNDS);
+        };
+        if self.link_sessions.len() >= LINK_SESSIONS_MAX {
+            return Reply::err(tag, FS_E_BUSY);
+        }
+        let Some(brand) = self.link_brand() else {
+            return Reply::err(tag, FS_E_BUSY);
+        };
+        if let Err(status) = self.vfs.user_session(brand, uid) {
+            return Reply::err(tag, status);
+        }
+        self.link_reply(tag, brand)
     }
 
     fn op_cache_page(&mut self, tag: u64, brand: u64, handle: u64, arg: u64) -> Reply {
@@ -2245,7 +2347,11 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
         if let Some(area) = self.data_areas.remove(&badge) {
             self.retire_area(badge, area);
         }
-        if self.link_sessions.remove(&badge) {
+        // A read clone (the linker's child) dies with its client; a
+        // full clone or a user session outlives its connections (a
+        // program reconnects; FS_OP_END_SESSION ends it).
+        if self.read_clones.remove(&badge) {
+            self.link_sessions.remove(&badge);
             self.vfs.drop_session(badge);
         } else {
             self.vfs.clear_session_handles(badge);
@@ -2255,6 +2361,10 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
 
 /// The ops that never stamp a time (the read plane): `handle` skips the
 /// clock for them. Anything not listed gets the clock.
+/// The most link sessions (per-program clones, users) at once: each
+/// dies with its last connection.
+pub const LINK_SESSIONS_MAX: usize = 1024;
+
 fn reads_no_clock(opcode: u64) -> bool {
     matches!(
         opcode,
@@ -2272,6 +2382,8 @@ fn reads_no_clock(opcode: u64) -> bool {
             | fs::FS_OP_CACHE_PAGE
             | fs::FS_OP_CLONE_READ_SESSION
             | fs::FS_OP_CLONE_SESSION
+            | fs::FS_OP_USER_SESSION
+            | fs::FS_OP_SESSION_LIMITS
             | FS_OP_OPENAT
             | FS_OP_DUP
             | FS_OP_STATVFS
@@ -2429,12 +2541,53 @@ mod tests {
         assert_eq!(grand.status, fs::FS_OK);
         let read = call(&mut srv, brand, [fs::FS_OP_CLONE_READ_SESSION, 3, 0, 0], [VOID_CAP; 4]);
         assert_eq!(read.status, fs::FS_E_PERM);
-        // The parent's own session is untouched; the clone dies with
-        // its client.
+        // The parent's own session is untouched; the clone outlives
+        // its connections and ends on its own word (a boot session
+        // refuses it).
         assert!(srv.vfs.has_session(7));
         nomad::server::Handler::disconnected(&mut srv, brand);
+        assert!(srv.vfs.has_session(brand));
+        assert_eq!(call(&mut srv, brand, [fs::FS_OP_END_SESSION, 4, 0, 0], [VOID_CAP; 4]).status, fs::FS_OK);
         assert!(!srv.vfs.has_session(brand));
+        assert_eq!(call(&mut srv, 7, [fs::FS_OP_END_SESSION, 5, 0, 0], [VOID_CAP; 4]).status, fs::FS_E_PERM);
         assert!(srv.vfs.has_session(7));
+        // Clone brands keep the FS family's low word.
+        assert!(fs::is_fs_service(brand));
+    }
+
+    #[test]
+    fn a_clone_carries_its_handle_quota_and_session_limits_reports_it() {
+        let mut srv = world();
+        let new = call(&mut srv, 7, [fs::FS_OP_CLONE_SESSION, 1, 3, 0], [VOID_CAP; 4]);
+        assert_eq!(new.status, fs::FS_OK);
+        let brand = new.window_cap;
+        let limits = call(&mut srv, brand, [fs::FS_OP_SESSION_LIMITS, 2, 0, 0], [VOID_CAP; 4]);
+        assert_eq!((limits.status, limits.result0, limits.result1), (fs::FS_OK, 3, 1));
+        assert_eq!(open_inline(&mut srv, brand, "/boot/note.txt").status, fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, brand, "/boot/note.txt").status, fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, brand, "/boot/note.txt").status, fs::FS_E_HANDLES);
+        // The boot session keeps the default.
+        let boot = call(&mut srv, 7, [fs::FS_OP_SESSION_LIMITS, 3, 0, 0], [VOID_CAP; 4]);
+        assert_eq!(boot.result0, u64::from(crate::server::SESSION_HANDLES_DEFAULT));
+    }
+
+    #[test]
+    fn only_auth_makes_user_sessions_and_they_see_their_own_label_only() {
+        let mut srv = world();
+        assert_eq!(call(&mut srv, 7, [fs::FS_OP_USER_SESSION, 1, 1000, 0], [VOID_CAP; 4]).status, fs::FS_E_PERM);
+        srv.vfs.register_session(fs::FS_AUTH_BRAND, "srv-auth", crate::server::R_ALL);
+        srv.vfs.grant_labels(fs::FS_AUTH_BRAND, &[fs::FS_LABEL_ALL]).unwrap();
+        let anna = call(&mut srv, fs::FS_AUTH_BRAND, [fs::FS_OP_USER_SESSION, 2, 1001, 0], [VOID_CAP; 4]);
+        assert_eq!(anna.status, fs::FS_OK);
+        let bob = call(&mut srv, fs::FS_AUTH_BRAND, [fs::FS_OP_USER_SESSION, 3, 1002, 0], [VOID_CAP; 4]);
+        assert_eq!(bob.status, fs::FS_OK);
+        assert_ne!(anna.result0, bob.result0);
+        assert_eq!(srv.vfs.session_user(anna.result0).as_deref(), Some("u1001"));
+        assert!(srv.vfs.holds(anna.result0, b"u1001"));
+        assert!(!srv.vfs.holds(anna.result0, b"u1002"));
+        assert!(!srv.vfs.holds(anna.result0, b"auth"));
+        // `*` holds every label.
+        assert!(srv.vfs.holds(fs::FS_AUTH_BRAND, b"u1002"));
     }
 
     #[test]

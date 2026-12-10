@@ -1,0 +1,20 @@
+[package]
+name = "srv-display"
+version = "0.1.0"
+edition.workspace = true
+description = "SRV.Display — the display class server (DISPLAY.md): the output catalog, server-owned scanout buffers, PRESENT and the master role. The first backend is the boot framebuffer (GOP). The core is host-tested behind the memory and scanout seams."
+
+[features]
+# The bare-metal server binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = []
+
+[[bin]]
+name = "srv-display"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
+nomad = { package = "libnomad", path = "../../libnomad" }
+displayabi = { package = "mimoza-displayabi", path = "../../abi/displayabi" }

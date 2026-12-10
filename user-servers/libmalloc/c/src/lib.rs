@@ -6,6 +6,8 @@
 #![no_std]
 
 pub use libmalloc::global;
+// libwayland's C ABI rides in the same archive (one Rust core per link).
+pub use wayland_c;
 
 /// A heap invariant broke: end the process with the abort status
 /// (128 + SIGABRT), as abort() would.
@@ -31,5 +33,6 @@ pub unsafe extern "C" fn __nomad_link_startup(tranche: u64) -> i32 {
     }
     let page = unsafe { core::slice::from_raw_parts(tranche as *const u8, 4096) };
     let Some(tranche) = nomad::tranche::Tranche::parse(page) else { return 0 };
+    wayland_c::startup(&tranche);
     if unsafe { libshared::entry::link(&tranche, &[]) }.is_ok() { 0 } else { 127 }
 }

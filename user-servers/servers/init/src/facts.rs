@@ -1,20 +1,15 @@
 //! The root's own facts: the `init.*` policy reader and the **boot
 //! set** — the servers the root raises at boot.
 //!
-//! ## The boot bundle (v1 — the honest shape)
+//! ## The boot set comes from the boot pack
 //!
-//! On the old kernel the root discovered the other servers as **boot
-//! modules** (`SYS_CAP_ENUM` over seeded module frames). Nomad seeds
-//! only module 0's own segments into the root's table — the servers'
-//! images are the root's own data, a **build-time bundle**: the
-//! bundle step links each server for the loader's arena
-//! (`loader::layout::IMAGE_BASE`) and embeds its image here
-//! (`include_bytes!`-style, the [`BootEntry::image`] slot). v1 ships
-//! the table with empty images — the spawn path refuses an empty image
-//! loudly (the log names the entry) — so the bundle step is the one
-//! build-system change between this tree and a booting machine. The
-//! per-entry **grants** (the birthright the root conveys) are derived
-//! from the discovered seed caps at composition (`main.rs`).
+//! init embeds no server. The loader reads `/nomad/boot.pak` from the
+//! ESP (`mimoza-bootpak`), the kernel seeds init one cap over it
+//! (`BOOT_CAP_PACK`), and the pack's `boot.plan` file names what to
+//! raise, in order ([`parse_plan_line`]). The images, facts pages and
+//! srv-fs's boot files are pack files named by the plan. What init
+//! keeps in code is the part that is policy about authority: the
+//! roles ([`BootRole`]) and the grants each role gets (`main.rs`).
 //!
 //! ## Startup capabilities
 //!
@@ -172,599 +167,232 @@ mod vars_tests {
 }
 
 // ---------------------------------------------------------------------------
-// The boot set (the bundle's table)
+// The boot set: roles in code, the list in the pack's plan
 // ---------------------------------------------------------------------------
 
 /// Which server a boot-set entry raises — the discriminator the
-/// composition's discovery fills with caps.
+/// composition's discovery fills with caps. The plan names a role by
+/// its word ([`BootRole::from_word`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootRole {
     /// SRV.Timer: the HPET block (the `badge::HPET` seed span) and,
     /// under legacy replacement, the PIT line's MADT-routed IRQ.
     Timer,
-    /// SRV.Dev: the device manager — the whole ECAM window (the
-    /// tranche's `ROLE_MMIO`[0]: the walk, `DEVICE_REGISTER` and every
-    /// driver's function page), the root task group (`ROLE_GROUP`:
-    /// `RESOURCE_CLAIM` of the BARs and INTx lines, the drivers'
-    /// `AS_CREATE`), the FS door (`devf` — the manifests and driver
-    /// images), the timer door (`tsrv`, optional) and the config page
-    /// (`dev.manifest.N`, `dev.claim.brand.N`). The PCI drivers are its
-    /// children, spawned on the first claim.
+    /// SRV.Dev: the device manager — the whole ECAM window, the root
+    /// task group, the FS door (`devf`), the timer door and the config
+    /// page. The PCI drivers are its children, spawned on claim.
     Dev,
-    /// SRV.Net: the module facts page (`net.*`), the timer door
-    /// (`tsrv`) and SRV.Dev's door (`devs`) — `CLAIM_CLASS(net)`
-    /// spawns the NIC driver and answers with its service cap.
+    /// SRV.Net: the module facts page (`net.*`), the timer door and
+    /// SRV.Dev's door (`devs`) — `CLAIM_CLASS(net)` raises the NIC.
     SrvNet,
-    /// SRV.Auth: the config facts page (`auth.*` — the remote-source
-    /// round's words) plus the `nsrv`-branded connect grant to
-    /// srv-net's door.
+    /// SRV.Auth: the config facts page plus srv-net's door when the
+    /// stand has one.
     SrvAuth,
-    /// SRV.FS: the service spine's file server — the tranche carries
-    /// the timer door (`tsrv`, optional — the synthetic tick degrades),
-    /// the config page naming the boot files (`fs.file.N`/`fs.len.N`)
-    /// and one module window per file ([`BootEntry::modules`], in the
-    /// same order): the PCI drivers' images and manifests SRV.Dev
-    /// reads (`/drv/*`). The `/tmp` scratch RamFs carries the writable
-    /// POSIX plane; the disk grant stays absent (no disk on the stand).
+    /// SRV.FS: the timer door, the config page naming the boot files
+    /// (`fs.file.N`/`fs.len.N`) and one module window per file, in the
+    /// plan's `modules=` order.
     SrvFs,
-    /// USB stand: PCI xHCI and the FS media notification sender.
-    #[cfg(feature = "guest-usb")]
+    /// The USB stand: PCI xHCI and the FS media notification sender.
     Usb,
-    /// SRV.Perm: the authorization server — the config facts page
-    /// (`perm.signcheck` — the gate's own words; the page is required,
-    /// the tranche's ROLE_CONFIG).
+    /// SRV.Perm: the authorization server (its config page is required).
     SrvPerm,
-    /// SRV.Exec: the application loader (the exec-split round's own
-    /// server) — the pool, the root task-group cap (ROLE_GROUP — the
-    /// children's `AS_CREATE` authority) and SRV.Perm's door under the
-    /// gate's `pgsv` brand.
+    /// SRV.Exec: the application loader — the pool, the root task
+    /// group and SRV.Perm's door under `pgsv`.
     SrvExec,
-    /// The reference AUTHR server (guest B): the same net-wing shape
-    /// on port 8899 — the users' facts ride its config page.
+    /// The reference AUTHR server (guest B).
     Authrem,
-    /// The reference Kerberos KDC (the Kerberos stand's own guest):
-    /// the net wing on port 88, the Kerberos triple on the config
-    /// page. (Not in either stand's guest list — the role rides the
-    /// table for the Kerberos round's own stand.)
+    /// The reference Kerberos KDC.
     Kdcref,
-    /// The smoke client: the `asrv` door (srv-auth) and SRV.Dev's door
-    /// (`devs` — `CLAIM_CLASS(stream)` raises the serial driver, the
-    /// verdict marker's own road); the platform roles' doors (`rtcs`,
-    /// `pwrs`) when the machine has them.
+    /// The smoke client: srv-auth's door, SRV.Dev's door, the platform
+    /// roles' doors when present.
     SmokeAuth,
-    /// The C runtime's smoke (libc/tests/c-smoke.c): the FS door
-    /// (`fses`) alone — crt1.o + libc.a + libmalloc.a, the C world's
-    /// whole birth on the stand. The verdict rides the log:
-    /// `C-SMOKE-OK` / `C-SMOKE-FAIL`.
+    /// The C runtime's smoke: the FS door alone.
     CSmoke,
-    #[cfg(feature = "toolchain-smoke")]
+    /// The toolchain smokes (`build-bundle toolchain`).
     ZigSmoke,
-    #[cfg(feature = "toolchain-smoke")]
     RustSmoke,
-    #[cfg(feature = "toolchain-smoke")]
     RustStdSmoke,
-    /// srv-input: SRV.Dev's door (`devs`) — CLAIM_CLASS(input) walks
-    /// the input-class providers (the PS/2 keyboard, the USB HID).
+    /// srv-input: SRV.Dev's door — CLAIM_CLASS(input).
     SrvInput,
-    /// lwsyslogin, the low-level console login: the boot framebuffer
-    /// (`ROLE_DISPLAY`), srv-input's door under the seat-admin badge
-    /// plus two owner caps (one moves with SEAT_ASSIGN, one opens the
-    /// seat), srv-auth's (`asrv`) and the timer's (`tsrv`).
+    /// srv-display (DISPLAY.md): the boot framebuffer and the door mint.
+    SrvDisplay,
+    /// lwsyslogin, the low-level console login.
     Console,
-    /// A platform device's driver, matched by PnP-ID (the EISA word
-    /// ACPI's `_HID` uses — `boot::plat::*`), never by address: the
-    /// tranche carries every resource record of the device (windows,
-    /// lines), each with its extra word in `aux` bits 48..64. A machine
-    /// without the device skips the entry.
+    /// A platform device's driver, matched by PnP-ID (`platform:PNP0B00`
+    /// in the plan). A machine without the device skips the entry.
     Platform { hid: u32 },
 }
 
-/// One boot-set entry: what to raise and what image to raise it from.
+impl BootRole {
+    /// The plan's word for a role. Closed: an unknown word is a typo,
+    /// and the plan line refuses.
+    pub fn from_word(word: &str) -> Option<Self> {
+        if let Some(id) = word.strip_prefix("platform:") {
+            let id: &[u8; 7] = id.as_bytes().try_into().ok()?;
+            return nomad::boot::eisa_id(id).map(|hid| BootRole::Platform { hid });
+        }
+        Some(match word {
+            "timer" => BootRole::Timer,
+            "dev" => BootRole::Dev,
+            "net" => BootRole::SrvNet,
+            "auth" => BootRole::SrvAuth,
+            "fs" => BootRole::SrvFs,
+            "usb" => BootRole::Usb,
+            "perm" => BootRole::SrvPerm,
+            "exec" => BootRole::SrvExec,
+            "authrem" => BootRole::Authrem,
+            "kdcref" => BootRole::Kdcref,
+            "smoke-auth" => BootRole::SmokeAuth,
+            "c-smoke" => BootRole::CSmoke,
+            "zig-smoke" => BootRole::ZigSmoke,
+            "rust-smoke" => BootRole::RustSmoke,
+            "rust-std-smoke" => BootRole::RustStdSmoke,
+            "input" => BootRole::SrvInput,
+            "display" => BootRole::SrvDisplay,
+            "console" => BootRole::Console,
+            _ => return None,
+        })
+    }
+}
+
+/// How many entries a plan may hold (the doors and the keeper's
+/// registry are static tables of this size).
+pub const PLAN_MAX: usize = 32;
+
+/// One plan line, parsed. Names refer to boot-pack files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanLine<'a> {
+    pub name: &'a str,
+    pub role: BootRole,
+    pub prio: usize,
+    pub image: &'a str,
+    pub facts: Option<&'a str>,
+    /// Comma-separated pack files (SRV.FS's boot files); may be empty.
+    pub modules: &'a str,
+}
+
+/// Why a plan line refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanError {
+    /// Fewer than the four positional words.
+    Short,
+    UnknownRole,
+    BadPriority,
+    /// An option other than `facts=`/`modules=`, or one given twice.
+    BadOption,
+}
+
+/// Parses one `boot.plan` line:
+///
+/// ```text
+/// # comment
+/// <name> <role> <prio> <image> [facts=<file>] [modules=<file>,<file>…]
+/// fs     fs     110    srv-fs  facts=facts-fs.bin modules=net.elf,net.drv
+/// rtc    platform:PNP0B00 125 drv-rtc
+/// ```
+///
+/// `Ok(None)` for a blank or comment line.
+pub fn parse_plan_line(line: &str) -> Result<Option<PlanLine<'_>>, PlanError> {
+    let line = line.split('#').next().unwrap_or("").trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let mut words = line.split_ascii_whitespace();
+    let (Some(name), Some(role), Some(prio), Some(image)) = (words.next(), words.next(), words.next(), words.next())
+    else {
+        return Err(PlanError::Short);
+    };
+    let role = BootRole::from_word(role).ok_or(PlanError::UnknownRole)?;
+    let prio: usize = prio.parse().map_err(|_| PlanError::BadPriority)?;
+    if prio == 0 || prio >= 1 << 20 {
+        return Err(PlanError::BadPriority);
+    }
+    let (mut facts, mut modules) = (None, None);
+    for word in words {
+        if let Some(v) = word.strip_prefix("facts=") {
+            if facts.replace(v).is_some() || v.is_empty() {
+                return Err(PlanError::BadOption);
+            }
+        } else if let Some(v) = word.strip_prefix("modules=") {
+            if modules.replace(v).is_some() {
+                return Err(PlanError::BadOption);
+            }
+        } else {
+            return Err(PlanError::BadOption);
+        }
+    }
+    Ok(Some(PlanLine { name, role, prio, image, facts, modules: modules.unwrap_or("") }))
+}
+
+/// One boot-set entry, resolved against the mapped pack (the slices
+/// live as long as init: the pack mapping is never taken down).
 #[derive(Clone, Copy, Debug)]
 pub struct BootEntry {
     /// The server's name (the log's word for it).
     pub name: &'static str,
-    /// Which birthright the composition conveys.
     pub role: BootRole,
     /// The main thread's priority (the carbon band, 0..=2^20-1).
     pub prio: usize,
-    /// The bundled image, linked for `loader::layout::IMAGE_BASE`.
-    /// **Empty in the default build** — the bundle step's slot (see
-    /// the module docs); an empty image is a loud refusal, never a
-    /// guess. Under the guest features the images are the
-    /// `build-bundle` step's files (`servers/init/images/<guest>/`).
+    /// The image, a flat memory image linked for
+    /// `loader::layout::IMAGE_BASE`.
     pub image: &'static [u8],
-    /// The facts page the composition conveys (drawn into a fresh
-    /// frame, minted READ into the child's tranche — the srv-fs
-    /// discipline): `None` — the entry's server reads no facts.
+    /// The facts page the composition conveys, if any.
     pub facts: Option<&'static [u8]>,
-    /// The boot files the composition conveys as `ROLE_MODULE` windows
-    /// (each drawn into fresh frames, minted READ|MAP — the srv-fs
-    /// mode-1 world; the facts page names them in this order). Empty
-    /// for every role but SRV.FS.
-    pub modules: &'static [&'static [u8]],
+    /// SRV.FS's boot files: pack file names, comma-separated, resolved
+    /// at grant time (in order — the facts page names them so).
+    pub modules: &'static str,
 }
 
-/// The boot set: the servers the root raises before the keeper loop
-/// parks. The order is the boot order (the log's `spawn:` lines) —
-/// the service doors ride it (srv-net before its clients, drv-serial
-/// before the smoke).
-///
-/// The default build ships the service spine with empty images (the
-/// bundle step's slots — an empty image is a loud refusal, never a
-/// guess): timer, serial, and the FS chain the POSIX world rides —
-/// fs, perm, exec, link (the device-bound roles — drv-net, devreg,
-/// srv-net, the auth stand — are the guest features' own tables,
-/// `build-bundle`'s words). The guest features (`guest-a`/`guest-b`)
-/// ship the stand's tables with the bundled images and facts pages.
-#[cfg(not(any(feature = "guest-a", feature = "guest-b", feature = "guest-usb", feature = "guest-console")))]
-pub const BOOT_SET: [BootEntry; 5] = [
-    BootEntry {
-        name: "timer",
-        role: BootRole::Timer,
-        prio: 120,
-        image: &[],
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "fs",
-        role: BootRole::SrvFs,
-        prio: 96,
-        image: &[],
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "dev",
-        role: BootRole::Dev,
-        prio: 94,
-        image: &[],
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "perm",
-        role: BootRole::SrvPerm,
-        prio: 92,
-        image: &[],
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "exec",
-        role: BootRole::SrvExec,
-        prio: 88,
-        image: &[],
-        facts: None,
-        modules: &[],
-    },
-];
-
-/// Guest A's SRV.FS boot files, in `facts-fs.bin`'s order: the PCI
-/// drivers' images and their manifests (`build-bundle` writes them —
-/// the raw ELF trimmed to its loadable bytes, the sidecars verbatim).
-#[cfg(feature = "guest-a")]
-pub const FS_MODULES_A: [&[u8]; 6] = [
-    include_bytes!("../images/a/fs/net.elf"),
-    include_bytes!("../images/a/fs/net.drv"),
-    include_bytes!("../images/a/fs/serial.elf"),
-    include_bytes!("../images/a/fs/pci-serial.drv"),
-    include_bytes!("../images/a/fs/usb.elf"),
-    include_bytes!("../images/a/fs/usb.drv"),
-];
-
-/// Guest A's stand (the AUTHR smoke + the POSIX service spine): init,
-/// drv-rtc, srv-timer, srv-fs [the drivers' files], srv-dev [the PCI
-/// drivers on demand], drv-power, srv-net [CLAIM_CLASS(net) at Dev's
-/// door], srv-perm, srv-exec, srv-auth[`auth.source=authr`],
-/// smoke-auth [CLAIM_CLASS(stream) at Dev's door]. The order is the
-/// doors': fs before dev (the manifests and images), dev before its
-/// claimers.
-#[cfg(feature = "guest-a")]
-pub const BOOT_SET: &[BootEntry] = &[
-    BootEntry {
-        name: "rtc",
-        role: BootRole::Platform { hid: nomad::boot::plat::RTC_CMOS },
-        prio: 125,
-        image: include_bytes!("../images/a/drv-rtc"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "timer",
-        role: BootRole::Timer,
-        prio: 120,
-        image: include_bytes!("../images/a/srv-timer"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "fs",
-        role: BootRole::SrvFs,
-        prio: 110,
-        image: include_bytes!("../images/a/srv-fs"),
-        facts: Some(include_bytes!("../images/a/facts-fs.bin")),
-        modules: &FS_MODULES_A,
-    },
-    BootEntry {
-        name: "power",
-        role: BootRole::Platform { hid: nomad::boot::plat::ACPI_POWER },
-        prio: 97,
-        image: include_bytes!("../images/a/drv-power"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "dev",
-        role: BootRole::Dev,
-        prio: 105,
-        image: include_bytes!("../images/a/srv-dev"),
-        facts: Some(include_bytes!("../images/a/facts-dev.bin")),
-        modules: &[],
-    },
-    BootEntry {
-        name: "srv-net",
-        role: BootRole::SrvNet,
-        prio: 90,
-        image: include_bytes!("../images/a/srv-net"),
-        facts: Some(include_bytes!("../images/a/facts-net.bin")),
-        modules: &[],
-    },
-    BootEntry {
-        name: "perm",
-        role: BootRole::SrvPerm,
-        prio: 82,
-        image: include_bytes!("../images/a/srv-perm"),
-        facts: Some(include_bytes!("../images/a/facts-perm.bin")),
-        modules: &[],
-    },
-    BootEntry {
-        name: "exec",
-        role: BootRole::SrvExec,
-        prio: 80,
-        image: include_bytes!("../images/a/srv-exec"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "srv-auth",
-        role: BootRole::SrvAuth,
-        prio: 74,
-        image: include_bytes!("../images/a/srv-auth"),
-        facts: Some(include_bytes!("../images/a/facts-auth.bin")),
-        modules: &[],
-    },
-    BootEntry {
-        name: "smoke-auth",
-        role: BootRole::SmokeAuth,
-        prio: 70,
-        image: include_bytes!("../images/a/smoke-auth"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "c-smoke",
-        role: BootRole::CSmoke,
-        prio: 60,
-        image: include_bytes!("../images/a/c-smoke"),
-        facts: None,
-        modules: &[],
-    },
-    #[cfg(feature = "toolchain-smoke")]
-    BootEntry {
-        name: "zig-smoke",
-        role: BootRole::ZigSmoke,
-        prio: 60,
-        image: include_bytes!("../images/a/zig-smoke"),
-        facts: None,
-        modules: &[],
-    },
-    #[cfg(feature = "toolchain-smoke")]
-    BootEntry {
-        name: "rust-smoke",
-        role: BootRole::RustSmoke,
-        prio: 60,
-        image: include_bytes!("../images/a/rust-smoke"),
-        facts: None,
-        modules: &[],
-    },
-    #[cfg(feature = "toolchain-smoke")]
-    BootEntry {
-        name: "rust-std-smoke",
-        role: BootRole::RustStdSmoke,
-        prio: 60,
-        image: include_bytes!("../images/a/rust-std-smoke"),
-        facts: None,
-        modules: &[],
-    },
-];
-
-/// Guest B's SRV.FS boot files, in `facts-fs.bin`'s order: the PCI
-/// drivers' images and their manifests (`build-bundle` writes them —
-/// the raw ELF trimmed to its loadable bytes, the sidecars verbatim).
-#[cfg(feature = "guest-b")]
-pub const FS_MODULES_B: [&[u8]; 6] = [
-    include_bytes!("../images/b/fs/net.elf"),
-    include_bytes!("../images/b/fs/net.drv"),
-    include_bytes!("../images/b/fs/serial.elf"),
-    include_bytes!("../images/b/fs/pci-serial.drv"),
-    include_bytes!("../images/b/fs/usb.elf"),
-    include_bytes!("../images/b/fs/usb.drv"),
-];
-
-/// Guest B's stand (the AUTHR reference side + the POSIX service
-/// spine): init, drv-rtc, srv-timer, srv-fs, srv-dev, drv-power,
-/// srv-net, srv-perm, srv-exec, authrem (port 8899).
-#[cfg(feature = "guest-b")]
-pub const BOOT_SET: [BootEntry; 9] = [
-    BootEntry {
-        name: "rtc",
-        role: BootRole::Platform { hid: nomad::boot::plat::RTC_CMOS },
-        prio: 125,
-        image: include_bytes!("../images/b/drv-rtc"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "timer",
-        role: BootRole::Timer,
-        prio: 120,
-        image: include_bytes!("../images/b/srv-timer"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "fs",
-        role: BootRole::SrvFs,
-        prio: 110,
-        image: include_bytes!("../images/b/srv-fs"),
-        facts: Some(include_bytes!("../images/b/facts-fs.bin")),
-        modules: &FS_MODULES_B,
-    },
-    BootEntry {
-        name: "power",
-        role: BootRole::Platform { hid: nomad::boot::plat::ACPI_POWER },
-        prio: 97,
-        image: include_bytes!("../images/b/drv-power"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "dev",
-        role: BootRole::Dev,
-        prio: 105,
-        image: include_bytes!("../images/b/srv-dev"),
-        facts: Some(include_bytes!("../images/b/facts-dev.bin")),
-        modules: &[],
-    },
-    BootEntry {
-        name: "srv-net",
-        role: BootRole::SrvNet,
-        prio: 90,
-        image: include_bytes!("../images/b/srv-net"),
-        facts: Some(include_bytes!("../images/b/facts-net.bin")),
-        modules: &[],
-    },
-    BootEntry {
-        name: "perm",
-        role: BootRole::SrvPerm,
-        prio: 82,
-        image: include_bytes!("../images/b/srv-perm"),
-        facts: Some(include_bytes!("../images/b/facts-perm.bin")),
-        modules: &[],
-    },
-    BootEntry {
-        name: "exec",
-        role: BootRole::SrvExec,
-        prio: 80,
-        image: include_bytes!("../images/b/srv-exec"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "authrem",
-        role: BootRole::Authrem,
-        prio: 74,
-        image: include_bytes!("../images/b/authrem"),
-        facts: Some(include_bytes!("../images/b/facts-authrem.bin")),
-        modules: &[],
-    },
-];
-
-/// The console guest's SRV.FS boot files: only the drivers on the way
-/// to the root volume (the stick's xHCI among them). Commands, games
-/// and the rest live on the root volume (scripts/disk.py).
-#[cfg(feature = "guest-console")]
-pub const FS_MODULES_CONSOLE: [&[u8]; 6] = [
-    include_bytes!("../images/console/fs/net.elf"),
-    include_bytes!("../images/console/fs/net.drv"),
-    include_bytes!("../images/console/fs/serial.elf"),
-    include_bytes!("../images/console/fs/pci-serial.drv"),
-    include_bytes!("../images/console/fs/usb.elf"),
-    include_bytes!("../images/console/fs/usb.drv"),
-];
-
-/// The console guest (stage 6, 2026-12-08): one machine, no network —
-/// the platform drivers, the FS and device spine, the PS/2 keyboard
-/// through srv-input's seat0, srv-auth over its local user store, and
-/// lwsyslogin on the boot framebuffer. The order is the doors': ps2
-/// before dev (dev serves it as an input provider), dev before input,
-/// input and auth before the console.
-#[cfg(feature = "guest-console")]
-pub const BOOT_SET: &[BootEntry] = &[
-    BootEntry {
-        name: "rtc",
-        role: BootRole::Platform { hid: nomad::boot::plat::RTC_CMOS },
-        prio: 125,
-        image: include_bytes!("../images/console/drv-rtc"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "timer",
-        role: BootRole::Timer,
-        prio: 120,
-        image: include_bytes!("../images/console/srv-timer"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "fs",
-        role: BootRole::SrvFs,
-        prio: 110,
-        image: include_bytes!("../images/console/srv-fs"),
-        facts: Some(include_bytes!("../images/console/facts-fs.bin")),
-        modules: &FS_MODULES_CONSOLE,
-    },
-    BootEntry {
-        name: "power",
-        role: BootRole::Platform { hid: nomad::boot::plat::ACPI_POWER },
-        prio: 97,
-        image: include_bytes!("../images/console/drv-power"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "ps2",
-        role: BootRole::Platform { hid: nomad::boot::plat::PS2_KBD },
-        prio: 115,
-        image: include_bytes!("../images/console/drv-ps2"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "dev",
-        role: BootRole::Dev,
-        prio: 105,
-        image: include_bytes!("../images/console/srv-dev"),
-        facts: Some(include_bytes!("../images/console/facts-dev.bin")),
-        modules: &[],
-    },
-    BootEntry {
-        name: "input",
-        role: BootRole::SrvInput,
-        prio: 112,
-        image: include_bytes!("../images/console/srv-input"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "srv-auth",
-        role: BootRole::SrvAuth,
-        prio: 74,
-        image: include_bytes!("../images/console/srv-auth"),
-        facts: Some(include_bytes!("../images/console/facts-auth.bin")),
-        modules: &[],
-    },
-    BootEntry {
-        name: "perm",
-        role: BootRole::SrvPerm,
-        prio: 82,
-        image: include_bytes!("../images/console/srv-perm"),
-        facts: Some(include_bytes!("../images/console/facts-perm.bin")),
-        modules: &[],
-    },
-    BootEntry {
-        name: "exec",
-        role: BootRole::SrvExec,
-        prio: 80,
-        image: include_bytes!("../images/console/srv-exec"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "lwsyslogin",
-        role: BootRole::Console,
-        prio: 100,
-        image: include_bytes!("../images/console/lwsyslogin"),
-        facts: None,
-        modules: &[],
-    },
-];
-
-#[cfg(feature = "guest-usb")]
-pub const BOOT_SET: [BootEntry; 2] = [
-    BootEntry {
-        name: "fs",
-        role: BootRole::SrvFs,
-        prio: 110,
-        image: include_bytes!("../images/usb/srv-fs"),
-        facts: None,
-        modules: &[],
-    },
-    BootEntry {
-        name: "usb",
-        role: BootRole::Usb,
-        prio: 105,
-        image: include_bytes!("../images/usb/drv-usb"),
-        facts: None,
-        modules: &[],
-    },
-];
+impl BootEntry {
+    pub const EMPTY: Self =
+        Self { name: "", role: BootRole::Timer, prio: 0, image: &[], facts: None, modules: "" };
+}
 
 #[cfg(test)]
 mod tests {
     extern crate std;
 
     use super::*;
-    
 
     #[test]
-    fn the_boot_set_is_the_spine_with_empty_v1_images() {
-        // The default build's spine (the guest features' tables are
-        // the bundle step's own words — target-only): timer, the FS
-        // chain's server, the device manager (the PCI drivers are its
-        // children), then perm and exec.
-        assert_eq!(BOOT_SET.len(), 5);
-        assert_eq!(BOOT_SET[0].role, BootRole::Timer);
-        assert_eq!(BOOT_SET[1].role, BootRole::SrvFs);
-        assert_eq!(BOOT_SET[2].role, BootRole::Dev);
-        assert_eq!(BOOT_SET[3].role, BootRole::SrvPerm);
-        assert_eq!(BOOT_SET[4].role, BootRole::SrvExec);
-        // v1: no bundled images — the bundle step's slot (the module
-        // docs' honest edge).
-        for entry in BOOT_SET.iter() {
-            assert!(entry.image.is_empty(), "{} ships no v1 image", entry.name);
-            assert!(entry.modules.is_empty(), "{} conveys no boot files", entry.name);
-            assert!(entry.prio > 0 && entry.prio < (1 << 20));
-        }
+    fn plan_lines_parse_and_refuse() {
+        assert_eq!(parse_plan_line("  # only a comment"), Ok(None));
+        assert_eq!(parse_plan_line(""), Ok(None));
+        let l = parse_plan_line("fs fs 110 srv-fs facts=facts-fs.bin modules=net.elf,net.drv # spine").unwrap().unwrap();
+        assert_eq!(l.name, "fs");
+        assert_eq!(l.role, BootRole::SrvFs);
+        assert_eq!(l.prio, 110);
+        assert_eq!(l.image, "srv-fs");
+        assert_eq!(l.facts, Some("facts-fs.bin"));
+        assert_eq!(l.modules, "net.elf,net.drv");
+        let l = parse_plan_line("rtc platform:PNP0B00 125 drv-rtc").unwrap().unwrap();
+        assert_eq!(l.role, BootRole::Platform { hid: nomad::boot::plat::RTC_CMOS });
+        assert_eq!(l.facts, None);
+        assert_eq!(l.modules, "");
+        assert_eq!(parse_plan_line("x timer 10"), Err(PlanError::Short));
+        assert_eq!(parse_plan_line("x tymer 10 img"), Err(PlanError::UnknownRole));
+        assert_eq!(parse_plan_line("x platform:PNP0B0 10 img"), Err(PlanError::UnknownRole));
+        assert_eq!(parse_plan_line("x timer ten img"), Err(PlanError::BadPriority));
+        assert_eq!(parse_plan_line("x timer 0 img"), Err(PlanError::BadPriority));
+        assert_eq!(parse_plan_line("x timer 10 img bogus=1"), Err(PlanError::BadOption));
+        assert_eq!(parse_plan_line("x timer 10 img facts=a facts=b"), Err(PlanError::BadOption));
     }
 
-    /// The stands' own roles: the closed role dictionary the
-    /// composition's grants switch on (BRIEF-5 §4's BOOT_SET growth,
-    /// BRIEF-6's devreg row).
+    /// Every role has a word, and the words round-trip.
     #[test]
-    fn the_role_dictionary_is_the_stands_own() {
-        // Every stand role exists (the grants switch's own words).
-        let all = [
-            BootRole::Timer,
-            BootRole::Dev,
-            BootRole::SrvNet,
-            BootRole::SrvAuth,
-            BootRole::SrvFs,
-            BootRole::SrvPerm,
-            BootRole::SrvExec,
-            BootRole::Authrem,
-            BootRole::Kdcref,
-            BootRole::SmokeAuth,
-            BootRole::CSmoke,
-            BootRole::SrvInput,
-            BootRole::Console,
-            #[cfg(feature = "toolchain-smoke")]
-            BootRole::ZigSmoke,
-            #[cfg(feature = "toolchain-smoke")]
-            BootRole::RustSmoke,
-            #[cfg(feature = "toolchain-smoke")]
-            BootRole::RustStdSmoke,
-            BootRole::Platform { hid: nomad::boot::plat::RTC_CMOS },
+    fn the_role_words_are_closed_and_distinct() {
+        let words = [
+            "timer", "dev", "net", "auth", "fs", "usb", "perm", "exec", "authrem", "kdcref", "smoke-auth",
+            "c-smoke", "zig-smoke", "rust-smoke", "rust-std-smoke", "input", "display", "console",
+            "platform:PNP0B00", "platform:NMD0001", "platform:PNP0303",
         ];
-        assert_eq!(all.len(), if cfg!(feature = "toolchain-smoke") { 17 } else { 14 }, "the closed dictionary");
-        // Platform roles differ by PnP-ID — two devices, two doors.
-        assert_ne!(
-            BootRole::Platform { hid: nomad::boot::plat::RTC_CMOS },
-            BootRole::Platform { hid: nomad::boot::plat::ACPI_POWER }
-        );
+        let roles: std::vec::Vec<BootRole> = words.iter().map(|w| BootRole::from_word(w).unwrap()).collect();
+        for (i, a) in roles.iter().enumerate() {
+            for b in &roles[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(roles[19], BootRole::Platform { hid: nomad::boot::plat::ACPI_POWER });
     }
 
     /// The service brands the composition mints for the spine's doors

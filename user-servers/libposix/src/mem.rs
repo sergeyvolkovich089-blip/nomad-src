@@ -619,11 +619,15 @@ impl MemCore {
     /// the truth, the ledger is the client's own map of it).
     pub fn covers_span(&self, addr: usize, len: usize) -> bool {
         if len == 0 {
-            // POSIX's own word: a zero length syncs the empty span.
             return true;
         }
         let first = addr & !(PAGE - 1);
-        let end = ((addr + len - 1) & !(PAGE - 1)) + PAGE;
+        let Some(last) = addr.checked_add(len - 1) else {
+            return false;
+        };
+        let Some(end) = (last & !(PAGE - 1)).checked_add(PAGE) else {
+            return false;
+        };
         self.overlapping(first, end)
             .iter()
             .any(|b| !self.regions[b].live.within(first, end).is_empty())
@@ -636,22 +640,21 @@ impl MemCore {
 
     /// Whether the brk span and `[va, va+len)` share a page.
     fn hits_brk(&self, va: usize, len: usize) -> bool {
-        va < self.brk_cur && va + len > self.brk_base
-    }
-
-    /// Whether `[va, va+len)` touches any live region page.
-    fn hits_regions(&self, va: usize, len: usize) -> bool {
-        self.overlapping(va, va + len)
-            .iter()
-            .any(|b| !self.regions[b].live.within(va, va + len).is_empty())
+        let Some(end) = va.checked_add(len) else {
+            return true;
+        };
+        va < self.brk_cur && end > self.brk_base
     }
 
     /// Whether `[va, va+len)` lands wholly inside the mmap arena and
-    /// touches no live region page.
+    /// touches no registered region.
     fn mmap_slot_free(&self, va: usize, len: usize) -> bool {
+        let Some(end) = va.checked_add(len) else {
+            return false;
+        };
         va >= self.mmap_floor
-            && va + len <= self.mmap_ceiling
-            && !self.hits_regions(va, len)
+            && end <= self.mmap_ceiling
+            && self.overlapping(va, end).is_empty()
     }
 
     /// The regions whose span intersects `[va, va+len)` — base order
@@ -756,20 +759,35 @@ impl MemCore {
             if addr % PAGE != 0 {
                 return Err(Errno::InVal);
             }
-            if addr < self.brk_ceiling && addr + len > self.brk_base {
+            let end = addr.checked_add(len).ok_or(Errno::InVal)?;
+            if addr < self.brk_ceiling && end > self.brk_base {
                 return Err(Errno::NoMem);
             }
             return Ok(addr);
         }
-        if addr != 0 && self.mmap_slot_free(addr, len) {
+        if addr != 0 && addr % PAGE == 0 && self.mmap_slot_free(addr, len) {
             return Ok(addr);
         }
-        let top = self.mmap_top.checked_sub(len).ok_or(Errno::NoMem)?;
-        if top < self.mmap_floor {
-            return Err(Errno::NoMem);
+        // Scan top-down from `mmap_top` (then wrap to `mmap_ceiling` so
+        // unmapped VA ranges are reclaimed and MAP_FIXED/hint regions are skipped).
+        for start_hi in [self.mmap_top, self.mmap_ceiling] {
+            let mut hi = start_hi;
+            while hi >= self.mmap_floor.saturating_add(len) {
+                let cand = hi - len;
+                let overlaps = self.overlapping(cand, hi);
+                if overlaps.is_empty() {
+                    self.mmap_top = cand;
+                    return Ok(cand);
+                }
+                // Step below the lowest overlapping region base.
+                let min_base = overlaps[0];
+                if min_base <= self.mmap_floor {
+                    break;
+                }
+                hi = min_base;
+            }
         }
-        self.mmap_top = top;
-        Ok(top)
+        Err(Errno::NoMem)
     }
 
     /// The mapping word: one `MEM_ANON` over `[va, va+pages)`, the
@@ -846,19 +864,25 @@ impl MemCore {
                 Self::unmap_live(plane, region, from, to)?;
             } else {
                 let live_here = region.live.within(from, to);
-                if live_here.is_empty() {
-                    // The guard-refill word: anonymous spans take
-                    // fresh zero pages (mapped at the asked rights);
-                    // the file-backed guard refuses honestly.
+                // Protect every live run and refill every unmapped gap in [from, to).
+                let mut cursor = from;
+                for (s, p) in live_here {
+                    if s > cursor {
+                        if !region.anonymous {
+                            return Err(Errno::NoSys);
+                        }
+                        plane.anon(cursor, s - cursor, rights)?;
+                        region.live.insert(cursor, (s - cursor) / PAGE);
+                    }
+                    plane.protect(s, p * PAGE, rights)?;
+                    cursor = s + p * PAGE;
+                }
+                if cursor < to {
                     if !region.anonymous {
                         return Err(Errno::NoSys);
                     }
-                    plane.anon(from, to - from, rights)?;
-                    region.live.insert(from, (to - from) / PAGE);
-                } else {
-                    for (s, p) in live_here {
-                        plane.protect(s, p * PAGE, rights)?;
-                    }
+                    plane.anon(cursor, to - cursor, rights)?;
+                    region.live.insert(cursor, (to - cursor) / PAGE);
                 }
                 if from == base && to == r_end {
                     region.prot = prot;

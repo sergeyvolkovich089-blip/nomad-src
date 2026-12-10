@@ -15,7 +15,8 @@ pub const BOOT_MAGIC: u64 = 0x484E_4F4D_4144_0001;
 /// Версия протокола, которую понимает ядро (impl/system_types).
 /// v3: BootResourceTable — массив ResDesc (res_ptr/res_len) с ресурсами
 /// платформы и таблиц прошивки.
-pub const BOOT_VERSION: u64 = 4;
+/// v5: boot pack (pack_phys/pack_len на месте бывших резервов 112/144).
+pub const BOOT_VERSION: u64 = 5;
 
 /// Регион memory_map: пригоден для аллокатора кадров ядра.
 pub const REGION_USABLE: u64 = 1;
@@ -288,8 +289,9 @@ pub const BootInfo = extern struct {
     framebuffer: FramebufferInfo,
     /// Физический адрес MMIO LAPIC (EOI/IPI).
     lapic_mmio: u64,
-    /// Зарезервировано (смещение 112, бывшее неиспользуемое поле).
-    reserved_112: u64,
+    /// v5: физадрес boot pack (/nomad/boot.pak, проверен по
+    /// core/bootpak.zig; 0 — пака нет). Память — REGION_RESERVED.
+    pack_phys: u64,
     /// Физический адрес RSDP (0 — ACPI нет).
     acpi_rsdp: u64,
     /// Физический адрес device tree (0 — нет; x86: 0).
@@ -297,7 +299,8 @@ pub const BootInfo = extern struct {
     /// Число страниц 4К DTB.
     dtb_pages: u64,
     /// Reserved ABI slot, written as zero.
-    reserved_144: u64,
+    /// v5: длина boot pack в байтах (total_len заголовка).
+    pack_len: u64,
     /// Физический адрес первого IOAPIC (0 — нет).
     ioapic_phys: u64,
     /// Физический адрес HPET (0 — нет).
@@ -345,11 +348,11 @@ test "офсеты ключевых полей BootInfo" {
     try std.testing.expectEqual(56, @offsetOf(BootInfo, "cpus_len"));
     try std.testing.expectEqual(64, @offsetOf(BootInfo, "framebuffer"));
     try std.testing.expectEqual(104, @offsetOf(BootInfo, "lapic_mmio"));
-    try std.testing.expectEqual(112, @offsetOf(BootInfo, "reserved_112"));
+    try std.testing.expectEqual(112, @offsetOf(BootInfo, "pack_phys"));
     try std.testing.expectEqual(120, @offsetOf(BootInfo, "acpi_rsdp"));
     try std.testing.expectEqual(128, @offsetOf(BootInfo, "dtb_phys"));
     try std.testing.expectEqual(136, @offsetOf(BootInfo, "dtb_pages"));
-    try std.testing.expectEqual(144, @offsetOf(BootInfo, "reserved_144"));
+    try std.testing.expectEqual(144, @offsetOf(BootInfo, "pack_len"));
     try std.testing.expectEqual(152, @offsetOf(BootInfo, "ioapic_phys"));
     try std.testing.expectEqual(160, @offsetOf(BootInfo, "hpet_phys"));
     try std.testing.expectEqual(168, @offsetOf(BootInfo, "res_ptr"));

@@ -388,6 +388,38 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(left.min(usize::try_from(headroom).unwrap_or(usize::MAX)))
     }
 
+    /// `POOL_SPLIT(parent_pool, kind, pages, max_order) -> owned_subpool`.
+    pub(crate) fn pool_split(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
+        let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
+        let pages = args[2];
+        if pages == 0 {
+            return Err(SysError::BadArgument);
+        }
+        let max_order = if args[3] == usize::MAX {
+            None
+        } else {
+            Some(u8::try_from(args[3]).map_err(|_| SysError::BadArgument)?)
+        };
+        let parent = self.resolve_cap_object::<MemoryPoolKObj>(ctx, args[0], kind, Rights::ALLOC)?;
+        let sub_obj = self
+            .pools
+            .subdivide(parent, pages, max_order)
+            .map_err(SysError::Pool)?;
+        match self.procs.with_process(ctx.proc, |p| {
+            p.insert_owned::<MemoryPoolKObj>(CapabilityData::new(sub_obj))
+        }) {
+            Ok(Ok(cap)) => Ok(cap.handle()),
+            Ok(Err(e)) => {
+                self.pools.destroy(sub_obj);
+                Err(SysError::Cap(e))
+            }
+            Err(e) => {
+                self.pools.destroy(sub_obj);
+                Err(SysError::Process(e))
+            }
+        }
+    }
+
     fn mem_map_window(
         &self,
         ctx: &SyscallCtx<'a>,

@@ -188,7 +188,7 @@ def cflags(resource, inc):
         "-ffunction-sections", "-fdata-sections",  # programs link with --gc-sections
         "-fno-exceptions", "-fno-rtti", "-fno-unwind-tables",
         "-fno-asynchronous-unwind-tables", "-fno-lax-vector-conversions",
-        "-fno-omit-frame-pointer", "-fstack-protector-strong",
+        "-fno-omit-frame-pointer", "-fstack-protector-strong", "-Xclang", "-fstack-clash-protection",
         "-ftrivial-auto-var-init=pattern",
         "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wconversion", "-Wno-sign-conversion",
         "-DLIBC_FULL_BUILD", f"-DLIBC_NAMESPACE={NAMESPACE}",
@@ -243,7 +243,7 @@ def assemble_posix(sdk):
     subprocess.run([sys.executable, str(driver), "compile", "--posix", "-std=c23", "-O2",
                     "-Wall", "-Wextra", "-Werror", str(posix / "c" / "names.c"), "-o", str(names)],
                    check=True, env={**os.environ, "NOMAD_SDK": str(sdk)})
-    subprocess.run(["zig", "ar", "rs", str(archive), str(names)], check=True)
+    subprocess.run(["zig", "ar", "rs", str(archive), str(names), str(OUT / "wayland-c.o")], check=True)
 
 
 def assemble_sdk(sdk, inc, lib):
@@ -263,6 +263,17 @@ def assemble_sdk(sdk, inc, lib):
         shutil.copy(lib / name, sdk / "lib" / name)
     shutil.copy(ROOT / "target" / "x86_64-unknown-none" / "release" / "libmalloc.a",
                 sdk / "lib" / "libmalloc.a")
+    # libwayland's C ABI: the stock headers (plus wayland-nomad.h) and
+    # its variadic half, compiled as ISO C into both Rust archives (the
+    # Rust half is already in them: libwayland/c).
+    wayland = ROOT / "libwayland" / "c"
+    for h in (wayland / "include").glob("*.h"):
+        shutil.copy(h, sdk / "include" / h.name)
+    subprocess.run([sys.executable, str(ROOT / "tools/toolchain/nomad-clang"), "compile", "-std=c11", "-O2",
+                    "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", str(wayland / "wayland-c.c"),
+                    "-o", str(OUT / "wayland-c.o")],
+                   check=True, env={**os.environ, "NOMAD_SDK": str(sdk)})
+    subprocess.run(["zig", "ar", "rs", str(sdk / "lib" / "libmalloc.a"), str(OUT / "wayland-c.o")], check=True)
     assemble_posix(sdk)
     (sdk / "bin").mkdir()
     toolchain = ROOT / "tools/toolchain"

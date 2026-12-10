@@ -474,7 +474,7 @@ static void test_nsh_run(void) {
     pad_open_text(&out, sink_of(&b));
     struct fake_exec f = {0};
     struct nsh sh;
-    nsh_init(&sh, &out, (struct nsh_ops){fake_run, fake_is_dir, &f});
+    nsh_init(&sh, &out, (struct nsh_ops){.run = fake_run, .is_dir = fake_is_dir, .ctx = &f});
 
     CHECK(nsh_line(&sh, "args one 'two three'") == 0);
     CHECK_STR(b.s, "one\ntwo three\n");
@@ -502,6 +502,180 @@ static void test_nsh_run(void) {
     CHECK(strstr(b.s, "COMMAND") == b.s && strstr(b.s, "wd ") != nullptr);
 
     CHECK(nsh_line(&sh, "exit; args never") == 0 && sh.exit_requested);
+}
+
+/* The search list: files that "exist" for the fake. */
+static bool fake_is_file(void *ctx, const char *path) {
+    (void)ctx;
+    return !strcmp(path, "/system/binaries/ld") || !strcmp(path, "/games/nethack/nethack") ||
+           !strcmp(path, "/home/me/bin/ld");
+}
+
+static void test_nsh_search(void) {
+    struct buf b;
+    struct pad out;
+    pad_open_text(&out, sink_of(&b));
+    struct nsh sh;
+    nsh_init(&sh, &out, (struct nsh_ops){.is_dir = fake_is_dir, .is_file = fake_is_file});
+    char p[NSH_PATH_MAX], env[256];
+
+    /* The default list, a bare name, a path word, a miss. */
+    nsh_line(&sh, "path");
+    CHECK_STR(b.s, "/system/binaries\n");
+    CHECK(nsh_resolve(&sh, "ld", p, sizeof p) == 0);
+    CHECK_STR(p, "/system/binaries/ld");
+    CHECK(nsh_resolve(&sh, "nethack", p, sizeof p) == -1);
+    CHECK(nsh_resolve(&sh, "./x/y", p, sizeof p) == 0);
+    CHECK_STR(p, "/x/y");
+    CHECK(nsh_resolve(&sh, "", p, sizeof p) == -1);
+
+    /* add: relative to wd, no duplicates; the env word follows. */
+    nsh_line(&sh, "wd /games; path add nethack /system/binaries");
+    CHECK(sh.path_n == 2);
+    CHECK(nsh_resolve(&sh, "nethack", p, sizeof p) == 0);
+    CHECK_STR(p, "/games/nethack/nethack");
+    CHECK(nsh_path_env(&sh, env, sizeof env) == 0);
+    CHECK_STR(env, "PATH=/system/binaries:/games/nethack");
+    CHECK(nsh_path_env(&sh, env, 12) == -1);
+
+    /* first: the earlier directory wins. */
+    nsh_line(&sh, "path first /home/me/bin");
+    CHECK(nsh_resolve(&sh, "ld", p, sizeof p) == 0);
+    CHECK_STR(p, "/home/me/bin/ld");
+    nsh_line(&sh, "path first /system/binaries");
+    CHECK_STR(sh.path[0], "/system/binaries");
+    CHECK(sh.path_n == 3);
+
+    /* del, and its refusal; refusals of add. */
+    CHECK(nsh_line(&sh, "path del /home/me/bin") == 0 && sh.path_n == 2);
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "path del /nowhere") == 1);
+    CHECK_STR(b.s, "path: /nowhere: not in the list\n");
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "path add /file") == 1);
+    CHECK_STR(b.s, "path: /file: not a directory\n");
+    CHECK(nsh_line(&sh, "path frob /x") == 2);
+    CHECK(nsh_line(&sh, "path add") == 2);
+
+    /* set: all-or-nothing, and empty clears. */
+    CHECK(nsh_line(&sh, "path set /a /file") == 1 && sh.path_n == 2);
+    CHECK(nsh_line(&sh, "path set /a /b /a") == 0 && sh.path_n == 2);
+    CHECK_STR(sh.path[1], "/b");
+    CHECK(nsh_line(&sh, "path set") == 0 && sh.path_n == 0);
+    CHECK(nsh_resolve(&sh, "ld", p, sizeof p) == -1);
+    CHECK(nsh_path_env(&sh, env, sizeof env) == 0);
+    CHECK_STR(env, "PATH=");
+
+    /* The list's bound. */
+    CHECK(nsh_line(&sh, "path add /1 /2 /3 /4 /5 /6 /7 /8") == 0);
+    CHECK(nsh_line(&sh, "path add /9") == 1 && sh.path_n == NSH_PATH_DIRS);
+}
+
+/* source's fake reader: two scripts, one that nests itself. */
+static long fake_read_text(void *ctx, const char *path, char *buf, size_t n) {
+    (void)ctx;
+    const char *text = nullptr;
+    if (!strcmp(path, "/system/configs/session.nsh"))
+        text = "# system\npath set /system/binaries /games/nethack\nenv LANG=C EDITOR=ed\n";
+    else if (!strcmp(path, "/home/me/session.nsh"))
+        text = "env EDITOR=vi; exit; env NEVER=1\n";
+    else if (!strcmp(path, "/loop"))
+        text = "source /loop\n";
+    if (!text)
+        return -1;
+    size_t len = strlen(text);
+    if (len >= n)
+        len = n - 1;
+    memcpy(buf, text, len);
+    return (long)len;
+}
+
+static void test_nsh_env(void) {
+    struct buf b;
+    struct pad out;
+    pad_open_text(&out, sink_of(&b));
+    static struct nsh sh;
+    nsh_init(&sh, &out, (struct nsh_ops){.is_dir = fake_is_dir, .read_text = fake_read_text});
+
+    /* The login order: system, then the user's; exit ends a script only. */
+    CHECK(nsh_source(&sh, "/system/configs/session.nsh", true) == 0);
+    CHECK(nsh_source(&sh, "/home/me/session.nsh", true) == 0);
+    CHECK(!sh.exit_requested);
+    CHECK(nsh_source(&sh, "/home/nobody/session.nsh", true) == 0);
+    CHECK(sh.path_n == 2);
+    CHECK_STR(nsh_env_get(&sh, "LANG"), "C");
+    CHECK_STR(nsh_env_get(&sh, "EDITOR"), "vi");
+    CHECK(nsh_env_get(&sh, "NEVER") == nullptr);
+    CHECK(sh.env_n == 2);
+    CHECK_STR(sh.env[1], "EDITOR=vi");
+
+    /* env: list, set, del and the refusals. */
+    pad_open_text(&out, sink_of(&b));
+    nsh_line(&sh, "env");
+    CHECK(strstr(b.s, "NAME") == b.s && strstr(b.s, "EDITOR") && strstr(b.s, "vi"));
+    CHECK(nsh_line(&sh, "env 'GREETING=hello world' X_1=") == 0);
+    CHECK_STR(nsh_env_get(&sh, "GREETING"), "hello world");
+    CHECK_STR(nsh_env_get(&sh, "X_1"), "");
+    CHECK(nsh_line(&sh, "env del X_1 GREETING") == 0 && sh.env_n == 2);
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "env del X_1") == 1);
+    CHECK_STR(b.s, "env: X_1: not set\n");
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "env PATH=/x") == 2);
+    CHECK_STR(b.s, "env: PATH is set by path\n");
+    CHECK(nsh_line(&sh, "env 1X=a") == 2);
+    CHECK(nsh_line(&sh, "env =a") == 2);
+    CHECK(nsh_line(&sh, "env NOEQUALS") == 2);
+    CHECK(nsh_env_set(&sh, "PWD", "/") == -1);
+    char big[NSH_ENV_LEN];
+    memset(big, 'v', sizeof big - 1);
+    big[sizeof big - 1] = 0;
+    CHECK(nsh_env_set(&sh, "BIG", big) == -1);
+    for (int i = sh.env_n; i < NSH_ENV_MAX; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "V%d", i);
+        CHECK(nsh_env_set(&sh, name, "x") == 0);
+    }
+    CHECK(nsh_env_set(&sh, "ONE_MORE", "x") == -1);
+    CHECK(nsh_env_set(&sh, "LANG", "ru") == 0); /* replacing needs no room */
+
+    /* source: a missing file, the nesting bound, no reader. */
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "source /none") == 1);
+    CHECK_STR(b.s, "source: /none: cannot read\n");
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "source /loop") == 1);
+    CHECK(strstr(b.s, "nested too deep") != nullptr);
+    nsh_init(&sh, &out, (struct nsh_ops){0});
+    CHECK(nsh_source(&sh, "/x", true) == 0);
+    CHECK(nsh_line(&sh, "source /x") == 1);
+}
+
+static long g_killed;
+
+static int fake_kill(void *ctx, long pid) {
+    (void)ctx;
+    if (pid != 4097)
+        return -1;
+    g_killed = pid;
+    return 0;
+}
+
+static void test_nsh_kill(void) {
+    struct buf b;
+    struct pad out;
+    pad_open_text(&out, sink_of(&b));
+    struct nsh sh;
+    nsh_init(&sh, &out, (struct nsh_ops){.kill = fake_kill});
+    CHECK(nsh_line(&sh, "kill 4097") == 0 && g_killed == 4097);
+    CHECK(nsh_line(&sh, "kill 12") == 1);
+    CHECK_STR(b.s, "kill: 12: no program of this shell\n");
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "kill x1") == 2);
+    CHECK_STR(b.s, "kill: x1: not a pid\n");
+    CHECK(nsh_line(&sh, "kill") == 2);
+    nsh_init(&sh, &out, (struct nsh_ops){0});
+    CHECK(nsh_line(&sh, "kill 4097") == 1);
 }
 
 static void test_keymap(void) {
@@ -571,6 +745,9 @@ int main(void) {
     test_nsh_parse();
     test_nsh_path();
     test_nsh_run();
+    test_nsh_kill();
+    test_nsh_search();
+    test_nsh_env();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

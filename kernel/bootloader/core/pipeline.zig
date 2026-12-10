@@ -24,6 +24,7 @@ const firmware = @import("contracts/firmware.zig");
 const policy = @import("contracts/policy.zig");
 const acpi = @import("../modules/acpi.zig");
 const manifest = @import("../policy/manifest.zig");
+const bootpak = @import("bootpak.zig");
 const elf = @import("../modules/elf.zig");
 const frames = @import("../modules/frames.zig");
 const paging = @import("../modules/paging.zig");
@@ -38,7 +39,7 @@ pub const Error = error{
     NoSpaceLeft,
     /// v3: манифест модуля бит/сверх типа — загрузка честно отказывается.
     BadManifest,
-} || frames.Error || paging.Error || kernel_target.Error || modules_target.Error;
+} || frames.Error || paging.Error || kernel_target.Error || modules_target.Error || bootpak.Error;
 
 pub const Handoff = struct {
     bootinfo_phys: u64,
@@ -96,6 +97,10 @@ const Pipeline = struct {
     ap_stacks: [Limits.CPUS]u64 = undefined,
     fw_fb: ?bootinfo.FramebufferInfo = null,
     fw_rsdp: ?u64 = null,
+    /// v5: boot pack — физадрес буфера прошивки (LoaderData: в карте
+    /// ядра он REGION_RESERVED навсегда) и проверенная длина; 0 — нет.
+    pack_phys: u64 = 0,
+    pack_len: u64 = 0,
 
     /// v3: BootResourceTable (платформенные ресурсы).
     res: [Limits.RES]bootinfo.ResDesc = undefined,
@@ -509,6 +514,20 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
         l.print("pipeline: читаю {s}\n", .{path});
         module_bytes[i] = try fw.loadFile(path);
     }
+    // 0а. Boot pack: необязателен (нет файла — init без пака, громко в
+    //     его логе); есть, но битый — отказ загрузки, не догадка.
+    self.pack_phys = 0;
+    self.pack_len = 0;
+    if (fw.loadFile(bootpak.PATH)) |pack| {
+        self.pack_len = bootpak.validate(pack) catch |e| {
+            l.print("pipeline: {s} отвергнут: {any}\n", .{ bootpak.PATH, e });
+            return e;
+        };
+        self.pack_phys = @intFromPtr(pack.ptr);
+        l.print("pipeline: boot pack {d}Б @ {x}\n", .{ self.pack_len, self.pack_phys });
+    } else |_| {
+        l.print("pipeline: {s} нет — init без пака\n", .{bootpak.PATH});
+    }
 
     // 1. Memory map прошивки.
     const fw_regions = try fw.memoryMap(self.regions_fw[0..]);
@@ -829,11 +848,11 @@ fn buildBootinfo(
         .cpus_len = a.cpus.len,
         .framebuffer = if (self.fw_fb) |fb| fb else std.mem.zeroes(bootinfo.FramebufferInfo),
         .lapic_mmio = a.lapic_mmio,
-        .reserved_112 = 0,
+        .pack_phys = self.pack_phys,
         .acpi_rsdp = self.fw_rsdp orelse 0,
         .dtb_phys = 0,
         .dtb_pages = 0,
-        .reserved_144 = 0,
+        .pack_len = self.pack_len,
         .ioapic_phys = a.ioapic_phys,
         .hpet_phys = a.hpet_phys,
         .res_ptr = @ptrFromInt(hhdm_base + res_phys),

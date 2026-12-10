@@ -5,6 +5,8 @@ edition = "2021"
 description = "The boot-bundle step (PORT.md §4 №8): build the boot bins, generate the facts pages, embed them into srv-init"
 
 [dependencies]
+# The boot pack writer (/nomad/boot.pak: the images, facts pages, plan).
+bootpak = { package = "mimoza-bootpak", path = "../../abi/bootpak", features = ["std"] }
 
 [dev-dependencies]
 # The frozen VarTable reader (the self-test runs the real discipline,

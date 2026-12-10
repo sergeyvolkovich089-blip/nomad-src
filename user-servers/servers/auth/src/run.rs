@@ -39,6 +39,10 @@ pub trait FrameReadSeam {
     /// bytes, the returned length); `None` — the cap is void of a
     /// readable frame (the shape refusal).
     fn read(&mut self, cap: u64, out: &mut [u8; CRED_MAX + 1]) -> Option<usize>;
+    /// Drops a conveyed reference cap once the server is done with it.
+    fn drop_cap(&mut self, cap: u64) {
+        let _ = cap;
+    }
 }
 
 /// One delivery's verdict — the loop's routing word.
@@ -126,6 +130,85 @@ fn interpret<G: Gate, M: MintSeam>(
     }
 }
 
+/// The first opcode of the user plane (proto/users.nidl).
+pub const USERS_OP_FIRST: u64 = authabi::users::USERS_OP_USER_LIST;
+
+/// The user plane behind the same door: one request's words in, the
+/// reply's words out (frames, watchers and the store are its own).
+pub trait UserPlaneSeam {
+    fn serve(&mut self, data: &[u64; 4], caps: &[u64; 4]) -> ([u64; 4], [u64; 4]);
+}
+
+/// The per-user FS session seam: creates/labels `/home/<name>` with
+/// `u<uid>` and opens a user-scoped `srv-fs` session on `LOGON`, and
+/// closes it (`FS_OP_END_SESSION`) on `LOGOFF` / re-logon / eviction.
+pub trait FsSessionSeam {
+    fn on_logon(&mut self, session_id: u64, uid: u32, name: &str) -> Option<u64> {
+        let _ = (session_id, uid, name);
+        None
+    }
+    fn retain_sessions(&mut self, is_live: &dyn Fn(u64) -> bool) {
+        let _ = is_live;
+    }
+}
+
+/// No-op FS session seam for tests / environments without an FS road.
+pub struct NoFsSessions;
+impl FsSessionSeam for NoFsSessions {}
+
+/// Background PBKDF2-SHA384 offload seam so password hashing never stalls
+/// `srv-auth`'s main IPC loop.
+pub trait HashOffloadSeam {
+    /// Returns `(salt, iterations)` if `name` uses PBKDF2-SHA384 in the
+    /// opened store.
+    fn logon_params(&mut self, name: Option<&[u8]>) -> Option<([u8; 16], u32)> {
+        let _ = name;
+        None
+    }
+    /// Submits a password-hashing job to the worker thread. Returns `true`
+    /// when accepted (reply will be deferred until `take()` returns it).
+    fn submit(&mut self, id: u64, password: &[u8], salt: [u8; 16], iterations: u32) -> bool {
+        let _ = (id, password, salt, iterations);
+        false
+    }
+    /// Polls one completed job: `(id, salt, iterations, hash)`.
+    fn take(&mut self) -> Option<(u64, [u8; 16], u32, [u8; 48])> {
+        None
+    }
+    /// Feeds a precomputed hash into the store for the immediately
+    /// following `dispatch`.
+    fn set_precomputed(&mut self, salt: [u8; 16], iterations: u32, hash: [u8; 48]) {
+        let _ = (salt, iterations, hash);
+    }
+}
+
+/// No-op offload seam (synchronous fallback / tests).
+pub struct NoHashOffload;
+impl HashOffloadSeam for NoHashOffload {}
+
+/// One deferred `LOGON` waiting for the background hashing worker.
+struct PendingLogon {
+    id: u64,
+    token: nomad::server::ReplyToken,
+    badge: u64,
+    data: [u64; 4],
+    cred: [u8; CRED_MAX + 1],
+    cred_len: usize,
+}
+
+const PENDING_LOGONS_MAX: usize = 8;
+
+/// Decodes the packed 16-byte login name from `LOGON`'s `data[2..4]`.
+fn decode_login_name(w0: u64, w1: u64, out: &mut [u8; 16]) -> &str {
+    out[..8].copy_from_slice(&w0.to_le_bytes());
+    out[8..].copy_from_slice(&w1.to_le_bytes());
+    let len = out.iter().position(|&b| b == 0).unwrap_or(16);
+    match core::str::from_utf8(&out[..len]) {
+        Ok(s) if !s.is_empty() => s,
+        _ => authabi::DEFAULT_USER_NAME,
+    }
+}
+
 /// The run loop over the shared transport: park on the service
 /// doorbell (the tranche's `ROLE_DOORBELL`, a conveyed reference),
 /// dispatch every request frame, reply through the session's reply
@@ -147,6 +230,9 @@ pub fn run<G: Gate, M: MintSeam, F: FrameReadSeam>(
     core: &mut AuthCore<G>,
     mint: &mut M,
     frames: &mut F,
+    users: &mut dyn UserPlaneSeam,
+    fs_sessions: &mut dyn FsSessionSeam,
+    hash_offload: &mut dyn HashOffloadSeam,
     doorbell: nomad::cap::CapHandle,
     as_cap: nomad::cap::CapHandle,
 ) -> u32 {
@@ -154,7 +240,17 @@ pub fn run<G: Gate, M: MintSeam, F: FrameReadSeam>(
         Ok(s) => s,
         Err(e) => return loop_exit(e),
     };
-    let mut handler = AuthHandler { core, mint, frames, stamp: 0 };
+    let mut handler = AuthHandler {
+        core,
+        mint,
+        frames,
+        users,
+        fs_sessions,
+        hash_offload,
+        pending: [const { None }; PENDING_LOGONS_MAX],
+        next_job_id: 1,
+        stamp: 0,
+    };
     // The supervisor's cue: the doorbell died or the kernel refused.
     loop_exit(server.run(&mut handler))
 }
@@ -177,9 +273,45 @@ struct AuthHandler<'a, G: Gate, M: MintSeam, F: FrameReadSeam> {
     core: &'a mut AuthCore<G>,
     mint: &'a mut M,
     frames: &'a mut F,
+    /// The user plane (proto/users.nidl, opcodes 32 and up).
+    users: &'a mut dyn UserPlaneSeam,
+    /// Per-user FS sessions (`FS_OP_USER_SESSION` / `FS_OP_END_SESSION`).
+    fs_sessions: &'a mut dyn FsSessionSeam,
+    /// Background password-hashing worker seam.
+    hash_offload: &'a mut dyn HashOffloadSeam,
+    /// Deferred `LOGON` requests awaiting worker completion.
+    pending: [Option<PendingLogon>; PENDING_LOGONS_MAX],
+    next_job_id: u64,
     /// The delivery stamp (the loop's monotone counter — the eviction's
     /// ordering).
     stamp: u64,
+}
+
+impl<G: Gate, M: MintSeam, F: FrameReadSeam> AuthHandler<'_, G, M, F> {
+    fn finish_verdict(&mut self, req_op: u64, req_name: (u64, u64), verdict: Verdict) -> nomad::server::Reply {
+        match verdict {
+            Verdict::Reply { data, mut caps } => {
+                // Close any user FS sessions whose auth session ended (LOGOFF,
+                // re-logon, or eviction).
+                let sessions = self.core.sessions();
+                self.fs_sessions.retain_sessions(&|sid| sessions.iter_live().any(|s| s.id == sid));
+                // On successful LOGON: create/label /home/<name> and open the
+                // user's FS session, returning its cap in caps[0].
+                if req_op == AUTH_OP_LOGON && data[1] == authabi::AUTH_OK {
+                    let sid = data[2];
+                    if let Some(rec) = self.core.sessions().iter_live().find(|s| s.id == sid) {
+                        let mut name_buf = [0u8; 16];
+                        let name = decode_login_name(req_name.0, req_name.1, &mut name_buf);
+                        if let Some(fs_cap) = self.fs_sessions.on_logon(sid, rec.uid, name) {
+                            caps[0] = fs_cap;
+                        }
+                    }
+                }
+                nomad::server::Reply::Sync { r0: 0, data, caps }
+            }
+            Verdict::Park => nomad::server::Reply::None,
+        }
+    }
 }
 
 impl<G: Gate, M: MintSeam, F: FrameReadSeam> nomad::server::Handler
@@ -187,6 +319,12 @@ impl<G: Gate, M: MintSeam, F: FrameReadSeam> nomad::server::Handler
 {
     fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> nomad::server::Reply {
         self.stamp = self.stamp.wrapping_add(1);
+        if data[0] >= USERS_OP_FIRST {
+            let (data, caps) = self.users.serve(&data, &caps);
+            return nomad::server::Reply::Sync { r0: 0, data, caps };
+        }
+        let req_op = data[0];
+        let req_name = (data[2], data[3]);
         let delivery = Delivery {
             data: &data,
             caps: &caps,
@@ -194,14 +332,86 @@ impl<G: Gate, M: MintSeam, F: FrameReadSeam> nomad::server::Handler
             marker: OPC_CALL,
             stamp: self.stamp,
         };
-        match dispatch(self.core, self.mint, self.frames, delivery) {
-            Verdict::Reply { data, caps } => nomad::server::Reply::Sync { r0: 0, data, caps },
-            // Unreachable on the live path (the loop routes only
-            // request-shaped frames here and the marker is always
-            // `OPC_CALL`); the pure half's shape guard answers honestly
-            // if it ever fires — no reply, never a fabricated one.
-            Verdict::Park => nomad::server::Reply::None,
+        let verdict = dispatch(self.core, self.mint, self.frames, delivery);
+        for &c in &caps {
+            if c != VOID_CAP {
+                self.frames.drop_cap(c);
+            }
         }
+        self.finish_verdict(req_op, req_name, verdict)
+    }
+
+    fn request_token(
+        &mut self,
+        token: nomad::server::ReplyToken,
+        badge: u64,
+        data: [u64; 4],
+        caps: [u64; 4],
+    ) -> nomad::server::Reply {
+        // Per-brand serialization: reject overlapping auth requests from a
+        // brand while its deferred LOGON is still hashing in the background.
+        if data[0] < USERS_OP_FIRST && self.pending.iter().flatten().any(|p| p.badge == badge) {
+            for &c in &caps {
+                if c != VOID_CAP {
+                    self.frames.drop_cap(c);
+                }
+            }
+            let mut out = [0u64; 4];
+            let mut out_caps = [VOID_CAP; 4];
+            authabi::Reply::err(data[1], authabi::AUTH_E_REFUSED).encode(&mut out, &mut out_caps);
+            return nomad::server::Reply::Sync { r0: 0, data: out, caps: out_caps };
+        }
+        // Offload PBKDF2-SHA384 password hashing for LOGON to the background
+        // worker so the main IPC loop never stalls.
+        if data[0] == AUTH_OP_LOGON && caps[0] != VOID_CAP {
+            if let Some(slot) = self.pending.iter().position(|p| p.is_none()) {
+                let mut name_buf = [0u8; 16];
+                name_buf[..8].copy_from_slice(&data[2].to_le_bytes());
+                name_buf[8..].copy_from_slice(&data[3].to_le_bytes());
+                let nlen = name_buf.iter().position(|&b| b == 0).unwrap_or(16);
+                let name_opt = if nlen > 0 { Some(&name_buf[..nlen]) } else { None };
+                if let Some((salt, iterations)) = self.hash_offload.logon_params(name_opt) {
+                    let mut cred = [0u8; CRED_MAX + 1];
+                    if let Some(cred_len) = self.frames.read(caps[0], &mut cred) {
+                        let id = self.next_job_id;
+                        self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+                        if self.hash_offload.submit(id, &cred[..cred_len], salt, iterations) {
+                            for &c in &caps {
+                                if c != VOID_CAP {
+                                    self.frames.drop_cap(c);
+                                }
+                            }
+                            self.pending[slot] = Some(PendingLogon {
+                                id,
+                                token,
+                                badge,
+                                data,
+                                cred,
+                                cred_len,
+                            });
+                            return nomad::server::Reply::Deferred;
+                        }
+                    }
+                }
+            }
+        }
+        self.request(badge, data, caps)
+    }
+
+    fn take_completed(&mut self) -> Option<(nomad::server::ReplyToken, nomad::server::Reply)> {
+        let (id, salt, iterations, hash) = self.hash_offload.take()?;
+        let pos = self.pending.iter().position(|p| p.as_ref().is_some_and(|j| j.id == id))?;
+        let job = self.pending[pos].take()?;
+        self.stamp = self.stamp.wrapping_add(1);
+        self.hash_offload.set_precomputed(salt, iterations, hash);
+        let req = Request::decode(&job.data, &[VOID_CAP; 4], job.badge);
+        let outcome = self.core.accept(
+            req,
+            Env { credential: Credential::Bytes(&job.cred[..job.cred_len]), stamp: self.stamp },
+        );
+        let verdict = interpret(self.core, self.mint, outcome);
+        let reply = self.finish_verdict(job.data[0], (job.data[2], job.data[3]), verdict);
+        Some((job.token, reply))
     }
 }
 
@@ -216,6 +426,13 @@ mod tests {
     use authabi::{Reply, AUTH_OK, AUTH_OP_BUNDLE_CAP, AUTH_OP_LOGOFF};
     use authcore::{FixedStore, Mode};
     use nomad::server::Handler as _;
+
+    struct NoUsers;
+    impl UserPlaneSeam for NoUsers {
+        fn serve(&mut self, data: &[u64; 4], _caps: &[u64; 4]) -> ([u64; 4], [u64; 4]) {
+            ([data[1], authabi::users::USERS_E_NO_STORE, 0, 0], [VOID_CAP; 4])
+        }
+    }
 
     /// The scripted mint: every mint/revoke recorded.
     struct FakeMint {
@@ -411,8 +628,17 @@ mod tests {
         let mut frames = FakeFrames { frames: Vec::new() };
         let stamp;
         {
-            let mut handler =
-                AuthHandler { core: &mut core, mint: &mut mint, frames: &mut frames, stamp: 0 };
+            let mut handler = AuthHandler {
+                core: &mut core,
+                mint: &mut mint,
+                frames: &mut frames,
+                users: &mut NoUsers,
+                fs_sessions: &mut NoFsSessions,
+                hash_offload: &mut NoHashOffload,
+                pending: [const { None }; PENDING_LOGONS_MAX],
+                next_job_id: 1,
+                stamp: 0,
+            };
             // A LOGON: the reply's data mirrors the pure dispatch's
             // words.
             let reply = handler.request(0xAA, [AUTH_OP_LOGON, 9, 0, 0], [VOID_CAP, 0, 0, 0]);

@@ -45,6 +45,7 @@
 //! Прямой syscall-путь (Returned) и IRQ-разворот кадр не трогают —
 //! задача возвращается к своим же регистрам.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use slotmap::Key as _;
 
 use arch_x86::idt::PreemptFrame;
@@ -61,6 +62,69 @@ use task_manager::carbon_bridge::Popped;
 use crate::boot::{
     fatal_err, FRAMES, NOTIFICATIONS, POOLS, PROCS, QUEUES, REGISTRY, SPACES, USER_FRAMES,
 };
+
+// ---------------------------------------------------------------------------
+// Учёт нагрузки (2026-12-10): CPU_STATS и AS_CPU_TIME
+// ---------------------------------------------------------------------------
+//
+// Каждый слот пишет только свой CPU (Relaxed); читатель — сисколл с
+// любого ядра — видит снимок с точностью до одного отрезка.
+
+const NCPU: usize = percpu::MAX_CPUS;
+#[allow(clippy::declare_interior_mutable_const)]
+const Z64: AtomicU64 = AtomicU64::new(0);
+/// TSC первого входа CPU в idle-цикл (0 — ядро не стартовало).
+static ONLINE_AT: [AtomicU64; NCPU] = [Z64; NCPU];
+/// Накопленный простой (hlt) по ядрам, тики TSC.
+static IDLE_TICKS: [AtomicU64; NCPU] = [Z64; NCPU];
+/// Начало текущего hlt (0 — ядро не спит).
+static HALT_SINCE: [AtomicU64; NCPU] = [Z64; NCPU];
+/// Процесс, чья задача исполняется на ядре (ffi-ключ; 0 — никто), и
+/// начало его отрезка.
+static RUN_PROC: [AtomicU64; NCPU] = [Z64; NCPU];
+static RUN_SINCE: [AtomicU64; NCPU] = [Z64; NCPU];
+
+/// Смена исполняемого процесса на `cpu`: прошлый отрезок — в счёт
+/// прошлого владельца (без лока ячейки, `ProcessTable::charge_cpu`).
+fn account_switch(cpu: usize, next: Option<ProcessId>) {
+    if cpu >= NCPU {
+        return;
+    }
+    let now = arch_x86::regs::read_tsc();
+    let prev = RUN_PROC[cpu].swap(next.map_or(0, |p| p.data().as_ffi()), Ordering::Relaxed);
+    let since = RUN_SINCE[cpu].swap(now, Ordering::Relaxed);
+    if prev != 0
+        && let Some(procs) = PROCS.get()
+    {
+        let pid = ProcessId::from(slotmap::KeyData::from_ffi(prev));
+        procs.charge_cpu(pid, now.saturating_sub(since));
+    }
+}
+
+/// Шов `TimerShim::cpu_stats`: `(busy, idle)` ядра в тиках TSC;
+/// `usize::MAX` — число стартовавших ядер.
+pub fn cpu_stats(cpu: usize) -> Option<(u64, u64)> {
+    if cpu == system_impl::abi::STATS_MEMORY {
+        let frames = USER_FRAMES.get()?;
+        return Some((frames.available() as u64, frames.total() as u64));
+    }
+    if cpu == usize::MAX {
+        let n = ONLINE_AT.iter().filter(|t| t.load(Ordering::Relaxed) != 0).count();
+        return Some((n as u64, 0));
+    }
+    let online = ONLINE_AT.get(cpu)?.load(Ordering::Relaxed);
+    if online == 0 {
+        return None;
+    }
+    let now = arch_x86::regs::read_tsc();
+    let mut idle = IDLE_TICKS[cpu].load(Ordering::Relaxed);
+    let halt = HALT_SINCE[cpu].load(Ordering::Relaxed);
+    if halt != 0 {
+        idle += now.saturating_sub(halt);
+    }
+    let total = now.saturating_sub(online);
+    Some((total.saturating_sub(idle), idle.min(total)))
+}
 
 /// Номер текущего CPU (GS-блок). До включения GS (ранний boot) — 0
 /// (контракт boot-цепочки: GS грузится до первого dispatch).
@@ -629,6 +693,7 @@ fn pick_with_wakes(
 /// Принадлежность (kill, квоты, счётчик задач) остаётся за владельцем
 /// — см. `kill::kill_task` (читает owner из записи, не из слота).
 fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
+    account_switch(cpu.as_u32() as usize, Some(p.proc));
     let reg = REGISTRY.get().unwrap();
     let mut ptr: usize = 0;
     let mut kstack: usize = 0;
@@ -817,6 +882,10 @@ unsafe extern "sysv64" fn idle_loop_reentry() -> ! {
 unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
     let reg = REGISTRY.get().unwrap();
     let nt = NOTIFICATIONS.get().unwrap();
+    let ci = cpu.as_u32() as usize;
+    if ci < NCPU {
+        let _ = ONLINE_AT[ci].compare_exchange(0, arch_x86::regs::read_tsc(), Ordering::Relaxed, Ordering::Relaxed);
+    }
     loop {
         // Тело под cli: локи очереди/реестра не встречают свой же IRQ.
         arch_x86::regs::disable_interrupts();
@@ -842,6 +911,8 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
         crate::kill::kstack_free_pending();
         syscall::clear_current();
         set_current_task(None);
+        // Ушедшая в idle задача: её отрезок закрыт.
+        account_switch(ci, None);
 
         let popped = {
             let mut q = queue_lock();
@@ -870,7 +941,17 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
         // Nothing to run: stop the tick, then sleep. `sti; hlt` in one
         // step — a wake landing after the pick above must end the halt.
         crate::boot::tick_pause(cpu);
+        let halt = arch_x86::regs::read_tsc();
+        if ci < NCPU {
+            HALT_SINCE[ci].store(halt, Ordering::Relaxed);
+        }
         arch_x86::regs::enable_interrupts_and_halt();
+        if ci < NCPU {
+            arch_x86::regs::disable_interrupts();
+            let woke = arch_x86::regs::read_tsc();
+            HALT_SINCE[ci].store(0, Ordering::Relaxed);
+            IDLE_TICKS[ci].fetch_add(woke.saturating_sub(halt), Ordering::Relaxed);
+        }
     }
 }
 

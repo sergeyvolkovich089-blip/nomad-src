@@ -7,6 +7,8 @@
 
 pub use libmalloc::global;
 pub use libposix;
+// libwayland's C ABI rides in the same archive (one Rust core per link).
+pub use wayland_c;
 
 #[cfg(target_os = "none")]
 #[panic_handler]
@@ -52,6 +54,7 @@ pub unsafe extern "C" fn __nomad_link_startup(tranche_va: u64) -> i32 {
     }
     let page = unsafe { core::slice::from_raw_parts(tranche_va as *const u8, 4096) };
     let Some(tranche) = nomad::tranche::Tranche::parse(page) else { return 0 };
+    wayland_c::startup(&tranche);
     if unsafe { libshared::entry::link(&tranche, &[]) }.is_err() {
         return 127;
     }

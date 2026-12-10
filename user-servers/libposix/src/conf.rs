@@ -248,10 +248,9 @@ pub fn getrlimit(resource: i32, out: &mut Rlimit) -> Result<(), Errno> {
     }
 }
 
-/// `setrlimit(2)`: `NOFILE`'s budget is the table's own compile-time
-/// wall — a raise or a lower both answer `EINVAL` (the honest word:
-/// `FD_MAX` is what there is; raising it is the table's own round),
-/// `STACK`/`AS` accept-and-inert (no memory plane to hand them to —
+/// `setrlimit(2)`, the stateless row: `NOFILE` answers `EINVAL` here —
+/// the live pair is the fd table's (`Posix::setrlimit` moves it, fitted
+/// to srv-fs's session quota at birth); `STACK`/`AS` accept-and-inert (no memory plane to hand them to —
 /// stored never, the unlimited word IS the standing one). Everything
 /// else refuses `EINVAL`.
 pub fn setrlimit(resource: i32, _new: &Rlimit) -> Result<(), Errno> {

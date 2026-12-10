@@ -98,6 +98,9 @@ def configure(tree):
         ("#define BSD_JOB_CONTROL", "/* nomad: #define BSD_JOB_CONTROL */"),
         ("#define SUSPEND ", "/* nomad: no SUSPEND */ #define NOSUSPEND_ "),
         ("#define SHELL ", "/* nomad: no SHELL */ #define NOSHELL_ "),
+        ("/* #define NO_FILE_LINKS */", "#define NO_FILE_LINKS"),
+        ("/* #define LOCKDIR \"/usr/games/lib/nethackdir\" */", "#define LOCKDIR \"/tmp/nethack\""),
+        ("#define USE_FCNTL", "/* nomad: #define USE_FCNTL */"),
     ])
     # Save files are written straight to the descriptor: no stream over
     # a descriptor (fdopen) yet.
@@ -114,6 +117,16 @@ def configure(tree):
     # Without termcap: the delay is a nap or nothing, and ospeed is ours.
     patch(tree / "win/tty/termcap.c", [
         ("    if (flags.null) {\n        tputs(", "    if (0) {\n        tputs("),
+        ("        *wid = CO;\n        *hgt = LI;",
+         "        *wid = CO > 0 ? CO : 80;\n        *hgt = LI > 0 ? LI : 24;"),
+    ])
+    patch(tree / "sys/share/ioctl.c", [
+        ("#if defined(BSD) || defined(_AIX32) || defined(__linux__)",
+         "#if defined(BSD) || defined(_AIX32) || defined(__linux__) || defined(NOMAD)"),
+    ])
+    patch(tree / "sys/unix/unixmain.c", [
+        ("#ifdef VAR_PLAYGROUND\n        fqn_prefix[LEVELPREFIX] = fqn_prefix[SCOREPREFIX];",
+         "#ifdef HACKDIR\n        fqn_prefix[DATAPREFIX] = HACKDIR \"/\";\n#endif\n#ifdef VAR_PLAYGROUND\n        fqn_prefix[LEVELPREFIX] = fqn_prefix[SCOREPREFIX];"),
     ])
     patch(tree / "sys/share/unixtty.c", [
         ("#if defined(TTY_GRAPHICS) && ((!defined(SYSV) && !defined(HPUX)) \\",
@@ -122,6 +135,7 @@ def configure(tree):
     patch(inc / "config.h", [
         ('#define COMPRESS "/usr/bin/compress"', '/* nomad: no COMPRESS */ #define NOCOMPRESS_ "x"'),
         ('#define COMPRESS_EXTENSION ".Z"', "/* nomad */"),
+        ("#ifndef SYSCF\n#define SYSCF", "#if 0 /* nomad: no SYSCF */\n#define SYSCF"),
         ("/* #define DLB */", "#define DLB"),
     ])
 

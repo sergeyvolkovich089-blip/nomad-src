@@ -1,11 +1,11 @@
 //! Сборка загрузочного диска nomad: GPT + ESP (FAT16) c
-//! /efi/boot/bootx64.efi и /nomad/{kernel.elf,init.elf}.
+//! /efi/boot/bootx64.efi и /nomad/{kernel.elf,init.elf[,boot.pak]}.
 //!
 //! Самодостаточно: без mtools/mount (их нет без root на машине).
 //! Формат FAT16 — OVMF читает 8.3-имена без LFN; кластеров 65247 >= 4085,
 //! детект FAT16 корректен.
 //!
-//! Usage: mkimage <out.img> <bootx64.efi> <kernel.elf> <init.elf>
+//! Usage: mkimage <out.img> <bootx64.efi> <kernel.elf> [<init.elf> [<boot.pak>]]
 
 const std = @import("std");
 
@@ -85,7 +85,7 @@ fn name83(buf: *[11]u8, base: *const [8]u8, ext: *const [3]u8) void {
 }
 
 /// Собрать раздел FAT16 в part (PART_SECTORS*512).
-pub fn buildPartition(part: []u8, efi: []const u8, kernel: []const u8, init: []const u8) !void {
+pub fn buildPartition(part: []u8, efi: []const u8, kernel: []const u8, init: []const u8, pack: ?[]const u8) !void {
     @memset(part, 0);
 
     // --- boot sector + BPB ---
@@ -131,6 +131,7 @@ pub fn buildPartition(part: []u8, efi: []const u8, kernel: []const u8, init: []c
     const bootx64 = try addFileData(part, fat, &st, efi);
     const kernel_cl = try addFileData(part, fat, &st, kernel);
     const initf_cl = try addFileData(part, fat, &st, init);
+    const pack_cl: u16 = if (pack) |p| try addFileData(part, fat, &st, p) else 0;
 
     // --- корневой каталог ---
     const root_off = (RESERVED + FAT_SECTORS) * SECTOR;
@@ -151,6 +152,11 @@ pub fn buildPartition(part: []u8, efi: []const u8, kernel: []const u8, init: []c
     dirEntry(part, clusterOff(nomad_dir), &nm, 0x20, kernel_cl, @intCast(kernel.len));
     name83(&nm, "INIT    ", "ELF");
     dirEntry(part, clusterOff(nomad_dir) + 32, &nm, 0x20, initf_cl, @intCast(init.len));
+    if (pack) |p| {
+        // Boot pack (core/bootpak.zig): все серверы init'а одним файлом.
+        name83(&nm, "BOOT    ", "PAK");
+        dirEntry(part, clusterOff(nomad_dir) + 64, &nm, 0x20, pack_cl, @intCast(p.len));
+    }
 
     // FAT-записи каталогов проставлены (addDirCluster).
 }
@@ -272,10 +278,10 @@ pub fn syntheticInit(buf: []u8) []const u8 {
 }
 
 /// Собрать весь диск: MBR + GPT + раздел + backup GPT.
-pub fn buildDisk(disk: []u8, efi: []const u8, kernel: []const u8, init: []const u8) !void {
+pub fn buildDisk(disk: []u8, efi: []const u8, kernel: []const u8, init: []const u8, pack: ?[]const u8) !void {
     @memset(disk, 0);
     const part_off = PART_START_LBA * SECTOR;
-    try buildPartition(disk[part_off..][0 .. PART_SECTORS * SECTOR], efi, kernel, init);
+    try buildPartition(disk[part_off..][0 .. PART_SECTORS * SECTOR], efi, kernel, init, pack);
 
     // --- protective MBR (LBA 0) ---
     disk[446 + 4] = 0xEE; // type: GPT protective
@@ -338,6 +344,8 @@ pub fn main(init: std.process.Init) !void {
     // настоящий userspace-ELF, srv-init из build-bundle. Без него —
     // синтетический драйвер п.3.
     const init_path = it.next();
+    // Пятый — boot pack (build-bundle: images/<guest>/boot.pak).
+    const pack_path = it.next();
 
     const efi = try readAll(io, gpa, efi_path, 4 << 20);
     defer gpa.free(efi);
@@ -354,7 +362,10 @@ pub fn main(init: std.process.Init) !void {
 
     const disk = try gpa.alloc(u8, @intCast(DISK_SECTORS * SECTOR));
     defer gpa.free(disk);
-    try buildDisk(disk, efi, kernel, initf);
+    var pack_owned: ?[]u8 = null;
+    defer if (pack_owned) |b| gpa.free(b);
+    if (pack_path) |p| pack_owned = try readAll(io, gpa, p, 28 << 20);
+    try buildDisk(disk, efi, kernel, initf, pack_owned);
 
     var out = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
     defer out.close(io);
@@ -389,7 +400,7 @@ test "mkimage: GPT/BPB/каталоги/FAT-цепочка" {
 
     const efi_data: [700]u8 = @splat(0xDE); // 2 кластера данных
     const kernel_data: [1000]u8 = @splat(0xAD);
-    try buildDisk(disk, &efi_data, &kernel_data, &kernel_data);
+    try buildDisk(disk, &efi_data, &kernel_data, &kernel_data, null);
 
     // MBR: 55AA, тип 0xEE.
     try std.testing.expectEqual(@as(u16, 0xAA55), std.mem.readInt(u16, disk[510..512], .little));
@@ -426,4 +437,21 @@ test "mkimage: GPT/BPB/каталоги/FAT-цепочка" {
     try std.testing.expectEqual(@as(u16, 0xFFFF), fat[6]);
     // Данные файла на месте.
     try std.testing.expectEqual(@as(u8, 0xDE), part[clusterOff(5)]);
+}
+
+test "mkimage: boot pack ложится третьим файлом /nomad" {
+    const gpa = std.testing.allocator;
+    const disk = try gpa.alloc(u8, @intCast(DISK_SECTORS * SECTOR));
+    defer gpa.free(disk);
+    const blob: [3000]u8 = @splat(0x5A);
+    const pack: [1500]u8 = @splat(0xC3);
+    try buildDisk(disk, &blob, &blob, &blob, &pack);
+    const part = disk[PART_START_LBA * SECTOR ..][0 .. PART_SECTORS * SECTOR];
+    const root = part[(RESERVED + FAT_SECTORS) * SECTOR ..][0..SECTOR];
+    const nomad_cluster = std.mem.readInt(u16, root[32 + 26 ..][0..2], .little);
+    const e = part[clusterOff(nomad_cluster) + 64 ..][0..32];
+    try std.testing.expectEqualStrings("BOOT    PAK", e[0..11]);
+    try std.testing.expectEqual(@as(u32, 1500), std.mem.readInt(u32, e[28..32], .little));
+    const first = std.mem.readInt(u16, e[26..28], .little);
+    try std.testing.expectEqual(@as(u8, 0xC3), part[clusterOff(first)]);
 }

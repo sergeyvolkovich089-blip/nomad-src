@@ -53,9 +53,13 @@ struct State {
     sends: usize,
 }
 
+/// What runs when a blocking receive finds its channel empty: the other
+/// "process" of a single-threaded test (see [`HostKernel::set_idle`]).
+type Idle = Box<dyn FnMut()>;
+
 /// The shared host "kernel".
 #[derive(Clone, Default)]
-pub struct HostKernel(Rc<RefCell<State>>);
+pub struct HostKernel(Rc<RefCell<State>>, Rc<RefCell<Option<Idle>>>);
 
 impl HostKernel {
     pub fn new() -> Self {
@@ -67,6 +71,29 @@ impl HostKernel {
         let mut s = self.0.borrow_mut();
         s.tables.push(BTreeMap::new());
         HostLink { k: self.clone(), pid: s.tables.len() - 1 }
+    }
+
+    /// Sets what a blocking receive on an empty channel runs before it
+    /// gives up: typically one non-blocking dispatch of the peer, so a
+    /// client and a server can share the test's thread. Without it (or
+    /// if the peer sent nothing) such a receive is a deadlock and
+    /// panics.
+    pub fn set_idle(&self, idle: Option<Box<dyn FnMut()>>) {
+        *self.1.borrow_mut() = idle;
+    }
+
+    /// Runs the idle hook once; false if there is none (or it is
+    /// already running: a nested wait has nobody left to run).
+    fn run_idle(&self) -> bool {
+        let Ok(mut slot) = self.1.try_borrow_mut() else { return false };
+        let Some(mut f) = slot.take() else { return false };
+        drop(slot);
+        f();
+        let mut slot = self.1.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(f);
+        }
+        true
     }
 
     /// Kernel messages sent so far.
@@ -149,6 +176,9 @@ impl Link for HostLink {
 
     fn recv(&mut self, inbox: Cap, block: bool) -> Result<Option<Envelope>, LinkError> {
         let Obj::Channel(chan) = self.obj(inbox)? else { return Err(LinkError::Kernel(3)) };
+        if block && self.k.0.borrow().channels[chan].queue.is_empty() {
+            self.k.run_idle();
+        }
         let mut s = self.k.0.borrow_mut();
         let Some((word, badge, obj)) = s.channels[chan].queue.pop_front() else {
             // A single-threaded test cannot block: an empty blocking

@@ -351,6 +351,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         if cap_handle_type(handle) == TaskGroupKObj::OBJID {
             return self.group_release(ctx, handle);
         }
+        if cap_handle_type(handle) == MemoryPoolKObj::OBJID {
+            return self.revoke_typed::<MemoryPoolKObj>(ctx, handle, queue).map(|_| 0);
+        }
         by_cap_type!(
             self,
             handle,
@@ -983,6 +986,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
             && let Some(groups) = self.groups
         {
             let _ = groups.release(object_id);
+        }
+        if O::OBJID == MemoryPoolKObj::OBJID {
+            self.pools.destroy(object_id);
         }
         Ok(revoked)
     }

@@ -98,6 +98,10 @@ pub trait NicDevice {
     /// `(header_len, packet_len)`; the buffer then holds
     /// `header || packet`.
     fn rx_complete(&mut self, token: u16, buf: &mut [u8]) -> Result<(usize, usize), ()>;
+    /// Clears the device's own interrupt cause (a ring NIC's ICR/ISR
+    /// read-or-write-to-clear) before the line is acked. Virtio's ISR
+    /// is read by the core, so the default does nothing.
+    fn irq_ack(&mut self) {}
 }
 
 /// The SEND seam — the bound endpoint's notification fires through
@@ -486,6 +490,7 @@ impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
     /// RX availability rings it once. No CALL context, no reply — the
     /// re-checking stack polls the queues it was told about.
     pub fn on_irq(&mut self) {
+        self.dev.irq_ack();
         self.drain_tx();
         self.fire_notify_rx_available_if_bound();
     }
@@ -559,10 +564,10 @@ struct NetHandler<'a, D: NicDevice, N: NotifyRoute> {
     volume: &'a mut Volume<D, N>,
     resolver: &'a mut dyn FrameResolver,
     auth: &'a Authority,
-    /// The wired MSI claims' line caps (the `Handler::irq` ack lane:
-    /// a claim's own handle is its line word — the demux worker
+    /// The wired MSI/MSI-X claims' line caps (the `Handler::irq` ack
+    /// lane: a claim's own handle is its line word — the demux worker
     /// forwards it, this branch acks it Owned).
-    msix: Option<&'a crate::msix::Armed>,
+    msi_lines: &'a [u64],
 }
 
 impl<D: NicDevice, N: NotifyRoute> NetHandler<'_, D, N> {
@@ -655,13 +660,11 @@ impl<D: NicDevice, N: NotifyRoute> nomad::server::Handler
                 nomad::cap::CapHandle(irq.cap as usize),
                 nomad::cap::CapKind::Ref,
             );
-        } else if let Some(armed) = self.msix {
-            if armed.rx_cap == line || armed.tx_cap == line {
-                let _ = nomad::sleep::irq_ack(
-                    nomad::cap::CapHandle(line as usize),
-                    nomad::cap::CapKind::Owned,
-                );
-            }
+        } else if self.msi_lines.contains(&line) {
+            let _ = nomad::sleep::irq_ack(
+                nomad::cap::CapHandle(line as usize),
+                nomad::cap::CapKind::Owned,
+            );
         }
     }
 }
@@ -681,18 +684,16 @@ pub fn run<D: NicDevice, N: NotifyRoute>(
     volume: &mut Volume<D, N>,
     resolver: &mut dyn FrameResolver,
     auth: &Authority,
-    msix: Option<&crate::msix::Armed>,
+    msi_lines: &[u64],
 ) -> u64 {
-    let mut claims: alloc::vec::Vec<nomad::demux::DemuxLine> = alloc::vec::Vec::new();
-    if let Some(armed) = msix {
-        for cap in [armed.rx_cap, armed.tx_cap] {
-            claims.push(nomad::demux::DemuxLine {
-                cap: nomad::cap::CapHandle(cap as usize),
-                kind: nomad::cap::CapKind::Owned,
-                line: cap,
-            });
-        }
-    }
+    let claims: alloc::vec::Vec<nomad::demux::DemuxLine> = msi_lines
+        .iter()
+        .map(|&cap| nomad::demux::DemuxLine {
+            cap: nomad::cap::CapHandle(cap as usize),
+            kind: nomad::cap::CapKind::Owned,
+            line: cap,
+        })
+        .collect();
     let mut lines: alloc::vec::Vec<nomad::demux::DemuxLine> = auth
         .irqs
         .iter()
@@ -711,7 +712,7 @@ pub fn run<D: NicDevice, N: NotifyRoute>(
         Ok(l) => l,
         Err(e) => return loop_exit(e) as u64,
     };
-    let mut handler = NetHandler { volume, resolver, auth, msix };
+    let mut handler = NetHandler { volume, resolver, auth, msi_lines };
     loop_exit(loop_.run(&mut handler)) as u64
 }
 

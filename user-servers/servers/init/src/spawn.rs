@@ -222,6 +222,23 @@ pub fn spawn<S: LoaderSys + SupervisorSys>(
     badge: u64,
     prio: usize,
 ) -> Result<Spawned, SpawnError> {
+    spawn_with(sys, auth, plan, image, extra_grants, badge, prio, nomad::loader::Placement::fixed())
+}
+
+/// Same as [`spawn`], with explicit ASLR stack/TLS placement and RELRO range.
+pub fn spawn_with<S: LoaderSys + SupervisorSys>(
+    sys: &mut S,
+    auth: &SpawnAuthority,
+    plan: &SpawnPlan,
+    image: &[u8],
+    extra_grants: &[Entry],
+    badge: u64,
+    prio: usize,
+    mut placement: nomad::loader::Placement,
+) -> Result<Spawned, SpawnError> {
+    if placement.relro.is_none() {
+        placement.relro = plan.relro;
+    }
     // 1. The child's doorbell — before anything else, so a refusal
     //    leaves no half-conveyed birthright behind.
     let doorbell = sys
@@ -291,7 +308,7 @@ pub fn spawn<S: LoaderSys + SupervisorSys>(
         nomad::loader::layout::WINDOW_BASE,
         nomad::loader::layout::WINDOW_CEILING,
     );
-    let out = loader.spawn(&loader_plan, image, plan.base)?;
+    let out = loader.spawn_with(&loader_plan, image, plan.base, placement)?;
 
     // 4. The supervision binds — after the spawn (the binds need the
     //    live thread cap), before the caller ever hands the child out.

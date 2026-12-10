@@ -72,6 +72,9 @@ pub struct NomadLink {
     pub arena: VaArena,
     /// Kernel channel capacity for new channels (power of two).
     pub channel_capacity: usize,
+    /// The sleep handle timed receives park on, and the channel it is
+    /// bound to (`IPC_CHANNEL_NOTIFY`); made on the first timed wait.
+    waiter: Option<(CapHandle, Cap)>,
 }
 
 /// `CAP_INFO` status bit where a frame range's page count starts.
@@ -93,8 +96,28 @@ fn ok(r: SysResult) -> Result<usize, LinkError> {
 }
 
 impl NomadLink {
+    /// The sleep handle bound to `inbox` (one channel per link: a
+    /// display or a server owns exactly one inbox).
+    fn waiter_for(&mut self, inbox: Cap) -> Result<CapHandle, LinkError> {
+        if let Some((sync, bound)) = self.waiter {
+            if bound == inbox {
+                return Ok(sync);
+            }
+            let _ = ipc::ipc_channel_unnotify(bound.handle(), bound.kind());
+            let _ = cap::cap_destroy_owned(sync);
+            self.waiter = None;
+        }
+        let sync = CapHandle(ok(nomad::sleep::sleep_handle_create())?);
+        if let Err(e) = ok(ipc::ipc_channel_notify(inbox.handle(), inbox.kind(), sync, CapKind::Owned, 1)) {
+            let _ = cap::cap_destroy_owned(sync);
+            return Err(e);
+        }
+        self.waiter = Some((sync, inbox));
+        Ok(sync)
+    }
+
     pub fn new(pool: Cap, aspace: Cap, arena: VaArena) -> Self {
-        NomadLink { pool, aspace, arena, channel_capacity: 256 }
+        NomadLink { pool, aspace, arena, channel_capacity: 256, waiter: None }
     }
 }
 
@@ -146,6 +169,27 @@ impl Link for NomadLink {
         Ok(Some(Envelope { word, badge, cap }))
     }
 
+    fn recv_until(&mut self, inbox: Cap, timeout_ms: Option<u32>) -> Result<Option<Envelope>, LinkError> {
+        let ms = match timeout_ms {
+            None => return self.recv(inbox, true),
+            Some(ms) => ms,
+        };
+        if let Some(env) = self.recv(inbox, false)? {
+            return Ok(Some(env));
+        }
+        if ms == 0 {
+            return Ok(None);
+        }
+        let sync = self.waiter_for(inbox)?;
+        let freq = ok(nomad::time::time_freq())? as u64;
+        let now = ok(nomad::time::time_now())? as u64;
+        let deadline = now.saturating_add(freq / 1000 * ms as u64);
+        // A delivery (or the channel's close) wakes the handle; the bit
+        // only says "look", so the answer is the try-receive below.
+        let _ = nomad::sleep::sleep_wait_until(sync, CapKind::Owned, deadline as usize);
+        self.recv(inbox, false)
+    }
+
     fn create_channel(&mut self) -> Result<Cap, LinkError> {
         ok(ipc::ipc_channel_create(self.channel_capacity)).map(Cap::owned)
     }
@@ -178,7 +222,10 @@ impl Link for NomadLink {
         let len = pages.checked_mul(4096).ok_or(LinkError::Kernel(code::BAD_ARGUMENT))?;
         let va = self.arena.take(len).ok_or(LinkError::Kernel(code::BAD_ARGUMENT))?;
         let rights = if writable { Rights::READ.union(Rights::WRITE) } else { Rights::READ };
-        if let Err(e) = ok(mem::mem_map(frame.handle(), frame.kind(), self.aspace.handle(), self.aspace.kind(), va, rights)) {
+        // Pinned: a peer's frame (the connection frame, a wl_shm pool)
+        // may be revoked by its owner at any time; the pages must stay
+        // until we unmap them, or the next read is a fault.
+        if let Err(e) = ok(mem::mem_map_pinned(frame.handle(), frame.kind(), self.aspace.handle(), self.aspace.kind(), va, rights)) {
             self.arena.give_back(va, len);
             return Err(e);
         }

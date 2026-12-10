@@ -70,6 +70,10 @@ macro_rules! define_fault_stub {
                 "jz 1f",
                 "swapgs",
                 "1:",
+                "cmp byte ptr [rip + {smap}], 0",
+                "jz 3f",
+                "clac",
+                "3:",
                 "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
                 "push r8", "push r9", "push r10", "push r11",
                 "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
@@ -79,6 +83,7 @@ macro_rules! define_fault_stub {
                 "ud2",
                 v = const $vector,
                 h = sym fault_dump,
+                smap = sym crate::harden::NOMAD_SMAP_ENABLED,
             );
         }
     };
@@ -90,6 +95,10 @@ macro_rules! define_fault_stub {
                 "jz 1f",
                 "swapgs",
                 "1:",
+                "cmp byte ptr [rip + {smap}], 0",
+                "jz 3f",
+                "clac",
+                "3:",
                 "push qword ptr 0",
                 "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
                 "push r8", "push r9", "push r10", "push r11",
@@ -100,6 +109,7 @@ macro_rules! define_fault_stub {
                 "ud2",
                 v = const $vector,
                 h = sym fault_dump,
+                smap = sym crate::harden::NOMAD_SMAP_ENABLED,
             );
         }
     };
@@ -148,6 +158,10 @@ unsafe extern "sysv64" fn page_fault_stub() {
         "jz 1f",
         "swapgs",
         "1:",
+        "cmp byte ptr [rip + {smap}], 0",
+        "jz 3f",
+        "clac",
+        "3:",
         "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
         "push r8", "push r9", "push r10", "push r11",
         "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
@@ -163,6 +177,7 @@ unsafe extern "sysv64" fn page_fault_stub() {
         "2:",
         "iretq",
         h = sym page_fault_handler,
+        smap = sym crate::harden::NOMAD_SMAP_ENABLED,
     );
 }
 
@@ -182,6 +197,10 @@ macro_rules! define_irq_stub {
                 "jz 1f",
                 "swapgs",
                 "1:",
+                "cmp byte ptr [rip + {smap}], 0",
+                "jz 3f",
+                "clac",
+                "3:",
                 "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
                 "push r8", "push r9", "push r10", "push r11",
                 "mov rdi, {v}",
@@ -197,6 +216,7 @@ macro_rules! define_irq_stub {
                 "iretq",
                 v = const $vector,
                 h = sym crate::irq::dispatch_vector,
+                smap = sym crate::harden::NOMAD_SMAP_ENABLED,
             );
         }
     };
@@ -383,6 +403,10 @@ unsafe extern "sysv64" fn timer_preempt_stub() {
         "jz 1f",
         "swapgs",
         "1:",
+        "cmp byte ptr [rip + {smap}], 0",
+        "jz 3f",
+        "clac",
+        "3:",
         "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
         "push r8", "push r9", "push r10", "push r11",
         "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
@@ -398,6 +422,7 @@ unsafe extern "sysv64" fn timer_preempt_stub() {
         "2:",
         "iretq",
         h = sym crate::irq::handle_timer,
+        smap = sym crate::harden::NOMAD_SMAP_ENABLED,
     );
 }
 

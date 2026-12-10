@@ -298,6 +298,7 @@ pub struct RealSeam {
     /// The armed request (the per-launch conveyance — `armed` sets
     /// these; the launches are strictly sequential on the one loop).
     fs_cap: u64,
+    tls_region: u64,
     purse: u64,
     /// The session rings' VA frontier (one 8 KiB ring per read
     /// session; bumped, permanent).
@@ -317,6 +318,7 @@ impl RealSeam {
             as_cap,
             group,
             fs_cap: VOID_CAP,
+            tls_region: nomad::tls::MAIN_REGION_VA,
             purse: VOID_CAP,
             ring_va: SESSION_RING_BASE,
             anchor: match nomad::sleep::sleep_handle_create() {
@@ -799,7 +801,7 @@ impl LaunchSeam for RealSeam {
         let tls_region = if entries[..n].iter().any(|e| e.kind == tranche::ROLE_STARTUP_LINK) {
             libshared::entry::START_TLS_VA
         } else {
-            nomad::tls::MAIN_REGION_VA
+            self.tls_region
         };
         if let Some(t) = tls
             && let SysResult::Err(c) = task::task_tls(ctx, CapKind::Owned, (tls_region + t.tp_offset()) as usize)
@@ -868,6 +870,88 @@ impl LaunchSeam for RealSeam {
             SysResult::Ok(_) => Ok(()),
             SysResult::Err(c) => Err(c as u64),
         }
+    }
+
+    fn cpu_time(&mut self, proc: u64) -> u64 {
+        // The child's space cap (READ): the kernel's per-process clock.
+        match nomad::time::as_cpu_time(nomad::caps::handle_of(proc), nomad::caps::kind_of(proc)) {
+            SysResult::Ok(ticks) => ticks as u64,
+            SysResult::Err(_) => 0,
+        }
+    }
+
+    fn fs_clone_session(&mut self, fs_cap: u64, handles: u32) -> Result<Option<(u64, u64)>, u64> {
+        let mut conn = ReadConn::open(fs_cap, self.as_cap, self.ring_va + 0x2000).ok_or(0x1F2u64)?;
+        let void = CapHandle(VOID_CAP as usize);
+        let mut msg = nomad::MsgRegs::ZEROED;
+        msg.r[1] = fs::FS_OP_CLONE_SESSION;
+        msg.r[2] = 1;
+        // The handle word: the clone's quota (0 = the launcher's own).
+        msg.r[3] = u64::from(handles);
+        let mut reply_caps = [void; 4];
+        conn.get()
+            .call(&mut msg, &[void; 4], &mut reply_caps)
+            .map_err(|_| 0x1F3u64)?;
+        let reply = fs::Reply::decode(
+            &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]],
+            &reply_caps.map(|c| c.0 as u64),
+        );
+        if reply.status != fs::FS_OK || reply.window_cap == VOID_CAP {
+            if reply.window_cap != VOID_CAP {
+                let _ = nomad::cap::cap_destroy(CapHandle(reply.window_cap as usize));
+            }
+            return Err(reply.status);
+        }
+        Ok(Some((reply.window_cap, reply.result0)))
+    }
+
+    fn fs_end_session(&mut self, fs_cap: u64) {
+        if fs_cap == 0 || fs_cap == VOID_CAP {
+            return;
+        }
+        if let Some(mut conn) = ReadConn::open(fs_cap, self.as_cap, self.ring_va + 0x2000) {
+            let void = CapHandle(VOID_CAP as usize);
+            let mut msg = nomad::MsgRegs::ZEROED;
+            msg.r[1] = fs::FS_OP_END_SESSION;
+            msg.r[2] = 1;
+            let mut reply_caps = [void; 4];
+            let _ = conn.get().call(&mut msg, &[void; 4], &mut reply_caps);
+        }
+        let _ = self.cap_drop(fs_cap);
+    }
+
+    fn pool_split(&mut self, parent_pool: u64) -> Option<u64> {
+        if parent_pool == 0 || parent_pool == VOID_CAP {
+            return None;
+        }
+        let handle = nomad::caps::handle_of(parent_pool);
+        let kind = nomad::caps::kind_of(parent_pool);
+        let left = match nomad::mem::pool_query(handle, kind) {
+            SysResult::Ok(p) => p,
+            SysResult::Err(_) => return None,
+        };
+        // Give each app at most 64 MiB (16384 pages), always leaving at least
+        // 4 MiB (1024 pages) headroom in the caller's own pool so a shell or
+        // login session is never starved of scratch pages.
+        const APP_POOL_MAX_PAGES: usize = 16384;
+        const APP_POOL_MIN_PAGES: usize = 512;
+        const PARENT_HEADROOM_PAGES: usize = 1024;
+        let spare = left.saturating_sub(PARENT_HEADROOM_PAGES);
+        if spare < APP_POOL_MIN_PAGES {
+            return None;
+        }
+        let quota = (spare / 2).min(APP_POOL_MAX_PAGES).max(APP_POOL_MIN_PAGES);
+        match nomad::mem::pool_split(handle, kind, quota, usize::MAX) {
+            SysResult::Ok(h) => Some(nomad::caps::Cap::owned(h).word()),
+            SysResult::Err(_) => None,
+        }
+    }
+
+    fn pool_drop(&mut self, pool: u64) {
+        if pool == 0 || pool == VOID_CAP {
+            return;
+        }
+        let _ = self.cap_drop(pool);
     }
 
     fn cap_drop(&mut self, cap: u64) -> Result<(), u64> {
@@ -992,8 +1076,12 @@ impl LaunchSeam for RealSeam {
             // 5. The segments: the loader's placement — PIE images at the
             //    IMAGE_BASE arena (RIP-relative code resolves as
             //    assembled), static ones at their own vaddrs.
+            //    ASLR (2026-12-10): a PIE lands at a random base and its
+            //    stack at a random top, from the kernel CSPRNG; without
+            //    one (an unseeded generator) the fixed layout, logged.
+            let (aslr_base, stack_top, aslr_tls) = aslr_placement();
             let base = match parsed.kind {
-                elfobj::ImageKind::Dyn => layout::IMAGE_BASE,
+                elfobj::ImageKind::Dyn => aslr_base,
                 elfobj::ImageKind::Exec => 0,
             };
             // The static TLS template (2026-12-07): placement VA, checked
@@ -1016,7 +1104,7 @@ impl LaunchSeam for RealSeam {
                 nomad::caps::kind_of(self.purse as u64),
                 child,
                 CapKind::Owned,
-                (layout::STACK_TOP - layout::STACK_BYTES) as usize,
+                (stack_top - layout::STACK_BYTES) as usize,
                 layout::STACK_BYTES as usize,
                 Rights::READ.union(Rights::WRITE),
             ) {
@@ -1033,7 +1121,8 @@ impl LaunchSeam for RealSeam {
                 template.filesz,
             )
             .ok_or(LoadRefusal::Other(linkabi::LINK_E_FORMAT))?;
-            let tls_region = if dynamic { libshared::entry::START_TLS_VA } else { nomad::tls::MAIN_REGION_VA };
+            let tls_region = if dynamic { libshared::entry::START_TLS_VA } else { aslr_tls };
+            self.tls_region = tls_region;
             nomad::tls::install_main_region_at(
                 tls_region,
                 child,
@@ -1086,7 +1175,7 @@ impl LaunchSeam for RealSeam {
                 // Ours by creation: the owned cap word (`nomad::caps`).
                 nomad::caps::owned_word(child.0),
                 base + parsed.entry,
-                layout::STACK_TOP,
+                stack_top,
                 nomad::caps::owned_word(child.0),
             ))
         })();
@@ -1116,7 +1205,7 @@ fn release_child(proc: u64) {
 /// One buffered image: the span's base VA and the total byte count
 /// (the short read's tail).
 struct LoadedImage {
-    _mapping: ImageMapping,
+    _mapping: AnonImageBuf,
     base: u64,
     bytes: u64,
     /// The read's connection, kept for the load's later page asks
@@ -1182,7 +1271,11 @@ fn read_image(seam: &mut RealSeam, handle: u64) -> Result<LoadedImage, u64> {
     let mut conn = ReadConn::open(seam.fs_cap, seam.as_cap, seam.ring_va)
         .ok_or(linkabi::LINK_E_NO_AUTHORITY)?;
     let session = conn.get();
-    let image = ImageMapping::new(seam, IMAGE_SPAN_BASE, LOAD_IMAGE_ORDER)?;
+    // Order-0 anonymous pages grown on demand in 64 KiB chunks: avoids
+    // requiring a single contiguous 4 MiB (order-10) physical block from
+    // the buddy allocator, which caused intermittent ENOMEM (error 12)
+    // launch failures under memory fragmentation.
+    let mut image = AnonImageBuf::new(seam, IMAGE_SPAN_BASE, LOAD_IMAGE_PAGES * 4096);
     let scratch = ImageMapping::new(seam, IMAGE_SCRATCH, 0)?;
     let void = CapHandle(VOID_CAP as usize);
     let mut offset = 0u64;
@@ -1214,7 +1307,7 @@ fn read_image(seam: &mut RealSeam, handle: u64) -> Result<LoadedImage, u64> {
             Some(linkabi::LINK_E_RESOURCES)
         } else {
             match reply.status {
-                fs::FS_OK if end <= image.len as u64 => None,
+                fs::FS_OK if end <= image.cap as u64 => None,
                 fs::FS_OK => Some(linkabi::LINK_E_BOUNDS),
                 fs::FS_E_NOT_FOUND => Some(linkabi::LINK_E_NOT_FOUND),
                 fs::FS_E_BAD_HANDLE => Some(linkabi::LINK_E_BAD_HANDLE),
@@ -1227,6 +1320,12 @@ fn read_image(seam: &mut RealSeam, handle: u64) -> Result<LoadedImage, u64> {
             }
             return Err(error);
         }
+        if let Err(e) = image.ensure(end as usize) {
+            if reply.window_cap != VOID_CAP {
+                let _ = nomad::cap::cap_destroy(CapHandle(reply.window_cap as usize));
+            }
+            return Err(e);
+        }
         let dest = IMAGE_SPAN_BASE + offset;
         if reply.window_cap != VOID_CAP {
             copy_fs_window(seam.as_cap, reply.window_cap, dest, n)?;
@@ -1237,6 +1336,65 @@ fn read_image(seam: &mut RealSeam, handle: u64) -> Result<LoadedImage, u64> {
         offset = end;
         if n < fs::FS_PAGE_SIZE {
             return Ok(LoadedImage { base: IMAGE_SPAN_BASE, bytes: offset, session: conn, _mapping: image });
+        }
+    }
+}
+
+/// On-demand anonymous image buffer (order-0 pages via `MEM_ANON`, grown in
+/// 64 KiB chunks, unmapped whole on drop). Never requires contiguous high-order
+/// physical memory.
+struct AnonImageBuf {
+    purse: nomad::caps::Cap,
+    aspace: nomad::caps::Cap,
+    va: usize,
+    mapped: usize,
+    cap: usize,
+}
+
+impl AnonImageBuf {
+    const CHUNK: usize = 64 * 1024;
+
+    fn new(seam: &RealSeam, va: u64, cap: usize) -> Self {
+        Self {
+            purse: nomad::caps::Cap::from_word(seam.purse),
+            aspace: nomad::caps::Cap::from_word(seam.as_cap),
+            va: va as usize,
+            mapped: 0,
+            cap,
+        }
+    }
+
+    fn ensure(&mut self, needed: usize) -> Result<(), u64> {
+        if needed <= self.mapped {
+            return Ok(());
+        }
+        if needed > self.cap {
+            return Err(linkabi::LINK_E_BOUNDS);
+        }
+        let target = needed.next_multiple_of(Self::CHUNK).min(self.cap);
+        let add = target - self.mapped;
+        match mem::mem_anon(
+            self.purse.handle(),
+            self.purse.kind(),
+            self.aspace.handle(),
+            self.aspace.kind(),
+            self.va + self.mapped,
+            add,
+            Rights::READ.union(Rights::WRITE),
+        ) {
+            SysResult::Ok(_) => {
+                self.mapped = target;
+                Ok(())
+            }
+            SysResult::Err(_) => Err(linkabi::LINK_E_RESOURCES),
+        }
+    }
+}
+
+impl Drop for AnonImageBuf {
+    fn drop(&mut self) {
+        if self.mapped != 0 {
+            let _ = mem::mem_unmap_kind(self.aspace.handle(), self.aspace.kind(), self.va, self.mapped);
         }
     }
 }
@@ -1526,6 +1684,12 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         .all(tranche::ROLE_SERVICE)
         .find(|e| e.badge == permabi::PM_GATE_BRAND)
         .map(|e| e.handle);
+    // SRV.Auth's door: the apps' `auth` grants (none — the service
+    // refuses at launch, loudly, never a silent pass).
+    let auth_door = tranche
+        .all(tranche::ROLE_SERVICE)
+        .find(|e| e.badge == permabi::PM_AUTH_BRAND)
+        .map_or(0, |e| e.handle);
     let remote =
         perm_door.and_then(|d| RemoteGate::new(d, nomad::caps::handle_of(pool.handle as u64), as_cap));
     let local;
@@ -1560,7 +1724,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         // parks on (a notification arriving between requests queues on
         // it; one parked wait serves both kinds) — the dev server's
         // wiring. The watch itself is the kernel-gap round's.
-        authority: LaunchAuthority { keeper_start, service_ep: sender, death_ep: doorbell },
+        authority: LaunchAuthority { keeper_start, service_ep: sender, death_ep: doorbell, auth_door },
         // The verdict source: SRV.Perm's door when the birthright
         // conveys it, the compiled-in local gate otherwise.
         gate,
@@ -1574,4 +1738,19 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         nomad::caps::handle_of(as_cap as u64),
     );
     exit(code as u64);
+}
+
+/// The child's `(image base, stack top)`: randomized from the kernel
+/// CSPRNG, the fixed layout when it has nothing to give.
+fn aslr_placement() -> (u64, u64, u64) {
+    match (nomad::random::u64(), nomad::random::u64()) {
+        (Ok(w1), Ok(w2)) => {
+            let (base, stack) = layout::aslr(w1);
+            (base, stack, layout::aslr_tls(w2))
+        }
+        _ => {
+            nomad::log::log(b"exec: no randomness, fixed layout (no ASLR)");
+            (layout::IMAGE_BASE, layout::STACK_TOP, nomad::tls::MAIN_REGION_VA)
+        }
+    }
 }

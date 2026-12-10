@@ -303,8 +303,11 @@ impl TypeRights for FrameRangeKObj {
 // «содержимым» процесса, как MAP у отображений: attenuation mint'ом
 // калирует endpoint-доната (DONATE) и bootstrap-раздачу (CAPS) отдельно
 // от права отображать память (MAP).
+// READ (2026-12-10): наблюдение процесса без власти над ним —
+// AS_CPU_TIME; mint с одним READ даёт «смотреть, не трогать».
 impl TypeRights for AddressSpaceKObj {
     const RIGHTS: Rights = Rights::MAP
+        .union(Rights::READ)
         .union(Rights::TRANSFER)
         .union(Rights::DONATE)
         .union(Rights::CAPS);

@@ -9,11 +9,12 @@
 //! Versions only add: v1 is opcodes 1-5 and statuses 1-7, v2 opcodes
 //! 6-12 and statuses 8-13, v3 opcodes 150+ and status 14, v4 the
 //! attribute plane at 162+, v5 the event plane at 176+, v6 the media
-//! plane at 180+. An older server answers a newer opcode with
-//! E_BAD_OPCODE; there is no other negotiation.
+//! plane at 180+, v7 the handle budget (statuses 18-19, opcode 194).
+//! An older server answers a newer opcode with E_BAD_OPCODE; there is
+//! no other negotiation.
 
 /// The protocol version this schema describes.
-pub const FS_VERSION: u64 = 6;
+pub const FS_VERSION: u64 = 7;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
@@ -71,6 +72,13 @@ pub const FS_E_NOSPC: u64 = 15;
 pub const FS_E_BUSY: u64 = 16;
 /// No such named attribute (POSIX ENODATA).
 pub const FS_E_NOATTR: u64 = 17;
+/// The session's own handle quota is spent: its handle count or its
+/// share of the server's handle memory (POSIX EMFILE). Closing one of
+/// its own handles makes room.
+pub const FS_E_HANDLES: u64 = 18;
+/// The server's whole handle budget is spent: no session may open
+/// more until someone closes (POSIX ENFILE).
+pub const FS_E_NFILE: u64 = 19;
 
 // Opcodes: stable, never renumbered.
 

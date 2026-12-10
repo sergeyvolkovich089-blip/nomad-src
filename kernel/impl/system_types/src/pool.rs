@@ -49,10 +49,17 @@ pub enum PoolError {
 struct PoolSlot {
     /// Остаток бюджета в страницах 4К.
     budget_pages: usize,
-    /// Исходный бюджет: потолок для `refund`.
+    /// Исходный бюджет (или остаток ещё живых выданных кадров после `destroy`):
+    /// потолок для `refund`.
     total_pages: usize,
     /// Наибольший `order`, который этому пулу разрешено запрашивать.
     max_order: u8,
+    /// Родительский пул (для субпулов `POOL_SPLIT`): остаток возвращается туда
+    /// при уничтожении/ревокации субпула и при позднем освобождении его кадров.
+    parent: Option<usize>,
+    /// Субпул уничтожен: новые списания запрещены, возвраты пробрасываются
+    /// родителю, а сама ячейка освобождается только когда `total_pages == 0`.
+    destroyed: bool,
 }
 
 /// Реестр пулов физических кадров.
@@ -103,27 +110,113 @@ impl PoolTable {
             budget_pages,
             total_pages: budget_pages,
             max_order,
+            parent: None,
+            destroyed: false,
         });
         Ok(Self::pool_object_id(index))
+    }
+
+    /// Создать дочерний субпул с квотой `pages` страниц 4К из `parent_id`.
+    /// Бюджет списывается из родителя; `max_order` не превышает потолок
+    /// родителя и [`MAX_ORDER`].
+    pub fn subdivide(
+        &self,
+        parent_id: usize,
+        pages: usize,
+        max_order: Option<u8>,
+    ) -> Result<usize, PoolError> {
+        let parent_max = self
+            .max_order(parent_id)
+            .ok_or(PoolError::NoSuchPool(parent_id))?;
+        let eff_order = match max_order {
+            Some(o) => {
+                if o > parent_max || o > MAX_ORDER {
+                    return Err(PoolError::OrderTooLarge(o as usize));
+                }
+                o
+            }
+            None => parent_max,
+        };
+        if pages == 0 {
+            return Err(PoolError::Quota { requested: 0, available: 0 });
+        }
+        self.charge_pages(parent_id, pages)?;
+        let slot_val = PoolSlot {
+            budget_pages: pages,
+            total_pages: pages,
+            max_order: eff_order,
+            parent: Some(parent_id),
+            destroyed: false,
+        };
+        match self.install_slot(slot_val) {
+            Ok(index) => Ok(Self::pool_object_id(index)),
+            Err(e) => {
+                self.refund_pages(parent_id, pages);
+                Err(e)
+            }
+        }
+    }
+
+    /// Уничтожить пул (при `CAP_DESTROY_OWNED` / `CAP_REVOKE` владельца):
+    /// неиспользованный остаток бюджета сразу возвращается родительскому пулу;
+    /// если из пула ещё живы кадры у других процессов, ячейка остаётся в
+    /// состоянии `destroyed = true` (не переиспользуется!) и пробрасывает
+    /// поздние `refund` родителю вплоть до `total_pages == 0`.
+    pub fn destroy(&self, object_id: usize) {
+        let Ok(cell) = self.slot(object_id) else {
+            return;
+        };
+        let mut forward = None;
+        {
+            let mut guard = cell.lock();
+            if let Some(slot) = guard.as_mut()
+                && !slot.destroyed
+            {
+                slot.destroyed = true;
+                let unused = slot.budget_pages;
+                slot.budget_pages = 0;
+                slot.total_pages = slot.total_pages.saturating_sub(unused);
+                if let Some(parent_id) = slot.parent
+                    && unused > 0
+                {
+                    forward = Some((parent_id, unused));
+                }
+                if slot.total_pages == 0 {
+                    *guard = None;
+                }
+            }
+        }
+        if let Some((parent_id, pages)) = forward {
+            self.refund_pages(parent_id, pages);
+        }
     }
 
     /// Остаток бюджета пула в страницах 4К.
     pub fn available(&self, object_id: usize) -> Option<usize> {
         let cell = self.slot(object_id).ok()?;
-        cell.lock().as_ref().map(|s| s.budget_pages)
+        cell.lock()
+            .as_ref()
+            .filter(|s| !s.destroyed)
+            .map(|s| s.budget_pages)
     }
 
     /// Потолок `order` пула.
     pub fn max_order(&self, object_id: usize) -> Option<u8> {
         let cell = self.slot(object_id).ok()?;
-        cell.lock().as_ref().map(|s| s.max_order)
+        cell.lock()
+            .as_ref()
+            .filter(|s| !s.destroyed)
+            .map(|s| s.max_order)
     }
 
     /// Списать `2^order` страниц под одно выделение.
     pub fn charge(&self, object_id: usize, order: usize) -> Result<(), PoolError> {
         let cell = self.slot(object_id)?;
         let mut guard = cell.lock();
-        let slot = guard.as_mut().ok_or(PoolError::NoSuchPool(object_id))?;
+        let slot = guard
+            .as_mut()
+            .filter(|s| !s.destroyed)
+            .ok_or(PoolError::NoSuchPool(object_id))?;
         // Проверка самая дешёвая первой: потолок пула до сравнения с бюджетом.
         let order_u8 = check_order(order).map_err(|_| PoolError::OrderTooLarge(order))?;
         if order_u8 > slot.max_order {
@@ -145,7 +238,10 @@ impl PoolTable {
     pub fn charge_pages(&self, object_id: usize, pages: usize) -> Result<(), PoolError> {
         let cell = self.slot(object_id)?;
         let mut guard = cell.lock();
-        let slot = guard.as_mut().ok_or(PoolError::NoSuchPool(object_id))?;
+        let slot = guard
+            .as_mut()
+            .filter(|s| !s.destroyed)
+            .ok_or(PoolError::NoSuchPool(object_id))?;
         if slot.budget_pages < pages {
             return Err(PoolError::Quota {
                 requested: pages,
@@ -157,38 +253,67 @@ impl PoolTable {
     }
 
     /// Вернуть `pages` страниц в бюджет (пара [`Self::charge_pages`];
-    /// потолок `total_pages` — как у [`Self::refund`]).
+    /// потолок `total_pages` — как у [`Self::refund`]). Если субпул уже
+    /// уничтожен, возврат итеративно пробрасывается вверх родителю без
+    /// одновременного удержания двух локов.
     pub fn refund_pages(&self, object_id: usize, pages: usize) {
-        let Ok(cell) = self.slot(object_id) else {
+        let mut cur_id = object_id;
+        let mut cur_pages = pages;
+        loop {
+            if cur_pages == 0 {
+                return;
+            }
+            let Ok(cell) = self.slot(cur_id) else {
+                return;
+            };
+            let mut guard = cell.lock();
+            let Some(slot) = guard.as_mut() else {
+                return;
+            };
+            if slot.destroyed {
+                let give = cur_pages.min(slot.total_pages);
+                slot.total_pages -= give;
+                let parent = slot.parent;
+                if slot.total_pages == 0 {
+                    *guard = None;
+                }
+                drop(guard);
+                if let Some(pid) = parent {
+                    cur_id = pid;
+                    cur_pages = give;
+                    continue;
+                }
+                return;
+            }
+            slot.budget_pages = slot.budget_pages.saturating_add(cur_pages).min(slot.total_pages);
             return;
-        };
-        let mut guard = cell.lock();
-        if let Some(slot) = guard.as_mut() {
-            slot.budget_pages = slot.budget_pages.saturating_add(pages).min(slot.total_pages);
         }
     }
 
     /// Вернуть `2^order` страниц в бюджет.
-    ///
-    /// Возврат упирается в `total_pages`: без этого потолок ошибка вызывающего
-    /// (двойной `refund`, чужой `order`) превращалась бы в бесплатную память.
-    /// Ошибки не возвращаются — возврат идёт на путях отката, где исходный сбой
-    /// уже сообщён вызывающему.
     pub fn refund(&self, object_id: usize, order: usize) {
         if check_order(order).is_err() {
             return;
         }
-        let Ok(cell) = self.slot(object_id) else {
-            return;
-        };
-        let mut guard = cell.lock();
-        let Some(slot) = guard.as_mut() else {
-            return;
-        };
-        slot.budget_pages = slot
-            .budget_pages
-            .saturating_add(1usize << order)
-            .min(slot.total_pages);
+        self.refund_pages(object_id, 1usize << order);
+    }
+
+    /// Атомарно устанавливает `slot_val` в новую или полностью освободившуюся
+    /// (`None`) ячейку под её собственным локом.
+    fn install_slot(&self, slot_val: PoolSlot) -> Result<usize, PoolError> {
+        if let Ok((index, cell)) = self.claim() {
+            *cell.lock() = Some(slot_val);
+            return Ok(index);
+        }
+        let n = self.allocated.load(Ordering::Acquire).min(self.slots.len());
+        for (i, cell) in self.slots[..n].iter().enumerate() {
+            let mut guard = cell.lock();
+            if guard.is_none() {
+                *guard = Some(slot_val);
+                return Ok(i);
+            }
+        }
+        Err(PoolError::Exhausted)
     }
 
     fn claim(&self) -> Result<(usize, &Mutex<Option<PoolSlot>>), PoolError> {

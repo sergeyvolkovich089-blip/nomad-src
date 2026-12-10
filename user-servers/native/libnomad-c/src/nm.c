@@ -377,8 +377,10 @@ size_t nm_seat_poll(struct nm_seat *seat, struct nm_input_event *out, size_t max
 
 /* --- srv-auth ------------------------------------------------------------ */
 
-int64_t nm_auth_logon(struct nm_session *auth, const char *name, const char *pass, size_t pass_len,
-                      uint64_t scratch_va, uint64_t *session) {
+int64_t nm_auth_logon_fs(struct nm_session *auth, const char *name, const char *pass, size_t pass_len,
+                         uint64_t scratch_va, uint64_t *session, uint64_t *fs_cap) {
+    if (fs_cap)
+        *fs_cap = NM_VOID_CAP;
     size_t nlen = strlen(name);
     if (nlen > NM_AUTH_NAME_MAX || pass_len > NM_AUTH_CRED_MAX)
         return -1;
@@ -410,10 +412,104 @@ int64_t nm_auth_logon(struct nm_session *auth, const char *name, const char *pas
     }
     uint64_t caps[4] = {(uint64_t)ref, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP};
     uint64_t reply[4];
-    int rc = nm_session_call(auth, data, caps, nullptr, reply, nullptr);
+    uint64_t got_fs_cap = NM_VOID_CAP;
+    int rc = nm_session_call(auth, data, caps, nullptr, reply, &got_fs_cap);
     nomad_cap_destroy_owned((uint64_t)frame);
-    if (rc != 0)
+    if (rc != 0) {
+        if (got_fs_cap != NM_VOID_CAP)
+            nomad_cap_destroy(got_fs_cap);
         return -1;
+    }
     *session = reply[2];
+    if (fs_cap) {
+        *fs_cap = got_fs_cap;
+    } else if (got_fs_cap != NM_VOID_CAP) {
+        nomad_cap_destroy(got_fs_cap);
+    }
+    return (int64_t)reply[1];
+}
+
+int64_t nm_auth_logon(struct nm_session *auth, const char *name, const char *pass, size_t pass_len,
+                      uint64_t scratch_va, uint64_t *session) {
+    return nm_auth_logon_fs(auth, name, pass, pass_len, scratch_va, session, nullptr);
+}
+
+/* --- SRV.Auth's user plane ------------------------------------------- */
+
+int nm_users_open(struct nm_session *s, uint64_t ring_va) {
+    for (unsigned i = 0;; i++) {
+        const struct nm_entry *e = nm_tranche_find(NM_ROLE_SERVICE, 0, i);
+        if (!e)
+            return -1;
+        if ((e->badge >> 48) == (uint64_t)('a' | 'u' << 8))
+            return nm_session_open(s, e->handle, ring_va);
+    }
+}
+
+int64_t nm_users_call(struct nm_session *s, uint64_t op, uint64_t a, uint64_t b, void *frame, size_t len,
+                      uint64_t scratch_va, uint64_t out[2]) {
+    static uint64_t tag = 1;
+    uint64_t data[4] = {op, ++tag, a, b};
+    uint64_t caps[4] = {NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP};
+    int64_t page_frame = -1;
+    if (frame) {
+        if (len > PAGE)
+            return -1;
+        page_frame = nm_frame_alloc(0);
+        if (failed(page_frame))
+            return -1;
+        if (failed(nm_map((uint64_t)page_frame, 1, scratch_va, NOMAD_MAP_CACHE_DEFAULT))) {
+            nomad_cap_destroy_owned((uint64_t)page_frame);
+            return -1;
+        }
+        uint8_t *page = (uint8_t *)(uintptr_t)scratch_va;
+        memset(page, 0, PAGE);
+        memcpy(page, frame, len);
+        int64_t ref = nomad_cap_mint((uint64_t)page_frame, NOMAD_CAP_OWNED,
+                                     NOMAD_RIGHT_READ | NOMAD_RIGHT_WRITE | NOMAD_RIGHT_MAP | NOMAD_RIGHT_TRANSFER, 0);
+        if (failed(ref)) {
+            memset(page, 0, PAGE);
+            nm_unmap(scratch_va, PAGE);
+            nomad_cap_destroy_owned((uint64_t)page_frame);
+            return -1;
+        }
+        caps[0] = (uint64_t)ref;
+    }
+    uint64_t reply[4] = {0};
+    int rc = nm_session_call(s, data, caps, nullptr, reply, nullptr);
+    if (frame) {
+        uint8_t *page = (uint8_t *)(uintptr_t)scratch_va;
+        memcpy(frame, page, len);
+        memset(page, 0, PAGE);
+        nm_unmap(scratch_va, PAGE);
+        nomad_cap_destroy_owned((uint64_t)page_frame);
+    }
+    if (rc != 0 || reply[0] != data[1])
+        return -1;
+    if (out) {
+        out[0] = reply[2];
+        out[1] = reply[3];
+    }
+    return (int64_t)reply[1];
+}
+
+/* --- SRV.Exec --------------------------------------------------------- */
+
+int nm_pm_open(struct nm_pm *pm, uint64_t ring_va) {
+    const struct nm_entry *e = nm_tranche_find(NM_ROLE_SERVICE, NM_PM_BRAND, 0);
+    pm->tag = 1;
+    return e ? nm_session_open(&pm->s, e->handle, ring_va) : -1;
+}
+
+void nm_pm_close(struct nm_pm *pm) { nm_session_close(&pm->s); }
+
+int64_t nm_pm_call(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t arg2, uint64_t out[2]) {
+    const uint64_t tag = pm->tag++;
+    const uint64_t data[4] = {op, tag, arg, arg2};
+    uint64_t reply[4];
+    if (nm_session_call(&pm->s, data, nullptr, nullptr, reply, nullptr) != 0 || reply[0] != tag)
+        return -1;
+    out[0] = reply[2];
+    out[1] = reply[3];
     return (int64_t)reply[1];
 }

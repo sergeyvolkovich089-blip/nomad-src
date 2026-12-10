@@ -25,6 +25,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use slotmap::{Key, SlotMap};
 use ksync::Mutex;
@@ -76,6 +77,18 @@ pub struct ProcessTable<A: Arch> {
     /// которых списываются страницы за рост. `None` — рост выключен
     /// (квоты фиксированы, как до правки).
     budget: Option<&'static TaskGroupTable>,
+    /// CPU time per slot (2026-12-10): the dispatcher charges each run
+    /// segment here without taking the slot's lock. The version tags a
+    /// charge to one incarnation of the slot: a late charge for a dead
+    /// process misses the reused slot.
+    cpu: Vec<CpuCell>,
+}
+
+/// One slot's CPU account: the key version it belongs to and the time
+/// it has run, in the dispatcher's clock (TSC ticks).
+struct CpuCell {
+    version: AtomicU32,
+    ticks: AtomicU64,
 }
 
 impl<A: Arch> ProcessTable<A> {
@@ -96,7 +109,29 @@ impl<A: Arch> ProcessTable<A> {
                 .collect(),
             max_procs,
             budget: None,
+            cpu: (0..max_procs + 1)
+                .map(|_| CpuCell { version: AtomicU32::new(0), ticks: AtomicU64::new(0) })
+                .collect(),
         }
+    }
+
+    /// Charges `ticks` of run time to `pid` (lock-free: the dispatcher's
+    /// switch path). A dead or reused slot ignores the charge.
+    pub fn charge_cpu(&self, pid: ProcessId, ticks: u64) {
+        if let Some(c) = self.cpu.get(slot_of(pid))
+            && c.version.load(Ordering::Acquire) == version_of(pid)
+        {
+            c.ticks.fetch_add(ticks, Ordering::Relaxed);
+        }
+    }
+
+    /// The run time `pid` has been charged so far (`None`: not live).
+    pub fn cpu_of(&self, pid: ProcessId) -> Option<u64> {
+        let c = self.cpu.get(slot_of(pid))?;
+        if !self.alive(pid) || c.version.load(Ordering::Acquire) != version_of(pid) {
+            return None;
+        }
+        Some(c.ticks.load(Ordering::Relaxed))
     }
 
     /// Подключить бюджет роста кап-таблиц: процессы групп получают слоты
@@ -140,6 +175,10 @@ impl<A: Arch> ProcessTable<A> {
         let mut slot = cell.lock();
         slot.version = version_of(pid);
         slot.proc = Some(Box::new(proc));
+        if let Some(c) = self.cpu.get(slot_of(pid)) {
+            c.ticks.store(0, Ordering::Relaxed);
+            c.version.store(version_of(pid), Ordering::Release);
+        }
         Ok(pid)
     }
 
@@ -159,6 +198,9 @@ impl<A: Arch> ProcessTable<A> {
             .ok_or(ProcessError::Unknown(pid))?;
         let mut slot = cell.lock();
         slot.version = 0;
+        if let Some(c) = self.cpu.get(slot_of(pid)) {
+            c.version.store(0, Ordering::Release);
+        }
         let p = slot.proc.take().ok_or(ProcessError::Unknown(pid))?;
         if let (Some(groups), Some(group)) = (self.budget, p.group()) {
             groups.refund(group, TG_QUOTA_MEM, p.cap_pages_charged());
@@ -615,4 +657,20 @@ mod tests {
         assert!(t.increment_source_except::<SyncKObj>(OBJ, pid2));
         assert_eq!(ref_count(&t, pid1, owner), 2);
     }
+
+    #[test]
+    fn cpu_time_follows_one_incarnation_of_a_slot() {
+        let t = table();
+        let pid = t.create(Process::new()).unwrap();
+        assert_eq!(t.cpu_of(pid), Some(0));
+        t.charge_cpu(pid, 40);
+        t.charge_cpu(pid, 2);
+        assert_eq!(t.cpu_of(pid), Some(42));
+        t.destroy(pid).unwrap();
+        assert_eq!(t.cpu_of(pid), None);
+        t.charge_cpu(pid, 7); // a late charge for the dead process
+        let next = t.create(Process::new()).unwrap();
+        assert_eq!(t.cpu_of(next), Some(0));
+    }
+
 }
