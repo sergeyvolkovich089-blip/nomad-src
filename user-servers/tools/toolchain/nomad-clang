@@ -9,32 +9,65 @@ import sys
 
 
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("compile", "link"):
-        sys.exit("usage: nomad-clang {compile|link [--dynamic]} INPUT... -o OUTPUT")
+    if len(sys.argv) < 3 or sys.argv[1] not in ("compile", "link", "shared"):
+        sys.exit("usage: nomad-clang {compile [--pic]|link [--dynamic|--shared]|shared [--soname NAME]} INPUT... -o OUTPUT")
 
     here = Path(__file__).resolve().parent
     default_sdk = here.parent if here.name == "bin" else here.parents[1] / "target/sdk"
     sdk = Path(os.environ.get("NOMAD_SDK", default_sdk)).resolve()
     zig = os.environ.get("ZIG", "zig")
+    subcmd = sys.argv[1]
     args = sys.argv[2:]
     # --posix: the POSIX world (libposix's headers ahead of libc's, and
     # libposix.a in place of libmalloc.a, which it contains).
     posix = "--posix" in args
     args = [arg for arg in args if arg != "--posix"]
-    if sys.argv[1] == "compile":
+    if subcmd == "compile":
         if not (sdk / "include/nomad.h").is_file():
             sys.exit(f"Nomad SDK headers missing in {sdk}; run python3 libc/build.py --sdk DIR")
+        pic = "--pic" in args
+        args = [arg for arg in args if arg != "--pic"]
         env = subprocess.check_output([zig, "env"], text=True)
         lib_dir = re.search(r'^\s*\.lib_dir\s*=\s*"([^"\n]+)"', env, re.M)
         if lib_dir is None:
             sys.exit("zig env did not report lib_dir")
+        pic_flag = "-fPIC" if pic else "-fPIE"
+        tls_flag = "-ftls-model=global-dynamic" if pic else "-ftls-model=local-exec"
         command = [
             zig, "clang", "--target=x86_64-unknown-none-elf", "-std=c17",
-            "-ffreestanding", "-nostdinc", "-fPIE", "-mno-red-zone",
-            "-fstack-protector-strong", "-Xclang", "-fstack-clash-protection", "-ftls-model=local-exec",
+            "-ffreestanding", "-nostdinc", pic_flag, "-mno-red-zone",
+            "-fstack-protector-strong", "-Xclang", "-fstack-clash-protection", tls_flag,
             *(["-isystem", str(sdk / "posix/include")] if posix else []),
             "-isystem", str(sdk / "include"),
             "-isystem", str(Path(lib_dir[1]) / "include"), "-c", *args,
+        ]
+    elif subcmd == "shared" or "--shared" in args:
+        soname_args = []
+        clean_args = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "--shared":
+                i += 1
+            elif arg == "--soname":
+                if i + 1 >= len(args):
+                    sys.exit("nomad-clang: --soname requires a library name")
+                soname_args = ["-soname", args[i + 1]]
+                i += 2
+            elif arg.startswith("--soname="):
+                name = arg.split("=", 1)[1]
+                if not name:
+                    sys.exit("nomad-clang: --soname requires a library name")
+                soname_args = ["-soname", name]
+                i += 1
+            else:
+                clean_args.append(arg)
+                i += 1
+        command = [
+            zig, "ld.lld", "-shared", *soname_args,
+            "-z", "max-page-size=4096", "-z", "noexecstack",
+            "-z", "separate-code", "-z", "now", "-z", "relro",
+            *clean_args,
         ]
     else:
         lib = sdk / "lib"

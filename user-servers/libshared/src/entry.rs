@@ -1,6 +1,7 @@
 //! Startup data shared by the process spawner and the in-process linker.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
@@ -10,8 +11,8 @@ use nomad::tranche::{self, Entry, Tranche};
 use nomad::{CapHandle, CapKind, Rights, SysResult};
 
 use crate::{
-    FsSharedSource, RealFs, RealKernel, SharedEnv, SharedError, SharedPolicy, SysSharedMemory,
-    runtime,
+    FsSharedSource, LibraryPin, RealFs, RealKernel, SharedEnv, SharedError, SharedPolicy,
+    SysSharedMemory, runtime,
 };
 
 /// Temporary read-only view of the main executable's raw ELF.
@@ -134,7 +135,9 @@ pub unsafe fn prepare(
         }
         let info =
             crate::transport::frame_info(snapshot.window_cap).map_err(|_| SharedError::Io)?;
-        if info.status != pages || info.rights_kind & Rights::WRITE.bits() as u64 != 0 {
+        if crate::transport::frame_pages(&info) != pages
+            || info.rights_kind & Rights::WRITE.bits() as u64 != 0
+        {
             return Err(SharedError::Io);
         }
         checked(nomad::mem::mem_map(
@@ -221,6 +224,69 @@ unsafe extern "sysv64" fn tls_address(module: u64, offset: u64) -> u64 {
         .map_or(0, |&(_, base, _)| base + offset)
 }
 
+const PIN_MAGIC: [u8; 4] = *b"LPIN";
+const PIN_HEADER: usize = 16;
+const PIN_RECORD: usize = 64;
+const PIN_NAME_MAX: usize = 31;
+pub const LIB_PINS_MAX: usize = (4096 - PIN_HEADER) / PIN_RECORD;
+
+/// Encode `(name, sha256)` library pins into a 4 KiB page for `ROLE_LIB_PINS`.
+pub fn encode_lib_pins(out: &mut [u8; 4096], pins: &[(&[u8], &[u8; 32])]) -> Option<usize> {
+    if pins.len() > LIB_PINS_MAX {
+        return None;
+    }
+    out.fill(0);
+    out[0..4].copy_from_slice(&PIN_MAGIC);
+    out[4..8].copy_from_slice(&(pins.len() as u32).to_le_bytes());
+    for (i, &(name, sha)) in pins.iter().enumerate() {
+        if name.is_empty() || name.len() > PIN_NAME_MAX || name.contains(&b'/') {
+            return None;
+        }
+        let s = core::str::from_utf8(name).ok()?;
+        if s == "." || s == ".." {
+            return None;
+        }
+        let off = PIN_HEADER + i * PIN_RECORD;
+        out[off] = name.len() as u8;
+        out[off + 1..off + 1 + name.len()].copy_from_slice(name);
+        out[off + 32..off + 64].copy_from_slice(sha);
+    }
+    Some(PIN_HEADER + pins.len() * PIN_RECORD)
+}
+
+/// Decode manifest library pins from a read-only `ROLE_LIB_PINS` page.
+pub fn decode_lib_pins(page: &[u8]) -> Result<Vec<LibraryPin>, SharedError> {
+    if page.len() < PIN_HEADER || page.len() > 4096 || page[0..4] != PIN_MAGIC {
+        return Err(SharedError::Format("shared: malformed lib pins page"));
+    }
+    let count = u32::from_le_bytes([page[4], page[5], page[6], page[7]]) as usize;
+    let needed = PIN_HEADER.saturating_add(count.saturating_mul(PIN_RECORD));
+    if count > LIB_PINS_MAX || needed > page.len() {
+        return Err(SharedError::Format("shared: malformed lib pins table"));
+    }
+    let mut pins = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = PIN_HEADER + i * PIN_RECORD;
+        let len = page[off] as usize;
+        if len == 0 || len > PIN_NAME_MAX {
+            return Err(SharedError::Format("shared: malformed lib pin name"));
+        }
+        let Ok(name) = core::str::from_utf8(&page[off + 1..off + 1 + len]) else {
+            return Err(SharedError::Format("shared: invalid lib pin utf8"));
+        };
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(SharedError::Format("shared: invalid lib pin name"));
+        }
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&page[off + 32..off + 64]);
+        pins.push(LibraryPin {
+            name: String::from(name),
+            sha256,
+        });
+    }
+    Ok(pins)
+}
+
 /// Complete dynamic startup before constructors and main. Static images are a no-op.
 ///
 /// # Safety
@@ -231,6 +297,19 @@ pub unsafe fn link(
 ) -> Result<(), SharedError> {
     let Some(pkg) = StartupPackage::from_tranche(tranche)? else {
         return Ok(());
+    };
+    let pins = if let Some(entry) = tranche.first(tranche::ROLE_LIB_PINS) {
+        if entry.handle != 0
+            || !(16..=4096).contains(&entry.badge)
+            || entry.aux == 0
+            || entry.aux & 0xfff != 0
+        {
+            return Err(SharedError::Format("shared: malformed lib pins entry"));
+        }
+        let page = unsafe { core::slice::from_raw_parts(entry.aux as *const u8, entry.badge as usize) };
+        Some(decode_lib_pins(page)?)
+    } else {
+        None
     };
     let tls = tranche
         .first(tranche::ROLE_TLS)
@@ -257,6 +336,7 @@ pub unsafe fn link(
             tls_ceiling: START_TLS_VA,
             tls_from_top: true,
             thread_pointer: tp,
+            pins,
             ..SharedPolicy::default()
         },
     );
@@ -284,4 +364,28 @@ pub unsafe fn link(
         pkg.image_pages as usize * 4096,
     );
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_lib_pins, encode_lib_pins};
+
+    #[test]
+    fn lib_pins_roundtrip_and_rejects_malformed() {
+        let mut page = [0u8; 4096];
+        let sha_a = [0x11u8; 32];
+        let sha_b = [0x22u8; 32];
+        let len = encode_lib_pins(&mut page, &[(b"liba.so", &sha_a), (b"libb.so", &sha_b)]).unwrap();
+        let decoded = decode_lib_pins(&page[..len]).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].name, "liba.so");
+        assert_eq!(decoded[0].sha256, sha_a);
+        assert_eq!(decoded[1].name, "libb.so");
+        assert_eq!(decoded[1].sha256, sha_b);
+
+        assert!(encode_lib_pins(&mut page, &[(b"bad/path.so", &sha_a)]).is_none());
+        assert!(encode_lib_pins(&mut page, &[(b"", &sha_a)]).is_none());
+        page[0] = b'X';
+        assert!(decode_lib_pins(&page[..len]).is_err());
+    }
 }

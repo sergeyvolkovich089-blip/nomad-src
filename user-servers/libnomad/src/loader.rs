@@ -80,6 +80,8 @@ pub mod layout {
     /// the same fixed-address discipline — a respawn's replacement
     /// reads the same slot).
     pub const ARGV_VA: u64 = 0x0000_0002_0000_3000;
+    /// Manifest library pins page VA (pure read-only data for libshared).
+    pub const LIB_PINS_VA: u64 = 0x0000_0002_0000_4000;
     /// Where the child's own window frontier starts (the composition
     /// roots hand this to their window managers).
     pub const WINDOW_BASE: u64 = 0x0000_0003_0000_0000;

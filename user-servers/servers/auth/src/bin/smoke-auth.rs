@@ -76,11 +76,14 @@ const AUTH_RING_VA: u64 = 0x0000_0002_4000_0000;
 const SERIAL_RING_VA: u64 = 0x0000_0002_4000_2000;
 const RTC_RING_VA: u64 = 0x0000_0002_4000_4000;
 const POWER_RING_VA: u64 = 0x0000_0002_4000_6000;
+const FS_RING_VA: u64 = 0x0000_0002_4000_8000;
+const EXEC_RING_VA: u64 = 0x0000_0002_4000_A000;
 /// The device objects' span (libdevice's rings and buffers).
 const DEVICE_SPAN_VA: u64 = 0x0000_0002_4800_0000;
 const DEVICE_SPAN_LEN: u64 = 0x0010_0000;
 const CRED_FRAME_VA: u64 = 0x0000_0002_5000_0000;
 const MARKER_FRAME_VA: u64 = 0x0000_0002_5000_1000;
+const PATH_FRAME_VA: u64 = 0x0000_0002_5000_2000;
 
 /// The smoke's logon record (the stand-facts manifest's own word).
 const PRINCIPAL: &[u8] = b"sergey";
@@ -223,13 +226,217 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
             false => 5,
         });
     }
+    let dyn_ok = run_dyn_smoke(&tranche, pool_cap, as_cap);
     // 4. The platform epilogue (optional roles): the wall clock's
     //    word on the log, then the power-off — the machine ends the
     //    stand itself instead of the harness's timeout.
     platform_epilogue(&tranche, catalog.as_mut(), &mut env, pool_cap, as_cap);
     // The smoke's exit: the verdict's own word (0 = OK, 1 = FAIL —
     // the supervisor's cue, the marker already on the wire).
-    exit(match verdict { true => 0, false => 1 });
+    exit(match (verdict, dyn_ok) {
+        (true, true) => 0,
+        (false, _) => 1,
+        (true, false) => 6,
+    });
+}
+
+fn open_fs_buf(
+    fs_session: &mut ClientSession,
+    pool_cap: u64,
+    as_cap: CapHandle,
+    tag: u64,
+    path: &[u8],
+) -> Option<u64> {
+    let frame = match nomad::mem::mem_alloc_kind(CapHandle(pool_cap as usize), CapKind::Ref, 0) {
+        SysResult::Ok(h) => h,
+        SysResult::Err(_) => return None,
+    };
+    if nomad::mem::mem_map(
+        CapHandle(frame),
+        CapKind::Owned,
+        as_cap,
+        CapKind::Ref,
+        PATH_FRAME_VA as usize,
+        Rights::READ.union(Rights::WRITE),
+    )
+    .err()
+    .is_some()
+    {
+        let _ = nomad::cap::cap_destroy_owned(CapHandle(frame));
+        return None;
+    }
+    unsafe {
+        let win = core::slice::from_raw_parts_mut(PATH_FRAME_VA as *mut u8, 4096);
+        win.fill(0);
+        win[..path.len()].copy_from_slice(path);
+    }
+    let _ = nomad::mem::mem_unmap_kind(as_cap, CapKind::Ref, PATH_FRAME_VA as usize, 4096);
+    let ref_cap = nomad::cap::cap_mint(
+        CapHandle(frame),
+        CapKind::Owned,
+        Rights::READ.union(Rights::MAP).union(Rights::TRANSFER),
+        0,
+    )
+    .ok();
+    let _ = nomad::cap::cap_destroy_owned(CapHandle(frame));
+    let frame_ref = ref_cap?;
+    let void = CapHandle(nomad::wire::VOID_CAP as usize);
+    let mut msg = MsgRegs::ZEROED;
+    msg.r[1] = 5; // fs::FS_OP_OPEN_BUF
+    msg.r[2] = tag;
+    let caps = [CapHandle(frame_ref), void, void, void];
+    let mut reply_caps = [void; 4];
+    let ok = fs_session.call(&mut msg, &caps, &mut reply_caps).is_ok() && msg.r[2] == 0;
+    if ok { Some(msg.r[3]) } else { None }
+}
+
+fn run_dyn_smoke(
+    tranche: &nomad::tranche::Tranche<'_>,
+    pool_cap: u64,
+    as_cap: CapHandle,
+) -> bool {
+    let fs_door = tranche
+        .all(nomad::tranche::ROLE_SERVICE)
+        .find(|e| e.badge == u32::from_le_bytes(*b"fses") as u64)
+        .map(|e| e.handle);
+    let exec_door = tranche
+        .all(nomad::tranche::ROLE_SERVICE)
+        .find(|e| e.badge == permabi::PM_SERVICE_BRAND)
+        .map(|e| e.handle);
+    let (Some(fs_door), Some(exec_door)) = (fs_door, exec_door) else {
+        return true;
+    };
+    let Some(mut fs_session) = session_to(fs_door, pool_cap, as_cap, FS_RING_VA) else {
+        nomad::log::log(b"smoke: dyn-smoke no fs");
+        return false;
+    };
+    let Some(mut exec_session) = session_to(exec_door, pool_cap, as_cap, EXEC_RING_VA) else {
+        nomad::log::log(b"smoke: dyn-smoke no exec");
+        return false;
+    };
+    let Some(img_h) = open_fs_buf(&mut fs_session, pool_cap, as_cap, 0x91, b"/system/bin/dyn-smoke") else {
+        nomad::log::log(b"smoke: dyn-smoke no img");
+        return false;
+    };
+    let Some(mf_h) = open_fs_buf(&mut fs_session, pool_cap, as_cap, 0x92, b"/system/bin/dyn-smoke.mf") else {
+        nomad::log::log(b"smoke: dyn-smoke no mf");
+        return false;
+    };
+    let SysResult::Ok(fs_convey) = nomad::cap::cap_mint(
+        CapHandle(fs_door as usize),
+        CapKind::Ref,
+        Rights::WRITE.union(Rights::MINT).union(Rights::TRANSFER),
+        0,
+    ) else {
+        nomad::log::log(b"smoke: dyn-smoke fs mint");
+        return false;
+    };
+    let SysResult::Ok(pool_convey) = nomad::cap::cap_mint(
+        CapHandle(pool_cap as usize),
+        CapKind::Ref,
+        Rights::ALLOC.union(Rights::MINT).union(Rights::TRANSFER),
+        0,
+    ) else {
+        let _ = nomad::cap::cap_destroy(CapHandle(fs_convey));
+        nomad::log::log(b"smoke: dyn-smoke pool mint");
+        return false;
+    };
+    let void = CapHandle(nomad::wire::VOID_CAP as usize);
+    let launch_req = permabi::Request {
+        opcode: permabi::PM_OP_LAUNCH,
+        tag: 0x93,
+        arg: img_h,
+        arg2: mf_h,
+        caps: [fs_convey as u64, pool_convey as u64, permabi::VOID_CAP, permabi::VOID_CAP],
+    };
+    let mut data = [0u64; 4];
+    let mut raw_caps = [permabi::VOID_CAP; 4];
+    launch_req.encode(&mut data, &mut raw_caps);
+    let mut msg = MsgRegs::ZEROED;
+    msg.r[1] = data[0];
+    msg.r[2] = data[1];
+    msg.r[3] = data[2];
+    msg.r[4] = data[3];
+    let caps = raw_caps.map(|c| CapHandle(c as usize));
+    let mut reply_caps = [void; 4];
+    let call_res = exec_session.call(&mut msg, &caps, &mut reply_caps);
+    let launch_reply = permabi::Reply::decode(
+        &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]],
+        &reply_caps.map(|c| c.0 as u64),
+    );
+    if launch_reply.proc_cap != permabi::VOID_CAP {
+        let _ = nomad::cap::cap_destroy(CapHandle(launch_reply.proc_cap as usize));
+    }
+    if call_res.is_err() || launch_reply.status != permabi::PM_OK {
+        log_num(b"smoke: dyn err=", launch_reply.status);
+        log_num(b"smoke: dyn det=", launch_reply.word0);
+        return false;
+    }
+    let pid = launch_reply.word0;
+
+    let SysResult::Ok(wake_owned) = nomad::sleep::sleep_handle_create() else {
+        nomad::log::log(b"smoke: dyn sleep create");
+        return false;
+    };
+    for i in 0..8u64 {
+        let SysResult::Ok(wake_ref) = nomad::cap::cap_mint(
+            CapHandle(wake_owned),
+            CapKind::Owned,
+            Rights::SIGNAL.union(Rights::TRANSFER),
+            0,
+        ) else {
+            let _ = nomad::cap::cap_destroy_owned(CapHandle(wake_owned));
+            nomad::log::log(b"smoke: dyn sleep mint");
+            return false;
+        };
+        let wait_req = permabi::Request {
+            opcode: permabi::PM_OP_WAIT,
+            tag: 0x100 + i,
+            arg: pid,
+            arg2: permabi::PM_WAIT_FLAG_PARK,
+            caps: [wake_ref as u64, permabi::VOID_CAP, permabi::VOID_CAP, permabi::VOID_CAP],
+        };
+        wait_req.encode(&mut data, &mut raw_caps);
+        let mut wmsg = MsgRegs::ZEROED;
+        wmsg.r[1] = data[0];
+        wmsg.r[2] = data[1];
+        wmsg.r[3] = data[2];
+        wmsg.r[4] = data[3];
+        let wcaps = raw_caps.map(|c| CapHandle(c as usize));
+        let mut wrcaps = [void; 4];
+        if exec_session.call(&mut wmsg, &wcaps, &mut wrcaps).is_err() {
+            let _ = nomad::cap::cap_destroy_owned(CapHandle(wake_owned));
+            nomad::log::log(b"smoke: dyn wait ipc err");
+            return false;
+        }
+        let wreply = permabi::Reply::decode(
+            &[wmsg.r[1], wmsg.r[2], wmsg.r[3], wmsg.r[4]],
+            &wrcaps.map(|c| c.0 as u64),
+        );
+        if wreply.status != permabi::PM_OK {
+            let _ = nomad::cap::cap_destroy_owned(CapHandle(wake_owned));
+            log_num(b"smoke: dyn wait err=", wreply.status);
+            return false;
+        }
+        if wreply.word0 == 1 {
+            let _ = nomad::cap::cap_destroy_owned(CapHandle(wake_owned));
+            let death = wreply.word1;
+            if death & permabi::PM_DEATH_EXIT != 0 && (death & permabi::PM_DEATH_MASK) == 0 {
+                nomad::log::log(b"smoke: dyn-smoke ok");
+                return true;
+            }
+            log_num(b"smoke: dyn exit=", death & 0xffff);
+            return false;
+        }
+        if wreply.word1 == permabi::PM_WAIT_PARKED {
+            let _ = nomad::sleep::sleep_wait(CapHandle(wake_owned), CapKind::Owned);
+        } else {
+            let _ = nomad::task::task_yield();
+        }
+    }
+    let _ = nomad::cap::cap_destroy_owned(CapHandle(wake_owned));
+    nomad::log::log(b"smoke: dyn-smoke timeout");
+    false
 }
 
 /// The `rtc` role's time on the log, then the `power` role's S5. The

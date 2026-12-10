@@ -317,6 +317,7 @@ mod tests {
             _h: u64,
             _o: &dyn permgate::GateOracle,
             _a: &permgate::GateRequest,
+            _libs: &[crate::manifest::LibPin],
         ) -> Result<(u64, u64, u64, u64), LoadRefusal> {
             Err(LoadRefusal::Other(0))
         }

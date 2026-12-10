@@ -423,3 +423,112 @@ fn rust_cdylib_executes_with_eager_got_binding() {
         Err(why) => eprintln!("toolchain-so (Rust): {why}"),
     }
 }
+
+#[test]
+fn nomad_clang_shared_and_dynamic_pie_smoke() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap();
+    let sdk = root.join("target/sdk");
+    let driver = sdk.join("bin/nomad-clang");
+    if !driver.is_file() || Command::new("zig").arg("version").output().is_err() {
+        eprintln!("nomad-clang .so smoke skipped (SDK or zig unavailable)");
+        return;
+    }
+
+    let dir = std::env::temp_dir().join("nomad-libshared-clang-smoke");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib_src = root.join("libc/tests/libsmoke.c");
+    let app_src = root.join("libc/tests/dyn-smoke.c");
+    let lib_obj = dir.join("libsmoke.o");
+    let lib_so = dir.join("libsmoke.so");
+    let app_obj = dir.join("dyn-smoke.o");
+    let app_elf = dir.join("dyn-smoke");
+
+    for (args, label) in [
+        (vec!["compile", "--pic", "-O2", "-Wall", "-Wextra", lib_src.to_str().unwrap(), "-o", lib_obj.to_str().unwrap()], "compile libsmoke.c"),
+        (vec!["shared", "--soname", "libsmoke.so", lib_obj.to_str().unwrap(), "-o", lib_so.to_str().unwrap()], "link libsmoke.so"),
+        (vec!["compile", "-O2", "-Wall", "-Wextra", app_src.to_str().unwrap(), "-o", app_obj.to_str().unwrap()], "compile dyn-smoke.c"),
+        (vec!["link", "--dynamic", app_obj.to_str().unwrap(), lib_so.to_str().unwrap(), "-o", app_elf.to_str().unwrap()], "link dyn-smoke"),
+    ] {
+        let out = Command::new(&driver)
+            .env("NOMAD_SDK", &sdk)
+            .args(&args)
+            .output()
+            .expect(label);
+        assert!(
+            out.status.success(),
+            "{label} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    let lib_bytes = std::fs::read(&lib_so).unwrap();
+    let app_bytes = std::fs::read(&app_elf).unwrap();
+    assert_eq!(elfobj::needs_dynamic_linker(&app_bytes), Ok(true));
+    let app_img = elfobj::parse(&app_bytes).unwrap();
+    let app_dyn = crate::Dynamic::parse(&app_bytes, &app_img).unwrap();
+    assert_eq!(app_dyn.needed, vec!["libsmoke.so".to_string()]);
+
+    use sha2::Digest as _;
+    let lib_sha: [u8; 32] = sha2::Sha256::digest(&lib_bytes).into();
+
+    static STACK_GUARD: u64 = 0x55aa_55aa_55aa_5500;
+    unsafe extern "sysv64" fn stack_fail() -> u64 {
+        std::panic!("unexpected __stack_chk_fail");
+    }
+
+    let _rt = crate::runtime::tests::RT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut source = TestSource::new();
+    source.put("/lib/libsmoke.so", &lib_bytes);
+    let policy = crate::SharedPolicy {
+        pins: Some(vec![crate::LibraryPin {
+            name: "libsmoke.so".into(),
+            sha256: lib_sha,
+        }]),
+        ..crate::SharedPolicy::default()
+    };
+    let mut env = SharedEnv::with_policy(source, MmapMemory::new(), policy);
+    let exports = Box::leak(Box::new([
+        ("__stack_chk_guard", core::ptr::addr_of!(STACK_GUARD) as u64),
+        ("__stack_chk_fail", stack_fail as *const () as u64),
+    ]));
+    runtime::install(Box::leak(Box::new(RuntimeVtable { tls_addr, exports })));
+    let h = env.open("/lib/libsmoke.so", 0).unwrap();
+
+    let add: Bin2 = unsafe { core::mem::transmute(env.sym(h, "smoke_add").unwrap().addr) };
+    let dispatch: Bin3 = unsafe { core::mem::transmute(env.sym(h, "smoke_dispatch").unwrap().addr) };
+    let stack_sum: unsafe extern "sysv64" fn(u64) -> u64 =
+        unsafe { core::mem::transmute(env.sym(h, "smoke_stack_sum").unwrap().addr) };
+    assert_eq!(unsafe { add(6, 7) }, 13);
+    assert_eq!(unsafe { dispatch(0, 10, 20) }, 30);
+    assert_eq!(unsafe { dispatch(1, 10, 20) }, 50);
+    assert_eq!(unsafe { stack_sum(10) }, 45);
+    // Verify PT_TLS block materializes with its .tdata initial value (40).
+    let tls_ptr = env.tls_addr(h.id, 0).unwrap() as *const u64;
+    assert_eq!(unsafe { *tls_ptr }, 40);
+
+    env.close(h).unwrap();
+    runtime::uninstall();
+
+    // Flipping one hash bit refuses under pin enforcement.
+    let mut bad_sha = lib_sha;
+    bad_sha[0] ^= 1;
+    let mut bad_src = TestSource::new();
+    bad_src.put("/lib/libsmoke.so", &lib_bytes);
+    let mut bad_env = SharedEnv::with_policy(
+        bad_src,
+        MmapMemory::new(),
+        crate::SharedPolicy {
+            pins: Some(vec![crate::LibraryPin {
+                name: "libsmoke.so".into(),
+                sha256: bad_sha,
+            }]),
+            ..crate::SharedPolicy::default()
+        },
+    );
+    assert_eq!(
+        bad_env.open("/lib/libsmoke.so", 0),
+        Err(SharedError::Format("shared: library sha256 pin mismatch"))
+    );
+}

@@ -601,7 +601,7 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             // The device manager re-derives its pool for every driver
             // it spawns (the load purse, the DMA fund): a delegable
             // grant. Every other child just draws.
-            kind: if matches!(role, BootRole::Dev | BootRole::Console) {
+            kind: if matches!(role, BootRole::Dev | BootRole::Console | BootRole::SmokeAuth) {
                 tranche::ROLE_POOL | tranche::GRANT_DELEGATE
             } else {
                 tranche::ROLE_POOL
@@ -1015,6 +1015,15 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             push(&mut grants, &mut n, service_grant(auth_door, authabi::AUTH_SERVICE_BRAND, 0));
             let dev_door = door_of(world, BootRole::Dev)?;
             push(&mut grants, &mut n, service_grant(dev_door, devabi::DEV_BRAND_SERVICE, 0));
+            // Optional FS + Exec grants so smoke-auth can launch dyn-smoke via srv-exec.
+            if let Some(fs_door) = door_of(world, BootRole::SrvFs) {
+                let mut g = service_grant(fs_door, fs::FS_SERVICE_BRAND, 0);
+                g.kind |= tranche::GRANT_DELEGATE;
+                push(&mut grants, &mut n, g);
+            }
+            if let Some(exec_door) = door_of(world, BootRole::SrvExec) {
+                push(&mut grants, &mut n, service_grant(exec_door, permabi::PM_SERVICE_BRAND, 0));
+            }
             // The platform roles (optional — a machine without them
             // still runs the smoke): the wall clock for the verdict's
             // timestamp, the power role for the stand's clean exit.

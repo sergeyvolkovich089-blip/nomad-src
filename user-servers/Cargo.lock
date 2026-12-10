@@ -157,6 +157,7 @@ version = "0.1.0"
 dependencies = [
  "boot-protocol",
  "mimoza-bootpak",
+ "sha2",
 ]
 
 [[package]]
@@ -922,6 +923,7 @@ dependencies = [
  "libnomad",
  "mimoza-elfobj",
  "mimoza-fs",
+ "sha2",
 ]
 
 [[package]]
@@ -1466,6 +1468,7 @@ dependencies = [
  "mimoza-krbabi",
  "mimoza-libmalloc",
  "mimoza-netsockabi",
+ "mimoza-permabi",
  "mimoza-platabi",
  "ml-kem",
  "pbkdf2",

@@ -5,9 +5,18 @@
 
 #![no_std]
 
+#[cfg(target_os = "none")]
+extern crate alloc;
+
 pub use libmalloc::global;
 // libwayland's C ABI rides in the same archive (one Rust core per link).
 pub use wayland_c;
+
+#[cfg(target_os = "none")]
+unsafe extern "C" {
+    static __stack_chk_guard: usize;
+    fn __stack_chk_fail() -> !;
+}
 
 /// A heap invariant broke: end the process with the abort status
 /// (128 + SIGABRT), as abort() would.
@@ -34,5 +43,9 @@ pub unsafe extern "C" fn __nomad_link_startup(tranche: u64) -> i32 {
     let page = unsafe { core::slice::from_raw_parts(tranche as *const u8, 4096) };
     let Some(tranche) = nomad::tranche::Tranche::parse(page) else { return 0 };
     wayland_c::startup(&tranche);
-    if unsafe { libshared::entry::link(&tranche, &[]) }.is_ok() { 0 } else { 127 }
+    let exports = alloc::boxed::Box::leak(alloc::boxed::Box::new([
+        ("__stack_chk_guard", core::ptr::addr_of!(__stack_chk_guard) as u64),
+        ("__stack_chk_fail", __stack_chk_fail as *const () as u64),
+    ]));
+    if unsafe { libshared::entry::link(&tranche, exports) }.is_ok() { 0 } else { 127 }
 }

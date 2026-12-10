@@ -131,6 +131,14 @@ pub(crate) fn frame_info(frame: u64) -> Result<nomad::cap::CapInfo, u64> {
     }
 }
 
+pub(crate) fn frame_pages(info: &nomad::cap::CapInfo) -> u64 {
+    info.status >> 32
+}
+
+pub(crate) fn valid_run_window(frame_pages: u64, first: u64, pages: u64) -> bool {
+    pages != 0 && first.checked_add(pages).is_some_and(|end| end <= frame_pages)
+}
+
 impl KernelTransport for RealKernel {
     fn draw(&mut self) -> Result<(u64, u64), u64> {
         match mem::mem_alloc_kind(nomad::caps::handle_of(self.pool), nomad::caps::kind_of(self.pool), 0) {
@@ -146,7 +154,7 @@ impl KernelTransport for RealKernel {
     }
 
     fn map(&mut self, frame: u64, _key: u64, va: u64, pages: u64, writable: bool) -> Result<(), u64> {
-        if nomad::caps::kind_of(frame) == CapKind::Ref && frame_info(frame)?.status != pages {
+        if nomad::caps::kind_of(frame) == CapKind::Ref && frame_pages(&frame_info(frame)?) != pages {
             return Err(1);
         }
         let rights = if writable {
@@ -167,7 +175,7 @@ impl KernelTransport for RealKernel {
         if nomad::caps::kind_of(frame) == CapKind::Ref {
             let info = frame_info(frame)?;
             let forbidden = Rights::WRITE.union(Rights::MINT).bits() as u64;
-            if info.status != 1 || info.rights_kind & forbidden != 0 {
+            if frame_pages(&info) != 1 || info.rights_kind & forbidden != 0 {
                 return Err(1);
             }
         }
@@ -187,7 +195,7 @@ impl KernelTransport for RealKernel {
         }
         let info = frame_info(frame)?;
         let forbidden = Rights::WRITE.union(Rights::MINT).bits() as u64;
-        if info.status != 1 || info.rights_kind & forbidden != 0 {
+        if !valid_run_window(frame_pages(&info), first, pages) || info.rights_kind & forbidden != 0 {
             return Err(1);
         }
         match mem::mem_map_range(
@@ -560,5 +568,30 @@ pub(crate) mod fake {
                 Answer::Raw(ret, d, c) => (ret, d, c),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{frame_pages, valid_run_window};
+
+    #[test]
+    fn run_window_checks_bounds_and_overflow() {
+        assert!(valid_run_window(1, 0, 1));
+        assert!(valid_run_window(4, 0, 4));
+        assert!(valid_run_window(4, 1, 3));
+        assert!(!valid_run_window(4, 0, 0));
+        assert!(!valid_run_window(4, 2, 3));
+        assert!(!valid_run_window(4, 5, 1));
+        assert!(!valid_run_window(8, u64::MAX, 1));
+
+        let info = nomad::cap::CapInfo {
+            object_type: nomad::cap::kobj::FRAME_RANGE as u64,
+            rights_kind: 1 << 32,
+            badge: 0,
+            status: 1 | (31 << 32),
+        };
+        assert_eq!(frame_pages(&info), 31);
+        assert!(valid_run_window(frame_pages(&info), 0, 31));
     }
 }

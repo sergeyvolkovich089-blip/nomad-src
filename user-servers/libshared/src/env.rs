@@ -418,6 +418,22 @@ fn open_object<S: SharedSource, M: SharedMemory>(
 
     let share_file_pages = source.shares_file_pages();
     let bytes = source.bytes(path)?;
+    if let Some(pins) = &policy.pins {
+        let Some(name) = path.strip_prefix(policy.needed_root) else {
+            return Err(SharedError::Format("shared: library path outside needed root"));
+        };
+        if name.is_empty() || name.contains('/') {
+            return Err(SharedError::Format("shared: library path outside needed root"));
+        }
+        let Some(pin) = pins.iter().find(|p| p.name == name) else {
+            return Err(SharedError::Format("shared: library not declared in manifest"));
+        };
+        use sha2::Digest as _;
+        let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        if digest != pin.sha256 {
+            return Err(SharedError::Format("shared: library sha256 pin mismatch"));
+        }
+    }
     let image = elfobj::parse(bytes).map_err(SharedError::Format)?;
     if image.kind != ImageKind::Dyn {
         return Err(SharedError::Format("shared: not position-independent (ET_EXEC)"));
@@ -1811,6 +1827,70 @@ mod tests {
         e.source_mut().put("/lib/libhouse.so", &bytes);
         let err = e.open("/lib/libhouse.so", 0).unwrap_err();
         assert!(matches!(err, SharedError::Format(_)), "a lying DT_SYMTAB refuses, got {err:?}");
+    }
+
+    #[test]
+    fn manifest_pins_verify_sha256_and_declaration() {
+        use sha2::Digest as _;
+
+        let dep_spec = SoSpec { soname: Some("libdep.so"), ..spec() };
+        let (dep_bytes, _) = build(&dep_spec);
+        let dep_sha: [u8; 32] = sha2::Sha256::digest(&dep_bytes).into();
+
+        let top_spec = SoSpec {
+            soname: Some("libtop.so"),
+            needed: vec!["libdep.so"],
+            ..spec()
+        };
+        let (top_bytes, _) = build(&top_spec);
+        let top_sha: [u8; 32] = sha2::Sha256::digest(&top_bytes).into();
+
+        // Matching pins for both direct and transitive objects succeed.
+        let good = SharedPolicy {
+            pins: Some(vec![
+                crate::LibraryPin { name: "libtop.so".into(), sha256: top_sha },
+                crate::LibraryPin { name: "libdep.so".into(), sha256: dep_sha },
+            ]),
+            ..SharedPolicy::default()
+        };
+        let mut e = SharedEnv::with_policy(TestSource::new(), TestMemory::new(), good);
+        e.source_mut().put("/lib/libtop.so", &top_bytes);
+        e.source_mut().put("/lib/libdep.so", &dep_bytes);
+        let h = e.open("/lib/libtop.so", 0).unwrap();
+        e.close(h).unwrap();
+
+        // Mismatched SHA-256 fails and leaves no object mapped.
+        let mut bad_sha = top_sha;
+        bad_sha[0] ^= 0xff;
+        let bad = SharedPolicy {
+            pins: Some(vec![
+                crate::LibraryPin { name: "libtop.so".into(), sha256: bad_sha },
+                crate::LibraryPin { name: "libdep.so".into(), sha256: dep_sha },
+            ]),
+            ..SharedPolicy::default()
+        };
+        let mut e = SharedEnv::with_policy(TestSource::new(), TestMemory::new(), bad);
+        e.source_mut().put("/lib/libtop.so", &top_bytes);
+        e.source_mut().put("/lib/libdep.so", &dep_bytes);
+        assert_eq!(
+            e.open("/lib/libtop.so", 0),
+            Err(SharedError::Format("shared: library sha256 pin mismatch"))
+        );
+        assert!(e.objects().is_empty());
+
+        // Missing transitive declaration fails and rolls back the parent object.
+        let missing_dep = SharedPolicy {
+            pins: Some(vec![crate::LibraryPin { name: "libtop.so".into(), sha256: top_sha }]),
+            ..SharedPolicy::default()
+        };
+        let mut e = SharedEnv::with_policy(TestSource::new(), TestMemory::new(), missing_dep);
+        e.source_mut().put("/lib/libtop.so", &top_bytes);
+        e.source_mut().put("/lib/libdep.so", &dep_bytes);
+        assert_eq!(
+            e.open("/lib/libtop.so", 0),
+            Err(SharedError::Format("shared: library not declared in manifest"))
+        );
+        assert!(e.objects().is_empty());
     }
 
 }

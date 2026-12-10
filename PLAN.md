@@ -69,20 +69,20 @@ Nomad — нативная capability-ОС с моделью боксов (в д
   - [x] Включать MSI-X в PCI config space и вызывать `intx_off` до записи `OFF_MSIX_CONFIG`/`OFF_QUEUE_MSIX`, использовать `MSI_CPU_DEFAULT` вместо `cpu = 0`.
   - [x] Обновить `FakeCfg` в тестах `msix.rs` (бит 4 PCI Status + `write32`) для покрытия ветки включения MSI-X (`drv-net`: 45/45, `srv-dev`: 129/129, `kernel`: все unit/doc тесты пройдены; QEMU `--guest a --rng --catch-panic`: `dev: auto drivers=00000001`, `drv-rng: seeded kernel CSPRNG`, `C-SMOKE-OK`, `AUTH-SMOKE-OK`, `power: S5 (off)` без `spawn refused` и паник).
 
-#### Фаза 2. Динамическая линковка `.so`
-- [ ] **2.1 Тулчейн `user-servers/tools/toolchain/nomad-clang`:**
-  - [ ] Добавить `compile --pic` (`-fPIC`, `-ftls-model=global-dynamic`).
-  - [ ] Добавить `shared` (или `link --shared --soname NAME`): `zig ld.lld -shared -soname NAME -z max-page-size=4096 -z noexecstack -z separate-code -z now -z relro` без `-static`, `-pie`, `-e _start`, `crt1.o`, `libc.a`.
-- [ ] **2.2 Фиксы `libshared` и экспорты рантайма:**
-  - [ ] Исправить `RealKernel::map_run` (`user-servers/libshared/src/transport.rs:190`): `first.checked_add(pages).is_none_or(|end| end > info.status)`.
-  - [ ] Экспортировать `__stack_chk_guard` и `__stack_chk_fail` через `RuntimeVtable` в `user-servers/libmalloc/c/src/lib.rs` и `user-servers/libposix/c/src/lib.rs`.
-- [ ] **2.3 Проверка списка библиотек и SHA-256 пинов манифеста:**
-  - [ ] Согласовать единое правило пути `/lib/<soname>` и `<lib name="libfoo.so" pin="<64 hex>"/>` между `servers/exec/src/manifest.rs` и `libshared/src/lib.rs`.
-  - [ ] Передать `&manifest.libs` в `load_suspended` (`servers/exec/src/launch.rs`, `main.rs`), проверять заявленные `DT_NEEDED` и запекать RO-таблицу пинов (`ROLE_LIB_PINS`) в стартовый пакет.
-  - [ ] В `libshared` (с зависимостью `sha2`) при наличии таблицы пинов проверять SHA-256 байтов `FS_OP_IMAGE_WINDOW` для каждого загружаемого `.so`.
-- [ ] **2.4 Smoke-тесты `.so`:**
-  - [ ] Добавить host-тест в `user-servers/libshared/src/toolchain.rs` со сборкой реального `libsmoke.so` и dynamic PIE через `nomad-clang`.
-  - [ ] Добавить QEMU smoke (`libsmoke.so` в `/lib/libsmoke.so` + `dyn-smoke` с `<lib ... pin="..."/>`), запускаемый через `srv-exec` (`PM_OP_LAUNCH`).
+#### Фаза 2. Динамическая линковка `.so` *(выполнено 2026-12-10, ветка `work/plan-2026-12-10`)*
+- [x] **2.1 Тулчейн `user-servers/tools/toolchain/nomad-clang`:**
+  - [x] Добавить `compile --pic` (`-fPIC`, `-ftls-model=global-dynamic`).
+  - [x] Добавить `shared` и `link --shared --soname NAME`: `zig ld.lld -shared [-soname NAME] -z max-page-size=4096 -z noexecstack -z separate-code -z now -z relro` без `-static`, `-pie`, `-e _start`, `crt1.o`, `libc.a`.
+- [x] **2.2 Фиксы `libshared` и экспорты рантайма:**
+  - [x] Исправить `RealKernel::map_run`, `map`, `map_page` (`user-servers/libshared/src/transport.rs`) и `entry::prepare` (`entry.rs`): `SYS_CAP_INFO` для `FrameRangeKObj` упакован как `refs | (pages << 32)` (`frame_pages(&info) = info.status >> 32`); добавлен `valid_run_window` + unit-тест.
+  - [x] Экспортировать `__stack_chk_guard` и `__stack_chk_fail` через `RuntimeVtable` в `user-servers/libmalloc/c/src/lib.rs` и `user-servers/libposix/c/src/lib.rs`.
+- [x] **2.3 Проверка списка библиотек и SHA-256 пинов манифеста:**
+  - [x] Согласовано правило `/lib/<soname>` и `<lib name="libfoo.so" pin="<64 hex>"/>` между `servers/exec/src/manifest.rs` и `libshared`.
+  - [x] Передан `&manifest.libs` в `load_suspended` (`servers/exec/src/launch.rs`, `main.rs`, `serve.rs`, `shim.rs`), проверяются `DT_NEEDED` и запекается RO-страница `ROLE_LIB_PINS` (`LPIN`, окно `LIB_PINS_COPY_WINDOW = 0x0000_6900_0000_0000`, `LIB_PINS_VA`).
+  - [x] В `libshared` (`sha2`) при наличии `ROLE_LIB_PINS` проверяется путь под `/lib/<soname>`, объявление в манифесте и SHA-256 байтов объекта (`entry.rs`, `env.rs` + unit-тесты).
+- [x] **2.4 Smoke-тесты `.so`:**
+  - [x] Добавлены `user-servers/libc/tests/libsmoke.c` и `dyn-smoke.c` + host-тест `nomad_clang_shared_and_dynamic_pie_smoke` в `libshared/src/toolchain.rs` (`libshared` 56/56, `srv-exec` 60/60, `build-bundle` 1/1).
+  - [x] Добавлен QEMU smoke (`libsmoke.so` в `/lib/libsmoke.so` + `/system/bin/dyn-smoke` + `/system/bin/dyn-smoke.mf` с `<lib ... pin="..."/>`), запускаемый из `smoke-auth` через `srv-exec` (`PM_OP_LAUNCH` + `PM_WAIT_FLAG_PARK`). Проверено в QEMU (`DYN-SMOKE-OK`, `smoke: dyn-smoke ok`, `C-SMOKE-OK`, `AUTH-SMOKE-OK`, `power: S5 (off)` без `spawn refused` и паник).
 
 #### Фаза 3. Сеть (без 100 мс поллинга, DHCP, DNS, багфиксы `srv-net`)
 - [ ] **3.1 Событийное пробуждение `drv-net` → `srv-net`:**

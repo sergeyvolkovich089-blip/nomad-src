@@ -111,6 +111,8 @@ pub const ROLE_DISPLAY: u64 = 17;
 pub const ROLE_TERMINAL: u64 = 18;
 /// The send-only reference to the process's pad session (proto/pad.nidl).
 pub const ROLE_PAD: u64 = 19;
+/// Manifest-declared library SHA-256 pins for the dynamic linker (pure data page: handle = 0, badge = byte len, aux = VA).
+pub const ROLE_LIB_PINS: u64 = 20;
 
 /// How many entries a tranche page holds (a 4 KiB page: 16-byte
 /// header + 32-byte entries).

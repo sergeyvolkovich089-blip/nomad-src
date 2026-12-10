@@ -6,7 +6,7 @@ edition.workspace = true
 [features]
 # The bare-metal server binary: built for x86_64-unknown-none only
 # (`required-features` keeps it out of host builds and tests).
-boot = ["dep:gio", "dep:platabi", "dep:devabi", "dep:libdevice"]
+boot = ["dep:gio", "dep:platabi", "dep:devabi", "dep:libdevice", "dep:permabi"]
 
 [[bin]]
 name = "srv-auth"
@@ -87,5 +87,6 @@ devabi = { package = "mimoza-devabi", path = "../../abi/devabi", optional = true
 # The device object API: the catalog (the `console` by name), the
 # stream, the clock and power objects.
 libdevice = { path = "../../libdevice", optional = true }
+permabi = { package = "mimoza-permabi", path = "../../abi/permabi", optional = true }
 
 

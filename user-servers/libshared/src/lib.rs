@@ -56,6 +56,13 @@ pub enum SharedError {
     NotLoaded,
 }
 
+/// Manifest-pinned shared library digest (`/lib/<name>` -> expected SHA-256).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryPin {
+    pub name: alloc::string::String,
+    pub sha256: [u8; 32],
+}
+
 /// The v2 policies: where objects land and how many of them. Constants,
 /// not traits — the swap points stay traits; a knob is a knob.
 #[derive(Clone, Debug)]
@@ -90,7 +97,9 @@ pub struct SharedPolicy {
     /// `TPOFF64` (the surplus is real, the tpoff is not derivable).
     /// The `__tls_get_addr` plane never needs it.
     pub thread_pointer: u64,
-
+    /// Optional manifest library whitelist + SHA-256 pins (`Some` enforces
+    /// `/lib/<soname>` + hash match for every loaded shared object).
+    pub pins: Option<alloc::vec::Vec<LibraryPin>>,
 }
 
 impl Default for SharedPolicy {
@@ -117,6 +126,7 @@ impl Default for SharedPolicy {
             tls_ceiling: boot_protocol::USER_TLS_WINDOW,
             tls_from_top: false,
             thread_pointer: 0,
+            pins: None,
         }
     }
 }

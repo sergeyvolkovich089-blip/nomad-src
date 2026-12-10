@@ -29,6 +29,8 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
 use core::cell::UnsafeCell;
 
 use permabi::VOID_CAP;
@@ -91,6 +93,8 @@ const TRANCHE_COPY_WINDOW: u64 = 0x0000_6400_0000_0000;
 /// one-page discipline, a distinct span so a bake and a tranche bake
 /// never share a window mid-launch).
 const ARGV_COPY_WINDOW: u64 = 0x0000_6600_0000_0000;
+/// Manifest library pins page copy window (one page, mapped RO into the child).
+const LIB_PINS_COPY_WINDOW: u64 = 0x0000_6900_0000_0000;
 
 
 /// One page per FS read — the image's page budget (a bigger image
@@ -1029,6 +1033,7 @@ impl LaunchSeam for RealSeam {
         image_handle: u64,
         oracle: &dyn GateOracle,
         ask: &GateRequest,
+        libs: &[srv_exec::manifest::LibPin],
     ) -> Result<(u64, u64, u64, u64), LoadRefusal> {
         // The load's authorities: the group (the child's AS_CREATE)
         // and the armed request (the reads' session and purse).
@@ -1064,6 +1069,15 @@ impl LaunchSeam for RealSeam {
             || (dynamic && parsed.kind != elfobj::ImageKind::Dyn)
         {
             return Err(LoadRefusal::Other(linkabi::LINK_E_FORMAT));
+        }
+        if dynamic {
+            let dyn_info = libshared::Dynamic::parse(bytes, &parsed)
+                .map_err(|_| LoadRefusal::Other(linkabi::LINK_E_FORMAT))?;
+            for needed in &dyn_info.needed {
+                if !libs.iter().any(|p| p.name() == needed.as_bytes()) {
+                    return Err(LoadRefusal::Other(linkabi::LINK_E_FORMAT));
+                }
+            }
         }
         // 4. The child: a fresh address space in the task group.
         let child = match mem::as_create(nomad::caps::handle_of(self.group as u64), nomad::caps::kind_of(self.group as u64)) {
@@ -1160,6 +1174,28 @@ impl LaunchSeam for RealSeam {
                     handle: startup.handle,
                     badge: startup.badge,
                     aux: startup.aux,
+                });
+                let mut pin_refs = alloc::vec::Vec::with_capacity(libs.len());
+                for p in libs {
+                    pin_refs.push((p.name(), &p.pin));
+                }
+                let mut pin_page = [0u8; 4096];
+                let pin_len = libshared::entry::encode_lib_pins(&mut pin_page, &pin_refs)
+                    .ok_or(LoadRefusal::Other(linkabi::LINK_E_FORMAT))?;
+                self.bake_into_child(
+                    child,
+                    LIB_PINS_COPY_WINDOW,
+                    layout::LIB_PINS_VA,
+                    Rights::READ,
+                    &|dst: &mut [u8]| dst[..pin_len].copy_from_slice(&pin_page[..pin_len]),
+                )
+                .map_err(|_| LoadRefusal::Other(linkabi::LINK_E_RESOURCES))?;
+                grant_log::push(grant_log::Entry {
+                    receiver: nomad::caps::owned_word(child.0),
+                    role: tranche::ROLE_LIB_PINS,
+                    handle: 0,
+                    badge: pin_len as u64,
+                    aux: layout::LIB_PINS_VA,
                 });
             } else if let Some(relro) = parsed.relro.as_ref().filter(|range| !range.is_empty()) {
                 if let SysResult::Err(_) = mem::mem_protect(

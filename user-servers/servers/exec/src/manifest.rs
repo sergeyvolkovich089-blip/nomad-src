@@ -30,15 +30,14 @@
 //!   the launcher's quota;
 //! * `lib` (0..=16): `name` — the same name shape as the root's, then
 //!   `pin` — exactly 64 lowercase hex digits, **the content address**
-//!   (the SHA-256 the linker verifies the shared object against; the
-//!   store's entry is `/shared/<name>/<pin>`). Attribute order is
+//!   (the SHA-256 the linker verifies the shared object against at
+//!   `/lib/<name>`). Attribute order is
 //!   fixed: `name`, then `pin`. Duplicate names refuse (a doubled
 //!   lib ref is a lie; the same pin under two names is aliased data,
-//!   legal). **Not enforced yet**: the in-process loader resolves
-//!   `DT_NEEDED` as `/lib/<soname>` through the process's own FS
-//!   session; the intended rule — resolve only through this list, the
-//!   pin checked against the object's bytes, no ambient search path —
-//!   is open work (GAPS.md §4.5).
+//!   legal). **Enforced**: `srv-exec` verifies declared `DT_NEEDED`
+//!   against this list and bakes `ROLE_LIB_PINS` into the child; the
+//!   in-process loader (`libshared`) resolves `DT_NEEDED` under
+//!   `/lib/<soname>` and checks the object's SHA-256 against the pin.
 //! * the optional prolog is exactly `<?xml version="1.0"?>`; every
 //!   other `<?`/`<!` construct rejects; single quotes reject; stray
 //!   text rejects; trailing bytes after the root's close reject.
@@ -66,9 +65,8 @@ pub const PIN_BYTES: usize = 32;
 pub const PIN_TEXT: usize = PIN_BYTES * 2;
 
 /// One declared library: the human name and the content address
-/// (the pin). The store's entry is `/shared/<name>/<pin>`; the
-/// linker verifies the bytes against the pin before the first map —
-/// the same discipline the signature gate holds for the image.
+/// (the pin). Resolved at `/lib/<name>`; `srv-exec` checks direct
+/// `DT_NEEDED` and `libshared` verifies the loaded bytes against the pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LibPin {
     pub name: [u8; NAME_MAX],

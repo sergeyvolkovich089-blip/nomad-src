@@ -53,7 +53,7 @@
 
 ### 3.5 Сборка и распространение ПО
 - Порт Rust `std` (`x86_64-unknown-nomad.json`, `nomad-rt`, `tools/toolchain/rust-std/`): базовый старт, аллокатор, вывод, время, энтропия и futex есть, но `std::fs`, сеть, запуск дочерних процессов и создание потоков ещё не реализованы.
-- Динамическая линковка (`libshared`, `srv-exec`, `libcrt`): открыто — (1) не проверено в QEMU (нет настоящей `.so` и smoke-теста с `DT_NEEDED`); (2) `nomad-clang` не собирает `.so` (умеет только `link --dynamic`, компиляция `-fPIE` + `-ftls-model=local-exec`, нужен режим `-fPIC`/`-shared`/`-soname`); (3) список библиотек и sha256-пины из манифеста (`servers/exec/src/manifest.rs`) не проверяются; (4) Rust-программы (`nomad-rt`) динамически не линкуются.
+- Динамическая линковка (`libshared`, `srv-exec`, `libcrt`, `nomad-clang`): C/PIE-линковка `.so` с проверкой манифестных `<lib name="..." pin="..."/>` SHA-256 пинов и QEMU smoke (`DYN-SMOKE-OK`) работают; открыто только динамическое связывание Rust-программ (`nomad-rt`).
 - Нет пакетного менеджера и установки ПО на диск.
 
 ## 4. Порядок оставшихся работ
@@ -69,5 +69,5 @@
 **Этап 3 — полноценность:**
 5. Асинхронные сигналы и настоящий `fork` (COW) — или осознанный отказ от `fork` в пользу `posix_spawn`.
 6. Пользователи: `/etc/passwd`, `getpw*`, PAM-модули, NSS.
-7. Расширение Rust `std` (`fs`, `net`, `thread`, `process`), сквозная динамическая загрузка `.so` (`nomad-clang` + `libshared`), установка ПО.
+7. Расширение Rust `std` (`fs`, `net`, `thread`, `process`), динамическая загрузка `.so` для Rust (`nomad-rt`), установка ПО.
 8. `mount`/`umount`, звук (HDA/`virtio-sound`), реальные NIC (`e1000`/`rtl8139`), NVMe.

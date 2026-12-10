@@ -222,7 +222,7 @@ fn build_guest(guest: &str, bins: &[&str], facts: &[(&str, &str)], release: bool
     //     files), plus the two generated pages: SRV.FS's file names
     //     and SRV.Dev's config.
     if guest != "usb" {
-        bundle_pci_drivers(&root, &target_dir, &images_dir, release, toolchain_smoke, guest == "console");
+        bundle_pci_drivers(&root, &sdk, &target_dir, &images_dir, release, toolchain_smoke, guest == "console", guest == "a");
     }
 
     // 3. Generate the facts pages out of the manifests.
@@ -257,19 +257,22 @@ fn build_guest(guest: &str, bins: &[&str], facts: &[(&str, &str)], release: bool
 
 /// SRV.FS's boot files in the plan's `modules=` form: every driver's
 /// image and manifest, in `DRIVERS` order (the facts page names them so).
-fn fs_modules() -> String {
-    DRIVERS
+fn fs_modules(guest: &str) -> String {
+    let mut items: Vec<&str> = DRIVERS
         .iter()
         .flat_map(|(_, _, elf, _, drv)| [*elf, *drv])
-        .collect::<Vec<_>>()
-        .join(",")
+        .collect();
+    if guest == "a" {
+        items.extend(["libsmoke.so", "dyn-smoke", "dyn-smoke.mf"]);
+    }
+    items.join(",")
 }
 
 /// The guest's boot plan (`boot.plan`, grammar: srv_init::facts::
 /// parse_plan_line). The order is the doors': a server's clients come
 /// after it.
 fn boot_plan(guest: &str, toolchain_smoke: bool) -> String {
-    let fs_line = format!("fs fs 110 srv-fs facts=facts-fs.bin modules={}", fs_modules());
+    let fs_line = format!("fs fs 110 srv-fs facts=facts-fs.bin modules={}", fs_modules(guest));
     let spine = [
         "rtc platform:PNP0B00 125 drv-rtc",
         "timer timer 120 srv-timer",
@@ -455,7 +458,67 @@ fn build_toolchain_smoke(root: &Path, sdk: &Path, target_dir: &Path, release: bo
     }
 }
 
-fn bundle_pci_drivers(root: &Path, target_dir: &Path, images_dir: &Path, release: bool, toolchain_smoke: bool, console: bool) {
+fn build_dyn_smoke(root: &Path, sdk: &Path, target_dir: &Path, fs_dir: &Path) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    use sha2::{Digest, Sha256};
+
+    let driver = sdk.join("bin/nomad-clang");
+    let lib_obj = target_dir.join("libsmoke.o");
+    let lib_so = target_dir.join("libsmoke.so");
+    let app_obj = target_dir.join("dyn-smoke.o");
+    let app_elf = target_dir.join("dyn-smoke");
+    run_checked(
+        Command::new(&driver)
+            .args(["compile", "--pic", "-O2", "-Wall", "-Wextra"])
+            .arg(root.join("libc/tests/libsmoke.c"))
+            .arg("-o")
+            .arg(&lib_obj),
+        "libsmoke compile",
+    );
+    run_checked(
+        Command::new(&driver)
+            .args(["shared", "--soname", "libsmoke.so"])
+            .arg(&lib_obj)
+            .arg("-o")
+            .arg(&lib_so),
+        "libsmoke link",
+    );
+    run_checked(
+        Command::new(&driver)
+            .args(["compile", "-O2", "-Wall", "-Wextra"])
+            .arg(root.join("libc/tests/dyn-smoke.c"))
+            .arg("-o")
+            .arg(&app_obj),
+        "dyn-smoke compile",
+    );
+    run_checked(
+        Command::new(&driver)
+            .args(["link", "--dynamic"])
+            .arg(&app_obj)
+            .arg(&lib_so)
+            .arg("-o")
+            .arg(&app_elf),
+        "dyn-smoke link",
+    );
+
+    let so_bytes = trim_elf(&fs::read(&lib_so).expect("read libsmoke.so")).expect("trim libsmoke.so");
+    let app_bytes = trim_elf(&fs::read(&app_elf).expect("read dyn-smoke")).expect("trim dyn-smoke");
+    let digest: [u8; 32] = Sha256::digest(&so_bytes).into();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let mut mf = format!(
+        "<?xml version=\"1.0\"?><app name=\"dyn-smoke\"><grant service=\"fs\"/><lib name=\"libsmoke.so\" pin=\"{hex}\"/></app>"
+    )
+    .into_bytes();
+    mf.extend([0u8; 64]);
+
+    let _ = fs_dir;
+    vec![
+        ("libsmoke.so", "/lib/libsmoke.so", so_bytes),
+        ("dyn-smoke", "/system/bin/dyn-smoke", app_bytes),
+        ("dyn-smoke.mf", "/system/bin/dyn-smoke.mf", mf),
+    ]
+}
+
+fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &Path, release: bool, toolchain_smoke: bool, console: bool, dyn_smoke: bool) {
     let fs_dir = images_dir.join("fs");
     fs::create_dir_all(&fs_dir).expect("create the fs dir");
     let mut fs_facts = Vec::new();
@@ -492,6 +555,15 @@ fn bundle_pci_drivers(root: &Path, target_dir: &Path, images_dir: &Path, release
             println!("fsfile {served} ({} bytes)", bytes.len());
         }
         dev_facts.push(Fact::Str(format!("dev.manifest.{index}"), format!("/system/drv/{elf_name}")));
+    }
+    if dyn_smoke {
+        for (name, served, bytes) in build_dyn_smoke(root, sdk, target_dir, &fs_dir) {
+            let n = fs_facts.len() / 2;
+            fs::write(fs_dir.join(name), &bytes).expect("write dyn-smoke boot file");
+            fs_facts.push(Fact::Str(format!("fs.file.{n}"), served.into()));
+            fs_facts.push(Fact::U64(format!("fs.len.{n}"), bytes.len() as u64));
+            println!("fsfile {served} ({} bytes)", bytes.len());
+        }
     }
     if console {
         run_checked(Command::new("python3").arg(root.join("ports/nethack/build.py")), "NetHack build");

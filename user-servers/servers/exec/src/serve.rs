@@ -743,6 +743,8 @@ mod tests {
         events: Vec<(u64, u64)>,
         /// The handle quotas the FS clones were asked for.
         fs_quotas: Vec<u32>,
+        /// Manifest `<lib name="..." pin="..."/>` rows forwarded to `load_suspended`.
+        seen_libs: Vec<crate::manifest::LibPin>,
     }
 
     impl FakeSeam {
@@ -763,6 +765,7 @@ mod tests {
                 sinks: Vec::new(),
                 events: Vec::new(),
                 fs_quotas: Vec::new(),
+                seen_libs: Vec::new(),
             }
         }
     }
@@ -890,7 +893,10 @@ mod tests {
             image_handle: u64,
             oracle: &dyn permgate::GateOracle,
             ask: &permgate::GateRequest,
+            libs: &[crate::manifest::LibPin],
         ) -> Result<(u64, u64, u64, u64), LoadRefusal> {
+            self.seen_libs.clear();
+            self.seen_libs.extend_from_slice(libs);
             // The pipeline's own order: the digest, the oracle's
             // verdict BEFORE any map, then the (fake) task build —
             // the consult's discipline the remote gate answers too.
@@ -1953,6 +1959,25 @@ mod tests {
         // KILL stays brand-scoped: the view is not authority.
         let kill = serve(&mut perm, &mut seam, req(permabi::PM_OP_KILL, 0x1002, [VOID_CAP; 4]), 0xAA);
         assert_eq!(kill.status, PM_E_NO_TASK);
+    }
+
+    #[test]
+    fn launch_forwards_manifest_lib_pins_to_load_suspended() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        let manifest = b"<app name=\"dyn\"><grant service=\"fs\"/><lib name=\"libsmoke.so\" pin=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"/></app>";
+        let image = b"fake-dyn-image";
+        seam.files.push((9, signed_sidecar(manifest, image)));
+        seam.images.push((7, image_digest(image)));
+        let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        assert_eq!(reply.status, PM_OK);
+        assert_eq!(seam.seen_libs.len(), 1);
+        assert_eq!(seam.seen_libs[0].name(), b"libsmoke.so");
+        assert_eq!(seam.seen_libs[0].pin[0], 0x01);
+        assert_eq!(seam.seen_libs[0].pin[31], 0xef);
     }
 
 }
