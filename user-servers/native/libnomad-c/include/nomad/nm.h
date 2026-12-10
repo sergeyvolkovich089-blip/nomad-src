@@ -197,6 +197,21 @@ int nm_users_open(struct nm_session *s, uint64_t ring_va);
 int64_t nm_users_call(struct nm_session *s, uint64_t op, uint64_t a, uint64_t b, void *frame, size_t len,
                       uint64_t scratch_va, uint64_t out[2]);
 
+/* --- The file server's media words (proto/fs.nidl) --------------------- *
+ * Apps whose manifest grants service "media" are born with the file
+ * server's door under their own badge ("fm" << 48 | pid). It carries the
+ * volume listing, FSCK and FORMAT only (the last two on an unmounted
+ * volume); it is not a file session. */
+
+/* Connects over the tranche's media door. 0, or -1. */
+int nm_media_open(struct nm_session *s, uint64_t ring_va);
+
+/* One media call, shaped like nm_users_call (the status is the FS word;
+ * -1 on a transport failure). `a` is the media id (the cursor for
+ * MEDIA_LIST), `b` the op's offset word. */
+int64_t nm_media_call(struct nm_session *s, uint64_t op, uint64_t a, uint64_t b, void *frame, size_t len,
+                      uint64_t scratch_va, uint64_t out[2]);
+
 #ifdef __cplusplus
 }
 #endif

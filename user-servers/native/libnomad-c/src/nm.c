@@ -493,6 +493,23 @@ int64_t nm_users_call(struct nm_session *s, uint64_t op, uint64_t a, uint64_t b,
     return (int64_t)reply[1];
 }
 
+/* --- The file server's media words ------------------------------------ */
+
+int nm_media_open(struct nm_session *s, uint64_t ring_va) {
+    for (unsigned i = 0;; i++) {
+        const struct nm_entry *e = nm_tranche_find(NM_ROLE_SERVICE, 0, i);
+        if (!e)
+            return -1;
+        if ((e->badge >> 48) == (uint64_t)('f' | 'm' << 8))
+            return nm_session_open(s, e->handle, ring_va);
+    }
+}
+
+int64_t nm_media_call(struct nm_session *s, uint64_t op, uint64_t a, uint64_t b, void *frame, size_t len,
+                      uint64_t scratch_va, uint64_t out[2]) {
+    return nm_users_call(s, op, a, b, frame, len, scratch_va, out);
+}
+
 /* --- SRV.Exec --------------------------------------------------------- */
 
 int nm_pm_open(struct nm_pm *pm, uint64_t ring_va) {

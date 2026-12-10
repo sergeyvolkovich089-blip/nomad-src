@@ -298,6 +298,9 @@ pub struct LaunchAuthority {
     /// SRV.Auth's door (Init's grant under `PM_AUTH_BRAND`, delegable):
     /// the source of the apps' `auth` grants. `0` = none.
     pub auth_door: u64,
+    /// The file server's door for the apps' `media` grants (Init's grant
+    /// under `PM_MEDIA_BRAND`, delegable). `0` = none.
+    pub media_door: u64,
 }
 
 /// A successful launch's whole answer.
@@ -379,7 +382,7 @@ pub fn launch<S: LaunchSeam>(
     // 3. The grant plan: the manifest ∩ the conveyed caps (a
     //    declared-but-void slot refuses — the session cannot grant
     //    what it does not hold).
-    let plan = match GrantPlan::plan(&manifest, req, auth.auth_door) {
+    let plan = match GrantPlan::plan(&manifest, req, auth.auth_door, auth.media_door) {
         Ok(plan) => plan,
         Err(crate::policy::PlanError::NoService(word)) => {
             // The detail word names which service (the dictionary's
@@ -466,6 +469,10 @@ pub fn launch<S: LaunchSeam>(
             // `auth`: each app its own brand (SRV.Auth's sessions and rate
             // limits are per brand).
             (*conveyed, permabi::auth_app_brand(pid))
+        } else if word == permabi::SERVICE_MEDIA {
+            // `media`: each app its own badge (the file server keys the
+            // restricted media plane on the `fm` tag).
+            (*conveyed, permabi::media_app_brand(pid))
         } else {
             (*conveyed, word_brand(word))
         };

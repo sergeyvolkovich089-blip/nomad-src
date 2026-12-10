@@ -135,7 +135,7 @@
 | `lty` | Типы объектов и их менеджеры | ❌ |
 | просмотрщик / hex (view-пад) | | ❌ |
 
-**5. Тома и носители** — `lvolfs` (✅ `STATVFS`), `invol` (✅ `PARTITION`, `FORMAT`), `salvol` (❌ проверка hlfs есть только в хостовом `hlfs-tools`), `mount` / `eject` (✅ `MEDIA_MOUNT`, `MEDIA_EJECT`). Право — отдельный кап администратора носителей (endpoint `fsmd`).
+**5. Тома и носители** — `lvolfs` (✅ `STATVFS`), `invol` (✅ `FORMAT` под грантом `media`; `PARTITION` — у srv-dev), `salvol` (✅ `FSCK` по уровням 0–2, только HLFS), `mount` / `eject` (✅ `MEDIA_MOUNT`, `MEDIA_EJECT`). Право — отдельный кап администратора носителей (endpoint `fsmd`).
 
 **6. Процессы** — `pst` (✅ снимок `PM_OP_LIST`/`INFO` без окна выборки; видны все приложения, `own` — свои), `sigp` (✅ встроенная команда `nsh` поверх `PM_OP_SIGNAL`; только приложения своей сессии, по `proc_cap` — не сделано), `tb` / `fst` (⚠ `TASK_FAULT_INFO` есть, символов нет).
 

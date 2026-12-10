@@ -9,7 +9,8 @@
  * Versions only add: v1 is opcodes 1-5 and statuses 1-7, v2 opcodes
  * 6-12 and statuses 8-13, v3 opcodes 150+ and status 14, v4 the
  * attribute plane at 162+, v5 the event plane at 176+, v6 the media
- * plane at 180+, v7 the handle budget (statuses 18-19, opcode 194).
+ * plane at 180+, v7 the handle budget (statuses 18-19, opcode 194), v8 the
+ * utilities' media words (MEDIA_LIST 196, FSCK 198, the `fm` badge).
  * An older server answers a newer opcode with E_BAD_OPCODE; there is
  * no other negotiation.
  */
@@ -22,12 +23,33 @@
 extern "C" {
 #endif
 
-#define NM_FS_VERSION UINT64_C(7)
+#define NM_FS_VERSION UINT64_C(8)
 /*
  * The badge of the storage supervisor's FS sender: only it may use
- * the media plane.
+ * the whole media plane.
  */
 #define NM_FS_MEDIA_BRAND UINT64_C(0x646d7366) /* tag("fsmd") */
+/*
+ * The top 16 bits of a utility's own media badge (`tag << 48 | pid`,
+ * minted by the process manager for apps whose manifest grants
+ * `media`). Such a badge may use MEDIA_LIST, FORMAT and FSCK (the
+ * last two on an unmounted volume only) — never MEDIA_ARRIVE,
+ * MEDIA_REMOVE, PARTITION, MEDIA_EJECT or MEDIA_MOUNT. It is no file
+ * session: every file-plane word refuses E_PERM.
+ */
+#define NM_FS_MEDIA_USER_TAG UINT64_C(0x6d66) /* tag("fm") */
+/*
+ * FSCK levels: the structure check, the same with every page's CRC,
+ * and the allocator reconciliation on top.
+ */
+#define NM_FS_FSCK_STRUCTURE UINT64_C(0x0)
+#define NM_FS_FSCK_PAGES UINT64_C(0x1)
+#define NM_FS_FSCK_ALLOCATOR UINT64_C(0x2)
+/*
+ * MediaRow.flags bits.
+ */
+#define NM_FS_ROW_MOUNTED UINT64_C(0x1)
+#define NM_FS_ROW_READ_ONLY UINT64_C(0x2)
 /*
  * FORMAT engines.
  */
@@ -162,6 +184,19 @@ extern "C" {
  * with E_NOSPC before anything is written.
  */
 #define NM_FS_OP_PARTITION UINT64_C(190)
+/*
+ * One volume by cursor (0 first), across every medium: fills the
+ * frame, and the reply's `next` is the cursor of the next volume, 0 at
+ * the end. E_NOT_FOUND when the cursor is past the last volume.
+ */
+#define NM_FS_OP_MEDIA_LIST UINT64_C(196)
+/*
+ * Check one volume of a medium (HLFS only; FAT and exFAT answer
+ * E_UNSUPPORTED). The volume must not be mounted (E_BUSY): the check
+ * mounts the volume itself, which replays its journal. `level` is
+ * one of FSCK_*, `partition` as in MediaRow.
+ */
+#define NM_FS_OP_FSCK UINT64_C(198)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_fs_known_opcode(uint64_t opcode) {
@@ -172,6 +207,8 @@ static inline bool nm_fs_known_opcode(uint64_t opcode) {
     case NM_FS_OP_FORMAT:
     case NM_FS_OP_MEDIA_MOUNT:
     case NM_FS_OP_PARTITION:
+    case NM_FS_OP_MEDIA_LIST:
+    case NM_FS_OP_FSCK:
         return true;
     default:
         return false;
@@ -329,6 +366,143 @@ static inline bool nm_fs_partition_frame_decode(struct nm_fs_partition_frame *v,
         if (len < at + 32) return false;
         if (!nm_fs_partition_spec_decode(&v->entries[i], in + at, 32)) return false;
     }
+    return true;
+}
+
+/*
+ * One volume of one medium, by cursor.
+ * Wire layout, little-endian, 96 bytes at most; bytes no field covers are zero:
+ * [0..8] media_id
+ * [8..12] partition
+ * [12..16] flags
+ * [16..24] bytes
+ * [24..88] name
+ */
+#define NM_FS_MEDIA_ROW_LEN 96u
+struct nm_fs_media_row {
+    uint64_t media_id;
+    /*
+     * 0 for the whole disk, else the table slot plus one.
+     */
+    uint32_t partition;
+    /*
+     * ROW_MOUNTED, ROW_READ_ONLY.
+     */
+    uint32_t flags;
+    /*
+     * The volume's size in bytes.
+     */
+    uint64_t bytes;
+    /*
+     * The volume's name (`usb0`, `usb0.2`), NUL-padded UTF-8.
+     */
+    uint8_t name[64];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_fs_media_row_encoded_len(const struct nm_fs_media_row *v) {
+    (void)v;
+    return NM_FS_MEDIA_ROW_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_fs_media_row_encode(const struct nm_fs_media_row *v, uint8_t *out, size_t cap) {
+    size_t len = nm_fs_media_row_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_put_le(out + 0, (uint64_t)v->media_id, 8);
+    nm_put_le(out + 8, (uint64_t)v->partition, 4);
+    nm_put_le(out + 12, (uint64_t)v->flags, 4);
+    nm_put_le(out + 16, (uint64_t)v->bytes, 8);
+    nm_copy(out + 24, v->name, 64);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_fs_media_row_decode(struct nm_fs_media_row *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 8) return false;
+    v->media_id = (uint64_t)nm_get_le(in + 0, 8);
+    if (len < 12) return false;
+    v->partition = (uint32_t)nm_get_le(in + 8, 4);
+    if (len < 16) return false;
+    v->flags = (uint32_t)nm_get_le(in + 12, 4);
+    if (len < 24) return false;
+    v->bytes = (uint64_t)nm_get_le(in + 16, 8);
+    if (len < 88) return false;
+    nm_copy(v->name, in + 24, 64);
+    return true;
+}
+
+/*
+ * FSCK's answer record: the counts, then the findings.
+ * Wire layout, little-endian, 4096 bytes at most; bytes no field covers are zero:
+ * [0..4] issues
+ * [4..8] text_len
+ * [8..16] objects
+ * [16..24] pages_ok
+ * [24..32] pages_bad
+ * [32..40] unaccounted_blocks
+ * [64..4096] text
+ */
+#define NM_FS_FSCK_FRAME_LEN 4096u
+struct nm_fs_fsck_frame {
+    /*
+     * 0 when the volume is whole; else the number of findings.
+     */
+    uint32_t issues;
+    /*
+     * Bytes of `text` in use.
+     */
+    uint32_t text_len;
+    uint64_t objects;
+    uint64_t pages_ok;
+    uint64_t pages_bad;
+    uint64_t unaccounted_blocks;
+    /*
+     * The findings, one per line, UTF-8; cut at the frame's end.
+     */
+    uint8_t text[4032];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_fs_fsck_frame_encoded_len(const struct nm_fs_fsck_frame *v) {
+    (void)v;
+    return NM_FS_FSCK_FRAME_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_fs_fsck_frame_encode(const struct nm_fs_fsck_frame *v, uint8_t *out, size_t cap) {
+    size_t len = nm_fs_fsck_frame_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_put_le(out + 0, (uint64_t)v->issues, 4);
+    nm_put_le(out + 4, (uint64_t)v->text_len, 4);
+    nm_put_le(out + 8, (uint64_t)v->objects, 8);
+    nm_put_le(out + 16, (uint64_t)v->pages_ok, 8);
+    nm_put_le(out + 24, (uint64_t)v->pages_bad, 8);
+    nm_put_le(out + 32, (uint64_t)v->unaccounted_blocks, 8);
+    nm_copy(out + 64, v->text, 4032);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_fs_fsck_frame_decode(struct nm_fs_fsck_frame *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 4) return false;
+    v->issues = (uint32_t)nm_get_le(in + 0, 4);
+    if (len < 8) return false;
+    v->text_len = (uint32_t)nm_get_le(in + 4, 4);
+    if (len < 16) return false;
+    v->objects = (uint64_t)nm_get_le(in + 8, 8);
+    if (len < 24) return false;
+    v->pages_ok = (uint64_t)nm_get_le(in + 16, 8);
+    if (len < 32) return false;
+    v->pages_bad = (uint64_t)nm_get_le(in + 24, 8);
+    if (len < 40) return false;
+    v->unaccounted_blocks = (uint64_t)nm_get_le(in + 32, 8);
+    if (len < 4096) return false;
+    nm_copy(v->text, in + 64, 4032);
     return true;
 }
 
@@ -669,6 +843,126 @@ static inline void nm_fs_partition_reply_encode(const struct nm_fs_partition_rep
 }
 
 static inline void nm_fs_partition_reply_decode(struct nm_fs_partition_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->media_id = data[2];
+    (void)caps;
+}
+
+/*
+ * One volume by cursor (0 first), across every medium: fills the
+ * frame, and the reply's `next` is the cursor of the next volume, 0 at
+ * the end. E_NOT_FOUND when the cursor is past the last volume.
+ */
+struct nm_fs_media_list_request {
+    uint64_t tag;
+    uint64_t cursor;
+    /*
+     * A frame capability carrying MediaRow.
+     */
+    uint64_t out;
+};
+
+static inline void nm_fs_media_list_request_encode(const struct nm_fs_media_list_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_MEDIA_LIST;
+    data[1] = m->tag;
+    data[2] = m->cursor;
+    data[3] = 0;
+    caps[0] = m->out;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_media_list_request_decode(struct nm_fs_media_list_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_MEDIA_LIST) return false;
+    m->tag = data[1];
+    m->cursor = data[2];
+    m->out = caps[0];
+    return true;
+}
+
+struct nm_fs_media_list_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t next;
+};
+
+static inline void nm_fs_media_list_reply_encode(const struct nm_fs_media_list_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->next;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_media_list_reply_decode(struct nm_fs_media_list_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->next = data[2];
+    (void)caps;
+}
+
+/*
+ * Check one volume of a medium (HLFS only; FAT and exFAT answer
+ * E_UNSUPPORTED). The volume must not be mounted (E_BUSY): the check
+ * mounts the volume itself, which replays its journal. `level` is
+ * one of FSCK_*, `partition` as in MediaRow.
+ */
+struct nm_fs_fsck_request {
+    uint64_t tag;
+    uint64_t media_id;
+    /*
+     * `partition | level << 32`.
+     */
+    uint64_t target;
+    /*
+     * A frame capability carrying FsckFrame.
+     */
+    uint64_t out;
+};
+
+static inline void nm_fs_fsck_request_encode(const struct nm_fs_fsck_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_FSCK;
+    data[1] = m->tag;
+    data[2] = m->media_id;
+    data[3] = m->target;
+    caps[0] = m->out;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_fsck_request_decode(struct nm_fs_fsck_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_FSCK) return false;
+    m->tag = data[1];
+    m->media_id = data[2];
+    m->target = data[3];
+    m->out = caps[0];
+    return true;
+}
+
+struct nm_fs_fsck_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t media_id;
+};
+
+static inline void nm_fs_fsck_reply_encode(const struct nm_fs_fsck_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->media_id;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_fsck_reply_decode(struct nm_fs_fsck_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     m->media_id = data[2];

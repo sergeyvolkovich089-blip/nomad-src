@@ -489,6 +489,12 @@ impl<K: KernelSeam> FsServer<K> {
             return self.serve_media(inv, req, now_ms);
         }
 
+        // A utility's media badge is never a file session — not even
+        // through the policy's auto-registration below.
+        if fs::is_media_user_brand(brand) {
+            return Reply::err(req.tag, fs::FS_E_PERM);
+        }
+
         // The brand gate: a known session, the policy's registration,
         // or the honest refusal.
         if !self.vfs.has_session(brand) {
@@ -646,6 +652,15 @@ impl<K: KernelSeam> FsServer<K> {
         }
     }
 
+    /// Writes a record into the client's frame (mapped writable, the
+    /// record at byte 0; `write` answers whether it fit).
+    fn fill_frame(&mut self, frame: u64, write: impl FnOnce(&mut [u8]) -> bool) -> Result<(), u64> {
+        let mut view = self.kernel.map_frame(frame, true).map_err(|_| FS_E_IO)?;
+        let fitted = write(view.bytes_mut());
+        self.kernel.unmap(&view).map_err(|_| FS_E_IO)?;
+        if fitted { Ok(()) } else { Err(FS_E_BOUNDS) }
+    }
+
     fn serve_media(&mut self, inv: &Invocation, req: fs::Request, now_ms: u64) -> Reply {
         let reply = self.serve_media_op(inv, req, now_ms);
         self.refresh_routes();
@@ -654,7 +669,11 @@ impl<K: KernelSeam> FsServer<K> {
 
     fn serve_media_op(&mut self, inv: &Invocation, req: fs::Request, now_ms: u64) -> Reply {
         let tag = req.tag;
-        if inv.brand != fs::FS_MEDIA_BRAND {
+        // The supervisor's badge holds the whole plane; a utility's own
+        // media badge (the manager mints it for apps granted `media`)
+        // only the words `media_user_may` names.
+        let supervisor = inv.brand == fs::FS_MEDIA_BRAND;
+        if !supervisor && !(fs::is_media_user_brand(inv.brand) && fs::media_user_may(req.opcode)) {
             return Reply::err(tag, fs::FS_E_PERM);
         }
         if inv.resume_cap == VOID_CAP
@@ -665,7 +684,7 @@ impl<K: KernelSeam> FsServer<K> {
         let absent = |cap| cap == VOID_CAP || cap == 0;
         let cap_count = match req.opcode {
             fs::FS_OP_MEDIA_ARRIVE => 2,
-            fs::FS_OP_FORMAT | fs::FS_OP_PARTITION => 1,
+            fs::FS_OP_FORMAT | fs::FS_OP_PARTITION | fs::FS_OP_MEDIA_LIST | fs::FS_OP_FSCK => 1,
             _ => 0,
         };
         if inv.caps[cap_count..].iter().any(|&cap| !absent(cap)) {
@@ -692,6 +711,32 @@ impl<K: KernelSeam> FsServer<K> {
             fs::FS_OP_MEDIA_REMOVE if req.offset == 0 => self.media.remove(&mut self.vfs, id),
             fs::FS_OP_MEDIA_EJECT if req.offset == 0 => self.media.eject(&mut self.vfs, id),
             fs::FS_OP_MEDIA_MOUNT if req.offset == 0 => self.media.mount(&mut self.vfs, id),
+            fs::FS_OP_MEDIA_LIST => {
+                if absent(req.frame_cap) {
+                    return Reply::err(tag, FS_E_BOUNDS);
+                }
+                let Some((row, next)) = self.media.list(id) else {
+                    return Reply::err(tag, fs::FS_E_NOT_FOUND);
+                };
+                return match self.fill_frame(req.frame_cap, |out| row.encode_into(out).is_some()) {
+                    Ok(()) => Reply::ok(tag, next, 0),
+                    Err(status) => Reply::err(tag, status),
+                };
+            }
+            fs::FS_OP_FSCK => {
+                if absent(req.frame_cap) {
+                    return Reply::err(tag, FS_E_BOUNDS);
+                }
+                let (partition, level) = (req.offset as u32, req.offset >> 32);
+                let frame = match self.media.fsck(id, partition, level) {
+                    Ok(frame) => frame,
+                    Err(status) => return Reply::err(tag, status),
+                };
+                return match self.fill_frame(req.frame_cap, |out| frame.encode_into(out).is_some()) {
+                    Ok(()) => Reply::ok(tag, id, 0),
+                    Err(status) => Reply::err(tag, status),
+                };
+            }
             fs::FS_OP_FORMAT | fs::FS_OP_PARTITION => {
                 if absent(req.frame_cap) {
                     return Reply::err(tag, FS_E_BOUNDS);
@@ -2706,6 +2751,37 @@ mod tests {
         assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_EJECT, 4, 0, &[]), fs::FS_OK);
         assert_eq!(media_op(&mut srv, fs::FS_OP_FORMAT, 4, fs::FS_FORMAT_HLFS, &format_frame(0, "")), fs::FS_OK);
         assert_eq!(volumes(&srv), [("usb".into(), true)]);
+
+        // The utilities' badge: listing and checking, not arrival or layout.
+        let user = fs::FS_MEDIA_USER_TAG << 48 | 77;
+        let frame = srv.kernel.frame(&[]);
+        let list = call(&mut srv, user, [fs::FS_OP_MEDIA_LIST, 91, 0, 0], [frame, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!((list.status, list.result0), (fs::FS_OK, 0));
+        let row = fs::MediaRow::decode(srv.kernel.frame_bytes(frame).unwrap()).unwrap();
+        assert_eq!((row.media_id, row.partition, row.flags & fs::FS_ROW_MOUNTED as u32), (4, 0, 1));
+        assert_eq!(&row.name[..4], b"usb\0");
+        let past = call(&mut srv, user, [fs::FS_OP_MEDIA_LIST, 92, 5, 0], [frame, VOID_CAP, VOID_CAP, VOID_CAP]);
+        assert_eq!(past.status, fs::FS_E_NOT_FOUND);
+        for op in [fs::FS_OP_MEDIA_REMOVE, fs::FS_OP_PARTITION, fs::FS_OP_MEDIA_ARRIVE] {
+            let denied = call(&mut srv, user, [op, 93, 4, 0], [frame, frame, VOID_CAP, VOID_CAP]);
+            assert_eq!(denied.status, fs::FS_E_PERM, "op {op}");
+        }
+        // And it is no file session: the file plane refuses it.
+        assert_eq!(open_inline(&mut srv, user, "/usb").status, fs::FS_E_PERM);
+        assert!(!srv.vfs.has_session(user));
+        let check = |srv: &mut FsServer<FakeKernel>, level: u64| {
+            let out = srv.kernel.frame(&[]);
+            let reply = call(srv, user, [fs::FS_OP_FSCK, 94, 4, level << 32], [out, VOID_CAP, VOID_CAP, VOID_CAP]);
+            (reply.status, fs::FsckFrame::decode(srv.kernel.frame_bytes(out).unwrap()).unwrap())
+        };
+        assert_eq!(check(&mut srv, 0).0, fs::FS_E_BUSY);
+        assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_EJECT, 4, 0, &[]), fs::FS_OK);
+        for level in 0..=2 {
+            let (status, report) = check(&mut srv, level);
+            assert_eq!((status, report.issues), (fs::FS_OK, 0), "level {level}");
+        }
+        assert_eq!(check(&mut srv, 3).0, fs::FS_E_BAD_PATH);
+        assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_MOUNT, 4, 0, &[]), fs::FS_OK);
         assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_REMOVE, 4, 0, &[]), fs::FS_OK);
         assert_eq!(open_inline(&mut srv, 7, "/usb").status, fs::FS_E_NOT_FOUND);
     }

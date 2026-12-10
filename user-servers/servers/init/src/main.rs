@@ -906,6 +906,14 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                     ..service_grant(auth_door, permabi::PM_AUTH_BRAND, 0)
                 });
             }
+            // The file server's door, delegable: the apps' `media` grants
+            // (disk utilities; the server restricts the words by badge).
+            if let Some(fs_door) = door_of(world, BootRole::SrvFs) {
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE,
+                    ..service_grant(fs_door, permabi::PM_MEDIA_BRAND, 0)
+                });
+            }
         }
         BootRole::SrvAuth | BootRole::Authrem | BootRole::Kdcref => {
             // The remote round's servers: the config facts page plus

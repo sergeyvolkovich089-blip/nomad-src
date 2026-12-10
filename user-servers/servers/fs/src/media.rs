@@ -95,6 +95,22 @@ fn hadris_status(kind: ErrorKind) -> u64 {
     }
 }
 
+/// Whether the slice is an HLFS volume, damaged or not: the first
+/// superblock's magic, or either copy parsing (a wiped first block must
+/// still reach the checker, which reports it).
+fn hlfs_signature(slice: &Slice) -> bool {
+    use hlfs::format::superblock::Superblock;
+    let mut dev = slice.clone();
+    let mut buf = [0u8; BLK];
+    if dev.read_block(0, &mut buf).is_ok() && buf[..4] == hlfs::consts::MAGIC_HLFS.to_le_bytes() {
+        return true;
+    }
+    let (_, c, b) = Superblock::copies(dev.nblocks());
+    [c, b].into_iter().any(|lba| {
+        lba != 0 && lba < dev.nblocks() && dev.read_block(lba, &mut buf).is_ok() && Superblock::parse(&buf).is_ok()
+    })
+}
+
 fn open_hlfs(slice: &Slice) -> Option<Backing> {
     // The block cache (2026-12-09): directories, heads and group
     // headers re-read from the cache; sequential reads ride readahead.
@@ -306,6 +322,75 @@ impl Media {
             .get(&id)
             .map(|m| m.volumes.iter().map(|v| (v.name.clone(), v.backend.is_some())).collect())
             .unwrap_or_default()
+    }
+
+    /// The volume at `cursor` (the order is the media ids', then the
+    /// volumes' own) and the cursor of the next one — 0 at the end.
+    pub fn list(&self, cursor: u64) -> Option<(fs::MediaRow, u64)> {
+        let total = self.entries.values().map(|m| m.volumes.len() as u64).sum::<u64>();
+        let (id, medium, vol) = self
+            .entries
+            .iter()
+            .flat_map(|(id, m)| m.volumes.iter().map(move |v| (*id, m, v)))
+            .nth(usize::try_from(cursor).ok()?)?;
+        let _ = medium;
+        let mut row = fs::MediaRow { media_id: id, partition: vol.part, ..fs::MediaRow::ZERO };
+        if vol.backend.is_some() {
+            row.flags |= fs::FS_ROW_MOUNTED as u32;
+        }
+        if vol.slice.read_only() {
+            row.flags |= fs::FS_ROW_READ_ONLY as u32;
+        }
+        row.bytes = vol.slice.sectors().saturating_mul(u64::from(vol.slice.sector_size()));
+        let name = vol.name.as_bytes();
+        let n = name.len().min(row.name.len() - 1);
+        row.name[..n].copy_from_slice(&name[..n]);
+        Some((row, if cursor + 1 < total { cursor + 1 } else { 0 }))
+    }
+
+    /// Checks one unmounted HLFS volume (`partition` as in the listing).
+    /// The check mounts the volume itself, which replays its journal, so
+    /// a mounted one answers E_BUSY; FAT and exFAT have no checker here.
+    pub fn fsck(&mut self, id: u64, partition: u32, level: u64) -> Result<fs::FsckFrame, u64> {
+        if level > fs::FS_FSCK_ALLOCATOR {
+            return Err(fs::FS_E_BAD_PATH);
+        }
+        let medium = self.medium(id)?;
+        let vol = medium.volumes.iter().find(|v| v.part == partition).ok_or(fs::FS_E_NOT_FOUND)?;
+        if vol.backend.is_some() {
+            return Err(fs::FS_E_BUSY);
+        }
+        let slice = vol.slice.clone();
+        // A volume another engine owns has no HLFS superblock: say so
+        // instead of reporting a damaged HLFS.
+        if !hlfs_signature(&slice) {
+            return Err(fs::FS_E_UNSUPPORTED);
+        }
+        let report = match level {
+            fs::FS_FSCK_STRUCTURE => hlfs::fsck::fsck_level0(slice, false),
+            fs::FS_FSCK_PAGES => hlfs::fsck::fsck_level0(slice, true),
+            _ => hlfs::fsck::fsck_level2(slice),
+        };
+        let mut frame = fs::FsckFrame {
+            issues: u32::try_from(report.issues.len()).unwrap_or(u32::MAX),
+            objects: report.objects as u64,
+            pages_ok: report.pages_ok,
+            pages_bad: report.pages_bad,
+            unaccounted_blocks: report.unaccounted_blocks,
+            ..fs::FsckFrame::ZERO
+        };
+        let mut at = 0;
+        for issue in &report.issues {
+            let line = issue.as_bytes();
+            if at + line.len() + 1 > frame.text.len() {
+                break;
+            }
+            frame.text[at..at + line.len()].copy_from_slice(line);
+            frame.text[at + line.len()] = b'\n';
+            at += line.len() + 1;
+        }
+        frame.text_len = at as u32;
+        Ok(frame)
     }
 
     pub fn format(&mut self, vfs: &mut Vfs, id: u64, engine: u64, frame: &FormatFrame, now_ms: u64) -> Result<(), u64> {

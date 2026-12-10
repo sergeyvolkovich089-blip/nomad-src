@@ -409,6 +409,22 @@ const _: () = assert!(
         && !is_media_opcode(FS_OP_COPY)
 );
 
+/// A badge of the utilities' media plane: `fm` in the top 16 bits, the
+/// pid below (the process manager mints it for apps granted `media`).
+pub const fn is_media_user_brand(brand: u64) -> bool {
+    brand >> 48 == FS_MEDIA_USER_TAG
+}
+
+/// The media words such a badge may use: the listing, the check and the
+/// format (the last two only on an unmounted volume). Arrival, removal,
+/// partitioning, eject and mount stay the storage supervisor's.
+pub const fn media_user_may(opcode: u64) -> bool {
+    matches!(
+        opcode,
+        FS_OP_MEDIA_LIST | FS_OP_FSCK | FS_OP_FORMAT
+    )
+}
+
 impl FormatFrame {
     /// The label up to its first NUL; `None` when empty or not UTF-8.
     pub fn label_text(&self) -> Option<&str> {
@@ -1382,7 +1398,8 @@ impl Request {
             // size rides the offset word), DUP and FSYNC (register-only
             // by shape — no frame, no path).
             FS_OP_MEDIA_ARRIVE | FS_OP_MEDIA_REMOVE | FS_OP_MEDIA_EJECT
-                | FS_OP_FORMAT | FS_OP_MEDIA_MOUNT | FS_OP_PARTITION => Ok(()),
+                | FS_OP_FORMAT | FS_OP_MEDIA_MOUNT | FS_OP_PARTITION
+                | FS_OP_MEDIA_LIST | FS_OP_FSCK => Ok(()),
             FS_OP_CACHE_PAGE if decode_cache_page(self.offset).is_none() => Err(FS_E_BOUNDS),
             FS_OP_CLOSE | FS_OP_REMOVE | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE
                 | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_TRUNCATE | FS_OP_DUP
@@ -1609,6 +1626,25 @@ pub fn batch_write_reply(frame: &mut [u8], index: usize, reply: &Reply) -> bool 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_utilities_media_badge_reaches_only_its_own_words() {
+        let brand = FS_MEDIA_USER_TAG << 48 | 0x1234;
+        assert!(is_media_user_brand(brand));
+        assert!(!is_media_user_brand(FS_MEDIA_BRAND));
+        assert!(!is_media_user_brand(0x1234));
+        for op in [FS_OP_MEDIA_LIST, FS_OP_FSCK, FS_OP_FORMAT] {
+            assert!(media_user_may(op) && is_media_opcode(op));
+        }
+        for op in [FS_OP_MEDIA_ARRIVE, FS_OP_MEDIA_REMOVE, FS_OP_PARTITION, FS_OP_MEDIA_EJECT, FS_OP_MEDIA_MOUNT] {
+            assert!(!media_user_may(op) && is_media_opcode(op));
+        }
+        // The new words pass the request check like their siblings.
+        let list = Request { opcode: FS_OP_MEDIA_LIST, tag: 1, handle: 0, offset: 0, path: [0, 0], frame_cap: 9 };
+        assert!(list.known_opcode() && list.validate().is_ok());
+        assert_eq!(FS_OP_MEDIA_LIST, 196);
+        assert_eq!(FS_OP_FSCK, 198);
+    }
+
     extern crate std;
 
     use super::*;
@@ -1766,7 +1802,7 @@ mod tests {
         // with FS_E_BAD_OPCODE, which is the whole negotiation there
         // ever was. v7 (the handle budget) adds statuses 18-19 and
         // opcode 194.
-        assert_eq!(FS_VERSION, 7);
+        assert_eq!(FS_VERSION, 8);
         assert_eq!((FS_E_HANDLES, FS_E_NFILE, FS_OP_SESSION_LIMITS), (18, 19, 194));
         assert_eq!(
             (FS_OP_OPEN, FS_OP_READ, FS_OP_WRITE, FS_OP_CLOSE, FS_OP_OPEN_BUF),

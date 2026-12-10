@@ -974,6 +974,7 @@ mod tests {
                 service_ep: 0x60,
                 death_ep: 0x60,
                 auth_door: 0,
+                media_door: 0,
             },
             gate: gate(),
         }
@@ -1271,6 +1272,7 @@ mod tests {
                 service_ep: 0x60,
                 death_ep: 0x60,
                 auth_door: 0,
+                media_door: 0,
             },
             gate: &off,
         };

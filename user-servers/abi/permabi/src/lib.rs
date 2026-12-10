@@ -496,6 +496,22 @@ pub const fn auth_app_brand(pid: u64) -> u64 {
     (u16::from_le_bytes(*b"au") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
 }
 
+/// The `media` service (2026-12-11): the file server's media words that
+/// disk utilities need (volume listing, check, format). Like `auth` it is
+/// not conveyed by the launcher: the manager holds an FS door from Init
+/// ([`PM_MEDIA_BRAND`]) and mints each app its own badge of it
+/// ([`media_app_brand`]); the file server reads the `fm` tag and lets
+/// only the listing, check and format words through.
+pub const SERVICE_MEDIA: &str = "media";
+/// The brand of the FS door Init grants the manager for `media`.
+pub const PM_MEDIA_BRAND: u64 = u32::from_le_bytes(*b"mdpm") as u64;
+
+/// An app's own badge at the file server's media plane: the pid under
+/// the `fm` tag (the tag is `fs::FS_MEDIA_USER_TAG`).
+pub const fn media_app_brand(pid: u64) -> u64 {
+    (u16::from_le_bytes(*b"fm") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
 /// The dictionary's bit for `fs` (the same bit `AUTH_OP_RIGHTS`
 /// projects — the session owner's ceiling word and the manager's
 /// dictionary share the alphabet).
@@ -506,6 +522,8 @@ pub const RIGHT_NET: u64 = 2;
 pub const RIGHT_TIMER: u64 = 4;
 /// The dictionary's bit for `auth`.
 pub const RIGHT_AUTH: u64 = 8;
+/// The dictionary's bit for `media`.
+pub const RIGHT_MEDIA: u64 = 16;
 
 /// The cap slot of a service's conveyance in the `LAUNCH` request
 /// (`fs` rides caps[0] — the reads' own authority; the two optional
@@ -527,6 +545,7 @@ pub fn service_right(service: &str) -> Option<u64> {
         SERVICE_NET => Some(RIGHT_NET),
         SERVICE_TIMER => Some(RIGHT_TIMER),
         SERVICE_AUTH => Some(RIGHT_AUTH),
+        SERVICE_MEDIA => Some(RIGHT_MEDIA),
         _ => None,
     }
 }

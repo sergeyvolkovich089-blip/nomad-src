@@ -948,7 +948,7 @@ mod tests {
 
 /// The commands `native/build-utils.sh` builds that land in
 /// //system/binaries (`shut` needs a power grant: not in the image).
-const NATIVE_COMMANDS: &[&str] = &["ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date", "load", "tasks", "pst", "usr", "chpass"];
+const NATIVE_COMMANDS: &[&str] = &["ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date", "load", "tasks", "pst", "usr", "chpass", "salvol", "invol"];
 
 /// The native utilities (`native/utils`, SHELL.md §9.3) for the root
 /// volume's //system: each ELF with its sidecar manifest (unsigned:

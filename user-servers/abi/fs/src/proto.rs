@@ -9,18 +9,34 @@
 //! Versions only add: v1 is opcodes 1-5 and statuses 1-7, v2 opcodes
 //! 6-12 and statuses 8-13, v3 opcodes 150+ and status 14, v4 the
 //! attribute plane at 162+, v5 the event plane at 176+, v6 the media
-//! plane at 180+, v7 the handle budget (statuses 18-19, opcode 194).
+//! plane at 180+, v7 the handle budget (statuses 18-19, opcode 194), v8 the
+//! utilities' media words (MEDIA_LIST 196, FSCK 198, the `fm` badge).
 //! An older server answers a newer opcode with E_BAD_OPCODE; there is
 //! no other negotiation.
 
 /// The protocol version this schema describes.
-pub const FS_VERSION: u64 = 7;
+pub const FS_VERSION: u64 = 8;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
 /// The badge of the storage supervisor's FS sender: only it may use
-/// the media plane.
+/// the whole media plane.
 pub const FS_MEDIA_BRAND: u64 = 0x646d_7366; // tag("fsmd")
+/// The top 16 bits of a utility's own media badge (`tag << 48 | pid`,
+/// minted by the process manager for apps whose manifest grants
+/// `media`). Such a badge may use MEDIA_LIST, FORMAT and FSCK (the
+/// last two on an unmounted volume only) — never MEDIA_ARRIVE,
+/// MEDIA_REMOVE, PARTITION, MEDIA_EJECT or MEDIA_MOUNT. It is no file
+/// session: every file-plane word refuses E_PERM.
+pub const FS_MEDIA_USER_TAG: u64 = 28006; // tag("fm")
+/// FSCK levels: the structure check, the same with every page's CRC,
+/// and the allocator reconciliation on top.
+pub const FS_FSCK_STRUCTURE: u64 = 0;
+pub const FS_FSCK_PAGES: u64 = 1;
+pub const FS_FSCK_ALLOCATOR: u64 = 2;
+/// MediaRow.flags bits.
+pub const FS_ROW_MOUNTED: u64 = 1;
+pub const FS_ROW_READ_ONLY: u64 = 2;
 /// FORMAT engines.
 pub const FS_FORMAT_HLFS: u64 = 0x5346_4c48; // tag("HLFS")
 pub const FS_FORMAT_FAT: u64 = 0x54_4146; // tag("FAT")
@@ -99,13 +115,22 @@ pub const FS_OP_MEDIA_MOUNT: u64 = 188;
 /// unmounted medium and rescan it. A layout that does not fit fails
 /// with E_NOSPC before anything is written.
 pub const FS_OP_PARTITION: u64 = 190;
+/// One volume by cursor (0 first), across every medium: fills the
+/// frame, and the reply's `next` is the cursor of the next volume, 0 at
+/// the end. E_NOT_FOUND when the cursor is past the last volume.
+pub const FS_OP_MEDIA_LIST: u64 = 196;
+/// Check one volume of a medium (HLFS only; FAT and exFAT answer
+/// E_UNSUPPORTED). The volume must not be mounted (E_BUSY): the check
+/// mounts the volume itself, which replays its journal. `level` is
+/// one of FSCK_*, `partition` as in MediaRow.
+pub const FS_OP_FSCK: u64 = 198;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 6] = [super::FS_OP_MEDIA_ARRIVE, super::FS_OP_MEDIA_REMOVE, super::FS_OP_MEDIA_EJECT, super::FS_OP_FORMAT, super::FS_OP_MEDIA_MOUNT, super::FS_OP_PARTITION];
+    pub const ALL: [u64; 8] = [super::FS_OP_MEDIA_ARRIVE, super::FS_OP_MEDIA_REMOVE, super::FS_OP_MEDIA_EJECT, super::FS_OP_FORMAT, super::FS_OP_MEDIA_MOUNT, super::FS_OP_PARTITION, super::FS_OP_MEDIA_LIST, super::FS_OP_FSCK];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::FS_OP_MEDIA_ARRIVE | super::FS_OP_MEDIA_REMOVE | super::FS_OP_MEDIA_EJECT | super::FS_OP_FORMAT | super::FS_OP_MEDIA_MOUNT | super::FS_OP_PARTITION)
+        matches!(opcode, super::FS_OP_MEDIA_ARRIVE | super::FS_OP_MEDIA_REMOVE | super::FS_OP_MEDIA_EJECT | super::FS_OP_FORMAT | super::FS_OP_MEDIA_MOUNT | super::FS_OP_PARTITION | super::FS_OP_MEDIA_LIST | super::FS_OP_FSCK)
     }
 }
 
@@ -284,6 +309,143 @@ impl PartitionFrame {
             value.entries[i] = PartitionSpec::decode(item)?;
         }
         value.encoded_len()?;
+        Some(value)
+    }
+}
+
+/// One volume of one medium, by cursor.
+///
+/// Wire layout, little-endian, 96 bytes; bytes no field covers are zero:
+/// `[0..8]` `media_id`
+/// `[8..12]` `partition`
+/// `[12..16]` `flags`
+/// `[16..24]` `bytes`
+/// `[24..88]` `name`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaRow {
+    pub media_id: u64,
+    /// 0 for the whole disk, else the table slot plus one.
+    pub partition: u32,
+    /// ROW_MOUNTED, ROW_READ_ONLY.
+    pub flags: u32,
+    /// The volume's size in bytes.
+    pub bytes: u64,
+    /// The volume's name (`usb0`, `usb0.2`), NUL-padded UTF-8.
+    pub name: [u8; 64],
+}
+
+impl Default for MediaRow {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl MediaRow {
+    pub const ZERO: Self = Self { media_id: 0, partition: 0, flags: 0, bytes: 0, name: [0; 64] };
+    /// The largest encoding.
+    pub const LEN: usize = 96;
+
+    /// The bytes this value encodes to.
+    pub fn encoded_len(&self) -> Option<usize> {
+        Some(Self::LEN)
+    }
+
+    /// Writes the encoding to the front of `out`; `None` if it does not fit
+    /// or a count is out of range.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let len = self.encoded_len()?;
+        let out = out.get_mut(..len)?;
+        out.fill(0);
+        out[0..8].copy_from_slice(&self.media_id.to_le_bytes());
+        out[8..12].copy_from_slice(&self.partition.to_le_bytes());
+        out[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        out[16..24].copy_from_slice(&self.bytes.to_le_bytes());
+        out[24..88].copy_from_slice(&self.name);
+        Some(len)
+    }
+
+    /// Reads an encoding from the front of `bytes`; `None` when it is short
+    /// or a count is out of range.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut value = Self::ZERO;
+        value.media_id = u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?);
+        value.partition = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?);
+        value.flags = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?);
+        value.bytes = u64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?);
+        value.name.copy_from_slice(bytes.get(24..88)?);
+        bytes.get(..Self::LEN)?;
+        Some(value)
+    }
+}
+
+/// FSCK's answer record: the counts, then the findings.
+///
+/// Wire layout, little-endian, 4096 bytes; bytes no field covers are zero:
+/// `[0..4]` `issues`
+/// `[4..8]` `text_len`
+/// `[8..16]` `objects`
+/// `[16..24]` `pages_ok`
+/// `[24..32]` `pages_bad`
+/// `[32..40]` `unaccounted_blocks`
+/// `[64..4096]` `text`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsckFrame {
+    /// 0 when the volume is whole; else the number of findings.
+    pub issues: u32,
+    /// Bytes of `text` in use.
+    pub text_len: u32,
+    pub objects: u64,
+    pub pages_ok: u64,
+    pub pages_bad: u64,
+    pub unaccounted_blocks: u64,
+    /// The findings, one per line, UTF-8; cut at the frame's end.
+    pub text: [u8; 4032],
+}
+
+impl Default for FsckFrame {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl FsckFrame {
+    pub const ZERO: Self = Self { issues: 0, text_len: 0, objects: 0, pages_ok: 0, pages_bad: 0, unaccounted_blocks: 0, text: [0; 4032] };
+    /// The largest encoding.
+    pub const LEN: usize = 4096;
+
+    /// The bytes this value encodes to.
+    pub fn encoded_len(&self) -> Option<usize> {
+        Some(Self::LEN)
+    }
+
+    /// Writes the encoding to the front of `out`; `None` if it does not fit
+    /// or a count is out of range.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let len = self.encoded_len()?;
+        let out = out.get_mut(..len)?;
+        out.fill(0);
+        out[0..4].copy_from_slice(&self.issues.to_le_bytes());
+        out[4..8].copy_from_slice(&self.text_len.to_le_bytes());
+        out[8..16].copy_from_slice(&self.objects.to_le_bytes());
+        out[16..24].copy_from_slice(&self.pages_ok.to_le_bytes());
+        out[24..32].copy_from_slice(&self.pages_bad.to_le_bytes());
+        out[32..40].copy_from_slice(&self.unaccounted_blocks.to_le_bytes());
+        out[64..4096].copy_from_slice(&self.text);
+        Some(len)
+    }
+
+    /// Reads an encoding from the front of `bytes`; `None` when it is short
+    /// or a count is out of range.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut value = Self::ZERO;
+        value.issues = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+        value.text_len = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+        value.objects = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
+        value.pages_ok = u64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?);
+        value.pages_bad = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?);
+        value.unaccounted_blocks = u64::from_le_bytes(bytes.get(32..40)?.try_into().ok()?);
+        value.text.copy_from_slice(bytes.get(64..4096)?);
+        bytes.get(..Self::LEN)?;
         Some(value)
     }
 }
@@ -536,6 +698,95 @@ pub mod msg {
     }
 
     impl PartitionReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.media_id, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], media_id: data[2] }
+        }
+    }
+
+    /// One volume by cursor (0 first), across every medium: fills the
+    /// frame, and the reply's `next` is the cursor of the next volume, 0 at
+    /// the end. E_NOT_FOUND when the cursor is past the last volume.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MediaListRequest {
+        pub tag: u64,
+        pub cursor: u64,
+        /// A frame capability carrying [`MediaRow`].
+        pub out: u64,
+    }
+
+    impl MediaListRequest {
+        pub const OPCODE: u64 = FS_OP_MEDIA_LIST;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.cursor, 0];
+            *caps = [self.out, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], cursor: data[2], out: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MediaListReply {
+        pub tag: u64,
+        pub status: u64,
+        pub next: u64,
+    }
+
+    impl MediaListReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.next, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], next: data[2] }
+        }
+    }
+
+    /// Check one volume of a medium (HLFS only; FAT and exFAT answer
+    /// E_UNSUPPORTED). The volume must not be mounted (E_BUSY): the check
+    /// mounts the volume itself, which replays its journal. `level` is
+    /// one of FSCK_*, `partition` as in MediaRow.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FsckRequest {
+        pub tag: u64,
+        pub media_id: u64,
+        /// `partition | level << 32`.
+        pub target: u64,
+        /// A frame capability carrying [`FsckFrame`].
+        pub out: u64,
+    }
+
+    impl FsckRequest {
+        pub const OPCODE: u64 = FS_OP_FSCK;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.media_id, self.target];
+            *caps = [self.out, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], media_id: data[2], target: data[3], out: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FsckReply {
+        pub tag: u64,
+        pub status: u64,
+        pub media_id: u64,
+    }
+
+    impl FsckReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
             *data = [self.tag, self.status, self.media_id, 0];
             *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];

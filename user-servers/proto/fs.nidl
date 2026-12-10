@@ -6,17 +6,33 @@
 /// Versions only add: v1 is opcodes 1-5 and statuses 1-7, v2 opcodes
 /// 6-12 and statuses 8-13, v3 opcodes 150+ and status 14, v4 the
 /// attribute plane at 162+, v5 the event plane at 176+, v6 the media
-/// plane at 180+, v7 the handle budget (statuses 18-19, opcode 194).
+/// plane at 180+, v7 the handle budget (statuses 18-19, opcode 194), v8 the
+/// utilities' media words (MEDIA_LIST 196, FSCK 198, the `fm` badge).
 /// An older server answers a newer opcode with E_BAD_OPCODE; there is
 /// no other negotiation.
-protocol fs version 7;
+protocol fs version 8;
 prefix FS;
 out rust "abi/fs/src/proto.rs";
 out c "include/nomad/proto/fs.h";
 
 /// The badge of the storage supervisor's FS sender: only it may use
-/// the media plane.
+/// the whole media plane.
 const MEDIA_BRAND: u64 = tag("fsmd");
+/// The top 16 bits of a utility's own media badge (`tag << 48 | pid`,
+/// minted by the process manager for apps whose manifest grants
+/// `media`). Such a badge may use MEDIA_LIST, FORMAT and FSCK (the
+/// last two on an unmounted volume only) — never MEDIA_ARRIVE,
+/// MEDIA_REMOVE, PARTITION, MEDIA_EJECT or MEDIA_MOUNT. It is no file
+/// session: every file-plane word refuses E_PERM.
+const MEDIA_USER_TAG: u64 = tag("fm");
+/// FSCK levels: the structure check, the same with every page's CRC,
+/// and the allocator reconciliation on top.
+const FSCK_STRUCTURE: u64 = 0;
+const FSCK_PAGES: u64 = 1;
+const FSCK_ALLOCATOR: u64 = 2;
+/// MediaRow.flags bits.
+const ROW_MOUNTED: u64 = 1;
+const ROW_READ_ONLY: u64 = 2;
 /// FORMAT engines.
 const FORMAT_HLFS: u64 = tag("HLFS");
 const FORMAT_FAT: u64 = tag("FAT");
@@ -173,6 +189,62 @@ op PARTITION = 190 {
         /// TABLE_GPT or TABLE_MBR.
         b table: u64;
         cap0 frame: frame<PartitionFrame>;
+    }
+    reply {
+        r0 media_id: u64;
+    }
+}
+
+/// One volume of one medium, by cursor.
+struct MediaRow size 96 {
+    @0 media_id: u64;
+    /// 0 for the whole disk, else the table slot plus one.
+    @8 partition: u32;
+    /// ROW_MOUNTED, ROW_READ_ONLY.
+    @12 flags: u32;
+    /// The volume's size in bytes.
+    @16 bytes: u64;
+    /// The volume's name (`usb0`, `usb0.2`), NUL-padded UTF-8.
+    @24 name: [u8; 64];
+}
+
+/// FSCK's answer record: the counts, then the findings.
+struct FsckFrame size 4096 {
+    /// 0 when the volume is whole; else the number of findings.
+    @0 issues: u32;
+    /// Bytes of `text` in use.
+    @4 text_len: u32;
+    @8 objects: u64;
+    @16 pages_ok: u64;
+    @24 pages_bad: u64;
+    @32 unaccounted_blocks: u64;
+    /// The findings, one per line, UTF-8; cut at the frame's end.
+    @64 text: [u8; 4032];
+}
+
+/// One volume by cursor (0 first), across every medium: fills the
+/// frame, and the reply's `next` is the cursor of the next volume, 0 at
+/// the end. E_NOT_FOUND when the cursor is past the last volume.
+op MEDIA_LIST = 196 {
+    request {
+        a cursor: u64;
+        cap0 out: frame<MediaRow>;
+    }
+    reply {
+        r0 next: u64;
+    }
+}
+
+/// Check one volume of a medium (HLFS only; FAT and exFAT answer
+/// E_UNSUPPORTED). The volume must not be mounted (E_BUSY): the check
+/// mounts the volume itself, which replays its journal. `level` is
+/// one of FSCK_*, `partition` as in MediaRow.
+op FSCK = 198 {
+    request {
+        a media_id: u64;
+        /// `partition | level << 32`.
+        b target: u64;
+        cap0 out: frame<FsckFrame>;
     }
     reply {
         r0 media_id: u64;
