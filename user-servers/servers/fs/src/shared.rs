@@ -93,6 +93,12 @@ impl FsBackend for SharedBackend {
     ) -> Result<NodeId, FsError> {
         self.0.lock().rename(old_dir, old_name, new_dir, new_name, now_ms)
     }
+    fn link(&mut self, dir: NodeId, name: &str, target: NodeId, now_ms: u64) -> Result<(), FsError> {
+        self.0.lock().link(dir, name, target, now_ms)
+    }
+    fn linked(&self, node: NodeId) -> bool {
+        self.0.lock().linked(node)
+    }
     fn statvfs(&self) -> Result<StatVfs, FsError> {
         self.0.lock().statvfs()
     }

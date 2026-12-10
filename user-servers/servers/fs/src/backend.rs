@@ -346,6 +346,20 @@ pub trait FsBackend {
         Err(FsError::ReadOnly)
     }
 
+    /// Add a hard link: the name `name` in `dir` for the existing
+    /// non-directory `target` (same backing). The default is the honest
+    /// "this backing has no hard links" answer.
+    fn link(&mut self, _dir: NodeId, _name: &str, _target: NodeId, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Whether `node` still has a name after a `remove` (a hard link
+    /// survived): the core then sends no GONE. Backings without hard
+    /// links never answer yes.
+    fn linked(&self, _node: NodeId) -> bool {
+        false
+    }
+
     /// The backing's capacity facts (v3 STATVFS). The core resolves
     /// the handle's binding first, so the answer is always the
     /// mounted backing's own — a mount point answers its target's

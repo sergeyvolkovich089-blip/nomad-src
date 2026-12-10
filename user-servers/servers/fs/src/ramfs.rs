@@ -130,6 +130,12 @@ struct Node {
     /// `None` at the root — and on detached nodes, which is the point:
     /// a detached node's mutations must not dirty a tree it left.
     parent: Option<NodeId>,
+    /// How many names reference the node (files and links; a directory
+    /// has exactly one). The node detaches when the last name goes.
+    nlink: u32,
+    /// The parent directories of the names beyond the first (one entry
+    /// per extra hard link; `parent` is the first name's directory).
+    links: Vec<NodeId>,
     /// Removed while open references remained: the dentry is gone,
     /// the payload survives until the last handle closes (the release
     /// verb frees the slot only when this is set — an attached node's
@@ -185,6 +191,8 @@ impl RamFs {
                     },
                     xattrs: BTreeMap::new(),
                     parent: None,
+                    nlink: 1,
+                    links: Vec::new(),
                     detached: false,
                     ident: Cell::new([0; fs::FS_IDENT_SIZE]),
                     ident_dirty: Cell::new(true),
@@ -314,8 +322,40 @@ impl RamFs {
             let Some(slot) = self.nodes.get_mut(i) else { break };
             let Some(node) = slot.node.as_mut() else { break };
             node.ident_dirty.set(true);
-            cur = if node.detached { None } else { node.parent };
+            // A hard-linked file is named from several directories: each
+            // extra parent's chain is dirtied too (a directory has no
+            // extra parents, so the recursion is one level deep).
+            let extra = core::mem::take(&mut node.links);
+            for &p in &extra {
+                self.mark_dirty(p);
+            }
+            if let Some(node) = self.nodes.get_mut(i).and_then(|s| s.node.as_mut()) {
+                node.links = extra;
+                cur = if node.detached { None } else { node.parent };
+            } else {
+                break;
+            }
         }
+    }
+
+    /// Drops one name of `idx` that lived in `dir`: with names left the
+    /// node stays attached (its first-parent edge moves to a surviving
+    /// name); the last name detaches it.
+    fn drop_name(&mut self, idx: NodeId, dir: NodeId) -> Result<(), FsError> {
+        let node = self.live_mut(idx)?;
+        node.nlink = node.nlink.saturating_sub(1);
+        if node.nlink > 0 {
+            if let Some(at) = node.links.iter().position(|&l| l == dir) {
+                node.links.remove(at);
+            } else if !node.links.is_empty() {
+                node.parent = Some(node.links.remove(0));
+            }
+        } else {
+            node.detached = true;
+            node.parent = None;
+            node.links.clear();
+        }
+        Ok(())
     }
 
     fn node_stat(&self, idx: NodeId) -> NodeStat {
@@ -406,6 +446,8 @@ impl RamFs {
             },
             xattrs: BTreeMap::new(),
             parent: Some(dir),
+            nlink: 1,
+            links: Vec::new(),
             detached: false,
             ident: Cell::new([0; fs::FS_IDENT_SIZE]),
             ident_dirty: Cell::new(true),
@@ -641,10 +683,9 @@ impl FsBackend for RamFs {
         d.children.remove(name);
         d.version = d.version.wrapping_add(1);
         d.mtime_ms = now_ms;
-        let child = self.live_mut(idx)?;
-        child.detached = true;
-        child.parent = None;
+        self.drop_name(idx, dir)?;
         self.mark_dirty(dir);
+        self.mark_dirty(idx);
         Ok(idx)
     }
 
@@ -720,10 +761,13 @@ impl FsBackend for RamFs {
                 return Err(FsError::DirNotEmpty);
             }
         }
+        // Renaming a name onto another name of the same node (two hard
+        // links): POSIX does nothing.
+        if overwritten == Some(moved) {
+            return Ok(moved);
+        }
         if let Some(ex) = overwritten {
-            let ex_node = self.live_mut(ex)?;
-            ex_node.detached = true;
-            ex_node.parent = None;
+            self.drop_name(ex, new_dir)?;
         }
         {
             let old = self.live_mut(old_dir)?;
@@ -734,8 +778,14 @@ impl FsBackend for RamFs {
         new.version = new.version.wrapping_add(1);
         new.mtime_ms = now_ms;
         {
+            // The moved name's edge goes from the old directory to the
+            // new one (the first-parent slot or one of the extra links).
             let moved_node = self.live_mut(moved)?;
-            moved_node.parent = Some(new_dir);
+            if moved_node.parent == Some(old_dir) {
+                moved_node.parent = Some(new_dir);
+            } else if let Some(at) = moved_node.links.iter().position(|&l| l == old_dir) {
+                moved_node.links[at] = new_dir;
+            }
             moved_node.detached = false;
         }
         // Both parents' names changed (children maps mutated) — a
@@ -748,6 +798,42 @@ impl FsBackend for RamFs {
         self.mark_dirty(old_dir);
         self.mark_dirty(new_dir);
         Ok(moved)
+    }
+
+    fn link(&mut self, dir: NodeId, name: &str, target: NodeId, now_ms: u64) -> Result<(), FsError> {
+        Self::check_name(name)?;
+        let dir = self.resolve_dir(dir, 0)?;
+        {
+            let d = self.live(dir)?;
+            if d.kind != Kind::Dir {
+                return Err(FsError::NotDir);
+            }
+            if d.children.contains_key(name) {
+                return Err(FsError::Exists);
+            }
+            let t = self.live(target)?;
+            if t.kind == Kind::Dir {
+                return Err(FsError::NotFile);
+            }
+            if t.detached {
+                return Err(FsError::NoFile);
+            }
+        }
+        let d = self.live_mut(dir)?;
+        d.children.insert(String::from(name), target);
+        d.version = d.version.wrapping_add(1);
+        d.mtime_ms = now_ms;
+        let t = self.live_mut(target)?;
+        t.nlink = t.nlink.saturating_add(1);
+        t.links.push(dir);
+        t.attrs.ctime = stamp(now_ms);
+        self.mark_dirty(dir);
+        self.mark_dirty(target);
+        Ok(())
+    }
+
+    fn linked(&self, node: NodeId) -> bool {
+        self.nodes.get(node).and_then(|s| s.node.as_ref()).is_some_and(|n| n.nlink > 0 && !n.detached)
     }
 
     fn statvfs(&self) -> Result<StatVfs, FsError> {
@@ -782,7 +868,7 @@ impl FsBackend for RamFs {
             Kind::Dir => 2 + n.children.values().filter(|&&c| {
                 self.nodes.get(c).and_then(|s| s.node.as_ref()).is_some_and(|cn| cn.kind == Kind::Dir)
             }).count() as u64,
-            _ => 1,
+            _ => u64::from(n.nlink),
         };
         Some(AttrRow {
             mode: kind_bits | n.attrs.mode as u64,
@@ -993,6 +1079,42 @@ use super::*;
         assert_eq!(fs.xattr_set(f, "bad/name", b"x", 0, 6), Err(FsError::BadPath));
         let huge = [0u8; FS_XATTR_MAX_VALUE + 1];
         assert_eq!(fs.xattr_set(f, "user.huge", &huge, 0, 6), Err(FsError::BadPath));
+    }
+
+    #[test]
+    fn hard_links_share_the_node_until_the_last_name_goes() {
+        let mut fs = RamFs::new();
+        let root = fs.root();
+        let a = fs.create(root, "a", Kind::Dir, "u", 1).unwrap();
+        let b = fs.create(root, "b", Kind::Dir, "u", 1).unwrap();
+        let f = fs.create(a, "f", Kind::File, "u", 1).unwrap();
+        fs.write(f, 0, b"one", 2).unwrap();
+        fs.link(b, "g", f, 3).unwrap();
+        assert_eq!(fs.lookup(b, "g").unwrap(), f);
+        assert_eq!(fs.attr_row(f).unwrap().nlink, 2);
+        assert_eq!(fs.link(b, "g", f, 3), Err(FsError::Exists));
+        assert_eq!(fs.link(root, "d", a, 3), Err(FsError::NotFile), "no hard link to a directory");
+        // A write through one name moves both directories' idents.
+        let (ia, ib) = (fs.stat(a).unwrap().ident, fs.stat(b).unwrap().ident);
+        fs.write(f, 0, b"two", 4).unwrap();
+        assert_ne!(fs.stat(a).unwrap().ident, ia);
+        assert_ne!(fs.stat(b).unwrap().ident, ib);
+        // Renaming one name onto the other is a no-op.
+        assert_eq!(fs.rename(a, "f", b, "g", 5).unwrap(), f);
+        assert_eq!(fs.lookup(a, "f").unwrap(), f);
+        // Removing one name leaves the payload and the other name.
+        fs.remove(a, "f", 6).unwrap();
+        assert!(fs.linked(f));
+        assert_eq!(fs.attr_row(f).unwrap().nlink, 1);
+        let mut buf = [0u8; 3];
+        fs.read(f, 0, &mut buf).unwrap();
+        assert_eq!(&buf, b"two");
+        // The surviving name's directory is the parent now.
+        fs.rename(b, "g", a, "h", 7).unwrap();
+        assert_eq!(fs.lookup(a, "h").unwrap(), f);
+        fs.remove(a, "h", 8).unwrap();
+        assert!(!fs.linked(f), "the last name detached it");
+        assert_eq!(fs.link(b, "x", f, 9), Err(FsError::NoFile));
     }
 
     #[test]

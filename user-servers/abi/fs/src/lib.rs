@@ -181,6 +181,12 @@ pub const FS_OP_MOUNT: u64 = 22;
 /// frame. `E_NOT_FOUND` for a binding the session did not make,
 /// `E_BUSY` while it holds a handle through that binding.
 pub const FS_OP_UMOUNT: u64 = 23;
+/// `LINK` (2026-12-11): a hard link. `handle` is the existing file,
+/// `offset` the directory handle that gets the new name, the name rides
+/// caps[0]'s frame (one NUL-terminated component). Same backing only
+/// (`E_UNSUPPORTED` across volumes and on backings without links), a
+/// directory source is `E_NOT_FILE`.
+pub const FS_OP_LINK: u64 = 24;
 /// `READ_WINDOW`: the mmap plane — the reply's caps[0] carries a
 /// read-only sub-window cap covering `[offset, offset+window_len)`
 /// instead of copying bytes into a frame; `0` + `VOID_CAP` is EOF.
@@ -1317,7 +1323,7 @@ impl Request {
         is_media_opcode(self.opcode) || matches!(
             self.opcode,
             FS_OP_OPEN | FS_OP_READ | FS_OP_WRITE | FS_OP_WRITE_BUF | FS_OP_CLOSE | FS_OP_OPEN_BUF
-                | FS_OP_WALK | FS_OP_STAT | FS_OP_READDIR | FS_OP_CREATE | FS_OP_REMOVE | FS_OP_MOUNT | FS_OP_UMOUNT
+                | FS_OP_WALK | FS_OP_STAT | FS_OP_READDIR | FS_OP_CREATE | FS_OP_REMOVE | FS_OP_MOUNT | FS_OP_UMOUNT | FS_OP_LINK
                 | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_BATCH
                 | FS_OP_OPENAT | FS_OP_RENAME | FS_OP_TRUNCATE | FS_OP_DUP
                 | FS_OP_FSYNC | FS_OP_STATVFS
@@ -1398,7 +1404,7 @@ impl Request {
                 }
                 Ok(())
             }
-            FS_OP_EVENTS | FS_OP_MOUNT | FS_OP_UMOUNT => {
+            FS_OP_EVENTS | FS_OP_MOUNT | FS_OP_UMOUNT | FS_OP_LINK => {
                 if self.frame_cap == VOID_CAP {
                     return Err(FS_E_BOUNDS);
                 }

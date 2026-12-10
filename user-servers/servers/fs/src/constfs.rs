@@ -256,6 +256,10 @@ impl ConstFs {
 }
 
 impl FsBackend for ConstFs {
+    fn link(&mut self, _dir: NodeId, _name: &str, _target: NodeId, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
     fn root(&self) -> NodeId {
         0
     }

@@ -115,8 +115,8 @@ Nomad — нативная capability-ОС с моделью боксов (в д
   - [x] Опкоды `FS_OP_MOUNT`=22 / `FS_OP_UMOUNT`=23 в `abi/fs/src/lib.rs` (путь цели в кадре; C-заголовок файловой плоскости пока рукописный — без них).
   - [x] *(2026-12-11, host-тест; на стенде не проверено; bind только поверх существующего видимого каталога, UMOUNT только своих привязок.)* Реализовать в `servers/fs/src/server.rs` (`Vfs::mount`/`umount`): при первом `MOUNT` клонировать `Vfs::ns` в `session.namespace` (изолированное пространство имён бокса), с защитой `/`, `//system/configs/fs.db` и проверкой `FS_E_BUSY`.
 - [ ] **4.3 Жёсткие ссылки (`FS_OP_LINK`):**
-  - [ ] Добавить `FS_OP_LINK` в `abi/fs/src/lib.rs`, `FsBackend::link` (дефолт `Unsupported` для `HlfsBackend`/`HadrisBackend`, `ReadOnly` для `ConstFs`) и проброс в `SharedBackend`.
-  - [ ] В `servers/fs/src/ramfs.rs`: добавить `nlink` и мульти-родительский учёт для `mark_dirty`, ставить `detached = true` только при `nlink == 0`, починить no-op `rename` на тот же `NodeId`, отдавать честный `nlink` в `attr_row`, в `Vfs::remove_entry` слать `FS_EVT_GONE` только при `nlink == 0`.
+  - [x] *(2026-12-11, host-тесты + QEMU гость a; `FS_OP_LINK`=24: handle=файл, offset=каталог-приёмник, имя в кадре; libposix/C-заголовок не подключены.)* Добавить `FS_OP_LINK` в `abi/fs/src/lib.rs`, `FsBackend::link` (дефолт `Unsupported` для `HlfsBackend`/`HadrisBackend`, `ReadOnly` для `ConstFs`) и проброс в `SharedBackend`.
+  - [x] В `servers/fs/src/ramfs.rs`: добавить `nlink` и мульти-родительский учёт для `mark_dirty`, ставить `detached = true` только при `nlink == 0`, починить no-op `rename` на тот же `NodeId`, отдавать честный `nlink` в `attr_row`, в `Vfs::remove_entry` слать `FS_EVT_GONE` только при `nlink == 0`.
 
 #### Фаза 5. Общие примитивы ядра (box-agnostic)
 - [ ] **5.1 `SYS_IRQ_BIND` на IPC-канал:**

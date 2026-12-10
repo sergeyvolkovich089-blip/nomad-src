@@ -1835,7 +1835,43 @@ impl Vfs {
         // payload's survival under open references is the unlink
         // discipline, not the watcher's concern).
         self.record_event(backend, parent, parent_generation, FS_EVT_REMOVE, &name);
-        self.record_event(backend, node, 0, FS_EVT_GONE, "");
+        // A hard link that outlives the name keeps the node alive: its
+        // watchers hear nothing more.
+        if !self.backends[backend].linked(node) {
+            self.record_event(backend, node, 0, FS_EVT_GONE, "");
+        }
+        Ok(())
+    }
+
+    /// `LINK`: the file `src` gets a second name `name` in directory
+    /// `dir` (both handles of the session, one backing).
+    pub fn link(&mut self, brand: u64, src: u64, dir: u64, name: &str, now_ms: u64) -> Result<(), u64> {
+        if self.read_only {
+            return Err(FS_E_READ_ONLY);
+        }
+        if !fs::valid_component(name) || name == FORK_DIR {
+            return Err(FS_E_BAD_PATH);
+        }
+        if self.session(brand)?.rights & R_CREATE == 0 {
+            return Err(FS_E_PERM);
+        }
+        let (backend, node) = {
+            let f = self.fid(brand, src)?;
+            (f.backend, f.node)
+        };
+        let (d_backend, d_node, d_generation) = {
+            let f = self.directory_fid(brand, dir)?;
+            (f.backend, f.node, f.generation)
+        };
+        if backend != d_backend {
+            return Err(fs::FS_E_UNSUPPORTED);
+        }
+        if self.backends[backend].stat_brief(node).is_some_and(|s| s.kind == Kind::Dir) {
+            return Err(fs::FS_E_NOT_FILE);
+        }
+        self.check_name(brand, backend, d_node, name, fs::FS_E_EXISTS)?;
+        self.backends[backend].link(d_node, name, node, now_ms).map_err(|e| e.status())?;
+        self.record_event(backend, d_node, d_generation, FS_EVT_CREATE, name);
         Ok(())
     }
 

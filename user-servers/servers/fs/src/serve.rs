@@ -607,6 +607,16 @@ impl<K: KernelSeam> FsServer<K> {
             // v3 — the POSIX primitives row (docs/fs-abi-v2.md §11):
             // the same frame plumbing, six more shapes.
             FS_OP_OPENAT => self.op_openat(req.tag, brand, req.handle, req.frame_cap),
+            fs::FS_OP_LINK => {
+                let name = match self.frame_name(req.frame_cap) {
+                    Ok(name) => name,
+                    Err(status) => return Reply::err(req.tag, status),
+                };
+                match self.vfs.link(brand, req.handle, req.offset, &name, now_ms) {
+                    Ok(()) => Reply::ok(req.tag, 0, 0),
+                    Err(e) => Reply::err(req.tag, e),
+                }
+            }
             fs::FS_OP_MOUNT | fs::FS_OP_UMOUNT => {
                 let target = match self.frame_path(req.frame_cap) {
                     Ok(target) => target,
@@ -3701,6 +3711,31 @@ mod tests {
         assert_eq!(r.status, fs::FS_OK);
         let r = call(&mut srv, brand, [FS_OP_REMOVE, 10, r.result0, 0], [VOID_CAP; 4]);
         assert_eq!(r.status, fs::FS_E_BAD_PATH, "the namespace outranks the backing");
+    }
+
+    #[test]
+    fn link_adds_a_name_and_refuses_directories_and_other_volumes() {
+        let mut srv = world();
+        srv.vfs.seed("/data/f.txt", b"data", 1).unwrap();
+        srv.vfs.seed("/other/g.txt", b"other", 1).unwrap();
+        let file = open_inline(&mut srv, 7, "/data/f.txt").result0;
+        let data = open_inline(&mut srv, 7, "/data").result0;
+        let other = open_inline(&mut srv, 7, "/other").result0;
+        let link = |srv: &mut FsServer<FakeKernel>, src: u64, dir: u64, name: &str| {
+            let mut text = name.as_bytes().to_vec();
+            text.push(0);
+            let frame = srv.kernel.frame(&text);
+            call(srv, 7, [fs::FS_OP_LINK, 6, src, dir], [frame, VOID_CAP, VOID_CAP, VOID_CAP]).status
+        };
+        assert_eq!(link(&mut srv, file, other, "f2.txt"), fs::FS_OK);
+        assert_eq!(read_all(&mut srv, "/other/f2.txt"), b"data");
+        assert_eq!(link(&mut srv, file, other, "f2.txt"), fs::FS_E_EXISTS);
+        assert_eq!(link(&mut srv, data, other, "d"), fs::FS_E_NOT_FILE);
+        assert_eq!(link(&mut srv, file, other, "bad/name"), fs::FS_E_BAD_PATH);
+        // The first name goes; the file lives on under the second.
+        let removed = open_inline(&mut srv, 7, "/data/f.txt").result0;
+        assert_eq!(call(&mut srv, 7, [FS_OP_REMOVE, 7, removed, 0], [VOID_CAP; 4]).status, fs::FS_OK);
+        assert_eq!(read_all(&mut srv, "/other/f2.txt"), b"data");
     }
 
     #[test]
