@@ -456,6 +456,18 @@ static int kill_program(void *ctx, long pid) {
     return status == 0 ? 0 : -1;
 }
 
+/* sigp's hook: PM_OP_SIGNAL over the same door and the same brand scope. */
+static int signal_program(void *ctx, long pid, int sig) {
+    (void)ctx;
+    struct nm_pm pm;
+    if (nm_pm_open(&pm, PM_SESSION_VA) != 0)
+        return -1;
+    uint64_t reply[2];
+    int64_t status = nm_pm_call(&pm, NM_PM_OP_SIGNAL, (uint64_t)pid, (uint64_t)sig, reply);
+    nm_pm_close(&pm);
+    return status == 0 ? 0 : -1;
+}
+
 /* Returns when the user leaves the shell ("exit"). */
 static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user) {
     static struct shell s;
@@ -475,6 +487,7 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
                               .is_dir = is_dir,
                               .ctx = &s,
                               .kill = kill_program,
+                              .signal = signal_program,
                               .is_file = is_file,
                               .read_text = read_text});
     present(sc, 0, sc->back.height);

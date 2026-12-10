@@ -83,6 +83,9 @@ struct nsh_ops {
     /* Stops a program this shell started (kill builtin): 0, or -1 when
      * no such program of ours runs. NULL: kill is unavailable. */
     int (*kill)(void *ctx, long pid);
+    /* Sends a signal to a program this shell started (sigp builtin): 0,
+     * or -1 when no such program of ours runs. NULL: sigp is unavailable. */
+    int (*signal)(void *ctx, long pid, int sig);
     /* Says whether path is a regular file (nsh_resolve uses it); NULL:
      * a bare name never resolves. */
     bool (*is_file)(void *ctx, const char *path);

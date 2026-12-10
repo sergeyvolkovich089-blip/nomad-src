@@ -270,6 +270,63 @@ static int b_kill(struct nsh *sh, int argc, char *const *argv) {
     return status;
 }
 
+/* The signals sigp names (the numbers the process manager speaks). */
+static const struct {
+    const char *name;
+    int number;
+} SIGNALS[] = {
+    {"HUP", 1}, {"INT", 2}, {"QUIT", 3}, {"KILL", 9}, {"USR1", 10},
+    {"USR2", 12}, {"TERM", 15}, {"CONT", 18}, {"STOP", 19},
+};
+
+/* "9", "KILL" or "SIGKILL" -> the number (0 is the existence probe),
+ * or -1. */
+static int signal_number(const char *s) {
+    if (s[0] >= '0' && s[0] <= '9') {
+        char *end;
+        long v = strtol(s, &end, 10);
+        return *end == 0 && v >= 0 && v <= 127 ? (int)v : -1;
+    }
+    if (strncmp(s, "SIG", 3) == 0)
+        s += 3;
+    for (size_t i = 0; i < sizeof SIGNALS / sizeof SIGNALS[0]; i++)
+        if (strcmp(s, SIGNALS[i].name) == 0)
+            return SIGNALS[i].number;
+    return -1;
+}
+
+/* sigp: send a signal to programs this shell started. A program only
+ * sees the ones its runtime delivers (a POSIX-box program at its poll
+ * points); KILL stops any of them, 0 only checks that it still runs. */
+static int b_sigp(struct nsh *sh, int argc, char *const *argv) {
+    if (argc < 3) {
+        pad_text(sh->out, PAD_ERROR, "usage: sigp SIGNAL pid... (a number or HUP INT QUIT KILL USR1 USR2 TERM CONT STOP)");
+        return 2;
+    }
+    if (!sh->ops.signal) {
+        pad_text(sh->out, PAD_ERROR, "sigp: not available here");
+        return 1;
+    }
+    int sig = signal_number(argv[1]);
+    if (sig < 0) {
+        pad_text(sh->out, PAD_ERROR, "sigp: %s: not a signal", argv[1]);
+        return 2;
+    }
+    int status = 0;
+    for (int i = 2; i < argc; i++) {
+        char *end;
+        long pid = strtol(argv[i], &end, 10);
+        if (argv[i][0] == 0 || *end != 0 || pid <= 0) {
+            pad_text(sh->out, PAD_ERROR, "sigp: %s: not a pid", argv[i]);
+            status = 2;
+        } else if (sh->ops.signal(sh->ops.ctx, pid, sig) != 0) {
+            pad_text(sh->out, PAD_ERROR, "sigp: %ld: no program of this shell", pid);
+            status = 1;
+        }
+    }
+    return status;
+}
+
 /* path: the command search list.
  *   path              show it, one directory per line, in search order
  *   path add DIR...   append (a directory already listed stays put)
@@ -594,6 +651,7 @@ static const struct builtin BUILTINS[] = {
     {"help", "list the builtins", b_help},
     {"kill", "stop programs this shell started (pids from tasks)", b_kill},
     {"path", "show or change where commands are looked up", b_path},
+    {"sigp", "send a signal to programs this shell started", b_sigp},
     {"source", "run the commands of a script file", b_source},
     {"wd", "show or set the working directory", b_wd},
 };

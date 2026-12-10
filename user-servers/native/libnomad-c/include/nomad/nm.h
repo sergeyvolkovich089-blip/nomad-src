@@ -118,6 +118,7 @@ int nm_session_call(struct nm_session *s, const uint64_t data[4], const uint64_t
 
 #define NM_PM_BRAND NM_TAG('p', 's', 'r', 'v')
 #define NM_PM_OP_KILL UINT64_C(2)
+#define NM_PM_OP_SIGNAL UINT64_C(7) /* arg = pid, arg2 = signal; 0 probes, 9 kills */
 #define NM_PM_OP_LIST UINT64_C(14)
 #define NM_PM_OP_INFO UINT64_C(15)
 #define NM_PM_LIST_ALIVE (UINT64_C(1) << 32)

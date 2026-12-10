@@ -678,6 +678,40 @@ static void test_nsh_kill(void) {
     CHECK(nsh_line(&sh, "kill 4097") == 1);
 }
 
+static long g_sig_pid;
+static int g_sig;
+
+static int fake_signal(void *ctx, long pid, int sig) {
+    (void)ctx;
+    if (pid != 4097)
+        return -1;
+    g_sig_pid = pid;
+    g_sig = sig;
+    return 0;
+}
+
+static void test_nsh_sigp(void) {
+    struct buf b;
+    struct pad out;
+    pad_open_text(&out, sink_of(&b));
+    struct nsh sh;
+    nsh_init(&sh, &out, (struct nsh_ops){.signal = fake_signal});
+    CHECK(nsh_line(&sh, "sigp TERM 4097") == 0 && g_sig_pid == 4097 && g_sig == 15);
+    CHECK(nsh_line(&sh, "sigp SIGKILL 4097") == 0 && g_sig == 9);
+    CHECK(nsh_line(&sh, "sigp 0 4097") == 0 && g_sig == 0);
+    CHECK(nsh_line(&sh, "sigp 10 4097") == 0 && g_sig == 10);
+    CHECK(nsh_line(&sh, "sigp TERM 12") == 1);
+    CHECK_STR(b.s, "sigp: 12: no program of this shell\n");
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "sigp BOGUS 4097") == 2);
+    CHECK_STR(b.s, "sigp: BOGUS: not a signal\n");
+    CHECK(nsh_line(&sh, "sigp 200 4097") == 2);
+    CHECK(nsh_line(&sh, "sigp TERM x1") == 2);
+    CHECK(nsh_line(&sh, "sigp TERM") == 2);
+    nsh_init(&sh, &out, (struct nsh_ops){0});
+    CHECK(nsh_line(&sh, "sigp TERM 4097") == 1);
+}
+
 static void test_keymap(void) {
     struct lw_keys k;
     lw_keys_init(&k);
@@ -746,6 +780,7 @@ int main(void) {
     test_nsh_path();
     test_nsh_run();
     test_nsh_kill();
+    test_nsh_sigp();
     test_nsh_search();
     test_nsh_env();
     printf("%d checks, %d failed\n", checks, failures);
