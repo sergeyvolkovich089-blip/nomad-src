@@ -140,7 +140,12 @@ pub struct KernelChannel {
     /// очередь хендла сна и бейдж. Каждая успешная доставка и close
     /// будят её бейджем — приёмник ждёт много источников на одном
     /// хендле (wait-any) вместо опроса `IPC_TRY_RECV`.
-    notify: Mutex<Option<(WaitQueueId, usize)>>,
+    ///
+    /// Два слова-атомика вместо лока (2026-12-11): доставку зовёт IRQ-путь
+    /// (привязка линии к каналу), которому нельзя спать на локе, занятом
+    /// прерванным кодом. `notify_qid` = индекс очереди + 1 (0 — не привязано).
+    notify_qid: core::sync::atomic::AtomicUsize,
+    notify_badge: core::sync::atomic::AtomicUsize,
 }
 
 /// Исход [`KernelChannel::push_guarded`].
@@ -240,12 +245,24 @@ impl KernelChannel {
 
     /// Привязать/снять нотификацию приёмника (повторная — перезапись).
     pub fn set_notify(&self, target: Option<(WaitQueueId, usize)>) {
-        *self.notify.lock() = target;
+        use core::sync::atomic::Ordering::{Acquire, Release};
+        match target {
+            Some((qid, badge)) => {
+                self.notify_badge.store(badge, Release);
+                self.notify_qid.store(qid.0 + 1, Release);
+            }
+            None => self.notify_qid.store(0, Release),
+        }
+        let _ = Acquire;
     }
 
     /// Текущая нотификация: кого будить после доставки/close.
     pub fn notify_target(&self) -> Option<(WaitQueueId, usize)> {
-        *self.notify.lock()
+        use core::sync::atomic::Ordering::Acquire;
+        match self.notify_qid.load(Acquire) {
+            0 => None,
+            q => Some((WaitQueueId(q - 1), self.notify_badge.load(Acquire))),
+        }
     }
 
     /// Пометить слот мёртвым (шаг teardown ДО дренажа): отправители в
@@ -368,7 +385,8 @@ impl ChannelTable {
             recv_q,
             closed: core::sync::atomic::AtomicBool::new(false),
             revoked: core::sync::atomic::AtomicBool::new(false),
-            notify: Mutex::new(None),
+            notify_qid: core::sync::atomic::AtomicUsize::new(0),
+            notify_badge: core::sync::atomic::AtomicUsize::new(0),
         }));
         Ok(Self::channel_object_id_at(index, slot.generation))
     }

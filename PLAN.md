@@ -119,11 +119,12 @@ Nomad — нативная capability-ОС с моделью боксов (в д
   - [x] В `servers/fs/src/ramfs.rs`: добавить `nlink` и мульти-родительский учёт для `mark_dirty`, ставить `detached = true` только при `nlink == 0`, починить no-op `rename` на тот же `NodeId`, отдавать честный `nlink` в `attr_row`, в `Vfs::remove_entry` слать `FS_EVT_GONE` только при `nlink == 0`.
 
 #### Фаза 5. Общие примитивы ядра (box-agnostic)
-- [ ] **5.1 `SYS_IRQ_BIND` на IPC-канал:**
-  - [ ] Перевести `IrqBinding` (`kernel/impl/task/src/notification.rs`) на `system_types::task::NotifyTarget`.
-  - [ ] Использовать `resolve_notify_target_in_process` в `Syscall::irq_bind` (`kernel/impl/system_impl/src/sleep.rs`), проверяя живость канала.
-  - [ ] Добавить IRQ-безопасные `try_get` / `try_notify_target` (на `try_lock`) в `ChannelTable`, в `IrqNotify::on_irq` (`kernel/impl/kernel/src/boot.rs:1538-1564`) доставлять `Message::plain(irq, badge)`, будить `recv_q` и цепочку `notify_target()`.
-  - [ ] Добавить host-тесты в `kernel/impl/system_impl/src/tests_step25.rs`.
+- [x] **5.1 `SYS_IRQ_BIND` на IPC-канал:**
+  - [x] Перевести `IrqBinding` (`kernel/impl/task/src/notification.rs`) на `system_types::task::NotifyTarget`.
+  - [x] Использовать `resolve_notify_target_in_process` в `Syscall::irq_bind` (`kernel/impl/system_impl/src/sleep.rs`), проверяя живость канала.
+  - [x] Добавить IRQ-безопасные `try_get` / `try_notify_target` (на `try_lock`) в `ChannelTable`, в `IrqNotify::on_irq` (`kernel/impl/kernel/src/boot.rs:1538-1564`) доставлять `Message::plain(irq, badge)`, будить `recv_q` и цепочку `notify_target()`.
+  - [x] Добавить host-тесты в `kernel/impl/system_impl/src/tests_step25.rs`.
+  - *(2026-12-11: вместо `NotifyTarget` привязка хранит `IrqTarget::{Sleep, Channel(Arc<KernelChannel>)}` — IRQ-путь не берёт слот-лок таблицы каналов и не клонирует `Arc`; нотификация приёмника канала стала двумя атомиками (раньше Mutex). Host-тесты + QEMU гость a; на реальном IRQ-под-нагрузкой не проверено. Потребители (srv-net/drv-nic) пока на старом пути.)*
 - [ ] **5.2 `SYS_TASK_INTERRUPT` (отмена блокирующих ожиданий для любого бокса):**
   - [ ] Добавить сисколл на базе `NotificationTable::cancel_wait` + `try_wake` + `INTR_BADGE`, плюс проверку флага отмены перед авто-перезапуском `IPC_RECV`/`IPC_SEND` в `kernel/impl/kernel/src/dispatcher.rs:401-410`.
 

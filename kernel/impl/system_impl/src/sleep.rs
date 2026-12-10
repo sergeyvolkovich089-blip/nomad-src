@@ -167,6 +167,15 @@ impl<'a, A: Arch> Syscall<'a, A> {
     ) -> Result<usize, SysError> {
         let irq_kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let sync_kind = CapKind::from_arg(args[3]).ok_or(SysError::BadArgument)?;
+        // Цель — IPC-канал (2026-12-11): линия кладёт в него сообщение
+        // `(irq, badge)`; нужно право отправки (`WRITE`) на канале.
+        if system_types::task::cap_handle_type(args[2]) == system_types::kobject::ChannelKObj::OBJID {
+            let irq_object = self.resolve_cap_object::<IRQKObj>(ctx, args[0], irq_kind, Rights::WRITE)?;
+            let irq = irq_from_object_id(irq_object).ok_or(SysError::BadCapHandle(args[0]))?;
+            let channel = self.resolve_channel_for_irq(ctx, args[2], sync_kind)?;
+            self.nt.bind_irq_channel(irq, channel, args[4])?;
+            return Ok(0);
+        }
         let (irq_object, sync_object) = self.procs.with_process_ref(ctx.proc, |p| {
             let irq = resolve_in_process::<A, IRQKObj>(p, args[0], irq_kind, Rights::WRITE)?;
             let sync = resolve_in_process::<A, SyncKObj>(p, args[2], sync_kind, Rights::WAIT)?;
@@ -577,6 +586,62 @@ mod tests {
         let popped = c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap();
         assert_eq!(popped.id, c.task);
         assert_eq!(popped.badge, 1 << 5, "бейдж привязки доехал до разбуженного");
+    }
+
+    /// 2026-12-11: линия, привязанная к IPC-каналу, кладёт в него
+    /// сообщение `(irq, badge)`, будит нотификацию приёмника и после
+    /// UNBIND молчит; отправительского права на канале не хватить нельзя.
+    #[test]
+    fn irq_bind_to_a_channel_delivers_messages_and_wakes_the_notify_handle() {
+        use crate::dispatch::SyscallFlow;
+        use crate::mock::frame;
+        let c = crate::mock::setup_with(8);
+        let irq_handle = seed_owned_irq(&c, IrqId::new(2));
+        let chan = ok(&c, abi::SYS_IPC_CHANNEL_CREATE, [4, 0, 0, 0, 0, 0]);
+        let s = new_handle(&c);
+        ok(&c, abi::SYS_IPC_CHANNEL_NOTIFY, [chan, abi::CAP_KIND_OWNED, s, abi::CAP_KIND_OWNED, 0b10, 0]);
+        assert_eq!(
+            ok(&c, abi::SYS_SLEEP_WAIT, [s, abi::CAP_KIND_OWNED, abi::SLEEP_DEADLINE_FOREVER, 0, 0, 0]),
+            0b10,
+            "привязка нотификации будит сразу"
+        );
+        assert_eq!(
+            ok(&c, abi::SYS_IRQ_BIND, [irq_handle, abi::CAP_KIND_OWNED, chan, abi::CAP_KIND_OWNED, 0x77, 0]),
+            0
+        );
+        let handler = c.env.nt.irq_handler(&c.env.reg, c.env.me, &c.env.queue);
+        assert_eq!(handler.on_irq(IrqId::new(2)), IrqResult::Handled);
+        assert_eq!(
+            ok(&c, abi::SYS_SLEEP_WAIT, [s, abi::CAP_KIND_OWNED, abi::SLEEP_DEADLINE_FOREVER, 0, 0, 0]),
+            0b10,
+            "срабатывание линии разбудило нотификацию канала"
+        );
+        let sc = c.env.syscall();
+        let ctx = c.env.ctx(c.task, c.pid);
+        let mut f = frame(abi::SYS_IPC_TRY_RECV, [chan, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert_eq!(sc.dispatch(&ctx, &mut f, &mut c.env.queue.lock()), SyscallFlow::Returned);
+        assert_eq!((f.result, f.aux), (2, 0x77), "значение — номер линии, бейдж — привязки");
+        // После UNBIND линия не пишет в канал.
+        ok(&c, abi::SYS_IRQ_UNBIND, [irq_handle, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert_eq!(handler.on_irq(IrqId::new(2)), IrqResult::NotMine);
+        assert_eq!(
+            err(&c, abi::SYS_IPC_TRY_RECV, [chan, abi::CAP_KIND_OWNED, 0, 0, 0, 0]),
+            code::IPC_WOULD_BLOCK
+        );
+    }
+
+    /// Канал без права отправки (`READ` only) к линии не привязать.
+    #[test]
+    fn irq_bind_to_a_channel_needs_the_send_right() {
+        use system_types::capability::Rights;
+        let c = crate::mock::setup_with(8);
+        let irq_handle = seed_owned_irq(&c, IrqId::new(1));
+        let chan = ok(&c, abi::SYS_IPC_CHANNEL_CREATE, [4, 0, 0, 0, 0, 0]);
+        let reader = ok(&c, abi::SYS_CAP_MINT, [chan, abi::CAP_KIND_OWNED, Rights::READ.bits() as usize, 0, 0, 0]);
+        assert_eq!(
+            err(&c, abi::SYS_IRQ_BIND, [irq_handle, abi::CAP_KIND_OWNED, reader, abi::CAP_KIND_REF, 1, 0]),
+            code::CAP_RIGHTS_MISMATCH
+        );
     }
 
     #[test]

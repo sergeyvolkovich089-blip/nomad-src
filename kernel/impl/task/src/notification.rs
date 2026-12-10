@@ -149,10 +149,20 @@ unsafe impl<A: Arch> Sync for WaitQueueState<A> where A::Context: Send + Sync {}
 unsafe impl<A: Arch> Send for PiState<A> where A::Context: Send {}
 unsafe impl<A: Arch> Sync for PiState<A> where A::Context: Send + Sync {}
 
-/// Привязка IRQ-линии к очереди: сигнал линии = signal(qid, badge).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Куда идёт сигнал линии.
+pub enum IrqTarget {
+    /// Хендл сна: signal(qid, badge).
+    Sleep(WaitQueueId),
+    /// IPC-канал: сообщение `(irq, badge)` + пробуждение получателя и
+    /// нотификации приёмника. Привязка держит `Arc` канала — IRQ-путь
+    /// не берёт ни слот-лок таблицы каналов, ни `Arc::clone`, а канал не
+    /// освободится под обработчиком.
+    Channel(alloc::sync::Arc<system_types::channel::KernelChannel>),
+}
+
+/// Привязка IRQ-линии: сигнал линии доставляется в цель с бейджем.
 pub struct IrqBinding {
-    pub qid: WaitQueueId,
+    pub target: IrqTarget,
     pub badge: usize,
 }
 
@@ -983,14 +993,34 @@ impl<A: Arch> NotificationTable<A> {
             .irq_bindings
             .get(irq.as_u32() as usize)
             .ok_or(NotifyError::NoBinding(irq))?;
-        *slot.lock() = Some(IrqBinding { qid, badge });
+        *slot.lock() = Some(IrqBinding { target: IrqTarget::Sleep(qid), badge });
+        Ok(())
+    }
+
+    /// Привязать IRQ-линию к IPC-каналу: каждое срабатывание кладёт в
+    /// канал сообщение `Message::plain(irq, badge)` и будит получателя
+    /// (и нотификацию приёмника). Полное кольцо — срабатывание
+    /// сливается с уже ждущими (потери нет: приёмник дочитывает канал).
+    pub fn bind_irq_channel(
+        &self,
+        irq: IrqId,
+        channel: alloc::sync::Arc<system_types::channel::KernelChannel>,
+        badge: usize,
+    ) -> Result<(), NotifyError> {
+        let slot = self
+            .irq_bindings
+            .get(irq.as_u32() as usize)
+            .ok_or(NotifyError::NoBinding(irq))?;
+        let old = slot.lock().replace(IrqBinding { target: IrqTarget::Channel(channel), badge });
+        drop(old); // последний Arc уходит здесь, вне лока и вне IRQ
         Ok(())
     }
 
     /// Отвязать IRQ-линию.
     pub fn unbind_irq(&self, irq: IrqId) {
         if let Some(slot) = self.irq_bindings.get(irq.as_u32() as usize) {
-            *slot.lock() = None;
+            let old = slot.lock().take();
+            drop(old);
         }
     }
 
@@ -1003,17 +1033,50 @@ impl<A: Arch> NotificationTable<A> {
         local_cpu: CpuId,
         local_q: &mut impl crate::ReadyQueueOps,
     ) -> Result<SignalReport, NotifyError> {
-        let binding = *self
+        let slot = self
             .irq_bindings
             .get(irq.as_u32() as usize)
-            .ok_or(NotifyError::NoBinding(irq))?
-            .lock();
-
-        let Some(b) = binding else {
+            .ok_or(NotifyError::NoBinding(irq))?;
+        // IRQ-путь: лок привязки — try (его держит bind/unbind в обычном
+        // контексте на этом же ядре; ждать его в прерывании нельзя).
+        // Короткий ограниченный спин на другом ядре; не взяли — сигнал
+        // считается слитым (привязку как раз меняют).
+        let mut guard = None;
+        for _ in 0..1024 {
+            if let Some(g) = slot.try_lock() {
+                guard = Some(g);
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let Some(guard) = guard else {
+            return Ok(SignalReport { woken: None, badge: 0, cross_core: false });
+        };
+        let Some(b) = guard.as_ref() else {
             return Err(NotifyError::NoBinding(irq));
         };
-
-        self.signal(reg, b.qid, b.badge, local_cpu, local_q)
+        let badge = b.badge;
+        match &b.target {
+            IrqTarget::Sleep(qid) => {
+                let qid = *qid;
+                drop(guard);
+                self.signal(reg, qid, badge, local_cpu, local_q)
+            }
+            IrqTarget::Channel(ch) => {
+                if ch.is_closed() || ch.is_revoked() {
+                    return Ok(SignalReport { woken: None, badge: 0, cross_core: false });
+                }
+                // Полное кольцо — ждущие получатели и так будятся ниже.
+                let _ = ch.try_push(system_types::channel::Message::plain(irq.as_u32() as usize, badge as u64));
+                let (recv_q, notify) = (ch.recv_q, ch.notify_target());
+                drop(guard);
+                let report = self.signal(reg, recv_q, 1, local_cpu, local_q);
+                if let Some((qid, nbadge)) = notify {
+                    let _ = self.signal(reg, qid, nbadge, local_cpu, local_q);
+                }
+                report
+            }
+        }
     }
 
     /// Home-диспетчер забирает разбужённые чужими ядрами задачи из

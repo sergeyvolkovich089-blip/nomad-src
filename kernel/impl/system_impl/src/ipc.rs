@@ -833,6 +833,18 @@ impl<'a, A: Arch> Syscall<'a, A> {
 
     /// Резолв капа канала: (object id, бейдж капа). Бейдж едет с
     /// сообщением (Zircon-модель: владельческий — 0, REF — чеканка).
+    /// Канал под привязку IRQ_BIND (право отправки `WRITE`): живой `Arc`,
+    /// который привязка будет держать.
+    pub(crate) fn resolve_channel_for_irq(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        handle: usize,
+        kind: CapKind,
+    ) -> Result<alloc::sync::Arc<system_types::channel::KernelChannel>, SysError> {
+        let (object_id, _) = self.resolve_channel_cap(ctx, handle, kind, Rights::WRITE)?;
+        Ok(self.channels.get(object_id)?)
+    }
+
     fn resolve_channel_cap(
         &self,
         ctx: &SyscallCtx<'a>,
