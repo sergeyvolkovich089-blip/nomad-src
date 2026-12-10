@@ -607,6 +607,21 @@ impl<K: KernelSeam> FsServer<K> {
             // v3 — the POSIX primitives row (docs/fs-abi-v2.md §11):
             // the same frame plumbing, six more shapes.
             FS_OP_OPENAT => self.op_openat(req.tag, brand, req.handle, req.frame_cap),
+            fs::FS_OP_MOUNT | fs::FS_OP_UMOUNT => {
+                let target = match self.frame_path(req.frame_cap) {
+                    Ok(target) => target,
+                    Err(status) => return Reply::err(req.tag, status),
+                };
+                let done = if req.opcode == fs::FS_OP_MOUNT {
+                    self.vfs.mount(brand, req.handle, &target)
+                } else {
+                    self.vfs.umount(brand, &target)
+                };
+                match done {
+                    Ok(()) => Reply::ok(req.tag, 0, 0),
+                    Err(e) => Reply::err(req.tag, e),
+                }
+            }
             FS_OP_RENAME => self.op_rename(req.tag, brand, req.handle, req.offset, req.frame_cap, now_ms),
             FS_OP_TRUNCATE => match self.vfs.truncate(brand, req.handle, req.offset, now_ms) {
                 Ok(()) => Reply::ok(req.tag, 0, 0),
@@ -1063,6 +1078,14 @@ impl<K: KernelSeam> FsServer<K> {
     /// bytes, NUL-terminated, the wire's `encode_name` form). Answers
     /// the wire status on refusal (an illegal or unterminated name is
     /// a malformed word; a mapping refusal is the transfer's).
+    /// A NUL-terminated absolute path in the frame (MOUNT, UMOUNT).
+    fn frame_path(&mut self, frame: u64) -> Result<String, u64> {
+        let view = self.kernel.map_frame(frame, false).map_err(|_| FS_E_IO)?;
+        let path = nul_str(view.bytes()).map(String::from);
+        let _ = self.kernel.unmap(&view);
+        path.ok_or(FS_E_BOUNDS)
+    }
+
     fn frame_name(&mut self, frame: u64) -> Result<String, u64> {
         let view = self.kernel.map_frame(frame, false).map_err(|_| FS_E_IO)?;
         let name = fs::decode_name(view.bytes()).map(String::from);
@@ -3678,6 +3701,39 @@ mod tests {
         assert_eq!(r.status, fs::FS_OK);
         let r = call(&mut srv, brand, [FS_OP_REMOVE, 10, r.result0, 0], [VOID_CAP; 4]);
         assert_eq!(r.status, fs::FS_E_BAD_PATH, "the namespace outranks the backing");
+    }
+
+    #[test]
+    fn mount_binds_in_the_sessions_own_namespace_only() {
+        let mut srv = world();
+        srv.vfs.register_session(8, "bob", crate::server::R_ALL);
+        srv.vfs.seed("/data/f.txt", b"data", 1).unwrap();
+        srv.vfs.seed("/other/g.txt", b"other", 1).unwrap();
+        let mount = |srv: &mut FsServer<FakeKernel>, op: u64, handle: u64, path: &str| {
+            let mut text = path.as_bytes().to_vec();
+            text.push(0);
+            let frame = srv.kernel.frame(&text);
+            call(srv, 7, [op, 5, handle, 0], [frame, VOID_CAP, VOID_CAP, VOID_CAP]).status
+        };
+        let data = open_inline(&mut srv, 7, "/data").result0;
+        assert_eq!(mount(&mut srv, fs::FS_OP_MOUNT, data, "/"), fs::FS_E_PERM);
+        assert_eq!(mount(&mut srv, fs::FS_OP_MOUNT, data, crate::mounts::PATH), fs::FS_E_PERM);
+        assert_eq!(mount(&mut srv, fs::FS_OP_MOUNT, data, "/missing"), FS_E_NOT_FOUND);
+        assert_eq!(mount(&mut srv, fs::FS_OP_UMOUNT, 0, "/other"), FS_E_NOT_FOUND, "not its own binding");
+        assert_eq!(mount(&mut srv, fs::FS_OP_MOUNT, data, "/other"), fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, 7, "/other/f.txt").status, fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, 7, "/other/g.txt").status, FS_E_NOT_FOUND);
+        // Another session still sees the global tree.
+        assert_eq!(open_inline(&mut srv, 8, "/other/g.txt").status, fs::FS_OK);
+        assert_eq!(mount(&mut srv, fs::FS_OP_UMOUNT, 0, "/other"), fs::FS_E_BUSY, "a handle is open through it");
+        let held = open_inline(&mut srv, 7, "/other/f.txt").result0;
+        let _ = held;
+        // Close every handle through the binding, then it goes.
+        for handle in 1..64 {
+            let _ = srv.vfs.close(7, handle);
+        }
+        assert_eq!(mount(&mut srv, fs::FS_OP_UMOUNT, 0, "/other"), fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, 7, "/other/g.txt").status, fs::FS_OK);
     }
 
     // -------------------------------------------------------------------

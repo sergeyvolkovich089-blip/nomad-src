@@ -176,6 +176,9 @@ pub struct Session {
     pub user: String,
     pub rights: u32,
     namespace: Option<Namespace>,
+    /// The prefixes this session bound itself (MOUNT): the only ones its
+    /// UMOUNT may remove.
+    mounted: Vec<String>,
     /// The visibility labels the session holds (2026-12-10): an entry
     /// labeled with one of them is visible, any other label hides it.
     labels: Vec<String>,
@@ -715,6 +718,75 @@ impl Vfs {
         self.ns.unbind(prefix)
     }
 
+    /// `MOUNT`: bind the directory `handle` over `target` in the
+    /// session's own namespace (copied from the global one at the first
+    /// call). Never `/`, never the mount table's path, only over an
+    /// existing visible directory; the source keeps the session's own
+    /// reach (it can bind only what it holds a handle to).
+    pub fn mount(&mut self, brand: u64, handle: u64, target: &str) -> Result<(), u64> {
+        if self.session(brand)?.rights & R_READ == 0 {
+            return Err(FS_E_PERM);
+        }
+        if !target.starts_with('/') || !fs::valid_target(target) {
+            return Err(FS_E_BAD_PATH);
+        }
+        let target = normalize(target);
+        let table = mounts::PATH;
+        if target == "/" || target == table || table.starts_with(&format!("{target}/")) {
+            return Err(FS_E_PERM);
+        }
+        let (backend, node, local) = {
+            let fid = self.fid(brand, handle)?;
+            (fid.backend, fid.node, String::from(fid.local()))
+        };
+        if !self.backends[backend].stat_brief(node).is_some_and(|s| s.kind == Kind::Dir) {
+            return Err(fs::FS_E_NOT_DIR);
+        }
+        let scoped = self.session(brand)?.namespace.is_some();
+        let (binding, rest) = self.namespace(brand)?.resolve(&target).ok_or(FS_E_NOT_FOUND)?;
+        let (t_backend, t_root) = (binding.backend, binding.root.clone());
+        let at = self.walk_visible(brand, t_backend, &t_root, &rest, scoped)?;
+        if !self.backends[t_backend].stat_brief(at).is_some_and(|s| s.kind == Kind::Dir) {
+            return Err(fs::FS_E_NOT_DIR);
+        }
+        let global = self.ns.clone();
+        let session = self.sessions.get_mut(&brand).ok_or(FS_E_BAD_HANDLE)?;
+        let namespace = session.namespace.get_or_insert(global);
+        namespace.bind(&target, &local, backend);
+        if !session.mounted.contains(&target) {
+            session.mounted.push(target);
+        }
+        Ok(())
+    }
+
+    /// `UMOUNT`: remove a binding this session made with MOUNT.
+    pub fn umount(&mut self, brand: u64, target: &str) -> Result<(), u64> {
+        if !target.starts_with('/') || !fs::valid_target(target) {
+            return Err(FS_E_BAD_PATH);
+        }
+        let target = normalize(target);
+        let session = self.session(brand)?;
+        if !session.mounted.contains(&target) {
+            return Err(FS_E_NOT_FOUND);
+        }
+        let backend = session
+            .namespace
+            .as_ref()
+            .and_then(|ns| ns.bindings().iter().find(|b| b.prefix == target))
+            .map(|b| b.backend)
+            .ok_or(FS_E_NOT_FOUND)?;
+        let below = format!("{target}/");
+        if session.fids.values().any(|f| f.backend == backend && (f.global() == target || f.global().starts_with(&below))) {
+            return Err(fs::FS_E_BUSY);
+        }
+        let session = self.sessions.get_mut(&brand).ok_or(FS_E_BAD_HANDLE)?;
+        session.mounted.retain(|m| *m != target);
+        if let Some(ns) = session.namespace.as_mut() {
+            ns.unbind(&target);
+        }
+        Ok(())
+    }
+
     pub fn backends(&self) -> usize {
         self.backends.len()
     }
@@ -988,6 +1060,7 @@ impl Vfs {
                 user: String::from(user),
                 rights,
                 namespace,
+                mounted: Vec::new(),
                 labels: Vec::new(),
                 next_handle: 1,
                 fids: BTreeMap::new(),
