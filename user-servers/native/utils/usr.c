@@ -226,3 +226,36 @@ int usr(struct pad *out, int argc, char **argv) {
     nm_session_close(&s);
     return rc;
 }
+
+/* chpass NAME OLDPASS NEWPASS: the user changes their own password. The
+ * actor is the user themselves, the actor password the old one — the
+ * server's own rule for a self-change (usr passwd NAME NEW NAME OLD). */
+int chpass(struct pad *out, int argc, char **argv) {
+    if (argc != 3) {
+        pad_text(out, PAD_ERROR, "usage: chpass NAME OLDPASS NEWPASS");
+        return 2;
+    }
+    struct nm_session s;
+    if (nm_users_open(&s, USERS_RING_VA) != 0) {
+        pad_text(out, PAD_ERROR, "chpass: no SRV.Auth door (the manifest grants service \"auth\")");
+        return 1;
+    }
+    struct nm_users_user_edit e;
+    memset(&e, 0, sizeof e);
+    int rc;
+    int64_t uid = uid_of(&s, argv[0], nullptr);
+    if (uid < 0) {
+        pad_text(out, PAD_ERROR, "chpass: %s: no such user", argv[0]);
+        rc = 1;
+    } else if (copy_field(e.actor, sizeof e.actor, argv[0]) ||
+               copy_field(e.actor_password, sizeof e.actor_password, argv[1]) ||
+               copy_field(e.password, sizeof e.password, argv[2])) {
+        pad_text(out, PAD_ERROR, "chpass: a name or password is too long");
+        rc = 2;
+    } else {
+        rc = change(out, &s, NM_USERS_OP_USER_PASSWORD, (uint64_t)uid, 0, &e, "password changed");
+    }
+    memset(&e, 0, sizeof e);
+    nm_session_close(&s);
+    return rc;
+}

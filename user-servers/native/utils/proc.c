@@ -122,6 +122,73 @@ struct row {
     char name[17];
 };
 
+/* One walk of the process view: pid, flags, name, CPU ticks. */
+static unsigned snapshot(struct nm_pm *pm, struct row *rows, unsigned max) {
+    unsigned n = 0;
+    uint64_t reply[2];
+    uint64_t cursor = 0;
+    while (n < max && nm_pm_call(pm, NM_PM_OP_LIST, cursor, 0, reply) == 0 && reply[0] != 0) {
+        struct row *r = &rows[n++];
+        *r = (struct row){.pid = reply[0], .flags = reply[1]};
+        cursor = reply[1] & UINT64_C(0xFFFFFFFF);
+        if (nm_pm_call(pm, NM_PM_OP_INFO, r->pid, NM_PM_INFO_NAME, reply) == 0)
+            memcpy(r->name, reply, 16);
+        if (r->name[0] == 0)
+            strcpy(r->name, "?");
+        if (nm_pm_call(pm, NM_PM_OP_INFO, r->pid, NM_PM_INFO_CPU, reply) == 0)
+            r->cpu0 = reply[0];
+    }
+    return n;
+}
+
+static void state_text(char *state, size_t cap, const struct row *r) {
+    /* "own": this console launched it, so nsh's kill can stop it. */
+    snprintf(state, cap, "%s%s", r->flags & NM_PM_LIST_ALIVE ? "running" : "exited",
+             r->flags & NM_PM_LIST_MINE ? ", own" : "");
+}
+
+static void time_text(char *time, size_t cap, uint64_t ticks, uint64_t freq) {
+    uint64_t ms = ticks / (freq / 1000 ? freq / 1000 : 1);
+    snprintf(time, cap, "%llu.%03llus", (unsigned long long)(ms / 1000), (unsigned long long)(ms % 1000));
+}
+
+/* pst: the process view at one instant — no sampling window, so it
+ * answers at once (tasks adds the CPU share over half a second). */
+int pst(struct pad *out, int argc, char **argv) {
+    (void)argv;
+    if (argc != 0) {
+        pad_text(out, PAD_ERROR, "usage: pst");
+        return 2;
+    }
+    struct nm_pm pm;
+    if (nm_pm_open(&pm, PM_RING_VA) != 0) {
+        pad_text(out, PAD_ERROR, "pst: cannot connect to the process manager");
+        return 1;
+    }
+    static struct row rows[TASKS_MAX];
+    unsigned n = snapshot(&pm, rows, TASKS_MAX);
+    nm_pm_close(&pm);
+    uint64_t freq = (uint64_t)nomad_time_freq();
+    if (freq == 0)
+        freq = 1;
+    if (pad_table_begin(out, 4, (const char *[]){"PID", "NAME", "STATE", "CPU TIME"}) != 0)
+        return 1;
+    pad_table_align(out, 0, PAD_RIGHT);
+    pad_table_align(out, 3, PAD_RIGHT);
+    for (unsigned i = 0; i < n; i++) {
+        const struct row *r = &rows[i];
+        char pid[24], state[16], time[32];
+        snprintf(pid, sizeof pid, "%llu", (unsigned long long)r->pid);
+        state_text(state, sizeof state, r);
+        time_text(time, sizeof time, r->cpu0, freq);
+        pad_table_row(out, (const char *[]){pid, r->name, state, time});
+    }
+    pad_table_end(out);
+    if (n == 0)
+        pad_text(out, PAD_DIM, "no apps");
+    return 0;
+}
+
 int tasks(struct pad *out, int argc, char **argv) {
     (void)argv;
     if (argc != 0) {
@@ -134,20 +201,8 @@ int tasks(struct pad *out, int argc, char **argv) {
         return 1;
     }
     static struct row rows[TASKS_MAX];
-    unsigned n = 0;
+    unsigned n = snapshot(&pm, rows, TASKS_MAX);
     uint64_t reply[2];
-    uint64_t cursor = 0;
-    while (n < TASKS_MAX && nm_pm_call(&pm, NM_PM_OP_LIST, cursor, 0, reply) == 0 && reply[0] != 0) {
-        struct row *r = &rows[n++];
-        *r = (struct row){.pid = reply[0], .flags = reply[1]};
-        cursor = reply[1] & UINT64_C(0xFFFFFFFF);
-        if (nm_pm_call(&pm, NM_PM_OP_INFO, r->pid, NM_PM_INFO_NAME, reply) == 0)
-            memcpy(r->name, reply, 16);
-        if (r->name[0] == 0)
-            strcpy(r->name, "?");
-        if (nm_pm_call(&pm, NM_PM_OP_INFO, r->pid, NM_PM_INFO_CPU, reply) == 0)
-            r->cpu0 = reply[0];
-    }
     /* The share column: a second reading half a second later. */
     uint64_t t0 = (uint64_t)nomad_time_now();
     nm_sleep_ms(500);
@@ -168,11 +223,8 @@ int tasks(struct pad *out, int argc, char **argv) {
         const struct row *r = &rows[i];
         char pid[24], state[16], time[32], share[16];
         snprintf(pid, sizeof pid, "%llu", (unsigned long long)r->pid);
-        /* "own": this console launched it, so nsh's kill can stop it. */
-        snprintf(state, sizeof state, "%s%s", r->flags & NM_PM_LIST_ALIVE ? "running" : "exited",
-                 r->flags & NM_PM_LIST_MINE ? ", own" : "");
-        uint64_t ms = r->cpu1 / (freq / 1000 ? freq / 1000 : 1);
-        snprintf(time, sizeof time, "%llu.%03llus", (unsigned long long)(ms / 1000), (unsigned long long)(ms % 1000));
+        state_text(state, sizeof state, r);
+        time_text(time, sizeof time, r->cpu1, freq);
         uint64_t used = r->cpu1 > r->cpu0 ? r->cpu1 - r->cpu0 : 0;
         unsigned permille = window ? (unsigned)(used * 1000 / window) : 0;
         snprintf(share, sizeof share, "%u.%u%%", permille / 10, permille % 10);

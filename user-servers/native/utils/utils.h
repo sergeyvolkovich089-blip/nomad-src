@@ -16,5 +16,7 @@ int shut(struct pad *out, int argc, char **argv);
 int load(struct pad *out, int argc, char **argv);
 int tasks(struct pad *out, int argc, char **argv);
 int usr(struct pad *out, int argc, char **argv);
+int chpass(struct pad *out, int argc, char **argv);
+int pst(struct pad *out, int argc, char **argv);
 
 #endif

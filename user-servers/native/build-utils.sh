@@ -34,7 +34,7 @@ compile "$here/utils/system.c" -o "$work/system.o"
 compile "$here/utils/proc.c" -o "$work/proc.o"
 compile "$here/utils/usr.c" -o "$work/usr.o"
 
-commands="ld catf cpf crd dlf mvf chn lvolfs date shut load tasks usr"
+commands="ld catf cpf crd dlf mvf chn lvolfs date shut load tasks pst usr chpass"
 for cmd in $commands; do
     entry=$cmd
     if [ "$cmd" = date ]; then
@@ -45,8 +45,8 @@ for cmd in $commands; do
         -o "$work/$cmd"
     case $cmd in
         shut) ;; # srv-exec's manifest supports fs, net and timer; power is a platform grant.
-        usr) printf '<app name="usr"><grant service="auth"/></app>\n' > "$work/usr.xml" ;;
-        date | load | tasks) printf '<app name="%s"></app>\n' "$cmd" > "$work/$cmd.xml" ;;
+        usr | chpass) printf '<app name="%s"><grant service="auth"/></app>\n' "$cmd" > "$work/$cmd.xml" ;;
+        date | load | tasks | pst) printf '<app name="%s"></app>\n' "$cmd" > "$work/$cmd.xml" ;;
         *) printf '<app name="%s"><grant service="fs"/></app>\n' "$cmd" > "$work/$cmd.xml" ;;
     esac
 done
