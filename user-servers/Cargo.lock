@@ -1580,7 +1580,6 @@ dependencies = [
  "mimoza-netplugabi",
  "mimoza-netsockabi",
  "mimoza-nicabi",
- "mimoza-timerabi",
  "smoltcp",
 ]
 

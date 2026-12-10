@@ -288,7 +288,10 @@ fn boot_plan(guest: &str, toolchain_smoke: bool) -> String {
         "a" | "b" => {
             lines.extend(spine.iter().map(|l| l.to_string()));
             lines.push("dev dev 105 srv-dev facts=facts-dev.bin".into());
-            lines.push("srv-net net 90 srv-net facts=facts-net.bin".into());
+            // NOMAD_NET_DHCP=1: no static address facts — the stack
+            // takes its address from DHCPv4.
+            let dhcp = std::env::var("NOMAD_NET_DHCP").is_ok_and(|v| v == "1");
+            lines.push(if dhcp { "srv-net net 90 srv-net" } else { "srv-net net 90 srv-net facts=facts-net.bin" }.into());
             // srv-auth before exec: Init hands the manager its door.
             if guest == "a" {
                 lines.push("srv-auth auth 74 srv-auth facts=facts-auth.bin".into());

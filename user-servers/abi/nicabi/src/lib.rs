@@ -18,7 +18,7 @@
 //! RX:    request data = [opcode, tag, -, -]          caps = [frame, -, -, -]
 //!        reply      = [tag, status, len_recv, -]
 //! BIND:  request data = [opcode, tag, -, -]          caps = [endpoint, -, -, -]
-//!        reply      = [tag, status, -, -]
+//!        reply      = [tag, status, bind_flags, -]
 //! ```
 //!
 //! The tag is the caller's correlation id, echoed unchanged.
@@ -78,6 +78,10 @@ pub const NIC_OP_RX: u64 = 3;
 /// `BIND`: register the notification endpoint (`caps[0]`;
 /// [`VOID_CAP`] = none — the stack polls).
 pub const NIC_OP_BIND: u64 = 4;
+/// `BIND` reply `result0` flag: the driver has an interrupt lane, so the
+/// endpoint rings without a request arriving first. Clear — the driver
+/// only looks at its rings when called, and the stack must keep polling.
+pub const NIC_BIND_IRQ: u64 = 1;
 
 // ---------------------------------------------------------------------------
 // Reply status codes (stable — never renumber)

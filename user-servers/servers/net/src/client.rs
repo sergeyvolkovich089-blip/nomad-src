@@ -428,24 +428,36 @@ impl NicClient {
         }
     }
 
-    /// `BIND`: the notification endpoint (`VOID_CAP` = none — the
-    /// stack polls). The endpoint cap is a copy the driver keeps as
-    /// its own state — never destroyed by the NIC cap discipline
-    /// (the BIND branch's own word).
-    pub fn bind(&self, notify_ep: u64) -> Result<(), u64> {
-        let req = Request {
-            opcode: NIC_OP_BIND,
-            tag: 0,
-            len: 0,
-            frame_cap: notify_ep,
+    /// `BIND`: hands the driver a sender of `channel` (the stack's own
+    /// notify channel); `None` withdraws the binding. Answers whether
+    /// the driver has an interrupt lane — without one it rings only
+    /// when called, and the stack must keep polling.
+    pub fn bind(&self, channel: Option<usize>) -> Result<bool, u64> {
+        use nomad::cap::{self, CapHandle, CapKind, Rights};
+        let sender = match channel {
+            None => VOID_CAP,
+            Some(ch) => match cap::cap_mint(
+                CapHandle(ch),
+                CapKind::Owned,
+                Rights::WRITE.union(Rights::TRANSFER),
+                0,
+            ) {
+                nomad::SysResult::Ok(h) => h as u64,
+                nomad::SysResult::Err(c) => return Err(c as u64),
+            },
         };
+        let req = Request { opcode: NIC_OP_BIND, tag: 0, len: 0, frame_cap: sender };
         let Some(reply) = self.call_req(&req) else {
+            // The send-undo returned the sender to our table.
+            if sender != VOID_CAP {
+                let _ = cap::cap_destroy(CapHandle(sender as usize));
+            }
             return Err(NIC_E_IO);
         };
         if reply.status != NIC_OK {
             return Err(reply.status);
         }
-        Ok(())
+        Ok(reply.result0 & nicabi::NIC_BIND_IRQ != 0)
     }
 
     /// The one CALL shape (the request's own cap slot rides in the
@@ -460,90 +472,6 @@ impl NicClient {
         req.encode(&mut data, &mut c);
         let out = call(self.driver_ep, &data, &c).ok()?;
         Some(Reply::decode(&[out.r[1], out.r[2], out.r[3], out.r[4]]))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The timer client (the composition's tick — docs/servers.md §9)
-// ---------------------------------------------------------------------------
-
-/// The TIMER_ABI client: the timer service cap (the connect grant the
-/// loader bakes under `TIMER_SERVICE_BRAND`), the deadline composition
-/// in three CALLs. **Runs only in Mimoza ring 3** — the host tests pin
-/// the encode contract below.
-pub struct TimerClient {
-    pub timer_ep: u64,
-}
-
-impl TimerClient {
-    /// `TIME_NOW`: the monotonic nanoseconds since boot.
-    pub fn time_now(&self) -> Result<u64, u64> {
-        let req = timerabi::Request {
-            opcode: timerabi::TIMER_OP_TIME_NOW,
-            tag: 0,
-            arg: 0,
-            ep_cap: timerabi::VOID_CAP,
-        };
-        let reply = self.call(&req)?;
-        if reply.status != timerabi::TIMER_OK {
-            return Err(reply.status);
-        }
-        Ok(reply.now)
-    }
-
-    /// `SLEEP` moves a fresh sender for the owned notification channel.
-    pub fn sleep(&self, deadline_ns: u64, tag: u64, notify: usize) -> Result<(), u64> {
-        use nomad::cap::{self, CapHandle, CapKind, Rights};
-
-        let sender = match cap::cap_mint(
-            CapHandle(notify),
-            CapKind::Owned,
-            Rights::WRITE.union(Rights::TRANSFER),
-            tag as usize,
-        ) {
-            nomad::SysResult::Ok(handle) => handle,
-            nomad::SysResult::Err(code) => return Err(code as u64),
-        };
-        let req = timerabi::Request {
-            opcode: timerabi::TIMER_OP_SLEEP,
-            tag,
-            arg: deadline_ns,
-            ep_cap: sender as u64,
-        };
-        let reply = self.call(&req).inspect_err(|_| {
-            // If the send failed before the move, the sender is still local.
-            let _ = cap::cap_destroy(CapHandle(sender));
-        })?;
-        if reply.status != timerabi::TIMER_OK {
-            return Err(reply.status);
-        }
-        Ok(())
-    }
-
-    /// `CANCEL`: retires the sleep by tag (the notification never
-    /// fires — the re-arm discipline's other half).
-    pub fn cancel(&self, tag: u64) -> Result<(), u64> {
-        let req = timerabi::Request {
-            opcode: timerabi::TIMER_OP_CANCEL,
-            tag: 0,
-            arg: tag,
-            ep_cap: timerabi::VOID_CAP,
-        };
-        let reply = self.call(&req)?;
-        if reply.status != timerabi::TIMER_OK {
-            return Err(reply.status);
-        }
-        Ok(())
-    }
-
-    /// The one CALL shape (the request's cap slot rides in the
-    /// message — the invocation transfers it). The body's funnel call
-    /// is the only unsafe reach, enclosed here.
-    fn call(&self, req: &timerabi::Request) -> Result<timerabi::Reply, u64> {
-        let (mut data, mut caps) = ([0u64; 4], [0u64; 4]);
-        req.encode(&mut data, &mut caps);
-        let out = call(self.timer_ep, &data, &caps)?;
-        Ok(timerabi::Reply::decode(&[out.r[1], out.r[2], out.r[3], out.r[4]]))
     }
 }
 
@@ -781,38 +709,6 @@ mod tests {
         let (mut data, mut caps) = ([0u64; 4], [0u64; 4]);
         req.encode(&mut data, &mut caps);
         assert_eq!(caps, [0x77, nicabi::VOID_CAP, nicabi::VOID_CAP, nicabi::VOID_CAP]);
-    }
-
-    #[test]
-    fn the_timer_requests_pin_the_abis_words() {
-        // The encode contract: the stack's wrappers build exactly the
-        // TIMER_ABI words (op, tag, arg | the endpoint in caps[0]) —
-        // a drifted stack would speak past the frozen ABI.
-        let req = timerabi::Request {
-            opcode: timerabi::TIMER_OP_SLEEP,
-            tag: 5,
-            arg: 42_000,
-            ep_cap: 0x77,
-        };
-        let (mut data, mut caps) = ([0u64; 4], [0u64; 4]);
-        req.encode(&mut data, &mut caps);
-        assert_eq!(data, [timerabi::TIMER_OP_SLEEP, 5, 42_000, 0]);
-        assert_eq!(caps, [0x77, timerabi::VOID_CAP, timerabi::VOID_CAP, timerabi::VOID_CAP]);
-        // The reply's shape: tag, status, now — the wrappers' decode.
-        let reply = timerabi::Reply::now_is(5, 42_000);
-        let (mut out, mut rcaps) = ([0u64; 4], [0u64; 4]);
-        reply.encode(&mut out, &mut rcaps);
-        assert_eq!(out, [5, timerabi::TIMER_OK, 42_000, 0]);
-        assert_eq!(
-            timerabi::Reply::decode(&out),
-            timerabi::Reply { tag: 5, status: timerabi::TIMER_OK, now: 42_000 }
-        );
-        // The service brand is the loader's connect word ("tsrv") —
-        // pinned against the config's grant.
-        assert_eq!(
-            timerabi::TIMER_SERVICE_BRAND,
-            u32::from_le_bytes(*b"tsrv") as u64
-        );
     }
 
     #[test]

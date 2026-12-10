@@ -20,6 +20,7 @@
 
 use alloc::vec::Vec;
 use smoltcp::iface::SocketSet;
+use smoltcp::socket::dns;
 use smoltcp::socket::tcp;
 use smoltcp::socket::udp;
 use smoltcp::wire::{IpAddress, IpEndpoint};
@@ -62,6 +63,10 @@ enum Kind {
 /// SEND_TO aims the reply at the origin; the door's port on a TCP
 /// listener), and the set's handle.
 struct Entry {
+    /// The wire handle (the id the caller holds — never reused within
+    /// the server's life; the row index is NOT the id, a CLOSE frees
+    /// the row for a later socket under a fresh id).
+    id: u64,
     owner: u64,
     kind: Kind,
     dst: Option<IpEndpoint>,
@@ -78,13 +83,177 @@ struct Entry {
 pub struct SocketPlane {
     entries: Vec<Option<Entry>>,
     next: u64,
+    /// The resolver socket (v4) — `None` until the stack arms one (no
+    /// DNS server known: DNS_START refuses).
+    dns: Option<smoltcp::iface::SocketHandle>,
+    /// The live lookups: `(owner, id, smoltcp's query)` — the ids share
+    /// the lanes' never-reused counter.
+    queries: Vec<Option<(u64, u64, dns::QueryHandle)>>,
+    /// The interface's addressing as the stack last applied it (static
+    /// facts or the DHCP lease) — IFACE_INFO's answer.
+    pub iface: IfaceInfo,
+}
+
+/// The interface's addressing (IFACE_INFO's source — the main loop
+/// writes it on bring-up and on every DHCP event).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IfaceInfo {
+    /// The address (packed, `ip_pack` order); 0 = none.
+    pub ip: u64,
+    /// The prefix length.
+    pub prefix: u64,
+    /// The default gateway (packed); 0 = none.
+    pub gw: u64,
+    /// The first DNS server (packed); 0 = none.
+    pub dns0: u64,
+    /// The address is live.
+    pub configured: bool,
+    /// The address came from DHCPv4.
+    pub dhcp: bool,
+}
+
+/// Per-client cap on concurrent lookups (the resolver's own slots are
+/// shared by every client).
+pub const DNS_PER_CLIENT: usize = 4;
+/// The resolver's query slots (smoltcp's storage).
+pub const DNS_SLOTS: usize = 8;
+
+/// A fresh resolver socket aimed at `servers` (the stack arms it once
+/// and re-aims it on every lease).
+pub fn dns_socket(servers: &[IpAddress]) -> dns::Socket<'static> {
+    let slots: Vec<Option<dns::DnsQuery>> = (0..DNS_SLOTS).map(|_| None).collect();
+    dns::Socket::new(servers, slots)
 }
 
 impl SocketPlane {
     /// An empty plane (the sockets land in the caller's set as they
     /// dial).
     pub fn new() -> Self {
-        Self { entries: Vec::new(), next: 1 }
+        Self { entries: Vec::new(), next: 1, dns: None, queries: Vec::new(), iface: IfaceInfo::default() }
+    }
+
+    /// Arms the resolver socket (the stack's own — added to its set).
+    pub fn set_dns(&mut self, handle: Option<smoltcp::iface::SocketHandle>) {
+        self.dns = handle;
+    }
+
+    /// The armed resolver socket.
+    pub fn dns_handle(&self) -> Option<smoltcp::iface::SocketHandle> {
+        self.dns
+    }
+
+    /// `DNS_START` (v4) — an A lookup of the frame's `len`-byte name.
+    pub fn dns_start<I: FrameIo>(
+        &mut self,
+        cx: &mut smoltcp::iface::Context,
+        set: &mut SocketSet,
+        io: &mut I,
+        owner: u64,
+        len: u64,
+        frame_cap: u64,
+    ) -> Result<u64, u64> {
+        if len == 0 || len > MAX_DNS_NAME {
+            return Err(E_BAD_ARGS);
+        }
+        let Some(h) = self.dns else {
+            return Err(E_REFUSED);
+        };
+        let held = self.queries.iter().flatten().filter(|q| q.0 == owner).count();
+        if held >= DNS_PER_CLIENT {
+            return Err(E_REFUSED);
+        }
+        let mut buf = [0u8; MAX_DNS_NAME as usize];
+        io.read_frame(frame_cap, len as usize, &mut buf[..len as usize])?;
+        let name = core::str::from_utf8(&buf[..len as usize]).map_err(|_| E_BAD_ARGS)?;
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_') {
+            return Err(E_BAD_ARGS);
+        }
+        let socket = set.get_mut::<dns::Socket>(h);
+        let q = socket
+            .start_query(cx, name, smoltcp::wire::DnsQueryType::A)
+            .map_err(|e| match e {
+                dns::StartQueryError::NoFreeSlot => E_REFUSED,
+                _ => E_BAD_ARGS,
+            })?;
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        match self.queries.iter().position(|q| q.is_none()) {
+            Some(i) => self.queries[i] = Some((owner, id, q)),
+            None => self.queries.push(Some((owner, id, q))),
+        }
+        Ok(id)
+    }
+
+    /// `DNS_POLL` (v4) — `(count, first_ip)` once the lookup lands.
+    pub fn dns_poll(&mut self, set: &mut SocketSet, owner: u64, handle: u64) -> Result<(u64, u64), u64> {
+        let idx = self
+            .queries
+            .iter()
+            .position(|q| matches!(q, Some((o, id, _)) if *o == owner && *id == handle))
+            .ok_or(E_BAD_HANDLE)?;
+        let Some(h) = self.dns else {
+            self.queries[idx] = None;
+            return Err(E_NOT_FOUND);
+        };
+        let (_, _, q) = self.queries[idx].expect("found above");
+        let socket = set.get_mut::<dns::Socket>(h);
+        match socket.get_query_result(q) {
+            Err(dns::GetQueryResultError::Pending) => Err(E_EMPTY),
+            Err(dns::GetQueryResultError::Failed) => {
+                self.queries[idx] = None;
+                Err(E_NOT_FOUND)
+            }
+            Ok(addrs) => {
+                self.queries[idx] = None;
+                let first = addrs.iter().find_map(|a| match a {
+                    IpAddress::Ipv4(v4) => {
+                        let o = v4.octets();
+                        Some(ip_pack(o[0], o[1], o[2], o[3]))
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => None,
+                });
+                match first {
+                    Some(ip) => Ok((addrs.len() as u64, ip)),
+                    None => Err(E_NOT_FOUND),
+                }
+            }
+        }
+    }
+
+    /// Cancels `owner`'s lookup `handle` (CLOSE's resolver half).
+    fn dns_cancel(&mut self, set: &mut SocketSet, owner: u64, handle: u64) -> bool {
+        let Some(idx) = self
+            .queries
+            .iter()
+            .position(|q| matches!(q, Some((o, id, _)) if *o == owner && *id == handle))
+        else {
+            return false;
+        };
+        let (_, _, q) = self.queries[idx].take().expect("found above");
+        if let Some(h) = self.dns {
+            set.get_mut::<dns::Socket>(h).cancel_query(q);
+        }
+        true
+    }
+
+    /// Re-arms the resolver (a new lease): every live lookup is
+    /// cancelled — their handles answer E_BAD_HANDLE.
+    pub fn dns_reset(&mut self, set: &mut SocketSet, servers: &[IpAddress]) {
+        if let Some(h) = self.dns {
+            let socket = set.get_mut::<dns::Socket>(h);
+            for (_, _, q) in self.queries.drain(..).flatten() {
+                socket.cancel_query(q);
+            }
+            socket.update_servers(servers);
+        }
+    }
+
+    /// `IFACE_INFO` (v4) — `(r0, r1)` per the wire.
+    pub fn iface_info(&self) -> (u64, u64) {
+        let i = self.iface;
+        let flags = if i.configured { IFACE_CONFIGURED } else { 0 } | if i.dhcp { IFACE_DHCP } else { 0 };
+        (iface_word(i.ip, i.prefix, flags), (i.gw & 0xFFFF_FFFF) | ((i.dns0 & 0xFFFF_FFFF) << 32))
     }
 
     /// A free row for one more of `owner`'s sockets (the table grows);
@@ -106,10 +275,21 @@ impl SocketPlane {
     fn find(&self, owner: u64, handle: u64) -> Option<usize> {
         // The owner check is the lane's own wall: another caller's
         // handle is as good as no handle (E_BAD_HANDLE, not a leak).
-        let idx = (handle as usize).checked_sub(1)?;
+        if handle == NO_HANDLE {
+            return None;
+        }
+        self.entries
+            .iter()
+            .position(|e| matches!(e, Some(en) if en.id == handle && en.owner == owner))
+    }
+
+    /// The datagram verbs' wall: a TCP lane (or door) under a UDP verb
+    /// refuses [`E_NOT_STREAM`] — never a typed-socket panic inside the
+    /// set (`get_mut::<udp::Socket>` on a TCP handle aborts the server).
+    fn expect_dgram(&self, idx: usize) -> Result<(), u64> {
         match self.entries.get(idx) {
-            Some(Some(entry)) if entry.owner == owner => Some(idx),
-            _ => None,
+            Some(Some(e)) if e.kind == Kind::Dgram => Ok(()),
+            _ => Err(E_NOT_STREAM),
         }
     }
 
@@ -151,6 +331,7 @@ impl SocketPlane {
         self.next = self.next.saturating_add(1);
 
         self.entries[slot] = Some(Entry {
+            id,
             owner,
             kind: Kind::Dgram,
             dst: Some(dst),
@@ -187,6 +368,7 @@ impl SocketPlane {
         let id = self.next;
         self.next = self.next.saturating_add(1);
         self.entries[slot] = Some(Entry {
+            id,
             owner,
             kind: Kind::Dgram,
             dst: None,
@@ -216,6 +398,7 @@ impl SocketPlane {
             });
         }
         let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        self.expect_dgram(idx)?;
         let mut buf = [0u8; MAX_DGRAM as usize];
         io.read_frame(frame_cap, len as usize, &mut buf[..len as usize])?;
         let entry = self.entries[idx].as_ref().expect("checked by find");
@@ -257,6 +440,7 @@ impl SocketPlane {
             });
         }
         let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        self.expect_dgram(idx)?;
         // The origin word: ip (low 32) | port (high 16).
         let port = recv_src_port(src);
         let ip = src & 0xFFFF_FFFF;
@@ -301,6 +485,7 @@ impl SocketPlane {
             return Err(E_BAD_ARGS);
         }
         let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        self.expect_dgram(idx)?;
         let entry = self.entries[idx].as_ref().expect("checked by find");
         let socket = set.get_mut::<udp::Socket>(entry.handle);
         let mut buf = [0u8; MAX_DGRAM as usize];
@@ -342,6 +527,9 @@ impl SocketPlane {
 
     /// `CLOSE` — release the handle and its socket.
     pub fn close(&mut self, set: &mut SocketSet, owner: u64, handle: u64) -> Result<(), u64> {
+        if self.dns_cancel(set, owner, handle) {
+            return Ok(());
+        }
         let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
         let entry = self.entries[idx].take().expect("checked by find");
         set.remove(entry.handle);
@@ -351,6 +539,7 @@ impl SocketPlane {
     /// `POLL` — is a datagram waiting on the handle?
     pub fn poll(&mut self, set: &mut SocketSet, owner: u64, handle: u64) -> Result<bool, u64> {
         let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+        self.expect_dgram(idx)?;
         let entry = self.entries[idx].as_ref().expect("checked by find");
         let socket = set.get_mut::<udp::Socket>(entry.handle);
         Ok(socket.can_recv())
@@ -402,6 +591,7 @@ impl SocketPlane {
         let id = self.next;
         self.next = self.next.saturating_add(1);
         self.entries[slot] = Some(Entry {
+            id,
             owner,
             kind: Kind::Stream,
             dst: Some(dst),
@@ -432,6 +622,7 @@ impl SocketPlane {
         let id = self.next;
         self.next = self.next.saturating_add(1);
         self.entries[slot] = Some(Entry {
+            id,
             owner,
             kind: Kind::Listen,
             dst: None,
@@ -475,6 +666,7 @@ impl SocketPlane {
         let acc_id = self.next;
         self.next = self.next.saturating_add(1);
         self.entries[free] = Some(Entry {
+            id: acc_id,
             owner,
             kind: Kind::Stream,
             dst: peer,
@@ -487,6 +679,7 @@ impl SocketPlane {
         listener.listen(port).map_err(|_| E_REFUSED)?;
         let lhandle = set.add(listener);
         self.entries[idx] = Some(Entry {
+            id: handle,
             owner,
             kind: Kind::Listen,
             dst: None,
@@ -585,6 +778,17 @@ impl SocketPlane {
     ) -> Result<(u64, u64), u64> {
         let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
         let entry = self.entries[idx].as_ref().expect("checked by find");
+        if entry.kind == Kind::Listen {
+            // The door's own word (the poll probe on a listening
+            // socket): CONNECTING while it waits, ESTABLISHED +
+            // READABLE once a connection landed — ACCEPT would answer.
+            let socket = set.get_mut::<tcp::Socket>(entry.handle);
+            return Ok(if socket.is_active() {
+                (STREAM_ESTABLISHED, STREAM_READABLE)
+            } else {
+                (STREAM_CONNECTING, 0)
+            });
+        }
         if entry.kind != Kind::Stream {
             return Err(E_NOT_STREAM);
         }
@@ -840,6 +1044,25 @@ impl<'a, 's, I: FrameIo> nomad::server::Handler for SocketsHandler<'a, 's, I> {
                 Ok((state, ready)) => Reply::ok(req.tag, state, ready),
                 Err(c) => Reply::err(req.tag, c),
             },
+            // The v4 resolver + interface wing.
+            NS_OP_DNS_START => {
+                if caps[0] == nomad::wire::VOID_CAP {
+                    Reply::err(req.tag, E_BAD_ARGS)
+                } else {
+                    match self.plane.dns_start(self.cx, self.set, self.io, badge, req.a0, caps[0]) {
+                        Ok(handle) => Reply::ok(req.tag, handle, 0),
+                        Err(c) => Reply::err(req.tag, c),
+                    }
+                }
+            }
+            NS_OP_DNS_POLL => match self.plane.dns_poll(self.set, badge, req.a0) {
+                Ok((n, ip)) => Reply::ok(req.tag, n, ip),
+                Err(c) => Reply::err(req.tag, c),
+            },
+            NS_OP_IFACE_INFO => {
+                let (r0, r1) = self.plane.iface_info();
+                Reply::ok(req.tag, r0, r1)
+            }
             _ => Reply::err(req.tag, E_BAD_OPCODE),
         };
         // The conveyed frame REF is ours now (moved by the client's
@@ -1440,5 +1663,108 @@ mod tests {
             }
             _ => panic!("the reply must be sync"),
         }
+    }
+
+    /// Regression (2026-12-11): the row index is not the id. Before the
+    /// fix `find` read `entries[id - 1]`, so after any CLOSE the next
+    /// socket landed in the freed row under a fresh id and every later
+    /// verb on it answered E_BAD_HANDLE (or hit another lane's row).
+    #[test]
+    fn a_closed_row_reused_keeps_the_fresh_id_reachable() {
+        let (mut iface, mut dev, mut set) = stack();
+        let mut plane = SocketPlane::new();
+        let mut io = FakeIo::new();
+        let a = plane.dial(&mut set, 0xAA, ip_pack(192, 168, 0, 1), 6000, 5000).unwrap();
+        plane.close(&mut set, 0xAA, a).unwrap();
+        let b = plane.dial(&mut set, 0xAA, ip_pack(192, 168, 0, 1), 6000, 5001).unwrap();
+        assert_ne!(a, b, "ids are never reused");
+        let server = plane.listen(&mut set, 0xBB, 6000).unwrap();
+        io.put(0x30, b"AGAIN");
+        plane.send(&mut set, &mut io, 0xAA, b, 5, 0x30).expect("send on the reused row");
+        pump(&mut iface, &mut dev, &mut set, 3);
+        io.put(0x40, &alloc::vec![0u8; 64]);
+        let (n, _, port) = plane.recv(&mut set, &mut io, 0xBB, server, 64, 0x40).unwrap();
+        assert_eq!((n, port), (5, 5001));
+        // The stale id stays dead.
+        assert_eq!(plane.poll(&mut set, 0xAA, a).unwrap_err(), E_BAD_HANDLE);
+    }
+
+    /// The datagram verbs refuse a TCP lane (no typed-socket panic) and
+    /// a listening TCP door answers its readiness through STATE.
+    #[test]
+    fn datagram_verbs_refuse_tcp_and_the_door_reports_readiness() {
+        let (mut iface, mut dev, mut set) = stack();
+        let mut plane = SocketPlane::new();
+        let mut io = FakeIo::new();
+        let door = plane.stream_listen(&mut set, 0xBB, 7).unwrap();
+        io.put(0x30, b"X");
+        io.put(0x40, &alloc::vec![0u8; 64]);
+        assert_eq!(plane.poll(&mut set, 0xBB, door).unwrap_err(), E_NOT_STREAM);
+        assert_eq!(plane.send(&mut set, &mut io, 0xBB, door, 1, 0x30).unwrap_err(), E_NOT_STREAM);
+        assert_eq!(
+            plane.send_to(&mut set, &mut io, 0xBB, door, 1, recv_src(ip_pack(192, 168, 0, 1), 9), 0x30).unwrap_err(),
+            E_NOT_STREAM
+        );
+        assert_eq!(plane.recv(&mut set, &mut io, 0xBB, door, 64, 0x40).unwrap_err(), E_NOT_STREAM);
+        assert_eq!(plane.stream_state(&mut set, 0xBB, door).unwrap(), (STREAM_CONNECTING, 0));
+        let _c = plane
+            .stream_dial(iface.context(), &mut set, 0xAA, ip_pack(192, 168, 0, 1), 7, 5000)
+            .unwrap();
+        pump(&mut iface, &mut dev, &mut set, 4);
+        assert_eq!(
+            plane.stream_state(&mut set, 0xBB, door).unwrap(),
+            (STREAM_ESTABLISHED, STREAM_READABLE)
+        );
+        let (acc, _) = plane.stream_accept(&mut set, 0xBB, door).unwrap();
+        assert_ne!(acc, door);
+        assert_eq!(plane.stream_state(&mut set, 0xBB, door).unwrap(), (STREAM_CONNECTING, 0));
+    }
+
+    /// The v4 resolver wing: no resolver refuses honestly; an armed one
+    /// takes the lookup (pending on a silent wire), walls the owner,
+    /// CLOSE cancels; IFACE_INFO answers the applied addressing.
+    #[test]
+    fn the_resolver_wing_starts_polls_and_cancels() {
+        let (mut iface, _dev, mut set) = stack();
+        let mut plane = SocketPlane::new();
+        let mut io = FakeIo::new();
+        io.put(0x30, b"example.org");
+        assert_eq!(
+            plane.dns_start(iface.context(), &mut set, &mut io, 0xAA, 11, 0x30).unwrap_err(),
+            E_REFUSED
+        );
+        let h = set.add(dns_socket(&[IpAddress::v4(192, 168, 0, 254)]));
+        plane.set_dns(Some(h));
+        let q = plane.dns_start(iface.context(), &mut set, &mut io, 0xAA, 11, 0x30).unwrap();
+        assert_eq!(plane.dns_poll(&mut set, 0xAA, q).unwrap_err(), E_EMPTY);
+        assert_eq!(plane.dns_poll(&mut set, 0xBB, q).unwrap_err(), E_BAD_HANDLE);
+        io.put(0x31, b"bad name!");
+        assert_eq!(
+            plane.dns_start(iface.context(), &mut set, &mut io, 0xAA, 9, 0x31).unwrap_err(),
+            E_BAD_ARGS
+        );
+        plane.close(&mut set, 0xAA, q).unwrap();
+        assert_eq!(plane.dns_poll(&mut set, 0xAA, q).unwrap_err(), E_BAD_HANDLE);
+        // The per-client cap.
+        for _ in 0..DNS_PER_CLIENT {
+            plane.dns_start(iface.context(), &mut set, &mut io, 0xAA, 11, 0x30).unwrap();
+        }
+        assert_eq!(
+            plane.dns_start(iface.context(), &mut set, &mut io, 0xAA, 11, 0x30).unwrap_err(),
+            E_REFUSED
+        );
+        plane.dns_reset(&mut set, &[]);
+        plane.iface = IfaceInfo {
+            ip: ip_pack(10, 0, 2, 15),
+            prefix: 24,
+            gw: ip_pack(10, 0, 2, 2),
+            dns0: ip_pack(10, 0, 2, 3),
+            configured: true,
+            dhcp: true,
+        };
+        let (r0, r1) = plane.iface_info();
+        assert_eq!((iface_ip(r0), iface_prefix(r0)), (ip_pack(10, 0, 2, 15), 24));
+        assert_ne!(r0 & IFACE_DHCP, 0);
+        assert_eq!(r1, ip_pack(10, 0, 2, 2) | (ip_pack(10, 0, 2, 3) << 32));
     }
 }

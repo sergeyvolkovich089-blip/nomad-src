@@ -777,25 +777,21 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             }
         }
         BootRole::SrvNet => {
-            // The module facts page: a fresh pool frame carrying the
-            // bundled VarTable (the srv-fs discipline — drawn, copied,
-            // minted READ into the child's tranche).
-            let facts = facts_page(pool, world.self_as, entry.facts?)?;
-            push(
-                &mut grants,
-                &mut n,
-                Entry {
-                    kind: tranche::ROLE_MODULE,
-                    handle: facts.0 as u64,
-                    badge: 0,
-                    aux: 1,
-                },
-            );
-            // The timer door (`tsrv`): the loop's clock word — the
-            // net stack's own composition. Absent is honest (the
-            // yield-poll degrade, the module docs' own fallback).
-            if let Some(timer_door) = door_of(world, BootRole::Timer) {
-                push(&mut grants, &mut n, service_grant(timer_door, timerabi::TIMER_SERVICE_BRAND, 0));
+            // The module facts page (the static address plan): a fresh
+            // pool frame carrying the bundled VarTable. A plan line
+            // without `facts=` leaves the stack to DHCPv4.
+            if let Some(names) = entry.facts {
+                let facts = facts_page(pool, world.self_as, names)?;
+                push(
+                    &mut grants,
+                    &mut n,
+                    Entry {
+                        kind: tranche::ROLE_MODULE,
+                        handle: facts.0 as u64,
+                        badge: 0,
+                        aux: 1,
+                    },
+                );
             }
             // SRV.Dev's door (`devs`): CLAIM_CLASS(net) spawns the
             // NIC driver. The boot order raises dev before srv-net; a

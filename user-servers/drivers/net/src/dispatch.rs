@@ -107,8 +107,13 @@ pub trait NicDevice {
 /// The SEND seam — the bound endpoint's notification fires through
 /// it (the real one is the raw wrapper; the host fake records).
 pub trait NotifyRoute {
-    /// The fire-and-forget SEND (event bits in `data[0]`).
+    /// The fire-and-forget SEND (event bits in `data[0]`) — never
+    /// blocks (a full or dead channel answers `false`).
     fn send(&mut self, ep: u64, events: u64) -> bool;
+    /// Drops a bound endpoint the driver no longer keeps (a re-BIND or
+    /// an unbind — the BIND branch owns the conveyed cap; without the
+    /// destroy every re-bind leaked one table slot).
+    fn release(&mut self, _ep: u64) {}
 }
 
 /// The driver's RX voice (32-byte chunks — the log ring's line
@@ -117,35 +122,83 @@ pub trait NotifyRoute {
 /// every boot was a black box; this line separates "the device never
 /// delivered" from "the driver never fetched" (the rx hunt's finding
 /// F2).
+#[allow(dead_code)]
 fn rx_log(text: &str) {
     for chunk in text.as_bytes().chunks(32) {
         nomad::log::log(chunk);
     }
 }
 
-/// The real route — a deliberate no-op. **Runs only in Mimoza ring 3.**
+/// `prefix` + a decimal number, built on the stack (no heap — the RX
+/// path's own rule).
+fn rx_log_num(prefix: &[u8], mut n: u64) {
+    let mut line = [0u8; 32];
+    let p = prefix.len().min(16);
+    line[..p].copy_from_slice(&prefix[..p]);
+    let mut digits = [0u8; 20];
+    let mut k = 0;
+    loop {
+        digits[k] = b'0' + (n % 10) as u8;
+        k += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let mut at = p;
+    while k > 0 && at < line.len() {
+        k -= 1;
+        line[at] = digits[k];
+        at += 1;
+    }
+    nomad::log::log(&line[..at]);
+}
+
+/// The real route: a **non-blocking** `IPC_TRY_SEND` of the event
+/// bits at the stack's bound notify channel. **Runs only in nomad
+/// ring 3.**
+///
+/// History: the old kernel only had the rendezvous SEND — fired from
+/// inside a CALL context (op_tx before the reply, op_rx after the
+/// delivery, on_irq) it deadlocked against the single-threaded stack
+/// (the 2026-11-15 rx hunt's finding F1), so this route was a no-op
+/// and the stack polled every 100 ms. Nomad's channels have
+/// `IPC_TRY_SEND`: a full ring answers `IPC_WOULD_BLOCK` and the
+/// driver moves on (the stack is already due to wake — the ring holds
+/// unread events), a dead stack answers an error — both are the
+/// best-effort contract, never a block. The stack binds the channel
+/// to its sleep handle (`IPC_CHANNEL_NOTIFY`), so the send is its wake.
 pub struct RealNotifyRoute;
 
 impl NotifyRoute for RealNotifyRoute {
     fn send(&mut self, ep: u64, events: u64) -> bool {
-        // The RX wake rides the stack's own 100 ms poll (the timer
-        // plane is the verified wake — run9: 28 fires, the stack
-        // re-arming every period). This route is a no-op because the
-        // SEND it used to issue is a RENDEZVOUS at an endpoint: the
-        // kernel queues the message and blocks the sender when the
-        // receiver is not parked (ipc's send_endpoint), and the driver
-        // fires it from inside a CALL context — op_tx before the
-        // reply, op_rx after the delivery, on_irq — where the
-        // single-threaded stack is by definition in a CALL to this
-        // very driver or to the timer: the pair deadlocks
-        // deterministically once frames flow (the 2026-11-15 rx
-        // hunt's finding F1; the old comment's "best effort — fails
-        // silently" described semantics the kernel does not have).
-        // The future fix is a non-blocking endpoint-notify verb; the
-        // fast path cannot serve it (dispatch_msg takes a task cap —
-        // Process/Start only — an endpoint cap refuses).
-        let _ = (ep, events);
-        true
+        #[cfg(target_os = "none")]
+        {
+            matches!(
+                nomad::ipc::ipc_try_send(
+                    nomad::cap::CapHandle(ep as usize),
+                    nomad::cap::CapKind::Ref,
+                    events as usize,
+                ),
+                nomad::SysResult::Ok(_)
+            )
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (ep, events);
+            true
+        }
+    }
+
+    fn release(&mut self, ep: u64) {
+        #[cfg(target_os = "none")]
+        {
+            let _ = nomad::cap::cap_destroy(nomad::cap::CapHandle(ep as usize));
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = ep;
+        }
     }
 }
 
@@ -208,6 +261,9 @@ pub struct Volume<D: NicDevice, N: NotifyRoute> {
     notify_ep: u64,
     notify: N,
     rx_notified: bool,
+    /// The interrupt lane is up (the demux worker holds the lines) —
+    /// BIND's answer tells the stack whether it may sleep.
+    pub irq_live: bool,
     tx_was_drained: bool,
 }
 
@@ -228,6 +284,7 @@ impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
             rx_pending: None,
             notify_ep: VOID_CAP,
             rx_notified: false,
+            irq_live: false,
             tx_was_drained: false,
         }
     }
@@ -374,8 +431,11 @@ impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
                 static EMPTY: core::sync::atomic::AtomicUsize =
                     core::sync::atomic::AtomicUsize::new(0);
                 let n = EMPTY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if n % 8 == 0 {
-                    rx_log(&alloc::format!("nic: rx empty #{}", n));
+                // The hot path never allocates (the driver's heap is a
+                // bump arena — a per-poll `format!` leaked it dry);
+                // a rare stack-built line keeps the observability.
+                if n % 1024 == 0 {
+                    rx_log_num(b"nic: rx empty #", n as u64);
                 }
                 return Reply::err(req.tag, NIC_E_EMPTY);
             };
@@ -388,7 +448,6 @@ impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
             let buf = unsafe { self.rx.slice(slot as usize) };
             match self.dev.rx_complete(token, buf) {
                 Ok((hdr, pkt_len)) if pkt_len > 0 => {
-                    rx_log(&alloc::format!("nic: rx frame len={}", pkt_len));
                     self.rx_pending = Some((slot, hdr, pkt_len));
                 }
                 _ => {
@@ -446,9 +505,16 @@ impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
 
     /// `BIND`: the stack's notification endpoint (or none).
     fn op_bind(&mut self, req: &Request) -> Reply {
-        self.notify_ep = req.frame_cap;
+        // The previous binding is the driver's own conveyed cap: drop
+        // it before the new one takes its place (a re-BIND or the
+        // stack's VOID unbind).
+        let old = self.notify_ep;
+        if old != VOID_CAP && old != 0 && old != req.frame_cap {
+            self.notify.release(old);
+        }
+        self.notify_ep = if req.frame_cap == 0 { VOID_CAP } else { req.frame_cap };
         self.rx_notified = false;
-        Reply::ok(req.tag, 0, 0)
+        Reply::ok(req.tag, if self.irq_live { nicabi::NIC_BIND_IRQ } else { 0 }, 0)
     }
 
     /// The transmit drain: pops every completed transmission,
@@ -704,7 +770,8 @@ pub fn run<D: NicDevice, N: NotifyRoute>(
         })
         .collect();
     lines.extend_from_slice(&claims);
-    let _worker = drv::serve::spawn_demux_lines(auth.as_cap, auth.service_ep, &lines);
+    volume.irq_live = !lines.is_empty()
+        && drv::serve::spawn_demux_lines(auth.as_cap, auth.service_ep, &lines);
     let mut loop_ = match nomad::server::ServerLoop::bind_conveyed(
         nomad::cap::CapHandle(auth.service_ep as usize),
         nomad::cap::CapHandle(auth.as_cap as usize),
@@ -844,6 +911,31 @@ mod tests {
             self.0.borrow_mut().1.push(events);
             true
         }
+        fn release(&mut self, ep: u64) {
+            RELEASED.with(|r| r.borrow_mut().push(ep));
+        }
+    }
+
+    std::thread_local! {
+        /// The released endpoints (the re-BIND's destroy book).
+        static RELEASED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn rebind_releases_the_previous_endpoint_once() {
+        let (mut vol, _dev, _notify, _rx, _tx) = volume();
+        RELEASED.with(|r| r.borrow_mut().clear());
+        let bind = |cap| Request { opcode: NIC_OP_BIND, tag: TAG, len: 0, frame_cap: cap };
+        assert_eq!(vol.on_call(&bind(0xE1), &mut FakeResolver::new()).status, NIC_OK);
+        assert_eq!(vol.on_call(&bind(0xE2), &mut FakeResolver::new()).status, NIC_OK);
+        // The same cap again is not a release (nothing changes hands);
+        // the interrupt lane shows in the answer.
+        vol.irq_live = true;
+        assert_eq!(vol.on_call(&bind(0xE2), &mut FakeResolver::new()).result0, nicabi::NIC_BIND_IRQ);
+        assert_eq!(vol.on_call(&bind(0xE2), &mut FakeResolver::new()).status, NIC_OK);
+        assert_eq!(vol.on_call(&bind(VOID_CAP), &mut FakeResolver::new()).status, NIC_OK);
+        assert_eq!(vol.notify_ep, VOID_CAP);
+        RELEASED.with(|r| assert_eq!(*r.borrow(), vec![0xE1, 0xE2]));
     }
 
     /// The fake resolver: one leaked buffer per resolve.

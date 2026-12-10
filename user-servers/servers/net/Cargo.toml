@@ -18,7 +18,7 @@ required-features = ["boot"]
 # The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
 libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
 # The TCP/IP core: no_std, Sans-I/O — the phy seam is ours.
-smoltcp = { version = "0.14", default-features = false, features = ["alloc", "proto-ipv4", "socket-tcp", "socket-udp", "medium-ethernet"] }
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "proto-ipv4", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-dns", "dns-max-server-count-4", "dns-max-result-count-4", "medium-ethernet"] }
 # The socket buffers' storage (smoltcp's own — the ManagedSlice the
 # ring buffers wrap).
 managed = { version = "0.8", default-features = false, features = ["alloc"] }
@@ -31,10 +31,7 @@ netsockabi = { package = "mimoza-netsockabi", path = "../../abi/netsockabi" }
 nicabi = { package = "mimoza-nicabi", path = "../../abi/nicabi" }
 # The Dev protocol (the claim's service cap) and the v5 reader.
 devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
-# The timer protocol (the composition's tick — TIME_NOW/SLEEP/CANCEL).
-timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi" }
-# The boot VarTable's reader (the bring-up facts: net.ip, net.prefix,
-# net.gw — read_facts's own words).
+# The boot VarTable's reader (the optional static address facts).
 boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg", optional = true }
 # The userspace funnel (the pool draws, the CALLs, the replies).
 nomad = { package = "libnomad", path = "../../libnomad" }

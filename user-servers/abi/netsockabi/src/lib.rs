@@ -94,7 +94,10 @@
 /// numbers, the version word tells the peers apart. v3: the STREAM
 /// wing (TCP, ops 8..13 — smoltcp's own sockets); the frozen words
 /// keep their numbers, the stream words land at the table's end.
-pub const VERSION: u64 = 3;
+/// v4: the resolver + interface wing (ops 14..16 — DNS_START,
+/// DNS_POLL, IFACE_INFO; the stack's DHCPv4 lease or static facts
+/// answer them).
+pub const VERSION: u64 = 4;
 
 // ---------------------------------------------------------------------------
 // Opcodes
@@ -147,6 +150,20 @@ pub const NS_OP_STREAM_RECV: u64 = 12;
 /// `STREAM_STATE` (v3) — the lane's own word: `r0` the state, `r1` the
 /// readiness bits (the poll probe's sibling for a stream).
 pub const NS_OP_STREAM_STATE: u64 = 13;
+/// `DNS_START` (v4) — start an A-record lookup: the conveyed frame holds
+/// the name's `len` bytes (ASCII, ≤ [`MAX_DNS_NAME`]); the answer is a
+/// query handle (the CLOSE word cancels it). The query rides the
+/// stack's resolver (the DHCP lease's servers, or none — E_REFUSED).
+pub const NS_OP_DNS_START: u64 = 14;
+/// `DNS_POLL` (v4) — the query's progress: [`E_EMPTY`] while pending;
+/// on success `r0` = the address count (≥ 1), `r1` = the first IPv4
+/// (packed) — the handle is spent; a failed lookup answers
+/// [`E_NOT_FOUND`] (the handle is spent too).
+pub const NS_OP_DNS_POLL: u64 = 15;
+/// `IFACE_INFO` (v4) — the interface's addressing: `r0` = ip (packed,
+/// low 32) | prefix << 32 | [`IFACE_CONFIGURED`] / [`IFACE_DHCP`] flag
+/// bits; `r1` = gateway (low 32) | first DNS server << 32.
+pub const NS_OP_IFACE_INFO: u64 = 16;
 
 // ---------------------------------------------------------------------------
 // Status codes
@@ -178,6 +195,31 @@ pub const E_CLOSED: u64 = 8;
 /// The stream op named a datagram lane (or a datagram op named a
 /// stream lane) — the mix refuses (v3's own wall).
 pub const E_NOT_STREAM: u64 = 9;
+/// The name lookup failed (no such name, every server timed out) —
+/// v4's resolver row.
+pub const E_NOT_FOUND: u64 = 10;
+
+/// The resolver's name ceiling (the DNS wire's own 255 octets).
+pub const MAX_DNS_NAME: u64 = 255;
+
+/// `IFACE_INFO` r0 flag: the interface has an address (static facts or
+/// a live DHCP lease).
+pub const IFACE_CONFIGURED: u64 = 1 << 40;
+/// `IFACE_INFO` r0 flag: the address came from DHCPv4.
+pub const IFACE_DHCP: u64 = 1 << 41;
+
+/// Packs `IFACE_INFO`'s `r0` (ip | prefix<<32 | flags).
+pub const fn iface_word(ip: u64, prefix: u64, flags: u64) -> u64 {
+    (ip & 0xFFFF_FFFF) | ((prefix & 0xFF) << 32) | flags
+}
+/// `IFACE_INFO` r0's ip half.
+pub const fn iface_ip(r0: u64) -> u64 {
+    r0 & 0xFFFF_FFFF
+}
+/// `IFACE_INFO` r0's prefix length.
+pub const fn iface_prefix(r0: u64) -> u64 {
+    (r0 >> 32) & 0xFF
+}
 
 /// The plane's datagram ceiling (the IPv4 path MTU the stack owns —
 /// 1500 minus the IP/UDP headers; SEND answers [`E_TOO_LARGE`]
@@ -319,6 +361,21 @@ impl Request {
     /// Shapes a `STREAM_STATE` (v3): the lane's own word.
     pub fn stream_state(tag: u64, handle: u64) -> Self {
         Self { op: NS_OP_STREAM_STATE, tag, a0: handle, a1: 0 }
+    }
+
+    /// Shapes a `DNS_START` (v4): the frame carries `name_len` bytes.
+    pub fn dns_start(tag: u64, name_len: u64) -> Self {
+        Self { op: NS_OP_DNS_START, tag, a0: name_len, a1: 0 }
+    }
+
+    /// Shapes a `DNS_POLL` (v4) of a query handle.
+    pub fn dns_poll(tag: u64, handle: u64) -> Self {
+        Self { op: NS_OP_DNS_POLL, tag, a0: handle, a1: 0 }
+    }
+
+    /// Shapes an `IFACE_INFO` (v4).
+    pub fn iface_info(tag: u64) -> Self {
+        Self { op: NS_OP_IFACE_INFO, tag, a0: 0, a1: 0 }
     }
 
     /// The request's data slots (the invocation convention's four
@@ -496,7 +553,7 @@ mod tests {
         assert_eq!((NS_OP_STREAM_DIAL, NS_OP_STREAM_LISTEN, NS_OP_STREAM_ACCEPT), (8, 9, 10));
         assert_eq!((NS_OP_STREAM_SEND, NS_OP_STREAM_RECV, NS_OP_STREAM_STATE), (11, 12, 13));
         assert_eq!((E_CLOSED, E_NOT_STREAM), (8, 9));
-        assert_eq!(VERSION, 3);
+        assert!(VERSION >= 3);
         assert_eq!(MAX_STREAM, 4096);
         // The state words' own row: connecting/established/closed and
         // the readiness bits — the poll probe's stream sibling.
@@ -512,6 +569,20 @@ mod tests {
                 assert_ne!(c, d, "status codes must never collide");
             }
         }
+    }
+
+    #[test]
+    fn the_v4_resolver_words_append_to_the_frozen_table() {
+        assert_eq!((NS_OP_DNS_START, NS_OP_DNS_POLL, NS_OP_IFACE_INFO), (14, 15, 16));
+        assert_eq!(E_NOT_FOUND, 10);
+        assert_eq!(VERSION, 4);
+        for req in [Request::dns_start(1, 11), Request::dns_poll(2, 0x41), Request::iface_info(3)] {
+            assert_eq!(Request::decode(&req.data()), req);
+        }
+        let w = iface_word(ip_pack(10, 0, 2, 15), 24, IFACE_CONFIGURED | IFACE_DHCP);
+        assert_eq!((iface_ip(w), iface_prefix(w)), (ip_pack(10, 0, 2, 15), 24));
+        assert_ne!(w & IFACE_CONFIGURED, 0);
+        assert_ne!(w & IFACE_DHCP, 0);
     }
 
     #[test]

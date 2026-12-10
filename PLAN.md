@@ -84,18 +84,26 @@ Nomad — нативная capability-ОС с моделью боксов (в д
   - [x] Добавлены `user-servers/libc/tests/libsmoke.c` и `dyn-smoke.c` + host-тест `nomad_clang_shared_and_dynamic_pie_smoke` в `libshared/src/toolchain.rs` (`libshared` 56/56, `srv-exec` 60/60, `build-bundle` 1/1).
   - [x] Добавлен QEMU smoke (`libsmoke.so` в `/lib/libsmoke.so` + `/system/bin/dyn-smoke` + `/system/bin/dyn-smoke.mf` с `<lib ... pin="..."/>`), запускаемый из `smoke-auth` через `srv-exec` (`PM_OP_LAUNCH` + `PM_WAIT_FLAG_PARK`). Проверено в QEMU (`DYN-SMOKE-OK`, `smoke: dyn-smoke ok`, `C-SMOKE-OK`, `AUTH-SMOKE-OK`, `power: S5 (off)` без `spawn refused` и паник).
 
-#### Фаза 3. Сеть (без 100 мс поллинга, DHCP, DNS, багфиксы `srv-net`)
-- [ ] **3.1 Событийное пробуждение `drv-net` → `srv-net`:**
-  - [ ] Реализовать неблокирующий `RealNotifyRoute::send` (`user-servers/drivers/net/src/dispatch.rs:127-150`), освобождать старый `notify_ep` в `op_bind`, убрать `alloc::format!` на горячем пути RX / перевести `drv-net` с `Bump` на `libmalloc`.
-  - [ ] В `user-servers/servers/net/src/main.rs` создать `SyncKObj`, привязать `doorbell` и `nic_notify` через `ipc_channel_notify`, вызывать `phy.client.bind(nic_notify)` и заменить 100 мс `srv-timer` + `ipc_recv_buf` на `sleep_wait_until(sync, iface.poll_delay(...))`.
-- [ ] **3.2 Критические фиксы `user-servers/servers/net/src/sockets.rs`:**
-  - [ ] Исправить рассинхрон `free_slot`/`find` (хранить `id` в `Entry` / `BTreeMap` или generation-таблице) + добавить регрессионный тест `dial → close → dial → send/recv`.
-  - [ ] Проверять `entry.kind == Kind::Dgram` в UDP-методах (`send`, `send_to`, `recv`, `poll`), возвращая `E_NOT_STREAM` вместо паники.
-  - [ ] Поддержать `stream_state` на `Kind::Listen` (отдавать `STREAM_READABLE` при наличии входящего соединения).
-- [ ] **3.3 DHCPv4 и DNS:**
-  - [ ] Включить `socket-dhcpv4`, `socket-dns`, `dns-max-server-count-4`, `dns-max-result-count-4` для `smoltcp 0.14.0` в `user-servers/servers/net/Cargo.toml`.
-  - [ ] Сделать статические `net.ip`/`net.prefix`/`net.gw` опциональными в `servers/net/src/main.rs`; при отсутствии фактов запускать `dhcpv4::Socket` и применять конфигурацию по `dhcpv4::Event::Configured`.
-  - [ ] Добавить v4-опкоды `NS_OP_DNS_START`, `NS_OP_DNS_POLL`, `NS_OP_IFACE_INFO` в `user-servers/abi/netsockabi/src/lib.rs` и их обработчики в `srv-net`.
+#### Фаза 3. Сеть (без 100 мс поллинга, DHCP, DNS, багфиксы `srv-net`) *(выполнено 2026-12-11, ветка `work/plan-2026-12-10`; открытое — в конце фазы)*
+- [x] **3.1 Событийное пробуждение `drv-net` → `srv-net`:**
+  - [x] Реализовать неблокирующий `RealNotifyRoute::send` (`user-servers/drivers/net/src/dispatch.rs:127-150`), освобождать старый `notify_ep` в `op_bind`, убрать `alloc::format!` на горячем пути RX / перевести `drv-net` с `Bump` на `libmalloc`.
+  - [x] В `user-servers/servers/net/src/main.rs` создать `SyncKObj`, привязать `doorbell` и `nic_notify` через `ipc_channel_notify`, вызывать `phy.client.bind(nic_notify)` и заменить 100 мс `srv-timer` + `ipc_recv_buf` на `sleep_wait_until(sync, iface.poll_delay(...))`.
+- [x] **3.2 Критические фиксы `user-servers/servers/net/src/sockets.rs`:**
+  - [x] Исправить рассинхрон `free_slot`/`find` (хранить `id` в `Entry` / `BTreeMap` или generation-таблице) + добавить регрессионный тест `dial → close → dial → send/recv`.
+  - [x] Проверять `entry.kind == Kind::Dgram` в UDP-методах (`send`, `send_to`, `recv`, `poll`), возвращая `E_NOT_STREAM` вместо паники.
+  - [x] Поддержать `stream_state` на `Kind::Listen` (отдавать `STREAM_READABLE` при наличии входящего соединения).
+- [x] **3.3 DHCPv4 и DNS:**
+  - [x] Включить `socket-dhcpv4`, `socket-dns`, `dns-max-server-count-4`, `dns-max-result-count-4` для `smoltcp 0.14.0` в `user-servers/servers/net/Cargo.toml`.
+  - [x] Сделать статические `net.ip`/`net.prefix`/`net.gw` опциональными в `servers/net/src/main.rs`; при отсутствии фактов запускать `dhcpv4::Socket` и применять конфигурацию по `dhcpv4::Event::Configured`.
+  - [x] Добавить v4-опкоды `NS_OP_DNS_START`, `NS_OP_DNS_POLL`, `NS_OP_IFACE_INFO` в `user-servers/abi/netsockabi/src/lib.rs` и их обработчики в `srv-net`.
+
+> **Как сделано и что осталось открытым (фаза 3):**
+> - `BIND` теперь отвечает флагом `NIC_BIND_IRQ`: `srv-net` спит до `poll_delay` (не дольше 1 с), только если у драйвера есть линия прерываний; иначе просыпается раз в 100 мс. Таймер-сервер `srv-net` больше не использует; `phy.receive` пропускает отфильтрованный плагином кадр, а не обрывает приём.
+> - Статические `net.*` необязательны: без `facts=` в `boot.plan` включается DHCPv4 (`NOMAD_NET_DHCP=1 build.py image --guest a`). QEMU: `static 10.0.0.1/24` и `dhcp 10.0.2.15/24`, оба прогона без паник, `DYN-SMOKE-OK`, `power: S5 (off)`.
+> - **Не сделано:** перевод `drv-net` с `Bump` на `libmalloc` (убран только `alloc::format!` на горячем пути; `drv-nic`/`drv-rng` тоже на `Bump`).
+> - **Не проверено вживую:** сам DNS-запрос (`DNS_START`/`DNS_POLL`) — только host-тесты; реальное пробуждение по RX под нагрузкой и TCP через `libposix` на стенде. Клиентов `NS_OP_DNS_*` и `getaddrinfo` ещё нет (Блок B.2).
+> - `auth: authr down` в гостe A одиночного запуска ожидаем (нет гостя B).
+
 
 #### Фаза 4. Нативные утилиты и ФС (под модель боксов)
 - [ ] **4.1 Нативные утилиты (`user-servers/native/utils/`, `build-utils.sh`):**

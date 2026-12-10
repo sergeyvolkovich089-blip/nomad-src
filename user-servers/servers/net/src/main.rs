@@ -6,45 +6,29 @@
 //! ## The bring-up chain
 //!
 //! ```text
-//! birthright               proc +0, service ep +1, module window +2,
-//!                         pool +3 (the grant order is the config's)
-//! VarWindow::open          the module window's v5 table — the facts
-//!                         `net.ip`, `net.prefix`, `net.gw` (the
-//!                         address plan; the NIC is found by role)
-//! the Dev service cap     SYS_CAP_ENUM by the `DEV_BRAND_SERVICE`
-//!                         brand — the registry's door (a spawn
-//!                         without it is the wiring tranche's bug)
-//! the timer service cap   SYS_CAP_ENUM by the `TIMER_SERVICE_BRAND`
-//!                         — the composition's clock (the loader's
-//!                         connect grant; absent = the poll fallback)
-//! NicClient::claim_class  DEV_CLAIM_CLASS(net) — the role claim: the
-//!                         manager hands the best net-class driver's
-//!                         service endpoint (the config carries no
-//!                         topology; the sidecar's class is the wiring)
-//! FramePool::new          the stack's own frames — the ABI's
-//!                         zero-copy surface, the book recycles
-//! INFO                    the MAC + the max packet (the MTU)
-//! Interface::new          smoltcp over the phy: Ethernet medium,
-//!                         static IPv4 from the facts
-//! BIND                    the driver's RX/TX notifications steal the
-//!                         stack's own park (the timer present)
-//! listen + poll + park    TCP echo on port 7 — the smoke's service;
-//!                         the tick is the timer's TIME_NOW, the park
-//!                         wakes on the SLEEP expiry, the NIC's
-//!                         notification and a client's CALL alike
+//! birthright             the tranche: own AS, doorbell, pool, and the
+//!                        optional config window (ROLE_MODULE)
+//! VarWindow::open        the static address plan, if there is one:
+//!                        `net.ip` + `net.prefix` [+ `net.gw`, `net.dns`]
+//! NicClient::claim_class DEV_CLAIM_CLASS(net) at SRV.Dev's door — the
+//!                        NIC by role, not by slot
+//! INFO                   the MAC + the max packet (the MTU)
+//! Interface::new         smoltcp over the phy; the static plan, or a
+//!                        DHCPv4 client when no plan was given
+//! BIND                   the driver rings our notify channel
+//! poll + sleep           TCP echo on port 7, the NSOCK door
 //! ```
 //!
-//! **The timer composition** (docs/drivers.md §9): the tick is
-//! `TIME_NOW` — retransmission timing is the clock's, not the loop
-//! counter's — and the loop parks on its own service endpoint, one
-//! outstanding `SLEEP` re-armed per round (`CANCEL` the stale arm,
-//! arm the next, park). The NIC's `BIND` notification and the timer's
-//! expiry steal the same park: any wake re-checks (the receiver's own
-//! discipline). A boot without the timer connect (or a timer that
-//! dies mid-run) degrades to the v1 yield-poll — the `BIND` is
-//! withdrawn first so the driver's notifications never block on a
-//! park that is not being parked (a SEND to an unwaited endpoint is
-//! a rendezvous).
+//! ## The wake
+//!
+//! One sleep handle (`SyncKObj`) carries every wake: the service
+//! doorbell and the NIC's notify channel are both bound to it
+//! (`IPC_CHANNEL_NOTIFY`), and the deadline is smoltcp's own
+//! `poll_delay` (retransmits, DHCP renewals, DNS retries). A delivery
+//! between the drain and the sleep stays in the handle's badge word,
+//! so nothing is lost. The sleep never exceeds [`HEARTBEAT_MS`] — or
+//! [`NO_IRQ_POLL_MS`] when the driver has no interrupt lane and only
+//! looks at its rings when called.
 //!
 //! ## Exit codes (the supervisor's ledger)
 //!
@@ -52,7 +36,7 @@
 //! |---|---|
 //! | 1 | the birthright was incomplete (a spawn bug) |
 //! | 2 | no Dev service authority — the registry's door is not granted (the wiring tranche) |
-//! | 3 | the config facts are missing or malformed (the loader's flatten lied) |
+//! | 3 | the static address facts are malformed (the loader's flatten lied) |
 //! | 4 | a kernel effect refused (the pool drew empty, a map came back) |
 //! | 5 | the role claim or the INFO refused (no net-class device on this machine) |
 //! | 6+ | the loop's raw exit word (the endpoint died; the supervisor's cue) |
@@ -64,23 +48,28 @@ extern crate alloc;
 
 
 use alloc::vec;
-use smoltcp::iface::{Config, Interface, SocketSet};
-use smoltcp::socket::tcp;
-use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpCidr, Ipv4Address};
+use smoltcp::iface::{Config, Interface, PollResult, SocketSet};
+use smoltcp::socket::{dhcpv4, tcp};
+use smoltcp::time::{Duration, Instant};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 
 use boot_protocol::vars::VarWindow;
-use srv_net::client::{FramePool, NicClient, Pipeline, TimerClient, FRAME_LEN};
+use srv_net::client::{FramePool, NicClient, Pipeline, FRAME_LEN};
 use srv_net::phy::NicPhy;
+use srv_net::sockets::{dns_socket, IfaceInfo, SocketPlane};
 
-/// The park's period: the deadline the loop re-arms each round (the
-/// idle wake — retransmission timing advances even on a silent
-/// wire). 100 ms: the smoke's TCP echo granularity.
-const POLL_PERIOD_NS: u64 = 100_000_000;
+/// The longest sleep with a working interrupt lane: the safety net
+/// against a notification lost on the driver's side.
+const HEARTBEAT_MS: u64 = 1000;
+/// The longest sleep when the driver only looks at its rings on a call.
+const NO_IRQ_POLL_MS: u64 = 100;
+/// The shortest sleep after a poll that moved nothing: smoltcp may ask
+/// for "now" while the device refuses a frame, and that must not spin.
+const IDLE_FLOOR_MS: u64 = 1;
 
-/// The outstanding sleep's correlation tag (one arm at a time — the
-/// re-arm `CANCEL`s the stale one under the same tag).
-const SLEEP_TAG: u64 = 0x4E_53; // "NS"
+/// The sleep handle's badge bits.
+const WAKE_DOORBELL: usize = 1;
+const WAKE_NIC: usize = 2;
 
 /// The service cap of the given brand — the tranche's `ROLE_SERVICE`
 /// entries' badges (the Dev registry's door, the timer's service
@@ -138,7 +127,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 /// |---|---|
 /// | 1 | the birthright contract was violated |
 /// | 2 | no Dev service authority (the wiring tranche) |
-/// | 3 | the config facts are missing or malformed |
+/// | 3 | the static address facts are malformed |
 /// | 4 | a kernel effect refused |
 /// | 5 | the claim or the INFO refused |
 fn exit(code: u64) -> ! {
@@ -147,34 +136,129 @@ fn exit(code: u64) -> ! {
     nomad::task::task_exit(code as usize)
 }
 
-/// The module window's v5 table: the config facts (`net.ip`,
-/// `net.prefix`, `net.gw` — the address plan; the NIC itself is found
-/// **by role** (`DEV_CLAIM_CLASS(net)`), so the config carries no
-/// topology).
-struct Facts {
-    pub ip: u64,
-    pub prefix: u64,
-    pub gw: u64,
+/// The static address plan (the module window's VarTable). The words
+/// are big-endian-packed (`10.0.0.1` = `0x0A000001`).
+struct StaticPlan {
+    addr: Ipv4Cidr,
+    gw: Option<Ipv4Address>,
+    dns: Option<Ipv4Address>,
 }
 
-/// Reads the facts — every one of them mandatory (a stack without an
-/// address is a toy).
+/// Reads the plan: `None` when the window carries no `net.ip` (the
+/// stack asks DHCPv4 instead).
 ///
 /// # Safety
 /// The window is the bring-up's own live mapping of `pages` pages.
-unsafe fn read_facts(module_virt: u64, pages: u64) -> Facts {
+unsafe fn read_plan(module_virt: u64, pages: u64) -> Option<StaticPlan> {
     let bytes = unsafe {
         core::slice::from_raw_parts(module_virt as *const u8, pages as usize * 4096)
     };
-    let window = VarWindow::open(bytes).expect("the module window lied");
-    let u64_var = |name: &str| -> Option<u64> {
-        window.u64_var(boot_protocol::var_id(name)).ok()
-    };
-    Facts {
-        ip: u64_var("net.ip").unwrap_or_else(|| exit(3)),
-        prefix: u64_var("net.prefix").unwrap_or_else(|| exit(3)),
-        gw: u64_var("net.gw").unwrap_or_else(|| exit(3)),
+    let window = VarWindow::open(bytes).unwrap_or_else(|_| exit(3));
+    let u64_var = |name: &str| window.u64_var(boot_protocol::var_id(name)).ok();
+    let ip_var = |name: &str| u64_var(name).map(|w| Ipv4Address::from_bits(w as u32));
+    let ip = ip_var("net.ip")?;
+    let prefix = u64_var("net.prefix").filter(|p| *p <= 32).unwrap_or_else(|| exit(3));
+    Some(StaticPlan {
+        addr: Ipv4Cidr::new(ip, prefix as u8),
+        gw: ip_var("net.gw"),
+        dns: ip_var("net.dns"),
+    })
+}
+
+/// The kernel clock (`TIME_NOW` ticks) as smoltcp's instants and back.
+#[derive(Clone, Copy)]
+struct Clock {
+    freq: u64,
+}
+
+impl Clock {
+    fn new() -> Self {
+        match nomad::time::time_freq() {
+            nomad::SysResult::Ok(f) if f > 0 => Self { freq: f as u64 },
+            _ => exit(4),
+        }
     }
+
+    fn ticks(self) -> u64 {
+        match nomad::time::time_now() {
+            nomad::SysResult::Ok(t) => t as u64,
+            nomad::SysResult::Err(_) => exit(4),
+        }
+    }
+
+    fn now(self) -> Instant {
+        Instant::from_micros((self.ticks() as u128 * 1_000_000 / self.freq as u128) as i64)
+    }
+
+    /// The absolute tick `delay` from now (rounded up, so the sleep
+    /// never ends before smoltcp's own deadline).
+    fn deadline(self, delay: Duration) -> usize {
+        let ticks = (delay.total_micros() as u128 * self.freq as u128).div_ceil(1_000_000);
+        self.ticks().saturating_add(ticks as u64) as usize
+    }
+}
+
+/// The NSOCK wire's packing of an address.
+fn wire_ip(a: Ipv4Address) -> u64 {
+    let o = a.octets();
+    netsockabi::ip_pack(o[0], o[1], o[2], o[3])
+}
+
+/// Applies an address configuration (the static plan, a DHCP lease, or
+/// `None` — the lease is gone) to the interface, the resolver and the
+/// plane's IFACE_INFO.
+fn apply_config(
+    iface: &mut Interface,
+    sockets: &mut SocketSet<'_>,
+    plane: &mut SocketPlane,
+    resolver: smoltcp::iface::SocketHandle,
+    config: Option<(Ipv4Cidr, Option<Ipv4Address>, &[IpAddress])>,
+    dhcp: bool,
+) {
+    let (addr, gw, servers) = match config {
+        Some((addr, gw, servers)) => (Some(addr), gw, servers),
+        None => (None, None, &[][..]),
+    };
+    iface.update_ip_addrs(|addrs| {
+        addrs.clear();
+        if let Some(a) = addr {
+            let _ = addrs.push(IpCidr::Ipv4(a));
+        }
+    });
+    match gw {
+        Some(g) => {
+            let _ = iface.routes_mut().add_default_ipv4_route(g);
+        }
+        None => {
+            iface.routes_mut().remove_default_ipv4_route();
+        }
+    }
+    // The resolver: armed only while it has a server to ask (an
+    // unarmed one refuses DNS_START instead of failing every lookup).
+    plane.set_dns(Some(resolver));
+    plane.dns_reset(sockets, servers);
+    if servers.is_empty() {
+        plane.set_dns(None);
+    }
+    plane.iface = match addr {
+        Some(a) => IfaceInfo {
+            ip: wire_ip(a.address()),
+            prefix: a.prefix_len() as u64,
+            gw: gw.map_or(0, wire_ip),
+            dns0: match servers.first() {
+                Some(IpAddress::Ipv4(v4)) => wire_ip(*v4),
+                _ => 0,
+            },
+            configured: true,
+            dhcp,
+        },
+        None => IfaceInfo { dhcp, ..IfaceInfo::default() },
+    };
+    let text = match addr {
+        Some(a) => alloc::format!("net: {} {}", if dhcp { "dhcp" } else { "static" }, a),
+        None => "net: no address".into(),
+    };
+    nomad::log::log(text.as_bytes());
 }
 
 #[unsafe(no_mangle)]
@@ -203,13 +287,10 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     let as_cap = tranche.first(nomad::tranche::ROLE_SELF_AS).map(|e| e.handle).unwrap_or_else(|| exit(1));
     let doorbell = tranche.first(nomad::tranche::ROLE_DOORBELL).map(|e| e.handle).unwrap_or_else(|| exit(1));
     let pool_cap = tranche.first(nomad::tranche::ROLE_POOL).map(|e| e.handle).unwrap_or_else(|| exit(1));
-    let module = tranche.first(nomad::tranche::ROLE_MODULE).unwrap_or_else(|| exit(3));
+    let module = tranche.first(nomad::tranche::ROLE_MODULE);
 
-    // The module window: the config facts' frame, mapped read-only
-    // into the stack's own space (the timer's convention; the page
-    // count rides the tranche's aux word — the geometry's honest
-    // carrier, PORT.md's kernel-gap answer).
-    let pages = module.aux.max(1);
+    // The module window (optional): the static address plan's frame,
+    // mapped read-only; the page count rides the tranche's aux word.
     // Полигон 2026-12-05: окно фактов — на семейной конвенции
     // 0x0000_0002_1000_0000 (perm/auth/timer: CONFIG/CRED/CLOCK_WINDOW).
     // Прежний 0x0000_6B00_0000_0000 сталкивался с SESSION_RING_BASE
@@ -217,18 +298,20 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     // на занятое фактовое окно — MAP_ALREADY_MAPPED (0xc8), клейм
     // умирал, стек exit(5).
     const MODULE_VIRT: u64 = 0x0000_0002_1000_0000;
-    match nomad::mem::mem_map(
-        nomad::cap::CapHandle(module.handle as usize),
-        nomad::cap::CapKind::Ref,
-        nomad::cap::CapHandle(as_cap as usize),
-        nomad::cap::CapKind::Ref,
-        MODULE_VIRT as usize,
-        nomad::cap::Rights::READ,
-    ) {
-        nomad::SysResult::Ok(_) => {}
-        nomad::SysResult::Err(_) => exit(4),
-    }
-    let facts = unsafe { read_facts(MODULE_VIRT, pages) };
+    let plan = module.and_then(|module| {
+        let nomad::SysResult::Ok(_) = nomad::mem::mem_map(
+            nomad::cap::CapHandle(module.handle as usize),
+            nomad::cap::CapKind::Ref,
+            nomad::cap::CapHandle(as_cap as usize),
+            nomad::cap::CapKind::Ref,
+            MODULE_VIRT as usize,
+            nomad::cap::Rights::READ,
+        ) else {
+            exit(4);
+        };
+        // SAFETY: mapped just above, for the process's life.
+        unsafe { read_plan(MODULE_VIRT, module.aux.max(1)) }
+    });
 
     // The registry's door: the Dev service endpoint, by brand (the
     // wiring tranche's grant — a spawn without it refuses here).
@@ -244,12 +327,6 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     // (install шёл после claim) mem_alloc(cap 0) отказывал, claim
     // падал и стек умирал exit(2) при живом devreg.
     srv_net::client::sessions_install(pool_cap, as_cap);
-
-    // The composition's clock: the timer service endpoint, by brand
-    // (the loader's connect grant under "tsrv"). Absent is honest —
-    // the loop degrades to the v1 yield-poll (the tick discipline's
-    // own fallback, documented in the module docs).
-    let timer_ep = find_ep_by_brand(&tranche, timerabi::TIMER_SERVICE_BRAND);
 
     // The claim — **by role, not slot** (the typed plane): the stack
     // asks for a network interface and the manager hands it the best
@@ -306,29 +383,19 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
         max_packet: info.max_packet as usize,
     };
 
-    // The interface: Ethernet over the NIC, static IPv4 from the
-    // config facts.
-    let config = Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress(mac)));
-    let mut iface = Interface::new(config, &mut phy, Instant::from_millis(0));
-    let octets = [
-        (facts.ip >> 24) as u8,
-        (facts.ip >> 16) as u8,
-        (facts.ip >> 8) as u8,
-        facts.ip as u8,
-    ];
-    let cidr = IpCidr::new(Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]).into(), facts.prefix as u8);
-    iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(cidr);
-    });
-    let gw = Ipv4Address::new(
-        (facts.gw >> 24) as u8,
-        (facts.gw >> 16) as u8,
-        (facts.gw >> 8) as u8,
-        facts.gw as u8,
-    );
-    if iface.routes_mut().add_default_ipv4_route(gw).is_err() {
-        exit(3);
-    }
+    // The interface: Ethernet over the NIC. The seed feeds smoltcp's
+    // DHCP/DNS transaction ids and the ephemeral ports — guessable ones
+    // would let anyone on the wire forge answers.
+    let clock = Clock::new();
+    let mut config = Config::new(HardwareAddress::Ethernet(smoltcp::wire::EthernetAddress(mac)));
+    config.random_seed = match nomad::random::u64() {
+        Ok(seed) => seed,
+        Err(_) => {
+            nomad::log::log(b"net: no entropy for the seed");
+            clock.ticks()
+        }
+    };
+    let mut iface = Interface::new(config, &mut phy, clock.now());
 
     // The echo service: one TCP socket, port 7.
     let mut sockets = SocketSet::new(vec![]);
@@ -355,68 +422,56 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
         Ok(l) => l,
         Err(_) => exit(6),
     };
-    let mut plane = srv_net::sockets::SocketPlane::new();
+    let mut plane = SocketPlane::new();
+
+    // The addressing: the static plan, or a DHCPv4 client.
+    let resolver = sockets.add(dns_socket(&[]));
+    let dhcp = match &plan {
+        Some(p) => {
+            let dns = p.dns.map(IpAddress::Ipv4);
+            let config = Some((p.addr, p.gw, dns.as_slice()));
+            apply_config(&mut iface, &mut sockets, &mut plane, resolver, config, false);
+            None
+        }
+        None => Some(sockets.add(dhcpv4::Socket::new())),
+    };
     let mut ns_io = srv_net::sockets::RealFrameIo { as_cap };
 
-    // The park's composition (the timer present): the old kernel
-    // delivered both the timer's expiry SEND and the client CALLs to
-    // the one parked endpoint; nomad's channels are per-destination —
-    // so the expiry rides the stack's **own notify channel** (the
-    // ported srv-timer's contract: the SLEEP request's cap slot
-    // carries the client's minted sender, the badge the tag), and
-    // the loop parks there. The driver's BIND stays withdrawn in v1
-    // (the pure poll — the packets flow at the period's latency; the
-    // rendezvous plane rides the demux-worker round). The first arm
-    // doubles as the timer's health probe: a timer that cannot take
-    // the SLEEP (dead, or a lying connect grant) leaves the loop the
-    // v1 yield-poll, not a park without a wake source.
-    let had_timer = timer_ep.is_some();
-    let mut timer = timer_ep.map(|ep| TimerClient { timer_ep: ep });
-    // The notify channel: the expiry's destination (minted sender
-    // conveyed per SLEEP, badge = the stack's tag — the ported
-    // timer's own contract).
-    let notify = match nomad::ipc::ipc_channel_create(16) {
-        nomad::SysResult::Ok(h) => h,
-        nomad::SysResult::Err(_) => exit(4),
+    // The wake: one sleep handle, the doorbell and the NIC's notify
+    // channel bound to it.
+    use nomad::cap::{CapHandle, CapKind};
+    let must = |r: nomad::SysResult| match r {
+        nomad::SysResult::Ok(v) => v,
+        nomad::SysResult::Err(code) => {
+            say_code("wake err=", code as u64);
+            exit(4)
+        }
     };
-    // The ABI's SLEEP deadline is ABSOLUTE: the probe arms
-    // now + the period. A relative period here armed a deadline
-    // already in the past (bring-up runs seconds after the counter
-    // started) and the hardware's past-comparator rule fired it at
-    // once — the boot's only HPET shot, acked by nobody.
-    let armed = match timer.as_ref().map(|t| t.time_now()) {
-        Some(Ok(now)) => timer
-            .as_ref()
-            .map(|t| {
-                t.sleep(now.saturating_add(POLL_PERIOD_NS), SLEEP_TAG, notify)
-                    .is_ok()
-            })
-            .unwrap_or(false),
-        // The timer went silent before its first answer: the loop's
-        // degrade owns it (the driver's poll never needed a park).
-        _ => false,
+    let sync = CapHandle(must(nomad::sleep::sleep_handle_create()));
+    let nic_notify = CapHandle(must(nomad::ipc::ipc_channel_create(16)));
+    must(nomad::ipc::ipc_channel_notify(
+        CapHandle(doorbell as usize),
+        CapKind::Ref,
+        sync,
+        CapKind::Owned,
+        WAKE_DOORBELL,
+    ));
+    must(nomad::ipc::ipc_channel_notify(nic_notify, CapKind::Owned, sync, CapKind::Owned, WAKE_NIC));
+    let max_sleep_ms = match phy.client.bind(Some(nic_notify.0)) {
+        Ok(true) => HEARTBEAT_MS,
+        Ok(false) => {
+            nomad::log::log(b"net: NIC without irq, polling");
+            NO_IRQ_POLL_MS
+        }
+        Err(code) => {
+            say_code("net: bind err=", code);
+            NO_IRQ_POLL_MS
+        }
     };
-    if !armed && had_timer {
-        timer = None;
-    }
 
-    // The loop: the tick is the timer's TIME_NOW (retransmission
-    // timing is the clock's, not the counter's), the park wakes on
-    // the SLEEP expiry, the NIC's notification and a client's CALL
-    // alike — any wake re-checks. The fallback (no timer, or one that
-    // dies mid-run) is the v1 yield-poll with the loop-counter tick,
-    // the BIND withdrawn so the driver's notifications never
-    // rendezvous on a park that is not parked.
-    let mut tick: u64 = 0;
-    let mut last_ns: u64 = 0;
     loop {
-        // 0. The doorbell drain: the socket plane — one dispatched
-        //    word per call (the session model's whole machinery:
-        //    CONNECT rings, REQ|NOTIFY trains, DONE replies), until
-        //    the door is empty. The drain rides the head of every
-        //    iteration in both compositions (a caller must not wedge
-        //    on a server that parks elsewhere); a closed doorbell is
-        //    the server's own death — the supervisor's cue.
+        // 1. The doorbell: every waiting client word (a REQ queues its
+        //    sends for the poll below).
         loop {
             let mut handler = srv_net::sockets::SocketsHandler {
                 plane: &mut plane,
@@ -431,73 +486,33 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
             }
         }
 
-        // 1. The park (the expiry channel — the timer composition) or
-        //    the yield (the fallback). The expiry word's sender badge
-        //    is the tag (the mint's own word); any other word parks
-        //    again. The service doorbell drains non-blockingly each
-        //    round: a client CALL arrives as a REQ-shaped doorbell
-        //    word (the session's ring behind it) — the sockets
-        //    tranche is not frozen in v1, and the honest answer is
-        //    the documented drop.
-        let mut fired = false;
-        if timer.is_some() {
-            let mut capbuf = [0usize; 5];
-            let (res, badge) = nomad::ipc::ipc_recv_buf(
-                nomad::cap::CapHandle(notify),
-                nomad::cap::CapKind::Owned,
-                capbuf.as_mut_ptr() as usize,
-                capbuf.len(),
-            );
-            match res {
-                nomad::SysResult::Ok(_word) => {
-                    // The expiry's word: the sender's badge is the
-                    // tag (the mint's word — the correlation).
-                    fired = badge as u64 == SLEEP_TAG;
+        // 2. The NIC's event words: their content is "look", which the
+        //    poll does anyway — drained so the ring never stays full.
+        while let (nomad::SysResult::Ok(_), _) =
+            nomad::ipc::ipc_try_recv(nic_notify, CapKind::Owned)
+        {}
+
+        // 3. The stack.
+        let moved = iface.poll(clock.now(), &mut phy, &mut sockets) != PollResult::None;
+
+        // 4. The lease.
+        if let Some(h) = dhcp {
+            let applied = match sockets.get_mut::<dhcpv4::Socket>(h).poll() {
+                None => None,
+                Some(dhcpv4::Event::Deconfigured) => Some(None),
+                Some(dhcpv4::Event::Configured(c)) => {
+                    let servers: vec::Vec<IpAddress> =
+                        c.dns_servers.iter().map(|a| IpAddress::Ipv4(*a)).collect();
+                    Some(Some((c.address, c.router, servers)))
                 }
-                nomad::SysResult::Err(c) => {
-                    // The channel died: the supervisor's cue.
-                    exit(c as u64 & 0xFF);
-                }
+            };
+            if let Some(lease) = applied {
+                let config = lease.as_ref().map(|(a, gw, dns)| (*a, *gw, dns.as_slice()));
+                apply_config(&mut iface, &mut sockets, &mut plane, resolver, config, true);
             }
-            // (The doorbell drain moved to the loop's head — every
-            // iteration, both compositions.)
-        } else {
-            // The fallback: the yield-poll (the cheap preemption
-            // point — the loop-counter tick below is the clock).
-            let _ = nomad::task::task_yield();
         }
 
-        // 2. The tick: on a fire-wake the timer just proved itself —
-        //    ask it (the absolute clock smoltcp's timers want); on any
-        //    other wake the period estimate rides (a 100 ms-granular
-        //    `now` is the echo's documented resolution — a retransmit
-        //    runs a period late at worst).
-        let now_ns = if fired {
-            match timer.as_ref().map(|t| t.time_now()) {
-                Some(Ok(ns)) => {
-                    last_ns = ns;
-                    ns
-                }
-                _ => {
-                    // The timer went silent between the fire and the
-                    // read: withdraw the BIND first — the driver must
-                    // not rendezvous on the dead park — then degrade to
-                    // the poll.
-                    let _ = phy.client.bind(nicabi::VOID_CAP);
-                    timer = None;
-                    tick = tick.wrapping_add(1);
-                    tick.saturating_mul(1_000_000)
-                }
-            }
-        } else {
-            last_ns = last_ns.saturating_add(POLL_PERIOD_NS);
-            last_ns
-        };
-        let now = Instant::from_millis((now_ns / 1_000_000) as i64);
-        iface.poll(now, &mut phy, &mut sockets);
-
-        // 3. The echo. The socket's `&mut` borrow ends at the block's
-        //    close (NLL) — the poll below takes the set.
+        // 5. The echo.
         {
             let socket = sockets.get_mut::<tcp::Socket>(echo);
             if socket.can_recv() {
@@ -508,22 +523,22 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
             }
         }
 
-        // 4. The re-arm: the fire's own round only. The stale arm is
-        //    left to fire — a late spurious wake re-checks and costs
-        //    nothing; nothing accumulates (each record dies at its own
-        //    expiry), and the alarm never goes dark between rounds.
-        if fired {
-            if let Some(t) = timer.as_ref() {
-                if t
-                    .sleep(now_ns.saturating_add(POLL_PERIOD_NS), SLEEP_TAG, notify)
-                    .is_err()
-                {
-                    // The timer went silent between the tick and the
-                    // arm: the same degrade as above.
-                    let _ = phy.client.bind(nicabi::VOID_CAP);
-                    timer = None;
-                }
+        // 6. The sleep: until a wake, smoltcp's deadline or the cap.
+        let max = Duration::from_millis(max_sleep_ms);
+        let mut delay = iface.poll_delay(clock.now(), &sockets).unwrap_or(max).min(max);
+        if delay == Duration::ZERO {
+            if moved {
+                continue;
             }
+            delay = Duration::from_millis(IDLE_FLOOR_MS);
+        }
+        if let nomad::SysResult::Err(code) =
+            nomad::sleep::sleep_wait_until(sync, CapKind::Owned, clock.deadline(delay))
+        {
+            // The handle is our own: only a broken kernel contract
+            // lands here.
+            say_code("net: sleep err=", code as u64);
+            exit(4);
         }
     }
 }

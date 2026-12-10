@@ -108,43 +108,27 @@ impl Device for NicPhy {
     type TxToken<'a> = NicTx<'a>;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        // One fetch attempt per poll: a free slot, one RX call, the
-        // RX hook's verdict.
-        let slot = self.pool.book.take()?;
-        let cap = self.pool.caps[slot];
-        // SAFETY: the slot is ours for the duration.
-        match self.client.rx(cap) {
-            Ok(len) => {
-                let accepted =
-                    self.pipeline
-                        .rx_filter(&mut RealPluginCall, cap, len);
-                if accepted {
-                    let pool_ptr: *mut FramePool = &mut self.pool;
-                    let phy_ptr: *mut NicPhy = self;
-                    Some((
-                        NicRx {
-                            pool: pool_ptr,
-                            slot,
-                            len,
-                            _life: core::marker::PhantomData,
-                        },
-                        NicTx {
-                            phy: phy_ptr,
-                            _life: core::marker::PhantomData,
-                        },
-                    ))
-                } else {
-                    // A silent drop — the frame is the stack's again.
-                    self.pool.book.put(slot);
-                    None
-                }
-            }
-            Err(_) => {
-                // Nothing to receive (or the device refused) — the
-                // slot goes back, the poll reports empty.
+        // A frame the RX hook drops is skipped, not reported as "no
+        // more": the driver re-arms its RX notification only when a
+        // fetch answers EMPTY, so the drain must reach it.
+        loop {
+            let slot = self.pool.book.take()?;
+            let cap = self.pool.caps[slot];
+            let Ok(len) = self.client.rx(cap) else {
+                // Nothing to receive (or the device refused).
                 self.pool.book.put(slot);
-                None
+                return None;
+            };
+            if !self.pipeline.rx_filter(&mut RealPluginCall, cap, len) {
+                self.pool.book.put(slot);
+                continue;
             }
+            let pool_ptr: *mut FramePool = &mut self.pool;
+            let phy_ptr: *mut NicPhy = self;
+            return Some((
+                NicRx { pool: pool_ptr, slot, len, _life: core::marker::PhantomData },
+                NicTx { phy: phy_ptr, _life: core::marker::PhantomData },
+            ));
         }
     }
 

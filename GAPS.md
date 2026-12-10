@@ -36,8 +36,8 @@
 | Ввод: `virtio-input` | `srv-input`, `drivers/ps2` и USB HID (`drivers/usb/src/hid.rs`) есть | Нет `virtio-input` (загружаемая библиотека / `PlatformTransport`, `DEVICE_HANDOFF`) |
 | USB (xHCI) | mass storage + HID есть | Не проверено на реальном железе |
 | Хранилище | `drivers/ahci`, `servers/disk` (`virtio-blk` с `ACCESS_PLATFORM`) | `virtio-blk` собран для таргета и покрыт unit-тестами; `disk.elf` ещё не включён в `build-bundle` для сквозного QEMU-стенда (`--virtio-disk`); нет NVMe |
-| Сеть | `virtio-net` + `srv-net` (smoltcp, UDP; TCP-операции в `netsockabi` 8–13) | Нет DHCP, DNS-резолвера, IPv6 (smoltcp собран IPv4-only); TCP через `libposix` не проверялся на стенде (`netsock.rs`: поле `stream` нигде не читается). Нет драйверов реальных NIC (`e1000`/`rtl8139`) |
-| MSI-X | векторы выделяются, порядок включения и volatile-запись исправлены | Работа MSI-X-векторов очередей под нагрузкой не проверена (`srv-net` живёт поллингом 100 мс — латентность и CPU) |
+| Сеть | `virtio-net`/`e1000`/`RTL8168` + `srv-net` (smoltcp: UDP, TCP, DHCPv4, резолвер `NS_OP_DNS_*`, `IFACE_INFO`) | Нет IPv6 (IPv4-only); DNS-запрос и TCP через `libposix` не проверены на стенде; нет `getaddrinfo`; `drv-net` ещё на `Bump`-куче |
+| MSI-X | векторы выделяются, порядок включения исправлен; `srv-net` просыпается по уведомлению драйвера (сон до `poll_delay`) | Работа под нагрузкой не проверена |
 | GPU / `virtio-gpu` | `srv-display` (GOP) есть в `user-servers/servers/display` | Нет `virtio-gpu` (2D/3D), не доведена роль композитора в `srv-init` и прогон в QEMU |
 | Звук | **нет** | HDA/`virtio-sound` — после ввода и графики |
 
@@ -64,7 +64,7 @@
 **Этап 2 — то, на что встанет оболочка:**
 2. `virtio-input` (плагин `srv-input`); `virtio-gpu` и подключение композитора к `srv-display`.
 3. PTY-сервер + Lua 5.4 в `nsh` + оставшиеся утилиты (`chpass`, `invol`, `salvol`, `pst`, `sigp`).
-4. Событийное пробуждение `drv-net` → `srv-net` через MSI-X (уйти от поллинга 100 мс), DHCP + DNS, проверка TCP.
+4. Проверка DNS-запроса и TCP на стенде; клиенты `NS_OP_DNS_*` (`getaddrinfo`).
 
 **Этап 3 — полноценность:**
 5. Асинхронные сигналы и настоящий `fork` (COW) — или осознанный отказ от `fork` в пользу `posix_spawn`.
