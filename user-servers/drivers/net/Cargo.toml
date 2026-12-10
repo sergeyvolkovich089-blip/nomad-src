@@ -45,5 +45,7 @@ nicabi = { package = "mimoza-nicabi", path = "../../abi/nicabi" }
 # The driver runtime: birthright discovery, the window mapper, the
 # frame resolver.
 drv = { package = "mimoza-drv", path = "../../libdrv" }
+# The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
+libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
 # The userspace funnel (the run's pool/map/dma effects, the replies).
 nomad = { package = "libnomad", path = "../../libnomad" }

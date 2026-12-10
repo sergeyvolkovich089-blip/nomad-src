@@ -36,7 +36,7 @@
 | Ввод: `virtio-input` | `srv-input`, `drivers/ps2` и USB HID (`drivers/usb/src/hid.rs`) есть | Нет `virtio-input` (загружаемая библиотека / `PlatformTransport`, `DEVICE_HANDOFF`) |
 | USB (xHCI) | mass storage + HID есть | Не проверено на реальном железе |
 | Хранилище | `drivers/ahci`, `servers/disk` (`virtio-blk` с `ACCESS_PLATFORM`) | `virtio-blk` собран для таргета и покрыт unit-тестами; `disk.elf` ещё не включён в `build-bundle` для сквозного QEMU-стенда (`--virtio-disk`); нет NVMe |
-| Сеть | `virtio-net`/`e1000`/`RTL8168` + `srv-net` (smoltcp: UDP, TCP, DHCPv4, резолвер `NS_OP_DNS_*`, `IFACE_INFO`) | Нет IPv6 (IPv4-only); DNS-запрос и TCP через `libposix` не проверены на стенде; нет `getaddrinfo`; `drv-net` ещё на `Bump`-куче |
+| Сеть | `virtio-net`/`e1000`/`RTL8168` + `srv-net` (smoltcp: UDP, TCP, DHCPv4, резолвер `NS_OP_DNS_*`, `IFACE_INFO`) | Нет IPv6 (IPv4-only); DNS-запрос и TCP через `libposix` не проверены на стенде; нет `getaddrinfo`; `drv-nic`/`drv-rng` ещё на `Bump`-куче |
 | MSI-X | векторы выделяются, порядок включения исправлен; `srv-net` просыпается по уведомлению драйвера (сон до `poll_delay`) | Работа под нагрузкой не проверена |
 | GPU / `virtio-gpu` | `srv-display` (GOP) есть в `user-servers/servers/display` | Нет `virtio-gpu` (2D/3D), не доведена роль композитора в `srv-init` и прогон в QEMU |
 | Звук | **нет** | HDA/`virtio-sound` — после ввода и графики |

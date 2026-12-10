@@ -67,10 +67,6 @@
 
 extern crate alloc;
 
-use core::alloc::{GlobalAlloc, Layout};
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 use virtio_drivers::device::net::VirtIONetRaw;
 use virtio_drivers::transport::pci::bus::{DeviceFunction, PciRoot};
 use virtio_drivers::transport::pci::PciTransport;
@@ -90,73 +86,12 @@ use drv_net::dispatch::{
 
 use alloc::vec::Vec;
 
-/// The smoke's heap. Полигон 2026-12-06: 64 КиБ исчерпались при bring-up
-/// (транш-дампы + BAR-книги + Volume-вектора + zerocopy-списки), Bump
-/// отвечал NULL — и первый же write_bytes по такому указателю паниковал
-/// «non-null» (диагноз по паре zas/zbi: оба slab-alloc'а валидны, паника
-/// — в третьем write_bytes, уже кучевом).
-const HEAP_SIZE: usize = 512 * 1024;
-
-struct Bump {
-    offset: AtomicUsize,
-    arena: UnsafeCell<[u8; HEAP_SIZE]>,
-}
-
-// SAFETY: the arena is accessed only through the atomic-offset bump.
-unsafe impl Sync for Bump {}
-
-unsafe impl GlobalAlloc for Bump {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe {
-            let arena = &mut *self.arena.get();
-            let align = layout.align().max(1);
-            let mut old = self.offset.load(Ordering::Relaxed);
-            loop {
-                let aligned = (old + align - 1) & !(align - 1);
-                let next = match aligned.checked_add(layout.size()) {
-                    Some(next) if next <= arena.len() => next,
-                    _ => {
-                        // Полигон 2026-12-06: отказ кучи — ГРОМКО (до него
-                        // любой write_bytes по NULL отвечал молчаливой UB-
-                        // паникой без места; теперь вина кучи видна сразу).
-                        let mut l: [u8; 32] = [b' '; 32];
-                        l[0] = b'B'; l[1] = b'N'; l[2] = b'u';
-                        l[3] = b'l'; l[4] = b'l';
-                        const H: &[u8; 16] = b"0123456789abcdef";
-                        for i in 0..16 {
-                            l[6 + i] = H[((old >> ((15 - i) * 4)) & 0xF) as usize];
-                        }
-                        for i in 0..8 {
-                            l[23 + i] = H[((layout.size() as u64 >> ((7 - i) * 4)) & 0xF) as usize];
-                        }
-                        nomad::log::log(&l);
-                        return core::ptr::null_mut();
-                    }
-                };
-                match self.offset.compare_exchange_weak(
-                    old,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return arena.as_mut_ptr().add(aligned),
-                    Err(seen) => old = seen,
-                }
-            }
-        }
-    }
-
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
-        // Bump: freed memory is reclaimed wholesale by the pool-backed
-        // allocator (the seam the other binaries document too).
-    }
-}
-
+/// The heap: libmalloc (dlmalloc over `MEM_ANON`) — it frees and reuses
+/// memory, so a long-lived driver does not drain a fixed arena (the bump
+/// arena before it never freed). Armed first thing in `_start`, before
+/// any allocation; its pages come out of the driver's pool grant.
 #[global_allocator]
-static HEAP_ALLOC: Bump = Bump {
-    offset: AtomicUsize::new(0),
-    arena: UnsafeCell::new([0; HEAP_SIZE]),
-};
+static HEAP_ALLOC: libmalloc::global::System = libmalloc::global::System;
 
 /// Fail-fast: a capability driver has nothing to unwind into. The panic
 /// names itself first: the message rides SYS_LOG (registers — ring-3
@@ -306,6 +241,11 @@ fn bring_core(
 
 #[unsafe(no_mangle)]
 extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
+    // The heap first: nothing below may allocate before it is armed.
+    // SAFETY: the loader mapped the tranche page before TASK_START.
+    if !unsafe { libmalloc::global::init_from_tranche(arg0 as usize) } {
+        exit(1);
+    }
     // The birthright tranche: the loader baked the page at `arg0`
     // (arg1 carries the own AS handle — the tranche cross-checks it).
     let Some(page) = (|| {
