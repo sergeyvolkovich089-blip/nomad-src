@@ -22,5 +22,6 @@ gio = { package = "mimoza-gio", path = "../../abi/gio" }
 # entry loop's wait/return plumbing rides it too).
 nomad = { package = "libnomad", path = "../../libnomad" }
 virtio-drivers = { version = "0.13.0", default-features = false, features = ["alloc"] }
+zerocopy = { version = "0.8", default-features = false }
 
 [dev-dependencies]

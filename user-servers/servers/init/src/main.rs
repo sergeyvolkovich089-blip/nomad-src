@@ -365,7 +365,7 @@ fn discover_world() -> Option<World> {
     let mut platform: [Option<PlatRes>; MAX_PLATFORM] = [None; MAX_PLATFORM];
     let mut plat_n = 0usize;
     for d in table {
-        let Some((eisa, _uid)) = d.platform() else { continue };
+        let Some((eisa, uid)) = d.platform() else { continue };
         let Some(cap) = resource_cap(d) else { continue };
         if plat_n == MAX_PLATFORM {
             say(b"init: platform records past budget");
@@ -373,6 +373,7 @@ fn discover_world() -> Option<World> {
         }
         platform[plat_n] = Some(PlatRes {
             eisa,
+            uid,
             kind: d.kind,
             cap,
             phys: d.phys,
@@ -719,6 +720,61 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                     aux: 1,
                 },
             );
+            // Delegate platform resources not already driven directly by init.
+            let mut plat_buf = [0u8; 4096];
+            let mut plat_count = 0usize;
+            for r in world.platform.iter().flatten() {
+                let init_driven = plan()
+                    .iter()
+                    .any(|e| matches!(e.role, BootRole::Platform { hid } if hid == r.eisa));
+                if init_driven {
+                    continue;
+                }
+                let kind = match r.kind {
+                    boot::RES_IOPORT => tranche::ROLE_IOPORT,
+                    boot::RES_MMIO => tranche::ROLE_MMIO,
+                    boot::RES_IRQ => tranche::ROLE_IRQ,
+                    _ => continue,
+                };
+                if n + 2 > GRANTS_MAX || 16 + (plat_count + 1) * 32 > plat_buf.len() {
+                    break;
+                }
+                let span = if r.kind == boot::RES_MMIO { r.len.div_ceil(0x1000) } else { r.len };
+                push(
+                    &mut grants,
+                    &mut n,
+                    Entry {
+                        kind: kind | tranche::GRANT_DELEGATE,
+                        handle: r.cap.0 as u64,
+                        badge: r.phys,
+                        aux: span | (u64::from(r.aux) << tranche::PLAT_AUX_SHIFT),
+                    },
+                );
+                let off = 16 + plat_count * 32;
+                plat_buf[off..off + 4].copy_from_slice(&r.eisa.to_le_bytes());
+                plat_buf[off + 4..off + 6].copy_from_slice(&r.uid.to_le_bytes());
+                plat_buf[off + 6] = r.kind as u8;
+                plat_buf[off + 8..off + 10].copy_from_slice(&r.aux.to_le_bytes());
+                plat_buf[off + 16..off + 24].copy_from_slice(&r.phys.to_le_bytes());
+                plat_buf[off + 24..off + 32].copy_from_slice(&r.len.to_le_bytes());
+                plat_count += 1;
+            }
+            if plat_count > 0 {
+                plat_buf[0..4].copy_from_slice(b"PLAT");
+                plat_buf[4..8].copy_from_slice(&(plat_count as u32).to_le_bytes());
+                if let Some(plat_frame) = facts_page(pool, world.self_as, &plat_buf[..16 + plat_count * 32]) {
+                    push(
+                        &mut grants,
+                        &mut n,
+                        Entry {
+                            kind: tranche::ROLE_MODULE,
+                            handle: plat_frame.0 as u64,
+                            badge: 0,
+                            aux: 1,
+                        },
+                    );
+                }
+            }
         }
         BootRole::SrvNet => {
             // The module facts page: a fresh pool frame carrying the
@@ -1149,6 +1205,7 @@ const MAX_PLATFORM: usize = 16;
 #[derive(Clone, Copy)]
 struct PlatRes {
     eisa: u32,
+    uid: u16,
     kind: u64,
     cap: CapHandle,
     phys: u64,

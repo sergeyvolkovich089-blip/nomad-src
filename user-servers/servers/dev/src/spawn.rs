@@ -856,6 +856,133 @@ pub fn spawn_driver<K: KernelSeam>(
     spawned
 }
 
+/// Spawns a platform (`bus="platform"`) driver: no `ROLE_DEVICE`, ECAM
+/// slice, or PCI BARs — instead mints each [`PlatResource`] with its
+/// `phys` badge and `(span | plat_aux << PLAT_AUX_SHIFT)` aux word.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_platform_driver<K: KernelSeam>(
+    kernel: &mut K,
+    load: &mut dyn LoadSeam,
+    own_proc: u64,
+    own_keeper: u64,
+    own_pool: u64,
+    manifest: &Manifest,
+    fs_cap: u64,
+    exec_handle: u64,
+    image_bytes: u64,
+    resources: &[crate::registry::PlatResource],
+    pool_cache: &mut PoolCache,
+) -> Result<SpawnedDriver, SpawnError> {
+    if resources.is_empty() {
+        return Err(SpawnError::NoDeviceCap);
+    }
+    let service_ep = kernel.endpoint_create().map_err(SpawnError::Grant)?;
+    let purse_pages = load_purse_pages(image_bytes);
+    let purse = match pool_cache.take_purse(kernel, purse_pages) {
+        Some(cap) => cap,
+        None => kernel
+            .pool_create(own_pool, purse_pages)
+            .map_err(SpawnError::Grant)?,
+    };
+    let driver_pool = match pool_cache.take_fund(kernel, manifest.dma_pages as u64) {
+        Some(cap) => cap,
+        None => kernel
+            .pool_create(own_pool, manifest.dma_pages as u64)
+            .map_err(SpawnError::Grant)?,
+    };
+
+    let spawned = spawn_platform_loaded(
+        kernel,
+        load,
+        own_proc,
+        own_keeper,
+        purse,
+        driver_pool,
+        service_ep,
+        fs_cap,
+        exec_handle,
+        resources,
+    );
+    if spawned.is_err() {
+        pool_cache.put_purse(kernel, purse, purse_pages);
+        pool_cache.put_fund(kernel, driver_pool, manifest.dma_pages as u64);
+    }
+    spawned
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_platform_loaded<K: KernelSeam>(
+    kernel: &mut K,
+    load: &mut dyn LoadSeam,
+    own_proc: u64,
+    own_keeper: u64,
+    purse: u64,
+    driver_pool: u64,
+    service_ep: u64,
+    fs_cap: u64,
+    exec_handle: u64,
+    resources: &[crate::registry::PlatResource],
+) -> Result<SpawnedDriver, SpawnError> {
+    let outcome = load
+        .load_suspended(fs_cap, exec_handle, purse, own_proc)
+        .map_err(|code| {
+            crate::fsread::hex_stage(b"dev: sp load st=XXXXXXXX........", code, 16);
+            SpawnError::Link(code)
+        })?;
+    let (task_id, entry, proc_cap, stack_top) = (
+        outcome.task_id,
+        outcome.entry,
+        outcome.proc_cap,
+        outcome.stack_top,
+    );
+    if proc_cap == VOID_CAP || stack_top == VOID_CAP {
+        if proc_cap != VOID_CAP {
+            let _ = kernel.task_destroy(proc_cap);
+        }
+        return Err(SpawnError::Transport);
+    }
+
+    let grant_at = |stage: u64, e: KernelError| {
+        crate::fsread::hex_stage(b"dev: grant stg=XXXXXXXX refused.", (stage << 24) | (e.0 & 0xff_ffff), 15);
+        SpawnError::Grant(e)
+    };
+    let start_result = (|| -> Result<(), SpawnError> {
+        let first = kernel.cap_mint(proc_cap, proc_cap, 0, 0, 0).map_err(|e| grant_at(1, e))?;
+        kernel
+            .endpoint_grant(proc_cap, service_ep, DRIVER_EP_BRAND)
+            .map_err(|e| grant_at(2, e))?;
+        kernel
+            .cap_mint(proc_cap, driver_pool, rights::DELEGATE, 0, 0)
+            .map_err(|e| grant_at(5, e))?;
+        for r in resources {
+            let (role, span) = match r.kind {
+                nomad::boot::RES_IOPORT => (nomad::tranche::ROLE_IOPORT, r.len),
+                nomad::boot::RES_MMIO => (nomad::tranche::ROLE_MMIO, r.len.div_ceil(0x1000)),
+                nomad::boot::RES_IRQ => (nomad::tranche::ROLE_IRQ, 0),
+                _ => continue,
+            };
+            let aux = span | (u64::from(r.aux) << nomad::tranche::PLAT_AUX_SHIFT);
+            kernel
+                .platform_resource_grant(proc_cap, role, r.cap, r.phys, aux)
+                .map_err(|e| grant_at(8, e))?;
+        }
+        if own_keeper != 0 {
+            kernel.keeper_set(proc_cap, own_keeper).map_err(|e| grant_at(9, e))?;
+        }
+        kernel
+            .task_start(proc_cap, entry, stack_top, first)
+            .map_err(|e| grant_at(10, e))
+    })();
+
+    match start_result {
+        Ok(()) => Ok(SpawnedDriver { task_id, proc_cap, service_ep }),
+        Err(e) => {
+            let _ = kernel.task_destroy(proc_cap);
+            Err(e)
+        }
+    }
+}
+
 /// Шаги 3–4 одного спавна: загрузка (кошелёк платит), рождения
 /// (фонд делегируется), подъём. Выделено из `spawn_driver`, чтобы
 /// отказ возвращал вырезы в кеш одним местом.
@@ -1505,6 +1632,42 @@ mod tests {
         // Keeperless (the conveyance was not granted): no stamp — the
         // documented older-kernel shape, the children spawn as before.
         assert!(!kernel.calls.iter().any(|k| matches!(k, KCall::KeeperSet { .. })));
+    }
+
+    #[test]
+    fn platform_spawn_grants_resources_with_plat_aux() {
+        let mut kernel = FakeKernel::new();
+        let mut load = FakeLoad::new().ok(12, 0x1000, 0xA012, 0x11000);
+        let mut cache = PoolCache::new();
+        let m = Manifest::parse(
+            b"<driver name=\"rtc\" exec=\"/rtc.elf\" class=\"rtc\"><match bus=\"platform\" hid=\"PNP0B00\"/></driver>",
+        )
+        .unwrap();
+        let res = [crate::registry::PlatResource {
+            kind: nomad::boot::RES_IOPORT,
+            phys: 0x70,
+            len: 2,
+            aux: 0x32,
+            cap: 0x9001,
+        }];
+        let spawned = spawn_platform_driver(
+            &mut kernel, &mut load, PROC, KEEPER, OWN_POOL, &m, FS, 5, TEST_IMAGE_BYTES, &res,
+            &mut cache,
+        )
+        .expect("platform spawn completes");
+        assert_eq!(spawned.task_id, 12);
+        let expected_aux = 2u64 | (0x32u64 << nomad::tranche::PLAT_AUX_SHIFT);
+        assert!(kernel.calls.iter().any(|c| matches!(
+            c,
+            KCall::PlatformGrant {
+                receiver: 0xA012,
+                role: r,
+                cap: 0x9001,
+                badge: 0x70,
+                aux,
+                ..
+            } if *r == nomad::tranche::ROLE_IOPORT && *aux == expected_aux
+        )));
     }
 }
 

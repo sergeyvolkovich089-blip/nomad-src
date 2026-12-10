@@ -41,6 +41,7 @@ extern crate alloc;
 pub mod cache;
 pub mod device;
 pub mod frame;
+pub mod platform;
 pub mod readahead;
 pub mod server;
 pub mod shim;

@@ -1,0 +1,199 @@
+//! `VIRTIO_F_ACCESS_PLATFORM` (feature bit 33) negotiation over any
+//! `virtio-drivers` transport (`virtio-blk` over IOMMU).
+
+use virtio_drivers::PhysAddr;
+use virtio_drivers::transport::{DeviceStatus, DeviceType, InterruptStatus, Transport};
+use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+/// `VIRTIO_F_ACCESS_PLATFORM` — the device's DMA goes through the
+/// platform's translation (the IOMMU), not straight to guest memory.
+pub const F_ACCESS_PLATFORM: u64 = 1 << 33;
+
+/// A transport whose driver-feature word accepts `ACCESS_PLATFORM`
+/// whenever the device offers it.
+pub struct PlatformTransport<T: Transport> {
+    inner: T,
+    offered: bool,
+}
+
+impl<T: Transport> PlatformTransport<T> {
+    pub fn new(inner: T) -> Self {
+        Self { inner, offered: false }
+    }
+
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T: Transport> Transport for PlatformTransport<T> {
+    fn device_type(&self) -> DeviceType {
+        self.inner.device_type()
+    }
+
+    fn read_device_features(&mut self) -> u64 {
+        let features = self.inner.read_device_features();
+        self.offered = features & F_ACCESS_PLATFORM != 0;
+        features
+    }
+
+    fn write_driver_features(&mut self, driver_features: u64) {
+        let features = if self.offered {
+            driver_features | F_ACCESS_PLATFORM
+        } else {
+            driver_features
+        };
+        self.inner.write_driver_features(features)
+    }
+
+    fn max_queue_size(&mut self, queue: u16) -> u32 {
+        self.inner.max_queue_size(queue)
+    }
+
+    fn notify(&mut self, queue: u16) {
+        self.inner.notify(queue)
+    }
+
+    fn get_status(&self) -> DeviceStatus {
+        self.inner.get_status()
+    }
+
+    fn set_status(&mut self, status: DeviceStatus) {
+        self.inner.set_status(status)
+    }
+
+    fn set_guest_page_size(&mut self, guest_page_size: u32) {
+        self.inner.set_guest_page_size(guest_page_size)
+    }
+
+    fn requires_legacy_layout(&self) -> bool {
+        self.inner.requires_legacy_layout()
+    }
+
+    fn queue_set(
+        &mut self,
+        queue: u16,
+        size: u32,
+        descriptors: PhysAddr,
+        driver_area: PhysAddr,
+        device_area: PhysAddr,
+    ) {
+        self.inner
+            .queue_set(queue, size, descriptors, driver_area, device_area)
+    }
+
+    fn queue_unset(&mut self, queue: u16) {
+        self.inner.queue_unset(queue)
+    }
+
+    fn queue_used(&mut self, queue: u16) -> bool {
+        self.inner.queue_used(queue)
+    }
+
+    fn ack_interrupt(&mut self) -> InterruptStatus {
+        self.inner.ack_interrupt()
+    }
+
+    fn read_config_generation(&self) -> u32 {
+        self.inner.read_config_generation()
+    }
+
+    fn read_config_space<V: FromBytes + IntoBytes>(
+        &self,
+        offset: usize,
+    ) -> virtio_drivers::Result<V> {
+        self.inner.read_config_space(offset)
+    }
+
+    fn write_config_space<V: IntoBytes + Immutable>(
+        &mut self,
+        offset: usize,
+        value: V,
+    ) -> virtio_drivers::Result<()> {
+        self.inner.write_config_space(offset, value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::rc::Rc;
+    use core::cell::Cell;
+
+    struct Features {
+        device: u64,
+        driver: Rc<Cell<Option<u64>>>,
+    }
+
+    impl Transport for Features {
+        fn device_type(&self) -> DeviceType {
+            DeviceType::Block
+        }
+        fn read_device_features(&mut self) -> u64 {
+            self.device
+        }
+        fn write_driver_features(&mut self, driver_features: u64) {
+            self.driver.set(Some(driver_features));
+        }
+        fn max_queue_size(&mut self, _: u16) -> u32 {
+            unreachable!()
+        }
+        fn notify(&mut self, _: u16) {
+            unreachable!()
+        }
+        fn get_status(&self) -> DeviceStatus {
+            DeviceStatus::empty()
+        }
+        fn set_status(&mut self, _: DeviceStatus) {}
+        fn set_guest_page_size(&mut self, _: u32) {}
+        fn requires_legacy_layout(&self) -> bool {
+            false
+        }
+        fn queue_set(&mut self, _: u16, _: u32, _: PhysAddr, _: PhysAddr, _: PhysAddr) {
+            unreachable!()
+        }
+        fn queue_unset(&mut self, _: u16) {}
+        fn queue_used(&mut self, _: u16) -> bool {
+            false
+        }
+        fn ack_interrupt(&mut self) -> InterruptStatus {
+            InterruptStatus::empty()
+        }
+        fn read_config_generation(&self) -> u32 {
+            0
+        }
+        fn read_config_space<V: FromBytes + IntoBytes>(
+            &self,
+            _: usize,
+        ) -> virtio_drivers::Result<V> {
+            unreachable!()
+        }
+        fn write_config_space<V: IntoBytes + Immutable>(
+            &mut self,
+            _: usize,
+            _: V,
+        ) -> virtio_drivers::Result<()> {
+            unreachable!()
+        }
+    }
+
+    const CORE: u64 = 1 << 28 | 1 << 29 | 1 << 32;
+
+    fn negotiate(device: u64) -> u64 {
+        let driver = Rc::new(Cell::new(None));
+        let mut t = PlatformTransport::new(Features { device, driver: driver.clone() });
+        let _ = t.begin_init(virtio_drivers::device::common::Feature::from_bits_truncate(CORE));
+        driver.get().expect("begin_init writes the driver features")
+    }
+
+    #[test]
+    fn offered_access_platform_is_accepted() {
+        let got = negotiate(CORE | F_ACCESS_PLATFORM | 1 << 0);
+        assert_eq!(got, CORE | F_ACCESS_PLATFORM);
+    }
+
+    #[test]
+    fn unoffered_access_platform_is_not_claimed() {
+        assert_eq!(negotiate(CORE), CORE);
+    }
+}

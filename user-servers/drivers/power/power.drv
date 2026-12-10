@@ -1,0 +1,4 @@
+<?xml version="1.0"?>
+<driver name="power" exec="/system/drv/power.elf" rank="100" class="power">
+  <match bus="platform" hid="NMD0001"/>
+</driver>

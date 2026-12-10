@@ -80,6 +80,14 @@ def run_qemu(args, build_dir):
     if usb_disk is not None:
         command += ["-drive", f"if=none,id=usb,format=raw,snapshot=on,file={qemu_path(usb_disk)}",
                     "-device", "usb-storage,drive=usb,bus=xhci.0"]
+    if args.rng:
+        command += ["-device", "virtio-rng-pci,iommu_platform=on,disable-legacy=on,addr=06.0"]
+    if args.virtio_disk is not None:
+        vblk = require_file(args.virtio_disk.resolve())
+        command += [
+            "-drive", f"if=none,id=vblk,format=raw,snapshot=on,file={qemu_path(vblk)}",
+            "-device", "virtio-blk-pci,drive=vblk,iommu_platform=on,disable-legacy=on,addr=05.0",
+        ]
     print(f"Логи QEMU: {logs}", flush=True)
     env = os.environ.copy()
     env.setdefault("TMPDIR", str(logs))
@@ -122,6 +130,8 @@ def main():
     launch.add_argument("--ovmf-code", type=Path)
     launch.add_argument("--ovmf-vars", type=Path)
     launch.add_argument("--usb-disk", type=Path, help="подключить RAW-образ как USB-накопитель")
+    launch.add_argument("--rng", action="store_true", help="подключить virtio-rng-pci (IOMMU)")
+    launch.add_argument("--virtio-disk", type=Path, help="подключить RAW-образ как virtio-blk-pci (IOMMU)")
     launch.add_argument("--nic", choices=("virtio", "e1000", "e1000e"), default="virtio",
                         help="сетевая карта гостей a/b (drv-net или drv-nic)")
     launch.add_argument("--guest", choices=GUESTS, default="synthetic")

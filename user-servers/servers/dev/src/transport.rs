@@ -408,6 +408,19 @@ pub trait KernelSeam {
     fn ioport_grant(&mut self, _receiver: u64, _function_id: u64) -> Result<usize, KernelError> {
         Ok(0)
     }
+    /// Mints one platform resource (`ROLE_IOPORT`, `ROLE_MMIO`, or
+    /// `ROLE_IRQ`) into `receiver`'s space with `badge` and `aux`
+    /// preserved in the child's tranche.
+    fn platform_resource_grant(
+        &mut self,
+        _receiver: u64,
+        _role: u64,
+        _cap: u64,
+        _badge: u64,
+        _aux: u64,
+    ) -> Result<u64, KernelError> {
+        Ok(0)
+    }
     /// Cuts a sub-pool of `pages` page-equivalents from `parent`.
     /// Returns the pool cap id.
     ///
@@ -1012,6 +1025,31 @@ impl KernelSeam for RealKernel {
         Ok(granted)
     }
 
+    fn platform_resource_grant(
+        &mut self,
+        receiver: u64,
+        role: u64,
+        cap: u64,
+        badge: u64,
+        aux: u64,
+    ) -> Result<u64, KernelError> {
+        let (rights, mint_badge) = match role {
+            tranche::ROLE_IOPORT => (Rights::READ.union(Rights::WRITE), 0),
+            tranche::ROLE_MMIO => (Rights::READ.union(Rights::WRITE).union(Rights::MAP), 0),
+            tranche::ROLE_IRQ => (Rights::WRITE.union(Rights::ACK).union(Rights::WAIT), badge),
+            _ => return Err(KernelError(gap::IRQ_LINE)),
+        };
+        let handle = self.mint_into(receiver, cap, rights, mint_badge)?;
+        grant_log::push(grant_log::Entry {
+            receiver,
+            role,
+            handle,
+            badge,
+            aux,
+        });
+        Ok(handle)
+    }
+
     fn pool_create(&mut self, parent: u64, _pages: u64) -> Result<u64, KernelError> {
         // KERNEL GAP (PORT.md — pool cuts): nomad pools cannot be
         // cut; the "fund" is a drawing reference of the parent (the
@@ -1480,6 +1518,9 @@ pub(crate) mod fake {
         /// One I/O-port window conveyed (only recorded when the test
         /// installed windows for the function).
         IoportGrant { receiver: u64, function: u64, cap: u64, out: u64 },
+        /// One platform resource (`ROLE_IOPORT`/`ROLE_MMIO`/`ROLE_IRQ`)
+        /// granted to a platform driver.
+        PlatformGrant { receiver: u64, role: u64, cap: u64, badge: u64, aux: u64, out: u64 },
         /// One subscription word tried on a subscriber's endpoint
         /// (`DEV_OP_SUBSCRIBE`'s hot lane).
         SubNotify { ep: u64 },
@@ -1566,6 +1607,21 @@ pub(crate) mod fake {
                 self.calls.push(Call::IoportGrant { receiver, function, cap, out: self.caps });
             }
             Ok(windows.len())
+        }
+
+        fn platform_resource_grant(
+            &mut self,
+            receiver: u64,
+            role: u64,
+            cap: u64,
+            badge: u64,
+            aux: u64,
+        ) -> Result<u64, KernelError> {
+            self.ok()?;
+            self.caps += 1;
+            let out = self.caps;
+            self.calls.push(Call::PlatformGrant { receiver, role, cap, badge, aux, out });
+            Ok(out)
         }
 
         fn endpoint_create(&mut self) -> Result<u64, KernelError> {

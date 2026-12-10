@@ -74,6 +74,9 @@ struct DeviceAuthority {
     pool: CapHandle,
     as_cap: CapHandle,
     doorbell: CapHandle,
+    device: Option<CapHandle>,
+    ecam_fid: u16,
+    ecam_slice: bool,
     /// `ROLE_MMIO` in loader order: [0] = the ECAM config slice.
     mmio: Vec<MmioSpan>,
 }
@@ -89,16 +92,26 @@ fn bring_up_tranche(tranche_va: usize) -> Option<DeviceAuthority> {
     let as_cap = CapHandle(tranche.first(nomad::tranche::ROLE_SELF_AS)?.handle as usize);
     let pool = CapHandle(tranche.first(nomad::tranche::ROLE_POOL)?.handle as usize);
     let doorbell = CapHandle(tranche.first(nomad::tranche::ROLE_DOORBELL)?.handle as usize);
+    let device = tranche
+        .first(nomad::tranche::ROLE_DEVICE)
+        .map(|e| CapHandle(e.handle as usize));
+    let first_mmio = tranche.first(nomad::tranche::ROLE_MMIO)?;
+    let ecam_fid = first_mmio.ecam_function_id();
+    let ecam_slice = first_mmio.ecam_is_slice();
     let mut mmio = Vec::new();
     let mut next_va = nomad::loader::layout::WINDOW_BASE;
-    for entry in tranche.all(nomad::tranche::ROLE_MMIO) {
+    for (index, entry) in tranche.all(nomad::tranche::ROLE_MMIO).enumerate() {
         let frame = CapHandle(entry.handle as usize);
-        let pages = entry.aux.max(1);
+        let pages = if index == 0 {
+            entry.ecam_pages().max(1)
+        } else {
+            entry.span().max(1)
+        };
         if let SysResult::Err(_) = nomad::mem::mem_map(
             frame,
             CapKind::Ref,
             as_cap,
-            CapKind::Owned,
+            CapKind::Ref,
             next_va as usize,
             Rights::READ.union(Rights::WRITE),
         ) {
@@ -116,27 +129,19 @@ fn bring_up_tranche(tranche_va: usize) -> Option<DeviceAuthority> {
         pool,
         as_cap,
         doorbell,
+        device,
+        ecam_fid,
+        ecam_slice,
         mmio,
     })
 }
 
-/// The smoke's device slot: QEMU's first virtio-blk-pci function on the
-/// default bus (the manifest's device grant lands with the loader's
-/// manifest work — PORT.md's gap table).
-// Полигон 2026-12-05: слот 2 занят встроенной e1000e (q35) —
-// smoke-стенд вешает virtio-blk на слот 5.
-const SMOKE_DEVICE_FUNCTION: (u8, u8, u8) = (0, 5, 0);
+/// Fallback PCI slot when booted without `srv-dev` and with a full ECAM window.
+const FALLBACK_DEVICE_FUNCTION: (u8, u8, u8) = (0, 5, 0);
 
 /// The block cache's capacity, in whole blocks (512 B here): 256
-/// blocks = 128 KiB of write-back cache — sized to leave the virtio
-/// Hal's ledger and the frame resolver their room in the bump heap.
+/// blocks = 128 KiB of write-back cache.
 const CACHE_BLOCKS: u64 = 256;
-
-/// The BAR-mapping window's VA for the Hal's `mmio_phys_to_virt` book:
-/// `(phys, pages) -> va` (the composition root publishes each mapped
-/// span; the Hal answers through it). The disk server maps the BARs at
-/// bring-up and leaves them pinned — the virtio transport's aperture.
-pub static BAR_MAP: spin::Mutex<Vec<(u64, u64, u64)>> = spin::Mutex::new(Vec::new());
 
 #[unsafe(no_mangle)]
 extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
@@ -152,38 +157,44 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         boot_fail("disk: no config window in tranche", 2);
     };
 
-    // Register the device in the kernel's registry (the ECAM slice is
-    // the identity gate; the BDF is the smoke slot — see the const's
-    // note) and attach its IOMMU domain.
-    let (bus, device, function) = SMOKE_DEVICE_FUNCTION;
+    let (bus, device, function) = if auth.ecam_slice || auth.ecam_fid != 0 {
+        (
+            ((auth.ecam_fid >> 8) & 0xFF) as u8,
+            ((auth.ecam_fid >> 3) & 0x1F) as u8,
+            (auth.ecam_fid & 0x07) as u8,
+        )
+    } else {
+        FALLBACK_DEVICE_FUNCTION
+    };
     let bdf = nomad::dma::bdf(bus.into(), device.into(), function.into());
-    let dev = match nomad::dma::device_register(config.frame, CapKind::Ref, bdf) {
-        SysResult::Ok(h) => CapHandle(h),
-        SysResult::Err(c) => {
-            let mut tag = *b"disk: device_register refused 000";
-            let code_offset = tag.len() - 3;
-            hex_tag(&mut tag[code_offset..], c as u64);
-            boot_fail_core(&tag, 3);
-        }
+    let (dev, dev_kind) = match auth.device {
+        Some(h) => (h, CapKind::Ref),
+        None => match nomad::dma::device_register(config.frame, CapKind::Ref, bdf) {
+            SysResult::Ok(h) => (CapHandle(h), CapKind::Owned),
+            SysResult::Err(c) => {
+                let mut tag = *b"disk: device_register refused 000";
+                let code_offset = tag.len() - 3;
+                hex_tag(&mut tag[code_offset..], c as u64);
+                boot_fail_core(&tag, 3);
+            }
+        },
     };
 
     // The share state: pool draws, device steers, own AS maps.
-    if ioserver_disk::virtio::init_hal(auth.pool, dev, auth.as_cap).is_err() {
+    if ioserver_disk::virtio::init_hal_kinds(auth.pool, CapKind::Ref, dev, dev_kind, auth.as_cap).is_err() {
         boot_fail("disk: init_hal failed (alloc/map/attach)", 3);
     }
 
-    // Publish the BAR spans for the Hal's phys→virt cast (every
+    // Publish the BAR spans for the Hal's phys→virt lookup (every
     // ROLE_MMIO after the config window, by the tranche's order).
-    {
-        let mut bars = BAR_MAP.lock();
-        for span in auth.mmio.iter().skip(1) {
-            bars.push((span.phys, span.pages * 0x1000, span.va));
-        }
+    for span in auth.mmio.iter().skip(1) {
+        ioserver_disk::virtio::register_bar(span.phys, span.pages * 0x1000, span.va);
     }
 
     let ecam = EcamConfigAccess {
         base: config.va,
         bus_range: bus,
+        slice: auth.ecam_slice,
     };
     let device_function = virtio_drivers::transport::pci::bus::DeviceFunction {
         bus,

@@ -347,8 +347,8 @@ pub fn wire<W: ConfigWindow, S: MsixSys>(
 
     // The vector claims: entry 0 = the RX queue, entry 1 = the TX
     // queue — the kernel answers each with the line and the message.
-    let rx = sys.alloc(0).map_err(WireError::Kernel)?;
-    let tx = sys.alloc(0).map_err(WireError::Kernel)?;
+    let rx = sys.alloc(u64::MAX).map_err(WireError::Kernel)?;
+    let tx = sys.alloc(u64::MAX).map_err(WireError::Kernel)?;
 
     // The device's table entries: the message lands, then the unmask
     // (the kernel creates the entry masked — the step-25 contract).
@@ -360,11 +360,21 @@ pub fn wire<W: ConfigWindow, S: MsixSys>(
         for (i, claim) in [rx, tx].into_iter().enumerate() {
             let at = entry_at(i as u64);
             let control = at.add(12) as *mut u32;
-            *control = MSIX_VEC_MASKED; // masked while the words land
-            core::ptr::write_volatile(at as *mut u64, claim.addr);
+            core::ptr::write_volatile(control, MSIX_VEC_MASKED); // masked while the words land
+            core::ptr::write_volatile(at as *mut u32, claim.addr as u32);
+            core::ptr::write_volatile(at.add(4) as *mut u32, (claim.addr >> 32) as u32);
             core::ptr::write_volatile(at.add(8) as *mut u32, claim.data);
             core::ptr::write_volatile(control, 0); // the unmask
         }
+    }
+
+    // The capability itself: enable (control bit 15), the function
+    // mask off (bit 14), and silence the legacy INTx pin before
+    // programming the VirtIO queue vector selectors.
+    if let Some(cap) = crate::pcinic::find_cap(window, bus, device, function, CAP_ID_MSIX) {
+        let head = window.read32(bus, device, function, cap);
+        window.write32(bus, device, function, cap, (head | 1 << 31) & !(1 << 30));
+        crate::pcinic::intx_off(window, bus, device, function);
     }
 
     // The virtio wiring (volatile u16s — the compiler keeps out):
@@ -381,13 +391,6 @@ pub fn wire<W: ConfigWindow, S: MsixSys>(
         core::ptr::write_volatile(u16_at(OFF_QUEUE_MSIX), 0);
         core::ptr::write_volatile(u16_at(OFF_QUEUE_SELECT), 1);
         core::ptr::write_volatile(u16_at(OFF_QUEUE_MSIX), 1);
-    }
-    // The capability itself: enable (control bit 15), the function
-    // mask off (bit 14) — without this the table is never consulted
-    // and the device keeps signalling on its INTx pin.
-    if let Some(cap) = crate::pcinic::find_cap(window, bus, device, function, CAP_ID_MSIX) {
-        let head = window.read32(bus, device, function, cap);
-        window.write32(bus, device, function, cap, (head | 1 << 31) & !(1 << 30));
     }
     let _ = DRIVER_MSIX_BRAND; // the entry words' wake ride the lines
     Ok(Armed { rx_entry: 0, tx_entry: 1, rx_cap: rx.line, tx_cap: tx.line })
@@ -504,8 +507,8 @@ mod tests {
             u32::from_le_bytes(self.space[at..at + 4].try_into().unwrap())
         }
 
-        fn write32(&mut self, _bus: u8, _device: u8, _function: u8, _reg: u8, _v: u32) {
-            unreachable!("the wiring never writes config space")
+        fn write32(&mut self, _bus: u8, _device: u8, _function: u8, reg: u8, v: u32) {
+            self.put32(reg, v);
         }
     }
 
@@ -548,6 +551,8 @@ mod tests {
     fn stamp_common(cfg: &mut FakeCfg, cap_off: u8, bar: u8, bar_off: u32) {
         let (_, _, _) = bus();
         let msix_off = cap_off + 16;
+        // PCI Status bit 4 (Capabilities List = bit 20 in Command/Status dword).
+        cfg.put32(0x04, 1 << 20);
         cfg.put32(0x34, cap_off as u32); // the chain's head
         // dword 0: [vendor id, next, len, cfg_type=COMMON]
         cfg.put32(
@@ -627,8 +632,15 @@ mod tests {
         // device's table, the line caps the kit's books.
         assert_eq!(
             msix.dialogue,
-            std::vec![("alloc", 0, 0), ("alloc", 0, 0)]
+            std::vec![("alloc", u64::MAX, 0), ("alloc", u64::MAX, 0)]
         );
+        // MSI-X enabled and function mask cleared in PCI config space,
+        // INTx disabled in Command register.
+        let msix_head = cfg.read32(b, d, f, 0x50);
+        assert_ne!(msix_head & (1 << 31), 0, "MSI-X enable bit set");
+        assert_eq!(msix_head & (1 << 30), 0, "MSI-X function mask cleared");
+        let cmd = cfg.read32(b, d, f, 0x04);
+        assert_ne!(cmd & crate::pcinic::COMMAND_INTX_DISABLE, 0, "INTx disabled");
 
         // The device's MSI-X table entries: each claim's message
         // landed, the control word unmasks (the kernel creates the

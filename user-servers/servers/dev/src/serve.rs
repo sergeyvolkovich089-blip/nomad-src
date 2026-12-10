@@ -12,8 +12,11 @@ use crate::fsread::{FsClient, FsError};
 use crate::ledger::EventLog;
 use crate::manifest::{Manifest, RouteFact};
 use crate::quiesce;
-use crate::registry::{BarSpan, ClaimRefusal, DeathOutcome, DevState, Instance, ProviderRecord, ProviderSource, Registry};
-use crate::spawn::{spawn_driver, BarWindow, LoadSeam, RealLoad, SpawnError};
+use crate::registry::{
+    platform_id, BarSpan, ClaimRefusal, DeathOutcome, DevState, Instance, PlatResource,
+    ProviderRecord, ProviderSource, Registry,
+};
+use crate::spawn::{spawn_driver, spawn_platform_driver, BarWindow, LoadSeam, RealLoad, SpawnError};
 use crate::transport::{map_flags, rights, CallTransport, KernelSeam};
 use devabi::{
     Reply, Request, DevEnumHeader, DevEventRecord, DevEventsHeader, DevInfoRecord,
@@ -203,26 +206,16 @@ fn covering_windows(
 /// borrow (the registry's manifest, the registry's BAR spans), the
 /// covering windows ride the stack: a spawn — and the supervision
 /// respawn that rides the death branch — allocates nothing.
-fn spawn_driver_via<C: CallTransport, K: KernelSeam>(
+fn open_verified_image<C: CallTransport, K: KernelSeam>(
     fs: &mut FsClient<C, K>,
-    load: &mut dyn LoadSeam,
-    auth: &Authority,
-    bar_frames: &[BarWindow],
-    routes: &[RouteFact],
+    fs_cap: u64,
     manifest: &Manifest,
-    dev_cap: u64,
-    function: &crate::pci::FunctionInfo,
-    bars: &[BarSpan],
-    pool_cache: &mut crate::spawn::PoolCache,
-) -> Result<crate::spawn::SpawnedDriver, u64> {
-    // A library-shaped driver is its class server's to host (the
-    // DEVICE_HANDOFF round, INPUT.md §12): never raised as a task —
-    // until the handoff exists the claim refuses by name, fail-closed.
+) -> Result<(u64, u64), u64> {
     if manifest.shape == crate::manifest::Shape::Library {
         spawn_stage_line(b"dev: refuse library shape.......");
         return Err(DEV_E_REFUSED);
     }
-    let (handle, image_bytes) = match fs.open(auth.fs_cap.unwrap_or(0), &manifest.exec) {
+    let (handle, image_bytes) = match fs.open(fs_cap, &manifest.exec) {
         Ok(pair) => pair,
         Err(FsError::NotFound) => return Err(DEV_E_NO_DRIVER),
         Err(FsError::BadHandle) => {
@@ -239,65 +232,29 @@ fn spawn_driver_via<C: CallTransport, K: KernelSeam>(
             return Err(DEV_E_IO);
         }
     };
-    // The image pin: a sidecar that states a digest gets exactly that
-    // image and nothing else. The verification streams through one
-    // ride frame (any size costs one page, the pool's own rule) and
-    // refuses a mismatch with the manifest's own code — nothing is
-    // torn down, the pipeline has not built anything yet.
     if let Some(expected) = manifest.sha256.as_ref() {
         let mut hasher = Sha256::new();
-        let streamed = fs.hash_file(auth.fs_cap.unwrap_or(0), handle, &mut |chunk| {
+        let streamed = fs.hash_file(fs_cap, handle, &mut |chunk| {
             hasher.update(chunk);
         });
         if streamed.is_err() {
-            let _ = fs.close(auth.fs_cap.unwrap_or(0), handle);
+            let _ = fs.close(fs_cap, handle);
             spawn_stage_line(b"dev: io stg=hash read...........");
             return Err(DEV_E_IO);
         }
         let digest: [u8; 32] = hasher.finalize().into();
         if hex64(&digest) != expected.as_str() {
-            let _ = fs.close(auth.fs_cap.unwrap_or(0), handle);
-            return Err(DEV_E_BAD_MANIFEST); // the image is not what the sidecar pinned
-        }
-    }
-    // The portable IRQ claims resolve here — before any kernel effect:
-    // a manifest promising a routing the machine never baked refuses
-    // with the manifest's own error, and nothing is torn down (the
-    // pipeline has not built anything yet).
-    let (irqs, irq_live) = match crate::manifest::resolved_lines(
-        manifest,
-        function.ecam_id(),
-        routes,
-    ) {
-        Some(pair) => pair,
-        None => {
-            let _ = fs.close(auth.fs_cap.unwrap_or(0), handle);
+            let _ = fs.close(fs_cap, handle);
             return Err(DEV_E_BAD_MANIFEST);
         }
-    };
-    let (windows, live) = covering_windows(bar_frames, bars);
-    let spawned = spawn_driver(
-        &mut fs.kernel,
-        load,
-        auth.proc_cap,
-        auth.self_keeper,
-        auth.pool_cap,
-        auth.irqc_cap,
-        manifest,
-        &irqs[..irq_live],
-        auth.fs_cap.unwrap_or(0),
-        handle,
-        image_bytes,
-        dev_cap,
-        function,
-        auth.ecam(),
-        &windows[..live],
-        pool_cache,
-    );
-    let _ = fs.close(auth.fs_cap.unwrap_or(0), handle);
+    }
+    Ok((handle, image_bytes))
+}
+
+fn finish_spawn_result(
+    spawned: Result<crate::spawn::SpawnedDriver, SpawnError>,
+) -> Result<crate::spawn::SpawnedDriver, u64> {
     if let Err(e) = &spawned {
-        // The pipeline's refusal, voiced (kind in the top byte: 1 link,
-        // 2 transport, 3 kernel grant, 4 no device cap; the code below).
         let word = match e {
             SpawnError::Link(code) => (1 << 24) | (code & 0xff_ffff),
             SpawnError::Transport => 2 << 24,
@@ -313,6 +270,81 @@ fn spawn_driver_via<C: CallTransport, K: KernelSeam>(
         Err(SpawnError::Grant(_)) => Err(DEV_E_SPAWN),
         Err(SpawnError::NoDeviceCap) => Err(DEV_E_REFUSED),
     }
+}
+
+fn spawn_driver_via<C: CallTransport, K: KernelSeam>(
+    fs: &mut FsClient<C, K>,
+    load: &mut dyn LoadSeam,
+    auth: &Authority,
+    bar_frames: &[BarWindow],
+    routes: &[RouteFact],
+    manifest: &Manifest,
+    dev_cap: u64,
+    function: &crate::pci::FunctionInfo,
+    bars: &[BarSpan],
+    pool_cache: &mut crate::spawn::PoolCache,
+) -> Result<crate::spawn::SpawnedDriver, u64> {
+    let fs_cap = auth.fs_cap.unwrap_or(0);
+    let (handle, image_bytes) = open_verified_image(fs, fs_cap, manifest)?;
+    let (irqs, irq_live) = match crate::manifest::resolved_lines(
+        manifest,
+        function.ecam_id(),
+        routes,
+    ) {
+        Some(pair) => pair,
+        None => {
+            let _ = fs.close(fs_cap, handle);
+            return Err(DEV_E_BAD_MANIFEST);
+        }
+    };
+    let (windows, live) = covering_windows(bar_frames, bars);
+    let spawned = spawn_driver(
+        &mut fs.kernel,
+        load,
+        auth.proc_cap,
+        auth.self_keeper,
+        auth.pool_cap,
+        auth.irqc_cap,
+        manifest,
+        &irqs[..irq_live],
+        fs_cap,
+        handle,
+        image_bytes,
+        dev_cap,
+        function,
+        auth.ecam(),
+        &windows[..live],
+        pool_cache,
+    );
+    let _ = fs.close(fs_cap, handle);
+    finish_spawn_result(spawned)
+}
+
+fn spawn_platform_driver_via<C: CallTransport, K: KernelSeam>(
+    fs: &mut FsClient<C, K>,
+    load: &mut dyn LoadSeam,
+    auth: &Authority,
+    manifest: &Manifest,
+    resources: &[PlatResource],
+    pool_cache: &mut crate::spawn::PoolCache,
+) -> Result<crate::spawn::SpawnedDriver, u64> {
+    let fs_cap = auth.fs_cap.unwrap_or(0);
+    let (handle, image_bytes) = open_verified_image(fs, fs_cap, manifest)?;
+    let spawned = spawn_platform_driver(
+        &mut fs.kernel,
+        load,
+        auth.proc_cap,
+        auth.self_keeper,
+        auth.pool_cap,
+        manifest,
+        fs_cap,
+        handle,
+        image_bytes,
+        resources,
+        pool_cache,
+    );
+    let _ = fs.close(fs_cap, handle);
+    finish_spawn_result(spawned)
 }
 
 /// Writes `v` as the lowest `out.len()` hex digits into `out`
@@ -964,9 +996,10 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
                 break;
             }
         }
-        // The providers (no PCI class code: listed only unfiltered).
+        // Platform devices and providers (no PCI class code: listed only unfiltered).
         if class_filter == 0 {
-            count = (count + self.registry.providers.len()).min(DEV_ENUM_MAX);
+            count = (count + self.registry.platform_devices.len() + self.registry.providers.len())
+                .min(DEV_ENUM_MAX);
         }
         if count == 0 {
             return Reply::enumerated(tag, 0, VOID_CAP);
@@ -1039,9 +1072,38 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
                 );
                 count += 1;
             }
-            // The providers' rows: catalog id with the provider bit, no
-            // PCI identity, always running (a provider exists by serving).
+            // Platform devices and providers (no PCI identity).
             if class_filter == 0 {
+                for (idx, p) in self.registry.platform_devices.iter().enumerate() {
+                    if count == DEV_ENUM_MAX {
+                        break;
+                    }
+                    let (srv_class, srv_ver) = self.registry.serving_of_platform(idx);
+                    core::ptr::write(
+                        body.add(count),
+                        DevInfoRecord {
+                            device_id: platform_id(p.hid, p.uid),
+                            vendor: 0,
+                            device: 0,
+                            class_code: 0,
+                            state: match p.state {
+                                DevState::Present => DEV_STATE_PRESENT,
+                                DevState::Running => DEV_STATE_RUNNING,
+                                DevState::Dead => DEV_STATE_DEAD,
+                            },
+                            serving_class: srv_class,
+                            revision: 0,
+                            header_type: 0,
+                            iface_version: srv_ver,
+                            driver: if p.driver == crate::registry::NO_DRIVER {
+                                0
+                            } else {
+                                p.driver as u64 + 1
+                            },
+                        },
+                    );
+                    count += 1;
+                }
                 for (idx, p) in self.registry.providers.iter().enumerate() {
                     if count == DEV_ENUM_MAX {
                         break;
@@ -1306,6 +1368,14 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
                 },
                 devabi::DEV_SOURCE_PCI,
             ),
+            Instance::Platform(idx) => (
+                match self.registry.platform_devices[idx].state {
+                    DevState::Present => DEV_STATE_PRESENT,
+                    DevState::Running => DEV_STATE_RUNNING,
+                    DevState::Dead => DEV_STATE_DEAD,
+                },
+                devabi::DEV_SOURCE_PLATFORM,
+            ),
             Instance::Provider(p) => (
                 DEV_STATE_RUNNING,
                 match self.registry.providers[p].source {
@@ -1337,6 +1407,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     fn claim_instance(&mut self, tag: u64, inst: Instance, class: u32, brand: u64) -> Option<Reply> {
         let idx = match inst {
             Instance::Provider(p) => return Some(self.mint_provider(tag, p, brand)),
+            Instance::Platform(idx) => return self.claim_platform_instance(tag, idx, class, brand),
             Instance::Pci(idx) => idx,
         };
         // Running and serving the role: join it.
@@ -1389,6 +1460,90 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         })
     }
 
+    /// Claims one platform device instance for `class`: running joins
+    /// its service endpoint; present spawns its best matching driver.
+    fn claim_platform_instance(
+        &mut self,
+        tag: u64,
+        idx: usize,
+        class: u32,
+        brand: u64,
+    ) -> Option<Reply> {
+        if matches!(self.registry.platform_devices[idx].state, DevState::Running) {
+            let driver = self.registry.platform_devices[idx].driver;
+            if self.registry.drivers[driver].manifest.serving_class == class {
+                return Some(self.mint_platform_service(tag, idx, brand));
+            }
+            return None;
+        }
+        if !matches!(self.registry.platform_devices[idx].state, DevState::Present) {
+            return None;
+        }
+        let (driver, _rank) = self.registry.best_platform_match_of_class(idx, class)?;
+        let manifest = self.registry.drivers[driver].manifest.clone();
+        let resources = self.registry.platform_devices[idx].resources.clone();
+        Some(match spawn_platform_driver_via(
+            &mut self.fs,
+            &mut *self.load,
+            &self.auth,
+            &manifest,
+            &resources,
+            &mut self.pool_cache,
+        ) {
+            Ok(spawned) => {
+                self.registry.mark_platform_running(
+                    idx,
+                    driver,
+                    spawned.task_id,
+                    spawned.proc_cap,
+                    spawned.service_ep,
+                );
+                self.registry.platform_devices[idx].claimer = brand;
+                let pid = platform_id(
+                    self.registry.platform_devices[idx].hid,
+                    self.registry.platform_devices[idx].uid,
+                );
+                self.arm_death_watch_id(pid, spawned.task_id, spawned.proc_cap);
+                self.mint_platform_service(tag, idx, brand)
+            }
+            Err(code) => Reply::err(tag, code),
+        })
+    }
+
+    fn mint_platform_service(&mut self, tag: u64, idx: usize, brand: u64) -> Reply {
+        let driver = self.registry.platform_devices[idx].driver;
+        let service_ep = self.registry.drivers[driver].service_ep;
+        match self.fs.kernel.endpoint_grant(self.auth.proc_cap, service_ep, brand) {
+            Ok(client_cap) => {
+                self.registry.note_platform_claim(idx);
+                Reply::claimed(tag, service_ep, client_cap)
+            }
+            Err(_) => Reply::err(tag, DEV_E_IO),
+        }
+    }
+
+    /// Spawns a driver for `Present` device `idx` without a client
+    /// claimer (used by `start_media` and `start_autostart`).
+    fn spawn_unclaimed(&mut self, idx: usize, driver: usize) -> Result<(), u64> {
+        let dev_cap = self.registry.devices[idx].dev_cap;
+        let spawned = spawn_driver_via(
+            &mut self.fs,
+            &mut *self.load,
+            &self.auth,
+            &self.bar_frames,
+            &self.routes,
+            &self.registry.drivers[driver].manifest,
+            dev_cap,
+            &self.registry.devices[idx].info,
+            &self.registry.devices[idx].bars,
+            &mut self.pool_cache,
+        )?;
+        self.registry
+            .mark_running(idx, driver, spawned.task_id, spawned.proc_cap, spawned.service_ep);
+        self.arm_death_watch(idx, spawned.task_id, spawned.proc_cap);
+        Ok(())
+    }
+
     /// Starts every `<media/>` driver's functions with no claimer: a
     /// storage controller serves SRV.FS through the media lane, and
     /// nothing else would ever claim it (the root volume sits behind
@@ -1417,26 +1572,79 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
                 });
             let Some(class) = media_class else { continue };
             let Some((driver, _)) = self.registry.best_match_of_class(idx, class) else { continue };
-            let dev_cap = self.registry.devices[idx].dev_cap;
-            match spawn_driver_via(
+            match self.spawn_unclaimed(idx, driver) {
+                Ok(()) => started += 1,
+                Err(code) => {
+                    crate::fsread::hex_stage(b"dev: media refused XXXXXXXX.....", code, 19);
+                }
+            }
+        }
+        started
+    }
+
+    /// Starts every `<autostart/>` driver's matching `Present`
+    /// functions without waiting for a client `CLAIM` (e.g. `drv-rng`).
+    /// Returns how many started.
+    pub fn start_autostart(&mut self) -> usize {
+        let mut started = 0;
+        for idx in 0..self.registry.devices.len() {
+            let device = &self.registry.devices[idx];
+            if !matches!(device.state, DevState::Present)
+                || device.dev_cap == 0
+                || !device.info.is_endpoint()
+            {
+                continue;
+            }
+            let Some((driver, _)) = self.registry.best_match(idx) else {
+                continue;
+            };
+            if !self.registry.drivers[driver].manifest.autostart {
+                continue;
+            }
+            match self.spawn_unclaimed(idx, driver) {
+                Ok(()) => started += 1,
+                Err(code) => {
+                    crate::fsread::hex_stage(b"dev: auto refused XXXXXXXX......", code, 18);
+                }
+            }
+        }
+        for idx in 0..self.registry.platform_devices.len() {
+            if !matches!(self.registry.platform_devices[idx].state, DevState::Present) {
+                continue;
+            }
+            let Some((driver, _)) = self.registry.best_platform_match(idx) else {
+                continue;
+            };
+            if !self.registry.drivers[driver].manifest.autostart {
+                continue;
+            }
+            let manifest = self.registry.drivers[driver].manifest.clone();
+            let resources = self.registry.platform_devices[idx].resources.clone();
+            match spawn_platform_driver_via(
                 &mut self.fs,
                 &mut *self.load,
                 &self.auth,
-                &self.bar_frames,
-                &self.routes,
-                &self.registry.drivers[driver].manifest,
-                dev_cap,
-                &self.registry.devices[idx].info,
-                &self.registry.devices[idx].bars,
+                &manifest,
+                &resources,
                 &mut self.pool_cache,
             ) {
                 Ok(spawned) => {
-                    self.registry.mark_running(idx, driver, spawned.task_id, spawned.proc_cap, spawned.service_ep);
-                    self.arm_death_watch(idx, spawned.task_id, spawned.proc_cap);
+                    self.registry.mark_platform_running(
+                        idx,
+                        driver,
+                        spawned.task_id,
+                        spawned.proc_cap,
+                        spawned.service_ep,
+                    );
+                    let pid = platform_id(
+                        self.registry.platform_devices[idx].hid,
+                        self.registry.platform_devices[idx].uid,
+                    );
+                    self.arm_death_watch_id(pid, spawned.task_id, spawned.proc_cap);
                     started += 1;
                 }
                 Err(code) => {
-                    crate::fsread::hex_stage(b"dev: media refused XXXXXXXX.....", code, 19);
+                    crate::fsread::hex_stage(b"dev: auto refused XXXXXXXX......", code, 18);
                 }
             }
         }
@@ -1522,6 +1730,32 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// with the release itself — a second release by the former
     /// owner hears the door, not the idempotent answer.
     fn release(&mut self, tag: u64, device_id: u64, brand: u64) -> Reply {
+        if device_id & nomad::boot::DEVID_PLATFORM != 0 {
+            let Some(idx) = self.registry.platform_index(device_id) else {
+                return Reply::err(tag, DEV_E_BAD_DEVICE);
+            };
+            if !self.release_brands.contains(&brand)
+                && (self.registry.platform_devices[idx].claimer != brand || brand == 0)
+            {
+                return self.log_refuse(tag, "door", DEV_E_REFUSED);
+            }
+            match self.registry.platform_devices[idx].state {
+                DevState::Present => return Reply::released(tag),
+                DevState::Dead => return Reply::err(tag, DEV_E_REFUSED),
+                DevState::Running => {}
+            }
+            let driver = self.registry.platform_devices[idx].driver;
+            let task_id = self.registry.drivers[driver].task_id;
+            let proc_cap = self.registry.drivers[driver].proc_cap;
+            let service_ep = self.registry.drivers[driver].service_ep;
+            self.drain_before_kill(service_ep, device_id);
+            if self.fs.kernel.task_destroy(proc_cap).is_err() {
+                return Reply::err(tag, DEV_E_IO);
+            }
+            self.registry.mark_platform_released(idx);
+            self.log_event(DEV_EVT_RELEASE, 0, device_id, task_id, StopReport::default());
+            return Reply::released(tag);
+        }
         // The door first — before any state is read, any task touched:
         // an unauthorized caller learns the door, never the device's
         // shape. A supervisor brand walks through; everyone else must
@@ -1673,6 +1907,10 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// instead of discovered.
     fn arm_death_watch(&mut self, device: usize, task_id: u64, proc_cap: u64) {
         let device_id = self.registry.devices[device].info.ecam_id();
+        self.arm_death_watch_id(device_id, task_id, proc_cap);
+    }
+
+    fn arm_death_watch_id(&mut self, device_id: u64, task_id: u64, proc_cap: u64) {
         if self.auth.service_ep != 0 {
             if self
                 .fs
@@ -1709,6 +1947,11 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
                 task_id = self.registry.drivers[driver].task_id;
             }
             stop = self.quiesce_device(idx);
+        } else if let Some(idx) = self.registry.platform_index(device_id) {
+            let driver = self.registry.platform_devices[idx].driver;
+            if driver != crate::registry::NO_DRIVER {
+                task_id = self.registry.drivers[driver].task_id;
+            }
         }
         // The strike's clock word (no timer — the timeless budget,
         // the strikes never decay; the ledger still names everything).
@@ -1838,6 +2081,56 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// same birthrights, same watch); its refusal is a ledger event
     /// ([`DEV_EVT_RESPAWN`] with the code), never a strike.
     fn respawn(&mut self, device_id: u64) -> Result<u64, u64> {
+        if device_id & nomad::boot::DEVID_PLATFORM != 0 {
+            let Some(idx) = self.registry.platform_index(device_id) else {
+                return Err(DEV_E_BAD_DEVICE);
+            };
+            if !matches!(self.registry.platform_devices[idx].state, DevState::Present) {
+                return Err(DEV_E_REFUSED);
+            }
+            let Some((driver, _rank)) = self.registry.best_platform_match(idx) else {
+                return Err(DEV_E_NO_DRIVER);
+            };
+            let manifest = self.registry.drivers[driver].manifest.clone();
+            let resources = self.registry.platform_devices[idx].resources.clone();
+            return match spawn_platform_driver_via(
+                &mut self.fs,
+                &mut *self.load,
+                &self.auth,
+                &manifest,
+                &resources,
+                &mut self.pool_cache,
+            ) {
+                Ok(spawned) => {
+                    self.registry.mark_platform_running(
+                        idx,
+                        driver,
+                        spawned.task_id,
+                        spawned.proc_cap,
+                        spawned.service_ep,
+                    );
+                    self.arm_death_watch_id(device_id, spawned.task_id, spawned.proc_cap);
+                    self.log_event(
+                        DEV_EVT_RESPAWN,
+                        DEV_OK as u32,
+                        device_id,
+                        spawned.task_id,
+                        StopReport::default(),
+                    );
+                    Ok(spawned.task_id)
+                }
+                Err(code) => {
+                    self.log_event(
+                        DEV_EVT_RESPAWN,
+                        code as u32,
+                        device_id,
+                        0,
+                        StopReport::default(),
+                    );
+                    Err(code)
+                }
+            };
+        }
         let Some(idx) = self.registry.device_index(device_id) else {
             return Err(DEV_E_BAD_DEVICE);
         };
@@ -4089,6 +4382,77 @@ mod tests {
             .count();
         assert_eq!(waits, 2, "done принят, затем — слово истечения");
         let _ = drain_ep;
+    }
+
+    #[test]
+    fn start_autostart_spawns_untyped_rng_without_claim() {
+        let mut img = EcamImage::new();
+        img.add_function(0, 6, 0, 0x1AF4, 0x1044, 0x00FF_00);
+        let found = enumerate(&img);
+        let rng_id = devabi::ecam_id(0, 6, 0);
+        let registry = Registry::from_enumeration(found, |id| (id == rng_id).then_some(DEV), 3);
+
+        let fs = FsClient::new(FakeCalls::new(), FakeKernel::new(), PROC, OWN_POOL);
+        let mut dev = Dev::new(fs, authority());
+        dev.registry = registry;
+        dev.registry.install(
+            Manifest::parse(
+                b"<driver name=\"rng\" exec=\"/system/drv/rng.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1044\"/><autostart/></driver>",
+            )
+            .unwrap(),
+        );
+        let table = vec![0u8; 4096];
+        let window = vec![0u8; 32 * 1024];
+        dev.set_table_window(table.as_ptr() as u64);
+        dev.fs.set_window(window.as_ptr() as u64);
+        dev.auth.service_ep = SERVICE_EP;
+        script_spawn(&mut dev);
+
+        assert_eq!(dev.start_autostart(), 1);
+        let idx = dev.registry.device_index(rng_id).unwrap();
+        assert!(matches!(dev.registry.devices[idx].state, DevState::Running));
+        assert_eq!(dev.registry.devices[idx].claimer, 0);
+    }
+
+    #[test]
+    fn claim_class_spawns_platform_driver_and_returns_client_endpoint() {
+        let (_world, mut dev) = dev_server();
+        dev.auth.service_ep = SERVICE_EP;
+        let rtc_hid = nomad::boot::plat::RTC_CMOS;
+        let pid = platform_id(rtc_hid, 0);
+        dev.registry.add_platform_device(
+            rtc_hid,
+            0,
+            alloc::vec![PlatResource {
+                kind: nomad::boot::RES_IOPORT,
+                phys: 0x70,
+                len: 2,
+                aux: 0x32,
+                cap: 0x9001,
+            }],
+        );
+        dev.registry.install(
+            Manifest::parse(
+                b"<driver name=\"rtc\" exec=\"/system/drv/rtc.elf\" class=\"rtc\"><match bus=\"platform\" hid=\"PNP0B00\"/></driver>",
+            )
+            .unwrap(),
+        );
+        script_spawn_with(&mut dev, 15, 0xA015);
+        let r = dev.serve(
+            Request {
+                opcode: DEV_OP_CLAIM_CLASS,
+                tag: 9,
+                key: devabi::DEV_CLASS_RTC as u64,
+                aux: devabi::DEV_SEL_ANY as u64,
+                fs_cap: VOID_CAP,
+            },
+            1,
+        );
+        assert_eq!(r.status, DEV_OK);
+        assert_ne!(r.out_cap, VOID_CAP);
+        let idx = dev.registry.platform_index(pid).unwrap();
+        assert!(matches!(dev.registry.platform_devices[idx].state, DevState::Running));
+        assert_eq!(dev.registry.platform_devices[idx].claimer, 1);
     }
 
     /// C3: слияние re-walk'а с таблицей — прибытие встаёт Present без

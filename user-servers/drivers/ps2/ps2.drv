@@ -1,0 +1,4 @@
+<?xml version="1.0"?>
+<driver name="ps2" exec="/system/drv/ps2.elf" rank="100" class="input">
+  <match bus="platform" hid="PNP0303"/>
+</driver>

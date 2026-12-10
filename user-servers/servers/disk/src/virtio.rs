@@ -77,9 +77,11 @@ struct LiveDma {
 pub struct HalState {
     /// The pool the DMA regions draw their frames from (`MEM_ALLOC`).
     pool_cap: CapHandle,
+    pool_kind: CapKind,
     /// The registered device (the `DMA_ATTACH`ed handle the
     /// translations steer).
     dev: CapHandle,
+    dev_kind: CapKind,
     /// The server's own address-space cap (the `MEM_MAP` window target).
     as_cap: CapHandle,
     next_dma_virt: u64,
@@ -99,15 +101,23 @@ impl HalState {
     /// translation) and seeds the free list. The frame-window ledger
     /// ([`WINDOWS`]) starts empty — the entry shim publishes live windows
     /// as requests arrive (`track_window`).
-    fn new(pool_cap: CapHandle, dev: CapHandle, as_cap: CapHandle) -> Result<Self, ()> {
+    fn new(
+        pool_cap: CapHandle,
+        pool_kind: CapKind,
+        dev: CapHandle,
+        dev_kind: CapKind,
+        as_cap: CapHandle,
+    ) -> Result<Self, ()> {
         // The IOMMU domain exists only after the attach — `DMA_MAP` on
         // an unattached device refuses (the kernel's lazy-domain rule).
-        if let SysResult::Err(_) = dma::dma_attach(dev) {
+        if let SysResult::Err(_) = dma::dma_attach_kind(dev, dev_kind) {
             return Err(());
         }
         let mut state = Self {
             pool_cap,
+            pool_kind,
             dev,
+            dev_kind,
             as_cap,
             next_dma_virt: DMA_WINDOW,
             regions: Vec::new(),
@@ -135,7 +145,7 @@ impl HalState {
         if 1usize << order != pages {
             return Err(());
         }
-        let frame = match nomad::mem::mem_alloc(self.pool_cap, order as usize) {
+        let frame = match nomad::mem::mem_alloc_kind(self.pool_cap, self.pool_kind, order as usize) {
             SysResult::Ok(h) => CapHandle(h),
             SysResult::Err(_) => return Err(()),
         };
@@ -153,7 +163,13 @@ impl HalState {
         ) {
             return Err(());
         }
-        let map = match dma::dma_map(self.dev, frame, dma::DMA_READ | dma::DMA_WRITE) {
+        let map = match dma::dma_map_kind(
+            self.dev,
+            self.dev_kind,
+            frame,
+            CapKind::Owned,
+            dma::DMA_READ | dma::DMA_WRITE,
+        ) {
             SysResult::Ok(h) => CapHandle(h),
             SysResult::Err(_) => return Err(()),
         };
@@ -206,14 +222,46 @@ pub fn windows_ledger() -> alloc::vec::Vec<LiveWindow> {
 /// The global slot the associated-function [`Hal`] reads.
 static HAL_STATE: Mutex<Option<HalState>> = Mutex::new(None);
 
+/// Mapped PCI BAR spans `(phys, len, va)` for `VirtioHal::mmio_phys_to_virt`.
+static BAR_MAP: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// Registers a mapped BAR window so `mmio_phys_to_virt` resolves it.
+pub fn register_bar(phys: u64, len: u64, va: u64) {
+    BAR_MAP.lock().push((phys, len, va));
+}
+
+/// Resolves `[paddr, paddr + size)` inside registered BAR windows.
+pub fn lookup_bar(paddr: u64, size: usize) -> Option<u64> {
+    let end = paddr.checked_add(size as u64)?;
+    BAR_MAP.lock().iter().find_map(|&(phys, len, va)| {
+        let bar_end = phys.checked_add(len)?;
+        if paddr >= phys && end <= bar_end {
+            Some(va + (paddr - phys))
+        } else {
+            None
+        }
+    })
+}
+
 /// Registers the share state (the bring-up path calls this once, before
 /// any virtio device is constructed): `pool` draws the DMA regions, `dev`
 /// (the registered, `DMA_ATTACH`ed device) steers the translations,
 /// `as_cap` maps them into the server's own space.
-pub fn init_hal(pool: CapHandle, dev: CapHandle, as_cap: CapHandle) -> Result<(), ()> {
-    let state = HalState::new(pool, dev, as_cap)?;
+pub fn init_hal_kinds(
+    pool: CapHandle,
+    pool_kind: CapKind,
+    dev: CapHandle,
+    dev_kind: CapKind,
+    as_cap: CapHandle,
+) -> Result<(), ()> {
+    let state = HalState::new(pool, pool_kind, dev, dev_kind, as_cap)?;
     *HAL_STATE.lock() = Some(state);
     Ok(())
+}
+
+/// Registers the share state using `Owned` capability kinds.
+pub fn init_hal(pool: CapHandle, dev: CapHandle, as_cap: CapHandle) -> Result<(), ()> {
+    init_hal_kinds(pool, CapKind::Owned, dev, CapKind::Owned, as_cap)
 }
 
 /// Publishes a live frame window to the share ledger — the entry shim's
@@ -286,14 +334,11 @@ unsafe impl Hal for crate::virtio::VirtioHal {
         0
     }
 
-    unsafe fn mmio_phys_to_virt(paddr: PhysAddr, _size: usize) -> NonNull<u8> {
-        // BAR windows are mapped by the bring-up path from the device
-        // configuration; identity-mapped windows make this a plain cast
-        // (the identity map is the bring-up path's contract — this
-        // function never invents one).
-        // SAFETY: caller guarantees the range is a real MMIO region; the
-        // identity map is established at bring-up.
-        unsafe { NonNull::new_unchecked(paddr as usize as *mut u8) }
+    unsafe fn mmio_phys_to_virt(paddr: PhysAddr, size: usize) -> NonNull<u8> {
+        let va = lookup_bar(paddr as u64, size).expect("disk: unmapped MMIO BAR");
+        // SAFETY: `lookup_bar` verified `[paddr, paddr + size)` lies inside
+        // a mapped BAR window established at bring-up.
+        unsafe { NonNull::new_unchecked(va as *mut u8) }
     }
 
     unsafe fn share(buffer: NonNull<[u8]>, direction: BufferDirection) -> PhysAddr {
@@ -322,7 +367,7 @@ unsafe impl Hal for crate::virtio::VirtioHal {
                 BufferDirection::Both => dma::DMA_READ | dma::DMA_WRITE,
             };
             let frame = CapHandle(cap as usize);
-            let map = match dma::dma_map(state.dev, frame, perms) {
+            let map = match dma::dma_map_kind(state.dev, state.dev_kind, frame, CapKind::Ref, perms) {
                 SysResult::Ok(h) => CapHandle(h),
                 SysResult::Err(_) => return 0,
             };
@@ -398,14 +443,30 @@ pub struct VirtioHal;
 /// at bring-up; the offset math is the PCIe ECAM layout).
 #[derive(Clone, Copy)]
 pub struct EcamConfigAccess {
-    /// The ECAM window's base (identity-mapped).
+    /// The ECAM window's mapped VA base.
     pub base: u64,
-    /// The bus range the window covers (config: usually 0..=255 for a
-    /// 256 MiB ECAM).
+    /// The bus range the window covers (ignored when `slice` is true).
     pub bus_range: u8,
+    /// True when `base` maps a single function's 4 KiB ECAM slice.
+    pub slice: bool,
 }
 
 impl EcamConfigAccess {
+    fn reg_offset(&self, device_function: DeviceFunction, register_offset: u8) -> Option<u64> {
+        if self.slice {
+            return Some(register_offset as u64);
+        }
+        if device_function.bus > self.bus_range {
+            return None;
+        }
+        Some(
+            ((device_function.bus as u64) << 20)
+                | ((device_function.device as u64) << 15)
+                | ((device_function.function as u64) << 12)
+                | register_offset as u64,
+        )
+    }
+
     /// Enables the device: the command register gains `MEMORY |
     /// BUS_MASTER` (the crate demands pre-allocated, **enabled** BARs —
     /// QEMU's firmware assigns the BAR addresses, the enable is ours;
@@ -430,26 +491,18 @@ impl EcamConfigAccess {
 
 impl ConfigurationAccess for EcamConfigAccess {
     fn read_word(&self, device_function: DeviceFunction, register_offset: u8) -> u32 {
-        if device_function.bus > self.bus_range {
+        let Some(offset) = self.reg_offset(device_function, register_offset) else {
             return u32::MAX;
-        }
-        let offset = ((device_function.bus as u64) << 20)
-            | ((device_function.device as u64) << 15)
-            | ((device_function.function as u64) << 12)
-            | register_offset as u64;
+        };
         // SAFETY: the ECAM window is device memory mapped at bring-up; a
         // 4-byte aligned config read is architecturally safe.
         unsafe { ((self.base + offset) as *const u32).read_volatile() }
     }
 
     fn write_word(&mut self, device_function: DeviceFunction, register_offset: u8, data: u32) {
-        if device_function.bus > self.bus_range {
+        let Some(offset) = self.reg_offset(device_function, register_offset) else {
             return;
-        }
-        let offset = ((device_function.bus as u64) << 20)
-            | ((device_function.device as u64) << 15)
-            | ((device_function.function as u64) << 12)
-            | register_offset as u64;
+        };
         // SAFETY: see `read_word`; config-space writes are part of the
         // device authority the server holds.
         unsafe { ((self.base + offset) as *mut u32).write_volatile(data) }
@@ -466,7 +519,10 @@ impl ConfigurationAccess for EcamConfigAccess {
 /// seam. Construction runs the full virtio negotiation (the PCI device's
 /// BARs must already be allocated — the bring-up path's job).
 pub struct VirtioBlkDevice {
-    inner: virtio_drivers::device::blk::VirtIOBlk<VirtioHal, virtio_drivers::transport::pci::PciTransport>,
+    inner: virtio_drivers::device::blk::VirtIOBlk<
+        VirtioHal,
+        crate::platform::PlatformTransport<virtio_drivers::transport::pci::PciTransport>,
+    >,
 }
 
 impl VirtioBlkDevice {
@@ -486,7 +542,10 @@ impl VirtioBlkDevice {
             device_function,
         )
         .map_err(|_| ())?;
-        let inner = virtio_drivers::device::blk::VirtIOBlk::new(transport).map_err(|_| ())?;
+        let inner = virtio_drivers::device::blk::VirtIOBlk::new(
+            crate::platform::PlatformTransport::new(transport),
+        )
+        .map_err(|_| ())?;
         Ok(Self { inner })
     }
 }
@@ -517,5 +576,19 @@ impl crate::device::BlockDevice for VirtioBlkDevice {
         self.inner
             .flush()
             .map_err(|_| crate::device::DeviceError::Io)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_lookup_resolves_mapped_offsets_and_rejects_unmapped() {
+        register_bar(0xFE00_0000, 0x4000, 0x2000_0000);
+        assert_eq!(lookup_bar(0xFE00_0000, 4), Some(0x2000_0000));
+        assert_eq!(lookup_bar(0xFE00_3FFC, 4), Some(0x2000_3FFC));
+        assert_eq!(lookup_bar(0xFE00_4000, 4), None);
+        assert_eq!(lookup_bar(0xFDFF_FFFC, 8), None);
     }
 }

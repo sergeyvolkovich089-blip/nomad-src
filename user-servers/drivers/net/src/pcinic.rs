@@ -252,7 +252,7 @@ pub fn wire_vector<W: ConfigWindow, S: MsixSys>(
     Ok((claim, VectorKind::Msi))
 }
 
-fn intx_off<W: ConfigWindow>(w: &mut W, bus: u8, dev: u8, func: u8) {
+pub(crate) fn intx_off<W: ConfigWindow>(w: &mut W, bus: u8, dev: u8, func: u8) {
     let word = w.read32(bus, dev, func, REG_COMMAND);
     // The status half is RW1C: write it back as zeros.
     w.write32(bus, dev, func, REG_COMMAND, (word & 0xFFFF) | COMMAND_INTX_DISABLE);

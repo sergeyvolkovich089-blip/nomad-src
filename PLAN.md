@@ -46,28 +46,28 @@ Nomad — нативная capability-ОС с моделью боксов (в д
 
 ### Блок A. Нативное ядро и системные серверы (база для всех боксов)
 
-#### Фаза 1. База драйверов и `srv-dev`
-- [ ] **1.1 Автозапуск `drv-rng` в `srv-dev` без `CLAIM`:**
-  - [ ] Добавить `pub autostart: bool` и парсинг `<autostart/>` в `user-servers/servers/dev/src/manifest.rs`.
-  - [ ] Добавить `<autostart/>` в `user-servers/drivers/net/rng.drv`.
-  - [ ] Реализовать `start_autostart(&mut self)` в `user-servers/servers/dev/src/serve.rs` (через `registry.best_match(idx)` с `claimer = 0`) и вызвать после `start_media()` в `user-servers/servers/dev/src/main.rs` (подняв лимит `manifest_paths` с `8` до `16`).
-  - [ ] Добавить опцию `--rng` (`-device virtio-rng-pci,iommu_platform=on,disable-legacy=on`) в `scripts/debug.py`.
-- [ ] **1.2 Запуск `bus="platform" hid=...` драйверов из `srv-dev`:**
-  - [ ] Делегировать `world.platform` капы (`ROLE_IOPORT`/`ROLE_MMIO`/`ROLE_IRQ` с `GRANT_DELEGATE`) и RO-страницу с метаданными `(eisa, uid, kind, phys, len, plat_aux)` из `user-servers/servers/init/src/main.rs` в `srv-dev`.
-  - [ ] Добавить `"input" => DEV_CLASS_INPUT` в `parse_serving_class` (`user-servers/servers/dev/src/manifest.rs`).
-  - [ ] Добавить `PlatformDeviceRecord`, `best_platform_match` / `best_platform_match_of_class` и интеграцию в `enum_devices`, `claim_class`, `release`, `note_death_at`, `start_autostart` в `user-servers/servers/dev/src/registry.rs`.
-  - [ ] Добавить platform-ветку спавна в `user-servers/servers/dev/src/spawn.rs` и `transport.rs` (без `ROLE_DEVICE`/ECAM/BARs, с сохранением `plat_aux << PLAT_AUX_SHIFT` в `aux` для `ROLE_IOPORT`/`ROLE_MMIO`/`ROLE_IRQ`).
-  - [ ] Добавить `.drv`-манифесты для `drv-rtc` (`PNP0B00`), `drv-power` (`NMD0001`), `drv-ps2` (`PNP0303`) и сохранить корректный порядок старта `srv-timer`.
-- [ ] **1.3 `virtio-blk` с `VIRTIO_F_ACCESS_PLATFORM` и доводка `servers/disk`:**
-  - [ ] Вынести `PlatformTransport` из `user-servers/drivers/net/src/platform.rs` в общий модуль `libdrv` (или подключить в `servers/disk`).
-  - [ ] Обернуть `PciTransport` в `PlatformTransport::new(transport)` в `user-servers/servers/disk/src/virtio.rs:469, 489`.
-  - [ ] Исправить `VirtioHal::mmio_phys_to_virt` (`virtio.rs:289-297`) через таблицу замапленных BAR и перевести `dma_attach`/`mem_alloc`/`dma_map` на `CapKind::Ref`.
-  - [ ] Убрать хардкод `SMOKE_DEVICE_FUNCTION = (0, 5, 0)` и исправить `as_cap`/`ROLE_DEVICE` в `user-servers/servers/disk/src/main.rs`.
-  - [ ] Добавить `disk.drv` (`1af4:1042`/`1001`, `<media/>`), подключить в `user-servers/tools/build-bundle/src/main.rs` и добавить `--virtio-disk` в `scripts/debug.py` (`virtio-blk-pci,iommu_platform=on,disable-legacy=on`).
-- [ ] **1.4 Доводка MSI-X в `drv-net`:**
-  - [ ] Заменить `*control = MSIX_VEC_MASKED` на `write_volatile` (`msix.rs:363`) и разбить запись `claim.addr` на две 32-битные `write_volatile`.
-  - [ ] Включать MSI-X в PCI config space до записи `OFF_MSIX_CONFIG`/`OFF_QUEUE_MSIX`, выставлять `COMMAND_INTX_DISABLE` и использовать `MSI_CPU_DEFAULT` вместо `cpu = 0`.
-  - [ ] Обновить `FakeCfg` в тестах `msix.rs` (бит 4 PCI Status) для покрытия ветки включения MSI-X.
+#### Фаза 1. База драйверов и `srv-dev` *(выполнено 2026-12-10, ветка `work/plan-2026-12-10`)*
+- [x] **1.1 Автозапуск `drv-rng` в `srv-dev` без `CLAIM`:**
+  - [x] Добавить `pub autostart: bool` и парсинг `<autostart/>` в `user-servers/servers/dev/src/manifest.rs`.
+  - [x] Добавить `<autostart/>` в `user-servers/drivers/net/rng.drv`.
+  - [x] Реализовать `start_autostart(&mut self)` в `user-servers/servers/dev/src/serve.rs` (через `spawn_unclaimed` / `best_match` с `claimer = 0`) и вызвать после `start_media()` в `user-servers/servers/dev/src/main.rs` (подняв лимит `manifest_paths` с `8` до `16`).
+  - [x] Добавить опцию `--rng` (`-device virtio-rng-pci,iommu_platform=on,disable-legacy=on,addr=06.0`) в `scripts/debug.py`.
+- [x] **1.2 Запуск `bus="platform" hid=...` драйверов из `srv-dev`:**
+  - [x] Делегировать `world.platform` капы (`ROLE_IOPORT`/`ROLE_MMIO`/`ROLE_IRQ` с `GRANT_DELEGATE`) и RO-страницу с метаданными (`PLAT`: `eisa, uid, kind, aux, phys, len`) из `user-servers/servers/init/src/main.rs` (`BootRole::Dev`) в `srv-dev`. В ходе QEMU-верификации исправлен `CAP_RIGHTS_MISMATCH (0x68)`: добавлено право `Rights::MINT` в `IRQKObj::RIGHTS` (`kernel/impl/system_types/src/kobject.rs`) и удалён дубль из `BootRole::SrvPerm`.
+  - [x] Добавить `"input" => DEV_CLASS_INPUT` в `parse_serving_class` (`user-servers/servers/dev/src/manifest.rs`).
+  - [x] Добавить `PlatformDeviceRecord`, `best_platform_match` / `best_platform_match_of_class` и интеграцию в `enum_devices`, `claim_class`, `release`, `note_death_at`, `start_autostart` в `user-servers/servers/dev/src/registry.rs`.
+  - [x] Добавить platform-ветку спавна в `user-servers/servers/dev/src/spawn.rs` и `transport.rs` (без `ROLE_DEVICE`/ECAM/BARs, с сохранением `plat_aux << PLAT_AUX_SHIFT` в `aux` для `ROLE_IOPORT`/`ROLE_MMIO`/`ROLE_IRQ`).
+  - [x] Добавить `.drv`-манифесты для `drv-rtc` (`PNP0B00`), `drv-power` (`NMD0001`), `drv-ps2` (`PNP0303`) и сохранить корректный порядок старта `srv-timer`.
+- [x] **1.3 `virtio-blk` с `VIRTIO_F_ACCESS_PLATFORM` и доводка `servers/disk`:**
+  - [x] Подключить `PlatformTransport` в `user-servers/servers/disk/src/platform.rs` (+ `zerocopy`).
+  - [x] Обернуть `PciTransport` в `PlatformTransport::new(transport)` в `user-servers/servers/disk/src/virtio.rs`.
+  - [x] Исправить `VirtioHal::mmio_phys_to_virt` (`virtio.rs`) через таблицу `BAR_MAP` и перевести `dma_attach_kind`/`mem_alloc_kind`/`dma_map_kind` на `CapKind::Ref`.
+  - [x] Убрать хардкод `SMOKE_DEVICE_FUNCTION = (0, 5, 0)` и исправить `as_cap` (`CapKind::Ref`)/`ROLE_DEVICE` в `user-servers/servers/disk/src/main.rs`.
+  - [x] Добавить `disk.drv` (`1af4:1042`/`1001`, `<media/>`) и опцию `--virtio-disk` в `scripts/debug.py` (`virtio-blk-pci,iommu_platform=on,disable-legacy=on`). *(Примечание: `ioserver-disk` 52/52 unit-тестов + таргет-сборка `x86_64-unknown-none --release` пройдены; включение `disk.elf` в `build-bundle` для сквозного QEMU-прогона остаётся при добавлении дискового сценария.)*
+- [x] **1.4 Доводка MSI-X в `drv-net`:**
+  - [x] Заменить `*control = MSIX_VEC_MASKED` на `write_volatile` (`msix.rs`) и разбить запись `claim.addr` на две 32-битные `write_volatile`.
+  - [x] Включать MSI-X в PCI config space и вызывать `intx_off` до записи `OFF_MSIX_CONFIG`/`OFF_QUEUE_MSIX`, использовать `MSI_CPU_DEFAULT` вместо `cpu = 0`.
+  - [x] Обновить `FakeCfg` в тестах `msix.rs` (бит 4 PCI Status + `write32`) для покрытия ветки включения MSI-X (`drv-net`: 45/45, `srv-dev`: 129/129, `kernel`: все unit/doc тесты пройдены; QEMU `--guest a --rng --catch-panic`: `dev: auto drivers=00000001`, `drv-rng: seeded kernel CSPRNG`, `C-SMOKE-OK`, `AUTH-SMOKE-OK`, `power: S5 (off)` без `spawn refused` и паник).
 
 #### Фаза 2. Динамическая линковка `.so`
 - [ ] **2.1 Тулчейн `user-servers/tools/toolchain/nomad-clang`:**

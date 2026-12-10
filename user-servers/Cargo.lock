@@ -861,6 +861,7 @@ dependencies = [
  "mimoza-libmalloc",
  "spin",
  "virtio-drivers",
+ "zerocopy",
 ]
 
 [[package]]

@@ -294,6 +294,9 @@ pub struct Manifest {
     /// `FS_MEDIA_BRAND`) — the only FS authority a driver can get, and
     /// only when its manifest says it serves media.
     pub media: bool,
+    /// `<autostart/>`: Dev spawns this driver automatically at boot for
+    /// every matching `Present` device without waiting for a client `CLAIM`.
+    pub autostart: bool,
 }
 
 /// The manifest's IRQ claims resolved to GSI lines against the baked
@@ -390,6 +393,7 @@ impl Manifest {
             let mut dma: Option<(u32, u8)> = None;
             let mut quiesce = Vec::new();
             let mut media = false;
+            let mut autostart = false;
             for child in doc.children(driver)? {
                 let tag = doc.tag(child);
                 match tag {
@@ -464,6 +468,13 @@ impl Manifest {
                         }
                         media = true;
                     }
+                    "autostart" => {
+                        check_keys(&doc, child, &[])?;
+                        if autostart {
+                            return Err(ParseError("duplicate autostart"));
+                        }
+                        autostart = true;
+                    }
                     _ => return Err(ParseError("unknown element")),
                 }
             }
@@ -485,6 +496,7 @@ impl Manifest {
                 dma_bits: dma.map(|(_, bits)| bits).unwrap_or(DMA_BITS_DEFAULT),
                 quiesce,
                 media,
+                autostart,
             })
         })
     }
@@ -530,6 +542,7 @@ fn parse_serving_class(value: &[u8]) -> Result<u32, ParseError> {
         b"net" => Ok(devabi::DEV_CLASS_NET),
         b"rtc" => Ok(devabi::DEV_CLASS_RTC),
         b"power" => Ok(devabi::DEV_CLASS_POWER),
+        b"input" => Ok(devabi::DEV_CLASS_INPUT),
         _ => Err(ParseError("unknown serving class")),
     }
 }
@@ -1143,6 +1156,8 @@ mod tests {
         assert!(!rtc.rules[0].matches(&virtio_blk()));
         let power = parse(r#"<driver name="power" exec="/power" class="power"><match bus="platform" hid="NMD0001"/></driver>"#).unwrap();
         assert_eq!(power.serving_class, devabi::DEV_CLASS_POWER);
+        let ps2 = parse(r#"<driver name="ps2" exec="/ps2" class="input"><match bus="platform" hid="PNP0303"/></driver>"#).unwrap();
+        assert_eq!(ps2.serving_class, devabi::DEV_CLASS_INPUT);
         for selector in [
             r#"bus="platform" hid="PNP0B00" id="1:1""#,
             r#"bus="pci" hid="PNP0B00""#,
@@ -1401,6 +1416,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bare.name, "a");
+        assert!(!bare.autostart);
+
+        let auto = parse(
+            "<driver name=\"rng\" exec=\"/rng.elf\"><match bus=\"pci\" id=\"1af4:1044\"/><autostart/></driver>",
+        )
+        .unwrap();
+        assert!(auto.autostart);
+        assert_eq!(
+            parse("<driver name=\"rng\" exec=\"/rng.elf\"><match bus=\"pci\" id=\"1af4:1044\"/><autostart/><autostart/></driver>"),
+            Err(ParseError("duplicate autostart"))
+        );
     }
 
     #[test]

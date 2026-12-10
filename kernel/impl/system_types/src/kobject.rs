@@ -251,6 +251,7 @@ impl Referenceable for DmaMappingKObj {}
 impl TypeRights for IRQKObj {
     const RIGHTS: Rights = Rights::ACK
         .union(Rights::WRITE)
+        .union(Rights::MINT)
         .union(Rights::TRANSFER)
         .union(Rights::WAIT);
 }

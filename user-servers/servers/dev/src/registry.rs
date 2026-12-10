@@ -144,11 +144,44 @@ pub struct ProviderRecord {
     pub claims: u64,
 }
 
+/// One resource record belonging to a platform (ACPI/non-PCI) device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlatResource {
+    /// `nomad::boot::RES_IOPORT`, `RES_MMIO`, or `RES_IRQ`.
+    pub kind: u64,
+    pub phys: u64,
+    pub len: u64,
+    pub aux: u16,
+    /// Dev's cap handle (with kind bits) for this resource.
+    pub cap: u64,
+}
+
+/// One platform (non-PCI) device enumerated from Init's boot table.
+#[derive(Clone, Debug)]
+pub struct PlatformDeviceRecord {
+    pub hid: u32,
+    pub uid: u16,
+    pub resources: Vec<PlatResource>,
+    pub state: DevState,
+    /// The driving record's index (`NO_DRIVER` = none).
+    pub driver: usize,
+    pub failures: u32,
+    pub last_strike: u64,
+    pub claimer: u64,
+}
+
+/// Canonical catalog id for a platform device `(hid, uid)`.
+pub const fn platform_id(hid: u32, uid: u16) -> u64 {
+    nomad::boot::DEVID_PLATFORM | ((hid as u64) << 16) | uid as u64
+}
+
 /// One instance of a class, as the catalog numbers them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Instance {
     /// A PCI function (the `devices` index).
     Pci(usize),
+    /// A platform (ACPI/non-PCI) device (the `platform_devices` index).
+    Platform(usize),
     /// A non-PCI provider (the `providers` index).
     Provider(usize),
 }
@@ -165,6 +198,7 @@ pub struct Alias {
 
 pub struct Registry {
     pub devices: Vec<DeviceRecord>,
+    pub platform_devices: Vec<PlatformDeviceRecord>,
     pub drivers: Vec<DriverRecord>,
     /// The non-PCI providers (platform services, software servers):
     /// class instances the catalog serves next to the driven functions.
@@ -187,6 +221,7 @@ impl Registry {
     pub fn with_budget(max_failures: u32) -> Self {
         Self {
             devices: Vec::new(),
+            platform_devices: Vec::new(),
             drivers: Vec::new(),
             providers: Vec::new(),
             aliases: Vec::new(),
@@ -217,7 +252,14 @@ impl Registry {
                 info,
             })
             .collect();
-        Self { devices, drivers: Vec::new(), providers: Vec::new(), aliases: Vec::new(), max_failures }
+        Self {
+            devices,
+            platform_devices: Vec::new(),
+            drivers: Vec::new(),
+            providers: Vec::new(),
+            aliases: Vec::new(),
+            max_failures,
+        }
     }
 
     /// Installs the function's decoded memory BARs (the boot decode's
@@ -267,6 +309,159 @@ impl Registry {
             }
         });
         (arrived, departed)
+    }
+
+    /// Registers a platform device (or merges `resources` onto an
+    /// existing `(hid, uid)` record). Returns its index.
+    pub fn add_platform_device(&mut self, hid: u32, uid: u16, resources: Vec<PlatResource>) -> usize {
+        if let Some(idx) = self.platform_devices.iter().position(|d| d.hid == hid && d.uid == uid) {
+            self.platform_devices[idx].resources.extend(resources);
+            return idx;
+        }
+        self.platform_devices.push(PlatformDeviceRecord {
+            hid,
+            uid,
+            resources,
+            state: DevState::Present,
+            driver: NO_DRIVER,
+            failures: 0,
+            last_strike: 0,
+            claimer: 0,
+        });
+        self.platform_devices.len() - 1
+    }
+
+    /// The `platform_devices` index of a `platform_id(hid, uid)`.
+    pub fn platform_index(&self, device_id: u64) -> Option<usize> {
+        self.platform_devices
+            .iter()
+            .position(|d| platform_id(d.hid, d.uid) == device_id)
+    }
+
+    /// The best driver for platform device `idx` (any class).
+    pub fn best_platform_match(&self, idx: usize) -> Option<(usize, u32)> {
+        let dev = self.platform_devices.get(idx)?;
+        if dev.resources.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, u32)> = None;
+        for (d_idx, rec) in self.drivers.iter().enumerate() {
+            if let Some(rank) = rec.manifest.effective_platform_rank(dev.hid) {
+                if best.is_none() || rank < best.unwrap().1 {
+                    best = Some((d_idx, rank));
+                }
+            }
+        }
+        best
+    }
+
+    /// The best driver of `class` for platform device `idx`.
+    pub fn best_platform_match_of_class(&self, idx: usize, class: u32) -> Option<(usize, u32)> {
+        let dev = self.platform_devices.get(idx)?;
+        if dev.resources.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, u32)> = None;
+        for (d_idx, rec) in self.drivers.iter().enumerate() {
+            if rec.manifest.serving_class != class {
+                continue;
+            }
+            if let Some(rank) = rec.manifest.effective_platform_rank(dev.hid) {
+                if best.is_none() || rank < best.unwrap().1 {
+                    best = Some((d_idx, rank));
+                }
+            }
+        }
+        best
+    }
+
+    /// The platform device's `(serving class, interface version)`.
+    pub fn serving_of_platform(&self, idx: usize) -> (u32, u16) {
+        let none = (devabi::DEV_CLASS_NONE, 0);
+        let Some(dev) = self.platform_devices.get(idx) else {
+            return none;
+        };
+        if dev.driver != NO_DRIVER {
+            let m = &self.drivers[dev.driver].manifest;
+            return (m.serving_class, m.iface_version);
+        }
+        if dev.resources.is_empty() {
+            return none;
+        }
+        let mut best: Option<(u32, u32, u16)> = None;
+        for rec in &self.drivers {
+            if rec.manifest.serving_class == devabi::DEV_CLASS_NONE {
+                continue;
+            }
+            if let Some(rank) = rec.manifest.effective_platform_rank(dev.hid) {
+                if best.is_none() || rank < best.unwrap().0 {
+                    best = Some((rank, rec.manifest.serving_class, rec.manifest.iface_version));
+                }
+            }
+        }
+        best.map(|(_, c, v)| (c, v)).unwrap_or(none)
+    }
+
+    fn alloc_driver_slot(
+        &mut self,
+        driver: usize,
+        task_id: u64,
+        proc_cap: u64,
+        service_ep: u64,
+    ) -> usize {
+        let driver = if self.drivers[driver].task_id != 0 {
+            let manifest = self.drivers[driver].manifest.clone();
+            self.drivers.push(DriverRecord::installed(manifest));
+            self.drivers.len() - 1
+        } else {
+            driver
+        };
+        self.drivers[driver].task_id = task_id;
+        self.drivers[driver].proc_cap = proc_cap;
+        self.drivers[driver].service_ep = service_ep;
+        driver
+    }
+
+    fn clear_driver_slot(&mut self, driver: usize) {
+        if driver != NO_DRIVER {
+            let rec = &mut self.drivers[driver];
+            rec.task_id = 0;
+            rec.proc_cap = 0;
+            rec.service_ep = 0;
+            rec.claims = 0;
+        }
+    }
+
+    /// Marks platform device `idx` driven by `driver`.
+    pub fn mark_platform_running(
+        &mut self,
+        idx: usize,
+        driver: usize,
+        task_id: u64,
+        proc_cap: u64,
+        service_ep: u64,
+    ) -> usize {
+        let driver = self.alloc_driver_slot(driver, task_id, proc_cap, service_ep);
+        let dev = &mut self.platform_devices[idx];
+        dev.state = DevState::Running;
+        dev.driver = driver;
+        driver
+    }
+
+    pub fn note_platform_claim(&mut self, idx: usize) {
+        let driver = self.platform_devices[idx].driver;
+        if driver != NO_DRIVER {
+            self.drivers[driver].claims += 1;
+        }
+    }
+
+    pub fn mark_platform_released(&mut self, idx: usize) {
+        let driver = self.platform_devices[idx].driver;
+        self.clear_driver_slot(driver);
+        let dev = &mut self.platform_devices[idx];
+        dev.state = DevState::Present;
+        dev.driver = NO_DRIVER;
+        dev.claimer = 0;
     }
 
     /// Installs a parsed manifest as a driver record (its index).
@@ -385,18 +580,7 @@ impl Registry {
         proc_cap: u64,
         service_ep: u64,
     ) -> usize {
-        let driver = if self.drivers[driver].task_id != 0 {
-            // The record is busy: fork it (same manifest, its own task
-            // state) — one record per running task.
-            let manifest = self.drivers[driver].manifest.clone();
-            self.drivers.push(DriverRecord::installed(manifest));
-            self.drivers.len() - 1
-        } else {
-            driver
-        };
-        self.drivers[driver].task_id = task_id;
-        self.drivers[driver].proc_cap = proc_cap;
-        self.drivers[driver].service_ep = service_ep;
+        let driver = self.alloc_driver_slot(driver, task_id, proc_cap, service_ep);
         let dev = &mut self.devices[device];
         dev.state = DevState::Running;
         dev.driver = driver;
@@ -420,32 +604,23 @@ impl Registry {
     /// registry only keeps the books.
     pub fn mark_released(&mut self, device: usize) {
         let driver = self.devices[device].driver;
-        if driver != NO_DRIVER {
-            let rec = &mut self.drivers[driver];
-            rec.task_id = 0;
-            rec.proc_cap = 0;
-            rec.service_ep = 0;
-            rec.claims = 0;
-        }
+        self.clear_driver_slot(driver);
         let dev = &mut self.devices[device];
         dev.state = DevState::Present;
         dev.driver = NO_DRIVER;
         dev.claimer = 0;
     }
 
-    /// The device (its ECAM id) a running driver task serves — the
-    /// `SYS_WATCH` notification's task id mapped back to the table
-    /// (`None` = no running driver has that task id: a task Dev never
-    /// marked running — an aborted spawn's leftover watch, or an
-    /// older world's notification).
-    ///
-    /// One record per running task ([`mark_running`]'s fork rule) makes
-    /// the mapping unique; task ids are never reused, so a stale id
-    /// can only answer `None`.
+    /// The device (its ECAM id or `platform_id`) a running driver task serves.
     pub fn device_of_task(&self, task_id: u64) -> Option<u64> {
         let driver = self.drivers.iter().position(|d| d.task_id == task_id)?;
-        let dev = self.devices.iter().find(|d| d.driver == driver)?;
-        Some(dev.info.ecam_id())
+        if let Some(dev) = self.devices.iter().find(|d| d.driver == driver) {
+            return Some(dev.info.ecam_id());
+        }
+        self.platform_devices
+            .iter()
+            .find(|d| d.driver == driver)
+            .map(|d| platform_id(d.hid, d.uid))
     }
 
     /// The failure window: strikes further apart than this (ns since
@@ -471,40 +646,36 @@ impl Registry {
     /// [`FAILURE_WINDOW_NS`] decays the count to zero first — the
     /// budget counts *flapping*, not history.
     pub fn note_death_at(&mut self, device_id: u64, now: u64) -> DeathOutcome {
+        if device_id & nomad::boot::DEVID_PLATFORM != 0 {
+            let Some(idx) = self.platform_index(device_id) else {
+                return DeathOutcome::Unknown;
+            };
+            let driver = self.platform_devices[idx].driver;
+            self.clear_driver_slot(driver);
+            let dev = &mut self.platform_devices[idx];
+            return apply_strike(
+                &mut dev.state,
+                &mut dev.driver,
+                &mut dev.failures,
+                &mut dev.last_strike,
+                self.max_failures,
+                now,
+            );
+        }
         let Some(idx) = self.device_index(device_id) else {
             return DeathOutcome::Unknown;
         };
+        let driver = self.devices[idx].driver;
+        self.clear_driver_slot(driver);
         let dev = &mut self.devices[idx];
-        // The driver record forgets the task; the device's state is
-        // the verdict's business below.
-        let driver = dev.driver;
-        if driver != NO_DRIVER {
-            let rec = &mut self.drivers[driver];
-            rec.task_id = 0;
-            rec.proc_cap = 0;
-            rec.service_ep = 0;
-            rec.claims = 0;
-        }
-        // The decay: a window-separated strike starts a fresh count.
-        // `0` is not a clock word (boot is 0 but the first strike sets
-        // a real word) — the timeless budget never enters the branch.
-        if now != 0
-            && dev.last_strike != 0
-            && now.saturating_sub(dev.last_strike) > Self::FAILURE_WINDOW_NS
-        {
-            dev.failures = 0;
-        }
-        dev.last_strike = now;
-        dev.failures += 1;
-        if dev.failures >= self.max_failures {
-            dev.state = DevState::Dead;
-            dev.driver = NO_DRIVER;
-            DeathOutcome::WentDead
-        } else {
-            dev.state = DevState::Present;
-            dev.driver = NO_DRIVER;
-            DeathOutcome::Restartable
-        }
+        apply_strike(
+            &mut dev.state,
+            &mut dev.driver,
+            &mut dev.failures,
+            &mut dev.last_strike,
+            self.max_failures,
+            now,
+        )
     }
 
     /// Whether a device id may be claimed right now: present, an
@@ -554,6 +725,11 @@ impl Registry {
                 out.push(Instance::Pci(idx));
             }
         }
+        for idx in 0..self.platform_devices.len() {
+            if self.serving_of_platform(idx).0 == class {
+                out.push(Instance::Platform(idx));
+            }
+        }
         for (idx, p) in self.providers.iter().enumerate() {
             if p.class == class {
                 out.push(Instance::Provider(idx));
@@ -562,11 +738,16 @@ impl Registry {
         out
     }
 
-    /// The catalog id of an instance: the function's ECAM id, or the
-    /// provider's index with [`devabi::DEV_PROVIDER_BIT`].
+    /// The catalog id of an instance: the function's ECAM id,
+    /// `platform_id(hid, uid)`, or the provider's index with
+    /// [`devabi::DEV_PROVIDER_BIT`].
     pub fn catalog_id(&self, inst: Instance) -> u64 {
         match inst {
             Instance::Pci(idx) => self.devices[idx].info.ecam_id(),
+            Instance::Platform(idx) => {
+                let d = &self.platform_devices[idx];
+                platform_id(d.hid, d.uid)
+            }
             Instance::Provider(idx) => devabi::DEV_PROVIDER_BIT | idx as u64,
         }
     }
@@ -575,6 +756,7 @@ impl Registry {
     pub fn class_of(&self, inst: Instance) -> u32 {
         match inst {
             Instance::Pci(idx) => self.serving_class_of(idx),
+            Instance::Platform(idx) => self.serving_of_platform(idx).0,
             Instance::Provider(idx) => self.providers[idx].class,
         }
     }
@@ -583,6 +765,7 @@ impl Registry {
     pub fn version_of(&self, inst: Instance) -> u16 {
         match inst {
             Instance::Pci(idx) => self.serving_of(idx).1,
+            Instance::Platform(idx) => self.serving_of_platform(idx).1,
             Instance::Provider(idx) => self.providers[idx].version,
         }
     }
@@ -596,7 +779,8 @@ impl Registry {
     pub fn classes(&self) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         let pci = (0..self.devices.len()).map(|i| self.serving_class_of(i));
-        for class in pci.chain(self.providers.iter().map(|p| p.class)) {
+        let plat = (0..self.platform_devices.len()).map(|i| self.serving_of_platform(i).0);
+        for class in pci.chain(plat).chain(self.providers.iter().map(|p| p.class)) {
             if class != devabi::DEV_CLASS_NONE && !out.contains(&class) {
                 out.push(class);
             }
@@ -624,6 +808,9 @@ impl Registry {
 
     /// The instance a catalog id names (any class).
     pub fn by_catalog_id(&self, id: u64) -> Option<Instance> {
+        if id & nomad::boot::DEVID_PLATFORM != 0 {
+            return self.platform_index(id).map(Instance::Platform);
+        }
         if id & devabi::DEV_PROVIDER_BIT != 0 {
             let idx = (id & !devabi::DEV_PROVIDER_BIT) as usize;
             return (idx < self.providers.len()).then_some(Instance::Provider(idx));
@@ -667,6 +854,33 @@ impl Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn apply_strike(
+    state: &mut DevState,
+    driver: &mut usize,
+    failures: &mut u32,
+    last_strike: &mut u64,
+    max_failures: u32,
+    now: u64,
+) -> DeathOutcome {
+    if now != 0
+        && *last_strike != 0
+        && now.saturating_sub(*last_strike) > Registry::FAILURE_WINDOW_NS
+    {
+        *failures = 0;
+    }
+    *last_strike = now;
+    *failures += 1;
+    if *failures >= max_failures {
+        *state = DevState::Dead;
+        *driver = NO_DRIVER;
+        DeathOutcome::WentDead
+    } else {
+        *state = DevState::Present;
+        *driver = NO_DRIVER;
+        DeathOutcome::Restartable
     }
 }
 
@@ -945,5 +1159,37 @@ mod tests {
         // A function the walk did not table: a no-op, not a panic.
         r.install_bars(devabi::ecam_id(5, 5, 5), alloc::vec![BarSpan { base: 1, size: 1 }]);
         assert_eq!(r.devices[0].bars.len(), 2);
+    }
+
+    #[test]
+    fn platform_devices_match_catalog_and_supervision() {
+        let mut r = Registry::with_budget(2);
+        let rtc_hid = nomad::boot::plat::RTC_CMOS;
+        let pid = platform_id(rtc_hid, 0);
+        let idx = r.add_platform_device(
+            rtc_hid,
+            0,
+            alloc::vec![PlatResource {
+                kind: nomad::boot::RES_IOPORT,
+                phys: 0x70,
+                len: 2,
+                aux: 0x32,
+                cap: 0x99,
+            }],
+        );
+        let d = r.install(manifest(
+            r#"<driver name="rtc" exec="/rtc.elf" class="rtc"><match bus="platform" hid="PNP0B00"/></driver>"#,
+        ));
+        assert_eq!(r.best_platform_match_of_class(idx, devabi::DEV_CLASS_RTC), Some((d, crate::manifest::RANK_DEFAULT)));
+        assert_eq!(r.instances_of(devabi::DEV_CLASS_RTC), alloc::vec![Instance::Platform(idx)]);
+        assert_eq!(r.by_catalog_id(pid), Some(Instance::Platform(idx)));
+
+        r.mark_platform_running(idx, d, 42, 0xA42, 0xE42);
+        assert_eq!(r.device_of_task(42), Some(pid));
+        assert_eq!(r.note_death(pid), DeathOutcome::Restartable);
+        assert_eq!(r.platform_devices[idx].state, DevState::Present);
+        r.mark_platform_running(idx, d, 43, 0xA43, 0xE43);
+        assert_eq!(r.note_death(pid), DeathOutcome::WentDead);
+        assert_eq!(r.platform_devices[idx].state, DevState::Dead);
     }
 }

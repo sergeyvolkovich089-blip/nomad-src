@@ -16,7 +16,6 @@
 ## 2. Открытые дефекты и подтверждённые отсутствия
 
 - **Маркер `AUTH-SMOKE-OK` не доказывает удалённую аутентификацию:** при недоступном AUTHR `FallbackGate` молча уходит в локальное хранилище (`user-servers/servers/auth/src/remote.rs:120-127`). Честный критерий: `AUTH-SMOKE-OK` **и** отсутствие `auth: authr down, local path` в логе гостя A. Старый `user-servers/tools/qemu-smoke.sh` устарел (заменён на `scripts/build.py` и `scripts/debug.py`).
-- **Запись MSI-X попадает в PBA** (наблюдение QEMU `-d guest_errors`): `PCI [0000:00:00:03.0] attempt to write to MSI-X PBA at 0x0/0x4` во время подъёма `drv-net`. Работа MSI-X-векторов очередей не проверена (`srv-net` живёт на поллинге 100 мс).
 - **QEMU 11.1.3:** `x-query-virtio-status` (QMP/HMP) роняет QEMU (`qapi-visit-core.c:52` assertion) — для отладки использовать `info virtio-queue-status`.
 - **HPET-драйвера нет** — HPET только парсится (ACPI/MCFG) и фигурирует как имя бэкенда в конфиге (`user-servers/abi/timerabi`, `user-servers/abi/bootcfg`); время — TSC + LAPIC.
 
@@ -25,9 +24,7 @@
 ### 3.1 Ядро и базовые механизмы
 | Что | Состояние | Где / почему важно |
 |---|---|---|
-| Автозапуск `drv-rng` | частично | `rng.drv` и `drv-rng` готовы, но автозапуск `drv-rng` в `srv-dev` без `CLAIM` ещё не сделан |
-| Питание: S3 и кнопка питания | S5 и сброс есть | Без AML: `_S5` найден байтовым поиском, нет `_PTS`/`_TTS`, нет suspend (S3), нет кнопки питания (SCI/GPE). Полностью закроет uACPI-сервер (§4, этап 1 п. 1а) |
-| Обнаружение устройств платформы | частично | `bus="platform" hid=…`, классы `rtc`/`power` и сужение `IOPORT` реализованы в ABI/парсере, но запуск platform-драйверов по этим правилам в `srv-dev` ещё не доведён |
+| Питание: S3 и кнопка питания | S5 и сброс есть | Без AML: `_S5` найден байтовым поиском, нет `_PTS`/`_TTS`, нет suspend (S3), нет кнопки питания (SCI/GPE). Полностью закроет uACPI-сервер (§4, этап 1а) |
 | IOMMU и платформа | частично (RMRR применяется в `kernel/impl/kernel/src/dma.rs`) | Не сделана проверка, что SCI/IRQ8 идут через IOAPIC с interrupt remapping |
 | `fork` | эмуляция: перезапуск модуля по `argv[0]` (`libposix/src/api.rs`) | Нет копирования адресного пространства/COW — программы, зависящие от состояния после `fork`, ломаются. Нужны COW-примитив в ядре (`MEM_CLONE`/`AS_FORK`) либо честный отказ + `posix_spawn` |
 | Сигналы | клиентская эмуляция на poll-точках (`libposix/src/signal.rs:23`) | Нет асинхронной доставки (прерывание блокирующего вызова, `SIGSEGV` по фолту, `SIGCHLD`). Нужен ядерный upcall/notification на задачу |
@@ -38,9 +35,9 @@
 |---|---|---|
 | Ввод: `virtio-input` | `srv-input`, `drivers/ps2` и USB HID (`drivers/usb/src/hid.rs`) есть | Нет `virtio-input` (загружаемая библиотека / `PlatformTransport`, `DEVICE_HANDOFF`) |
 | USB (xHCI) | mass storage + HID есть | Не проверено на реальном железе |
-| Хранилище | `drivers/ahci`, заготовки `virtio-blk`/NVMe в `servers/disk` | `virtio-blk` с `VIRTIO_F_ACCESS_PLATFORM` не проверен на стенде; нет NVMe |
+| Хранилище | `drivers/ahci`, `servers/disk` (`virtio-blk` с `ACCESS_PLATFORM`) | `virtio-blk` собран для таргета и покрыт unit-тестами; `disk.elf` ещё не включён в `build-bundle` для сквозного QEMU-стенда (`--virtio-disk`); нет NVMe |
 | Сеть | `virtio-net` + `srv-net` (smoltcp, UDP; TCP-операции в `netsockabi` 8–13) | Нет DHCP, DNS-резолвера, IPv6 (smoltcp собран IPv4-only); TCP через `libposix` не проверялся на стенде (`netsock.rs`: поле `stream` нигде не читается). Нет драйверов реальных NIC (`e1000`/`rtl8139`) |
-| MSI-X | векторы выделяются, но работа не проверена; запись в PBA (§2) | `srv-net` живёт поллингом 100 мс — латентность и CPU |
+| MSI-X | векторы выделяются, порядок включения и volatile-запись исправлены | Работа MSI-X-векторов очередей под нагрузкой не проверена (`srv-net` живёт поллингом 100 мс — латентность и CPU) |
 | GPU / `virtio-gpu` | `srv-display` (GOP) есть в `user-servers/servers/display` | Нет `virtio-gpu` (2D/3D), не доведена роль композитора в `srv-init` и прогон в QEMU |
 | Звук | **нет** | HDA/`virtio-sound` — после ввода и графики |
 
@@ -62,13 +59,12 @@
 ## 4. Порядок оставшихся работ
 
 **Этап 1 — завершение базы:**
-1. Автозапуск `drv-rng` в `srv-dev` без `CLAIM`; `virtio-blk` с `ACCESS_PLATFORM`.
-1а. uACPI-сервер (C): AML-namespace как источник платформенных записей (`_HID`/`_CRS`), `_PTS`/`_S5` по правилам, SCI/GPE (кнопка питания), затем S3; проверка IR для SCI.
+1. uACPI-сервер (C): AML-namespace как источник платформенных записей (`_HID`/`_CRS`), `_PTS`/`_S5` по правилам, SCI/GPE (кнопка питания), затем S3; проверка IR для SCI; подключение `disk.elf` в `build-bundle` и стендовая проверка `virtio-blk`.
 
 **Этап 2 — то, на что встанет оболочка:**
 2. `virtio-input` (плагин `srv-input`); `virtio-gpu` и подключение композитора к `srv-display`.
 3. PTY-сервер + Lua 5.4 в `nsh` + оставшиеся утилиты (`chpass`, `invol`, `salvol`, `pst`, `sigp`).
-4. MSI-X в `drv-net` (уйти от поллинга), DHCP + DNS, проверка TCP через `libposix`.
+4. Событийное пробуждение `drv-net` → `srv-net` через MSI-X (уйти от поллинга 100 мс), DHCP + DNS, проверка TCP.
 
 **Этап 3 — полноценность:**
 5. Асинхронные сигналы и настоящий `fork` (COW) — или осознанный отказ от `fork` в пользу `posix_spawn`.

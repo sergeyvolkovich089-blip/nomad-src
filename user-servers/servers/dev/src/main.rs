@@ -90,6 +90,9 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 /// after — the tranche's `ROLE_CONFIG` frame).
 const CONFIG_WINDOW: u64 = 0x0000_4200_0000_0000;
 
+/// Temporary window for reading the platform resource metadata page (`ROLE_MODULE`).
+const PLAT_MAP_WINDOW: u64 = 0x0000_4210_0000_0000;
+
 /// The ECAM window's mapping in Dev's own address space: above the
 /// config window, same bump-never-rewind rule. Read-write — the BAR
 /// pass probes (invert-and-restore) through it; the kernel forces the
@@ -129,6 +132,12 @@ struct Birthrights {
     ecam_bus_lo: u8,
     /// The config VarTable's frame: `(cap, pages)`.
     config: Option<(u64, u64)>,
+    /// Platform device descriptor page (`ROLE_MODULE` with `"PLAT"` magic).
+    plat_module: Option<u64>,
+    /// Delegated platform `ROLE_IOPORT` caps `(cap, phys, aux)`.
+    plat_ioports: Vec<(u64, u64, u64)>,
+    /// Delegated platform `ROLE_IRQ` caps `(cap, gsi, aux)`.
+    plat_irqs: Vec<(u64, u64, u64)>,
     /// Mint authority over the own doorbell (`ROLE_DOOR_MINT`): the
     /// spawn worker's wake-the-loop sender is minted from it; `0` — no
     /// worker, spawns run on the loop.
@@ -183,9 +192,16 @@ fn bring_up_tranche(tranche_va: usize) -> Option<Birthrights> {
         .collect();
     // The seeded IRQ lines (badge = line): the spawn's `irq_create`
     // mints the matching one into the driver.
+    let mut plat_irqs = Vec::new();
     for entry in tranche.all(nomad::tranche::ROLE_IRQ) {
         irq_lines::install(entry.badge, entry.handle);
+        plat_irqs.push((entry.handle, entry.badge, entry.aux));
     }
+    let plat_ioports = tranche
+        .all(nomad::tranche::ROLE_IOPORT)
+        .map(|e| (e.handle, e.badge, e.aux))
+        .collect();
+    let plat_module = tranche.first(nomad::tranche::ROLE_MODULE).map(|e| e.handle);
     let config = tranche
         .first(nomad::tranche::ROLE_CONFIG)
         .map(|e| (e.handle, e.aux));
@@ -203,6 +219,9 @@ fn bring_up_tranche(tranche_va: usize) -> Option<Birthrights> {
         mmio,
         ecam_bus_lo,
         config,
+        plat_module,
+        plat_ioports,
+        plat_irqs,
     })
 }
 
@@ -340,7 +359,7 @@ fn install_config_manifests(dev: &mut Dev<RealCalls, RealKernel>, config: (u64, 
         // leave with a ledger event.
         dev.set_rewalk_ms(srv_dev::config::rewalk_ms(&window));
         if let Some(fs_cap) = dev.auth.fs_cap {
-            for (index, path) in srv_dev::config::manifest_paths::<8>(&window).iter().enumerate() {
+            for (index, path) in srv_dev::config::manifest_paths::<16>(&window).iter().enumerate() {
                 // Each sidecar's fate on the log: a skipped manifest is
                 // a driver the machine silently lacks otherwise.
                 let mut line: [u8; 32] = *b"dev: manifest N ................";
@@ -418,12 +437,15 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
     // empty topology — the manager still serves DEV_LOAD against the
     // device caps it holds.
     let ecam = br.mmio.first().copied();
-    let mut bar_frames: Vec<BarWindow> = br
-        .mmio
-        .iter()
-        .skip(1)
-        .map(|&(cap, base, pages)| BarWindow { cap, base, len: pages * 4096 })
-        .collect();
+    let mut bar_frames: Vec<BarWindow> = if br.plat_module.is_some() {
+        Vec::new()
+    } else {
+        br.mmio
+            .iter()
+            .skip(1)
+            .map(|&(cap, base, pages)| BarWindow { cap, base, len: pages * 4096 })
+            .collect()
+    };
 
     let mut registry = Registry::new();
     let mut discovered_routes = Vec::new();
@@ -511,6 +533,9 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
         }
     }
     nomad::log::log(b"dev: ecam walked");
+    if let Some(plat_mod) = br.plat_module {
+        register_platform_devices(&br, &mut registry, plat_mod);
+    }
     // The table's shape on the log: functions found, and how many hold
     // a device cap (the claimable ones) — both hex.
     let claimable = registry.devices.iter().filter(|d| d.dev_cap != 0).count() as u64;
@@ -590,6 +615,9 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
     // The storage controllers start now: the root volume is behind them.
     let media = dev.start_media();
     srv_dev::fsread::hex_stage(b"dev: media drivers=XXXXXXXX.....", media as u64, 19);
+    // Autostart drivers (such as drv-rng) start without waiting for a CLAIM.
+    let auto = dev.start_autostart();
+    srv_dev::fsread::hex_stage(b"dev: auto drivers=XXXXXXXX......", auto as u64, 18);
 
     // The spawn worker: CLAIMs that need a driver spawned run there,
     // the loop keeps serving (no worker → spawns stay on the loop).
@@ -607,6 +635,74 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
     nomad::log::log(b"dev: run");
     let code = dev.run(br.doorbell, br.as_cap);
     exit(code);
+}
+
+fn register_platform_devices(br: &Birthrights, registry: &mut Registry, mod_cap: u64) {
+    if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
+        nomad::caps::handle_of(mod_cap),
+        nomad::caps::kind_of(mod_cap),
+        nomad::caps::handle_of(br.as_cap),
+        nomad::caps::kind_of(br.as_cap),
+        PLAT_MAP_WINDOW as usize,
+        nomad::cap::Rights::READ,
+    ) {
+        return;
+    }
+    // SAFETY: `PLAT_MAP_WINDOW` maps one 4 KiB RO page backed by `mod_cap`.
+    let page = unsafe { core::slice::from_raw_parts(PLAT_MAP_WINDOW as *const u8, 4096) };
+    if &page[0..4] == b"PLAT" {
+        let count = u32::from_le_bytes(page[4..8].try_into().unwrap()) as usize;
+        let max_records = (page.len() - 16) / 32;
+        let mut io_pos = 0usize;
+        let mut mmio_pos = 1usize; // [0] is ECAM
+        let mut irq_pos = 0usize;
+        for i in 0..count.min(max_records) {
+            let off = 16 + i * 32;
+            let eisa = u32::from_le_bytes(page[off..off + 4].try_into().unwrap());
+            let uid = u16::from_le_bytes(page[off + 4..off + 6].try_into().unwrap());
+            let kind = page[off + 6] as u64;
+            let aux = u16::from_le_bytes(page[off + 8..off + 10].try_into().unwrap());
+            let phys = u64::from_le_bytes(page[off + 16..off + 24].try_into().unwrap());
+            let len = u64::from_le_bytes(page[off + 24..off + 32].try_into().unwrap());
+            let cap = match kind {
+                nomad::boot::RES_IOPORT => {
+                    let c = br.plat_ioports.get(io_pos).map(|e| e.0);
+                    io_pos += 1;
+                    c
+                }
+                nomad::boot::RES_MMIO => {
+                    let c = br.mmio.get(mmio_pos).map(|e| e.0);
+                    mmio_pos += 1;
+                    c
+                }
+                nomad::boot::RES_IRQ => {
+                    let c = br.plat_irqs.get(irq_pos).map(|e| e.0);
+                    irq_pos += 1;
+                    c
+                }
+                _ => None,
+            };
+            if let Some(cap) = cap {
+                registry.add_platform_device(
+                    eisa,
+                    uid,
+                    alloc::vec![srv_dev::registry::PlatResource {
+                        kind,
+                        phys,
+                        len,
+                        aux,
+                        cap,
+                    }],
+                );
+            }
+        }
+    }
+    let _ = nomad::mem::mem_unmap_kind(
+        nomad::caps::handle_of(br.as_cap),
+        nomad::caps::kind_of(br.as_cap),
+        PLAT_MAP_WINDOW as usize,
+        4096,
+    );
 }
 
 /// The boot failure's voice: the tag rides the log ring (the honest
