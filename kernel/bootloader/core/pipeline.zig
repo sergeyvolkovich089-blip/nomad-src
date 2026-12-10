@@ -132,6 +132,53 @@ fn manifestPathOf(buf: []u8, path: []const u8) []const u8 {
     return buf[0 .. path.len + suffix.len];
 }
 
+/// Сортирует спаны по началу, выбрасывает пустые и склеивает
+/// пересекающиеся и соседние. Возвращает число оставшихся спанов (они
+/// лежат в начале `spans`). Окно HHDM мапится без перезаписи, поэтому
+/// любое перекрытие двух спанов — `AlreadyMapped`.
+fn normalizeSpans(spans: []frames.Span) usize {
+    var n: usize = 0;
+    for (spans) |sp| {
+        if (sp.end <= sp.start) continue;
+        spans[n] = sp;
+        n += 1;
+    }
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        const cur = spans[i];
+        var j = i;
+        while (j > 0 and spans[j - 1].start > cur.start) : (j -= 1) spans[j] = spans[j - 1];
+        spans[j] = cur;
+    }
+    var out: usize = 0;
+    for (spans[0..n]) |sp| {
+        if (out > 0 and sp.start <= spans[out - 1].end) {
+            if (sp.end > spans[out - 1].end) spans[out - 1].end = sp.end;
+        } else {
+            spans[out] = sp;
+            out += 1;
+        }
+    }
+    return out;
+}
+
+test "pipeline: normalizeSpans — порядок, перекрытия, соседи, пустые" {
+    var spans = [_]frames.Span{
+        .{ .start = 0x9000, .end = 0xA000 },
+        .{ .start = 0x1000, .end = 0x4000 },
+        .{ .start = 0x3000, .end = 0x5000 }, // перекрывает предыдущий
+        .{ .start = 0x5000, .end = 0x6000 }, // сосед
+        .{ .start = 0x7000, .end = 0x7000 }, // пустой
+        .{ .start = 0x9800, .end = 0x9900 }, // внутри
+    };
+    const n = normalizeSpans(&spans);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqual(@as(u64, 0x1000), spans[0].start);
+    try std.testing.expectEqual(@as(u64, 0x6000), spans[0].end);
+    try std.testing.expectEqual(@as(u64, 0x9000), spans[1].start);
+    try std.testing.expectEqual(@as(u64, 0xA000), spans[1].end);
+}
+
 test "pipeline: manifestPathOf клеит суффикс .manifest" {
     var buf: [192]u8 = undefined;
     const p = manifestPathOf(buf[0..], "/nomad/init.elf");
@@ -697,6 +744,11 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
         self.ram_spans[nram] = .{ .start = start, .end = end };
         nram += 1;
     }
+    // Спаны собраны из разных источников (карта памяти прошивки, DRHD,
+    // LAPIC/IO-APIC/HPET, фреймбуфер) без порядка и могут пересекаться
+    // (на железе — AlreadyMapped в kernelRoot, смоук 2026-12-11): сортируем
+    // по началу и склеиваем пересечения и соседей.
+    nram = normalizeSpans(self.ram_spans[0..nram]);
     const kcr3 = try self.paging.kernelRoot(self.ram_spans[0..nram], kinfo.segs);
     if (kcr3 >= 0x1_0000_0000) return error.Cr3TooHigh; // инвариант трамплина
 
