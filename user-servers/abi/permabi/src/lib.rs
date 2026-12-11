@@ -398,6 +398,13 @@ pub const PM_WAIT_PARKED: u64 = 1;
 /// rides the low 7 bits.
 pub const PM_SIGNAL_MARK: u64 = 1 << 63;
 
+/// The kernel signal number the manager raises on the target thread
+/// (`TASK_SIGNAL`, PLAN 5.3) right after the door word: the app's
+/// thread upcall takes it as "drain the door and deliver now" — the
+/// asynchronous trigger the poll-point model lacked. Not a POSIX
+/// number (those ride the door word); 64 is the kernel's last.
+pub const PM_SIGNAL_DOORBELL: u64 = 64;
+
 /// The signal word's number half (the low 7 bits — the POSIX row's
 /// own budget, 1..=31).
 pub const fn pm_signal_number(word: u64) -> u64 {

@@ -849,14 +849,28 @@ impl LaunchSeam for RealSeam {
         release_child(proc);
     }
 
+    fn doorbell(&mut self, proc: u64) {
+        if let Some(ctx) = tasks::ctx_of(proc) {
+            // Best effort: the door word is queued already, the app
+            // reads it at its next poll point at the latest.
+            let _ = task::task_signal(
+                nomad::caps::handle_of(ctx as u64),
+                CapKind::Owned,
+                permabi::PM_SIGNAL_DOORBELL as usize,
+            );
+        }
+    }
+
     fn door_send(&mut self, door: u64, word: u64) -> Result<(), u64> {
         // The v3 signal word: the manager OWNS the app's service
         // channel (its `endpoint_create`, its slot the pid) — a plain
         // `IPC_SEND` on it. The app's libposix drains the door at its
         // poll points (the marked word's high bit tells it from every
-        // other word the channel can carry).
-        match nomad::ipc::ipc_send(nomad::caps::handle_of(door as u64), CapKind::Owned, word as usize) {
+        // other word the channel can carry). Never a blocking send: an
+        // app that does not drain its door must not park the manager.
+        match nomad::ipc::ipc_try_send(nomad::caps::handle_of(door as u64), CapKind::Owned, word as usize) {
             SysResult::Ok(_) => Ok(()),
+            SysResult::Err(nomad::abi::code::IPC_WOULD_BLOCK) => Err(permabi::PM_E_RESOURCES),
             SysResult::Err(c) => Err(c as u64),
         }
     }

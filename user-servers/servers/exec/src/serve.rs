@@ -496,7 +496,16 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     Err(detail) => Reply::err_detail(req.tag, PM_E_NO_TASK, detail),
                 },
                 Some(app) => match seam.door_send(app.service, PM_SIGNAL_MARK | sig) {
-                    Ok(()) => Reply::killed(req.tag),
+                    Ok(()) => {
+                        seam.doorbell(app.proc_cap);
+                        Reply::killed(req.tag)
+                    }
+                    // The door is full of undrained signals: ring again,
+                    // and say this one was not queued.
+                    Err(PM_E_RESOURCES) => {
+                        seam.doorbell(app.proc_cap);
+                        Reply::err(req.tag, PM_E_RESOURCES)
+                    }
                     Err(detail) => Reply::err_detail(req.tag, PM_E_NO_TASK, detail),
                 },
                 None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),

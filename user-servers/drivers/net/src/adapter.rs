@@ -227,31 +227,6 @@ impl<S: ContigSys> ContigSlab<S> {
         let pages = size.div_ceil(PAGE as usize).max(1);
         let start = self.take_run(pages)?;
         let cpu = (self.window_va + start as u64 * PAGE) as *mut u8;
-        // Полигон 2026-12-06: разводка паники write_bytes — слот и
-        // оба адреса видны в serial до зануления (hex-слова, без fmt).
-        {
-            let hex64 = |v: u64| -> [u8; 16] {
-                const H: &[u8; 16] = b"0123456789abcdef";
-                let mut out = [0u8; 16];
-                for (i, slot) in out.iter_mut().rev().enumerate() {
-                    *slot = H[((v >> (i * 4)) & 0xF) as usize];
-                }
-                out
-            };
-            let s = hex64(start as u64);
-            let c = hex64(cpu as u64);
-            let i = hex64(self.run_iova + start as u64 * PAGE);
-            let mut l1: [u8; 32] = [b' '; 32];
-            let mut l2: [u8; 32] = [b' '; 32];
-            l1[0] = b'z'; l1[1] = b'a'; l1[2] = b's';
-            l1[3..19].copy_from_slice(&s);
-            l1[19] = b'c';
-            l1[20..32].copy_from_slice(&c[..12]);
-            l2[0] = b'z'; l2[1] = b'b'; l2[2] = b'i';
-            l2[3..19].copy_from_slice(&i);
-            nomad::log::log(&l1);
-            nomad::log::log(&l2);
-        }
         // SAFETY: the run is the driver's own live mapping.
         unsafe { core::ptr::write_bytes(cpu, 0, pages * PAGE as usize) };
         Some((cpu, self.run_iova + start as u64 * PAGE))

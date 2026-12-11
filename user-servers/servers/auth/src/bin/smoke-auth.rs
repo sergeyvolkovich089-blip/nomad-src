@@ -226,8 +226,8 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
             false => 5,
         });
     }
-    let dyn_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/dyn-smoke", b"/system/bin/dyn-smoke.mf", 0)
-        && run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/posix-smoke", b"/system/bin/posix-smoke.mf", 1);
+    let dyn_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/dyn-smoke", b"/system/bin/dyn-smoke.mf", 0, 0)
+        && run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/posix-smoke", b"/system/bin/posix-smoke.mf", 1, 28);
     // 4. The platform epilogue (optional roles): the wall clock's
     //    word on the log, then the power-off — the machine ends the
     //    stand itself instead of the harness's timeout.
@@ -298,6 +298,7 @@ fn run_dyn_smoke(
     img_path: &[u8],
     mf_path: &[u8],
     slot: u64,
+    signal: u64,
 ) -> bool {
     let fs_door = tranche
         .all(nomad::tranche::ROLE_SERVICE)
@@ -377,6 +378,40 @@ fn run_dyn_smoke(
         return false;
     }
     let pid = launch_reply.word0;
+    // PLAN 5.3: an app that wants asynchronous signals gets a burst of
+    // them while it spins (PM_OP_SIGNAL: door word + TASK_SIGNAL doorbell);
+    // a signal that lands before the app's handler exists is dropped by
+    // the quiet default, so the burst is spread out.
+    if signal != 0 {
+        for k in 0..40u64 {
+            let sig_req = permabi::Request {
+                opcode: permabi::PM_OP_SIGNAL,
+                tag: 0x200 + k,
+                arg: pid,
+                arg2: signal,
+                caps: [permabi::VOID_CAP; 4],
+            };
+            sig_req.encode(&mut data, &mut raw_caps);
+            let mut smsg = MsgRegs::ZEROED;
+            smsg.r[1] = data[0];
+            smsg.r[2] = data[1];
+            smsg.r[3] = data[2];
+            smsg.r[4] = data[3];
+            let scaps = raw_caps.map(|c| CapHandle(c as usize));
+            let mut srcaps = [void; 4];
+            let _ = exec_session.call(&mut smsg, &scaps, &mut srcaps);
+            // Asleep, not yielding: the app's priority is below ours — a
+            // yield loop would starve it of the CPU it must boot on.
+            if let (SysResult::Ok(h), SysResult::Ok(now), SysResult::Ok(freq)) = (
+                nomad::sleep::sleep_handle_create(),
+                nomad::time::time_now(),
+                nomad::time::time_freq(),
+            ) {
+                let _ = nomad::sleep::sleep_wait_until(CapHandle(h), CapKind::Owned, now + freq / 10);
+                let _ = nomad::cap::cap_destroy_owned(CapHandle(h));
+            }
+        }
+    }
 
     let SysResult::Ok(wake_owned) = nomad::sleep::sleep_handle_create() else {
         nomad::log::log(b"smoke: dyn sleep create");

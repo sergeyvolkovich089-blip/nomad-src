@@ -481,7 +481,7 @@ impl SignalBroker {
                 }
                 self.blocked.del(SIGKILL);
                 self.blocked.del(19);
-                h(sig);
+                run_handler(h, sig);
                 self.blocked = was;
                 Outcome::Ran
             }
@@ -494,6 +494,22 @@ impl SignalBroker {
             }
         }
     }
+}
+
+/// Libposix calls in flight (the guards `real::c::state` hands out).
+pub(crate) static LIB_DEPTH: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Runs the program's handler. The call that delivers it is not "in
+/// flight" meanwhile: the handler is program code, and it may long-jump
+/// out — then the count simply stays at zero instead of wedging the
+/// asynchronous delivery for good. A handler that returns finds the
+/// call where it was.
+fn run_handler(h: extern "C" fn(i32), sig: i32) {
+    use core::sync::atomic::Ordering::AcqRel;
+    let depth = LIB_DEPTH.swap(0, AcqRel);
+    h(sig);
+    LIB_DEPTH.swap(depth, AcqRel);
 }
 
 /// The synchronous-fault word's outcome (PLAN 5.3: the thread upcall
@@ -532,7 +548,7 @@ impl SignalBroker {
                 }
                 self.blocked.del(SIGKILL);
                 self.blocked.del(19);
-                h(sig);
+                run_handler(h, sig);
                 self.blocked = was;
                 FaultOutcome::Ran
             }

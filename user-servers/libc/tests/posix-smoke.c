@@ -10,6 +10,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
+#include <time.h>
 
 #ifndef SIGSEGV
 #define SIGSEGV 11
@@ -27,6 +28,9 @@ static void on_segv(int sig) {
   last_sig = sig;
   longjmp(jb, 1);
 }
+
+static volatile int winch;
+static void on_winch(int sig) { (void)sig; winch = 1; }
 
 int main(void) {
   int failures = 0;
@@ -46,6 +50,24 @@ int main(void) {
   }
   if (hits != 2 || last_sig != SIGSEGV) {
     printf("posix-smoke: hits=%d sig=%d\n", hits, last_sig);
+    failures++;
+  }
+  /* Asynchronous delivery: the launcher signals SIGWINCH (quiet default —
+   * dropped while no handler exists) into this compute loop; the handler
+   * must run WITHOUT any poll point in the loop. */
+  struct sigaction wa = {0};
+  wa.sa_handler = on_winch;
+  if (sigaction(SIGWINCH, &wa, 0) != 0) {
+    puts("posix-smoke: sigaction(WINCH) refused");
+    failures++;
+  }
+  puts("posix-smoke: segv part done, spinning for SIGWINCH");
+  time_t t0 = time(NULL);
+  while (!winch && time(NULL) - t0 < 10) {
+    __asm__ volatile("" ::: "memory"); /* a pure compute loop: no libposix call */
+  }
+  if (!winch) {
+    puts("posix-smoke: no asynchronous SIGWINCH within 10 s");
     failures++;
   }
   puts(failures == 0 ? "POSIX-SMOKE-OK" : "POSIX-SMOKE-FAIL");

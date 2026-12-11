@@ -333,7 +333,7 @@ impl RealVfs {
         let reply = Self::checked(self.dialogue(fs::FS_OP_OPEN_BUF, 0, 0, true)?)?;
         let handle = reply.result0;
         match self.stat_handle(handle) {
-            Ok(st) => Ok((handle, st)),
+            Ok(mut st) => Ok((handle, st)),
             Err(e) => {
                 let _ = self.close(handle);
                 Err(e)
@@ -517,7 +517,7 @@ impl Vfs for RealVfs {
         let reply = Self::checked(self.dialogue(fs::FS_OP_OPENAT, dir, 0, true)?)?;
         let handle = reply.result0;
         match self.stat_handle(handle) {
-            Ok(st) => Ok((handle, st)),
+            Ok(mut st) => Ok((handle, st)),
             Err(e) => {
                 let _ = self.close(handle);
                 Err(e)
@@ -530,7 +530,7 @@ impl Vfs for RealVfs {
         let reply = Self::checked(self.dialogue(fs::FS_OP_WALK, dir, 0, true)?)?;
         let handle = reply.result0;
         match self.stat_handle(handle) {
-            Ok(st) => Ok((handle, st)),
+            Ok(mut st) => Ok((handle, st)),
             Err(e) => {
                 let _ = self.close(handle);
                 Err(e)
@@ -2669,9 +2669,40 @@ pub mod c {
     /// Answers the state, or `EINVAL`'s refusal (an uninit call —
     /// the caller forgot `posix_init`; the answer is a plain -1 +
     /// EINVAL, never a crash).
-    fn state() -> Result<&'static mut TargetPosix, i32> {
+    #[inline(always)]
+    fn state() -> Result<St, i32> {
         // SAFETY: the no-threads singleton (one thread's whole use).
-        unsafe { (&mut *POSIX.0.get()).as_mut().ok_or(Errno::InVal.code()) }
+        let r = unsafe { (&mut *POSIX.0.get()).as_mut().ok_or(Errno::InVal.code())? };
+        // PLAN 5.3: count the libposix calls in flight (the async
+        // upcall must not alias the state mid-call).
+        LIB_DEPTH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Ok(St(r))
+    }
+
+    use crate::signal::LIB_DEPTH;
+
+    /// The state reference with a drop word: dropping it leaves the call.
+    pub struct St(&'static mut TargetPosix);
+    impl core::ops::Deref for St {
+        type Target = TargetPosix;
+        fn deref(&self) -> &TargetPosix {
+            self.0
+        }
+    }
+    impl core::ops::DerefMut for St {
+        fn deref_mut(&mut self) -> &mut TargetPosix {
+            self.0
+        }
+    }
+    impl Drop for St {
+        fn drop(&mut self) {
+            // Saturating: another thread's handler may have zeroed the count.
+            let _ = LIB_DEPTH.fetch_update(
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+                |d| d.checked_sub(1),
+            );
+        }
     }
 
     /// One call's wrapper: `Ok(v)` → v, `Err(e)` → -1 + the errno.
@@ -2731,7 +2762,7 @@ pub mod c {
     /// session address budget is spent).
     #[unsafe(no_mangle)]
     pub extern "C" fn nomad_session_open(service: u64) -> i64 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -2754,7 +2785,7 @@ pub mod c {
         reply_data: *mut u64,
         reply_caps: *mut u64,
     ) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -2787,7 +2818,7 @@ pub mod c {
     /// One request without a reply (the protocol's NOTIFY form).
     #[unsafe(no_mangle)]
     pub extern "C" fn nomad_session_send(session: i64, data: *const u64, caps: *const u64) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -2806,7 +2837,7 @@ pub mod c {
     /// Closes a session. 0, or -1 and `EBADF`.
     #[unsafe(no_mangle)]
     pub extern "C" fn nomad_session_close(session: i64) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3045,25 +3076,127 @@ pub mod c {
     /// anything else ends the process with `128+sig`. Returning
     /// resumes the faulting instruction through `UPCALL_RETURN`.
     #[unsafe(no_mangle)]
-    #[inline(never)]
-    pub extern "C" fn posix_upcall_entry(signo: u64, frame: *mut nomad::task::SigFrame, _addr: u64) -> ! {
+    extern "C" fn posix_upcall_body(signo: u64, frame: *mut nomad::task::SigFrame) {
         // The libposix broker is the authority on blocking: release the
         // kernel's per-signal block at once (see the doc above).
         // SAFETY: the frame is the kernel's, on our alt stack.
         let old_mask = unsafe { (*frame).old_mask };
         let _ = nomad::task::upcall_mask(0, old_mask);
+        if signo == PM_DOORBELL_SIGNO {
+            // SAFETY: the frame is the kernel's, on our alt stack.
+            unsafe { async_doorbell(frame) };
+            return;
+        }
         let sig = signo as i32;
         match state() {
-            Ok(st) => match st.fault_signal(sig) {
+            Ok(mut st) => match st.fault_signal(sig) {
                 crate::signal::FaultOutcome::Ran => {}
                 crate::signal::FaultOutcome::Die(s) => nomad::task::task_exit(128 + s as usize),
             },
             Err(_) => nomad::task::task_exit(128 + sig as usize),
         }
-        let _ = nomad::task::upcall_return(frame);
-        // UPCALL_RETURN refused (a hostile/garbled frame): nothing sane to resume.
-        nomad::task::task_exit(128 + sig as usize)
     }
+
+    /// UPCALL_RETURN refused (a garbled frame): nothing sane to resume.
+    #[unsafe(no_mangle)]
+    extern "C" fn posix_upcall_dead() -> ! {
+        nomad::task::task_exit(128 + 11)
+    }
+
+    unsafe extern "C" {
+        fn posix_upcall_entry();
+    }
+
+    // The entry itself: the kernel's frame holds the integer registers
+    // only, so the interrupted SSE state is saved here, before any
+    // compiled code, and put back right before UPCALL_RETURN. Every
+    // register is free (the frame has them); rbx keeps the frame.
+    core::arch::global_asm!(
+        ".globl posix_upcall_entry",
+        ".p2align 4",
+        "posix_upcall_entry:",
+        "mov rbx, rsi",
+        "sub rsp, 528",
+        "and rsp, -16",
+        "fxsave [rsp]",
+        "cld",
+        "call posix_upcall_body",
+        "fxrstor [rsp]",
+        "mov rdi, rbx",
+        "mov eax, {ret}",
+        "syscall",
+        "call posix_upcall_dead",
+        "ud2",
+        ret = const nomad::abi::SYS_UPCALL_RETURN,
+    );
+
+    /// The manager's doorbell signal (`permabi::PM_SIGNAL_DOORBELL`).
+    const PM_DOORBELL_SIGNO: u64 = 64;
+
+    /// The asynchronous word: a door word / pending signal is waiting.
+    /// When NO libposix call is in flight on the interrupted thread
+    /// (the state is not borrowed), the thread is redirected into
+    /// [`posix_async_tramp`] — a call-shaped detour that saves every
+    /// register, delivers through the broker on the thread's OWN stack
+    /// (so a handler may long-jump out) and resumes the interrupted
+    /// instruction. Mid-call interruptions are left to the poll points
+    /// (the old discipline): the redirect would alias the state.
+    ///
+    /// # Safety
+    /// `frame` is the kernel's frame for this very upcall.
+    unsafe fn async_doorbell(frame: *mut nomad::task::SigFrame) {
+        use core::sync::atomic::Ordering::*;
+        let regs = unsafe { &mut (*frame).regs };
+        let sp = regs.rsp as usize;
+        if sp < 0x1000 || sp >= (1usize << 47) || sp & 7 != 0 {
+            return;
+        }
+        if LIB_DEPTH.load(Acquire) != 0 {
+            return; // the call in flight polls on its own
+        }
+        let new_sp = sp - 128 - 8;
+        // SAFETY: the thread's own stack, below its red zone — the slot
+        // `posix_async_tramp`'s `ret 128` pops.
+        unsafe { core::ptr::write(new_sp as *mut u64, regs.rip) };
+        regs.rsp = new_sp as u64;
+        regs.rip = posix_async_tramp as *const () as u64;
+    }
+
+    /// Runs on the interrupted thread's stack inside the trampoline.
+    #[unsafe(no_mangle)]
+    extern "C" fn posix_async_poll() {
+        if let Ok(mut st) = state() {
+            let _ = st.sigpoll();
+        }
+    }
+
+    unsafe extern "C" {
+        fn posix_async_tramp();
+    }
+
+    // The trampoline: every GPR + flags + the SSE state saved, the broker
+    // run on an aligned stack, everything restored, `ret 128` pops the
+    // interrupted rip AND the red zone the redirect skipped.
+    core::arch::global_asm!(
+        ".globl posix_async_tramp",
+        ".p2align 4",
+        "posix_async_tramp:",
+        "pushfq",
+        "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+        "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+        "mov rbp, rsp",
+        "sub rsp, 528",
+        "and rsp, -16",
+        "fxsave [rsp]",
+        "cld",
+        "call posix_async_poll",
+        "fxrstor [rsp]",
+        "mov rsp, rbp",
+        "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+        "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax",
+        "popfq",
+        "ret 128",
+    );
 
     /// Registers the calling thread's upcall on `alt` (base, len); a
     /// kernel without the upcall word (older image) refuses and the
@@ -3190,7 +3323,7 @@ pub mod c {
             // SAFETY: the caller's attribute.
             unsafe { *attr }
         };
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3218,7 +3351,7 @@ pub mod c {
     /// again. The out retval word (NULL = discarded).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pthread_join(t: u64, retval: *mut usize) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3278,7 +3411,7 @@ pub mod c {
     /// `pthread_detach(3)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pthread_detach(t: u64) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3299,7 +3432,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pthread_self() -> u64 {
         match state() {
-            Ok(s) => s.planes_mut().thread().self_tls(),
+            Ok(mut s) => s.planes_mut().thread().self_tls(),
             Err(_) => 0,
         }
     }
@@ -3316,7 +3449,7 @@ pub mod c {
     /// == 0` — exits the PROCESS, POSIX's own answer for the main).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pthread_exit(retval: usize) -> ! {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 // An uninitialized library: the exit is the caller's own.
@@ -3376,7 +3509,7 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3411,7 +3544,7 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3436,7 +3569,7 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3496,7 +3629,7 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3534,7 +3667,7 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3569,7 +3702,7 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3608,7 +3741,7 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3645,7 +3778,7 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3668,7 +3801,7 @@ pub mod c {
     /// `pthread_key_delete(3)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pthread_key_delete(key: usize) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3687,7 +3820,7 @@ pub mod c {
     /// `pthread_setspecific(3)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pthread_setspecific(key: usize, value: usize) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3706,7 +3839,7 @@ pub mod c {
     /// `pthread_getspecific(3)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pthread_getspecific(key: usize) -> usize {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(_) => return 0,
         };
@@ -3728,7 +3861,7 @@ pub mod c {
     /// calls it right after `posix_init_full`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_birth_blob(tranche_va: u64) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3779,7 +3912,7 @@ pub mod c {
     /// `pipe(2)`: `fds[0]` the read end, `fds[1]` the write end.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pipe(fds: *mut i32) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3808,7 +3941,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_socket(domain: i32, ty: i32, proto: i32) -> i32 {
         match state() {
-            Ok(st) => match answer(st.socket(domain, ty, proto)) {
+            Ok(mut st) => match answer(st.socket(domain, ty, proto)) {
                 Ok(fd) => fd,
                 Err(_) => -1,
             },
@@ -3831,7 +3964,7 @@ pub mod c {
         addr: *const crate::netsock::SockaddrIn,
         _len: usize,
     ) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3881,7 +4014,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_listen(fd: i32, _backlog: i32) -> i32 {
         match state() {
-            Ok(st) => match answer(st.listen(fd)) {
+            Ok(mut st) => match answer(st.listen(fd)) {
                 Ok(()) => 0,
                 Err(_) => -1,
             },
@@ -3902,7 +4035,7 @@ pub mod c {
         addr: *mut crate::netsock::SockaddrIn,
         _alen: usize,
     ) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3936,7 +4069,7 @@ pub mod c {
         addr: *const crate::netsock::SockaddrIn,
         _len: usize,
     ) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -3964,7 +4097,7 @@ pub mod c {
         addr: *const crate::netsock::SockaddrIn,
         _alen: usize,
     ) -> isize {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4002,7 +4135,7 @@ pub mod c {
         addr: *mut crate::netsock::SockaddrIn,
         _alen: usize,
     ) -> isize {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4045,7 +4178,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
         match state() {
-            Ok(st) => match answer(st.fcntl(fd, cmd, arg)) {
+            Ok(mut st) => match answer(st.fcntl(fd, cmd, arg)) {
                 Ok(v) => v,
                 Err(_) => -1,
             },
@@ -4060,7 +4193,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_isatty(fd: i32) -> i32 {
         match state() {
-            Ok(st) => match answer(st.isatty(fd)) {
+            Ok(mut st) => match answer(st.isatty(fd)) {
                 Ok(()) => 1,
                 Err(_) => 0,
             },
@@ -4083,7 +4216,7 @@ pub mod c {
         nfds: usize,
         timeout: i32,
     ) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4149,7 +4282,7 @@ pub mod c {
         ts: *mut crate::stat::Timespec,
     ) -> i32 {
         match state() {
-            Ok(st) => {
+            Ok(mut st) => {
                 if ts.is_null() {
                     set_errno(Errno::InVal.code());
                     return -1;
@@ -4198,7 +4331,7 @@ pub mod c {
         req: *const crate::stat::Timespec,
         rem: *mut crate::stat::Timespec,
     ) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4222,7 +4355,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_getpid() -> i64 {
         match state() {
-            Ok(st) => st.getpid() as i64,
+            Ok(mut st) => st.getpid() as i64,
             Err(_) => -1,
         }
     }
@@ -4233,7 +4366,7 @@ pub mod c {
     /// park-point round (the task plane's own doc).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_waitpid(pid: i64, status: *mut i32, flags: i32) -> i64 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4259,7 +4392,7 @@ pub mod c {
     /// polling. The pid, `0` while the child lives, `-1` + errno.
     #[unsafe(no_mangle)]
     pub extern "C" fn nomad_waitpid_arm(pid: i64, status: *mut i32) -> i64 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4283,7 +4416,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn nomad_wait_handle() -> i64 {
         match state() {
-            Ok(st) => st.wait_handle().map_or(-1, |h| h as i64),
+            Ok(mut st) => st.wait_handle().map_or(-1, |h| h as i64),
             Err(_) => -1,
         }
     }
@@ -4295,7 +4428,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_kill(pid: i64, sig: i32) -> i32 {
         match state() {
-            Ok(st) => match answer(st.kill(pid, sig)) {
+            Ok(mut st) => match answer(st.kill(pid, sig)) {
                 Ok(()) => 0,
                 Err(_) => -1,
             },
@@ -4311,7 +4444,7 @@ pub mod c {
     /// `getenv`), `NULL` when absent.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_getenv(name: *const u8) -> *const u8 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(_) => return core::ptr::null(),
         };
@@ -4341,7 +4474,7 @@ pub mod c {
     /// `setenv(3)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4375,7 +4508,7 @@ pub mod c {
     /// `unsetenv(3)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_unsetenv(name: *const u8) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4400,7 +4533,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_dev_refresh() -> i32 {
         match state() {
-            Ok(st) => match answer(st.refresh_dev()) {
+            Ok(mut st) => match answer(st.refresh_dev()) {
                 Ok(()) => 0,
                 Err(_) => -1,
             },
@@ -4434,7 +4567,7 @@ pub mod c {
         act: *const CSigaction,
         old: *mut CSigaction,
     ) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4471,7 +4604,7 @@ pub mod c {
     /// one-word `sigset_t` shape for the standard row).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_sigprocmask(how: i32, set: *const u32, old: *mut u32) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4504,7 +4637,7 @@ pub mod c {
             return -1;
         }
         match state() {
-            Ok(st) => {
+            Ok(mut st) => {
                 // SAFETY: the caller's set word.
                 unsafe { *set = st.sigpending().bits() };
                 set_errno(0);
@@ -4522,7 +4655,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_sigpoll() -> i32 {
         match state() {
-            Ok(st) => {
+            Ok(mut st) => {
                 let ran = st.sigpoll();
                 set_errno(0);
                 ran as i32
@@ -4535,7 +4668,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_raise(sig: i32) -> i32 {
         match state() {
-            Ok(st) => match answer(st.raise(sig)) {
+            Ok(mut st) => match answer(st.raise(sig)) {
                 Ok(()) => 0,
                 Err(_) => -1,
             },
@@ -4550,7 +4683,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_alarm(seconds: u32) -> u32 {
         match state() {
-            Ok(st) => st.alarm(seconds),
+            Ok(mut st) => st.alarm(seconds),
             Err(_) => 0,
         }
     }
@@ -4560,7 +4693,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pause() -> i32 {
         match state() {
-            Ok(st) => match answer(st.pause()) {
+            Ok(mut st) => match answer(st.pause()) {
                 Ok(()) => 0,
                 Err(_) => -1,
             },
@@ -4616,7 +4749,7 @@ pub mod c {
     pub extern "C" fn nomad_spawn_terminal(
         path: *const u8, argv: *const *const u8, envp: *const *const u8, sender: u64,
     ) -> i64 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4641,7 +4774,7 @@ pub mod c {
     pub extern "C" fn nomad_spawn_pad(
         path: *const u8, argv: *const *const u8, envp: *const *const u8, sender: u64,
     ) -> i64 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4667,7 +4800,7 @@ pub mod c {
     #[cfg(target_os = "none")]
     #[unsafe(no_mangle)]
     pub extern "C" fn nomad_set_fs_session(fs_cap: u64) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4701,7 +4834,7 @@ pub mod c {
         n_actions: usize,
     ) -> i32 {
         use alloc::string::ToString;
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4765,7 +4898,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_fork() -> i64 {
         match state() {
-            Ok(st) => match answer(st.fork()) {
+            Ok(mut st) => match answer(st.fork()) {
                 Ok(pid) => pid as i64,
                 Err(_) => -1,
             },
@@ -4788,7 +4921,7 @@ pub mod c {
         argv: *const *const u8,
         envp: *const *const u8,
     ) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4812,7 +4945,7 @@ pub mod c {
     /// `tcgetattr(3)` into the caller's `struct termios`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_tcgetattr(fd: i32, out: *mut crate::tty::Termios) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4842,7 +4975,7 @@ pub mod c {
         opt: i32,
         t: *const crate::tty::Termios,
     ) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4864,7 +4997,7 @@ pub mod c {
     /// a non-tty fd `ENOTTY`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_ioctl(fd: i32, req: i64, arg: *mut u8) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -4898,7 +5031,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_sysconf(name: i32) -> i64 {
         match state() {
-            Ok(st) => match st.sysconf(name) {
+            Ok(mut st) => match st.sysconf(name) {
                 Ok(v) => {
                     set_errno(0);
                     v
@@ -4917,7 +5050,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pathconf(_path: *const u8, name: i32) -> i64 {
         match state() {
-            Ok(st) => match st.pathconf(name) {
+            Ok(mut st) => match st.pathconf(name) {
                 Ok(v) => {
                     set_errno(0);
                     v
@@ -4935,7 +5068,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_fpathconf(fd: i32, name: i32) -> i64 {
         match state() {
-            Ok(st) => match st.fpathconf(fd, name) {
+            Ok(mut st) => match st.fpathconf(fd, name) {
                 Ok(v) => {
                     set_errno(0);
                     v
@@ -4953,7 +5086,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_uname(out: *mut crate::conf::Utsname) -> i32 {
         match state() {
-            Ok(st) => {
+            Ok(mut st) => {
                 if out.is_null() {
                     set_errno(Errno::InVal.code());
                     return -1;
@@ -4975,7 +5108,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_getrlimit(resource: i32, out: *mut crate::conf::Rlimit) -> i32 {
         match state() {
-            Ok(st) => {
+            Ok(mut st) => {
                 if out.is_null() {
                     set_errno(Errno::InVal.code());
                     return -1;
@@ -4998,7 +5131,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_setrlimit(resource: i32, new: *const crate::conf::Rlimit) -> i32 {
         match state() {
-            Ok(st) => {
+            Ok(mut st) => {
                 let Some(n) = (unsafe { new.as_ref() }) else {
                     set_errno(Errno::InVal.code());
                     return -1;
@@ -5045,7 +5178,7 @@ pub mod c {
     /// errno otherwise.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_realpath(path: *const u8, buf: *mut u8, size: usize) -> *mut u8 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5071,7 +5204,7 @@ pub mod c {
     /// `open(2)` with explicit creation mode (`O_CREAT`): the fd, or -1 + errno.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_open_mode(path: *const u8, flags: i32, mode: u32) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5091,7 +5224,7 @@ pub mod c {
     /// `open(2)`: the fd, or -1 + errno.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_open(path: *const u8, flags: i32) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5114,7 +5247,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_close(fd: i32) -> i32 {
         match state() {
-            Ok(st) => match answer(st.close(fd)) {
+            Ok(mut st) => match answer(st.close(fd)) {
                 Ok(()) => 0,
                 Err(_) => -1,
             },
@@ -5130,7 +5263,7 @@ pub mod c {
     pub extern "C" fn posix_getrandom(buf: *mut u8, count: usize, _flags: u32) -> isize {
         // getrandom(2): the kernel CSPRNG; EAGAIN until seeded (the
         // GRND_NONBLOCK word for every caller — no thread parks here).
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5167,7 +5300,7 @@ pub mod c {
     /// a poll point). EOF and the refusals answer at once.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_read(fd: i32, buf: *mut u8, count: usize) -> isize {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5205,7 +5338,7 @@ pub mod c {
     /// `write(2)`: the count written, or -1.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_write(fd: i32, buf: *const u8, count: usize) -> isize {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5245,7 +5378,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_lseek(fd: i32, offset: i64, whence: i32) -> isize {
         match state() {
-            Ok(st) => match answer(st.lseek(fd, offset, whence)) {
+            Ok(mut st) => match answer(st.lseek(fd, offset, whence)) {
                 Ok(pos) => pos as isize,
                 Err(_) => -1,
             },
@@ -5260,7 +5393,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_dup(fd: i32) -> i32 {
         match state() {
-            Ok(st) => match answer(st.dup(fd)) {
+            Ok(mut st) => match answer(st.dup(fd)) {
                 Ok(fd) => fd,
                 Err(_) => -1,
             },
@@ -5275,7 +5408,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_dup2(fd: i32, new: i32) -> i32 {
         match state() {
-            Ok(st) => match answer(st.dup2(fd, new)) {
+            Ok(mut st) => match answer(st.dup2(fd, new)) {
                 Ok(fd) => fd,
                 Err(_) => -1,
             },
@@ -5319,7 +5452,7 @@ pub mod c {
     /// `readlink(2)`: the copied count, or -1.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_readlink(path: *const u8, buf: *mut u8, size: usize) -> isize {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5345,7 +5478,7 @@ pub mod c {
     /// `rename(2)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_rename(old: *const u8, new: *const u8) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5379,7 +5512,7 @@ pub mod c {
     /// `fstat(2)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_fstat(fd: i32, out: *mut crate::stat::Stat) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5407,7 +5540,7 @@ pub mod c {
     /// `fchmod(2)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_fchmod(fd: i32, mode: u32) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5436,7 +5569,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_umask(mask: u32) -> u32 {
         match state() {
-            Ok(st) => st.umask(mask),
+            Ok(mut st) => st.umask(mask),
             Err(_) => 0o022,
         }
     }
@@ -5456,7 +5589,7 @@ pub mod c {
     /// `fchown(2)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_fchown(fd: i32, uid: i32, gid: i32) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5506,7 +5639,7 @@ pub mod c {
             let m = unsafe { &*(times.add(1)) };
             Some([(t.tv_sec, t.tv_nsec), (m.tv_sec, m.tv_nsec)])
         };
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5528,7 +5661,7 @@ pub mod c {
         size: usize,
         flags: i32,
     ) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5562,7 +5695,7 @@ pub mod c {
         buf: *mut u8,
         size: usize,
     ) -> isize {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5601,7 +5734,7 @@ pub mod c {
     /// …), or -1.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_listxattr(path: *const u8, list: *mut u8, size: usize) -> isize {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5645,7 +5778,7 @@ pub mod c {
     /// `removexattr(2)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_removexattr(path: *const u8, name: *const u8) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5667,7 +5800,7 @@ pub mod c {
     /// `getcwd(2)`: the buffer, or NULL + errno.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_getcwd(buf: *mut u8, size: usize) -> *mut u8 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5690,7 +5823,7 @@ pub mod c {
     /// the end), or -1.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_getdents(fd: i32, buf: *mut u8, size: usize) -> isize {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5732,7 +5865,7 @@ pub mod c {
         fd: i32,
         off: usize,
     ) -> *mut u8 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5754,7 +5887,7 @@ pub mod c {
     /// `munmap(2)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_munmap(addr: usize, len: usize) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5770,7 +5903,7 @@ pub mod c {
     /// `mprotect(2)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_mprotect(addr: usize, len: usize, prot: i32) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5789,7 +5922,7 @@ pub mod c {
     /// unmapped span answers `ENOMEM`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_msync(addr: usize, len: usize, flags: i32) -> i32 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5811,7 +5944,7 @@ pub mod c {
         _alen: usize,
     ) -> i32 {
         match state() {
-            Ok(st) => {
+            Ok(mut st) => {
                 let Some(out) = (unsafe { addr.as_mut() }) else {
                     set_errno(Errno::InVal.code());
                     return -1;
@@ -5843,7 +5976,7 @@ pub mod c {
         _alen: usize,
     ) -> i32 {
         match state() {
-            Ok(st) => {
+            Ok(mut st) => {
                 let Some(out) = (unsafe { addr.as_mut() }) else {
                     set_errno(Errno::InVal.code());
                     return -1;
@@ -5866,7 +5999,7 @@ pub mod c {
     /// `brk(2)`: the new break, `(void *)-1` + `ENOMEM` on refusal.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_brk(addr: usize) -> *mut u8 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5889,7 +6022,7 @@ pub mod c {
     /// `ENOMEM` on refusal.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_sbrk(incr: isize) -> *mut u8 {
-        let st = match state() {
+        let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -5996,11 +6129,11 @@ pub mod c {
 
     /// The unit-return row's shared shape (unlink/mkdir/rmdir/chdir).
     fn wrap_unit(
-        st: Result<&'static mut TargetPosix, i32>,
+        st: Result<St, i32>,
         path: *const u8,
         f: impl FnOnce(&mut TargetPosix, &str) -> Result<(), Errno>,
     ) -> i32 {
-        let st = match st {
+        let mut st = match st {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -6008,7 +6141,7 @@ pub mod c {
             }
         };
         match cstr(path) {
-            Some(p) => match answer(f(st, p)) {
+            Some(p) => match answer(f(&mut st, p)) {
                 Ok(()) => 0,
                 Err(_) => -1,
             },
@@ -6021,7 +6154,7 @@ pub mod c {
 
     /// The stat row's shared shape.
     fn wrap_stat(
-        st: Result<&'static mut TargetPosix, i32>,
+        st: Result<St, i32>,
         path: *const u8,
         out: *mut crate::stat::Stat,
         f: impl FnOnce(
@@ -6030,7 +6163,7 @@ pub mod c {
             &mut crate::stat::Stat,
         ) -> Result<(), Errno>,
     ) -> i32 {
-        let st = match st {
+        let mut st = match st {
             Ok(s) => s,
             Err(code) => {
                 set_errno(code);
@@ -6048,7 +6181,7 @@ pub mod c {
         // SAFETY: the C caller's stat buffer (the musl layout's own
         // shape — 144 bytes of it).
         let o = unsafe { &mut *out };
-        match answer(f(st, p, o)) {
+        match answer(f(&mut st, p, o)) {
             Ok(()) => 0,
             Err(_) => -1,
         }
