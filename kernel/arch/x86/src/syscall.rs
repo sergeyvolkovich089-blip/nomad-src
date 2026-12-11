@@ -289,7 +289,7 @@ pub unsafe extern "sysv64" fn syscall_epilogue(_ctx: *mut Context) -> ! {
 /// rdi = живой `Task.ctx` с полным IRQ-кадром (поля user_* + frame_tag=1);
 /// вызов только из resume_stub возобновления вытесненной задачи.
 #[unsafe(naked)]
-pub(crate) unsafe extern "sysv64" fn iretq_epilogue(_ctx: *mut Context) -> ! {
+pub unsafe extern "sysv64" fn iretq_epilogue(_ctx: *mut Context) -> ! {
     core::arch::naked_asm!(
         // Полигон 2026-12-05: окно атомарно, как в trampoline — из
         // idle-диспетчеризации путь приходит с IF=1, и таймер-IRQ в

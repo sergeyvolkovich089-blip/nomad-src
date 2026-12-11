@@ -769,6 +769,10 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         fault_bind: None,
         restart_syscall: false,
         intr_pending: false,
+        upcall: system_types::upcall::UpcallCfg { entry: 0, alt_base: 0, alt_len: 0 },
+        sig_mask: 0,
+        sig_pending: 0,
+        sig_iret: false,
         donations: system_types::task::DonationStack::new(),
         ctx: arch_x86::Context::default(),
     };
@@ -1664,6 +1668,32 @@ fn on_user_fault(vector: u32, errcode: u64, rip: u64, cr2: u64, frame: &arch_x86
     };
     let reg = REGISTRY.get().unwrap();
     let cpu = crate::dispatcher::current_cpu();
+    // PLAN 5.3: у потока есть upcall — фолт уходит в обработчик
+    // (кадр сигнала на стеке/altstack), поток продолжает исполняться.
+    // Нет upcall, сигнал заблокирован или стек не пишется — прежний путь.
+    {
+        let regs = system_types::upcall::UserRegs {
+            rax: frame.rax, rcx: frame.rcx, rdx: frame.rdx, rbx: frame.rbx,
+            rbp: frame.rbp, rsi: frame.rsi, rdi: frame.rdi, r8: frame.r8,
+            r9: frame.r9, r10: frame.r10, r11: frame.r11, r12: frame.r12,
+            r13: frame.r13, r14: frame.r14, r15: frame.r15, rip,
+            rsp: frame.user_rsp, rflags: frame.rflags,
+        };
+        if let Some(new) =
+            crate::dispatcher::deliver_sync_fault(cpu, tid, &regs, vector, errcode, cr2)
+        {
+            let ctx = arch_x86::syscall::current_ctx();
+            if !ctx.is_null() {
+                // SAFETY: ctx — кадр текущей задачи этого CPU; фолт-стаб
+                // уже сделал swapgs (как и iretq_epilogue ждёт), стек ядра
+                // покидаем навсегда — возврат в юзер полным кадром.
+                unsafe {
+                    (*ctx).store_user_regs(&new);
+                    arch_x86::syscall::iretq_epilogue(ctx);
+                }
+            }
+        }
+    }
     // Полный кадр фолта → в запись (возобновление точное); решение
     // (bind жив?) — под тем же локом реестра.
     let mut stopped = false;

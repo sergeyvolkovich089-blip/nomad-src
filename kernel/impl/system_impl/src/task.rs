@@ -583,6 +583,105 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(usize::from(woke.is_some()))
     }
 
+    /// `THREAD_UPCALL_SET` — см. [`crate::abi::SYS_THREAD_UPCALL_SET`].
+    pub fn thread_upcall_set(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        args: &[usize; 6],
+    ) -> Result<usize, SysError> {
+        let cfg = system_types::upcall::UpcallCfg {
+            entry: args[0] as u64,
+            alt_base: args[1] as u64,
+            alt_len: args[2] as u64,
+        };
+        if cfg.entry != 0 && !cfg.valid() {
+            return Err(SysError::BadArgument);
+        }
+        let cfg = if cfg.entry == 0 { Default::default() } else { cfg };
+        self.reg
+            .update_task(ctx.task, |rec| rec.task.upcall = cfg)
+            .map_err(SysError::Registry)?;
+        Ok(0)
+    }
+
+    /// `UPCALL_RETURN` — см. [`crate::abi::SYS_UPCALL_RETURN`].
+    pub fn upcall_return(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        args: &[usize; 6],
+    ) -> Result<usize, SysError> {
+        let uc = self.usercopy.ok_or(SysError::Unavailable)?;
+        let (regs, mask) =
+            system_types::upcall::read_frame(args[0] as u64, uc).ok_or(SysError::BadArgument)?;
+        self.reg
+            .update_task(ctx.task, |rec| {
+                rec.task.ctx.store_user_regs(&regs);
+                rec.task.sig_mask = mask;
+                rec.task.sig_iret = true;
+            })
+            .map_err(SysError::Registry)?;
+        // rax кадра: диспетчер запишет его как результат (то же значение).
+        Ok(regs.rax as usize)
+    }
+
+    /// `TASK_SIGNAL` — см. [`crate::abi::SYS_TASK_SIGNAL`].
+    pub fn task_signal(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        args: &[usize; 6],
+        queue: &mut impl ReadyQueueOps,
+    ) -> Result<usize, SysError> {
+        let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
+        let bit = system_types::upcall::sig_bit(args[2] as u64);
+        if bit == 0 {
+            return Err(SysError::BadArgument);
+        }
+        let object_id = self.resolve_cap_object::<TaskKObj>(ctx, args[0], kind, Rights::SCHED)?;
+        let tid = unpack_task_id(object_id).ok_or(SysError::BadCapHandle(args[0]))?;
+        let mut deliverable = false;
+        self.reg
+            .update_task(tid, |rec| {
+                if rec.task.kill_pending {
+                    return;
+                }
+                rec.task.sig_pending |= bit;
+                deliverable = rec.task.upcall.entry != 0 && rec.task.sig_mask & bit == 0;
+            })
+            .map_err(SysError::Registry)?;
+        if !deliverable {
+            return Ok(0);
+        }
+        let woke = self
+            .nt
+            .interrupt(self.reg, tid, crate::abi::SLEEP_INTR_BADGE, ctx.cpu, queue)
+            .map_err(SysError::Registry)?;
+        Ok(usize::from(woke.is_some()))
+    }
+
+    /// `UPCALL_MASK` — см. [`crate::abi::SYS_UPCALL_MASK`].
+    pub fn upcall_mask(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        args: &[usize; 6],
+    ) -> Result<usize, SysError> {
+        let (how, set) = (args[0], args[1] as u64);
+        if how > 2 {
+            return Err(SysError::BadArgument);
+        }
+        let mut old = 0;
+        self.reg
+            .update_task(ctx.task, |rec| {
+                old = rec.task.sig_mask;
+                rec.task.sig_mask = match how {
+                    0 => set,
+                    1 => old | set,
+                    _ => old & !set,
+                };
+            })
+            .map_err(SysError::Registry)?;
+        Ok(old as usize)
+    }
+
     /// `TASK_KILL(task, task_kind)` — право `SCHED`.
     ///
     /// Асинхронно (модель безопасных точек): подробности — [`Self::mark_kill`]

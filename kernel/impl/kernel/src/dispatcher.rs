@@ -515,8 +515,159 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
         // put_prev в maybe_preempt).
     }
 
+    // PLAN 5.3: последняя безопасная точка — UPCALL_RETURN (кадр уже
+    // переписан) или доставка ожидающего сигнала. Оба случая уходят в
+    // iretq-эпилог: sysret не умеет произвольные rcx/r11.
+    if let Some((tid, _)) = current_task() {
+        if upcall_redirect_at_exit(cpu, tid, ctx) {
+            // SAFETY: ctx — живой кадр текущей задачи этого CPU; кадр
+            // полный (store_user_regs), мы на её kernel-стеке.
+            unsafe { syscall::iretq_epilogue(ctx) };
+        }
+    }
+
     // Старый единичный blocked-путь поглощён restart-циклом выше: он
     // уже вызвал dispatch_until_switch при Blocked и дожал рестарт.
+}
+
+// ---------- PLAN 5.3: доставка сигналов/исключений (upcall) ----------
+
+fn preempt_frame_regs(f: &PreemptFrame) -> system_types::upcall::UserRegs {
+    system_types::upcall::UserRegs {
+        rax: f.rax, rcx: f.rcx, rdx: f.rdx, rbx: f.rbx, rbp: f.rbp, rsi: f.rsi,
+        rdi: f.rdi, r8: f.r8, r9: f.r9, r10: f.r10, r11: f.r11, r12: f.r12,
+        r13: f.r13, r14: f.r14, r15: f.r15, rip: f.rip, rsp: f.rsp, rflags: f.rflags,
+    }
+}
+
+fn write_preempt_frame(f: &mut PreemptFrame, r: &system_types::upcall::UserRegs) {
+    f.rax = r.rax; f.rcx = r.rcx; f.rdx = r.rdx; f.rbx = r.rbx; f.rbp = r.rbp;
+    f.rsi = r.rsi; f.rdi = r.rdi; f.r8 = r.r8; f.r9 = r.r9; f.r10 = r.r10;
+    f.r11 = r.r11; f.r12 = r.r12; f.r13 = r.r13; f.r14 = r.r14; f.r15 = r.r15;
+    f.rip = r.rip; f.rsp = r.rsp; f.rflags = r.rflags;
+}
+
+/// Выбрать сигнал к доставке (под локом реестра), собрать кадр на
+/// пользовательском стеке (вне лока: копия fault-safe, но без спин-лока
+/// в руках), зафиксировать маску. `sync` — синхронный фолт
+/// `(signo, fault_addr, reason)`: ожидающие не трогаются, заблокированный
+/// сигнал — отказ (прежний путь: fault-bind/kill, иначе рекурсия).
+/// `None` — доставлять нечего или не вышло. Потерянный асинхронный
+/// сигнал (стек не пишется) только трассируется.
+fn deliver(
+    cpu: CpuId,
+    tid: TaskId,
+    regs: &system_types::upcall::UserRegs,
+    sync: Option<(u64, u64, u64)>,
+) -> Option<system_types::upcall::UserRegs> {
+    use system_types::upcall::{build_frame, sig_bit, REASON_ASYNC};
+    let reg = REGISTRY.get()?;
+    let mut pick: Option<(u64, system_types::upcall::UpcallCfg, u64)> = None;
+    let _ = reg.with_task_mut(cpu, tid, |rec| {
+        let t = &mut rec.task;
+        if t.upcall.entry == 0 {
+            return;
+        }
+        match sync {
+            Some((signo, _, _)) => {
+                if t.sig_mask & sig_bit(signo) == 0 {
+                    pick = Some((signo, t.upcall, t.sig_mask));
+                }
+            }
+            None => {
+                let ready = t.sig_pending & !t.sig_mask;
+                if ready != 0 && !t.kill_pending {
+                    let n = ready.trailing_zeros() as u64;
+                    t.sig_pending &= !(1u64 << n);
+                    pick = Some((n + 1, t.upcall, t.sig_mask));
+                }
+            }
+        }
+    });
+    let (signo, cfg, old_mask) = pick?;
+    let (fault_addr, reason) = match sync {
+        Some((_, a, r)) => (a, r),
+        None => (0, REASON_ASYNC),
+    };
+    let built = build_frame(
+        &cfg,
+        regs,
+        signo,
+        fault_addr,
+        reason,
+        old_mask,
+        &arch_x86::usercopy::USER_COPY,
+    );
+    let Some(d) = built else {
+        crate::boot::trace(&alloc::format!(
+            "upcall: кадр сигнала {signo} не записан (стек потока) — {}",
+            if sync.is_some() { "прежний путь" } else { "сигнал потерян" }
+        ));
+        return None;
+    };
+    let _ = reg.with_task_mut(cpu, tid, |rec| {
+        rec.task.sig_mask |= sig_bit(signo);
+        // Прерывание ожидания, которое сопровождало сигнал, доставлено.
+        rec.task.intr_pending = false;
+    });
+    Some(d.regs)
+}
+
+/// Доставка ожидающего асинхронного сигнала в уже собранные `regs`.
+fn deliver_pending(
+    cpu: CpuId,
+    tid: TaskId,
+    regs: &system_types::upcall::UserRegs,
+) -> Option<system_types::upcall::UserRegs> {
+    deliver(cpu, tid, regs, None)
+}
+
+/// Синхронный фолт → upcall потока (`on_user_fault`).
+pub(crate) fn deliver_sync_fault(
+    cpu: CpuId,
+    tid: TaskId,
+    regs: &system_types::upcall::UserRegs,
+    vector: u32,
+    errcode: u64,
+    cr2: u64,
+) -> Option<system_types::upcall::UserRegs> {
+    let signo = system_types::upcall::signo_for_vector(vector);
+    let fault_addr = if vector == 14 { cr2 } else { 0 };
+    let reason = (vector as u64) | (errcode << 32);
+    deliver(cpu, tid, regs, Some((signo, fault_addr, reason)))
+}
+
+/// Выход из сисколла: нужно ли уйти в iretq (кадр переписан
+/// UPCALL_RETURN либо доставлен сигнал). Флаг `sig_iret` читается и
+/// снимается под тем же локом, что и выбор.
+fn upcall_redirect_at_exit(cpu: CpuId, tid: TaskId, ctx: *mut Context) -> bool {
+    let reg = REGISTRY.get().unwrap();
+    let mut iret = false;
+    let mut maybe = false;
+    let _ = reg.with_task_mut(cpu, tid, |rec| {
+        if rec.task.sig_iret {
+            rec.task.sig_iret = false;
+            iret = true;
+        } else {
+            maybe = rec.task.upcall.entry != 0 && rec.task.sig_pending & !rec.task.sig_mask != 0;
+        }
+    });
+    if iret {
+        return true;
+    }
+    if !maybe {
+        return false;
+    }
+    // SAFETY: ctx — кадр текущей задачи этого CPU (контракт безопасной точки).
+    let regs = unsafe { (*ctx).load_user_regs() };
+    match deliver_pending(cpu, tid, &regs) {
+        Some(new) => {
+            // SAFETY: тот же кадр; других писателей у исполняющейся задачи нет.
+            unsafe { (*ctx).store_user_regs(&new) };
+            true
+        }
+        None => false,
+    }
 }
 
 /// Шаг 24 (WORKER_RECALL): исполнить отзыв в безопасной точке — снять
@@ -1079,7 +1230,7 @@ unsafe fn preempt_at_syscall_exit(cpu: CpuId, ctx: *mut Context) {
 /// Стаб передал валидный кадр; мы в IRQ этого CPU с IF=0; слоты
 /// текущей задачи живы (или её нет — тогда ранний выход).
 #[must_use = "п.9: true = свитч ушёл, стабу разворачиваться не надо"]
-pub unsafe fn maybe_preempt(frame: &PreemptFrame) -> bool {
+pub unsafe fn maybe_preempt(frame: &mut PreemptFrame) -> bool {
     // Вытеснять можно только юзерский кадр: ядро исполняется под IF=0,
     // таймер из ядра приходит лишь в idle-hlt (текущей задачи нет).
     if frame.cs & 3 != 3 {
@@ -1117,10 +1268,11 @@ pub unsafe fn maybe_preempt(frame: &PreemptFrame) -> bool {
     // отзыв (recall_pending) исполняются здесь независимо от приоритета
     // (should_preempt ниже — нет: high-prio busy-loop без сисколлов
     // всё равно тикает).
-    let (mut kill_me, mut recall_me) = (false, false);
+    let (mut kill_me, mut recall_me, mut sig_ready) = (false, false, false);
     let _ = reg.with_task_mut(cpu, tid, |rec| {
         kill_me = rec.task.kill_pending;
         recall_me = rec.task.recall_pending;
+        sig_ready = rec.task.upcall.entry != 0 && rec.task.sig_pending & !rec.task.sig_mask != 0;
     });
     if kill_me {
         // Казнь: как фолт — жертва помечена, свитч в idle; kill — в
@@ -1141,6 +1293,17 @@ pub unsafe fn maybe_preempt(frame: &PreemptFrame) -> bool {
             dispatch_until_switch(cpu, syscall::current_ctx());
         }
         unreachable!("recall: свитч не возвращается в IRQ-кадр");
+    }
+
+    // PLAN 5.3: доставка ожидающего сигнала в кадр ТАЙМЕРНОГО IRQ.
+    // Стаб развернёт регистры из `frame` (прозрачный путь) либо ниже
+    // этот же кадр уйдёт в ctx при вытеснении — правка на месте
+    // согласована с обоими.
+    if sig_ready {
+        let regs = preempt_frame_regs(frame);
+        if let Some(new) = deliver_pending(cpu, tid, &regs) {
+            write_preempt_frame(frame, &new);
+        }
     }
 
     // 1. Решение: строго лучший кандидат (peek, минус наша выдача).

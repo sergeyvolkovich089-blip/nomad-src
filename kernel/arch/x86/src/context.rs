@@ -213,6 +213,57 @@ impl Context {
 }
 
 impl TaskFrame for Context {
+    fn load_user_regs(&self) -> system_types::upcall::UserRegs {
+        // sysret-кадр: rcx/r11 несут rip/rflags (контракт `syscall`).
+        let (rcx, r11) = if self.frame_tag == 1 {
+            (self.user_rcx, self.user_r11)
+        } else {
+            (self.user_rip, self.user_rflags)
+        };
+        system_types::upcall::UserRegs {
+            rax: self.user_rax,
+            rcx,
+            rdx: self.user_rdx,
+            rbx: self.user_rbx,
+            rbp: self.user_rbp,
+            rsi: self.user_rsi,
+            rdi: self.user_rdi,
+            r8: self.user_r8,
+            r9: self.user_r9,
+            r10: self.user_r10,
+            r11,
+            r12: self.user_r12,
+            r13: self.user_r13,
+            r14: self.user_r14,
+            r15: self.user_r15,
+            rip: self.user_rip,
+            rsp: self.user_rsp,
+            rflags: self.user_rflags,
+        }
+    }
+
+    fn store_user_regs(&mut self, r: &system_types::upcall::UserRegs) {
+        self.user_rax = r.rax;
+        self.user_rcx = r.rcx;
+        self.user_rdx = r.rdx;
+        self.user_rbx = r.rbx;
+        self.user_rbp = r.rbp;
+        self.user_rsi = r.rsi;
+        self.user_rdi = r.rdi;
+        self.user_r8 = r.r8;
+        self.user_r9 = r.r9;
+        self.user_r10 = r.r10;
+        self.user_r11 = r.r11;
+        self.user_r12 = r.r12;
+        self.user_r13 = r.r13;
+        self.user_r14 = r.r14;
+        self.user_r15 = r.r15;
+        self.user_rip = r.rip;
+        self.user_rsp = r.rsp;
+        self.user_rflags = r.rflags;
+        self.frame_tag = 1;
+    }
+
     /// Адрес XSAVE-кадра юзера (И11): HHDM-указатель или 0 (кадра нет).
     fn fpu_frame(&self) -> usize {
         self.fpu_area as usize

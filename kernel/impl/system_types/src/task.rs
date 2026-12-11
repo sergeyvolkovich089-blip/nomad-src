@@ -187,6 +187,14 @@ pub struct Task<A: Arch> {
     /// ломает одно ожидание.
     pub intr_pending: bool,
 
+    /// PLAN 5.3 (2026-12-11): upcall потока — точка входа/альтернативный
+    /// стек (`THREAD_UPCALL_SET`), маска и ожидающие сигналы (бит =
+    /// сигнал `n+1`), флаг «кадр переписан — вернуться через iretq».
+    pub upcall: crate::upcall::UpcallCfg,
+    pub sig_mask: u64,
+    pub sig_pending: u64,
+    pub sig_iret: bool,
+
     /// Шаг 23 (URPC): стек донатов воркера. Пуст — воркер исполняется в
     /// своём процессе; непуст — воркер «одолжен» чужим адресным
     /// пространствам (эффективный процесс — вершина стека, см.
@@ -312,6 +320,10 @@ impl<A: Arch> Task<A> {
             fault_bind: None,
             restart_syscall: false,
             intr_pending: false,
+            upcall: crate::upcall::UpcallCfg { entry: 0, alt_base: 0, alt_len: 0 },
+            sig_mask: 0,
+            sig_pending: 0,
+            sig_iret: false,
             donations: DonationStack::new(),
             ctx: A::Context::default(),
         }

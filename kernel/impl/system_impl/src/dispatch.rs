@@ -403,6 +403,12 @@ impl<'a, A: Arch> Syscall<'a, A> {
             abi::SYS_TASK_SET_PRIO => {
                 self.task_set_prio(ctx, args, queue).map(HandlerOutcome::Value)
             }
+            abi::SYS_THREAD_UPCALL_SET => {
+                self.thread_upcall_set(ctx, args).map(HandlerOutcome::Value)
+            }
+            abi::SYS_UPCALL_RETURN => self.upcall_return(ctx, args).map(HandlerOutcome::Value),
+            abi::SYS_TASK_SIGNAL => self.task_signal(ctx, args, queue).map(HandlerOutcome::Value),
+            abi::SYS_UPCALL_MASK => self.upcall_mask(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_TASK_INTERRUPT => {
                 self.task_interrupt(ctx, args, queue).map(HandlerOutcome::Value)
             }

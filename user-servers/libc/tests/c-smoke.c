@@ -4,6 +4,7 @@
  * last one is the verdict: C-SMOKE-OK or C-SMOKE-FAIL.
  */
 #include <errno.h>
+#include <nomad.h>
 #include <math.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -33,6 +34,32 @@ static void at_exit(void) {
 }
 
 static jmp_buf jump;
+
+/* PLAN 5.3: thread upcall. A NULL store faults; the handler (on the alt
+ * stack) records what the kernel reported, moves rip past the store and
+ * returns through UPCALL_RETURN. */
+extern char smoke_resume[];
+static volatile unsigned long up_hits, up_signo, up_addr, up_mask_in;
+static char up_alt[16384] __attribute__((aligned(16)));
+__attribute__((aligned(16))) static void upcall_entry(unsigned long signo,
+                                                       nomad_sigframe *f,
+                                                       unsigned long addr) {
+  up_hits++;
+  up_signo = signo;
+  up_addr = addr;
+  up_mask_in = (unsigned long)nomad_upcall_mask(1, 0); /* mask while inside */
+  f->regs.rip = (unsigned long)smoke_resume;
+  nomad_upcall_return(f);
+  for (;;) {
+  }
+}
+
+__attribute__((noinline)) static void fault_null(void) {
+  __asm__ volatile("xor %%eax, %%eax\n\t"
+                   "movl %%eax, (%%rax)\n\t"
+                   ".globl smoke_resume\n"
+                   "smoke_resume:" ::: "rax", "memory");
+}
 
 int main(int argc, char **argv, char **envp) {
   atexit(at_exit);
@@ -66,6 +93,17 @@ int main(int argc, char **argv, char **envp) {
   CHECK(raise(SIGINT) == 0 && caught == SIGINT);
   CHECK(signal(SIGINT, SIG_IGN) == SIG_DFL);
   CHECK(raise(SIGINT) == 0);
+
+  /* Thread upcall: a fault is delivered, repaired and resumed — twice
+   * (the mask must come back with the frame). */
+  CHECK(nomad_thread_upcall_set((void *)upcall_entry, up_alt, sizeof up_alt) == 0);
+  fault_null();
+  CHECK(up_hits == 1 && up_signo == 11 && up_addr == 0);
+  CHECK(up_mask_in == (1ul << 10)); /* SIGSEGV blocked inside the handler */
+  CHECK(nomad_upcall_mask(1, 0) == 0); /* ... and restored on return */
+  fault_null();
+  CHECK(up_hits == 2);
+  CHECK(nomad_thread_upcall_set(NULL, NULL, 0) == 0);
 
   /* setjmp/longjmp. */
   volatile int jumped = 0;

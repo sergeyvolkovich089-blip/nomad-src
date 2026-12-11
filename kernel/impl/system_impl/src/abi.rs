@@ -642,6 +642,33 @@ pub const SYS_POOL_SPLIT: usize = 82;
 /// эффекта: kill сильнее. Возврат: 1 — задача разбужена из парковки,
 /// 0 — иначе (защёлка стоит).
 pub const SYS_TASK_INTERRUPT: usize = 83;
+
+/// `THREAD_UPCALL_SET(entry, alt_base, alt_len)` (PLAN 5.3, 2026-12-11) —
+/// зарегистрировать для СЕБЯ точку входа сигналов/исключений и
+/// необязательный альтернативный стек. `entry == 0` снимает регистрацию.
+/// Вход — пользовательский адрес, выровненный на 16; `alt_len` либо 0,
+/// либо не меньше двух кадров [`system_types::upcall::SIGFRAME_SIZE`].
+///
+/// Приоритет: у потока с upcall синхронный фолт (если сигнал не
+/// заблокирован и кадр удалось записать) идёт в upcall, а НЕ в
+/// fault-bind; иначе — прежний путь (fault-bind / kill).
+pub const SYS_THREAD_UPCALL_SET: usize = 84;
+/// `UPCALL_RETURN(frame)` — восстановить регистры и маску из кадра
+/// сигнала (его можно править: так делают `siglongjmp`/«починить и
+/// продолжить»). Кадр проверяется: rip/rsp — каноничные пользовательские,
+/// rflags очищается (IOPL/NT/VM/TF сняты, IF=1). Возврат — rax кадра.
+pub const SYS_UPCALL_RETURN: usize = 85;
+/// `TASK_SIGNAL(task, kind, signo)` — право `SCHED`; `signo` 1..=64.
+/// Ставит сигнал в ожидающие. Если он не заблокирован и upcall есть,
+/// ожидание задачи обрывается (как `TASK_INTERRUPT`), а сам сигнал
+/// доставляется на ближайшей безопасной точке: выход из сисколла или
+/// таймерный тик (задержка до тика у бегущего без сисколлов потока).
+/// Возврат: 1 — задача разбужена из парковки, иначе 0.
+pub const SYS_TASK_SIGNAL: usize = 86;
+/// `UPCALL_MASK(how, set)` → прежняя маска: how 0 — установить, 1 —
+/// добавить биты, 2 — снять биты. Снятый бит ожидающего сигнала
+/// доставится на выходе из этого сисколла.
+pub const SYS_UPCALL_MASK: usize = 87;
 /// `CPU_STATS(STATS_MEMORY) -> (rax = свободно, rdx = всего)` — кадры 4К
 /// пользовательского бюджета машины (тот же агрегат без имён).
 pub const STATS_MEMORY: usize = usize::MAX - 1;
@@ -873,6 +900,10 @@ mod tests {
             SYS_IRQ_UNBIND,
             SYS_IRQ_ACK,
             SYS_TASK_INTERRUPT,
+            SYS_THREAD_UPCALL_SET,
+            SYS_UPCALL_RETURN,
+            SYS_TASK_SIGNAL,
+            SYS_UPCALL_MASK,
             SYS_MEM_ALLOC,
             SYS_MEM_MAP,
             SYS_MEM_UNMAP,

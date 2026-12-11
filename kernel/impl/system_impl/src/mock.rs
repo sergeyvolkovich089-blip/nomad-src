@@ -222,6 +222,10 @@ pub(crate) struct MockCtx {
     pub(crate) user_arg0: usize,
     /// Стартовый аргумент rsi (TASK_CTX_REGS).
     pub(crate) user_arg1: usize,
+    /// PLAN 5.3: полный кадр регистров (`load/store_user_regs`).
+    pub(crate) uregs: system_types::upcall::UserRegs,
+    /// `store_user_regs` вызывался (iretq-маршрут).
+    pub(crate) iret: bool,
 }
 
 impl TaskFrame for MockCtx {
@@ -233,6 +237,15 @@ impl TaskFrame for MockCtx {
 
     fn set_tls(&mut self, tls: usize) {
         self.tls = tls;
+    }
+
+    fn load_user_regs(&self) -> system_types::upcall::UserRegs {
+        self.uregs
+    }
+
+    fn store_user_regs(&mut self, regs: &system_types::upcall::UserRegs) {
+        self.uregs = *regs;
+        self.iret = true;
     }
 
     fn set_user_regs(&mut self, entry: usize, user_stack: usize, arg0: usize, arg1: usize) {

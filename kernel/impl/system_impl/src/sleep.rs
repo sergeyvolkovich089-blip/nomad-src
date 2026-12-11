@@ -722,7 +722,7 @@ mod tests {
         // 76 — IPC_CHANNEL_NOTIFY (2026-12-08, wait-any).
         // 79 — POOL_QUERY (2026-12-09); 80/81 — CPU_STATS/AS_CPU_TIME
         // (2026-12-10, учёт нагрузки).
-        for n in [0usize, 84, 85, usize::MAX] {
+        for n in [0usize, 88, 89, usize::MAX] {
             assert_eq!(
                 decode_error(call(&c, n, [0; 6])),
                 Some(code::BAD_SYSCALL),

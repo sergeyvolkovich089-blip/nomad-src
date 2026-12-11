@@ -21,6 +21,7 @@ pub mod unmap;
 
 pub mod task;
 pub mod traits;
+pub mod upcall;
 pub mod userptr;
 
 extern crate alloc;

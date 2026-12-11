@@ -1512,3 +1512,143 @@ fn interrupt_leaves_a_doomed_task_alone_and_loses_to_a_signal() {
     assert!(!latch_of(&c, dtid), "kill сильнее");
     let _ = crate::kill_flow::take_all();
 }
+
+// ---------- PLAN 5.3: upcall / сигналы ----------
+
+/// Разреженная пользовательская память для кадров сигналов.
+#[derive(Default)]
+struct SparseUc {
+    mem: ksync::Mutex<alloc::collections::BTreeMap<usize, u8>>,
+}
+
+impl UserCopy for SparseUc {
+    fn copy_from_user(&self, va: usize, dst: &mut [u8]) -> bool {
+        let m = self.mem.lock();
+        for (i, b) in dst.iter_mut().enumerate() {
+            *b = *m.get(&(va + i)).unwrap_or(&0);
+        }
+        true
+    }
+    fn copy_to_user(&self, va: usize, src: &[u8]) -> bool {
+        let mut m = self.mem.lock();
+        for (i, b) in src.iter().enumerate() {
+            m.insert(va + i, *b);
+        }
+        true
+    }
+}
+
+fn call_sparse(c: &Ctx, uc: &SparseUc, number: usize, args: [usize; 6]) -> usize {
+    let sc = c.env.syscall().with_boot(&[]).with_usercopy(uc);
+    let ctx = c.env.ctx(c.task, c.pid);
+    let mut f = frame(number, args);
+    assert_eq!(
+        sc.dispatch(&ctx, &mut f, &mut c.env.queue.lock()),
+        SyscallFlow::Returned
+    );
+    f.result
+}
+
+fn sig_state(c: &Ctx, tid: system_types::task::TaskId) -> (u64, u64, u64, bool) {
+    let mut out = (0, 0, 0, false);
+    c.env
+        .reg
+        .update_task(tid, |rec| {
+            out = (rec.task.upcall.entry, rec.task.sig_mask, rec.task.sig_pending, rec.task.sig_iret)
+        })
+        .unwrap();
+    out
+}
+
+#[test]
+fn upcall_set_validates_and_unregisters() {
+    let c = setup();
+    let set = |e: usize, b: usize, l: usize| call(&c, abi::SYS_THREAD_UPCALL_SET, [e, b, l, 0, 0, 0]);
+    assert!(decode_error(set(0x402_008, 0, 0)).is_some(), "вход не выровнен");
+    assert!(decode_error(set(0xffff_8000_0000_0000, 0, 0)).is_some(), "вход в ядре");
+    assert!(decode_error(set(0x402_000, 0x6000_0000, 64)).is_some(), "altstack меньше кадров");
+    assert_eq!(set(0x402_000, 0x6000_0000, 0x4000), 0);
+    assert_eq!(sig_state(&c, c.task).0, 0x402_000);
+    assert_eq!(set(0, 0, 0), 0);
+    assert_eq!(sig_state(&c, c.task).0, 0, "регистрация снята");
+}
+
+#[test]
+fn upcall_mask_sets_blocks_and_unblocks() {
+    let c = setup();
+    let m = |how: usize, set: usize| ok(&c, abi::SYS_UPCALL_MASK, [how, set, 0, 0, 0, 0]);
+    assert_eq!(m(0, 0b0110), 0);
+    assert_eq!(m(1, 0b1000), 0b0110, "block добавляет");
+    assert_eq!(m(2, 0b0010), 0b1110, "unblock снимает");
+    assert_eq!(m(0, 0), 0b1100);
+    assert!(decode_error(call(&c, abi::SYS_UPCALL_MASK, [3, 0, 0, 0, 0, 0])).is_some());
+}
+
+#[test]
+fn task_signal_queues_wakes_and_respects_the_mask() {
+    let c = setup_with(8);
+    let victim = spawn_victim(&c, 50);
+    let tid = tid_of(&c, victim);
+    assert_eq!(c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap().id, tid);
+    let sig = |signo: usize| call(&c, abi::SYS_TASK_SIGNAL, [victim, abi::CAP_KIND_OWNED, signo, 0, 0, 0]);
+    assert!(decode_error(sig(0)).is_some() && decode_error(sig(65)).is_some(), "номер 1..=64");
+    // Без upcall сигнал только копится, ожидание не рвётся.
+    let h = ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
+    park_on(&c, tid, qid_of(&c, h));
+    assert_eq!(sig(2), 0);
+    assert!(c.env.reg.blocked_queue(tid).is_some(), "без upcall не будит");
+    assert_eq!(sig_state(&c, tid).2, 0b10);
+    // Регистрируем upcall у жертвы (она — отдельная задача: пишем в запись).
+    c.env.reg.update_task(tid, |rec| {
+        rec.task.upcall = system_types::upcall::UpcallCfg { entry: 0x402_000, alt_base: 0, alt_len: 0 }
+    }).unwrap();
+    // Заблокированный сигнал: бит ожидает, ожидание цело.
+    c.env.reg.update_task(tid, |rec| rec.task.sig_mask = 0b100).unwrap();
+    assert_eq!(sig(3), 0);
+    assert!(c.env.reg.blocked_queue(tid).is_some(), "заблокированный сигнал не рвёт ожидание");
+    assert_eq!(sig_state(&c, tid).2, 0b110);
+    // Открытый сигнал рвёт ожидание (EINTR-бейдж) и остаётся ожидающим.
+    assert_eq!(sig(4), 1);
+    assert!(c.env.reg.blocked_queue(tid).is_none());
+    let popped = c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap();
+    assert_eq!((popped.id, popped.badge), (tid, abi::SLEEP_INTR_BADGE));
+    assert_eq!(sig_state(&c, tid).2, 0b1110);
+    // Без права SCHED — отказ.
+    let weak = ok(&c, abi::SYS_CAP_MINT, [victim, abi::CAP_KIND_OWNED, Rights::READ.bits() as usize, 0, 0, 0]);
+    assert_eq!(
+        decode_error(call(&c, abi::SYS_TASK_SIGNAL, [weak, abi::CAP_KIND_REF, 1, 0, 0, 0])),
+        Some(code::CAP_RIGHTS_MISMATCH)
+    );
+}
+
+#[test]
+fn upcall_return_restores_regs_and_mask_and_rejects_hostile_frames() {
+    use system_types::upcall::{SigFrame, UserRegs, SIGFRAME_SIZE};
+    let c = setup();
+    let uc = SparseUc::default();
+    let put = |addr: usize, f: &SigFrame| {
+        let b = unsafe { core::slice::from_raw_parts(f as *const SigFrame as *const u8, SIGFRAME_SIZE) };
+        assert!(uc.copy_to_user(addr, b));
+    };
+    let regs = UserRegs { rax: 77, rcx: 5, r11: 6, rip: 0x401_000, rsp: 0x7ff0_0000, rflags: 0x246, ..Default::default() };
+    let frame_va = 0x7fef_0000usize;
+    put(frame_va, &SigFrame { old_mask: 0b101, regs, ..Default::default() });
+    // Мок-кадр вызывающего не наблюдает rax — результат syscall = rax кадра.
+    assert_eq!(call_sparse(&c, &uc, abi::SYS_UPCALL_RETURN, [frame_va, 0, 0, 0, 0, 0]), 77);
+    let mut seen = (UserRegs::default(), false, 0u64);
+    c.env.reg.update_task(c.task, |rec| seen = (rec.task.ctx.uregs, rec.task.ctx.iret, rec.task.sig_mask)).unwrap();
+    assert_eq!((seen.0.rip, seen.0.rcx, seen.0.r11, seen.0.rsp), (0x401_000, 5, 6, 0x7ff0_0000));
+    assert!(seen.1, "iretq-маршрут");
+    assert_eq!(seen.2, 0b101, "маска возвращена");
+    assert!(sig_state(&c, c.task).3, "флаг выхода через iretq");
+    // Враждебный кадр: rip в ядре — отказ, ничего не меняется.
+    c.env.reg.update_task(c.task, |rec| { rec.task.sig_iret = false; rec.task.sig_mask = 9 }).unwrap();
+    put(frame_va, &SigFrame { regs: UserRegs { rip: 0xffff_8000_0000_1000, rsp: 0x7ff0_0000, ..regs }, ..Default::default() });
+    let r = call_sparse(&c, &uc, abi::SYS_UPCALL_RETURN, [frame_va, 0, 0, 0, 0, 0]);
+    assert!(decode_error(r).is_some());
+    assert_eq!(sig_state(&c, c.task).1, 9);
+    assert!(!sig_state(&c, c.task).3);
+    // Невыровненный адрес и без usercopy.
+    assert!(decode_error(call_sparse(&c, &uc, abi::SYS_UPCALL_RETURN, [frame_va + 3, 0, 0, 0, 0, 0])).is_some());
+    assert!(decode_error(call(&c, abi::SYS_UPCALL_RETURN, [frame_va, 0, 0, 0, 0, 0])).is_some());
+}

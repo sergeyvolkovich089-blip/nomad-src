@@ -103,6 +103,20 @@ pub trait TaskFrame {
         let _ = rip;
     }
 
+    /// PLAN 5.3: снимок полного пользовательского кадра регистров.
+    /// Для sysret-кадра (`frame_tag == 0`) rcx/r11 синтезируются из
+    /// rip/rflags — так их увидит сам юзер после `syscall`. По умолчанию
+    /// (моки без регистров) — нули.
+    fn load_user_regs(&self) -> crate::upcall::UserRegs {
+        crate::upcall::UserRegs::default()
+    }
+
+    /// PLAN 5.3: записать полный кадр и выбрать iretq-маршрут возврата
+    /// (все GPR, включая rcx/r11, восстанавливаются как есть).
+    fn store_user_regs(&mut self, regs: &crate::upcall::UserRegs) {
+        let _ = regs;
+    }
+
     /// Адрес области FPU-контекста юзера (И11, шаг 11): 0 — кадра нет
     /// (FPU недоступен/заглушка). Kill-путь по нему возвращает кадр
     /// пулу (scrub + free); адрес — обвязочная конвенция ядра (на x86 —

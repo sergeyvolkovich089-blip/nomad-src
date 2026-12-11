@@ -121,6 +121,25 @@ pub fn task_interrupt(task: CapHandle, task_kind: CapKind) -> SysResult {
     syscall2(abi::SYS_TASK_INTERRUPT, task.0, task_kind.to_arg())
 }
 
+/// `THREAD_UPCALL_SET(entry, alt_base, alt_len)`: точка входа сигналов и
+/// исключений ЭТОГО потока (`entry == 0` — снять). Подробности — в
+/// `nomad.h` (раздел «Signals and exceptions»).
+pub fn thread_upcall_set(entry: usize, alt_base: usize, alt_len: usize) -> SysResult {
+    crate::syscall::syscall3(abi::SYS_THREAD_UPCALL_SET, entry, alt_base, alt_len)
+}
+
+/// `TASK_SIGNAL(task, kind, signo)` (право SCHED): поставить сигнал
+/// 1..=64. Ответ: 1 — задача разбужена из ожидания, иначе 0.
+pub fn task_signal(task: CapHandle, task_kind: CapKind, signo: usize) -> SysResult {
+    crate::syscall::syscall3(abi::SYS_TASK_SIGNAL, task.0, task_kind.to_arg(), signo)
+}
+
+/// `UPCALL_MASK(how, set)`: 0 — установить, 1 — добавить, 2 — снять
+/// биты маски; возвращает прежнюю маску.
+pub fn upcall_mask(how: usize, set: u64) -> SysResult {
+    syscall2(abi::SYS_UPCALL_MASK, how, set as usize)
+}
+
 /// `TASK_EXIT_BIND(task, kind, target, target_kind, badge)` — право
 /// `WRITE` на капе задачи: подписка на смерть.
 ///
