@@ -15,7 +15,8 @@
 //! catch handler runs (it may long-jump out; returning resumes the
 //! faulting instruction), anything else — default, ignored, blocked —
 //! ends the process with `128+sig`. Armed at `posix_init_full` and by
-//! every spawned thread's trampoline. ASYNCHRONOUS delivery (a signal
+//! every spawned thread's trampoline. Stand check: `libc/tests/
+//! posix-smoke.c` (NULL store x2 -> handler -> long jump). ASYNCHRONOUS delivery (a signal
 //! into a compute loop) is NOT wired: it needs a re-entrancy guard
 //! around the global state (a handler running mid-libposix-call would
 //! alias it) — the poll-point discipline below stands.

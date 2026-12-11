@@ -263,7 +263,7 @@ fn fs_modules(guest: &str) -> String {
         .flat_map(|(_, _, elf, _, drv)| [*elf, *drv])
         .collect();
     if guest == "a" {
-        items.extend(["libsmoke.so", "dyn-smoke", "dyn-smoke.mf"]);
+        items.extend(["libsmoke.so", "dyn-smoke", "dyn-smoke.mf", "posix-smoke", "posix-smoke.mf"]);
     }
     items.join(",")
 }
@@ -521,6 +521,34 @@ fn build_dyn_smoke(root: &Path, sdk: &Path, target_dir: &Path, fs_dir: &Path) ->
     ]
 }
 
+/// posix-smoke (PLAN 5.3): a C program over libposix (`--posix`), launched
+/// by smoke-auth like dyn-smoke; proves hardware faults arrive as POSIX
+/// signals on a real image.
+fn build_posix_smoke(root: &Path, sdk: &Path, target_dir: &Path) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let driver = sdk.join("bin/nomad-clang");
+    let obj = target_dir.join("posix-smoke.o");
+    let elf = target_dir.join("posix-smoke");
+    run_checked(
+        Command::new(&driver)
+            .args(["compile", "--posix", "-O1", "-Wall", "-Wextra"])
+            .arg(root.join("libc/tests/posix-smoke.c"))
+            .arg("-o")
+            .arg(&obj),
+        "posix-smoke compile",
+    );
+    run_checked(
+        Command::new(&driver).args(["link", "--posix"]).arg(&obj).arg("-o").arg(&elf),
+        "posix-smoke link",
+    );
+    let bytes = trim_elf(&fs::read(&elf).expect("read posix-smoke")).expect("trim posix-smoke");
+    let mut mf = b"<?xml version=\"1.0\"?><app name=\"posix-smoke\"><grant service=\"fs\"/></app>".to_vec();
+    mf.extend([0u8; 64]);
+    vec![
+        ("posix-smoke", "/system/bin/posix-smoke", bytes),
+        ("posix-smoke.mf", "/system/bin/posix-smoke.mf", mf),
+    ]
+}
+
 fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &Path, release: bool, toolchain_smoke: bool, console: bool, dyn_smoke: bool) {
     let fs_dir = images_dir.join("fs");
     fs::create_dir_all(&fs_dir).expect("create the fs dir");
@@ -560,7 +588,9 @@ fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &P
         dev_facts.push(Fact::Str(format!("dev.manifest.{index}"), format!("/system/drv/{elf_name}")));
     }
     if dyn_smoke {
-        for (name, served, bytes) in build_dyn_smoke(root, sdk, target_dir, &fs_dir) {
+        let mut smokes = build_dyn_smoke(root, sdk, target_dir, &fs_dir);
+        smokes.extend(build_posix_smoke(root, sdk, target_dir));
+        for (name, served, bytes) in smokes {
             let n = fs_facts.len() / 2;
             fs::write(fs_dir.join(name), &bytes).expect("write dyn-smoke boot file");
             fs_facts.push(Fact::Str(format!("fs.file.{n}"), served.into()));

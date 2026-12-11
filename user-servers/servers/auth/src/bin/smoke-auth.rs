@@ -226,7 +226,8 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
             false => 5,
         });
     }
-    let dyn_ok = run_dyn_smoke(&tranche, pool_cap, as_cap);
+    let dyn_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/dyn-smoke", b"/system/bin/dyn-smoke.mf", 0)
+        && run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/posix-smoke", b"/system/bin/posix-smoke.mf", 1);
     // 4. The platform epilogue (optional roles): the wall clock's
     //    word on the log, then the power-off — the machine ends the
     //    stand itself instead of the harness's timeout.
@@ -294,6 +295,9 @@ fn run_dyn_smoke(
     tranche: &nomad::tranche::Tranche<'_>,
     pool_cap: u64,
     as_cap: CapHandle,
+    img_path: &[u8],
+    mf_path: &[u8],
+    slot: u64,
 ) -> bool {
     let fs_door = tranche
         .all(nomad::tranche::ROLE_SERVICE)
@@ -306,19 +310,19 @@ fn run_dyn_smoke(
     let (Some(fs_door), Some(exec_door)) = (fs_door, exec_door) else {
         return true;
     };
-    let Some(mut fs_session) = session_to(fs_door, pool_cap, as_cap, FS_RING_VA) else {
+    let Some(mut fs_session) = session_to(fs_door, pool_cap, as_cap, FS_RING_VA + slot * 0x1_0000) else {
         nomad::log::log(b"smoke: dyn-smoke no fs");
         return false;
     };
-    let Some(mut exec_session) = session_to(exec_door, pool_cap, as_cap, EXEC_RING_VA) else {
+    let Some(mut exec_session) = session_to(exec_door, pool_cap, as_cap, EXEC_RING_VA + slot * 0x1_0000) else {
         nomad::log::log(b"smoke: dyn-smoke no exec");
         return false;
     };
-    let Some(img_h) = open_fs_buf(&mut fs_session, pool_cap, as_cap, 0x91, b"/system/bin/dyn-smoke") else {
+    let Some(img_h) = open_fs_buf(&mut fs_session, pool_cap, as_cap, 0x91, img_path) else {
         nomad::log::log(b"smoke: dyn-smoke no img");
         return false;
     };
-    let Some(mf_h) = open_fs_buf(&mut fs_session, pool_cap, as_cap, 0x92, b"/system/bin/dyn-smoke.mf") else {
+    let Some(mf_h) = open_fs_buf(&mut fs_session, pool_cap, as_cap, 0x92, mf_path) else {
         nomad::log::log(b"smoke: dyn-smoke no mf");
         return false;
     };
