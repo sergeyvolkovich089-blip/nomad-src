@@ -800,7 +800,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 rec.task.restart_syscall = true;
             })
             .map_err(SysError::Registry)?;
-        match self.nt.wait_interruptible(self.reg, qid, ctx.cpu, ctx.task) {
+        match self.nt.wait_interruptible_ipc(self.reg, qid, ctx.cpu, ctx.task) {
             Ok(WaitOutcome::Delivered(_word)) => {
                 // Накопленный сигнал: ретрай сейчас, рестарта не будет.
                 self.clear_restart(ctx);

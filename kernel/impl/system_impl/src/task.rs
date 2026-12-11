@@ -583,6 +583,17 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(usize::from(woke.is_some()))
     }
 
+    /// Upcall/маска — собственность владельца потока: код приёмника на
+    /// одолженном воркере менять их не вправе (правка пережила бы
+    /// `WORKER_RETURN`).
+    fn upcall_at_home(&self, ctx: &SyscallCtx<'a>) -> Result<(), SysError> {
+        let mut lent = false;
+        self.reg
+            .update_task(ctx.task, |rec| lent = !rec.task.donations.is_empty())
+            .map_err(SysError::Registry)?;
+        if lent { Err(SysError::Unavailable) } else { Ok(()) }
+    }
+
     /// `THREAD_UPCALL_SET` — см. [`crate::abi::SYS_THREAD_UPCALL_SET`].
     pub fn thread_upcall_set(
         &self,
@@ -598,6 +609,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             return Err(SysError::BadArgument);
         }
         let cfg = if cfg.entry == 0 { Default::default() } else { cfg };
+        self.upcall_at_home(ctx)?;
         self.reg
             .update_task(ctx.task, |rec| rec.task.upcall = cfg)
             .map_err(SysError::Registry)?;
@@ -610,6 +622,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         ctx: &SyscallCtx<'a>,
         args: &[usize; 6],
     ) -> Result<usize, SysError> {
+        self.upcall_at_home(ctx)?;
         let uc = self.usercopy.ok_or(SysError::Unavailable)?;
         let (regs, mask) =
             system_types::upcall::read_frame(args[0] as u64, uc).ok_or(SysError::BadArgument)?;
@@ -617,7 +630,6 @@ impl<'a, A: Arch> Syscall<'a, A> {
             .update_task(ctx.task, |rec| {
                 rec.task.ctx.store_user_regs(&regs);
                 rec.task.sig_mask = mask;
-                rec.task.sig_iret = true;
             })
             .map_err(SysError::Registry)?;
         // rax кадра: диспетчер запишет его как результат (то же значение).
@@ -638,22 +650,16 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
         let object_id = self.resolve_cap_object::<TaskKObj>(ctx, args[0], kind, Rights::SCHED)?;
         let tid = unpack_task_id(object_id).ok_or(SysError::BadCapHandle(args[0]))?;
-        let mut deliverable = false;
         self.reg
             .update_task(tid, |rec| {
-                if rec.task.kill_pending {
-                    return;
+                if !rec.task.kill_pending {
+                    rec.task.sig_pending |= bit;
                 }
-                rec.task.sig_pending |= bit;
-                deliverable = rec.task.upcall.entry != 0 && rec.task.sig_mask & bit == 0;
             })
             .map_err(SysError::Registry)?;
-        if !deliverable {
-            return Ok(0);
-        }
         let woke = self
             .nt
-            .interrupt(self.reg, tid, crate::abi::SLEEP_INTR_BADGE, ctx.cpu, queue)
+            .interrupt_for_signal(self.reg, tid, bit, crate::abi::SLEEP_INTR_BADGE, ctx.cpu, queue)
             .map_err(SysError::Registry)?;
         Ok(usize::from(woke.is_some()))
     }
@@ -668,6 +674,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         if how > 2 {
             return Err(SysError::BadArgument);
         }
+        self.upcall_at_home(ctx)?;
         let mut old = 0;
         self.reg
             .update_task(ctx.task, |rec| {

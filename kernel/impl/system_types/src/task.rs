@@ -189,11 +189,10 @@ pub struct Task<A: Arch> {
 
     /// PLAN 5.3 (2026-12-11): upcall потока — точка входа/альтернативный
     /// стек (`THREAD_UPCALL_SET`), маска и ожидающие сигналы (бит =
-    /// сигнал `n+1`), флаг «кадр переписан — вернуться через iretq».
+    /// сигнал `n+1`).
     pub upcall: crate::upcall::UpcallCfg,
     pub sig_mask: u64,
     pub sig_pending: u64,
-    pub sig_iret: bool,
 
     /// Шаг 23 (URPC): стек донатов воркера. Пуст — воркер исполняется в
     /// своём процессе; непуст — воркер «одолжен» чужим адресным
@@ -323,7 +322,6 @@ impl<A: Arch> Task<A> {
             upcall: crate::upcall::UpcallCfg { entry: 0, alt_base: 0, alt_len: 0 },
             sig_mask: 0,
             sig_pending: 0,
-            sig_iret: false,
             donations: DonationStack::new(),
             ctx: A::Context::default(),
         }
@@ -415,6 +413,17 @@ impl<A: Arch> Task<A> {
             self.state
         );
         self.state = TaskState::Zombie { code };
+    }
+
+    /// Сигналы, которые можно доставить СЕЙЧАС (биты). Пусто, пока
+    /// воркер одолжен чужому процессу: upcall донора — адрес в ЕГО
+    /// пространстве, прыжок туда исполнил бы чужой код с правами
+    /// приёмника. Сигналы ждут возврата домой.
+    pub fn deliverable_signals(&self) -> u64 {
+        if self.upcall.entry == 0 || self.kill_pending || !self.donations.is_empty() {
+            return 0;
+        }
+        self.sig_pending & !self.sig_mask
     }
 
     /// Эффективный процесс исполнения (шаг 23, URPC): вершина стека

@@ -82,7 +82,7 @@ pub fn encodeChunk(msg: []const u8, start: usize, buf: *[CHUNK:0]u16) usize {
             w += 1;
         }
     }
-    buf[CHUNK] = 0; // слот-терминатор
+    buf[w] = 0; // конец ТЕКСТА: иначе консоль печатает хвост прошлого блока
     return i;
 }
 
@@ -115,7 +115,14 @@ test "encodeChunk: чанкование и перевод \\n" {
     try std.testing.expectEqual(@as(u16, '\r'), buf[1]);
     try std.testing.expectEqual(@as(u16, '\n'), buf[2]);
     try std.testing.expectEqual(@as(u16, 'b'), buf[3]);
+    try std.testing.expectEqual(@as(u16, 0), buf[4]);
+
+    // Короткая после длинной: терминатор сразу за текстом, не в конце блока.
+    const long: [CHUNK]u8 = @splat('x');
+    _ = encodeChunk(&long, 0, &buf);
     try std.testing.expectEqual(@as(u16, 0), buf[CHUNK]);
+    _ = encodeChunk("a\nb", 0, &buf);
+    try std.testing.expectEqual(@as(u16, 0), buf[4]);
 
     // '\n' на границе блока: остаётся на следующий проход.
     var msg: [CHUNK]u8 = undefined;

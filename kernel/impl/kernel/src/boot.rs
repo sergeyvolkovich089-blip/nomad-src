@@ -772,7 +772,6 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         upcall: system_types::upcall::UpcallCfg { entry: 0, alt_base: 0, alt_len: 0 },
         sig_mask: 0,
         sig_pending: 0,
-        sig_iret: false,
         donations: system_types::task::DonationStack::new(),
         ctx: arch_x86::Context::default(),
     };

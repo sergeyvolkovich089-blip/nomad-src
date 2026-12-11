@@ -508,7 +508,10 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
         if requeued {
             // SAFETY: ctx — контекст текущей задачи этого CPU (И8/И12):
             // уходим выбором, вернёмся выбранными.
-            unsafe { dispatch_until_switch(cpu, ctx) };
+            unsafe {
+                seal_syscall_frame(ctx);
+                dispatch_until_switch(cpu, ctx);
+            }
         }
         // Иначе состояние изменилось под нами (kill/PI) — сдача
         // пропускается, задача продолжает свой квант (как отказ
@@ -519,10 +522,16 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
     // переписан) или доставка ожидающего сигнала. Оба случая уходят в
     // iretq-эпилог: sysret не умеет произвольные rcx/r11.
     if let Some((tid, _)) = current_task() {
-        if upcall_redirect_at_exit(cpu, tid, ctx) {
-            // SAFETY: ctx — живой кадр текущей задачи этого CPU; кадр
-            // полный (store_user_regs), мы на её kernel-стеке.
-            unsafe { syscall::iretq_epilogue(ctx) };
+        if signal_ready(cpu, tid) {
+            // SAFETY: ctx — живой кадр текущей задачи этого CPU.
+            unsafe { deliver_into_ctx(cpu, tid, ctx) };
+        }
+        // SAFETY: как выше; полный кадр (tag=1) уходит только iretq,
+        // мы на kernel-стеке задачи.
+        unsafe {
+            if (*ctx).frame_tag == 1 {
+                syscall::iretq_epilogue(ctx);
+            }
         }
     }
 
@@ -565,7 +574,8 @@ fn deliver(
     let mut pick: Option<(u64, system_types::upcall::UpcallCfg, u64)> = None;
     let _ = reg.with_task_mut(cpu, tid, |rec| {
         let t = &mut rec.task;
-        if t.upcall.entry == 0 {
+        // Одолженный воркер: вход донора в чужом пространстве недопустим.
+        if t.upcall.entry == 0 || !t.donations.is_empty() {
             return;
         }
         match sync {
@@ -575,8 +585,8 @@ fn deliver(
                 }
             }
             None => {
-                let ready = t.sig_pending & !t.sig_mask;
-                if ready != 0 && !t.kill_pending {
+                let ready = t.deliverable_signals();
+                if ready != 0 {
                     let n = ready.trailing_zeros() as u64;
                     t.sig_pending &= !(1u64 << n);
                     pick = Some((n + 1, t.upcall, t.sig_mask));
@@ -607,8 +617,6 @@ fn deliver(
     };
     let _ = reg.with_task_mut(cpu, tid, |rec| {
         rec.task.sig_mask |= sig_bit(signo);
-        // Прерывание ожидания, которое сопровождало сигнал, доставлено.
-        rec.task.intr_pending = false;
     });
     Some(d.regs)
 }
@@ -637,36 +645,41 @@ pub(crate) fn deliver_sync_fault(
     deliver(cpu, tid, regs, Some((signo, fault_addr, reason)))
 }
 
-/// Выход из сисколла: нужно ли уйти в iretq (кадр переписан
-/// UPCALL_RETURN либо доставлен сигнал). Флаг `sig_iret` читается и
-/// снимается под тем же локом, что и выбор.
-fn upcall_redirect_at_exit(cpu: CpuId, tid: TaskId, ctx: *mut Context) -> bool {
-    let reg = REGISTRY.get().unwrap();
-    let mut iret = false;
-    let mut maybe = false;
-    let _ = reg.with_task_mut(cpu, tid, |rec| {
-        if rec.task.sig_iret {
-            rec.task.sig_iret = false;
-            iret = true;
-        } else {
-            maybe = rec.task.upcall.entry != 0 && rec.task.sig_pending & !rec.task.sig_mask != 0;
-        }
+fn signal_ready(cpu: CpuId, tid: TaskId) -> bool {
+    let mut ready = false;
+    let _ = REGISTRY.get().unwrap().with_task_mut(cpu, tid, |rec| {
+        ready = rec.task.deliverable_signals() != 0;
     });
-    if iret {
-        return true;
-    }
-    if !maybe {
-        return false;
-    }
-    // SAFETY: ctx — кадр текущей задачи этого CPU (контракт безопасной точки).
+    ready
+}
+
+/// Доставить ожидающий сигнал в СОХРАНЁННЫЙ кадр задачи: выход из
+/// сисколла и выбор диспетчера. Вызывать вне локов, с CR3 задачи.
+/// `store_user_regs` ставит `frame_tag = 1` — маршрут iretq.
+///
+/// # Safety
+/// ctx — живой кадр задачи `tid`, её выбрал/исполняет этот CPU.
+unsafe fn deliver_into_ctx(cpu: CpuId, tid: TaskId, ctx: *mut Context) {
+    // SAFETY: контракт.
     let regs = unsafe { (*ctx).load_user_regs() };
-    match deliver_pending(cpu, tid, &regs) {
-        Some(new) => {
-            // SAFETY: тот же кадр; других писателей у исполняющейся задачи нет.
-            unsafe { (*ctx).store_user_regs(&new) };
-            true
-        }
-        None => false,
+    if let Some(new) = deliver_pending(cpu, tid, &regs) {
+        // SAFETY: контракт; других писателей кадра нет.
+        unsafe { (*ctx).store_user_regs(&new) };
+    }
+}
+
+/// Результат сисколла в кадре окончателен, а задача сейчас уйдёт через
+/// планировщик: сделать кадр полным (tag=1). Возобновление — `resume_stub`
+/// (в Rust-кадр свитч НЕ возвращается), и преамбула tag=0 записала бы
+/// поверх rax бейдж; полный кадр она не трогает.
+///
+/// # Safety
+/// ctx — кадр текущей задачи этого CPU.
+unsafe fn seal_syscall_frame(ctx: *mut Context) {
+    // SAFETY: контракт.
+    unsafe {
+        let regs = (*ctx).load_user_regs();
+        (*ctx).store_user_regs(&regs);
     }
 }
 
@@ -849,6 +862,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
     let mut ptr: usize = 0;
     let mut kstack: usize = 0;
     let mut eff: ProcessId = p.proc;
+    let mut sig_ready = false;
     let mut alarm = task_manager::registry::AlarmCookie::NONE;
     // И11: XSAVE уходящей задачи — ЕЁ кадр ещё в GS-слоте (Регистры XMM
     // юзера живы: ядро без SSE их не трогало — любое место до xrstor
@@ -931,6 +945,8 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
                 rec.task.ctx.kstack_top,
             );
         }
+        // Рестарт-задача переисполнит сисколл: сигнал заберёт его выход.
+        sig_ready = !rec.task.restart_syscall && rec.task.deliverable_signals() != 0;
         ptr = &raw mut rec.task.ctx as usize;
         kstack = rec.task.ctx.kstack_top as usize;
     });
@@ -957,6 +973,12 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
         .with_process(eff, |proc| proc.vm().set_as_current())
     {
         fatal_err("PANIC: dispatch: set_as_current: ", &e);
+    }
+    // PLAN 5.3: задача, уходившая через планировщик, возвращается в юзер
+    // мимо выхода из сисколла — её точка доставки здесь.
+    if sig_ready {
+        // SAFETY: ptr — кадр выбранной задачи, CR3 её, локов нет.
+        unsafe { deliver_into_ctx(cpu, p.id, ptr as *mut Context) };
     }
     ptr as *mut Context
 }
@@ -1164,9 +1186,7 @@ pub fn preempt_soon_if_better(q: &mut task_manager::carbon_bridge::RunQueue) {
 /// on carbon's next pick), but switched right here — the syscall frame
 /// is a plain kernel continuation, so no timer round trip and no IRQ
 /// frame: put_prev + the dispatcher, as TASK_YIELD does. The caller
-/// resumes at the syscall epilogue with its own result: the pick's
-/// preamble writes the (noise) badge into rax of a tag-0 frame, so the
-/// result is saved around the switch.
+/// resumes with its own result: see [`seal_syscall_frame`].
 ///
 /// # Safety
 /// ctx — the current task's context on this CPU (И8/И12), IF=0.
@@ -1185,12 +1205,12 @@ unsafe fn preempt_at_syscall_exit(cpu: CpuId, ctx: *mut Context) {
     if !requeued {
         return;
     }
-    // SAFETY: ctx is ours; read before and written after our own switch.
-    let result = unsafe { (*ctx).user_rax };
-    // SAFETY: see the contract — we leave by a pick and come back picked.
-    unsafe { dispatch_until_switch(cpu, ctx) };
-    // SAFETY: picked again: ctx is ours (И1).
-    unsafe { (*ctx).user_rax = result };
+    // SAFETY: ctx is ours (see the contract); the switch does not come
+    // back here — the sealed frame carries the result.
+    unsafe {
+        seal_syscall_frame(ctx);
+        dispatch_until_switch(cpu, ctx);
+    }
 }
 
 /// Вытеснение текущей задачи из таймер-IRQ (п.9).
@@ -1272,7 +1292,7 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame) -> bool {
     let _ = reg.with_task_mut(cpu, tid, |rec| {
         kill_me = rec.task.kill_pending;
         recall_me = rec.task.recall_pending;
-        sig_ready = rec.task.upcall.entry != 0 && rec.task.sig_pending & !rec.task.sig_mask != 0;
+        sig_ready = rec.task.deliverable_signals() != 0;
     });
     if kill_me {
         // Казнь: как фолт — жертва помечена, свитч в idle; kill — в

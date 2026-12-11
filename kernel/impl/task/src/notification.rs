@@ -470,7 +470,7 @@ impl<A: Arch> NotificationTable<A> {
         cpu: CpuId,
         id: TaskId,
     ) -> Result<WaitOutcome, NotifyError> {
-        self.wait_with(reg, qid, cpu, id, false)
+        self.wait_with(reg, qid, cpu, id, false, false)
     }
 
     /// То же, но прерываемое (`TASK_INTERRUPT`): накопленное слово
@@ -485,7 +485,20 @@ impl<A: Arch> NotificationTable<A> {
         cpu: CpuId,
         id: TaskId,
     ) -> Result<WaitOutcome, NotifyError> {
-        self.wait_with(reg, qid, cpu, id, true)
+        self.wait_with(reg, qid, cpu, id, true, true)
+    }
+
+    /// Прерываемое только явным `TASK_INTERRUPT`, не сигналами: парковка
+    /// IPC. Обмен с сервером — протокол; обрыв его посередине сигналом
+    /// оставил бы поздний ответ следующему запросу.
+    pub fn wait_interruptible_ipc(
+        &self,
+        reg: &TaskRegistry<A>,
+        qid: WaitQueueId,
+        cpu: CpuId,
+        id: TaskId,
+    ) -> Result<WaitOutcome, NotifyError> {
+        self.wait_with(reg, qid, cpu, id, true, false)
     }
 
     fn wait_with(
@@ -495,6 +508,7 @@ impl<A: Arch> NotificationTable<A> {
         cpu: CpuId,
         id: TaskId,
         interruptible: bool,
+        by_signals: bool,
     ) -> Result<WaitOutcome, NotifyError> {
         let mut st = self.live(qid)?;
         if st.badge_word != 0 {
@@ -509,6 +523,9 @@ impl<A: Arch> NotificationTable<A> {
         reg.with_task_mut(cpu, id, |rec| {
             if interruptible && rec.task.intr_pending {
                 rec.task.intr_pending = false;
+                interrupted = true;
+            } else if by_signals && rec.task.deliverable_signals() != 0 {
+                // Сигнал пришёл до парковки: не засыпать поверх него.
                 interrupted = true;
             } else if matches!(rec.task.state, TaskState::Running) {
                 rec.task.transition_running_to_blocked(qid);
@@ -572,10 +589,55 @@ impl<A: Arch> NotificationTable<A> {
         let Some((queue, seq, restart)) = parked else {
             return Ok(None);
         };
+        self.unpark(reg, id, queue, seq, restart, intr_badge, local_cpu, local_q)
+    }
+
+    /// Сигнал потоку (`TASK_SIGNAL`): разбудить из SLEEP/FUTEX-парковки.
+    /// Защёлку не взводит (её забрал бы посторонний IPC) и IPC-парковку
+    /// не трогает — см. [`Self::wait_interruptible_ipc`]. Гонку «сигнал
+    /// до парковки» закрывает проверка ожидающих в самой парковке.
+    pub fn interrupt_for_signal(
+        &self,
+        reg: &TaskRegistry<A>,
+        id: TaskId,
+        bit: u64,
+        intr_badge: usize,
+        local_cpu: CpuId,
+        local_q: &mut impl crate::ReadyQueueOps,
+    ) -> Result<Option<TaskId>, RegistryError> {
+        let mut parked: Option<(WaitQueueId, u64)> = None;
+        reg.update_task(id, |rec| {
+            if rec.task.deliverable_signals() & bit == 0 || rec.task.restart_syscall {
+                return;
+            }
+            if let TaskState::Blocked { queue } = rec.task.state {
+                parked = Some((queue, rec.wait_seq));
+            }
+        })?;
+        let Some((queue, seq)) = parked else {
+            return Ok(None);
+        };
+        // Запись ожидания та же (seq) — значит и вид парковки тот же.
+        self.unpark(reg, id, queue, seq, false, intr_badge, local_cpu, local_q)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unpark(
+        &self,
+        reg: &TaskRegistry<A>,
+        id: TaskId,
+        queue: WaitQueueId,
+        seq: u64,
+        restart: bool,
+        intr_badge: usize,
+        local_cpu: CpuId,
+        local_q: &mut impl crate::ReadyQueueOps,
+    ) -> Result<Option<TaskId>, RegistryError> {
         if !self.cancel_wait(reg, id, queue, seq) {
             return Ok(None); // signal/будильник выиграли: защёлка ждёт следующего
         }
         if !restart {
+            // Защёлка (если её взвёл `interrupt`) потрачена этим обрывом.
             let _ = reg.update_task(id, |rec| rec.task.intr_pending = false);
             reg.post_badge(id, intr_badge);
         }

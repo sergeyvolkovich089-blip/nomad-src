@@ -1549,12 +1549,12 @@ fn call_sparse(c: &Ctx, uc: &SparseUc, number: usize, args: [usize; 6]) -> usize
     f.result
 }
 
-fn sig_state(c: &Ctx, tid: system_types::task::TaskId) -> (u64, u64, u64, bool) {
-    let mut out = (0, 0, 0, false);
+fn sig_state(c: &Ctx, tid: system_types::task::TaskId) -> (u64, u64, u64) {
+    let mut out = (0, 0, 0);
     c.env
         .reg
         .update_task(tid, |rec| {
-            out = (rec.task.upcall.entry, rec.task.sig_mask, rec.task.sig_pending, rec.task.sig_iret)
+            out = (rec.task.upcall.entry, rec.task.sig_mask, rec.task.sig_pending)
         })
         .unwrap();
     out
@@ -1570,6 +1570,53 @@ fn upcall_set_validates_and_unregisters() {
     assert_eq!(sig_state(&c, c.task).0, 0x402_000);
     assert_eq!(set(0, 0, 0), 0);
     assert_eq!(sig_state(&c, c.task).0, 0, "регистрация снята");
+}
+
+#[test]
+fn lent_worker_neither_takes_signals_nor_edits_the_upcall() {
+    let c = setup();
+    assert_eq!(call(&c, abi::SYS_THREAD_UPCALL_SET, [0x402_000, 0, 0, 0, 0, 0]), 0);
+    let deliverable = || {
+        let mut d = 0;
+        c.env.reg.update_task(c.task, |rec| {
+            rec.task.sig_pending = 0b1;
+            d = rec.task.deliverable_signals();
+        }).unwrap();
+        d
+    };
+    assert_eq!(deliverable(), 1);
+    c.env.reg.update_task(c.task, |rec| {
+        let saved = rec.task.ctx.save_user_snapshot();
+        let f = system_types::task::DonateFrame { saved, from_proc: c.pid, target_proc: c.pid };
+        assert!(rec.task.donations.push(f).is_ok());
+    }).unwrap();
+    assert_eq!(deliverable(), 0, "сигнал ждёт возврата домой");
+    for (n, a) in [(abi::SYS_THREAD_UPCALL_SET, 0x403_000), (abi::SYS_UPCALL_MASK, 0), (abi::SYS_UPCALL_RETURN, 0x1000)] {
+        assert!(decode_error(call(&c, n, [a, 0, 0, 0, 0, 0])).is_some());
+    }
+    assert_eq!(sig_state(&c, c.task).0, 0x402_000, "вход прежний");
+    c.env.reg.update_task(c.task, |rec| { rec.task.donations.pop(); }).unwrap();
+    assert_eq!(deliverable(), 1);
+}
+
+#[test]
+fn signal_before_the_park_breaks_sleep_but_not_ipc() {
+    use task_manager::notification::WaitOutcome;
+    let c = setup_with(8);
+    let victim = spawn_victim(&c, 50);
+    let tid = tid_of(&c, victim);
+    assert_eq!(c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap().id, tid);
+    c.env.reg.update_task(tid, |rec| {
+        rec.task.upcall = system_types::upcall::UpcallCfg { entry: 0x402_000, alt_base: 0, alt_len: 0 }
+    }).unwrap();
+    // Бегущая задача: будить некого, защёлка TASK_INTERRUPT не взведена.
+    assert_eq!(ok(&c, abi::SYS_TASK_SIGNAL, [victim, abi::CAP_KIND_OWNED, 2, 0, 0, 0]), 0);
+    assert!(!latch_of(&c, tid));
+    let q = qid_of(&c, ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]));
+    assert!(matches!(
+        c.env.nt.wait_interruptible(&c.env.reg, q, c.env.me, tid), Ok(WaitOutcome::Interrupted)));
+    assert!(matches!(
+        c.env.nt.wait_interruptible_ipc(&c.env.reg, q, c.env.me, tid), Ok(WaitOutcome::Parked)));
 }
 
 #[test]
@@ -1639,14 +1686,12 @@ fn upcall_return_restores_regs_and_mask_and_rejects_hostile_frames() {
     assert_eq!((seen.0.rip, seen.0.rcx, seen.0.r11, seen.0.rsp), (0x401_000, 5, 6, 0x7ff0_0000));
     assert!(seen.1, "iretq-маршрут");
     assert_eq!(seen.2, 0b101, "маска возвращена");
-    assert!(sig_state(&c, c.task).3, "флаг выхода через iretq");
     // Враждебный кадр: rip в ядре — отказ, ничего не меняется.
-    c.env.reg.update_task(c.task, |rec| { rec.task.sig_iret = false; rec.task.sig_mask = 9 }).unwrap();
+    c.env.reg.update_task(c.task, |rec| rec.task.sig_mask = 9).unwrap();
     put(frame_va, &SigFrame { regs: UserRegs { rip: 0xffff_8000_0000_1000, rsp: 0x7ff0_0000, ..regs }, ..Default::default() });
     let r = call_sparse(&c, &uc, abi::SYS_UPCALL_RETURN, [frame_va, 0, 0, 0, 0, 0]);
     assert!(decode_error(r).is_some());
     assert_eq!(sig_state(&c, c.task).1, 9);
-    assert!(!sig_state(&c, c.task).3);
     // Невыровненный адрес и без usercopy.
     assert!(decode_error(call_sparse(&c, &uc, abi::SYS_UPCALL_RETURN, [frame_va + 3, 0, 0, 0, 0, 0])).is_some());
     assert!(decode_error(call(&c, abi::SYS_UPCALL_RETURN, [frame_va, 0, 0, 0, 0, 0])).is_some());
