@@ -2343,6 +2343,12 @@ unsafe extern "C" fn posix_thread_trampoline(tls: usize, _zero: usize) -> ! {
     // SAFETY: the fn word was stored from a live `extern "C" fn` by
     // the creating thread — the same type's own round trip.
     let f: extern "C" fn(usize) -> usize = unsafe { core::mem::transmute(f) };
+    // PLAN 5.3: this thread's own upcall + alt stack (32 KiB, owned
+    // for the thread's life — the leak is the thread's exit cost).
+    {
+        let alt = alloc::boxed::Box::leak(alloc::vec![0u8; 32768].into_boxed_slice());
+        crate::real::c::arm_thread_upcall(alt.as_mut_ptr() as usize, alt.len());
+    }
     let retval = f(arg);
     crate::real::c::posix_pthread_exit(retval)
 }
@@ -2998,6 +3004,8 @@ pub mod c {
             // retry discipline).
             let _ = posix.refresh_dev();
             *slot = Some(posix);
+            // PLAN 5.3: faults become signals on the main thread.
+            arm_thread_upcall(MAIN_UPCALL_STACK.0.get() as usize, 65536);
             set_errno(0);
             0
         }
@@ -3015,6 +3023,53 @@ pub mod c {
             .map(|i| i + 1)
             .unwrap_or(bound);
         bytes[..end.min(bound)].to_vec()
+    }
+
+    // -- the thread upcall (PLAN 5.3): hardware faults as signals ----------
+
+    /// The alternate stack the upcall runs on (the faulting stack may
+    /// be the overflowed one): 64 KiB for the main thread; spawned
+    /// threads get their own (see `arm_thread_upcall`).
+    #[repr(align(16))]
+    struct UpcallStack(core::cell::UnsafeCell<[u8; 65536]>);
+    // SAFETY: handed to the kernel as the main thread's alt stack only.
+    unsafe impl Sync for UpcallStack {}
+    static MAIN_UPCALL_STACK: UpcallStack = UpcallStack(core::cell::UnsafeCell::new([0; 65536]));
+
+    /// The upcall entry: the kernel calls it as `entry(signo, frame,
+    /// fault_addr)` on the alt stack with the faulting thread's whole
+    /// register state in `frame`. A synchronous fault (SIGSEGV/SIGILL/
+    /// SIGFPE/SIGBUS/SIGTRAP) goes to the broker: a catch handler runs
+    /// right here (it may long-jump out; the kernel mask is released
+    /// first so that leaving without returning never wedges delivery),
+    /// anything else ends the process with `128+sig`. Returning
+    /// resumes the faulting instruction through `UPCALL_RETURN`.
+    #[unsafe(no_mangle)]
+    #[inline(never)]
+    pub extern "C" fn posix_upcall_entry(signo: u64, frame: *mut nomad::task::SigFrame, _addr: u64) -> ! {
+        // The libposix broker is the authority on blocking: release the
+        // kernel's per-signal block at once (see the doc above).
+        // SAFETY: the frame is the kernel's, on our alt stack.
+        let old_mask = unsafe { (*frame).old_mask };
+        let _ = nomad::task::upcall_mask(0, old_mask);
+        let sig = signo as i32;
+        match state() {
+            Ok(st) => match st.fault_signal(sig) {
+                crate::signal::FaultOutcome::Ran => {}
+                crate::signal::FaultOutcome::Die(s) => nomad::task::task_exit(128 + s as usize),
+            },
+            Err(_) => nomad::task::task_exit(128 + sig as usize),
+        }
+        let _ = nomad::task::upcall_return(frame);
+        // UPCALL_RETURN refused (a hostile/garbled frame): nothing sane to resume.
+        nomad::task::task_exit(128 + sig as usize)
+    }
+
+    /// Registers the calling thread's upcall on `alt` (base, len); a
+    /// kernel without the upcall word (older image) refuses and the
+    /// thread keeps the old behavior (a fault kills it).
+    pub fn arm_thread_upcall(alt_base: usize, alt_len: usize) {
+        let _ = nomad::task::thread_upcall_set(posix_upcall_entry as *const () as usize, alt_base, alt_len);
     }
 
     // -- the locks (the threads round's own words) ----------------------

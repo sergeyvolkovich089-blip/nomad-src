@@ -128,6 +128,37 @@ pub fn thread_upcall_set(entry: usize, alt_base: usize, alt_len: usize) -> SysRe
     crate::syscall::syscall3(abi::SYS_THREAD_UPCALL_SET, entry, alt_base, alt_len)
 }
 
+/// Регистры потока в кадре сигнала (порядок = `nomad_user_regs`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UserRegs {
+    pub rax: u64, pub rcx: u64, pub rdx: u64, pub rbx: u64, pub rbp: u64,
+    pub rsi: u64, pub rdi: u64, pub r8: u64, pub r9: u64, pub r10: u64,
+    pub r11: u64, pub r12: u64, pub r13: u64, pub r14: u64, pub r15: u64,
+    pub rip: u64, pub rsp: u64, pub rflags: u64,
+}
+
+/// Кадр сигнала на стеке потока (`nomad_sigframe`): сюда ядро кладёт
+/// состояние перед входом в upcall.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SigFrame {
+    pub signo: u64,
+    /// CR2 для #PF, иначе 0.
+    pub fault_addr: u64,
+    /// Маска до входа; `upcall_return` вернёт её.
+    pub old_mask: u64,
+    /// Младшие 32 бита — вектор x86 (0xFFFF_FFFF — асинхронный сигнал).
+    pub reason: u64,
+    pub regs: UserRegs,
+}
+
+/// `UPCALL_RETURN(frame)`: восстановить регистры и маску из кадра. При
+/// успехе не возвращается.
+pub fn upcall_return(frame: *const SigFrame) -> SysResult {
+    crate::syscall::syscall1(abi::SYS_UPCALL_RETURN, frame as usize)
+}
+
 /// `TASK_SIGNAL(task, kind, signo)` (право SCHED): поставить сигнал
 /// 1..=64. Ответ: 1 — задача разбужена из ожидания, иначе 0.
 pub fn task_signal(task: CapHandle, task_kind: CapKind, signo: usize) -> SysResult {

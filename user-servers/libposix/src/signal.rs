@@ -6,6 +6,20 @@
 //! the /dev and /proc emulations took. One library, one process, one
 //! broker; no new servers, no kernel changes.
 //!
+//! ## Hardware faults (PLAN 5.3, 2026-12-11)
+//!
+//! The kernel now has a thread upcall (`THREAD_UPCALL_SET`): a
+//! synchronous fault (`SIGSEGV`/`SIGILL`/`SIGFPE`/`SIGBUS`/`SIGTRAP`)
+//! enters `real::c::posix_upcall_entry` on an alternate stack, and the
+//! broker delivers it AT ONCE ([`SignalBroker::deliver_fault`]): a
+//! catch handler runs (it may long-jump out; returning resumes the
+//! faulting instruction), anything else — default, ignored, blocked —
+//! ends the process with `128+sig`. Armed at `posix_init_full` and by
+//! every spawned thread's trampoline. ASYNCHRONOUS delivery (a signal
+//! into a compute loop) is NOT wired: it needs a re-entrancy guard
+//! around the global state (a handler running mid-libposix-call would
+//! alias it) — the poll-point discipline below stands.
+//!
 //! ## The delivery discipline (the v9's own word)
 //!
 //! There is no asynchronous preemption a library can perform on
@@ -481,6 +495,51 @@ impl SignalBroker {
     }
 }
 
+/// The synchronous-fault word's outcome (PLAN 5.3: the thread upcall
+/// hands the broker a hardware fault as `SIGSEGV`/`SIGILL`/`SIGFPE`/
+/// `SIGBUS`/`SIGTRAP`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultOutcome {
+    /// The catch handler ran and returned (the caller resumes the
+    /// faulting instruction — POSIX's own undefined-but-classic word —
+    /// unless the handler left through a long jump).
+    Ran,
+    /// No handler, ignored or blocked: a synchronous fault cannot be
+    /// ignored (POSIX: undefined) — the process dies with `128+sig`.
+    Die(i32),
+}
+
+impl SignalBroker {
+    /// Deliver a synchronous fault signal RIGHT NOW (never queued — the
+    /// faulting instruction cannot proceed). A blocked or ignored or
+    /// default action is fatal: re-executing the instruction would
+    /// fault forever.
+    pub fn deliver_fault(&mut self, sig: i32) -> FaultOutcome {
+        if !(1..=SIG_WALL).contains(&sig) || self.blocked.has(sig) {
+            return FaultOutcome::Die(sig);
+        }
+        let act = self.actions[sig as usize];
+        match act.handler {
+            SigHandler::Catch(h) => {
+                if act.flags & SA_RESETHAND != 0 {
+                    self.actions[sig as usize] = Sigaction::new();
+                }
+                let was = self.blocked;
+                self.blocked = was.union(act.mask);
+                if act.flags & SA_NODEFER == 0 {
+                    self.blocked.add(sig);
+                }
+                self.blocked.del(SIGKILL);
+                self.blocked.del(19);
+                h(sig);
+                self.blocked = was;
+                FaultOutcome::Ran
+            }
+            _ => FaultOutcome::Die(sig),
+        }
+    }
+}
+
 impl Default for SignalBroker {
     fn default() -> Self {
         Self::new()
@@ -631,5 +690,27 @@ mod tests {
         a.del(SIGINT);
         assert!(a.iter().is_empty());
         assert_eq!(Sigset::from_bits(0xFFFF_FFFF).bits(), 0x7FFF_FFFF);
+    }
+
+    /// PLAN 5.3: a hardware fault delivers at once to a catch handler,
+    /// and is fatal when blocked, ignored or defaulted.
+    #[test]
+    fn a_fault_is_delivered_now_or_kills() {
+        let mut b = SignalBroker::new();
+        assert_eq!(b.deliver_fault(SIGSEGV), FaultOutcome::Die(SIGSEGV), "default: die");
+        b.set_action(SIGSEGV, Sigaction { handler: SigHandler::Catch(mark), mask: Sigset::empty(), flags: 0 }).unwrap();
+        RAN.store(-1, Ordering::Relaxed);
+        assert_eq!(b.deliver_fault(SIGSEGV), FaultOutcome::Ran);
+        assert_eq!(RAN.load(Ordering::Relaxed), SIGSEGV);
+        assert!(!b.blocked_set().has(SIGSEGV), "mask restored after the handler");
+        // Blocked in the broker: re-executing would fault forever -> die.
+        let mut m = Sigset::empty();
+        m.add(SIGSEGV);
+        b.set_mask(0, Some(&m), None).unwrap();
+        assert_eq!(b.deliver_fault(SIGSEGV), FaultOutcome::Die(SIGSEGV));
+        b.set_mask(1, Some(&m), None).unwrap();
+        b.set_action(SIGILL, Sigaction { handler: SigHandler::Ignore, mask: Sigset::empty(), flags: 0 }).unwrap();
+        assert_eq!(b.deliver_fault(SIGILL), FaultOutcome::Die(SIGILL), "a fault cannot be ignored");
+        assert_eq!(b.deliver_fault(0), FaultOutcome::Die(0));
     }
 }

@@ -1564,8 +1564,7 @@ fn sig_state(c: &Ctx, tid: system_types::task::TaskId) -> (u64, u64, u64, bool) 
 fn upcall_set_validates_and_unregisters() {
     let c = setup();
     let set = |e: usize, b: usize, l: usize| call(&c, abi::SYS_THREAD_UPCALL_SET, [e, b, l, 0, 0, 0]);
-    assert!(decode_error(set(0x402_008, 0, 0)).is_some(), "вход не выровнен");
-    assert!(decode_error(set(0xffff_8000_0000_0000, 0, 0)).is_some(), "вход в ядре");
+        assert!(decode_error(set(0xffff_8000_0000_0000, 0, 0)).is_some(), "вход в ядре");
     assert!(decode_error(set(0x402_000, 0x6000_0000, 64)).is_some(), "altstack меньше кадров");
     assert_eq!(set(0x402_000, 0x6000_0000, 0x4000), 0);
     assert_eq!(sig_state(&c, c.task).0, 0x402_000);

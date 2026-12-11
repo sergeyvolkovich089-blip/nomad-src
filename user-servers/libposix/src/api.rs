@@ -2562,6 +2562,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         self.signals.pending()
     }
 
+    /// A hardware fault as a signal (PLAN 5.3, the thread upcall's own
+    /// word): delivered at once through the broker. See
+    /// [`crate::signal::FaultOutcome`].
+    pub fn fault_signal(&mut self, sig: i32) -> crate::signal::FaultOutcome {
+        self.signals.deliver_fault(sig)
+    }
+
     /// The explicit poll point — a program's own pump word (the same
     /// border every blocking-shaped call crosses). `true` = a catch
     /// handler ran.

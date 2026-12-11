@@ -153,7 +153,8 @@ Nomad — нативная capability-ОС с моделью боксов (в д
   - [ ] Удалить мёртвое поле `Sock.stream`, поддержать `SOCK_NONBLOCK`/`SOCK_CLOEXEC` в `socket()`, `port == 0` в `bind_port`, `EAGAIN`/ожидание при полном TX-буфере в `posix_sendto`, не вызывать `stream_connect_pending` на UDP, добавить `shutdown()` и `getsockopt(SO_ERROR)`.
   - [ ] Добавить `posix_getaddrinfo` / `getaddrinfo` / `freeaddrinfo` поверх `NS_OP_DNS_*`.
   - [ ] Подключить `posix_link` в `libposix/c/names.c:137-141` (`EXDEV` между бэкендами, `EPERM` для каталогов) и `mount`/`umount` поверх `FS_OP_MOUNT`/`UMOUNT`.
-- [ ] **B.3 Сигналы и процессы в POSIX-боксе:**
+- [~] **B.3 Сигналы и процессы в POSIX-боксе:**
+  - [x] *(2026-12-11, синхронные: `posix_upcall_entry` — SIGSEGV/SIGILL/SIGFPE/SIGBUS/SIGTRAP в брокер немедленно, catch-обработчик на altstack, иначе exit(128+sig); армится в `posix_init_full` и в трамплине потоков; асинхронная доставка в compute-цикл НЕ подключена — нужен guard реентерабельности глобального состояния + `TASK_SIGNAL` из srv-exec; на QEMU путь libposix не прогнан — нет бинарника с libposix в образе.)*
   - [ ] Привязать `self.door` к локальному `SyncKObj` через `IPC_CHANNEL_NOTIFY` + `sleep_wait_until` (убрать busy-loop в `pause`/`nanosleep`/`poll`), использовать `SYS_TASK_INTERRUPT` (`EINTR`/`SA_RESTART`); синхронные сигналы (`SIGSEGV`/`SIGILL`/`SIGFPE`) и асинхронные (`kill`, `SIGALRM`, Ctrl-C на бегущем потоке) — только поверх upcall из 5.3 (`FAULT_BIND`-помощник не годится: нет возврата в прерванный код).
   - [ ] Зафиксировать честный отказ `fork()` → `ENOSYS` вместо эмуляции перезапуска `argv[0]` и довести `posix_spawn` + `fd_map` (файлы, пайпы, сокеты, `CLOEXEC`).
 

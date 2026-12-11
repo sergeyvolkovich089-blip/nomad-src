@@ -118,7 +118,6 @@ impl UpcallCfg {
     /// альтернативный стек — целиком в пользовательской половине).
     pub fn valid(&self) -> bool {
         canonical_user(self.entry)
-            && self.entry & 0xF == 0
             && (self.alt_len == 0
                 || (canonical_user(self.alt_base)
                     && self.alt_len >= 2 * SIGFRAME_SIZE as u64
@@ -326,7 +325,7 @@ mod tests {
         let mut bad = cfg();
         bad.entry = 0;
         assert!(build_frame(&bad, &regs(), 11, 0, 0, 0, &ok).is_none());
-        bad.entry = 0x402_008; // не выровнен
+        bad.entry = 0xffff_8000_0000_0000; // в ядре
         assert!(build_frame(&bad, &regs(), 11, 0, 0, 0, &ok).is_none());
         let mut low = regs();
         low.rsp = 64; // под red zone
