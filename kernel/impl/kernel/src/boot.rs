@@ -770,8 +770,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         restart_syscall: false,
         intr_pending: false,
         upcall: system_types::upcall::UpcallCfg { entry: 0, alt_base: 0, alt_len: 0 },
-        sig_mask: 0,
-        sig_pending: 0,
+        kick_pending: false,
+        upcall_blocked: false,
         donations: system_types::task::DonationStack::new(),
         ctx: arch_x86::Context::default(),
     };
@@ -1668,8 +1668,8 @@ fn on_user_fault(vector: u32, errcode: u64, rip: u64, cr2: u64, frame: &arch_x86
     let reg = REGISTRY.get().unwrap();
     let cpu = crate::dispatcher::current_cpu();
     // PLAN 5.3: у потока есть upcall — фолт уходит в обработчик
-    // (кадр сигнала на стеке/altstack), поток продолжает исполняться.
-    // Нет upcall, сигнал заблокирован или стек не пишется — прежний путь.
+    // (кадр на стеке/altstack), поток продолжает исполняться.
+    // Нет upcall, поток уже в обработчике или стек не пишется — прежний путь.
     {
         let regs = system_types::upcall::UserRegs {
             rax: frame.rax, rcx: frame.rcx, rdx: frame.rdx, rbx: frame.rbx,

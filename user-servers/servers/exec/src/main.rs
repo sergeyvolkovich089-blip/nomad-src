@@ -853,11 +853,7 @@ impl LaunchSeam for RealSeam {
         if let Some(ctx) = tasks::ctx_of(proc) {
             // Best effort: the door word is queued already, the app
             // reads it at its next poll point at the latest.
-            let _ = task::task_signal(
-                nomad::caps::handle_of(ctx as u64),
-                CapKind::Owned,
-                permabi::PM_SIGNAL_DOORBELL as usize,
-            );
+            let _ = task::task_kick(nomad::caps::handle_of(ctx as u64), CapKind::Owned);
         }
     }
 

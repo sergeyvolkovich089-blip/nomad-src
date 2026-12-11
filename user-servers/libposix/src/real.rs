@@ -3067,27 +3067,26 @@ pub mod c {
     unsafe impl Sync for UpcallStack {}
     static MAIN_UPCALL_STACK: UpcallStack = UpcallStack(core::cell::UnsafeCell::new([0; 65536]));
 
-    /// The upcall entry: the kernel calls it as `entry(signo, frame,
+    /// The upcall entry: the kernel calls it as `entry(reason, frame,
     /// fault_addr)` on the alt stack with the faulting thread's whole
     /// register state in `frame`. A synchronous fault (SIGSEGV/SIGILL/
     /// SIGFPE/SIGBUS/SIGTRAP) goes to the broker: a catch handler runs
-    /// right here (it may long-jump out; the kernel mask is released
+    /// right here (it may long-jump out; the kernel's block is lifted
     /// first so that leaving without returning never wedges delivery),
     /// anything else ends the process with `128+sig`. Returning
     /// resumes the faulting instruction through `UPCALL_RETURN`.
     #[unsafe(no_mangle)]
-    extern "C" fn posix_upcall_body(signo: u64, frame: *mut nomad::task::SigFrame) {
-        // The libposix broker is the authority on blocking: release the
-        // kernel's per-signal block at once (see the doc above).
-        // SAFETY: the frame is the kernel's, on our alt stack.
-        let old_mask = unsafe { (*frame).old_mask };
-        let _ = nomad::task::upcall_mask(0, old_mask);
-        if signo == PM_DOORBELL_SIGNO {
+    extern "C" fn posix_upcall_body(reason: u64, frame: *mut nomad::task::UpcallFrame) {
+        let vector = reason & 0xFFFF_FFFF;
+        if vector == nomad::task::UPCALL_KICK {
             // SAFETY: the frame is the kernel's, on our alt stack.
             unsafe { async_doorbell(frame) };
-            return;
+            return; // UPCALL_RETURN lifts the block
         }
-        let sig = signo as i32;
+        // The handler may never return (a long jump): lift the kernel's
+        // block now, the broker is the authority on masks.
+        let _ = nomad::task::upcall_block(false);
+        let sig = crate::signal::signal_of_vector(vector as u32);
         match state() {
             Ok(mut st) => match st.fault_signal(sig) {
                 crate::signal::FaultOutcome::Ran => {}
@@ -3130,9 +3129,6 @@ pub mod c {
         ret = const nomad::abi::SYS_UPCALL_RETURN,
     );
 
-    /// The manager's doorbell signal (`permabi::PM_SIGNAL_DOORBELL`).
-    const PM_DOORBELL_SIGNO: u64 = 64;
-
     /// The asynchronous word: a door word / pending signal is waiting.
     /// When NO libposix call is in flight on the interrupted thread
     /// (the state is not borrowed), the thread is redirected into
@@ -3144,7 +3140,7 @@ pub mod c {
     ///
     /// # Safety
     /// `frame` is the kernel's frame for this very upcall.
-    unsafe fn async_doorbell(frame: *mut nomad::task::SigFrame) {
+    unsafe fn async_doorbell(frame: *mut nomad::task::UpcallFrame) {
         use core::sync::atomic::Ordering::*;
         let regs = unsafe { &mut (*frame).regs };
         let sp = regs.rsp as usize;

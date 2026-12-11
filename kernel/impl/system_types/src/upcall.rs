@@ -1,9 +1,9 @@
-//! Доставка сигналов и исключений в поток (PLAN 5.3, 2026-12-11).
+//! Доставка исключений и толчков в поток (PLAN 5.3, 2026-12-11).
 //!
 //! Ядро не знает POSIX и не знает SEH: оно кладёт на пользовательский
-//! стек потока кадр [`SigFrame`] и передаёт управление зарегистрированной
+//! стек потока кадр [`UpcallFrame`] и передаёт управление зарегистрированной
 //! точке входа (`THREAD_UPCALL_SET`). Возврат — `UPCALL_RETURN(frame)`,
-//! который восстанавливает регистры и маску из кадра (его можно править:
+//! который восстанавливает регистры и блокировку из кадра (его можно править:
 //! так делают `siglongjmp`, `SetThreadContext`, «починить и продолжить»).
 //!
 //! Этот модуль — чистая логика над [`UserRegs`] и [`UserCopy`]: её
@@ -23,35 +23,6 @@ pub const USER_TOP: u64 = 1 << 47;
 pub const USER_RFLAGS_MASK: u64 = 0x0CD5;
 /// RFLAGS потока, входящего в обработчик: IF=1, бит 1 всегда 1, DF=0.
 pub const ENTRY_RFLAGS: u64 = 0x202;
-
-/// Номера «сигналов», которые ядро выбирает само для синхронных
-/// исключений (нумерация POSIX; для SEH-бокса слово причины в кадре —
-/// вектор и код ошибки — первичнее).
-pub const SIG_ILL: u64 = 4;
-pub const SIG_TRAP: u64 = 5;
-pub const SIG_BUS: u64 = 7;
-pub const SIG_FPE: u64 = 8;
-pub const SIG_SEGV: u64 = 11;
-
-/// Сигнал синхронного фолта по вектору исключения x86.
-pub fn signo_for_vector(vector: u32) -> u64 {
-    match vector {
-        0 | 16 | 19 => SIG_FPE,
-        1 | 3 => SIG_TRAP,
-        6 => SIG_ILL,
-        17 => SIG_BUS,
-        _ => SIG_SEGV,
-    }
-}
-
-/// Бит сигнала `signo` (1..=64) в масках; 0 — номер недопустим.
-pub fn sig_bit(signo: u64) -> u64 {
-    if (1..=64).contains(&signo) {
-        1u64 << (signo - 1)
-    } else {
-        0
-    }
-}
 
 /// Полный пользовательский кадр регистров, не зависящий от архитектуры
 /// ядра (x86-64 поля; другие архитектуры отображают свои).
@@ -78,27 +49,27 @@ pub struct UserRegs {
     pub rflags: u64,
 }
 
-/// Кадр сигнала на пользовательском стеке. ABI: `nomad.h`
-/// (`nomad_sigframe`), libposix строит на нём `ucontext`.
+/// Кадр upcall на пользовательском стеке. ABI: `nomad.h`
+/// (`nomad_upcall_frame`), libposix строит на нём `ucontext`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SigFrame {
-    /// Номер сигнала.
-    pub signo: u64,
+pub struct UpcallFrame {
+    /// Причина: младшие 32 бита — вектор исключения (0xFFFF_FFFF —
+    /// толчок `TASK_KICK`), старшие — код ошибки фолта.
+    pub reason: u64,
     /// Адрес фолта (CR2 для #PF; иначе 0).
     pub fault_addr: u64,
-    /// Маска ДО входа в обработчик — `UPCALL_RETURN` вернёт её.
-    pub old_mask: u64,
-    /// Причина: младшие 32 бита — вектор исключения (0xFFFF_FFFF для
-    /// асинхронного сигнала), старшие — код ошибки фолта.
-    pub reason: u64,
+    /// Блокировка ДО входа (0/1) — `UPCALL_RETURN` вернёт её.
+    pub blocked: u64,
+    /// Выравнивание кадра; нуль.
+    pub reserved: u64,
     pub regs: UserRegs,
 }
 
-/// Размер кадра сигнала на стеке.
-pub const SIGFRAME_SIZE: usize = core::mem::size_of::<SigFrame>();
-/// Слово причины асинхронного сигнала.
-pub const REASON_ASYNC: u64 = 0xFFFF_FFFF;
+/// Размер кадра на стеке.
+pub const UPCALL_FRAME_SIZE: usize = core::mem::size_of::<UpcallFrame>();
+/// Слово причины толчка.
+pub const REASON_KICK: u64 = 0xFFFF_FFFF;
 
 /// Конфигурация upcall потока: точка входа и альтернативный стек.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,7 +91,7 @@ impl UpcallCfg {
         canonical_user(self.entry)
             && (self.alt_len == 0
                 || (canonical_user(self.alt_base)
-                    && self.alt_len >= 2 * SIGFRAME_SIZE as u64
+                    && self.alt_len >= 2 * UPCALL_FRAME_SIZE as u64
                     && self
                         .alt_base
                         .checked_add(self.alt_len)
@@ -132,7 +103,7 @@ impl UpcallCfg {
     }
 }
 
-/// Результат сборки кадра сигнала.
+/// Результат сборки кадра.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delivered {
     /// Регистры потока на входе в обработчик.
@@ -141,21 +112,20 @@ pub struct Delivered {
     pub frame_addr: u64,
 }
 
-/// Собрать кадр сигнала на стеке потока и вернуть регистры входа в
+/// Собрать кадр на стеке потока и вернуть регистры входа в
 /// обработчик. `None` — записать кадр не удалось (стек не отображён,
 /// read-only, переполнен): вызывающий откатывается на прежний путь
 /// (fault-bind/kill). Частичная запись безвредна — она ниже rsp.
 ///
-/// Соглашение входа: rdi = signo, rsi = адрес кадра, rdx = fault_addr;
+/// Соглашение входа: rdi = причина, rsi = адрес кадра, rdx = fault_addr;
 /// rsp выровнен как при `call` (rsp % 16 == 8), по [rsp] — адрес
 /// возврата 0: обработчик не возвращается, а зовёт `UPCALL_RETURN`.
 pub fn build_frame(
     cfg: &UpcallCfg,
     regs: &UserRegs,
-    signo: u64,
     fault_addr: u64,
     reason: u64,
-    old_mask: u64,
+    blocked: bool,
     uc: &dyn UserCopy,
 ) -> Option<Delivered> {
     if !cfg.valid() {
@@ -168,22 +138,22 @@ pub fn build_frame(
     } else {
         regs.rsp.checked_sub(RED_ZONE)?
     };
-    let frame_addr = top.checked_sub(SIGFRAME_SIZE as u64)? & !0xF;
+    let frame_addr = top.checked_sub(UPCALL_FRAME_SIZE as u64)? & !0xF;
     let sp = frame_addr.checked_sub(8)?;
     let floor = if cfg.on_alt_stack(regs.rsp) { cfg.alt_base } else { 0 };
-    if sp <= floor || !canonical_user(sp) || sp.checked_add(8 + SIGFRAME_SIZE as u64)? > USER_TOP {
+    if sp <= floor || !canonical_user(sp) || sp.checked_add(8 + UPCALL_FRAME_SIZE as u64)? > USER_TOP {
         return None;
     }
-    let frame = SigFrame {
-        signo,
-        fault_addr,
-        old_mask,
+    let frame = UpcallFrame {
         reason,
+        fault_addr,
+        blocked: u64::from(blocked),
+        reserved: 0,
         regs: *regs,
     };
-    // SAFETY: SigFrame — repr(C) из u64-полей без padding.
+    // SAFETY: UpcallFrame — repr(C) из u64-полей без padding.
     let bytes = unsafe {
-        core::slice::from_raw_parts(&frame as *const SigFrame as *const u8, SIGFRAME_SIZE)
+        core::slice::from_raw_parts(&frame as *const UpcallFrame as *const u8, UPCALL_FRAME_SIZE)
     };
     if !uc.copy_to_user(sp as usize, &0u64.to_le_bytes()) {
         return None;
@@ -196,24 +166,24 @@ pub fn build_frame(
     out.rsp = sp;
     out.rflags = ENTRY_RFLAGS;
     out.rax = 0;
-    out.rdi = signo;
+    out.rdi = reason;
     out.rsi = frame_addr;
     out.rdx = fault_addr;
     Some(Delivered { regs: out, frame_addr })
 }
 
 /// Прочитать и проверить кадр для `UPCALL_RETURN`. Возвращает
-/// регистры (rflags очищен, rip/rsp каноничны) и маску для восстановления.
+/// регистры (rflags очищен, rip/rsp каноничны) и прежнюю блокировку.
 /// Пользователь может править кадр (адрес возврата, регистры), но не
 /// может выйти за пользовательскую половину или поднять привилегии.
-pub fn read_frame(addr: u64, uc: &dyn UserCopy) -> Option<(UserRegs, u64)> {
-    if addr & 7 != 0 || !canonical_user(addr) || addr + SIGFRAME_SIZE as u64 > USER_TOP {
+pub fn read_frame(addr: u64, uc: &dyn UserCopy) -> Option<(UserRegs, bool)> {
+    if addr & 7 != 0 || !canonical_user(addr) || addr + UPCALL_FRAME_SIZE as u64 > USER_TOP {
         return None;
     }
-    let mut frame = SigFrame::default();
-    // SAFETY: SigFrame — repr(C) из u64-полей: любой набор байт валиден.
+    let mut frame = UpcallFrame::default();
+    // SAFETY: UpcallFrame — repr(C) из u64-полей: любой набор байт валиден.
     let bytes = unsafe {
-        core::slice::from_raw_parts_mut(&mut frame as *mut SigFrame as *mut u8, SIGFRAME_SIZE)
+        core::slice::from_raw_parts_mut(&mut frame as *mut UpcallFrame as *mut u8, UPCALL_FRAME_SIZE)
     };
     if !uc.copy_from_user(addr as usize, bytes) {
         return None;
@@ -223,7 +193,7 @@ pub fn read_frame(addr: u64, uc: &dyn UserCopy) -> Option<(UserRegs, u64)> {
         return None;
     }
     r.rflags = (r.rflags & USER_RFLAGS_MASK) | ENTRY_RFLAGS;
-    Some((r, frame.old_mask))
+    Some((r, frame.blocked != 0))
 }
 
 #[cfg(test)]
@@ -287,17 +257,17 @@ mod tests {
     #[test]
     fn frame_skips_the_red_zone_and_aligns_like_a_call() {
         let uc = MockUserCopy::new();
-        let d = build_frame(&cfg(), &regs(), 11, 0xdead, 14, 0, &uc).unwrap();
-        assert!(d.frame_addr + SIGFRAME_SIZE as u64 <= 0x7fff_0000 - RED_ZONE);
+        let d = build_frame(&cfg(), &regs(), 0xdead, 14, true, &uc).unwrap();
+        assert!(d.frame_addr + UPCALL_FRAME_SIZE as u64 <= 0x7fff_0000 - RED_ZONE);
         assert_eq!(d.frame_addr & 0xF, 0);
         assert_eq!(d.regs.rsp % 16, 8);
         assert_eq!(d.regs.rsp, d.frame_addr - 8);
-        assert_eq!((d.regs.rip, d.regs.rdi, d.regs.rsi, d.regs.rdx), (0x402_000, 11, d.frame_addr, 0xdead));
+        assert_eq!((d.regs.rip, d.regs.rdi, d.regs.rsi, d.regs.rdx), (0x402_000, 14, d.frame_addr, 0xdead));
         assert_eq!(d.regs.rflags & 0x400, 0, "DF чист");
         assert_eq!(d.regs.rflags & 0x200, 0x200, "IF стоит");
         // Кадр на стеке — точная копия прерванного состояния.
         let (back, mask) = read_frame(d.frame_addr, &uc).unwrap();
-        assert_eq!(mask, 0);
+        assert!(mask);
         assert_eq!((back.rip, back.rsp, back.rax, back.rcx, back.r11), (0x401_234, 0x7fff_0000, 1, 2, 3));
     }
 
@@ -305,42 +275,42 @@ mod tests {
     fn the_alt_stack_is_used_once_and_nesting_continues_below() {
         let uc = MockUserCopy::new();
         let c = UpcallCfg { entry: 0x402_000, alt_base: 0x6000_0000, alt_len: 0x4000 };
-        let d = build_frame(&c, &regs(), 11, 0, 0, 0, &uc).unwrap();
+        let d = build_frame(&c, &regs(), 0, 0, false, &uc).unwrap();
         assert!(d.frame_addr >= 0x6000_0000 && d.frame_addr < 0x6000_4000);
         // Вложенный сигнал внутри обработчика: уже на altstack — ниже.
-        let d2 = build_frame(&c, &d.regs, 4, 0, 0, 0, &uc).unwrap();
-        assert!(d2.frame_addr + (SIGFRAME_SIZE as u64) <= d.regs.rsp - RED_ZONE);
+        let d2 = build_frame(&c, &d.regs, 0, 0, false, &uc).unwrap();
+        assert!(d2.frame_addr + (UPCALL_FRAME_SIZE as u64) <= d.regs.rsp - RED_ZONE);
         // Альтернативный стек исчерпан — отказ, а не запись мимо.
-        let tiny = UpcallCfg { entry: 0x402_000, alt_base: 0x6000_0000, alt_len: 2 * SIGFRAME_SIZE as u64 };
-        let a = build_frame(&tiny, &regs(), 11, 0, 0, 0, &uc).unwrap();
-        let b = build_frame(&tiny, &a.regs, 11, 0, 0, 0, &uc);
+        let tiny = UpcallCfg { entry: 0x402_000, alt_base: 0x6000_0000, alt_len: 2 * UPCALL_FRAME_SIZE as u64 };
+        let a = build_frame(&tiny, &regs(), 0, 0, false, &uc).unwrap();
+        let b = build_frame(&tiny, &a.regs, 0, 0, false, &uc);
         assert!(b.is_none(), "стек исчерпан");
     }
 
     #[test]
     fn an_unwritable_stack_or_bad_config_delivers_nothing() {
         let uc = MockUserCopy::failing();
-        assert!(build_frame(&cfg(), &regs(), 11, 0, 0, 0, &uc).is_none());
+        assert!(build_frame(&cfg(), &regs(), 0, 0, false, &uc).is_none());
         let ok = MockUserCopy::new();
         let mut bad = cfg();
         bad.entry = 0;
-        assert!(build_frame(&bad, &regs(), 11, 0, 0, 0, &ok).is_none());
+        assert!(build_frame(&bad, &regs(), 0, 0, false, &ok).is_none());
         bad.entry = 0xffff_8000_0000_0000; // в ядре
-        assert!(build_frame(&bad, &regs(), 11, 0, 0, 0, &ok).is_none());
+        assert!(build_frame(&bad, &regs(), 0, 0, false, &ok).is_none());
         let mut low = regs();
         low.rsp = 64; // под red zone
-        assert!(build_frame(&cfg(), &low, 11, 0, 0, 0, &ok).is_none());
+        assert!(build_frame(&cfg(), &low, 0, 0, false, &ok).is_none());
     }
 
     #[test]
     fn return_rejects_hostile_frames_and_cleans_rflags() {
         let uc = MockUserCopy::new();
-        let d = build_frame(&cfg(), &regs(), 11, 0, 0, 0xF0, &uc).unwrap();
+        let d = build_frame(&cfg(), &regs(), 0, 0, false, &uc).unwrap();
         // Правим кадр на стеке: некаконичный rip, грязные флаги.
-        let mut evil = SigFrame { regs: regs(), ..Default::default() };
+        let mut evil = UpcallFrame { regs: regs(), ..Default::default() };
         evil.regs.rip = 0xffff_8000_0000_0000;
-        let raw = |f: &SigFrame| unsafe {
-            core::slice::from_raw_parts(f as *const SigFrame as *const u8, SIGFRAME_SIZE).to_vec()
+        let raw = |f: &UpcallFrame| unsafe {
+            core::slice::from_raw_parts(f as *const UpcallFrame as *const u8, UPCALL_FRAME_SIZE).to_vec()
         };
         assert!(uc.copy_to_user(d.frame_addr as usize, &raw(&evil)));
         assert!(read_frame(d.frame_addr, &uc).is_none(), "rip ядра");
@@ -352,17 +322,5 @@ mod tests {
         assert_eq!(r.rflags & 0x200, 0x200);
         assert!(read_frame(0, &uc).is_none());
         assert!(read_frame(d.frame_addr + 1, &uc).is_none(), "невыровненный адрес");
-    }
-
-    #[test]
-    fn vectors_map_to_signals() {
-        assert_eq!(signo_for_vector(14), SIG_SEGV);
-        assert_eq!(signo_for_vector(13), SIG_SEGV);
-        assert_eq!(signo_for_vector(6), SIG_ILL);
-        assert_eq!(signo_for_vector(0), SIG_FPE);
-        assert_eq!(sig_bit(1), 1);
-        assert_eq!(sig_bit(64), 1 << 63);
-        assert_eq!(sig_bit(0), 0);
-        assert_eq!(sig_bit(65), 0);
     }
 }

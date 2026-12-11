@@ -121,14 +121,14 @@ pub fn task_interrupt(task: CapHandle, task_kind: CapKind) -> SysResult {
     syscall2(abi::SYS_TASK_INTERRUPT, task.0, task_kind.to_arg())
 }
 
-/// `THREAD_UPCALL_SET(entry, alt_base, alt_len)`: точка входа сигналов и
-/// исключений ЭТОГО потока (`entry == 0` — снять). Подробности — в
-/// `nomad.h` (раздел «Signals and exceptions»).
+/// `THREAD_UPCALL_SET(entry, alt_base, alt_len)`: точка входа исключений
+/// и толчков ЭТОГО потока (`entry == 0` — снять). Подробности — в
+/// `nomad.h` (раздел «Exceptions and kicks»).
 pub fn thread_upcall_set(entry: usize, alt_base: usize, alt_len: usize) -> SysResult {
     crate::syscall::syscall3(abi::SYS_THREAD_UPCALL_SET, entry, alt_base, alt_len)
 }
 
-/// Регистры потока в кадре сигнала (порядок = `nomad_user_regs`).
+/// Регистры потока в кадре upcall (порядок = `nomad_user_regs`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UserRegs {
@@ -138,37 +138,41 @@ pub struct UserRegs {
     pub rip: u64, pub rsp: u64, pub rflags: u64,
 }
 
-/// Кадр сигнала на стеке потока (`nomad_sigframe`): сюда ядро кладёт
-/// состояние перед входом в upcall.
+/// Кадр upcall на стеке потока (`nomad_upcall_frame`): сюда ядро кладёт
+/// состояние перед входом.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SigFrame {
-    pub signo: u64,
+pub struct UpcallFrame {
+    /// Младшие 32 бита — вектор x86 ([`UPCALL_KICK`] — толчок),
+    /// старшие — код ошибки.
+    pub reason: u64,
     /// CR2 для #PF, иначе 0.
     pub fault_addr: u64,
-    /// Маска до входа; `upcall_return` вернёт её.
-    pub old_mask: u64,
-    /// Младшие 32 бита — вектор x86 (0xFFFF_FFFF — асинхронный сигнал).
-    pub reason: u64,
+    /// Блокировка до входа; `upcall_return` вернёт её.
+    pub blocked: u64,
+    pub reserved: u64,
     pub regs: UserRegs,
 }
 
-/// `UPCALL_RETURN(frame)`: восстановить регистры и маску из кадра. При
+/// Причина «толчок» (`TASK_KICK`) в [`UpcallFrame::reason`].
+pub const UPCALL_KICK: u64 = 0xFFFF_FFFF;
+
+/// `UPCALL_RETURN(frame)`: восстановить регистры и блокировку из кадра. При
 /// успехе не возвращается.
-pub fn upcall_return(frame: *const SigFrame) -> SysResult {
+pub fn upcall_return(frame: *const UpcallFrame) -> SysResult {
     crate::syscall::syscall1(abi::SYS_UPCALL_RETURN, frame as usize)
 }
 
-/// `TASK_SIGNAL(task, kind, signo)` (право SCHED): поставить сигнал
-/// 1..=64. Ответ: 1 — задача разбужена из ожидания, иначе 0.
-pub fn task_signal(task: CapHandle, task_kind: CapKind, signo: usize) -> SysResult {
-    crate::syscall::syscall3(abi::SYS_TASK_SIGNAL, task.0, task_kind.to_arg(), signo)
+/// `TASK_KICK(task, kind)` (право SCHED): толкнуть поток в его upcall.
+/// Ответ: 1 — задача разбужена из ожидания, иначе 0.
+pub fn task_kick(task: CapHandle, task_kind: CapKind) -> SysResult {
+    syscall2(abi::SYS_TASK_KICK, task.0, task_kind.to_arg())
 }
 
-/// `UPCALL_MASK(how, set)`: 0 — установить, 1 — добавить, 2 — снять
-/// биты маски; возвращает прежнюю маску.
-pub fn upcall_mask(how: usize, set: u64) -> SysResult {
-    syscall2(abi::SYS_UPCALL_MASK, how, set as usize)
+/// `UPCALL_BLOCK(on)`: поставить/снять блокировку входа в upcall ЭТОГО
+/// потока; возвращает прежнюю (0/1).
+pub fn upcall_block(on: bool) -> SysResult {
+    crate::syscall::syscall1(abi::SYS_UPCALL_BLOCK, usize::from(on))
 }
 
 /// `TASK_EXIT_BIND(task, kind, target, target_kind, badge)` — право

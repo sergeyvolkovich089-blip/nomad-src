@@ -201,12 +201,12 @@ pub const SYS_POOL_SPLIT: usize = 82;
 /// `TASK_INTERRUPT(task, kind)` (2026-12-11, право SCHED): оборвать одно
 /// блокирующее ожидание задачи — см. `system_impl::abi::SYS_TASK_INTERRUPT`.
 pub const SYS_TASK_INTERRUPT: usize = 83;
-/// Upcall потока: сигналы и исключения (PLAN 5.3) — см.
+/// Upcall потока: исключения и толчки (PLAN 5.3) — см.
 /// `system_impl::abi::SYS_THREAD_UPCALL_SET` и т. д.
 pub const SYS_THREAD_UPCALL_SET: usize = 84;
 pub const SYS_UPCALL_RETURN: usize = 85;
-pub const SYS_TASK_SIGNAL: usize = 86;
-pub const SYS_UPCALL_MASK: usize = 87;
+pub const SYS_TASK_KICK: usize = 86;
+pub const SYS_UPCALL_BLOCK: usize = 87;
 /// `CPU_STATS(STATS_MEMORY) -> (rax = свободно, rdx = всего)` — кадры 4К
 /// пользовательского бюджета машины (тот же агрегат без имён).
 pub const STATS_MEMORY: usize = usize::MAX - 1;
@@ -526,8 +526,8 @@ mod tests {
             SYS_TASK_INTERRUPT,
             SYS_THREAD_UPCALL_SET,
             SYS_UPCALL_RETURN,
-            SYS_TASK_SIGNAL,
-            SYS_UPCALL_MASK,
+            SYS_TASK_KICK,
+            SYS_UPCALL_BLOCK,
             SYS_DEVICE_REGISTER,
             SYS_DMA_ATTACH,
             SYS_DMA_MAP,

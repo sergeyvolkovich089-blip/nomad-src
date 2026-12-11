@@ -196,7 +196,7 @@ pub trait LaunchSeam {
     /// drains the door at its poll points.
     fn door_send(&mut self, door: u64, word: u64) -> Result<(), u64>;
     /// The asynchronous trigger after a door word (PLAN 5.3):
-    /// `TASK_SIGNAL(PM_SIGNAL_DOORBELL)` on the app's main context, so
+    /// `TASK_KICK` on the app's main context, so
     /// a compute loop or a blocked wait notices the word now instead of
     /// at its next poll point. Best effort; the default does nothing.
     fn doorbell(&mut self, _proc: u64) {}

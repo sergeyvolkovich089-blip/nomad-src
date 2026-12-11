@@ -39,15 +39,15 @@ static jmp_buf jump;
  * stack) records what the kernel reported, moves rip past the store and
  * returns through UPCALL_RETURN. */
 extern char smoke_resume[];
-static volatile unsigned long up_hits, up_signo, up_addr, up_mask_in;
+static volatile unsigned long up_hits, up_reason, up_addr, up_blocked_in;
 static char up_alt[16384] __attribute__((aligned(16)));
-__attribute__((aligned(16))) static void upcall_entry(unsigned long signo,
-                                                       nomad_sigframe *f,
+__attribute__((aligned(16))) static void upcall_entry(unsigned long reason,
+                                                       nomad_upcall_frame *f,
                                                        unsigned long addr) {
   up_hits++;
-  up_signo = signo;
+  up_reason = reason;
   up_addr = addr;
-  up_mask_in = (unsigned long)nomad_upcall_mask(1, 0); /* mask while inside */
+  up_blocked_in = (unsigned long)nomad_upcall_block(1); /* already blocked inside */
   f->regs.rip = (unsigned long)smoke_resume;
   nomad_upcall_return(f);
   for (;;) {
@@ -95,12 +95,12 @@ int main(int argc, char **argv, char **envp) {
   CHECK(raise(SIGINT) == 0);
 
   /* Thread upcall: a fault is delivered, repaired and resumed — twice
-   * (the mask must come back with the frame). */
+   * (the block must come back with the frame). */
   CHECK(nomad_thread_upcall_set((void *)upcall_entry, up_alt, sizeof up_alt) == 0);
   fault_null();
-  CHECK(up_hits == 1 && up_signo == 11 && up_addr == 0);
-  CHECK(up_mask_in == (1ul << 10)); /* SIGSEGV blocked inside the handler */
-  CHECK(nomad_upcall_mask(1, 0) == 0); /* ... and restored on return */
+  CHECK(up_hits == 1 && (up_reason & 0xFFFFFFFF) == 14 && up_addr == 0);
+  CHECK(up_blocked_in == 1);
+  CHECK(nomad_upcall_block(0) == 0); /* ... and restored on return */
   fault_null();
   CHECK(up_hits == 2);
   CHECK(nomad_thread_upcall_set(NULL, NULL, 0) == 0);

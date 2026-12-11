@@ -379,7 +379,7 @@ fn run_dyn_smoke(
     }
     let pid = launch_reply.word0;
     // PLAN 5.3: an app that wants asynchronous signals gets a burst of
-    // them while it spins (PM_OP_SIGNAL: door word + TASK_SIGNAL doorbell);
+    // them while it spins (PM_OP_SIGNAL: door word + TASK_KICK doorbell);
     // a signal that lands before the app's handler exists is dropped by
     // the quiet default, so the burst is spread out.
     if signal != 0 {

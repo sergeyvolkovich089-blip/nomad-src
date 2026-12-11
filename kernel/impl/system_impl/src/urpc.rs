@@ -188,6 +188,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
         self.reg
             .with_task_mut(ctx.cpu, ctx.task, |rec| {
                 if let Some(frame) = rec.task.donations.pop() {
+                    // Вернулся сам: отзыв этой ступени исполнен.
+                    rec.task.recall_pending = false;
                     rec.task.ctx.restore_user_snapshot(&frame.saved);
                     popped = Some((frame.from_proc, frame.target_proc));
                 }

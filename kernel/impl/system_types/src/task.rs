@@ -188,11 +188,11 @@ pub struct Task<A: Arch> {
     pub intr_pending: bool,
 
     /// PLAN 5.3 (2026-12-11): upcall потока — точка входа/альтернативный
-    /// стек (`THREAD_UPCALL_SET`), маска и ожидающие сигналы (бит =
-    /// сигнал `n+1`).
+    /// стек (`THREAD_UPCALL_SET`); `kick_pending` — есть толчок
+    /// (`TASK_KICK`), `upcall_blocked` — поток уже в обработчике.
     pub upcall: crate::upcall::UpcallCfg,
-    pub sig_mask: u64,
-    pub sig_pending: u64,
+    pub kick_pending: bool,
+    pub upcall_blocked: bool,
 
     /// Шаг 23 (URPC): стек донатов воркера. Пуст — воркер исполняется в
     /// своём процессе; непуст — воркер «одолжен» чужим адресным
@@ -320,8 +320,8 @@ impl<A: Arch> Task<A> {
             restart_syscall: false,
             intr_pending: false,
             upcall: crate::upcall::UpcallCfg { entry: 0, alt_base: 0, alt_len: 0 },
-            sig_mask: 0,
-            sig_pending: 0,
+            kick_pending: false,
+            upcall_blocked: false,
             donations: DonationStack::new(),
             ctx: A::Context::default(),
         }
@@ -415,15 +415,19 @@ impl<A: Arch> Task<A> {
         self.state = TaskState::Zombie { code };
     }
 
-    /// Сигналы, которые можно доставить СЕЙЧАС (биты). Пусто, пока
-    /// воркер одолжен чужому процессу: upcall донора — адрес в ЕГО
-    /// пространстве, прыжок туда исполнил бы чужой код с правами
-    /// приёмника. Сигналы ждут возврата домой.
-    pub fn deliverable_signals(&self) -> u64 {
-        if self.upcall.entry == 0 || self.kill_pending || !self.donations.is_empty() {
-            return 0;
-        }
-        self.sig_pending & !self.sig_mask
+    /// Можно ли войти в upcall СЕЙЧАС. Нет, пока воркер одолжен чужому
+    /// процессу: upcall донора — адрес в ЕГО пространстве, прыжок туда
+    /// исполнил бы чужой код с правами приёмника.
+    pub fn upcall_open(&self) -> bool {
+        self.upcall.entry != 0
+            && !self.upcall_blocked
+            && !self.kill_pending
+            && self.donations.is_empty()
+    }
+
+    /// Ждёт ли толчок, который можно доставить сейчас.
+    pub fn kick_ready(&self) -> bool {
+        self.kick_pending && self.upcall_open()
     }
 
     /// Эффективный процесс исполнения (шаг 23, URPC): вершина стека

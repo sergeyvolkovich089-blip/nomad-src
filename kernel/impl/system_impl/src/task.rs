@@ -583,7 +583,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(usize::from(woke.is_some()))
     }
 
-    /// Upcall/маска — собственность владельца потока: код приёмника на
+    /// Upcall — собственность владельца потока: код приёмника на
     /// одолженном воркере менять их не вправе (правка пережила бы
     /// `WORKER_RETURN`).
     fn upcall_at_home(&self, ctx: &SyscallCtx<'a>) -> Result<(), SysError> {
@@ -624,69 +624,59 @@ impl<'a, A: Arch> Syscall<'a, A> {
     ) -> Result<usize, SysError> {
         self.upcall_at_home(ctx)?;
         let uc = self.usercopy.ok_or(SysError::Unavailable)?;
-        let (regs, mask) =
+        let (regs, blocked) =
             system_types::upcall::read_frame(args[0] as u64, uc).ok_or(SysError::BadArgument)?;
         self.reg
             .update_task(ctx.task, |rec| {
                 rec.task.ctx.store_user_regs(&regs);
-                rec.task.sig_mask = mask;
+                rec.task.upcall_blocked = blocked;
             })
             .map_err(SysError::Registry)?;
         // rax кадра: диспетчер запишет его как результат (то же значение).
         Ok(regs.rax as usize)
     }
 
-    /// `TASK_SIGNAL` — см. [`crate::abi::SYS_TASK_SIGNAL`].
-    pub fn task_signal(
+    /// `TASK_KICK` — см. [`crate::abi::SYS_TASK_KICK`].
+    pub fn task_kick(
         &self,
         ctx: &SyscallCtx<'a>,
         args: &[usize; 6],
         queue: &mut impl ReadyQueueOps,
     ) -> Result<usize, SysError> {
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
-        let bit = system_types::upcall::sig_bit(args[2] as u64);
-        if bit == 0 {
-            return Err(SysError::BadArgument);
-        }
         let object_id = self.resolve_cap_object::<TaskKObj>(ctx, args[0], kind, Rights::SCHED)?;
         let tid = unpack_task_id(object_id).ok_or(SysError::BadCapHandle(args[0]))?;
         self.reg
             .update_task(tid, |rec| {
                 if !rec.task.kill_pending {
-                    rec.task.sig_pending |= bit;
+                    rec.task.kick_pending = true;
                 }
             })
             .map_err(SysError::Registry)?;
         let woke = self
             .nt
-            .interrupt_for_signal(self.reg, tid, bit, crate::abi::SLEEP_INTR_BADGE, ctx.cpu, queue)
+            .interrupt_for_kick(self.reg, tid, crate::abi::SLEEP_INTR_BADGE, ctx.cpu, queue)
             .map_err(SysError::Registry)?;
         Ok(usize::from(woke.is_some()))
     }
 
-    /// `UPCALL_MASK` — см. [`crate::abi::SYS_UPCALL_MASK`].
-    pub fn upcall_mask(
+    /// `UPCALL_BLOCK` — см. [`crate::abi::SYS_UPCALL_BLOCK`].
+    pub fn upcall_block(
         &self,
         ctx: &SyscallCtx<'a>,
         args: &[usize; 6],
     ) -> Result<usize, SysError> {
-        let (how, set) = (args[0], args[1] as u64);
-        if how > 2 {
+        if args[0] > 1 {
             return Err(SysError::BadArgument);
         }
         self.upcall_at_home(ctx)?;
-        let mut old = 0;
+        let mut old = false;
         self.reg
             .update_task(ctx.task, |rec| {
-                old = rec.task.sig_mask;
-                rec.task.sig_mask = match how {
-                    0 => set,
-                    1 => old | set,
-                    _ => old & !set,
-                };
+                old = core::mem::replace(&mut rec.task.upcall_blocked, args[0] == 1);
             })
             .map_err(SysError::Registry)?;
-        Ok(old as usize)
+        Ok(usize::from(old))
     }
 
     /// `TASK_KILL(task, task_kind)` — право `SCHED`.

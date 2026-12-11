@@ -161,10 +161,10 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_AS_CPU_TIME       81 /* as, kind -> ticks the process ran */
 #define NOMAD_SYS_POOL_SPLIT        82 /* parent, kind, pages, max_order -> owned subpool */
 #define NOMAD_SYS_TASK_INTERRUPT    83 /* task, kind -> 1 woke a parked wait, 0 latched */
-#define NOMAD_SYS_THREAD_UPCALL_SET 84 /* entry, alt_base, alt_len: signals/exceptions of THIS thread */
-#define NOMAD_SYS_UPCALL_RETURN     85 /* frame: restore regs + mask from a (possibly edited) frame */
-#define NOMAD_SYS_TASK_SIGNAL       86 /* task, kind, signo (1..64) */
-#define NOMAD_SYS_UPCALL_MASK       87 /* how (0 set, 1 block, 2 unblock), set -> old mask */
+#define NOMAD_SYS_THREAD_UPCALL_SET 84 /* entry, alt_base, alt_len: exceptions/kicks of THIS thread */
+#define NOMAD_SYS_UPCALL_RETURN     85 /* frame: restore regs + block from a (possibly edited) frame */
+#define NOMAD_SYS_TASK_KICK         86 /* task, kind */
+#define NOMAD_SYS_UPCALL_BLOCK      87 /* on (0/1) -> old */
 #define NOMAD_STATS_MEMORY          (UINT64_MAX - 1) /* CPU_STATS: free, rdx = total frames */
 #define NOMAD_SYS_TIME_REALTIME     66
 #define NOMAD_SYS_TIME_SET_REALTIME 67
@@ -1097,36 +1097,37 @@ static inline int64_t nomad_task_interrupt(nomad_cap_t task,
     return nomad_syscall2(NOMAD_SYS_TASK_INTERRUPT, task, (uint64_t)kind);
 }
 
-/* ---- Signals and exceptions: the thread upcall (PLAN 5.3) ----------
+/* ---- Exceptions and kicks: the thread upcall (PLAN 5.3) ------------
  *
  * The kernel knows neither POSIX nor SEH. A thread registers one entry
- * point; on a synchronous fault (SIGSEGV 11 / SIGILL 4 / SIGFPE 8 /
- * SIGTRAP 5 / SIGBUS 7 by vector) or an asynchronous TASK_SIGNAL the
- * kernel pushes a nomad_sigframe on the thread's stack (or the alt
+ * point; on a synchronous fault or a TASK_KICK from another thread the
+ * kernel pushes a nomad_upcall_frame on the thread's stack (or the alt
  * stack, skipping the 128-byte red zone) and enters
- *     void entry(uint64_t signo, nomad_sigframe *frame, uint64_t fault_addr)
+ *     void entry(uint64_t reason, nomad_upcall_frame *frame, uint64_t fault_addr)
  * as if called (rsp % 16 == 8, return address 0): the handler must not
  * return, it calls nomad_upcall_return(frame) — after editing the frame
  * if it wants to resume elsewhere (siglongjmp, SetThreadContext, fix-up).
- * Delivery blocks the signal until return; the old mask is in the frame.
- * Async signals are delivered at the next syscall exit or timer tick and
- * break a blocking wait (EINTR). FPU/SSE state is NOT in the frame:
- * a handler that touches it saves it itself (xsave). A fault whose
- * signal is blocked, or with an unwritable stack, takes the old path
- * (fault-bind / kill). */
+ * Entering blocks further entries until return; a handler that leaves
+ * otherwise calls nomad_upcall_block(0). Kicks merge into one bit (what
+ * happened is the library's business) and arrive at the next syscall
+ * exit, dispatch or timer tick; they break a SLEEP/FUTEX wait, not an
+ * IPC one. FPU/SSE state is NOT in the frame: a handler that touches it
+ * saves it itself. A fault while blocked, or with an unwritable stack,
+ * takes the old path (fault-bind / kill). */
+#define NOMAD_UPCALL_KICK 0xFFFFFFFFull
 typedef struct nomad_user_regs {
     uint64_t rax, rcx, rdx, rbx, rbp, rsi, rdi;
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
     uint64_t rip, rsp, rflags;
 } nomad_user_regs;
 
-typedef struct nomad_sigframe {
-    uint64_t signo;
+typedef struct nomad_upcall_frame {
+    uint64_t reason;       /* low 32: x86 vector or NOMAD_UPCALL_KICK, high 32: error code */
     uint64_t fault_addr;   /* CR2 for a page fault, else 0 */
-    uint64_t old_mask;     /* restored by nomad_upcall_return */
-    uint64_t reason;       /* low 32: x86 vector (0xFFFFFFFF = async), high 32: error code */
+    uint64_t blocked;      /* restored by nomad_upcall_return */
+    uint64_t reserved;
     nomad_user_regs regs;
-} nomad_sigframe;
+} nomad_upcall_frame;
 
 static inline int64_t nomad_thread_upcall_set(const void *entry, void *alt_base,
                                                uint64_t alt_len)
@@ -1136,22 +1137,21 @@ static inline int64_t nomad_thread_upcall_set(const void *entry, void *alt_base,
 }
 
 /* Does not return on success. */
-static inline int64_t nomad_upcall_return(const nomad_sigframe *frame)
+static inline int64_t nomad_upcall_return(const nomad_upcall_frame *frame)
 {
     return nomad_syscall1(NOMAD_SYS_UPCALL_RETURN, (uint64_t)frame);
 }
 
-static inline int64_t nomad_task_signal(nomad_cap_t task,
-                                         enum nomad_cap_kind kind,
-                                         uint64_t signo)
+static inline int64_t nomad_task_kick(nomad_cap_t task,
+                                       enum nomad_cap_kind kind)
 {
-    return nomad_syscall3(NOMAD_SYS_TASK_SIGNAL, task, (uint64_t)kind, signo);
+    return nomad_syscall2(NOMAD_SYS_TASK_KICK, task, (uint64_t)kind);
 }
 
-/* how: 0 set, 1 block (or), 2 unblock (andnot). Returns the old mask. */
-static inline int64_t nomad_upcall_mask(uint64_t how, uint64_t set)
+/* Returns the previous value. */
+static inline int64_t nomad_upcall_block(uint64_t on)
 {
-    return nomad_syscall2(NOMAD_SYS_UPCALL_MASK, how, set);
+    return nomad_syscall1(NOMAD_SYS_UPCALL_BLOCK, on);
 }
 
 /** `TASK_EXIT_BIND(task, kind, target, target_kind, badge)` (право

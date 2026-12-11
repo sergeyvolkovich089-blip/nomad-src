@@ -374,12 +374,20 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
     // Resched hint (2026-12-09): taken under the same queue lock the
     // syscall body used for its wakes — no extra lock on the hot path.
     let mut resched;
+    // Номер — до dispatch: результат ляжет в тот же rax.
+    // SAFETY: ctx — кадр текущей задачи.
+    let number = unsafe { (*ctx).syscall_number() };
     let mut flow = {
         let mut q = queue_lock();
         let f = sc.dispatch(&sctx, unsafe { &mut *ctx }, &mut q);
         resched = q.take_resched();
         f
     };
+    if number == system_impl::abi::SYS_IPC_WORKER_DONATE
+        || number == system_impl::abi::SYS_IPC_WORKER_RETURN
+    {
+        refresh_current(cpu, tid);
+    }
     if let Some(n) = dma_trace_no {
         let r = unsafe { (*ctx).user_rax };
         let tag = if (48..=52).contains(&n) {
@@ -519,10 +527,10 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
     }
 
     // PLAN 5.3: последняя безопасная точка — UPCALL_RETURN (кадр уже
-    // переписан) или доставка ожидающего сигнала. Оба случая уходят в
+    // переписан) или доставка толчка. Оба случая уходят в
     // iretq-эпилог: sysret не умеет произвольные rcx/r11.
     if let Some((tid, _)) = current_task() {
-        if signal_ready(cpu, tid) {
+        if kick_ready_of(cpu, tid) {
             // SAFETY: ctx — живой кадр текущей задачи этого CPU.
             unsafe { deliver_into_ctx(cpu, tid, ctx) };
         }
@@ -539,7 +547,7 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
     // уже вызвал dispatch_until_switch при Blocked и дожал рестарт.
 }
 
-// ---------- PLAN 5.3: доставка сигналов/исключений (upcall) ----------
+// ---------- PLAN 5.3: доставка исключений/толчков (upcall) ----------
 
 fn preempt_frame_regs(f: &PreemptFrame) -> system_types::upcall::UserRegs {
     system_types::upcall::UserRegs {
@@ -556,72 +564,47 @@ fn write_preempt_frame(f: &mut PreemptFrame, r: &system_types::upcall::UserRegs)
     f.rip = r.rip; f.rsp = r.rsp; f.rflags = r.rflags;
 }
 
-/// Выбрать сигнал к доставке (под локом реестра), собрать кадр на
-/// пользовательском стеке (вне лока: копия fault-safe, но без спин-лока
-/// в руках), зафиксировать маску. `sync` — синхронный фолт
-/// `(signo, fault_addr, reason)`: ожидающие не трогаются, заблокированный
-/// сигнал — отказ (прежний путь: fault-bind/kill, иначе рекурсия).
-/// `None` — доставлять нечего или не вышло. Потерянный асинхронный
-/// сигнал (стек не пишется) только трассируется.
+/// Войти в upcall потока: решение — под локом реестра, кадр на
+/// пользовательском стеке — вне лока (копия fault-safe). `sync` —
+/// синхронный фолт `(fault_addr, reason)`; без него — толчок. `None` —
+/// входить нельзя/нечего или кадр не записался (толчок тогда потерян,
+/// фолт идёт прежним путём: fault-bind/kill).
 fn deliver(
     cpu: CpuId,
     tid: TaskId,
     regs: &system_types::upcall::UserRegs,
-    sync: Option<(u64, u64, u64)>,
+    sync: Option<(u64, u64)>,
 ) -> Option<system_types::upcall::UserRegs> {
-    use system_types::upcall::{build_frame, sig_bit, REASON_ASYNC};
+    use system_types::upcall::{build_frame, REASON_KICK};
     let reg = REGISTRY.get()?;
-    let mut pick: Option<(u64, system_types::upcall::UpcallCfg, u64)> = None;
+    let mut cfg = None;
     let _ = reg.with_task_mut(cpu, tid, |rec| {
         let t = &mut rec.task;
-        // Одолженный воркер: вход донора в чужом пространстве недопустим.
-        if t.upcall.entry == 0 || !t.donations.is_empty() {
-            return;
-        }
-        match sync {
-            Some((signo, _, _)) => {
-                if t.sig_mask & sig_bit(signo) == 0 {
-                    pick = Some((signo, t.upcall, t.sig_mask));
-                }
+        if sync.is_some() {
+            if t.upcall_open() {
+                cfg = Some(t.upcall);
             }
-            None => {
-                let ready = t.deliverable_signals();
-                if ready != 0 {
-                    let n = ready.trailing_zeros() as u64;
-                    t.sig_pending &= !(1u64 << n);
-                    pick = Some((n + 1, t.upcall, t.sig_mask));
-                }
-            }
+        } else if t.kick_ready() {
+            t.kick_pending = false;
+            cfg = Some(t.upcall);
         }
     });
-    let (signo, cfg, old_mask) = pick?;
-    let (fault_addr, reason) = match sync {
-        Some((_, a, r)) => (a, r),
-        None => (0, REASON_ASYNC),
-    };
-    let built = build_frame(
-        &cfg,
-        regs,
-        signo,
-        fault_addr,
-        reason,
-        old_mask,
-        &arch_x86::usercopy::USER_COPY,
-    );
+    let cfg = cfg?;
+    let (fault_addr, reason) = sync.unwrap_or((0, REASON_KICK));
+    // Вход открыт — блокировки не было: её вернёт UPCALL_RETURN.
+    let built = build_frame(&cfg, regs, fault_addr, reason, false, &arch_x86::usercopy::USER_COPY);
     let Some(d) = built else {
         crate::boot::trace(&alloc::format!(
-            "upcall: кадр сигнала {signo} не записан (стек потока) — {}",
-            if sync.is_some() { "прежний путь" } else { "сигнал потерян" }
+            "upcall: кадр (причина {reason:#x}) не записан (стек потока) — {}",
+            if sync.is_some() { "прежний путь" } else { "толчок потерян" }
         ));
         return None;
     };
-    let _ = reg.with_task_mut(cpu, tid, |rec| {
-        rec.task.sig_mask |= sig_bit(signo);
-    });
+    let _ = reg.with_task_mut(cpu, tid, |rec| rec.task.upcall_blocked = true);
     Some(d.regs)
 }
 
-/// Доставка ожидающего асинхронного сигнала в уже собранные `regs`.
+/// Доставка ожидающего толчка в уже собранные `regs`.
 fn deliver_pending(
     cpu: CpuId,
     tid: TaskId,
@@ -639,21 +622,20 @@ pub(crate) fn deliver_sync_fault(
     errcode: u64,
     cr2: u64,
 ) -> Option<system_types::upcall::UserRegs> {
-    let signo = system_types::upcall::signo_for_vector(vector);
     let fault_addr = if vector == 14 { cr2 } else { 0 };
     let reason = (vector as u64) | (errcode << 32);
-    deliver(cpu, tid, regs, Some((signo, fault_addr, reason)))
+    deliver(cpu, tid, regs, Some((fault_addr, reason)))
 }
 
-fn signal_ready(cpu: CpuId, tid: TaskId) -> bool {
+fn kick_ready_of(cpu: CpuId, tid: TaskId) -> bool {
     let mut ready = false;
     let _ = REGISTRY.get().unwrap().with_task_mut(cpu, tid, |rec| {
-        ready = rec.task.deliverable_signals() != 0;
+        ready = rec.task.kick_ready();
     });
     ready
 }
 
-/// Доставить ожидающий сигнал в СОХРАНЁННЫЙ кадр задачи: выход из
+/// Доставить толчок в СОХРАНЁННЫЙ кадр задачи: выход из
 /// сисколла и выбор диспетчера. Вызывать вне локов, с CR3 задачи.
 /// `store_user_regs` ставит `frame_tag = 1` — маршрут iretq.
 ///
@@ -683,23 +665,36 @@ unsafe fn seal_syscall_frame(ctx: *mut Context) {
     }
 }
 
+/// Стек донатов текущей задачи изменился: слот CURRENT обязан назвать
+/// новый эффективный процесс — по нему сисколлы выбирают таблицу капов.
+/// Иначе код приёмника работал бы с правами донора (и наоборот).
+fn refresh_current(cpu: CpuId, tid: TaskId) {
+    let mut eff = None;
+    let _ = REGISTRY.get().unwrap().with_task_mut(cpu, tid, |rec| {
+        eff = Some(rec.task.effective_proc());
+    });
+    if let Some(eff) = eff {
+        set_current_task(Some((tid, eff)));
+    }
+}
+
 /// Шаг 24 (WORKER_RECALL): исполнить отзыв в безопасной точке — снять
 /// верхнюю ступень стека донатов воркера (снимок кадра возвращается в
 /// запись, заём группы приёмника возмещается, CR3 — к процессу
-/// предыдущего уровня). Возврат — была ли снята ступень (флаг гасится
-/// только при успехе: гонка с новой ступенью не теряет отзыв).
+/// предыдущего уровня). Возврат — была ли снята ступень.
 fn execute_recall(cpu: CpuId, tid: TaskId) -> bool {
     let reg = REGISTRY.get().unwrap();
     let mut popped: Option<(ProcessId, ProcessId)> = None;
     let _ = reg.with_task_mut(cpu, tid, |rec| {
-        if rec.task.recall_pending {
+        // Отметка снимается всегда: без ступени (воркер вернулся сам)
+        // отзывать нечего, а висящая отменила бы СЛЕДУЮЩИЙ донат.
+        if core::mem::take(&mut rec.task.recall_pending) {
             if let Some(frame) = rec.task.donations.pop() {
                 rec.task.ctx.restore_user_snapshot(&frame.saved);
                 // rax = 0: отзыв для донора неотличим от успешного
                 // завершения WORKER_DONATE (SysV: код после call-site).
                 rec.task.ctx.set_syscall_result(0);
                 popped = Some((frame.from_proc, frame.target_proc));
-                rec.task.recall_pending = false;
             }
         }
     });
@@ -719,6 +714,7 @@ fn execute_recall(cpu: CpuId, tid: TaskId) -> bool {
     if let Some(procs) = crate::boot::PROCS.get() {
         let _ = procs.with_process(from_proc, |p| p.vm().set_as_current());
     }
+    refresh_current(cpu, tid);
     ktrace!(
         "core: recall воркера {:?} — ступень снята, CR3 к {:?}",
         tid, from_proc
@@ -862,7 +858,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
     let mut ptr: usize = 0;
     let mut kstack: usize = 0;
     let mut eff: ProcessId = p.proc;
-    let mut sig_ready = false;
+    let mut kick_ready = false;
     let mut alarm = task_manager::registry::AlarmCookie::NONE;
     // И11: XSAVE уходящей задачи — ЕЁ кадр ещё в GS-слоте (Регистры XMM
     // юзера живы: ядро без SSE их не трогало — любое место до xrstor
@@ -945,8 +941,8 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
                 rec.task.ctx.kstack_top,
             );
         }
-        // Рестарт-задача переисполнит сисколл: сигнал заберёт его выход.
-        sig_ready = !rec.task.restart_syscall && rec.task.deliverable_signals() != 0;
+        // Рестарт-задача переисполнит сисколл: толчок заберёт его выход.
+        kick_ready = !rec.task.restart_syscall && rec.task.kick_ready();
         ptr = &raw mut rec.task.ctx as usize;
         kstack = rec.task.ctx.kstack_top as usize;
     });
@@ -976,7 +972,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
     }
     // PLAN 5.3: задача, уходившая через планировщик, возвращается в юзер
     // мимо выхода из сисколла — её точка доставки здесь.
-    if sig_ready {
+    if kick_ready {
         // SAFETY: ptr — кадр выбранной задачи, CR3 её, локов нет.
         unsafe { deliver_into_ctx(cpu, p.id, ptr as *mut Context) };
     }
@@ -1288,11 +1284,11 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame) -> bool {
     // отзыв (recall_pending) исполняются здесь независимо от приоритета
     // (should_preempt ниже — нет: high-prio busy-loop без сисколлов
     // всё равно тикает).
-    let (mut kill_me, mut recall_me, mut sig_ready) = (false, false, false);
+    let (mut kill_me, mut recall_me, mut kick_ready) = (false, false, false);
     let _ = reg.with_task_mut(cpu, tid, |rec| {
         kill_me = rec.task.kill_pending;
         recall_me = rec.task.recall_pending;
-        sig_ready = rec.task.deliverable_signals() != 0;
+        kick_ready = rec.task.kick_ready();
     });
     if kill_me {
         // Казнь: как фолт — жертва помечена, свитч в idle; kill — в
@@ -1301,25 +1297,26 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame) -> bool {
         // SAFETY: стек задачи покидаем (idle-стек), kill в idle_loop.
         unsafe { idle_from_fault() };
     }
-    if recall_me {
-        // Отзыв: снять ступень доната и УЙТИ через планировщик (кадр
-        // восстановленного снимка в записи, CR3/регистры вернёт
-        // преамбула выбора). Сохранять IRQ-кадр НЕЛЬЗЯ — снимок доната
-        // в записи и есть кадр возобновления.
-        execute_recall(cpu, tid);
-        // SAFETY: ctx — контекст текущей задачи; выбор и свитч (нас
-        // могут выбрать снова — преамбула вернёт и CR3, и кадр).
+    if recall_me && execute_recall(cpu, tid) {
+        // Кадр возобновления — снимок доната в записи задачи, а не кадр
+        // IRQ; CR3 и CURRENT уже донора. Задача остаётся текущей:
+        // через планировщик её не провести (Running без очереди — он
+        // её больше не выберет), поэтому сразу в юзер её же эпилогом.
+        let ctx = syscall::current_ctx();
+        // SAFETY: ctx — кадр текущей задачи, мы на её kernel-стеке
+        // (IRQ из юзера, swapgs сделан) и в IRQ-кадр не вернёмся; полный
+        // кадр — контракт iretq-эпилога, он же вернёт fs_base.
         unsafe {
-            dispatch_until_switch(cpu, syscall::current_ctx());
+            seal_syscall_frame(ctx);
+            syscall::iretq_epilogue(ctx);
         }
-        unreachable!("recall: свитч не возвращается в IRQ-кадр");
     }
 
-    // PLAN 5.3: доставка ожидающего сигнала в кадр ТАЙМЕРНОГО IRQ.
+    // PLAN 5.3: доставка толчка в кадр ТАЙМЕРНОГО IRQ.
     // Стаб развернёт регистры из `frame` (прозрачный путь) либо ниже
     // этот же кадр уйдёт в ctx при вытеснении — правка на месте
     // согласована с обоими.
-    if sig_ready {
+    if kick_ready {
         let regs = preempt_frame_regs(frame);
         if let Some(new) = deliver_pending(cpu, tid, &regs) {
             write_preempt_frame(frame, &new);

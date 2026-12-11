@@ -488,8 +488,8 @@ impl<A: Arch> NotificationTable<A> {
         self.wait_with(reg, qid, cpu, id, true, true)
     }
 
-    /// Прерываемое только явным `TASK_INTERRUPT`, не сигналами: парковка
-    /// IPC. Обмен с сервером — протокол; обрыв его посередине сигналом
+    /// Прерываемое только явным `TASK_INTERRUPT`, не толчком: парковка
+    /// IPC. Обмен с сервером — протокол; обрыв его посередине
     /// оставил бы поздний ответ следующему запросу.
     pub fn wait_interruptible_ipc(
         &self,
@@ -508,7 +508,7 @@ impl<A: Arch> NotificationTable<A> {
         cpu: CpuId,
         id: TaskId,
         interruptible: bool,
-        by_signals: bool,
+        by_kick: bool,
     ) -> Result<WaitOutcome, NotifyError> {
         let mut st = self.live(qid)?;
         if st.badge_word != 0 {
@@ -524,8 +524,8 @@ impl<A: Arch> NotificationTable<A> {
             if interruptible && rec.task.intr_pending {
                 rec.task.intr_pending = false;
                 interrupted = true;
-            } else if by_signals && rec.task.deliverable_signals() != 0 {
-                // Сигнал пришёл до парковки: не засыпать поверх него.
+            } else if by_kick && rec.task.kick_ready() {
+                // Толчок пришёл до парковки: не засыпать поверх него.
                 interrupted = true;
             } else if matches!(rec.task.state, TaskState::Running) {
                 rec.task.transition_running_to_blocked(qid);
@@ -592,22 +592,21 @@ impl<A: Arch> NotificationTable<A> {
         self.unpark(reg, id, queue, seq, restart, intr_badge, local_cpu, local_q)
     }
 
-    /// Сигнал потоку (`TASK_SIGNAL`): разбудить из SLEEP/FUTEX-парковки.
+    /// Толчок потоку (`TASK_KICK`): разбудить из SLEEP/FUTEX-парковки.
     /// Защёлку не взводит (её забрал бы посторонний IPC) и IPC-парковку
-    /// не трогает — см. [`Self::wait_interruptible_ipc`]. Гонку «сигнал
-    /// до парковки» закрывает проверка ожидающих в самой парковке.
-    pub fn interrupt_for_signal(
+    /// не трогает — см. [`Self::wait_interruptible_ipc`]. Гонку «толчок
+    /// до парковки» закрывает проверка `kick_ready` в самой парковке.
+    pub fn interrupt_for_kick(
         &self,
         reg: &TaskRegistry<A>,
         id: TaskId,
-        bit: u64,
         intr_badge: usize,
         local_cpu: CpuId,
         local_q: &mut impl crate::ReadyQueueOps,
     ) -> Result<Option<TaskId>, RegistryError> {
         let mut parked: Option<(WaitQueueId, u64)> = None;
         reg.update_task(id, |rec| {
-            if rec.task.deliverable_signals() & bit == 0 || rec.task.restart_syscall {
+            if !rec.task.kick_ready() || rec.task.restart_syscall {
                 return;
             }
             if let TaskState::Blocked { queue } = rec.task.state {

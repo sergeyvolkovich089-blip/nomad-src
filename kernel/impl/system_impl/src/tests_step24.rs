@@ -1549,12 +1549,13 @@ fn call_sparse(c: &Ctx, uc: &SparseUc, number: usize, args: [usize; 6]) -> usize
     f.result
 }
 
-fn sig_state(c: &Ctx, tid: system_types::task::TaskId) -> (u64, u64, u64) {
-    let mut out = (0, 0, 0);
+/// (вход, блокировка, ждёт ли толчок).
+fn up_state(c: &Ctx, tid: system_types::task::TaskId) -> (u64, bool, bool) {
+    let mut out = (0, false, false);
     c.env
         .reg
         .update_task(tid, |rec| {
-            out = (rec.task.upcall.entry, rec.task.sig_mask, rec.task.sig_pending)
+            out = (rec.task.upcall.entry, rec.task.upcall_blocked, rec.task.kick_pending)
         })
         .unwrap();
     out
@@ -1567,40 +1568,40 @@ fn upcall_set_validates_and_unregisters() {
         assert!(decode_error(set(0xffff_8000_0000_0000, 0, 0)).is_some(), "вход в ядре");
     assert!(decode_error(set(0x402_000, 0x6000_0000, 64)).is_some(), "altstack меньше кадров");
     assert_eq!(set(0x402_000, 0x6000_0000, 0x4000), 0);
-    assert_eq!(sig_state(&c, c.task).0, 0x402_000);
+    assert_eq!(up_state(&c, c.task).0, 0x402_000);
     assert_eq!(set(0, 0, 0), 0);
-    assert_eq!(sig_state(&c, c.task).0, 0, "регистрация снята");
+    assert_eq!(up_state(&c, c.task).0, 0, "регистрация снята");
 }
 
 #[test]
-fn lent_worker_neither_takes_signals_nor_edits_the_upcall() {
+fn lent_worker_neither_takes_kicks_nor_edits_the_upcall() {
     let c = setup();
     assert_eq!(call(&c, abi::SYS_THREAD_UPCALL_SET, [0x402_000, 0, 0, 0, 0, 0]), 0);
     let deliverable = || {
-        let mut d = 0;
+        let mut d = false;
         c.env.reg.update_task(c.task, |rec| {
-            rec.task.sig_pending = 0b1;
-            d = rec.task.deliverable_signals();
+            rec.task.kick_pending = true;
+            d = rec.task.kick_ready();
         }).unwrap();
         d
     };
-    assert_eq!(deliverable(), 1);
+    assert!(deliverable());
     c.env.reg.update_task(c.task, |rec| {
         let saved = rec.task.ctx.save_user_snapshot();
         let f = system_types::task::DonateFrame { saved, from_proc: c.pid, target_proc: c.pid };
         assert!(rec.task.donations.push(f).is_ok());
     }).unwrap();
-    assert_eq!(deliverable(), 0, "сигнал ждёт возврата домой");
-    for (n, a) in [(abi::SYS_THREAD_UPCALL_SET, 0x403_000), (abi::SYS_UPCALL_MASK, 0), (abi::SYS_UPCALL_RETURN, 0x1000)] {
+    assert!(!deliverable(), "толчок ждёт возврата домой");
+    for (n, a) in [(abi::SYS_THREAD_UPCALL_SET, 0x403_000), (abi::SYS_UPCALL_BLOCK, 0), (abi::SYS_UPCALL_RETURN, 0x1000)] {
         assert!(decode_error(call(&c, n, [a, 0, 0, 0, 0, 0])).is_some());
     }
-    assert_eq!(sig_state(&c, c.task).0, 0x402_000, "вход прежний");
+    assert_eq!(up_state(&c, c.task).0, 0x402_000, "вход прежний");
     c.env.reg.update_task(c.task, |rec| { rec.task.donations.pop(); }).unwrap();
-    assert_eq!(deliverable(), 1);
+    assert!(deliverable());
 }
 
 #[test]
-fn signal_before_the_park_breaks_sleep_but_not_ipc() {
+fn kick_before_the_park_breaks_sleep_but_not_ipc() {
     use task_manager::notification::WaitOutcome;
     let c = setup_with(8);
     let victim = spawn_victim(&c, 50);
@@ -1610,7 +1611,7 @@ fn signal_before_the_park_breaks_sleep_but_not_ipc() {
         rec.task.upcall = system_types::upcall::UpcallCfg { entry: 0x402_000, alt_base: 0, alt_len: 0 }
     }).unwrap();
     // Бегущая задача: будить некого, защёлка TASK_INTERRUPT не взведена.
-    assert_eq!(ok(&c, abi::SYS_TASK_SIGNAL, [victim, abi::CAP_KIND_OWNED, 2, 0, 0, 0]), 0);
+    assert_eq!(ok(&c, abi::SYS_TASK_KICK, [victim, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
     assert!(!latch_of(&c, tid));
     let q = qid_of(&c, ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]));
     assert!(matches!(
@@ -1620,78 +1621,73 @@ fn signal_before_the_park_breaks_sleep_but_not_ipc() {
 }
 
 #[test]
-fn upcall_mask_sets_blocks_and_unblocks() {
+fn upcall_block_sets_and_returns_the_old_value() {
     let c = setup();
-    let m = |how: usize, set: usize| ok(&c, abi::SYS_UPCALL_MASK, [how, set, 0, 0, 0, 0]);
-    assert_eq!(m(0, 0b0110), 0);
-    assert_eq!(m(1, 0b1000), 0b0110, "block добавляет");
-    assert_eq!(m(2, 0b0010), 0b1110, "unblock снимает");
-    assert_eq!(m(0, 0), 0b1100);
-    assert!(decode_error(call(&c, abi::SYS_UPCALL_MASK, [3, 0, 0, 0, 0, 0])).is_some());
+    let b = |on: usize| ok(&c, abi::SYS_UPCALL_BLOCK, [on, 0, 0, 0, 0, 0]);
+    assert_eq!((b(1), b(1), b(0), b(0)), (0, 1, 1, 0));
+    assert!(decode_error(call(&c, abi::SYS_UPCALL_BLOCK, [2, 0, 0, 0, 0, 0])).is_some());
 }
 
 #[test]
-fn task_signal_queues_wakes_and_respects_the_mask() {
+fn task_kick_wakes_only_an_open_upcall() {
     let c = setup_with(8);
     let victim = spawn_victim(&c, 50);
     let tid = tid_of(&c, victim);
     assert_eq!(c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap().id, tid);
-    let sig = |signo: usize| call(&c, abi::SYS_TASK_SIGNAL, [victim, abi::CAP_KIND_OWNED, signo, 0, 0, 0]);
-    assert!(decode_error(sig(0)).is_some() && decode_error(sig(65)).is_some(), "номер 1..=64");
-    // Без upcall сигнал только копится, ожидание не рвётся.
+    let kick = || ok(&c, abi::SYS_TASK_KICK, [victim, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+    // Без upcall толчок только копится, ожидание не рвётся.
     let h = ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
     park_on(&c, tid, qid_of(&c, h));
-    assert_eq!(sig(2), 0);
+    assert_eq!(kick(), 0);
     assert!(c.env.reg.blocked_queue(tid).is_some(), "без upcall не будит");
-    assert_eq!(sig_state(&c, tid).2, 0b10);
-    // Регистрируем upcall у жертвы (она — отдельная задача: пишем в запись).
+    assert!(up_state(&c, tid).2);
+    // Поток в обработчике: толчок ждёт, ожидание цело.
     c.env.reg.update_task(tid, |rec| {
-        rec.task.upcall = system_types::upcall::UpcallCfg { entry: 0x402_000, alt_base: 0, alt_len: 0 }
+        rec.task.upcall = system_types::upcall::UpcallCfg { entry: 0x402_000, alt_base: 0, alt_len: 0 };
+        rec.task.upcall_blocked = true;
     }).unwrap();
-    // Заблокированный сигнал: бит ожидает, ожидание цело.
-    c.env.reg.update_task(tid, |rec| rec.task.sig_mask = 0b100).unwrap();
-    assert_eq!(sig(3), 0);
-    assert!(c.env.reg.blocked_queue(tid).is_some(), "заблокированный сигнал не рвёт ожидание");
-    assert_eq!(sig_state(&c, tid).2, 0b110);
-    // Открытый сигнал рвёт ожидание (EINTR-бейдж) и остаётся ожидающим.
-    assert_eq!(sig(4), 1);
+    assert_eq!(kick(), 0);
+    assert!(c.env.reg.blocked_queue(tid).is_some(), "в обработчике не будит");
+    // Открыт: ожидание рвётся (EINTR-бейдж), толчок ждёт доставки.
+    c.env.reg.update_task(tid, |rec| rec.task.upcall_blocked = false).unwrap();
+    assert_eq!(kick(), 1);
     assert!(c.env.reg.blocked_queue(tid).is_none());
     let popped = c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap();
     assert_eq!((popped.id, popped.badge), (tid, abi::SLEEP_INTR_BADGE));
-    assert_eq!(sig_state(&c, tid).2, 0b1110);
+    assert!(up_state(&c, tid).2);
     // Без права SCHED — отказ.
     let weak = ok(&c, abi::SYS_CAP_MINT, [victim, abi::CAP_KIND_OWNED, Rights::READ.bits() as usize, 0, 0, 0]);
     assert_eq!(
-        decode_error(call(&c, abi::SYS_TASK_SIGNAL, [weak, abi::CAP_KIND_REF, 1, 0, 0, 0])),
+        decode_error(call(&c, abi::SYS_TASK_KICK, [weak, abi::CAP_KIND_REF, 0, 0, 0, 0])),
         Some(code::CAP_RIGHTS_MISMATCH)
     );
 }
 
 #[test]
-fn upcall_return_restores_regs_and_mask_and_rejects_hostile_frames() {
-    use system_types::upcall::{SigFrame, UserRegs, SIGFRAME_SIZE};
+fn upcall_return_restores_regs_and_block_and_rejects_hostile_frames() {
+    use system_types::upcall::{UpcallFrame, UserRegs, UPCALL_FRAME_SIZE};
     let c = setup();
     let uc = SparseUc::default();
-    let put = |addr: usize, f: &SigFrame| {
-        let b = unsafe { core::slice::from_raw_parts(f as *const SigFrame as *const u8, SIGFRAME_SIZE) };
+    let put = |addr: usize, f: &UpcallFrame| {
+        let b = unsafe { core::slice::from_raw_parts(f as *const UpcallFrame as *const u8, UPCALL_FRAME_SIZE) };
         assert!(uc.copy_to_user(addr, b));
     };
     let regs = UserRegs { rax: 77, rcx: 5, r11: 6, rip: 0x401_000, rsp: 0x7ff0_0000, rflags: 0x246, ..Default::default() };
     let frame_va = 0x7fef_0000usize;
-    put(frame_va, &SigFrame { old_mask: 0b101, regs, ..Default::default() });
+    put(frame_va, &UpcallFrame { blocked: 1, regs, ..Default::default() });
     // Мок-кадр вызывающего не наблюдает rax — результат syscall = rax кадра.
     assert_eq!(call_sparse(&c, &uc, abi::SYS_UPCALL_RETURN, [frame_va, 0, 0, 0, 0, 0]), 77);
-    let mut seen = (UserRegs::default(), false, 0u64);
-    c.env.reg.update_task(c.task, |rec| seen = (rec.task.ctx.uregs, rec.task.ctx.iret, rec.task.sig_mask)).unwrap();
+    let mut seen = (UserRegs::default(), false, false);
+    c.env.reg.update_task(c.task, |rec| seen = (rec.task.ctx.uregs, rec.task.ctx.iret, rec.task.upcall_blocked)).unwrap();
     assert_eq!((seen.0.rip, seen.0.rcx, seen.0.r11, seen.0.rsp), (0x401_000, 5, 6, 0x7ff0_0000));
     assert!(seen.1, "iretq-маршрут");
-    assert_eq!(seen.2, 0b101, "маска возвращена");
+    assert!(seen.2, "блокировка возвращена");
     // Враждебный кадр: rip в ядре — отказ, ничего не меняется.
-    c.env.reg.update_task(c.task, |rec| rec.task.sig_mask = 9).unwrap();
-    put(frame_va, &SigFrame { regs: UserRegs { rip: 0xffff_8000_0000_1000, rsp: 0x7ff0_0000, ..regs }, ..Default::default() });
+    c.env.reg.update_task(c.task, |rec| rec.task.upcall_blocked = true).unwrap();
+    put(frame_va, &UpcallFrame { regs: UserRegs { rip: 0xffff_8000_0000_1000, rsp: 0x7ff0_0000, ..regs }, ..Default::default() });
     let r = call_sparse(&c, &uc, abi::SYS_UPCALL_RETURN, [frame_va, 0, 0, 0, 0, 0]);
     assert!(decode_error(r).is_some());
-    assert_eq!(sig_state(&c, c.task).1, 9);
+    assert!(up_state(&c, c.task).1);
     // Невыровненный адрес и без usercopy.
     assert!(decode_error(call_sparse(&c, &uc, abi::SYS_UPCALL_RETURN, [frame_va + 3, 0, 0, 0, 0, 0])).is_some());
     assert!(decode_error(call(&c, abi::SYS_UPCALL_RETURN, [frame_va, 0, 0, 0, 0, 0])).is_some());

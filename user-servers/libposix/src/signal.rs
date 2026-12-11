@@ -16,10 +16,10 @@
 //! faulting instruction), anything else — default, ignored, blocked —
 //! ends the process with `128+sig`. Armed at `posix_init_full` and by
 //! every spawned thread's trampoline. Stand check: `libc/tests/
-//! posix-smoke.c` (NULL store x2 -> handler -> long jump). ASYNCHRONOUS delivery (a signal
-//! into a compute loop) is NOT wired: it needs a re-entrancy guard
-//! around the global state (a handler running mid-libposix-call would
-//! alias it) — the poll-point discipline below stands.
+//! posix-smoke.c` (NULL store x2 -> handler -> long jump). An
+//! asynchronous signal arrives as a `TASK_KICK` after the door word and
+//! is delivered at once outside libposix calls; inside one, the
+//! poll-point discipline below stands.
 //!
 //! ## The delivery discipline (the v9's own word)
 //!
@@ -554,6 +554,18 @@ impl SignalBroker {
             }
             _ => FaultOutcome::Die(sig),
         }
+    }
+}
+
+/// The POSIX signal of a hardware exception (the x86 vector): the
+/// kernel reports vectors only, the numbers are this library's.
+pub fn signal_of_vector(vector: u32) -> i32 {
+    match vector {
+        0 | 16 | 19 => 8, // SIGFPE
+        1 | 3 => 5,       // SIGTRAP
+        6 => 4,           // SIGILL
+        17 => 7,          // SIGBUS
+        _ => 11,          // SIGSEGV
     }
 }
 
