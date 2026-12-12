@@ -566,6 +566,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
             return self.push_back_msg(ctx, object_id, &mut msg, IpcError::CapOverflow);
         }
         let usercopy = self.usercopy.ok_or(SysError::Unavailable)?;
+        // PLAN 5.4: буфер в резерве — закоммитить ДО лока ячейки.
+        self.commit_user(ctx.proc, cap_buf, (n + 1) * 8, true);
         // Вставка капов + запись буфера — под ОДНИМ локом ячейки
         // приёмника; any-откат возвращает капы в сообщение.
         let inserted: Result<Vec<usize>, SysError> = self.procs.with_process(ctx.proc, |p| {

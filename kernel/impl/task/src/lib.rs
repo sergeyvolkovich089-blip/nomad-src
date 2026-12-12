@@ -69,6 +69,9 @@ pub trait ReadyQueueOps {
         id: system_types::task::TaskId,
     ) -> Result<(), ready_queue::EnqueueError>;
 
+    /// Release the scheduler entry of a task reaped on its home CPU.
+    fn forget_task(&mut self, _id: system_types::task::TaskId) {}
+
     /// Шаг 24 (TASK_SET_PRIO): переставить ключи стоящей задачи под
     /// новый (записанный) приоритет. Движки без ключей (klsm) — no-op:
     /// новая постановка прочитает приоритет из записи, стоящая запись
@@ -100,6 +103,10 @@ impl ReadyQueueOps for ready_queue::ReadyQueue {
 }
 
 impl ReadyQueueOps for carbon_bridge::RunQueue {
+    fn forget_task(&mut self, id: system_types::task::TaskId) {
+        self.forget(id);
+    }
+
     fn enqueue_wake(
         &mut self,
         reg: &registry::TaskRegistry<impl system_types::traits::arch::Arch>,
@@ -136,6 +143,10 @@ impl ReadyQueueOps for carbon_bridge::RunQueue {
 }
 
 impl<T: ReadyQueueOps + ?Sized> ReadyQueueOps for ksync::MutexGuard<'_, T> {
+    fn forget_task(&mut self, id: system_types::task::TaskId) {
+        (**self).forget_task(id);
+    }
+
     fn enqueue_wake(
         &mut self,
         reg: &registry::TaskRegistry<impl system_types::traits::arch::Arch>,

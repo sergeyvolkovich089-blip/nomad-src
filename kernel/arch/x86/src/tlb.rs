@@ -61,7 +61,6 @@ use x86_64::VirtAddr;
 use system_types::traits::irq::{IpiHandler, IrqId, LocalIntc as _};
 
 use crate::pcid::AsTlb;
-use crate::regs;
 
 /// Вектор IPI shootdown: под WAKE (0xFB), рядом с таймером (0x40).
 pub const TLB_VECTOR: usize = 0xFA;
@@ -211,7 +210,7 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 fn active_root() -> u64 {
     #[cfg(not(test))]
     {
-        (regs::read_cr3() as u64) & 0x000F_FFFF_FFFF_F000
+        (crate::regs::read_cr3() as u64) & 0x000F_FFFF_FFFF_F000
     }
     // Host tests: CR3 is privileged; the recorded root stands in.
     #[cfg(test)]

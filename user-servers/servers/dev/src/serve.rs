@@ -2160,6 +2160,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             if self.fs.kernel.task_destroy(proc_cap).is_err() {
                 return Reply::err(tag, DEV_E_IO);
             }
+            self.fs.kernel.cap_drop(service_ep);
             self.registry.mark_platform_released(idx);
             self.log_event(DEV_EVT_RELEASE, 0, device_id, task_id, StopReport::default());
             return Reply::released(tag);
@@ -2197,6 +2198,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         if self.fs.kernel.task_destroy(proc_cap).is_err() {
             return Reply::err(tag, DEV_E_IO);
         }
+        self.fs.kernel.cap_drop(service_ep);
         // A planned release is still a kill (there is no unbind
         // handshake): the dead task can no longer stop the device —
         // the manager runs the stop sequence itself, then moves the
@@ -2322,10 +2324,8 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     // Supervision (the SYS_WATCH seam — §11.1, wired)
     // -----------------------------------------------------------------
 
-    /// Arms the fresh driver's death watch: `SYS_WATCH` on its proc
-    /// cap, the notification landing on Dev's own service endpoint
-    /// under [`DEV_BRAND_DEATH`] — the run loop's notify branch routes
-    /// it to [`Dev::note_task_death`].
+    /// Arms the fresh driver's exit watch on Dev's service endpoint.
+    /// The notification names the driver incarnation in the registry.
     ///
     /// Best-effort by design: a driver whose watch could not be armed
     /// still runs (the claim already succeeded — killing it now would
@@ -2369,18 +2369,26 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         // The dead task's id — read before the verdict clears the
         // record (the ledger names what died).
         let mut task_id = 0;
+        let mut dead_driver = None;
         let mut stop = StopReport::default();
         if let Some(idx) = self.registry.device_index(device_id) {
             let driver = self.registry.devices[idx].driver;
             if driver != crate::registry::NO_DRIVER {
                 task_id = self.registry.drivers[driver].task_id;
+                dead_driver = Some(driver);
             }
             stop = self.quiesce_device(idx);
         } else if let Some(idx) = self.registry.platform_index(device_id) {
             let driver = self.registry.platform_devices[idx].driver;
             if driver != crate::registry::NO_DRIVER {
                 task_id = self.registry.drivers[driver].task_id;
+                dead_driver = Some(driver);
             }
+        }
+        if let Some(driver) = dead_driver {
+            let driver = &self.registry.drivers[driver];
+            self.fs.kernel.cap_drop(driver.service_ep);
+            self.fs.kernel.task_release(driver.proc_cap);
         }
         // The strike's clock word (no timer — the timeless budget,
         // the strikes never decay; the ledger still names everything).

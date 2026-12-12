@@ -202,12 +202,21 @@ extern "C" fn routine2(_arg: usize) -> usize {
 /// refuses ESRCH, and the blocks go home (the fake mem's page ledger).
 #[test]
 fn the_create_join_flow() {
-    let mut w = world(64);
+    // A single backed page is enough for TLS and the stack reserves VA only.
+    let mut w = world(1);
     let mut t = 0u64;
     w.state
         .pthread_create(&mut t, &PthreadAttr::default(), routine, 0)
         .unwrap();
     assert_ne!(t, 0, "the pthread_t is the TLS block's address");
+    let stack = unsafe { core::ptr::read((t as usize + th::tls::STACK_BASE) as *const u64) };
+    let stack_size = PthreadAttr::default().stack_size();
+    let spec = w.state.planes().thread.specs.last().unwrap();
+    assert_eq!(spec.upcall_stack, stack as usize + stack_size);
+    assert_eq!(
+        w.state.planes().mem.reserved_spans(),
+        vec![(stack as usize, (stack_size + 32 * 1024) / mimoza_libposix::mem::PAGE)]
+    );
     // The thread's TLS block words: fn/arg/id/stack — the creator's hand.
     assert_eq!(unsafe { core::ptr::read_volatile((t as usize + th::tls::FUNC) as *const usize) as usize }, routine as *const () as usize);
     // The "death": the fake never runs the routine — the test writes
@@ -215,8 +224,10 @@ fn the_create_join_flow() {
     unsafe {
         core::ptr::write_volatile((t as usize + th::tls::RETVAL) as *mut usize, 42);
     }
+    w.state.planes_mut().thread.die(t);
     let ret = w.state.pthread_join(t).unwrap();
     assert_eq!(ret, 42);
+    assert!(w.state.planes().mem.reserved_spans().is_empty());
     // The row retired: a second join refuses ESRCH.
     assert_eq!(w.state.pthread_join(t), Err(Errno::Srch));
 }
@@ -265,21 +276,21 @@ fn the_books_detached_words() {
 /// The main thread's own word: `pthread_self` answers the standing
 /// zero (the single-threaded truth) until a thread exists — and the
 /// spawned spec reached the plane whole (the TLS VA, the
-/// trampoline's entry, the stack's page-aligned top).
+/// trampoline's entry, and its initial SysV stack pointer).
 #[test]
 fn the_self_word_and_the_spec() {
     let mut w = world(64);
     assert_eq!(w.state.pthread_self(), 0, "the main thread's zero word");
     let mut t = 0u64;
     let mut a = PthreadAttr::default();
-    a.stacksize = 16 * 1024; // 4 pages of stack + 1 of TLS
+    a.stacksize = 16 * 1024; // 4 reserved stack pages and 1 mapped TLS page
     w.state.pthread_create(&mut t, &a, routine, 5).unwrap();
     // The spec reached the fake whole.
     let spec = w.state.planes().thread.specs.last().copied().unwrap();
     assert_eq!(spec.tls_va, t);
     assert_eq!(spec.entry, mimoza_libposix::real::thread_trampoline_va());
     assert_eq!(spec.prio, a.prio);
-    assert_eq!(spec.sp & 0xfff, 0, "the stack's page-aligned top");
+    assert_eq!(spec.sp & 0xfff, 4088, "one return-address slot below the stack top");
     // The TLS block's arg word (the routine's argument rode whole).
     assert_eq!(
         unsafe { core::ptr::read_volatile((t as usize + th::tls::ARG) as *const usize) },
@@ -413,22 +424,18 @@ fn the_synchronization_row() {
 
 #[test]
 fn failed_tls_allocation_releases_stack() {
-    let mut w = world(16);
+    let mut w = world(0);
     let mut thread = 0;
     assert_eq!(
         w.state.pthread_create(&mut thread, &PthreadAttr::default(), routine, 0),
         Err(Errno::NoMem)
     );
-    assert_eq!(w.state.planes().mem.pages_released(), 16);
+    assert!(w.state.planes().mem.reserved_spans().is_empty());
     assert_eq!(thread, 0);
 }
 
-/// The D+ round's own split: the join's BEGIN answers the park word
-/// (the row's own dead/detached words) with NO park inside, the
-/// FINISH retires the row — the composition the C row drives with the
-/// park OUTSIDE the book's lock (the live-lock's closing word).
 #[test]
-fn the_join_split_row() {
+fn join_and_detach_keep_mappings_until_kernel_exit() {
     let mut w = world(64);
     let mut t = 0u64;
     let attr = th::PthreadAttr::default();
@@ -436,18 +443,29 @@ fn the_join_split_row() {
         0
     }
     w.state.pthread_create(&mut t, &attr, zero, 0).unwrap();
-    // The begin: the park is owed (the row lives, not dead).
-    assert_eq!(w.state.pthread_join_begin(t), Ok(true));
+    let handles = w.state.pthread_join_begin(t).unwrap();
+    assert_eq!(w.state.pthread_join_begin(t), Err(Errno::InVal));
+    assert_eq!(w.state.pthread_detach(t), Err(Errno::InVal));
     // A detached row answers EINVAL at the begin (never a park).
     let mut t2 = 0u64;
     let mut detached = th::PthreadAttr::default();
     detached.detached = th::CREATE_DETACHED;
     w.state.pthread_create(&mut t2, &detached, routine, 0).unwrap();
     assert_eq!(w.state.pthread_join_begin(t2), Err(Errno::InVal));
-    // The death: the begin answers Ok(false) (no park owed), the
-    // finish retires the row.
     w.state.pthread_exit_state(t, 77);
-    assert_eq!(w.state.pthread_join_begin(t), Ok(false));
-    assert_eq!(w.state.pthread_join_finish(t).unwrap(), 77);
+    w.state.pthread_exit_state(t2, 0);
+    let waited = w.state.planes_mut().thread.thread_wait(handles);
+    assert_eq!(w.state.pthread_join_finish(t, waited), Err(Errno::Again));
+    assert!(w.state.planes().mem.covers(t as usize));
+    assert!(w.state.planes().mem.covers(t2 as usize));
+    assert_eq!(w.state.planes().mem.reserved_spans().len(), 2);
+
+    w.state.planes_mut().thread.die(t);
+    w.state.planes_mut().thread.die(t2);
+    assert_eq!(w.state.pthread_join(t), Ok(77));
     assert_eq!(w.state.pthread_join(t), Err(Errno::Srch));
+    assert_eq!(w.state.pthread_detach(t2), Err(Errno::Srch));
+    assert!(w.state.planes().mem.reserved_spans().is_empty());
+    assert!(!w.state.planes().mem.covers(t as usize));
+    assert!(!w.state.planes().mem.covers(t2 as usize));
 }

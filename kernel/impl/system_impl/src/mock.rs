@@ -128,23 +128,33 @@ unsafe impl VirtualMemory for MockVm {
         }
         let v = virt.as_usize();
         let end = v.checked_add(len).ok_or(MapError::OutOfRegion)?;
-        // Вырываемый интервал обязан целиком лежать в ОДНОМ отображении
-        // (пересечения запрещены AlreadyMapped). Найдена запись — вынуть
-        // и вернуть в таблицы остатки по краям, как это сделал бы проход
-        // PTE: частичный unmap оставляет два живых хвоста.
-        let idx = st
-            .entries
-            .iter()
-            .position(|(va, l, _, _)| *va <= v && end <= va + l)
-            .ok_or(MapError::NotMapped)?;
-        let (eva, elen, ephys, eflags) = st.entries.remove(idx);
-        if eva < v {
-            st.entries.push((eva, v - eva, ephys, eflags));
+        // Check the whole range before removing any of it. Adjacent
+        // mappings can have been installed by distinct map calls.
+        let mut cursor = v;
+        let mut first = None;
+        while cursor < end {
+            let &(base, len, phys, _) = st.entries.iter()
+                .find(|&&(base, len, _, _)| base <= cursor && cursor < base + len)
+                .ok_or(MapError::NotMapped)?;
+            first.get_or_insert(PhysicalAddress::new(phys + cursor - base));
+            cursor = base + len;
         }
-        if end < eva + elen {
-            st.entries.push((end, eva + elen - end, ephys + (end - eva), eflags));
-        }
-        Ok(PhysicalAddress::new(ephys + (v - eva)))
+        let mut tails = Vec::new();
+        st.entries.retain(|&(base, len, phys, flags)| {
+            let top = base + len;
+            if top <= v || base >= end {
+                return true;
+            }
+            if base < v {
+                tails.push((base, v - base, phys, flags));
+            }
+            if top > end {
+                tails.push((end, top - end, phys + end - base, flags));
+            }
+            false
+        });
+        st.entries.extend(tails);
+        Ok(first.expect("nonempty mapped range"))
     }
 
     fn translate(&self, virt: VirtualAddress) -> Option<(PhysicalAddress, MemoryFlags)> {

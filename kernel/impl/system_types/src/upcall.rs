@@ -116,6 +116,8 @@ pub struct Delivered {
 /// обработчик. `None` — записать кадр не удалось (стек не отображён,
 /// read-only, переполнен): вызывающий откатывается на прежний путь
 /// (fault-bind/kill). Частичная запись безвредна — она ниже rsp.
+/// После первой ошибки записи `prepare` получает точный диапазон
+/// кадра и адреса возврата, чтобы закоммитить страницы перед повтором.
 ///
 /// Соглашение входа: rdi = причина, rsi = адрес кадра, rdx = fault_addr;
 /// rsp выровнен как при `call` (rsp % 16 == 8), по [rsp] — адрес
@@ -127,6 +129,7 @@ pub fn build_frame(
     reason: u64,
     blocked: bool,
     uc: &dyn UserCopy,
+    prepare: impl FnOnce(core::ops::Range<usize>),
 ) -> Option<Delivered> {
     if !cfg.valid() {
         return None;
@@ -140,8 +143,9 @@ pub fn build_frame(
     };
     let frame_addr = top.checked_sub(UPCALL_FRAME_SIZE as u64)? & !0xF;
     let sp = frame_addr.checked_sub(8)?;
+    let end = frame_addr.checked_add(UPCALL_FRAME_SIZE as u64)?;
     let floor = if cfg.on_alt_stack(regs.rsp) { cfg.alt_base } else { 0 };
-    if sp <= floor || !canonical_user(sp) || sp.checked_add(8 + UPCALL_FRAME_SIZE as u64)? > USER_TOP {
+    if sp <= floor || !canonical_user(sp) || end > USER_TOP {
         return None;
     }
     let frame = UpcallFrame {
@@ -155,11 +159,15 @@ pub fn build_frame(
     let bytes = unsafe {
         core::slice::from_raw_parts(&frame as *const UpcallFrame as *const u8, UPCALL_FRAME_SIZE)
     };
-    if !uc.copy_to_user(sp as usize, &0u64.to_le_bytes()) {
-        return None;
-    }
-    if !uc.copy_to_user(frame_addr as usize, bytes) {
-        return None;
+    let write = || {
+        uc.copy_to_user(sp as usize, &0u64.to_le_bytes())
+            && uc.copy_to_user(frame_addr as usize, bytes)
+    };
+    if !write() {
+        prepare(sp as usize..end as usize);
+        if !write() {
+            return None;
+        }
     }
     let mut out = *regs;
     out.rip = cfg.entry;
@@ -257,7 +265,7 @@ mod tests {
     #[test]
     fn frame_skips_the_red_zone_and_aligns_like_a_call() {
         let uc = MockUserCopy::new();
-        let d = build_frame(&cfg(), &regs(), 0xdead, 14, true, &uc).unwrap();
+        let d = build_frame(&cfg(), &regs(), 0xdead, 14, true, &uc, |_| {}).unwrap();
         assert!(d.frame_addr + UPCALL_FRAME_SIZE as u64 <= 0x7fff_0000 - RED_ZONE);
         assert_eq!(d.frame_addr & 0xF, 0);
         assert_eq!(d.regs.rsp % 16, 8);
@@ -272,40 +280,81 @@ mod tests {
     }
 
     #[test]
+    fn frame_retry_prepares_only_pages_that_the_frame_uses() {
+
+        struct PagedCopy {
+            mapped: Mutex<Vec<usize>>,
+            copy: MockUserCopy,
+        }
+
+        impl UserCopy for PagedCopy {
+            fn copy_from_user(&self, va: usize, dst: &mut [u8]) -> bool {
+                self.copy.copy_from_user(va, dst)
+            }
+
+            fn copy_to_user(&self, va: usize, src: &[u8]) -> bool {
+                let pages = self.mapped.lock().unwrap();
+                (va..va + src.len()).all(|addr| pages.contains(&(addr & !4095)))
+                    && self.copy.copy_to_user(va, src)
+            }
+        }
+
+        let boundary = 0x8000;
+        for (padding, budget) in [(16, 1), (0, 2)] {
+            let mut regs = regs();
+            regs.rsp = (boundary + UPCALL_FRAME_SIZE + padding) as u64 + RED_ZONE;
+            let uc = PagedCopy { mapped: Mutex::new(Vec::new()), copy: MockUserCopy::new() };
+            let delivered = build_frame(&cfg(), &regs, 0, 14, false, &uc, |range| {
+                let first = range.start & !4095;
+                let pages: Vec<_> = (first..range.end).step_by(4096).collect();
+                assert_eq!(pages.len(), budget);
+                *uc.mapped.lock().unwrap() = pages;
+            }).unwrap();
+            let expected_start = boundary + padding - 8;
+            assert_eq!(delivered.regs.rsp, expected_start as u64);
+            assert_eq!(uc.mapped.lock().unwrap().as_slice(), &if budget == 1 {
+                vec![boundary]
+            } else {
+                vec![boundary - 4096, boundary]
+            });
+        }
+    }
+
+    #[test]
     fn the_alt_stack_is_used_once_and_nesting_continues_below() {
         let uc = MockUserCopy::new();
         let c = UpcallCfg { entry: 0x402_000, alt_base: 0x6000_0000, alt_len: 0x4000 };
-        let d = build_frame(&c, &regs(), 0, 0, false, &uc).unwrap();
+        let d = build_frame(&c, &regs(), 0, 0, false, &uc, |_| {}).unwrap();
         assert!(d.frame_addr >= 0x6000_0000 && d.frame_addr < 0x6000_4000);
         // Вложенный сигнал внутри обработчика: уже на altstack — ниже.
-        let d2 = build_frame(&c, &d.regs, 0, 0, false, &uc).unwrap();
+        let d2 = build_frame(&c, &d.regs, 0, 0, false, &uc, |_| {}).unwrap();
         assert!(d2.frame_addr + (UPCALL_FRAME_SIZE as u64) <= d.regs.rsp - RED_ZONE);
         // Альтернативный стек исчерпан — отказ, а не запись мимо.
         let tiny = UpcallCfg { entry: 0x402_000, alt_base: 0x6000_0000, alt_len: 2 * UPCALL_FRAME_SIZE as u64 };
-        let a = build_frame(&tiny, &regs(), 0, 0, false, &uc).unwrap();
-        let b = build_frame(&tiny, &a.regs, 0, 0, false, &uc);
+        let a = build_frame(&tiny, &regs(), 0, 0, false, &uc, |_| {}).unwrap();
+        let b = build_frame(&tiny, &a.regs, 0, 0, false, &uc, |_| {});
         assert!(b.is_none(), "стек исчерпан");
     }
 
     #[test]
     fn an_unwritable_stack_or_bad_config_delivers_nothing() {
         let uc = MockUserCopy::failing();
-        assert!(build_frame(&cfg(), &regs(), 0, 0, false, &uc).is_none());
+        assert!(build_frame(&cfg(), &regs(), 0, 0, false, &uc, |_| {}).is_none());
         let ok = MockUserCopy::new();
         let mut bad = cfg();
         bad.entry = 0;
-        assert!(build_frame(&bad, &regs(), 0, 0, false, &ok).is_none());
+        assert!(build_frame(&bad, &regs(), 0, 0, false, &ok, |_| {}).is_none());
         bad.entry = 0xffff_8000_0000_0000; // в ядре
-        assert!(build_frame(&bad, &regs(), 0, 0, false, &ok).is_none());
+        assert!(build_frame(&bad, &regs(), 0, 0, false, &ok, |_| {}).is_none());
         let mut low = regs();
         low.rsp = 64; // под red zone
-        assert!(build_frame(&cfg(), &low, 0, 0, false, &ok).is_none());
+        assert!(build_frame(&cfg(), &low, 0, 0, false, &ok, |_| {}).is_none());
     }
 
     #[test]
     fn return_rejects_hostile_frames_and_cleans_rflags() {
         let uc = MockUserCopy::new();
-        let d = build_frame(&cfg(), &regs(), 0, 0, false, &uc).unwrap();
+        let d = build_frame(&cfg(), &regs(), 0, 0, false, &uc, |_| {}).unwrap();
         // Правим кадр на стеке: некаконичный rip, грязные флаги.
         let mut evil = UpcallFrame { regs: regs(), ..Default::default() };
         evil.regs.rip = 0xffff_8000_0000_0000;

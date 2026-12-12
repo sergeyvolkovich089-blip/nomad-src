@@ -4,11 +4,11 @@
 //! round's): **`TASK_CTX_CREATE` №9** creates a context under a TCB
 //! (the contexts of one TCB share the process's address space — the
 //! thread's whole truth), **`TASK_CTX_REGS` №10** sets the entry and
-//! the two argument words (the trampoline and its TLS pointer),
+//! the two argument words (the TLS pointer and alternate stack base),
 //! **`TASK_TLS` №11** binds the FS base (the TLS plane — settable
 //! pre-start, exactly where `pthread_create` is), **`TASK_START` №12**
 //! lifts, **`TASK_EXIT_BIND` №39** delivers the thread's death word
-//! to a sleep handle (the real, kernel-parked `join`), and
+//! to a private channel (used by `join` and the detached sweep), and
 //! **`FUTEX_WAIT`/`FUTEX_WAKE` №55/№56** are the mutex/cond/once
 //! words. There is no clone verb and none is needed: a thread IS a
 //! context of the process's own TCB.
@@ -86,6 +86,7 @@ pub const STACK_MIN: usize = 4096;
 pub const STACK_DEFAULT: usize = 64 * 1024;
 /// The stack size's ceiling (8 MiB).
 pub const STACK_MAX: usize = 8 * 1024 * 1024;
+pub(crate) const UPCALL_STACK_SIZE: usize = 32 * 1024;
 /// How many specific-data keys the TLS block holds.
 pub const KEYS_MAX: usize = 32;
 /// The TLS block's own size (one page, the keys inside).
@@ -197,6 +198,8 @@ pub struct ThreadSpec {
     pub entry: usize,
     /// The stack's top (the `sp` word).
     pub sp: u64,
+    /// Base of the alternate upcall stack.
+    pub upcall_stack: usize,
     /// The priority band (the loader's own 100 default).
     pub prio: usize,
 }
@@ -206,8 +209,8 @@ pub struct ThreadSpec {
 /// The thread plane seam — the kernel's own thread words, typed. The
 /// fake drives the battery; the real adapter ([`crate::real::RealThread`])
 /// drives `TASK_CTX_CREATE`/`TASK_TLS`/`TASK_CTX_REGS`/`TASK_START`,
-/// the per-thread `TASK_EXIT_BIND` onto a sleep handle (the join's
-/// park), and the `FUTEX_WAIT`/`WAKE` pair over per-page buckets of
+/// the per-thread `TASK_EXIT_BIND` onto a private IPC channel, and
+/// the `FUTEX_WAIT`/`WAKE` pair over per-page buckets of
 /// `SLEEP_HANDLE_CREATE` sync objects.
 pub trait ThreadPlane {
     /// Whether any thread ever spawned (the lock-arming word: the
@@ -218,18 +221,18 @@ pub trait ThreadPlane {
     /// lazy `TASK_CREATE(self_as)` — a process owns its AS cap with
     /// `MAP`, the TCB verb's own right), the FS base bound to the
     /// TLS block, the regs pointed at the trampoline with the TLS
-    /// pointer as arg0, the death bind armed onto the join handle,
-    /// the start. The book's row is the CALLER's word.
-    fn thread_spawn(&mut self, spec: &ThreadSpec) -> Result<(), Errno>;
+    /// pointer as arg0, the death bind, and the start.
+    fn thread_spawn(&mut self, spec: &ThreadSpec) -> Result<ThreadHandles, Errno>;
 
-    /// The join's park: waits for the thread under `tls` to die (the
-    /// real word parks on the thread's own sleep handle — the kernel
-    /// wakes it at the death; the fake answers from its script).
-    fn thread_join(&mut self, tls: u64) -> Result<(), Errno>;
+    /// Wait for the kernel's exit notification. A failed wait leaves the
+    /// thread's resources owned by the book.
+    fn thread_wait(&self, handles: ThreadHandles) -> Result<(), Errno>;
 
-    /// `pthread_exit`'s kernel word: `TASK_EXIT` verbatim (never
-    /// returns; the death bind fires the joiner's park).
-    fn thread_exit(&self, code: usize) -> !;
+    /// Try to consume the same notification without parking.
+    fn thread_poll_exit(&self, handles: ThreadHandles) -> bool;
+
+    /// Release a context and its notification channel after confirmation.
+    fn thread_reap(&mut self, handles: ThreadHandles);
 
     /// `pthread_self`'s word: the CURRENT thread's TLS block address
     /// (the real reads `fs:[0]` — the segment register reads the
@@ -276,6 +279,14 @@ pub trait RawFutex {
 
 // -- the book (the api state's own rows) ------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadHandles {
+    /// Owned handle for the kernel context.
+    pub ctx: nomad::cap::CapHandle,
+    /// Owned handle for its exit channel.
+    pub death: nomad::cap::CapHandle,
+}
+
 /// One book row: a thread the api created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadRow {
@@ -286,10 +297,9 @@ pub struct ThreadRow {
     /// The stack block's span (the cleanup words).
     pub stack_base: u64,
     pub stack_size: usize,
+    pub handles: ThreadHandles,
     /// Whether detached (never joinable; the stack frees at the sweep).
     pub detached: bool,
-    /// Whether dead (the exit's word — the join reaps, the sweep frees).
-    pub dead: bool,
 }
 
 /// The thread book — the api state's own rows (the C module's global
@@ -336,16 +346,17 @@ impl ThreadBook {
         self.rows.iter_mut().find(|r| r.tls == tls)
     }
 
-    /// Marks the row dead (the exit's word — the join/sweep's own).
-    pub fn mark_dead(&mut self, tls: u64) {
-        if let Some(r) = self.rows.iter_mut().find(|r| r.tls == tls) {
-            r.dead = true;
-        }
-    }
-
     /// Marks a thread as currently being joined (`false` if already being joined).
     pub fn mark_joining(&mut self, tls: u64) -> bool {
         self.joining.insert(tls)
+    }
+
+    pub fn is_joining(&self, tls: u64) -> bool {
+        self.joining.contains(&tls)
+    }
+
+    pub fn clear_joining(&mut self, tls: u64) {
+        self.joining.remove(&tls);
     }
 
     /// Removes the row (the join's reaping word).
@@ -362,20 +373,8 @@ impl ThreadBook {
         id
     }
 
-    /// The dead detached rows' spans (the sweep's word — the stacks
-    /// of threads nobody joins; the freeing is the caller's, the
-    /// rows retire here).
-    pub fn take_sweepable(&mut self) -> Vec<ThreadRow> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < self.rows.len() {
-            if self.rows[i].dead && self.rows[i].detached {
-                out.push(self.rows.remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        out
+    pub fn detached(&self) -> impl Iterator<Item = &ThreadRow> {
+        self.rows.iter().filter(|row| row.detached)
     }
 
     /// `pthread_key_create`: one fresh key id (≤ [`KEYS_MAX`] — else
@@ -674,24 +673,27 @@ impl ThreadPlane for FakeThread {
         self.tls
     }
 
-    fn thread_spawn(&mut self, spec: &ThreadSpec) -> Result<(), Errno> {
+    fn thread_spawn(&mut self, spec: &ThreadSpec) -> Result<ThreadHandles, Errno> {
         self.armed = true;
         self.specs.push(*spec);
-        Ok(())
+        let handle = nomad::cap::CapHandle(spec.tls_va as usize);
+        Ok(ThreadHandles { ctx: handle, death: handle })
     }
 
-    fn thread_join(&mut self, tls: u64) -> Result<(), Errno> {
-        if self.dead.contains(&tls) {
+    fn thread_wait(&self, handles: ThreadHandles) -> Result<(), Errno> {
+        if self.thread_poll_exit(handles) {
             Ok(())
         } else {
-            // The fake's honest word: never parked on the host — the
-            // battery arms deaths before joining.
-            Ok(())
+            Err(Errno::Again)
         }
     }
 
-    fn thread_exit(&self, _code: usize) -> ! {
-        unreachable!("the fake's exit is never called")
+    fn thread_poll_exit(&self, handles: ThreadHandles) -> bool {
+        self.dead.contains(&(handles.death.0 as u64))
+    }
+
+    fn thread_reap(&mut self, handles: ThreadHandles) {
+        self.dead.retain(|tls| *tls != handles.death.0 as u64);
     }
 
     fn self_tls(&self) -> u64 {
@@ -746,22 +748,21 @@ impl RawFutex for FakeThread {
 mod tests {
     use super::*;
 
-    /// The book's own words: ids never 0, rows by tls, the sweep
-    /// takes only dead-detached, keys allocate and refuse at the cap.
+    /// The book's own words: ids never 0, rows by TLS, and keys reuse slots.
     #[test]
     fn the_books_own_words() {
         let mut b = ThreadBook::new();
         let id = b.fresh_id();
         assert_eq!(id, 1);
-        b.add(ThreadRow { id, tls: 0x1000, stack_base: 0x2000, stack_size: 4096, detached: true, dead: false });
+        let cap = nomad::cap::CapHandle(1);
+        b.add(ThreadRow {
+            id, tls: 0x1000, stack_base: 0x2000, stack_size: 4096, detached: true,
+            handles: ThreadHandles { ctx: cap, death: cap },
+        });
         assert!(b.by_tls(0x1000).is_some());
         assert_eq!(b.by_tls(0x1000).unwrap().id, 1);
-        // The sweep: a live detached row stays; a dead one goes.
-        assert!(b.take_sweepable().is_empty());
-        b.mark_dead(0x1000);
-        let swept = b.take_sweepable();
-        assert_eq!(swept.len(), 1);
-        assert_eq!(swept[0].tls, 0x1000);
+        assert_eq!(b.detached().count(), 1);
+        assert_eq!(b.remove(0x1000).unwrap().tls, 0x1000);
         assert!(b.by_tls(0x1000).is_none());
         // The keys: fresh ids, the delete drops the destructor row.
         let k = b.key_create(None).unwrap();

@@ -104,7 +104,10 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Буфер больше выборки — копируем выборку (сколько есть).
         let copy_bytes = total_bytes.min(len);
 
-        let usercopy = self.usercopy.ok_or(SysError::Unavailable)?;        // Валидация и копия под ОДНИМ локом ячейки процесса: user-буфер
+        let usercopy = self.usercopy.ok_or(SysError::Unavailable)?;
+        // PLAN 5.4: буфер в резерве — закоммитить ДО лока ячейки.
+        self.commit_user(ctx.proc, user_ptr, copy_bytes, true);
+        // Валидация и копия под ОДНИМ локом ячейки процесса: user-буфер
         // валиден для записи, кернельная копия уезжает в него. После
         // решения работаем только с копией (границы гарантии userptr).
         self.procs.with_process(ctx.proc, |p| {

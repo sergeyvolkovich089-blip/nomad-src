@@ -60,6 +60,18 @@ struct PoolSlot {
     /// Субпул уничтожен: новые списания запрещены, возвраты пробрасываются
     /// родителю, а сама ячейка освобождается только когда `total_pages == 0`.
     destroyed: bool,
+    /// Серийный номер пула (PLAN 5.4): ячейка освобождается и
+    /// переиспользуется, а резерв `MEM_RESERVE` хранит пул по object id
+    /// и не держит его живым. Коммит сверяет серийник — новый пул в той
+    /// же ячейке не платит за чужой резерв.
+    serial: u64,
+}
+
+/// Следующий серийный номер пула (0 не выдаётся).
+static NEXT_SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn next_serial() -> u64 {
+    NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Реестр пулов физических кадров.
@@ -112,6 +124,7 @@ impl PoolTable {
             max_order,
             parent: None,
             destroyed: false,
+            serial: next_serial(),
         });
         Ok(Self::pool_object_id(index))
     }
@@ -147,6 +160,7 @@ impl PoolTable {
             max_order: eff_order,
             parent: Some(parent_id),
             destroyed: false,
+            serial: next_serial(),
         };
         match self.install_slot(slot_val) {
             Ok(index) => Ok(Self::pool_object_id(index)),
@@ -235,6 +249,27 @@ impl PoolTable {
 
     /// Списать `pages` страниц 4К под анонимную память (`MEM_ANON`):
     /// кадры по одному, потолок `order` пула не участвует.
+    /// Серийный номер живого пула (см. `PoolSlot::serial`).
+    pub fn serial(&self, object_id: usize) -> Option<u64> {
+        let cell = self.slot(object_id).ok()?;
+        cell.lock().as_ref().filter(|s| !s.destroyed).map(|s| s.serial)
+    }
+
+    /// [`Self::charge_pages`], если в ячейке всё тот же пул `serial`.
+    pub fn charge_pages_of(&self, object_id: usize, serial: u64, pages: usize) -> Result<(), PoolError> {
+        let cell = self.slot(object_id)?;
+        let mut guard = cell.lock();
+        let slot = guard
+            .as_mut()
+            .filter(|s| !s.destroyed && s.serial == serial)
+            .ok_or(PoolError::NoSuchPool(object_id))?;
+        if slot.budget_pages < pages {
+            return Err(PoolError::Quota { requested: pages, available: slot.budget_pages });
+        }
+        slot.budget_pages -= pages;
+        Ok(())
+    }
+
     pub fn charge_pages(&self, object_id: usize, pages: usize) -> Result<(), PoolError> {
         let cell = self.slot(object_id)?;
         let mut guard = cell.lock();

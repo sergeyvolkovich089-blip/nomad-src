@@ -23,6 +23,12 @@ pub const VOID_CAP: u64 = u64::MAX;
 /// The badge of the storage supervisor's FS sender: only it may use
 /// the whole media plane.
 pub const FS_MEDIA_BRAND: u64 = 0x646d_7366; // tag("fsmd")
+/// Stable VirtIO Block media IDs are this prefix followed by the PCI BDF.
+pub const FS_VIRTIO_MEDIA_PREFIX: u64 = (u32::from_le_bytes(*b"vblk") as u64) << 32;
+
+pub const fn is_virtio_media(id: u64) -> bool {
+    id & !0xffff == FS_VIRTIO_MEDIA_PREFIX
+}
 /// The top 16 bits of a utility's own media badge (`tag << 48 | pid`,
 /// minted by the process manager for apps whose manifest grants
 /// `media`). Such a badge may use MEDIA_LIST, FORMAT and FSCK (the

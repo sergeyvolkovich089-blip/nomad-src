@@ -21,6 +21,7 @@
 #define NM_FS_OP_WRITE    UINT64_C(3)   /* handle, offset, frame -> n bytes */
 #define NM_FS_OP_CLOSE    UINT64_C(4)   /* handle */
 #define NM_FS_OP_OPEN_BUF UINT64_C(5)   /* frame: absolute path -> handle, size */
+#define NM_FS_OP_WALK     UINT64_C(6)   /* dir handle, frame: name -> child handle */
 #define NM_FS_OP_STAT     UINT64_C(7)   /* handle -> one stat record in the frame */
 #define NM_FS_OP_READDIR  UINT64_C(8)   /* handle, cookie -> bytes, next cookie */
 #define NM_FS_OP_CREATE   UINT64_C(9)   /* dir handle, kind, frame: name -> handle */

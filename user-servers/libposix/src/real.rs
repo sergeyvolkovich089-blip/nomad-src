@@ -333,7 +333,7 @@ impl RealVfs {
         let reply = Self::checked(self.dialogue(fs::FS_OP_OPEN_BUF, 0, 0, true)?)?;
         let handle = reply.result0;
         match self.stat_handle(handle) {
-            Ok(mut st) => Ok((handle, st)),
+            Ok(st) => Ok((handle, st)),
             Err(e) => {
                 let _ = self.close(handle);
                 Err(e)
@@ -517,7 +517,7 @@ impl Vfs for RealVfs {
         let reply = Self::checked(self.dialogue(fs::FS_OP_OPENAT, dir, 0, true)?)?;
         let handle = reply.result0;
         match self.stat_handle(handle) {
-            Ok(mut st) => Ok((handle, st)),
+            Ok(st) => Ok((handle, st)),
             Err(e) => {
                 let _ = self.close(handle);
                 Err(e)
@@ -530,7 +530,7 @@ impl Vfs for RealVfs {
         let reply = Self::checked(self.dialogue(fs::FS_OP_WALK, dir, 0, true)?)?;
         let handle = reply.result0;
         match self.stat_handle(handle) {
-            Ok(mut st) => Ok((handle, st)),
+            Ok(st) => Ok((handle, st)),
             Err(e) => {
                 let _ = self.close(handle);
                 Err(e)
@@ -2147,12 +2147,16 @@ impl RealMem {
 }
 
 impl crate::mem::MemPlane for RealMem {
+    // The birthright pool and self-AS are conveyed references (the
+    // tranche's grants), never owned: every verb names `Ref` — the
+    // 2026-12-12 fix (PLAN 5.4's stand run): the `Owned` word answered
+    // CAP_NOT_FOUND, so no app `mmap` had ever mapped a page.
     fn anon(&mut self, va: usize, len: usize, rights: crate::mem::MemRights) -> Result<(), Errno> {
         Self::res(nomad::mem::mem_anon(
             self.pool,
-            CapKind::Owned,
+            CapKind::Ref,
             self.as_cap,
-            CapKind::Owned,
+            CapKind::Ref,
             va,
             len,
             Rights(rights.0),
@@ -2161,11 +2165,11 @@ impl crate::mem::MemPlane for RealMem {
     }
 
     fn unmap(&mut self, va: usize, len: usize) -> Result<(), Errno> {
-        Self::res(nomad::mem::mem_unmap(self.as_cap, va, len)).map(|_| ())
+        Self::res(nomad::mem::mem_unmap_kind(self.as_cap, CapKind::Ref, va, len)).map(|_| ())
     }
 
     fn protect(&mut self, va: usize, len: usize, rights: crate::mem::MemRights) -> Result<(), Errno> {
-        Self::res(nomad::mem::mem_protect(self.as_cap, va, len, Rights(rights.0))).map(|_| ())
+        Self::res(nomad::mem::mem_protect_kind(self.as_cap, CapKind::Ref, va, len, Rights(rights.0))).map(|_| ())
     }
 
     fn write_page(&mut self, va: usize, data: &[u8]) {
@@ -2174,14 +2178,31 @@ impl crate::mem::MemPlane for RealMem {
             core::ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len());
         }
     }
+
+    fn reserve(&mut self, va: usize, len: usize, rights: crate::mem::MemRights) -> Result<(), Errno> {
+        Self::res(nomad::mem::mem_reserve(
+            self.pool,
+            CapKind::Ref,
+            self.as_cap,
+            CapKind::Ref,
+            va,
+            len,
+            Rights(rights.0),
+        ))
+        .map(|_| ())
+    }
+
+    fn unreserve(&mut self, va: usize, len: usize) -> Result<(), Errno> {
+        Self::res(nomad::mem::mem_unreserve(self.as_cap, CapKind::Ref, va, len)).map(|_| ())
+    }
 }
 
 /// The real thread plane — the kernel's own thread words over the
 /// birthright pair: the process's own TCB (lazily `TASK_CREATE`'d —
 /// a process owns its AS cap with `MAP`, the verb's own right), the
 /// per-thread `TASK_CTX_CREATE`/`TASK_TLS`/`TASK_CTX_REGS`/
-/// `TASK_START` lift, the per-thread `TASK_EXIT_BIND` onto a sleep
-/// handle (the join's real kernel park), and the `FUTEX_WAIT`/
+/// `TASK_START` lift, the per-thread `TASK_EXIT_BIND` onto a private
+/// channel, and the `FUTEX_WAIT`/
 /// `FUTEX_WAKE` pair over per-page buckets of `SLEEP_HANDLE_CREATE`
 /// sync objects (the key IS the sync cap — the address is the WAIT's
 /// own value check only; a bucket collision wakes a wrong waiter,
@@ -2194,8 +2215,8 @@ pub struct RealThread {
     /// The process's own TCB (lazily created — the first thread's
     /// word; the contexts of one TCB share the address space).
     tcb: Option<CapHandle>,
-    /// The live threads: (tls VA, ctx cap, join sleep handle).
-    threads: Vec<(u64, CapHandle, CapHandle)>,
+    /// The initial thread's TLS pointer, which the loader may randomize.
+    main_tls: u64,
     /// The futex bucket table: 16 sync handles, keyed by
     /// `(uaddr >> 12) & 15` — lazily created, never freed (the
     /// process-lifetime word).
@@ -2211,7 +2232,7 @@ impl RealThread {
             as_cap,
             pool,
             tcb: None,
-            threads: Vec::new(),
+            main_tls: 0,
             buckets: [None; 16],
             armed: false,
         }
@@ -2222,6 +2243,19 @@ impl RealThread {
         match r {
             nomad::SysResult::Ok(v) => Ok(v),
             nomad::SysResult::Err(c) => Err(crate::mem::errno_from_kernel(c)),
+        }
+    }
+
+    // The notification is queued only after the kernel has removed the
+    // context. A blocking join and a nonblocking detached sweep can use
+    // the same event, with exactly one consumer selected by the book.
+    fn wait_for_exit(handles: crate::thread::ThreadHandles) -> Result<(), Errno> {
+        loop {
+            let (result, _) = nomad::ipc::ipc_recv_buf(handles.death, CapKind::Owned, 0, 0);
+            match result {
+                nomad::SysResult::Err(nomad::abi::code::IPC_INTERRUPTED) => continue,
+                result => return Self::res(result).map(|_| ()),
+            }
         }
     }
 
@@ -2257,100 +2291,70 @@ impl crate::thread::ThreadPlane for RealThread {
         self.armed
     }
 
-    fn thread_spawn(&mut self, spec: &crate::thread::ThreadSpec) -> Result<(), Errno> {
-        // 1. The process's own TCB (the lazy word).
+    fn thread_spawn(&mut self, spec: &crate::thread::ThreadSpec) -> Result<crate::thread::ThreadHandles, Errno> {
+        if !self.armed {
+            self.main_tls = current_tls();
+        }
         let tcb = self.own_tcb()?;
-        // 2. The join handle: the per-thread sleep object the death
-        //    bind fires (the join's real kernel park).
-        let join = Self::res(nomad::sleep::sleep_handle_create())
-            .map(|v| CapHandle(v))?;
-        // 3. The context under the TCB.
-        let ctx = Self::res(nomad::task::task_ctx_create(tcb, CapKind::Owned, spec.prio))
-            .map(|v| CapHandle(v))?;
-        // 4. The FS base word: the TLS block (pre-start, exactly
-        //    where `pthread_create` is).
-        Self::res(nomad::task::task_tls(ctx, CapKind::Owned, spec.tls_va as usize))
-            .map(|_| ())?;
-        // 5. The regs: the trampoline's entry, the stack's top, the
-        //    TLS pointer as arg0 (the block carries fn/arg — the
-        //    trampoline's own contract).
-        Self::res(nomad::task::task_ctx_regs(
-            ctx,
-            CapKind::Owned,
-            spec.entry,
-            spec.sp as usize,
-            spec.tls_va as usize,
-            0,
-        ))
-        .map(|_| ())?;
-        // 6. The death bind: the thread's exit word fires the join
-        //    handle (badge = the tls VA — the join's own address word).
-        Self::res(nomad::task::task_exit_bind(
-            ctx,
-            CapKind::Owned,
-            join,
-            CapKind::Owned,
-            spec.tls_va as usize,
-        ))
-        .map(|_| ())?;
-        // 7. The lift.
-        Self::res(nomad::task::task_start(ctx, CapKind::Owned)).map(|_| ())?;
-        self.threads.push((spec.tls_va, ctx, join));
-        self.armed = true;
-        Ok(())
-    }
-
-    fn thread_join(&mut self, tls: u64) -> Result<(), Errno> {
-        let Some(&(_, ctx, join)) = self.threads.iter().find(|(t, _, _)| *t == tls) else {
-            return Err(Errno::Srch);
+        let death = CapHandle(Self::res(nomad::ipc::ipc_channel_create(2))?);
+        let ctx = match Self::res(nomad::task::task_ctx_create(tcb, CapKind::Owned, spec.prio)) {
+            Ok(ctx) => CapHandle(ctx),
+            Err(e) => {
+                let _ = nomad::cap::cap_destroy_owned(death);
+                return Err(e);
+            }
         };
-        Self::res(nomad::sleep::sleep_wait(join, CapKind::Owned)).map(|_| ())?;
-        self.threads.retain(|(t, _, _)| *t != tls);
-        let _ = nomad::cap::cap_destroy_owned(ctx);
-        let _ = nomad::cap::cap_destroy_owned(join);
-        Ok(())
+
+        let start = || {
+            Self::res(nomad::task::task_tls(ctx, CapKind::Owned, spec.tls_va as usize))?;
+            Self::res(nomad::task::task_ctx_regs(
+                ctx,
+                CapKind::Owned,
+                spec.entry,
+                spec.sp as usize,
+                spec.tls_va as usize,
+                spec.upcall_stack,
+            ))?;
+            Self::res(nomad::task::task_exit_bind(ctx, CapKind::Owned, death, CapKind::Owned, 0))?;
+            Self::res(nomad::task::task_start(ctx, CapKind::Owned))
+        };
+        let handles = crate::thread::ThreadHandles { ctx, death };
+        if let Err(e) = start() {
+            // An unstarted context cannot use the mappings. Kill it before
+            // giving up the cap used to name it.
+            let _ = nomad::task::task_kill(ctx, CapKind::Owned);
+            self.thread_reap(handles);
+            return Err(e);
+        }
+        self.armed = true;
+        Ok(handles)
     }
 
-    fn thread_exit(&self, code: usize) -> ! {
-        nomad::task::task_exit(code)
+    fn thread_wait(&self, handles: crate::thread::ThreadHandles) -> Result<(), Errno> {
+        Self::wait_for_exit(handles)
+    }
+
+    fn thread_poll_exit(&self, handles: crate::thread::ThreadHandles) -> bool {
+        matches!(
+            nomad::ipc::ipc_try_recv_buf(handles.death, CapKind::Owned, 0, 0).0,
+            nomad::SysResult::Ok(_)
+        )
+    }
+
+    fn thread_reap(&mut self, handles: crate::thread::ThreadHandles) {
+        let _ = nomad::cap::cap_destroy_owned(handles.ctx);
+        let _ = nomad::cap::cap_destroy_owned(handles.death);
     }
 
     fn self_tls(&self) -> u64 {
         if !self.armed {
             return 0; // the single-threaded word: the caller IS main
         }
-        // The loader's main-thread TCB (2026-12-07) is the main
-        // thread's word: 0, as before the loaders bound one.
-        let main = |base: u64| {
-            if (nomad::tls::MAIN_REGION_VA..nomad::tls::MAIN_REGION_VA + nomad::tls::MAIN_REGION_SPAN).contains(&base) {
-                0
-            } else {
-                base
-            }
-        };
-        // The FS-relative self word: every spawned thread's base
-        // points at its own TLS block (the +0 word IS the address).
-        // The main thread after a creation needs FSGSBASE (`rdfsbase`
-        // — the segment register's own read; qemu `-cpu max` carries
-        // it) — the documented deviation: without it the word
-        // answers only from spawned threads (the base-zero read
-        // would fault).
-        #[cfg(target_arch = "x86_64")]
-        {
-            if fsgsbase_available() {
-                let base = unsafe { rdfsbase() };
-                return main(base);
-            }
-            // The fs-relative word (a spawned thread's own).
-            let p: u64;
-            // SAFETY: the segment read is the architecture's own
-            // instruction — the spawned thread's mapped block.
-            unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) p, options(nostack, readonly)) };
-            return main(p);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
+        let tls = current_tls();
+        if tls == self.main_tls {
             0
+        } else {
+            tls
         }
     }
 
@@ -2407,50 +2411,19 @@ impl crate::thread::RawFutex for RealFutex {
     }
 }
 
-/// Whether the CPU speaks `rdfsbase` (CPUID leaf 7, subleaf 0, EBX bit 0 —
-/// FSGSBASE; qemu's default `qemu64` does NOT, `-cpu max`/`host` do).
-#[cfg(target_arch = "x86_64")]
-fn fsgsbase_available() -> bool {
-    let max_leaf: u32;
-    unsafe {
-        core::arch::asm!(
-            "mov {0}, rbx",
-            "cpuid",
-            "xchg {0}, rbx",
-            out(reg) _,
-            inlateout("eax") 0u32 => max_leaf,
-            lateout("ecx") _,
-            lateout("edx") _,
-        );
+/// The loader and pthread startup both put the thread pointer at FS:0.
+fn current_tls() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let tls: u64;
+        // SAFETY: thread startup installs a mapped TLS block with a self pointer.
+        unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) tls, options(nostack, readonly)) };
+        tls
     }
-    if max_leaf < 7 {
-        return false;
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
     }
-    let ebx_val: u64;
-    unsafe {
-        core::arch::asm!(
-            "mov {0}, rbx",
-            "cpuid",
-            "xchg {0}, rbx",
-            out(reg) ebx_val,
-            inlateout("eax") 7u32 => _,
-            inlateout("ecx") 0u32 => _,
-            lateout("edx") _,
-        );
-    }
-    (ebx_val as u32) & 1 != 0
-}
-
-/// `rdfsbase` — the FS segment register's own read (FSGSBASE's word).
-#[cfg(target_arch = "x86_64")]
-unsafe fn rdfsbase() -> u64 {
-    let v: u64;
-    // SAFETY: the guarded instruction (the caller checked the CPUID
-    // bit — the gate's own word).
-    unsafe {
-        core::arch::asm!("rdfsbase {}", out(reg) v, options(nostack, readonly));
-    }
-    v
 }
 
 /// The thread trampoline's address (the `TASK_CTX_REGS` entry word).
@@ -2461,9 +2434,9 @@ pub fn thread_trampoline_va() -> usize {
 /// The thread trampoline — the entry every spawned thread starts at
 /// (arg0 = the TLS block's VA): reads its own block's fn/arg words,
 /// runs the routine, and rides the library's `pthread_exit` word (the
-/// retval stored, the destructors run, the book marked, `TASK_EXIT`).
+/// retval stored, the destructors run, then `TASK_EXIT`).
 #[unsafe(no_mangle)]
-unsafe extern "C" fn posix_thread_trampoline(tls: usize, _zero: usize) -> ! {
+unsafe extern "C" fn posix_thread_trampoline(tls: usize, upcall_stack: usize) -> ! {
     // SAFETY: the block is the CURRENT thread's own, written by its
     // creator — the trampoline's own contract.
     let f = unsafe { core::ptr::read_volatile((tls + crate::thread::tls::FUNC) as *const usize) };
@@ -2471,12 +2444,7 @@ unsafe extern "C" fn posix_thread_trampoline(tls: usize, _zero: usize) -> ! {
     // SAFETY: the fn word was stored from a live `extern "C" fn` by
     // the creating thread — the same type's own round trip.
     let f: extern "C" fn(usize) -> usize = unsafe { core::mem::transmute(f) };
-    // PLAN 5.3: this thread's own upcall + alt stack (32 KiB, owned
-    // for the thread's life — the leak is the thread's exit cost).
-    {
-        let alt = alloc::boxed::Box::leak(alloc::vec![0u8; 32768].into_boxed_slice());
-        crate::real::c::arm_thread_upcall(alt.as_mut_ptr() as usize, alt.len());
-    }
+    crate::real::c::arm_thread_upcall(upcall_stack, crate::thread::UPCALL_STACK_SIZE);
     let retval = f(arg);
     crate::real::c::posix_pthread_exit(retval)
 }
@@ -2826,7 +2794,7 @@ pub mod c {
     impl Drop for St {
         fn drop(&mut self) {
             // Saturating: another thread's handler may have zeroed the count.
-            let _ = LIB_DEPTH.fetch_update(
+            let _ = LIB_DEPTH.try_update(
                 core::sync::atomic::Ordering::AcqRel,
                 core::sync::atomic::Ordering::Acquire,
                 |d| d.checked_sub(1),
@@ -3497,66 +3465,37 @@ pub mod c {
         }
     }
 
-    /// `pthread_join(3)`: the **D+ split** — the book's lookup under
-    /// the global lock, the PARK OUTSIDE it (a parked joiner holding
-    /// the lock starves the dying thread's `pthread_exit_state` —
- /// the live-lock this round closed), the finish under the lock
-    /// again. The out retval word (NULL = discarded).
+    /// Reserve the join and release the POSIX state before waiting. The
+    /// target may need the same lock to publish its retval.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pthread_join(t: u64, retval: *mut usize) -> i32 {
-        let mut st = match state() {
-            Ok(s) => s,
+        global_lock();
+        let handles = state().and_then(|mut st| st.pthread_join_begin(t).map_err(Errno::code));
+        global_unlock();
+        let handles = match handles {
+            Ok(handles) => handles,
             Err(code) => {
                 set_errno(code);
                 return -1;
             }
         };
-        // The first half: the book's word, no park inside.
-        let park = {
-            global_lock();
-            let r = st.pthread_join_begin(t);
-            global_unlock();
-            match r {
-                Ok(park) => park,
-                Err(e) => {
-                    set_errno(e.code());
-                    return -1;
+
+        let waited = RealThread::wait_for_exit(handles);
+        global_lock();
+        let out = state().and_then(|mut st| st.pthread_join_finish(t, waited).map_err(Errno::code));
+        global_unlock();
+        match out {
+            Ok(value) => {
+                if !retval.is_null() {
+                    // SAFETY: the caller's out word.
+                    unsafe { *retval = value };
                 }
+                set_errno(0);
+                0
             }
-        };
-        // The park: OUTSIDE the lock (the death bind's fire is the
-        // wake — the kernel's own park, the same word the threads
-        // round's join rode; the exit's book words run free).
-        if park {
-            // The park's own refusal is not the join's verdict: the
-            // book (pthread_join_finish) holds the thread's real state.
-            let _ = st.planes_mut().thread().thread_join(t);
-            global_lock();
-            let out = st.pthread_join_finish(t);
-            global_unlock();
-            match answer(out) {
-                Ok(v) => {
-                    if !retval.is_null() {
-                        // SAFETY: the caller's out word.
-                        unsafe { *retval = v };
-                    }
-                    0
-                }
-                Err(_) => -1,
-            }
-        } else {
-            global_lock();
-            let out = st.pthread_join_finish(t);
-            global_unlock();
-            match answer(out) {
-                Ok(v) => {
-                    if !retval.is_null() {
-                        // SAFETY: the caller's out word.
-                        unsafe { *retval = v };
-                    }
-                    0
-                }
-                Err(_) => -1,
+            Err(code) => {
+                set_errno(code);
+                -1
             }
         }
     }
@@ -3602,22 +3541,21 @@ pub mod c {
     /// == 0` — exits the PROCESS, POSIX's own answer for the main).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pthread_exit(retval: usize) -> ! {
-        let mut st = match state() {
-            Ok(s) => s,
-            Err(code) => {
-                // An uninitialized library: the exit is the caller's own.
-                nomad::task::task_exit(code as usize);
-            }
-        };
-        let t = st.planes_mut().thread().self_tls();
-        if t == 0 {
-            // The main thread: the whole process exits (POSIX's word).
-            st.planes_mut().task().exit(retval as i32);
-        }
         global_lock();
-        st.pthread_exit_state(t, retval);
+        let code = match state() {
+            Ok(mut st) => {
+                let t = st.pthread_self();
+                if t == 0 {
+                    retval as i32 as usize
+                } else {
+                    st.pthread_exit_state(t, retval);
+                    0
+                }
+            }
+            Err(code) => code as usize,
+        };
         global_unlock();
-        st.planes_mut().thread().thread_exit(0)
+        nomad::task::task_exit(code)
     }
 
     /// `pthread_mutex_init(3)` (kind = `PTHREAD_MUTEX_NORMAL`/
@@ -5175,7 +5113,7 @@ pub mod c {
             return -1;
         }
         match state() {
-            Ok(mut st) => {
+            Ok(st) => {
                 // SAFETY: the caller's set word.
                 unsafe { *set = st.sigpending().bits() };
                 set_errno(0);
@@ -6547,7 +6485,7 @@ pub mod c {
         _alen: usize,
     ) -> i32 {
         match state() {
-            Ok(mut st) => {
+            Ok(st) => {
                 let Some(out) = (unsafe { addr.as_mut() }) else {
                     set_errno(Errno::InVal.code());
                     return -1;
@@ -6579,7 +6517,7 @@ pub mod c {
         _alen: usize,
     ) -> i32 {
         match state() {
-            Ok(mut st) => {
+            Ok(st) => {
                 let Some(out) = (unsafe { addr.as_mut() }) else {
                     set_errno(Errno::InVal.code());
                     return -1;

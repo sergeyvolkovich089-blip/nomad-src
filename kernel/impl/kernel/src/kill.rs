@@ -121,6 +121,9 @@ pub fn kill_task<A>(
         Ok(b) => b,
         Err(_) => return,
     };
+    // Retire the scheduler's entry before EXIT_BIND wakes a caller
+    // that can create a new task in the same registry slot.
+    queue.forget_task(ctx.task);
     teardown_dead(ctx.cpu, boxed, reg, nt, queue);
 }
 
@@ -568,7 +571,7 @@ fn retire_dead_dma<P: Arch>(
     for oid in gone.owned_object_ids::<DeviceKObj>() {
         let _ = revoke_refs_of_dead_owner(procs, DeviceKObj::OBJID, oid);
     }
-    let dead = dma.retire_dead_owner(gone);
+    let dead = dma.retire_dead_owner(owner, gone);
     if dead == system_impl::dma::DeadDma::default() {
         return;
     }

@@ -290,6 +290,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Сверка слова: валидация трансляцией + копия — под ОДНИМ локом
         // ячейки (дисциплина IPC-группы); дальше лок отпущен.
         let usercopy = self.usercopy.ok_or(SysError::Unavailable)?;
+        // PLAN 5.4: буфер в резерве — закоммитить ДО лока ячейки.
+        self.commit_user(ctx.proc, uaddr, 4, false);
         let value = self.procs.with_process(ctx.proc, |p| {
             let slice =
                 UserSlice::<UserRead>::validate(p.vm(), uaddr, 4).map_err(SysError::Map)?;
@@ -731,6 +733,8 @@ mod tests {
             abi::SYS_POOL_SPLIT,
             abi::SYS_CPU_STATS,
             abi::SYS_AS_CPU_TIME,
+            abi::SYS_MEM_RESERVE,
+            abi::SYS_MEM_UNRESERVE,
         ];
         for n in routed {
             assert_ne!(
@@ -747,8 +751,9 @@ mod tests {
         // 74/75 — MEM_ANON/MEM_MOVE (2026-12-08, анонимная память);
         // 76 — IPC_CHANNEL_NOTIFY (2026-12-08, wait-any).
         // 79 — POOL_QUERY (2026-12-09); 80/81 — CPU_STATS/AS_CPU_TIME
-        // (2026-12-10, учёт нагрузки).
-        for n in [0usize, 88, 89, usize::MAX] {
+        // (2026-12-10, учёт нагрузки); 88/89 — MEM_RESERVE/UNRESERVE
+        // (2026-12-12, PLAN 5.4).
+        for n in [0usize, 90, 91, usize::MAX] {
             assert_eq!(
                 decode_error(call(&c, n, [0; 6])),
                 Some(code::BAD_SYSCALL),

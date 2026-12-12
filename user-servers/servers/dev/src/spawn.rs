@@ -1203,7 +1203,7 @@ fn birthrights_and_start<K: KernelSeam>(
     // the memory windows.
     kernel.ioport_grant(b.proc_cap, b.function_id).map_err(|e| grant_at(8, e))?;
     // The FS media lane for a `<media/>` driver (a storage controller).
-    if b.media && kernel.media_grant(b.proc_cap).map_err(|e| grant_at(11, e))?.is_none() {
+    if b.media && kernel.media_grant(b.proc_cap, b.service_ep).map_err(|e| grant_at(11, e))?.is_none() {
         crate::fsread::hex_stage(b"dev: media lane absent XXXXXXXX.", b.function_id, 23);
     }
     if b.catalog && kernel.catalog_grant(b.proc_cap).map_err(|e| grant_at(12, e))?.is_none() {

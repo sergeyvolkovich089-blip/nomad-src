@@ -70,6 +70,8 @@ pub enum Errno {
     /// Result too large (`ERANGE`, musl 34) — `getcwd`'s too-small
     /// buffer word.
     Range = 34,
+    /// Resource deadlock avoided (`EDEADLK`, musl 35).
+    DeadLk = 35,
     /// Broken pipe (`EPIPE`, musl 32) — the pipe plane's no-reader
     /// word (no `SIGPIPE` exists to deliver — the refusal IS the
     /// word; no signal plane in nomad).

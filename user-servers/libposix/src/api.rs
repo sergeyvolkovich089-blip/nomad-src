@@ -3792,8 +3792,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             // The kernel's W^X discipline, POSIX's own refusal word.
             return Err(Errno::Acces);
         }
-        let pages = len.div_ceil(PAGE);
-        let map_len = pages.checked_mul(PAGE).ok_or(Errno::InVal)?;
+        let map_len = len.checked_next_multiple_of(PAGE).ok_or(Errno::InVal)?;
+        let pages = map_len / PAGE;
         // The fd word: a readable regular file on the FS plane, the
         // offset page-aligned — anything else is its own refusal.
         let fill: Option<(u64, u64)> = if anon {
@@ -3831,7 +3831,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let map_prot = if fill_window { PROT_READ | PROT_WRITE } else { prot };
         {
             let plane = self.planes.mem();
-            self.mem.map_region(plane, va, pages, map_prot, anon)?;
+            if anon && flags & crate::mem::MAP_NORESERVE != 0 {
+                // PLAN 5.4: a kernel reserve — pages commit on first touch.
+                self.mem.reserve_region(plane, va, pages, map_prot)?;
+            } else {
+                self.mem.map_region(plane, va, pages, map_prot, anon)?;
+            }
         }
         if let Some((handle, base)) = fill {
             if prot != PROT_NONE {
@@ -3867,8 +3872,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// `munmap(2)`: the span carves out of every region it touches
     /// (holes stay successes — POSIX's own silent word); the brk span
-    /// refuses `EINVAL` (the allocator's world).
+    /// refuses `EINVAL` (the allocator's world). A positive length rounds up
+    /// to the next page. The address must be page-aligned.
     pub fn munmap(&mut self, addr: usize, len: usize) -> Result<(), Errno> {
+        let len = len.checked_next_multiple_of(PAGE).ok_or(Errno::InVal)?;
         let plane = self.planes.mem();
         self.mem.unmap_span(plane, addr, len)
     }
@@ -3891,6 +3898,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// guard word (`PROT_NONE`) unmaps; off a guard an anonymous span
     /// refills with fresh zero frames. `PROT_WRITE|PROT_EXEC` →
     /// `EACCES` (the W^X row); an unmapped span → `ENOMEM`.
+    /// A positive length rounds up to the next page, and the address
+    /// must be page-aligned.
     pub fn mprotect(&mut self, addr: usize, len: usize, prot: i32) -> Result<(), Errno> {
         if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
             return Err(Errno::InVal);
@@ -3898,6 +3907,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
             return Err(Errno::Acces);
         }
+        let len = len.checked_next_multiple_of(PAGE).ok_or(Errno::InVal)?;
         let plane = self.planes.mem();
         self.mem.protect_span(plane, addr, len, prot)
     }
@@ -3945,9 +3955,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         crate::thread::PthreadAttr::default()
     }
 
-    /// `pthread_create(3)`: the whole word — the stack block and the
-    /// TLS page from the mmap arena (power-of-two stacks, the mask
-    /// discipline's budget), the TLS block written (the layout the
+    /// `pthread_create(3)`: reserve the stack and map the TLS region
+    /// from the mmap arena. The kernel commits stack pages on touch.
+    /// Write the TLS block (the layout the
     /// thread module spells), the plane's spawn (the ctx under the
     /// process's own TCB, the FS base bound, the trampoline's entry),
     /// the book's row. The answer rides `out` (the `pthread_t` — the
@@ -3965,14 +3975,18 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         func: extern "C" fn(usize) -> usize,
         arg: usize,
     ) -> Result<(), Errno> {
+        self.reap_detached_threads();
         let stack_size = attr.stack_size();
+        // Reserve both stacks together. Only the normal stack counts toward
+        // the application's requested stack size.
+        let stack_mapping_len = stack_size + crate::thread::UPCALL_STACK_SIZE;
         let tmpl = self.tls_template();
         let region_len = tmpl.region_len() as usize;
         let stack = self.mmap(
             0,
-            stack_size,
+            stack_mapping_len,
             crate::mem::PROT_READ | crate::mem::PROT_WRITE,
-            crate::mem::MAP_ANONYMOUS | crate::mem::MAP_PRIVATE,
+            crate::mem::MAP_ANONYMOUS | crate::mem::MAP_PRIVATE | crate::mem::MAP_NORESERVE,
             -1,
             0,
         )?;
@@ -3986,7 +4000,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         ) {
             Ok(region) => region,
             Err(err) => {
-                let _ = self.munmap(stack, stack_size);
+                let _ = self.munmap(stack, stack_mapping_len);
                 return Err(err);
             }
         };
@@ -4005,7 +4019,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             Ok(tp) => tp as usize,
             Err(_) => {
                 let _ = self.munmap(region, region_len);
-                let _ = self.munmap(stack, stack_size);
+                let _ = self.munmap(stack, stack_mapping_len);
                 return Err(Errno::InVal);
             }
         };
@@ -4032,98 +4046,104 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let spec = crate::thread::ThreadSpec {
             tls_va: tls as u64,
             entry: crate::real::thread_trampoline_va(),
-            sp: (stack + stack_size) as u64,
+            // TASK_CTX_REGS enters directly. Leave the return-address slot
+            // so the C ABI sees rsp % 16 == 8 at the trampoline entry.
+            sp: (stack + stack_size - core::mem::size_of::<usize>()) as u64,
+            upcall_stack: stack + stack_size,
             prio: attr.prio,
         };
-        if let Err(e) = self.planes.thread().thread_spawn(&spec) {
-            // The spawn refused: the two blocks go home whole.
-            let _ = self.munmap(region, region_len);
-            let _ = self.munmap(stack, stack_size);
-            return Err(e);
-        }
+        let handles = match self.planes.thread().thread_spawn(&spec) {
+            Ok(handles) => handles,
+            Err(e) => {
+                let _ = self.munmap(region, region_len);
+                let _ = self.munmap(stack, stack_mapping_len);
+                return Err(e);
+            }
+        };
         self.threads.add(crate::thread::ThreadRow {
             id,
             tls: tls as u64,
             stack_base: stack as u64,
-            stack_size,
+            stack_size: stack_mapping_len,
+            handles,
             detached: attr.detached == crate::thread::CREATE_DETACHED,
-            dead: false,
         });
-        *out = tls as u64; // the pthread_t: the block's own address
-        // The sweep's word: the stacks of dead detached threads free
-        // now (their threads are gone — nobody runs on them).
-        for row in self.threads.take_sweepable() {
-            let _ = self.munmap(row.stack_base as usize, row.stack_size);
-            let _ = self.munmap(row.tls as usize - tmpl.tp_offset() as usize, region_len);
-        }
+        *out = tls as u64;
         Ok(())
     }
 
-    /// `pthread_join(3)`: the park (the plane's own word — the real
-    /// one sleeps on the thread's death bind, the kernel's park),
-    /// then the retval word out of the dead thread's TLS block (the
-    /// address space is shared), then the cleanup (the two blocks go
-    /// home) and the row's retirement.
     pub fn pthread_join(&mut self, t: u64) -> Result<usize, Errno> {
-        self.pthread_join_begin(t)?;
-        self.pthread_join_finish(t)
+        let handles = self.pthread_join_begin(t)?;
+        let waited = self.planes.thread().thread_wait(handles);
+        self.pthread_join_finish(t, waited)
     }
 
-    /// `pthread_join`'s **first half** — the book's lookup under the
-    /// C module's global lock, NO park inside: `Err` the refusal words
-    /// (`ESRCH` no such thread, `EINVAL` a detached row), `Ok(false)`
-    /// = the row already dead (the park is the caller's own to skip),
-    /// `Ok(true)` = the park is owed (the caller parks OUTSIDE the
-    /// lock — the D+ round's own split: a parked joiner holding the
-    /// book's lock starves the dying thread's `pthread_exit_state`,
-    /// the live-lock this row closed).
-    pub fn pthread_join_begin(&mut self, t: u64) -> Result<bool, Errno> {
-        let Some(row) = self.threads.by_tls(t) else {
-            return Err(Errno::Srch); // ESRCH: no such thread
-        };
-        if row.detached {
-            return Err(Errno::InVal); // a detached thread never joins
-        }
-        Ok(!row.dead)
-    }
-
-    /// `pthread_join`'s **second half** — after the park (or a skipped
-    /// one): the retval word out of the dead thread's TLS block, the
-    /// cleanup (the two blocks go home), the row's retirement.
-    pub fn pthread_join_finish(&mut self, t: u64) -> Result<usize, Errno> {
-        let Some(row) = self.threads.by_tls(t) else {
-            return Err(Errno::Srch);
-        };
-        let retval = unsafe {
-            core::ptr::read_volatile((t as usize + crate::thread::tls::RETVAL) as *const usize)
-        };
-        self.threads.remove(t);
-        let _ = self.munmap(row.stack_base as usize, row.stack_size);
-        let tmpl = self.tls_template();
-        let _ = self.munmap(t as usize - tmpl.tp_offset() as usize, tmpl.region_len() as usize);
-        Ok(retval)
-    }
-
-    /// `pthread_detach(3)`: marks a joinable thread as detached. If it has
-    /// already exited, its stack and TLS are reaped immediately.
-    pub fn pthread_detach(&mut self, t: u64) -> Result<(), Errno> {
-        let Some(row) = self.threads.by_tls(t) else {
-            return Err(Errno::Srch);
-        };
+    /// Reserve the join under the global lock. The caller waits on the
+    /// captured handles after releasing the lock.
+    pub fn pthread_join_begin(&mut self, t: u64) -> Result<crate::thread::ThreadHandles, Errno> {
+        let row = self.threads.by_tls(t).ok_or(Errno::Srch)?;
         if row.detached {
             return Err(Errno::InVal);
         }
-        if row.dead {
-            self.threads.remove(t);
-            let _ = self.munmap(row.stack_base as usize, row.stack_size);
-            let tmpl = self.tls_template();
-            let _ = self.munmap(t as usize - tmpl.tp_offset() as usize, tmpl.region_len() as usize);
-            return Ok(());
+        if self.planes.thread().self_tls() == t {
+            return Err(Errno::DeadLk);
         }
-        if let Some(r) = self.threads.by_tls_mut(t) {
-            r.detached = true;
+        if !self.threads.mark_joining(t) {
+            return Err(Errno::InVal);
         }
+        Ok(row.handles)
+    }
+
+    /// Complete the reserved join under the lock. Only a successful kernel
+    /// wait allows the retval to be read and the thread's resources freed.
+    pub fn pthread_join_finish(&mut self, t: u64, waited: Result<(), Errno>) -> Result<usize, Errno> {
+        if !self.threads.is_joining(t) {
+            return Err(Errno::InVal);
+        }
+        if let Err(e) = waited {
+            self.threads.clear_joining(t);
+            return Err(e);
+        }
+        let row = self.threads.remove(t).ok_or(Errno::Srch)?;
+        let retval = unsafe {
+            core::ptr::read_volatile((t as usize + crate::thread::tls::RETVAL) as *const usize)
+        };
+        self.reap_thread(row);
+        self.reap_detached_threads();
+        Ok(retval)
+    }
+
+    pub fn pthread_detach(&mut self, t: u64) -> Result<(), Errno> {
+        if self.threads.is_joining(t) {
+            return Err(Errno::InVal);
+        }
+        let row = self.threads.by_tls_mut(t).ok_or(Errno::Srch)?;
+        if row.detached {
+            return Err(Errno::InVal);
+        }
+        row.detached = true;
+        self.reap_detached_threads();
         Ok(())
+    }
+
+    fn reap_detached_threads(&mut self) {
+        let plane = self.planes.thread();
+        let finished: Vec<u64> = self.threads.detached()
+            .filter(|row| plane.thread_poll_exit(row.handles))
+            .map(|row| row.tls)
+            .collect();
+        for t in finished {
+            if let Some(row) = self.threads.remove(t) {
+                self.reap_thread(row);
+            }
+        }
+    }
+
+    fn reap_thread(&mut self, row: crate::thread::ThreadRow) {
+        self.planes.thread().thread_reap(row.handles);
+        let _ = self.munmap(row.stack_base as usize, row.stack_size);
+        let tmpl = self.tls_template();
+        let _ = self.munmap(row.tls as usize - tmpl.tp_offset() as usize, tmpl.region_len() as usize);
     }
 
     /// `pthread_self(3)`: the plane's own word (the real reads
@@ -4133,11 +4153,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         self.planes.thread().self_tls()
     }
 
-    /// `pthread_exit(3)`'s state word (the exit path's own half —
-    /// the C word and the trampoline call it under the global lock):
-    /// the retval word into the block, the key destructors' pass, the
-    /// book's dead word. The thread's own `TASK_EXIT` is the CALLER's
-    /// (the plane's) word after.
+    /// Publish the return value and run TLS destructors before the caller
+    /// enters `TASK_EXIT`. The kernel sends a separate exit notification.
     pub fn pthread_exit_state(&mut self, t: u64, retval: usize) {
         unsafe {
             core::ptr::write_volatile(
@@ -4165,7 +4182,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 break;
             }
         }
-        self.threads.mark_dead(t);
+        self.reap_detached_threads();
     }
 
     /// `pthread_key_create(3)` (the book's key table — the global

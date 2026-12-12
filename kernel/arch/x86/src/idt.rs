@@ -66,7 +66,7 @@ macro_rules! define_fault_stub {
         #[unsafe(naked)]
         unsafe extern "sysv64" fn $name() -> ! {
             core::arch::naked_asm!(
-                "test byte ptr [rsp + 8], 3",
+                "test byte ptr [rsp + 16], 3", // error, RIP, then CS
                 "jz 1f",
                 "swapgs",
                 "1:",
@@ -79,6 +79,8 @@ macro_rules! define_fault_stub {
                 "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
                 "mov rdi, rsp",
                 "mov esi, {v}",
+                "and rsp, -16",
+                "cld", // SysV entry; the saved RFLAGS are untouched.
                 "call {h}",
                 "ud2",
                 v = const $vector,
@@ -105,6 +107,8 @@ macro_rules! define_fault_stub {
                 "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
                 "mov rdi, rsp",
                 "mov esi, {v}",
+                "and rsp, -16",
+                "cld", // SysV entry; the saved RFLAGS are untouched.
                 "call {h}",
                 "ud2",
                 v = const $vector,
@@ -154,7 +158,7 @@ define_fault_stub!(exc31, 31, no_err);
 #[unsafe(naked)]
 unsafe extern "sysv64" fn page_fault_stub() {
     core::arch::naked_asm!(
-        "test byte ptr [rsp + 8], 3",
+        "test byte ptr [rsp + 16], 3", // error, RIP, then CS
         "jz 1f",
         "swapgs",
         "1:",
@@ -166,7 +170,11 @@ unsafe extern "sysv64" fn page_fault_stub() {
         "push r8", "push r9", "push r10", "push r11",
         "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
         "mov rdi, rsp",
+        "mov rbx, rsp", // callee-saved address of the original frame
+        "and rsp, -16",
+        "cld", // SysV entry; the saved RFLAGS are untouched.
         "call {h}",
+        "mov rsp, rbx",
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rbp", "pop rbx",
         "pop r11", "pop r10", "pop r9", "pop r8",
         "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
@@ -204,6 +212,7 @@ macro_rules! define_irq_stub {
                 "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
                 "push r8", "push r9", "push r10", "push r11",
                 "mov rdi, {v}",
+                "cld", // SysV entry; the saved RFLAGS are untouched.
                 "call {h}",
                 "pop r11", "pop r10", "pop r9", "pop r8",
                 "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
@@ -411,6 +420,7 @@ unsafe extern "sysv64" fn timer_preempt_stub() {
         "push r8", "push r9", "push r10", "push r11",
         "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
         "mov rdi, rsp",                       // &PreemptFrame
+        "cld", // SysV entry; the saved RFLAGS are untouched.
         "call {h}",                            // irq::handle_timer(frame)
         // Возврат = вытесления нет: разворот в обратном порядке.
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rbp", "pop rbx",
@@ -437,6 +447,8 @@ unsafe extern "sysv64" fn irq_stub_legacy() -> ! {
         "push r8", "push r9", "push r10", "push r11",
         "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
         "mov rdi, rsp",
+        "and rsp, -16",
+        "cld", // SysV entry; the saved RFLAGS are untouched.
         "call {h}",
         "ud2",
         h = sym irq_dump,
@@ -458,6 +470,16 @@ static FAULT_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicU
 /// в юзерскую задачу: его судьба — kill/остановка + диспетчер.
 pub fn set_fault_hook(h: fn(u32, u64, u64, u64, &FaultFrame)) {
     FAULT_HOOK.store(h as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// Коммит по требованию (PLAN 5.4, `MEM_RESERVE`): `(cr2, errcode) ->
+/// true` — страница резерва закоммичена, инструкцию повторить. 0 — хука
+/// нет. Зовётся из #PF пользовательского режима ДО фолт-хука, с IF=0.
+static DEMAND_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Подключить хук коммита по требованию (boot).
+pub fn set_demand_hook(h: fn(u64, u64) -> bool) {
+    DEMAND_HOOK.store(h as usize, core::sync::atomic::Ordering::Release);
 }
 
 /// Дамп исключения: юзерский fault → хук ядра (kill/остановка, п.6),
@@ -513,6 +535,21 @@ extern "sysv64" fn page_fault_handler(frame: *mut FaultFrame) {
         return;
     }
     if f.cs & 3 == 3 {
+        // PLAN 5.4: страницы нет (P=0, не RSVD) — может быть, это резерв:
+        // коммит и возврат на ту же инструкцию (стаб сделает swapgs+iretq).
+        if f.errcode & (1 | 1 << 3) == 0 {
+            let demand = DEMAND_HOOK.load(core::sync::atomic::Ordering::Acquire);
+            if demand != 0 {
+                let cr2 = x86_64::registers::control::Cr2::read()
+                    .map(|a| a.as_u64())
+                    .unwrap_or(0);
+                // SAFETY: адрес записан `set_demand_hook` из `fn(u64, u64) -> bool`.
+                let h: fn(u64, u64) -> bool = unsafe { core::mem::transmute(demand) };
+                if h(cr2, f.errcode) {
+                    return;
+                }
+            }
+        }
         let hook = FAULT_HOOK.load(core::sync::atomic::Ordering::Acquire);
         if hook != 0 {
             // Шаг 24: адрес фолта — CR2 (#PF — единственный вектор с ним).
@@ -789,11 +826,15 @@ pub fn init() {
             for i in 0..32u8 {
                 if !matches!(
                     i,
-                    8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30 | 15 | 22..=27 | 31 | 18
+                    3 | 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30 | 15 | 22..=27 | 31 | 18
                 ) {
                     t[i].set_handler_addr(VirtAddr::new(exception_stub_addr(i) as u64));
                 }
             }
+            // INT3 from ring 3 must enter the breakpoint handler as #BP.
+            t.breakpoint
+                .set_handler_addr(VirtAddr::new(exception_stub_addr(3) as u64))
+                .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
             // Входы С err-code / diverging — именованные поля; стабы те же —
             // define_fault_stub нормализует err-code.
             t.double_fault

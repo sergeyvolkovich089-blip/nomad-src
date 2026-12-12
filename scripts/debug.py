@@ -70,7 +70,7 @@ def run_qemu(args, build_dir):
     # NOMAD_QEMU_TRACE="amdvi_ir*": QEMU trace events (to stderr).
     if os.environ.get("NOMAD_QEMU_TRACE"):
         command += ["-trace", os.environ["NOMAD_QEMU_TRACE"]]
-    if args.guest in ("a", "b", "toolchain") or args.net:
+    if args.guest in ("a", "b", "full", "toolchain") or args.net:
         # Slot 03.0: the stand's baked INTA route (dev.route) names it.
         nic = {
             "virtio": "virtio-net-pci,netdev=stand,iommu_platform=on,disable-legacy=on,addr=03.0",

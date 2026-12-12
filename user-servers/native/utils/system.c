@@ -1,7 +1,9 @@
 #include "utils.h"
+#include <nomad.h>
 
 #include <nomad/nm.h>
 #include <nomad/pad.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -54,4 +56,42 @@ int shut(struct pad *out, int argc, char **argv) {
     /* A successful power request terminates the machine. */
     pad_text(out, PAD_ERROR, "shut: power service returned status %llu", (unsigned long long)reply[1]);
     return 1;
+}
+
+int uptime(struct pad *out, int argc, char **argv) {
+    (void)argv;
+    if (argc != 0) {
+        pad_text(out, PAD_ERROR, "usage: uptime");
+        return 2;
+    }
+    int64_t ticks = nomad_time_now();
+    int64_t frequency = nomad_time_freq();
+    if (ticks < 0 || frequency <= 0) {
+        pad_text(out, PAD_ERROR, "uptime: monotonic clock unavailable");
+        return 1;
+    }
+    uint64_t seconds = (uint64_t)(ticks / frequency);
+    pad_text(out, PAD_NORMAL, "%llu days %02llu:%02llu:%02llu",
+             (unsigned long long)(seconds / 86400),
+             (unsigned long long)(seconds / 3600 % 24),
+             (unsigned long long)(seconds / 60 % 60),
+             (unsigned long long)(seconds % 60));
+    return 0;
+}
+
+int nomad_free(struct pad *out, int argc, char **argv) {
+    (void)argv;
+    if (argc != 0) {
+        pad_text(out, PAD_ERROR, "usage: free");
+        return 2;
+    }
+    const struct nm_entry *pool = nm_tranche_find(NM_ROLE_POOL, 0, 0);
+    int64_t available = pool ? nomad_pool_query(pool->handle, NOMAD_CAP_REF) : -1;
+    if (available < 0) {
+        pad_text(out, PAD_ERROR, "free: process pool unavailable");
+        return 1;
+    }
+    pad_text(out, PAD_NORMAL, "Process pool available: %llu KiB (%llu pages)",
+             (unsigned long long)available * 4, (unsigned long long)available);
+    return 0;
 }

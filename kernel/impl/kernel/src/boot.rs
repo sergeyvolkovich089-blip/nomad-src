@@ -848,6 +848,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
 
     // Фолт-хук (п.6): юзерский fault — kill задачи, не паника ядра.
     arch_x86::idt::set_fault_hook(on_user_fault);
+    arch_x86::idt::set_demand_hook(crate::dispatcher::demand_commit);
 
     // IRQ-диспетчер: таблица векторов (до первого прерывания).
     arch_x86::irq::init();

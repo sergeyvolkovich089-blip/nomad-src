@@ -2,11 +2,11 @@
  * posix-smoke: the stand's check of libposix over the thread upcall
  * (PLAN 5.3). A NULL store faults; the kernel enters libposix's upcall,
  * the broker delivers SIGSEGV to the program's handler (on the alt
- * stack), the handler long-jumps out. Twice (SA_NODEFER: no stuck
- * mask), then the default action: the process dies with 128+SIGSEGV —
- * checked by the launcher, not here (this binary's last words are the
- * verdict line printed BEFORE the fatal fault).
+ * stack), and the handler long-jumps out. The guest also checks
+ * asynchronous delivery, lazy memory and stack commits, and SSE
+ * across a returning breakpoint handler.
  */
+#include <nomad.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -41,6 +41,184 @@ static void on_segv_info(int sig, siginfo_t *si, void *uc) {
   info_sig = sig;
   info_addr = (unsigned long)si->si_addr;
   siglongjmp(sjb, 1);
+}
+
+/* PLAN 5.4: reserves. libposix exposes mmap as posix_mmap (no sys/mman.h). */
+extern void *posix_mmap(void *addr, unsigned long len, int prot, int flags, int fd, unsigned long off);
+extern int posix_munmap(void *addr, unsigned long len);
+extern int posix_errno(void);
+extern long posix_getrandom(void *buf, unsigned long count, unsigned flags);
+extern uint64_t __nomad_tranche;
+extern int posix_pthread_create(const void *attr, uintptr_t (*start)(uintptr_t),
+                                uintptr_t arg, uint64_t *thread);
+extern int posix_pthread_join(uint64_t thread, uintptr_t *result);
+extern int posix_pthread_detach(uint64_t thread);
+extern uint64_t posix_pthread_self(void);
+#define P_PROT_RW 3
+#define P_MAP_PRIVATE 0x02
+#define P_MAP_ANONYMOUS 0x20
+#define P_MAP_NORESERVE 0x4000
+
+extern void posix_upcall_entry(void);
+static volatile sig_atomic_t trap_seen;
+static volatile unsigned long trap_stack;
+
+static void on_trap(int sig) {
+  trap_seen = sig;
+  __asm__ volatile("mov %%rsp, %0\n\t"
+                   "pxor %%xmm0, %%xmm0"
+                   : "=r"(trap_stack) :: "xmm0");
+}
+
+static int check_upcall_return(void) {
+  const unsigned long len = 16 * 4096;
+  unsigned char *alt = posix_mmap(0, len, P_PROT_RW,
+      P_MAP_PRIVATE | P_MAP_ANONYMOUS | P_MAP_NORESERVE, -1, 0);
+  if (alt == (void *)-1) {
+    puts("posix-smoke: could not reserve an upcall stack");
+    return 1;
+  }
+  struct sigaction action = {0};
+  action.sa_handler = on_trap;
+  int failed = 0;
+  if (sigaction(SIGTRAP, &action, 0) != 0 ||
+      nomad_thread_upcall_set((void *)posix_upcall_entry, alt, len) != 0) {
+    puts("posix-smoke: could not arm the trap handler");
+    failed = 1;
+  } else {
+    const unsigned long before[2] = {0x0123456789abcdef, 0xfedcba9876543210};
+    unsigned long after[2];
+    /* INT3 resumes after the instruction. Until then, no user code has
+     * touched the alternate stack, so the kernel must commit the frame. */
+    __asm__ volatile("movdqu %1, %%xmm0\n\t"
+                     "int3\n\t"
+                     "movdqu %%xmm0, %0"
+                     : "=m"(after) : "m"(before) : "xmm0", "memory");
+    if (trap_seen != SIGTRAP || trap_stack < (unsigned long)alt ||
+        trap_stack >= (unsigned long)alt + len) {
+      puts("posix-smoke: trap handler missed the reserved stack");
+      failed = 1;
+    }
+    if (after[0] != before[0] || after[1] != before[1]) {
+      puts("posix-smoke: upcall return lost XMM0");
+      failed = 1;
+    }
+    if (nomad_thread_upcall_set(0, 0, 0) != 0) {
+      puts("posix-smoke: could not disarm the trap handler");
+      return 1;
+    }
+  }
+  return (posix_munmap(alt, len) != 0) || failed;
+}
+
+/* 2 MiB of stack, far past the eager 256 KiB: the rest commits on touch. */
+__attribute__((noinline)) static unsigned long deep(int n) {
+  volatile unsigned char pad[4096];
+  pad[0] = (unsigned char)n;
+  pad[4095] = (unsigned char)(n >> 1);
+  /* Keep the entire frame. Clang can scalarize the two volatile byte
+   * accesses into adjacent stack slots when the address never escapes. */
+  __asm__ volatile("" :: "r"(pad) : "memory");
+  if (n == 0) return pad[0] + pad[4095];
+  return deep(n - 1) + pad[0];
+}
+
+static uintptr_t use_thread_stack(uintptr_t depth) {
+  if (!posix_pthread_self())
+    return 0;
+  __asm__ volatile("int3" ::: "memory");
+  return deep((int)depth);
+}
+
+static uintptr_t empty_thread(uintptr_t arg) {
+  return arg;
+}
+
+static int64_t runtime_pool_pages(void) {
+  const uint64_t *tranche = (const uint64_t *)__nomad_tranche;
+  for (uint64_t i = 0; i < tranche[1]; ++i) {
+    const uint64_t *entry = &tranche[2 + 4 * i];
+    if (entry[0] == 2 && entry[2] == 0) /* ROLE_POOL, primary grant */
+      return nomad_pool_query(entry[1], NOMAD_CAP_REF);
+  }
+  return -1;
+}
+
+static unsigned int owned_cap_count(uint64_t type) {
+  /* The smoke creates fewer than 256 handles of either type. */
+  unsigned int count = 0;
+  for (uint64_t index = 0; index < 256; ++index) {
+    nomad_cap_info_t info;
+    if (nomad_cap_info((type << 48) | index, NOMAD_CAP_OWNED,
+                       &info, sizeof(info)) == sizeof(info))
+      ++count;
+  }
+  return count;
+}
+
+static int check_thread_stack(void) {
+  enum { task_cap = 1, channel_cap = 7 };
+  const unsigned int task_caps = owned_cap_count(task_cap);
+  const unsigned int channel_caps = owned_cap_count(channel_cap);
+  struct sigaction action = {0};
+  action.sa_handler = on_trap;
+  if (sigaction(SIGTRAP, &action, 0) != 0)
+    return 1;
+  uint64_t thread;
+  uintptr_t result = 0;
+  if (posix_pthread_create(0, use_thread_stack, 10, &thread) != 0) {
+    printf("posix-smoke: pthread_create e=%d\n", posix_errno());
+    return 1;
+  }
+  if (posix_pthread_join(thread, &result) != 0 || result != 55 ||
+      trap_seen != SIGTRAP) {
+    printf("posix-smoke: pthread_join e=%d result=%lu\n", posix_errno(),
+           (unsigned long)result);
+    return 1;
+  }
+  if (posix_pthread_self() != 0) {
+    puts("posix-smoke: main thread TLS identity changed");
+    return 1;
+  }
+  const int64_t baseline = runtime_pool_pages();
+  for (unsigned int cycle = 0; cycle < 8; ++cycle) {
+    if (posix_pthread_create(0, use_thread_stack, 10, &thread) != 0 ||
+        posix_pthread_detach(thread) != 0) {
+      printf("posix-smoke: detached thread e=%d\n", posix_errno());
+      return 1;
+    }
+    /* These joins also sweep detached threads whose exit has been delivered. */
+    for (unsigned int attempt = 0; attempt < 16; ++attempt) {
+      if (posix_pthread_create(0, empty_thread, 17, &thread) != 0 ||
+          posix_pthread_join(thread, &result) != 0 || result != 17)
+        return 1;
+      if (runtime_pool_pages() == baseline)
+        break;
+    }
+    const int64_t after = runtime_pool_pages();
+    if (baseline < 0 || after != baseline) {
+      printf("posix-smoke: thread pool before=%ld after=%ld\n",
+             (long)baseline, (long)after);
+      return 1;
+    }
+  }
+  if (owned_cap_count(task_cap) != task_caps ||
+      owned_cap_count(channel_cap) != channel_caps) {
+    puts("posix-smoke: thread capabilities were not released");
+    return 1;
+  }
+  return 0;
+}
+
+/* A touch that must fault: SIGSEGV with si_addr, siglongjmp out. */
+static int faults_at(volatile unsigned char *p) {
+  info_sig = 0;
+  info_addr = 1;
+  if (sigsetjmp(sjb, 1) == 0) {
+    *p = 1;
+    return 0;
+  }
+  return info_sig == SIGSEGV && info_addr == (unsigned long)p;
 }
 
 int main(void) {
@@ -106,6 +284,59 @@ int main(void) {
     puts("posix-smoke: siglongjmp did not restore the mask");
     failures++;
   }
+  /* PLAN 5.4: 512 MiB MAP_NORESERVE from a purse of at most 64 MiB —
+   * only touched pages are drawn. */
+  unsigned long big = 512ul << 20;
+  unsigned char *r = posix_mmap(0, big, P_PROT_RW, P_MAP_PRIVATE | P_MAP_ANONYMOUS | P_MAP_NORESERVE, -1, 0);
+  if (r == (unsigned char *)-1) {
+    printf("posix-smoke: noreserve e=%d\n", posix_errno());
+    failures++;
+  } else {
+    r[0] = 7;
+    r[big / 2 + 123] = 8;
+    r[big - 1] = 9;
+    if (r[0] != 7 || r[big / 2 + 123] != 8 || r[big - 1] != 9 || r[4096] != 0) {
+      puts("posix-smoke: reserve pages lost their bytes");
+      failures++;
+    }
+    /* The kernel's own copy into an untouched reserve page (RANDOM):
+     * committed before the copy, not EFAULT. */
+    long got = posix_getrandom(r + (3ul << 20) + 100, 64, 0);
+    if (got != 64 && !(got < 0 && posix_errno() == 11)) {
+      printf("posix-smoke: rnd e=%d\n", posix_errno());
+      failures++;
+    } else if (got < 0) {
+      puts("posix-smoke: rnd unseeded, skip");
+    }
+    if (!faults_at(r - 1)) {
+      puts("posix-smoke: the page below the reserve did not fault");
+      failures++;
+    }
+    if (posix_munmap(r + (1ul << 20), 1ul << 20) != 0 || !faults_at(r + (1ul << 20) + 5)) {
+      puts("posix-smoke: an unreserved piece did not fault");
+      failures++;
+    }
+    if (r[0] != 7) {
+      puts("posix-smoke: the reserve's other end was lost");
+      failures++;
+    }
+    posix_munmap(r, big);
+  }
+  int64_t stack_pages_before = runtime_pool_pages();
+  unsigned long d = deep(512);
+  int64_t stack_pages_after = runtime_pool_pages();
+  if (d == 0) {
+    puts("posix-smoke: deep recursion");
+    failures++;
+  }
+  if (stack_pages_after < 0 || stack_pages_before < stack_pages_after + 256) {
+    printf("posix-smoke: runtime pool before=%ld after=%ld\n",
+           (long)stack_pages_before, (long)stack_pages_after);
+    failures++;
+  }
+  puts("posix-smoke: reserve part done");
+  failures += check_thread_stack();
+  failures += check_upcall_return();
   puts(failures == 0 ? "POSIX-SMOKE-OK" : "POSIX-SMOKE-FAIL");
   return failures;
 }

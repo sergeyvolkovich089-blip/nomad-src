@@ -165,6 +165,8 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_UPCALL_RETURN     85 /* frame: restore regs + block from a (possibly edited) frame */
 #define NOMAD_SYS_TASK_KICK         86 /* task, kind */
 #define NOMAD_SYS_UPCALL_BLOCK      87 /* on (0/1) -> old */
+#define NOMAD_SYS_MEM_RESERVE       88 /* pool, kinds, as, va, len, rights: commit on first touch */
+#define NOMAD_SYS_MEM_UNRESERVE     89 /* as, kind, va, len: drop reserves + their committed pages */
 #define NOMAD_STATS_MEMORY          (UINT64_MAX - 1) /* CPU_STATS: free, rdx = total frames */
 #define NOMAD_SYS_TIME_REALTIME     66
 #define NOMAD_SYS_TIME_SET_REALTIME 67
@@ -890,6 +892,38 @@ static inline int64_t nomad_mem_anon(nomad_cap_t pool,
     return nomad_syscall6(NOMAD_SYS_MEM_ANON, pool,
                           (uint64_t)pool_kind | ((uint64_t)aspace_kind << 8),
                           aspace, va, len, (uint64_t)rights);
+}
+
+/** `MEM_RESERVE(pool, kinds, as, va, len, rights)` (PLAN 5.4): reserve
+ *  addresses without memory; a page is committed zeroed from `pool` (quota
+ *  charged) on its first touch. No budget: an ordinary fault. Committed
+ *  pages are anonymous (`MEM_UNMAP` returns them, the reserve stays).
+ *
+ *  The kernel commits pages for upcall frames and the first 16 pages
+ *  touched by supported syscall buffers, subject to reserve rights and
+ *  quota. Output: BOOT_INFO_QUERY, CAP_INFO, TASK_FAULT_INFO, RANDOM,
+ *  and IPC_RECV/IPC_TRY_RECV cap buffers. Input: RANDOM_ADD and
+ *  FUTEX_WAIT. Prepare memory before other copies or beyond that limit. */
+static inline int64_t nomad_mem_reserve(nomad_cap_t pool,
+                                        enum nomad_cap_kind pool_kind,
+                                        nomad_cap_t aspace,
+                                        enum nomad_cap_kind aspace_kind,
+                                        uint64_t va, uint64_t len,
+                                        nomad_rights_t rights)
+{
+    return nomad_syscall6(NOMAD_SYS_MEM_RESERVE, pool,
+                          (uint64_t)pool_kind | ((uint64_t)aspace_kind << 8),
+                          aspace, va, len, (uint64_t)rights);
+}
+
+/** `MEM_UNRESERVE(as, kind, va, len)`: drop the reserves in the range and
+ *  return their committed pages to the pool. */
+static inline int64_t nomad_mem_unreserve(nomad_cap_t aspace,
+                                          enum nomad_cap_kind aspace_kind,
+                                          uint64_t va, uint64_t len)
+{
+    return nomad_syscall4(NOMAD_SYS_MEM_UNRESERVE, aspace,
+                          (uint64_t)aspace_kind, va, len);
 }
 
 /** `MEM_MOVE` (2026-12-08): move anonymous pages `[src_va, +len)` of `src`

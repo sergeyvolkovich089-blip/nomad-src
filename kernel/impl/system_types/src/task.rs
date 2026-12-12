@@ -807,6 +807,10 @@ pub struct Process<A: Arch> {
     /// и возвращаются пулу при `MEM_UNMAP` или разборе AS. См.
     /// [`crate::anon`].
     anon: AnonMap,
+    /// Резервы адресов (`MEM_RESERVE`, PLAN 5.4): страница коммитится
+    /// при первом касании. Внутри резерва присутствуют только
+    /// закоммиченные анонимные страницы — см. [`crate::reserve`].
+    reserves: crate::reserve::ReserveMap,
     /// Потолок роста кап-таблиц (правка 2026-12-08): `limit` таблиц
     /// растёт кусками [`CAP_GROW_SLOTS`] до этого значения, каждый кусок
     /// оплачен страницами бюджета памяти группы (`TG_QUOTA_MEM`).
@@ -834,6 +838,7 @@ impl<A: Arch> Process<A> {
             group: None,
             ipc_entry: None,
             anon: AnonMap::new(),
+            reserves: crate::reserve::ReserveMap::new(),
             cap_ceiling: 0,
             cap_pages: 0,
         }
@@ -858,6 +863,7 @@ impl<A: Arch> Process<A> {
             group: None,
             ipc_entry: None,
             anon: AnonMap::new(),
+            reserves: crate::reserve::ReserveMap::new(),
             cap_ceiling: 0,
             cap_pages: 0,
         }
@@ -874,6 +880,7 @@ impl<A: Arch> Process<A> {
             group: None,
             ipc_entry: None,
             anon: AnonMap::new(),
+            reserves: crate::reserve::ReserveMap::new(),
             cap_ceiling: 0,
             cap_pages: 0,
         }
@@ -893,6 +900,7 @@ impl<A: Arch> Process<A> {
             group: Some(group),
             ipc_entry: None,
             anon: AnonMap::new(),
+            reserves: crate::reserve::ReserveMap::new(),
             cap_ceiling: 0,
             cap_pages: 0,
         }
@@ -911,6 +919,7 @@ impl<A: Arch> Process<A> {
             group: Some(group),
             ipc_entry: None,
             anon: AnonMap::new(),
+            reserves: crate::reserve::ReserveMap::new(),
             cap_ceiling: ceiling,
             cap_pages: 0,
         }
@@ -1677,6 +1686,9 @@ impl<A: Arch> Process<A> {
         if !va.as_usize().is_multiple_of(granule) || !phys.as_usize().is_multiple_of(granule) {
             return Err(MapError::NotAligned);
         }
+        if self.reserves.overlaps(va.as_usize(), len) {
+            return Err(MapError::AlreadyMapped);
+        }
         let flags = MemoryFlags::for_rights(rights)? | cache.flags();
         self.vm.map(va, phys, len, page, flags)
     }
@@ -1733,6 +1745,23 @@ impl<A: Arch> Process<A> {
             .checked_mul(page)
             .ok_or(MapError::InvalidLength)?;
         va.as_usize().checked_add(len).ok_or(MapError::OutOfRegion)?;
+        if self.reserves.overlaps(va.as_usize(), len) {
+            return Err(MapError::AlreadyMapped);
+        }
+        self.map_anon_raw(va, phys, len, rights, owner)
+    }
+
+    /// [`Self::map_anon`] без проверки резервов (коммит — единственный,
+    /// кто кладёт страницы внутрь резерва).
+    fn map_anon_raw(
+        &mut self,
+        va: VirtualAddress,
+        phys: &[PhysicalAddress],
+        len: usize,
+        rights: Rights,
+        owner: AnonOwner,
+    ) -> Result<(), MapError> {
+        let page = PageSize::Kb4.bytes();
         let flags = MemoryFlags::for_rights(rights.union(Rights::MAP))?
             | crate::frames::CacheAttr::Wb.flags();
         let mut i = 0;
@@ -1841,8 +1870,87 @@ impl<A: Arch> Process<A> {
     ) -> Result<(), MapError> {
         // W^X и кодировку прав решает единственная точка перевода —
         // `for_rights`; MAP в наборе — как у map_user (политика шва).
+        if self.reserves.overlaps(va.as_usize(), len) {
+            // Резерв хранит свои права: смена прав по его кускам — не
+            // в этом раунде (PLAN 5.4), честный отказ.
+            return Err(MapError::PermissionDenied);
+        }
         let flags = MemoryFlags::for_rights(rights.union(Rights::MAP))?;
         self.vm.protect(va, len, flags)
+    }
+
+    /// Reserve an unmapped user interval under the process lock.
+    pub fn reserve(
+        &mut self,
+        va: usize,
+        len: usize,
+        rights: Rights,
+        owner: AnonOwner,
+        pool_serial: u64,
+    ) -> Result<(), MapError> {
+        MemoryFlags::for_rights(rights.union(Rights::MAP))?;
+        if self.reserves.overlaps(va, len) {
+            return Err(MapError::AlreadyMapped);
+        }
+        self.vm.check_unmapped_user(VirtualAddress::new(va), len)?;
+        if self.reserves.occupied_count() >= crate::reserve::MAX_RESERVES {
+            return Err(MapError::OutOfMemory);
+        }
+        if !self.reserves.insert(va, len, crate::reserve::Reserve { owner, pool_serial, rights }) {
+            return Err(MapError::AlreadyMapped);
+        }
+        Ok(())
+    }
+
+    pub fn begin_unreserve(
+        &mut self,
+        va: usize,
+        len: usize,
+    ) -> Result<Option<Vec<crate::reserve::ReservePiece>>, MapError> {
+        self.reserves.begin_remove(va, len)
+    }
+
+    /// Detach one live run from a retiring reservation. An ordinary
+    /// unmap may have removed pages since the preceding batch.
+    pub fn unreserve_batch(
+        &mut self,
+        va: usize,
+        len: usize,
+        max_bytes: usize,
+        freed: &mut Vec<(PhysicalAddress, AnonOwner)>,
+    ) -> Result<bool, MapError> {
+        let Some(piece) = self.anon.first_piece(va, len) else { return Ok(false) };
+        self.unmap_user_collect(VirtualAddress::new(piece.va), piece.len.min(max_bytes), freed)?;
+        Ok(true)
+    }
+
+    pub fn finish_unreserve(&mut self, pieces: &[crate::reserve::ReservePiece], restore: bool) {
+        self.reserves.finish_remove(pieces, restore);
+    }
+
+    /// Резерв, которому принадлежит адрес (#PF-путь).
+    pub fn reserve_at(&self, addr: usize) -> Option<crate::reserve::ReservePiece> {
+        self.reserves.at(addr)
+    }
+
+    /// Резервы (диагностика, тесты).
+    pub fn reserves(&self) -> &crate::reserve::ReserveMap {
+        &self.reserves
+    }
+
+    /// Install a charged page using the reservation read under this same
+    /// process lock. The caller holds the lock from lookup through install.
+    pub fn commit_anon(
+        &mut self,
+        va: usize,
+        phys: PhysicalAddress,
+        reserve: crate::reserve::Reserve,
+    ) -> Result<(), MapError> {
+        if self.reserves.at(va).map(|piece| piece.reserve) != Some(reserve) {
+            return Err(MapError::NotMapped);
+        }
+        let page = PageSize::Kb4.bytes();
+        self.map_anon_raw(VirtualAddress::new(va), &[phys], page, reserve.rights, reserve.owner)
     }
 }
 

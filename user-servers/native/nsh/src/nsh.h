@@ -93,6 +93,9 @@ struct nsh_ops {
      * the byte count, or -1 when it cannot be read. NULL: source is
      * unavailable. */
     long (*read_text)(void *ctx, const char *path, char *buf, size_t n);
+    /* Changes this shell's namespace. NULL source removes a binding.
+     * Returns zero or an error number. */
+    int (*bind_mount)(void *ctx, const char *source, const char *target);
 };
 
 struct nsh {

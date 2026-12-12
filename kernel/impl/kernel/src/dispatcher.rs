@@ -580,8 +580,10 @@ fn deliver(
     use system_types::upcall::{build_frame, REASON_KICK};
     let reg = REGISTRY.get()?;
     let mut cfg = None;
+    let mut owner = None;
     let _ = reg.with_task_mut(cpu, tid, |rec| {
         let t = &mut rec.task;
+        owner = Some(t.owner);
         if sync.is_some() {
             if t.upcall_open() {
                 cfg = Some(t.upcall);
@@ -594,7 +596,18 @@ fn deliver(
     let cfg = cfg?;
     let (fault_addr, reason) = sync.unwrap_or((0, REASON_KICK));
     // Вход открыт — блокировки не было: её вернёт UPCALL_RETURN.
-    let built = build_frame(&cfg, regs, fault_addr, reason, false, &arch_x86::usercopy::USER_COPY);
+    let built = build_frame(
+        &cfg, regs, fault_addr, reason, false, &arch_x86::usercopy::USER_COPY,
+        |range| {
+            if let Some(pid) = owner {
+                let page = system_types::traits::vm::PageSize::Kb4.bytes();
+                let first = range.start & !(page - 1);
+                for va in (first..range.end).step_by(page) {
+                    let _ = demand_commit_in(pid, va as u64, 1 << 1);
+                }
+            }
+        },
+    );
     let Some(d) = built else {
         if sync.is_none() {
             // The frame write failed (a transient stack fault, a bad
@@ -611,6 +624,37 @@ fn deliver(
     };
     let _ = reg.with_task_mut(cpu, tid, |rec| rec.task.upcall_blocked = true);
     Some(d.regs)
+}
+
+/// Коммит страницы резерва по #PF (PLAN 5.4): хук `idt::set_demand_hook`.
+/// `errcode` — код #PF (бит 1 — запись, бит 4 — выборка инструкции).
+/// IF=0 (шлюз прерывания), локов не держим — тот же контекст, что тело
+/// сисколла.
+pub(crate) fn demand_commit(cr2: u64, errcode: u64) -> bool {
+    let Some((_, pid)) = current_task() else { return false };
+    demand_commit_in(pid, cr2, errcode)
+}
+
+/// [`demand_commit`] в процессе `pid` (upcall-путь: CURRENT на выборе
+/// диспетчера может ещё не указывать на задачу — процесс берётся из её
+/// записи).
+fn demand_commit_in(pid: ProcessId, cr2: u64, errcode: u64) -> bool {
+    let (Some(procs), Some(reg), Some(nt), Some(frames), Some(pools), Some(spaces), Some(pages), Some(unmap), Some(channels)) = (
+        PROCS.get(),
+        REGISTRY.get(),
+        NOTIFICATIONS.get(),
+        FRAMES.get(),
+        POOLS.get(),
+        SPACES.get(),
+        USER_FRAMES.get(),
+        crate::boot::UNMAP.get(),
+        crate::boot::CHANNELS.get(),
+    ) else {
+        return false;
+    };
+    let sc = Syscall::new(procs, reg, nt, frames, pools, spaces, pages as &dyn SystemPageAllocator, unmap, channels)
+        .with_groups(crate::boot::TASK_GROUPS.get());
+    sc.commit_reserved(pid, cr2 as usize, errcode & (1 << 1) != 0, errcode & (1 << 4) != 0)
 }
 
 /// Доставка ожидающего толчка в уже собранные `regs`.

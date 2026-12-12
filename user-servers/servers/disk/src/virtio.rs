@@ -36,6 +36,7 @@ use nomad::cap::{CapHandle, CapKind};
 use nomad::dma;
 use nomad::SysResult;
 
+use crate::device::{BlockDevice, DeviceError};
 use crate::frame::PAGE;
 
 /// The DMA window in the server's own space (disjoint from the frame
@@ -43,10 +44,11 @@ use crate::frame::PAGE;
 /// server's scratch).
 pub const DMA_WINDOW: u64 = 0x0000_3100_0000_0000;
 
-/// Arena size in pages: 16-byte request headers and 1-byte statuses —
-/// `512 / 16 = 32` slots per page is far beyond one virtqueue's depth.
-const ARENA_PAGES: usize = 2;
-const ARENA_SLOT: usize = 512;
+/// One synchronous request shares a header, up to one page of cached
+/// data and a status byte at the same time.
+const ARENA_PAGES: usize = 4;
+const ARENA_SLOT: usize = PAGE as usize;
+const SECTOR_BYTES: usize = 512;
 
 /// One `dma_alloc`'ed region: mapped into the server's own space (the
 /// `MEM_MAP` window) **and** translated into the device's IOMMU domain
@@ -523,6 +525,7 @@ pub struct VirtioBlkDevice {
         VirtioHal,
         crate::platform::PlatformTransport<virtio_drivers::transport::pci::PciTransport>,
     >,
+    read_buffer: Vec<u8>,
 }
 
 impl VirtioBlkDevice {
@@ -546,42 +549,234 @@ impl VirtioBlkDevice {
             crate::platform::PlatformTransport::new(transport),
         )
         .map_err(|_| ())?;
-        Ok(Self { inner })
+        Ok(Self { inner, read_buffer: Vec::new() })
+    }
+
+    fn first_sector(&self, lba: u64, len: usize) -> Result<usize, DeviceError> {
+        let blocks = (len / SECTOR_BYTES) as u64;
+        if !len.is_multiple_of(SECTOR_BYTES)
+            || !lba.checked_add(blocks).is_some_and(|end| end <= self.inner.capacity())
+        {
+            return Err(DeviceError::Io);
+        }
+        usize::try_from(lba).map_err(|_| DeviceError::Io)
     }
 }
 
-impl crate::device::BlockDevice for VirtioBlkDevice {
+fn read_chunks(
+    sector: usize,
+    out: &mut [u8],
+    scratch: &mut Vec<u8>,
+    mut read: impl FnMut(usize, &mut [u8]) -> Result<(), DeviceError>,
+) -> Result<(), DeviceError> {
+    scratch.try_reserve_exact(out.len().saturating_sub(scratch.len()))
+        .map_err(|_| DeviceError::Io)?;
+    scratch.resize(out.len(), 0);
+    for (index, chunk) in scratch.chunks_mut(ARENA_SLOT).enumerate() {
+        read(sector + index * (ARENA_SLOT / SECTOR_BYTES), chunk)?;
+    }
+    out.copy_from_slice(scratch);
+    Ok(())
+}
+
+fn write_chunks(
+    sector: usize,
+    bytes: &[u8],
+    mut write: impl FnMut(usize, &[u8]) -> Result<(), DeviceError>,
+) -> Result<(), DeviceError> {
+    for (index, chunk) in bytes.chunks(ARENA_SLOT).enumerate() {
+        let written = index * (ARENA_SLOT / SECTOR_BYTES);
+        if write(sector + written, chunk).is_err() {
+            return Err(DeviceError::IncompleteWrite {
+                written: written as u64,
+                uncertain: (chunk.len() / SECTOR_BYTES) as u64,
+            });
+        }
+    }
+    Ok(())
+}
+
+impl BlockDevice for VirtioBlkDevice {
     fn info(&self) -> gio::DeviceInfo {
         gio::DeviceInfo {
             // `capacity` counts 512-byte sectors (the virtio-blk unit).
             lba_count: self.inner.capacity(),
-            block_size: 512,
+            block_size: SECTOR_BYTES as u64,
             media_ro: self.inner.readonly(),
         }
     }
 
-    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), crate::device::DeviceError> {
-        self.inner
-            .read_blocks(lba as usize, buf)
-            .map_err(|_| crate::device::DeviceError::Io)
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DeviceError> {
+        let sector = self.first_sector(lba, buf.len())?;
+        read_chunks(sector, buf, &mut self.read_buffer, |sector, chunk| {
+            self.inner.read_blocks(sector, chunk).map_err(|_| DeviceError::Io)
+        })
     }
 
-    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), crate::device::DeviceError> {
-        self.inner
-            .write_blocks(lba as usize, buf)
-            .map_err(|_| crate::device::DeviceError::Io)
+    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), DeviceError> {
+        if self.inner.readonly() {
+            return Err(DeviceError::Io);
+        }
+        let sector = self.first_sector(lba, buf.len())?;
+        write_chunks(sector, buf, |sector, chunk| {
+            self.inner.write_blocks(sector, chunk).map_err(|_| DeviceError::Io)
+        })
     }
 
-    fn flush(&mut self) -> Result<(), crate::device::DeviceError> {
+    fn flush(&mut self) -> Result<(), DeviceError> {
         self.inner
             .flush()
-            .map_err(|_| crate::device::DeviceError::Io)
+            .map_err(|_| DeviceError::Io)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::BlockCache;
+    use crate::device::MemDevice;
+    use crate::server::{ClientBuffer, Volume};
+
+    const FRAGMENT: usize = ARENA_SLOT / SECTOR_BYTES;
+
+    struct ChunkedDevice {
+        media: MemDevice,
+        read_buffer: Vec<u8>,
+        fail_read_at: Option<usize>,
+        fail_write_at: Option<usize>,
+        fail_flush: bool,
+        flushes: usize,
+        reads: Vec<(usize, usize)>,
+    }
+
+    impl ChunkedDevice {
+        fn new() -> Self {
+            let mut media = MemDevice::new(64, SECTOR_BYTES as u64, false);
+            media.fill(0x10);
+            Self {
+                media,
+                read_buffer: Vec::new(),
+                fail_read_at: None,
+                fail_write_at: None,
+                fail_flush: false,
+                flushes: 0,
+                reads: Vec::new(),
+            }
+        }
+    }
+
+    impl BlockDevice for ChunkedDevice {
+        fn info(&self) -> gio::DeviceInfo {
+            self.media.info()
+        }
+
+        fn read(&mut self, lba: u64, out: &mut [u8]) -> Result<(), DeviceError> {
+            read_chunks(lba as usize, out, &mut self.read_buffer, |sector, chunk| {
+                self.reads.push((sector, chunk.len() / SECTOR_BYTES));
+                self.media.read(sector as u64, chunk)?;
+                if self.fail_read_at == Some(sector) {
+                    return Err(DeviceError::Io);
+                }
+                Ok(())
+            })
+        }
+
+        fn write(&mut self, lba: u64, bytes: &[u8]) -> Result<(), DeviceError> {
+            write_chunks(lba as usize, bytes, |sector, chunk| {
+                if self.fail_write_at == Some(sector) {
+                    // An errored command may have changed some sectors.
+                    self.media.write(sector as u64, &chunk[..SECTOR_BYTES])?;
+                    return Err(DeviceError::Io);
+                }
+                self.media.write(sector as u64, chunk)
+            })
+        }
+
+        fn flush(&mut self) -> Result<(), DeviceError> {
+            self.flushes += 1;
+            if self.fail_flush { Err(DeviceError::Io) } else { self.media.flush() }
+        }
+    }
+
+    #[test]
+    fn read_failure_in_second_fragment_keeps_the_client_frame_intact() {
+        let mut device = ChunkedDevice::new();
+        let mut direct = [0xaa; ARENA_SLOT + SECTOR_BYTES];
+        device.fail_read_at = Some(FRAGMENT);
+        assert_eq!(device.read(0, &mut direct), Err(DeviceError::Io));
+        assert_eq!(direct, [0xaa; ARENA_SLOT + SECTOR_BYTES]);
+        device.reads.clear();
+        device.fail_read_at = Some(FRAGMENT + 1);
+        let mut volume = Volume::new(BlockCache::without_readahead(device, 32)).unwrap();
+        // One hit before the remaining miss run. The backing device
+        // fills both fragments before reporting an error on the second.
+        volume.device_mut().write(0, &[0x22; SECTOR_BYTES]).unwrap();
+        let mut frame = [0xaa; (FRAGMENT + 2) * SECTOR_BYTES];
+        let req = gio::Request {
+            opcode: gio::GIO_OP_READ,
+            tag: 7,
+            lba: 0,
+            count: (FRAGMENT + 2) as u64,
+            frame_cap: gio::VOID_CAP,
+        };
+        let reply = volume.serve(req, Some(ClientBuffer { bytes: &mut frame, read_only: false }));
+        assert_eq!(reply, gio::Reply::err(7, gio::GIO_E_IO));
+        assert_eq!(frame, [0xaa; (FRAGMENT + 2) * SECTOR_BYTES]);
+        assert_eq!(volume.device_mut().device_mut().reads, [(1, FRAGMENT), (FRAGMENT + 1, 1)]);
+
+        volume.device_mut().device_mut().fail_read_at = None;
+        let reply = volume.serve(req, Some(ClientBuffer { bytes: &mut frame, read_only: false }));
+        assert_eq!(reply, gio::Reply::transferred(7, req.count));
+        assert_eq!(&frame[..SECTOR_BYTES], &[0x22; SECTOR_BYTES]);
+        assert!(frame[SECTOR_BYTES..].iter().all(|&byte| byte == 0x10));
+    }
+
+    #[test]
+    fn partial_fua_reconciles_confirmed_uncertain_and_untouched_blocks() {
+        let mut cache = BlockCache::without_readahead(ChunkedDevice::new(), 32);
+        let first = 4;
+        let failed = first + FRAGMENT as u64;
+        let suffix = failed + FRAGMENT as u64;
+        let mut out = [0; 2 * ARENA_SLOT + SECTOR_BYTES];
+        let data = [0x55; 2 * ARENA_SLOT + SECTOR_BYTES];
+        cache.read(first, &mut out).unwrap();
+        cache.write(failed + 1, &[0x33; SECTOR_BYTES]).unwrap();
+        cache.write(1, &[0x44; SECTOR_BYTES]).unwrap();
+        cache.device_mut().fail_write_at = Some(failed as usize);
+        assert_eq!(
+            cache.write_fua(first, &data),
+            Err(DeviceError::IncompleteWrite { written: FRAGMENT as u64, uncertain: FRAGMENT as u64 })
+        );
+        assert_eq!(cache.device_mut().flushes, 0);
+
+        cache.device_mut().reads.clear();
+        cache.read(first, &mut out).unwrap();
+        assert_eq!(cache.device_mut().reads, [(failed as usize, FRAGMENT)]);
+        let mut on_disk = [0; 2 * ARENA_SLOT + SECTOR_BYTES];
+        cache.device_mut().media.read(first, &mut on_disk).unwrap();
+        assert_eq!(out, on_disk);
+        assert!(out[..ARENA_SLOT + SECTOR_BYTES].iter().all(|&byte| byte == 0x55));
+        assert_eq!(&out[ARENA_SLOT + SECTOR_BYTES..ARENA_SLOT + 2 * SECTOR_BYTES], &[0x33; SECTOR_BYTES]);
+        let mut block = [0; SECTOR_BYTES];
+        cache.device_mut().media.read(suffix, &mut block).unwrap();
+        assert_eq!(block, [0x10; SECTOR_BYTES]);
+
+        cache.device_mut().fail_write_at = None;
+        cache.device_mut().fail_flush = true;
+        assert_eq!(
+            cache.write_fua(first, &data),
+            Err(DeviceError::IncompleteWrite { written: (2 * FRAGMENT + 1) as u64, uncertain: 0 })
+        );
+        cache.read(first, &mut out).unwrap();
+        assert_eq!(out, data);
+        cache.device_mut().fail_flush = false;
+        cache.write_fua(first, &data).unwrap();
+        assert_eq!(cache.device_mut().flushes, 2);
+        cache.device_mut().media.read(first, &mut on_disk).unwrap();
+        assert_eq!(on_disk, data);
+        cache.device_mut().media.read(1, &mut block).unwrap();
+        assert_eq!(block, [0x10; SECTOR_BYTES]);
+    }
 
     #[test]
     fn bar_lookup_resolves_mapped_offsets_and_rejects_unmapped() {

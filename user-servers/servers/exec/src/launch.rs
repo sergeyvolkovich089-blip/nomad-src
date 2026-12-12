@@ -238,6 +238,8 @@ pub trait LaunchSeam {
         let _ = parent_pool;
         None
     }
+    /// Reserve the lazy portion of the stack against the child's runtime pool.
+    fn reserve_stack(&mut self, proc: u64, pool: u64, stack_top: u64) -> Result<(), u64>;
     /// Revokes and destroys an app's sub-pool, refunding remaining pages
     /// back to the parent pool. Must be called AFTER `task_destroy`/`task_release`.
     fn pool_drop(&mut self, pool: u64) {
@@ -333,6 +335,27 @@ pub struct Launched {
     /// The proc-cap derivation the launcher's reply conveys (caps[0]
     /// — the session's own view of the app).
     pub launcher_proc: u64,
+}
+
+impl Launched {
+    /// Roll back a launch that the registry could not take ownership of.
+    pub fn abort(self, seam: &mut impl LaunchSeam) {
+        let _ = seam.cap_drop(self.launcher_proc);
+        rollback_launch(seam, self.app.proc_cap, self.app.fs_session, self.app.app_pool, self.app.service);
+    }
+}
+
+fn rollback_launch(seam: &mut impl LaunchSeam, proc: u64, fs_session: u64, pool: u64, service_ep: u64) {
+    if fs_session != 0 {
+        seam.fs_end_session(fs_session);
+    }
+    let _ = seam.task_destroy(proc);
+    if service_ep != 0 {
+        let _ = seam.cap_drop(service_ep);
+    }
+    if pool != 0 {
+        seam.pool_drop(pool);
+    }
 }
 
 /// Runs the whole pipeline for one `LAUNCH` request. The `brand` is
@@ -436,23 +459,18 @@ pub fn launch<S: LaunchSeam>(
 
     // 5. The endowment grants (the entry contract's consecutive
     //    slots). From here, every failure destroys the task and closes
-    //    any cloned FS session.
+    //    any cloned FS session, pool, and owned service channel.
     let mut app_fs_session: u64 = 0;
-    let mut app_pool: u64 = 0;
-    let abort = |seam: &mut S, proc: u64, fs_session: u64, pool: u64| {
-        if fs_session != 0 {
-            seam.fs_end_session(fs_session);
-        }
-        let _ = seam.task_destroy(proc);
-        if pool != 0 {
-            seam.pool_drop(pool);
-        }
-    };
-
+    let app_pool = seam.pool_split(req.caps[1]).unwrap_or(0);
+    let pool_src = if app_pool != 0 { app_pool } else { req.caps[1] };
+    if let Err(e) = seam.reserve_stack(app_proc, pool_src, stack_top) {
+        rollback_launch(seam, app_proc, app_fs_session, app_pool, 0);
+        return Err((permabi::PM_E_RESOURCES, e));
+    }
     let service_ep = match seam.endpoint_create(APP_SERVICE_BRAND) {
         Ok(cap) => cap,
         Err(e) => {
-            abort(seam, app_proc, app_fs_session, app_pool);
+            rollback_launch(seam, app_proc, app_fs_session, app_pool, 0);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     };
@@ -462,18 +480,16 @@ pub fn launch<S: LaunchSeam>(
     let child_self = match seam.cap_mint(app_proc, app_proc, 0) {
         Ok(cap) => cap,
         Err(e) => {
-            abort(seam, app_proc, app_fs_session, app_pool);
+            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     };
     if let Err(e) = seam.endpoint_grant(app_proc, service_ep, pid) {
-        abort(seam, app_proc, app_fs_session, app_pool);
+        rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
         return Err((permabi::PM_E_RESOURCES, e));
     }
-    app_pool = seam.pool_split(req.caps[1]).unwrap_or(0);
-    let pool_src = if app_pool != 0 { app_pool } else { req.caps[1] };
     if let Err(e) = seam.cap_mint(app_proc, pool_src, rights::DELEGATE) {
-        abort(seam, app_proc, app_fs_session, app_pool);
+        rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
         return Err((permabi::PM_E_RESOURCES, e));
     }
     for (word, conveyed) in plan.grants[..plan.len].iter() {
@@ -488,7 +504,7 @@ pub fn launch<S: LaunchSeam>(
                 }
                 Ok(None) => (*conveyed, word_brand(word)),
                 Err(e) => {
-                    abort(seam, app_proc, app_fs_session, app_pool);
+                    rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
                     return Err((permabi::PM_E_RESOURCES, e));
                 }
             }
@@ -512,7 +528,7 @@ pub fn launch<S: LaunchSeam>(
             (*conveyed, word_brand(word))
         };
         if let Err(e) = seam.endpoint_grant(app_proc, grant_cap, brand) {
-            abort(seam, app_proc, app_fs_session, app_pool);
+            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     }
@@ -523,7 +539,7 @@ pub fn launch<S: LaunchSeam>(
             nomad::tranche::ROLE_TERMINAL
         };
         if let Err(detail) = seam.console_grant(app_proc, req.caps[2], role) {
-            abort(seam, app_proc, app_fs_session, app_pool);
+            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
             return Err((permabi::PM_E_NO_AUTHORITY, detail));
         }
     }
@@ -535,7 +551,7 @@ pub fn launch<S: LaunchSeam>(
     // and the registry gate the actual launches.
     if auth.service_ep != 0 {
         if let Err(e) = seam.manager_grant(app_proc, auth.service_ep, pid) {
-            abort(seam, app_proc, app_fs_session, app_pool);
+            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     }
@@ -543,7 +559,7 @@ pub fn launch<S: LaunchSeam>(
     // opaque to the manager, one frame, the loader's ARGV_VA.
     if !blob.is_empty() {
         if let Err(e) = seam.argv_bake(app_proc, blob) {
-            abort(seam, app_proc, app_fs_session, app_pool);
+            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     }
@@ -555,14 +571,14 @@ pub fn launch<S: LaunchSeam>(
     //    (the honest refusal, loudly logged by the composition).
     if auth.keeper_start != 0 {
         if let Err(e) = seam.keeper_set(app_proc, auth.keeper_start) {
-            abort(seam, app_proc, app_fs_session, app_pool);
+            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     }
 
     // 7. The lift.
     if let Err(e) = seam.task_start(app_proc, entry, stack_top, arg, 0) {
-        abort(seam, app_proc, app_fs_session, app_pool);
+        rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
         return Err((permabi::PM_E_RESOURCES, e));
     }
 
@@ -591,7 +607,7 @@ pub fn launch<S: LaunchSeam>(
     let launcher_proc = match seam.cap_mint(0, app_proc, 0) {
         Ok(cap) => cap,
         Err(e) => {
-            abort(seam, app_proc, app_fs_session, app_pool);
+            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
             return Err((permabi::PM_E_RESOURCES, e));
         }
     };

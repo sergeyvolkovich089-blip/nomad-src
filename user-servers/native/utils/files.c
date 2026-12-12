@@ -1,4 +1,5 @@
 #include "utils.h"
+#include "sha256.h"
 
 #include <nomad.h>
 #include <nomad/fsfile.h>
@@ -6,6 +7,8 @@
 #include <nomad/pad.h>
 #include <nomad/proto/fs.h>
 #include <nomad/ring.h>
+#include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -651,10 +654,9 @@ int ld(struct pad *out, int argc, char **argv) {
     return report(out, "ld", path, status);
 }
 
-static uint64_t show_text(struct pad *out, struct fs *fs, uint64_t file) {
+static uint64_t show_text_from(struct pad *out, struct fs *fs, uint64_t file, uint64_t offset) {
     char line[1028];
     size_t used = 0;
-    uint64_t offset = 0;
     for (;;) {
         size_t len;
         uint64_t status = read_page(fs, file, offset, &len);
@@ -714,7 +716,7 @@ int catf(struct pad *out, int argc, char **argv) {
         unsigned kind;
         status = file_kind(&fs, file, &kind);
         if (status == NM_FS_OK)
-            status = kind == NM_FS_KIND_FILE ? show_text(out, &fs, file) : NM_FS_E_NOT_FILE;
+            status = kind == NM_FS_KIND_FILE ? show_text_from(out, &fs, file, 0) : NM_FS_E_NOT_FILE;
         close_file(&fs, file);
     }
     fs_disconnect(&fs);
@@ -990,4 +992,472 @@ int lvolfs(struct pad *out, int argc, char **argv) {
     }
     fs_disconnect(&fs);
     return report(out, "lvolfs", path, status);
+}
+
+int df(struct pad *out, int argc, char **argv) {
+    if (argc > 1)
+        return usage(out, "df [PATH]");
+    const char *path = argc ? argv[0] : "/";
+    struct fs fs;
+    if (fs_connect(&fs, out, "df") != 0)
+        return 1;
+    uint64_t file, result[2];
+    uint64_t status = open_path(&fs, path, &file);
+    if (status == NM_FS_OK) {
+        status = request(&fs, NM_FS_OP_STATVFS, file, 0, true, result, nullptr);
+        if (status == NM_FS_OK && result[0] != NM_FS_STATVFS_FIXED)
+            status = NM_FS_E_IO;
+        if (status == NM_FS_OK) {
+            uint64_t unit = le64(fs.page);
+            uint64_t total = le64(fs.page + 8);
+            uint64_t free_blocks = le64(fs.page + 16);
+            if (total == 0 && free_blocks == 0)
+                pad_text(out, PAD_NORMAL, "%s: block capacity unavailable", path);
+            else
+                pad_text(out, PAD_NORMAL, "%s: %llu total, %llu free (%llu bytes/block)",
+                         path, (unsigned long long)total, (unsigned long long)free_blocks,
+                         (unsigned long long)unit);
+        }
+        close_file(&fs, file);
+    }
+    fs_disconnect(&fs);
+    return report(out, "df", path, status);
+}
+
+static uint64_t stat_file(struct fs *fs, uint64_t file) {
+    uint64_t result[2];
+    uint64_t status = request(fs, NM_FS_OP_STAT, file, 0, true, result, nullptr);
+    if (status == NM_FS_OK &&
+        (result[0] < NM_FS_STAT_FIXED || result[0] > PAGE ||
+         fs->page[NM_FS_STAT_KIND_OFFSET] > NM_FS_KIND_SYMLINK))
+        return NM_FS_E_IO;
+    return status;
+}
+
+int nomad_stat(struct pad *out, int argc, char **argv) {
+    if (argc != 1)
+        return usage(out, "stat PATH");
+    struct fs fs;
+    if (fs_connect(&fs, out, "stat") != 0)
+        return 1;
+    uint64_t file;
+    uint64_t status = open_path(&fs, argv[0], &file);
+    if (status == NM_FS_OK) {
+        status = stat_file(&fs, file);
+        if (status == NM_FS_OK) {
+            static const char *const kinds[] = {"file", "directory", "symlink"};
+            pad_text(out, PAD_NORMAL, "%s: %s, %llu bytes", argv[0],
+                     kinds[fs.page[NM_FS_STAT_KIND_OFFSET]],
+                     (unsigned long long)le64(fs.page + NM_FS_STAT_SIZE_OFFSET));
+        }
+        close_file(&fs, file);
+    }
+    fs_disconnect(&fs);
+    return report(out, "stat", argv[0], status);
+}
+
+static bool line_args(int argc, char **argv, uint64_t *count, const char **path) {
+    *count = 10;
+    if (argc == 1) {
+        *path = argv[0];
+        return true;
+    }
+    if (argc != 3 || strcmp(argv[0], "-n") != 0 || !argv[1][0])
+        return false;
+    uint64_t value = 0;
+    for (const char *c = argv[1]; *c; ++c) {
+        if (*c < '0' || *c > '9' || value > (UINT64_MAX - (unsigned)(*c - '0')) / 10)
+            return false;
+        value = value * 10 + (unsigned)(*c - '0');
+    }
+    *count = value;
+    *path = argv[2];
+    return true;
+}
+
+static uint64_t show_tail(struct pad *out, struct fs *fs, uint64_t file, uint64_t count) {
+    if (count == 0)
+        return NM_FS_OK;
+    uint64_t status = stat_file(fs, file);
+    if (status != NM_FS_OK)
+        return status;
+    if (fs->page[NM_FS_STAT_KIND_OFFSET] != NM_FS_KIND_FILE)
+        return NM_FS_E_NOT_FILE;
+    uint64_t size = le64(fs->page + NM_FS_STAT_SIZE_OFFSET);
+    for (uint64_t end = size; end != 0;) {
+        uint64_t start = (end - 1) / PAGE * PAGE;
+        size_t len;
+        status = read_page(fs, file, start, &len);
+        if (status != NM_FS_OK)
+            return status;
+        if (len < end - start)
+            return NM_FS_E_IO;
+        for (size_t i = (size_t)(end - start); i > 0; --i) {
+            if (fs->page[i - 1] == '\n' && start + i != size && --count == 0)
+                return show_text_from(out, fs, file, start + i);
+        }
+        end = start;
+    }
+    return show_text_from(out, fs, file, 0);
+}
+
+int tail(struct pad *out, int argc, char **argv) {
+    uint64_t count;
+    const char *path;
+    if (!line_args(argc, argv, &count, &path))
+        return usage(out, "tail [-n COUNT] FILE");
+    struct fs fs;
+    if (fs_connect(&fs, out, "tail") != 0)
+        return 1;
+    uint64_t file;
+    uint64_t status = open_path(&fs, path, &file);
+    if (status == NM_FS_OK) {
+        status = show_tail(out, &fs, file, count);
+        close_file(&fs, file);
+    }
+    fs_disconnect(&fs);
+    return report(out, "tail", path, status);
+}
+
+int logread(struct pad *out, int argc, char **argv) {
+    if (argc > 1)
+        return usage(out, "logread [FILE]");
+    struct fs fs;
+    if (fs_connect(&fs, out, "logread") != 0)
+        return 1;
+
+    uint64_t file;
+    uint64_t status = NM_FS_E_NOT_FOUND;
+    if (argc == 1) {
+        status = open_path(&fs, argv[0], &file);
+    } else {
+        /* srv-log looks for the boot package on USB disks 0–3 and
+         * partitions 0–8 and keeps the log on that same volume. */
+        char path[48];
+        for (unsigned disk = 0; disk < 4 && status == NM_FS_E_NOT_FOUND; ++disk) {
+            for (unsigned part = 0; part <= 8 && status == NM_FS_E_NOT_FOUND; ++part) {
+                if (part)
+                    snprintf(path, sizeof path, "/usb%u.%u/nomad.log", disk, part);
+                else
+                    snprintf(path, sizeof path, "/usb%u/nomad.log", disk);
+                status = open_path(&fs, path, &file);
+            }
+        }
+    }
+    if (status == NM_FS_OK) {
+        status = show_tail(out, &fs, file, 50);
+        close_file(&fs, file);
+    }
+    fs_disconnect(&fs);
+    return report(out, "logread", argc ? argv[0] : "nomad.log", status);
+}
+
+static int read_lines(struct pad *out, const char *command, const char *path,
+                      const char *literal, uint64_t count) {
+    struct fs fs;
+    if (fs_connect(&fs, out, command) != 0)
+        return literal ? 2 : 1;
+    uint64_t file;
+    uint64_t status = open_path(&fs, path, &file);
+    if (status != NM_FS_OK) {
+        fs_disconnect(&fs);
+        report(out, command, path, status);
+        return literal ? 2 : 1;
+    }
+    char *line = nullptr;
+    size_t used = 0, capacity = 0;
+    bool matched = false;
+    for (uint64_t offset = 0; count && status == NM_FS_OK;) {
+        size_t len;
+        status = read_page(&fs, file, offset, &len);
+        if (status != NM_FS_OK)
+            break;
+        for (size_t i = 0; i < len || (!len && used); ++i) {
+            unsigned char ch = len ? fs.page[i] : '\n';
+            if (used + 1 >= capacity) {
+                if (capacity >= INT_MAX / 2) {
+                    status = NM_FS_E_BOUNDS;
+                    break;
+                }
+                size_t next = capacity ? capacity * 2 : 256;
+                char *buffer = realloc(line, next);
+                if (!buffer) {
+                    status = NM_FS_E_IO;
+                    break;
+                }
+                line = buffer;
+                capacity = next;
+            }
+            if (ch != '\n') {
+                line[used++] = ch ? (char)ch : ' ';
+                continue;
+            }
+            line[used] = '\0';
+            if (!literal || strstr(line, literal)) {
+                matched = true;
+                pad_text(out, PAD_NORMAL, "%s", line);
+            }
+            used = 0;
+            if (--count == 0)
+                break;
+        }
+        if (!len)
+            break;
+        if (offset > UINT64_MAX - len) {
+            status = NM_FS_E_BOUNDS;
+            break;
+        }
+        offset += len;
+    }
+    free(line);
+    close_file(&fs, file);
+    fs_disconnect(&fs);
+    if (status != NM_FS_OK) {
+        report(out, command, path, status);
+        return literal ? 2 : 1;
+    }
+    return literal && !matched ? 1 : 0;
+}
+
+int head(struct pad *out, int argc, char **argv) {
+    uint64_t count;
+    const char *path;
+    if (!line_args(argc, argv, &count, &path))
+        return usage(out, "head [-n COUNT] FILE");
+    return read_lines(out, "head", path, nullptr, count);
+}
+
+int grep(struct pad *out, int argc, char **argv) {
+    int start = argc > 0 && strcmp(argv[0], "-F") == 0 ? 1 : 0;
+    if (argc - start != 2)
+        return usage(out, "grep [-F] LITERAL FILE");
+    return read_lines(out, "grep", argv[start + 1], argv[start], UINT64_MAX);
+}
+
+static uint64_t inspect_bytes(struct pad *out, struct fs *fs, uint64_t file, bool hex, const char *path) {
+    uint64_t offset = 0, lines = 0, words = 0;
+    bool in_word = false;
+    for (;;) {
+        size_t len;
+        uint64_t status = read_page(fs, file, offset, &len);
+        if (status != NM_FS_OK)
+            return status;
+        if (!len)
+            break;
+        if (offset > UINT64_MAX - len)
+            return NM_FS_E_BOUNDS;
+        if (hex) {
+            for (size_t i = 0; i < len; i += 16) {
+                char row[49];
+                static const char digits[] = "0123456789abcdef";
+                size_t n = len - i < 16 ? len - i : 16;
+                for (size_t j = 0; j < n; ++j) {
+                    unsigned char byte = fs->page[i + j];
+                    row[3 * j] = ' ';
+                    row[3 * j + 1] = digits[byte >> 4];
+                    row[3 * j + 2] = digits[byte & 15];
+                }
+                row[3 * n] = '\0';
+                pad_text(out, PAD_NORMAL, "%08llx%s", (unsigned long long)(offset + i), row);
+            }
+        } else {
+            for (size_t i = 0; i < len; ++i) {
+                unsigned char byte = fs->page[i];
+                lines += byte == '\n';
+                bool word = !isspace(byte);
+                words += word && !in_word;
+                in_word = word;
+            }
+        }
+        offset += len;
+    }
+    if (!hex)
+        pad_text(out, PAD_NORMAL, "%llu %llu %llu %s", (unsigned long long)lines,
+                 (unsigned long long)words, (unsigned long long)offset, path);
+    return NM_FS_OK;
+}
+
+static int inspect_file(struct pad *out, int argc, char **argv, bool hex) {
+    const char *command = hex ? "hexdump" : "wc";
+    if (argc != 1)
+        return usage(out, hex ? "hexdump FILE" : "wc FILE");
+    struct fs fs;
+    if (fs_connect(&fs, out, command) != 0)
+        return 1;
+    uint64_t file;
+    uint64_t status = open_path(&fs, argv[0], &file);
+    if (status == NM_FS_OK) {
+        status = inspect_bytes(out, &fs, file, hex, argv[0]);
+        close_file(&fs, file);
+    }
+    fs_disconnect(&fs);
+    return report(out, command, argv[0], status);
+}
+
+int wc(struct pad *out, int argc, char **argv) {
+    return inspect_file(out, argc, argv, false);
+}
+
+int hexdump(struct pad *out, int argc, char **argv) {
+    return inspect_file(out, argc, argv, true);
+}
+
+/* READDIR batches share fs->page with WALK and STAT, so keep the current
+ * batch in this directory's own buffer while visiting its children. */
+static uint64_t visit_tree(struct pad *out, struct fs *fs, uint64_t dir,
+                           const char *path, bool listing, uint64_t *bytes) {
+    unsigned char *batch = malloc(PAGE);
+    if (!batch)
+        return NM_FS_E_IO;
+    uint64_t status = NM_FS_OK;
+    for (uint64_t cookie = 0; status == NM_FS_OK && cookie != NM_FS_READDIR_END;) {
+        uint64_t result[2];
+        status = request(fs, NM_FS_OP_READDIR, dir, cookie, true, result, nullptr);
+        if (status != NM_FS_OK)
+            break;
+        size_t len = (size_t)result[0];
+        if (result[0] > PAGE || (result[1] != NM_FS_READDIR_END && (!len || result[1] == cookie))) {
+            status = NM_FS_E_IO;
+            break;
+        }
+        cookie = result[1];
+        memcpy(batch, fs->page, len);
+        for (size_t at = 0; at < len;) {
+            size_t left = len - at;
+            if (left <= NM_FS_STAT_FIXED) {
+                status = NM_FS_E_IO;
+                break;
+            }
+            const unsigned char *entry = batch + at;
+            const char *name = (const char *)entry + NM_FS_STAT_FIXED;
+            const char *end = memchr(name, 0, left - NM_FS_STAT_FIXED);
+            size_t name_len = end ? (size_t)(end - name) : 0;
+            size_t row = NM_FS_STAT_FIXED + ((name_len + 8) & ~(size_t)7);
+            unsigned kind = entry[NM_FS_STAT_KIND_OFFSET];
+            if (!name_len || name_len > NM_FS_NAME_MAX ||
+                row > left || kind > NM_FS_KIND_SYMLINK) {
+                status = NM_FS_E_IO;
+                break;
+            }
+            at += row;
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                continue;
+
+            size_t base_len = strlen(path);
+            size_t slash = base_len && path[base_len - 1] != '/';
+            if (base_len + slash + name_len >= PAGE) {
+                status = NM_FS_E_NAME_TOO_LONG;
+                break;
+            }
+            char *child_path = malloc(base_len + slash + name_len + 1);
+            if (!child_path) {
+                status = NM_FS_E_IO;
+                break;
+            }
+            memcpy(child_path, path, base_len);
+            if (slash)
+                child_path[base_len] = '/';
+            memcpy(child_path + base_len + slash, name, name_len + 1);
+
+            if (listing)
+                pad_text(out, PAD_NORMAL, "%s", child_path);
+            if (kind == NM_FS_KIND_DIR) {
+                memcpy(fs->page, name, name_len + 1);
+                uint64_t child[2];
+                status = request(fs, NM_FS_OP_WALK, dir, 0, true, child, nullptr);
+                if (status == NM_FS_OK) {
+                    status = visit_tree(out, fs, child[0], child_path, listing, bytes);
+                    close_file(fs, child[0]);
+                }
+            } else {
+                uint64_t size = le64(entry + NM_FS_STAT_SIZE_OFFSET);
+                if (size > UINT64_MAX - *bytes)
+                    status = NM_FS_E_BOUNDS;
+                else
+                    *bytes += size;
+            }
+            free(child_path);
+            if (status != NM_FS_OK)
+                break;
+        }
+    }
+    free(batch);
+    return status;
+}
+
+static int walk_tree(struct pad *out, int argc, char **argv, bool listing) {
+    const char *command = listing ? "find" : "du";
+    if (argc > 1)
+        return usage(out, listing ? "find [PATH]" : "du [PATH]");
+    const char *path = argc ? argv[0] : ".";
+    struct fs fs;
+    if (fs_connect(&fs, out, command) != 0)
+        return 1;
+    uint64_t file, bytes = 0;
+    uint64_t status = open_path(&fs, path, &file);
+    if (status == NM_FS_OK) {
+        status = stat_file(&fs, file);
+        if (status == NM_FS_OK) {
+            if (listing)
+                pad_text(out, PAD_NORMAL, "%s", path);
+            if (fs.page[NM_FS_STAT_KIND_OFFSET] == NM_FS_KIND_DIR)
+                status = visit_tree(out, &fs, file, path, listing, &bytes);
+            else
+                bytes = le64(fs.page + NM_FS_STAT_SIZE_OFFSET);
+        }
+        close_file(&fs, file);
+    }
+    if (!listing && status == NM_FS_OK)
+        pad_text(out, PAD_NORMAL, "%llu logical bytes\t%s", (unsigned long long)bytes, path);
+    fs_disconnect(&fs);
+    return report(out, command, path, status);
+}
+
+int find(struct pad *out, int argc, char **argv) {
+    return walk_tree(out, argc, argv, true);
+}
+
+int du(struct pad *out, int argc, char **argv) {
+    return walk_tree(out, argc, argv, false);
+}
+
+int sha256sum(struct pad *out, int argc, char **argv) {
+    if (argc != 1)
+        return usage(out, "sha256sum FILE");
+    struct fs fs;
+    if (fs_connect(&fs, out, "sha256sum") != 0)
+        return 1;
+    uint64_t file;
+    uint64_t status = open_path(&fs, argv[0], &file);
+    if (status == NM_FS_OK) {
+        struct sha256 sha;
+        sha256_init(&sha);
+        for (uint64_t offset = 0;;) {
+            size_t len;
+            status = read_page(&fs, file, offset, &len);
+            if (status != NM_FS_OK || !len)
+                break;
+            if (offset > (UINT64_MAX >> 3) - len) {
+                status = NM_FS_E_BOUNDS;
+                break;
+            }
+            sha256_update(&sha, fs.page, len);
+            offset += len;
+        }
+        if (status == NM_FS_OK) {
+            unsigned char hash[32];
+            char text[65];
+            sha256_final(&sha, hash);
+            static const char digits[] = "0123456789abcdef";
+            for (unsigned i = 0; i < sizeof hash; ++i) {
+                text[2 * i] = digits[hash[i] >> 4];
+                text[2 * i + 1] = digits[hash[i] & 15];
+            }
+            text[64] = '\0';
+            pad_text(out, PAD_NORMAL, "%s  %s", text, argv[0]);
+        }
+        close_file(&fs, file);
+    }
+    fs_disconnect(&fs);
+    return report(out, "sha256sum", argv[0], status);
 }

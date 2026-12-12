@@ -85,8 +85,8 @@ const BUNDLED_MOUNTS: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"
 #[cfg(not(bundled_mount_table))]
 const BUNDLED_MOUNTS: Option<&[u8]> = None;
 
-/// The server's heap: talc over frames drawn from the birthright pool
-/// on demand (64 KiB at least, one cap per step), mapped upward from
+/// The server's heap: talc over anonymous pages charged to the birthright
+/// pool on demand (64 KiB at least), mapped upward from
 /// [`heap::HEAP_VA_BASE`]. Freed blocks are reused — the old bump
 /// without free leaked every `Vec` growth, and a file written in small
 /// pieces into /tmp spent the cap table and then 16 MiB of heap
@@ -112,68 +112,37 @@ unsafe impl talc::source::Source for PoolHeap {
         let want = want.next_multiple_of(heap::CHUNK_PAGES);
         let base_va = heap::HEAP_VA_BASE as usize;
         if source.top + want * 4096 > base_va + HEAP_LIMIT {
+            nomad::log::log(b"fs: heap VA exhausted");
             return Err(());
         }
-        // The heap needs contiguous VA, not contiguous frames
-        // (2026-12-09): one order-11 draw for a 4 MiB block failed on a
-        // fragmented pool and the allocation aborted the server. Draw
-        // pieces of at most 2 MiB (a 2 MiB leaf each when aligned), a
-        // smaller order when a big one is refused, mapped back to back.
         let base = source.top;
-        let mut mapped_pages = 0usize;
-        while mapped_pages < want {
-            let left = want - mapped_pages;
-            let mut order = (left.min(MAX_PIECE_PAGES)).ilog2() as usize;
-            let frame = loop {
-                match nomad::mem::mem_alloc_kind(
-                    nomad::caps::handle_of(source.pool),
-                    nomad::caps::kind_of(source.pool),
-                    order,
-                ) {
-                    nomad::SysResult::Ok(h) => break Some(h),
-                    nomad::SysResult::Err(_) if order > heap::CHUNK_PAGES.trailing_zeros() as usize => order -= 1,
-                    nomad::SysResult::Err(_) => break None,
-                }
-            };
-            let Some(frame) = frame else { break };
-            let mapped = nomad::mem::mem_map(
-                nomad::CapHandle(frame),
-                nomad::CapKind::Owned,
-                nomad::caps::handle_of(source.as_cap),
-                nomad::caps::kind_of(source.as_cap),
-                base + mapped_pages * 4096,
-                nomad::Rights::READ.union(nomad::Rights::WRITE),
-            );
-            if !matches!(mapped, nomad::SysResult::Ok(_)) {
-                let _ = nomad::cap::cap_destroy_owned(nomad::CapHandle(frame));
-                break;
-            }
-            mapped_pages += 1 << order;
-        }
-        if mapped_pages == 0 {
+        let bytes = want * 4096;
+        let result = nomad::mem::mem_anon(
+            nomad::caps::handle_of(source.pool),
+            nomad::caps::kind_of(source.pool),
+            nomad::caps::handle_of(source.as_cap),
+            nomad::caps::kind_of(source.as_cap),
+            base,
+            bytes,
+            nomad::Rights::READ.union(nomad::Rights::WRITE),
+        );
+        if let nomad::SysResult::Err(code) = result {
+            nomad::log::log(b"fs: heap mapping refused");
+            nomad::log::log_words(&[u64::from(code), base as u64, bytes as u64]);
             return Err(());
         }
-        // What was mapped joins the heap even when short of the ask (it
-        // is not lost; the allocation then fails without aborting only
-        // if the caller can take a refusal).
-        source.top = base + mapped_pages * 4096;
+        source.top = base + bytes;
         let (base, top) = (base as *mut u8, source.top as *mut u8);
         // SAFETY: `[base, top)` is freshly mapped, writable and ours alone.
         talc.source.end = unsafe {
             match talc.source.end {
                 Some(end) if end.as_ptr() <= base => Some(talc.extend(end, top)),
-                _ => talc.claim(base, mapped_pages * 4096),
+                _ => talc.claim(base, bytes),
             }
         };
-        if mapped_pages < want {
-            return Err(());
-        }
         talc.source.end.map(|_| ()).ok_or(())
     }
 }
-
-/// The largest frame one heap growth step draws (2 MiB: a large leaf).
-const MAX_PIECE_PAGES: usize = 512;
 
 /// The heap and its lock: the front and the media workers allocate
 /// (2026-12-10; the heap was the single-threaded loop's alone).

@@ -307,6 +307,12 @@ impl Media {
         medium.unmount(vfs, false)
     }
 
+    pub(crate) fn backends(&self, id: u64) -> Vec<usize> {
+        self.entries.get(&id).into_iter()
+            .flat_map(|medium| medium.volumes.iter().filter_map(|volume| volume.backend))
+            .collect()
+    }
+
     /// The mounted volumes' data-plane routes: (VFS backend index, the
     /// medium's connection slot — its worker lane's key, the engine).
     pub fn routes(&self) -> Vec<(usize, usize, BackendCell)> {

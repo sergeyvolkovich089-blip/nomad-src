@@ -7,9 +7,9 @@
 //! DMA (a client-controlled data plane would hand the client a scatter
 //! engine), and disk latency amortizes the IPC round trip that the split
 //! would save. So the server holds the device, its IRQ and its DMA
-//! authority itself, and clients get zero-copy the other way — the
-//! caller's frame rides in the request and the device DMAs straight into
-//! the caller's memory (`SYS_DMA_MAP` against the transferred frame cap).
+//! authority itself. The caller's frame rides in the request, so writes
+//! can read from that frame through DMA and successful reads can publish
+//! the completed data there.
 //!
 //! The layers:
 //!
@@ -20,7 +20,7 @@
 //!   the entry shim, above this library — the same split the kernel
 //!   itself uses (library + composition binary).
 //! * [`server`] — the request dispatcher: protocol validation, frame
-//!   coverage, the all-or-nothing transfer rule. Pure logic, host-tested;
+//!   coverage, and full-transfer success replies. Pure logic, host-tested;
 //!   the protocol lives in the zero-dep [`gio`] crate both sides share.
 //! * [`cache`] — the block cache: a write-back LRU block cache (ЗД-1:
 //!   writes land dirty, `FLUSH` sweeps them down in ascending LBA order

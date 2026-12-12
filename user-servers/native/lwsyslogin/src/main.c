@@ -15,7 +15,9 @@
 #include <nomad/pad.h>
 #include <nomad/proto/input.h>
 #include <nomad/proto/term.h>
+#include <errno.h>
 #include <signal.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <stdio.h>
@@ -621,6 +623,12 @@ static int signal_program(void *ctx, long pid, int sig) {
     return status == 0 ? 0 : -1;
 }
 
+static int bind_mount(void *ctx, const char *source, const char *target) {
+    (void)ctx;
+    int rc = source ? mount(source, target, nullptr, MS_BIND, nullptr) : umount(target);
+    return rc == 0 ? 0 : errno;
+}
+
 /* Returns when the user leaves the shell ("exit"). */
 static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user) {
     static struct shell s;
@@ -642,7 +650,8 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
                               .kill = kill_program,
                               .signal = signal_program,
                               .is_file = is_file,
-                              .read_text = read_text});
+                              .read_text = read_text,
+                              .bind_mount = bind_mount});
     present(sc, 0, sc->back.height);
     beat_at = 0;
     heartbeat(sc);

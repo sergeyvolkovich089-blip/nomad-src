@@ -52,6 +52,7 @@ pub struct RealGio {
     frame_len: usize,
     as_cap: CapHandle,
     as_kind: CapKind,
+    peer: (CapHandle, CapKind),
     retained_doorbell: Option<CapHandle>,
 }
 
@@ -120,7 +121,10 @@ impl RealGio {
                 ClientSession::connect(doorbell, doorbell_kind, pool, as_cap, ring_va)
             }
             CapKind::Ref => {
-                ClientSession::connect_conveyed(doorbell, doorbell_kind, pool, as_cap, ring_va)
+                ClientSession::connect_conveyed_with_progress(
+                    doorbell, doorbell_kind, pool, as_cap, ring_va,
+                    nomad::session::peer_progress(doorbell, doorbell_kind),
+                )
             }
         };
         let session = match session {
@@ -138,6 +142,7 @@ impl RealGio {
             frame_len,
             as_cap,
             as_kind,
+            peer: (doorbell, doorbell_kind),
             retained_doorbell: None,
         })
     }
@@ -174,6 +179,9 @@ impl GioChannel for RealGio {
     }
 
     fn call(&mut self, data: [u64; 4], caps: [u64; 4]) -> CallResult {
+        let Some(session) = self.session.as_mut() else {
+            return Err(ChannelError::Call(0x100));
+        };
         // Протокол: фрейм-кап едет поездом (это и есть буфер GIO);
         // данные — четыре слова r2..r5.
         let mut msg = MsgRegs::ZEROED;
@@ -182,7 +190,7 @@ impl GioChannel for RealGio {
         msg.r[3] = data[2];
         msg.r[4] = data[3];
         let mut train = [CapHandle(nomad::wire::VOID_CAP as usize); 4];
-        let frame_ref = if caps[0] == self.frame_cap() {
+        let frame_ref = if caps[0] == self.frame_cap.0 as u64 {
             let rights = Rights::READ
                 .union(Rights::WRITE)
                 .union(Rights::MAP)
@@ -198,14 +206,18 @@ impl GioChannel for RealGio {
             None
         };
         let mut reply_caps = [CapHandle(nomad::wire::VOID_CAP as usize); 4];
-        let result = self.session.as_mut().expect("live GIO session").call(
+        let result = session.call_with_progress(
             &mut msg,
             &train,
             &mut reply_caps,
+            nomad::session::peer_progress(self.peer.0, self.peer.1),
         );
         if result.is_err() {
             if let Some(frame) = frame_ref {
                 let _ = nomad::cap::cap_destroy(frame);
+            }
+            if let Some(session) = self.session.take() {
+                session.release_local(self.as_cap, self.as_kind);
             }
         }
         let r0 = result.map_err(|e| {

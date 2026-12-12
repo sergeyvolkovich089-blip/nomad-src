@@ -388,13 +388,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                         // The old row vanished mid-flight (a concurrent
                         // reap — the single loop's own impossibility,
                         // answered loudly): destroy the replacement.
-                        if launched.app.fs_session != 0 {
-                            seam.fs_end_session(launched.app.fs_session);
-                        }
-                        let _ = seam.task_destroy(launched.app.proc_cap);
-                        if launched.app.app_pool != 0 {
-                            seam.pool_drop(launched.app.app_pool);
-                        }
+                        launched.abort(seam);
                         Reply::err(req.tag, PM_E_NO_TASK)
                     }
                 };
@@ -411,13 +405,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     // (a KILL could not name it, the exit's reap
                     // could not find it). Destroy it — the honest
                     // refusal — and say so.
-                    if launched.app.fs_session != 0 {
-                        seam.fs_end_session(launched.app.fs_session);
-                    }
-                    let _ = seam.task_destroy(launched.app.proc_cap);
-                    if launched.app.app_pool != 0 {
-                        seam.pool_drop(launched.app.app_pool);
-                    }
+                    launched.abort(seam);
                     Reply::err(req.tag, PM_E_TABLE_FULL)
                 }
             }
@@ -754,6 +742,7 @@ mod tests {
         images: Vec<(u64, [u8; 32])>,
         /// The load's raw refusal (if any).
         load_refused: Option<u64>,
+        fail_step: Option<&'static str>,
         /// The mint counter (the cap ids the fake hands out).
         next_cap: u64,
         /// The effect log (the order pin).
@@ -781,6 +770,8 @@ mod tests {
         fs_quotas: Vec<u32>,
         /// Manifest `<lib name="..." pin="..."/>` rows forwarded to `load_suspended`.
         seen_libs: Vec<crate::manifest::LibPin>,
+        app_pool: Option<u64>,
+        stack_reserves: Vec<(u64, u64, u64)>,
     }
 
     impl FakeSeam {
@@ -790,6 +781,7 @@ mod tests {
                 forks: Vec::new(),
                 images: Vec::new(),
                 load_refused: None,
+                fail_step: None,
                 next_cap: 0x100,
                 log: Vec::new(),
                 baked: Vec::new(),
@@ -803,11 +795,23 @@ mod tests {
                 events: Vec::new(),
                 fs_quotas: Vec::new(),
                 seen_libs: Vec::new(),
+                app_pool: None,
+                stack_reserves: Vec::new(),
             }
         }
     }
 
     impl LaunchSeam for FakeSeam {
+        fn pool_split(&mut self, _parent_pool: u64) -> Option<u64> {
+            self.app_pool
+        }
+        fn reserve_stack(&mut self, proc: u64, pool: u64, stack_top: u64) -> Result<(), u64> {
+            if self.fail_step == Some("reserve") {
+                return Err(77);
+            }
+            self.stack_reserves.push((proc, pool, stack_top));
+            Ok(())
+        }
         fn fs_clone_session(&mut self, _fs_cap: u64, handles: u32) -> Result<Option<(u64, u64)>, u64> {
             self.fs_quotas.push(handles);
             Ok(None)
@@ -855,6 +859,9 @@ mod tests {
             _brand: u64,
         ) -> Result<u64, u64> {
             self.log.push("grant");
+            if self.fail_step == Some("grant") {
+                return Err(77);
+            }
             let cap = self.next_cap;
             self.next_cap += 1;
             Ok(cap)
@@ -882,6 +889,9 @@ mod tests {
             _tls: u64,
         ) -> Result<(), u64> {
             self.log.push("start");
+            if self.fail_step == Some("start") {
+                return Err(77);
+            }
             Ok(())
         }
         fn cpu_time(&mut self, proc: u64) -> u64 {
@@ -1149,6 +1159,39 @@ mod tests {
         assert_eq!(row.exit, None, "born alive");
         // The death bind: the ctx under the proc cap, badged with the pid.
         assert_eq!(seam.binds, vec![(row.proc_cap, permabi::PM_PID_FIRST)]);
+    }
+
+    #[test]
+    fn launch_refusals_release_the_service_channel_before_retry() {
+        for step in ["reserve", "grant", "start"] {
+            let mut apps = Apps::new();
+            let mut pending = ArgvStore::new();
+            let mut waits = PendingWaits::new();
+            let mut perm = state(&mut apps, &mut pending, &mut waits);
+            let mut seam = FakeSeam::new();
+            seam.files.push((9, signed_sidecar(MANIFEST, b"image bytes")));
+            seam.images.push((7, image_digest(b"image bytes")));
+            let first_cap = seam.next_cap;
+            seam.fail_step = Some(step);
+
+            let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+            assert_eq!(reply.status, PM_E_RESOURCES);
+            assert!(perm.registry.is_empty());
+            assert!(seam.log.contains(&"destroy"));
+            if step == "reserve" {
+                assert!(!seam.log.contains(&"ep"));
+                assert!(seam.drops.is_empty());
+            } else {
+                assert!(seam.log.contains(&"ep"));
+                assert_eq!(seam.drops, [first_cap]);
+            }
+
+            seam.fail_step = None;
+            let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+            assert_eq!(reply.status, PM_OK);
+            let app = perm.registry.by_pid(reply.word0).unwrap();
+            assert!(!seam.drops.contains(&app.service));
+        }
     }
 
     #[test]
@@ -1881,6 +1924,7 @@ mod tests {
         seam.images.push((7, image_digest(b"image bytes")));
         let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
         assert_eq!(reply.status, PM_E_TABLE_FULL);
+        assert_eq!(seam.drops.len(), 2, "the channel and launcher view are released");
         assert_eq!(
             seam.log.last(),
             Some(&"destroy"),
@@ -2080,6 +2124,27 @@ mod tests {
         // KILL stays brand-scoped: the view is not authority.
         let kill = serve(&mut perm, &mut seam, req(permabi::PM_OP_KILL, 0x1002, [VOID_CAP; 4]), 0xAA);
         assert_eq!(kill.status, PM_E_NO_TASK);
+    }
+
+    #[test]
+    fn launch_reserves_stack_growth_against_the_runtime_pool() {
+        let image = b"image bytes";
+        for subpool in [Some(0x300), None] {
+            let mut apps = Apps::new();
+            let mut pending = ArgvStore::new();
+            let mut waits = PendingWaits::new();
+            let mut perm = state(&mut apps, &mut pending, &mut waits);
+            let mut seam = FakeSeam::new();
+            seam.app_pool = subpool;
+            seam.files.push((9, signed_sidecar(MANIFEST, image)));
+            seam.images.push((7, image_digest(image)));
+            let request = launch_req();
+            assert_eq!(serve(&mut perm, &mut seam, request, 0xAA).status, PM_OK);
+            assert_eq!(
+                seam.stack_reserves,
+                vec![(0x99, subpool.unwrap_or(request.caps[1]), 0x2000)]
+            );
+        }
     }
 
     #[test]

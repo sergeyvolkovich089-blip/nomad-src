@@ -144,6 +144,7 @@ impl ClientSession {
             as_cap,
             CapKind::Owned,
             va,
+            None,
         )
     }
 
@@ -168,6 +169,22 @@ impl ClientSession {
             as_cap,
             CapKind::Ref,
             va,
+            None,
+        )
+    }
+
+    /// Connect while checking that the peer is still alive.
+    pub fn connect_conveyed_with_progress(
+        doorbell: CapHandle,
+        doorbell_kind: CapKind,
+        pool: CapHandle,
+        as_cap: CapHandle,
+        va: usize,
+        mut progress: impl FnMut() -> Result<(), SessionError>,
+    ) -> Result<Self, SessionError> {
+        Self::connect_with_kinds(
+            doorbell, doorbell_kind, pool, CapKind::Ref, as_cap, CapKind::Ref, va,
+            Some(&mut progress),
         )
     }
 
@@ -181,6 +198,7 @@ impl ClientSession {
         as_cap: CapHandle,
         as_kind: CapKind,
         va: usize,
+        mut progress: Option<&mut dyn FnMut() -> Result<(), SessionError>>,
     ) -> Result<Self, SessionError> {
         // The conversation ring: order-1 (8 KiB) holds the header and
         // every slot with room to spare.
@@ -257,8 +275,7 @@ impl ClientSession {
         // none (stay on the service sender).
         let mut capbuf = [0usize; 5];
         let accept = loop {
-            let (res, _) = ipc::ipc_recv_buf(reply, CapKind::Owned, capbuf.as_mut_ptr() as usize, capbuf.len());
-            match check(res) {
+            match receive_reply(reply, &mut capbuf, &mut progress) {
                 Ok(word) => {
                     let (kind, caps, _, aux) = wire::doorbell_split(word as u64);
                     match kind {
@@ -325,6 +342,29 @@ impl ClientSession {
         caps: &[CapHandle; 4],
         reply_caps: &mut [CapHandle; 4],
     ) -> Result<u64, SessionError> {
+        self.call_inner(msg, caps, reply_caps, None)
+    }
+
+    /// Call while servicing dependent requests or checking peer liveness.
+    /// If progress refuses, the caller must retire the session because
+    /// the outstanding reply could still arrive.
+    pub fn call_with_progress(
+        &mut self,
+        msg: &mut MsgRegs,
+        caps: &[CapHandle; 4],
+        reply_caps: &mut [CapHandle; 4],
+        mut progress: impl FnMut() -> Result<(), SessionError>,
+    ) -> Result<u64, SessionError> {
+        self.call_inner(msg, caps, reply_caps, Some(&mut progress))
+    }
+
+    fn call_inner(
+        &mut self,
+        msg: &mut MsgRegs,
+        caps: &[CapHandle; 4],
+        reply_caps: &mut [CapHandle; 4],
+        mut progress: Option<&mut dyn FnMut() -> Result<(), SessionError>>,
+    ) -> Result<u64, SessionError> {
         // Compact non-VOID_CAP handles so the cap train matches `[0..k]`.
         let mut packed = [CapHandle(wire::VOID_CAP as usize); 4];
         let mut k = 0usize;
@@ -377,23 +417,10 @@ impl ClientSession {
         // Block for the reply; the DONE word carries r0 in AUX and the
         // reply caps ride the train.
         let mut capbuf = [0usize; 5];
-        let (res, _badge) = ipc::ipc_recv_buf(
-            self.reply,
-            CapKind::Owned,
-            capbuf.as_mut_ptr() as usize,
-            capbuf.len(),
-        );
-        let mut value = check(res)?;
-        // The server's liveness probes are dropped wherever we wait.
+        let mut value = receive_reply(self.reply, &mut capbuf, &mut progress)?;
         while wire::doorbell_split(value as u64).0 == wire::door::PROBE {
             capbuf = [0usize; 5];
-            let (res, _badge) = ipc::ipc_recv_buf(
-                self.reply,
-                CapKind::Owned,
-                capbuf.as_mut_ptr() as usize,
-                capbuf.len(),
-            );
-            value = check(res)?;
+            value = receive_reply(self.reply, &mut capbuf, &mut progress)?;
         }
         let (kind, kreply, _seq, aux) = wire::doorbell_split(value as u64);
         if kind != wire::door::DONE {
@@ -407,13 +434,7 @@ impl ClientSession {
             got[i] = CapHandle(capbuf[1 + i]);
         }
         for i in n..kreply as usize {
-            let (res, _) = ipc::ipc_recv_buf(
-                self.reply,
-                CapKind::Owned,
-                capbuf.as_mut_ptr() as usize,
-                capbuf.len(),
-            );
-            check(res)?;
+            receive_reply(self.reply, &mut capbuf, &mut progress)?;
             if capbuf[0] < 1 {
                 return Err(SessionError::Protocol);
             }
@@ -524,6 +545,43 @@ impl ClientSession {
     }
 }
 
+/// Wait for a local IPC peer whose service capability is revoked on exit.
+/// The upper bound also covers a peer that has stopped handling requests.
+pub fn peer_progress(
+    doorbell: CapHandle,
+    kind: CapKind,
+) -> impl FnMut() -> Result<(), SessionError> {
+    let deadline = crate::time::time_now().ok()
+        .zip(crate::time::time_freq().ok().filter(|&freq| freq != 0))
+        .map(|(now, freq)| now.saturating_add(freq.saturating_mul(10)));
+    move || {
+        let mut info = [0u64; 4];
+        check(crate::cap::cap_info(doorbell, kind, info.as_mut_ptr() as usize, 32))?;
+        if deadline.is_some_and(|end| crate::time::time_now().ok().is_some_and(|now| now >= end)) {
+            return Err(SessionError::Closed);
+        }
+        check(crate::task::task_yield()).map(|_| ())
+    }
+}
+
+fn receive_reply(
+    reply: CapHandle,
+    caps: &mut [usize; 5],
+    progress: &mut Option<&mut dyn FnMut() -> Result<(), SessionError>>,
+) -> Result<usize, SessionError> {
+    let addr = caps.as_mut_ptr() as usize;
+    let Some(progress) = progress else {
+        return check(ipc::ipc_recv_buf(reply, CapKind::Owned, addr, caps.len()).0);
+    };
+    loop {
+        let (result, _) = ipc::ipc_try_recv_buf(reply, CapKind::Owned, addr, caps.len());
+        match result {
+            SysResult::Err(crate::abi::code::IPC_WOULD_BLOCK) => progress()?,
+            result => return check(result),
+        }
+    }
+}
+
 fn check(res: SysResult) -> Result<usize, SessionError> {
     match res {
         SysResult::Ok(v) => Ok(v),
@@ -610,10 +668,10 @@ impl SessionTable {
         self.sessions.slots().iter().flatten().filter(|(_, s)| s.principal == principal).count()
     }
 
-    /// The row `i`'s badge and reply lane, if live (the liveness sweep
+    /// The row `i`'s badge, reply lane, and principal, if live (the sweep
     /// walks rows by index so it can tear down as it goes).
-    pub fn lane_at(&self, i: usize) -> Option<(u64, CapHandle)> {
-        self.sessions.slots().get(i).copied().flatten().map(|(b, s)| (b, s.reply_sender))
+    pub fn lane_at(&self, i: usize) -> Option<(u64, CapHandle, u64)> {
+        self.sessions.slots().get(i).copied().flatten().map(|(b, s)| (b, s.reply_sender, s.principal))
     }
 
     /// How many rows there are (live or free).

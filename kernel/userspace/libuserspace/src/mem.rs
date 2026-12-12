@@ -185,6 +185,41 @@ pub fn mem_anon(
     )
 }
 
+/// `MEM_RESERVE` (PLAN 5.4): резерв `[va, va + len)` в AS `aspace` без
+/// памяти. Страница коммитится обнулённой из `pool` (с зарядом квоты) при
+/// первом касании с правами `rights`; нет бюджета — обычный фолт.
+/// Закоммиченные страницы — анонимные: [`mem_unmap`] возвращает их пулу,
+/// резерв остаётся. Ядро коммитит страницы кадра upcall и до 16
+/// страниц буфера сисколла: на запись для BOOT_INFO_QUERY, CAP_INFO,
+/// TASK_FAULT_INFO, RANDOM и капов IPC_RECV/IPC_TRY_RECV; на чтение
+/// для RANDOM_ADD и FUTEX_WAIT. Действуют права резерва и квоты.
+/// Для прочих копий и страниц за лимитом подготовьте память заранее.
+pub fn mem_reserve(
+    pool: CapHandle,
+    pool_kind: CapKind,
+    aspace: CapHandle,
+    as_kind: CapKind,
+    va: usize,
+    len: usize,
+    rights: Rights,
+) -> SysResult {
+    syscall6(
+        abi::SYS_MEM_RESERVE,
+        pool.0,
+        pool_kind.to_arg() | (as_kind.to_arg() << 8),
+        aspace.0,
+        va,
+        len,
+        rights.bits(),
+    )
+}
+
+/// `MEM_UNRESERVE` (PLAN 5.4): снять резервы в `[va, va + len)` и вернуть
+/// пулу закоммиченные в них страницы.
+pub fn mem_unreserve(aspace: CapHandle, as_kind: CapKind, va: usize, len: usize) -> SysResult {
+    syscall4(abi::SYS_MEM_UNRESERVE, aspace.0, as_kind.to_arg(), va, len)
+}
+
 /// `MEM_MOVE` (2026-12-08): перенести анонимные страницы
 /// `[src_va, +len)` из `src` в `dst` по `dst_va` с правами `rights`, без
 /// копии. Источник — целиком анонимная память, место назначения —

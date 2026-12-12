@@ -2,9 +2,8 @@
 //!
 //! The front thread and the media workers (`serve::Lanes`) meet at a
 //! medium's backend and its disk. A holder may sit in a disk round trip
-//! (an IPC call to the provider), so a waiter yields its time slice
-//! instead of spinning it away: on a single CPU a spinner would only
-//! burn the slice the holder needs to finish.
+//! (an IPC call to the provider), so a waiter briefly sleeps after
+//! spinning. The holder may have lower scheduling priority.
 //!
 //! Single-threaded worlds (the host tests, a server without workers)
 //! never contend; there a busy lock is a re-entry bug, and
@@ -13,14 +12,27 @@
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "none")]
+use core::sync::atomic::AtomicUsize;
 
 /// Set once the first worker thread starts: from then on a busy lock
 /// is another thread's, worth waiting for.
 static THREADED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "none")]
+static BACKOFF_HANDLE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "none")]
+static BACKOFF_TICKS: AtomicUsize = AtomicUsize::new(1);
 
 /// Marks the process multi-threaded (the composition root, before it
 /// starts the first worker).
 pub fn set_threaded() {
+    #[cfg(target_os = "none")]
+    if let nomad::SysResult::Ok(frequency) = nomad::time::time_freq()
+        && let nomad::SysResult::Ok(handle) = nomad::sleep::sleep_handle_create()
+    {
+        BACKOFF_TICKS.store((frequency / 1000).max(1), Ordering::Relaxed);
+        BACKOFF_HANDLE.store(handle, Ordering::Release);
+    }
     THREADED.store(true, Ordering::Release);
 }
 
@@ -28,17 +40,26 @@ pub fn threaded() -> bool {
     THREADED.load(Ordering::Acquire)
 }
 
-/// Gives the CPU away for a moment (the kernel's yield on the metal).
+/// Give lower-priority work a chance to run while a worker holds the lock.
 pub fn relax() {
     #[cfg(target_os = "none")]
     {
+        let handle = BACKOFF_HANDLE.load(Ordering::Acquire);
+        if handle != 0 && let nomad::SysResult::Ok(now) = nomad::time::time_now() {
+            let deadline = now.saturating_add(BACKOFF_TICKS.load(Ordering::Relaxed));
+            if nomad::sleep::sleep_wait_until(
+                nomad::cap::CapHandle(handle), nomad::cap::CapKind::Owned, deadline,
+            ).err().is_none() {
+                return;
+            }
+        }
         let _ = nomad::task::task_yield();
     }
     #[cfg(not(target_os = "none"))]
     core::hint::spin_loop();
 }
 
-/// A mutual-exclusion cell: short spins, then yields.
+/// A mutual-exclusion cell: short spins, then sleeps between attempts.
 pub struct Lock<T: ?Sized> {
     held: AtomicBool,
     value: UnsafeCell<T>,
@@ -68,7 +89,7 @@ impl<T: ?Sized> Lock<T> {
         self.held
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
-            .then_some(Guard { lock: self })
+            .then(|| Guard { lock: self })
     }
 
     pub fn lock(&self) -> Guard<'_, T> {
@@ -124,6 +145,7 @@ mod tests {
             let mut g = lock.lock();
             *g += 1;
             assert!(lock.try_lock().is_none());
+            assert!(lock.try_lock().is_none(), "a failed acquisition must not unlock the holder");
         }
         assert_eq!(*lock.lock(), 2);
     }

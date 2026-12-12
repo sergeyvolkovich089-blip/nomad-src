@@ -680,6 +680,29 @@ pub const SYS_TASK_KICK: usize = 86;
 /// обработчик, уходящий без возврата (`longjmp`), снимает её сам. Пока
 /// стоит: толчок ждёт, фолт идёт прежним путём (fault-bind / kill).
 pub const SYS_UPCALL_BLOCK: usize = 87;
+/// Резерв адресов без памяти (PLAN 5.4, 2026-12-12):
+/// `MEM_RESERVE(pool, kinds, as, va, len, rights_bits) -> 0`,
+/// `kinds = pool_kind | as_kind << 8` — аргументы как у `MEM_ANON`.
+///
+/// Ничего не выделяет и не заряжает. Первое касание страницы внутри
+/// резерва (#PF без страницы, доступ разрешён правами резерва) коммитит
+/// обнулённый кадр из пула с зарядом пула и `TG_QUOTA_MEM` группы — как
+/// `MEM_ANON` на одну страницу — и повторяет инструкцию. Нет бюджета —
+/// фолт идёт обычным путём (upcall / fault-bind / kill). Закоммиченная
+/// страница — анонимная: `MEM_UNMAP` её возвращает пулу (резерв
+/// остаётся: следующее касание даст свежую нулевую). В резерв не
+/// отображаются капы и `MEM_ANON`; `MEM_PROTECT` по резерву — отказ.
+/// Ядро коммитит страницы под кадр upcall. Перед копией оно может
+/// закоммитить первые 16 страниц, которых касается буфер сисколла:
+/// на запись для BOOT_INFO_QUERY, CAP_INFO, TASK_FAULT_INFO, RANDOM и
+/// выдачи капов в IPC_RECV/IPC_TRY_RECV; на чтение для RANDOM_ADD и
+/// FUTEX_WAIT. Доступ должен быть разрешён резервом и квотами. Для
+/// остальных путей копирования и страниц за лимитом вызывающий
+/// отображает или коммитит память заранее.
+pub const SYS_MEM_RESERVE: usize = 88;
+/// `MEM_UNRESERVE(as, kind, va, len) -> 0`: снять резервы в интервале
+/// (расщепляя задетые) и вернуть пулу закоммиченные в них страницы.
+pub const SYS_MEM_UNRESERVE: usize = 89;
 /// `CPU_STATS(STATS_MEMORY) -> (rax = свободно, rdx = всего)` — кадры 4К
 /// пользовательского бюджета машины (тот же агрегат без имён).
 pub const STATS_MEMORY: usize = usize::MAX - 1;
@@ -973,6 +996,8 @@ mod tests {
             SYS_POOL_SPLIT,
             SYS_CPU_STATS,
             SYS_AS_CPU_TIME,
+            SYS_MEM_RESERVE,
+            SYS_MEM_UNRESERVE,
         ];
         for (i, a) in all.iter().enumerate() {
             for (j, b) in all.iter().enumerate() {

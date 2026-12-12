@@ -184,6 +184,12 @@ impl MemPlane for SharedMem {
     fn write_page(&mut self, va: usize, data: &[u8]) {
         self.inner.borrow_mut().write_page(va, data)
     }
+    fn reserve(&mut self, va: usize, len: usize, rights: MemRights) -> Result<(), Errno> {
+        self.inner.borrow_mut().reserve(va, len, rights)
+    }
+    fn unreserve(&mut self, va: usize, len: usize) -> Result<(), Errno> {
+        self.inner.borrow_mut().unreserve(va, len)
+    }
 }
 
 /// The battery's planes bundle.
@@ -379,6 +385,33 @@ fn the_guard_and_protect_row() {
     assert_eq!(rig.p.msync(a + 0x10000_0000, PAGE, 0), Err(Errno::NoMem));
 }
 
+#[test]
+fn posix_mapping_spans_round_partial_lengths() {
+    use mimoza_libposix::MAP_NORESERVE;
+
+    let mut rig = rig();
+    for extra_flags in [0, MAP_NORESERVE] {
+        for len in [1, PAGE + 1] {
+            let flags = MAP_ANONYMOUS | MAP_PRIVATE | extra_flags;
+            let addr = rig.p.mmap(0, len, PROT_READ, flags, -1, 0).unwrap();
+            assert_eq!(rig.p.munmap(addr + 1, len), Err(Errno::InVal));
+            assert_eq!(rig.p.munmap(addr, usize::MAX), Err(Errno::InVal));
+            assert_eq!(rig.p.mprotect(addr, usize::MAX, PROT_READ), Err(Errno::InVal));
+            let prot = if extra_flags == 0 { PROT_READ | PROT_WRITE } else { PROT_READ };
+            rig.p.mprotect(addr, len, prot).unwrap();
+            let last = addr + (len - 1) / PAGE * PAGE;
+            assert!(rig.mem.borrow_mut().touch(last));
+            if extra_flags == 0 {
+                assert_eq!(rig.mem.borrow().rights_at(last), Some(MemRights::READ.union(MemRights::WRITE)));
+            }
+            rig.p.munmap(addr, len).unwrap();
+            assert!(!rig.mem.borrow().covers(last));
+            assert!(rig.mem.borrow().reserved_spans().is_empty());
+            assert!(rig.mem.borrow().fully_released());
+        }
+    }
+}
+
 /// `MAP_FIXED`: the replacement word (unmap-then-map), the brk
 /// arena's refusal, the alignment word.
 #[test]
@@ -517,4 +550,52 @@ fn the_arena_words() {
             Err(e) => panic!("unexpected refusal: {e:?}"),
         }
     }
+}
+
+/// PLAN 5.4: `MAP_NORESERVE` is a kernel reserve — a huge span draws
+/// nothing, a touch commits one page, `munmap` of a piece unreserves it
+/// (the committed pages home), the rest stays reserved; `mprotect` to
+/// another prot is the honest `ENOSYS`, `PROT_NONE` with it a plain guard.
+#[test]
+fn the_noreserve_word() {
+    use mimoza_libposix::MAP_NORESERVE;
+    let mut rig = rig_with(8);
+    // The whole mmap half of the battery's arena — far past the 8-page pool.
+    let len = (ARENA_BYTES / 4) & !(PAGE - 1);
+    assert!(len / PAGE > 64);
+    let a = rig
+        .p
+        .mmap(0, len, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0)
+        .unwrap();
+    assert_eq!(rig.mem.borrow().pages_drawn(), 0, "a reserve draws nothing");
+    assert_eq!(rig.mem.borrow().reserved_spans(), vec![(a, len / PAGE)]);
+    for off in [0, 5 * PAGE, len - PAGE] {
+        assert!(rig.mem.borrow_mut().touch(a + off));
+    }
+    assert_eq!(rig.mem.borrow().pages_drawn(), 3, "three touches, three pages");
+    assert!(!rig.mem.borrow_mut().touch(a - PAGE), "off the reserve: the fault");
+    // A carve in the middle: the touched page there goes home, the ends stay.
+    rig.p.munmap(a + 4 * PAGE, 4 * PAGE).unwrap();
+    assert_eq!(rig.mem.borrow().pages_released(), 1);
+    assert_eq!(
+        rig.mem.borrow().reserved_spans(),
+        vec![(a, 4), (a + 8 * PAGE, len / PAGE - 8)]
+    );
+    assert!(!rig.mem.borrow_mut().touch(a + 5 * PAGE), "the carved piece faults");
+    assert_eq!(rig.p.mprotect(a, PAGE, PROT_READ), Err(Errno::NoSys));
+    assert_eq!(rig.p.mprotect(a, PAGE, PROT_READ | PROT_WRITE), Ok(()), "the same prot: no-op");
+    assert_eq!(rig.p.msync(a, PAGE, 0), Ok(()), "a reserve is a mapping");
+    // A wordless map never lands on the reserve.
+    let b = rig.p.mmap(0, PAGE, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0).unwrap();
+    assert!(b + PAGE <= a || b >= a + len);
+    rig.p.munmap(a, len).unwrap();
+    assert!(rig.mem.borrow().reserved_spans().is_empty());
+    assert_eq!(rig.mem.borrow().pages_released(), 3, "every committed page home");
+    // PROT_NONE + NORESERVE: the plain guard — no reserve, nothing commits.
+    let g = rig
+        .p
+        .mmap(0, 4 * PAGE, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0)
+        .unwrap();
+    assert!(rig.mem.borrow().reserved_spans().is_empty());
+    assert!(!rig.mem.borrow_mut().touch(g));
 }

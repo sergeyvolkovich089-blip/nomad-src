@@ -763,19 +763,28 @@ impl RunQueue {
         let Some(h) = self.slot_of[idx] else {
             return false;
         };
+        if self.id_of[h.slot as usize] != Some(id) {
+            return false;
+        }
         self.retire(h);
         true
     }
 
     /// Снять задачу с куч и вернуть слот арены.
     fn retire(&mut self, h: THandle) {
+        if self.outstanding == Some(h) {
+            self.outstanding = None;
+            self.cpu.local.current = THandle { slot: NONE, generation: 0 };
+        } else {
+            self.approx_len = self.approx_len.saturating_sub(1);
+        }
         self.cpu.local.take_out(h);
-        self.cpu.arena().free(h);
+        self.cpu.local.disown(h.slot);
         if let Some(id) = self.id_of[h.slot as usize].take() {
             self.slot_of[slot_index(id)] = None;
         }
         self.cluster.id_map().unbind(h.slot);
-        self.approx_len = self.approx_len.saturating_sub(1);
+        self.cpu.arena().free(h);
     }
 }
 
@@ -925,6 +934,26 @@ mod tests {
         assert_eq!(p.id, b);
         assert_eq!(p.prio, 2);
         assert_eq!(rq.pop_task(&reg, me), None);
+    }
+
+    #[test]
+    fn a_reaped_running_task_releases_its_slot_before_reuse() {
+        use crate::ReadyQueueOps as _;
+
+        let (reg, mut rq) = env(16);
+        let me = cpu(0);
+        let first = reg.spawn(me, task(), 100).unwrap();
+        rq.enqueue_task(&reg, me, first).unwrap();
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, first);
+        reg.exit(me, first).unwrap();
+        rq.forget_task(first);
+
+        let next = reg.spawn(me, task(), 100).unwrap();
+        assert_eq!(slot_index(first), slot_index(next));
+        assert_ne!(first, next);
+        rq.enqueue_task(&reg, me, next).unwrap();
+        assert!(!rq.forget(first));
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, next);
     }
 
     #[test]

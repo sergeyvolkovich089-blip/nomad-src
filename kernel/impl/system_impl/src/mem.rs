@@ -728,6 +728,150 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(0)
     }
 
+    /// `MEM_RESERVE(pool, kinds, as, va, len, rights_bits)` — см.
+    /// [`crate::abi::SYS_MEM_RESERVE`]. Ничего не заряжает: только
+    /// запись резерва в процессе-владельце AS.
+    pub fn mem_reserve(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
+        let (pool_kind, space_kind, rest) = split_kinds(args[1])?;
+        if rest != 0 {
+            return Err(SysError::BadArgument);
+        }
+        let rights = rights_from_arg(args[5])?;
+        MemoryFlags::for_rights(rights.union(Rights::MAP))?;
+        let (va, len) = (args[3], args[4]);
+        page_count(va, len)?;
+        let pool = self.resolve_cap_object::<MemoryPoolKObj>(ctx, args[0], pool_kind, Rights::ALLOC)?;
+        let space_obj =
+            self.resolve_cap_object::<AddressSpaceKObj>(ctx, args[2], space_kind, Rights::MAP)?;
+        let owner = self
+            .spaces
+            .owner_of(space_obj)
+            .ok_or(SysError::BadCapHandle(args[2]))?;
+        let who = system_types::anon::AnonOwner { pool, group: self.group_of(owner)? };
+        let serial = self.pools.serial(pool).ok_or(SysError::BadCapHandle(args[0]))?;
+        self.procs
+            .with_process(owner, |p| p.reserve(va, len, rights, who, serial))?
+            .map_err(SysError::Map)?;
+        Ok(0)
+    }
+
+    /// Retire the reservation before detaching pages. Its addresses stay
+    /// occupied until every batch has been detached and flushed.
+    pub fn mem_unreserve(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
+        let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
+        let (va, len) = (args[2], args[3]);
+        page_count(va, len)?;
+        let space_obj = self.resolve_cap_object::<AddressSpaceKObj>(ctx, args[0], kind, Rights::MAP)?;
+        let owner = self
+            .spaces
+            .owner_of(space_obj)
+            .ok_or(SysError::BadCapHandle(args[0]))?;
+        let pieces = loop {
+            if let Some(pieces) = self.procs.with_process(owner, |p| p.begin_unreserve(va, len))?? {
+                break pieces;
+            }
+            // An overlapping removal is already in progress. Its TLB
+            // barrier must be able to reach us while we wait with IF=0.
+            ksync::service();
+            core::hint::spin_loop();
+        };
+        let result = (|| -> Result<(), SysError> {
+            let mut freed = Vec::new();
+            for piece in &pieces {
+                while self.procs.with_process(owner, |p| {
+                    p.unreserve_batch(piece.va, piece.len, ANON_BATCH * PAGE_BYTES, &mut freed)
+                })?? {
+                    self.release_anon(&freed, crate::flush_barrier());
+                    freed.clear();
+                }
+            }
+            Ok(())
+        })();
+        let finished = self.procs.with_process(owner, |p| p.finish_unreserve(&pieces, result.is_err()));
+        result?;
+        finished?;
+        Ok(0)
+    }
+
+    /// Коммит страницы резерва по #PF (PLAN 5.4): `addr` — адрес фолта
+    /// в AS процесса `owner`, `write`/`exec` — род доступа. `true` —
+    /// страница на месте (закоммичена этим вызовом или другим потоком),
+    /// инструкцию можно повторить; `false` — адрес вне резерва, права
+    /// резерва не пускают такой доступ или нет бюджета: фолт идёт
+    /// обычным путём. Зовётся с IF=0 вне всяких локов (#PF из
+    /// пользовательского режима, upcall-путь).
+    pub fn commit_reserved(
+        &self,
+        owner: system_types::task::ProcessId,
+        addr: usize,
+        write: bool,
+        exec: bool,
+    ) -> bool {
+        let va = addr & !(PAGE_BYTES - 1);
+        self.frames
+            .drain_deferred(self.pools, self.pages, &crate::ArchDirectMap::<A>::NEW);
+        // The process lock pins the reservation from lookup to PTE install
+        // and serializes first touches before either can charge a quota.
+        self.procs.with_process(owner, |p| {
+            let Some(piece) = p.reserve_at(va) else { return false };
+            let reserve = piece.reserve;
+            let rights = reserve.rights;
+            if (write && !rights.contains(Rights::WRITE))
+                || (exec && !rights.contains(Rights::EXEC))
+                || (!write && !exec && !rights.contains(Rights::READ))
+            {
+                return false;
+            }
+            if p.range_mapped(va, PAGE_BYTES) {
+                return true;
+            }
+
+            let who = reserve.owner;
+            if self.pools.charge_pages_of(who.pool, reserve.pool_serial, 1).is_err() {
+                return false;
+            }
+            let group = who.group.zip(self.groups);
+            if let Some((g, table)) = group
+                && table.charge(g, TG_QUOTA_MEM, 1).is_err()
+            {
+                self.pools.refund_pages(who.pool, 1);
+                return false;
+            }
+            if let Ok(phys) = self.pages.alloc_range(0) {
+                if p.commit_anon(va, phys, reserve).is_ok() {
+                    return true;
+                }
+                let _ = self.pages.free_range(phys, 0);
+            }
+            self.pools.refund_pages(who.pool, 1);
+            if let Some((g, table)) = group {
+                table.refund(g, TG_QUOTA_MEM, 1);
+            }
+            false
+        }).unwrap_or(false)
+    }
+
+    /// Буфер сисколла `[ptr, ptr + len)` в резерве: закоммитить его
+    /// страницы до копии (копии ядра идут под локом ячейки процесса, где
+    /// коммит невозможен). Вне резерва и для уже отображённых страниц —
+    /// ничего; отказ коммита оставляет копии её обычный отказ. Лимит
+    /// ограничивает подготовку страниц, длину копии определяет сисколл.
+    pub(crate) fn commit_user(&self, owner: system_types::task::ProcessId, ptr: usize, len: usize, write: bool) {
+        const MAX_PAGES: usize = 16;
+        if len == 0 {
+            return;
+        }
+        let Some(end) = ptr.checked_add(len) else { return };
+        let mut va = ptr & !(PAGE_BYTES - 1);
+        let mut n = 0;
+        while va < end && n < MAX_PAGES {
+            let _ = self.commit_reserved(owner, va, write, false);
+            let Some(next) = va.checked_add(PAGE_BYTES) else { break };
+            va = next;
+            n += 1;
+        }
+    }
+
     /// Один пакет `MEM_ANON`: `n` страниц с `va`.
     fn anon_batch(
         &self,
@@ -1472,6 +1616,328 @@ mod tests {
 
     fn anon_bytes(c: &Ctx, pid: system_types::task::ProcessId) -> usize {
         c.env.procs.with_process_ref(pid, |p| p.anon().bytes()).unwrap()
+    }
+
+    // ---------- Резерв без памяти (MEM_RESERVE, PLAN 5.4) ----------
+
+    fn reserve(c: &Ctx, pool: usize, va: usize, pages: usize, rights: usize) -> usize {
+        call(
+            c,
+            abi::SYS_MEM_RESERVE,
+            [pool, kinds(abi::CAP_KIND_OWNED, abi::CAP_KIND_OWNED), c.aspace, va, pages * PAGE, rights],
+        )
+    }
+
+    fn touch(c: &Ctx, addr: usize, write: bool) -> bool {
+        c.env.syscall().commit_reserved(c.pid, addr, write, false)
+    }
+
+    /// Резерв ничего не стоит; касание коммитит ровно одну страницу с
+    /// зарядом пула и группы; повторное касание (другой поток успел) —
+    /// «повторить», без второго заряда.
+    #[test]
+    fn a_reserve_costs_nothing_until_a_page_is_touched() {
+        let c = setup();
+        let (pool_obj, pool) = new_pool(&c, 8);
+        let mem_before = group_mem(&c);
+        assert_eq!(reserve(&c, pool, VA, 1 << 18, rw()), 0, "гигабайт резерва из пула в 8 страниц");
+        assert_eq!(c.env.pools.available(pool_obj), Some(8));
+        assert!(c.vm.lock().entries.is_empty());
+        assert!(touch(&c, VA + 5 * PAGE + 123, true));
+        assert_eq!(c.env.pools.available(pool_obj), Some(7));
+        assert_eq!(group_mem(&c), mem_before + 1);
+        assert_eq!(anon_bytes(&c, c.pid), PAGE);
+        assert!(touch(&c, VA + 5 * PAGE, false), "страница уже есть — повторить");
+        assert_eq!(c.env.pools.available(pool_obj), Some(7), "без второго заряда");
+        assert!(!touch(&c, VA - PAGE, true), "вне резерва — обычный фолт");
+        assert!(!touch(&c, VA + (1 << 18) * PAGE, true), "за концом — обычный фолт");
+    }
+
+    #[test]
+    fn a_touch_the_reserve_does_not_allow_is_a_fault() {
+        let c = setup();
+        let (pool_obj, pool) = new_pool(&c, 4);
+        assert_eq!(reserve(&c, pool, VA, 4, bits(Rights::READ)), 0);
+        assert!(!touch(&c, VA, true), "запись в read-only резерв");
+        assert!(!c.env.syscall().commit_reserved(c.pid, VA, false, true), "исполнение");
+        assert_eq!(c.env.pools.available(pool_obj), Some(4));
+        assert!(touch(&c, VA, false));
+        assert!(!touch(&c, VA, true), "a present page still needs the requested access");
+    }
+
+    #[test]
+    fn a_reserve_cannot_cover_an_existing_cap_mapping() {
+        let c = setup();
+        let (_, pool) = new_pool(&c, 8);
+        let (_, frame) = alloc_frame(&c, 8, 2);
+        let owned = abi::CAP_KIND_OWNED;
+        assert_eq!(ok(&c, abi::SYS_MEM_MAP, [frame, owned, c.aspace, owned, VA, rw()]), 0);
+        assert_eq!(
+            crate::syserr::decode_error(reserve(&c, pool, VA + PAGE, 1, rw())),
+            Some(code::MAP_ALREADY_MAPPED),
+        );
+        assert_eq!(reserve(&c, pool, VA + 4 * PAGE, 1, rw()), 0);
+        assert_eq!(
+            ok(&c, abi::SYS_MEM_PROTECT, [c.aspace, owned, VA, 4 * PAGE, bits(Rights::READ), 0]),
+            0,
+        );
+    }
+
+    #[test]
+    fn concurrent_first_touches_share_the_last_page_of_quota() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let c = setup();
+        let (pool_obj, pool) = new_pool(&c, 1);
+        let mem_before = group_mem(&c);
+        assert_eq!(reserve(&c, pool, VA, 1, rw()), 0);
+        let alloc = c.env.pages_state.lock();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| touch(&c, VA, true));
+            // The mock allocator is paused after admission, with the only
+            // page of quota charged and no PTE installed yet.
+            while c.env.pools.available(pool_obj) == Some(1) {
+                std::thread::yield_now();
+            }
+            let (finished, result) = mpsc::channel();
+            let c = &c;
+            let second = s.spawn(move || finished.send(touch(c, VA, true)).unwrap());
+            let early = result.recv_timeout(Duration::from_millis(50));
+            drop(alloc);
+            assert!(first.join().unwrap());
+            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+            assert!(result.recv().unwrap());
+            second.join().unwrap();
+        });
+        assert_eq!(c.env.pages_state.lock().alloc_calls, 1);
+        assert_eq!(c.env.pools.available(pool_obj), Some(0));
+        assert_eq!(group_mem(&c), mem_before + 1);
+    }
+
+    #[test]
+    fn replacing_a_reserve_waits_for_its_charged_commit() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let c = setup();
+        let (old_obj, old_pool) = new_pool(&c, 1);
+        let (new_obj, new_pool) = new_pool(&c, 1);
+        let mem_before = group_mem(&c);
+        assert_eq!(reserve(&c, old_pool, VA, 1, rw()), 0);
+        let alloc = c.env.pages_state.lock();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| touch(&c, VA, true));
+            while c.env.pools.available(old_obj) == Some(1) {
+                std::thread::yield_now();
+            }
+            let (unreserved, result) = mpsc::channel();
+            let c = &c;
+            let replace = s.spawn(move || {
+                let owned = abi::CAP_KIND_OWNED;
+                let ret = call(c, abi::SYS_MEM_UNRESERVE, [c.aspace, owned, VA, PAGE, 0, 0]);
+                unreserved.send(ret).unwrap();
+                if ret == 0 {
+                    assert_eq!(reserve(c, new_pool, VA, 1, rw()), 0);
+                    assert!(touch(c, VA, true));
+                }
+            });
+            let early = result.recv_timeout(Duration::from_millis(50));
+            drop(alloc);
+            assert!(first.join().unwrap());
+            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(result.recv().unwrap(), 0);
+            replace.join().unwrap();
+        });
+        assert_eq!(c.env.pools.available(old_obj), Some(1));
+        assert_eq!(c.env.pools.available(new_obj), Some(0));
+        assert_eq!(group_mem(&c), mem_before + 1);
+    }
+
+    #[test]
+    fn an_empty_budget_leaves_the_fault_to_the_program() {
+        let c = setup();
+        let (pool_obj, pool) = new_pool(&c, 1);
+        let mem_before = group_mem(&c);
+        assert_eq!(reserve(&c, pool, VA, 16, rw()), 0);
+        assert!(touch(&c, VA, true));
+        assert!(!touch(&c, VA + PAGE, true), "пул пуст");
+        assert_eq!(c.env.pools.available(pool_obj), Some(0));
+        assert_eq!(group_mem(&c), mem_before + 1, "заряд группы откатился");
+        assert_eq!(anon_bytes(&c, c.pid), PAGE);
+    }
+
+    #[test]
+    fn failed_pte_install_returns_the_commits_frame_and_both_charges() {
+        let c = setup();
+        let (pool_obj, pool) = new_pool(&c, 1);
+        let mem_before = group_mem(&c);
+        assert_eq!(reserve(&c, pool, VA, 1, rw()), 0);
+        c.vm.lock().fail_on_call = 1;
+        assert!(!touch(&c, VA, true));
+        assert!(c.env.pages_state.lock().live.is_empty());
+        assert_eq!(c.env.pools.available(pool_obj), Some(1));
+        assert_eq!(group_mem(&c), mem_before);
+        assert!(touch(&c, VA, true));
+    }
+
+    /// Внутри резерва — только коммит: кап, `MEM_ANON` и `MEM_PROTECT`
+    /// туда не ложатся; резервы не пересекаются; W^X — как у `MEM_ANON`.
+    #[test]
+    fn nothing_but_a_commit_lands_inside_a_reserve() {
+        let c = setup();
+        let (_pool_obj, pool) = new_pool(&c, 8);
+        let wx = bits(Rights::WRITE.union(Rights::EXEC));
+        assert_eq!(err(&c, abi::SYS_MEM_RESERVE, [pool, kinds(abi::CAP_KIND_OWNED, abi::CAP_KIND_OWNED), c.aspace, VA, PAGE, wx]), code::MAP_PERMISSION_DENIED);
+        assert_eq!(reserve(&c, pool, VA, 4, rw()), 0);
+        assert_eq!(err(&c, abi::SYS_MEM_RESERVE, [pool, kinds(abi::CAP_KIND_OWNED, abi::CAP_KIND_OWNED), c.aspace, VA + 3 * PAGE, 2 * PAGE, rw()]), code::MAP_ALREADY_MAPPED);
+        assert_eq!(err(&c, abi::SYS_MEM_ANON, [pool, kinds(abi::CAP_KIND_OWNED, abi::CAP_KIND_OWNED), c.aspace, VA + PAGE, PAGE, rw()]), code::MAP_ALREADY_MAPPED);
+        assert!(touch(&c, VA, true));
+        assert_eq!(err(&c, abi::SYS_MEM_PROTECT, [c.aspace, abi::CAP_KIND_OWNED, VA, PAGE, bits(Rights::READ), 0]), code::MAP_PERMISSION_DENIED);
+        // Анонимная память уже на месте — резерв поверх неё нельзя.
+        assert_eq!(anon(&c, pool, VA + 8 * PAGE, 1, rw()), 0);
+        assert_eq!(err(&c, abi::SYS_MEM_RESERVE, [pool, kinds(abi::CAP_KIND_OWNED, abi::CAP_KIND_OWNED), c.aspace, VA + 8 * PAGE, PAGE, rw()]), code::MAP_ALREADY_MAPPED);
+    }
+
+    /// Записи резервов ничего не стоят — их число ограничено; вырез из
+    /// середины (+1 запись) на потолке — отказ без изменений.
+    #[test]
+    fn reserves_are_bounded_per_process() {
+        use system_types::reserve::MAX_RESERVES;
+        let c = setup();
+        let (_pool_obj, pool) = new_pool(&c, 4);
+        for i in 0..MAX_RESERVES {
+            // Через страницу: соседние слились бы.
+            assert_eq!(reserve(&c, pool, VA + 2 * i * PAGE, 1, rw()), 0, "резерв {i}");
+        }
+        let past = VA + 2 * MAX_RESERVES * PAGE;
+        assert_eq!(err(&c, abi::SYS_MEM_RESERVE, [pool, kinds(abi::CAP_KIND_OWNED, abi::CAP_KIND_OWNED), c.aspace, past, PAGE, rw()]), code::MAP_OUT_OF_MEMORY);
+        // Слить два соседа в один большой — запись освободилась; дырка в
+        // его середине снова упирается в потолок.
+        assert_eq!(ok(&c, abi::SYS_MEM_UNRESERVE, [c.aspace, abi::CAP_KIND_OWNED, VA, 2 * PAGE, 0, 0]), 0);
+        assert_eq!(reserve(&c, pool, past, 3, rw()), 0);
+        assert_eq!(err(&c, abi::SYS_MEM_UNRESERVE, [c.aspace, abi::CAP_KIND_OWNED, past + PAGE, PAGE, 0, 0]), code::MAP_OUT_OF_MEMORY);
+        assert_eq!(ok(&c, abi::SYS_MEM_UNRESERVE, [c.aspace, abi::CAP_KIND_OWNED, past, PAGE, 0, 0]), 0, "край — без роста");
+    }
+
+    /// Пул уничтожен, его ячейку занял другой: резерв не платит чужим.
+    #[test]
+    fn a_reserve_never_charges_a_pool_that_reused_its_slot() {
+        let c = setup();
+        let (pool_obj, pool) = new_pool(&c, 4);
+        assert_eq!(reserve(&c, pool, VA, 4, rw()), 0);
+        let serial = c.env.pools.serial(pool_obj).unwrap();
+        c.env.pools.destroy(pool_obj);
+        assert!(c.env.pools.serial(pool_obj).is_none());
+        assert!(!touch(&c, VA, true), "пула нет — обычный фолт");
+        let again = c.env.pools.create(4, 0).unwrap();
+        if again == pool_obj {
+            assert_ne!(c.env.pools.serial(again), Some(serial));
+        }
+        assert!(!touch(&c, VA, true), "новый пул в той же ячейке — не платит");
+        assert_eq!(c.env.pools.available(again), Some(4));
+    }
+
+    /// `MEM_UNMAP` закоммиченной страницы возвращает её пулу, резерв
+    /// живёт (следующее касание — свежая); `MEM_UNRESERVE` снимает резерв
+    /// и все закоммиченные в нём страницы, после него касание — фолт.
+    /// Буфер сисколла в резерве: RANDOM пишет в некоммиченную страницу.
+    #[test]
+    fn a_syscall_buffer_in_a_reserve_is_committed_before_the_copy() {
+        let c = setup();
+        let (pool_obj, pool) = new_pool(&c, 4);
+        assert_eq!(reserve(&c, pool, VA, 4, rw()), 0);
+        c.env.syscall().commit_user(c.pid, VA + PAGE - 8, 16, true);
+        assert_eq!(c.env.pools.available(pool_obj), Some(2), "буфер через границу — две страницы");
+        c.env.syscall().commit_user(c.pid, VA, 8, true);
+        assert_eq!(c.env.pools.available(pool_obj), Some(2), "уже есть — без заряда");
+        assert_eq!(reserve(&c, pool, VA + 4 * PAGE, 2, bits(Rights::READ)), 0);
+        c.env.syscall().commit_user(c.pid, VA + 5 * PAGE - 8, 16, true);
+        assert_eq!(c.env.pools.available(pool_obj), Some(2));
+        c.env.syscall().commit_user(c.pid, VA + 5 * PAGE - 8, 16, false);
+        assert_eq!(c.env.pools.available(pool_obj), Some(0));
+    }
+
+    #[test]
+    fn preparation_counts_pages_touched_by_an_unaligned_syscall_buffer() {
+        let c = setup();
+        let (pool_obj, pool) = new_pool(&c, 20);
+        assert_eq!(reserve(&c, pool, VA, 20, rw()), 0);
+        c.env.syscall().commit_user(c.pid, VA + PAGE - 1, 16 * PAGE, true);
+        assert_eq!(c.env.pools.available(pool_obj), Some(4));
+        assert!(c.env.procs.with_process_ref(c.pid, |p| p.range_mapped(VA, 16 * PAGE)).unwrap());
+        assert!(!c.env.procs.with_process_ref(c.pid, |p| p.range_mapped(VA + 16 * PAGE, PAGE)).unwrap());
+    }
+
+    #[test]
+    fn retiring_reserve_survives_a_concurrent_unmap_without_touching_a_replacement() {
+        let c = setup();
+        let (old_obj, old_pool) = new_pool(&c, 4);
+        let (new_obj, new_pool) = new_pool(&c, 4);
+        let mem_before = group_mem(&c);
+        assert_eq!(reserve(&c, old_pool, VA, 4, rw()), 0);
+        for va in [VA, VA + PAGE, VA + 3 * PAGE] {
+            assert!(touch(&c, va, true));
+        }
+        let pieces = c.env.procs.with_process(c.pid, |p| {
+            p.begin_unreserve(VA, 4 * PAGE).unwrap().unwrap()
+        }).unwrap();
+        let sc = c.env.syscall();
+        let mut freed = Vec::new();
+        let batch = |freed: &mut Vec<_>| c.env.procs.with_process(c.pid, |p| {
+            p.unreserve_batch(VA, 4 * PAGE, PAGE, freed).unwrap()
+        }).unwrap();
+        assert!(batch(&mut freed));
+        sc.release_anon(&freed, crate::flush_barrier());
+        freed.clear();
+
+        let owned = abi::CAP_KIND_OWNED;
+        assert_eq!(ok(&c, abi::SYS_MEM_UNMAP, [c.aspace, owned, VA + PAGE, PAGE, 0, 0]), 0);
+        assert!(!touch(&c, VA, true));
+        assert_eq!(
+            crate::syserr::decode_error(reserve(&c, new_pool, VA, 1, rw())),
+            Some(code::MAP_ALREADY_MAPPED),
+        );
+        assert_eq!(
+            crate::syserr::decode_error(anon(&c, new_pool, VA, 1, rw())),
+            Some(code::MAP_ALREADY_MAPPED),
+        );
+        assert!(batch(&mut freed));
+        sc.release_anon(&freed, crate::flush_barrier());
+        freed.clear();
+        assert!(!batch(&mut freed));
+        c.env.procs.with_process(c.pid, |p| p.finish_unreserve(&pieces, false)).unwrap();
+
+        assert_eq!(c.env.pools.available(old_obj), Some(4));
+        assert_eq!(group_mem(&c), mem_before);
+        assert_eq!(reserve(&c, new_pool, VA, 1, rw()), 0);
+        assert!(touch(&c, VA, true));
+        assert_eq!(c.env.pools.available(new_obj), Some(3));
+        assert_eq!(group_mem(&c), mem_before + 1);
+    }
+
+    #[test]
+    fn unreserve_returns_every_committed_page() {
+        let c = setup();
+        let (pool_obj, pool) = new_pool(&c, 8);
+        let mem_before = group_mem(&c);
+        assert_eq!(reserve(&c, pool, VA, 64, rw()), 0);
+        for i in [0, 1, 7, 40] {
+            assert!(touch(&c, VA + i * PAGE, true));
+        }
+        assert_eq!(c.env.pools.available(pool_obj), Some(4));
+        assert_eq!(ok(&c, abi::SYS_MEM_UNMAP, [c.aspace, abi::CAP_KIND_OWNED, VA + 7 * PAGE, PAGE, 0, 0]), 0);
+        assert_eq!(c.env.pools.available(pool_obj), Some(5));
+        assert!(touch(&c, VA + 7 * PAGE, true), "резерв на месте — свежая страница");
+        // Снять середину: края резерва живут.
+        assert_eq!(ok(&c, abi::SYS_MEM_UNRESERVE, [c.aspace, abi::CAP_KIND_OWNED, VA + PAGE, 32 * PAGE, 0, 0]), 0);
+        assert_eq!(c.env.pools.available(pool_obj), Some(6), "страницы 1 и 7 вернулись");
+        assert!(!touch(&c, VA + 2 * PAGE, true), "снятый кусок — обычный фолт");
+        assert_eq!(ok(&c, abi::SYS_MEM_UNRESERVE, [c.aspace, abi::CAP_KIND_OWNED, VA, 64 * PAGE, 0, 0]), 0);
+        assert_eq!(c.env.pools.available(pool_obj), Some(8), "бюджет пула вернулся целиком");
+        assert_eq!(group_mem(&c), mem_before);
+        assert_eq!(anon_bytes(&c, c.pid), 0);
+        assert!(c.env.procs.with_process_ref(c.pid, |p| p.reserves().is_empty()).unwrap());
     }
 
     #[test]

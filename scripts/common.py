@@ -12,7 +12,7 @@ BOOTLOADER = KERNEL / "bootloader"
 USERSPACE = ROOT / "user-servers"
 ARTIFACTS = KERNEL / "target" / "nomad"
 TARGET = "x86_64-unknown-none"
-USER_GUESTS = ("a", "b", "usb", "console", "toolchain")
+USER_GUESTS = ("a", "b", "usb", "console", "full", "toolchain")
 GUESTS = ("synthetic", *USER_GUESTS)
 
 

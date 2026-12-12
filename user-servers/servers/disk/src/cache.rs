@@ -20,8 +20,10 @@
 //!   blocks are on non-volatile media while *other* dirty lines stay
 //!   cached (the commit block must not wait behind them, nor drag them
 //!   along). Overlapping cached copies are superseded — last write
-//!   wins — and the new lines enter clean, so a later `flush()` will
-//!   not repeat what the media already holds.
+//!   wins. Earlier dirty writes to overlapping blocks are submitted
+//!   first so they survive a later command failure. Confirmed blocks
+//!   update the cache, uncertain blocks are invalidated, and unrelated
+//!   dirty blocks stay cached.
 //! * **Eviction never loses dirty data**: a dirty LRU victim is written
 //!   down *before* its slot is reused; on a device refusal the victim
 //!   stays cached (dirty) and the allocation fails — the cache never
@@ -33,8 +35,7 @@
 //! device may never be consulted); a failing device now surfaces at
 //! flush or eviction time, where the original writer is long gone. The
 //! journal's contract does not mind — its durability steps are exactly
-//! the barriers (`FLUSH`, `WRITE_FUA`), and every *reported* failure
-//! leaves both the media and the cache in a state the cache still knows.
+//! the barriers (`FLUSH`, `WRITE_FUA`).
 //!
 //! * **Reads are cached** — whole blocks, keyed by LBA, LRU-evicted at
 //!   a fixed block capacity; a dirty line answers without the device.
@@ -132,6 +133,8 @@ pub struct BlockCache<D: BlockDevice> {
     /// bounded-lifetime discipline — one allocation per high-water,
     /// never per read).
     scratch: Vec<u8>,
+    /// Complete requested read, published only after all runs succeed.
+    read_result: Vec<u8>,
     stats: CacheStats,
 }
 
@@ -150,6 +153,7 @@ impl<D: BlockDevice> BlockCache<D> {
             readahead: crate::readahead::Readahead::new(),
             readahead_off: false,
             scratch: Vec::new(),
+            read_result: Vec::new(),
             stats: CacheStats::default(),
         }
     }
@@ -178,11 +182,11 @@ impl<D: BlockDevice> BlockCache<D> {
 
     /// The line for `lba`, moved to the LRU head; `None` on a miss
     /// (a miss does not count here — the caller decides what happened).
-    fn touch(&mut self, lba: u64) -> Option<&mut [u8]> {
+    fn touch(&mut self, lba: u64) -> Option<&mut Line> {
         let at = self.lines.iter().position(|l| l.lba == lba)?;
         let line = self.lines.remove(at);
         self.lines.push(line);
-        Some(self.lines.last_mut().unwrap().data.as_mut_slice())
+        self.lines.last_mut()
     }
 
     /// Inserts (or refreshes) the line for `lba` with `data` — a whole
@@ -237,7 +241,7 @@ impl<D: BlockDevice> BlockCache<D> {
     /// Copies the cached line for `lba` into `out` (a whole block).
     fn copy_hit(&mut self, lba: u64, out: &mut [u8]) -> bool {
         if let Some(line) = self.touch(lba) {
-            out.copy_from_slice(line);
+            out.copy_from_slice(&line.data);
             true
         } else {
             false
@@ -258,25 +262,39 @@ impl<D: BlockDevice> BlockCache<D> {
             .position(|l| l.lba == lba)
             .ok_or(DeviceError::Io)?;
         self.stats.device_writes += 1;
-        self.device.write(self.lines[at].lba, &self.lines[at].data)?;
+        self.device.write(self.lines[at].lba, &self.lines[at].data)
+            .map_err(|_| DeviceError::Io)?;
         self.lines[at].dirty = false;
         Ok(())
     }
-}
 
-impl<D: BlockDevice> BlockDevice for BlockCache<D> {
-    fn info(&self) -> DeviceInfo {
-        self.info
+    /// Record the blocks the device accepted. A FUA write does not need
+    /// a cache slot, so this never evicts another dirty block.
+    fn remember_written(&mut self, lba: u64, bytes: &[u8], block: usize) {
+        for (index, chunk) in bytes.chunks_exact(block).enumerate() {
+            let lba = lba + index as u64;
+            if let Some(line) = self.touch(lba) {
+                line.data.copy_from_slice(chunk);
+                line.dirty = false;
+            } else if self.lines.len() < self.capacity {
+                self.lines.push(Line { lba, data: chunk.to_vec(), dirty: false });
+            }
+        }
     }
 
-    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DeviceError> {
+    fn write_geometry(&self, lba: u64, len: usize) -> Result<(usize, u64), DeviceError> {
         let block = self.info.block_size as usize;
-        if block == 0 || !buf.len().is_multiple_of(block) {
-            // The dispatcher's contract: whole blocks only. Refuse like
-            // the device would (the uncached path never sees this shape
-            // either — the frozen description validated it).
+        if block == 0 || !len.is_multiple_of(block) {
             return Err(DeviceError::Io);
         }
+        let blocks = (len / block) as u64;
+        if !lba.checked_add(blocks).is_some_and(|end| end <= self.info.lba_count) {
+            return Err(DeviceError::Io);
+        }
+        Ok((block, blocks))
+    }
+
+    fn read_into(&mut self, lba: u64, buf: &mut [u8], block: usize) -> Result<(), DeviceError> {
         let blocks = buf.len() / block;
 
         // One pass: serve the hits (dirty ones included — the cache is
@@ -331,7 +349,10 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
                     // `self` mutates; a device error returns it intact).
                     let mut scratch = core::mem::take(&mut self.scratch);
                     let outcome = (|| {
-                        scratch.resize(total * block, 0);
+                        let bytes = total.checked_mul(block).ok_or(DeviceError::Io)?;
+                        scratch.try_reserve_exact(bytes.saturating_sub(scratch.len()))
+                            .map_err(|_| DeviceError::Io)?;
+                        scratch.resize(bytes, 0);
                         self.device.read(run_lba, &mut scratch)?;
                         // The requested part goes home; every line (run
                         // and window alike) enters clean — the media
@@ -359,41 +380,75 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
         }
         Ok(())
     }
+}
 
-    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), DeviceError> {
-        // Write-back: the lines land dirty — the cache is the only copy
-        // until a barrier (flush, eviction, FUA) carries them down.
+impl<D: BlockDevice> BlockDevice for BlockCache<D> {
+    fn info(&self) -> DeviceInfo {
+        self.info
+    }
+
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DeviceError> {
         let block = self.info.block_size as usize;
         if block == 0 || !buf.len().is_multiple_of(block) {
             return Err(DeviceError::Io);
         }
-        let blocks = buf.len() / block;
-        for i in 0..blocks {
-            self.store(lba + i as u64, &buf[i * block..(i + 1) * block], true)?;
+        lba.checked_add((buf.len() / block) as u64).ok_or(DeviceError::Io)?;
+        self.read_result.try_reserve_exact(buf.len().saturating_sub(self.read_result.len()))
+            .map_err(|_| DeviceError::Io)?;
+        let mut staged = core::mem::take(&mut self.read_result);
+        staged.resize(buf.len(), 0);
+        let result = self.read_into(lba, &mut staged, block).map_err(|_| DeviceError::Io);
+        if result.is_ok() {
+            buf.copy_from_slice(&staged);
+        }
+        self.read_result = staged;
+        result
+    }
+
+    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), DeviceError> {
+        let (block, _) = self.write_geometry(lba, buf.len())?;
+        for (index, chunk) in buf.chunks_exact(block).enumerate() {
+            if self.store(lba + index as u64, chunk, true).is_err() {
+                return Err(if index == 0 { DeviceError::Io } else {
+                    DeviceError::IncompleteWrite { written: index as u64, uncertain: 0 }
+                });
+            }
         }
         Ok(())
     }
 
     fn write_fua(&mut self, lba: u64, buf: &[u8]) -> Result<(), DeviceError> {
-        let block = self.info.block_size as usize;
-        if block == 0 || !buf.len().is_multiple_of(block) {
-            return Err(DeviceError::Io);
+        let (block, blocks) = self.write_geometry(lba, buf.len())?;
+        // Preserve previous accepted writes before making their blocks
+        // subject to a hardware command with an uncertain outcome.
+        let mut overlap: Vec<_> = self.lines.iter()
+            .filter(|line| line.dirty && (lba..lba + blocks).contains(&line.lba))
+            .map(|line| line.lba)
+            .collect();
+        overlap.sort_unstable();
+        for dirty in overlap {
+            self.write_line_down(dirty)?;
         }
-        // The transfer goes down first, the device's volatile cache is
-        // forced last: in between, overlapping cached copies are
-        // superseded (last write wins — dirty ones included, hence the
-        // clean write-allocate), and a victim evicted to make room is
-        // carried down by the same final flush. Other dirty lines stay
-        // cached: FUA is a point barrier for *these* blocks, not a
-        // cache-wide sweep (the journal's commit block neither waits
-        // behind pending dirty data nor flushes it).
+
         self.stats.device_writes += 1;
-        self.device.write(lba, buf)?;
-        let blocks = buf.len() / block;
-        for i in 0..blocks {
-            self.store(lba + i as u64, &buf[i * block..(i + 1) * block], false)?;
+        match self.device.write(lba, buf) {
+            Ok(()) => {
+                self.remember_written(lba, buf, block);
+                self.device.flush().map_err(|_| DeviceError::IncompleteWrite {
+                    written: blocks,
+                    uncertain: 0,
+                })
+            }
+            Err(error @ DeviceError::IncompleteWrite { written, uncertain }) => {
+                let written = written.min(blocks);
+                let uncertain = uncertain.min(blocks - written);
+                let unknown = lba + written..lba + written + uncertain;
+                self.lines.retain(|line| !unknown.contains(&line.lba));
+                self.remember_written(lba, &buf[..written as usize * block], block);
+                Err(error)
+            }
+            Err(error) => Err(error),
         }
-        self.device.flush()
     }
 
     fn flush(&mut self) -> Result<(), DeviceError> {

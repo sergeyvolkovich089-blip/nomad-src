@@ -319,6 +319,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
         let random = self.random.ok_or(SysError::Unavailable)?;
         let usercopy = self.usercopy.ok_or(SysError::Unavailable)?;
+        // PLAN 5.4: буфер в резерве — закоммитить ДО лока ячейки.
+        self.commit_user(ctx.proc, ptr, len, true);
         let mut buf = [0u8; MAX_REQUEST];
         if !random.inner.lock().fill(&mut buf[..len]) {
             return Err(SysError::Unavailable);
@@ -348,6 +350,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
         self.resolve_cap_object::<DeviceKObj>(ctx, args[0], kind, Rights::WRITE)?;
         let random = self.random.ok_or(SysError::Unavailable)?;
         let usercopy = self.usercopy.ok_or(SysError::Unavailable)?;
+        // PLAN 5.4: буфер в резерве — закоммитить ДО лока ячейки.
+        self.commit_user(ctx.proc, ptr, len, false);
         let mut buf = [0u8; MAX_REQUEST];
         self.procs.with_process(ctx.proc, |p| {
             let slice = UserSlice::<UserRead>::validate(p.vm(), ptr, len).map_err(SysError::Map)?;

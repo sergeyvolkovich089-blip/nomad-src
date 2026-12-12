@@ -22,22 +22,21 @@
 //! `result0`/`result1` are opcode-specific and meaningful only on
 //! success: `INFO` returns `result0 = lba_count` (capacity in blocks) and
 //! `result1 = block_size | (MEDIA_RO << 0)`; `READ`/`WRITE`/`WRITE_FUA`
-//! return `result0 = blocks transferred` (always the full count —
-//! transfers are all-or-nothing) and `result1 = 0`; `FLUSH` returns
-//! zeros.
+//! return `result0 = blocks transferred` (always the full count on
+//! success) and `result1 = 0`; `FLUSH` returns zeros. A write failure
+//! may have changed some blocks in the requested range.
 //!
 //! ## The frame is the buffer — and the write path is hardened by it
 //!
-//! `READ` points the device at the caller's frame (the device *writes*
-//! it, so a read-only frame is refused: `E_NO_BUFFER` — read-only
-//! authority cannot convey a DMA write). `WRITE` accepts a read-only
+//! `READ` fills the caller's frame, so a read-only frame is refused
+//! with `E_NO_BUFFER`. `WRITE` accepts a read-only
 //! frame gladly and maps it read-only into the device's space: the device
 //! physically cannot scribble the client's memory. The frame must cover
 //! `count * block_size` bytes (`E_BUFFER_RANGE` otherwise) — the server
 //! checks coverage against the frame capability exactly like `SYS_DMA_MAP`
 //! does, one authority rule all the way down. `WRITE_FUA` is `WRITE` with
 //! a media barrier: the server may cache a plain write, but a `WRITE_FUA`
-//! block is on non-volatile media by the time the reply arrives (the
+//! block is on non-volatile media by the time a success reply arrives (the
 //! ordered journal's commit-block guarantee).
 //!
 //! ## Status codes are the protocol's stable contract
@@ -102,7 +101,7 @@ pub const GIO_E_NO_BUFFER: u64 = 3;
 pub const GIO_E_BUFFER_RANGE: u64 = 4;
 /// The medium is read-only and the request was a `WRITE`.
 pub const GIO_E_MEDIA_RO: u64 = 5;
-/// The device itself failed; the transfer did not happen (all-or-nothing).
+/// The device failed to complete the transfer or durability barrier.
 pub const GIO_E_IO: u64 = 6;
 /// The request is well-formed but the volume refuses it for another
 /// reason (reserved; servers must not invent new codes silently).
@@ -276,7 +275,7 @@ impl Reply {
         Self::ok(tag, info.lba_count, info.encode_result1())
     }
 
-    /// Builds a `READ`/`WRITE` success reply (full transfer, all-or-nothing).
+    /// Builds a `READ`/`WRITE` success reply for the full transfer.
     pub const fn transferred(tag: u64, count: u64) -> Self {
         Self::ok(tag, count, 0)
     }

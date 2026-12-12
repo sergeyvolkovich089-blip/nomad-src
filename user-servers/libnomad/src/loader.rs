@@ -73,6 +73,11 @@ pub mod layout {
     /// LOGON-криптофреймов на debug-сборке). 256 КиБ — с запасом
     /// на release и debug.
     pub const STACK_BYTES: u64 = 0x4_0000;
+    /// PLAN 5.4: an app's main stack (srv-exec) grows past
+    /// [`STACK_BYTES`] down to this size — the rest is a kernel reserve
+    /// (`MEM_RESERVE`, pages committed on first touch from the app's
+    /// purse); the page below it is the guard (nothing maps there).
+    pub const STACK_RESERVE_BYTES: u64 = 0x80_0000;
     /// The boot tranche page's VA.
     pub const TRANCHE_VA: u64 = 0x0000_0002_0000_2000;
     /// The **birth blob's** VA — the argv/envp/fd-map conveyor's
@@ -815,7 +820,7 @@ mod tests {
             assert!(image >= layout::ASLR_IMAGE_LO && image % 0x1_0000 == 0);
             // A 4 GiB image still ends below the image range's end.
             assert!(image < layout::ASLR_IMAGE_HI);
-            assert!(image + (4 << 30) < layout::ASLR_STACK_LO - layout::STACK_BYTES);
+            assert!(image + (4 << 30) < layout::ASLR_STACK_LO - layout::STACK_RESERVE_BYTES);
             assert!(stack >= layout::ASLR_STACK_LO && stack % 0x1000 == 0);
             assert!(stack < layout::ASLR_STACK_LO + (2 << 40));
             // Strictly below 32 TiB (gio-device, libshared, disk, wayland, libposix).

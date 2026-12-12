@@ -135,7 +135,7 @@
 | `lty` | Типы объектов и их менеджеры | ❌ |
 | просмотрщик / hex (view-пад) | | ❌ |
 
-**5. Тома и носители** — `lvolfs` (✅ `STATVFS`), `invol` (✅ `FORMAT` под грантом `media`; `PARTITION` — у srv-dev), `salvol` (✅ `FSCK` по уровням 0–2, только HLFS), `mount` / `eject` (✅ `MEDIA_MOUNT`, `MEDIA_EJECT`). Право — отдельный кап администратора носителей (endpoint `fsmd`).
+**5. Тома и носители** — `lvolfs`, `df [PATH]` (ёмкость ФС), `part list [VOLUME]` (тома и номера разделов), `invol` (форматирование) и `salvol` (проверка HLFS). Встроенные `mount SOURCE TARGET` и `umount TARGET` меняют привязки каталогов в пространстве имён сессии. Управление носителем через `MEDIA_MOUNT`, `MEDIA_EJECT` и `PARTITION` требует права администратора носителей.
 
 **6. Процессы** — `pst` (✅ снимок `PM_OP_LIST`/`INFO` без окна выборки; видны все приложения, `own` — свои), `sigp` (✅ встроенная команда `nsh` поверх `PM_OP_SIGNAL`; только приложения своей сессии, по `proc_cap` — не сделано), `tb` / `fst` (⚠ `TASK_FAULT_INFO` есть, символов нет).
 
@@ -143,7 +143,13 @@
 
 **8. Устройства, ввод, экран** — список устройств (✅ `ENUM`/`EVENTS` в `srv-dev`), монитор ввода и раскладки (после `srv-input`), характеристики экрана (аналог `scrch`, после фреймбуфера).
 
-**9. Сеть** — `netstat`, `ping` (⚠ счётчиков нет, ICMP проверить), настройка адреса (⚠ статические факты `net.*`, DHCP нет).
+**9. Сеть** — `srv-net` получает IPv4 по DHCP или из статических фактов `net.*`. `netstat` показывает настройки, `resolve` проверяет DNS, `tcpcheck` проверяет TCP.
+
+**Профиль `full`** добавляет `uptime`, `free` (остаток пула процесса),
+`logread [FILE]` (последние 50 строк журнала srv-log), `stat`, `find`,
+`du` (логический объём), `head`, `tail`, `grep -F`, `wc`, `hexdump`,
+`sha256sum`, `netstat` (IPv4, источник адреса, шлюз и DNS), `resolve`
+и `tcpcheck HOST PORT`. Сборка USB-образа описана в [scripts/README.md](../scripts/README.md).
 
 **Минимальный набор для режима восстановления:** экран входа, `nsh`, `ld`, `catf`, `cpf`, `crd`, `dlf`, `mvf`, `chn`, `chpass`, `policyedit`, `lvolfs`, `invol`, `salvol`, `shut`, `date`, `pst`, `sigp`.
 

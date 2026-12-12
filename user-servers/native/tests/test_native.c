@@ -651,6 +651,39 @@ static void test_nsh_env(void) {
     CHECK(nsh_line(&sh, "source /x") == 1);
 }
 
+struct mount_capture {
+    unsigned calls;
+    char source[NSH_PATH_MAX];
+    char target[NSH_PATH_MAX];
+};
+
+static int fake_mount(void *ctx, const char *source, const char *target) {
+    struct mount_capture *capture = ctx;
+    ++capture->calls;
+    snprintf(capture->source, sizeof capture->source, "%s", source ? source : "");
+    snprintf(capture->target, sizeof capture->target, "%s", target);
+    return 0;
+}
+
+static void test_nsh_mount(void) {
+    struct mount_capture capture = {0};
+    struct buf b;
+    struct pad out;
+    pad_open_text(&out, sink_of(&b));
+    struct nsh sh;
+    nsh_init(&sh, &out, (struct nsh_ops){.ctx = &capture, .bind_mount = fake_mount});
+    CHECK(nsh_line(&sh, "wd /tmp") == 0);
+    CHECK(nsh_line(&sh, "mount ../usb ./bind") == 0);
+    CHECK(capture.calls == 1);
+    CHECK_STR(capture.source, "/usb");
+    CHECK_STR(capture.target, "/tmp/bind");
+    CHECK(nsh_line(&sh, "umount bind") == 0);
+    CHECK(capture.calls == 2);
+    CHECK_STR(capture.source, "");
+    CHECK_STR(capture.target, "/tmp/bind");
+    CHECK(nsh_line(&sh, "mount /usb") == 2 && capture.calls == 2);
+}
+
 static long g_killed;
 
 static int fake_kill(void *ctx, long pid) {
@@ -767,6 +800,7 @@ static void test_term(void) {
 }
 
 int main(void) {
+    test_nsh_mount();
     test_gfx();
     test_keymap();
     test_term();

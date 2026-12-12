@@ -342,13 +342,12 @@ fn write_fua_supersedes_a_pending_dirty_copy_of_the_same_lba() {
 
     cache.write(3, &block(0x33)).unwrap(); // dirty: 0x33 pending
     cache.write_fua(3, &block(0x44)).unwrap(); // last write wins
-    // The superseded dirty copy was folded away: the flush sweep has
-    // nothing left to carry for lba 3 — it does not repeat the
-    // transfer.
+    // The old dirty copy was protected before submission. Later flushes
+    // have no dirty copy left to replay over the new data.
     cache.flush().unwrap();
     assert_eq!(
         cache.device_mut().log,
-        vec![("write", 3), ("flush", 0), ("flush", 0)]
+        vec![("write", 3), ("write", 3), ("flush", 0), ("flush", 0)]
     );
     let mut direct = vec![0u8; BLOCK as usize];
     cache.device_mut().inner.read(3, &mut direct).unwrap();

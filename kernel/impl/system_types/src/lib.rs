@@ -15,6 +15,7 @@ pub mod kobject;
 pub mod objlock;
 pub mod pool;
 pub mod process_table;
+pub mod reserve;
 pub mod tcb;
 pub mod task_group;
 pub mod unmap;

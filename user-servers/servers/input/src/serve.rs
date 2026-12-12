@@ -32,11 +32,6 @@
 
 use alloc::vec::Vec;
 use inputabi::msg::*;
-use inputabi::{
-    INPUT_CLASS_KEYBOARD as CLASS_KEYBOARD, INPUT_FLAG_FRAME_END as FLAG_FRAME_END,
-    INPUT_KIND_KEY as KIND_KEY, INPUT_KIND_OUTPUT as KIND_OUTPUT, INPUT_ROLE_INJECT as ROLE_INJECT,
-    INPUT_ROLE_SAS as ROLE_SAS, INPUT_ROLE_SEAT_ADMIN as ROLE_SEAT_ADMIN, INPUT_SEAT0 as SEAT0,
-};
 use inputabi::{DeviceDescriptor, DeviceState, Event, SasCombo};
 // The statuses, opcodes and the VOID word, as generated.
 use inputabi::*;

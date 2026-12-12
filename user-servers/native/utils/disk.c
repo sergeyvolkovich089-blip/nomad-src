@@ -259,3 +259,40 @@ int invol(struct pad *out, int argc, char **argv) {
     nm_session_close(&s);
     return rc;
 }
+
+int part(struct pad *out, int argc, char **argv) {
+    if (argc < 1 || argc > 2 || strcmp(argv[0], "list") != 0) {
+        pad_text(out, PAD_ERROR, "usage: part list [VOLUME]");
+        return 2;
+    }
+    struct nm_session session;
+    if (connect_media(&session, out, "part") != 0)
+        return 1;
+
+    struct nm_fs_media_row rows[VOLUMES_MAX];
+    unsigned count;
+    int64_t status = list_volumes(&session, rows, VOLUMES_MAX, &count);
+    nm_session_close(&session);
+    if (status != 0)
+        return fail(out, "part", status);
+
+    uint64_t media_id = 0;
+    if (argc == 2) {
+        const struct nm_fs_media_row *disk = find_volume(rows, count, argv[1]);
+        if (!disk)
+            return fail(out, "part", NM_FS_E_NOT_FOUND);
+        media_id = disk->media_id;
+    }
+
+    for (unsigned i = 0; i < count; ++i) {
+        if (argc == 2 && rows[i].media_id != media_id)
+            continue;
+        char name[65];
+        pad_text(out, PAD_NORMAL, "%-16s %5u %14llu B  %s%s",
+                 row_name(&rows[i], name, sizeof name), (unsigned)rows[i].partition,
+                 (unsigned long long)rows[i].bytes,
+                 (rows[i].flags & NM_FS_ROW_MOUNTED) ? "mounted" : "idle",
+                 (rows[i].flags & NM_FS_ROW_READ_ONLY) ? " ro" : "");
+    }
+    return 0;
+}

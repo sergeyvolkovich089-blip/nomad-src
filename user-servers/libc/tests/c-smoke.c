@@ -35,6 +35,55 @@ static void at_exit(void) {
 
 static jmp_buf jump;
 
+extern uint64_t __nomad_tranche;
+static volatile uint64_t ran_before_start_returned;
+static char preempt_stack[16384] __attribute__((aligned(16)));
+
+__attribute__((aligned(16), noreturn))
+static void preempt_start_caller(void) {
+  ran_before_start_returned = 1;
+  nomad_task_exit(0);
+}
+
+static void check_preempted_syscall(void) {
+  /* The boot tranche lists each role, handle, badge and aux after its header. */
+  const uint64_t *tranche = (const uint64_t *)__nomad_tranche;
+  nomad_cap_t self_as = 0;
+  for (uint64_t i = 0; i < tranche[1]; ++i) {
+    const uint64_t *entry = &tranche[2 + 4 * i];
+    if (entry[0] == 1) { /* ROLE_SELF_AS */
+      self_as = entry[1];
+      break;
+    }
+  }
+  CHECK(self_as != 0);
+  if (!self_as)
+    return;
+  int64_t tcb = nomad_task_create(self_as, NOMAD_CAP_REF);
+  CHECK(tcb >= 0);
+  if (tcb < 0)
+    return;
+  /* The boot plan runs c-smoke at priority 60. The new task outranks it
+   * on the same CPU and must run before TASK_START returns to c-smoke. */
+  int64_t worker = nomad_task_ctx_create(tcb, NOMAD_CAP_OWNED, 0);
+  CHECK(worker >= 0);
+  if (worker >= 0) {
+    uint64_t sp = (uint64_t)(preempt_stack + sizeof preempt_stack) - 8;
+    int64_t rc = nomad_task_ctx_regs(worker, NOMAD_CAP_OWNED,
+        (uint64_t)preempt_start_caller, sp, 0, 0);
+    CHECK(rc == 0);
+    if (rc == 0) {
+      rc = nomad_task_start(worker, NOMAD_CAP_OWNED);
+      CHECK(rc == 0);
+      CHECK(ran_before_start_returned == 1);
+    }
+    if (!ran_before_start_returned)
+      nomad_task_kill(worker, NOMAD_CAP_OWNED);
+    nomad_cap_destroy_owned(worker);
+  }
+  nomad_cap_destroy_owned(tcb);
+}
+
 /* PLAN 5.3: thread upcall. A NULL store faults; the handler (on the alt
  * stack) records what the kernel reported, moves rip past the store and
  * returns through UPCALL_RETURN. */
@@ -104,6 +153,7 @@ int main(int argc, char **argv, char **envp) {
   fault_null();
   CHECK(up_hits == 2);
   CHECK(nomad_thread_upcall_set(NULL, NULL, 0) == 0);
+  check_preempted_syscall();
 
   /* setjmp/longjmp. */
   volatile int jumped = 0;

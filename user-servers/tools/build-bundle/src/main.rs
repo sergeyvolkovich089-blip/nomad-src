@@ -52,13 +52,25 @@ const GUEST_B_BINS: &[&str] = &[
 /// ride SRV.FS (`/system/drv/<name>`) as raw ELF trimmed to the loadable
 /// bytes; SRV.Dev relocates them at load. The order is the FS boot
 /// files' (`fs.file.N`) and init's `FS_MODULES_*` order.
-const DRIVERS: &[(&str, &str, &str, &str, &str)] = &[
+type Driver = (&'static str, &'static str, &'static str, &'static str, &'static str);
+
+const DRIVERS: &[Driver] = &[
     ("drv-net", "drv-net", "net.elf", "drivers/net/net.drv", "net.drv"),
     ("drv-net", "drv-nic", "nic.elf", "drivers/net/nic.drv", "nic.drv"),
     ("drv-net", "drv-rng", "rng.elf", "drivers/net/rng.drv", "rng.drv"),
     ("srv-serial", "srv-serial", "serial.elf", "drivers/serial/pci-serial.drv", "pci-serial.drv"),
     ("drv-usb", "drv-usb", "usb.elf", "drivers/usb/usb.drv", "usb.drv"),
 ];
+
+const FULL_DRIVERS: &[Driver] = &[
+    ("ioserver-disk", "ioserver-disk", "disk.elf", "servers/disk/disk.drv", "disk.drv"),
+    ("drv-ahci", "drv-ahci", "ahci.elf", "drivers/ahci/ahci.drv", "ahci.drv"),
+];
+
+fn drivers(full: bool) -> impl Iterator<Item = &'static Driver> {
+    let extra = if full { FULL_DRIVERS } else { &[] };
+    DRIVERS.iter().chain(extra)
+}
 
 /// SRV.Dev's claim door brand: the `devs` word (devabi's
 /// `DEV_BRAND_SERVICE`) — srv-net and smoke-auth claim under it.
@@ -124,13 +136,13 @@ fn main() {
         "toolchain" => build_guest("a", GUEST_A_BINS, GUEST_A_FACTS, release, true),
         "b" => build_guest("b", GUEST_B_BINS, GUEST_B_FACTS, release, false),
         "usb" => build_guest("usb", &["srv-fs", "drv-usb"], &[], release, false),
-        "console" => build_guest("console", GUEST_CONSOLE_BINS, GUEST_CONSOLE_FACTS, release, false),
+        "console" | "full" => build_guest(&guest, GUEST_CONSOLE_BINS, GUEST_CONSOLE_FACTS, release, false),
         "both" => {
             build_guest("a", GUEST_A_BINS, GUEST_A_FACTS, release, false);
             build_guest("b", GUEST_B_BINS, GUEST_B_FACTS, release, false);
         }
         other => {
-            eprintln!("usage: build-bundle [--guest a|b|both|usb|console|toolchain] [--release] (got: {other})");
+            eprintln!("usage: build-bundle [--guest a|b|both|usb|console|full|toolchain] [--release] (got: {other})");
             std::process::exit(2);
         }
     }
@@ -226,7 +238,7 @@ fn build_guest(guest: &str, bins: &[&str], facts: &[(&str, &str)], release: bool
     //     files), plus the two generated pages: SRV.FS's file names
     //     and SRV.Dev's config.
     if guest != "usb" {
-        bundle_pci_drivers(&root, &sdk, &target_dir, &images_dir, release, toolchain_smoke, guest == "console", guest == "a");
+        bundle_pci_drivers(&root, &sdk, &target_dir, &images_dir, release, toolchain_smoke, guest);
     }
 
     // 3. Generate the facts pages out of the manifests.
@@ -262,8 +274,7 @@ fn build_guest(guest: &str, bins: &[&str], facts: &[(&str, &str)], release: bool
 /// SRV.FS's boot files in the plan's `modules=` form: every driver's
 /// image and manifest, in `DRIVERS` order (the facts page names them so).
 fn fs_modules(guest: &str) -> String {
-    let mut items: Vec<&str> = DRIVERS
-        .iter()
+    let mut items: Vec<&str> = drivers(guest == "full")
         .flat_map(|(_, _, elf, _, drv)| [*elf, *drv])
         .collect();
     if guest == "a" {
@@ -315,7 +326,7 @@ fn boot_plan(guest: &str, toolchain_smoke: bool) -> String {
                 lines.push("authrem authrem 74 authrem facts=facts-authrem.bin".into());
             }
         }
-        "console" => {
+        "console" | "full" => {
             lines.extend(spine.iter().map(|l| l.to_string()));
             lines.push("ps2 platform:PNP0303 115 drv-ps2".into());
             lines.push("dev dev 105 srv-dev facts=facts-dev.bin".into());
@@ -610,7 +621,9 @@ fn build_posix_smoke(root: &Path, sdk: &Path, target_dir: &Path) -> Vec<(&'stati
     ]
 }
 
-fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &Path, release: bool, toolchain_smoke: bool, console: bool, dyn_smoke: bool) {
+fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &Path, release: bool, toolchain_smoke: bool, guest: &str) {
+    let full = guest == "full";
+    let console = full || guest == "console";
     let fs_dir = images_dir.join("fs");
     fs::create_dir_all(&fs_dir).expect("create the fs dir");
     let mut fs_facts = Vec::new();
@@ -621,7 +634,7 @@ fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &P
     for (i, word) in key.pk[..].chunks_exact(8).enumerate() {
         dev_facts.push(Fact::U64(format!("dev.key.w{i}"), u64::from_le_bytes(word.try_into().unwrap())));
     }
-    for (crate_name, bin, elf_name, manifest, manifest_name) in DRIVERS {
+    for (crate_name, bin, elf_name, manifest, manifest_name) in drivers(full) {
         let mut cmd = Command::new("cargo");
         cmd.arg("build")
             .arg("-p").arg(crate_name)
@@ -653,7 +666,7 @@ fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &P
             println!("fsfile {served} ({} bytes)", bytes.len());
         }
     }
-    if dyn_smoke {
+    if guest == "a" {
         let mut smokes = build_dyn_smoke(root, sdk, target_dir, &fs_dir);
         smokes.extend(build_posix_smoke(root, sdk, target_dir));
         for (name, served, bytes) in smokes {
@@ -686,8 +699,8 @@ fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &P
         }
     }
     if console {
-        bundle_native_utils(root, images_dir);
-        stage_root_tree(images_dir);
+        bundle_native_utils(root, images_dir, full);
+        stage_root_tree(images_dir, full);
         // The root volume this init boots: scripts/disk.py stamps the
         // same GUID on the stick's root partition, srv-fs pivots `//`
         // to that partition only.
@@ -1091,11 +1104,21 @@ mod tests {
 /// //system/binaries (`shut` needs a power grant: not in the image).
 const NATIVE_COMMANDS: &[&str] = &["ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date", "load", "tasks", "pst", "usr", "chpass", "salvol", "invol", "devtree"];
 
+const FULL_COMMANDS: &[&str] = &[
+    "part", "df", "uptime", "free", "logread", "stat",
+    "head", "tail", "grep", "wc", "hexdump", "netstat", "find", "du", "resolve", "tcpcheck", "sha256sum",
+];
+
+fn native_commands(full: bool) -> impl Iterator<Item = &'static &'static str> {
+    let extra = if full { FULL_COMMANDS } else { &[] };
+    NATIVE_COMMANDS.iter().chain(extra)
+}
+
 /// The native utilities (`native/utils`, SHELL.md §9.3) for the root
 /// volume's //system: each ELF with its sidecar manifest (unsigned:
 /// the stand's development gate). `shut` needs a power grant the manifest
 /// schema does not offer, so it stays out of the image.
-fn bundle_native_utils(root: &Path, images_dir: &Path) {
+fn bundle_native_utils(root: &Path, images_dir: &Path, full: bool) {
     let out = root.join("target/native/bin");
     run_checked(
         Command::new("sh").arg(root.join("native/build-utils.sh")).arg(&out)
@@ -1103,7 +1126,7 @@ fn bundle_native_utils(root: &Path, images_dir: &Path) {
         "native utilities build",
     );
     let fs_dir = images_dir.join("fs");
-    for cmd in NATIVE_COMMANDS {
+    for cmd in native_commands(full) {
         let raw = fs::read(out.join(cmd)).expect("read a native utility");
         let mut manifest = fs::read(out.join(format!("{cmd}.xml"))).expect("read a utility manifest");
         while manifest.last() == Some(&b'\n') {
@@ -1161,7 +1184,7 @@ fn root_volume_guid() -> String {
 const MANIFEST_FORK: &str = "nomad.manifest";
 const DRIVER_FORK: &str = "nomad.driver";
 
-fn stage_root_tree(images_dir: &Path) {
+fn stage_root_tree(images_dir: &Path, full: bool) {
     let fs_dir = images_dir.join("fs");
     let tree = images_dir.join("root");
     if tree.exists() {
@@ -1181,19 +1204,14 @@ fn stage_root_tree(images_dir: &Path) {
         fs::create_dir_all(&at).expect("create a fork home");
         fs::copy(fs_dir.join(staged), at.join(fork)).expect("copy a fork");
     };
-    place("system/binaries", NATIVE_COMMANDS);
-    for cmd in NATIVE_COMMANDS {
+    let commands: Vec<_> = native_commands(full).copied().collect();
+    place("system/binaries", &commands);
+    for cmd in native_commands(full) {
         fork("system/binaries", cmd, MANIFEST_FORK, &format!("{cmd}.mf"));
     }
-    place("system/drv", &["net.elf", "nic.elf", "rng.elf", "serial.elf", "usb.elf"]);
-    for (elf, drv) in [
-        ("net.elf", "net.drv"),
-        ("nic.elf", "nic.drv"),
-        ("rng.elf", "rng.drv"),
-        ("serial.elf", "pci-serial.drv"),
-        ("usb.elf", "usb.drv"),
-    ] {
-        fork("system/drv", elf, DRIVER_FORK, drv);
+    for (_, _, elf, _, manifest) in drivers(full) {
+        place("system/drv", &[*elf]);
+        fork("system/drv", elf, DRIVER_FORK, manifest);
     }
     place("system/configs", &[]);
     // The login script of every console session (lwsyslogin runs it,

@@ -312,6 +312,9 @@ mod tests {
             self.sent.push((sink, word));
             crate::watch::SinkSend::Sent
         }
+        fn reserve_stack(&mut self, _proc: u64, _pool: u64, _stack_top: u64) -> Result<(), u64> {
+            unreachable!("this seam handles process teardown only")
+        }
         fn load_suspended(
             &mut self,
             _h: u64,

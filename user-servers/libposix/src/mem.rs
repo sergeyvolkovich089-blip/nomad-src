@@ -99,6 +99,12 @@ pub const MAP_FIXED: i32 = 0x10;
 /// `MAP_ANONYMOUS` (musl: 0x20).
 pub const MAP_ANONYMOUS: i32 = 0x20;
 
+/// `MAP_NORESERVE` (musl: 0x4000) — PLAN 5.4: the span is a kernel
+/// **reserve** (`MEM_RESERVE`): no page is drawn at map time, each page
+/// is committed zeroed from the pool on its first touch (the quota
+/// charged then). A touch with the pool empty faults to the program.
+/// `PROT_NONE` with it is a plain guard (nothing ever commits).
+pub const MAP_NORESERVE: i32 = 0x4000;
 /// `MS_ASYNC` (musl: 1) — `msync`'s accepted-and-inert word (no
 /// backing store exists to sync — the anonymous frames ARE the
 /// mapping).
@@ -207,6 +213,18 @@ pub trait MemPlane {
     /// address). Never a refusal: the window was mapped for exactly
     /// this word.
     fn write_page(&mut self, va: usize, data: &[u8]);
+
+    /// `MEM_RESERVE(pool, as, va, len, rights)` (PLAN 5.4): the span
+    /// reserved, nothing drawn — a page commits on its first touch.
+    fn reserve(&mut self, _va: usize, _len: usize, _rights: MemRights) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// `MEM_UNRESERVE(as, va, len)`: the reserves in the span dropped,
+    /// their committed pages home.
+    fn unreserve(&mut self, _va: usize, _len: usize) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
 }
 
 // -- the fake plane ---------------------------------------------------------
@@ -231,6 +249,8 @@ pub struct FakeMem {
     pages_released: usize,
     /// `MEM_ANON` calls (one per span — the batteries' cost word).
     pub anon_calls: usize,
+    /// The reserves (`MEM_RESERVE`): `va -> (pages, rights)`.
+    reserves: BTreeMap<usize, (usize, MemRights)>,
 }
 
 impl FakeMem {
@@ -243,6 +263,7 @@ impl FakeMem {
             pages_drawn: 0,
             pages_released: 0,
             anon_calls: 0,
+            reserves: BTreeMap::new(),
         }
     }
 
@@ -290,6 +311,39 @@ impl FakeMem {
         self.spans.iter().find_map(|(base, (pages, rights))| {
             (va >= *base && va < base + pages * PAGE).then_some(*rights)
         })
+    }
+
+    /// The kernel's first-touch commit (PLAN 5.4), played: a page of a
+    /// reserve not yet live commits (one page drawn) — `true`; off every
+    /// reserve, already live, or the pool empty — `false` (the fault).
+    pub fn touch(&mut self, va: usize) -> bool {
+        let page = va & !(PAGE - 1);
+        if self.covers(page) {
+            return true;
+        }
+        let Some(rights) = self
+            .reserves
+            .iter()
+            .find_map(|(b, (p, r))| (page >= *b && page < b + p * PAGE).then_some(*r))
+        else {
+            return false;
+        };
+        if self.pages_drawn - self.pages_released + 1 > self.capacity_pages {
+            return false;
+        }
+        self.pages_drawn += 1;
+        self.spans.insert(page, (1, rights));
+        true
+    }
+
+    /// The live reserves, in VA order — `(va, pages)`.
+    pub fn reserved_spans(&self) -> Vec<(usize, usize)> {
+        self.reserves.iter().map(|(b, (p, _))| (*b, *p)).collect()
+    }
+
+    /// Whether any reserve intersects `[va, va+len)`.
+    fn reserve_clashes(&self, va: usize, len: usize) -> bool {
+        self.reserves.iter().any(|(b, (p, _))| *b < va + len && b + p * PAGE > va)
     }
 
     /// Whether any live fragment intersects `[va, va+len)`.
@@ -361,9 +415,9 @@ impl MemPlane for FakeMem {
             // The W^X word — the kernel's own discipline, the fake's too.
             return Err(Errno::Acces);
         }
-        if self.clashes(va, len) {
-            // The overlap word: a second mapping over a live span
-            // refuses (the kernel's MAP_ALREADY_MAPPED family).
+        if self.clashes(va, len) || self.reserve_clashes(va, len) {
+            // The overlap word: a second mapping over a live span (or
+            // into a reserve) refuses (the kernel's MAP_ALREADY_MAPPED).
             return Err(Errno::AddrInUse);
         }
         let pages = len / PAGE;
@@ -393,6 +447,10 @@ impl MemPlane for FakeMem {
         if rights.contains(MemRights::WRITE) && rights.contains(MemRights::EXEC) {
             return Err(Errno::Acces);
         }
+        if self.reserve_clashes(va, len) {
+            // The kernel's word: MEM_PROTECT over a reserve refuses.
+            return Err(Errno::Acces);
+        }
         // Every page of the span must be live (the kernel's own word:
         // no hole protection).
         let mut page = va;
@@ -415,6 +473,47 @@ impl MemPlane for FakeMem {
         unsafe {
             core::ptr::copy_nonoverlapping(data.as_ptr(), page.add(off), data.len());
         }
+    }
+
+    fn reserve(&mut self, va: usize, len: usize, rights: MemRights) -> Result<(), Errno> {
+        if va % PAGE != 0 || len == 0 || len % PAGE != 0 {
+            return Err(Errno::InVal);
+        }
+        if rights.contains(MemRights::WRITE) && rights.contains(MemRights::EXEC) {
+            return Err(Errno::Acces);
+        }
+        if self.clashes(va, len) || self.reserve_clashes(va, len) {
+            return Err(Errno::AddrInUse);
+        }
+        self.reserves.insert(va, (len / PAGE, rights));
+        Ok(())
+    }
+
+    fn unreserve(&mut self, va: usize, len: usize) -> Result<(), Errno> {
+        if va % PAGE != 0 || len == 0 || len % PAGE != 0 {
+            return Err(Errno::InVal);
+        }
+        let end = va + len;
+        let hit: Vec<(usize, usize, MemRights)> = self
+            .reserves
+            .iter()
+            .filter(|(b, (p, _))| **b < end && *b + p * PAGE > va)
+            .map(|(b, (p, r))| (*b, *p, *r))
+            .collect();
+        for (b, p, r) in hit {
+            self.reserves.remove(&b);
+            let (lo, hi) = (b.max(va), (b + p * PAGE).min(end));
+            if self.clashes(lo, hi - lo) {
+                self.pages_released += self.carve(lo, hi - lo);
+            }
+            if b < va {
+                self.reserves.insert(b, ((va - b) / PAGE, r));
+            }
+            if b + p * PAGE > end {
+                self.reserves.insert(end, ((b + p * PAGE - end) / PAGE, r));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -536,6 +635,9 @@ pub struct Region {
     pub anonymous: bool,
     /// The live pages.
     pub live: PageRuns,
+    /// PLAN 5.4: the span is a kernel reserve (`MAP_NORESERVE`) — its
+    /// pages commit on first touch, the kernel's ledger, not `live`.
+    pub reserved: bool,
 }
 
 impl Region {
@@ -630,7 +732,7 @@ impl MemCore {
         };
         self.overlapping(first, end)
             .iter()
-            .any(|b| !self.regions[b].live.within(first, end).is_empty())
+            .any(|b| self.regions[b].reserved || !self.regions[b].live.within(first, end).is_empty())
     }
 
     /// How many regions the ledger holds (the tests' own word).
@@ -701,6 +803,7 @@ impl MemCore {
             // The allocator's world: the brk span refuses the carve.
             return Err(Errno::InVal);
         }
+        self.unreserve_span(plane, va, end)?;
         for base in self.overlapping(va, end) {
             let Some(region) = self.regions.get_mut(&base) else {
                 continue;
@@ -730,6 +833,7 @@ impl MemCore {
                                 prot: r.prot,
                                 anonymous: r.anonymous,
                                 live: PageRuns::span(s, p),
+                                reserved: false,
                             },
                         ));
                     }
@@ -820,7 +924,68 @@ impl MemCore {
             plane.anon(va, len, rights)?;
             PageRuns::span(va, pages)
         };
-        self.regions.insert(va, Region { pages, prot, anonymous, live });
+        self.regions.insert(va, Region { pages, prot, anonymous, live, reserved: false });
+        Ok(())
+    }
+
+    /// `MAP_NORESERVE`'s word (PLAN 5.4): one `MEM_RESERVE` over
+    /// `[va, va+pages)`, nothing drawn. `PROT_NONE` needs no reserve (no
+    /// touch may commit) — the plain guard of [`Self::map_region`].
+    pub fn reserve_region(
+        &mut self,
+        plane: &mut dyn MemPlane,
+        va: usize,
+        pages: usize,
+        prot: i32,
+    ) -> Result<(), Errno> {
+        let rights = rights_of_prot(prot);
+        if rights == MemRights(0) {
+            return self.map_region(plane, va, pages, prot, true);
+        }
+        if va % PAGE != 0 || pages == 0 {
+            return Err(Errno::InVal);
+        }
+        let len = pages.checked_mul(PAGE).ok_or(Errno::InVal)?;
+        let end = va.checked_add(len).ok_or(Errno::InVal)?;
+        if self.hits_brk(va, len) || !self.overlapping(va, end).is_empty() {
+            return Err(Errno::AddrInUse);
+        }
+        plane.reserve(va, len, rights)?;
+        self.regions.insert(
+            va,
+            Region { pages, prot, anonymous: true, live: PageRuns::new(), reserved: true },
+        );
+        Ok(())
+    }
+
+    /// The reserved regions' carve: `MEM_UNRESERVE` over the span's
+    /// piece of each, the uncut remainders re-registered as reserves of
+    /// their own.
+    fn unreserve_span(&mut self, plane: &mut dyn MemPlane, va: usize, end: usize) -> Result<(), Errno> {
+        for base in self.overlapping(va, end) {
+            let Some(r) = self.regions.get(&base) else { continue };
+            if !r.reserved {
+                continue;
+            }
+            let (prot, r_end) = (r.prot, base + r.pages * PAGE);
+            let (from, to) = (base.max(va), r_end.min(end));
+            plane.unreserve(from, to - from)?;
+            self.regions.remove(&base);
+            for (s, e) in [(base, from), (to, r_end)] {
+                if s < e {
+                    self.regions.insert(
+                        s,
+                        Region {
+                            pages: (e - s) / PAGE,
+                            prot,
+                            anonymous: true,
+                            live: PageRuns::new(),
+                            reserved: true,
+                        },
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -851,11 +1016,23 @@ impl MemCore {
             // POSIX's own word: protecting an unmapped span.
             return Err(Errno::NoMem);
         }
+        // PLAN 5.4: a reserve keeps its rights in the kernel (MEM_PROTECT
+        // over one refuses) — the same prot is the no-op, another is the
+        // honest ENOSYS (re-righting committed pages is not this round's).
+        for base in &bases {
+            let r = &self.regions[base];
+            if r.reserved && r.prot != prot {
+                return Err(Errno::NoSys);
+            }
+        }
         let rights = rights_of_prot(prot);
         for base in bases {
             let Some(region) = self.regions.get_mut(&base) else {
                 continue;
             };
+            if region.reserved {
+                continue;
+            }
             let r_end = base + region.pages * PAGE;
             let from = base.max(va);
             let to = r_end.min(end);

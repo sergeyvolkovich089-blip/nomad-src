@@ -40,7 +40,7 @@ use system_types::capability::{CapabilityData, Rights};
 use system_types::device::{DeviceError, DeviceTable, DmaError, DmaRecord, DmaTable};
 use system_types::iova::IovaArena;
 use system_types::kobject::{DmaMappingKObj, DeviceKObj, IRQKObj};
-use system_types::task::CapId;
+use system_types::task::{CapId, ProcessId};
 use system_types::traits::arch::Arch;
 use system_types::traits::iommu::{
     DeviceId, DmaAddress, DmaFlags, IommuDomain, IommuError,
@@ -65,6 +65,8 @@ const PAGE_BYTES: usize = PageSize::Kb4.bytes();
 pub struct DeviceDomain {
     pub arena: IovaArena,
     pub domain: Box<dyn IommuDomain + Send>,
+    /// The process that attached the device, which may hold only a reference.
+    attached_by: ProcessId,
 }
 
 /// Шов DMA-подсистемы к бэкенду IOMMU.
@@ -262,8 +264,8 @@ impl DmaState {
     /// bridge (synchronous), IOVA back to the arena. `None` — no such
     /// mapping (already gone: double unmap, or its device retired).
     pub fn retire_mapping(&self, object_id: usize) -> Option<DmaRecord> {
-        let rec = self.mappings.remove(object_id)?;
         let mut domains = self.domains.lock();
+        let rec = self.mappings.remove(object_id)?;
         if let Some((_, dd)) = domains.iter_mut().find(|(o, _)| *o == rec.device_obj) {
             match self.bridge.unmap(dd.domain.as_mut(), DmaAddress::new(rec.iova), rec.len) {
                 Ok(_) => {
@@ -285,15 +287,22 @@ impl DmaState {
 
     /// The DMA a dead process leaves behind (kill path, 2026-12-09):
     /// its devices are retired ([`Self::retire_device`]: detach, every
-    /// mapping into their domains dropped), then its own mappings into
-    /// devices it did not own are broken ([`Self::retire_mapping`]).
+    /// mapping into their domains dropped). Devices registered by
+    /// another process keep their records, but domains attached by
+    /// the dead process are detached before its remaining mappings
+    /// are broken ([`Self::retire_mapping`]).
     /// When this returns no device reaches the dead process's frames
     /// through a mapping it owned — `DmaTable::maps_frame` answers for
     /// what others still map. The caller revokes foreign references
     /// first (no new resolve of the dead objects).
-    pub fn retire_dead_owner<A: Arch>(&self, gone: &system_types::task::Process<A>) -> DeadDma {
+    pub fn retire_dead_owner<A: Arch>(
+        &self,
+        owner: ProcessId,
+        gone: &system_types::task::Process<A>,
+    ) -> DeadDma {
         let mut out = DeadDma::default();
-        for oid in gone.owned_object_ids::<DeviceKObj>() {
+        let owned_devices = gone.owned_object_ids::<DeviceKObj>();
+        for &oid in &owned_devices {
             match self.retire_device(oid) {
                 Ok(n) => {
                     out.devices += 1;
@@ -301,6 +310,24 @@ impl DmaState {
                 }
                 Err(DmaSysError::Device(_)) => {} // already gone
                 Err(_) => out.stuck += 1,
+            }
+        }
+        {
+            let mut domains = self.domains.lock();
+            let mut pos = 0;
+            while let Some((device_obj, domain)) = domains.get(pos) {
+                if domain.attached_by == owner && !owned_devices.contains(device_obj) {
+                    if let Some(device) = self.devices.get(*device_obj) {
+                        match self.detach_domain(&mut domains, pos, device.device_id) {
+                            Ok(n) => {
+                                out.mappings += n;
+                                continue;
+                            }
+                            Err(_) => out.stuck += 1,
+                        }
+                    }
+                }
+                pos += 1;
             }
         }
         for oid in gone.owned_object_ids::<DmaMappingKObj>() {
@@ -317,12 +344,11 @@ impl DmaState {
     /// 1. detach through the bridge — context cleared, the domain's
     ///    translation caches invalidated synchronously: from here the
     ///    device reaches no page through this domain;
-    /// 2. the record goes (its BDF can be registered again — a
-    ///    restarted driver);
-    /// 3. every mapping into the domain is dropped — whoever owns it:
+    /// 2. every mapping into the domain is dropped — whoever owns it:
     ///    a process holding a REF to the device may have mapped too.
     ///    The page entries are cleared without a flush each: the
     ///    device is already detached and the caches flushed.
+    /// 3. the record goes, so its BDF can be registered again.
     ///
     /// A `DMA_MAP`/`DMA_ATTACH` that resolved the device before the
     /// record went either finished before us (we see its work) or
@@ -341,26 +367,29 @@ impl DmaState {
             .devices
             .get(device_obj)
             .ok_or(DmaSysError::Device(DeviceError::NoSuchDevice(device_obj)))?;
-        let pos = domains.iter().position(|(o, _)| *o == device_obj);
-        if let Some(pos) = pos {
-            let (_, dd) = &mut domains[pos];
-            self.bridge
-                .detach(rec.device_id, dd.domain.as_mut())
-                .map_err(DmaSysError::Iommu)?;
-        }
-        let _ = self.devices.remove(device_obj);
-        let Some(pos) = pos else {
-            // Never attached: no domain, hence no mappings.
-            return Ok(self.mappings.drain_device(device_obj, |_, _| {}));
+        let n = match domains.iter().position(|(obj, _)| *obj == device_obj) {
+            Some(pos) => self.detach_domain(&mut domains, pos, rec.device_id)?,
+            None => self.mappings.drain_device(device_obj, |_, _| {}),
         };
-        let (_, mut dd) = domains.swap_remove(pos);
+        let _ = self.devices.remove(device_obj);
+        Ok(n)
+    }
+
+    /// Detaches the active domain and invalidates its mappings while
+    /// holding the lock shared with DMA_ATTACH, DMA_MAP, and DMA_UNMAP.
+    fn detach_domain(
+        &self,
+        domains: &mut Vec<(usize, DeviceDomain)>,
+        pos: usize,
+        device_id: DeviceId,
+    ) -> Result<usize, DmaSysError> {
+        self.bridge.detach(device_id, domains[pos].1.domain.as_mut())
+            .map_err(DmaSysError::Iommu)?;
+        let (device_obj, mut dd) = domains.swap_remove(pos);
         let n = self.mappings.drain_device(device_obj, |_, r| {
             let _ = dd.domain.unmap(DmaAddress::new(r.iova), r.len);
         });
-        drop(domains);
-        // The domain object goes; the backend keeps its tables (they
-        // are never reused while a cache could still name them).
-        drop(dd);
+        self.devices.bump_mappings(device_obj, -(n as i32));
         Ok(n)
     }
 }
@@ -595,6 +624,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         domains.push((obj, DeviceDomain {
             arena,
             domain,
+            attached_by: ctx.proc,
         }));
         Ok(0)
     }
@@ -1374,7 +1404,7 @@ mod tests {
         let dead = c
             .env
             .procs
-            .with_process(c.pid, |p| c.dma.retire_dead_owner(p))
+            .with_process(c.pid, |p| c.dma.retire_dead_owner(c.pid, p))
             .unwrap();
         assert_eq!(dead, DeadDma { devices: 1, mappings: 2, stuck: 0 });
 
@@ -1442,7 +1472,7 @@ mod tests {
         let dead = c
             .env
             .procs
-            .with_process(peer, |p| c.dma.retire_dead_owner(p))
+            .with_process(peer, |p| c.dma.retire_dead_owner(peer, p))
             .unwrap();
         assert_eq!(dead, DeadDma { devices: 0, mappings: 1, stuck: 0 });
         assert!(!c.dma.mappings.maps_frame(pframe));
@@ -1451,6 +1481,31 @@ mod tests {
         assert_eq!(obs.domains[0].1.lock().entries.len(), 1);
         drop(obs);
         c.ok(abi::SYS_DMA_ADDRESS, [map, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dead_attacher_leaves_the_registered_device_available_for_a_replacement() {
+        let c = dma_setup();
+        let dev = c.ok(abi::SYS_DEVICE_REGISTER,
+            [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0]);
+        let (task, old, old_ref) = peer_with_device_ref(&c, dev);
+        let attach = |task, pid, cap| c.call_as(task, pid, abi::SYS_DMA_ATTACH,
+            [cap, abi::CAP_KIND_REF, 0, 0, 0, 0]);
+        assert_eq!(decode_error(attach(task, old, old_ref)), None);
+        let frame = frame_of(&c, task, old);
+        let map = c.call_as(task, old, abi::SYS_DMA_MAP,
+            [old_ref, abi::CAP_KIND_REF, frame, abi::CAP_KIND_OWNED, RW, 0]);
+        assert_eq!(decode_error(map), None);
+        let frame_obj = mapped_frames(&c, old)[0];
+
+        let dead = c.env.procs.with_process(old, |p| c.dma.retire_dead_owner(old, p)).unwrap();
+        assert_eq!(dead, DeadDma { devices: 0, mappings: 1, stuck: 0 });
+        assert_eq!(c.obs.lock().detached, [0x0010]);
+        assert!(!c.dma.mappings.maps_frame(frame_obj));
+
+        let (task, replacement, new_ref) = peer_with_device_ref(&c, dev);
+        assert_eq!(decode_error(attach(task, replacement, new_ref)), None);
+        assert_eq!(c.dma.domains.lock().len(), 1);
     }
 
     /// The bridge cannot detach (broken IOMMU): the device is left as
@@ -1478,7 +1533,7 @@ mod tests {
         let dead = c
             .env
             .procs
-            .with_process(c.pid, |p| c.dma.retire_dead_owner(p))
+            .with_process(c.pid, |p| c.dma.retire_dead_owner(c.pid, p))
             .unwrap();
         assert_eq!(dead, DeadDma { devices: 0, mappings: 0, stuck: 1 });
         assert!(c.dma.mappings.maps_frame(pframe));

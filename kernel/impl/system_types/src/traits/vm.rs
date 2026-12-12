@@ -168,6 +168,24 @@ pub unsafe trait PageTable<'a>:
 /// промежуточных таблиц при ошибке) и согласованные `translate`/`flush`;
 /// ядро строит W^X-проверки и usercopy поверх этих гарантий.
 pub unsafe trait VirtualMemory {
+    /// Check that a nonempty, 4 KiB-aligned user range has no mappings.
+    /// Architectures with sparse page tables should skip empty subtrees.
+    fn check_unmapped_user(&self, virt: VirtualAddress, len: usize) -> Result<(), MapError> {
+        let page = PageSize::Kb4.bytes();
+        let start = virt.as_usize();
+        if len == 0 || !len.is_multiple_of(page) {
+            return Err(MapError::InvalidLength);
+        }
+        if !start.is_multiple_of(page) {
+            return Err(MapError::NotAligned);
+        }
+        let end = start.checked_add(len).ok_or(MapError::OutOfRegion)?;
+        if (start..end).step_by(page).any(|va| self.translate(VirtualAddress::new(va)).is_some()) {
+            return Err(MapError::AlreadyMapped);
+        }
+        Ok(())
+    }
+
     /// Отобразить диапазон `[virt, virt + len)` на физический диапазон,
     /// начинающийся с `phys`, записями гранулярности `page`.
     ///

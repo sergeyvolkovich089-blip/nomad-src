@@ -187,6 +187,15 @@ pub trait Handler {
     fn disconnected(&mut self, badge: u64) {
         let _ = badge;
     }
+    /// One connection went away, even if its principal has other sessions.
+    fn connection_closed(&mut self, conn: u64, principal: u64) {
+        let _ = (conn, principal);
+    }
+    /// Opt in to checking this principal's reply lanes before a new CONNECT.
+    fn sweep_on_connect(&self, principal: u64) -> bool {
+        let _ = principal;
+        false
+    }
 }
 
 /// Why the loop refused (the run's answer — the supervisor's cue).
@@ -549,6 +558,7 @@ impl ServerLoop {
                     // badge keys the table: a reconnect replaces.
                     if let Some(old) = self.table.remove(badge) {
                         self.release_session(old);
+                        handler.connection_closed(badge, old.principal);
                     }
                     let session = ServerSession {
                         ring_va: m.va as usize,
@@ -806,6 +816,7 @@ impl ServerLoop {
     fn teardown_dead<H: Handler>(&mut self, handler: &mut H, badge: u64, _ring_va: usize) {
         if let Some(session) = self.table.remove(badge) {
             self.release_session(session);
+            handler.connection_closed(badge, session.principal);
             // The identity is gone when its last connection is.
             if self.table.principal_count(session.principal) == 0 {
                 handler.disconnected(session.principal);
@@ -821,7 +832,9 @@ impl ServerLoop {
         self.accepted += 1;
         if self.table.is_full() || self.accepted >= SWEEP_EVERY {
             self.accepted = 0;
-            self.sweep(handler);
+            self.sweep(handler, None);
+        } else if handler.sweep_on_connect(principal) {
+            self.sweep(handler, Some(principal));
         }
         let refuse = |lane: CapHandle| {
             let word = wire::doorbell(wire::door::ACCEPT, 0, 0, 1);
@@ -903,12 +916,15 @@ impl ServerLoop {
     /// lane is a dead client (its process ended without BYE) — the
     /// connection tears down like BYE. A full lane is a live client
     /// that has not drained its probes yet.
-    fn sweep<H: Handler>(&mut self, handler: &mut H) {
+    fn sweep<H: Handler>(&mut self, handler: &mut H, principal: Option<u64>) {
         let word = wire::doorbell(wire::door::PROBE, 0, 0, 0);
         // Row by row: a dead row is torn down in place (the walk needs
         // no side list, however many rows the table grew to).
         for i in 0..self.table.rows() {
-            let Some((conn, lane)) = self.table.lane_at(i) else { continue };
+            let Some((conn, lane, owner)) = self.table.lane_at(i) else { continue };
+            if principal.is_some_and(|p| owner != p) {
+                continue;
+            }
             if let SysResult::Err(code) = ipc::ipc_try_send(lane, CapKind::Ref, word as usize) {
                 if code != IPC_WOULD_BLOCK {
                     self.teardown_dead(handler, conn, 0);

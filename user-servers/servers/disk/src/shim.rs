@@ -52,8 +52,8 @@ impl Invocation {
 /// Serves one delivered invocation: resolve the frame (if the request
 /// carries one), publish the window to the share ledger (the Hal's
 /// zero-copy class finds it there by vaddr — without the publication
-/// every client buffer falls through to the 512-byte bounce arena and
-/// larger transfers fail), dispatch, unpublish, release, and encode the
+/// every client buffer falls through to the internal bounce arena),
+/// dispatch, unpublish, release, and encode the
 /// reply's payload.
 ///
 /// The reply carries no capabilities (`VOID_CAP` everywhere — cap id `0`
@@ -136,7 +136,7 @@ pub fn run<D: BlockDevice, R: FrameResolver>(
     doorbell: nomad::cap::CapHandle,
     as_cap: nomad::cap::CapHandle,
 ) -> u32 {
-    let mut server = match nomad::server::ServerLoop::new(doorbell, as_cap) {
+    let mut server = match nomad::server::ServerLoop::bind_conveyed(doorbell, as_cap) {
         Ok(s) => s,
         Err(e) => return loop_exit(e),
     };
@@ -148,7 +148,7 @@ pub fn run<D: BlockDevice, R: FrameResolver>(
 
 /// The loop's error word as the process exit code (the old ABI's
 /// error-word discipline, carried over for the supervisor's logs).
-fn loop_exit(e: nomad::server::LoopError) -> u32 {
+pub fn loop_exit(e: nomad::server::LoopError) -> u32 {
     match e {
         nomad::server::LoopError::Kernel(c) => 0x100 + c,
         nomad::server::LoopError::Window(_) => 0x200,
@@ -159,9 +159,15 @@ fn loop_exit(e: nomad::server::LoopError) -> u32 {
 
 /// The disk server's [`nomad::server::Handler`]: one GIO request in,
 /// one reply out — the dispatcher and the frame plumbing untouched.
-struct DiskHandler<'a, D: BlockDevice, R: FrameResolver> {
+pub struct DiskHandler<'a, D: BlockDevice, R: FrameResolver> {
     vol: &'a mut Volume<D>,
     resolver: &'a mut R,
+}
+
+impl<'a, D: BlockDevice, R: FrameResolver> DiskHandler<'a, D, R> {
+    pub fn new(vol: &'a mut Volume<D>, resolver: &'a mut R) -> Self {
+        Self { vol, resolver }
+    }
 }
 
 impl<'a, D: BlockDevice, R: FrameResolver> nomad::server::Handler

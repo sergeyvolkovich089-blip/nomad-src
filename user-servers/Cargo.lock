@@ -861,6 +861,7 @@ name = "ioserver-disk"
 version = "0.1.0"
 dependencies = [
  "libnomad",
+ "mimoza-fs",
  "mimoza-gio",
  "mimoza-libmalloc",
  "spin",

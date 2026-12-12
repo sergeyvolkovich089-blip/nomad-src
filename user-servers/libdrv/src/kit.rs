@@ -24,7 +24,7 @@
 
 use alloc::vec::Vec;
 
-use nomad::tranche::{Entry, Tranche, ROLE_DEVICE, ROLE_DOORBELL, ROLE_IRQ, ROLE_MMIO, ROLE_POOL, ROLE_SELF_AS};
+use nomad::tranche::{Entry, Tranche, ROLE_DEVICE, ROLE_DOORBELL, ROLE_IRQ, ROLE_MMIO, ROLE_SELF_AS};
 
 /// One IRQ line cap (the manifest's order is the birthright's order;
 /// discovery's order is the tranche's — the line numbers ride along as

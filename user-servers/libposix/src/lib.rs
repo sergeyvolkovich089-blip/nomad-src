@@ -81,7 +81,7 @@ pub use api::{
 pub use devfs::{DevFs, DevRegistry};
 pub use errno::Errno;
 pub use mem::{
-    FakeMem, MemPlane, MemRights, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC,
+    FakeMem, MemPlane, MemRights, MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC,
     PROT_NONE, PROT_READ, PROT_WRITE,
 };
 pub use netsock::{NetPlane, SockaddrIn, AF_INET, SOCK_DGRAM, SOCK_STREAM};

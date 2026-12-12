@@ -187,6 +187,9 @@ pub struct FsServer<K: KernelSeam> {
     pub kernel: K,
     pub media: Media,
     media_connect: Option<alloc::boxed::Box<media::Connect>>,
+    /// Latest registration connection for each stable VirtIO media ID.
+    /// Keep the generation after removal so a delayed arrival cannot revive it.
+    media_generations: alloc::collections::BTreeMap<u64, u64>,
     policy: Policy,
     /// The synthetic clock: one tick per served invocation (replaced
     /// by the srv-timer wiring — see the module docs).
@@ -301,6 +304,7 @@ impl<K: KernelSeam> FsServer<K> {
             kernel,
             media: Media::default(),
             media_connect: None,
+            media_generations: alloc::collections::BTreeMap::new(),
             policy,
             tick: 0,
             window_budget_pages: None,
@@ -692,6 +696,15 @@ impl<K: KernelSeam> FsServer<K> {
         reply
     }
 
+    fn retire_provider(&mut self, id: u64) -> Result<(), u64> {
+        for backend in self.media.backends(id) {
+            self.quiesce(backend);
+        }
+        let result = self.media.remove(&mut self.vfs, id);
+        self.refresh_routes();
+        result
+    }
+
     fn serve_media_op(&mut self, inv: &Invocation, req: fs::Request, now_ms: u64) -> Reply {
         let tag = req.tag;
         // The supervisor's badge holds the whole plane; a utility's own
@@ -725,12 +738,35 @@ impl<K: KernelSeam> FsServer<K> {
                     Ok(name) => name,
                     Err(status) => return Reply::err(tag, status),
                 };
+                if fs::is_virtio_media(id) {
+                    // The server-minted connection is the provider's lease
+                    // and orders successive incarnations of the same BDF.
+                    let Some(conn) = self.defer.map(|token| token.conn())
+                        .filter(|&conn| nomad::wire::is_conn_badge(conn))
+                    else {
+                        return Reply::err(tag, fs::FS_E_BAD_PATH);
+                    };
+                    if let Some(&previous) = self.media_generations.get(&id) {
+                        if conn <= previous {
+                            return Reply::err(tag, fs::FS_E_EXISTS);
+                        }
+                        let _ = self.retire_provider(id);
+                    }
+                    self.media_generations.insert(id, conn);
+                }
                 let Some(connect) = self.media_connect.as_mut() else {
                     return Reply::err(tag, fs::FS_E_UNSUPPORTED);
                 };
                 match self.media.arrive(&mut self.vfs, id, &name, |slot| connect(inv.caps[0], slot)) {
                     Ok(mount) => return Reply::ok(tag, id, mount.err().unwrap_or(fs::FS_OK)),
                     Err(status) => Err(status),
+                }
+            }
+            fs::FS_OP_MEDIA_REMOVE if req.offset == 0 && fs::is_virtio_media(id) => {
+                match self.defer.map(|token| token.conn()) {
+                    Some(conn) if self.media_generations.get(&id) == Some(&conn) =>
+                        self.retire_provider(id),
+                    _ => Err(fs::FS_E_NOT_FOUND),
                 }
             }
             fs::FS_OP_MEDIA_REMOVE if req.offset == 0 => self.media.remove(&mut self.vfs, id),
@@ -2435,6 +2471,22 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
             self.vfs.clear_session_handles(badge);
         }
     }
+
+    fn connection_closed(&mut self, conn: u64, principal: u64) {
+        if principal != fs::FS_MEDIA_BRAND {
+            return;
+        }
+        let owned: Vec<_> = self.media_generations.iter()
+            .filter_map(|(&id, &owner)| (owner == conn).then_some(id))
+            .collect();
+        for id in owned {
+            let _ = self.retire_provider(id);
+        }
+    }
+
+    fn sweep_on_connect(&self, principal: u64) -> bool {
+        principal == fs::FS_MEDIA_BRAND
+    }
 }
 
 /// The ops that never stamp a time (the read plane): `handle` skips the
@@ -2834,6 +2886,65 @@ mod tests {
         assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
         assert_eq!(srv.media.volumes(4), [("flash".into(), true)]);
         assert_eq!(open_inline(&mut srv, 7, "/flash").status, fs::FS_OK);
+    }
+
+    #[test]
+    fn virtio_replacement_retires_old_handles_and_ignores_stale_events() {
+        use nomad::server::{Handler as _, ReplyToken};
+        use hlfs::mkfs::{MkfsOpts, mkfs};
+
+        let mut srv = world();
+        let brand = fs::FS_MEDIA_BRAND;
+        let id = fs::FS_VIRTIO_MEDIA_PREFIX | 0x28;
+        let name = srv.kernel.frame(b"vd0028\0");
+        let old = nomad::wire::CONN_BADGE | 1;
+        let new = nomad::wire::CONN_BADGE | 2;
+        let failed = nomad::wire::CONN_BADGE | 3;
+        srv.set_media_connector(|ep, slot| {
+            assert_eq!(slot, 0, "the old connection window was returned");
+            if ep == 44 {
+                return Err(fs::FS_E_IO);
+            }
+            let shared = crate::disk::shared(crate::disk::MemDisk::new(2048 * 8, 512));
+            let mut whole = crate::disk::Slice::whole(shared.clone(), false);
+            mkfs(&mut whole, &MkfsOpts {
+                vol_blocks: 2048,
+                journal_len_blocks: 0,
+                ag_size_blocks: 0,
+                cluster_cap: 0,
+                uuid: [1; 16],
+                time_ns: 0,
+                embed: alloc::vec![(String::from("note"), alloc::vec![ep as u8])],
+            }).unwrap();
+            drop(whole);
+            let disk = alloc::sync::Arc::try_unwrap(shared).ok().unwrap().into_inner();
+            Ok(media::Device { disk, read_only: false })
+        });
+
+        let arrive = |srv: &mut FsServer<FakeKernel>, conn, ep| {
+            let reply = srv.request_token(ReplyToken::for_test(conn, 0), brand,
+                [fs::FS_OP_MEDIA_ARRIVE, id, id, 0], [ep, name, VOID_CAP, VOID_CAP]);
+            let nomad::server::Reply::Transfer { data, .. } = reply else { panic!("missing reply") };
+            data
+        };
+        assert_eq!(arrive(&mut srv, old, 42), [id, fs::FS_OK, id, fs::FS_OK]);
+        let handle = open_inline(&mut srv, 7, "/vd0028/note").result0;
+        assert_eq!(arrive(&mut srv, new, 43), [id, fs::FS_OK, id, fs::FS_OK]);
+        assert_eq!(srv.vfs.stat(7, handle), Err(FS_E_BAD_HANDLE));
+
+        let remove = srv.request_token(ReplyToken::for_test(old, 1), brand,
+            [fs::FS_OP_MEDIA_REMOVE, id, id, 0], [VOID_CAP; 4]);
+        assert!(matches!(remove, nomad::server::Reply::Transfer { data, .. } if data[1] == fs::FS_E_NOT_FOUND));
+        srv.connection_closed(old, brand);
+        assert_eq!(arrive(&mut srv, old, 42)[1], fs::FS_E_EXISTS);
+        assert_eq!(srv.media.volumes(id), [("vd0028".into(), true)]);
+        assert_eq!(read_all(&mut srv, "/vd0028/note"), [43]);
+
+        srv.connection_closed(new, brand);
+        assert_eq!(arrive(&mut srv, failed, 44)[1], fs::FS_E_IO);
+        srv.connection_closed(failed, brand);
+        assert!(srv.media.volumes(id).is_empty());
+        assert_eq!(arrive(&mut srv, new, 43)[1], fs::FS_E_EXISTS);
     }
 
     #[test]

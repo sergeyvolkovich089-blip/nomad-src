@@ -3,6 +3,7 @@
   <match bus="pci" id="1af4:1042"/>
   <match bus="pci" id="1af4:1001"/>
   <dma pages="64" bits="64"/>
+  <memory pages="128"/>
   <quiesce bar="0" offset="20" size="1" value="00"/>
   <grant service="media"/>
 </driver>

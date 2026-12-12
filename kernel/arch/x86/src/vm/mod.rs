@@ -263,7 +263,7 @@ pub struct MapStats {
     pub tables: usize,
 }
 
-/// Validates a range for `unmap`/`protect`: 4 KiB granular, non-empty,
+/// Validates a mapping range: 4 KiB granular, non-empty,
 /// inside the user half. Returns its end.
 fn user_range(virt: VirtualAddress, len: usize) -> Result<usize, MapError> {
     if len == 0 || !len.is_multiple_of(SMALL) {
@@ -777,6 +777,35 @@ fn trace_large_map(virt: usize, len: usize, stats: &MapStats, cycles: u64) {
 /// владельца (см. модульную доку): мутации под локом процесса, TLB —
 /// локальный, межъядерный shootdown — уровень задач.
 unsafe impl VirtualMemory for X86Vm {
+    fn check_unmapped_user(&self, virt: VirtualAddress, len: usize) -> Result<(), MapError> {
+        let end = user_range(virt, len)?;
+        let mut va = virt.as_usize();
+        while va < end {
+            // SAFETY: the process lock protects the live page-table root.
+            let span = match unsafe { chunk_at(self.root, va) } {
+                Chunk::NoPd { pdpt_missing: true } => 1 << 39,
+                Chunk::NoPd { pdpt_missing: false } => 1 << 30,
+                Chunk::Giant => return Err(MapError::AlreadyMapped),
+                Chunk::Pd { pde, .. } if pde & E_PRESENT == 0 => LARGE,
+                Chunk::Pd { pde, .. } if pde & E_HUGE != 0 => {
+                    return Err(MapError::AlreadyMapped);
+                }
+                Chunk::Pd { pde, .. } => {
+                    let pt = (pde & ADDR_4K) as usize;
+                    for addr in (va..chunk_end(va, end)).step_by(SMALL) {
+                        // SAFETY: the present PDE points to a live page table.
+                        if unsafe { get(pt, ix(addr, 3)) } & E_PRESENT != 0 {
+                            return Err(MapError::AlreadyMapped);
+                        }
+                    }
+                    LARGE
+                }
+            };
+            va = (va | (span - 1)) + 1;
+        }
+        Ok(())
+    }
+
     /// `page` is the granule the caller works in (4 KiB only); the
     /// leaves may be larger where the range allows (see
     /// [`X86Vm::map_range`]).
@@ -791,18 +820,9 @@ unsafe impl VirtualMemory for X86Vm {
         if page != PageSize::Kb4 {
             return Err(MapError::UnsupportedSize);
         }
-        if len == 0 || !len.is_multiple_of(SMALL) {
-            return Err(MapError::InvalidLength);
-        }
-        if !virt.as_usize().is_multiple_of(SMALL) || !phys.as_usize().is_multiple_of(SMALL) {
+        user_range(virt, len)?;
+        if !phys.as_usize().is_multiple_of(SMALL) {
             return Err(MapError::NotAligned);
-        }
-        let end = virt
-            .as_usize()
-            .checked_add(len)
-            .ok_or(MapError::OutOfRegion)?;
-        if end > USER_VA_LIMIT {
-            return Err(MapError::OutOfRegion);
         }
         phys.as_usize().checked_add(len).ok_or(MapError::OutOfRegion)?;
         let large = LARGE_LEAVES.load(core::sync::atomic::Ordering::Relaxed);
@@ -1298,6 +1318,10 @@ mod tests {
         assert!(huge);
         assert_eq!(phys.as_usize(), 0x4000_0000 + 0x712_3456);
         assert_eq!(
+            vm.check_unmapped_user(VirtualAddress::new(base + KB4), KB4),
+            Err(MapError::AlreadyMapped),
+        );
+        assert_eq!(
             vm.unmap(VirtualAddress::new(base), KB4),
             Err(MapError::UnsupportedSize),
             "частично разорвать 1Г-лист нельзя"
@@ -1567,6 +1591,22 @@ mod tests {
             Err(MapError::AlreadyMapped)
         );
         assert_eq!(vm.translate(VirtualAddress::new(base - KB4)), None);
+        assert_eq!(vm.table_frames(), tables);
+    }
+
+    #[test]
+    fn unmapped_user_check_handles_sparse_ranges_and_large_leaves() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        let mut vm = X86Vm::empty();
+        let base = (1 << 39) + MB2;
+        vm.map_range(base, 0x4000_0000, MB2, to_pte_flags(rw()).bits(), true).unwrap();
+        let tables = vm.table_frames();
+        let check = |start, len| vm.check_unmapped_user(VirtualAddress::new(start), len);
+        assert_eq!(check(base + KB4, KB4), Err(MapError::AlreadyMapped));
+        assert_eq!(check(base - KB4, 2 * KB4), Err(MapError::AlreadyMapped));
+        assert_eq!(check(base + MB2, USER_VA_LIMIT - base - MB2), Ok(()));
+        assert_eq!(check(USER_VA_LIMIT - KB4, 2 * KB4), Err(MapError::OutOfRegion));
         assert_eq!(vm.table_frames(), tables);
     }
 

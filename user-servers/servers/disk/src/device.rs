@@ -13,13 +13,18 @@ use gio::DeviceInfo;
 /// (they surface in server logs, not in the client ABI).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceError {
-    /// The device refused or failed the operation.
+    /// A read/flush failed, or a write was refused without changing its blocks.
     Io,
+    /// The write accepted a leading run of blocks, followed by an attempted
+    /// run whose contents are unknown. The remaining blocks were untouched.
+    /// Either run may be empty. Durability still requires a successful flush.
+    IncompleteWrite { written: u64, uncertain: u64 },
 }
 
 /// One block device, in the server's own terms: LBA-addressed blocks of
-/// [`DeviceInfo::block_size`] bytes, transfers all-or-nothing (a failed
-/// `read`/`write` leaves the buffer and the media untouched).
+/// [`DeviceInfo::block_size`] bytes. Reads publish bytes only on full success.
+/// Writes report any known or possible partial effect through
+/// [`DeviceError::IncompleteWrite`].
 pub trait BlockDevice {
     /// The volume description (`INFO`'s source of truth). Must agree with
     /// what `read`/`write` accept: a transfer is in bounds iff
@@ -44,7 +49,10 @@ pub trait BlockDevice {
     /// journal's commit block must not wait behind pending dirty lines).
     fn write_fua(&mut self, lba: u64, buf: &[u8]) -> Result<(), DeviceError> {
         self.write(lba, buf)?;
-        self.flush()
+        self.flush().map_err(|_| DeviceError::IncompleteWrite {
+            written: buf.len() as u64 / self.info().block_size,
+            uncertain: 0,
+        })
     }
 
     /// Forces volatile media caches.

@@ -49,13 +49,9 @@ impl<D: BlockDevice> Volume<D> {
     /// description, resolves the buffer semantics, runs the device, and
     /// answers. Every failure replies with the request's tag echoed — a
     /// caller with several requests in flight always knows which one
-    /// failed. Transfers are all-or-nothing *as claimed*: a device
-    /// error mid-transfer is reported (`GIO_E_IO`) with nothing claimed
-    /// transferred. The frame's own bytes on that error path are
-    /// unspecified — a READ that filled two of eight blocks before the
-    /// failing third leaves those two in the client's window (the
-    /// 2026-11-14 audit; staging the whole transfer would double the
-    /// buffer cost — the honest contract is this note, not the copy).
+    /// failed. Only a full transfer claims success. A failed read leaves
+    /// the caller's frame intact. A write or FUA failure may have changed
+    /// part of the requested range and reports `GIO_E_IO`.
     pub fn serve(&mut self, req: Request, buf: Option<ClientBuffer<'_>>) -> Reply {
         let tag = req.tag;
         if let Err(status) = req.validate(&self.info) {

@@ -215,13 +215,14 @@ impl<C: CallTransport, K: KernelSeam> nomad::server::Handler for Dev<C, K> {
     }
 
     fn notify(&mut self, badge: u64, data: [u64; 4], _caps: [u64; 4]) {
-        // The death branch: the dead task's id rides `data[0]` (the
-        // old `r2` slot's position — the branch's shape survives).
-        if badge == DEV_BRAND_DEATH {
+        let death_mask = (nomad::abi::TASK_DEATH_EXIT | nomad::abi::TASK_DEATH_KILL
+            | nomad::abi::TASK_DEATH_FAULT) as u64;
+        let marker = crate::transport::DRIVER_EXIT_BADGE;
+        if badge & marker != 0 && data[1] & death_mask != 0 {
+            self.on_death_notification(nomad::caps::owned_word((badge & !marker) as usize));
+        } else if badge == DEV_BRAND_DEATH {
             self.on_death_notification(data[0]);
-            return;
         }
-        // A foreign notification is not ours to serve — park again.
     }
 
     fn irq(&mut self, line: u64) {

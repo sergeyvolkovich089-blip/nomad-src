@@ -18,6 +18,7 @@ required-features = ["boot"]
 libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
 spin = { version = "0.12.3", features = ["ticket_mutex"] }
 gio = { package = "mimoza-gio", path = "../../abi/gio" }
+fs = { package = "mimoza-fs", path = "../../abi/fs" }
 # The userspace funnel: the real FrameResolver's only dependency (the
 # entry loop's wait/return plumbing rides it too).
 nomad = { package = "libnomad", path = "../../libnomad" }

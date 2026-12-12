@@ -799,6 +799,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
         let copy = len.min(crate::abi::INFO_BUF_BYTES);
         let usercopy = self.usercopy.ok_or(SysError::Unavailable)?;
+        // PLAN 5.4: буфер в резерве — закоммитить ДО лока ячейки.
+        self.commit_user(ctx.proc, user_ptr, copy, true);
         self.procs.with_process(ctx.proc, |p| {
             let slice = UserSlice::<UserWrite>::validate(p.vm(), user_ptr, copy)
                 .map_err(SysError::Map)?;

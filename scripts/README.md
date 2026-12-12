@@ -16,6 +16,25 @@ python3 scripts/build.py image --guest a
 
 ## QEMU и GDB
 
+Профиль `full` добавляет к консольному окружению утилиты обслуживания и
+манифесты VirtIO Block и AHCI. Для загрузки с USB используйте
+`python3 scripts/build.py usb --guest full`. Полученный образ
+`kernel/target/nomad/nomad-full-usb.img` можно подключить к гостю командой
+`python3 scripts/debug.py run --guest full --usb-kbd --usb-disk kernel/target/nomad/nomad-full-usb.img`.
+Дополнительный файл-образ для VirtIO Block передаётся через `--virtio-disk`.
+
+Команда `part list [VOLUME]` показывает тома носителя через srv-fs.
+`mount SOURCE TARGET` и `umount TARGET` в nsh работают с привязками каталогов
+в пространстве имён текущей сессии. `free` показывает доступную квоту пула
+процесса, а `logread [FILE]` читает конец журнала, записанного srv-log.
+
+В профиль также входят `df`, `uptime`, `netstat`, `stat`, `find`, `du`,
+`head`, `tail`, `grep -F`, `wc`, `hexdump`, `sha256sum`, `resolve` и
+`tcpcheck`. Для `du` выводятся логические размеры файлов в байтах.
+Сетевые команды используют IPv4. `netstat` показывает настройки интерфейса,
+`resolve` отвечает первым IPv4-адресом, `tcpcheck HOST PORT` проверяет
+установление соединения.
+
 ```bash
 python3 scripts/debug.py run
 ```

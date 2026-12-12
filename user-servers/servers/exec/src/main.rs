@@ -968,6 +968,21 @@ impl LaunchSeam for RealSeam {
         let _ = self.cap_drop(pool);
     }
 
+    fn reserve_stack(&mut self, proc: u64, pool: u64, stack_top: u64) -> Result<(), u64> {
+        match mem::mem_reserve(
+            nomad::caps::handle_of(pool),
+            nomad::caps::kind_of(pool),
+            nomad::caps::handle_of(proc),
+            nomad::caps::kind_of(proc),
+            (stack_top - layout::STACK_RESERVE_BYTES) as usize,
+            (layout::STACK_RESERVE_BYTES - layout::STACK_BYTES) as usize,
+            Rights::READ.union(Rights::WRITE),
+        ) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(code) => Err(code as u64),
+        }
+    }
+
     fn cap_drop(&mut self, cap: u64) -> Result<(), u64> {
         // The cap-table hygiene word: a conveyed reference the answer
         // did not spend (a reaped-before-registration wake handle). A
@@ -1138,7 +1153,8 @@ impl LaunchSeam for RealSeam {
                 install_segment(self, child, seg, base, image.base, bytes, tls)
                     .map_err(LoadRefusal::Other)?;
             }
-            // 6. The stack: one order-2 span, RW, the child's only.
+            // 6. Map the initial RW stack. Launch reserves space for growth
+            //    after choosing the child's runtime pool.
             if let SysResult::Err(_) = mem::mem_anon(
                 nomad::caps::handle_of(self.purse as u64),
                 nomad::caps::kind_of(self.purse as u64),

@@ -644,15 +644,47 @@ static int b_source(struct nsh *sh, int argc, char *const *argv) {
     return nsh_source(sh, path, false);
 }
 
+static int mount_command(struct nsh *sh, int argc, char *const *argv, bool bind) {
+    const char *command = bind ? "mount" : "umount";
+    if (argc != (bind ? 3 : 2)) {
+        pad_text(sh->out, PAD_ERROR, "usage: %s", bind ? "mount SOURCE TARGET" : "umount TARGET");
+        return 2;
+    }
+    if (!sh->ops.bind_mount) {
+        pad_text(sh->out, PAD_ERROR, "%s: namespace operation unavailable", command);
+        return 1;
+    }
+    char source[NSH_PATH_MAX], target[NSH_PATH_MAX];
+    if ((bind && nsh_path_join(sh->wd, argv[1], source, sizeof source) != 0) ||
+        nsh_path_join(sh->wd, argv[argc - 1], target, sizeof target) != 0) {
+        pad_text(sh->out, PAD_ERROR, "%s: path too long", command);
+        return 1;
+    }
+    int status = sh->ops.bind_mount(sh->ops.ctx, bind ? source : nullptr, target);
+    if (status != 0)
+        pad_text(sh->out, PAD_ERROR, "%s: %s: %s", command, target, strerror(status));
+    return status != 0;
+}
+
+static int b_mount(struct nsh *sh, int argc, char *const *argv) {
+    return mount_command(sh, argc, argv, true);
+}
+
+static int b_umount(struct nsh *sh, int argc, char *const *argv) {
+    return mount_command(sh, argc, argv, false);
+}
+
 static const struct builtin BUILTINS[] = {
     {"args", "print each argument on its own line", b_args},
     {"env", "show or change the session environment", b_env},
     {"exit", "end the session", b_exit},
     {"help", "list the builtins", b_help},
     {"kill", "stop programs this shell started (pids from tasks)", b_kill},
+    {"mount", "bind an existing directory in this session", b_mount},
     {"path", "show or change where commands are looked up", b_path},
     {"sigp", "send a signal to programs this shell started", b_sigp},
     {"source", "run the commands of a script file", b_source},
+    {"umount", "remove a directory binding in this session", b_umount},
     {"wd", "show or set the working directory", b_wd},
 };
 

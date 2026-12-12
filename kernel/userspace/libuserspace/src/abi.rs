@@ -207,6 +207,13 @@ pub const SYS_THREAD_UPCALL_SET: usize = 84;
 pub const SYS_UPCALL_RETURN: usize = 85;
 pub const SYS_TASK_KICK: usize = 86;
 pub const SYS_UPCALL_BLOCK: usize = 87;
+/// Резерв адресов без памяти (PLAN 5.4): `MEM_RESERVE(pool, kinds, as, va,
+/// len, rights) -> 0`, аргументы как у `MEM_ANON`; страница коммитится
+/// из пула при первом касании — см. `system_impl::abi::SYS_MEM_RESERVE`.
+pub const SYS_MEM_RESERVE: usize = 88;
+/// `MEM_UNRESERVE(as, kind, va, len) -> 0`: снять резервы и вернуть пулу
+/// закоммиченные в них страницы.
+pub const SYS_MEM_UNRESERVE: usize = 89;
 /// `CPU_STATS(STATS_MEMORY) -> (rax = свободно, rdx = всего)` — кадры 4К
 /// пользовательского бюджета машины (тот же агрегат без имён).
 pub const STATS_MEMORY: usize = usize::MAX - 1;
@@ -531,6 +538,8 @@ mod tests {
             SYS_UPCALL_RETURN,
             SYS_TASK_KICK,
             SYS_UPCALL_BLOCK,
+            SYS_MEM_RESERVE,
+            SYS_MEM_UNRESERVE,
             SYS_DEVICE_REGISTER,
             SYS_DMA_ATTACH,
             SYS_DMA_MAP,

@@ -88,21 +88,25 @@ impl AnonMap {
 
     /// Куски экстентов, пересекающие `[va, va + len)`, обрезанные по нему.
     pub fn pieces(&self, va: usize, len: usize) -> Vec<AnonPiece> {
-        let mut out = Vec::new();
-        let Some(hi) = va.checked_add(len) else { return out };
+        self.pieces_iter(va, len).collect()
+    }
+
+    pub fn first_piece(&self, va: usize, len: usize) -> Option<AnonPiece> {
+        self.pieces_iter(va, len).next()
+    }
+
+    fn pieces_iter(&self, va: usize, len: usize) -> impl Iterator<Item = AnonPiece> + '_ {
+        let hi = va.checked_add(len).unwrap_or(va);
         // Экстент слева от va может заходить внутрь интервала.
         let first = self
             .extents
             .range(..=va)
             .next_back()
             .map_or(va, |(&s, _)| s);
-        for (&s, &(l, owner)) in self.extents.range(first..hi) {
+        self.extents.range(first..hi).filter_map(move |(&s, &(l, owner))| {
             let (lo, top) = (s.max(va), (s + l).min(hi));
-            if lo < top {
-                out.push(AnonPiece { va: lo, len: top - lo, owner });
-            }
-        }
-        out
+            (lo < top).then(|| AnonPiece { va: lo, len: top - lo, owner })
+        })
     }
 
     /// Покрыт ли `[va, va + len)` анонимными экстентами целиком.

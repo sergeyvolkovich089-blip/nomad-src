@@ -337,7 +337,7 @@ pub trait KernelSeam {
     /// `FS_MEDIA_BRAND`) minted into the driver as `ROLE_SERVICE`.
     /// `Ok(None)` when Dev holds none (a composition without storage):
     /// the driver then starts without the FS media lane.
-    fn media_grant(&mut self, _receiver_proc: u64) -> Result<Option<u64>, KernelError> {
+    fn media_grant(&mut self, _receiver_proc: u64, _service_ep: u64) -> Result<Option<u64>, KernelError> {
         Ok(None)
     }
     /// The `<grant service="dev"/>` grant: a sender of Dev's own door,
@@ -483,12 +483,10 @@ pub trait KernelSeam {
         let _ = (proc_cap, start_cap);
         Ok(())
     }
-    /// `SYS_WATCH` — the one-shot death watch. **Kernel gap**: the
-    /// death-notification plane needs the demux worker (PORT.md); the
-    /// Real adapter refuses by name and the ledger's
-    /// `DEV_EVT_WATCH_FAILED` path fires — the documented watchless
-    /// degradation.
+    /// Arms one exit notification for the driver context named by `proc_cap`.
     fn watch(&mut self, proc_cap: u64, ep_cap: u64, brand: u64) -> Result<(), KernelError>;
+    /// Release Dev's handles for a context the kernel already reaped.
+    fn task_release(&mut self, _proc_cap: u64) {}
     /// `MEM_ALLOC`: draws `1 << order` contiguous frames. Returns the
     /// frame cap (nomad maps key by VA and the frame names the range
     /// — there is no phys base to return).
@@ -738,6 +736,7 @@ mod tasks {
 /// The spawned driver's scheduling priority (the carbon band — the
 /// loader's own default for spawned servers).
 const DRIVER_PRIO: usize = 100;
+pub(crate) const DRIVER_EXIT_BADGE: u64 = 1 << 63;
 
 /// The tranche bake's copy window: one page in Dev's own space, above
 /// the session rings and the load's buffers (mapped and unmapped per
@@ -860,7 +859,7 @@ impl RealKernel {
 }
 
 impl KernelSeam for RealKernel {
-    fn media_grant(&mut self, receiver_proc: u64) -> Result<Option<u64>, KernelError> {
+    fn media_grant(&mut self, receiver_proc: u64, service_ep: u64) -> Result<Option<u64>, KernelError> {
         let sender = MEDIA_SENDER.load(core::sync::atomic::Ordering::Relaxed);
         if sender == 0 {
             return Ok(None);
@@ -873,6 +872,15 @@ impl KernelSeam for RealKernel {
             role: tranche::ROLE_SERVICE,
             handle,
             badge: fs::FS_MEDIA_BRAND,
+            aux: 0,
+        });
+        let rights = Rights::MINT.union(Rights::WRITE).union(Rights::TRANSFER);
+        let mint = self.mint_into(receiver_proc, service_ep, rights, 0)?;
+        grant_log::push(grant_log::Entry {
+            receiver: receiver_proc,
+            role: tranche::ROLE_DOOR_MINT,
+            handle: mint,
+            badge: 0,
             aux: 0,
         });
         Ok(Some(handle))
@@ -1412,25 +1420,33 @@ impl KernelSeam for RealKernel {
     }
 
     fn watch(&mut self, proc_cap: u64, ep_cap: u64, brand: u64) -> Result<(), KernelError> {
-        // The death-notification plane, landed (PORT.md's gap closed by
-        // the shared loop's routing): `TASK_EXIT_BIND` delivers the raw
-        // `TASK_DEATH_*|task` word to the bound channel under the
-        // arming's badge — the loop parks on this same doorbell and
-        // its dispatch routes the death bits (60..62, never a doorbell
-        // kind) to `Handler::notify` under `DEV_BRAND_DEATH` —
-        // `on_death_notification`'s own shape (`data[0]` = the task
-        // id). The spawn stays best-effort (a watchless driver still
-        // runs — the respawn budget just dies with the watch).
+        let ctx = tasks::ctx_of(proc_cap)
+            .ok_or(KernelError(nomad::abi::code::BAD_CAP_HANDLE as u64))?;
+        // The kernel reports an exit status or fault vector in the payload.
+        // The badge identifies the exact incarnation in Dev's registry.
+        let badge = if brand == devabi::DEV_BRAND_DEATH {
+            DRIVER_EXIT_BADGE | nomad::caps::handle_of(proc_cap).0 as u64
+        } else {
+            brand
+        };
         match nomad::task::task_exit_bind(
-            nomad::caps::handle_of(proc_cap as u64),
+            CapHandle(ctx as usize),
             nomad::cap::CapKind::Owned,
             nomad::caps::handle_of(ep_cap as u64),
             nomad::caps::kind_of(ep_cap as u64),
-            brand as usize,
+            badge as usize,
         ) {
             nomad::SysResult::Ok(_) => Ok(()),
             nomad::SysResult::Err(c) => Err(KernelError(c as u64)),
         }
+    }
+
+    fn task_release(&mut self, proc_cap: u64) {
+        if let Some(ctx) = tasks::ctx_of(proc_cap) {
+            let _ = nomad::cap::cap_destroy_owned(CapHandle(ctx as usize));
+            tasks::forget(proc_cap);
+        }
+        self.cap_drop(proc_cap);
     }
 
     fn keeper_set(&mut self, _proc_cap: u64, _start_cap: u64) -> Result<(), KernelError> {

@@ -8,6 +8,7 @@
 //! driver's single task serializes the commands.
 
 use alloc::rc::Rc;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use gio::DeviceInfo;
@@ -59,6 +60,7 @@ pub struct ScsiDisk<T> {
     info: DeviceInfo,
     removable: bool,
     lost: bool,
+    read_buffer: Vec<u8>,
 }
 
 impl<T: BulkTransport> ScsiDisk<T> {
@@ -124,6 +126,7 @@ impl<T: BulkTransport> ScsiDisk<T> {
             },
             removable,
             lost: false,
+            read_buffer: Vec::new(),
         }))
     }
 
@@ -199,16 +202,27 @@ impl<T: BulkTransport> BlockDevice for ScsiDisk<T> {
     fn read(&mut self, mut lba: u64, bytes: &mut [u8]) -> Result<(), DeviceError> {
         let batch = self.block_range(lba, bytes.len())?;
         let block_size = self.info.block_size as usize;
-        for chunk in bytes.chunks_mut(batch) {
-            let count = (chunk.len() / block_size) as u16;
-            let (cdb, length) = rw_cdb(false, lba, count);
-            let processed = self.command(|bot, lun| bot.execute(lun, &cdb[..length], Data::In(&mut *chunk)))?;
-            if processed != chunk.len() {
-                return Err(DeviceError::Io);
+        self.read_buffer.try_reserve_exact(bytes.len().saturating_sub(self.read_buffer.len()))
+            .map_err(|_| DeviceError::Io)?;
+        let mut staged = core::mem::take(&mut self.read_buffer);
+        staged.resize(bytes.len(), 0);
+        let result = (|| {
+            for chunk in staged.chunks_mut(batch) {
+                let count = (chunk.len() / block_size) as u16;
+                let (cdb, length) = rw_cdb(false, lba, count);
+                let processed = self.command(|bot, lun| bot.execute(lun, &cdb[..length], Data::In(&mut *chunk)))?;
+                if processed != chunk.len() {
+                    return Err(DeviceError::Io);
+                }
+                lba += u64::from(count);
             }
-            lba += u64::from(count);
+            Ok(())
+        })();
+        if result.is_ok() {
+            bytes.copy_from_slice(&staged);
         }
-        Ok(())
+        self.read_buffer = staged;
+        result
     }
 
     fn write(&mut self, mut lba: u64, bytes: &[u8]) -> Result<(), DeviceError> {
@@ -217,12 +231,16 @@ impl<T: BulkTransport> BlockDevice for ScsiDisk<T> {
         }
         let batch = self.block_range(lba, bytes.len())?;
         let block_size = self.info.block_size as usize;
+        let first = lba;
         for chunk in bytes.chunks(batch) {
             let count = (chunk.len() / block_size) as u16;
             let (cdb, length) = rw_cdb(true, lba, count);
-            let processed = self.command(|bot, lun| bot.execute(lun, &cdb[..length], Data::Out(chunk)))?;
-            if processed != chunk.len() {
-                return Err(DeviceError::Io);
+            let processed = self.command(|bot, lun| bot.execute(lun, &cdb[..length], Data::Out(chunk)));
+            if processed != Ok(chunk.len()) {
+                return Err(DeviceError::IncompleteWrite {
+                    written: lba - first,
+                    uncertain: u64::from(count),
+                });
             }
             lba += u64::from(count);
         }

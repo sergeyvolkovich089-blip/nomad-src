@@ -22,4 +22,22 @@ int invol(struct pad *out, int argc, char **argv);
 int pst(struct pad *out, int argc, char **argv);
 int devtree(struct pad *out, int argc, char **argv);
 
+int part(struct pad *out, int argc, char **argv);
+int df(struct pad *out, int argc, char **argv);
+int uptime(struct pad *out, int argc, char **argv);
+int nomad_free(struct pad *out, int argc, char **argv);
+int logread(struct pad *out, int argc, char **argv);
+int nomad_stat(struct pad *out, int argc, char **argv);
+int head(struct pad *out, int argc, char **argv);
+int tail(struct pad *out, int argc, char **argv);
+int grep(struct pad *out, int argc, char **argv);
+int wc(struct pad *out, int argc, char **argv);
+int hexdump(struct pad *out, int argc, char **argv);
+int netstat(struct pad *out, int argc, char **argv);
+int resolve(struct pad *out, int argc, char **argv);
+int tcpcheck(struct pad *out, int argc, char **argv);
+int find(struct pad *out, int argc, char **argv);
+int du(struct pad *out, int argc, char **argv);
+int sha256sum(struct pad *out, int argc, char **argv);
+
 #endif
