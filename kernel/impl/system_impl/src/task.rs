@@ -657,6 +657,19 @@ impl<'a, A: Arch> Syscall<'a, A> {
             .nt
             .interrupt_for_kick(self.reg, tid, crate::abi::SLEEP_INTR_BADGE, ctx.cpu, queue)
             .map_err(SysError::Registry)?;
+        // PLAN 5.3 (2026-12-12): a RUNNING target on another CPU would
+        // otherwise wait for that CPU's next tick to deliver the kick —
+        // the wake IPI forces its dispatcher pass now (the WakeDrain
+        // handler checks the current task's pending kick).
+        let mut far_home = None;
+        let _ = self.reg.update_task(tid, |rec| {
+            if matches!(rec.task.state, TaskState::Running) && rec.home != ctx.cpu {
+                far_home = Some(rec.home);
+            }
+        });
+        if let Some(home) = far_home {
+            self.nt.kick_cpu(home);
+        }
         Ok(usize::from(woke.is_some()))
     }
 

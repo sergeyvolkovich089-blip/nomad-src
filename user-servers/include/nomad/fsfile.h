@@ -25,6 +25,9 @@
 #define NM_FS_OP_READDIR  UINT64_C(8)   /* handle, cookie -> bytes, next cookie */
 #define NM_FS_OP_CREATE   UINT64_C(9)   /* dir handle, kind, frame: name -> handle */
 #define NM_FS_OP_REMOVE   UINT64_C(10)  /* handle (retired by the call) */
+#define NM_FS_OP_MOUNT    UINT64_C(22)  /* dir handle, frame: absolute target path (session namespace) */
+#define NM_FS_OP_UMOUNT   UINT64_C(23)  /* frame: absolute target path (own bindings only) */
+#define NM_FS_OP_LINK     UINT64_C(24)  /* file handle, dir handle, frame: name (same backing; E_XDEV across) */
 #define NM_FS_OP_WRITE_BUF UINT64_C(13) /* handle, offset, frame: u64 count + data */
 #define NM_FS_OP_RENAME   UINT64_C(152) /* old dir, new dir, frame: old NUL new NUL */
 #define NM_FS_OP_TRUNCATE UINT64_C(154) /* handle, length */

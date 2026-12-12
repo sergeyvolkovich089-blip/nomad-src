@@ -4,6 +4,7 @@
  * the POSIX half; numbers as on Linux, which libposix uses too. */
 #include_next <signal.h>
 #include <sys/types.h>
+#include <setjmp.h>
 
 #define SIGHUP 1
 #define SIGQUIT 3
@@ -24,12 +25,46 @@
 #define NSIG 32
 
 typedef unsigned long sigset_t;
+
+/* siginfo_t (B.3 SA_SIGINFO): musl's x86-64 layout — 128 bytes, the
+ * payload union at offset 16 (si_pid/si_uid for kill, si_addr for a
+ * fault). libposix fills si_signo/si_code and the fault address. */
+typedef struct {
+    int si_signo;
+    int si_errno;
+    int si_code;
+    int __pad0;
+    union {
+        char __pad[112];
+        struct { int si_pid; int si_uid; } _kill;
+        struct { void *si_addr; } _sigfault;
+    } _sifields;
+} siginfo_t;
+#define si_pid _sifields._kill.si_pid
+#define si_uid _sifields._kill.si_uid
+#define si_addr _sifields._sigfault.si_addr
+#define SI_USER 0
+#define SEGV_MAPERR 1
+#define SEGV_ACCERR 2
+
 struct sigaction {
-    void (*sa_handler)(int);
+    union {
+        void (*sa_handler)(int);
+        void (*sa_sigaction)(int, siginfo_t *, void *);
+    } __sa_handler;
     sigset_t sa_mask;
     int sa_flags;
 };
+#define sa_handler __sa_handler.sa_handler
+#define sa_sigaction __sa_handler.sa_sigaction
+
+#define SA_NOCLDSTOP 1
+#define SA_NOCLDWAIT 2
+#define SA_SIGINFO 4
+#define SA_ONSTACK 0x08000000
 #define SA_RESTART 0x10000000
+#define SA_NODEFER 0x40000000
+#define SA_RESETHAND 0x80000000
 #define SIG_BLOCK 0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
@@ -42,4 +77,16 @@ int sigaddset(sigset_t *set, int sig);
 int sigdelset(sigset_t *set, int sig);
 int sigismember(const sigset_t *set, int sig);
 int kill(pid_t pid, int sig);
+
+/* sigsetjmp/siglongjmp (B.3): setjmp/longjmp plus the broker's signal
+ * mask — a handler that long-jumps out restores the saved mask (the
+ * broker's own restore never ran). savemask != 0 saves it. */
+typedef struct {
+    jmp_buf __jb;
+    unsigned long __mask;
+    int __saved;
+} __sigjmp_buf;
+typedef __sigjmp_buf sigjmp_buf[1];
+int sigsetjmp(sigjmp_buf env, int savemask);
+void siglongjmp(sigjmp_buf env, int val);
 #endif

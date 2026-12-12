@@ -645,7 +645,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// The router's own half (the wrapper above carries the CLOEXEC
     /// bit to the per-fd set).
     fn open_routed(&mut self, path: &str, flags: i32, creat_mode: u32) -> Result<i32, Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) {
             return self.open_dev(&resolved.abs, flags);
         }
@@ -735,8 +735,17 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     };
                     let _ = self.vfs.close(handle);
                     let (parent, _) = path::split_parent(abs)?;
-                    let base = if target.starts_with('/') { "/".to_string() } else { parent };
-                    let resolved = path::resolve(&target, &base)?;
+                    // A `..`-bearing body pops the PHYSICAL stack: the
+                    // link's parent must be walked to its real word
+                    // first (a lexical parent could hide links).
+                    let base = if target.starts_with('/') {
+                        "/".to_string()
+                    } else if target.split('/').any(|c| c == "..") {
+                        self.resolve_physical(&parent, "/", true)?.abs
+                    } else {
+                        parent
+                    };
+                    let resolved = self.resolve_from(&target, &base, false)?;
                     return self.open_core(&resolved.abs, flags, hops + 1, creat_mode);
                 }
                 Ok((handle, st))
@@ -795,6 +804,186 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Err(e.errno())
             }
         }
+    }
+
+    // -- the physical path resolution (B.1, 2026-12-12) -----------------
+
+    /// The path resolution's POSIX half: the dispatcher every path
+    /// entry rides. The lexical rule is exact whenever the path
+    /// carries no `..` (the server follows intermediate links inside
+    /// one step), and it owns the router's trees (`/dev`, `/proc`) and
+    /// remote authorities outright; a `..` after a symlinked component
+    /// needs the PHYSICAL walk — `..` must pop the directory the walk
+    /// actually stands in, not the lexical spelling.
+    fn resolve(&mut self, path: &str, follow_final: bool) -> Result<path::Resolved, Errno> {
+        let cwd = self.cwd.clone();
+        self.resolve_from(path, &cwd, follow_final)
+    }
+
+    /// [`resolve`](Self::resolve) against an explicit base (the
+    /// trailing-symlink follow's own word: the link's parent).
+    fn resolve_from(
+        &mut self,
+        path: &str,
+        base: &str,
+        follow_final: bool,
+    ) -> Result<path::Resolved, Errno> {
+        let lex = path::resolve(path, base)?;
+        let dotdot = path.split('/').any(|c| c == "..");
+        let first = lex.abs.split('/').find(|c| !c.is_empty()).unwrap_or("");
+        if !dotdot || Self::is_dev(&lex.abs) || Self::is_proc(&lex.abs) || first.contains(':') {
+            return Ok(lex);
+        }
+        self.resolve_physical(path, base, follow_final)
+    }
+
+    /// The component-by-component physical resolver: every step rides
+    /// `vfs.walk`, intermediate symlinks follow their bodies (bounded
+    /// by [`SYMLOOP_MAX`] → `ELOOP`), `..` pops the PHYSICAL stack.
+    /// `follow_final` — the trailing symlink follows (chdir/realpath)
+    /// or stays named (open/unlink/link's own rule; the caller's
+    /// open-time follow owns it). A link INTO the router's trees or a
+    /// remote authority falls back to the lexical rule for the whole
+    /// remaining tail (those trees are the client's own, exact there).
+    fn resolve_physical(
+        &mut self,
+        path: &str,
+        base: &str,
+        follow_final: bool,
+    ) -> Result<path::Resolved, Errno> {
+        if path.is_empty() {
+            return Err(Errno::InVal);
+        }
+        if path.len() >= path::PATH_MAX || base.len() >= path::PATH_MAX {
+            return Err(Errno::NameTooLong);
+        }
+        let absolute = path.starts_with('/');
+        let anchor = if absolute { path } else { base };
+        let double_slash = anchor.starts_with("//") && !anchor.starts_with("///");
+        let mut stack: Vec<String> = if absolute {
+            Vec::new()
+        } else {
+            base.split('/').filter(|c| !c.is_empty()).map(|c| c.to_string()).collect()
+        };
+        let mut work: Vec<String> =
+            path.split('/').filter(|c| !c.is_empty()).map(|c| c.to_string()).collect();
+        let joined = |stack: &Vec<String>| -> String {
+            let mut s = if double_slash { String::from("/") } else { String::new() };
+            for c in stack {
+                s.push('/');
+                s.push_str(c);
+            }
+            if stack.is_empty() {
+                s.push('/');
+            }
+            s
+        };
+        let (mut dir, _) = self.open_core(&joined(&stack), O_RDONLY | O_DIRECTORY, 0, 0)?;
+        let mut follows = 0usize;
+        let mut i = 0usize;
+        // A lexical-tail override (the link into the router's trees).
+        let mut override_abs: Option<String> = None;
+        let verdict: Result<(), Errno> = 'walk: loop {
+            if i >= work.len() {
+                break 'walk Ok(());
+            }
+            let comp = work[i].clone();
+            let last = i == work.len() - 1;
+            if comp == "." {
+                i += 1;
+                continue;
+            }
+            if comp == ".." {
+                // A remote authority is the floor of its path (the
+                // lexical rule's own guard).
+                if stack.len() != 1 || !stack[0].contains(':') {
+                    stack.pop();
+                }
+                let _ = self.vfs.close(dir);
+                match self.open_core(&joined(&stack), O_RDONLY | O_DIRECTORY, 0, 0) {
+                    Ok((h, _)) => dir = h,
+                    Err(e) => break 'walk Err(e),
+                }
+                i += 1;
+                continue;
+            }
+            if comp.len() > path::NAME_MAX {
+                break 'walk Err(Errno::NameTooLong);
+            }
+            let (h, st) = match self.vfs.walk(dir, &comp) {
+                Ok(v) => v,
+                Err(e) => break 'walk Err(e.errno()),
+            };
+            if st.kind == fs::FS_KIND_SYMLINK && (!last || follow_final) {
+                follows += 1;
+                if follows > SYMLOOP_MAX {
+                    let _ = self.vfs.close(h);
+                    break 'walk Err(Errno::Loop);
+                }
+                let target = match self.vfs.readlink(h) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = self.vfs.close(h);
+                        break 'walk Err(e.errno());
+                    }
+                };
+                let _ = self.vfs.close(h);
+                let rest = work[i + 1..].join("/");
+                let tail =
+                    if rest.is_empty() { target.clone() } else { format!("{target}/{rest}") };
+                let joined_tail = if target.starts_with('/') {
+                    tail
+                } else {
+                    path::join(&joined(&stack), &tail)
+                };
+                if let Ok(lex) = path::resolve(&joined_tail, "/") {
+                    let first = lex.abs.split('/').find(|c| !c.is_empty()).unwrap_or("");
+                    if Self::is_dev(&lex.abs) || Self::is_proc(&lex.abs) || first.contains(':') {
+                        override_abs = Some(lex.abs);
+                        break 'walk Ok(());
+                    }
+                }
+                let mut comps: Vec<String> = target
+                    .split('/')
+                    .filter(|c| !c.is_empty())
+                    .map(|c| c.to_string())
+                    .collect();
+                if target.starts_with('/') {
+                    let _ = self.vfs.close(dir);
+                    stack.clear();
+                    match self.open_core("/", O_RDONLY | O_DIRECTORY, 0, 0) {
+                        Ok((h2, _)) => dir = h2,
+                        Err(e) => break 'walk Err(e),
+                    }
+                }
+                comps.extend(work[i + 1..].iter().cloned());
+                work = comps;
+                i = 0;
+                continue;
+            }
+            if st.kind == fs::FS_KIND_DIR {
+                let _ = self.vfs.close(dir);
+                dir = h;
+                stack.push(comp);
+                i += 1;
+                continue;
+            }
+            // A file (or the named final link): the walk ends here —
+            // through a file there is no step.
+            let _ = self.vfs.close(h);
+            if !last {
+                break 'walk Err(Errno::NotDir);
+            }
+            stack.push(comp);
+            i += 1;
+        };
+        let _ = self.vfs.close(dir);
+        verdict?;
+        let abs = override_abs.unwrap_or_else(|| joined(&stack));
+        if abs.len() >= path::PATH_MAX {
+            return Err(Errno::NameTooLong);
+        }
+        Ok(path::Resolved { abs })
     }
 
     // -- close ----------------------------------------------------------
@@ -1178,7 +1367,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     return Err(Errno::Io);
                 };
                 let n = if d.kind == crate::netsock::FS_KIND_STREAM {
-                    self.socks.stream_send(d.handle, data, net)?
+                    match self.socks.stream_send(d.handle, data, net)? {
+                        // The lane's buffer is full: would block.
+                        0 if !data.is_empty() => return Err(Errno::Again),
+                        n => n,
+                    }
                 } else {
                     self.socks.send(d.handle, data, net)?
                 };
@@ -1264,7 +1457,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// the synthetic trees answer their own rows. The trailing
     /// symlink is followed (POSIX's own stat word).
     pub fn stat(&mut self, path: &str, out: &mut Stat) -> Result<(), Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) {
             return self.stat_dev(&resolved.abs, out);
         }
@@ -1441,7 +1634,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// then one SETATTR narrows `mode & ~umask` (POSIX's own rule —
     /// the umask is the client's word, the server never sees it).
     pub fn mkdir_mode(&mut self, path: &str, mode: u32) -> Result<(), Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             return Err(Errno::RoFs);
         }
@@ -1476,7 +1669,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// survives every open handle (the server's unlink discipline).
     /// The synthetic trees refuse `EROFS`.
     pub fn unlink(&mut self, path: &str) -> Result<(), Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             return Err(Errno::RoFs);
         }
@@ -1493,7 +1686,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// a full one `ENOTEMPTY`, the root `EINVAL` at the split). The
     /// synthetic trees refuse `EROFS`.
     pub fn rmdir(&mut self, path: &str) -> Result<(), Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             return Err(Errno::RoFs);
         }
@@ -1510,8 +1703,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// answers the POSIX corner cases). The synthetic trees refuse
     /// `EROFS` on either end.
     pub fn rename(&mut self, old: &str, new: &str) -> Result<(), Errno> {
-        let old_resolved = path::resolve(old, &self.cwd)?;
-        let new_resolved = path::resolve(new, &self.cwd)?;
+        let old_resolved = self.resolve(old, false)?;
+        let new_resolved = self.resolve(new, false)?;
         if Self::is_dev(&old_resolved.abs)
             || Self::is_proc(&old_resolved.abs)
             || Self::is_dev(&new_resolved.abs)
@@ -1538,6 +1731,70 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         r
     }
 
+    /// `link(2)` (2026-12-12): a hard link. The source's final
+    /// component is named, not followed (Linux's own rule: a symlink
+    /// links itself); a directory source refuses `EPERM` (the client's
+    /// own check — the server's `FS_E_NOT_FILE` reads `EISDIR`), a
+    /// cross-volume pair `EXDEV` (the server's `FS_E_XDEV`), a backing
+    /// without links `ENOSYS`. The synthetic trees refuse `EROFS` on
+    /// either end.
+    pub fn link(&mut self, old: &str, new: &str) -> Result<(), Errno> {
+        let old_resolved = self.resolve(old, false)?;
+        let new_resolved = self.resolve(new, false)?;
+        if Self::is_dev(&old_resolved.abs)
+            || Self::is_proc(&old_resolved.abs)
+            || Self::is_dev(&new_resolved.abs)
+            || Self::is_proc(&new_resolved.abs)
+        {
+            return Err(Errno::RoFs);
+        }
+        let (file, kind) = self.node_of(&old_resolved.abs)?;
+        if kind == fs::FS_KIND_DIR {
+            let _ = self.vfs.close(file);
+            return Err(Errno::Perm);
+        }
+        let (parent, name) = path::split_parent(&new_resolved.abs)?;
+        let dir_r = self.open_core(&parent, O_RDONLY | O_DIRECTORY, 0, 0);
+        let r = match dir_r {
+            Ok((dir, _)) => {
+                let r = self.vfs.link(file, dir, &name).map_err(|e| e.errno());
+                let _ = self.vfs.close(dir);
+                r
+            }
+            Err(e) => Err(e),
+        };
+        let _ = self.vfs.close(file);
+        r
+    }
+
+    /// `mount(2)`'s bind half (2026-12-12): the directory `source`
+    /// binds over the existing directory `target` in the session's own
+    /// namespace (the box model's per-session tree — the first mount
+    /// copies it). The C shim speaks only `MS_BIND`; the synthetic
+    /// trees refuse `EROFS` as targets.
+    pub fn mount(&mut self, source: &str, target: &str) -> Result<(), Errno> {
+        let src = self.resolve(source, false)?;
+        let dst = self.resolve(target, true)?;
+        if Self::is_dev(&dst.abs) || Self::is_proc(&dst.abs) {
+            return Err(Errno::RoFs);
+        }
+        let (handle, st) = self.open_core(&src.abs, O_RDONLY | O_DIRECTORY, 0, 0)?;
+        let r = if st.kind != fs::FS_KIND_DIR {
+            Err(Errno::NotDir)
+        } else {
+            self.vfs.mount(handle, &dst.abs).map_err(|e| e.errno())
+        };
+        let _ = self.vfs.close(handle);
+        r
+    }
+
+    /// `umount(2)`: undo a bind of this session (`ENOENT` for a binding
+    /// it did not make, `EBUSY` while a handle lives through it).
+    pub fn umount(&mut self, target: &str) -> Result<(), Errno> {
+        let dst = self.resolve(target, false)?;
+        self.vfs.umount(&dst.abs).map_err(|e| e.errno())
+    }
+
     // -- v4: the attribute plane's POSIX row ----------------------------
     // chmod/chown/umask/utimensat/xattr — the whole metadata plane
     // POSIX.1-2017 names, over the seam's seven verbs. The synthetic
@@ -1557,7 +1814,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         syn: Errno,
         f: impl FnOnce(&mut V, u64) -> Result<R, VfsError>,
     ) -> Result<R, Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             return Err(syn);
         }
@@ -1621,7 +1878,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// openat plane carries). `flag`'s one defined bit:
     /// `AT_SYMLINK_NOFOLLOW`.
     pub fn fchmodat(&mut self, path: &str, mode: u32, flag: i32) -> Result<(), Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             return Err(Errno::RoFs);
         }
@@ -1656,7 +1913,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// the CWD's own world; the fd-argument form rides the openat
     /// plane's row). `flag`'s one defined bit: `AT_SYMLINK_NOFOLLOW`.
     pub fn fchownat(&mut self, path: &str, uid: i32, gid: i32, flag: i32) -> Result<(), Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             return Err(Errno::RoFs);
         }
@@ -1680,7 +1937,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         times: Option<[(i64, i64); 2]>,
         flag: i32,
     ) -> Result<(), Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             return Err(Errno::RoFs);
         }
@@ -1798,7 +2055,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// row; the synthetic trees' own answer — the empty list, the
     /// getter's word for a tree that carries none).
     pub fn listxattr(&mut self, path: &str) -> Result<Vec<String>, Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             return Ok(Vec::new());
         }
@@ -1807,7 +2064,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// `llistxattr(2)`: the link itself.
     pub fn llistxattr(&mut self, path: &str) -> Result<Vec<String>, Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             return Ok(Vec::new());
         }
@@ -1918,7 +2175,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// `lstat(2)`: the path's record WITHOUT following the trailing
     /// symlink (the link itself is the record — `S_IFLNK`).
     pub fn lstat(&mut self, path: &str, out: &mut Stat) -> Result<(), Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             // No symlinks in the synthetic trees: lstat = stat.
             return self.stat(path, out);
@@ -1938,7 +2195,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// intuitive order — the C shim spells the POSIX order itself).
     /// The synthetic trees refuse `EROFS`.
     pub fn symlink(&mut self, path: &str, target: &str) -> Result<(), Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             return Err(Errno::RoFs);
         }
@@ -1954,28 +2211,31 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     // -- chdir/getcwd -----------------------------------------------------
 
     /// `chdir(2)`: open the dir (the trailing symlink followed), set
-    /// the CWD to the resolved word. The synthetic dirs are dirs —
-    /// the router's trees are walkable, `cd /dev` is a word.
+    /// the CWD to the PHYSICAL word — a later `..` from it pops the
+    /// real stack, never a symlink's lexical spelling (B.1). The
+    /// synthetic dirs are dirs — the router's trees are walkable,
+    /// `cd /dev` is a word.
     pub fn chdir(&mut self, path: &str) -> Result<(), Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
-        if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
-            let rest_dev = Self::is_dev(&resolved.abs);
+        let lex = path::resolve(path, &self.cwd)?;
+        if Self::is_dev(&lex.abs) || Self::is_proc(&lex.abs) {
+            let rest_dev = Self::is_dev(&lex.abs);
             let is_dir_word = if rest_dev {
-                let rest =
-                    resolved.abs.strip_prefix("/dev").unwrap_or("").trim_start_matches('/');
+                let rest = lex.abs.strip_prefix("/dev").unwrap_or("").trim_start_matches('/');
                 let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
                 // The dirs are the root, `device`, and the vendor/
                 // device walk — the leaves and the aliases are nodes.
                 segs.is_empty() || (segs[0] == "device" && segs.len() < 4)
             } else {
-                ProcFs::is_dir(&resolved.abs)
+                ProcFs::is_dir(&lex.abs)
             };
             if !is_dir_word {
                 return Err(Errno::NotDir);
             }
-            self.cwd = resolved.abs;
+            self.cwd = lex.abs;
             return Ok(());
         }
+        let cwd = self.cwd.clone();
+        let resolved = self.resolve_physical(path, &cwd, true)?;
         let (handle, st) = self.open_core(&resolved.abs, O_RDONLY | O_DIRECTORY, 0, 0)?;
         let _ = self.vfs.close(handle);
         if st.kind != fs::FS_KIND_DIR {
@@ -2002,7 +2262,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// (POSIX's own word — the return is the copied count, never
     /// NUL-terminated). A non-link path refuses `EINVAL`.
     pub fn readlink(&mut self, path: &str, buf: &mut [u8]) -> Result<usize, Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
             return Err(Errno::InVal);
         }
@@ -2076,20 +2336,25 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if domain != crate::netsock::AF_INET {
             return Err(Errno::AfNoSup);
         }
-        if ty != crate::netsock::SOCK_DGRAM && ty != crate::netsock::SOCK_STREAM {
+        // B.2 (2026-12-12): the flag bits ride the type word —
+        // SOCK_NONBLOCK births the description O_NONBLOCK,
+        // SOCK_CLOEXEC the per-fd CLOEXEC set (musl's own values).
+        let flags = crate::netsock::SOCK_NONBLOCK | crate::netsock::SOCK_CLOEXEC;
+        let base = ty & !flags;
+        if base != crate::netsock::SOCK_DGRAM && base != crate::netsock::SOCK_STREAM {
             // The stream round landed: TCP rides srv-net's v3 wing
             // (smoltcp's own sockets — the dial/listen/accept/send/
             // recv row over the same seam). Anything else is still
             // nobody's word.
             return Err(Errno::NoSys);
         }
-        let stream = ty == crate::netsock::SOCK_STREAM;
-        let id = self.socks.alloc(stream);
+        let stream = base == crate::netsock::SOCK_STREAM;
+        let id = self.socks.alloc();
         match self.table.alloc(Description {
             handle: id,
             kind: if stream { crate::netsock::FS_KIND_STREAM } else { fs::FS_KIND_FILE },
             plane: Plane::Sock,
-            flags: O_RDWR,
+            flags: O_RDWR | if ty & crate::netsock::SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 },
             rdev: 0,
             cursor: 0,
             size: 0,
@@ -2098,7 +2363,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             readable: true,
             cookie: 0,
         }) {
-            Ok(fd) => Ok(fd as i32),
+            Ok(fd) => {
+                if ty & crate::netsock::SOCK_CLOEXEC != 0 {
+                    self.cloexec.insert(fd as i32);
+                }
+                Ok(fd as i32)
+            }
             Err(e) => {
                 if let Some(net) = self.planes.net() {
                     let _ = self.socks.close(id, net);
@@ -2106,6 +2376,51 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Err(e)
             }
         }
+    }
+
+    /// The fd's lane kind (B.2): `true` = a TCP stream slot. The C
+    /// connect row asks BEFORE the probe loop — a datagram dial needs
+    /// no handshake wait (the old mix-wall probe is gone).
+    pub fn sock_is_stream(&self, fd: i32) -> Result<bool, Errno> {
+        let d = self.table.get(fd as usize)?;
+        if d.plane != Plane::Sock {
+            return Err(Errno::NotSock);
+        }
+        Ok(d.kind == crate::netsock::FS_KIND_STREAM)
+    }
+
+    /// `shutdown(2)` (B.2): the local half-close (the wire has no FIN
+    /// word yet — SHUT_RD reads EOF, SHUT_WR sends EPIPE).
+    pub fn shutdown(&mut self, fd: i32, how: i32) -> Result<(), Errno> {
+        let d = self.table.get(fd as usize)?;
+        if d.plane != Plane::Sock {
+            return Err(Errno::NotSock);
+        }
+        self.socks.shutdown(d.handle, how)
+    }
+
+    /// `getsockopt(SO_ERROR)` (B.2): take and clear the pending error.
+    pub fn sock_error(&mut self, fd: i32) -> Result<i32, Errno> {
+        let d = self.table.get(fd as usize)?;
+        if d.plane != Plane::Sock {
+            return Err(Errno::NotSock);
+        }
+        self.socks.take_error(d.handle)
+    }
+
+    /// Starts an A lookup over the network service.
+    pub fn dns_start(&mut self, name: &str) -> Result<u64, Errno> {
+        self.planes.net().ok_or(Errno::Io)?.dns_start(name)
+    }
+
+    /// The lookup's answer (`EAGAIN` while pending).
+    pub fn dns_poll(&mut self, query: u64) -> Result<[u8; 4], Errno> {
+        self.planes.net().ok_or(Errno::Io)?.dns_poll(query)
+    }
+
+    /// Shifts this process's ephemeral ports.
+    pub fn salt_ports(&mut self, salt: u64) {
+        self.socks.salt = salt;
     }
 
     /// `connect(2)`: the dial word — a datagram lane DIALs aimed, a
@@ -2563,10 +2878,29 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     }
 
     /// A hardware fault as a signal (PLAN 5.3, the thread upcall's own
-    /// word): delivered at once through the broker. See
+    /// word): delivered at once through the broker. `code`/`addr` feed
+    /// the `SA_SIGINFO` handler's `siginfo_t` (B.3). See
     /// [`crate::signal::FaultOutcome`].
-    pub fn fault_signal(&mut self, sig: i32) -> crate::signal::FaultOutcome {
-        self.signals.deliver_fault(sig)
+    pub fn fault_signal(&mut self, sig: i32, code: i32, addr: u64) -> crate::signal::FaultOutcome {
+        self.signals.deliver_fault(sig, code, addr)
+    }
+
+    /// `SA_RESTART`'s hint (B.3, 2026-12-12): take and clear — the data
+    /// rows read it on `EINTR` to decide restart-vs-return.
+    pub fn take_restart(&mut self) -> bool {
+        self.signals.take_restart()
+    }
+
+    /// `sigsetjmp`'s mask save (B.3): the current blocked word.
+    pub fn sigmask_save(&self) -> u32 {
+        self.signals.blocked_set().bits()
+    }
+
+    /// `siglongjmp`'s mask restore (B.3): the saved blocked word back
+    /// before the jump (a long-jumped handler skipped the broker's own
+    /// restore).
+    pub fn sigmask_restore(&mut self, bits: u32) {
+        self.signals.restore_mask(bits);
     }
 
     /// The explicit poll point — a program's own pump word (the same
@@ -2670,8 +3004,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 return Err(Errno::Intr);
             }
             // A default-terminative signal exits inside poll_gate
-            // (never returns); the cadence is the sleeper's own.
-            self.planes.sleeper().sleep_ms(1)?;
+            // (never returns). B.3 (2026-12-12): the door-aware park —
+            // a landing signal wakes it at once; the 20 ms is only the
+            // idle re-check cadence, never a busy spin.
+            self.planes.sleeper().wait_door_ms(20)?;
         }
     }
 
@@ -2877,7 +3213,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// claimed stream, a `/proc` node, a `/dev` directory) refuses
     /// `ENOSYS` — the honest boundary word, never a silent drop.
     fn open_detached(&mut self, path: &str, flags: i32) -> Result<crate::task::FdRow, Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         let abs = resolved.abs;
         // The gate BEFORE the open (a claimed stream's session and a
         // /proc row's registry id are side effects an open-then-refuse
@@ -3343,29 +3679,19 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         crate::conf::setrlimit(res, new)
     }
 
-    /// `realpath(3)`: the lexically-resolved absolute word, verified
-    /// EXISTENT (the trailing symlink follows through `open_core`;
-    /// the text of an intermediate symlink's target is not
-    /// reconstructed — the resolve module's §3 divergence, said
-    /// plainly here). `ERANGE` when the buffer cannot hold it.
+    /// `realpath(3)`: the PHYSICALLY-resolved absolute word (B.1,
+    /// 2026-12-12): every component walked, every symlink followed,
+    /// `..` against the real stack — existence verified by the walk
+    /// itself. The router's trees answer their lexical word (they are
+    /// what they are). `ERANGE` when the buffer cannot hold it.
     pub fn realpath(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
-        let abs = resolved.abs;
-        let exists = if Self::is_dev(&abs) || Self::is_proc(&abs) {
-            // The synthetic trees are what they are.
-            true
+        let lex = path::resolve(path, &self.cwd)?;
+        let abs = if Self::is_dev(&lex.abs) || Self::is_proc(&lex.abs) {
+            lex.abs
         } else {
-            match self.open_core(&abs, O_RDONLY, 0, 0) {
-                Ok((handle, _)) => {
-                    let _ = self.vfs.close(handle);
-                    true
-                }
-                Err(_) => false,
-            }
+            let cwd = self.cwd.clone();
+            self.resolve_physical(path, &cwd, true)?.abs
         };
-        if !exists {
-            return Err(Errno::NoEnt);
-        }
         if out.len() < abs.len() + 1 {
             return Err(Errno::Range);
         }
@@ -3453,7 +3779,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// One listing, whole (the readdir loop the C world's `readdir`
     /// runs — exposed for the Rust surface and the tests).
     pub fn listdir(&mut self, path: &str) -> Result<Vec<DirEntry>, Errno> {
-        let resolved = path::resolve(path, &self.cwd)?;
+        let resolved = self.resolve(path, false)?;
         if Self::is_dev(&resolved.abs) {
             return Ok(self.synth_listing(&resolved.abs));
         }

@@ -24,7 +24,7 @@ const CLUSTERS: u16 = @intCast(PART_SECTORS - RESERVED - FAT_SECTORS - ROOT_SECT
 const RESERVED: u32 = 1;
 
 // GUID'ы (GPT, mixed-endian).
-const ESP_TYPE_GUID = [_]u8{ 0x28, 0x73, 0xA1, 0xC2, 0x1F, 0x11, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B };
+const ESP_TYPE_GUID = [_]u8{ 0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B };
 const PART_GUID = [_]u8{ 0x4E, 0x4F, 0x4D, 0x41, 0x44, 0x00, 0x11, 0xD2, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B }; // "NOMA"...
 const DISK_GUID = [_]u8{ 0x6E, 0x6F, 0x6D, 0x61, 0x64, 0x2D, 0x65, 0x73, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
 
@@ -77,6 +77,14 @@ fn dirEntry(out: []u8, off: usize, nm83: *const [11]u8, attr: u8, cluster: u16, 
     @memset(out[off + 12 .. off + 26], 0);
     put(u16, out, off + 26, cluster);
     put(u32, out, off + 28, size);
+}
+
+/// Обязательные «.» и «..» в начале подкаталога (родитель-корень — 0).
+/// Без них Linux считает каталог битым, а драйвер прошивки вправе не
+/// найти в нём файлы.
+fn dotEntries(part: []u8, dir: u16, parent: u16) void {
+    dirEntry(part, clusterOff(dir), ".          ", 0x10, dir, 0);
+    dirEntry(part, clusterOff(dir) + 32, "..         ", 0x10, parent, 0);
 }
 
 fn name83(buf: *[11]u8, base: *const [8]u8, ext: *const [3]u8) void {
@@ -141,21 +149,28 @@ pub fn buildPartition(part: []u8, efi: []const u8, kernel: []const u8, init: []c
     name83(&nm, "NOMAD   ", "   ");
     dirEntry(part, root_off + 32, &nm, 0x10, nomad_dir, 0);
 
+    // Метка тома — та же, что в загрузочном секторе.
+    dirEntry(part, root_off + 64, "NOMAD ESP  ", 0x08, 0, 0);
+
+    dotEntries(part, efi_dir, 0);
+    dotEntries(part, boot_dir, efi_dir);
+    dotEntries(part, nomad_dir, 0);
+
     // /efi: BOOT; /efi/boot: BOOTX64 EFI
     name83(&nm, "BOOT    ", "   ");
-    dirEntry(part, clusterOff(efi_dir), &nm, 0x10, boot_dir, 0);
+    dirEntry(part, clusterOff(efi_dir) + 64, &nm, 0x10, boot_dir, 0);
     name83(&nm, "BOOTX64 ", "EFI");
-    dirEntry(part, clusterOff(boot_dir), &nm, 0x20, bootx64, @intCast(efi.len));
+    dirEntry(part, clusterOff(boot_dir) + 64, &nm, 0x20, bootx64, @intCast(efi.len));
 
     // /nomad: KERNEL ELF, INIT ELF
     name83(&nm, "KERNEL  ", "ELF");
-    dirEntry(part, clusterOff(nomad_dir), &nm, 0x20, kernel_cl, @intCast(kernel.len));
+    dirEntry(part, clusterOff(nomad_dir) + 64, &nm, 0x20, kernel_cl, @intCast(kernel.len));
     name83(&nm, "INIT    ", "ELF");
-    dirEntry(part, clusterOff(nomad_dir) + 32, &nm, 0x20, initf_cl, @intCast(init.len));
+    dirEntry(part, clusterOff(nomad_dir) + 96, &nm, 0x20, initf_cl, @intCast(init.len));
     if (pack) |p| {
         // Boot pack (core/bootpak.zig): все серверы init'а одним файлом.
         name83(&nm, "BOOT    ", "PAK");
-        dirEntry(part, clusterOff(nomad_dir) + 64, &nm, 0x20, pack_cl, @intCast(p.len));
+        dirEntry(part, clusterOff(nomad_dir) + 128, &nm, 0x20, pack_cl, @intCast(p.len));
     }
 
     // FAT-записи каталогов проставлены (addDirCluster).
@@ -426,10 +441,16 @@ test "mkimage: GPT/BPB/каталоги/FAT-цепочка" {
     // Порядок кластеров: efi_dir=2, boot_dir=3, nomad_dir=4, bootx64=5.
     const efi_cluster = std.mem.readInt(u16, root[26..28], .little);
     try std.testing.expectEqual(@as(u16, 2), efi_cluster);
-    const boot_entry = part[clusterOff(efi_cluster)..][0..32];
+    // «.» на себя, «..» на родителя (корень — 0): без них каталог битый.
+    const dots = part[clusterOff(efi_cluster)..][0..64];
+    try std.testing.expectEqualStrings(".          ", dots[0..11]);
+    try std.testing.expectEqual(efi_cluster, std.mem.readInt(u16, dots[26..28], .little));
+    try std.testing.expectEqualStrings("..         ", dots[32..43]);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, dots[58..60], .little));
+    const boot_entry = part[clusterOff(efi_cluster) + 64 ..][0..32];
     try std.testing.expectEqualStrings("BOOT       ", boot_entry[0..11]);
     const boot_cluster = std.mem.readInt(u16, boot_entry[26..28], .little);
-    const bx_entry = part[clusterOff(boot_cluster)..][0..32];
+    const bx_entry = part[clusterOff(boot_cluster) + 64 ..][0..32];
     try std.testing.expectEqualStrings("BOOTX64 EFI", bx_entry[0..11]);
     // FAT-цепочка: кластер 5 -> 6 -> FFFF (700Б = 2 кластера).
     const fat: []const u16 = @as([*]const u16, @ptrCast(@alignCast(part.ptr + RESERVED * SECTOR)))[0 .. CLUSTERS + 2];
@@ -449,7 +470,7 @@ test "mkimage: boot pack ложится третьим файлом /nomad" {
     const part = disk[PART_START_LBA * SECTOR ..][0 .. PART_SECTORS * SECTOR];
     const root = part[(RESERVED + FAT_SECTORS) * SECTOR ..][0..SECTOR];
     const nomad_cluster = std.mem.readInt(u16, root[32 + 26 ..][0..2], .little);
-    const e = part[clusterOff(nomad_cluster) + 64 ..][0..32];
+    const e = part[clusterOff(nomad_cluster) + 128 ..][0..32];
     try std.testing.expectEqualStrings("BOOT    PAK", e[0..11]);
     try std.testing.expectEqual(@as(u32, 1500), std.mem.readInt(u32, e[28..32], .little));
     const first = std.mem.readInt(u16, e[26..28], .little);

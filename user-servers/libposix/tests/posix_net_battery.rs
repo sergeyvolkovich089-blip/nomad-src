@@ -157,7 +157,7 @@ impl NetPlane for StreamNet {
 fn the_stream_connect_probe() {
     let mut t = SockTable::new();
     let mut net = StreamNet::default();
-    let s = t.alloc(true);
+    let s = t.alloc();
     // A lane-less slot: the probe refuses ENOTCONN.
     assert_eq!(t.stream_connected(s, &mut net), Err(Errno::NoTConn));
     // The dial: the probe answers still-connecting.
@@ -179,7 +179,7 @@ fn the_stream_connect_probe() {
 fn the_stream_listen_and_accept() {
     let mut t = SockTable::new();
     let mut net = StreamNet::default();
-    let s = t.alloc(true);
+    let s = t.alloc();
     // listen before bind: EINVAL (the door has no word).
     assert_eq!(t.stream_listen(s, &mut net), Err(Errno::InVal));
     // The bind's local word, then the listen's server word.
@@ -207,7 +207,7 @@ fn the_stream_listen_and_accept() {
 fn the_stream_send_recv_words() {
     let mut t = SockTable::new();
     let mut net = StreamNet::default();
-    let s = t.alloc(true);
+    let s = t.alloc();
     // A lane-less slot: ENOTCONN on both words.
     assert_eq!(t.stream_send(s, b"x", &mut net), Err(Errno::NoTConn));
     assert_eq!(t.stream_recv(s, &mut [0u8; 8], &mut net), Err(Errno::NoTConn));
@@ -233,7 +233,7 @@ fn the_stream_send_recv_words() {
 fn the_datagram_slots_ride_as_before() {
     let mut t = SockTable::new();
     let mut net = StreamNet::default();
-    let s = t.alloc(false);
+    let s = t.alloc();
     // The datagram row's own connect word rides the dial (the
     // established script — the fake's datagram answer).
     t.connect(s, [10, 0, 0, 1], 53, &mut net).unwrap();
@@ -244,4 +244,42 @@ fn the_datagram_slots_ride_as_before() {
     let _ = t.stream_connected(s, &mut net);
     // The peer word home.
     assert_eq!(t.peer(s).unwrap(), Some(([10, 0, 0, 1], 53)));
+}
+
+/// B.2 (2026-12-12): the local words — bind port 0's ephemeral assign
+/// (both lanes), shutdown's half-close bits, SO_ERROR's take-and-clear
+/// after the dead connect probe.
+#[test]
+fn the_local_half_close_and_error_words() {
+    let mut t = SockTable::new();
+    let mut net = StreamNet::default();
+    let s = t.alloc();
+    // bind port 0: the ephemeral word, readable back (stream lane).
+    t.bind_port(s, 0).unwrap();
+    assert!(t.bound(s).unwrap() >= 49152);
+    // The datagram bind's port 0 too.
+    let d = t.alloc();
+    t.bind(d, 0, &mut net).unwrap();
+    assert!(t.bound(d).unwrap() >= 49152);
+    // The dead probe lands in SO_ERROR; the take clears it.
+    t.stream_connect(s, [10, 0, 0, 1], 80, &mut net).unwrap();
+    let h = t.row_handle(s).unwrap();
+    net.lanes.get_mut(&h).unwrap().state = stream_state::CLOSED;
+    assert_eq!(t.stream_connected(s, &mut net), Err(Errno::ConnRefused));
+    assert_eq!(t.take_error(s).unwrap(), 111);
+    assert_eq!(t.take_error(s).unwrap(), 0);
+    // shutdown: SHUT_WR sends EPIPE, SHUT_RD reads EOF (datagram).
+    let d2 = t.alloc();
+    t.connect(d2, [10, 0, 0, 1], 53, &mut net).unwrap();
+    t.shutdown(d2, 1).unwrap();
+    assert_eq!(t.send(d2, b"x", &mut net), Err(Errno::Pipe));
+    assert_eq!(t.send_to(d2, [10, 0, 0, 1], 53, b"x", &mut net), Err(Errno::Pipe));
+    t.shutdown(d2, 0).unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!(t.recv(d2, &mut buf, &mut net).unwrap(), (0, [0; 4], 0));
+    assert_eq!(t.shutdown(d2, 9), Err(Errno::InVal));
+    // The stream lane's own bits.
+    t.shutdown(s, 2).unwrap();
+    assert_eq!(t.stream_send(s, b"x", &mut net), Err(Errno::Pipe));
+    assert_eq!(t.stream_recv(s, &mut buf, &mut net).unwrap(), 0);
 }

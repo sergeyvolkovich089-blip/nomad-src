@@ -74,6 +74,15 @@ pub unsafe extern "C" fn __nomad_link_startup(tranche_va: u64) -> i32 {
     let service = |tag: &[u8; 4]| {
         tranche.all(ROLE_SERVICE).find(|e| e.badge == brand(tag)).map_or(0, |e| e.handle as u64)
     };
+    // The network: the launcher's own door, or this app's badge of it
+    // (the process manager's grant).
+    let net = match service(b"nsrv") {
+        0 => tranche
+            .all(ROLE_SERVICE)
+            .find(|e| e.badge >> 48 == permabi::NET_APP_TAG as u64)
+            .map_or(0, |e| e.handle as u64),
+        h => h,
+    };
     let fs = service(b"fses");
     let (Some(pool), Some(as_cap)) = (tranche.first(ROLE_POOL), tranche.first(ROLE_SELF_AS)) else {
         return 0;
@@ -86,7 +95,7 @@ pub unsafe extern "C" fn __nomad_link_startup(tranche_va: u64) -> i32 {
     let rc = libposix::c::posix_init_full(
         fs,
         if has_terminal { 0 } else { service(b"devs") },
-        service(b"nsrv"),
+        net,
         service(b"psrv"),
         pool.handle as u64,
         as_cap.handle as u64,

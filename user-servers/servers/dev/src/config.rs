@@ -1,19 +1,13 @@
 //! The config channel: the module window's `VarTable` (the loader's
-//! flatten, read back through the shared v5 reader) → the manifest
-//! paths and the IRQ routing facts Dev installs at bring-up.
-//!
-//! The paths ride as `dev.manifest.N` string variables — dense
-//! indices from 0, the loader wrote them from the config — read until
-//! the first absent index. The manifest **content** is not the
-//! channel's business: the paths resolve through Dev's own FS client
-//! (`read_file`), so a channel naming a file the FS cannot serve
-//! refuses that one manifest and the rest install anyway.
+//! flatten, read back through the shared v5 reader) → the IRQ routing
+//! facts, brands and names Dev takes at bring-up. The drivers are not
+//! here: Dev finds them itself ([`crate::manifest::DRIVER_DIR`]).
 //!
 //! The routing facts ride as `dev.route.N` strings — the machine's
 //! INTx policy as data (the loader owns the ACPI/MADT knowledge on
 //! real hardware, the config states the smoke's map): one function,
 //! one pin, one GSI each. A line the parser cannot read is skipped —
-//! the same rule the manifest paths obey: a bad fact must not brick
+//! a bad fact must not brick
 //! the manager, the manifests that claim the missing route say so at
 //! spawn time.
 
@@ -22,18 +16,13 @@ use core::fmt::Write as _;
 use boot_protocol::vars::VarWindow;
 use crate::manifest::RouteFact;
 
-/// The indexed-path prefix (the config's vocabulary; the `dev.*`
-/// namespace names Dev's own channel facts).
-pub const DEV_MANIFEST_PREFIX: &str = "dev.manifest.";
-
 /// The indexed routing-fact prefix (`bb:dd.f:pin:gsi` values).
 pub const DEV_ROUTE_PREFIX: &str = "dev.route.";
 
 /// The DEV_LOAD door's brand gate: the one brand (a u64 fact) that may
 /// install manifests at runtime — Init's. Absent — the shut door (a
 /// machine whose policy has not been stated installs nothing at
-/// runtime; the boot channel's `dev.manifest.N` installs are the
-/// config's own, not this door's).
+/// runtime; the images of the driver directory are not this door's).
 pub const DEV_LOAD_BRAND: &str = "dev.load.brand";
 
 /// The CLAIM door's brand-table prefix (`dev.claim.brand.N`, u64
@@ -53,14 +42,21 @@ pub const DEV_RELEASE_BRAND_PREFIX: &str = "dev.release.brand";
 /// kill path alone, today's behavior); the word is the opt-in.
 pub const DEV_DRAIN_DEADLINE_MS: &str = "dev.drain.deadline_ms";
 
-/// The scheduled re-walk's period (`dev.rewalk.ms`, a u64 fact, C3):
-/// a periodic bus scan — arrivals table `Present` (never claimable:
-/// the loader's grant map is a boot fact), departures leave with a
-/// ledger event. Absent/0 — off (the boot-only enumeration, today's
-/// behavior); the word is the opt-in (off by default for the same
-/// rendezvous reason the drain is: the timer's expiry SEND parks on
-/// the manager's endpoint until its next park).
+/// The re-walk's period (`dev.rewalk.ms`, a u64 fact): how often the PCI
+/// buses are looked over for devices plugged in or out. Absent/0 — off.
 pub const DEV_REWALK_MS: &str = "dev.rewalk.ms";
+
+/// The driver signing key (`dev.key.w0..w3`, the 32-byte Ed25519 public
+/// key as four little-endian words). Absent — no driver is admitted.
+pub fn driver_key(window: &VarWindow<'_>) -> Option<[u8; 32]> {
+    let mut key = [0u8; 32];
+    for (i, chunk) in key.chunks_exact_mut(8).enumerate() {
+        let mut name: heapless::String<16> = heapless::String::new();
+        let _ = core::write!(&mut name, "dev.key.w{i}");
+        chunk.copy_from_slice(&window.u64_var(boot_protocol::var_id(name.as_str())).ok()?.to_le_bytes());
+    }
+    Some(key)
+}
 
 /// The LOAD door's brand, when the config states one.
 pub fn load_brand(window: &VarWindow<'_>) -> Option<u64> {
@@ -113,33 +109,6 @@ pub fn release_brands<const N: usize>(window: &VarWindow<'_>) -> heapless::Vec<u
     brand_table::<N>(window, DEV_RELEASE_BRAND_PREFIX)
 }
 
-/// The manifest paths out of the config channel: `dev.manifest.N`
-/// until the first absent index (dense — the loader writes them that
-/// way; a gap stops the scan, a lying index is just absent).
-pub fn manifest_paths<'a, const N: usize>(window: &'a VarWindow<'a>) -> heapless::Vec<&'a str, N> {
-    let mut paths = heapless::Vec::new();
-    for index in 0.. {
-        let mut name: heapless::String<24> = heapless::String::new();
-        // SAFETY: none — the name is a small formatted constant.
-        let _ = core::write!(&mut name, "{DEV_MANIFEST_PREFIX}{index}");
-        match window.str_var(boot_protocol::var_id(name.as_str())) {
-            Ok(path) => {
-                if paths.push(path).is_err() {
-                    break; // the room the caller sized is the contract
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    paths
-}
-
-/// The configured names: `dev.alias.N` (the name, a string),
-/// `dev.alias.class.N` (the class word) and `dev.alias.index.N` (the
-/// instance index within the class), until the first absent name. A
-/// name whose class or index is missing is skipped. `console = stream
-/// instance 0` is three facts:
-/// `dev.alias.0="console"`, `dev.alias.class.0=1`, `dev.alias.index.0=0`.
 pub fn aliases<const N: usize>(window: &VarWindow<'_>) -> heapless::Vec<crate::registry::Alias, N> {
     let mut out = heapless::Vec::new();
     for index in 0.. {
@@ -321,19 +290,6 @@ mod tests {
     }
 
     #[test]
-    fn the_manifest_paths_read_in_index_order_until_the_gap() {
-        let window = window_of(&[
-            named("dev.manifest.0", "/pci-serial.drv"),
-            named("dev.manifest.1", "/ahci.drv"),
-            // A decoy from another namespace: never read.
-            named("timer.backend", "hpet"),
-        ]);
-        let w = VarWindow::open(&window).unwrap();
-        let paths = manifest_paths::<8>(&w);
-        assert_eq!(paths.as_slice(), &["/pci-serial.drv", "/ahci.drv"]);
-    }
-
-    #[test]
     fn the_routing_facts_parse_strict_and_skip_the_bad_lines() {
         let window = window_of(&[
             named("dev.route.0", "00:03.0:inta:19"),
@@ -357,7 +313,7 @@ mod tests {
         );
 
         // A channel without facts: no routes, no error.
-        let window = window_of(&[named("dev.manifest.0", "/a.drv")]);
+        let window = window_of(&[named("net.other", "/a.drv")]);
         let w = VarWindow::open(&window).unwrap();
         assert!(route_facts::<8>(&w).is_empty());
     }
@@ -378,30 +334,6 @@ mod tests {
         ] {
             assert_eq!(parse_fact(bad), None, "the shape {bad:?} refuses");
         }
-    }
-
-    #[test]
-    fn a_channel_without_manifests_is_empty_not_an_error() {
-        // The loader granted a window with no `dev.manifest.*` at all
-        // (a Dev config without sidecars): an empty install — the
-        // manager still serves DEV_LOAD.
-        let window = window_of(&[named("dev.other", "x")]);
-        let w = VarWindow::open(&window).unwrap();
-        assert!(manifest_paths::<8>(&w).is_empty());
-    }
-
-    #[test]
-    fn the_room_the_caller_sized_is_the_cap() {
-        let window = window_of(&[
-            named("dev.manifest.0", "/a.drv"),
-            named("dev.manifest.1", "/b.drv"),
-            named("dev.manifest.2", "/c.drv"),
-        ]);
-        let w = VarWindow::open(&window).unwrap();
-        // Two slots: the scan stops when the books fill (dense up to
-        // the caller's bound — never a silent drop past it).
-        let paths = manifest_paths::<2>(&w);
-        assert_eq!(paths.as_slice(), &["/a.drv", "/b.drv"]);
     }
 
     #[test]
@@ -427,7 +359,7 @@ mod tests {
 
         // A channel without tables: the doors stay shut / claimers-only
         // — an empty read, never an error.
-        let window = window_of(&[named("dev.manifest.0", "/a.drv")]);
+        let window = window_of(&[named("net.other", "/a.drv")]);
         let w = VarWindow::open(&window).unwrap();
         assert!(claim_brands::<8>(&w).is_empty());
         assert!(release_brands::<8>(&w).is_empty());

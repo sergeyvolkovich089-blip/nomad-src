@@ -10,7 +10,8 @@
  * 6-12 and statuses 8-13, v3 opcodes 150+ and status 14, v4 the
  * attribute plane at 162+, v5 the event plane at 176+, v6 the media
  * plane at 180+, v7 the handle budget (statuses 18-19, opcode 194), v8 the
- * utilities' media words (MEDIA_LIST 196, FSCK 198, the `fm` badge).
+ * utilities' media words (MEDIA_LIST 196, FSCK 198, the `fm` badge),
+ * v9 the cross-volume refusal (status 20, E_XDEV — LINK's EXDEV).
  * An older server answers a newer opcode with E_BAD_OPCODE; there is
  * no other negotiation.
  */
@@ -23,7 +24,7 @@
 extern "C" {
 #endif
 
-#define NM_FS_VERSION UINT64_C(8)
+#define NM_FS_VERSION UINT64_C(9)
 /*
  * The badge of the storage supervisor's FS sender: only it may use
  * the whole media plane.
@@ -153,6 +154,13 @@ extern "C" {
  * more until someone closes (POSIX ENFILE).
  */
 #define NM_FS_E_NFILE UINT64_C(19)
+/*
+ * The two handles live on different backings and the op needs one
+ * (a hard link across volumes — POSIX EXDEV). Distinct from
+ * E_UNSUPPORTED: the protocol and the backing both speak the op,
+ * only the pair of volumes refuses it.
+ */
+#define NM_FS_E_XDEV UINT64_C(20)
 
 /* Opcodes: stable, never renumbered. */
 /*

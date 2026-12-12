@@ -387,6 +387,11 @@ impl<'a> Ivhd<'a> {
             bytes: self.raw.get(hdr..).unwrap_or(&[]),
         }
     }
+
+    /// The DeviceIDs behind this IOMMU, as ranges with their settings.
+    pub fn device_ranges(&self) -> DeviceRangeIter<'a> {
+        DeviceRangeIter::new(self.devices())
+    }
 }
 
 /// I/O Virtualization Memory Definition block (IVMD, types 20h–22h,
@@ -409,6 +414,13 @@ pub struct Ivmd<'a> {
 }
 
 impl<'a> Ivmd<'a> {
+    /// Raw block type byte: `20h` all devices, `21h` one device, `22h`
+    /// a device range.
+    #[must_use]
+    pub fn type_byte(&self) -> u8 {
+        self.raw[0]
+    }
+
     /// Block type (`20h` all devices, `21h` specified device,
     /// `22h` device range).
     #[must_use]
@@ -613,6 +625,139 @@ impl DeviceEntry<'_> {
             _ => None,
         }
     }
+
+    /// DeviceID (DevIDb, bytes 5..7) of a 48h special-device entry: the
+    /// requester ID the IOAPIC/HPET uses for its interrupt messages. Bytes
+    /// 1..3 of a 48h entry are reserved, so [`DeviceEntry::device_id`]
+    /// does not name the device.
+    #[must_use]
+    pub fn special_device_id(&self) -> Option<u16> {
+        match self {
+            DeviceEntry::Long {
+                ty: DeviceType::Special,
+                payload,
+                ..
+            } => Some(u16::from_le_bytes([payload[1], payload[2]])),
+            _ => None,
+        }
+    }
+}
+
+/// Special device of a 48h entry (table 108, Variety).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SpecialDevice {
+    /// `01h` — IOAPIC; the handle is its IOAPIC ID.
+    IoApic(u8),
+    /// `02h` — HPET; the handle is its number.
+    Hpet(u8),
+    /// Any other variety, with its handle.
+    Other(u8, u8),
+}
+
+/// A run of DeviceIDs an IVHD puts behind its IOMMU, with what the
+/// firmware says about them. Ranges (03h/04h, 43h/04h, 47h/04h) and the
+/// "all devices" entry (01h) come out as one item each.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DeviceRange {
+    /// First DeviceID of the run.
+    pub first: u16,
+    /// Last DeviceID of the run (inclusive).
+    pub last: u16,
+    /// DTE setting byte (table 104).
+    pub setting: u8,
+    /// Requester ID the devices' requests arrive under (42h/43h).
+    pub alias: Option<u16>,
+    /// The device is an IOAPIC or HPET (48h).
+    pub special: Option<SpecialDevice>,
+}
+
+/// DTE setting bits (table 104) and where they land in a DTE.
+pub mod dte_setting {
+    /// INIT interrupts pass (DTE bit 184).
+    pub const INIT_PASS: u8 = 1 << 0;
+    /// ExtInt interrupts pass (DTE bit 185).
+    pub const EINT_PASS: u8 = 1 << 1;
+    /// NMI interrupts pass (DTE bit 186).
+    pub const NMI_PASS: u8 = 1 << 2;
+    /// SysMgt field, two bits (DTE bits 105:104).
+    pub const SYS_MGT: u8 = 0b11 << 4;
+    /// LINT0 interrupts pass (DTE bit 190).
+    pub const LINT0_PASS: u8 = 1 << 6;
+    /// LINT1 interrupts pass (DTE bit 191).
+    pub const LINT1_PASS: u8 = 1 << 7;
+
+    /// Bits of DTE quadword 1 (bits 127:64) for a setting byte.
+    #[must_use]
+    pub const fn q1_bits(setting: u8) -> u64 {
+        (((setting & SYS_MGT) >> 4) as u64) << (104 - 64)
+    }
+
+    /// Bits of DTE quadword 2 (bits 191:128) for a setting byte.
+    #[must_use]
+    pub const fn q2_bits(setting: u8) -> u64 {
+        let s = setting as u64;
+        (s & 0b111) << (184 - 128) | ((s >> 6) & 0b11) << (190 - 128)
+    }
+}
+
+/// Iterator turning device entries into [`DeviceRange`]s.
+#[derive(Debug, Clone)]
+pub struct DeviceRangeIter<'a> {
+    entries: DeviceEntryIter<'a>,
+    /// Open range: start, setting, alias.
+    open: Option<(u16, u8, Option<u16>)>,
+}
+
+impl<'a> DeviceRangeIter<'a> {
+    /// Ranges of the given device entries.
+    #[must_use]
+    pub fn new(entries: DeviceEntryIter<'a>) -> Self {
+        Self { entries, open: None }
+    }
+}
+
+impl Iterator for DeviceRangeIter<'_> {
+    type Item = DeviceRange;
+
+    fn next(&mut self) -> Option<DeviceRange> {
+        loop {
+            let entry = self.entries.next()?;
+            let id = entry.device_id().unwrap_or(0);
+            let setting = entry.dte_setting().unwrap_or(0);
+            let one = |alias, special| DeviceRange { first: id, last: id, setting, alias, special };
+            let ty = match &entry {
+                DeviceEntry::Short { ty, .. } | DeviceEntry::Long { ty, .. } | DeviceEntry::Variable { ty, .. } => *ty,
+            };
+            match ty {
+                DeviceType::All => {
+                    return Some(DeviceRange { first: 0, last: u16::MAX, setting, alias: None, special: None })
+                }
+                DeviceType::Select | DeviceType::ExtendedSelect | DeviceType::AcpiHid => return Some(one(None, None)),
+                DeviceType::AliasSelect => return Some(one(entry.source_id(), None)),
+                DeviceType::StartOfRange | DeviceType::ExtendedStartOfRange => self.open = Some((id, setting, None)),
+                DeviceType::AliasStartOfRange => self.open = Some((id, setting, entry.source_id())),
+                DeviceType::EndOfRange => {
+                    if let Some((first, setting, alias)) = self.open.take() {
+                        if first <= id {
+                            return Some(DeviceRange { first, last: id, setting, alias, special: None });
+                        }
+                    }
+                }
+                DeviceType::Special => {
+                    let (Some(dev), Some((handle, variety))) = (entry.special_device_id(), entry.special_handle()) else {
+                        continue;
+                    };
+                    let special = match variety {
+                        1 => SpecialDevice::IoApic(handle),
+                        2 => SpecialDevice::Hpet(handle),
+                        v => SpecialDevice::Other(v, handle),
+                    };
+                    return Some(DeviceRange { first: dev, last: dev, setting, alias: None, special: Some(special) });
+                }
+                DeviceType::Reserved(_) => {}
+            }
+        }
+    }
 }
 
 /// Iterator over device entries in an IVHD.
@@ -662,5 +807,59 @@ impl<'a> Iterator for DeviceEntryIter<'a> {
                 payload: [raw[4], raw[5], raw[6], raw[7]],
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern crate std;
+    use std::vec::Vec;
+
+    fn ranges(bytes: &[u8]) -> Vec<DeviceRange> {
+        DeviceRangeIter::new(DeviceEntryIter { bytes }).collect()
+    }
+
+    #[test]
+    fn device_ranges_cover_every_kind() {
+        let bytes = [
+            0x02, 0x08, 0x00, 0x00, // select 00:01.0
+            0x03, 0x00, 0x01, 0x40, // start 01:00.0, LINT0
+            0x04, 0xFF, 0x01, 0x00, // end 01:1f.7
+            0x42, 0x00, 0x03, 0x00, 0x00, 0xA0, 0x02, 0x00, // 03:00.0 as 02:14.0
+            0x43, 0x00, 0x04, 0x00, 0x00, 0x10, 0x00, 0x00, // 04:xx as 00:02.0
+            0x04, 0x07, 0x04, 0x00, // ... to 04:00.7
+            0x48, 0x00, 0x00, 0xD7, 0x21, 0xA0, 0x00, 0x01, // IOAPIC 0x21 at 00:14.0
+            0x48, 0x00, 0x00, 0x00, 0x00, 0xA2, 0x00, 0x02, // HPET 0 at 00:14.2
+        ];
+        let r = ranges(&bytes);
+        assert_eq!(r.len(), 6);
+        assert_eq!((r[5].first, r[5].special), (0xA2, Some(SpecialDevice::Hpet(0))));
+        assert_eq!(r[0], DeviceRange { first: 8, last: 8, setting: 0, alias: None, special: None });
+        assert_eq!((r[1].first, r[1].last, r[1].setting), (0x100, 0x1FF, 0x40));
+        assert_eq!((r[2].first, r[2].alias), (0x300, Some(0x2A0)));
+        assert_eq!((r[3].first, r[3].last, r[3].alias), (0x400, 0x407, Some(0x10)));
+        assert_eq!((r[4].first, r[4].special, r[4].setting), (0xA0, Some(SpecialDevice::IoApic(0x21)), 0xD7));
+    }
+
+    #[test]
+    fn special_entries_and_all() {
+        let bytes = [
+            0x01, 0x00, 0x00, 0x00, // all devices
+            0x48, 0x00, 0x00, 0x00, 0x00, 0xA2, 0x00, 0x02, // HPET 0 at 00:14.2
+        ];
+        let r = ranges(&bytes);
+        assert_eq!((r[0].first, r[0].last), (0, 0xFFFF));
+        assert_eq!((r[1].first, r[1].special), (0xA2, Some(SpecialDevice::Hpet(0))));
+    }
+
+    #[test]
+    fn dte_setting_bits_land_in_place() {
+        use dte_setting::*;
+        assert_eq!(q2_bits(INIT_PASS | EINT_PASS | NMI_PASS), 0b111 << 56);
+        assert_eq!(q2_bits(LINT0_PASS | LINT1_PASS), 0b11 << 62);
+        assert_eq!(q1_bits(SYS_MGT), 0b11 << 40);
+        assert_eq!(q2_bits(SYS_MGT), 0);
     }
 }

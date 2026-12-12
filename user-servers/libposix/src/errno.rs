@@ -43,6 +43,8 @@ pub enum Errno {
     Busy = 16,
     /// File exists (`EEXIST`, musl 17).
     Exist = 17,
+    /// Cross-device link (`EXDEV`, musl 18) — srv-fs's `FS_E_XDEV`.
+    XDev = 18,
     /// No such device (`ENODEV`, musl 19).
     NoDev = 19,
     /// Not a directory (`ENOTDIR`, musl 20).
@@ -101,6 +103,10 @@ pub enum Errno {
     OpNotSup = 95,
     /// Connection refused (`ECONNREFUSED`, musl 111).
     ConnRefused = 111,
+    /// The socket is already connected (`EISCONN`, musl 106).
+    IsConn = 106,
+    /// A connect is already in progress (`EALREADY`, musl 114).
+    Already = 114,
     /// Address in use (`EADDRINUSE`, musl 112).
     AddrInUse = 112,
     /// Operation now in progress (`EINPROGRESS`, musl 115).
@@ -131,6 +137,7 @@ impl Errno {
             fs::FS_E_BAD_PATH => Errno::InVal,
             fs::FS_E_PERM => Errno::Acces,
             fs::FS_E_UNSUPPORTED => Errno::NoSys,
+            fs::FS_E_XDEV => Errno::XDev,
             fs::FS_E_NOSPC => Errno::NoSpc,
             fs::FS_E_BUSY => Errno::Busy,
             fs::FS_E_NOATTR => Errno::NoData,
@@ -171,6 +178,8 @@ mod tests {
         assert_eq!(Errno::NFile.code(), 23);
         assert_eq!(Errno::from_fs(fs::FS_E_HANDLES), Errno::MFile);
         assert_eq!(Errno::from_fs(fs::FS_E_NFILE), Errno::NFile);
+        assert_eq!(Errno::XDev.code(), 18);
+        assert_eq!(Errno::from_fs(fs::FS_E_XDEV), Errno::XDev);
         assert_eq!(Errno::NoTTY.code(), 25);
         assert_eq!(Errno::Pipe.code(), 32);
         assert_eq!(Errno::NoSpc.code(), 28);

@@ -25,6 +25,8 @@
 
 #![no_std]
 
+pub mod window;
+
 /// Версия протокола.
 pub const PLAT_VERSION: u64 = 1;
 
@@ -33,6 +35,10 @@ pub const VOID_CAP: u64 = u64::MAX;
 
 /// Бренд коннекта к роли `rtc` (клиентский sender двери драйвера).
 pub const RTC_SERVICE_BRAND: u64 = u32::from_le_bytes(*b"rtcs") as u64;
+/// Слово на двери srv-acpi: выключить машину (`_PTS` и S5). Драйвер
+/// роли `power` просит корень (`window::Request::PowerOff`), корень
+/// кладёт это слово в дверь.
+pub const ACPI_CMD_OFF: u64 = 1;
 /// Бренд коннекта к роли `power`.
 pub const POWER_SERVICE_BRAND: u64 = u32::from_le_bytes(*b"pwrs") as u64;
 

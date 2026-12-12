@@ -28,7 +28,7 @@ use system_types::traits::vm::{
     MapError, MemoryFlags, PageSize, PhysicalAddress, SystemPageAllocator, VirtualAddress,
     VirtualMemory,
 };
-use task_manager::notification::{NoKick, NotificationTable};
+use task_manager::notification::{IpiKick, NotificationTable};
 use task_manager::ready_queue::ReadyQueue;
 use task_manager::registry::TaskRegistry;
 
@@ -536,6 +536,17 @@ impl TaskSpawnOps<MockArch> for MockSpawn {
     }
 }
 
+/// PLAN 5.3 (2026-12-12): the kick-IPI recorder — the tests read which
+/// CPUs got poked (the prod adapter sends a real LAPIC IPI).
+#[derive(Clone, Default)]
+pub(crate) struct KickLog(pub Arc<Mutex<Vec<u32>>>);
+
+impl IpiKick for KickLog {
+    fn kick(&self, cpu: CpuId) {
+        self.0.lock().push(cpu.as_u32());
+    }
+}
+
 /// Всё состояние ядра на одно ядро: процессы, задачи, нотификации, память.
 pub(crate) struct TestEnv {
     pub procs: ProcessTable<MockArch>,
@@ -563,6 +574,8 @@ pub(crate) struct TestEnv {
     /// Object id корневой группы (создана таблицей — как boot в проде).
     pub root_group: usize,
     pub me: CpuId,
+    /// Куда ушли kick-IPI (PLAN 5.3: толчок бегущей на другом ядре).
+    pub kick_log: Arc<Mutex<Vec<u32>>>,
 }
 
 impl TestEnv {
@@ -576,10 +589,11 @@ impl TestEnv {
         // кап-таблиц (`&'static`, как в ядре).
         let groups: &'static TaskGroupTable = Box::leak(Box::new(TaskGroupTable::new(MOCK_MAX_GROUPS)));
         let root_group = groups.create(None).unwrap();
+        let kick_log = Arc::new(Mutex::new(Vec::new()));
         Self {
             procs: ProcessTable::new(max_procs).with_cap_budget(groups),
             reg: TaskRegistry::new(1, max_tasks),
-            nt: NotificationTable::new(1, max_queues, 2, max_irqs, Box::new(NoKick)),
+            nt: NotificationTable::new(1, max_queues, 2, max_irqs, Box::new(KickLog(kick_log.clone()))),
             frames: FrameTable::new(MOCK_MAX_RANGES),
             pools: PoolTable::new(MOCK_MAX_POOLS),
             spaces: AddressSpaceTable::new(MOCK_MAX_SPACES),
@@ -594,6 +608,7 @@ impl TestEnv {
             groups,
             root_group,
             me: cpu(0),
+            kick_log,
         }
     }
 

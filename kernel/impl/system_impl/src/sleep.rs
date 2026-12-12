@@ -29,7 +29,7 @@ use system_types::capability::{
 };
 use system_types::kobject::{IRQKObj, SyncKObj};
 use system_types::traits::arch::Arch;
-use system_types::traits::irq::{CpuId, IrqId};
+use system_types::traits::irq::{CpuId, IrqId, Polarity, TriggerMode};
 use system_types::userptr::{Read as UserRead, UserSlice};
 use task_manager::notification::{NotificationTable, WaitOutcome};
 
@@ -175,6 +175,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             let irq = irq_from_object_id(irq_object).ok_or(SysError::BadCapHandle(args[0]))?;
             let channel = self.resolve_channel_for_irq(ctx, args[2], sync_kind)?;
             self.nt.bind_irq_channel(irq, channel, args[4])?;
+            self.irq_mode(irq, args[5])?;
             return Ok(0);
         }
         let (irq_object, sync_object) = self.procs.with_process_ref(ctx.proc, |p| {
@@ -186,7 +187,24 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let qid = NotificationTable::<A>::qid_from_sync_cap(sync_object)
             .ok_or(SysError::BadCapHandle(args[2]))?;
         self.nt.bind_irq(irq, qid, args[4])?;
+        self.irq_mode(irq, args[5])?;
         Ok(0)
+    }
+
+    /// Режим линии GSI из шестого аргумента `IRQ_BIND` (см. `IRQ_MODE_*`):
+    /// срабатывание, затем снятие маски — привязка уже на месте.
+    fn irq_mode(&self, irq: IrqId, word: usize) -> Result<(), SysError> {
+        if word & abi::IRQ_MODE_SET == 0 {
+            return Ok(());
+        }
+        if irq.is_msi() {
+            return Err(SysError::BadArgument);
+        }
+        let intc = self.irq_route.ok_or(SysError::Unavailable)?;
+        let mode = if word & abi::IRQ_MODE_LEVEL != 0 { TriggerMode::Level } else { TriggerMode::Edge };
+        let polarity = if word & abi::IRQ_MODE_LOW != 0 { Polarity::ActiveLow } else { Polarity::ActiveHigh };
+        intc.set_trigger(irq, mode, polarity).map_err(|_| SysError::BadArgument)?;
+        intc.unmask(irq).map_err(|_| SysError::BadArgument)
     }
 
     /// `IRQ_UNBIND(irq_handle, irq_kind)` — право `WRITE` (шаг 24).
@@ -224,6 +242,14 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let irq_object = self.resolve_cap_object::<IRQKObj>(ctx, args[0], irq_kind, Rights::ACK)?;
         let irq = irq_from_object_id(irq_object).ok_or(SysError::BadCapHandle(args[0]))?;
         let intc = self.irq_eoi.ok_or(SysError::Unavailable)?;
+        // A GSI line's EOI was the dispatcher's; a level line was masked
+        // there: the ack lets it fire again. MSI keeps the local EOI.
+        if !irq.is_msi() {
+            if let Some(route) = self.irq_route {
+                route.ack(irq).map_err(|_| SysError::BadArgument)?;
+                return Ok(0);
+            }
+        }
         intc.eoi(irq);
         Ok(0)
     }

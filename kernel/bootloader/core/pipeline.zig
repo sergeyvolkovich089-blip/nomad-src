@@ -37,6 +37,10 @@ pub const Error = error{
     HhdmMismatch,
     /// BootInfo-страница: не влезли регионы/модули/cpus.
     NoSpaceLeft,
+    /// Место ядра занято буфером самого загрузчика.
+    KernelOverlap,
+    /// Занятое загрузчиком попало в карту ядра свободным.
+    OwnedUsable,
     /// v3: манифест модуля бит/сверх типа — загрузка честно отказывается.
     BadManifest,
 } || frames.Error || paging.Error || kernel_target.Error || modules_target.Error || bootpak.Error;
@@ -57,7 +61,19 @@ pub const Handoff = struct {
     /// AP-список (без BSP) + параллельные стеки (VMA).
     apic_ids: []const u64,
     ap_stacks_vma: []const u64,
+    /// ELF ядра (буфер LoaderData): сегменты копируются на место ПОСЛЕ
+    /// ExitBootServices — до него по p_paddr может жить память прошивки.
+    kernel_image: []const u8,
+    kernel_info: kernel_target.Info,
+    framebuffer: ?bootinfo.FramebufferInfo,
 };
+
+/// Записать то, что ложится на фиксированные физадреса: образ ядра и
+/// трамплин. Только после ExitBootServices.
+pub fn placeFixed(h: *const Handoff) void {
+    kernel_target.copyIn(h.kernel_image, h.kernel_info);
+    smp.writeCode(physSlice(u8, h.tramp_page, 4096), h.tramp_page);
+}
 
 // --- лимиты и статическое состояние -----------------------------------------
 
@@ -97,6 +113,9 @@ const Pipeline = struct {
     ap_stacks: [Limits.CPUS]u64 = undefined,
     fw_fb: ?bootinfo.FramebufferInfo = null,
     fw_rsdp: ?u64 = null,
+    fw_dtb_phys: u64 = 0,
+    fw_dtb_pages: u64 = 0,
+    acpi_fw_spans: [64]firmware.Span = undefined,
     /// v5: boot pack — физадрес буфера прошивки (LoaderData: в карте
     /// ядра он REGION_RESERVED навсегда) и проверенная длина; 0 — нет.
     pack_phys: u64 = 0,
@@ -209,32 +228,42 @@ pub fn buildRegions(
             try pushRegion(out, &n, base, r.pages, bootinfo.REGION_MMIO);
             continue;
         }
-        // Разрезаем по owned-спанам (последовательный проход).
+        // Разрезаем по owned-спанам, слева направо.
         var cur = base;
         const rest = end;
-        var changed = true;
-        while (changed and cur < rest) {
-            changed = false;
+        while (cur < rest) {
+            // Ближайший по АДРЕСУ: список owned не отсортирован, а cur
+            // назад не ходит — пропущенный спан ушёл бы ядру свободным.
+            var next: ?frames.Span = null;
             for (owned) |o| {
-                if (o.start >= rest or o.end <= cur) continue;
-                // пересечение [max(cur,o.start), min(rest,o.end))
-                const lo = @max(cur, o.start);
-                const hi = @min(rest, o.end);
-                if (lo > cur) {
-                    // хвост до owned — с исходным kind
-                    try pushRegion(out, &n, cur, (lo - cur) / 4096, r.kind);
-                }
-                try pushRegion(out, &n, lo, (hi - lo) / 4096, bootinfo.REGION_RESERVED);
-                cur = hi;
-                changed = true;
-                break;
+                if (o.start >= rest or o.end <= cur or o.end <= o.start) continue;
+                if (next == null or o.start < next.?.start) next = o;
             }
+            const o = next orelse break;
+            const lo = @max(cur, o.start);
+            const hi = @min(rest, o.end);
+            // Промежуток до owned — с исходным kind.
+            if (lo > cur) try pushRegion(out, &n, cur, (lo - cur) / 4096, r.kind);
+            try pushRegion(out, &n, lo, (hi - lo) / 4096, bootinfo.REGION_RESERVED);
+            cur = hi;
         }
         if (cur < rest) {
             try pushRegion(out, &n, cur, (rest - cur) / 4096, r.kind);
         }
     }
     return out[0..n];
+}
+
+/// Досталась ли ядру как свободная хоть часть занятого загрузчиком
+/// (стеки AP, таблицы страниц, BootInfo). Такая карта — порча памяти.
+fn ownedIsUsable(regions: []const bootinfo.MemoryRegion, owned: []const frames.Span) bool {
+    for (regions) |r| {
+        if (r.kind != bootinfo.REGION_USABLE) continue;
+        for (owned) |o| {
+            if (o.start < r.base + r.pages * 4096 and r.base < o.end) return true;
+        }
+    }
+    return false;
 }
 
 fn pushRegion(out: []bootinfo.MemoryRegion, n: *usize, base: u64, pages: u64, kind: u64) Error!void {
@@ -284,18 +313,71 @@ test "pipeline: buildRegions — owned вырезки -> RESERVED" {
     try std.testing.expectEqual(bootinfo.REGION_MMIO, last.kind);
 }
 
+test "pipeline: buildRegions — owned не по порядку адресов (железо 2026-12-11)" {
+    // Порядок, в котором спаны собирает run(): образ ядра, трамплин,
+    // затем съеденное bump'ом — оно лежит НИЖЕ ядра в том же регионе.
+    const fw = [_]bootinfo.MemoryRegion{
+        .{ .base = 0, .pages = 0xA0, .kind = bootinfo.REGION_USABLE },
+        .{ .base = 0x100_000, .pages = 0x9BFF, .kind = bootinfo.REGION_USABLE },
+    };
+    const owned = [_]frames.Span{
+        .{ .start = 0x200_000, .end = 0x360_000 }, // ядро
+        .{ .start = 0x90_000, .end = 0x91_000 }, // трамплин
+        .{ .start = 0x1000, .end = 0x90_000 },
+        .{ .start = 0x91_000, .end = 0xA0_000 },
+        .{ .start = 0x100_000, .end = 0x13B_000 }, // стеки AP, BootInfo
+    };
+    var out: [64]bootinfo.MemoryRegion = undefined;
+    const regions = try buildRegions(&fw, &owned, &out);
+    try std.testing.expect(!ownedIsUsable(regions, &owned));
+}
+
 // --- чистая сборка v3-таблицы ресурсов (host-тестируемая) --------------------
 
+/// Разбор заголовка Flattened Device Tree (FDT, big-endian magic 0xd00dfeed,
+/// totalsize @4): странично-выровненный спан и внутристраничное смещение.
+pub const DtbSpan = struct {
+    raw_phys: u64,
+    page_base: u64,
+    pages: u64,
+    off: u64,
+};
+
+pub fn probeDtbAt(dtb_phys: u64) ?DtbSpan {
+    if (dtb_phys == 0 or dtb_phys % 4 != 0) return null;
+    const hdr: [*]const u8 = @ptrFromInt(@as(usize, @intCast(dtb_phys)));
+    const magic = std.mem.readInt(u32, hdr[0..4], .big);
+    if (magic != 0xd00dfeed) return null;
+    const totalsize = std.mem.readInt(u32, hdr[4..8], .big);
+    if (totalsize < 40 or totalsize > 16 * 1024 * 1024) return null;
+    const page_base = dtb_phys & ~@as(u64, 4095);
+    const off = dtb_phys & 4095;
+    const pages = (off + totalsize + 4095) / 4096;
+    return .{ .raw_phys = dtb_phys, .page_base = page_base, .pages = pages, .off = off };
+}
+
 /// Видовые записи BootResourceTable: обвязка из ACPI/BootInfo-полей v2,
-/// fb, dtb, RSDP + спаны таблиц ACPI + MMIO-спаны из карты прошивки.
-/// Порядок фиксирован (детерминизм чеканки ядра): lapic,
-/// ioapic, hpet, acpi (страница RSDP, затем спаны таблиц XSDT-обхода),
-/// dtb, fb, затем mmio-спаны. Бейджи — badge:: ядра.
+/// fb, dtb, RSDP + странично-выровненные спаны таблиц/NVS ACPI + MMIO-спаны.
+/// Порядок фиксирован (детерминизм чеканки ядра): lapic, ioapic, hpet,
+/// acpi (страница RSDP со смещением в flags[48..60], затем слитые без
+/// пересечений 4К-спаны Reclaim/NVS/таблиц), dtb, fb, mmio-спаны, FADT.
 pub fn buildSpecies(
     a: acpi.Parsed,
     fb: ?bootinfo.FramebufferInfo,
     rsdp: ?u64,
-    dtb: ?struct { phys: u64, pages: u64 },
+    dtb: ?DtbSpan,
+    fw: []const bootinfo.MemoryRegion,
+    out: []bootinfo.ResDesc,
+) Error![]bootinfo.ResDesc {
+    return buildSpeciesFull(a, &.{}, fb, rsdp, dtb, fw, out);
+}
+
+pub fn buildSpeciesFull(
+    a: acpi.Parsed,
+    acpi_fw: []const firmware.Span,
+    fb: ?bootinfo.FramebufferInfo,
+    rsdp: ?u64,
+    dtb: ?DtbSpan,
     fw: []const bootinfo.MemoryRegion,
     out: []bootinfo.ResDesc,
 ) Error![]bootinfo.ResDesc {
@@ -308,6 +390,7 @@ pub fn buildSpecies(
         }
     }.call;
     const rw_uc = bootinfo.RES_R | bootinfo.RES_W | bootinfo.RES_CACHE_UC;
+    const rw_wb = bootinfo.RES_R | bootinfo.RES_W | bootinfo.RES_CACHE_WB;
     if (a.lapic_mmio != 0)
         try push(out, &n, bootinfo.resDesc(bootinfo.RES_MMIO, a.lapic_mmio, 4096, rw_uc, 0, bootinfo.BADGE_LAPIC));
     if (a.ioapic_phys != 0)
@@ -318,17 +401,67 @@ pub fn buildSpecies(
         // Бейдж связывает линию с HPET для раздачи таймеру.
         try push(out, &n, bootinfo.resDesc(bootinfo.RES_IRQ, a.timer0_gsi, 1, 0, 0, bootinfo.BADGE_HPET));
     }
-    if (rsdp) |r|
-        // RSDP живёт в RAM (low memory) — WB, не UC; 1 страница.
-        try push(out, &n, bootinfo.resDesc(bootinfo.RES_MMIO, r, 4096, bootinfo.RES_R | bootinfo.RES_W | bootinfo.RES_CACHE_WB, 0, bootinfo.BADGE_ACPI));
-    // Спаны таблиц ACPI (XSDT + дети): юзерспейс-обход RSDP -> XSDT ->
-    // MADT/DSDT/… без новых сисколлов — каждая таблица мапится своим
-    // капом (RSDP отличают по сигнатуре «RSD PTR » после отображения).
-    // Селектор BOOT_INFO_QUERY 7 возвращает страницу RSDP + все таблицы.
-    for (a.table_spans[0..a.n_tables]) |t|
-        try push(out, &n, bootinfo.resDesc(bootinfo.RES_MMIO, t.phys, t.len, bootinfo.RES_R | bootinfo.RES_CACHE_WB, 0, bootinfo.BADGE_ACPI));
-    if (dtb) |d|
-        try push(out, &n, bootinfo.resDesc(bootinfo.RES_MMIO, d.phys, d.pages << 12, bootinfo.RES_R | bootinfo.RES_CACHE_WB, 0, bootinfo.BADGE_DTB));
+    var rsdp_page: ?u64 = null;
+    if (rsdp) |r| {
+        // RSDP часто не выровнен на 4К (OVMF: 0x...014), а MEM_MAP ядра
+        // требует 4К-границы: кладём страницу и сохраняем смещение в aux.
+        const page = r & ~@as(u64, 4095);
+        const off = r & 4095;
+        rsdp_page = page;
+        try push(out, &n, bootinfo.resDesc(
+            bootinfo.RES_MMIO,
+            page,
+            4096,
+            rw_wb | (off << bootinfo.PLAT_AUX_SHIFT),
+            0,
+            bootinfo.BADGE_ACPI,
+        ));
+    }
+    // Страничные спаны ACPI (Reclaim/NVS прошивки + таблицы XSDT/DSDT/FACS):
+    // сливаем в непересекающиеся 4К-диапазоны (MEM_MAP требует кратности 4К,
+    // а BOOT_CAP_LOOKUP индексирует по phys) и вырезаем уже выданную страницу RSDP.
+    var aspans: [64 + acpi.MAX_TABLES]frames.Span = undefined;
+    var nasp: usize = 0;
+    for (acpi_fw) |s| {
+        if (s.pages == 0 or nasp >= aspans.len) continue;
+        const p0 = s.base & ~@as(u64, 4095);
+        const p1 = (s.base + s.pages * 4096 + 4095) & ~@as(u64, 4095);
+        if (p1 > p0) {
+            aspans[nasp] = .{ .start = p0, .end = p1 };
+            nasp += 1;
+        }
+    }
+    for (a.table_spans[0..a.n_tables]) |t| {
+        if (t.len == 0 or nasp >= aspans.len) continue;
+        const p0 = t.phys & ~@as(u64, 4095);
+        const p1 = (t.phys + t.len + 4095) & ~@as(u64, 4095);
+        if (p1 > p0) {
+            aspans[nasp] = .{ .start = p0, .end = p1 };
+            nasp += 1;
+        }
+    }
+    nasp = normalizeSpans(aspans[0..nasp]);
+    for (aspans[0..nasp]) |sp| {
+        if (rsdp_page) |rp| {
+            const re = rp + 4096;
+            if (sp.start < rp) {
+                const hi = @min(sp.end, rp);
+                if (hi > sp.start)
+                    try push(out, &n, bootinfo.resDesc(bootinfo.RES_MMIO, sp.start, hi - sp.start, rw_wb, 0, bootinfo.BADGE_ACPI));
+            }
+            if (sp.end > re) {
+                const lo = @max(sp.start, re);
+                if (sp.end > lo)
+                    try push(out, &n, bootinfo.resDesc(bootinfo.RES_MMIO, lo, sp.end - lo, rw_wb, 0, bootinfo.BADGE_ACPI));
+            }
+        } else {
+            try push(out, &n, bootinfo.resDesc(bootinfo.RES_MMIO, sp.start, sp.end - sp.start, rw_wb, 0, bootinfo.BADGE_ACPI));
+        }
+    }
+    if (dtb) |d| {
+        const dflags = bootinfo.RES_R | bootinfo.RES_CACHE_WB | (d.off << bootinfo.PLAT_AUX_SHIFT);
+        try push(out, &n, bootinfo.resDesc(bootinfo.RES_MMIO, d.page_base, d.pages << 12, dflags, 0, bootinfo.BADGE_DTB));
+    }
     if (fb) |f| {
         if (f.phys != 0) {
             // Фреймбуфер — WC (prefetchable-классика; PLAN 3.6.5: атрибут
@@ -501,43 +634,63 @@ test "pipeline: buildSpecies — порядок и бейджи видовых �
     try std.testing.expectEqual(@as(u64, 4 * 4096), res[6].len);
 }
 
-test "pipeline: buildSpecies — спаны ACPI-таблиц после страницы RSDP" {
-    // Parsed с двумя спанами (XSDT + таблица): без lapic/… — проверяем
-    // только ACPI-цепочку и её место в порядке.
+test "pipeline: buildSpecies — спаны ACPI-таблиц и DTB выровнены на 4К" {
+    // Невыровненный RSDP (0xBF7A_0014), две таблицы в одной странице 0xBFE0_D000
+    // и таблица, пересекающая границу страницы 0xBFE1_0F80..0xBFE1_1040, плюс NVS-спан.
     var a = acpi.Parsed{};
     a.table_spans[0] = .{ .phys = 0xBFE0_D000, .len = 84 }; // XSDT
-    a.table_spans[1] = .{ .phys = 0xBFE0_D100, .len = 148 }; // MADT
-    a.n_tables = 2;
+    a.table_spans[1] = .{ .phys = 0xBFE0_D100, .len = 148 }; // MADT в той же 4К странице
+    a.table_spans[2] = .{ .phys = 0xBFE1_0F80, .len = 192 }; // пересекает 4К
+    a.n_tables = 3;
+    const acpi_fw = [_]firmware.Span{
+        .{ .base = 0xBF79_F000, .pages = 3 }, // включает RSDP-страницу 0xBF7A_0000 посередине
+    };
+    var fdt_buf: [64]u8 align(4) = @splat(0);
+    std.mem.writeInt(u32, fdt_buf[0..4], 0xd00dfeed, .big);
+    std.mem.writeInt(u32, fdt_buf[4..8], 64, .big);
+    const dtb = probeDtbAt(@intFromPtr(&fdt_buf)).?;
+
     var out: [16]bootinfo.ResDesc = undefined;
-    const res = try buildSpecies(
+    const res = try buildSpeciesFull(
         a,
+        &acpi_fw,
         null,
-        @as(u64, 0xBF7A_0000), // RSDP
-        null,
+        @as(u64, 0xBF7A_0014), // RSDP со смещением 0x14
+        dtb,
         &[_]bootinfo.MemoryRegion{},
         out[0..],
     );
 
-    // Только RSDP + 2 спана таблиц (видовых больше нет, fb нет, fw пуст).
-    try std.testing.expectEqual(@as(usize, 3), res.len);
-    // Страница RSDP — первая в ACPI-цепочке.
+    // RSDP page + [0xBF79_F000, +4K) + [0xBF7A_1000, +4K) + [0xBFE0_D000, +4K) + [0xBFE1_0000, +8K) + DTB = 6
+    try std.testing.expectEqual(@as(usize, 6), res.len);
+    // Страница RSDP — первая, 4К-выровнена, смещение 0x14 в aux (flags >> 48).
     try std.testing.expectEqual(bootinfo.BADGE_ACPI, res[0].badge);
     try std.testing.expectEqual(@as(u64, 0xBF7A_0000), res[0].phys);
     try std.testing.expectEqual(@as(u64, 4096), res[0].len);
-    // Таблицы — после RSDP, в порядке XSDT-обхода; R-only, WB.
-    try std.testing.expectEqual(bootinfo.BADGE_ACPI, res[1].badge);
-    try std.testing.expectEqual(@as(u64, 0xBFE0_D000), res[1].phys);
-    try std.testing.expectEqual(@as(u64, 84), res[1].len);
-    try std.testing.expectEqual(bootinfo.RES_CACHE_WB, bootinfo.resCache(res[1].flags));
-    try std.testing.expectEqual(@as(u64, 0), res[1].flags & bootinfo.RES_W);
-    try std.testing.expectEqual(bootinfo.BADGE_ACPI, res[2].badge);
-    try std.testing.expectEqual(@as(u64, 0xBFE0_D100), res[2].phys);
-    try std.testing.expectEqual(@as(u64, 148), res[2].len);
+    try std.testing.expectEqual(@as(u64, 0x14), res[0].flags >> bootinfo.PLAT_AUX_SHIFT);
+    // Срезанные половинки NVS-спана вокруг страницы RSDP — уникальные phys!
+    try std.testing.expectEqual(@as(u64, 0xBF79_F000), res[1].phys);
+    try std.testing.expectEqual(@as(u64, 4096), res[1].len);
+    try std.testing.expectEqual(@as(u64, 0xBF7A_1000), res[2].phys);
+    try std.testing.expectEqual(@as(u64, 4096), res[2].len);
+    // Две таблицы в 0xBFE0_D000 слились в один 4К-спан RW+WB.
+    try std.testing.expectEqual(bootinfo.BADGE_ACPI, res[3].badge);
+    try std.testing.expectEqual(@as(u64, 0xBFE0_D000), res[3].phys);
+    try std.testing.expectEqual(@as(u64, 4096), res[3].len);
+    try std.testing.expectEqual(bootinfo.RES_CACHE_WB, bootinfo.resCache(res[3].flags));
+    try std.testing.expect(res[3].flags & bootinfo.RES_W != 0);
+    // Таблица через границу страницы дала 8К-спан.
+    try std.testing.expectEqual(@as(u64, 0xBFE1_0000), res[4].phys);
+    try std.testing.expectEqual(@as(u64, 8192), res[4].len);
+    // DTB — 4К-выровнен, смещение сохранено в aux.
+    try std.testing.expectEqual(bootinfo.BADGE_DTB, res[5].badge);
+    try std.testing.expectEqual(@as(u64, 0), res[5].phys & 4095);
+    try std.testing.expectEqual(dtb.raw_phys & 4095, res[5].flags >> bootinfo.PLAT_AUX_SHIFT);
 }
 
 // --- run ---------------------------------------------------------------------
 
-pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64, source: *const bootinfo.BootSource) anyerror!Handoff {
+pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64, jump_code: u64, source: *const bootinfo.BootSource) anyerror!Handoff {
     const self = &PIPELINE;
     self.log = l;
     self.paging = .{ .alloc = &self.fr, .hhdm_base = hhdm_base };
@@ -595,6 +748,16 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
     }
     self.fw_fb = fw.framebuffer();
     const a = acp orelse ParsedEmpty;
+    // Логический CPU 0 — всегда BSP: порядок MADT этого не обещает.
+    if (a.lapic_mmio != 0) {
+        const bsp = smp.currentApicId(a.lapic_mmio);
+        for (self.cpus[0..a.cpus.len], 0..) |c, i| {
+            if (c.apic_id != bsp) continue;
+            self.cpus[i].apic_id = self.cpus[0].apic_id;
+            self.cpus[0].apic_id = bsp;
+            break;
+        }
+    }
     if (a.cpus.len == 0) l.write("acpi: ядер не найдено — продолжаю с 1 CPU\n");
     l.print("acpi: cpus={d} lapic={x} ioapic={x} hpet={x} vtd={d}\n", .{ a.cpus.len, a.lapic_mmio, a.ioapic_phys, a.hpet_phys, a.n_vtd });
     if (a.fadt.present) {
@@ -605,8 +768,22 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
         l.print("acpi: vtd unit @ {x}\n", .{base});
     }
 
-    // 2а. Platform resources and opaque firmware tables.
-    const species = try buildSpecies(a, self.fw_fb, self.fw_rsdp, null, fw_regions, self.res[0..]);
+    // 2а. Platform resources and opaque firmware tables (ACPI + DTB).
+    const acpi_fw = fw.acpiSpans(self.acpi_fw_spans[0..]);
+    var dtb_span: ?DtbSpan = null;
+    self.fw_dtb_phys = 0;
+    self.fw_dtb_pages = 0;
+    if (fw.dtbPhys()) |dp| {
+        if (probeDtbAt(dp)) |ds| {
+            dtb_span = ds;
+            self.fw_dtb_phys = ds.raw_phys;
+            self.fw_dtb_pages = ds.pages;
+            l.print("dtb: fdt @ {x} ({d} страниц)\n", .{ ds.raw_phys, ds.pages });
+        } else {
+            l.print("dtb: битый FDT @ {x} — пропуск\n", .{dp});
+        }
+    }
+    const species = try buildSpeciesFull(a, acpi_fw, self.fw_fb, self.fw_rsdp, dtb_span, fw_regions, self.res[0..]);
     self.res_n = species.len;
     l.print("res: platform records={d}\n", .{species.len});
 
@@ -616,7 +793,23 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
     l.print("pipeline: kernel elf: {d}Б\n", .{kbytes.len});
     const kinfo = try kernel_target.plan(kbytes, self.ksegs[0..]);
     if (kinfo.hhdm_base != hhdm_base) return error.HhdmMismatch;
-    kernel_target.copyIn(kbytes, kinfo); // сегменты по p_paddr + bss-нули
+    // Копия сегментов — placeFixed, после ExitBootServices.
+    for (kinfo.segs) |s| {
+        const end = s.dest_phys + s.mem_pages * 4096;
+        var usable = false;
+        for (fw_regions) |r| {
+            if (r.kind == bootinfo.REGION_USABLE and r.base <= s.dest_phys and end <= r.base + r.pages * 4096) usable = true;
+        }
+        if (!usable) l.print("pipeline: сегмент ядра {x}..{x} занят прошивкой\n", .{ s.dest_phys, end });
+        const sources = [_]frames.Span{
+            .{ .start = @intFromPtr(kbytes.ptr), .end = @intFromPtr(kbytes.ptr) + kbytes.len },
+            .{ .start = self.pack_phys, .end = self.pack_phys + self.pack_len },
+            .{ .start = jump_code & ~@as(u64, 4095), .end = (jump_code & ~@as(u64, 4095)) + 8192 },
+        };
+        for (sources) |x| {
+            if (x.start < end and s.dest_phys < x.end) return error.KernelOverlap;
+        }
+    }
     l.print("pipeline: kernel entry={x} ap={x} hhdm={x} segs={d}\n", .{ kinfo.entry, kinfo.ap_entry, kinfo.hhdm_base, kinfo.segs.len });
 
     // 5. frames: Usable минус сегменты ядра.
@@ -628,7 +821,7 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
     //     consumed-префиксы (модули ~0.7МБ) заливают low-память и все
     //     кандидаты уходят в clash (смоук 2026-11-29: NoLowPage).
     const tramp = try smp.pickTrampolinePage(fw_regions, kspans[0..kinfo.segs.len]);
-    var frames_excluded: [17]frames.Span = undefined;
+    var frames_excluded: [18]frames.Span = undefined;
     var nen: usize = 0;
     for (kspans[0..kinfo.segs.len]) |s| {
         frames_excluded[nen] = s;
@@ -636,6 +829,10 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
     }
     frames_excluded[nen] = .{ .start = tramp, .end = tramp + 4096 };
     nen += 1;
+    if (dtb_span) |ds| {
+        frames_excluded[nen] = .{ .start = ds.page_base, .end = ds.page_base + ds.pages * 4096 };
+        nen += 1;
+    }
     self.fr = try frames.Frames.init(fw_regions, frames_excluded[0..nen]);
     l.print("pipeline: frames ok (spans={d}), tramp={x}\n", .{ self.fr.spans().len, tramp });
 
@@ -766,12 +963,15 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
         self.owned[owned_n] = s;
         owned_n += 1;
     }
-    smp.writeCode(physSlice(u8, tramp, 4096), tramp);
     // identity трамплина в kernel root (fetch после mov cr3 — см. smp).
     // Флаги БЕЗ NX: страница содержит исполняемый код (handoff-стаб BSP +
     // 64-бит продолжение AP; смоук 2026-11-29: PTE_KERNEL_RAM с NX давал
     // #PF e=0x11 по fetch 0x9041f сразу после mov cr3 -> triple fault).
     try self.paging.map(kcr3, tramp, tramp, 1, paging.P_WRITABLE, false);
+    // Код `jump` загрузчика: CR3 меняется в нём, а не в трамплине —
+    // таблицы прошивки вправе держать страницу трамплина с NX.
+    const jp = jump_code & ~@as(u64, 4095);
+    try self.paging.map(kcr3, jp, jp, 2, 0, false);
 
     // 9. Стеки: handoff (BSP) + AP (cpus[1..]).
     // Стеки BSP/AP не нуждаются в отдельном маппинге: HHDM-окно уже
@@ -829,6 +1029,9 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
         .hpet_phys = a.hpet_phys,
         .apic_ids = ap_slice,
         .ap_stacks_vma = ap_stacks,
+        .kernel_image = kbytes,
+        .kernel_info = kinfo,
+        .framebuffer = self.fw_fb,
     };
 }
 
@@ -855,6 +1058,7 @@ fn buildBootinfo(
     const reg_off: usize = @sizeOf(bootinfo.BootInfo);
     const reg_ptr: [*]bootinfo.MemoryRegion = @ptrCast(@alignCast(&self.bi_page[reg_off]));
     const regions = try buildRegions(fw_regions, owned, reg_ptr[0..Limits.REGIONS]);
+    if (ownedIsUsable(regions, owned)) return error.OwnedUsable;
     const mod_off = reg_off + regions.len * @sizeOf(bootinfo.MemoryRegion);
     const cpu_off = mod_off + nmods * @sizeOf(bootinfo.ModuleInfo);
     // Сегменты модулей — В страницу BootInfo (контракт: все указатели —
@@ -902,8 +1106,8 @@ fn buildBootinfo(
         .lapic_mmio = a.lapic_mmio,
         .pack_phys = self.pack_phys,
         .acpi_rsdp = self.fw_rsdp orelse 0,
-        .dtb_phys = 0,
-        .dtb_pages = 0,
+        .dtb_phys = self.fw_dtb_phys,
+        .dtb_pages = self.fw_dtb_pages,
         .pack_len = self.pack_len,
         .ioapic_phys = a.ioapic_phys,
         .hpet_phys = a.hpet_phys,

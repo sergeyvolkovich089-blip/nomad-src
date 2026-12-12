@@ -261,7 +261,15 @@ pub const SYS_TIME_NOW: usize = 20;
 /// Частота шкалы времени: `TIME_FREQ() -> тиков/сек`.
 pub const SYS_TIME_FREQ: usize = 21;
 /// Привязать линию IRQ к хендлу сна: `IRQ_BIND(irq_handle, irq_kind, sync_handle, sync_kind, badge)`.
+///
+/// Шестой аргумент — режим линии GSI (0: линию не трогать, она уже
+/// настроена загрузкой, как линия HPET): `IRQ_MODE_SET` программирует
+/// срабатывание (`IRQ_MODE_LEVEL`, `IRQ_MODE_LOW`) и снимает маску.
+/// Уровневую линию ядро гасит на приёме; `IRQ_ACK` снимает маску.
 pub const SYS_IRQ_BIND: usize = 19;
+pub const IRQ_MODE_SET: usize = 1;
+pub const IRQ_MODE_LEVEL: usize = 2;
+pub const IRQ_MODE_LOW: usize = 4;
 
 /// Выделить диапазон кадров из пула: `MEM_ALLOC(pool_handle, pool_kind, order) -> frame_handle`.
 ///
@@ -688,6 +696,9 @@ pub const BOOT_CAP_ROOT_POOL: usize = 0x102;
 /// v5: the boot pack (`/nomad/boot.pak`) — one frame range over the
 /// whole pack, module 0's only (init maps it and finds files by name).
 pub const BOOT_CAP_PACK: usize = 0x103;
+/// The kernel log ring (`arch_x86::klog`): header page + data, owned by
+/// module 0, which hands the log server a read-only view.
+pub const BOOT_CAP_LOG: usize = 0x104;
 
 /// Слово пробуждения футекса: ненулевой бейдж signal'а (слово 0
 /// означало бы «разбудили зря» — накопление очереди требует ненуля).

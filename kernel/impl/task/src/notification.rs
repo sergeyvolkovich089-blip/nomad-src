@@ -596,6 +596,14 @@ impl<A: Arch> NotificationTable<A> {
     /// Защёлку не взводит (её забрал бы посторонний IPC) и IPC-парковку
     /// не трогает — см. [`Self::wait_interruptible_ipc`]. Гонку «толчок
     /// до парковки» закрывает проверка `kick_ready` в самой парковке.
+    /// Пинок ядру напрямую (PLAN 5.3, 2026-12-12): `TASK_KICK` задачи,
+    /// бегущей на ДРУГОМ ядре, — wake-IPI заставляет то ядро пройти
+    /// диспетчер (доставка толчка в кадр текущей задачи), не дожидаясь
+    /// его ближайшего тика.
+    pub fn kick_cpu(&self, cpu: CpuId) {
+        self.kick.kick(cpu);
+    }
+
     pub fn interrupt_for_kick(
         &self,
         reg: &TaskRegistry<A>,

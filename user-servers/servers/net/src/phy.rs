@@ -13,7 +13,9 @@
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 
-use crate::client::{FramePool, NicClient, Pipeline, RealPluginCall};
+use nicabi::ring::StackEnd;
+
+use crate::client::{FRAME_LEN, FramePool, NicClient, Pipeline, RealPluginCall};
 
 /// The phy: the client, the frame pool, the plugin pipeline.
 pub struct NicPhy {
@@ -23,6 +25,11 @@ pub struct NicPhy {
     /// The adapter's max packet (the `INFO` reply's bound — the MTU
     /// the ABI promises).
     pub max_packet: usize,
+    /// The packet ring the driver took (`ATTACH`). Without it every
+    /// packet is a CALL.
+    pub ring: Option<StackEnd>,
+    /// Packets pushed since the last kick.
+    pub pushed: bool,
 }
 
 impl NicPhy {
@@ -30,6 +37,78 @@ impl NicPhy {
     /// no reservation, just the honest answer).
     fn has_slot(&self) -> bool {
         self.pool.book.take_probe()
+    }
+
+    /// Before a poll: the driver's next packet wakes the stack again.
+    /// `look` also asks the driver to look at its device now (it has no
+    /// interrupt lane, or the heartbeat is due).
+    pub fn begin(&mut self, look: bool) {
+        if let Some(ring) = &self.ring {
+            ring.rx.arm();
+            if look {
+                self.client.kick();
+            }
+        }
+    }
+
+    /// After a poll: one kick for everything it sent and for the room
+    /// it made.
+    pub fn flush(&mut self) {
+        let Some(ring) = &self.ring else { return };
+        let sent = core::mem::take(&mut self.pushed) && ring.tx.must_kick();
+        let room = ring.rx.must_wake_producer();
+        if (sent || room) && !self.client.kick() && sent {
+            ring.tx.kick_failed();
+            self.pushed = true;
+        }
+    }
+
+    /// Whether a packet can be sent now.
+    fn can_send(&mut self) -> bool {
+        match self.ring.as_mut().map(|r| r.tx.has_room()) {
+            None => true,
+            Some(Ok(room)) => room,
+            Some(Err(_)) => {
+                self.ring_broke();
+                true
+            }
+        }
+    }
+
+    /// The driver broke the ring's rules: back to CALLs.
+    fn ring_broke(&mut self) {
+        nomad::log::log(b"net: bad NIC ring");
+        self.ring = None;
+    }
+
+    /// The next packet into a slot's frame.
+    fn fetch(&mut self, slot: usize, cap: u64) -> Option<usize> {
+        let Some(ring) = &mut self.ring else {
+            return self.client.rx(cap).ok();
+        };
+        // SAFETY: the slot is the caller's.
+        let frame = unsafe { self.pool.slice_mut(slot, FRAME_LEN) };
+        match ring.rx.pop(frame) {
+            Ok(len) => len,
+            Err(_) => {
+                self.ring_broke();
+                None
+            }
+        }
+    }
+
+    /// Sends a slot's frame. A refusal is a lost packet: the protocols
+    /// above send it again.
+    fn send(&mut self, slot: usize, cap: u64, len: usize) {
+        let Some(ring) = &mut self.ring else {
+            let _ = self.client.tx(cap, len);
+            return;
+        };
+        // SAFETY: the slot is the caller's.
+        match ring.tx.push(unsafe { self.pool.slice(slot, len) }) {
+            Ok(sent) => self.pushed |= sent,
+            Err(_) => self.ring_broke(),
+        }
     }
 }
 
@@ -95,10 +174,12 @@ impl TxToken for NicTx<'_> {
         // The TX hook: the fail-closed fold — a drop (or a refused
         // send) releases the frame; the sender retries.
         let accepted = phy.pipeline.tx_filter(&mut RealPluginCall, cap, len);
-        let sent = accepted && phy.client.tx(cap, len).is_ok();
-        if !sent {
-            phy.pool.book.put(slot);
+        if accepted {
+            phy.send(slot, cap, len);
         }
+        // Sent or refused, the driver keeps nothing: it copied the
+        // packet out before it answered.
+        phy.pool.book.put(slot);
         answer
     }
 }
@@ -108,13 +189,18 @@ impl Device for NicPhy {
     type TxToken<'a> = NicTx<'a>;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        // A received packet may ask for an answer: without room for it
+        // the packet waits too.
+        if !self.can_send() {
+            return None;
+        }
         // A frame the RX hook drops is skipped, not reported as "no
         // more": the driver re-arms its RX notification only when a
         // fetch answers EMPTY, so the drain must reach it.
         loop {
             let slot = self.pool.book.take()?;
             let cap = self.pool.caps[slot];
-            let Ok(len) = self.client.rx(cap) else {
+            let Some(len) = self.fetch(slot, cap) else {
                 // Nothing to receive (or the device refused).
                 self.pool.book.put(slot);
                 return None;
@@ -133,8 +219,8 @@ impl Device for NicPhy {
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        if !self.has_slot() {
-            return None; // no free frame — smoltcp retries next poll
+        if !self.has_slot() || !self.can_send() {
+            return None; // no frame or no room — smoltcp retries next poll
         }
         Some(NicTx {
             phy: self,

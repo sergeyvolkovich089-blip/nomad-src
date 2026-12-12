@@ -130,6 +130,32 @@ pub trait Vfs {
         new_name: &str,
     ) -> Result<(), VfsError>;
 
+    /// `LINK` (2026-12-12): a hard link — `file`'s node gains `name`
+    /// under `dir`. Same backing only (`FS_E_XDEV` across volumes,
+    /// `FS_E_UNSUPPORTED` on a backing without links); a directory
+    /// source is `FS_E_NOT_FILE`. The default is the honest no-links
+    /// word for a seam whose server never spoke the op.
+    fn link(&mut self, file: u64, dir: u64, name: &str) -> Result<(), VfsError> {
+        let _ = (file, dir, name);
+        Err(VfsError::Fs(fs::FS_E_UNSUPPORTED))
+    }
+
+    /// `MOUNT`: bind the open directory `dir` over the absolute path
+    /// `target` in the session's own namespace (the first mount gives
+    /// the session a private copy of the tree).
+    fn mount(&mut self, dir: u64, target: &str) -> Result<(), VfsError> {
+        let _ = (dir, target);
+        Err(VfsError::Fs(fs::FS_E_UNSUPPORTED))
+    }
+
+    /// `UMOUNT`: undo a MOUNT of this session (`FS_E_NOT_FOUND` for a
+    /// binding it did not make, `FS_E_BUSY` while a handle lives
+    /// through it).
+    fn umount(&mut self, target: &str) -> Result<(), VfsError> {
+        let _ = target;
+        Err(VfsError::Fs(fs::FS_E_UNSUPPORTED))
+    }
+
     /// `TRUNCATE`: resize to `len` bytes (growth zero-fills).
     fn truncate(&mut self, handle: u64, len: u64) -> Result<(), VfsError>;
 

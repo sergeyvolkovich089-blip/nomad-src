@@ -25,3 +25,8 @@ LLVM_LIBC_FUNCTION(char *, getenv, (const char *name)) {
 }
 
 } // namespace LIBC_NAMESPACE_DECL
+
+// libposix's seam (environ, setenv): where getenv reads the environment.
+extern "C" char ***__nomad_environ_slot(void) {
+  return &LIBC_NAMESPACE::nomad_os::boot.envp;
+}

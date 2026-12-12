@@ -536,6 +536,21 @@ impl SocketPlane {
         Ok(())
     }
 
+    /// The client behind `owner` is gone: its sockets and lookups go too.
+    pub fn drop_owner(&mut self, set: &mut SocketSet, owner: u64) {
+        let lookups: Vec<u64> =
+            self.queries.iter().flatten().filter(|q| q.0 == owner).map(|q| q.1).collect();
+        for id in lookups {
+            self.dns_cancel(set, owner, id);
+        }
+        for entry in self.entries.iter_mut() {
+            if entry.as_ref().is_some_and(|e| e.owner == owner) {
+                let entry = entry.take().expect("checked above");
+                set.remove(entry.handle);
+            }
+        }
+    }
+
     /// `POLL` — is a datagram waiting on the handle?
     pub fn poll(&mut self, set: &mut SocketSet, owner: u64, handle: u64) -> Result<bool, u64> {
         let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
@@ -755,10 +770,16 @@ impl SocketPlane {
         }
         let socket = set.get_mut::<tcp::Socket>(entry.handle);
         if !socket.can_recv() {
-            return if socket.is_open() {
-                Err(E_EMPTY) // live lane, nothing landed yet
-            } else {
-                Ok(0) // EOF: the FIN'd lane, read out to the end
+            return match socket.state() {
+                // EOF: the peer's FIN landed (or the lane is dead) and
+                // the buffer is read out. CLOSE_WAIT counts: smoltcp
+                // calls it open, but nothing more can arrive.
+                tcp::State::CloseWait
+                | tcp::State::LastAck
+                | tcp::State::Closing
+                | tcp::State::TimeWait
+                | tcp::State::Closed => Ok(0),
+                _ => Err(E_EMPTY), // live lane, nothing landed yet
             };
         }
         let mut buf = [0u8; MAX_STREAM as usize];
@@ -923,6 +944,10 @@ pub struct SocketsHandler<'a, 's, I: FrameIo> {
 }
 
 impl<'a, 's, I: FrameIo> nomad::server::Handler for SocketsHandler<'a, 's, I> {
+    fn disconnected(&mut self, badge: u64) {
+        self.plane.drop_owner(self.set, badge);
+    }
+
     fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> nomad::server::Reply {
         let req = Request::decode(&data);
         let reply = match req.op {

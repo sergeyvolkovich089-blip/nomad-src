@@ -19,7 +19,7 @@ use crab_usb::{
     },
 };
 use drv_usb::bot::{BulkTransport, TransferError};
-use nomad::{SysResult, task, time};
+use nomad::{SysResult, cap::{CapHandle, CapKind}, sleep, task, time};
 
 pub struct Clock {
     pub frequency: u64,
@@ -44,9 +44,56 @@ impl Clock {
     }
 }
 
+impl Clock {
+    /// Waits a little inside a loop that began at `since`. The first
+    /// [`SPIN`] only yield (a transfer usually completes in
+    /// microseconds); after that the driver sleeps [`NAP`] at a time.
+    /// `TASK_YIELD` hands the CPU only to tasks of the same or higher
+    /// priority — a driver spinning on it through a long bus walk
+    /// starved every lower task (the login screen froze on real
+    /// hardware, 2026-12-11).
+    pub fn pause(&self, since: u64) {
+        if !self.elapsed(since, SPIN) {
+            let _ = task::task_yield();
+            return;
+        }
+        self.sleep_until(self.ticks().wrapping_add(self.ticks_in(NAP)));
+    }
+
+    /// Sleeps until the clock reads `deadline` (no wake-up source but
+    /// the deadline itself).
+    fn sleep_until(&self, deadline: u64) {
+        let handle = match NAP_HANDLE.load(Ordering::Relaxed) {
+            0 => match sleep::sleep_handle_create() {
+                SysResult::Ok(handle) => {
+                    NAP_HANDLE.store(handle, Ordering::Relaxed);
+                    handle
+                }
+                SysResult::Err(_) => {
+                    let _ = task::task_yield();
+                    return;
+                }
+            },
+            handle => handle,
+        };
+        let _ = sleep::sleep_wait_until(CapHandle(handle), CapKind::Owned, deadline as usize);
+    }
+}
+
+/// How long a wait only yields before it starts to sleep.
+const SPIN: Duration = Duration::from_micros(200);
+/// One sleep of a longer wait.
+const NAP: Duration = Duration::from_millis(1);
+/// This task's sleep handle (created on first use; 0 = none yet).
+static NAP_HANDLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 impl KernelOp for Clock {
     fn delay(&self, duration: Duration) {
         let start = self.ticks();
+        if duration > SPIN {
+            // Port power-on and debounce waits: tens to hundreds of ms.
+            self.sleep_until(start.wrapping_add(self.ticks_in(duration)));
+        }
         while !self.elapsed(start, duration) {
             let _ = task::task_yield();
         }
@@ -74,6 +121,11 @@ pub fn take_port_change() -> bool {
 }
 
 pub fn drive<F: Future>(future: F, events: &EventHandler, clock: &Clock) -> F::Output {
+    drive_for(future, events, clock, "controller or transfer", Duration::from_secs(5))
+}
+
+/// [`drive`] with a named operation and its own time limit.
+pub fn drive_for<F: Future>(future: F, events: &EventHandler, clock: &Clock, what: &str, limit: Duration) -> F::Output {
     let mut future = pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
     let start = clock.ticks();
@@ -82,12 +134,12 @@ pub fn drive<F: Future>(future: F, events: &EventHandler, clock: &Clock) -> F::O
         if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
             return result;
         }
-        if clock.elapsed(start, Duration::from_secs(5)) {
+        if clock.elapsed(start, limit) {
             // Requests can retain pointers into the caller's frame. Task teardown
             // revokes its IOMMU mappings before its memory can be recycled.
-            crate::fail("controller or transfer timed out");
+            crate::fail(&alloc::format!("{what} timed out"));
         }
-        let _ = task::task_yield();
+        clock.pause(start);
     }
 }
 

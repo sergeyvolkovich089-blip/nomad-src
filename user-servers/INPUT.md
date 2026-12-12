@@ -156,7 +156,7 @@ HID Usage Tables — открытое, стандартизированное US
 
 ### 7.1 `drv-input-virtio` (первый)
 
-- **Форма — загружаемая библиотека (D8, §12)**: манифест `<driver name="input-virtio" exec="/drv/input-virtio.so" class="input" shape="library"><match bus="pci" id="1af4:1052"/></driver>`. `srv-dev` не спавнит процесс — устройство передаётся серверу класса (`DEVICE_HANDOFF`, раунд devabi), `srv-input` dlopen-ит библиотеку через `libshared` и ведёт её из своего цикла. Дескриптор источника — `inputabi::plugin` (готов); одна PCI-функция — одно устройство.
+- **Форма — загружаемая библиотека (D8, §12)**: манифест `<driver name="input-virtio" exec="input-virtio.so" class="input" shape="library"><match bus="pci" id="1af4:1052"/></driver>`. `srv-dev` не спавнит процесс — устройство передаётся серверу класса (`DEVICE_HANDOFF`, раунд devabi), `srv-input` dlopen-ит библиотеку через `libshared` и ведёт её из своего цикла. Дескриптор источника — `inputabi::plugin` (готов); одна PCI-функция — одно устройство.
 - QEMU: `virtio-keyboard-pci`, `virtio-mouse-pci`, `virtio-tablet-pci`, `virtio-multitouch-pci`. На стенде — с `iommu_platform=on,disable-legacy=on`, как NIC.
 - Дескриптор строится из `name()`, `ids()`, `ev_bits(type)`, `abs_info(axis)`. События evdev переводятся в HID usage по таблице `inputabi`, `SYN_REPORT` → `FRAME_END`, `ABS_MT_SLOT` → `slot`.
 - **Пробел 1:** `VirtIOInput` в 0.13 не согласует `VIRTIO_F_ACCESS_PLATFORM` — та же проблема, что была у NIC. Нужна обёртка `PlatformTransport` из `drivers/net/src/platform.rs`; её стоит вынести в `libdrv`.

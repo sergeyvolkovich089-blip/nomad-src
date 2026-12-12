@@ -21,6 +21,8 @@ int close(int fd);
 off_t lseek(int fd, off_t off, int whence);
 int unlink(const char *path);
 int rmdir(const char *path);
+int ftruncate(int fd, off_t size);
+ssize_t readlink(const char *path, char *buf, size_t size);
 int link(const char *old, const char *new_path);
 int access(const char *path, int mode);
 int chdir(const char *path);

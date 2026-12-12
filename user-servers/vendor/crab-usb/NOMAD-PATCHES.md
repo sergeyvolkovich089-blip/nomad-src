@@ -18,3 +18,17 @@ Two pages give 511 usable TRBs. That is plenty for bulk, interrupt and
 control traffic, where a transfer takes at most a few TRBs. A deep
 isochronous queue would need more. If such a driver appears, size the
 ring by endpoint type in `XhciDevice::create_ep`.
+
+## Root ports: reset a device that connects after init
+
+`src/backend/kmod/xhci/hub.rs`, `handle_reseted`.
+
+Upstream resets every root port once, in `init`, right after the
+controller reset. On real hardware a USB 2 device (a keyboard) comes
+back only ~100 ms after the controller reset, so it misses that reset:
+its port then reads connected but not enabled, and upstream skips it
+forever (USB 2 ports enable only through a port reset; USB 3 ports
+enable on their own, which is why a USB 3 stick still worked). Seen as
+a keyboard whose backlight goes off at boot and never comes back.
+Now a connected, not enabled, not resetting port gets a port reset
+and goes back to `Uninit`; the next probe finds it enabled.

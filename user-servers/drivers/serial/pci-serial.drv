@@ -13,7 +13,7 @@
 <!-- The serving class: "stream" — the role this driver's service
      contract speaks (GIO-stream); a CLAIM_CLASS(stream) finds this
      driver without ever knowing the slot. -->
-<driver class="stream" name="pci-serial-16550" exec="/system/drv/serial.elf" rank="100">
+<driver class="stream" name="pci-serial-16550" exec="serial.elf" rank="100">
   <match bus="pci" id="1415:c158"/>
   <match bus="pci" class="070002"/>
   <irq route="inta"/>

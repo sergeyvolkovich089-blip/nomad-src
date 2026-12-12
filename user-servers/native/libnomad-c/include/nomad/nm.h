@@ -23,6 +23,7 @@ extern "C" {
 #define NM_ROLE_POOL 2
 #define NM_ROLE_SERVICE 8
 #define NM_ROLE_DISPLAY 17
+#define NM_ROLE_LOG 21 /* the kernel log ring: handle = frame, aux = pages */
 
 struct nm_entry {
     uint64_t kind, handle, badge, aux;
@@ -44,6 +45,8 @@ int64_t nm_frame_alloc(unsigned order);
  * with the cache type NOMAD_MAP_CACHE_*. 0 or a negative kernel code. */
 int64_t nm_map(uint64_t frame, int owned, uint64_t va, unsigned cache);
 void nm_unmap(uint64_t va, uint64_t len);
+/* Maps a frame reference read-only at va. 0 or a negative kernel code. */
+int64_t nm_map_ro(uint64_t frame, uint64_t va);
 
 /* Sleeps about `ms` milliseconds. */
 void nm_sleep_ms(unsigned ms);
@@ -118,7 +121,9 @@ int nm_session_call(struct nm_session *s, const uint64_t data[4], const uint64_t
 
 #define NM_PM_BRAND NM_TAG('p', 's', 'r', 'v')
 #define NM_PM_OP_KILL UINT64_C(2)
-#define NM_PM_OP_SIGNAL UINT64_C(7) /* arg = pid, arg2 = signal; 0 probes, 9 kills */
+#define NM_PM_OP_SIGNAL UINT64_C(7) /* arg = pid, arg2 = signal; 0 probes, 9 kills.
+                                     * v8: caps[0] = proc-cap reference signals across
+                                     * brands (CAP_SAME; spent by the attempt). */
 #define NM_PM_OP_LIST UINT64_C(14)
 #define NM_PM_OP_INFO UINT64_C(15)
 #define NM_PM_LIST_ALIVE (UINT64_C(1) << 32)

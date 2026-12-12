@@ -218,6 +218,11 @@ pub enum BootRole {
     SrvDisplay,
     /// lwsyslogin, the low-level console login.
     Console,
+    /// srv-acpi: the pool alone; the firmware's ports and memory come one
+    /// window at a time over the parent lane (`platabi::window`).
+    Acpi,
+    /// srv-log: the kernel's log ring, and srv-fs to write it to the stick.
+    Log,
     /// A platform device's driver, matched by PnP-ID (`platform:PNP0B00`
     /// in the plan). A machine without the device skips the entry.
     Platform { hid: u32 },
@@ -250,6 +255,8 @@ impl BootRole {
             "input" => BootRole::SrvInput,
             "display" => BootRole::SrvDisplay,
             "console" => BootRole::Console,
+            "acpi" => BootRole::Acpi,
+            "log" => BootRole::Log,
             _ => return None,
         })
     }

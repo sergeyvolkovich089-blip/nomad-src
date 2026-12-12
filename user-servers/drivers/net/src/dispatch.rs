@@ -37,17 +37,18 @@ use core::ptr;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use nicabi::ring::{Corrupt, DriverEnd};
 use nicabi::{
     NicInfo, NIC_E_BAD_OPCODE, NIC_E_BUFFER_RANGE, NIC_E_BUSY, NIC_E_EMPTY, NIC_E_IO,
-    NIC_E_NO_BUFFER, NIC_NOTIFY_RX, NIC_NOTIFY_TX, NIC_OP_BIND, NIC_OP_INFO, NIC_OP_RX,
-    NIC_OP_TX, Request, Reply, VOID_CAP,
+    NIC_E_NO_BUFFER, NIC_E_REFUSED, NIC_NOTIFY_RX, NIC_NOTIFY_TX, NIC_OP_ATTACH, NIC_OP_BIND, NIC_OP_INFO,
+    NIC_OP_KICK, NIC_OP_RX, NIC_OP_TX, Request, Reply, VOID_CAP,
 };
 
 /// The receive slot geometry: one page per slot (the packet lives at
 /// `hdr..hdr+len` — 2048 bytes ≥ the core's `MIN_BUFFER_LEN` 1526).
-pub const RX_SLOTS: usize = 8;
+pub const RX_SLOTS: usize = 14;
 /// The transmit slot geometry: one page per slot.
-pub const TX_SLOTS: usize = 4;
+pub const TX_SLOTS: usize = 8;
 /// The slot's packet capacity (the virtio header + the packet must
 /// fit the slot page's first 2048 bytes).
 pub const SLOT_BUF_LEN: usize = 2048;
@@ -114,6 +115,13 @@ pub trait NotifyRoute {
     /// an unbind — the BIND branch owns the conveyed cap; without the
     /// destroy every re-bind leaked one table slot).
     fn release(&mut self, _ep: u64) {}
+    /// Maps a conveyed packet ring, pinned, and takes its capability
+    /// (destroyed here: a pinned mapping outlives it). `None`: refused.
+    fn map_ring(&mut self, _cap: u64) -> Option<*mut u8> {
+        None
+    }
+    /// Unmaps what [`map_ring`](Self::map_ring) mapped.
+    fn unmap_ring(&mut self, _base: *mut u8) {}
 }
 
 /// The driver's RX voice (32-byte chunks — the log ring's line
@@ -168,7 +176,14 @@ fn rx_log_num(prefix: &[u8], mut n: u64) {
 /// unread events), a dead stack answers an error — both are the
 /// best-effort contract, never a block. The stack binds the channel
 /// to its sleep handle (`IPC_CHANNEL_NOTIFY`), so the send is its wake.
-pub struct RealNotifyRoute;
+pub struct RealNotifyRoute {
+    /// The driver's own address space (the ring's mapping).
+    pub as_cap: u64,
+}
+
+/// Where the packet ring maps (one at a time).
+#[cfg(target_os = "none")]
+const RING_VA: usize = 0x0000_6A80_0000_0000;
 
 impl NotifyRoute for RealNotifyRoute {
     fn send(&mut self, ep: u64, events: u64) -> bool {
@@ -199,6 +214,35 @@ impl NotifyRoute for RealNotifyRoute {
         {
             let _ = ep;
         }
+    }
+
+    #[cfg(target_os = "none")]
+    fn map_ring(&mut self, cap: u64) -> Option<*mut u8> {
+        use nomad::cap::{CapHandle, CapKind, Rights};
+        // Exactly the ring's pages: a shorter frame is the kernel's
+        // refusal, a longer one shows nothing more.
+        let mapped = nomad::mem::mem_map_range_pinned(
+            CapHandle(cap as usize),
+            CapKind::Ref,
+            CapHandle(self.as_cap as usize),
+            CapKind::Ref,
+            RING_VA,
+            Rights::READ.union(Rights::WRITE),
+            0,
+            nicabi::ring::PAGES,
+        );
+        let _ = nomad::cap::cap_destroy(CapHandle(cap as usize));
+        matches!(mapped, nomad::SysResult::Ok(_)).then_some(RING_VA as *mut u8)
+    }
+
+    #[cfg(target_os = "none")]
+    fn unmap_ring(&mut self, base: *mut u8) {
+        let _ = nomad::mem::mem_unmap_kind(
+            nomad::cap::CapHandle(self.as_cap as usize),
+            nomad::cap::CapKind::Ref,
+            base as usize,
+            nicabi::ring::PAGES * 4096,
+        );
     }
 }
 
@@ -265,6 +309,8 @@ pub struct Volume<D: NicDevice, N: NotifyRoute> {
     /// BIND's answer tells the stack whether it may sleep.
     pub irq_live: bool,
     tx_was_drained: bool,
+    /// The packet ring (`ATTACH`); without one the stack uses `TX`/`RX`.
+    ring: Option<DriverEnd>,
 }
 
 impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
@@ -286,6 +332,7 @@ impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
             rx_notified: false,
             irq_live: false,
             tx_was_drained: false,
+            ring: None,
         }
     }
 
@@ -337,7 +384,7 @@ impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
     /// the device or any buffer).
     pub fn validate(&self, req: &Request) -> Result<(), u64> {
         match req.opcode {
-            NIC_OP_INFO | NIC_OP_TX | NIC_OP_RX | NIC_OP_BIND => {}
+            NIC_OP_INFO | NIC_OP_TX | NIC_OP_RX | NIC_OP_BIND | NIC_OP_ATTACH | NIC_OP_KICK => {}
             _ => return Err(NIC_E_BAD_OPCODE),
         }
         if req.opcode == NIC_OP_TX {
@@ -364,6 +411,11 @@ impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
             NIC_OP_TX => self.op_tx(req, resolver),
             NIC_OP_RX => self.op_rx(req, resolver),
             NIC_OP_BIND => self.op_bind(req),
+            NIC_OP_ATTACH => self.op_attach(req),
+            NIC_OP_KICK => {
+                self.pump();
+                Reply::ok(req.tag, 0, 0)
+            }
             _ => Reply::err(req.tag, NIC_E_BAD_OPCODE),
         }
     }
@@ -517,6 +569,104 @@ impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
         Reply::ok(req.tag, if self.irq_live { nicabi::NIC_BIND_IRQ } else { 0 }, 0)
     }
 
+    /// `ATTACH`: the packet ring. Each attach replaces the last one (a
+    /// restarted stack brings a new frame).
+    fn op_attach(&mut self, req: &Request) -> Reply {
+        if req.frame_cap == VOID_CAP || req.frame_cap == 0 {
+            return Reply::err(req.tag, NIC_E_NO_BUFFER);
+        }
+        self.detach();
+        let Some(base) = self.notify.map_ring(req.frame_cap) else {
+            return Reply::err(req.tag, NIC_E_IO);
+        };
+        // SAFETY: `map_ring` mapped the ring's pages, pinned, until
+        // `unmap_ring`.
+        match unsafe { DriverEnd::open(base) } {
+            Some(ring) => {
+                self.ring = Some(ring);
+                self.pump();
+                Reply::ok(req.tag, 0, 0)
+            }
+            None => {
+                self.notify.unmap_ring(base);
+                Reply::err(req.tag, NIC_E_REFUSED)
+            }
+        }
+    }
+
+    /// Drops the packet ring.
+    fn detach(&mut self) {
+        if let Some(ring) = self.ring.take() {
+            self.notify.unmap_ring(ring.base());
+        }
+    }
+
+    /// Moves packets between the ring and the device until neither side
+    /// can go on, then wakes the stack if it has to know.
+    fn pump(&mut self) {
+        let Some(mut ring) = self.ring.take() else { return };
+        match self.pump_ring(&mut ring) {
+            Ok(()) => self.ring = Some(ring),
+            Err(Corrupt) => {
+                rx_log_num(b"nic: bad ring ", 0);
+                self.notify.unmap_ring(ring.base());
+            }
+        }
+    }
+
+    fn pump_ring(&mut self, ring: &mut DriverEnd) -> Result<(), Corrupt> {
+        // Transmit. What the device has no room for stays in the ring:
+        // the next completion pumps again.
+        ring.tx.arm();
+        while self.tx_free != 0 && self.dev.can_send() && ring.tx.ready()? {
+            let slot = self.tx_free.trailing_zeros() as u8;
+            // SAFETY: the slot is free, so no device owns it.
+            let buf = unsafe { self.tx.slice(slot as usize) };
+            let Ok(hdr) = self.dev.fill_header(buf) else { break };
+            let Some(len) = ring.tx.pop(&mut buf[hdr..])? else { break };
+            match self.dev.tx_submit(&buf[..hdr + len]) {
+                Ok(token) => {
+                    self.tx_by_token[token as usize] = Some(slot);
+                    self.tx_free &= !(1 << slot);
+                    self.tx_live += 1;
+                    self.tx_was_drained = false;
+                }
+                // The wire loses packets; the protocols above resend.
+                Err(_) => break,
+            }
+        }
+        if ring.tx.must_wake_producer() {
+            self.fire_notify(NIC_NOTIFY_TX);
+        }
+
+        // Receive. Without room the packets stay in the device and the
+        // stack's kick pumps again.
+        let mut fresh = false;
+        while self.dev.rx_poll().is_some() && ring.rx.has_room()? {
+            let Some(token) = self.dev.rx_poll() else { break };
+            let Some(slot) = self.rx_by_token[token as usize].take() else { break };
+            // SAFETY: the device gave the slot back.
+            let buf = unsafe { self.rx.slice(slot as usize) };
+            if let Ok((hdr, len)) = self.dev.rx_complete(token, buf) {
+                if len > 0 && hdr + len <= buf.len() {
+                    fresh |= ring.rx.push(&buf[hdr..hdr + len])?;
+                }
+            }
+            // SAFETY: the slot regions are live.
+            if unsafe { self.refill_rx(slot) }.is_err() {
+                break;
+            }
+        }
+        // No flag without a channel to ring: the stack polls, and the
+        // first packet after its BIND must still wake it.
+        if fresh && self.notify_ep != VOID_CAP && ring.rx.must_kick() {
+            if !self.notify.send(self.notify_ep, NIC_NOTIFY_RX) {
+                ring.rx.kick_failed();
+            }
+        }
+        Ok(())
+    }
+
     /// The transmit drain: pops every completed transmission,
     /// recycles its slot, takes the drain edge when the in-flight
     /// count reaches zero.
@@ -537,14 +687,17 @@ impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
         }
         if self.tx_live == 0 && !self.tx_was_drained {
             self.tx_was_drained = true;
-            self.fire_notify(NIC_NOTIFY_TX);
+            if self.ring.is_none() {
+                self.fire_notify(NIC_NOTIFY_TX);
+            }
         }
     }
 
     /// The TX-ping RX-pong: after a TX reply, an unnotified RX
     /// availability rings the stack.
     fn fire_notify_rx_available_if_bound(&mut self) {
-        if self.dev.rx_poll().is_some() && self.notify_ep != VOID_CAP && !self.rx_notified {
+        // With a ring the pump does the waking.
+        if self.ring.is_none() && self.dev.rx_poll().is_some() && self.notify_ep != VOID_CAP && !self.rx_notified {
             self.fire_notify(NIC_NOTIFY_RX);
             self.rx_notified = true;
         }
@@ -558,6 +711,7 @@ impl<D: NicDevice, N: NotifyRoute> Volume<D, N> {
     pub fn on_irq(&mut self) {
         self.dev.irq_ack();
         self.drain_tx();
+        self.pump();
         self.fire_notify_rx_available_if_bound();
     }
 
@@ -668,7 +822,8 @@ pub fn conveyed_ref_unclaimed(req: &Request, reply: &Reply) -> Option<u64> {
         return None;
     }
     // BIND keeps the endpoint cap as its own state — never destroyed.
-    if req.opcode == NIC_OP_BIND {
+    // ATTACH consumes its frame cap in `map_ring`.
+    if req.opcode == NIC_OP_BIND || req.opcode == NIC_OP_ATTACH {
         return None;
     }
     // INFO conveys no frame in this protocol's discipline; the copy
@@ -770,8 +925,12 @@ pub fn run<D: NicDevice, N: NotifyRoute>(
         })
         .collect();
     lines.extend_from_slice(&claims);
-    volume.irq_live = !lines.is_empty()
+    let bound = !lines.is_empty()
         && drv::serve::spawn_demux_lines(auth.as_cap, auth.service_ep, &lines);
+    // Only message vectors count as a live lane: the kernel binds an
+    // INTx line but leaves its IO-APIC pin masked, so it never rings
+    // (2026-12-11).
+    volume.irq_live = bound && !msi_lines.is_empty();
     let mut loop_ = match nomad::server::ServerLoop::bind_conveyed(
         nomad::cap::CapHandle(auth.service_ep as usize),
         nomad::cap::CapHandle(auth.as_cap as usize),
@@ -914,6 +1073,10 @@ mod tests {
         fn release(&mut self, ep: u64) {
             RELEASED.with(|r| r.borrow_mut().push(ep));
         }
+        fn map_ring(&mut self, cap: u64) -> Option<*mut u8> {
+            // The test's capability is the buffer's address.
+            (cap != 0xBAD).then_some(cap as *mut u8)
+        }
     }
 
     std::thread_local! {
@@ -1022,6 +1185,99 @@ mod tests {
     }
 
     const TAG: u64 = 0xAB;
+
+    /// A page-aligned ring frame, leaked: its address is the capability.
+    fn ring_frame() -> *mut u8 {
+        let layout = std::alloc::Layout::from_size_align(nicabi::ring::PAGES * 4096, 4096).unwrap();
+        // SAFETY: a nonzero layout.
+        unsafe { std::alloc::alloc_zeroed(layout) }
+    }
+
+    fn word(opcode: u64, cap: u64) -> Request {
+        Request { opcode, tag: TAG, len: 0, frame_cap: cap }
+    }
+
+    #[test]
+    fn the_ring_carries_packets_both_ways_with_one_wake_per_batch() {
+        use nicabi::ring::{StackEnd, SLOT_LEN};
+        let (mut vol, dev, notify, _rx, _tx) = volume();
+        let mut res = FakeResolver::new();
+        // SAFETY: the device is a fake, the regions are leaked.
+        unsafe { vol.bring_rx() }.unwrap();
+        vol.on_call(&word(NIC_OP_BIND, 0xE1), &mut res);
+        let base = ring_frame();
+        // SAFETY: the frame is PAGES pages and nobody has it yet.
+        let mut stack = unsafe { StackEnd::create(base) };
+        assert_eq!(vol.on_call(&word(NIC_OP_ATTACH, base as u64), &mut res).status, NIC_OK);
+
+        stack.tx.push(b"one").unwrap();
+        stack.tx.push(b"two").unwrap();
+        assert!(stack.tx.must_kick());
+        vol.on_call(&word(NIC_OP_KICK, VOID_CAP), &mut res);
+        assert_eq!(dev.0.borrow().tx_log, vec![b"one".to_vec(), b"two".to_vec()]);
+
+        notify.0.borrow_mut().1.clear();
+        let before = dev.0.borrow().rx_submits;
+        dev.0.borrow_mut().rx_queue.extend([vec![1u8; 60], vec![2u8; 1514]]);
+        vol.on_irq();
+        assert_eq!(notify.0.borrow().1, vec![NIC_NOTIFY_RX], "one wake for the batch");
+        assert_eq!(dev.0.borrow().rx_submits, before + 2, "both buffers went back to the device");
+        let mut buf = [0u8; SLOT_LEN];
+        stack.rx.arm();
+        assert_eq!(stack.rx.pop(&mut buf), Ok(Some(60)));
+        assert_eq!(stack.rx.pop(&mut buf), Ok(Some(1514)));
+        assert_eq!(buf[1513], 2);
+        assert_eq!(stack.rx.pop(&mut buf), Ok(None));
+    }
+
+    #[test]
+    fn a_full_ring_leaves_packets_in_the_device_until_the_stack_makes_room() {
+        use nicabi::ring::{StackEnd, RX_SLOTS as RING_RX, SLOT_LEN};
+        let (mut vol, dev, _notify, _rx, _tx) = volume();
+        let mut res = FakeResolver::new();
+        // SAFETY: as above.
+        unsafe { vol.bring_rx() }.unwrap();
+        let base = ring_frame();
+        // SAFETY: as above.
+        let mut stack = unsafe { StackEnd::create(base) };
+        vol.on_call(&word(NIC_OP_ATTACH, base as u64), &mut res);
+        let total = RING_RX as usize + 3;
+        // The fake's token book is QUEUE_SIZE long: feed in two parts.
+        dev.0.borrow_mut().rx_queue.extend((0..total).map(|i| vec![i as u8; 64]));
+        vol.rx_by_token.resize(512, None);
+        vol.on_irq();
+        let mut buf = [0u8; SLOT_LEN];
+        for i in 0..RING_RX {
+            assert_eq!(stack.rx.pop(&mut buf), Ok(Some(64)));
+            assert_eq!(buf[0], i as u8);
+        }
+        assert_eq!(stack.rx.pop(&mut buf), Ok(None));
+        assert!(stack.rx.must_wake_producer(), "the driver waits for room");
+        vol.on_call(&word(NIC_OP_KICK, VOID_CAP), &mut res);
+        for i in RING_RX as usize..total {
+            assert_eq!(stack.rx.pop(&mut buf), Ok(Some(64)));
+            assert_eq!(buf[0], i as u8);
+        }
+    }
+
+    #[test]
+    fn bad_rings_are_refused_and_a_broken_one_is_dropped() {
+        use nicabi::ring::StackEnd;
+        let (mut vol, _dev, _notify, _rx, _tx) = volume();
+        let mut res = FakeResolver::new();
+        assert_eq!(vol.on_call(&word(NIC_OP_ATTACH, VOID_CAP), &mut res).status, NIC_E_NO_BUFFER);
+        assert_eq!(vol.on_call(&word(NIC_OP_ATTACH, 0xBAD), &mut res).status, NIC_E_IO);
+        let base = ring_frame();
+        assert_eq!(vol.on_call(&word(NIC_OP_ATTACH, base as u64), &mut res).status, NIC_E_REFUSED);
+        // SAFETY: as above.
+        let _stack = unsafe { StackEnd::create(base) };
+        assert_eq!(vol.on_call(&word(NIC_OP_ATTACH, base as u64), &mut res).status, NIC_OK);
+        // The TX lane's head jumps past its slots.
+        // SAFETY: inside the frame.
+        unsafe { (base.add(320) as *mut u32).write_volatile(1000) };
+        vol.on_call(&word(NIC_OP_KICK, VOID_CAP), &mut res);
+        assert!(vol.ring.is_none());
+    }
 
     #[test]
     fn info_encodes_the_mac_and_the_bound() {

@@ -25,7 +25,7 @@ use task_manager::registry::{SH_READY, SH_RUNNING};
 
 use crate::abi;
 use crate::dispatch::SyscallFlow;
-use crate::mock::{call, frame, ok, setup, setup_with, Ctx, MockArch};
+use crate::mock::{call, cpu, frame, ok, setup, setup_with, Ctx, MockArch};
 use crate::syserr::{code, decode_error, IpcError, SysError, TaskError};
 
 // ---------- Обвязка: usercopy-мок и прогон с ним ----------
@@ -1661,6 +1661,31 @@ fn task_kick_wakes_only_an_open_upcall() {
         decode_error(call(&c, abi::SYS_TASK_KICK, [weak, abi::CAP_KIND_REF, 0, 0, 0, 0])),
         Some(code::CAP_RIGHTS_MISMATCH)
     );
+}
+
+/// PLAN 5.3 (2026-12-12): a kick to a task RUNNING on another CPU
+/// pokes that CPU with the wake IPI (its dispatcher pass delivers the
+/// kick without waiting for the tick); a local Ready target gets no
+/// poke from this path (the pick itself delivers).
+#[test]
+fn kick_of_a_far_running_task_pokes_its_cpu() {
+    let c = setup_with(8);
+    let victim = spawn_victim(&c, 50);
+    let tid = tid_of(&c, victim);
+    // The victim runs on CPU 1 (the caller sits on CPU 0).
+    c.env.reg.update_task(tid, |rec| {
+        rec.home = cpu(1);
+        rec.task.state = TaskState::Running;
+        rec.task.upcall = system_types::upcall::UpcallCfg { entry: 0x402_000, alt_base: 0, alt_len: 0 };
+    }).unwrap();
+    assert_eq!(ok(&c, abi::SYS_TASK_KICK, [victim, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    assert_eq!(&*c.env.kick_log.lock(), &[1], "IPI ушёл на ядро бегущей");
+    assert!(up_state(&c, tid).2, "толчок ждёт доставки");
+    // A local Ready target: no poke (the pick delivers the kick).
+    let v2 = spawn_victim(&c, 50);
+    c.env.kick_log.lock().clear();
+    assert_eq!(ok(&c, abi::SYS_TASK_KICK, [v2, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    assert!(c.env.kick_log.lock().is_empty());
 }
 
 #[test]

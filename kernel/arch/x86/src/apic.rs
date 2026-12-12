@@ -67,6 +67,8 @@ const LVT_MASKED: u32 = 1 << 16;
 /// CPU видит СВОИ регистры — структура не делится между ядрами
 /// (экземпляр на CPU, п.18 — per-CPU static).
 pub struct Lapic {
+    /// x2APIC: регистры — MSR 0x800 + (смещение >> 4), 32-битные APIC ID.
+    x2: bool,
     /// Физадрес MMIO-блока (общий для всех CPU).
     pub mmio_phys: u64,
     hhdm: HhdmView,
@@ -104,7 +106,13 @@ pub fn init_for_cpu(
     hhdm: crate::state::HhdmView,
     timer_vector: u8,
 ) -> &'static Lapic {
+    // Режим один на машину: AP, поднятый прошивкой в xAPIC, переходит в
+    // x2APIC здесь, до первого обращения к своим регистрам.
+    if x2apic_active() {
+        enable_x2apic_this_cpu();
+    }
     let lap: &'static Lapic = Box::leak(Box::new(Lapic {
+        x2: x2apic_active(),
         mmio_phys,
         hhdm,
         bus_hz: AtomicU64::new(0),
@@ -119,11 +127,97 @@ pub fn init_for_cpu(
     lap
 }
 
+// ---------- Режим: xAPIC или x2APIC ----------
+
+/// IA32_APIC_BASE: включение (бит 11) и x2APIC (бит 10).
+const MSR_APIC_BASE: u32 = 0x1B;
+const APIC_BASE_EN: u64 = 1 << 11;
+const APIC_BASE_EXTD: u64 = 1 << 10;
+
+/// Режим машины: x2APIC включён на BSP и будет включён на каждом AP.
+static X2APIC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Работает ли ядро в x2APIC.
+pub fn x2apic_active() -> bool {
+    X2APIC.load(Ordering::Acquire)
+}
+
+/// Умеет ли CPU x2APIC (CPUID.1:ECX[21]).
+pub fn x2apic_possible() -> bool {
+    raw_cpuid::CpuId::new().get_feature_info().is_some_and(|f| f.has_x2apic())
+}
+
+/// Прошивка уже оставила этот CPU в x2APIC (тогда MMIO недоступен).
+pub fn x2apic_already() -> bool {
+    // SAFETY: IA32_APIC_BASE есть на любом CPU с APIC.
+    let base = unsafe { crate::regs::rdmsr(MSR_APIC_BASE) };
+    base & APIC_BASE_EXTD != 0
+}
+
+fn enable_x2apic_this_cpu() {
+    // SAFETY: переход xAPIC → x2APIC без выключения (EN остаётся 1).
+    unsafe {
+        let base = crate::regs::rdmsr(MSR_APIC_BASE);
+        if base & APIC_BASE_EXTD == 0 {
+            crate::regs::wrmsr(MSR_APIC_BASE, base | APIC_BASE_EN | APIC_BASE_EXTD);
+        }
+    }
+}
+
+/// Выбрать режим машины: `allow` — можно ли включить x2APIC самим
+/// (нет IOMMU, или он принимает 32-битные адреса — EIM). Уже включённый
+/// прошивкой x2APIC остаётся в любом случае. Вызывается на BSP до
+/// первого обращения к LAPIC; возвращает итоговый режим.
+pub fn select_mode(allow: bool) -> bool {
+    let on = x2apic_already() || (allow && x2apic_possible());
+    if on {
+        enable_x2apic_this_cpu();
+    }
+    X2APIC.store(on, Ordering::Release);
+    on
+}
+
+// ---------- Логический CPU → APIC ID ----------
+
+const APIC_IDS_MAX: usize = 256;
+/// Identity until [`set_apic_ids`]. The IDs may have holes (Ryzen 5 2600:
+/// 0–5, 8–13), so a CPU number is never an IPI destination by itself.
+static APIC_IDS: [core::sync::atomic::AtomicU32; APIC_IDS_MAX] = {
+    let mut t = [const { core::sync::atomic::AtomicU32::new(0) }; APIC_IDS_MAX];
+    let mut i = 0;
+    while i < APIC_IDS_MAX {
+        t[i] = core::sync::atomic::AtomicU32::new(i as u32);
+        i += 1;
+    }
+    t
+};
+
+/// Publishes the table (index = logical CPU). BSP, before the first IPI.
+pub fn set_apic_ids(ids: impl Iterator<Item = u32>) {
+    for (slot, id) in APIC_IDS.iter().zip(ids) {
+        slot.store(id, Ordering::Release);
+    }
+}
+
+/// The physical APIC ID of a logical CPU.
+pub fn apic_id_of(cpu: u32) -> u32 {
+    APIC_IDS.get(cpu as usize).map_or(cpu, |id| id.load(Ordering::Acquire))
+}
+
 /// Счётчик отправленных IPI (смоук-диагностика доставки: адресат×вектор).
 pub static IPI_SENT: AtomicU64 = AtomicU64::new(0);
 
 impl Lapic {
+    /// MSR x2APIC-регистра по смещению MMIO.
+    const fn msr(off: u64) -> u32 {
+        0x800 + (off >> 4) as u32
+    }
+
     fn r32(&self, off: u64) -> u32 {
+        if self.x2 {
+            // SAFETY: x2APIC включён на этом CPU, MSR — регистр LAPIC.
+            return unsafe { crate::regs::rdmsr(Self::msr(off)) } as u32;
+        }
         // SAFETY: MMIO-блок живого LAPIC; смещения регистра кратны 16.
         unsafe {
             core::ptr::read_volatile(
@@ -133,6 +227,11 @@ impl Lapic {
     }
 
     fn w32(&self, off: u64, v: u32) {
+        if self.x2 {
+            // SAFETY: см. r32.
+            unsafe { crate::regs::wrmsr(Self::msr(off), v as u64) };
+            return;
+        }
         // SAFETY: см. r32.
         unsafe {
             core::ptr::write_volatile(
@@ -144,7 +243,11 @@ impl Lapic {
 
     /// APIC-ID текущего CPU.
     pub fn id(&self) -> u32 {
-        self.r32(ID) >> 24
+        if self.x2 {
+            self.r32(ID)
+        } else {
+            self.r32(ID) >> 24
+        }
     }
 
     /// Программирование: маска локальных линий, делитель 16, SIVR-вкл.
@@ -249,7 +352,7 @@ impl Lapic {
 
     /// Диагностика: ICR_LO (последний IPI: вектор/статус доставки).
     pub fn debug_icr_lo(&self) -> u32 {
-        self.r32(ICR_LO)
+        self.r32(ICR_LO) // x2APIC: младшее слово ICR (MSR 0x830)
     }
 }
 
@@ -267,7 +370,20 @@ impl LocalIntc for Lapic {
             while m != 0 {
                 let bit = m.trailing_zeros();
                 m &= !(1 << bit);
-                let dest = (word as u64 * 64 + bit as u64) as u32;
+                let dest = apic_id_of((word as u64 * 64 + bit as u64) as u32);
+                if self.x2 {
+                    // Один 64-битный MSR: адресат в старшей половине,
+                    // статуса доставки нет — запись не ждёт.
+                    IPI_SENT.fetch_add(1, Ordering::Relaxed);
+                    // WRMSR to the ICR is not ordered after earlier stores
+                    // (xAPIC's uncached MMIO write was): the wake word, the
+                    // shootdown request must be visible before the IPI.
+                    // SAFETY: см. r32; a fence has no preconditions.
+                    unsafe { core::arch::x86_64::_mm_mfence() };
+                    // SAFETY: см. r32.
+                    unsafe { crate::regs::wrmsr(Self::msr(ICR_LO), ((dest as u64) << 32) | vector.as_u32() as u64) };
+                    continue;
+                }
                 self.w32(ICR_HI, dest << 24);
                 IPI_SENT.fetch_add(1, Ordering::Relaxed);
                 // DeliveryStatus бит 12: подождать готовности (idle).
@@ -469,7 +585,12 @@ pub fn init(
     timer_vector: u8,
     _alloc: &'static dyn SystemPageAllocator,
 ) -> &'static Lapic {
+    // A firmware's x2APIC outlives a boot that never chose a mode.
+    if !x2apic_active() && x2apic_already() {
+        X2APIC.store(true, Ordering::Release);
+    }
     let lap = LAPIC.call_once(|| Lapic {
+        x2: x2apic_active(),
         mmio_phys,
         hhdm,
         bus_hz: AtomicU64::new(0),

@@ -81,7 +81,7 @@ fn exit(code: u64) -> ! {
 }
 
 /// The DMA run: order 5 = 32 pages. Two descriptor rings (one page
-/// each), 8 RX + 4 TX slot pages; the rest is headroom.
+/// each), 14 RX + 8 TX slot pages; the rest is headroom.
 const SLAB_ORDER: u64 = 5;
 const SLAB_VA: u64 = 0x0000_6900_0000_0000;
 
@@ -120,7 +120,7 @@ fn serve<D: NicDevice>(
 ) -> ! {
     let rx = slots(slab, RX_SLOTS);
     let tx = slots(slab, TX_SLOTS);
-    let mut volume = Volume::new(dev, rx, tx, tokens, RealNotifyRoute);
+    let mut volume = Volume::new(dev, rx, tx, tokens, RealNotifyRoute { as_cap: nic.auth.as_cap });
     // SAFETY: the slot regions are the slab's own pages.
     if unsafe { volume.bring_rx() }.is_err() {
         exit(3);

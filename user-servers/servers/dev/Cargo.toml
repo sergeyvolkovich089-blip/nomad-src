@@ -31,6 +31,8 @@ spin = { version = "0.12.3", features = ["ticket_mutex"] }
 libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
 # The protocol both sides speak (plus the driver birthright contract).
 devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+# The ports no firmware-described device may claim (platabi::window).
+platabi = { package = "mimoza-platabi", path = "../../abi/platabi" }
 # The v5 boot variables: the config channel's frozen reader (the
 # module-window VarTable the loader bakes).
 boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }
@@ -44,6 +46,9 @@ timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi" }
 # The image pin: the manifest's optional sha256 attribute, verified by
 # the spawn pipeline (one ride frame streams any size).
 sha2 = { version = "0.10", default-features = false }
+# The driver signature: Ed25519 over SHA-256(image) ‖ SHA-256(manifest),
+# the app sidecars' own gate.
+permgate = { package = "mimoza-permgate", path = "../../abi/permgate" }
 # The load protocol the spawn pipeline drives (docs/link-server.md §5).
 linkabi = { package = "mimoza-linkabi", path = "../../abi/linkabi" }
 # The ELF parser the real load drives (the loader discipline's
@@ -58,3 +63,6 @@ pci = { package = "mimoza-pci", path = "../../abi/pcicfg", default-features = fa
 nomad = { package = "libnomad", path = "../../libnomad" }
 
 libshared = { path = "../../libshared" }
+
+[dev-dependencies]
+ed25519-compact = { version = "2", default-features = false }

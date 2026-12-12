@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 
 use nicabi::{
-    NicInfo, NIC_E_EMPTY, NIC_E_IO, NIC_OK, NIC_OP_BIND, NIC_OP_INFO, NIC_OP_RX, NIC_OP_TX,
+    NicInfo, NIC_E_EMPTY, NIC_E_IO, NIC_OK, NIC_OP_ATTACH, NIC_OP_BIND, NIC_OP_INFO, NIC_OP_KICK, NIC_OP_RX, NIC_OP_TX,
     Reply, Request, VOID_CAP,
 };
 use netplugabi::{Request as PlugRequest, VERDICT_ACCEPT, VERDICT_UNKNOWN};
@@ -205,6 +205,20 @@ pub(crate) fn call(ep: u64, data: &[u64; 4], caps: &[u64; 4]) -> Result<nomad::w
     call
 }
 
+/// A one-way word over a session [`call`] has already opened; `false`
+/// when it could not be sent.
+fn notify(ep: u64, data: &[u64; 4]) -> bool {
+    // SAFETY: the stack's one thread, as in `call`.
+    let sessions = unsafe { &mut *SESSIONS.slots.get() };
+    let Some(slot) = sessions.iter_mut().flatten().find(|s| s.ep == ep) else {
+        return false;
+    };
+    let mut msg = nomad::wire::MsgRegs::ZEROED;
+    msg.r[1..5].copy_from_slice(data);
+    let none = [nomad::cap::CapHandle(nomad::wire::VOID_CAP as usize); 4];
+    slot.session.send(&msg, &none).is_ok()
+}
+
 // ---------------------------------------------------------------------------
 // The frame pool (the real funnel's draw — the nomad verbs)
 // ---------------------------------------------------------------------------
@@ -212,6 +226,8 @@ pub(crate) fn call(ep: u64, data: &[u64; 4], caps: &[u64; 4]) -> Result<nomad::w
 /// The frame slots' fixed window: the stack's own high half (the
 /// pool frames mapped once at bring-up).
 pub const FRAME_WINDOW: u64 = 0x0000_6200_0000_0000;
+/// Where the packet ring maps.
+pub const RING_VA: u64 = 0x0000_6280_0000_0000;
 /// The frame size (a pool page — the ABI's max packet fits with
 /// room).
 pub const FRAME_LEN: usize = 4096;
@@ -458,6 +474,64 @@ impl NicClient {
             return Err(reply.status);
         }
         Ok(reply.result0 & nicabi::NIC_BIND_IRQ != 0)
+    }
+
+    /// `ATTACH`: draws the packet ring, maps it at [`RING_VA`] and hands
+    /// the driver a reference. On a refusal the frame is given back and
+    /// the stack keeps to `TX`/`RX`.
+    pub fn attach(&self, pool_cap: u64, as_cap: u64) -> Result<nicabi::ring::StackEnd, u64> {
+        use nicabi::ring;
+        use nomad::cap::{self, CapHandle, CapKind, Rights};
+        let word = |r: nomad::SysResult| match r {
+            nomad::SysResult::Ok(v) => Ok(v),
+            nomad::SysResult::Err(c) => Err(c as u64),
+        };
+        let aspace = CapHandle(as_cap as usize);
+        let frame = word(nomad::mem::mem_alloc_kind(
+            CapHandle(pool_cap as usize),
+            CapKind::Ref,
+            ring::ORDER,
+        ))?;
+        let offer = || {
+            word(nomad::mem::mem_map(
+                CapHandle(frame),
+                CapKind::Owned,
+                aspace,
+                CapKind::Ref,
+                RING_VA as usize,
+                Rights::READ.union(Rights::WRITE),
+            ))?;
+            // SAFETY: the frame's pages were just mapped here, and the
+            // driver has not seen them yet.
+            let end = unsafe { ring::StackEnd::create(RING_VA as *mut u8) };
+            let reference = mint_frame_ref(frame as u64)?;
+            let req = Request { opcode: NIC_OP_ATTACH, tag: 0, len: 0, frame_cap: reference };
+            match self.call_req(&req) {
+                Some(reply) if reply.status == NIC_OK => Ok(end),
+                Some(reply) => Err(reply.status),
+                None => {
+                    let _ = cap::cap_destroy(CapHandle(reference as usize));
+                    Err(NIC_E_IO)
+                }
+            }
+        };
+        offer().inspect_err(|_| {
+            let _ = nomad::mem::mem_unmap_kind(
+                aspace,
+                CapKind::Ref,
+                RING_VA as usize,
+                ring::PAGES * 4096,
+            );
+            let _ = cap::cap_destroy_owned(CapHandle(frame));
+        })
+    }
+
+    /// `KICK`: the driver looks at the ring. No reply, no wait.
+    pub fn kick(&self) -> bool {
+        let req = Request { opcode: NIC_OP_KICK, tag: 0, len: 0, frame_cap: VOID_CAP };
+        let (mut data, mut caps) = ([0u64; 4], [0u64; 4]);
+        req.encode(&mut data, &mut caps);
+        notify(self.driver_ep, &data)
     }
 
     /// The one CALL shape (the request's own cap slot rides in the

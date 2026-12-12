@@ -30,6 +30,28 @@ const ACPI_20_GUID = uefi.Guid{
     .node = [6]u8{ 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 },
 };
 
+/// GUID ACPI 1.0 RSDP (EB9D2D30-2D88-11D3-9A16-0090273FC14D).
+const ACPI_10_GUID = uefi.Guid{
+    .time_low = 0xeb9d2d30,
+    .time_mid = 0x2d88,
+    .time_high_and_version = 0x11d3,
+    .clock_seq_high_and_reserved = 0x9a,
+    .clock_seq_low = 0x16,
+    .node = [6]u8{ 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d },
+};
+
+/// GUID Flattened Device Tree (B1B621D5-F19C-41A5-830B-D9152C69AAE0).
+const EFI_DTB_TABLE_GUID = uefi.Guid{
+    .time_low = 0xb1b621d5,
+    .time_mid = 0xf19c,
+    .time_high_and_version = 0x41a5,
+    .clock_seq_high_and_reserved = 0x83,
+    .clock_seq_low = 0x0b,
+    .node = [6]u8{ 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 },
+};
+
+pub const ACPI_SPANS_MAX = 64;
+
 pub const Uefi = struct {
     bs: *uefi.tables.BootServices,
     /// Диагностический лог (смоук; можно оставить null).
@@ -39,6 +61,9 @@ pub const Uefi = struct {
     mmap_buf: [MMAP_BUF_SIZE]u8 align(@alignOf(uefi.tables.MemoryDescriptor)) = undefined,
     /// Выход: нормализованные регионы BootInfo.
     regions_out: [REGIONS_MAX]bootinfo.MemoryRegion = undefined,
+    /// Спаны памяти прошивки ACPI (Reclaim + NVS), собранные из memory map.
+    acpi_spans: [ACPI_SPANS_MAX]firmware.Span = undefined,
+    acpi_spans_n: usize = 0,
 
     /// Кэш корневого каталога ESP (лениво; жив до ExitBootServices).
     volume: ?*uefi.protocol.File = null,
@@ -49,6 +74,8 @@ pub const Uefi = struct {
             .memoryMapFn = memoryMapFn,
             .framebufferFn = framebufferFn,
             .rsdpFn = rsdpFn,
+            .dtbFn = dtbFn,
+            .acpiSpansFn = acpiSpansFn,
             .readFileSyncFn = readFileSyncFn,
             .loadFileFn = loadFileFn,
         };
@@ -60,6 +87,7 @@ pub const Uefi = struct {
         const self: *Uefi = @ptrCast(@alignCast(ctx));
 
         const map = try self.bs.getMemoryMap(&self.mmap_buf);
+        self.acpi_spans_n = 0;
         // Прошивка может отдать descriptor_size > sizeof(MemoryDescriptor)
         // (UEFI 2.x расширения) — итерация строго по descriptor_size,
         // иначе стрид по структуре читает мусор (аудит-урок смоука:
@@ -70,6 +98,19 @@ pub const Uefi = struct {
             const d: *const uefi.tables.MemoryDescriptor =
                 @ptrFromInt(@intFromPtr(map.ptr) + di * map.info.descriptor_size);
             if (n >= buf.len) return error.NoSpaceLeft;
+            const base = d.physical_start;
+            const pages = d.number_of_pages;
+            if ((d.type == .acpi_reclaim_memory or d.type == .acpi_memory_nvs) and pages > 0) {
+                if (self.acpi_spans_n > 0 and
+                    self.acpi_spans[self.acpi_spans_n - 1].base +%
+                    self.acpi_spans[self.acpi_spans_n - 1].pages *% 4096 == base)
+                {
+                    self.acpi_spans[self.acpi_spans_n - 1].pages += pages;
+                } else if (self.acpi_spans_n < ACPI_SPANS_MAX) {
+                    self.acpi_spans[self.acpi_spans_n] = .{ .base = base, .pages = pages };
+                    self.acpi_spans_n += 1;
+                }
+            }
             // Слияние с предыдущим регионом того же типа (UEFI любит
             // резать Conventional на куски) — экономим REGIONS_MAX.
             const kind: u64 = switch (d.type) {
@@ -77,8 +118,6 @@ pub const Uefi = struct {
                 .memory_mapped_io, .memory_mapped_io_port_space => bootinfo.REGION_MMIO,
                 else => bootinfo.REGION_RESERVED,
             };
-            const base = d.physical_start;
-            const pages = d.number_of_pages;
             if (n > 0 and buf[n - 1].kind == kind and
                 buf[n - 1].base +% buf[n - 1].pages *% 4096 == base)
             {
@@ -118,19 +157,37 @@ pub const Uefi = struct {
         };
     }
 
-    // ---- RSDP ----------------------------------------------------------
+    // ---- RSDP / DTB / ACPI spans ---------------------------------------
 
-    fn rsdpFn(ctx: *anyopaque) ?u64 {
-        const self: *Uefi = @ptrCast(@alignCast(ctx));
-        _ = self;
+    fn findConfigTable(guid: uefi.Guid) ?u64 {
         const st = uefi.system_table;
+        const want = std.mem.toBytes(guid);
         for (st.configuration_table[0..st.number_of_table_entries]) |entry| {
-            if (std.mem.eql(u8, &std.mem.toBytes(entry.vendor_guid), &std.mem.toBytes(ACPI_20_GUID))) {
+            if (std.mem.eql(u8, &std.mem.toBytes(entry.vendor_guid), &want)) {
                 return @intFromPtr(entry.vendor_table);
             }
         }
+        return null;
+    }
+
+    fn rsdpFn(ctx: *anyopaque) ?u64 {
+        _ = ctx;
+        if (findConfigTable(ACPI_20_GUID)) |p| return p;
+        if (findConfigTable(ACPI_10_GUID)) |p| return p;
         // Нет в config table — acpi.zig сделает fallback-скан EBDA/0xE0000.
         return null;
+    }
+
+    fn dtbFn(ctx: *anyopaque) ?u64 {
+        _ = ctx;
+        return findConfigTable(EFI_DTB_TABLE_GUID);
+    }
+
+    fn acpiSpansFn(ctx: *anyopaque, buf: []firmware.Span) []firmware.Span {
+        const self: *Uefi = @ptrCast(@alignCast(ctx));
+        const count = @min(self.acpi_spans_n, buf.len);
+        @memcpy(buf[0..count], self.acpi_spans[0..count]);
+        return buf[0..count];
     }
 
     // ---- том ESP -------------------------------------------------------

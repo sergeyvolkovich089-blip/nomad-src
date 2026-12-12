@@ -20,9 +20,9 @@
 <!-- The serving class: "net" — the role this driver's service
      contract speaks (NIC_ABI); a CLAIM_CLASS(net) finds this driver
      without ever knowing the slot. -->
-<driver class="net" name="net" exec="/system/drv/net.elf" rank="100">
+<driver class="net" name="net" exec="net.elf" rank="100">
   <match bus="pci" id="1af4:1041"/>
-  <irq route="inta"/>
+  <irq route="inta" msi="preferred"/>
   <dma pages="96" bits="64"/>
   <!-- The abort program (SRV.Dev runs it when the driver dies or is
        released, through its own BAR-frame authority): the common

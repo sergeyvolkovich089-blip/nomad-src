@@ -575,7 +575,16 @@ impl<T> ObjectTable<T> {
     pub fn new_capped(limit: usize) -> Self {
         Self {
             kinds: (0..crate::kobject::OBJECT_TYPE_COUNT)
-                .map(|_| KindTable::new())
+                .map(|kind| {
+                    let mut table = KindTable::new();
+                    // Type 0 is IRQ: its first cap would be the handle 0
+                    // that IPC reads as "no cap" (2026-12-11: srv-acpi's
+                    // SCI line arrived without its cap). Skip index 0.
+                    if kind == crate::kobject::IRQKObj::OBJID {
+                        table.next_id = 1;
+                    }
+                    table
+                })
                 .collect(),
             limit,
             used: 0,

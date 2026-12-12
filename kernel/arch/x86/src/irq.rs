@@ -179,6 +179,11 @@ pub fn handle_gsi(vector: u8) {
     };
     // Лок отпущен ДО EOI: обработчик мог поставить wake в mailbox.
     let _ = result;
+    // Уровневая линия: маска ДО EOI, иначе источник, ещё не обслуженный
+    // в юзере, возвращает то же прерывание сразу. Снимает IRQ_ACK.
+    if let Some(io) = crate::ioapic::try_ioapic() {
+        io.mask_if_level(gsi);
+    }
     lapic().eoi(IrqId::new(gsi));
 }
 
@@ -191,6 +196,7 @@ pub fn handle_gsi(vector: u8) {
 /// возможного свитча (не-EOI'нутый вектор глушит LAPIC: доставка
 /// перевззвода не произойдёт) и ДО возврата (прозрачный путь юзера).
 pub fn handle_timer(frame: &mut PreemptFrame) {
+    crate::amd_iommu::poll_events();
     let f = dispatch().lock().timer.clone();
     if let Some(f) = f {
         f(frame);

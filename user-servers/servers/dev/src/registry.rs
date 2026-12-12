@@ -152,7 +152,8 @@ pub struct PlatResource {
     pub phys: u64,
     pub len: u64,
     pub aux: u16,
-    /// Dev's cap handle (with kind bits) for this resource.
+    /// Dev's cap handle (with kind bits) for this resource; `0` — not
+    /// claimed yet (a device from `srv-acpi`'s table waits for a driver).
     pub cap: u64,
 }
 
@@ -161,6 +162,9 @@ pub struct PlatResource {
 pub struct PlatformDeviceRecord {
     pub hid: u32,
     pub uid: u16,
+    /// The ID of what it is compatible with (`0` = none): its driver
+    /// serves when nobody matches `hid`.
+    pub cid: u32,
     pub resources: Vec<PlatResource>,
     pub state: DevState,
     /// The driving record's index (`NO_DRIVER` = none).
@@ -272,19 +276,21 @@ impl Registry {
         }
     }
 
-    /// The scheduled re-walk's merge (C3): a fresh scan diffed against
-    /// the table — arrivals inserted `Present` (enumerated, never
-    /// claimable: `dev_cap` 0, the loader's grant map is a boot fact),
-    /// departures struck from the table (a running driver's device that
-    /// vanished leaves the driver to die on its own I/O — the watch
-    /// fires into the next table, `Unknown`, honestly). Returns
-    /// `(arrived, departed)` ECAM ids for the ledger, in scan order.
-    pub fn rewalk(&mut self, found: Vec<FunctionInfo>) -> (Vec<u64>, Vec<u64>) {
-        let found_ids: Vec<u64> = found.iter().map(|f| f.ecam_id()).collect();
+    /// Merges a fresh walk into the table. Arrivals come in `Present`
+    /// without a device cap: not claimable until the manager takes their
+    /// resources. Departures leave the table (another card in the same
+    /// slot is a departure and an arrival); their records go to the
+    /// caller, who has the driver to stop. Returns the arrived ECAM ids
+    /// and the departed records.
+    pub fn rewalk(&mut self, found: Vec<FunctionInfo>) -> (Vec<u64>, Vec<DeviceRecord>) {
+        let same = |a: &FunctionInfo, b: &FunctionInfo| {
+            a.ecam_id() == b.ecam_id() && a.vendor == b.vendor && a.device_id == b.device_id
+        };
+        let departed = self.devices.extract_if(.., |d| !found.iter().any(|f| same(f, &d.info))).collect();
         let mut arrived = Vec::new();
         for info in found {
             let id = info.ecam_id();
-            if self.devices.iter().any(|d| d.info.ecam_id() == id) {
+            if self.device_index(id).is_some() {
                 continue;
             }
             self.devices.push(DeviceRecord {
@@ -299,15 +305,6 @@ impl Registry {
             });
             arrived.push(id);
         }
-        let mut departed = Vec::new();
-        self.devices.retain(|d| {
-            if found_ids.contains(&d.info.ecam_id()) {
-                true
-            } else {
-                departed.push(d.info.ecam_id());
-                false
-            }
-        });
         (arrived, departed)
     }
 
@@ -321,6 +318,7 @@ impl Registry {
         self.platform_devices.push(PlatformDeviceRecord {
             hid,
             uid,
+            cid: 0,
             resources,
             state: DevState::Present,
             driver: NO_DRIVER,
@@ -338,6 +336,15 @@ impl Registry {
             .position(|d| platform_id(d.hid, d.uid) == device_id)
     }
 
+    /// The rank of `manifest` for `dev`; a match by compatible ID comes
+    /// after every match by its own.
+    fn platform_rank(manifest: &Manifest, dev: &PlatformDeviceRecord) -> Option<u32> {
+        manifest.effective_platform_rank(dev.hid).or_else(|| {
+            let rank = (dev.cid != 0).then(|| manifest.effective_platform_rank(dev.cid))??;
+            Some(rank.saturating_add(1 << 30))
+        })
+    }
+
     /// The best driver for platform device `idx` (any class).
     pub fn best_platform_match(&self, idx: usize) -> Option<(usize, u32)> {
         let dev = self.platform_devices.get(idx)?;
@@ -346,7 +353,7 @@ impl Registry {
         }
         let mut best: Option<(usize, u32)> = None;
         for (d_idx, rec) in self.drivers.iter().enumerate() {
-            if let Some(rank) = rec.manifest.effective_platform_rank(dev.hid) {
+            if let Some(rank) = Self::platform_rank(&rec.manifest, dev) {
                 if best.is_none() || rank < best.unwrap().1 {
                     best = Some((d_idx, rank));
                 }
@@ -366,7 +373,7 @@ impl Registry {
             if rec.manifest.serving_class != class {
                 continue;
             }
-            if let Some(rank) = rec.manifest.effective_platform_rank(dev.hid) {
+            if let Some(rank) = Self::platform_rank(&rec.manifest, dev) {
                 if best.is_none() || rank < best.unwrap().1 {
                     best = Some((d_idx, rank));
                 }
@@ -393,7 +400,7 @@ impl Registry {
             if rec.manifest.serving_class == devabi::DEV_CLASS_NONE {
                 continue;
             }
-            if let Some(rank) = rec.manifest.effective_platform_rank(dev.hid) {
+            if let Some(rank) = Self::platform_rank(&rec.manifest, dev) {
                 if best.is_none() || rank < best.unwrap().0 {
                     best = Some((rank, rec.manifest.serving_class, rec.manifest.iface_version));
                 }
@@ -422,7 +429,7 @@ impl Registry {
         driver
     }
 
-    fn clear_driver_slot(&mut self, driver: usize) {
+    pub(crate) fn clear_driver_slot(&mut self, driver: usize) {
         if driver != NO_DRIVER {
             let rec = &mut self.drivers[driver];
             rec.task_id = 0;
@@ -958,10 +965,10 @@ mod tests {
     fn matching_picks_the_smallest_effective_rank() {
         let mut r = registry();
         let exact = r.install(manifest(
-            "<driver name=\"virtio-blk\" exec=\"/drv/virtio_blk.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"virtio-blk\" exec=\"virtio_blk.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         ));
         let _by_class = r.install(manifest(
-            "<driver name=\"blk-generic\" exec=\"/drv/blk.elf\" rank=\"100\"><match bus=\"pci\" class=\"010002\"/></driver>",
+            "<driver name=\"blk-generic\" exec=\"blk.elf\" rank=\"100\"><match bus=\"pci\" class=\"010002\"/></driver>",
         ));
         let (best, rank) = r.best_match(0).expect("both claim it");
         assert_eq!(best, exact, "the exact rule outranks the class rule");
@@ -970,10 +977,10 @@ mod tests {
         // Swap the ranks: the class driver was declared more important.
         let mut r = registry();
         let exact = r.install(manifest(
-            "<driver name=\"virtio-blk\" exec=\"/drv/virtio_blk.elf\" rank=\"5000\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"virtio-blk\" exec=\"virtio_blk.elf\" rank=\"5000\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         ));
         let by_class = r.install(manifest(
-            "<driver name=\"blk-generic\" exec=\"/drv/blk.elf\" rank=\"1\"><match bus=\"pci\" class=\"010002\"/></driver>",
+            "<driver name=\"blk-generic\" exec=\"blk.elf\" rank=\"1\"><match bus=\"pci\" class=\"010002\"/></driver>",
         ));
         let (best, rank) = r.best_match(0).expect("both claim it");
         assert_eq!(best, by_class);
@@ -985,7 +992,7 @@ mod tests {
     fn bridges_and_cap_less_devices_never_match() {
         let mut r = registry();
         r.install(manifest(
-            "<driver name=\"anything\" exec=\"/drv/any.elf\"><match bus=\"pci\" class=\"060400\"/><match bus=\"pci\" id=\"8086:1235\"/><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"anything\" exec=\"any.elf\"><match bus=\"pci\" class=\"060400\"/><match bus=\"pci\" id=\"8086:1235\"/><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         ));
         assert_eq!(r.best_match(2), None, "a bridge is not claimable");
         assert_eq!(r.best_match(1), None, "no held device cap — no spawn");
@@ -999,10 +1006,10 @@ mod tests {
         // A typed block driver (worse rank) and an untyped one (better
         // rank) both claim the virtio-blk function.
         let untyped = r.install(manifest(
-            "<driver name=\"mystery\" exec=\"/drv/m.elf\" rank=\"1\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"mystery\" exec=\"m.elf\" rank=\"1\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         ));
         let blk = r.install(manifest(
-            "<driver name=\"blk\" exec=\"/drv/b.elf\" rank=\"500\" class=\"block\"><match bus=\"pci\" class=\"010002\"/></driver>",
+            "<driver name=\"blk\" exec=\"b.elf\" rank=\"500\" class=\"block\"><match bus=\"pci\" class=\"010002\"/></driver>",
         ));
         // The slot claim takes the untyped one (the plain ladder);
         // the role claim takes the typed one only.
@@ -1025,7 +1032,7 @@ mod tests {
     fn claim_gate_answers_every_state() {
         let mut r = registry();
         r.install(manifest(
-            "<driver name=\"virtio-blk\" exec=\"/drv/virtio_blk.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"virtio-blk\" exec=\"virtio_blk.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         ));
         assert_eq!(r.claimable(0x9999), Err(ClaimRefusal::BadDevice));
         assert_eq!(r.claimable(bridge().ecam_id()), Err(ClaimRefusal::NoAuthority(2)));
@@ -1044,7 +1051,7 @@ mod tests {
         let mut r = registry();
         let id = virtio_blk().ecam_id();
         r.install(manifest(
-            "<driver name=\"virtio-blk\" exec=\"/drv/virtio_blk.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"virtio-blk\" exec=\"virtio_blk.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         ));
         r.mark_running(0, 0, 7, 0xA1, 0xB2);
         assert_eq!(r.note_death(id), DeathOutcome::Restartable);
@@ -1068,7 +1075,7 @@ mod tests {
         let mut r = registry();
         let id = virtio_blk().ecam_id();
         r.install(manifest(
-            "<driver name=\"virtio-blk\" exec=\"/drv/virtio_blk.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"virtio-blk\" exec=\"virtio_blk.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         ));
 
         // A strike at t = 1s (the clock word is ns since boot).
@@ -1097,7 +1104,7 @@ mod tests {
         let mut r = registry();
         let id = virtio_blk().ecam_id();
         r.install(manifest(
-            "<driver name=\"virtio-blk\" exec=\"/drv/virtio_blk.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"virtio-blk\" exec=\"virtio_blk.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         ));
         // The no-clock form: the plain note_death — the strikes pile
         // for the machine's whole life, the old semantics unchanged.
@@ -1115,7 +1122,7 @@ mod tests {
         let mut r = registry();
         let id = virtio_blk().ecam_id();
         r.install(manifest(
-            "<driver name=\"virtio-blk\" exec=\"/drv/virtio_blk.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"virtio-blk\" exec=\"virtio_blk.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         ));
         r.mark_running(0, 0, 7, 0xA1, 0xB2);
         r.note_death(id); // one strike, restartable
@@ -1178,7 +1185,7 @@ mod tests {
             }],
         );
         let d = r.install(manifest(
-            r#"<driver name="rtc" exec="/rtc.elf" class="rtc"><match bus="platform" hid="PNP0B00"/></driver>"#,
+            r#"<driver name="rtc" exec="rtc.elf" class="rtc"><match bus="platform" hid="PNP0B00"/></driver>"#,
         ));
         assert_eq!(r.best_platform_match_of_class(idx, devabi::DEV_CLASS_RTC), Some((d, crate::manifest::RANK_DEFAULT)));
         assert_eq!(r.instances_of(devabi::DEV_CLASS_RTC), alloc::vec![Instance::Platform(idx)]);

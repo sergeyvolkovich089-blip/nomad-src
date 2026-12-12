@@ -97,6 +97,12 @@ void lw_draw_screen(struct gfx_surface *s, const struct lw_login *l, const struc
 /* The header panel alone (the shell screen keeps it); returns the first
  * row below it, shadow included. Draws over what is there. */
 int lw_draw_header(struct gfx_surface *s, const struct lw_clock *c);
+/* The heartbeat: a row of dots in the header's right end, one of them
+ * lit, `phase` picking which. The screen's owner moves it on a timer, so
+ * a frozen row means a frozen system (or a frozen lwsyslogin). Draws
+ * over the header only; returns the rows it touched in *lo..*hi. */
+void lw_draw_heartbeat(struct gfx_surface *s, unsigned phase, int *lo, int *hi);
+#define LW_HEARTBEAT_MS 250u
 
 /* The shell's input line, in the login panel's style at the bottom: the
  * prompt, the gray-underlined field with the text's tail, the cursor. */

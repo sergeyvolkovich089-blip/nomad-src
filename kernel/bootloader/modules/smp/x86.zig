@@ -62,11 +62,14 @@ const LOW_CANDIDATES = [_]u64{ 0x90000, 0x80000, 0x70000, 0x60000, 0x50000, 0x40
 /// Первая страница-кандидат, лежащая в non-MMIO регионе memory map и не
 /// пересекающаяся с excluded (образ ядра и т.п.).
 pub fn pickTrampolinePage(regions: []const bootinfo.MemoryRegion, excluded: []const frames.Span) Error!u64 {
-    for (LOW_CANDIDATES) |c| {
+    // Сначала свободная память; занятая прошивкой — запасной вариант
+    // (пишем туда только после ExitBootServices).
+    for ([_]bool{ true, false }) |strict| for (LOW_CANDIDATES) |c| {
         const cend = c + PAGE;
         var in_ram = false;
         for (regions) |r| {
             if (r.kind == bootinfo.REGION_MMIO) continue;
+            if (strict and r.kind != bootinfo.REGION_USABLE) continue;
             if (r.base <= c and cend <= r.base + r.pages * PAGE) {
                 in_ram = true;
                 break;
@@ -81,7 +84,7 @@ pub fn pickTrampolinePage(regions: []const bootinfo.MemoryRegion, excluded: []co
             }
         }
         if (!clash) return c;
-    }
+    };
     return error.NoLowPage;
 }
 
@@ -483,7 +486,9 @@ pub const Plan = struct {
 
 /// Подъём всех AP (вызывать ПОСЛЕ ExitBootServices). AP, не поднявшийся за
 /// таймаут, логируется и пропускается — boot продолжается меньшим числом ядер.
-pub fn bringUp(plan: Plan, identity_page: []u8, l: log.Log) void {
+/// Логический номер CPU = индекс в `apic_ids` (порядок BootInfo.cpus);
+/// APIC ID — только адрес: у Ryzen 5 они идут с дырой (0–5, 8–13).
+pub fn bringUp(plan: Plan, identity_page: []u8, l: log.Log, mark: *const fn (started: bool) void) void {
     const x2 = isX2apic();
     if (plan.cr3 >= 0x1_0000_0000) {
         l.print("smp: CR3={x} >= 4ГиБ — AP не поднять (инвариант трамплина)\n", .{plan.cr3});
@@ -503,7 +508,7 @@ pub fn bringUp(plan: Plan, identity_page: []u8, l: log.Log) void {
     for (plan.apic_ids, 0..) |id, i| {
         if (id == currentApicId(plan.lapic_mmio)) continue; // BSP уже исполняется
         const stack = if (i < plan.stack_tops_vma.len) plan.stack_tops_vma[i] else 0;
-        writeCtrl(identity_page, plan.target_vma, stack, plan.cr3, id);
+        writeCtrl(identity_page, plan.target_vma, stack, plan.cr3, i);
         l.print("smp: INIT -> {d}\n", .{id});
         sendIcr(plan.lapic_mmio, x2, icrInit(id));
         // MP-протокол: пауза между INIT и первым SIPI. SIPI, пришедший ДО
@@ -520,8 +525,9 @@ pub fn bringUp(plan: Plan, identity_page: []u8, l: log.Log) void {
         }
         const started = mmioRd(plan.tramp_page_phys + CTRL_STARTED) != 0;
         const stage = mmioRd(plan.tramp_page_phys + CTRL_DEBUG);
+        mark(started);
         if (started) {
-            l.print("smp: AP apic_id={d} стартовал (cpu_id={d}, stack={x})\n", .{ id, id, stack });
+            l.print("smp: AP apic_id={d} стартовал (cpu_id={d}, stack={x})\n", .{ id, i, stack });
         } else {
             l.print("smp: AP apic_id={d} НЕ ответил: stage={x} esr={x}\n", .{ id, stage, esrRead(plan.lapic_mmio, x2) });
         }

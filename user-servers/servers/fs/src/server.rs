@@ -1670,7 +1670,7 @@ impl Vfs {
         if !fs::valid_component(name) || name == FORK_DIR {
             return Err(FS_E_BAD_PATH);
         }
-        if target.is_some_and(|t| !fs::valid_target(t)) {
+        if target.is_some_and(|t| !fs::valid_symlink_body(t)) {
             return Err(FS_E_BAD_PATH);
         }
         let (backend, dir_node, dir_generation, global, local, user, dir_local) = {
@@ -1864,7 +1864,10 @@ impl Vfs {
             (f.backend, f.node, f.generation)
         };
         if backend != d_backend {
-            return Err(fs::FS_E_UNSUPPORTED);
+            // v9 (2026-12-12): the cross-volume refusal has its own
+            // word — POSIX EXDEV, distinct from a backing that never
+            // spoke links at all (E_UNSUPPORTED).
+            return Err(fs::FS_E_XDEV);
         }
         if self.backends[backend].stat_brief(node).is_some_and(|s| s.kind == Kind::Dir) {
             return Err(fs::FS_E_NOT_FILE);
@@ -3091,11 +3094,21 @@ mod tests {
         // open("/jump") answers the LINK's own shape.
         let (_, _, size) = v.open(1, "/jump").unwrap();
         assert_eq!(size, "/dirs/d1".len() as u64);
-        // A dot-bearing target refuses (the no-dots boundary).
-        assert_eq!(
-            v.create_symlink(1, 0, "dots", "../up", 0),
-            Err(fs::FS_E_BAD_PATH)
-        );
+        // B.1 (2026-12-12): a dot-bearing BODY is legal — ".." steps
+        // to the physical parent (the root is its own floor), "." skips.
+        let up = dir(&mut v, 1, 0, "up", 0);
+        let upleaf = file(&mut v, 1, up, "leaf", 0);
+        v.write(1, upleaf, 0, b"up-payload", 1).unwrap();
+        v.create_symlink(1, 0, "dots", "../up", 0).unwrap();
+        v.create_symlink(1, dirs, "upd", "../up", 0).unwrap();
+        let (h, _, _) = v.open(1, "/dots/leaf").unwrap();
+        let mut out = [0u8; 16];
+        assert_eq!(v.read(1, h, 0, &mut out).unwrap(), 10);
+        assert_eq!(&out[..10], b"up-payload");
+        // The link inside /dirs: ".." climbs to the root, then up.
+        let (h2, _, _) = v.open(1, "/dirs/upd/leaf").unwrap();
+        assert_eq!(v.read(1, h2, 0, &mut out).unwrap(), 10);
+        assert_eq!(&out[..10], b"up-payload");
         // A loop bites only when FOLLOWED (the intermediate use);
         // the final use answers the link's own shape.
         v.create_symlink(1, 0, "p", "/q", 0).unwrap();
@@ -3835,8 +3848,9 @@ mod tests {
         assert_eq!(v.read(1, link, 0, &mut buf).unwrap(), 1, "READ is readlink");
         assert_eq!(&buf[..1], b"f");
         assert_eq!(v.write(1, link, 0, b"y", 4), Err(fs::FS_E_UNSUPPORTED));
-        // An illegal target shape refuses at the core too.
-        assert_eq!(v.create_symlink(1, root, "bad", "../up", 5), Err(FS_E_BAD_PATH));
+        // B.1 (2026-12-12): a dot-bearing body is legal at the core
+        // too (the resolvers walk it physically).
+        assert!(v.create_symlink(1, root, "dots", "../up", 5).is_ok());
     }
 
     // -- v5: the event plane (ЗВ-3) --------------------------------------

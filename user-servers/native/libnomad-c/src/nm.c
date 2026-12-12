@@ -47,6 +47,11 @@ int64_t nm_map(uint64_t frame, int owned, uint64_t va, unsigned cache) {
                                NOMAD_CAP_REF, va, NOMAD_RIGHT_READ | NOMAD_RIGHT_WRITE, cache);
 }
 
+int64_t nm_map_ro(uint64_t frame, uint64_t va) {
+    return nomad_mem_map_cache(frame, NOMAD_CAP_REF, handle_of(NM_ROLE_SELF_AS), NOMAD_CAP_REF, va,
+                               NOMAD_RIGHT_READ, NOMAD_MAP_CACHE_DEFAULT);
+}
+
 void nm_unmap(uint64_t va, uint64_t len) {
     (void)nomad_syscall4(NOMAD_SYS_MEM_UNMAP, handle_of(NM_ROLE_SELF_AS), NOMAD_CAP_REF, va, len);
 }

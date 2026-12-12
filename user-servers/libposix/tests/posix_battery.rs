@@ -109,6 +109,18 @@ impl Vfs for FakeVfs {
             .map_err(VfsError::Fs)
     }
 
+    fn link(&mut self, file: u64, dir: u64, name: &str) -> Result<(), VfsError> {
+        self.server.link(BRAND, file, dir, name, NOW).map_err(VfsError::Fs)
+    }
+
+    fn mount(&mut self, dir: u64, target: &str) -> Result<(), VfsError> {
+        self.server.mount(BRAND, dir, target).map_err(VfsError::Fs)
+    }
+
+    fn umount(&mut self, target: &str) -> Result<(), VfsError> {
+        self.server.umount(BRAND, target).map_err(VfsError::Fs)
+    }
+
     fn truncate(&mut self, handle: u64, len: u64) -> Result<(), VfsError> {
         self.server.truncate(BRAND, handle, len, NOW).map_err(VfsError::Fs)
     }
@@ -475,6 +487,118 @@ fn unlink_keeps_the_open_payload() {
     assert_eq!(p.open("/ghost", O_RDONLY).unwrap_err(), Errno::NoEnt);
 }
 
+/// The hard link's POSIX row (2026-12-12): the second name reads the
+/// same payload, the first name's unlink keeps it, a directory source
+/// refuses EPERM (the client's own check), an existing target EEXIST.
+#[test]
+fn link_adds_a_name_and_the_payload_survives_unlink() {
+    let mut p = posix();
+    seed(&mut p, "/f", b"data");
+    p.link("/f", "/g").unwrap();
+    let fd = p.open("/g", O_RDONLY).unwrap();
+    let mut buf = [0u8; 8];
+    let n = p.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"data");
+    p.close(fd).unwrap();
+    // The first name goes; the payload lives under the second.
+    p.unlink("/f").unwrap();
+    let fd = p.open("/g", O_RDONLY).unwrap();
+    let n = p.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"data");
+    p.close(fd).unwrap();
+    assert_eq!(p.link("/g", "/g").unwrap_err(), Errno::Exist);
+    assert_eq!(p.link("/nope", "/x").unwrap_err(), Errno::NoEnt);
+    p.mkdir("/d").unwrap();
+    assert_eq!(p.link("/d", "/dl").unwrap_err(), Errno::Perm);
+    // The synthetic trees refuse either end.
+    assert_eq!(p.link("/g", "/dev/x").unwrap_err(), Errno::RoFs);
+}
+
+/// The bind-only mount plane (2026-12-12): the session's own namespace
+/// copies on the first mount, the binding shows the source tree,
+/// umount refuses EBUSY while a handle lives through it and restores
+/// the old view after the last close.
+#[test]
+fn mount_binds_and_umount_restores_the_session_view() {
+    let mut p = posix();
+    p.mkdir("/data").unwrap();
+    seed(&mut p, "/data/f", b"new");
+    p.mkdir("/view").unwrap();
+    seed(&mut p, "/view/old", b"old");
+    p.mount("/data", "/view").unwrap();
+    let fd = p.open("/view/f", O_RDONLY).unwrap();
+    let mut buf = [0u8; 8];
+    let n = p.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"new");
+    assert_eq!(p.open("/view/old", O_RDONLY).unwrap_err(), Errno::NoEnt);
+    // A handle through the binding holds it: EBUSY.
+    assert_eq!(p.umount("/view").unwrap_err(), Errno::Busy);
+    p.close(fd).unwrap();
+    p.umount("/view").unwrap();
+    let fd = p.open("/view/old", O_RDONLY).unwrap();
+    let n = p.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"old");
+    p.close(fd).unwrap();
+    // Not its own binding anymore.
+    assert_eq!(p.umount("/view").unwrap_err(), Errno::NoEnt);
+    // The root and the synthetic trees refuse.
+    assert_eq!(p.mount("/data", "/").unwrap_err(), Errno::Acces);
+    assert_eq!(p.mount("/data", "/dev").unwrap_err(), Errno::RoFs);
+    // A file source is ENOTDIR.
+    assert_eq!(p.mount("/view/old", "/data").unwrap_err(), Errno::NotDir);
+}
+
+/// B.1 (2026-12-12): `..` after a symlinked component pops the
+/// PHYSICAL stack — the directory the link targets, not the lexical
+/// spelling; chdir/realpath reconstruct the physical word; a
+/// dot-bearing symlink BODY walks physically on the server too.
+#[test]
+fn dotdot_after_a_symlink_resolves_physically() {
+    let mut p = posix();
+    p.mkdir("/a").unwrap();
+    p.mkdir("/a/sub").unwrap();
+    seed(&mut p, "/a/f", b"physical");
+    p.mkdir("/x").unwrap();
+    seed(&mut p, "/x/f", b"lexical");
+    p.symlink("/x/link", "/a/sub").unwrap();
+    // Lexically /x/link/../f is /x/f; physically it is /a/f.
+    let fd = p.open("/x/link/../f", O_RDONLY).unwrap();
+    let mut buf = [0u8; 16];
+    let n = p.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"physical");
+    p.close(fd).unwrap();
+    // realpath reconstructs the physical word.
+    let mut out = [0u8; 64];
+    let n = p.realpath("/x/link/../f", &mut out).unwrap();
+    assert_eq!(&out[..n], b"/a/f");
+    // chdir through the link lands in the PHYSICAL dir; a later `..`
+    // pops the real stack.
+    p.chdir("/x/link").unwrap();
+    let mut cwd = [0u8; 64];
+    let n = p.getcwd(&mut cwd).unwrap();
+    assert_eq!(&cwd[..n], b"/a/sub");
+    p.chdir("..").unwrap();
+    let n = p.getcwd(&mut cwd).unwrap();
+    assert_eq!(&cwd[..n], b"/a");
+    // A dot-bearing BODY: the server's intermediate follow climbs.
+    p.symlink("/x/up", "../a").unwrap();
+    let fd = p.open("/x/up/f", O_RDONLY).unwrap();
+    let n = p.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"physical");
+    p.close(fd).unwrap();
+    // The trailing follow of a .. body: stat sees the target dir.
+    let mut st = mimoza_libposix::stat::Stat::zeroed();
+    p.stat("/x/up", &mut st).unwrap();
+    assert_eq!(st.st_mode & 0xF000, mimoza_libposix::stat::S_IFDIR);
+    // unlink through the pair removes the PHYSICAL name only.
+    p.unlink("/x/link/../f").unwrap();
+    assert_eq!(p.open("/a/f", O_RDONLY).unwrap_err(), Errno::NoEnt);
+    let fd = p.open("/x/f", O_RDONLY).unwrap();
+    let n = p.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"lexical");
+    p.close(fd).unwrap();
+}
+
 #[test]
 fn symlinks_follow_and_bound() {
     let mut p = posix();
@@ -533,8 +657,9 @@ fn symlink_targets_walk_whole_paths() {
     // The target budget: over-long refuses.
     let long = format!("/{}", "a".repeat(5000));
     assert_eq!(p.symlink("/toolong", &long).unwrap_err(), Errno::InVal);
-    // A target with dots refuses (the server's no-dots boundary).
-    assert_eq!(p.symlink("/dots", "../up").unwrap_err(), Errno::InVal);
+    // B.1 (2026-12-12): a dot-bearing BODY is legal (the resolvers
+    // walk it physically); the wire paths still refuse dots.
+    p.symlink("/dots", "../up").unwrap();
 }
 
 #[test]

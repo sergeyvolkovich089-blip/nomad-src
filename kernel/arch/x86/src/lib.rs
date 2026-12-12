@@ -62,6 +62,7 @@ pub mod idt;
 pub mod iommu;
 pub mod ioport;
 pub mod ioapic;
+pub mod klog;
 pub mod pat;
 pub mod irq;
 pub mod percpu;

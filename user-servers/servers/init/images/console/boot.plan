@@ -7,7 +7,10 @@ power platform:NMD0001 97 drv-power
 ps2 platform:PNP0303 115 drv-ps2
 dev dev 105 srv-dev facts=facts-dev.bin
 input input 112 srv-input
+srv-net net 90 srv-net
 srv-auth auth 74 srv-auth facts=facts-auth.bin
 perm perm 82 srv-perm facts=facts-perm.bin
 exec exec 80 srv-exec
+srv-acpi acpi 72 srv-acpi
+srv-log log 20 srv-log
 lwsyslogin console 100 lwsyslogin

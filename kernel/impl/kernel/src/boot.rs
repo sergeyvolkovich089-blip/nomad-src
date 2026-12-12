@@ -204,11 +204,15 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     }
     // SAFETY: заголовок валиден; массивы — контракт загрузчика.
     let regions: &'static [system_types::boot::MemoryRegion] = unsafe { bi.regions() };
-    PHYSICAL_REGIONS.call_once(|| regions);
     // SAFETY: см. regions.
     let cpus = unsafe { bi.cpus() };
     // SAFETY: см. regions.
     let modules = unsafe { bi.modules() };
+    // Логический CPU → APIC ID: до первого IPI.
+    arch_x86::apic::set_apic_ids(cpus.iter().map(|c| c.apic_id as u32));
+    // Экран — с этой строки: дальше любая остановка видна без кабеля.
+    // SAFETY: загрузчик отображает буфер GOP в HHDM (pipeline, шаг 7).
+    unsafe { crate::panic_screen::init_early(&bi.framebuffer, addr_of(&raw const __hhdm_base)) };
     say("nomad kernel: bootinfo ok (magic/version)");
 
     if bi.source.gpt_partition_guid().is_some() {
@@ -562,6 +566,14 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         );
         say(&msg);
     }
+    // RESOURCE_CLAIM refuses whatever is not device memory; the kernel's own
+    // devices (IOMMU units) look like device memory, so they are listed as
+    // reserved. Whoever programs an IOMMU is not isolated by it.
+    let mut claimable = regions.to_vec();
+    claimable.extend(crate::dma::unit_pages(bi.acpi_rsdp, hhdm_view).into_iter().map(|(base, pages)| {
+        system_types::boot::MemoryRegion { base, pages, kind: system_types::boot::REGION_RESERVED }
+    }));
+    PHYSICAL_REGIONS.call_once(|| alloc::boxed::Box::leak(claimable.into_boxed_slice()));
     match crate::dma::init(
         bi.acpi_rsdp,
         USER_FRAMES.get().unwrap() as &dyn SystemPageAllocator,
@@ -702,6 +714,29 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         );
         say("nomad kernel: boot pack seeded");
     }
+    // The log ring: serial's twin in memory, for machines without a cable.
+    {
+        const LOG_ORDER: usize = 7; // 128 pages: a header and 508 KiB of text
+        let alloc = USER_FRAMES.get().unwrap() as &dyn SystemPageAllocator;
+        if let Ok(phys) = alloc.alloc_range(LOG_ORDER) {
+            let pages = 1usize << LOG_ORDER;
+            // SAFETY: a fresh range the HHDM covers; zeroed before use.
+            unsafe {
+                let ptr = hhdm_view.ptr(phys.as_usize());
+                core::ptr::write_bytes(ptr, 0, pages * 4096);
+                arch_x86::klog::attach(ptr as usize, pages);
+            }
+            if let Ok(oid) = FRAMES.get().unwrap().seed(phys, pages) {
+                seed_boot_cap::<FrameRangeKObj>(
+                    pid,
+                    &mut boot_caps,
+                    [system_impl::abi::BOOT_CAP_LOG, 0, 0, 0],
+                    oid,
+                );
+                say("nomad kernel: log ring seeded");
+            }
+        }
+    }
     BOOT_CAPS.call_once(|| BootCaps {
         owner: pid,
         entries: boot_caps,
@@ -840,7 +875,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     let tsc_hz = arch_x86::apic::TSC_HZ.load(Ordering::Acquire);
     _lapic.calibrate(tsc_hz);
     say(&alloc::format!(
-        "nomad kernel: apic ok: lapic={:#x} ioapic={:#x} bus={}_Гц tsc={}_МГц",
+        "nomad kernel: apic ok ({}): lapic={:#x} ioapic={:#x} bus={}_Гц tsc={}_МГц",
+        if arch_x86::apic::x2apic_active() { "x2apic" } else { "xapic" },
         bi.lapic_mmio,
         bi.ioapic_phys,
         _lapic.bus_hz(),
@@ -972,6 +1008,27 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         // HPET timer 0 в режиме Legacy Replacement приходит на GSI 2.
         // Оба контроллера настроены на фронт; обработчик публикуем до unmask.
         const HPET_LEGACY_GSI: u32 = 2;
+        // Every other line waits masked with its handler in place: IRQ_BIND
+        // with a mode (the SCI, the ISA devices) sets the trigger and opens
+        // it. The vector is the line's own (`gsi_vector`).
+        {
+            let ioapic = arch_x86::ioapic::ioapic();
+            for line in 0..ioapic.lines().min(arch_x86::irq::MAX_GSI) {
+                if line == HPET_LEGACY_GSI && bi.hpet_phys != 0 {
+                    continue;
+                }
+                ioapic
+                    .program(
+                        line,
+                        arch_x86::irq::gsi_vector(line),
+                        apic_id_of(CPU0),
+                        TriggerMode::Edge,
+                        Polarity::ActiveHigh,
+                    )
+                    .expect("program GSI");
+                let _ = arch_x86::irq::bind_gsi(line, alloc::boxed::Box::new(IrqNotify));
+            }
+        }
         if bi.hpet_phys != 0 {
             let ioapic = arch_x86::ioapic::ioapic();
             let line = HPET_LEGACY_GSI;
@@ -1525,6 +1582,17 @@ impl system_types::traits::irq::IpiHandler for WakeDrain {
             nt.drain_wakes(reg, cpu, &mut q);
             crate::dispatcher::preempt_soon_if_better(&mut q);
         }
+        // PLAN 5.3 (2026-12-12): the kick IPI — the CURRENT task of this
+        // CPU has a deliverable kick pending (TASK_KICK from another
+        // CPU). No better task need exist: force the dispatcher pass so
+        // the kick lands in the task's frame now, not at the next tick.
+        if let Some((tid, _)) = crate::dispatcher::current_task() {
+            let mut kick = false;
+            let _ = reg.with_task_mut(cpu, tid, |rec| kick = rec.task.kick_ready());
+            if kick {
+                crate::boot::timer_fire_now();
+            }
+        }
     }
 }
 
@@ -1618,6 +1686,9 @@ impl IrqController for RoutedIntc {
     fn unmask(&self, irq: IrqId) -> Result<(), IrqError> {
         arch_x86::ioapic::ioapic().unmask(irq)
     }
+    fn ack(&self, irq: IrqId) -> Result<(), IrqError> {
+        arch_x86::ioapic::ioapic().ack(irq)
+    }
     fn pending(&self, irq: IrqId) -> Result<bool, IrqError> {
         arch_x86::ioapic::ioapic().pending(irq)
     }
@@ -1626,20 +1697,9 @@ impl IrqController for RoutedIntc {
 /// Шов `IRQ_AFFINITY` для GSI: поднимается при живом IO-APIC (boot).
 pub static IRQ_ROUTER: Once<&'static dyn IrqController> = Once::new();
 
-/// Таблица «логический CPU → APIC ID» (шаг 25): копия BootInfo.cpus,
-/// публикуется мостом DMA при init. Пустая до init — идентичность
-/// (QEMU: apic_id == номер ядра на малых счётах).
-pub static APIC_IDS: Once<&'static [u64]> = Once::new();
-
-/// Физический APIC ID логического ядра (идентичность без таблицы).
+/// Физический APIC ID логического ядра (таблица — arch_x86::apic).
 pub fn apic_id_of(cpu: CpuId) -> CpuId {
-    match APIC_IDS.get() {
-        Some(table) => match table.get(cpu.as_u32() as usize) {
-            Some(apic) => CpuId::new(*apic as u32),
-            None => cpu,
-        },
-        None => cpu,
-    }
+    CpuId::new(arch_x86::apic::apic_id_of(cpu.as_u32()))
 }
 
 /// Юзерский фолт (п.6 + шаг 24): kill ИЛИ остановка с сообщением
@@ -1842,6 +1902,9 @@ pub fn boot_stack_top() -> usize {
 
 pub(crate) fn say(s: &str) {
     debug::log(s);
+    crate::panic_screen::boot_line(s);
+    // A line each: the log ring (and a human) reads these one per line.
+    debug::log("\n");
 }
 
 /// Диагностический вывод ядра (п.3 — убрать по стабилизации).

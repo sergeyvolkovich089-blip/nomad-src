@@ -1,4 +1,4 @@
 <?xml version="1.0"?>
-<driver name="rtc" exec="/system/drv/rtc.elf" rank="100" class="rtc">
+<driver name="rtc" exec="rtc.elf" rank="100" class="rtc">
   <match bus="platform" hid="PNP0B00"/>
 </driver>

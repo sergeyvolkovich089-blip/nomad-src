@@ -1,7 +1,9 @@
 /* libposix's POSIX names for C programs: bare-named wrappers over the
  * posix_* exports (libposix/src/real.rs). Each moves libposix's errno
  * into the C errno on failure. What nomad does not have answers ENOSYS
- * (fork, exec, link, fdopen) rather than pretending. */
+ * (fork, exec, popen, ftruncate) rather than pretending. */
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -11,13 +13,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
 
 int posix_errno(void);
 int posix_open(const char *path, int flags);
@@ -57,8 +62,15 @@ struct posix_sigaction {
 };
 int posix_sigaction(int sig, const struct posix_sigaction *act, struct posix_sigaction *old);
 int posix_sigprocmask(int how, const unsigned *set, unsigned *old);
+unsigned posix_sigmask_save(void);
+void posix_sigmask_restore(unsigned bits);
 int posix_uname(void *out);
 long posix_waitpid(long pid, int *status, int flags);
+long posix_readlink(const char *path, char *buf, size_t size);
+long posix_getdents(int fd, void *buf, size_t size);
+int posix_link(const char *old, const char *new_path);
+int posix_mount(const char *source, const char *target, const char *fstype, unsigned long flags, const void *data);
+int posix_umount(const char *target);
 
 static int fail(void) {
     errno = posix_errno();
@@ -108,23 +120,105 @@ long __nomad_stdio_read(int fd, void *buf, size_t size, int *err) {
 
 /* --- <stdio.h> bridges -------------------------------------------------- */
 
+FILE *__nomad_stdio_fdopen(int fd, const char *mode, int *err);
+int __nomad_stdio_fileno(FILE *f);
+
+long __nomad_stdio_seek(int fd, long offset, int whence, int *err) {
+    long at = posix_lseek(fd, offset, whence);
+    if (at < 0)
+        *err = posix_errno();
+    return at;
+}
+int __nomad_stdio_close(int fd) { return posix_close(fd) < 0 ? posix_errno() : 0; }
+
 int fileno(FILE *f) {
-    if (f == stdin)
-        return 0;
-    if (f == stdout)
-        return 1;
-    if (f == stderr)
-        return 2;
-    errno = EBADF;
-    return -1;
+    int fd = __nomad_stdio_fileno(f);
+    if (fd < 0)
+        errno = EBADF;
+    return fd;
 }
 
 FILE *fdopen(int fd, const char *mode) {
-    (void)fd;
+    int err = 0;
+    FILE *f = __nomad_stdio_fdopen(fd, mode, &err);
+    if (!f)
+        errno = err;
+    return f;
+}
+
+FILE *popen(const char *command, const char *mode) {
+    (void)command;
     (void)mode;
     errno = ENOSYS;
     return nullptr;
 }
+int pclose(FILE *stream) {
+    (void)stream;
+    return nosys();
+}
+
+/* --- <stdlib.h>, <strings.h> ------------------------------------------ */
+
+/* The environment: the birth blob's array until the first change, then a
+ * heap copy of it. Replaced words are not freed (getenv's answers and
+ * putenv's words may still be in use). */
+static int env_put(const char *name, size_t n, char *word) {
+    static char **owned;
+    char ***slot = __nomad_environ_slot(), **env = *slot;
+    size_t count = 0, at = (size_t)-1;
+    for (; env && env[count]; count++)
+        if (strncmp(env[count], name, n) == 0 && env[count][n] == '=')
+            at = count;
+    if (!word && at == (size_t)-1)
+        return 0;
+    char **copy = malloc((count + 2) * sizeof *copy);
+    if (!copy) {
+        errno = ENOMEM;
+        return -1;
+    }
+    size_t k = 0;
+    for (size_t i = 0; i < count; i++)
+        if (i != at)
+            copy[k++] = env[i];
+    if (word)
+        copy[k++] = word;
+    copy[k] = nullptr;
+    if (owned == env)
+        free(owned);
+    *slot = owned = copy;
+    return 0;
+}
+int setenv(const char *name, const char *value, int overwrite) {
+    size_t n = strlen(name);
+    if (!n || strchr(name, '=')) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!overwrite && getenv(name))
+        return 0;
+    char *word = malloc(n + strlen(value) + 2);
+    if (!word) {
+        errno = ENOMEM;
+        return -1;
+    }
+    sprintf(word, "%s=%s", name, value);
+    return env_put(name, n, word);
+}
+int unsetenv(const char *name) { return env_put(name, strlen(name), nullptr); }
+int putenv(char *word) {
+    char *eq = strchr(word, '=');
+    return eq ? env_put(word, (size_t)(eq - word), word) : unsetenv(word);
+}
+
+int strncasecmp(const char *a, const char *b, size_t n) {
+    for (; n; a++, b++, n--) {
+        int d = tolower((unsigned char)*a) - tolower((unsigned char)*b);
+        if (d || !*a)
+            return d;
+    }
+    return 0;
+}
+int strcasecmp(const char *a, const char *b) { return strncasecmp(a, b, (size_t)-1); }
 
 /* --- <unistd.h> -------------------------------------------------------- */
 
@@ -133,12 +227,21 @@ ssize_t write(int fd, const void *buf, size_t n) { CHECK(posix_write(fd, buf, n)
 int close(int fd) { CHECK(posix_close(fd)); }
 off_t lseek(int fd, off_t off, int whence) { CHECK(posix_lseek(fd, off, whence)); }
 int unlink(const char *path) { CHECK(posix_unlink(path)); }
-int rmdir(const char *path) { CHECK(posix_rmdir(path)); }
-int link(const char *old, const char *new_path) {
-    (void)old;
-    (void)new_path;
+ssize_t readlink(const char *path, char *buf, size_t size) { CHECK(posix_readlink(path, buf, size)); }
+int ftruncate(int fd, off_t size) {
+    (void)fd;
+    (void)size;
     return nosys();
 }
+int rmdir(const char *path) { CHECK(posix_rmdir(path)); }
+int link(const char *old, const char *new_path) { CHECK(posix_link(old, new_path)); }
+/* The box model's bind-only mount plane (2026-12-12): source is an
+ * existing directory, the bind lives in the session's own namespace;
+ * fstype/data have no word here, flags only MS_BIND. */
+int mount(const char *source, const char *target, const char *fstype, unsigned long flags, const void *data) {
+    CHECK(posix_mount(source, target, fstype, flags, data));
+}
+int umount(const char *target) { CHECK(posix_umount(target)); }
 int access(const char *path, int mode) {
     (void)mode; /* no permission bits to deny on: existence is the answer */
     struct stat st;
@@ -294,6 +397,12 @@ int ioctl(int fd, unsigned long req, ...) {
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+    if (req == FIONBIO) {
+        int flags = posix_fcntl(fd, F_GETFL, 0);
+        if (flags < 0)
+            return fail();
+        CHECK(posix_fcntl(fd, F_SETFL, *(int *)arg ? flags | O_NONBLOCK : flags & ~O_NONBLOCK));
+    }
     CHECK(posix_ioctl(fd, (long)req, arg));
 }
 
@@ -306,7 +415,7 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
     if (posix_sigaction(sig, act ? &a : nullptr, old ? &o : nullptr) < 0)
         return fail();
     if (old)
-        *old = (struct sigaction){(void (*)(int))o.handler, o.mask, o.flags};
+        *old = (struct sigaction){{(void (*)(int))o.handler}, o.mask, o.flags};
     return 0;
 }
 int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
@@ -316,6 +425,20 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
     if (old)
         *old = o;
     return 0;
+}
+/* B.3 (2026-12-12): sigsetjmp/siglongjmp — setjmp/longjmp plus the
+ * broker's signal mask. A handler that long-jumps out never ran the
+ * broker's own mask restore; siglongjmp puts the saved mask back first. */
+int sigsetjmp(sigjmp_buf env, int savemask) {
+    env->__saved = savemask;
+    if (savemask)
+        env->__mask = posix_sigmask_save();
+    return setjmp(env->__jb);
+}
+void siglongjmp(sigjmp_buf env, int val) {
+    if (env->__saved)
+        posix_sigmask_restore((unsigned)env->__mask);
+    longjmp(env->__jb, val);
 }
 static int bad_sig(int sig) { return sig <= 0 || sig >= NSIG; }
 int sigemptyset(sigset_t *set) {
@@ -402,4 +525,84 @@ struct passwd *getpwnam(const char *name) {
         return nullptr;
     pw = session_user();
     return strcmp(name, pw.pw_name) == 0 ? &pw : nullptr;
+}
+
+/* --- <wchar.h> ---------------------------------------------------------- */
+
+/* Columns on our terminal: East Asian wide 2, combining marks 0. */
+int wcwidth(wchar_t c) {
+    unsigned u = (unsigned)c;
+    if (u == 0)
+        return 0;
+    if (u < 0x20 || (u >= 0x7f && u < 0xa0) || u > 0x10ffff)
+        return -1;
+    if ((u >= 0x300 && u <= 0x36f) || (u >= 0x483 && u <= 0x489) || (u >= 0x200b && u <= 0x200f) ||
+        (u >= 0xfe00 && u <= 0xfe0f) || u == 0xfeff)
+        return 0;
+    bool wide = (u >= 0x1100 && u <= 0x115f) || (u >= 0x2e80 && u <= 0xa4cf && u != 0x303f) ||
+                (u >= 0xac00 && u <= 0xd7a3) || (u >= 0xf900 && u <= 0xfaff) || (u >= 0xfe30 && u <= 0xfe6f) ||
+                (u >= 0xff00 && u <= 0xff60) || (u >= 0xffe0 && u <= 0xffe6) || (u >= 0x1f300 && u <= 0x1faff) ||
+                (u >= 0x20000 && u <= 0x3fffd);
+    return wide ? 2 : 1;
+}
+int wcswidth(const wchar_t *s, size_t n) {
+    int total = 0;
+    for (; n && *s; s++, n--) {
+        int w = wcwidth(*s);
+        if (w < 0)
+            return -1;
+        total += w;
+    }
+    return total;
+}
+/* ISO <wctype.h>, not in the libc yet. */
+int iswprint(wint_t c) { return wcwidth((wchar_t)c) >= 0 && c != 0; }
+
+/* --- <dirent.h> --------------------------------------------------------- */
+
+struct __nomad_dir {
+    int fd;
+    long at, end; /* the unread records: buf[at..end] */
+    struct dirent out;
+    alignas(struct dirent) char buf[4096];
+};
+DIR *opendir(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0)
+        return nullptr;
+    DIR *dir = malloc(sizeof *dir);
+    if (!dir) {
+        close(fd);
+        errno = ENOMEM;
+        return nullptr;
+    }
+    dir->fd = fd;
+    dir->at = dir->end = 0;
+    return dir;
+}
+struct dirent *readdir(DIR *dir) {
+    if (dir->at >= dir->end) {
+        long n = posix_getdents(dir->fd, dir->buf, sizeof dir->buf);
+        if (n <= 0) {
+            if (n < 0)
+                errno = posix_errno();
+            return nullptr;
+        }
+        dir->at = 0;
+        dir->end = n;
+    }
+    /* The records are struct dirent's own prefix, d_reclen long. */
+    const struct dirent *rec = (const struct dirent *)(dir->buf + dir->at);
+    memcpy(&dir->out, rec, rec->d_reclen < sizeof dir->out ? rec->d_reclen : sizeof dir->out);
+    dir->at += rec->d_reclen;
+    return &dir->out;
+}
+void rewinddir(DIR *dir) {
+    posix_lseek(dir->fd, 0, SEEK_SET);
+    dir->at = dir->end = 0;
+}
+int closedir(DIR *dir) {
+    int fd = dir->fd;
+    free(dir);
+    return close(fd);
 }

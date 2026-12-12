@@ -56,7 +56,7 @@ def run_qemu(args, build_dir):
         qemu,
         "-machine", "q35,accel=tcg", "-cpu", "max", "-m", str(args.memory),
         "-smp", str(args.cpus), "-display", "gtk" if args.window else "none",
-        "-monitor", "none", "-no-reboot",
+        "-monitor", f"unix:{args.monitor},server,nowait" if args.monitor else "none", "-no-reboot",
         "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(code)}",
         "-drive", f"if=pflash,format=raw,file={qemu_path(vars_copy)}",
         "-drive", f"format=raw,snapshot=on,file={qemu_path(image)}",
@@ -64,24 +64,37 @@ def run_qemu(args, build_dir):
         "-serial", "chardev:com1",
         "-chardev", f"file,id=pci,path={qemu_path(logs / 'pci-serial.log')}",
         "-device", "pci-serial,chardev=pci",
-        "-device", "intel-iommu",
+        "-device", ("amd-iommu,dma-remap=on,intremap=on" + (",xtsup=on" if args.x2apic else "")) if args.amd_iommu else ("intel-iommu,eim=on" if args.x2apic else "intel-iommu"),
         "-nic", "none",
     ]
-    if args.guest in ("a", "b", "toolchain"):
+    # NOMAD_QEMU_TRACE="amdvi_ir*": QEMU trace events (to stderr).
+    if os.environ.get("NOMAD_QEMU_TRACE"):
+        command += ["-trace", os.environ["NOMAD_QEMU_TRACE"]]
+    if args.guest in ("a", "b", "toolchain") or args.net:
         # Slot 03.0: the stand's baked INTA route (dev.route) names it.
         nic = {
             "virtio": "virtio-net-pci,netdev=stand,iommu_platform=on,disable-legacy=on,addr=03.0",
             "e1000": "e1000,netdev=stand,addr=03.0",
             "e1000e": "e1000e,netdev=stand,addr=03.0",
         }[args.nic]
-        command += ["-netdev", "user,id=stand,restrict=on", "-device", nic]
-    if args.guest == "usb" or usb_disk is not None:
-        command += ["-device", "qemu-xhci,id=xhci"]
+        command += ["-netdev", f"user,id=stand{'' if args.net else ',restrict=on'}", "-device", nic]
+    if args.guest == "usb" or usb_disk is not None or args.usb_kbd:
+        if args.usb_bridge:
+            # The controller behind a root port (bus 1), as on real boards.
+            command += ["-device", "pcie-root-port,id=usbport,chassis=2,addr=08.0",
+                        "-device", "qemu-xhci,id=xhci,bus=usbport"]
+        else:
+            command += ["-device", "qemu-xhci,id=xhci"]
+    if args.usb_kbd:
+        command += ["-device", "usb-kbd,bus=xhci.0"]
     if usb_disk is not None:
-        command += ["-drive", f"if=none,id=usb,format=raw,snapshot=on,file={qemu_path(usb_disk)}",
+        command += ["-drive", f"if=none,id=usb,format=raw,snapshot={'off' if args.usb_write else 'on'},file={qemu_path(usb_disk)}",
                     "-device", "usb-storage,drive=usb,bus=xhci.0"]
     if args.rng:
         command += ["-device", "virtio-rng-pci,iommu_platform=on,disable-legacy=on,addr=06.0"]
+    if args.hotplug:
+        # A free slot: echo 'device_add virtio-rng-pci,bus=hp0,id=d,...' | nc -U <monitor>.
+        command += ["-device", "pcie-root-port,id=hp0,chassis=1,addr=07.0"]
     if args.virtio_disk is not None:
         vblk = require_file(args.virtio_disk.resolve())
         command += [
@@ -125,15 +138,28 @@ def main():
                         help="под GDB без паузы: при панике ядра стек и регистры всех CPU в panic.log")
     launch.add_argument("--window", action="store_true",
                         help="показать экран гостя в окне (GTK) и принимать клавиатуру")
+    launch.add_argument("--monitor", type=Path,
+                        help="сокет монитора QEMU (unix): echo system_powerdown | nc -U <путь>")
+    launch.add_argument("--x2apic", action="store_true",
+                        help="IOMMU с EIM (VT-d) или XTSup (AMD-Vi): ядро включает x2APIC (без флага — xAPIC)")
+    launch.add_argument("--amd-iommu", action="store_true", help="AMD-Vi вместо VT-d (таблица IVRS)")
+    launch.add_argument("--usb-bridge", action="store_true",
+                        help="xHCI за корневым портом PCIe (шина 1), как на настоящих платах")
     launch.add_argument("--cpus", type=positive_int, default=4)
     launch.add_argument("--memory", type=positive_int, default=2048, help="память гостя в МиБ")
     launch.add_argument("--ovmf-code", type=Path)
     launch.add_argument("--ovmf-vars", type=Path)
     launch.add_argument("--usb-disk", type=Path, help="подключить RAW-образ как USB-накопитель")
+    launch.add_argument("--usb-write", action="store_true", help="писать в --usb-disk по-настоящему (без snapshot)")
     launch.add_argument("--rng", action="store_true", help="подключить virtio-rng-pci (IOMMU)")
+    launch.add_argument("--usb-kbd", action="store_true", help="USB-клавиатура на xHCI (sendkey в мониторе)")
+    launch.add_argument("--hotplug", action="store_true",
+                        help="свободный слот PCIe (шина hp0) для device_add в мониторе")
     launch.add_argument("--virtio-disk", type=Path, help="подключить RAW-образ как virtio-blk-pci (IOMMU)")
     launch.add_argument("--nic", choices=("virtio", "e1000", "e1000e"), default="virtio",
                         help="сетевая карта гостей a/b (drv-net или drv-nic)")
+    launch.add_argument("--net", action="store_true",
+                        help="сетевая карта с выходом в сеть хоста и интернет (без ключа гость изолирован)")
     launch.add_argument("--guest", choices=GUESTS, default="synthetic")
     launch.add_argument("--build-dir", type=Path, help="каталог конкретной сборки")
     args = parser.parse_args()

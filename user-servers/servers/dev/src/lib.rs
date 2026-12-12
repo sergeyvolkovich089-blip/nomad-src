@@ -62,11 +62,14 @@ pub mod fsread;
 #[cfg(feature = "manager")]
 pub mod heap;
 #[cfg(feature = "manager")]
+pub mod hotplug;
 pub mod ledger;
 #[cfg(feature = "manager")]
 pub mod manifest;
 #[cfg(feature = "manager")]
 pub mod pci;
+
+pub mod platform;
 #[cfg(feature = "manager")]
 pub mod quiesce;
 #[cfg(feature = "manager")]

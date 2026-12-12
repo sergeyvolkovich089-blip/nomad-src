@@ -97,6 +97,8 @@
 
 #![no_std]
 
+pub mod pltb;
+
 /// The protocol version this crate speaks (bumped on incompatible
 /// changes; a server refusing an unknown opcode replies `E_BAD_OPCODE`
 /// rather than guessing).
@@ -164,6 +166,11 @@ pub const DEV_OP_DESCRIBE: u64 = 8;
 /// its own unsubscribe: the first refused word reaps the slot, and a
 /// full table ([`DEV_SUB_MAX`]) answers [`DEV_E_LIMIT`].
 pub const DEV_OP_SUBSCRIBE: u64 = 9;
+/// `PLATFORM`: the platform device table, from `srv-acpi` alone
+/// ([`DEV_BRAND_PLATFORM`]). caps[0] is a reference to the page
+/// ([`pltb`]); the reply's `result0` is how many devices came in. A
+/// repeat (the server restarted) brings in only what is new.
+pub const DEV_OP_PLATFORM: u64 = 10;
 
 // ---------------------------------------------------------------------------
 // The catalog plane: instances, selectors, names
@@ -448,6 +455,9 @@ pub const fn dev_class_key_split(key: u64) -> Option<(u32, u16)> {
 /// WAITs on, created by the spawner with this brand so discovery by
 /// `SYS_CAP_ENUM` needs no positional assumptions.
 pub const DEV_BRAND_SERVICE: u64 = u32::from_le_bytes(*b"devs") as u64;
+/// `srv-acpi`'s brand at Dev's door: the one sender of
+/// [`DEV_OP_PLATFORM`], and nothing else there is for it.
+pub const DEV_BRAND_PLATFORM: u64 = u32::from_le_bytes(*b"devp") as u64;
 /// The `aux` flag of a **platform provider** grant Init conveys to Dev
 /// (`ROLE_SERVICE`, a delegable ref on the service endpoint of an
 /// Init-spawned platform driver — the RTC, the power button). The low
@@ -692,13 +702,6 @@ pub const DEV_SUB_LINE: u64 = u32::from_le_bytes(*b"evnw") as u64;
 /// [`DEV_E_LIMIT`].
 pub const DEV_SUB_MAX: usize = 8;
 
-/// The re-walk tick's brand (C3): the brand of the service-endpoint
-/// grant Dev mints for the timer when arming the scheduled re-walk
-/// (`dev.rewalk.ms`, 0/absent — off). The timer's expiry SEND arrives
-/// on the service endpoint under it: `r0 = 0, r1 = tag, r2 =
-/// deadline` — the run loop's cue to re-scan the bus and re-arm.
-pub const DEV_BRAND_TICK: u64 = u32::from_le_bytes(*b"dvtk") as u64;
-
 /// The watch event's verdicts.
 /// The kernel refused the `SYS_WATCH` call (the ledger's only watch
 /// verdict today; a manager with no service endpoint of its own says
@@ -837,6 +840,7 @@ impl Request {
                 | DEV_OP_PROVIDE
                 | DEV_OP_DESCRIBE
                 | DEV_OP_SUBSCRIBE
+                | DEV_OP_PLATFORM
         )
     }
 
@@ -852,7 +856,7 @@ impl Request {
         if self.opcode == DEV_OP_LOAD && self.fs_cap == VOID_CAP {
             return Err(DEV_E_IO);
         }
-        if self.opcode == DEV_OP_SUBSCRIBE && self.fs_cap == VOID_CAP {
+        if matches!(self.opcode, DEV_OP_SUBSCRIBE | DEV_OP_PLATFORM) && self.fs_cap == VOID_CAP {
             return Err(DEV_E_REFUSED);
         }
         if self.opcode == DEV_OP_CLAIM_CLASS || self.opcode == DEV_OP_DESCRIBE {

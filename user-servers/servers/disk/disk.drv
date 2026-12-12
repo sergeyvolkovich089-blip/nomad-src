@@ -1,8 +1,8 @@
 <?xml version="1.0"?>
-<driver name="virtio-blk" exec="/system/drv/disk.elf" rank="100" class="block">
+<driver name="virtio-blk" exec="disk.elf" rank="100" class="block">
   <match bus="pci" id="1af4:1042"/>
   <match bus="pci" id="1af4:1001"/>
   <dma pages="64" bits="64"/>
   <quiesce bar="0" offset="20" size="1" value="00"/>
-  <media/>
+  <grant service="media"/>
 </driver>

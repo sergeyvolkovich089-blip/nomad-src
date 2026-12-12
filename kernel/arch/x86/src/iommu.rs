@@ -201,6 +201,8 @@ pub struct VtdUnit {
     qi: HwPages,
     /// IR-таблица.
     ir: HwPages,
+    /// IR-таблица в режиме x2APIC (EIME): адресат IRTE — 32 бита.
+    eime: bool,
     /// Индекс следующего свободного QI-слота (по модулю очереди).
     qi_tail: usize,
     /// Число QI-записей (степень двойки).
@@ -257,6 +259,7 @@ impl VtdUnit {
         segment: u16,
         alloc: &'static dyn SystemPageAllocator,
         hhdm: HhdmView,
+        x2apic: bool,
     ) -> Result<Self, VtdError> {
         if reg_base == 0 {
             return Err(VtdError::BadDmar);
@@ -289,6 +292,9 @@ impl VtdUnit {
         let status_word_phys = status_page.phys;
         let status_word_ptr = status_page.ptr as *mut u32;
 
+        // x2APIC просят, а юнит не умеет EIM — остаёмся в xAPIC-формате
+        // (вызывающий узнаёт из `eime()` и не включает x2APIC).
+        let eime = x2apic && ecap.extended_intr_mode();
         let u = Self {
             reg_base,
             segment,
@@ -296,6 +302,7 @@ impl VtdUnit {
             root,
             qi,
             ir,
+            eime,
             qi_tail: 0,
             qi_entries,
             status_word_phys,
@@ -336,7 +343,7 @@ impl VtdUnit {
         // 3. IR-таблица (EIME = 0: ядро в xAPIC-режиме, 8-битные APIC-ID).
         u.w64(
             regs::IRTA,
-            intel_iommu::regs::Irta::new(u.ir.phys, IR_ORDER, false).0,
+            intel_iommu::regs::Irta::new(u.ir.phys, IR_ORDER, eime).0,
         );
         cmds |= Gcmd::SIRTP;
         u.w32(regs::GCMD, cmds.bits());
@@ -554,7 +561,7 @@ impl VtdUnit {
         &mut self,
         handle: u16,
         vector: u8,
-        dst_apic_id: u8,
+        dst_apic_id: u32,
         trigger_level: bool,
         source_id: u16,
         svt: SourceValidationType,
@@ -572,7 +579,8 @@ impl VtdUnit {
             .with_trigger_mode_level(trigger_level)
             .with_delivery_mode(DeliveryMode::Fixed)
             .with_vector(vector)
-            .with_destination(dst_apic_id as u32)
+            // EIME=0: читаются только биты 47:40 (8-битный APIC ID).
+            .with_destination(if self.eime { dst_apic_id } else { dst_apic_id << 8 })
             .with_source_id(source_id)
             .with_source_qualifier(sq)
             .with_source_validation(svt);
@@ -915,6 +923,7 @@ impl Vtd {
         alloc: &'static dyn SystemPageAllocator,
         hhdm: HhdmView,
         irq_vector: u8,
+        x2apic: bool,
     ) -> Result<Self, VtdError> {
         let mut units = Vec::new();
         for drhd in dmar.drhd_units() {
@@ -923,6 +932,7 @@ impl Vtd {
                 drhd.segment(),
                 alloc,
                 hhdm,
+                x2apic,
             )?);
         }
         if units.is_empty() {
@@ -936,6 +946,11 @@ impl Vtd {
             irq_vector,
             domain_roots: ksync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Все юниты приняли адресатов x2APIC (EIME): x2APIC можно включать.
+    pub fn eime(&self) -> bool {
+        self.units.lock().iter().all(|u| u.eime)
     }
 
     /// DID по корню SS-таблиц (для инвалидаций моста).
@@ -1088,7 +1103,7 @@ impl Vtd {
         // Цель: физический APIC ID (ядро в xAPIC). Таблицу «логический
         // CPU → APIC ID» держит мост impl/kernel (шаг 25); сюда приходит
         // уже физический идентификатор, None — цель по умолчанию (cpu 0).
-        let dst: u8 = cpu.map(|c| c.as_u32() as u8).unwrap_or(0);
+        let dst: u32 = cpu.map(|c| c.as_u32()).unwrap_or(0);
         let (sid, svt, sq) = match source_id {
             Some(sid) => (sid, SourceValidationType::VerifyRequesterId, SourceQualifier::FullId),
             None => (0, SourceValidationType::NoValidation, SourceQualifier::FullId),
@@ -1128,7 +1143,7 @@ impl Vtd {
         let Some(line) = book.line_of(irq) else {
             return Err(MsiError::NotAllocated);
         };
-        let dst: u8 = cpu.as_u32() as u8;
+        let dst: u32 = cpu.as_u32();
         let (sid, svt, sq) = match line.source_id {
             Some(sid) => (sid, SourceValidationType::VerifyRequesterId, SourceQualifier::FullId),
             None => (0, SourceValidationType::NoValidation, SourceQualifier::FullId),

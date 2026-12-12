@@ -95,7 +95,7 @@ pub fn main() uefi.Error!void {
         l.print("boot: source unavailable: {any}\n", .{err});
         return error.DeviceError;
     };
-    const handoff = pipeline.run(l, fw_state.iface(), pol_state.iface(), HHDM_BASE, &source) catch |err| {
+    const handoff = pipeline.run(l, fw_state.iface(), pol_state.iface(), HHDM_BASE, @intFromPtr(&jump), &source) catch |err| {
         l.print("FATAL: pipeline: {any}\n", .{err});
         hang();
     };
@@ -110,6 +110,11 @@ pub fn main() uefi.Error!void {
     // структуры в RAM, которую мы перезаписали образом ядра (paddr
     // 0x200000+) — вызов outputString после EBS = call в никуда
     // (смоук 2026-11-29: #PF по fetch на kernel-VMA из EFI-контекста).
+    asm volatile ("cli"); // IDT прошивки больше ничей
+    marks = .{ .fb = handoff.framebuffer };
+    marks.put(0xFFFFFF); // 1: ExitBootServices
+    pipeline.placeFixed(&handoff);
+    marks.put(0xFFFF00); // 2: ядро и трамплин на месте
     const sonly: log.Log = serial.sink();
     sonly.write("handoff: boot services закрыты\n");
 
@@ -127,7 +132,9 @@ pub fn main() uefi.Error!void {
         },
         @as([*]u8, @ptrFromInt(@as(usize, @intCast(handoff.tramp_page))))[0..4096],
         sonly,
+        apMark,
     );
+    marks.put(0x00FFFF); // AP пройдены
 
     // BSP: прыжок через identity-стаб (cr3/NXE/WP/rdi/rsp -> __kstart).
     smp.writeHandoffStub(
@@ -137,6 +144,7 @@ pub fn main() uefi.Error!void {
         handoff.kernel_entry,
     );
     sonly.print("jump: cr3={x} stub={x} bi_vma={x} stack={x}\n", .{ handoff.kernel_cr3, handoff.stub_phys, HHDM_BASE + handoff.bootinfo_phys, handoff.stack_top_vma });
+    marks.put(0xFF00FF); // последний: прыжок в ядро
     jump(handoff.kernel_cr3, handoff.stub_phys);
 
 }
@@ -165,14 +173,57 @@ fn hang() noreturn {
     }
 }
 
-fn jump(kernel_cr3: u64, stub_phys: u64) noreturn {
+/// Метки этапов после ExitBootServices: ConOut уже нет, serial-кабеля
+/// на железе обычно тоже. Квадраты вдоль верхнего края экрана; ядро
+/// стирает их первой же строкой. Порядок: белый — прошивка отпустила,
+/// жёлтый — ядро скопировано, по одному на AP (зелёный — поднялся,
+/// красный — нет), голубой — AP пройдены, пурпурный — прыжок в ядро.
+const Marks = struct {
+    fb: ?@import("../core/bootinfo.zig").FramebufferInfo = null,
+    n: u64 = 0,
+
+    fn put(self: *Marks, rgb: u32) void {
+        const f = self.fb orelse return;
+        if (f.phys == 0) return;
+        const SIDE = 24;
+        const x0 = 16 + self.n * (SIDE + 8);
+        self.n += 1;
+        if (x0 + SIDE > f.width or 16 + SIDE > f.height) return;
+        const px = if (f.format == @import("../core/bootinfo.zig").FB_FMT_XBGR8888)
+            ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF)
+        else
+            rgb;
+        var y: u64 = 16;
+        while (y < 16 + SIDE) : (y += 1) {
+            const line: [*]volatile u32 = @ptrFromInt(f.phys + y * f.stride);
+            var x = x0;
+            while (x < x0 + SIDE) : (x += 1) line[x] = px;
+        }
+        asm volatile ("sfence" ::: .{ .memory = true });
+    }
+};
+var marks: Marks = .{};
+
+fn apMark(started: bool) void {
+    marks.put(if (started) 0x00FF00 else 0xFF0000);
+}
+
+/// CR3 меняется здесь: страница этого кода identity-отображена в kernel
+/// root (pipeline), а NXE нужен до загрузки корня с NX-записями.
+noinline fn jump(kernel_cr3: u64, stub_phys: u64) noreturn {
     asm volatile (
+        \\cli
+        \\mov $0xC0000080, %%ecx
+        \\rdmsr
+        \\or $0x800, %%eax
+        \\wrmsr
+        \\mov %[cr3], %%cr3
         \\mov %[cr3], %%rax
         \\jmp *%[stub]
         :
-        : [cr3] "r" (kernel_cr3),
-          [stub] "r" (stub_phys),
-        : .{ .memory = true });
+        : [cr3] "{rsi}" (kernel_cr3),
+          [stub] "{rdi}" (stub_phys),
+        : .{ .memory = true, .rax = true, .rcx = true, .rdx = true });
     while (true) {
         asm volatile ("hlt");
     }

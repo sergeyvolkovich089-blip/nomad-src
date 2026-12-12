@@ -320,8 +320,16 @@ struct World {
     /// The boot framebuffer (the `RES_FB` record: the root's REF, the
     /// geometry flags word, the span's pages) — the console's grant.
     framebuffer: Option<(CapHandle, u64, u64)>,
+    /// The kernel's log ring (`BOOT_CAP_LOG`) and its page count.
+    log_ring: Option<(CapHandle, u64)>,
     children: Children,
     policy: Policy,
+    /// srv-acpi's interrupt line (the SCI), once it has asked for it.
+    acpi_line: Option<u32>,
+    /// How many windows srv-acpi may still ask for this boot.
+    acpi_windows_left: u32,
+    /// srv-acpi's command lane (a sender it gave away), once it opened it.
+    acpi_cmd: Option<CapHandle>,
     /// The next child's supervision badge (nonzero, never reused).
     next_badge: u64,
 }
@@ -406,8 +414,12 @@ fn discover_world() -> Option<World> {
         doors: [const { None }; PLAN_MAX],
         platform,
         framebuffer,
+        log_ring: boot::lookup_seed(abi::BOOT_CAP_LOG).map(|c| (c, 128)),
         children: Children::new(),
         policy: Policy::default(),
+        acpi_line: None,
+        acpi_windows_left: ACPI_WINDOWS_MAX,
+        acpi_cmd: None,
         next_badge: 1,
     })
 }
@@ -914,6 +926,14 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                     ..service_grant(fs_door, permabi::PM_MEDIA_BRAND, 0)
                 });
             }
+            // SRV.Net's door, delegable: the apps' `net` grants. Absent on
+            // a stand without srv-net.
+            if let Some(net_door) = door_of(world, BootRole::SrvNet) {
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE,
+                    ..service_grant(net_door, permabi::PM_NET_BRAND, 0)
+                });
+            }
         }
         BootRole::SrvAuth | BootRole::Authrem | BootRole::Kdcref => {
             // The remote round's servers: the config facts page plus
@@ -1010,6 +1030,16 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             if let Some(timer_door) = door_of(world, BootRole::Timer) {
                 push(&mut grants, &mut n, service_grant(timer_door, timerabi::TIMER_SERVICE_BRAND, 0));
             }
+            // The kernel's log ring, read-only: the recovery console shows
+            // its tail, the one log a machine without serial or a
+            // writable stick still has.
+            if let Some((ring, pages)) = world.log_ring {
+                push(
+                    &mut grants,
+                    &mut n,
+                    Entry { kind: tranche::ROLE_LOG, handle: ring.0 as u64, badge: 0, aux: pages },
+                );
+            }
         }
         BootRole::SmokeAuth => {
             // The smoke's two doors: srv-auth's (`asrv` — the LOGON's
@@ -1039,6 +1069,24 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             }
         }
         BootRole::RustSmoke | BootRole::RustStdSmoke => {}
+        BootRole::Acpi => {
+            // Where its device table goes.
+            if let Some(dev_door) = door_of(world, BootRole::Dev) {
+                push(&mut grants, &mut n, service_grant(dev_door, devabi::DEV_BRAND_PLATFORM, 0));
+            }
+        }
+        BootRole::Log => {
+            // The ring (required: no ring, no server) and a plain FS
+            // session to write the file with.
+            let (ring, pages) = world.log_ring?;
+            push(
+                &mut grants,
+                &mut n,
+                Entry { kind: tranche::ROLE_LOG, handle: ring.0 as u64, badge: 0, aux: pages },
+            );
+            let fs_door = door_of(world, BootRole::SrvFs)?;
+            push(&mut grants, &mut n, service_grant(fs_door, fs::FS_SERVICE_BRAND, 0));
+        }
         BootRole::ZigSmoke => {
             let fs_door = door_of(world, BootRole::SrvFs)?;
             let scoped_fs = u64::from_le_bytes(*b"fseszig\0");
@@ -1602,6 +1650,188 @@ fn handle_supervision(world: &mut World, badge: u64, sup: Supervision) {
 }
 
 // ---------------------------------------------------------------------------
+// srv-acpi's windows (platabi::window)
+// ---------------------------------------------------------------------------
+
+/// Each distinct window is a kernel record for good: the bound on what a
+/// runaway interpreter can pile up.
+const ACPI_WINDOWS_MAX: u32 = 1024;
+
+/// Answers one window request on `reply`: the word, and the window's cap
+/// when granted. Never blocks: a full reply lane is srv-acpi's loss.
+fn acpi_window(world: &mut World, request: Option<platabi::window::Request>, reply: CapHandle) {
+    use platabi::window::*;
+
+    let answer = match request {
+        None => Err(WINDOW_E_BAD),
+        Some(what @ (Request::Rsdp | Request::Dtb)) => {
+            let badge = if what == Request::Rsdp { boot::badge::ACPI } else { boot::badge::DTB };
+            let at = resource_table()
+                .iter()
+                .find(|d| d.badge == badge)
+                .map_or(0, |d| d.phys + u64::from(d.plat_aux()));
+            Err(at)
+        }
+        Some(_) if world.acpi_windows_left == 0 => Err(WINDOW_E_BUDGET),
+        Some(r) => {
+            world.acpi_windows_left -= 1;
+            acpi_grant(world, r).ok_or(WINDOW_E_DENIED)
+        }
+    };
+    match answer {
+        Err(word) => {
+            let _ = ipc::ipc_try_send(reply, CapKind::Ref, word as usize);
+        }
+        Ok((word, cap)) => {
+            // Moved on success; ours to drop otherwise.
+            if let SysResult::Err(_) =
+                ipc::ipc_try_send_cap(reply, CapKind::Ref, word as usize, cap, CapKind::Ref, false)
+            {
+                let _ = nomad::cap::cap_destroy(cap);
+            }
+        }
+    }
+}
+
+/// The policy's verdict made real: the reply word and a transferable REF.
+fn acpi_grant(world: &mut World, request: platabi::window::Request) -> Option<(u64, CapHandle)> {
+    use platabi::window::*;
+
+    let span = |d: &ResDesc| platabi::window::Span { phys: d.phys, len: d.len };
+    let table = resource_table();
+    let mut firmware = [platabi::window::Span { phys: 0, len: 0 }; RES_MAX];
+    let mut firmware_at = [0usize; RES_MAX];
+    let mut denied = [platabi::window::Span { phys: 0, len: 0 }; RES_MAX];
+    let mut lines = [0u32; RES_MAX];
+    let (mut nf, mut nd, mut nl) = (0, 0, 0);
+    for (i, d) in table.iter().enumerate() {
+        match (d.kind, d.badge) {
+            (boot::RES_MMIO, boot::badge::ACPI | boot::badge::DTB) => {
+                firmware[nf] = span(d);
+                firmware_at[nf] = i;
+                nf += 1;
+            }
+            (boot::RES_FB, _)
+            | (
+                boot::RES_MMIO,
+                boot::badge::LAPIC | boot::badge::MSIX | boot::badge::ECAM | boot::badge::IOAPIC,
+            ) => {
+                denied[nd] = span(d);
+                nd += 1;
+            }
+            (boot::RES_IRQ, _) => {
+                lines[nl] = d.phys as u32;
+                nl += 1;
+            }
+            _ => {}
+        }
+    }
+    let hpet = world.hpet.map(|h| platabi::window::Span { phys: h.phys, len: h.pages * 0x1000 });
+    let policy = platabi::window::Policy {
+        firmware: &firmware[..nf],
+        readable: hpet.as_slice(),
+        denied: &denied[..nd],
+        ecam: world
+            .ecam
+            .map(|e| (platabi::window::Span { phys: e.phys, len: e.pages * 0x1000 }, world.ecam_bus_lo)),
+        denied_lines: &lines[..nl],
+        line: world.acpi_line,
+    };
+
+    let ok = |res: SysResult| match res {
+        SysResult::Ok(h) => Some(CapHandle(h)),
+        SysResult::Err(_) => None,
+    };
+    let mem_rights = Rights::READ.union(Rights::WRITE).union(Rights::MAP).union(Rights::TRANSFER);
+    // Narrows a slice to `rights` (no MINT: the window goes no further by
+    // copies) and drops the wide one.
+    let narrow = |slice: CapHandle, rights: Rights| {
+        let cap = ok(nomad::cap::cap_mint(slice, CapKind::Ref, rights, 0));
+        let _ = nomad::cap::cap_destroy(slice);
+        cap
+    };
+    match (policy.decide(request), request) {
+        (Verdict::Firmware { span, offset }, Request::Mem { pages, .. }) => {
+            let d = &table[firmware_at[span]];
+            let cap = resource_cap(d)?;
+            let slice = ok(nomad::mem::mem_slice_at(cap, CapKind::Owned, offset as usize, pages as usize * 0x1000))?;
+            if d.flags & boot::RES_W != 0 {
+                Some((WINDOW_OK, narrow(slice, mem_rights)?))
+            } else {
+                // The device tree.
+                Some((WINDOW_OK_RO, narrow(slice, Rights::READ.union(Rights::MAP).union(Rights::TRANSFER))?))
+            }
+        }
+        (Verdict::ReadOnly { offset, .. }, Request::Mem { pages, .. }) => {
+            let hpet = world.hpet?;
+            let slice =
+                ok(nomad::mem::mem_slice_at(hpet.cap, CapKind::Owned, offset as usize, pages as usize * 0x1000))?;
+            Some((WINDOW_OK_RO, narrow(slice, Rights::READ.union(Rights::MAP).union(Rights::TRANSFER))?))
+        }
+        (Verdict::Claim, Request::Mem { page, pages }) => {
+            let cap = ok(nomad::resources::claim(
+                world.group,
+                CapKind::Owned,
+                boot::RES_MMIO,
+                page * 0x1000,
+                pages * 0x1000,
+                boot::RES_R | boot::RES_W | boot::RES_CACHE_UC,
+            ))?;
+            Some((WINDOW_OK, ok(nomad::cap::cap_mint(cap, CapKind::Owned, mem_rights, 0))?))
+        }
+        (Verdict::Claim, Request::Ports { base, count }) => {
+            let cap = ok(nomad::resources::claim(
+                world.group,
+                CapKind::Owned,
+                boot::RES_IOPORT,
+                u64::from(base),
+                u64::from(count),
+                boot::RES_R | boot::RES_W,
+            ))?;
+            let rights = Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER);
+            Some((WINDOW_OK, ok(nomad::cap::cap_mint(cap, CapKind::Owned, rights, 0))?))
+        }
+        (Verdict::Claim, Request::Irq { line }) => {
+            let cap = ok(nomad::resources::claim(world.group, CapKind::Owned, boot::RES_IRQ, u64::from(line), 1, 0))?;
+            let rights = Rights::WRITE.union(Rights::ACK).union(Rights::WAIT).union(Rights::TRANSFER);
+            let granted = ok(nomad::cap::cap_mint(cap, CapKind::Owned, rights, 0))?;
+            world.acpi_line = Some(line);
+            Some((WINDOW_OK, granted))
+        }
+        (Verdict::Config { offset }, Request::Config { .. }) => {
+            let ecam = world.ecam?;
+            let writable = config_writable(ecam_class(world, &ecam, offset)?);
+            let slice = ok(nomad::mem::mem_slice_at(ecam.cap, CapKind::Owned, offset as usize, 0x1000))?;
+            let rights = if writable { mem_rights } else { Rights::READ.union(Rights::MAP).union(Rights::TRANSFER) };
+            Some((if writable { WINDOW_OK } else { WINDOW_OK_RO }, narrow(slice, rights)?))
+        }
+        _ => None,
+    }
+}
+
+/// A function's class register, read through a passing one-page mapping.
+fn ecam_class(world: &World, ecam: &Span, offset: u64) -> Option<u32> {
+    const VA: usize = 0x0000_0002_7000_0000; // usb_grants' window, long unmapped
+    let first = (offset / 0x1000) as usize;
+    if let SysResult::Err(_) = nomad::mem::mem_map_range(
+        ecam.cap,
+        CapKind::Owned,
+        world.self_as,
+        CapKind::Owned,
+        VA,
+        Rights::READ,
+        first,
+        1,
+    ) {
+        return None;
+    }
+    // SAFETY: the page was just mapped readable; register 8 is inside it.
+    let class = unsafe { ((VA + 8) as *const u32).read_volatile() };
+    let _ = nomad::mem::mem_unmap(world.self_as, VA, 0x1000);
+    Some(class)
+}
+
+// ---------------------------------------------------------------------------
 // The loop
 // ---------------------------------------------------------------------------
 
@@ -1645,7 +1875,13 @@ extern "C" fn _start(_arg0: usize, _arg1: usize) -> ! {
 
     // ---- the keeper loop: one park point ----
     loop {
-        let (res, badge) = ipc::ipc_recv(world.supervision, CapKind::Owned);
+        let mut caps = [0u64; 5];
+        let (res, badge) = ipc::ipc_recv_buf(
+            world.supervision,
+            CapKind::Owned,
+            caps.as_mut_ptr() as usize,
+            caps.len(),
+        );
         let word = match res {
             SysResult::Ok(v) => v,
             SysResult::Err(c) => {
@@ -1657,6 +1893,41 @@ extern "C" fn _start(_arg0: usize, _arg1: usize) -> ! {
                 nomad::task::task_exit(2);
             }
         };
-        handle_supervision(&mut world, badge, decode_supervision(word as u64));
+        let cap_count = (caps[0] as usize).min(caps.len() - 1);
+        let window = platabi::window::Request::decode(word as u64);
+        let mut keep = 0;
+        match (window, world.children.by_badge(badge)) {
+            // The power role asks for the firmware's way off: srv-acpi's
+            // door gets the word (srv-acpi comes up after the power role,
+            // so no grant could have carried its door).
+            (Some(Some(platabi::window::Request::PowerOff)), Some(child))
+                if plan()[child.module as usize].role == (BootRole::Platform { hid: boot::plat::ACPI_POWER }) =>
+            {
+                if let Some(lane) = world.acpi_cmd {
+                    let _ = ipc::ipc_try_send(lane, CapKind::Ref, platabi::ACPI_CMD_OFF as usize);
+                }
+            }
+            (Some(Some(platabi::window::Request::CmdLane)), Some(child))
+                if plan()[child.module as usize].role == BootRole::Acpi && cap_count >= 1 =>
+            {
+                // Kept: the lane lives as long as srv-acpi (a new one
+                // replaces the old).
+                if let Some(old) = world.acpi_cmd.replace(CapHandle(caps[1] as usize)) {
+                    let _ = nomad::cap::cap_destroy(old);
+                }
+                keep = 1;
+            }
+            (Some(request), Some(child)) if plan()[child.module as usize].role == BootRole::Acpi => {
+                if cap_count >= 1 {
+                    acpi_window(&mut world, request, CapHandle(caps[1] as usize));
+                }
+            }
+            // Anyone else's window request is noise, never a fault.
+            (Some(_), _) => {}
+            (None, _) => handle_supervision(&mut world, badge, decode_supervision(word as u64)),
+        }
+        for &cap in &caps[1 + keep..1 + cap_count] {
+            let _ = nomad::cap::cap_destroy(CapHandle(cap as usize));
+        }
     }
 }

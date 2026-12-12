@@ -29,6 +29,7 @@
 #define RING_VA UINT64_C(0x621000000000)
 #define SAS_RING_VA (RING_VA + 0x10000)
 #define SCRATCH_VA UINT64_C(0x622000000000)
+#define LOG_VA UINT64_C(0x623000000000)
 
 #define ROLE_OWNER NM_TAG('i', 'o', 'w', 'n')
 #define ROLE_ADMIN NM_TAG('i', 'a', 'd', 'm')
@@ -75,6 +76,132 @@ static void present(struct screen *sc, int lo, int hi) {
                (size_t)sc->fb.width * sizeof(uint32_t));
 }
 
+/* --- The system log on the login screen ------------------------------- */
+
+/* The kernel's log ring (srv-log's layout: header page — magic
+ * "NOMADLOG", data capacity, head = bytes ever written — then the data).
+ * The login screen shows its tail in the empty middle, so a machine with
+ * no serial and no writable stick still shows why a driver is missing. */
+struct klog {
+    const volatile uint8_t *data;
+    const volatile uint64_t *head;
+    uint64_t cap, shown;
+};
+static struct klog klog;
+
+static void klog_open(void) {
+    const struct nm_entry *e = nm_tranche_find(NM_ROLE_LOG, 0, 0);
+    if (!e || nm_map_ro(e->handle, LOG_VA) < 0)
+        return;
+    const volatile uint64_t *h = (const volatile uint64_t *)(uintptr_t)LOG_VA;
+    if (h[0] != 0x474f4c44414d4f4eull /* "NOMADLOG" */ || h[1] == 0 || 4096 + h[1] > e->aux * 4096)
+        return;
+    klog = (struct klog){(const volatile uint8_t *)(uintptr_t)(LOG_VA + 4096), &h[2], h[1], 0};
+}
+
+/* The lines the login screen shows: the drivers', the device manager's,
+ * the file system's, input's and init's (ACPI, DMA and IOMMU chatter
+ * would push them off the screen). */
+static bool klog_wanted(const char *line, size_t len) {
+    /* srv-input's claim rounds end on "no such instance": no news. */
+    if (len >= 18 && memcmp(line, "dev: refuse select", 18) == 0)
+        return false;
+    static const char *const keep[] = {"usb", "dev: d", "dev: m", "dev: a", "dev: r", "dev: s", "dev: n",
+                                       "drv-", "fs:", "inp:", "ps2", "init:", "log: f", "log: w", "nomad kernel: panic",
+                                       "amdvi", "nomad kernel: iommu", "tmr:"};
+    for (size_t i = 0; i < sizeof keep / sizeof keep[0]; i++) {
+        size_t n = strlen(keep[i]);
+        if (len >= n && memcmp(line, keep[i], n) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Copies the ring's bytes [from, to) into `out` (printable, clipped). */
+static size_t klog_line(uint64_t from, uint64_t to, char *out, size_t cap) {
+    size_t n = 0;
+    for (uint64_t at = from; at < to && n < cap; at++) {
+        uint8_t ch = klog.data[at % klog.cap];
+        out[n++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+    }
+    return n;
+}
+
+/* Draws the last wanted lines into rows top..bottom of the back buffer. */
+static void klog_draw(struct gfx_surface *s, int top, int bottom) {
+    if (!klog.data)
+        return;
+    uint64_t head = __atomic_load_n(klog.head, __ATOMIC_ACQUIRE);
+    klog.shown = head;
+    int rows = (bottom - top) / GFX_CELL_H;
+    if (rows <= 0)
+        return;
+    if (rows > 128)
+        rows = 128;
+    int cols = (s->width - 16) / GFX_CELL_W;
+    if (cols > 255)
+        cols = 255;
+    /* Walk back line by line, keeping the wanted ones, newest first. */
+    uint64_t oldest = head > klog.cap ? head - klog.cap : 0;
+    uint64_t starts[128], ends[128];
+    int found = 0;
+    uint64_t end = head;
+    while (end > oldest && found < rows) {
+        uint64_t start = end;
+        while (start > oldest && klog.data[(start - 1) % klog.cap] != '\n')
+            start--;
+        char line[255];
+        size_t len = klog_line(start, end, line, sizeof line);
+        if (len > 0 && klog_wanted(line, len)) {
+            starts[found] = start;
+            ends[found] = end;
+            found++;
+        }
+        if (start == oldest)
+            break;
+        end = start - 1; /* skip the newline */
+    }
+    gfx_fill(s, (struct gfx_rect){0, top, s->width, bottom - top}, 0x000000);
+    int y = top;
+    for (int i = found - 1; i >= 0; i--) {
+        char line[255];
+        size_t len = klog_line(starts[i], ends[i], line, (size_t)cols);
+        gfx_text(s, 8, y, line, len, 0x909090, GFX_TRANSPARENT, 8 + cols * GFX_CELL_W);
+        y += GFX_CELL_H;
+    }
+}
+
+/* The login screen's log area: below the header, above the message
+ * line over the login panel. */
+static void login_log(struct gfx_surface *s) {
+    const int top = 8 + GFX_CELL_H + 15 + 4 + 8;
+    const int bottom = lw_prompt_panel_top(s) - 16 - GFX_CELL_H;
+    klog_draw(s, top, bottom);
+}
+
+static bool klog_changed(void) {
+    return klog.data && __atomic_load_n(klog.head, __ATOMIC_ACQUIRE) != klog.shown;
+}
+
+/* --- The heartbeat ------------------------------------------------------ */
+
+/* Moves the header's dots every LW_HEARTBEAT_MS. Every loop that waits
+ * calls it, so the dots stop only if the system (the kernel's timer, the
+ * scheduler, this task) stops. The keyboard is a separate path: dots
+ * moving while keys do nothing means input, not a hang. */
+static int64_t beat_at;
+static unsigned beat_phase;
+
+static void heartbeat(struct screen *sc) {
+    int64_t ns = nomad_time_realtime();
+    if (ns - beat_at < (int64_t)LW_HEARTBEAT_MS * 1000000 && ns >= beat_at)
+        return;
+    beat_at = ns;
+    int lo, hi;
+    lw_draw_heartbeat(&sc->back, ++beat_phase, &lo, &hi);
+    present(sc, lo, hi);
+}
+
 /* --- The clock ---------------------------------------------------------- */
 
 static void now(struct lw_clock *c) {
@@ -112,8 +239,8 @@ struct keyboard {
 #define WAKE_SAS 2u
 #define WAKE_SESSION 4u
 /* The safety net: no source is polled, but a lost wake costs at most
- * this long; the clock's minute also rides it. */
-#define IDLE_MS 1000u
+ * this long; the clock's minute and the heartbeat also ride it. */
+#define IDLE_MS LW_HEARTBEAT_MS
 
 static void wait_events(struct keyboard *kbd, unsigned ms) {
     (void)nm_waiter_wait(&kbd->waiter, nm_deadline_ms(ms < IDLE_MS ? ms : IDLE_MS));
@@ -198,6 +325,8 @@ static void shell_header(struct shell *s) {
     gfx_fill(&s->sc->back, (struct gfx_rect){0, 0, s->sc->back.width, s->term.top}, 0x000000);
     lw_draw_header(&s->sc->back, &c);
     present(s->sc, 0, s->term.top);
+    beat_at = 0; /* the header was redrawn: put the dots back now */
+    heartbeat(s->sc);
 }
 
 /* A ported program in the compat window: the whole screen is its VT
@@ -243,7 +372,7 @@ static int run_compat(struct shell *s, const char *path, char *const argv[]) {
     (void)lw_terminal_watch(term, &s->kbd->waiter, WAKE_SESSION);
     static char wd[NSH_PATH_MAX + 4], search[NSH_PATH_DIRS * (NSH_PATH_MAX + 1) + 8];
     const char *env[ENV_WORDS];
-    child_env(s, env, wd, search, (const char *const[]){"TERM=ansi", "HOME=/tmp", nullptr});
+    child_env(s, env, wd, search, (const char *const[]){"TERM=linux", "HOME=/tmp", nullptr});
     int64_t pid = sender < 0 ? -1 : nomad_spawn_terminal(path, argv, env, (uint64_t)sender);
     if (pid < 0) {
         char error[32];
@@ -286,13 +415,36 @@ static int run_compat(struct shell *s, const char *path, char *const argv[]) {
         if (n == 0)
             wait_events(s->kbd, lw_terminal_next_ms(term));
     }
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (status & 0x7f);
+    if (code && !s->logoff) {
+        /* A failed program's last screen stays up until a key: its
+         * message is there. */
+        char line[48];
+        snprintf(line, sizeof line, "lwsyslogin: child status=%d", code);
+        nm_log(line);
+        lw_terminal_service(term);
+        if (lw_terminal_draw(term, &s->sc->back))
+            present(s->sc, 0, s->sc->back.height);
+        for (bool held = true; held && !s->logoff;) {
+            struct key_event events[2 * KEY_BATCH];
+            size_t n = poll_keys(s->kbd, events);
+            for (size_t i = 0; i < n; ++i) {
+                if (events[i].reserved)
+                    s->logoff = secure_attention(s->kbd, &events[i].raw);
+                else if ((events[i].raw.usage >> 16) == 7 && events[i].raw.value == 1)
+                    held = false;
+            }
+            if (n == 0)
+                wait_events(s->kbd, IDLE_MS);
+        }
+    }
     lw_terminal_destroy(term);
     forget_keys(s->kbd);
     s->sc->back = shell_surface;
     free(pixels);
     if (!s->logoff)
         present(s->sc, 0, s->sc->back.height);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (status & 0x7f);
+    return code;
 }
 
 
@@ -356,6 +508,7 @@ static int run_native(struct shell *s, const char *path, char *const argv[]) {
             break;
         if (n == 0)
             wait_events(s->kbd, IDLE_MS);
+        heartbeat(s->sc);
     }
     lw_padhost_destroy(host, &s->pad);
     if (interrupted)
@@ -491,6 +644,8 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
                               .is_file = is_file,
                               .read_text = read_text});
     present(sc, 0, sc->back.height);
+    beat_at = 0;
+    heartbeat(sc);
     login_scripts(&s);
     pad_text(&s.pad, PAD_STRONG, "welcome, %s. Try help, ld, path, env, tasks, load or nethack.", user);
     shell_prompt(&s);
@@ -500,8 +655,10 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
     struct key_event ev[2 * KEY_BATCH];
     for (;;) {
         size_t n = poll_keys(kbd, ev);
+        heartbeat(sc);
         if (n == 0) {
             wait_events(kbd, IDLE_MS);
+            heartbeat(sc);
             now(&c);
             if (c.min != last_min) {
                 last_min = c.min;
@@ -578,13 +735,16 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
 int main(void) {
     static struct screen sc;
     open_screen(&sc);
+    klog_open();
 
     struct lw_clock c;
     now(&c);
     static struct lw_login login;
     lw_login_init(&login);
     lw_draw_screen(&sc.back, &login, &c);
+    login_log(&sc.back);
     present(&sc, 0, sc.back.height);
+    heartbeat(&sc);
     nm_log("lwsyslogin: screen up");
 
     /* seat0: srv-input may still be claiming its drivers; retry. */
@@ -626,8 +786,14 @@ int main(void) {
     for (;;) {
         size_t n = poll_keys(&kbd, ev);
         bool redraw = false;
+        heartbeat(&sc);
+        if (klog_changed()) {
+            login_log(&sc.back);
+            present(&sc, 0, lw_prompt_panel_top(&sc.back));
+        }
         if (n == 0) {
             wait_events(&kbd, IDLE_MS);
+            heartbeat(&sc);
             now(&c);
             if (c.min != last_min) {
                 last_min = c.min;
@@ -670,6 +836,7 @@ int main(void) {
                 continue;
             /* Show "busy" before the call. */
             lw_draw_screen(&sc.back, &login, &c);
+            login_log(&sc.back);
             present(&sc, 0, sc.back.height);
             char user[LW_LOGIN_MAX + 1];
             memcpy(user, login.login, login.login_len + 1);
@@ -704,7 +871,10 @@ int main(void) {
         }
         if (redraw) {
             lw_draw_screen(&sc.back, &login, &c);
+            login_log(&sc.back);
             present(&sc, 0, sc.back.height);
+            beat_at = 0;
+            heartbeat(&sc);
         }
     }
 }

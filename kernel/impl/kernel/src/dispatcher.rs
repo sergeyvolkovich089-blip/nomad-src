@@ -567,8 +567,10 @@ fn write_preempt_frame(f: &mut PreemptFrame, r: &system_types::upcall::UserRegs)
 /// Войти в upcall потока: решение — под локом реестра, кадр на
 /// пользовательском стеке — вне лока (копия fault-safe). `sync` —
 /// синхронный фолт `(fault_addr, reason)`; без него — толчок. `None` —
-/// входить нельзя/нечего или кадр не записался (толчок тогда потерян,
-/// фолт идёт прежним путём: fault-bind/kill).
+/// входить нельзя/нечего или кадр не записался: фолт идёт прежним путём
+/// (fault-bind/kill), а толчок ОСТАЁТСЯ ожидающим (2026-12-12, PLAN
+/// 5.3: неудачная запись кадра больше не съедает его — следующий выход
+/// из сисколла/тик/выбор повторит попытку).
 fn deliver(
     cpu: CpuId,
     tid: TaskId,
@@ -594,9 +596,16 @@ fn deliver(
     // Вход открыт — блокировки не было: её вернёт UPCALL_RETURN.
     let built = build_frame(&cfg, regs, fault_addr, reason, false, &arch_x86::usercopy::USER_COPY);
     let Some(d) = built else {
+        if sync.is_none() {
+            // The frame write failed (a transient stack fault, a bad
+            // rsp): put the kick BACK — the next syscall exit, tick or
+            // dispatcher pick retries it. A lost kick would strand the
+            // signal forever (the latch is the only queue there is).
+            let _ = reg.with_task_mut(cpu, tid, |rec| rec.task.kick_pending = true);
+        }
         crate::boot::trace(&alloc::format!(
             "upcall: кадр (причина {reason:#x}) не записан (стек потока) — {}",
-            if sync.is_some() { "прежний путь" } else { "толчок потерян" }
+            if sync.is_some() { "прежний путь" } else { "толчок отложен" }
         ));
         return None;
     };
@@ -1008,6 +1017,7 @@ pub unsafe fn dispatch_first(cpu: CpuId) -> ! {
                 "nomad kernel: core[{}]: dispatch first task",
                 cpu.as_u32()
             ));
+            crate::panic_screen::boot_console_off();
             // SAFETY: idle-контекст (GS) — контекст idle-стека этого
             // CPU; switch_to сохранит его и прыгнет в задачу (sysret/
             // iretq вернут юзерские rflags с IF).

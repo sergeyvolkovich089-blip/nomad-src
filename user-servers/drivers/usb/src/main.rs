@@ -39,6 +39,9 @@ use talc::{TalcCell, base::{Talc, binning::Binning}, source::Source};
 
 const MMIO_VA: usize = 0x0000_6000_0000_0000;
 const CONFIG_VA: usize = MMIO_VA - 4096;
+/// The whole bus walk (every port, hubs behind hubs, their power-on and
+/// debounce waits) — far longer on real hardware than one transfer.
+const PROBE_LIMIT: core::time::Duration = core::time::Duration::from_secs(30);
 const FS_RING_VA: usize = MMIO_VA + 0x1_0000_0000;
 const NAME_VA: usize = FS_RING_VA + 0x1_0000;
 /// The input plane: the Dev catalog session, the input server's
@@ -131,8 +134,32 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     task::task_exit(1);
 }
 
+/// This controller's PCI device ID (`43d5`, `145f`…): every line says
+/// `usbXXXX:` once it is known, so two controllers' logs stay apart.
+static DEVICE_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// crab-usb's `log` records: warnings and errors always, the hub and
+/// enumeration progress (`info`) too — on real hardware that is where a
+/// stuck device shows. Debug stays off.
+struct CrabLog;
+
+impl ::log::Log for CrabLog {
+    fn enabled(&self, meta: &::log::Metadata<'_>) -> bool {
+        meta.level() <= ::log::Level::Warn
+            || (meta.level() == ::log::Level::Info
+                && (meta.target().contains("hub") || meta.target().contains("kcore")))
+    }
+    fn log(&self, record: &::log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            log(format_args!("usb: {}", record.args()));
+        }
+    }
+    fn flush(&self) {}
+}
+
 /// Formats one line and logs it (a fixed buffer, so
-/// logging works even when the heap is exhausted). Long lines are cut.
+/// logging works even when the heap is exhausted). Long lines continue
+/// in `usb+` records (a system log record holds 31 bytes).
 fn log(args: core::fmt::Arguments<'_>) {
     struct Line {
         bytes: [u8; 192],
@@ -147,10 +174,28 @@ fn log(args: core::fmt::Arguments<'_>) {
         }
     }
     let mut line = Line { bytes: [0; 192], len: 0 };
-    let _ = core::fmt::Write::write_fmt(&mut line, args);
-    // A log record holds `LINE - 1` bytes; continue long lines in more.
-    for chunk in line.bytes[..line.len].chunks(nomad::log::LINE - 1) {
-        nomad::log::log(chunk);
+    let id = DEVICE_ID.load(core::sync::atomic::Ordering::Relaxed);
+    if id != 0 {
+        // "usb: …" → "usb43d5: …".
+        let mut body = Line { bytes: [0; 192], len: 0 };
+        let _ = core::fmt::Write::write_fmt(&mut body, args);
+        let rest = body.bytes[..body.len].strip_prefix(b"usb:").unwrap_or(&body.bytes[..body.len]);
+        let _ = core::fmt::Write::write_fmt(&mut line, format_args!("usb{id:04x}:"));
+        let take = rest.len().min(line.bytes.len() - line.len);
+        line.bytes[line.len..line.len + take].copy_from_slice(&rest[..take]);
+        line.len += take;
+    } else {
+        let _ = core::fmt::Write::write_fmt(&mut line, args);
+    }
+    // A log record holds `LINE - 1` bytes; continue long lines in more,
+    // marked `usb+` so a reader filtering on the prefix keeps them.
+    let first = (nomad::log::LINE - 1).min(line.len);
+    nomad::log::log(&line.bytes[..first]);
+    for chunk in line.bytes[first..line.len].chunks(nomad::log::LINE - 1 - 4) {
+        let mut cont = [0u8; nomad::log::LINE];
+        cont[..4].copy_from_slice(b"usb+");
+        cont[4..4 + chunk.len()].copy_from_slice(chunk);
+        nomad::log::log(&cont[..4 + chunk.len()]);
     }
 }
 
@@ -309,7 +354,7 @@ impl Driver {
     }
 
     fn probe_ports(&mut self) {
-        let changes = match xhci::drive(self.host.probe_devices(), self.events, self.clock) {
+        let changes = match xhci::drive_for(self.host.probe_devices(), self.events, self.clock, "probe", PROBE_LIMIT) {
             Ok(changes) => changes,
             Err(error) => {
                 log(format_args!("usb: probe: {error}"));
@@ -614,6 +659,8 @@ extern "C" fn _start(tranche_va: usize, _: usize) -> ! {
     let as_cap = CapHandle(first(tranche::ROLE_SELF_AS).handle as usize);
     // SAFETY: initialization is once at startup, before heap use.
     unsafe { *ALLOC.0.get() = Some(TalcCell::new(PoolHeap { pool, as_cap, top: HEAP_VA, end: None })) };
+    let _ = ::log::set_logger(&CrabLog);
+    ::log::set_max_level(::log::LevelFilter::Info);
     // Two birth shapes: SRV.Dev's driver contract (the function's ECAM
     // slice first, then the BAR windows — devabi's layout v3) and the
     // USB stand's init grant (BAR0, then the config page).
@@ -640,13 +687,16 @@ extern "C" fn _start(tranche_va: usize, _: usize) -> ! {
     let device = CapHandle(first(tranche::ROLE_DEVICE).handle as usize);
     checked(dma::dma_attach_kind(device, CapKind::Ref), "attach xHCI DMA");
     let slabs = dma_pool::DmaPool::new(pool.0 as u64, as_cap.0 as u64, device.0 as u64)
-        .unwrap_or_else(|_| fail("allocate xHCI DMA memory"));
+        .unwrap_or_else(|code| fail(&alloc::format!("allocate xHCI DMA memory: {code}")));
     let dma = DeviceDma::new(
         DmaDeviceInfo::new(DmaDomainId::Direct, DmaCoherency::Coherent, DmaConstraints::new(u64::MAX)),
         Box::leak(Box::new(slabs)),
     );
     checked(mem::mem_map(CapHandle(config.handle as usize), CapKind::Ref, as_cap, CapKind::Ref,
         CONFIG_VA, Rights::READ.union(Rights::WRITE)), "map xHCI PCI function page");
+    // SAFETY: the function's configuration page was mapped just above.
+    let device_id = unsafe { ((CONFIG_VA + 2) as *const u16).read_volatile() };
+    DEVICE_ID.store(u32::from(device_id), core::sync::atomic::Ordering::Relaxed);
     // SAFETY: the mapped function's 16-bit PCI command register. A
     // narrow write avoids touching the adjacent W1C status bits.
     unsafe {

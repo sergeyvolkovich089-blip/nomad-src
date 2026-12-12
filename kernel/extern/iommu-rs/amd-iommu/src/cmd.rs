@@ -173,6 +173,19 @@ pub struct InvalidateIommuPages {
 }
 
 impl InvalidateIommuPages {
+    /// Address meaning "every page of the domain" (with `S` = 1).
+    pub const ALL_PAGES: u64 = 0x7fff_ffff_ffff_f000;
+
+    /// Command invalidating `[start, start + len)` of a domain: the
+    /// smallest naturally aligned power-of-two block covering the range
+    /// (table 14: with `S` = 1 the first zero bit from Address[12] up
+    /// gives the size). `len` 0 is taken as one byte.
+    #[must_use]
+    pub const fn range(domain_id: u16, start: u64, len: u64, pde: bool) -> Self {
+        let (addr, size) = inval_range(start, len);
+        Self { domain_id, pasid: 0, addr, size, pde, guest_nested: false }
+    }
+
     /// Encode into the four dwords of the command entry.
     #[must_use]
     pub const fn encode(&self) -> [u32; 4] {
@@ -185,6 +198,25 @@ impl InvalidateIommuPages {
         let d3 = (self.addr >> 32) as u32;
         [d0, d1, d2, d3]
     }
+}
+
+/// `(Address, S)` of an invalidation covering `[start, start + len)`:
+/// one page is `S` = 0; otherwise the bits below the highest bit where
+/// the first and last byte differ are set, so the first zero bit marks a
+/// block of twice that size containing both. Past bit 51 — the whole
+/// domain.
+#[must_use]
+pub const fn inval_range(start: u64, len: u64) -> (u64, bool) {
+    let last = start.saturating_add(if len == 0 { 0 } else { len - 1 });
+    let diff = start ^ last;
+    if diff >> 12 == 0 {
+        return (start & !0xfff, false);
+    }
+    let msb = 63 - diff.leading_zeros() as u64;
+    if msb > 51 {
+        return (InvalidateIommuPages::ALL_PAGES, true);
+    }
+    ((start | ((1u64 << msb) - 1)) & !0xfff, true)
 }
 
 /// INVALIDATE_IOTLB_PAGES (section 2.4.4, figure 47).
@@ -379,5 +411,53 @@ mod tests {
         assert_eq!((w[1] >> 16) & 0xff, 0xa5); // PASID[7:0]
         assert_eq!((w[1] >> 24) & 0xf, 0x5); // PASID[19:16]
         assert_eq!((w[2] >> 12) & 0xf_ffff, 0x2_3456);
+    }
+
+    /// The block `(Address, S)` names: S=0 one page, else up to the
+    /// first zero bit from bit 12.
+    fn block(addr: u64, size: bool) -> (u64, u64) {
+        if !size {
+            return (addr, 4096);
+        }
+        let k = (!(addr >> 12)).trailing_zeros() as u64 + 12;
+        let bytes = 1u64.checked_shl(k as u32 + 1).unwrap_or(0);
+        (addr & !(bytes.wrapping_sub(1)), bytes)
+    }
+
+    fn covers(start: u64, len: u64) {
+        let (addr, size) = inval_range(start, len);
+        let (base, bytes) = block(addr, size);
+        let last = start + len - 1;
+        assert!(base <= start, "{start:#x}+{len:#x}: base {base:#x}");
+        assert!(bytes == 0 || last <= base + (bytes - 1), "{start:#x}+{len:#x}: {base:#x}+{bytes:#x}");
+    }
+
+    #[test]
+    fn inval_range_single_page() {
+        assert_eq!(inval_range(0x5000, 4096), (0x5000, false));
+        assert_eq!(inval_range(0x5123, 1), (0x5000, false));
+    }
+
+    #[test]
+    fn inval_range_aligned_and_crossing() {
+        // Two aligned pages: an 8 KiB block.
+        assert_eq!(inval_range(0x4000, 0x2000), (0x4000, true));
+        assert_eq!(block(0x4000, true), (0x4000, 0x2000));
+        // Two pages crossing a 16 KiB boundary: needs the 32 KiB block.
+        covers(0x3000, 0x2000);
+        let (addr, size) = inval_range(0x3000, 0x2000);
+        assert_eq!(block(addr, size), (0x0, 0x8000));
+        for (start, len) in [(0x1000, 0x1000), (0xF000, 0x3000), (0x7FFF_F000, 0x2000), (0x1234_5000, 0x10_0000), (0, 1 << 47)] {
+            covers(start, len);
+        }
+    }
+
+    #[test]
+    fn inval_range_huge_is_everything() {
+        assert_eq!(inval_range(0, 1 << 53), (InvalidateIommuPages::ALL_PAGES, true));
+        covers(0, 1 << 52);
+        let c = InvalidateIommuPages::range(7, 0x4000, 0x2000, true);
+        assert_eq!(c.encode()[2] & 0b11, 0b11);
+        assert_eq!(c.encode()[1] & 0xffff, 7);
     }
 }

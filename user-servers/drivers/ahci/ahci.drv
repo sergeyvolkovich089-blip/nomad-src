@@ -12,7 +12,7 @@
 <!-- The serving class: "block" — the role this driver's service
      contract speaks (GIO-volume); a CLAIM_CLASS(block) finds this
      driver without ever knowing the slot. -->
-<driver class="block" name="ahci" exec="/drv/ahci.elf" rank="100">
+<driver class="block" name="ahci" exec="ahci.elf" rank="100">
   <match bus="pci" class="010600"/>
   <irq line="23"/>
   <dma pages="64" bits="64"/>

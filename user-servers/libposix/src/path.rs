@@ -3,15 +3,14 @@
 //! never rewrites a wire path); the resolution is the **client's**
 //! POSIX half, and it lives here.
 //!
-//! The rule is the lexical one (`. ` skipped, `..` pops the resolved
-//! stack — the shape of naive path concatenation, musl's pre-kernel
-//! half). The divergence from the full POSIX rule (`..` resolving
-//! *physically* against symlinks, the openat walk) is documented in
-//! docs/POSIX.md §3: intermediate symlink components are followed by
-//! the server inside one step, so a `..` after a symlinked component
-//! pops the *lexical* stack — the lexical rule is exact whenever the
-//! path carries no symlink-before-`..` pairs, and the openat walk
-//! round owns the rest.
+//! The rule here is the lexical one (`. ` skipped, `..` pops the
+//! resolved stack — the shape of naive path concatenation, musl's
+//! pre-kernel half). It is exact whenever the path carries no `..`
+//! (intermediate symlink components are followed by the server inside
+//! one step). A path WITH `..` goes through the physical resolver
+//! instead — `Posix::resolve_physical` (api.rs, B.1 2026-12-12): a
+//! component-by-component walk where `..` pops the PHYSICAL stack;
+//! chdir/realpath always ride it. See POSIX.md §3.
 //!
 //! The limits are musl's (include/limits.h): `PATH_MAX` 4096,
 //! `NAME_MAX` 255, `SYMLOOP_MAX` 40.

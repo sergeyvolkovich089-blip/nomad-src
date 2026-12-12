@@ -271,6 +271,8 @@ int status_errno(uint64_t status) {
     return EACCES;
   case NM_FS_E_UNSUPPORTED:
     return ENOTSUP;
+  case NM_FS_E_XDEV:
+    return EXDEV;
   case NM_FS_E_NOSPC:
     return ENOSPC;
   case NM_FS_E_BUSY:

@@ -6,7 +6,7 @@
      INTx route, hence optional); the inta claim is the fallback for
      QEMU's e1000, which has no message capability.
      DMA: one order-5 run (32 pages); 48 pages of quota. -->
-<driver class="net" name="nic" exec="/system/drv/nic.elf" rank="100">
+<driver class="net" name="nic" exec="nic.elf" rank="100">
   <match bus="pci" id="8086:100e"/>
   <match bus="pci" id="8086:100f"/>
   <match bus="pci" id="8086:1011"/>
@@ -15,6 +15,6 @@
   <match bus="pci" id="10ec:8161"/>
   <match bus="pci" id="10ec:8136"/>
   <match bus="pci" id="10ec:8111"/>
-  <irq route="inta" optional="yes"/>
+  <irq route="inta" msi="preferred"/>
   <dma pages="48" bits="64"/>
 </driver>

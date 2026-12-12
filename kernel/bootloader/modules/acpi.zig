@@ -286,6 +286,19 @@ fn parseFadt(c: usize, clen: u32, out: *Parsed) void {
         f.reset_port = rd(c, 120, u64);
         f.reset_value = rd(c, 128, u8);
     }
+    // FACS: X_FIRMWARE_CTRL @132 (если есть), иначе FIRMWARE_CTRL @36.
+    // В XSDT не перечислен, но нужен uACPI (Global Lock / waking vector).
+    var facs: u64 = 0;
+    if (len >= 140) facs = rd(c, 132, u64);
+    if (facs == 0) facs = rd(c, 36, u32);
+    if (facs != 0 and facs % 4 == 0) {
+        const fc: usize = @intCast(facs);
+        const fcbytes: [*]const u8 = @ptrFromInt(fc);
+        if (std.mem.eql(u8, fcbytes[0..4], "FACS")) {
+            const fclen = rd(fc, 4, u32);
+            if (fclen >= 64) out.recordTable(facs, fclen);
+        }
+    }
     // DSDT: X_DSDT @140 (если есть), иначе DSDT @40.
     var dsdt: u64 = 0;
     if (len >= 148) dsdt = rd(c, 140, u64);

@@ -109,6 +109,8 @@ pub struct Vt {
     x: usize,
     y: usize,
     wrap_pending: bool,
+    /// The last printed scalar, for REP (0: none yet).
+    last: u32,
     attr: u32,
     top: usize,
     bottom: usize, // inclusive
@@ -173,6 +175,7 @@ impl Vt {
             x: 0,
             y: 0,
             wrap_pending: false,
+            last: 0,
             attr: ATTR_PLAIN,
             top: 0,
             bottom: rows - 1,
@@ -622,7 +625,12 @@ impl Vt {
                 let end = (x + n).min(self.cols);
                 self.blank(y, x, end);
             }
-            b'b' => {} // REP: rare; ignored
+            b'b' if self.last != 0 => {
+                // REP: at most a screenful.
+                for _ in 0..n.min(self.cols * self.rows) {
+                    self.print(self.last);
+                }
+            }
             b'c' => {
                 if self.p(0) == 0 {
                     self.respond(b"\x1b[?1;2c");
@@ -851,6 +859,7 @@ impl Vt {
     // -- printing ---------------------------------------------------------
 
     fn print(&mut self, cp: u32) {
+        self.last = cp;
         let mut cp = if self.g[self.gl] == Charset::DecGraphics { dec_graphic(cp) } else { cp };
         let mut width = if self.features & termabi::TERM_FEATURE_WIDE != 0 && crate::vt_width::wide(cp) {
             2
@@ -1308,6 +1317,15 @@ mod tests {
         assert_eq!(text(&vt, 0), "fg");
         assert_eq!(text(&vt, 1), "x");
         assert_eq!(text(&vt, 2), "y");
+    }
+
+    #[test]
+    fn rep_repeats_the_last_character() {
+        let mut vt = Vt::new(8, 2);
+        vt.feed(b"\x1b[3b"); // nothing printed yet
+        assert_eq!(text(&vt, 0), "");
+        vt.feed(b"abcdefgh\r \x1b[4b");
+        assert_eq!(text(&vt, 0), "     fgh");
     }
 
     #[test]

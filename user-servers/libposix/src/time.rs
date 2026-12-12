@@ -63,6 +63,15 @@ pub trait Sleeper {
     /// this v1 has no signal plane to interrupt it, so the word
     /// stays `Ok` until one exists.
     fn sleep_ms(&mut self, ms: u64) -> Result<(), Errno>;
+
+    /// The door-aware park (B.3, 2026-12-12): like `sleep_ms`, but a
+    /// signal landing on the process's front door wakes it at once
+    /// (the caller's poll gate then reads `EINTR`). The default is the
+    /// plain timed park — a fake (or a doorless platform) keeps the
+    /// cadence; `RealSleeper` overrides it with the door-sync wait.
+    fn wait_door_ms(&mut self, ms: u64) -> Result<(), Errno> {
+        self.sleep_ms(ms)
+    }
 }
 
 /// `clock_gettime(2)`: the timespec word from the clock.
@@ -100,7 +109,9 @@ pub fn nanosleep(
     let ms = (req.tv_sec as u64)
         .saturating_mul(1000)
         .saturating_add((req.tv_nsec as u64).div_ceil(1_000_000));
-    sleeper.sleep_ms(ms)?;
+    // B.3 (2026-12-12): the door-aware park — a signal landing during
+    // the sleep wakes it early (the caller's poll gate reads EINTR).
+    sleeper.wait_door_ms(ms)?;
     if let Some(rem) = rem {
         rem.tv_sec = 0;
         rem.tv_nsec = 0;

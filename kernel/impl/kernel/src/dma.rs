@@ -58,15 +58,18 @@ trait FlushHost {
 enum RmrrTarget {
     Endpoint(u16),
     BusRange(u8, u8),
+    /// AMD IVMD: DeviceID range of a segment (`None` — every segment).
+    IdRange(Option<u16>, u16, u16),
 }
 
 impl RmrrTarget {
     fn contains(self, device: DeviceId) -> bool {
         let id = device.as_u32();
-        if id > u16::MAX as u32 {
-            return false;
-        }
         match self {
+            Self::IdRange(segment, first, last) => {
+                segment.is_none_or(|s| u32::from(s) == id >> 16) && (first..=last).contains(&(id as u16))
+            }
+            _ if id > u16::MAX as u32 => false,
             Self::Endpoint(bdf) => id == u32::from(bdf),
             Self::BusRange(first, last) => (first..=last).contains(&((id >> 8) as u8)),
         }
@@ -78,6 +81,8 @@ struct RmrrMapping {
     target: RmrrTarget,
     base: u64,
     len: u64,
+    /// Rights the firmware grants (RMRR: read+write; IVMD: by IR/IW).
+    flags: DmaFlags,
 }
 
 /// Resolve a DMAR PCI path. Intermediate entries and sub-hierarchy
@@ -147,7 +152,7 @@ fn rmrr_mappings(
             // physical MMIO address through HHDM.
             let target = rmrr_target(scope, ecam, |_, _, _| None)
                 .ok_or("DMAR: unresolved RMRR PCI scope")?;
-            mappings.push(RmrrMapping { target, base: region.base(), len: end - region.base() });
+            mappings.push(RmrrMapping { target, base: region.base(), len: end - region.base(), flags: DmaFlags::READ | DmaFlags::WRITE });
             scopes += 1;
         }
         if scopes == 0 {
@@ -261,15 +266,13 @@ impl<B: FlushHost + IommuBackend + MsiController + 'static> DmaBridge for Backen
                 let address = region.base + offset;
                 let iova = DmaAddress::new(address as usize);
                 if let Some((phys, flags)) = domain.translate(iova) {
-                    if phys.as_usize() as u64 != address
-                        || !flags.contains(DmaFlags::READ | DmaFlags::WRITE)
-                    {
+                    if phys.as_usize() as u64 != address || !flags.contains(region.flags) {
                         return Err(IommuError::AlreadyMapped);
                     }
                     continue;
                 }
                 domain.map(iova, PhysicalAddress::new(address as usize), 4096,
-                    PageSize::Kb4, DmaFlags::READ | DmaFlags::WRITE)?;
+                    PageSize::Kb4, region.flags)?;
             }
             self.backend.flush_map(&*domain, DmaAddress::new(region.base as usize), region.len as usize)?;
         }
@@ -353,6 +356,27 @@ impl<B: FlushHost + IommuBackend + MsiController + 'static> DmaBridge for Backen
     }
 }
 
+/// The register pages of every IOMMU unit the firmware names: `(base,
+/// pages)`. The kernel's own devices — no claim may cover them.
+pub fn unit_pages(rsdp_phys: u64, hhdm: HhdmView) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    // SAFETY: `init`'s contract — the loader's RSDP, tables in the HHDM.
+    if let Some(dmar) = unsafe { find_table(rsdp_phys, hhdm, b"DMAR") }.and_then(|b| DmarTable::new(b).ok()) {
+        for unit in dmar.drhd_units() {
+            out.push((unit.register_base() & !0xFFF, unit.register_size().div_ceil(4096).max(1)));
+        }
+    }
+    // SAFETY: as above.
+    if let Some(ivrs) = unsafe { find_table(rsdp_phys, hhdm, b"IVRS") }.and_then(|b| IvrsTable::new(b).ok()) {
+        for unit in ivrs.ivhd_units() {
+            // The register block is 512 KiB when performance counters are
+            // present; reserving all of it is harmless.
+            out.push((unit.base_address() & !0xFFF, 128));
+        }
+    }
+    out
+}
+
 /// Инициализация: DMAR/IVRS -> бэкенд -> DmaState. `Ok(None)` —
 /// IOMMU нет (легальная платформа: DMA-группа сисколлов отвечает
 /// отказом), `Err` — IOMMU есть, но не поднялся. `ecam` — окно из
@@ -373,11 +397,10 @@ pub fn init(
     // работает первая найденная. Таблица CPU→APIC публикуется сразу
     // (маршрутизация GSI живёт и без IOMMU — RoutedIntc).
     let apic: &'static [u64] = Box::leak(apic_ids.into_boxed_slice());
-    crate::boot::APIC_IDS.call_once(|| apic);
     if let Some(dmar_bytes) = unsafe { find_table(rsdp_phys, hhdm, b"DMAR") } {
         let dmar = DmarTable::new(dmar_bytes).map_err(|_| "DMAR: битая таблица")?;
         let rmrr = rmrr_mappings(&dmar, ecam)?;
-        let vtd = match Vtd::init(&dmar, pages, hhdm, IRQ_VECTOR) {
+        let vtd = match Vtd::init(&dmar, pages, hhdm, IRQ_VECTOR, arch_x86::apic::x2apic_possible()) {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("VT-d init: {e}");
@@ -385,7 +408,9 @@ pub fn init(
                 return Err("VT-d: init отказал");
             }
         };
-        let desc = vtd.describe();
+        // x2APIC only where the remapper takes 32-bit destinations.
+        let x2 = arch_x86::apic::select_mode(vtd.eime());
+        let desc = alloc::format!("{} x2apic={}", vtd.describe(), x2);
         let vtd: &'static Vtd = Box::leak(Box::new(vtd));
         let bridge = BackendBridge {
             backend: vtd,
@@ -398,7 +423,8 @@ pub fn init(
 
     if let Some(ivrs_bytes) = unsafe { find_table(rsdp_phys, hhdm, b"IVRS") } {
         let ivrs = IvrsTable::new(ivrs_bytes).map_err(|_| "IVRS: битая таблица")?;
-        let amd = match AmdVi::init(&ivrs, pages, hhdm, IRQ_VECTOR) {
+        let ioapics = unsafe { find_table(rsdp_phys, hhdm, b"APIC") }.map_or(Vec::new(), madt_ioapic_ids);
+        let amd = match AmdVi::init(&ivrs, pages, hhdm, IRQ_VECTOR, &ioapics) {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("AMD-Vi init: {e}");
@@ -406,18 +432,57 @@ pub fn init(
                 return Err("AMD-Vi: init отказал");
             }
         };
-        let desc = amd.describe();
+        // x2APIC only where every unit takes 32-bit destinations (XTSup +
+        // GASup: 128-bit IRTEs); otherwise xAPIC (unless the firmware left
+        // x2APIC on, which stays).
+        let x2 = arch_x86::apic::select_mode(amd.x2apic_capable());
+        let desc = alloc::format!("{} x2apic={}", amd.describe(), x2);
         let amd: &'static AmdVi = Box::leak(Box::new(amd));
+        amd.watch_events();
+        // IVMD regions stay mapped in a driver's domain too (as RMRR for
+        // VT-d): attaching a driver must not cut the device off a
+        // firmware buffer it is still using.
+        let rmrr = arch_x86::amd_iommu::ivmd_regions(&ivrs)
+            .into_iter()
+            .map(|r| RmrrMapping {
+                target: RmrrTarget::IdRange(r.segment, r.first, r.last),
+                base: r.base,
+                len: r.len,
+                flags: r.rights,
+            })
+            .collect();
         let bridge = BackendBridge {
             backend: amd,
             apic,
-            rmrr: Vec::new(),
+            rmrr,
         };
         let state = DmaState::new(Box::new(bridge), ecam);
         return Ok(Some((state, desc)));
     }
 
+    // No IOMMU: nothing remaps, x2APIC is ours to switch on.
+    arch_x86::apic::select_mode(true);
     Ok(None)
+}
+
+/// IDs of the IO-APICs a MADT declares (entry type 1: type, length, ID,
+/// reserved, address, GSI base). AMD-Vi checks them against IVRS before
+/// it blocks the interrupts of driverless devices.
+fn madt_ioapic_ids(madt: &[u8]) -> Vec<u8> {
+    let mut ids = Vec::new();
+    // Header (36) + local APIC address (4) + flags (4).
+    let mut at = 44;
+    while at + 2 <= madt.len() {
+        let (ty, len) = (madt[at], madt[at + 1] as usize);
+        if len < 2 || at + len > madt.len() {
+            break;
+        }
+        if ty == 1 && len >= 12 {
+            ids.push(madt[at + 2]);
+        }
+        at += len;
+    }
+    ids
 }
 
 /// Найти таблицу ACPI по подписи (DMAR/IVRS/...): v2 -> XSDT (u64),

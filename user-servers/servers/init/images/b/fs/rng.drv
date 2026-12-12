@@ -7,4 +7,5 @@
   <match bus="pci" id="1af4:1005"/>
   <dma pages="16" bits="64"/>
   <quiesce bar="0" offset="20" size="1" value="00"/>
+  <autostart/>
 </driver>

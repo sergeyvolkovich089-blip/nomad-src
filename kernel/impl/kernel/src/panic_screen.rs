@@ -53,8 +53,94 @@ pub fn init(res: &[ResDesc]) -> Option<FbGeometry> {
     arch_x86::vm::direct::set_type(phys, len, MemoryFlags::WRITE_COMBINE).ok()?;
     // SAFETY: адрес внутри окна HHDM; покрытие проверено выше.
     let base = unsafe { arch_x86::state::hhdm().ptr(d.phys as usize) } as usize;
-    SCREEN.call_once(|| Screen { base, geom });
+    attach(base, geom);
     Some(geom)
+}
+
+/// Экран с начала `kmain`: до пейджера, IDT и WC ([`init`] позже только
+/// меняет тип памяти того же псевдонима). Без кучи.
+///
+/// # Safety
+/// `fb` — из BootInfo, его буфер отображён загрузчиком в HHDM с базой
+/// `hhdm_base`.
+pub unsafe fn init_early(fb: &system_types::boot::FramebufferInfo, hhdm_base: usize) {
+    let pitch = fb.stride / 4;
+    let format_ok = fb.format == system_types::boot::FB_FMT_XRGB8888 || fb.format == system_types::boot::FB_FMT_XBGR8888;
+    if fb.phys == 0 || fb.width == 0 || fb.height == 0 || pitch < fb.width || !format_ok {
+        return;
+    }
+    let geom = FbGeometry {
+        width: fb.width as u32,
+        height: fb.height as u32,
+        pitch: pitch as u32,
+        format: fb.format as u8,
+    };
+    attach(hhdm_base + fb.phys as usize, geom);
+}
+
+/// Первый вызов побеждает; что ядро сказало до экрана — на экран.
+fn attach(base: usize, geom: FbGeometry) {
+    if SCREEN.get().is_some() {
+        return;
+    }
+    SCREEN.call_once(|| Screen { base, geom });
+    for line in arch_x86::klog::early_text().split(|&b| b == b'\n') {
+        if let Ok(t) = core::str::from_utf8(line) {
+            boot_line(t);
+        }
+    }
+}
+
+// ---------- Boot-консоль ----------
+//
+// Машина без serial-кабеля: пока userspace не забрал экран, строки `say`
+// рисуются поверх буфера GOP (ядро, BSP). Зависание на железе тогда видно
+// по последней строке. Выключается перед первым переходом в userspace.
+
+static BOOT_ON: AtomicBool = AtomicBool::new(true);
+static BOOT_BUSY: AtomicBool = AtomicBool::new(false);
+static BOOT_ROW: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static BOOT_CLEARED: AtomicBool = AtomicBool::new(false);
+
+/// Прекратить boot-вывод (экран отдаётся userspace).
+pub fn boot_console_off() {
+    BOOT_ON.store(false, Ordering::Release);
+}
+
+/// Одна строка boot-консоли; без экрана, после `off` или при
+/// конкуренции (AP) — ничего. Без кучи и блокировок.
+pub fn boot_line(text: &str) {
+    if !BOOT_ON.load(Ordering::Acquire) || TAKEN.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(s) = SCREEN.get() else { return };
+    if BOOT_BUSY.swap(true, Ordering::Acquire) {
+        return;
+    }
+    let g = s.geom;
+    // SAFETY: base — WC-псевдоним буфера pitch × height слов (init).
+    let mut surface = unsafe {
+        font8x16::Surface::new(s.base as *mut u32, g.pitch as usize, g.width as usize, g.height as usize, g.format)
+    };
+    let (_, rows) = surface.text_size();
+    if !BOOT_CLEARED.swap(true, Ordering::Relaxed) {
+        surface.fill(0, 0, g.width as usize, g.height as usize, 0);
+    }
+    let text = text.trim_end_matches('\n');
+    if !text.is_empty() {
+        let mut row = BOOT_ROW.load(Ordering::Relaxed);
+        if row + 2 >= rows {
+            surface.fill(0, 0, g.width as usize, g.height as usize, 0);
+            row = 0;
+        }
+        let mut w = font8x16::Writer::new(&mut surface, row, FG, 0);
+        let _ = w.write_str(text);
+        let _ = w.write_char('\n');
+        BOOT_ROW.store(w.row(), Ordering::Relaxed);
+    }
+    // SAFETY: sfence без побочных эффектов.
+    unsafe { core::arch::x86_64::_mm_sfence() };
+    BOOT_BUSY.store(false, Ordering::Release);
 }
 
 /// Нарисовать сообщение паники. Без кучи и локов: годится для любого

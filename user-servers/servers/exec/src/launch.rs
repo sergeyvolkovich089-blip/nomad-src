@@ -257,6 +257,16 @@ pub trait LaunchSeam {
     fn ticket_check(&mut self, _ticket: u64) -> Option<u64> {
         None
     }
+
+    /// The signal plane (v8, 2026-12-12): does the conveyed `cap` name
+    /// the SAME task as the manager's own lever `proc` (`CAP_SAME`)?
+    /// The cross-box signal's authority: whoever holds a reference to
+    /// the app's process capability may signal it, brand or no brand.
+    /// Identity only — nothing is spent here; the handler releases the
+    /// conveyance once, match or no match (the ticket discipline).
+    fn proc_same(&mut self, _cap: u64, _proc: u64) -> bool {
+        false
+    }
     /// The watch plane (v6): the conveyed sink's kernel badge, if it is
     /// a channel reference the manager can write (`CAP_INFO`).
     fn sink_badge(&mut self, _sink: u64) -> Option<u64> {
@@ -306,6 +316,9 @@ pub struct LaunchAuthority {
     /// The file server's door for the apps' `media` grants (Init's grant
     /// under `PM_MEDIA_BRAND`, delegable). `0` = none.
     pub media_door: u64,
+    /// SRV.Net's door for the apps' `net` grants (Init's grant under
+    /// `PM_NET_BRAND`, delegable). `0` = none.
+    pub net_door: u64,
 }
 
 /// A successful launch's whole answer.
@@ -387,7 +400,7 @@ pub fn launch<S: LaunchSeam>(
     // 3. The grant plan: the manifest ∩ the conveyed caps (a
     //    declared-but-void slot refuses — the session cannot grant
     //    what it does not hold).
-    let plan = match GrantPlan::plan(&manifest, req, auth.auth_door, auth.media_door) {
+    let plan = match GrantPlan::plan(&manifest, req, auth.auth_door, auth.media_door, auth.net_door) {
         Ok(plan) => plan,
         Err(crate::policy::PlanError::NoService(word)) => {
             // The detail word names which service (the dictionary's
@@ -478,6 +491,10 @@ pub fn launch<S: LaunchSeam>(
             // `media`: each app its own badge (the file server keys the
             // restricted media plane on the `fm` tag).
             (*conveyed, permabi::media_app_brand(pid))
+        } else if word == permabi::SERVICE_NET && *conveyed == auth.net_door {
+            // `net` off the manager's door: each app its own badge (SRV.Net
+            // keys the sockets by it).
+            (*conveyed, permabi::net_app_brand(pid))
         } else {
             (*conveyed, word_brand(word))
         };

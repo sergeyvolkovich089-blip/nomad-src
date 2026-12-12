@@ -14,12 +14,13 @@
 //! convention). The ride frame drawn for such a read is the documented
 //! waste, the same coin the link server's L2 copy path spends.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::transport::{map_flags, CallTransport, KernelSeam};
 use fs::{
     Reply, FS_E_BAD_HANDLE, FS_E_NAME_TOO_LONG, FS_E_NOT_FOUND, FS_OP_CLOSE, FS_OP_OPEN,
-    FS_OP_OPEN_BUF, FS_OP_READ, FS_OP_XGET, FS_PAGE_SIZE, VOID_CAP, FS_E_NOATTR,
+    FS_OP_OPEN_BUF, FS_OP_READ, FS_OP_READDIR, FS_OP_XGET, FS_PAGE_SIZE, VOID_CAP, FS_E_NOATTR,
 };
 
 /// The read window in Dev's own address space: disjoint from the link
@@ -56,8 +57,7 @@ pub fn hex_stage(text: &[u8; 32], v: u64, at: usize) {
 }
 
 /// The fork of a driver image that carries its driver manifest
-/// (`<driver …>` XML): `dev.manifest.N` names the image, the manifest
-/// rides with it through copy, rename and remove.
+/// (`<driver …>` XML): the manifest rides with the image through copy, rename and remove.
 pub const DRIVER_FORK: &str = "nomad.driver";
 
 /// Why an FS dialogue refused.
@@ -429,18 +429,57 @@ impl<C: CallTransport, K: KernelSeam> FsClient<C, K> {
         out
     }
 
-    /// A driver's manifest: the [`DRIVER_FORK`] of the file at `path`
-    /// (the driver image itself — the manifest travels with it), or,
-    /// when the file carries none, the file's own bytes (the legacy
-    /// config that names a `.drv` file).
+    /// The driver manifest of the image at `path` (its [`DRIVER_FORK`]);
+    /// `NotFound` — the file is no driver.
     pub fn read_manifest(&mut self, fs_cap: u64, path: &str) -> Result<Vec<u8>, FsError> {
         let (handle, _size) = self.open(fs_cap, path)?;
-        let bytes = match self.read_fork(fs_cap, handle, DRIVER_FORK) {
-            Err(FsError::NotFound) => self.read_all(fs_cap, handle),
-            other => other,
-        };
+        let bytes = self.read_fork(fs_cap, handle, DRIVER_FORK);
         let _ = self.close(fs_cap, handle);
         bytes
+    }
+
+    /// The names of the files in directory `path`.
+    pub fn list(&mut self, fs_cap: u64, path: &str) -> Result<Vec<String>, FsError> {
+        let (handle, _size) = self.open(fs_cap, path)?;
+        let names = self.list_open(fs_cap, handle);
+        let _ = self.close(fs_cap, handle);
+        names
+    }
+
+    fn list_open(&mut self, fs_cap: u64, handle: u64) -> Result<Vec<String>, FsError> {
+        let frame = self.kernel.pool_alloc(self.pool, 0).map_err(|_| FsError::NoMemory)?;
+        let virt = self.take_window();
+        if self.kernel.map(self.proc, virt, 1, map_flags::READ | map_flags::WRITE, frame).is_err() {
+            return Err(FsError::Io);
+        }
+        let mut names = Vec::new();
+        let mut cookie = 0;
+        let out = loop {
+            let reply = match self.call(
+                fs_cap,
+                [FS_OP_READDIR, 0, handle, cookie],
+                [frame, VOID_CAP, VOID_CAP, VOID_CAP],
+            ) {
+                Ok(r) if r.status == fs::FS_OK && r.result0 <= FS_PAGE_SIZE => r,
+                Ok(_) => break Err(FsError::Io),
+                Err(e) => break Err(e),
+            };
+            // SAFETY: the FS wrote `result0` bytes into the frame mapped
+            // at the window.
+            let mut bytes = unsafe { core::slice::from_raw_parts(virt as *const u8, reply.result0 as usize) };
+            while let Some((stat, next)) = fs::Stat::decode(bytes) {
+                if stat.kind == fs::FS_KIND_FILE {
+                    names.push(String::from(stat.name));
+                }
+                bytes = &bytes[next..];
+            }
+            if reply.result0 == 0 || reply.result1 == fs::FS_READDIR_END {
+                break Ok(names);
+            }
+            cookie = reply.result1;
+        };
+        let _ = self.kernel.unmap(self.proc, virt, 1);
+        out
     }
 }
 

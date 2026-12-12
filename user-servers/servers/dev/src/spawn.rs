@@ -275,7 +275,7 @@ pub mod loader_env {
         }
     }
 
-    pub(super) fn group() -> u64 {
+    pub(crate) fn group() -> u64 {
         // SAFETY: the single writer's program order.
         unsafe { *ENV.group.get() }
     }
@@ -1062,6 +1062,7 @@ fn spawn_driver_loaded<K: KernelSeam>(
             function_id: function.ecam_id(),
             self_keeper: own_keeper,
             media: manifest.media,
+            catalog: manifest.catalog,
         },
     );
 
@@ -1152,6 +1153,9 @@ fn birthrights_and_start<K: KernelSeam>(
     if b.media && kernel.media_grant(b.proc_cap).map_err(|e| grant_at(11, e))?.is_none() {
         crate::fsread::hex_stage(b"dev: media lane absent XXXXXXXX.", b.function_id, 23);
     }
+    if b.catalog && kernel.catalog_grant(b.proc_cap).map_err(|e| grant_at(12, e))?.is_none() {
+        crate::fsread::hex_stage(b"dev: no catalog door XXXXXXXX...", b.function_id, 21);
+    }
 
     // The keeper designation — before the lift, exactly as the boot
     // path stamps the root onto every boot task: a keeperless child's
@@ -1195,6 +1199,8 @@ struct Birthrights<'a> {
     self_keeper: u64,
     /// The manifest's `<media/>`: convey the FS media lane.
     media: bool,
+    /// The manifest's `<grant service="dev"/>`: convey Dev's catalog door.
+    catalog: bool,
 }
 
 #[cfg(test)]
@@ -1236,7 +1242,7 @@ mod tests {
 
     fn manifest(irqs: &[u32], dma: u32) -> Manifest {
         let mut text =
-            alloc::string::String::from("<driver name=\"t\" exec=\"/t.elf\"><match bus=\"pci\" id=\"1af4:1001\"/>");
+            alloc::string::String::from("<driver name=\"t\" exec=\"t.elf\"><match bus=\"pci\" id=\"1af4:1001\"/>");
         for &i in irqs {
             text.push_str(&alloc::format!("<irq line=\"{}\"/>", i));
         }
@@ -1640,7 +1646,7 @@ mod tests {
         let mut load = FakeLoad::new().ok(12, 0x1000, 0xA012, 0x11000);
         let mut cache = PoolCache::new();
         let m = Manifest::parse(
-            b"<driver name=\"rtc\" exec=\"/rtc.elf\" class=\"rtc\"><match bus=\"platform\" hid=\"PNP0B00\"/></driver>",
+            b"<driver name=\"rtc\" exec=\"rtc.elf\" class=\"rtc\"><match bus=\"platform\" hid=\"PNP0B00\"/></driver>",
         )
         .unwrap();
         let res = [crate::registry::PlatResource {

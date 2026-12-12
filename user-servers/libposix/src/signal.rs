@@ -48,7 +48,11 @@
 //!   plane, no process group, no stop verb in the kernel. The refusal
 //!   is the honest word (a job-control round that grows a session
 //!   plane swaps it).
-//! * `SA_SIGINFO` refuses `EINVAL`: there is no siginfo delivery.
+//! * `SA_SIGINFO` (B.3, 2026-12-12) delivers a `siginfo_t` (si_signo/
+//!   si_code, si_addr for a fault, SI_USER for kill/raise); the
+//!   ucontext argument is NULL (no full ucontext reconstruction).
+//!   `sigsetjmp`/`siglongjmp` save/restore the broker mask; `SA_RESTART`
+//!   restarts the interrupted data rows (read/write/recv/send/accept).
 //! * `SIGKILL`/`SIGSTOP` refuse `sigaction` (`EINVAL`, POSIX's own
 //!   untouchable pair); a self-`SIGKILL` exits through the task
 //!   plane's `TASK_EXIT` word — the one verb that IS owned.
@@ -119,7 +123,8 @@ pub const SIG_WALL: i32 = 31;
 pub const SA_NOCLDSTOP: i32 = 1;
 /// `SA_NOCLDWAIT` (musl x86-64: 2) — accepted, inert.
 pub const SA_NOCLDWAIT: i32 = 2;
-/// `SA_SIGINFO` (musl x86-64: 4) — REFUSED: no siginfo delivery.
+/// `SA_SIGINFO` (musl x86-64: 4) — the three-argument handler with a
+/// `siginfo_t` (B.3, 2026-12-12; ucontext NULL).
 pub const SA_SIGINFO: i32 = 4;
 /// `SA_ONSTACK` (musl x86-64: 0x08000000) — accepted, inert (no alt
 /// signal stack a library could switch to).
@@ -250,8 +255,8 @@ impl Sigset {
 // -- the action -------------------------------------------------------------
 
 /// One action's handler word: the default, the ignore, or the catch
-/// (a plain `extern "C" fn(i32)` — the C contract's own shape; no
-/// closures, no siginfo).
+/// (a plain `extern "C" fn(i32)`, or the `SA_SIGINFO` three-argument
+/// shape; no closures).
 // Comparing `Catch` handlers compares fn addresses: good enough for
 // sigaction's "same handler as before" bookkeeping, never an identity.
 #[allow(unpredictable_function_pointer_comparisons)]
@@ -264,6 +269,56 @@ pub enum SigHandler {
     Ignore,
     /// `SIG_ERR`-free catch: the plain handler.
     Catch(extern "C" fn(i32)),
+    /// `SA_SIGINFO` catch (B.3, 2026-12-12): the handler takes the
+    /// signal, a `siginfo_t` and a ucontext pointer (NULL this round —
+    /// no full ucontext reconstruction).
+    CatchInfo(extern "C" fn(i32, *mut SigInfo, *mut core::ffi::c_void)),
+}
+
+/// `si_code` words (musl's): a user-sent signal (`kill`/`raise`), the
+/// two SIGSEGV flavours (the fault's own classification).
+pub const SI_USER: i32 = 0;
+pub const SEGV_MAPERR: i32 = 1;
+pub const SEGV_ACCERR: i32 = 2;
+
+/// `siginfo_t` (B.3 SA_SIGINFO, 2026-12-12): musl's x86-64 layout —
+/// `si_signo`/`si_errno`/`si_code` at 0/4/8, a pad word at 12, the
+/// 112-byte payload union at 16 (`_kill.si_pid`/`si_uid` at 16/20,
+/// `_sigfault.si_addr` at 16). 128 bytes exactly. The Rust side fills
+/// the payload by offset; the C header spells the union.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SigInfo {
+    pub si_signo: i32,
+    pub si_errno: i32,
+    pub si_code: i32,
+    pub __pad0: i32,
+    pub __payload: [u8; 112],
+}
+
+impl SigInfo {
+    /// A user-sent signal's row (`kill`/`raise`): `SI_USER`, the
+    /// sender's pid/uid (0 when unknown — the async door word carries
+    /// no sender identity this round).
+    pub fn user(sig: i32, pid: i32, uid: i32) -> Self {
+        let mut s = SigInfo { si_signo: sig, si_errno: 0, si_code: SI_USER, __pad0: 0, __payload: [0; 112] };
+        s.__payload[0..4].copy_from_slice(&pid.to_ne_bytes());
+        s.__payload[4..8].copy_from_slice(&uid.to_ne_bytes());
+        s
+    }
+
+    /// A hardware fault's row: the `si_code` flavour and the faulting
+    /// address (`_sigfault.si_addr`).
+    pub fn fault(sig: i32, code: i32, addr: u64) -> Self {
+        let mut s = SigInfo { si_signo: sig, si_errno: 0, si_code: code, __pad0: 0, __payload: [0; 112] };
+        s.__payload[0..8].copy_from_slice(&addr.to_ne_bytes());
+        s
+    }
+
+    /// The faulting address (`_sigfault.si_addr`, payload offset 0).
+    pub fn addr(&self) -> u64 {
+        u64::from_ne_bytes(self.__payload[0..8].try_into().unwrap())
+    }
 }
 
 impl SigHandler {
@@ -274,6 +329,7 @@ impl SigHandler {
             SigHandler::Default => SIG_DFL,
             SigHandler::Ignore => SIG_IGN,
             SigHandler::Catch(h) => h as usize,
+            SigHandler::CatchInfo(h) => h as usize,
         }
     }
 
@@ -296,8 +352,8 @@ pub struct Sigaction {
     /// The `sa_mask` — blocked while the handler runs, restored after.
     pub mask: Sigset,
     /// The `sa_flags` row (the accepted/stored/inert words the module
-    /// doc spells; `SA_NODEFER`/`SA_RESETHAND` honored, `SA_SIGINFO`
-    /// refused at the door).
+    /// doc spells; `SA_NODEFER`/`SA_RESETHAND`/`SA_RESTART` honored,
+    /// `SA_SIGINFO` selects the three-argument handler).
     pub flags: i32,
 }
 
@@ -337,6 +393,14 @@ pub struct SignalBroker {
     pending: Sigset,
     actions: [Sigaction; 32],
     blocked: Sigset,
+    /// `SA_RESTART` hint (B.3, 2026-12-12): the last delivered catch
+    /// handler's action carried `SA_RESTART` — the interrupted data
+    /// row restarts instead of answering `EINTR`. Taken (cleared) by
+    /// the C row that reads it.
+    restart: bool,
+    /// The blocked word before the running handler wore its mask — the
+    /// restore target (a long-jumping handler skips the restore).
+    mask_before: Sigset,
 }
 
 impl SignalBroker {
@@ -347,18 +411,44 @@ impl SignalBroker {
             pending: Sigset::empty(),
             actions: from_fn(|_| Sigaction::new()),
             blocked: Sigset::empty(),
+            restart: false,
+            mask_before: Sigset::empty(),
         }
     }
 
+    /// `SA_RESTART`'s hint (B.3): take and clear — `true` when the last
+    /// delivered catch handler's action carried `SA_RESTART` (the data
+    /// row restarts rather than answering `EINTR`).
+    pub fn take_restart(&mut self) -> bool {
+        core::mem::replace(&mut self.restart, false)
+    }
+
+    /// `siglongjmp`'s mask restore (B.3, 2026-12-12): the saved blocked
+    /// word back (a handler that long-jumped out never ran the broker's
+    /// own restore — `sigsetjmp` saved the mask, `siglongjmp` puts it
+    /// back here before the jump). The untouchable pair stays unblocked.
+    pub fn restore_mask(&mut self, bits: u32) {
+        self.blocked = Sigset::from_bits(bits);
+        self.blocked.del(SIGKILL);
+        self.blocked.del(19);
+    }
+
     /// `sigaction(2)`: install, and hand back the previous word.
-    /// `SIGKILL`/`SIGSTOP` refuse `EINVAL` (POSIX's untouchable
-    /// pair); `SA_SIGINFO` refuses `EINVAL` (no siginfo plane).
-    pub fn set_action(&mut self, sig: i32, act: Sigaction) -> Result<Sigaction, Errno> {
+    /// `SIGKILL`/`SIGSTOP` refuse `EINVAL` (POSIX's untouchable pair).
+    /// `SA_SIGINFO` (B.3, 2026-12-12) selects the three-argument
+    /// handler: the same address the C world spells `sa_sigaction`.
+    pub fn set_action(&mut self, sig: i32, mut act: Sigaction) -> Result<Sigaction, Errno> {
         if !(1..=SIG_WALL).contains(&sig) || sig == SIGKILL || sig == 19 {
             return Err(Errno::InVal);
         }
         if act.flags & SA_SIGINFO != 0 {
-            return Err(Errno::InVal);
+            if let SigHandler::Catch(h) = act.handler {
+                // SAFETY: the C contract — SA_SIGINFO means the address
+                // is the three-argument `sa_sigaction`, not sa_handler.
+                act.handler = SigHandler::CatchInfo(unsafe {
+                    core::mem::transmute::<extern "C" fn(i32), extern "C" fn(i32, *mut SigInfo, *mut core::ffi::c_void)>(h)
+                });
+            }
         }
         let old = self.actions[sig as usize];
         self.actions[sig as usize] = act;
@@ -469,20 +559,16 @@ impl SignalBroker {
         match act.handler {
             SigHandler::Ignore => Outcome::Dropped, // raced an un-ignore: quiet
             SigHandler::Catch(h) => {
-                // POSIX: SA_RESETHAND resets to SIG_DFL BEFORE invoking the handler,
-                // so a handler that reinstalls itself via sigaction is not clobbered.
-                if act.flags & SA_RESETHAND != 0 {
-                    self.actions[sig as usize] = Sigaction::new();
-                }
-                let was = self.blocked;
-                self.blocked = was.union(act.mask);
-                if act.flags & SA_NODEFER == 0 {
-                    self.blocked.add(sig);
-                }
-                self.blocked.del(SIGKILL);
-                self.blocked.del(19);
+                self.wear_mask(sig, &act);
                 run_handler(h, sig);
-                self.blocked = was;
+                self.blocked = self.mask_before;
+                Outcome::Ran
+            }
+            SigHandler::CatchInfo(h) => {
+                self.wear_mask(sig, &act);
+                let mut info = SigInfo::user(sig, 0, 0);
+                run_handler_info(h, sig, &mut info);
+                self.blocked = self.mask_before;
                 Outcome::Ran
             }
             SigHandler::Default => {
@@ -493,6 +579,26 @@ impl SignalBroker {
                 }
             }
         }
+    }
+
+    /// The handler's mask discipline (shared by both catch shapes):
+    /// `SA_RESETHAND` resets BEFORE the call, the worn mask is the old
+    /// union `sa_mask` (+ the signal itself unless `SA_NODEFER`), the
+    /// old word stashed for the restore, and the `SA_RESTART` hint set.
+    /// `mask_before` holds the restore word (a long-jumping handler
+    /// never reaches the restore — `siglongjmp` owns that path).
+    fn wear_mask(&mut self, sig: i32, act: &Sigaction) {
+        if act.flags & SA_RESETHAND != 0 {
+            self.actions[sig as usize] = Sigaction::new();
+        }
+        self.mask_before = self.blocked;
+        self.blocked = self.blocked.union(act.mask);
+        if act.flags & SA_NODEFER == 0 {
+            self.blocked.add(sig);
+        }
+        self.blocked.del(SIGKILL);
+        self.blocked.del(19);
+        self.restart = act.flags & SA_RESTART != 0;
     }
 }
 
@@ -509,6 +615,16 @@ fn run_handler(h: extern "C" fn(i32), sig: i32) {
     use core::sync::atomic::Ordering::AcqRel;
     let depth = LIB_DEPTH.swap(0, AcqRel);
     h(sig);
+    LIB_DEPTH.swap(depth, AcqRel);
+}
+
+/// The `SA_SIGINFO` handler's call (B.3): the same in-flight discipline,
+/// the `siginfo_t` and a NULL ucontext ride along (no full ucontext
+/// reconstruction this round — the fault address lives in the siginfo).
+fn run_handler_info(h: extern "C" fn(i32, *mut SigInfo, *mut core::ffi::c_void), sig: i32, info: &mut SigInfo) {
+    use core::sync::atomic::Ordering::AcqRel;
+    let depth = LIB_DEPTH.swap(0, AcqRel);
+    h(sig, info, core::ptr::null_mut());
     LIB_DEPTH.swap(depth, AcqRel);
 }
 
@@ -530,26 +646,25 @@ impl SignalBroker {
     /// Deliver a synchronous fault signal RIGHT NOW (never queued — the
     /// faulting instruction cannot proceed). A blocked or ignored or
     /// default action is fatal: re-executing the instruction would
-    /// fault forever.
-    pub fn deliver_fault(&mut self, sig: i32) -> FaultOutcome {
+    /// fault forever. `code`/`addr` feed the `SA_SIGINFO` handler's
+    /// `siginfo_t` (B.3): the `si_code` flavour and the faulting address.
+    pub fn deliver_fault(&mut self, sig: i32, code: i32, addr: u64) -> FaultOutcome {
         if !(1..=SIG_WALL).contains(&sig) || self.blocked.has(sig) {
             return FaultOutcome::Die(sig);
         }
         let act = self.actions[sig as usize];
         match act.handler {
             SigHandler::Catch(h) => {
-                if act.flags & SA_RESETHAND != 0 {
-                    self.actions[sig as usize] = Sigaction::new();
-                }
-                let was = self.blocked;
-                self.blocked = was.union(act.mask);
-                if act.flags & SA_NODEFER == 0 {
-                    self.blocked.add(sig);
-                }
-                self.blocked.del(SIGKILL);
-                self.blocked.del(19);
+                self.wear_mask(sig, &act);
                 run_handler(h, sig);
-                self.blocked = was;
+                self.blocked = self.mask_before;
+                FaultOutcome::Ran
+            }
+            SigHandler::CatchInfo(h) => {
+                self.wear_mask(sig, &act);
+                let mut info = SigInfo::fault(sig, code, addr);
+                run_handler_info(h, sig, &mut info);
+                self.blocked = self.mask_before;
                 FaultOutcome::Ran
             }
             _ => FaultOutcome::Die(sig),
@@ -602,14 +717,15 @@ mod tests {
         assert_eq!(b.action(SIGINT).unwrap().handler, SigHandler::Catch(mark));
         assert_eq!(b.set_action(SIGKILL, Sigaction::new()), Err(Errno::InVal));
         assert_eq!(b.set_action(19, Sigaction::new()), Err(Errno::InVal));
-        assert_eq!(
-            b.set_action(SIGUSR1, Sigaction {
-                handler: SigHandler::Default,
-                mask: Sigset::empty(),
-                flags: SA_SIGINFO,
-            }),
-            Err(Errno::InVal)
-        );
+        // B.3 (2026-12-12): SA_SIGINFO is accepted — a Catch handler
+        // becomes the three-argument CatchInfo shape.
+        b.set_action(SIGUSR1, Sigaction {
+            handler: SigHandler::Catch(mark),
+            mask: Sigset::empty(),
+            flags: SA_SIGINFO,
+        })
+        .unwrap();
+        assert!(matches!(b.action(SIGUSR1).unwrap().handler, SigHandler::CatchInfo(_)));
         assert_eq!(b.action(0), Err(Errno::InVal));
         assert_eq!(b.action(32), Err(Errno::InVal));
     }
@@ -726,20 +842,104 @@ mod tests {
     #[test]
     fn a_fault_is_delivered_now_or_kills() {
         let mut b = SignalBroker::new();
-        assert_eq!(b.deliver_fault(SIGSEGV), FaultOutcome::Die(SIGSEGV), "default: die");
+        assert_eq!(b.deliver_fault(SIGSEGV, SEGV_MAPERR, 0), FaultOutcome::Die(SIGSEGV), "default: die");
         b.set_action(SIGSEGV, Sigaction { handler: SigHandler::Catch(mark), mask: Sigset::empty(), flags: 0 }).unwrap();
         RAN.store(-1, Ordering::Relaxed);
-        assert_eq!(b.deliver_fault(SIGSEGV), FaultOutcome::Ran);
+        assert_eq!(b.deliver_fault(SIGSEGV, SEGV_MAPERR, 0), FaultOutcome::Ran);
         assert_eq!(RAN.load(Ordering::Relaxed), SIGSEGV);
         assert!(!b.blocked_set().has(SIGSEGV), "mask restored after the handler");
         // Blocked in the broker: re-executing would fault forever -> die.
         let mut m = Sigset::empty();
         m.add(SIGSEGV);
         b.set_mask(0, Some(&m), None).unwrap();
-        assert_eq!(b.deliver_fault(SIGSEGV), FaultOutcome::Die(SIGSEGV));
+        assert_eq!(b.deliver_fault(SIGSEGV, SEGV_MAPERR, 0), FaultOutcome::Die(SIGSEGV));
         b.set_mask(1, Some(&m), None).unwrap();
         b.set_action(SIGILL, Sigaction { handler: SigHandler::Ignore, mask: Sigset::empty(), flags: 0 }).unwrap();
-        assert_eq!(b.deliver_fault(SIGILL), FaultOutcome::Die(SIGILL), "a fault cannot be ignored");
-        assert_eq!(b.deliver_fault(0), FaultOutcome::Die(0));
+        assert_eq!(b.deliver_fault(SIGILL, SEGV_MAPERR, 0), FaultOutcome::Die(SIGILL), "a fault cannot be ignored");
+        assert_eq!(b.deliver_fault(0, SEGV_MAPERR, 0), FaultOutcome::Die(0));
+    }
+
+    // -- B.3 (2026-12-12): SA_SIGINFO / SA_RESTART / siglongjmp mask --
+
+    static INFO_SIG: AtomicI32 = AtomicI32::new(-1);
+    static INFO_CODE: AtomicI32 = AtomicI32::new(-1);
+    static INFO_ADDR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    extern "C" fn mark_info(sig: i32, info: *mut SigInfo, _uc: *mut core::ffi::c_void) {
+        INFO_SIG.store(sig, Ordering::Relaxed);
+        // SAFETY: the broker hands a live siginfo_t.
+        let info = unsafe { &*info };
+        INFO_CODE.store(info.si_code, Ordering::Relaxed);
+        INFO_ADDR.store(info.addr(), Ordering::Relaxed);
+    }
+
+    /// SA_SIGINFO: the three-argument handler runs with the siginfo —
+    /// a user signal carries SI_USER, a fault its code and address.
+    #[test]
+    fn sa_siginfo_delivers_the_siginfo() {
+        let mut b = SignalBroker::new();
+        b.set_action(SIGUSR1, Sigaction {
+            handler: SigHandler::CatchInfo(mark_info),
+            mask: Sigset::empty(),
+            flags: SA_SIGINFO,
+        })
+        .unwrap();
+        b.enqueue(SIGUSR1).unwrap();
+        assert_eq!(b.deliver(), Outcome::Ran);
+        assert_eq!(INFO_SIG.load(Ordering::Relaxed), SIGUSR1);
+        assert_eq!(INFO_CODE.load(Ordering::Relaxed), SI_USER);
+        // A fault: si_code + si_addr ride the siginfo.
+        b.set_action(SIGSEGV, Sigaction {
+            handler: SigHandler::CatchInfo(mark_info),
+            mask: Sigset::empty(),
+            flags: SA_SIGINFO,
+        })
+        .unwrap();
+        assert_eq!(b.deliver_fault(SIGSEGV, SEGV_ACCERR, 0xdead_beef), FaultOutcome::Ran);
+        assert_eq!(INFO_SIG.load(Ordering::Relaxed), SIGSEGV);
+        assert_eq!(INFO_CODE.load(Ordering::Relaxed), SEGV_ACCERR);
+        assert_eq!(INFO_ADDR.load(Ordering::Relaxed), 0xdead_beef);
+        assert!(!b.blocked_set().has(SIGSEGV), "mask restored");
+    }
+
+    /// SA_RESTART: the hint is set when the caught action carries it,
+    /// taken (cleared) by the reader; absent otherwise.
+    #[test]
+    fn sa_restart_sets_the_takeable_hint() {
+        let mut b = SignalBroker::new();
+        b.set_action(SIGUSR1, Sigaction { handler: SigHandler::Catch(mark), mask: Sigset::empty(), flags: SA_RESTART })
+            .unwrap();
+        b.enqueue(SIGUSR1).unwrap();
+        assert_eq!(b.deliver(), Outcome::Ran);
+        assert!(b.take_restart(), "SA_RESTART set the hint");
+        assert!(!b.take_restart(), "taken once");
+        // Without the flag: no hint.
+        b.set_action(SIGUSR2, Sigaction { handler: SigHandler::Catch(mark), mask: Sigset::empty(), flags: 0 })
+            .unwrap();
+        b.enqueue(SIGUSR2).unwrap();
+        assert_eq!(b.deliver(), Outcome::Ran);
+        assert!(!b.take_restart());
+    }
+
+    /// siglongjmp's mask restore: a handler that long-jumps out leaves
+    /// the mask elevated; restore_mask puts the saved word back.
+    #[test]
+    fn restore_mask_unwinds_the_handlers_mask() {
+        let mut b = SignalBroker::new();
+        let saved = b.blocked_set().bits();
+        b.set_action(SIGUSR1, Sigaction {
+            handler: SigHandler::Catch(mark),
+            mask: Sigset::from_bits(1 << (SIGUSR2 - 1)),
+            flags: 0,
+        })
+        .unwrap();
+        b.enqueue(SIGUSR1).unwrap();
+        // Simulate the long-jump: wear the mask, never restore.
+        let act = b.action(SIGUSR1).unwrap();
+        b.wear_mask(SIGUSR1, &act);
+        assert!(b.blocked_set().has(SIGUSR1), "worn: the signal blocked");
+        assert!(b.blocked_set().has(SIGUSR2), "worn: sa_mask blocked");
+        b.restore_mask(saved);
+        assert!(!b.blocked_set().has(SIGUSR1), "restored");
+        assert!(!b.blocked_set().has(SIGUSR2), "restored");
     }
 }

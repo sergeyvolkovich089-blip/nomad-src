@@ -8,7 +8,7 @@
 //!
 //! ```xml
 //! <?xml version="1.0"?>
-//! <driver name="virtio-blk" exec="/drv/virtio_blk.elf" rank="100">
+//! <driver name="virtio-blk" exec="virtio_blk.elf" rank="100">
 //!   <!-- the rules, most specific first: the effective rank is the
 //!        manifest rank plus the best rule's specificity penalty -->
 //!   <match bus="pci" id="1af4:1001"/>
@@ -22,7 +22,7 @@
 //! ```
 //!
 //! * `driver` (root, exactly one): `name` (`[a-z0-9._-]{1,31}`,
-//!   required), `exec` (absolute path, ≤ 63 bytes, required), `rank`
+//!   required), `exec` (the image's file name in [`DRIVER_DIR`], required), `rank`
 //!   (`u32`, default 1 000 000 — worse than any explicit one), `sha256`
 //!   (optional, 64 lowercase hex — the **image pin**: when present, the
 //!   spawn pipeline hashes the image as it streams to Link and refuses
@@ -297,7 +297,35 @@ pub struct Manifest {
     /// `<autostart/>`: Dev spawns this driver automatically at boot for
     /// every matching `Present` device without waiting for a client `CLAIM`.
     pub autostart: bool,
+    /// `<grant service="dev"/>`: the spawn conveys a sender of Dev's own
+    /// catalog door (`ROLE_SERVICE`, badge `DEV_BRAND_SERVICE`) — for a
+    /// driver that also provides a class, as drv-usb provides `input`
+    /// for its HID devices.
+    pub catalog: bool,
+    /// How the driver takes its interrupts (`<irq msi="…"/>`).
+    pub msi: Msi,
 }
+
+/// Whether the driver signals through MSI/MSI-X (it arms them itself
+/// through its device cap) rather than an INTx line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Msi {
+    /// Not said: the `<irq>` lines are what the driver needs.
+    #[default]
+    Unstated,
+    /// `<irq route="inta" msi="preferred"/>`: MSI first, the line only a
+    /// fallback — a machine (or a card plugged in later) without the
+    /// route drops it instead of refusing the spawn.
+    Preferred,
+    /// `<irq msi="required"/>`: no line at all, the driver works with
+    /// MSI or not at all.
+    Required,
+}
+
+/// The services a driver may be granted (`<grant service="…"/>`):
+/// the senders Dev itself holds and may convey. A closed list — an
+/// unknown name is a parse refusal.
+pub const GRANTABLE: &[&str] = &["dev", "media"];
 
 /// The manifest's IRQ claims resolved to GSI lines against the baked
 /// routing facts: a `line` claim passes through, a `route` claim
@@ -332,12 +360,54 @@ pub fn resolved_lines(
     Some((lines, live))
 }
 
+/// A signed driver manifest's size: the text, NUL-padded, then the
+/// 64-byte Ed25519 signature — `mimoza-sign app-sidecar`'s page.
+pub const SIGNED_LEN: usize = 4096;
+
+/// Verifies and parses a signed driver manifest (the image's fork):
+/// the signature over `SHA-256(image) ‖ SHA-256(text)` must check out
+/// against `key`. The manifest that comes out pins the image's digest,
+/// so a spawn re-checks the bytes it loads.
+pub fn admit_signed(
+    bytes: &[u8],
+    image_digest: &[u8; 32],
+    key: &[u8; 32],
+) -> Result<Manifest, ParseError> {
+    use sha2::{Digest, Sha256};
+    if bytes.len() != SIGNED_LEN {
+        return Err(ParseError("unsigned"));
+    }
+    let (head, tail) = bytes.split_at(SIGNED_LEN - 64);
+    let text = &head[..head.iter().position(|&b| b == 0).unwrap_or(head.len())];
+    let sig: [u8; 64] = tail.try_into().map_err(|_| ParseError("unsigned"))?;
+    let text_digest: [u8; 32] = Sha256::digest(text).into();
+    let gate = permgate::LocalGate::new(*key, true);
+    if gate.verdict(image_digest, &text_digest, &sig) != permgate::Admit::Admitted {
+        return Err(ParseError("bad signature"));
+    }
+    let mut manifest = Manifest::parse(text)?;
+    let mut pin = heapless::String::new();
+    for b in image_digest {
+        let _ = core::fmt::Write::write_fmt(&mut pin, format_args!("{b:02x}"));
+    }
+    if manifest.sha256.as_ref().is_some_and(|own| *own != pin) {
+        return Err(ParseError("sha256 is not the signed image's"));
+    }
+    manifest.sha256 = Some(pin);
+    Ok(manifest)
+}
+
 /// Why a sidecar refused to parse. The reason is a stable string for
 /// the server log; the client sees `DEV_E_BAD_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParseError(pub &'static str);
 
 impl Manifest {
+    /// The image's path: [`DRIVER_DIR`] and the sidecar's `exec`.
+    pub fn exec_path(&self) -> String {
+        alloc::format!("{DRIVER_DIR}/{}", self.exec)
+    }
+
     /// Parses one sidecar page. Fail-closed: every deviation from the
     /// grammar is an error, never a guess.
     pub fn parse(bytes: &[u8]) -> Result<Self, ParseError> {
@@ -394,17 +464,31 @@ impl Manifest {
             let mut quiesce = Vec::new();
             let mut media = false;
             let mut autostart = false;
+            let mut catalog = false;
+            let mut msi = Msi::Unstated;
             for child in doc.children(driver)? {
                 let tag = doc.tag(child);
                 match tag {
                     "match" => rules.push(parse_match(&doc, child)?),
                     "irq" => {
-                        check_keys(&doc, child, &["line", "route", "optional"])?;
-                        let optional = match doc.attr_opt(child, "optional")? {
-                            None | Some(b"no") => false,
-                            Some(b"yes") => true,
-                            Some(_) => return Err(ParseError("irq optional is yes or no")),
+                        check_keys(&doc, child, &["line", "route", "msi"])?;
+                        let said = match doc.attr_opt(child, "msi")? {
+                            None => Msi::Unstated,
+                            Some(b"preferred") => Msi::Preferred,
+                            Some(b"required") => Msi::Required,
+                            Some(_) => return Err(ParseError("irq msi is preferred or required")),
                         };
+                        if said != Msi::Unstated {
+                            if msi != Msi::Unstated {
+                                return Err(ParseError("duplicate irq msi"));
+                            }
+                            msi = said;
+                        }
+                        if said == Msi::Required {
+                            check_keys(&doc, child, &["msi"])?;
+                            continue;
+                        }
+                        let optional = said == Msi::Preferred;
                         if irqs.len() >= devabi::DRIVER_BIRTHRIGHT_IRQ_MAX {
                             return Err(ParseError("too many irq lines"));
                         }
@@ -412,7 +496,7 @@ impl Manifest {
                         // both (or neither) is a typo, not a policy.
                         match (doc.attr_opt(child, "line")?, doc.attr_opt(child, "route")?) {
                             (Some(_), None) if optional => {
-                                return Err(ParseError("an irq line cannot be optional"));
+                                return Err(ParseError("a fixed irq line takes no msi"));
                             }
                             (Some(value), None) => {
                                 // GSI lines fit 24 bits on every
@@ -461,12 +545,17 @@ impl Manifest {
                         }
                         quiesce.push(parse_quiesce(&doc, child)?);
                     }
-                    "media" => {
-                        check_keys(&doc, child, &[])?;
-                        if media {
-                            return Err(ParseError("duplicate media"));
+                    "grant" => {
+                        check_keys(&doc, child, &["service"])?;
+                        let flag = match doc.attr(child, "service")? {
+                            b"dev" => &mut catalog,
+                            b"media" => &mut media,
+                            _ => return Err(ParseError("grant names an unknown service")),
+                        };
+                        if *flag {
+                            return Err(ParseError("duplicate grant"));
                         }
-                        media = true;
+                        *flag = true;
                     }
                     "autostart" => {
                         check_keys(&doc, child, &[])?;
@@ -497,6 +586,8 @@ impl Manifest {
                 quiesce,
                 media,
                 autostart,
+                catalog,
+                msi,
             })
         })
     }
@@ -920,18 +1011,21 @@ fn parse_name(value: &[u8]) -> Result<String, ParseError> {
     Ok(String::from_utf8_lossy(value).into_owned())
 }
 
-/// An absolute path, printable, `<= EXEC_MAX` bytes.
+/// Where every driver image lives. A sidecar names the file alone: the
+/// place is the system's word, so no sidecar can point the manager at
+/// an image outside of it.
+pub const DRIVER_DIR: &str = "/system/drv";
+
+/// A driver image's file name: `[A-Za-z0-9._-]`, no leading dot,
+/// `<= EXEC_MAX` bytes.
 fn parse_exec(value: &[u8]) -> Result<String, ParseError> {
-    if value.first() != Some(&b'/') {
-        return Err(ParseError("exec is not an absolute path"));
+    if value.is_empty() || value.len() > EXEC_MAX {
+        return Err(ParseError("exec length out of range"));
     }
-    if value.len() > EXEC_MAX {
-        return Err(ParseError("exec path too long"));
-    }
-    for &b in value {
-        if !(0x20..0x7F).contains(&b) {
-            return Err(ParseError("exec path has a control byte"));
-        }
+    if value[0] == b'.'
+        || !value.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ParseError("exec is not a bare file name"));
     }
     Ok(String::from_utf8_lossy(value).into_owned())
 }
@@ -1040,7 +1134,7 @@ mod tests {
     #[test]
     fn the_shape_is_task_by_default_library_needs_a_class_and_app_refuses() {
         let m = |extra: &str| alloc::format!(
-            "<driver name=\"k\" exec=\"/k\" {extra}><match bus=\"pci\" id=\"1af4:1052\"/></driver>"
+            "<driver name=\"k\" exec=\"k\" {extra}><match bus=\"pci\" id=\"1af4:1052\"/></driver>"
         );
         assert_eq!(parse(&m("")).unwrap().shape, Shape::Task);
         assert_eq!(parse(&m("shape=\"task\"")).unwrap().shape, Shape::Task);
@@ -1117,7 +1211,7 @@ mod tests {
     fn the_house_manifest_parses_word_for_word() {
         let m = parse(concat!(
             "<?xml version=\"1.0\"?>\n",
-            "<driver name=\"virtio-blk\" exec=\"/drv/virtio_blk.elf\" rank=\"100\">\n",
+            "<driver name=\"virtio-blk\" exec=\"virtio_blk.elf\" rank=\"100\">\n",
             "  <match bus=\"pci\" id=\"1af4:1001\"/>\n",
             "  <match bus=\"pci\" id=\"1af4:1042\"/>\n",
             "  <irq line=\"32\"/>\n",
@@ -1126,7 +1220,8 @@ mod tests {
         ))
         .expect("the house manifest parses");
         assert_eq!(m.name, "virtio-blk");
-        assert_eq!(m.exec, "/drv/virtio_blk.elf");
+        assert_eq!(m.exec, "virtio_blk.elf");
+        assert_eq!(m.exec_path(), "/system/drv/virtio_blk.elf");
         assert_eq!(m.rank, 100);
         assert_eq!(
             m.rules,
@@ -1143,7 +1238,7 @@ mod tests {
 
     #[test]
     fn platform_rules_match_hids_and_keep_pci_selectors_separate() {
-        let rtc = parse(r#"<driver name="rtc" exec="/rtc" class="rtc"><match bus="platform" hid="PNP0B00"/></driver>"#).unwrap();
+        let rtc = parse(r#"<driver name="rtc" exec="rtc" class="rtc"><match bus="platform" hid="PNP0B00"/></driver>"#).unwrap();
         assert_eq!(rtc.serving_class, devabi::DEV_CLASS_RTC);
         assert_eq!(
             rtc.effective_platform_rank(nomad::boot::plat::RTC_CMOS),
@@ -1154,16 +1249,16 @@ mod tests {
             None
         );
         assert!(!rtc.rules[0].matches(&virtio_blk()));
-        let power = parse(r#"<driver name="power" exec="/power" class="power"><match bus="platform" hid="NMD0001"/></driver>"#).unwrap();
+        let power = parse(r#"<driver name="power" exec="power" class="power"><match bus="platform" hid="NMD0001"/></driver>"#).unwrap();
         assert_eq!(power.serving_class, devabi::DEV_CLASS_POWER);
-        let ps2 = parse(r#"<driver name="ps2" exec="/ps2" class="input"><match bus="platform" hid="PNP0303"/></driver>"#).unwrap();
+        let ps2 = parse(r#"<driver name="ps2" exec="ps2" class="input"><match bus="platform" hid="PNP0303"/></driver>"#).unwrap();
         assert_eq!(ps2.serving_class, devabi::DEV_CLASS_INPUT);
         for selector in [
             r#"bus="platform" hid="PNP0B00" id="1:1""#,
             r#"bus="pci" hid="PNP0B00""#,
             r#"bus="platform" hid="invalid""#,
         ] {
-            let text = alloc::format!("<driver name=\"x\" exec=\"/x\"><match {selector}/></driver>");
+            let text = alloc::format!("<driver name=\"x\" exec=\"x\"><match {selector}/></driver>");
             assert!(parse(&text).is_err());
         }
     }
@@ -1171,13 +1266,13 @@ mod tests {
     #[test]
     fn extension_classes_carry_version_and_stem() {
         let npu = parse(
-            "<driver name=\"npu\" exec=\"/npu\" class=\"10ee:0001\" version=\"3\" stem=\"npu\"><match bus=\"pci\" id=\"10ee:9038\"/></driver>",
+            "<driver name=\"npu\" exec=\"npu\" class=\"10ee:0001\" version=\"3\" stem=\"npu\"><match bus=\"pci\" id=\"10ee:9038\"/></driver>",
         )
         .unwrap();
         assert_eq!(npu.serving_class, devabi::dev_class_ext(0x10EE, 1));
         assert_eq!(npu.iface_version, 3);
         assert_eq!(npu.stem.as_deref(), Some("npu"));
-        let blk = parse("<driver name=\"b\" exec=\"/b\" class=\"block\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>").unwrap();
+        let blk = parse("<driver name=\"b\" exec=\"b\" class=\"block\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>").unwrap();
         assert_eq!(blk.iface_version, devabi::DEV_VERSION_DEFAULT);
         assert_eq!(blk.stem, None);
         for bad in [
@@ -1190,7 +1285,7 @@ mod tests {
             r#"class="10ee:0001" stem="npu1""#,
             r#"class="10ee:0001" version="70000""#,
         ] {
-            let text = alloc::format!("<driver name=\"x\" exec=\"/x\" {bad}><match bus=\"pci\" id=\"1af4:1001\"/></driver>");
+            let text = alloc::format!("<driver name=\"x\" exec=\"x\" {bad}><match bus=\"pci\" id=\"1af4:1001\"/></driver>");
             assert!(parse(&text).is_err(), "{bad}");
         }
     }
@@ -1200,22 +1295,22 @@ mod tests {
         // The three roles name themselves; an absent attribute is the
         // honest untyped driver (claimable by slot, never by role).
         let net = parse(
-            "<driver name=\"n\" exec=\"/n.elf\" class=\"net\"><match bus=\"pci\" id=\"1af4:1041\"/></driver>",
+            "<driver name=\"n\" exec=\"n.elf\" class=\"net\"><match bus=\"pci\" id=\"1af4:1041\"/></driver>",
         )
         .unwrap();
         assert_eq!(net.serving_class, devabi::DEV_CLASS_NET);
         let blk = parse(
-            "<driver name=\"b\" exec=\"/b.elf\" class=\"block\"><match bus=\"pci\" class=\"010600\"/></driver>",
+            "<driver name=\"b\" exec=\"b.elf\" class=\"block\"><match bus=\"pci\" class=\"010600\"/></driver>",
         )
         .unwrap();
         assert_eq!(blk.serving_class, devabi::DEV_CLASS_BLOCK);
         let tty = parse(
-            "<driver name=\"s\" exec=\"/s.elf\" class=\"stream\"><match bus=\"pci\" class=\"070002\"/></driver>",
+            "<driver name=\"s\" exec=\"s.elf\" class=\"stream\"><match bus=\"pci\" class=\"070002\"/></driver>",
         )
         .unwrap();
         assert_eq!(tty.serving_class, devabi::DEV_CLASS_STREAM);
         let untyped = parse(
-            "<driver name=\"u\" exec=\"/u.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"u\" exec=\"u.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         )
         .unwrap();
         assert_eq!(untyped.serving_class, devabi::DEV_CLASS_NONE);
@@ -1223,7 +1318,7 @@ mod tests {
         // The vocabulary is closed: anything else is a typo, not a
         // policy (a wrong class word would misroute a role claim).
         assert_eq!(
-            parse("<driver name=\"x\" exec=\"/x.elf\" class=\"storage\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>")
+            parse("<driver name=\"x\" exec=\"x.elf\" class=\"storage\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>")
                 .err(),
             Some(ParseError("unknown serving class"))
         );
@@ -1233,29 +1328,29 @@ mod tests {
     fn irq_claims_parse_in_both_forms_and_refuse_the_rest() {
         // The portable form: a pin, resolved at spawn time.
         let m = parse(
-            "<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/><irq route=\"inta\"/><irq route=\"intd\"/></driver>",
+            "<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/><irq route=\"inta\"/><irq route=\"intd\"/></driver>",
         )
         .unwrap();
         assert_eq!(m.irqs, alloc::vec![IrqSpec::Route(0), IrqSpec::Route(3)]);
 
         // The machine-specific form, unchanged.
         let m = parse(
-            "<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/><irq line=\"19\"/></driver>",
+            "<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/><irq line=\"19\"/></driver>",
         )
         .unwrap();
         assert_eq!(m.irqs, alloc::vec![IrqSpec::Line(19)]);
 
         // Both is a typo; neither is a typo; a bad pin is a typo.
         assert_eq!(
-            parse("<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1:1\"/><irq line=\"5\" route=\"inta\"/></driver>"),
+            parse("<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1:1\"/><irq line=\"5\" route=\"inta\"/></driver>"),
             Err(ParseError("irq has both line and route"))
         );
         assert_eq!(
-            parse("<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1:1\"/><irq/></driver>"),
+            parse("<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1:1\"/><irq/></driver>"),
             Err(ParseError("irq without a line or route"))
         );
         assert_eq!(
-            parse("<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1:1\"/><irq route=\"inte\"/></driver>"),
+            parse("<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1:1\"/><irq route=\"inte\"/></driver>"),
             Err(ParseError("irq route names no pin"))
         );
     }
@@ -1263,7 +1358,7 @@ mod tests {
     #[test]
     fn route_claims_resolve_against_the_baked_facts() {
         let m = parse(
-            "<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1041\"/><irq line=\"7\"/><irq route=\"inta\"/><irq route=\"intc\"/></driver>",
+            "<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1041\"/><irq line=\"7\"/><irq route=\"inta\"/><irq route=\"intc\"/></driver>",
         )
         .unwrap();
         let facts = [
@@ -1283,7 +1378,7 @@ mod tests {
         // A line-only manifest resolves on any function — the
         // machine-specific form never consults the facts.
         let m = parse(
-            "<driver name=\"b\" exec=\"/b.elf\"><match bus=\"pci\" id=\"1af4:1041\"/><irq line=\"7\"/></driver>",
+            "<driver name=\"b\" exec=\"b.elf\"><match bus=\"pci\" id=\"1af4:1041\"/><irq line=\"7\"/></driver>",
         )
         .unwrap();
         let (lines, live) =
@@ -1292,7 +1387,7 @@ mod tests {
 
         // A fact-less machine: any route claim refuses.
         let m = parse(
-            "<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1041\"/><irq route=\"inta\"/></driver>",
+            "<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1041\"/><irq route=\"inta\"/></driver>",
         )
         .unwrap();
         assert!(resolved_lines(&m, devabi::ecam_id(0, 3, 0), &[]).is_none(),
@@ -1300,9 +1395,9 @@ mod tests {
     }
 
     #[test]
-    fn optional_route_drops_out_instead_of_refusing() {
+    fn an_msi_driver_takes_the_line_only_if_there_is_one() {
         let m = parse(
-            "<driver name=\"n\" exec=\"/n.elf\"><match bus=\"pci\" id=\"10ec:8168\"/><irq route=\"inta\" optional=\"yes\"/></driver>",
+            "<driver name=\"n\" exec=\"n.elf\"><match bus=\"pci\" id=\"10ec:8168\"/><irq route=\"inta\" msi=\"preferred\"/></driver>",
         )
         .unwrap();
         assert_eq!(m.irqs, alloc::vec![IrqSpec::RouteIfKnown(0)]);
@@ -1312,27 +1407,61 @@ mod tests {
         let (lines, live) = resolved_lines(&m, devabi::ecam_id(7, 0, 0), &facts).unwrap();
         assert_eq!(&lines[..live], &[40]);
         assert_eq!(
-            parse("<driver name=\"n\" exec=\"/n.elf\"><match bus=\"pci\" id=\"1:1\"/><irq line=\"5\" optional=\"yes\"/></driver>"),
-            Err(ParseError("an irq line cannot be optional"))
+            parse("<driver name=\"n\" exec=\"n.elf\"><match bus=\"pci\" id=\"1:1\"/><irq line=\"5\" msi=\"preferred\"/></driver>"),
+            Err(ParseError("a fixed irq line takes no msi"))
         );
+        let m = parse("<driver name=\"n\" exec=\"n.elf\"><match bus=\"pci\" id=\"1:1\"/><irq msi=\"required\"/></driver>").unwrap();
+        assert_eq!((m.msi, m.irqs.len()), (Msi::Required, 0), "no line at all");
+        assert!(parse("<driver name=\"n\" exec=\"n.elf\"><match bus=\"pci\" id=\"1:1\"/><irq msi=\"required\" route=\"inta\"/></driver>").is_err());
         assert_eq!(
-            parse("<driver name=\"n\" exec=\"/n.elf\"><match bus=\"pci\" id=\"1:1\"/><irq route=\"inta\" optional=\"maybe\"/></driver>"),
-            Err(ParseError("irq optional is yes or no"))
+            parse("<driver name=\"n\" exec=\"n.elf\"><match bus=\"pci\" id=\"1:1\"/><irq route=\"inta\" msi=\"maybe\"/></driver>"),
+            Err(ParseError("irq msi is preferred or required"))
         );
+    }
+
+    #[test]
+    fn only_a_manifest_signed_with_the_system_key_comes_in() {
+        use ed25519_compact::{KeyPair, Seed};
+        use sha2::{Digest, Sha256};
+        let kp = KeyPair::from_seed(Seed::new([7; 32]));
+        let key: [u8; 32] = kp.pk[..].try_into().unwrap();
+        let text = b"<driver name=\"r\" exec=\"r.elf\"><match bus=\"pci\" id=\"1:1\"/></driver>";
+        let image: [u8; 32] = Sha256::digest(b"the image").into();
+        let sign = |image: &[u8; 32], text: &[u8], kp: &KeyPair| {
+            let mut msg = [0u8; 64];
+            msg[..32].copy_from_slice(image);
+            msg[32..].copy_from_slice(&Sha256::digest(text));
+            let mut page = alloc::vec![0u8; SIGNED_LEN];
+            page[..text.len()].copy_from_slice(text);
+            page[SIGNED_LEN - 64..].copy_from_slice(&kp.sk.sign(msg, None)[..]);
+            page
+        };
+        let page = sign(&image, text, &kp);
+        let m = admit_signed(&page, &image, &key).expect("signed");
+        assert_eq!(m.sha256.as_deref(), Some(alloc::format!("{:x}", Sha256::digest(b"the image")).as_str()));
+        // Another image, another key, a changed text, no signature.
+        let other: [u8; 32] = Sha256::digest(b"another").into();
+        assert_eq!(admit_signed(&page, &other, &key), Err(ParseError("bad signature")));
+        let stranger = KeyPair::from_seed(Seed::new([8; 32]));
+        assert_eq!(admit_signed(&sign(&image, text, &stranger), &image, &key), Err(ParseError("bad signature")));
+        let mut changed = page.clone();
+        changed[20] ^= 1;
+        assert_eq!(admit_signed(&changed, &image, &key), Err(ParseError("bad signature")));
+        assert_eq!(admit_signed(text, &image, &key), Err(ParseError("unsigned")));
     }
 
     #[test]
     fn the_class_ladder_matches_by_specificity() {
         let exact = parse(
-            "<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         )
         .unwrap();
         let class24 = parse(
-            "<driver name=\"b\" exec=\"/b.elf\"><match bus=\"pci\" class=\"010002\"/></driver>",
+            "<driver name=\"b\" exec=\"b.elf\"><match bus=\"pci\" class=\"010002\"/></driver>",
         )
         .unwrap();
         let subclass = parse(
-            "<driver name=\"c\" exec=\"/c.elf\"><match bus=\"pci\" subclass=\"0100\"/></driver>",
+            "<driver name=\"c\" exec=\"c.elf\"><match bus=\"pci\" subclass=\"0100\"/></driver>",
         )
         .unwrap();
         let f = virtio_blk();
@@ -1343,7 +1472,7 @@ mod tests {
 
         // A rule that does not claim the function contributes nothing.
         let other = parse(
-            "<driver name=\"d\" exec=\"/d.elf\"><match bus=\"pci\" id=\"8086:1234\"/></driver>",
+            "<driver name=\"d\" exec=\"d.elf\"><match bus=\"pci\" id=\"8086:1234\"/></driver>",
         )
         .unwrap();
         assert_eq!(other.effective_rank(&f), None);
@@ -1351,7 +1480,7 @@ mod tests {
         // The best rule wins inside one manifest: exact + class lines
         // together rank by the exact one.
         let both = parse(
-            "<driver name=\"e\" exec=\"/e.elf\" rank=\"5\">\
+            "<driver name=\"e\" exec=\"e.elf\" rank=\"5\">\
              <match bus=\"pci\" class=\"010002\"/><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         )
         .unwrap();
@@ -1361,7 +1490,7 @@ mod tests {
     #[test]
     fn the_quiesce_program_parses_and_bounds_itself() {
         let m = parse(concat!(
-            "<driver name=\"a\" exec=\"/a.elf\">",
+            "<driver name=\"a\" exec=\"a.elf\">",
             "<match bus=\"pci\" id=\"1af4:1001\"/>",
             "<quiesce bar=\"0\" offset=\"34\" size=\"1\" value=\"00\"/>",
             "<quiesce bar=\"2\" offset=\"1000\" size=\"4\" value=\"deadbeef\"/>",
@@ -1379,7 +1508,7 @@ mod tests {
         );
         // The dma constraints arrive with the quiesce in the same file.
         let m = parse(concat!(
-            "<driver name=\"a\" exec=\"/a.elf\">",
+            "<driver name=\"a\" exec=\"a.elf\">",
             "<match bus=\"pci\" id=\"1af4:1001\"/>",
             "<dma pages=\"32\" bits=\"32\"/>",
             "</driver>",
@@ -1389,7 +1518,7 @@ mod tests {
         assert_eq!(m.dma_bits, 32);
         // Absent lines: defaults (a polled 64-bit device).
         let bare = parse(
-            "<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         )
         .unwrap();
         assert!(bare.quiesce.is_empty());
@@ -1401,7 +1530,7 @@ mod tests {
         let m = parse(concat!(
             "<!-- leading comment -->\n",
             "<?xml version=\"1.0\"?>\n",
-            "<driver   name = \"a\"  exec=\"/a.elf\" >\n",
+            "<driver   name = \"a\"  exec=\"a.elf\" >\n",
             "  <!-- the only rule -->\n",
             "  <match\n    bus=\"pci\"\n    id=\"1af4:1001\"/>\n",
             "</driver>\n",
@@ -1412,19 +1541,19 @@ mod tests {
         assert_eq!(m.irqs.len(), 0);
         // No prolog at all is fine.
         let bare = parse(
-            "<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            "<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         )
         .unwrap();
         assert_eq!(bare.name, "a");
         assert!(!bare.autostart);
 
         let auto = parse(
-            "<driver name=\"rng\" exec=\"/rng.elf\"><match bus=\"pci\" id=\"1af4:1044\"/><autostart/></driver>",
+            "<driver name=\"rng\" exec=\"rng.elf\"><match bus=\"pci\" id=\"1af4:1044\"/><autostart/></driver>",
         )
         .unwrap();
         assert!(auto.autostart);
         assert_eq!(
-            parse("<driver name=\"rng\" exec=\"/rng.elf\"><match bus=\"pci\" id=\"1af4:1044\"/><autostart/><autostart/></driver>"),
+            parse("<driver name=\"rng\" exec=\"rng.elf\"><match bus=\"pci\" id=\"1af4:1044\"/><autostart/><autostart/></driver>"),
             Err(ParseError("duplicate autostart"))
         );
     }
@@ -1434,7 +1563,7 @@ mod tests {
         let with = |decl: &str| {
             format!(
                 "<?xml version=\"1.0\"?><!DOCTYPE driver [\n{decl}\n]>\
-                 <driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"
+                 <driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"
             )
         };
         assert_eq!(
@@ -1448,39 +1577,39 @@ mod tests {
         // A bare DOCTYPE without the manifest parser even reaching the
         // element — the generic rejection.
         assert_eq!(
-            parse("<!DOCTYPE driver><driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"),
+            parse("<!DOCTYPE driver><driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"),
             Err(ParseError("declaration construct rejected"))
         );
         // CDATA is not in the subset either — at the document level
         // the construct itself is named, inside a value the rejected
         // character is.
         assert_eq!(
-            parse("<![CDATA[x]]><driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"),
+            parse("<![CDATA[x]]><driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"),
             Err(ParseError("declaration construct rejected"))
         );
         assert_eq!(
-            parse("<driver name=\"<![CDATA[x]]>\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"),
+            parse("<driver name=\"<![CDATA[x]]>\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"),
             Err(ParseError("attribute value has a rejected character"))
         );
         // Character references: rejected, not expanded.
         assert_eq!(
-            parse("<driver name=\"a&#38;b\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"),
+            parse("<driver name=\"a&#38;b\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"),
             Err(ParseError("attribute value has a rejected character"))
         );
         assert_eq!(
-            parse("<driver name=\"a&amp;b\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"),
+            parse("<driver name=\"a&amp;b\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"),
             Err(ParseError("attribute value has a rejected character"))
         );
     }
 
     #[test]
     fn the_grammar_refuses_every_deviation() {
-        let ok = |body: &str| parse(&format!("<driver name=\"a\" exec=\"/a.elf\">{body}</driver>"));
+        let ok = |body: &str| parse(&format!("<driver name=\"a\" exec=\"a.elf\">{body}</driver>"));
         // Missing singletons (the scanner's self-closing-root rule
         // fires before the root check).
         assert_eq!(parse("<match bus=\"pci\" id=\"1:1\"/>"), Err(ParseError("no match rules")));
         assert_eq!(
-            parse("<driver name=\"a\" exec=\"/a.elf\"/>"),
+            parse("<driver name=\"a\" exec=\"a.elf\"/>"),
             Err(ParseError("no match rules"))
         );
         // A root without the required exec attribute.
@@ -1488,6 +1617,12 @@ mod tests {
             parse("<driver name=\"a\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>"),
             Err(ParseError("missing attribute"))
         );
+        // The image's place is not the sidecar's to name.
+        for exec in ["/a.elf", "../a.elf", "drv/a.elf", "..", ".a", ""] {
+            assert!(parse(&format!("<driver name=\"a\" exec=\"{exec}\"><match bus=\"pci\" id=\"1:1\"/></driver>")).is_err());
+        }
+        assert!(ok("<match bus=\"pci\" id=\"1:1\"/><grant service=\"dev\"/>").unwrap().catalog);
+        assert_eq!(ok("<match bus=\"pci\" id=\"1:1\"/><grant service=\"fs\"/>"), Err(ParseError("grant names an unknown service")));
         // Unknown element.
         assert_eq!(
             ok("<frob value=\"1\"/>"),
@@ -1504,7 +1639,7 @@ mod tests {
             Err(ParseError("duplicate dma"))
         );
         assert_eq!(
-            parse("<driver name=\"a\" name=\"b\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1:1\"/></driver>"),
+            parse("<driver name=\"a\" name=\"b\" exec=\"a.elf\"><match bus=\"pci\" id=\"1:1\"/></driver>"),
             Err(ParseError("duplicate attribute"))
         );
         // The match rule's selector discipline.
@@ -1570,7 +1705,7 @@ mod tests {
         );
         // The program is bounded.
         let mut text =
-            alloc::string::String::from("<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1:1\"/>");
+            alloc::string::String::from("<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1:1\"/>");
         for _ in 0..=QUIESCE_MAX {
             text.push_str("<quiesce bar=\"0\" offset=\"0\" size=\"1\" value=\"0\"/>");
         }
@@ -1578,20 +1713,20 @@ mod tests {
         assert_eq!(parse(&text), Err(ParseError("too many quiesce steps")));
         // Structural refusals: unclosed, mismatched, stray text, depth.
         assert_eq!(
-            parse("<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1:1\"/>"),
+            parse("<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1:1\"/>"),
             Err(ParseError("unterminated document"))
         );
         assert_eq!(
-            parse("<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1:1\"></irq></driver>"),
+            parse("<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1:1\"></irq></driver>"),
             Err(ParseError("elements do not nest"))
         );
         // And the close tag itself is matched against the root.
         assert_eq!(
-            parse("<driver name=\"a\" exec=\"/a.elf\"><match bus=\"pci\" id=\"1:1\"/></other>"),
+            parse("<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1:1\"/></other>"),
             Err(ParseError("mismatched close tag"))
         );
         assert_eq!(
-            parse("<driver name=\"a\" exec=\"/a.elf\">hello<match bus=\"pci\" id=\"1:1\"/></driver>"),
+            parse("<driver name=\"a\" exec=\"a.elf\">hello<match bus=\"pci\" id=\"1:1\"/></driver>"),
             Err(ParseError("stray text outside the root"))
         );
         assert_eq!(

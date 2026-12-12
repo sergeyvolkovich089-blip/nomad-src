@@ -8,7 +8,6 @@ ksync = { workspace = true }
 system_types = { workspace = true }
 spin = { workspace = true }
 x86_64 = { workspace = true }
-uart_16550 = { workspace = true }
 raw-cpuid = { workspace = true }
 intel-iommu = { workspace = true }
 amd-iommu = { workspace = true }

@@ -21,6 +21,7 @@ public:
   enum class Kind : uint8_t {
     FS,      // a file of the FS service
     LOG,     // the kernel log console (stdout, stderr)
+    FD,      // a descriptor of libposix (its fdopen)
     EMPTY,   // always at end of file (stdin until a console exists)
   };
 

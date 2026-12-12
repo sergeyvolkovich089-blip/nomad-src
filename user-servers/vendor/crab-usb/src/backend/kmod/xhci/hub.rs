@@ -204,7 +204,24 @@ impl XhciRootHub {
         for &id in &reseted {
             let i = (id - 1) as usize;
             let portsc = self.portsc.read_volatile_at(i);
-            if !portsc.current_connect_status() || !portsc.port_enabled_disabled() {
+            if !portsc.current_connect_status() {
+                continue;
+            }
+            if !portsc.port_enabled_disabled() {
+                // Nomad patch: a device that connected after the init's
+                // one reset (a USB 2 device re-attaches ~100 ms after the
+                // controller reset; a hot-plugged one any time) is
+                // connected but not enabled — USB 2 ports enable only
+                // through a port reset. Reset it now; the next probe
+                // finds it enabled. (USB 3 ports enable on their own.)
+                if !portsc.port_reset() {
+                    debug!("Port {} connected but not enabled: resetting", id);
+                    self.portsc.update_volatile_at(i, |portsc| {
+                        portsc.set_0_port_enabled_disabled();
+                        portsc.set_port_reset();
+                    });
+                    self.ports_mut()[i].state = PortState::Uninit;
+                }
                 continue;
             }
             let speed_raw = portsc.port_speed();

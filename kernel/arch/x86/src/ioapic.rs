@@ -84,9 +84,21 @@ pub struct IoApic {
     lines: u32,
     /// Линия → вектор (выдаёт bind; единый домен диспетчера).
     vectors: ksync::Mutex<[u8; 256]>,
+    /// Окно IOREGSEL/IOWIN — пара регистров: выбор и доступ идут под
+    /// одним локом (сисколлы route/mask/unmask и приём линии на разных
+    /// CPU).
+    window: ksync::Mutex<()>,
+    /// Lines given a trigger mode by a binder (`set_trigger`): only these
+    /// are opened by an ack — the others stay as boot left them.
+    moded: core::sync::atomic::AtomicU64,
 }
 
 static IOAPIC: Once<IoApic> = Once::new();
+
+/// Контроллер, если он есть (приём линии не должен паниковать).
+pub fn try_ioapic() -> Option<&'static IoApic> {
+    IOAPIC.get()
+}
 
 /// Контроллер (после [`init`]).
 pub fn ioapic() -> &'static IoApic {
@@ -146,10 +158,12 @@ impl IrqController for IoApic {
     }
 
     fn set_trigger(&self, irq: IrqId, mode: TriggerMode, polarity: Polarity) -> Result<(), IrqError> {
+        let _window = self.window.lock();
         let line = irq.as_u32();
         if line >= self.lines {
             return Err(IrqError::InvalidIrq);
         }
+        self.moded.fetch_or(1 << (line % 64), core::sync::atomic::Ordering::Release);
         let lo = self.read_lo(line);
         let was_masked = lo & RedLo::MASK != 0;
         let entry = RedLo(lo & RedLo::VECTOR)
@@ -161,6 +175,7 @@ impl IrqController for IoApic {
     }
 
     fn route(&self, irq: IrqId, cpu: CpuId) -> Result<(), IrqError> {
+        let _window = self.window.lock();
         let line = irq.as_u32();
         if line >= self.lines {
             return Err(IrqError::InvalidIrq);
@@ -172,6 +187,7 @@ impl IrqController for IoApic {
     }
 
     fn mask(&self, irq: IrqId) -> Result<(), IrqError> {
+        let _window = self.window.lock();
         let line = irq.as_u32();
         if line >= self.lines {
             return Err(IrqError::InvalidIrq);
@@ -182,6 +198,7 @@ impl IrqController for IoApic {
     }
 
     fn unmask(&self, irq: IrqId) -> Result<(), IrqError> {
+        let _window = self.window.lock();
         let line = irq.as_u32();
         if line >= self.lines {
             return Err(IrqError::InvalidIrq);
@@ -191,7 +208,19 @@ impl IrqController for IoApic {
         Ok(())
     }
 
+    fn ack(&self, irq: IrqId) -> Result<(), IrqError> {
+        let line = irq.as_u32();
+        if line >= self.lines {
+            return Err(IrqError::InvalidIrq);
+        }
+        if self.moded.load(core::sync::atomic::Ordering::Acquire) & (1 << (line % 64)) != 0 {
+            self.unmask(irq)?;
+        }
+        Ok(())
+    }
+
     fn pending(&self, irq: IrqId) -> Result<bool, IrqError> {
+        let _window = self.window.lock();
         // Remote IRR (бит 14) осмысленен только для level; для edge
         // ориентируемся на delivery status (бит 12).
         let line = irq.as_u32();
@@ -204,6 +233,19 @@ impl IrqController for IoApic {
 }
 
 impl IoApic {
+    /// Уровневую линию гасит приём: пока драйвер не обслужил источник,
+    /// EOI вернул бы то же прерывание. Снимает маску `IRQ_ACK`.
+    pub fn mask_if_level(&self, line: u32) {
+        if line >= self.lines {
+            return;
+        }
+        let _window = self.window.lock();
+        let lo = self.read_lo(line);
+        if lo & RedLo::TRIGGER != 0 {
+            self.write_pair(line, lo | RedLo::MASK, self.read(REDTBL_BASE + (line * 2 + 1) as u8));
+        }
+    }
+
     /// Программирование линии: вектор + маршрут + срабатывание.
     /// Первичная настройка (до unmask): маскирована.
     pub fn program(
@@ -217,6 +259,7 @@ impl IoApic {
         if line >= self.lines {
             return Err(IrqError::InvalidIrq);
         }
+        let _window = self.window.lock();
         let entry = RedLo::new(vector).with_trigger(mode, polarity).masked(true);
         self.write_pair(line, entry.0, red_hi(cpu));
         self.vectors.lock()[line as usize] = vector;
@@ -234,6 +277,8 @@ pub fn init(mmio_phys: u64, hhdm: HhdmView) -> &'static IoApic {
             hhdm,
             lines: DEFAULT_LINES,
             vectors: ksync::Mutex::new([0; 256]),
+            window: ksync::Mutex::new(()),
+            moded: core::sync::atomic::AtomicU64::new(0),
         };
         // Число линий: VER[23:16] = max redirect - 1... на QEMU VER
         // читается до любого программирования — ок.
@@ -245,6 +290,8 @@ pub fn init(mmio_phys: u64, hhdm: HhdmView) -> &'static IoApic {
             hhdm,
             lines,
             vectors: ksync::Mutex::new([0; 256]),
+            window: ksync::Mutex::new(()),
+            moded: core::sync::atomic::AtomicU64::new(0),
         };
         // Все линии: маскированы, edge/active-high, вектор 0
         // (заполнится program'ом диспетчера).

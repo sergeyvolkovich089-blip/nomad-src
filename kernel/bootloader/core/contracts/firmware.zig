@@ -9,6 +9,11 @@
 
 const bootinfo = @import("../bootinfo.zig");
 
+pub const Span = struct {
+    base: u64,
+    pages: u64,
+};
+
 pub const Firmware = struct {
     ctx: *anyopaque,
 
@@ -25,6 +30,13 @@ pub const Firmware = struct {
     /// Физадрес RSDP (EFI config table); отсутствует — null, тогда
     /// modules/acpi.zig делает fallback-скан EBDA/0xE0000-0xFFFFF.
     rsdpFn: *const fn (ctx: *anyopaque) ?u64,
+
+    /// Физадрес Flattened Device Tree (EFI_DTB_TABLE_GUID); отсутствует — null.
+    dtbFn: ?*const fn (ctx: *anyopaque) ?u64 = null,
+
+    /// Страничные спаны памяти прошивки ACPI (Reclaim + NVS) для AML OpRegions
+    /// и таблиц (2026-12-11). Отсутствует — пустой срез (фолбэк на table_spans).
+    acpiSpansFn: ?*const fn (ctx: *anyopaque, buf: []Span) []Span = null,
 
     /// Чтение файла с загрузочного тома (ESP) целиком в buf; возвращает
     /// заполненный префикс buf. Ошибка, если файла нет/не влез.
@@ -46,6 +58,14 @@ pub const Firmware = struct {
 
     pub fn rsdpPhys(self: Firmware) ?u64 {
         return self.rsdpFn(self.ctx);
+    }
+
+    pub fn dtbPhys(self: Firmware) ?u64 {
+        return if (self.dtbFn) |f| f(self.ctx) else null;
+    }
+
+    pub fn acpiSpans(self: Firmware, buf: []Span) []Span {
+        return if (self.acpiSpansFn) |f| f(self.ctx, buf) else buf[0..0];
     }
 
     pub fn loadFile(self: Firmware, path: []const u8) anyerror![]u8 {

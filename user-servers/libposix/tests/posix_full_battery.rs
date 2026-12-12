@@ -10,9 +10,9 @@ use mimoza_libposix::stat::{Stat, S_IFBLK, S_IFCHR, S_IFMT, S_IFREG, S_IFIFO, S_
 use mimoza_libposix::task::{SpawnRequest, WaitWord};
 use mimoza_libposix::vfs::{DirEntry, NodeStat, Vfs, VfsError, READDIR_END};
 use mimoza_libposix::{
-    Clock, Console, DevRegistry, Errno, FakeMem, MemPlane, NetPlane, O_APPEND, O_CREAT, O_RDONLY,
-    O_RDWR, O_WRONLY, POLLNVAL, Planes, PollFd, POLLIN, POLLOUT, Posix, Sleeper, StreamSession,
-    TaskPlane, F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL, FD_CLOEXEC,
+    Clock, Console, DevRegistry, Errno, FakeMem, MemPlane, NetPlane, O_APPEND, O_CREAT, O_NONBLOCK,
+    O_RDONLY, O_RDWR, O_WRONLY, POLLNVAL, Planes, PollFd, POLLIN, POLLOUT, Posix, Sleeper,
+    StreamSession, TaskPlane, F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL, FD_CLOEXEC,
 };
 use std::boxed::Box;
 use std::cell::RefCell;
@@ -716,6 +716,111 @@ fn the_socket_words() {
     assert_eq!(p.send_to(s2, b"aimed", None).unwrap(), 5);
     p.close(s2).unwrap();
     p.close(s).unwrap();
+}
+
+/// B.2 (2026-12-12): the socket() flag bits, bind port 0's ephemeral
+/// assign, shutdown's local half-close, SO_ERROR's take-and-clear.
+#[test]
+fn the_socket_flag_bits_and_local_words() {
+    let (mut p, _, _) = posix();
+    // SOCK_NONBLOCK births O_NONBLOCK; SOCK_CLOEXEC the fd flag.
+    let s = p.socket(2, 2 | 0o4000 | 0o2000000, 0).unwrap();
+    assert_eq!(p.fcntl(s, F_GETFL, 0).unwrap() & O_NONBLOCK, O_NONBLOCK);
+    assert_eq!(p.fcntl(s, F_GETFD, 0).unwrap(), FD_CLOEXEC);
+    // The bare type word still rides.
+    let s2 = p.socket(2, 2, 0).unwrap();
+    assert_eq!(p.fcntl(s2, F_GETFL, 0).unwrap() & O_NONBLOCK, 0);
+    // bind port 0: the ephemeral assign (getsockname reads it back).
+    let any = SockaddrIn::new([0, 0, 0, 0], 0);
+    p.bind(s2, &any).unwrap();
+    assert!(p.getsockname(s2).unwrap() >= 49152);
+    // shutdown: SHUT_WR sends EPIPE, SHUT_RD reads EOF.
+    let dst = SockaddrIn::new([10, 0, 0, 1], 53);
+    p.connect(s2, &dst).unwrap();
+    p.shutdown(s2, 1).unwrap();
+    assert_eq!(p.send_to(s2, b"x", Some(&dst)), Err(Errno::Pipe));
+    p.shutdown(s2, 0).unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!(p.recv_from(s2, &mut buf, None).unwrap(), 0);
+    assert_eq!(p.shutdown(s2, 9), Err(Errno::InVal));
+    // SO_ERROR: a fresh slot has none.
+    assert_eq!(p.sock_error(s).unwrap(), 0);
+    p.close(s).unwrap();
+    p.close(s2).unwrap();
+}
+
+/// B.2 (2026-12-12): getaddrinfo's numeric half over the C export —
+/// the chain, the sockaddr words, the canonname, the refusal row.
+/// (The resolver half rides the target's net door; the numeric path
+/// needs no state.)
+#[test]
+fn getaddrinfo_numeric_chain_and_refusals() {
+    use mimoza_libposix::netsock::{AddrInfo, SockaddrIn};
+    use mimoza_libposix::real::c::{posix_freeaddrinfo, posix_getaddrinfo};
+    let node = b"10.0.2.15\0";
+    let serv = b"53\0";
+    let mut res: *mut AddrInfo = core::ptr::null_mut();
+    // No hints: both socktypes answer (stream first).
+    let rc = posix_getaddrinfo(node.as_ptr(), serv.as_ptr(), core::ptr::null(), &mut res);
+    assert_eq!(rc, 0);
+    assert!(!res.is_null());
+    // SAFETY: the chain posix_getaddrinfo just allocated.
+    unsafe {
+        let first = &*res;
+        assert_eq!(first.ai_family, 2);
+        assert_eq!(first.ai_socktype, 1);
+        assert_eq!(first.ai_protocol, 6);
+        assert_eq!(first.ai_addrlen, 16);
+        let sa: &SockaddrIn = &*first.ai_addr;
+        assert_eq!(sa.octets(), [10, 0, 2, 15]);
+        assert_eq!(sa.port(), 53);
+        let second = &*first.ai_next;
+        assert_eq!(second.ai_socktype, 2);
+        assert_eq!(second.ai_protocol, 17);
+        assert!(second.ai_next.is_null());
+    }
+    posix_freeaddrinfo(res);
+    // Hints: one socktype, AI_PASSIVE + AI_CANONNAME.
+    let hints = AddrInfo {
+        ai_flags: 0x01 | 0x02,
+        ai_family: 0,
+        ai_socktype: 2,
+        ai_protocol: 0,
+        ai_addrlen: 0,
+        ai_addr: core::ptr::null_mut(),
+        ai_canonname: core::ptr::null_mut(),
+        ai_next: core::ptr::null_mut(),
+    };
+    let mut res2: *mut AddrInfo = core::ptr::null_mut();
+    assert_eq!(posix_getaddrinfo(node.as_ptr(), serv.as_ptr(), &hints, &mut res2), 0);
+    // SAFETY: the fresh chain.
+    unsafe {
+        let e = &*res2;
+        assert_eq!(e.ai_socktype, 2);
+        assert!(e.ai_next.is_null());
+        assert!(!e.ai_canonname.is_null());
+        assert_eq!(core::ffi::CStr::from_ptr(e.ai_canonname as *const i8).to_bytes(), b"10.0.2.15");
+    }
+    posix_freeaddrinfo(res2);
+    // The refusal row: a bad family, a non-numeric service, a NULL
+    // node without AI_PASSIVE, a numeric-host flag on a name.
+    let bad_family = AddrInfo { ai_family: 10, ..hints };
+    let mut out: *mut AddrInfo = core::ptr::null_mut();
+    assert_eq!(posix_getaddrinfo(node.as_ptr(), serv.as_ptr(), &bad_family, &mut out), -6);
+    let bad_serv = b"http\0";
+    assert_eq!(posix_getaddrinfo(node.as_ptr(), bad_serv.as_ptr(), core::ptr::null(), &mut out), -8);
+    assert_eq!(posix_getaddrinfo(core::ptr::null(), serv.as_ptr(), core::ptr::null(), &mut out), -2);
+    let numeric = AddrInfo { ai_flags: 0x04, ..hints };
+    let name = b"example.test\0";
+    assert_eq!(posix_getaddrinfo(name.as_ptr(), serv.as_ptr(), &numeric, &mut out), -2);
+    // AI_PASSIVE with a NULL node: the any address.
+    let passive = AddrInfo { ai_flags: 0x01, ai_socktype: 2, ..hints };
+    assert_eq!(posix_getaddrinfo(core::ptr::null(), serv.as_ptr(), &passive, &mut out), 0);
+    // SAFETY: the fresh entry.
+    unsafe {
+        assert_eq!((&*(&*out).ai_addr).octets(), [0, 0, 0, 0]);
+    }
+    posix_freeaddrinfo(out);
 }
 
 /// The fcntl row: F_DUPFD, F_GETFD/F_SETFD, F_GETFL/F_SETFL.

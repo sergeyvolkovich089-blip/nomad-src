@@ -65,6 +65,7 @@ members = [
     "servers/net",
     "servers/perm",
     "servers/timer",
+    "servers/log",
     "tools/mimoza-sign",
     "tools/hlfs-tools",
     "tools/build-bundle",

@@ -20,7 +20,6 @@ members = ["arch/x86",
 [workspace.dependencies]
 bitflags = "2.13.2"
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
-uart_16550 = "0.9"
 raw-cpuid = "11"
 slotmap = { version = "1.0", default-features = false }
 intrusive-collections = "0.10"

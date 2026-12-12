@@ -255,24 +255,31 @@ impl RamFs {
                     if p.kind != Kind::Dir {
                         return Err(FsError::NotDir);
                     }
-                    // The v4 (POSIX) target walk: a single component
-                    // stays the v3 one-hop lookup; a `/`-bearing
-                    // target walks its whole chain from the link's
-                    // parent — or from the root when absolute — every
-                    // nested link costing its own hops.
-                    idx = if n.target.contains('/') {
+                    // The v4 (POSIX) target walk: the whole chain from
+                    // the link's parent — or from the root when
+                    // absolute — every nested link costing its own
+                    // hops. B.1 (2026-12-12): `.` skips, `..` steps to
+                    // the PHYSICAL parent (the root is its own floor),
+                    // so a dot-bearing body resolves like any path.
+                    idx = {
                         let mut cur = if n.target.starts_with('/') {
                             self.root()
                         } else {
                             parent
                         };
                         for c in n.target.split('/').filter(|c| !c.is_empty()) {
-                            let child = self.lookup(cur, c)?;
-                            cur = self.resolve_dir(child, hops)?;
+                            match c {
+                                "." => {}
+                                ".." => {
+                                    cur = self.live(cur)?.parent.unwrap_or(cur);
+                                }
+                                _ => {
+                                    let child = self.lookup(cur, c)?;
+                                    cur = self.resolve_dir(child, hops)?;
+                                }
+                            }
                         }
                         cur
-                    } else {
-                        p.children.get(&n.target).copied().ok_or(FsError::NoFile)?
                     };
                 }
             }
@@ -649,10 +656,10 @@ impl FsBackend for RamFs {
         owner: &str,
         now_ms: u64,
     ) -> Result<NodeId, FsError> {
-        // The target is a single component relative to the link's
-        // parent (the wire's decode_two_names guarantees the shape;
-        // re-checked here, defence in depth).
-        if !fs::valid_target(target) {
+        // The body is a POSIX path (dots legal since B.1, 2026-12-12;
+        // the wire's decode guarantees the shape, re-checked here,
+        // defence in depth).
+        if !fs::valid_symlink_body(target) {
             return Err(FsError::BadPath);
         }
         self.create_node(dir, name, Kind::Symlink, String::from(target), owner, now_ms)
@@ -1516,11 +1523,11 @@ use super::*;
         assert_eq!(fs.lookup(d, "via-link"), Err(FsError::NoFile), "not in d itself");
         // ...and a create refuses through a link-to-FILE dir argument.
         assert_eq!(fs.create(link, "x", Kind::File, "root", 12), Err(FsError::NotDir));
-        // An illegal target shape refuses: the dots (the no-dots
-        // boundary), never the slashes (the v4 POSIX round — a
-        // multi-component relative target is a legal word now).
-        assert_eq!(fs.create_symlink(d, "bad", "../up", "root", 13), Err(FsError::BadPath));
-        assert_eq!(fs.create_symlink(d, "bad", ".", "root", 13), Err(FsError::BadPath));
+        // B.1 (2026-12-12): dot-bearing bodies are legal — the
+        // resolver walks them physically (".." to the parent, "." a
+        // no-op); the slashes were legal since the v4 POSIX round.
+        assert!(fs.create_symlink(d, "dots", "../up", "root", 13).is_ok());
+        assert!(fs.create_symlink(d, "dot", ".", "root", 13).is_ok());
     }
 
     #[test]

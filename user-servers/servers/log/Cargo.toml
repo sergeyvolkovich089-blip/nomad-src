@@ -1,0 +1,17 @@
+[package]
+name = "srv-log"
+version = "0.1.0"
+edition.workspace = true
+
+[features]
+# The bare-metal server binary: built for x86_64-unknown-none only.
+boot = []
+
+[[bin]]
+name = "srv-log"
+path = "src/main.rs"
+required-features = ["boot"]
+
+[dependencies]
+nomad = { package = "libnomad", path = "../../libnomad" }
+fs = { package = "mimoza-fs", path = "../../abi/fs" }

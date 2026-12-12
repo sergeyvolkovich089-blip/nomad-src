@@ -346,7 +346,7 @@ mod tests {
             pending: &mut pending,
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
-            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0 },
+            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0 },
             gate: gate(),
         };
         let mut seam = DestroyOnly { sent: std::vec::Vec::new(), destroyed: std::vec::Vec::new(), woken: std::vec::Vec::new(), doors: std::vec::Vec::new() };
@@ -402,7 +402,7 @@ mod tests {
             pending: &mut pending,
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
-            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0 },
+            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0 },
             gate: gate(),
         };
         let mut seam = DestroyOnly { sent: std::vec::Vec::new(), destroyed: std::vec::Vec::new(), woken: std::vec::Vec::new(), doors: std::vec::Vec::new() };
@@ -426,7 +426,7 @@ mod tests {
             pending: &mut pending,
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
-            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0 },
+            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0 },
             gate: gate(),
         };
         let sink_badge = permabi::PM_WATCH_SINK_BADGE | 1;

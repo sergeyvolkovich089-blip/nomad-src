@@ -27,8 +27,6 @@
 //!   supervision verdict's full half ([`Dev::on_death_notification`]
 //!   — the stop sequence, the budget, the ledger event, and the
 //!   respawn a restartable death deserves).
-//! * [`DEV_BRAND_TICK`] — the scheduled re-walk's expiry word (C3):
-//!   [`Dev::on_tick`] scans, merges and re-arms.
 //!
 //! The old `OPC_FAULT` branch (a kept child's fault) rides the same
 //! keeper plane whose nomad delivery is a PORT.md gap — the spawn
@@ -49,7 +47,7 @@
 //! READ-narrowed — `arm_rewalk`'s own "the tick must not become
 //! noise" rule silences the period).
 
-use devabi::{Request, VOID_CAP, DEV_BRAND_DEATH, DEV_BRAND_TICK};
+use devabi::{Request, VOID_CAP, DEV_BRAND_DEATH};
 
 use crate::serve::Dev;
 use crate::transport::{CallTransport, KernelSeam};
@@ -134,9 +132,6 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         ) else {
             return 0x200;
         };
-        // C3: the first tick — if the config armed a period (the
-        // arming's own refusal silences it, the documented rule).
-        self.arm_rewalk(doorbell);
         match server.run(self) {
             nomad::server::LoopError::Kernel(c) => 0x100 + c,
             nomad::server::LoopError::Window(_) => 0x200,
@@ -226,21 +221,15 @@ impl<C: CallTransport, K: KernelSeam> nomad::server::Handler for Dev<C, K> {
             self.on_death_notification(data[0]);
             return;
         }
-        // The re-walk tick (C3): the timer's expiry word under
-        // [`DEV_BRAND_TICK`] — the scheduled bus scan's cue when the
-        // config armed one; `on_tick` re-arms the next period.
-        if badge == DEV_BRAND_TICK {
-            let doorbell = self.auth.service_ep;
-            self.on_tick(doorbell);
-        }
         // A foreign notification is not ours to serve — park again.
     }
 
     fn irq(&mut self, line: u64) {
-        // The IRQ plane: the demux worker's word (v2 — the port's
-        // drivers poll on request boundaries; the line's badge rides
-        // along for the day the worker lands).
-        let _ = line;
+        // The worker's words: a finished spawn needs none of this (the
+        // loop collects it after any word), a re-walk does.
+        if line == crate::serve::REWALK_LINE {
+            self.on_tick();
+        }
     }
 }
 
@@ -367,7 +356,7 @@ mod tests {
         dev.claim_brands = std::vec![1];
         dev.registry.install(
             Manifest::parse(
-                b"<driver name=\"virtio-blk\" exec=\"/drv/virtio_blk.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1001\"/><irq line=\"32\"/><dma pages=\"64\"/></driver>",
+                b"<driver name=\"virtio-blk\" exec=\"virtio_blk.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1001\"/><irq line=\"32\"/><dma pages=\"64\"/></driver>",
             )
             .unwrap(),
         );

@@ -156,6 +156,7 @@ name = "build-bundle"
 version = "0.1.0"
 dependencies = [
  "boot-protocol",
+ "ed25519-compact",
  "mimoza-bootpak",
  "sha2",
 ]
@@ -517,6 +518,7 @@ dependencies = [
  "hidparser",
  "ioserver-disk",
  "libnomad",
+ "log",
  "mimoza-devabi",
  "mimoza-drv",
  "mimoza-fs",
@@ -1077,6 +1079,7 @@ dependencies = [
  "libshared",
  "mimoza-libmalloc",
  "mimoza-libposix",
+ "mimoza-permabi",
  "wayland-c",
 ]
 
@@ -1481,6 +1484,7 @@ name = "srv-dev"
 version = "0.1.0"
 dependencies = [
  "boot-protocol",
+ "ed25519-compact",
  "heapless 0.8.0",
  "libnomad",
  "libshared",
@@ -1490,6 +1494,8 @@ dependencies = [
  "mimoza-libmalloc",
  "mimoza-linkabi",
  "mimoza-pci",
+ "mimoza-permgate",
+ "mimoza-platabi",
  "mimoza-timerabi",
  "sha2",
  "spin",
@@ -1567,6 +1573,14 @@ dependencies = [
  "mimoza-devabi",
  "mimoza-inputabi",
  "talc",
+]
+
+[[package]]
+name = "srv-log"
+version = "0.1.0"
+dependencies = [
+ "libnomad",
+ "mimoza-fs",
 ]
 
 [[package]]

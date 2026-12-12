@@ -53,10 +53,14 @@ NomadFile *as_nomad(File *f) { return reinterpret_cast<NomadFile *>(f); }
 // -1 with the error in *err.
 extern "C" [[gnu::weak]] long __nomad_stdio_write(int fd, const void *data, size_t size, int *err);
 extern "C" [[gnu::weak]] long __nomad_stdio_read(int fd, void *buf, size_t size, int *err);
+// The same seam for streams over any descriptor (__nomad_stdio_fdopen).
+extern "C" [[gnu::weak]] long __nomad_stdio_seek(int fd, long offset, int whence, int *err);
+extern "C" [[gnu::weak]] int __nomad_stdio_close(int fd);
 
 FileIOResult nomad_file_write(File *f, const void *data, size_t size) {
   NomadFile *nf = as_nomad(f);
   switch (nf->kind) {
+  case NomadFile::Kind::FD:
   case NomadFile::Kind::LOG:
     if (__nomad_stdio_write) {
       int err = 0;
@@ -84,7 +88,7 @@ FileIOResult nomad_file_write(File *f, const void *data, size_t size) {
 
 FileIOResult nomad_file_read(File *f, void *buf, size_t size) {
   NomadFile *nf = as_nomad(f);
-  if (nf->kind == NomadFile::Kind::EMPTY && __nomad_stdio_read) {
+  if ((nf->kind == NomadFile::Kind::EMPTY || nf->kind == NomadFile::Kind::FD) && __nomad_stdio_read) {
     int err = 0;
     long n = __nomad_stdio_read(static_cast<int>(nf->handle), buf, size, &err);
     return n < 0 ? FileIOResult{0, err} : FileIOResult{static_cast<size_t>(n), 0};
@@ -99,6 +103,13 @@ FileIOResult nomad_file_read(File *f, void *buf, size_t size) {
 
 ErrorOr<off_t> nomad_file_seek(File *f, off_t offset, int whence) {
   NomadFile *nf = as_nomad(f);
+  if (nf->kind == NomadFile::Kind::FD && __nomad_stdio_seek) {
+    int err = 0;
+    long at = __nomad_stdio_seek(static_cast<int>(nf->handle), offset, whence, &err);
+    if (at < 0)
+      return Error(err);
+    return at;
+  }
   if (nf->kind != NomadFile::Kind::FS)
     return Error(ESPIPE);
   off_t base;
@@ -128,10 +139,14 @@ ErrorOr<off_t> nomad_file_seek(File *f, off_t offset, int whence) {
 
 int nomad_file_close(File *f) {
   NomadFile *nf = as_nomad(f);
-  if (nf->kind != NomadFile::Kind::FS)
+  if (nf->kind != NomadFile::Kind::FS && nf->kind != NomadFile::Kind::FD)
     return 0; // the standard streams are static
   list_remove(nf);
-  int err = nomad_os::fs_close(nf->handle);
+  int err;
+  if (nf->kind == NomadFile::Kind::FS)
+    err = nomad_os::fs_close(nf->handle);
+  else
+    err = __nomad_stdio_close ? __nomad_stdio_close(static_cast<int>(nf->handle)) : 0;
   delete nf;
   return err;
 }
@@ -204,6 +219,37 @@ extern "C" {
 FILE *stdin = reinterpret_cast<FILE *>(&LIBC_NAMESPACE::StdIn);
 FILE *stdout = reinterpret_cast<FILE *>(&LIBC_NAMESPACE::StdOut);
 FILE *stderr = reinterpret_cast<FILE *>(&LIBC_NAMESPACE::StdErr);
+
+// libposix's fdopen and fileno: a stream over one of its descriptors.
+// Null with the error in *err; fileno answers -1 for a stream that has
+// no descriptor (an ISO C fopen).
+FILE *__nomad_stdio_fdopen(int fd, const char *mode, int *err) {
+  using namespace LIBC_NAMESPACE;
+  File::ModeFlags flags = File::mode_flags(mode);
+  if (flags == 0) {
+    *err = EINVAL;
+    return nullptr;
+  }
+  AllocChecker ac;
+  uint8_t *buffer = new (ac) uint8_t[FS_BUFFER_SIZE];
+  if (!ac) {
+    *err = ENOMEM;
+    return nullptr;
+  }
+  auto *file = new (ac) NomadFile(NomadFile::Kind::FD, static_cast<uint64_t>(fd), 0,
+                                  false, buffer, FS_BUFFER_SIZE, _IOFBF, true, flags);
+  if (!ac) {
+    delete[] buffer;
+    *err = ENOMEM;
+    return nullptr;
+  }
+  list_add(file);
+  return reinterpret_cast<FILE *>(file);
+}
+
+int __nomad_stdio_fileno(FILE *f) {
+  return LIBC_NAMESPACE::get_fileno(reinterpret_cast<LIBC_NAMESPACE::File *>(f));
+}
 
 void __nomad_stdio_flush_all(void) {
   using namespace LIBC_NAMESPACE;

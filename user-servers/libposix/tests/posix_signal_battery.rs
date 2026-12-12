@@ -516,8 +516,11 @@ fn pause_answers_eintr() {
     r.p.alarm(1);
     assert_eq!(r.p.pause(), Err(Errno::Intr));
     assert_eq!(CAUGHT.load(Ordering::Relaxed), SIGALRM);
-    // Roughly a thousand 1ms iterations — the time-advancing word.
-    assert!(*r.asked.borrow() >= 900 && *r.asked.borrow() <= 1100);
+    // B.3 (2026-12-12): the door-aware park's idle floor is 20 ms (a
+    // landing door signal wakes it at once on the target; the fake has
+    // no door, so the cadence stands) — roughly fifty iterations for a
+    // 1 s alarm, the time-advancing word.
+    assert!(*r.asked.borrow() >= 45 && *r.asked.borrow() <= 55);
 }
 
 /// The waitpid-lite registry: `ECHILD` for a stranger, the `W*`

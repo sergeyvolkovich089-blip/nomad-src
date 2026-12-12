@@ -152,7 +152,8 @@
 
 #![no_std]
 
-//! The protocol version this crate speaks (v7: the process view —
+//! The protocol version this crate speaks (v8: the cross-box signal —
+//! `PM_OP_SIGNAL`'s conveyed proc reference; v7: the process view —
 //! `PM_OP_LIST`/`PM_OP_INFO`; v6: the **watch plane** —
 //! `PM_OP_WATCH_TICKET`/`WATCH`/`UNWATCH`, a class server's
 //! subscription to a client's death and exec on top of the keeper's
@@ -163,7 +164,7 @@
 //! park-and-signal round — `PM_OP_WAIT`’s `PARK` bit with the conveyed
 //! wake handle, and `PM_OP_SIGNAL`’s doorbell delivery; v2 answered
 //! the pid discipline, v1 the kernel task id).
-pub const PM_VERSION: u64 = 7;
+pub const PM_VERSION: u64 = 8;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -210,6 +211,12 @@ pub const PM_OP_WAIT: u64 = 6;
 /// lever (the kill word's own shape); `sig == 0` is the existence
 /// probe. The registry is brand-scoped as ever: a session signals
 /// the apps it launched (the pid alone is not authority).
+/// v8 (2026-12-12): `caps[0]` may convey a **reference to the target's
+/// process capability** — the cross-box authority: `CAP_SAME` against
+/// the manager's own lever names the row regardless of brand (the pid
+/// argument is then only the refusal's detail). The reference is spent
+/// by the attempt, match or no match; a repeat signal conveys a fresh
+/// one. A void slot keeps the brand-scoped pid path.
 pub const PM_OP_SIGNAL: u64 = 7;
 /// `AUTHORIZE` (v4 — the loader split's own word): the exec→perm
 /// consult — the loader conveys the gate frame (permgate's 128-byte
@@ -512,6 +519,20 @@ pub const fn media_app_brand(pid: u64) -> u64 {
     (u16::from_le_bytes(*b"fm") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
 }
 
+/// The brand of the net door Init grants the manager for `net`: the
+/// source of the grant where the launcher conveys none (a console launch
+/// spends that cap slot on the terminal's sender).
+pub const PM_NET_BRAND: u64 = u32::from_le_bytes(*b"ntpm") as u64;
+/// The tag of an app's own badge at the net door.
+pub const NET_APP_TAG: u16 = u16::from_le_bytes(*b"nt");
+
+/// An app's own badge at the net door (the manager's door only): the pid
+/// under the `nt` tag. SRV.Net keys sockets by badge, so apps never see
+/// each other's.
+pub const fn net_app_brand(pid: u64) -> u64 {
+    (NET_APP_TAG as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
 /// The dictionary's bit for `fs` (the same bit `AUTH_OP_RIGHTS`
 /// projects — the session owner's ceiling word and the manager's
 /// dictionary share the alphabet).
@@ -618,6 +639,7 @@ pub struct Request {
     pub arg2: u64,
     /// The request's four conveyed caps, normalized (0 = void):
     /// `LAUNCH`: `[fs_ep, purse, service_a, service_b]`.
+    /// `SIGNAL` (v8): `[proc_ref, -, -, -]` — the cross-box authority.
     pub caps: [u64; 4],
 }
 
@@ -843,7 +865,7 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 2048);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 7, "the process view (LIST/INFO)");
+        assert_eq!(PM_VERSION, 8, "the cross-box signal (SIGNAL's proc reference)");
         assert_eq!(PM_PID_FIRST, 0x1000, "the manager's first pid");
         assert_eq!(PM_PID_MAX, 0x7FFF_FFFF, "the wrap word (C's pid_t)");
         assert_eq!(PM_WAIT_FLAG_NOHANG, 1);

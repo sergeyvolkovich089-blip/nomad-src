@@ -24,6 +24,7 @@ const EERD: usize = 0x0014;
 const ICR: usize = 0x00C0;
 const IMS: usize = 0x00D0;
 const IMC: usize = 0x00D8;
+const IVAR: usize = 0x00E4;
 const RCTL: usize = 0x0100;
 const TCTL: usize = 0x0400;
 const TIPG: usize = 0x0410;
@@ -62,6 +63,10 @@ const INT_LSC: u32 = 1 << 2;
 const INT_RXDMT0: u32 = 1 << 4;
 const INT_RXO: u32 = 1 << 6;
 const INT_RXT0: u32 = 1 << 7;
+/// 82574 in MSI-X mode: the receive queue, the transmit queue, the rest.
+const INT_MSIX: u32 = 1 << 20 | 1 << 22 | 1 << 24;
+/// 82574 `IVAR`: those three causes on vector 0, each marked valid.
+const IVAR_ALL_ON_0: u32 = 0x8 | 0x8 << 8 | 0x8 << 16;
 
 const TX_CMD_EOP: u32 = 1 << 24;
 const TX_CMD_IFCS: u32 = 1 << 25;
@@ -95,6 +100,7 @@ pub struct E1000<R: Regs, A: DmaAddr> {
     tx_head: usize,
     tx_tail: usize,
     mac: [u8; 6],
+    eerd: Eerd,
 }
 
 impl<R: Regs, A: DmaAddr> E1000<R, A> {
@@ -142,12 +148,19 @@ impl<R: Regs, A: DmaAddr> E1000<R, A> {
         // Collision threshold 15, collision distance 64 (full duplex).
         regs.w32(TCTL, TCTL_EN | TCTL_PSP | 0x0F << 4 | 0x40 << 12);
         regs.w32(TIPG, 10 | 8 << 10 | 6 << 20);
-        Ok(Self { regs, dma, rx, tx, rx_head: 0, rx_tail: 0, tx_head: 0, tx_tail: 0, mac })
+        Ok(Self { regs, dma, rx, tx, rx_head: 0, rx_tail: 0, tx_head: 0, tx_tail: 0, mac, eerd })
     }
 
     /// Unmasks the causes the driver services.
     pub fn enable_irqs(&mut self) {
-        self.regs.w32(IMS, INT_RXT0 | INT_TXDW | INT_LSC | INT_RXO | INT_RXDMT0);
+        let mut causes = INT_RXT0 | INT_TXDW | INT_LSC | INT_RXO | INT_RXDMT0;
+        if self.eerd == Eerd::Extended {
+            // Without a valid IVAR entry an MSI-X 82574 rings for
+            // nothing; the plain MSI and INTx modes ignore it.
+            self.regs.w32(IVAR, IVAR_ALL_ON_0);
+            causes |= INT_MSIX;
+        }
+        self.regs.w32(IMS, causes);
     }
 
     /// Link up (STATUS.LU).
@@ -283,7 +296,10 @@ impl<R: Regs, A: DmaAddr> NicDevice for E1000<R, A> {
     }
 
     fn irq_ack(&mut self) {
-        let _ = self.regs.r32(ICR); // read-to-clear
+        // Reading clears the causes, except in MSI-X mode, where only
+        // writing them back does.
+        let causes = self.regs.r32(ICR);
+        self.regs.w32(ICR, causes);
     }
 }
 

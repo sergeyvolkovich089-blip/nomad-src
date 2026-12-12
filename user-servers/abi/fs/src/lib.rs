@@ -184,8 +184,8 @@ pub const FS_OP_UMOUNT: u64 = 23;
 /// `LINK` (2026-12-11): a hard link. `handle` is the existing file,
 /// `offset` the directory handle that gets the new name, the name rides
 /// caps[0]'s frame (one NUL-terminated component). Same backing only
-/// (`E_UNSUPPORTED` across volumes and on backings without links), a
-/// directory source is `E_NOT_FILE`.
+/// (`E_XDEV` across volumes — v9, `E_UNSUPPORTED` on backings without
+/// links), a directory source is `E_NOT_FILE`.
 pub const FS_OP_LINK: u64 = 24;
 /// `READ_WINDOW`: the mmap plane — the reply's caps[0] carries a
 /// read-only sub-window cap covering `[offset, offset+window_len)`
@@ -729,12 +729,13 @@ pub fn valid_component(name: &str) -> bool {
 /// coverage is the wire's real ceiling).
 pub const FS_TARGET_MAX: usize = 4096;
 
-/// A symlink target's shape (v4 — the POSIX round): a non-empty
-/// NUL-free string, ≤ [`FS_TARGET_MAX`], whose `/`-split components
-/// each obey [`valid_component`] — an absolute target's leading `/`
-/// is the only extra freedom, and the target `/` itself names the
-/// root. `.`/`..` stay refused (the server's intermediate follow
-/// walks DOWN only; the lexical half is the client's).
+/// A WIRE path's shape (OPEN/MOUNT/UMOUNT's whole-path word): a
+/// non-empty NUL-free string, ≤ [`FS_TARGET_MAX`], whose `/`-split
+/// components each obey [`valid_component`] — an absolute path's
+/// leading `/` is the only extra freedom, and `/` itself names the
+/// root. `.`/`..` stay refused: the server never rewrites a wire path
+/// (its no-TOCTOU rule); the resolution is the client's POSIX half.
+/// A symlink BODY is the other shape — [`valid_symlink_body`].
 pub fn valid_target(target: &str) -> bool {
     if target.is_empty() || target.len() > FS_TARGET_MAX || target.as_bytes().contains(&0) {
         return false;
@@ -748,17 +749,35 @@ pub fn valid_target(target: &str) -> bool {
     target.split('/').filter(|c| !c.is_empty()).all(valid_component)
 }
 
+/// A symlink BODY's shape (B.1, 2026-12-12): [`valid_target`] plus the
+/// `.`/`..` components — a body is a POSIX path the resolvers walk
+/// PHYSICALLY (the client's `resolve_physical`, the backing's
+/// `resolve_dir`), never a wire path, so the dots are legal here and
+/// only here.
+pub fn valid_symlink_body(target: &str) -> bool {
+    if target.is_empty() || target.len() > FS_TARGET_MAX || target.as_bytes().contains(&0) {
+        return false;
+    }
+    if target == "/" {
+        return true;
+    }
+    target
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .all(|c| c == "." || c == ".." || valid_component(c))
+}
+
 /// Decodes `name NUL target NUL` (the v3.1 symlink CREATE frame): the
-/// name obeys [`valid_component`], the target obeys [`valid_target`]
-/// (the NUL-bounded decode caps it at [`FS_TARGET_MAX`] bytes).
-/// `None` — a missing/illegal name or target.
+/// name obeys [`valid_component`], the target obeys
+/// [`valid_symlink_body`] (the NUL-bounded decode caps it at
+/// [`FS_TARGET_MAX`] bytes). `None` — a missing/illegal name or target.
 pub fn decode_name_and_target(bytes: &[u8]) -> Option<(&str, &str)> {
     let first = decode_name(bytes)?;
     let rest = &bytes[first.len() + 1..];
     let limit = rest.len().min(FS_TARGET_MAX);
     let nul = rest[..limit].iter().position(|&b| b == 0)?;
     let target = core::str::from_utf8(&rest[..nul]).ok()?;
-    if !valid_target(target) {
+    if !valid_symlink_body(target) {
         return None;
     }
     Some((first, target))
@@ -1817,9 +1836,10 @@ mod tests {
         // planes, 176+ the v5 plane — a v4-only server answers 176+
         // with FS_E_BAD_OPCODE, which is the whole negotiation there
         // ever was. v7 (the handle budget) adds statuses 18-19 and
-        // opcode 194.
-        assert_eq!(FS_VERSION, 8);
+        // opcode 194. v9 adds status 20 (E_XDEV — LINK across volumes).
+        assert_eq!(FS_VERSION, 9);
         assert_eq!((FS_E_HANDLES, FS_E_NFILE, FS_OP_SESSION_LIMITS), (18, 19, 194));
+        assert_eq!(FS_E_XDEV, 20);
         assert_eq!(
             (FS_OP_OPEN, FS_OP_READ, FS_OP_WRITE, FS_OP_CLOSE, FS_OP_OPEN_BUF),
             (1, 2, 3, 4, 5)

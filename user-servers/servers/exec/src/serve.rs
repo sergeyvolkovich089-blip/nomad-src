@@ -467,8 +467,32 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             // word's own shape); the registry is brand-scoped as ever
             // (a session signals the apps it launched — the pid alone
             // is not authority).
+            //
+            // v8 (2026-12-12): a conveyed proc reference in caps[0] IS
+            // the authority — the cross-box word. CAP_SAME against each
+            // row's lever finds the target regardless of brand (the pid
+            // argument is then only the refusal's detail). The
+            // reference is spent by the attempt, match or no match (the
+            // ticket discipline: one conveyance, one signal — a repeat
+            // signal conveys a fresh reference).
             let sig = req.arg2 & 0x7F;
-            match state.registry.resolve(brand, req.arg) {
+            let target = if req.caps[0] != VOID_CAP {
+                let conveyed = req.caps[0];
+                let mut found = None;
+                let mut cursor = 0;
+                while let Some((app, next)) = state.registry.walk(cursor) {
+                    if seam.proc_same(conveyed, app.proc_cap) {
+                        found = Some(app);
+                        break;
+                    }
+                    cursor = next;
+                }
+                let _ = seam.cap_drop(conveyed);
+                found
+            } else {
+                state.registry.resolve(brand, req.arg)
+            };
+            match target {
                 Some(_app) if sig == 0 => Reply::killed(req.tag),
                 Some(app) if app.exit.is_some() => {
                     // A zombie: nothing to signal — the row retires at
@@ -746,6 +770,9 @@ mod tests {
         drops: Vec<u64>,
         /// The watch plane: tickets minted off the anchor (cap → id).
         tickets: Vec<(u64, u64)>,
+        /// The v8 signal plane: armed proc references (conveyed cap →
+        /// the manager's lever it names).
+        proc_refs: Vec<(u64, u64)>,
         /// Sinks the fake knows (cap → kernel badge).
         sinks: Vec<(u64, u64)>,
         /// Events sent on sinks (sink, word).
@@ -771,6 +798,7 @@ mod tests {
                 wakes: Vec::new(),
                 drops: Vec::new(),
                 tickets: Vec::new(),
+                proc_refs: Vec::new(),
                 sinks: Vec::new(),
                 events: Vec::new(),
                 fs_quotas: Vec::new(),
@@ -890,6 +918,19 @@ mod tests {
             self.drops.push(ticket);
             pos.map(|i| self.tickets.remove(i).1)
         }
+
+        fn proc_same(&mut self, cap: u64, proc: u64) -> bool {
+            // The CAP_SAME stand-in: only an armed pair names the
+            // lever. The pair is spent by the match (the real seam's
+            // conveyance is destroyed by the handler either way).
+            match self.proc_refs.iter().position(|(c, p)| *c == cap && *p == proc) {
+                Some(i) => {
+                    self.proc_refs.remove(i);
+                    true
+                }
+                None => false,
+            }
+        }
         fn sink_badge(&mut self, sink: u64) -> Option<u64> {
             self.sinks.iter().find(|(c, _)| *c == sink).map(|(_, b)| *b)
         }
@@ -984,6 +1025,7 @@ mod tests {
                 death_ep: 0x60,
                 auth_door: 0,
                 media_door: 0,
+                net_door: 0,
             },
             gate: gate(),
         }
@@ -1282,6 +1324,7 @@ mod tests {
                 death_ep: 0x60,
                 auth_door: 0,
                 media_door: 0,
+                net_door: 0,
             },
             gate: &off,
         };
@@ -1674,6 +1717,71 @@ mod tests {
             caps: [permabi::VOID_CAP; 4],
         };
         assert_eq!(serve(&mut perm, &mut seam, kill, 0xAA).status, PM_OK);
+        assert_eq!(seam.log.last(), Some(&"destroy"));
+        assert_eq!(seam.wakes, vec![(0x55, pid)]);
+        assert!(perm.waits.is_empty());
+        assert_eq!(apps.len(), 0);
+    }
+
+    /// The v8 cross-box signal (2026-12-12): a conveyed proc reference
+    /// is its own authority — a foreign brand signals (and kills) the
+    /// app it holds a reference to; a forged reference is nobody's;
+    /// the conveyance is spent either way.
+    #[test]
+    fn a_conveyed_proc_cap_signals_across_brands() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files
+            .push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        let launched = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        let pid = launched.word0;
+        let lever = 0x99; // the fake load's proc lever (load_suspended)
+        const REF: u64 = 0x9100;
+        const VOID: [u64; 4] = [permabi::VOID_CAP; 4];
+        // The foreign brand's pid alone is still nobody's.
+        let bare = Request { opcode: PM_OP_SIGNAL, tag: 2, arg: pid, arg2: 12, caps: VOID };
+        assert_eq!(
+            serve(&mut perm, &mut seam, bare, 0xBB).status,
+            permabi::PM_E_NO_TASK
+        );
+        // The conveyed reference IS authority: the door word lands,
+        // the reference is spent (the hygiene log).
+        seam.proc_refs.push((REF, lever));
+        let sig = Request { opcode: PM_OP_SIGNAL, tag: 3, arg: 0, arg2: 12, caps: [REF, permabi::VOID_CAP, permabi::VOID_CAP, permabi::VOID_CAP] };
+        assert_eq!(serve(&mut perm, &mut seam, sig, 0xBB).status, PM_OK);
+        assert_eq!(seam.doors, vec![(0x100, permabi::PM_SIGNAL_MARK | 12)]);
+        assert!(seam.drops.contains(&REF));
+        // One conveyance, one signal: the spent reference names
+        // nothing on the second attempt.
+        let again = Request { opcode: PM_OP_SIGNAL, tag: 4, arg: 0, arg2: 12, caps: [REF, permabi::VOID_CAP, permabi::VOID_CAP, permabi::VOID_CAP] };
+        assert_eq!(
+            serve(&mut perm, &mut seam, again, 0xBB).status,
+            permabi::PM_E_NO_TASK
+        );
+        assert_eq!(seam.doors.len(), 1);
+        // A forged reference (never armed): NO_TASK, dropped too.
+        let forged = Request { opcode: PM_OP_SIGNAL, tag: 5, arg: 0, arg2: 12, caps: [0x777, permabi::VOID_CAP, permabi::VOID_CAP, permabi::VOID_CAP] };
+        assert_eq!(
+            serve(&mut perm, &mut seam, forged, 0xBB).status,
+            permabi::PM_E_NO_TASK
+        );
+        assert!(seam.drops.contains(&0x777));
+        // A fresh conveyance: the existence probe (sig 0) answers OK
+        // without a door word.
+        seam.proc_refs.push((REF, lever));
+        let probe = Request { opcode: PM_OP_SIGNAL, tag: 6, arg: 0, arg2: 0, caps: [REF, permabi::VOID_CAP, permabi::VOID_CAP, permabi::VOID_CAP] };
+        assert_eq!(serve(&mut perm, &mut seam, probe, 0xBB).status, PM_OK);
+        assert_eq!(seam.doors.len(), 1);
+        // SIGKILL by cap routes the destroy lever: the row retires,
+        // the parked waiters wake (the badge the dead pid).
+        seam.proc_refs.push((REF, lever));
+        perm.waits.register(0xAA, pid, 0x55).unwrap();
+        let kill = Request { opcode: PM_OP_SIGNAL, tag: 7, arg: 0, arg2: 9, caps: [REF, permabi::VOID_CAP, permabi::VOID_CAP, permabi::VOID_CAP] };
+        assert_eq!(serve(&mut perm, &mut seam, kill, 0xBB).status, PM_OK);
         assert_eq!(seam.log.last(), Some(&"destroy"));
         assert_eq!(seam.wakes, vec![(0x55, pid)]);
         assert!(perm.waits.is_empty());

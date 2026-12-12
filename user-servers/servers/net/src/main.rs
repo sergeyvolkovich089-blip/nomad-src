@@ -381,7 +381,13 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
         pool,
         pipeline,
         max_packet: info.max_packet as usize,
+        ring: None,
+        pushed: false,
     };
+    match phy.client.attach(pool_cap, as_cap) {
+        Ok(ring) => phy.ring = Some(ring),
+        Err(code) => say_code("net: no NIC ring, err=", code),
+    }
 
     // The interface: Ethernet over the NIC. The seed feeds smoltcp's
     // DHCP/DNS transaction ids and the ephemeral ports — guessable ones
@@ -469,6 +475,7 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
         }
     };
 
+    let mut last_look = clock.now();
     loop {
         // 1. The doorbell: every waiting client word (a REQ queues its
         //    sends for the poll below).
@@ -493,7 +500,15 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
         {}
 
         // 3. The stack.
+        let now = clock.now();
+        let look = max_sleep_ms != HEARTBEAT_MS
+            || now - last_look >= Duration::from_millis(HEARTBEAT_MS);
+        if look {
+            last_look = now;
+        }
+        phy.begin(look);
         let moved = iface.poll(clock.now(), &mut phy, &mut sockets) != PollResult::None;
+        phy.flush();
 
         // 4. The lease.
         if let Some(h) = dhcp {

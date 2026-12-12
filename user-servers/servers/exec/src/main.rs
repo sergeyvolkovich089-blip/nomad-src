@@ -1010,6 +1010,22 @@ impl LaunchSeam for RealSeam {
         badge
     }
 
+    fn proc_same(&mut self, cap: u64, proc: u64) -> bool {
+        // Identity only (the v8 cross-box signal): the conveyed
+        // reference names the SAME task as the manager's own lever —
+        // a forged handle under a look-alike badge fails CAP_SAME.
+        // Nothing is spent here; the handler drops the conveyance.
+        matches!(
+            nomad::cap::cap_same(
+                nomad::caps::handle_of(cap),
+                nomad::caps::kind_of(cap),
+                nomad::caps::handle_of(proc),
+                nomad::caps::kind_of(proc),
+            ),
+            SysResult::Ok(1)
+        )
+    }
+
     fn sink_badge(&mut self, sink: u64) -> Option<u64> {
         // A channel reference the manager can send on: the kernel's own
         // record (type, rights, badge) — never the server's word.
@@ -1741,6 +1757,11 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         .all(tranche::ROLE_SERVICE)
         .find(|e| e.badge == permabi::PM_MEDIA_BRAND)
         .map_or(0, |e| e.handle);
+    // SRV.Net's door for the apps' `net` grants.
+    let net_door = tranche
+        .all(tranche::ROLE_SERVICE)
+        .find(|e| e.badge == permabi::PM_NET_BRAND)
+        .map_or(0, |e| e.handle);
     let remote =
         perm_door.and_then(|d| RemoteGate::new(d, nomad::caps::handle_of(pool.handle as u64), as_cap));
     let local;
@@ -1775,7 +1796,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         // parks on (a notification arriving between requests queues on
         // it; one parked wait serves both kinds) — the dev server's
         // wiring. The watch itself is the kernel-gap round's.
-        authority: LaunchAuthority { keeper_start, service_ep: sender, death_ep: doorbell, auth_door, media_door },
+        authority: LaunchAuthority { keeper_start, service_ep: sender, death_ep: doorbell, auth_door, media_door, net_door },
         // The verdict source: SRV.Perm's door when the birthright
         // conveys it, the compiled-in local gate otherwise.
         gate,

@@ -190,9 +190,29 @@ int lw_draw_header(struct gfx_surface *s, const struct lw_clock *c) {
     lw_format_stamp(stamp, sizeof stamp, c);
     snprintf(line, sizeof line, "%s %s", stamp, TITLE);
     int ty = panel(s, (struct gfx_rect){MARGIN, MARGIN, panel_w, panel_h});
+    /* The text stops short of the heartbeat's dots. */
     gfx_text(s, MARGIN + PANEL_PAD + 2, ty, line, strlen(line), C_TEXT, GFX_TRANSPARENT,
-             MARGIN + panel_w - PANEL_PAD);
+             MARGIN + panel_w - PANEL_PAD - 8 * 10 - GFX_CELL_W);
     return MARGIN + panel_h + SHADOW;
+}
+
+enum { BEAT_DOTS = 8, BEAT_DOT = 6, BEAT_STEP = 10 };
+
+void lw_draw_heartbeat(struct gfx_surface *s, unsigned phase, int *lo, int *hi) {
+    const int panel_w = s->width - 2 * MARGIN - SHADOW;
+    const int right = MARGIN + panel_w - PANEL_PAD;
+    const int y = MARGIN + PANEL_PAD + (GFX_CELL_H - BEAT_DOT) / 2;
+    const int x0 = right - BEAT_DOTS * BEAT_STEP;
+    /* Back and forth, so the motion reads at a glance. */
+    unsigned at = phase % (2 * BEAT_DOTS - 2);
+    if (at >= BEAT_DOTS)
+        at = 2 * BEAT_DOTS - 2 - at;
+    gfx_fill(s, (struct gfx_rect){x0, y, BEAT_DOTS * BEAT_STEP, BEAT_DOT}, C_PANEL);
+    for (unsigned i = 0; i < BEAT_DOTS; i++)
+        gfx_fill(s, (struct gfx_rect){x0 + (int)i * BEAT_STEP + (BEAT_STEP - BEAT_DOT), y, BEAT_DOT, BEAT_DOT},
+                 i == at ? C_INPUT : C_FIELD);
+    *lo = y;
+    *hi = y + BEAT_DOT;
 }
 
 int lw_prompt_panel_top(const struct gfx_surface *s) {

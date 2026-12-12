@@ -113,6 +113,9 @@ pub const ROLE_TERMINAL: u64 = 18;
 pub const ROLE_PAD: u64 = 19;
 /// Manifest-declared library SHA-256 pins for the dynamic linker (pure data page: handle = 0, badge = byte len, aux = VA).
 pub const ROLE_LIB_PINS: u64 = 20;
+/// The kernel's log ring (`BOOT_CAP_LOG`): `handle` = the frame cap
+/// (read-only for the child), `aux` = its page count. srv-log's birthright.
+pub const ROLE_LOG: u64 = 21;
 
 /// How many entries a tranche page holds (a 4 KiB page: 16-byte
 /// header + 32-byte entries).

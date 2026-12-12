@@ -9,5 +9,6 @@ srv-net net 90 srv-net facts=facts-net.bin
 srv-auth auth 74 srv-auth facts=facts-auth.bin
 perm perm 82 srv-perm facts=facts-perm.bin
 exec exec 80 srv-exec
+srv-acpi acpi 72 srv-acpi
 smoke-auth smoke-auth 70 smoke-auth
 c-smoke c-smoke 60 c-smoke

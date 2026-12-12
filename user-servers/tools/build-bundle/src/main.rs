@@ -34,13 +34,13 @@ use std::process::Command;
 /// word lists the roles; the images' names are the bins').
 const GUEST_A_BINS: &[&str] = &[
     "srv-timer", "drv-rtc", "drv-power", "srv-dev", "srv-net", "srv-fs", "srv-perm",
-    "srv-exec", "srv-auth", "smoke-auth", "c-smoke",
+    "srv-exec", "srv-auth", "smoke-auth", "c-smoke", "srv-acpi",
 ];
 /// The console guest (stage 6): one machine, the PS/2 keyboard through
 /// srv-input, local auth, lwsyslogin on the framebuffer.
 const GUEST_CONSOLE_BINS: &[&str] = &[
-    "srv-timer", "drv-rtc", "drv-power", "srv-dev", "srv-fs", "drv-ps2", "srv-input", "srv-auth",
-    "srv-perm", "srv-exec", "lwsyslogin",
+    "srv-timer", "drv-rtc", "drv-power", "srv-dev", "srv-net", "srv-fs", "drv-ps2", "srv-input",
+    "srv-auth", "srv-perm", "srv-exec", "lwsyslogin", "srv-acpi", "srv-log",
 ];
 const GUEST_B_BINS: &[&str] = &[
     "srv-timer", "drv-rtc", "drv-power", "srv-dev", "srv-net", "srv-fs", "srv-perm",
@@ -68,6 +68,7 @@ const DEV_BRAND_SERVICE: u64 = u32::from_le_bytes(*b"devs") as u64;
 const CRATE_BINS: &[(&str, &[&str])] = &[
     ("srv-auth", &["srv-auth", "authrem", "kdcref", "smoke-auth"]),
     ("srv-timer", &["srv-timer"]),
+    ("srv-log", &["srv-log"]),
     ("srv-serial", &["srv-serial"]),
     ("drv-net", &["drv-net", "drv-nic", "drv-rng"]),
     ("drv-rtc", &["drv-rtc"]),
@@ -170,6 +171,9 @@ fn build_guest(guest: &str, bins: &[&str], facts: &[(&str, &str)], release: bool
     let sdk = root.join("target/sdk");
     if bins.contains(&"c-smoke") {
         build_c_smoke(&root, &sdk, &target_dir);
+    }
+    if bins.contains(&"srv-acpi") {
+        build_srv_acpi(&root, &sdk, &target_dir);
     }
     if bins.contains(&"lwsyslogin") {
         build_lwsyslogin(&root, &sdk, &target_dir);
@@ -299,6 +303,7 @@ fn boot_plan(guest: &str, toolchain_smoke: bool) -> String {
             lines.push("perm perm 82 srv-perm facts=facts-perm.bin".into());
             lines.push("exec exec 80 srv-exec".into());
             if guest == "a" {
+                lines.push("srv-acpi acpi 72 srv-acpi".into());
                 lines.push("smoke-auth smoke-auth 70 smoke-auth".into());
                 lines.push("c-smoke c-smoke 60 c-smoke".into());
                 if toolchain_smoke {
@@ -315,9 +320,13 @@ fn boot_plan(guest: &str, toolchain_smoke: bool) -> String {
             lines.push("ps2 platform:PNP0303 115 drv-ps2".into());
             lines.push("dev dev 105 srv-dev facts=facts-dev.bin".into());
             lines.push("input input 112 srv-input".into());
+            // Before exec: Init hands the manager its door. DHCP.
+            lines.push("srv-net net 90 srv-net".into());
             lines.push("srv-auth auth 74 srv-auth facts=facts-auth.bin".into());
             lines.push("perm perm 82 srv-perm facts=facts-perm.bin".into());
             lines.push("exec exec 80 srv-exec".into());
+            lines.push("srv-acpi acpi 72 srv-acpi".into());
+            lines.push("srv-log log 20 srv-log".into());
             lines.push("lwsyslogin console 100 lwsyslogin".into());
         }
         other => panic!("no boot plan for guest {other}"),
@@ -388,6 +397,58 @@ fn build_c_smoke(root: &Path, sdk: &Path, target_dir: &Path) {
     run_checked(
         Command::new(&driver).arg("link").arg(&object).arg("-o").arg(target_dir.join("c-smoke")),
         "c-smoke link",
+    );
+}
+
+/// srv-acpi (`native/srv-acpi`, C23) over uACPI (`third_party/uacpi`).
+fn build_srv_acpi(root: &Path, sdk: &Path, target_dir: &Path) {
+    let driver = sdk.join("bin/nomad-clang");
+    run_checked(
+        Command::new("python3").arg(root.join("libc/build.py")).arg("--sdk").arg(sdk),
+        "SDK build",
+    );
+    let native = root.join("native");
+    let uacpi = root.join("../third_party/uacpi");
+    let ours = ["srv-acpi/src/main.c", "srv-acpi/src/host.c", "srv-acpi/src/backend_nomad.c", "srv-acpi/src/discover.c", "srv-acpi/src/fdt.c", "libnomad-c/src/nm.c"];
+    let mut sources: Vec<(PathBuf, bool)> = ours.iter().map(|s| (native.join(s), true)).collect();
+    let libdtb = root.join("../third_party/libdtb");
+    let mut theirs: Vec<PathBuf> = [uacpi.join("source"), libdtb.join("src")]
+        .iter()
+        .flat_map(|dir| fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())))
+        .map(|e| e.expect("read a source directory").path())
+        .filter(|p| p.extension().is_some_and(|e| e == "c"))
+        .collect();
+    theirs.sort();
+    sources.extend(theirs.into_iter().map(|p| (p, false)));
+
+    let objdir = target_dir.join("native");
+    fs::create_dir_all(&objdir).expect("create the native object dir");
+    let mut objects = Vec::new();
+    for (source, strict) in sources {
+        let stem = source.file_stem().unwrap().to_string_lossy();
+        let object = objdir.join(format!("{}_{stem}.o", if strict { "acpi" } else { "uacpi" }));
+        let mut cmd = Command::new(&driver);
+        cmd.args(["compile", "-std=c23", "-O2"]);
+        if strict {
+            cmd.args(["-Wall", "-Wextra", "-Werror"]);
+        } else {
+            cmd.arg("-w");
+        }
+        run_checked(
+            cmd.arg("-I").arg(native.join("srv-acpi/include"))
+                .arg("-I").arg(uacpi.join("include"))
+                .arg("-I").arg(libdtb.join("include"))
+                .arg("-I").arg(native.join("libnomad-c/include"))
+                .arg("-I").arg(root.join("include"))
+                .arg(&source)
+                .arg("-o").arg(&object),
+            &format!("{} compile", source.display()),
+        );
+        objects.push(object);
+    }
+    run_checked(
+        Command::new(&driver).arg("link").args(&objects).arg("-o").arg(target_dir.join("srv-acpi")),
+        "srv-acpi link",
     );
 }
 
@@ -554,7 +615,13 @@ fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &P
     fs::create_dir_all(&fs_dir).expect("create the fs dir");
     let mut fs_facts = Vec::new();
     let mut dev_facts = Vec::new();
-    for (index, (crate_name, bin, elf_name, manifest, manifest_name)) in DRIVERS.iter().enumerate() {
+    // The system key driver manifests are signed with: srv-dev admits no
+    // other.
+    let key = driver_key(root);
+    for (i, word) in key.pk[..].chunks_exact(8).enumerate() {
+        dev_facts.push(Fact::U64(format!("dev.key.w{i}"), u64::from_le_bytes(word.try_into().unwrap())));
+    }
+    for (crate_name, bin, elf_name, manifest, manifest_name) in DRIVERS {
         let mut cmd = Command::new("cargo");
         cmd.arg("build")
             .arg("-p").arg(crate_name)
@@ -570,7 +637,7 @@ fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &P
         }
         let raw = fs::read(target_dir.join(bin)).expect("read the driver ELF");
         let image = trim_elf(&raw).unwrap_or_else(|e| panic!("trim {bin}: {e}"));
-        let sidecar = fs::read(root.join(manifest)).expect("read the driver manifest");
+        let sidecar = sign_driver(&key, &image, &fs::read(root.join(manifest)).expect("read the driver manifest"));
         // The driver manifest is the image's own fork (srv-fs serves
         // `.forks/<file>/<fork>` as the file's named fork): staged
         // under its own name, served at the fork's path.
@@ -585,7 +652,6 @@ fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &P
             fs_facts.push(Fact::U64(format!("fs.len.{n}"), bytes.len() as u64));
             println!("fsfile {served} ({} bytes)", bytes.len());
         }
-        dev_facts.push(Fact::Str(format!("dev.manifest.{index}"), format!("/system/drv/{elf_name}")));
     }
     if dyn_smoke {
         let mut smokes = build_dyn_smoke(root, sdk, target_dir, &fs_dir);
@@ -612,6 +678,7 @@ fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &P
             ("license", fs::read(game.join("data/license")).expect("read license")),
             ("symbols", fs::read(game.join("data/symbols")).expect("read symbols")),
         ];
+        bundle_lynx(root, &fs_dir);
         // Staged for the root volume's tree (stage_root_tree), not
         // a boot file: the game lives on the stick.
         for (name, bytes) in files {
@@ -638,6 +705,8 @@ fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &P
         ]);
     }
     dev_facts.push(Fact::U64("dev.claim.brand.0".into(), DEV_BRAND_SERVICE));
+    // How often SRV.Dev looks for PCI cards plugged in or out.
+    dev_facts.push(Fact::U64("dev.rewalk.ms".into(), 2000));
     // The catalog's configured names: `console` is the first stream
     // instance (the PCI serial on the stand) — the name a shell or
     // libc's stdio claims, never a bus address.
@@ -650,6 +719,48 @@ fn bundle_pci_drivers(root: &Path, sdk: &Path, target_dir: &Path, images_dir: &P
         fs::write(images_dir.join(format!("facts-{name}.bin")), &page).expect("write the facts page");
     }
 
+}
+
+/// The driver signing key: `sign/driver.key` (hex seed, kept out of
+/// git), made on the first build. Production images bring the owner's.
+fn driver_key(root: &Path) -> ed25519_compact::KeyPair {
+    use ed25519_compact::{KeyPair, Seed};
+    let path = root.join("sign/driver.key");
+    let seed = match fs::read_to_string(&path) {
+        Ok(hex) => {
+            let hex = hex.trim();
+            let bytes: Vec<u8> = (0..hex.len() / 2)
+                .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("sign/driver.key is hex"))
+                .collect();
+            Seed::from_slice(&bytes).expect("sign/driver.key holds a 32-byte seed")
+        }
+        Err(_) => {
+            let mut bytes = [0u8; 32];
+            std::io::Read::read_exact(&mut fs::File::open("/dev/urandom").expect("urandom"), &mut bytes)
+                .expect("urandom read");
+            fs::create_dir_all(root.join("sign")).expect("create sign/");
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            fs::write(&path, hex).expect("write sign/driver.key");
+            println!("new driver signing key {}", path.display());
+            Seed::new(bytes)
+        }
+    };
+    KeyPair::from_seed(seed)
+}
+
+/// A signed driver manifest: the text, NUL-padded, then the Ed25519
+/// signature of `SHA-256(image) ‖ SHA-256(text)` — `mimoza-sign
+/// app-sidecar`'s page, srv-dev's `admit_signed`.
+fn sign_driver(key: &ed25519_compact::KeyPair, image: &[u8], text: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    assert!(text.len() <= 4096 - 64 && !text.contains(&0), "a driver manifest fits its page");
+    let mut msg = [0u8; 64];
+    msg[..32].copy_from_slice(&sha2::Sha256::digest(image));
+    msg[32..].copy_from_slice(&sha2::Sha256::digest(text));
+    let mut page = vec![0u8; 4096];
+    page[..text.len()].copy_from_slice(text);
+    page[4096 - 64..].copy_from_slice(&key.sk.sign(msg, None)[..]);
+    page
 }
 
 /// The workspace root (this crate lives in `tools/`).
@@ -1007,6 +1118,22 @@ fn bundle_native_utils(root: &Path, images_dir: &Path) {
 }
 
 
+/// Lynx (ports/lynx): the browser, its configuration and start page.
+fn bundle_lynx(root: &Path, fs_dir: &Path) {
+    run_checked(Command::new("python3").arg(root.join("ports/lynx/build.py")), "Lynx build");
+    let out = root.join("target/lynx");
+    let raw = fs::read(out.join("lynx")).expect("read Lynx");
+    fs::write(fs_dir.join("lynx"), trim_elf(&raw).expect("trim Lynx ELF")).expect("write Lynx");
+    let mut manifest = b"<app name=\"lynx\"><grant service=\"fs\"/><grant service=\"net\"/></app>".to_vec();
+    manifest.extend([0; 64]);
+    fs::write(fs_dir.join("lynx.mf"), manifest).expect("write the Lynx manifest");
+    for name in LYNX_DATA {
+        fs::copy(out.join("data").join(name), fs_dir.join(name)).expect("copy Lynx data");
+    }
+}
+
+const LYNX_DATA: &[&str] = &["lynx.cfg", "lynx.lss", "start.html"];
+
 /// The root volume's tree for the USB stick (`scripts/build.py usb`):
 /// `//system/binaries` holds the commands, `//system/drv` the
 /// drivers, `//system/configs` the configuration, `//games` and
@@ -1075,13 +1202,16 @@ fn stage_root_tree(images_dir: &Path) {
         tree.join("system/configs/session.nsh"),
         "# Every session runs this at login, then /home/<user>/session.nsh.\n\
          # nsh builtins: path add|first|del|set DIR..., env NAME=value, env del NAME.\n\
-         path set /system/binaries /games/nethack\n\
+         path set /system/binaries /games/nethack /apps/lynx\n\
          env LANG=C.UTF-8\n",
     )
     .expect("write the session script");
     place("system/lib", &[]);
     place("games/nethack", &["nethack", "nhdat", "license", "symbols"]);
     fork("games/nethack", "nethack", MANIFEST_FORK, "nethack.mf");
+    place("apps/lynx", &["lynx"]);
+    place("apps/lynx", LYNX_DATA);
+    fork("apps/lynx", "lynx", MANIFEST_FORK, "lynx.mf");
     place("home/sergey", &[]);
     println!("root tree {}", tree.display());
 }

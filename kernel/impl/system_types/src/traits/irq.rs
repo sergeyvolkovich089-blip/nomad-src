@@ -117,6 +117,12 @@ pub trait IrqController: Send + Sync {
     fn route(&self, irq: IrqId, cpu: CpuId) -> Result<(), IrqError>;
     fn mask(&self, irq: IrqId) -> Result<(), IrqError>;
     fn unmask(&self, irq: IrqId) -> Result<(), IrqError>;
+    /// The driver is done with the line (`IRQ_ACK`): open it again. A
+    /// controller that knows which lines were given a mode opens only
+    /// those; the default opens any.
+    fn ack(&self, irq: IrqId) -> Result<(), IrqError> {
+        self.unmask(irq)
+    }
     /// Линия ждёт обработки?
     fn pending(&self, irq: IrqId) -> Result<bool, IrqError>;
 }

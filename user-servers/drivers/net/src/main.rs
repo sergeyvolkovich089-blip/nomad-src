@@ -444,7 +444,7 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     };
 
     // The runtime: the device seam, the slot books, the notify route.
-    let mut volume = Volume::new(RealNic(raw), rx, tx, QUEUE_SIZE, RealNotifyRoute);
+    let mut volume = Volume::new(RealNic(raw), rx, tx, QUEUE_SIZE, RealNotifyRoute { as_cap });
     // SAFETY: the slot regions are the mounted slab's own pages.
     if unsafe { volume.bring_rx() }.is_err() {
         exit(3);

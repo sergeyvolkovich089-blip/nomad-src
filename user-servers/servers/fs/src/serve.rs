@@ -3738,6 +3738,28 @@ mod tests {
         assert_eq!(read_all(&mut srv, "/other/f2.txt"), b"data");
     }
 
+    /// v9 (2026-12-12): the cross-volume link refusal has its own word
+    /// (POSIX EXDEV), distinct from a backing that never spoke links.
+    #[test]
+    fn link_across_volumes_refuses_xdev() {
+        let mut backends: alloc::vec::Vec<Box<dyn FsBackend>> = alloc::vec::Vec::new();
+        backends.push(Box::new(RamFs::new()));
+        let mut vfs = Vfs::new(backends);
+        vfs.mount_media("other", Box::new(RamFs::new()));
+        vfs.seed("/data/f.txt", b"data", 1).unwrap();
+        vfs.register_session(7, "alice", crate::server::R_ALL);
+        let mut srv = FsServer::new(vfs, FakeKernel::new(), Policy::DEMO);
+        let file = open_inline(&mut srv, 7, "/data/f.txt").result0;
+        let other = open_inline(&mut srv, 7, "/other").result0;
+        let mut text = b"f2.txt".to_vec();
+        text.push(0);
+        let frame = srv.kernel.frame(&text);
+        assert_eq!(
+            call(&mut srv, 7, [fs::FS_OP_LINK, 6, file, other], [frame, VOID_CAP, VOID_CAP, VOID_CAP]).status,
+            fs::FS_E_XDEV
+        );
+    }
+
     #[test]
     fn mount_binds_in_the_sessions_own_namespace_only() {
         let mut srv = world();

@@ -106,6 +106,30 @@ impl Ports for PortWindows {
 
 struct PowerHandler {
     power: Power<PortWindows>,
+    /// The root's lane: it hands the word to srv-acpi, which does the
+    /// firmware's way off (`_PTS`, S5) when it runs.
+    parent: Option<CapHandle>,
+}
+
+impl PowerHandler {
+    /// Asks srv-acpi and gives it three seconds; a machine still on after
+    /// that is ours to switch off by the bare PM1 write.
+    fn ask_acpi(&self) {
+        let Some(parent) = self.parent else { return };
+        let word = platabi::window::Request::PowerOff.encode() as usize;
+        if let SysResult::Err(_) = nomad::ipc::ipc_try_send(parent, CapKind::Ref, word) {
+            return;
+        }
+        let (SysResult::Ok(freq), SysResult::Ok(start)) = (nomad::time::time_freq(), nomad::time::time_now()) else {
+            return;
+        };
+        while (match nomad::time::time_now() {
+            SysResult::Ok(now) => now.wrapping_sub(start) < 3 * freq,
+            SysResult::Err(_) => false,
+        }) {
+            core::hint::spin_loop();
+        }
+    }
 }
 
 impl Handler for PowerHandler {
@@ -119,6 +143,9 @@ impl Handler for PowerHandler {
             platabi::POWER_OP_OFF => nomad::log::log(b"power: S5 (off)"),
             platabi::POWER_OP_REBOOT => nomad::log::log(b"power: reset"),
             _ => {}
+        }
+        if data[0] == platabi::POWER_OP_OFF {
+            self.ask_acpi();
         }
         // Сюда возвращаемся только при отказе — машина ещё жива.
         let status = self.power.serve(data[0]);
@@ -167,7 +194,8 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         Ok(l) => l,
         Err(_) => boot_fail(0x100, b"power: server loop refused"),
     };
-    let mut handler = PowerHandler { power: Power::new(windows, block) };
+    let parent = tranche.first(nomad::tranche::ROLE_PARENT).map(|e| CapHandle(e.handle as usize));
+    let mut handler = PowerHandler { power: Power::new(windows, block), parent };
     let code = match server.run(&mut handler) {
         LoopError::Kernel(c) => 0x100 + c as u64,
         LoopError::Window(_) => 0x200,

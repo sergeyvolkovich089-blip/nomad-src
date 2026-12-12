@@ -28,9 +28,12 @@ use devabi::{
     DEV_EVT_WATCH_REFUSED, DEV_OK, DEV_OP_CLAIM, DEV_OP_CLAIM_CLASS, DEV_OP_ENUM, DEV_OP_EVENTS,
     DEV_OP_LOAD, DEV_OP_RELEASE, DEV_OP_SUBSCRIBE, DEV_STATE_DEAD, DEV_STATE_PRESENT,
     DEV_STATE_RUNNING, DEV_SUB_MAX, PCI_STOP_NA, VOID_CAP, DEV_CLASS_NONE, DEV_E_NO_INSTANCE,
-    DEV_OP_PROVIDE, DEV_PROVIDER_BIT,
+    DEV_OP_PLATFORM, DEV_OP_PROVIDE, DEV_PROVIDER_BIT,
 };
 use sha2::{Digest, Sha256};
+
+/// Where `srv-acpi`'s table is mapped while it is copied.
+const PLATFORM_WINDOW: u64 = 0x0000_4220_0000_0000;
 
 /// The enum table page's window in Dev's own address space: below the
 /// FS read window (`0x0000_4000_…`), same bump-never-rewind rule.
@@ -215,7 +218,7 @@ fn open_verified_image<C: CallTransport, K: KernelSeam>(
         spawn_stage_line(b"dev: refuse library shape.......");
         return Err(DEV_E_REFUSED);
     }
-    let (handle, image_bytes) = match fs.open(fs_cap, &manifest.exec) {
+    let (handle, image_bytes) = match fs.open(fs_cap, &manifest.exec_path()) {
         Ok(pair) => pair,
         Err(FsError::NotFound) => return Err(DEV_E_NO_DRIVER),
         Err(FsError::BadHandle) => {
@@ -406,6 +409,9 @@ pub struct SpawnJob {
     pub dev_cap: u64,
     pub info: crate::pci::FunctionInfo,
     pub bars: Vec<BarSpan>,
+    /// Dev's windows over `bars` (a device that came later than the
+    /// worker has windows the worker never saw).
+    pub windows: Vec<BarWindow>,
 }
 
 /// A finished spawn.
@@ -424,12 +430,11 @@ pub trait SpawnWorker {
 
 /// The worker's own half of the pipeline: its own FS client (its own
 /// window and sessions — `transport::lanes`), load seam and pool cache;
-/// the boot-fixed facts (authority, BAR windows, routes) copied once.
+/// the boot-fixed facts (authority, routes) copied once.
 pub struct SpawnEngine<C: CallTransport, K: KernelSeam> {
     pub fs: FsClient<C, K>,
     pub load: Box<dyn LoadSeam>,
     pub auth: Authority,
-    pub bar_frames: Vec<BarWindow>,
     pub routes: Vec<RouteFact>,
     pub pool_cache: crate::spawn::PoolCache,
 }
@@ -441,7 +446,7 @@ impl<C: CallTransport, K: KernelSeam> SpawnEngine<C, K> {
             &mut self.fs,
             &mut *self.load,
             &self.auth,
-            &self.bar_frames,
+            &job.windows,
             &self.routes,
             &job.manifest,
             job.dev_cap,
@@ -463,7 +468,8 @@ struct Waiter {
 /// A spawn the worker is running.
 struct InFlight {
     id: u64,
-    idx: usize,
+    /// The device's ECAM id (a re-walk moves the table's indices).
+    device: u64,
     driver: usize,
     /// The claimers to answer (the first one owns the device); empty
     /// for a respawn.
@@ -502,10 +508,12 @@ pub struct Dev<C: CallTransport, K: KernelSeam> {
     /// The DEV_LOAD door's brand gate (`dev.load.brand`, the config
     /// channel): `Some(brand)` — only that brand may install
     /// manifests; `None` — the **shut** door (a machine whose policy
-    /// has not been stated installs nothing at runtime — the boot
-    /// channel's `dev.manifest.N` installs are the config's own, not
-    /// this door's).
+    /// has not been stated installs nothing at runtime — the driver
+    /// directory's own images are not this door's).
     pub load_brand: Option<u64>,
+    /// The key driver manifests are signed with (`dev.key.w0..w3`);
+    /// `None` — no image of the driver directory is admitted.
+    pub driver_key: Option<[u8; 32]>,
     /// The CLAIM door's brand gate (`dev.claim.brand.N`, the config
     /// channel): the brands that may claim a device — the loader's
     /// connect grants mint them, this table honors them. Empty — the
@@ -540,6 +548,11 @@ pub struct Dev<C: CallTransport, K: KernelSeam> {
     /// page for the whole ledger: polling cannot drain the fund the
     /// way a page-per-call shape would).
     events_page: Option<u64>,
+    /// The resources a device of `srv-acpi`'s table may not name (the
+    /// entry binary fills in the machine's own).
+    pub taken: Vec<crate::platform::Taken>,
+    /// [`PLATFORM_WINDOW`] (tests: host memory).
+    pub platform_window: u64,
     /// The supervisor's CALL correlation tag (the timer dialogue's).
     timer_tag: u64,
     /// Кеш вырезов пула спавна (план C1): нетронутые пары
@@ -552,17 +565,15 @@ pub struct Dev<C: CallTransport, K: KernelSeam> {
     /// Drain-эндпоинт (C2): ленивый, один на сервер — дорога домой
     /// для done-слова драйвера и слова истечения таймера.
     drain_ep: Option<u64>,
-    /// C3: период re-walk'а (мс). 0 — выключено (сегодняшнее
-    /// поведение: перечисление только бутовое); слово конфига
-    /// `dev.rewalk.ms` — opt-in. Рандеву-правило то же, что у drain:
-    /// слово истечения — обычный SEND, таймер припаркуется на нём,
-    /// пока менеджер обслуживает запрос — потому выключено по умолчанию
-    /// (открывает его тем же словом, что и drain, когда
-    /// неблокирующая постановка в очередь (fs-abi-v2 §7) закроет стык).
+    /// The re-walk's period in ms (`dev.rewalk.ms`), 0 — off. The spawn
+    /// worker keeps the time and wakes the loop with [`REWALK_LINE`].
     rewalk_ms: u64,
     /// C3: источник скана — продакшн обходит ECAM-окно, тесты
     /// подставляют сценарные миры.
     scan: Option<ScanSource>,
+    /// Device caps of departed functions: one registers only once, so the
+    /// next card in the slot takes the cap over.
+    held: Vec<(u64, u64)>,
     /// The spawn worker (`None`: spawns run inline on the loop — boot,
     /// host tests).
     worker: Option<Box<dyn SpawnWorker>>,
@@ -576,12 +587,16 @@ pub struct Dev<C: CallTransport, K: KernelSeam> {
     deferred: bool,
 }
 
+/// The `irq` line word that asks the loop for a re-walk
+/// ([`Dev::on_tick`]).
+pub const REWALK_LINE: u64 = 0xD0F;
+
 /// C3: источник периодического скана шины.
 pub enum ScanSource {
     /// Продакшн: обход ECAM-окна (тот же, что бутовый).
     Ecam { base: u64, bus_range: u8 },
-    /// Тесты: сценарный мир — следующий тик вернёт эти функции.
-    Scripted(Vec<crate::pci::FunctionInfo>),
+    /// Тесты: сценарный мир.
+    Scripted(Box<crate::pci::EcamImage>),
 }
 
 impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
@@ -598,6 +613,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             subscribers: Vec::new(),
             routes: Vec::new(),
             load_brand: None,
+            driver_key: None,
             claim_brands: Vec::new(),
             release_brands: Vec::new(),
             table_window: TABLE_WINDOW,
@@ -605,12 +621,15 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             quiesce_window: QUIESCE_WINDOW,
             events_window: EVENTS_WINDOW,
             events_page: None,
+            taken: Vec::new(),
+            platform_window: PLATFORM_WINDOW,
             timer_tag: 0,
             pool_cache: crate::spawn::PoolCache::new(),
             drain_deadline_ms: 0,
             drain_ep: None,
             rewalk_ms: 0,
             scan: None,
+            held: Vec::new(),
             worker: None,
             inflight: Vec::new(),
             next_job: 1,
@@ -631,8 +650,8 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     }
 
     /// The worker's copy of the boot-fixed spawn facts.
-    pub fn engine_facts(&self) -> (Authority, Vec<BarWindow>, Vec<RouteFact>) {
-        (self.auth, self.bar_frames.clone(), self.routes.clone())
+    pub fn engine_facts(&self) -> (Authority, Vec<RouteFact>) {
+        (self.auth, self.routes.clone())
     }
 
     /// Serves one request whose reply may be deferred: `None` — the
@@ -669,7 +688,8 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     fn defer_claim(&mut self, idx: usize, driver: usize, tag: u64, brand: u64) -> Option<Reply> {
         let token = self.token?;
         self.worker.as_ref()?;
-        if let Some(job) = self.inflight.iter_mut().find(|j| j.idx == idx) {
+        let device = self.registry.devices[idx].info.ecam_id();
+        if let Some(job) = self.inflight.iter_mut().find(|j| j.device == device) {
             if job.driver != driver || job.respawn.is_some() {
                 return Some(Reply::err(tag, DEV_E_REFUSED));
             }
@@ -678,7 +698,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             return Some(Reply::err(tag, DEV_OK));
         }
         let id = self.submit_spawn(idx, driver)?;
-        self.inflight.push(InFlight { id, idx, driver, waiters: alloc::vec![Waiter { token, tag, brand }], respawn: None });
+        self.inflight.push(InFlight { id, device, driver, waiters: alloc::vec![Waiter { token, tag, brand }], respawn: None });
         self.deferred = true;
         Some(Reply::err(tag, DEV_OK))
     }
@@ -693,6 +713,10 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             dev_cap: self.registry.devices[idx].dev_cap,
             info: self.registry.devices[idx].info,
             bars: self.registry.devices[idx].bars.clone(),
+            windows: {
+                let (windows, live) = covering_windows(&self.bar_frames, &self.registry.devices[idx].bars);
+                windows[..live].to_vec()
+            },
         };
         if !self.worker.as_mut()?.submit(job) {
             return None;
@@ -703,32 +727,34 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
 
     /// Whether `idx` has a spawn in flight (other paths leave it be).
     fn spawning(&self, idx: usize) -> bool {
-        self.inflight.iter().any(|j| j.idx == idx)
+        self.inflight.iter().any(|j| j.device == self.registry.devices[idx].info.ecam_id())
     }
 
     /// Folds one worker result into the books and answers its waiters.
     fn finish(&mut self, done: SpawnDone) {
-        let Some(pos) = self.inflight.iter().position(|j| j.id == done.id) else {
-            // Not ours (cannot happen): a live orphan is killed.
+        let pos = self.inflight.iter().position(|j| j.id == done.id);
+        let idx = pos.and_then(|p| self.registry.device_index(self.inflight[p].device));
+        let (Some(pos), Some(idx)) = (pos, idx) else {
+            // The device is gone: so is the job of its driver.
             if let Ok(spawned) = done.result {
                 let _ = self.fs.kernel.task_destroy(spawned.proc_cap);
             }
             return;
         };
         let job = self.inflight.remove(pos);
-        let device_id = self.registry.devices[job.idx].info.ecam_id();
+        let device_id = job.device;
         match done.result {
-            Ok(spawned) if matches!(self.registry.devices[job.idx].state, DevState::Present) => {
-                self.registry.mark_running(job.idx, job.driver, spawned.task_id, spawned.proc_cap, spawned.service_ep);
+            Ok(spawned) if matches!(self.registry.devices[idx].state, DevState::Present) => {
+                self.registry.mark_running(idx, job.driver, spawned.task_id, spawned.proc_cap, spawned.service_ep);
                 if let Some(first) = job.waiters.first() {
-                    self.registry.devices[job.idx].claimer = first.brand;
+                    self.registry.devices[idx].claimer = first.brand;
                 }
-                self.arm_death_watch(job.idx, spawned.task_id, spawned.proc_cap);
+                self.arm_death_watch(idx, spawned.task_id, spawned.proc_cap);
                 if job.respawn.is_some() {
                     self.log_event(DEV_EVT_RESPAWN, DEV_OK as u32, device_id, spawned.task_id, StopReport::default());
                 }
                 for w in job.waiters {
-                    let reply = self.mint_service(w.tag, job.idx, w.brand);
+                    let reply = self.mint_service(w.tag, idx, w.brand);
                     self.finished.push_back((w.token, reply));
                 }
             }
@@ -784,82 +810,116 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         self.rewalk_ms = ms;
     }
 
+    /// The re-walk's period; 0 — off, or nothing to walk.
+    pub fn rewalk_ms(&self) -> u64 {
+        if self.scan.is_some() { self.rewalk_ms } else { 0 }
+    }
+
     /// C3: источник периодического скана — продакшн ставит ECAM-окно
     /// (тот же, что бутовый обход), тесты — сценарные миры.
     pub fn set_scan_source(&mut self, scan: ScanSource) {
         self.scan = Some(scan);
     }
 
-    /// C3: вооружить следующий тик — таймерный SLEEP на сервисном
-    /// эндпоинте (капа с брендом [`DEV_BRAND_TICK`], абсолютный
-    /// дедлайн, передача капы в CALL'е). Best-effort по своей природе:
-    /// любой отказ (нет часов, сон не принят, капа не минтовалась)
-    /// выключает период до перезапуска менеджера — тик не должен
-    /// превратиться в шум.
-    pub(crate) fn arm_rewalk(&mut self, service_ep: u64) {
-        if self.rewalk_ms == 0 {
-            return;
-        }
-        let Some(timer) = self.auth.timer_cap else {
-            return;
-        };
-        let Some(now) = self.now_ns() else {
-            return;
-        };
-        let deadline = now.saturating_add(self.rewalk_ms * 1_000_000);
-        let Ok(tick_cap) = self
-            .fs
-            .kernel
-            .endpoint_grant(self.auth.proc_cap, service_ep, devabi::DEV_BRAND_TICK)
-        else {
-            return;
-        };
-        let tag = self.timer_tag;
-        self.timer_tag = self.timer_tag.wrapping_add(1);
-        let (raw, data, _caps) = self.fs.calls.call(
-            timer,
-            [timerabi::TIMER_OP_SLEEP, tag, deadline, 0],
-            [tick_cap, VOID_CAP, VOID_CAP, VOID_CAP],
-        );
-        if raw != 0 || data[1] != timerabi::TIMER_OK {
-            // Сон не принят — молча выключаем период (композиционный
-            // факт; шум логгера на каждый тик хуже тишины).
-            self.rewalk_ms = 0;
+    /// Looks the buses over: a card that left has its driver stopped, a
+    /// card that came gets its resources and, when its manifest says so,
+    /// its driver.
+    pub fn on_tick(&mut self) {
+        match self.scan.take() {
+            Some(ScanSource::Ecam { base, bus_range }) => {
+                let mut window = crate::pci::EcamWindow { base, bus_range };
+                self.rescan(&mut window, bus_range);
+                self.scan = Some(ScanSource::Ecam { base, bus_range });
+            }
+            Some(ScanSource::Scripted(mut world)) => {
+                let last = world.bus_range;
+                self.rescan(&mut *world, last);
+                self.scan = Some(ScanSource::Scripted(world));
+            }
+            None => {}
         }
     }
 
-    /// C3: тик — слово истечения пришло на сервисный эндпоинт. Скан
-    /// (продакшн: обход ECAM; тесты: сценарный мир) → слияние с
-    /// таблицей → события журнала (прибытие/убытие) → перевооружение
-    /// следующего тика.
-    pub fn on_tick(&mut self, service_ep: u64) {
-        if let Some(scan) = self.scan.take() {
-            let found = match scan {
-                ScanSource::Ecam { base, bus_range } => {
-                    // Источник переживает тик: вернуть до обхода (обход
-                    // не реентерабелен по заимствованию — источник и
-                    // результат не могут жить в одном заимствовании).
-                    self.scan = Some(ScanSource::Ecam { base, bus_range });
-                    let window = crate::pci::EcamWindow { base, bus_range };
-                    crate::pci::enumerate(&window)
-                }
-                // Сценарный мир одноразов — следующий тик без источника
-                // (пустой скан), перевооружение всё равно идёт: период
-                // — слово конфига, а не наличие источника.
-                ScanSource::Scripted(world) => world,
-            };
-            let (arrived, departed) = self.registry.rewalk(found);
-            for id in arrived {
-                self.log_event(DEV_EVT_ARRIVED, DEV_OK as u32, id, 0, StopReport::default());
+    fn rescan<W: crate::pci::ConfigWindow>(&mut self, window: &mut W, last: u8) {
+        let buses: Vec<u8> = self.registry.devices.iter().map(|d| d.info.bus).chain([0]).collect();
+        let found = crate::hotplug::walk(window, buses.into_iter(), last);
+        if found.is_empty() {
+            return; // no bus is that bare: the window did not answer
+        }
+        let (arrived, departed) = self.registry.rewalk(found);
+        for device in departed {
+            self.part_with(device);
+        }
+        for id in arrived {
+            self.log_event(DEV_EVT_ARRIVED, DEV_OK as u32, id, 0, StopReport::default());
+            let Some(idx) = self.registry.device_index(id) else { continue };
+            if !self.registry.devices[idx].info.is_endpoint() {
+                continue;
             }
-            for id in departed {
-                self.log_event(DEV_EVT_DEPARTED, DEV_OK as u32, id, 0, StopReport::default());
+            if self.adopt(window, idx) {
+                crate::fsread::hex_stage(b"dev: device came XXXXXXXX.......", id, 17);
+                self.autoload(idx);
+            } else {
+                crate::fsread::hex_stage(b"dev: no room for XXXXXXXX.......", id, 17);
             }
         }
-        // Следующий тик — от свежего «сейчас» (обход занял время —
-        // период меряется от конца тика, не накапливаясь) и всегда:
-        // тик без источника — пустой скан, не мёртвый период.
-        self.arm_rewalk(service_ep);
+    }
+
+    /// A card left: its driver goes, whoever waited for one hears so.
+    fn part_with(&mut self, device: crate::registry::DeviceRecord) {
+        let id = device.info.ecam_id();
+        crate::fsread::hex_stage(b"dev: device left XXXXXXXX.......", id, 17);
+        let mut task_id = 0;
+        if device.driver != crate::registry::NO_DRIVER {
+            let driver = &self.registry.drivers[device.driver];
+            task_id = driver.task_id;
+            let _ = self.fs.kernel.task_destroy(driver.proc_cap);
+            self.registry.clear_driver_slot(device.driver);
+        }
+        if let Some(pos) = self.inflight.iter().position(|j| j.device == id) {
+            for w in self.inflight.remove(pos).waiters {
+                self.finished.push_back((w.token, Reply::err(w.tag, DEV_E_REFUSED)));
+            }
+        }
+        if device.dev_cap != 0 {
+            self.held.push((id, device.dev_cap));
+        }
+        self.log_event(DEV_EVT_DEPARTED, DEV_OK as u32, id, task_id, StopReport::default());
+    }
+
+    /// Takes the resources of the arrived function `idx`: its registers
+    /// (placed, if the firmware did not), then its device cap — the last,
+    /// for with it the device is claimable.
+    fn adopt<W: crate::pci::ConfigWindow>(&mut self, window: &mut W, idx: usize) -> bool {
+        let info = self.registry.devices[idx].info;
+        let known: Vec<_> = self.registry.devices.iter().map(|d| d.info).collect();
+        let used: Vec<BarSpan> = self.registry.devices.iter().flat_map(|d| d.bars.iter().copied()).collect();
+        if !crate::hotplug::place_bars(window, &info, &known, &used) {
+            return false;
+        }
+        let bars = crate::hotplug::memory_bars(window, &info);
+        for bar in &bars {
+            if covering_windows(&self.bar_frames, &[*bar]).1 != 0 {
+                continue; // a card before it had the place
+            }
+            let base = bar.base & !(PAGE - 1);
+            let len = (bar.base + bar.size).next_multiple_of(PAGE) - base;
+            match self.fs.kernel.resource_claim(nomad::boot::RES_MMIO, base, len) {
+                Ok(cap) => self.bar_frames.push(BarWindow { cap, base, len }),
+                Err(_) => return false,
+            }
+        }
+        let id = info.ecam_id();
+        let cap = match self.held.iter().position(|&(held, _)| held == id) {
+            Some(pos) => self.held.swap_remove(pos).1,
+            None => match self.fs.kernel.device_register(self.auth.ecam_cap, id) {
+                Ok(cap) => cap,
+                Err(_) => return false,
+            },
+        };
+        self.registry.devices[idx].bars = bars;
+        self.registry.devices[idx].dev_cap = cap;
+        true
     }
 
     /// C2: drain-рукопожатие до kill — best-effort quiesce драйвера,
@@ -962,6 +1022,11 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             DEV_OP_LOAD => self.load_manifest(tag, req.fs_cap, req.key, req.aux, brand),
             DEV_OP_EVENTS => self.events(tag, req.key),
             DEV_OP_SUBSCRIBE => self.subscribe(tag, req.fs_cap, brand),
+            DEV_OP_PLATFORM => {
+                let reply = self.platform_table(tag, req.fs_cap, brand);
+                self.drop_cap(req.fs_cap);
+                reply
+            }
             // `validate` rejected unknown opcodes (and a class word
             // that is not one) already.
             _ => Reply::err(tag, DEV_E_BAD_OPCODE),
@@ -1481,7 +1546,10 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         }
         let (driver, _rank) = self.registry.best_platform_match_of_class(idx, class)?;
         let manifest = self.registry.drivers[driver].manifest.clone();
-        let resources = self.registry.platform_devices[idx].resources.clone();
+        let resources = match self.platform_resources(idx) {
+            Ok(resources) => resources,
+            Err(code) => return Some(Reply::err(tag, code)),
+        };
         Some(match spawn_platform_driver_via(
             &mut self.fs,
             &mut *self.load,
@@ -1544,6 +1612,96 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         Ok(())
     }
 
+    /// Installs the drivers of [`DRIVER_DIR`](crate::manifest::DRIVER_DIR):
+    /// every image there whose manifest fork is signed with the system's
+    /// key — write access to the directory alone makes no driver.
+    /// Returns how many.
+    pub fn install_drivers(&mut self) -> usize {
+        let dir = crate::manifest::DRIVER_DIR;
+        let Some(fs_cap) = self.auth.fs_cap else {
+            nomad::log::log(b"dev: no fs door - no manifests");
+            return 0;
+        };
+        let Some(key) = self.driver_key else {
+            nomad::log::log(b"dev: no driver key - no drivers..");
+            return 0;
+        };
+        let Ok(mut names) = self.fs.list(fs_cap, dir) else {
+            nomad::log::log(b"dev: driver directory unread....");
+            return 0;
+        };
+        names.sort_unstable();
+        let mut installed = 0;
+        for name in names {
+            let path = alloc::format!("{dir}/{name}");
+            let word: &[u8] = match self.fs.read_manifest(fs_cap, &path) {
+                Ok(bytes) => match self.image_digest(fs_cap, &path) {
+                    Ok(digest) => match crate::manifest::admit_signed(&bytes, &digest, &key) {
+                        // The manifest travels with its image: one that
+                        // names another has been put on the wrong file.
+                        Ok(manifest) if manifest.exec == name => {
+                            self.registry.install(manifest);
+                            installed += 1;
+                            b" ok"
+                        }
+                        Ok(_) => b" foreign",
+                        Err(crate::manifest::ParseError("unsigned")) => b" unsigned",
+                        Err(crate::manifest::ParseError("bad signature")) => b" bad sign",
+                        Err(_) => b" bad",
+                    },
+                    Err(_) => b" unread",
+                },
+                Err(FsError::NotFound) => continue,
+                Err(_) => b" unread",
+            };
+            let mut line: [u8; 32] = *b"dev: driver ....................";
+            let shown = name.len().min(12);
+            line[12..12 + shown].copy_from_slice(&name.as_bytes()[..shown]);
+            line[12 + shown..12 + shown + word.len()].copy_from_slice(word);
+            nomad::log::log(&line);
+        }
+        installed
+    }
+
+    /// SHA-256 of the file at `path`.
+    fn image_digest(&mut self, fs_cap: u64, path: &str) -> Result<[u8; 32], FsError> {
+        let (handle, _) = self.fs.open(fs_cap, path)?;
+        let mut hasher = Sha256::new();
+        let streamed = self.fs.hash_file(fs_cap, handle, &mut |chunk| hasher.update(chunk));
+        let _ = self.fs.close(fs_cap, handle);
+        streamed.map(|()| hasher.finalize().into())
+    }
+
+    /// Whether `idx` waits for a driver and may be given one unasked.
+    fn idle(&self, idx: usize) -> bool {
+        let device = &self.registry.devices[idx];
+        matches!(device.state, DevState::Present)
+            && device.dev_cap != 0
+            && device.info.is_endpoint()
+            && !self.spawning(idx)
+    }
+
+    /// The `<media/>` driver of idle device `idx`.
+    fn media_driver(&self, idx: usize) -> Option<usize> {
+        if !self.idle(idx) {
+            return None;
+        }
+        let classes = self.registry.drivers.iter().filter(|d| d.manifest.media).map(|d| d.manifest.serving_class);
+        classes
+            .filter_map(|class| self.registry.best_match_of_class(idx, class))
+            .map(|(driver, _)| driver)
+            .find(|&driver| self.registry.drivers[driver].manifest.media)
+    }
+
+    /// The `<autostart/>` driver of idle device `idx`.
+    fn autostart_driver(&self, idx: usize) -> Option<usize> {
+        if !self.idle(idx) {
+            return None;
+        }
+        let (driver, _) = self.registry.best_match(idx)?;
+        self.registry.drivers[driver].manifest.autostart.then_some(driver)
+    }
+
     /// Starts every `<media/>` driver's functions with no claimer: a
     /// storage controller serves SRV.FS through the media lane, and
     /// nothing else would ever claim it (the root volume sits behind
@@ -1552,26 +1710,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     pub fn start_media(&mut self) -> usize {
         let mut started = 0;
         for idx in 0..self.registry.devices.len() {
-            let device = &self.registry.devices[idx];
-            if !matches!(device.state, DevState::Present)
-                || device.dev_cap == 0
-                || !device.info.is_endpoint()
-            {
-                continue;
-            }
-            let media_class = self
-                .registry
-                .drivers
-                .iter()
-                .filter(|d| d.manifest.media)
-                .map(|d| d.manifest.serving_class)
-                .find(|&class| {
-                    self.registry
-                        .best_match_of_class(idx, class)
-                        .is_some_and(|(d, _)| self.registry.drivers[d].manifest.media)
-                });
-            let Some(class) = media_class else { continue };
-            let Some((driver, _)) = self.registry.best_match_of_class(idx, class) else { continue };
+            let Some(driver) = self.media_driver(idx) else { continue };
             match self.spawn_unclaimed(idx, driver) {
                 Ok(()) => started += 1,
                 Err(code) => {
@@ -1588,19 +1727,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     pub fn start_autostart(&mut self) -> usize {
         let mut started = 0;
         for idx in 0..self.registry.devices.len() {
-            let device = &self.registry.devices[idx];
-            if !matches!(device.state, DevState::Present)
-                || device.dev_cap == 0
-                || !device.info.is_endpoint()
-            {
-                continue;
-            }
-            let Some((driver, _)) = self.registry.best_match(idx) else {
-                continue;
-            };
-            if !self.registry.drivers[driver].manifest.autostart {
-                continue;
-            }
+            let Some(driver) = self.autostart_driver(idx) else { continue };
             match self.spawn_unclaimed(idx, driver) {
                 Ok(()) => started += 1,
                 Err(code) => {
@@ -1608,6 +1735,26 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
                 }
             }
         }
+        started + self.start_platform_autostart()
+    }
+
+    /// Gives device `idx` the driver its manifest loads unasked, if there
+    /// is one: through the worker, while the loop serves on.
+    fn autoload(&mut self, idx: usize) {
+        let Some(driver) = self.media_driver(idx).or_else(|| self.autostart_driver(idx)) else {
+            return;
+        };
+        if let Some(id) = self.submit_spawn(idx, driver) {
+            let device = self.registry.devices[idx].info.ecam_id();
+            self.inflight.push(InFlight { id, device, driver, waiters: Vec::new(), respawn: None });
+        } else if let Err(code) = self.spawn_unclaimed(idx, driver) {
+            crate::fsread::hex_stage(b"dev: auto refused XXXXXXXX......", code, 18);
+        }
+    }
+
+    /// [`Self::start_autostart`]'s platform half.
+    fn start_platform_autostart(&mut self) -> usize {
+        let mut started = 0;
         for idx in 0..self.registry.platform_devices.len() {
             if !matches!(self.registry.platform_devices[idx].state, DevState::Present) {
                 continue;
@@ -1619,7 +1766,13 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
                 continue;
             }
             let manifest = self.registry.drivers[driver].manifest.clone();
-            let resources = self.registry.platform_devices[idx].resources.clone();
+            let resources = match self.platform_resources(idx) {
+                Ok(resources) => resources,
+                Err(code) => {
+                    crate::fsread::hex_stage(b"dev: auto refused XXXXXXXX......", code, 18);
+                    continue;
+                }
+            };
             match spawn_platform_driver_via(
                 &mut self.fs,
                 &mut *self.load,
@@ -1649,6 +1802,59 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             }
         }
         started
+    }
+
+    // -----------------------------------------------------------------
+    // PLATFORM: srv-acpi's device table
+    // -----------------------------------------------------------------
+
+    /// Takes in the devices of the page behind `frame` (crate::platform
+    /// says which) and starts their autostart drivers.
+    fn platform_table(&mut self, tag: u64, frame: u64, brand: u64) -> Reply {
+        use devabi::pltb;
+
+        if brand != devabi::DEV_BRAND_PLATFORM {
+            return self.log_refuse(tag, "door", DEV_E_REFUSED);
+        }
+        // A private copy: the sender still has the page.
+        let mut page: Box<[u8; pltb::PLTB_BYTES]> = Box::new([0; pltb::PLTB_BYTES]);
+        let (proc, window) = (self.auth.proc_cap, self.platform_window);
+        if self.fs.kernel.map(proc, window, 1, map_flags::READ, frame).is_err() {
+            return Reply::err(tag, DEV_E_IO);
+        }
+        // SAFETY: the frame, at least a page, is mapped at the window; the
+        // reads are volatile because the sender may be writing.
+        for (i, byte) in page.iter_mut().enumerate() {
+            *byte = unsafe { core::ptr::read_volatile((window as *const u8).add(i)) };
+        }
+        let _ = self.fs.kernel.unmap(proc, window, 1);
+        let Some(table) = pltb::Table::parse(&page) else {
+            return Reply::err(tag, DEV_E_IO);
+        };
+        let mut new = 0;
+        for found in crate::platform::admit(&table, &mut self.taken) {
+            let id = platform_id(found.hid, found.uid);
+            if self.registry.platform_index(id).is_some() {
+                continue; // the boot table had it
+            }
+            let idx = self.registry.add_platform_device(found.hid, found.uid, found.resources);
+            self.registry.platform_devices[idx].cid = found.cid;
+            crate::fsread::hex_stage(b"dev: platform device XXXXXXXX...", found.hid as u64, 21);
+            self.log_event(DEV_EVT_ARRIVED, DEV_OK as u32, id, 0, StopReport::default());
+            new += 1;
+        }
+        self.start_platform_autostart();
+        Reply { tag, status: DEV_OK, result0: new, result1: 0, out_cap: VOID_CAP }
+    }
+
+    /// Platform device `idx`'s resources, claimed by now.
+    fn platform_resources(&mut self, idx: usize) -> Result<Vec<PlatResource>, u64> {
+        for r in &mut self.registry.platform_devices[idx].resources {
+            if r.cap == 0 {
+                r.cap = self.fs.kernel.resource_claim(r.kind, r.phys, r.len).map_err(|_| DEV_E_REFUSED)?;
+            }
+        }
+        Ok(self.registry.platform_devices[idx].resources.clone())
     }
 
     /// Mints one client cap of a provider's service endpoint: badged
@@ -1690,6 +1896,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             claims: 0,
         });
         let index = self.registry.index_of(Instance::Provider(p)).unwrap_or(0) as u64;
+        // The class's clients (srv-input) claim by the ledger's word: a
+        // provider that arrives after their boot round must wake them.
+        self.log_event(devabi::DEV_EVT_PROVIDE, DEV_OK as u32, DEV_PROVIDER_BIT | p as u64, 0, StopReport::default());
         Reply { tag, status: DEV_OK, result0: DEV_PROVIDER_BIT | p as u64, result1: index, out_cap: VOID_CAP }
     }
 
@@ -1807,6 +2016,25 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// out-ranks gets its driver. `rank_override` (`0` = keep) settles
     /// conflicts without re-baking the sidecar.
     fn load_manifest(
+        &mut self,
+        tag: u64,
+        fs_cap: u64,
+        handle: u64,
+        rank_override: u64,
+        brand: u64,
+    ) -> Reply {
+        let reply = self.load_first(tag, fs_cap, handle, rank_override, brand);
+        if reply.status == DEV_OK {
+            // The other devices it loads for.
+            for idx in 0..self.registry.devices.len() {
+                self.autoload(idx);
+            }
+            self.start_platform_autostart();
+        }
+        reply
+    }
+
+    fn load_first(
         &mut self,
         tag: u64,
         fs_cap: u64,
@@ -2092,7 +2320,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
                 return Err(DEV_E_NO_DRIVER);
             };
             let manifest = self.registry.drivers[driver].manifest.clone();
-            let resources = self.registry.platform_devices[idx].resources.clone();
+            let resources = self.platform_resources(idx)?;
             return match spawn_platform_driver_via(
                 &mut self.fs,
                 &mut *self.load,
@@ -2146,7 +2374,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         if let Some(id) = self.submit_spawn(idx, driver) {
             // The worker spawns; `finish` books it and writes the
             // ledger's RESPAWN line.
-            self.inflight.push(InFlight { id, idx, driver, waiters: Vec::new(), respawn: Some(device_id) });
+            self.inflight.push(InFlight { id, device: device_id, driver, waiters: Vec::new(), respawn: Some(device_id) });
             return Ok(0);
         }
         let dev_cap = self.registry.devices[idx].dev_cap;
@@ -2454,7 +2682,7 @@ mod tests {
         let mut dev = Dev::new(fs, authority());
         dev.registry = registry;
         dev.registry.install(Manifest::parse(
-            b"<driver name=\"virtio-blk\" exec=\"/drv/virtio_blk.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1001\"/><irq line=\"32\"/><dma pages=\"64\"/></driver>",
+            b"<driver name=\"virtio-blk\" exec=\"virtio_blk.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1001\"/><irq line=\"32\"/><dma pages=\"64\"/></driver>",
         )
         .unwrap());
         // The house policy names the brands the tests speak (the door
@@ -2958,10 +3186,10 @@ mod tests {
         let (_world, mut dev) = dev_server();
         // The worker's half: its own fakes, scripted like a claim's.
         script_spawn(&mut dev);
-        let (auth, bar_frames, routes) = dev.engine_facts();
+        let (auth, routes) = dev.engine_facts();
         let fs = core::mem::replace(&mut dev.fs, FsClient::new(FakeCalls::new(), FakeKernel::new(), PROC, OWN_POOL));
         let load = core::mem::replace(&mut dev.load, Box::new(FakeLoad::new()));
-        let mut engine = SpawnEngine { fs, load, auth, bar_frames, routes, pool_cache: crate::spawn::PoolCache::new() };
+        let mut engine = SpawnEngine { fs, load, auth, routes, pool_cache: crate::spawn::PoolCache::new() };
         let idx = dev.registry.device_index(VBLK).unwrap();
         let job = SpawnJob {
             id: 3,
@@ -2969,6 +3197,7 @@ mod tests {
             dev_cap: dev.registry.devices[idx].dev_cap,
             info: dev.registry.devices[idx].info,
             bars: dev.registry.devices[idx].bars.clone(),
+            windows: Vec::new(),
         };
         let done = engine.run(&job);
         assert_eq!(done.id, 3);
@@ -3079,7 +3308,7 @@ mod tests {
         dev.registry = registry;
         dev.claim_brands = vec![1];
         dev.registry.install(Manifest::parse(
-            b"<driver name=\"net\" exec=\"/drv/net.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1041\"/><irq route=\"inta\"/></driver>",
+            b"<driver name=\"net\" exec=\"net.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1041\"/><irq route=\"inta\"/></driver>",
         )
         .unwrap());
         dev.routes.push(RouteFact {
@@ -3107,7 +3336,7 @@ mod tests {
         // (the refusal happens before any kernel effect).
         let (_w2, mut dev2) = dev_server();
         dev2.registry.install(Manifest::parse(
-            b"<driver name=\"net\" exec=\"/drv/net.elf\" rank=\"1\"><match bus=\"pci\" id=\"1af4:1001\"/><irq route=\"inta\"/></driver>",
+            b"<driver name=\"net\" exec=\"net.elf\" rank=\"1\"><match bus=\"pci\" id=\"1af4:1001\"/><irq route=\"inta\"/></driver>",
         )
         .unwrap());
         script_spawn(&mut dev2);
@@ -3160,7 +3389,7 @@ mod tests {
         let (_w2, mut dev2) = dev_server();
         dev2.registry.drivers.clear();
         dev2.registry.install(
-            Manifest::parse(b"<driver name=\"other\" exec=\"/o.elf\"><match bus=\"pci\" id=\"8086:1234\"/></driver>").unwrap(),
+            Manifest::parse(b"<driver name=\"other\" exec=\"o.elf\"><match bus=\"pci\" id=\"8086:1234\"/></driver>").unwrap(),
         );
         let r = dev2.serve(
             Request { opcode: DEV_OP_CLAIM, tag: 2, key: VBLK, aux: 0, fs_cap: VOID_CAP },
@@ -3247,7 +3476,7 @@ mod tests {
     #[test]
     fn the_load_door_is_shut_until_the_config_pins_a_brand() {
         let (mut world, mut dev) = dev_server();
-        let sidecar = b"<driver name=\"x\" exec=\"/drv/virtio_blk.elf\" rank=\"9\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>";
+        let sidecar = b"<driver name=\"x\" exec=\"virtio_blk.elf\" rank=\"9\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>";
         world.window[..sidecar.len()].copy_from_slice(sidecar);
         dev.fs.calls.reply(fs::FS_OK, sidecar.len() as u64, 0, VOID_CAP);
         script_spawn(&mut dev);
@@ -3327,7 +3556,7 @@ mod tests {
         // alone (the untyped manifest never answers a role question).
         dev.registry.install(
             Manifest::parse(
-                b"<driver name=\"blk-typed\" exec=\"/drv/virtio_blk.elf\" rank=\"9000\" class=\"block\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+                b"<driver name=\"blk-typed\" exec=\"virtio_blk.elf\" rank=\"9000\" class=\"block\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
             )
             .unwrap(),
         );
@@ -3455,7 +3684,7 @@ mod tests {
         // A manifest naming a stem renames the class's instances.
         dev.registry.install(
             Manifest::parse(
-                br#"<driver name="npu" exec="/npu" class="10ee:0001" stem="npu"><match bus="pci" id="10ee:9038"/></driver>"#,
+                br#"<driver name="npu" exec="npu" class="10ee:0001" stem="npu"><match bus="pci" id="10ee:9038"/></driver>"#,
             )
             .unwrap(),
         );
@@ -3571,7 +3800,7 @@ mod tests {
         use sha2::Digest as _;
         hasher.update(image);
         let digest: [u8; 32] = hasher.finalize().into();
-        let mut pin = alloc::string::String::from("<driver name=\"p\" exec=\"/drv/virtio_blk.elf\" rank=\"1\" sha256=\"");
+        let mut pin = alloc::string::String::from("<driver name=\"p\" exec=\"virtio_blk.elf\" rank=\"1\" sha256=\"");
         for b in digest {
             use core::fmt::Write as _;
             let _ = core::write!(pin, "{b:02x}");
@@ -3649,7 +3878,7 @@ mod tests {
         // The manifest read rides the CALLER's cap (22): two pages.
         // (The scripted FS never fills the window — the test stamps
         // the bytes the way a real FS would.)
-        let sidecar = b"<driver name=\"blk2\" exec=\"/drv/virtio_blk.elf\" rank=\"5\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>";
+        let sidecar = b"<driver name=\"blk2\" exec=\"virtio_blk.elf\" rank=\"5\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>";
         world.window[..sidecar.len()].copy_from_slice(sidecar);
         dev.fs.calls.reply(fs::FS_OK, sidecar.len() as u64, 0, VOID_CAP);
         // The exec open + LINK + close.
@@ -3835,7 +4064,7 @@ mod tests {
         dev.registry = registry;
         dev.claim_brands = vec![1];
         dev.registry.install(Manifest::parse(
-            b"<driver name=\"virtio-blk\" exec=\"/drv/virtio_blk.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1001\"/><irq line=\"32\"/><dma pages=\"64\"/></driver>",
+            b"<driver name=\"virtio-blk\" exec=\"virtio_blk.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1001\"/><irq line=\"32\"/><dma pages=\"64\"/></driver>",
         )
         .unwrap());
         let table = vec![0u8; 4096];
@@ -4031,7 +4260,7 @@ mod tests {
         let buf = std::boxed::Box::leak(std::boxed::Box::new(QuiescePage([0u8; 4096])));
         dev.set_quiesce_window(buf as *mut QuiescePage as u64);
         dev.registry.install(Manifest::parse(
-            b"<driver name=\"virtio-blk-q\" exec=\"/drv/virtio_blk.elf\" rank=\"50\"><match bus=\"pci\" id=\"1af4:1001\"/><quiesce bar=\"0\" offset=\"34\" size=\"1\" value=\"00\"/><quiesce bar=\"0\" offset=\"38\" size=\"4\" value=\"deadbeef\"/></driver>",
+            b"<driver name=\"virtio-blk-q\" exec=\"virtio_blk.elf\" rank=\"50\"><match bus=\"pci\" id=\"1af4:1001\"/><quiesce bar=\"0\" offset=\"34\" size=\"1\" value=\"00\"/><quiesce bar=\"0\" offset=\"38\" size=\"4\" value=\"deadbeef\"/></driver>",
         )
         .unwrap());
         dev.registry
@@ -4397,7 +4626,7 @@ mod tests {
         dev.registry = registry;
         dev.registry.install(
             Manifest::parse(
-                b"<driver name=\"rng\" exec=\"/system/drv/rng.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1044\"/><autostart/></driver>",
+                b"<driver name=\"rng\" exec=\"rng.elf\" rank=\"100\"><match bus=\"pci\" id=\"1af4:1044\"/><autostart/></driver>",
             )
             .unwrap(),
         );
@@ -4433,7 +4662,7 @@ mod tests {
         );
         dev.registry.install(
             Manifest::parse(
-                b"<driver name=\"rtc\" exec=\"/system/drv/rtc.elf\" class=\"rtc\"><match bus=\"platform\" hid=\"PNP0B00\"/></driver>",
+                b"<driver name=\"rtc\" exec=\"rtc.elf\" class=\"rtc\"><match bus=\"platform\" hid=\"PNP0B00\"/></driver>",
             )
             .unwrap(),
         );
@@ -4453,6 +4682,48 @@ mod tests {
         let idx = dev.registry.platform_index(pid).unwrap();
         assert!(matches!(dev.registry.platform_devices[idx].state, DevState::Running));
         assert_eq!(dev.registry.platform_devices[idx].claimer, 1);
+    }
+
+    #[test]
+    fn the_acpi_table_brings_devices_and_claims_wait_for_a_driver() {
+        let (_world, mut dev) = dev_server();
+        dev.auth.service_ep = SERVICE_EP;
+        let uart = nomad::boot::eisa_id(b"PNP0501").unwrap();
+        let page = crate::platform::tests::page(&[
+            (uart, 1, nomad::boot::RES_IOPORT, 0x2F8, 8),
+            (uart, 1, nomad::boot::RES_IRQ, 3, 1),
+            (0x77, 0, nomad::boot::RES_IOPORT, 0x60, 1),
+        ]);
+        dev.platform_window = page.as_ptr() as u64;
+        dev.registry.install(
+            Manifest::parse(
+                b"<driver name=\"uart\" exec=\"uart.elf\" class=\"stream\"><match bus=\"platform\" hid=\"PNP0501\"/></driver>",
+            )
+            .unwrap(),
+        );
+        let table = |tag| Request { opcode: DEV_OP_PLATFORM, tag, key: 0, aux: 0, fs_cap: 0x99 };
+        // Only srv-acpi may say what the machine has.
+        assert_eq!(dev.serve(table(1), 1).status, DEV_E_REFUSED);
+        let r = dev.serve(table(2), devabi::DEV_BRAND_PLATFORM);
+        assert_eq!((r.status, r.result0), (DEV_OK, 1));
+        assert!(dev.fs.kernel.claims.is_empty());
+        // The same table again brings nothing.
+        assert_eq!(dev.serve(table(3), devabi::DEV_BRAND_PLATFORM).result0, 0);
+        assert_eq!(dev.registry.platform_devices.len(), 1);
+
+        script_spawn_with(&mut dev, 16, 0xA016);
+        let claim = Request {
+            opcode: DEV_OP_CLAIM_CLASS,
+            tag: 4,
+            key: devabi::DEV_CLASS_STREAM as u64,
+            aux: devabi::DEV_SEL_ANY as u64,
+            fs_cap: VOID_CAP,
+        };
+        assert_eq!(dev.serve(claim, 1).status, DEV_OK);
+        assert_eq!(
+            dev.fs.kernel.claims,
+            [(nomad::boot::RES_IOPORT, 0x2F8, 8), (nomad::boot::RES_IRQ, 3, 1)]
+        );
     }
 
     /// C3: слияние re-walk'а с таблицей — прибытие встаёт Present без
@@ -4476,7 +4747,7 @@ mod tests {
         world2.add_function(1, 3, 0, 0x1AF4, 0x1041, 0x0200_00);
         let (arrived, departed) = r.rewalk(enumerate(&world2));
         assert_eq!(arrived, [devabi::ecam_id(1, 3, 0)], "сетевая пришла");
-        assert_eq!(departed, [VBLK], "vblk ушёл");
+        assert_eq!(departed.iter().map(|d| d.info.ecam_id()).collect::<Vec<_>>(), [VBLK], "vblk ушёл");
         assert_eq!(r.devices.len(), 2, "один пришёл, один ушёл");
         let idx = r.device_index(devabi::ecam_id(1, 3, 0)).unwrap();
         assert!(matches!(r.devices[idx].state, DevState::Present));
@@ -4486,53 +4757,93 @@ mod tests {
         assert!(r.device_index(devabi::ecam_id(0, 1, 0)).is_some());
     }
 
-    /// C3: тик — сценарный скан съедается, события встают в журнал,
-    /// следующий тик перевооружается тем же диалогом SLEEP.
-    #[test]
-    fn the_rewalk_tick_scans_merges_and_ledgers() {
-        let (_world, mut dev) = dev_server();
+    /// The house world with a port and a hot-pluggable virtio-rng.
+    fn hotplug_dev() -> (Vec<u8>, Vec<u8>, Dev<FakeCalls, FakeKernel>) {
+        let img = crate::hotplug::tests::port();
+        let found = crate::hotplug::walk(&img, [0].into_iter(), 1);
+        let mut dev = Dev::new(FsClient::new(FakeCalls::new(), FakeKernel::new(), PROC, OWN_POOL), authority());
+        dev.registry = Registry::from_enumeration(found, |_| None, 3);
+        dev.registry.install(
+            Manifest::parse(b"<driver name=\"rng\" exec=\"rng.elf\"><match bus=\"pci\" id=\"1af4:1044\"/><autostart/></driver>").unwrap(),
+        );
+        let (table, window) = (vec![0u8; 4096], vec![0u8; 32 * 1024]);
+        dev.set_table_window(table.as_ptr() as u64);
+        dev.fs.set_window(window.as_ptr() as u64);
         dev.auth.service_ep = SERVICE_EP;
-        dev.auth.timer_cap = Some(0x777);
-        dev.set_rewalk_ms(500);
+        (table, window, dev)
+    }
 
-        // Мир тика: vblk остался, пришла сетевая (без капы).
-        let mut world = EcamImage::new();
-        world.add_function(0, 1, 0, 0x1B36, 0x0008, 0x0604_00);
-        world.set_bridge(0, 1, 1, 1);
-        world.add_function(1, 2, 0, 0x1AF4, 0x1001, 0x0100_02);
-        world.add_function(1, 3, 0, 0x1AF4, 0x1041, 0x0200_00);
-        dev.set_scan_source(ScanSource::Scripted(enumerate(&world)));
+    const PLUGGED: u64 = devabi::ecam_id(1, 0, 0);
 
-        // Диалог тика: TIME_NOW → 1 с; SLEEP (перевооружение) принят.
-        dev.fs.calls.reply(timerabi::TIMER_OK, 1_000_000_000, 0, VOID_CAP);
-        dev.fs.calls.reply(timerabi::TIMER_OK, 0, 0, VOID_CAP);
+    fn plug(dev: &mut Dev<FakeCalls, FakeKernel>) {
+        let mut img = crate::hotplug::tests::port();
+        crate::hotplug::tests::plug(&mut img);
+        dev.set_scan_source(ScanSource::Scripted(Box::new(img)));
+        dev.on_tick();
+    }
 
-        dev.on_tick(SERVICE_EP);
+    fn unplug(dev: &mut Dev<FakeCalls, FakeKernel>) {
+        dev.set_scan_source(ScanSource::Scripted(Box::new(crate::hotplug::tests::port())));
+        dev.on_tick();
+    }
 
-        // Таблица: сетевая встала Present без капы.
-        let idx = dev.registry.device_index(devabi::ecam_id(1, 3, 0)).unwrap();
-        assert!(matches!(dev.registry.devices[idx].state, DevState::Present));
-        assert_eq!(dev.registry.devices[idx].dev_cap, 0);
-        // Журнал: событие прибытия с DEV_OK.
-        assert!(dev.events.since(0).any(|rec|
-            rec.kind == devabi::DEV_EVT_ARRIVED
-                && rec.verdict == DEV_OK as u32
-                && rec.device_id == devabi::ecam_id(1, 3, 0)
-        ));
-        // Перевооружение: минт сервис-капы с брендом тика + SLEEP на
-        // ней (дедлайн = 1 с + 500 мс).
-        assert!(dev.fs.kernel.calls.iter().any(|c| matches!(
-            c,
-            KCall::EndpointGrant { ep, brand, .. }
-                if *ep == SERVICE_EP && *brand == devabi::DEV_BRAND_TICK
-        )));
-        assert!(dev
-            .fs
-            .calls
-            .calls
-            .iter()
-            .any(|(_, data, caps)| data[0] == timerabi::TIMER_OP_SLEEP
-                && data[2] == 1_500_000_000
-                && caps[0] != VOID_CAP));
+    #[test]
+    fn a_plugged_card_gets_its_driver_and_an_unplugged_one_loses_it() {
+        let (_table, _window, mut dev) = hotplug_dev();
+        script_spawn(&mut dev);
+        plug(&mut dev);
+        let idx = dev.registry.device_index(PLUGGED).unwrap();
+        assert_eq!(dev.registry.devices[idx].state, DevState::Running);
+        assert_eq!(
+            dev.fs.kernel.claims,
+            [(nomad::boot::RES_MMIO, 0xC000_0000, 4096), (nomad::boot::RES_MMIO, 0x8_0000_0000, 16384)]
+        );
+        assert_eq!(dev.fs.kernel.registered, [PLUGGED]);
+        assert_eq!(dev.registry.device_of_task(7), Some(PLUGGED));
+        // Nothing new: nothing happens.
+        let events = dev.events.since(0).count();
+        dev.on_tick();
+        assert_eq!(dev.events.since(0).count(), events);
+
+        unplug(&mut dev);
+        assert!(dev.registry.device_index(PLUGGED).is_none());
+        assert!(dev.fs.kernel.calls.iter().any(|c| matches!(c, KCall::TaskDestroy { proc: 0xA001, .. })));
+        assert_eq!(dev.on_death_notification(7), DeathOutcome::Unknown, "no strike, no respawn");
+
+        // The card is back: the same cap and windows serve it.
+        script_spawn_with(&mut dev, 8, 0xA002);
+        plug(&mut dev);
+        assert_eq!(dev.registry.device_of_task(8), Some(PLUGGED));
+        assert_eq!((dev.fs.kernel.registered.len(), dev.fs.kernel.claims.len()), (1, 2));
+    }
+
+    #[test]
+    fn the_worker_gets_a_plugged_cards_windows_and_forgets_an_unplugged_one() {
+        let (_table, _window, mut dev) = hotplug_dev();
+        let q = with_worker(&mut dev);
+        plug(&mut dev);
+        let idx = dev.registry.device_index(PLUGGED).unwrap();
+        assert_eq!(dev.registry.devices[idx].state, DevState::Present, "the worker has it");
+        let id = {
+            let q = q.borrow();
+            assert_eq!(q.jobs[0].windows.iter().map(|w| w.base).collect::<Vec<_>>(), [0xC000_0000, 0x8_0000_0000]);
+            q.jobs[0].id
+        };
+        unplug(&mut dev);
+        q.borrow_mut().done.push(SpawnDone {
+            id,
+            result: Ok(crate::spawn::SpawnedDriver { task_id: 7, proc_cap: 0xA001, service_ep: 0xE001 }),
+        });
+        assert!(dev.take_finished().is_none());
+        assert!(dev.fs.kernel.calls.iter().any(|c| matches!(c, KCall::TaskDestroy { proc: 0xA001, .. })));
+        assert!(dev.registry.drivers.iter().all(|d| d.task_id == 0));
+    }
+
+    #[test]
+    fn a_card_without_autostart_waits_for_a_claim() {
+        let (_table, _window, mut dev) = hotplug_dev();
+        dev.registry.drivers[0].manifest.autostart = false;
+        plug(&mut dev);
+        assert!(dev.registry.claimable(PLUGGED).is_ok());
     }
 }

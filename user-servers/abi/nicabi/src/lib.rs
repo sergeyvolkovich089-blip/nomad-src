@@ -19,6 +19,9 @@
 //!        reply      = [tag, status, len_recv, -]
 //! BIND:  request data = [opcode, tag, -, -]          caps = [endpoint, -, -, -]
 //!        reply      = [tag, status, bind_flags, -]
+//! ATTACH: request data = [opcode, tag, -, -]         caps = [ring frame, -, -, -]
+//!        reply      = [tag, status, -, -]
+//! KICK:  request data = [opcode, tag, -, -]          no caps, no reply
 //! ```
 //!
 //! The tag is the caller's correlation id, echoed unchanged.
@@ -56,6 +59,8 @@
 
 #![no_std]
 
+pub mod ring;
+
 /// The protocol version this crate speaks (bumped on incompatible
 /// changes; a server refusing an unknown opcode replies `E_BAD_OPCODE`
 /// rather than guessing).
@@ -78,6 +83,13 @@ pub const NIC_OP_RX: u64 = 3;
 /// `BIND`: register the notification endpoint (`caps[0]`;
 /// [`VOID_CAP`] = none — the stack polls).
 pub const NIC_OP_BIND: u64 = 4;
+/// `ATTACH`: the packet ring ([`ring`]) in `caps[0]`; a later one
+/// replaces it. From here on packets go through the ring. The driver
+/// wakes the stack over the `BIND` channel, the stack the driver with
+/// [`NIC_OP_KICK`].
+pub const NIC_OP_ATTACH: u64 = 5;
+/// `KICK`: look at the ring. Sent without waiting for a reply.
+pub const NIC_OP_KICK: u64 = 6;
 /// `BIND` reply `result0` flag: the driver has an interrupt lane, so the
 /// endpoint rings without a request arriving first. Clear — the driver
 /// only looks at its rings when called, and the stack must keep polling.
@@ -194,7 +206,10 @@ impl Request {
 
     /// Whether the opcode is one this protocol defines.
     pub const fn known_opcode(&self) -> bool {
-        matches!(self.opcode, NIC_OP_INFO | NIC_OP_TX | NIC_OP_RX | NIC_OP_BIND)
+        matches!(
+            self.opcode,
+            NIC_OP_INFO | NIC_OP_TX | NIC_OP_RX | NIC_OP_BIND | NIC_OP_ATTACH | NIC_OP_KICK
+        )
     }
 
     /// The request-word semantics check the driver performs *before*

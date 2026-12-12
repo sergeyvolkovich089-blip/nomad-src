@@ -60,9 +60,9 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use devabi::DEV_BRAND_FS;
-use srv_dev::manifest::{Manifest, RouteFact};
-use srv_dev::pci::{bar, enumerate, BarSpace, ConfigWindow, EcamWindow, FunctionInfo};
-use srv_dev::registry::{BarSpan, Registry};
+use srv_dev::manifest::RouteFact;
+use srv_dev::pci::{enumerate, ConfigWindow, EcamWindow, FunctionInfo};
+use srv_dev::registry::Registry;
 use srv_dev::serve::{Authority, Dev, ScanSource};
 use srv_dev::spawn::BarWindow;
 use srv_dev::transport::{io_ports, irq_lines, RealCalls, RealKernel};
@@ -99,11 +99,6 @@ const PLAT_MAP_WINDOW: u64 = 0x0000_4210_0000_0000;
 /// frame's device memtype, so the mappings are uncacheable however
 /// the rights read.
 const ECAM_MAP_WINDOW: u64 = 0x0000_4300_0000_0000;
-
-/// The largest BAR span worth caching (1 TiB — the kernel's own
-/// `BAR_SPAN_MAX`, mirrored: the two decodes must agree on what a
-/// refused probe looks like).
-const BAR_SPAN_MAX: u64 = 1 << 40;
 
 /// The parsed birthright.
 struct Birthrights {
@@ -206,6 +201,7 @@ fn bring_up_tranche(tranche_va: usize) -> Option<Birthrights> {
         .first(nomad::tranche::ROLE_CONFIG)
         .map(|e| (e.handle, e.aux));
     let door_mint = tranche.first(nomad::tranche::ROLE_DOOR_MINT).map_or(0, |e| e.handle);
+    srv_dev::transport::DOOR_MINT.store(door_mint, core::sync::atomic::Ordering::Relaxed);
     Some(Birthrights {
         door_mint,
         as_cap,
@@ -230,6 +226,8 @@ struct RuntimePci {
     devices: Vec<(u64, u64)>,
     frames: Vec<BarWindow>,
     routes: Vec<RouteFact>,
+    /// The I/O BARs.
+    ports: Vec<srv_dev::platform::Taken>,
 }
 
 /// The manager's own PCI authority path. No loader-built per-function
@@ -246,6 +244,7 @@ fn claim_pci_resources(
     let mut window = srv_dev::bootstrap::EcamMapping { base, bus_lo, bus_hi };
     let mut found = Vec::new();
     let mut frames = Vec::new();
+    let mut ports = Vec::new();
     srv_dev::bootstrap::probe(&mut window, bus_lo, bus_hi,
         |info| { found.push(info); Ok::<_, ()>(()) },
         |resource| {
@@ -266,6 +265,7 @@ fn claim_pci_resources(
                 // The function's I/O BAR: conveyed to its driver as a
                 // `ROLE_IOPORT` grant at spawn (devid = ECAM id << 12).
                 io_ports::install(resource.devid >> 12, handle, resource.phys, resource.len);
+                ports.push((resource.kind, resource.phys, resource.len));
             }
             Ok(())
         }).map_err(|_| b"dev: PCI resource claim failed" as &'static [u8])?;
@@ -291,16 +291,12 @@ fn claim_pci_resources(
             routes.push(RouteFact { ecam: info.ecam_id(), pin: pin - 1, gsi: line });
         }
     }
-    Ok(RuntimePci { found, devices, frames, routes })
+    Ok(RuntimePci { found, devices, frames, routes, ports })
 }
 
 /// Reads the config window's channel: the loader's v5 `VarTable` (the
-/// shared reader — the window view *is* the table), the manifest
-/// paths as `dev.manifest.N` — dense from 0. Each path resolves
-/// through Dev's own FS client; a manifest the FS cannot serve (or
-/// one that fails to parse) is skipped — the channel names, the FS
-/// resolves, and a bad line must not brick the manager.
-fn install_config_manifests(dev: &mut Dev<RealCalls, RealKernel>, config: (u64, u64)) {
+/// shared reader — the window view *is* the table).
+fn read_config(dev: &mut Dev<RealCalls, RealKernel>, config: (u64, u64)) {
     let (frame_cap, pages) = config;
     if pages == 0 || pages > 16 {
         return;
@@ -349,40 +345,14 @@ fn install_config_manifests(dev: &mut Dev<RealCalls, RealKernel>, config: (u64, 
         // (the smoke installs nothing at runtime; the policy lands
         // with Init's own connect brand).
         dev.load_brand = srv_dev::config::load_brand(&window);
+        dev.driver_key = srv_dev::config::driver_key(&window);
         // The drain handshake's deadline (C2): 0/absent — off (the kill
         // path alone); a stated word turns RELEASE's best-effort
         // quiesce on, bounded by the timer.
         dev.set_drain_deadline(srv_dev::config::drain_deadline_ms(&window));
-        // The scheduled re-walk's period (C3): 0/absent — off (the
-        // boot-only enumeration); a stated word arms the periodic
-        // scan — arrivals table Present (never claimable), departures
-        // leave with a ledger event.
+        // How often the buses are looked over (0 — never).
         dev.set_rewalk_ms(srv_dev::config::rewalk_ms(&window));
-        if let Some(fs_cap) = dev.auth.fs_cap {
-            for (index, path) in srv_dev::config::manifest_paths::<16>(&window).iter().enumerate() {
-                // Each sidecar's fate on the log: a skipped manifest is
-                // a driver the machine silently lacks otherwise.
-                let mut line: [u8; 32] = *b"dev: manifest N ................";
-                line[14] = b'0' + (index as u8 % 10);
-                let word: &[u8] = match dev.fs.read_manifest(fs_cap, path) {
-                    Ok(bytes) => match Manifest::parse(&bytes) {
-                        Ok(manifest) => {
-                            dev.registry.install(manifest);
-                            b"installed"
-                        }
-                        Err(_) => b"parse refused",
-                    },
-                    Err(srv_dev::fsread::FsError::NotFound) => b"fs: not found",
-                    Err(_) => b"fs: read failed",
-                };
-                line[16..16 + word.len()].copy_from_slice(word);
-                nomad::log::log(&line);
-            }
-        } else {
-            nomad::log::log(b"dev: no fs door - no manifests");
-        }
     }
-    // The window goes away; the manifests stay.
     let _ = nomad::mem::mem_unmap_kind(
         nomad::caps::handle_of(dev.auth.proc_cap as u64),
         nomad::caps::kind_of(dev.auth.proc_cap as u64),
@@ -449,6 +419,8 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
 
     let mut registry = Registry::new();
     let mut discovered_routes = Vec::new();
+    // What a device of srv-acpi's table may not name (srv_dev::platform).
+    let mut taken = Vec::new();
     // C3: the scan window for the periodic re-walk — the same window
     // as the boot walk (no window — no periodic scan).
     let mut scan_range: Option<u8> = None;
@@ -481,6 +453,7 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
                 br.ecam_bus_lo, bus_hi).unwrap_or_else(|tag| boot_fail(tag));
             bar_frames.extend(owned.frames);
             discovered_routes = owned.routes;
+            taken = owned.ports;
             (owned.found, owned.devices)
         } else {
             // Older boot tranches already carry the function caps and
@@ -506,29 +479,7 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
             if record.dev_cap == 0 || !record.info.is_endpoint() {
                 continue;
             }
-            let command = window.read32(record.info.bus, record.info.device,
-                record.info.function, 4) & 0xffff;
-            window.write32(record.info.bus, record.info.device,
-                record.info.function, 4, command & !7);
-            let spans: Vec<BarSpan> = bar::bars(
-                &mut window,
-                record.info.bus,
-                record.info.device,
-                record.info.function,
-            )
-            .iter()
-            .flatten()
-            .filter(|b| {
-                b.space == BarSpace::Memory
-                    && b.live()
-                    && b.size.is_power_of_two()
-                    && b.size >= 16
-                    && b.size <= BAR_SPAN_MAX
-            })
-            .map(|b| BarSpan { base: b.base, size: b.size })
-            .collect();
-            window.write32(record.info.bus, record.info.device,
-                record.info.function, 4, command);
+            let spans = srv_dev::hotplug::memory_bars(&mut window, &record.info);
             registry.install_bars(record.info.ecam_id(), spans);
         }
     }
@@ -590,6 +541,16 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
             claims: 0,
         });
     }
+    for (i, &(_, base, pages)) in br.mmio.iter().enumerate() {
+        // The ECAM's page count, then the platform devices' windows.
+        let pages = if i == 0 { pages.max(1) } else { pages & 0xFFFF_FFFF };
+        taken.push((nomad::boot::RES_MMIO, base, pages * 4096));
+    }
+    taken.extend(bar_frames.iter().map(|w| (nomad::boot::RES_MMIO, w.base, w.len)));
+    taken.extend(br.plat_irqs.iter().map(|&(_, line, _)| (nomad::boot::RES_IRQ, line, 1)));
+    taken.extend(br.plat_ioports.iter().map(|&(_, base, aux)| {
+        (nomad::boot::RES_IOPORT, base, aux & ((1 << nomad::tranche::PLAT_AUX_SHIFT) - 1))
+    }));
     dev.set_bar_frames(bar_frames);
     dev.routes.extend(discovered_routes);
     // C3: the periodic scan's source — the window exists, so arm it
@@ -607,11 +568,14 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
         nomad::log::log(b"dev: no service ep - watch off");
     }
 
-    // The boot driver set: the config channel's manifest paths,
-    // installed before the first request.
     if let Some(config) = br.config {
-        install_config_manifests(&mut dev, config);
+        read_config(&mut dev, config);
     }
+    // The drivers, before the first device asks for one.
+    dev.install_drivers();
+    // INTx lines: the PCI functions' own.
+    taken.extend(dev.routes.iter().map(|r| (nomad::boot::RES_IRQ, r.gsi as u64, 1)));
+    dev.taken = taken;
     // The storage controllers start now: the root volume is behind them.
     let media = dev.start_media();
     srv_dev::fsread::hex_stage(b"dev: media drivers=XXXXXXXX.....", media as u64, 19);
@@ -754,6 +718,8 @@ mod spawn_worker {
     static DONE: Mutex<VecDeque<SpawnDone>> = Mutex::new(VecDeque::new());
     static WAKE: AtomicUsize = AtomicUsize::new(0);
     static LOOP_SENDER: AtomicUsize = AtomicUsize::new(0);
+    /// The re-walk's period in clock ticks; 0 — off.
+    static REWALK_TICKS: AtomicUsize = AtomicUsize::new(0);
 
     type Engine = SpawnEngine<RealCalls, RealKernel>;
 
@@ -784,7 +750,13 @@ mod spawn_worker {
         let engine = unsafe { &mut *(arg as *mut Engine) };
         let wake = CapHandle(WAKE.load(Ordering::Acquire));
         let sender = CapHandle(LOOP_SENDER.load(Ordering::Acquire));
+        let period = REWALK_TICKS.load(Ordering::Acquire);
+        let mut due = now().saturating_add(period);
         loop {
+            if period != 0 && now() >= due {
+                let _ = nomad::server::irq_notify(sender, srv_dev::serve::REWALK_LINE);
+                due = now().saturating_add(period);
+            }
             let job = JOBS.lock().pop_front();
             match job {
                 Some(job) => {
@@ -795,10 +767,20 @@ mod spawn_worker {
                     // completion after any word it serves.
                     let _ = nomad::server::irq_notify(sender, WORKER_LINE);
                 }
+                None if period != 0 => {
+                    let _ = nomad::sleep::sleep_wait_until(wake, CapKind::Owned, due);
+                }
                 None => {
                     let _ = nomad::sleep::sleep_wait(wake, CapKind::Owned);
                 }
             }
+        }
+    }
+
+    fn now() -> usize {
+        match nomad::time::time_now() {
+            SysResult::Ok(t) => t,
+            SysResult::Err(_) => 0,
         }
     }
 
@@ -829,8 +811,12 @@ mod spawn_worker {
         };
         LOOP_SENDER.store(sender, Ordering::Release);
         WAKE.store(wake, Ordering::Release);
+        if let SysResult::Ok(freq) = nomad::time::time_freq() {
+            let ticks = (freq as u64 / 1000).saturating_mul(dev.rewalk_ms());
+            REWALK_TICKS.store(ticks as usize, Ordering::Release);
+        }
 
-        let (auth, bar_frames, routes) = dev.engine_facts();
+        let (auth, routes) = dev.engine_facts();
         let mut fs = FsClient::new(
             RealCalls::new(br.pool_cap, br.as_cap),
             RealKernel::new(br.as_cap),
@@ -842,7 +828,6 @@ mod spawn_worker {
             fs,
             load: Box::new(RealLoad),
             auth,
-            bar_frames,
             routes,
             pool_cache: srv_dev::spawn::PoolCache::new(),
         }));

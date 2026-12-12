@@ -298,6 +298,28 @@ pub fn mem_map_range(
     )
 }
 
+/// [`mem_map_range`] pinned (`MAP_PIN`, see [`mem_map_pinned`]).
+pub fn mem_map_range_pinned(
+    frame: CapHandle,
+    frame_kind: CapKind,
+    aspace: CapHandle,
+    as_kind: CapKind,
+    va: usize,
+    rights: Rights,
+    first: usize,
+    pages: usize,
+) -> SysResult {
+    syscall6(
+        abi::SYS_MEM_MAP_RANGE,
+        frame.0,
+        frame_kind.to_arg() | as_kind.to_arg() << 8,
+        aspace.0,
+        va,
+        rights.bits() | abi::MAP_PIN,
+        (first & 0xFFFF_FFFF) | pages << 32,
+    )
+}
+
 /// `MEM_SLICE_AT` (2026-12-08): a REF confined to `[byte_off, byte_off +
 /// len)` of the cap's own window (page-aligned).
 pub fn mem_slice_at(frame: CapHandle, kind: CapKind, byte_off: usize, len: usize) -> SysResult {

@@ -52,6 +52,12 @@ pub const SOCK_DGRAM: i32 = 2;
 /// `SOCK_STREAM` (musl: 1) — the vocabulary word, refused until the
 /// TCP round.
 pub const SOCK_STREAM: i32 = 1;
+/// `SOCK_NONBLOCK` (musl: 0o4000) — the socket() flag bit: the born
+/// description carries `O_NONBLOCK` (B.2, 2026-12-12).
+pub const SOCK_NONBLOCK: i32 = 0o4000;
+/// `SOCK_CLOEXEC` (musl: 0o2000000) — the socket() flag bit: the born
+/// descriptor rides the per-fd CLOEXEC set.
+pub const SOCK_CLOEXEC: i32 = 0o2000000;
 
 /// `EMSGSIZE` (musl: 90) — the datagram-size word's errno.
 pub const EMSGSIZE: i32 = 90;
@@ -119,6 +125,43 @@ impl SockaddrIn {
         self.sin_addr.to_ne_bytes()
     }
 }
+
+/// musl's `struct addrinfo`, x86-64 (B.2, 2026-12-12) — the
+/// getaddrinfo answer row. The Rust side allocates the chain (one
+/// block per entry, the sockaddr its own block); freeaddrinfo walks
+/// and frees it.
+#[repr(C)]
+pub struct AddrInfo {
+    pub ai_flags: i32,
+    pub ai_family: i32,
+    pub ai_socktype: i32,
+    pub ai_protocol: i32,
+    pub ai_addrlen: u32,
+    pub ai_addr: *mut SockaddrIn,
+    pub ai_canonname: *mut u8,
+    pub ai_next: *mut AddrInfo,
+}
+
+/// `AI_PASSIVE` (musl 0x01): a NULL node answers the any address.
+pub const AI_PASSIVE: i32 = 0x01;
+/// `AI_CANONNAME` (musl 0x02): the first entry carries the name.
+pub const AI_CANONNAME: i32 = 0x02;
+/// `AI_NUMERICHOST` (musl 0x04): the node must parse numerically.
+pub const AI_NUMERICHOST: i32 = 0x04;
+/// `AI_NUMERICSERV` (musl 0x400): the service must parse numerically.
+pub const AI_NUMERICSERV: i32 = 0x400;
+
+/// The getaddrinfo refusal row (musl's EAI_* — returned directly,
+/// never through errno; EAI_SYSTEM rides errno alongside).
+pub const EAI_BADFLAGS: i32 = -1;
+pub const EAI_NONAME: i32 = -2;
+pub const EAI_AGAIN: i32 = -3;
+pub const EAI_FAIL: i32 = -4;
+pub const EAI_FAMILY: i32 = -6;
+pub const EAI_SOCKTYPE: i32 = -7;
+pub const EAI_SERVICE: i32 = -8;
+pub const EAI_MEMORY: i32 = -10;
+pub const EAI_SYSTEM: i32 = -11;
 
 /// The netsockabi plane, typed — one trait per wire word. The target
 /// rides [`crate::real`]'s `RealNet` (one `ClientSession` over the
@@ -191,6 +234,16 @@ pub trait NetPlane {
         Err(Errno::NoSys)
     }
 
+    /// The resolver: start an A lookup, the query's handle.
+    fn dns_start(&mut self, _name: &str) -> Result<u64, Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// The lookup's answer (`EAGAIN` while pending, `ENOENT` no such name).
+    fn dns_poll(&mut self, _handle: u64) -> Result<[u8; 4], Errno> {
+        Err(Errno::NoSys)
+    }
+
     /// `NS_OP_STREAM_STATE`: `(state, readable, writable)` — the
     /// connect/accept probes' own word.
     fn stream_state(&mut self, _handle: u64) -> Result<(u8, bool, bool), Errno> {
@@ -208,10 +261,15 @@ struct Sock {
     bound: u16,
     /// The listen word (bind()'s own door).
     listening: bool,
-    /// The stream word (the v3 wing): the lane is a TCP lane. Recorded
-    /// at socket(); not read yet (no TCP-specific path).
-    #[allow(dead_code)]
-    stream: bool,
+    /// The pending socket error (`SO_ERROR`'s row, B.2): a refused
+    /// dial or a dead connect probe lands here; the getsockopt read
+    /// takes and clears it. 0 = none.
+    so_error: i32,
+    /// The local half-close bits (shutdown's row — the wire has no
+    /// FIN word yet, so the refusal is the client's own: a SHUT_RD
+    /// lane reads EOF, a SHUT_WR lane sends EPIPE).
+    shut_rd: bool,
+    shut_wr: bool,
 }
 
 /// The socket table: the local slots `socket(2)` allocates (lazily —
@@ -220,6 +278,9 @@ struct Sock {
 pub struct SockTable {
     socks: BTreeMap<u64, Sock>,
     next: u64,
+    /// Shifts the ephemeral ports, so a program started again does not
+    /// dial from the port its last run used.
+    pub salt: u64,
 }
 
 /// The ephemeral port word's base (srv-net owns its own; the local
@@ -229,17 +290,26 @@ const EPHEMERAL_BASE: u16 = 49152;
 impl SockTable {
     /// The born table.
     pub fn new() -> Self {
-        SockTable { socks: BTreeMap::new(), next: 1 }
+        SockTable { socks: BTreeMap::new(), next: 1, salt: 0 }
     }
 
     /// `socket(2)`: the local slot id (the vocabulary gate is the
-    /// caller's — this table holds AF_INET slots, datagram or stream).
-    pub fn alloc(&mut self, stream: bool) -> u64 {
+    /// caller's — this table holds AF_INET slots; the fd description's
+    /// kind word carries datagram vs stream).
+    pub fn alloc(&mut self) -> u64 {
         let id = self.next;
         self.next += 1;
         self.socks.insert(
             id,
-            Sock { server_id: None, peer: None, bound: 0, listening: false, stream },
+            Sock {
+                server_id: None,
+                peer: None,
+                bound: 0,
+                listening: false,
+                so_error: 0,
+                shut_rd: false,
+                shut_wr: false,
+            },
         );
         id
     }
@@ -276,11 +346,10 @@ impl SockTable {
         Ok(())
     }
 
-    /// `bind(2)`: the listen word — the server's own door.
+    /// `bind(2)`: the listen word — the server's own door. Port 0
+    /// takes an ephemeral word (B.2 — POSIX's own assign rule).
     pub fn bind(&mut self, id: u64, port: u16, net: &mut dyn NetPlane) -> Result<(), Errno> {
-        if port == 0 {
-            return Err(Errno::InVal);
-        }
+        let port = if port == 0 { self.ephemeral(id) } else { port };
         let old = self.row(id)?.server_id;
         let handle = net.listen(port)?;
         if let Some(prev) = old {
@@ -305,6 +374,9 @@ impl SockTable {
             // the word (musl's ENOTCONN = 89).
             return Err(Errno::NoTConn);
         }
+        if row.shut_wr {
+            return Err(Errno::Pipe);
+        }
         net.send(handle, data)
     }
 
@@ -321,6 +393,9 @@ impl SockTable {
         net: &mut dyn NetPlane,
     ) -> Result<usize, Errno> {
         let row = self.socks.get_mut(&id).ok_or(Errno::BadF)?;
+        if row.shut_wr {
+            return Err(Errno::Pipe);
+        }
         let handle = match row.server_id {
             Some(h) => h,
             None => {
@@ -348,6 +423,9 @@ impl SockTable {
         let Some(handle) = row.server_id else {
             return Err(Errno::NoTConn); // ENOTCONN (89)
         };
+        if row.shut_rd {
+            return Ok((0, [0; 4], 0)); // the local EOF word
+        }
         net.recv(handle, out)
     }
 
@@ -381,8 +459,26 @@ impl SockTable {
         dst_port: u16,
         net: &mut dyn NetPlane,
     ) -> Result<(), Errno> {
-        let src_port = EPHEMERAL_BASE + (id as u16 % 16000);
-        let handle = net.stream_dial(src_port, dst, dst_port)?;
+        // Already dialed: a second connect must not open a second lane.
+        if let Some(handle) = self.row(id)?.server_id {
+            return Err(match net.stream_state(handle)?.0 {
+                stream_state::CONNECTING => Errno::Already,
+                stream_state::ESTABLISHED => Errno::IsConn,
+                _ => Errno::ConnRefused,
+            });
+        }
+        let src_port = self.ephemeral(id);
+        let handle = match net.stream_dial(src_port, dst, dst_port) {
+            Ok(h) => h,
+            Err(e) => {
+                // The refused dial lands in SO_ERROR's row too (the
+                // nonblocking connect's report word).
+                if let Some(row) = self.socks.get_mut(&id) {
+                    row.so_error = e.code();
+                }
+                return Err(e);
+            }
+        };
         let row = self.socks.get_mut(&id).ok_or(Errno::BadF)?;
         row.server_id = Some(handle);
         row.peer = Some((dst, dst_port));
@@ -394,7 +490,7 @@ impl SockTable {
     /// success word), `Ok(false)` = still connecting,
     /// `ECONNREFUSED` = the lane died. A lane-less slot refuses
     /// `ENOTCONN` (the probe before a connect).
-    pub fn stream_connected(&self, id: u64, net: &mut dyn NetPlane) -> Result<bool, Errno> {
+    pub fn stream_connected(&mut self, id: u64, net: &mut dyn NetPlane) -> Result<bool, Errno> {
         let row = self.row(id)?;
         let Some(handle) = row.server_id else {
             return Err(Errno::NoTConn);
@@ -402,21 +498,57 @@ impl SockTable {
         let (state, _r, _w) = net.stream_state(handle)?;
         match state {
             s if s == stream_state::ESTABLISHED => Ok(true),
-            s if s == stream_state::CLOSED => Err(Errno::ConnRefused),
+            s if s == stream_state::CLOSED => {
+                // The dead probe lands in SO_ERROR's row (B.2).
+                if let Some(row) = self.socks.get_mut(&id) {
+                    row.so_error = Errno::ConnRefused.code();
+                }
+                Err(Errno::ConnRefused)
+            }
             _ => Ok(false),
         }
     }
 
     /// `bind(2)` on a stream slot: the LOCAL word — the port lands in
     /// the row (the door's own word; the server round trip is the
-    /// listen's, never the bind's — POSIX's own flow).
+    /// listen's, never the bind's — POSIX's own flow). Port 0 takes an
+    /// ephemeral word (B.2), readable through getsockname.
     pub fn bind_port(&mut self, id: u64, port: u16) -> Result<(), Errno> {
-        if port == 0 {
-            return Err(Errno::InVal);
-        }
+        let port = if port == 0 { self.ephemeral(id) } else { port };
         let row = self.socks.get_mut(&id).ok_or(Errno::BadF)?;
         row.bound = port;
         Ok(())
+    }
+
+    /// The ephemeral port word: the salted slot hash in the dynamic
+    /// range (the same word the dials use).
+    fn ephemeral(&self, id: u64) -> u16 {
+        EPHEMERAL_BASE + (id.wrapping_add(self.salt) % 16000) as u16
+    }
+
+    /// `shutdown(2)` (B.2): the LOCAL half-close — the wire has no FIN
+    /// word yet, so the bits live in the row: a SHUT_RD lane reads EOF,
+    /// a SHUT_WR lane sends `EPIPE`. `how`: 0 read, 1 write, 2 both.
+    pub fn shutdown(&mut self, id: u64, how: i32) -> Result<(), Errno> {
+        let row = self.socks.get_mut(&id).ok_or(Errno::BadF)?;
+        match how {
+            0 => row.shut_rd = true,
+            1 => row.shut_wr = true,
+            2 => {
+                row.shut_rd = true;
+                row.shut_wr = true;
+            }
+            _ => return Err(Errno::InVal),
+        }
+        Ok(())
+    }
+
+    /// `getsockopt(SO_ERROR)` (B.2): take and clear the pending error.
+    pub fn take_error(&mut self, id: u64) -> Result<i32, Errno> {
+        let row = self.socks.get_mut(&id).ok_or(Errno::BadF)?;
+        let e = row.so_error;
+        row.so_error = 0;
+        Ok(e)
     }
 
     /// `listen(2)` on a stream slot: the TCP door's word — the port
@@ -452,7 +584,7 @@ impl SockTable {
             return Err(Errno::NoTConn);
         };
         let (lane, ip, port) = net.stream_accept(handle)?;
-        let slot = self.alloc(true);
+        let slot = self.alloc();
         let new_row = self.socks.get_mut(&slot).ok_or(Errno::BadF)?;
         new_row.server_id = Some(lane);
         new_row.peer = Some((ip, port));
@@ -472,6 +604,9 @@ impl SockTable {
         let Some(handle) = row.server_id else {
             return Err(Errno::NoTConn);
         };
+        if row.shut_wr {
+            return Err(Errno::Pipe);
+        }
         net.stream_send(handle, data)
     }
 
@@ -487,6 +622,9 @@ impl SockTable {
         let Some(handle) = row.server_id else {
             return Err(Errno::NoTConn);
         };
+        if row.shut_rd {
+            return Ok(0); // the local EOF word
+        }
         net.stream_recv(handle, out)
     }
 
@@ -578,7 +716,7 @@ mod tests {
     fn the_lazy_slot_and_the_first_send_word() {
         let mut t = SockTable::new();
         let mut net = FakeNet { pending: Vec::new(), dialed: 0 };
-        let s = t.alloc(false);
+        let s = t.alloc();
         let mut buf = [0u8; 64];
         // No lane yet: the recv word refuses ENOTCONN.
         assert_eq!(t.recv(s, &mut buf, &mut net), Err(Errno::NoTConn));
@@ -604,7 +742,7 @@ mod tests {
     fn the_bind_words() {
         let mut t = SockTable::new();
         let mut net = FakeNet { pending: Vec::new(), dialed: 0 };
-        let s = t.alloc(false);
+        let s = t.alloc();
         assert_eq!(t.bind(s, 0, &mut net), Err(Errno::InVal));
     }
 }

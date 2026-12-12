@@ -80,6 +80,9 @@ SUPPORT = [
     "src/__support/File/file.cpp",
     "src/__support/CPP/new.cpp",
     "src/__support/StringUtil/error_to_string.cpp",
+    "src/__support/wchar/mbrtowc.cpp", # the multibyte calls (with the overlay's character_converter)
+    "src/__support/wchar/wcrtomb.cpp",
+    "src/stdlib/rand_util.cpp",  # rand and srand share the seed
     "src/time/time_utils.cpp",  # gmtime, localtime, mktime share it
 ]
 
@@ -229,7 +232,7 @@ def compile_one(src, obj, flags):
 def assemble_posix(sdk):
     """The POSIX world for ported programs (`nomad-clang ... --posix`):
     libposix's headers and libposix.a (libposix + libmalloc's heap + the
-    bare-named wrappers of libposix/c/names.c). Native programs never
+    bare-named wrappers of libposix/c/*.c). Native programs never
     see it; libc itself stays ISO C."""
     subprocess.run(["cargo", "build", "--release", "-p", "mimoza-libposix-c",
                     "--target", "x86_64-unknown-none"], cwd=ROOT, check=True)
@@ -238,12 +241,15 @@ def assemble_posix(sdk):
                     ignore=shutil.ignore_patterns("README"))
     archive = sdk / "lib" / "libposix.a"
     shutil.copy(ROOT / "target" / "x86_64-unknown-none" / "release" / "libposix.a", archive)
-    names = OUT / "posix-names.o"
     driver = ROOT / "tools/toolchain/nomad-clang"
-    subprocess.run([sys.executable, str(driver), "compile", "--posix", "-std=c23", "-O2",
-                    "-Wall", "-Wextra", "-Werror", str(posix / "c" / "names.c"), "-o", str(names)],
-                   check=True, env={**os.environ, "NOMAD_SDK": str(sdk)})
-    subprocess.run(["zig", "ar", "rs", str(archive), str(names), str(OUT / "wayland-c.o")], check=True)
+    objects = []
+    for source in ("names", "net"):
+        obj = OUT / f"posix-{source}.o"
+        subprocess.run([sys.executable, str(driver), "compile", "--posix", "-std=c23", "-O2",
+                        "-Wall", "-Wextra", "-Werror", str(posix / "c" / f"{source}.c"), "-o", str(obj)],
+                       check=True, env={**os.environ, "NOMAD_SDK": str(sdk)})
+        objects.append(str(obj))
+    subprocess.run(["zig", "ar", "rs", str(archive), *objects, str(OUT / "wayland-c.o")], check=True)
 
 
 def assemble_sdk(sdk, inc, lib):

@@ -340,6 +340,12 @@ pub trait KernelSeam {
     fn media_grant(&mut self, _receiver_proc: u64) -> Result<Option<u64>, KernelError> {
         Ok(None)
     }
+    /// The `<grant service="dev"/>` grant: a sender of Dev's own door,
+    /// badge `DEV_BRAND_SERVICE`, as `ROLE_SERVICE`. `Ok(None)` when Dev
+    /// holds no mint of its door.
+    fn catalog_grant(&mut self, _receiver_proc: u64) -> Result<Option<u64>, KernelError> {
+        Ok(None)
+    }
     /// `IPC_CHANNEL_CREATE`: a fresh channel (badge 0 — the badges
     /// that matter are the *callers'*; the receive side's is
     /// discovery data). Returns the cap id.
@@ -420,6 +426,17 @@ pub trait KernelSeam {
         _aux: u64,
     ) -> Result<u64, KernelError> {
         Ok(0)
+    }
+    /// `RESOURCE_CLAIM`: registers a platform device's resource (`kind`
+    /// is `RES_*`; memory uncached) and returns Dev's own cap of it. The
+    /// default refuses — a seam without the authority.
+    fn resource_claim(&mut self, _kind: u64, _base: u64, _len: u64) -> Result<u64, KernelError> {
+        Err(KernelError(0))
+    }
+    /// `DEVICE_REGISTER`: Dev's own cap of PCI function `id`, by the ECAM
+    /// window's authority. A function registers once; the default refuses.
+    fn device_register(&mut self, _ecam_cap: u64, _id: u64) -> Result<u64, KernelError> {
+        Err(KernelError(0))
     }
     /// Cuts a sub-pool of `pages` page-equivalents from `parent`.
     /// Returns the pool cap id.
@@ -728,6 +745,9 @@ const TRANCHE_COPY_WINDOW: usize = 0x0000_5100_0000_0000;
 /// Dev's FS media sender (`ROLE_SERVICE`, badge `FS_MEDIA_BRAND`,
 /// granted by init; 0 = none): the source of every `<media/>` grant.
 pub static MEDIA_SENDER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The mint of Dev's own door (`ROLE_DOOR_MINT`; 0 = none): the source of
+/// every `<grant service="dev"/>`.
+pub static DOOR_MINT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub struct RealKernel {
     /// Dev's own AS cap (the tranche's `ROLE_SELF_AS` — a reference):
@@ -844,6 +864,27 @@ impl KernelSeam for RealKernel {
             role: tranche::ROLE_SERVICE,
             handle,
             badge: fs::FS_MEDIA_BRAND,
+            aux: 0,
+        });
+        Ok(Some(handle))
+    }
+
+    fn catalog_grant(&mut self, receiver_proc: u64) -> Result<Option<u64>, KernelError> {
+        let mint = DOOR_MINT.load(core::sync::atomic::Ordering::Relaxed);
+        if mint == 0 {
+            return Ok(None);
+        }
+        let handle = self.mint_into(
+            receiver_proc,
+            mint,
+            nomad::loader::rights_for_role(tranche::ROLE_SERVICE),
+            devabi::DEV_BRAND_SERVICE,
+        )?;
+        grant_log::push(grant_log::Entry {
+            receiver: receiver_proc,
+            role: tranche::ROLE_SERVICE,
+            handle,
+            badge: devabi::DEV_BRAND_SERVICE,
             aux: 0,
         });
         Ok(Some(handle))
@@ -1048,6 +1089,29 @@ impl KernelSeam for RealKernel {
             aux,
         });
         Ok(handle)
+    }
+
+    fn resource_claim(&mut self, kind: u64, base: u64, len: u64) -> Result<u64, KernelError> {
+        use nomad::boot::{RES_CACHE_UC, RES_IRQ, RES_MMIO, RES_R, RES_W};
+        let group = crate::spawn::loader_env::group();
+        let flags = match kind {
+            RES_IRQ => 0,
+            RES_MMIO => RES_R | RES_W | RES_CACHE_UC,
+            _ => RES_R | RES_W,
+        };
+        let (handle, group_kind) = (nomad::caps::handle_of(group), nomad::caps::kind_of(group));
+        match nomad::resources::claim(handle, group_kind, kind, base, len, flags) {
+            SysResult::Ok(h) => Ok(nomad::caps::owned_word(h)),
+            SysResult::Err(c) => Err(KernelError(c as u64)),
+        }
+    }
+
+    fn device_register(&mut self, ecam_cap: u64, id: u64) -> Result<u64, KernelError> {
+        let (handle, kind) = (nomad::caps::handle_of(ecam_cap), nomad::caps::kind_of(ecam_cap));
+        match nomad::dma::device_register(handle, kind, id as usize) {
+            SysResult::Ok(h) => Ok(nomad::caps::owned_word(h)),
+            SysResult::Err(c) => Err(KernelError(c as u64)),
+        }
     }
 
     fn pool_create(&mut self, parent: u64, _pages: u64) -> Result<u64, KernelError> {
@@ -1551,6 +1615,11 @@ pub(crate) mod fake {
         /// The claimed I/O-port windows: `(function, cap)` (the
         /// `ioport_grant` model).
         pub io_windows: Vec<(u64, u64)>,
+        /// The resources claimed: `(kind, base, length)`; the cap is
+        /// `0xC000_0000 + base`.
+        pub claims: Vec<(u64, u64, u64)>,
+        /// The functions `device_register` was called for.
+        pub registered: Vec<u64>,
         ep: u64,
         caps: u64,
         pools: u64,
@@ -1567,6 +1636,8 @@ pub(crate) mod fake {
                 fail_watch: false,
                 sub_refuse: Vec::new(),
                 io_windows: Vec::new(),
+                claims: Vec::new(),
+                registered: Vec::new(),
                 ep: 0xE000,
                 caps: 0x5000,
                 pools: 0x6000,
@@ -1607,6 +1678,18 @@ pub(crate) mod fake {
                 self.calls.push(Call::IoportGrant { receiver, function, cap, out: self.caps });
             }
             Ok(windows.len())
+        }
+
+        fn resource_claim(&mut self, kind: u64, base: u64, len: u64) -> Result<u64, KernelError> {
+            self.ok()?;
+            self.claims.push((kind, base, len));
+            Ok(0xC000_0000 + base)
+        }
+
+        fn device_register(&mut self, _ecam_cap: u64, id: u64) -> Result<u64, KernelError> {
+            self.ok()?;
+            self.registered.push(id);
+            Ok(0xD000_0000 + id)
         }
 
         fn platform_resource_grant(
