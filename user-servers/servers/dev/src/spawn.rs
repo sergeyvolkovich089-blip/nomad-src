@@ -776,6 +776,24 @@ fn install_segment(
 /// Dev holds that cover the function's decoded BAR spans, minted full
 /// after the config window; empty is the v2 shape (an ECAM-less
 /// spawner, or a device with no mappable BARs).
+/// The heap's own fund (`<memory pages>`, 7.10): `None` when the manifest
+/// states none (the DMA fund backs the heap). Cut like the DMA fund, from
+/// the cache first.
+fn cut_heap<K: KernelSeam>(
+    kernel: &mut K,
+    own_pool: u64,
+    pool_cache: &mut PoolCache,
+    pages: u32,
+) -> Result<Option<u64>, SpawnError> {
+    if pages == 0 {
+        return Ok(None);
+    }
+    match pool_cache.take_fund(kernel, pages as u64) {
+        Some(cap) => Ok(Some(cap)),
+        None => kernel.pool_create(own_pool, pages as u64).map(Some).map_err(SpawnError::Grant),
+    }
+}
+
 pub fn spawn_driver<K: KernelSeam>(
     kernel: &mut K,
     load: &mut dyn LoadSeam,
@@ -827,6 +845,14 @@ pub fn spawn_driver<K: KernelSeam>(
             .pool_create(own_pool, manifest.dma_pages as u64)
             .map_err(SpawnError::Grant)?,
     };
+    let heap_pool = match cut_heap(kernel, own_pool, pool_cache, manifest.memory_pages) {
+        Ok(heap) => heap,
+        Err(e) => {
+            pool_cache.put_purse(kernel, purse, purse_pages);
+            pool_cache.put_fund(kernel, driver_pool, manifest.dma_pages as u64);
+            return Err(e);
+        }
+    };
 
     // 3+. Загрузка и рождения — отдельной функцией: любой отказ ниже
     //     возвращает НЕТРОНУТЫЕ вырезы в кеш одним местом (частично
@@ -839,6 +865,7 @@ pub fn spawn_driver<K: KernelSeam>(
         irqc_cap,
         purse,
         driver_pool,
+        heap_pool,
         service_ep,
         manifest,
         irqs,
@@ -852,6 +879,9 @@ pub fn spawn_driver<K: KernelSeam>(
     if spawned.is_err() {
         pool_cache.put_purse(kernel, purse, purse_pages);
         pool_cache.put_fund(kernel, driver_pool, manifest.dma_pages as u64);
+        if let Some(heap) = heap_pool {
+            pool_cache.put_fund(kernel, heap, manifest.memory_pages as u64);
+        }
     }
     spawned
 }
@@ -890,6 +920,14 @@ pub fn spawn_platform_driver<K: KernelSeam>(
             .pool_create(own_pool, manifest.dma_pages as u64)
             .map_err(SpawnError::Grant)?,
     };
+    let heap_pool = match cut_heap(kernel, own_pool, pool_cache, manifest.memory_pages) {
+        Ok(heap) => heap,
+        Err(e) => {
+            pool_cache.put_purse(kernel, purse, purse_pages);
+            pool_cache.put_fund(kernel, driver_pool, manifest.dma_pages as u64);
+            return Err(e);
+        }
+    };
 
     let spawned = spawn_platform_loaded(
         kernel,
@@ -898,6 +936,7 @@ pub fn spawn_platform_driver<K: KernelSeam>(
         own_keeper,
         purse,
         driver_pool,
+        heap_pool,
         service_ep,
         fs_cap,
         exec_handle,
@@ -906,6 +945,9 @@ pub fn spawn_platform_driver<K: KernelSeam>(
     if spawned.is_err() {
         pool_cache.put_purse(kernel, purse, purse_pages);
         pool_cache.put_fund(kernel, driver_pool, manifest.dma_pages as u64);
+        if let Some(heap) = heap_pool {
+            pool_cache.put_fund(kernel, heap, manifest.memory_pages as u64);
+        }
     }
     spawned
 }
@@ -918,6 +960,7 @@ fn spawn_platform_loaded<K: KernelSeam>(
     own_keeper: u64,
     purse: u64,
     driver_pool: u64,
+    heap_pool: Option<u64>,
     service_ep: u64,
     fs_cap: u64,
     exec_handle: u64,
@@ -966,6 +1009,13 @@ fn spawn_platform_loaded<K: KernelSeam>(
                 .platform_resource_grant(proc_cap, role, r.cap, r.phys, aux)
                 .map_err(|e| grant_at(8, e))?;
         }
+        // The heap's own fund (`<memory pages>`), badged — after every
+        // positional grant.
+        if let Some(heap) = heap_pool {
+            kernel
+                .cap_mint(proc_cap, heap, rights::DELEGATE, nomad::tranche::POOL_BADGE_HEAP, 0)
+                .map_err(|e| grant_at(14, e))?;
+        }
         if own_keeper != 0 {
             kernel.keeper_set(proc_cap, own_keeper).map_err(|e| grant_at(9, e))?;
         }
@@ -995,6 +1045,7 @@ fn spawn_driver_loaded<K: KernelSeam>(
     irqc_cap: u64,
     purse: u64,
     driver_pool: u64,
+    heap_pool: Option<u64>,
     service_ep: u64,
     manifest: &Manifest,
     irqs: &[u32],
@@ -1048,6 +1099,7 @@ fn spawn_driver_loaded<K: KernelSeam>(
             service_ep,
             dev_cap,
             driver_pool,
+            heap_pool,
             irqc_cap,
             entry,
             stack_top,
@@ -1063,6 +1115,7 @@ fn spawn_driver_loaded<K: KernelSeam>(
             self_keeper: own_keeper,
             media: manifest.media,
             catalog: manifest.catalog,
+            timer: manifest.timer,
         },
     );
 
@@ -1156,6 +1209,16 @@ fn birthrights_and_start<K: KernelSeam>(
     if b.catalog && kernel.catalog_grant(b.proc_cap).map_err(|e| grant_at(12, e))?.is_none() {
         crate::fsread::hex_stage(b"dev: no catalog door XXXXXXXX...", b.function_id, 21);
     }
+    if b.timer && kernel.timer_grant(b.proc_cap).map_err(|e| grant_at(13, e))?.is_none() {
+        crate::fsread::hex_stage(b"dev: no timer door XXXXXXXX.....", b.function_id, 19);
+    }
+    // The heap's own fund (`<memory pages>`, 7.10), badged `POOL_BADGE_HEAP`
+    // so the driver's allocator tells it from the positional DMA fund.
+    if let Some(heap) = b.heap_pool {
+        kernel
+            .cap_mint(b.proc_cap, heap, rights::DELEGATE, nomad::tranche::POOL_BADGE_HEAP, 0)
+            .map_err(|e| grant_at(14, e))?;
+    }
 
     // The keeper designation — before the lift, exactly as the boot
     // path stamps the root onto every boot task: a keeperless child's
@@ -1182,6 +1245,8 @@ struct Birthrights<'a> {
     service_ep: u64,
     dev_cap: u64,
     driver_pool: u64,
+    /// The heap's own fund (`<memory pages>`; `None` — the DMA fund).
+    heap_pool: Option<u64>,
     irqc_cap: u64,
     entry: u64,
     stack_top: u64,
@@ -1201,6 +1266,8 @@ struct Birthrights<'a> {
     media: bool,
     /// The manifest's `<grant service="dev"/>`: convey Dev's catalog door.
     catalog: bool,
+    /// The manifest's `<grant service="timer"/>`: convey SRV.Timer's sender.
+    timer: bool,
 }
 
 #[cfg(test)]
@@ -1421,6 +1488,62 @@ mod tests {
             "arg = the first granted cap id (the birthright contract)"
         );
         assert_eq!(dialogue.len(), 14, "nothing else touched the kernel");
+    }
+
+    /// `<memory pages>` (7.10): a third cut — the heap's fund — granted
+    /// after every positional birthright, badged `POOL_BADGE_HEAP`.
+    #[test]
+    fn a_memory_fund_is_cut_apart_and_granted_badged() {
+        let mut kernel = FakeKernel::new();
+        let mut load = FakeLoad::new().ok(7, 0x1000, 0xA001, 0x11000);
+        let mut cache = PoolCache::new();
+        let mut m = manifest(&[32], 64);
+        m.memory_pages = 512;
+        spawn_driver(
+            &mut kernel,
+            &mut load,
+            PROC,
+            KEEPER,
+            OWN_POOL,
+            IRQC,
+            &m,
+            &[32],
+            FS,
+            5,
+            TEST_IMAGE_BYTES,
+            DEV,
+            &fn_info(),
+            None,
+            &[],
+            &mut cache,
+        )
+        .expect("the pipeline completes");
+        let pools: Vec<u64> = kernel
+            .calls
+            .iter()
+            .filter_map(|c| match c {
+                KCall::PoolCreate { pages, .. } => Some(*pages),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pools, [load_purse_pages(TEST_IMAGE_BYTES), 64, 512]);
+        let heap_cut = 0x6003;
+        let grants: Vec<&KCall> = kernel
+            .calls
+            .iter()
+            .filter(|c| matches!(c, KCall::CapMint { rights, .. } if *rights == rights::DELEGATE))
+            .collect();
+        assert_eq!(grants.len(), 2, "the DMA fund, then the heap's");
+        assert!(matches!(
+            grants[1],
+            KCall::CapMint { src, base, len: 0, .. } if *src == heap_cut && *base == nomad::tranche::POOL_BADGE_HEAP
+        ));
+        let pos = |want: &dyn Fn(&KCall) -> bool| kernel.calls.iter().position(|c| want(c)).unwrap();
+        assert!(
+            pos(&|c| matches!(c, KCall::CapMint { src, .. } if *src == heap_cut))
+                > pos(&|c| matches!(c, KCall::IrqCreate { .. })),
+            "after the positional grants"
+        );
     }
 
     #[test]

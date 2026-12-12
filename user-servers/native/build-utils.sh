@@ -34,19 +34,21 @@ compile "$here/utils/system.c" -o "$work/system.o"
 compile "$here/utils/proc.c" -o "$work/proc.o"
 compile "$here/utils/usr.c" -o "$work/usr.o"
 compile "$here/utils/disk.c" -o "$work/disk.o"
+compile "$here/utils/dev.c" -o "$work/dev.o"
 
-commands="ld catf cpf crd dlf mvf chn lvolfs date shut load tasks pst usr chpass salvol invol"
+commands="ld catf cpf crd dlf mvf chn lvolfs date shut load tasks pst usr chpass salvol invol devtree"
 for cmd in $commands; do
     entry=$cmd
     if [ "$cmd" = date ]; then
         entry=nomad_date
     fi
     compile -DNOMAD_UTILITY="$entry" "$here/utils/main.c" -o "$work/main.o"
-    "$driver" link "$work/main.o" "$work/files.o" "$work/system.o" "$work/proc.o" "$work/usr.o" "$work/disk.o" "$work/nm.o" "$work/pad.o" "$work/wire.o" "$work/console.o" "$work/gfx.o" \
+    "$driver" link "$work/main.o" "$work/files.o" "$work/system.o" "$work/proc.o" "$work/usr.o" "$work/disk.o" "$work/dev.o" "$work/nm.o" "$work/pad.o" "$work/wire.o" "$work/console.o" "$work/gfx.o" \
         -o "$work/$cmd"
     case $cmd in
         shut) ;; # srv-exec's manifest supports fs, net and timer; power is a platform grant.
         usr | chpass) printf '<app name="%s"><grant service="auth"/></app>\n' "$cmd" > "$work/$cmd.xml" ;;
+        devtree) printf '<app name="%s"><grant service="devices"/></app>\n' "$cmd" > "$work/$cmd.xml" ;;
         salvol | invol) printf '<app name="%s"><grant service="media"/></app>\n' "$cmd" > "$work/$cmd.xml" ;;
         date | load | tasks | pst) printf '<app name="%s"></app>\n' "$cmd" > "$work/$cmd.xml" ;;
         *) printf '<app name="%s"><grant service="fs"/></app>\n' "$cmd" > "$work/$cmd.xml" ;;

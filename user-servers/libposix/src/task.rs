@@ -187,12 +187,6 @@ pub const PLANE_RANDOM: u8 = 4;
 /// child with nothing open).
 pub const BIRTH_MAP_MARK: &str = "map";
 
-/// The fork marker's envp row name (the relay's own protocol word —
-/// the spawner bakes `LIBPOSIX_FORK_PID=<parent>` into the child's
-/// environment blob; the birth parses it, arms the latch, strips the
-/// row: a protocol row, never user data).
-pub const FORK_MARK_ENV: &str = "LIBPOSIX_FORK_PID";
-
 // -- the wait status encoding (musl's own row) ---------------------------
 
 /// `W_EXITCODE(code)` — the status word a dying child reports
@@ -272,11 +266,6 @@ pub struct SpawnRequest {
     /// carries it to the child under the `map` marker); the fake
     /// world ignores it (the actions are its own word).
     pub fd_map: Vec<FdRow>,
-    /// The fork marker word: `Some(parent pid)` = this spawn is a
-    /// **fork-child** (the spawner bakes the marker into the child's
-    /// birth words — the envp row here — so the child's first
-    /// `fork()` answers `0`); `None` = a plain `posix_spawn`.
-    pub fork: Option<u64>,
 }
 
 /// One conveyed descriptor row (the birth blob's fd section word,
@@ -769,7 +758,6 @@ mod tests {
                 SpawnAction::Close { fd: 9 },
             ],
             fd_map: vec![],
-            fork: Some(100),
         };
         let a = t.spawn(&req).unwrap();
         // The fake records the LAST spawn's request (its own word) —
@@ -843,7 +831,7 @@ mod tests {
     #[test]
     fn the_birth_blob_round_trips() {
         let argv = vec!["prog".to_string(), "-v".to_string()];
-        let envp = vec!["HOME=/".to_string(), "LIBPOSIX_FORK_PID=42".to_string()];
+        let envp = vec!["HOME=/".to_string(), "A=42".to_string()];
         let fds = vec![
             FdRow { fd: 3, handle: 17, flags: 0, kind: 0, plane: PLANE_FS, cursor: 120 },
             FdRow { fd: 1, handle: 0, flags: 2, kind: 3, plane: PLANE_CONSOLE, cursor: 0 },

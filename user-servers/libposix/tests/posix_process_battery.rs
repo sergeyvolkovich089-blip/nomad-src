@@ -263,33 +263,29 @@ fn world() -> World {
         thread: FakeThread::new(),
     };
     let mut state = Posix::with_planes(tree, NullConsole::default(), planes);
-    // fork's request takes the module word from argv[0] — a world without
-    // a cmdline honestly refuses ENOENT, so the fixture seeds one.
     state.set_cmdline(b"posixdemo\0");
     World { state, task: task_door, tree: probe }
 }
 
 /// The birth blob's adoption: the argv rows seed the cmdline, the envp
-/// rows the environment (the fork marker row strips, arming the
-/// one-shot latch), the fd rows adopt as open descriptors (the read
-/// works through the adopted handle).
+/// rows the environment (whole — no protocol rows any more), the fd
+/// rows adopt as open descriptors (the read works through the adopted
+/// handle).
 #[test]
 fn the_birth_blob_adoption() {
     let mut w = world();
-    // The blob: argv, envp (with the marker), fd rows — the sections
-    // closed by empty rows.
-    let blob = b"prog\0-v\0\0HOME=/\0LIBPOSIX_FORK_PID=77\0\0fd=3:17:0:0\0fd=4:18:1:0\0\0";
+    // The blob: argv, envp, fd rows — the sections closed by empty rows.
+    let blob = b"prog\0-v\0\0HOME=/\0\0fd=3:17:0:0\0fd=4:18:1:0\0\0";
     w.state.adopt_birth_blob(blob).unwrap();
-    // The marker stripped and the latch armed: the first fork answers 0.
-    let zero = w.state.fork().unwrap();
-    assert_eq!(zero, 0, "the one-shot child latch");
+    assert_eq!(w.state.environ().get("HOME"), Some("/"));
+    assert_eq!(w.state.fork(), Err(Errno::NoSys), "no fork in this world");
     // The fd rows adopted: reads work through the handles.
     let mut buf = [0u8; 4];
     let n = w.state.read(3, &mut buf).unwrap_or(0);
     assert_eq!((n, buf), (4, [b'x'; 4]), "the adopted fd reads");
 }
 
-/// The fd map the fork request builds (the fdmap round's word): the
+/// The fd map a spawn request builds (the fdmap round's word): the
 /// console trio rides as `Console` rows, every crossable open fd ≥ 3
 /// as an `Fs` row carrying the **DUP'd** handle (the tree's fresh
 /// alias — never the parent's own number), the CLOEXEC rows skip, and
@@ -301,8 +297,8 @@ fn the_fd_map_row() {
     let fd_cloexec = w.state.open("/b.txt", O_RDWR | O_CREAT | O_CLOEXEC).unwrap();
     let (pipe_r, _) = w.state.pipe().unwrap();
     assert_eq!((fd_plain, fd_cloexec, pipe_r), (3, 4, 5));
-    let pid = w.state.fork().unwrap();
-    assert_ne!(pid, 0); // the parent's word (no latch armed here)
+    let pid = w.state.posix_spawn("prog", &vec![String::from("prog")], &vec![], &vec![]).unwrap();
+    assert_ne!(pid, 0);
     let req = w.state.planes().task.last.borrow().clone().unwrap();
     let map = &req.fd_map;
     assert_eq!(map.len(), 4, "trio + one Fs row; CLOEXEC and pipe rows skip");

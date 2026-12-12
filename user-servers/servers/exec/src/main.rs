@@ -1762,6 +1762,11 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         .all(tranche::ROLE_SERVICE)
         .find(|e| e.badge == permabi::PM_NET_BRAND)
         .map_or(0, |e| e.handle);
+    // SRV.Dev's door for the apps' `devices` grants (the catalog, read-only).
+    let devices_door = tranche
+        .all(tranche::ROLE_SERVICE)
+        .find(|e| e.badge == permabi::PM_DEVICES_BRAND)
+        .map_or(0, |e| e.handle);
     let remote =
         perm_door.and_then(|d| RemoteGate::new(d, nomad::caps::handle_of(pool.handle as u64), as_cap));
     let local;
@@ -1796,7 +1801,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         // parks on (a notification arriving between requests queues on
         // it; one parked wait serves both kinds) — the dev server's
         // wiring. The watch itself is the kernel-gap round's.
-        authority: LaunchAuthority { keeper_start, service_ep: sender, death_ep: doorbell, auth_door, media_door, net_door },
+        authority: LaunchAuthority { keeper_start, service_ep: sender, death_ep: doorbell, auth_door, media_door, net_door, devices_door },
         // The verdict source: SRV.Perm's door when the birthright
         // conveys it, the compiled-in local gate otherwise.
         gate,

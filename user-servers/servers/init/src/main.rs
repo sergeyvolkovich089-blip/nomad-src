@@ -695,8 +695,13 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 ..service_grant(fs_door, fs::FS_MEDIA_BRAND, 0)
             });
             // The failure budget's decay clock — optional.
+            // Delegable: Dev also mints it onward to the drivers whose
+            // manifest says `<grant service="timer"/>` (7.11).
             if let Some(timer_door) = door_of(world, BootRole::Timer) {
-                push(&mut grants, &mut n, service_grant(timer_door, timerabi::TIMER_SERVICE_BRAND, 0));
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE,
+                    ..service_grant(timer_door, timerabi::TIMER_SERVICE_BRAND, 0)
+                });
             }
             // The platform providers Init spawned: the catalog serves
             // them next to the PCI functions (`rtc0`, `power0`).
@@ -924,6 +929,15 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 push(&mut grants, &mut n, Entry {
                     kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE,
                     ..service_grant(fs_door, permabi::PM_MEDIA_BRAND, 0)
+                });
+            }
+            // SRV.Dev's door, delegable: the apps' `devices` grants (the
+            // catalog, read-only — Dev refuses the viewer tag every
+            // acting word).
+            if let Some(dev_door) = door_of(world, BootRole::Dev) {
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE,
+                    ..service_grant(dev_door, permabi::PM_DEVICES_BRAND, 0)
                 });
             }
             // SRV.Net's door, delegable: the apps' `net` grants. Absent on

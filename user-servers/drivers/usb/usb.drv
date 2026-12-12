@@ -8,11 +8,13 @@
      <grant service="media"/>: SRV.Dev conveys the FS media lane (the only FS
      authority a driver can hold) — the stick's partitions arrive at
      SRV.FS through it.
-     The DMA fund also backs the driver's heap (rings, transfer
-     buffers, the per-device state): 8192 pages. -->
+     Two funds (PLAN 7.10): the DMA fund backs the DMA slabs alone (at
+     most 16 slabs of 64 pages, with the draws' bookkeeping), the heap
+     (the per-device state, session rings, names) has its own. -->
 <driver class="block" name="xhci" exec="usb.elf" rank="100">
   <match bus="pci" class="0c0330"/>
-  <dma pages="8192" bits="64"/>
+  <dma pages="2048" bits="64"/>
+  <memory pages="6144"/>
   <grant service="media"/>
   <!-- The Dev catalog door: the HID keyboards and mice are offered
        through it as an input provider. -->

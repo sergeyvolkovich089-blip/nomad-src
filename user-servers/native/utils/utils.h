@@ -20,5 +20,6 @@ int chpass(struct pad *out, int argc, char **argv);
 int salvol(struct pad *out, int argc, char **argv);
 int invol(struct pad *out, int argc, char **argv);
 int pst(struct pad *out, int argc, char **argv);
+int devtree(struct pad *out, int argc, char **argv);
 
 #endif

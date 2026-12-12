@@ -145,7 +145,7 @@ pub unsafe fn init_from_tranche(tranche: usize) -> bool {
     let Some(t) = nomad::tranche::Tranche::parse(page) else {
         return false;
     };
-    match (t.first(nomad::tranche::ROLE_POOL), t.first(nomad::tranche::ROLE_SELF_AS)) {
+    match (t.heap_pool(), t.first(nomad::tranche::ROLE_SELF_AS)) {
         (Some(pool), Some(aspace)) => init(
             nomad::caps::handle_of(pool.handle),
             nomad::caps::kind_of(pool.handle),

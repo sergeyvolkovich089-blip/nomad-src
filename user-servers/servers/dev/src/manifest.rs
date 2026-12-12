@@ -65,6 +65,13 @@
 //!   width (1, 2, 4 or 8), `value` the word (hex, ≤ `2·size`
 //!   nibbles). SRV.Dev runs it on the driver's death and on a planned
 //!   release, without re-entering the driver.
+//! * `memory` (≤ 1): `pages` — the heap's fund in 4 KiB pages, a pool
+//!   apart from `dma`'s (the driver's allocator draws from it, DMA
+//!   buffers from the DMA fund). Absent: one fund for both.
+//! * `drain` (≤ 1, no attributes): the driver speaks the DRAIN
+//!   handshake (`devabi::DEV_DRAIN_OP` → `DEV_DRAIN_DONE`). A planned
+//!   release drains only such a driver (bounded by
+//!   `dev.drain.deadline_ms`); any other is killed at once.
 //!
 //! Unknown elements, unknown attributes, missing attributes, stray
 //! text, duplicate singletons, malformed values and an empty rule set
@@ -286,6 +293,10 @@ pub struct Manifest {
     /// The engine's DMA addressable bits (16..=64): the constraints
     /// the driver's sessions build their arenas under.
     pub dma_bits: u8,
+    /// `<memory pages="N"/>` (7.10): the heap's own fund, apart from the
+    /// DMA one — granted as a second pool badged `POOL_BADGE_HEAP`. `0`
+    /// (absent): the DMA fund backs the heap too, as before.
+    pub memory_pages: u32,
     /// The abort program: MMIO stores the manager executes when the
     /// driver dies or is released (empty = nothing to stop).
     pub quiesce: Vec<QuiesceOp>,
@@ -297,6 +308,14 @@ pub struct Manifest {
     /// `<autostart/>`: Dev spawns this driver automatically at boot for
     /// every matching `Present` device without waiting for a client `CLAIM`.
     pub autostart: bool,
+    /// `<drain/>` (2026-12-12): the driver answers `DEV_DRAIN_OP` — it
+    /// quiesces on the word and says `DEV_DRAIN_DONE`. Only such a driver
+    /// gets the handshake before a release's kill; any other is killed at
+    /// once (waiting out a deadline for a word that never comes is waste).
+    pub drain: bool,
+    /// `<grant service="timer"/>`: the spawn conveys a sender of SRV.Timer
+    /// (`ROLE_SERVICE`, badge `TIMER_SERVICE_BRAND`).
+    pub timer: bool,
     /// `<grant service="dev"/>`: the spawn conveys a sender of Dev's own
     /// catalog door (`ROLE_SERVICE`, badge `DEV_BRAND_SERVICE`) — for a
     /// driver that also provides a class, as drv-usb provides `input`
@@ -325,7 +344,13 @@ pub enum Msi {
 /// The services a driver may be granted (`<grant service="…"/>`):
 /// the senders Dev itself holds and may convey. A closed list — an
 /// unknown name is a parse refusal.
-pub const GRANTABLE: &[&str] = &["dev", "media"];
+/// `timer` (7.11, 2026-12-12): SRV.Timer's sender — deadlines and sleeps
+/// for a driver's timeouts. The other services the plan named have no
+/// driver-facing plane yet: srv-log has no door (it drains the kernel's
+/// log ring), input and display drivers serve through the catalog
+/// (`PROVIDE`/`CLAIM_CLASS`) — their servers' client brands are not a
+/// driver's to hold.
+pub const GRANTABLE: &[&str] = &["dev", "media", "timer"];
 
 /// The manifest's IRQ claims resolved to GSI lines against the baked
 /// routing facts: a `line` claim passes through, a `route` claim
@@ -464,6 +489,9 @@ impl Manifest {
             let mut quiesce = Vec::new();
             let mut media = false;
             let mut autostart = false;
+            let mut drain = false;
+            let mut memory_pages = 0u32;
+            let mut timer = false;
             let mut catalog = false;
             let mut msi = Msi::Unstated;
             for child in doc.children(driver)? {
@@ -515,6 +543,16 @@ impl Manifest {
                             }
                         }
                     }
+                    "memory" => {
+                        check_keys(&doc, child, &["pages"])?;
+                        if memory_pages != 0 {
+                            return Err(ParseError("duplicate memory"));
+                        }
+                        memory_pages = parse_u32(doc.attr(child, "pages")?, 1 << 22)?;
+                        if memory_pages == 0 {
+                            return Err(ParseError("memory pages must be nonzero"));
+                        }
+                    }
                     "dma" => {
                         check_keys(&doc, child, &["pages", "bits"])?;
                         if dma.is_some() {
@@ -550,6 +588,7 @@ impl Manifest {
                         let flag = match doc.attr(child, "service")? {
                             b"dev" => &mut catalog,
                             b"media" => &mut media,
+                            b"timer" => &mut timer,
                             _ => return Err(ParseError("grant names an unknown service")),
                         };
                         if *flag {
@@ -563,6 +602,13 @@ impl Manifest {
                             return Err(ParseError("duplicate autostart"));
                         }
                         autostart = true;
+                    }
+                    "drain" => {
+                        check_keys(&doc, child, &[])?;
+                        if drain {
+                            return Err(ParseError("duplicate drain"));
+                        }
+                        drain = true;
                     }
                     _ => return Err(ParseError("unknown element")),
                 }
@@ -583,9 +629,12 @@ impl Manifest {
                 irqs,
                 dma_pages: dma.map(|(pages, _)| pages).unwrap_or(DMA_PAGES_DEFAULT),
                 dma_bits: dma.map(|(_, bits)| bits).unwrap_or(DMA_BITS_DEFAULT),
+                memory_pages,
                 quiesce,
                 media,
                 autostart,
+                drain,
+                timer,
                 catalog,
                 msi,
             })
@@ -1746,4 +1795,45 @@ mod tests {
             Err(ParseError("sidecar exceeds one page"))
         );
     }
+
+    #[test]
+    fn drain_is_declared_once_and_off_by_default() {
+        let base = |extra: &str| {
+            format!("<driver name=\"d\" exec=\"d.elf\"><match bus=\"pci\" id=\"1af4:1001\"/>{extra}</driver>")
+        };
+        assert!(!Manifest::parse(base("").as_bytes()).unwrap().drain);
+        assert!(Manifest::parse(base("<drain/>").as_bytes()).unwrap().drain);
+        assert!(Manifest::parse(base("<drain/><drain/>").as_bytes()).is_err());
+        assert!(Manifest::parse(base("<drain ms=\"5\"/>").as_bytes()).is_err());
+    }
+
+
+    #[test]
+    fn the_timer_is_a_grantable_service() {
+        let m = Manifest::parse(
+            b"<driver name=\"d\" exec=\"d.elf\"><match bus=\"pci\" id=\"1af4:1001\"/><grant service=\"timer\"/></driver>",
+        )
+        .unwrap();
+        assert!(m.timer && !m.catalog && !m.media);
+        assert!(GRANTABLE.contains(&"timer"));
+        assert!(Manifest::parse(
+            b"<driver name=\"d\" exec=\"d.elf\"><match bus=\"pci\" id=\"1af4:1001\"/><grant service=\"log\"/></driver>"
+        )
+        .is_err());
+    }
+
+
+    #[test]
+    fn memory_is_a_fund_apart_from_dma() {
+        let base = |extra: &str| {
+            format!("<driver name=\"d\" exec=\"d.elf\"><match bus=\"pci\" id=\"1af4:1001\"/>{extra}</driver>")
+        };
+        assert_eq!(Manifest::parse(base("").as_bytes()).unwrap().memory_pages, 0);
+        let m = Manifest::parse(base("<dma pages=\"64\"/><memory pages=\"512\"/>").as_bytes()).unwrap();
+        assert_eq!((m.dma_pages, m.memory_pages), (64, 512));
+        assert!(Manifest::parse(base("<memory pages=\"0\"/>").as_bytes()).is_err());
+        assert!(Manifest::parse(base("<memory/>").as_bytes()).is_err());
+        assert!(Manifest::parse(base("<memory pages=\"1\"/><memory pages=\"2\"/>").as_bytes()).is_err());
+    }
+
 }

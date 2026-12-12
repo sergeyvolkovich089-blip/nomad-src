@@ -219,7 +219,6 @@ impl TaskPlane for RecTask {
             envp: req.envp.clone(),
             actions: req.actions.clone(),
             fd_map: req.fd_map.clone(),
-            fork: req.fork,
         });
         Ok(pid)
     }

@@ -171,7 +171,11 @@ fn bring_up_tranche(tranche_va: usize) -> Option<Birthrights> {
             DEV_BRAND_FS => fs_cap = fs_cap.or(Some(entry.handle)),
             fs::FS_MEDIA_BRAND => srv_dev::transport::MEDIA_SENDER
                 .store(entry.handle, core::sync::atomic::Ordering::Relaxed),
-            TIMER_SERVICE_BRAND => timer_cap = timer_cap.or(Some(entry.handle)),
+            TIMER_SERVICE_BRAND => {
+                timer_cap = timer_cap.or(Some(entry.handle));
+                // Init grants it delegable: also the drivers' `timer` source.
+                srv_dev::transport::TIMER_SENDER.store(entry.handle, core::sync::atomic::Ordering::Relaxed);
+            }
             _ => {}
         }
     }

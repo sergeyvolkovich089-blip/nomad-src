@@ -108,8 +108,8 @@ impl Manifest {
 
     /// The declared services in dictionary order (`fs`, `net`,
     /// `timer`) — the birthright's grant order.
-    pub fn services(&self) -> [Option<&'static str>; 5] {
-        let mut out = [None; 5];
+    pub fn services(&self) -> [Option<&'static str>; 6] {
+        let mut out = [None; 6];
         let mut at = 0;
         for (word, bit) in [
             (permabi::SERVICE_FS, permabi::RIGHT_FS),
@@ -117,6 +117,7 @@ impl Manifest {
             (permabi::SERVICE_TIMER, permabi::RIGHT_TIMER),
             (permabi::SERVICE_AUTH, permabi::RIGHT_AUTH),
             (permabi::SERVICE_MEDIA, permabi::RIGHT_MEDIA),
+            (permabi::SERVICE_DEVICES, permabi::RIGHT_DEVICES),
         ] {
             if self.rights & bit != 0 {
                 out[at] = Some(word);
@@ -379,7 +380,7 @@ mod tests {
         assert_eq!(m.rights, permabi::RIGHT_FS | permabi::RIGHT_TIMER);
         assert_eq!(
             m.services(),
-            [Some(permabi::SERVICE_FS), Some(permabi::SERVICE_TIMER), None, None, None]
+            [Some(permabi::SERVICE_FS), Some(permabi::SERVICE_TIMER), None, None, None, None]
         );
         // No lib refs: the empty library set is the legal default.
         assert_eq!(m.lib_count, 0);

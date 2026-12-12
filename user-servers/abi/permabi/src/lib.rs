@@ -519,6 +519,21 @@ pub const fn media_app_brand(pid: u64) -> u64 {
     (u16::from_le_bytes(*b"fm") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
 }
 
+/// The `devices` service (2026-12-12): SRV.Dev's catalog, read-only
+/// (`ENUM`, `DESCRIBE`, `EVENTS`, `TREE` — the `devtree` utility). Like
+/// `media`, the manager holds the door from Init ([`PM_DEVICES_BRAND`])
+/// and mints each app its own badge ([`devices_app_brand`]); SRV.Dev
+/// reads the `dv` tag (`devabi::DEV_VIEWER_TAG`) and refuses every
+/// acting word.
+pub const SERVICE_DEVICES: &str = "devices";
+/// The brand of the SRV.Dev door Init grants the manager for `devices`.
+pub const PM_DEVICES_BRAND: u64 = u32::from_le_bytes(*b"dvpm") as u64;
+
+/// An app's own badge at SRV.Dev: the pid under the `dv` tag.
+pub const fn devices_app_brand(pid: u64) -> u64 {
+    (u16::from_le_bytes(*b"dv") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
 /// The brand of the net door Init grants the manager for `net`: the
 /// source of the grant where the launcher conveys none (a console launch
 /// spends that cap slot on the terminal's sender).
@@ -545,6 +560,8 @@ pub const RIGHT_TIMER: u64 = 4;
 pub const RIGHT_AUTH: u64 = 8;
 /// The dictionary's bit for `media`.
 pub const RIGHT_MEDIA: u64 = 16;
+/// The dictionary's bit for `devices`.
+pub const RIGHT_DEVICES: u64 = 32;
 
 /// The cap slot of a service's conveyance in the `LAUNCH` request
 /// (`fs` rides caps[0] — the reads' own authority; the two optional
@@ -567,6 +584,7 @@ pub fn service_right(service: &str) -> Option<u64> {
         SERVICE_TIMER => Some(RIGHT_TIMER),
         SERVICE_AUTH => Some(RIGHT_AUTH),
         SERVICE_MEDIA => Some(RIGHT_MEDIA),
+        SERVICE_DEVICES => Some(RIGHT_DEVICES),
         _ => None,
     }
 }

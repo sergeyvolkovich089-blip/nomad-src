@@ -655,7 +655,10 @@ extern "C" fn _start(tranche_va: usize, _: usize) -> ! {
     let page = unsafe { core::slice::from_raw_parts(tranche_va as *const u8, 4096) };
     let tranche = Tranche::parse(page).unwrap_or_else(|| fail("invalid birth page"));
     let first = |role| tranche.first(role).unwrap_or_else(|| fail("missing birthright"));
-    let pool = CapHandle(first(tranche::ROLE_POOL).handle as usize);
+    // Two pools when the manifest splits them (`<memory pages>`): the
+    // heap's and the DMA fund; one pool serves both otherwise.
+    let pool = CapHandle(tranche.heap_pool().unwrap_or_else(|| fail("missing birthright")).handle as usize);
+    let dma_fund = CapHandle(tranche.dma_pool().unwrap_or_else(|| fail("missing birthright")).handle as usize);
     let as_cap = CapHandle(first(tranche::ROLE_SELF_AS).handle as usize);
     // SAFETY: initialization is once at startup, before heap use.
     unsafe { *ALLOC.0.get() = Some(TalcCell::new(PoolHeap { pool, as_cap, top: HEAP_VA, end: None })) };
@@ -686,7 +689,7 @@ extern "C" fn _start(tranche_va: usize, _: usize) -> ! {
         Rights::READ.union(Rights::WRITE)), "xHCI BAR map");
     let device = CapHandle(first(tranche::ROLE_DEVICE).handle as usize);
     checked(dma::dma_attach_kind(device, CapKind::Ref), "attach xHCI DMA");
-    let slabs = dma_pool::DmaPool::new(pool.0 as u64, as_cap.0 as u64, device.0 as u64)
+    let slabs = dma_pool::DmaPool::new(dma_fund.0 as u64, as_cap.0 as u64, device.0 as u64)
         .unwrap_or_else(|code| fail(&alloc::format!("allocate xHCI DMA memory: {code}")));
     let dma = DeviceDma::new(
         DmaDeviceInfo::new(DmaDomainId::Direct, DmaCoherency::Coherent, DmaConstraints::new(u64::MAX)),

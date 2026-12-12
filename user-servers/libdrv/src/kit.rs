@@ -126,7 +126,7 @@ impl Kit {
             service_ep: tranche.first(ROLE_DOORBELL)?.handle,
             device: device?,
             irqs,
-            pool: tranche.first(ROLE_POOL)?.handle,
+            pool: tranche.dma_pool()?.handle,
             config: pick_config(&windows, device.as_ref().unwrap()),
             windows,
         })

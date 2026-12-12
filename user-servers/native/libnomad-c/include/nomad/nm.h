@@ -217,6 +217,62 @@ int nm_media_open(struct nm_session *s, uint64_t ring_va);
 int64_t nm_media_call(struct nm_session *s, uint64_t op, uint64_t a, uint64_t b, void *frame, size_t len,
                       uint64_t scratch_va, uint64_t out[2]);
 
+/* --- SRV.Dev's catalog, read-only (abi/devabi/src/lib.rs) -------------- *
+ * Apps whose manifest grants service "devices" are born with SRV.Dev's
+ * door under their own viewer badge ("dv" << 48 | pid). It answers ENUM,
+ * DESCRIBE, EVENTS and TREE; every acting word (claim, release, load)
+ * refuses. */
+
+#define NM_DEV_OP_TREE UINT64_C(11)
+#define NM_DEV_OK UINT64_C(0)
+#define NM_DEV_E_REFUSED UINT64_C(7)
+#define NM_DEV_E_NO_MEMORY UINT64_C(8)
+#define NM_DEV_TREE_MAGIC NM_TAG('M', 'Z', 'D', 'T')
+#define NM_DEV_TREE_VERSION UINT64_C(1)
+#define NM_DEV_TREE_ROOT UINT64_MAX
+#define NM_DEV_PROVIDER_BIT (UINT64_C(1) << 32)
+#define NM_DEV_NAME_LEN 16
+#define NM_DEV_STATE_PRESENT 0
+#define NM_DEV_STATE_RUNNING 1
+#define NM_DEV_STATE_DEAD 2
+#define NM_DEV_SOURCE_PCI 0
+#define NM_DEV_SOURCE_PLATFORM 1
+#define NM_DEV_SOURCE_VIRTUAL 2
+#define NM_DEV_CLASS_STREAM 1
+#define NM_DEV_CLASS_BLOCK 2
+#define NM_DEV_CLASS_NET 3
+#define NM_DEV_CLASS_RTC 4
+#define NM_DEV_CLASS_POWER 5
+#define NM_DEV_CLASS_INPUT 6
+
+struct nm_dev_tree_header {
+    uint64_t magic, version, count, total;
+};
+
+/* One node (80 bytes; devabi's DevTreeRecord). */
+struct nm_dev_tree_record {
+    uint64_t id;          /* ECAM id, platform id, or provider id */
+    uint64_t parent;      /* a bridge's ECAM id, or NM_DEV_TREE_ROOT */
+    uint64_t driver_task; /* 0: none running */
+    uint32_t class_code;  /* PCI class triple (0 off PCI) */
+    uint32_t serving_class;
+    uint16_t vendor, device, iface_version;
+    uint8_t state, source, secondary_bus, header_type;
+    uint8_t reserved[6];
+    char driver[NM_DEV_NAME_LEN]; /* NUL-padded */
+    char name[NM_DEV_NAME_LEN];   /* NUL-padded */
+};
+
+/* Connects over the tranche's viewer door. 0, or -1. */
+int nm_dev_open(struct nm_session *s, uint64_t ring_va);
+
+/* TREE: maps the answer page read-only at page_va (one page; unmap with
+ * nm_unmap(page_va, 4096)). Returns the status (NM_DEV_OK with *count
+ * records, *total in the catalog; an empty catalog maps nothing), or -1
+ * on a transport failure. */
+int64_t nm_dev_tree(struct nm_session *s, uint64_t page_va, const struct nm_dev_tree_header **head,
+                    const struct nm_dev_tree_record **records);
+
 #ifdef __cplusplus
 }
 #endif

@@ -54,6 +54,11 @@ pub const MAGIC: u64 = u64::from_le_bytes(*b"MZTRAN1\x00");
 pub const ROLE_SELF_AS: u64 = 1;
 /// The memory pool cap (`MEM_ALLOC` source).
 pub const ROLE_POOL: u64 = 2;
+/// The badge of a `ROLE_POOL` grant that funds the **heap** alone
+/// (`"heap"`; 2026-12-12, PLAN 7.10). A birthright may carry two pools:
+/// the DMA fund (badge 0, the positional one) and the heap's. Without a
+/// heap pool the one pool serves both, as before.
+pub const POOL_BADGE_HEAP: u64 = u32::from_le_bytes(*b"heap") as u64;
 /// The service channel's receiver side (the server waits here).
 pub const ROLE_DOORBELL: u64 = 3;
 /// An IRQ line cap (`IRQ_BIND` + `IRQ_ACK`).
@@ -222,6 +227,26 @@ impl<'a> Tranche<'a> {
         self.entries.iter().copied().find(|e| e.kind == role)
     }
 
+    /// The pool the heap draws from: the `POOL_BADGE_HEAP` one, else the
+    /// first pool.
+    pub fn heap_pool(&self) -> Option<Entry> {
+        self.entries
+            .iter()
+            .copied()
+            .find(|e| e.kind == ROLE_POOL && e.badge == POOL_BADGE_HEAP)
+            .or_else(|| self.first(ROLE_POOL))
+    }
+
+    /// The pool DMA memory draws from: the first pool that is not the
+    /// heap's (else the first pool).
+    pub fn dma_pool(&self) -> Option<Entry> {
+        self.entries
+            .iter()
+            .copied()
+            .find(|e| e.kind == ROLE_POOL && e.badge != POOL_BADGE_HEAP)
+            .or_else(|| self.first(ROLE_POOL))
+    }
+
     /// Every entry with the role (module windows, IRQ lines).
     pub fn all(&self, role: u64) -> impl Iterator<Item = Entry> + 'a {
         self.entries.iter().copied().filter(move |e| e.kind == role)
@@ -358,4 +383,20 @@ mod tests {
         assert!(encode(&mut page, &full).is_some());
         assert!(Tranche::parse(&page).unwrap().entries().len() == MAX_ENTRIES);
     }
+
+    #[test]
+    fn the_heap_and_dma_pools_are_told_apart_by_badge() {
+        let one = [Entry { kind: ROLE_POOL, handle: 7, badge: 0, aux: 0 }];
+        let t = Tranche { entries: &one };
+        assert_eq!(t.heap_pool().unwrap().handle, 7, "one pool serves both");
+        assert_eq!(t.dma_pool().unwrap().handle, 7);
+        let two = [
+            Entry { kind: ROLE_POOL, handle: 7, badge: 0, aux: 0 },
+            Entry { kind: ROLE_POOL, handle: 9, badge: POOL_BADGE_HEAP, aux: 0 },
+        ];
+        let t = Tranche { entries: &two };
+        assert_eq!(t.heap_pool().unwrap().handle, 9);
+        assert_eq!(t.dma_pool().unwrap().handle, 7);
+    }
+
 }

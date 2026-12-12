@@ -258,12 +258,10 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         let _ = posix_close(fd);
     }
 
-    // The process plane (v10): the fork relay's honest word — the
-    // pid IS the capability-slot index once the spawner server grows
-    // the pid reply word (the task module's SERVER GAP list); today
-    // the relay refuses ENOSYS and the probe logs the refusal, never
-    // a silent success. A fork-child (the marker baked into its
-    // birth) would take the `pid == 0` branch — the restart model.
+    // The process plane: `fork` answers ENOSYS (2026-12-12 — no
+    // address-space clone; `posix_spawn` is the process word), the
+    // probe logs the refusal. The branches below stay for a world
+    // that one day grows a real fork.
     // The v13 words: the child parks in `nanosleep` (the futex-deadline
     // kernel park), the parent's BLOCKING `waitpid` parks on its own
     // wake handle (the manager's death watch wakes it — the B

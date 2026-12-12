@@ -171,6 +171,14 @@ pub const DEV_OP_SUBSCRIBE: u64 = 9;
 /// ([`pltb`]); the reply's `result0` is how many devices came in. A
 /// repeat (the server restarted) brings in only what is new.
 pub const DEV_OP_PLATFORM: u64 = 10;
+/// `TREE` (2026-12-12): the whole catalog as a tree — PCI functions
+/// under the bridges whose secondary bus they sit on, platform devices
+/// and providers under the root — with the driver's name and task and
+/// the instance's name, as a repr(C) page ([`DevTreeHeader`] +
+/// [`DevTreeRecord`]s) in a read-only frame cap. Read-only like `ENUM`;
+/// the one catalog word a [viewer](dev_is_viewer) brand reaches besides
+/// `ENUM`, `DESCRIBE` and `EVENTS`. `key`/`aux` are reserved (zero).
+pub const DEV_OP_TREE: u64 = 11;
 
 // ---------------------------------------------------------------------------
 // The catalog plane: instances, selectors, names
@@ -615,6 +623,88 @@ pub struct DevInfoRecord {
 }
 
 // ---------------------------------------------------------------------------
+// The TREE page (2026-12-12): the catalog for people — `devtree`
+// ---------------------------------------------------------------------------
+
+/// The tree page's magic (`"MZDT"`).
+pub const DEV_TREE_MAGIC: u64 = u32::from_le_bytes(*b"MZDT") as u64;
+/// The tree page's layout version.
+pub const DEV_TREE_VERSION: u64 = 1;
+/// The most records one `TREE` reply carries (header + records fit a
+/// page; `total` in the header says how many there were).
+pub const DEV_TREE_MAX: usize = 48;
+/// A record's `parent` when it hangs off the root (bus 0, a bus no
+/// bridge leads to, a platform device, a provider).
+pub const DEV_TREE_ROOT: u64 = u64::MAX;
+/// The fixed name fields' width (NUL-padded, not NUL-terminated when
+/// full).
+pub const DEV_NAME_LEN: usize = 16;
+
+/// The `TREE` page's header.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevTreeHeader {
+    pub magic: u64,
+    pub version: u64,
+    /// How many [`DevTreeRecord`]s follow.
+    pub count: u64,
+    /// How many the catalog holds (`> count` — the page was too small).
+    pub total: u64,
+}
+
+/// One node of the tree. 80 bytes (pinned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevTreeRecord {
+    /// The catalog id: an ECAM id, a platform id, or a provider id
+    /// ([`DEV_PROVIDER_BIT`]).
+    pub id: u64,
+    /// The parent's catalog id (a bridge's ECAM id), or [`DEV_TREE_ROOT`].
+    pub parent: u64,
+    /// The driver's task id (`0` — none running).
+    pub driver_task: u64,
+    /// The PCI class-code triple (`0` off PCI).
+    pub class_code: u32,
+    /// The class the instance serves ([`DEV_CLASS_NONE`] — none).
+    pub serving_class: u32,
+    /// PCI vendor:device (`0:0` off PCI); a platform device's `_HID`
+    /// rides `id`'s own encoding.
+    pub vendor: u16,
+    pub device: u16,
+    pub iface_version: u16,
+    /// [`DEV_STATE_PRESENT`]/[`DEV_STATE_RUNNING`]/[`DEV_STATE_DEAD`].
+    pub state: u8,
+    /// [`DEV_SOURCE_PCI`]/[`DEV_SOURCE_PLATFORM`]/[`DEV_SOURCE_VIRTUAL`].
+    pub source: u8,
+    /// A bridge's secondary bus (`0` elsewhere).
+    pub secondary_bus: u8,
+    /// The PCI header type's low bits (0 endpoint, 1 bridge).
+    pub header_type: u8,
+    pub _reserved: [u8; 6],
+    /// The driver's manifest name (empty — none).
+    pub driver: [u8; DEV_NAME_LEN],
+    /// The instance's catalog name (`net0`, `input1`; empty — serves no
+    /// class).
+    pub name: [u8; DEV_NAME_LEN],
+}
+
+/// The tag of a catalog **viewer**'s badge (`"dv"` in the top 16 bits):
+/// the app manager mints each app holding the `devices` grant its own
+/// badge under it. Dev answers such a brand `ENUM`, `DESCRIBE`,
+/// `EVENTS` and `TREE` only — no claim, no release, no load.
+pub const DEV_VIEWER_TAG: u16 = u16::from_le_bytes(*b"dv");
+
+/// Whether `brand` is a catalog viewer's badge.
+pub const fn dev_is_viewer(brand: u64) -> bool {
+    (brand >> 48) as u16 == DEV_VIEWER_TAG
+}
+
+/// Whether a viewer brand may send `opcode` (the read-only words).
+pub const fn dev_viewer_may(opcode: u64) -> bool {
+    matches!(opcode, DEV_OP_ENUM | DEV_OP_DESCRIBE | DEV_OP_EVENTS | DEV_OP_TREE)
+}
+
+// ---------------------------------------------------------------------------
 // The EVENTS ledger (the cold supervision plane: repr(C) in a frame
 // grant — one page for the whole ledger, never a page per call)
 // ---------------------------------------------------------------------------
@@ -841,6 +931,7 @@ impl Request {
                 | DEV_OP_DESCRIBE
                 | DEV_OP_SUBSCRIBE
                 | DEV_OP_PLATFORM
+                | DEV_OP_TREE
         )
     }
 
@@ -945,6 +1036,12 @@ impl Reply {
         Self { tag, status: DEV_OK, result0: count, result1: next_seq, out_cap: page_cap }
     }
 
+    /// The `TREE` success reply: `count` records in the page, `total`
+    /// in the catalog, the page's frame cap riding `out_cap`.
+    pub const fn tree(tag: u64, count: u64, total: u64, page_cap: u64) -> Self {
+        Self { tag, status: DEV_OK, result0: count, result1: total, out_cap: page_cap }
+    }
+
     /// The `SUBSCRIBE` success reply: `count` live subscribers (this
     /// one included), `next_seq` the caller's first `since`.
     pub const fn subscribed(tag: u64, count: u64, next_seq: u64) -> Self {
@@ -1025,6 +1122,13 @@ const _: () = assert!(core::mem::size_of::<DevInfoRecord>() == 40);
 const _: () = assert!(
     core::mem::size_of::<DevEnumHeader>()
         + DEV_ENUM_MAX * core::mem::size_of::<DevInfoRecord>()
+        <= 4096
+);
+const _: () = assert!(core::mem::size_of::<DevTreeHeader>() == 32);
+const _: () = assert!(core::mem::size_of::<DevTreeRecord>() == 80);
+const _: () = assert!(
+    core::mem::size_of::<DevTreeHeader>()
+        + DEV_TREE_MAX * core::mem::size_of::<DevTreeRecord>()
         <= 4096
 );
 const _: () = assert!(core::mem::size_of::<DevEventsHeader>() == 32);

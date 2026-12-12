@@ -1,14 +1,13 @@
-//! The fork battery — the v10 round's own words: the pid discipline
-//! (the fork answers the capability-slot index words — unique, dense,
-//! never 0), the one-shot child latch (the `LIBPOSIX_FORK_PID`
-//! marker row: the birth strips it, the first `fork()` answers `0`),
-//! the whole fork request (argv from the cmdline blob, envp from the
-//! environ store, the fd row as `Dup` actions with the CLOEXEC rows
-//! skipped — both bits live since this round), the respawn relay
-//! (the exec'd image keeps the ORIGINAL pid: the death watch is
-//! keyed on it and survives the swap), the waitpid row with the
-//! SIGCHLD enqueue, and the kill/probe words — every seam the
-//! library's own fake task plane drives.
+//! The spawn battery (was the fork battery until 2026-12-12, when the
+//! fork relay left: `fork()` answers `ENOSYS` — no address-space clone
+//! exists, and a restart from `argv[0]` is not a fork). What stays is
+//! the process plane every POSIX box needs: the pid discipline (the
+//! spawn answers the capability-slot index words — unique, dense,
+//! never 0), the compiled fd map (every inherited Fs handle DUP'd, the
+//! CLOEXEC rows skipped, the in-process pipes skipped), the alias
+//! ledger's reap, the execve respawn relay (the exec'd image keeps the
+//! ORIGINAL pid), the waitpid row with the SIGCHLD enqueue, and the
+//! kill/probe words.
 
 use devabi::DevInfoRecord;
 use mimoza_libposix::signal::{SIGCHLD, SIGKILL};
@@ -249,11 +248,14 @@ fn world() -> World {
         thread: mimoza_libposix::thread::FakeThread::new(),
     };
     let mut state = Posix::with_planes(TreeVfs(Rc::clone(&tree)), NullConsole::default(), planes);
-    // fork's request takes the module word from argv[0] (the composition
-    // root's discipline) — a world without a cmdline honestly refuses
-    // ENOENT, so the fixture seeds one; the relay tests re-seed their own.
     state.set_cmdline(b"posixdemo\0");
     World { state, task, refuse, refuse_spawn, tree }
+}
+
+/// One child: `posix_spawn` of the module `prog`, no file actions (the
+/// inheritable view rides the compiled map — POSIX's default).
+fn spawn(w: &mut World) -> u64 {
+    w.state.posix_spawn("prog", &vec![String::from("prog")], &vec![], &vec![]).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -264,8 +266,8 @@ fn world() -> World {
 #[test]
 fn the_pid_is_the_slot_word() {
     let mut w = world();
-    let a = w.state.fork().unwrap();
-    let b = w.state.fork().unwrap();
+    let a = spawn(&mut w);
+    let b = spawn(&mut w);
     assert_ne!(a, b);
     assert!(a >= 64 && b > a); // the fake's slot cursor: never 0, dense
     // The probe word: both pids are live children.
@@ -277,68 +279,44 @@ fn the_pid_is_the_slot_word() {
     assert_eq!(w.state.getpid(), 4242);
 }
 
-/// The child latch: a fork-child's birth marker arms the one-shot
-/// word — the FIRST `fork()` answers `0` (the restart model's child
-/// word), the SECOND is the real relay (the request's marker word =
-/// this process's own pid).
+/// `fork()` is refused honestly (2026-12-12): `ENOSYS`, and nothing is
+/// launched — no restart of `argv[0]` dressed up as a fork. A
+/// `LIBPOSIX_FORK_PID` row in the environment is plain user data now.
 #[test]
-fn the_child_latch_word() {
+fn fork_refuses_enosys_and_launches_nothing() {
     let mut w = world();
-    w.state.set_cmdline(b"posixdemo\0-v\0"); // the module word the relay needs
-    w.state.set_fork_mark(77);
-    assert_eq!(w.state.fork().unwrap(), 0); // the child word, once
-    // The next fork is the real relay: the pid word and the marker.
-    let pid = w.state.fork().unwrap();
-    assert!(pid >= 64);
-    let req = w.task.borrow().last_request.clone().unwrap();
-    assert_eq!(req.fork, Some(4242)); // the parent of the grandchild
+    w.state.seed_environ(b"HOME=/\0LIBPOSIX_FORK_PID=4242\0");
+    assert_eq!(w.state.fork(), Err(Errno::NoSys));
+    assert_eq!(w.state.fork(), Err(Errno::NoSys), "no one-shot child word either");
+    assert!(w.task.borrow().last_request.is_none(), "nothing launched");
+    assert_eq!(w.state.environ().get("LIBPOSIX_FORK_PID"), Some("4242"));
 }
 
-/// The marker row through the environment: the seeding strips it and
-/// arms the latch; the rest of the environment rides untouched.
+/// The whole spawn request: the module, the argv and envp rows as
+/// given, no file actions, and the compiled fd map of the inheritable
+/// view — the console trio, every CROSSABLE open fd ≥ 3 (the pipes are
+/// in-process: the map skips them, never pretends) — every inherited Fs
+/// handle DUP'd (a fresh alias, never the parent's own number).
 #[test]
-fn the_marker_through_the_environment() {
+fn the_spawn_request_whole() {
     let mut w = world();
-    w.state.seed_environ(b"HOME=/\0LIBPOSIX_FORK_PID=4242\0PATH=/bin\0");
-    assert_eq!(w.state.fork().unwrap(), 0); // the marker armed the latch
-    // The protocol row is stripped — never user data.
-    assert_eq!(w.state.environ().get("LIBPOSIX_FORK_PID"), None);
-    assert_eq!(w.state.environ().get("HOME"), Some("/"));
-    assert_eq!(w.state.environ().get("PATH"), Some("/bin"));
-}
-
-/// The whole fork request: the module word from argv[0], the argv
-/// row from the cmdline blob, the envp rows from the store, the fd
-/// row as `Dup` actions — the stdio trio always, every CROSSABLE open
-/// fd ≥ 3 (the pipes are in-process: they ride neither word, the
-/// fdmap round's honest skip) — and the compiled fd map with the same
-/// rows (every inherited Fs handle DUP'd — a fresh alias, never the
-/// parent's own number).
-#[test]
-fn the_fork_request_whole() {
-    let mut w = world();
-    w.state.set_cmdline(b"posixdemo\0-v\0--x\0");
-    w.state.seed_environ(b"HOME=/\0A=1\0");
     assert_eq!(w.state.open("/", O_RDONLY | O_DIRECTORY).unwrap(), 3);
     let (r, _) = w.state.pipe().unwrap();
     assert_eq!(r, 4);
-    let pid = w.state.fork().unwrap();
+    let pid = w
+        .state
+        .posix_spawn(
+            "posixdemo",
+            &vec![String::from("posixdemo"), String::from("-v")],
+            &vec![String::from("HOME=/"), String::from("A=1")],
+            &vec![],
+        )
+        .unwrap();
     let req = w.task.borrow().last_request.clone().unwrap();
-    assert_eq!(req.module, "posixdemo"); // argv[0] IS the module word
-    assert_eq!(req.argv, vec!["posixdemo", "-v", "--x"]);
+    assert_eq!(req.module, "posixdemo");
+    assert_eq!(req.argv, vec!["posixdemo", "-v"]);
     assert_eq!(req.envp, vec!["HOME=/", "A=1"]);
-    assert_eq!(req.fork, Some(4242));
-    assert_eq!(
-        req.actions,
-        vec![
-            SpawnAction::Dup { fd: 0, new: 0 },
-            SpawnAction::Dup { fd: 1, new: 1 },
-            SpawnAction::Dup { fd: 2, new: 2 },
-            SpawnAction::Dup { fd: 3, new: 3 },
-            // The pipe rows (4/5) are in-process: no Dup action — the
-            // child cannot have them, neither word pretends it can.
-        ]
-    );
+    assert!(req.actions.is_empty());
     // The compiled map: the console trio as Console rows, the root
     // dir as an Fs row carrying the DUP'd handle (the tree's fresh
     // alias 101 — never the parent's own 1).
@@ -357,7 +335,7 @@ fn the_fork_request_whole() {
 
 /// The CLOEXEC filter — both bits live since the exec round: the
 /// `F_SETFD` bit, the open-time `O_CLOEXEC`, and `F_DUPFD_CLOEXEC`'s
-/// new row all leave BOTH the fork/exec words; the trio always rides.
+/// new row all leave the child's map; the trio always rides.
 #[test]
 fn the_cloexec_filter() {
     let mut w = world();
@@ -372,19 +350,9 @@ fn the_cloexec_filter() {
     // A CLOEXEC dup: the new row carries the bit.
     assert_eq!(w.state.fcntl(c, F_DUPFD_CLOEXEC, 9).unwrap(), 9);
     assert_eq!(w.state.fcntl(9, F_GETFD, 0).unwrap(), FD_CLOEXEC);
-    w.state.fork().unwrap();
+    spawn(&mut w);
     let req = w.task.borrow().last_request.clone().unwrap();
-    assert_eq!(
-        req.actions,
-        vec![
-            SpawnAction::Dup { fd: 0, new: 0 },
-            SpawnAction::Dup { fd: 1, new: 1 },
-            SpawnAction::Dup { fd: 2, new: 2 },
-            SpawnAction::Dup { fd: 5, new: 5 }, // c lives; a (F_SETFD) and b (O_CLOEXEC) skipped
-        ]
-    );
-    // The dup 9 (CLOEXEC) is skipped too — fd 9 was never conveyed.
-    assert!(!req.actions.contains(&SpawnAction::Dup { fd: 9, new: 9 }));
+    // c lives; a (F_SETFD), b (O_CLOEXEC) and the dup 9 (CLOEXEC) skipped.
     // The map's own word: the trio + the one surviving Fs row, its
     // handle the DUP'd alias — never the parent's own 2.
     assert_eq!(req.fd_map.len(), 4);
@@ -402,7 +370,7 @@ fn the_reaped_child_s_aliases_close() {
     let mut w = world();
     let fd = w.state.open("/a", O_RDONLY).unwrap();
     assert_eq!(fd, 3);
-    let kid = w.state.fork().unwrap();
+    let kid = spawn(&mut w);
     // The DUP'd alias (101) exists, and nothing has closed yet.
     assert!(w.tree.borrow().closed.is_empty());
     w.task.borrow_mut().die(kid, 4);
@@ -484,11 +452,11 @@ fn the_execve_passes_handles_whole_and_rolls_back_opens() {
 
 /// The respawn relay: the exec'd image keeps the ORIGINAL pid — the
 /// row's status resets, the replacement's death reaps under the
-/// same pid the parent's `fork` answered.
+/// same pid the parent's `posix_spawn` answered.
 #[test]
 fn the_respawn_relay() {
     let mut w = world();
-    let kid = w.state.fork().unwrap();
+    let kid = spawn(&mut w);
     assert!(w.state.waitpid(kid, true).unwrap().is_none()); // lives
     // The respawn word: the module swap under the SAME pid.
     w.task
@@ -513,8 +481,8 @@ fn the_respawn_relay() {
 #[test]
 fn the_waitpid_row_and_sigchld() {
     let mut w = world();
-    let a = w.state.fork().unwrap();
-    let b = w.state.fork().unwrap();
+    let a = spawn(&mut w);
+    let b = spawn(&mut w);
     w.task.borrow_mut().die(a, 3);
     let word = w.state.waitpid(a, true).unwrap().unwrap();
     assert_eq!(word.status, w_exit(3));
@@ -536,7 +504,7 @@ fn the_waitpid_row_and_sigchld() {
 #[test]
 fn the_kill_words() {
     let mut w = world();
-    let kid = w.state.fork().unwrap();
+    let kid = spawn(&mut w);
     assert!(w.state.kill(kid as i64, 0).is_ok()); // the probe
     assert!(w.state.kill(kid as i64, SIGKILL).is_ok()); // the lever
     assert_eq!(w.state.kill(-1, 0), Err(Errno::InVal)); // no process groups
@@ -581,6 +549,6 @@ fn the_execve_shape_words() {
 #[test]
 fn the_wnohang_dry_word() {
     let mut w = world();
-    let kid = w.state.fork().unwrap();
+    let kid = spawn(&mut w);
     assert!(w.state.waitpid(kid, true).unwrap().is_none());
 }

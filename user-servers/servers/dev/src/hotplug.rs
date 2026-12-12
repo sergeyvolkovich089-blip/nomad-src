@@ -45,6 +45,17 @@ pub fn walk<W: ConfigWindow>(window: &W, buses: impl Iterator<Item = u8>, last: 
     found
 }
 
+/// Every bridge's `(ECAM id, secondary bus)` among `known` — the
+/// catalog tree's edges (`DEV_OP_TREE`).
+pub fn secondaries<W: ConfigWindow>(window: &W, known: &[FunctionInfo]) -> Vec<(u64, u8)> {
+    known
+        .iter()
+        .filter(|b| b.header_type & 0x7F == 1)
+        .map(|b| (b.ecam_id(), secondary(window, b)))
+        .filter(|&(_, bus)| bus != 0)
+        .collect()
+}
+
 fn secondary<W: ConfigWindow>(window: &W, bridge: &FunctionInfo) -> u8 {
     (window.read32(bridge.bus, bridge.device, bridge.function, 0x18) >> 8) as u8
 }

@@ -46,11 +46,9 @@
 //! `posix_spawn` request with its file actions, and the level-0
 //! conf words (`sysconf`/`pathconf`/`uname`/rlimits) — each with
 //! its own honest refusals spelled in the module that owns it.
-//! The v10 round grew the **fork/exec relay** (the task module's own
-//! design): `fork` — the spawn of a fork-child of the same module
-//! with the fd row conveyed as `Dup` actions (the one-shot
-//! child-latch armed from the `LIBPOSIX_FORK_PID` marker row),
-//! `execve` — the respawn relay (the new image under the SAME pid,
+//! The v10 round grew the **exec relay** (the task module's own
+//! design; the fork half was dropped 2026-12-12 — `fork` answers
+//! `ENOSYS`, no address-space clone exists): `execve` — the respawn relay (the new image under the SAME pid,
 //! then `_exit(0)`; the death watch keyed on the pid survives the
 //! swap), and the pid word itself is the capability-slot index (the
 //! task module's own discipline — one number, the spawner's and the
@@ -244,11 +242,6 @@ pub struct Posix<V: Vfs, C: Console, P: Planes> {
     /// fds do not share it, `close` drops it). The open-time `O_CLOEXEC`
     /// bit lands here too; the fork/exec actions builders read it.
     cloexec: BTreeSet<i32>,
-    /// The fork latch: `Some(parent pid)` while THIS process is a
-    /// fork-child whose first `fork()` must answer `0` (the restart
-    /// model's own word — armed from the envp marker row at birth,
-    /// spent once).
-    fork_latch: Option<u64>,
     /// The alarm's deadline (nanoseconds on the clock's own scale;
     /// `None` = disarmed).
     alarm_at: Option<u64>,
@@ -303,7 +296,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             children: BTreeSet::new(),
             child_aliases: BTreeMap::new(),
             cloexec: BTreeSet::new(),
-            fork_latch: None,
             alarm_at: None,
             umask: 0o022,
             mem: MemCore::default_arena(),
@@ -367,22 +359,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// Seeds the environment block from a C-style blob (the
     /// composition root's envp word — NUL-separated `NAME=VALUE`
-    /// pairs). A fork-child's blob carries the relay's marker row
-    /// (`LIBPOSIX_FORK_PID=<parent>`, the task module's protocol
-    /// word): the seeding parses and strips it, arming the one-shot
-    /// `fork()` latch (a protocol row, never user data).
+    /// pairs), whole.
     pub fn seed_environ(&mut self, blob: &[u8]) {
         self.environ = Environ::from_blob(blob);
-        if let Some(parent) = self.environ.take_fork_mark() {
-            self.fork_latch = Some(parent);
-        }
-    }
-
-    /// Arms the fork latch directly (the birth's own word for a
-    /// composition root that knows the parent outside the envp blob —
-    /// the battery's path). One-shot: the first `fork()` answers `0`.
-    pub fn set_fork_mark(&mut self, parent: u64) {
-        self.fork_latch = Some(parent);
     }
 
     // -- the namespace router -------------------------------------------
@@ -3045,7 +3024,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             envp: Vec::new(),
             actions: Vec::new(),
             fd_map,
-            fork: None,
         };
         self.launch_child(req, aliases)
     }
@@ -3070,7 +3048,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             envp: envp.to_vec(),
             actions: actions.to_vec(),
             fd_map,
-            fork: None,
         };
         self.launch_child(req, aliases)
     }
@@ -3092,7 +3069,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 plane: crate::task::PLANE_CONSOLE,
                 cursor: 0,
             }).collect(),
-            fork: None,
         };
         let pid = self.planes.task().spawn_terminal(&req, sender, pad)?;
         self.children.insert(pid);
@@ -3332,69 +3308,15 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     // -- the fork/exec relay (v10) ---------------------------------------
 
-    /// `fork(2)` — the relay (the task module's design): a
-    /// fork-child of the same module image over the spawner's
-    /// `PM_OP_LAUNCH` plane, this process's argv/envp preserved, the
-    /// open fds conveyed as `Dup` actions for the fake world AND as
-    /// the compiled, DUP'd fd map for the real one (the CLOEXEC rows
-    /// skipped in both words). The answer is the **pid: the index of
-    /// the capability slot the child's TCB-IPC lever landed in** (the
-    /// task module's own discipline — the pid table IS the capability
-    /// table).
-    ///
-    /// The child word: THIS process's own first `fork()` (the
-    /// one-shot latch the birth marker armed) answers `0` — the
-    /// restart model's honest deviation spelled in the task module
-    /// (no AS-clone verb exists: the child restarts from the image
-    /// entry, never from the fork call site).
+    /// `fork(2)`: `ENOSYS`, honestly (2026-12-12). The kernel has no
+    /// address-space clone (no COW `fork` — ROADMAP §2), and the old
+    /// relay (a fresh start of `argv[0]` whose first `fork()` answered
+    /// `0`) ran the child from the image entry, not from the fork call:
+    /// a program that relies on fork's semantics would silently
+    /// misbehave. `posix_spawn` (with its file actions and the compiled
+    /// fd map) is the process word; `vfork`+`exec` callers should use it.
     pub fn fork(&mut self) -> Result<u64, Errno> {
-        if self.fork_latch.is_some() {
-            self.fork_latch = None; // spent — once, the child word
-            return Ok(0);
-        }
-        let (req, aliases) = self.fork_request()?;
-        self.launch_child(req, aliases)
-    }
-
-    /// The fork request this process builds: the module word from
-    /// its own `argv[0]` (the composition root's discipline — argv[0]
-    /// IS the module image id), the argv row from the cmdline blob,
-    /// the envp rows from the environ store, the fd actions AND the
-    /// **compiled fd map** from the table (every crossable open fd,
-    /// the CLOEXEC rows skipped — the map is the real adapter's
-    /// conveyor: the child's birth adopts the rows whole), and the
-    /// fork marker word = this process's own pid. The second answer
-    /// is the alias ledger (the reap's close words).
-    fn fork_request(&mut self) -> Result<(SpawnRequest, Vec<u64>), Errno> {
-        let mut argv = Vec::new();
-        for part in self.cmdline.split(|&b| b == 0) {
-            if part.is_empty() {
-                continue;
-            }
-            let word = core::str::from_utf8(part).map_err(|_| Errno::InVal)?;
-            argv.push(word.to_string());
-        }
-        let Some(module) = argv.first() else {
-            // No argv[0]: this process never learned its own module
-            // word — ENOENT, the honest refusal.
-            return Err(Errno::NoEnt);
-        };
-        let module = module.clone();
-        let envp = self.environ.rows();
-        let actions = self.inherit_actions();
-        let (fd_map, aliases) = self.build_child_map(&actions, true)?;
-        let parent = self.planes.task().pid();
-        Ok((
-            SpawnRequest {
-                module,
-                argv,
-                envp,
-                actions,
-                fd_map,
-                fork: Some(parent),
-            },
-            aliases,
-        ))
+        Err(Errno::NoSys)
     }
 
     /// The inheritable fd actions: the stdio trio (always — the
@@ -3468,7 +3390,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             envp: envp.to_vec(),
             actions,
             fd_map,
-            fork: None,
         };
         let own = self.planes.task().pid();
         match self.planes.task().respawn(own, &req) {

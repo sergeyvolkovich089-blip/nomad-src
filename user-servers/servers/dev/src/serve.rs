@@ -50,6 +50,10 @@ pub const QUIESCE_WINDOW: u64 = 0x0000_4200_0000_0000;
 /// current ring, not a snapshot; a caller wanting stability copies).
 pub const EVENTS_WINDOW: u64 = 0x0000_4400_0000_0000;
 
+/// The `TREE` page's window (drawn once, kept mapped, rewritten per
+/// call — the table page's discipline).
+pub const TREE_WINDOW: u64 = 0x0000_4500_0000_0000;
+
 /// The mapping granularity every window math assumes.
 pub const PAGE: u64 = 4096;
 
@@ -548,6 +552,10 @@ pub struct Dev<C: CallTransport, K: KernelSeam> {
     /// page for the whole ledger: polling cannot drain the fund the
     /// way a page-per-call shape would).
     events_page: Option<u64>,
+    /// The `TREE` page's mapping slot (tests re-seat it on host memory).
+    tree_window: u64,
+    /// The `TREE` page's frame cap (drawn on the first call, kept).
+    tree_frame: Option<u64>,
     /// The resources a device of `srv-acpi`'s table may not name (the
     /// entry binary fills in the machine's own).
     pub taken: Vec<crate::platform::Taken>,
@@ -621,6 +629,8 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             quiesce_window: QUIESCE_WINDOW,
             events_window: EVENTS_WINDOW,
             events_page: None,
+            tree_window: TREE_WINDOW,
+            tree_frame: None,
             taken: Vec::new(),
             platform_window: PLATFORM_WINDOW,
             timer_tag: 0,
@@ -792,6 +802,11 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         self.quiesce_window = base;
     }
 
+    /// Re-seats the `TREE` page's slot (tests: host memory).
+    pub fn set_tree_window(&mut self, base: u64) {
+        self.tree_window = base;
+    }
+
     /// Re-seats the ledger page's mapping slot (tests: host memory —
     /// the page-writer's stores land there).
     pub fn set_events_window(&mut self, base: u64) {
@@ -930,9 +945,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// равно ждёт истечения — таймер не должен запарковаться на
     /// нашем эндпоинте (правило рандеву); дедлайн ограничивает всю
     /// сделку. Любой отказ на любом шаге — kill сразу (kill —
-    /// власть, drain — любезность). Сегодняшние драйверы DRAIN не
-    /// знают: ответа не будет, дедлайн закроет сделку — потому
-    /// выключено по умолчанию.
+    /// власть, drain — любезность). Зовётся только для драйверов с
+    /// `<drain/>` в манифесте (2026-12-12): прочим ответа не будет, ждать
+    /// дедлайн незачем. Сам дедлайн — слово конфига, 0 — выключено.
     fn drain_before_kill(&mut self, service_ep: u64, device_id: u64) {
         if self.drain_deadline_ms == 0 {
             return; // выключено — kill без рукопожатия
@@ -1012,6 +1027,10 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         if let Err(status) = req.validate() {
             return Reply::err(tag, status);
         }
+        // A catalog viewer (an app's `devices` grant) reads, never acts.
+        if devabi::dev_is_viewer(brand) && !devabi::dev_viewer_may(req.opcode) {
+            return self.log_refuse(tag, "door", DEV_E_REFUSED);
+        }
         match req.opcode {
             DEV_OP_ENUM => self.enum_devices(tag, req.key),
             DEV_OP_CLAIM => self.claim(tag, req.key, brand),
@@ -1021,6 +1040,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             DEV_OP_RELEASE => self.release(tag, req.key, brand),
             DEV_OP_LOAD => self.load_manifest(tag, req.fs_cap, req.key, req.aux, brand),
             DEV_OP_EVENTS => self.events(tag, req.key),
+            devabi::DEV_OP_TREE => self.tree(tag),
             DEV_OP_SUBSCRIBE => self.subscribe(tag, req.fs_cap, brand),
             DEV_OP_PLATFORM => {
                 let reply = self.platform_table(tag, req.fs_cap, brand);
@@ -1222,6 +1242,183 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     }
 
     // -----------------------------------------------------------------
+    // TREE: the catalog for people
+    // -----------------------------------------------------------------
+
+    /// The bridges' secondary buses, read through the scan source's
+    /// window (no window — no edges: everything hangs off the root).
+    fn bridge_buses(&self) -> Vec<(u64, u8)> {
+        let known: Vec<_> = self.registry.devices.iter().map(|d| d.info).collect();
+        match &self.scan {
+            Some(ScanSource::Ecam { base, bus_range }) => {
+                let window = crate::pci::EcamWindow { base: *base, bus_range: *bus_range };
+                crate::hotplug::secondaries(&window, &known)
+            }
+            Some(ScanSource::Scripted(world)) => crate::hotplug::secondaries(&**world, &known),
+            None => Vec::new(),
+        }
+    }
+
+    /// An instance's catalog name (`net0`) into a fixed field; empty
+    /// when it serves no class.
+    fn instance_name(&self, inst: crate::registry::Instance) -> [u8; devabi::DEV_NAME_LEN] {
+        let mut out = [0u8; devabi::DEV_NAME_LEN];
+        let class = self.registry.class_of(inst);
+        if class == DEV_CLASS_NONE {
+            return out;
+        }
+        let Some(index) = self.registry.index_of(inst) else { return out };
+        let mut stem = [0u8; 16];
+        let n = self.registry.stem_of(class, &mut stem);
+        let mut name = [0u8; 40];
+        let len = devabi::dev_auto_name_with(&stem[..n], index as u64, &mut name);
+        let len = len.min(devabi::DEV_NAME_LEN);
+        out[..len].copy_from_slice(&name[..len]);
+        out
+    }
+
+    /// A driver record's `(name, task)` (`NO_DRIVER` — empty, 0).
+    fn driver_card(&self, driver: usize) -> ([u8; devabi::DEV_NAME_LEN], u64) {
+        let mut out = [0u8; devabi::DEV_NAME_LEN];
+        let Some(rec) = self.registry.drivers.get(driver) else { return (out, 0) };
+        let name = rec.manifest.name.as_bytes();
+        let len = name.len().min(devabi::DEV_NAME_LEN);
+        out[..len].copy_from_slice(&name[..len]);
+        (out, rec.task_id)
+    }
+
+    /// Answers the catalog tree: one page (drawn once, rewritten per
+    /// call), a read-only frame cap in the reply.
+    fn tree(&mut self, tag: u64) -> Reply {
+        use crate::registry::{Instance, NO_DRIVER};
+        use devabi::{DevTreeHeader, DevTreeRecord, DEV_TREE_MAX, DEV_TREE_ROOT};
+        let state_word = |s: DevState| match s {
+            DevState::Present => DEV_STATE_PRESENT,
+            DevState::Running => DEV_STATE_RUNNING,
+            DevState::Dead => DEV_STATE_DEAD,
+        } as u8;
+        let bridges = self.bridge_buses();
+        let mut rows: Vec<DevTreeRecord> = Vec::new();
+        for (idx, dev) in self.registry.devices.iter().enumerate() {
+            let info = dev.info;
+            let parent = bridges
+                .iter()
+                .find(|&&(_, bus)| bus == info.bus)
+                .map_or(DEV_TREE_ROOT, |&(id, _)| id);
+            let secondary_bus = bridges
+                .iter()
+                .find(|&&(id, _)| id == info.ecam_id())
+                .map_or(0, |&(_, bus)| bus);
+            let (driver, driver_task) =
+                if dev.driver == NO_DRIVER { ([0; devabi::DEV_NAME_LEN], 0) } else { self.driver_card(dev.driver) };
+            let (serving_class, iface_version) = self.registry.serving_of(idx);
+            rows.push(DevTreeRecord {
+                id: info.ecam_id(),
+                parent,
+                driver_task,
+                class_code: info.class_code,
+                serving_class,
+                vendor: info.vendor,
+                device: info.device_id,
+                iface_version,
+                state: state_word(dev.state),
+                source: devabi::DEV_SOURCE_PCI,
+                secondary_bus,
+                header_type: info.header_type & 0x7F,
+                _reserved: [0; 6],
+                driver,
+                name: self.instance_name(Instance::Pci(idx)),
+            });
+        }
+        for (idx, p) in self.registry.platform_devices.iter().enumerate() {
+            let (driver, driver_task) =
+                if p.driver == NO_DRIVER { ([0; devabi::DEV_NAME_LEN], 0) } else { self.driver_card(p.driver) };
+            let (serving_class, iface_version) = self.registry.serving_of_platform(idx);
+            rows.push(DevTreeRecord {
+                id: platform_id(p.hid, p.uid),
+                parent: DEV_TREE_ROOT,
+                driver_task,
+                class_code: 0,
+                serving_class,
+                vendor: 0,
+                device: 0,
+                iface_version,
+                state: state_word(p.state),
+                source: devabi::DEV_SOURCE_PLATFORM,
+                secondary_bus: 0,
+                header_type: 0,
+                _reserved: [0; 6],
+                driver,
+                name: self.instance_name(Instance::Platform(idx)),
+            });
+        }
+        for (idx, p) in self.registry.providers.iter().enumerate() {
+            rows.push(DevTreeRecord {
+                id: DEV_PROVIDER_BIT | idx as u64,
+                parent: DEV_TREE_ROOT,
+                driver_task: 0,
+                class_code: 0,
+                serving_class: p.class,
+                vendor: 0,
+                device: 0,
+                iface_version: p.version,
+                state: DEV_STATE_RUNNING as u8,
+                source: devabi::DEV_SOURCE_VIRTUAL,
+                secondary_bus: 0,
+                header_type: 0,
+                _reserved: [0; 6],
+                driver: [0; devabi::DEV_NAME_LEN],
+                name: self.instance_name(Instance::Provider(idx)),
+            });
+        }
+        let total = rows.len();
+        let count = total.min(DEV_TREE_MAX);
+        if count == 0 {
+            return Reply::tree(tag, 0, 0, VOID_CAP);
+        }
+        let frame = match self.tree_frame {
+            Some(frame) => frame,
+            None => {
+                let Ok(frame) = self.fs.kernel.pool_alloc(self.auth.pool_cap, 0) else {
+                    return Reply::err(tag, DEV_E_NO_MEMORY);
+                };
+                if self
+                    .fs
+                    .kernel
+                    .map(self.auth.proc_cap, self.tree_window, 1, map_flags::READ | map_flags::WRITE, frame)
+                    .is_err()
+                {
+                    return Reply::err(tag, DEV_E_NO_MEMORY);
+                }
+                self.tree_frame = Some(frame);
+                frame
+            }
+        };
+        // SAFETY: the page is mapped at `tree_window`; header plus
+        // `DEV_TREE_MAX` records fit it (pinned in devabi); the records
+        // are `repr(C)` with explicit padding.
+        unsafe {
+            core::ptr::write(
+                self.tree_window as *mut DevTreeHeader,
+                DevTreeHeader {
+                    magic: devabi::DEV_TREE_MAGIC,
+                    version: devabi::DEV_TREE_VERSION,
+                    count: count as u64,
+                    total: total as u64,
+                },
+            );
+            let body = (self.tree_window + core::mem::size_of::<DevTreeHeader>() as u64) as *mut DevTreeRecord;
+            for (i, row) in rows.iter().take(count).enumerate() {
+                core::ptr::write(body.add(i), *row);
+            }
+        }
+        let Ok(cap) = self.fs.kernel.cap_mint(self.auth.proc_cap, frame, rights::READ_ONLY, 0, 0) else {
+            return Reply::err(tag, DEV_E_NO_MEMORY);
+        };
+        Reply::tree(tag, count as u64, total as u64, cap)
+    }
+
+    // -----------------------------------------------------------------
     // CLAIM: the gate, the spawn, the service mint
     // -----------------------------------------------------------------
 
@@ -1405,7 +1602,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// same door, but nothing spawned and nothing minted (`ANY` = the
     /// first instance at the version asked).
     fn describe(&mut self, tag: u64, key: u64, selector: u64, brand: u64) -> Reply {
-        if !self.claim_brands.contains(&brand) {
+        if !self.claim_brands.contains(&brand) && !devabi::dev_is_viewer(brand) {
             return self.log_refuse(tag, "door", DEV_E_REFUSED);
         }
         let (class, min_version) = devabi::dev_class_key_split(key).unwrap_or((0, 0));
@@ -1957,7 +2154,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             let task_id = self.registry.drivers[driver].task_id;
             let proc_cap = self.registry.drivers[driver].proc_cap;
             let service_ep = self.registry.drivers[driver].service_ep;
-            self.drain_before_kill(service_ep, device_id);
+            if self.registry.drivers[driver].manifest.drain {
+                self.drain_before_kill(service_ep, device_id);
+            }
             if self.fs.kernel.task_destroy(proc_cap).is_err() {
                 return Reply::err(tag, DEV_E_IO);
             }
@@ -1992,7 +2191,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         // даётся слово закончить дела самому; дедлайн (и любой отказ
         // шага) закрывает сделку, kill остаётся властью.
         let service_ep = self.registry.drivers[driver].service_ep;
-        self.drain_before_kill(service_ep, device_id);
+        if self.registry.drivers[driver].manifest.drain {
+            self.drain_before_kill(service_ep, device_id);
+        }
         if self.fs.kernel.task_destroy(proc_cap).is_err() {
             return Reply::err(tag, DEV_E_IO);
         }
@@ -4580,6 +4781,10 @@ mod tests {
         );
         assert_eq!(r.status, DEV_OK);
         dev.set_drain_deadline(250);
+        // Драйвер объявил `<drain/>` — только такому положено рукопожатие.
+        let idx = dev.registry.device_index(VBLK).unwrap();
+        let d = dev.registry.devices[idx].driver;
+        dev.registry.drivers[d].manifest.drain = true;
         // Диалог RELEASE: TIME_NOW (дедлайн) → SLEEP (принят) → DRAIN.
         dev.fs.calls.reply(timerabi::TIMER_OK, 1_000_000_000, 0, VOID_CAP); // TIME_NOW → 1 s
         dev.fs.calls.reply(timerabi::TIMER_OK, 0, 0, VOID_CAP); // SLEEP accepted
@@ -4611,6 +4816,27 @@ mod tests {
             .count();
         assert_eq!(waits, 2, "done принят, затем — слово истечения");
         let _ = drain_ep;
+    }
+
+    /// `<drain/>` (7.8): with the deadline on, a driver that did not
+    /// declare the handshake is killed at once — no timer, no word.
+    #[test]
+    fn an_undeclared_driver_is_released_without_the_handshake() {
+        let (_world, mut dev) = dev_server();
+        dev.auth.service_ep = SERVICE_EP;
+        dev.auth.timer_cap = Some(0x777);
+        dev.set_drain_deadline(250);
+        script_spawn(&mut dev);
+        let r = dev.serve(Request { opcode: DEV_OP_CLAIM, tag: 1, key: VBLK, aux: 0, fs_cap: VOID_CAP }, 1);
+        assert_eq!(r.status, DEV_OK);
+        let calls_before = dev.fs.calls.calls.len();
+        let r = dev.serve(Request { opcode: DEV_OP_RELEASE, tag: 2, key: VBLK, aux: 0, fs_cap: VOID_CAP }, 1);
+        assert_eq!(r.status, DEV_OK);
+        assert!(!dev.fs.kernel.calls.iter().any(|c| matches!(
+            c,
+            crate::transport::fake::Call::Send { .. } | crate::transport::fake::Call::Wait { .. }
+        )));
+        assert_eq!(dev.fs.calls.calls.len(), calls_before, "no TIME_NOW, no SLEEP");
     }
 
     #[test]
@@ -4785,6 +5011,50 @@ mod tests {
     fn unplug(dev: &mut Dev<FakeCalls, FakeKernel>) {
         dev.set_scan_source(ScanSource::Scripted(Box::new(crate::hotplug::tests::port())));
         dev.on_tick();
+    }
+
+    #[test]
+    fn the_tree_hangs_the_card_under_its_bridge_with_its_driver() {
+        let (_table, _window, mut dev) = hotplug_dev();
+        script_spawn(&mut dev);
+        plug(&mut dev);
+        let page = vec![0u8; 4096];
+        dev.set_tree_window(page.as_ptr() as u64);
+        let viewer = (devabi::DEV_VIEWER_TAG as u64) << 48 | 42;
+        let r = dev.serve(Request { opcode: devabi::DEV_OP_TREE, tag: 9, key: 0, aux: 0, fs_cap: VOID_CAP }, viewer);
+        assert_eq!((r.tag, r.status, r.result0, r.result1), (9, DEV_OK, 2, 2));
+        assert_ne!(r.out_cap, VOID_CAP);
+        let head = unsafe { &*(page.as_ptr() as *const devabi::DevTreeHeader) };
+        assert_eq!((head.magic, head.count), (devabi::DEV_TREE_MAGIC, 2));
+        let recs = unsafe {
+            core::slice::from_raw_parts(
+                page.as_ptr().add(core::mem::size_of::<devabi::DevTreeHeader>()) as *const devabi::DevTreeRecord,
+                2,
+            )
+        };
+        let bridge = devabi::ecam_id(0, 1, 0);
+        assert_eq!((recs[0].id, recs[0].parent, recs[0].secondary_bus), (bridge, devabi::DEV_TREE_ROOT, 1));
+        assert_eq!(recs[0].header_type, 1);
+        assert_eq!((recs[1].id, recs[1].parent), (PLUGGED, bridge), "the card sits under its port");
+        assert_eq!((recs[1].vendor, recs[1].device), (0x1AF4, 0x1044));
+        assert_eq!(recs[1].state, DEV_STATE_RUNNING as u8);
+        assert_eq!(&recs[1].driver[..4], b"rng\0");
+        assert_eq!(recs[1].driver_task, 7);
+    }
+
+    #[test]
+    fn a_viewer_reads_the_catalog_and_acts_on_nothing() {
+        let (_world, mut dev) = dev_server();
+        let viewer = (devabi::DEV_VIEWER_TAG as u64) << 48 | 5;
+        dev.claim_brands.push(viewer); // even a configured brand: the tag decides
+        let ok = dev.serve(Request { opcode: DEV_OP_ENUM, tag: 1, key: 0, aux: 0, fs_cap: VOID_CAP }, viewer);
+        assert_eq!(ok.status, DEV_OK);
+        for opcode in [DEV_OP_CLAIM, DEV_OP_RELEASE] {
+            let r = dev.serve(Request { opcode, tag: 2, key: VBLK, aux: 0, fs_cap: VOID_CAP }, viewer);
+            assert_eq!(r.status, DEV_E_REFUSED, "opcode {opcode}");
+        }
+        let r = dev.serve(Request { opcode: DEV_OP_LOAD, tag: 3, key: 7, aux: 0, fs_cap: 22 }, viewer);
+        assert_eq!(r.status, DEV_E_REFUSED);
     }
 
     #[test]

@@ -319,6 +319,9 @@ pub struct LaunchAuthority {
     /// SRV.Net's door for the apps' `net` grants (Init's grant under
     /// `PM_NET_BRAND`, delegable). `0` = none.
     pub net_door: u64,
+    /// SRV.Dev's door for the apps' `devices` grants (Init's grant under
+    /// `PM_DEVICES_BRAND`, delegable). `0` = none.
+    pub devices_door: u64,
 }
 
 /// A successful launch's whole answer.
@@ -400,7 +403,13 @@ pub fn launch<S: LaunchSeam>(
     // 3. The grant plan: the manifest ∩ the conveyed caps (a
     //    declared-but-void slot refuses — the session cannot grant
     //    what it does not hold).
-    let plan = match GrantPlan::plan(&manifest, req, auth.auth_door, auth.media_door, auth.net_door) {
+    let doors = crate::policy::Doors {
+        auth: auth.auth_door,
+        media: auth.media_door,
+        net: auth.net_door,
+        devices: auth.devices_door,
+    };
+    let plan = match GrantPlan::plan(&manifest, req, doors) {
         Ok(plan) => plan,
         Err(crate::policy::PlanError::NoService(word)) => {
             // The detail word names which service (the dictionary's
@@ -491,6 +500,10 @@ pub fn launch<S: LaunchSeam>(
             // `media`: each app its own badge (the file server keys the
             // restricted media plane on the `fm` tag).
             (*conveyed, permabi::media_app_brand(pid))
+        } else if word == permabi::SERVICE_DEVICES {
+            // `devices`: each app its own viewer badge (SRV.Dev answers
+            // the `dv` tag the read-only catalog words alone).
+            (*conveyed, permabi::devices_app_brand(pid))
         } else if word == permabi::SERVICE_NET && *conveyed == auth.net_door {
             // `net` off the manager's door: each app its own badge (SRV.Net
             // keys the sockets by it).

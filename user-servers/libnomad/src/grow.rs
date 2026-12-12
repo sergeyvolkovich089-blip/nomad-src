@@ -159,7 +159,7 @@ fn own_pool() -> Option<CapHandle> {
     let page = unsafe {
         core::slice::from_raw_parts(crate::loader::layout::TRANCHE_VA as *const u8, 4096)
     };
-    let entry = crate::tranche::Tranche::parse(page)?.first(crate::tranche::ROLE_POOL)?;
+    let entry = crate::tranche::Tranche::parse(page)?.heap_pool()?;
     let pool = crate::caps::handle_of(entry.handle);
     crate::window::set_pool(pool);
     Some(pool)

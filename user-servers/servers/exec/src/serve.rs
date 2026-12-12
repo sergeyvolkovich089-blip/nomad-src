@@ -1026,6 +1026,7 @@ mod tests {
                 auth_door: 0,
                 media_door: 0,
                 net_door: 0,
+                devices_door: 0,
             },
             gate: gate(),
         }
@@ -1325,6 +1326,7 @@ mod tests {
                 auth_door: 0,
                 media_door: 0,
                 net_door: 0,
+                devices_door: 0,
             },
             gate: &off,
         };

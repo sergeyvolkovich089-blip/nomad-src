@@ -56,19 +56,6 @@ impl Environ {
         })
     }
 
-    /// The fork marker row ([`crate::task::FORK_MARK_ENV`] =
-    /// `LIBPOSIX_FORK_PID=<parent pid>`): the fork relay's own
-    /// protocol word. The child's birth parses and **strips** it (a
-    /// protocol row, never user data — `getenv` never sees it), the
-    /// marker arms the api layer's one-shot `fork()` latch. `None` =
-    /// no marker (a plain birth, not a fork-child).
-    pub fn take_fork_mark(&mut self) -> Option<u64> {
-        let row = self.get(crate::task::FORK_MARK_ENV)?;
-        let parent = row.parse::<u64>().ok()?;
-        self.unset(crate::task::FORK_MARK_ENV);
-        Some(parent)
-    }
-
     /// `getenv(3)`: the value, or `None` (the C shim's own NULL).
     pub fn get(&self, name: &str) -> Option<&str> {
         let i = self.index_of(name)?;
@@ -195,20 +182,4 @@ mod tests {
         assert!(e.is_empty());
     }
 
-    /// The fork marker row: parsed, stripped, armed — a plain birth
-    /// answers None, a malformed row answers None and KEEPS the row
-    /// (a broken protocol word is never silently eaten).
-    #[test]
-    fn the_fork_marker_row() {
-        let mut e = Environ::from_blob(b"HOME=/\0LIBPOSIX_FORK_PID=42\0");
-        assert_eq!(e.take_fork_mark(), Some(42));
-        assert_eq!(e.get(crate::task::FORK_MARK_ENV), None); // stripped
-        assert_eq!(e.get("HOME"), Some("/")); // the rest rides
-        assert_eq!(e.take_fork_mark(), None); // once — the latch is one-shot
-        let mut plain = Environ::from_blob(b"A=1\0");
-        assert_eq!(plain.take_fork_mark(), None);
-        let mut bad = Environ::from_blob(b"LIBPOSIX_FORK_PID=x\0");
-        assert_eq!(bad.take_fork_mark(), None);
-        assert_eq!(bad.get(crate::task::FORK_MARK_ENV), Some("x"));
-    }
 }

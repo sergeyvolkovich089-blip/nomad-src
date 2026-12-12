@@ -515,6 +515,43 @@ int64_t nm_media_call(struct nm_session *s, uint64_t op, uint64_t a, uint64_t b,
     return nm_users_call(s, op, a, b, frame, len, scratch_va, out);
 }
 
+/* --- SRV.Dev's catalog ------------------------------------------------ */
+
+int nm_dev_open(struct nm_session *s, uint64_t ring_va) {
+    for (unsigned i = 0;; i++) {
+        const struct nm_entry *e = nm_tranche_find(NM_ROLE_SERVICE, 0, i);
+        if (!e)
+            return -1;
+        if ((e->badge >> 48) == (uint64_t)('d' | 'v' << 8))
+            return nm_session_open(s, e->handle, ring_va);
+    }
+}
+
+int64_t nm_dev_tree(struct nm_session *s, uint64_t page_va, const struct nm_dev_tree_header **head,
+                    const struct nm_dev_tree_record **records) {
+    static uint64_t tag = 1;
+    uint64_t data[4] = {NM_DEV_OP_TREE, ++tag, 0, 0};
+    uint64_t caps[4] = {NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP};
+    uint64_t reply[4] = {0};
+    uint64_t page = NM_VOID_CAP;
+    *head = nullptr;
+    *records = nullptr;
+    if (nm_session_call(s, data, caps, nullptr, reply, &page) != 0 || reply[0] != data[1])
+        return -1;
+    if (reply[1] != NM_DEV_OK || reply[2] == 0)
+        return (int64_t)reply[1];
+    if (page == NM_VOID_CAP || page == 0 || failed(nm_map_ro(page, page_va)))
+        return (int64_t)NM_DEV_E_NO_MEMORY;
+    const struct nm_dev_tree_header *h = (const struct nm_dev_tree_header *)(uintptr_t)page_va;
+    if (h->magic != NM_DEV_TREE_MAGIC || h->version != NM_DEV_TREE_VERSION) {
+        nm_unmap(page_va, PAGE);
+        return (int64_t)NM_DEV_E_NO_MEMORY;
+    }
+    *head = h;
+    *records = (const struct nm_dev_tree_record *)(h + 1);
+    return (int64_t)NM_DEV_OK;
+}
+
 /* --- SRV.Exec --------------------------------------------------------- */
 
 int nm_pm_open(struct nm_pm *pm, uint64_t ring_va) {

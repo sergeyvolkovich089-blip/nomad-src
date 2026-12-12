@@ -1885,11 +1885,7 @@ impl RealTask {
         let Some(pm) = self.pm.as_mut() else {
             return Err(Errno::NoSys); // no psrv grant: the honest word
         };
-        let mut envp = req.envp.clone();
-        if let Some(parent) = req.fork {
-            envp.push(format!("{}={}", crate::task::FORK_MARK_ENV, parent));
-        }
-        let blob = crate::task::encode_birth_blob(&req.argv, &envp, &req.fd_map);
+        let blob = crate::task::encode_birth_blob(&req.argv, &req.envp, &req.fd_map);
         pm.connect_fs()?;
         let image = pm.fs_open(&req.module)?;
         let sidecar = image;
@@ -3052,11 +3048,6 @@ pub mod c {
     /// — the process's **own front door** (`0` = absent: the cross-
     /// process signal words never land; the manager-launched app
     /// carries its tranche's `ROLE_DOORBELL` there).
-    ///
-    /// A fork-child's envp blob carries the relay's marker row
-    /// (`LIBPOSIX_FORK_PID=<parent>` — the task module's protocol
-    /// word): the seeding parses and strips it, arming the one-shot
-    /// `fork()` latch (the first `posix_fork()` answers `0`).
     ///
     /// The tty arming is the round's own word: when the dev door is
     /// present, the birth claims the STREAM class
@@ -5435,13 +5426,9 @@ pub mod c {
 
     // -- the fork/exec relay (v10) --------------------------------------
 
-    /// `fork(2)`: the relay's C word — the child latch's `0`, or the
-    /// pid (the capability-slot index the child's TCB-IPC lever
-    /// landed in), or `-1` + errno (`ENOSYS` until the spawner
-    /// server grows the pid reply word — the task module's SERVER
-    /// GAP list). On the target the spawned fork-child's own first
-    /// `posix_fork()` answers `0` (the birth marker's one-shot
-    /// latch — the `LIBPOSIX_FORK_PID` envp row the seeding strips).
+    /// `fork(2)`: `-1` + `ENOSYS`, always (2026-12-12) — there is no
+    /// address-space clone in this world, and a restart of `argv[0]` is
+    /// not a fork. `posix_spawn` is the process word.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_fork() -> i64 {
         match state() {

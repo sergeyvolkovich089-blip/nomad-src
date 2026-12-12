@@ -346,6 +346,12 @@ pub trait KernelSeam {
     fn catalog_grant(&mut self, _receiver_proc: u64) -> Result<Option<u64>, KernelError> {
         Ok(None)
     }
+    /// The `<grant service="timer"/>` grant: a sender of SRV.Timer, badge
+    /// `TIMER_SERVICE_BRAND`, as `ROLE_SERVICE`. `Ok(None)` when Dev holds
+    /// no delegable timer sender.
+    fn timer_grant(&mut self, _receiver_proc: u64) -> Result<Option<u64>, KernelError> {
+        Ok(None)
+    }
     /// `IPC_CHANNEL_CREATE`: a fresh channel (badge 0 — the badges
     /// that matter are the *callers'*; the receive side's is
     /// discovery data). Returns the cap id.
@@ -748,6 +754,9 @@ pub static MEDIA_SENDER: core::sync::atomic::AtomicU64 = core::sync::atomic::Ato
 /// The mint of Dev's own door (`ROLE_DOOR_MINT`; 0 = none): the source of
 /// every `<grant service="dev"/>`.
 pub static DOOR_MINT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Dev's SRV.Timer sender (`ROLE_SERVICE`, badge `TIMER_SERVICE_BRAND`,
+/// delegable; 0 = none): the source of every `<grant service="timer"/>`.
+pub static TIMER_SENDER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub struct RealKernel {
     /// Dev's own AS cap (the tranche's `ROLE_SELF_AS` — a reference):
@@ -890,6 +899,27 @@ impl KernelSeam for RealKernel {
         Ok(Some(handle))
     }
 
+    fn timer_grant(&mut self, receiver_proc: u64) -> Result<Option<u64>, KernelError> {
+        let sender = TIMER_SENDER.load(core::sync::atomic::Ordering::Relaxed);
+        if sender == 0 {
+            return Ok(None);
+        }
+        let handle = self.mint_into(
+            receiver_proc,
+            sender,
+            nomad::loader::rights_for_role(tranche::ROLE_SERVICE),
+            timerabi::TIMER_SERVICE_BRAND,
+        )?;
+        grant_log::push(grant_log::Entry {
+            receiver: receiver_proc,
+            role: tranche::ROLE_SERVICE,
+            handle,
+            badge: timerabi::TIMER_SERVICE_BRAND,
+            aux: 0,
+        });
+        Ok(Some(handle))
+    }
+
     fn endpoint_create(&mut self) -> Result<u64, KernelError> {
         match ipc::ipc_channel_create(16) {
             SysResult::Ok(h) => {
@@ -988,7 +1018,13 @@ impl KernelSeam for RealKernel {
             receiver,
             role,
             handle,
-            badge: if role == tranche::ROLE_MMIO { win_base } else { 0 },
+            // A window's base; a pool's badge rides `win_base` with no
+            // window (`POOL_BADGE_HEAP`, 7.10).
+            badge: if role == tranche::ROLE_MMIO || (role == tranche::ROLE_POOL && win_len == 0) {
+                win_base
+            } else {
+                0
+            },
             aux: win_len / 4096,
         });
         Ok(handle)
