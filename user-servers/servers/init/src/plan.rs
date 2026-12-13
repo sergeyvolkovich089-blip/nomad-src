@@ -372,15 +372,19 @@ impl Phdr {
 
 #[cfg(test)]
 mod blob_tests {
+    extern crate std;
     use super::*;
     use nomad::loader::layout::IMAGE_BASE;
 
     /// Полигон 2026-12-05: план на РЕАЛЬНОМ блобе гостя (не мок):
     /// отказ обязан быть нулевым — иначе старт детей невозможен.
-    /// (В этом дереве бандлы зовутся a/b — берём srv-timer гостя A.)
+    /// Образ собирает граф: `python3 scripts/build.py test` строит его и
+    /// запускает этот тест.
     #[test]
+    #[ignore = "needs out/common/images/srv-timer (scripts/build.py test)"]
     fn the_real_guest_disk_timer_blob_parses() {
-        let blob: &[u8] = include_bytes!("../images/a/srv-timer");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../out/common/images/srv-timer");
+        let blob = &std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"))[..];
         let plan = SpawnPlan::from_module(blob, IMAGE_BASE, blob.len() as u64)
             .unwrap_or_else(|e| panic!("srv-timer blob refused: {e:?}"));
         assert!(plan.segments[..plan.count].iter().any(|seg| seg.kind == SegmentKind::Rx));

@@ -13,7 +13,7 @@ def main():
         sys.exit("usage: nomad-clang {compile [--pic]|link [--dynamic|--shared]|shared [--soname NAME]} INPUT... -o OUTPUT")
 
     here = Path(__file__).resolve().parent
-    default_sdk = here.parent if here.name == "bin" else here.parents[1] / "target/sdk"
+    default_sdk = here.parent if here.name == "bin" else here.parents[2] / "out/common/sdk"
     sdk = Path(os.environ.get("NOMAD_SDK", default_sdk)).resolve()
     zig = os.environ.get("ZIG", "zig")
     subcmd = sys.argv[1]
@@ -24,7 +24,7 @@ def main():
     args = [arg for arg in args if arg != "--posix"]
     if subcmd == "compile":
         if not (sdk / "include/nomad.h").is_file():
-            sys.exit(f"Nomad SDK headers missing in {sdk}; run python3 libc/build.py --sdk DIR")
+            sys.exit(f"Nomad SDK headers missing in {sdk}; run python3 scripts/build.py sdk")
         pic = "--pic" in args
         args = [arg for arg in args if arg != "--pic"]
         env = subprocess.check_output([zig, "env"], text=True)
@@ -74,7 +74,7 @@ def main():
         inputs = [lib / name for name in ("crt1.o", "libc.a", "libposix.a" if posix else "libmalloc.a")]
         for path in inputs:
             if not path.is_file():
-                sys.exit(f"Nomad SDK input missing at {path}; run python3 libc/build.py --sdk DIR")
+                sys.exit(f"Nomad SDK input missing at {path}; run python3 scripts/build.py sdk")
         crt, libc, malloc = map(str, inputs)
         dynamic = "--dynamic" in args
         args = [arg for arg in args if arg != "--dynamic"]

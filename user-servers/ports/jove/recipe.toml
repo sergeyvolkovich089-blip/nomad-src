@@ -1,0 +1,31 @@
+# Jove 5.0.0, the editor (README.md).
+version = "5.0.0"
+prefix = "apps/jove"
+grants = ["fs"]
+files = ["jove", "jove.rc", "cmds.txt", "jem.txt", "teach-jove", "jove-license.txt"]
+tools = ["git", "make", "cc", "patch", "nroff"]
+
+[[source]]
+dir = "jove"
+git = "https://github.com/jonmacs/jove.git"
+rev = "adb660e55b395e536f3627fec45a8e353f388772"
+
+[[prepare]]
+in = "jove"
+patch = "nomad.patch"
+
+# Upstream treats nroff as optional; the image ships the command help,
+# so an empty cmds.txt is an error.
+[[build]]
+in = "jove"
+run = '''
+make clean
+rm -f doc/jove.rc doc/cmds.txt
+make -j"$JOBS" jjove doc/jove.rc doc/cmds.txt CC="$CC" LOCALCC=cc \
+    SYSDEFS="-DNOMAD -DJTC" OPTFLAGS="-O2 -std=gnu17" LDLIBS= \
+    JSHAREDIR=/apps/jove JLIBDIR=/apps/jove JETCDIR=/system/configs/jove JTMPDIR=/tmp
+test -s doc/cmds.txt
+cp jjove "$DEST/jove"
+cp doc/jove.rc doc/cmds.txt doc/jem.txt doc/teach-jove "$DEST"
+cp LICENSE "$DEST/jove-license.txt"
+'''

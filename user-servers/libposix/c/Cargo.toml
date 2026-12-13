@@ -18,5 +18,5 @@ nomad = { package = "libnomad", path = "../../libnomad" }
 permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
 libshared = { path = "../../libshared" }
 # libwayland-client/-server's C ABI (wl_*); its variadic half, wayland-c.c,
-# is added to the archive by libc/build.py.
+# is added to the archive by the SDK build (build/configure.py).
 wayland-c = { path = "../../libwayland/c" }

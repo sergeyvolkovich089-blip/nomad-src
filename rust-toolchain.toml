@@ -1,0 +1,7 @@
+# The one Rust toolchain of the tree (kernel, user-servers, host tools).
+# The commit is checked by build/configure.py (build/versions.toml).
+[toolchain]
+channel = "1.100.0"
+components = ["rust-src", "rustfmt", "clippy"]
+targets = ["x86_64-unknown-none"]
+profile = "minimal"

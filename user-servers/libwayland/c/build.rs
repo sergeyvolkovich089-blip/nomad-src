@@ -1,5 +1,5 @@
 //! Host builds compile `wayland-c.c` (and the C end-to-end test) with the
-//! system C compiler. nomad builds do not: `libc/build.py` compiles the
+//! system C compiler. nomad builds do not: the SDK build compiles the
 //! same file into libposix.a and libmalloc.a with the nomad toolchain.
 
 use std::path::PathBuf;

@@ -8,11 +8,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 
 HERE = Path(__file__).resolve().parent
-RUST_REVISION = "0ef1bc386059596dada8fb65b50425aab2ea637a"
 USER_SERVERS = HERE.parents[2]
+REPOSITORY = USER_SERVERS.parent
+RUST = tomllib.loads((REPOSITORY / "build/versions.toml").read_text())["rust"]
 
 
 def replace_once(path, old, new):
@@ -24,8 +26,8 @@ def replace_once(path, old, new):
 
 def rust_library():
     version = subprocess.check_output(["rustc", "-Vv"], text=True).splitlines()
-    if f"commit-hash: {RUST_REVISION}" not in version:
-        raise RuntimeError(f"the Nomad PAL requires rustc 1.100.0 ({RUST_REVISION[:9]})")
+    if f"commit-hash: {RUST['commit']}" not in version:
+        raise RuntimeError(f"the Nomad PAL requires rustc {RUST['version']} ({RUST['commit'][:9]})")
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
     library = sysroot / "lib/rustlib/src/rust/library"
     if not library.is_dir():
@@ -77,12 +79,12 @@ def prepare(library, destination):
 
 
 def build(args, core_only=False):
-    parent = USER_SERVERS / "target"
-    parent.mkdir(exist_ok=True)
+    parent = Path(os.environ.get("CARGO_TARGET_DIR", REPOSITORY / "out/common/cargo/user"))
+    parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["RUSTC_BOOTSTRAP"] = "1"
     env["CARGO_UNSTABLE_JSON_TARGET_SPEC"] = "true"
-    env.setdefault("CARGO_TARGET_DIR", str(parent))
+    env["CARGO_TARGET_DIR"] = str(parent)
     command = [
         "cargo", "build", "-Zjson-target-spec",
         "-Zbuild-std=core,alloc" if core_only else "-Zbuild-std=std,panic_abort",

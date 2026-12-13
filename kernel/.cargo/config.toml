@@ -1,0 +1,4 @@
+# Cargo run by hand shares the build's cache (scripts/README.md): nothing
+# is written among the sources.
+[build]
+target-dir = "../out/common/cargo/kernel"

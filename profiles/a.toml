@@ -1,0 +1,29 @@
+description = "стенд A: сеть, вход через AUTHR и дымовые тесты"
+inherits = "base"
+
+boot = [
+    { name = "dev", role = "dev", priority = 105, image = "srv-dev", facts = "dev" },
+    { name = "srv-net", role = "net", priority = 90, image = "srv-net", facts = "net" },
+    # Before exec: Init hands the manager its door.
+    { name = "srv-auth", role = "auth", priority = 74, image = "srv-auth", facts = "auth" },
+    { name = "perm", role = "perm", priority = 82, image = "srv-perm", facts = "perm" },
+    { name = "exec", role = "exec", priority = 80, image = "srv-exec" },
+    { name = "srv-acpi", role = "acpi", priority = 72, image = "srv-acpi" },
+    { name = "smoke-auth", role = "smoke-auth", priority = 70, image = "smoke-auth" },
+    { name = "c-smoke", role = "c-smoke", priority = 60, image = "c-smoke" },
+]
+
+# Programs served from the boot pack; `manifest`: where the app
+# manifest is served.
+fs_files = [
+    { program = "libsmoke.so", path = "/lib/libsmoke.so" },
+    { program = "dyn-smoke", path = "/system/bin/dyn-smoke", manifest = "/system/bin/dyn-smoke.mf" },
+    { program = "posix-smoke", path = "/system/bin/posix-smoke", manifest = "/system/bin/posix-smoke.mf" },
+]
+
+[facts]
+net = ["user-servers/tools/stand-facts/net-a.txt"]
+auth = ["user-servers/tools/stand-facts/auth-a.txt"]
+
+[qemu]
+nic = true

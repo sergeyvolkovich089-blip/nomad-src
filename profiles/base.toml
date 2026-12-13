@@ -1,0 +1,22 @@
+description = "хребет: часы, таймер, файлы, питание"
+abstract = true
+
+# The boot plan, in start order: a server's clients come after it.
+# `facts` names a [facts] page; `modules`: SRV.FS serves the profile's
+# drivers and fs_files from the boot pack.
+boot = [
+    { name = "rtc", role = "platform:PNP0B00", priority = 125, image = "drv-rtc" },
+    { name = "timer", role = "timer", priority = 120, image = "srv-timer" },
+    { name = "fs", role = "fs", priority = 110, image = "srv-fs", facts = "fs", modules = true },
+    { name = "power", role = "platform:NMD0001", priority = 97, image = "drv-power" },
+]
+
+drivers = ["net", "nic", "rng", "serial", "usb"]
+
+# facts-<name>.bin: readable `u64|str NAME VALUE` files. The build adds
+# the generated entries of `fs` (the file table, the root GUID) and
+# `dev` (the driver key).
+[facts]
+fs = []
+dev = ["profiles/files/dev.txt"]
+perm = ["user-servers/tools/stand-facts/perm.txt"]

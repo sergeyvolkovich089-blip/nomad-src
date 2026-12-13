@@ -1,0 +1,204 @@
+# The catalogue of parts a profile can name (profiles/*.toml).
+# Paths are relative to user-servers/.
+#
+# A boot image that is not listed under [program] is a Rust binary built
+# with `cargo build --features boot --bin NAME` from the crate NAME, or
+# from the crate [crate] gives.
+
+[crate]
+authrem = "srv-auth"
+kdcref = "srv-auth"
+smoke-auth = "srv-auth"
+drv-nic = "drv-net"
+drv-rng = "drv-net"
+
+# PCI drivers SRV.Dev spawns: /system/drv/<name>.elf, the manifest is
+# the file's signed `nomad.driver` fork.
+[driver]
+net = { bin = "drv-net", manifest = "drivers/net/net.drv" }
+nic = { bin = "drv-nic", manifest = "drivers/net/nic.drv" }
+rng = { bin = "drv-rng", manifest = "drivers/net/rng.drv" }
+serial = { bin = "srv-serial", manifest = "drivers/serial/pci-serial.drv" }
+usb = { bin = "drv-usb", manifest = "drivers/usb/usb.drv" }
+disk = { bin = "ioserver-disk", manifest = "servers/disk/disk.drv" }
+ahci = { bin = "drv-ahci", manifest = "drivers/ahci/ahci.drv" }
+
+# How a C source is compiled. The same source in two flavors is two objects.
+[flavor.smoke]
+flags = ["-O2", "-Wall", "-Wextra"]
+
+[flavor.smoke-pic]
+flags = ["--pic", "-O2", "-Wall", "-Wextra"]
+
+[flavor.smoke-posix]
+flags = ["--posix", "-O1", "-Wall", "-Wextra"]
+
+[flavor.acpi]
+flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
+include = ["native/srv-acpi/include", "../third_party/uacpi/include", "../third_party/libdtb/include", "native/libnomad-c/include", "include"]
+
+[flavor.acpi-vendor]
+flags = ["-std=c23", "-O2", "-w"]
+include = ["native/srv-acpi/include", "../third_party/uacpi/include", "../third_party/libdtb/include", "native/libnomad-c/include", "include"]
+
+[flavor.login]
+flags = ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
+include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include"]
+
+[flavor.utility]
+flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
+include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+
+[flavor.utility-posix]
+flags = ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
+include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+
+# Programs. `link`: extra nomad-clang link switches. `grants`: the
+# services of the app manifest (no key: the program has no manifest).
+# `libs`: shared libraries linked in and pinned by hash in the manifest.
+[program.c-smoke]
+parts = [{ flavor = "smoke", sources = ["libc/tests/c-smoke.c"] }]
+
+[program."libsmoke.so"]
+shared = true
+parts = [{ flavor = "smoke-pic", sources = ["libc/tests/libsmoke.c"] }]
+
+[program.dyn-smoke]
+link = ["--dynamic"]
+libs = ["libsmoke.so"]
+grants = ["fs"]
+parts = [{ flavor = "smoke", sources = ["libc/tests/dyn-smoke.c"] }]
+
+[program.posix-smoke]
+link = ["--posix"]
+grants = ["fs"]
+parts = [{ flavor = "smoke-posix", sources = ["libc/tests/posix-smoke.c"] }]
+
+[program.zig-smoke]
+zig = "tools/toolchain/zig/smoke.zig"
+
+[program.rust-smoke]
+rust-std = ["--core", "-p", "nomad-rt", "--features", "smoke", "--bin", "rust-smoke"]
+
+[program.rust-std-smoke]
+rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml"]
+
+[program.srv-acpi]
+parts = [
+    { flavor = "acpi", sources = [
+        "native/srv-acpi/src/main.c",
+        "native/srv-acpi/src/host.c",
+        "native/srv-acpi/src/backend_nomad.c",
+        "native/srv-acpi/src/discover.c",
+        "native/srv-acpi/src/fdt.c",
+        "native/libnomad-c/src/nm.c",
+    ] },
+    { flavor = "acpi-vendor", sources = ["../third_party/libdtb/src/*.c", "../third_party/uacpi/source/*.c"] },
+]
+
+[program.lwsyslogin]
+link = ["--posix"]
+parts = [{ flavor = "login", sources = [
+    "native/libgfx/src/gfx.c",
+    "native/libgfx/src/font8x16.c",
+    "native/libpad/src/pad.c",
+    "native/libpad/src/wire.c",
+    "native/libpad/src/draw.c",
+    "native/nsh/src/nsh.c",
+    "native/libnomad-c/src/nm.c",
+    "native/lwsyslogin/src/login.c",
+    "native/lwsyslogin/src/keymap.c",
+    "native/lwsyslogin/src/term.c",
+    "native/lwsyslogin/src/terminal.c",
+    "native/lwsyslogin/src/padhost.c",
+    "native/lwsyslogin/src/main.c",
+] }]
+
+[program.visuedit]
+link = ["--posix"]
+grants = ["fs"]
+parts = [
+    { flavor = "utility-posix", sources = ["native/utils/visuedit.c", "native/utils/visual.c"] },
+    { flavor = "utility", sources = ["native/libgfx/src/gfx.c"] },
+]
+
+[program.vistaskmgr]
+link = ["--posix"]
+grants = ["fs"] # the POSIX startup opens its terminal after establishing the FS session
+parts = [
+    { flavor = "utility-posix", sources = ["native/utils/vistaskmgr.c", "native/utils/visual.c"] },
+    { flavor = "utility", sources = ["native/utils/proc.c", "native/libnomad-c/src/nm.c", "native/libgfx/src/gfx.c"] },
+]
+
+[program.policyedit]
+link = ["--posix"]
+grants = ["fs", "auth"]
+parts = [
+    { flavor = "utility-posix", sources = ["native/utils/policyedit.c", "native/utils/visual.c"] },
+    { flavor = "utility", sources = ["native/utils/usr.c", "native/libnomad-c/src/nm.c", "native/libgfx/src/gfx.c"] },
+]
+
+[program.netcfg]
+link = ["--posix"]
+grants = ["fs", "net"]
+parts = [
+    { flavor = "utility-posix", sources = ["native/utils/main.c"], define = ["NOMAD_UTILITY=netcfg"] },
+    { flavor = "utility-posix", sources = ["native/utils/netcfg.c"] },
+    { flavor = "utility", sources = [
+        "native/utils/network.c", "native/libnomad-c/src/nm.c", "native/libpad/src/pad.c",
+        "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
+    ] },
+]
+
+# The small commands: one program each, native/utils/main.c with
+# NOMAD_UTILITY=<entry> over the same objects.
+[utility]
+flavor = "utility"
+main = "native/utils/main.c"
+sources = [
+    "native/utils/files.c", "native/utils/sha256.c", "native/utils/system.c", "native/utils/network.c",
+    "native/utils/proc.c", "native/utils/usr.c", "native/utils/disk.c", "native/utils/dev.c",
+    "native/libnomad-c/src/nm.c", "native/libpad/src/pad.c", "native/libpad/src/wire.c",
+    "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
+]
+# Entry points whose name libc already takes.
+entry = { date = "nomad_date", free = "nomad_free", stat = "nomad_stat" }
+
+# command = the services its manifest grants
+[utility.commands]
+ld = ["fs"]
+catf = ["fs"]
+cpf = ["fs"]
+crd = ["fs"]
+dlf = ["fs"]
+mvf = ["fs"]
+chn = ["fs"]
+lvolfs = ["fs"]
+head = ["fs"]
+tail = ["fs"]
+grep = ["fs"]
+wc = ["fs"]
+hexdump = ["fs"]
+find = ["fs"]
+du = ["fs"]
+df = ["fs"]
+stat = ["fs"]
+logread = ["fs"]
+sha256sum = ["fs"]
+date = []
+load = []
+tasks = []
+pst = []
+uptime = []
+free = []
+usr = ["auth"]
+chpass = ["auth"]
+devtree = ["devices"]
+salvol = ["media"]
+invol = ["media"]
+part = ["media"]
+netstat = ["net"]
+resolve = ["net"]
+tcpcheck = ["net"]
+# Built, in no profile: it needs a power grant the manifest schema does not offer.
+shut = []

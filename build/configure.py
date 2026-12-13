@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Writes out/build.ninja: one graph for every profile.
+
+The inputs are data: profiles/*.toml (what an image holds),
+build/components.toml (what the parts are made of), user-servers/ports/
+*/recipe.toml, build/versions.toml, and out/settings.json (the switches
+of scripts/build.py). cargo and zig keep their own dependency graphs: the
+graph runs them every time and goes on only from outputs that changed.
+"""
+
+import hashlib
+import json
+from pathlib import Path
+import shlex
+import sys
+import tomllib
+
+sys.dont_write_bytecode = True
+
+import fetch
+import ports
+import profiles
+import toolchain
+from common import BUILD, COMMON, KERNEL, OUT, PORTS, PROFILES, ROOT, SETTINGS, TARGET, USER, BuildError, write_if_changed
+
+sys.path.insert(0, str(USER / "libc"))
+
+DEFAULTS = {"net_profile": None, "syscall_trace": False, "root_guid": None, "mount_table": None}
+
+
+def rel(path):
+    """Paths in the graph are relative to the root, where ninja runs."""
+    path = Path(path)
+    if not path.is_absolute():
+        return str(path)
+    path = Path(*_normal(path.parts))
+    return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
+
+
+def _normal(parts):
+    out = []
+    for part in parts:
+        if part == "..":
+            out.pop()
+        else:
+            out.append(part)
+    return out
+
+
+def esc(text):
+    return str(text).replace("$", "$$").replace(" ", "$ ").replace(":", "$:")
+
+
+def command(*words):
+    """A shell command line. `$in`, `$out` and other ninja variables
+    stay as they are."""
+    return " ".join(str(w) if str(w).startswith("$") else shlex.quote(str(w)).replace("$", "$$") for w in words)
+
+
+class Graph:
+    def __init__(self):
+        self.lines = []
+        self.made = {}
+
+    def rule(self, name, cmd, **options):
+        self.lines.append(f"rule {name}\n  command = {cmd}")
+        self.lines += [f"  {k} = {v}" for k, v in options.items()]
+        self.lines.append("")
+
+    def build(self, outputs, rule, inputs=(), implicit=(), order_only=(), **variables):
+        """One edge; asking again for the same outputs is no error, the
+        parts are shared. Returns the first output."""
+        outputs = [rel(o) for o in ([outputs] if isinstance(outputs, (str, Path)) else outputs)]
+        text = f"build {' '.join(map(esc, outputs))}: {rule}"
+        for mark, paths in (("", inputs), (" |", implicit), (" ||", order_only)):
+            if paths:
+                text += mark + "".join(f" {esc(rel(p))}" for p in paths)
+        text += "".join(f"\n  {k} = {v}" for k, v in variables.items())
+        if outputs[0] in self.made:
+            if self.made[outputs[0]] != text:
+                raise BuildError(f"два способа собрать {outputs[0]}")
+            return outputs[0]
+        self.made[outputs[0]] = text
+        self.lines += [text, ""]
+        return outputs[0]
+
+    def phony(self, name, *inputs):
+        self.build(name, "phony", inputs)
+
+
+def files_in(directory, *patterns):
+    """Files below `directory` and the directories themselves: a new or
+    a removed file changes its directory's mtime."""
+    found = [p for pattern in patterns or ("*",) for p in directory.rglob(pattern) if p.is_file()]
+    below = [p for p in directory.rglob("*") if p.is_dir()]
+    return [directory, *sorted(p for p in below if p.name != "__pycache__"),
+            *sorted(p for p in found if "__pycache__" not in p.parts)]
+
+
+class Build:
+    def __init__(self):
+        self.g = Graph()
+        self.settings = dict(DEFAULTS)
+        if SETTINGS.is_file():
+            self.settings |= json.loads(SETTINGS.read_text())
+        self.parts = tomllib.loads((BUILD / "components.toml").read_text())
+        self.zig = toolchain.zig(download=False)
+        self.lib_dir = toolchain.zig_lib_dir(self.zig)
+        # Files whose change means another graph.
+        self.sources = [BUILD, *sorted(BUILD.glob("*.py")), *sorted(BUILD.glob("*.toml")), PROFILES,
+                        *sorted(PROFILES.glob("*.toml")), PORTS, USER / "libc/contents.py", USER / "libc/iso-c.txt"]
+
+    # --- rules -------------------------------------------------------------
+
+    def rules(self):
+        g = self.g
+        g.lines += ["ninja_required_version = 1.10", f"builddir = {rel(OUT)}", "",
+                    # cargo locks its target directory anyway.
+                    "pool cargo_user\n  depth = 1", "", "pool cargo_kernel\n  depth = 1", "",
+                    "pool port\n  depth = 1", ""]
+        step = f"{shlex.quote(sys.executable)} -B build/steps.py"
+        zig = shlex.quote(str(self.zig))
+        cache = f"ZIG_GLOBAL_CACHE_DIR={shlex.quote(str(COMMON / 'zig-cache'))}"
+        tools = f"env {cache} ZIG={zig} NOMAD_SDK={shlex.quote(str(COMMON / 'sdk'))}"
+        clang = f"{tools} {rel(USER / 'tools/toolchain/nomad-clang')}"
+        self.bundle = rel(COMMON / "cargo/user/release/build-bundle")
+        g.rule("configure", f"{shlex.quote(sys.executable)} -B build/configure.py", generator=1, description="граф сборки")
+        g.rule("step", f"env {cache} {step} $args", restat=1, description="$what $out")
+        g.rule("cargo_user", f"{step} cargo --target-dir {rel(COMMON / 'cargo/user')} $args", restat=1, pool="cargo_user",
+               description="CARGO $what")
+        g.rule("cargo_kernel", f"{step} cargo --target-dir {rel(COMMON / 'cargo/kernel')} $args", restat=1,
+               pool="cargo_kernel", description="CARGO $what")
+        g.rule("rust_std", f"{step} cargo --target-dir {rel(COMMON / 'cargo/user')} $args", restat=1, pool="cargo_user",
+               description="RUST-STD $what")
+        g.rule("port", f"env {cache} {step} port $args", pool="port", description="ПОРТ $what")
+        g.rule("libc_cxx", f"env {cache} {zig} clang -x c++ $flags -MD -MF $out.d -c $in -o $out", depfile="$out.d",
+               deps="gcc", description="LIBC $in")
+        g.rule("cc", f"{clang} compile $flags -MD -MF $out.d $in -o $out", depfile="$out.d", deps="gcc",
+               description="CC $in")
+        g.rule("link", f"{clang} $mode $in $libs -o $out", description="LINK $out")
+        g.rule("nomad_zig", f"{tools} {rel(COMMON / 'sdk/bin/nomad-zig')} $in -o $out", description="ZIG $out")
+        # `zig ar` adds to an archive that is there.
+        g.rule("ar", f"rm -f $out && env {cache} {zig} ar rcs $out @$out.rsp", rspfile="$out.rsp", rspfile_content="$in",
+               description="AR $out")
+        g.rule("copy", "cp -f $in $out", description="COPY $out")
+        g.rule("strip", "objcopy --strip-debug $in $out", description="STRIP $out")
+        g.rule("bundle", f"{self.bundle} $args", description="BUNDLE $out")
+        g.rule("mkimage", f"{rel(COMMON / 'bootloader/bin/mkimage')} $out.part $in 2> $out.log && mv -f $out.part $out "
+                          "|| { cat $out.log; exit 1; }", description="MKIMAGE $out")
+        g.rule("mktree", f"{rel(COMMON / 'cargo/user/release/hlfs-mktree')} $out.part $tree --size-mib $size > $out.log "
+                         "&& mv -f $out.part $out || { cat $out.log; exit 1; }", description="HLFS $out")
+        # A phony edge without inputs: what depends on it always runs.
+        g.build("always", "phony")
+
+    def step(self, outputs, name, args, what, **edges):
+        edges["implicit"] = [*edges.get("implicit", ()), BUILD / "steps.py", BUILD / "common.py"]
+        return self.g.build(outputs, "step", args=f"{name} {command(*args)}", what=what, **edges)
+
+    def make(self, output, name, args, inputs=()):
+        """An edge of the build-bundle tool."""
+        self.host_tool("build-bundle", "build-bundle")
+        return self.g.build(output, "bundle", implicit=[*inputs, self.bundle], args=command(name, *args))
+
+    # --- Rust --------------------------------------------------------------
+
+    def cargo(self, output, cwd, args, env=None, rule="cargo_user", tool=("cargo", "build", "--locked"), implicit=(),
+              order_only=()):
+        words = ["--cwd", rel(cwd), "--out", rel(output)]
+        for key, value in (env or {}).items():
+            words.append(f"--env={key}={value}")
+        return self.g.build(output, rule, implicit=["always", *implicit], order_only=order_only,
+                            args=command(*words, "--", *tool, *args), what=Path(output).name)
+
+    def host_tool(self, package, binary):
+        return self.cargo(COMMON / "cargo/user/release" / binary, USER, ["--release", "-p", package, "--bin", binary])
+
+    def rust_boot(self, binary):
+        """A boot binary: one cargo call each, so the features of one
+        server never reach another through a shared dependency."""
+        crate = self.parts["crate"].get(binary, binary)
+        env = {}
+        if crate == "srv-fs" and self.settings["mount_table"]:
+            env["NOMAD_FS_MOUNT_TABLE"] = self.settings["mount_table"]
+        return self.cargo(COMMON / "cargo/user" / TARGET / "release" / binary, USER,
+                          ["-p", crate, "--target", TARGET, "--features", "boot", "--bin", binary, "--release"], env)
+
+    def rust_library(self, package, library):
+        return self.cargo(COMMON / "cargo/user" / TARGET / "release" / library, USER,
+                          ["--release", "-p", package, "--target", TARGET])
+
+    def kernel(self):
+        features = "kernel-bin" + (",syscall-trace" if self.settings["syscall_trace"] else "")
+        elf = self.cargo(
+            COMMON / "cargo/kernel" / TARGET / "release/nomad_kernel", KERNEL,
+            ["-p", "nomad-kernel", "--features", features, "--release", "--target", TARGET],
+            {"CARGO_PROFILE_RELEASE_DEBUG": "2", "CARGO_PROFILE_RELEASE_STRIP": "none",
+             "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO": "off"}, rule="cargo_kernel")
+        # mkimage caps the payload at 16 MiB: symbols stay in the ELF for GDB.
+        payload = self.g.build(COMMON / "kernel/kernel-boot.elf", "strip", [elf])
+        return elf, payload
+
+    def bootloader(self):
+        prefix = COMMON / "bootloader"
+        outputs = [prefix / "bin/BOOTX64.efi", prefix / "bin/mkimage"]
+        self.step(outputs, "bootloader", ["--prefix", rel(prefix), "--zig", self.zig], "ZIG", implicit=["always"])
+        return outputs
+
+    # --- the C library and the SDK -----------------------------------------
+
+    def sdk(self):
+        """Returns (the stamp of the headers and drivers, the libraries)."""
+        import contents
+        g, out, sdk = self.g, COMMON / "libc", COMMON / "sdk"
+        overlay, vendor = contents.OVERLAY, contents.VENDOR
+        headers = self.step(
+            out / "headers.stamp", "libc-headers", ["--out", rel(out)], "HEADERS",
+            implicit=[USER / "libc/contents.py", USER / "libc/iso-c.txt", *files_in(overlay / "include"),
+                      *files_in(vendor / "include"), *files_in(vendor / "utils/hdrgen", "*.py")])
+        flags = command(*map(self.local, contents.cflags(self.lib_dir / "include", out / "include")))
+
+        def compile_cxx(source):
+            base, tag = (overlay, "nomad") if source.is_relative_to(overlay) else (vendor, "vendor")
+            obj = out / "obj" / tag / source.relative_to(base).with_suffix(".o")
+            return g.build(obj, "libc_cxx", [source], implicit=[headers], flags=flags)
+
+        objects = sorted(compile_cxx(s) for s in contents.contents()[2])
+        self.sources += [p for p in files_in(overlay) if p.is_dir()]
+
+        pin = toolchain.VERSIONS["wayland-protocols"]
+        protocols = self.fetch(pin)
+        stamp = self.step(
+            COMMON / "sdk.stamp", "sdk",
+            ["--out", rel(sdk), "--stamp", rel(COMMON / "sdk.stamp"), "--libc-include", rel(out / "include"),
+             "--protocols", protocols, "--protocols-version", pin["version"]], "SDK",
+            implicit=[headers, protocols, KERNEL / "userspace/libuserspace/include/nomad.h",
+                      *files_in(USER / "include/nomad"), *files_in(USER / "libwayland/c/include"),
+                      *files_in(USER / "libposix/include"), USER / "tools/toolchain",
+                      *sorted((USER / "tools/toolchain").glob("nomad-*")), *files_in(USER / "tools/toolchain/zig")])
+        self.sdk_stamp = stamp
+        lib = sdk / "lib"
+        self.libc = [g.build(lib / "crt1.o", "copy", [compile_cxx(contents.CRT1)], order_only=[stamp]),
+                     g.build(lib / "libc.a", "ar", objects, order_only=[stamp])]
+        # libwayland's variadic half goes into both Rust archives (the
+        # Rust half is already in them: libwayland/c).
+        wayland = self.object(USER / "libwayland/c/wayland-c.c",
+                              ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"])
+        posix = [self.object(USER / f"libposix/c/{name}.c",
+                             ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]) for name in ("names", "net")]
+        for name, package, extra in (("libmalloc", "mimoza-libmalloc-c", [wayland]),
+                                     ("libposix", "mimoza-libposix-c", [*posix, wayland])):
+            base = self.rust_library(package, f"{name}.a")
+            self.libc.append(self.step(
+                lib / f"{name}.a", "archive", ["--out", rel(lib / f"{name}.a"), "--base", base, "--zig", self.zig, *extra],
+                "AR", implicit=[base, *extra], order_only=[stamp]))
+        return stamp, self.libc
+
+    @staticmethod
+    def local(flag):
+        """Compiler flags with the tree's paths made relative."""
+        for prefix in ("-I", ""):
+            if flag.startswith(f"{prefix}{ROOT}/"):
+                return prefix + rel(flag[len(prefix):])
+        return flag
+
+    # --- C programs ----------------------------------------------------------
+
+    def object(self, source, flags, include=()):
+        """One object per source and set of flags, shared by all programs."""
+        words = [*flags, *(f"-I{rel(USER / i)}" for i in include)]
+        place = rel(source).removesuffix(".c")
+        variant = hashlib.sha256(json.dumps(words).encode()).hexdigest()[:8]
+        obj = COMMON / "obj" / f"{place}.{variant}.o"
+        return self.g.build(obj, "cc", [source], implicit=[self.sdk_stamp], flags=command(*words))
+
+    def flavored(self, part):
+        flavor = self.parts["flavor"].get(part["flavor"])
+        if flavor is None:
+            raise BuildError(f"build/components.toml: нет набора флагов «{part['flavor']}»")
+        for pattern in part["sources"]:
+            found = sorted(Path(rel(p)) for p in (USER / pattern).parent.glob((USER / pattern).name))
+            if not found:
+                raise BuildError(f"build/components.toml: нет файлов {pattern}")
+            if "*" in pattern:
+                self.sources.append((USER / pattern).parent)
+            for source in found:
+                yield self.object(ROOT / source, [*flavor["flags"], *(f"-D{d}" for d in part.get("define", ()))],
+                                  flavor.get("include", ()))
+
+    def program(self, name):
+        """(the ELF of a program, its grants or None)."""
+        utility = self.parts["utility"]
+        out = COMMON / "programs" / name
+        if name in utility["commands"]:
+            entry = utility["entry"].get(name, name)
+            about = {"grants": utility["commands"][name], "parts": [
+                {"flavor": utility["flavor"], "sources": [utility["main"]], "define": [f"NOMAD_UTILITY={entry}"]},
+                {"flavor": utility["flavor"], "sources": utility["sources"]}]}
+        elif name in self.parts["program"]:
+            about = self.parts["program"][name]
+        else:
+            return None, None
+        if "zig" in about:
+            elf = self.g.build(out, "nomad_zig", [USER / about["zig"]], implicit=[self.sdk_stamp, *self.libc])
+        elif "rust-std" in about:
+            toolchain_dir = USER / "tools/toolchain"
+            elf = self.cargo(COMMON / "cargo/user/x86_64-unknown-nomad/release" / name, USER,
+                             [*about["rust-std"], "--release"], rule="rust_std",
+                             tool=[sys.executable, "-B", rel(toolchain_dir / "rust-std/prepare.py").removeprefix("user-servers/")])
+        else:
+            objects = [o for part in about["parts"] for o in self.flavored(part)]
+            if about.get("shared"):
+                elf = self.g.build(out, "link", objects, mode=f"shared --soname {name}", implicit=[self.sdk_stamp])
+            else:
+                libs = [self.program(lib)[0] for lib in about.get("libs", ())]
+                elf = self.g.build(out, "link", objects, mode=command("link", *about.get("link", ())),
+                                   libs=" ".join(libs), implicit=[self.sdk_stamp, *self.libc, *libs])
+        return elf, about.get("grants")
+
+    # --- files of an image ---------------------------------------------------
+
+    def flat(self, name):
+        """A boot image: the loader's flat memory image."""
+        elf = self.program(name)[0] or self.rust_boot(name)
+        out = rel(COMMON / "images" / name)
+        return self.make(out, "flatten", [elf, out], [elf])
+
+    def trimmed(self, name, elf):
+        out = rel(COMMON / "files" / name)
+        return self.make(out, "trim", [elf, out], [elf])
+
+    def app_manifest(self, name, grants, libs=()):
+        out = rel(COMMON / "files" / f"{name}.mf")
+        words = [w for g in grants for w in ("--grant", g)] + [w for lib in libs for w in ("--lib", lib)]
+        return self.make(out, "manifest", [out, name, *words], [BUILD / "components.toml", *libs])
+
+    def app(self, name):
+        """(the file, its manifest or None) of a C program."""
+        elf, grants = self.program(name)
+        if elf is None:
+            raise BuildError(f"build/components.toml: нет программы «{name}»")
+        libs = [self.app(lib)[0] for lib in self.parts["program"].get(name, {}).get("libs", ())]
+        return self.trimmed(name, elf), None if grants is None else self.app_manifest(name, grants, libs)
+
+    def driver(self, name):
+        """[(the file's name, where SRV.FS serves it, the file)]: the
+        ELF and its signed manifest, which is the ELF's fork."""
+        about = self.parts["driver"].get(name)
+        if about is None:
+            raise BuildError(f"build/components.toml: нет драйвера «{name}»")
+        elf = self.trimmed(f"{name}.elf", self.rust_boot(about["bin"]))
+        text = USER / about["manifest"]
+        signed = rel(COMMON / "files" / text.name)
+        self.make(signed, "sign", [self.key, elf, rel(text), signed], [self.key, elf, text])
+        return [(f"{name}.elf", f"/system/drv/{name}.elf", elf),
+                (text.name, f"/system/drv/.forks/{name}.elf/nomad.driver", signed)]
+
+    # --- ports -----------------------------------------------------------------
+
+    def fetch(self, source):
+        path = fetch.path_of(source)
+        if path.exists():
+            return str(path)
+        return self.step(path, "fetch-source", [json.dumps(source, sort_keys=True)], "FETCH")
+
+    def port(self, name):
+        """(the recipe, {file name: path}) of a port."""
+        recipe, place = ports.load(name), COMMON / "ports" / name
+        stamp, libs = self.sdk_stamp, self.libc
+        archives = [self.fetch(s) for s in recipe["source"]]
+        own = [*files_in(PORTS / name), BUILD / "ports.py"]
+        args = command("--dir", rel(place), "--sdk", rel(COMMON / "sdk"), "--zig", self.zig, "--name", name)
+        prepared = self.g.build(place / "prepared.stamp", "port", implicit=[*own, *archives, stamp], order_only=libs,
+                                args=f"{args} --phase prepare", what=f"{name}: подготовка")
+        files = {f: rel(place / "files" / f) for f in recipe["files"]}
+        self.g.build(list(files.values()), "port", implicit=[prepared, *libs], args=f"{args} --phase build",
+                     what=f"{name}: сборка")
+        self.g.phony(f"port/{name}", *files.values())
+        return recipe, files
+
+    # --- profiles ----------------------------------------------------------------
+
+    def profile(self, name, profile):
+        g, out, images = self.g, OUT / name, {}
+        kernel, payload = self.kernel()
+        efi, mkimage = self.bootloader()
+        root = self.root(name, profile) if "root" in profile else None
+
+        served = [f for driver in profile.get("drivers", ()) for f in self.driver(driver)]
+        for entry in profile.get("fs_files", ()):
+            file, manifest = self.app(entry["program"])
+            served.append((entry["program"], entry["path"], file))
+            if "manifest" in entry:
+                served.append((f"{entry['program']}.mf", entry["manifest"], manifest))
+
+        # The plan (grammar: srv_init::facts::parse_plan_line) and what it names.
+        plan = [f"# boot plan, profile {name} (profiles/{name}.toml)", "# name role prio image [facts=] [modules=]"]
+        pages = set()
+        for entry in profile.get("boot", ()):
+            line = f"{entry['name']} {entry['role']} {entry['priority']} {entry['image']}"
+            images[entry["image"]] = self.flat(entry["image"])
+            page = entry.get("facts")
+            if entry["role"] == "net" and self.settings["net_profile"] is not None:
+                page = None if self.settings["net_profile"].split() == ["dhcp"] else "net-profile"
+            if page:
+                line += f" facts=facts-{page}.bin"
+                pages.add(page)
+            if entry.get("modules"):
+                line += f" modules={','.join(n for n, _, _ in served)}"
+            plan.append(line)
+        if not profile.get("boot"):
+            init = []
+        else:
+            guid = self.guid(name, out, [*root[1], *images.values()]) if root else None
+            packed = dict(images)
+            for page in sorted(pages):
+                packed[f"facts-{page}.bin"] = self.facts(out, page, profile, served, guid)
+            packed |= {n: f for n, _, f in served if any(e.get("modules") for e in profile["boot"])}
+            plan_file = self.written(out / "boot.plan", "\n".join(plan) + "\n")
+            pack = self.make(out / "boot.pak", "pack",
+                             [plan_file, rel(out / "boot.pak"), *(f"{n}={f}" for n, f in packed.items())],
+                             [plan_file, *packed.values()])
+            init = [self.cargo(COMMON / "cargo/user" / TARGET / "release/srv-init", USER,
+                               ["-p", "srv-init", "--target", TARGET, "--features", "boot", "--release"]), pack]
+            g.phony(f"{name}/userspace", *init)
+
+        esp = g.build(out / "esp.img", "mkimage", [efi, payload, *init], implicit=[mkimage])
+        symbols = g.build(out / "kernel.elf", "copy", [kernel])
+        g.phony(f"{name}/image", esp, symbols)
+        iso = self.step(out / "nomad.iso", "iso", ["--out", rel(out / "nomad.iso"), "--esp", esp], "ISO",
+                        implicit=[esp, BUILD / "disk.py"])
+        g.phony(f"{name}/iso", iso, symbols)
+        if root:
+            volume = g.build(out / "root.hlfs", "mktree", implicit=[root[0], self.host_tool("hlfs-tools", "hlfs-mktree")],
+                             tree=rel(out / "root"), size=profile["root"].get("size_mib", 128))
+            usb = self.step(out / "usb.img", "usb",
+                            ["--out", rel(out / "usb.img"), "--esp", esp, "--root", volume, "--guid", guid], "USB",
+                            implicit=[esp, volume, guid, BUILD / "disk.py"])
+            g.phony(f"{name}/usb", usb, symbols)
+
+    def guid(self, name, out, held):
+        target = rel(out / "root.guid")
+        if pinned := self.settings["root_guid"]:
+            return self.written(target, pinned.lower())
+        return self.step(target, "root-guid", ["--out", target, "--profile", name, *held], "GUID", implicit=held)
+
+    def written(self, path, text):
+        """A small file the configuration itself writes."""
+        write_if_changed(ROOT / path, text)
+        return rel(path)
+
+    def facts(self, out, page, profile, served, guid):
+        target = rel(out / f"facts-{page}.bin")
+        if page == "net-profile":
+            text = self.written(out / "net.profile", self.settings["net_profile"])
+            return self.make(target, "net-profile", [text, target], [text])
+        texts = profile["facts"].get(page)
+        if texts is None:
+            raise BuildError(f"нет страницы фактов «{page}» ([facts] профиля)")
+        words, inputs = [], [*texts]
+        if page == "dev":
+            words, inputs = ["--key", self.key], [*inputs, self.key]
+        if page == "fs":
+            words = [w for _, path, file in served for w in ("--fs-file", f"{path}={file}")]
+            inputs += [file for _, _, file in served]
+            if guid:
+                words += ["--str", f"fs.root.guid={guid}"]
+                inputs.append(guid)
+        return self.make(target, "facts", [target, *words, *texts], inputs)
+
+    def root(self, name, profile):
+        """The root volume's tree: (its stamp, the files it holds)."""
+        about, out = profile["root"], OUT / name
+        files, dirs = dict(about.get("files", {})), [*about.get("dirs", ())]
+        dirs += ["system/binaries", "system/drv"]
+
+        def app(place, file, manifest):
+            files[f"{place}/{Path(file).name}"] = file
+            files[f"{place}/.forks/{Path(file).name}/nomad.manifest"] = manifest
+
+        for cmd in profile.get("commands", ()):
+            file, manifest = self.app(cmd)
+            if manifest is None:
+                raise BuildError(f"build/components.toml: у команды «{cmd}» нет grants")
+            app("system/binaries", file, manifest)
+        for driver in profile.get("drivers", ()):
+            for _, served, file in self.driver(driver):
+                files[served.lstrip("/")] = file
+        for port in profile.get("ports", ()):
+            recipe, built = self.port(port)
+            binary, *data = recipe["files"]
+            app(recipe["prefix"], self.trimmed(binary, built[binary]), self.app_manifest(binary, recipe["grants"]))
+            files |= {f"{recipe['prefix']}/{f}": built[f] for f in data}
+        plan = self.written(out / "root.json", json.dumps({"dirs": sorted(dirs), "files": files}, indent=1, sort_keys=True))
+        held = [files[k] for k in sorted(files)]
+        stamp = self.step(out / "root.stamp", "root-tree",
+                          ["--out", rel(out / "root"), "--plan", plan, "--stamp", rel(out / "root.stamp")], "ROOT",
+                          implicit=[plan, *held])
+        return stamp, [plan, *dict.fromkeys(held)]
+
+    def write(self):
+        self.rules()
+        # Outside out/, where a cleanup would lose it.
+        self.key = rel(USER / "sign/driver.key")
+        if not (ROOT / self.key).exists():
+            self.step(self.key, "driver-key", ["--key", self.key], "KEY")
+        stamp, libs = self.sdk()
+        g = self.g
+        g.phony("sdk", stamp, *libs)
+        for name, profile in profiles.load_all().items():
+            self.profile(name, profile)
+        g.phony("kernel-elf", *self.kernel())
+        g.phony("bootloader", *self.bootloader())
+        g.phony("programs", *(self.program(n)[0] for n in (*self.parts["utility"]["commands"], *self.parts["program"])))
+        for name in ports.names():
+            self.port(name)
+            self.sources += [PORTS / name, PORTS / name / "recipe.toml"]
+        sources = list(dict.fromkeys(self.sources))
+        g.build(OUT / "build.ninja", "configure", implicit=[*sources, SETTINGS] if SETTINGS.exists() else sources)
+        OUT.mkdir(exist_ok=True)
+        (OUT / "build.ninja").write_text("\n".join(g.lines) + "\n")
+
+
+def main():
+    Build().write()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BuildError as error:
+        sys.exit(f"Ошибка: {error}")

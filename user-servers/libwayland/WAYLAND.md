@@ -95,7 +95,7 @@ MEM_ALLOC frame; MEM_MAP; Frame::init
 C-программа собирается со **стоковыми заголовками** libwayland 1.26 (`c/include/`, MIT, правка одна: `<sys/types.h>` в `wayland-server-core.h` под `__has_include`, т.к. нативный мир — чистый ISO C) и с выводом стокового `wayland-scanner`. Набор экспортируемых `wl_*` совпадает с `libwayland-client.so` + `libwayland-server.so` (проверено `nm` по системным библиотекам).
 
 - **Rust-половина** (`src/`) — rlib, входит в `libposix.a` и `libmalloc.a` (два Rust staticlib в одной линковке невозможны: у каждого свой core). `__nomad_link_startup` обоих архивов зовёт `wayland_c::startup(tranche)`.
-- **C-половина** `wayland-c.c` — variadic-входы (`wl_proxy_marshal_flags`, `wl_resource_post_event`, `post_error`…: в stable Rust нет C variadics), `wl_list_*`, `wl_array_*`, `wl_signal_emit_mutable`, лог-хендлеры. `libc/build.py --sdk` компилирует её nomad-clang и добавляет в оба архива, заголовки кладёт в `sdk/include`.
+- **C-половина** `wayland-c.c` — variadic-входы (`wl_proxy_marshal_flags`, `wl_resource_post_event`, `post_error`…: в stable Rust нет C variadics), `wl_list_*`, `wl_array_*`, `wl_signal_emit_mutable`, лог-хендлеры. Сборка SDK компилирует её nomad-clang и добавляет в оба архива, заголовки кладёт в `sdk/include`.
 - **Таблицы интерфейсов** ядра протокола — те же Rust-статики, экспортированные под C-именами (`wl_surface_interface`; фича `c-abi`, `wl_scan.py --c-names`). Таблицы расширений (xdg-shell…) программа приносит сама из `wayland-scanner private-code`, как и на Linux.
 - **Вызов слушателей** без libffi: все аргументы Wayland целочисленного класса, функция зовётся как `f(a0, a1, w0..w19)` по x86-64 SysV (лишние слова игнорируются вызываемой стороной). На другой архитектуре крейт не собирается намеренно.
 
@@ -112,6 +112,30 @@ C-программа собирается со **стоковыми заголо
 Ядро для этого получило: `Link::recv_until` (таймаут), pinned `NomadLink::map`, `Display::{dispatch_until, reserve}` (legacy `wl_proxy_create`), `Server::{dispatch_until, create_resource, resources, set_global_filter, serial}`, `NewId(id≠0)` в `send_event` для ресурса, созданного заранее (порядок libwayland-server), модуль `shm` (общий для Rust- и C-композиторов), idle-хук `HostKernel::set_idle` — блокирующий приём на пустом канале сначала прокачивает другую сторону, так клиент и сервер живут в одном потоке теста.
 
 Проверено: `tests/e2e.c` (собирается build.rs системным cc со стоковыми заголовками) — C-композитор (`wl_compositor` + `wl_shm`) и C-клиент в одном потоке: registry/bind с версиями, форматы shm, пул из frame-капа, чтение пикселя композитором на commit, `wl_buffer.release`, frame-callback, `wl_resource_post_error` → `-1`/`EPROTO`/код/интерфейс/id у клиента, destroy-listener клиента. Под nomad: SDK собирается, клиент с xdg-shell линкуется и в native, и в `--posix` без неразрешённых символов. В QEMU не запускалось.
+
+## Кросс-сборка POSIX-клиентов
+
+SDK, собранный командой `python3 scripts/build.py sdk`, публикует
+`wayland-client.pc` и `wayland-server.pc`. Оба пакета ссылаются на
+`libposix.a`, в который уже входит C ABI Wayland. Протоколы
+`wayland-protocols` (stable, staging, unstable) сборка берёт из архива,
+закреплённого в `build/versions.toml`, а не с машины сборки.
+
+Для `wayland-utils 1.3.0` нужны Meson ≥ 1.3, Ninja, Clang, Zig,
+`pkg-config`, нативный `wayland-scanner` с его `.pc`-файлом и
+`wayland-protocols` ≥ 1.44. Из каталога исходников `wayland-utils`:
+
+```sh
+meson setup build-nomad --cross-file "$SDK/nomad-posix.cross" -Ddrm=disabled
+meson compile -C build-nomad
+```
+
+В `$SDK` указывается абсолютный путь к собранному SDK. Для этой сборки
+используйте путь без пробелов: `pkgconf` экранирует пробелы в
+`pkgdatadir`, а Meson передаёт значение дальше с экранированием. Cross-файл
+ищет целевые пакеты в `$SDK/lib/pkgconfig`. Сканер исполняется на
+машине сборки. Результат `build-nomad/wayland-info/wayland-info` —
+статический PIE для Nomad.
 
 ## Изменение ядра
 

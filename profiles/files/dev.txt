@@ -1,0 +1,10 @@
+# SRV.Dev's config (the driver signing key is added by the build).
+# The claim door's brand: b"devs" (devabi's DEV_BRAND_SERVICE).
+u64 dev.claim.brand.0 1937139044
+# How often to look for PCI cards plugged in or out.
+u64 dev.rewalk.ms 2000
+# `console` is the first stream instance (the PCI serial on the stand):
+# the name a shell or libc's stdio claims, never a bus address.
+str dev.alias.0 console
+u64 dev.alias.class.0 1
+u64 dev.alias.index.0 0

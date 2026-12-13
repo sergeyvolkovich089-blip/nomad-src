@@ -1,0 +1,7 @@
+# The toolchain smokes' file sessions.
+u64 fs.session.count 1
+# b"fseszig\0"
+u64 fs.session.0.brand 29107897244152678
+str fs.session.0.user zig-smoke
+str fs.session.0.root /tmp
+u64 fs.session.0.rights 15

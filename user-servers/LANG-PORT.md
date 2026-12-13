@@ -4,30 +4,30 @@
 
 ## Сборка
 
-Команды выполняются из `user-servers/`. Нужны Python с зависимостями `libc/build.py`, Zig 0.17.1, Rust 1.100.0 (`0ef1bc386`) с `rust-src` и `x86_64-unknown-none`. SDK использует Clang 22.1.8 и LLD из дистрибутива Zig. При первой сборке Cargo может загрузить зависимости sysroot.
+Команды выполняются из корня проекта. Версии Zig и Rust закреплены ([сборка](../scripts/README.md)). SDK использует Clang 22.1.8 и LLD из дистрибутива Zig. При первой сборке Cargo может загрузить зависимости sysroot.
 
 ```sh
-python3 libc/build.py --sdk target/sdk
-target/sdk/bin/nomad-clang compile -O2 libc/tests/c-smoke.c -o target/c-smoke.o
-target/sdk/bin/nomad-clang link target/c-smoke.o -o target/c-smoke
-target/sdk/bin/nomad-zig tools/toolchain/zig/smoke.zig -o target/zig-smoke
+python3 scripts/build.py sdk
+out/common/sdk/bin/nomad-clang compile -O2 prog.c -o prog.o
+out/common/sdk/bin/nomad-clang link prog.o -o prog
+out/common/sdk/bin/nomad-zig prog.zig -o prog
+cd user-servers
 python3 tools/toolchain/rust-std/prepare.py --core -p nomad-rt --features smoke --bin rust-smoke --release
 python3 tools/toolchain/rust-std/prepare.py --manifest-path tools/toolchain/rust-std/smoke/Cargo.toml --release
 ```
 
-Rust использует `x86_64-unknown-nomad.json`. Без `--core` драйвер накладывает PAL на отдельную копию `rust-src` в `target/` и вызывает Cargo с `-Zbuild-std`. Приложение пишет обычную `fn main()`. PAL делегирует старт, аллокатор, вывод, время, энтропию и futex в `nomad-rt`. `args_os()` читает блоб рождения. UTC доступно после публикации часов сервером времени. `std::fs`, сеть, запуск дочерних процессов и создание потоков остаются отдельными этапами.
+Rust использует `x86_64-unknown-nomad.json`. Без `--core` драйвер накладывает PAL на отдельную копию `rust-src` в `out/common/cargo/user/` и вызывает Cargo с `-Zbuild-std`. Приложение пишет обычную `fn main()`. PAL делегирует старт, аллокатор, вывод, время, энтропию и futex в `nomad-rt`. `args_os()` читает блоб рождения. UTC доступно после публикации часов сервером времени. `std::fs`, сеть, запуск дочерних процессов и создание потоков остаются отдельными этапами.
 
 Zig-программа экспортирует C-совместимую `main`, точку входа даёт `crt1.o`. Пример подключает `nomad.std_options`, `nomad.io`, `nomad.cwd` и обработчик паники. В `std.Io` реализованы создание, открытие и удаление обычных файлов, позиционное чтение и запись, размер, вывод, часы и энтропия. Доступ к файлам требует выданной загрузчиком двери `fses`. `-lc` при сборке `.o` выбирает целочисленный тип хендла в Zig 0.17.1. Финальная линковка использует архивы SDK Nomad.
 
 ### Проверка в QEMU
 
 ```sh
-cargo run -p build-bundle -- toolchain --release
-cd ../kernel/bootloader
-zig build run-qemu -Dinit="$(realpath ../../user-servers/target/x86_64-unknown-none/release/srv-init)"
+python3 scripts/build.py image --profile toolchain
+python3 scripts/debug.py run --profile toolchain
 ```
 
-Контрольный запуск OVMF/QEMU на четырёх vCPU дал `C-SMOKE-OK`, `ZIG-SMOKE-OK`, `RUST-SMOKE-OK` и `RUST-STD-SMOKE-OK` в последовательном журнале. `run-qemu` пишет его в `zig-out/serial.log`.
+В журнале `serial.log` должны появиться `C-SMOKE-OK`, `ZIG-SMOKE-OK`, `RUST-SMOKE-OK` и `RUST-STD-SMOKE-OK`.
 
 ## Проектирование
 

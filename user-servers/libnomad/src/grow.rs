@@ -11,28 +11,28 @@
 use crate::cap::CapHandle;
 
 /// Where the tables' VA slices start (above the window arena).
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "nomad"))]
 const GROW_BASE: usize = 0x0000_0003_4000_0000;
 /// One table's VA reservation (256 MiB — far past any pool budget).
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "nomad"))]
 const GROW_SLICE: usize = 0x1000_0000;
 /// The next free slice.
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "nomad"))]
 static NEXT_SLICE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(GROW_BASE);
 
 /// A growable array of `T` (slots start as `fill`).
 pub struct GrowTable<T: Copy> {
     fill: T,
     as_cap: CapHandle,
-    #[cfg(target_os = "none")]
+    #[cfg(any(target_os = "none", target_os = "nomad"))]
     base: usize,
-    #[cfg(target_os = "none")]
+    #[cfg(any(target_os = "none", target_os = "nomad"))]
     cap: usize,
-    #[cfg(not(target_os = "none"))]
+    #[cfg(not(any(target_os = "none", target_os = "nomad")))]
     host: alloc::vec::Vec<T>,
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", target_os = "nomad")))]
 extern crate alloc;
 
 /// How many bytes one growth step maps.
@@ -44,22 +44,22 @@ impl<T: Copy> GrowTable<T> {
         Self {
             fill,
             as_cap,
-            #[cfg(target_os = "none")]
+            #[cfg(any(target_os = "none", target_os = "nomad"))]
             base: 0,
-            #[cfg(target_os = "none")]
+            #[cfg(any(target_os = "none", target_os = "nomad"))]
             cap: 0,
-            #[cfg(not(target_os = "none"))]
+            #[cfg(not(any(target_os = "none", target_os = "nomad")))]
             host: alloc::vec::Vec::new(),
         }
     }
 
     /// The slots there are (used or not).
     pub fn capacity(&self) -> usize {
-        #[cfg(target_os = "none")]
+        #[cfg(any(target_os = "none", target_os = "nomad"))]
         {
             self.cap
         }
-        #[cfg(not(target_os = "none"))]
+        #[cfg(not(any(target_os = "none", target_os = "nomad")))]
         {
             self.host.len()
         }
@@ -67,7 +67,7 @@ impl<T: Copy> GrowTable<T> {
 
     /// All slots.
     pub fn slots(&self) -> &[T] {
-        #[cfg(target_os = "none")]
+        #[cfg(any(target_os = "none", target_os = "nomad"))]
         {
             if self.cap == 0 {
                 return &[];
@@ -75,7 +75,7 @@ impl<T: Copy> GrowTable<T> {
             // SAFETY: `cap` slots are mapped at `base`, initialised by `grow`.
             unsafe { core::slice::from_raw_parts(self.base as *const T, self.cap) }
         }
-        #[cfg(not(target_os = "none"))]
+        #[cfg(not(any(target_os = "none", target_os = "nomad")))]
         {
             &self.host
         }
@@ -83,7 +83,7 @@ impl<T: Copy> GrowTable<T> {
 
     /// All slots, mutably.
     pub fn slots_mut(&mut self) -> &mut [T] {
-        #[cfg(target_os = "none")]
+        #[cfg(any(target_os = "none", target_os = "nomad"))]
         {
             if self.cap == 0 {
                 return &mut [];
@@ -91,7 +91,7 @@ impl<T: Copy> GrowTable<T> {
             // SAFETY: as in `slots`; `&mut self` is the only access.
             unsafe { core::slice::from_raw_parts_mut(self.base as *mut T, self.cap) }
         }
-        #[cfg(not(target_os = "none"))]
+        #[cfg(not(any(target_os = "none", target_os = "nomad")))]
         {
             &mut self.host
         }
@@ -102,13 +102,13 @@ impl<T: Copy> GrowTable<T> {
     pub fn grow(&mut self) -> bool {
         let size = core::mem::size_of::<T>().max(1);
         let step = STEP_BYTES.div_ceil(size).max(1);
-        #[cfg(not(target_os = "none"))]
+        #[cfg(not(any(target_os = "none", target_os = "nomad")))]
         {
             let _ = self.as_cap;
             self.host.extend(core::iter::repeat_n(self.fill, step));
             true
         }
-        #[cfg(target_os = "none")]
+        #[cfg(any(target_os = "none", target_os = "nomad"))]
         {
             use crate::abi::CapKind;
             use crate::cap::Rights;
@@ -148,7 +148,7 @@ impl<T: Copy> GrowTable<T> {
 /// The process's pool: the one the composition installed, else the
 /// tranche's own `ROLE_POOL` (every loader maps the tranche at
 /// `TRANCHE_VA` for the task's life) — installed for the next caller.
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "nomad"))]
 fn own_pool() -> Option<CapHandle> {
     let pool = crate::window::pool();
     if pool.0 != 0 {

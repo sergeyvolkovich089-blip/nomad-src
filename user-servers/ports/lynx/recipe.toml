@@ -1,0 +1,59 @@
+# Lynx 2.9.2: the text browser over libposix and ncurses 6.5
+# (libncurses.a, the terminal descriptions compiled in). HTTP only:
+# there is no TLS library in the system yet.
+version = "2.9.2"
+prefix = "apps/lynx"
+grants = ["fs", "net"]
+files = ["lynx", "lynx.cfg", "lynx.lss", "start.html"]
+tools = ["make", "gcc", "ar", "ranlib", "patch", "tic", "infocmp"]
+
+[[source]]
+dir = "ncurses"
+url = ["https://ftp.gnu.org/gnu/ncurses/ncurses-6.5.tar.gz", "https://ftpmirror.gnu.org/ncurses/ncurses-6.5.tar.gz"]
+sha256 = "136d91bc269a9a5785e5f9e980bc76ab57428f604ce3e5a5a90cebc767971cc6"
+
+[[source]]
+dir = "lynx"
+url = [
+    "https://invisible-island.net/archives/lynx/tarballs/lynx2.9.2.tar.bz2",
+    "https://deb.debian.org/debian/pool/main/l/lynx/lynx_2.9.2.orig.tar.bz2",
+]
+sha256 = "7374b89936d991669e101f4e97f2c9592036e1e8cdaa7bafc259a77ab6fb07ce"
+
+[[prepare]]
+run = '''
+mkdir ncurses-build
+cd ncurses-build
+AR=ar RANLIB=ranlib CFLAGS="-O2 -w" ../ncurses/configure \
+    --host=x86_64-unknown-elf --build=x86_64-pc-linux-gnu --with-build-cc=gcc --prefix=/nomad \
+    --without-cxx --without-cxx-binding --without-ada --without-manpages --without-progs --without-tests \
+    --without-shared --without-debug --without-dlsym --disable-database --enable-widec --disable-ext-colors \
+    --disable-lib-suffixes --with-fallbacks=ansi,linux
+make -j"$JOBS" libs
+'''
+
+# No utmp around <pwd.h>; no freopen and no tmpfile in the libc.
+[[prepare]]
+in = "lynx"
+patch = "nomad.patch"
+
+[[prepare]]
+run = '''
+mkdir lynx-build
+cd lynx-build
+CFLAGS="-O2 -w" CPPFLAGS="-I$WORK/ncurses-build/include" LDFLAGS="-L$WORK/ncurses-build/lib" ../lynx/configure \
+    --host=x86_64-unknown-elf --build=x86_64-pc-linux-gnu --with-build-cc=gcc \
+    --prefix=/apps/lynx --sysconfdir=/apps/lynx --with-screen=ncurses \
+    --without-x --without-zlib --without-bzlib --without-pkg-config --disable-largefile --disable-full-paths \
+    --disable-trace --disable-ftp --disable-news --disable-finger --disable-dired --disable-nls --disable-idna \
+    --disable-rpath-hack --disable-file-upload --enable-widec
+'''
+
+# Lynx's makefile knows nothing of the SDK under it: from scratch.
+[[build]]
+in = "lynx-build"
+run = '''
+make clean
+make -j"$JOBS"
+cp lynx "$PORT/lynx.cfg" "$PORT/start.html" ../lynx/samples/lynx.lss "$DEST"
+'''

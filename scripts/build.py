@@ -1,150 +1,191 @@
 #!/usr/bin/env python3
-"""Build the Nomad kernel, UEFI bootloader, userspace, or boot image."""
+"""Builds Nomad images: the front door of the graph in out/build.ninja
+(scripts/README.md)."""
 
 import argparse
 import fcntl
+import json
 import os
 from pathlib import Path
 import shutil
-from tempfile import TemporaryDirectory
-from uuid import uuid4
+import subprocess
+import sys
 
-from common import ARTIFACTS, BOOTLOADER, GUESTS, KERNEL, TARGET, USER_GUESTS, USERSPACE
-from common import cli, require_file, run
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "build"))
 
+from common import COMMON, OUT, ROOT, SETTINGS, USER, BuildError, clean_env, write_if_changed
+import fetch
+import ports
+import profiles
+import toolchain
 
-KERNEL_ELF = KERNEL / "target" / TARGET / "release" / "nomad_kernel"
-
-
-def build_userspace(guest, env):
-    env = {**env, "CARGO_TARGET_DIR": str(USERSPACE / "target")}
-    run(["cargo", "run", "-p", "build-bundle", "--", guest, "--release"], USERSPACE, env)
-    init = require_file(USERSPACE / "target" / TARGET / "release" / "srv-init")
-    # The servers ride the boot pack (/nomad/boot.pak), not init.
-    images = "a" if guest == "toolchain" else guest
-    pack = require_file(USERSPACE / "servers" / "init" / "images" / images / "boot.pak")
-    return init, pack
+BASE_TOOLS = ("ninja", "objcopy", "cp", "mv")
 
 
-def build_image(guest, env):
-    init, pack = build_userspace(guest, env) if guest != "synthetic" else (None, None)
-    kernel = build_kernel(env)
-    run(["zig", "build", "image-tools"], BOOTLOADER, env)
-    tools = BOOTLOADER / "zig-out" / "bin"
-
-    # Publish the boot image and matching symbols only after mkimage succeeds.
-    result = ARTIFACTS / f"{guest}-{uuid4().hex[:12]}"
-    with TemporaryDirectory(prefix=".image-", dir=ARTIFACTS) as temp:
-        stage = Path(temp)
-        symbols = stage / "kernel.elf"
-        shutil.copyfile(kernel, symbols)
-        # mkimage caps the kernel payload at 16 MiB. Keep symbols in the separate ELF.
-        payload = stage / "kernel-boot.elf"
-        run(["objcopy", "--strip-debug", symbols, payload])
-        command = [tools / "mkimage", stage / "esp.img", tools / "BOOTX64.efi", payload]
-        if init is not None:
-            command += [init, pack]
-        run(command)
-        payload.unlink()
-        stage.rename(result)
-    link = result / ".latest"
-    link.symlink_to(result.name, target_is_directory=True)
-    link.replace(ARTIFACTS / f"latest-{guest}")
-    print(f"Образ: {result / 'esp.img'}\nСимволы: {result / 'kernel.elf'}")
-
-
-def build_iso(guest, env):
-    """The guest's image as an EFI-bootable ISO: the ESP partition of the
-    GPT image becomes the El Torito EFI boot image (xorriso)."""
-    import struct
-    build_image(guest, env)
-    image = (ARTIFACTS / f"latest-{guest}" / "esp.img").read_bytes()
-    header = image[512:1024]
-    if header[:8] != b"EFI PART":
-        raise SystemExit("esp.img: no GPT header")
-    table_lba = struct.unpack_from("<Q", header, 72)[0]
-    first, last = struct.unpack_from("<QQ", image, table_lba * 512 + 32)
-    with TemporaryDirectory(prefix=".iso-", dir=ARTIFACTS) as temp:
-        root = Path(temp) / "root"
-        root.mkdir()
-        (root / "efiboot.img").write_bytes(image[first * 512:(last + 1) * 512])
-        iso = ARTIFACTS / f"nomad-{guest}.iso"
-        run(["xorriso", "-as", "mkisofs", "-R", "-J", "-V", "NOMAD", "-e", "efiboot.img",
-             "-no-emul-boot", "-isohybrid-gpt-basdat", "-o", iso, root])
-    print(f"ISO: {iso}")
-
-
-def build_usb(guest, env):
-    """The guest as a USB stick image: GPT with the ESP and the HLFS root
-    volume built from build-bundle's root tree (scripts/disk.py)."""
-    from disk import esp_partition, write_disk
-    build_image(guest, env)
-    result = (ARTIFACTS / f"latest-{guest}").resolve()
-    tree = USERSPACE / "servers" / "init" / "images" / guest / "root"
-    if not tree.is_dir():
-        raise RuntimeError(f"build-bundle wrote no root tree for {guest}: {tree}")
-    root = result / "root.hlfs"
-    run(["cargo", "run", "-q", "--release", "-p", "hlfs-tools", "--bin", "hlfs-mktree", "--",
-         root, tree, "--size-mib", "128"], USERSPACE, env)
-    out = ARTIFACTS / f"nomad-{guest}-usb.img"
-    import uuid
-    root_guid = uuid.UUID((USERSPACE / "servers" / "init" / "images" / guest / "root.guid").read_text().strip())
-    write_disk(out, esp_partition((result / "esp.img").read_bytes()), root.read_bytes(), result.name, root_guid)
-    root.unlink()
-    print(f"USB: {out}")
-
-
-def build_kernel(env):
-    env = {
-        **env,
-        "CARGO_TARGET_DIR": str(KERNEL / "target"),
-        "CARGO_PROFILE_RELEASE_DEBUG": "2",
-        "CARGO_PROFILE_RELEASE_STRIP": "none",
-        "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO": "off",
+def settings(args):
+    """The switches that change the graph. They hold until the next
+    build.py run: plain `ninja` goes on with the last ones."""
+    net = None
+    if path := getattr(args, "net_profile", None) or os.environ.get("NOMAD_NET_PROFILE"):
+        boot = profiles.load(args.profile).get("boot", ())
+        if not any(entry["role"] == "net" for entry in boot):
+            raise BuildError(f"профиль «{args.profile}» не запускает srv-net")
+        net = Path(path).read_text()
+    elif os.environ.get("NOMAD_NET_DHCP") == "1":
+        net = "dhcp\n"
+    mount_table = os.environ.get("NOMAD_FS_MOUNT_TABLE")
+    return {
+        "net_profile": net,
+        "syscall_trace": os.environ.get("NOMAD_SYSCALL_TRACE") == "1",
+        "root_guid": os.environ.get("NOMAD_ROOT_GUID"),
+        "mount_table": str(Path(mount_table).resolve()) if mount_table else None,
     }
-    features = "kernel-bin"
-    if os.environ.get("NOMAD_SYSCALL_TRACE") == "1":
-        features += ",syscall-trace"
-    run(["cargo", "build", "-p", "nomad-kernel", "--features", features,
-         "--release", "--target", TARGET], KERNEL, env)
-    return require_file(KERNEL_ELF)
+
+
+def check_host(args):
+    tools = list(BASE_TOOLS)
+    if args.task == "iso":
+        tools.append("xorriso")
+    used = []
+    if getattr(args, "profile", None) and args.task in ("iso", "usb", "image", "userspace"):
+        used = profiles.load(args.profile).get("ports", ())
+    elif args.task == "port":
+        used = args.name
+    for port in used:
+        tools += ports.load(port)["tools"]
+    toolchain.check_tools(tools)
+    try:
+        import yaml  # noqa: F401  (the generator of libc's headers)
+    except ImportError:
+        raise BuildError("не хватает модуля Python: PyYAML") from None
+    toolchain.check_rust()
+    return toolchain.zig()
+
+
+def configure():
+    done = subprocess.run([sys.executable, "-B", ROOT / "build/configure.py"], cwd=ROOT, env=clean_env())
+    if done.returncode:
+        raise SystemExit(done.returncode)
+
+
+def ninja(targets, args):
+    command = ["ninja", "-f", "out/build.ninja", *targets]
+    if args.jobs:
+        command += ["-j", str(args.jobs)]
+    if args.verbose:
+        command.append("-v")
+    if args.explain:
+        command += ["-d", "explain"]
+    done = subprocess.run(command, cwd=ROOT, env=clean_env())
+    if done.returncode:
+        raise SystemExit(done.returncode)
+
+
+def fetch_all():
+    """Everything the build ever downloads: after it no network is needed."""
+    sources = [toolchain.VERSIONS["wayland-protocols"]]
+    for name in ports.names():
+        sources += ports.load(name)["source"]
+    for source in sources:
+        print(fetch.archive(source))
+    for directory in ("kernel", "user-servers"):
+        subprocess.run(["cargo", "fetch", "--locked"], cwd=ROOT / directory, env=clean_env(), check=True)
+
+
+def run_tests(args):
+    """Host tests. The marked ones need files the graph builds."""
+    ninja(["sdk", "out/common/images/srv-timer"], args)
+    env = clean_env(CARGO_TARGET_DIR=COMMON / "cargo/user", NOMAD_SDK=COMMON / "sdk")
+    for command in (["cargo", "test", "--locked", "--workspace"],
+                    ["cargo", "test", "--locked", "-p", "srv-init", "--", "--ignored"],
+                    ["sh", "native/host-test.sh"]):
+        print("+", " ".join(command), flush=True)
+        subprocess.run(command, cwd=USER, env=env, check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Сборка Nomad для x86_64 UEFI")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-j", "--jobs", type=int, help="число параллельных задач")
+    common.add_argument("-v", "--verbose", action="store_true", help="показывать команды целиком")
+    common.add_argument("--explain", action="store_true", help="показывать, почему шаг выполняется")
     tasks = parser.add_subparsers(dest="task", required=True)
-    image = tasks.add_parser("image", help="собрать загрузочный GPT/ESP-образ")
-    image.add_argument("--guest", choices=GUESTS, default="synthetic")
-    iso = tasks.add_parser("iso", help="собрать загрузочный EFI ISO (xorriso)")
-    iso.add_argument("--guest", choices=USER_GUESTS, default="console")
-    usb = tasks.add_parser("usb", help="собрать образ USB-флешки (GPT: ESP + корневой том HLFS)")
-    usb.add_argument("--guest", choices=USER_GUESTS, default="console")
-    tasks.add_parser("kernel", help="собрать ELF ядра с отладочными символами")
-    tasks.add_parser("bootloader", help="собрать BOOTX64.efi")
-    userspace = tasks.add_parser("userspace", help="собрать комплект пользовательских серверов")
-    userspace.add_argument("--guest", choices=USER_GUESTS, default="a")
+
+    def image_task(name, default, text):
+        task = tasks.add_parser(name, help=text, parents=[common])
+        task.add_argument("--profile", "--guest", default=default, help=f"профиль из profiles/ (по умолчанию {default})")
+        task.add_argument("--net-profile", type=Path, help="профиль IPv4, созданный netcfg")
+
+    image_task("image", "synthetic", "загрузочный GPT/ESP-образ")
+    image_task("iso", "console", "загрузочный EFI ISO")
+    image_task("usb", "console", "образ USB-флешки: ESP и корневой том HLFS")
+    image_task("userspace", "a", "srv-init и boot.pak")
+    port = tasks.add_parser("port", help="отдельный порт", parents=[common])
+    port.add_argument("name", nargs="+", help=f"имя из user-servers/ports ({', '.join(ports.names())})")
+    for name, text in (("kernel", "ELF ядра с отладочными символами"), ("bootloader", "BOOTX64.efi"),
+                       ("sdk", "SDK для программ на C и Zig"), ("programs", "все программы на C"),
+                       ("test", "тесты user-servers на машине сборки"),
+                       ("profiles", "показать профили"), ("fetch", "заранее скачать всё для сборки без сети"),
+                       ("clean", "удалить out/")):
+        tasks.add_parser(name, help=text, parents=[common])
     args = parser.parse_args()
 
-    ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env.setdefault("ZIG_GLOBAL_CACHE_DIR", str(ARTIFACTS / "zig-cache"))
-    # Zig and build-bundle use shared output paths inside their workspaces.
-    with (ARTIFACTS / ".build.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if args.task == "image":
-            build_image(args.guest, env)
-        elif args.task == "usb":
-            build_usb(args.guest, env)
-        elif args.task == "iso":
-            build_iso(args.guest, env)
-        elif args.task == "kernel":
-            print(build_kernel(env))
-        elif args.task == "bootloader":
-            run(["zig", "build"], BOOTLOADER, env)
-            print(require_file(BOOTLOADER / "zig-out" / "bin" / "BOOTX64.efi"))
-        else:
-            print(build_userspace(args.guest, env))
+    if args.task == "profiles":
+        for name, profile in profiles.load_all().items():
+            print(f"{name:12} {profile.get('description', '')}")
+        return
+    if args.task == "fetch":
+        toolchain.zig()
+        toolchain.check_rust()
+        return fetch_all()
+
+    OUT.mkdir(exist_ok=True)
+    with (OUT / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Жду другую сборку в этом дереве…", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.task == "clean":
+            for path in OUT.iterdir():
+                if path.name != ".lock":
+                    shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+            return
+        if profile := getattr(args, "profile", None):
+            chosen = profiles.load(profile)
+            if chosen.get("abstract"):
+                raise BuildError(f"профиль «{profile}» — только основа для других")
+            if args.task == "usb" and "root" not in chosen:
+                raise BuildError(f"у профиля «{profile}» нет корневого тома ([root])")
+            if args.task == "userspace" and "boot" not in chosen:
+                raise BuildError(f"профиль «{profile}» не содержит серверов")
+        check_host(args)
+        write_if_changed(SETTINGS, json.dumps(settings(args), indent=1) + "\n")
+        configure()
+        if args.task == "test":
+            return run_tests(args)
+        targets = {"kernel": ["kernel-elf"], "bootloader": ["bootloader"], "sdk": ["sdk"], "programs": ["programs"],
+                   "port": [f"port/{name}" for name in getattr(args, "name", ())]}
+        ninja(targets.get(args.task) or [f"{args.profile}/{args.task}"], args)
+        results = {
+            "image": [OUT / str(profile) / "esp.img", OUT / str(profile) / "kernel.elf"],
+            "iso": [OUT / str(profile) / "nomad.iso"], "usb": [OUT / str(profile) / "usb.img"],
+            "userspace": [OUT / str(profile) / "boot.pak"],
+            "kernel": [COMMON / "cargo/kernel/x86_64-unknown-none/release/nomad_kernel"],
+            "bootloader": [COMMON / "bootloader/bin/BOOTX64.efi"], "sdk": [COMMON / "sdk"],
+            "programs": [COMMON / "programs"], "port": [COMMON / "ports" / n for n in getattr(args, "name", ())],
+        }
+        for path in results[args.task]:
+            print(path.relative_to(ROOT))
 
 
 if __name__ == "__main__":
-    raise SystemExit(cli(main))
+    try:
+        main()
+    except (BuildError, OSError) as error:
+        sys.exit(f"Ошибка: {error}")
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode if error.returncode > 0 else 1)
+    except KeyboardInterrupt:
+        sys.exit(130)

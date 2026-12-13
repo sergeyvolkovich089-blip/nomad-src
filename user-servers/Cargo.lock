@@ -819,11 +819,11 @@ dependencies = [
 
 [[package]]
 name = "hlfs"
-version = "0.2.0"
+version = "0.4.0"
 
 [[package]]
 name = "hlfs-tools"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "hlfs",
 ]
@@ -942,6 +942,7 @@ name = "libwayland"
 version = "0.1.0"
 dependencies = [
  "libnomad",
+ "mimoza-libmalloc",
 ]
 
 [[package]]

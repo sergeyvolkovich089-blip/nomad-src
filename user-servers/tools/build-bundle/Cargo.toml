@@ -2,7 +2,7 @@
 name = "build-bundle"
 version = "0.1.0"
 edition = "2021"
-description = "The boot-bundle step (PORT.md §4 №8): build the boot bins, generate the facts pages, embed them into srv-init"
+description = "The format steps of a boot image: flat images, facts pages, manifests, the boot pack (build/configure.py runs them)"
 
 [dependencies]
 # The boot pack writer (/nomad/boot.pak: the images, facts pages, plan).

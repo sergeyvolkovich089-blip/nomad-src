@@ -156,7 +156,7 @@
 | Упаковка составных слов (размер, прямоугольник, режим, раскладка буфера) | [abi/displayabi/src/lib.rs](abi/displayabi/src/lib.rs) |
 | Состояние сервера за швами `Memory` и `Scanout`, host-тесты | [servers/display/src/core.rs](servers/display/src/core.rs), [tests.rs](servers/display/src/tests.rs) |
 | Бэкенд GOP: копирование прямоугольника, `sfence` после WC-записи | [servers/display/src/gop.rs](servers/display/src/gop.rs) |
-| Загрузочный бинарник, роль `SrvDisplay` в `srv-init`, бинарник в `build-bundle` | [main.rs](servers/display/src/main.rs), [init](servers/init/src/main.rs) |
+| Загрузочный бинарник, роль `SrvDisplay` в `srv-init` | [main.rs](servers/display/src/main.rs), [init](servers/init/src/main.rs) |
 
 Решения среза:
 

@@ -8,7 +8,7 @@ Kept: `src`, `include`, `hdr`, `config`, `shared`, `startup`,
 `utils/hdrgen`. Dropped: tests, docs, benchmarks, fuzzing, the other
 utils. The `CMakeLists.txt` files stay as the reference for which
 support objects an entry point needs; the nomad build does not use
-CMake (see `user-servers/libc/build.py`).
+CMake (see `user-servers/libc/contents.py`).
 
 The compiler must match: clang 22.1.8 (`zig cc` 0.17.1 ships it).
 

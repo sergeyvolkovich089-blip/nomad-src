@@ -6,9 +6,15 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
+import sys
 from tempfile import mkdtemp
 
-from common import ARTIFACTS, GUESTS, cli, require_file, run
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "build"))
+
+from common import OUT
+import profiles
 
 
 FIRMWARE_PAIRS = (
@@ -19,6 +25,12 @@ FIRMWARE_PAIRS = (
     ("/usr/share/edk2/ovmf", "OVMF_CODE.fd", "OVMF_VARS.fd"),
     ("/usr/share/OVMF", "OVMF_CODE.fd", "OVMF_VARS.fd"),
 )
+
+
+def require_file(path):
+    if not path.is_file():
+        raise RuntimeError(f"Файл не найден: {path}")
+    return path
 
 
 def find_firmware(args):
@@ -40,7 +52,8 @@ def qemu_path(path):
     return str(path).replace(",", ",,")
 
 
-def run_qemu(args, build_dir):
+def run_qemu(args, build_dir, machine):
+    """`machine`: the profile's [qemu] table."""
     image = require_file(build_dir / "esp.img")
     symbols = require_file(build_dir / "kernel.elf") if args.gdb else None
     qemu = shutil.which("qemu-system-x86_64")
@@ -49,7 +62,7 @@ def run_qemu(args, build_dir):
     code, variables = find_firmware(args)
     usb_disk = require_file(args.usb_disk.resolve()) if args.usb_disk else None
 
-    logs = Path(mkdtemp(prefix="qemu-", dir=ARTIFACTS))
+    logs = Path(mkdtemp(prefix="qemu-", dir=build_dir))
     vars_copy = logs / "OVMF_VARS.fd"
     shutil.copyfile(variables, vars_copy)
     command = [
@@ -70,7 +83,7 @@ def run_qemu(args, build_dir):
     # NOMAD_QEMU_TRACE="amdvi_ir*": QEMU trace events (to stderr).
     if os.environ.get("NOMAD_QEMU_TRACE"):
         command += ["-trace", os.environ["NOMAD_QEMU_TRACE"]]
-    if args.guest in ("a", "b", "full", "toolchain") or args.net:
+    if machine.get("nic") or args.net:
         # Slot 03.0: the stand's baked INTA route (dev.route) names it.
         nic = {
             "virtio": "virtio-net-pci,netdev=stand,iommu_platform=on,disable-legacy=on,addr=03.0",
@@ -78,7 +91,7 @@ def run_qemu(args, build_dir):
             "e1000e": "e1000e,netdev=stand,addr=03.0",
         }[args.nic]
         command += ["-netdev", f"user,id=stand{'' if args.net else ',restrict=on'}", "-device", nic]
-    if args.guest == "usb" or usb_disk is not None or args.usb_kbd:
+    if machine.get("usb") or usb_disk is not None or args.usb_kbd:
         if args.usb_bridge:
             # The controller behind a root port (bus 1), as on real boards.
             command += ["-device", "pcie-root-port,id=usbport,chassis=2,addr=08.0",
@@ -119,7 +132,8 @@ def run_qemu(args, build_dir):
         gdb_commands = Path(__file__).with_name("qemu.gdb").resolve()
         os.execvpe("gdb", ["gdb", str(symbols), "-ex", f"target remote | exec {shlex.join(command)}",
                            "-x", str(gdb_commands)], env)
-    run(command, env=env)
+    print(f"+ {shlex.join(command)}", flush=True)
+    subprocess.run(command, env=env, check=True)
 
 
 def positive_int(value):
@@ -160,16 +174,23 @@ def main():
                         help="сетевая карта гостей a/b (drv-net или drv-nic)")
     launch.add_argument("--net", action="store_true",
                         help="сетевая карта с выходом в сеть хоста и интернет (без ключа гость изолирован)")
-    launch.add_argument("--guest", choices=GUESTS, default="synthetic")
-    launch.add_argument("--build-dir", type=Path, help="каталог конкретной сборки")
+    launch.add_argument("--profile", "--guest", default="synthetic", help="профиль из profiles/")
+    launch.add_argument("--build-dir", type=Path, help="каталог с esp.img и kernel.elf (копия out/<профиль>)")
     args = parser.parse_args()
 
-    selected = args.build_dir or ARTIFACTS / f"latest-{args.guest}"
-    if not selected.is_dir():
-        raise RuntimeError(f"Сборка не найдена: {selected}. Выполните scripts/build.py image.")
-    ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    run_qemu(args, selected.resolve())
+    machine = profiles.load(args.profile).get("qemu", {})
+    selected = args.build_dir or OUT / args.profile
+    if not (selected / "esp.img").is_file():
+        raise RuntimeError(f"Сборка не найдена: {selected}. Выполните scripts/build.py image --profile {args.profile}.")
+    run_qemu(args, selected.resolve(), machine)
 
 
 if __name__ == "__main__":
-    raise SystemExit(cli(main))
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"{error.cmd[0]} завершился с кодом {error.returncode}.")
+    except (OSError, RuntimeError) as error:
+        sys.exit(f"Ошибка: {error}")
+    except KeyboardInterrupt:
+        sys.exit(130)

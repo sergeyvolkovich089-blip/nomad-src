@@ -7,7 +7,7 @@
 libc реализует **стандартную библиотеку ISO C (C23) и ничего больше**: ни POSIX, ни GNU, ни BSD.
 
 - Список функций задаёт `libc/iso-c.txt` (функции C23 по заголовкам, Annex B). Тег `stdc` в yaml llvm-libc не годится как источник: под ним лежат и POSIX/BSD-имена.
-- Публичный заголовок объявляет только функции из этого списка, для которых есть реализация, и только типы стандарта (`STD_TYPES` в `build.py`).
+- Публичный заголовок объявляет только функции из этого списка, для которых есть реализация, и только типы стандарта (`STD_TYPES` в `contents.py`).
 - Внутренние имена — только зарезервированные (`__nomad_*`, пространство имён `__llvm_libc_22_1_8_`).
 - `errno.h` дополнен кодами `ENAMETOOLONG`, `ENOSYS`, `ENOTEMPTY`, `ELOOP`, `ENOTSUP` с линуксовыми номерами. ISO резервирует за `errno.h` все имена `E[0-9A-Z]*`, так что за стандарт это не выходит.
 - Нет: `threads.h`, `complex.h`, Annex K, десятичной плавающей точки.
@@ -138,12 +138,12 @@ libc **не зависит от libposix**. Ей нужны только ABI я�
 
 ## 6. Сборка
 
-`libc/build.py` (компилятор — clang 22.1.8 из zig 0.17.1, той же версии, что исходники):
+Состав библиотеки описывает `libc/contents.py`, шаги выполняет общий граф (`python3 scripts/build.py sdk`). Компилятор — clang 22.1.8 из zig 0.17.1, той же версии, что исходники.
 
-- читает `iso-c.txt` и ищет исходник каждой функции: сначала overlay `libc/nomad/src/<заголовок>/<имя>.cpp`, затем vendor `generic/`, `x86_64/`, плоский каталог;
-- генерирует заголовки через hdrgen с фильтром `-e`. Заголовок, где ещё нет ни одной функции, объявляет ноль функций (сторожевое имя `__nomad_none__`, иначе hdrgen вывел бы всё);
-- компилирует инкрементально (`-MD`), с флагами `-fstack-protector-strong`, `-ftrivial-auto-var-init=pattern`, `-ffunction-sections -fdata-sections`;
-- результат в `target/libc/`: `include/`, `lib/libc.a`, `lib/crt1.o`, `gaps.txt`.
+- `contents.py` читает `iso-c.txt` и ищет исходник каждой функции: сначала overlay `libc/nomad/src/<заголовок>/<имя>.cpp`, затем vendor `generic/`, `x86_64/`, плоский каталог;
+- он же генерирует заголовки через hdrgen с фильтром `-e`. Заголовок, где ещё нет ни одной функции, объявляет ноль функций (сторожевое имя `__nomad_none__`, иначе hdrgen вывел бы всё);
+- каждый объект — отдельный шаг графа с зависимостями от `-MD`; флаги — `-fstack-protector-strong`, `-ftrivial-auto-var-init=pattern`, `-ffunction-sections -fdata-sections`;
+- результат в `out/common/libc/`: `include/`, `gaps.txt`; `libc.a` и `crt1.o` ложатся сразу в SDK.
 
 Правки vendor-кода перечислены в `vendor/llvm-libc/NOMAD.md`. Их две:
 
@@ -152,7 +152,7 @@ libc **не зависит от libposix**. Ей нужны только ABI я�
 
 ## 7. SDK
 
-`python3 libc/build.py --sdk DIR` собирает:
+`python3 scripts/build.py sdk` собирает SDK в `out/common/sdk` (ниже — DIR):
 
 ```
 DIR/include/     заголовки libc, <nomad.h>, <nomad/ring.h>, <nomad/fsfile.h>, <nomad/proto/*.h>
@@ -173,7 +173,7 @@ zig ld.lld -static -pie --no-dynamic-linker -z max-page-size=4096 -z noexecstack
     --gc-sections DIR/lib/crt1.o prog.o DIR/lib/libc.a DIR/lib/libmalloc.a -o prog
 ```
 
-Получается static-PIE ELF, в котором из релокаций есть только `R_X86_64_RELATIVE` (их применяет загрузчик). Есть сегмент `PT_TLS` (`errno` хранится в TLS потока). build-bundle разворачивает такой ELF в плоский образ так же, как образы на Rust.
+Получается static-PIE ELF, в котором из релокаций есть только `R_X86_64_RELATIVE` (их применяет загрузчик). Есть сегмент `PT_TLS` (`errno` хранится в TLS потока). Сборка разворачивает такой ELF в плоский образ так же, как образы на Rust.
 
 ## 8. Проверка и пробелы
 
@@ -185,9 +185,9 @@ zig ld.lld -static -pie --no-dynamic-linker -z max-page-size=4096 -z noexecstack
 - `clock`, `timespec_getres`;
 - файлы: запись в несколько страниц, `fseek`/`ftell`/`EOF`, дописывание, `wx`, `rename` с `.`, `remove`. Короткие записи отправляются через `FS_OP_WRITE_BUF`, где длина полезных данных передаётся в кадре.
 
-В конце печатает `C-SMOKE-OK` или `C-SMOKE-FAIL`. `build-bundle` собирает его через `nomad-clang` в образ гостя A. `srv-init` выдаёт ему дверь FS. Общий прогон примеров описан в [LANG-PORT.md](LANG-PORT.md).
+В конце печатает `C-SMOKE-OK` или `C-SMOKE-FAIL`. Он входит в профиль `a`. `srv-init` выдаёт ему дверь FS. Общий прогон примеров описан в [LANG-PORT.md](LANG-PORT.md).
 
-**Пробелы** (`target/libc/gaps.txt`, 147):
+**Пробелы** (`out/common/libc/gaps.txt`, 147):
 
 | Область | Чего нет |
 |---|---|

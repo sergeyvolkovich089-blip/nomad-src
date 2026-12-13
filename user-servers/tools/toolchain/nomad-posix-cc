@@ -1,0 +1,18 @@
+#!/bin/sh
+# A compiler driver for build systems that call the C compiler to link.
+set -eu
+sdk=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+
+if [ "${0##*/}" = nomad-posix-ld ]; then
+    exec "${ZIG:-zig}" ld.lld -static -pie --no-dynamic-linker -e _start \
+        -z max-page-size=4096 -z noexecstack --gc-sections \
+        -z separate-code -z now -z relro \
+        "$sdk/lib/crt1.o" "$@" "$sdk/lib/libc.a" "$sdk/lib/libposix.a"
+fi
+
+exec "${CLANG:-clang}" --target=x86_64-unknown-none-elf -Qunused-arguments \
+    --ld-path="$sdk/bin/nomad-posix-ld" -nostdlib -ffreestanding -nostdinc \
+    -isystem "$sdk/posix/include" -isystem "$sdk/include" \
+    -isystem "$("${CLANG:-clang}" -print-resource-dir)/include" \
+    -fPIE -mno-red-zone -fstack-protector-strong -Xclang -fstack-clash-protection \
+    -ftls-model=local-exec "$@"

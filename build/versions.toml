@@ -1,0 +1,22 @@
+# Everything the build takes from outside the tree, pinned.
+# Ports pin their own sources in user-servers/ports/<name>/recipe.toml;
+# crates are pinned by the Cargo.lock files (cargo runs with --locked).
+
+[rust]
+# rust-toolchain.toml names the release; the Nomad PAL patches this
+# exact source tree (tools/toolchain/rust-std/prepare.py).
+version = "1.100.0"
+commit = "0ef1bc386059596dada8fb65b50425aab2ea637a"
+
+[zig]
+# Also the C compiler: its clang 22.1.8 must match vendor/llvm-libc.
+version = "0.17.1"
+
+[zig.x86_64-linux]
+url = ["https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz"]
+sha256 = "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+
+[wayland-protocols]
+version = "1.50"
+url = ["https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz"]
+sha256 = "4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5"

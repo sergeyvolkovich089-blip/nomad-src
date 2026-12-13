@@ -1,0 +1,9 @@
+description = "стенд драйвера USB"
+
+boot = [
+    { name = "fs", role = "fs", priority = 110, image = "srv-fs" },
+    { name = "usb", role = "usb", priority = 105, image = "drv-usb" },
+]
+
+[qemu]
+usb = true

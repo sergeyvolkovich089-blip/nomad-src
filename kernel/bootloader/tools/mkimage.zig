@@ -356,10 +356,10 @@ pub fn main(init: std.process.Init) !void {
     const efi_path = it.next() orelse return error.Usage;
     const kernel_path = it.next() orelse return error.Usage;
     // Необязательный четвёртый аргумент (шапка Usage его обещает):
-    // настоящий userspace-ELF, srv-init из build-bundle. Без него —
+    // настоящий userspace-ELF, srv-init. Без него —
     // синтетический драйвер п.3.
     const init_path = it.next();
-    // Пятый — boot pack (build-bundle: images/<guest>/boot.pak).
+    // Пятый — boot pack (out/<профиль>/boot.pak).
     const pack_path = it.next();
 
     const efi = try readAll(io, gpa, efi_path, 4 << 20);

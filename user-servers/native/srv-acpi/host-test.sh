@@ -34,8 +34,8 @@ $CC $strict $san -fno-sanitize=alignment -I"$here/include" -isystem "$uacpi/incl
 "$out/test_acpi" "$dtb/dtbfiles/qemu-a64virt.dtb"
 
 if [ "${1:-}" = target ]; then
-    sdk=${NOMAD_SDK:-"$root/target/sdk"}
-    export NOMAD_SDK="$sdk" ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-"$root/target/zig-cache"}"
+    sdk=${NOMAD_SDK:-"$root/../out/common/sdk"}
+    export NOMAD_SDK="$sdk" ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-"$root/../out/common/zig-cache"}"
     for f in "$here"/src/*.c "$uacpi"/source/*.c "$dtb"/src/*.c; do
         case $f in "$here"/*) warn="-Wall -Wextra -Werror" ;; *) warn="-w" ;; esac
         # shellcheck disable=SC2086

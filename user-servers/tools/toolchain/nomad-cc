@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""A cc-shaped front of nomad-clang --posix for configure scripts and
+makefiles: `cc -c x.c -o x.o`, `cc x.c y.o -lfoo -o prog`, `cc -E x.c`."""
+
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+CLANG = str(Path(__file__).resolve().with_name("nomad-clang"))
+# The ISO C libc holds everything these would: nothing to link.
+NO_LIBS = {"-lc", "-lm", "-lposix", "-lnsl", "-lsocket"}
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or "--version" in args or "-v" in args or "-V" in args:
+        return subprocess.call([CLANG, "compile", "--posix", "--version"])
+    flags, sources, link, out = [], [], [], None
+    mode = "link"
+    it = iter(args)
+    for a in it:
+        if a == "-o":
+            out = next(it)
+        elif a == "-c":
+            mode = "compile"
+        elif a == "-E":
+            mode = "cpp"
+        elif a == "-S":
+            mode = "asm"
+        elif a in ("-I", "-D", "-U", "-include", "-isystem", "-MF", "-MT"):
+            flags += [a, next(it)]
+        elif a.endswith((".c", ".S")):
+            sources.append(a)
+        elif a in NO_LIBS or a in ("-static", "-s", "-g", "-pipe", "-rdynamic"):
+            pass
+        elif a.endswith((".o", ".a")) or a.startswith(("-l", "-L")):
+            link.append(a)
+        elif a.startswith("-Wl,"):
+            link += a[4:].split(",")
+        else:
+            flags.append(a)
+    base = [CLANG, "compile", "--posix", "-std=gnu17", *flags]
+    if mode == "cpp":
+        return subprocess.call([*base, "-E", *sources, *(["-o", out] if out else [])])
+    if mode == "asm":
+        return subprocess.call([*base, "-S", *sources, *(["-o", out] if out else [])])
+    if mode == "compile":
+        for s in sources:
+            rc = subprocess.call([*base, s, "-o", out or Path(s).stem + ".o"])
+            if rc:
+                return rc
+        return 0
+    with tempfile.TemporaryDirectory() as tmp:
+        objs = []
+        for i, s in enumerate(sources):
+            obj = str(Path(tmp) / f"{i}.o")
+            rc = subprocess.call([*base, s, "-o", obj])
+            if rc:
+                return rc
+            objs.append(obj)
+        return subprocess.call([CLANG, "link", "--posix", *objs, *link, "-o", out or "a.out"])
+
+
+sys.exit(main())

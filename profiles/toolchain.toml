@@ -1,0 +1,11 @@
+description = "стенд A и программы на Zig, Rust core и Rust std"
+inherits = "a"
+
+boot = [
+    { name = "zig-smoke", role = "zig-smoke", priority = 60, image = "zig-smoke" },
+    { name = "rust-smoke", role = "rust-smoke", priority = 60, image = "rust-smoke" },
+    { name = "rust-std-smoke", role = "rust-std-smoke", priority = 60, image = "rust-std-smoke" },
+]
+
+[facts]
+fs = ["profiles/files/fs-toolchain.txt"]

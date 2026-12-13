@@ -1,27 +1,97 @@
 # Сборка и отладка Nomad
 
-Понадобятся Linux, Python 3.8+, Cargo с таргетом `x86_64-unknown-none`, Zig 0.17.1 и `objcopy` из GNU Binutils. Для запуска нужны `qemu-system-x86_64` и OVMF, для отладки ядра — GDB. Пути в примерах указаны от корня проекта.
+Путь к образу один: `scripts/build.py` читает профиль, составляет граф зависимостей и отдаёт его Ninja. Cargo и Zig работают внутри графа отдельными шагами.
 
-## Сборка
+## Что нужно
 
-```bash
-rustup target add x86_64-unknown-none
-python3 scripts/build.py image
-python3 scripts/build.py image --guest a
+- Linux x86-64, Python 3.12 или новее с модулем PyYAML, Ninja, `objcopy` из GNU Binutils.
+- Rust через [rustup](https://rustup.rs). Версию задаёт `rust-toolchain.toml`, rustup поставит её сам.
+- Zig 0.17.1. Если в `PATH` другая версия, сборка скачает нужную в кэш.
+- Для профилей с портами (`console`, `full`) — `git`, `make`, `gcc`, `patch`, `tic` и `infocmp` из ncurses, `nroff` из groff. Для ISO — `xorriso`.
+- Для запуска — `qemu-system-x86_64` и OVMF, для отладки ядра — GDB.
+
+Нехватку программ `build.py` показывает до начала сборки.
+
+## Команды
+
+```sh
+python3 scripts/build.py profiles                # какие есть профили
+python3 scripts/build.py image --profile a       # загрузочный образ: out/a/esp.img
+python3 scripts/build.py usb --profile full      # образ флешки: out/full/usb.img
+python3 scripts/build.py iso --profile console   # out/console/nomad.iso
+python3 scripts/build.py test                    # тесты user-servers на машине сборки
+python3 scripts/build.py fetch                   # скачать всё заранее, дальше сеть не нужна
+python3 scripts/build.py clean                   # удалить out/
 ```
 
-`image` по умолчанию кладёт в EFI-образ синтетический `init`. `--guest a` собирает `srv-init` и серверы через штатный `build-bundle`. Также доступны `b`, `usb` и `toolchain`. Набор `toolchain` использует дополнительные инструменты, описанные в [STD-PORT.md](../user-servers/STD-PORT.md).
+Части собираются отдельно: `kernel`, `bootloader`, `sdk`, `programs`, `userspace --profile a`, `port lynx`. Ключ `--explain` показывает, почему шаг выполняется, `-v` — команды целиком. `--guest` — прежнее имя ключа `--profile`.
 
-Отдельные команды сборки — `build.py kernel`, `build.py bootloader` и `build.py userspace --guest a`. Ядро собирается в профиле `release` с DWARF. Каждый успешный `image` сохраняет `esp.img` и соответствующий `kernel.elf` в отдельном каталоге под `kernel/target/nomad/` и обновляет ссылку `latest-<guest>`.
+Повторный запуск проверяет свежесть крейтов и пересобирает только изменившееся.
+
+## Что где лежит
+
+| Путь | Что там |
+| --- | --- |
+| `profiles/*.toml` | состав образов |
+| `build/components.toml` | из чего сделаны программы, драйверы и команды |
+| `build/versions.toml`, `rust-toolchain.toml` | закреплённые версии и контрольные суммы |
+| `user-servers/ports/*/recipe.toml` | [рецепты портов](../user-servers/ports/README.md) |
+| `build/*.py` | составление графа и его шаги |
+| `out/<профиль>/` | образы профиля, `boot.plan`, дерево корневого тома `root/`, журналы QEMU |
+| `out/common/` | общее для всех профилей: кэш Cargo, SDK, объекты, порты |
+| `~/.cache/nomad/` | скачанные архивы (другое место — `NOMAD_CACHE`) |
+| `user-servers/sign/driver.key` | ключ подписи драйверов; создаётся первой сборкой, `clean` его не трогает |
+
+Cargo, запущенный вручную в `kernel/` и `user-servers/`, пишет туда же, в `out/common/cargo/`.
+
+## Профили
+
+Профиль — файл `profiles/<имя>.toml`. С `inherits` он продолжает другой профиль: списки дописываются в конец, таблицы сливаются, остальные значения заменяются. Так `full` добавляет к `console` два драйвера и набор команд.
+
+| Ключ | Что значит |
+| --- | --- |
+| `boot` | серверы в порядке запуска: имя, роль, приоритет, образ |
+| `drivers` | драйверы из `build/components.toml` |
+| `commands` | команды в `//system/binaries` |
+| `ports` | порты |
+| `fs_files` | программы, которые `srv-fs` раздаёт из загрузочного набора |
+| `[facts]` | страницы настроек серверов |
+| `[root]` | корневой том: размер, пустые каталоги, свои файлы |
+| `[qemu]` | какие устройства нужны при запуске |
+
+Имя команды, драйвера или порта, которого нет в каталоге, — ошибка до начала сборки. Чтобы добавить команду, опишите её в `build/components.toml` и впишите имя в профиль.
+
+## Сетевой профиль
+
+Профиль от `netcfg` передаётся через `--net-profile`. Скопируйте файл из гостя на машину сборки или создайте текстовый файл с одной строкой `dhcp` либо `static 10.0.2.20/24 10.0.2.2 10.0.2.3`. Шлюз и DNS можно опустить, указав `-` в соответствующем поле.
+
+```sh
+python3 scripts/build.py usb --profile console --net-profile ./net.profile
+```
+
+## Переменные окружения
+
+Шаги сборки не видят `RUSTFLAGS`, `CFLAGS` и другие переменные вызывающего. Сборку меняют только эти:
+
+| Переменная | Что делает |
+| --- | --- |
+| `NOMAD_SYSCALL_TRACE=1` | ядро с трассировкой системных вызовов |
+| `NOMAD_ROOT_GUID` | GUID корневого раздела; без неё он вычисляется из содержимого образа |
+| `NOMAD_FS_MOUNT_TABLE` | таблица привязок, встроенная в `srv-fs` |
+| `NOMAD_NET_DHCP=1` | DHCP вместо адреса профиля |
+
+Действуют они на один запуск `build.py`.
 
 ## QEMU и GDB
 
 Профиль `full` добавляет к консольному окружению утилиты обслуживания и
 манифесты VirtIO Block и AHCI. Для загрузки с USB используйте
-`python3 scripts/build.py usb --guest full`. Полученный образ
-`kernel/target/nomad/nomad-full-usb.img` можно подключить к гостю командой
-`python3 scripts/debug.py run --guest full --usb-kbd --usb-disk kernel/target/nomad/nomad-full-usb.img`.
+`python3 scripts/build.py usb --profile full`. Полученный образ
+`out/full/usb.img` можно подключить к гостю командой
+`python3 scripts/debug.py run --profile full --usb-kbd --usb-disk out/full/usb.img`.
 Дополнительный файл-образ для VirtIO Block передаётся через `--virtio-disk`.
+
+В USB-образы профилей `console` и `full` входит текстовый редактор [Jove](../user-servers/ports/jove/README.md). Для сборки порта нужен `nroff` из пакета groff. После входа в Nomad запустите `jove имя-файла`.
 
 Команда `part list [VOLUME]` показывает тома носителя через srv-fs.
 `mount SOURCE TARGET` и `umount TARGET` в nsh работают с привязками каталогов
@@ -45,8 +115,8 @@ python3 scripts/debug.py run
 python3 scripts/debug.py run --gdb
 ```
 
-GDB ставит аппаратную точку останова в `nomad_kernel::boot::kmain`. Команда `continue` запускает загрузку до точки останова, `quit` завершает сеанс вместе с QEMU. Чтобы открыть более раннюю сборку, передайте её каталог в `--build-dir`.
+GDB ставит аппаратную точку останова в `nomad_kernel::boot::kmain`. Команда `continue` запускает загрузку до точки останова, `quit` завершает сеанс вместе с QEMU. Сборка заменяет файлы в `out/<профиль>/`. Чтобы вернуться к образу позже, скопируйте `esp.img` и `kernel.elf` в другой каталог и передайте его в `--build-dir`.
 
 При завершении сеанса GDB иногда пишет `Broken pipe` после сообщения `QEMU: Terminated via GDBstub`. К этому моменту QEMU уже остановлен.
 
-Каждый запуск печатает каталог с `serial.log` (COM1 ядра и загрузчика) и `pci-serial.log` (пользовательские серверы). Гости `a`, `b` и `toolchain` получают virtio NIC с изолированной сетью QEMU. Для тестирования USB используйте `run --guest usb --usb-disk путь/к/диску.img`. QEMU пишет во временные снимки дисков и копию OVMF VARS. Если OVMF установлен в другом месте, задайте `OVMF_CODE` и `OVMF_VARS` либо параметры `--ovmf-code` и `--ovmf-vars`.
+Каждый запуск печатает каталог с `serial.log` (COM1 ядра и загрузчика) и `pci-serial.log` (пользовательские серверы). Сетевую карту и контроллер USB профиль просит в таблице `[qemu]`. Для тестирования USB используйте `run --profile usb --usb-disk путь/к/диску.img`. QEMU пишет во временные снимки дисков и копию OVMF VARS. Если OVMF установлен в другом месте, задайте `OVMF_CODE` и `OVMF_VARS` либо параметры `--ovmf-code` и `--ovmf-vars`.

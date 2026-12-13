@@ -1,12 +1,16 @@
-# build outputs
+# build outputs (scripts/build.py writes to out/ only)
+/out/
 target/
+# the loader's kernel and module loading, not cargo's output
+!/kernel/bootloader/target/
 .zig-cache/
 zig-out/
 *.o
-third_party/nethack/host/
 # local tool state
-.serena/cache/
 .qwen/settings.local.json
 .backups/
 restore_session.sh
 restore_sess.sh
+__pycache__/
+# Serena recreates it on every start
+.serena/

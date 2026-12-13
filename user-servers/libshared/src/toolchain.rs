@@ -428,7 +428,7 @@ fn rust_cdylib_executes_with_eager_got_binding() {
 fn nomad_clang_shared_and_dynamic_pie_smoke() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().unwrap();
-    let sdk = root.join("target/sdk");
+    let sdk = std::env::var_os("NOMAD_SDK").map_or_else(|| root.join("../out/common/sdk"), std::path::PathBuf::from);
     let driver = sdk.join("bin/nomad-clang");
     if !driver.is_file() || Command::new("zig").arg("version").output().is_err() {
         eprintln!("nomad-clang .so smoke skipped (SDK or zig unavailable)");

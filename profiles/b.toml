@@ -1,0 +1,17 @@
+description = "стенд B: эталонный сервер AUTHR"
+inherits = "base"
+
+boot = [
+    { name = "dev", role = "dev", priority = 105, image = "srv-dev", facts = "dev" },
+    { name = "srv-net", role = "net", priority = 90, image = "srv-net", facts = "net" },
+    { name = "perm", role = "perm", priority = 82, image = "srv-perm", facts = "perm" },
+    { name = "exec", role = "exec", priority = 80, image = "srv-exec" },
+    { name = "authrem", role = "authrem", priority = 74, image = "authrem", facts = "authrem" },
+]
+
+[facts]
+net = ["user-servers/tools/stand-facts/net-b.txt"]
+authrem = ["user-servers/tools/stand-facts/authrem-b.txt"]
+
+[qemu]
+nic = true
