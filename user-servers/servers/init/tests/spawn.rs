@@ -221,6 +221,18 @@ impl SupervisorSys for Mock {
         Ok(CapHandle(id as usize))
     }
 
+    fn task_kill(&mut self, ctx: CapHandle) -> Result<(), u32> {
+        self.gate()?;
+        self.log.push(format!("task_kill(ctx={})", h(ctx.0 as u64)));
+        Ok(())
+    }
+
+    fn channel_destroy(&mut self, chan: CapHandle) -> Result<(), u32> {
+        self.gate()?;
+        self.log.push(format!("channel_destroy(chan={})", h(chan.0 as u64)));
+        Ok(())
+    }
+
     fn fault_bind(&mut self, ctx: CapHandle, target: CapHandle, badge: u64) -> Result<(), u32> {
         self.gate()?;
         self.log.push(format!(
@@ -430,9 +442,9 @@ fn the_sequence_is_the_nomad_pipeline_with_the_binds_after() {
             nomad::loader::layout::TRANCHE_VA,
             0x102 + 0x10_0000
         ),
-        "task_start(ctx=0x104)".to_string(),
-        // 3. The supervision binds — after the lift, before the
-        //    caller ever hands the child out.
+        // 3. The supervision binds — while the child is still
+        //    suspended: an early fault or exit can no longer escape
+        //    the watches. Nothing has started yet.
         format!(
             "fault_bind(ctx=0x104, target={:#x}, badge={CHILD_BADGE:#x})",
             auth().supervision.0 as u64
@@ -444,6 +456,11 @@ fn the_sequence_is_the_nomad_pipeline_with_the_binds_after() {
     ]
     .join("\n");
     assert_eq!(log, expected, "the effect order is the contract");
+    assert!(!log.contains("task_start"), "the child leaves suspended");
+    // 4. The caller starts it once it is registered (main.rs's own
+    //    order: assemble -> watch -> register -> run).
+    seam.task_start(out.ctx).expect("the suspended child starts");
+    assert!(seam.log.last().unwrap().contains("task_start(ctx=0x104)"));
 }
 
 #[test]
@@ -525,7 +542,8 @@ fn a_supervisor_refusal_after_the_pipeline_propagates() {
     let plan = SpawnPlan::from_module(&blob, base, blob.len() as u64).unwrap();
 
     // Fail the fault bind (supervisor effect #2, 0-based: channel=0,
-    // fault=1): the pipeline ran, the child started, the bind refused.
+    // fault=1): the pipeline ran, the child stayed suspended, the bind
+    // refused — and the whole spawn rolls back.
     let mut seam = Mock::new();
     seam.fail_supervisor_at = Some((1, 0x131));
     let err = spawn(
@@ -542,16 +560,48 @@ fn a_supervisor_refusal_after_the_pipeline_propagates() {
     assert_eq!(err, SpawnError::Kernel(0x131));
 
     let log = seam.log.join("\n");
-    // The pipeline ran to the lift...
-    assert!(log.contains("task_start"));
+    // The pipeline ran to the registers, nothing ever started...
+    assert!(!log.contains("task_start"));
     // ...the fault bind was gated (never logged), the exit bind never
-    // ran.
+    // ran...
     assert!(!log.contains("fault_bind"));
     assert!(!log.contains("exit_bind"));
-    // The doorbell channel survives on the spawner's own books (the
-    // old stance: the endpoint survives a mid-spawn refusal) — it was
-    // created before the pipeline.
-    assert!(seam.log.first().unwrap().starts_with("channel_create"));
+    // ...and the rollback took the suspended child and the doorbell
+    // channel with it: a refused bind leaves nothing behind.
+    let lines: Vec<&str> = seam.log.iter().map(String::as_str).collect();
+    assert_eq!(lines[lines.len() - 2], "task_kill(ctx=0x104)");
+    assert_eq!(lines[lines.len() - 1], "channel_destroy(chan=0x101)");
+}
+
+#[test]
+fn an_exit_bind_refusal_rolls_the_suspended_spawn_back() {
+    let blob = module(&[(0x100, SegmentKind::Rx), (0x100, SegmentKind::Rw)]);
+    let base = nomad::loader::layout::IMAGE_BASE;
+    let plan = SpawnPlan::from_module(&blob, base, blob.len() as u64).unwrap();
+
+    // The fault bind succeeds; the exit bind (supervisor effect #3,
+    // 0-based) refuses: the child never ran, and it still goes back.
+    let mut seam = Mock::new();
+    seam.fail_supervisor_at = Some((2, 0x139));
+    let err = spawn(
+        &mut seam,
+        &auth(),
+        &plan,
+        &blob,
+        &timer_grants(9, 0x11),
+        CHILD_BADGE,
+        PRIO,
+    )
+    .err()
+    .expect("the refusal propagates");
+    assert_eq!(err, SpawnError::Kernel(0x139));
+    let log = seam.log.join("\n");
+    assert!(log.contains("fault_bind"));
+    assert!(!log.contains("exit_bind"));
+    assert!(!log.contains("task_start"));
+    let lines: Vec<&str> = seam.log.iter().map(String::as_str).collect();
+    assert_eq!(lines[lines.len() - 2], "task_kill(ctx=0x104)");
+    assert_eq!(lines[lines.len() - 1], "channel_destroy(chan=0x101)");
 }
 
 #[test]

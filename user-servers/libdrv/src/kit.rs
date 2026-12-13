@@ -24,7 +24,9 @@
 
 use alloc::vec::Vec;
 
-use nomad::tranche::{Entry, Tranche, ROLE_DEVICE, ROLE_DOORBELL, ROLE_IRQ, ROLE_MMIO, ROLE_SELF_AS};
+use nomad::tranche::{
+    Entry, Tranche, ROLE_DEVICE, ROLE_DOORBELL, ROLE_IRQ, ROLE_MMIO, ROLE_POOL, ROLE_SELF_AS,
+};
 
 /// One IRQ line cap (the manifest's order is the birthright's order;
 /// discovery's order is the tranche's — the line numbers ride along as
@@ -99,6 +101,7 @@ impl Kit {
     /// config window is optional).
     pub fn discover(tranche: &Tranche<'_>) -> Option<Self> {
         let mut device = None;
+        let mut config = None;
         let mut irqs = Vec::new();
         let mut windows: Vec<WindowCap> = Vec::new();
 
@@ -109,13 +112,16 @@ impl Kit {
                 }
                 ROLE_IRQ => irqs.push(IrqCap { cap: entry.handle, line: entry.badge as u32 }),
                 ROLE_MMIO => {
-                    // The loader's own geometry words: badge = the
-                    // span's physical base, aux = its page count.
-                    windows.push(WindowCap {
+                    let pages = if entry.ecam_is_slice() { entry.ecam_pages() } else { entry.span() };
+                    let window = WindowCap {
                         cap: entry.handle,
                         base: entry.badge,
-                        len: entry.aux.max(1) * 4096,
-                    });
+                        len: pages.max(1) * 4096,
+                    };
+                    if entry.ecam_is_slice() {
+                        config = Some(window);
+                    }
+                    windows.push(window);
                 }
                 _ => {}
             }
@@ -127,7 +133,7 @@ impl Kit {
             device: device?,
             irqs,
             pool: tranche.dma_pool()?.handle,
-            config: pick_config(&windows, device.as_ref().unwrap()),
+            config: config.or_else(|| pick_config(&windows, device.as_ref().unwrap())),
             windows,
         })
     }
@@ -201,10 +207,16 @@ mod tests {
         // The own AS cap.
         e.push(Entry { kind: ROLE_SELF_AS, handle: 0x36, badge: 0, aux: 0 });
         // The config window: a device-memory span whose base is
-        // 00:04.0's slot of a 256 MiB-rooted ECAM (badge = base, aux =
-        // 1 page).
+        // 00:04.0's slot of a 256 MiB-rooted ECAM, with a separate BAR.
         let base = 0xB000_0000 + (4 << 15);
-        e.push(Entry { kind: ROLE_MMIO, handle: 0x37, badge: base, aux: 1 });
+        e.push(Entry { kind: ROLE_MMIO, handle: 0x39, badge: 0xC000_0000, aux: 2 });
+        e.push(Entry {
+            kind: ROLE_MMIO,
+            handle: 0x37,
+            badge: base,
+            aux: nomad::tranche::ecam_aux(1, 0, devabi::ecam_id(0, 4, 0) as u16)
+                | nomad::tranche::ECAM_SLICE_BIT,
+        });
         // A RAM module window (ROLE_MODULE — not a device window).
         e.push(Entry { kind: nomad::tranche::ROLE_MODULE, handle: 0x38, badge: 0x2000_0000, aux: 1 });
         encode_page(&mut page, &e).expect("the tranche fits");
@@ -232,8 +244,9 @@ mod tests {
         assert_eq!(
             kit.config,
             Some(WindowCap { cap: 0x37, base: 0xB000_0000 + (4 << 15), len: 4096 }),
-            "the device-memory span, the module window ignored"
+            "the ECAM slice has exactly one page even with its BDF encoded"
         );
+        assert_eq!(kit.windows.len(), 2);
     }
 
     #[test]

@@ -552,6 +552,14 @@ impl SupervisorSys for RealSys {
         checked(ipc::ipc_channel_create(capacity)).map(CapHandle)
     }
 
+    fn channel_destroy(&mut self, chan: CapHandle) -> Result<(), u32> {
+        checked(nomad::cap::cap_destroy_owned(chan)).map(|_| ())
+    }
+
+    fn task_kill(&mut self, ctx: CapHandle) -> Result<(), u32> {
+        checked(nomad::task::task_kill(ctx, CapKind::Owned)).map(|_| ())
+    }
+
     fn fault_bind(&mut self, ctx: CapHandle, target: CapHandle, badge: u64) -> Result<(), u32> {
         checked(nomad::task::task_fault_bind(
             ctx,
@@ -1462,12 +1470,11 @@ fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
     }
     match result {
         Ok(spawned) => {
-            // The raised child's door: the service doors' mint source
-            // (the spawner keeps every endpoint — the composition's
-            // own rule). The door slot is the boot-set index's own.
-            if let Some(slot) = world.doors.get_mut(index) {
-                *slot = Some(spawned.doorbell);
-            }
+            // The SERVER-IPC order: the child was assembled suspended,
+            // the watches are already bound — register it in the
+            // keeper's books and only then let it run, so a task that
+            // exits or faults on its first instructions is reaped by
+            // the watch that is already in place.
             let registered = world.children.add(Child {
                 badge,
                 ctx: spawned.ctx,
@@ -1476,11 +1483,30 @@ fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
             });
             if registered.is_err() {
                 say(b"init: registry full - unkept...");
-                // The honest refusal: kill what cannot be kept.
+                // The honest refusal: kill what cannot be kept, and
+                // release its doorbell (the slot was never handed out).
                 let _ = nomad::task::task_kill(spawned.ctx, CapKind::Owned);
+                let _ = nomad::cap::cap_destroy_owned(spawned.doorbell);
                 return None;
             }
+            // The door slot is the boot-set index's own — handed out
+            // only now that the child is registered and watched.
+            if let Some(slot) = world.doors.get_mut(index) {
+                *slot = Some(spawned.doorbell);
+            }
             world.next_badge += 1;
+            if checked(nomad::task::task_start(spawned.ctx, CapKind::Owned)).is_err() {
+                // Registered but unstartable: take the entry back
+                // before it becomes a ghost the keeper waits on.
+                say(b"init: spawn: start refused");
+                world.children.remove_by_badge(badge);
+                let _ = nomad::task::task_kill(spawned.ctx, CapKind::Owned);
+                let _ = nomad::cap::cap_destroy_owned(spawned.doorbell);
+                if let Some(slot) = world.doors.get_mut(index) {
+                    *slot = None;
+                }
+                return None;
+            }
             let mut tag: [u8; 32] = *b"init: spawn:        badge=XX....";
             let name = entry.name.as_bytes();
             let take = name.len().min(10);

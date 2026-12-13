@@ -566,15 +566,23 @@ impl VirtioBlkDevice {
 fn read_chunks(
     sector: usize,
     out: &mut [u8],
-    scratch: &mut Vec<u8>,
     mut read: impl FnMut(usize, &mut [u8]) -> Result<(), DeviceError>,
+) -> Result<(), DeviceError> {
+    for (index, chunk) in out.chunks_mut(ARENA_SLOT).enumerate() {
+        read(sector + index * (ARENA_SLOT / SECTOR_BYTES), chunk)?;
+    }
+    Ok(())
+}
+
+fn read_staged(
+    out: &mut [u8],
+    scratch: &mut Vec<u8>,
+    read: impl FnOnce(&mut [u8]) -> Result<(), DeviceError>,
 ) -> Result<(), DeviceError> {
     scratch.try_reserve_exact(out.len().saturating_sub(scratch.len()))
         .map_err(|_| DeviceError::Io)?;
     scratch.resize(out.len(), 0);
-    for (index, chunk) in scratch.chunks_mut(ARENA_SLOT).enumerate() {
-        read(sector + index * (ARENA_SLOT / SECTOR_BYTES), chunk)?;
-    }
+    read(scratch)?;
     out.copy_from_slice(scratch);
     Ok(())
 }
@@ -607,8 +615,15 @@ impl BlockDevice for VirtioBlkDevice {
     }
 
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DeviceError> {
-        let sector = self.first_sector(lba, buf.len())?;
-        read_chunks(sector, buf, &mut self.read_buffer, |sector, chunk| {
+        let mut scratch = core::mem::take(&mut self.read_buffer);
+        let result = read_staged(buf, &mut scratch, |scratch| self.read_into_scratch(lba, scratch));
+        self.read_buffer = scratch;
+        result
+    }
+
+    fn read_into_scratch(&mut self, lba: u64, scratch: &mut [u8]) -> Result<(), DeviceError> {
+        let sector = self.first_sector(lba, scratch.len())?;
+        read_chunks(sector, scratch, |sector, chunk| {
             self.inner.read_blocks(sector, chunk).map_err(|_| DeviceError::Io)
         })
     }
@@ -651,7 +666,11 @@ mod tests {
 
     impl ChunkedDevice {
         fn new() -> Self {
-            let mut media = MemDevice::new(64, SECTOR_BYTES as u64, false);
+            Self::with_blocks(64)
+        }
+
+        fn with_blocks(blocks: u64) -> Self {
+            let mut media = MemDevice::new(blocks, SECTOR_BYTES as u64, false);
             media.fill(0x10);
             Self {
                 media,
@@ -671,7 +690,14 @@ mod tests {
         }
 
         fn read(&mut self, lba: u64, out: &mut [u8]) -> Result<(), DeviceError> {
-            read_chunks(lba as usize, out, &mut self.read_buffer, |sector, chunk| {
+            let mut scratch = core::mem::take(&mut self.read_buffer);
+            let result = read_staged(out, &mut scratch, |scratch| self.read_into_scratch(lba, scratch));
+            self.read_buffer = scratch;
+            result
+        }
+
+        fn read_into_scratch(&mut self, lba: u64, scratch: &mut [u8]) -> Result<(), DeviceError> {
+            read_chunks(lba as usize, scratch, |sector, chunk| {
                 self.reads.push((sector, chunk.len() / SECTOR_BYTES));
                 self.media.read(sector as u64, chunk)?;
                 if self.fail_read_at == Some(sector) {
@@ -729,6 +755,27 @@ mod tests {
         assert_eq!(reply, gio::Reply::transferred(7, req.count));
         assert_eq!(&frame[..SECTOR_BYTES], &[0x22; SECTOR_BYTES]);
         assert!(frame[SECTOR_BYTES..].iter().all(|&byte| byte == 0x10));
+    }
+
+    #[test]
+    fn large_cached_read_does_not_allocate_a_virtio_staging_buffer() {
+        const BYTES: usize = 256 * 1024;
+        const BLOCKS: u64 = (BYTES / SECTOR_BYTES) as u64;
+        let mut volume = Volume::new(BlockCache::new(ChunkedDevice::with_blocks(BLOCKS), 256)).unwrap();
+        let mut frame = alloc::vec![0xaa; BYTES];
+        let req = gio::Request {
+            opcode: gio::GIO_OP_READ,
+            tag: 8,
+            lba: 0,
+            count: BLOCKS,
+            frame_cap: gio::VOID_CAP,
+        };
+        let reply = volume.serve(req, Some(ClientBuffer { bytes: &mut frame, read_only: false }));
+        assert_eq!(reply, gio::Reply::transferred(8, BLOCKS));
+        assert!(frame.iter().all(|&byte| byte == 0x10));
+        let device = volume.device_mut().device_mut();
+        assert_eq!(device.reads.len(), BYTES / ARENA_SLOT);
+        assert_eq!(device.read_buffer.capacity(), 0);
     }
 
     #[test]

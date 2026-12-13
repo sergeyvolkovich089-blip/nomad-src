@@ -802,7 +802,7 @@ impl RealKernel {
             return Rights::MAP;
         }
         match word {
-            rights::READ_ONLY => Rights::READ,
+            rights::READ_ONLY => Rights::READ.union(Rights::MAP),
             // A pool's kernel type set is ALLOC|MINT|TRANSFER (no SHARE):
             // the fund draws, and may be handed on.
             rights::DELEGATE => Rights::ALLOC.union(Rights::TRANSFER),

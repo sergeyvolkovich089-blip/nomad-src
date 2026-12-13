@@ -151,6 +151,13 @@ pub trait SupervisorSys {
     /// `TASK_EXIT_BIND(ctx, …, target, badge)` — the death word on the
     /// target channel (the old `SYS_WATCH`'s replacement).
     fn exit_bind(&mut self, ctx: CapHandle, target: CapHandle, badge: u64) -> Result<(), u32>;
+    /// `TASK_KILL(ctx)` — the rollback of a bind refusal: the
+    /// suspended child goes down without ever having run.
+    fn task_kill(&mut self, ctx: CapHandle) -> Result<(), u32>;
+    /// Releases the doorbell channel of a spawn that did not make it
+    /// out (a leak would hold the kernel's channel and the mint
+    /// source forever).
+    fn channel_destroy(&mut self, chan: CapHandle) -> Result<(), u32>;
 }
 
 /// Converts the parsed plan's segments into the loader's [`Segment`]s:
@@ -209,10 +216,13 @@ pub const SPAWN_GRANTS: usize = nomad::tranche::MAX_ENTRIES;
 /// supervision id (nonzero, the spawner's own counter — every fault
 /// and death word arrives badged with it).
 ///
-/// On any refusal the raw code travels back in [`SpawnError::Kernel`];
-/// the child's teardown is the kernel's revoke/kill path (a half-built
-/// `AS_CREATE` leaves an empty address space the group reclaims; a
-/// started child is the keeper's to reap).
+/// The child is assembled **suspended** and stays that way: the binds
+/// land before it could ever run, and the caller starts it through
+/// `nomad::task::task_start` once it has registered the child (the
+/// SERVER-IPC order: assemble → watch → register → run). On any
+/// refusal the raw code travels back in [`SpawnError::Kernel`] and
+/// the spawn leaves nothing behind — the suspended child is killed,
+/// the doorbell channel released.
 pub fn spawn<S: LoaderSys + SupervisorSys>(
     sys: &mut S,
     auth: &SpawnAuthority,
@@ -279,7 +289,8 @@ pub fn spawn_with<S: LoaderSys + SupervisorSys>(
         n += 1;
     }
 
-    // 3. The loader plan and the pipeline.
+    // 3. The loader plan and the pipeline — suspended: nothing of the
+    //    child runs until the caller has bound and registered it.
     let segments = loader_segments(plan);
     let loader_plan = loader::SpawnPlan {
         entry: plan.entry,
@@ -308,16 +319,23 @@ pub fn spawn_with<S: LoaderSys + SupervisorSys>(
         nomad::loader::layout::WINDOW_BASE,
         nomad::loader::layout::WINDOW_CEILING,
     );
-    let out = loader.spawn_with(&loader_plan, image, plan.base, placement)?;
+    let out = loader.spawn_suspended(&loader_plan, image, plan.base, placement)?;
 
-    // 4. The supervision binds — after the spawn (the binds need the
-    //    live thread cap), before the caller ever hands the child out.
-    //    A task that faults on its first instruction is caught: the
-    //    fault stops it and the word lands on the supervision channel.
-    sys.fault_bind(out.ctx, auth.supervision, badge)
-        .map_err(SpawnError::Kernel)?;
-    sys.exit_bind(out.ctx, auth.supervision, badge)
-        .map_err(SpawnError::Kernel)?;
+    // 4. The supervision binds — while the child is still suspended,
+    //    so an early fault or exit can no longer escape the watches
+    //    (the old order ran the task first and raced the binds). A
+    //    refusal rolls the whole spawn back: the suspended child is
+    //    killed, the doorbell channel released.
+    if let Err(code) = sys.fault_bind(out.ctx, auth.supervision, badge) {
+        let _ = sys.task_kill(out.ctx);
+        let _ = sys.channel_destroy(doorbell);
+        return Err(SpawnError::Kernel(code));
+    }
+    if let Err(code) = sys.exit_bind(out.ctx, auth.supervision, badge) {
+        let _ = sys.task_kill(out.ctx);
+        let _ = sys.channel_destroy(doorbell);
+        return Err(SpawnError::Kernel(code));
+    }
 
     Ok(Spawned {
         as_cap: out.as_cap,

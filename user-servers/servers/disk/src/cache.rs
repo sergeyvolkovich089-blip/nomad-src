@@ -74,8 +74,6 @@
 //! windows will want is the next round's shared work (fs-abi-v2 §9).
 
 use alloc::vec::Vec;
-// The `vec!` macro (no_std: it lives in `alloc`).
-use alloc::vec;
 
 use gio::DeviceInfo;
 
@@ -128,10 +126,7 @@ pub struct BlockCache<D: BlockDevice> {
     /// Whether readahead is pinned off (the `without_readahead`
     /// constructor's mark).
     readahead_off: bool,
-    /// The readahead scratch: the (count + window)-block staging
-    /// buffer, grown on demand and reused for every miss run (the
-    /// bounded-lifetime discipline — one allocation per high-water,
-    /// never per read).
+    /// Scratch for miss runs with speculative blocks beyond the result.
     scratch: Vec<u8>,
     /// Complete requested read, published only after all runs succeed.
     read_result: Vec<u8>,
@@ -196,20 +191,10 @@ impl<D: BlockDevice> BlockCache<D> {
     /// has something to stand on. A refusal leaves the cache unchanged
     /// (the victim stays, the new line does not enter).
     fn store(&mut self, lba: u64, data: &[u8], dirty: bool) -> Result<(), DeviceError> {
-        // The bump heap has no free (the pool reclaims wholesale) —
-        // the pre-fix store dropped a block-sized allocation on every
-        // same-lba rewrite and every eviction and allocated a fresh
-        // one, churning dead blocks until the arena ran dry (the
-        // 2026-11-14 audit's bounded-lifetime find). Every path
-        // reuses an existing block-sized allocation; the fill phase
-        // allocates each line once, then never again.
+        // A rewrite or an eviction can reuse an existing whole block.
         if let Some(at) = self.lines.iter().position(|l| l.lba == lba) {
             let mut line = self.lines.remove(at);
-            if line.data.len() == data.len() {
-                line.data.copy_from_slice(data);
-            } else {
-                line.data = data.to_vec();
-            }
+            line.data.copy_from_slice(data);
             line.dirty = dirty;
             self.lines.push(line);
             return Ok(());
@@ -221,20 +206,16 @@ impl<D: BlockDevice> BlockCache<D> {
             }
             let victim = self.lines.remove(0);
             self.stats.evictions += 1;
-            let mut line = victim.data;
-            if line.len() == data.len() {
-                line.copy_from_slice(data);
-            } else {
-                line = data.to_vec();
-            }
-            self.lines.push(Line { lba, data: line, dirty });
+            let mut bytes = victim.data;
+            bytes.copy_from_slice(data);
+            self.lines.push(Line { lba, data: bytes, dirty });
             return Ok(());
         }
-        self.lines.push(Line {
-            lba,
-            data: data.to_vec(),
-            dirty,
-        });
+        self.lines.try_reserve(1).map_err(|_| DeviceError::Io)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(data.len()).map_err(|_| DeviceError::Io)?;
+        bytes.extend_from_slice(data);
+        self.lines.push(Line { lba, data: bytes, dirty });
         Ok(())
     }
 
@@ -277,7 +258,8 @@ impl<D: BlockDevice> BlockCache<D> {
                 line.data.copy_from_slice(chunk);
                 line.dirty = false;
             } else if self.lines.len() < self.capacity {
-                self.lines.push(Line { lba, data: chunk.to_vec(), dirty: false });
+                // An uncached block remains readable from the device if allocation fails.
+                let _ = self.store(lba, chunk, false);
             }
         }
     }
@@ -300,7 +282,9 @@ impl<D: BlockDevice> BlockCache<D> {
         // One pass: serve the hits (dirty ones included — the cache is
         // the authority until a flush), find the maximal miss runs, and
         // draw each run in a single device read.
-        let mut served = vec![false; blocks];
+        let mut served = Vec::new();
+        served.try_reserve_exact(blocks).map_err(|_| DeviceError::Io)?;
+        served.resize(blocks, false);
         for i in 0..blocks {
             if self.copy_hit(lba + i as u64, &mut buf[i * block..(i + 1) * block]) {
                 served[i] = true;
@@ -342,41 +326,41 @@ impl<D: BlockDevice> BlockCache<D> {
                     self.stats.misses += count as u64;
                     self.stats.prefetch_blocks += window;
                     self.stats.device_reads += 1;
-                    // The staging buffer: one contiguous device read of
-                    // the run plus the window, reused across miss runs
-                    // (taken out of `self` for the read-and-store span —
-                    // the device read and every store borrow it while
-                    // `self` mutates; a device error returns it intact).
-                    let mut scratch = core::mem::take(&mut self.scratch);
-                    let outcome = (|| {
-                        let bytes = total.checked_mul(block).ok_or(DeviceError::Io)?;
-                        scratch.try_reserve_exact(bytes.saturating_sub(scratch.len()))
-                            .map_err(|_| DeviceError::Io)?;
-                        scratch.resize(bytes, 0);
-                        self.device.read(run_lba, &mut scratch)?;
-                        // The requested part goes home; every line (run
-                        // and window alike) enters clean — the media
-                        // holds them by definition — EXCEPT a cached
-                        // lba: overwriting a live (possibly dirty) line
-                        // with media bytes would lose a write, so the
-                        // window skips them.
-                        buf[start * block..i * block]
-                            .copy_from_slice(&scratch[..count * block]);
-                        for k in 0..total {
-                            let line_lba = run_lba + k as u64;
-                            if k >= count && self.lines.iter().any(|l| l.lba == line_lba) {
-                                continue;
-                            }
-                            self.store(line_lba, &scratch[k * block..(k + 1) * block], false)?;
-                        }
-                        Ok::<(), DeviceError>(())
-                    })();
-                    self.scratch = scratch;
-                    outcome?;
+                    let requested = &mut buf[start * block..i * block];
+                    if window == 0 {
+                        self.device.read_into_scratch(run_lba, requested)?;
+                        self.store_read(run_lba, requested, block, count)?;
+                    } else {
+                        let mut scratch = core::mem::take(&mut self.scratch);
+                        let outcome = (|| {
+                            let bytes = total.checked_mul(block).ok_or(DeviceError::Io)?;
+                            scratch.try_reserve_exact(bytes.saturating_sub(scratch.len()))
+                                .map_err(|_| DeviceError::Io)?;
+                            scratch.resize(bytes, 0);
+                            self.device.read_into_scratch(run_lba, &mut scratch)?;
+                            self.store_read(run_lba, &scratch, block, count)?;
+                            requested.copy_from_slice(&scratch[..requested.len()]);
+                            Ok::<(), DeviceError>(())
+                        })();
+                        self.scratch = scratch;
+                        outcome?;
+                    }
                     run_start = None;
                 }
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    fn store_read(&mut self, lba: u64, bytes: &[u8], block: usize, count: usize) -> Result<(), DeviceError> {
+        for (index, chunk) in bytes.chunks_exact(block).enumerate() {
+            let line_lba = lba + index as u64;
+            // Speculative reads must preserve an existing cached copy.
+            if index >= count && self.lines.iter().any(|line| line.lba == line_lba) {
+                continue;
+            }
+            self.store(line_lba, chunk, false)?;
         }
         Ok(())
     }
@@ -392,7 +376,14 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
         if block == 0 || !buf.len().is_multiple_of(block) {
             return Err(DeviceError::Io);
         }
-        lba.checked_add((buf.len() / block) as u64).ok_or(DeviceError::Io)?;
+        let blocks = (buf.len() / block) as u64;
+        lba.checked_add(blocks).ok_or(DeviceError::Io)?;
+        let reuse = blocks <= self.capacity as u64;
+        if !reuse {
+            // Release the smaller buffers before reserving a one-off result.
+            self.scratch = Vec::new();
+            self.read_result = Vec::new();
+        }
         self.read_result.try_reserve_exact(buf.len().saturating_sub(self.read_result.len()))
             .map_err(|_| DeviceError::Io)?;
         let mut staged = core::mem::take(&mut self.read_result);
@@ -401,7 +392,9 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
         if result.is_ok() {
             buf.copy_from_slice(&staged);
         }
-        self.read_result = staged;
+        if reuse {
+            self.read_result = staged;
+        }
         result
     }
 

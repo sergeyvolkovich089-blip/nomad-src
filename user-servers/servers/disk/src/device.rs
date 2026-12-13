@@ -36,6 +36,12 @@ pub trait BlockDevice {
     /// checks before calling).
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DeviceError>;
 
+    /// Reads into private scratch space whose contents the caller discards
+    /// on error. Devices may fill it incrementally to avoid staging twice.
+    fn read_into_scratch(&mut self, lba: u64, scratch: &mut [u8]) -> Result<(), DeviceError> {
+        self.read(lba, scratch)
+    }
+
     /// Writes `buf.len() / block_size` blocks at `lba`.
     fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), DeviceError>;
 

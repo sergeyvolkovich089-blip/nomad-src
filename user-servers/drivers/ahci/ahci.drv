@@ -1,11 +1,9 @@
 <?xml version="1.0"?>
 <!-- The AHCI SATA host controller (srv/drv-ahci).
-     The matches: any SATA controller by the class triple (0106_00 —
-     the AHCI 1.3+ HBA); the vendor-exact rules land when a card's
-     quirks demand one.
-     The IRQ line is the machine's routing (the MADT override the
-     loader publishes — QEMU's q35: GSI 23 for the AHCI function's
-     INTA on the smoke).
+     The matches: SATA AHCI by the class triple (0106_01);
+     the vendor-exact rules land when a card's
+     quirks demand one. The driver polls the HBA status, so the
+     manifest does not depend on a board-specific interrupt route.
      The DMA engine is 64-bit capable on every machine we boot (the
      PRDT's addresses follow the controller's CAP.SAM/64A — the
      driver's bring-up re-checks the crate's dma_mask). -->
@@ -13,8 +11,7 @@
      contract speaks (GIO-volume); a CLAIM_CLASS(block) finds this
      driver without ever knowing the slot. -->
 <driver class="block" name="ahci" exec="ahci.elf" rank="100">
-  <match bus="pci" class="010600"/>
-  <irq line="23"/>
+  <match bus="pci" class="010601"/>
   <dma pages="64" bits="64"/>
   <!-- The abort program (SRV.Dev runs it when the driver dies or is
        released, through its own BAR-frame authority): GHC.IE=0 and

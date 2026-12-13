@@ -454,6 +454,24 @@ impl<'a> Loader<'a> {
         image_base: u64,
         placement: Placement,
     ) -> Result<Spawned, SpawnError> {
+        let out = self.spawn_suspended(plan, image, image_base, placement)?;
+        self.sys.task_start(out.ctx).map_err(SpawnError::Kernel)?;
+        Ok(out)
+    }
+
+    /// Same as [`spawn_with`], but the thread stays suspended: the
+    /// caller binds its supervision (faults, the death word) and
+    /// registers the task before letting it run through
+    /// [`LoaderSys::task_start`] — a task that faults or exits on its
+    /// first instructions can no longer escape the watches (srv-init's
+    /// spawn order, SERVER-IPC).
+    pub fn spawn_suspended(
+        &mut self,
+        plan: &SpawnPlan,
+        image: &[u8],
+        image_base: u64,
+        placement: Placement,
+    ) -> Result<Spawned, SpawnError> {
         // Plan validation: at least one segment, ascending
         // non-overlapping page-aligned vaddrs, entry inside an
         // executable segment.
@@ -577,7 +595,6 @@ impl<'a> Loader<'a> {
                 self_as_handle,
             )
             .map_err(SpawnError::Kernel)?;
-        self.sys.task_start(ctx).map_err(SpawnError::Kernel)?;
 
         Ok(Spawned {
             as_cap,

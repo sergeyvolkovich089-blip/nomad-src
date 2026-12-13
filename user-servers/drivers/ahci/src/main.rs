@@ -122,7 +122,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     unreachable!()
 }
 
-/// The documented, non-returning exit (the serial/timer convention).
+/// The driver's boot and service exit codes.
 ///
 /// | code | why |
 /// |---|---|
@@ -132,21 +132,20 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 /// | 4 | a kernel effect refused (the pool drew empty, a map came back) |
 /// | 5 | bring-up stuck (the retry budget ran out) |
 fn exit(code: u64) -> ! {
-    // SAFETY: bare-metal exit convention.
-    unsafe {
-        core::arch::asm!(
-            "ud2",
-            inlateout("rax") code => _,
-            options(nomem, nostack)
-        )
-    };
-    unreachable!()
+    if code != 0 {
+        let digits = b"0123456789abcdef";
+        let mut message = *b"ahci: exit 0000";
+        let offset = message.len() - 4;
+        for (index, digit) in message[offset..].iter_mut().rev().enumerate() {
+            *digit = digits[((code >> (index * 4)) & 0xf) as usize];
+        }
+        nomad::log::log(&message);
+    }
+    nomad::task::task_exit(code as usize)
 }
 
-/// The slab's size: the manifest promises 64 pool pages — the slab
-/// draws 48 of them (headroom for a future DMA session's arena), 48
-/// slots of 4 KiB, recycled for the driver's life.
-const SLAB_PAGES: usize = 48;
+/// A contiguous power-of-two draw from the manifest's 64-page DMA pool.
+const SLAB_PAGES: usize = 32;
 
 /// The group machine's retry budget: the crate asks for 1 ms rounds
 /// (reset, then link settle — the hardware's clocks, not ours); the
@@ -184,13 +183,8 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
         exit(1);
     };
 
-    // The register file's authority: the BAR frame that is not the
-    // config slice (a class-matched driver needs no BAR decode —
-    // SRV.Dev matched 0106_00 by the config space it read itself).
-    let bar = match kit.config {
-        Some(cfg) => kit.windows.iter().find(|w| w.cap != cfg.cap).copied(),
-        None => kit.windows.first().copied(),
-    };
+    let config = kit.config.map(|window| window.cap);
+    let bar = kit.windows.iter().find(|window| Some(window.cap) != config).copied();
     let Some(bar) = bar else {
         // No BAR window granted (a v2 boot, or the match lied): the
         // register file has no authority — the documented refusal.
@@ -198,6 +192,19 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     };
 
     let mut mapper = Mapper::new(kit.as_cap);
+    if let Some(config) = config {
+        let Ok(mut config) = mapper.map(config, 1) else {
+            exit(3);
+        };
+        // PCI command register: enable MMIO and DMA. Without an IRQ grant,
+        // poll the HBA with legacy INTx masked at the PCI function.
+        const COMMAND: u64 = 4;
+        const MEMORY_AND_MASTER: u16 = (1 << 1) | (1 << 2);
+        const INTX_DISABLE: u16 = 1 << 10;
+        let command = config.r16(COMMAND) | MEMORY_AND_MASTER;
+        let command = if kit.irqs.is_empty() { command | INTX_DISABLE } else { command & !INTX_DISABLE };
+        config.w16(COMMAND, command);
+    }
     let bar_pages = bar.len.div_ceil(drv::mmio::PAGE);
     let Ok(regs) = mapper.map(bar.cap, bar_pages) else {
         exit(3);
@@ -210,28 +217,12 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     }
     mmio_api::init(&BAR_TABLE);
 
-    // The device's DMA plane: the BAR frame names the BDF (the
-    // registry's identity gate — the config slice would do as well;
-    // the BAR is the frame this driver already holds), the IOMMU
-    // domain attaches, and the slab's one range rides it. The only
-    // kernel DMA effects this task ever issues.
-    let bdf = nomad::dma::bdf(
-        (kit.device.ecam_id >> 8) & 0xFF,
-        (kit.device.ecam_id >> 3) & 0x1F,
-        kit.device.ecam_id & 0x7,
-    );
-    let device = match nomad::dma::device_register(
-        nomad::cap::CapHandle(bar.cap as usize),
-        nomad::cap::CapKind::Ref,
-        bdf,
-    ) {
-        nomad::SysResult::Ok(h) => nomad::cap::CapHandle(h),
-        nomad::SysResult::Err(_) => exit(4),
-    };
-    if let nomad::SysResult::Err(_) = nomad::dma::dma_attach(device) {
+    // srv-dev registered the function and conveyed its device reference.
+    let device = nomad::cap::CapHandle(kit.device.cap as usize);
+    if let nomad::SysResult::Err(_) = nomad::dma::dma_attach_kind(device, nomad::cap::CapKind::Ref) {
         exit(4);
     }
-    let sys = RealSlabSys::new(kit.pool, kit.as_cap, device.0 as u64);
+    let sys = RealSlabSys::new_conveyed(kit.pool, kit.as_cap, kit.device.cap);
     let slab = match adapter::DmaSlab::new(sys, SLAB_PAGES, adapter::DMA_ARENA, adapter::DMA_WINDOW)
     {
         Ok(slab) => slab,
@@ -292,13 +283,14 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     // update's members/IRQ endpoints become the GIO-volume
     // dispatcher's (the crate's handler acks the HBA in the top
     // half; the dispatcher drives the machines and the queue).
-    let volume = dispatch::Volume::new(
+    let Some(mut volume) = dispatch::Volume::new(
         Box::new(host),
         update.take_members(),
         update.take_irq_endpoints(),
         dma,
-    );
-    let mut volume = volume;
+    ) else {
+        exit(5);
+    };
     // The member's own bring-up: the port's queue, the identify read,
     // rearm — Ready.
     if volume.bring_member(RETRY_BUDGET).is_err() {

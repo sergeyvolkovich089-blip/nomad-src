@@ -149,8 +149,8 @@ enum Ticket {
 /// driver's birthrights.
 pub struct Volume {
     group: Box<dyn GroupAdvance>,
-    /// The volume's member controller (member 0 — one disk per group;
-    /// extra ports are dropped with a note at construction).
+    /// The single disk served by this volume and its group-local identity.
+    member_id: usize,
     controller: Box<dyn BlockController>,
     /// The member's hardware queue (until its `Start` produces one).
     queue: Option<Box<dyn HardwareQueue>>,
@@ -171,12 +171,9 @@ impl Volume {
         members: Vec<BlockGroupMember>,
         endpoints: Vec<SharedIrqEndpoint>,
         dma: DeviceDma,
-    ) -> Self {
+    ) -> Option<Self> {
         let mut member = members.into_iter();
-        let Some(first) = member.next() else {
-            panic!("a block group without members cannot serve a volume");
-        };
-        let controller = first.into_controller();
+        let (member_id, controller) = member.next()?.into_parts();
         let extra_members = member.count();
         let mut endpoint = endpoints.into_iter();
         let irq_handler = endpoint.next().map(|e| e.into_handler());
@@ -185,20 +182,20 @@ impl Volume {
         // HBA register clones only — dropping has no hardware effect;
         // the real multi-port shape wants them served (M2).
         let _ = (extra_members, extra_endpoints);
-        Self {
+        Some(Self {
             group,
+            member_id,
             controller,
             queue: None,
             irq_handler,
             dma,
             tickets: VecDeque::new(),
-        }
+        })
     }
 
     /// Drives the member's own state machine until the queue exists
-    /// and the port reports `Ready` (the identify read completes on
-    /// the IRQ this method's rearm lets fire). `retries` is the
-    /// bring-up's bounded-spin allowance.
+    /// and the port reports `Ready`. Poll the HBA while the identify
+    /// command is in flight, then tell the port about its completion.
     pub fn bring_member(&mut self, retries: usize) -> Result<(), BlkError> {
         let mut update = self
             .controller
@@ -218,10 +215,16 @@ impl Volume {
                     .group
                     .advance_group(GroupControllerEvent::Rearm { source_id: IRQ_SOURCE_ID });
             }
-            if update.controller_state() == ControllerState::Ready {
-                return Ok(());
+            match update.controller_state() {
+                ControllerState::Ready => return Ok(()),
+                ControllerState::WaitingForIrq => {
+                    if self.poll_irq(None)? == Some(ControllerState::Ready) {
+                        return Ok(());
+                    }
+                    core::hint::spin_loop();
+                }
+                _ => update = self.controller.advance(ControllerEvent::RegisterRetry)?,
             }
-            update = self.controller.advance(ControllerEvent::RegisterRetry)?;
         }
         Err(BlkError::TimedOut)
     }
@@ -437,16 +440,42 @@ impl Volume {
     /// the books, rearm where the handler masked. The resolver
     /// releases the READ's client frame at completion.
     pub fn on_irq(&mut self, resolver: &mut dyn FrameResolver) {
+        let _ = self.poll_irq(Some(resolver));
+    }
+
+    fn poll_irq(
+        &mut self,
+        resolver: Option<&mut dyn FrameResolver>,
+    ) -> Result<Option<ControllerState>, BlkError> {
         let Some(handler) = self.irq_handler.as_mut() else {
-            return;
+            return Ok(None);
         };
         let mut events: Vec<GroupIrqEvent> = Vec::new();
         let disposition = handler.ack(&mut EventsSink(&mut events));
-        let needs_rearm = matches!(disposition, IrqDisposition::MaskedNeedsRearm);
-        for event in events.drain(..) {
+        if disposition == IrqDisposition::Spurious {
+            return Ok(None);
+        }
+        // Draining the identify command updates the queue's shared geometry.
+        // The member must observe the IRQ after that update to become ready.
+        if let Some(queue) = self.queue.as_mut() {
+            let mut drained = Vec::new();
+            let result = queue.drain_completions(&mut DrainedSink(&mut drained));
+            if let Some(resolver) = resolver {
+                for completed in drained {
+                    self.complete(completed, resolver);
+                }
+            } else {
+                result?;
+            }
+        }
+        let mut state = None;
+        for event in events {
             match event.target() {
-                GroupIrqTarget::Member(id) if id == 0 => {
-                    let _ = self.controller.advance(ControllerEvent::Irq(event.control()));
+                GroupIrqTarget::Member(id) if id == self.member_id => {
+                    state = Some(self.controller.advance(ControllerEvent::Irq(event.control()))?.controller_state());
+                    if event.disposition() == IrqDisposition::MaskedNeedsRearm {
+                        self.controller.advance(ControllerEvent::Rearm { source_id: IRQ_SOURCE_ID })?;
+                    }
                 }
                 _ => {
                     let _ = self
@@ -455,20 +484,12 @@ impl Volume {
                 }
             }
         }
-        // Take the queue out: the books borrow `self` for the drain.
-        if let Some(mut queue) = self.queue.take() {
-            let mut drained: Vec<CompletedRequest> = Vec::new();
-            let _ = queue.drain_completions(&mut DrainedSink(&mut drained));
-            self.queue = Some(queue);
-            for completed in drained {
-                self.complete(completed, resolver);
-            }
-        }
-        if needs_rearm {
+        if disposition == IrqDisposition::MaskedNeedsRearm {
             let _ = self
                 .group
                 .advance_group(GroupControllerEvent::Rearm { source_id: IRQ_SOURCE_ID });
         }
+        Ok(state)
     }
 
     /// One drained completion: the READ's data lands in the client's
@@ -1059,6 +1080,7 @@ mod tests {
         let queue = Box::new(FakeQueue::new(ScriptedController::queue_info()));
         let script = queue.script() as *mut Script;
         let volume = Volume {
+            member_id: 0,
             group: Box::new(FakeGroup {
                 events: Vec::new(),
             }),
@@ -1370,6 +1392,7 @@ mod tests {
         });
         let group_ptr = group.get();
         let mut volume = Volume {
+            member_id: 0,
             group: Box::new(GroupPtr(group_ptr)),
             controller: Box::new(FakeController),
             queue: Some(Box::new(FakeQueue::new(ScriptedController::queue_info()))),
@@ -1441,11 +1464,17 @@ mod tests {
         });
         let group_ptr = group.get();
         let mut volume = Volume {
+            member_id: 4,
             group: Box::new(GroupPtr(group_ptr)),
             controller: Box::new(ScriptedController::waiting()),
             queue: None,
             irq_handler: Some(Box::new(FakeIrq {
-                events: Vec::new(),
+                events: vec![GroupIrqEvent::member(
+                    4,
+                    IrqDisposition::Cleared,
+                    rdif_block::IrqQueueMask::from_queue(0),
+                    rdif_block::ControlEvent::new(IRQ_SOURCE_ID, 1),
+                )],
                 disposition: IrqDisposition::Cleared,
             })),
             dma,
