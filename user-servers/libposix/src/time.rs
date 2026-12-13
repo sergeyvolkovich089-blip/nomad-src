@@ -30,14 +30,23 @@ pub const CLOCK_MONOTONIC: i32 = 1;
 /// `CLOCK_MONOTONIC_RAW` (musl: 4) — the same word (the raw scale
 /// IS the TSC ticks this plane reads).
 pub const CLOCK_MONOTONIC_RAW: i32 = 4;
-/// `CLOCK_BOOTTIME` (musl: 7) — the same word again (no suspend
-/// plane to diverge through).
+/// `CLOCK_BOOTTIME` (musl: 7) — nanoseconds since the kernel's start
+/// (`TIME_BOOT`, U4): the TSC's own zero is the power-on, not the
+/// boot, so this is the word `uptime`-shaped consumers want.
 pub const CLOCK_BOOTTIME: i32 = 7;
 
 /// The clock seam: the two words the kernel owns, typed.
 pub trait Clock {
     /// `TIME_NOW` converted to monotonic nanoseconds.
     fn now_ns(&self) -> Result<u64, Errno>;
+
+    /// `TIME_BOOT` converted to nanoseconds since the kernel's start
+    /// (U4) — `CLOCK_BOOTTIME`'s word. The default falls back to the
+    /// monotonic clock: a fake (or a kernel predating the syscall)
+    /// keeps one scale, as before.
+    fn boot_ns(&self) -> Result<u64, Errno> {
+        self.now_ns()
+    }
 
     /// UTC nanoseconds from the RTC-synchronized clock.
     fn realtime_ns(&self) -> Result<u64, Errno> {
@@ -48,9 +57,8 @@ pub trait Clock {
     fn now(&self, clock_id: i32) -> Result<u64, Errno> {
         match clock_id {
             CLOCK_REALTIME => self.realtime_ns(),
-            CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME => {
-                self.now_ns()
-            }
+            CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW => self.now_ns(),
+            CLOCK_BOOTTIME => self.boot_ns(),
             _ => Err(Errno::InVal),
         }
     }
@@ -181,6 +189,25 @@ mod tests {
             }
         }
         assert_eq!(Unset.now(CLOCK_REALTIME), Err(Errno::Io));
+    }
+
+    /// U4: CLOCK_BOOTTIME reads the boot word, not the monotonic one —
+    /// the hardware TSC's zero (power-on) is not the kernel's start.
+    #[test]
+    fn boottime_counts_from_the_kernel_start() {
+        struct Booted;
+        impl Clock for Booted {
+            fn now_ns(&self) -> Result<u64, Errno> {
+                Ok(365 * 86_400_000_000_000) /* a year of power-on TSC */
+            }
+            fn boot_ns(&self) -> Result<u64, Errno> {
+                Ok(90_000_000_000) /* 90 seconds since kmain */
+            }
+        }
+        assert_eq!(Booted.now(CLOCK_BOOTTIME), Ok(90_000_000_000));
+        assert_eq!(Booted.now(CLOCK_MONOTONIC), Ok(365 * 86_400_000_000_000));
+        /* A clock without the boot word keeps the old single scale. */
+        assert_eq!(FakeClock(7_000_000_000).now(CLOCK_BOOTTIME), Ok(7_000_000_000));
     }
 
     /// The sleep words: the round-up discipline, the EINVAL words.

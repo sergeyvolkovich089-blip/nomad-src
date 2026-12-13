@@ -57,6 +57,7 @@ mod tests {
             realtime: ksync::Mutex::new(None),
             oneshot: &TIMER,
             now: || 0,
+            boot_epoch: || 0,
             freq: || 1000,
             cpu_stats: stats,
         };

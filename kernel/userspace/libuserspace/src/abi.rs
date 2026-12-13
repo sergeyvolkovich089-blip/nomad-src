@@ -221,6 +221,10 @@ pub const STATS_MEMORY: usize = usize::MAX - 1;
 pub const SYS_TIME_REALTIME: usize = 66;
 /// Publish the RTC anchor using the HPET frame capability.
 pub const SYS_TIME_SET_REALTIME: usize = 67;
+/// `TIME_BOOT() -> тики с входа в ядро` (U4): шкала TIME_NOW от эпохи
+/// запуска — uptime/CLOCK_BOOTTIME; абсолютные дедлайны остаются в
+/// сырых тиках TIME_NOW.
+pub const SYS_TIME_BOOT: usize = 90;
 pub const BOOT_CAP_ROOT_GROUP: usize = 0x100;
 pub const BOOT_CAP_SELF_AS: usize = 0x101;
 pub const BOOT_CAP_ROOT_POOL: usize = 0x102;

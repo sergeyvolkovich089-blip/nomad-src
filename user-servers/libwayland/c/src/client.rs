@@ -251,7 +251,7 @@ unsafe fn fail(d: *mut Display, e: ClientError) -> c_int {
             _ => EPROTO,
         };
     }
-    -1
+    util::error(d.error)
 }
 
 #[unsafe(no_mangle)]
@@ -341,6 +341,7 @@ unsafe fn read(d: *mut Display, timeout_ms: Option<u32>) -> Result<bool, ()> {
     // SAFETY: the caller's live display.
     let dm = unsafe { &mut *d };
     if dm.error != 0 {
+        util::error(dm.error);
         return Err(());
     }
     match dm.core.dispatch_until(timeout_ms) {
@@ -407,7 +408,7 @@ unsafe fn dispatch_pending(d: *mut Display, q: *mut Queue, single: bool) -> c_in
                 break;
             }
         }
-        if (*d).error != 0 { -1 } else { n }
+        if (*d).error != 0 { util::error((*d).error) } else { n }
     }
 }
 
@@ -415,7 +416,7 @@ unsafe fn dispatch_queue(d: *mut Display, q: *mut Queue, timeout_ms: Option<u32>
     // SAFETY: the caller's live display and queue.
     unsafe {
         if (*d).error != 0 {
-            return -1;
+            return util::error((*d).error);
         }
         if (*q).events.is_empty() {
             match read(d, timeout_ms) {
@@ -502,11 +503,11 @@ pub unsafe extern "C" fn wl_display_flush(display: *mut Display) -> c_int {
     // SAFETY: the caller's live display.
     unsafe {
         if (*display).error != 0 {
-            return -1;
+            return util::error((*display).error);
         }
         match (*display).core.flush() {
             Ok(Flush::Done) => 0,
-            Ok(Flush::Pending) => -1, // EAGAIN: retry after the next dispatch
+            Ok(Flush::Pending) => util::error(EAGAIN),
             Err(e) => fail(display, e),
         }
     }
@@ -519,7 +520,7 @@ pub unsafe extern "C" fn wl_display_roundtrip_queue(display: *mut Display, queue
     // SAFETY: the caller's live display and queue.
     unsafe {
         if (*d).error != 0 {
-            return -1;
+            return util::error((*d).error);
         }
         let cb = match (*d).core.send(DISPLAY_ID, wl_display::req::SYNC, alloc::vec![Arg::NewId(0)], None) {
             Ok(Some(id)) => id,
@@ -563,7 +564,7 @@ pub unsafe extern "C" fn wl_display_prepare_read_queue(display: *mut Display, qu
     // SAFETY: the caller's live display and queue.
     unsafe {
         if !(*q).events.is_empty() {
-            return -1; // EAGAIN: dispatch first
+            return util::error(EAGAIN);
         }
         (*display).reading = true;
     }

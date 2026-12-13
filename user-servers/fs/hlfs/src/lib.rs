@@ -1,4 +1,4 @@
-//! # hlfs — ядро файловой системы HLFS (версия 0.2)
+//! # hlfs — ядро файловой системы HLFS (версия 0.4)
 //!
 //! Спецификация: `HLFS-spec-0.2.md`, раздел 3.4: одна `no_std`-библиотека
 //! со всей логикой формата. M0: формат, CRC32C, SipHash-1-3, головы
@@ -14,6 +14,7 @@
 //! уровня 2 и стенд внедрения сбоев `CrashDevice` (§10.1).
 //!
 //! Хеш-дерево, `COMMIT`-версии и `имя;N` — M3 (§11 спецификации).
+//! Термовый индекс и поиск — 0.4 (§13, `crate::index`).
 
 #![no_std]
 #[cfg(feature = "std")]
@@ -28,6 +29,7 @@ pub mod err;
 pub mod format;
 pub mod allocator;
 pub mod fsck;
+pub mod index;
 pub mod journal;
 pub mod mkfs;
 pub mod ops;

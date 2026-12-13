@@ -1119,6 +1119,58 @@ int tail(struct pad *out, int argc, char **argv) {
     return report(out, "tail", path, status);
 }
 
+/* srv-log's own volume spelling (its volume_path): the first stick is
+ * plain "usb", the next "usb1", ...; a partition rides as ".P". */
+static size_t log_volume_path(char *out, size_t cap, unsigned disk, unsigned part) {
+    size_t n = (size_t)snprintf(out, cap, "/usb");
+    if (disk)
+        n += (size_t)snprintf(out + n, cap - n, "%u", disk);
+    if (part)
+        n += (size_t)snprintf(out + n, cap - n, ".%u", part);
+    return n;
+}
+
+/* The active journal: srv-log keeps the log on the volume that carries
+ * the boot package, in this very scan order and with these very names.
+ * logread without arguments shows THAT log - not the first stale
+ * nomad.log a multi-volume machine happens to expose. An error on one
+ * volume does not stop the scan (the writer's own rule); with no boot
+ * volume anywhere, the first log found is the best answer there is. */
+static uint64_t open_active_log(struct fs *fs, uint64_t *file) {
+    char volume[24], path[48];
+    bool boot_volume = false;
+    for (unsigned disk = 0; disk < 4 && !boot_volume; ++disk) {
+        for (unsigned part = 0; part <= 8; ++part) {
+            size_t n = log_volume_path(volume, sizeof volume, disk, part);
+            snprintf(path, sizeof path, "%.*s/nomad/boot.pak", (int)n, volume);
+            uint64_t probe, status = open_path(fs, path, &probe);
+            if (status == NM_FS_OK) {
+                close_file(fs, probe);
+                boot_volume = true;
+                snprintf(path, sizeof path, "%.*s/nomad.log", (int)n, volume);
+                status = open_path(fs, path, file);
+                if (status == NM_FS_OK)
+                    return NM_FS_OK;
+                /* The boot volume is found: its missing log is the
+                 * honest answer (srv-log creates it moments later). */
+                return status;
+            }
+        }
+    }
+    /* No boot package anywhere: fall back to the first log on any
+     * volume, the pre-boot-volume behaviour. */
+    for (unsigned disk = 0; disk < 4; ++disk) {
+        for (unsigned part = 0; part <= 8; ++part) {
+            size_t n = log_volume_path(volume, sizeof volume, disk, part);
+            snprintf(path, sizeof path, "%.*s/nomad.log", (int)n, volume);
+            uint64_t status = open_path(fs, path, file);
+            if (status == NM_FS_OK)
+                return NM_FS_OK;
+        }
+    }
+    return NM_FS_E_NOT_FOUND;
+}
+
 int logread(struct pad *out, int argc, char **argv) {
     if (argc > 1)
         return usage(out, "logread [FILE]");
@@ -1127,22 +1179,11 @@ int logread(struct pad *out, int argc, char **argv) {
         return 1;
 
     uint64_t file;
-    uint64_t status = NM_FS_E_NOT_FOUND;
+    uint64_t status;
     if (argc == 1) {
-        status = open_path(&fs, argv[0], &file);
+        status = open_path(&fs, argv[0], &file); /* the explicit path wins */
     } else {
-        /* srv-log looks for the boot package on USB disks 0–3 and
-         * partitions 0–8 and keeps the log on that same volume. */
-        char path[48];
-        for (unsigned disk = 0; disk < 4 && status == NM_FS_E_NOT_FOUND; ++disk) {
-            for (unsigned part = 0; part <= 8 && status == NM_FS_E_NOT_FOUND; ++part) {
-                if (part)
-                    snprintf(path, sizeof path, "/usb%u.%u/nomad.log", disk, part);
-                else
-                    snprintf(path, sizeof path, "/usb%u/nomad.log", disk);
-                status = open_path(&fs, path, &file);
-            }
-        }
+        status = open_active_log(&fs, &file);
     }
     if (status == NM_FS_OK) {
         status = show_tail(out, &fs, file, 50);

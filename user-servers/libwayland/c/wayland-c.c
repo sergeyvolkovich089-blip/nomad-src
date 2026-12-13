@@ -8,6 +8,7 @@
  * written here against the headers' documented semantics.
  */
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -25,6 +26,10 @@
 
 /* libwayland's WL_CLOSURE_MAX_ARGS. */
 #define WL_NOMAD_MAX_ARGS 20
+
+void wl_nomad_set_errno(int value) {
+	errno = value;
+}
 
 /* ------------------------------------------------------------------ */
 /* wl_list                                                             */

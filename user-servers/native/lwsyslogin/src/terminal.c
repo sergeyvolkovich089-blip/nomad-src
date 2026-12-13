@@ -6,10 +6,12 @@
 #include <nomad/nm.h>
 #include <nomad/pad.h>
 #include <nomad/proto/term.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define GRID_VA UINT64_C(0x623000000000)
+/* After lwsyslogin's log window (0x623...) and pad ring (0x624...). */
+#define GRID_VA UINT64_C(0x625000000000)
 #define GRID_LEN (4096u << NM_TERM_GRID_ORDER)
 #define GRID_CELLS ((GRID_LEN - NM_TERM_CELLS_OFFSET) / NM_TERM_CELL_LEN)
 #define INPUT_VA (GRID_VA + GRID_LEN)
@@ -26,7 +28,7 @@ struct lw_terminal {
     uint64_t dirty[NM_TERM_ROWS_MAX / 64];
     uint64_t last_title, last_bell, ticks_per_ms;
     uint32_t cols, rows, epoch, cursor, flags, title_gen, bell;
-    bool opened, closed, redraw, phase, title_pending;
+    bool opened, closed, redraw, phase, title_pending, grid_mapped, input_mapped;
     char title[64];
     size_t title_len;
     uint64_t *saved, *scratch;
@@ -84,9 +86,25 @@ struct lw_terminal *lw_terminal_create(const struct gfx_surface *surface, uint64
     term->door = door > 0 ? (uint64_t)door : 0;
     term->grid = grid > 0 ? (uint64_t)grid : 0;
     term->input = input > 0 ? (uint64_t)input : 0;
-    if (!term->saved || !term->scratch || !term->door || !term->grid || !term->input ||
-        nm_map(term->grid, 1, GRID_VA, NOMAD_MAP_CACHE_DEFAULT) < 0 ||
-        nm_map(term->input, 1, INPUT_VA, NOMAD_MAP_CACHE_DEFAULT) < 0) {
+    if (!term->saved || !term->scratch || !term->door || !term->grid || !term->input) {
+        char why[72];
+        snprintf(why, sizeof why, "terminal: ch=%d grid=%d input=%d buffers=%d",
+                 (int)door, (int)grid, (int)input, term->saved && term->scratch);
+        nm_log(why);
+        lw_terminal_destroy(term);
+        return nullptr;
+    }
+    int64_t mapped = nm_map(term->grid, 1, GRID_VA, NOMAD_MAP_CACHE_DEFAULT);
+    term->grid_mapped = mapped >= 0;
+    if (term->grid_mapped) {
+        mapped = nm_map(term->input, 1, INPUT_VA, NOMAD_MAP_CACHE_DEFAULT);
+        term->input_mapped = mapped >= 0;
+    }
+    if (!term->input_mapped) {
+        char why[48];
+        snprintf(why, sizeof why, "terminal: %s map failed (%d)",
+                 term->grid_mapped ? "input" : "grid", (int)mapped);
+        nm_log(why);
         lw_terminal_destroy(term);
         return nullptr;
     }
@@ -373,12 +391,14 @@ void lw_terminal_destroy(struct lw_terminal *term) {
         (void)nomad_cap_destroy_owned(term->door);
     }
     if (term->grid) {
-        nm_unmap(GRID_VA, GRID_LEN);
+        if (term->grid_mapped)
+            nm_unmap(GRID_VA, GRID_LEN);
         (void)nomad_cap_revoke(term->grid);
         (void)nomad_cap_destroy_owned(term->grid);
     }
     if (term->input) {
-        nm_unmap(INPUT_VA, INPUT_LEN);
+        if (term->input_mapped)
+            nm_unmap(INPUT_VA, INPUT_LEN);
         (void)nomad_cap_revoke(term->input);
         (void)nomad_cap_destroy_owned(term->input);
     }

@@ -75,6 +75,18 @@ impl Vfs for FakeVfs {
         self.server.write(BRAND, handle, offset, data, NOW).map_err(VfsError::Fs)
     }
 
+    fn append(&mut self, handle: u64, data: &[u8]) -> Result<(u32, u64), VfsError> {
+        // RealVfs's own bound: one scratch page per call, a short
+        // append beyond it.
+        let n = data.len().min(4096);
+        self.server.append(BRAND, handle, &data[..n], NOW).map_err(VfsError::Fs)
+    }
+
+    /// A transport with a data area bigger than a page, as the target's.
+    fn io_chunk(&self) -> usize {
+        65536
+    }
+
     fn close(&mut self, handle: u64) -> Result<(), VfsError> {
         self.server.close(BRAND, handle).map_err(VfsError::Fs)
     }
@@ -295,6 +307,48 @@ fn seed(p: &mut Posix<FakeVfs, Rec, NullPlanes>, path: &str, data: &[u8]) {
 }
 
 #[test]
+fn o_append_rides_the_servers_anchor() {
+    let mut p = posix();
+    seed(&mut p, "/log.txt", b"start;");
+    // Два дескриптора с O_APPEND: у каждого СВОЙ кэш размеров (второй
+    // ещё не знает о записях первого) — якорь решает сервер (v10).
+    let a = p.open("/log.txt", O_WRONLY | O_APPEND).unwrap();
+    let b = p.open("/log.txt", O_WRONLY | O_APPEND).unwrap();
+    assert_ne!(a, b);
+    for i in 0..4 {
+        let (fd, piece) = if i % 2 == 0 { (a, "alpha;") } else { (b, "beta;") };
+        assert_eq!(p.write(fd, piece.as_bytes()).unwrap(), piece.len());
+    }
+    let fd = p.open("/log.txt", O_RDONLY).unwrap();
+    let mut buf = [0u8; 64];
+    let n = p.read(fd, &mut buf).unwrap();
+    assert_eq!(
+        &buf[..n],
+        b"start;alpha;beta;alpha;beta;",
+        "записи чередуются, ничего не затёрто"
+    );
+}
+
+#[test]
+fn a_long_o_append_write_lands_whole() {
+    let mut p = posix();
+    seed(&mut p, "/log.txt", b"start;");
+    let fd = p.open("/log.txt", O_WRONLY | O_APPEND).unwrap();
+    let long: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+    assert_eq!(p.write(fd, &long).unwrap(), long.len());
+    assert_eq!(p.lseek(fd, 0, SEEK_END).unwrap(), 6 + 10_000);
+    let fd = p.open("/log.txt", O_RDONLY).unwrap();
+    let mut back = vec![0u8; 10_006];
+    let mut at = 0;
+    while at < back.len() {
+        let n = p.read(fd, &mut back[at..]).unwrap();
+        assert!(n > 0, "short at {at}");
+        at += n;
+    }
+    assert_eq!(&back[6..], &long[..]);
+}
+
+#[test]
 fn open_read_write_close_round_trip() {
     let mut p = posix();
     let fd = p.open("/hello.txt", O_WRONLY | O_CREAT).unwrap();
@@ -353,6 +407,25 @@ fn lseek_moves_the_shared_cursor() {
     p.close(fd).unwrap();
     // The console plane refuses ESPIPE.
     assert_eq!(p.lseek(1, 0, SEEK_SET).unwrap_err(), Errno::SPipe);
+}
+
+#[test]
+fn ftruncate_resizes_the_file_without_moving_the_shared_cursor() {
+    let mut p = posix();
+    seed(&mut p, "/file", b"abcdef");
+    let fd = p.open("/file", O_WRONLY).unwrap();
+    let alias = p.dup(fd).unwrap();
+    p.lseek(fd, 5, SEEK_SET).unwrap();
+
+    p.ftruncate(alias, 2).unwrap();
+    assert_eq!(p.lseek(fd, 0, SEEK_CUR).unwrap(), 5);
+    assert_eq!(p.lseek(alias, 0, SEEK_END).unwrap(), 2);
+    let reader = p.open("/file", O_RDONLY).unwrap();
+    assert_eq!(p.ftruncate(reader, 0), Err(Errno::InVal));
+    assert_eq!(p.ftruncate(fd, -1), Err(Errno::InVal));
+    let mut bytes = [0; 6];
+    assert_eq!(p.read(reader, &mut bytes).unwrap(), 2);
+    assert_eq!(&bytes[..2], b"ab");
 }
 
 #[test]

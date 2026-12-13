@@ -352,7 +352,9 @@ impl Journal {
     // ---- Checkpoint (§4.9 шаг 5) ----------------------------------------------
 
     /// Ленивый checkpoint: образы [tail, head) по местам, FLUSH, поворот
-    /// копии суперблока A→C→B с новым поколением и CLEAN, HLJ1 `EMPTY`.
+    /// копии суперблока A→C→B с новым поколением, HLJ1 `EMPTY`. Состояние
+    /// (CLEAN/DIRTY) — вызывающего: вытеснение кольца посреди работы —
+    /// не барьер, зеркало индекса за ним ещё не догнало том.
     pub fn checkpoint<D: BlockDevice>(
         dev: &mut D,
         j: &mut Journal,
@@ -381,9 +383,8 @@ impl Journal {
         }
         dev.flush()?;
 
-        // Поворот копии суперблока (§4.2): поколение + 1, CLEAN.
+        // Поворот копии суперблока (§4.2): поколение + 1.
         sb.generation = sb.generation.wrapping_add(1);
-        sb.state = SB_CLEAN;
         let copies = Superblock::copies(sb.vol_blocks);
         let target = match rot {
             0 => copies.0,

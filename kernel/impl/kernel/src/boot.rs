@@ -187,6 +187,16 @@ static mut RESERVED_SPANS: [PhysSpan; 16] = [PhysSpan::new(0, 0); 16];
 
 // ---------- Точка входа ----------
 
+/// Эпоха запуска ядра в тиках TSC (U4): пишется первым делом в kmain,
+/// читается сисколлом `TIME_BOOT`. До записи — 0, т.е. «запуск сейчас»:
+/// запрос между входом и записью честно получает ноль прошедшего
+/// времени, а не мусор чужой шкалы.
+static BOOT_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn boot_epoch() -> u64 {
+    BOOT_EPOCH.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// BSP-вход. Контракт загрузчика — см. main.rs. Не возвращает.
 ///
 /// # Safety
@@ -194,6 +204,9 @@ static mut RESERVED_SPANS: [PhysSpan; 16] = [PhysSpan::new(0, 0); 16];
 /// `__kstart`): живёт вечно, массивы внутри валидны. Вызывается только из
 /// naked-входа `__kstart` (sym-ссылка), до любого параллельного старта.
 pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
+    // U4: эпоха запуска — до всего остального, чтобы «время с загрузки»
+    // включало и собственно загрузку (TSC на входе обычно не ноль).
+    BOOT_EPOCH.store(arch_x86::regs::read_tsc(), core::sync::atomic::Ordering::Relaxed);
     debug::SERIAL.init();
     say("nomad kernel: boot");
 
@@ -894,6 +907,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         realtime: ksync::Mutex::new(None),
         oneshot: &TIMER,
         now: arch_x86::regs::read_tsc,
+        boot_epoch,
         freq: tsc_freq_fn,
         cpu_stats: crate::dispatcher::cpu_stats,
     };

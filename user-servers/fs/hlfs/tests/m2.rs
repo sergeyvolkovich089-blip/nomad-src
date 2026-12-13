@@ -111,16 +111,31 @@ fn journal_group_commit_two_txns() {
         vol2.sb.state, SB_CLEAN,
         "после checkpoint (commit) суперблок CLEAN"
     );
-    assert_eq!(vol2.sb.generation, 2, "поколение выросло на checkpoint");
+    // Поколение растёт на каждом checkpoint. С термовым индексом (§13)
+    // барьер коммита пишет зеркало индекса своей транзакцией ДО
+    // checkpoint'а — и защита от revoke (txn_write_data → holds_image)
+    // может поднять лишний checkpoint, когда новый лист таблицы
+    // попал на LBA с образом в кольце. Поколений ≥ 2, каждое — честный
+    // checkpoint.
+    assert!(
+        vol2.sb.generation >= 2,
+        "поколение выросло на checkpoint: {}",
+        vol2.sb.generation
+    );
+    let gen_after_barrier = vol2.sb.generation;
     vol2.commit().expect("commit 2");
     assert_eq!(
-        vol2.sb.generation, 2,
+        vol2.sb.generation, gen_after_barrier,
         "пустой журнал — checkpoint не пишет (нет изменений)"
     );
     // Изменили что-то — поколение снова растёт.
     vol2.create("/c", b"CCC").expect("c");
     vol2.commit().expect("commit 3");
-    assert_eq!(vol2.sb.generation, 3);
+    assert!(
+        vol2.sb.generation > gen_after_barrier,
+        "поколение снова выросло: {}",
+        vol2.sb.generation
+    );
 }
 
 #[test]
@@ -292,8 +307,9 @@ fn remove_returns_space() {
     assert_eq!(df2.free_blocks, df0.free_blocks, "место вернулось (I4)");
     assert_eq!(df2.objects, df0.objects);
     assert!(vol.lookup(1, b"tmp.bin").is_err());
+    // OID 5 — зеркало индекса (файл!), первый пользовательский OID — 6.
     assert!(matches!(
-        vol.read_to_vec(5, 0, 1),
+        vol.read_to_vec(6, 0, 1),
         Err(HlfsError::Noent)
     ));
 
@@ -498,7 +514,7 @@ fn fsck2_healthy_and_accounting() {
     assert!(rep.healthy(), "issues: {:?}", rep.issues);
     assert!(rep.unaccounted_blocks == 0, "неучтено: {}", rep.unaccounted_blocks);
     assert!(rep.free_blocks > 0);
-    assert_eq!(rep.objects, 6); // 1..4 + r.txt + d2
+    assert_eq!(rep.objects, 7); // 1..4, индекс (5), r.txt + d2
     assert_eq!(rep.links, 2); // r.txt, d2
 }
 

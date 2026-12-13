@@ -260,6 +260,13 @@ pub const SYS_TASK_GROUP_QUERY: usize = 31;
 pub const SYS_TIME_NOW: usize = 20;
 /// Частота шкалы времени: `TIME_FREQ() -> тиков/сек`.
 pub const SYS_TIME_FREQ: usize = 21;
+/// `TIME_BOOT() -> тики с входа в ядро` (U4): та же шкала, что у
+/// `TIME_NOW` (TSC), но от эпохи запуска — `TIME_NOW` хранит свой ноль
+/// (аппаратный TSC на входе в ядро обычно не ноль), а абсолютные
+/// дедлайны `SLEEP_WAIT`/`FUTEX_WAIT` продолжают говори́ть в сырых
+/// тиках `TIME_NOW`; `TIME_BOOT` — только для «сколько прошло с
+/// загрузки» (uptime, CLOCK_BOOTTIME).
+pub const SYS_TIME_BOOT: usize = 90;
 /// Привязать линию IRQ к хендлу сна: `IRQ_BIND(irq_handle, irq_kind, sync_handle, sync_kind, badge)`.
 ///
 /// Шестой аргумент — режим линии GSI (0: линию не трогать, она уже

@@ -27,6 +27,20 @@ pub struct Extent {
     pub flags: u32,
 }
 
+/// Раскладка экстентов файла (§4.3): неполным бывает только последний,
+/// сумма длин — размер файла. Пустой список — resident, проверять нечего.
+pub fn check_extent_layout(extents: &[Extent], size: u64, cap: u64) -> Result<(), alloc::string::String> {
+    let Some((_, body)) = extents.split_last() else { return Ok(()) };
+    if let Some(i) = body.iter().position(|e| e.last_len != 0) {
+        return Err(alloc::format!("экстент {i} из {}: неполный кластер в середине файла", extents.len()));
+    }
+    let sum: u64 = extents.iter().map(|e| e.byte_len(cap)).sum();
+    if sum != size {
+        return Err(alloc::format!("экстенты покрывают {sum} байт, размер файла {size}"));
+    }
+    Ok(())
+}
+
 impl Extent {
     pub fn pack(&self, buf: &mut [u8]) {
         put_u64(buf, EXT_OFF_LBA, self.lba);

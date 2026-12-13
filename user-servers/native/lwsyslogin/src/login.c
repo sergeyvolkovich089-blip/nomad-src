@@ -7,6 +7,15 @@
 #include <stdio.h>
 #include <string.h>
 
+/* A wipe the compiler may not elide. C23's memset_explicit is the
+ * right word, but not every host libc declares it yet (the target SDK
+ * does); where it is missing a volatile byte loop is the honest stand-in. */
+static void wipe_bytes(void *p, size_t n) {
+    volatile unsigned char *q = p;
+    while (n--)
+        *q++ = 0;
+}
+
 static const char TITLE[] = "NOMAD Low Level user IO";
 
 /* Screen colors. */
@@ -29,7 +38,7 @@ void lw_login_init(struct lw_login *l) {
 }
 
 static void wipe_pass(struct lw_login *l) {
-    memset_explicit(l->pass, 0, sizeof l->pass);
+    wipe_bytes(l->pass, sizeof l->pass);
     l->pass_len = 0;
 }
 

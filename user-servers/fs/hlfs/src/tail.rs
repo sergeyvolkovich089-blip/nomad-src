@@ -91,6 +91,14 @@ impl<D: BlockDevice> Volume<D> {
                     self.flush_tail(largest, true)?;
                 }
             }
+            // Индекс (§13): байты хвоста видны чтению — термам быть;
+            // в зеркало они не попадут, пока хвост не сядет на диск
+            // (призраков не бывает).
+            if self.group.is_some() {
+                self.index_undo.push(crate::index::IndexUndo::Write { oid });
+            }
+            self.index.note_write(oid);
+            self.index_catch_up();
             return Ok(());
         }
         self.settle(oid)?;

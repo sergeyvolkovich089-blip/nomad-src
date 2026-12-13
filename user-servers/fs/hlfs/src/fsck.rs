@@ -6,6 +6,7 @@
 
 use crate::block::BlockDevice;
 use crate::consts::*;
+use crate::format::head::check_extent_layout;
 use crate::format::superblock::Superblock;
 use crate::volume::{HeadRef, Volume};
 use alloc::format;
@@ -181,7 +182,16 @@ fn check_mounted<D: BlockDevice>(vol: &mut Volume<D>, deep: bool, rep: &mut Fsck
     rep.objects = entries.len();
     for &(oid, kind) in &entries {
         match vol.stat(oid) {
-            Ok(_) => rep.heads_ok += 1,
+            Ok(st) => {
+                rep.heads_ok += 1;
+                if kind as u16 == KIND_FILE {
+                    if let Ok(exts) = vol.extents_of(oid) {
+                        if let Err(e) = check_extent_layout(&exts, st.size, sb.cluster_cap as u64) {
+                            rep.issue(format!("объект {oid}: {e}"));
+                        }
+                    }
+                }
+            }
             Err(e) => rep.issue(format!("объект {oid}: {e}")),
         }
         if kind as u16 == KIND_DIR {
@@ -216,6 +226,28 @@ fn check_mounted<D: BlockDevice>(vol: &mut Volume<D>, deep: bool, rep: &mut Fsck
                 Err(e) => rep.issue(format!("объект {oid}: verify: {e}")),
             }
         }
+    }
+
+    // Зеркало термового индекса (0.4, §13): объект OID 5 —
+    // сериализация HLI1. Порча — не авария тома (монтирование
+    // перестроит и ремонт запишет заново), но отчёт честен.
+    if let Ok(st) = vol.stat(OID_INDEX) {
+        if st.size == 0 {
+            rep.issue("индекс: зеркало пусто (первый барьер допишет)".into());
+        } else if st.size <= INDEX_SERIALIZE_MAX as u64 {
+            match vol.read_to_vec(OID_INDEX, 0, st.size) {
+                Ok(bytes) => {
+                    if let Err(e) = crate::index::TermIndex::parse(&bytes) {
+                        rep.issue(format!("индекс: зеркало не разбирается: {e}"));
+                    }
+                }
+                Err(e) => rep.issue(format!("индекс: чтение зеркала: {e}")),
+            }
+        } else {
+            rep.issue(format!("индекс: зеркало {} Б сверх предела", st.size));
+        }
+    } else {
+        rep.issue("индекс: объект-зеркало (OID 5) не читается".into());
     }
 }
 

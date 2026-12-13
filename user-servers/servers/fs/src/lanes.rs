@@ -37,6 +37,12 @@ pub enum Work {
     Read { dst: *mut u8, len: usize, fill: bool },
     /// Write `[src, src + len)`.
     Write { src: *const u8, len: usize, now_ms: u64 },
+    /// APPEND (v10): the offset is resolved UNDER the lane's own
+    /// serialization — the worker stats the file's end and writes
+    /// there, so two sessions appending one log interleave instead of
+    /// racing the sizes they each cached. Answers (written, new_end)
+    /// through [`Done::result1`].
+    Append { src: *const u8, len: usize, now_ms: u64 },
 }
 
 /// One byte transfer of one file.
@@ -55,16 +61,21 @@ pub struct Job {
 // behind its lock.
 unsafe impl Send for Job {}
 
-/// A finished job: its id and the count moved (or the FS status).
+/// A finished job: its id, the count moved (or the FS status) and
+/// the second answer word (APPEND's new end; `0` elsewhere).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Done {
     pub id: u64,
     pub result: Result<u32, u64>,
+    /// APPEND: the file's end after the write.
+    pub result1: u64,
 }
 
 impl Job {
-    /// The transfer. Each engine call takes the volume's lock for itself.
-    pub fn run(&self) -> Result<u32, u64> {
+    /// The transfer. Each engine call takes the volume's lock for
+    /// itself. Answers the count moved (or the FS status) and the
+    /// second reply word (APPEND's new end; `0` elsewhere).
+    pub fn run(&self) -> Result<(u32, u64), u64> {
         let status = |e: crate::backend::FsError| e.status();
         match self.work {
             Work::Read { dst, len, fill } => {
@@ -72,7 +83,8 @@ impl Job {
                 // reserved for this job (the type's contract).
                 let out = unsafe { core::slice::from_raw_parts_mut(dst, len) };
                 if !fill {
-                    return self.cell.lock().read(self.node, self.offset, out).map_err(status);
+                    let n = self.cell.lock().read(self.node, self.offset, out).map_err(status)?;
+                    return Ok((n, 0));
                 }
                 let mut done = 0usize;
                 while done < len {
@@ -83,18 +95,38 @@ impl Job {
                     }
                     done += n as usize;
                 }
-                u32::try_from(done).map_err(|_| fs::FS_E_BOUNDS)
+                u32::try_from(done).map(|n| (n, 0)).map_err(|_| fs::FS_E_BOUNDS)
             }
             Work::Write { src, len, now_ms } => {
                 // SAFETY: as above, readable.
                 let data = unsafe { core::slice::from_raw_parts(src, len) };
-                self.cell.lock().write(self.node, self.offset, data, now_ms).map_err(status)
+                let n = self.cell.lock().write(self.node, self.offset, data, now_ms).map_err(status)?;
+                Ok((n, 0))
+            }
+            Work::Append { src, len, now_ms } => {
+                // SAFETY: as above, readable. The anchor: the file's
+                // CURRENT end, resolved under the lane's own
+                // serialization (one lane runs its jobs in order, so
+                // two appenders interleave instead of racing the sizes
+                // they each cached).
+                let data = unsafe { core::slice::from_raw_parts(src, len) };
+                let mut engine = self.cell.lock();
+                let end = engine
+                    .stat_brief(self.node)
+                    .map(|st| st.size)
+                    .ok_or(fs::FS_E_IO)?;
+                let n = engine.write(self.node, end, data, now_ms).map_err(status)?;
+                Ok((n, end + u64::from(n)))
             }
         }
     }
 
     pub fn done(&self) -> Done {
-        Done { id: self.id, result: self.run() }
+        let (result, result1) = match self.run() {
+            Ok((n, r1)) => (Ok(n), r1),
+            Err(e) => (Err(e), 0),
+        };
+        Done { id: self.id, result, result1 }
     }
 }
 
@@ -167,5 +199,56 @@ impl Lanes for QueueLanes {
 
     fn wait(&mut self) {
         self.run_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Kind;
+
+    /// APPEND jobs anchor at the live end: two jobs on one lane
+    /// interleave (the second's anchor is the first's new end), never
+    /// overwrite — the race the client's cached size always loses.
+    #[test]
+    fn append_jobs_anchor_at_the_live_end() {
+        let cell = crate::shared::cell(alloc::boxed::Box::new(crate::ramfs::RamFs::new()));
+        let node = {
+            let mut b = cell.lock();
+            let root = b.root();
+            let f = b.create(root, "log", Kind::File, "t", 1).unwrap();
+            b.write(f, 0, b"0123", 2).unwrap();
+            f
+        };
+        let a = *b"AAAA";
+        let b = *b"BB";
+        let first = Job {
+            id: 1,
+            lane: 0,
+            cell: cell.clone(),
+            node,
+            offset: 0,
+            work: Work::Append { src: a.as_ptr(), len: 4, now_ms: 3 },
+        };
+        let done = first.done();
+        assert_eq!(done.result, Ok(4));
+        assert_eq!(done.result1, 8, "4 байта на конце 4");
+
+        let second = Job {
+            id: 2,
+            lane: 0,
+            cell: cell.clone(),
+            node,
+            offset: 0, // якорь не поле задания — решение воркера
+            work: Work::Append { src: b.as_ptr(), len: 2, now_ms: 4 },
+        };
+        let done = second.done();
+        assert_eq!(done.result, Ok(2));
+        assert_eq!(done.result1, 10, "второй встал ЗА первым");
+
+        let engine = cell.lock();
+        let mut back = alloc::vec![0u8; 10];
+        assert_eq!(engine.read(node, 0, &mut back), Ok(10));
+        assert_eq!(back, b"0123AAAABB"[..10].to_vec());
     }
 }

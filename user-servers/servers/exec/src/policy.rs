@@ -21,7 +21,7 @@ use crate::manifest::Manifest;
 pub struct GrantPlan {
     /// The planned grants, birthright order: `(service word, the
     /// conveyed cap the derivation mints from)`.
-    pub grants: [(Option<&'static str>, u64); 6],
+    pub grants: [(Option<&'static str>, u64); permabi::SERVICE_COUNT],
     /// How many of `grants` are live.
     pub len: usize,
     /// The granted-services mask (the reply's audit word).
@@ -36,6 +36,7 @@ pub struct Doors {
     pub media: u64,
     pub net: u64,
     pub devices: u64,
+    pub wayland: u64,
 }
 
 /// Why a plan refused.
@@ -57,30 +58,31 @@ impl GrantPlan {
     /// `net` rides `net_door` when the request conveys no net cap;
     /// `devices` rides `doors.devices`, the manager's SRV.Dev door.
     pub fn plan(manifest: &Manifest, req: &Request, doors: Doors) -> Result<Self, PlanError> {
-        let Doors { auth: auth_door, media: media_door, net: net_door, devices: devices_door } = doors;
-        let mut grants = [(None, VOID_CAP); 6];
+        let mut grants = [(None, VOID_CAP); permabi::SERVICE_COUNT];
         let mut len = 0usize;
         let mut mask = 0u64;
         for word in manifest.services() {
             let Some(word) = word else { continue };
             let slot = permabi::service_slot(word).unwrap_or(usize::MAX);
             let cap = if word == permabi::SERVICE_AUTH {
-                if auth_door == 0 { VOID_CAP } else { auth_door }
+                doors.auth
             } else if word == permabi::SERVICE_MEDIA {
-                if media_door == 0 { VOID_CAP } else { media_door }
+                doors.media
             } else if word == permabi::SERVICE_DEVICES {
-                if devices_door == 0 { VOID_CAP } else { devices_door }
+                doors.devices
+            } else if word == permabi::SERVICE_WAYLAND {
+                doors.wayland
             } else if permabi::console_launch(req.opcode) && slot == 2 {
                 VOID_CAP
             } else {
                 req.caps.get(slot).copied().unwrap_or(VOID_CAP)
             };
-            let cap = if cap == VOID_CAP && word == permabi::SERVICE_NET && net_door != 0 {
-                net_door
+            let cap = if cap == VOID_CAP && word == permabi::SERVICE_NET && doors.net != 0 {
+                doors.net
             } else {
                 cap
             };
-            if cap == VOID_CAP {
+            if cap == VOID_CAP || cap == 0 {
                 return Err(PlanError::NoService(word));
             }
             grants[len] = (Some(word), cap);
@@ -122,7 +124,7 @@ mod tests {
             b"<app name=\"a\"><grant service=\"timer\"/><grant service=\"fs\"/></app>",
         );
         let req = request([0x40, 0x51, 0x62, 0x73]);
-        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0 }).unwrap();
+        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0 }).unwrap();
         assert_eq!(plan.len, 2);
         assert_eq!(plan.grants[0], (Some(permabi::SERVICE_FS), 0x40));
         assert_eq!(plan.grants[1], (Some(permabi::SERVICE_TIMER), 0x73));
@@ -138,7 +140,7 @@ mod tests {
         // only power).
         let m = manifest_of(b"<app name=\"a\"><grant service=\"fs\"/></app>");
         let req = request([0x40, 0x51, VOID_CAP, 0x73]);
-        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0 }).unwrap();
+        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0 }).unwrap();
         assert_eq!(plan.len, 1);
         assert_eq!(plan.grants[0], (Some(permabi::SERVICE_FS), 0x40));
         assert_eq!(plan.mask, RIGHT_FS);
@@ -151,7 +153,7 @@ mod tests {
         // does not hold — never a silent grant-drop).
         let m = manifest_of(b"<app name=\"a\"><grant service=\"net\"/></app>");
         let req = request([0x40, 0x51, VOID_CAP, VOID_CAP]);
-        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0 }), Err(PlanError::NoService(permabi::SERVICE_NET)));
+        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0 }), Err(PlanError::NoService(permabi::SERVICE_NET)));
         // `fs` rides caps[0] — the reads' own authority — so it is
         // always conveyable when the session can read the sidecar at
         // all; a void fs cap is the request-shape's own refusal.
@@ -162,8 +164,8 @@ mod tests {
         let m = manifest_of(b"<app name=\"usr\"><grant service=\"fs\"/><grant service=\"auth\"/></app>");
         let req = request([0x40, 0x51, VOID_CAP, VOID_CAP]);
         // Init granted the manager no SRV.Auth door: the launch refuses.
-        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0 }), Err(PlanError::NoService(permabi::SERVICE_AUTH)));
-        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0x77, media: 0, net: 0, devices: 0 }).unwrap();
+        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0 }), Err(PlanError::NoService(permabi::SERVICE_AUTH)));
+        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0x77, media: 0, net: 0, devices: 0, wayland: 0 }).unwrap();
         assert_eq!(plan.len, 2);
         assert_eq!(plan.grants[1], (Some(permabi::SERVICE_AUTH), 0x77));
         assert_eq!(plan.mask, RIGHT_FS | permabi::RIGHT_AUTH);
@@ -174,8 +176,8 @@ mod tests {
     fn media_rides_the_managers_fs_door() {
         let m = manifest_of(b"<app name=\"invol\"><grant service=\"media\"/></app>");
         let req = request([0x40, 0x51, VOID_CAP, VOID_CAP]);
-        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0x77, media: 0, net: 0, devices: 0 }), Err(PlanError::NoService(permabi::SERVICE_MEDIA)));
-        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0x88, net: 0, devices: 0 }).unwrap();
+        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0x77, media: 0, net: 0, devices: 0, wayland: 0 }), Err(PlanError::NoService(permabi::SERVICE_MEDIA)));
+        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0x88, net: 0, devices: 0, wayland: 0 }).unwrap();
         assert_eq!((plan.len, plan.grants[0]), (1, (Some(permabi::SERVICE_MEDIA), 0x88)));
         assert_eq!(plan.mask, permabi::RIGHT_MEDIA);
         assert_eq!(permabi::media_app_brand(7) >> 48, 28006);

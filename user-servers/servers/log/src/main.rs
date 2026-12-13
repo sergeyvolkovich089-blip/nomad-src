@@ -366,6 +366,14 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
                         if fs.append(file, at, MARK) {
                             at += MARK.len() as u64;
                             target = Some((file, at));
+                        } else {
+                            // The volume went away mid-marker: the
+                            // descriptor goes back before the next probe
+                            // (a leaked handle would pin srv-fs's
+                            // session forever).
+                            fs.close(file);
+                            patience = 6;
+                            say(b"log: write failed");
                         }
                     }
                     None => patience = 6,
@@ -395,8 +403,13 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
                     }
                 }
                 if failed {
-                    // The volume went away (unplugged): look again.
+                    // The volume went away (unplugged): the descriptor
+                    // goes back before the next probe, and the probe
+                    // itself backs off a few cycles instead of hammering
+                    // srv-fs every period.
+                    fs.close(file);
                     target = None;
+                    patience = 6;
                     say(b"log: write failed");
                 } else {
                     target = Some((file, at));

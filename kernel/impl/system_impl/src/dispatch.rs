@@ -150,6 +150,9 @@ pub struct TimerShim {
     pub oneshot: &'static dyn system_types::traits::time::OneShotTimer,
     /// Монотонное «сейчас» (тики TSC).
     pub now: fn() -> u64,
+    /// Эпоха запуска ядра в той же шкале (тики TSC на входе в kmain):
+    /// `TIME_BOOT` — это `now() - boot_epoch()`.
+    pub boot_epoch: fn() -> u64,
     /// Частота шкалы (тики/сек) — для пересчёта юзерских дедлайнов.
     pub freq: fn() -> u64,
     /// Учёт ядер (CPU_STATS): `Some((busy, idle))` в тиках шкалы для
@@ -341,6 +344,15 @@ impl<'a, A: Arch> Syscall<'a, A> {
             abi::SYS_TIME_NOW => {
                 let t = self.timer.as_ref().ok_or(SysError::Unavailable)?;
                 Ok(HandlerOutcome::Value((t.now)() as usize))
+            }
+            abi::SYS_TIME_BOOT => {
+                // U4: тики с входа в ядро — та же шкала, но от эпохи
+                // запуска; «сейчас» раньше эпохи бывает только на
+                // кривом шве — отвечаем нулём, а не заворачиваем в
+                // wrapping-арифметику (запуск всегда раньше запроса).
+                let t = self.timer.as_ref().ok_or(SysError::Unavailable)?;
+                let since = (t.now)().saturating_sub((t.boot_epoch)());
+                Ok(HandlerOutcome::Value(since as usize))
             }
             abi::SYS_TIME_FREQ => {
                 // Частота TSC неизвестна syscall-слою без шва —

@@ -581,6 +581,22 @@ impl Vfs for RealVfs {
         Ok(reply.result0 as u32)
     }
 
+    /// `APPEND` (v10): the server's own anchor. One page at most moves
+    /// per call — a longer piece is a short append, the caller's loop
+    /// sends the rest ([`append_shape`]). An older server answers
+    /// `FS_E_BAD_OPCODE` — the caller degrades to the cached size,
+    /// the old client-side anchor.
+    fn append(&mut self, handle: u64, data: &[u8]) -> Result<(u32, u64), VfsError> {
+        let (opcode, at, n) = append_shape(data.len());
+        let page = self.page_mut();
+        if at > 0 {
+            page[..at].copy_from_slice(&(n as u64).to_le_bytes());
+        }
+        page[at..at + n].copy_from_slice(&data[..n]);
+        let reply = Self::checked(self.dialogue(opcode, handle, 0, true)?)?;
+        Ok((reply.result0 as u32, reply.result1))
+    }
+
     fn close(&mut self, handle: u64) -> Result<(), VfsError> {
         Self::checked(self.dialogue(fs::FS_OP_CLOSE, handle, 0, false)?)?;
         Ok(())
@@ -1395,6 +1411,18 @@ impl crate::time::Clock for RealClock {
     }
     fn now_ns(&self) -> Result<u64, Errno> {
         let (t, f) = (nomad::time::time_now(), nomad::time::time_freq());
+        match (t, f) {
+            (nomad::SysResult::Ok(t), nomad::SysResult::Ok(f)) if f > 0 => {
+                u64::try_from(t as u128 * 1_000_000_000 / f as u128).map_err(|_| Errno::Io)
+            }
+            _ => Err(Errno::Io),
+        }
+    }
+    /// U4: `TIME_BOOT` — the same TSC scale, but from the kernel's
+    /// entry (the hardware counter is rarely zero at boot, and the
+    /// raw `TIME_NOW` word carries that offset).
+    fn boot_ns(&self) -> Result<u64, Errno> {
+        let (t, f) = (nomad::time::time_boot(), nomad::time::time_freq());
         match (t, f) {
             (nomad::SysResult::Ok(t), nomad::SysResult::Ok(f)) if f > 0 => {
                 u64::try_from(t as u128 * 1_000_000_000 / f as u128).map_err(|_| Errno::Io)
@@ -5867,6 +5895,21 @@ pub mod c {
         }
     }
 
+    /// `ftruncate(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_ftruncate(fd: i32, len: i64) -> i32 {
+        match state() {
+            Ok(mut st) => match answer(st.ftruncate(fd, len)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
     /// `dup(2)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_dup(fd: i32) -> i32 {
@@ -6750,9 +6793,33 @@ pub fn server_readdir_cookie(name: &str) -> u64 {
     }
 }
 
+/// How an append of `len` bytes rides the scratch page: the opcode, the
+/// payload's offset and the bytes this call takes. A full page is
+/// APPEND's own frame; anything shorter needs APPEND_BUF's length
+/// header, which leaves `PAGE - 8` bytes for the payload.
+fn append_shape(len: usize) -> (u64, usize, usize) {
+    if len >= PAGE {
+        return (fs::FS_OP_APPEND, 0, PAGE);
+    }
+    let at = fs::FS_WRITE_BUF_HEADER;
+    (fs::FS_OP_APPEND_BUF, at, len.min(PAGE - at))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// io_chunk hands `append` a page or more: every length must fit the
+    /// scratch page and make progress.
+    #[test]
+    fn an_append_of_any_length_fits_the_page() {
+        for len in [1, 4087, 4088, 4089, 4095, 4096, 4097, 65536] {
+            let (opcode, at, n) = append_shape(len);
+            assert!(n > 0 && n <= len && at + n <= PAGE, "{len}");
+            assert_eq!(opcode == fs::FS_OP_APPEND, at == 0 && n == PAGE, "{len}");
+        }
+        assert_eq!(append_shape(4088), (fs::FS_OP_APPEND_BUF, 8, 4088));
+    }
 
     /// The linked cookie is the server's own word (the same
     /// implementation, the same key — the integration battery drives

@@ -91,9 +91,12 @@ struct pad_ring {
 /* How the wire backend wakes the consumer and waits for room. */
 struct pad_wire_io {
     void (*kick)(void *ctx);
-    /* The ring is full: wait a little. False gives up (the record is
-     * lost and the pad's error set). */
-    bool (*wait)(void *ctx);
+    /* The ring is full at `stalled_tail` — the tail the failed write
+     * saw. Wait until the consumer has made room for THAT write: any
+     * tail past `stalled_tail` is room, even when it moved before this
+     * call looked. False gives up (the record is lost, the pad's error
+     * set). */
+    bool (*wait)(void *ctx, uint64_t stalled_tail);
     void *ctx;
 };
 

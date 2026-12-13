@@ -20,7 +20,7 @@ fn demo_volume_mounts_and_reads() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("demo/demo.hfs");
     let dev = FileDevice::open(&path, true).expect("open demo.hfs");
     assert_eq!(dev.nblocks(), DEMO_BLOCKS, "the demo volume's own size");
-    let mut vol = Volume::mount(dev).expect("mount demo.hfs");
+    let mut vol = Volume::mount(dev).expect("mount demo.hfs (после смены формата: cargo run -p hlfs --example make_demo)");
 
     let root = vol.root_oid();
     let entries = vol.readdir(root).expect("readdir root");

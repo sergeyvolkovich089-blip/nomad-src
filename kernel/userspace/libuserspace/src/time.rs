@@ -8,6 +8,14 @@ pub fn time_now() -> SysResult {
     crate::syscall::syscall0(abi::SYS_TIME_NOW)
 }
 
+/// `TIME_BOOT() -> тики с входа в ядро` (U4): та же шкала, что
+/// `TIME_NOW`, но от эпохи запуска — для «сколько прошло с загрузки»
+/// (uptime, `CLOCK_BOOTTIME`). Абсолютные дедлайны продолжают
+/// говори́ть в сырых тиках `TIME_NOW`.
+pub fn time_boot() -> SysResult {
+    crate::syscall::syscall0(abi::SYS_TIME_BOOT)
+}
+
 /// `TIME_FREQ() -> тиков/сек` — для пересчёта дедлайнов.
 pub fn time_freq() -> SysResult {
     crate::syscall::syscall0(abi::SYS_TIME_FREQ)

@@ -61,8 +61,10 @@ static void put_header(unsigned char *at, uint32_t len, unsigned kind, unsigned 
     memcpy(at, h, sizeof h);
 }
 
-enum pad_put pad_ring_put(struct pad_ring *r, unsigned kind, unsigned arg, const void *payload, size_t len,
-                          bool *kick) {
+/* The put's own body, reporting the tail it saw when the ring had no
+ * room (the wait's comparison point: a tail past it is room). */
+static enum pad_put ring_put(struct pad_ring *r, unsigned kind, unsigned arg, const void *payload, size_t len,
+                             bool *kick, uint64_t *stalled_tail) {
     *kick = false;
     if (__atomic_load_n(word32(r, HDR_CLOSED), __ATOMIC_ACQUIRE))
         return PAD_PUT_CLOSED;
@@ -75,8 +77,10 @@ enum pad_put pad_ring_put(struct pad_ring *r, unsigned kind, unsigned arg, const
     uint64_t pos = head % cap;
     uint64_t skip = pos + adv > cap ? cap - pos : 0;
     uint64_t used = head - tail;
-    if (used > cap || cap - used < skip + adv)
+    if (used > cap || cap - used < skip + adv) {
+        *stalled_tail = tail;
         return PAD_PUT_FULL;
+    }
     if (skip) {
         put_header(data(r, pos), REC_HDR, NM_PAD_KIND_SKIP, 0);
         head += skip;
@@ -92,6 +96,11 @@ enum pad_put pad_ring_put(struct pad_ring *r, unsigned kind, unsigned arg, const
     return PAD_PUT_OK;
 }
 
+enum pad_put pad_ring_put(struct pad_ring *r, unsigned kind, unsigned arg, const void *payload, size_t len, bool *kick) {
+    uint64_t stalled_tail;
+    return ring_put(r, kind, arg, payload, len, kick, &stalled_tail);
+}
+
 uint64_t pad_ring_want_room(struct pad_ring *r) {
     __atomic_store_n(word32(r, HDR_ROOM), 1, __ATOMIC_SEQ_CST);
     return __atomic_load_n(word64(r, HDR_TAIL), __ATOMIC_SEQ_CST);
@@ -104,9 +113,10 @@ bool pad_ring_room_claim(struct pad_ring *r) {
 static void wire_put(struct pad *p, unsigned kind, unsigned arg, const void *payload, size_t len) {
     if (p->closed)
         return;
+    uint64_t stalled_tail = 0;
     for (;;) {
         bool kick;
-        enum pad_put st = pad_ring_put(&p->ring, kind, arg, payload, len, &kick);
+        enum pad_put st = ring_put(&p->ring, kind, arg, payload, len, &kick, &stalled_tail);
         if (kick && p->io.kick)
             p->io.kick(p->io.ctx);
         if (st == PAD_PUT_OK)
@@ -115,10 +125,11 @@ static void wire_put(struct pad *p, unsigned kind, unsigned arg, const void *pay
             p->closed = true;
             return;
         }
-        /* Full: make sure the consumer knows, then wait for room. */
+        /* Full: make sure the consumer knows, then wait for room —
+         * room for THIS write, i.e. a tail past the stalled one. */
         if (__atomic_exchange_n(word32(&p->ring, HDR_KICK), 1, __ATOMIC_ACQ_REL) == 0 && p->io.kick)
             p->io.kick(p->io.ctx);
-        if (!p->io.wait || !p->io.wait(p->io.ctx)) {
+        if (!p->io.wait || !p->io.wait(p->io.ctx, stalled_tail)) {
             p->error = 1;
             return;
         }
@@ -140,7 +151,16 @@ static size_t utf8_cut(const char *s, size_t n, size_t max) {
 }
 
 void pad__wire_text(struct pad *p, enum pad_style style, const char *line, size_t n) {
-    wire_put(p, NM_PAD_KIND_TEXT, (unsigned)style, line, utf8_cut(line, n, PAYLOAD_MAX));
+    /* One record per payload: a long line travels as fragments, each
+     * cut at RECORD_MAX on a UTF-8 boundary (the console shows each
+     * record as its own row, so nothing is lost to the ring's record
+     * budget). An empty line keeps its one empty record. */
+    do {
+        size_t take = utf8_cut(line, n, PAYLOAD_MAX);
+        wire_put(p, NM_PAD_KIND_TEXT, (unsigned)style, line, take);
+        line += take;
+        n -= take;
+    } while (n);
 }
 
 /* One row's cells, each NUL-terminated, after `prefix` bytes; cut so
@@ -270,7 +290,11 @@ long pad_wire_take(struct pad_ring *r, struct pad_reader *rd, struct pad *out, l
         if (avail == 0)
             break;
         uint64_t pos = tail % cap;
-        if (avail > cap || avail < REC_HDR)
+        /* The header is read before the record's length is known, so
+         * its bounds are the ring's own geometry: pos comes from the
+         * shared, client-writable tail, and a pos near the end must
+         * not read past the data area. */
+        if (avail > cap || avail < REC_HDR || pos + REC_HDR > cap)
             return broken(r, rd, out);
         unsigned char h[REC_HDR];
         memcpy(h, data(r, pos), sizeof h);

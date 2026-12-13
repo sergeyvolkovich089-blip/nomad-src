@@ -40,7 +40,7 @@ int pad_draw_text(struct gfx_surface *s, int x, int y, int max_w, enum pad_style
 
 int pad_draw_table(struct gfx_surface *s, int x, int y, int max_w, const struct pad_table *t,
                    const struct pad_palette *pal) {
-    if (t->cols < 1 || t->rows < 1)
+    if (t->cols < 1 || t->rows < 1 || max_w < 1)
         return 0;
     int w[PAD_MAX_COLS];
     int total = LINE;
@@ -72,36 +72,47 @@ int pad_draw_table(struct gfx_surface *s, int x, int y, int max_w, const struct 
         w[widest] -= cut;
         total -= cut;
     }
+    /* Minimum widths can still overrun max_w: the table is then drawn
+     * cut at the common boundary - frame, background and text never
+     * touch a pixel past x + max_w. */
+    const int limit = total > max_w ? max_w : total;
+    const int edge = x + limit;
 
     int height = t->rows * (ROW_H + LINE) + LINE;
     uint32_t rule = (uint32_t)pal->rule;
     int extra = 0;
     if (pal->shadow != PAD_COLOR_NONE) {
-        gfx_fill(s, (struct gfx_rect){x + PAD_SHADOW, y + PAD_SHADOW, total, height}, (uint32_t)pal->shadow);
+        int shadow_w = limit > PAD_SHADOW ? limit - PAD_SHADOW : 0;
+        gfx_fill(s, (struct gfx_rect){x + PAD_SHADOW, y + PAD_SHADOW, shadow_w, height}, (uint32_t)pal->shadow);
         extra = PAD_SHADOW;
     }
     if (pal->body_bg != PAD_COLOR_NONE)
-        gfx_fill(s, (struct gfx_rect){x, y, total, height}, (uint32_t)pal->body_bg);
+        gfx_fill(s, (struct gfx_rect){x, y, limit, height}, (uint32_t)pal->body_bg);
     const uint32_t body_fg =
         (uint32_t)(pal->body_fg != PAD_COLOR_NONE ? pal->body_fg : pal->fg[PAD_NORMAL]);
-    gfx_fill(s, (struct gfx_rect){x, y, total, ROW_H + 2 * LINE}, (uint32_t)pal->head_bg);
-    gfx_frame(s, (struct gfx_rect){x, y, total, height}, LINE, rule);
+    gfx_fill(s, (struct gfx_rect){x, y, limit, ROW_H + 2 * LINE}, (uint32_t)pal->head_bg);
+    gfx_frame(s, (struct gfx_rect){x, y, limit, height}, LINE, rule);
     for (int r = 0; r < t->rows; r++) {
         int ry = y + LINE + r * (ROW_H + LINE);
         if (r)
-            gfx_hline(s, x, ry - LINE, total, LINE, rule);
+            gfx_hline(s, x, ry - LINE, limit, LINE, rule);
         uint32_t fg = r == 0 ? (uint32_t)pal->head_fg : body_fg;
         int cx = x + LINE;
         for (int c = 0; c < t->cols; c++) {
+            if (cx >= edge)
+                break; /* the column starts past the boundary */
             const char *cell = pad_table_cell(t, r, c);
             int inner = w[c] - 2 * PAD_X;
             int tx = cx + PAD_X;
             int text_w = (int)pad_width(cell) * GFX_CELL_W;
             if (t->align[c] == PAD_RIGHT && text_w < inner)
                 tx += inner - text_w;
-            gfx_text(s, tx, ry + PAD_Y, cell, strlen(cell), fg, GFX_TRANSPARENT, cx + PAD_X + inner);
+            int text_edge = cx + PAD_X + inner;
+            if (text_edge > edge)
+                text_edge = edge;
+            gfx_text(s, tx, ry + PAD_Y, cell, strlen(cell), fg, GFX_TRANSPARENT, text_edge);
             cx += w[c];
-            if (c + 1 < t->cols)
+            if (c + 1 < t->cols && cx < edge)
                 gfx_vline(s, cx, y, height, LINE, rule);
             cx += LINE;
         }

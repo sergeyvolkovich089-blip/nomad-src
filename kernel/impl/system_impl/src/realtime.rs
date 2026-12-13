@@ -86,6 +86,7 @@ mod tests {
             realtime: ksync::Mutex::new(None),
             oneshot: &TIMER,
             now: || 1600,
+            boot_epoch: || 1000,
             freq: || 1000,
             cpu_stats: |_| None,
         };
@@ -150,6 +151,10 @@ mod tests {
         );
         assert_eq!(call(abi::SYS_TIME_REALTIME, [0; 6]), utc + 1_500_000_000);
         assert_eq!(call(abi::SYS_TIME_NOW, [0; 6]), 1600);
+        // U4: TIME_BOOT — та же шкала от эпохи запуска (шов: now=1600,
+        // эпоха=1000 -> 600 тиков с загрузки; абсолютные слова TIME_NOW
+        // свою шкалу не меняют).
+        assert_eq!(call(abi::SYS_TIME_BOOT, [0; 6]), 600);
     }
 
     #[test]

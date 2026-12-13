@@ -9,6 +9,7 @@
 #include "../lwsyslogin/src/term.h"
 #include "../nsh/src/nsh.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,7 +88,30 @@ static void test_gfx(void) {
 
     gfx_fill(&s, (struct gfx_rect){0, 0, 16, 20}, 0);
     CHECK(gfx_text(&s, 0, 0, "AB", 2, 0xFFFFFF, GFX_TRANSPARENT, 16) == 16);
-    CHECK(gfx_text(&s, 0, 0, "ABC", 3, 0xFFFFFF, GFX_TRANSPARENT, 12) == 8); /* clipped at max_x */
+    CHECK(gfx_text(&s, 0, 0, "ABC", 3, 0xFFFFFF, GFX_TRANSPARENT, 16) == 16);
+
+    /* C8: a glyph that starts inside the region is drawn (cut at
+     * max_x); one that would start at or past it stops the line. */
+    gfx_fill(&s, (struct gfx_rect){0, 0, 16, 20}, 0);
+    CHECK(gfx_text(&s, 0, 0, "ABC", 3, 0xFFFFFF, GFX_TRANSPARENT, 12) == 16); /* B cut, C never starts */
+    bool inside = false, beyond = false;
+    for (int yy = 0; yy < 16; yy++)
+        for (int xx = 8; xx < 16; xx++) {
+            if (xx < 12 && px[yy * 16 + xx] != 0)
+                inside = true; /* B's start is inside the region */
+            if (xx >= 12 && px[yy * 16 + xx] != 0)
+                beyond = true; /* nothing past the boundary */
+        }
+    CHECK(inside);
+    CHECK(!beyond);
+
+    /* C7: boundary rects stay inside long arithmetic - no int
+     * overflow (UBSan traps the old r.x + r.w - thick here). */
+    gfx_fill(&s, (struct gfx_rect){0, 0, 16, 20}, 0);
+    gfx_frame(&s, (struct gfx_rect){INT_MAX - 8, 2, 100, 100}, 1, 0xFFFFFF);
+    gfx_frame(&s, (struct gfx_rect){INT_MAX - 4, 2, 6, 6}, 1 << 20, 0xFFFFFF);
+    gfx_frame(&s, (struct gfx_rect){2, INT_MAX - 8, 6, 100}, 1, 0xFFFFFF);
+    CHECK(px[0] == 0 && px[16 * 20 - 1] == 0); /* all clipped away, no UB */
 }
 
 /* --- libpad ---------------------------------------------------------- */
@@ -133,9 +157,10 @@ static void wt_kick(void *ctx) {
 }
 
 /* The ring is full: the "console" drains it, as its loop would. */
-static bool wt_wait(void *ctx) {
+static bool wt_wait(void *ctx, uint64_t stalled_tail) {
     struct wire_test *w = ctx;
     w->waits++;
+    (void)stalled_tail;
     return pad_wire_take(&w->cring, &w->rd, &w->out, 1000) >= 0;
 }
 
@@ -150,6 +175,28 @@ static unsigned char *wt_open(struct wire_test *w, struct pad *p, size_t frame, 
     pad_open_text(&w->out, sink_of(b));
     pad_open_wire(p, w->ring, (struct pad_wire_io){wt_kick, wt_wait, w});
     return mem;
+}
+
+/* C3: a drain that lands between the record's failure and the wait
+ * is seen at once - the wait compares the tail against the stalled
+ * position it was handed, never a tail re-read at entry. */
+struct room_race {
+    struct pad_ring ring;  /* the producer's view */
+    struct pad_ring cring; /* the consumer's view */
+    struct pad_reader rd;
+    struct pad out;
+    int drains;
+};
+
+static bool race_wait(void *ctx, uint64_t stalled_tail) {
+    struct room_race *t = ctx;
+    if (t->drains++ == 0)
+        /* The racing drain: the console consumed everything before the
+         * producer ever looked at the tail. */
+        CHECK(pad_wire_take(&t->cring, &t->rd, &t->out, 1000) >= 0);
+    /* wait_room's own check, verbatim: room for the stalled write. */
+    CHECK(pad_ring_want_room(&t->cring) != stalled_tail);
+    return true;
 }
 
 static void test_pad_wire(void) {
@@ -192,15 +239,22 @@ static void test_pad_wire(void) {
     CHECK_STR(b.s, want);
     CHECK(pad_close(&p) == 0);
 
-    /* A long line is cut to one record on a UTF-8 boundary. */
+    /* A long line travels as fragments on UTF-8 boundaries: the whole
+     * line comes through (U6 - head and grep keep their long rows).
+     * 2500 two-byte characters: 2044 in the first record (4088 bytes,
+     * an even cut lands between characters), the rest in the second. */
     sink_of(&b);
-    char *big = malloc(10000);
-    for (int i = 0; i < 4999; i++)
+    char *big = malloc(5001);
+    for (int i = 0; i < 2500; i++)
         memcpy(big + 2 * i, "Ж", 2);
-    big[9998] = 0;
+    big[5000] = 0;
     pad_text(&p, PAD_NORMAL, "%s", big);
-    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 1);
-    CHECK(b.n == NM_PAD_RECORD_MAX - 8 + 1 && b.s[b.n - 1] == '\n');
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 2);
+    CHECK(b.n == 5000 + 2); /* every byte, plus each fragment row's newline */
+    CHECK(memcmp(b.s, big, 4088) == 0); /* the first fragment, whole */
+    CHECK(b.s[4088] == '\n'); /* the first row broke exactly at the payload cap */
+    CHECK(memcmp(b.s + 4089, big + 4088, 5000 - 4088) == 0); /* the second fragment */
+    CHECK(b.s[5001] == '\n' && b.n == 5002);
     free(big);
 
     /* The provider's row cap: rows past it are counted, not kept. */
@@ -262,6 +316,41 @@ static void test_pad_wire(void) {
     memcpy(mem + 16, &head, 8);
     CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == -1);
     free(mem);
+    /* C1: a tail that lands the record header across the ring's end is
+     * refused by geometry, before any byte of the header is read (the
+     * cursor is client-writable shared memory; under ASan the old code
+     * read past the frame here). */
+    mem = wt_open(&w, &p, NM_PAD_DATA_OFFSET + 8192, &b, 100);
+    head = 8192 + 8;
+    uint64_t tail = 8192 - 4; /* pos = cap-4: the 8-byte header wraps */
+    memcpy(mem + 16, &head, 8);
+    memcpy(mem + 24, &tail, 8);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == -1);
+    CHECK(w.rd.broken);
+    CHECK(pad_ring_put(&w.ring, NM_PAD_KIND_TEXT, 0, "x", 1, &kick) == PAD_PUT_CLOSED);
+    free(mem);
+
+    /* C3: the small ring fills; the first wait performs the racing
+     * drain and still sees the room at once - exactly one wait, the
+     * record lands, nothing is lost to a stall. */
+    {
+        struct room_race race;
+        struct pad prace;
+        unsigned char *memr = calloc(1, NM_PAD_DATA_OFFSET + NM_PAD_RECORD_MAX);
+        race = (struct room_race){.ring = {memr, 0}, .cring = {memr, 0}};
+        pad_ring_stamp(&race.ring, NM_PAD_DATA_OFFSET + NM_PAD_RECORD_MAX);
+        race.cring = race.ring;
+        pad_reader_init(&race.rd, 100);
+        pad_open_text(&race.out, sink_of(&b));
+        pad_open_wire(&prace, race.ring, (struct pad_wire_io){nullptr, race_wait, &race});
+        for (int i = 0; i < 120; i++)
+            pad_text(&prace, PAD_NORMAL, "filler line %03d fills the small ring", i);
+        CHECK(race.drains == 1);
+        CHECK(!prace.error);
+        CHECK(pad_wire_take(&race.cring, &race.rd, &race.out, 1000) >= 0);
+        CHECK(prace.error == 0 && pad_close(&prace) == 0);
+        free(memr);
+    }
 }
 
 static void test_pad_draw(void) {
@@ -284,6 +373,23 @@ static void test_pad_draw(void) {
     pad_draw_table(&s, 0, 0, 120, &t2, &pad_palette_default);
     for (int x = 121; x < W; x++)
         CHECK(px[5 * W + x] == 0);
+
+    /* C6: minimum widths that overrun max_w leave the table cut at the
+     * boundary - frame, background and text never touch a pixel past
+     * x + max_w, and the frame is still drawn. */
+    gfx_fill(&s, (struct gfx_rect){0, 0, W, H}, 0);
+    static char one[16][2];
+    static char *narrow_cells[16];
+    for (int c = 0; c < 16; c++) {
+        one[c][0] = (char)('a' + c);
+        narrow_cells[c] = one[c];
+    }
+    struct pad_table t3 = {.cols = 16, .rows = 1, .cells = narrow_cells};
+    CHECK(pad_draw_table(&s, 0, 0, 60, &t3, &pad_palette_default) > 0);
+    CHECK(px[0] == pad_palette_default.rule); /* the frame's corner, inside */
+    for (int yy = 0; yy < H; yy++)
+        for (int xx = 60; xx < W; xx++)
+            CHECK(px[yy * W + xx] == 0); /* nothing past the boundary */
 }
 
 /* --- lwsyslogin ------------------------------------------------------ */

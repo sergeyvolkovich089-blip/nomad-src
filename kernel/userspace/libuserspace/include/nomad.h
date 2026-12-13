@@ -106,6 +106,7 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_IRQ_BIND           19
 #define NOMAD_SYS_TIME_NOW           20
 #define NOMAD_SYS_TIME_FREQ          21
+#define NOMAD_SYS_TIME_BOOT          90 /* тики с входа в ядро (U4) */
 #define NOMAD_SYS_MEM_ALLOC          32
 #define NOMAD_SYS_MEM_MAP            33
 #define NOMAD_SYS_MEM_UNMAP          34
@@ -1085,6 +1086,15 @@ static inline int64_t nomad_time_now(void)
 static inline int64_t nomad_time_freq(void)
 {
     return nomad_syscall0(NOMAD_SYS_TIME_FREQ);
+}
+
+/** `TIME_BOOT() -> тики с входа в ядро` (U4): та же шкала, что
+ *  TIME_NOW, но от эпохи запуска — «сколько прошло с загрузки» для
+ *  uptime/CLOCK_BOOTTIME. Абсолютные дедлайны остаются в тиках
+ *  TIME_NOW. */
+static inline int64_t nomad_time_boot(void)
+{
+    return nomad_syscall0(NOMAD_SYS_TIME_BOOT);
 }
 
 /** `CPU_STATS(cpu) -> busy`, `*idle` — тики TIME_FREQ с старта ядра;

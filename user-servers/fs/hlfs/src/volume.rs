@@ -12,6 +12,7 @@ use crate::format::dir::{visit_resident, DirEntryRec, DirEntryRef, Hld1Leaf};
 use crate::format::head::{Extent, Head, Hlp1Block, MiniHead};
 use crate::format::objects::{Hlt1Leaf, ObjEntry};
 use crate::format::superblock::Superblock;
+use crate::index::TermIndex;
 use crate::journal::Journal;
 use alloc::vec::Vec;
 
@@ -150,6 +151,18 @@ pub struct Volume<D: BlockDevice> {
     pub(crate) tails: alloc::collections::BTreeMap<u64, crate::tail::Tail>,
     /// Байт во всех хвостах.
     pub(crate) tail_bytes: usize,
+    /// Термовый индекс (0.4, §13; `crate::index`): всегда точен в
+    /// памяти, зеркало на носителе догоняет на барьерах.
+    pub index: TermIndex,
+    /// Обратные шаги хуков индекса открытой группы (откат —
+    /// `index_rollback`, §13).
+    pub(crate) index_undo: Vec<crate::index::IndexUndo>,
+    /// Объект-зеркало непригоден (записи нет или голова не читается) —
+    /// `index_flush` пересоздаст его перед записью (ремонт, §13).
+    pub(crate) index_repair: bool,
+    /// Страховка рекурсии: индекс пишет своё зеркало (его собственная
+    /// запись не должна гнать индекс снова).
+    pub(crate) index_flushing: bool,
 }
 
 /// Выбрать валидную копию с наибольшим поколением и вернуть её LBA.
@@ -214,7 +227,7 @@ impl<D: BlockDevice> Volume<D> {
         let objs = Self::load_obj_table(&mut dev, &sb)?;
         let alloc = Allocator::load(&mut dev, &sb)?;
         let mount_count = sb.mount_count.wrapping_add(1);
-        Ok(Volume {
+        let mut vol = Volume {
             dev,
             sb,
             objs,
@@ -229,7 +242,16 @@ impl<D: BlockDevice> Volume<D> {
             heads: Vec::new(),
             tails: alloc::collections::BTreeMap::new(),
             tail_bytes: 0,
-        })
+            index: TermIndex::new(),
+            index_undo: Vec::new(),
+            index_repair: false,
+            index_flushing: false,
+        };
+        // Индекс (0.4, §13): зеркало или перестройка. После загрузки
+        // журнал воспроизведён, таблица и аллокатор живы — чтения ниже
+        // честны.
+        vol.index = vol.index_load();
+        Ok(vol)
     }
 
     fn load_obj_table(dev: &mut D, sb: &Superblock) -> HlfsResult<Vec<ObjEntry>> {
@@ -264,10 +286,12 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The device back (unmount without a checkpoint: what is durable
-    /// is what the journal already committed).
+    /// is what the journal already committed). Индекс догоняет зеркало
+    /// (сколько получится — честность размонтирования без барьера).
     pub fn into_device(mut self) -> D {
         // Хвосты дописывания — на диск, сколько получится.
         let _ = self.settle_all();
+        let _ = self.index_flush();
         self.dev
     }
 
@@ -628,7 +652,7 @@ impl<D: BlockDevice> Volume<D> {
         Ok(v)
     }
 
-    fn read_extents(&mut self, hr: &HeadRef, off: u64, out: &mut [u8]) -> HlfsResult<()> {
+    pub(crate) fn read_extents(&mut self, hr: &HeadRef, off: u64, out: &mut [u8]) -> HlfsResult<()> {
         let cap = hr.cap() as u64;
         let extents: &[Extent] = match hr {
             HeadRef::Full(h) => &h.extents,

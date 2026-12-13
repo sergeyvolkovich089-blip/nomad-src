@@ -286,6 +286,9 @@ enum Then {
     Count,
     /// A write: the count, and the event on success.
     Write { generation: u64 },
+    /// APPEND (v10): the count and the worker's new end, the event on
+    /// success (Write's own discipline).
+    Append { generation: u64 },
     /// A window snapshot filled: `frame` (mapped by `view`) is minted.
     Window { frame: u64, pages: u64, exec: bool, key: Option<WindowKey> },
     /// An image page filled.
@@ -569,6 +572,10 @@ impl<K: KernelSeam> FsServer<K> {
             FS_OP_OPEN_BUF => self.op_open_buf(req.tag, brand, req.frame_cap),
             FS_OP_READ => self.op_read(req.tag, brand, req.handle, req.offset, req.frame_cap),
             FS_OP_WRITE | fs::FS_OP_WRITE_BUF => self.op_write(brand, &req, now_ms),
+            fs::FS_OP_APPEND | fs::FS_OP_APPEND_BUF => {
+                self.op_append(req.tag, brand, req.handle, req.frame_cap, req.opcode, now_ms)
+            }
+            fs::FS_OP_SEARCH => self.op_search(req.tag, brand, &req, inv),
             fs::FS_OP_BIND_DATA => self.op_bind_data(req.tag, brand, req.frame_cap),
             fs::FS_OP_READ_DATA => self.op_read_data(req.tag, brand, req.handle, req.offset),
             fs::FS_OP_WRITE_DATA => self.op_write_data(req.tag, brand, req.handle, req.offset, now_ms),
@@ -955,6 +962,129 @@ impl<K: KernelSeam> FsServer<K> {
         let _ = self.kernel.unmap(&view);
         match n {
             Ok(n) => Reply::ok(tag, n as u64, 0),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
+    /// `APPEND`/`APPEND_BUF` (v10): WRITE's frame shapes with the
+    /// server-side anchor. On a lane the worker resolves the file's
+    /// end under the lane's own serialization (two sessions appending
+    /// one log interleave); off the lanes the front is single-threaded
+    /// — `Vfs::append`'s own anchor is exact. Reply: (written, new_end).
+    fn op_append(
+        &mut self,
+        tag: u64,
+        brand: u64,
+        handle: u64,
+        frame: u64,
+        opcode: u64,
+        now_ms: u64,
+    ) -> Reply {
+        // APPEND_BUF's length header — WRITE_BUF's own decode.
+        fn buf_shape<'v>(view: &'v MapView, opcode: u64) -> Option<&'v [u8]> {
+            let bytes = view.bytes();
+            if opcode != fs::FS_OP_APPEND_BUF {
+                return Some(bytes);
+            }
+            bytes
+                .split_at_checked(fs::FS_WRITE_BUF_HEADER)
+                .and_then(|(header, payload)| {
+                    let len = usize::try_from(u64::from_le_bytes(header.try_into().ok()?)).ok()?;
+                    payload.get(..len)
+                })
+        }
+        let Some(target) = self.lane_target(brand, handle, true) else {
+            let view = match self.kernel.map_frame(frame, false) {
+                Ok(view) => view,
+                Err(_) => return Reply::err(tag, FS_E_IO),
+            };
+            let payload = buf_shape(&view, opcode);
+            let r = payload
+                .ok_or(FS_E_BOUNDS)
+                .and_then(|payload| self.vfs.append(brand, handle, payload, now_ms));
+            let _ = self.kernel.unmap(&view);
+            return match r {
+                Ok((n, end)) => Reply::ok(tag, u64::from(n), end),
+                Err(e) => Reply::err(tag, e),
+            };
+        };
+        let target = match target {
+            Ok(target) => target,
+            Err(e) => return Reply::err(tag, e),
+        };
+        let view = match self.kernel.map_frame_pinned(frame, false) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let Some(payload) = buf_shape(&view, opcode) else {
+            let _ = self.kernel.unmap(&view);
+            return Reply::err(tag, FS_E_BOUNDS);
+        };
+        let work = Work::Append { src: payload.as_ptr(), len: payload.len(), now_ms };
+        let generation = target.generation;
+        let job = self.job_state(tag, brand, target, Some(view), false, Then::Append { generation });
+        self.launch(job, 0, work)
+    }
+
+    /// `SEARCH` (v10): the backing's term index under the search root.
+    /// caps[0] carries the query (the whole frame is the ask, cut at
+    /// the first NUL, [`FS_SEARCH_QUERY_MAX`] bound), caps[1] the
+    /// reply frame the rows pack into (the BATCH raw-slot rule). The
+    /// reply: (packed bytes, flags).
+    fn op_search(&mut self, tag: u64, brand: u64, request: &fs::Request, inv: &Invocation) -> Reply {
+        let (limit, names_only) = fs::decode_search_arg(request.offset);
+        let limit = if limit == 0 { fs::FS_SEARCH_LIMIT_DEFAULT } else { limit };
+        let reply_frame = inv.caps[1];
+        if reply_frame == VOID_CAP {
+            return Reply::err(tag, FS_E_BOUNDS);
+        }
+        // The query: map, cut at the NUL or the ask's bound, require
+        // UTF-8 (the wire speaks UTF-8 — a byte soup is a bad path,
+        // the frame-carrying row's own rule).
+        let view = match self.kernel.map_frame(request.frame_cap, false) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let raw = view.bytes();
+        let end = raw
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw.len())
+            .min(fs::FS_SEARCH_QUERY_MAX);
+        let query = core::str::from_utf8(&raw[..end]).ok();
+        let _ = self.kernel.unmap(&view);
+        let Some(query) = query.filter(|q| !q.is_empty()) else {
+            return Reply::err(tag, FS_E_BAD_PATH);
+        };
+        match self.vfs.search(brand, request.handle, query, names_only, limit as usize) {
+            Ok((hits, flags)) => {
+                let mut view = match self.kernel.map_frame(reply_frame, true) {
+                    Ok(view) => view,
+                    Err(_) => return Reply::err(tag, FS_E_IO),
+                };
+                let out = view.bytes_mut();
+                let mut at = 0usize;
+                for hit in &hits {
+                    let row = fs::SearchRow {
+                        score: hit.score,
+                        kind: hit.kind.as_byte(),
+                        size: hit.size,
+                        mtime_ms: hit.mtime_ms,
+                        path: &hit.path,
+                    };
+                    match row.encode_into(&mut out[at..]) {
+                        Some(n) => {
+                            at += n;
+                        }
+                        // The frame filled: the rest of the answer is a
+                        // narrower query away — no cursor, the honest
+                        // truncation (documented in the ABI).
+                        None => break,
+                    }
+                }
+                let _ = self.kernel.unmap(&view);
+                Reply::ok(tag, at as u64, flags)
+            }
             Err(e) => Reply::err(tag, e),
         }
     }
@@ -1797,7 +1927,7 @@ impl<K: KernelSeam> FsServer<K> {
     }
 
     /// The reply of a job that ran.
-    fn finish(&mut self, state: JobState, result: Result<u32, u64>) -> Reply {
+    fn finish(&mut self, state: JobState, result: Result<(u32, u64), u64>) -> Reply {
         let JobState { tag, brand, backend, node, cell, view, area, then, .. } = state;
         // A medium removed meanwhile took its handles and pins with it;
         // the index may name another mount now.
@@ -1806,13 +1936,13 @@ impl<K: KernelSeam> FsServer<K> {
             self.vfs.unpin(backend, node);
         }
         let unmapped = view.as_ref().is_none_or(|view| self.kernel.unmap(view).is_ok());
-        let count = |result: Result<u32, u64>| match result {
-            Ok(n) => Reply::ok(tag, u64::from(n), 0),
+        let count = |result: Result<(u32, u64), u64>| match result {
+            Ok((n, r1)) => Reply::ok(tag, u64::from(n), r1),
             Err(e) => Reply::err(tag, e),
         };
         let reply = match then {
             Then::Count => count(result),
-            Then::Write { generation } => {
+            Then::Write { generation } | Then::Append { generation } => {
                 if result.is_ok() && live {
                     self.vfs.note_write(backend, node, generation);
                 }
@@ -1821,12 +1951,12 @@ impl<K: KernelSeam> FsServer<K> {
             Then::Window { frame, pages, exec, key } => {
                 self.window_outstanding_pages = self.window_outstanding_pages.saturating_sub(pages);
                 let result = if unmapped { result } else { Err(FS_E_IO) };
-                self.window_filled(tag, frame, pages, exec, key, result)
+                self.window_filled(tag, frame, pages, exec, key, result.map(|(n, _)| n))
             }
             Then::Page { frame, key, len, execute } => {
                 self.window_outstanding_pages = self.window_outstanding_pages.saturating_sub(1);
                 let result = if unmapped { result } else { Err(FS_E_IO) };
-                self.page_filled(tag, frame, key, len, execute, result)
+                self.page_filled(tag, frame, key, len, execute, result.map(|(n, _)| n))
             }
         };
         if area {
@@ -1838,7 +1968,8 @@ impl<K: KernelSeam> FsServer<K> {
     /// A worker's `Done`, as the loop's deferred reply.
     fn complete(&mut self, done: Done) -> Option<(nomad::server::ReplyToken, nomad::server::Reply)> {
         let pending = self.pending.remove(&done.id)?;
-        let reply = self.finish(pending.job, done.result);
+        let result = done.result.map(|n| (n, done.result1));
+        let reply = self.finish(pending.job, result);
         destroy_invocation_caps(pending.caps);
         let (mut data, mut caps) = ([0u64; 4], [VOID_CAP; 4]);
         reply.encode(&mut data, &mut caps);
@@ -3902,6 +4033,69 @@ mod tests {
         }
         assert_eq!(mount(&mut srv, fs::FS_OP_UMOUNT, 0, "/other"), fs::FS_OK);
         assert_eq!(open_inline(&mut srv, 7, "/other/g.txt").status, fs::FS_OK);
+    }
+
+    /// S4: mounting over an existing volume point keeps what it
+    /// covered — after UMOUNT the volume is reachable again, and a
+    /// second session never saw the overlay at all.
+    #[test]
+    fn umount_restores_the_volume_point_it_covered() {
+        use crate::disk::MemDisk;
+        use hlfs::mkfs::{MkfsOpts, mkfs};
+
+        let mut srv = world();
+        srv.vfs.register_session(8, "bob", crate::server::R_ALL);
+        srv.set_media_connector(|_, _| {
+            let shared = crate::disk::shared(MemDisk::new(2048 * 8, 512));
+            let mut disk = crate::disk::Slice::whole(shared.clone(), false);
+            mkfs(&mut disk, &MkfsOpts {
+                vol_blocks: 2048,
+                journal_len_blocks: 0,
+                ag_size_blocks: 0,
+                cluster_cap: 0,
+                uuid: [1; 16],
+                time_ns: 0,
+                embed: alloc::vec![(String::from("note"), b"before".to_vec())],
+            })
+            .unwrap();
+            drop(disk);
+            let disk = alloc::sync::Arc::try_unwrap(shared).ok().unwrap().into_inner();
+            Ok(media::Device { disk, read_only: false })
+        });
+        let flash = srv.kernel.frame(b"flash\0");
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, 4, 0], [42, flash, VOID_CAP, VOID_CAP]);
+        assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
+
+        let mount = |srv: &mut FsServer<FakeKernel>, op: u64, handle: u64, path: &str| {
+            let mut text = path.as_bytes().to_vec();
+            text.push(0);
+            let frame = srv.kernel.frame(&text);
+            call(srv, 7, [op, 5, handle, 0], [frame, VOID_CAP, VOID_CAP, VOID_CAP]).status
+        };
+
+        // The volume is reachable; /data is the overlay's tree.
+        assert_eq!(open_inline(&mut srv, 7, "/flash/note").status, fs::FS_OK);
+        srv.vfs.seed("/data/f.txt", b"data", 1).unwrap();
+        let data = open_inline(&mut srv, 7, "/data").result0;
+        assert_eq!(mount(&mut srv, fs::FS_OP_MOUNT, data, "/flash"), fs::FS_OK);
+
+        // The session sees the overlay; the volume's own file is gone
+        // from its view — while the second session keeps the volume.
+        assert_eq!(open_inline(&mut srv, 7, "/flash/f.txt").status, fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, 7, "/flash/note").status, FS_E_NOT_FOUND);
+        assert_eq!(open_inline(&mut srv, 8, "/flash/note").status, fs::FS_OK);
+
+        // Close every handle through the overlay, then it goes — and
+        // the covered volume point comes back with it.
+        for handle in 1..64 {
+            let _ = srv.vfs.close(7, handle);
+        }
+        assert_eq!(mount(&mut srv, fs::FS_OP_UMOUNT, 0, "/flash"), fs::FS_OK);
+        assert_eq!(open_inline(&mut srv, 7, "/flash/note").status, fs::FS_OK, "S4: the volume is back");
+        assert_eq!(open_inline(&mut srv, 7, "/flash/f.txt").status, FS_E_NOT_FOUND, "the overlay is gone");
+        // A second UMOUNT of the same point refuses: it is not the
+        // session's binding anymore.
+        assert_eq!(mount(&mut srv, fs::FS_OP_UMOUNT, 0, "/flash"), FS_E_NOT_FOUND);
     }
 
     // -------------------------------------------------------------------

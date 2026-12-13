@@ -6,11 +6,15 @@
  * asynchronous delivery, lazy memory and stack commits, and SSE
  * across a returning breakpoint handler.
  */
+#include <errno.h>
+#include <fcntl.h>
 #include <nomad.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 #ifndef SIGSEGV
 #define SIGSEGV 11
@@ -43,9 +47,6 @@ static void on_segv_info(int sig, siginfo_t *si, void *uc) {
   siglongjmp(sjb, 1);
 }
 
-/* PLAN 5.4: reserves. libposix exposes mmap as posix_mmap (no sys/mman.h). */
-extern void *posix_mmap(void *addr, unsigned long len, int prot, int flags, int fd, unsigned long off);
-extern int posix_munmap(void *addr, unsigned long len);
 extern int posix_errno(void);
 extern long posix_getrandom(void *buf, unsigned long count, unsigned flags);
 extern uint64_t __nomad_tranche;
@@ -54,10 +55,6 @@ extern int posix_pthread_create(const void *attr, uintptr_t (*start)(uintptr_t),
 extern int posix_pthread_join(uint64_t thread, uintptr_t *result);
 extern int posix_pthread_detach(uint64_t thread);
 extern uint64_t posix_pthread_self(void);
-#define P_PROT_RW 3
-#define P_MAP_PRIVATE 0x02
-#define P_MAP_ANONYMOUS 0x20
-#define P_MAP_NORESERVE 0x4000
 
 extern void posix_upcall_entry(void);
 static volatile sig_atomic_t trap_seen;
@@ -72,9 +69,9 @@ static void on_trap(int sig) {
 
 static int check_upcall_return(void) {
   const unsigned long len = 16 * 4096;
-  unsigned char *alt = posix_mmap(0, len, P_PROT_RW,
-      P_MAP_PRIVATE | P_MAP_ANONYMOUS | P_MAP_NORESERVE, -1, 0);
-  if (alt == (void *)-1) {
+  unsigned char *alt = mmap(0, len, PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (alt == MAP_FAILED) {
     puts("posix-smoke: could not reserve an upcall stack");
     return 1;
   }
@@ -108,7 +105,7 @@ static int check_upcall_return(void) {
       return 1;
     }
   }
-  return (posix_munmap(alt, len) != 0) || failed;
+  return (munmap(alt, len) != 0) || failed;
 }
 
 /* 2 MiB of stack, far past the eager 256 KiB: the rest commits on touch. */
@@ -221,8 +218,46 @@ static int faults_at(volatile unsigned char *p) {
   return info_sig == SIGSEGV && info_addr == (unsigned long)p;
 }
 
+/* O_APPEND writes past one transport page (2026-12-14): APPEND takes a
+ * page at most, so the library must split them. 0, or the failed step. */
+static int long_append(void) {
+  static const char path[] = "/tmp/posix-append.bin";
+  static unsigned char out[10000], in[sizeof out];
+  for (size_t i = 0; i < sizeof out; i++)
+    out[i] = (unsigned char)(i % 251);
+  int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+  if (fd < 0)
+    return 1;
+  /* 4089 bytes: one past APPEND_BUF's payload; then across pages. */
+  int bad = write(fd, out, 4089) != 4089 || write(fd, out + 4089, sizeof out - 4089) != (ssize_t)(sizeof out - 4089);
+  close(fd);
+  if (bad)
+    return 2;
+  fd = open(path, O_RDONLY);
+  if (fd < 0)
+    return 3;
+  size_t at = 0;
+  for (ssize_t n; at < sizeof in && (n = read(fd, in + at, sizeof in - at)) > 0;)
+    at += (size_t)n;
+  close(fd);
+  unlink(path);
+  if (at != sizeof in)
+    return 4;
+  for (size_t i = 0; i < sizeof in; i++)
+    if (in[i] != out[i])
+      return 5;
+  return 0;
+}
+
 int main(void) {
   int failures = 0;
+  int append_step = long_append();
+  if (append_step != 0) {
+    printf("posix-smoke: long append step %d e=%d\n", append_step, errno);
+    failures++;
+  } else {
+    puts("posix-smoke: long append ok");
+  }
   struct sigaction sa = {0};
   sa.sa_handler = on_segv;
   sa.sa_flags = SA_NODEFER;
@@ -287,9 +322,10 @@ int main(void) {
   /* PLAN 5.4: 512 MiB MAP_NORESERVE from a purse of at most 64 MiB —
    * only touched pages are drawn. */
   unsigned long big = 512ul << 20;
-  unsigned char *r = posix_mmap(0, big, P_PROT_RW, P_MAP_PRIVATE | P_MAP_ANONYMOUS | P_MAP_NORESERVE, -1, 0);
-  if (r == (unsigned char *)-1) {
-    printf("posix-smoke: noreserve e=%d\n", posix_errno());
+  unsigned char *r = mmap(0, big, PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (r == MAP_FAILED) {
+    printf("posix-smoke: noreserve e=%d\n", errno);
     failures++;
   } else {
     r[0] = 7;
@@ -312,7 +348,7 @@ int main(void) {
       puts("posix-smoke: the page below the reserve did not fault");
       failures++;
     }
-    if (posix_munmap(r + (1ul << 20), 1ul << 20) != 0 || !faults_at(r + (1ul << 20) + 5)) {
+    if (munmap(r + (1ul << 20), 1ul << 20) != 0 || !faults_at(r + (1ul << 20) + 5)) {
       puts("posix-smoke: an unreserved piece did not fault");
       failures++;
     }
@@ -320,7 +356,7 @@ int main(void) {
       puts("posix-smoke: the reserve's other end was lost");
       failures++;
     }
-    posix_munmap(r, big);
+    munmap(r, big);
   }
   int64_t stack_pages_before = runtime_pool_pages();
   unsigned long d = deep(512);

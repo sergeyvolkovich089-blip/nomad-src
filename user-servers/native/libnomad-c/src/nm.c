@@ -118,7 +118,102 @@ void nm_log(const char *line) {
 
 /* --- Sessions ---------------------------------------------------------- */
 
+/* The reply lane's cap buffer: [0] the count, [1..=4] the handles. */
+#define RECV_CAPS 5
+
+/* A non-blocking receive with a cap buffer: the word, or the kernel's
+ * negative code (IPC_WOULD_BLOCK when the lane is empty). */
+static int64_t chan_try_recv(uint64_t chan, uint64_t capbuf[RECV_CAPS]) {
+    capbuf[0] = 0;
+    return nomad_syscall4(NOMAD_SYS_IPC_TRY_RECV, chan, (uint64_t)NOMAD_CAP_OWNED,
+                          (uint64_t)(uintptr_t)capbuf, RECV_CAPS);
+}
+
+/* One receive from a lane: FOREVER parks in the kernel; a deadline
+ * bounds the wait - the lane is watched, so a delivery (or its close)
+ * wakes the sleeper, and the expiry ends the attempt. */
+static int64_t chan_recv(uint64_t chan, uint64_t capbuf[RECV_CAPS], uint64_t deadline) {
+    if (deadline == NM_WAIT_FOREVER) {
+        uint64_t badge;
+        capbuf[0] = 0;
+        return nomad_ipc_recv_buf(chan, NOMAD_CAP_OWNED, (uint64_t)(uintptr_t)capbuf, RECV_CAPS, &badge);
+    }
+    int64_t word = chan_try_recv(chan, capbuf);
+    if (word >= 0)
+        return word;
+    int64_t handle = nomad_sleep_handle_create();
+    if (handle < 0)
+        return -1;
+    while (word == -(int64_t)NOMAD_E_IPC_WOULD_BLOCK) {
+        int64_t now = nomad_time_now();
+        if (now < 0 || (uint64_t)now >= deadline)
+            break;
+        if (nomad_ipc_channel_notify(chan, NOMAD_CAP_OWNED, (uint64_t)handle, NOMAD_CAP_OWNED, 1) < 0)
+            break; /* the lane died */
+        word = chan_try_recv(chan, capbuf); /* a racing delivery, after the arming */
+        if (word >= 0 || word != -(int64_t)NOMAD_E_IPC_WOULD_BLOCK)
+            break;
+        (void)nomad_sleep_wait_until((uint64_t)handle, NOMAD_CAP_OWNED, deadline);
+        word = chan_try_recv(chan, capbuf);
+    }
+    nomad_cap_destroy_owned((uint64_t)handle);
+    return word;
+}
+
+/* One doorbell word: FOREVER parks in the kernel; a deadline bounds
+ * the retries on a full lane (a full lane is the server's to drain -
+ * 50 ms naps until the budget ends). `mode` < 0 sends a plain word,
+ * else the cap travels as the mode says; an undelivered cap stays the
+ * caller's (the kernel's attempt is atomic). */
+static int64_t door_send(uint64_t door, uint64_t word, uint64_t cap, int mode, uint64_t deadline) {
+    int64_t r;
+    if (deadline == NM_WAIT_FOREVER) {
+        if (mode < 0)
+            return nomad_ipc_send(door, NOMAD_CAP_REF, word);
+        if (mode == NM_CAP_COPY_OWNED)
+            return nomad_ipc_send_cap(door, NOMAD_CAP_REF, word, cap, NOMAD_CAP_OWNED, 1);
+        if (mode == NM_CAP_MOVE_OWNED)
+            return nomad_ipc_send_cap(door, NOMAD_CAP_REF, word, cap, NOMAD_CAP_OWNED, 0);
+        return nomad_ipc_send_cap(door, NOMAD_CAP_REF, word, cap, NOMAD_CAP_REF, 0);
+    }
+    int64_t handle = -1, freq = nomad_time_freq();
+    for (;;) {
+        if (mode < 0)
+            r = nomad_syscall6(NOMAD_SYS_IPC_TRY_SEND, door, (uint64_t)NOMAD_CAP_REF, word, 0, 0, 0);
+        else if (mode == NM_CAP_COPY_OWNED)
+            r = nomad_syscall6(NOMAD_SYS_IPC_TRY_SEND, door, (uint64_t)NOMAD_CAP_REF, word, cap,
+                               (uint64_t)NOMAD_CAP_OWNED, NOMAD_IPC_CAP_COPY);
+        else if (mode == NM_CAP_MOVE_OWNED)
+            r = nomad_syscall6(NOMAD_SYS_IPC_TRY_SEND, door, (uint64_t)NOMAD_CAP_REF, word, cap,
+                               (uint64_t)NOMAD_CAP_OWNED, 0);
+        else
+            r = nomad_syscall6(NOMAD_SYS_IPC_TRY_SEND, door, (uint64_t)NOMAD_CAP_REF, word, cap,
+                               (uint64_t)NOMAD_CAP_REF, 0);
+        if (r >= 0 || r != -(int64_t)NOMAD_E_IPC_WOULD_BLOCK)
+            break; /* delivered, or a final refusal (the lane died) */
+        int64_t now = nomad_time_now();
+        if (now < 0 || freq <= 0 || (uint64_t)now >= deadline)
+            break; /* out of budget: not delivered */
+        if (handle < 0) {
+            handle = nomad_sleep_handle_create();
+            if (handle < 0)
+                return -1;
+        }
+        uint64_t until = (uint64_t)now + (uint64_t)freq / 20;
+        if (until > deadline)
+            until = deadline;
+        (void)nomad_sleep_wait_until((uint64_t)handle, NOMAD_CAP_OWNED, until);
+    }
+    if (handle >= 0)
+        nomad_cap_destroy_owned((uint64_t)handle);
+    return r;
+}
+
 int nm_session_open(struct nm_session *s, uint64_t door, uint64_t ring_va) {
+    return nm_session_open_deadline(s, door, ring_va, NM_WAIT_FOREVER);
+}
+
+int nm_session_open_deadline(struct nm_session *s, uint64_t door, uint64_t ring_va, uint64_t deadline) {
     *s = (struct nm_session){0};
     if (door == 0)
         return -1;
@@ -146,20 +241,18 @@ int nm_session_open(struct nm_session *s, uint64_t door, uint64_t ring_va) {
      * sender; the ring (a copy: the server maps it, it stays ours)
      * then rides CONNECT_REPLY on that sender. */
     if (!failed(sender)) {
-        if (!failed(nomad_ipc_send_cap(door, NOMAD_CAP_REF, nm_doorbell(NM_DOOR_CONNECT, 1, 0, 0), (uint64_t)sender,
-                                       NOMAD_CAP_REF, 0))) {
-            uint64_t capbuf[5], badge;
-            int64_t word;
+        if (!failed(door_send(door, nm_doorbell(NM_DOOR_CONNECT, 1, 0, 0), (uint64_t)sender,
+                              NM_CAP_MOVE_REF, deadline))) {
+            uint64_t capbuf[RECV_CAPS], word;
             do {
-                capbuf[0] = 0;
-                word = nomad_ipc_recv_buf((uint64_t)reply, NOMAD_CAP_OWNED, (uint64_t)(uintptr_t)capbuf, 5, &badge);
+                word = chan_recv((uint64_t)reply, capbuf, deadline);
             } while (!failed(word) && nm_doorbell_kind((uint64_t)word) == NM_DOOR_PROBE);
             if (!failed(word) && nm_doorbell_kind((uint64_t)word) == NM_DOOR_ACCEPT &&
                 ((uint64_t)word & 0xFFFFFFFFu) == 0) {
                 int own = nm_doorbell_caps((uint64_t)word) >= 1 && capbuf[0] >= 1;
                 uint64_t conn = own ? capbuf[1] : door;
-                if (!failed(nomad_ipc_send_cap(conn, NOMAD_CAP_REF, nm_doorbell(NM_DOOR_CONNECT_REPLY, 1, 0, NM_RING_PAGES),
-                                               (uint64_t)ring, NOMAD_CAP_OWNED, 1))) {
+                if (!failed(door_send(conn, nm_doorbell(NM_DOOR_CONNECT_REPLY, 1, 0, NM_RING_PAGES),
+                                      (uint64_t)ring, NM_CAP_COPY_OWNED, deadline))) {
                     *s = (struct nm_session){.door = conn, .own_door = own, .reply = (uint64_t)reply,
                                              .ring = (uint64_t)ring, .ring_va = ring_va};
                     return 0;
@@ -191,21 +284,55 @@ void nm_session_close(struct nm_session *s) {
     *s = (struct nm_session){0};
 }
 
-static int64_t send_cap(struct nm_session *s, uint64_t word, uint64_t cap, int mode) {
-    switch (mode) {
-    case NM_CAP_COPY_OWNED:
-        return nomad_ipc_send_cap(s->door, NOMAD_CAP_REF, word, cap, NOMAD_CAP_OWNED, 1);
-    case NM_CAP_MOVE_OWNED:
-        return nomad_ipc_send_cap(s->door, NOMAD_CAP_REF, word, cap, NOMAD_CAP_OWNED, 0);
-    default:
-        return nomad_ipc_send_cap(s->door, NOMAD_CAP_REF, word, cap, NOMAD_CAP_REF, 0);
+/* Rolls the slot a failed doorbell left published back off the ring.
+ * The session has one call in flight and the send failed, so the
+ * server never saw the request: with the server's consumption and
+ * our publication still where we left them (head == tail == our slot),
+ * un-publishing restores the ring for the next call. A ring that
+ * disagrees retires the session instead: its slot-to-doorbell pairing
+ * can no longer be trusted, and a later call would answer with one
+ * request's slot and another's caps. */
+static void rollback_publication(struct nm_session *s, uint64_t tail) {
+    struct nm_ring_header *h = (struct nm_ring_header *)(uintptr_t)s->ring_va;
+    uint64_t expected = 0;
+    if (!__atomic_compare_exchange_n(&h->publish_lock, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        s->broken = 1;
+        return;
     }
+    uint64_t head = __atomic_load_n(&h->head, __ATOMIC_RELAXED);
+    uint64_t now = __atomic_load_n(&h->tail, __ATOMIC_RELAXED);
+    if (head == tail && now == tail + 1) {
+        __atomic_store_n(&h->tail, tail, __ATOMIC_RELEASE);
+        __atomic_store_n(&h->publish_lock, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&h->publish_lock, 0, __ATOMIC_RELEASE);
+    s->broken = 1;
+}
+
+/* A doorbell send failed before the server could see anything: the
+ * slot goes back (or the session retires), the sequence number with
+ * it, and the caller keeps its caps — the kernel returns a cap an
+ * attempt could not deliver (a full lane's timeout included: the
+ * word never left). */
+static int send_failed(struct nm_session *s, uint64_t tail, uint64_t seq) {
+    rollback_publication(s, tail);
+    if (!s->broken)
+        s->seq = seq;
+    return -1;
 }
 
 int nm_session_call(struct nm_session *s, const uint64_t data[4], const uint64_t caps[4], const int modes[4],
                     uint64_t reply[4], uint64_t *reply_cap) {
+    return nm_session_call_deadline(s, data, caps, modes, reply, reply_cap, NM_WAIT_FOREVER);
+}
+
+int nm_session_call_deadline(struct nm_session *s, const uint64_t data[4], const uint64_t caps[4],
+                             const int modes[4], uint64_t reply[4], uint64_t *reply_cap, uint64_t deadline) {
     if (reply_cap)
         *reply_cap = NM_VOID_CAP;
+    if (s->broken)
+        return -1;
     struct nm_ring_header *h = (struct nm_ring_header *)(uintptr_t)s->ring_va;
     uint64_t expected = 0;
     if (!__atomic_compare_exchange_n(&h->publish_lock, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
@@ -238,25 +365,38 @@ int nm_session_call(struct nm_session *s, const uint64_t data[4], const uint64_t
         k++;
     uint64_t aux = tail & 0xFFFFFFFFu;
     if (k == 0) {
-        if (failed(nomad_ipc_send(s->door, NOMAD_CAP_REF, nm_doorbell(NM_DOOR_REQ, 0, seq, aux))))
-            return -1;
+        if (failed(door_send(s->door, nm_doorbell(NM_DOOR_REQ, 0, seq, aux), 0, -1, deadline)))
+            return send_failed(s, tail, seq);
     } else {
-        if (failed(send_cap(s, nm_doorbell(NM_DOOR_REQ, k, seq, aux), caps[0], modes ? modes[0] : 0)))
-            return -1;
+        if (failed(door_send(s->door, nm_doorbell(NM_DOOR_REQ, k, seq, aux), caps[0],
+                             modes ? modes[0] : 0, deadline)))
+            return send_failed(s, tail, seq);
         for (uint64_t i = 1; i < k; i++)
-            if (failed(send_cap(s, nm_doorbell(NM_DOOR_TRAIN, 1, seq, aux), caps[i], modes ? modes[i] : 0)))
+            if (failed(door_send(s->door, nm_doorbell(NM_DOOR_TRAIN, 1, seq, aux), caps[i],
+                                 modes ? modes[i] : 0, deadline))) {
+                /* The REQ word (with the first cap) is already with the
+                 * server: it pairs our slot with a train that will
+                 * never complete, and the next call's words would be
+                 * collected as the missing cars. The session is out of
+                 * use; the caps not yet sent stay the caller's. */
+                s->broken = 1;
                 return -1;
+            }
     }
 
-    uint64_t capbuf[5] = {0};
-    uint64_t badge;
+    uint64_t capbuf[RECV_CAPS] = {0};
     int64_t word;
     do { /* the server's liveness probes are dropped */
-        capbuf[0] = 0;
-        word = nomad_ipc_recv_buf(s->reply, NOMAD_CAP_OWNED, (uint64_t)(uintptr_t)capbuf, 5, &badge);
+        word = chan_recv(s->reply, capbuf, deadline);
     } while (!failed(word) && nm_doorbell_kind((uint64_t)word) == NM_DOOR_PROBE);
-    if (failed(word) || nm_doorbell_kind((uint64_t)word) != NM_DOOR_DONE)
+    if (failed(word) || nm_doorbell_kind((uint64_t)word) != NM_DOOR_DONE) {
+        /* The reply lane died, spoke another word, or the budget ran
+         * out: the server's side of the protocol can no longer be
+         * paired with ours (a late DONE must not answer the next
+         * call). */
+        s->broken = 1;
         return -1;
+    }
     uint64_t announced = nm_doorbell_caps((uint64_t)word);
     uint64_t got = capbuf[0] < announced ? capbuf[0] : announced;
     if (got > 4)
@@ -269,9 +409,16 @@ int nm_session_call(struct nm_session *s, const uint64_t data[4], const uint64_t
     }
     for (uint64_t i = got; i < announced; i++) {
         capbuf[0] = 0;
-        if (failed(nomad_ipc_recv_buf(s->reply, NOMAD_CAP_OWNED, (uint64_t)(uintptr_t)capbuf, 5, &badge)) ||
-            capbuf[0] < 1)
+        if (failed(chan_recv(s->reply, capbuf, deadline)) || capbuf[0] < 1) {
+            /* The rest of the train may still come and would answer the
+             * next call; a failed call hands out no cap. */
+            s->broken = 1;
+            if (reply_cap && *reply_cap != NM_VOID_CAP) {
+                nomad_cap_destroy(*reply_cap);
+                *reply_cap = NM_VOID_CAP;
+            }
             return -1;
+        }
         if (i == 0 && reply_cap)
             *reply_cap = capbuf[1];
         else
@@ -299,12 +446,32 @@ int nm_seat_open(struct nm_seat *seat, uint64_t admin_door, uint64_t owner_assig
     uint64_t data[4], caps[4], reply[4];
     struct nm_input_seat_assign_request assign = {.tag = 1, .seat = NM_INPUT_SEAT0, .owner = owner_assign};
     nm_input_seat_assign_request_encode(&assign, data, caps);
-    if (nm_session_call(&admin, data, caps, nullptr, reply, nullptr) != 0)
-        return -2;
-    if (reply[1] != NM_INPUT_OK)
-        return -3;
+    int rc = -2;
+    if (nm_session_call(&admin, data, caps, nullptr, reply, nullptr) == 0) {
+        if (reply[1] != NM_INPUT_OK) {
+            rc = -3;
+        } else {
+            rc = nm_seat_subscribe(seat, owner_door, session_va + 2 * PAGE, ring_va);
+            /* A failed subscription has already freed its own ring and
+             * session; a retry on the same addresses starts clean. */
+        }
+    }
+    nm_session_close(&admin);
+    return rc;
+}
 
-    return nm_seat_subscribe(seat, owner_door, session_va + 2 * PAGE, ring_va);
+/* Rolls a half-built (or fully built) seat back: the wake lane, the
+ * owner session, the event ring's mapping and frame. The seat ends
+ * zeroed, so a retry works on the same addresses. */
+static void seat_teardown(struct nm_seat *seat) {
+    if (seat->wake)
+        (void)nomad_cap_destroy_owned(seat->wake);
+    nm_session_close(&seat->owner);
+    if (seat->ring_va)
+        nm_unmap(seat->ring_va, UINT64_C(1) << NM_INPUT_CLIENT_RING_ORDER << 12);
+    if (seat->ring)
+        nomad_cap_destroy_owned(seat->ring);
+    *seat = (struct nm_seat){0};
 }
 
 int nm_seat_subscribe(struct nm_seat *seat, uint64_t door, uint64_t session_va, uint64_t ring_va) {
@@ -313,22 +480,33 @@ int nm_seat_subscribe(struct nm_seat *seat, uint64_t door, uint64_t session_va, 
         return -4;
     unsigned order = NM_INPUT_CLIENT_RING_ORDER;
     int64_t ring = nm_frame_alloc(order);
-    if (failed(ring))
+    if (failed(ring)) {
+        seat_teardown(seat);
         return -5;
-    if (failed(nm_map((uint64_t)ring, 1, ring_va, NOMAD_MAP_CACHE_DEFAULT)))
+    }
+    seat->ring = (uint64_t)ring;
+    if (failed(nm_map((uint64_t)ring, 1, ring_va, NOMAD_MAP_CACHE_DEFAULT))) {
+        seat_teardown(seat);
         return -6;
+    }
+    seat->ring_va = ring_va;
     uint64_t data[4], caps[4], reply[4];
     struct nm_input_open_seat_request open = {.tag = 2, .seat = NM_INPUT_SEAT0, .ring = (uint64_t)ring};
     nm_input_open_seat_request_encode(&open, data, caps);
     const int modes[4] = {NM_CAP_COPY_OWNED, 0, 0, 0};
-    if (nm_session_call(&seat->owner, data, caps, modes, reply, nullptr) != 0)
+    if (nm_session_call(&seat->owner, data, caps, modes, reply, nullptr) != 0) {
+        seat_teardown(seat);
         return -7;
-    if (reply[1] != NM_INPUT_OK)
+    }
+    if (reply[1] != NM_INPUT_OK) {
+        seat_teardown(seat);
         return -8;
+    }
     const volatile uint64_t *hdr = (const volatile uint64_t *)(uintptr_t)ring_va;
-    if (hdr[0] != EVENT_MAGIC)
+    if (hdr[0] != EVENT_MAGIC) {
+        seat_teardown(seat);
         return -9;
-    seat->ring_va = ring_va;
+    }
     seat->capacity = hdr[2];
     return 0;
 }

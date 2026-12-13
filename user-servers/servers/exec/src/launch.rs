@@ -324,6 +324,8 @@ pub struct LaunchAuthority {
     /// SRV.Dev's door for the apps' `devices` grants (Init's grant under
     /// `PM_DEVICES_BRAND`, delegable). `0` = none.
     pub devices_door: u64,
+    /// The Wayland compositor's public endpoint (0 when absent).
+    pub wayland_door: u64,
 }
 
 /// A successful launch's whole answer.
@@ -431,6 +433,7 @@ pub fn launch<S: LaunchSeam>(
         media: auth.media_door,
         net: auth.net_door,
         devices: auth.devices_door,
+        wayland: auth.wayland_door,
     };
     let plan = match GrantPlan::plan(&manifest, req, doors) {
         Ok(plan) => plan,
@@ -638,6 +641,7 @@ fn word_brand(word: &str) -> u64 {
         permabi::SERVICE_FS => u32::from_le_bytes(*b"fses") as u64,
         permabi::SERVICE_NET => u32::from_le_bytes(*b"nete") as u64,
         permabi::SERVICE_TIMER => u32::from_le_bytes(*b"tmep") as u64,
+        permabi::SERVICE_WAYLAND => permabi::PM_WAYLAND_BRAND,
         _ => 0,
     }
 }

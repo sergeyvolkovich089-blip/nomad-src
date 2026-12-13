@@ -138,6 +138,16 @@ impl FsBackend for SharedBackend {
     fn xattr_remove(&mut self, node: NodeId, name: &str, now_ms: u64) -> Result<(), FsError> {
         self.0.lock().xattr_remove(node, name, now_ms)
     }
+    fn search(
+        &self,
+        query: &str,
+        names_only: bool,
+        root: &str,
+        cursor: &mut usize,
+        limit: usize,
+    ) -> Result<(Vec<crate::backend::SearchHit>, u64), FsError> {
+        self.0.lock().search(query, names_only, root, cursor, limit)
+    }
 }
 
 #[cfg(test)]
@@ -159,5 +169,9 @@ mod tests {
         assert!(shared.lookup(root, "b").is_ok());
         shared.truncate(a, 1, 4).unwrap();
         assert_eq!(shared.stat(a).unwrap().size, 1);
+        // v10: SEARCH forwards too — and the wrapper must not paper
+        // over the default (a backing without an index answers the
+        // honest word, not the wrapper's own guess).
+        assert_eq!(shared.search("anything", false, "", &mut 0, 8), Err(FsError::Unsupported));
     }
 }

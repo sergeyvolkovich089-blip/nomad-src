@@ -1061,6 +1061,11 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    use inputabi::{
+        INPUT_CLASS_KEYBOARD as CLASS_KEYBOARD, INPUT_CLASS_POINTER as CLASS_POINTER,
+        INPUT_CLASS_TOUCHSCREEN as CLASS_TOUCHSCREEN, INPUT_KIND_REL as KIND_REL,
+    };
+
     /// A keyboard-ish descriptor: Left Ctrl, Left Alt, Delete, A, and
     /// a relative X axis.
     fn kbd() -> DeviceDescriptor {

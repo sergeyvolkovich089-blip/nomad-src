@@ -58,7 +58,9 @@ const uint8_t *gfx_glyph(uint32_t cp);
 /* Draws n bytes of UTF-8 at (x, y), the glyph cell's top-left corner.
  * A missing glyph or a malformed byte draws '?'. Stops before a glyph
  * that would start at or past `max_x` (pass the surface width for no
- * limit). Returns the pixels advanced. */
+ * limit); a glyph that starts before it is drawn, cut at `max_x` —
+ * the boundary's own pixels stay as they were. Returns the pixels
+ * advanced. */
 int gfx_text(struct gfx_surface *s, int x, int y, const char *utf8, size_t n, uint32_t fg, uint32_t bg,
              int max_x);
 

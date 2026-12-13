@@ -1,7 +1,7 @@
 /* libposix's POSIX names for C programs: bare-named wrappers over the
  * posix_* exports (libposix/src/real.rs). Each moves libposix's errno
  * into the C errno on failure. What nomad does not have answers ENOSYS
- * (fork, exec, popen, ftruncate) rather than pretending. */
+ * (fork, exec, popen) rather than pretending. */
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -10,11 +10,13 @@
 #include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -25,12 +27,17 @@
 #include <wchar.h>
 
 int posix_errno(void);
+void *posix_mmap(uintptr_t addr, size_t len, int prot, int flags, int fd, size_t offset);
+int posix_munmap(uintptr_t addr, size_t len);
+int posix_mprotect(uintptr_t addr, size_t len, int prot);
+int posix_msync(uintptr_t addr, size_t len, int flags);
 int posix_open(const char *path, int flags);
 int posix_open_mode(const char *path, int flags, unsigned mode);
 int posix_close(int fd);
 long posix_read(int fd, void *buf, size_t n);
 long posix_write(int fd, const void *buf, size_t n);
 long posix_lseek(int fd, long off, int whence);
+int posix_ftruncate(int fd, off_t size);
 int posix_dup(int fd);
 int posix_dup2(int fd, int to);
 int posix_unlink(const char *path);
@@ -54,6 +61,7 @@ long posix_pathconf(const char *path, int name);
 int posix_tcgetattr(int fd, struct termios *t);
 int posix_tcsetattr(int fd, int how, const struct termios *t);
 int posix_clock_gettime(int clock, struct timespec *ts);
+int posix_clock_getres(int clock, struct timespec *ts);
 int posix_nanosleep(const struct timespec *req, struct timespec *rem);
 struct posix_sigaction {
     unsigned long handler;
@@ -225,14 +233,30 @@ int strcasecmp(const char *a, const char *b) { return strncasecmp(a, b, (size_t)
 ssize_t read(int fd, void *buf, size_t n) { CHECK(posix_read(fd, buf, n)); }
 ssize_t write(int fd, const void *buf, size_t n) { CHECK(posix_write(fd, buf, n)); }
 int close(int fd) { CHECK(posix_close(fd)); }
+
+/* --- <sys/mman.h> ------------------------------------------------------ */
+
+void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset) {
+    if (offset < 0) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    void *mapped = posix_mmap((uintptr_t)addr, len, prot, flags, fd, (size_t)offset);
+    if (mapped == MAP_FAILED)
+        errno = posix_errno();
+    return mapped;
+}
+
+int munmap(void *addr, size_t len) { CHECK(posix_munmap((uintptr_t)addr, len)); }
+int mprotect(void *addr, size_t len, int prot) { CHECK(posix_mprotect((uintptr_t)addr, len, prot)); }
+int msync(void *addr, size_t len, int flags) { CHECK(posix_msync((uintptr_t)addr, len, flags)); }
+
+/* --- <unistd.h> (continued) -------------------------------------------- */
+
 off_t lseek(int fd, off_t off, int whence) { CHECK(posix_lseek(fd, off, whence)); }
 int unlink(const char *path) { CHECK(posix_unlink(path)); }
 ssize_t readlink(const char *path, char *buf, size_t size) { CHECK(posix_readlink(path, buf, size)); }
-int ftruncate(int fd, off_t size) {
-    (void)fd;
-    (void)size;
-    return nosys();
-}
+int ftruncate(int fd, off_t size) { CHECK(posix_ftruncate(fd, size)); }
 int rmdir(const char *path) { CHECK(posix_rmdir(path)); }
 int link(const char *old, const char *new_path) { CHECK(posix_link(old, new_path)); }
 /* The box model's bind-only mount plane (2026-12-12): source is an
@@ -483,6 +507,10 @@ int sigismember(const sigset_t *set, int sig) {
 int kill(pid_t pid, int sig) { CHECK(posix_kill(pid, sig)); }
 
 /* --- <sys/time.h>, <sys/wait.h> ---------------------------------------- */
+
+int clock_gettime(clockid_t clock, struct timespec *ts) { CHECK(posix_clock_gettime(clock, ts)); }
+int clock_getres(clockid_t clock, struct timespec *ts) { CHECK(posix_clock_getres(clock, ts)); }
+int nanosleep(const struct timespec *req, struct timespec *rem) { CHECK(posix_nanosleep(req, rem)); }
 
 int gettimeofday(struct timeval *tv, void *tz) {
     (void)tz;

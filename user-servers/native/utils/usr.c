@@ -15,6 +15,7 @@
  * The passwords ride argv for now (a pad command has no input line);
  * the graphical settings are the main client. */
 #include "utils.h"
+#include "user_service.h"
 
 #include <nomad.h>
 #include <nomad/nm.h>
@@ -28,7 +29,9 @@
 #define USERS_RING_VA UINT64_C(0x650000000000)
 #define USERS_FRAME_VA UINT64_C(0x650000100000)
 
-static const char *status_text(int64_t s) {
+const char *users_status(int64_t s) {
+    if (s < 0)
+        return "SRV.Auth does not answer";
     switch (s) {
     case NM_USERS_OK: return "ok";
     case NM_USERS_E_NO_STORE: return "the user store is not available (no root volume yet, or a remote source)";
@@ -54,7 +57,7 @@ static int copy_field(uint8_t *field, size_t cap, const char *s) {
     return 0;
 }
 
-static void field_text(char *out, size_t cap, const uint8_t *field, size_t len) {
+void users_field_text(char *out, size_t cap, const uint8_t *field, size_t len) {
     size_t n = 0;
     while (n < len && field[n] && n + 1 < cap) {
         out[n] = (char)field[n];
@@ -63,28 +66,82 @@ static void field_text(char *out, size_t cap, const uint8_t *field, size_t len) 
     out[n] = 0;
 }
 
+int users_open(struct nm_session *session) {
+    return nm_users_open(session, USERS_RING_VA);
+}
+
+void users_wipe(void *data, size_t len) {
+    volatile unsigned char *byte = data;
+    while (len--)
+        *byte++ = 0;
+}
+
+const char *users_state(const struct nm_users_user_info *info) {
+    if (info->flags & NM_USERS_FLAG_LOCKED) return "locked";
+    if (info->flags & NM_USERS_FLAG_LOCKED_OUT) return "locked out";
+    if (info->flags & NM_USERS_FLAG_MUST_CHANGE) return "must change password";
+    return "active";
+}
+
+int64_t users_next(struct nm_session *session, uint64_t *cursor, struct nm_users_user_info *info) {
+    uint8_t frame[NM_USERS_USER_INFO_LEN] = {0};
+    uint64_t reply[2];
+    int64_t status = nm_users_call(session, NM_USERS_OP_USER_LIST, *cursor, 0, frame,
+                                   sizeof frame, USERS_FRAME_VA, reply);
+    if (status == NM_USERS_OK) {
+        if (!nm_users_user_info_decode(info, frame, sizeof frame))
+            return -1;
+        *cursor = reply[0];
+    }
+    return status;
+}
+
+int64_t users_get_settings(struct nm_session *session, struct nm_users_settings *settings) {
+    uint8_t frame[NM_USERS_SETTINGS_LEN] = {0};
+    int64_t status = nm_users_call(session, NM_USERS_OP_SETTINGS_GET, 0, 0, frame,
+                                   sizeof frame, USERS_FRAME_VA, nullptr);
+    return status == NM_USERS_OK && !nm_users_settings_decode(settings, frame, sizeof frame) ? -1 : status;
+}
+
+int64_t users_set_settings(struct nm_session *session, struct nm_users_settings *settings) {
+    uint8_t frame[NM_USERS_SETTINGS_LEN];
+    nm_users_settings_encode(settings, frame, sizeof frame);
+    int64_t status = nm_users_call(session, NM_USERS_OP_SETTINGS_SET, 0, 0, frame,
+                                   sizeof frame, USERS_FRAME_VA, nullptr);
+    users_wipe(frame, sizeof frame);
+    users_wipe(settings, sizeof *settings);
+    return status;
+}
+
+int64_t users_change(struct nm_session *session, uint64_t op, uint64_t uid, uint64_t fields,
+                     struct nm_users_user_edit *edit, uint64_t *created) {
+    uint8_t frame[NM_USERS_USER_EDIT_LEN];
+    nm_users_user_edit_encode(edit, frame, sizeof frame);
+    uint64_t reply[2];
+    int64_t status = nm_users_call(session, op, uid, fields, frame, sizeof frame, USERS_FRAME_VA, reply);
+    if (created && status == NM_USERS_OK)
+        *created = reply[0];
+    users_wipe(frame, sizeof frame);
+    users_wipe(edit, sizeof *edit);
+    return status;
+}
+
 /* The uid of `name` (the list walk), or -1. */
 static int64_t uid_of(struct nm_session *s, const char *name, struct nm_users_user_info *found) {
     uint64_t cursor = 0;
     for (unsigned guard = 0; guard < 4096; guard++) {
-        uint8_t frame[NM_USERS_USER_INFO_LEN];
-        uint64_t out[2];
-        int64_t st = nm_users_call(s, NM_USERS_OP_USER_LIST, cursor, 0, frame, sizeof frame, USERS_FRAME_VA, out);
-        if (st != NM_USERS_OK)
-            return -1;
         struct nm_users_user_info info;
-        if (!nm_users_user_info_decode(&info, frame, sizeof frame))
+        if (users_next(s, &cursor, &info) != NM_USERS_OK)
             return -1;
         char n[33];
-        field_text(n, sizeof n, info.name, sizeof info.name);
+        users_field_text(n, sizeof n, info.name, sizeof info.name);
         if (strcmp(n, name) == 0) {
             if (found)
                 *found = info;
             return info.uid;
         }
-        if (out[0] == 0)
+        if (cursor == 0)
             return -1;
-        cursor = out[0];
     }
     return -1;
 }
@@ -95,47 +152,39 @@ static int list(struct pad *out, struct nm_session *s) {
     pad_table_align(out, 0, PAD_RIGHT);
     uint64_t cursor = 0;
     for (unsigned guard = 0; guard < 4096; guard++) {
-        uint8_t frame[NM_USERS_USER_INFO_LEN];
-        uint64_t r[2];
-        int64_t st = nm_users_call(s, NM_USERS_OP_USER_LIST, cursor, 0, frame, sizeof frame, USERS_FRAME_VA, r);
+        struct nm_users_user_info info;
+        int64_t st = users_next(s, &cursor, &info);
         if (st == NM_USERS_E_NO_USER)
             break;
         if (st != NM_USERS_OK) {
             pad_table_end(out);
-            pad_text(out, PAD_ERROR, "usr: %s", st < 0 ? "SRV.Auth does not answer" : status_text(st));
+            pad_text(out, PAD_ERROR, "usr: %s", users_status(st));
             return 1;
         }
-        struct nm_users_user_info info;
-        nm_users_user_info_decode(&info, frame, sizeof frame);
         char uid[16], name[33], display[65];
         snprintf(uid, sizeof uid, "%u", (unsigned)info.uid);
-        field_text(name, sizeof name, info.name, sizeof info.name);
-        field_text(display, sizeof display, info.display, sizeof info.display);
-        const char *state = (info.flags & NM_USERS_FLAG_LOCKED) ? "locked"
-                            : (info.flags & NM_USERS_FLAG_LOCKED_OUT) ? "locked out"
-                            : (info.flags & NM_USERS_FLAG_MUST_CHANGE) ? "must change password"
-                            : "active";
+        users_field_text(name, sizeof name, info.name, sizeof info.name);
+        users_field_text(display, sizeof display, info.display, sizeof info.display);
+        const char *state = users_state(&info);
         const char *admin = (info.rights & NM_USERS_RIGHT_USERS) ? "yes" : "";
         const char *const cells[] = {uid, name, display, state, admin};
         pad_table_row(out, cells);
-        if (r[0] == 0)
+        if (cursor == 0)
             break;
-        cursor = r[0];
     }
     pad_table_end(out);
     return 0;
 }
 
 static int settings(struct pad *out, struct nm_session *s) {
-    uint8_t frame[NM_USERS_SETTINGS_LEN];
-    int64_t st = nm_users_call(s, NM_USERS_OP_SETTINGS_GET, 0, 0, frame, sizeof frame, USERS_FRAME_VA, NULL);
     struct nm_users_settings v;
-    if (st != NM_USERS_OK || !nm_users_settings_decode(&v, frame, sizeof frame)) {
-        pad_text(out, PAD_ERROR, "usr: %s", st < 0 ? "SRV.Auth does not answer" : status_text(st));
+    int64_t st = users_get_settings(s, &v);
+    if (st != NM_USERS_OK) {
+        pad_text(out, PAD_ERROR, "usr: %s", users_status(st));
         return 1;
     }
     char source[17];
-    field_text(source, sizeof source, v.source, sizeof v.source);
+    users_field_text(source, sizeof source, v.source, sizeof v.source);
     pad_text(out, PAD_NORMAL, "source %s, shortest password %u, lockout after %u failures for %u s, %u hash rounds",
              source, (unsigned)v.min_password, (unsigned)v.lockout_attempts, (unsigned)v.lockout_seconds,
              (unsigned)v.hash_iterations);
@@ -144,18 +193,14 @@ static int settings(struct pad *out, struct nm_session *s) {
 
 static int change(struct pad *out, struct nm_session *s, uint64_t op, uint64_t a, uint64_t b,
                   struct nm_users_user_edit *e, const char *what) {
-    uint8_t frame[NM_USERS_USER_EDIT_LEN];
-    nm_users_user_edit_encode(e, frame, sizeof frame);
-    uint64_t r[2] = {0, 0};
-    int64_t st = nm_users_call(s, op, a, b, frame, sizeof frame, USERS_FRAME_VA, r);
-    memset(frame, 0, sizeof frame);
-    memset(e, 0, sizeof *e);
+    uint64_t created = 0;
+    int64_t st = users_change(s, op, a, b, e, &created);
     if (st != NM_USERS_OK) {
-        pad_text(out, PAD_ERROR, "usr: %s", st < 0 ? "SRV.Auth does not answer" : status_text(st));
+        pad_text(out, PAD_ERROR, "usr: %s", users_status(st));
         return 1;
     }
     if (op == NM_USERS_OP_USER_ADD)
-        pad_text(out, PAD_STRONG, "usr: %s, uid %u", what, (unsigned)r[0]);
+        pad_text(out, PAD_STRONG, "usr: %s, uid %u", what, (unsigned)created);
     else
         pad_text(out, PAD_STRONG, "usr: %s", what);
     return 0;
@@ -170,7 +215,7 @@ static int usage(struct pad *out) {
 
 int usr(struct pad *out, int argc, char **argv) {
     struct nm_session s;
-    if (nm_users_open(&s, USERS_RING_VA) != 0) {
+    if (users_open(&s) != 0) {
         pad_text(out, PAD_ERROR, "usr: no SRV.Auth door (the manifest grants service \"auth\")");
         return 1;
     }
@@ -236,7 +281,7 @@ int chpass(struct pad *out, int argc, char **argv) {
         return 2;
     }
     struct nm_session s;
-    if (nm_users_open(&s, USERS_RING_VA) != 0) {
+    if (users_open(&s) != 0) {
         pad_text(out, PAD_ERROR, "chpass: no SRV.Auth door (the manifest grants service \"auth\")");
         return 1;
     }

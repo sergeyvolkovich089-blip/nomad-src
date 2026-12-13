@@ -41,6 +41,21 @@ use fs::{
     FS_E_READ_ONLY, FS_E_UNSUPPORTED, StatVfs,
 };
 
+/// One search hit (the SEARCH plane, v10): the path relative to the
+/// search root (`a/b/c` — no leading slash), the backing's ranking
+/// and the row facts. Paths are the BACKING's own, volume-rooted —
+/// the core relativizes them to the caller's search root and
+/// stitches the caller's namespace back on top.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub path: String,
+    /// The ranking weight (comparable within one reply only).
+    pub score: u32,
+    pub kind: Kind,
+    pub size: u64,
+    pub mtime_ms: u64,
+}
+
 /// A file's zero-copy window facts: the backing serves this file's bytes
 /// directly out of a frame the server holds a capability for — the
 /// module backing (the loader's read-only window grants), where every
@@ -493,6 +508,29 @@ pub trait FsBackend {
     /// attribute (the empty list's own refusal).
     fn xattr_remove(&mut self, _node: NodeId, _name: &str, _now_ms: u64) -> Result<(), FsError> {
         Err(FsError::NoAttr)
+    }
+
+    // -- v10: the search plane (HLFS 0.4 §13) ---------------------------
+    // The backing's term index, if it has one: `query` is the raw
+    // term string (the backing tokenizes it with its own rules),
+    // `names_only` skips content tokenization. Hits carry the BACKING's
+    // own paths, only those below `root` (`""` — the whole tree); the
+    // core relativizes and drops what the session may not see, so it
+    // asks page by page: `cursor` (from 0) advances past the ranked
+    // hits examined, and a page shorter than `limit` is the last.
+    // The default is the honest missing-feature word: a backing
+    // without an index does not guess.
+
+    /// SEARCH: the term index's answer. Default: `Unsupported`.
+    fn search(
+        &self,
+        _query: &str,
+        _names_only: bool,
+        _root: &str,
+        _cursor: &mut usize,
+        _limit: usize,
+    ) -> Result<(Vec<SearchHit>, u64), FsError> {
+        Err(FsError::Unsupported)
     }
 }
 

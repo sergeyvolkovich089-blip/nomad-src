@@ -261,10 +261,14 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
 
     /// The last handle closed: the file's append tail goes to the disk
     /// (hlfs::tail; a later error would have no one to answer to, so
-    /// it is the volume's own poison word if the write failed).
+    /// it is the volume's own poison word if the write failed), and
+    /// the index's mirror catches up (§13's own barrier — the tail's
+    /// terms become durable words, not just memory).
     fn release(&mut self, node: NodeId) {
         if !self.read_only {
-            let _ = self.vol.borrow_mut().settle(node as u64);
+            let mut vol = self.vol.borrow_mut();
+            let _ = vol.settle(node as u64);
+            let _ = vol.index_flush();
         }
     }
 
@@ -362,10 +366,19 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
     // `window` keeps the trait's copying-backing default (None): the
     // volume's bytes live in BlockDevice pages, not in a frame the
     // server holds — READ_WINDOW materializes through the core.
-    // `truncate` keeps the trait's read-only default: hlfs has no
-    // truncate verb yet (a future round's format word).
     // `release` keeps the no-op default: OIDs are never reused, a
     // closed handle has nothing to reclaim.
+
+    /// TRUNCATE (v10): hlfs 0.4's own verb — усечение/рост одной
+    /// транзакцией (граничный кластер — копией при записи, рост —
+    /// дырой; `crate::hlfs` §5). Хвост дописывания сбрасывается до
+    /// усечения; версии (`;N`) — отказ.
+    fn truncate(&mut self, node: NodeId, new_size: u64, now_ms: u64) -> Result<(), FsError> {
+        self.require_writable()?;
+        let mut vol = self.vol.borrow_mut();
+        Self::set_time(&mut vol, now_ms);
+        vol.truncate(node as u64, new_size).map_err(Self::hlfs_err)
+    }
 
     /// The Fid generation takes the trait's immortal answer
     /// (backings that never recycle slots): liveness from `stat`, the
@@ -420,6 +433,35 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
 
     fn group_abort(&mut self) {
         self.vol.borrow_mut().group_abort();
+    }
+
+    /// SEARCH (v10): the volume's term index (0.4 §13) — always exact
+    /// in memory (lazily tokenizing what a write dirtied), the
+    /// on-media mirror a barrier behind. Paths are volume-rooted
+    /// (`/a/b`); the core relativizes them to the search root.
+    fn search(
+        &self,
+        query: &str,
+        names_only: bool,
+        root: &str,
+        cursor: &mut usize,
+        limit: usize,
+    ) -> Result<(Vec<crate::backend::SearchHit>, u64), FsError> {
+        let mut vol = self.vol.borrow_mut();
+        let (hits, flags) = vol
+            .search_from(query.as_bytes(), names_only, root.as_bytes(), cursor, limit)
+            .map_err(Self::hlfs_err)?;
+        let rows = hits
+            .into_iter()
+            .map(|h| crate::backend::SearchHit {
+                path: String::from_utf8_lossy(&h.path).into_owned(),
+                score: h.score,
+                kind: if h.kind == KIND_DIR as u8 { Kind::Dir } else { Kind::File },
+                size: h.size,
+                mtime_ms: Self::mtime_ms(h.mtime_ns),
+            })
+            .collect();
+        Ok((rows, u64::from(flags)))
     }
 }
 
@@ -649,8 +691,9 @@ mod tests {
         assert_eq!(sv.blocks_total, VOL_BLOCKS);
         assert!(sv.blocks_free > 0 && sv.blocks_free < VOL_BLOCKS);
         // The object table: root + the three system objects + the
-        // three embedded + the grown dir + its child.
-        assert_eq!(sv.nodes_total, 9);
+        // index mirror (0.4) + the three embedded + the grown dir +
+        // its child.
+        assert_eq!(sv.nodes_total, 10);
         assert_eq!(sv.nodes_free, 0, "OIDs are never reused");
     }
 
@@ -707,8 +750,10 @@ mod tests {
         assert!(sv1.blocks_free > sv0.blocks_free, "space returned");
         assert_eq!(sv1.nodes_total, sv0.nodes_total - 1);
 
-        // TRUNCATE: hlfs has no verb — the trait's read-only default.
-        assert_eq!(b.truncate(readme, 4, 1), Err(FsError::ReadOnly));
+        // TRUNCATE (v10): hlfs 0.4's own verb — a resident shrink,
+        // the head's own transaction.
+        assert_eq!(b.truncate(readme, 4, 1), Ok(()));
+        assert_eq!(b.stat(readme).unwrap().size, 4);
 
         // FSYNC flushes: the checkpoint runs clean.
         assert_eq!(b.flush(), Ok(()));
@@ -1005,7 +1050,7 @@ mod tests {
         assert_eq!(sv.block_size, 4096);
         assert_eq!(sv.blocks_total, VOL_BLOCKS);
         assert!(sv.blocks_free > 0);
-        assert_eq!(sv.nodes_total, 9);
+        assert_eq!(sv.nodes_total, 10);
     }
 
     #[test]
@@ -1102,11 +1147,14 @@ mod tests {
             },
             fs::BatchOp::with_name(fs::FS_OP_CREATE, 12, root, fs::FS_KIND_FILE as u64, "new.txt")
                 .unwrap(),
+            // v10: TRUNCATE works now — the failing op is a truncate
+            // past the format's own file bound (MAX_FILE_BYTES), the
+            // group's honest refusal word.
             fs::BatchOp {
                 opcode: fs::FS_OP_TRUNCATE,
                 tag: 13,
                 handle: tiny,
-                arg: 0,
+                arg: u64::MAX,
                 name: [0; 2],
             },
         ];
@@ -1115,12 +1163,260 @@ mod tests {
         let replies = srv.kernel.frame_bytes(frame).unwrap();
         for (index, op) in ops.iter().enumerate() {
             let words = fs::batch_read_entry(replies, index).unwrap();
-            assert_eq!([words[0], words[1]], [op.tag, fs::FS_E_READ_ONLY]);
+            assert_eq!([words[0], words[1]], [op.tag, fs::FS_E_BAD_PATH]);
         }
         assert_eq!(open_inline(&mut srv, 7, "/new.txt").status, fs::FS_E_NOT_FOUND);
         assert_eq!(srv.vfs.stat(7, readme).unwrap().stat.size, READ_ME.len() as u64);
 
         let (retry, _) = sync_batch(&mut srv, &ops[..2]);
         assert_eq!((retry.status, retry.result0), (FS_OK, 2));
+    }
+
+    // -----------------------------------------------------------------
+    // v10: SEARCH and APPEND through the whole server.
+    // -----------------------------------------------------------------
+
+    /// One SEARCH: the query frame and a fresh reply frame, served.
+    fn search_call(
+        srv: &mut FsServer<FakeKernel>,
+        brand: u64,
+        root: u64,
+        query: &str,
+        arg: u64,
+    ) -> (Reply, alloc::vec::Vec<(u32, u8, u64, u64, alloc::string::String)>) {
+        let qframe = srv.kernel.frame(query.as_bytes());
+        let rframe = srv.kernel.frame(&alloc::vec![0u8; 4096]);
+        let r = call(
+            srv,
+            brand,
+            [fs::FS_OP_SEARCH, 5, root, arg],
+            [qframe, rframe, VOID_CAP, VOID_CAP],
+        );
+        // Строки копируются: строки кадра живут, пока жив кадр.
+        let mut rows = Vec::new();
+        if r.status == FS_OK {
+            let bytes = srv.kernel.frame_bytes(rframe).unwrap();
+            let mut at = 0usize;
+            while at < r.result0 as usize {
+                let (row, used) = fs::SearchRow::decode(&bytes[at..r.result0 as usize]).expect("row");
+                rows.push((row.score, row.kind, row.size, row.mtime_ms, alloc::string::String::from(row.path)));
+                at += used;
+            }
+        }
+        (r, rows)
+    }
+
+    #[test]
+    fn search_answers_names_content_and_subtrees() {
+        let mut srv = disk_world();
+        let brand = 7;
+        let root = open_inline(&mut srv, brand, "/").result0;
+
+        // По имени: встроенный файл находится сразу (mkfs сеет имена).
+        let (r, rows) = search_call(&mut srv, brand, root, "readme", 0);
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].4, "readme.txt");
+        assert_eq!(rows[0].1, FS_KIND_FILE);
+        assert_eq!(rows[0].2, READ_ME.len() as u64);
+        assert_eq!(rows[0].0, 8, "имя весит 8");
+
+        // Содержимое: «hello» живёт в readme.txt — ленивая токенизация
+        // при первом запросе (зеркало сеяло только имена).
+        let (r, rows) = search_call(&mut srv, brand, root, "hello world", 0);
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].4, "readme.txt");
+        assert!(rows[0].0 >= 2, "конъюнкция двух термов: {}", rows[0].0);
+
+        // Имя весит больше содержимого: «readme» и «hello» вместе.
+        let (_, plain) = search_call(&mut srv, brand, root, "hello", 0);
+        let (_, named) = search_call(&mut srv, brand, root, "readme hello", 0);
+        assert!(named[0].0 > plain[0].0, "имя + содержимое > содержимого");
+
+        // Поддерево: из /docs ответ относителен корню поиска.
+        let dframe = srv.kernel.frame(b"docs\0");
+        let docs = call(
+            &mut srv,
+            brand,
+            [FS_OP_WALK, 6, root, 0],
+            [dframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        )
+        .result0;
+        let (r, rows) = search_call(&mut srv, brand, docs, "note", fs::FS_SEARCH_NAMES);
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].4, "note", "путь относительно корня поиска");
+        // Вне поддерева ответа нет: readme — дело корня, не /docs.
+        let (r, rows) = search_call(&mut srv, brand, docs, "readme", 0);
+        assert_eq!(r.status, FS_OK);
+        assert!(rows.is_empty(), "индекс глобален, поддерево фильтрует");
+
+        // Лимит: потолок протокола, ноль — дефолт.
+        let (r, _) = search_call(&mut srv, brand, root, "bin", fs::FS_SEARCH_LIMIT_MAX);
+        assert_eq!(r.status, FS_OK);
+        let (r, _) = search_call(&mut srv, brand, root, "bin", fs::FS_SEARCH_LIMIT_MAX + 1);
+        assert_eq!(r.status, fs::FS_E_BAD_PATH, "лимит за потолком — отказ слова");
+        // Пустой запрос — отказ, не «всё найдено».
+        let (r, _) = search_call(&mut srv, brand, root, "  ", 0);
+        assert_eq!(r.status, fs::FS_E_BAD_PATH);
+        // Поиск из файлового дескриптора: поддерево файла пусто (для
+        // сессии с пространством имён слово будет E_NOT_DIR — тот же
+        // страж, что у READDIR).
+        let file = open_inline(&mut srv, brand, "/tiny").result0;
+        let (r, rows) = search_call(&mut srv, brand, file, "tiny", 0);
+        assert_eq!(r.status, FS_OK);
+        assert!(rows.is_empty(), "у файла нет детей, и сам он себе не ответ" );
+    }
+
+    #[test]
+    fn append_anchors_where_the_client_cannot_race() {
+        let mut srv = disk_world();
+        srv.vfs.register_session(8, "bob", R_ALL);
+        // У каждой сессии свои дескрипторы — и свой кэш размеров;
+        // stat+write на клиенте перезаписывал бы чужие байты.
+        let a = open_inline(&mut srv, 7, "/tiny").result0;
+        let b = open_inline(&mut srv, 8, "/tiny").result0;
+
+        // Малые записи едут APPEND_BUF: заголовок длины держит их
+        // малыми (дисциплина WRITE_BUF), якорь держит сервер.
+        let mut expect_end = 1u64; // "tiny" родился с одним байтом
+        let records: [&[u8]; 4] = [b"AAAA", b"BB", b"CCCC", b"DD"];
+        for (i, payload) in records.iter().enumerate() {
+            let (brand, handle) = if i % 2 == 0 { (7, a) } else { (8, b) };
+            let mut page = alloc::vec![0u8; 4096];
+            page[..8].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            page[8..8 + payload.len()].copy_from_slice(payload);
+            let frame = srv.kernel.frame(&page);
+            let r = call(
+                &mut srv,
+                brand,
+                [fs::FS_OP_APPEND_BUF, 10, handle, 0],
+                [frame, VOID_CAP, VOID_CAP, VOID_CAP],
+            );
+            assert_eq!(r.status, FS_OK, "append {i}");
+            assert_eq!(r.result0, payload.len() as u64, "сколько попросили");
+            expect_end += payload.len() as u64;
+            assert_eq!(r.result1, expect_end, "новый конец — ответ сервера, не догадка клиента");
+        }
+
+        // Чередование на месте: x + AAAA BB CCCC DD.
+        let r = open_inline(&mut srv, 7, "/tiny");
+        assert_eq!(r.result1, expect_end, "итоговый размер");
+        let file = r.result0;
+        let rframe = srv.kernel.frame(&alloc::vec![0u8; 4096]);
+        let r = call(
+            &mut srv,
+            7,
+            [FS_OP_READ, 11, file, 0],
+            [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(
+            &srv.kernel.frame_bytes(rframe).unwrap()[..r.result0 as usize],
+            b"xAAAABBCCCCDD"
+        );
+
+        // APPEND без заголовка: кадр целиком — правило WRITE.
+        let frame = srv.kernel.frame(&alloc::vec![0x41u8; 4096]);
+        let r = call(
+            &mut srv,
+            7,
+            [fs::FS_OP_APPEND, 12, file, 0],
+            [frame, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(r.result0, 4096, "кадр целиком — плоскость записи");
+        assert_eq!(r.result1, expect_end + 4096);
+    }
+
+    #[test]
+    fn truncate_rides_the_disk_backing_now() {
+        let mut srv = disk_world();
+        let brand = 7;
+        let file = open_inline(&mut srv, brand, "/readme.txt").result0;
+        // Прошлая эпоха отвечала E_READ_ONLY; теперь — глагол формата.
+        let r = call(
+            &mut srv,
+            brand,
+            [fs::FS_OP_TRUNCATE, 3, file, 4],
+            [VOID_CAP; 4],
+        );
+        assert_eq!(r.status, FS_OK);
+        let rframe = srv.kernel.frame(&alloc::vec![0u8; 4096]);
+        let r = call(
+            &mut srv,
+            brand,
+            [FS_OP_READ, 4, file, 0],
+            [rframe, VOID_CAP, VOID_CAP, VOID_CAP],
+        );
+        assert_eq!(&srv.kernel.frame_bytes(rframe).unwrap()[..r.result0 as usize], b"HLFS");
+        // Рост дырой: OPEN отвечает размером.
+        let r = call(
+            &mut srv,
+            brand,
+            [fs::FS_OP_TRUNCATE, 5, file, 10],
+            [VOID_CAP; 4],
+        );
+        assert_eq!(r.status, FS_OK);
+        assert_eq!(open_inline(&mut srv, brand, "/readme.txt").result1, 10, "size растёт");
+    }
+
+    #[test]
+    fn search_counts_the_limit_inside_the_subtree() {
+        let mut srv = disk_world();
+        let root = open_inline(&mut srv, 7, "/").result0;
+        // More outside hits than one page of the index's answer.
+        for i in 0..80 {
+            srv.vfs.create(7, root, &alloc::format!("report{i} report"), fs::FS_KIND_FILE as u64, 1).unwrap();
+        }
+        let sub = srv.vfs.create(7, root, "sub", fs::FS_KIND_DIR as u64, 1).unwrap().0;
+        srv.vfs.create(7, sub, "report", fs::FS_KIND_FILE as u64, 1).unwrap();
+        let (r, rows) = search_call(&mut srv, 7, sub, "report", 0);
+        assert_eq!((r.status, rows.len()), (FS_OK, 1));
+        assert_eq!(rows[0].4, "report");
+        let (_, rows) = search_call(&mut srv, 7, root, "report", 5);
+        assert_eq!(rows.len(), 5, "the limit still bounds the answer");
+    }
+
+    /// SEARCH answers what a walk from the root would reach: no labeled
+    /// entry of others (by name or content, at any depth), no fork home,
+    /// nothing a mount covers.
+    #[test]
+    fn search_shows_only_what_the_session_could_walk_to() {
+        let mut srv = disk_world();
+        srv.vfs.register_session(8, "srv-auth", R_ALL);
+        srv.vfs.grant_labels(8, &["auth"]).unwrap();
+        let root = open_inline(&mut srv, 8, "/").result0;
+        // More hidden hits than one page: they must not crowd out the
+        // visible one, which ranks last (the highest OID).
+        let private = srv.vfs.create(8, root, "private", fs::FS_KIND_DIR as u64, 1).unwrap().0;
+        for i in 0..70 {
+            let f = srv.vfs.create(8, private, &alloc::format!("u{i}"), fs::FS_KIND_FILE as u64, 1).unwrap().0;
+            srv.vfs.write(8, f, 0, b"topsecret", 2).unwrap();
+            srv.vfs.close(8, f).unwrap();
+        }
+        srv.vfs.xattr_set(8, private, fs::FS_LABEL_FORK, b"auth", 0, 3).unwrap();
+        let open = srv.vfs.create(8, root, "open", fs::FS_KIND_FILE as u64, 1).unwrap().0;
+        srv.vfs.write(8, open, 0, b"topsecret", 2).unwrap();
+        srv.vfs.xattr_set(8, open, "nomad.app", b"manifestword", 0, 3).unwrap();
+
+        let root7 = open_inline(&mut srv, 7, "/").result0;
+        let (r, rows) = search_call(&mut srv, 7, root7, "topsecret", 0);
+        assert_eq!(r.status, FS_OK);
+        let paths: Vec<&str> = rows.iter().map(|r| r.4.as_str()).collect();
+        assert_eq!(paths, ["open"]);
+        assert!(search_call(&mut srv, 7, root7, "private", 0).1.is_empty());
+        // The holder finds them.
+        let (_, rows) = search_call(&mut srv, 8, root, "topsecret", 64);
+        assert_eq!(rows.len(), 64);
+        // Forks stay out of every session's answer.
+        assert!(search_call(&mut srv, 8, root, "manifestword", 0).1.is_empty());
+
+        // Under a mount the name leads to another tree.
+        let target = srv.vfs.create(7, root7, "shelf", fs::FS_KIND_DIR as u64, 4).unwrap().0;
+        assert_eq!(search_call(&mut srv, 7, root7, "note", 0).1.len(), 1);
+        srv.vfs.mount(7, target, "/docs").unwrap();
+        assert!(search_call(&mut srv, 7, root7, "note", 0).1.is_empty());
     }
 }

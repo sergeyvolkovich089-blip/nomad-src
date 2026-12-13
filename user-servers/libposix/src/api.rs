@@ -570,7 +570,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// The facts view — the /proc renderer's own source (copies, the
     /// one-query-apart honesty the procfs module documents).
     fn facts_view(&mut self) -> FactsView {
-        let ns = self.planes.clock().now_ns().unwrap_or(0);
+        /* U4: /proc/uptime counts from the kernel's start (TIME_BOOT),
+         * not from the TSC's own zero (power-on). */
+        let ns = self.planes.clock().boot_ns().unwrap_or(0);
         let pid = self.planes.task().pid();
         FactsView {
             cmdline: self.cmdline_bytes(),
@@ -1291,30 +1293,46 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 if d.kind != fs::FS_KIND_FILE {
                     return Err(Errno::IsDir);
                 }
-                if d.append {
-                    d.cursor = d.size;
-                }
                 let mut total = 0;
                 let chunk = self.vfs.io_chunk();
                 while total < data.len() {
                     let want = (data.len() - total).min(chunk);
-                    match self.vfs.write(d.handle, d.cursor, &data[total..total + want]) {
-                        Ok(0) => {
+                    let piece = &data[total..total + want];
+                    // `O_APPEND` (v10): серверный якорь — кэш размеров
+                    // не гоняется между сессиями (старый сервер ответит
+                    // `E_BAD_OPCODE` — деградация к прежнему пути).
+                    let outcome = if d.append {
+                        match self.vfs.append(d.handle, piece) {
+                            Ok((n, end)) => Ok((n, end)),
+                            Err(VfsError::Fs(code)) if code == fs::FS_E_BAD_OPCODE => {
+                                let at = d.size;
+                                self.vfs.write(d.handle, at, piece)
+                                    .map(|n| (n, at + u64::from(n)))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        self.vfs
+                            .write(d.handle, d.cursor, piece)
+                            .map(|n| (n, d.cursor + u64::from(n)))
+                    };
+                    match outcome {
+                        Ok((0, _)) => {
                             if total > 0 {
                                 break;
                             }
                             return Err(Errno::Io);
                         }
-                        Ok(n) => {
-                            d.cursor += n as u64;
+                        Ok((n, end)) => {
+                            d.cursor = end;
+                            if end > d.size {
+                                d.size = end;
+                            }
                             total += n as usize;
                         }
                         Err(_) if total > 0 => break,
                         Err(e) => return Err(e.errno()),
                     }
-                }
-                if d.cursor > d.size {
-                    d.size = d.cursor;
                 }
                 self.table.set(fd, d)?;
                 Ok(total)
@@ -1391,6 +1409,24 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
             _ => Err(Errno::SPipe),
         }
+    }
+
+    /// Resize the file through its existing handle without moving its cursor.
+    pub fn ftruncate(&mut self, fd: i32, len: i64) -> Result<(), Errno> {
+        if len < 0 || self.is_console_fd(fd) {
+            return Err(Errno::InVal);
+        }
+        let fd = fd as usize;
+        let mut d = self.table.get(fd)?;
+        if d.plane != Plane::Fs || !d.writable {
+            return Err(Errno::InVal);
+        }
+        if d.kind != fs::FS_KIND_FILE {
+            return Err(Errno::IsDir);
+        }
+        self.vfs.truncate(d.handle, len as u64).map_err(|e| e.errno())?;
+        d.size = len as u64;
+        self.table.set(fd, d)
     }
 
     // -- dup ------------------------------------------------------------

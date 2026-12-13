@@ -70,7 +70,7 @@ use fs::{
 use fs::FS_E_NOATTR;
 use crate::backend::{FsBackend, FsError, Kind, NodeId, NodeStat, WindowFacts};
 use crate::mounts;
-use crate::namespace::{normalize, Namespace};
+use crate::namespace::{normalize, Binding, Namespace};
 
 // ---------------------------------------------------------------------------
 // Rights (nvfs-auth's ticket bits, re-based: the mint encodes them)
@@ -172,13 +172,22 @@ impl Fid {
 
 pub(crate) type FileCacheKey = (usize, NodeId, u64, u64, [u8; fs::FS_IDENT_SIZE]);
 
+/// One session-made mount: the bound prefix and the binding MOUNT
+/// replaced (an overlay remembers what it covered, so UMOUNT can put
+/// the original volume point back — S4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountRecord {
+    point: String,
+    previous: Option<Binding>,
+}
+
 pub struct Session {
     pub user: String,
     pub rights: u32,
     namespace: Option<Namespace>,
-    /// The prefixes this session bound itself (MOUNT): the only ones its
-    /// UMOUNT may remove.
-    mounted: Vec<String>,
+    /// The mounts this session made (MOUNT): the only ones its UMOUNT
+    /// may remove — a stack per point, the newest first.
+    mounted: Vec<MountRecord>,
     /// The visibility labels the session holds (2026-12-10): an entry
     /// labeled with one of them is visible, any other label hides it.
     labels: Vec<String>,
@@ -193,6 +202,40 @@ pub struct Session {
     /// A boot session (a system server's): it may draw on the reserve
     /// the link sessions (apps, users) cannot reach.
     system: bool,
+}
+
+impl Session {
+    /// A backing left: its slot will serve another medium, so no layer
+    /// of the session's mount stacks may keep the index. A layer MOUNT
+    /// put there leaves its stack (what it covered takes its place); a
+    /// volume point under the first layer is simply gone.
+    fn forget_backend(&mut self, backend: usize) {
+        let Some(namespace) = self.namespace.as_mut() else { return };
+        let mut at = 0;
+        while let Some(record) = self.mounted.get(at) {
+            // The binding this record made: what the next layer on the
+            // point covers, or the point's live binding.
+            let above = (at + 1..self.mounted.len()).find(|&i| self.mounted[i].point == record.point);
+            let made = match above {
+                Some(i) => self.mounted[i].previous.as_ref(),
+                None => namespace.bindings().iter().find(|b| b.prefix == record.point),
+            };
+            if made.is_none_or(|b| b.backend != backend) {
+                at += 1;
+                continue;
+            }
+            let record = self.mounted.remove(at);
+            match (above, record.previous) {
+                (Some(i), previous) => self.mounted[i - 1].previous = previous,
+                (None, Some(previous)) => namespace.bind(&previous.prefix, &previous.root, previous.backend),
+                (None, None) => {}
+            }
+        }
+        for record in &mut self.mounted {
+            record.previous.take_if(|b| b.backend == backend);
+        }
+        namespace.unbind_backend(backend);
+    }
 }
 
 /// A named stat — STAT's row and READDIR's entry (the wire record is
@@ -752,21 +795,27 @@ impl Vfs {
         let global = self.ns.clone();
         let session = self.sessions.get_mut(&brand).ok_or(FS_E_BAD_HANDLE)?;
         let namespace = session.namespace.get_or_insert(global);
+        /* S4: remember what this overlay covers — a rebind of a media
+         * volume point used to eat the volume's binding, and UMOUNT
+         * then left the point unbound (the volume unreachable in this
+         * session). */
+        let previous = namespace.bindings().iter().find(|b| b.prefix == target).cloned();
         namespace.bind(&target, &local, backend);
-        if !session.mounted.contains(&target) {
-            session.mounted.push(target);
-        }
+        session.mounted.push(MountRecord { point: target, previous });
         Ok(())
     }
 
-    /// `UMOUNT`: remove a binding this session made with MOUNT.
+    /// `UMOUNT`: remove a binding this session made with MOUNT — the
+    /// newest overlay on that point. What the overlay covered (a media
+    /// volume point, an earlier overlay) comes back; the volume the
+    /// session originally saw is reachable again (S4).
     pub fn umount(&mut self, brand: u64, target: &str) -> Result<(), u64> {
         if !target.starts_with('/') || !fs::valid_target(target) {
             return Err(FS_E_BAD_PATH);
         }
         let target = normalize(target);
         let session = self.session(brand)?;
-        if !session.mounted.contains(&target) {
+        if !session.mounted.iter().any(|m| m.point == target) {
             return Err(FS_E_NOT_FOUND);
         }
         let backend = session
@@ -780,9 +829,19 @@ impl Vfs {
             return Err(fs::FS_E_BUSY);
         }
         let session = self.sessions.get_mut(&brand).ok_or(FS_E_BAD_HANDLE)?;
-        session.mounted.retain(|m| *m != target);
+        let record = session
+            .mounted
+            .iter()
+            .rposition(|m| m.point == target)
+            .map(|at| session.mounted.remove(at))
+            .expect("checked above");
         if let Some(ns) = session.namespace.as_mut() {
             ns.unbind(&target);
+            if let Some(previous) = record.previous {
+                /* Put the covered binding back exactly as it was: the
+                 * same prefix, root and backend. */
+                ns.bind(&previous.prefix, &previous.root, previous.backend);
+            }
         }
         Ok(())
     }
@@ -842,9 +901,7 @@ impl Vfs {
             self.pivot = None;
         }
         for session in self.sessions.values_mut() {
-            if let Some(namespace) = session.namespace.as_mut() {
-                namespace.unbind_backend(backend);
-            }
+            session.forget_backend(backend);
             let before = session.charge;
             session.fids.retain(|_, fid| fid.backend != backend);
             session.charge = session.fids.values().map(Fid::cost).sum();
@@ -1646,6 +1703,116 @@ impl Vfs {
         // event, watchers see only what happened.
         self.record_event(backend, node, generation, FS_EVT_WRITE, "");
         Ok(written)
+    }
+
+    /// `APPEND` (v10): the server-side anchor — WRITE at the file's
+    /// CURRENT end, resolved under the front's own serialization (no
+    /// lane: RAM, boot files). The media data plane resolves its own
+    /// anchor on the worker ([`crate::lanes::Work::Append`]) — one
+    /// lane runs its jobs in order, two sessions appending one log
+    /// interleave instead of racing cached sizes. Returns (written,
+    /// new_end).
+    pub fn append(
+        &mut self,
+        brand: u64,
+        handle: u64,
+        data: &[u8],
+        now_ms: u64,
+    ) -> Result<(u32, u64), u64> {
+        if self.read_only {
+            return Err(FS_E_READ_ONLY);
+        }
+        let (backend, node, generation) = {
+            let fid = self.fid(brand, handle)?;
+            if self.session(brand)?.rights & R_WRITE == 0 {
+                return Err(FS_E_PERM);
+            }
+            (fid.backend, fid.node, fid.generation)
+        };
+        let backend_ref = self.backends.get(backend).ok_or(FS_E_NOT_FOUND)?;
+        let end = backend_ref
+            .stat_brief(node)
+            .map(|st| st.size)
+            .ok_or(FS_E_NOT_FOUND)?;
+        let written = self
+            .backends
+            .get_mut(backend)
+            .ok_or(FS_E_NOT_FOUND)?
+            .write(node, end, data, now_ms)
+            .map_err(|e| e.status())?;
+        self.record_event(backend, node, generation, FS_EVT_WRITE, "");
+        Ok((written, end + u64::from(written)))
+    }
+
+    /// `SEARCH` (v10): the backing's term index, rooted at the search
+    /// root handle's subtree; rows are relative to it (`a/b/c`) — the
+    /// caller stitches its own namespace back. The index is volume-wide
+    /// and knows no sessions, so every hit passes the rules of a walk
+    /// from the root ([`Self::search_visible`]) BEFORE it counts against
+    /// `limit`. Returns (rows, flags); the flags are the protocol's own
+    /// degradation words (bit 0: the index's term budget is spent).
+    pub fn search(
+        &self,
+        brand: u64,
+        dir_handle: u64,
+        query: &str,
+        names_only: bool,
+        limit: usize,
+    ) -> Result<(Vec<crate::backend::SearchHit>, u64), u64> {
+        if self.session(brand)?.rights & R_READ == 0 {
+            return Err(FS_E_PERM);
+        }
+        let fid = self.directory_fid(brand, dir_handle)?;
+        let backend = self.backends.get(fid.backend).ok_or(FS_E_NOT_FOUND)?;
+        let root = fid.local().trim_end_matches('/');
+        let page = fs::FS_SEARCH_LIMIT_MAX as usize;
+        let mut rows = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let (hits, flags) = backend
+                .search(query, names_only, root, &mut cursor, page)
+                .map_err(|e| e.status())?;
+            let last = hits.len() < page;
+            for hit in hits {
+                if rows.len() == limit {
+                    return Ok((rows, flags));
+                }
+                let Some(rel) = hit.path.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')) else {
+                    continue;
+                };
+                if self.search_visible(brand, fid, rel)? {
+                    rows.push(crate::backend::SearchHit { path: String::from(rel), ..hit });
+                }
+            }
+            if last {
+                return Ok((rows, flags));
+            }
+        }
+    }
+
+    /// Whether the session could walk from the search root to `rel`: no
+    /// step is the fork home or an entry labeled for others, and none
+    /// is covered by a mount (the name leads to another tree there).
+    fn search_visible(&self, brand: u64, fid: &Fid, rel: &str) -> Result<bool, u64> {
+        let backend = self.backends.get(fid.backend).ok_or(FS_E_NOT_FOUND)?;
+        let bindings = self.namespace(brand)?.bindings();
+        let mut dir = fid.node;
+        let mut global = String::from(fid.global());
+        for name in split_comps(rel) {
+            if name == FORK_DIR || (global == "/" && name.contains(':')) {
+                return Ok(false);
+            }
+            global = join_path(&global, name);
+            if bindings.iter().any(|b| b.prefix == global) {
+                return Ok(false);
+            }
+            let Ok(node) = backend.lookup(dir, name) else { return Ok(false) };
+            if self.hidden(brand, fid.backend, dir, name, node) {
+                return Ok(false);
+            }
+            dir = node;
+        }
+        Ok(true)
     }
 
     // -- CREATE / REMOVE / CLOSE ----------------------------------------
@@ -3159,6 +3326,57 @@ mod tests {
         assert!(v.open(1, "/boot-file").is_ok());
         assert!(v.open(1, "/system/ld").is_err());
         assert!(v.wants_root(Some(guid)));
+    }
+
+    /// A medium leaves and another takes its backend slot: no UMOUNT may
+    /// bring the old index back, and the layers that stay keep working.
+    #[test]
+    fn a_departed_medium_leaves_the_mount_stacks() {
+        let volume = |name: &str| -> Box<dyn FsBackend> {
+            let mut fs = RamFs::new();
+            fs.create(fs.root(), name, Kind::Dir, "op", 0).unwrap();
+            Box::new(fs)
+        };
+        let mut v = Vfs::new(alloc::vec![volume("point")]);
+        v.seed("/data/sub/f", b"x", 0).unwrap();
+        let usb = v.mount_media("usb", volume("old"));
+        v.register_session(1, "alice", R_ALL);
+        let dir = |v: &mut Vfs, path: &str| v.open(1, path).unwrap().0;
+
+        // /usb: the volume under an overlay. /point: data, the medium,
+        // data/sub — the medium in the middle of the stack. /data/sub:
+        // the medium on top.
+        let (data, sub, media) = (dir(&mut v, "/data"), dir(&mut v, "/data/sub"), dir(&mut v, "/usb"));
+        v.mount(1, data, "/usb").unwrap();
+        v.mount(1, data, "/point").unwrap();
+        v.mount(1, media, "/point").unwrap();
+        v.mount(1, sub, "/point").unwrap();
+        v.mount(1, data, "/data/sub").unwrap();
+        v.mount(1, media, "/data/sub").unwrap();
+        // UMOUNT refuses while a handle is open under the point.
+        v.close(1, data).unwrap();
+        v.close(1, sub).unwrap();
+
+        v.unmount_media(usb, false).unwrap();
+        assert_eq!(v.mount_media("other", volume("secret")), usb, "the slot is reused");
+
+        // The top layer went with the medium; the one below is back.
+        let h = dir(&mut v, "/data/sub/sub");
+        v.close(1, h).unwrap();
+        v.umount(1, "/data/sub").unwrap();
+        assert_eq!(v.umount(1, "/data/sub"), Err(FS_E_NOT_FOUND));
+        let h = dir(&mut v, "/point/f");
+        v.close(1, h).unwrap();
+        v.umount(1, "/point").unwrap();
+        let h = dir(&mut v, "/point/sub");
+        v.close(1, h).unwrap();
+        v.umount(1, "/point").unwrap();
+        assert_eq!(v.umount(1, "/point"), Err(FS_E_NOT_FOUND));
+        v.umount(1, "/usb").unwrap();
+        for path in ["/usb/secret", "/point/secret", "/data/sub/secret", "/usb"] {
+            assert_eq!(v.open(1, path).err(), Some(FS_E_NOT_FOUND), "{path}");
+        }
+        assert!(v.open(1, "/data/sub/f").is_ok());
     }
 
     #[test]

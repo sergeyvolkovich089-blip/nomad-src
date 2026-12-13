@@ -11,24 +11,21 @@
 //! attribute plane at 162+, v5 the event plane at 176+, v6 the media
 //! plane at 180+, v7 the handle budget (statuses 18-19, opcode 194), v8 the
 //! utilities' media words (MEDIA_LIST 196, FSCK 198, the `fm` badge),
-//! v9 the cross-volume refusal (status 20, E_XDEV — LINK's EXDEV).
+//! v9 the cross-volume refusal (status 20, E_XDEV — LINK's EXDEV), v10
+//! the file plane's APPEND (25) and the search plane's SEARCH (200, the
+//! FS-level term index — HLFS 0.4 §13; both declared by hand in
+//! `abi/fs`, like the rest of the file plane).
 //! An older server answers a newer opcode with E_BAD_OPCODE; there is
 //! no other negotiation.
 
 /// The protocol version this schema describes.
-pub const FS_VERSION: u64 = 9;
+pub const FS_VERSION: u64 = 10;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
 /// The badge of the storage supervisor's FS sender: only it may use
 /// the whole media plane.
 pub const FS_MEDIA_BRAND: u64 = 0x646d_7366; // tag("fsmd")
-/// Stable VirtIO Block media IDs are this prefix followed by the PCI BDF.
-pub const FS_VIRTIO_MEDIA_PREFIX: u64 = (u32::from_le_bytes(*b"vblk") as u64) << 32;
-
-pub const fn is_virtio_media(id: u64) -> bool {
-    id & !0xffff == FS_VIRTIO_MEDIA_PREFIX
-}
 /// The top 16 bits of a utility's own media badge (`tag << 48 | pid`,
 /// minted by the process manager for apps whose manifest grants
 /// `media`). Such a badge may use MEDIA_LIST, FORMAT and FSCK (the

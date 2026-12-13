@@ -64,7 +64,9 @@ int uptime(struct pad *out, int argc, char **argv) {
         pad_text(out, PAD_ERROR, "usage: uptime");
         return 2;
     }
-    int64_t ticks = nomad_time_now();
+    /* U4: время с входа в ядро, а не сырой TSC — аппаратный счётчик на
+     * входе обычно не ноль, и деление давало смещение в годах. */
+    int64_t ticks = nomad_time_boot();
     int64_t frequency = nomad_time_freq();
     if (ticks < 0 || frequency <= 0) {
         pad_text(out, PAD_ERROR, "uptime: monotonic clock unavailable");

@@ -4,6 +4,7 @@
  * thread over the host kernel model. Called from the Rust test
  * `c_end_to_end`; returns 0, or the number of the failed check.
  */
+#include <errno.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -200,10 +201,20 @@ int wl_nomad_c_end_to_end(void) {
 	CHECK(15, app.frame_done == 1 && app.frame_time == 1234);
 	CHECK(16, app.released == 1);
 
+	struct wl_callback *sync = wl_display_sync(display);
+	CHECK(22, sync != NULL);
+	wl_callback_add_listener(sync, &frame_listener, &app);
+	CHECK(23, wl_display_prepare_read(display) == 0);
+	CHECK(24, wl_display_read_events(display) == 0);
+	errno = 0;
+	CHECK(25, wl_display_prepare_read(display) == -1 && errno == EAGAIN);
+	CHECK(26, wl_display_dispatch_pending(display) > 0 && app.frame_done == 2);
+
 	/* A protocol error kills the connection with the right details. */
 	wl_surface_set_buffer_scale(surface, 0);
+	errno = 0;
 	CHECK(17, wl_display_roundtrip(display) == -1);
-	CHECK(18, wl_display_get_error(display) != 0);
+	CHECK(18, errno == EPROTO && wl_display_get_error(display) == EPROTO);
 	const struct wl_interface *iface = NULL;
 	uint32_t id = 0;
 	CHECK(19, wl_display_get_protocol_error(display, &iface, &id) == WL_SURFACE_ERROR_INVALID_SCALE);

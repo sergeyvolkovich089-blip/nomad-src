@@ -7,10 +7,10 @@
 //!   hlfs-shell <image> "ls /" "..."   — разовые команды
 //!
 //! Команды: info, ls [path], stat <path>, cat <path>, hex <path> <off> <len>,
-//!           verify <path>, df, journal,
+//!           verify <path>, df, journal, index, search <термы...>,
 //!           create <path> <text|@file>, append <path> <text|@file>,
-//!           write <path> <off> <text|@file>, mkdir <path>, rm <path>,
-//!           commit, quit
+//!           write <path> <off> <text|@file>, trunc <path> <size>,
+//!           mkdir <path>, rm <path>, commit, quit
 
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
@@ -118,6 +118,27 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
         }
         "df" => df(vol),
         "journal" => journal_info(vol),
+        "index" => index_info(vol),
+        "search" => {
+            if parts.len() < 2 {
+                eprintln!("search <термы...> — конъюнкция, имена и содержимое");
+                return false;
+            }
+            search(vol, &parts[1..].join(" "))
+        }
+        "trunc" => {
+            if parts.len() < 3 {
+                eprintln!("trunc <path> <size>");
+                return false;
+            }
+            match parts[2].parse::<u64>() {
+                Ok(size) => trunc(vol, parts[1], size),
+                _ => {
+                    eprintln!("trunc: size должно быть числом");
+                    false
+                }
+            }
+        }
         "create" => {
             if parts.len() < 3 {
                 eprintln!("create <path> <text|@file>");
@@ -170,8 +191,9 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
         }
         "help" | "?" => {
             println!("команды: info | ls [path] | stat <path> | cat <path> | hex <path> <off> <len> |");
-            println!("          verify <path> | df | journal | create <path> <text|@file> |");
-            println!("          append <path> <text|@file> | write <path> <off> <text|@file> |");
+            println!("          verify <path> | df | journal | index | search <термы...> |");
+            println!("          create <path> <text|@file> | append <path> <text|@file> |");
+            println!("          write <path> <off> <text|@file> | trunc <path> <size> |");
             println!("          mkdir <path> | rm <path> | commit | quit");
             true
         }
@@ -184,7 +206,7 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
 
 fn info(vol: &mut Volume<FileDevice>) -> bool {
     let sb = &vol.sb;
-    println!("HLFS 0.2, том {} блоков ({:.1} ГиБ)", sb.vol_blocks, sb.vol_blocks as f64 / (1 << 20) as f64);
+    println!("HLFS 0.4, том {} блоков ({:.1} ГиБ)", sb.vol_blocks, sb.vol_blocks as f64 / (1 << 20) as f64);
     println!("  UUID: {}", hex16(&sb.uuid));
     println!("  AG: {} x {} блоков; журнал: {} блоков @{}", sb.ag_count, sb.ag_size, sb.journal_len, sb.journal_off);
     println!("  корень: OID {}; объектов: {}", sb.root_oid, vol.obj_table().len());
@@ -447,4 +469,55 @@ fn journal_info(vol: &mut Volume<FileDevice>) -> bool {
         vol.sb.journal_off + vol.sb.journal_len
     );
     true
+}
+
+/// `index`: снимок термового индекса (0.4, §13).
+fn index_info(vol: &mut Volume<FileDevice>) -> bool {
+    let st = vol.index_stat();
+    println!(
+        "термовый индекс: документов {}, термов {}, грязных {}",
+        st.docs, st.terms, st.dirty
+    );
+    println!(
+        "  зеркало на носителе: {}, деградация: {}",
+        if st.mirror_dirty { "отстаёт (барьер догонит)" } else { "в курсе" },
+        if st.degraded { "да — предел термов исчерпан" } else { "нет" }
+    );
+    true
+}
+
+/// `search`: конъюнкция термов по именам и содержимому (§13).
+fn search(vol: &mut Volume<FileDevice>, query: &str) -> bool {
+    match vol.search(query.as_bytes(), false, 20) {
+        Ok((hits, flags)) => {
+            if hits.is_empty() {
+                println!("ничего не найдено: {query:?}");
+            }
+            for h in &hits {
+                let kind = if h.kind == 1 { "file" } else { "dir " };
+                let path = String::from_utf8_lossy(&h.path);
+                println!("  {kind}  {path:<40} вес={:<3} {} Б", h.score, h.size);
+            }
+            if flags & hlfs::index::SEARCH_DEGRADED != 0 {
+                println!("  (индекс деградировал: предел термов тома исчерпан)");
+            }
+            true
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// `trunc`: сменить размер файла (усечение/рост, §5).
+fn trunc(vol: &mut Volume<FileDevice>, path: &str, size: u64) -> bool {
+    let oe = match vol.resolve_path(path) {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    match vol.truncate(oe.oid, size) {
+        Ok(()) => {
+            println!("усечён до {size} Б: {path}");
+            true
+        }
+        Err(e) => fail(e),
+    }
 }

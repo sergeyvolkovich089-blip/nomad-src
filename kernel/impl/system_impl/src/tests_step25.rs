@@ -266,6 +266,7 @@ fn futex_wait_with_deadline_and_timer_parks() {
         realtime: ksync::Mutex::new(None),
         oneshot: timer,
         now: mock_now,
+        boot_epoch: || 0,
         freq: mock_freq,
         cpu_stats: |_| None,
     };

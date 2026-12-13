@@ -111,6 +111,39 @@
 //! client that cannot map window caps yet (no `SYS_FRAME_INFO`)
 //! treats that reply as unsupported.
 //!
+//! ## v10 — the search plane and APPEND (2026-12-13)
+//!
+//! The disk era's own two words:
+//!
+//! ```text
+//! APPEND:  data = [op, tag, handle, 0]     caps = [payload-frame, -, -, -]
+//!          (WRITE's shape, but the SERVER anchors the offset at the
+//!           file's current end — two sessions appending one log
+//!           interleave instead of overwriting each other's cached
+//!           sizes; the disk backing's tail path makes it cheap)
+//!          reply: data = [tag, status, bytes_written, new_end]
+//! APPEND_BUF: APPEND with WRITE_BUF's frame — an 8-byte LE length
+//!          then exactly that many payload bytes (small log records
+//!          do not pad a page).
+//! SEARCH:  data = [op, tag, dir_handle, flags|limit]
+//!          (caps[0] = query frame: whitespace/NUL-separated terms,
+//!           UTF-8; caps[1] = the reply frame the rows pack into — a
+//!           raw slot Request does not model, like BATCH's completion)
+//!          (offset word: limit in the low 32 bits — 0 takes 16, the
+//!           ceiling is FS_SEARCH_LIMIT_MAX — and flags above:
+//!           FS_SEARCH_NAMES matches path tokens only)
+//!          reply: data = [tag, status, rows_bytes, flags]
+//!          (result1's bit0: FS_SEARCH_DEGRADED — the index hit its
+//!           term budget; names still answer)
+//! ```
+//!
+//! One SearchRow per hit (`/`-separated path RELATIVE to the search
+//! root handle — the caller stitches its own namespace back), ranked
+//! by the backing (name hit > content hit). A backing without an
+//! index answers `FS_E_UNSUPPORTED` — the honest missing-feature word;
+//! a v9 server answers both opcodes with `FS_E_BAD_OPCODE`, the
+//! degradation rule as always.
+//!
 //! ## Status codes are the protocol's stable contract
 //!
 //! They ride in the reply (`status = 0` on success), not in `r0`: the
@@ -128,6 +161,17 @@ pub use proto::*;
 
 /// The protocol's transfer granularity — one frame, one page.
 pub const FS_PAGE_SIZE: u64 = 4096;
+
+/// Stable VirtIO Block media IDs are this prefix followed by the PCI BDF
+/// (hand-written: the value is a shifted tag, which the nidl schema's
+/// const grammar cannot express).
+pub const FS_VIRTIO_MEDIA_PREFIX: u64 = (u32::from_le_bytes(*b"vblk") as u64) << 32;
+
+/// Whether a media id is a VirtIO Block volume (the low 16 bits carry
+/// the BDF; ids with anything else below bit 16 are other planes).
+pub const fn is_virtio_media(id: u64) -> bool {
+    id & !0xffff == FS_VIRTIO_MEDIA_PREFIX
+}
 
 /// The inline path capacity: two data slots, NUL-terminated
 /// (15 path bytes + NUL; longer paths go through [`FS_OP_OPEN_BUF`]).
@@ -187,6 +231,20 @@ pub const FS_OP_UMOUNT: u64 = 23;
 /// (`E_XDEV` across volumes — v9, `E_UNSUPPORTED` on backings without
 /// links), a directory source is `E_NOT_FILE`.
 pub const FS_OP_LINK: u64 = 24;
+/// `APPEND` (v10, 2026-12-13): WRITE's frame shape, but the server
+/// anchors the write at the file's CURRENT end — the offset the reply
+/// reports in `result1`. Concurrency is the point: a client-side
+/// `stat + write` races another appender's cached size and both write
+/// over one offset; the server resolves the anchor under its own
+/// serialization (per lane on the media data plane, on the single
+/// front thread elsewhere). Requires `R_WRITE`; the whole frame is
+/// the payload (WRITE's rule).
+pub const FS_OP_APPEND: u64 = 25;
+/// `APPEND_BUF` (v10): [`FS_OP_APPEND`] with [`FS_OP_WRITE_BUF`]'s
+/// frame — an eight-byte little-endian byte count, then exactly that
+/// many payload bytes. Small appends (a log's records) stay small;
+/// the anchor and the reply are APPEND's own.
+pub const FS_OP_APPEND_BUF: u64 = 26;
 /// `READ_WINDOW`: the mmap plane — the reply's caps[0] carries a
 /// read-only sub-window cap covering `[offset, offset+window_len)`
 /// instead of copying bytes into a frame; `0` + `VOID_CAP` is EOF.
@@ -410,6 +468,139 @@ pub const FS_OP_WATCH: u64 = 176;
 /// number; `0` reads from the subscription's birth. A drain is pure:
 /// the same cursor answers the same page (a retry is never a loss).
 pub const FS_OP_EVENTS: u64 = 178;
+
+// v10 (2026-12-13) — the search plane ---------------------------------
+// The FS-level term index's wire face: the disk backing's own answer
+// (HLFS 0.4 §13), the honest E_UNSUPPORTED elsewhere. The block opens
+// at 200: the media plane ends at 198 and the gap stays additive
+// reserve, the same discipline as the 150 block.
+
+/// `SEARCH`: the term index of the backing that `handle` lives on,
+/// rooted at the handle's subtree. caps[0] carries the query frame
+/// (UTF-8, terms separated by whitespace or NUL, ≤
+/// [`FS_SEARCH_QUERY_MAX`] bytes used), caps[1] the reply frame the
+/// [`SearchRow`] records pack into (BATCH's raw-slot rule — Request
+/// models caps[0] only). The offset word: the answer limit in the
+/// low 32 bits (`0` takes 16, above [`FS_SEARCH_LIMIT_MAX`] refuses),
+/// flags above — [`FS_SEARCH_NAMES`] matches path tokens only.
+/// Requires `R_READ` (searching is reading). The reply: `result0` =
+/// the packed rows' bytes, `result1` = flags ([`FS_SEARCH_DEGRADED`]).
+pub const FS_OP_SEARCH: u64 = 200;
+/// SEARCH's offset-word flag (bit 32): match names only — no content
+/// tokenization, the cheap row every backing could grow.
+pub const FS_SEARCH_NAMES: u64 = 1 << 32;
+/// SEARCH's answer ceiling (the offset word's low 32 bits; `0` is the
+/// protocol's own default of 16).
+pub const FS_SEARCH_LIMIT_MAX: u64 = 64;
+/// SEARCH's default answer limit (offset word zero).
+pub const FS_SEARCH_LIMIT_DEFAULT: u64 = 16;
+/// The query frame's used bytes (the frame is a page; the ask is
+/// bounded the same way a component is).
+pub const FS_SEARCH_QUERY_MAX: usize = 256;
+/// SEARCH reply flag (result1 bit 0): the index hit its term budget —
+/// names still answer, content matches may be missing (the honest
+/// degradation word, never a silent skip).
+pub const FS_SEARCH_DEGRADED: u64 = 1;
+/// The offset word whole: `None` when the limit runs past the ceiling
+/// or a flag bit outside `FS_SEARCH_NAMES` is set (fail-closed).
+pub fn search_arg(limit: u64, names_only: bool) -> Option<u64> {
+    if limit > FS_SEARCH_LIMIT_MAX {
+        return None;
+    }
+    Some(limit | if names_only { FS_SEARCH_NAMES } else { 0 })
+}
+
+/// [`search_arg`] back into (limit, names_only); a malformed word
+/// reads as the honest zero row (the server refuses it first).
+pub fn decode_search_arg(word: u64) -> (u64, bool) {
+    (word & 0xFFFF_FFFF, word & FS_SEARCH_NAMES != 0)
+}
+
+/// One search hit, as it packs into SEARCH's reply frame — a 24-byte
+/// head followed by the path bytes (relative to the search root:
+/// `a/b/c`, no leading slash). `score` is the backing's ranking (a
+/// name hit outweighs a content hit); ties break by path, and the
+/// row order in the frame IS the rank order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchRow<'a> {
+    /// The ranking weight (the backing's own scale — comparable within
+    /// one reply, never across backings).
+    pub score: u32,
+    /// `FS_KIND_FILE` or `FS_KIND_DIR`.
+    pub kind: u8,
+    /// The hit's byte size (a directory: its entry count, Stat's rule).
+    pub size: u64,
+    /// mtime, unix ms.
+    pub mtime_ms: u64,
+    /// The path relative to the search root handle.
+    pub path: &'a str,
+}
+
+impl SearchRow<'_> {
+    /// The head's own extent (everything before the path bytes).
+    pub const HEAD: usize = 24;
+
+    /// The record's encoded extent (the head plus the path).
+    pub const fn encoded_len(&self) -> usize {
+        Self::HEAD + self.path.len()
+    }
+
+    /// Encodes into `out`, answering the bytes written; `None` — the
+    /// record does not fit or the path is not a wire path (the frame's
+    /// bound, an honest refusal).
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let total = self.encoded_len();
+        if out.len() < total
+            || self.path.len() > u16::MAX as usize
+            || self.path.as_bytes().first() == Some(&b'/')
+        {
+            return None;
+        }
+        out[..4].copy_from_slice(&self.score.to_le_bytes());
+        out[4] = self.kind;
+        out[5] = 0; // reserved
+        out[6..8].copy_from_slice(&(self.path.len() as u16).to_le_bytes());
+        out[8..16].copy_from_slice(&self.size.to_le_bytes());
+        out[16..24].copy_from_slice(&self.mtime_ms.to_le_bytes());
+        out[24..total].copy_from_slice(self.path.as_bytes());
+        Some(total)
+    }
+
+    /// Decodes one record off the head of `bytes`, answering it and
+    /// its extent; `None` — the head does not fit, the length runs
+    /// past the frame, the reserved byte is set, the kind is outside
+    /// the two or the path is not UTF-8 (fail-closed, the decoder's
+    /// rule).
+    pub fn decode<'a>(bytes: &'a [u8]) -> Option<(SearchRow<'a>, usize)> {
+        if bytes.len() < Self::HEAD {
+            return None;
+        }
+        let score = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let kind = bytes[4];
+        if bytes[5] != 0 || !valid_kind(kind) {
+            return None;
+        }
+        let path_len = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+        let total = Self::HEAD + path_len;
+        if total > bytes.len() {
+            return None;
+        }
+        let path = core::str::from_utf8(&bytes[Self::HEAD..total]).ok()?;
+        if path.starts_with('/') {
+            return None;
+        }
+        Some((
+            SearchRow {
+                score,
+                kind,
+                size: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+                mtime_ms: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+                path,
+            },
+            total,
+        ))
+    }
+}
 
 /// Media opcodes. Generated in `proto.rs`, listed here for the
 /// dispatcher: every one of them needs the `FS_MEDIA_BRAND` badge.
@@ -1342,7 +1533,7 @@ impl Request {
         is_media_opcode(self.opcode) || matches!(
             self.opcode,
             FS_OP_OPEN | FS_OP_READ | FS_OP_WRITE | FS_OP_WRITE_BUF | FS_OP_CLOSE | FS_OP_OPEN_BUF
-                | FS_OP_WALK | FS_OP_STAT | FS_OP_READDIR | FS_OP_CREATE | FS_OP_REMOVE | FS_OP_MOUNT | FS_OP_UMOUNT | FS_OP_LINK
+                | FS_OP_WALK | FS_OP_STAT | FS_OP_READDIR | FS_OP_CREATE | FS_OP_REMOVE | FS_OP_MOUNT | FS_OP_UMOUNT | FS_OP_LINK | FS_OP_APPEND | FS_OP_APPEND_BUF
                 | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_BATCH
                 | FS_OP_OPENAT | FS_OP_RENAME | FS_OP_TRUNCATE | FS_OP_DUP
                 | FS_OP_FSYNC | FS_OP_STATVFS
@@ -1350,6 +1541,7 @@ impl Request {
                 | FS_OP_XGET | FS_OP_XSET | FS_OP_XLIST | FS_OP_XREMOVE
                 | FS_OP_WATCH | FS_OP_EVENTS
                 | FS_OP_BIND_DATA | FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY
+                | FS_OP_SEARCH
         )
     }
 
@@ -1363,7 +1555,8 @@ impl Request {
             return Err(FS_E_BAD_OPCODE);
         }
         match self.opcode {
-            FS_OP_READ | FS_OP_WRITE | FS_OP_WRITE_BUF | FS_OP_OPEN_BUF | FS_OP_BIND_DATA => {
+            FS_OP_READ | FS_OP_WRITE | FS_OP_WRITE_BUF | FS_OP_OPEN_BUF | FS_OP_BIND_DATA
+                | FS_OP_APPEND | FS_OP_APPEND_BUF => {
                 if self.frame_cap == VOID_CAP {
                     return Err(FS_E_BOUNDS);
                 }
@@ -1426,6 +1619,23 @@ impl Request {
             FS_OP_EVENTS | FS_OP_MOUNT | FS_OP_UMOUNT | FS_OP_LINK => {
                 if self.frame_cap == VOID_CAP {
                     return Err(FS_E_BOUNDS);
+                }
+                Ok(())
+            }
+            // v10: the search plane — the query rides caps[0] (the
+            // reply frame is caps[1], a raw slot Request does not
+            // model); the offset word is the limit|flags pair, and a
+            // limit past the ceiling or an unknown flag bit is a
+            // word-level shape failure (fail-closed).
+            FS_OP_SEARCH => {
+                if self.frame_cap == VOID_CAP {
+                    return Err(FS_E_BOUNDS);
+                }
+                let (limit, names_only) = decode_search_arg(self.offset);
+                if search_arg(limit, names_only).is_none()
+                    || self.offset & !(FS_SEARCH_NAMES | 0xFFFF_FFFF) != 0
+                {
+                    return Err(FS_E_BAD_PATH);
                 }
                 Ok(())
             }
@@ -1837,9 +2047,11 @@ mod tests {
         // with FS_E_BAD_OPCODE, which is the whole negotiation there
         // ever was. v7 (the handle budget) adds statuses 18-19 and
         // opcode 194. v9 adds status 20 (E_XDEV — LINK across volumes).
-        assert_eq!(FS_VERSION, 9);
+        // v10 adds APPEND (25) and the search plane (SEARCH 200).
+        assert_eq!(FS_VERSION, 10);
         assert_eq!((FS_E_HANDLES, FS_E_NFILE, FS_OP_SESSION_LIMITS), (18, 19, 194));
         assert_eq!(FS_E_XDEV, 20);
+        assert_eq!((FS_OP_APPEND, FS_OP_APPEND_BUF, FS_OP_SEARCH), (25, 26, 200));
         assert_eq!(
             (FS_OP_OPEN, FS_OP_READ, FS_OP_WRITE, FS_OP_CLOSE, FS_OP_OPEN_BUF),
             (1, 2, 3, 4, 5)
@@ -1888,6 +2100,61 @@ mod tests {
         assert_eq!((FS_OP_WATCH, FS_OP_EVENTS), (176, 178));
         // musl's UTIME_OMIT, verbatim on the wire.
         assert_eq!(FS_UTIME_OMIT, (1 << 30) - 2);
+    }
+
+    #[test]
+    fn the_search_rows_round_trip() {
+        let row = SearchRow {
+            score: 24,
+            kind: FS_KIND_FILE,
+            size: 4096,
+            mtime_ms: 1_764_000_000_000,
+            path: "docs/readme.txt",
+        };
+        let mut buf = [0u8; 64];
+        let n = row.encode_into(&mut buf).expect("fits");
+        assert_eq!(n, SearchRow::HEAD + "docs/readme.txt".len());
+        let (back, used) = SearchRow::decode(&buf[..n]).expect("decodes");
+        assert_eq!((back, used), (row, n));
+
+        // Аbsolute paths are not the wire's shape (the caller stitches
+        // its own root); a short buffer is an honest refusal.
+        let abs = SearchRow { path: "/etc", ..row };
+        assert!(abs.encode_into(&mut buf).is_none());
+        assert!(row.encode_into(&mut [0u8; 8]).is_none());
+        // Fail-closed: a set reserved byte or a lying length refuses.
+        let mut bad = [0u8; 64];
+        row.encode_into(&mut bad).unwrap();
+        bad[5] = 1;
+        assert!(SearchRow::decode(&bad).is_none());
+        bad[5] = 0;
+        bad[6] = 0xFF;
+        bad[7] = 0xFF;
+        assert!(SearchRow::decode(&bad).is_none());
+    }
+
+    #[test]
+    fn the_search_words_validate() {
+        // The limit|flags pair: honest packing, ceiling refusal.
+        assert_eq!(search_arg(0, false), Some(0));
+        assert_eq!(search_arg(16, true), Some(16 | FS_SEARCH_NAMES));
+        assert_eq!(decode_search_arg(16 | FS_SEARCH_NAMES), (16, true));
+        assert_eq!(search_arg(FS_SEARCH_LIMIT_MAX, false), Some(FS_SEARCH_LIMIT_MAX));
+        assert_eq!(search_arg(FS_SEARCH_LIMIT_MAX + 1, false), None);
+
+        let shape = |opcode: u64, handle: u64, offset: u64, frame: u64| {
+            let mut caps = [frame, VOID_CAP, VOID_CAP, VOID_CAP];
+            Request::decode(&[opcode, 1, handle, offset], &caps).validate()
+        };
+        let frame = 0x10;
+        assert_eq!(shape(FS_OP_SEARCH, 0, 8, frame), Ok(()));
+        assert_eq!(shape(FS_OP_SEARCH, 0, 8 | FS_SEARCH_NAMES, frame), Ok(()));
+        assert_eq!(shape(FS_OP_SEARCH, 0, 8, VOID_CAP), Err(FS_E_BOUNDS));
+        assert_eq!(shape(FS_OP_SEARCH, 0, 65, frame), Err(FS_E_BAD_PATH));
+        assert_eq!(shape(FS_OP_SEARCH, 0, 8 | 1 << 33, frame), Err(FS_E_BAD_PATH));
+        // APPEND: WRITE's own frame rule.
+        assert_eq!(shape(FS_OP_APPEND, 3, 0, frame), Ok(()));
+        assert_eq!(shape(FS_OP_APPEND, 3, 0, VOID_CAP), Err(FS_E_BOUNDS));
     }
 
     #[test]

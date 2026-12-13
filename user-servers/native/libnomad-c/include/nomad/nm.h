@@ -95,6 +95,7 @@ struct nm_session {
     uint64_t ring;  /* the owned frame backing the shared ring */
     uint64_t ring_va;
     uint64_t seq;
+    int broken;     /* a transport error desynchronized the ring: refuse */
 };
 
 /* How a request's cap travels (per slot). */
@@ -106,14 +107,30 @@ struct nm_session {
  * ring_va (two pages). 0, or -1. */
 int nm_session_open(struct nm_session *s, uint64_t door, uint64_t ring_va);
 
+/* Same as [`nm_session_open`], bounded: the whole handshake (CONNECT,
+ * ACCEPT, CONNECT_REPLY) is retried only until the absolute `deadline`
+ * (nm_deadline_ms), so a silent server cannot hold the caller. */
+int nm_session_open_deadline(struct nm_session *s, uint64_t door, uint64_t ring_va, uint64_t deadline);
+
 /* Disconnects and frees local resources. The caller still owns the door. */
 void nm_session_close(struct nm_session *s);
 
 /* One call: data[4] out, caps[4] (NM_VOID_CAP-padded) with their modes,
  * reply[4] back (the server's data words). 0, or -1 on a transport
- * failure. Reply caps beyond `reply_cap` (may be NULL) are dropped. */
+ * failure. Reply caps beyond `reply_cap` (may be NULL) are dropped.
+ * A send failure is rolled back when the server cannot have seen the
+ * request (the slot is unpublished, the caps stay the caller's); a
+ * failure the server could half-see marks the session unusable — every
+ * further call on it refuses without touching the ring. */
 int nm_session_call(struct nm_session *s, const uint64_t data[4], const uint64_t caps[4], const int modes[4],
                     uint64_t reply[4], uint64_t *reply_cap);
+
+/* Same as [`nm_session_call`], bounded: the doorbell and the reply wait
+ * are retried only until the absolute `deadline` (nm_deadline_ms). A
+ * timeout leaves the session unusable (a late reply must not answer a
+ * later call) — close it and reconnect. */
+int nm_session_call_deadline(struct nm_session *s, const uint64_t data[4], const uint64_t caps[4],
+                             const int modes[4], uint64_t reply[4], uint64_t *reply_cap, uint64_t deadline);
 
 /* --- SRV.Exec, the process manager (the "psrv" door) ------------------- *
  * Every app is born with the door; abi/permabi/src/lib.rs has the words.
@@ -149,14 +166,18 @@ struct nm_input_event;
 
 struct nm_seat {
     struct nm_session owner;
-    uint64_t ring_va; /* the client event ring (order 4) */
+    uint64_t ring;     /* the client event ring's frame (owned), 0 when none */
+    uint64_t ring_va;  /* the client event ring (order 4) */
     uint64_t capacity;
-    uint64_t wake;    /* the wake lane's receiver (owned), 0 when none */
+    uint64_t wake;     /* the wake lane's receiver (owned), 0 when none */
 };
 
 /* Takes seat0: SEAT_ASSIGN through the admin door (moving one owner
  * cap), then OPEN_SEAT through the other owner door with a fresh ring
- * mapped at ring_va. 0, or the failing step's negative number. */
+ * mapped at ring_va. The temporary admin session closes on every
+ * path; a failed subscription frees its own ring and session, so a
+ * retry works on the same addresses. 0, or the failing step's
+ * negative number. */
 int nm_seat_open(struct nm_seat *seat, uint64_t admin_door, uint64_t owner_assign, uint64_t owner_door,
                  uint64_t session_va, uint64_t ring_va);
 

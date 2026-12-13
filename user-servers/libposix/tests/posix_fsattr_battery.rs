@@ -78,6 +78,10 @@ impl Vfs for FakeVfs {
         self.server.write(BRAND, handle, offset, data, WRITTEN).map_err(VfsError::Fs)
     }
 
+    fn append(&mut self, handle: u64, data: &[u8]) -> Result<(u32, u64), VfsError> {
+        self.server.append(BRAND, handle, data, WRITTEN).map_err(VfsError::Fs)
+    }
+
     fn close(&mut self, handle: u64) -> Result<(), VfsError> {
         self.server.close(BRAND, handle).map_err(VfsError::Fs)
     }

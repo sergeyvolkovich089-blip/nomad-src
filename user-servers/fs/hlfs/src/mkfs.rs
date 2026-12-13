@@ -13,6 +13,7 @@ use crate::format::head::{Extent, Head, Hlp1Block, MiniHead};
 use crate::format::objects::{Hlt1Leaf, ObjEntry};
 use crate::format::superblock::{journal_sb::JournalSb, Superblock};
 use crate::allocator::{Allocator, Place};
+use crate::index::TermIndex;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -221,18 +222,45 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
     }
     dir_entries.sort_by(|a, b| (a.hash, &a.name).cmp(&(b.hash, &b.name)));
 
-    // ---- объекты 2..4: мини-головы в одном HLP1 ------------------------------
+    // ---- индекс (0.4, §13): сеяние имён встроенных файлов ----------------
+    // Зеркало — объект OID 5. Сеются имена (содержимое — лениво: первый
+    // барьер токенизирует и перепишет зеркало). Сериализация ≤ RESIDENT_MAX
+    // — полная голова с resident-данными; больше (не бывает с именами
+    // ≤ HLT1_ENTRIES файлов) — мини-голова с пустым зеркалом, первое
+    // монтирование перестроит.
+    let mut seed_index = TermIndex::new();
+    for p in &planned {
+        seed_index.note_create(p.oid, OID_ROOT, p.name.as_bytes(), KIND_FILE as u8, &[]);
+    }
+    let seed = seed_index.serialize(&[]).unwrap_or_default();
+    let index_resident = seed.len() <= RESIDENT_MAX;
+    let index_head_lba = if index_resident {
+        Some(alloc.alloc_head(root_hint)?)
+    } else {
+        None
+    };
+
+    // ---- объекты 2..4 (+ 5 при пустом зеркале): мини-головы в одном HLP1 --
     let sys_head = |oid: u64| Head::new_file(oid, 1);
     let mut mini_slots: Vec<MiniHead> = Vec::new();
-    for (i, oid) in [OID_DEFECTS, OID_TYPES, OID_KEYS].iter().enumerate() {
+    let sys_oids = [OID_DEFECTS, OID_TYPES, OID_KEYS];
+    for (i, oid) in sys_oids.iter().enumerate() {
         let h = sys_head(*oid);
         let mut m = MiniHead::from_head(&h, i as u8)?;
         m.self_block_lba = hlp1_lba;
         mini_slots.push(m);
     }
+    if !index_resident {
+        let mut h = sys_head(OID_INDEX);
+        h.size = 0;
+        let mut m = MiniHead::from_head(&h, 3)?;
+        m.self_block_lba = hlp1_lba;
+        mini_slots.push(m);
+    }
+    let bitmap = if index_resident { 0b0111u32 } else { 0b1111u32 };
     let hlp1 = Hlp1Block {
         self_lba: hlp1_lba,
-        bitmap: 0b0111, // слоты 0..2
+        bitmap,
         slots: mini_slots,
     };
 
@@ -244,7 +272,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
         gen: 1,
         kind: KIND_DIR as u8,
     });
-    for (i, oid) in [OID_DEFECTS, OID_TYPES, OID_KEYS].iter().enumerate() {
+    for (i, oid) in sys_oids.iter().enumerate() {
         entries.push(ObjEntry {
             oid: *oid,
             lba: hlp1_lba | i as u64,
@@ -252,6 +280,14 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
             kind: KIND_FILE as u8,
         });
     }
+    // Зеркало индекса (OID 5): полная голова с сеяной сериализацией
+    // или мини-голова (слот 3) с пустым зеркалом.
+    entries.push(ObjEntry {
+        oid: OID_INDEX,
+        lba: index_head_lba.unwrap_or(hlp1_lba | 3),
+        gen: 1,
+        kind: KIND_FILE as u8,
+    });
     for p in &planned {
         entries.push(ObjEntry {
             oid: p.oid,
@@ -358,6 +394,21 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
     let mut rbuf = [0u8; BLK];
     root.pack_into(&mut rbuf);
     dev.write_block(root_head_lba, &rbuf, false)?;
+
+    // Зеркало индекса: полная голова с сеяной сериализацией (§13).
+    if let Some(lba) = index_head_lba {
+        let mut ih = Head::new_file(OID_INDEX, 1);
+        ih.self_lba = lba;
+        ih.flags = HEAD_RESIDENT;
+        ih.size = seed.len() as u64;
+        ih.cap = cap;
+        ih.mtime = opts.time_ns;
+        ih.ctime = opts.time_ns;
+        ih.resident[..seed.len()].copy_from_slice(&seed);
+        let mut ibuf = [0u8; BLK];
+        ih.pack_into(&mut ibuf);
+        dev.write_block(lba, &ibuf, false)?;
+    }
 
     // Блок мини-голов.
     let mut mbuf = [0u8; BLK];

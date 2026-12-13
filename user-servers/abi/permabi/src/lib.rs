@@ -526,6 +526,9 @@ pub const fn media_app_brand(pid: u64) -> u64 {
 /// reads the `dv` tag (`devabi::DEV_VIEWER_TAG`) and refuses every
 /// acting word.
 pub const SERVICE_DEVICES: &str = "devices";
+/// The session compositor's public Wayland endpoint.
+pub const SERVICE_WAYLAND: &str = "wayland";
+pub const PM_WAYLAND_BRAND: u64 = u32::from_le_bytes(*b"wayl") as u64;
 /// The brand of the SRV.Dev door Init grants the manager for `devices`.
 pub const PM_DEVICES_BRAND: u64 = u32::from_le_bytes(*b"dvpm") as u64;
 
@@ -562,6 +565,8 @@ pub const RIGHT_AUTH: u64 = 8;
 pub const RIGHT_MEDIA: u64 = 16;
 /// The dictionary's bit for `devices`.
 pub const RIGHT_DEVICES: u64 = 32;
+pub const RIGHT_WAYLAND: u64 = 64;
+pub const SERVICE_COUNT: usize = 7;
 
 /// The cap slot of a service's conveyance in the `LAUNCH` request
 /// (`fs` rides caps[0] — the reads' own authority; the two optional
@@ -585,6 +590,7 @@ pub fn service_right(service: &str) -> Option<u64> {
         SERVICE_AUTH => Some(RIGHT_AUTH),
         SERVICE_MEDIA => Some(RIGHT_MEDIA),
         SERVICE_DEVICES => Some(RIGHT_DEVICES),
+        SERVICE_WAYLAND => Some(RIGHT_WAYLAND),
         _ => None,
     }
 }

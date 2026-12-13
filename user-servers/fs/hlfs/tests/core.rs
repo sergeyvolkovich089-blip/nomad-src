@@ -390,8 +390,8 @@ fn fsck_level0_healthy_and_deep() {
     // Чистый том — отчёт без проблем.
     let rep = fsck_level0(dev.clone(), false);
     assert!(rep.healthy(), "issues: {:?}", rep.issues);
-    assert_eq!(rep.objects, 6); // 1..4 + 2 файла
-    assert_eq!(rep.heads_ok, 6);
+    assert_eq!(rep.objects, 7); // 1..4, индекс (5) + 2 файла
+    assert_eq!(rep.heads_ok, 7);
     assert_eq!(rep.dirs_ok, 1);
 
     // Deep: все 123 страницы целы.
@@ -445,13 +445,18 @@ fn golden_bytes() {
     dev.read_block(sb.obj_root, &mut buf).unwrap();
     assert_eq!(&buf[0..4], b"HLT1");
     let count = hlfs::format::get_u32(&buf, 24);
-    assert_eq!(count, 5); // 1..4 + readme
+    assert_eq!(count, 6); // 1..4, индекс (5) + readme
     for i in 0..count as usize {
         let off = 32 + i * 24;
         let oid = hlfs::format::get_u64(&buf, off);
         let lba = hlfs::format::get_u64(&buf, off + 8);
         if (2..=4).contains(&oid) {
             assert_eq!(lba & 0xF, oid - 2); // слот мини-головы
+        }
+        if oid == OID_INDEX {
+            // Сеянное зеркало мало — полная голова (16-выровненная);
+            // пустое жило бы в слоте 3 блока HLP1.
+            assert_eq!(lba & 0xF, 0);
         }
         if i > 0 {
             let prev = hlfs::format::get_u64(&buf, 32 + (i - 1) * 24);

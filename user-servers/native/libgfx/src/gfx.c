@@ -50,17 +50,36 @@ void gfx_vline(struct gfx_surface *s, int x, int y, int h, int thick, uint32_t r
     gfx_fill(s, (struct gfx_rect){x, y, thick, h}, rgb);
 }
 
+/* One frame edge as a pre-clipped fill: the geometry is computed in
+ * long and narrowed to int only after the surface clip — r.x + r.w or
+ * 2 * thick in int overflows at boundary values. */
+static void fill_edge(struct gfx_surface *s, long x, long y, long w, long h, uint32_t rgb) {
+    long x1 = x + w, y1 = y + h;
+    if (x < 0)
+        x = 0;
+    if (y < 0)
+        y = 0;
+    if (x1 > s->width)
+        x1 = s->width;
+    if (y1 > s->height)
+        y1 = s->height;
+    if (x >= x1 || y >= y1)
+        return;
+    gfx_fill(s, (struct gfx_rect){(int)x, (int)y, (int)(x1 - x), (int)(y1 - y)}, rgb);
+}
+
 void gfx_frame(struct gfx_surface *s, struct gfx_rect r, int thick, uint32_t rgb) {
     if (thick <= 0 || r.w <= 0 || r.h <= 0)
         return;
-    if (2 * thick >= r.w || 2 * thick >= r.h) {
+    long t = thick, x = r.x, y = r.y, w = r.w, h = r.h;
+    if (2 * t >= w || 2 * t >= h) {
         gfx_fill(s, r, rgb);
         return;
     }
-    gfx_hline(s, r.x, r.y, r.w, thick, rgb);
-    gfx_hline(s, r.x, r.y + r.h - thick, r.w, thick, rgb);
-    gfx_vline(s, r.x, r.y + thick, r.h - 2 * thick, thick, rgb);
-    gfx_vline(s, r.x + r.w - thick, r.y + thick, r.h - 2 * thick, thick, rgb);
+    fill_edge(s, x, y, w, t, rgb);                     /* top */
+    fill_edge(s, x, y + h - t, w, t, rgb);             /* bottom */
+    fill_edge(s, x, y + t, t, h - 2 * t, rgb);         /* left */
+    fill_edge(s, x + w - t, y + t, t, h - 2 * t, rgb); /* right */
 }
 
 const uint8_t *gfx_glyph(uint32_t cp) {
@@ -122,7 +141,7 @@ size_t gfx_utf8_cells(const char *s, size_t n) {
     return cells;
 }
 
-static void draw_glyph(struct gfx_surface *s, int x, int y, const uint8_t *g, uint32_t fg, uint32_t bg) {
+static void draw_glyph(struct gfx_surface *s, int x, int y, const uint8_t *g, uint32_t fg, uint32_t bg, int max_x) {
     uint32_t pf = gfx_pixel(s, fg), pb = gfx_pixel(s, bg);
     bool opaque = bg != GFX_TRANSPARENT;
     for (int row = 0; row < GFX_CELL_H; row++) {
@@ -132,7 +151,7 @@ static void draw_glyph(struct gfx_surface *s, int x, int y, const uint8_t *g, ui
         uint32_t *line = s->base + (size_t)py * s->pitch;
         for (int col = 0; col < GFX_CELL_W; col++) {
             int px = x + col;
-            if (px < 0 || px >= s->width)
+            if (px < 0 || px >= s->width || px >= max_x)
                 continue;
             if (g[row] & (0x80u >> col))
                 line[px] = pf;
@@ -146,12 +165,15 @@ int gfx_text(struct gfx_surface *s, int x, int y, const char *utf8, size_t n, ui
              int max_x) {
     const char *p = utf8, *end = utf8 + n;
     int start = x;
-    while (p < end && x + GFX_CELL_W <= max_x) {
+    /* A glyph that starts before max_x is drawn - cut at max_x, the
+     * boundary's own pixels stay as they were; a glyph that would
+     * start at or past it stops the line. */
+    while (p < end && x < max_x) {
         uint32_t cp = gfx_utf8_next(&p, end);
         const uint8_t *g = gfx_glyph(cp);
         if (!g)
             g = gfx_glyph('?');
-        draw_glyph(s, x, y, g, fg, bg);
+        draw_glyph(s, x, y, g, fg, bg, max_x);
         x += GFX_CELL_W;
     }
     return x - start;

@@ -24,21 +24,23 @@ static void kick(void *ctx) {
     (void)nomad_ipc_try_send(c->door, NOMAD_CAP_REF, NM_PAD_OP_EVENT_KICK);
 }
 
-/* The ring is full: sleep until the console moves tail (its ROOM_WORD
- * wakes us), at most STALL_MS of silence. */
-static bool wait_room(void *ctx) {
+/* The ring is full at `stalled_tail` — the tail the failed write saw.
+ * Sleep until the console moves tail past it (its ROOM_WORD wakes us)
+ * or STALL_MS of silence passes. A drain that happened between the
+ * write's failure and this call is caught here: the tail is compared
+ * against the stalled position, never re-read at entry. */
+static bool wait_room(void *ctx, uint64_t stalled_tail) {
     struct console *c = ctx;
     const uint64_t *tailp = (const uint64_t *)(c->ring.base + 24);
-    uint64_t before = __atomic_load_n(tailp, __ATOMIC_ACQUIRE);
     uint64_t deadline = nm_deadline_ms(STALL_MS);
     for (;;) {
         /* Flag first, then look: a drain between the two is seen here,
          * a drain after sends ROOM_WORD. */
-        if (pad_ring_want_room(&c->ring) != before)
+        if (pad_ring_want_room(&c->ring) != stalled_tail)
             return true;
         uint64_t bits = nm_waiter_wait(&c->waiter, deadline);
         (void)nm_drain(c->reply);
-        if (__atomic_load_n(tailp, __ATOMIC_ACQUIRE) != before)
+        if (__atomic_load_n(tailp, __ATOMIC_ACQUIRE) != stalled_tail)
             return true;
         if (bits & NM_WAIT_TIMEOUT)
             return false;
@@ -65,8 +67,12 @@ int pad_console_open(struct pad *p, uint64_t ring_va) {
         goto out;
     uint64_t caps[2] = {0};
     int64_t capacity = nomad_ipc_recv_buf((uint64_t)reply, NOMAD_CAP_OWNED, (uint64_t)(uintptr_t)caps, 2, &badge);
-    if (capacity < 0 || caps[0] != 1)
+    if (capacity < 0 || caps[0] != 1) {
+        /* The ring frame arrived with a refused OPEN: it is ours. */
+        if (caps[0] >= 1 && caps[1] != 0 && caps[1] != NM_VOID_CAP)
+            (void)nomad_cap_destroy(caps[1]);
         goto out;
+    }
     int64_t mapped = nm_map(caps[1], 0, ring_va, NOMAD_MAP_CACHE_DEFAULT);
     /* The mapping holds its own reference. */
     (void)nomad_cap_destroy(caps[1]);
@@ -78,7 +84,12 @@ int pad_console_open(struct pad *p, uint64_t ring_va) {
         goto out;
     }
     console = (struct console){.door = e->handle, .reply = (uint64_t)reply, .ring = ring};
-    if (nm_waiter_init(&console.waiter) != 0 || nm_waiter_watch(&console.waiter, (uint64_t)reply, 1, 1) < 0) {
+    if (nm_waiter_init(&console.waiter) != 0) {
+        nm_unmap(ring_va, RING_BYTES);
+        goto out;
+    }
+    if (nm_waiter_watch(&console.waiter, (uint64_t)reply, 1, 1) < 0) {
+        (void)nomad_cap_destroy_owned(console.waiter.sync);
         nm_unmap(ring_va, RING_BYTES);
         goto out;
     }
@@ -92,7 +103,15 @@ out:
 }
 
 void pad_console_close(struct pad *p) {
-    if (p->backend != PAD_BACKEND_WIRE)
+    if (p->backend != PAD_BACKEND_WIRE || console.reply == 0)
         return;
     (void)nomad_ipc_try_send(console.door, NOMAD_CAP_REF, NM_PAD_OP_CLOSE);
+    /* This side's own resources go back: the waiter's sleep handle,
+     * the room lane and the ring mapping (the door is the tranche's
+     * borrowed reference, not ours to destroy). */
+    (void)nomad_cap_destroy_owned(console.waiter.sync);
+    (void)nomad_ipc_channel_close(console.reply, NOMAD_CAP_OWNED);
+    (void)nomad_cap_destroy_owned(console.reply);
+    nm_unmap((uint64_t)(uintptr_t)console.ring.base, RING_BYTES);
+    console = (struct console){0};
 }

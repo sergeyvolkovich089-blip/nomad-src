@@ -127,7 +127,12 @@ impl<L: Link> Server<L> {
     /// A server with a fresh listening channel.
     pub fn new(mut link: L) -> Result<Self, ServerError> {
         let listener = link.create_channel()?;
-        Ok(Server {
+        Ok(Self::with_listener(link, listener))
+    }
+
+    /// Uses a listening channel installed by the process launcher.
+    pub fn with_listener(link: L, listener: Cap) -> Self {
+        Server {
             link,
             listener,
             clients: BTreeMap::new(),
@@ -138,7 +143,7 @@ impl<L: Link> Server<L> {
             serial: 0,
             max_clients: 1024,
             filter: None,
-        })
+        }
     }
 
     /// Mints a public door: hand it to processes that may connect (the

@@ -1037,6 +1037,7 @@ mod tests {
                 media_door: 0,
                 net_door: 0,
                 devices_door: 0,
+                wayland_door: 0,
             },
             gate: gate(),
         }
@@ -1278,7 +1279,7 @@ mod tests {
                 tag: 6,
                 arg: 7,
                 arg2: 9,
-                caps: [0x40, 0x51, 0, 0],
+                caps: [0x40, 0x51, 0x62, 0x73],
             },
             0xAA,
         );
@@ -1370,6 +1371,7 @@ mod tests {
                 media_door: 0,
                 net_door: 0,
                 devices_door: 0,
+                wayland_door: 0,
             },
             gate: &off,
         };
@@ -1524,7 +1526,7 @@ mod tests {
                 tag: 6,
                 arg: 7,
                 arg2: 9,
-                caps: [0x40, 0x51, 0, 0],
+                caps: [0x40, 0x51, 0x62, 0x73],
             },
             0xAA,
         )
@@ -1694,7 +1696,7 @@ mod tests {
             tag: 1,
             arg: 7,
             arg2: 9,
-            caps: [permabi::VOID_CAP, 0x51, 0, 0],
+            caps: [permabi::VOID_CAP, 0x51, 0x62, 0x73],
         };
         assert_eq!(
             serve(&mut perm, &mut seam, bare, 0xAA).status,

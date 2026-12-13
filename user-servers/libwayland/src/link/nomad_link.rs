@@ -75,6 +75,8 @@ pub struct NomadLink {
     /// The sleep handle timed receives park on, and the channel it is
     /// bound to (`IPC_CHANNEL_NOTIFY`); made on the first timed wait.
     waiter: Option<(CapHandle, Cap)>,
+    /// The receiver and its separate mint authority for a boot channel.
+    listener_mint: Option<(Cap, Cap)>,
 }
 
 /// `CAP_INFO` status bit where a frame range's page count starts.
@@ -117,7 +119,13 @@ impl NomadLink {
     }
 
     pub fn new(pool: Cap, aspace: Cap, arena: VaArena) -> Self {
-        NomadLink { pool, aspace, arena, channel_capacity: 256, waiter: None }
+        NomadLink { pool, aspace, arena, channel_capacity: 256, waiter: None, listener_mint: None }
+    }
+
+    /// Associates a boot listener with the mint authority for the same channel.
+    pub fn with_listener_mint(mut self, listener: Cap, mint: Cap) -> Self {
+        self.listener_mint = Some((listener, mint));
+        self
     }
 }
 
@@ -195,8 +203,12 @@ impl Link for NomadLink {
     }
 
     fn mint_sender(&mut self, chan: Cap, badge: u64) -> Result<Cap, LinkError> {
+        let source = match self.listener_mint {
+            Some((listener, mint)) if listener == chan => mint,
+            _ => chan,
+        };
         let rights = Rights::WRITE.union(Rights::TRANSFER);
-        ok(cap::cap_mint(chan.handle(), chan.kind(), rights, badge as usize)).map(Cap::reference)
+        ok(cap::cap_mint(source.handle(), source.kind(), rights, badge as usize)).map(Cap::reference)
     }
 
     fn alloc_frame(&mut self, order: usize) -> Result<Cap, LinkError> {

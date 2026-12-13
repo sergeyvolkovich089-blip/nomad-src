@@ -363,10 +363,13 @@ static void child_env(struct shell *s, const char *envp[ENV_WORDS], char wd[NSH_
 static int run_compat(struct shell *s, const char *path, char *const argv[]) {
     struct gfx_surface shell_surface = s->sc->back;
     uint32_t *pixels = malloc((size_t)shell_surface.width * (size_t)shell_surface.height * sizeof *pixels);
-    if (!pixels)
+    if (!pixels) {
+        pad_text(&s->pad, PAD_ERROR, "nsh: no memory for the terminal screen");
         return 1;
+    }
     struct lw_terminal *term = lw_terminal_create(&s->sc->back, ++session_badge);
     if (!term) {
+        pad_text(&s->pad, PAD_ERROR, "nsh: no resources for a terminal session");
         free(pixels);
         return 1;
     }
@@ -522,7 +525,8 @@ static int run_native(struct shell *s, const char *path, char *const argv[]) {
 /* nsh's hook. A bare name is looked up in the shell's search list (the
  * path builtin; /system/binaries by default); a name with '/' is a path
  * from the working directory. "!name" runs a ported program in
- * the compat window (SHELL.md §6), and nethack is one by name. */
+ * the terminal window (SHELL.md §6). The bundled fullscreen tools use
+ * that window even when launched without '!'. */
 static int run_external(void *ctx, struct nsh *sh, const struct nsh_pipeline *p) {
     struct shell *s = ctx;
     if (p->stages != 1) {
@@ -548,6 +552,11 @@ static int run_external(void *ctx, struct nsh *sh, const struct nsh_pipeline *p)
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
         return -1;
+    if (!strcmp(path, "/apps/jove/jove") ||
+        !strcmp(path, "/system/binaries/visuedit") ||
+        !strcmp(path, "/system/binaries/policyedit") ||
+        !strcmp(path, "/system/binaries/vistaskmgr"))
+        compat = true;
     argv[0] = typed;
     return compat ? run_compat(s, path, argv) : run_native(s, path, argv);
 }

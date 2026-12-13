@@ -1,10 +1,12 @@
 # HLFS → srv-fs: план интеграции (M1)
 
-Статус: hlfs 0.2.0 перенесена в воркспейс userspace (`fs/hlfs` — ядро,
-`tools/hlfs-tools` — CLI; спека — `HLFS-spec-0.2.md`, состояние кода — M0+M2:
-WAL, аллокатор AG, write-путь create/write/remove/commit с COW, fsck L0/L2,
+Статус: hlfs 0.4.0 перенесена в воркспейс userspace (`fs/hlfs` — ядро,
+`tools/hlfs-tools` — CLI; спека — `HLFS-spec-0.2.md` §0.4, состояние кода —
+M0+M2 + термовый индекс и truncate (2026-12-13): WAL, аллокатор AG,
+write-путь create/write/remove/rename/truncate/commit с COW, fsck L0/L2,
+термовый индекс §13 (поиск по имени и содержимому, зеркало OID 5),
 CrashDevice). HLC1-кластеры с TLV и версии `;N` — ещё не реализованы
-(честные `Unsupported`). Дата: 2026-11-11.
+(честные `Unsupported`). Дата: 2026-12-13.
 
 ## 1. Три шва (spec §3.1 → существующий код)
 
@@ -37,7 +39,9 @@ x86_64-unknown-none ядро собирается как no_std).
 | `write` | `Volume::write` | COW внутри hlfs; resident↔extent автоматически |
 | `create(dir, name, kind)` | `ops::create` | **нужен рефакторинг сигнатуры path→(dir_oid, name); mkdir отсутствует — добавить `Head::new_dir`** |
 | `remove` | `ops::remove` | тот же рефакторинг |
-| `truncate`/`rename` | — | дефолтные отказы трейта до ЗВ-6 |
+| `truncate(node, size)` | `Volume::truncate` (0.4, §5) | усечение/рост одной транзакцией; граничный кластер — COW, рост — дырой |
+| `rename` | `Volume::rename_in` | одна транзакция, gen переносимого не растёт |
+| `search(query, names_only, limit)` | `Volume::search` (0.4, §13) | пути от корня тома; ядро srv-fs срезает до поддерева поиска |
 | `statvfs()` | `Volume::df()` | `DfStat` → `StatVfs` |
 | время | `set_time()` | now_ms → нс от якоря 1601 (+11644473600000 мс сдвиг, ×10⁶) |
 

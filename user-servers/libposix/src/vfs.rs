@@ -106,6 +106,18 @@ pub trait Vfs {
     /// zero-fills); the count written.
     fn write(&mut self, handle: u64, offset: u64, data: &[u8]) -> Result<u32, VfsError>;
 
+    /// `APPEND` (v10): WRITE at the SERVER-anchored file end — two
+    /// descriptors (or processes) appending one log interleave instead
+    /// of racing each other's cached sizes. Returns (written, new_end).
+    /// The default is the old client-side anchor (stat + write at the
+    /// live end) — honest for older servers and the test seams;
+    /// [`RealVfs`](crate::RealVfs) rides the server's own word.
+    fn append(&mut self, handle: u64, data: &[u8]) -> Result<(u32, u64), VfsError> {
+        let st = self.stat(handle)?;
+        let n = self.write(handle, st.size, data)?;
+        Ok((n, st.size + u64::from(n)))
+    }
+
     /// `CLOSE`: retire the handle (the server-side fid dies).
     fn close(&mut self, handle: u64) -> Result<(), VfsError>;
 
