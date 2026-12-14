@@ -979,6 +979,42 @@ fn the_task_and_environ_words() {
     p.close(fd).unwrap();
 }
 
+/// The directories of `/dev` and `/proc` behave as directories: paged,
+/// rewound, the same record by path and by descriptor.
+#[test]
+fn a_synthetic_directory_is_a_directory() {
+    let (mut p, _, _) = posix();
+    p.refresh_dev().unwrap();
+    for dir in ["/dev", "/dev/device", "/dev/device/1af4", "/proc", "/proc/self"] {
+        let want: Vec<String> = p.listdir(dir).unwrap().into_iter().map(|e| e.name).collect();
+        let fd = p.open(dir, O_RDONLY).unwrap();
+        for _ in 0..2 {
+            let mut got = Vec::new();
+            loop {
+                let mut buf = [0u8; 64];
+                let n = p.getdents(fd, &mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend(
+                    mimoza_libposix::stat::DirentIter::new(&buf[..n]).map(|(name, ..)| name.to_string()),
+                );
+            }
+            assert_eq!(got, want, "{dir}");
+            p.lseek(fd, 0, SEEK_SET).unwrap();
+        }
+        let (mut a, mut b) = (Stat::zeroed(), Stat::zeroed());
+        p.stat(dir, &mut a).unwrap();
+        p.fstat(fd, &mut b).unwrap();
+        assert_eq!((a.st_mode, a.st_ino, a.st_size), (b.st_mode, b.st_ino, b.st_size), "{dir}");
+        assert_eq!(p.read(fd, &mut [0u8; 4]), Err(Errno::IsDir));
+        assert_eq!(p.isatty(fd), Err(Errno::NoTTY));
+        p.close(fd).unwrap();
+    }
+    assert_eq!(p.chdir("/dev/device/ffff"), Err(Errno::NoEnt));
+    assert_eq!(p.listdir("/proc/7").err(), Some(Errno::NoEnt));
+}
+
 /// The router's chdir word: cd into the synthetic tree, the cwd
 /// rides home, the file words resolve from it.
 #[test]

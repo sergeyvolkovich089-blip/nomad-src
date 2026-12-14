@@ -6,6 +6,7 @@
  * asynchronous delivery, lazy memory and stack commits, and SSE
  * across a returning breakpoint handler.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <nomad.h>
@@ -317,6 +318,22 @@ extern int posix_fcntl(int fd, int cmd, int arg);
 struct smoke_pollfd { int fd; short events, revents; };
 extern int posix_poll(struct smoke_pollfd *fds, unsigned long n, int timeout);
 
+/* The entries of `path`, or -1 when a second walk after rewinddir sees
+ * another number of them. */
+static int count_twice(const char *path) {
+  DIR *dir = opendir(path);
+  if (!dir)
+    return -1;
+  int first = 0, second = 0;
+  while (readdir(dir))
+    first++;
+  rewinddir(dir);
+  while (readdir(dir))
+    second++;
+  closedir(dir);
+  return first == second ? first : -1;
+}
+
 static int check_file_kinds(void) {
   int bad = 0;
 #define CHECK(what) \
@@ -363,6 +380,16 @@ static int check_file_kinds(void) {
   CHECK(posix_write(p[1], "x", 1) < 0 && posix_errno() == EPIPE);
   posix_close(p[1]);
   posix_close(null);
+
+  CHECK(count_twice("/") > 0);
+  CHECK(count_twice("/dev") > 5);
+  CHECK(count_twice("/proc") == 4);
+  int up = posix_open("/proc/uptime", O_RDONLY);
+  char text[64];
+  got = posix_read(up, text, sizeof text);
+  CHECK(got > 3 && text[got - 1] == '\n' && text[0] >= '0' && text[0] <= '9');
+  CHECK(posix_read(up, text, sizeof text) >= 0);
+  posix_close(up);
 #undef CHECK
   if (!bad)
     puts("posix-smoke: file kinds ok");

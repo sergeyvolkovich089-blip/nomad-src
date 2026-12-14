@@ -90,11 +90,11 @@ impl FileOps for ReadEnd {
         Err(Errno::BadF)
     }
 
-    fn stat(&self) -> Stat {
-        self.0.stat()
+    fn stat(&self, _file: &OpenFile, _cx: &mut Cx) -> Result<Stat, Errno> {
+        Ok(self.0.stat())
     }
 
-    fn poll(&self) -> Ready {
+    fn poll(&self, _file: &OpenFile, _cx: &mut Cx) -> Ready {
         Ready {
             read: !self.0.ring.borrow().is_empty(),
             hup: !self.0.writer_open.get(),
@@ -128,11 +128,11 @@ impl FileOps for WriteEnd {
         Ok(n)
     }
 
-    fn stat(&self) -> Stat {
-        self.0.stat()
+    fn stat(&self, _file: &OpenFile, _cx: &mut Cx) -> Result<Stat, Errno> {
+        Ok(self.0.stat())
     }
 
-    fn poll(&self) -> Ready {
+    fn poll(&self, _file: &OpenFile, _cx: &mut Cx) -> Ready {
         let open = self.0.reader_open.get();
         Ready {
             write: open && self.0.ring.borrow().len() < PIPE_CAP,

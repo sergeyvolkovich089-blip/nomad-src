@@ -74,24 +74,24 @@
 //! answer `EAGAIN` — the park-point round is the next one.
 
 use crate::mem::{MemCore, PAGE, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
-use crate::devfs::{DevFs, Well, NODE_CHAR, NODE_BLOCK};
+use crate::devfs::{DevFs, DevStream, Well, NODE_CHAR};
 use crate::environ::Environ;
 use crate::errno::Errno;
-use crate::file::{Cx, FileOps};
+use crate::file::Cx;
 use crate::path::{self, SYMLOOP_MAX};
 use crate::planes::Planes;
-use crate::procfs::{ProcFacts, ProcFs};
+use crate::procfs::{ProcFile, ProcFs};
 use crate::signal::{Sigaction, Sigset, SignalBroker};
 use crate::stdio::Console;
 use crate::stat::{
-    pack_dirent, Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFREG, S_IFSOCK, UTIME_NOW,
+    pack_dirent, Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT, S_IFSOCK, UTIME_NOW,
     UTIME_OMIT,
 };
+use crate::synth::SynthDir;
 use crate::table::{FdTable, OpenFile, Plane, Slot};
 use crate::task::{SpawnAction, SpawnRequest};
-use crate::tty::{LineEditor, StreamSession, Termios, Winsize, STUB_COLS, STUB_ROWS};
+use crate::tty::{LineEditor, Termios, Winsize, STUB_COLS, STUB_ROWS};
 use crate::vfs::{DirEntry, NodeStat, Vfs, VfsError, READDIR_END};
-use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
@@ -200,8 +200,6 @@ pub struct Posix<V: Vfs, C: Console, P: Planes> {
     cwd: String,
     /// The /dev tree (the ENUM snapshot + the console arm word).
     devfs: DevFs,
-    /// The /proc renderer (stateless).
-    procfs: ProcFs,
     /// The socket slot table.
     socks: crate::netsock::SockTable,
     /// The process's own environment block.
@@ -211,13 +209,7 @@ pub struct Posix<V: Vfs, C: Console, P: Planes> {
     cmdline: Vec<u8>,
     /// The weak entropy well (`/dev/urandom`'s own core).
     entropy: crate::devfs::WeakEntropy,
-    /// The claimed stream sessions (the fd's `OpenFile.handle`
-    /// rows on the `Dev` plane).
-    streams: BTreeMap<u64, Box<dyn StreamSession>>,
-    /// The synthetic-path registry (the `Dev`/`Proc` dirs' and the
-    /// proc files' own paths — the getdents/read rows need them).
-    paths: BTreeMap<u64, String>,
-    /// The stream/path id cursor.
+    /// The next id of an object without a server (a pipe's `st_ino`).
     next_row: u64,
     /// The signal broker (the v9's own plane — pending set, action
     /// row, block mask; delivery at the poll points).
@@ -276,13 +268,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             table,
             cwd: cwd.to_string(),
             devfs: DevFs::new(),
-            procfs: ProcFs::new(),
             socks: crate::netsock::SockTable::new(),
             environ: Environ::new(),
             cmdline: b"\0".to_vec(),
             entropy: crate::devfs::WeakEntropy::new(seed),
-            streams: BTreeMap::new(),
-            paths: BTreeMap::new(),
             next_row: 1,
             signals: SignalBroker::new(),
             termios: Termios::raw(),
@@ -369,18 +358,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         crate::procfs::ProcFs::under(abs)
     }
 
-    /// One fresh row id (the streams/paths registry's own cursor).
+    /// One fresh id ([`Posix::next_row`]).
     fn next_row_id(&mut self) -> u64 {
         let id = self.next_row;
         self.next_row += 1;
-        id
-    }
-
-    /// Registers a synthetic path (the dir/file read rows need the
-    /// path back) and answers its id.
-    fn reg_path(&mut self, path: &str) -> u64 {
-        let id = self.next_row_id();
-        self.paths.insert(id, path.to_string());
         id
     }
 
@@ -391,28 +372,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if flags & O_CREAT != 0 {
             return Err(Errno::RoFs);
         }
-        let rest = abs.strip_prefix("/dev").unwrap_or("");
-        let rest = rest.trim_start_matches('/');
-        if rest.is_empty() {
-            // /dev itself — the root dir.
-            return self.alloc_synth_dir(abs, flags);
+        if crate::synth::listing(abs, &self.devfs).is_some() {
+            return self.open_synth_dir(abs, flags);
         }
+        let rest = abs.strip_prefix("/dev").unwrap_or("");
         let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
         match segs.as_slice() {
-            ["device"] => self.alloc_synth_dir(abs, flags),
-            ["device", vendor] => {
-                if !self.devfs.vendor_levels().iter().any(|l| l == vendor) {
-                    return Err(Errno::NoEnt);
-                }
-                self.alloc_synth_dir(abs, flags)
-            }
-            ["device", vendor, device] => {
-                let levels = self.devfs.device_levels(vendor);
-                if !levels.iter().any(|d| d == &device.to_string()) {
-                    return Err(Errno::NoEnt);
-                }
-                self.alloc_synth_dir(abs, flags)
-            }
             ["device", vendor, device, ecam] => {
                 let Some(r) = self.devfs.find(vendor, device, ecam).copied() else {
                     return Err(Errno::NoEnt);
@@ -465,37 +430,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// character node's row.
     fn open_claimed_stream(&mut self, cap: u64, rdev: u64, flags: i32) -> Result<i32, Errno> {
         let session = self.planes.stream(cap)?;
-        let id = self.next_row_id();
-        self.streams.insert(id, session);
-        let file = OpenFile { rdev, ..OpenFile::new(Plane::Dev, id, NODE_CHAR, flags) };
-        match self.table.alloc(file) {
-            Ok(fd) => Ok(fd as i32),
-            Err(e) => {
-                self.streams.remove(&id);
-                Err(e)
-            }
-        }
+        Ok(self.table.alloc(DevStream::open(session, rdev, flags))? as i32)
     }
 
-    /// One synthetic directory fd (the /dev and /proc dirs — the
-    /// getdents rows list them).
-    fn alloc_synth_dir(&mut self, abs: &str, flags: i32) -> Result<i32, Errno> {
-        let plane = if Self::is_dev(abs) { Plane::Dev } else { Plane::Proc };
-        let id = self.reg_path(abs);
-        let count = self.synth_dir_len(abs);
-        let file = OpenFile {
-            writable: false,
-            readable: true,
-            ..OpenFile::new(plane, id, fs::FS_KIND_DIR, flags)
-        };
-        file.size.set(count);
-        match self.table.alloc(file) {
-            Ok(fd) => Ok(fd as i32),
-            Err(e) => {
-                self.paths.remove(&id);
-                Err(e)
-            }
-        }
+    /// One directory of `/dev` or `/proc`.
+    fn open_synth_dir(&mut self, abs: &str, flags: i32) -> Result<i32, Errno> {
+        Ok(self.table.alloc(SynthDir::open(abs, flags))? as i32)
     }
 
     /// The /proc open: the router's other half.
@@ -503,65 +443,18 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if flags & O_CREAT != 0 {
             return Err(Errno::RoFs);
         }
-        if ProcFs::is_dir(abs) {
-            return self.alloc_synth_dir(abs, flags);
+        if ProcFs::dir(abs).is_some() {
+            return self.open_synth_dir(abs, flags);
         }
+        // Another process's `/proc/<pid>` is not here either.
         if !ProcFs::is_file(abs) {
-            // The pid gate: only `self` (the honest scope).
-            if let Some(pid) = abs.strip_prefix("/proc/") {
-                if pid.split('/').count() == 1 && !pid.contains('/') && pid != "self" {
-                    return Err(Errno::NoEnt);
-                }
-            }
             return Err(Errno::NoEnt);
         }
         if flags & (O_WRONLY | O_RDWR) != 0 {
             return Err(Errno::RoFs);
         }
-        let id = self.reg_path(abs);
-        let size = self.proc_size(abs);
-        let file = OpenFile {
-            writable: false,
-            readable: true,
-            ..OpenFile::new(Plane::Proc, id, fs::FS_KIND_FILE, flags)
-        };
-        file.size.set(size);
-        match self.table.alloc(file) {
-            Ok(fd) => Ok(fd as i32),
-            Err(e) => {
-                self.paths.remove(&id);
-                Err(e)
-            }
-        }
-    }
-
-    /// The facts view — the /proc renderer's own source (copies, the
-    /// one-query-apart honesty the procfs module documents).
-    fn facts_view(&mut self) -> FactsView {
-        /* U4: /proc/uptime counts from the kernel's start (TIME_BOOT),
-         * not from the TSC's own zero (power-on). */
-        let ns = self.planes.clock().boot_ns().unwrap_or(0);
-        let pid = self.planes.task().pid();
-        FactsView {
-            cmdline: self.cmdline_bytes(),
-            env: self.environ.render(),
-            uptime_ms: ns / 1_000_000,
-            pid,
-            cwd: self.cwd.clone(),
-            fds: self.table.open_count(),
-        }
-    }
-
-    /// The cmdline row (the argv the composition root seeded — the
-    /// Environ store's twin).
-    fn cmdline_bytes(&self) -> Vec<u8> {
-        self.cmdline.clone()
-    }
-
-    /// One proc node's rendered size (the stat row's own word).
-    fn proc_size(&mut self, abs: &str) -> u64 {
-        let facts = self.facts_view();
-        self.procfs.size_of(abs, &facts).unwrap_or(0)
+        let file = ProcFile::open(abs, flags, &mut self.cx(false));
+        Ok(self.table.alloc(file)? as i32)
     }
 
     // -- open ----------------------------------------------------------
@@ -947,16 +840,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let handle = file.handle;
         match file.plane {
             Plane::Fs => self.vfs.close(handle).map_err(|e| e.errno()),
-            Plane::Dev => {
-                if self.streams.remove(&handle).is_none() {
-                    self.paths.remove(&handle);
-                }
-                Ok(())
-            }
-            Plane::Proc => {
-                self.paths.remove(&handle);
-                Ok(())
-            }
             Plane::Sock => match self.planes.net() {
                 Some(net) => self.socks.close(handle, net),
                 None => Err(Errno::Io),
@@ -1088,7 +971,16 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// What an open file's operation sees of the process
     /// ([`crate::file`]).
     fn cx(&mut self, interrupted: bool) -> Cx<'_> {
-        Cx { planes: &mut self.planes, entropy: &mut self.entropy, interrupted }
+        Cx {
+            planes: &mut self.planes,
+            entropy: &mut self.entropy,
+            devfs: &self.devfs,
+            cmdline: &self.cmdline,
+            environ: &self.environ,
+            cwd: &self.cwd,
+            open_files: self.table.open_count(),
+            interrupted,
+        }
     }
 
     /// `getrandom(2)`'s core ([`Cx::random`]).
@@ -1133,40 +1025,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 }
                 Ok(total)
             }
-            Plane::Dev => {
-                let Some(session) = self.streams.get_mut(&d.handle) else {
-                    return Err(Errno::Io);
-                };
-                let r = session.read(buf);
-                let n = match r {
-                    Ok(n) => n,
-                    Err(e) => return Err(self.eintr_word(e, intr)),
-                };
-                if n == 0 {
-                    // The stream's "nothing pending" word — EAGAIN,
-                    // never a lying EOF (the tty module's own rule);
-                    // EINTR when a handler ran at the poll point.
-                    return Err(self.eintr_word(Errno::Again, intr));
-                }
-                d.advance(n as u64);
-                Ok(n)
-            }
             Plane::Console => self.console_read(buf, intr),
             Plane::Object => d.ops.read(&d, &mut self.cx(intr), buf),
-            Plane::Proc => {
-                let Some(path) = self.paths.get(&d.handle).cloned() else {
-                    return Err(Errno::Io);
-                };
-                let facts = self.facts_view();
-                let Ok(bytes) = self.procfs.render(&path, &facts) else {
-                    return Err(Errno::Io);
-                };
-                let off = (d.cursor.get() as usize).min(bytes.len());
-                let n = (bytes.len() - off).min(buf.len());
-                buf[..n].copy_from_slice(&bytes[off..off + n]);
-                d.advance(n as u64);
-                Ok(n)
-            }
             Plane::Sock => {
                 let r = {
                     let Some(net) = self.planes.net() else {
@@ -1251,24 +1111,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 }
                 Ok(total)
             }
-            Plane::Dev => {
-                let Some(session) = self.streams.get_mut(&d.handle) else {
-                    return Err(Errno::Io);
-                };
-                let mut off = 0;
-                while off < data.len() {
-                    let n = session.write(&data[off..])?;
-                    if n == 0 {
-                        return Err(Errno::Io);
-                    }
-                    off += n;
-                }
-                d.advance(data.len() as u64);
-                Ok(data.len())
-            }
             Plane::Console => self.write_console(data),
             Plane::Object => d.ops.write(&d, &mut self.cx(false), data),
-            Plane::Proc => Err(Errno::RoFs),
             Plane::Sock => {
                 let Some(net) = self.planes.net() else {
                     return Err(Errno::Io);
@@ -1300,23 +1144,30 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
         let fd = fd as usize;
         let d = self.table.get(fd)?;
-        match d.plane {
-            Plane::Fs | Plane::Proc => {
-                let base = match whence {
-                    SEEK_SET => 0,
-                    SEEK_CUR => d.cursor.get() as i64,
-                    SEEK_END => d.size.get() as i64,
-                    _ => return Err(Errno::InVal),
-                };
-                let pos = base.checked_add(offset).ok_or(Errno::InVal)?;
-                if pos < 0 {
-                    return Err(Errno::InVal);
-                }
-                d.cursor.set(pos as u64);
-                Ok(pos as u64)
-            }
-            _ => Err(Errno::SPipe),
+        if d.plane != Plane::Fs && !d.ops.seekable() {
+            return Err(Errno::SPipe);
         }
+        if d.kind == fs::FS_KIND_DIR {
+            // A directory's position is its readdir cookie (a record's
+            // `d_off`); `rewinddir` is 0.
+            if whence != SEEK_SET || offset < 0 {
+                return Err(Errno::InVal);
+            }
+            d.cookie.set(offset as u64);
+            return Ok(offset as u64);
+        }
+        let base = match whence {
+            SEEK_SET => 0,
+            SEEK_CUR => d.cursor.get() as i64,
+            SEEK_END => d.size.get() as i64,
+            _ => return Err(Errno::InVal),
+        };
+        let pos = base.checked_add(offset).ok_or(Errno::InVal)?;
+        if pos < 0 {
+            return Err(Errno::InVal);
+        }
+        d.cursor.set(pos as u64);
+        Ok(pos as u64)
     }
 
     /// Resize the file through its existing handle without moving its cursor.
@@ -1380,22 +1231,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             return self.stat_dev(&resolved.abs, out);
         }
         if Self::is_proc(&resolved.abs) {
-            let facts = self.facts_view();
-            if ProcFs::is_dir(&resolved.abs) {
-                *out = Stat::from_synth(
-                    S_IFDIR,
-                    ProcFs::ino_of(&resolved.abs),
-                    0,
-                    self.synth_dir_len(&resolved.abs),
-                );
-                return Ok(());
-            }
-            if ProcFs::is_file(&resolved.abs) {
-                let size = self.procfs.size_of(&resolved.abs, &facts).unwrap_or(0);
-                *out = Stat::from_synth(S_IFREG, ProcFs::ino_of(&resolved.abs), 0, size);
-                return Ok(());
-            }
-            return Err(Errno::NoEnt);
+            *out = match crate::synth::dir_stat(&resolved.abs, &self.devfs) {
+                Some(dir) => dir,
+                None => ProcFs::file_stat(&resolved.abs, &self.cx(false).facts())?,
+            };
+            return Ok(());
         }
         let (handle, node) = self.open_core(&resolved.abs, O_RDONLY, 0, 0)?;
         // The full v4 row when the server speaks the attribute plane
@@ -1410,33 +1250,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// The /dev stat row (the synthetic device words).
     fn stat_dev(&mut self, abs: &str, out: &mut Stat) -> Result<(), Errno> {
-        let rest = abs.strip_prefix("/dev").unwrap_or("").trim_start_matches('/');
-        if rest.is_empty() {
-            *out = Stat::from_synth(S_IFDIR, 0x646576, 0, self.synth_dir_len(abs));
+        if let Some(dir) = crate::synth::dir_stat(abs, &self.devfs) {
+            *out = dir;
             return Ok(());
         }
+        let rest = abs.strip_prefix("/dev").unwrap_or("");
         let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
         match segs.as_slice() {
-            ["device"] => {
-                *out = Stat::from_synth(S_IFDIR, 0x64657631, 0, self.synth_dir_len(abs));
-                Ok(())
-            }
-            ["device", v] => {
-                let count = self.devfs.device_levels(v).len() as u64;
-                if count == 0 {
-                    return Err(Errno::NoEnt);
-                }
-                *out = Stat::from_synth(S_IFDIR, ProcFs::ino_of(abs), 0, count);
-                Ok(())
-            }
-            ["device", v, d] => {
-                let count = self.devfs.ecam_levels(v, d).len() as u64;
-                if count == 0 {
-                    return Err(Errno::NoEnt);
-                }
-                *out = Stat::from_synth(S_IFDIR, ProcFs::ino_of(abs), 0, count);
-                Ok(())
-            }
             ["device", v, d, e] => {
                 let Some(r) = self.devfs.find(v, d, e) else {
                     return Err(Errno::NoEnt);
@@ -1455,7 +1275,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     Ok(())
                 }
                 name => {
-                    *out = Well::named(name).ok_or(Errno::NoEnt)?.stat();
+                    *out = Well::named(name).ok_or(Errno::NoEnt)?.node();
                     Ok(())
                 }
             },
@@ -1480,30 +1300,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 *out = full_row(&mut self.vfs, d.handle, node);
                 Ok(())
             }
-            Plane::Dev => {
-                if d.kind == fs::FS_KIND_DIR {
-                    *out = Stat::from_synth(S_IFDIR, d.handle, 0, d.size.get());
-                } else {
-                    let bits = if d.kind == NODE_BLOCK { S_IFBLK } else { S_IFCHR };
-                    *out = Stat::from_synth(bits, d.rdev, d.rdev, 0);
-                }
-                Ok(())
-            }
-            Plane::Proc => {
-                if d.kind == fs::FS_KIND_DIR {
-                    *out = Stat::from_synth(S_IFDIR, d.handle, 0, d.size.get());
-                } else {
-                    let Some(path) = self.paths.get(&d.handle).cloned() else {
-                        return Err(Errno::Io);
-                    };
-                    let facts = self.facts_view();
-                    let size = self.procfs.size_of(&path, &facts).unwrap_or(0);
-                    *out = Stat::from_synth(S_IFREG, ProcFs::ino_of(&path), 0, size);
-                }
-                Ok(())
-            }
             Plane::Object => {
-                *out = d.ops.stat();
+                *out = d.ops.stat(&d, &mut self.cx(false))?;
                 Ok(())
             }
             Plane::Sock => {
@@ -1995,9 +1793,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// `getdents(2)`-shaped: one batch of packed
     /// [`crate::stat::Dirent`] records into `buf` from the row's own
-    /// cookie on. `Ok(0)` = the end (POSIX getdents' own word); the
-    /// synthetic dirs list their own rows (the /dev tree's walk and
-    /// the /proc tree's fixed names).
+    /// cookie on. `Ok(0)` = the end (POSIX getdents' own word).
     pub fn getdents(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, Errno> {
         let fd = fd as usize;
         let d = self.table.get(fd)?;
@@ -2009,32 +1805,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if d.cookie.get() == READDIR_END {
             return Ok(0);
         }
-        // The synthetic dirs: the router's own listing.
-        if d.plane == Plane::Dev || d.plane == Plane::Proc {
-            let Some(path) = self.paths.get(&d.handle).cloned() else {
-                return Err(Errno::Io);
-            };
-            let entries = self.synth_listing(&path);
-            let start = d.cookie.get() as usize;
-            let mut pos = 0;
-            for (i, e) in entries.iter().enumerate().skip(start) {
-                match pack_dirent(buf, pos, dirent_ino(e), i as u64 + 1, e.kind, e.name.as_bytes())
-                {
-                    Some(total) => {
-                        pos += total;
-                    }
-                    None if pos == 0 => return Err(Errno::InVal),
-                    None => break,
-                }
-                let spent = i + 1 >= entries.len();
-                d.cookie.set(if spent { READDIR_END } else { (i + 1) as u64 });
+        let (entries, next) = match d.plane {
+            Plane::Fs => {
+                self.vfs.readdir(d.handle, d.cookie.get()).map_err(|e| e.errno())?
             }
-            return Ok(pos);
-        }
-        let (entries, next) = self
-            .vfs
-            .readdir(d.handle, d.cookie.get())
-            .map_err(|e| e.errno())?;
+            _ => d.ops.readdir(&d, &mut self.cx(false))?,
+        };
         let mut pos = 0;
         let mut packed = 0;
         for e in &entries {
@@ -2104,17 +1880,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     pub fn chdir(&mut self, path: &str) -> Result<(), Errno> {
         let lex = path::resolve(path, &self.cwd)?;
         if Self::is_dev(&lex.abs) || Self::is_proc(&lex.abs) {
-            let rest_dev = Self::is_dev(&lex.abs);
-            let is_dir_word = if rest_dev {
-                let rest = lex.abs.strip_prefix("/dev").unwrap_or("").trim_start_matches('/');
-                let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-                // The dirs are the root, `device`, and the vendor/
-                // device walk — the leaves and the aliases are nodes.
-                segs.is_empty() || (segs[0] == "device" && segs.len() < 4)
-            } else {
-                ProcFs::is_dir(&lex.abs)
-            };
-            if !is_dir_word {
+            let mut st = Stat::zeroed();
+            self.stat(&lex.abs, &mut st)?;
+            if st.st_mode & S_IFMT != S_IFDIR {
                 return Err(Errno::NotDir);
             }
             self.cwd = lex.abs;
@@ -2546,7 +2314,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
         let d = self.table.get(fd as usize)?;
         match d.plane {
-            Plane::Dev | Plane::Console => Ok(()),
+            Plane::Console => Ok(()),
+            _ if d.ops.is_tty() => Ok(()),
             _ => Err(Errno::NoTTY),
         }
     }
@@ -2575,9 +2344,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             };
             let (rin, rout, hup, err) = match d.plane {
                 Plane::Fs => (true, d.writable, false, false),
-                Plane::Proc => (true, false, false, false),
                 Plane::Object => {
-                    let r = d.ops.poll();
+                    let r = d.ops.poll(&d, &mut self.cx(intr));
                     (r.read, r.write, r.hup, r.err)
                 }
                 Plane::Console => {
@@ -2595,7 +2363,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                         (false, false, false, false)
                     }
                 }
-                Plane::Dev => (true, d.writable, false, false),
                 Plane::Sock => match self.planes.net() {
                     Some(net) if d.kind == crate::netsock::FS_KIND_STREAM => {
                         match self.socks.stream_poll(d.handle, net) {
@@ -3311,7 +3078,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
         self.table
             .get(fd as usize)
-            .map(|d| matches!(d.plane, Plane::Dev | Plane::Console))
+            .map(|d| d.plane == Plane::Console || d.ops.is_tty())
             .unwrap_or(false)
     }
 
@@ -3440,90 +3207,14 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         Ok(n)
     }
 
-    // -- the synthetic listing helpers ------------------------------------
-
-    /// One synthetic dir's entry count (the stat row's own size word
-    /// — the srv-fs convention: a dir's size IS its entry count).
-    fn synth_dir_len(&self, abs: &str) -> u64 {
-        self.synth_listing_static(abs, &self.devfs).len() as u64
-    }
-
-    /// One synthetic dir's listing, borrowed (the getdents row).
-    fn synth_listing(&self, abs: &str) -> Vec<DirEntry> {
-        self.synth_listing_static(abs, &self.devfs)
-    }
-
-    /// The static half (both the len and the listing walk it).
-    fn synth_listing_static(&self, abs: &str, devfs: &DevFs) -> Vec<DirEntry> {
-        let mut out: Vec<DirEntry> = Vec::new();
-        let push = |out: &mut Vec<DirEntry>, name: &str, kind: u8| {
-            out.push(DirEntry {
-                name: name.to_string(),
-                kind,
-                cookie: 0,
-            });
-        };
-        if Self::is_dev(abs) {
-            let rest = abs.strip_prefix("/dev").unwrap_or("").trim_start_matches('/');
-            let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-            match segs.as_slice() {
-                [] => {
-                    for a in DevFs::aliases() {
-                        push(&mut out, a, NODE_CHAR);
-                    }
-                    push(&mut out, "device", fs::FS_KIND_DIR);
-                }
-                ["device"] => {
-                    for v in devfs.vendor_levels() {
-                        push(&mut out, &v, fs::FS_KIND_DIR);
-                    }
-                }
-                ["device", v] => {
-                    for d in devfs.device_levels(v) {
-                        push(&mut out, &d, fs::FS_KIND_DIR);
-                    }
-                }
-                ["device", v, d] => {
-                    for e in devfs.ecam_levels(v, d) {
-                        let rec = devfs.find(v, d, &e.to_string());
-                        let kind = rec
-                            .map(|r| DevFs::node_kind(r))
-                            .unwrap_or(NODE_CHAR);
-                        push(&mut out, &e.to_string(), kind);
-                    }
-                }
-                _ => {}
-            }
-            return out;
-        }
-        // /proc's own rows.
-        if abs == "/proc" || abs == "/proc/" {
-            push(&mut out, "self", fs::FS_KIND_DIR);
-            push(&mut out, "uptime", fs::FS_KIND_FILE);
-            push(&mut out, "version", fs::FS_KIND_FILE);
-            push(&mut out, "mounts", fs::FS_KIND_FILE);
-            return out;
-        }
-        if abs == "/proc/self" {
-            push(&mut out, "cmdline", fs::FS_KIND_FILE);
-            push(&mut out, "environ", fs::FS_KIND_FILE);
-            push(&mut out, "status", fs::FS_KIND_FILE);
-            return out;
-        }
-        out
-    }
-
     // -- the helpers -------------------------------------------------------
 
     /// One listing, whole (the readdir loop the C world's `readdir`
     /// runs — exposed for the Rust surface and the tests).
     pub fn listdir(&mut self, path: &str) -> Result<Vec<DirEntry>, Errno> {
         let resolved = self.resolve(path, false)?;
-        if Self::is_dev(&resolved.abs) {
-            return Ok(self.synth_listing(&resolved.abs));
-        }
-        if Self::is_proc(&resolved.abs) {
-            return Ok(self.synth_listing(&resolved.abs));
+        if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
+            return crate::synth::listing(&resolved.abs, &self.devfs).ok_or(Errno::NoEnt);
         }
         let (handle, st) = self.open_core(&resolved.abs, O_RDONLY | O_DIRECTORY, 0, 0)?;
         if st.kind != fs::FS_KIND_DIR {
@@ -4131,38 +3822,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     }
 }
 
-/// The facts view — [`ProcFacts`] over the process's own words (the
-/// one-query-apart honesty the procfs module documents).
-struct FactsView {
-    cmdline: Vec<u8>,
-    env: Vec<u8>,
-    uptime_ms: u64,
-    pid: u64,
-    cwd: String,
-    fds: usize,
-}
-
-impl ProcFacts for FactsView {
-    fn cmdline(&self) -> Vec<u8> {
-        self.cmdline.clone()
-    }
-    fn environ(&self) -> Vec<u8> {
-        self.env.clone()
-    }
-    fn uptime_ms(&self) -> u64 {
-        self.uptime_ms
-    }
-    fn version(&self) -> String {
-        format!("nomad libposix v2 (pid {})\n", self.pid)
-    }
-    fn mounts(&self) -> String {
-        "none on /dev type devfs\nnone on /proc type procfs\n".to_string()
-    }
-    fn status(&self) -> String {
-        format!("pid: {}\ncwd: {}\nfds: {}\n", self.pid, self.cwd, self.fds)
-    }
-}
-
 /// The dirent's `d_ino` word: the entry's own identity — the cookie's
 /// stable hash serves (the server's ident row rides STAT, not the
 /// listing; `d_ino` is the listing's own key).
@@ -4239,6 +3898,6 @@ fn inherit_word(file: &OpenFile) -> Option<u8> {
         Plane::Fs => Some(crate::task::PLANE_FS),
         Plane::Console => Some(crate::task::PLANE_CONSOLE),
         Plane::Object => file.ops.inherit_word(),
-        Plane::Dev | Plane::Proc | Plane::Sock => None,
+        Plane::Sock => None,
     }
 }

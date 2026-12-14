@@ -31,8 +31,12 @@
 //! serves and serves what it says.
 
 use crate::errno::Errno;
+use crate::file::{Cx, FileOps, Ready};
+use crate::stat::{S_IFREG, Stat};
+use crate::table::OpenFile;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 /// The facts seam — everything the synthetic tree answers about the
 /// process and the machine. The target's adapter draws on the
@@ -40,11 +44,11 @@ use alloc::string::String;
 /// table; the host battery feeds a fake.
 pub trait ProcFacts {
     /// `argv` as NUL-separated bytes (`cmdline`'s own shape).
-    fn cmdline(&self) -> alloc::vec::Vec<u8>;
+    fn cmdline(&self) -> Vec<u8>;
 
     /// `envp` as NUL-separated bytes (`environ`'s own shape — the
     /// Environ store's render).
-    fn environ(&self) -> alloc::vec::Vec<u8>;
+    fn environ(&self) -> Vec<u8>;
 
     /// The uptime in milliseconds (`uptime`'s own clock word).
     fn uptime_ms(&self) -> u64;
@@ -58,6 +62,80 @@ pub trait ProcFacts {
 
     /// The self status page (the named columns below).
     fn status(&self) -> String;
+}
+
+/// One snapshot of the facts ([`Cx::facts`]).
+pub struct Facts {
+    pub cmdline: Vec<u8>,
+    pub env: Vec<u8>,
+    pub uptime_ms: u64,
+    pub pid: u64,
+    pub cwd: String,
+    pub fds: usize,
+}
+
+impl ProcFacts for Facts {
+    fn cmdline(&self) -> Vec<u8> {
+        self.cmdline.clone()
+    }
+    fn environ(&self) -> Vec<u8> {
+        self.env.clone()
+    }
+    fn uptime_ms(&self) -> u64 {
+        self.uptime_ms
+    }
+    fn version(&self) -> String {
+        format!("nomad libposix v2 (pid {})\n", self.pid)
+    }
+    fn mounts(&self) -> String {
+        "none on /dev type devfs\nnone on /proc type procfs\n".to_string()
+    }
+    fn status(&self) -> String {
+        format!("pid: {}\ncwd: {}\nfds: {}\n", self.pid, self.cwd, self.fds)
+    }
+}
+
+/// An open file of `/proc`: every read renders it anew.
+#[derive(Debug)]
+pub struct ProcFile {
+    path: String,
+}
+
+impl ProcFile {
+    /// A fresh description of the file at `abs` ([`ProcFs::is_file`]).
+    pub fn open(abs: &str, flags: i32, cx: &mut Cx) -> OpenFile {
+        let node = Self { path: abs.to_string() };
+        let file = OpenFile::object(node, fs::FS_KIND_FILE, flags);
+        file.size.set(ProcFs.size_of(abs, &cx.facts()).unwrap_or(0));
+        file
+    }
+}
+
+impl FileOps for ProcFile {
+    fn read(&self, file: &OpenFile, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno> {
+        let bytes = ProcFs.render(&self.path, &cx.facts())?;
+        let off = (file.cursor.get() as usize).min(bytes.len());
+        let n = (bytes.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[off..off + n]);
+        file.advance(n as u64);
+        Ok(n)
+    }
+
+    fn write(&self, _file: &OpenFile, _cx: &mut Cx, _data: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::RoFs)
+    }
+
+    fn stat(&self, _file: &OpenFile, cx: &mut Cx) -> Result<Stat, Errno> {
+        ProcFs::file_stat(&self.path, &cx.facts())
+    }
+
+    fn poll(&self, _file: &OpenFile, _cx: &mut Cx) -> Ready {
+        Ready { read: true, ..Ready::default() }
+    }
+
+    fn seekable(&self) -> bool {
+        true
+    }
 }
 
 /// The /proc tree: the facts seam's own renderer (no state of its
@@ -104,7 +182,7 @@ impl ProcFs {
     /// read time, NUL-terminated the procfs way: `cmdline` and
     /// `environ` already carry their own separators, the text nodes
     /// get their trailing newline).
-    pub fn render(&self, path: &str, facts: &dyn ProcFacts) -> Result<alloc::vec::Vec<u8>, Errno> {
+    pub fn render(&self, path: &str, facts: &dyn ProcFacts) -> Result<Vec<u8>, Errno> {
         let mut out = match path {
             "/proc/self/cmdline" => facts.cmdline(),
             "/proc/self/environ" => facts.environ(),
@@ -130,6 +208,31 @@ impl ProcFs {
     /// the `status` page's own honest divergence: a query apart).
     pub fn size_of(&self, path: &str, facts: &dyn ProcFacts) -> Result<u64, Errno> {
         Ok(self.render(path, facts)?.len() as u64)
+    }
+
+    /// The record of the file at `path`.
+    pub fn file_stat(path: &str, facts: &dyn ProcFacts) -> Result<Stat, Errno> {
+        Ok(Stat::from_synth(S_IFREG, Self::ino_of(path), 0, ProcFs.size_of(path, facts)?))
+    }
+
+    /// The names and kinds in a directory of the tree; `None` — no such
+    /// directory.
+    pub fn dir(path: &str) -> Option<Vec<(String, u8)>> {
+        let names: &[(&str, u8)] = match path {
+            "/proc" => &[
+                ("self", fs::FS_KIND_DIR),
+                ("uptime", fs::FS_KIND_FILE),
+                ("version", fs::FS_KIND_FILE),
+                ("mounts", fs::FS_KIND_FILE),
+            ],
+            "/proc/self" => &[
+                ("cmdline", fs::FS_KIND_FILE),
+                ("environ", fs::FS_KIND_FILE),
+                ("status", fs::FS_KIND_FILE),
+            ],
+            _ => return None,
+        };
+        Some(names.iter().map(|&(name, kind)| (name.to_string(), kind)).collect())
     }
 
     /// The stable `st_ino` word (a per-boot constant per node — the
@@ -172,14 +275,14 @@ mod tests {
 
     /// The fake facts: fixed rows the tests read back.
     struct Fake {
-        env: alloc::vec::Vec<u8>,
+        env: Vec<u8>,
     }
 
     impl ProcFacts for Fake {
-        fn cmdline(&self) -> alloc::vec::Vec<u8> {
+        fn cmdline(&self) -> Vec<u8> {
             alloc::vec![b'p', 0, b'q', 0]
         }
-        fn environ(&self) -> alloc::vec::Vec<u8> {
+        fn environ(&self) -> Vec<u8> {
             self.env.clone()
         }
         fn uptime_ms(&self) -> u64 {

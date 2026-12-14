@@ -63,12 +63,13 @@ use crate::stat::Stat;
 use crate::table::OpenFile;
 use crate::tty::StreamSession;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::{RefCell, RefMut};
+use core::fmt::{Debug, Formatter};
 use devabi::{
-    DevInfoRecord, DEV_CLASS_BLOCK, DEV_CLASS_NET, DEV_CLASS_STREAM, DEV_STATE_DEAD,
+    DevInfoRecord, DEV_CLASS_BLOCK, DEV_CLASS_STREAM, DEV_STATE_DEAD,
 };
 
 /// The synthetic node kinds the tree serves (the `NodeStat.kind` words
@@ -102,46 +103,17 @@ pub trait DevRegistry {
     }
 }
 
-/// The claimed-session factory: the [`Planes`](crate::planes::Planes)
-/// surface mints a [`StreamSession`] over a claimed service cap (the
-/// target connects it; the fake answers a recorder).
-pub type StreamFactory<'a> =
-    dyn FnMut(u64) -> Result<Box<dyn StreamSession>, Errno> + 'a;
-
-/// One synthetic node — the tree's own row (the words a stat answers).
-/// No derived `Clone`/`Debug`: the claimed stream is a bare trait
-/// object (a live session — neither copyable nor printable).
-pub struct SynthNode {
-    /// `NODE_CHAR`/`NODE_BLOCK` — the `S_IF*` half's own source.
-    pub kind: u8,
-    /// The `st_ino` word (a stable per-boot identity: the ECAM id for
-    /// device nodes, a fixed hash for the fixed aliases).
-    pub ino: u64,
-    /// The `st_rdev` word — the ECAM id itself (the claim key; the
-    /// fixed aliases keep their own small numbers).
-    pub rdev: u64,
-    /// The claimed stream session (device nodes and the console only).
-    pub stream: Option<Box<dyn StreamSession>>,
-}
-
-/// The /dev tree: the ENUM snapshot plus the claimed sessions.
+/// The /dev tree: the ENUM snapshot.
 pub struct DevFs {
     /// The snapshot rows, table order (the refresh word replaces them).
     records: Vec<DevInfoRecord>,
-    /// The ECAM id each `vendor/device` pair has claimed under (the
-    /// second identical card check — the claim is a join, not a spawn,
-    /// when the driver is already running).
-    claimed: BTreeMap<u64, ()>,
-    /// The fixed aliases' identities (console included — the tty
-    /// round's own node).
-    console: Option<Box<dyn StreamSession>>,
 }
 
 impl DevFs {
     /// The born tree: an empty snapshot (the [`Self::refresh`] word
     /// fills it; the target's init does, the battery's fake does).
     pub fn new() -> Self {
-        DevFs { records: Vec::new(), claimed: BTreeMap::new(), console: None }
+        DevFs { records: Vec::new() }
     }
 
     /// Takes the ENUM snapshot (the whole table — srv-dev answers one
@@ -150,19 +122,6 @@ impl DevFs {
     pub fn refresh(&mut self, reg: &mut dyn DevRegistry) -> Result<(), Errno> {
         self.records = reg.enumerate()?;
         Ok(())
-    }
-
-    /// Arms the console node: the claimed STREAM session the stdio
-    /// plane and `/dev/console` share (the tty round's own word — the
-    /// claim rides `DEV_OP_CLAIM_CLASS(DEV_CLASS_STREAM)`).
-    pub fn arm_console(&mut self, session: Box<dyn StreamSession>) {
-        self.console = Some(session);
-    }
-
-    /// Whether the console plane is armed (the isatty word's own
-    /// source for the stdio trio).
-    pub fn console_armed(&self) -> bool {
-        self.console.is_some()
     }
 
     /// The fixed aliases' names (the readdir row for the root — the
@@ -268,70 +227,96 @@ impl DevFs {
         r.state == DEV_STATE_DEAD
     }
 
-    /// The claim routing: `DEV_OP_CLAIM(ecam)` through the registry,
-    /// the claimed cap into the stream factory, the born node.
-    pub fn open_device(
-        &mut self,
-        r: &DevInfoRecord,
-        reg: &mut dyn DevRegistry,
-        factory: &mut StreamFactory<'_>,
-    ) -> Result<SynthNode, Errno> {
-        if Self::dead(r) {
-            // A dead device is enumerated but not claimable — the
-            // table's own honest word.
-            return Err(Errno::NoDev);
-        }
-        match r.serving_class {
-            DEV_CLASS_STREAM => {
-                let cap = reg.claim(r.device_id)?;
-                let session = factory(cap)?;
-                self.claimed.insert(r.device_id, ());
-                Ok(SynthNode {
-                    kind: NODE_CHAR,
-                    ino: r.device_id,
-                    rdev: r.device_id,
-                    stream: Some(session),
-                })
+    /// The names and kinds in a directory of the tree, by its path
+    /// under `/dev`; `None` — no such directory.
+    pub fn dir(&self, rest: &str) -> Option<Vec<(String, u8)>> {
+        let dirs = |names: Vec<String>| -> Vec<(String, u8)> {
+            names.into_iter().map(|name| (name, fs::FS_KIND_DIR)).collect()
+        };
+        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        let entries = match segs.as_slice() {
+            [] => {
+                let mut all: Vec<_> =
+                    Self::aliases().iter().map(|a| (a.to_string(), NODE_CHAR)).collect();
+                all.push(("device".to_string(), fs::FS_KIND_DIR));
+                return Some(all);
             }
-            // NET and BLOCK volumes keep their own planes (srv-net
-            // and srv-disk): the node stats, the byte plane refuses.
-            DEV_CLASS_BLOCK | DEV_CLASS_NET => Err(Errno::NoSys),
-            _ => Err(Errno::NoDev),
-        }
-    }
-
-    /// The fixed aliases' node word (no claim — the synthetic row).
-    /// `console`/`tty` name the armed console session (a borrow the
-    /// caller takes once; the stdio plane owns the original).
-    pub fn alias_node(&self, name: &str) -> Result<SynthNode, Errno> {
-        match name {
-            "null" => Ok(SynthNode {
-                kind: NODE_CHAR,
-                ino: 0x6E756C6C, // "null" — a stable per-boot word
-                rdev: 1,
-                stream: None,
-            }),
-            "zero" => Ok(SynthNode {
-                kind: NODE_CHAR,
-                ino: 0x7A65726F,
-                rdev: 2,
-                stream: None,
-            }),
-            "urandom" => Ok(SynthNode {
-                kind: NODE_CHAR,
-                ino: 0x7572616E, // "uran" — the weak well's own word
-                rdev: 3,
-                stream: None,
-            }),
-            "console" | "tty" => Err(Errno::Io), // borrowed below by api.rs
-            _ => Err(Errno::NoEnt),
-        }
+            ["device"] => return Some(dirs(self.vendor_levels())),
+            ["device", v] => dirs(self.device_levels(v)),
+            ["device", v, d] => self
+                .ecam_levels(v, d)
+                .iter()
+                .map(|e| {
+                    let name = e.to_string();
+                    let kind = self.find(v, d, &name).map_or(NODE_CHAR, Self::node_kind);
+                    (name, kind)
+                })
+                .collect(),
+            _ => return None,
+        };
+        // A vendor or a device exists by the nodes under it.
+        (!entries.is_empty()).then_some(entries)
     }
 }
 
-impl Default for DevFs {
-    fn default() -> Self {
-        Self::new()
+/// An open device that talks in bytes: the stream session over the
+/// claimed service.
+pub struct DevStream {
+    session: RefCell<Box<dyn StreamSession>>,
+    /// The device's number (`st_ino` and `st_rdev`).
+    id: u64,
+}
+
+impl DevStream {
+    /// A fresh description over `session`.
+    pub fn open(session: Box<dyn StreamSession>, id: u64, flags: i32) -> OpenFile {
+        OpenFile::object(Self { session: RefCell::new(session), id }, NODE_CHAR, flags)
+    }
+
+    /// The session. A fault handler that long-jumped out of a transfer
+    /// left it half way: the device answers `EIO` from then on.
+    fn session(&self) -> Result<RefMut<'_, Box<dyn StreamSession>>, Errno> {
+        self.session.try_borrow_mut().map_err(|_| Errno::Io)
+    }
+}
+
+impl Debug for DevStream {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DevStream").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+impl FileOps for DevStream {
+    /// Nothing pending is `EAGAIN`, never a lying end of file.
+    fn read(&self, _file: &OpenFile, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno> {
+        match self.session()?.read(buf) {
+            Ok(0) | Err(Errno::Again) => Err(cx.would_block()),
+            r => r,
+        }
+    }
+
+    fn write(&self, _file: &OpenFile, _cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
+        let mut session = self.session()?;
+        let mut off = 0;
+        while off < data.len() {
+            match session.write(&data[off..])? {
+                0 => return Err(Errno::Io),
+                n => off += n,
+            }
+        }
+        Ok(off)
+    }
+
+    fn stat(&self, _file: &OpenFile, _cx: &mut Cx) -> Result<Stat, Errno> {
+        Ok(Stat::from_char(self.id, self.id))
+    }
+
+    fn poll(&self, file: &OpenFile, _cx: &mut Cx) -> Ready {
+        Ready { read: true, write: file.writable, ..Ready::default() }
+    }
+
+    fn is_tty(&self) -> bool {
+        true
     }
 }
 
@@ -352,6 +337,15 @@ impl Well {
             "zero" => Some(Self::Zero),
             "urandom" => Some(Self::Random),
             _ => None,
+        }
+    }
+
+    /// The device's record, by path or by descriptor.
+    pub fn node(self) -> Stat {
+        match self {
+            Self::Null => Stat::from_char(0x6E75_6C6C, 1),
+            Self::Zero => Stat::from_char(0x7A65_726F, 2),
+            Self::Random => Stat::from_char(0x7572_616E, 3),
         }
     }
 
@@ -381,15 +375,11 @@ impl FileOps for Well {
         Ok(data.len())
     }
 
-    fn stat(&self) -> Stat {
-        match self {
-            Self::Null => Stat::from_char(0x6E75_6C6C, 1),
-            Self::Zero => Stat::from_char(0x7A65_726F, 2),
-            Self::Random => Stat::from_char(0x7572_616E, 3),
-        }
+    fn stat(&self, _file: &OpenFile, _cx: &mut Cx) -> Result<Stat, Errno> {
+        Ok(self.node())
     }
 
-    fn poll(&self) -> Ready {
+    fn poll(&self, _file: &OpenFile, _cx: &mut Cx) -> Ready {
         Ready { read: true, write: true, ..Ready::default() }
     }
 
@@ -441,6 +431,7 @@ impl WeakEntropy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use devabi::DEV_CLASS_NET;
 
     /// The path shape: hex pair without leading zeros, decimal ECAM.
     #[test]

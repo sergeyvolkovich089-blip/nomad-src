@@ -804,6 +804,12 @@ fn readdir_lists_and_paginates() {
     }
     all.sort();
     assert_eq!(all, vec!["a", "b", "c", "d"]);
+    // rewinddir: the walk starts over.
+    let mut buf = [0u8; 512];
+    assert_eq!(p.getdents(fd, &mut buf).unwrap(), 0);
+    assert_eq!(p.lseek(fd, 0, SEEK_SET).unwrap(), 0);
+    let n = p.getdents(fd, &mut buf).unwrap();
+    assert_eq!(mimoza_libposix::stat::DirentIter::new(&buf[..n]).count(), 4);
     p.close(fd).unwrap();
     // A too-small buffer: EINVAL (one record is the floor).
     let fd = p.open("/list", O_RDONLY | O_DIRECTORY).unwrap();

@@ -29,17 +29,12 @@ use crate::api::{O_ACCMODE, O_APPEND, O_RDONLY, O_WRONLY};
 /// rest are this library's own planes).
 ///
 /// The `handle` word reads per plane: `Fs` — the server's fid;
-/// `Dev`/`Proc` — a registry id (`Posix`'s own `paths`/`streams`
-/// tables); `Sock` — the socket slot; `Object` and `Console` carry no
+/// `Sock` — the socket slot; `Object` and `Console` carry no
 /// handle at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plane {
     /// srv-fs's own row (the `Vfs` seam's handle).
     Fs,
-    /// A claimed device's stream session (`/dev/device/...`).
-    Dev,
-    /// A synthetic /proc node (generated at read time).
-    Proc,
     /// A datagram-socket slot (the net plane).
     Sock,
     /// A kind that is already its own object ([`OpenFile::ops`]). When
@@ -81,9 +76,6 @@ pub struct OpenFile {
     /// What the file does ([`Plane::Object`]'s; the other planes hold
     /// [`Unmoved`] here and are still matched in the api).
     pub ops: Box<dyn FileOps>,
-    /// The device word (the ECAM id the /dev planes' `S_IFCHR`/
-    /// `S_IFBLK` rows report as `st_rdev`; 0 on the Fs plane).
-    pub rdev: u64,
     /// The access direction the open asked for (the O_ACCMODE bits,
     /// client-side enforced: a write on an O_RDONLY fd is `EBADF`,
     /// POSIX's own word).
@@ -112,7 +104,6 @@ impl OpenFile {
             kind,
             plane,
             ops: Box::new(Unmoved),
-            rdev: 0,
             writable: access != O_RDONLY,
             readable: access != O_WRONLY,
             flags: Cell::new(flags),
@@ -150,10 +141,10 @@ impl FileOps for Unmoved {
     fn write(&self, _: &OpenFile, _: &mut Cx, _: &[u8]) -> Result<usize, crate::Errno> {
         Err(crate::Errno::BadF)
     }
-    fn stat(&self) -> Stat {
-        Stat::zeroed()
+    fn stat(&self, _: &OpenFile, _: &mut Cx) -> Result<Stat, crate::Errno> {
+        Err(crate::Errno::BadF)
     }
-    fn poll(&self) -> Ready {
+    fn poll(&self, _: &OpenFile, _: &mut Cx) -> Ready {
         Ready::default()
     }
 }

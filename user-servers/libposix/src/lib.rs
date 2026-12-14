@@ -62,6 +62,7 @@ pub mod real;
 pub mod signal;
 pub mod stat;
 pub mod stdio;
+pub mod synth;
 pub mod table;
 pub mod task;
 pub mod thread;
