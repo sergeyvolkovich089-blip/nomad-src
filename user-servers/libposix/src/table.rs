@@ -29,15 +29,11 @@ use crate::stdio::Tty;
 /// reach (the fd table's own router: `Fs` is srv-fs's handle, the
 /// rest are this library's own planes).
 ///
-/// The `handle` word reads per plane: `Fs` — the server's fid;
-/// `Sock` — the socket slot; `Object` carries no handle at
-/// all.
+/// The `handle` word is `Fs`'s: the server's fid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plane {
     /// srv-fs's own row (the `Vfs` seam's handle).
     Fs,
-    /// A datagram-socket slot (the net plane).
-    Sock,
     /// A kind that is already its own object ([`OpenFile::ops`]). When
     /// every kind is, this enum goes (ROADMAP B.4, step 2b).
     Object,
@@ -243,6 +239,12 @@ impl FdTable {
         let fd = self.free_from(0)?;
         self.put(fd, Some(Rc::new(file)));
         Ok(fd)
+    }
+
+    /// Whether one more descriptor fits (`EMFILE`): asked before taking
+    /// what a server would have to take back.
+    pub fn room(&self) -> Result<(), crate::Errno> {
+        self.free_from(0).map(|_| ())
     }
 
     /// The lowest free descriptor `>= min` below the ceiling.

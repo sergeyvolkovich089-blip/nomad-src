@@ -234,16 +234,24 @@ struct FakeNet {
     pending: Vec<(Vec<u8>, [u8; 4], u16)>,
     sent: Vec<(u64, Vec<u8>)>,
     dialed: usize,
+    /// The lanes opened and not closed.
+    open: Rc<RefCell<std::collections::BTreeSet<u64>>>,
+}
+
+impl FakeNet {
+    fn lane(&mut self) -> Result<u64, Errno> {
+        self.dialed += 1;
+        self.open.borrow_mut().insert(self.dialed as u64);
+        Ok(self.dialed as u64)
+    }
 }
 
 impl NetPlane for FakeNet {
     fn dial(&mut self, _src: u16, _dst: [u8; 4], _dst_port: u16) -> Result<u64, Errno> {
-        self.dialed += 1;
-        Ok(self.dialed as u64)
+        self.lane()
     }
     fn listen(&mut self, _port: u16) -> Result<u64, Errno> {
-        self.dialed += 1;
-        Ok(self.dialed as u64)
+        self.lane()
     }
     fn send(&mut self, handle: u64, data: &[u8]) -> Result<usize, Errno> {
         self.sent.push((handle, data.to_vec()));
@@ -266,8 +274,21 @@ impl NetPlane for FakeNet {
     fn poll(&mut self, _handle: u64) -> Result<bool, Errno> {
         Ok(!self.pending.is_empty())
     }
-    fn close(&mut self, _handle: u64) -> Result<(), Errno> {
+    fn close(&mut self, handle: u64) -> Result<(), Errno> {
+        assert!(self.open.borrow_mut().remove(&handle), "closed twice: {handle}");
         Ok(())
+    }
+    fn stream_dial(&mut self, _src: u16, _dst: [u8; 4], _port: u16) -> Result<u64, Errno> {
+        self.lane()
+    }
+    fn stream_listen(&mut self, _port: u16) -> Result<u64, Errno> {
+        self.lane()
+    }
+    fn stream_accept(&mut self, _handle: u64) -> Result<(u64, [u8; 4], u16), Errno> {
+        Ok((self.lane()?, [10, 0, 0, 9], 51000))
+    }
+    fn stream_state(&mut self, _handle: u64) -> Result<(u8, bool, bool), Errno> {
+        Ok((2, false, true))
     }
 }
 
@@ -716,6 +737,57 @@ fn the_socket_words() {
     assert_eq!(p.send_to(s2, b"aimed", None).unwrap(), 5);
     p.close(s2).unwrap();
     p.close(s).unwrap();
+}
+
+/// srv-net has few sockets: each one goes back with the last descriptor
+/// that names it, however that descriptor goes.
+#[test]
+fn every_lane_goes_back_to_the_server() {
+    let planes = FakePlanes::new();
+    let open = planes.net.open.clone();
+    let console = RecConsole { pending: planes.pending.clone(), out: planes.console_out.clone() };
+    let mut p = Posix::with_cwd_and_planes(TreeVfs::new(), console, planes, "/");
+    let lanes = || open.borrow().len();
+    let there = SockaddrIn::new([10, 0, 0, 1], 80);
+
+    // `close`, with a `dup` that outlives the first one.
+    let tcp = p.socket(2, 1, 0).unwrap();
+    p.connect(tcp, &there).unwrap();
+    let copy = p.dup(tcp).unwrap();
+    p.close(tcp).unwrap();
+    assert_eq!(lanes(), 1);
+    p.close(copy).unwrap();
+    assert_eq!(lanes(), 0);
+
+    // `dup2` over it; a UDP socket aimed twice holds one lane.
+    let udp = p.socket(2, 2, 0).unwrap();
+    p.connect(udp, &there).unwrap();
+    p.connect(udp, &there).unwrap();
+    assert_eq!(lanes(), 1);
+    p.dup2(0, udp).unwrap();
+    assert_eq!(lanes(), 0);
+    p.close(udp).unwrap();
+
+    // `accept` with no descriptor to give leaves the connection alone.
+    let door = p.socket(2, 1, 0).unwrap();
+    p.bind(door, &there).unwrap();
+    p.listen(door).unwrap();
+    let mut peer = SockaddrIn::unspec();
+    let got = p.accept(door, Some(&mut peer)).unwrap();
+    assert_eq!((peer.octets(), peer.port()), ([10, 0, 0, 9], 51000));
+    assert_eq!(p.getpeername(got).unwrap(), Some(([10, 0, 0, 9], 51000)));
+    assert_eq!(lanes(), 2);
+    while p.dup(0).is_ok() {}
+    assert_eq!(p.accept(door, None), Err(Errno::MFile));
+    assert_eq!(lanes(), 2);
+    p.close(got).unwrap();
+    p.close(door).unwrap();
+    assert_eq!(lanes(), 0);
+
+    // Not a socket; not a descriptor.
+    assert_eq!(p.connect(0, &there), Err(Errno::NotSock));
+    assert_eq!(p.accept(0, None), Err(Errno::NotSock));
+    assert_eq!(p.getsockname(4000), Err(Errno::BadF));
 }
 
 /// B.2 (2026-12-12): the socket() flag bits, bind port 0's ephemeral

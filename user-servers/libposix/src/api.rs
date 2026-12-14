@@ -78,13 +78,14 @@ use crate::devfs::{DevFs, DevStream, Well};
 use crate::environ::Environ;
 use crate::errno::Errno;
 use crate::file::Cx;
+use crate::netsock::Socket;
 use crate::path::{self, SYMLOOP_MAX};
 use crate::planes::Planes;
 use crate::procfs::{ProcFile, ProcFs};
 use crate::signal::{Sigaction, Sigset, SignalBroker};
 use crate::stdio::{Console, Tty};
 use crate::stat::{
-    pack_dirent, Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT, S_IFSOCK, UTIME_NOW,
+    pack_dirent, Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT, UTIME_NOW,
     UTIME_OMIT,
 };
 use crate::synth::SynthDir;
@@ -199,8 +200,8 @@ pub struct Posix<V: Vfs, C: Console, P: Planes> {
     cwd: String,
     /// The /dev tree (the ENUM snapshot + the console arm word).
     devfs: DevFs,
-    /// The socket slot table.
-    socks: crate::netsock::SockTable,
+    /// [`Posix::salt_ports`].
+    port_salt: u64,
     /// The process's own environment block.
     environ: Environ,
     /// The process's own cmdline blob (NUL-separated argv — the
@@ -267,7 +268,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             table,
             cwd: cwd.to_string(),
             devfs: DevFs::new(),
-            socks: crate::netsock::SockTable::new(),
+            port_salt: 0,
             environ: Environ::new(),
             cmdline: b"\0".to_vec(),
             entropy: crate::devfs::WeakEntropy::new(seed),
@@ -839,11 +840,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let handle = file.handle;
         match file.plane {
             Plane::Fs => self.vfs.close(handle).map_err(|e| e.errno()),
-            Plane::Sock => match self.planes.net() {
-                Some(net) => self.socks.close(handle, net),
-                None => Err(Errno::Io),
-            },
-            Plane::Object => Ok(()),
+            Plane::Object => file.ops.release(&mut self.cx(false)),
         }
     }
 
@@ -927,25 +924,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Ok(total)
             }
             Plane::Object => d.ops.read(&d, &mut self.cx(intr), buf),
-            Plane::Sock => {
-                let r = {
-                    let Some(net) = self.planes.net() else {
-                        return Err(Errno::Io);
-                    };
-                    if d.kind == crate::netsock::FS_KIND_STREAM {
-                        self.socks.stream_recv(d.handle, buf, net)
-                    } else {
-                        self.socks.recv(d.handle, buf, net).map(|(n, _, _)| n)
-                    }
-                };
-                match r {
-                    Ok(n) => {
-                        d.advance(n as u64);
-                        Ok(n)
-                    }
-                    Err(e) => Err(self.eintr_word(e, intr)),
-                }
-            }
         }
     }
 
@@ -1006,22 +984,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Ok(total)
             }
             Plane::Object => d.ops.write(&d, &mut self.cx(false), data),
-            Plane::Sock => {
-                let Some(net) = self.planes.net() else {
-                    return Err(Errno::Io);
-                };
-                let n = if d.kind == crate::netsock::FS_KIND_STREAM {
-                    match self.socks.stream_send(d.handle, data, net)? {
-                        // The lane's buffer is full: would block.
-                        0 if !data.is_empty() => return Err(Errno::Again),
-                        n => n,
-                    }
-                } else {
-                    self.socks.send(d.handle, data, net)?
-                };
-                d.advance(n as u64);
-                Ok(n)
-            }
         }
     }
 
@@ -1188,10 +1150,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
             Plane::Object => {
                 *out = d.ops.stat(&d, &mut self.cx(false))?;
-                Ok(())
-            }
-            Plane::Sock => {
-                *out = Stat::from_synth(S_IFSOCK, d.handle, 0, 0);
                 Ok(())
             }
         }
@@ -1833,73 +1791,57 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         Ok((rf, wf))
     }
 
-    /// `socket(2)`: AF_INET datagram slots only — the vocabulary gate
-    /// (`EAFNOSUPPORT`/`ENOSYS` the honest refusals, the netsock
-    /// module's own docs).
+    /// `socket(2)`: IPv4, UDP or TCP ([`Socket`]).
     pub fn socket(&mut self, domain: i32, ty: i32, _proto: i32) -> Result<i32, Errno> {
-        if domain != crate::netsock::AF_INET {
+        use crate::netsock::{AF_INET, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM};
+        if domain != AF_INET {
             return Err(Errno::AfNoSup);
         }
-        // B.2 (2026-12-12): the flag bits ride the type word —
-        // SOCK_NONBLOCK births the description O_NONBLOCK,
-        // SOCK_CLOEXEC the per-fd CLOEXEC set (musl's own values).
-        let flags = crate::netsock::SOCK_NONBLOCK | crate::netsock::SOCK_CLOEXEC;
-        let base = ty & !flags;
-        if base != crate::netsock::SOCK_DGRAM && base != crate::netsock::SOCK_STREAM {
-            // The stream round landed: TCP rides srv-net's v3 wing
-            // (smoltcp's own sockets — the dial/listen/accept/send/
-            // recv row over the same seam). Anything else is still
-            // nobody's word.
-            return Err(Errno::NoSys);
-        }
-        let stream = base == crate::netsock::SOCK_STREAM;
-        let id = self.socks.alloc();
-        let kind = if stream { crate::netsock::FS_KIND_STREAM } else { fs::FS_KIND_FILE };
-        let nonblock = if ty & crate::netsock::SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 };
-        match self.table.alloc(OpenFile::new(Plane::Sock, id, kind, O_RDWR | nonblock)) {
-            Ok(fd) => {
-                if ty & crate::netsock::SOCK_CLOEXEC != 0 {
-                    self.table.set_cloexec(fd as usize, true)?;
-                }
-                Ok(fd as i32)
-            }
-            Err(e) => {
-                if let Some(net) = self.planes.net() {
-                    let _ = self.socks.close(id, net);
-                }
-                Err(e)
-            }
-        }
+        let stream = match ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC) {
+            SOCK_STREAM => true,
+            SOCK_DGRAM => false,
+            _ => return Err(Errno::NoSys),
+        };
+        let nonblock = if ty & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 };
+        let socket = Socket::new(self.next_row_id(), self.port_salt, stream);
+        let fd = self.table.alloc(OpenFile::object(socket, fs::FS_KIND_FILE, O_RDWR | nonblock))?;
+        self.table.set_cloexec(fd, ty & SOCK_CLOEXEC != 0)?;
+        Ok(fd as i32)
     }
 
-    /// The fd's lane kind (B.2): `true` = a TCP stream slot. The C
-    /// connect row asks BEFORE the probe loop — a datagram dial needs
-    /// no handshake wait (the old mix-wall probe is gone).
+    /// Runs `call` on the socket behind `fd`.
+    fn on_socket<R>(&self, fd: i32, call: impl FnOnce(&Socket) -> R) -> Result<R, Errno> {
+        let file = self.table.get(fd as usize)?;
+        file.ops.socket().map(call).ok_or(Errno::NotSock)
+    }
+
+    /// Runs `call` on the socket behind `fd` and the network (`EIO`: the
+    /// process was not granted one).
+    fn on_net<R>(
+        &mut self,
+        fd: i32,
+        call: impl FnOnce(&Socket, &mut dyn crate::netsock::NetPlane) -> Result<R, Errno>,
+    ) -> Result<R, Errno> {
+        let file = self.table.get(fd as usize)?;
+        let socket = file.ops.socket().ok_or(Errno::NotSock)?;
+        call(socket, self.planes.net().ok_or(Errno::Io)?)
+    }
+
+    /// Whether `fd` is a TCP socket: the C `connect` waits only for one.
     pub fn sock_is_stream(&self, fd: i32) -> Result<bool, Errno> {
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
-        }
-        Ok(d.kind == crate::netsock::FS_KIND_STREAM)
+        self.on_socket(fd, Socket::is_stream)
     }
 
-    /// `shutdown(2)` (B.2): the local half-close (the wire has no FIN
-    /// word yet — SHUT_RD reads EOF, SHUT_WR sends EPIPE).
+    /// `shutdown(2)` ([`Socket::shutdown`]).
     pub fn shutdown(&mut self, fd: i32, how: i32) -> Result<(), Errno> {
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
-        }
-        self.socks.shutdown(d.handle, how)
+        self.on_socket(fd, |s| s.shutdown(how))?
     }
 
-    /// `getsockopt(SO_ERROR)` (B.2): take and clear the pending error.
+    /// `getsockopt(SO_ERROR)`: takes the pending error.
     pub fn sock_error(&mut self, fd: i32) -> Result<i32, Errno> {
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
-        }
-        self.socks.take_error(d.handle)
+        let file = self.table.get(fd as usize)?;
+        let socket = file.ops.socket().ok_or(Errno::NotSock)?;
+        Ok(socket.take_error(self.planes.net()))
     }
 
     /// Starts an A lookup over the network service.
@@ -1914,176 +1856,71 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// Shifts this process's ephemeral ports.
     pub fn salt_ports(&mut self, salt: u64) {
-        self.socks.salt = salt;
+        self.port_salt = salt;
     }
 
-    /// `connect(2)`: the dial word — a datagram lane DIALs aimed, a
-    /// stream lane DIALs the TCP handshake (ASYNCHRONOUS — the
-    /// state word answers its progress; the C row's blocking connect
-    /// is the `stream_connect_pending` probe's own loop).
+    /// `connect(2)`. TCP only begins the handshake: ask
+    /// [`Posix::stream_connect_pending`] until it is over.
     pub fn connect(&mut self, fd: i32, addr: &crate::netsock::SockaddrIn) -> Result<(), Errno> {
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
-        }
-        let Some(net) = self.planes.net() else {
-            return Err(Errno::Io);
-        };
-        let stream = d.kind == crate::netsock::FS_KIND_STREAM;
-        if stream {
-            self.socks.stream_connect(d.handle, addr.octets(), addr.port(), net)
-        } else {
-            self.socks.connect(d.handle, addr.octets(), addr.port(), net)
-        }
+        self.on_net(fd, |s, net| s.connect(addr.octets(), addr.port(), net))
     }
 
-    /// The stream connect's own probe: `Ok(true)` = the handshake
-    /// landed (ESTABLISHED — the connect's success word),
-    /// `Ok(false)` = still connecting, `ECONNREFUSED` = the lane died
-    /// (a refused dial). The C row's blocking connect loops this word
-    /// with the park slices between the probes.
+    /// How a TCP `connect` goes: `true` — connected, `false` — still
+    /// under way, `ECONNREFUSED` — failed, `EINTR` — still under way and
+    /// a signal handler ran.
     pub fn stream_connect_pending(&mut self, fd: i32) -> Result<bool, Errno> {
         let intr = self.poll_gate();
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
+        match self.on_net(fd, |s, net| s.connected(net)) {
+            Ok(false) if intr => Err(Errno::Intr),
+            r => r,
         }
-        let Some(net) = self.planes.net() else {
-            return Err(Errno::Io);
-        };
-        self.socks
-            .stream_connected(d.handle, net)
-            .map_err(|e| self.eintr_word(e, intr))
     }
 
-    /// `listen(2)`: the stream door's word (the port the bind stored —
-    /// POSIX's own flow; the backlog is inert this v1). The datagram
-    /// lane's door is `bind`'s own server wing.
+    /// `listen(2)`: TCP only. The backlog is srv-net's own.
     pub fn listen(&mut self, fd: i32) -> Result<(), Errno> {
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
-        }
-        if d.kind != crate::netsock::FS_KIND_STREAM {
-            return Err(Errno::OpNotSup); // a datagram lane listens via bind
-        }
-        let Some(net) = self.planes.net() else {
-            return Err(Errno::Io);
-        };
-        self.socks.stream_listen(d.handle, net)
+        self.on_net(fd, |s, net| s.listen(net))
     }
 
-    /// `accept(2)`: the single-shot word — a landed connection
-    /// answers a fresh stream fd (the peer's address rides home);
-    /// nothing landed yet answers `EAGAIN` (the C row's blocking
-    /// accept loops the word with the park slices).
+    /// `accept(2)`: `EAGAIN` while no connection waits.
     pub fn accept(&mut self, fd: i32, addr: Option<&mut crate::netsock::SockaddrIn>) -> Result<i32, Errno> {
         let intr = self.poll_gate();
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
+        let id = self.next_row_id();
+        // No descriptor for it: the connection stays in the queue.
+        self.on_socket(fd, |_| ())?;
+        self.table.room()?;
+        let socket = self.on_net(fd, |s, net| s.accept(id, net)).map_err(|e| self.eintr_word(e, intr))?;
+        if let (Some(out), Some((ip, port))) = (addr, socket.peer()) {
+            *out = crate::netsock::SockaddrIn::new(ip, port);
         }
-        if d.kind != crate::netsock::FS_KIND_STREAM {
-            return Err(Errno::OpNotSup);
-        }
-        let Some(net) = self.planes.net() else {
-            return Err(Errno::Io);
-        };
-        let r = self.socks.stream_accept(d.handle, net);
-        match r {
-            Ok((id, ip, port)) => {
-                if let Some(a) = addr {
-                    *a = crate::netsock::SockaddrIn::new(
-                        ip,
-                        port as u16,
-                    );
-                }
-                let lane = OpenFile::new(Plane::Sock, id, crate::netsock::FS_KIND_STREAM, O_RDWR);
-                let fd = match self.table.alloc(lane) {
-                    Ok(fd) => fd as i32,
-                    Err(e) => {
-                        if let Some(net) = self.planes.net() {
-                            let _ = self.socks.close(id, net);
-                        }
-                        return Err(e);
-                    }
-                };
-                Ok(fd)
-            }
-            Err(e) => Err(self.eintr_word(e, intr)),
-        }
+        Ok(self.table.alloc(OpenFile::object(socket, fs::FS_KIND_FILE, O_RDWR))? as i32)
     }
 
-    /// `getpeername(2)`: the lane's peer word — the dial's own row (a
-    /// stream connect's aim), `None` on an unaimed lane (`ENOTCONN` at
-    /// the C row).
+    /// `getpeername(2)`; `None` — not connected.
     pub fn getpeername(&self, fd: i32) -> Result<Option<([u8; 4], u16)>, Errno> {
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
-        }
-        self.socks.peer(d.handle)
+        self.on_socket(fd, Socket::peer)
     }
 
-    /// `getsockname(2)`: the lane's bound port word (the bind's own
-    /// row; 0 when no bind rode).
+    /// `getsockname(2)`: the local port, 0 before there is one.
     pub fn getsockname(&self, fd: i32) -> Result<u16, Errno> {
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
-        }
-        self.socks.bound(d.handle)
+        self.on_socket(fd, Socket::port)
     }
 
-    /// `bind(2)`: the listen word — a datagram lane takes the server's
-    /// own door (`NS_OP_LISTEN`); a stream lane takes the LOCAL word
-    /// (the port lands in the row — the door's word for the listen).
+    /// `bind(2)`: the port; the address is always this machine's.
     pub fn bind(&mut self, fd: i32, addr: &crate::netsock::SockaddrIn) -> Result<(), Errno> {
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
-        }
-        if d.kind == crate::netsock::FS_KIND_STREAM {
-            return self.socks.bind_port(d.handle, addr.port());
-        }
-        let Some(net) = self.planes.net() else {
-            return Err(Errno::Io);
-        };
-        self.socks.bind(d.handle, addr.port(), net)
+        self.on_net(fd, |s, net| s.bind(addr.port(), net))
     }
 
-    /// `sendto(2)` / `send(2)` (addr `None` rides the dialed lane —
-    /// a stream lane takes the stream word: the partial-take count).
+    /// `sendto(2)`; without `addr` it is `send(2)`.
     pub fn send_to(
         &mut self,
         fd: i32,
         data: &[u8],
         addr: Option<&crate::netsock::SockaddrIn>,
     ) -> Result<usize, Errno> {
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
-        }
-        let Some(net) = self.planes.net() else {
-            return Err(Errno::Io);
-        };
-        if d.kind == crate::netsock::FS_KIND_STREAM {
-            if addr.is_some() {
-                return Err(Errno::OpNotSup); // a stream lane is aimed by its dial
-            }
-            return self.socks.stream_send(d.handle, data, net);
-        }
-        match addr {
-            Some(a) => self.socks.send_to(d.handle, a.octets(), a.port(), data, net),
-            None => self.socks.send(d.handle, data, net),
-        }
+        self.on_net(fd, |s, net| s.send(data, addr.map(|a| (a.octets(), a.port())), net))
     }
 
-    /// `recvfrom(2)` / `recv(2)`: the datagram and its origin (the
-    /// addr out-word filled when the caller wants it) — a POLL POINT
-    /// first (the dry lane's `EAGAIN` becomes `EINTR` when a handler
-    /// ran). A stream lane takes the stream word (the count — the
-    /// `EAGAIN` when nothing landed, the plain `0` at a FIN's end).
+    /// `recvfrom(2)`; a datagram's sender goes to `addr`.
     pub fn recv_from(
         &mut self,
         fd: i32,
@@ -2091,38 +1928,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         addr: Option<&mut crate::netsock::SockaddrIn>,
     ) -> Result<usize, Errno> {
         let intr = self.poll_gate();
-        let d = self.table.get(fd as usize)?;
-        if d.plane != Plane::Sock {
-            return Err(Errno::NotSock);
+        let (n, from) =
+            self.on_net(fd, |s, net| s.recv(buf, net)).map_err(|e| self.eintr_word(e, intr))?;
+        if let (Some(out), Some((ip, port))) = (addr, from) {
+            *out = crate::netsock::SockaddrIn::new(ip, port);
         }
-        if d.kind == crate::netsock::FS_KIND_STREAM {
-            let Some(net) = self.planes.net() else {
-                return Err(Errno::Io);
-            };
-            let r = self.socks.stream_recv(d.handle, buf, net);
-            return match r {
-                Ok(n) => {
-                    d.advance(n as u64);
-                    Ok(n)
-                }
-                Err(e) => Err(self.eintr_word(e, intr)),
-            };
-        }
-        let r = {
-            let Some(net) = self.planes.net() else {
-                return Err(Errno::Io);
-            };
-            self.socks.recv(d.handle, buf, net)
-        };
-        match r {
-            Ok((n, ip, port)) => {
-                if let Some(a) = addr {
-                    *a = crate::netsock::SockaddrIn::new(ip, port);
-                }
-                Ok(n)
-            }
-            Err(e) => Err(self.eintr_word(e, intr)),
-        }
+        Ok(n)
     }
 
     /// `fcntl(2)`: the musl row this v2 serves — `F_DUPFD` (the
@@ -2218,20 +2029,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     intr = cx.interrupted;
                     (r.read, r.write, r.hup, r.err)
                 }
-                Plane::Sock => match self.planes.net() {
-                    Some(net) if d.kind == crate::netsock::FS_KIND_STREAM => {
-                        match self.socks.stream_poll(d.handle, net) {
-                            Ok((r, w, h)) => (r, w, h, false),
-                            Err(_) => (false, false, false, false),
-                        }
-                    }
-                    Some(net) => match self.socks.poll(d.handle, net) {
-                        Ok(true) => (true, true, false, false),
-                        Ok(false) => (false, true, false, false),
-                        Err(_) => (false, false, false, false),
-                    },
-                    None => (false, false, false, false),
-                },
             };
             if f.events & POLLIN != 0 && rin {
                 f.revents |= POLLIN;
@@ -3705,6 +3502,5 @@ fn inherit_word(file: &OpenFile) -> Option<u8> {
     match file.plane {
         Plane::Fs => Some(crate::task::PLANE_FS),
         Plane::Object => file.ops.inherit_word(),
-        Plane::Sock => None,
     }
 }

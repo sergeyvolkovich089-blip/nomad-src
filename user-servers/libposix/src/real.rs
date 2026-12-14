@@ -4167,6 +4167,12 @@ pub mod c {
                     return -1;
                 }
                 Ok(false) => park_slice(),
+                // A non-blocking connect is under way whatever ran.
+                Err(Errno::Intr) if nonblock => {
+                    set_errno(Errno::InProgress.code());
+                    return -1;
+                }
+                Err(Errno::Intr) if st.take_restart() => {}
                 Err(e) => {
                     set_errno(e.code());
                     return -1; // refused, dead, or interrupted — the honest words

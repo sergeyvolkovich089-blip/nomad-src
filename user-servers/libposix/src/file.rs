@@ -7,12 +7,12 @@
 //! what belongs to the process reaches it through [`Cx`].
 //!
 //! The kinds move here from [`crate::table::Plane`] one at a time
-//! (ROADMAP B.4, step 2b). Still there: srv-fs's files and the
-//! sockets.
+//! (ROADMAP B.4, step 2b). Still there: srv-fs's files.
 
 use crate::devfs::{DevFs, WeakEntropy};
 use crate::environ::Environ;
 use crate::errno::Errno;
+use crate::netsock::Socket;
 use crate::planes::Planes;
 use crate::procfs::Facts;
 use crate::signal::{Outcome, SIGALRM, SignalBroker};
@@ -122,7 +122,7 @@ pub struct Ready {
 ///
 /// The caller has already checked the descriptor and its access mode.
 /// Every method takes `&self`: descriptors share the object. The last
-/// descriptor's close drops it.
+/// descriptor's close calls [`FileOps::release`], then drops it.
 pub trait FileOps: Debug {
     /// `read(2)`; `0` is the end of the file.
     fn read(&self, file: &OpenFile, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno>;
@@ -135,6 +135,17 @@ pub trait FileOps: Debug {
 
     /// `poll(2)`: the state right now, without waiting.
     fn poll(&self, file: &OpenFile, cx: &mut Cx) -> Ready;
+
+    /// The last descriptor is closed: give back what a server holds for
+    /// the file. What the process itself holds goes with the drop.
+    fn release(&self, _cx: &mut Cx) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    /// The socket calls' way in; `None` — `ENOTSOCK`.
+    fn socket(&self) -> Option<&Socket> {
+        None
+    }
 
     /// Whether `lseek(2)` moves the cursor (`ESPIPE` otherwise).
     fn seekable(&self) -> bool {

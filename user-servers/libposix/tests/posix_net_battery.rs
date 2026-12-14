@@ -1,5 +1,5 @@
 //! The stream battery (the E round — srv-net's v3 wing): the
-//! `SockTable`'s TCP rows over a scripted `NetPlane` — the dial, the
+//! [`Socket`]'s TCP side over a scripted `NetPlane` — the dial, the
 //! connect probe's state machine (connecting/established/refused),
 //! the listen/accept discipline (the door re-arms, the accepted lane
 //! is a fresh slot), the send/recv words (partial take, EAGAIN, the
@@ -8,7 +8,8 @@
 //! tests (the real smoltcp over a loopback cable — the strongest seam
 //! the discipline allows); this battery owns the CLIENT's half.
 
-use mimoza_libposix::netsock::{stream_state, NetPlane, SockTable};
+use mimoza_libposix::file::Ready;
+use mimoza_libposix::netsock::{stream_state, NetPlane, Socket};
 use mimoza_libposix::Errno;
 use std::collections::BTreeMap;
 use std::vec::Vec;
@@ -140,7 +141,7 @@ impl NetPlane for StreamNet {
         match self.lanes.get(&handle) {
             Some(l) => {
                 let readable = !l.inbound.is_empty();
-                Ok((l.state, readable, true))
+                Ok((l.state, readable, l.state == stream_state::ESTABLISHED))
             }
             None => Err(Errno::BadF),
         }
@@ -155,21 +156,20 @@ impl NetPlane for StreamNet {
 /// refused lane's word, the lane-less refusal.
 #[test]
 fn the_stream_connect_probe() {
-    let mut t = SockTable::new();
     let mut net = StreamNet::default();
-    let s = t.alloc();
+    let s = Socket::new(1, 0, true);
     // A lane-less slot: the probe refuses ENOTCONN.
-    assert_eq!(t.stream_connected(s, &mut net), Err(Errno::NoTConn));
+    assert_eq!(s.connected(&mut net), Err(Errno::NoTConn));
     // The dial: the probe answers still-connecting.
-    t.stream_connect(s, [10, 0, 0, 1], 80, &mut net).unwrap();
-    assert_eq!(t.stream_connected(s, &mut net), Ok(false));
+    s.connect([10, 0, 0, 1], 80, &mut net).unwrap();
+    assert_eq!(s.connected(&mut net), Ok(false));
     // The handshake lands (the script's word): established.
-    let handle = t.row_handle(s).unwrap();
+    let handle = s.lane().unwrap();
     net.lanes.get_mut(&handle).unwrap().state = stream_state::ESTABLISHED;
-    assert_eq!(t.stream_connected(s, &mut net), Ok(true));
+    assert_eq!(s.connected(&mut net), Ok(true));
     // A refused dial: the closed lane's word.
     net.lanes.get_mut(&handle).unwrap().state = stream_state::CLOSED;
-    assert_eq!(t.stream_connected(s, &mut net), Err(Errno::ConnRefused));
+    assert_eq!(s.connected(&mut net), Err(Errno::ConnRefused));
 }
 
 /// The listen/accept discipline: the bind-port word first (the local
@@ -177,53 +177,51 @@ fn the_stream_connect_probe() {
 /// slot with the peer home, the EAGAIN when nothing landed.
 #[test]
 fn the_stream_listen_and_accept() {
-    let mut t = SockTable::new();
     let mut net = StreamNet::default();
-    let s = t.alloc();
+    let s = Socket::new(2, 0, true);
     // listen before bind: EINVAL (the door has no word).
-    assert_eq!(t.stream_listen(s, &mut net), Err(Errno::InVal));
+    assert_eq!(s.listen(&mut net), Err(Errno::InVal));
     // The bind's local word, then the listen's server word.
-    t.bind_port(s, 8080).unwrap();
-    t.stream_listen(s, &mut net).unwrap();
+    s.bind(8080, &mut net).unwrap();
+    s.listen(&mut net).unwrap();
     // Nothing landed: EAGAIN.
-    assert_eq!(t.stream_accept(s, &mut net), Err(Errno::Again));
+    assert_eq!(s.accept(9, &mut net).map(|_| ()), Err(Errno::Again));
     // A connection lands on the door: the accept answers a fresh slot
     // with the peer home.
-    let door = t.row_handle(s).unwrap();
+    let door = s.lane().unwrap();
     net.doors.entry(8080).or_default().push((door, [10, 0, 0, 9], 51000));
-    let (lane, ip, port) = t.stream_accept(s, &mut net).unwrap();
-    assert_ne!(lane, s, "the accepted lane is its own slot");
-    assert_eq!((ip, port), ([10, 0, 0, 9], 51000));
+    let lane = s.accept(10, &mut net).unwrap();
+    assert_ne!(lane.lane(), s.lane(), "the accepted lane is its own slot");
+    assert_eq!(lane.peer(), Some(([10, 0, 0, 9], 51000)));
     // The door keeps listening (the fresh-listener discipline): a
     // second landed connection answers a second fresh slot.
     net.doors.entry(8080).or_default().push((door, [10, 0, 0, 8], 51001));
-    let (lane2, _, _) = t.stream_accept(s, &mut net).unwrap();
-    assert_ne!(lane2, lane);
+    let lane2 = s.accept(11, &mut net).unwrap();
+    assert_ne!(lane2.lane(), lane.lane());
 }
 
 /// The send/recv words: the partial take, the EAGAIN nothing-yet, the
 /// FIN's drained EOF — and the lane-less refusals.
 #[test]
 fn the_stream_send_recv_words() {
-    let mut t = SockTable::new();
     let mut net = StreamNet::default();
-    let s = t.alloc();
+    let s = Socket::new(3, 0, true);
     // A lane-less slot: ENOTCONN on both words.
-    assert_eq!(t.stream_send(s, b"x", &mut net), Err(Errno::NoTConn));
-    assert_eq!(t.stream_recv(s, &mut [0u8; 8], &mut net), Err(Errno::NoTConn));
+    assert_eq!(s.send(b"x", None, &mut net), Err(Errno::NoTConn));
+    assert_eq!(s.recv(&mut [0u8; 8], &mut net), Err(Errno::NoTConn));
     // Dial, establish, send: the count the lane took.
-    t.stream_connect(s, [10, 0, 0, 1], 80, &mut net).unwrap();
-    assert_eq!(t.stream_send(s, b"GET /", &mut net).unwrap(), 5);
+    s.connect([10, 0, 0, 1], 80, &mut net).unwrap();
+    assert_eq!(s.send(b"GET /", None, &mut net).unwrap(), 5);
     // The inbound queue: recv answers the bytes; a dry lane EAGAINs.
-    let handle = t.row_handle(s).unwrap();
+    let handle = s.lane().unwrap();
     net.lanes.get_mut(&handle).unwrap().inbound.push(b"HTTP/1.1 200 OK".to_vec());
     let mut buf = [0u8; 32];
-    assert_eq!(t.stream_recv(s, &mut buf, &mut net).unwrap(), 15);
+    assert_eq!(s.recv(&mut buf, &mut net).unwrap(), (15, None));
     assert_eq!(&buf[..15], b"HTTP/1.1 200 OK");
-    assert_eq!(t.stream_recv(s, &mut buf, &mut net), Err(Errno::Again));
+    assert_eq!(s.recv(&mut buf, &mut net), Err(Errno::Again));
     // The FIN's drained end: the plain 0 (the EOF word).
     net.lanes.get_mut(&handle).unwrap().state = stream_state::CLOSED;
-    assert_eq!(t.stream_recv(s, &mut buf, &mut net), Ok(0));
+    assert_eq!(s.recv(&mut buf, &mut net), Ok((0, None)));
 }
 
 /// The datagram slots stay whole: the stream wing never touches the
@@ -231,19 +229,18 @@ fn the_stream_send_recv_words() {
 /// v3-mix wall's sibling).
 #[test]
 fn the_datagram_slots_ride_as_before() {
-    let mut t = SockTable::new();
     let mut net = StreamNet::default();
-    let s = t.alloc();
+    let s = Socket::new(4, 0, false);
     // The datagram row's own connect word rides the dial (the
     // established script — the fake's datagram answer).
-    t.connect(s, [10, 0, 0, 1], 53, &mut net).unwrap();
+    s.connect([10, 0, 0, 1], 53, &mut net).unwrap();
     // The stream probe on a datagram lane: the state word's answer
     // (the fake scripts it established — the CLIENT's honest word is
     // srv-net's E_NOT_STREAM; the table rides whatever the plane
     // answers).
-    let _ = t.stream_connected(s, &mut net);
+    let _ = s.connected(&mut net);
     // The peer word home.
-    assert_eq!(t.peer(s).unwrap(), Some(([10, 0, 0, 1], 53)));
+    assert_eq!(s.peer(), Some(([10, 0, 0, 1], 53)));
 }
 
 /// B.2 (2026-12-12): the local words — bind port 0's ephemeral assign
@@ -251,35 +248,96 @@ fn the_datagram_slots_ride_as_before() {
 /// after the dead connect probe.
 #[test]
 fn the_local_half_close_and_error_words() {
-    let mut t = SockTable::new();
     let mut net = StreamNet::default();
-    let s = t.alloc();
+    let s = Socket::new(5, 0, true);
     // bind port 0: the ephemeral word, readable back (stream lane).
-    t.bind_port(s, 0).unwrap();
-    assert!(t.bound(s).unwrap() >= 49152);
+    s.bind(0, &mut net).unwrap();
+    assert!(s.port() >= 49152);
     // The datagram bind's port 0 too.
-    let d = t.alloc();
-    t.bind(d, 0, &mut net).unwrap();
-    assert!(t.bound(d).unwrap() >= 49152);
+    let d = Socket::new(6, 0, false);
+    d.bind(0, &mut net).unwrap();
+    assert!(d.port() >= 49152);
     // The dead probe lands in SO_ERROR; the take clears it.
-    t.stream_connect(s, [10, 0, 0, 1], 80, &mut net).unwrap();
-    let h = t.row_handle(s).unwrap();
+    s.connect([10, 0, 0, 1], 80, &mut net).unwrap();
+    let h = s.lane().unwrap();
     net.lanes.get_mut(&h).unwrap().state = stream_state::CLOSED;
-    assert_eq!(t.stream_connected(s, &mut net), Err(Errno::ConnRefused));
-    assert_eq!(t.take_error(s).unwrap(), 111);
-    assert_eq!(t.take_error(s).unwrap(), 0);
+    assert_eq!(s.connected(&mut net), Err(Errno::ConnRefused));
+    assert_eq!(s.take_error(Some(&mut net)), 111);
+    assert_eq!(s.take_error(Some(&mut net)), 0);
     // shutdown: SHUT_WR sends EPIPE, SHUT_RD reads EOF (datagram).
-    let d2 = t.alloc();
-    t.connect(d2, [10, 0, 0, 1], 53, &mut net).unwrap();
-    t.shutdown(d2, 1).unwrap();
-    assert_eq!(t.send(d2, b"x", &mut net), Err(Errno::Pipe));
-    assert_eq!(t.send_to(d2, [10, 0, 0, 1], 53, b"x", &mut net), Err(Errno::Pipe));
-    t.shutdown(d2, 0).unwrap();
+    let d2 = Socket::new(7, 0, false);
+    d2.connect([10, 0, 0, 1], 53, &mut net).unwrap();
+    d2.shutdown(1).unwrap();
+    assert_eq!(d2.send(b"x", None, &mut net), Err(Errno::Pipe));
+    assert_eq!(d2.send(b"x", Some(([10, 0, 0, 1], 53)), &mut net), Err(Errno::Pipe));
+    d2.shutdown(0).unwrap();
     let mut buf = [0u8; 8];
-    assert_eq!(t.recv(d2, &mut buf, &mut net).unwrap(), (0, [0; 4], 0));
-    assert_eq!(t.shutdown(d2, 9), Err(Errno::InVal));
+    assert_eq!(d2.recv(&mut buf, &mut net).unwrap(), (0, None));
+    assert_eq!(d2.shutdown(9), Err(Errno::InVal));
     // The stream lane's own bits.
-    t.shutdown(s, 2).unwrap();
-    assert_eq!(t.stream_send(s, b"x", &mut net), Err(Errno::Pipe));
-    assert_eq!(t.stream_recv(s, &mut buf, &mut net).unwrap(), 0);
+    s.shutdown(2).unwrap();
+    assert_eq!(s.send(b"x", None, &mut net), Err(Errno::Pipe));
+    assert_eq!(s.recv(&mut buf, &mut net).unwrap(), (0, None));
+}
+
+/// A non-blocking `connect`: `poll` and `SO_ERROR` tell the outcome to a
+/// program that never asks again by `connect`.
+#[test]
+fn a_refused_connect_is_told_by_poll_and_so_error() {
+    let mut net = StreamNet::default();
+    let s = Socket::new(1, 0, true);
+    s.connect([10, 0, 0, 1], 80, &mut net).unwrap();
+    assert_eq!(s.ready(&mut net), Ready::default());
+    assert_eq!(s.take_error(Some(&mut net)), 0);
+    net.lanes.get_mut(&s.lane().unwrap()).unwrap().state = stream_state::CLOSED;
+    let r = s.ready(&mut net);
+    assert!(r.err && r.hup && !r.write);
+    assert_eq!(s.take_error(Some(&mut net)), Errno::ConnRefused.code());
+    assert_eq!(s.take_error(Some(&mut net)), 0);
+}
+
+/// A connection that ended is not a connection that failed.
+#[test]
+fn a_hang_up_is_no_socket_error() {
+    let mut net = StreamNet::default();
+    let s = Socket::new(1, 0, true);
+    s.connect([10, 0, 0, 1], 80, &mut net).unwrap();
+    // It answered and hung up before anybody asked.
+    let lane = net.lanes.get_mut(&s.lane().unwrap()).unwrap();
+    lane.state = stream_state::CLOSED;
+    lane.inbound.push(b"bye".to_vec());
+    assert_eq!(s.connected(&mut net), Ok(true));
+    assert_eq!(s.take_error(Some(&mut net)), 0);
+    let mut buf = [0u8; 8];
+    assert_eq!(s.recv(&mut buf, &mut net).unwrap().0, 3);
+    let r = s.ready(&mut net);
+    assert!(r.read && r.hup && !r.err);
+}
+
+/// `bind` before a TCP `connect` picks the local port; a second `listen`
+/// opens no second door.
+#[test]
+fn a_bound_port_is_kept() {
+    let mut net = StreamNet::default();
+    let s = Socket::new(1, 0, true);
+    s.bind(4000, &mut net).unwrap();
+    s.connect([10, 0, 0, 1], 80, &mut net).unwrap();
+    assert_eq!(s.port(), 4000);
+    let door = Socket::new(2, 0, true);
+    door.bind(4001, &mut net).unwrap();
+    door.listen(&mut net).unwrap();
+    let lane = door.lane();
+    door.listen(&mut net).unwrap();
+    assert_eq!(door.lane(), lane);
+}
+
+/// `bind`, then `connect` on UDP: `send` has somebody to send to.
+#[test]
+fn a_bound_datagram_socket_can_be_aimed() {
+    let mut net = StreamNet::default();
+    let s = Socket::new(1, 0, false);
+    s.bind(4000, &mut net).unwrap();
+    assert_eq!(s.send(b"x", None, &mut net), Err(Errno::NoTConn));
+    s.connect([10, 0, 0, 1], 53, &mut net).unwrap();
+    assert_eq!(s.send(b"x", None, &mut net), Ok(1));
 }
