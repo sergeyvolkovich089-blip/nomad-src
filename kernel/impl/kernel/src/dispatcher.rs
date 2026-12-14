@@ -440,9 +440,9 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
             // Задача мертва: продолжение — idle-континуация (её стек
             // больше не исполняется; возврат kernel-стека и XSAVE-кадра —
             // kill-путь п.10/И11, отложенно-инлайн).
-            // SAFETY: idle-контекст этого CPU; мы на стеке умершей
-            // задачи — switch_to сохранит его состояние и уйдёт в idle.
-            unsafe { exit_to_idle(ctx) };
+            // SAFETY: мы на стеке умершей задачи (его возврат отложен до
+            // idle-цикла), IF=0; к её записи больше не обращаемся.
+            unsafe { idle_from_dead() };
         }
     }
 
@@ -453,7 +453,7 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
 
     // Казни чужих НЕ-исполняющихся жертв (kill-очередь: TASK_KILL/
     // TASK_GROUP_KILL/TASK_RESUME-KILL). Наш собственный кадр не тронут.
-    crate::kill::drain_pending(cpu, REGISTRY.get().unwrap(), NOTIFICATIONS.get().unwrap(), &mut queue_lock());
+    drain_kills(cpu);
 
     // Приговор себе (TASK_KILL из чужого ядра или по себе): тот же
     // путь, что TASK_EXIT.
@@ -477,7 +477,7 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
             );
             crate::boot::trace("core: task kill (safe-point) — kill");
             // SAFETY: как у TASK_EXIT — мы на стеке умершей задачи.
-            unsafe { exit_to_idle(ctx) };
+            unsafe { idle_from_dead() };
         }
 
         // Отзыв воркера (WORKER_RECALL): снять верхнюю ступень доната —
@@ -801,6 +801,21 @@ fn queue_lock() -> ksync::MutexGuard<'static, task_manager::carbon_bridge::RunQu
     q[current_cpu().as_u32() as usize].lock()
 }
 
+/// Исполнить казни из kill-очереди. Жертва, чей CPU ещё на её стеке,
+/// ждётся здесь: до свитча ему остались микросекунды, а сам он ничего
+/// не ждёт от нас, кроме подтверждения shootdown.
+fn drain_kills(cpu: CpuId) {
+    let (reg, nt) = (REGISTRY.get().unwrap(), NOTIFICATIONS.get().unwrap());
+    loop {
+        let left = crate::kill::drain_pending(cpu, reg, nt, &mut queue_lock());
+        if !left {
+            return;
+        }
+        arch_x86::tlb::quiesce();
+        core::hint::spin_loop();
+    }
+}
+
 /// Возврат на idle-стек этого CPU. Idle-цикл запускается с начала,
 /// поэтому сбрасываем и RIP, и RSP: сохранённый RSP указывает внутрь
 /// старого кадра, который больше не будет развёрнут.
@@ -818,17 +833,6 @@ unsafe fn switch_to_idle(ctx: *mut Context, cpu: CpuId) {
         );
         (*ctx).switch_to(idle);
     }
-}
-
-/// Смерть текущей задачи: свитч в idle без возврата.
-///
-/// # Safety
-/// ctx — контекст умершей задачи (стек ещё валиден: switch_to пишет в
-/// него сохраняемые регистры; после свитча память задачи не трогается).
-unsafe fn exit_to_idle(ctx: *mut Context) {
-    // SAFETY: см. контракт функции.
-    unsafe { switch_to_idle(ctx, current_cpu()) };
-    unreachable!("exit_to_idle: свитч в idle не возвращается")
 }
 
 /// Диспетчер до ближайшего свитча. Каждая ветка — switch_to; «возврат»
@@ -998,6 +1002,8 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
         kick_ready = !rec.task.restart_syscall && rec.task.kick_ready();
         ptr = &raw mut rec.task.ctx as usize;
         kstack = rec.task.ctx.kstack_top as usize;
+        // Мы уже обязаны быть единственным CPU задачи (Running).
+        rec.task.ctx.on_cpu = 1;
     });
     if alarm.is_set() {
         crate::alarm::cancel_on_wake(p.id, alarm);
@@ -1125,7 +1131,7 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
         }
         // Шаг 24: казни из kill-очереди (безопасная точка idle —
         // сисколл-путь дренирует свои сразу, здесь догоняем чужие).
-        crate::kill::drain_pending(cpu, reg, nt, &mut queue_lock());
+        drain_kills(cpu);
         // Отложенный возврат kernel-стека (п.10): мы на idle-стеке,
         // стек убитой задачи покинут — кадры можно вернуть пейджеру.
         // Покрывает оба kill-пути: фолт-kill выше в этой же итерации;
@@ -1137,10 +1143,11 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
         // Ушедшая в idle задача: её отрезок закрыт.
         account_switch(ci, None);
 
+        let steal_held;
         let popped = {
             let mut q = queue_lock();
             let p = pick_with_wakes(reg, nt, cpu, &mut q);
-            drop(q);
+            steal_held = q.take_steal_held();
             p
         };
 
@@ -1150,6 +1157,12 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
             // SAFETY: idle-контекст и next — этого CPU.
             unsafe { (*idle_ctx()).switch_to(&mut *next) };
             // Свитч «вернулся» = кто-то ушёл в idle: новый круг выбора.
+            continue;
+        }
+        if steal_held {
+            // Готовая задача есть, её CPU вот-вот сойдёт с её стека.
+            arch_x86::tlb::quiesce();
+            core::hint::spin_loop();
             continue;
         }
         // Idle-континуация наследует RFLAGS без IF: включаем явно —
@@ -1178,22 +1191,34 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
     }
 }
 
-/// Фолт-путь (п.6): жертва помечена, переходим на idle-стек.
+/// Уйти со стека задачи, которой больше не будет, на idle-стек.
 ///
-/// Вызывается со стека задачи-жертвы после записи dying_task.
-/// Idle-цикл забирает запись и уничтожает задачу.
+/// Вызывается со стека жертвы: после `mark_dying` (фолт — запись
+/// уничтожит idle-цикл) или после `kill_task` (выход — записи уже нет).
+/// Поэтому не `switch_to`: он сохранил бы регистры в `ctx`
+/// освобождённой записи, а её место мог занять другой CPU новой
+/// задачей — та получала чужой `kernel_rsp` и падала при первом же
+/// запуске (тройной фолт, 2026-12-14). Третий случай — фолт с
+/// `fault_bind`: запись остаётся ждать решения супервизора.
 ///
 /// # Safety
 /// Стек задачи и idle-стек этого CPU валидны, прерывания выключены.
-pub unsafe fn idle_from_fault() -> ! {
+pub unsafe fn idle_from_dead() -> ! {
     // SAFETY: стек принадлежит этому CPU, а idle_entry не возвращается.
     unsafe {
-        // Задача будет уничтожена в idle_loop, поэтому её стек покидаем
-        // сразу и начинаем idle-цикл с вершины выделенного стека.
+        // Idle-цикл начинается с вершины выделенного стека. Запись
+        // остановленной фолтом задачи жива — отпустить её (`on_cpu`);
+        // после `kill_task` слот CURRENT уже пуст.
         core::arch::asm!(
             "mov rsp, {rsp}",
+            "test {ctx}, {ctx}",
+            "jz 2f",
+            "mov qword ptr [{ctx} + {on_cpu}], 0",
+            "2:",
             "jmp {entry}",
             rsp = in(reg) crate::boot::idle_stack_of(current_cpu()),
+            ctx = in(reg) syscall::current_ctx(),
+            on_cpu = const core::mem::offset_of!(Context, on_cpu),
             entry = in(reg) (idle_entry as *const ()) as usize as u64,
             options(noreturn),
         );
@@ -1349,7 +1374,7 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame) -> bool {
         // idle_loop (take_dying). Кадр IRQ стаб разворачивать не будет.
         mark_dying(tid, pid);
         // SAFETY: стек задачи покидаем (idle-стек), kill в idle_loop.
-        unsafe { idle_from_fault() };
+        unsafe { idle_from_dead() };
     }
     if recall_me && execute_recall(cpu, tid) {
         // Кадр возобновления — снимок доната в записи задачи, а не кадр

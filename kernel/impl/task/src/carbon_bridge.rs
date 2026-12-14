@@ -155,6 +155,9 @@ pub struct RunQueue {
     /// spares the common syscall that woke nobody better. Cleared by
     /// every pick and block (the decision is moot after them).
     resched: bool,
+    /// The last pick left a stolen task in L1 because its CPU was still
+    /// on its stack: an idle CPU must pick again, not sleep.
+    steal_held: bool,
 }
 
 impl RunQueue {
@@ -223,6 +226,7 @@ impl RunQueue {
                 approx_len: 0,
                 outstanding: None,
                 resched: false,
+                steal_held: false,
             });
             b.assume_init()
         }
@@ -354,6 +358,11 @@ impl RunQueue {
         Ok(())
     }
 
+    /// Whether the last pick met a task its CPU had not left yet.
+    pub fn take_steal_held(&mut self) -> bool {
+        core::mem::take(&mut self.steal_held)
+    }
+
     /// Take the resched hint (see the field): `true` — since the last
     /// pick a local wake readied a task strictly better than the
     /// outstanding one. A hint, not a decision: confirm with
@@ -410,6 +419,7 @@ impl RunQueue {
     ) -> Option<Popped> {
         // A pick settles any pending resched hint.
         self.resched = false;
+        self.steal_held = false;
         let skip = self.outstanding.map(|h| h.slot).unwrap_or(NONE);
         // ---- Фаза 1: свои кучи (цикл ограничен: retire каждого
         // устаревшего уменьшает кучи, новых записей не появляется) ----
@@ -504,9 +514,11 @@ impl RunQueue {
                     self.retire(next);
                     return None;
                 }
-                Err(_) => {
-                    // запись ушла к другому владельцу: слот наш, но
-                    // исполнять чужое нельзя — вернуть в L1
+                Err(e) => {
+                    // запись ушла к другому владельцу или её CPU ещё на
+                    // её стеке: слот наш, но исполнять её нельзя —
+                    // вернуть в L1
+                    self.steal_held = matches!(e, RegistryError::OnCpu(_));
                     self.push_back_to_l1(next);
                     return None;
                 }
@@ -517,7 +529,7 @@ impl RunQueue {
         let mut proc_out = ProcessId::default();
         let legal = reg
             .with_task_mut(cpu, id, |rec| {
-                if matches!(rec.task.state, TaskState::Ready) {
+                if matches!(rec.task.state, TaskState::Ready) && !rec.task.kill_pending {
                     rec.task.transition_ready_to_running();
                     ok = true;
                     prio_out = rec.prio;
@@ -1185,6 +1197,32 @@ mod tests {
             Some(SH_RUNNING),
             "украденная задача не легализована"
         );
+    }
+
+    #[test]
+    fn smp_steal_waits_for_the_old_cpu_to_leave() {
+        let (reg, mut rq0, mut rq1) = smp_env(64);
+        let (c0, c1) = (cpu(0), cpu(1));
+        let ids: Vec<_> = (0..6)
+            .map(|i| {
+                let id = reg.spawn(c0, task(), 100 + i).unwrap();
+                rq0.enqueue_task(&reg, c0, id).unwrap();
+                reg.with_task_mut(c0, id, |rec| rec.task.ctx.on_cpu = true).unwrap();
+                id
+            })
+            .collect();
+        for _ in 0..10 {
+            rq0.tick_ns(1_000_000);
+            rq1.tick_ns(1_000_000);
+        }
+        assert!(rq1.pop_task(&reg, c1).is_none());
+        assert!(rq1.take_steal_held(), "the idle CPU must try again");
+        for &id in &ids {
+            assert_eq!(reg.home(id), Some(c0));
+            reg.with_task_mut(c0, id, |rec| rec.task.ctx.on_cpu = false).unwrap();
+        }
+        let got = rq1.pop_task(&reg, c1).expect("the task stayed in L1");
+        assert!(ids.contains(&got.id) && !rq1.take_steal_held());
     }
 
     #[test]

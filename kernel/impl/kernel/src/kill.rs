@@ -132,40 +132,52 @@ pub fn kill_task<A>(
 /// kill_pending держит выбор мимо неё). Отличие от `kill_task` —
 /// кросс-ядерный reap (`reap_any`) и НЕТ чистки CURRENT-слотов (жертва
 /// не текущая). Смерть срабатывает EXIT_BIND жертвы.
+///
+/// `false` — CPU жертвы ещё не сошёл с её стека, казнь надо повторить.
 pub fn kill_foreign<A>(
     cpu: CpuId,
     tid: TaskId,
     reg: &TaskRegistry<A>,
     nt: &NotificationTable<A>,
     queue: &mut impl ReadyQueueOps,
-) where
+) -> bool
+where
     A: Arch,
     A::Context: Send + Sync,
 {
-    let Ok(boxed) = nt.reap_any(reg, tid) else {
-        return; // запись ушла (казнена другим/сама) — идемпотентно
+    let boxed = match nt.reap_any(reg, tid) {
+        Ok(boxed) => boxed,
+        Err(task_manager::registry::RegistryError::OnCpu(_)) => return false,
+        // Запись ушла (казнена другим/сама) или снова исполняется — её
+        // убьёт собственный CPU.
+        Err(_) => return true,
     };
     teardown_dead_impl(cpu, boxed, false, reg, nt, queue);
+    true
 }
 
 /// Шаг 24: разобрать kill-очередь (диспетчер: после dispatch, idle,
-/// wake-IPI). Возвращает число исполненных приговоров.
+/// wake-IPI). `true` — остались жертвы, чей CPU ещё на их стеке:
+/// вызывающий повторяет, отпустив все локи (тот CPU доходит до свитча
+/// сам, но ему нужны локи и подтверждение shootdown).
 pub fn drain_pending<A>(
     cpu: CpuId,
     reg: &TaskRegistry<A>,
     nt: &NotificationTable<A>,
     queue: &mut impl ReadyQueueOps,
-) -> usize
+) -> bool
 where
     A: Arch,
     A::Context: Send + Sync,
 {
-    let pending = system_impl::kill_flow::take_all();
-    let n = pending.len();
-    for (tid, _word) in pending {
-        kill_foreign(cpu, tid, reg, nt, queue);
+    let mut left = false;
+    for (tid, word) in system_impl::kill_flow::take_all() {
+        if !kill_foreign(cpu, tid, reg, nt, queue) {
+            system_impl::kill_flow::put_back(tid, word);
+            left = true;
+        }
     }
-    n
+    left
 }
 
 /// Шаг 24: доставить событие задачи по цели привязки

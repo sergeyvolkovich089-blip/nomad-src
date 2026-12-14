@@ -37,9 +37,15 @@ unsafe impl VirtualMemory for MockVm {
 }
 
 #[derive(Default, Clone, Copy)]
-pub(crate) struct MockCtx;
+pub(crate) struct MockCtx {
+    /// `TaskFrame::on_cpu`: the task's CPU has not left its stack.
+    pub(crate) on_cpu: bool,
+}
 
 impl TaskFrame for MockCtx {
+    fn on_cpu(&self) -> bool {
+        self.on_cpu
+    }
     fn setup_entry(&mut self, _entry: usize, _user_stack: usize, _tls: usize) {}
     fn save_user_snapshot(&self) -> Self {
         *self

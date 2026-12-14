@@ -34,7 +34,7 @@ use slotmap::{Key, SlotMap};
 use ksync::Mutex;
 
 use system_types::task::{ProcessId, Task, TaskId, TaskState, WaitQueueId};
-use system_types::traits::arch::Arch;
+use system_types::traits::arch::{Arch, TaskFrame};
 use system_types::traits::irq::CpuId;
 
 // ---------- Теневое слово ----------
@@ -177,6 +177,9 @@ pub enum RegistryError {
     NotOwner { home: Option<CpuId> },
     /// В директории нет такой записи (ещё не создана или уже удалена).
     Unknown(TaskId),
+    /// Задача уже не Running, но её CPU ещё на её стеке
+    /// ([`TaskFrame::on_cpu`]): повторить через мгновение.
+    OnCpu(TaskId),
 }
 
 /// Исход lock-free пробуждения ([`TaskRegistry::try_wake`]).
@@ -497,6 +500,11 @@ impl<A: Arch> TaskRegistry<A> {
                 home: Some(rec.home),
             });
         }
+        if rec.task.ctx.on_cpu() {
+            // Новый CPU запустил бы задачу на стеке, который прежний ещё
+            // не покинул, с недописанным kernel_rsp.
+            return Err(RegistryError::OnCpu(id));
+        }
         rec.home = to;
 
         self.publish(rec);
@@ -525,8 +533,9 @@ impl<A: Arch> TaskRegistry<A> {
 
     /// Шаг 24 (TASK_KILL): то же без owner-проверки — казнь
     /// НЕ-исполняющейся задачи из kill-очереди с ЛЮБОГО ядра. Запись
-    /// никем не исполняется (kill_pending держит выбор мимо неё), её
-    /// кадр и стек не заняты — собственного ядра у разбора нет.
+    /// никем не исполняется (kill_pending держит выбор мимо неё); её
+    /// кадр и стек свободны, когда погас `on_cpu`, до того —
+    /// [`RegistryError::OnCpu`].
     pub fn exit_any(&self, id: TaskId) -> Result<RecordBox<A>, RegistryError> {
         let mut inner = self.inner.lock();
         let rec = inner.map.get(id).ok_or(RegistryError::Unknown(id))?;
@@ -534,6 +543,9 @@ impl<A: Arch> TaskRegistry<A> {
             // Исполняющуюся с чужого ядра убивает её собственный CPU
             // (safe-point); сюда такие не попадают — страховка.
             return Err(RegistryError::NotOwner { home: Some(rec.home) });
+        }
+        if rec.task.ctx.on_cpu() {
+            return Err(RegistryError::OnCpu(id));
         }
         let bx = inner.map.remove(id).expect("только что была");
         debug_assert!(
@@ -717,6 +729,25 @@ mod tests {
             assert_eq!(rec.prio, 2);
         })
         .unwrap();
+    }
+
+    /// The state alone does not free a task: while its CPU is on its
+    /// stack the record neither goes away nor changes hands.
+    #[test]
+    fn a_task_still_on_its_cpu_is_neither_reaped_nor_migrated() {
+        let r: TaskRegistry<MockArch> = TaskRegistry::new(4, 16);
+        let id = r.spawn(cpu(0), task(), 2).unwrap();
+        r.with_task_mut(cpu(0), id, |rec| {
+            rec.task.transition_init_to_ready();
+            rec.task.ctx.on_cpu = true;
+        })
+        .unwrap();
+        assert_eq!(r.migrate(cpu(0), id, cpu(1)), Err(RegistryError::OnCpu(id)));
+        assert_eq!(r.exit_any(id).err(), Some(RegistryError::OnCpu(id)));
+        assert_eq!(r.home(id), Some(cpu(0)));
+        r.with_task_mut(cpu(0), id, |rec| rec.task.ctx.on_cpu = false).unwrap();
+        r.migrate(cpu(0), id, cpu(1)).unwrap();
+        assert!(r.exit_any(id).is_ok());
     }
 
     #[test]

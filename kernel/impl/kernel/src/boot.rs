@@ -1890,7 +1890,7 @@ fn on_user_fault(vector: u32, errcode: u64, rip: u64, cr2: u64, frame: &arch_x86
         // следующую; TASK_RESUME вернёт её в планировщик.
         // SAFETY: стек задачи валиден (fault-кадр на нём); idle —
         // вечный контекст CPU. Не возвращается.
-        unsafe { crate::dispatcher::idle_from_fault() }
+        unsafe { crate::dispatcher::idle_from_dead() }
     }
     say(&alloc::format!(
         "core: user fault v={vector} e={errcode:#x} rip={rip:#x} — kill task"
@@ -1900,7 +1900,7 @@ fn on_user_fault(vector: u32, errcode: u64, rip: u64, cr2: u64, frame: &arch_x86
     crate::dispatcher::mark_dying(tid, pid);
     // SAFETY: стек задачи валиден (fault-кадр на нём); idle —
     // вечный контекст CPU0. Не возвращается.
-    unsafe { crate::dispatcher::idle_from_fault() }
+    unsafe { crate::dispatcher::idle_from_dead() }
 }
 
 // ---------- Утилиты ----------

@@ -123,6 +123,9 @@ pub struct Context {
     /// spawn-клей проставляет до enqueue.
     pub kstack_top: u64,
     pub kind: FrameKind,
+    /// 1 — CPU ещё на kernel-стеке этой задачи ([`TaskFrame::on_cpu`]).
+    /// Гасится ассемблером без лока реестра, поэтому читать volatile.
+    pub on_cpu: u64,
 }
 
 const _: () = assert!(
@@ -167,6 +170,7 @@ impl Context {
         kernel_r15: 0,
         kstack_top: 0,
         kind: FrameKind::Entry,
+        on_cpu: 0,
     };
 }
 
@@ -213,6 +217,11 @@ impl Context {
 }
 
 impl TaskFrame for Context {
+    fn on_cpu(&self) -> bool {
+        // SAFETY: поле живой записи; пишет его и другой CPU (см. поле).
+        unsafe { core::ptr::read_volatile(&raw const self.on_cpu) != 0 }
+    }
+
     fn load_user_regs(&self) -> system_types::upcall::UserRegs {
         // sysret-кадр: rcx/r11 несут rip/rflags (контракт `syscall`).
         let (rcx, r11) = if self.frame_tag == 1 {
@@ -348,6 +357,7 @@ impl TaskFrame for Context {
             kernel_r15: 0,
             kstack_top: 0,
             kind: FrameKind::Kernel,
+            on_cpu: 0,
         }
     }
 
@@ -420,6 +430,7 @@ impl TaskFrame for Context {
             kernel_r15: 0,
             kstack_top: 0,
             kind: FrameKind::Entry,
+            on_cpu: 0,
         };
     }
 
@@ -487,6 +498,9 @@ unsafe extern "sysv64" fn switch_to_impl(cur: &mut Context, next: &mut Context) 
             "mov r14, [rsi + {k_r14}]",
             "mov r15, [rsi + {k_r15}]",
             "mov rsp, [rsi + {k_rsp}]",
+            // Стек self покинут, кадр сохранён: с этой записи self может
+            // исчезнуть или уйти на другой CPU — rdi больше не трогать.
+            "mov qword ptr [rdi + {on_cpu}], 0",
             "mov rcx, rsi",                      // resume_stub: ctx ptr (И5-И7а)
             "push qword ptr [rsi + {k_rip}]",
             "ret",
@@ -500,6 +514,7 @@ unsafe extern "sysv64" fn switch_to_impl(cur: &mut Context, next: &mut Context) 
             k_r14 = const offset_of!(Context, kernel_r14),
             k_r15 = const offset_of!(Context, kernel_r15),
             kind = const offset_of!(Context, kind),
+            on_cpu = const offset_of!(Context, on_cpu),
             // rbx/rbp/r12-r15 — callee-saved; семантически сохранены
             // (сданы в self, загружены из next) — именно это и есть свитч.
         )

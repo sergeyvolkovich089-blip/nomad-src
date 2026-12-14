@@ -409,6 +409,8 @@ fn registry_code(e: &RegistryError) -> u32 {
     match e {
         RegistryError::Exhausted => code::REG_EXHAUSTED,
         RegistryError::NotOwner { .. } => code::REG_NOT_OWNER,
+        // Наружу не выходит (повторяет диспетчер); по смыслу то же.
+        RegistryError::OnCpu(_) => code::REG_NOT_OWNER,
         RegistryError::Unknown(_) => code::REG_UNKNOWN,
     }
 }

@@ -218,6 +218,12 @@ pub mod kill_flow {
         true
     }
 
+    /// Вернуть приговор, который пока нельзя исполнить (CPU жертвы ещё
+    /// на её стеке). Предел не действует: место уже было занято.
+    pub fn put_back(tid: system_types::task::TaskId, death_word: usize) {
+        PENDING.lock().push((tid, death_word));
+    }
+
     /// Разобрать очередь (dispatcher ядра: после dispatch, idle, wake-IPI).
     /// Возвращает копию приговоров — исполнитель решает судьбы по одному.
     pub fn take_all() -> Vec<(system_types::task::TaskId, usize)> {
