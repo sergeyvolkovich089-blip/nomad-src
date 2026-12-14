@@ -7,16 +7,19 @@
 //! what belongs to the process reaches it through [`Cx`].
 //!
 //! The kinds move here from [`crate::table::Plane`] one at a time
-//! (ROADMAP B.4, step 2b). Still there: srv-fs's files, the sockets and
-//! the console.
+//! (ROADMAP B.4, step 2b). Still there: srv-fs's files and the
+//! sockets.
 
 use crate::devfs::{DevFs, WeakEntropy};
 use crate::environ::Environ;
 use crate::errno::Errno;
 use crate::planes::Planes;
 use crate::procfs::Facts;
+use crate::signal::{Outcome, SIGALRM, SignalBroker};
 use crate::stat::Stat;
-use crate::table::OpenFile;
+use crate::stdio::Console;
+use crate::table::{FdTable, OpenFile};
+use crate::tty::{LineEditor, Termios};
 use crate::vfs::DirEntry;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -33,12 +36,43 @@ pub struct Cx<'a> {
     pub cmdline: &'a [u8],
     pub environ: &'a Environ,
     pub cwd: &'a str,
-    pub open_files: usize,
-    /// A signal handler ran on the way into this call.
+    pub table: &'a FdTable,
+    /// The process's terminal ([`crate::stdio::Tty`]).
+    pub console: &'a mut dyn Console,
+    pub editor: &'a mut LineEditor,
+    pub termios: &'a Termios,
+    /// What [`Cx::poll_gate`] delivers from.
+    pub signals: &'a mut SignalBroker,
+    pub alarm_at: &'a mut Option<u64>,
+    /// A signal handler ran on the way into this call, or during it.
     pub interrupted: bool,
 }
 
 impl Cx<'_> {
+    /// The border where signals are delivered: the ones other processes
+    /// sent, the alarm when it is due, then the pending set, lowest
+    /// first. A caught one sets [`Cx::interrupted`]; one that
+    /// terminates exits right here (`128 + sig`).
+    pub fn poll_gate(&mut self) {
+        for sig in self.planes.task().drain_signals() {
+            let _ = self.signals.enqueue(sig);
+        }
+        if let Some(deadline) = *self.alarm_at {
+            if self.planes.clock().now_ns().unwrap_or(0) >= deadline {
+                *self.alarm_at = None;
+                let _ = self.signals.enqueue(SIGALRM);
+            }
+        }
+        loop {
+            match self.signals.deliver() {
+                Outcome::Calm => return,
+                Outcome::Ran => self.interrupted = true,
+                Outcome::Dropped => {}
+                Outcome::Term(sig) => self.planes.task().exit(128 + sig),
+            }
+        }
+    }
+
     /// The refusal of an operation with nothing to do yet: `EINTR` when
     /// a handler ran on the way in, `EAGAIN` otherwise.
     pub fn would_block(&self) -> Errno {
@@ -54,7 +88,7 @@ impl Cx<'_> {
             uptime_ms: self.planes.clock().boot_ns().unwrap_or(0) / 1_000_000,
             pid: self.planes.task().pid(),
             cwd: self.cwd.to_string(),
-            fds: self.open_files,
+            fds: self.table.open_count(),
         }
     }
 
@@ -108,8 +142,13 @@ pub trait FileOps: Debug {
     }
 
     /// `isatty(3)`.
-    fn is_tty(&self) -> bool {
+    fn is_tty(&self, _cx: &mut Cx) -> bool {
         false
+    }
+
+    /// A terminal's size, `(columns, rows)`; `None` — it has none.
+    fn winsize(&self, _cx: &mut Cx) -> Option<(u16, u16)> {
+        None
     }
 
     /// One page of a directory from [`OpenFile::cookie`] on, and the

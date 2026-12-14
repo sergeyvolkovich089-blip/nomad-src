@@ -74,7 +74,7 @@
 //! answer `EAGAIN` — the park-point round is the next one.
 
 use crate::mem::{MemCore, PAGE, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
-use crate::devfs::{DevFs, DevStream, Well, NODE_CHAR};
+use crate::devfs::{DevFs, DevStream, Well};
 use crate::environ::Environ;
 use crate::errno::Errno;
 use crate::file::Cx;
@@ -82,19 +82,18 @@ use crate::path::{self, SYMLOOP_MAX};
 use crate::planes::Planes;
 use crate::procfs::{ProcFile, ProcFs};
 use crate::signal::{Sigaction, Sigset, SignalBroker};
-use crate::stdio::Console;
+use crate::stdio::{Console, Tty};
 use crate::stat::{
     pack_dirent, Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT, S_IFSOCK, UTIME_NOW,
     UTIME_OMIT,
 };
 use crate::synth::SynthDir;
-use crate::table::{FdTable, OpenFile, Plane, Slot};
+use crate::table::{FdTable, OpenFile, Plane};
 use crate::task::{SpawnAction, SpawnRequest};
 use crate::tty::{LineEditor, Termios, Winsize, STUB_COLS, STUB_ROWS};
 use crate::vfs::{DirEntry, NodeStat, Vfs, VfsError, READDIR_END};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
-use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -406,7 +405,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     }
                     let file = match Well::named(alias) {
                         Some(well) => well.open(flags),
-                        None => OpenFile::new(Plane::Console, 0, NODE_CHAR, flags),
+                        None => Tty::open(flags),
                     };
                     let fd = self.table.alloc(file)?;
                     Ok(fd as i32)
@@ -844,41 +843,17 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Some(net) => self.socks.close(handle, net),
                 None => Err(Errno::Io),
             },
-            Plane::Object | Plane::Console => Ok(()),
+            Plane::Object => Ok(()),
         }
     }
 
     // -- read/write -----------------------------------------------------
 
-    /// The poll point — the signal round's own border word: the door's
-    /// drain first (the F round: every cross-process signal word the
-    /// manager sent onto this process's own front-door channel — the
-    /// broker lands them here), the alarm's deadline check, then the
-    /// delivery loop (lowest signal first). `true` = a catch handler
-    /// ran (the EINTR swap's own trigger); a default-terminative
-    /// signal exits through the task plane right here (`exit(128+sig)`
-    /// — the honest death, never a silent one).
+    /// [`Cx::poll_gate`] on the way into a call; `true` — a handler ran.
     fn poll_gate(&mut self) -> bool {
-        for sig in self.planes.task().drain_signals() {
-            let _ = self.signals.enqueue(sig);
-        }
-        if let Some(deadline) = self.alarm_at {
-            let now = self.planes.clock().now_ns().unwrap_or(0);
-            if now >= deadline {
-                self.alarm_at = None;
-                let _ = self.signals.enqueue(crate::signal::SIGALRM);
-            }
-        }
-        let mut ran = false;
-        loop {
-            match self.signals.deliver() {
-                crate::signal::Outcome::Calm => break,
-                crate::signal::Outcome::Ran => ran = true,
-                crate::signal::Outcome::Dropped => {}
-                crate::signal::Outcome::Term(sig) => self.planes.task().exit(128 + sig),
-            }
-        }
-        ran
+        let mut cx = self.cx(false);
+        cx.poll_gate();
+        cx.interrupted
     }
 
     /// The EINTR swap word: `EAGAIN` becomes `EINTR` when a catch
@@ -892,82 +867,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
     }
 
-    /// The console plane's read: through the line editor when the
-    /// console is a tty (the raw row bypasses it whole), the log
-    /// console's EOF the standing word. The ISIG control characters
-    /// enqueue through the broker and deliver RIGHT HERE (the ^C is
-    /// the classic interrupt — its EINTR rides this very call); the
-    /// echo bytes ride the OPOST writer back.
-    fn console_read(&mut self, buf: &mut [u8], mut intr: bool) -> Result<usize, Errno> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if !self.console.is_tty() {
-            // The log console: no discipline, the EOF word (v8's own).
-            return self.console.read(buf);
-        }
-        let k = self.editor.take_ready(buf);
-        if k > 0 {
-            return Ok(k);
-        }
-        if self.editor.take_eof() {
-            return Ok(0);
-        }
-        match self.pump_console(buf.len(), &mut intr) {
-            Ok(0) => return Ok(0),
-            Ok(_) => {}
-            Err(e) => return Err(self.eintr_word(e, intr)),
-        }
-        let k = self.editor.take_ready(buf);
-        if k > 0 {
-            return Ok(k);
-        }
-        if self.editor.take_eof() {
-            return Ok(0);
-        }
-        Err(self.eintr_word(Errno::Again, intr))
-    }
-
-    fn pump_console(&mut self, limit: usize, intr: &mut bool) -> Result<usize, Errno> {
-        let mut raw = [0; 256];
-        let len = limit.min(raw.len());
-        let n = self.console.read(&mut raw[..len])?;
-        if n == 0 && !self.console.framed() {
-            return Err(Errno::Again);
-        }
-        let out = self.editor.feed(&raw[..n], &self.termios);
-        if let Some(sig) = out.signal {
-            let _ = self.signals.enqueue(sig);
-            // The ISIG word is immediate: the interrupt rides this
-            // very call (the EINTR swap below sees it).
-            *intr |= self.poll_gate();
-        }
-        if !out.echo.is_empty() {
-            let _ = self.write_console(&out.echo);
-        }
-        Ok(n)
-    }
-
-    /// The console plane's write: `OPOST|ONLCR` expands the NL row
-    /// (CR-NL — the terminal convention); the raw row rides whole.
-    fn write_console(&mut self, data: &[u8]) -> Result<usize, Errno> {
-        if self.termios.c_oflag & (crate::tty::OPOST | crate::tty::ONLCR)
-            == (crate::tty::OPOST | crate::tty::ONLCR)
-        {
-            let mut out = Vec::new();
-            out.reserve(data.len());
-            for &b in data {
-                if b == b'\n' {
-                    out.push(b'\r');
-                }
-                out.push(b);
-            }
-            self.console.write(&out).map(|_| data.len())
-        } else {
-            self.console.write(data)
-        }
-    }
-
     /// What an open file's operation sees of the process
     /// ([`crate::file`]).
     fn cx(&mut self, interrupted: bool) -> Cx<'_> {
@@ -978,7 +877,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             cmdline: &self.cmdline,
             environ: &self.environ,
             cwd: &self.cwd,
-            open_files: self.table.open_count(),
+            table: &self.table,
+            console: &mut self.console,
+            editor: &mut self.editor,
+            termios: &self.termios,
+            signals: &mut self.signals,
+            alarm_at: &mut self.alarm_at,
             interrupted,
         }
     }
@@ -996,9 +900,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// `EAGAIN` for the tty's "nothing yet").
     pub fn read(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, Errno> {
         let intr = self.poll_gate();
-        if self.is_console_fd(fd) {
-            return self.console_read(buf, intr);
-        }
         let fd = fd as usize;
         let d = self.table.get(fd)?;
         if !d.readable {
@@ -1025,7 +926,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 }
                 Ok(total)
             }
-            Plane::Console => self.console_read(buf, intr),
             Plane::Object => d.ops.read(&d, &mut self.cx(intr), buf),
             Plane::Sock => {
                 let r = {
@@ -1054,12 +954,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// session; the synthetic trees refuse `EROFS`; a broken pipe
     /// answers `EPIPE` (no `SIGPIPE` exists to deliver).
     pub fn write(&mut self, fd: i32, data: &[u8]) -> Result<usize, Errno> {
-        if self.is_console_fd(fd) {
-            if self.console.framed() || self.console.is_tty() {
-                return self.write_console(data);
-            }
-            return self.console.write(data);
-        }
         let fd = fd as usize;
         let d = self.table.get(fd)?;
         if !d.writable {
@@ -1111,7 +1005,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 }
                 Ok(total)
             }
-            Plane::Console => self.write_console(data),
             Plane::Object => d.ops.write(&d, &mut self.cx(false), data),
             Plane::Sock => {
                 let Some(net) = self.planes.net() else {
@@ -1139,9 +1032,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// device/pipe/socket words refuse `ESPIPE` (musl's non-seekable
     /// word); the proc files seek their generated bytes.
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> Result<u64, Errno> {
-        if self.is_console_fd(fd) {
-            return Err(Errno::SPipe);
-        }
         let fd = fd as usize;
         let d = self.table.get(fd)?;
         if d.plane != Plane::Fs && !d.ops.seekable() {
@@ -1172,7 +1062,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// Resize the file through its existing handle without moving its cursor.
     pub fn ftruncate(&mut self, fd: i32, len: i64) -> Result<(), Errno> {
-        if len < 0 || self.is_console_fd(fd) {
+        if len < 0 {
             return Err(Errno::InVal);
         }
         let fd = fd as usize;
@@ -1271,7 +1161,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
             [alias] => match *alias {
                 "console" | "tty" => {
-                    *out = Stat::from_char(0x636F6E73, 0);
+                    *out = Tty::node();
                     Ok(())
                 }
                 name => {
@@ -1288,10 +1178,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// tools' own word for a stdio fd — a deliberate v2 change from
     /// v1's EBADF, documented in POSIX.md).
     pub fn fstat(&mut self, fd: i32, out: &mut Stat) -> Result<(), Errno> {
-        if self.is_console_fd(fd) {
-            *out = Stat::from_char(0x636F6E73, 0);
-            return Ok(());
-        }
         let fd = fd as usize;
         let d = self.table.get(fd)?;
         match d.plane {
@@ -1306,10 +1192,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
             Plane::Sock => {
                 *out = Stat::from_synth(S_IFSOCK, d.handle, 0, 0);
-                Ok(())
-            }
-            Plane::Console => {
-                *out = Stat::from_char(0x636F6E73, 0);
                 Ok(())
             }
         }
@@ -2279,9 +2161,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Ok(0)
             }
             F_GETFL => {
-                if self.is_console_fd(fd) {
-                    return Ok(O_RDWR);
-                }
                 if fd < 0 {
                     return Err(Errno::BadF);
                 }
@@ -2289,9 +2168,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Ok(d.flags.get() & (O_ACCMODE | O_APPEND | O_NONBLOCK))
             }
             F_SETFL => {
-                if self.is_console_fd(fd) {
-                    return Ok(0);
-                }
                 if fd < 0 {
                     return Err(Errno::BadF);
                 }
@@ -2309,15 +2185,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// armed word; a claimed STREAM device fd answers true; every
     /// other plane refuses `ENOTTY`.
     pub fn isatty(&mut self, fd: i32) -> Result<(), Errno> {
-        if self.is_console_fd(fd) {
-            return if self.console.is_tty() { Ok(()) } else { Err(Errno::NoTTY) };
-        }
         let d = self.table.get(fd as usize)?;
-        match d.plane {
-            Plane::Console => Ok(()),
-            _ if d.ops.is_tty() => Ok(()),
-            _ => Err(Errno::NoTTY),
-        }
+        if d.ops.is_tty(&mut self.cx(false)) { Ok(()) } else { Err(Errno::NoTTY) }
     }
 
     /// `poll(2)`: the readiness snapshot of every plane — POLLIN when
@@ -2336,8 +2205,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             if f.fd < 0 {
                 continue;
             }
-            let console = self.is_console_fd(f.fd).then(|| Rc::new(self.console_description()));
-            let Some(d) = console.or_else(|| self.table.get(f.fd as usize).ok()) else {
+            let Ok(d) = self.table.get(f.fd as usize) else {
                 f.revents = POLLNVAL;
                 ready += 1;
                 continue;
@@ -2345,23 +2213,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             let (rin, rout, hup, err) = match d.plane {
                 Plane::Fs => (true, d.writable, false, false),
                 Plane::Object => {
-                    let r = d.ops.poll(&d, &mut self.cx(intr));
+                    let mut cx = self.cx(intr);
+                    let r = d.ops.poll(&d, &mut cx);
+                    intr = cx.interrupted;
                     (r.read, r.write, r.hup, r.err)
-                }
-                Plane::Console => {
-                    if self.console.framed() {
-                        let eof = f.events & POLLIN != 0 && !self.editor.has_ready()
-                            && self.pump_console(256, &mut intr) == Ok(0);
-                        (eof || self.editor.has_ready(), true, false, false)
-                    } else if self.console.is_tty() {
-                        if self.termios.canon() {
-                            (self.editor.has_ready(), true, false, false)
-                        } else {
-                            (true, true, false, false)
-                        }
-                    } else {
-                        (false, false, false, false)
-                    }
                 }
                 Plane::Sock => match self.planes.net() {
                     Some(net) if d.kind == crate::netsock::FS_KIND_STREAM => {
@@ -2602,19 +2457,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// actions' validation word — the console trio counts, the born
     /// stdio is always there).
     fn fd_exists(&self, fd: i32) -> bool {
-        fd >= 0 && *self.table.slot(fd as usize) != Slot::Free
+        fd >= 0 && self.table.slot(fd as usize).is_some()
     }
 
-    /// Whether `fd` holds a console slot (the stdio plane — born on
-    /// 0/1/2, movable like any descriptor).
+    /// Whether `fd` is open on the process's terminal.
     pub fn is_console_fd(&self, fd: i32) -> bool {
-        fd >= 0 && *self.table.slot(fd as usize) == Slot::Console
-    }
-
-    /// The row a console slot reads as (poll's and the inheritance's
-    /// view: the console plane, read-write).
-    fn console_description(&self) -> OpenFile {
-        OpenFile::new(Plane::Console, 0, NODE_CHAR, O_RDWR)
+        let file = usize::try_from(fd).ok().and_then(|fd| self.table.slot(fd));
+        file.is_some_and(|f| f.ops.inherit_word() == Some(crate::task::PLANE_CONSOLE))
     }
 
     /// `posix_spawn`'s convenience word — the module and the argv
@@ -2740,36 +2589,21 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             if self.table.cloexec(fd as usize) {
                 continue;
             }
-            let row = match self.table.slot(fd as usize) {
-                Slot::Free => None,
-                Slot::Console => Some(crate::task::FdRow {
-                    fd,
-                    handle: 0,
-                    flags: O_RDWR,
-                    kind: NODE_CHAR,
-                    plane: crate::task::PLANE_CONSOLE,
-                    cursor: 0,
-                }),
-                Slot::File(d) => {
-                    // A file that stays in this process: the row skips.
-                    let Some(plane) = inherit_word(d) else { continue };
-                    Some(crate::task::FdRow {
-                        fd,
-                        handle: d.handle,
-                        // The CLOEXEC bit is the descriptor's own
-                        // word — the open-time copy never rides a
-                        // view row (a dup'd sibling of a cloexec fd
-                        // inherits clean, POSIX's own rule).
-                        flags: d.flags.get() & !O_CLOEXEC,
-                        kind: d.kind,
-                        plane,
-                        cursor: if plane == crate::task::PLANE_FS { d.cursor.get() } else { 0 },
-                    })
-                }
-            };
-            if let Some(r) = row {
-                out.push(r);
-            }
+            let Some(d) = self.table.slot(fd as usize) else { continue };
+            // A file that stays in this process: the row skips.
+            let Some(plane) = inherit_word(d) else { continue };
+            out.push(crate::task::FdRow {
+                fd,
+                handle: d.handle,
+                // The CLOEXEC bit is the descriptor's own word — the
+                // open-time copy never rides a view row (a dup'd
+                // sibling of a cloexec fd inherits clean, POSIX's own
+                // rule).
+                flags: d.flags.get() & !O_CLOEXEC,
+                kind: d.kind,
+                plane,
+                cursor: if plane == crate::task::PLANE_FS { d.cursor.get() } else { 0 },
+            });
         }
         out
     }
@@ -2933,18 +2767,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             if self.table.cloexec(fd as usize) {
                 continue;
             }
-            match self.table.slot(fd as usize) {
-                // A console slot is a slot like any other (`2>&1` can
-                // park one at fd 5): the child's word mirrors it.
-                Slot::Console => {
-                    out.push(SpawnAction::Dup { fd, new: fd });
-                }
-                Slot::File(d) => {
-                    if inherit_word(d).is_some() {
-                        out.push(SpawnAction::Dup { fd, new: fd });
-                    }
-                }
-                Slot::Free => {}
+            if self.table.slot(fd as usize).is_some_and(|d| inherit_word(d).is_some()) {
+                out.push(SpawnAction::Dup { fd, new: fd });
             }
         }
         out
@@ -3072,14 +2896,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// Whether an fd rides a tty plane (the stdio trio when the
     /// console is armed, a claimed STREAM device, the console alias).
-    fn is_tty_fd(&self, fd: i32) -> bool {
-        if self.is_console_fd(fd) {
-            return self.console.is_tty();
-        }
-        self.table
-            .get(fd as usize)
-            .map(|d| d.plane == Plane::Console || d.ops.is_tty())
-            .unwrap_or(false)
+    fn is_tty_fd(&mut self, fd: i32) -> bool {
+        self.isatty(fd).is_ok()
     }
 
     /// `tcgetattr(3)`: the process's own row (ONE row — the console
@@ -3115,11 +2933,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if !self.is_tty_fd(fd) {
             return Err(Errno::NoTTY);
         }
-        let (cols, rows) = if self.is_console_fd(fd) {
-            self.console.winsize().unwrap_or((STUB_COLS, STUB_ROWS))
-        } else {
-            (STUB_COLS, STUB_ROWS)
-        };
+        let d = self.table.get(fd as usize)?;
+        let (cols, rows) = d.ops.winsize(&mut self.cx(false)).unwrap_or((STUB_COLS, STUB_ROWS));
         *out = Winsize {
             ws_row: rows,
             ws_col: cols,
@@ -3149,11 +2964,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// own `_PC_PIPE_BUF` word (the ring's budget; `-1` on every
     /// other fd — POSIX's own indeterminate word).
     pub fn fpathconf(&mut self, fd: i32, name: i32) -> Result<i64, Errno> {
-        let pipe_buf = match self.table.slot(fd as usize) {
-            Slot::Free => return Err(Errno::BadF),
-            Slot::Console => None,
-            Slot::File(d) => d.ops.pipe_buf(),
-        };
+        let pipe_buf = self.table.get(fd as usize)?.ops.pipe_buf();
         if name == crate::conf::_PC_PIPE_BUF {
             return Ok(pipe_buf.map_or(-1, |n| n as i64));
         }
@@ -3310,9 +3121,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         } else {
             if fd < 0 {
                 return Err(Errno::BadF);
-            }
-            if self.is_console_fd(fd) {
-                return Err(Errno::NoDev); // the console never maps
             }
             let d = self.table.get(fd as usize)?;
             if !d.readable {
@@ -3793,7 +3601,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             let fd = r.fd as usize;
             match r.plane {
                 crate::task::PLANE_CONSOLE => {
-                    self.table.set_console(fd)?;
+                    self.table.install(fd, Tty::open(r.flags))?;
                 }
                 word if let Some(well) = Well::inherited(word) => {
                     self.table.install(fd, well.open(r.flags))?;
@@ -3896,7 +3704,6 @@ mod tests {
 fn inherit_word(file: &OpenFile) -> Option<u8> {
     match file.plane {
         Plane::Fs => Some(crate::task::PLANE_FS),
-        Plane::Console => Some(crate::task::PLANE_CONSOLE),
         Plane::Object => file.ops.inherit_word(),
         Plane::Sock => None,
     }

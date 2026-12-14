@@ -315,7 +315,7 @@ impl FileOps for DevStream {
         Ready { read: true, write: file.writable, ..Ready::default() }
     }
 
-    fn is_tty(&self) -> bool {
+    fn is_tty(&self, _cx: &mut Cx) -> bool {
         true
     }
 }

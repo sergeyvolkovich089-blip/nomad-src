@@ -28,7 +28,7 @@ use mimoza_libposix::tty::{Termios, Winsize, TCSAFLUSH, TCSANOW};
 use mimoza_libposix::vfs::{DirEntry, NodeStat, Vfs, VfsError, READDIR_END};
 use mimoza_libposix::{
     Clock, Console, DevRegistry, Errno, FakeMem, MemPlane, NetPlane, O_RDONLY, O_RDWR, Planes,
-    PollFd, POLLIN, Posix, Sleeper, StreamSession, TaskPlane,
+    PollFd, POLLIN, Posix, Sleeper, StreamSession, TaskPlane, F_GETFL, F_SETFL, O_NONBLOCK,
 };
 use std::boxed::Box;
 use std::cell::RefCell;
@@ -629,18 +629,50 @@ fn the_canonical_console_through_the_seam() {
     r.pending.borrow_mut().extend_from_slice(b"\n");
     assert_eq!(r.p.read(0, &mut buf).unwrap(), 1); // the empty line
     assert_eq!(&buf[..1], b"\n");
-    // The poll word: a short read leaves the leftover line READY in
-    // the editor, a cooking line is not ready — the editor's own
-    // readiness word (the console fd's poll row).
+    // poll: a whole line is readable wherever it waits (typed and not
+    // yet fetched, or left by a short read), an unfinished one is not.
     let cfd = r.p.open("/dev/console", O_RDWR).unwrap();
     let mut rows = [PollFd { fd: cfd, events: POLLIN, revents: 0 }];
     assert_eq!(r.p.poll(&mut rows).unwrap(), 0); // nothing anywhere
-    r.pending.borrow_mut().extend_from_slice(b"ab\ncd\n");
+    r.pending.borrow_mut().extend_from_slice(b"ab\ncd");
+    assert_eq!(r.p.poll(&mut rows).unwrap(), 1);
     assert_eq!(r.p.read(cfd, &mut buf[..4]).unwrap(), 3); // "ab\n"
     assert_eq!(&buf[..3], b"ab\n");
     assert_eq!(r.p.poll(&mut rows).unwrap(), 0); // "cd" still cooking
+    r.pending.borrow_mut().extend_from_slice(b"\n");
+    assert_eq!(r.p.poll(&mut rows).unwrap(), 1);
     assert_eq!(r.p.read(cfd, &mut buf).unwrap(), 3); // "cd\n"
     assert_eq!(&buf[..3], b"cd\n");
+}
+
+/// Raw mode: `poll` says what a read would find, and a handler that ran
+/// on a typed ^C interrupts the wait.
+#[test]
+fn poll_on_a_raw_terminal_is_honest() {
+    let mut r = rig();
+    r.p.tcsetattr(0, TCSANOW, Termios::raw()).unwrap();
+    let mut rows = [PollFd { fd: 0, events: POLLIN, revents: 0 }];
+    assert_eq!(r.p.poll(&mut rows).unwrap(), 0);
+    r.pending.borrow_mut().extend_from_slice(b"x");
+    assert_eq!(r.p.poll(&mut rows).unwrap(), 1);
+    let mut buf = [0u8; 4];
+    assert_eq!(r.p.read(0, &mut buf).unwrap(), 1);
+    r.p.tcsetattr(0, TCSANOW, Termios::cooked()).unwrap();
+    r.p.sigaction(SIGINT, Some(catch())).unwrap();
+    r.pending.borrow_mut().extend_from_slice(b"\x03");
+    assert_eq!(r.p.poll(&mut rows), Err(Errno::Intr));
+}
+
+/// Stdio descriptors are open files: they keep their flags, and only
+/// the copies of one share them.
+#[test]
+fn stdio_keeps_its_flags() {
+    let mut r = rig();
+    assert_eq!(r.p.fcntl(0, F_GETFL, 0).unwrap(), O_RDWR);
+    let copy = r.p.dup(0).unwrap();
+    r.p.fcntl(0, F_SETFL, O_NONBLOCK).unwrap();
+    assert_eq!(r.p.fcntl(copy, F_GETFL, 0).unwrap(), O_RDWR | O_NONBLOCK);
+    assert_eq!(r.p.fcntl(1, F_GETFL, 0).unwrap(), O_RDWR);
 }
 
 /// The termios gates: a non-tty fd refuses ENOTTY, the winsize stub

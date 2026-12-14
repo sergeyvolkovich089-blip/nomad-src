@@ -652,6 +652,7 @@ static int run_external(void *ctx, struct nsh *sh, const struct nsh_pipeline *p)
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
         return -1;
     if (!strcmp(path, "/apps/jove/jove") ||
+        !strcmp(path, "/apps/lynx/lynx") ||
         !strcmp(path, "/system/binaries/visuedit") ||
         !strcmp(path, "/system/binaries/policyedit") ||
         !strcmp(path, "/system/binaries/vistaskmgr"))

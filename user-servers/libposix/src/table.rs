@@ -22,15 +22,16 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use crate::api::{O_ACCMODE, O_APPEND, O_RDONLY, O_WRONLY};
+use crate::api::{O_ACCMODE, O_APPEND, O_RDONLY, O_RDWR, O_WRONLY};
+use crate::stdio::Tty;
 
 /// The plane a descriptor rides — which backend the row's words
 /// reach (the fd table's own router: `Fs` is srv-fs's handle, the
 /// rest are this library's own planes).
 ///
 /// The `handle` word reads per plane: `Fs` — the server's fid;
-/// `Sock` — the socket slot; `Object` and `Console` carry no
-/// handle at all.
+/// `Sock` — the socket slot; `Object` carries no handle at
+/// all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plane {
     /// srv-fs's own row (the `Vfs` seam's handle).
@@ -40,9 +41,6 @@ pub enum Plane {
     /// A kind that is already its own object ([`OpenFile::ops`]). When
     /// every kind is, this enum goes (ROADMAP B.4, step 2b).
     Object,
-    /// The console alias (`/dev/console`, `/dev/tty` — the stdio
-    /// plane's own session shared).
-    Console,
 }
 
 /// The descriptor ceiling: Linux's default soft limit and the most the
@@ -149,45 +147,19 @@ impl FileOps for Unmoved {
     }
 }
 
-/// What a descriptor names: an open file description, the console
-/// plane, or nothing. Two file slots are equal when they share one
-/// description.
-#[derive(Clone, Debug)]
-pub enum Slot {
-    /// An open file description (`dup`'s second descriptor holds the
-    /// same one).
-    File(Rc<OpenFile>),
-    /// The console plane (slots 0/1/2 — the kernel log's stdin-less
-    /// world; see [`crate::stdio`]).
-    Console,
-    /// Free.
-    Free,
-}
-
-impl PartialEq for Slot {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Slot::File(a), Slot::File(b)) => Rc::ptr_eq(a, b),
-            (Slot::Console, Slot::Console) | (Slot::Free, Slot::Free) => true,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for Slot {}
-
 /// One descriptor: what it names and its own flag (`FD_CLOEXEC` is the
 /// descriptor's, never the description's). Whatever fills or frees the
 /// slot writes both.
 #[derive(Debug)]
 struct Fd {
-    slot: Slot,
+    /// `None` — the descriptor is free.
+    file: Option<Rc<OpenFile>>,
     cloexec: bool,
 }
 
 impl Fd {
-    const fn new(slot: Slot) -> Self {
-        Self { slot, cloexec: false }
+    const fn new(file: Option<Rc<OpenFile>>) -> Self {
+        Self { file, cloexec: false }
     }
 }
 
@@ -204,9 +176,10 @@ pub struct FdTable {
 }
 
 impl FdTable {
-    /// The born state: 0/1/2 the console plane, the rest free.
+    /// The born state: 0/1/2 open on the terminal, the rest free.
     pub fn new() -> Self {
-        let fds = (0..3).map(|_| Fd::new(Slot::Console)).collect();
+        let tty = || Some(Rc::new(Tty::open(O_RDWR)));
+        let fds = (0..3).map(|_| Fd::new(tty())).collect();
         Self { fds, soft: FD_MAX, hard: FD_MAX }
     }
 
@@ -251,29 +224,30 @@ impl FdTable {
     /// Puts `slot` at `fd` (grown into existence; `fd < FD_MAX`,
     /// checked by every caller) with `FD_CLOEXEC` clear, and answers
     /// the description that lost its last descriptor, if one did.
-    fn put(&mut self, fd: usize, slot: Slot) -> Option<Rc<OpenFile>> {
+    fn put(&mut self, fd: usize, file: Option<Rc<OpenFile>>) -> Option<Rc<OpenFile>> {
         if fd >= self.fds.len() {
-            self.fds.resize_with(fd + 1, || Fd::new(Slot::Free));
+            self.fds.resize_with(fd + 1, || Fd::new(None));
         }
-        let old = core::mem::replace(&mut self.fds[fd], Fd::new(slot)).slot;
-        let still_named = matches!(old, Slot::File(_)) && self.fds.iter().any(|f| f.slot == old);
-        match old {
-            Slot::File(file) if !still_named => Some(file),
-            _ => None,
-        }
+        let old = core::mem::replace(&mut self.fds[fd], Fd::new(file)).file?;
+        (self.names(&old) == 0).then_some(old)
+    }
+
+    /// How many descriptors name this description.
+    fn names(&self, file: &Rc<OpenFile>) -> usize {
+        self.fds.iter().filter(|f| f.file.as_ref().is_some_and(|o| Rc::ptr_eq(o, file))).count()
     }
 
     /// The lowest free slot for a fresh description (Linux fs/file.c's
     /// `alloc_fd` rule) — `EMFILE` when the budget is spent.
     pub fn alloc(&mut self, file: OpenFile) -> Result<usize, crate::Errno> {
         let fd = self.free_from(0)?;
-        self.put(fd, Slot::File(Rc::new(file)));
+        self.put(fd, Some(Rc::new(file)));
         Ok(fd)
     }
 
     /// The lowest free descriptor `>= min` below the ceiling.
     fn free_from(&self, min: usize) -> Result<usize, crate::Errno> {
-        (min..self.soft).find(|&i| *self.slot(i) == Slot::Free).ok_or(crate::Errno::MFile)
+        (min..self.soft).find(|&i| self.slot(i).is_none()).ok_or(crate::Errno::MFile)
     }
 
     /// `dup`'s slot: the lowest free index naming THE SAME description
@@ -283,11 +257,11 @@ impl FdTable {
     }
 
     /// `F_DUPFD`'s slot: the lowest free index `>= min` naming the
-    /// same description (a console slot duplicates as a console slot).
+    /// same description.
     pub fn dup_at(&mut self, fd: usize, min: usize) -> Result<usize, crate::Errno> {
-        let slot = self.open_slot(fd)?;
+        let file = self.get(fd)?;
         let new = self.free_from(min)?;
-        self.put(new, slot);
+        self.put(new, Some(file));
         Ok(new)
     }
 
@@ -296,27 +270,19 @@ impl FdTable {
     /// description `new` was the last descriptor of is returned: the
     /// caller closes its backend handle.
     pub fn dup2(&mut self, fd: usize, new: usize) -> Result<Option<Rc<OpenFile>>, crate::Errno> {
-        let slot = self.open_slot(fd)?;
+        let file = self.get(fd)?;
         if new == fd {
             return Ok(None);
         }
         if new >= self.soft {
             return Err(crate::Errno::BadF);
         }
-        Ok(self.put(new, slot))
+        Ok(self.put(new, Some(file)))
     }
 
-    /// The slot an open descriptor holds (`EBADF` when free).
-    fn open_slot(&self, fd: usize) -> Result<Slot, crate::Errno> {
-        match self.slot(fd) {
-            Slot::Free => Err(crate::Errno::BadF),
-            slot => Ok(slot.clone()),
-        }
-    }
-
-    /// What `fd` holds (`Free` past the table).
-    pub fn slot(&self, fd: usize) -> &Slot {
-        self.fds.get(fd).map_or(&Slot::Free, |f| &f.slot)
+    /// What `fd` names (`None`: free, or past the table).
+    pub fn slot(&self, fd: usize) -> Option<&Rc<OpenFile>> {
+        self.fds.get(fd)?.file.as_ref()
     }
 
     /// The descriptor's `FD_CLOEXEC` (a free one has none).
@@ -327,7 +293,7 @@ impl FdTable {
     /// Sets the descriptor's `FD_CLOEXEC` (`EBADF` when free).
     pub fn set_cloexec(&mut self, fd: usize, on: bool) -> Result<(), crate::Errno> {
         match self.fds.get_mut(fd) {
-            Some(f) if f.slot != Slot::Free => {
+            Some(f) if f.file.is_some() => {
                 f.cloexec = on;
                 Ok(())
             }
@@ -335,22 +301,9 @@ impl FdTable {
         }
     }
 
-    /// Makes `fd` a console slot (the birth's adoption of an inherited
-    /// console row; a file row there retires).
-    pub fn set_console(&mut self, fd: usize) -> Result<(), crate::Errno> {
-        if fd >= FD_MAX {
-            return Err(crate::Errno::BadF);
-        }
-        self.put(fd, Slot::Console);
-        Ok(())
-    }
-
-    /// The description at `fd` (`EBADF` for a free or console slot).
+    /// The description at `fd` (`EBADF` when free).
     pub fn get(&self, fd: usize) -> Result<Rc<OpenFile>, crate::Errno> {
-        match self.slot(fd) {
-            Slot::File(file) => Ok(Rc::clone(file)),
-            _ => Err(crate::Errno::BadF),
-        }
+        self.slot(fd).cloned().ok_or(crate::Errno::BadF)
     }
 
     /// The birth's adoption: a fresh description at a slot of the
@@ -359,7 +312,7 @@ impl FdTable {
         if fd >= FD_MAX {
             return Err(crate::Errno::BadF);
         }
-        self.put(fd, Slot::File(Rc::new(file)));
+        self.put(fd, Some(Rc::new(file)));
         Ok(())
     }
 
@@ -370,38 +323,36 @@ impl FdTable {
     /// gives it up: a `dup`'d one refuses `EBADF`.
     pub fn detach(&mut self, fd: usize) -> Result<Rc<OpenFile>, crate::Errno> {
         let file = self.get(fd)?;
-        let same = |f: &&Fd| matches!(&f.slot, Slot::File(other) if Rc::ptr_eq(other, &file));
-        if self.fds.iter().filter(same).count() != 1 {
+        if self.names(&file) != 1 {
             return Err(crate::Errno::BadF);
         }
-        self.put(fd, Slot::Free);
+        self.put(fd, None);
         Ok(file)
     }
 
     /// The birth's adoption of a **Dup-action row**: `dst` names
     /// `src`'s description whole — one description, two descriptors,
-    /// the cursor shared (POSIX's in-child dup2 word). A console
-    /// `src` copies as a console slot.
+    /// the cursor shared (POSIX's in-child dup2 word).
     pub fn alias(&mut self, src: usize, dst: usize) -> Result<(), crate::Errno> {
         if dst >= FD_MAX {
             return Err(crate::Errno::BadF);
         }
-        let slot = self.open_slot(src)?;
-        self.put(dst, slot);
+        let file = self.get(src)?;
+        self.put(dst, Some(file));
         Ok(())
     }
 
     /// `close`: free the slot. The description comes back when this was
     /// its LAST descriptor: the caller closes the backend handle.
     pub fn free(&mut self, fd: usize) -> Result<Option<Rc<OpenFile>>, crate::Errno> {
-        self.open_slot(fd)?;
-        Ok(self.put(fd, Slot::Free))
+        self.get(fd)?;
+        Ok(self.put(fd, None))
     }
 
     /// How many descriptors are open (the `/proc/self/status` page's
     /// own word — the facts view reads it).
     pub fn open_count(&self) -> usize {
-        self.fds.iter().filter(|f| matches!(f.slot, Slot::File(_))).count()
+        self.fds.iter().filter(|f| f.file.is_some()).count()
     }
 }
 
@@ -413,11 +364,15 @@ mod tests {
         OpenFile::new(Plane::Fs, h, 0, crate::api::O_RDWR)
     }
 
+    fn is_tty(t: &FdTable, fd: usize) -> bool {
+        t.get(fd).is_ok_and(|f| f.ops.inherit_word() == Some(crate::task::PLANE_CONSOLE))
+    }
+
     /// The stdio trio is born occupied; open allocates from 3.
     #[test]
     fn the_stdio_trio_is_born_occupied() {
         let mut t = FdTable::new();
-        assert!(t.get(0).is_err());
+        assert!((0..3).all(|fd| is_tty(&t, fd)));
         let a = t.alloc(d(1)).unwrap();
         let b = t.alloc(d(2)).unwrap();
         assert_eq!((a, b), (3, 4));
@@ -499,15 +454,15 @@ mod tests {
         assert_eq!(t.dup2(fd, other).unwrap().unwrap().handle, 9);
         t.get(fd).unwrap().cursor.set(5);
         assert_eq!(t.get(other).unwrap().cursor.get(), 5);
-        // A stdio slot is a target like any other (`cmd > file`), and
-        // the console slot moves whole (`2>&1`); out of range refuses.
+        // Stdio is a target like any other (`cmd > file`, `2>&1`); out
+        // of range refuses.
         t.dup2(fd, 1).unwrap();
         assert_eq!(t.get(1).unwrap().handle, 7);
         t.dup2(0, 2).unwrap();
-        assert_eq!(*t.slot(2), Slot::Console);
+        assert!(Rc::ptr_eq(&t.get(0).unwrap(), &t.get(2).unwrap()));
         assert_eq!(t.dup2(fd, FD_MAX).unwrap_err(), crate::Errno::BadF);
-        // A closed console slot is free, and the lowest free index.
-        assert!(t.free(0).unwrap().is_none());
+        // A closed one is free, and the lowest free index.
+        assert!(t.free(0).unwrap().is_none(), "2 still names it");
         assert_eq!(t.dup2(0, 5).unwrap_err(), crate::Errno::BadF);
         assert_eq!(t.alloc(d(11)).unwrap(), 0);
         // dup2(fd, fd): success, nothing changed.
@@ -536,7 +491,7 @@ mod tests {
         assert_eq!(t.alloc(d(8)).unwrap(), fd);
         assert!(!t.cloexec(fd));
         t.set_cloexec(0, true).unwrap();
-        assert!(t.cloexec(0), "a console slot has the flag too");
+        assert!(t.cloexec(0), "stdio has the flag too");
     }
 
     /// detach: the row leaves whole — the slot frees (the next alloc
@@ -550,7 +505,7 @@ mod tests {
         assert_eq!(fd, 3);
         let row = t.detach(fd).unwrap();
         assert_eq!(row.handle, 21);
-        assert_eq!(*t.slot(fd), Slot::Free);
+        assert!(t.slot(fd).is_none());
         assert_eq!(t.detach(fd).unwrap_err(), crate::Errno::BadF);
         assert_eq!(t.alloc(d(9)).unwrap(), 3, "the freed number reuses");
         // A dup'd row keeps its aliases — detach is the fresh-open
@@ -573,12 +528,10 @@ mod tests {
         t.alias(fd, other).unwrap();
         t.get(fd).unwrap().cursor.set(55);
         assert_eq!(t.get(other).unwrap().cursor.get(), 55, "one description");
-        // The console src copies as a console slot.
         t.alias(0, 5).unwrap();
-        assert_eq!(*t.slot(5), Slot::Console);
+        assert!(is_tty(&t, 5));
         assert_eq!(t.alias(9, 5), Err(crate::Errno::BadF));
-        // A console dst retires the file row it replaces.
         t.alias(fd, 1).unwrap();
-        assert_eq!(t.get(1).unwrap().handle, 41, "the console slot took the row");
+        assert_eq!(t.get(1).unwrap().handle, 41);
     }
 }

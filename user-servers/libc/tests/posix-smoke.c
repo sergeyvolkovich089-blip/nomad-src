@@ -390,6 +390,14 @@ static int check_file_kinds(void) {
   CHECK(got > 3 && text[got - 1] == '\n' && text[0] >= '0' && text[0] <= '9');
   CHECK(posix_read(up, text, sizeof text) >= 0);
   posix_close(up);
+
+  /* Stdin is an open file too; here it has ended (the log console). */
+  struct smoke_pollfd in = {0, 1 /* POLLIN */, 0};
+  CHECK(!isatty(0));
+  CHECK(posix_poll(&in, 1, 0) == 1 && in.revents == 1);
+  CHECK(posix_read(0, text, sizeof text) == 0);
+  CHECK(posix_fcntl(0, F_SETFL, O_NONBLOCK) == 0);
+  CHECK((posix_fcntl(0, F_GETFL, 0) & O_NONBLOCK) != 0);
 #undef CHECK
   if (!bad)
     puts("posix-smoke: file kinds ok");

@@ -18,12 +18,21 @@
 //!   trait's `Result` row below).
 //! * `lseek` on the trio refuses `ESPIPE`; `fstat` answers the
 //!   character-device row (`from_char`); `close` is a plain
-//!   success (the console is the process's birthright, not an open
-//!   file); `dup` of a console fd answers the fd itself.
+//!   success.
+//!
+//! The descriptors themselves are ordinary ones: open files of the kind
+//! [`Tty`], which `/dev/console` and `/dev/tty` open too.
 //!
 //! Tests inject their own [`Console`] (a recorder); the target
 //! rides [`LogConsole`] or a claimed-session [`TtyConsole`](crate::tty).
 
+use crate::devfs::NODE_CHAR;
+use crate::errno::Errno;
+use crate::file::{Cx, FileOps, Ready};
+use crate::stat::Stat;
+use crate::table::OpenFile;
+use crate::tty::{ONLCR, OPOST};
+use alloc::vec::Vec;
 use nomad::log as klog;
 
 /// The console plane: the stdio trio's own seam (the claimed
@@ -68,6 +77,113 @@ impl<C: Console + ?Sized> Console for alloc::boxed::Box<C> {
     }
     fn winsize(&mut self) -> Option<(u16, u16)> {
         (**self).winsize()
+    }
+}
+
+/// An open file over the process's terminal ([`Cx::console`]). Holds
+/// nothing: the terminal, its line editor and its settings are one per
+/// process.
+#[derive(Debug)]
+pub struct Tty;
+
+impl Tty {
+    /// A fresh description of the terminal.
+    pub fn open(flags: i32) -> OpenFile {
+        OpenFile::object(Self, NODE_CHAR, flags)
+    }
+
+    /// The device's record, by path or by descriptor.
+    pub fn node() -> Stat {
+        Stat::from_char(0x636F_6E73, 0)
+    }
+
+    /// Moves what was typed, up to `limit` bytes, through the line
+    /// editor; `Ok(0)` is the end of the input, `EAGAIN` nothing typed.
+    /// A signal character is delivered here: its `EINTR` belongs to
+    /// this very call.
+    fn pump(cx: &mut Cx, limit: usize) -> Result<usize, Errno> {
+        let mut raw = [0; 256];
+        let len = limit.min(raw.len());
+        let n = cx.console.read(&mut raw[..len])?;
+        if n == 0 && !cx.console.framed() {
+            return Err(Errno::Again);
+        }
+        let out = cx.editor.feed(&raw[..n], cx.termios);
+        if let Some(sig) = out.signal {
+            let _ = cx.signals.enqueue(sig);
+            cx.poll_gate();
+        }
+        if !out.echo.is_empty() {
+            let _ = Self::put(cx, &out.echo);
+        }
+        Ok(n)
+    }
+
+    /// Writes with the output settings applied: `OPOST | ONLCR` turns a
+    /// line feed into CR LF. The count is `data`'s.
+    fn put(cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
+        let cooked = cx.termios.c_oflag & (OPOST | ONLCR) == (OPOST | ONLCR);
+        if !cooked || !cx.console.is_tty() {
+            return cx.console.write(data);
+        }
+        let mut out = Vec::with_capacity(data.len());
+        for &b in data {
+            if b == b'\n' {
+                out.push(b'\r');
+            }
+            out.push(b);
+        }
+        cx.console.write(&out).map(|_| data.len())
+    }
+}
+
+impl FileOps for Tty {
+    fn read(&self, _file: &OpenFile, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if !cx.console.is_tty() {
+            return cx.console.read(buf);
+        }
+        if !cx.editor.has_ready() {
+            match Self::pump(cx, buf.len()) {
+                Ok(0) => return Ok(0),
+                Err(Errno::Again) => return Err(cx.would_block()),
+                r => r?,
+            };
+        }
+        match cx.editor.take_ready(buf) {
+            0 if cx.editor.take_eof() => Ok(0),
+            0 => Err(cx.would_block()),
+            n => Ok(n),
+        }
+    }
+
+    fn write(&self, _file: &OpenFile, cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
+        Self::put(cx, data)
+    }
+
+    fn stat(&self, _file: &OpenFile, _cx: &mut Cx) -> Result<Stat, Errno> {
+        Ok(Self::node())
+    }
+
+    fn poll(&self, _file: &OpenFile, cx: &mut Cx) -> Ready {
+        // A console that is no terminal reads as the end of the file.
+        let end = !cx.console.is_tty()
+            || (!cx.editor.has_ready() && Self::pump(cx, usize::MAX) == Ok(0));
+        Ready { read: end || cx.editor.has_ready(), write: true, ..Ready::default() }
+    }
+
+    fn inherit_word(&self) -> Option<u8> {
+        Some(crate::task::PLANE_CONSOLE)
+    }
+
+    fn is_tty(&self, cx: &mut Cx) -> bool {
+        cx.console.is_tty()
+    }
+
+    fn winsize(&self, cx: &mut Cx) -> Option<(u16, u16)> {
+        cx.console.winsize()
     }
 }
 
