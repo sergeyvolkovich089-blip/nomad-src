@@ -195,6 +195,14 @@ size_t nm_seat_poll(struct nm_seat *seat, struct nm_input_event *out, size_t max
 
 /* --- srv-auth ------------------------------------------------------------ */
 
+/* The words of abi/authabi a C program uses. */
+#define NM_AUTH_OP_LOGOFF 3
+#define NM_AUTH_OP_WHOAMI 4
+#define NM_AUTH_OP_USER_RIGHTS 6
+#define NM_AUTH_OP_SESSION_LIVE 7
+#define NM_AUTH_E_NO_SESSION 5
+#define NM_AUTH_E_MUST_CHANGE 8
+
 #define NM_AUTH_NAME_MAX 15
 #define NM_AUTH_CRED_MAX 64
 

@@ -5,6 +5,8 @@
 #include <nomad/padwire.h>
 #include <nomad/proto/pad.h>
 
+#include <string.h>
+
 #define RING_BYTES ((size_t)4096 << NM_PAD_RING_ORDER)
 /* A console that does not drain for this long is gone: give up. */
 #define STALL_MS 5000u
@@ -100,6 +102,40 @@ out:
     (void)nomad_ipc_channel_close((uint64_t)reply, NOMAD_CAP_OWNED);
     (void)nomad_cap_destroy_owned((uint64_t)reply);
     return rc;
+}
+
+int pad_console_ask(struct pad *p, const char *prompt, bool secret, char *buf, size_t cap) {
+    struct console *c = &console;
+    if (cap == 0)
+        return -1;
+    buf[0] = 0;
+    if (p->backend != PAD_BACKEND_WIRE || c->reply == 0 || p->closed)
+        return -1;
+    size_t len = strlen(prompt);
+    for (;;) {
+        bool want_kick;
+        enum pad_put st = pad_ring_put(&c->ring, NM_PAD_KIND_ASK, secret ? NM_PAD_ASK_SECRET : NM_PAD_ASK_LINE,
+                                       prompt, len, &want_kick);
+        if (want_kick)
+            kick(c);
+        if (st == PAD_PUT_OK)
+            break;
+        if (st == PAD_PUT_CLOSED)
+            return -1;
+        uint64_t tail = __atomic_load_n((const uint64_t *)(c->ring.base + 24), __ATOMIC_ACQUIRE);
+        if (!wait_room(c, tail))
+            return -1;
+    }
+    for (;;) {
+        int got = pad_ring_take_answer(&c->ring, buf, cap);
+        if (got != -1)
+            return got;
+        /* The console went away: no answer will come. */
+        if (__atomic_load_n((const uint32_t *)(c->ring.base + 36), __ATOMIC_ACQUIRE))
+            return -1;
+        (void)nm_waiter_wait(&c->waiter, nm_deadline_ms(STALL_MS));
+        (void)nm_drain(c->reply);
+    }
 }
 
 void pad_console_close(struct pad *p) {

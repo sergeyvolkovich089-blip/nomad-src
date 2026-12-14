@@ -12,8 +12,12 @@
 /// no elevated session to steal. An actor whose rights hold
 /// RIGHT_USERS manages every account; any other actor manages only its
 /// own password and its own presentation fields (display name, avatar,
-/// session, locale, keymap). Failed proofs count toward the target's
-/// lockout like failed logons.
+/// session, locale, keymap). Failed proofs lock the account out for
+/// programs; the console login counts its own failures, so a program
+/// cannot lock a person out of the console.
+///
+/// Locking or removing an account and an administrator's password reset
+/// end its sessions; a change of rights reaches the open ones.
 ///
 /// The store is the root volume's: before the root is mounted (or with
 /// no writable root) the server answers from the boot facts read-only
@@ -26,9 +30,32 @@ out c "include/nomad/proto/users.h";
 /// The rights bit that makes a user an account administrator.
 const RIGHT_USERS: u64 = 65536;
 
+/// The service bits: what the account's programs may be granted. A
+/// launch takes the manifest's services only when the account holds
+/// every one of them (SRV.Exec asks SRV.Auth; the words of permabi).
+const RIGHT_FS: u64 = 1;
+const RIGHT_NET: u64 = 2;
+const RIGHT_TIMER: u64 = 4;
+const RIGHT_AUTH: u64 = 8;
+/// Raw media: volume listing, check, format, partitions.
+const RIGHT_MEDIA: u64 = 16;
+const RIGHT_DEVICES: u64 = 32;
+const RIGHT_WAYLAND: u64 = 64;
+/// Every service bit.
+const RIGHTS_SERVICES: u64 = 127;
+/// What an account without a single service bit holds: everything but
+/// raw media. USER_ADD with no service bit creates such an account; to
+/// take everything away, lock the account.
+const RIGHTS_DEFAULT: u64 = 111;
+
+/// The longest login name (LOGON carries it inline).
+const NAME_MAX: usize = 15;
+
 /// The account flags.
 const FLAG_LOCKED: u64 = 1;
-/// The user must choose a new password at the next logon.
+/// The user must choose a new password at the next logon: LOGON answers
+/// AUTH_E_MUST_CHANGE, and the account may do nothing here but
+/// USER_PASSWORD on itself.
 const FLAG_MUST_CHANGE: u64 = 2;
 /// The account is locked out after failed proofs (read-only: the
 /// server sets and clears it).
@@ -52,6 +79,30 @@ const EVENT_REMOVED: u64 = 3;
 const EVENT_SETTINGS: u64 = 4;
 /// The store became writable (the root volume arrived).
 const EVENT_STORE: u64 = 5;
+/// A session of the user was opened or closed.
+const EVENT_SESSIONS: u64 = 6;
+
+/// What a LogRecord tells.
+const LOG_LOGON: u64 = 1;
+const LOG_LOGOFF: u64 = 2;
+/// A wrong password at LOGON.
+const LOG_LOGON_FAILED: u64 = 3;
+/// A wrong password of the actor of a change.
+const LOG_PROOF_FAILED: u64 = 4;
+/// Too many failures: the account is locked out for a while.
+const LOG_LOCKED_OUT: u64 = 5;
+const LOG_ADDED: u64 = 6;
+/// `detail`: the FIELD_* bits that were written.
+const LOG_CHANGED: u64 = 7;
+const LOG_REMOVED: u64 = 8;
+const LOG_PASSWORD: u64 = 9;
+const LOG_SETTINGS: u64 = 10;
+/// The actor ended a session of the user; `detail`: its id.
+const LOG_SESSION_ENDED: u64 = 11;
+/// The records the log keeps; the oldest goes first.
+const LOG_RECORDS: usize = 1024;
+/// `LogRecord.actor`: nobody proved who they are.
+const LOG_NOBODY: u64 = 0xFFFF_FFFF;
 
 /// Success.
 status OK = 0;
@@ -71,15 +122,19 @@ status E_WEAK_PASSWORD = 36;
 status E_LAST_ADMIN = 37;
 /// The actor is locked out; retry after the lockout.
 status E_LOCKED = 38;
-/// A field is malformed (a name outside [a-z0-9_-], an unterminated
-/// string, an unknown field bit).
+/// A field is malformed (a name outside [a-z0-9_-] or longer than
+/// NAME_MAX, an unterminated string, an unknown field bit).
 status E_BAD_FIELD = 39;
-/// The store is full.
+/// The store (WATCH: the watcher table) is full.
 status E_FULL = 40;
 /// The store could not be written.
 status E_IO = 41;
 /// The request frame is missing or unreadable.
 status E_BAD_FRAME = 42;
+/// The user's own new password is the old one.
+status E_SAME_PASSWORD = 43;
+/// The actor must change its own password first (FLAG_MUST_CHANGE).
+status E_MUST_CHANGE = 44;
 
 /// One user as everyone may see it (no hash, no failure count).
 struct UserInfo size 512 {
@@ -136,6 +191,36 @@ struct Settings size 128 {
     /// SETTINGS_SET only: the actor's proof.
     @32 actor: [u8; 32];
     @64 actor_password: [u8; 64];
+}
+
+/// An open session (a LOGON that was not logged off).
+struct SessionInfo size 64 {
+    @0 id: u64;
+    /// Unix seconds of the logon.
+    @8 since: u64;
+    @16 uid: u32;
+    /// The program that logged on; 0: a login screen or a server.
+    @20 pid: u32;
+    /// The name given to LOGON.
+    @24 name: [u8; 16];
+}
+
+/// One line of the account log.
+struct LogRecord size 64 {
+    /// Counts up from 1, never reused.
+    @0 seq: u64;
+    /// Unix seconds.
+    @8 time: u64;
+    /// LOG_*.
+    @16 kind: u32;
+    @20 uid: u32;
+    /// Who acted: a uid or LOG_NOBODY.
+    @24 actor: u32;
+    /// The program it came from; 0: a login screen or a server.
+    @28 pid: u32;
+    @32 detail: u32;
+    /// The account's name at the time.
+    @36 name: [u8; 16];
 }
 
 /// One user's public record, by cursor (0 first). Fills the frame;
@@ -202,11 +287,59 @@ op SETTINGS_SET = 38 {
 }
 
 /// Subscribe to changes: each lands as one word on `notify` (a
-/// channel sender): `kind << 32 | uid`, kind an EVENT_*. The server
-/// never blocks on a watcher: a full or dead channel ends the
-/// subscription.
+/// channel sender): `kind << 32 | uid`, kind an EVENT_*. A client that
+/// asks for a `word` of its own gets that word instead, whatever
+/// changed. The server never blocks on a watcher: a dead channel ends
+/// the subscription, a full one loses the event (a fixed word is sent
+/// again later). One subscription per client: a second replaces it.
 op WATCH = 39 {
     request {
+        a word: u64;
         cap0 notify: cap;
+    }
+}
+
+/// The open sessions: the first whose id is `after` or more, into
+/// `info`. E_NO_USER: no more.
+op SESSION_LIST = 40 {
+    request {
+        a after: u64;
+        cap0 info: frame<SessionInfo>;
+    }
+    reply {
+        /// The next `after`; 0 at the end.
+        r0 next: u64;
+    }
+}
+
+/// End a session: one's own, or anybody's for an administrator. Its
+/// programs are stopped, its login screen returns to the login.
+op SESSION_END = 41 {
+    request {
+        a id: u64;
+        cap0 proof: frame<UserEdit>;
+    }
+}
+
+/// The account log, newest first: as many LogRecords as fit into the
+/// page (they replace the proof). An administrator reads everything,
+/// anybody else the lines of their own account.
+op LOG_READ = 42 {
+    request {
+        /// Only records older than this one; 0: from the newest.
+        a before: u64;
+        cap0 page: frame<UserEdit>;
+    }
+    reply {
+        r0 count: u64;
+        /// The next `before`; 0 at the end.
+        r1 next: u64;
+    }
+}
+
+/// Checks the actor's password and changes nothing (a locked screen).
+op PROOF = 43 {
+    request {
+        cap0 proof: frame<UserEdit>;
     }
 }

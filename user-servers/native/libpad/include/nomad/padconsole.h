@@ -17,11 +17,18 @@
 #define NOMAD_PADCONSOLE_H
 
 #include <nomad/pad.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* Maps the ring (64 KiB) at ring_va. 0, or -1: no session, or OPEN
  * refused. */
 int pad_console_open(struct pad *p, uint64_t ring_va);
+
+/* Asks the user for a line on the console's input panel; `secret`: the
+ * typed text is not shown. Returns its length (`buf` NUL-terminated;
+ * wipe a secret after use), -1 without a console, -2 when the user gave
+ * none (Escape). Output written before is shown first. */
+int pad_console_ask(struct pad *p, const char *prompt, bool secret, char *buf, size_t cap);
 
 /* After pad_close: tells the console the output is complete. */
 void pad_console_close(struct pad *p);

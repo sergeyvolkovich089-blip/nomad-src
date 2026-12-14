@@ -144,6 +144,14 @@ pub struct TWaiter<C> {
     finished: Arc<FinishedData<C>>,
 }
 
+/// Nomad patch: the slot can be waited on again. Without it the command
+/// ring panicked at its first wrap (511 commands).
+impl<C> Drop for TWaiter<C> {
+    fn drop(&mut self) {
+        self.finished.taken.store(false, Ordering::Release);
+    }
+}
+
 impl<C> Future for TWaiter<C> {
     type Output = C;
 

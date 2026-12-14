@@ -38,6 +38,8 @@
 //! +48  stack_base / +56 stack_size   the stack block's words
 //! +64  keys[32] the pthread_specific slots (the destructors live in
 //!               the GLOBAL key table — the block holds the values)
+//! +320 errno    the library's errno word for this thread; the main
+//!               thread keeps it at the same offset of its TCB
 //! ```
 //!
 //! ## The locks (the honest split, stated — the D+ round's word)
@@ -90,7 +92,7 @@ pub(crate) const UPCALL_STACK_SIZE: usize = 32 * 1024;
 /// How many specific-data keys the TLS block holds.
 pub const KEYS_MAX: usize = 32;
 /// The TLS block's own size (one page, the keys inside).
-pub const TLS_BYTES: usize = 64 + KEYS_MAX * 8;
+pub const TLS_BYTES: usize = tls::ERRNO + 8;
 
 // -- the pthread constants (musl's row) ------------------------------------
 
@@ -127,7 +129,12 @@ pub mod tls {
     pub const STACK_SIZE: usize = 56;
     /// The specific-data slots (KEYS_MAX of them).
     pub const KEYS: usize = 64;
+    /// The thread's errno (an `i32`). The main thread's TCB page has
+    /// it at the same offset: the loaders map a zeroed page there.
+    pub const ERRNO: usize = KEYS + super::KEYS_MAX * 8;
 }
+
+const _: () = assert!(TLS_BYTES as u64 <= nomad::tls::TCB_BYTES);
 
 // -- the spawn spec (the plane's word) --------------------------------------
 

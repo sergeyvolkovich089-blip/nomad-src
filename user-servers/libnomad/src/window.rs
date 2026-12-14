@@ -34,7 +34,8 @@ pub struct Mapping {
     pub len: u64,
     /// The frame range's cap handle (the mapping's authority).
     pub frame: CapHandle,
-    /// Whether the mapping is pinned (stable span) or scratch.
+    /// Whether the mapping is pinned (it survives the frame owner's
+    /// revoke) or scratch.
     pub pinned: bool,
 }
 
@@ -61,6 +62,12 @@ pub trait WindowSys {
     fn map_range(&mut self, frame: CapHandle, va: u64, rights: Rights, pages: u64) -> Result<(), u32> {
         let _ = pages;
         self.map(frame, va, rights)
+    }
+    /// [`map_range`](Self::map_range) with the kernel's `MAP_PIN`: the
+    /// mapping outlives the frame owner's revoke, so a client that takes
+    /// its frame back never faults the server reading it.
+    fn map_range_pinned(&mut self, frame: CapHandle, va: u64, rights: Rights, pages: u64) -> Result<(), u32> {
+        self.map_range(frame, va, rights, pages)
     }
     /// `MEM_UNMAP(as, va, len)`.
     fn unmap(&mut self, va: u64, len: u64) -> Result<(), u32>;
@@ -99,6 +106,22 @@ impl WindowSys for RealWindowSys {
 
     fn map_range(&mut self, frame: CapHandle, va: u64, rights: Rights, pages: u64) -> Result<(), u32> {
         match mem::mem_map_range(
+            frame,
+            CapKind::Ref,
+            self.as_cap,
+            CapKind::Ref,
+            va as usize,
+            rights,
+            0,
+            pages as usize,
+        ) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(c) => Err(c),
+        }
+    }
+
+    fn map_range_pinned(&mut self, frame: CapHandle, va: u64, rights: Rights, pages: u64) -> Result<(), u32> {
+        match mem::mem_map_range_pinned(
             frame,
             CapKind::Ref,
             self.as_cap,
@@ -158,8 +181,8 @@ const LARGE_SPAN: u64 = 2 << 20;
 ///
 /// The frontier starts at `base` (the composition root's choice — the
 /// loader reserves the low half of the placement arena for images and
-/// hands the server the rest) and grows toward `ceiling`. Unmapped
-/// scratch windows return to the free list; pinned spans never do.
+/// hands the server the rest) and grows toward `ceiling`. An unmapped
+/// window's span returns to the free list.
 pub struct WindowManager<S: WindowSys> {
     sys: S,
     frontier: u64,
@@ -200,7 +223,7 @@ impl<S: WindowSys> WindowManager<S> {
         let mut best: Option<usize> = None;
         let free = self.free.slots_mut();
         for (i, &(fva, flen)) in free[..self.free_len].iter().enumerate() {
-            if up(fva) + len <= fva + flen && best.map(|b| free[b].1 > flen).unwrap_or(true) {
+            if up(fva).checked_add(len).is_some_and(|end| end <= fva + flen) && best.map(|b| free[b].1 > flen).unwrap_or(true) {
                 best = Some(i);
             }
         }
@@ -220,7 +243,7 @@ impl<S: WindowSys> WindowManager<S> {
             return Ok(va);
         }
         let va = up(self.frontier);
-        if va + len > self.ceiling {
+        if va.checked_add(len).is_none_or(|end| end > self.ceiling) {
             return Err(WindowError::Exhausted);
         }
         if va > self.frontier {
@@ -262,46 +285,56 @@ impl<S: WindowSys> WindowManager<S> {
         pages: u64,
         rights: Rights,
     ) -> Result<Mapping, WindowError> {
-        let len = pages * 4096;
-        let va = self.place(len)?;
-        // Exactly `pages`: the reservation is `len` bytes, and a frame
-        // larger than the ask (a GIO client's 64 KiB frame under a 4 KiB
-        // READ) mapped whole ran past it into the neighbors (2026-12-09).
-        // A frame smaller than the ask is the kernel's refusal.
-        self.sys.map_range(frame, va, rights, pages).map_err(WindowError::Kernel)?;
-        let m = Mapping {
-            va,
-            len,
-            frame,
-            pinned: false,
-        };
-        self.record(m)?;
-        Ok(m)
+        self.map_window(frame, pages, rights, false)
     }
 
-    /// Maps a frame as a pinned span (module windows, MMIO register
-    /// files, DMA rings): never reused, unmapped only by address.
+    /// Maps the first `pages` pages of a frame for as long as the server
+    /// wants them (a client's session ring): the mapping survives the
+    /// frame owner's revoke. Unmapped only by address.
     pub fn map_pinned(
         &mut self,
         frame: CapHandle,
         pages: u64,
         rights: Rights,
     ) -> Result<Mapping, WindowError> {
-        let len = pages * 4096;
+        self.map_window(frame, pages, rights, true)
+    }
+
+    /// Place, map, record; a refusal at any step gives the span back.
+    fn map_window(
+        &mut self,
+        frame: CapHandle,
+        pages: u64,
+        rights: Rights,
+        pinned: bool,
+    ) -> Result<Mapping, WindowError> {
+        let len = pages.checked_mul(4096).ok_or(WindowError::Exhausted)?;
         let va = self.place(len)?;
-        self.sys.map(frame, va, rights).map_err(WindowError::Kernel)?;
-        let m = Mapping {
-            va,
-            len,
-            frame,
-            pinned: true,
+        // Exactly `pages`: the reservation is `len` bytes, and a frame
+        // larger than the ask (a GIO client's 64 KiB frame under a 4 KiB
+        // READ) mapped whole ran past it into the neighbors (2026-12-09).
+        // A frame smaller than the ask is the kernel's refusal.
+        let mapped = if pinned {
+            self.sys.map_range_pinned(frame, va, rights, pages)
+        } else {
+            self.sys.map_range(frame, va, rights, pages)
         };
-        self.record(m)?;
+        if let Err(c) = mapped {
+            self.release(va, len);
+            return Err(WindowError::Kernel(c));
+        }
+        let m = Mapping { va, len, frame, pinned };
+        if let Err(e) = self.record(m) {
+            if self.sys.unmap(va, len).is_ok() {
+                self.release(va, len);
+            }
+            return Err(e);
+        }
         Ok(m)
     }
 
-    /// Unmaps the window at `va` (either kind); its span returns to
-    /// the free list (scratch) or is forgotten (pinned).
+    /// Unmaps the window at `va` (either kind); its span returns to the
+    /// free list.
     pub fn unmap(&mut self, va: u64) -> Result<Mapping, WindowError> {
         let idx = self
             .mappings
@@ -311,9 +344,7 @@ impl<S: WindowSys> WindowManager<S> {
             .ok_or(WindowError::NotFound)?;
         let m = self.mappings.slots_mut()[idx].take().expect("position checked");
         self.sys.unmap(m.va, m.len).map_err(WindowError::Kernel)?;
-        if !m.pinned {
-            self.release(m.va, m.len);
-        }
+        self.release(m.va, m.len);
         Ok(m)
     }
 
@@ -360,10 +391,9 @@ pub const fn order_for(pages: u64) -> usize {
 mod tests {
     use super::*;
 
-    /// The fake: records effects, never refuses (refusal paths are
-    /// the real kernel's business; the manager's own limits are the
-    /// tested part).
+    /// The fake: records effects; `refuse` makes every map fail.
     struct FakeSys {
+        refuse: bool,
         maps: Vec<(u64, u64, u32)>,
         unmaps: Vec<(u64, u64)>,
         allocs: usize,
@@ -372,6 +402,7 @@ mod tests {
     impl FakeSys {
         fn new() -> Self {
             Self {
+                refuse: false,
                 maps: Vec::new(),
                 unmaps: Vec::new(),
                 allocs: 0,
@@ -381,6 +412,9 @@ mod tests {
 
     impl WindowSys for FakeSys {
         fn map(&mut self, frame: CapHandle, va: u64, rights: Rights) -> Result<(), u32> {
+            if self.refuse {
+                return Err(7);
+            }
             self.maps.push((frame.0 as u64, va, rights.0 as u32));
             Ok(())
         }
@@ -416,15 +450,32 @@ mod tests {
     }
 
     #[test]
-    fn pinned_spans_do_not_return() {
+    fn pinned_spans_return_at_unmap() {
+        // A ring window per connection: a server outlives any number of
+        // connections, so their address space must come back.
         let mut w = manager();
-        let p = w.map_pinned(CapHandle(9), 1, Rights::READ).unwrap();
-        assert!(p.pinned);
-        w.unmap(p.va).unwrap();
-        let c = w.map_scratch(CapHandle(3), 1, Rights::READ).unwrap();
-        // A pinned span's VA never comes back.
-        assert_ne!(c.va, p.va);
-        assert_eq!(w.find(p.va), None);
+        let first = w.map_pinned(CapHandle(9), 2, Rights::READ).unwrap();
+        assert!(first.pinned);
+        w.unmap(first.va).unwrap();
+        for _ in 0..1000 {
+            let p = w.map_pinned(CapHandle(9), 2, Rights::READ).unwrap();
+            assert_eq!(p.va, first.va);
+            w.unmap(p.va).unwrap();
+        }
+        assert_eq!(w.find(first.va), None);
+    }
+
+    #[test]
+    fn a_refused_map_gives_its_span_back() {
+        let mut w = manager();
+        w.sys.refuse = true;
+        for _ in 0..1000 {
+            assert_eq!(w.map_pinned(CapHandle(9), 2, Rights::READ), Err(WindowError::Kernel(7)));
+            assert_eq!(w.map_scratch(CapHandle(9), 2, Rights::READ), Err(WindowError::Kernel(7)));
+        }
+        assert_eq!(w.map_scratch(CapHandle(9), u64::MAX, Rights::READ), Err(WindowError::Exhausted));
+        w.sys.refuse = false;
+        assert_eq!(w.map_pinned(CapHandle(9), 2, Rights::READ).unwrap().va, 0x1000_0000);
     }
 
     #[test]

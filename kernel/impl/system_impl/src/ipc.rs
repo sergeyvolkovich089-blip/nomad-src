@@ -663,8 +663,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
     }
 
-    /// `IPC_CHANNEL_CLOSE(handle, kind)` — graceful-close (право WRITE:
-    /// закрывает владелец-отправитель; READ-кап закрывать не может).
+    /// `IPC_CHANNEL_CLOSE(handle, kind)` — graceful-close (право READ:
+    /// закрывает приёмная сторона). WRITE-кап есть у каждого клиента
+    /// общего канала — с ним любой клиент остановил бы сервер.
     ///
     /// Будит всех ждущих обеих сторон drain-wake'ом: `signal` будит
     /// ровно одного, повторяем, пока будит. Каждый проснувшийся
@@ -677,7 +678,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         queue: &mut impl ReadyQueueOps,
     ) -> Result<usize, SysError> {
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
-        let object_id = self.resolve_channel_cap(ctx, args[0], kind, Rights::WRITE)?.0;
+        let object_id = self.resolve_channel_cap(ctx, args[0], kind, Rights::READ)?.0;
         let _woken = self.close_channel(object_id, ctx, queue)?;
         Ok(0)
     }
@@ -1138,6 +1139,29 @@ mod tests {
             SyscallFlow::Returned
         );
         assert_eq!(f.result, 0, "отправка дожата после пробуждения");
+    }
+
+    /// Закрыть канал может только приёмная сторона: кап отправителя
+    /// (его держит каждый клиент сервера) — отказ, канал живёт.
+    #[test]
+    fn close_needs_the_receive_side() {
+        let c = setup();
+        let h = channel(&c, 2);
+        let mint = |rights: Rights| {
+            ok(&c, abi::SYS_CAP_MINT, [h, abi::CAP_KIND_OWNED, rights.bits() as usize, 1, 0, 0])
+        };
+        let sender = mint(Rights::WRITE.union(Rights::TRANSFER));
+        assert_eq!(
+            err(&c, abi::SYS_IPC_CHANNEL_CLOSE, [sender, abi::CAP_KIND_REF, 0, 0, 0, 0]),
+            code::CAP_RIGHTS_MISMATCH
+        );
+        ok(&c, abi::SYS_IPC_TRY_SEND, [sender, abi::CAP_KIND_REF, 8, 0, 0, 0]);
+        let receiver = mint(Rights::READ);
+        ok(&c, abi::SYS_IPC_CHANNEL_CLOSE, [receiver, abi::CAP_KIND_REF, 0, 0, 0, 0]);
+        assert_eq!(
+            err(&c, abi::SYS_IPC_TRY_SEND, [sender, abi::CAP_KIND_REF, 8, 0, 0, 0]),
+            code::IPC_CLOSED
+        );
     }
 
     /// Close-семантика: новые send — CLOSED; получатель дочитывает остаток,

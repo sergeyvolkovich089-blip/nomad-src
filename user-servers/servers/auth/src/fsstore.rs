@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 
 use fs::{
     FS_E_NOT_FOUND, FS_KIND_DIR, FS_KIND_FILE, FS_OK, FS_OP_CLOSE, FS_OP_CREATE, FS_OP_FSYNC,
-    FS_OP_OPEN_BUF, FS_OP_READ, FS_OP_WALK, FS_OP_WRITE_BUF, FS_OP_XSET, FS_WRITE_BUF_HEADER,
+    FS_OP_OPEN_BUF, FS_OP_READ, FS_OP_WALK, FS_OP_RENAME, FS_OP_WRITE_BUF, FS_OP_XGET, FS_OP_XSET, FS_WRITE_BUF_HEADER,
 };
 use nomad::cap::{CapHandle, Rights};
 use nomad::session::ClientSession;
@@ -37,6 +37,8 @@ const VOID: u64 = u64::MAX;
 /// The store's directory under `/system`, and its file.
 const DIRS: [&str; 2] = ["configs", "auth"];
 const FILE: &str = "users.db";
+/// The account log beside it.
+const LOG_FILE: &str = "accounts.log";
 
 struct Link {
     session: ClientSession,
@@ -51,8 +53,9 @@ pub struct FsStore {
     /// The request frame (owned), mapped at [`FS_SCRATCH_VA`].
     scratch: Option<CapHandle>,
     link: Option<Link>,
-    /// The open file (after a successful `load`).
+    /// The open file (after a successful `load`), and the log's.
     file: Option<u64>,
+    log: Option<u64>,
 }
 
 struct Answer {
@@ -64,7 +67,7 @@ struct Answer {
 impl FsStore {
     /// `door`: srv-fs under `fsau`; `pool`, `as_cap`: the tranche's.
     pub fn new(door: CapHandle, pool: CapHandle, as_cap: CapHandle) -> Self {
-        FsStore { door, pool, as_cap, scratch: None, link: None, file: None }
+        FsStore { door, pool, as_cap, scratch: None, link: None, file: None, log: None }
     }
 
     fn scratch(&mut self) -> &mut [u8] {
@@ -142,6 +145,7 @@ impl FsStore {
                 // A dead session: the next call connects again.
                 self.link = None;
                 self.file = None;
+                self.log = None;
                 return Err(());
             }
         }
@@ -228,6 +232,34 @@ impl FsStore {
         Ok(dir)
     }
 
+    /// The label of the directory behind `handle`, when it has one.
+    fn label_of(&mut self, handle: u64) -> Result<Option<Vec<u8>>, u64> {
+        self.name_frame(fs::FS_LABEL_FORK)?;
+        match self.ok(FS_OP_XGET, handle, 0, true) {
+            Ok(n) => {
+                let n = (n as usize).min(PAGE);
+                Ok(Some(self.scratch()[..n].to_vec()))
+            }
+            Err(FS_E_NOT_FOUND) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `/home/<name>` of another account (a removed one whose name was
+    /// given out again): it moves to `<name>.<its label>`, so the new
+    /// account never inherits the old one's files.
+    fn set_aside(&mut self, home: u64, name: &str, label: &[u8]) -> Result<(), u64> {
+        let mut pair = Vec::with_capacity(2 * name.len() + label.len() + 3);
+        pair.extend_from_slice(name.as_bytes());
+        pair.push(0);
+        pair.extend_from_slice(name.as_bytes());
+        pair.push(b'.');
+        pair.extend_from_slice(label);
+        pair.push(0);
+        self.scratch()[..pair.len()].copy_from_slice(&pair);
+        self.ok(FS_OP_RENAME, home, home, true).map(|_| ())
+    }
+
     /// Ensures `/home/<name>` exists and carries label `u<uid>`.
     /// Best-effort: fails cleanly when `/` is read-only (e.g. boot image).
     pub fn ensure_home(&mut self, name: &str, uid: u32) -> Result<(), u64> {
@@ -253,17 +285,36 @@ impl FsStore {
                 return Err(e);
             }
         };
-        self.close(home);
         let mut lbuf = [0u8; 11];
         let llen = fs::user_label(uid, &mut lbuf);
+        let user_dir = match self.label_of(user_dir) {
+            Ok(Some(l)) if l.first() == Some(&b'u') && l.len() <= lbuf.len() && l != lbuf[..llen] => {
+                self.close(user_dir);
+                let fresh = self.set_aside(home, name, &l).and_then(|()| self.create(home, name, FS_KIND_DIR));
+                match fresh {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.close(home);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(_) => user_dir,
+            Err(e) => {
+                self.close(user_dir);
+                self.close(home);
+                return Err(e);
+            }
+        };
+        self.close(home);
         let res = self.label(user_dir, &lbuf[..llen]);
         self.close(user_dir);
         res
     }
 
     /// Requests a user-scoped FS session (`FS_OP_USER_SESSION`) for `uid`.
-    pub fn open_user_session(&mut self, uid: u32) -> Result<CapHandle, u64> {
-        let a = self.call(fs::FS_OP_USER_SESSION, uid as u64, 0, false).map_err(|_| u64::MAX)?;
+    pub fn open_user_session(&mut self, uid: u32, id: u64) -> Result<CapHandle, u64> {
+        let a = self.call(fs::FS_OP_USER_SESSION, uid as u64, id, false).map_err(|_| u64::MAX)?;
         if a.status != FS_OK {
             if let Some(w) = a.window {
                 let _ = nomad::cap::cap_destroy(w);
@@ -334,39 +385,33 @@ impl FsStore {
     }
 }
 
-impl StoreIo for FsStore {
-    fn load(&mut self) -> Result<Option<Vec<u8>>, ()> {
-        if let Some(old) = self.file.take() {
-            self.close(old);
-        }
+impl FsStore {
+    /// `name` in the store's directory, opened or created, and its bytes
+    /// (`None`: it was created).
+    fn open_file(&mut self, name: &str) -> Result<(u64, Option<Vec<u8>>), ()> {
         // The request frame is mapped by the connect: before any write.
         self.connect()?;
         let dir = self.store_dir().map_err(|_| ())?;
-        let file = match self.walk(dir, FILE) {
-            Ok(file) => {
-                self.close(dir);
-                let bytes = self.read_all(file);
-                match bytes {
-                    Ok(bytes) => {
-                        self.file = Some(file);
-                        return Ok(Some(bytes));
-                    }
-                    Err(()) => {
-                        self.close(file);
-                        return Err(());
-                    }
-                }
-            }
-            Err(FS_E_NOT_FOUND) => self.create(dir, FILE, FS_KIND_FILE),
-            Err(e) => Err(e),
+        let found = self.walk(dir, name);
+        let file = match found {
+            Err(FS_E_NOT_FOUND) => self.create(dir, name, FS_KIND_FILE),
+            other => other,
         };
         self.close(dir);
-        self.file = Some(file.map_err(|_| ())?);
-        Ok(None)
+        let file = file.map_err(|_| ())?;
+        if found.is_err() {
+            return Ok((file, None));
+        }
+        match self.read_all(file) {
+            Ok(bytes) => Ok((file, Some(bytes))),
+            Err(()) => {
+                self.close(file);
+                Err(())
+            }
+        }
     }
 
-    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), ()> {
-        let file = self.file.ok_or(())?;
+    fn write_file(&mut self, file: u64, offset: u64, bytes: &[u8]) -> Result<(), ()> {
         self.connect()?;
         let mut done = 0usize;
         while done < bytes.len() {
@@ -382,9 +427,47 @@ impl StoreIo for FsStore {
         }
         Ok(())
     }
+}
+
+impl StoreIo for FsStore {
+    fn load(&mut self) -> Result<Option<Vec<u8>>, ()> {
+        if let Some(old) = self.file.take() {
+            self.close(old);
+        }
+        let (file, bytes) = self.open_file(FILE)?;
+        self.file = Some(file);
+        Ok(bytes)
+    }
+
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), ()> {
+        let file = self.file.ok_or(())?;
+        self.write_file(file, offset, bytes)
+    }
 
     fn sync(&mut self) -> Result<(), ()> {
         let file = self.file.ok_or(())?;
+        self.ok(FS_OP_FSYNC, file, 0, false).map(|_| ()).map_err(|_| ())
+    }
+
+    fn load_log(&mut self) -> Result<Vec<u8>, ()> {
+        if let Some(old) = self.log.take() {
+            self.close(old);
+        }
+        let (file, bytes) = self.open_file(LOG_FILE)?;
+        self.log = Some(file);
+        Ok(bytes.unwrap_or_default())
+    }
+
+    fn write_log(&mut self, offset: u64, bytes: &[u8]) -> Result<(), ()> {
+        let file = match self.log {
+            Some(file) => file,
+            // The connection was lost with its handles.
+            None => {
+                let (file, _) = self.open_file(LOG_FILE)?;
+                *self.log.insert(file)
+            }
+        };
+        self.write_file(file, offset, bytes)?;
         self.ok(FS_OP_FSYNC, file, 0, false).map(|_| ()).map_err(|_| ())
     }
 }

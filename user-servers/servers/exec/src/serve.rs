@@ -768,6 +768,7 @@ mod tests {
         events: Vec<(u64, u64)>,
         /// The handle quotas the FS clones were asked for.
         fs_quotas: Vec<u32>,
+        user_rights: Result<Option<u64>, u64>,
         /// Manifest `<lib name="..." pin="..."/>` rows forwarded to `load_suspended`.
         seen_libs: Vec<crate::manifest::LibPin>,
         app_pool: Option<u64>,
@@ -794,6 +795,7 @@ mod tests {
                 sinks: Vec::new(),
                 events: Vec::new(),
                 fs_quotas: Vec::new(),
+                user_rights: Ok(None),
                 seen_libs: Vec::new(),
                 app_pool: None,
                 stack_reserves: Vec::new(),
@@ -811,6 +813,9 @@ mod tests {
             }
             self.stack_reserves.push((proc, pool, stack_top));
             Ok(())
+        }
+        fn user_rights(&mut self, _fs_cap: u64, _auth_door: u64) -> Result<Option<(u64, u64)>, u64> {
+            self.user_rights.map(|rights| rights.map(|r| (r, 7)))
         }
         fn fs_clone_session(&mut self, _fs_cap: u64, handles: u32) -> Result<Option<(u64, u64)>, u64> {
             self.fs_quotas.push(handles);
@@ -1084,6 +1089,29 @@ mod tests {
             out.push(serve(state, seam, req, brand));
         }
         out
+    }
+
+    #[test]
+    fn the_users_rights_are_the_launchs_ceiling() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut go = |rights| {
+            let mut seam = FakeSeam::new();
+            seam.files.push((9, signed_sidecar(MANIFEST, b"image bytes")));
+            seam.images.push((7, image_digest(b"image bytes")));
+            seam.user_rights = rights;
+            let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+            // A refusal comes before anything is loaded or minted.
+            assert_eq!(seam.log.contains(&"ep"), reply.status == PM_OK);
+            (reply.status, reply.word0)
+        };
+        let (fs, timer) = (permabi::RIGHT_FS, permabi::RIGHT_TIMER);
+        assert_eq!(go(Ok(None)).0, PM_OK);
+        assert_eq!(go(Ok(Some(fs | timer | permabi::RIGHT_NET))).0, PM_OK);
+        assert_eq!(go(Ok(Some(fs))), (permabi::PM_E_NO_AUTHORITY, timer));
+        assert_eq!(go(Err(6)), (permabi::PM_E_NO_AUTHORITY, fs | timer));
     }
 
     #[test]
@@ -1909,6 +1937,7 @@ mod tests {
                 service: 0x300 + i,
                 task_id: 0x100 + i,
                 proc_cap: 0,
+                auth_session: 0,
                 granted_mask: 0,
                 exit: None,
                 name: [0; 16],
@@ -1950,6 +1979,7 @@ mod tests {
             service: 0x97,
             task_id: pid + 0x100,
             proc_cap: pid + 0x200,
+            auth_session: 0,
             granted_mask: 1,
             exit: None,
             name: [0; 16],
@@ -2092,6 +2122,7 @@ mod tests {
             service: 0x98,
             task_id: 0x1102,
             proc_cap: 0x40,
+            auth_session: 0,
             granted_mask: 2,
             exit: Some(1 << 60),
             name: crate::registry::app_name(b"/system/binaries/nethack\0-u\0\0"),

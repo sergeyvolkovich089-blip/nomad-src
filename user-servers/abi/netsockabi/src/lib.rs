@@ -198,6 +198,10 @@ pub const E_NOT_STREAM: u64 = 9;
 /// The name lookup failed (no such name, every server timed out) —
 /// v4's resolver row.
 pub const E_NOT_FOUND: u64 = 10;
+/// The local port is held by another lane or door (DIAL, LISTEN,
+/// STREAM_LISTEN), or the same TCP connection already exists
+/// (STREAM_DIAL) — pick another port.
+pub const E_IN_USE: u64 = 11;
 
 /// The resolver's name ceiling (the DNS wire's own 255 octets).
 pub const MAX_DNS_NAME: u64 = 255;

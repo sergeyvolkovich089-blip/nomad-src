@@ -19,9 +19,11 @@
 //!   │               (CONN_BADGE | id), ACCEPT it on the reply lane
 //!   ├─ CONNECT_REPLY (connection sender) map the ring: the connection
 //!   │               is live, keyed by its own badge
-//!   ├─ REQ          collect the cap train, consume the ring slot,
+//!   ├─ REQ          all caps here: consume the ring slot,
 //!   │               Handler::request(identity), reply in-out + DONE
 //!   ├─ NOTIFY       the same, fire-and-forget → Handler::notify
+//!   ├─ TRAIN        one more cap of that connection's REQ/NOTIFY;
+//!   │               the last one serves it
 //!   ├─ IRQ          Handler::irq (the demux worker's forwarding)
 //!   └─ BYE          tear the connection down
 //! ```
@@ -33,8 +35,8 @@
 //! gets a sender of its own, so none replaces another's ring.
 //! `disconnected(identity)` fires when the identity's last connection
 //! goes. A dead client never says BYE: every [`SWEEP_EVERY`] accepts
-//! (and whenever the table is full) the loop PROBEs the live reply
-//! lanes and tears down the closed ones. The mint authority is the
+//! (and whenever the table is full) the loop checks every reply lane's
+//! cap and tears down the dead ones. The mint authority is the
 //! tranche's `ROLE_DOOR_MINT` (or the server's own channel); without
 //! it the identity's badge keys the table (one connection each).
 //!
@@ -43,6 +45,15 @@
 //! untouched. The caps arrive as the server's own cap-table handles
 //! (the train moved them); the reply's caps are conveyed back the same
 //! way.
+//!
+//! # No client stops the loop
+//!
+//! The doorbell receive is the only place the loop waits. A cap train
+//! gathers in its connection's table row while other clients are served;
+//! every send to a client is a try-send (a synchronous client's lane
+//! never holds more than one reply, so a full one belongs to a client
+//! that does not read); a ring that does not map or validate refuses
+//! that connection alone.
 //!
 //! # The IRQ plane, honestly
 //!
@@ -58,13 +69,10 @@
 use crate::abi::CapKind;
 use crate::cap::{CapHandle, Rights};
 use crate::ipc;
-use crate::session::{ServerSession, SessionTable};
+use crate::session::{ServerSession, SessionTable, Train};
 use crate::SysResult;
 use crate::wire::{self, RingConsume, RingHeader, SlotFrame};
 
-/// The kernel's "the channel is full" code (`IPC_TRY_SEND`): the
-/// receiver lives.
-const IPC_WOULD_BLOCK: u32 = 812;
 use crate::window::{RealWindowSys, WindowError, WindowManager};
 
 /// The reply a handler owes its caller.
@@ -238,47 +246,43 @@ struct PendingConnect {
 /// Pending connections held at once.
 const PENDING: usize = 32;
 
-/// Doorbell words held while one client's cap train is collected.
-const STASH: usize = 64;
-
-/// One received doorbell message: (word, badge, cap buffer).
-type Word = (u64, u64, [usize; 5]);
-
-/// Words of other clients that arrived in the middle of a cap train
-/// (2026-12-09). The kernel keeps one sender's messages in order, but a
-/// doorbell is shared: once a client's `REQ` wakes the server, the
-/// client may be preempted before its `TRAIN` words follow, and another
-/// client's word lands in between. Held in arrival order and served
-/// before the next receive.
-struct Stash {
-    words: [Option<Word>; STASH],
-    len: usize,
+/// Destroys the caps that rode a word nobody will serve (the empty
+/// slots, 0 and `VOID_CAP`, are skipped).
+fn drop_caps(caps: impl IntoIterator<Item = u64>) {
+    for c in caps {
+        if c != wire::VOID_CAP && c != 0 {
+            let _ = crate::cap::cap_destroy(CapHandle(c as usize));
+        }
+    }
 }
 
-impl Stash {
-    const fn new() -> Self {
-        Self { words: [None; STASH], len: 0 }
-    }
+/// The caps a received message's buffer names (`[0]` is their count).
+fn ridden(buf: &[usize; 5]) -> impl Iterator<Item = u64> + '_ {
+    buf[1..].iter().take(buf[0]).map(|&c| c as u64)
+}
 
-    /// `false`: full — the word is dropped (protocol damage).
-    fn push(&mut self, w: Word) -> bool {
-        if self.len == STASH {
-            return false;
-        }
-        self.words[self.len] = Some(w);
-        self.len += 1;
-        true
-    }
+/// Tells a client that may be waiting on its reply lane that the
+/// connection is over. (Closing the lane is the receiver's right.)
+fn say_bye(lane: CapHandle) {
+    let word = wire::doorbell(wire::door::BYE, 0, 0, 0);
+    let _ = ipc::ipc_try_send(lane, CapKind::Ref, word as usize);
+}
 
-    /// The oldest held word of `badge` (or of anyone: `None`).
-    fn take(&mut self, badge: Option<u64>) -> Option<Word> {
-        let i = (0..self.len).find(|&i| badge.is_none_or(|b| self.words[i].is_some_and(|w| w.1 == b)))?;
-        let w = self.words[i].take();
-        self.words.copy_within(i + 1..self.len, i);
-        self.len -= 1;
-        self.words[self.len] = None;
-        w
-    }
+/// Refuses a connection: BYE, and our sender goes.
+fn refuse_lane(lane: CapHandle) {
+    say_bye(lane);
+    let _ = crate::cap::cap_destroy(lane);
+}
+
+/// Whether a client's reply lane still exists: the channel dies with
+/// its owner, and every reference to it goes with it. Nothing is sent,
+/// so an idle client's lane never fills up.
+fn lane_alive(lane: CapHandle) -> bool {
+    let mut info = [0u64; 4];
+    matches!(
+        crate::cap::cap_info(lane, CapKind::Ref, info.as_mut_ptr() as usize, 32),
+        SysResult::Ok(_)
+    )
 }
 
 /// Every this many accepted connections the loop probes the live ones
@@ -328,8 +332,6 @@ pub struct ServerLoop {
     next_conn: u64,
     /// Connections accepted since the last liveness sweep.
     accepted: u32,
-    /// Other clients' words that arrived inside a cap train.
-    stash: Stash,
 }
 
 impl ServerLoop {
@@ -365,7 +367,6 @@ impl ServerLoop {
             door_mint: Some((doorbell, CapKind::Owned)),
             next_conn: 1,
             accepted: 0,
-            stash: Stash::new(),
         })
     }
 
@@ -413,7 +414,6 @@ impl ServerLoop {
             door_mint: conveyed_door_mint(),
             next_conn: 1,
             accepted: 0,
-            stash: Stash::new(),
         })
     }
 
@@ -439,21 +439,16 @@ impl ServerLoop {
     /// rides the seams it already holds.
     pub fn run<H: Handler>(&mut self, handler: &mut H) -> LoopError {
         loop {
-            let (word, badge, capbuf) = match self.stash.take(None) {
-                Some(w) => w,
-                None => {
-                    let mut capbuf = [0usize; 5];
-                    let (res, badge) = ipc::ipc_recv_buf(
-                        self.doorbell,
-                        self.doorbell_kind,
-                        capbuf.as_mut_ptr() as usize,
-                        capbuf.len(),
-                    );
-                    match res {
-                        SysResult::Ok(v) => (v as u64, badge as u64, capbuf),
-                        SysResult::Err(c) => return LoopError::Kernel(c),
-                    }
-                }
+            let mut capbuf = [0usize; 5];
+            let (res, badge) = ipc::ipc_recv_buf(
+                self.doorbell,
+                self.doorbell_kind,
+                capbuf.as_mut_ptr() as usize,
+                capbuf.len(),
+            );
+            let word = match res {
+                SysResult::Ok(v) => v as u64,
+                SysResult::Err(c) => return LoopError::Kernel(c),
             };
             let dispatched = self.dispatch(handler, word, badge, capbuf);
             if let Err(e) = self.flush_deferred(handler) {
@@ -461,8 +456,8 @@ impl ServerLoop {
             }
             match dispatched {
                 Ok(()) => {}
-                // One client's broken word (a train out of step, a
-                // ring slot that is not there, an unknown kind) is that
+                // One client's broken word (a train out of step, a ring
+                // that is not there, an unknown kind) is that
                 // client's damage, not the server's: drop the word and
                 // keep serving everyone else. Only the kernel's own
                 // refusals end the loop.
@@ -499,11 +494,12 @@ impl ServerLoop {
                 | crate::abi::TASK_DEATH_KILL
                 | crate::abi::TASK_DEATH_FAULT) as u64;
         if death != 0 {
+            drop_caps(ridden(&capbuf));
             let payload = word & !death;
             handler.notify(badge, [payload, word, 0, 0], [wire::VOID_CAP; 4]);
             return Ok(());
         }
-        let (kind, caps, _seq, aux) = wire::doorbell_split(word);
+        let (kind, caps, seq, aux) = wire::doorbell_split(word);
         match kind {
                 wire::door::CONNECT => {
                     // The reply lane's sender rode the message.
@@ -520,12 +516,12 @@ impl ServerLoop {
                 }
                 wire::door::CONNECT_REPLY => {
                     // The ring frame rode the message on the
-                    // connection's own sender; aux = its page count.
+                    // connection's own sender. Its size is the
+                    // contract's, whatever the client's aux says.
                     if capbuf[0] < 1 {
                         return Err(LoopError::Protocol);
                     }
                     let frame = CapHandle(capbuf[1]);
-                    let pages = (aux as u64).max(wire::RING_PAGES as u64);
                     let pending = self
                         .pending
                         .iter_mut()
@@ -535,14 +531,15 @@ impl ServerLoop {
                         let _ = crate::cap::cap_destroy(frame);
                         return Err(LoopError::Protocol);
                     };
-                    // Map the ring (pinned: it lives with the session).
-                    let m = match self.windows.map_pinned(frame, pages, Rights::READ.union(Rights::WRITE)) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            let _ = crate::cap::cap_destroy(frame);
-                            let _ = crate::cap::cap_destroy(pending.reply_sender);
-                            return Err(LoopError::from(e));
-                        }
+                    // Map the ring (pinned: it lives with the session,
+                    // even if the client takes its frame back). A ring
+                    // that does not map is this connection's end, not
+                    // the server's.
+                    let rights = Rights::READ.union(Rights::WRITE);
+                    let Ok(m) = self.windows.map_pinned(frame, wire::RING_PAGES as u64, rights) else {
+                        let _ = crate::cap::cap_destroy(frame);
+                        refuse_lane(pending.reply_sender);
+                        return Err(LoopError::Protocol);
                     };
                     // Validate the frame contract (a lying client
                     // refuses, never serves).
@@ -551,8 +548,8 @@ impl ServerLoop {
                     if unsafe { RingHeader::validate(m.va as usize) }.is_err() {
                         let _ = self.windows.unmap(m.va);
                         let _ = crate::cap::cap_destroy(frame);
-                        let _ = crate::cap::cap_destroy(pending.reply_sender);
-                        return Ok(());
+                        refuse_lane(pending.reply_sender);
+                        return Err(LoopError::Protocol);
                     }
                     // Without door-mint authority the identity's
                     // badge keys the table: a reconnect replaces.
@@ -564,108 +561,82 @@ impl ServerLoop {
                         ring_va: m.va as usize,
                         reply_sender: pending.reply_sender,
                         principal: pending.principal,
+                        train: None,
                     };
                     if !self.table.put(badge, session) {
+                        say_bye(session.reply_sender);
                         self.release_session(session);
                         return Ok(());
                     }
                     handler.connected(pending.principal);
                 }
                 wire::door::REQ | wire::door::NOTIFY => {
-                    let drop_caps = |buf: &[usize; 5]| {
-                        let k = buf[0].min(4);
-                        for idx in 0..k {
-                            let c = buf[1 + idx];
-                            if c != wire::VOID_CAP as usize && c != 0 {
-                                let _ = crate::cap::cap_destroy(CapHandle(c));
-                            }
-                        }
-                    };
                     let Some(session) = self.table.get(badge) else {
                         // A request from an unknown badge: protocol
                         // damage (the connect train was refused or
                         // torn). Drop it — never serve a ghost.
-                        drop_caps(&capbuf);
+                        drop_caps(ridden(&capbuf));
                         return Ok(());
                     };
-                    // Collect the cap train (the first cap rode the
-                    // REQ word itself).
-                    let mut got = [wire::VOID_CAP; 4];
-                    let n = (capbuf[0] as usize).min(4);
-                    for i in 0..n {
-                        got[i] = capbuf[1 + i] as u64;
+                    // A new message while a train is out: the client
+                    // gave the old one up.
+                    if session.train.is_some() {
+                        self.abandon_train(badge, &session);
                     }
-                    let drop_got = |got: &[u64; 4]| {
-                        for &c in got.iter() {
-                            if c != wire::VOID_CAP && c != 0 {
-                                let _ = crate::cap::cap_destroy(CapHandle(c as usize));
-                            }
-                        }
+                    let mut train = Train {
+                        kind,
+                        seq,
+                        aux,
+                        want: caps as usize,
+                        have: 0,
+                        caps: [wire::VOID_CAP; 4],
                     };
-                    for i in n..caps as usize {
-                        // This client's next word; other clients'
-                        // words wait in the stash (see `Stash`).
-                        let train = match self.stash.take(Some(badge)) {
-                            Some((_, _, buf)) => buf,
-                            None => loop {
-                                let mut buf = [0usize; 5];
-                                let (res, b) = ipc::ipc_recv_buf(
-                                    self.doorbell,
-                                    self.doorbell_kind,
-                                    buf.as_mut_ptr() as usize,
-                                    buf.len(),
-                                );
-                                let w = match res {
-                                    SysResult::Ok(v) => v as u64,
-                                    SysResult::Err(c) => {
-                                        drop_got(&got);
-                                        return Err(LoopError::Kernel(c));
-                                    }
-                                };
-                                if b as u64 == badge {
-                                    break buf;
-                                }
-                                if !self.stash.push((w, b as u64, buf)) {
-                                    drop_caps(&buf);
-                                    drop_got(&got);
-                                    return Err(LoopError::Protocol);
-                                }
-                            },
-                        };
-                        if train[0] < 1 || i >= 4 {
-                            drop_caps(&train);
-                            drop_got(&got);
-                            return Err(LoopError::Protocol);
-                        }
-                        got[i] = train[1] as u64;
+                    // The first cap rode the word itself.
+                    for (slot, c) in train.caps.iter_mut().zip(ridden(&capbuf)) {
+                        *slot = c;
+                        train.have += 1;
                     }
-                    // The frame: consume the slot at aux.
-                    // SAFETY: the ring belongs to a validated session.
-                    let consume = unsafe { RingConsume::bind(RingHeader::at(session.ring_va)) };
-                    let Some((_counter, frame)) = consume.take(Some(got)) else {
-                        drop_got(&got);
+                    if train.want > train.caps.len() {
+                        drop_caps(train.caps);
+                        Self::skip_slot(&session);
+                        return Err(LoopError::Protocol);
+                    }
+                    if train.have < train.want {
+                        self.table.set_train(badge, Some(train));
+                        return Ok(());
+                    }
+                    self.serve(handler, badge, &session, kind, train.caps)?;
+                }
+                wire::door::TRAIN => {
+                    let session = self.table.get(badge);
+                    let Some((session, mut train)) = session.and_then(|s| Some((s, s.train?))) else {
+                        drop_caps(ridden(&capbuf));
                         return Err(LoopError::Protocol);
                     };
-                    let data = [
-                        frame.regs.r[1],
-                        frame.regs.r[2],
-                        frame.regs.r[3],
-                        frame.regs.r[4],
-                    ];
-                    let is_request = kind == wire::door::REQ;
-                    let principal = session.principal;
-                    let reply = if is_request {
-                        let token = ReplyToken { conn: badge, counter: _counter, seq: frame.seq, regs: frame.regs };
-                        handler.request_token(token, principal, data, frame.caps)
-                    } else {
-                        handler.notify(principal, data, frame.caps);
-                        Reply::None
+                    let mut more = ridden(&capbuf);
+                    let cap = more.next().filter(|_| (seq, aux) == (train.seq, train.aux));
+                    let Some(cap) = cap else {
+                        drop_caps(ridden(&capbuf));
+                        self.abandon_train(badge, &session);
+                        return Err(LoopError::Protocol);
                     };
-                    let token = ReplyToken { conn: badge, counter: _counter, seq: frame.seq, regs: frame.regs };
-                    let _ = self.deliver(handler, token, reply);
+                    drop_caps(more);
+                    // `have < want <= 4` for every stored train.
+                    train.caps[train.have] = cap;
+                    train.have += 1;
+                    if train.have < train.want {
+                        self.table.set_train(badge, Some(train));
+                        return Ok(());
+                    }
+                    self.table.set_train(badge, None);
+                    self.serve(handler, badge, &session, train.kind, train.caps)?;
                 }
-                wire::door::IRQ => handler.irq(aux as u64),
+                wire::door::IRQ => {
+                    drop_caps(ridden(&capbuf));
+                    handler.irq(aux as u64);
+                }
                 wire::door::BYE => {
+                    drop_caps(ridden(&capbuf));
                     self.teardown_dead(handler, badge, 0);
                     for slot in self.pending.iter_mut() {
                         if slot.is_some_and(|p| p.conn == badge) {
@@ -675,9 +646,55 @@ impl ServerLoop {
                         }
                     }
                 }
-                _ => return Err(LoopError::Protocol),
+                _ => {
+                    drop_caps(ridden(&capbuf));
+                    return Err(LoopError::Protocol);
+                }
             }
         Ok(())
+    }
+
+    /// Serves one message whose caps have all arrived: consumes its ring
+    /// slot, calls the handler, replies.
+    fn serve<H: Handler>(
+        &mut self,
+        handler: &mut H,
+        badge: u64,
+        session: &ServerSession,
+        kind: u64,
+        caps: [u64; 4],
+    ) -> Result<(), LoopError> {
+        // SAFETY: the ring belongs to a validated session.
+        let consume = unsafe { RingConsume::bind(RingHeader::at(session.ring_va)) };
+        let Some((counter, frame)) = consume.take(Some(caps)) else {
+            drop_caps(caps);
+            return Err(LoopError::Protocol);
+        };
+        let data = [frame.regs.r[1], frame.regs.r[2], frame.regs.r[3], frame.regs.r[4]];
+        let token = ReplyToken { conn: badge, counter, seq: frame.seq, regs: frame.regs };
+        if kind == wire::door::REQ {
+            let reply = handler.request_token(token, session.principal, data, frame.caps);
+            let _ = self.deliver(handler, token, reply);
+        } else {
+            handler.notify(session.principal, data, frame.caps);
+        }
+        Ok(())
+    }
+
+    /// Drops a connection's unfinished train: its caps, and the ring slot
+    /// its message published (the next message must find its own).
+    fn abandon_train(&mut self, badge: u64, session: &ServerSession) {
+        if let Some(train) = session.train {
+            self.table.set_train(badge, None);
+            drop_caps(train.caps);
+            Self::skip_slot(session);
+        }
+    }
+
+    /// Consumes a ring slot nobody will serve.
+    fn skip_slot(session: &ServerSession) {
+        // SAFETY: the ring belongs to a validated session.
+        let _ = unsafe { RingConsume::bind(RingHeader::at(session.ring_va)) }.take(None);
     }
 
     /// Writes a reply into its request's slot and sends DONE (+ the cap
@@ -733,64 +750,47 @@ impl ServerLoop {
                 );
                 out.encode(words).expect("slot geometry is fixed");
             }
-            // The DONE word (+ the reply cap train).
-            let k = caps
-                .iter()
-                .filter(|c| **c != wire::VOID_CAP)
-                .count();
-            let word =
-                wire::doorbell(wire::door::DONE, k as u64, token.seq, token.counter);
-            if k > 0 {
-                // Each cap word carries its kind
-                // (`crate::caps`): an owned cap is always
-                // copied (ownership never moves), a
-                // reference moves or copies by the reply.
-                let first = crate::caps::Cap::from_word(
-                    caps.iter().copied().find(|c| *c != wire::VOID_CAP)
-                        .unwrap_or(wire::VOID_CAP),
-                );
-                if let SysResult::Err(_) = ipc::ipc_send_cap(
-                    session.reply_sender,
-                    CapKind::Ref,
-                    word as usize,
-                    first.handle(),
-                    first.kind(),
-                    copy_caps || first.is_owned(),
-                ) {
-                    // The reply lane is dead (the client
-                    // died between REQ and DONE): tear the
-                    // session down, tell the handler, park
-                    // again — a dead client never kills the
-                    // server (the port's dead-client
-                    // discipline, restored).
-                    self.teardown_dead(handler, token.conn, session.ring_va);
-                    return Ok(true);
+            // The DONE word (+ the reply cap train: the first cap rides
+            // DONE itself). Try-sends: a lane with no room belongs to a
+            // client that does not read, and it goes like a dead one.
+            let k = caps.iter().filter(|c| **c != wire::VOID_CAP).count();
+            let done = wire::doorbell(wire::door::DONE, k as u64, token.seq, token.counter);
+            let lane = session.reply_sender;
+            let sent = if k == 0 {
+                matches!(ipc::ipc_try_send(lane, CapKind::Ref, done as usize), SysResult::Ok(_))
+            } else {
+                let train = wire::doorbell(wire::door::TRAIN, 1, token.seq, token.counter);
+                let mut ok = true;
+                for (i, c) in caps.into_iter().filter(|c| *c != wire::VOID_CAP).enumerate() {
+                    // Each cap word carries its kind (`crate::caps`): an
+                    // owned cap is always copied (ownership never
+                    // moves), a reference moves or copies by the reply.
+                    let cap = crate::caps::Cap::from_word(c);
+                    let copy = copy_caps || cap.is_owned();
+                    ok = ok
+                        && matches!(
+                            ipc::ipc_try_send_cap(
+                                lane,
+                                CapKind::Ref,
+                                if i == 0 { done } else { train } as usize,
+                                cap.handle(),
+                                cap.kind(),
+                                copy,
+                            ),
+                            SysResult::Ok(_)
+                        );
+                    // A reference that did not move was minted for this
+                    // reply: nobody else will drop it.
+                    if !ok && !copy {
+                        let _ = crate::cap::cap_destroy(cap.handle());
+                    }
                 }
-                for c in caps.iter().skip(1).filter(|c| **c != wire::VOID_CAP) {
-                    let word =
-                        wire::doorbell(wire::door::TRAIN, 1, token.seq, token.counter);
-                    let cap = crate::caps::Cap::from_word(*c);
-                    if let SysResult::Err(_) = ipc::ipc_send_cap(
-                        session.reply_sender,
-                        CapKind::Ref,
-                        word as usize,
-                        cap.handle(),
-                        cap.kind(),
-                        copy_caps || cap.is_owned(),
-                    ) {
-                    // (the train's word dies with the same
-                    // dead lane — one teardown, both halves)
-                    self.teardown_dead(handler, token.conn, session.ring_va);
-                    return Ok(true);
-                }
-                }
-            } else if let SysResult::Err(_) = ipc::ipc_send(
-                session.reply_sender,
-                CapKind::Ref,
-                word as usize,
-            ) {
-                // The wordless DONE died on the same dead
-                // lane — the same teardown.
+                ok
+            };
+            if !sent {
+                // The client died between REQ and DONE, or does not read
+                // its replies: the connection ends, the server does not.
+                say_bye(lane);
                 self.teardown_dead(handler, token.conn, session.ring_va);
             }
         }
@@ -881,7 +881,7 @@ impl ServerLoop {
         let sent = match sender {
             Some(sender) => {
                 let word = wire::doorbell(wire::door::ACCEPT, 1, 0, 0);
-                let res = ipc::ipc_send_cap(reply_sender, CapKind::Ref, word as usize, sender, CapKind::Ref, false);
+                let res = ipc::ipc_try_send_cap(reply_sender, CapKind::Ref, word as usize, sender, CapKind::Ref, false);
                 if matches!(res, SysResult::Err(_)) {
                     let _ = crate::cap::cap_destroy(sender);
                 }
@@ -889,7 +889,7 @@ impl ServerLoop {
             }
             None => {
                 let word = wire::doorbell(wire::door::ACCEPT, 0, 0, 0);
-                ipc::ipc_send(reply_sender, CapKind::Ref, word as usize)
+                ipc::ipc_try_send(reply_sender, CapKind::Ref, word as usize)
             }
         };
         if let SysResult::Err(_) = sent {
@@ -912,12 +912,10 @@ impl ServerLoop {
         }
     }
 
-    /// The liveness sweep: one PROBE per live connection; a closed
-    /// lane is a dead client (its process ended without BYE) — the
-    /// connection tears down like BYE. A full lane is a live client
-    /// that has not drained its probes yet.
+    /// The liveness sweep: a connection whose reply lane is gone belongs
+    /// to a dead client (its process ended without BYE) and tears down
+    /// like BYE.
     fn sweep<H: Handler>(&mut self, handler: &mut H, principal: Option<u64>) {
-        let word = wire::doorbell(wire::door::PROBE, 0, 0, 0);
         // Row by row: a dead row is torn down in place (the walk needs
         // no side list, however many rows the table grew to).
         for i in 0..self.table.rows() {
@@ -925,15 +923,16 @@ impl ServerLoop {
             if principal.is_some_and(|p| owner != p) {
                 continue;
             }
-            if let SysResult::Err(code) = ipc::ipc_try_send(lane, CapKind::Ref, word as usize) {
-                if code != IPC_WOULD_BLOCK {
-                    self.teardown_dead(handler, conn, 0);
-                }
+            if !lane_alive(lane) {
+                self.teardown_dead(handler, conn, 0);
             }
         }
     }
 
     fn release_session(&mut self, session: ServerSession) {
+        if let Some(train) = session.train {
+            drop_caps(train.caps);
+        }
         if let Ok(mapping) = self.windows.unmap(session.ring_va as u64) {
             let _ = crate::cap::cap_destroy(mapping.frame);
         }
@@ -941,40 +940,26 @@ impl ServerLoop {
     }
 
     /// One non-blocking dispatch: `false` when the doorbell was
-    /// empty (the poll loop parks elsewhere). A `REQ` word's cap
-    /// train still parks the caller the blocking way — the train is
-    /// contract-guaranteed in flight (the client sent it before its
-    /// park). The sockets server (srv-net) drives its whole session
+    /// empty (the poll loop parks elsewhere). The sockets server (srv-net) drives its whole session
     /// plane through this wing between NIC polls.
     pub fn poll_once<H: Handler>(&mut self, handler: &mut H) -> Result<bool, LoopError> {
-        let next = match self.stash.take(None) {
-            Some(w) => Some(w),
-            None => {
-                let mut capbuf = [0usize; 5];
-                let (res, badge) = ipc::ipc_try_recv_buf(
-                    self.doorbell,
-                    self.doorbell_kind,
-                    capbuf.as_mut_ptr() as usize,
-                    capbuf.len(),
-                );
-                match res {
-                    SysResult::Ok(v) => Some((v as u64, badge as u64, capbuf)),
-                    SysResult::Err(_) => None,
-                }
-            }
+        let mut capbuf = [0usize; 5];
+        let (res, badge) = ipc::ipc_try_recv_buf(
+            self.doorbell,
+            self.doorbell_kind,
+            capbuf.as_mut_ptr() as usize,
+            capbuf.len(),
+        );
+        let SysResult::Ok(word) = res else {
+            return Ok(false);
         };
-        match next {
-            Some((word, badge, capbuf)) => {
-                let dispatched = self.dispatch(handler, word, badge, capbuf);
-                self.flush_deferred(handler)?;
-                match dispatched {
-                    // The same rule as run(): a client's protocol
-                    // damage drops its word, never the server.
-                    Ok(()) | Err(LoopError::Protocol) => Ok(true),
-                    Err(e) => Err(e),
-                }
-            }
-            None => Ok(false),
+        let dispatched = self.dispatch(handler, word as u64, badge, capbuf);
+        self.flush_deferred(handler)?;
+        match dispatched {
+            // The same rule as run(): a client's protocol damage drops
+            // its word, never the server.
+            Ok(()) | Err(LoopError::Protocol) => Ok(true),
+            Err(e) => Err(e),
         }
     }
 }
@@ -994,20 +979,127 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stash_serves_by_badge_then_in_arrival_order() {
-        let mut st = Stash::new();
-        assert!(st.push((1, 0xA, [0; 5])));
-        assert!(st.push((2, 0xB, [0; 5])));
-        assert!(st.push((3, 0xA, [0; 5])));
-        assert_eq!(st.take(Some(0xB)).map(|w| w.0), Some(2));
-        assert_eq!(st.take(Some(0xC)), None);
-        assert_eq!(st.take(None).map(|w| w.0), Some(1));
-        assert_eq!(st.take(None).map(|w| w.0), Some(3));
-        assert_eq!(st.take(None), None);
-        for i in 0..STASH {
-            assert!(st.push((i as u64, 0, [0; 5])));
+    fn a_train_completes_around_other_clients() {
+        let (mut l, rings) = served(2);
+        let mut h = Log::default();
+        rings[0].publish(1);
+        // A: two caps announced, one here. Nothing blocks, B is served.
+        l.dispatch(&mut h, msg(door::NOTIFY, 2, 1, 0), A, cap(11)).unwrap();
+        assert!(h.0.is_empty());
+        rings[1].publish(2);
+        l.dispatch(&mut h, msg(door::NOTIFY, 1, 1, 0), A + 1, cap(21)).unwrap();
+        assert_eq!(h.0, [(2, [21, V, V, V])]);
+        l.dispatch(&mut h, msg(door::TRAIN, 1, 1, 0), A, cap(12)).unwrap();
+        assert_eq!(h.0[1], (1, [11, 12, V, V]));
+        assert!(l.table.get(A).unwrap().train.is_none());
+    }
+
+    #[test]
+    fn an_abandoned_train_does_not_shift_the_next_message() {
+        let (mut l, rings) = served(1);
+        let mut h = Log::default();
+        rings[0].publish(1);
+        // (Cap 0 is an empty slot: dropping it makes no kernel call.)
+        l.dispatch(&mut h, msg(door::NOTIFY, 3, 1, 0), A, cap(0)).unwrap();
+        rings[0].publish(2);
+        l.dispatch(&mut h, msg(door::NOTIFY, 1, 2, 1), A, cap(22)).unwrap();
+        assert_eq!(h.0, [(2, [22, V, V, V])], "its own slot and its own caps");
+    }
+
+    #[test]
+    fn broken_trains_are_protocol_damage() {
+        let (mut l, rings) = served(1);
+        let mut h = Log::default();
+        let bad = Err(LoopError::Protocol);
+        // Nothing announced; an unknown connection.
+        assert_eq!(l.dispatch(&mut h, msg(door::TRAIN, 1, 1, 0), A, cap(0)), bad);
+        assert_eq!(l.dispatch(&mut h, msg(door::TRAIN, 1, 1, 0), 0x99, cap(0)), bad);
+        // More than a message holds.
+        rings[0].publish(1);
+        assert_eq!(l.dispatch(&mut h, msg(door::NOTIFY, 5, 1, 0), A, cap(0)), bad);
+        // Another message's car, then a car without a cap.
+        for car in [(msg(door::TRAIN, 1, 9, 1), cap(0)), (msg(door::TRAIN, 1, 2, 1), [0; 5])] {
+            rings[0].publish(2);
+            l.dispatch(&mut h, msg(door::NOTIFY, 2, 2, 1), A, cap(0)).unwrap();
+            assert_eq!(l.dispatch(&mut h, car.0, A, car.1), bad);
+            assert!(l.table.get(A).unwrap().train.is_none());
         }
-        assert!(!st.push((99, 0, [0; 5])), "full: the word is refused");
+        assert!(h.0.is_empty());
+        // The connection still works, in step with its ring.
+        rings[0].publish(3);
+        l.dispatch(&mut h, msg(door::NOTIFY, 0, 4, 3), A, [0; 5]).unwrap();
+        assert_eq!(h.0, [(3, [V; 4])]);
+    }
+
+    const A: u64 = wire::CONN_BADGE | 1;
+    const V: u64 = wire::VOID_CAP;
+    use wire::door;
+
+    /// The notifications served: (first data word, caps).
+    #[derive(Default)]
+    struct Log(Vec<(u64, [u64; 4])>);
+    impl Handler for Log {
+        fn request(&mut self, _badge: u64, _data: [u64; 4], _caps: [u64; 4]) -> Reply {
+            Reply::None
+        }
+        fn notify(&mut self, _badge: u64, data: [u64; 4], caps: [u64; 4]) {
+            self.0.push((data[0], caps));
+        }
+    }
+
+    #[repr(align(4096))]
+    struct Ring(core::cell::UnsafeCell<[u8; wire::RING_PAGES * 4096]>);
+    impl Ring {
+        fn publish(&self, value: u64) {
+            let mut regs = wire::MsgRegs::ZEROED;
+            regs.r[1] = value;
+            let frame = SlotFrame { kind: door::NOTIFY, seq: 0, no_reply: true, regs, caps: [V; 4] };
+            // SAFETY: the ring was stamped by `served` and outlives this call.
+            let header = unsafe { RingHeader::at(self.0.get() as usize) };
+            wire::RingPublish::bind(header).publish(&frame).unwrap();
+        }
+    }
+
+    fn msg(kind: u64, caps: u64, seq: u64, aux: u64) -> u64 {
+        wire::doorbell(kind, caps, seq, aux)
+    }
+
+    fn cap(handle: usize) -> [usize; 5] {
+        [1, handle, 0, 0, 0]
+    }
+
+    fn bare_loop() -> ServerLoop {
+        ServerLoop {
+            doorbell: CapHandle(9),
+            doorbell_kind: CapKind::Ref,
+            self_sender: CapHandle(8),
+            table: SessionTable::new(CapHandle(7)),
+            pending: [None; PENDING],
+            windows: WindowManager::new(RealWindowSys { as_cap: CapHandle(7) }, 0x1000, 0x2000),
+            door_mint: None,
+            next_conn: 1,
+            accepted: 0,
+        }
+    }
+
+    /// A loop with `n` live connections (badges `A`, `A + 1`, ...).
+    fn served(n: u64) -> (ServerLoop, Vec<Box<Ring>>) {
+        let mut l = bare_loop();
+        let rings = (0..n)
+            .map(|i| {
+                let ring = Box::new(Ring(core::cell::UnsafeCell::new([0; wire::RING_PAGES * 4096])));
+                let va = ring.0.get() as usize;
+                // SAFETY: fresh, aligned, exclusive.
+                let h = unsafe { RingHeader::at_mut(va) };
+                h.magic = wire::RING_MAGIC;
+                h.slots = wire::SLOTS as u64;
+                h.slot_bytes = wire::SLOT_BYTES as u64;
+                let session = ServerSession { ring_va: va, reply_sender: CapHandle(0), principal: i, train: None };
+                assert!(l.table.put(A + i, session));
+                ring
+            })
+            .collect();
+        (l, rings)
     }
 
     #[test]
@@ -1029,22 +1121,7 @@ mod tests {
                 self.calls += 1;
             }
         }
-        let mut loop_ = ServerLoop {
-            doorbell: CapHandle(9),
-            doorbell_kind: CapKind::Ref,
-            self_sender: CapHandle(8),
-            table: SessionTable::new(CapHandle(7)),
-            pending: [None; PENDING],
-            windows: WindowManager::new(
-                RealWindowSys { as_cap: CapHandle(7) },
-                0x1000,
-                0x2000,
-            ),
-            door_mint: None,
-            next_conn: 1,
-            accepted: 0,
-            stash: Stash::new(),
-        };
+        let mut loop_ = bare_loop();
         let mut reaper = Reaper { badge: 0, data: [0; 4], calls: 0 };
         // EXIT | 0x42 under the arming's badge 0x777: the payload
         // rides data[0], the raw word data[1] (the discriminator —

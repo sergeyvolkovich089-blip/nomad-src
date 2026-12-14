@@ -268,6 +268,33 @@ impl SessionTable {
         }
     }
 
+    /// Retires one session of `uid`; the caller repeats until `None`
+    /// (each ledger goes to the shell's revocation pass).
+    pub fn retire_uid(&mut self, uid: u32) -> Option<SessionRec> {
+        let at = self.slots.iter().position(|s| matches!(s, Some(rec) if rec.uid == uid))?;
+        self.slots[at].take()
+    }
+
+    /// The account's projection changed: its open sessions follow.
+    pub fn update_uid(&mut self, uid: u32, gid: u32, rights: u32) {
+        for rec in self.slots.iter_mut().flatten().filter(|rec| rec.uid == uid) {
+            rec.gid = gid;
+            rec.rights = rights;
+        }
+    }
+
+    /// `uid`'s oldest open session (the login screen's, when programs
+    /// log on again under it): its rights and id.
+    pub fn of_uid(&self, uid: u64) -> Option<(u32, u64)> {
+        self.iter_live().filter(|rec| rec.uid as u64 == uid).min_by_key(|rec| rec.id).map(|rec| (rec.rights, rec.id))
+    }
+
+    /// Retires the session `id`, whoever holds it.
+    pub fn retire_id(&mut self, id: u64) -> Option<SessionRec> {
+        let at = self.slots.iter().position(|s| matches!(s, Some(rec) if rec.id == id))?;
+        self.slots[at].take()
+    }
+
     /// The table's invariants: unique ids, one session per brand,
     /// globally unique ledger caps (a minted cap is tracked exactly
     /// once). The model checker and the Kani proofs hold the table to

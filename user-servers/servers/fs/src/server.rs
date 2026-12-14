@@ -202,6 +202,10 @@ pub struct Session {
     /// A boot session (a system server's): it may draw on the reserve
     /// the link sessions (apps, users) cannot reach.
     system: bool,
+    /// The logged-on user the session was made for (a clone's is its
+    /// source's); `None` for every other session.
+    uid: Option<u32>,
+    auth_session: u64,
 }
 
 impl Session {
@@ -937,10 +941,11 @@ impl Vfs {
     pub(crate) fn clone_session(&mut self, source: u64, target: u64, handles: u64) -> Result<(), u64> {
         let session = self.session(source)?;
         let (user, rights, namespace) = (session.user.clone(), session.rights, session.namespace.clone());
-        let labels = session.labels.clone();
+        let (labels, uid, id) = (session.labels.clone(), session.uid, session.auth_session);
         let quota = clone_quota(session.handles_max, handles);
         self.register_with(target, &user, rights, namespace, quota, false);
-        self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?.labels = labels;
+        let clone = self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?;
+        (clone.labels, clone.uid, clone.auth_session) = (labels, uid, id);
         Ok(())
     }
 
@@ -951,10 +956,11 @@ impl Vfs {
         }
         let user = session.user.clone();
         let namespace = session.namespace.clone();
-        let labels = session.labels.clone();
+        let (labels, uid, id) = (session.labels.clone(), session.uid, session.auth_session);
         let quota = session.handles_max;
         self.register_with(target, &user, R_READ, namespace, quota, false);
-        self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?.labels = labels;
+        let clone = self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?;
+        (clone.labels, clone.uid, clone.auth_session) = (labels, uid, id);
         Ok(())
     }
 
@@ -987,12 +993,14 @@ impl Vfs {
         self.session(brand).ok().map(|s| s.user.clone())
     }
 
-    pub(crate) fn user_session(&mut self, target: u64, uid: u32) -> Result<(), u64> {
+    pub(crate) fn user_session(&mut self, target: u64, uid: u32, id: u64) -> Result<(), u64> {
         let mut buf = [0u8; 11];
         let n = fs::user_label(uid, &mut buf);
         let label = core::str::from_utf8(&buf[..n]).map_err(|_| FS_E_BAD_PATH)?;
         self.register_with(target, label, R_ALL, None, SESSION_HANDLES_DEFAULT, false);
-        self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?.labels = alloc::vec![String::from(label)];
+        let session = self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?;
+        session.auth_session = id;
+        (session.labels, session.uid) = (alloc::vec![String::from(label)], Some(uid));
         Ok(())
     }
 
@@ -1124,6 +1132,8 @@ impl Vfs {
                 handles_max: handles_max.clamp(1, SESSION_HANDLES_HARD_MAX),
                 charge: 0,
                 system,
+                uid: None,
+                auth_session: 0,
             },
         );
         // The attach handle rides every registration (the Tattach
@@ -1203,6 +1213,17 @@ impl Vfs {
     pub fn session_limits(&self, brand: u64) -> Result<(u32, usize), u64> {
         let session = self.session(brand)?;
         Ok((session.handles_max, session.fids.len()))
+    }
+
+    /// The logged-on user behind a session (`FS_OP_SESSION_USER`).
+    pub fn session_uid(&self, brand: u64) -> Result<Option<u32>, u64> {
+        Ok(self.session(brand)?.uid)
+    }
+
+    pub fn auth_session(&self, brand: u64) -> Result<u64, u64> {
+        let s = self.session(brand)?;
+        if s.uid.is_some() && s.auth_session == 0 { return Err(FS_E_BAD_HANDLE); }
+        Ok(s.auth_session)
     }
 
     fn session(&self, brand: u64) -> Result<&Session, u64> {

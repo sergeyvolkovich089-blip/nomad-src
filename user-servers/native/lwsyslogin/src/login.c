@@ -37,7 +37,15 @@ void lw_login_init(struct lw_login *l) {
     memset(l, 0, sizeof *l);
 }
 
+static void wipe_fresh(struct lw_login *l) {
+    wipe_bytes(l->fresh, sizeof l->fresh);
+    wipe_bytes(l->again, sizeof l->again);
+    l->fresh_len = l->again_len = 0;
+    l->change = false;
+}
+
 static void wipe_pass(struct lw_login *l) {
+    wipe_fresh(l);
     wipe_bytes(l->pass, sizeof l->pass);
     l->pass_len = 0;
 }
@@ -71,7 +79,9 @@ static bool is_control(uint32_t cp) {
 }
 
 /* Appends cp to buf (capacity cap bytes, NUL kept). */
-static bool append(char *buf, size_t *len, size_t cap, uint32_t cp) {
+bool lw_text_append(char *buf, size_t *len, size_t cap, uint32_t cp) {
+    if (is_control(cp))
+        return false;
     char enc[4];
     size_t k = utf8_encode(cp, enc);
     if (*len + k > cap)
@@ -83,7 +93,7 @@ static bool append(char *buf, size_t *len, size_t cap, uint32_t cp) {
 }
 
 /* Drops the last code point. */
-static void erase_last(char *buf, size_t *len) {
+void lw_text_erase(char *buf, size_t *len) {
     if (!*len)
         return;
     size_t i = *len - 1;
@@ -93,15 +103,66 @@ static void erase_last(char *buf, size_t *len) {
     *len = i;
 }
 
+void lw_login_ask_new(struct lw_login *l, const char *why) {
+    wipe_fresh(l);
+    l->change = true;
+    l->field = LW_FIELD_NEW;
+    l->last = LW_EV_TO_NEW;
+    snprintf(l->msg, sizeof l->msg, "%s", why);
+}
+
+/* A key on the new password or its repeat. */
+static enum lw_action change_key(struct lw_login *l, enum lw_key key, uint32_t cp) {
+    bool repeat = l->field == LW_FIELD_REPEAT;
+    char *buf = repeat ? l->again : l->fresh;
+    size_t *len = repeat ? &l->again_len : &l->fresh_len;
+    switch (key) {
+    case LW_KEY_CHAR:
+        lw_text_append(buf, len, LW_NEW_PASS_MAX, cp);
+        return LW_NONE; /* no echo */
+    case LW_KEY_BACKSPACE:
+        if (repeat && !*len) {
+            lw_login_ask_new(l, "");
+            return LW_REDRAW;
+        }
+        lw_text_erase(buf, len);
+        return LW_NONE;
+    case LW_KEY_ENTER:
+        if (!*len)
+            return LW_NONE;
+        if (!repeat) {
+            l->field = LW_FIELD_REPEAT;
+            l->msg[0] = 0;
+            l->last = LW_EV_TO_REPEAT;
+            return LW_REDRAW;
+        }
+        if (strcmp(l->fresh, l->again) != 0) {
+            lw_login_ask_new(l, "the passwords differ, type the new one again");
+            return LW_REDRAW;
+        }
+        l->field = LW_FIELD_BUSY;
+        l->last = LW_EV_SUBMIT;
+        return LW_CHANGE;
+    case LW_KEY_ESCAPE:
+        break;
+    }
+    return LW_NONE;
+}
+
 enum lw_action lw_login_key(struct lw_login *l, enum lw_key key, uint32_t cp) {
     l->last = LW_EV_NONE;
     switch (l->field) {
     case LW_FIELD_BUSY:
         return LW_NONE;
+    case LW_FIELD_NEW:
+    case LW_FIELD_REPEAT:
+        if (key != LW_KEY_ESCAPE)
+            return change_key(l, key, cp);
+        break;
     case LW_FIELD_LOGIN:
         switch (key) {
         case LW_KEY_CHAR:
-            if (is_control(cp) || cp == ' ' || !append(l->login, &l->login_len, LW_LOGIN_MAX, cp))
+            if (is_control(cp) || cp == ' ' || !lw_text_append(l->login, &l->login_len, LW_LOGIN_MAX, cp))
                 return LW_NONE;
             l->msg[0] = 0;
             l->last = LW_EV_ECHO;
@@ -109,7 +170,7 @@ enum lw_action lw_login_key(struct lw_login *l, enum lw_key key, uint32_t cp) {
         case LW_KEY_BACKSPACE:
             if (!l->login_len)
                 return LW_NONE;
-            erase_last(l->login, &l->login_len);
+            lw_text_erase(l->login, &l->login_len);
             l->last = LW_EV_ERASE;
             return LW_REDRAW;
         case LW_KEY_ENTER:
@@ -127,11 +188,11 @@ enum lw_action lw_login_key(struct lw_login *l, enum lw_key key, uint32_t cp) {
         switch (key) {
         case LW_KEY_CHAR:
             if (!is_control(cp))
-                append(l->pass, &l->pass_len, LW_PASS_MAX, cp);
+                lw_text_append(l->pass, &l->pass_len, LW_PASS_MAX, cp);
             return LW_NONE; /* no echo: nothing on screen changes */
         case LW_KEY_BACKSPACE:
             if (l->pass_len) {
-                erase_last(l->pass, &l->pass_len);
+                lw_text_erase(l->pass, &l->pass_len);
                 return LW_NONE;
             }
             l->field = LW_FIELD_LOGIN;
@@ -289,16 +350,20 @@ void lw_draw_screen(struct gfx_surface *s, const struct lw_login *l, const struc
     int x = MARGIN + PANEL_PAD + 2;
     const int fw = FIELD_CELLS * GFX_CELL_W;
 
-    x += gfx_text(s, x, ty, "login: ", 7, C_TEXT, GFX_TRANSPARENT, right);
-    int login_end = field(s, x, ty, fw, l->login, l->login_len);
+    const char *first = l->change ? "new password: " : "login: ";
+    const char *second = l->change ? "repeat: " : "password: ";
+    x += gfx_text(s, x, ty, first, strlen(first), C_TEXT, GFX_TRANSPARENT, right);
+    int login_end = l->change ? x : field(s, x, ty, fw, l->login, l->login_len);
+    if (l->change)
+        field(s, x, ty, fw, "", 0);
     x += fw + 2 * GFX_CELL_W;
-    x += gfx_text(s, x, ty, "password: ", 10, C_TEXT, GFX_TRANSPARENT, right);
+    x += gfx_text(s, x, ty, second, strlen(second), C_TEXT, GFX_TRANSPARENT, right);
     field(s, x, ty, fw, "", 0); /* no echo: the field stays empty */
 
     int cursor_x = -1;
-    if (l->field == LW_FIELD_LOGIN)
+    if (l->field == LW_FIELD_LOGIN || l->field == LW_FIELD_NEW)
         cursor_x = login_end;
-    else if (l->field == LW_FIELD_PASSWORD)
+    else if (l->field == LW_FIELD_PASSWORD || l->field == LW_FIELD_REPEAT)
         cursor_x = x;
     if (cursor_x >= 0 && cursor_x + GFX_CELL_W <= right)
         gfx_fill(s, (struct gfx_rect){cursor_x + 1, ty + 1, 2, GFX_CELL_H - 2}, C_INPUT);
@@ -367,6 +432,16 @@ void lw_plain_react(struct pad_sink *out, const struct lw_login *l) {
         break;
     case LW_EV_SUBMIT:
         put(out, "\n");
+        break;
+    case LW_EV_TO_NEW:
+        if (l->msg[0]) {
+            put(out, "\n");
+            put(out, l->msg);
+        }
+        put(out, "\nnew password: ");
+        break;
+    case LW_EV_TO_REPEAT:
+        put(out, "\nrepeat: ");
         break;
     }
 }

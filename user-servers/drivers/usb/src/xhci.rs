@@ -88,6 +88,11 @@ const NAP: Duration = Duration::from_millis(1);
 static NAP_HANDLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 impl KernelOp for Clock {
+    fn now(&self) -> Option<Duration> {
+        let nanos = u128::from(self.ticks()) * 1_000_000_000 / u128::from(self.frequency.max(1));
+        Some(Duration::from_nanos(nanos as u64))
+    }
+
     fn delay(&self, duration: Duration) {
         let start = self.ticks();
         if duration > SPIN {
@@ -143,6 +148,34 @@ pub fn drive_for<F: Future>(future: F, events: &EventHandler, clock: &Clock, wha
     }
 }
 
+/// One bulk transfer's limit. A stick may hold a write this long while it
+/// erases flash (Linux gives a SCSI command 30 s).
+const BULK_LIMIT: Duration = Duration::from_secs(30);
+
+/// Gives the device's slot and endpoints back to the controller. `false`:
+/// the controller refused, and the device's memory must not be reused.
+fn release(device: &mut Device, events: &EventHandler, clock: &Clock) -> bool {
+    match drive_for(device.disconnect(), events, clock, "device release", RELEASE_LIMIT) {
+        Ok(()) => true,
+        Err(error) => {
+            crate::log(format_args!("usb: device release: {error}"));
+            false
+        }
+    }
+}
+
+const RELEASE_LIMIT: Duration = Duration::from_secs(10);
+/// crab-usb gives a control transfer up after 5 s by itself; this one
+/// ends the driver, so it leaves room for the recovery.
+const CONTROL_LIMIT: Duration = Duration::from_secs(10);
+
+/// After a failed claim.
+async fn give_up(mut device: Device) {
+    if device.disconnect().await.is_err() {
+        core::mem::forget(device);
+    }
+}
+
 pub struct Bulk<'a> {
     device: Device,
     _claimed: InterfaceSession,
@@ -178,21 +211,50 @@ impl<'a> Bulk<'a> {
         };
 
         let mut device = host.open_device(info).await?;
-        device.set_configuration(config).await?;
-        let claimed = device.claim_interface(interface, alternate).await?;
-        Ok(Some(Self {
-            input: claimed.endpoint(input)?,
-            output: claimed.endpoint(output)?,
-            device,
-            _claimed: claimed,
-            interface,
-            events,
-            clock,
-        }))
+        let opened = async {
+            device.set_configuration(config).await?;
+            let claimed = device.claim_interface(interface, alternate).await?;
+            Ok((claimed.endpoint(input)?, claimed.endpoint(output)?, claimed))
+        }.await;
+        match opened {
+            Ok((input, output, claimed)) => Ok(Some(Self {
+                input,
+                output,
+                device,
+                _claimed: claimed,
+                interface,
+                events,
+                clock,
+            })),
+            Err(error) => {
+                give_up(device).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// See [`release`]: the device left the bus.
+    pub fn release(&mut self) -> bool {
+        release(&mut self.device, self.events, self.clock)
     }
 
     fn transfer(&self, endpoint: &EndpointHandle, request: TransferRequest) -> Result<usize, TransferError> {
-        let result = drive(endpoint.wait(request), self.events, self.clock).map_err(transfer_error)?;
+        let id = endpoint.submit(request).map_err(transfer_error)?;
+        let start = self.clock.ticks();
+        let result = loop {
+            pump(self.events);
+            if let Some(result) = endpoint.reclaim(id).map_err(transfer_error)? {
+                break result;
+            }
+            if self.clock.elapsed(start, BULK_LIMIT) {
+                crate::log(format_args!("usb: bulk transfer timed out"));
+                match drive(endpoint.abort(id), self.events, self.clock) {
+                    Some(Ok(result)) => break result,
+                    _ => return Err(TransferError::Io),
+                }
+            }
+            self.clock.pause(start);
+        };
         match result.status {
             TransferStatus::Completed => Ok(result.actual_length),
             TransferStatus::Stalled => Err(TransferError::Stall),
@@ -201,7 +263,7 @@ impl<'a> Bulk<'a> {
     }
 
     fn control(&mut self, setup: ControlSetup) -> Result<(), TransferError> {
-        drive(self.device.control_out(setup, &[]), self.events, self.clock)
+        drive_for(self.device.control_out(setup, &[]), self.events, self.clock, "control transfer", CONTROL_LIMIT)
             .map(|_| ())
             .map_err(transfer_error)
     }
@@ -247,14 +309,9 @@ impl BulkTransport for Bulk<'_> {
             value: 0,
             index: u16::from(self.interface),
         };
-        match drive(self.device.control_in(setup, &mut lun), self.events, self.clock) {
+        match drive_for(self.device.control_in(setup, &mut lun), self.events, self.clock, "control transfer", CONTROL_LIMIT) {
             Ok(1) => Ok(lun[0]),
             Ok(_) => Ok(0),
-            Err(UsbTransferError::Stall) => {
-                // A STALL halts the default pipe in the xHC until reset.
-                drive(self.device.ctrl_ep_ref().reset(), self.events, self.clock).map_err(transfer_error)?;
-                Err(TransferError::Stall)
-            }
             Err(error) => Err(transfer_error(error)),
         }
     }
@@ -289,7 +346,13 @@ pub struct HidInterface {
     /// set, so it lives (and does not move) as long as the interface.
     buffer: alloc::boxed::Box<[u8]>,
     pending: Option<crab_usb::usb_if::endpoint::RequestId>,
+    /// Failed transfers in a row.
+    errors: u8,
 }
+
+/// After this many failures in a row an interface is left alone (an
+/// unplugged device fails until its port reports the disconnect).
+const HID_MAX_ERRORS: u8 = 10;
 
 /// Every HID interface of one device (a keyboard with a media-key
 /// interface, a combo receiver).
@@ -333,10 +396,33 @@ impl<'a> HidPort<'a> {
             return Ok(None);
         }
         let mut device = host.open_device(info).await?;
-        device.set_configuration(config.configuration_value).await?;
+        let interfaces = match Self::open(&mut device, config.configuration_value, candidates).await {
+            Ok(interfaces) if !interfaces.is_empty() => interfaces,
+            other => {
+                give_up(device).await;
+                return other.map(|_| None);
+            }
+        };
+        Ok(Some(Self { device, interfaces, events, clock }))
+    }
+
+    /// The interfaces that the driver can read, one by one: a refusal of
+    /// one does not hide the others.
+    async fn open(
+        device: &mut Device,
+        configuration: u8,
+        candidates: alloc::vec::Vec<(u8, u8, u8, u8, usize)>,
+    ) -> Result<alloc::vec::Vec<HidInterface>, USBError> {
+        device.set_configuration(configuration).await?;
         let mut interfaces = alloc::vec::Vec::new();
         for (number, alternate, subclass, address, packet) in candidates {
-            let claimed = device.claim_interface(number, alternate).await?;
+            let claimed = match device.claim_interface(number, alternate).await {
+                Ok(claimed) => claimed,
+                Err(error) => {
+                    crate::log(format_args!("usb: HID interface {number}: {error}"));
+                    continue;
+                }
+            };
             let class_out = |request, value| ControlSetup {
                 request_type: RequestType::Class,
                 recipient: Recipient::Interface,
@@ -373,12 +459,17 @@ impl<'a> HidPort<'a> {
                 hid,
                 buffer: alloc::vec![0u8; packet].into_boxed_slice(),
                 pending: None,
+                errors: 0,
             });
         }
-        if interfaces.is_empty() {
-            return Ok(None);
+        Ok(interfaces)
+    }
+
+    /// See [`release`]: the device left the bus.
+    pub fn release(mut self) {
+        if !release(&mut self.device, self.events, self.clock) {
+            core::mem::forget(self);
         }
-        Ok(Some(Self { device, interfaces, events, clock }))
     }
 
     pub fn vendor_product(&self) -> (u16, u16) {
@@ -389,6 +480,7 @@ impl<'a> HidPort<'a> {
     /// hands a completed one to `sink`. Never blocks.
     pub fn poll(&mut self, index: usize, mut sink: impl FnMut(&mut drv_usb::hid::HidDevice, Report<'_>)) {
         let Some(i) = self.interfaces.get_mut(index) else { return };
+        let mut failed = false;
         if let Some(id) = i.pending {
             match i.input.reclaim(id) {
                 Ok(None) => return,
@@ -396,12 +488,11 @@ impl<'a> HidPort<'a> {
                     i.pending = None;
                     match done.status {
                         TransferStatus::Completed => {
+                            i.errors = 0;
                             let n = done.actual_length.min(i.buffer.len());
                             sink(&mut i.hid, Report::Data(&i.buffer[..n]));
                         }
-                        // A stall or error: resubmit below; a dead
-                        // device answers the next submit with an error.
-                        _ => {}
+                        _ => failed = true,
                     }
                 }
                 Err(UsbTransferError::Disconnected | UsbTransferError::NoDevice) => {
@@ -409,8 +500,30 @@ impl<'a> HidPort<'a> {
                     sink(&mut i.hid, Report::Gone);
                     return;
                 }
-                Err(_) => i.pending = None,
+                Err(_) => {
+                    i.pending = None;
+                    failed = true;
+                }
             }
+        }
+        if failed {
+            i.errors = i.errors.saturating_add(1);
+            if i.errors < HID_MAX_ERRORS {
+                // The controller halted the pipe: clear the device's halt,
+                // then the controller's, or no report ever comes again.
+                let setup = ControlSetup {
+                    request_type: RequestType::Standard,
+                    recipient: Recipient::Endpoint,
+                    request: Request::ClearFeature,
+                    value: 0, // ENDPOINT_HALT
+                    index: u16::from(i.input.info().address.raw()),
+                };
+                let _ = drive_for(self.device.control_out(setup, &[]), self.events, self.clock, "control transfer", CONTROL_LIMIT);
+                let _ = drive(i.input.reset(), self.events, self.clock);
+            }
+        }
+        if i.errors >= HID_MAX_ERRORS {
+            return;
         }
         match i.input.submit(TransferRequest::interrupt_in(&mut i.buffer)) {
             Ok(id) => i.pending = Some(id),
@@ -430,6 +543,6 @@ impl<'a> HidPort<'a> {
             value: 0x0200 | u16::from(id), // report type 2 = output
             index: u16::from(i.interface),
         };
-        let _ = drive(self.device.control_out(setup, &bytes), self.events, self.clock);
+        let _ = drive_for(self.device.control_out(setup, &bytes), self.events, self.clock, "control transfer", CONTROL_LIMIT);
     }
 }

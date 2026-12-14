@@ -48,6 +48,7 @@ pub struct App {
     pub proc_cap: u64,
     /// The granted-services mask (the audit word).
     pub granted_mask: u64,
+    pub auth_session: u64,
     /// The **death word** a died-but-unwaited app left (the zombie
     /// state — the kernel's raw `TASK_DEATH_*|payload` word; `None` =
     /// the app lives). A death sets it; a `PM_OP_WAIT` consumes it
@@ -255,6 +256,9 @@ impl Apps {
         row.service = fresh.service;
         row.proc_cap = fresh.proc_cap;
         row.granted_mask = fresh.granted_mask;
+        row.auth_session = fresh.auth_session;
+        row.fs_session = fresh.fs_session;
+        row.app_pool = fresh.app_pool;
         row.name = fresh.name;
         row.exit = None; // the replacement lives
         Some(*row)
@@ -311,6 +315,7 @@ mod tests {
             service: 0x90 + pid,
             task_id: 0x40 + pid,
             proc_cap: 0x40 + pid,
+            auth_session: 0,
             granted_mask: 1,
             exit: None,
             name: [0; 16],
@@ -338,6 +343,17 @@ mod tests {
     }
 
     #[test]
+    fn execve_replaces_both_owned_resources() {
+        let mut apps = Apps::new();
+        let old = App { fs_session: 11, app_pool: 12, ..app(20, 7) };
+        apps.add(old).unwrap();
+        let fresh = App { auth_session: 5, fs_session: 21, app_pool: 22, ..old };
+        apps.rekey(old.task_id, fresh).unwrap();
+        let current = apps.by_pid(old.pid).unwrap();
+        assert_eq!((current.auth_session, current.fs_session, current.app_pool), (5, 21, 22));
+    }
+
+    #[test]
     fn the_zombie_word_and_the_rekey() {
         let mut apps = Apps::new();
         apps.add(app(0xAA, 7)).unwrap();
@@ -355,6 +371,7 @@ mod tests {
             service: 0x91,
             task_id: 0x99,
             proc_cap: 0x99,
+            auth_session: 0,
             granted_mask: 2,
             exit: None,
             name: [0; 16],

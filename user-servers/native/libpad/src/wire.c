@@ -13,6 +13,7 @@
 #define HDR_KICK 32
 #define HDR_CLOSED 36
 #define HDR_ROOM 40
+#define HDR_ANSWER 44
 #define REC_HDR 8u
 #define PAYLOAD_MAX (NM_PAD_RECORD_MAX - REC_HDR)
 
@@ -108,6 +109,28 @@ uint64_t pad_ring_want_room(struct pad_ring *r) {
 
 bool pad_ring_room_claim(struct pad_ring *r) {
     return __atomic_exchange_n(word32(r, HDR_ROOM), 0, __ATOMIC_SEQ_CST) != 0;
+}
+
+static void wipe(void *at, size_t n) {
+    volatile unsigned char *b = at;
+    while (n--)
+        *b++ = 0;
+}
+
+int pad_ring_take_answer(struct pad_ring *r, char *buf, size_t cap) {
+    uint32_t word = __atomic_load_n(word32(r, HDR_ANSWER), __ATOMIC_ACQUIRE);
+    if (word == 0)
+        return -1;
+    int got = -2;
+    buf[0] = 0;
+    if (word != NM_PAD_ANSWER_NONE && word - 1 <= NM_PAD_ANSWER_MAX && word - 1 < cap) {
+        memcpy(buf, r->base + NM_PAD_ANSWER_OFFSET, word - 1);
+        buf[word - 1] = 0;
+        got = (int)(word - 1);
+    }
+    wipe(r->base + NM_PAD_ANSWER_OFFSET, NM_PAD_ANSWER_MAX);
+    __atomic_store_n(word32(r, HDR_ANSWER), 0, __ATOMIC_RELEASE);
+    return got;
 }
 
 static void wire_put(struct pad *p, unsigned kind, unsigned arg, const void *payload, size_t len) {
@@ -258,6 +281,16 @@ static bool replay(struct pad_reader *rd, struct pad *out, unsigned kind, unsign
             rd->dropped++;
         }
         return true;
+    case NM_PAD_KIND_ASK:
+        if (rd->cols || rd->asking || arg > NM_PAD_ASK_SECRET)
+            return false;
+        rd->asking = true;
+        rd->secret = arg == NM_PAD_ASK_SECRET;
+        n = utf8_cut(payload, n, sizeof rd->prompt - 1);
+        for (size_t i = 0; i < n; i++)
+            rd->prompt[i] = (unsigned char)payload[i] < 0x20 || payload[i] == 0x7F ? ' ' : payload[i];
+        rd->prompt[n] = 0;
+        return true;
     case NM_PAD_KIND_END:
         if (!rd->cols || n)
             return false;
@@ -321,8 +354,23 @@ long pad_wire_take(struct pad_ring *r, struct pad_reader *rd, struct pad *out, l
     return taken;
 }
 
+void pad_ring_answer(struct pad_ring *r, struct pad_reader *rd, struct pad *out, const char *text, size_t len) {
+    if (!rd->asking)
+        return;
+    uint32_t word = (uint32_t)NM_PAD_ANSWER_NONE;
+    if (text && len <= NM_PAD_ANSWER_MAX) {
+        memcpy(r->base + NM_PAD_ANSWER_OFFSET, text, len);
+        word = (uint32_t)len + 1;
+        if (!rd->secret)
+            pad_text(out, PAD_DIM, "%s%.*s", rd->prompt, (int)len, text);
+    }
+    rd->asking = false;
+    __atomic_store_n(word32(r, HDR_ANSWER), word, __ATOMIC_RELEASE);
+}
+
 void pad_reader_finish(struct pad_ring *r, struct pad_reader *rd, struct pad *out) {
     if (rd->cols)
         end_table(rd, out);
+    rd->asking = false;
     __atomic_store_n(word32(r, HDR_CLOSED), 1, __ATOMIC_RELEASE);
 }

@@ -207,8 +207,18 @@ impl Xhci {
     }
 
     async fn new_device(&mut self, info: DeviceAddressInfo) -> Result<Box<dyn DeviceOp>> {
+        // Nomad patch: reset recovery before the device is first addressed
+        // (USB 2.0 7.1.7.5: 10 ms; Linux gives hubs' ports 50).
+        self.kernel.delay(Duration::from_millis(50));
         let mut device = Device::new(self).await?;
-        device.init(self, &info).await?;
+        if let Err(error) = device.init(self, &info).await {
+            // Nomad patch: give the slot back, or every failed attempt
+            // costs one and leaves its context to freed memory.
+            if device.disconnect().await.is_err() {
+                core::mem::forget(device);
+            }
+            return Err(error);
+        }
 
         Ok(Box::new(device))
     }

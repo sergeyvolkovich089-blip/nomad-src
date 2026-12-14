@@ -6,6 +6,7 @@
 #include <nomad/proto/pad.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define RING_VA UINT64_C(0x624000000000)
 #define RING_BYTES ((size_t)4096 << NM_PAD_RING_ORDER)
@@ -116,6 +117,19 @@ void lw_padhost_service(struct lw_padhost *h, struct pad *out) {
         room(h);
 }
 
+const char *lw_padhost_asking(const struct lw_padhost *h, bool *secret) {
+    *secret = h->rd.secret;
+    return h->opened && h->rd.asking ? h->rd.prompt : nullptr;
+}
+
+void lw_padhost_answer(struct lw_padhost *h, struct pad *out, const char *text, size_t len) {
+    if (!h->opened || !h->rd.asking)
+        return;
+    pad_ring_answer(&h->ring, &h->rd, out, text, len);
+    if (h->reply)
+        (void)nomad_ipc_try_send(h->reply, NOMAD_CAP_REF, NM_PAD_ROOM_WORD);
+}
+
 int64_t lw_padhost_watch(struct lw_padhost *h, struct nm_waiter *w, uint64_t bit) {
     return nm_waiter_watch(w, h->door, 1, bit);
 }
@@ -131,6 +145,8 @@ void lw_padhost_destroy(struct lw_padhost *h, struct pad *out) {
         room(h); /* a producer asleep on a full ring sees `closed` */
     if (h->reply)
         (void)nomad_cap_destroy(h->reply);
+    /* An answer its program never took. */
+    memset_explicit(h->ring.base + NM_PAD_ANSWER_OFFSET, 0, NM_PAD_ANSWER_MAX);
     nm_unmap(RING_VA, RING_BYTES);
     (void)nomad_cap_destroy_owned(h->frame);
     (void)nomad_ipc_channel_close(h->door, NOMAD_CAP_OWNED);

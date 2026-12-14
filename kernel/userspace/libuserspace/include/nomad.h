@@ -1516,7 +1516,8 @@ static inline int64_t nomad_ipc_channel_notify(nomad_cap_t chan,
 }
 
 /** `IPC_CHANNEL_CLOSE(chan, kind)` — graceful: новые отправки CLOSED,
- *  получатели дочитывают остаток, затем CLOSED. */
+ *  получатели дочитывают остаток, затем CLOSED. Право READ: закрывает
+ *  приёмная сторона, не отправитель. */
 static inline int64_t nomad_ipc_channel_close(nomad_cap_t chan,
                                                enum nomad_cap_kind kind)
 {

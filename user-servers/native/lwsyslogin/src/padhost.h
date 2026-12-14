@@ -28,4 +28,10 @@ int64_t lw_padhost_watch(struct lw_padhost *h, struct nm_waiter *w, uint64_t bit
  * frees everything. */
 void lw_padhost_destroy(struct lw_padhost *h, struct pad *out);
 
+/* The prompt of the program's open question (pad_console_ask), or null;
+ * `secret`: do not show the typed line. */
+const char *lw_padhost_asking(const struct lw_padhost *h, bool *secret);
+/* Answers it; `text` null: the user gave no answer. */
+void lw_padhost_answer(struct lw_padhost *h, struct pad *out, const char *text, size_t len);
+
 #endif /* LWSYSLOGIN_PADHOST_H */

@@ -48,6 +48,10 @@ impl<T: BulkTransport> Bot<T> {
         }
     }
 
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
     /// The highest LUN the device serves. STALL and out-of-range answers
     /// mean a single LUN, as the BOT specification allows.
     pub fn max_lun(&mut self) -> Result<u8, Error> {

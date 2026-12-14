@@ -55,13 +55,19 @@ void pad_open_wire(struct pad *p, struct pad_ring ring, struct pad_wire_io io);
 
 /* --- The consumer -------------------------------------------------------- */
 
-/* The consumer's state between drains: a table being assembled. */
+#define PAD_PROMPT_MAX 96
+
+/* The consumer's state between drains: a table being assembled, a
+ * question waiting for its answer. */
 struct pad_reader {
     int cols;        /* the open table's columns, 0 when none */
     long rows;       /* rows taken into it */
     long dropped;    /* rows past max_rows */
     long max_rows;   /* the provider's cap on one table */
     bool broken;     /* a malformed record ended the session */
+    bool asking;     /* KIND_ASK waits for pad_ring_answer */
+    bool secret;     /* its line must not be shown */
+    char prompt[PAD_PROMPT_MAX];
 };
 
 void pad_reader_init(struct pad_reader *rd, long max_rows);
@@ -71,6 +77,16 @@ void pad_reader_init(struct pad_reader *rd, long max_rows);
  * Clears kick_pending first. Returns the records taken, or -1 once the
  * ring is malformed (the ring is then marked closed). */
 long pad_wire_take(struct pad_ring *r, struct pad_reader *rd, struct pad *out, long budget);
+
+/* Answers the open question with `len` bytes (at most ANSWER_MAX), or
+ * with none (`text` null); the caller then sends ROOM_WORD. A visible
+ * line joins the transcript. */
+void pad_ring_answer(struct pad_ring *r, struct pad_reader *rd, struct pad *out, const char *text, size_t len);
+
+/* The producer's side: takes the answer out of the ring and wipes it
+ * there. -1 while there is none, -2 when the user gave none, else the
+ * length; `buf` is NUL-terminated (a longer answer reads as none). */
+int pad_ring_take_answer(struct pad_ring *r, char *buf, size_t cap);
 
 /* The consumer's half of room_wanted: true when a producer waits for
  * room (the flag is cleared; the caller sends ROOM_WORD). */

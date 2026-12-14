@@ -41,7 +41,11 @@ const MMIO_VA: usize = 0x0000_6000_0000_0000;
 const CONFIG_VA: usize = MMIO_VA - 4096;
 /// The whole bus walk (every port, hubs behind hubs, their power-on and
 /// debounce waits) — far longer on real hardware than one transfer.
-const PROBE_LIMIT: core::time::Duration = core::time::Duration::from_secs(30);
+/// Past it the driver ends itself, so it allows for several devices that
+/// never answer (crab-usb gives each request 5 s).
+const PROBE_LIMIT: core::time::Duration = core::time::Duration::from_secs(120);
+/// Opening one enumerated device: a dozen control transfers.
+const CLAIM_LIMIT: core::time::Duration = core::time::Duration::from_secs(60);
 const FS_RING_VA: usize = MMIO_VA + 0x1_0000_0000;
 const NAME_VA: usize = FS_RING_VA + 0x1_0000;
 /// The input plane: the Dev catalog session, the input server's
@@ -363,8 +367,7 @@ impl Driver {
         };
         for &gone in &changes.disconnected {
             if self.hid.iter().any(|(id, _)| *id == gone) {
-                self.input.unregister_device(gone);
-                self.hid.retain(|(id, _)| *id != gone);
+                self.drop_hid(gone);
                 log(format_args!("usb: HID device {gone} left"));
             }
         }
@@ -372,7 +375,15 @@ impl Driver {
             let (gone, kept) = core::mem::take(&mut self.luns).into_iter()
                 .partition::<Vec<_>, _>(|lun| changes.disconnected.contains(&lun.usb_id));
             self.luns = kept;
+            let mut released = None;
             for lun in gone {
+                // The LUNs of one device are neighbours and share its bot.
+                if released != Some(lun.usb_id) {
+                    released = Some(lun.usb_id);
+                    if !lun.bot.borrow_mut().transport_mut().release() {
+                        core::mem::forget(lun.bot.clone());
+                    }
+                }
                 if let State::Mounted(medium) = lun.state {
                     self.media.withdraw(&mut self.fs, medium);
                 }
@@ -380,7 +391,7 @@ impl Driver {
         }
         for info in changes.connected.iter().filter_map(|dev| dev.as_device_info()) {
             let claim = xhci::Bulk::claim(&mut self.host, info, self.events, self.clock);
-            let bulk = match xhci::drive(claim, self.events, self.clock) {
+            let bulk = match xhci::drive_for(claim, self.events, self.clock, "claim", CLAIM_LIMIT) {
                 Ok(Some(bulk)) => bulk,
                 Ok(None) => {
                     self.claim_hid(info);
@@ -408,7 +419,7 @@ impl Driver {
     /// server is listening (otherwise at its OPEN_SOURCE).
     fn claim_hid(&mut self, info: &crab_usb::DeviceInfo) {
         let claim = xhci::HidPort::claim(&mut self.host, info, self.events, self.clock);
-        match xhci::drive(claim, self.events, self.clock) {
+        match xhci::drive_for(claim, self.events, self.clock, "HID claim", CLAIM_LIMIT) {
             Ok(Some(port)) => {
                 let (vendor, product) = port.vendor_product();
                 log(format_args!("usb: HID device {} ({vendor:04x}:{product:04x}), {} interface(s)",
@@ -472,8 +483,14 @@ impl Driver {
             }
         }
         for id in gone {
-            self.input.unregister_device(id);
-            self.hid.retain(|(i, _)| *i != id);
+            self.drop_hid(id);
+        }
+    }
+
+    fn drop_hid(&mut self, id: usize) {
+        self.input.unregister_device(id);
+        if let Some(at) = self.hid.iter().position(|(i, _)| *i == id) {
+            self.hid.remove(at).1.release();
         }
     }
 

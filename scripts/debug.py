@@ -91,18 +91,26 @@ def run_qemu(args, build_dir, machine):
             "e1000e": "e1000e,netdev=stand,addr=03.0",
         }[args.nic]
         command += ["-netdev", f"user,id=stand{'' if args.net else ',restrict=on'}", "-device", nic]
-    if machine.get("usb") or usb_disk is not None or args.usb_kbd:
+    if machine.get("usb") or usb_disk is not None or args.usb_kbd or args.usb_hub:
         if args.usb_bridge:
             # The controller behind a root port (bus 1), as on real boards.
             command += ["-device", "pcie-root-port,id=usbport,chassis=2,addr=08.0",
                         "-device", "qemu-xhci,id=xhci,bus=usbport"]
         else:
             command += ["-device", "qemu-xhci,id=xhci"]
+    # --usb-hub N: a chain of N hubs on root port 1; the keyboard goes on
+    # port 2 and the disk on port 4 of the last one.
+    hub_port = lambda port: ""
+    if args.usb_hub:
+        chain = ["1" + ".1" * depth for depth in range(args.usb_hub)]
+        for path in chain:
+            command += ["-device", f"usb-hub,bus=xhci.0,port={path}"]
+        hub_port = lambda port: f",port={chain[-1]}.{port}"
     if args.usb_kbd:
-        command += ["-device", "usb-kbd,bus=xhci.0"]
+        command += ["-device", f"usb-kbd,bus=xhci.0{hub_port(2)}"]
     if usb_disk is not None:
         command += ["-drive", f"if=none,id=usb,format=raw,snapshot={'off' if args.usb_write else 'on'},file={qemu_path(usb_disk)}",
-                    "-device", "usb-storage,drive=usb,bus=xhci.0"]
+                    "-device", f"usb-storage,id=stick,drive=usb,bus=xhci.0{hub_port(4)}"]
     if args.rng:
         command += ["-device", "virtio-rng-pci,iommu_platform=on,disable-legacy=on,addr=06.0"]
     if args.hotplug:
@@ -166,6 +174,8 @@ def main():
     launch.add_argument("--usb-disk", type=Path, help="подключить RAW-образ как USB-накопитель")
     launch.add_argument("--usb-write", action="store_true", help="писать в --usb-disk по-настоящему (без snapshot)")
     launch.add_argument("--rng", action="store_true", help="подключить virtio-rng-pci (IOMMU)")
+    launch.add_argument("--usb-hub", type=positive_int, choices=range(1, 6), metavar="N",
+                        help="USB-накопитель и клавиатура за цепочкой из N хабов (1–5, хабы USB 1.1)")
     launch.add_argument("--usb-kbd", action="store_true", help="USB-клавиатура на xHCI (sendkey в мониторе)")
     launch.add_argument("--hotplug", action="store_true",
                         help="свободный слот PCIe (шина hp0) для device_add в мониторе")

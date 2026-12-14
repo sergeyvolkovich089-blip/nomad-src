@@ -23,6 +23,8 @@ use smoltcp::iface::SocketSet;
 use smoltcp::socket::dns;
 use smoltcp::socket::tcp;
 use smoltcp::socket::udp;
+use smoltcp::socket::Socket;
+use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 
 use netsockabi::*;
@@ -38,6 +40,16 @@ pub const DGRAM_BUF: usize = 4 * MAX_DGRAM as usize;
 /// Per-TCP-lane buffer bytes each way (the echo socket's own shape — 8
 /// KiB, the smoke's own budget).
 pub const STREAM_BUF: usize = 8192;
+/// How long a dial waits for the peer before its lane turns CLOSED.
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a door waits for the last word of a handshake: a SYN whose
+/// sender went silent must not hold the door.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a closed lane may take to deliver its data and its FIN.
+pub const LINGER: Duration = Duration::from_secs(30);
+/// One client's closed lanes still finishing; past it the oldest is
+/// reset.
+pub const LINGERING_PER_CLIENT: usize = SOCKETS_PER_CLIENT;
 
 // ---------------------------------------------------------------------------
 // The plane
@@ -70,10 +82,60 @@ struct Entry {
     owner: u64,
     kind: Kind,
     dst: Option<IpEndpoint>,
-    /// The TCP door's port (a Listen entry's own word — the re-arm
-    /// needs it after an ACCEPT takes the connection).
+    /// The local port: smoltcp hands a packet to the first socket that
+    /// matches, so the plane itself keeps a port to one holder.
     port: u16,
     handle: smoltcp::iface::SocketHandle,
+}
+
+/// A TCP socket whose client closed it (or died): it stays in the set
+/// until its data and its FIN (or RST) are out.
+struct Lingering {
+    owner: u64,
+    handle: smoltcp::iface::SocketHandle,
+    /// Set by the first [`SocketPlane::tick`] that sees it.
+    deadline: Option<Instant>,
+}
+
+/// Whether a door's socket holds a connection ACCEPT can hand out: the
+/// handshake is over and the peer did not reset it.
+fn landed(socket: &tcp::Socket) -> bool {
+    matches!(socket.state(), tcp::State::Established | tcp::State::CloseWait)
+}
+
+/// Drops the datagrams at the head of an aimed lane's queue that did not
+/// come from its destination (`connect(2)`'s filter). A listen lane, and
+/// a lane aimed at a group, hear everyone.
+fn drop_strangers(socket: &mut udp::Socket, dst: Option<IpEndpoint>) {
+    let Some(dst) = dst else { return };
+    if dst.addr.is_multicast() || dst.addr.is_broadcast() {
+        return;
+    }
+    while matches!(socket.peek(), Ok((_, meta)) if meta.endpoint != dst) {
+        let _ = socket.recv();
+    }
+}
+
+/// One turn of the echo service: sends back what fits (the rest waits in
+/// the receive buffer), answers the peer's FIN, and listens again once
+/// the connection is over.
+pub fn echo_turn(socket: &mut tcp::Socket, port: u16) {
+    let mut buffer = [0u8; 1024];
+    loop {
+        let room = (socket.send_capacity() - socket.send_queue()).min(buffer.len());
+        if room == 0 || !socket.can_recv() || !socket.can_send() {
+            break;
+        }
+        let Ok(len) = socket.recv_slice(&mut buffer[..room]) else { break };
+        let _ = socket.send_slice(&buffer[..len]);
+    }
+    match socket.state() {
+        tcp::State::CloseWait if !socket.can_recv() => socket.close(),
+        tcp::State::Closed => {
+            let _ = socket.listen(port);
+        }
+        _ => {}
+    }
 }
 
 /// The socket table: dial, send, recv, close, poll — pure over the
@@ -89,6 +151,10 @@ pub struct SocketPlane {
     /// The live lookups: `(owner, id, smoltcp's query)` — the ids share
     /// the lanes' never-reused counter.
     queries: Vec<Option<(u64, u64, dns::QueryHandle)>>,
+    /// The closed TCP lanes still talking to their peers.
+    lingering: Vec<Lingering>,
+    /// A TCP port the stack itself listens on (the echo service).
+    pub reserved_tcp: Option<u16>,
     /// The interface's addressing as the stack last applied it (static
     /// facts or the DHCP lease) — IFACE_INFO's answer.
     pub iface: IfaceInfo,
@@ -129,7 +195,97 @@ impl SocketPlane {
     /// An empty plane (the sockets land in the caller's set as they
     /// dial).
     pub fn new() -> Self {
-        Self { entries: Vec::new(), next: 1, dns: None, queries: Vec::new(), iface: IfaceInfo::default() }
+        Self {
+            entries: Vec::new(),
+            next: 1,
+            dns: None,
+            queries: Vec::new(),
+            lingering: Vec::new(),
+            reserved_tcp: None,
+            iface: IfaceInfo::default(),
+        }
+    }
+
+    /// Whether a lane already holds the UDP port.
+    fn udp_port_taken(&self, port: u16) -> bool {
+        self.entries.iter().flatten().any(|e| e.kind == Kind::Dgram && e.port == port)
+    }
+
+    /// Whether a door (a client's or the stack's) holds the TCP port.
+    fn tcp_door_taken(&self, port: u16) -> bool {
+        self.reserved_tcp == Some(port)
+            || self.entries.iter().flatten().any(|e| e.kind == Kind::Listen && e.port == port)
+    }
+
+    /// Takes a TCP socket from its client: the peer gets the queued data
+    /// and a FIN (`abort`: a RST), and [`Self::tick`] removes the socket
+    /// once they are out.
+    fn retire(
+        &mut self,
+        set: &mut SocketSet,
+        owner: u64,
+        handle: smoltcp::iface::SocketHandle,
+        abort: bool,
+    ) {
+        let socket = set.get_mut::<tcp::Socket>(handle);
+        if abort {
+            socket.abort();
+        } else {
+            socket.close();
+        }
+        if socket.state() == tcp::State::Closed && socket.remote_endpoint().is_none() {
+            set.remove(handle);
+            return;
+        }
+        let held = self.lingering.iter().filter(|l| l.owner == owner).count();
+        if held >= LINGERING_PER_CLIENT {
+            let oldest = self.lingering.iter().find(|l| {
+                l.owner == owner && set.get::<tcp::Socket>(l.handle).state() != tcp::State::Closed
+            });
+            if let Some(oldest) = oldest {
+                set.get_mut::<tcp::Socket>(oldest.handle).abort();
+            }
+        }
+        self.lingering.push(Lingering { owner, handle, deadline: None });
+    }
+
+    /// The plane's housekeeping, after every poll of the interface: the
+    /// closed lanes that are done leave the set, the doors whose
+    /// connection died before ACCEPT listen again, and an established
+    /// lane loses its handshake timeout (an idle one lives on).
+    pub fn tick(&mut self, set: &mut SocketSet, now: Instant) {
+        self.lingering.retain_mut(|l| {
+            let deadline = *l.deadline.get_or_insert(now + LINGER);
+            let socket = set.get_mut::<tcp::Socket>(l.handle);
+            // A RST still to be sent keeps the endpoint.
+            let done = socket.state() == tcp::State::Closed && socket.remote_endpoint().is_none();
+            if !done && now < deadline {
+                return true;
+            }
+            if !done && socket.state() != tcp::State::Closed {
+                // Out of time: a RST, and one more period to send it.
+                socket.abort();
+                l.deadline = Some(now + LINGER);
+                return true;
+            }
+            set.remove(l.handle);
+            false
+        });
+        for entry in self.entries.iter().flatten() {
+            if entry.kind == Kind::Dgram {
+                continue;
+            }
+            let socket = set.get_mut::<tcp::Socket>(entry.handle);
+            match socket.state() {
+                tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived => {}
+                tcp::State::Closed | tcp::State::TimeWait if entry.kind == Kind::Listen => {
+                    socket.abort();
+                    let _ = socket.listen(entry.port);
+                    socket.set_timeout(Some(HANDSHAKE_TIMEOUT));
+                }
+                _ => socket.set_timeout(None),
+            }
+        }
     }
 
     /// Arms the resolver socket (the stack's own — added to its set).
@@ -313,6 +469,9 @@ impl SocketPlane {
         let Some(slot) = self.free_slot(owner) else {
             return Err(E_REFUSED);
         };
+        if self.udp_port_taken(src_port as u16) {
+            return Err(E_IN_USE);
+        }
         let meta: Vec<udp::PacketMetadata> = (0..DGRAM_META)
             .map(|_| udp::PacketMetadata::EMPTY)
             .collect();
@@ -335,7 +494,7 @@ impl SocketPlane {
             owner,
             kind: Kind::Dgram,
             dst: Some(dst),
-            port: 0,
+            port: src_port as u16,
             handle,
         });
         Ok(id)
@@ -352,6 +511,9 @@ impl SocketPlane {
         let Some(slot) = self.free_slot(owner) else {
             return Err(E_REFUSED);
         };
+        if self.udp_port_taken(port as u16) {
+            return Err(E_IN_USE);
+        }
         let meta: Vec<udp::PacketMetadata> = (0..DGRAM_META)
             .map(|_| udp::PacketMetadata::EMPTY)
             .collect();
@@ -372,7 +534,7 @@ impl SocketPlane {
             owner,
             kind: Kind::Dgram,
             dst: None,
-            port: 0,
+            port: port as u16,
             handle,
         });
         Ok(id)
@@ -481,13 +643,16 @@ impl SocketPlane {
         buf_len: u64,
         frame_cap: u64,
     ) -> Result<(u64, u64, u64), u64> {
-        if buf_len == 0 || buf_len > MAX_DGRAM {
+        // The caller's capacity, up to the one page the seam maps: a
+        // buffer larger than a datagram is an ordinary one.
+        if buf_len == 0 || buf_len > MAX_STREAM {
             return Err(E_BAD_ARGS);
         }
         let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
         self.expect_dgram(idx)?;
         let entry = self.entries[idx].as_ref().expect("checked by find");
         let socket = set.get_mut::<udp::Socket>(entry.handle);
+        drop_strangers(socket, entry.dst);
         let mut buf = [0u8; MAX_DGRAM as usize];
         // The plane's own buffer covers the ceiling; the caller's
         // frame covers the all-or-nothing rule.
@@ -525,15 +690,28 @@ impl SocketPlane {
         Ok((n as u64, src_ip, meta.endpoint.port as u64))
     }
 
-    /// `CLOSE` — release the handle and its socket.
+    /// `CLOSE` — release the handle. A TCP lane's socket outlives it
+    /// until the peer has the queued data and the FIN; a connection
+    /// nobody accepted is reset with its door.
     pub fn close(&mut self, set: &mut SocketSet, owner: u64, handle: u64) -> Result<(), u64> {
         if self.dns_cancel(set, owner, handle) {
             return Ok(());
         }
         let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
         let entry = self.entries[idx].take().expect("checked by find");
-        set.remove(entry.handle);
+        self.release_entry(set, entry);
         Ok(())
+    }
+
+    fn release_entry(&mut self, set: &mut SocketSet, entry: Entry) {
+        match entry.kind {
+            Kind::Dgram => {
+                set.remove(entry.handle);
+            }
+            Kind::Listen | Kind::Stream => {
+                self.retire(set, entry.owner, entry.handle, entry.kind == Kind::Listen)
+            }
+        }
     }
 
     /// The client behind `owner` is gone: its sockets and lookups go too.
@@ -543,10 +721,9 @@ impl SocketPlane {
         for id in lookups {
             self.dns_cancel(set, owner, id);
         }
-        for entry in self.entries.iter_mut() {
-            if entry.as_ref().is_some_and(|e| e.owner == owner) {
-                let entry = entry.take().expect("checked above");
-                set.remove(entry.handle);
+        for idx in 0..self.entries.len() {
+            if let Some(entry) = self.entries[idx].take_if(|e| e.owner == owner) {
+                self.release_entry(set, entry);
             }
         }
     }
@@ -557,6 +734,7 @@ impl SocketPlane {
         self.expect_dgram(idx)?;
         let entry = self.entries[idx].as_ref().expect("checked by find");
         let socket = set.get_mut::<udp::Socket>(entry.handle);
+        drop_strangers(socket, entry.dst);
         Ok(socket.can_recv())
     }
 
@@ -594,7 +772,18 @@ impl SocketPlane {
             return Err(E_REFUSED);
         };
 
+        // The same connection twice (a closed lane may still be finishing
+        // it): the peer's packets would reach only the first.
+        let twin = set.iter().any(|(_, s)| {
+            matches!(s, Socket::Tcp(t) if t.remote_endpoint() == Some(dst)
+                && t.local_endpoint().is_some_and(|l| l.port == src_port as u16))
+        });
+        if twin {
+            return Err(E_IN_USE);
+        }
+
         let mut socket = Self::stream_socket();
+        socket.set_timeout(Some(DIAL_TIMEOUT));
         // The local endpoint: the caller's own port (the lane's word);
         // the address is the stack's (the interface's own choice —
         // the port-only shape leaves the address unspecified and the
@@ -631,7 +820,11 @@ impl SocketPlane {
         let Some(slot) = self.free_slot(owner) else {
             return Err(E_REFUSED);
         };
+        if self.tcp_door_taken(port as u16) {
+            return Err(E_IN_USE);
+        }
         let mut socket = Self::stream_socket();
+        socket.set_timeout(Some(HANDSHAKE_TIMEOUT));
         socket.listen(port as u16).map_err(|_| E_REFUSED)?;
         let handle = set.add(socket);
         let id = self.next;
@@ -666,7 +859,7 @@ impl SocketPlane {
             return Err(E_NOT_STREAM);
         }
         let socket = set.get_mut::<tcp::Socket>(entry.handle);
-        if !socket.is_active() {
+        if !landed(socket) {
             return Err(E_EMPTY); // no connection landed yet
         }
         // The peer's word (the accepted lane's own endpoint).
@@ -678,6 +871,7 @@ impl SocketPlane {
         let Some(free) = self.free_slot(owner) else {
             return Err(E_REFUSED);
         };
+        set.get_mut::<tcp::Socket>(accepted).set_timeout(None);
         let acc_id = self.next;
         self.next = self.next.saturating_add(1);
         self.entries[free] = Some(Entry {
@@ -691,6 +885,7 @@ impl SocketPlane {
         // The fresh listener under the same port — the door stays
         // open at the caller's own id.
         let mut listener = Self::stream_socket();
+        listener.set_timeout(Some(HANDSHAKE_TIMEOUT));
         listener.listen(port).map_err(|_| E_REFUSED)?;
         let lhandle = set.add(listener);
         self.entries[idx] = Some(Entry {
@@ -783,8 +978,11 @@ impl SocketPlane {
             };
         }
         let mut buf = [0u8; MAX_STREAM as usize];
-        let n = socket.recv_slice(&mut buf[..buf_len as usize]).unwrap_or(0);
+        // Peek first, dequeue only after the frame took the bytes: a
+        // refused frame must not punch a hole in the stream.
+        let n = socket.peek_slice(&mut buf[..buf_len as usize]).unwrap_or(0);
         io.write_frame(frame_cap, buf_len as usize, &buf[..n])?;
+        let n = socket.recv_slice(&mut buf[..n]).unwrap_or(0);
         Ok(n as u64)
     }
 
@@ -804,7 +1002,7 @@ impl SocketPlane {
             // socket): CONNECTING while it waits, ESTABLISHED +
             // READABLE once a connection landed — ACCEPT would answer.
             let socket = set.get_mut::<tcp::Socket>(entry.handle);
-            return Ok(if socket.is_active() {
+            return Ok(if landed(socket) {
                 (STREAM_ESTABLISHED, STREAM_READABLE)
             } else {
                 (STREAM_CONNECTING, 0)
@@ -845,10 +1043,12 @@ pub trait FrameIo {
     fn release(&mut self, _cap: u64) {}
 }
 
-/// The real frame IO (the nomad target): one scratch page — a
-/// datagram is under one page and a frame range is page-multiples,
-/// so the scratch never overruns by construction; the map/unmap pair
-/// brackets every copy.
+/// The real frame IO (the nomad target): one scratch page. Only the
+/// first page of the client's frame is mapped, whatever its size (a
+/// larger one would leave its tail mapped behind the unmap and block
+/// every later copy), and the mapping is pinned: the client may destroy
+/// its frame in the middle of the copy. A refused map is the client's
+/// bad argument.
 ///
 /// **Runs only on the target.**
 pub struct RealFrameIo {
@@ -863,20 +1063,21 @@ pub const SCRATCH: u64 = 0x0000_6400_0000_0000;
 impl FrameIo for RealFrameIo {
     fn read_frame(&mut self, cap: u64, len: usize, out: &mut [u8]) -> Result<(), u64> {
         use nomad::cap::{CapHandle, CapKind, Rights};
-        let map = nomad::mem::mem_map(
+        let map = nomad::mem::mem_map_range_pinned(
             CapHandle(cap as usize),
             CapKind::Ref,
             CapHandle(self.as_cap as usize),
             CapKind::Ref,
             SCRATCH as usize,
             Rights::READ,
+            0,
+            1,
         );
-        if let nomad::SysResult::Err(c) = map {
-            return Err(c as u64);
+        if let nomad::SysResult::Err(_) = map {
+            return Err(E_BAD_ARGS);
         }
-        // SAFETY: the whole conveyed range is mapped at SCRATCH; len
-        // is under one page, the range is page-multiples — the read
-        // stays inside the mapping by construction.
+        // SAFETY: the frame's first page is mapped at SCRATCH and len
+        // is at most one page.
         unsafe {
             let src = core::slice::from_raw_parts(SCRATCH as *const u8, len);
             out.copy_from_slice(src);
@@ -892,16 +1093,18 @@ impl FrameIo for RealFrameIo {
 
     fn write_frame(&mut self, cap: u64, buf_len: usize, bytes: &[u8]) -> Result<(), u64> {
         use nomad::cap::{CapHandle, CapKind, Rights};
-        let map = nomad::mem::mem_map(
+        let map = nomad::mem::mem_map_range_pinned(
             CapHandle(cap as usize),
             CapKind::Ref,
             CapHandle(self.as_cap as usize),
             CapKind::Ref,
             SCRATCH as usize,
             Rights::WRITE,
+            0,
+            1,
         );
-        if let nomad::SysResult::Err(c) = map {
-            return Err(c as u64);
+        if let nomad::SysResult::Err(_) = map {
+            return Err(E_BAD_ARGS);
         }
         // SAFETY: as read_frame — bytes fits buf_len fits the page.
         unsafe {
@@ -943,9 +1146,24 @@ pub struct SocketsHandler<'a, 's, I: FrameIo> {
     pub cx: &'a mut smoltcp::iface::Context,
 }
 
+impl<I: FrameIo> SocketsHandler<'_, '_, I> {
+    fn release_caps(&mut self, caps: [u64; 4]) {
+        for cap in caps {
+            if cap != nomad::wire::VOID_CAP && cap != 0 {
+                self.io.release(cap);
+            }
+        }
+    }
+}
+
 impl<'a, 's, I: FrameIo> nomad::server::Handler for SocketsHandler<'a, 's, I> {
     fn disconnected(&mut self, badge: u64) {
         self.plane.drop_owner(self.set, badge);
+    }
+
+    /// The plane has no one-way words, but their caps are ours to drop.
+    fn notify(&mut self, _badge: u64, _data: [u64; 4], caps: [u64; 4]) {
+        self.release_caps(caps);
     }
 
     fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> nomad::server::Reply {
@@ -1090,12 +1308,10 @@ impl<'a, 's, I: FrameIo> nomad::server::Handler for SocketsHandler<'a, 's, I> {
             }
             _ => Reply::err(req.tag, E_BAD_OPCODE),
         };
-        // The conveyed frame REF is ours now (moved by the client's
-        // train) — the copy is done, release it (otherwise every
-        // SEND/RECV leaks a table slot).
-        if caps[0] != nomad::wire::VOID_CAP {
-            self.io.release(caps[0]);
-        }
+        // Every conveyed REF is ours now (moved by the client's train),
+        // the ones no opcode asks for too: release them all, or a client
+        // fills this server's cap table.
+        self.release_caps(caps);
         nomad::server::Reply::Sync {
             r0: reply.status,
             data: reply.data(),
@@ -1126,6 +1342,7 @@ mod tests {
     struct FakeIo {
         frames: BTreeMap<u64, std::vec::Vec<u8>>,
         fails: bool,
+        released: std::vec::Vec<u64>,
     }
 
     impl FakeIo {
@@ -1133,6 +1350,7 @@ mod tests {
             Self {
                 frames: BTreeMap::new(),
                 fails: false,
+                released: std::vec::Vec::new(),
             }
         }
 
@@ -1164,6 +1382,10 @@ mod tests {
                 return Err(E_REFUSED);
             }
             Ok(())
+        }
+
+        fn release(&mut self, cap: u64) {
+            self.released.push(cap);
         }
     }
 
@@ -1743,6 +1965,270 @@ mod tests {
         let (acc, _) = plane.stream_accept(&mut set, 0xBB, door).unwrap();
         assert_ne!(acc, door);
         assert_eq!(plane.stream_state(&mut set, 0xBB, door).unwrap(), (STREAM_CONNECTING, 0));
+    }
+
+    const HOME: u64 = ip_pack(192, 168, 0, 1);
+
+    /// The stack, the plane and a clock, run as the main loop runs them.
+    struct World {
+        iface: Interface,
+        dev: Loopback,
+        set: SocketSet<'static>,
+        plane: SocketPlane,
+        io: FakeIo,
+        ms: i64,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let (iface, dev, set) = stack();
+            let mut io = FakeIo::new();
+            io.put(0x40, &alloc::vec![0u8; 4096]);
+            Self { iface, dev, set, plane: SocketPlane::new(), io, ms: 0 }
+        }
+
+        /// `turns` loop turns, `step` milliseconds apart.
+        fn run(&mut self, turns: usize, step: i64) {
+            for _ in 0..turns {
+                self.ms += step;
+                let now = Instant::from_millis(self.ms);
+                self.iface.poll(now, &mut self.dev, &mut self.set);
+                self.plane.tick(&mut self.set, now);
+            }
+        }
+
+        fn dial(&mut self, owner: u64, dst: u64, port: u64, src: u64) -> Result<u64, u64> {
+            self.plane.stream_dial(self.iface.context(), &mut self.set, owner, dst, port, src)
+        }
+
+        fn send(&mut self, owner: u64, lane: u64, bytes: &[u8]) -> u64 {
+            self.io.put(0x30, bytes);
+            self.plane
+                .stream_send(&mut self.set, &mut self.io, owner, lane, bytes.len() as u64, 0x30)
+                .unwrap()
+        }
+
+        fn recv(&mut self, owner: u64, lane: u64) -> Result<std::vec::Vec<u8>, u64> {
+            let n = self.plane.stream_recv(&mut self.set, &mut self.io, owner, lane, 4096, 0x40)?;
+            Ok(self.io.frames[&0x40][..n as usize].to_vec())
+        }
+
+        fn state(&mut self, owner: u64, lane: u64) -> u64 {
+            self.plane.stream_state(&mut self.set, owner, lane).unwrap().0
+        }
+
+        fn sockets(&self) -> usize {
+            self.set.iter().count()
+        }
+    }
+
+    /// Regression (2026-12-14): CLOSE removed the socket at once, so the
+    /// queued bytes were lost and the peer never saw a FIN.
+    #[test]
+    fn a_close_delivers_the_data_and_the_fin() {
+        let mut w = World::new();
+        let door = w.plane.stream_listen(&mut w.set, 0xBB, 80).unwrap();
+        let client = w.dial(0xAA, HOME, 80, 5000).unwrap();
+        w.run(6, 1);
+        let (lane, _) = w.plane.stream_accept(&mut w.set, 0xBB, door).unwrap();
+        assert_eq!(w.send(0xAA, client, b"LAST"), 4);
+        w.plane.close(&mut w.set, 0xAA, client).unwrap();
+        assert_eq!(w.plane.stream_state(&mut w.set, 0xAA, client).unwrap_err(), E_BAD_HANDLE);
+        w.run(20, 5);
+        assert_eq!(w.recv(0xBB, lane).unwrap(), b"LAST");
+        assert_eq!(w.recv(0xBB, lane).unwrap(), b"", "the FIN reads as EOF");
+        // The other side closes too: both sockets leave the set.
+        w.plane.close(&mut w.set, 0xBB, lane).unwrap();
+        w.run(40, 1000);
+        assert!(w.plane.lingering.is_empty());
+        assert_eq!(w.sockets(), 1, "only the door is left");
+    }
+
+    /// A client that died is closed the same way, and a peer that never
+    /// answers the FIN does not keep the socket forever.
+    #[test]
+    fn a_dead_client_lingers_only_so_long() {
+        let mut w = World::new();
+        let door = w.plane.stream_listen(&mut w.set, 0xBB, 80).unwrap();
+        w.dial(0xAA, HOME, 80, 5000).unwrap();
+        w.run(6, 1);
+        let (lane, _) = w.plane.stream_accept(&mut w.set, 0xBB, door).unwrap();
+        w.plane.drop_owner(&mut w.set, 0xAA);
+        w.run(20, 5);
+        assert_eq!(w.recv(0xBB, lane).unwrap(), b"");
+        assert_eq!(w.plane.lingering.len(), 1, "the server side never closes its half");
+        w.run(70, 1000);
+        assert!(w.plane.lingering.is_empty());
+        assert_eq!(w.state(0xBB, lane), STREAM_CLOSED);
+    }
+
+    /// Regression: a connection reset before ACCEPT left the door's
+    /// socket closed, and the door never heard another SYN.
+    #[test]
+    fn a_reset_before_accept_does_not_kill_the_door() {
+        let mut w = World::new();
+        let door = w.plane.stream_listen(&mut w.set, 0xBB, 80).unwrap();
+        w.dial(0xAA, HOME, 80, 5000).unwrap();
+        w.run(6, 1);
+        assert_eq!(w.state(0xBB, door), STREAM_ESTABLISHED);
+        let dialed = w.plane.entries.iter().flatten().find(|e| e.owner == 0xAA).unwrap().handle;
+        w.set.get_mut::<tcp::Socket>(dialed).abort();
+        w.run(6, 1);
+        assert_eq!(w.plane.stream_accept(&mut w.set, 0xBB, door).unwrap_err(), E_EMPTY);
+        let again = w.dial(0xCC, HOME, 80, 5001).unwrap();
+        w.run(6, 1);
+        assert_eq!(w.state(0xCC, again), STREAM_ESTABLISHED);
+        w.plane.stream_accept(&mut w.set, 0xBB, door).expect("the door still serves");
+    }
+
+    /// A half-open connection is not handed out, and does not hold the
+    /// door past the handshake timeout.
+    #[test]
+    fn a_half_open_connection_is_not_accepted() {
+        let mut w = World::new();
+        let door = w.plane.stream_listen(&mut w.set, 0xBB, 80).unwrap();
+        let client = w.dial(0xAA, HOME, 80, 5000).unwrap();
+        let dialed = w.plane.entries.iter().flatten().find(|e| e.owner == 0xAA).unwrap().handle;
+        let handle = w.plane.entries.iter().flatten().find(|e| e.id == door).unwrap().handle;
+        // Only the SYN crosses; then the dialer vanishes without a word.
+        while w.set.get::<tcp::Socket>(handle).state() == tcp::State::Listen {
+            w.iface.poll_egress(Instant::from_millis(w.ms), &mut w.dev, &mut w.set);
+            w.iface.poll_ingress_single(Instant::from_millis(w.ms), &mut w.dev, &mut w.set);
+        }
+        assert_eq!(w.set.get::<tcp::Socket>(handle).state(), tcp::State::SynReceived);
+        assert_eq!(w.plane.stream_accept(&mut w.set, 0xBB, door).unwrap_err(), E_EMPTY);
+        assert_eq!(w.state(0xBB, door), STREAM_CONNECTING);
+        let _ = client;
+        w.set.remove(dialed);
+        w.plane.entries.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.owner == 0xAA)).unwrap().take();
+        w.run(30, 1000);
+        assert_eq!(w.set.get::<tcp::Socket>(handle).state(), tcp::State::Listen);
+    }
+
+    /// A dial nobody answers turns CLOSED; an idle connection does not.
+    #[test]
+    fn a_silent_peer_fails_the_dial_but_idleness_is_fine() {
+        let mut w = World::new();
+        w.plane.stream_listen(&mut w.set, 0xBB, 80).unwrap();
+        let idle = w.dial(0xAA, HOME, 80, 5000).unwrap();
+        // Nobody has this address.
+        let lost = w.dial(0xAA, ip_pack(192, 168, 0, 77), 80, 5001).unwrap();
+        w.run(6, 1);
+        assert_eq!(w.state(0xAA, lost), STREAM_CONNECTING);
+        w.run(200, 1000);
+        assert_eq!(w.state(0xAA, lost), STREAM_CLOSED);
+        assert_eq!(w.state(0xAA, idle), STREAM_ESTABLISHED);
+    }
+
+    /// Regression: two clients could hold one port, and the first in the
+    /// set took the other's packets.
+    #[test]
+    fn a_port_has_one_holder() {
+        let mut w = World::new();
+        let held = w.plane.dial(&mut w.set, 0xAA, HOME, 6000, 4465).unwrap();
+        assert_eq!(w.plane.dial(&mut w.set, 0xEE, HOME, 9, 4465).unwrap_err(), E_IN_USE);
+        assert_eq!(w.plane.listen(&mut w.set, 0xEE, 4465).unwrap_err(), E_IN_USE);
+        w.plane.close(&mut w.set, 0xAA, held).unwrap();
+        w.plane.listen(&mut w.set, 0xEE, 4465).expect("free again");
+        // TCP ports are their own space.
+        w.plane.stream_listen(&mut w.set, 0xBB, 4465).unwrap();
+        assert_eq!(w.plane.stream_listen(&mut w.set, 0xEE, 4465).unwrap_err(), E_IN_USE);
+        w.plane.reserved_tcp = Some(7);
+        assert_eq!(w.plane.stream_listen(&mut w.set, 0xEE, 7).unwrap_err(), E_IN_USE);
+        w.dial(0xAA, HOME, 4465, 5000).unwrap();
+        assert_eq!(w.dial(0xEE, HOME, 4465, 5000).unwrap_err(), E_IN_USE);
+        w.dial(0xEE, HOME, 4466, 5000).expect("another connection from the same port");
+    }
+
+    /// An aimed lane hears only its destination; its buffer may be
+    /// larger than a datagram.
+    #[test]
+    fn an_aimed_lane_ignores_strangers() {
+        let mut w = World::new();
+        let lane = w.plane.dial(&mut w.set, 0xAA, HOME, 6000, 5000).unwrap();
+        let peer = w.plane.dial(&mut w.set, 0xBB, HOME, 5000, 6000).unwrap();
+        let stranger = w.plane.dial(&mut w.set, 0xEE, HOME, 5000, 6666).unwrap();
+        w.io.put(0x30, b"FORGED");
+        w.plane.send(&mut w.set, &mut w.io, 0xEE, stranger, 6, 0x30).unwrap();
+        w.run(4, 1);
+        assert!(!w.plane.poll(&mut w.set, 0xAA, lane).unwrap());
+        w.plane.send(&mut w.set, &mut w.io, 0xEE, stranger, 6, 0x30).unwrap();
+        w.run(4, 1);
+        w.io.put(0x31, b"REAL");
+        w.plane.send(&mut w.set, &mut w.io, 0xBB, peer, 4, 0x31).unwrap();
+        w.run(4, 1);
+        let (n, _, port) = w.plane.recv(&mut w.set, &mut w.io, 0xAA, lane, 4096, 0x40).unwrap();
+        assert_eq!((n, port), (4, 6000));
+    }
+
+    /// A frame that refuses the bytes leaves them in the stream.
+    #[test]
+    fn a_refused_frame_loses_no_stream_bytes() {
+        let mut w = World::new();
+        let door = w.plane.stream_listen(&mut w.set, 0xBB, 80).unwrap();
+        let client = w.dial(0xAA, HOME, 80, 5000).unwrap();
+        w.run(6, 1);
+        let (lane, _) = w.plane.stream_accept(&mut w.set, 0xBB, door).unwrap();
+        w.send(0xAA, client, b"KEEP");
+        w.run(6, 1);
+        w.io.fails = true;
+        assert_eq!(w.recv(0xBB, lane).unwrap_err(), E_REFUSED);
+        w.io.fails = false;
+        assert_eq!(w.recv(0xBB, lane).unwrap(), b"KEEP");
+        assert_eq!(w.recv(0xBB, lane).unwrap_err(), E_EMPTY);
+    }
+
+    /// Every conveyed cap is released, whatever the opcode asks for.
+    #[test]
+    fn every_conveyed_cap_is_released() {
+        let mut w = World::new();
+        let mut handler = SocketsHandler {
+            plane: &mut w.plane,
+            set: &mut w.set,
+            io: &mut w.io,
+            cx: w.iface.context(),
+        };
+        let void = nomad::wire::VOID_CAP;
+        handler.request(0xAA, [99, 1, 0, 0], [0x51, 0x52, 0x53, 0x54]);
+        handler.request(0xAA, Request::iface_info(1).data(), [void, 0x55, void, void]);
+        handler.notify(0xAA, [0; 4], [0x56, void, void, void]);
+        assert_eq!(w.io.released, [0x51, 0x52, 0x53, 0x54, 0x55, 0x56]);
+    }
+
+    /// The echo gives back more than its buffers hold, ends with the
+    /// peer, and serves the next one.
+    #[test]
+    fn the_echo_loses_nothing_and_serves_again() {
+        let mut w = World::new();
+        let mut socket = SocketPlane::stream_socket();
+        socket.listen(7).unwrap();
+        let echo = w.set.add(socket);
+        for round in 0..2u64 {
+            let client = w.dial(0xAA, HOME, 7, 5000 + round).unwrap();
+            let out: std::vec::Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+            let (mut sent, mut back) = (0, std::vec::Vec::new());
+            for turn in 0..4000 {
+                w.run(1, 1);
+                echo_turn(w.set.get_mut::<tcp::Socket>(echo), 7);
+                if sent < out.len() && w.state(0xAA, client) == STREAM_ESTABLISHED {
+                    let end = out.len().min(sent + 4096);
+                    sent += w.send(0xAA, client, &out[sent..end]) as usize;
+                }
+                // A slow reader: the echo's send buffer fills up.
+                if turn > 200 {
+                    if let Ok(bytes) = w.recv(0xAA, client) {
+                        back.extend(bytes);
+                    }
+                }
+            }
+            assert!(back == out, "round {round}: {} of {} back", back.len(), out.len());
+            w.plane.close(&mut w.set, 0xAA, client).unwrap();
+            for _ in 0..50 {
+                w.run(1, 5);
+                echo_turn(w.set.get_mut::<tcp::Socket>(echo), 7);
+            }
+            assert!(w.set.get::<tcp::Socket>(echo).is_listening());
+        }
     }
 
     /// The v4 resolver wing: no resolver refuses honestly; an armed one

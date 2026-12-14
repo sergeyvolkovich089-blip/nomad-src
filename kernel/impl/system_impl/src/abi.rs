@@ -832,6 +832,7 @@ pub const SYS_IPC_TRY_SEND: usize = 25;
 pub const SYS_IPC_TRY_RECV: usize = 26;
 /// Закрыть канал (graceful): `IPC_CHANNEL_CLOSE(handle, kind)`.
 /// Новые отправки — CLOSED, получатели дочитывают остаток, затем CLOSED.
+/// Право READ: закрывает приёмная сторона, не отправитель.
 pub const SYS_IPC_CHANNEL_CLOSE: usize = 27;
 
 /// Значение аргумента `kind` для записи владения.

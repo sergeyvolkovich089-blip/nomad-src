@@ -16,6 +16,10 @@ impl Kernel {
     pub fn delay(&self, duration: Duration) {
         self.osal.delay(duration)
     }
+
+    pub fn now(&self) -> Option<Duration> {
+        self.osal.now()
+    }
 }
 
 impl Deref for Kernel {
@@ -36,6 +40,12 @@ pub(crate) fn narrow_dma_capability(dma: &DeviceDma, hardware_mask: u64) -> Devi
 
 pub trait KernelOp: Send + Sync {
     fn delay(&self, duration: Duration);
+
+    /// Nomad patch: a monotonic clock, for control transfer time limits.
+    /// `None` (the default) means no clock, and no limits.
+    fn now(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub(crate) struct SpinWhile<F>

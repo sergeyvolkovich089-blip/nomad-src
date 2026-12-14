@@ -124,7 +124,8 @@ pub mod door {
     pub const DONE: u64 = 6;
     /// IRQ-line word: AUX is the line's badge (no ring slot).
     pub const IRQ: u64 = 7;
-    /// Session teardown (client going away; the server frees its view).
+    /// Session teardown: on the doorbell the client is going away; on
+    /// the reply lane the server refused or dropped the connection.
     pub const BYE: u64 = 8;
     /// The server's answer to CONNECT (on the reply lane): CAPS = 1
     /// conveys the connection's own sender — a badge of its own, so
@@ -132,9 +133,10 @@ pub mod door {
     /// CAPS = 0 keeps the service sender (a server without door-mint
     /// authority: one connection per identity).
     pub const ACCEPT: u64 = 9;
-    /// The server's liveness probe (on the reply lane). Clients drop
-    /// it wherever they wait; a closed lane tells the server the
-    /// client is gone.
+    /// A liveness probe on the reply lane. The server loop no longer
+    /// sends it (2026-12-14: it asks the kernel about the lane's cap —
+    /// probes filled an idle client's lane); clients still drop it
+    /// wherever they wait.
     pub const PROBE: u64 = 10;
 
     /// Every kind, for validation.

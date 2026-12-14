@@ -16,6 +16,11 @@ pub(crate) mod backend;
 pub mod device;
 pub mod err;
 mod host;
+/// Nomad patch: the tests run on the driver's own lock provider (the
+/// `host-test` feature of ax-sync 0.6 has none).
+#[cfg(test)]
+#[path = "../../../drivers/usb/src/locks.rs"]
+mod test_locks;
 
 pub use host::*;
 

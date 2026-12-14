@@ -1519,6 +1519,7 @@ dependencies = [
  "ed25519-compact",
  "libnomad",
  "libshared",
+ "mimoza-authabi",
  "mimoza-elfobj",
  "mimoza-fs",
  "mimoza-libmalloc",

@@ -313,6 +313,10 @@ pub struct RealSeam {
     /// ticket from a forged channel under the same badge. `None` = no
     /// anchor (the kernel refused at boot): tickets refuse by name.
     anchor: Option<nomad::cap::CapHandle>,
+    /// The connection to SRV.Auth (the users' rights), kept open.
+    auth_notify: u64,
+    auth_watched: bool,
+    auth: Option<nomad::session::ClientSession>,
 }
 
 impl RealSeam {
@@ -325,6 +329,9 @@ impl RealSeam {
             tls_region: nomad::tls::MAIN_REGION_VA,
             purse: VOID_CAP,
             ring_va: SESSION_RING_BASE,
+            auth: None,
+            auth_notify: 0,
+            auth_watched: false,
             anchor: match nomad::sleep::sleep_handle_create() {
                 SysResult::Ok(h) => Some(nomad::cap::CapHandle(h)),
                 SysResult::Err(_) => {
@@ -411,7 +418,108 @@ impl RealSeam {
     }
 }
 
+/// The ring of the connection to SRV.Auth (above the gate's window).
+const AUTH_RING_BASE: u64 = 0x0000_6A00_0000_0000;
+
+impl RealSeam {
+    /// One round trip on an open session: the reply's words.
+    fn ask(session: &mut nomad::session::ClientSession, data: [u64; 4]) -> Option<[u64; 4]> {
+        let void = CapHandle(VOID_CAP as usize);
+        let mut msg = nomad::MsgRegs::ZEROED;
+        msg.r[1..5].copy_from_slice(&data);
+        let mut reply_caps = [void; 4];
+        session.call(&mut msg, &[void; 4], &mut reply_caps).ok()?;
+        for cap in reply_caps.iter().filter(|c| c.0 as u64 != VOID_CAP) {
+            let _ = nomad::cap::cap_destroy(*cap);
+        }
+        Some([msg.r[1], msg.r[2], msg.r[3], msg.r[4]])
+    }
+
+    fn watch_auth(&mut self, door: u64) -> Result<(), u64> {
+        if self.auth_watched {
+            return Ok(());
+        }
+        // Establish the auth connection before conveying the callback.
+        self.ask_auth(door, [authabi::AUTH_OP_SESSION_LIVE, 1, 0, 0]).ok_or(0x1F3u64)?;
+        let source = self.auth_notify;
+        let SysResult::Ok(sender) = nomad::cap::cap_mint(nomad::caps::handle_of(source),
+            nomad::caps::kind_of(source), Rights::WRITE.union(Rights::TRANSFER),
+            srv_exec::shim::AUTH_BADGE as usize) else { return Err(0x1F3) };
+        let void = CapHandle(VOID_CAP as usize);
+        let mut msg = nomad::MsgRegs::ZEROED;
+        msg.r[1..5].copy_from_slice(&[authabi::users::USERS_OP_WATCH, 1, srv_exec::shim::AUTH_WAKE, 0]);
+        let mut caps = [void; 4];
+        self.auth.as_mut().ok_or(0x1F3u64)?.call(&mut msg, &[CapHandle(sender), void, void, void], &mut caps)
+            .map_err(|_| 0x1F3u64)?;
+        if msg.r[2] != authabi::users::USERS_OK { return Err(msg.r[2]); }
+        self.auth_watched = true;
+        Ok(())
+    }
+
+    fn ask_auth(&mut self, door: u64, data: [u64; 4]) -> Option<[u64; 4]> {
+        // A dead connection (SRV.Auth restarted) is opened once more.
+        for _ in 0..2 {
+            if self.auth.is_none() {
+                self.auth = nomad::session::ClientSession::connect_conveyed(
+                    nomad::caps::handle_of(door),
+                    nomad::caps::kind_of(door),
+                    nomad::window::pool(),
+                    nomad::caps::handle_of(self.as_cap),
+                    AUTH_RING_BASE as usize,
+                )
+                .ok();
+            }
+            if let Some(answer) = Self::ask(self.auth.as_mut()?, data) {
+                return Some(answer);
+            }
+            self.auth_watched = false;
+            if let Some(dead) = self.auth.take() {
+                dead.disconnect(nomad::caps::handle_of(self.as_cap), nomad::caps::kind_of(self.as_cap));
+            }
+        }
+        None
+    }
+}
+
 impl LaunchSeam for RealSeam {
+    fn session_programs_stopped(&mut self, count: usize) {
+        nomad::log::log(alloc::format!("exec: logoff stopped {count}").as_bytes());
+    }
+
+    fn session_ended(&mut self, door: u64, id: u64) -> bool {
+        matches!(self.ask_auth(door, [authabi::AUTH_OP_SESSION_LIVE, 1, id, 0]),
+                 Some([1, authabi::AUTH_E_NO_SESSION, _, _]))
+    }
+
+    fn user_rights(&mut self, fs_cap: u64, auth_door: u64) -> Result<Option<(u64, u64)>, u64> {
+        let [_, status, id, _] = {
+            let mut conn = ReadConn::open(fs_cap, self.as_cap, self.ring_va + 0x2000).ok_or(0x1F2u64)?;
+            Self::ask(conn.get(), [fs::FS_OP_SESSION_USER, 1, 1, 0]).ok_or(0x1F3u64)?
+        };
+        if status != fs::FS_OK {
+            return Err(status);
+        }
+        if id == 0 {
+            return Ok(None);
+        }
+        if auth_door == 0 {
+            nomad::log::log(b"exec: a user's launch and no srv-auth door (refused)");
+            return Err(authabi::AUTH_E_NO_SESSION);
+        }
+        self.watch_auth(auth_door)?;
+        match self.ask_auth(auth_door, [authabi::AUTH_OP_SESSION_LIVE, 1, id, 0]) {
+            Some([1, authabi::AUTH_OK, rights, _]) => Ok(Some((rights, id))),
+            Some([_, status, ..]) => {
+                nomad::log::log(b"exec: the user has no open session (refused)");
+                Err(status)
+            }
+            None => {
+                nomad::log::log(b"exec: srv-auth does not answer (refused)");
+                Err(0x1F3)
+            }
+        }
+    }
+
     fn armed(&mut self, fs_cap: u64, purse: u64) {
         self.fs_cap = fs_cap;
         self.purse = purse;
@@ -1804,6 +1912,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let mut waits = srv_exec::serve::PendingWaits::new();
     let mut watches = srv_exec::watch::Watches::new();
     let mut seam = RealSeam::new(as_cap, group);
+    seam.auth_notify = sender;
     let mut world = LoopWorld {
         registry: &mut apps,
         // The caller's pending conveyor (the process round's store —

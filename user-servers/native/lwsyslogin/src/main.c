@@ -13,8 +13,11 @@
 #include <nomad/gfx.h>
 #include <nomad/nm.h>
 #include <nomad/pad.h>
+#include <nomad/padwire.h>
 #include <nomad/proto/input.h>
+#include <nomad/proto/pad.h>
 #include <nomad/proto/term.h>
+#include <nomad/proto/users.h>
 #include <errno.h>
 #include <signal.h>
 #include <sys/mount.h>
@@ -234,12 +237,18 @@ struct keyboard {
     /* The one park point (2026-12-08): the seats' wake lanes, the
      * session doors and the children's deaths all ring this handle. */
     struct nm_waiter waiter;
+    /* SRV.Auth's account events (USERS WATCH), 0 when refused, and the
+     * user whose session the shell runs. */
+    struct nm_session *auth;
+    uint64_t accounts;
+    uint64_t session_id, next_session_check;
 };
 
 /* Wake bits on the waiter (a child's death rings it with its pid). */
 #define WAKE_KEYS 1u
 #define WAKE_SAS 2u
 #define WAKE_SESSION 4u
+#define WAKE_ACCOUNTS 8u
 /* The safety net: no source is polled, but a lost wake costs at most
  * this long; the clock's minute and the heartbeat also ride it. */
 #define IDLE_MS LW_HEARTBEAT_MS
@@ -276,6 +285,39 @@ static bool secure_attention(struct keyboard *kbd, const struct nm_input_event *
     return !armed && kbd->keys.lctrl && kbd->keys.lalt && kbd->del;
 }
 
+/* One call on the auth door without caps: the status word, or -1. */
+static int64_t auth_call(struct nm_session *auth, uint64_t op, uint64_t a, uint64_t notify, uint64_t *word) {
+    uint64_t data[4] = {op, 4, a, 0}, caps[4] = {notify, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP}, reply[4];
+    if (nm_session_call(auth, data, caps, nullptr, reply, nullptr) != 0 || reply[0] != data[1])
+        return -1;
+    if (word)
+        *word = reply[2];
+    return (int64_t)reply[1];
+}
+
+static void watch_accounts(struct keyboard *kbd, struct nm_session *auth) {
+    kbd->auth = auth;
+    int64_t chan = nomad_ipc_channel_create(16);
+    int64_t notify = chan < 0 ? -1
+        : nomad_cap_mint((uint64_t)chan, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, 0);
+    if (notify < 0 || nm_waiter_watch(&kbd->waiter, (uint64_t)chan, 1, WAKE_ACCOUNTS) < 0 ||
+        auth_call(auth, NM_USERS_OP_WATCH, 0, (uint64_t)notify, nullptr) != NM_USERS_OK) {
+        nm_log("lwsyslogin: polling session status");
+        return;
+    }
+    kbd->accounts = (uint64_t)chan;
+}
+
+/* Whether the user's session was ended from outside (the account was
+ * locked, removed or given a new password). Checks on events and periodically if a wake was lost. */
+static bool session_ended(struct keyboard *kbd) {
+    uint64_t ticks = (uint64_t)nomad_time_now();
+    if (!(kbd->accounts && nm_drain(kbd->accounts) > 0) && ticks < kbd->next_session_check)
+        return false;
+    kbd->next_session_check = ticks + (uint64_t)nomad_time_freq() * 5;
+    return auth_call(kbd->auth, NM_AUTH_OP_SESSION_LIVE, kbd->session_id, NM_VOID_CAP, nullptr) == NM_AUTH_E_NO_SESSION;
+}
+
 static void forget_keys(struct keyboard *kbd) {
     struct key_event discarded[2 * KEY_BATCH];
     for (unsigned i = 0; i < 128 && poll_keys(kbd, discarded) > 0; ++i) {}
@@ -306,6 +348,7 @@ struct shell {
     const char *user;
     struct keyboard *kbd;
     bool logoff;
+    bool ended; /* logoff, because the account's session was ended */
 };
 
 static void shell_prompt(struct shell *s) {
@@ -360,6 +403,28 @@ static void child_env(struct shell *s, const char *envp[ENV_WORDS], char wd[NSH_
     envp[n] = nullptr;
 }
 
+/* The session ends under a running program: it goes first. */
+static void check_session(struct shell *s, int64_t pid) {
+    if (s->logoff || !session_ended(s->kbd))
+        return;
+    s->logoff = s->ended = true;
+    if (pid > 0)
+        (void)kill((pid_t)pid, SIGKILL);
+}
+
+/* Why a program did not start: nsh's exit status, -1 for "not found". */
+static int not_started(struct shell *s, const char *name, int64_t error) {
+    if (error == -2) /* ENOENT */
+        return -1;
+    if (error == -1) /* EPERM: the user's rights are the launch's ceiling */
+        pad_text(&s->pad, PAD_ERROR, "nsh: %s: denied, the account does not hold a service it needs", name);
+    else if (error == -8) /* ENOEXEC: no manifest fork (nomad.manifest), or a bad one */
+        pad_text(&s->pad, PAD_ERROR, "nsh: %s: not a program (no valid manifest)", name);
+    else
+        pad_text(&s->pad, PAD_ERROR, "nsh: %s: cannot start (error %d)", name, (int)-error);
+    return 126;
+}
+
 static int run_compat(struct shell *s, const char *path, char *const argv[]) {
     struct gfx_surface shell_surface = s->sc->back;
     uint32_t *pixels = malloc((size_t)shell_surface.width * (size_t)shell_surface.height * sizeof *pixels);
@@ -378,14 +443,14 @@ static int run_compat(struct shell *s, const char *path, char *const argv[]) {
     static char wd[NSH_PATH_MAX + 4], search[NSH_PATH_DIRS * (NSH_PATH_MAX + 1) + 8];
     const char *env[ENV_WORDS];
     child_env(s, env, wd, search, (const char *const[]){"TERM=linux", "HOME=/tmp", nullptr});
-    int64_t pid = sender < 0 ? -1 : nomad_spawn_terminal(path, argv, env, (uint64_t)sender);
+    int64_t pid = sender < 0 ? -12 : nomad_spawn_terminal(path, argv, env, (uint64_t)sender);
     if (pid < 0) {
         char error[32];
         snprintf(error, sizeof error, "lwsyslogin: spawn error=%d", (int)-pid);
         nm_log(error);
         lw_terminal_destroy(term);
         free(pixels);
-        return -1;
+        return not_started(s, argv[0], pid);
     }
     nm_log("lwsyslogin: child started");
     s->sc->back.base = pixels;
@@ -415,6 +480,7 @@ static int run_compat(struct shell *s, const char *path, char *const argv[]) {
                 lw_terminal_key(term, &key);
             }
         }
+        check_session(s, pid);
         if (nomad_waitpid_arm(pid, &status) != 0)
             break;
         if (n == 0)
@@ -439,6 +505,7 @@ static int run_compat(struct shell *s, const char *path, char *const argv[]) {
                 else if ((events[i].raw.usage >> 16) == 7 && events[i].raw.value == 1)
                     held = false;
             }
+            check_session(s, 0);
             if (n == 0)
                 wait_events(s->kbd, IDLE_MS);
         }
@@ -452,6 +519,19 @@ static int run_compat(struct shell *s, const char *path, char *const argv[]) {
     return code;
 }
 
+
+/* The input panel while a native program runs: who holds the console,
+ * or the program's question. Its name stands before the question, so a
+ * program cannot pass for the system asking. */
+static void program_panel(struct shell *s, const char *name, const char *question, const char *text, size_t n) {
+    char line[PAD_PROMPT_MAX + 48];
+    if (question)
+        snprintf(line, sizeof line, "[%.40s] %s", name, question);
+    else
+        snprintf(line, sizeof line, "running %.80s - Ctrl+C stops", name);
+    lw_draw_prompt_panel(&s->sc->back, line, text, n);
+    present(s->sc, lw_prompt_panel_top(&s->sc->back), s->sc->back.height);
+}
 
 /* A native program: its records go to the transcript through a pad
  * session (proto/pad.nidl), the shell's input line waits. Ctrl+C ends
@@ -467,32 +547,32 @@ static int run_native(struct shell *s, const char *path, char *const argv[]) {
     static char wd[NSH_PATH_MAX + 4], search[NSH_PATH_DIRS * (NSH_PATH_MAX + 1) + 8];
     const char *env[ENV_WORDS];
     child_env(s, env, wd, search, nullptr);
-    int64_t pid = sender < 0 ? -1 : nomad_spawn_pad(path, argv, env, (uint64_t)sender);
+    int64_t pid = sender < 0 ? -12 : nomad_spawn_pad(path, argv, env, (uint64_t)sender);
     if (pid < 0) {
         lw_padhost_destroy(host, &s->pad);
-        if (pid == -2) { /* ENOENT */
-            shell_present(s);
-            return -1;
-        }
-        if (pid == -8) /* ENOEXEC: no manifest fork (nomad.manifest), or a bad one */
-            pad_text(&s->pad, PAD_ERROR, "nsh: %s: not a program (no valid manifest)", argv[0]);
-        else
-            pad_text(&s->pad, PAD_ERROR, "nsh: %s: cannot start (error %d)", argv[0], (int)-pid);
+        int rc = not_started(s, argv[0], pid);
         shell_present(s);
-        return 126;
+        return rc;
     }
     /* The input panel shows who holds the console meanwhile: the
      * keyboard belongs to the program until it returns (keys typed now
      * are dropped, never replayed into the next command line). */
-    snprintf(s->prompt, sizeof s->prompt, "running %s - Ctrl+C stops", argv[0]);
-    lw_draw_prompt_panel(&s->sc->back, s->prompt, "", 0);
-    present(s->sc, lw_prompt_panel_top(&s->sc->back), s->sc->back.height);
+    program_panel(s, argv[0], nullptr, "", 0);
 
     int status = 0;
     bool interrupted = false;
+    /* The line the program asked for (pad_console_ask). */
+    char answer[NM_PAD_ANSWER_MAX + 1] = {0};
+    size_t answer_len = 0;
+    bool asked = false;
     for (;;) {
         lw_padhost_service(host, &s->pad);
         shell_present(s);
+        bool secret;
+        const char *question = lw_padhost_asking(host, &secret);
+        if (question && !asked)
+            program_panel(s, argv[0], question, "", 0);
+        asked = question != nullptr;
         struct key_event events[2 * KEY_BATCH];
         size_t n = poll_keys(s->kbd, events);
         for (size_t i = 0; i < n && !s->logoff; ++i) {
@@ -503,18 +583,37 @@ static int run_native(struct shell *s, const char *path, char *const argv[]) {
                 continue;
             }
             uint32_t cp;
-            if (lw_keys_feed(&s->kbd->keys, events[i].raw.usage, events[i].raw.value, &cp) == LW_K_CANCEL &&
-                !interrupted) {
+            enum lw_keycode key = lw_keys_feed(&s->kbd->keys, events[i].raw.usage, events[i].raw.value, &cp);
+            if (key == LW_K_CANCEL && !interrupted) {
                 interrupted = true;
                 (void)kill((pid_t)pid, SIGKILL);
             }
+            if (!question || interrupted)
+                continue;
+            bool done = key == LW_K_ENTER || key == LW_K_ESCAPE;
+            if (done) {
+                lw_padhost_answer(host, &s->pad, key == LW_K_ENTER ? answer : nullptr, answer_len);
+                asked = false;
+                question = nullptr;
+            } else if (key == LW_K_CHAR) {
+                (void)lw_text_append(answer, &answer_len, NM_PAD_ANSWER_MAX, cp);
+            } else if (key == LW_K_BACKSPACE) {
+                lw_text_erase(answer, &answer_len);
+            }
+            if (done || key == LW_K_KILL_LINE) {
+                memset_explicit(answer, 0, sizeof answer);
+                answer_len = 0;
+            }
+            program_panel(s, argv[0], question, secret ? "" : answer, secret ? 0 : answer_len);
         }
+        check_session(s, pid);
         if (nomad_waitpid_arm(pid, &status) != 0)
             break;
         if (n == 0)
             wait_events(s->kbd, IDLE_MS);
         heartbeat(s->sc);
     }
+    memset_explicit(answer, 0, sizeof answer);
     lw_padhost_destroy(host, &s->pad);
     if (interrupted)
         pad_text(&s->pad, PAD_DIM, "^C");
@@ -638,8 +737,80 @@ static int bind_mount(void *ctx, const char *source, const char *target) {
     return rc == 0 ? 0 : errno;
 }
 
-/* Returns when the user leaves the shell ("exit"). */
-static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user) {
+/* Keep the shell pixels private until this account proves its password. */
+static void lock_screen(struct shell *s) {
+    struct gfx_surface *back = &s->sc->back;
+    uint32_t *shell_pixels = back->base;
+    uint32_t *locked = calloc(back->pitch * (size_t)back->height, sizeof *locked);
+    if (!locked) {
+        s->logoff = true;
+        return;
+    }
+    back->base = locked;
+    struct lw_login form = {0};
+    strncpy(form.login, s->user, sizeof form.login - 1);
+    form.login_len = strlen(form.login);
+    strcpy(form.msg, "Screen locked. Enter your password to resume.");
+    form.field = LW_FIELD_PASSWORD;
+    forget_keys(s->kbd);
+    bool resume = false;
+    while (!resume && !s->logoff) {
+        struct lw_clock clock;
+        now(&clock);
+        lw_draw_screen(back, &form, &clock);
+        present(s->sc, 0, back->height);
+        struct key_event keys[2 * KEY_BATCH];
+        size_t count = poll_keys(s->kbd, keys);
+        check_session(s, 0);
+        if (!count && !s->logoff)
+            wait_events(s->kbd, IDLE_MS);
+        for (size_t i = 0; i < count && !resume && !s->logoff; ++i) {
+            if (keys[i].reserved) {
+                s->logoff = secure_attention(s->kbd, &keys[i].raw);
+                continue;
+            }
+            uint32_t cp;
+            switch (lw_keys_feed(&s->kbd->keys, keys[i].raw.usage, keys[i].raw.value, &cp)) {
+            case LW_K_CHAR:
+                lw_text_append(form.pass, &form.pass_len, LW_NEW_PASS_MAX, cp);
+                break;
+            case LW_K_BACKSPACE:
+                lw_text_erase(form.pass, &form.pass_len);
+                break;
+            case LW_K_ENTER: {
+                struct nm_users_user_edit proof = {0};
+                uint8_t frame[NM_USERS_USER_EDIT_LEN];
+                strncpy((char *)proof.actor, s->user, sizeof proof.actor - 1);
+                memcpy(proof.actor_password, form.pass, form.pass_len);
+                nm_users_user_edit_encode(&proof, frame, sizeof frame);
+                memset_explicit(&proof, 0, sizeof proof);
+                memset_explicit(form.pass, 0, sizeof form.pass);
+                form.pass_len = 0;
+                resume = nm_users_call(s->kbd->auth, NM_USERS_OP_PROOF, 0, 0, frame, sizeof frame,
+                                       SCRATCH_VA, nullptr) == NM_USERS_OK;
+                memset_explicit(frame, 0, sizeof frame);
+                if (resume && auth_call(s->kbd->auth, NM_AUTH_OP_SESSION_LIVE, s->kbd->session_id,
+                                        NM_VOID_CAP, nullptr) != 0)
+                    s->logoff = s->ended = true;
+                strcpy(form.msg, "Screen locked. Password refused.");
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+    lw_login_wipe(&form);
+    back->base = shell_pixels;
+    free(locked);
+    forget_keys(s->kbd);
+    if (!s->logoff)
+        present(s->sc, 0, back->height);
+}
+
+/* Returns when the user leaves the shell ("exit"); true when the
+ * account's session was ended instead. */
+static bool run_shell(struct screen *sc, struct keyboard *kbd, const char *user) {
     static struct shell s;
     s = (struct shell){.sc = sc, .user = user, .kbd = kbd};
     gfx_fill(&sc->back, (struct gfx_rect){0, 0, sc->back.width, sc->back.height}, 0x000000);
@@ -674,6 +845,11 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
     for (;;) {
         size_t n = poll_keys(kbd, ev);
         heartbeat(sc);
+        check_session(&s, 0);
+        if (s.logoff) {
+            free(work);
+            return s.ended;
+        }
         if (n == 0) {
             wait_events(kbd, IDLE_MS);
             heartbeat(sc);
@@ -693,7 +869,7 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
             if (ev[i].reserved) {
                 if (secure_attention(kbd, &ev[i].raw)) {
                     free(work);
-                    return;
+                    return false;
                 }
                 continue;
             }
@@ -727,12 +903,17 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
                 snprintf(echo, sizeof echo, "%s%s", s.prompt, s.line);
                 /* The input row becomes the echo record. */
                 lw_term_text(&s.term, PAD_DIM, echo);
-                nsh_line(&s.sh, s.line);
+                if (!strcmp(s.line, "lock")) {
+                    lock_screen(&s);
+                    i = n;
+                } else {
+                    nsh_line(&s.sh, s.line);
+                }
                 s.len = 0;
                 s.line[0] = 0;
                 if (s.sh.exit_requested || s.logoff) {
                     free(work);
-                    return;
+                    return s.ended;
                 }
                 changed = true;
                 break;
@@ -749,6 +930,106 @@ static void run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
 }
 
 /* --- The login ---------------------------------------------------------- */
+
+/* The change LOGON demanded: USER_PASSWORD with the old password as the
+ * proof. NM_USERS_OK, the server's refusal, or -1. */
+static int64_t change_password(struct nm_session *auth, const struct lw_login *l) {
+    uint64_t cursor = 0, reply[2];
+    struct nm_users_user_info info;
+    for (unsigned guard = 0;; guard++) {
+        uint8_t frame[NM_USERS_USER_INFO_LEN] = {0};
+        int64_t st = nm_users_call(auth, NM_USERS_OP_USER_LIST, cursor, 0, frame, sizeof frame, SCRATCH_VA, reply);
+        if (st != NM_USERS_OK)
+            return st;
+        if (!nm_users_user_info_decode(&info, frame, sizeof frame))
+            return -1;
+        if (strncmp((const char *)info.name, l->login, sizeof info.name) == 0)
+            break;
+        cursor = reply[0];
+        if (cursor == 0 || guard == 4096)
+            return NM_USERS_E_NO_USER;
+    }
+    struct nm_users_user_edit edit = {0};
+    uint8_t frame[NM_USERS_USER_EDIT_LEN];
+    int64_t st = NM_USERS_E_BAD_FIELD;
+    if (l->login_len < sizeof edit.actor && l->pass_len < sizeof edit.actor_password &&
+        l->fresh_len < sizeof edit.password) {
+        memcpy(edit.actor, l->login, l->login_len);
+        memcpy(edit.actor_password, l->pass, l->pass_len);
+        memcpy(edit.password, l->fresh, l->fresh_len);
+        nm_users_user_edit_encode(&edit, frame, sizeof frame);
+        st = nm_users_call(auth, NM_USERS_OP_USER_PASSWORD, info.uid, 0, frame, sizeof frame, SCRATCH_VA, reply);
+    }
+    memset_explicit(&edit, 0, sizeof edit);
+    memset_explicit(frame, 0, sizeof frame);
+    return st;
+}
+
+/* The credentials are complete: LOGON (after the password change when
+ * one was asked for), then the shell until the user leaves. `login`
+ * ends in the state the screen shows next. True when a shell ran. */
+static bool log_on(struct screen *sc, struct keyboard *kbd, struct lw_login *login, bool change) {
+    struct nm_session *auth = kbd->auth;
+    if (change) {
+        int64_t st = change_password(auth, login);
+        if (st == NM_USERS_E_WEAK_PASSWORD || st == NM_USERS_E_SAME_PASSWORD) {
+            lw_login_ask_new(login, st == NM_USERS_E_WEAK_PASSWORD ? "the new password is too short"
+                                                                   : "that is the old password, choose another");
+            return false;
+        }
+        if (st != NM_USERS_OK) {
+            nm_log("lwsyslogin: password change refused");
+            lw_login_result(login, false);
+            snprintf(login->msg, sizeof login->msg, "the password was not changed");
+            return false;
+        }
+        nm_log("lwsyslogin: password changed");
+        memset_explicit(login->pass, 0, sizeof login->pass);
+        memcpy(login->pass, login->fresh, login->fresh_len);
+        login->pass_len = login->fresh_len;
+    }
+    char user[LW_LOGIN_MAX + 1];
+    memcpy(user, login->login, login->login_len + 1);
+    uint64_t session = 0, fs_cap = NM_VOID_CAP;
+    int64_t status = nm_auth_logon_fs(auth, login->login, login->pass, login->pass_len, SCRATCH_VA, &session, &fs_cap);
+    if (status == NM_AUTH_E_MUST_CHANGE && !change) {
+        nm_log("lwsyslogin: the password must be changed");
+        lw_login_ask_new(login, "your password has expired: choose a new one");
+        return false;
+    }
+    lw_login_wipe(login);
+    nm_log(status == 0 ? "lwsyslogin: logon ok" : "lwsyslogin: logon refused");
+    lw_login_result(login, status == 0);
+    bool ran = false, ended = false;
+    if (status == 0) {
+        /* The shell runs as the user or not at all: on this console's
+         * own file session it would see, and start, what the system may. */
+        if (kbd->accounts)
+            (void)nm_drain(kbd->accounts);
+        kbd->session_id = session;
+        if (fs_cap == NM_VOID_CAP || nomad_set_fs_session(fs_cap) != 0 ||
+            auth_call(auth, NM_AUTH_OP_SESSION_LIVE, session, NM_VOID_CAP, nullptr) != 0) {
+            nm_log("lwsyslogin: no file session for the user");
+            snprintf(login->msg, sizeof login->msg, "the file system is not ready for this account, try again");
+        } else {
+            ended = run_shell(sc, kbd, user);
+            ran = true;
+        }
+        (void)nomad_set_fs_session(0);
+        (void)auth_call(auth, NM_AUTH_OP_LOGOFF, session, NM_VOID_CAP, nullptr);
+    }
+    if (fs_cap != NM_VOID_CAP)
+        nomad_cap_destroy(fs_cap);
+    if (ran) {
+        forget_keys(kbd);
+        lw_login_init(login);
+        if (ended) {
+            nm_log("lwsyslogin: the session was ended");
+            snprintf(login->msg, sizeof login->msg, "your session was ended (usr logoff or an account change)");
+        }
+    }
+    return ran;
+}
 
 int main(void) {
     static struct screen sc;
@@ -794,6 +1075,7 @@ int main(void) {
     static struct nm_session auth;
     if (!auth_e || nm_session_open(&auth, auth_e->handle, SESSION_VA + 0x10000) != 0)
         die("lwsyslogin: no auth session");
+    watch_accounts(&kbd, &auth);
     nm_log("lwsyslogin: seat0 + auth up");
     (void)mkdir("/tmp/nethack", 0700);
     (void)mkdir("/tmp/nethack/save", 0700);
@@ -850,41 +1132,14 @@ int main(void) {
             if (act == LW_NONE)
                 continue;
             redraw = true;
-            if (act != LW_SUBMIT)
+            if (act != LW_SUBMIT && act != LW_CHANGE)
                 continue;
             /* Show "busy" before the call. */
             lw_draw_screen(&sc.back, &login, &c);
             login_log(&sc.back);
             present(&sc, 0, sc.back.height);
-            char user[LW_LOGIN_MAX + 1];
-            memcpy(user, login.login, login.login_len + 1);
-            uint64_t session = 0;
-            uint64_t user_fs_cap = NM_VOID_CAP;
-            int64_t status = nm_auth_logon_fs(&auth, login.login, login.pass, login.pass_len, SCRATCH_VA, &session, &user_fs_cap);
-            lw_login_wipe(&login);
-            bool ok = status == 0;
-            nm_log(ok ? "lwsyslogin: logon ok" : "lwsyslogin: logon refused");
-            lw_login_result(&login, ok);
-            if (ok) {
-                if (user_fs_cap != NM_VOID_CAP) {
-                    if (nomad_set_fs_session(user_fs_cap) != 0)
-                        nm_log("lwsyslogin: user fs session switch failed");
-                }
-                run_shell(&sc, &kbd, user);
-                if (user_fs_cap != NM_VOID_CAP) {
-                    (void)nomad_set_fs_session(0);
-                    nomad_cap_destroy(user_fs_cap);
-                }
-                forget_keys(&kbd);
+            if (log_on(&sc, &kbd, &login, act == LW_CHANGE))
                 i = n;
-                /* LOGOFF: [op 3, tag, session, 0]. */
-                uint64_t data[4] = {3, 4, session, 0}, caps[4] = {NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP},
-                         reply[4];
-                (void)nm_session_call(&auth, data, caps, nullptr, reply, nullptr);
-                lw_login_init(&login);
-            } else if (user_fs_cap != NM_VOID_CAP) {
-                nomad_cap_destroy(user_fs_cap);
-            }
             now(&c);
         }
         if (redraw) {

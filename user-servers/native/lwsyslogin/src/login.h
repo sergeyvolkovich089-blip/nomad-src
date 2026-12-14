@@ -16,6 +16,7 @@
 #ifndef LWSYSLOGIN_LOGIN_H
 #define LWSYSLOGIN_LOGIN_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -24,6 +25,7 @@ struct pad_sink;
 
 #define LW_LOGIN_MAX 64
 #define LW_PASS_MAX 64 /* srv-auth CRED_MAX */
+#define LW_NEW_PASS_MAX 63 /* the user plane's field less its NUL */
 #define LW_MSG_MAX 80
 
 /* Wall-clock time for the header line, local time. */
@@ -38,7 +40,9 @@ void lw_format_stamp(char *buf, size_t n, const struct lw_clock *c);
 enum lw_field {
     LW_FIELD_LOGIN,
     LW_FIELD_PASSWORD,
-    LW_FIELD_BUSY, /* credentials submitted; keys are ignored */
+    LW_FIELD_NEW,    /* the account must choose a new password */
+    LW_FIELD_REPEAT, /* the same, typed again */
+    LW_FIELD_BUSY,   /* credentials submitted; keys are ignored */
 };
 
 /* What the last key did; the plain renderer prints from it. */
@@ -49,7 +53,9 @@ enum lw_event {
     LW_EV_TO_PASSWORD,  /* Enter on the login */
     LW_EV_TO_LOGIN,     /* Backspace on an empty password */
     LW_EV_RESET,        /* Escape: both fields cleared */
-    LW_EV_SUBMIT,       /* Enter on the password */
+    LW_EV_SUBMIT,       /* Enter on the password (or on the repeat) */
+    LW_EV_TO_NEW,       /* the new password (again): l->msg says why */
+    LW_EV_TO_REPEAT,    /* Enter on the new password */
 };
 
 struct lw_login {
@@ -58,6 +64,10 @@ struct lw_login {
     size_t login_len, pass_len;
     char login[LW_LOGIN_MAX + 1];
     char pass[LW_PASS_MAX + 1];
+    /* The password change the server asked for: `pass` stays the old. */
+    bool change;
+    size_t fresh_len, again_len;
+    char fresh[LW_NEW_PASS_MAX + 1], again[LW_NEW_PASS_MAX + 1];
     char msg[LW_MSG_MAX]; /* shown above the frame; empty for none */
     unsigned failures;
 };
@@ -74,6 +84,7 @@ enum lw_action {
     LW_REDRAW, /* the screen changed */
     LW_ECHO,   /* plain mode: one visible character was added */
     LW_SUBMIT, /* login and pass are complete: call LOGON */
+    LW_CHANGE, /* fresh is complete: USER_PASSWORD, then LOGON with it */
 };
 
 void lw_login_init(struct lw_login *l);
@@ -82,8 +93,18 @@ void lw_login_init(struct lw_login *l);
  * printable characters and no spaces. */
 enum lw_action lw_login_key(struct lw_login *l, enum lw_key key, uint32_t cp);
 
+/* LOGON said the account must change its password (or the new one was
+ * refused): asks for it under `why`. The login and the old password
+ * stay for USER_PASSWORD. */
+void lw_login_ask_new(struct lw_login *l, const char *why);
+
+/* Adds a code point to a NUL-terminated line of `*len` bytes (at most
+ * `cap` without the NUL), or drops the last one. */
+bool lw_text_append(char *buf, size_t *len, size_t cap, uint32_t cp);
+void lw_text_erase(char *buf, size_t *len);
+
 /* After LW_SUBMIT the caller has copied the credentials out; this wipes
- * the password. Then call lw_login_result with LOGON's answer. */
+ * the passwords. Then call lw_login_result with LOGON's answer. */
 void lw_login_wipe(struct lw_login *l);
 
 /* ok: the session starts (the state resets for the next login).

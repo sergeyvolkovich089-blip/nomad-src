@@ -102,6 +102,29 @@ extern "C" {
  */
 #define NM_PAD_KIND_END UINT64_C(0x5)
 /*
+ * A question: `arg` is ASK_*, the payload the prompt (UTF-8 without
+ * NUL). The console shows it on its input line, next to the program's
+ * name, and publishes the line in the answer area: the bytes at
+ * ANSWER_OFFSET, then `answer` in the ring header. One question at a
+ * time, and none inside a table.
+ */
+#define NM_PAD_KIND_ASK UINT64_C(0x6)
+/*
+ * `KIND_ASK`'s arg: the line is typed visibly, or not shown at all.
+ */
+#define NM_PAD_ASK_LINE UINT64_C(0x0)
+#define NM_PAD_ASK_SECRET UINT64_C(0x1)
+/*
+ * The answer area, in the ring frame's header page. The client wipes
+ * it once it copied the answer out.
+ */
+#define NM_PAD_ANSWER_OFFSET UINT64_C(0x800)
+#define NM_PAD_ANSWER_MAX UINT64_C(0xff)
+/*
+ * `RingHeader.answer`: the user gave none (Escape).
+ */
+#define NM_PAD_ANSWER_NONE UINT64_C(0xffffffff)
+/*
  * Styles (`KIND_TEXT`'s arg); the provider's palette colors them.
  */
 #define NM_PAD_STYLE_NORMAL UINT64_C(0x0)
@@ -175,6 +198,7 @@ static inline bool nm_pad_known_opcode(uint64_t opcode) {
  * [32..36] kick_pending
  * [36..40] closed
  * [40..44] room_wanted
+ * [44..48] answer
  */
 #define NM_PAD_RING_HEADER_LEN 64u
 struct nm_pad_ring_header {
@@ -203,6 +227,12 @@ struct nm_pad_ring_header {
      * sends ROOM_WORD.
      */
     uint32_t room_wanted;
+    /*
+     * The answer to KIND_ASK: 0 while there is none, else its length
+     * plus 1, or ANSWER_NONE. The provider sets it and sends ROOM_WORD;
+     * the client takes it back to 0.
+     */
+    uint32_t answer;
 };
 
 /* The bytes `v` encodes to; 0 when a count is out of range. */
@@ -224,6 +254,7 @@ static inline size_t nm_pad_ring_header_encode(const struct nm_pad_ring_header *
     nm_put_le(out + 32, (uint64_t)v->kick_pending, 4);
     nm_put_le(out + 36, (uint64_t)v->closed, 4);
     nm_put_le(out + 40, (uint64_t)v->room_wanted, 4);
+    nm_put_le(out + 44, (uint64_t)v->answer, 4);
     return len;
 }
 
@@ -246,6 +277,8 @@ static inline bool nm_pad_ring_header_decode(struct nm_pad_ring_header *v, const
     v->closed = (uint32_t)nm_get_le(in + 36, 4);
     if (len < 44) return false;
     v->room_wanted = (uint32_t)nm_get_le(in + 40, 4);
+    if (len < 48) return false;
+    v->answer = (uint32_t)nm_get_le(in + 44, 4);
     return true;
 }
 

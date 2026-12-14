@@ -303,7 +303,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     };
     let plane = Rc::new(RefCell::new(Plane::new(
         store_io,
-        Env { now: unix_now, random: fill_random },
+        Env { now: unix_now, uptime, random: fill_random },
         seeds,
         read_only,
     )));
@@ -647,6 +647,12 @@ impl StoreIo for UserStore {
     fn sync(&mut self) -> Result<(), ()> {
         self.0.borrow_mut().as_mut().ok_or(())?.sync()
     }
+    fn load_log(&mut self) -> Result<Vec<u8>, ()> {
+        self.0.borrow_mut().as_mut().ok_or(())?.load_log()
+    }
+    fn write_log(&mut self, offset: u64, bytes: &[u8]) -> Result<(), ()> {
+        self.0.borrow_mut().as_mut().ok_or(())?.write_log(offset, bytes)
+    }
 }
 
 /// Per-user FS sessions managed by srv-auth on LOGON / LOGOFF.
@@ -661,7 +667,7 @@ impl FsSessionSeam for UserFsSessions {
         let fs = guard.as_mut()?;
         // Best-effort: `/` may be read-only on boot images without a writable root volume.
         let _ = fs.ensure_home(name, uid);
-        let cap = fs.open_user_session(uid).ok()?;
+        let cap = fs.open_user_session(uid, session_id).ok()?;
         self.active.push((session_id, cap));
         nomad::log::log(b"auth: user fs session opened");
         Some(cap.0 as u64)
@@ -686,6 +692,13 @@ impl FsSessionSeam for UserFsSessions {
 }
 
 /// Unix seconds (0 until srv-timer has read the RTC).
+fn uptime() -> u64 {
+    match (nomad::time::time_boot(), nomad::time::time_freq()) {
+        (SysResult::Ok(ticks), SysResult::Ok(hz)) if hz != 0 => (ticks / hz) as u64,
+        _ => 0,
+    }
+}
+
 fn unix_now() -> u64 {
     match nomad::time::time_realtime() {
         SysResult::Ok(ns) => ns as u64 / 1_000_000_000,

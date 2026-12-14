@@ -114,6 +114,8 @@ pub struct ClientSession {
     own_door: bool,
     reply: CapHandle,
     seq: u64,
+    /// The server said BYE: no call on this session gets an answer.
+    closed: bool,
 }
 
 impl ClientSession {
@@ -311,6 +313,7 @@ impl ClientSession {
             own_door,
             reply,
             seq: 0,
+            closed: false,
         };
         // The ring on the connection's own sender (COPY — the server
         // maps it, the client keeps ownership and frees it at drop).
@@ -365,6 +368,9 @@ impl ClientSession {
         reply_caps: &mut [CapHandle; 4],
         mut progress: Option<&mut dyn FnMut() -> Result<(), SessionError>>,
     ) -> Result<u64, SessionError> {
+        if self.closed {
+            return Err(SessionError::Closed);
+        }
         // Compact non-VOID_CAP handles so the cap train matches `[0..k]`.
         let mut packed = [CapHandle(wire::VOID_CAP as usize); 4];
         let mut k = 0usize;
@@ -423,6 +429,10 @@ impl ClientSession {
             value = receive_reply(self.reply, &mut capbuf, &mut progress)?;
         }
         let (kind, kreply, _seq, aux) = wire::doorbell_split(value as u64);
+        if kind == wire::door::BYE {
+            self.closed = true;
+            return Err(SessionError::Closed);
+        }
         if kind != wire::door::DONE {
             return Err(SessionError::Protocol);
         }
@@ -469,6 +479,9 @@ impl ClientSession {
     }
 
     fn send_inner(&mut self, msg: &MsgRegs, caps: &[CapHandle; 4], nonblocking: bool) -> Result<(), SessionError> {
+        if self.closed {
+            return Err(SessionError::Closed);
+        }
         let mut packed = [CapHandle(wire::VOID_CAP as usize); 4];
         let mut k = 0usize;
         for &c in caps.iter() {
@@ -593,6 +606,20 @@ fn check(res: SysResult) -> Result<usize, SessionError> {
 // The server half
 // ---------------------------------------------------------------------------
 
+/// A request or notification whose cap train is still arriving: the
+/// `REQ`/`NOTIFY` word and the caps so far. It waits in its own
+/// connection's row, so a client that announces caps and never sends
+/// them holds up nobody else.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Train {
+    pub kind: u64,
+    pub seq: u64,
+    pub aux: u64,
+    pub want: usize,
+    pub have: usize,
+    pub caps: [u64; 4],
+}
+
 /// One connected client, as the server sees it: the mapped ring, the
 /// reply lane, and the identity the connection speaks for.
 #[derive(Clone, Copy)]
@@ -605,6 +632,8 @@ pub struct ServerSession {
     /// under): the handler's `badge` — policy keys on it, never on the
     /// connection's own badge.
     pub principal: u64,
+    /// The message whose cap train is still arriving.
+    pub(crate) train: Option<Train>,
 }
 
 /// The server's connection table, keyed by the connection's badge (the
@@ -655,6 +684,13 @@ impl SessionTable {
             .slots()
             .iter()
             .find_map(|s| s.filter(|(b, _)| *b == badge).map(|(_, sess)| sess))
+    }
+
+    /// Sets (or clears) the connection's unfinished cap train.
+    pub(crate) fn set_train(&mut self, badge: u64, train: Option<Train>) {
+        if let Some((_, s)) = self.sessions.slots_mut().iter_mut().flatten().find(|(b, _)| *b == badge) {
+            s.train = train;
+        }
     }
 
     /// Drops a connection (a BYE or a dead client).
@@ -708,6 +744,7 @@ mod tests {
             ring_va: 0x1000,
             reply_sender: CapHandle(7),
             principal: 0x77,
+            train: None,
         };
         assert!(t.put(0xA, sess));
         assert!(t.put(0xB, sess));
@@ -720,6 +757,7 @@ mod tests {
             ring_va: 0x2000,
             reply_sender: CapHandle(8),
             principal: 0x78,
+            train: None,
         };
         assert!(t.put(0xA, sess2));
         assert_eq!(t.len(), 2);

@@ -11,12 +11,12 @@ use usb_if::{
     err::USBError,
     host::{
         ControlSetup,
-        hub::{HubDescriptor, PortFeature, PortStatus, PortStatusChange, Speed},
+        hub::{PortFeature, Speed},
     },
     transfer::{Recipient, Request, RequestType},
 };
 
-use super::{HubOp, PortEvent};
+use super::{HubOp, MAX_PORT_ATTEMPTS, PortEvent};
 use crate::{
     Device, InterfaceSession,
     backend::kmod::hub::{HubInfo, PortChangeInfo},
@@ -33,6 +33,77 @@ const HUB_DEBOUNCE_STEP: u64 = 25;
 
 /// 防抖动稳定时间 (100ms)
 const HUB_DEBOUNCE_STABLE: u64 = 100;
+
+/// The longest port reset, and how often its end is checked, ms.
+const HUB_RESET_TIMEOUT: u64 = 800;
+const HUB_RESET_STEP: u64 = 10;
+
+// Nomad patch: wPortChange bits (USB 2.0 table 11-22, USB 3.2 table 10-14)
+// and the features that clear them.
+const C_PORT_CONNECTION: u16 = 1 << 0;
+const C_PORT_RESET: u16 = 1 << 4;
+const C_PORT_BH_RESET: u16 = 1 << 5;
+/// SetPortFeature(BH_PORT_RESET): a SuperSpeed warm reset.
+const PORT_BH_RESET: u16 = 28;
+const USB2_CHANGE_FEATURES: &[(u16, u16)] = &[
+    (C_PORT_CONNECTION, PortFeature::CConnection as u16),
+    (1 << 1, PortFeature::CEnable as u16),
+    (1 << 2, PortFeature::CSuspend as u16),
+    (1 << 3, PortFeature::COverCurrent as u16),
+    (C_PORT_RESET, PortFeature::CReset as u16),
+];
+const SS_CHANGE_FEATURES: &[(u16, u16)] = &[
+    (C_PORT_CONNECTION, PortFeature::CConnection as u16),
+    (1 << 3, PortFeature::COverCurrent as u16),
+    (C_PORT_RESET, PortFeature::CReset as u16),
+    (C_PORT_BH_RESET, 29),
+    (1 << 6, 25), // link state
+    (1 << 7, 26), // config error
+];
+
+/// A port's status, from either layout of wPortStatus (nomad patch:
+/// SuperSpeed hubs keep the link state in bits 5-8, the power in bit 9
+/// and the speed in bits 10-12; read as USB 2, every device looked low
+/// speed).
+#[derive(Clone, Copy, Debug)]
+struct PortView {
+    connected: bool,
+    enabled: bool,
+    resetting: bool,
+    speed: Speed,
+    /// SS.Inactive or Compliance: only a warm reset revives the link.
+    link_dead: bool,
+    change: u16,
+}
+
+impl PortView {
+    fn parse(superspeed: bool, status: u16, change: u16) -> Self {
+        let link_state = (status >> 5) & 0xf;
+        Self {
+            connected: status & 0x0001 != 0,
+            enabled: status & 0x0002 != 0,
+            resetting: status & 0x0010 != 0,
+            speed: if superspeed {
+                Speed::SuperSpeed
+            } else {
+                Speed::from_usb2_hub_status(status)
+            },
+            link_dead: superspeed && matches!(link_state, 6 | 10),
+            change,
+        }
+    }
+
+    fn changed(&self, bit: u16) -> bool {
+        self.change & bit != 0
+    }
+}
+
+/// The fields of a hub descriptor that the driver uses.
+struct HubDescriptor {
+    num_ports: u8,
+    characteristics: u16,
+    power_good: Duration,
+}
 
 // Hub Device descriptor
 // USB Hub class device protocols
@@ -64,8 +135,6 @@ struct Inner {
 
     pub interface_session: Option<InterfaceSession>,
 
-    pub descriptor: HubDescriptor,
-
     pub parent_hub_slot_id: u8,
 
     /// Root Hub 端口 ID（如果这是外部 Hub）
@@ -89,6 +158,16 @@ impl HubOp for HubDevice {
 
     fn changed_ports<'a>(&'a mut self) -> BoxFuture<'a, Result<Vec<PortEvent>, USBError>> {
         self.changed_ports().boxed()
+    }
+
+    fn start_pass(&mut self) {
+        for port in &mut self.data.ports {
+            port.skip = false;
+        }
+    }
+
+    fn fail_port(&mut self, port_id: u8) -> BoxFuture<'_, ()> {
+        self.fail_port(port_id).boxed()
     }
 
     fn disconnect(&mut self) -> BoxFuture<'_, Result<(), USBError>> {
@@ -153,7 +232,6 @@ impl HubDevice {
                 ports: vec![],
                 dev,
                 interface_session: None,
-                descriptor: unsafe { core::mem::zeroed() },
                 parent_hub_slot_id,
                 root_port_id,
             }),
@@ -161,64 +239,71 @@ impl HubDevice {
         })
     }
 
+    /// Disconnects, and at most one new device: every device answers at
+    /// address 0 after its port's reset, so the caller gives each one its
+    /// address before the next port is reset (nomad patch). Call again
+    /// while a device is reported.
     pub async fn changed_ports(&mut self) -> Result<Vec<PortEvent>, USBError> {
-        let mut changed_ports = vec![];
-
-        // 收集所有端口号，避免借用冲突
-
-        for port_idx in 0..self.data.num_ports {
-            let port_id = port_idx + 1;
-            let (status, change) = self.get_port_status(port_id).await?;
-
-            debug!("Port {} status: {:?}", port_id, status);
-
-            if change.connection_changed {
-                info!("Port {} connection changed: {}", port_id, status.connected);
-                // 清除连接变化标志
-                self.clear_port_feature(port_id, PortFeature::CConnection)
-                    .await?;
+        let mut events = vec![];
+        for index in 0..self.data.ports.len() {
+            let port_id = self.data.ports[index].id;
+            let status = match self.read_port(port_id).await {
+                Ok(status) => status,
+                // What was seen so far must not be lost; the error comes
+                // back with the next pass.
+                Err(_) if !events.is_empty() => return Ok(events),
+                Err(error) => return Err(error),
+            };
+            let port = &mut self.data.ports[index];
+            let replugged = status.changed(C_PORT_CONNECTION);
+            if replugged {
+                port.attempts = 0;
+                port.skip = false;
             }
-
-            if !status.connected && self.data.ports[port_idx as usize].state == PortState::Probed {
-                self.data.ports[port_idx as usize].state = PortState::Uninit;
-                changed_ports.push(PortEvent::Disconnected { port_id });
+            if port.state == PortState::Probed {
+                if status.connected && status.enabled && !replugged {
+                    continue;
+                }
+                info!("Port {port_id}: device left (connected={})", status.connected);
+                port.state = PortState::Uninit;
+                events.push(PortEvent::Disconnected { port_id });
+            }
+            if !(status.connected || status.link_dead)
+                || port.skip
+                || port.attempts >= MAX_PORT_ATTEMPTS
+            {
                 continue;
             }
-
-            if status.connected && self.data.ports[port_idx as usize].state == PortState::Uninit {
-                info!(
-                    "Port {} connection changed: connected={}, enabled={}",
-                    port_id, status.connected, status.enabled
-                );
-
-                // 执行端口验证流程（参考 xHCI Root Hub）
-                let validation_result = self.handle_port_connection(port_id, &status).await?;
-
-                self.data.ports[port_idx as usize].state = PortState::Probed;
-
-                changed_ports.push(PortEvent::Connected(validation_result));
-            }
-
-            if change.enabled_changed {
-                info!("Port {} enabled changed: {}", port_id, status.enabled);
-                self.clear_port_feature(port_id, PortFeature::CEnable)
-                    .await?;
-                if let Some(port) = self.data.ports.iter_mut().find(|p| p.id == port_id) {
-                    port.status = status;
+            port.attempts += 1;
+            match self.handle_port_connection(port_id, &status).await {
+                Ok(info) => {
+                    self.data.ports[index].state = PortState::Probed;
+                    events.push(PortEvent::Connected(info));
+                    return Ok(events);
                 }
-            }
-
-            if change.reset_complete {
-                debug!("Port {} reset complete", port_id);
-                self.clear_port_feature(port_id, PortFeature::CReset)
-                    .await?;
-                if let Some(port) = self.data.ports.iter_mut().find(|p| p.id == port_id) {
-                    port.status = status;
+                Err(error) => {
+                    warn!("Port {port_id}: no usable device: {error}");
+                    self.fail_port(port_id).await;
                 }
             }
         }
+        Ok(events)
+    }
 
-        Ok(changed_ports)
+    /// Takes the port's device off the bus until the next pass.
+    async fn fail_port(&mut self, port_id: u8) {
+        // A device left enabled without an address would answer in place
+        // of the next one. (SuperSpeed packets are routed: no conflict,
+        // and no such request.)
+        if !self.is_superspeed()
+            && let Err(error) = self.clear_port_feature(port_id, PortFeature::Enable as u16).await
+        {
+            warn!("Port {port_id} not disabled: {error}");
+        }
+        if let Some(port) = self.data.ports.iter_mut().find(|port| port.id == port_id) {
+            port.state = PortState::Uninit;
+            port.skip = true;
+        }
     }
 
     pub fn is_superspeed(&self) -> bool {
@@ -235,25 +320,25 @@ impl HubDevice {
             self.settings.config_value, self.settings.interface_number, self.settings.alt_setting
         );
 
-        let descriptor = self.get_hub_descriptor().await?;
-
-        self.data.descriptor = descriptor;
-
-        if self.hub_descriptor().bNbrPorts == 0 {
-            return Err(USBError::from("Hub has zero ports"));
+        // The route string has five tiers (nomad patch: an error, not an
+        // assertion).
+        if info.hub_depth >= 5 {
+            return Err(USBError::from("too many hubs in a chain"));
         }
-        self.data.num_ports = self.hub_descriptor().bNbrPorts;
+        let descriptor = self.get_hub_descriptor().await?;
+        self.data.num_ports = descriptor.num_ports;
 
         // 解析 Hub 特性和配置参数（参考 U-Boot usb_hub_configure）
-        let characteristics = self.data.descriptor.hub_characteristics();
+        let characteristics = descriptor.characteristics;
 
         // 解析 TT 思考时间（Bits[6:5]，参考 USB 2.0 规范）
         let ttt_bits = (characteristics >> 5) & 0x03;
         info.tt.think_time_ns = match ttt_bits {
-            0 => 0,       // No TT
-            1 => 666,     // 8 FS bit times
-            2 => 666 * 2, // 16 FS bit times
-            3 => 666 * 3, // 24 FS bit times
+            // Nomad patch: USB 2.0 table 11-13 counts from 8 bit times.
+            0 => 666,     // 8 FS bit times
+            1 => 666 * 2, // 16 FS bit times
+            2 => 666 * 3, // 24 FS bit times
+            3 => 666 * 4, // 32 FS bit times
             _ => unreachable!(),
         };
 
@@ -275,7 +360,7 @@ impl HubDevice {
             HUB_PR_HS_MULTI_TT => {
                 info.speed = Speed::High;
                 debug!("Hub is High Speed with Multiple TTs");
-                match self.data.dev.claim_interface(0, 1).await {
+                match self.data.dev.claim_interface(self.settings.interface_number, 1).await {
                     Ok(session) => {
                         self.data.interface_session = Some(session);
                         debug!("TT per port");
@@ -328,12 +413,6 @@ impl HubDevice {
         self.data.dev.update_hub(params).await?;
 
         if info.hub_depth > -1 && self.is_superspeed() {
-            assert!(
-                info.hub_depth < 5,
-                "Hub depth too large: {}",
-                info.hub_depth
-            );
-
             // 外部 SuperSpeed Hub 需要设置 Hub 深度
             self.set_hub_depth(info.hub_depth as _).await?;
             debug!("Set hub depth to {}", info.hub_depth);
@@ -343,7 +422,7 @@ impl HubDevice {
         // 初始化所有端口为 Disconnected 状态
         self.data.ports = (1..=self.data.num_ports).map(Port::new).collect();
 
-        self.hub_power_on().await?;
+        self.hub_power_on(descriptor.power_good).await?;
 
         // 标记 Hub 为运行状态
         self.data.state = HubState::Running;
@@ -369,37 +448,18 @@ impl HubDevice {
         Ok(())
     }
 
-    fn hub_descriptor(&self) -> &HubDescriptor {
-        &self.data.descriptor
-    }
-
-    /// 获取 Hub 描述符（参考 Linux 内核实现）
+    /// The hub descriptor (nomad patch: read once at full size and parsed
+    /// by field; the copy through a packed struct read past the buffer).
     async fn get_hub_descriptor(&mut self) -> Result<HubDescriptor, USBError> {
-        let mut buff = vec![0u8; 4]; // Hub 描述符最小长度
-        self.read_hub_descriptor_raw(&mut buff).await?;
-        let desc_len = buff[0] as usize;
-        trace!("Hub descriptor length from initial read: {}", desc_len);
-
-        let mut full_buff = vec![0u8; desc_len];
-
-        self.read_hub_descriptor_raw(&mut full_buff).await?;
-
-        let desc = unsafe { (full_buff.as_ptr() as *const HubDescriptor).read_unaligned() };
-        Ok(desc)
-    }
-
-    async fn read_hub_descriptor_raw(&mut self, buff: &mut [u8]) -> Result<(), USBError> {
-        const DT_SS_HUB: u16 = 0x0a;
-        const DT_HUB: u16 = 0x9;
-        const TYPE_CLASS: u16 = 1 << 5;
-
-        let dtype = if self.is_superspeed() {
-            DT_SS_HUB
+        const DT_HUB: u16 = 0x29;
+        const DT_SS_HUB: u16 = 0x2a;
+        let (kind, size) = if self.is_superspeed() {
+            (DT_SS_HUB, 12)
         } else {
-            DT_HUB
-        } | TYPE_CLASS;
-
-        let n = self
+            (DT_HUB, 7 + 2 * 32)
+        };
+        let mut data = vec![0u8; size];
+        let length = self
             .data
             .dev
             .ctrl_ep_mut()
@@ -408,24 +468,30 @@ impl HubDevice {
                     request_type: RequestType::Class,
                     recipient: Recipient::Device,
                     request: Request::GetDescriptor,
-                    value: dtype << 8,
+                    value: kind << 8,
                     index: 0,
                 },
-                buff,
+                &mut data,
             )
             .await?;
-        trace!("Hub raw descriptor read {n} bytes");
-
-        Ok(())
+        if length < 7 || u16::from(data[1]) != kind || data[2] == 0 {
+            return Err(USBError::from("invalid hub descriptor"));
+        }
+        Ok(HubDescriptor {
+            num_ports: data[2],
+            characteristics: u16::from_le_bytes([data[3], data[4]]),
+            power_good: Duration::from_millis(u64::from(data[5]) * 2),
+        })
     }
 
-    async fn hub_power_on(&mut self) -> Result<(), USBError> {
+    async fn hub_power_on(&mut self, power_good: Duration) -> Result<(), USBError> {
         for port_id in 1..=self.data.num_ports {
-            self.set_port_feature(port_id, PortFeature::Power).await?;
+            self.set_port_feature(port_id, PortFeature::Power as u16).await?;
             debug!("Powered on port {}", port_id);
         }
 
-        self.kernel.delay(Duration::from_millis(100));
+        self.kernel
+            .delay(power_good.max(Duration::from_millis(100)));
         Ok(())
     }
 
@@ -455,16 +521,11 @@ impl HubDevice {
 
     // ========== 端口状态获取方法 ==========
 
-    /// 获取端口状态 (参照 Linux usb_hub_port_status)
-    ///
-    /// 返回: (端口状态, 状态变化标志)
-    async fn get_port_status(
-        &mut self,
-        port_id: u8,
-    ) -> Result<(PortStatus, PortStatusChange), USBError> {
-        let mut buffer = vec![0u8; 4]; // wPortStatus (2字节) + wPortChange (2字节)
-
-        self.data
+    /// GET_STATUS of a port.
+    async fn get_port_status(&mut self, port_id: u8) -> Result<PortView, USBError> {
+        let mut buffer = vec![0u8; 4];
+        let length = self
+            .data
             .dev
             .ctrl_ep_mut()
             .control_in(
@@ -478,60 +539,36 @@ impl HubDevice {
                 &mut buffer,
             )
             .await?;
-
-        // 解析端口状态和变化
-        let status_raw = u16::from_le_bytes([buffer[0], buffer[1]]);
-        let change_raw = u16::from_le_bytes([buffer[2], buffer[3]]);
-
-        trace!(
-            "Port {} raw status: 0x{:04x}, change: 0x{:04x}",
-            port_id, status_raw, change_raw
-        );
-
-        Ok((
-            self.parse_port_status(status_raw),
-            self.parse_port_change(change_raw),
-        ))
+        if length < buffer.len() {
+            return Err(USBError::from("short port status"));
+        }
+        let status = u16::from_le_bytes([buffer[0], buffer[1]]);
+        let change = u16::from_le_bytes([buffer[2], buffer[3]]);
+        trace!("Port {port_id} raw status: 0x{status:04x}, change: 0x{change:04x}");
+        Ok(PortView::parse(self.is_superspeed(), status, change))
     }
 
-    /// 解析端口状态原始数据
-    fn parse_port_status(&self, raw: u16) -> PortStatus {
-        PortStatus {
-            connected: (raw & 0x0001) != 0,
-            enabled: (raw & 0x0002) != 0,
-            suspended: (raw & 0x0004) != 0,
-            over_current: (raw & 0x0008) != 0,
-            resetting: (raw & 0x0010) != 0,
-            powered: (raw & 0x0100) != 0,
-            low_speed: (raw & 0x0200) != 0,
-            high_speed: (raw & 0x0400) != 0,
-            speed: Speed::from_usb2_hub_status(raw),
-            change: PortStatusChange {
-                connection_changed: false,
-                enabled_changed: false,
-                reset_complete: false,
-                suspend_changed: false,
-                over_current_changed: false,
-            },
+    /// The port's status, with its change bits acknowledged.
+    async fn read_port(&mut self, port_id: u8) -> Result<PortView, USBError> {
+        let status = self.get_port_status(port_id).await?;
+        let features = if self.is_superspeed() {
+            SS_CHANGE_FEATURES
+        } else {
+            USB2_CHANGE_FEATURES
+        };
+        for &(bit, feature) in features {
+            if status.changed(bit) {
+                self.clear_port_feature(port_id, feature).await?;
+            }
         }
-    }
-
-    /// 解析端口状态变化标志
-    fn parse_port_change(&self, raw: u16) -> PortStatusChange {
-        PortStatusChange {
-            connection_changed: (raw & 0x0001) != 0,
-            enabled_changed: (raw & 0x0002) != 0,
-            suspend_changed: (raw & 0x0004) != 0,
-            over_current_changed: (raw & 0x0008) != 0,
-            reset_complete: (raw & 0x0010) != 0,
-        }
+        Ok(status)
     }
 
     /// 设置端口特性
     async fn set_port_feature(
         &mut self,
         port_index: u8,
-        feature: PortFeature,
+        feature: u16,
     ) -> Result<(), USBError> {
         self.data
             .dev
@@ -541,7 +578,7 @@ impl HubDevice {
                     request_type: RequestType::Class,
                     recipient: Recipient::Other,
                     request: Request::SetFeature,
-                    value: feature as u16,
+                    value: feature,
                     index: port_index as u16,
                 },
                 &[],
@@ -555,7 +592,7 @@ impl HubDevice {
     async fn clear_port_feature(
         &mut self,
         port_id: u8,
-        feature: PortFeature,
+        feature: u16,
     ) -> Result<(), USBError> {
         self.data
             .dev
@@ -565,7 +602,7 @@ impl HubDevice {
                     request_type: RequestType::Class,
                     recipient: Recipient::Other,
                     request: Request::ClearFeature,
-                    value: feature as u16,
+                    value: feature,
                     index: port_id as u16,
                 },
                 &[],
@@ -591,12 +628,12 @@ impl HubDevice {
         &mut self,
         port_index: u8,
         must_be_connected: bool,
-    ) -> Result<PortStatus, USBError> {
+    ) -> Result<PortView, USBError> {
         let mut stable_count = 0u8;
         let required_stable = (HUB_DEBOUNCE_STABLE / HUB_DEBOUNCE_STEP) as u8;
         let max_attempts = (HUB_DEBOUNCE_TIMEOUT / HUB_DEBOUNCE_STEP) as u8;
 
-        info!(
+        debug!(
             "Starting debounce on port {} (expected_connected: {})",
             port_index, must_be_connected
         );
@@ -607,7 +644,7 @@ impl HubDevice {
                 .delay(core::time::Duration::from_millis(HUB_DEBOUNCE_STEP));
 
             // 获取当前状态
-            let (status, _change) = self.get_port_status(port_index).await?;
+            let status = self.get_port_status(port_index).await?;
 
             // 验证连接状态是否符合期望
             if status.connected == must_be_connected {
@@ -618,7 +655,7 @@ impl HubDevice {
                 );
 
                 if stable_count >= required_stable {
-                    info!(
+                    debug!(
                         "Port {} debounce stable (connected: {})",
                         port_index, status.connected
                     );
@@ -644,45 +681,27 @@ impl HubDevice {
 
     // ========== 设备枚举核心方法 ==========
 
-    /// 端口复位 (参照 Linux hub_port_reset)
-    ///
-    /// 复位端口并等待复位完成。
-    ///
-    /// # 参数
-    /// - `port_index`: 端口号（1-based）
-    /// - `status`: 当前端口状态
-    async fn reset_port(&mut self, port_id: u8, status: &PortStatus) -> Result<(), USBError> {
-        info!("Resetting port {}", port_id);
-
-        // 发送复位请求
-        self.set_port_feature(port_id, PortFeature::Reset).await?;
-
-        // 确定复位时间（低速设备需要长复位）
-        let reset_time = if status.low_speed {
-            Duration::from_millis(100)
+    /// Resets the port and waits for the end of the reset; a dead
+    /// SuperSpeed link gets a warm reset.
+    async fn reset_port(&mut self, port_id: u8, warm: bool) -> Result<(), USBError> {
+        debug!("Resetting port {port_id}, warm={warm}");
+        let (feature, done) = if warm {
+            (PORT_BH_RESET, C_PORT_BH_RESET)
         } else {
-            Duration::from_millis(50)
+            (PortFeature::Reset as u16, C_PORT_RESET)
         };
-
-        // 等待复位完成
-        self.kernel.delay(reset_time);
-
-        // 等待复位完成标志（最多等待 100ms）
-        for _retry in 0..10 {
-            let (_status, change) = self.get_port_status(port_id).await?;
-
-            if change.reset_complete {
-                // 清除复位完成标志
-                self.clear_port_feature(port_id, PortFeature::CReset)
-                    .await?;
-                info!("Port {} reset complete", port_id);
+        // A stale "reset complete" must not pass for this one's.
+        self.read_port(port_id).await?;
+        self.set_port_feature(port_id, feature).await?;
+        for _ in 0..HUB_RESET_TIMEOUT / HUB_RESET_STEP {
+            self.kernel.delay(Duration::from_millis(HUB_RESET_STEP));
+            let status = self.get_port_status(port_id).await?;
+            if status.changed(done) && !status.resetting {
+                // Also drops the connect change a reset may cause.
+                self.read_port(port_id).await?;
                 return Ok(());
             }
-
-            self.kernel.delay(Duration::from_millis(10));
         }
-
-        warn!("Port {} reset timeout", port_id);
         Err(USBError::Timeout)
     }
 
@@ -695,21 +714,22 @@ impl HubDevice {
     async fn handle_port_connection(
         &mut self,
         port_id: u8,
-        initial_status: &PortStatus,
+        initial_status: &PortView,
     ) -> Result<PortChangeInfo, USBError> {
-        info!(
+        debug!(
             "Handling connection on port {}, speed: {:?}",
             port_id, initial_status.speed
         );
 
-        // 阶段 1: 防抖动检测（确保连接稳定）
-        let stable_status = self.debounce_port(port_id, true).await?;
-        if !stable_status.connected {
-            return Err(USBError::from("Connection unstable"));
+        if initial_status.link_dead {
+            self.reset_port(port_id, true).await?;
         }
 
+        // 阶段 1: 防抖动检测（确保连接稳定）
+        self.debounce_port(port_id, true).await?;
+
         // 阶段 2: 端口复位
-        self.reset_port(port_id, &stable_status).await?;
+        self.reset_port(port_id, false).await?;
 
         // 阶段 3: 等待端口启用（最多等待 500ms）
         let enabled_status = self.wait_for_port_enabled(port_id).await?;
@@ -717,7 +737,7 @@ impl HubDevice {
         // 阶段 4: 验证并生成 DeviceAddressInfo
         let port_speed = enabled_status.speed;
 
-        info!(
+        debug!(
             "Port {} device ready: speed={:?}, enabled={}",
             port_id, port_speed, enabled_status.enabled
         );
@@ -730,16 +750,16 @@ impl HubDevice {
     }
 
     /// 等待端口启用（参照 xHCI Root Hub 的 handle_reseted）
-    async fn wait_for_port_enabled(&mut self, port_id: u8) -> Result<PortStatus, USBError> {
+    async fn wait_for_port_enabled(&mut self, port_id: u8) -> Result<PortView, USBError> {
         const MAX_WAIT_MS: u64 = 500;
         const CHECK_INTERVAL_MS: u64 = 10;
         let max_attempts = MAX_WAIT_MS / CHECK_INTERVAL_MS;
 
         for attempt in 0..max_attempts {
-            let (status, _change) = self.get_port_status(port_id).await?;
+            let status = self.get_port_status(port_id).await?;
 
             if status.enabled && status.connected {
-                info!("Port {} enabled after {} checks", port_id, attempt + 1);
+                debug!("Port {} enabled after {} checks", port_id, attempt + 1);
                 return Ok(status);
             }
 
@@ -770,42 +790,24 @@ pub enum HubState {
     Running,
 }
 
-/// 端口
+/// A port of an external hub.
 pub struct Port {
-    /// 端口号（1-based）
+    /// From 1.
     pub id: u8,
-
-    /// 端口状态
-    pub status: PortStatus,
-
-    /// 端口状态机
     pub state: PortState,
+    /// Enumerations since the last physical connect.
+    attempts: u8,
+    /// Failed in this pass.
+    skip: bool,
 }
 
 impl Port {
-    /// 创建新端口
-    pub fn new(index: u8) -> Self {
+    pub fn new(id: u8) -> Self {
         Self {
-            id: index,
-            status: PortStatus {
-                connected: false,
-                enabled: false,
-                suspended: false,
-                over_current: false,
-                resetting: false,
-                powered: false,
-                low_speed: false,
-                high_speed: false,
-                speed: usb_if::host::hub::Speed::Full,
-                change: usb_if::host::hub::PortStatusChange {
-                    connection_changed: false,
-                    enabled_changed: false,
-                    reset_complete: false,
-                    suspend_changed: false,
-                    over_current_changed: false,
-                },
-            },
+            id,
             state: PortState::Uninit,
+            attempts: 0,
+            skip: false,
         }
     }
 }
@@ -834,5 +836,26 @@ impl HubStatus {
     #[allow(dead_code)]
     fn over_current(&self) -> bool {
         (self.status & 0x0002) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use usb_if::host::hub::Speed;
+
+    use super::PortView;
+
+    #[test]
+    fn superspeed_port_status_has_its_own_layout() {
+        // Connected, enabled, U0, powered (bit 9): not "low speed".
+        let port = PortView::parse(true, 0x0203, 0);
+        assert!(port.connected && port.enabled && !port.link_dead);
+        assert_eq!(port.speed, Speed::SuperSpeed);
+        // SS.Inactive: only a warm reset helps.
+        assert!(PortView::parse(true, 0x02c0, 0).link_dead);
+        // USB 2: the same bits mean a low speed device, and no link state.
+        assert_eq!(PortView::parse(false, 0x0303, 0).speed, Speed::Low);
+        assert_eq!(PortView::parse(false, 0x0503, 0).speed, Speed::High);
+        assert!(!PortView::parse(false, 0x00c0, 0).link_dead);
     }
 }

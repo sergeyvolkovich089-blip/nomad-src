@@ -55,7 +55,7 @@ mod model;
 pub use authabi::Mode;
 pub use fsm::{AuthCore, Credential, Env, Outcome};
 pub use gate::{FixedStore, Gate, GateError, Projection, RecSpec, StoreShape};
-pub use session::{Bound, Ledger, LedgerFull, SessionError, SessionTable};
+pub use session::{Bound, Ledger, LedgerFull, SessionError, SessionRec, SessionTable};
 
 /// The table bounds — the core's whole memory story: every structure
 /// is fixed-size, so no request can drive the server's footprint (a

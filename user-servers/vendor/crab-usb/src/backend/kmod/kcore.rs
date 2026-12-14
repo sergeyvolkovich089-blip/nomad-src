@@ -1,4 +1,9 @@
-use alloc::{boxed::Box, collections::btree_map::BTreeMap, vec, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{VecDeque, btree_map::BTreeMap},
+    vec,
+    vec::Vec,
+};
 
 use futures::{
     FutureExt,
@@ -95,43 +100,101 @@ impl Core {
         id
     }
 
-    async fn _probe_devices(&mut self) -> Result<(bool, ProbeChangesOp), USBError> {
-        let mut is_have_new_hub = false;
-        let mut connected = Vec::new();
+    /// Nomad patch: walks every hub, new ones included. A port, a device
+    /// or a hub that fails is logged and left for the next pass; it never
+    /// hides the rest of the bus.
+    async fn probe_devices(&mut self) -> Result<ProbeChangesOp, USBError> {
+        let mut connected: Vec<ProbedDeviceInfoOp> = Vec::new();
         let mut disconnected = Vec::new();
 
-        let hub_ids = self.hubs.keys().copied().collect::<Vec<_>>();
-
-        for id in hub_ids {
-            let events = self.hub_changed_ports(id).await?;
-            for event in events {
-                match event {
-                    PortEvent::Connected(info) => {
-                        let (device, added_hub) = self.connect_port(id, info).await?;
-                        connected.push(device);
-                        is_have_new_hub |= added_hub;
+        for hub in self.hubs.values_mut() {
+            hub.backend.start_pass();
+        }
+        let mut queue = self.hubs.keys().copied().collect::<VecDeque<_>>();
+        while let Some(id) = queue.pop_front() {
+            // The hub may have left with a parent handled before it.
+            while let Some(hub) = self.hubs.get_mut(&id) {
+                let events = match hub.backend.changed_ports().await {
+                    Ok(events) => {
+                        hub.failures = 0;
+                        events
                     }
-                    PortEvent::Disconnected { port_id } => {
-                        disconnected.extend(self.disconnect_port(id, port_id).await?);
+                    Err(error) => {
+                        disconnected.extend(self.hub_failed(id, error).await);
+                        break;
                     }
+                };
+                // An external hub hands out one new device at a time.
+                let more = events
+                    .iter()
+                    .any(|event| matches!(event, PortEvent::Connected(_)));
+                for event in events {
+                    match event {
+                        PortEvent::Connected(info) => {
+                            let port_id = info.port_id;
+                            match self.connect_port(id, info).await {
+                                Ok((device, new_hub)) => {
+                                    connected.push(device);
+                                    queue.extend(new_hub);
+                                }
+                                Err(error) => {
+                                    warn!("{id:?} port {port_id}: device not enumerated: {error}");
+                                    if let Some(hub) = self.hubs.get_mut(&id) {
+                                        hub.backend.fail_port(port_id).await;
+                                    }
+                                }
+                            }
+                        }
+                        PortEvent::Disconnected { port_id } => {
+                            disconnected.extend(self.disconnect_port(id, port_id).await);
+                        }
+                    }
+                }
+                if !more {
+                    break;
                 }
             }
         }
 
-        Ok((
-            is_have_new_hub,
-            ProbeChangesOp {
-                connected,
-                disconnected,
-            },
-        ))
+        // Came and went within this pass.
+        connected.retain(|device| {
+            let (ProbedDeviceInfoOp::Device(info) | ProbedDeviceInfoOp::Hub(info)) = device;
+            !disconnected.contains(&info.id())
+        });
+        Ok(ProbeChangesOp {
+            connected,
+            disconnected,
+        })
+    }
+
+    /// A hub did not answer. Three passes in a row, and it is enumerated
+    /// anew, with everything behind it.
+    async fn hub_failed(&mut self, id: HubId, error: USBError) -> Vec<usize> {
+        const MAX_FAILURES: u8 = 3;
+        let Some(hub) = self.hubs.get_mut(&id) else {
+            return Vec::new();
+        };
+        hub.failures = hub.failures.saturating_add(1);
+        warn!("{id:?} does not answer ({}): {error}", hub.failures);
+        let (failures, port_id) = (hub.failures, hub.info.port_id);
+        let Some(parent) = hub.info.parent else {
+            return Vec::new();
+        };
+        if failures < MAX_FAILURES {
+            return Vec::new();
+        }
+        let gone = self.disconnect_port(parent, port_id).await;
+        if let Some(parent) = self.hubs.get_mut(&parent) {
+            parent.backend.fail_port(port_id).await;
+        }
+        gone
     }
 
     async fn connect_port(
         &mut self,
         parent_hub: HubId,
         address: PortChangeInfo,
-    ) -> Result<(ProbedDeviceInfoOp, bool), USBError> {
+    ) -> Result<(ProbedDeviceInfoOp, Option<HubId>), USBError> {
         if self.topology.contains_key(&(parent_hub, address.port_id)) {
             return Err(USBError::InterfaceBroken);
         }
@@ -172,7 +235,15 @@ impl Core {
                 address.port_id,
                 Some(parent_hub),
             );
-            hub.info = hub.backend.init(hub.info.clone()).await?;
+            hub.info = match hub.backend.init(hub.info.clone()).await {
+                Ok(info) => info,
+                Err(error) => {
+                    if let Err(left) = hub.backend.disconnect().await {
+                        warn!("failed hub not released: {left}");
+                    }
+                    return Err(error);
+                }
+            };
             let hub_id = self.allocate_hub_id();
             self.hubs.insert(hub_id, hub);
             self.topology.insert(
@@ -188,7 +259,7 @@ impl Core {
             );
             Ok((
                 ProbedDeviceInfoOp::Hub(Box::new(DeviceInfo::new(device_id, desc, &configs))),
-                true,
+                Some(hub_id),
             ))
         } else {
             self.inited_devices.insert(device_id, device);
@@ -201,7 +272,7 @@ impl Core {
             );
             Ok((
                 ProbedDeviceInfoOp::Device(Box::new(DeviceInfo::new(device_id, desc, &configs))),
-                false,
+                None,
             ))
         }
     }
@@ -210,9 +281,9 @@ impl Core {
         &mut self,
         parent_hub: HubId,
         port_id: u8,
-    ) -> Result<Vec<usize>, USBError> {
+    ) -> Vec<usize> {
         let Some(root) = self.topology.remove(&(parent_hub, port_id)) else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
         let mut devices = vec![root];
         let mut hub_queue = root.child_hub.into_iter().collect::<Vec<_>>();
@@ -234,38 +305,21 @@ impl Core {
 
         for hub_id in hubs.into_iter().rev() {
             if let Some(mut hub) = self.hubs.remove(&hub_id) {
-                hub.backend.disconnect().await?;
+                if let Err(error) = hub.backend.disconnect().await {
+                    warn!("{hub_id:?} not released: {error}");
+                }
             }
         }
         for device in &devices {
             if let Some(mut unopened) = self.inited_devices.remove(&device.device_id) {
-                unopened.disconnect().await?;
+                if let Err(error) = unopened.disconnect().await {
+                    warn!("device {} not released: {error}", device.device_id);
+                }
             }
         }
-        Ok(devices.into_iter().map(|device| device.device_id).collect())
+        devices.into_iter().map(|device| device.device_id).collect()
     }
 
-    async fn hub_changed_ports(&mut self, hub_id: HubId) -> Result<Vec<PortEvent>, USBError> {
-        let hub = self.hubs.get_mut(&hub_id).ok_or(USBError::NotFound)?;
-        hub.backend.changed_ports().await
-    }
-
-    async fn probe_devices(&mut self) -> Result<ProbeChangesOp, USBError> {
-        let mut result = ProbeChangesOp {
-            connected: Vec::new(),
-            disconnected: Vec::new(),
-        };
-
-        loop {
-            let (is_have_new_hub, mut changes) = self._probe_devices().await?;
-            result.connected.append(&mut changes.connected);
-            result.disconnected.append(&mut changes.disconnected);
-            if !is_have_new_hub {
-                break;
-            }
-        }
-        Ok(result)
-    }
 }
 
 impl BackendOp for Core {
@@ -527,5 +581,348 @@ mod tests {
             *calls.lock().unwrap(),
             vec!["prepare", "enable", "root-hub-init", "disable"]
         );
+    }
+
+    // ---- Nomad patch: a bus with an external hub -----------------------
+
+    use usb_if::{
+        endpoint::{EndpointInfo, RequestId, TransferCompletion, TransferRequest, TransferStatus},
+        err::TransferError,
+        host::hub::Speed,
+        transfer::{Recipient, Request, RequestType},
+    };
+
+    use crate::{
+        backend::ty::{
+            HubParams,
+            ep::{EndpointHandle, EndpointOp},
+        },
+        osal::KernelOp,
+    };
+
+    /// A port of the modelled high speed hub.
+    #[derive(Clone, Copy, Default)]
+    struct BusPort {
+        connected: bool,
+        enabled: bool,
+        /// Has an address of its own.
+        addressed: bool,
+        change: u16,
+        /// Enumerations that fail before one succeeds.
+        failures: usize,
+        tries: usize,
+    }
+
+    /// One hub on the root port; a device's number is its port's.
+    struct Bus {
+        ports: [BusPort; 4],
+        hub_dead: bool,
+        hub_present: bool,
+        released: Vec<usize>,
+    }
+
+    type SharedBus = Arc<Mutex<Bus>>;
+
+    struct BusCore(SharedBus, Kernel);
+    struct BusRoot(SharedBus, bool);
+    struct BusDevice {
+        bus: SharedBus,
+        number: usize,
+        desc: DeviceDescriptor,
+        configs: Vec<ConfigurationDescriptor>,
+        ctrl: EndpointHandle,
+    }
+    /// The hub's control endpoint.
+    struct HubPipe(SharedBus, Option<Result<usize, TransferError>>);
+
+    impl EndpointOp for HubPipe {
+        fn submit_request(&mut self, request: TransferRequest) -> Result<RequestId, TransferError> {
+            let TransferRequest::Control { setup, buffer, .. } = request else {
+                unreachable!()
+            };
+            let mut bus = self.0.lock().unwrap();
+            let mut answer = Vec::new();
+            let port = usize::from(setup.index).wrapping_sub(1);
+            if bus.hub_dead {
+                self.1 = Some(Err(TransferError::Stall));
+                return Ok(RequestId::new(1));
+            }
+            assert!(matches!(setup.request_type, RequestType::Class));
+            match (setup.request, setup.recipient) {
+                (Request::GetDescriptor, _) => answer = vec![9, 0x29, 4, 0, 0, 50, 0, 0, 0xff],
+                (Request::GetStatus, Recipient::Device) => answer = vec![0; 4],
+                (Request::GetStatus, _) => {
+                    let p = bus.ports[port];
+                    let status = u16::from(p.connected) | u16::from(p.enabled) << 1 | 0x0500;
+                    answer.extend(status.to_le_bytes());
+                    answer.extend(p.change.to_le_bytes());
+                }
+                (Request::SetFeature, _) if setup.value == 4 => {
+                    // The rule under test: two devices never share address 0.
+                    assert!(
+                        !bus.ports.iter().enumerate().any(|(other, p)| other != port
+                            && p.connected
+                            && p.enabled
+                            && !p.addressed),
+                        "port {} reset while another device is at address 0",
+                        port + 1
+                    );
+                    let p = &mut bus.ports[port];
+                    p.enabled = true;
+                    p.addressed = false;
+                    p.change |= 1 << 4;
+                }
+                (Request::SetFeature, _) => {}
+                (Request::ClearFeature, _) => {
+                    let p = &mut bus.ports[port];
+                    match setup.value {
+                        1 => p.enabled = false,
+                        16 => p.change &= !1,
+                        20 => p.change &= !(1 << 4),
+                        _ => {}
+                    }
+                }
+                other => unreachable!("{other:?}"),
+            }
+            if let Some(buffer) = buffer {
+                let length = answer.len().min(buffer.len);
+                // SAFETY: the request's buffer outlives the transfer.
+                unsafe { ptr::copy_nonoverlapping(answer.as_ptr(), buffer.ptr.as_ptr(), length) };
+            }
+            self.1 = Some(Ok(answer.len()));
+            Ok(RequestId::new(1))
+        }
+
+        fn reclaim_request(
+            &mut self,
+            id: RequestId,
+        ) -> Option<Result<TransferCompletion, TransferError>> {
+            self.1.take().map(|result| {
+                result.map(|actual_length| TransferCompletion {
+                    request_id: id,
+                    status: TransferStatus::Completed,
+                    actual_length,
+                    iso_packets: Vec::new(),
+                })
+            })
+        }
+
+        fn register_waker(&self, _id: RequestId, _cx: &mut Context<'_>) {}
+    }
+
+    impl DeviceOp for BusDevice {
+        fn id(&self) -> usize {
+            self.number
+        }
+        fn backend_name(&self) -> &str {
+            "bus"
+        }
+        fn descriptor(&self) -> &DeviceDescriptor {
+            &self.desc
+        }
+        fn configuration_descriptors(&self) -> &[ConfigurationDescriptor] {
+            &self.configs
+        }
+        fn ctrl_ep_ref(&self) -> &EndpointHandle {
+            &self.ctrl
+        }
+        fn ctrl_ep_mut(&mut self) -> &mut EndpointHandle {
+            &mut self.ctrl
+        }
+        fn claim_interface<'a>(
+            &'a mut self,
+            _interface: u8,
+            _alternate: u8,
+        ) -> BoxFuture<'a, Result<BTreeMap<u8, EndpointHandle>, USBError>> {
+            async { Err(USBError::NotSupported) }.boxed()
+        }
+        fn release_interface<'a>(&'a mut self, _: u8) -> BoxFuture<'a, Result<(), USBError>> {
+            async { Ok(()) }.boxed()
+        }
+        fn set_configuration<'a>(&'a mut self, _: u8) -> BoxFuture<'a, Result<(), USBError>> {
+            async { Ok(()) }.boxed()
+        }
+        fn disconnect(&mut self) -> BoxFuture<'_, Result<(), USBError>> {
+            self.bus.lock().unwrap().released.push(self.number);
+            async { Ok(()) }.boxed()
+        }
+        fn update_hub(&mut self, _: HubParams) -> BoxFuture<'_, Result<(), USBError>> {
+            async { Ok(()) }.boxed()
+        }
+    }
+
+    impl HubOp for BusRoot {
+        fn init<'a>(&'a mut self, info: HubInfo) -> BoxFuture<'a, Result<HubInfo, USBError>> {
+            async { Ok(info) }.boxed()
+        }
+        fn changed_ports<'a>(&'a mut self) -> BoxFuture<'a, Result<Vec<PortEvent>, USBError>> {
+            let present = self.0.lock().unwrap().hub_present;
+            let events = match (self.1, present) {
+                (false, true) => vec![PortEvent::Connected(PortChangeInfo {
+                    root_port_id: 6,
+                    port_id: 6,
+                    port_speed: Speed::High,
+                })],
+                (true, false) => vec![PortEvent::Disconnected { port_id: 6 }],
+                _ => Vec::new(),
+            };
+            self.1 = present;
+            async { Ok(events) }.boxed()
+        }
+        fn slot_id(&self) -> u8 {
+            0
+        }
+    }
+
+    impl CoreOp for BusCore {
+        fn prepare_controller<'a>(&'a mut self) -> BoxFuture<'a, Result<(), USBError>> {
+            async { Ok(()) }.boxed()
+        }
+        fn root_hub(&mut self) -> Box<dyn HubOp> {
+            Box::new(BusRoot(self.0.clone(), false))
+        }
+        fn new_addressed_device<'a>(
+            &'a mut self,
+            addr: DeviceAddressInfo,
+        ) -> BoxFuture<'a, Result<Box<dyn DeviceOp>, USBError>> {
+            let is_hub = addr.port_id == 6;
+            if !is_hub {
+                let mut bus = self.0.lock().unwrap();
+                let port = &mut bus.ports[usize::from(addr.port_id) - 1];
+                port.tries += 1;
+                if port.failures > 0 {
+                    port.failures -= 1;
+                    return async { Err(USBError::Timeout) }.boxed();
+                }
+                port.addressed = true;
+            }
+            let class = if is_hub { 9 } else { 0 };
+            let raw = [18, 1, 0, 2, class, 0, u8::from(is_hub), 64, 0x4b, 0x21, 0x50, 0x72, 0, 1, 0, 0, 0, 1];
+            let config = [
+                9, 2, 25, 0, 1, 1, 0, 0xe0, 50, //
+                9, 4, 0, 0, 1, 9, 0, 0, 0, //
+                7, 5, 0x81, 3, 1, 0, 12,
+            ];
+            let device = BusDevice {
+                bus: self.0.clone(),
+                number: usize::from(addr.port_id),
+                desc: DeviceDescriptor::parse(&raw).unwrap(),
+                configs: vec![ConfigurationDescriptor::parse(&config).unwrap()],
+                ctrl: EndpointHandle::new(EndpointInfo::control(), HubPipe(self.0.clone(), None)),
+            };
+            async move { Ok(Box::new(device) as Box<dyn DeviceOp>) }.boxed()
+        }
+        fn create_event_handler(&mut self) -> Box<dyn EventHandlerOp> {
+            Box::new(TestEventHandler)
+        }
+        fn enable_irq(&mut self) -> Result<(), USBError> {
+            Ok(())
+        }
+        fn disable_irq(&mut self) -> Result<(), USBError> {
+            Ok(())
+        }
+        fn kernel(&self) -> &Kernel {
+            &self.1
+        }
+    }
+
+    struct NoDelay;
+    impl KernelOp for NoDelay {
+        fn delay(&self, _: core::time::Duration) {}
+    }
+
+    /// The user's hub: an audio adapter on port 3, a stick on port 4.
+    fn bus(audio_failures: usize) -> (SharedBus, Core) {
+        let mut ports = [BusPort::default(); 4];
+        for port in &mut ports[2..] {
+            port.connected = true;
+            port.change = 1;
+        }
+        ports[2].failures = audio_failures;
+        let bus = Arc::new(Mutex::new(Bus {
+            ports,
+            hub_dead: false,
+            hub_present: true,
+            released: Vec::new(),
+        }));
+        let kernel = crate::backend::kmod::xhci::test_kernel_with(&NoDelay);
+        let mut core = Core::new(BusCore(bus.clone(), kernel));
+        block_on_ready(core.init()).unwrap();
+        (bus, core)
+    }
+
+    /// Runs one pass; the numbers of plain devices found, and the ids gone.
+    fn pass(core: &mut Core) -> (Vec<usize>, Vec<usize>) {
+        let changes = block_on_ready(core.probe_devices()).unwrap();
+        let found = changes
+            .connected
+            .iter()
+            .filter_map(|device| match device {
+                ProbedDeviceInfoOp::Device(info) => Some(core.inited_devices[&info.id()].id()),
+                ProbedDeviceInfoOp::Hub(_) => None,
+            })
+            .collect();
+        (found, changes.disconnected)
+    }
+
+    #[test]
+    fn devices_behind_a_hub_are_addressed_one_at_a_time() {
+        let (_bus, mut core) = bus(0);
+        assert_eq!(pass(&mut core).0, [3, 4]);
+        assert_eq!(pass(&mut core).0, []);
+    }
+
+    #[test]
+    fn a_failing_neighbour_does_not_hide_the_stick_and_is_retried() {
+        let (_bus, mut core) = bus(1);
+        assert_eq!(pass(&mut core).0, [4]);
+        assert_eq!(pass(&mut core).0, [3]);
+    }
+
+    #[test]
+    fn a_broken_device_is_left_alone_until_its_replug() {
+        let (bus, mut core) = bus(usize::MAX);
+        for _ in 0..20 {
+            pass(&mut core);
+        }
+        let tries = bus.lock().unwrap().ports[2].tries;
+        assert_eq!(tries, usize::from(super::super::hub::MAX_PORT_ATTEMPTS));
+        bus.lock().unwrap().ports[2].change |= 1;
+        bus.lock().unwrap().ports[2].failures = 0;
+        assert_eq!(pass(&mut core).0, [3]);
+    }
+
+    #[test]
+    fn a_quick_replug_is_a_new_device() {
+        let (bus, mut core) = bus(0);
+        pass(&mut core);
+        {
+            let mut bus = bus.lock().unwrap();
+            bus.ports[3].enabled = false;
+            bus.ports[3].change |= 1;
+        }
+        let (found, gone) = pass(&mut core);
+        assert_eq!((found.as_slice(), gone.len()), ([4].as_slice(), 1));
+        assert_eq!(bus.lock().unwrap().released, [4]);
+    }
+
+    #[test]
+    fn a_leaving_hub_takes_its_devices_along() {
+        let (bus, mut core) = bus(0);
+        pass(&mut core);
+        bus.lock().unwrap().hub_present = false;
+        assert_eq!(pass(&mut core).1.len(), 3);
+        assert_eq!(bus.lock().unwrap().released.len(), 3);
+        assert_eq!(core.hubs.len(), 1);
+    }
+
+    #[test]
+    fn a_silent_hub_is_enumerated_anew() {
+        let (bus, mut core) = bus(0);
+        pass(&mut core);
+        bus.lock().unwrap().hub_dead = true;
+        assert!(pass(&mut core).1.is_empty());
+        assert!(pass(&mut core).1.is_empty());
+        assert_eq!(pass(&mut core).1.len(), 3);
     }
 }

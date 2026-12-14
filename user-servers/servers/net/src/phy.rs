@@ -17,6 +17,12 @@ use nicabi::ring::StackEnd;
 
 use crate::client::{FRAME_LEN, FramePool, NicClient, Pipeline, RealPluginCall};
 
+/// The largest Ethernet frame on the wire (1500 bytes of IP and the
+/// header). The driver's `max_packet` is its buffer, not the link's
+/// limit: taken as the MTU it makes TCP offer and send segments the
+/// network drops.
+const ETHERNET_FRAME: usize = 1514;
+
 /// The phy: the client, the frame pool, the plugin pipeline.
 pub struct NicPhy {
     pub client: NicClient,
@@ -231,7 +237,7 @@ impl Device for NicPhy {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = self.max_packet;
+        caps.max_transmission_unit = self.max_packet.min(ETHERNET_FRAME);
         caps
     }
 }

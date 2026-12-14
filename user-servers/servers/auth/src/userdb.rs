@@ -33,15 +33,20 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use authabi::users::{
-    Settings, UserEdit, UserInfo, USERS_E_BAD_FIELD, USERS_E_DENIED, USERS_E_EXISTS,
-    USERS_E_FULL, USERS_E_IO, USERS_E_LAST_ADMIN, USERS_E_LOCKED, USERS_E_NO_STORE,
-    USERS_E_NO_USER, USERS_E_WEAK_PASSWORD, USERS_EVENT_ADDED, USERS_EVENT_CHANGED,
-    USERS_EVENT_REMOVED, USERS_EVENT_SETTINGS, USERS_EVENT_STORE, USERS_FIELD_AVATAR,
+    LogRecord, Settings, UserEdit, UserInfo, USERS_E_BAD_FIELD, USERS_E_DENIED, USERS_E_EXISTS,
+    USERS_E_FULL, USERS_E_IO, USERS_E_LAST_ADMIN, USERS_E_LOCKED, USERS_E_MUST_CHANGE,
+    USERS_E_NO_STORE, USERS_E_NO_USER, USERS_E_SAME_PASSWORD, USERS_E_WEAK_PASSWORD, USERS_EVENT_ADDED, USERS_EVENT_CHANGED,
+    USERS_EVENT_REMOVED, USERS_EVENT_SESSIONS, USERS_EVENT_SETTINGS, USERS_EVENT_STORE, USERS_FIELD_AVATAR,
     USERS_FIELD_DISPLAY, USERS_FIELD_FLAGS, USERS_FIELD_GID, USERS_FIELD_KEYMAP,
     USERS_FIELD_LOCALE, USERS_FIELD_RIGHTS, USERS_FIELD_SESSION, USERS_FLAG_LOCKED,
-    USERS_FLAG_LOCKED_OUT, USERS_FLAG_MUST_CHANGE, USERS_RIGHT_USERS,
+    USERS_FLAG_LOCKED_OUT, USERS_FLAG_MUST_CHANGE, USERS_NAME_MAX,
+    USERS_LOG_ADDED, USERS_LOG_CHANGED, USERS_LOG_LOCKED_OUT, USERS_LOG_LOGOFF, USERS_LOG_LOGON,
+    USERS_LOG_LOGON_FAILED, USERS_LOG_NOBODY, USERS_LOG_PASSWORD, USERS_LOG_PROOF_FAILED, USERS_LOG_REMOVED,
+    USERS_LOG_SESSION_ENDED, USERS_LOG_SETTINGS, USERS_RIGHTS_DEFAULT, USERS_RIGHTS_SERVICES, USERS_RIGHT_USERS,
 };
 use authcore::{GateError, Projection};
+
+use crate::audit::Audit;
 
 /// The block size.
 pub const BLOCK: usize = 512;
@@ -296,7 +301,7 @@ impl User {
         UserInfo {
             uid: self.uid,
             gid: self.gid,
-            rights: self.rights,
+            rights: effective_rights(self.rights),
             flags: flags as u32,
             last_logon: self.last_logon,
             name: self.name,
@@ -309,7 +314,18 @@ impl User {
     }
 
     fn projection(&self) -> Projection {
-        Projection { uid: self.uid, gid: self.gid, rights: self.rights }
+        Projection { uid: self.uid, gid: self.gid, rights: effective_rights(self.rights) }
+    }
+}
+
+/// The rights word as everyone sees it: an account without a service
+/// bit holds the default ones (`usr add` stored 0 before the bits were
+/// enforced).
+fn effective_rights(rights: u32) -> u32 {
+    if rights as u64 & USERS_RIGHTS_SERVICES == 0 {
+        rights | USERS_RIGHTS_DEFAULT as u32
+    } else {
+        rights
     }
 }
 
@@ -459,6 +475,15 @@ pub trait StoreIo {
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), ()>;
     /// Makes the writes durable.
     fn sync(&mut self) -> Result<(), ()>;
+    /// The account log's file, whole (empty when there was none).
+    fn load_log(&mut self) -> Result<Vec<u8>, ()> {
+        Err(())
+    }
+    /// Writes `bytes` at `offset` of the log's file, durably.
+    fn write_log(&mut self, offset: u64, bytes: &[u8]) -> Result<(), ()> {
+        let _ = (offset, bytes);
+        Err(())
+    }
 }
 
 /// A boot-facts user (the store's seed and the fallback before it).
@@ -475,12 +500,41 @@ pub struct Seed {
 #[derive(Clone, Copy)]
 pub struct Env {
     pub now: fn() -> u64,
+    pub uptime: fn() -> u64,
     pub random: fn(&mut [u8]),
 }
 
 // ---------------------------------------------------------------------------
 // The plane
 // ---------------------------------------------------------------------------
+
+/// Who presents a proof. Their failures are counted apart: a program
+/// that guesses must not lock the person out of the console.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// A login screen or a system server: the account's own lockout.
+    System,
+    /// A program (SRV.Exec's `au` badge), by its pid.
+    App(u32),
+}
+
+/// Failures presented by programs against one account. In memory only:
+/// no program restarts the server.
+struct AppFailures {
+    uid: u32,
+    failed: u32,
+    until: u64,
+}
+
+/// What a change of an account means for its open sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionChange {
+    /// Every session of the user.
+    End { uid: u32 },
+    /// The one session.
+    EndOne { id: u64 },
+    Update { uid: u32, gid: u32, rights: u32 },
+}
 
 /// The user plane: the store (once it opens), the facts before it,
 /// the change events waiting for the watchers.
@@ -495,6 +549,12 @@ pub struct Plane<I: StoreIo> {
     /// Events produced by the last operations (kind, uid), drained by
     /// the server loop to the watchers.
     pub events: Vec<(u64, u64)>,
+    /// What the last operations mean for open sessions, drained by the
+    /// server loop.
+    pub session_changes: Vec<SessionChange>,
+    caller: Caller,
+    app_failures: Vec<AppFailures>,
+    log: Audit,
     /// The policy a freshly created store starts with.
     pub seed_policy: Policy,
     /// Optional precomputed PBKDF2-SHA384 result `(salt, iterations, hash)`
@@ -517,9 +577,105 @@ impl<I: StoreIo> Plane<I> {
             db: None,
             read_only,
             events: Vec::new(),
+            session_changes: Vec::new(),
+            caller: Caller::System,
+            app_failures: Vec::new(),
+            log: Audit::default(),
             seed_policy: Policy::DEFAULT,
             precomputed: None,
         }
+    }
+
+    pub fn now(&self) -> u64 {
+        (self.env.now)()
+    }
+
+    /// Who the following calls come from.
+    pub fn set_caller(&mut self, caller: Caller) {
+        self.caller = caller;
+    }
+
+    /// One line for the account log.
+    fn note(&mut self, kind: u64, uid: u32, name: &[u8], actor: u32, detail: u32) {
+        let mut record = LogRecord {
+            seq: 0,
+            time: (self.env.now)(),
+            kind: kind as u32,
+            uid,
+            actor,
+            pid: match self.caller {
+                Caller::System => 0,
+                Caller::App(pid) => pid,
+            },
+            detail,
+            name: [0; 16],
+        };
+        put(&mut record.name, &name[..name.len().min(16)]);
+        self.log.push(record);
+    }
+
+    /// The same about the account in `slot`.
+    fn note_slot(&mut self, kind: u64, slot: usize, actor: u32, detail: u32) {
+        if let Some(u) = self.db.as_ref().map(|db| *db.user(slot)) {
+            self.note(kind, u.uid, u.name(), actor, detail);
+        }
+    }
+
+    fn uid_at(&self, slot: usize) -> u32 {
+        self.db.as_ref().map_or(USERS_LOG_NOBODY as u32, |db| db.user(slot).uid)
+    }
+
+    /// Puts the new log lines into their file once there is a store.
+    pub fn save_log(&mut self) {
+        if self.db.is_some() {
+            let now = (self.env.uptime)();
+            self.log.save(&mut self.io, now);
+        }
+    }
+
+    /// A session was opened by the caller.
+    pub fn session_opened(&mut self, uid: u32, name: &[u8]) {
+        self.note(USERS_LOG_LOGON, uid, name, uid, 0);
+        self.events.push((USERS_EVENT_SESSIONS, uid as u64));
+    }
+
+    /// A session is gone.
+    pub fn session_closed(&mut self, uid: u32, name: &[u8]) {
+        self.note(USERS_LOG_LOGOFF, uid, name, uid, 0);
+        self.events.push((USERS_EVENT_SESSIONS, uid as u64));
+    }
+
+    /// SESSION_END of the session `id` of `uid`.
+    pub fn end_session(&mut self, id: u64, uid: u32, name: &[u8], edit: &UserEdit) -> Result<(), u64> {
+        let actor = self.actor(edit)?;
+        let by = self.uid_at(actor);
+        if by != uid && !self.is_admin(actor) {
+            return Err(USERS_E_DENIED);
+        }
+        self.note(USERS_LOG_SESSION_ENDED, uid, name, by, id as u32);
+        self.session_changes.push(SessionChange::EndOne { id });
+        Ok(())
+    }
+
+    /// PROOF: the actor's password is right.
+    pub fn proof(&mut self, edit: &UserEdit) -> Result<(), u64> {
+        self.proven(edit).map(|_| ())
+    }
+
+    /// LOG_READ: the records for the actor's eyes, at most `max`, and
+    /// the next `before` (0 at the end).
+    pub fn read_log(&mut self, before: u64, max: usize, edit: &UserEdit) -> Result<(Vec<LogRecord>, u64), u64> {
+        let actor = self.actor(edit)?;
+        let (uid, admin) = (self.uid_at(actor), self.is_admin(actor));
+        self.save_log();
+        let mut records = self.log.read(before, |r| admin || r.uid == uid);
+        let page: Vec<LogRecord> = records.by_ref().take(max).copied().collect();
+        let next = if records.next().is_some() { page.last().map_or(0, |r| r.seq) } else { 0 };
+        Ok((page, next))
+    }
+
+    fn app_locked(&self, uid: u32, now: u64) -> bool {
+        self.app_failures.iter().any(|f| f.uid == uid && f.until > now)
     }
 
     /// Supplies a PBKDF2-SHA384 hash computed off the main loop so the
@@ -624,6 +780,20 @@ impl<I: StoreIo> Plane<I> {
         self.io.sync().map_err(io_err)
     }
 
+    /// Puts `new` into the slot, on disk and in memory; a refused write
+    /// leaves the old record in memory.
+    fn commit(&mut self, slot: usize, new: Slot) -> Result<(), u64> {
+        let db = self.db.as_mut().ok_or(USERS_E_NO_STORE)?;
+        let old = core::mem::replace(&mut db.slots[slot], new);
+        let written = self.write_slot(slot);
+        if written.is_err()
+            && let Some(db) = self.db.as_mut()
+        {
+            db.slots[slot] = old;
+        }
+        written
+    }
+
     fn write_header(&mut self) -> Result<(), u64> {
         let block = self.db.as_ref().ok_or(USERS_E_NO_STORE)?.header();
         self.io.write_at(0, &block).map_err(io_err)?;
@@ -648,7 +818,9 @@ impl<I: StoreIo> Plane<I> {
         let now = (self.env.now)();
         let db = self.db.as_ref().ok_or(GateError::Refused)?;
         let slot = db.by_name(&name).ok_or(GateError::NoSuchPrincipal)?;
-        match self.prove_slot(slot, credential, now) {
+        match self.prove_slot(slot, credential, now, true) {
+            // The password is right, the session waits for a new one.
+            Ok(()) if self.must_change(slot) => Err(GateError::MustChange),
             Ok(()) => Ok(self.db.as_ref().map(|db| db.user(slot).projection()).ok_or(GateError::Refused)?),
             Err(USERS_E_DENIED) => Err(GateError::BadCredential),
             Err(_) => Err(GateError::Refused),
@@ -688,7 +860,7 @@ impl<I: StoreIo> Plane<I> {
     /// One proof against a slot: the lock, the lockout, the hash, and
     /// the bookkeeping (failure count, lockout, last logon) written
     /// back. `E_LOCKED` for a lockout, `E_DENIED` for anything else.
-    fn prove_slot(&mut self, slot: usize, password: Option<&[u8]>, now: u64) -> Result<(), u64> {
+    fn prove_slot(&mut self, slot: usize, password: Option<&[u8]>, now: u64, logon: bool) -> Result<(), u64> {
         let pre = self.precomputed.take();
         let db = self.db.as_mut().ok_or(USERS_E_NO_STORE)?;
         let policy = db.policy;
@@ -696,7 +868,11 @@ impl<I: StoreIo> Plane<I> {
         if u.flags as u64 & USERS_FLAG_LOCKED != 0 {
             return Err(USERS_E_DENIED);
         }
-        if u.locked_until > now {
+        let uid = u.uid;
+        let app = matches!(self.caller, Caller::App(_));
+        if u.locked_until > now
+            || (app && self.app_failures.iter().any(|f| f.uid == uid && f.until > now))
+        {
             return Err(USERS_E_LOCKED);
         }
         let matched = match (u.algo, password, pre) {
@@ -708,13 +884,29 @@ impl<I: StoreIo> Plane<I> {
             _ => verify(u, password),
         };
         if matched {
-            u.failed = 0;
-            u.locked_until = 0;
-            u.last_logon = now;
-            // Best effort: a failed bookkeeping write never refuses a
-            // correct proof.
-            let _ = self.write_slot(slot);
+            self.app_failures.retain(|f| f.uid != uid);
+            let cleared = !app && (u.failed != 0 || u.locked_until != 0);
+            if cleared {
+                u.failed = 0;
+                u.locked_until = 0;
+            }
+            if logon {
+                u.last_logon = now;
+            }
+            if cleared || logon {
+                // Best effort: a failed bookkeeping write never refuses
+                // a correct proof.
+                let _ = self.write_slot(slot);
+            }
             return Ok(());
+        }
+        let failed = if logon { USERS_LOG_LOGON_FAILED } else { USERS_LOG_PROOF_FAILED };
+        if app {
+            self.note_slot(failed, slot, USERS_LOG_NOBODY as u32, 0);
+            if self.app_failed(uid, policy, now) {
+                self.note_slot(USERS_LOG_LOCKED_OUT, slot, USERS_LOG_NOBODY as u32, 0);
+            }
+            return Err(USERS_E_DENIED);
         }
         u.failed += 1;
         let mut locked = false;
@@ -723,16 +915,53 @@ impl<I: StoreIo> Plane<I> {
             u.locked_until = now + policy.lockout_seconds as u64;
             locked = true;
         }
-        let uid = u.uid as u64;
         let _ = self.write_slot(slot);
+        self.note_slot(failed, slot, USERS_LOG_NOBODY as u32, 0);
         if locked {
-            self.events.push((USERS_EVENT_CHANGED, uid));
+            self.note_slot(USERS_LOG_LOCKED_OUT, slot, USERS_LOG_NOBODY as u32, 0);
+            self.events.push((USERS_EVENT_CHANGED, uid as u64));
         }
         Err(USERS_E_DENIED)
     }
 
-    /// The actor of a change: its proof verified, its slot answered.
+    /// Counts a program's failure; whether it locked programs out.
+    fn app_failed(&mut self, uid: u32, policy: Policy, now: u64) -> bool {
+        if policy.lockout_attempts == 0 {
+            return false;
+        }
+        let at = match self.app_failures.iter().position(|f| f.uid == uid) {
+            Some(at) => at,
+            None => {
+                self.app_failures.push(AppFailures { uid, failed: 0, until: 0 });
+                self.app_failures.len() - 1
+            }
+        };
+        let f = &mut self.app_failures[at];
+        f.failed += 1;
+        if f.failed >= policy.lockout_attempts {
+            f.failed = 0;
+            f.until = now + policy.lockout_seconds as u64;
+            self.events.push((USERS_EVENT_CHANGED, uid as u64));
+            return true;
+        }
+        false
+    }
+
+    fn must_change(&self, slot: usize) -> bool {
+        self.db.as_ref().is_some_and(|db| db.user(slot).flags as u64 & USERS_FLAG_MUST_CHANGE != 0)
+    }
+
+    /// The actor of a change, one whose own password is in order.
     fn actor(&mut self, edit: &UserEdit) -> Result<usize, u64> {
+        let slot = self.proven(edit)?;
+        if self.must_change(slot) {
+            return Err(USERS_E_MUST_CHANGE);
+        }
+        Ok(slot)
+    }
+
+    /// The actor of a change: its proof verified, its slot answered.
+    fn proven(&mut self, edit: &UserEdit) -> Result<usize, u64> {
         if self.read_only {
             return Err(USERS_E_NO_STORE);
         }
@@ -743,7 +972,7 @@ impl<I: StoreIo> Plane<I> {
         let name = text(&edit.actor);
         let slot = self.db.as_ref().and_then(|db| db.by_name(name)).ok_or(USERS_E_DENIED)?;
         let pass = text(&edit.actor_password);
-        self.prove_slot(slot, Some(pass), now)?;
+        self.prove_slot(slot, Some(pass), now, false)?;
         Ok(slot)
     }
 
@@ -770,7 +999,11 @@ impl<I: StoreIo> Plane<I> {
             let mut users = db.users().skip_while(|(i, _)| (*i as u64) < cursor);
             let (_, u) = users.next()?;
             let next = users.next().map_or(0, |(i, _)| i as u64);
-            return Some((u.info(now), next));
+            let mut info = u.info(now);
+            if self.app_locked(u.uid, now) {
+                info.flags |= USERS_FLAG_LOCKED_OUT as u32;
+            }
+            return Some((info, next));
         }
         let seed = self.seeds.get(cursor as usize)?;
         let mut u = User::blank(&seed.name, seed.uid, seed.gid, seed.rights);
@@ -789,6 +1022,7 @@ impl<I: StoreIo> Plane<I> {
         }
         let name = text(&edit.name);
         if !valid_name(name)
+            || name.len() > USERS_NAME_MAX
             || !valid_text(&edit.display)
             || !valid_text(&edit.avatar)
             || !valid_text(&edit.session)
@@ -825,7 +1059,7 @@ impl<I: StoreIo> Plane<I> {
             None => return Err(USERS_E_FULL),
         };
         let gid = if edit.gid != 0 { edit.gid } else { uid };
-        let mut u = User::blank(name, uid, gid, edit.rights);
+        let mut u = User::blank(name, uid, gid, effective_rights(edit.rights));
         u.flags = edit.flags & (USERS_FLAG_LOCKED | USERS_FLAG_MUST_CHANGE) as u32;
         u.display = edit.display;
         u.avatar = edit.avatar;
@@ -835,12 +1069,19 @@ impl<I: StoreIo> Plane<I> {
         u.locale = edit.locale;
         u.keymap = edit.keymap;
         set_password(&mut u, password, db.policy.hash_iterations, env);
-        db.slots[slot] = Slot::Used(u);
-        if uid >= db.next_uid {
-            db.next_uid = uid + 1;
+        // The header first (the slot count, the spent uid): a crash
+        // between the two writes leaves a gap, never a uid given out
+        // twice or a slot past the count.
+        let old = db.next_uid;
+        db.next_uid = old.max(uid.saturating_add(1));
+        if let Err(e) = self.write_header() {
+            if let Some(db) = self.db.as_mut() {
+                db.next_uid = old;
+            }
+            return Err(e);
         }
-        self.write_slot(slot)?;
-        self.write_header()?;
+        self.commit(slot, Slot::Used(u))?;
+        self.note_slot(USERS_LOG_ADDED, slot, self.uid_at(actor), 0);
         self.events.push((USERS_EVENT_ADDED, uid as u64));
         Ok(uid as u64)
     }
@@ -852,7 +1093,7 @@ impl<I: StoreIo> Plane<I> {
         }
         let actor = self.actor(edit)?;
         let admin = self.is_admin(actor);
-        let db = self.db.as_mut().ok_or(USERS_E_NO_STORE)?;
+        let db = self.db.as_ref().ok_or(USERS_E_NO_STORE)?;
         let slot = db.by_uid(uid).ok_or(USERS_E_NO_USER)?;
         if !admin && (slot != actor || fields & ADMIN_FIELDS != 0) {
             return Err(USERS_E_DENIED);
@@ -877,14 +1118,16 @@ impl<I: StoreIo> Plane<I> {
         let before = *db.user(slot);
         let mut after = before;
         if fields & USERS_FIELD_RIGHTS != 0 {
-            after.rights = edit.rights;
+            after.rights = effective_rights(edit.rights);
         }
+        let mut unlocked = false;
         if fields & USERS_FIELD_FLAGS != 0 {
             after.flags = edit.flags & (USERS_FLAG_LOCKED | USERS_FLAG_MUST_CHANGE) as u32;
             // LOCKED_OUT absent from the new word: the lockout ends.
             if edit.flags as u64 & USERS_FLAG_LOCKED_OUT == 0 {
                 after.locked_until = 0;
                 after.failed = 0;
+                unlocked = true;
             }
         }
         if before.is_admin() && !after.is_admin() && db.admins() == 1 {
@@ -909,8 +1152,17 @@ impl<I: StoreIo> Plane<I> {
             after.keymap = edit.keymap;
         }
         after.generation = after.generation.wrapping_add(1);
-        *db.user_mut(slot) = after;
-        self.write_slot(slot)?;
+        self.commit(slot, Slot::Used(after))?;
+        if unlocked {
+            self.app_failures.retain(|f| f.uid != after.uid);
+        }
+        if after.flags & !before.flags & USERS_FLAG_LOCKED as u32 != 0 {
+            self.session_changes.push(SessionChange::End { uid: after.uid });
+        } else if (after.gid, after.rights) != (before.gid, before.rights) {
+            let Projection { uid, gid, rights } = after.projection();
+            self.session_changes.push(SessionChange::Update { uid, gid, rights });
+        }
+        self.note_slot(USERS_LOG_CHANGED, slot, self.uid_at(actor), fields as u32);
         self.events.push((USERS_EVENT_CHANGED, uid));
         Ok(())
     }
@@ -921,13 +1173,17 @@ impl<I: StoreIo> Plane<I> {
         if !self.is_admin(actor) {
             return Err(USERS_E_DENIED);
         }
-        let db = self.db.as_mut().ok_or(USERS_E_NO_STORE)?;
+        let db = self.db.as_ref().ok_or(USERS_E_NO_STORE)?;
         let slot = db.by_uid(uid).ok_or(USERS_E_NO_USER)?;
+        let gone = *db.user(slot);
+        let by = self.uid_at(actor);
         if db.user(slot).is_admin() && db.admins() == 1 {
             return Err(USERS_E_LAST_ADMIN);
         }
-        db.slots[slot] = Slot::Free;
-        self.write_slot(slot)?;
+        self.commit(slot, Slot::Free)?;
+        self.app_failures.retain(|f| f.uid != gone.uid);
+        self.session_changes.push(SessionChange::End { uid: gone.uid });
+        self.note(USERS_LOG_REMOVED, gone.uid, gone.name(), by, 0);
         self.events.push((USERS_EVENT_REMOVED, uid));
         Ok(())
     }
@@ -935,22 +1191,33 @@ impl<I: StoreIo> Plane<I> {
     /// USER_PASSWORD: the user itself (its old password as the actor's
     /// proof) or an administrator.
     pub fn password(&mut self, uid: u64, edit: &UserEdit) -> Result<(), u64> {
-        let actor = self.actor(edit)?;
+        let actor = self.proven(edit)?;
         let admin = self.is_admin(actor);
         let slot = self.db.as_ref().and_then(|db| db.by_uid(uid)).ok_or(USERS_E_NO_USER)?;
         if !admin && slot != actor {
             return Err(USERS_E_DENIED);
         }
+        if slot != actor && self.must_change(actor) {
+            return Err(USERS_E_MUST_CHANGE);
+        }
         let password = text(&edit.password);
         self.check_password(password)?;
+        if slot == actor && password == text(&edit.actor_password) {
+            return Err(USERS_E_SAME_PASSWORD);
+        }
         let env = self.env;
-        let db = self.db.as_mut().ok_or(USERS_E_NO_STORE)?;
+        let db = self.db.as_ref().ok_or(USERS_E_NO_STORE)?;
         let iterations = db.policy.hash_iterations;
-        let u = db.user_mut(slot);
-        set_password(u, password, iterations, env);
+        let mut u = *db.user(slot);
+        set_password(&mut u, password, iterations, env);
         u.flags &= !(USERS_FLAG_MUST_CHANGE as u32);
         u.generation = u.generation.wrapping_add(1);
-        self.write_slot(slot)?;
+        self.commit(slot, Slot::Used(u))?;
+        // A reset by someone else closes what the old password opened.
+        if slot != actor {
+            self.session_changes.push(SessionChange::End { uid: u.uid });
+        }
+        self.note_slot(USERS_LOG_PASSWORD, slot, self.uid_at(actor), 0);
         self.events.push((USERS_EVENT_CHANGED, uid));
         Ok(())
     }
@@ -990,8 +1257,15 @@ impl<I: StoreIo> Plane<I> {
         if !policy.valid() {
             return Err(USERS_E_BAD_FIELD);
         }
-        self.db.as_mut().ok_or(USERS_E_NO_STORE)?.policy = policy;
-        self.write_header()?;
+        let db = self.db.as_mut().ok_or(USERS_E_NO_STORE)?;
+        let old = core::mem::replace(&mut db.policy, policy);
+        if let Err(e) = self.write_header() {
+            if let Some(db) = self.db.as_mut() {
+                db.policy = old;
+            }
+            return Err(e);
+        }
+        self.note_slot(USERS_LOG_SETTINGS, actor, self.uid_at(actor), 0);
         self.events.push((USERS_EVENT_SETTINGS, 0));
         Ok(())
     }
@@ -1018,10 +1292,24 @@ mod tests {
     #[derive(Clone, Default)]
     struct MemFile {
         bytes: Rc<RefCell<Option<Vec<u8>>>>,
+        broken: Rc<RefCell<bool>>,
+        log: Rc<RefCell<Vec<u8>>>,
         ready: Rc<RefCell<bool>>,
     }
 
     impl StoreIo for MemFile {
+        fn load_log(&mut self) -> Result<Vec<u8>, ()> {
+            Ok(self.log.borrow().clone())
+        }
+        fn write_log(&mut self, offset: u64, bytes: &[u8]) -> Result<(), ()> {
+            let mut log = self.log.borrow_mut();
+            let end = offset as usize + bytes.len();
+            if log.len() < end {
+                log.resize(end, 0);
+            }
+            log[offset as usize..end].copy_from_slice(bytes);
+            Ok(())
+        }
         fn load(&mut self) -> Result<Option<Vec<u8>>, ()> {
             if !*self.ready.borrow() {
                 return Err(());
@@ -1036,6 +1324,9 @@ mod tests {
             }
         }
         fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), ()> {
+            if *self.broken.borrow() {
+                return Err(());
+            }
             let mut b = self.bytes.borrow_mut();
             let file = b.as_mut().ok_or(())?;
             let end = offset as usize + bytes.len();
@@ -1058,7 +1349,7 @@ mod tests {
             *b = i as u8 ^ 0x5A;
         }
     }
-    const ENV: Env = Env { now, random };
+    const ENV: Env = Env { now, uptime: now, random };
 
     fn seeds() -> Vec<Seed> {
         vec![
@@ -1186,6 +1477,175 @@ mod tests {
         clear.flags = 0;
         p.update(1000, USERS_FIELD_FLAGS, &clear).unwrap();
         assert!(p.logon(Some(b"sergey"), Some(b"s3cret")).is_ok());
+    }
+
+    #[test]
+    fn a_program_cannot_lock_the_console_out() {
+        let file = MemFile { ready: Rc::new(RefCell::new(true)), ..Default::default() };
+        let mut p = plane(&file);
+        p.set_caller(Caller::App(7));
+        for _ in 0..5 {
+            assert_eq!(p.set_settings(&Settings { actor: edit(b"root", b"x").actor, ..p_settings() }), Err(USERS_E_DENIED));
+        }
+        // Programs are shut out, with the right password too; LOGON from
+        // a program is the same road.
+        assert_eq!(p.password(0, &edit(b"root", b"rootpass")), Err(USERS_E_LOCKED));
+        assert_eq!(p.logon(Some(b"root"), Some(b"rootpass")), Err(GateError::Refused));
+        assert_ne!(p.list(0).unwrap().0.flags as u64 & USERS_FLAG_LOCKED_OUT, 0);
+        // The console is not, and its success lifts the programs' lock.
+        p.set_caller(Caller::System);
+        assert!(p.logon(Some(b"root"), Some(b"rootpass")).is_ok());
+        assert_eq!(p.list(0).unwrap().0.flags as u64 & USERS_FLAG_LOCKED_OUT, 0);
+        // The console's own lockout binds programs as well.
+        for _ in 0..5 {
+            let _ = p.logon(Some(b"sergey"), Some(b"wrong"));
+        }
+        p.set_caller(Caller::App(7));
+        assert_eq!(p.update(1000, 0, &edit(b"sergey", b"s3cret")), Err(USERS_E_LOCKED));
+    }
+
+    fn p_settings() -> Settings {
+        Settings {
+            min_password: 8,
+            lockout_attempts: 5,
+            lockout_seconds: 60,
+            hash_iterations: 1000,
+            source: [0; 16],
+            actor: [0; 32],
+            actor_password: [0; 64],
+        }
+    }
+
+    #[test]
+    fn a_flagged_account_changes_its_password_before_anything_else() {
+        let file = MemFile { ready: Rc::new(RefCell::new(true)), ..Default::default() };
+        let mut p = plane(&file);
+        let mut flag = edit(b"root", b"rootpass");
+        flag.flags = USERS_FLAG_MUST_CHANGE as u32;
+        p.update(1000, USERS_FIELD_FLAGS, &flag).unwrap();
+        // A flag alone ends no session.
+        assert!(p.session_changes.is_empty());
+        assert_eq!(p.logon(Some(b"sergey"), Some(b"s3cret")), Err(GateError::MustChange));
+        assert_eq!(p.logon(Some(b"sergey"), Some(b"wrong")), Err(GateError::BadCredential));
+        let mut own = edit(b"sergey", b"s3cret");
+        assert_eq!(p.update(1000, USERS_FIELD_DISPLAY, &own), Err(USERS_E_MUST_CHANGE));
+        put(&mut own.password, b"s3cret");
+        p.db.as_mut().unwrap().policy.min_password = 6;
+        assert_eq!(p.password(1000, &own), Err(USERS_E_SAME_PASSWORD));
+        put(&mut own.password, b"a new one");
+        p.password(1000, &own).unwrap();
+        assert!(p.session_changes.is_empty(), "one's own change keeps one's sessions");
+        assert!(p.logon(Some(b"sergey"), Some(b"a new one")).is_ok());
+        // A flagged administrator manages nobody.
+        p.update(0, USERS_FIELD_FLAGS, &flag).unwrap();
+        let mut reset = edit(b"root", b"rootpass");
+        put(&mut reset.password, b"for sergey");
+        assert_eq!(p.password(1000, &reset), Err(USERS_E_MUST_CHANGE));
+        assert_eq!(p.remove(1000, &reset), Err(USERS_E_MUST_CHANGE));
+    }
+
+    #[test]
+    fn locks_removals_resets_and_rights_reach_the_sessions() {
+        let file = MemFile { ready: Rc::new(RefCell::new(true)), ..Default::default() };
+        let mut p = plane(&file);
+        let mut e = edit(b"root", b"rootpass");
+        put(&mut e.password, b"from the admin");
+        p.password(1000, &e).unwrap();
+        assert_eq!(p.session_changes.pop(), Some(SessionChange::End { uid: 1000 }));
+        e.rights = 1;
+        p.update(1000, USERS_FIELD_RIGHTS, &e).unwrap();
+        assert_eq!(p.session_changes.pop(), Some(SessionChange::Update { uid: 1000, gid: 1000, rights: 1 }));
+        e.flags = USERS_FLAG_LOCKED as u32;
+        p.update(1000, USERS_FIELD_FLAGS, &e).unwrap();
+        assert_eq!(p.session_changes.pop(), Some(SessionChange::End { uid: 1000 }));
+        // Locked already: nothing new to end.
+        p.update(1000, USERS_FIELD_FLAGS, &e).unwrap();
+        assert!(p.session_changes.is_empty());
+        p.remove(1000, &e).unwrap();
+        assert_eq!(p.session_changes.pop(), Some(SessionChange::End { uid: 1000 }));
+    }
+
+    #[test]
+    fn a_refused_write_changes_nothing_in_memory() {
+        let file = MemFile { ready: Rc::new(RefCell::new(true)), ..Default::default() };
+        let mut p = plane(&file);
+        let mut e = edit(b"root", b"rootpass");
+        put(&mut e.name, b"anna");
+        put(&mut e.password, b"long enough");
+        e.rights = 1;
+        *file.broken.borrow_mut() = true;
+        assert_eq!(p.add(&e), Err(USERS_E_IO));
+        assert_eq!(p.remove(1000, &e), Err(USERS_E_IO));
+        assert_eq!(p.update(1000, USERS_FIELD_RIGHTS, &e), Err(USERS_E_IO));
+        assert_eq!(p.password(1000, &e), Err(USERS_E_IO));
+        assert!(p.session_changes.is_empty());
+        *file.broken.borrow_mut() = false;
+        assert_eq!(p.db.as_ref().unwrap().users().count(), 2);
+        assert_eq!(p.logon(Some(b"sergey"), Some(b"s3cret")).unwrap().rights, 7);
+        assert_eq!(p.add(&e).unwrap(), 1001);
+        // An explicit low uid still lands inside the header's count.
+        e.uid = 500;
+        put(&mut e.name, b"low");
+        p.add(&e).unwrap();
+        assert_eq!(Db::parse(&file.bytes.borrow().clone().unwrap()).unwrap().users().count(), 4);
+    }
+
+    #[test]
+    fn an_account_without_service_bits_holds_the_default_ones() {
+        let file = MemFile { ready: Rc::new(RefCell::new(true)), ..Default::default() };
+        let mut p = plane(&file);
+        let mut e = edit(b"root", b"rootpass");
+        put(&mut e.name, b"anna");
+        put(&mut e.password, b"long enough");
+        let uid = p.add(&e).unwrap();
+        assert_eq!(p.logon(Some(b"anna"), Some(b"long enough")).unwrap().rights as u64, USERS_RIGHTS_DEFAULT);
+        // The old stores' zero reads the same way.
+        let db = p.db.as_mut().unwrap();
+        let slot = db.by_uid(uid).unwrap();
+        db.user_mut(slot).rights = USERS_RIGHT_USERS as u32;
+        assert_eq!(
+            p.logon(Some(b"anna"), Some(b"long enough")).unwrap().rights as u64,
+            USERS_RIGHT_USERS | USERS_RIGHTS_DEFAULT
+        );
+        // LOGON cannot carry a longer name.
+        put(&mut e.name, b"sixteen-letters0");
+        assert_eq!(p.add(&e), Err(USERS_E_BAD_FIELD));
+    }
+
+    #[test]
+    fn the_log_names_the_actor_and_shows_each_user_their_own() {
+        let file = MemFile { ready: Rc::new(RefCell::new(true)), ..Default::default() };
+        let mut p = plane(&file);
+        let root = edit(b"root", b"rootpass");
+        let mut e = root;
+        e.rights = 1;
+        let _ = p.logon(Some(b"sergey"), Some(b"wrong"));
+        p.set_caller(Caller::App(7));
+        p.update(1000, USERS_FIELD_RIGHTS, &e).unwrap();
+        p.end_session(5, 1000, b"sergey", &root).unwrap();
+        assert_eq!(p.session_changes.pop(), Some(SessionChange::EndOne { id: 5 }));
+        // One's own session, not another's.
+        assert!(p.end_session(6, 1000, b"sergey", &edit(b"sergey", b"s3cret")).is_ok());
+        assert_eq!(p.end_session(6, 0, b"root", &edit(b"sergey", b"s3cret")), Err(USERS_E_DENIED));
+        p.set_settings(&Settings { actor: root.actor, actor_password: root.actor_password, ..p_settings() }).unwrap();
+        let (all, next) = p.read_log(0, 2, &root).unwrap();
+        assert_eq!(all.iter().map(|r| r.kind as u64).collect::<Vec<_>>(), [USERS_LOG_SETTINGS, USERS_LOG_SESSION_ENDED]);
+        let (rest, end) = p.read_log(next, 9, &root).unwrap();
+        assert_eq!(end, 0);
+        let seen: Vec<_> = rest.iter().map(|r| (r.kind as u64, r.uid, r.actor, r.pid)).collect();
+        assert_eq!(
+            seen,
+            [
+                (USERS_LOG_SESSION_ENDED, 1000, 0, 7),
+                (USERS_LOG_CHANGED, 1000, 0, 7),
+                (USERS_LOG_LOGON_FAILED, 1000, USERS_LOG_NOBODY as u32, 0)
+            ]
+        );
+        assert_eq!(text(&rest[0].name), b"sergey");
+        let (own, _) = p.read_log(0, 9, &edit(b"sergey", b"s3cret")).unwrap();
+        assert!(own.len() == 4 && own.iter().all(|r| r.uid == 1000));
+        assert!(p.proof(&root).is_ok());
+        assert_eq!(p.proof(&edit(b"root", b"nope")), Err(USERS_E_DENIED));
     }
 
     #[test]

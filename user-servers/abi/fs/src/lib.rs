@@ -263,7 +263,7 @@ pub const FS_OP_CLONE_SESSION: u64 = 17;
 /// SRV.Auth only (the `fsau` brand): a fresh connection for a logged-on
 /// user — user `u<uid>`, full rights, the one label `u<uid>` (the
 /// user's home is labeled so; nobody else sees it). The handle word
-/// carries the uid; caps[0] of the reply = the sender, result0 = its
+/// carries the uid, the offset carries the auth session ID; caps[0] of the reply = the sender, result0 = its
 /// brand. Like a clone, it lives until FS_OP_END_SESSION.
 pub const FS_OP_USER_SESSION: u64 = 192;
 /// Ends the caller's own link session (a clone or a user session): its
@@ -277,6 +277,11 @@ pub const FS_OP_END_SESSION: u64 = 193;
 /// holds now. Any rights; no handle, no frame. libposix reads it at
 /// birth: `RLIMIT_NOFILE` is the quota less a few handles of its own.
 pub const FS_OP_SESSION_LIMITS: u64 = 194;
+/// Whose session the caller's is: result0 = 1 and result1 = the uid for
+/// a logged-on user's session (USER_SESSION and every clone of it),
+/// result0 = 0 for any other. SRV.Exec asks it of the session a launch
+/// conveys. With handle 1, result0 is the auth session ID (0 for system sessions).
+pub const FS_OP_SESSION_USER: u64 = 195;
 /// FS_OP_CLONE_SESSION's handle word: the clone's handle quota. `0`
 /// takes the source's; a larger word than the source holds is cut to
 /// the source's (a clone never widens).
@@ -1534,7 +1539,7 @@ impl Request {
             self.opcode,
             FS_OP_OPEN | FS_OP_READ | FS_OP_WRITE | FS_OP_WRITE_BUF | FS_OP_CLOSE | FS_OP_OPEN_BUF
                 | FS_OP_WALK | FS_OP_STAT | FS_OP_READDIR | FS_OP_CREATE | FS_OP_REMOVE | FS_OP_MOUNT | FS_OP_UMOUNT | FS_OP_LINK | FS_OP_APPEND | FS_OP_APPEND_BUF
-                | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_BATCH
+                | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_SESSION_USER | FS_OP_BATCH
                 | FS_OP_OPENAT | FS_OP_RENAME | FS_OP_TRUNCATE | FS_OP_DUP
                 | FS_OP_FSYNC | FS_OP_STATVFS
                 | FS_OP_GETATTR | FS_OP_SETATTR | FS_OP_SETTIME
@@ -1647,7 +1652,7 @@ impl Request {
                 | FS_OP_MEDIA_LIST | FS_OP_FSCK => Ok(()),
             FS_OP_CACHE_PAGE if decode_cache_page(self.offset).is_none() => Err(FS_E_BOUNDS),
             FS_OP_CLOSE | FS_OP_REMOVE | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE
-                | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_TRUNCATE | FS_OP_DUP
+                | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_SESSION_USER | FS_OP_TRUNCATE | FS_OP_DUP
                 | FS_OP_FSYNC => Ok(()),
             // The byte count is the server's check (the area's size).
             FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY => Ok(()),
@@ -2048,7 +2053,8 @@ mod tests {
         // ever was. v7 (the handle budget) adds statuses 18-19 and
         // opcode 194. v9 adds status 20 (E_XDEV — LINK across volumes).
         // v10 adds APPEND (25) and the search plane (SEARCH 200).
-        assert_eq!(FS_VERSION, 10);
+        // v11 adds SESSION_USER (195).
+        assert_eq!((FS_VERSION, FS_OP_SESSION_USER), (11, 195));
         assert_eq!((FS_E_HANDLES, FS_E_NFILE, FS_OP_SESSION_LIMITS), (18, 19, 194));
         assert_eq!(FS_E_XDEV, 20);
         assert_eq!((FS_OP_APPEND, FS_OP_APPEND_BUF, FS_OP_SEARCH), (25, 26, 200));

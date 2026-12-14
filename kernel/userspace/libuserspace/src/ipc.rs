@@ -140,7 +140,8 @@ pub fn worker_recall(worker: CapHandle, worker_kind: CapKind) -> SysResult {
 }
 
 /// `IPC_CHANNEL_CLOSE(handle, kind)` — graceful-close: новые отправки —
-/// CLOSED, получатели дочитывают остаток, затем CLOSED.
+/// CLOSED, получатели дочитывают остаток, затем CLOSED. Право READ:
+/// закрывает приёмная сторона, не отправитель.
 pub fn ipc_channel_close(chan: CapHandle, kind: CapKind) -> SysResult {
     syscall2(abi::SYS_IPC_CHANNEL_CLOSE, chan.0, kind.to_arg())
 }

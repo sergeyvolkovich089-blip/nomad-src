@@ -6,13 +6,13 @@
 //! touches the tables, the core never touches the kernel.
 
 use authabi::{
-    Reply, Request, AUTH_E_BAD_CREDENTIAL, AUTH_E_BAD_OPCODE, AUTH_E_BAD_SESSION, AUTH_E_BOUNDS,
+    Reply, Request, AUTH_E_BAD_OPCODE, AUTH_E_BAD_SESSION, AUTH_E_BOUNDS,
     AUTH_E_NO_MEMORY, AUTH_E_NO_SESSION, AUTH_E_REFUSED, AUTH_OP_BUNDLE_CAP, AUTH_OP_LOGOFF,
-    AUTH_OP_LOGON, AUTH_OP_RIGHTS, AUTH_OP_WHOAMI, VOID_CAP,
+    AUTH_OP_LOGON, AUTH_OP_RIGHTS, AUTH_OP_SESSION_LIVE, AUTH_OP_USER_RIGHTS, AUTH_OP_WHOAMI, VOID_CAP,
 };
 
-use crate::gate::{Gate, GateError};
-use crate::session::{Ledger, SessionError, SessionTable};
+use crate::gate::Gate;
+use crate::session::{Ledger, SessionError, SessionRec, SessionTable};
 use crate::{Mode, NAME_PAD, SOURCES_MAX};
 
 /// The `LOGON` credential as the shell prefetched it.
@@ -122,6 +122,28 @@ impl<G: Gate> AuthCore<G> {
         &self.sessions
     }
 
+    /// Retires one session of `uid` (the account was locked, removed or
+    /// given a new password); repeat until `None`.
+    pub fn retire_uid(&mut self, uid: u32) -> Option<SessionRec> {
+        self.sessions.retire_uid(uid)
+    }
+
+    /// Retires the session `id` (an administrator ended it).
+    pub fn retire_id(&mut self, id: u64) -> Option<SessionRec> {
+        self.sessions.retire_id(id)
+    }
+
+    /// Retires the session of `brand` (its client is gone).
+    pub fn retire_brand(&mut self, brand: u64) -> Option<SessionRec> {
+        let at = self.sessions.of_brand(brand)?;
+        self.sessions.retire(at)
+    }
+
+    /// `uid`'s gid or rights changed: its open sessions follow.
+    pub fn update_uid(&mut self, uid: u32, gid: u32, rights: u32) {
+        self.sessions.update_uid(uid, gid, rights);
+    }
+
     /// A request's first phase.
     pub fn accept(&mut self, req: Request, env: Env) -> Outcome {
         if req.validate().is_err() {
@@ -138,6 +160,8 @@ impl<G: Gate> AuthCore<G> {
             AUTH_OP_LOGOFF => self.logoff(req),
             AUTH_OP_WHOAMI => self.whoami(req, env),
             AUTH_OP_RIGHTS => self.rights(req, env),
+            AUTH_OP_USER_RIGHTS => self.user_rights(req),
+            AUTH_OP_SESSION_LIVE => self.session_live(req),
             _ => self.err(req.tag, AUTH_E_BAD_OPCODE),
         }
     }
@@ -203,8 +227,7 @@ impl<G: Gate> AuthCore<G> {
         };
         let projection = match self.gate.logon(name, credential) {
             Ok(projection) => projection,
-            Err(GateError::BadCredential) => return self.err(req.tag, AUTH_E_BAD_CREDENTIAL),
-            Err(_) => return self.err(req.tag, AUTH_E_REFUSED),
+            Err(e) => return self.err(req.tag, e.code()),
         };
         match self.sessions.bind(
             req.brand,
@@ -367,6 +390,27 @@ impl<G: Gate> AuthCore<G> {
         }
     }
 
+    /// `USER_RIGHTS`: the rights of a user with an open session. A read:
+    /// it never binds one.
+    fn user_rights(&self, req: Request) -> Outcome {
+        match self.sessions.of_uid(req.arg) {
+            Some((rights, id)) => Outcome::Reply {
+                reply: Reply { word1: id, ..Reply::rights(req.tag, rights as u64) },
+                minted: None,
+                revocations: None,
+            },
+            None => self.err(req.tag, AUTH_E_NO_SESSION),
+        }
+    }
+
+    fn session_live(&self, req: Request) -> Outcome {
+        if let Some(rec) = self.sessions.iter_live().find(|rec| rec.id == req.arg) {
+            Outcome::Reply { reply: Reply::rights(req.tag, rec.rights as u64), minted: None, revocations: None }
+        } else {
+            self.err(req.tag, AUTH_E_NO_SESSION)
+        }
+    }
+
     fn err(&self, tag: u64, status: u64) -> Outcome {
         Outcome::Reply { reply: Reply::err(tag, status), minted: None, revocations: None }
     }
@@ -379,6 +423,7 @@ mod tests {
     use std::vec;
 
     use super::*;
+    use authabi::AUTH_E_BAD_CREDENTIAL;
     use crate::{FixedStore, LEDGER_MAX, SESSIONS_MAX};
 
     const BRAND: u64 = 0xAA;
@@ -419,6 +464,41 @@ mod tests {
             Outcome::Reply { reply, .. } => reply,
             Outcome::Mint { .. } => panic!("expected a reply"),
         }
+    }
+
+    #[test]
+    fn session_live_distinguishes_two_logins_of_one_uid() {
+        let mut core = logon_core();
+        let login = req(AUTH_OP_LOGON, 1, VOID_CAP, 0);
+        let first = reply_of(accept(&mut core, login));
+        let second = reply_of(accept(&mut core, Request { brand: FOREIGN, ..login }));
+        assert_eq!((first.status, second.status), (authabi::AUTH_OK, authabi::AUTH_OK));
+        assert_ne!(first.word0, second.word0);
+        assert!(core.retire_id(first.word0).is_some());
+        for (id, expected) in [(first.word0, AUTH_E_NO_SESSION), (second.word0, authabi::AUTH_OK)] {
+            assert_eq!(reply_of(accept(&mut core, req(AUTH_OP_SESSION_LIVE, 2, id, 0))).status, expected);
+        }
+    }
+
+    #[test]
+    fn user_rights_follow_the_open_sessions_of_the_uid() {
+        let mut core = logon_core();
+        let ask = |core: &mut AuthCore<FixedStore>| reply_of(accept(core, req(AUTH_OP_USER_RIGHTS, 3, 0, 0)));
+        // A read: no session is bound for it.
+        assert_eq!(ask(&mut core).status, AUTH_E_NO_SESSION);
+        assert!(core.sessions().is_empty());
+        assert_eq!(reply_of(accept(&mut core, req(AUTH_OP_LOGON, 1, VOID_CAP, 0))).status, authabi::AUTH_OK);
+        let id = core.sessions().iter_live().next().unwrap().id;
+        assert_eq!(ask(&mut core), Reply { word1: id, ..Reply::rights(3, authabi::AUTH_RIGHTS_ALL) });
+        assert_eq!(reply_of(accept(&mut core, req(AUTH_OP_SESSION_LIVE, 5, id, 0))).status, authabi::AUTH_OK);
+        assert_eq!(reply_of(accept(&mut core, req(AUTH_OP_SESSION_LIVE, 5, id + 1, 0))).status, AUTH_E_NO_SESSION);
+        core.update_uid(0, 5, 9);
+        assert_eq!(ask(&mut core), Reply { word1: id, ..Reply::rights(3, 9) });
+        // Another uid has none; a word past 32 bits is no uid.
+        assert_eq!(reply_of(accept(&mut core, req(AUTH_OP_USER_RIGHTS, 4, 1 << 32, 0))).status, AUTH_E_NO_SESSION);
+        assert!(core.retire_uid(0).is_some());
+        assert!(core.retire_uid(0).is_none());
+        assert_eq!(ask(&mut core).status, AUTH_E_NO_SESSION);
     }
 
     #[test]

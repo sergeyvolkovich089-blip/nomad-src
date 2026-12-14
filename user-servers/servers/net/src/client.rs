@@ -151,6 +151,9 @@ pub(crate) fn call(ep: u64, data: &[u64; 4], caps: &[u64; 4]) -> Result<nomad::w
                 &mut sessions[at].as_mut().unwrap_unchecked().session
             },
             None => {
+                let Some(free) = sessions.iter().position(|s| s.is_none()) else {
+                    return Err(0x100); // a live session is never evicted
+                };
                 let va = SESSION_FRONTIER.fetch_add(0x2000, core::sync::atomic::Ordering::Relaxed);
                 let session = nomad::session::ClientSession::connect_conveyed(
                     CapHandle(ep as usize),
@@ -164,7 +167,6 @@ pub(crate) fn call(ep: u64, data: &[u64; 4], caps: &[u64; 4]) -> Result<nomad::w
                     _ => 0x100,
                 })?;
                 let slot = SessionSlot { ep, session };
-                let free = sessions.iter().position(|s| s.is_none()).unwrap_or(0);
                 sessions[free] = Some(slot);
                 // SAFETY: the slot was just written; the mutex pins it.
                 unsafe { &mut sessions[free].as_mut().unwrap_unchecked().session }
@@ -314,16 +316,13 @@ impl FramePool {
 /// mapping, TRANSFER for the train's move) and shepherds it home on
 /// every refusal. **Runs only on the nomad target.**
 fn mint_frame_ref(owned_cap: u64) -> Result<u64, u64> {
-    use nomad::cap::{self, CapHandle, CapKind, Rights};
-    match cap::cap_mint(
-        CapHandle(owned_cap as usize),
-        CapKind::Owned,
-        Rights::READ
-            .union(Rights::WRITE)
-            .union(Rights::MAP)
-            .union(Rights::TRANSFER),
-        0,
-    ) {
+    use nomad::cap::Rights;
+    mint_ref(owned_cap, Rights::READ.union(Rights::WRITE).union(Rights::MAP).union(Rights::TRANSFER))
+}
+
+fn mint_ref(owned_cap: u64, rights: nomad::cap::Rights) -> Result<u64, u64> {
+    use nomad::cap::{self, CapHandle, CapKind};
+    match cap::cap_mint(CapHandle(owned_cap as usize), CapKind::Owned, rights, 0) {
         nomad::SysResult::Ok(handle) => Ok(handle as u64),
         nomad::SysResult::Err(code) => Err(code as u64),
     }
@@ -431,7 +430,9 @@ impl NicClient {
         };
         match self.call_req(&req) {
             Some(reply) => match reply.status {
-                NIC_OK => Ok(reply.result0 as usize),
+                // The length bounds a read of our frame: never the
+                // driver's word alone.
+                NIC_OK if reply.result0 <= FRAME_LEN as u64 => Ok(reply.result0 as usize),
                 NIC_E_EMPTY => Err(NIC_E_EMPTY),
                 _ => Err(NIC_E_IO),
             },
@@ -566,16 +567,25 @@ pub struct RealPluginCall;
 
 impl PluginCall for RealPluginCall {
     fn hook(&mut self, plugin_ep: u64, hook: u64, frame_cap: u64, frame_len: usize) -> u64 {
+        use nomad::cap::Rights;
+        // The train moves references, and the plugin only reads: a fresh
+        // read-only one per call (as `NicClient::tx`).
+        let rights = Rights::READ.union(Rights::MAP).union(Rights::TRANSFER);
+        let Ok(reference) = mint_ref(frame_cap, rights) else {
+            return VERDICT_UNKNOWN;
+        };
         let req = PlugRequest {
             opcode: netplugabi::NETPLUG_OP_HOOK,
             tag: 0,
             hook,
             frame_len: frame_len as u64,
-            frame_cap,
+            frame_cap: reference,
         };
         let (mut data, mut caps) = ([0u64; 4], [0u64; 4]);
         req.encode(&mut data, &mut caps);
         let Ok(out) = call(plugin_ep, &data, &caps) else {
+            // The send-undo returned the reference to our table.
+            let _ = nomad::cap::cap_destroy(nomad::cap::CapHandle(reference as usize));
             return VERDICT_UNKNOWN; // a dead plugin drops — fail-closed
         };
         // The reply's verdict is data[1].

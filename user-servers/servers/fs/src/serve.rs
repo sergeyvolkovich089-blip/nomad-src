@@ -602,7 +602,15 @@ impl<K: KernelSeam> FsServer<K> {
                 Ok((quota, held)) => Reply::ok(req.tag, u64::from(quota), held as u64),
                 Err(e) => Reply::err(req.tag, e),
             },
-            fs::FS_OP_USER_SESSION => self.op_user_session(req.tag, brand, req.handle),
+            fs::FS_OP_SESSION_USER if req.handle == 1 => match self.vfs.auth_session(brand) {
+                Ok(id) => Reply::ok(req.tag, id, 0),
+                Err(e) => Reply::err(req.tag, e),
+            },
+            fs::FS_OP_SESSION_USER => match self.vfs.session_uid(brand) {
+                Ok(uid) => Reply::ok(req.tag, u64::from(uid.is_some()), u64::from(uid.unwrap_or(0))),
+                Err(e) => Reply::err(req.tag, e),
+            },
+            fs::FS_OP_USER_SESSION => self.op_user_session(req.tag, brand, req.handle, req.offset),
             fs::FS_OP_END_SESSION => {
                 if self.link_sessions.remove(&brand) {
                     self.read_clones.remove(&brand);
@@ -2105,7 +2113,7 @@ impl<K: KernelSeam> FsServer<K> {
     }
 
     /// FS_OP_USER_SESSION: SRV.Auth's word only.
-    fn op_user_session(&mut self, tag: u64, caller: u64, uid: u64) -> Reply {
+    fn op_user_session(&mut self, tag: u64, caller: u64, uid: u64, id: u64) -> Reply {
         if caller != fs::FS_AUTH_BRAND {
             return Reply::err(tag, fs::FS_E_PERM);
         }
@@ -2118,7 +2126,7 @@ impl<K: KernelSeam> FsServer<K> {
         let Some(brand) = self.link_brand() else {
             return Reply::err(tag, FS_E_BUSY);
         };
-        if let Err(status) = self.vfs.user_session(brand, uid) {
+        if let Err(status) = self.vfs.user_session(brand, uid, id) {
             return Reply::err(tag, status);
         }
         self.link_reply(tag, brand)
@@ -2582,6 +2590,9 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
                 let mark = if mounted { '+' } else { '-' };
                 nomad::log::log(alloc::format!("fs: {mark} {name}").as_bytes());
             }
+        } else if inv.data[0] == fs::FS_OP_MEDIA_ARRIVE {
+            // Nobody waits for this answer: the log is its only reader.
+            nomad::log::log(alloc::format!("fs: medium refused ({})", reply[1]).as_bytes());
         } else if inv.data[0] == fs::FS_OP_MEDIA_REMOVE && reply[1] == fs::FS_OK {
             nomad::log::log(b"fs: removable medium removed");
         }
@@ -2645,6 +2656,7 @@ fn reads_no_clock(opcode: u64) -> bool {
             | fs::FS_OP_CLONE_SESSION
             | fs::FS_OP_USER_SESSION
             | fs::FS_OP_SESSION_LIMITS
+            | fs::FS_OP_SESSION_USER
             | FS_OP_OPENAT
             | FS_OP_DUP
             | FS_OP_STATVFS
@@ -2838,7 +2850,7 @@ mod tests {
         assert_eq!(call(&mut srv, 7, [fs::FS_OP_USER_SESSION, 1, 1000, 0], [VOID_CAP; 4]).status, fs::FS_E_PERM);
         srv.vfs.register_session(fs::FS_AUTH_BRAND, "srv-auth", crate::server::R_ALL);
         srv.vfs.grant_labels(fs::FS_AUTH_BRAND, &[fs::FS_LABEL_ALL]).unwrap();
-        let anna = call(&mut srv, fs::FS_AUTH_BRAND, [fs::FS_OP_USER_SESSION, 2, 1001, 0], [VOID_CAP; 4]);
+        let anna = call(&mut srv, fs::FS_AUTH_BRAND, [fs::FS_OP_USER_SESSION, 2, 1001, 42], [VOID_CAP; 4]);
         assert_eq!(anna.status, fs::FS_OK);
         let bob = call(&mut srv, fs::FS_AUTH_BRAND, [fs::FS_OP_USER_SESSION, 3, 1002, 0], [VOID_CAP; 4]);
         assert_eq!(bob.status, fs::FS_OK);
@@ -2847,6 +2859,18 @@ mod tests {
         assert!(srv.vfs.holds(anna.result0, b"u1001"));
         assert!(!srv.vfs.holds(anna.result0, b"u1002"));
         assert!(!srv.vfs.holds(anna.result0, b"auth"));
+        // The uid follows every clone; the boot sessions have none.
+        let whose = |srv: &mut FsServer<FakeKernel>, brand| {
+            let r = call(srv, brand, [fs::FS_OP_SESSION_USER, 9, 0, 0], [VOID_CAP; 4]);
+            (r.status, r.result0, r.result1)
+        };
+        let full = call(&mut srv, anna.result0, [fs::FS_OP_CLONE_SESSION, 4, 0, 0], [VOID_CAP; 4]).window_cap;
+        for brand in [anna.result0, full] {
+            let identity = call(&mut srv, brand, [fs::FS_OP_SESSION_USER, 9, 1, 0], [VOID_CAP; 4]);
+            assert_eq!((identity.status, identity.result0), (fs::FS_OK, 42));
+            assert_eq!(whose(&mut srv, brand), (fs::FS_OK, 1, 1001));
+        }
+        assert_eq!(whose(&mut srv, 7), (fs::FS_OK, 0, 0));
         // `*` holds every label.
         assert!(srv.vfs.holds(fs::FS_AUTH_BRAND, b"u1002"));
     }

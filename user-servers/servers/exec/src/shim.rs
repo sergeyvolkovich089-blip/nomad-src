@@ -59,6 +59,11 @@ pub struct LoopWorld<'a> {
     pub gate: &'a dyn GateOracle,
 }
 
+/// Auth's callback uses a badge outside the PID range and a word routed
+/// by ServerLoop to Handler::notify.
+pub const AUTH_BADGE: u64 = 0x61757468_00000000;
+pub const AUTH_WAKE: u64 = 1 << 60;
+
 /// Serves one non-CALL delivery — the fault and death branches (the
 /// host tests call this directly; the marker check is the loop's).
 /// `data` is the loop's own word: a death delivery carries
@@ -100,6 +105,31 @@ pub fn on_delivery<S: LaunchSeam>(
                 world.registry.set_exit(app.pid, word);
                 world.watches.on_death(app.pid, word);
                 wake_waiters(world, seam, app.pid);
+            }
+        }
+        OPC_NOTIFY if brand == AUTH_BADGE && data[1] == AUTH_WAKE => {
+            let (mut cursor, mut stopped) = (0, 0);
+            while let Some((app, next)) = world.registry.walk(cursor) {
+                cursor = next;
+                if app.auth_session == 0 ||
+                   !seam.session_ended(world.authority.auth_door, app.auth_session) {
+                    continue;
+                }
+                if app.exit.is_some() {
+                    world.registry.remove_by_pid(app.pid);
+                    continue;
+                }
+                if seam.task_destroy(app.proc_cap).is_err() { continue; }
+                stopped += 1;
+                let _ = seam.cap_drop(app.service);
+                if app.fs_session != 0 { seam.fs_end_session(app.fs_session); }
+                if app.app_pool != 0 { seam.pool_drop(app.app_pool); }
+                world.watches.on_death(app.pid, crate::watch::KILL_WORD);
+                wake_waiters(world, seam, app.pid);
+                world.registry.remove_by_pid(app.pid);
+            }
+            if stopped != 0 {
+                seam.session_programs_stopped(stopped);
             }
         }
         OPC_NOTIFY => {
@@ -293,6 +323,7 @@ mod tests {
         fn task_start(&mut self, _p: u64, _i: u64, _s: u64, _a: u64, _t: u64) -> Result<(), u64> {
             Ok(())
         }
+        fn session_ended(&mut self, _: u64, id: u64) -> bool { id == 42 }
         fn task_destroy(&mut self, proc: u64) -> Result<(), u64> {
             self.destroyed.push(proc);
             Ok(())
@@ -327,6 +358,31 @@ mod tests {
     }
 
     #[test]
+    fn ending_one_login_stops_only_its_live_programs() {
+        let mut apps = Apps::new();
+        for (pid, id) in [(7, 42), (8, 0), (9, 43), (10, 42)] {
+            apps.add(App { brand: 12, pid, task_id: pid, proc_cap: pid, auth_session: id,
+                           service: 99, granted_mask: 0, exit: None, name: [0; 16],
+                           fs_session: 0, app_pool: 0 }).unwrap();
+        }
+        let mut world = LoopWorld {
+            registry: &mut apps, pending: &mut ArgvStore::new(), waits: &mut PendingWaits::new(),
+            watches: &mut Watches::new(), gate: gate(),
+            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 1,
+                media_door: 0, net_door: 0, devices_door: 0, wayland_door: 0 },
+        };
+        let mut seam = DestroyOnly { sent: std::vec![], destroyed: std::vec![], woken: std::vec![], doors: std::vec![] };
+        for _ in 0..2 {
+            on_delivery(&mut world, &mut seam, OPC_NOTIFY, AUTH_BADGE, &[0, AUTH_WAKE, 0, 0]);
+        }
+        assert_eq!(seam.destroyed, [7, 10]);
+        assert_eq!(world.registry.by_pid(8).unwrap().exit, None);
+        assert_eq!(world.registry.by_pid(9).unwrap().exit, None);
+        assert!(world.registry.by_pid(7).is_none());
+        assert!(world.registry.by_pid(10).is_none());
+    }
+
+    #[test]
     fn a_death_zombies_by_badge_and_a_suppressed_word_dies_quietly() {
         let mut apps = Apps::new();
         apps.add(App {
@@ -335,6 +391,7 @@ mod tests {
             service: 0x97,
             task_id: 0x70,
             proc_cap: 0x99,
+            auth_session: 0,
             granted_mask: 1,
             exit: None,
             name: [0; 16],
@@ -391,6 +448,7 @@ mod tests {
             service: 0x98,
             task_id: 0x80,
             proc_cap: 0x98,
+            auth_session: 0,
             granted_mask: 1,
             exit: None,
             name: [0; 16],
@@ -420,7 +478,7 @@ mod tests {
     #[test]
     fn a_keeper_death_fans_out_to_the_watchers_and_a_suppressed_one_does_not() {
         let mut apps = Apps::new();
-        apps.add(App { brand: 0xAA, pid: 9, service: 0x90, task_id: 0x91, proc_cap: 0x92, granted_mask: 1, exit: None, name: [0; 16], fs_session: 0, app_pool: 0 })
+        apps.add(App { brand: 0xAA, pid: 9, service: 0x90, task_id: 0x91, proc_cap: 0x92, auth_session: 0, granted_mask: 1, exit: None, name: [0; 16], fs_session: 0, app_pool: 0 })
             .unwrap();
         let mut pending = ArgvStore::new();
         let mut waits = PendingWaits::new();

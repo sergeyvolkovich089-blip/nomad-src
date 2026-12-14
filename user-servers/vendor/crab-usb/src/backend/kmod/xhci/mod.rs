@@ -13,6 +13,8 @@ mod transfer;
 
 pub(crate) use def::*;
 pub use device::Device;
+#[cfg(test)]
+pub(crate) use endpoint::tests::test_kernel_with;
 pub use host::Xhci;
 use usb_if::host::hub::Speed;
 
@@ -24,7 +26,7 @@ fn parse_default_max_packet_size_from_port_speed(speed: Speed) -> u16 {
         Speed::Low => 8,               // Low Speed → 8 bytes
         Speed::High => 64,             // High Speed → 64 bytes
         Speed::SuperSpeed => 512,      // SuperSpeed → 512 bytes
-        Speed::SuperSpeedPlus => 1024, // SuperSpeedPlus → 1024 bytes
+        Speed::SuperSpeedPlus => 512,  // Nomad patch: 512 at every SuperSpeed rate
         Speed::Wireless => unimplemented!("Wireless"),
     }
 }

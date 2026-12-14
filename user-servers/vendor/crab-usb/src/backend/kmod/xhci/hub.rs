@@ -12,7 +12,9 @@ use futures::{FutureExt, future::BoxFuture, task::AtomicWaker};
 use usb_if::{err::USBError, host::hub::Speed};
 
 use super::reg::{MemMapper, PortStatusRegisters, XhciRegisters};
-use crate::backend::kmod::hub::{HubInfo, HubOp, PortChangeInfo, PortEvent, PortState};
+use crate::backend::kmod::hub::{
+    HubInfo, HubOp, MAX_PORT_ATTEMPTS, PortChangeInfo, PortEvent, PortState,
+};
 
 pub struct PortChangeWaker {
     ports: Arc<UnsafeCell<Vec<Port>>>,
@@ -31,6 +33,8 @@ impl PortChangeWaker {
                 change_waker: AtomicWaker::new(),
                 changed: AtomicBool::new(false),
                 state: PortState::Uninit,
+                attempts: 0,
+                skip: false,
             });
         }
         Self {
@@ -52,6 +56,10 @@ pub struct Port {
     change_waker: AtomicWaker,
     changed: AtomicBool,
     state: PortState,
+    /// Nomad patch: enumerations since the last physical connect.
+    attempts: u8,
+    /// Nomad patch: failed in this pass.
+    skip: bool,
 }
 
 /// xHCI Root Hub
@@ -110,6 +118,25 @@ impl HubOp for XhciRootHub {
     fn slot_id(&self) -> u8 {
         0
     }
+
+    fn start_pass(&mut self) {
+        for port in self.ports_mut() {
+            port.skip = false;
+        }
+    }
+
+    fn fail_port(&mut self, port_id: u8) -> BoxFuture<'_, ()> {
+        let index = usize::from(port_id - 1);
+        // Back to the default state for the next attempt.
+        self.portsc.update_volatile_at(index, |portsc| {
+            portsc.set_0_port_enabled_disabled();
+            portsc.set_port_reset();
+        });
+        let port = &mut self.ports_mut()[index];
+        port.state = PortState::Uninit;
+        port.skip = true;
+        async {}.boxed()
+    }
 }
 
 impl XhciRootHub {
@@ -140,19 +167,52 @@ impl XhciRootHub {
         Ok(events)
     }
 
+    /// Nomad patch: clears the port's change bits and tells whether the
+    /// connection changed. The controller reports a port again only after
+    /// all of them are clear (xHCI 4.19.2), and a quick replug is visible
+    /// in nothing else.
+    fn acknowledge_changes(&mut self, index: usize) -> bool {
+        let status = self.portsc.read_volatile_at(index);
+        if status.port_reset() {
+            // Writing PR back would restart the reset; its end comes as
+            // another change.
+            return false;
+        }
+        let connection = status.connect_status_change();
+        if connection
+            || status.port_enabled_disabled_change()
+            || status.warm_port_reset_change()
+            || status.over_current_change()
+            || status.port_reset_change()
+            || status.port_link_state_change()
+            || status.port_config_error_change()
+        {
+            // Write-one-to-clear: the ones just read go back.
+            self.portsc.update_volatile_at(index, |portsc| {
+                portsc.set_0_port_enabled_disabled();
+            });
+        }
+        connection
+    }
+
     fn handle_disconnected(&mut self) -> Vec<PortEvent> {
-        let disconnected = self
-            .ports()
-            .iter()
-            .filter(|port| matches!(port.state, PortState::Probed))
-            .filter_map(|port| {
-                let index = usize::from(port.port_id - 1);
-                (!self.portsc.read_volatile_at(index).current_connect_status())
-                    .then_some(port.port_id)
-            })
-            .collect::<Vec<_>>();
-        for port_id in &disconnected {
-            self.ports_mut()[usize::from(*port_id - 1)].state = PortState::Uninit;
+        let mut disconnected = Vec::new();
+        for index in 0..self.portsc.len() {
+            let status = self.portsc.read_volatile_at(index);
+            let replugged = self.acknowledge_changes(index);
+            let port = &mut self.ports_mut()[index];
+            if replugged {
+                port.attempts = 0;
+                port.skip = false;
+            }
+            if matches!(port.state, PortState::Probed)
+                && (replugged
+                    || !status.current_connect_status()
+                    || !status.port_enabled_disabled())
+            {
+                port.state = PortState::Uninit;
+                disconnected.push(port.port_id);
+            }
         }
         disconnected
             .into_iter()
@@ -196,6 +256,7 @@ impl XhciRootHub {
             .ports()
             .iter()
             .filter(|port| matches!(port.state, PortState::Reseted))
+            .filter(|port| !port.skip && port.attempts < MAX_PORT_ATTEMPTS)
             .map(|p| p.port_id)
             .collect::<Vec<_>>();
 
@@ -205,6 +266,17 @@ impl XhciRootHub {
             let i = (id - 1) as usize;
             let portsc = self.portsc.read_volatile_at(i);
             if !portsc.current_connect_status() {
+                // Nomad patch: a dead SuperSpeed link (SS.Inactive,
+                // Compliance) comes back only after a warm reset.
+                if matches!(portsc.port_link_state(), 6 | 10) && !portsc.port_reset() {
+                    self.portsc.update_volatile_at(i, |portsc| {
+                        portsc.set_0_port_enabled_disabled();
+                        portsc.set_warm_port_reset();
+                    });
+                    let port = &mut self.ports_mut()[i];
+                    port.state = PortState::Uninit;
+                    port.attempts += 1;
+                }
                 continue;
             }
             if !portsc.port_enabled_disabled() {
@@ -228,7 +300,11 @@ impl XhciRootHub {
             let speed = Speed::from_xhci_portsc(speed_raw);
             debug!("Port {} device connected at speed {:?}", id, speed);
             debug!("Port {} : \r\n {:?}", id, portsc);
-            self.ports_mut()[i].state = PortState::Probed;
+            // The connect being handled is not a replug.
+            self.acknowledge_changes(i);
+            let port = &mut self.ports_mut()[i];
+            port.state = PortState::Probed;
+            port.attempts += 1;
 
             out.push(PortChangeInfo {
                 root_port_id: id,

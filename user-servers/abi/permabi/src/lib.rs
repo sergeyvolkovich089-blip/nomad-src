@@ -290,7 +290,9 @@ pub const fn console_launch(opcode: u64) -> bool {
 pub const PM_OK: u64 = 0;
 /// The opcode is not one this server speaks.
 pub const PM_E_BAD_OPCODE: u64 = 1;
-/// The request lacks the authority it needs (no/void FS cap or purse).
+/// The request lacks the authority it needs: no/void FS cap or purse
+/// (detail 0), or the user's account does not hold a service the
+/// manifest declares (detail = the missing RIGHT_* bits).
 pub const PM_E_NO_AUTHORITY: u64 = 2;
 /// A file read refused (no such handle, a closed session, a short or
 /// oversized sidecar — the detail word names which).
@@ -501,6 +503,12 @@ pub const PM_AUTH_BRAND: u64 = u32::from_le_bytes(*b"aupm") as u64;
 /// An app's own brand at SRV.Auth: the pid under the `au` tag.
 pub const fn auth_app_brand(pid: u64) -> u64 {
     (u16::from_le_bytes(*b"au") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
+/// Whether `badge` is a program's own at SRV.Auth's door (the manager
+/// mints them; a system server's grant carries another word).
+pub const fn is_auth_app_brand(badge: u64) -> bool {
+    badge >> 48 == u16::from_le_bytes(*b"au") as u64
 }
 
 /// The `media` service (2026-12-11): the file server's media words that

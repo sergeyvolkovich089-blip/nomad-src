@@ -39,6 +39,30 @@ pub(crate) trait EndpointOp: Send + Any + 'static {
     fn reset(&mut self) -> EndpointResetFuture {
         Box::pin(async { Err(TransferError::NotSupported) })
     }
+
+    /// Nomad patch: whether the request's time limit has passed.
+    fn expired(&self, _id: RequestId) -> bool {
+        false
+    }
+
+    /// Nomad patch: takes the endpoint's ring back from the controller.
+    fn stop(&mut self) -> EndpointResetFuture {
+        Box::pin(async { Err(TransferError::NotSupported) })
+    }
+
+    /// Nomad patch: completes every request as cancelled after [`Self::stop`].
+    fn retire_stopped(&mut self) {}
+
+    /// Nomad patch: makes a stopped endpoint usable again.
+    fn restart(&mut self) -> EndpointResetFuture {
+        Box::pin(async { Err(TransferError::NotSupported) })
+    }
+
+    /// Nomad patch: brings a control endpoint back after a failed
+    /// transfer, if the controller halted it.
+    fn recover_control(&mut self) -> EndpointResetFuture {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 pub type EndpointResetFuture =
@@ -131,6 +155,66 @@ impl EndpointHandle {
         EndpointRequestFuture { id, endpoint: self }.await
     }
 
+    /// Nomad patch: one control transfer. A failure never leaves the pipe
+    /// halted (a STALL of an optional request is normal), and a device
+    /// that never answers costs the time limit, not the whole driver.
+    pub(crate) async fn control(
+        &self,
+        request: TransferRequest,
+    ) -> Result<TransferCompletion, TransferError> {
+        let id = self.submit(request)?;
+        let error = match (ControlRequestFuture { id, endpoint: self }).await {
+            Some(Ok(done)) => return Ok(done),
+            Some(Err(error)) => error,
+            None => match self.abort(id).await {
+                Some(Ok(done)) => return Ok(done),
+                Some(Err(TransferError::Cancelled)) | None => return Err(TransferError::Timeout),
+                Some(Err(error)) => error,
+            },
+        };
+        let recover = self.inner.lock().raw.recover_control();
+        if let Err(failed) = recover.await {
+            warn!("control endpoint not recovered after {error}: {failed}");
+        }
+        Err(error)
+    }
+
+    /// Nomad patch: stops the endpoint and gives up its requests; returns
+    /// what became of `id` (it may have completed at the last moment).
+    /// Afterwards the controller no longer touches the buffers. If it
+    /// refuses to stop, they are still its own: then this never returns,
+    /// and the caller's own limit decides.
+    pub async fn abort(
+        &self,
+        id: RequestId,
+    ) -> Option<Result<TransferCompletion, TransferError>> {
+        let stop = self.inner.lock().raw.stop();
+        let stopped = stop.await;
+        let result = self.inner.lock().raw.reclaim_request(id);
+        if let Err(error) = stopped {
+            // A halted endpoint cannot be stopped, but its request is over.
+            if result.is_some() {
+                return result;
+            }
+            warn!("endpoint does not stop: {error}");
+            return core::future::pending().await;
+        }
+        let restart = {
+            let mut inner = self.inner.lock();
+            inner.raw.retire_stopped();
+            inner.raw.restart()
+        };
+        if let Err(error) = restart.await {
+            warn!("endpoint does not restart: {error}");
+        }
+        match result {
+            Some(Ok(done)) => Some(Ok(done)),
+            // "Stopped" is the abort itself, not an error of the device.
+            Some(Err(_)) => Some(Err(TransferError::Cancelled)),
+            None => self.inner.lock().raw.reclaim_request(id),
+        }
+    }
+
     #[allow(unused)]
     pub(crate) fn with_raw_mut<T: EndpointOp, R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         let mut inner = self.inner.lock();
@@ -177,6 +261,26 @@ impl Future for EndpointRequestFuture<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         this.endpoint.poll_request(this.id, cx)
+    }
+}
+
+/// `None` when the request's time limit passed first. The limit is seen
+/// only when polled: an executor that polls on wake-ups alone needs a
+/// timer of its own (and then provides no `KernelOp::now`).
+struct ControlRequestFuture<'a> {
+    id: RequestId,
+    endpoint: &'a EndpointHandle,
+}
+
+impl Future for ControlRequestFuture<'_> {
+    type Output = Option<Result<TransferCompletion, TransferError>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.endpoint.poll_request(self.id, cx) {
+            Poll::Ready(result) => Poll::Ready(Some(result)),
+            Poll::Pending if self.endpoint.inner.lock().raw.expired(self.id) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

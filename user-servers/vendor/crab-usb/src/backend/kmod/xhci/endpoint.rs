@@ -5,7 +5,10 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use ax_sync::SpinLock as Mutex;
 use dma_api::DmaDirection;
@@ -84,6 +87,8 @@ struct SubmittedTd {
     kind: SubmittedTdKind,
     trb_count: usize,
     cancelled: bool,
+    /// Nomad patch: when a control transfer is given up.
+    deadline: Option<Duration>,
     waker: AtomicWaker,
 }
 
@@ -133,6 +138,9 @@ pub struct Endpoint {
 // heap-allocated completion slot (`Finished`), so 16-page rings took ~450 KiB
 // of heap and 16 DMA pages per endpoint. See vendor/crab-usb/NOMAD-PATCHES.md.
 const ENDPOINT_RING_PAGES: usize = 2;
+
+/// Nomad patch: the limit of one control transfer (Linux uses the same).
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Endpoint {
     pub fn new(
@@ -270,7 +278,15 @@ impl Endpoint {
             return Err(TransferError::Cancelled);
         }
 
-        if matches!(event.completion_code(), Ok(CompletionCode::StallError)) {
+        // Nomad patch: not only a STALL halts the endpoint (xHCI 4.10.2).
+        if matches!(
+            event.completion_code(),
+            Ok(CompletionCode::StallError
+                | CompletionCode::UsbTransactionError
+                | CompletionCode::BabbleDetectedError
+                | CompletionCode::SplitTransactionError)
+        ) && !matches!(submitted.kind, SubmittedTdKind::Iso { .. })
+        {
             self.halted.store(true, Ordering::Release);
         }
         if !matches!(submitted.kind, SubmittedTdKind::Iso { .. }) {
@@ -724,6 +740,10 @@ impl EndpointOp for Endpoint {
         let data_len = transfer.buffer_len();
         let dir = transfer.direction;
         let request_id = self.allocate_request_id();
+        let deadline = match &transfer.kind {
+            TransferKind::Control(_) => self.kernel.now().map(|now| now + CONTROL_TIMEOUT),
+            _ => None,
+        };
 
         let kind = match &transfer.kind {
             TransferKind::Control(t) => {
@@ -849,6 +869,7 @@ impl EndpointOp for Endpoint {
                 kind,
                 trb_count: required_trbs,
                 cancelled: false,
+                deadline,
                 waker: AtomicWaker::new(),
             },
         );
@@ -919,6 +940,31 @@ impl EndpointOp for Endpoint {
             .ok_or(TransferError::InvalidEndpoint)?;
         submitted.cancelled = true;
         Ok(())
+    }
+
+    fn expired(&self, id: RequestId) -> bool {
+        self.inflight
+            .get(&Self::private_request_id(id))
+            .and_then(|submitted| submitted.deadline)
+            .zip(self.kernel.now())
+            .is_some_and(|(deadline, now)| now >= deadline)
+    }
+
+    fn stop(&mut self) -> EndpointResetFuture {
+        self.stop_future()
+    }
+
+    fn retire_stopped(&mut self) {
+        self.retire_all_after_stop();
+    }
+
+    fn restart(&mut self) -> EndpointResetFuture {
+        self.resume_future()
+    }
+
+    fn recover_control(&mut self) -> EndpointResetFuture {
+        // Nothing to do unless the controller halted the endpoint.
+        self.reset()
     }
 
     fn reset(&mut self) -> EndpointResetFuture {
@@ -1053,7 +1099,7 @@ impl EndpointDescriptorExt for EndpointDescriptor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use alloc::{
         alloc::{alloc_zeroed, dealloc},
         sync::Arc,
@@ -1155,6 +1201,10 @@ mod tests {
     static TEST_KERNEL: TestKernel = TestKernel;
 
     fn test_kernel() -> Kernel {
+        test_kernel_with(&TEST_KERNEL)
+    }
+
+    pub(crate) fn test_kernel_with(osal: &'static dyn KernelOp) -> Kernel {
         Kernel::new(
             dma_api::DeviceDma::new(
                 dma_api::DmaDeviceInfo::new(
@@ -1164,7 +1214,7 @@ mod tests {
                 ),
                 &TEST_KERNEL,
             ),
-            &TEST_KERNEL,
+            osal,
         )
     }
 

@@ -334,8 +334,7 @@ impl SockTable {
         net: &mut dyn NetPlane,
     ) -> Result<(), Errno> {
         let old = self.row(id)?.server_id;
-        let src_port = EPHEMERAL_BASE + (id as u16 % 16000);
-        let handle = net.dial(src_port, dst, dst_port)?;
+        let (src_port, handle) = self.from_free_port(id, |port| net.dial(port, dst, dst_port))?;
         if let Some(prev) = old {
             let _ = net.close(prev);
         }
@@ -349,9 +348,11 @@ impl SockTable {
     /// `bind(2)`: the listen word — the server's own door. Port 0
     /// takes an ephemeral word (B.2 — POSIX's own assign rule).
     pub fn bind(&mut self, id: u64, port: u16, net: &mut dyn NetPlane) -> Result<(), Errno> {
-        let port = if port == 0 { self.ephemeral(id) } else { port };
         let old = self.row(id)?.server_id;
-        let handle = net.listen(port)?;
+        let (port, handle) = match port {
+            0 => self.from_free_port(id, |port| net.listen(port))?,
+            port => (port, net.listen(port)?),
+        };
         if let Some(prev) = old {
             let _ = net.close(prev);
         }
@@ -392,7 +393,7 @@ impl SockTable {
         data: &[u8],
         net: &mut dyn NetPlane,
     ) -> Result<usize, Errno> {
-        let row = self.socks.get_mut(&id).ok_or(Errno::BadF)?;
+        let row = self.row(id)?;
         if row.shut_wr {
             return Err(Errno::Pipe);
         }
@@ -400,8 +401,8 @@ impl SockTable {
             Some(h) => h,
             None => {
                 // The fresh slot: dial the ephemeral lane first.
-                let src_port = EPHEMERAL_BASE + (id as u16 % 16000);
-                let h = net.dial(src_port, dst, dst_port)?;
+                let (src_port, h) = self.from_free_port(id, |port| net.dial(port, dst, dst_port))?;
+                let row = self.socks.get_mut(&id).ok_or(Errno::BadF)?;
                 row.server_id = Some(h);
                 row.bound = src_port;
                 row.peer = Some((dst, dst_port));
@@ -467,9 +468,9 @@ impl SockTable {
                 _ => Errno::ConnRefused,
             });
         }
-        let src_port = self.ephemeral(id);
-        let handle = match net.stream_dial(src_port, dst, dst_port) {
-            Ok(h) => h,
+        let dialed = self.from_free_port(id, |port| net.stream_dial(port, dst, dst_port));
+        let (src_port, handle) = match dialed {
+            Ok(lane) => lane,
             Err(e) => {
                 // The refused dial lands in SO_ERROR's row too (the
                 // nonblocking connect's report word).
@@ -524,6 +525,25 @@ impl SockTable {
     /// range (the same word the dials use).
     fn ephemeral(&self, id: u64) -> u16 {
         EPHEMERAL_BASE + (id.wrapping_add(self.salt) % 16000) as u16
+    }
+
+    /// Opens a lane from an ephemeral port, moving on while the port is
+    /// somebody else's (the server keeps a port to one holder).
+    fn from_free_port(
+        &self,
+        id: u64,
+        mut open: impl FnMut(u16) -> Result<u64, Errno>,
+    ) -> Result<(u16, u64), Errno> {
+        const TRIES: u64 = 8;
+        for step in 0..TRIES {
+            // A stride, so neighbours' runs of ports do not overlap.
+            let port = self.ephemeral(id.wrapping_add(step * 1009));
+            match open(port) {
+                Err(Errno::AddrInUse) => {}
+                other => return other.map(|handle| (port, handle)),
+            }
+        }
+        Err(Errno::AddrInUse)
     }
 
     /// `shutdown(2)` (B.2): the LOCAL half-close — the wire has no FIN
@@ -735,6 +755,45 @@ mod tests {
         // is `!pending.is_empty()`, false here).
         assert_eq!(t.recv(s, &mut buf, &mut net), Err(Errno::Again));
         assert!(!t.poll(s, &mut net).unwrap());
+    }
+
+    /// A port somebody else holds is not the end of the dial.
+    #[test]
+    fn a_taken_port_moves_the_dial_on() {
+        struct Busy(Vec<u16>);
+        impl NetPlane for Busy {
+            fn dial(&mut self, src: u16, _: [u8; 4], _: u16) -> Result<u64, Errno> {
+                self.0.push(src);
+                if self.0.len() < 3 { Err(Errno::AddrInUse) } else { Ok(9) }
+            }
+            fn listen(&mut self, _: u16) -> Result<u64, Errno> {
+                Err(Errno::AddrInUse)
+            }
+            fn send(&mut self, _: u64, _: &[u8]) -> Result<usize, Errno> {
+                Err(Errno::Io)
+            }
+            fn send_to(&mut self, _: u64, _: [u8; 4], _: u16, _: &[u8]) -> Result<usize, Errno> {
+                Err(Errno::Io)
+            }
+            fn recv(&mut self, _: u64, _: &mut [u8]) -> Result<(usize, [u8; 4], u16), Errno> {
+                Err(Errno::Io)
+            }
+            fn poll(&mut self, _: u64) -> Result<bool, Errno> {
+                Err(Errno::Io)
+            }
+            fn close(&mut self, _: u64) -> Result<(), Errno> {
+                Ok(())
+            }
+        }
+        let mut t = SockTable::new();
+        t.salt = u64::MAX - 5;
+        let mut net = Busy(Vec::new());
+        let s = t.alloc();
+        t.connect(s, [10, 0, 0, 1], 53, &mut net).unwrap();
+        assert_eq!(net.0.len(), 3);
+        assert!(net.0[0] != net.0[1] && net.0[1] != net.0[2]);
+        assert_eq!(t.bound(s).unwrap(), net.0[2]);
+        assert_eq!(t.bind(s, 0, &mut net), Err(Errno::AddrInUse));
     }
 
     /// The bind word: port zero refuses EINVAL.

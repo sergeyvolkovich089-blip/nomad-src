@@ -72,6 +72,21 @@ pub const PAD_KIND_TABLE: u64 = 3;
 pub const PAD_KIND_ROW: u64 = 4;
 /// The open table is complete.
 pub const PAD_KIND_END: u64 = 5;
+/// A question: `arg` is ASK_*, the payload the prompt (UTF-8 without
+/// NUL). The console shows it on its input line, next to the program's
+/// name, and publishes the line in the answer area: the bytes at
+/// ANSWER_OFFSET, then `answer` in the ring header. One question at a
+/// time, and none inside a table.
+pub const PAD_KIND_ASK: u64 = 6;
+/// `KIND_ASK`'s arg: the line is typed visibly, or not shown at all.
+pub const PAD_ASK_LINE: u64 = 0;
+pub const PAD_ASK_SECRET: u64 = 1;
+/// The answer area, in the ring frame's header page. The client wipes
+/// it once it copied the answer out.
+pub const PAD_ANSWER_OFFSET: usize = 2048;
+pub const PAD_ANSWER_MAX: usize = 255;
+/// `RingHeader.answer`: the user gave none (Escape).
+pub const PAD_ANSWER_NONE: u64 = 0xffff_ffff;
 /// Styles (`KIND_TEXT`'s arg); the provider's palette colors them.
 pub const PAD_STYLE_NORMAL: u64 = 0;
 pub const PAD_STYLE_DIM: u64 = 1;
@@ -127,6 +142,7 @@ pub mod ops {
 /// `[32..36]` `kick_pending`
 /// `[36..40]` `closed`
 /// `[40..44]` `room_wanted`
+/// `[44..48]` `answer`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingHeader {
     pub magic: u64,
@@ -144,6 +160,10 @@ pub struct RingHeader {
     /// Set by a client waiting for room; the provider clears it and
     /// sends ROOM_WORD.
     pub room_wanted: u32,
+    /// The answer to KIND_ASK: 0 while there is none, else its length
+    /// plus 1, or ANSWER_NONE. The provider sets it and sends ROOM_WORD;
+    /// the client takes it back to 0.
+    pub answer: u32,
 }
 
 impl Default for RingHeader {
@@ -153,7 +173,7 @@ impl Default for RingHeader {
 }
 
 impl RingHeader {
-    pub const ZERO: Self = Self { magic: 0, version: 0, capacity: 0, head: 0, tail: 0, kick_pending: 0, closed: 0, room_wanted: 0 };
+    pub const ZERO: Self = Self { magic: 0, version: 0, capacity: 0, head: 0, tail: 0, kick_pending: 0, closed: 0, room_wanted: 0, answer: 0 };
     /// The largest encoding.
     pub const LEN: usize = 64;
 
@@ -176,6 +196,7 @@ impl RingHeader {
         out[32..36].copy_from_slice(&self.kick_pending.to_le_bytes());
         out[36..40].copy_from_slice(&self.closed.to_le_bytes());
         out[40..44].copy_from_slice(&self.room_wanted.to_le_bytes());
+        out[44..48].copy_from_slice(&self.answer.to_le_bytes());
         Some(len)
     }
 
@@ -191,6 +212,7 @@ impl RingHeader {
         value.kick_pending = u32::from_le_bytes(bytes.get(32..36)?.try_into().ok()?);
         value.closed = u32::from_le_bytes(bytes.get(36..40)?.try_into().ok()?);
         value.room_wanted = u32::from_le_bytes(bytes.get(40..44)?.try_into().ok()?);
+        value.answer = u32::from_le_bytes(bytes.get(44..48)?.try_into().ok()?);
         bytes.get(..Self::LEN)?;
         Some(value)
     }

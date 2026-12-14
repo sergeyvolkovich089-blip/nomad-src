@@ -45,6 +45,7 @@ pub mod remote;
 pub mod run;
 pub mod sso;
 pub mod fsstore;
+pub mod audit;
 pub mod userdb;
 pub mod userplane;
 

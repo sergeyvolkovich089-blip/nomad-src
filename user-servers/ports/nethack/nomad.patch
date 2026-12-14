@@ -114,17 +114,6 @@
  #endif
  
  #include "system.h"
---- a/src/save.c
-+++ b/src/save.c
-@@ -685,7 +685,7 @@
- def_bufon(fd)
- int fd;
- {
--#ifdef UNIX
-+#if defined(UNIX) && !defined(NOMAD)
-     if (bw_fd != fd) {
-         if (bw_fd >= 0)
-             panic("double buffering unexpected");
 --- a/sys/share/ioctl.c
 +++ b/sys/share/ioctl.c
 @@ -41,7 +41,7 @@

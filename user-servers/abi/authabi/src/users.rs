@@ -15,8 +15,12 @@
 //! no elevated session to steal. An actor whose rights hold
 //! RIGHT_USERS manages every account; any other actor manages only its
 //! own password and its own presentation fields (display name, avatar,
-//! session, locale, keymap). Failed proofs count toward the target's
-//! lockout like failed logons.
+//! session, locale, keymap). Failed proofs lock the account out for
+//! programs; the console login counts its own failures, so a program
+//! cannot lock a person out of the console.
+//!
+//! Locking or removing an account and an administrator's password reset
+//! end its sessions; a change of rights reaches the open ones.
 //!
 //! The store is the root volume's: before the root is mounted (or with
 //! no writable root) the server answers from the boot facts read-only
@@ -29,9 +33,30 @@ pub const VOID_CAP: u64 = u64::MAX;
 
 /// The rights bit that makes a user an account administrator.
 pub const USERS_RIGHT_USERS: u64 = 0x1_0000;
+/// The service bits: what the account's programs may be granted. A
+/// launch takes the manifest's services only when the account holds
+/// every one of them (SRV.Exec asks SRV.Auth; the words of permabi).
+pub const USERS_RIGHT_FS: u64 = 1;
+pub const USERS_RIGHT_NET: u64 = 2;
+pub const USERS_RIGHT_TIMER: u64 = 4;
+pub const USERS_RIGHT_AUTH: u64 = 8;
+/// Raw media: volume listing, check, format, partitions.
+pub const USERS_RIGHT_MEDIA: u64 = 16;
+pub const USERS_RIGHT_DEVICES: u64 = 32;
+pub const USERS_RIGHT_WAYLAND: u64 = 64;
+/// Every service bit.
+pub const USERS_RIGHTS_SERVICES: u64 = 127;
+/// What an account without a single service bit holds: everything but
+/// raw media. USER_ADD with no service bit creates such an account; to
+/// take everything away, lock the account.
+pub const USERS_RIGHTS_DEFAULT: u64 = 111;
+/// The longest login name (LOGON carries it inline).
+pub const USERS_NAME_MAX: usize = 15;
 /// The account flags.
 pub const USERS_FLAG_LOCKED: u64 = 1;
-/// The user must choose a new password at the next logon.
+/// The user must choose a new password at the next logon: LOGON answers
+/// AUTH_E_MUST_CHANGE, and the account may do nothing here but
+/// USER_PASSWORD on itself.
 pub const USERS_FLAG_MUST_CHANGE: u64 = 2;
 /// The account is locked out after failed proofs (read-only: the
 /// server sets and clears it).
@@ -53,6 +78,29 @@ pub const USERS_EVENT_REMOVED: u64 = 3;
 pub const USERS_EVENT_SETTINGS: u64 = 4;
 /// The store became writable (the root volume arrived).
 pub const USERS_EVENT_STORE: u64 = 5;
+/// A session of the user was opened or closed.
+pub const USERS_EVENT_SESSIONS: u64 = 6;
+/// What a LogRecord tells.
+pub const USERS_LOG_LOGON: u64 = 1;
+pub const USERS_LOG_LOGOFF: u64 = 2;
+/// A wrong password at LOGON.
+pub const USERS_LOG_LOGON_FAILED: u64 = 3;
+/// A wrong password of the actor of a change.
+pub const USERS_LOG_PROOF_FAILED: u64 = 4;
+/// Too many failures: the account is locked out for a while.
+pub const USERS_LOG_LOCKED_OUT: u64 = 5;
+pub const USERS_LOG_ADDED: u64 = 6;
+/// `detail`: the FIELD_* bits that were written.
+pub const USERS_LOG_CHANGED: u64 = 7;
+pub const USERS_LOG_REMOVED: u64 = 8;
+pub const USERS_LOG_PASSWORD: u64 = 9;
+pub const USERS_LOG_SETTINGS: u64 = 10;
+/// The actor ended a session of the user; `detail`: its id.
+pub const USERS_LOG_SESSION_ENDED: u64 = 11;
+/// The records the log keeps; the oldest goes first.
+pub const USERS_LOG_RECORDS: usize = 1024;
+/// `LogRecord.actor`: nobody proved who they are.
+pub const USERS_LOG_NOBODY: u64 = 0xffff_ffff;
 
 // Reply statuses: stable, append only.
 
@@ -74,15 +122,19 @@ pub const USERS_E_WEAK_PASSWORD: u64 = 36;
 pub const USERS_E_LAST_ADMIN: u64 = 37;
 /// The actor is locked out; retry after the lockout.
 pub const USERS_E_LOCKED: u64 = 38;
-/// A field is malformed (a name outside [a-z0-9_-], an unterminated
-/// string, an unknown field bit).
+/// A field is malformed (a name outside [a-z0-9_-] or longer than
+/// NAME_MAX, an unterminated string, an unknown field bit).
 pub const USERS_E_BAD_FIELD: u64 = 39;
-/// The store is full.
+/// The store (WATCH: the watcher table) is full.
 pub const USERS_E_FULL: u64 = 40;
 /// The store could not be written.
 pub const USERS_E_IO: u64 = 41;
 /// The request frame is missing or unreadable.
 pub const USERS_E_BAD_FRAME: u64 = 42;
+/// The user's own new password is the old one.
+pub const USERS_E_SAME_PASSWORD: u64 = 43;
+/// The actor must change its own password first (FLAG_MUST_CHANGE).
+pub const USERS_E_MUST_CHANGE: u64 = 44;
 
 // Opcodes: stable, never renumbered.
 
@@ -103,17 +155,31 @@ pub const USERS_OP_SETTINGS_GET: u64 = 37;
 /// Change the policy (RIGHT_USERS); `source` is ignored.
 pub const USERS_OP_SETTINGS_SET: u64 = 38;
 /// Subscribe to changes: each lands as one word on `notify` (a
-/// channel sender): `kind << 32 | uid`, kind an EVENT_*. The server
-/// never blocks on a watcher: a full or dead channel ends the
-/// subscription.
+/// channel sender): `kind << 32 | uid`, kind an EVENT_*. A client that
+/// asks for a `word` of its own gets that word instead, whatever
+/// changed. The server never blocks on a watcher: a dead channel ends
+/// the subscription, a full one loses the event (a fixed word is sent
+/// again later). One subscription per client: a second replaces it.
 pub const USERS_OP_WATCH: u64 = 39;
+/// The open sessions: the first whose id is `after` or more, into
+/// `info`. E_NO_USER: no more.
+pub const USERS_OP_SESSION_LIST: u64 = 40;
+/// End a session: one's own, or anybody's for an administrator. Its
+/// programs are stopped, its login screen returns to the login.
+pub const USERS_OP_SESSION_END: u64 = 41;
+/// The account log, newest first: as many LogRecords as fit into the
+/// page (they replace the proof). An administrator reads everything,
+/// anybody else the lines of their own account.
+pub const USERS_OP_LOG_READ: u64 = 42;
+/// Checks the actor's password and changes nothing (a locked screen).
+pub const USERS_OP_PROOF: u64 = 43;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 8] = [super::USERS_OP_USER_LIST, super::USERS_OP_USER_ADD, super::USERS_OP_USER_UPDATE, super::USERS_OP_USER_REMOVE, super::USERS_OP_USER_PASSWORD, super::USERS_OP_SETTINGS_GET, super::USERS_OP_SETTINGS_SET, super::USERS_OP_WATCH];
+    pub const ALL: [u64; 12] = [super::USERS_OP_USER_LIST, super::USERS_OP_USER_ADD, super::USERS_OP_USER_UPDATE, super::USERS_OP_USER_REMOVE, super::USERS_OP_USER_PASSWORD, super::USERS_OP_SETTINGS_GET, super::USERS_OP_SETTINGS_SET, super::USERS_OP_WATCH, super::USERS_OP_SESSION_LIST, super::USERS_OP_SESSION_END, super::USERS_OP_LOG_READ, super::USERS_OP_PROOF];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::USERS_OP_USER_LIST | super::USERS_OP_USER_ADD | super::USERS_OP_USER_UPDATE | super::USERS_OP_USER_REMOVE | super::USERS_OP_USER_PASSWORD | super::USERS_OP_SETTINGS_GET | super::USERS_OP_SETTINGS_SET | super::USERS_OP_WATCH)
+        matches!(opcode, super::USERS_OP_USER_LIST | super::USERS_OP_USER_ADD | super::USERS_OP_USER_UPDATE | super::USERS_OP_USER_REMOVE | super::USERS_OP_USER_PASSWORD | super::USERS_OP_SETTINGS_GET | super::USERS_OP_SETTINGS_SET | super::USERS_OP_WATCH | super::USERS_OP_SESSION_LIST | super::USERS_OP_SESSION_END | super::USERS_OP_LOG_READ | super::USERS_OP_PROOF)
     }
 }
 
@@ -373,6 +439,149 @@ impl Settings {
         value.source.copy_from_slice(bytes.get(16..32)?);
         value.actor.copy_from_slice(bytes.get(32..64)?);
         value.actor_password.copy_from_slice(bytes.get(64..128)?);
+        bytes.get(..Self::LEN)?;
+        Some(value)
+    }
+}
+
+/// An open session (a LOGON that was not logged off).
+///
+/// Wire layout, little-endian, 64 bytes; bytes no field covers are zero:
+/// `[0..8]` `id`
+/// `[8..16]` `since`
+/// `[16..20]` `uid`
+/// `[20..24]` `pid`
+/// `[24..40]` `name`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: u64,
+    /// Unix seconds of the logon.
+    pub since: u64,
+    pub uid: u32,
+    /// The program that logged on; 0: a login screen or a server.
+    pub pid: u32,
+    /// The name given to LOGON.
+    pub name: [u8; 16],
+}
+
+impl Default for SessionInfo {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl SessionInfo {
+    pub const ZERO: Self = Self { id: 0, since: 0, uid: 0, pid: 0, name: [0; 16] };
+    /// The largest encoding.
+    pub const LEN: usize = 64;
+
+    /// The bytes this value encodes to.
+    pub fn encoded_len(&self) -> Option<usize> {
+        Some(Self::LEN)
+    }
+
+    /// Writes the encoding to the front of `out`; `None` if it does not fit
+    /// or a count is out of range.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let len = self.encoded_len()?;
+        let out = out.get_mut(..len)?;
+        out.fill(0);
+        out[0..8].copy_from_slice(&self.id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.since.to_le_bytes());
+        out[16..20].copy_from_slice(&self.uid.to_le_bytes());
+        out[20..24].copy_from_slice(&self.pid.to_le_bytes());
+        out[24..40].copy_from_slice(&self.name);
+        Some(len)
+    }
+
+    /// Reads an encoding from the front of `bytes`; `None` when it is short
+    /// or a count is out of range.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut value = Self::ZERO;
+        value.id = u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?);
+        value.since = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
+        value.uid = u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?);
+        value.pid = u32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?);
+        value.name.copy_from_slice(bytes.get(24..40)?);
+        bytes.get(..Self::LEN)?;
+        Some(value)
+    }
+}
+
+/// One line of the account log.
+///
+/// Wire layout, little-endian, 64 bytes; bytes no field covers are zero:
+/// `[0..8]` `seq`
+/// `[8..16]` `time`
+/// `[16..20]` `kind`
+/// `[20..24]` `uid`
+/// `[24..28]` `actor`
+/// `[28..32]` `pid`
+/// `[32..36]` `detail`
+/// `[36..52]` `name`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogRecord {
+    /// Counts up from 1, never reused.
+    pub seq: u64,
+    /// Unix seconds.
+    pub time: u64,
+    /// LOG_*.
+    pub kind: u32,
+    pub uid: u32,
+    /// Who acted: a uid or LOG_NOBODY.
+    pub actor: u32,
+    /// The program it came from; 0: a login screen or a server.
+    pub pid: u32,
+    pub detail: u32,
+    /// The account's name at the time.
+    pub name: [u8; 16],
+}
+
+impl Default for LogRecord {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl LogRecord {
+    pub const ZERO: Self = Self { seq: 0, time: 0, kind: 0, uid: 0, actor: 0, pid: 0, detail: 0, name: [0; 16] };
+    /// The largest encoding.
+    pub const LEN: usize = 64;
+
+    /// The bytes this value encodes to.
+    pub fn encoded_len(&self) -> Option<usize> {
+        Some(Self::LEN)
+    }
+
+    /// Writes the encoding to the front of `out`; `None` if it does not fit
+    /// or a count is out of range.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let len = self.encoded_len()?;
+        let out = out.get_mut(..len)?;
+        out.fill(0);
+        out[0..8].copy_from_slice(&self.seq.to_le_bytes());
+        out[8..16].copy_from_slice(&self.time.to_le_bytes());
+        out[16..20].copy_from_slice(&self.kind.to_le_bytes());
+        out[20..24].copy_from_slice(&self.uid.to_le_bytes());
+        out[24..28].copy_from_slice(&self.actor.to_le_bytes());
+        out[28..32].copy_from_slice(&self.pid.to_le_bytes());
+        out[32..36].copy_from_slice(&self.detail.to_le_bytes());
+        out[36..52].copy_from_slice(&self.name);
+        Some(len)
+    }
+
+    /// Reads an encoding from the front of `bytes`; `None` when it is short
+    /// or a count is out of range.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut value = Self::ZERO;
+        value.seq = u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?);
+        value.time = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
+        value.kind = u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?);
+        value.uid = u32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?);
+        value.actor = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?);
+        value.pid = u32::from_le_bytes(bytes.get(28..32)?.try_into().ok()?);
+        value.detail = u32::from_le_bytes(bytes.get(32..36)?.try_into().ok()?);
+        value.name.copy_from_slice(bytes.get(36..52)?);
         bytes.get(..Self::LEN)?;
         Some(value)
     }
@@ -666,12 +875,15 @@ pub mod msg {
     }
 
     /// Subscribe to changes: each lands as one word on `notify` (a
-    /// channel sender): `kind << 32 | uid`, kind an EVENT_*. The server
-    /// never blocks on a watcher: a full or dead channel ends the
-    /// subscription.
+    /// channel sender): `kind << 32 | uid`, kind an EVENT_*. A client that
+    /// asks for a `word` of its own gets that word instead, whatever
+    /// changed. The server never blocks on a watcher: a dead channel ends
+    /// the subscription, a full one loses the event (a fixed word is sent
+    /// again later). One subscription per client: a second replaces it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct WatchRequest {
         pub tag: u64,
+        pub word: u64,
         /// A capability.
         pub notify: u64,
     }
@@ -680,13 +892,13 @@ pub mod msg {
         pub const OPCODE: u64 = USERS_OP_WATCH;
 
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
-            *data = [Self::OPCODE, self.tag, 0, 0];
+            *data = [Self::OPCODE, self.tag, self.word, 0];
             *caps = [self.notify, VOID_CAP, VOID_CAP, VOID_CAP];
         }
 
         /// `None` when the words carry another opcode.
         pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
-            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], notify: caps[0] })
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], word: data[2], notify: caps[0] })
         }
     }
 
@@ -697,6 +909,175 @@ pub mod msg {
     }
 
     impl WatchReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// The open sessions: the first whose id is `after` or more, into
+    /// `info`. E_NO_USER: no more.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SessionListRequest {
+        pub tag: u64,
+        pub after: u64,
+        /// A frame capability carrying [`SessionInfo`].
+        pub info: u64,
+    }
+
+    impl SessionListRequest {
+        pub const OPCODE: u64 = USERS_OP_SESSION_LIST;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.after, 0];
+            *caps = [self.info, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], after: data[2], info: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SessionListReply {
+        pub tag: u64,
+        pub status: u64,
+        /// The next `after`; 0 at the end.
+        pub next: u64,
+    }
+
+    impl SessionListReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.next, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], next: data[2] }
+        }
+    }
+
+    /// End a session: one's own, or anybody's for an administrator. Its
+    /// programs are stopped, its login screen returns to the login.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SessionEndRequest {
+        pub tag: u64,
+        pub id: u64,
+        /// A frame capability carrying [`UserEdit`].
+        pub proof: u64,
+    }
+
+    impl SessionEndRequest {
+        pub const OPCODE: u64 = USERS_OP_SESSION_END;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.id, 0];
+            *caps = [self.proof, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], id: data[2], proof: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SessionEndReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl SessionEndReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// The account log, newest first: as many LogRecords as fit into the
+    /// page (they replace the proof). An administrator reads everything,
+    /// anybody else the lines of their own account.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LogReadRequest {
+        pub tag: u64,
+        /// Only records older than this one; 0: from the newest.
+        pub before: u64,
+        /// A frame capability carrying [`UserEdit`].
+        pub page: u64,
+    }
+
+    impl LogReadRequest {
+        pub const OPCODE: u64 = USERS_OP_LOG_READ;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.before, 0];
+            *caps = [self.page, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], before: data[2], page: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LogReadReply {
+        pub tag: u64,
+        pub status: u64,
+        pub count: u64,
+        /// The next `before`; 0 at the end.
+        pub next: u64,
+    }
+
+    impl LogReadReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.count, self.next];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], count: data[2], next: data[3] }
+        }
+    }
+
+    /// Checks the actor's password and changes nothing (a locked screen).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProofRequest {
+        pub tag: u64,
+        /// A frame capability carrying [`UserEdit`].
+        pub proof: u64,
+    }
+
+    impl ProofRequest {
+        pub const OPCODE: u64 = USERS_OP_PROOF;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, 0, 0];
+            *caps = [self.proof, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], proof: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProofReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl ProofReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
             *data = [self.tag, self.status, 0, 0];
             *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];

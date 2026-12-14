@@ -8,7 +8,7 @@
 //! Names are matched **by bytes**: no UTF-8 requirement, and a
 //! garbage name refuses — it never degrades to the default principal.
 
-use authabi::{AUTH_E_BAD_CREDENTIAL, AUTH_E_REFUSED};
+use authabi::{AUTH_E_BAD_CREDENTIAL, AUTH_E_MUST_CHANGE, AUTH_E_REFUSED};
 
 use crate::{CRED_MAX, NAME_PAD, PRINCIPALS_MAX};
 
@@ -36,6 +36,8 @@ pub enum GateError {
     BadCredential,
     /// A policy refusal (the gate is not accepting logons).
     Refused,
+    /// The credential verified; the account must replace it first.
+    MustChange,
 }
 
 impl GateError {
@@ -44,6 +46,7 @@ impl GateError {
         match self {
             GateError::NoSuchPrincipal | GateError::Refused => AUTH_E_REFUSED,
             GateError::BadCredential => AUTH_E_BAD_CREDENTIAL,
+            GateError::MustChange => AUTH_E_MUST_CHANGE,
         }
     }
 }

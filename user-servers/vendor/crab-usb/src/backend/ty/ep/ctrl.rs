@@ -14,7 +14,7 @@ impl EndpointHandle {
         param: usb_if::host::ControlSetup,
         buff: &mut [u8],
     ) -> Result<usize, TransferError> {
-        let t = self.wait(TransferRequest::control_in(param, buff)).await?;
+        let t = self.control(TransferRequest::control_in(param, buff)).await?;
         Ok(t.actual_length)
     }
 
@@ -23,7 +23,7 @@ impl EndpointHandle {
         param: usb_if::host::ControlSetup,
         buff: &[u8],
     ) -> Result<usize, TransferError> {
-        let t = self.wait(TransferRequest::control_out(param, buff)).await?;
+        let t = self.control(TransferRequest::control_out(param, buff)).await?;
         Ok(t.actual_length)
     }
 

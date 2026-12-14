@@ -34,7 +34,12 @@ static void on_segv(int sig) {
 }
 
 static volatile int winch;
-static void on_winch(int sig) { (void)sig; winch = 1; }
+extern int posix_close(int fd);
+static void on_winch(int sig) {
+  (void)sig;
+  (void)posix_close(-1); /* EBADF, not the interrupted code's business */
+  winch = 1;
+}
 
 /* B.3 (2026-12-12): SA_SIGINFO + siglongjmp's mask restore. */
 static sigjmp_buf sjb;
@@ -153,6 +158,53 @@ static unsigned int owned_cap_count(uint64_t type) {
   return count;
 }
 
+/* errno belongs to the thread: the two refusals overlap. */
+static volatile int errno_go, errno_done;
+static uintptr_t other_errno(uintptr_t arg) {
+  (void)arg;
+  while (!errno_go)
+    nomad_task_yield();
+  const int fresh = posix_errno();
+  const int refused = posix_close(-1) == -1 ? posix_errno() : -1;
+  errno_done = 1;
+  return (uintptr_t)(fresh == 0 ? refused : -2);
+}
+
+static void on_trap_errno(int sig) {
+  trap_seen = sig;
+  (void)posix_close(-1);
+}
+
+static int check_errno(void) {
+  struct sigaction action = {0};
+  uint64_t thread;
+  uintptr_t theirs = 0;
+  errno_go = errno_done = 0;
+  if (posix_pthread_create(0, other_errno, 0, &thread) != 0)
+    return 1;
+  const int refused = access("/no/such/file", F_OK);
+  errno_go = 1;
+  while (!errno_done)
+    nomad_task_yield();
+  const int mine = posix_errno();
+  if (posix_pthread_join(thread, &theirs) != 0 || refused != -1 ||
+      mine != ENOENT || theirs != EBADF) {
+    printf("posix-smoke: errno mine=%d theirs=%d\n", mine, (int)theirs);
+    return 1;
+  }
+  action.sa_handler = on_trap_errno;
+  if (sigaction(SIGTRAP, &action, 0) != 0)
+    return 1;
+  trap_seen = 0;
+  (void)access("/no/such/file", F_OK);
+  __asm__ volatile("int3" ::: "memory");
+  if (trap_seen != SIGTRAP || posix_errno() != ENOENT) {
+    printf("posix-smoke: handler errno=%d\n", posix_errno());
+    return 1;
+  }
+  return 0;
+}
+
 static int check_thread_stack(void) {
   enum { task_cap = 1, channel_cap = 7 };
   const unsigned int task_caps = owned_cap_count(task_cap);
@@ -184,8 +236,13 @@ static int check_thread_stack(void) {
       printf("posix-smoke: detached thread e=%d\n", posix_errno());
       return 1;
     }
-    /* These joins also sweep detached threads whose exit has been delivered. */
-    for (unsigned int attempt = 0; attempt < 16; ++attempt) {
+    /* These joins also sweep detached threads whose exit has been
+     * delivered. Nothing else tells when that is: wait up to 2 s. */
+    for (unsigned int attempt = 0; attempt < 200; ++attempt) {
+      if (attempt != 0) {
+        const struct timespec tick = {0, 10 * 1000 * 1000};
+        nanosleep(&tick, 0);
+      }
       if (posix_pthread_create(0, empty_thread, 17, &thread) != 0 ||
           posix_pthread_join(thread, &result) != 0 || result != 17)
         return 1;
@@ -286,12 +343,16 @@ int main(void) {
     failures++;
   }
   puts("posix-smoke: segv part done, spinning for SIGWINCH");
+  (void)access("/no/such/file", F_OK);
   time_t t0 = time(NULL);
   while (!winch && time(NULL) - t0 < 10) {
     __asm__ volatile("" ::: "memory"); /* a pure compute loop: no libposix call */
   }
   if (!winch) {
     puts("posix-smoke: no asynchronous SIGWINCH within 10 s");
+    failures++;
+  } else if (posix_errno() != ENOENT) {
+    printf("posix-smoke: async handler errno=%d\n", posix_errno());
     failures++;
   }
   /* B.3: SA_SIGINFO delivers the siginfo (si_addr=0 for the NULL store);
@@ -371,6 +432,7 @@ int main(void) {
     failures++;
   }
   puts("posix-smoke: reserve part done");
+  failures += check_errno();
   failures += check_thread_stack();
   failures += check_upcall_return();
   puts(failures == 0 ? "POSIX-SMOKE-OK" : "POSIX-SMOKE-FAIL");

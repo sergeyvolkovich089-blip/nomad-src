@@ -15,8 +15,12 @@
  * no elevated session to steal. An actor whose rights hold
  * RIGHT_USERS manages every account; any other actor manages only its
  * own password and its own presentation fields (display name, avatar,
- * session, locale, keymap). Failed proofs count toward the target's
- * lockout like failed logons.
+ * session, locale, keymap). Failed proofs lock the account out for
+ * programs; the console login counts its own failures, so a program
+ * cannot lock a person out of the console.
+ *
+ * Locking or removing an account and an administrator's password reset
+ * end its sessions; a change of rights reaches the open ones.
  *
  * The store is the root volume's: before the root is mounted (or with
  * no writable root) the server answers from the boot facts read-only
@@ -37,11 +41,42 @@ extern "C" {
  */
 #define NM_USERS_RIGHT_USERS UINT64_C(0x10000)
 /*
+ * The service bits: what the account's programs may be granted. A
+ * launch takes the manifest's services only when the account holds
+ * every one of them (SRV.Exec asks SRV.Auth; the words of permabi).
+ */
+#define NM_USERS_RIGHT_FS UINT64_C(0x1)
+#define NM_USERS_RIGHT_NET UINT64_C(0x2)
+#define NM_USERS_RIGHT_TIMER UINT64_C(0x4)
+#define NM_USERS_RIGHT_AUTH UINT64_C(0x8)
+/*
+ * Raw media: volume listing, check, format, partitions.
+ */
+#define NM_USERS_RIGHT_MEDIA UINT64_C(0x10)
+#define NM_USERS_RIGHT_DEVICES UINT64_C(0x20)
+#define NM_USERS_RIGHT_WAYLAND UINT64_C(0x40)
+/*
+ * Every service bit.
+ */
+#define NM_USERS_RIGHTS_SERVICES UINT64_C(0x7f)
+/*
+ * What an account without a single service bit holds: everything but
+ * raw media. USER_ADD with no service bit creates such an account; to
+ * take everything away, lock the account.
+ */
+#define NM_USERS_RIGHTS_DEFAULT UINT64_C(0x6f)
+/*
+ * The longest login name (LOGON carries it inline).
+ */
+#define NM_USERS_NAME_MAX UINT64_C(0xf)
+/*
  * The account flags.
  */
 #define NM_USERS_FLAG_LOCKED UINT64_C(0x1)
 /*
- * The user must choose a new password at the next logon.
+ * The user must choose a new password at the next logon: LOGON answers
+ * AUTH_E_MUST_CHANGE, and the account may do nothing here but
+ * USER_PASSWORD on itself.
  */
 #define NM_USERS_FLAG_MUST_CHANGE UINT64_C(0x2)
 /*
@@ -74,6 +109,47 @@ extern "C" {
  * The store became writable (the root volume arrived).
  */
 #define NM_USERS_EVENT_STORE UINT64_C(0x5)
+/*
+ * A session of the user was opened or closed.
+ */
+#define NM_USERS_EVENT_SESSIONS UINT64_C(0x6)
+/*
+ * What a LogRecord tells.
+ */
+#define NM_USERS_LOG_LOGON UINT64_C(0x1)
+#define NM_USERS_LOG_LOGOFF UINT64_C(0x2)
+/*
+ * A wrong password at LOGON.
+ */
+#define NM_USERS_LOG_LOGON_FAILED UINT64_C(0x3)
+/*
+ * A wrong password of the actor of a change.
+ */
+#define NM_USERS_LOG_PROOF_FAILED UINT64_C(0x4)
+/*
+ * Too many failures: the account is locked out for a while.
+ */
+#define NM_USERS_LOG_LOCKED_OUT UINT64_C(0x5)
+#define NM_USERS_LOG_ADDED UINT64_C(0x6)
+/*
+ * `detail`: the FIELD_* bits that were written.
+ */
+#define NM_USERS_LOG_CHANGED UINT64_C(0x7)
+#define NM_USERS_LOG_REMOVED UINT64_C(0x8)
+#define NM_USERS_LOG_PASSWORD UINT64_C(0x9)
+#define NM_USERS_LOG_SETTINGS UINT64_C(0xa)
+/*
+ * The actor ended a session of the user; `detail`: its id.
+ */
+#define NM_USERS_LOG_SESSION_ENDED UINT64_C(0xb)
+/*
+ * The records the log keeps; the oldest goes first.
+ */
+#define NM_USERS_LOG_RECORDS UINT64_C(0x400)
+/*
+ * `LogRecord.actor`: nobody proved who they are.
+ */
+#define NM_USERS_LOG_NOBODY UINT64_C(0xffffffff)
 
 /* Reply statuses: stable, append only. */
 /*
@@ -113,12 +189,12 @@ extern "C" {
  */
 #define NM_USERS_E_LOCKED UINT64_C(38)
 /*
- * A field is malformed (a name outside [a-z0-9_-], an unterminated
- * string, an unknown field bit).
+ * A field is malformed (a name outside [a-z0-9_-] or longer than
+ * NAME_MAX, an unterminated string, an unknown field bit).
  */
 #define NM_USERS_E_BAD_FIELD UINT64_C(39)
 /*
- * The store is full.
+ * The store (WATCH: the watcher table) is full.
  */
 #define NM_USERS_E_FULL UINT64_C(40)
 /*
@@ -129,6 +205,14 @@ extern "C" {
  * The request frame is missing or unreadable.
  */
 #define NM_USERS_E_BAD_FRAME UINT64_C(42)
+/*
+ * The user's own new password is the old one.
+ */
+#define NM_USERS_E_SAME_PASSWORD UINT64_C(43)
+/*
+ * The actor must change its own password first (FLAG_MUST_CHANGE).
+ */
+#define NM_USERS_E_MUST_CHANGE UINT64_C(44)
 
 /* Opcodes: stable, never renumbered. */
 /*
@@ -163,11 +247,33 @@ extern "C" {
 #define NM_USERS_OP_SETTINGS_SET UINT64_C(38)
 /*
  * Subscribe to changes: each lands as one word on `notify` (a
- * channel sender): `kind << 32 | uid`, kind an EVENT_*. The server
- * never blocks on a watcher: a full or dead channel ends the
- * subscription.
+ * channel sender): `kind << 32 | uid`, kind an EVENT_*. A client that
+ * asks for a `word` of its own gets that word instead, whatever
+ * changed. The server never blocks on a watcher: a dead channel ends
+ * the subscription, a full one loses the event (a fixed word is sent
+ * again later). One subscription per client: a second replaces it.
  */
 #define NM_USERS_OP_WATCH UINT64_C(39)
+/*
+ * The open sessions: the first whose id is `after` or more, into
+ * `info`. E_NO_USER: no more.
+ */
+#define NM_USERS_OP_SESSION_LIST UINT64_C(40)
+/*
+ * End a session: one's own, or anybody's for an administrator. Its
+ * programs are stopped, its login screen returns to the login.
+ */
+#define NM_USERS_OP_SESSION_END UINT64_C(41)
+/*
+ * The account log, newest first: as many LogRecords as fit into the
+ * page (they replace the proof). An administrator reads everything,
+ * anybody else the lines of their own account.
+ */
+#define NM_USERS_OP_LOG_READ UINT64_C(42)
+/*
+ * Checks the actor's password and changes nothing (a locked screen).
+ */
+#define NM_USERS_OP_PROOF UINT64_C(43)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_users_known_opcode(uint64_t opcode) {
@@ -180,6 +286,10 @@ static inline bool nm_users_known_opcode(uint64_t opcode) {
     case NM_USERS_OP_SETTINGS_GET:
     case NM_USERS_OP_SETTINGS_SET:
     case NM_USERS_OP_WATCH:
+    case NM_USERS_OP_SESSION_LIST:
+    case NM_USERS_OP_SESSION_END:
+    case NM_USERS_OP_LOG_READ:
+    case NM_USERS_OP_PROOF:
         return true;
     default:
         return false;
@@ -460,6 +570,154 @@ static inline bool nm_users_settings_decode(struct nm_users_settings *v, const u
     nm_copy(v->actor, in + 32, 32);
     if (len < 128) return false;
     nm_copy(v->actor_password, in + 64, 64);
+    return true;
+}
+
+/*
+ * An open session (a LOGON that was not logged off).
+ * Wire layout, little-endian, 64 bytes at most; bytes no field covers are zero:
+ * [0..8] id
+ * [8..16] since
+ * [16..20] uid
+ * [20..24] pid
+ * [24..40] name
+ */
+#define NM_USERS_SESSION_INFO_LEN 64u
+struct nm_users_session_info {
+    uint64_t id;
+    /*
+     * Unix seconds of the logon.
+     */
+    uint64_t since;
+    uint32_t uid;
+    /*
+     * The program that logged on; 0: a login screen or a server.
+     */
+    uint32_t pid;
+    /*
+     * The name given to LOGON.
+     */
+    uint8_t name[16];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_users_session_info_encoded_len(const struct nm_users_session_info *v) {
+    (void)v;
+    return NM_USERS_SESSION_INFO_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_users_session_info_encode(const struct nm_users_session_info *v, uint8_t *out, size_t cap) {
+    size_t len = nm_users_session_info_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_put_le(out + 0, (uint64_t)v->id, 8);
+    nm_put_le(out + 8, (uint64_t)v->since, 8);
+    nm_put_le(out + 16, (uint64_t)v->uid, 4);
+    nm_put_le(out + 20, (uint64_t)v->pid, 4);
+    nm_copy(out + 24, v->name, 16);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_users_session_info_decode(struct nm_users_session_info *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 8) return false;
+    v->id = (uint64_t)nm_get_le(in + 0, 8);
+    if (len < 16) return false;
+    v->since = (uint64_t)nm_get_le(in + 8, 8);
+    if (len < 20) return false;
+    v->uid = (uint32_t)nm_get_le(in + 16, 4);
+    if (len < 24) return false;
+    v->pid = (uint32_t)nm_get_le(in + 20, 4);
+    if (len < 40) return false;
+    nm_copy(v->name, in + 24, 16);
+    return true;
+}
+
+/*
+ * One line of the account log.
+ * Wire layout, little-endian, 64 bytes at most; bytes no field covers are zero:
+ * [0..8] seq
+ * [8..16] time
+ * [16..20] kind
+ * [20..24] uid
+ * [24..28] actor
+ * [28..32] pid
+ * [32..36] detail
+ * [36..52] name
+ */
+#define NM_USERS_LOG_RECORD_LEN 64u
+struct nm_users_log_record {
+    /*
+     * Counts up from 1, never reused.
+     */
+    uint64_t seq;
+    /*
+     * Unix seconds.
+     */
+    uint64_t time;
+    /*
+     * LOG_*.
+     */
+    uint32_t kind;
+    uint32_t uid;
+    /*
+     * Who acted: a uid or LOG_NOBODY.
+     */
+    uint32_t actor;
+    /*
+     * The program it came from; 0: a login screen or a server.
+     */
+    uint32_t pid;
+    uint32_t detail;
+    /*
+     * The account's name at the time.
+     */
+    uint8_t name[16];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_users_log_record_encoded_len(const struct nm_users_log_record *v) {
+    (void)v;
+    return NM_USERS_LOG_RECORD_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_users_log_record_encode(const struct nm_users_log_record *v, uint8_t *out, size_t cap) {
+    size_t len = nm_users_log_record_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_put_le(out + 0, (uint64_t)v->seq, 8);
+    nm_put_le(out + 8, (uint64_t)v->time, 8);
+    nm_put_le(out + 16, (uint64_t)v->kind, 4);
+    nm_put_le(out + 20, (uint64_t)v->uid, 4);
+    nm_put_le(out + 24, (uint64_t)v->actor, 4);
+    nm_put_le(out + 28, (uint64_t)v->pid, 4);
+    nm_put_le(out + 32, (uint64_t)v->detail, 4);
+    nm_copy(out + 36, v->name, 16);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_users_log_record_decode(struct nm_users_log_record *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 8) return false;
+    v->seq = (uint64_t)nm_get_le(in + 0, 8);
+    if (len < 16) return false;
+    v->time = (uint64_t)nm_get_le(in + 8, 8);
+    if (len < 20) return false;
+    v->kind = (uint32_t)nm_get_le(in + 16, 4);
+    if (len < 24) return false;
+    v->uid = (uint32_t)nm_get_le(in + 20, 4);
+    if (len < 28) return false;
+    v->actor = (uint32_t)nm_get_le(in + 24, 4);
+    if (len < 32) return false;
+    v->pid = (uint32_t)nm_get_le(in + 28, 4);
+    if (len < 36) return false;
+    v->detail = (uint32_t)nm_get_le(in + 32, 4);
+    if (len < 52) return false;
+    nm_copy(v->name, in + 36, 16);
     return true;
 }
 
@@ -840,12 +1098,15 @@ static inline void nm_users_settings_set_reply_decode(struct nm_users_settings_s
 
 /*
  * Subscribe to changes: each lands as one word on `notify` (a
- * channel sender): `kind << 32 | uid`, kind an EVENT_*. The server
- * never blocks on a watcher: a full or dead channel ends the
- * subscription.
+ * channel sender): `kind << 32 | uid`, kind an EVENT_*. A client that
+ * asks for a `word` of its own gets that word instead, whatever
+ * changed. The server never blocks on a watcher: a dead channel ends
+ * the subscription, a full one loses the event (a fixed word is sent
+ * again later). One subscription per client: a second replaces it.
  */
 struct nm_users_watch_request {
     uint64_t tag;
+    uint64_t word;
     /*
      * A capability.
      */
@@ -855,7 +1116,7 @@ struct nm_users_watch_request {
 static inline void nm_users_watch_request_encode(const struct nm_users_watch_request *m, uint64_t data[4], uint64_t caps[4]) {
     data[0] = NM_USERS_OP_WATCH;
     data[1] = m->tag;
-    data[2] = 0;
+    data[2] = m->word;
     data[3] = 0;
     caps[0] = m->notify;
     caps[1] = NM_VOID_CAP;
@@ -866,6 +1127,7 @@ static inline void nm_users_watch_request_encode(const struct nm_users_watch_req
 static inline bool nm_users_watch_request_decode(struct nm_users_watch_request *m, const uint64_t data[4], const uint64_t caps[4]) {
     if (data[0] != NM_USERS_OP_WATCH) return false;
     m->tag = data[1];
+    m->word = data[2];
     m->notify = caps[0];
     return true;
 }
@@ -887,6 +1149,235 @@ static inline void nm_users_watch_reply_encode(const struct nm_users_watch_reply
 }
 
 static inline void nm_users_watch_reply_decode(struct nm_users_watch_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * The open sessions: the first whose id is `after` or more, into
+ * `info`. E_NO_USER: no more.
+ */
+struct nm_users_session_list_request {
+    uint64_t tag;
+    uint64_t after;
+    /*
+     * A frame capability carrying SessionInfo.
+     */
+    uint64_t info;
+};
+
+static inline void nm_users_session_list_request_encode(const struct nm_users_session_list_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_USERS_OP_SESSION_LIST;
+    data[1] = m->tag;
+    data[2] = m->after;
+    data[3] = 0;
+    caps[0] = m->info;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_users_session_list_request_decode(struct nm_users_session_list_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_USERS_OP_SESSION_LIST) return false;
+    m->tag = data[1];
+    m->after = data[2];
+    m->info = caps[0];
+    return true;
+}
+
+struct nm_users_session_list_reply {
+    uint64_t tag;
+    uint64_t status;
+    /*
+     * The next `after`; 0 at the end.
+     */
+    uint64_t next;
+};
+
+static inline void nm_users_session_list_reply_encode(const struct nm_users_session_list_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->next;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_users_session_list_reply_decode(struct nm_users_session_list_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->next = data[2];
+    (void)caps;
+}
+
+/*
+ * End a session: one's own, or anybody's for an administrator. Its
+ * programs are stopped, its login screen returns to the login.
+ */
+struct nm_users_session_end_request {
+    uint64_t tag;
+    uint64_t id;
+    /*
+     * A frame capability carrying UserEdit.
+     */
+    uint64_t proof;
+};
+
+static inline void nm_users_session_end_request_encode(const struct nm_users_session_end_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_USERS_OP_SESSION_END;
+    data[1] = m->tag;
+    data[2] = m->id;
+    data[3] = 0;
+    caps[0] = m->proof;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_users_session_end_request_decode(struct nm_users_session_end_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_USERS_OP_SESSION_END) return false;
+    m->tag = data[1];
+    m->id = data[2];
+    m->proof = caps[0];
+    return true;
+}
+
+struct nm_users_session_end_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_users_session_end_reply_encode(const struct nm_users_session_end_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_users_session_end_reply_decode(struct nm_users_session_end_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * The account log, newest first: as many LogRecords as fit into the
+ * page (they replace the proof). An administrator reads everything,
+ * anybody else the lines of their own account.
+ */
+struct nm_users_log_read_request {
+    uint64_t tag;
+    /*
+     * Only records older than this one; 0: from the newest.
+     */
+    uint64_t before;
+    /*
+     * A frame capability carrying UserEdit.
+     */
+    uint64_t page;
+};
+
+static inline void nm_users_log_read_request_encode(const struct nm_users_log_read_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_USERS_OP_LOG_READ;
+    data[1] = m->tag;
+    data[2] = m->before;
+    data[3] = 0;
+    caps[0] = m->page;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_users_log_read_request_decode(struct nm_users_log_read_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_USERS_OP_LOG_READ) return false;
+    m->tag = data[1];
+    m->before = data[2];
+    m->page = caps[0];
+    return true;
+}
+
+struct nm_users_log_read_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t count;
+    /*
+     * The next `before`; 0 at the end.
+     */
+    uint64_t next;
+};
+
+static inline void nm_users_log_read_reply_encode(const struct nm_users_log_read_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->count;
+    data[3] = m->next;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_users_log_read_reply_decode(struct nm_users_log_read_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->count = data[2];
+    m->next = data[3];
+    (void)caps;
+}
+
+/*
+ * Checks the actor's password and changes nothing (a locked screen).
+ */
+struct nm_users_proof_request {
+    uint64_t tag;
+    /*
+     * A frame capability carrying UserEdit.
+     */
+    uint64_t proof;
+};
+
+static inline void nm_users_proof_request_encode(const struct nm_users_proof_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_USERS_OP_PROOF;
+    data[1] = m->tag;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = m->proof;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_users_proof_request_decode(struct nm_users_proof_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_USERS_OP_PROOF) return false;
+    m->tag = data[1];
+    m->proof = caps[0];
+    return true;
+}
+
+struct nm_users_proof_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_users_proof_reply_encode(const struct nm_users_proof_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_users_proof_reply_decode(struct nm_users_proof_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     (void)caps;

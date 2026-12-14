@@ -54,9 +54,9 @@ use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 
 use boot_protocol::vars::VarWindow;
-use srv_net::client::{FramePool, NicClient, Pipeline, FRAME_LEN};
+use srv_net::client::{FramePool, NicClient, Pipeline};
 use srv_net::phy::NicPhy;
-use srv_net::sockets::{dns_socket, IfaceInfo, SocketPlane};
+use srv_net::sockets::{dns_socket, echo_turn, IfaceInfo, SocketPlane};
 
 /// The longest sleep with a working interrupt lane: the safety net
 /// against a notification lost on the driver's side.
@@ -66,6 +66,14 @@ const NO_IRQ_POLL_MS: u64 = 100;
 /// The shortest sleep after a poll that moved nothing: smoltcp may ask
 /// for "now" while the device refuses a frame, and that must not spin.
 const IDLE_FLOOR_MS: u64 = 1;
+/// The client words served between two polls of the stack: a client that
+/// never stops calling must not hold up everyone's packets.
+const DOOR_BATCH: usize = 64;
+/// The echo service's port, and when it gives up on a silent peer (its
+/// one socket would stay taken).
+const ECHO_PORT: u16 = 7;
+const ECHO_KEEP_ALIVE: Duration = Duration::from_secs(20);
+const ECHO_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The sleep handle's badge bits.
 const WAKE_DOORBELL: usize = 1;
@@ -407,11 +415,13 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     let mut sockets = SocketSet::new(vec![]);
     let tcp_rx = managed::ManagedSlice::Owned(vec![0u8; 8192]);
     let tcp_tx = managed::ManagedSlice::Owned(vec![0u8; 8192]);
-    let socket = tcp::Socket::new(tcp_rx, tcp_tx);
+    let mut socket = tcp::Socket::new(tcp_rx, tcp_tx);
+    socket.set_keep_alive(Some(ECHO_KEEP_ALIVE));
+    socket.set_timeout(Some(ECHO_TIMEOUT));
     let echo = sockets.add(socket);
     sockets
         .get_mut::<tcp::Socket>(echo)
-        .listen(7)
+        .listen(ECHO_PORT)
         .unwrap_or_else(|_| exit(3));
 
     // The socket plane: the frozen NSOCK wire (AUTH-REMOTE-DESIGN
@@ -429,6 +439,7 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
         Err(_) => exit(6),
     };
     let mut plane = SocketPlane::new();
+    plane.reserved_tcp = Some(ECHO_PORT);
 
     // The addressing: the static plan, or a DHCPv4 client.
     let resolver = sockets.add(dns_socket(&[]));
@@ -477,9 +488,10 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
 
     let mut last_look = clock.now();
     loop {
-        // 1. The doorbell: every waiting client word (a REQ queues its
+        // 1. The doorbell: the waiting client words (a REQ queues its
         //    sends for the poll below).
-        loop {
+        let mut drained = false;
+        for _ in 0..DOOR_BATCH {
             let mut handler = srv_net::sockets::SocketsHandler {
                 plane: &mut plane,
                 set: &mut sockets,
@@ -488,7 +500,13 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
             };
             match net_loop.poll_once(&mut handler) {
                 Ok(true) => {}
-                Ok(false) => break,
+                Ok(false) => {
+                    drained = true;
+                    break;
+                }
+                // A ring that could not be mapped: that client's connect
+                // failed, the others go on.
+                Err(nomad::server::LoopError::Window(_)) => {}
                 Err(_) => exit(7),
             }
         }
@@ -509,6 +527,7 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
         phy.begin(look);
         let moved = iface.poll(clock.now(), &mut phy, &mut sockets) != PollResult::None;
         phy.flush();
+        plane.tick(&mut sockets, now);
 
         // 4. The lease.
         if let Some(h) = dhcp {
@@ -528,17 +547,13 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
         }
 
         // 5. The echo.
-        {
-            let socket = sockets.get_mut::<tcp::Socket>(echo);
-            if socket.can_recv() {
-                let mut buffer = [0u8; FRAME_LEN];
-                if let Ok(len) = socket.recv_slice(&mut buffer) {
-                    let _ = socket.send_slice(&buffer[..len]);
-                }
-            }
-        }
+        echo_turn(sockets.get_mut::<tcp::Socket>(echo), ECHO_PORT);
 
-        // 6. The sleep: until a wake, smoltcp's deadline or the cap.
+        // 6. The sleep: until a wake, smoltcp's deadline or the cap. The
+        //    doorbell's wake is spent: words left in it are served first.
+        if !drained {
+            continue;
+        }
         let max = Duration::from_millis(max_sleep_ms);
         let mut delay = iface.poll_delay(clock.now(), &sockets).unwrap_or(max).min(max);
         if delay == Duration::ZERO {

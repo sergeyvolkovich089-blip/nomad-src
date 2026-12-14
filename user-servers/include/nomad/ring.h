@@ -34,7 +34,7 @@
 #define NM_DOOR_NOTIFY        5
 #define NM_DOOR_DONE          6
 #define NM_DOOR_IRQ           7
-#define NM_DOOR_BYE           8
+#define NM_DOOR_BYE           8  /* either way: the sender ended the connection */
 #define NM_DOOR_ACCEPT        9  /* server → reply lane: the connection's own sender (caps 1), aux 1 = refused */
 #define NM_DOOR_PROBE         10 /* server → reply lane: liveness probe, dropped by the client */
 

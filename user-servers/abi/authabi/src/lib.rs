@@ -32,6 +32,10 @@
 //!             reply data = [tag, status, uid, gid]
 //! RIGHTS:     data = [op, tag, 0, 0]
 //!             reply data = [tag, status, rights, 0]
+//! USER_RIGHTS: data = [op, tag, uid, 0]
+//!             reply data = [tag, status, rights, session]
+//!             (the user's oldest open session)
+//! SESSION_LIVE: data = [op, tag, session, 0]
 //! ```
 //!
 //! The bundle's caps are **minted per `BUNDLE_CAP` call** (a fresh
@@ -87,6 +91,16 @@ pub const AUTH_OP_WHOAMI: u64 = 4;
 /// calling brand's own session (auto-bound in `auto`), never a
 /// caller-named id.
 pub const AUTH_OP_RIGHTS: u64 = 5;
+/// `USER_RIGHTS` (2026-12-14): the rights mask of the user `uid`
+/// (`data[2]`) as long as that user has an open session, whoever holds
+/// it; [`AUTH_E_NO_SESSION`] otherwise. The application manager asks it
+/// at every launch: the ceiling of the programs a user's file session
+/// starts. Works for every source (local, AUTHR, Kerberos): the answer
+/// is the session's projection, never the store's.
+pub const AUTH_OP_USER_RIGHTS: u64 = 6;
+/// `SESSION_LIVE`: whether the session `data[2]` is open ([`AUTH_OK`]
+/// or [`AUTH_E_NO_SESSION`]), whoever holds it. On success word0 gives its service rights.
+pub const AUTH_OP_SESSION_LIVE: u64 = 7;
 
 // ---------------------------------------------------------------------------
 // Reply status codes (stable — never renumber; ride the reply, not r0)
@@ -109,6 +123,9 @@ pub const AUTH_E_NO_MEMORY: u64 = 6;
 /// A policy refusal (a logon the store refused for shape, a mint the
 /// kernel refused).
 pub const AUTH_E_REFUSED: u64 = 7;
+/// The credential verified, but the account must choose a new password
+/// first (USER_PASSWORD on the user plane); no session was opened.
+pub const AUTH_E_MUST_CHANGE: u64 = 8;
 
 /// The principal rights word's every-bit default — the BETA admin
 /// holds the whole dictionary (a single-user machine's owner). The
@@ -341,7 +358,7 @@ pub struct Request {
     /// `LOGON`: the inline name's two packed slots. Else zero.
     pub name: (u64, u64),
     /// `LOGON`: the credential frame (cap transfer), [`VOID_CAP`] when
-    /// none. `BUNDLE_CAP`: the session id. `LOGOFF`: the session id.
+    /// none. `BUNDLE_CAP`, `LOGOFF`: the session id. `USER_RIGHTS`: the uid.
     pub arg: u64,
     /// `BUNDLE_CAP`: the bundle index. Else zero.
     pub index: u64,
@@ -362,7 +379,7 @@ impl Request {
         *data = match self.opcode {
             AUTH_OP_LOGON => [self.opcode, self.tag, self.name.0, self.name.1],
             AUTH_OP_BUNDLE_CAP => [self.opcode, self.tag, self.arg, self.index],
-            AUTH_OP_LOGOFF => [self.opcode, self.tag, self.arg, 0],
+            AUTH_OP_LOGOFF | AUTH_OP_USER_RIGHTS | AUTH_OP_SESSION_LIVE => [self.opcode, self.tag, self.arg, 0],
             _ => [self.opcode, self.tag, 0, 0],
         };
         // `RIGHTS` carries no words (the session is the calling
@@ -385,7 +402,7 @@ impl Request {
                     0 => VOID_CAP,
                     cap => cap,
                 },
-                AUTH_OP_BUNDLE_CAP | AUTH_OP_LOGOFF => data[2],
+                AUTH_OP_BUNDLE_CAP | AUTH_OP_LOGOFF | AUTH_OP_USER_RIGHTS | AUTH_OP_SESSION_LIVE => data[2],
                 _ => 0,
             },
             index: match opcode {
@@ -401,7 +418,7 @@ impl Request {
         matches!(
             self.opcode,
             AUTH_OP_LOGON | AUTH_OP_BUNDLE_CAP | AUTH_OP_LOGOFF | AUTH_OP_WHOAMI
-                | AUTH_OP_RIGHTS
+                | AUTH_OP_RIGHTS | AUTH_OP_USER_RIGHTS | AUTH_OP_SESSION_LIVE
         )
     }
 

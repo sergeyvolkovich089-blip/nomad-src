@@ -70,6 +70,23 @@ const KIND_TABLE: u64 = 3;
 const KIND_ROW: u64 = 4;
 /// The open table is complete.
 const KIND_END: u64 = 5;
+/// A question: `arg` is ASK_*, the payload the prompt (UTF-8 without
+/// NUL). The console shows it on its input line, next to the program's
+/// name, and publishes the line in the answer area: the bytes at
+/// ANSWER_OFFSET, then `answer` in the ring header. One question at a
+/// time, and none inside a table.
+const KIND_ASK: u64 = 6;
+
+/// `KIND_ASK`'s arg: the line is typed visibly, or not shown at all.
+const ASK_LINE: u64 = 0;
+const ASK_SECRET: u64 = 1;
+
+/// The answer area, in the ring frame's header page. The client wipes
+/// it once it copied the answer out.
+const ANSWER_OFFSET: usize = 2048;
+const ANSWER_MAX: usize = 255;
+/// `RingHeader.answer`: the user gave none (Escape).
+const ANSWER_NONE: u64 = 0xFFFF_FFFF;
 
 /// Styles (`KIND_TEXT`'s arg); the provider's palette colors them.
 const STYLE_NORMAL: u64 = 0;
@@ -111,6 +128,10 @@ struct RingHeader size 64 {
     /// Set by a client waiting for room; the provider clears it and
     /// sends ROOM_WORD.
     @40 room_wanted: u32;
+    /// The answer to KIND_ASK: 0 while there is none, else its length
+    /// plus 1, or ANSWER_NONE. The provider sets it and sends ROOM_WORD;
+    /// the client takes it back to 0.
+    @44 answer: u32;
 }
 
 /// A record's header; the payload follows.

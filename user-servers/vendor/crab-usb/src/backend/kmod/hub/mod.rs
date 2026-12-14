@@ -8,6 +8,10 @@ pub use device::{HubDevice, PortState};
 use futures::future::BoxFuture;
 use usb_if::{err::USBError, host::hub::Speed};
 
+/// Nomad patch: how many times one connected device is enumerated before
+/// its port is left alone until a replug.
+pub(crate) const MAX_PORT_ATTEMPTS: u8 = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HubId(usize);
 
@@ -20,6 +24,15 @@ impl HubId {
 pub trait HubOp: Send + 'static + Any {
     fn init<'a>(&'a mut self, info: HubInfo) -> BoxFuture<'a, Result<HubInfo, USBError>>;
     fn changed_ports<'a>(&'a mut self) -> BoxFuture<'a, Result<Vec<PortEvent>, USBError>>;
+    /// Nomad patch: a new walk of the bus begins; ports that failed in
+    /// the last one may be tried again.
+    fn start_pass(&mut self) {}
+    /// Nomad patch: the device that [`Self::changed_ports`] reported on
+    /// `port_id` could not be used. The hub takes it off the bus and
+    /// reports it again in a later pass, a limited number of times.
+    fn fail_port(&mut self, _port_id: u8) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn disconnect(&mut self) -> BoxFuture<'_, Result<(), USBError>> {
         Box::pin(async { Ok(()) })
     }
@@ -42,6 +55,8 @@ pub struct PortChangeInfo {
 pub struct Hub {
     pub info: HubInfo,
     pub backend: Box<dyn HubOp>,
+    /// Nomad patch: passes in a row in which the hub did not answer.
+    pub failures: u8,
 }
 impl Hub {
     pub fn new(
@@ -71,6 +86,7 @@ impl Hub {
 
         Self {
             backend,
+            failures: 0,
             info: HubInfo {
                 parent,
                 port_id,

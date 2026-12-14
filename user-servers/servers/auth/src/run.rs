@@ -9,7 +9,9 @@
 //! watches, the doorbell is the whole world.
 
 use authabi::{Request, AUTH_OP_LOGON, VOID_CAP};
-use authcore::{AuthCore, Credential, Env, Gate, Outcome, CRED_MAX};
+use authcore::{AuthCore, Credential, Env, Gate, Outcome, SessionRec, CRED_MAX};
+
+use crate::userdb::SessionChange;
 
 /// The invocation marker of a CALL (the old kernel's `SYS_CALL`
 /// opcode — the dispatch contract's word, kept as the pure half's
@@ -136,7 +138,28 @@ pub const USERS_OP_FIRST: u64 = authabi::users::USERS_OP_USER_LIST;
 /// The user plane behind the same door: one request's words in, the
 /// reply's words out (frames, watchers and the store are its own).
 pub trait UserPlaneSeam {
-    fn serve(&mut self, data: &[u64; 4], caps: &[u64; 4]) -> ([u64; 4], [u64; 4]);
+    fn serve(&mut self, badge: u64, data: &[u64; 4], caps: &[u64; 4]) -> ([u64; 4], [u64; 4]);
+    /// Who the next proof comes from (a `LOGON` as well).
+    fn caller(&mut self, badge: u64) {
+        let _ = badge;
+    }
+    /// What the served request means for open sessions, one at a time.
+    fn next_session_change(&mut self) -> Option<SessionChange> {
+        None
+    }
+    /// LOGON opened a session.
+    fn session_opened(&mut self, id: u64, uid: u32, name: &str, badge: u64) {
+        let _ = (id, uid, name, badge);
+    }
+    /// After every request: forgets the sessions that ended and tells
+    /// the watchers what changed.
+    fn settle(&mut self, is_live: &dyn Fn(u64) -> bool) {
+        let _ = is_live;
+    }
+    /// The client is gone.
+    fn disconnected(&mut self, badge: u64) {
+        let _ = badge;
+    }
 }
 
 /// The per-user FS session seam: creates/labels `/home/<name>` with
@@ -288,13 +311,56 @@ struct AuthHandler<'a, G: Gate, M: MintSeam, F: FrameReadSeam> {
 }
 
 impl<G: Gate, M: MintSeam, F: FrameReadSeam> AuthHandler<'_, G, M, F> {
+    /// A retired session's bundle goes back.
+    fn revoke(&mut self, rec: SessionRec) {
+        for cap in rec.ledger.as_slice() {
+            let _ = self.mint.revoke(*cap);
+        }
+    }
+
+    /// Closes the user FS sessions whose auth session ended.
+    fn close_fs_sessions(&mut self) {
+        let sessions = self.core.sessions();
+        self.fs_sessions.retain_sessions(&|sid| sessions.iter_live().any(|s| s.id == sid));
+    }
+
+    fn settle(&mut self) {
+        let sessions = self.core.sessions();
+        self.users.settle(&|sid| sessions.iter_live().any(|s| s.id == sid));
+    }
+
+    /// Carries account changes over to the open sessions.
+    fn apply_session_changes(&mut self) {
+        let mut ended = false;
+        while let Some(change) = self.users.next_session_change() {
+            match change {
+                SessionChange::End { uid } => {
+                    while let Some(rec) = self.core.retire_uid(uid) {
+                        self.revoke(rec);
+                        ended = true;
+                    }
+                }
+                SessionChange::EndOne { id } => {
+                    if let Some(rec) = self.core.retire_id(id) {
+                        self.revoke(rec);
+                        ended = true;
+                    }
+                }
+                SessionChange::Update { uid, gid, rights } => self.core.update_uid(uid, gid, rights),
+            }
+        }
+        if ended {
+            self.close_fs_sessions();
+        }
+        self.settle();
+    }
+
     fn finish_verdict(&mut self, req_op: u64, req_name: (u64, u64), verdict: Verdict) -> nomad::server::Reply {
         match verdict {
             Verdict::Reply { data, mut caps } => {
                 // Close any user FS sessions whose auth session ended (LOGOFF,
                 // re-logon, or eviction).
-                let sessions = self.core.sessions();
-                self.fs_sessions.retain_sessions(&|sid| sessions.iter_live().any(|s| s.id == sid));
+                self.close_fs_sessions();
                 // On successful LOGON: create/label /home/<name> and open the
                 // user's FS session, returning its cap in caps[0].
                 if req_op == AUTH_OP_LOGON && data[1] == authabi::AUTH_OK {
@@ -302,11 +368,13 @@ impl<G: Gate, M: MintSeam, F: FrameReadSeam> AuthHandler<'_, G, M, F> {
                     if let Some(rec) = self.core.sessions().iter_live().find(|s| s.id == sid) {
                         let mut name_buf = [0u8; 16];
                         let name = decode_login_name(req_name.0, req_name.1, &mut name_buf);
+                        self.users.session_opened(sid, rec.uid, name, rec.brand);
                         if let Some(fs_cap) = self.fs_sessions.on_logon(sid, rec.uid, name) {
                             caps[0] = fs_cap;
                         }
                     }
                 }
+                self.settle();
                 nomad::server::Reply::Sync { r0: 0, data, caps }
             }
             Verdict::Park => nomad::server::Reply::None,
@@ -317,12 +385,27 @@ impl<G: Gate, M: MintSeam, F: FrameReadSeam> AuthHandler<'_, G, M, F> {
 impl<G: Gate, M: MintSeam, F: FrameReadSeam> nomad::server::Handler
     for AuthHandler<'_, G, M, F>
 {
+    fn disconnected(&mut self, badge: u64) {
+        self.users.disconnected(badge);
+        // A program's badge is never used again: the session it opened
+        // would hold its slot for good. A login screen may come back.
+        if permabi::is_auth_app_brand(badge)
+            && let Some(rec) = self.core.retire_brand(badge)
+        {
+            self.revoke(rec);
+            self.close_fs_sessions();
+        }
+        self.settle();
+    }
+
     fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> nomad::server::Reply {
         self.stamp = self.stamp.wrapping_add(1);
         if data[0] >= USERS_OP_FIRST {
-            let (data, caps) = self.users.serve(&data, &caps);
+            let (data, caps) = self.users.serve(badge, &data, &caps);
+            self.apply_session_changes();
             return nomad::server::Reply::Sync { r0: 0, data, caps };
         }
+        self.users.caller(badge);
         let req_op = data[0];
         let req_name = (data[2], data[3]);
         let delivery = Delivery {
@@ -403,6 +486,7 @@ impl<G: Gate, M: MintSeam, F: FrameReadSeam> nomad::server::Handler
         let pos = self.pending.iter().position(|p| p.as_ref().is_some_and(|j| j.id == id))?;
         let job = self.pending[pos].take()?;
         self.stamp = self.stamp.wrapping_add(1);
+        self.users.caller(job.badge);
         self.hash_offload.set_precomputed(salt, iterations, hash);
         let req = Request::decode(&job.data, &[VOID_CAP; 4], job.badge);
         let outcome = self.core.accept(
@@ -429,7 +513,7 @@ mod tests {
 
     struct NoUsers;
     impl UserPlaneSeam for NoUsers {
-        fn serve(&mut self, data: &[u64; 4], _caps: &[u64; 4]) -> ([u64; 4], [u64; 4]) {
+        fn serve(&mut self, _badge: u64, data: &[u64; 4], _caps: &[u64; 4]) -> ([u64; 4], [u64; 4]) {
             ([data[1], authabi::users::USERS_E_NO_STORE, 0, 0], [VOID_CAP; 4])
         }
     }
@@ -527,6 +611,65 @@ mod tests {
             }
             Verdict::Park => panic!("a CALL must answer"),
         }
+    }
+
+    /// Every user-plane word reports the same change.
+    struct OneChange(Option<SessionChange>);
+    impl UserPlaneSeam for OneChange {
+        fn serve(&mut self, _badge: u64, data: &[u64; 4], _caps: &[u64; 4]) -> ([u64; 4], [u64; 4]) {
+            self.0 = Some(SessionChange::End { uid: data[2] as u32 });
+            ([data[1], 0, 0, 0], [VOID_CAP; 4])
+        }
+        fn next_session_change(&mut self) -> Option<SessionChange> {
+            self.0.take()
+        }
+    }
+
+    struct OpenFs(Vec<u64>);
+    impl FsSessionSeam for OpenFs {
+        fn on_logon(&mut self, session_id: u64, _uid: u32, _name: &str) -> Option<u64> {
+            self.0.push(session_id);
+            Some(0x500 + session_id)
+        }
+        fn retain_sessions(&mut self, is_live: &dyn Fn(u64) -> bool) {
+            self.0.retain(|id| is_live(*id));
+        }
+    }
+
+    #[test]
+    fn an_ended_account_loses_its_sessions_and_a_dead_program_its_own() {
+        use nomad::server::Handler;
+        let (mut core, mut mint) = (core(), FakeMint::new());
+        let (mut frames, mut users) = (FakeFrames { frames: Vec::new() }, OneChange(None));
+        let (mut fs, mut hash) = (OpenFs(Vec::new()), NoHashOffload);
+        let mut handler = AuthHandler {
+            core: &mut core,
+            mint: &mut mint,
+            frames: &mut frames,
+            users: &mut users,
+            fs_sessions: &mut fs,
+            hash_offload: &mut hash,
+            pending: [const { None }; PENDING_LOGONS_MAX],
+            next_job_id: 1,
+            stamp: 0,
+        };
+        let void = [VOID_CAP, 0, 0, 0];
+        let app = permabi::auth_app_brand(7);
+        handler.request(0xAA, [AUTH_OP_LOGON, 1, 0, 0], void);
+        handler.request(app, [AUTH_OP_LOGON, 1, 0, 0], void);
+        assert_eq!(handler.core.sessions().len(), 2);
+        // A login screen may reconnect, a program's badge never returns.
+        handler.disconnected(0xAA);
+        assert_eq!(handler.core.sessions().len(), 2);
+        handler.disconnected(app);
+        assert_eq!(handler.core.sessions().len(), 1);
+        // Another account's change leaves the session alone.
+        handler.request(0xBB, [USERS_OP_FIRST + 2, 1, 999, 0], void);
+        assert_eq!(handler.core.sessions().len(), 1);
+        let uid = handler.core.sessions().iter_live().next().unwrap().uid;
+        handler.request(0xBB, [USERS_OP_FIRST + 2, 1, uid as u64, 0], void);
+        assert!(handler.core.sessions().is_empty());
+        assert!(fs.0.is_empty(), "the file sessions close with them");
     }
 
     #[test]

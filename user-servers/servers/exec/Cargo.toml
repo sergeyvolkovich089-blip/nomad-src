@@ -30,6 +30,8 @@ linkabi = { package = "mimoza-linkabi", path = "../../abi/linkabi" }
 elfobj = { package = "mimoza-elfobj", path = "../../abi/elfobj" }
 # The file protocol the sidecar/image reads speak (docs/servers.md §4).
 fs = { package = "mimoza-fs", path = "../../abi/fs" }
+# The users' rights (SRV.Auth's USER_RIGHTS).
+authabi = { package = "mimoza-authabi", path = "../../abi/authabi" }
 # The manifest digest (the gate request's second half).
 sha2 = { version = "0.10", default-features = false }
 # The userspace funnel: the typed wrappers and the ABI constants —

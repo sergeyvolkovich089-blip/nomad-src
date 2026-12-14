@@ -1,4 +1,5 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use core::time::Duration;
 
 use ax_sync::SpinLock as Mutex;
 use futures::{FutureExt, future::BoxFuture};
@@ -36,6 +37,11 @@ use crate::{
 
 fn endpoint_address_dci(address: u8) -> u8 {
     let endpoint_number = address & 0x0f;
+    if endpoint_number == 0 {
+        // Nomad patch: the control endpoint is DCI 1 in both directions;
+        // as 0 its route was never removed, and a reused slot found it.
+        return Dci::CTRL.as_u8();
+    }
     endpoint_number * 2 + u8::from(address & 0x80 != 0)
 }
 
@@ -55,6 +61,9 @@ pub struct Device {
     interface_alternates: BTreeMap<u8, u8>,
     quarantined_eps: Vec<EndpointHandle>,
     cmd: CommandRing,
+    /// Nomad patch: xHCI newer than 0.95 takes the hub fields of the
+    /// slot context from Configure Endpoint only.
+    hub_by_configure: bool,
 }
 
 impl Device {
@@ -89,6 +98,10 @@ impl Device {
             interface_alternates: BTreeMap::new(),
             quarantined_eps: Vec::new(),
             cmd: host.cmd.clone(),
+            hub_by_configure: {
+                let version = host.reg.read().capability.hciversion.read_volatile();
+                version.get() > 0x95
+            },
         })
     }
 
@@ -174,14 +187,14 @@ impl Device {
     }
 
     async fn setup_max_packet(&mut self, desc: DeviceDescriptorBase) -> Result {
-        self.ctx.perper_change();
         // USB 设备描述符的 bMaxPacketSize0 字段（偏移 7）
         // 对于控制端点，这是直接的字节数值，不需要解码
-        let packet_size = if desc.max_packet_size_0 == 0 {
-            8u8
-        } else {
-            desc.max_packet_size_0
-        } as u16;
+        let packet_size = ep0_packet_size(self.port_speed, desc.max_packet_size_0);
+        // Nomad patch: nothing to evaluate when the default was right.
+        if packet_size == parse_default_max_packet_size_from_port_speed(self.port_speed) {
+            return Ok(());
+        }
+        self.ctx.perper_change();
 
         let dci = Dci::CTRL;
         self.ctx.with_input(|input| {
@@ -351,6 +364,9 @@ impl Device {
             .await?;
 
         debug!("Address slot ok {result:x?}");
+        // Nomad patch: SET_ADDRESS recovery (USB 2.0 9.2.6.3: 2 ms; Linux
+        // gives 10).
+        self.kernel.delay(Duration::from_millis(10));
 
         Ok(())
     }
@@ -774,6 +790,10 @@ impl Device {
                         max_esit_payload.min(u16::MAX as usize) as u16,
                     );
                 }
+                if matches!(descriptor.transfer_type, EndpointType::Bulk) {
+                    // Nomad patch: zero is not allowed (xHCI 4.14.1.1).
+                    endpoint_context.set_average_trb_length(3072);
+                }
                 if matches!(descriptor.transfer_type, EndpointType::Isochronous) {
                     endpoint_context.set_error_count(0);
                 }
@@ -791,7 +811,7 @@ impl Device {
             input
                 .device_mut()
                 .slot_mut()
-                .set_context_entries(max_dci + 1)
+                .set_context_entries(max_dci)
         });
         mb();
     }
@@ -1010,7 +1030,7 @@ impl Device {
             // 对于 Full Speed Hub，必须清除 MTT（xHCI 规范 6.2.2）
             if params.multi_tt {
                 slot_ctx.set_multi_tt();
-            } else if matches!(self.port_speed, Speed::Full) {
+            } else {
                 slot_ctx.clear_multi_tt();
             }
 
@@ -1037,8 +1057,24 @@ impl Device {
             }
         });
 
-        self.evaluate().await?;
-        Ok(())
+        // Nomad patch: Evaluate Context ignores these fields (xHCI 4.6.7),
+        // and a low or full speed device behind a hub whose slot is not
+        // marked as a hub cannot be reached.
+        if self.hub_by_configure {
+            mb();
+            self.configure_endpoint().await
+        } else {
+            self.evaluate().await
+        }
+    }
+}
+
+/// The default pipe's packet size from bMaxPacketSize0: an exponent on
+/// SuperSpeed, bytes otherwise.
+fn ep0_packet_size(speed: Speed, raw: u8) -> u16 {
+    match speed {
+        Speed::SuperSpeed | Speed::SuperSpeedPlus => 512,
+        _ => u16::from(raw).max(8),
     }
 }
 

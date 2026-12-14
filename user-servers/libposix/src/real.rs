@@ -1198,6 +1198,7 @@ impl RealNet {
             netsock::E_BAD_ARGS => Errno::InVal,
             netsock::E_CLOSED => Errno::Pipe,
             netsock::E_NOT_STREAM => Errno::OpNotSup,
+            netsock::E_IN_USE => Errno::AddrInUse,
             _ => Errno::Io,
         }
     }
@@ -2781,14 +2782,41 @@ pub mod c {
     static POSIX: Exclusive<TargetPosix> =
         Exclusive(core::cell::UnsafeCell::new(None));
 
-    /// The last call's errno (the C `errno` word's own rule: set on
-    /// refusal, `0` on success).
-    static ERRNO: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+    /// The calling thread's last errno (set on refusal, `0` on
+    /// success): a word of its TCB page, as `errno` is in musl's
+    /// `struct pthread`.
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    fn set_errno(code: i32) {
+        // SAFETY: the loaders and `pthread_create` both start a thread
+        // with the FS base at its own mapped, writable TCB page.
+        unsafe {
+            core::arch::asm!("mov dword ptr fs:[{at}], {code:e}", at = const crate::thread::tls::ERRNO,
+                code = in(reg) code, options(nostack, preserves_flags));
+        }
+    }
 
-    /// The state cell's reference (never None — the inner Option's
-    /// own word).
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    fn errno() -> i32 {
+        let code: i32;
+        // SAFETY: as in `set_errno`.
+        unsafe {
+            core::arch::asm!("mov {code:e}, dword ptr fs:[{at}]", at = const crate::thread::tls::ERRNO,
+                code = out(reg) code, options(nostack, preserves_flags, readonly));
+        }
+        code
+    }
+
+    /// Off the target (host builds only type-check this module) the
+    /// FS base is the host libc's: one plain word.
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+    static ERRNO: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
     fn set_errno(code: i32) {
         ERRNO.store(code, core::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+    fn errno() -> i32 {
+        ERRNO.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Answers the state, or `EINVAL`'s refusal (an uninit call —
@@ -2868,7 +2896,7 @@ pub mod c {
     /// The errno word (the C world reads it after every -1).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_errno() -> i32 {
-        ERRNO.load(core::sync::atomic::Ordering::Relaxed)
+        errno()
     }
 
     // -- the transport surface (include/nomad/session.h) -----------------
@@ -3200,6 +3228,14 @@ pub mod c {
     /// resumes the faulting instruction through `UPCALL_RETURN`.
     #[unsafe(no_mangle)]
     extern "C" fn posix_upcall_body(reason: u64, frame: *mut nomad::task::UpcallFrame) {
+        // The interrupted code may stand between a refused call and its
+        // `posix_errno`: the handler's own calls must not change it.
+        let interrupted = errno();
+        upcall(reason, frame);
+        set_errno(interrupted);
+    }
+
+    fn upcall(reason: u64, frame: *mut nomad::task::UpcallFrame) {
         let vector = reason & 0xFFFF_FFFF;
         if vector == nomad::task::UPCALL_KICK {
             // SAFETY: the frame is the kernel's, on our alt stack.
@@ -3314,9 +3350,12 @@ pub mod c {
     /// Runs on the interrupted thread's stack inside the trampoline.
     #[unsafe(no_mangle)]
     extern "C" fn posix_async_poll() {
+        // As in `posix_upcall_body`: the thread's errno is not ours.
+        let interrupted = errno();
         if let Ok(mut st) = state() {
             let _ = st.sigpoll();
         }
+        set_errno(interrupted);
     }
 
     unsafe extern "C" {
@@ -5266,7 +5305,7 @@ pub mod c {
         };
         match answer(st.spawn_terminal(path, cstr_array(argv), cstr_array(envp), sender, false)) {
             Ok(pid) => pid as i64,
-            Err(_) => -i64::from(ERRNO.load(core::sync::atomic::Ordering::Relaxed)),
+            Err(_) => -i64::from(errno()),
         }
     }
 
@@ -5294,7 +5333,7 @@ pub mod c {
         // "pid 1" the shell then waited on (2026-12-09).
         match answer(st.spawn_terminal(path, cstr_array(argv), cstr_array(envp), sender, true)) {
             Ok(pid) => pid as i64,
-            Err(_) => -i64::from(ERRNO.load(core::sync::atomic::Ordering::Relaxed)),
+            Err(_) => -i64::from(errno()),
         }
     }
 

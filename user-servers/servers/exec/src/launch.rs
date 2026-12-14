@@ -226,6 +226,24 @@ pub trait LaunchSeam {
         let _ = (fs_cap, handles);
         Ok(None)
     }
+    /// The rights of the user whose FS session `fs_cap` is (SRV.Auth's
+    /// word behind `auth_door`): `Ok(None)` for a session of no user (a
+    /// system server's), `Err` when the user's rights cannot be had (no
+    /// open session, no SRV.Auth).
+    fn user_rights(&mut self, fs_cap: u64, auth_door: u64) -> Result<Option<(u64, u64)>, u64> {
+        let _ = (fs_cap, auth_door);
+        Ok(None)
+    }
+    /// Whether SRV.Auth says the login session `id` is over.
+    fn session_ended(&mut self, door: u64, id: u64) -> bool {
+        let _ = (door, id);
+        false
+    }
+    /// `count` programs were stopped because their session ended.
+    fn session_programs_stopped(&mut self, count: usize) {
+        let _ = count;
+    }
+
     /// Closes a per-app FS session (`FS_OP_END_SESSION`) and drops its
     /// cap. Called when the app exits, faults, is killed, or its launch
     /// or respawn is torn down.
@@ -444,6 +462,22 @@ pub fn launch<S: LaunchSeam>(
         }
     };
 
+    // 3a. The user's ceiling: a launch over a logged-on user's FS
+    //     session grants no service the account does not hold. The
+    //     missing bits ride the detail word; a user whose rights cannot
+    //     be had holds none.
+    let auth_session = match seam.user_rights(req.caps[0], auth.auth_door) {
+        Ok(None) => 0,
+        Ok(Some((rights, id))) => {
+            let missing = plan.mask & !rights;
+            if missing != 0 {
+                return Err((permabi::PM_E_NO_AUTHORITY, missing));
+            }
+            id
+        }
+        Err(_) => return Err((permabi::PM_E_NO_AUTHORITY, plan.mask)),
+    };
+
     // 4. The suspended load — the oracle rides inside (the pipeline
     //    computes the digest of the very bytes it would map and asks
     //    the gate BEFORE the first map; a gate refusal destroys the
@@ -622,6 +656,7 @@ pub fn launch<S: LaunchSeam>(
             service: service_ep,
             task_id,
             proc_cap: app_proc,
+            auth_session,
             granted_mask: plan.mask,
             exit: None,
             name: crate::registry::app_name(blob),

@@ -9,16 +9,17 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use authabi::users::{
-    Settings, UserEdit, UserInfo, USERS_E_BAD_FRAME, USERS_E_BAD_OPCODE, USERS_E_NO_USER, USERS_OK,
+    LogRecord, SessionInfo, Settings, UserEdit, UserInfo, USERS_E_BAD_FRAME, USERS_E_BAD_OPCODE, USERS_E_FULL, USERS_E_NO_USER, USERS_OK,
     USERS_OP_SETTINGS_GET, USERS_OP_SETTINGS_SET, USERS_OP_USER_ADD, USERS_OP_USER_LIST,
-    USERS_OP_USER_PASSWORD, USERS_OP_USER_REMOVE, USERS_OP_USER_UPDATE, USERS_OP_WATCH, VOID_CAP,
+    USERS_OP_USER_PASSWORD, USERS_OP_USER_REMOVE, USERS_OP_USER_UPDATE, USERS_OP_WATCH,
+    USERS_OP_LOG_READ, USERS_OP_PROOF, USERS_OP_SESSION_END, USERS_OP_SESSION_LIST, VOID_CAP,
 };
 use authcore::{Gate, GateError, Projection};
 use nomad::cap::{CapHandle, Rights};
 use nomad::{CapKind, SysResult};
 
 use crate::run::UserPlaneSeam;
-use crate::userdb::{Plane, StoreIo};
+use crate::userdb::{Caller, Plane, SessionChange, StoreIo};
 
 /// The request frames' window.
 pub const USER_WINDOW: u64 = 0x0000_0002_6000_0000;
@@ -42,18 +43,47 @@ impl<I: StoreIo> Gate for DbGate<I> {
     }
 }
 
+enum Sent {
+    Yes,
+    Full,
+    Dead,
+}
+
+/// Never blocks; the sender of a closed channel is destroyed.
+fn send(notify: CapHandle, word: u64) -> Sent {
+    match nomad::ipc::ipc_try_send(notify, CapKind::Ref, word as usize) {
+        SysResult::Ok(_) => Sent::Yes,
+        SysResult::Err(nomad::abi::code::IPC_WOULD_BLOCK) => Sent::Full,
+        SysResult::Err(_) => {
+            let _ = nomad::cap::cap_destroy(notify);
+            Sent::Dead
+        }
+    }
+}
+
 /// The user plane's server.
 pub struct UsersServe<I: StoreIo> {
     pub plane: Rc<RefCell<Plane<I>>>,
     pub as_cap: CapHandle,
     /// The source word SETTINGS_GET reports.
     pub source: &'static [u8],
-    watchers: Vec<CapHandle>,
+    watchers: Vec<Watcher>,
+    /// The sessions LOGON opened, oldest first.
+    sessions: Vec<SessionInfo>,
+}
+
+struct Watcher {
+    badge: u64,
+    notify: CapHandle,
+    /// The client's own word instead of the event's; 0: none.
+    word: u64,
+    /// That word did not fit into the channel yet.
+    owed: bool,
 }
 
 impl<I: StoreIo> UsersServe<I> {
     pub fn new(plane: Rc<RefCell<Plane<I>>>, as_cap: CapHandle, source: &'static [u8]) -> Self {
-        UsersServe { plane, as_cap, source, watchers: Vec::new() }
+        UsersServe { plane, as_cap, source, watchers: Vec::new(), sessions: Vec::new() }
     }
 
     /// Runs `f` over the request frame mapped read-write; the frame
@@ -95,23 +125,43 @@ impl<I: StoreIo> UsersServe<I> {
         .flatten()
     }
 
-    /// Delivers the plane's pending events; a watcher that cannot take
-    /// one is dropped.
+    /// Delivers the plane's pending events and writes its new log lines.
     fn flush(&mut self) {
-        let events: Vec<(u64, u64)> = core::mem::take(&mut self.plane.borrow_mut().events);
-        for (kind, uid) in events {
-            let word = (kind << 32 | (uid & 0xFFFF_FFFF)) as usize;
-            self.watchers.retain(|w| match nomad::ipc::ipc_try_send(*w, CapKind::Ref, word) {
-                SysResult::Ok(_) => true,
-                SysResult::Err(_) => {
-                    let _ = nomad::cap::cap_destroy(*w);
-                    false
+        let events: Vec<(u64, u64)> = {
+            let mut plane = self.plane.borrow_mut();
+            plane.save_log();
+            core::mem::take(&mut plane.events)
+        };
+        self.watchers.retain_mut(|w| {
+            if w.word != 0 {
+                w.owed |= !events.is_empty();
+                if !w.owed {
+                    return true;
                 }
-            });
-        }
+                return match send(w.notify, w.word) {
+                    Sent::Yes => {
+                        w.owed = false;
+                        true
+                    }
+                    Sent::Full => true,
+                    Sent::Dead => false,
+                };
+            }
+            events.iter().all(|(kind, uid)| !matches!(send(w.notify, kind << 32 | (uid & 0xFFFF_FFFF)), Sent::Dead))
+        });
     }
 
-    fn op(&mut self, data: &[u64; 4], caps: &[u64; 4]) -> (u64, u64, u64) {
+    /// Drops `badge`'s subscription.
+    fn unwatch(&mut self, badge: u64) {
+        self.watchers.retain(|w| {
+            if w.badge == badge {
+                let _ = nomad::cap::cap_destroy(w.notify);
+            }
+            w.badge != badge
+        });
+    }
+
+    fn op(&mut self, badge: u64, data: &[u64; 4], caps: &[u64; 4]) -> (u64, u64, u64) {
         let (a, b) = (data[2], data[3]);
         match data[0] {
             USERS_OP_USER_LIST => {
@@ -163,14 +213,61 @@ impl<I: StoreIo> UsersServe<I> {
                 }
             }
             USERS_OP_WATCH => {
-                if caps[0] == VOID_CAP || self.watchers.len() >= WATCHERS_MAX {
+                if caps[0] == VOID_CAP {
+                    return (USERS_E_BAD_FRAME, 0, 0);
+                }
+                self.unwatch(badge);
+                let notify = CapHandle(caps[0] as usize);
+                if self.watchers.len() >= WATCHERS_MAX {
+                    let _ = nomad::cap::cap_destroy(notify);
+                    return (USERS_E_FULL, 0, 0);
+                }
+                self.watchers.push(Watcher { badge, notify, word: a, owed: false });
+                (USERS_OK, 0, 0)
+            }
+            USERS_OP_SESSION_LIST => {
+                let mut open = self.sessions.iter().filter(|s| s.id >= a);
+                let (first, next) = (open.next().copied(), open.next().map_or(0, |s| s.id));
+                let Some(info) = first else {
                     if caps[0] != VOID_CAP {
                         let _ = nomad::cap::cap_destroy(CapHandle(caps[0] as usize));
                     }
-                    return (USERS_E_BAD_FRAME, 0, 0);
+                    return (USERS_E_NO_USER, 0, 0);
+                };
+                match self.with_frame(caps[0], |page| info.encode_into(&mut page[..SessionInfo::LEN])) {
+                    Some(Some(_)) => (USERS_OK, next, 0),
+                    _ => (USERS_E_BAD_FRAME, 0, 0),
                 }
-                self.watchers.push(CapHandle(caps[0] as usize));
-                (USERS_OK, 0, 0)
+            }
+            USERS_OP_SESSION_END | USERS_OP_PROOF => {
+                let Some(e) = self.edit(caps[0]) else { return (USERS_E_BAD_FRAME, 0, 0) };
+                let mut plane = self.plane.borrow_mut();
+                let r = if data[0] == USERS_OP_PROOF {
+                    plane.proof(&e)
+                } else {
+                    match self.sessions.iter().find(|s| s.id == a) {
+                        Some(s) => plane.end_session(a, s.uid, &s.name, &e),
+                        None => Err(USERS_E_NO_USER),
+                    }
+                };
+                (r.err().unwrap_or(USERS_OK), 0, 0)
+            }
+            USERS_OP_LOG_READ => {
+                let plane = self.plane.clone();
+                let done = self.with_frame(caps[0], |page| {
+                    let e = UserEdit::decode(&page[..UserEdit::LEN]);
+                    page.fill(0);
+                    let (records, next) =
+                        plane.borrow_mut().read_log(a, PAGE / LogRecord::LEN, &e.ok_or(USERS_E_BAD_FRAME)?)?;
+                    for (slot, r) in page.chunks_exact_mut(LogRecord::LEN).zip(&records) {
+                        let _ = r.encode_into(slot);
+                    }
+                    Ok((records.len() as u64, next))
+                });
+                match done.unwrap_or(Err(USERS_E_BAD_FRAME)) {
+                    Ok((count, next)) => (USERS_OK, count, next),
+                    Err(status) => (status, 0, 0),
+                }
             }
             _ => {
                 for c in caps {
@@ -185,9 +282,47 @@ impl<I: StoreIo> UsersServe<I> {
 }
 
 impl<I: StoreIo> UserPlaneSeam for UsersServe<I> {
-    fn serve(&mut self, data: &[u64; 4], caps: &[u64; 4]) -> ([u64; 4], [u64; 4]) {
-        let (status, r0, r1) = self.op(data, caps);
-        self.flush();
+    fn serve(&mut self, badge: u64, data: &[u64; 4], caps: &[u64; 4]) -> ([u64; 4], [u64; 4]) {
+        self.caller(badge);
+        let (status, r0, r1) = self.op(badge, data, caps);
         ([data[1], status, r0, r1], [VOID_CAP; 4])
+    }
+
+    fn caller(&mut self, badge: u64) {
+        let caller = if permabi::is_auth_app_brand(badge) { Caller::App(badge as u32) } else { Caller::System };
+        self.plane.borrow_mut().set_caller(caller);
+    }
+
+    fn next_session_change(&mut self) -> Option<SessionChange> {
+        self.plane.borrow_mut().session_changes.pop()
+    }
+
+    fn session_opened(&mut self, id: u64, uid: u32, name: &str, badge: u64) {
+        let app = permabi::is_auth_app_brand(badge);
+        let mut info = SessionInfo { id, uid, pid: if app { badge as u32 } else { 0 }, ..SessionInfo::ZERO };
+        let n = name.len().min(info.name.len() - 1);
+        info.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+        let mut plane = self.plane.borrow_mut();
+        info.since = plane.now();
+        plane.session_opened(uid, name.as_bytes());
+        drop(plane);
+        self.sessions.push(info);
+    }
+
+    fn settle(&mut self, is_live: &dyn Fn(u64) -> bool) {
+        let mut plane = self.plane.borrow_mut();
+        self.sessions.retain(|s| {
+            let live = is_live(s.id);
+            if !live {
+                plane.session_closed(s.uid, &s.name);
+            }
+            live
+        });
+        drop(plane);
+        self.flush();
+    }
+
+    fn disconnected(&mut self, badge: u64) {
+        self.unwatch(badge);
     }
 }

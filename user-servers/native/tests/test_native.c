@@ -353,6 +353,52 @@ static void test_pad_wire(void) {
     }
 }
 
+/* KIND_ASK: the question, the answer through the header page, nothing
+ * of a secret left behind or shown. */
+static void test_pad_ask(void) {
+    struct wire_test w;
+    struct pad p;
+    struct buf b;
+    bool kick;
+    char got[16];
+    unsigned char *mem = wt_open(&w, &p, 65536, &b, 100);
+    CHECK(pad_ring_take_answer(&w.ring, got, sizeof got) == -1);
+    pad_text(&p, PAD_NORMAL, "before");
+    CHECK(pad_ring_put(&w.ring, NM_PAD_KIND_ASK, NM_PAD_ASK_SECRET, "pass\x1bword: ", 11, &kick) == PAD_PUT_OK);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 2);
+    CHECK(w.rd.asking && w.rd.secret);
+    CHECK_STR(w.rd.prompt, "pass word: ");
+    pad_ring_answer(&w.cring, &w.rd, &w.out, "s3cret", 6);
+    CHECK(!w.rd.asking);
+    CHECK(pad_ring_take_answer(&w.ring, got, sizeof got) == 6);
+    CHECK_STR(got, "s3cret");
+    for (size_t i = 0; i < NM_PAD_ANSWER_MAX; i++)
+        CHECK(mem[NM_PAD_ANSWER_OFFSET + i] == 0);
+    CHECK(pad_ring_take_answer(&w.ring, got, sizeof got) == -1);
+    CHECK_STR(b.s, "before\n"); /* neither the question nor the answer */
+
+    /* A visible line joins the transcript; no answer is told apart from
+     * an empty one; a line past the buffer is none. */
+    CHECK(pad_ring_put(&w.ring, NM_PAD_KIND_ASK, NM_PAD_ASK_LINE, "name: ", 6, &kick) == PAD_PUT_OK);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 1 && !w.rd.secret);
+    pad_ring_answer(&w.cring, &w.rd, &w.out, "anna", 4);
+    CHECK_STR(b.s, "before\nname: anna\n");
+    CHECK(pad_ring_take_answer(&w.ring, got, sizeof got) == 4);
+    const struct { const char *text; size_t len; int want; } cases[] = {
+        {nullptr, 0, -2}, {"", 0, 0}, {"0123456789abcdef", 16, -2}};
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        CHECK(pad_ring_put(&w.ring, NM_PAD_KIND_ASK, NM_PAD_ASK_SECRET, "", 0, &kick) == PAD_PUT_OK);
+        CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 1);
+        pad_ring_answer(&w.cring, &w.rd, &w.out, cases[i].text, cases[i].len);
+        CHECK(pad_ring_take_answer(&w.ring, got, sizeof got) == cases[i].want);
+    }
+    /* A second question before the answer is malformed. */
+    (void)pad_ring_put(&w.ring, NM_PAD_KIND_ASK, 0, "a", 1, &kick);
+    (void)pad_ring_put(&w.ring, NM_PAD_KIND_ASK, 0, "b", 1, &kick);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == -1 && !w.rd.asking);
+    free(mem);
+}
+
 static void test_pad_draw(void) {
     enum { W = 200, H = 100 };
     static uint32_t px[W * H];
@@ -441,6 +487,35 @@ static void test_login(void) {
     CHECK(l.login_len == 0 && l.pass_len == 0 && l.pass[0] == 0 && l.field == LW_FIELD_LOGIN);
     lw_login_result(&l, true);
     CHECK(l.failures == 0 && l.msg[0] == 0);
+
+    /* The server wants a new password: typed twice, never echoed. */
+    lw_login_init(&l);
+    type(&l, "anna");
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    type(&l, "old one");
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_SUBMIT);
+    lw_login_ask_new(&l, "choose a new password");
+    CHECK(l.field == LW_FIELD_NEW && l.change);
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_NONE); /* empty */
+    CHECK(type(&l, "new onex") == LW_NONE);
+    CHECK(lw_login_key(&l, LW_KEY_BACKSPACE, 0) == LW_NONE);
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_REDRAW && l.field == LW_FIELD_REPEAT);
+    type(&l, "other");
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_REDRAW && l.field == LW_FIELD_NEW);
+    CHECK(l.msg[0] != 0 && l.fresh_len == 0 && l.fresh[0] == 0 && l.again[0] == 0);
+    type(&l, "new one");
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    type(&l, "new one");
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_CHANGE && l.field == LW_FIELD_BUSY);
+    CHECK_STR(l.login, "anna");
+    CHECK_STR(l.pass, "old one");
+    CHECK_STR(l.fresh, "new one");
+    lw_login_wipe(&l);
+    CHECK(l.pass[0] == 0 && l.fresh[0] == 0 && l.again[0] == 0 && !l.change);
+    lw_login_ask_new(&l, "");
+    type(&l, "x");
+    CHECK(lw_login_key(&l, LW_KEY_ESCAPE, 0) == LW_REDRAW && l.field == LW_FIELD_LOGIN && !l.change);
+    CHECK(l.fresh[0] == 0);
 
     /* Login length cap. */
     lw_login_init(&l);
@@ -913,6 +988,7 @@ int main(void) {
     test_pad_text();
     test_pad_wire();
     test_pad_draw();
+    test_pad_ask();
     test_login();
     test_login_plain();
     test_login_screen();

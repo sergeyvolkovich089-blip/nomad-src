@@ -12,14 +12,17 @@ sha256 = "98cf67df6debf9668a61745aa84c09bcab362e5d33f5b944ec5155d44d2aacb2"
 
 # The host half: makedefs, lev_comp, dgn_comp and dlb generate the
 # headers and pack the data into nhdat. Upstream's own configuration,
-# so it runs before the patch.
+# so it runs before the patch. One option must match it: without MAIL
+# the game has one scroll and one monster less, and onames.h and pm.h
+# number them all (a mismatch ends the game at start with "init-prob
+# error for class 13").
 [[prepare]]
 in = "nethack"
 run = '''
 cp sys/share/lev_yacc.c sys/share/lev_lex.c sys/share/dgn_yacc.c sys/share/dgn_lex.c util/
 cp sys/share/lev_comp.h sys/share/dgn_comp.h include/
 (cd sys/unix && sh setup.sh hints/linux)
-host="CC=gcc -std=gnu99 -w"
+host="CC=gcc -std=gnu99 -w -DNOMAIL"
 make "$host" -C util makedefs lev_comp dgn_comp dlb
 make "$host" -C src ../include/pm.h ../include/onames.h vis_tab.c
 make "$host" -C dat all
@@ -29,8 +32,7 @@ sh -ec "$pack"
 '''
 
 # No shell escape, mail, job control, compress or terminfo (the tty
-# port's built-in ANSI terminal); the data in one dlb archive; saves go
-# straight to the descriptor.
+# port's built-in ANSI terminal); the data in one dlb archive.
 [[prepare]]
 in = "nethack"
 patch = "nomad.patch"
