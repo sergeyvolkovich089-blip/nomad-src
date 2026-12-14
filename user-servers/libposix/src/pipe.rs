@@ -40,7 +40,7 @@ struct Pipe {
 }
 
 /// The pipe table: one row per `pipe(2)`, keyed by the id the
-/// fd table's `Description.handle` carries.
+/// fd table's `OpenFile.handle` carries.
 pub struct PipeTable {
     pipes: BTreeMap<u64, Rc<RefCell<Pipe>>>,
     next: u64,
@@ -74,7 +74,7 @@ impl PipeTable {
     }
 
     /// The row for one id (both ends carry the same id — the plane
-    /// in the Description tells read from write).
+    /// in the OpenFile tells read from write).
     fn row(&self, id: u64) -> Result<Rc<RefCell<Pipe>>, Errno> {
         self.pipes.get(&id).cloned().ok_or(Errno::BadF)
     }

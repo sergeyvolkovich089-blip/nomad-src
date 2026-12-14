@@ -94,7 +94,7 @@ pub use signal::{SigHandler, Sigaction, SignalBroker, Sigset};
 pub use stat::{XATTR_CREATE, XATTR_REPLACE, UTIME_NOW, UTIME_OMIT};
 pub use vfs::{AttrRow, AttrSet, TimeSet};
 pub use stdio::{Console, LogConsole};
-pub use table::{Description, FD_MAX, Plane};
+pub use table::{FD_MAX, OpenFile, Plane};
 pub use task::{
     FdRow, PLANE_CONSOLE, PLANE_FS, PLANE_NULL, PLANE_RANDOM, PLANE_ZERO, SpawnAction,
     SpawnRequest, TaskPlane,
