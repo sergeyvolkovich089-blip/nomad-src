@@ -105,7 +105,7 @@ impl ProcFile {
     /// A fresh description of the file at `abs` ([`ProcFs::is_file`]).
     pub fn open(abs: &str, flags: i32, cx: &mut Cx) -> OpenFile {
         let node = Self { path: abs.to_string() };
-        let file = OpenFile::object(node, fs::FS_KIND_FILE, flags);
+        let file = OpenFile::new(node, fs::FS_KIND_FILE, flags);
         file.size.set(ProcFs.size_of(abs, &cx.facts()).unwrap_or(0));
         file
     }

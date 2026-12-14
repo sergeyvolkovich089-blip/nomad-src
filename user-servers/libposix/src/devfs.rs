@@ -270,7 +270,7 @@ pub struct DevStream {
 impl DevStream {
     /// A fresh description over `session`.
     pub fn open(session: Box<dyn StreamSession>, id: u64, flags: i32) -> OpenFile {
-        OpenFile::object(Self { session: RefCell::new(session), id }, NODE_CHAR, flags)
+        OpenFile::new(Self { session: RefCell::new(session), id }, NODE_CHAR, flags)
     }
 
     /// The session. A fault handler that long-jumped out of a transfer
@@ -356,7 +356,7 @@ impl Well {
 
     /// A fresh description of this well.
     pub fn open(self, flags: i32) -> OpenFile {
-        OpenFile::object(self, NODE_CHAR, flags)
+        OpenFile::new(self, NODE_CHAR, flags)
     }
 }
 

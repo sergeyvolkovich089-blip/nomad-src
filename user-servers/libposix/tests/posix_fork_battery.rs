@@ -450,6 +450,18 @@ fn the_execve_passes_handles_whole_and_rolls_back_opens() {
     assert_eq!(w.state.read(fd, &mut buf).unwrap_or(0), 4);
 }
 
+/// A spawn refused while its files are being opened gives back the ones
+/// already open.
+#[test]
+fn a_refused_file_action_closes_the_earlier_ones() {
+    let mut w = world();
+    let open = |fd, path: &str| SpawnAction::Open { fd, path: String::from(path), flags: O_RDONLY };
+    let actions = vec![open(4, "/a"), open(5, "/proc/self/status")];
+    let r = w.state.posix_spawn("other", &vec![String::from("other")], &vec![], &actions);
+    assert_eq!(r, Err(Errno::NoSys));
+    assert_eq!(w.tree.borrow().closed, vec![2]);
+}
+
 /// The respawn relay: the exec'd image keeps the ORIGINAL pid — the
 /// row's status resets, the replacement's death reaps under the
 /// same pid the parent's `posix_spawn` answered.

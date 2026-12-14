@@ -362,6 +362,25 @@ static int check_file_kinds(void) {
   posix_close(zero);
   posix_close(rnd);
 
+  /* Files of srv-fs: the shared cursor, the end another descriptor
+   * moved, and no reads past it. */
+  const char *path = "/tmp/posix-kinds";
+  int a = posix_open(path, O_RDWR | O_CREAT | O_TRUNC);
+  int log = posix_open(path, O_WRONLY | O_APPEND);
+  CHECK(a >= 0 && log >= 0);
+  CHECK(posix_write(a, "one", 3) == 3 && posix_write(log, "two", 3) == 3);
+  CHECK(lseek(a, 0, SEEK_END) == 6);
+  int copy = dup(a);
+  CHECK(lseek(copy, 2, SEEK_SET) == 2);
+  CHECK(posix_read(a, buf, 8) == 4 && buf[0] == 'e' && buf[1] == 't');
+  CHECK(posix_read(copy, buf, 8) == 0);
+  posix_close(a);
+  CHECK(lseek(copy, 0, SEEK_SET) == 0 && posix_read(copy, buf, 3) == 3 && buf[0] == 'o');
+  posix_close(copy);
+  posix_close(log);
+  CHECK(posix_read(copy, buf, 1) < 0 && posix_errno() == EBADF);
+  unlink(path);
+
   int p[2];
   CHECK(posix_pipe(p) == 0);
   CHECK(posix_fcntl(p[0], F_SETFL, O_NONBLOCK) == 0);

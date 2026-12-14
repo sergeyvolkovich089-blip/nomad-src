@@ -39,7 +39,7 @@ impl SynthDir {
     /// A fresh description of the directory at `abs`.
     pub fn open(abs: &str, flags: i32) -> OpenFile {
         let dir = Self { path: abs.to_string() };
-        OpenFile { writable: false, ..OpenFile::object(dir, fs::FS_KIND_DIR, flags) }
+        OpenFile { writable: false, ..OpenFile::new(dir, fs::FS_KIND_DIR, flags) }
     }
 }
 

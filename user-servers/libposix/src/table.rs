@@ -15,8 +15,7 @@
 //! fixed 64-slot array): a process pays for the descriptors it uses,
 //! the ceiling is the `RLIMIT_NOFILE` word and `EMFILE` its refusal.
 
-use crate::file::{Cx, FileOps, Ready};
-use crate::stat::Stat;
+use crate::file::FileOps;
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -24,20 +23,6 @@ use core::cell::Cell;
 
 use crate::api::{O_ACCMODE, O_APPEND, O_RDONLY, O_RDWR, O_WRONLY};
 use crate::stdio::Tty;
-
-/// The plane a descriptor rides — which backend the row's words
-/// reach (the fd table's own router: `Fs` is srv-fs's handle, the
-/// rest are this library's own planes).
-///
-/// The `handle` word is `Fs`'s: the server's fid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Plane {
-    /// srv-fs's own row (the `Vfs` seam's handle).
-    Fs,
-    /// A kind that is already its own object ([`OpenFile::ops`]). When
-    /// every kind is, this enum goes (ROADMAP B.4, step 2b).
-    Object,
-}
 
 /// The descriptor ceiling: Linux's default soft limit and the most the
 /// table ever allows. The process's own wall (`RLIMIT_NOFILE`,
@@ -59,16 +44,10 @@ pub const HANDLE_RESERVE: u64 = 16;
 /// B.4, step 4).
 #[derive(Debug)]
 pub struct OpenFile {
-    /// The server-side handle (the fid the server minted at open) —
-    /// or the plane's own row id (see [`Plane`]).
-    pub handle: u64,
-    /// `0` file, `1` dir, `2` symlink — the open's own answer (the
-    /// synthetic planes add `3` char, `4` block).
+    /// `FS_KIND_*`: a file or a directory (what is neither counts as a
+    /// file).
     pub kind: u8,
-    /// The plane the row rides ([`Plane`]).
-    pub plane: Plane,
-    /// What the file does ([`Plane::Object`]'s; the other planes hold
-    /// [`Unmoved`] here and are still matched in the api).
+    /// What the file does: its kind's own object.
     pub ops: Box<dyn FileOps>,
     /// The access direction the open asked for (the O_ACCMODE bits,
     /// client-side enforced: a write on an O_RDONLY fd is `EBADF`,
@@ -91,13 +70,11 @@ pub struct OpenFile {
 impl OpenFile {
     /// A fresh description at offset 0; the access direction is the
     /// flags' own.
-    pub fn new(plane: Plane, handle: u64, kind: u8, flags: i32) -> Self {
+    pub fn new(ops: impl FileOps + 'static, kind: u8, flags: i32) -> Self {
         let access = flags & O_ACCMODE;
         Self {
-            handle,
             kind,
-            plane,
-            ops: Box::new(Unmoved),
+            ops: Box::new(ops),
             writable: access != O_RDONLY,
             readable: access != O_WRONLY,
             flags: Cell::new(flags),
@@ -105,11 +82,6 @@ impl OpenFile {
             size: Cell::new(0),
             cookie: Cell::new(0),
         }
-    }
-
-    /// A fresh description of a kind that is its own object.
-    pub fn object(ops: impl FileOps + 'static, kind: u8, flags: i32) -> Self {
-        Self { ops: Box::new(ops), ..Self::new(Plane::Object, 0, kind, flags) }
     }
 
     /// `O_APPEND` — every write lands at the end of the file.
@@ -120,26 +92,6 @@ impl OpenFile {
     /// Moves the cursor past `n` transferred bytes.
     pub fn advance(&self, n: u64) {
         self.cursor.set(self.cursor.get() + n);
-    }
-}
-
-/// The [`FileOps`] of a description whose plane the api still matches:
-/// never asked.
-#[derive(Debug)]
-struct Unmoved;
-
-impl FileOps for Unmoved {
-    fn read(&self, _: &OpenFile, _: &mut Cx, _: &mut [u8]) -> Result<usize, crate::Errno> {
-        Err(crate::Errno::BadF)
-    }
-    fn write(&self, _: &OpenFile, _: &mut Cx, _: &[u8]) -> Result<usize, crate::Errno> {
-        Err(crate::Errno::BadF)
-    }
-    fn stat(&self, _: &OpenFile, _: &mut Cx) -> Result<Stat, crate::Errno> {
-        Err(crate::Errno::BadF)
-    }
-    fn poll(&self, _: &OpenFile, _: &mut Cx) -> Ready {
-        Ready::default()
     }
 }
 
@@ -363,7 +315,7 @@ mod tests {
     use super::*;
 
     fn d(h: u64) -> OpenFile {
-        OpenFile::new(Plane::Fs, h, 0, crate::api::O_RDWR)
+        crate::fsfile::FsFile::open(h, fs::FS_KIND_FILE, 0, crate::api::O_RDWR)
     }
 
     fn is_tty(t: &FdTable, fd: usize) -> bool {
@@ -441,7 +393,7 @@ mod tests {
         // The last-alias rule: closing one keeps the row (no CLOSE
         // cue), closing both retires it (the cue carries the handle).
         assert!(t.free(fd).unwrap().is_none());
-        assert_eq!(t.free(fd2).unwrap().unwrap().handle, 7);
+        assert_eq!(t.free(fd2).unwrap().unwrap().ops.fs_handle(), Some(7));
     }
 
     /// dup2: the target closes silently, the row is shared, and
@@ -453,13 +405,13 @@ mod tests {
         let other = t.alloc(d(9)).unwrap();
         // Replacing an open descriptor: `other`'s row retires, the
         // slot names `fd`'s row now.
-        assert_eq!(t.dup2(fd, other).unwrap().unwrap().handle, 9);
+        assert_eq!(t.dup2(fd, other).unwrap().unwrap().ops.fs_handle(), Some(9));
         t.get(fd).unwrap().cursor.set(5);
         assert_eq!(t.get(other).unwrap().cursor.get(), 5);
         // Stdio is a target like any other (`cmd > file`, `2>&1`); out
         // of range refuses.
         t.dup2(fd, 1).unwrap();
-        assert_eq!(t.get(1).unwrap().handle, 7);
+        assert_eq!(t.get(1).unwrap().ops.fs_handle(), Some(7));
         t.dup2(0, 2).unwrap();
         assert!(Rc::ptr_eq(&t.get(0).unwrap(), &t.get(2).unwrap()));
         assert_eq!(t.dup2(fd, FD_MAX).unwrap_err(), crate::Errno::BadF);
@@ -469,7 +421,7 @@ mod tests {
         assert_eq!(t.alloc(d(11)).unwrap(), 0);
         // dup2(fd, fd): success, nothing changed.
         t.dup2(fd, fd).unwrap();
-        assert_eq!(t.get(fd).unwrap().handle, 7);
+        assert_eq!(t.get(fd).unwrap().ops.fs_handle(), Some(7));
     }
 
     /// FD_CLOEXEC is the descriptor's: no copy carries it, and it dies
@@ -506,7 +458,7 @@ mod tests {
         let fd = t.alloc(d(21)).unwrap();
         assert_eq!(fd, 3);
         let row = t.detach(fd).unwrap();
-        assert_eq!(row.handle, 21);
+        assert_eq!(row.ops.fs_handle(), Some(21));
         assert!(t.slot(fd).is_none());
         assert_eq!(t.detach(fd).unwrap_err(), crate::Errno::BadF);
         assert_eq!(t.alloc(d(9)).unwrap(), 3, "the freed number reuses");
@@ -516,7 +468,7 @@ mod tests {
         let b = t.dup(a).unwrap();
         assert_ne!(a, b);
         assert_eq!(t.detach(a).unwrap_err(), crate::Errno::BadF);
-        assert_eq!(t.get(b).unwrap().handle, 31, "the sibling keeps it");
+        assert_eq!(t.get(b).unwrap().ops.fs_handle(), Some(31), "the sibling keeps it");
     }
 
     /// alias: the birth's Dup-action word — one description, two
@@ -534,6 +486,6 @@ mod tests {
         assert!(is_tty(&t, 5));
         assert_eq!(t.alias(9, 5), Err(crate::Errno::BadF));
         t.alias(fd, 1).unwrap();
-        assert_eq!(t.get(1).unwrap().handle, 41);
+        assert_eq!(t.get(1).unwrap().ops.fs_handle(), Some(41));
     }
 }

@@ -5,9 +5,6 @@
 //! mode, the flags, the cursor) and the [`FileOps`] of its own kind. A
 //! kind keeps what belongs to it in itself (a pipe end holds its ring);
 //! what belongs to the process reaches it through [`Cx`].
-//!
-//! The kinds move here from [`crate::table::Plane`] one at a time
-//! (ROADMAP B.4, step 2b). Still there: srv-fs's files.
 
 use crate::devfs::{DevFs, WeakEntropy};
 use crate::environ::Environ;
@@ -20,13 +17,15 @@ use crate::stat::Stat;
 use crate::stdio::Console;
 use crate::table::{FdTable, OpenFile};
 use crate::tty::{LineEditor, Termios};
-use crate::vfs::DirEntry;
+use crate::vfs::{DirEntry, Vfs};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 
 /// The process's side of one operation.
 pub struct Cx<'a> {
+    /// srv-fs.
+    pub vfs: &'a mut dyn Vfs,
     pub planes: &'a mut dyn Planes,
     /// The host fakes' random well ([`Cx::random`]).
     pub entropy: &'a mut WeakEntropy,
@@ -150,6 +149,18 @@ pub trait FileOps: Debug {
     /// Whether `lseek(2)` moves the cursor (`ESPIPE` otherwise).
     fn seekable(&self) -> bool {
         false
+    }
+
+    /// Where `SEEK_END` counts from.
+    fn end(&self, file: &OpenFile, _cx: &mut Cx) -> Result<u64, Errno> {
+        Ok(file.size.get())
+    }
+
+    /// srv-fs's handle, for the calls only its files have (attributes,
+    /// `ftruncate`, `mmap`, a spawned child's copy); `None` — not a file
+    /// of srv-fs.
+    fn fs_handle(&self) -> Option<u64> {
+        None
     }
 
     /// `isatty(3)`.

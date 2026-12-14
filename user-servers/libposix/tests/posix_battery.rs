@@ -329,6 +329,37 @@ fn o_append_rides_the_servers_anchor() {
     );
 }
 
+/// `SEEK_END` is the end of the file, not the end this descriptor saw.
+#[test]
+fn seek_end_sees_another_descriptors_writes() {
+    let mut p = posix();
+    seed(&mut p, "/log.txt", b"start;");
+    let a = p.open("/log.txt", O_RDONLY).unwrap();
+    let b = p.open("/log.txt", O_WRONLY | O_APPEND).unwrap();
+    p.write(b, b"more;").unwrap();
+    assert_eq!(p.lseek(a, 0, SEEK_END).unwrap(), 11);
+    assert_eq!(p.lseek(a, -5, SEEK_END).unwrap(), 6);
+    let mut buf = [0u8; 8];
+    assert_eq!(p.read(a, &mut buf).unwrap(), 5);
+    assert_eq!(&buf[..5], b"more;");
+    p.ftruncate(b, 2).unwrap();
+    assert_eq!(p.lseek(a, 0, SEEK_END).unwrap(), 2);
+}
+
+/// `EMFILE` comes before the file is created or emptied.
+#[test]
+fn a_refused_descriptor_leaves_the_file_alone() {
+    let mut p = posix();
+    seed(&mut p, "/keep", b"data");
+    while p.dup(0).is_ok() {}
+    assert_eq!(p.open("/keep", O_WRONLY | O_TRUNC), Err(Errno::MFile));
+    assert_eq!(p.open("/new", O_WRONLY | O_CREAT), Err(Errno::MFile));
+    let mut st = mimoza_libposix::stat::Stat::zeroed();
+    p.stat("/keep", &mut st).unwrap();
+    assert_eq!(st.st_size, 4);
+    assert_eq!(p.stat("/new", &mut st), Err(Errno::NoEnt));
+}
+
 #[test]
 fn a_long_o_append_write_lands_whole() {
     let mut p = posix();

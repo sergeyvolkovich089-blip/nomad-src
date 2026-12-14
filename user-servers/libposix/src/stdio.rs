@@ -89,7 +89,7 @@ pub struct Tty;
 impl Tty {
     /// A fresh description of the terminal.
     pub fn open(flags: i32) -> OpenFile {
-        OpenFile::object(Self, NODE_CHAR, flags)
+        OpenFile::new(Self, NODE_CHAR, flags)
     }
 
     /// The device's record, by path or by descriptor.
