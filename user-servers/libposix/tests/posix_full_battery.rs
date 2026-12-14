@@ -11,7 +11,7 @@ use mimoza_libposix::task::{SpawnRequest, WaitWord};
 use mimoza_libposix::vfs::{DirEntry, NodeStat, Vfs, VfsError, READDIR_END};
 use mimoza_libposix::{
     Clock, Console, DevRegistry, Errno, FakeMem, MemPlane, NetPlane, O_APPEND, O_CREAT, O_NONBLOCK,
-    O_RDONLY, O_RDWR, O_WRONLY, POLLNVAL, Planes, PollFd, POLLIN, POLLOUT, Posix, Sleeper,
+    O_RDONLY, O_RDWR, O_WRONLY, POLLNVAL, POLLERR, SEEK_SET, Planes, PollFd, POLLIN, POLLOUT, Posix, Sleeper,
     StreamSession, TaskPlane, F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL, FD_CLOEXEC,
 };
 use std::boxed::Box;
@@ -872,6 +872,71 @@ fn the_poll_snapshot() {
     p.close(r).unwrap();
     p.close(w).unwrap();
     p.close(n).unwrap();
+}
+
+/// A pipe end is open as long as any descriptor names it, however the
+/// last one goes: `close` or a `dup2` over it.
+#[test]
+fn a_pipe_end_closes_with_its_last_descriptor() {
+    let (mut p, _, _) = posix();
+    let mut buf = [0u8; 8];
+    let (r, w) = p.pipe().unwrap();
+    let w2 = p.dup(w).unwrap();
+    p.close(w).unwrap();
+    assert_eq!(p.read(r, &mut buf), Err(Errno::Again), "the dup still writes");
+    p.write(w2, b"end").unwrap();
+    let null = p.open("/dev/null", O_RDWR).unwrap();
+    p.dup2(null, w2).unwrap();
+    let mut row = [PollFd { fd: r, events: POLLIN, revents: 0 }];
+    p.poll(&mut row).unwrap();
+    assert_eq!(row[0].revents, POLLIN | mimoza_libposix::api::POLLHUP, "queued bytes outlive the writer");
+    assert_eq!(p.read(r, &mut buf).unwrap(), 3);
+    assert_eq!(p.read(r, &mut buf).unwrap(), 0, "EOF");
+
+    let (r, w) = p.pipe().unwrap();
+    p.close(r).unwrap();
+    assert_eq!(p.write(w, b"x"), Err(Errno::Pipe));
+    row = [PollFd { fd: w, events: POLLOUT, revents: 0 }];
+    p.poll(&mut row).unwrap();
+    assert_eq!(row[0].revents, POLLERR);
+}
+
+/// The ring takes what fits, then refuses; each end only goes one way.
+#[test]
+fn a_full_pipe_refuses_and_the_ends_go_one_way() {
+    let (mut p, _, _) = posix();
+    let (r, w) = p.pipe().unwrap();
+    let big = [7u8; 5000];
+    assert_eq!(p.write(w, &big).unwrap(), 4096);
+    assert_eq!(p.write(w, b"x"), Err(Errno::Again));
+    let mut buf = [0u8; 5000];
+    assert_eq!(p.read(r, &mut buf).unwrap(), 4096);
+    assert!(buf[..4096].iter().all(|&b| b == 7));
+    assert_eq!(p.read(w, &mut buf), Err(Errno::BadF));
+    assert_eq!(p.write(r, b"x"), Err(Errno::BadF));
+    assert_eq!(p.lseek(r, 0, SEEK_SET), Err(Errno::SPipe));
+    let mut st = Stat::zeroed();
+    p.fstat(r, &mut st).unwrap();
+    assert_eq!(st.st_mode & S_IFMT, 0o010000);
+}
+
+/// `stat` by path and `fstat` by descriptor see one device.
+#[test]
+fn a_well_is_the_same_device_by_path_and_by_descriptor() {
+    let (mut p, _, _) = posix();
+    for (path, ino, rdev) in
+        [("/dev/null", 0x6E75_6C6C, 1), ("/dev/zero", 0x7A65_726F, 2), ("/dev/urandom", 0x7572_616E, 3)]
+    {
+        let fd = p.open(path, O_RDWR).unwrap();
+        let (mut a, mut b) = (Stat::zeroed(), Stat::zeroed());
+        p.stat(path, &mut a).unwrap();
+        p.fstat(fd, &mut b).unwrap();
+        for st in [a, b] {
+            assert_eq!((st.st_mode & S_IFMT, st.st_ino, st.st_rdev), (S_IFCHR, ino, rdev), "{path}");
+        }
+        assert_eq!(p.write(fd, b"gone").unwrap(), 4);
+        assert_eq!(p.lseek(fd, 0, SEEK_SET), Err(Errno::SPipe));
+    }
 }
 
 /// The clock and sleep words: the monotonic word, the resolution,

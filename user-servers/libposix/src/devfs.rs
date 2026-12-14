@@ -58,6 +58,9 @@
 //! arrival/departure events the ledger reports land here.
 
 use crate::errno::Errno;
+use crate::file::{Cx, FileOps, Ready};
+use crate::stat::Stat;
+use crate::table::OpenFile;
 use crate::tty::StreamSession;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -329,6 +332,73 @@ impl DevFs {
 impl Default for DevFs {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The fixed wells: `/dev/null`, `/dev/zero`, `/dev/urandom`. They
+/// hold no state, so a child reopens them by the word alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Well {
+    Null,
+    Zero,
+    Random,
+}
+
+impl Well {
+    /// The well of a `/dev` name.
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "null" => Some(Self::Null),
+            "zero" => Some(Self::Zero),
+            "urandom" => Some(Self::Random),
+            _ => None,
+        }
+    }
+
+    /// The well a parent's fd map names ([`FileOps::inherit_word`]).
+    pub fn inherited(word: u8) -> Option<Self> {
+        [Self::Null, Self::Zero, Self::Random].into_iter().find(|w| w.inherit_word() == Some(word))
+    }
+
+    /// A fresh description of this well.
+    pub fn open(self, flags: i32) -> OpenFile {
+        OpenFile::object(self, NODE_CHAR, flags)
+    }
+}
+
+impl FileOps for Well {
+    fn read(&self, _file: &OpenFile, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno> {
+        match self {
+            Self::Null => return Ok(0),
+            Self::Zero => buf.fill(0),
+            Self::Random => cx.random(buf)?,
+        }
+        Ok(buf.len())
+    }
+
+    /// Every well swallows what it is given.
+    fn write(&self, _file: &OpenFile, _cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
+        Ok(data.len())
+    }
+
+    fn stat(&self) -> Stat {
+        match self {
+            Self::Null => Stat::from_char(0x6E75_6C6C, 1),
+            Self::Zero => Stat::from_char(0x7A65_726F, 2),
+            Self::Random => Stat::from_char(0x7572_616E, 3),
+        }
+    }
+
+    fn poll(&self) -> Ready {
+        Ready { read: true, write: true, ..Ready::default() }
+    }
+
+    fn inherit_word(&self) -> Option<u8> {
+        Some(match self {
+            Self::Null => crate::task::PLANE_NULL,
+            Self::Zero => crate::task::PLANE_ZERO,
+            Self::Random => crate::task::PLANE_RANDOM,
+        })
     }
 }
 

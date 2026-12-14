@@ -306,6 +306,69 @@ static int long_append(void) {
   return 0;
 }
 
+/* The kinds of open file that are their own objects in libposix: the
+ * fixed /dev files and the two ends of a pipe. */
+extern int posix_open(const char *path, int flags);
+extern long posix_read(int fd, void *buf, unsigned long count);
+extern long posix_write(int fd, const void *buf, unsigned long count);
+extern int posix_pipe(int fds[2]);
+extern int posix_dup2(int fd, int to);
+extern int posix_fcntl(int fd, int cmd, int arg);
+struct smoke_pollfd { int fd; short events, revents; };
+extern int posix_poll(struct smoke_pollfd *fds, unsigned long n, int timeout);
+
+static int check_file_kinds(void) {
+  int bad = 0;
+#define CHECK(what) \
+  do { \
+    if (!(what)) { \
+      printf("posix-smoke: files, line %d: errno=%d\n", __LINE__, posix_errno()); \
+      bad = 1; \
+    } \
+  } while (0)
+  /* The stand is still sending SIGWINCH: a handler would turn EAGAIN
+   * into EINTR. */
+  struct sigaction ignore = {0};
+  ignore.sa_handler = SIG_IGN;
+  CHECK(sigaction(SIGWINCH, &ignore, 0) == 0);
+  char buf[8] = "1234567";
+  int null = posix_open("/dev/null", O_RDWR);
+  int zero = posix_open("/dev/zero", O_RDWR);
+  int rnd = posix_open("/dev/urandom", O_RDONLY);
+  CHECK(null >= 0 && zero >= 0 && rnd >= 0);
+  CHECK(posix_write(null, buf, 8) == 8);
+  CHECK(posix_read(null, buf, 8) == 0 && buf[0] == '1');
+  CHECK(posix_read(zero, buf, 8) == 8 && buf[0] == 0 && buf[6] == 0);
+  long got = posix_read(rnd, buf, 8);
+  CHECK(got == 8 || (got < 0 && posix_errno() == EAGAIN));
+  CHECK(posix_write(rnd, buf, 1) < 0 && posix_errno() == EBADF);
+  posix_close(zero);
+  posix_close(rnd);
+
+  int p[2];
+  CHECK(posix_pipe(p) == 0);
+  CHECK(posix_fcntl(p[0], F_SETFL, O_NONBLOCK) == 0);
+  CHECK(posix_read(p[0], buf, 8) < 0 && posix_errno() == EAGAIN);
+  CHECK(posix_write(p[1], "pipe", 4) == 4);
+  struct smoke_pollfd row = {p[0], 1 /* POLLIN */, 0};
+  CHECK(posix_poll(&row, 1, 0) == 1 && row.revents == 1);
+  /* dup2 over the last descriptor closes the write end. */
+  CHECK(posix_dup2(null, p[1]) == p[1]);
+  CHECK(posix_read(p[0], buf, 8) == 4 && buf[0] == 'p' && buf[3] == 'e');
+  CHECK(posix_read(p[0], buf, 8) == 0);
+  posix_close(p[0]);
+  posix_close(p[1]);
+  CHECK(posix_pipe(p) == 0);
+  posix_close(p[0]);
+  CHECK(posix_write(p[1], "x", 1) < 0 && posix_errno() == EPIPE);
+  posix_close(p[1]);
+  posix_close(null);
+#undef CHECK
+  if (!bad)
+    puts("posix-smoke: file kinds ok");
+  return bad;
+}
+
 int main(void) {
   int failures = 0;
   int append_step = long_append();
@@ -433,6 +496,7 @@ int main(void) {
   }
   puts("posix-smoke: reserve part done");
   failures += check_errno();
+  failures += check_file_kinds();
   failures += check_thread_stack();
   failures += check_upcall_return();
   puts(failures == 0 ? "POSIX-SMOKE-OK" : "POSIX-SMOKE-FAIL");

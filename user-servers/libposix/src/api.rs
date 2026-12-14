@@ -74,16 +74,17 @@
 //! answer `EAGAIN` — the park-point round is the next one.
 
 use crate::mem::{MemCore, PAGE, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
-use crate::devfs::{DevFs, NODE_CHAR, NODE_BLOCK};
+use crate::devfs::{DevFs, Well, NODE_CHAR, NODE_BLOCK};
 use crate::environ::Environ;
 use crate::errno::Errno;
+use crate::file::{Cx, FileOps};
 use crate::path::{self, SYMLOOP_MAX};
 use crate::planes::Planes;
 use crate::procfs::{ProcFacts, ProcFs};
 use crate::signal::{Sigaction, Sigset, SignalBroker};
 use crate::stdio::Console;
 use crate::stat::{
-    pack_dirent, Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG, S_IFSOCK, UTIME_NOW,
+    pack_dirent, Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFREG, S_IFSOCK, UTIME_NOW,
     UTIME_OMIT,
 };
 use crate::table::{FdTable, OpenFile, Plane, Slot};
@@ -201,8 +202,6 @@ pub struct Posix<V: Vfs, C: Console, P: Planes> {
     devfs: DevFs,
     /// The /proc renderer (stateless).
     procfs: ProcFs,
-    /// The pipe ring table.
-    pipes: crate::pipe::PipeTable,
     /// The socket slot table.
     socks: crate::netsock::SockTable,
     /// The process's own environment block.
@@ -278,7 +277,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             cwd: cwd.to_string(),
             devfs: DevFs::new(),
             procfs: ProcFs::new(),
-            pipes: crate::pipe::PipeTable::new(),
             socks: crate::netsock::SockTable::new(),
             environ: Environ::new(),
             cmdline: b"\0".to_vec(),
@@ -441,13 +439,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     if flags & O_DIRECTORY != 0 {
                         return Err(Errno::NotDir);
                     }
-                    let plane = match *alias {
-                        "null" => Plane::Null,
-                        "zero" => Plane::Zero,
-                        "urandom" => Plane::Random,
-                        _ => Plane::Console,
+                    let file = match Well::named(alias) {
+                        Some(well) => well.open(flags),
+                        None => OpenFile::new(Plane::Console, 0, NODE_CHAR, flags),
                     };
-                    let fd = self.table.alloc(well_description(plane, flags))?;
+                    let fd = self.table.alloc(file)?;
                     Ok(fd as i32)
                 }
                 // A catalog name (`stream1`, a configured alias): the
@@ -961,19 +957,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 self.paths.remove(&handle);
                 Ok(())
             }
-            Plane::PipeRead => {
-                self.pipes.close_end(handle, false);
-                Ok(())
-            }
-            Plane::PipeWrite => {
-                self.pipes.close_end(handle, true);
-                Ok(())
-            }
             Plane::Sock => match self.planes.net() {
                 Some(net) => self.socks.close(handle, net),
                 None => Err(Errno::Io),
             },
-            _ => Ok(()),
+            Plane::Object | Plane::Console => Ok(()),
         }
     }
 
@@ -1097,26 +1085,23 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
     }
 
+    /// What an open file's operation sees of the process
+    /// ([`crate::file`]).
+    fn cx(&mut self, interrupted: bool) -> Cx<'_> {
+        Cx { planes: &mut self.planes, entropy: &mut self.entropy, interrupted }
+    }
+
+    /// `getrandom(2)`'s core ([`Cx::random`]).
+    pub fn random_bytes(&mut self, buf: &mut [u8]) -> Result<(), Errno> {
+        self.cx(false).random(buf)
+    }
+
     /// `read(2)`: the cursor's read (EOF = 0 at the end), routed by
     /// the descriptor's plane — and a POLL POINT first: the signal
     /// delivery arms the `EAGAIN`→`EINTR` swap this round owns. A
     /// dir fd refuses `EISDIR`; a write-only fd refuses `EBADF`; the
     /// console plane answers the editor's word (EOF for the log,
     /// `EAGAIN` for the tty's "nothing yet").
-    /// `getrandom(2)`'s core (and `/dev/urandom`'s): the kernel CSPRNG
-    /// through the planes. An unseeded generator refuses `EAGAIN` —
-    /// never a weaker stand-in. Only a plane with no generator at all
-    /// (`NoSys`: the host fakes) uses the deterministic test well.
-    pub fn random_bytes(&mut self, buf: &mut [u8]) -> Result<(), Errno> {
-        match self.planes.random(buf) {
-            Err(Errno::NoSys) => {
-                self.entropy.fill(buf);
-                Ok(())
-            }
-            r => r,
-        }
-    }
-
     pub fn read(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, Errno> {
         let intr = self.poll_gate();
         if self.is_console_fd(fd) {
@@ -1167,12 +1152,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Ok(n)
             }
             Plane::Console => self.console_read(buf, intr),
-            Plane::Null => Ok(0),
-            Plane::Zero => {
-                buf.fill(0);
-                Ok(buf.len())
-            }
-            Plane::Random => self.random_bytes(buf).map(|()| buf.len()),
+            Plane::Object => d.ops.read(&d, &mut self.cx(intr), buf),
             Plane::Proc => {
                 let Some(path) = self.paths.get(&d.handle).cloned() else {
                     return Err(Errno::Io);
@@ -1186,18 +1166,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 buf[..n].copy_from_slice(&bytes[off..off + n]);
                 d.advance(n as u64);
                 Ok(n)
-            }
-            Plane::PipeWrite => Err(Errno::BadF), // a pipe's write end never reads
-            Plane::PipeRead => {
-                match self.pipes.read(d.handle, buf) {
-                    Ok(n) => {
-                        if n > 0 {
-                            d.advance(n as u64);
-                        }
-                        Ok(n)
-                    }
-                    Err(e) => Err(self.eintr_word(e, intr)),
-                }
             }
             Plane::Sock => {
                 let r = {
@@ -1299,11 +1267,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Ok(data.len())
             }
             Plane::Console => self.write_console(data),
-            // The wells consume: the sink's own word.
-            Plane::Null | Plane::Zero | Plane::Random => Ok(data.len()),
+            Plane::Object => d.ops.write(&d, &mut self.cx(false), data),
             Plane::Proc => Err(Errno::RoFs),
-            Plane::PipeRead => Err(Errno::BadF), // a pipe's read end never writes
-            Plane::PipeWrite => self.pipes.write(d.handle, data),
             Plane::Sock => {
                 let Some(net) = self.planes.net() else {
                     return Err(Errno::Io);
@@ -1485,23 +1450,14 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Ok(())
             }
             [alias] => match *alias {
-                "null" => {
-                    *out = Stat::from_char(0x6E756C6C, 1);
-                    Ok(())
-                }
-                "zero" => {
-                    *out = Stat::from_char(0x7A65726F, 2);
-                    Ok(())
-                }
-                "urandom" => {
-                    *out = Stat::from_char(0x7572616E, 3);
-                    Ok(())
-                }
                 "console" | "tty" => {
                     *out = Stat::from_char(0x636F6E73, 0);
                     Ok(())
                 }
-                _ => Err(Errno::NoEnt),
+                name => {
+                    *out = Well::named(name).ok_or(Errno::NoEnt)?.stat();
+                    Ok(())
+                }
             },
             _ => Err(Errno::NoEnt),
         }
@@ -1546,24 +1502,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 }
                 Ok(())
             }
-            Plane::PipeRead | Plane::PipeWrite => {
-                *out = Stat::from_synth(S_IFIFO, d.handle, d.handle, 0);
+            Plane::Object => {
+                *out = d.ops.stat();
                 Ok(())
             }
             Plane::Sock => {
                 *out = Stat::from_synth(S_IFSOCK, d.handle, 0, 0);
-                Ok(())
-            }
-            Plane::Null => {
-                *out = Stat::from_char(0x6E756C6C, 1);
-                Ok(())
-            }
-            Plane::Zero => {
-                *out = Stat::from_char(0x7A65726F, 2);
-                Ok(())
-            }
-            Plane::Random => {
-                *out = Stat::from_char(0x7572616E, 3);
                 Ok(())
             }
             Plane::Console => {
@@ -2227,22 +2171,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// `pipe(2)`: `(read_fd, write_fd)` — the ring's own pair (the
     /// pipe module's words: EAGAIN/EPIPE/EOF the discipline).
     pub fn pipe(&mut self) -> Result<(i32, i32), Errno> {
-        let (r, w) = self.pipes.create();
-        let reader = OpenFile::new(Plane::PipeRead, r, fs::FS_KIND_FILE, O_RDONLY);
-        let writer = OpenFile::new(Plane::PipeWrite, w, fs::FS_KIND_FILE, O_WRONLY);
-        let rf = match self.table.alloc(reader) {
-            Ok(fd) => fd as i32,
-            Err(e) => {
-                self.pipes.close_end(r, false);
-                self.pipes.close_end(w, true);
-                return Err(e);
-            }
-        };
-        let wf = match self.table.alloc(writer) {
+        let (r, w) = crate::pipe::pipe(self.next_row_id());
+        let rf = self.table.alloc(OpenFile::object(r, fs::FS_KIND_FILE, O_RDONLY))? as i32;
+        let wf = match self.table.alloc(OpenFile::object(w, fs::FS_KIND_FILE, O_WRONLY)) {
             Ok(fd) => fd as i32,
             Err(e) => {
                 let _ = self.close(rf);
-                self.pipes.close_end(w, true);
                 return Err(e);
             }
         };
@@ -2642,7 +2576,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             let (rin, rout, hup, err) = match d.plane {
                 Plane::Fs => (true, d.writable, false, false),
                 Plane::Proc => (true, false, false, false),
-                Plane::Null | Plane::Zero | Plane::Random => (true, true, false, false),
+                Plane::Object => {
+                    let r = d.ops.poll();
+                    (r.read, r.write, r.hup, r.err)
+                }
                 Plane::Console => {
                     if self.console.framed() {
                         let eof = f.events & POLLIN != 0 && !self.editor.has_ready()
@@ -2659,8 +2596,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     }
                 }
                 Plane::Dev => (true, d.writable, false, false),
-                Plane::PipeRead => self.pipes.poll_state(d.handle, false),
-                Plane::PipeWrite => self.pipes.poll_state(d.handle, true),
                 Plane::Sock => match self.planes.net() {
                     Some(net) if d.kind == crate::netsock::FS_KIND_STREAM => {
                         match self.socks.stream_poll(d.handle, net) {
@@ -2912,7 +2847,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// The row a console slot reads as (poll's and the inheritance's
     /// view: the console plane, read-write).
     fn console_description(&self) -> OpenFile {
-        well_description(Plane::Console, O_RDWR)
+        OpenFile::new(Plane::Console, 0, NODE_CHAR, O_RDWR)
     }
 
     /// `posix_spawn`'s convenience word — the module and the argv
@@ -3049,16 +2984,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     cursor: 0,
                 }),
                 Slot::File(d) => {
-                    let plane = match d.plane {
-                        Plane::Fs => crate::task::PLANE_FS,
-                        Plane::Console => crate::task::PLANE_CONSOLE,
-                        Plane::Null => crate::task::PLANE_NULL,
-                        Plane::Zero => crate::task::PLANE_ZERO,
-                        Plane::Random => crate::task::PLANE_RANDOM,
-                        // The in-process planes never cross: the row
-                        // skips, never a half-word about it.
-                        _ => continue,
-                    };
+                    // A file that stays in this process: the row skips.
+                    let Some(plane) = inherit_word(d) else { continue };
                     Some(crate::task::FdRow {
                         fd,
                         handle: d.handle,
@@ -3110,7 +3037,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         // The CLOEXEC bit rides the row's flags (the child arms its own
         // descriptor at the adoption).
         let d = self.table.detach(fd as usize)?;
-        let plane = plane_word(d.plane).ok_or(Errno::NoSys)?;
+        let plane = inherit_word(&d).ok_or(Errno::NoSys)?;
         Ok(crate::task::FdRow {
             fd, // the compile overrides it with the action's own word
             handle: d.handle,
@@ -3246,7 +3173,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     out.push(SpawnAction::Dup { fd, new: fd });
                 }
                 Slot::File(d) => {
-                    if plane_word(d.plane).is_some() {
+                    if inherit_word(d).is_some() {
                         out.push(SpawnAction::Dup { fd, new: fd });
                     }
                 }
@@ -3455,19 +3382,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// own `_PC_PIPE_BUF` word (the ring's budget; `-1` on every
     /// other fd — POSIX's own indeterminate word).
     pub fn fpathconf(&mut self, fd: i32, name: i32) -> Result<i64, Errno> {
-        let plane = if self.is_console_fd(fd) {
-            Some(Plane::Console)
-        } else {
-            self.table.get(fd as usize).ok().map(|d| d.plane)
-        };
-        let Some(plane) = plane else {
-            return Err(Errno::BadF);
+        let pipe_buf = match self.table.slot(fd as usize) {
+            Slot::Free => return Err(Errno::BadF),
+            Slot::Console => None,
+            Slot::File(d) => d.ops.pipe_buf(),
         };
         if name == crate::conf::_PC_PIPE_BUF {
-            if matches!(plane, Plane::PipeRead | Plane::PipeWrite) {
-                return Ok(crate::pipe::PIPE_CAP as i64);
-            }
-            return Ok(-1); // not a pipe: the indeterminate word
+            return Ok(pipe_buf.map_or(-1, |n| n as i64));
         }
         crate::conf::pathconf(name)
     }
@@ -4183,13 +4104,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 crate::task::PLANE_CONSOLE => {
                     self.table.set_console(fd)?;
                 }
-                crate::task::PLANE_NULL | crate::task::PLANE_ZERO | crate::task::PLANE_RANDOM => {
-                    let plane = match r.plane {
-                        crate::task::PLANE_NULL => Plane::Null,
-                        crate::task::PLANE_ZERO => Plane::Zero,
-                        _ => Plane::Random,
-                    };
-                    self.table.install(fd, well_description(plane, r.flags))?;
+                word if let Some(well) = Well::inherited(word) => {
+                    self.table.install(fd, well.open(r.flags))?;
                 }
                 _ => {
                     // PLANE_FS (and the old 4-field rows' default word).
@@ -4315,31 +4231,14 @@ mod tests {
     }
 }
 
-/// The plane's fd-map wire word ([`crate::task`]'s `PLANE_*`
-/// constants): which backend a row's adoption installs. The
-/// in-process planes (`Dev`, `Proc`, the pipe and socket rows) answer
-/// `None` — they cannot cross a process boundary, and the open gate
-/// ([`Posix::open_detached`]) refuses them with the honest `ENOSYS`.
-const fn plane_word(p: Plane) -> Option<u8> {
-    match p {
+/// The fd map's `PLANE_*` word a child reopens this file by; `None` —
+/// the file does not leave the process, and the open gate
+/// ([`Posix::open_detached`]) refuses it `ENOSYS`.
+fn inherit_word(file: &OpenFile) -> Option<u8> {
+    match file.plane {
         Plane::Fs => Some(crate::task::PLANE_FS),
         Plane::Console => Some(crate::task::PLANE_CONSOLE),
-        Plane::Null => Some(crate::task::PLANE_NULL),
-        Plane::Zero => Some(crate::task::PLANE_ZERO),
-        Plane::Random => Some(crate::task::PLANE_RANDOM),
-        _ => None,
+        Plane::Object => file.ops.inherit_word(),
+        Plane::Dev | Plane::Proc | Plane::Sock => None,
     }
-}
-
-/// The row of a fixed well (`/dev/null`, `/dev/zero`, `/dev/urandom`,
-/// the console alias): no handle, the character kind, the access the
-/// flags ask — the open's and the birth's one shape.
-fn well_description(plane: Plane, flags: i32) -> OpenFile {
-    let rdev = match plane {
-        Plane::Null => 1,
-        Plane::Zero => 2,
-        Plane::Random => 3,
-        _ => 0,
-    };
-    OpenFile { rdev, ..OpenFile::new(plane, 0, NODE_CHAR, flags) }
 }

@@ -15,6 +15,9 @@
 //! fixed 64-slot array): a process pays for the descriptors it uses,
 //! the ceiling is the `RLIMIT_NOFILE` word and `EMFILE` its refusal.
 
+use crate::file::{Cx, FileOps, Ready};
+use crate::stat::Stat;
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -27,8 +30,8 @@ use crate::api::{O_ACCMODE, O_APPEND, O_RDONLY, O_WRONLY};
 ///
 /// The `handle` word reads per plane: `Fs` — the server's fid;
 /// `Dev`/`Proc` — a registry id (`Posix`'s own `paths`/`streams`
-/// tables); `PipeRead`/`PipeWrite` — the pipe id; `Sock` — the socket
-/// slot; the fixed well words carry no handle at all.
+/// tables); `Sock` — the socket slot; `Object` and `Console` carry no
+/// handle at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plane {
     /// srv-fs's own row (the `Vfs` seam's handle).
@@ -37,18 +40,11 @@ pub enum Plane {
     Dev,
     /// A synthetic /proc node (generated at read time).
     Proc,
-    /// The pipe ring's read end.
-    PipeRead,
-    /// The pipe ring's write end.
-    PipeWrite,
     /// A datagram-socket slot (the net plane).
     Sock,
-    /// `/dev/null` — the sink.
-    Null,
-    /// `/dev/zero` — the well.
-    Zero,
-    /// `/dev/urandom` — the kernel CSPRNG well.
-    Random,
+    /// A kind that is already its own object ([`OpenFile::ops`]). When
+    /// every kind is, this enum goes (ROADMAP B.4, step 2b).
+    Object,
     /// The console alias (`/dev/console`, `/dev/tty` — the stdio
     /// plane's own session shared).
     Console,
@@ -82,6 +78,9 @@ pub struct OpenFile {
     pub kind: u8,
     /// The plane the row rides ([`Plane`]).
     pub plane: Plane,
+    /// What the file does ([`Plane::Object`]'s; the other planes hold
+    /// [`Unmoved`] here and are still matched in the api).
+    pub ops: Box<dyn FileOps>,
     /// The device word (the ECAM id the /dev planes' `S_IFCHR`/
     /// `S_IFBLK` rows report as `st_rdev`; 0 on the Fs plane).
     pub rdev: u64,
@@ -112,6 +111,7 @@ impl OpenFile {
             handle,
             kind,
             plane,
+            ops: Box::new(Unmoved),
             rdev: 0,
             writable: access != O_RDONLY,
             readable: access != O_WRONLY,
@@ -122,6 +122,11 @@ impl OpenFile {
         }
     }
 
+    /// A fresh description of a kind that is its own object.
+    pub fn object(ops: impl FileOps + 'static, kind: u8, flags: i32) -> Self {
+        Self { ops: Box::new(ops), ..Self::new(Plane::Object, 0, kind, flags) }
+    }
+
     /// `O_APPEND` — every write lands at the end of the file.
     pub fn append(&self) -> bool {
         self.flags.get() & O_APPEND != 0
@@ -130,6 +135,26 @@ impl OpenFile {
     /// Moves the cursor past `n` transferred bytes.
     pub fn advance(&self, n: u64) {
         self.cursor.set(self.cursor.get() + n);
+    }
+}
+
+/// The [`FileOps`] of a description whose plane the api still matches:
+/// never asked.
+#[derive(Debug)]
+struct Unmoved;
+
+impl FileOps for Unmoved {
+    fn read(&self, _: &OpenFile, _: &mut Cx, _: &mut [u8]) -> Result<usize, crate::Errno> {
+        Err(crate::Errno::BadF)
+    }
+    fn write(&self, _: &OpenFile, _: &mut Cx, _: &[u8]) -> Result<usize, crate::Errno> {
+        Err(crate::Errno::BadF)
+    }
+    fn stat(&self) -> Stat {
+        Stat::zeroed()
+    }
+    fn poll(&self) -> Ready {
+        Ready::default()
     }
 }
 

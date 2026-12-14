@@ -49,6 +49,7 @@ pub mod conf;
 pub mod devfs;
 pub mod environ;
 pub mod errno;
+pub mod file;
 pub mod fnmatch;
 pub mod ipc;
 pub mod mem;
