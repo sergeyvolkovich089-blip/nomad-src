@@ -188,6 +188,12 @@ impl Sleeper for AdvSleeper {
         *self.now.borrow_mut() += ms * 1_000_000;
         Ok(())
     }
+    /// Ends early, as a kernel sleep may.
+    fn wait_ns(&mut self, ns: u64) -> Result<bool, Errno> {
+        *self.asked.borrow_mut() += 1;
+        *self.now.borrow_mut() += ns - ns / 4;
+        Ok(false)
+    }
 }
 
 /// The scripted task plane: the last spawn request recorded, the
@@ -225,7 +231,7 @@ impl TaskPlane for RecTask {
     fn respawn(&mut self, _pid: u64, _req: &SpawnRequest) -> Result<(), Errno> {
         Err(Errno::NoSys)
     }
-    fn wait(&mut self, pid: u64, nohang: bool) -> Result<Option<WaitWord>, Errno> {
+    fn wait(&mut self, pid: u64) -> Result<Option<WaitWord>, Errno> {
         if let Some(&s) = self.dead.get(&pid) {
             return Ok(Some(WaitWord { pid, status: s }));
         }
@@ -236,11 +242,7 @@ impl TaskPlane for RecTask {
                 }
             }
         }
-        if nohang {
-            Ok(None)
-        } else {
-            Err(Errno::NoSys)
-        }
+        Ok(None)
     }
     fn kill(&mut self, pid: u64) -> Result<(), Errno> {
         if self.spawned.contains(&pid) {
@@ -515,11 +517,88 @@ fn pause_answers_eintr() {
     r.p.alarm(1);
     assert_eq!(r.p.pause(), Err(Errno::Intr));
     assert_eq!(CAUGHT.load(Ordering::Relaxed), SIGALRM);
-    // B.3 (2026-12-12): the door-aware park's idle floor is 20 ms (a
-    // landing door signal wakes it at once on the target; the fake has
-    // no door, so the cadence stands) — roughly fifty iterations for a
-    // 1 s alarm, the time-advancing word.
-    assert!(*r.asked.borrow() >= 45 && *r.asked.borrow() <= 55);
+    // The sleeps go to the alarm, not in small steps.
+    assert!(*r.asked.borrow() <= 20);
+}
+
+/// A signal ends `nanosleep` early, and it says so: `EINTR` and the time
+/// left. One nobody catches does not.
+#[test]
+fn nanosleep_tells_the_time_left() {
+    let mut r = rig();
+    let five = Timespec { tv_sec: 5, tv_nsec: 0 };
+    let mut rem = Timespec { tv_sec: 9, tv_nsec: 9 };
+    r.p.sigaction(SIGALRM, Some(catch())).unwrap();
+    r.p.alarm(2);
+    assert_eq!(r.p.nanosleep(&five, Some(&mut rem)), Err(Errno::Intr));
+    assert_eq!((rem.tv_sec, rem.tv_nsec), (3, 0));
+    let before = *r.now.borrow();
+    r.p.nanosleep(&five, None).unwrap();
+    assert_eq!(*r.now.borrow() - before, 5_000_000_000);
+    let bad = Timespec { tv_sec: 0, tv_nsec: 1_000_000_000 };
+    assert_eq!(r.p.nanosleep(&bad, None), Err(Errno::InVal));
+}
+
+/// Every wait ends by a caught signal: a pipe's reader and its writer, a
+/// child's parent, `poll`.
+#[test]
+fn a_signal_ends_every_wait() {
+    let mut r = rig();
+    r.p.sigaction(SIGALRM, Some(catch())).unwrap();
+    let (pr, pw) = r.p.pipe().unwrap();
+    let mut buf = [0u8; 8];
+    r.p.alarm(1);
+    assert_eq!(r.p.block_on(pr, |p| p.read(pr, &mut buf)), Err(Errno::Intr));
+    while r.p.write(pw, &[0; 512]).is_ok() {}
+    r.p.alarm(1);
+    assert_eq!(r.p.block_on(pw, |p| p.write(pw, b"x")), Err(Errno::Intr));
+    let kid = r.p.spawn("prog", &vec![]).unwrap();
+    r.p.alarm(1);
+    assert_eq!(r.p.waitpid(kid, false), Err(Errno::Intr));
+    let (empty, _keep) = r.p.pipe().unwrap();
+    let mut rows = [PollFd { fd: empty, events: POLLIN, revents: 0 }];
+    r.p.alarm(1);
+    assert_eq!(r.p.poll_wait(&mut rows, -1), Err(Errno::Intr));
+}
+
+/// `poll`'s timeout, and `O_NONBLOCK`, which never waits.
+#[test]
+fn a_wait_ends_by_its_deadline() {
+    let mut r = rig();
+    let (pr, pw) = r.p.pipe().unwrap();
+    let mut rows = [PollFd { fd: pr, events: POLLIN, revents: 0 }];
+    let before = *r.now.borrow();
+    assert_eq!(r.p.poll_wait(&mut rows, 0), Ok(0));
+    assert_eq!(*r.now.borrow(), before);
+    assert_eq!(r.p.poll_wait(&mut rows, 50), Ok(0));
+    assert_eq!(*r.now.borrow() - before, 50_000_000);
+    assert_eq!(r.p.poll_wait(&mut [], 50), Ok(0));
+    r.p.write(pw, b"x").unwrap();
+    assert_eq!(r.p.poll_wait(&mut rows, -1), Ok(1));
+    let mut buf = [0u8; 8];
+    r.p.read(pr, &mut buf).unwrap();
+    r.p.fcntl(pr, F_SETFL, O_NONBLOCK).unwrap();
+    let before = *r.now.borrow();
+    assert_eq!(r.p.block_on(pr, |p| p.read(pr, &mut buf)), Err(Errno::Again));
+    assert_eq!(*r.now.borrow(), before);
+}
+
+/// `SA_RESTART`: the call goes on after the handler.
+#[test]
+fn a_restarting_handler_does_not_end_the_wait() {
+    use mimoza_libposix::{signal::SA_RESTART, wait::OnSignal};
+    let mut r = rig();
+    let restart = Sigaction { flags: SA_RESTART, ..catch() };
+    r.p.sigaction(SIGALRM, Some(restart)).unwrap();
+    CAUGHT.store(0, Ordering::Relaxed);
+    r.p.alarm(1);
+    let ready_at = *r.now.borrow() + 3_000_000_000;
+    let now = Rc::clone(&r.now);
+    let got = r.p.block(None, OnSignal::Restart, |_, _| {
+        if *now.borrow() < ready_at { Err(Errno::Again) } else { Ok(7) }
+    });
+    assert_eq!(got, Ok(Some(7)));
+    assert_eq!(CAUGHT.load(Ordering::Relaxed), SIGALRM);
 }
 
 /// The waitpid-lite registry: `ECHILD` for a stranger, the `W*`

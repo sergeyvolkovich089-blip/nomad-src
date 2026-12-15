@@ -292,22 +292,19 @@ impl NetPlane for FakeNet {
     }
 }
 
-/// The counting clock.
-struct FakeClock(u64);
+/// The clock: only sleeping moves it.
+#[derive(Clone)]
+struct FakeClock(std::rc::Rc<std::cell::Cell<u64>>);
 impl Clock for FakeClock {
     fn now_ns(&self) -> Result<u64, Errno> {
-        Ok(self.0)
+        Ok(self.0.get())
     }
 }
 
-/// The recording sleeper.
-#[derive(Default)]
-struct FakeSleeper {
-    asked: Vec<u64>,
-}
+struct FakeSleeper(FakeClock);
 impl Sleeper for FakeSleeper {
     fn sleep_ms(&mut self, ms: u64) -> Result<(), Errno> {
-        self.asked.push(ms);
+        self.0.0.set(self.0.0.get() + ms * 1_000_000);
         Ok(())
     }
 }
@@ -330,15 +327,11 @@ impl TaskPlane for FakeTask {
     fn respawn(&mut self, _pid: u64, _req: &SpawnRequest) -> Result<(), Errno> {
         Err(Errno::NoSys)
     }
-    fn wait(&mut self, pid: u64, nohang: bool) -> Result<Option<WaitWord>, Errno> {
+    fn wait(&mut self, pid: u64) -> Result<Option<WaitWord>, Errno> {
         if let Some(&s) = self.dead.get(&pid) {
             return Ok(Some(WaitWord { pid, status: s }));
         }
-        if nohang {
-            Ok(None)
-        } else {
-            Err(Errno::NoSys)
-        }
+        Ok(None)
     }
     fn kill(&mut self, pid: u64) -> Result<(), Errno> {
         if self.spawned.contains(&pid) {
@@ -375,13 +368,14 @@ struct FakePlanes {
 
 impl FakePlanes {
     fn new() -> Self {
+        let clock = FakeClock(std::rc::Rc::new(std::cell::Cell::new(1_234_567_891_234)));
         FakePlanes {
             dev: FakeDev::default(),
             pending: Rc::new(RefCell::new(Vec::new())),
             console_out: Rc::new(RefCell::new(Vec::new())),
             net: FakeNet::default(),
-            clock: FakeClock(1_234_567_891_234),
-            sleeper: FakeSleeper::default(),
+            sleeper: FakeSleeper(clock.clone()),
+            clock,
             task: FakeTask::default(),
             mem: FakeMem::new(4096),
         thread: mimoza_libposix::thread::FakeThread::new(),
@@ -1026,6 +1020,8 @@ fn the_clock_words() {
     p.nanosleep(&Timespec { tv_sec: 0, tv_nsec: 1_500_000 }, None)
         .unwrap();
     p.nanosleep(&Timespec { tv_sec: 1, tv_nsec: 0 }, None).unwrap();
+    p.clock_gettime(1, &mut ts).unwrap();
+    assert_eq!(ts.tv_sec, 1235);
 }
 
 /// The process and environ words: the pid, the spawn/wait script, the

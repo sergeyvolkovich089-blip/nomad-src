@@ -1451,41 +1451,36 @@ static SLEEPER_ZERO: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 /// per process, under the C module's global lock).
 static SLEEPER_BUCKET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// The front door's wake sync (B.3, 2026-12-12): the process's signal
-/// door bound to this `SyncKObj` via `IPC_CHANNEL_NOTIFY`, so a landing
-/// signal word wakes the parked `pause`/`nanosleep`/`poll` at once
-/// instead of waiting out the poll cadence. 0 = no door bound (the
-/// boot-spawned word, or a platform that refused the bind) — the park
-/// falls back to the timed futex word.
-static DOOR_SYNC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The process's wake handle: what a waiting call sleeps on
+/// ([`crate::wait`]). The signal door rings it, and so does a child's
+/// death. `0` — not created yet.
+static WAKE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Bind the front door to a process-local wake sync (B.3). Best-effort:
-/// a refusal leaves `DOOR_SYNC` zero (the timed-park fallback stands).
-/// The sync handle lives for the process (the door's own lifetime).
-fn bind_door_sync(door: CapHandle) {
+/// [`WAKE`], created by the first caller; `None` — the kernel refused
+/// one, and waits are plain timed sleeps.
+fn process_wake() -> Option<CapHandle> {
     use core::sync::atomic::Ordering;
-    if DOOR_SYNC.load(Ordering::Acquire) != 0 {
-        return;
+    let known = WAKE.load(Ordering::Acquire);
+    if known != 0 {
+        return Some(CapHandle(known));
     }
-    let sync = match nomad::sleep::sleep_handle_create() {
-        SysResult::Ok(h) => h,
-        SysResult::Err(_) => return,
+    let SysResult::Ok(new) = nomad::sleep::sleep_handle_create() else {
+        return None;
     };
-    if nomad::ipc::ipc_channel_notify(door, CapKind::Ref, CapHandle(sync), CapKind::Owned, 1)
-        .ok()
-        .is_none()
-    {
-        let _ = nomad::cap::cap_destroy_owned(CapHandle(sync));
-        return;
+    match WAKE.compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(CapHandle(new)),
+        Err(first) => {
+            let _ = nomad::cap::cap_destroy_owned(CapHandle(new));
+            Some(CapHandle(first))
+        }
     }
-    if DOOR_SYNC
-        .compare_exchange(0, sync, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        // Another thread armed it first (the no-threads world never
-        // races, but the word stays honest): drop our spare.
-        let _ = nomad::cap::cap_destroy_owned(CapHandle(sync));
-    }
+}
+
+/// Signals landing on the front door ring [`WAKE`]. Whether they do.
+fn bind_door(door: CapHandle) -> bool {
+    process_wake().is_some_and(|wake| {
+        nomad::ipc::ipc_channel_notify(door, CapKind::Ref, wake, CapKind::Owned, 1).ok().is_some()
+    })
 }
 
 impl RealSleeper {
@@ -1583,28 +1578,6 @@ impl RealSleeper {
         Ok(if ticks >= usize::MAX as u128 { usize::MAX - 1 } else { ticks as usize })
     }
 
-    /// The door-aware park (B.3, 2026-12-12): `SLEEP_WAIT` on the front
-    /// door's wake sync with the timed deadline — a landing signal word
-    /// wakes it at once, the timeout is the cadence floor. No door bound
-    /// (or a refused wait) degrades to the timed futex park, never a
-    /// busy spin.
-    pub fn park_door_ns(ns: u64) -> Result<(), Errno> {
-        let sync = DOOR_SYNC.load(core::sync::atomic::Ordering::Acquire);
-        if sync == 0 {
-            return Self::park_ns(ns);
-        }
-        let deadline = match Self::deadline_ticks(ns) {
-            Ok(d) => d,
-            Err(_) => return Self::park_ns(ns),
-        };
-        match nomad::sleep::sleep_wait_until(CapHandle(sync), CapKind::Owned, deadline) {
-            SysResult::Ok(_) => Ok(()),
-            // A refused/broken wait (or an interrupt): the timed park
-            // still guarantees the cadence floor — the retry's poll
-            // gate reads the pending signal.
-            SysResult::Err(_) => Self::park_ns(ns),
-        }
-    }
 }
 
 impl crate::time::Sleeper for RealSleeper {
@@ -1612,8 +1585,16 @@ impl crate::time::Sleeper for RealSleeper {
         Self::park_ns(ms.saturating_mul(1_000_000))
     }
 
-    fn wait_door_ms(&mut self, ms: u64) -> Result<(), Errno> {
-        Self::park_door_ns(ms.saturating_mul(1_000_000))
+    fn wait_ns(&mut self, ns: u64) -> Result<bool, Errno> {
+        let Some(wake) = process_wake() else {
+            return Self::park_ns(ns).map(|()| false);
+        };
+        let deadline = Self::deadline_ticks(ns)?;
+        match nomad::sleep::sleep_wait_until(wake, CapKind::Owned, deadline) {
+            // A kick of the thread (`SLEEP_INTR_BADGE`) is a ring too.
+            SysResult::Ok(word) => Ok(word & nomad::abi::FUTEX_TIMEOUT_BADGE == 0),
+            SysResult::Err(_) => Self::park_ns(ns).map(|()| false),
+        }
     }
 }
 
@@ -1864,10 +1845,8 @@ impl RealTask {
         pool: CapHandle,
         door: Option<CapHandle>,
     ) -> Self {
-        // B.3 (2026-12-12): bind the front door to the wake sync so the
-        // parked pause/nanosleep/poll wake on a landing signal word.
-        if let Some(d) = door {
-            bind_door_sync(d);
+        if door.is_some_and(|door| !bind_door(door)) {
+            nomad::log::log(b"libposix: signals do not wake");
         }
         RealTask { pid, pm, fs_service, boot_fs: fs_service, pool, door, wake: None }
     }
@@ -1885,8 +1864,9 @@ impl RealTask {
         }
     }
 
-    /// The process's own wake handle (the parked waitpid's object —
-    /// lazily `SLEEP_HANDLE_CREATE`'d, one per process).
+    /// The event loop's handle (`nomad_wait_handle`), created by the
+    /// first use. Not [`WAKE`]: a blocking call sleeping there would
+    /// take the rings the program's own loop waits for.
     fn wake_handle(&mut self) -> Option<CapHandle> {
         if let Some(h) = self.wake {
             return Some(h);
@@ -1972,16 +1952,13 @@ impl RealTask {
     fn wait_poll(
         &mut self,
         pid: u64,
-        nohang: bool,
+        wake: Option<CapHandle>,
         registered: &mut bool,
-    ) -> Result<Option<(u64, u64)>, Errno> {
-        // Fetched before the session's borrow (the mint above is
-        // this state's own word, the call below the session's).
-        let wake = if nohang { None } else { self.wake_handle() };
+    ) -> Result<Option<crate::task::WaitWord>, Errno> {
         let Some(pm) = self.pm.as_mut() else {
             return Err(Errno::NoSys);
         };
-        let flags = if nohang {
+        let flags = if wake.is_none() {
             permabi::PM_WAIT_FLAG_NOHANG
         } else {
             permabi::PM_WAIT_FLAG_PARK
@@ -1990,22 +1967,23 @@ impl RealTask {
         // (SIGNAL — the manager's wake right; TRANSFER — the ride);
         // no handle (or a refused mint) rides the plain v2 poll word.
         let mut caps = [CapHandle(VOID_CAP as usize); 4];
-        if !nohang {
-            if let Some(wake) = wake {
-                if let SysResult::Ok(h) = nomad::cap::cap_mint(
-                    wake,
-                    CapKind::Owned,
-                    Rights::SIGNAL.union(Rights::TRANSFER),
-                    0,
-                ) {
-                    caps[0] = CapHandle(h);
-                }
+        if let Some(wake) = wake {
+            if let SysResult::Ok(h) = nomad::cap::cap_mint(
+                wake,
+                CapKind::Owned,
+                Rights::SIGNAL.union(Rights::TRANSFER),
+                0,
+            ) {
+                caps[0] = CapHandle(h);
             }
         }
         let reply = pm.call(permabi::PM_OP_WAIT, pid, flags, caps)?;
         pm_errno(reply.status)?;
         if reply.word0 != 0 {
-            Ok(Some((pid, reply.word1)))
+            Ok(Some(crate::task::WaitWord {
+                pid,
+                status: crate::task::death_word_to_status(reply.word1),
+            }))
         } else {
             *registered = reply.word1 == permabi::PM_WAIT_PARKED;
             Ok(None)
@@ -2031,56 +2009,18 @@ impl crate::task::TaskPlane for RealTask {
         self.do_respawn(pid, req)
     }
 
-    fn wait(&mut self, pid: u64, nohang: bool) -> Result<Option<crate::task::WaitWord>, Errno> {
-        if nohang {
-            // The single poll (WNOHANG's own word).
-            let mut registered = false;
-            return self.wait_poll(pid, true, &mut registered).map(|r| {
-                r.map(|(pid, word)| crate::task::WaitWord {
-                    pid,
-                    status: crate::task::death_word_to_status(word),
-                })
-            });
-        }
-        // The blocking wait — the B round's own word: the park is the
-        // CALLER's, on its OWN sleep handle (a real kernel park); the
-        // manager's death watch wakes it (the badge the dead pid), the
-        // re-poll reaps the zombie the death stored. A v2 server's
-        // plain "lives" word (or a refused registration) falls back
-        // to the yield cadence — never an unwakeable park.
-        loop {
-            let mut registered = false;
-            if let Some((pid, word)) = self.wait_poll(pid, false, &mut registered)? {
-                return Ok(Some(crate::task::WaitWord {
-                    pid,
-                    status: crate::task::death_word_to_status(word),
-                }));
-            }
-            if registered {
-                if let Some(wake) = self.wake_handle() {
-                    // The real park: the manager's wake (the death's
-                    // badge = the dead pid) is the only exit word.
-                    if let SysResult::Err(c) =
-                        nomad::sleep::sleep_wait(wake, CapKind::Owned)
-                    {
-                        return Err(crate::mem::errno_from_kernel(c));
-                    }
-                    continue; // the wake: the re-poll reaps
-                }
-            }
-            // The v2 fallback cadence (or a refused park registration).
-            let _ = nomad::task::task_yield();
-        }
+    fn wait(&mut self, pid: u64) -> Result<Option<crate::task::WaitWord>, Errno> {
+        self.wait_poll(pid, None, &mut false)
+    }
+
+    fn wait_ringing(&mut self, pid: u64) -> Result<(Option<crate::task::WaitWord>, bool), Errno> {
+        let mut rings = false;
+        self.wait_poll(pid, process_wake(), &mut rings).map(|w| (w, rings))
     }
 
     fn wait_armed(&mut self, pid: u64) -> Result<Option<crate::task::WaitWord>, Errno> {
-        let mut registered = false;
-        self.wait_poll(pid, false, &mut registered).map(|r| {
-            r.map(|(pid, word)| crate::task::WaitWord {
-                pid,
-                status: crate::task::death_word_to_status(word),
-            })
-        })
+        let wake = self.wake_handle();
+        self.wait_poll(pid, wake, &mut false)
     }
 
     fn wait_handle(&mut self) -> Option<u64> {
@@ -3648,16 +3588,15 @@ pub mod c {
         0
     }
 
-    /// The **park slice** — the B round's own word: every blocking C
-    /// row parks in the kernel between its retries (2 ms — the
-    /// readiness latency budget), the poll points riding the api
-    /// layer's own gates (each retry IS one). A real park (the
-    /// futex-deadline word the sleeper owns), never the busy yield.
-    fn park_slice() {
-        // B.3 (2026-12-12): the door-aware park — a landing signal wakes
-        // the retry at once (its poll gate reads EINTR), the 2 ms is the
-        // cadence floor, never a busy spin.
-        let _ = RealSleeper::park_door_ns(2_000_000);
+    /// One call on the state; the error goes to `errno`.
+    fn call<T>(f: impl FnOnce(&mut TargetPosix) -> Result<T, Errno>) -> Result<T, i32> {
+        match state() {
+            Ok(mut st) => answer(f(&mut st)),
+            Err(code) => {
+                set_errno(code);
+                Err(-1)
+            }
+        }
     }
 
     /// `pthread_mutex_lock(3)` — the D+ discipline: the bucket's
@@ -4126,59 +4065,9 @@ pub mod c {
         addr: *const crate::netsock::SockaddrIn,
         _len: usize,
     ) -> i32 {
-        let mut st = match state() {
-            Ok(s) => s,
-            Err(code) => {
-                set_errno(code);
-                return -1;
-            }
-        };
-        let Some(a) = (unsafe { addr.as_ref() }) else {
-            set_errno(Errno::InVal.code());
-            return -1;
-        };
-        if let Err(e) = st.connect(fd, a) {
-            set_errno(e.code());
-            return -1;
-        }
-        match st.sock_is_stream(fd) {
-            Ok(true) => {}
-            Ok(false) => {
-                set_errno(0);
-                return 0; // the datagram dial already answered
-            }
-            Err(e) => {
-                set_errno(e.code());
-                return -1;
-            }
-        }
-        let nonblock = match st.fcntl(fd, F_GETFL, 0) {
-            Ok(f) => f & O_NONBLOCK != 0,
-            Err(_) => false,
-        };
-        loop {
-            match st.stream_connect_pending(fd) {
-                Ok(true) => {
-                    set_errno(0);
-                    return 0; // established — the connect's success word
-                }
-                Ok(false) if nonblock => {
-                    set_errno(Errno::InProgress.code());
-                    return -1;
-                }
-                Ok(false) => park_slice(),
-                // A non-blocking connect is under way whatever ran.
-                Err(Errno::Intr) if nonblock => {
-                    set_errno(Errno::InProgress.code());
-                    return -1;
-                }
-                Err(Errno::Intr) if st.take_restart() => {}
-                Err(e) => {
-                    set_errno(e.code());
-                    return -1; // refused, dead, or interrupted — the honest words
-                }
-            }
-        }
+        // SAFETY: the caller's address row, or NULL.
+        let addr = unsafe { addr.as_ref() };
+        call(|st| st.connect_wait(fd, addr.ok_or(Errno::InVal)?)).map_or(-1, |()| 0)
     }
 
     /// `listen(2)` — the stream door's word (the port the bind stored;
@@ -4208,34 +4097,9 @@ pub mod c {
         addr: *mut crate::netsock::SockaddrIn,
         _alen: usize,
     ) -> i32 {
-        let mut st = match state() {
-            Ok(s) => s,
-            Err(code) => {
-                set_errno(code);
-                return -1;
-            }
-        };
-        let mut a = unsafe { addr.as_mut() };
-        let nonblock = match st.fcntl(fd, F_GETFL, 0) {
-            Ok(f) => f & O_NONBLOCK != 0,
-            Err(_) => false,
-        };
-        loop {
-            match st.accept(fd, a.as_deref_mut()) {
-                Ok(out) => {
-                    set_errno(0);
-                    return out;
-                }
-                Err(Errno::Again) if !nonblock => park_slice(),
-                // SA_RESTART (B.3, 2026-12-12): the caught handler's
-                // action asked for restart — retry instead of EINTR.
-                Err(Errno::Intr) if st.take_restart() => {}
-                Err(e) => {
-                    set_errno(e.code());
-                    return -1;
-                }
-            }
-        }
+        // SAFETY: the caller's address row, or NULL.
+        let mut addr = unsafe { addr.as_mut() };
+        call(|st| st.block_on(fd, |p| p.accept(fd, addr.as_deref_mut()))).unwrap_or(-1)
     }
 
     /// Resolves a host name to an IPv4 address (network byte order in
@@ -4247,34 +4111,11 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         };
-        let mut st = match state() {
-            Ok(s) => s,
-            Err(code) => {
-                set_errno(code);
-                return -1;
-            }
-        };
-        let query = match answer(st.dns_start(name)) {
-            Ok(q) => q,
-            Err(_) => return -1,
-        };
-        let now = || crate::time::Clock::now_ns(&RealClock).unwrap_or(u64::MAX);
-        let deadline = now().saturating_add(15_000_000_000);
-        loop {
-            match st.dns_poll(query) {
-                Ok(addr) => {
-                    // SAFETY: the caller's four bytes.
-                    unsafe { *out = addr };
-                    set_errno(0);
-                    return 0;
-                }
-                Err(Errno::Again) if now() < deadline => park_slice(),
-                Err(e) => {
-                    set_errno(e.code());
-                    return -1;
-                }
-            }
-        }
+        call(|st| st.resolve4(name)).map_or(-1, |addr| {
+            // SAFETY: the caller's four bytes, checked.
+            unsafe { *out = addr };
+            0
+        })
     }
 
     /// The numeric IPv4 parse (`a.b.c.d`, decimal octets — the
@@ -4363,26 +4204,13 @@ pub mod c {
                             return EAI_SYSTEM;
                         }
                     };
-                    let query = match st.dns_start(n) {
-                        Ok(q) => q,
+                    match st.resolve4(n) {
+                        Ok(addr) => addr,
+                        Err(Errno::Again) => return EAI_AGAIN,
                         Err(Errno::NoEnt) => return EAI_NONAME,
                         Err(e) => {
                             set_errno(e.code());
                             return EAI_SYSTEM;
-                        }
-                    };
-                    let now = || crate::time::Clock::now_ns(&RealClock).unwrap_or(u64::MAX);
-                    let deadline = now().saturating_add(15_000_000_000);
-                    loop {
-                        match st.dns_poll(query) {
-                            Ok(a) => break a,
-                            Err(Errno::Again) if now() < deadline => park_slice(),
-                            Err(Errno::Again) => return EAI_AGAIN,
-                            Err(Errno::NoEnt) => return EAI_NONAME,
-                            Err(e) => {
-                                set_errno(e.code());
-                                return EAI_SYSTEM;
-                            }
                         }
                     }
                 }
@@ -4535,13 +4363,6 @@ pub mod c {
         addr: *const crate::netsock::SockaddrIn,
         _alen: usize,
     ) -> isize {
-        let mut st = match state() {
-            Ok(s) => s,
-            Err(code) => {
-                set_errno(code);
-                return -1;
-            }
-        };
         if buf.is_null() && len > 0 {
             set_errno(Errno::InVal.code());
             return -1;
@@ -4552,27 +4373,9 @@ pub mod c {
             // SAFETY: non-null C buffer of `len` bytes.
             unsafe { core::slice::from_raw_parts(buf, len) }
         };
+        // SAFETY: the caller's address row, or NULL.
         let a = unsafe { addr.as_ref() };
-        let nonblock = match st.fcntl(fd, F_GETFL, 0) {
-            Ok(f) => f & O_NONBLOCK != 0,
-            Err(_) => false,
-        };
-        loop {
-            match st.send_to(fd, data, a) {
-                Ok(n) => {
-                    set_errno(0);
-                    return n as isize;
-                }
-                Err(Errno::Again) if !nonblock => park_slice(),
-                // SA_RESTART (B.3, 2026-12-12): the caught handler's
-                // action asked for restart — retry instead of EINTR.
-                Err(Errno::Intr) if st.take_restart() => {}
-                Err(e) => {
-                    set_errno(e.code());
-                    return -1;
-                }
-            }
-        }
+        call(|st| st.block_on(fd, |p| p.send_to(fd, data, a))).map_or(-1, |n| n as isize)
     }
 
     /// `shutdown(2)` (B.2): the local half-close — SHUT_RD reads EOF,
@@ -4651,13 +4454,6 @@ pub mod c {
         addr: *mut crate::netsock::SockaddrIn,
         _alen: usize,
     ) -> isize {
-        let mut st = match state() {
-            Ok(s) => s,
-            Err(code) => {
-                set_errno(code);
-                return -1;
-            }
-        };
         if buf.is_null() && len > 0 {
             set_errno(Errno::InVal.code());
             return -1;
@@ -4668,27 +4464,9 @@ pub mod c {
             // SAFETY: non-null C buffer of `len` bytes.
             unsafe { core::slice::from_raw_parts_mut(buf, len) }
         };
+        // SAFETY: the caller's address row, or NULL.
         let mut a = unsafe { addr.as_mut() };
-        let nonblock = match st.fcntl(fd, F_GETFL, 0) {
-            Ok(f) => f & O_NONBLOCK != 0,
-            Err(_) => false,
-        };
-        loop {
-            match st.recv_from(fd, out, a.as_deref_mut()) {
-                Ok(n) => {
-                    set_errno(0);
-                    return n as isize;
-                }
-                Err(Errno::Again) if !nonblock => park_slice(),
-                // SA_RESTART (B.3, 2026-12-12): the caught handler's
-                // action asked for restart — retry instead of EINTR.
-                Err(Errno::Intr) if st.take_restart() => {}
-                Err(e) => {
-                    set_errno(e.code());
-                    return -1;
-                }
-            }
-        }
+        call(|st| st.block_on(fd, |p| p.recv_from(fd, out, a.as_deref_mut()))).map_or(-1, |n| n as isize)
     }
 
     // -- the fcntl/poll/time planes -------------------------------------
@@ -4735,63 +4513,17 @@ pub mod c {
         nfds: usize,
         timeout: i32,
     ) -> i32 {
-        let mut st = match state() {
-            Ok(s) => s,
-            Err(code) => {
-                set_errno(code);
-                return -1;
-            }
-        };
         if fds.is_null() && nfds > 0 {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        // SAFETY: the caller's pollfd array, `nfds` rows of it.
         let rows = if nfds == 0 {
             &mut []
         } else {
+            // SAFETY: the caller's pollfd array, `nfds` rows of it.
             unsafe { core::slice::from_raw_parts_mut(fds, nfds) }
         };
-        let deadline = if timeout < 0 {
-            None // forever — the INFTIM word
-        } else if timeout == 0 {
-            Some(0u64)
-        } else {
-            let now = crate::time::Clock::now_ns(&RealClock).unwrap_or(0);
-            Some(now.saturating_add((timeout as u64).saturating_mul(1_000_000)))
-        };
-        loop {
-            match st.poll(rows) {
-                Ok(n) if n > 0 => {
-                    set_errno(0);
-                    return n as i32;
-                }
-                Ok(_) => {}
-                Err(Errno::Intr) => {
-                    set_errno(Errno::Intr.code());
-                    return -1;
-                }
-                Err(e) => {
-                    set_errno(e.code());
-                    return -1;
-                }
-            }
-            match deadline {
-                None => park_slice(),
-                Some(0) => {
-                    set_errno(0);
-                    return 0;
-                }
-                Some(dl) => {
-                    let now = crate::time::Clock::now_ns(&RealClock).unwrap_or(dl);
-                    if now >= dl {
-                        set_errno(0);
-                        return 0;
-                    }
-                    park_slice();
-                }
-            }
-        }
+        call(|st| st.poll_wait(rows, timeout)).map_or(-1, |n| n as i32)
     }
 
     /// `clock_gettime(2)`.
@@ -5845,13 +5577,6 @@ pub mod c {
     /// a poll point). EOF and the refusals answer at once.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_read(fd: i32, buf: *mut u8, count: usize) -> isize {
-        let mut st = match state() {
-            Ok(s) => s,
-            Err(code) => {
-                set_errno(code);
-                return -1;
-            }
-        };
         if buf.is_null() && count > 0 {
             set_errno(Errno::InVal.code());
             return -1;
@@ -5862,37 +5587,11 @@ pub mod c {
             // SAFETY: non-null C buffer of `count` bytes.
             unsafe { core::slice::from_raw_parts_mut(buf, count) }
         };
-        let nonblock = match st.fcntl(fd, F_GETFL, 0) {
-            Ok(f) => f & O_NONBLOCK != 0,
-            Err(_) => false,
-        };
-        loop {
-            match st.read(fd, out) {
-                Ok(n) => {
-                    set_errno(0);
-                    return n as isize;
-                }
-                Err(Errno::Again) if !nonblock => park_slice(),
-                // SA_RESTART (B.3, 2026-12-12): the caught handler's
-                // action asked for restart — retry instead of EINTR.
-                Err(Errno::Intr) if st.take_restart() => {}
-                Err(e) => {
-                    set_errno(e.code());
-                    return -1;
-                }
-            }
-        }
+        call(|st| st.block_on(fd, |p| p.read(fd, out))).map_or(-1, |n| n as isize)
     }
     /// `write(2)`: the count written, or -1.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_write(fd: i32, buf: *const u8, count: usize) -> isize {
-        let mut st = match state() {
-            Ok(s) => s,
-            Err(code) => {
-                set_errno(code);
-                return -1;
-            }
-        };
         if buf.is_null() && count > 0 {
             set_errno(Errno::InVal.code());
             return -1;
@@ -5903,26 +5602,7 @@ pub mod c {
             // SAFETY: non-null C buffer of `count` bytes.
             unsafe { core::slice::from_raw_parts(buf, count) }
         };
-        let nonblock = match st.fcntl(fd, F_GETFL, 0) {
-            Ok(f) => f & O_NONBLOCK != 0,
-            Err(_) => false,
-        };
-        loop {
-            match st.write(fd, data) {
-                Ok(n) => {
-                    set_errno(0);
-                    return n as isize;
-                }
-                Err(Errno::Again) if !nonblock => park_slice(),
-                // SA_RESTART (B.3, 2026-12-12): the caught handler's
-                // action asked for restart — retry instead of EINTR.
-                Err(Errno::Intr) if st.take_restart() => {}
-                Err(e) => {
-                    set_errno(e.code());
-                    return -1;
-                }
-            }
-        }
+        call(|st| st.block_on(fd, |p| p.write(fd, data))).map_or(-1, |n| n as isize)
     }
 
     /// `lseek(2)`: the new position, or -1.

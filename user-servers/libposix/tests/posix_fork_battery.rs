@@ -170,8 +170,8 @@ impl TaskPlane for SharedTask {
         }
         self.inner.borrow_mut().respawn(pid, req)
     }
-    fn wait(&mut self, pid: u64, nohang: bool) -> Result<Option<WaitWord>, Errno> {
-        self.inner.borrow_mut().wait(pid, nohang)
+    fn wait(&mut self, pid: u64) -> Result<Option<WaitWord>, Errno> {
+        self.inner.borrow_mut().wait(pid)
     }
     fn kill(&mut self, pid: u64) -> Result<(), Errno> {
         self.inner.borrow_mut().kill(pid)

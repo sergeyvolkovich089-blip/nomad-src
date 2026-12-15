@@ -74,6 +74,7 @@ pub mod tty;
 pub mod vt;
 mod vt_width;
 pub mod vfs;
+pub mod wait;
 
 pub use api::{
     Posix, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, F_DUPFD, F_DUPFD_CLOEXEC,

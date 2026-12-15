@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <nomad.h>
+#include <poll.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -339,7 +340,7 @@ static int check_file_kinds(void) {
 #define CHECK(what) \
   do { \
     if (!(what)) { \
-      printf("posix-smoke: files, line %d: errno=%d\n", __LINE__, posix_errno()); \
+      printf("posix-smoke: line %d errno=%d\n", __LINE__, posix_errno()); \
       bad = 1; \
     } \
   } while (0)
@@ -417,9 +418,66 @@ static int check_file_kinds(void) {
   CHECK(posix_read(0, text, sizeof text) == 0);
   CHECK(posix_fcntl(0, F_SETFL, O_NONBLOCK) == 0);
   CHECK((posix_fcntl(0, F_GETFL, 0) & O_NONBLOCK) != 0);
-#undef CHECK
   if (!bad)
     puts("posix-smoke: file kinds ok");
+  return bad;
+}
+
+extern unsigned posix_alarm(unsigned seconds);
+extern int posix_pipe(int ends[2]);
+
+static volatile int rung;
+static void on_alarm(int sig) {
+  (void)sig;
+  rung++;
+}
+
+static long ms_since(const struct timespec *from) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (now.tv_sec - from->tv_sec) * 1000 + (now.tv_nsec - from->tv_nsec) / 1000000;
+}
+
+/* Sleeps end when they should, and by a signal. */
+static int check_waits(void) {
+  int bad = 0;
+  struct timespec from, rem = {0, 0};
+  struct sigaction sa = {0};
+  sa.sa_handler = on_alarm;
+  CHECK(sigaction(SIGALRM, &sa, 0) == 0);
+
+  clock_gettime(CLOCK_MONOTONIC, &from);
+  const struct timespec nap = {0, 50 * 1000 * 1000}, longer = {1, 200 * 1000 * 1000};
+  CHECK(nanosleep(&nap, 0) == 0);
+  CHECK(ms_since(&from) >= 50 && ms_since(&from) < 1000);
+  clock_gettime(CLOCK_MONOTONIC, &from);
+  CHECK(nanosleep(&longer, 0) == 0);
+  CHECK(ms_since(&from) >= 1200 && ms_since(&from) < 3000);
+  clock_gettime(CLOCK_MONOTONIC, &from);
+  CHECK(poll(0, 0, 50) == 0);
+  CHECK(ms_since(&from) >= 50 && ms_since(&from) < 1000);
+
+  const struct timespec five = {5, 0};
+  posix_alarm(1);
+  CHECK(nanosleep(&five, &rem) < 0 && posix_errno() == EINTR && rung == 1);
+  CHECK(rem.tv_sec == 3 || (rem.tv_sec == 4 && rem.tv_nsec < 100 * 1000 * 1000));
+
+  int ends[2];
+  char c;
+  CHECK(posix_pipe(ends) == 0);
+  posix_alarm(1);
+  CHECK(posix_read(ends[0], &c, 1) < 0 && posix_errno() == EINTR && rung == 2);
+  struct pollfd row = {ends[0], POLLIN, 0};
+  posix_alarm(1);
+  CHECK(poll(&row, 1, -1) < 0 && posix_errno() == EINTR && rung == 3);
+  CHECK(poll(&row, 1, 50) == 0);
+  CHECK(posix_write(ends[1], "x", 1) == 1 && poll(&row, 1, -1) == 1);
+  posix_close(ends[0]);
+  posix_close(ends[1]);
+
+#undef CHECK
+  if (!bad)
+    puts("posix-smoke: waits ok");
   return bad;
 }
 
@@ -551,6 +609,7 @@ int main(void) {
   puts("posix-smoke: reserve part done");
   failures += check_errno();
   failures += check_file_kinds();
+  failures += check_waits();
   failures += check_thread_stack();
   failures += check_upcall_return();
   puts(failures == 0 ? "POSIX-SMOKE-OK" : "POSIX-SMOKE-FAIL");

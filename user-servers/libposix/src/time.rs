@@ -10,12 +10,8 @@
 //! CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW and CLOCK_BOOTTIME use TIME_NOW
 //! converted with TIME_FREQ. UTC is unavailable until the RTC sample arrives.
 //!
-//! `nanosleep` parks in the KERNEL (the B round's word): a
-//! `FUTEX_WAIT` over a never-touched zero word with an ABSOLUTE
-//! deadline — the timeout badge is the wake (the platform without a
-//! futex timer degrades to the v1 yield cadence, the real adapter's
-//! own fallback word); the milliseconds word rounds up (a sleep
-//! never wakes early — POSIX's own discipline).
+//! Sleeping goes through [`Sleeper`]; the waiting itself, `nanosleep`
+//! included, is [`crate::wait`].
 //!
 //! The [`Clock`] and [`Sleeper`] seams keep the host battery honest:
 //! a fake clock counts, a fake sleeper records.
@@ -64,21 +60,16 @@ pub trait Clock {
     }
 }
 
-/// The sleeper seam — the park point (`SLEEP_WAIT`'s own word).
+/// The sleeper seam.
 pub trait Sleeper {
-    /// Parks for `ms` milliseconds (rounds up: a sleep never wakes
-    /// early). Returns `EINTR`-shaped `Err` when the park broke —
-    /// this v1 has no signal plane to interrupt it, so the word
-    /// stays `Ok` until one exists.
+    /// Sleeps for `ms` milliseconds, never less.
     fn sleep_ms(&mut self, ms: u64) -> Result<(), Errno>;
 
-    /// The door-aware park (B.3, 2026-12-12): like `sleep_ms`, but a
-    /// signal landing on the process's front door wakes it at once
-    /// (the caller's poll gate then reads `EINTR`). The default is the
-    /// plain timed park — a fake (or a doorless platform) keeps the
-    /// cadence; `RealSleeper` overrides it with the door-sync wait.
-    fn wait_door_ms(&mut self, ms: u64) -> Result<(), Errno> {
-        self.sleep_ms(ms)
+    /// Sleeps until something rings the process's wake handle, at most
+    /// `ns`; `false` — the whole time went by. The default, for planes
+    /// with no such handle, is a plain sleep.
+    fn wait_ns(&mut self, ns: u64) -> Result<bool, Errno> {
+        self.sleep_ms(ns.div_ceil(1_000_000)).map(|()| false)
     }
 }
 
@@ -103,34 +94,9 @@ pub fn clock_getres(clock_id: i32, out: &mut Timespec) -> Result<(), Errno> {
     }
 }
 
-/// `nanosleep(2)`: the park word, rounded up to whole milliseconds
-/// (the sub-millisecond tail rounds up — never early). `rem`, when
-/// present, is zeroed only on an interrupt this v1 never delivers.
-pub fn nanosleep(
-    req: &Timespec,
-    rem: Option<&mut Timespec>,
-    sleeper: &mut dyn Sleeper,
-) -> Result<(), Errno> {
-    if req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1_000_000_000 {
-        return Err(Errno::InVal);
-    }
-    let ms = (req.tv_sec as u64)
-        .saturating_mul(1000)
-        .saturating_add((req.tv_nsec as u64).div_ceil(1_000_000));
-    // B.3 (2026-12-12): the door-aware park — a signal landing during
-    // the sleep wakes it early (the caller's poll gate reads EINTR).
-    sleeper.wait_door_ms(ms)?;
-    if let Some(rem) = rem {
-        rem.tv_sec = 0;
-        rem.tv_nsec = 0;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec::Vec;
 
     /// The fake clock: a counting word.
     struct FakeClock(u64);
@@ -139,18 +105,6 @@ mod tests {
             Ok(self.0)
         }
         fn realtime_ns(&self) -> Result<u64, Errno> { Ok(self.0) }
-    }
-
-    /// The fake sleeper: records the requested words.
-    #[derive(Default)]
-    struct FakeSleeper {
-        asked: Vec<u64>,
-    }
-    impl Sleeper for FakeSleeper {
-        fn sleep_ms(&mut self, ms: u64) -> Result<(), Errno> {
-            self.asked.push(ms);
-            Ok(())
-        }
     }
 
     /// The clock words: the ids serve the same scale, the unknown
@@ -208,16 +162,5 @@ mod tests {
         assert_eq!(Booted.now(CLOCK_MONOTONIC), Ok(365 * 86_400_000_000_000));
         /* A clock without the boot word keeps the old single scale. */
         assert_eq!(FakeClock(7_000_000_000).now(CLOCK_BOOTTIME), Ok(7_000_000_000));
-    }
-
-    /// The sleep words: the round-up discipline, the EINVAL words.
-    #[test]
-    fn the_sleep_words() {
-        let mut s = FakeSleeper::default();
-        nanosleep(&Timespec { tv_sec: 0, tv_nsec: 1 }, None, &mut s).unwrap();
-        nanosleep(&Timespec { tv_sec: 1, tv_nsec: 500_000_000 }, None, &mut s).unwrap();
-        assert_eq!(s.asked, [1, 1500]);
-        let bad = Timespec { tv_sec: 0, tv_nsec: 1_000_000_000 };
-        assert_eq!(nanosleep(&bad, None, &mut s), Err(Errno::InVal));
     }
 }

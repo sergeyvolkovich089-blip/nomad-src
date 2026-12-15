@@ -230,7 +230,7 @@ impl TaskPlane for NullTask {
     fn respawn(&mut self, _pid: u64, _req: &SpawnRequest) -> Result<(), Errno> {
         Err(Errno::NoSys)
     }
-    fn wait(&mut self, _pid: u64, _nohang: bool) -> Result<Option<WaitWord>, Errno> {
+    fn wait(&mut self, _pid: u64) -> Result<Option<WaitWord>, Errno> {
         Err(Errno::NoSys)
     }
     fn kill(&mut self, _pid: u64) -> Result<(), Errno> {

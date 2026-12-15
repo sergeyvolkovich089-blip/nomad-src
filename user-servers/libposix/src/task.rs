@@ -552,18 +552,23 @@ pub trait TaskPlane {
     /// execve failure word); `Ok(())` = the caller may exit now.
     fn respawn(&mut self, pid: u64, req: &SpawnRequest) -> Result<(), Errno>;
 
-    /// `waitpid(pid, …)`: the reaped word — `WNOHANG`'s own word is
-    /// the caller's (None when no zombie yet). This v1's real
-    /// adapter refuses `ENOSYS` (the death-relay word on the spawner
-    /// is the real lever — the server round's item).
-    fn wait(&mut self, pid: u64, nohang: bool) -> Result<Option<WaitWord>, Errno>;
+    /// The word of a child that has died, taken; `None` while it lives.
+    /// Never waits.
+    fn wait(&mut self, pid: u64) -> Result<Option<WaitWord>, Errno>;
+
+    /// [`TaskPlane::wait`], and for a living child whether its death
+    /// will ring the process's wake handle
+    /// ([`crate::time::Sleeper::wait_ns`]).
+    fn wait_ringing(&mut self, pid: u64) -> Result<(Option<WaitWord>, bool), Errno> {
+        self.wait(pid).map(|w| (w, false))
+    }
 
     /// The event loop's wait (2026-12-08): never blocks — a zombie is
     /// reaped like `WNOHANG`, a live child gets a parked wake armed on
     /// [`Self::wait_handle`] (the death wakes that handle, badged with
     /// the pid). The default is the plain `WNOHANG` poll.
     fn wait_armed(&mut self, pid: u64) -> Result<Option<WaitWord>, Errno> {
-        self.wait(pid, true)
+        self.wait(pid)
     }
 
     /// The process's own wake handle the armed waits ring (a sleep
@@ -673,7 +678,7 @@ impl TaskPlane for FakeTaskPlane {
         Ok(())
     }
 
-    fn wait(&mut self, pid: u64, nohang: bool) -> Result<Option<WaitWord>, Errno> {
+    fn wait(&mut self, pid: u64) -> Result<Option<WaitWord>, Errno> {
         let target = if pid == 0 { self.exited.map(|(p, _)| p) } else { Some(pid) };
         let Some(_) = target else {
             return Ok(None);
@@ -683,13 +688,7 @@ impl TaskPlane for FakeTaskPlane {
                 return Ok(Some(WaitWord { pid: *p, status: *s }));
             }
         }
-        if nohang {
-            Ok(None)
-        } else {
-            // The blocking word: the fake parks (the battery never
-            // asks a blocking wait without a death armed first).
-            Ok(None)
-        }
+        Ok(None)
     }
 
     fn kill(&mut self, pid: u64) -> Result<(), Errno> {
@@ -768,10 +767,10 @@ mod tests {
         let b = t.spawn(&SpawnRequest::default()).unwrap();
         assert_ne!(a, b);
         assert!(a >= 64 && b > a); // the slot cursor's own words
-        assert_eq!(t.wait(a, true).unwrap(), None);
+        assert_eq!(t.wait(a).unwrap(), None);
         t.die(a, 3);
         assert_eq!(
-            t.wait(a, true).unwrap(),
+            t.wait(a).unwrap(),
             Some(WaitWord { pid: a, status: 3 })
         );
         // The respawn relay: the exec'd image keeps the pid, the
@@ -780,10 +779,10 @@ mod tests {
         t.respawn(a, &SpawnRequest { module: "b".to_string(), ..Default::default() })
             .unwrap();
         assert_eq!(t.last_respawn.as_ref().unwrap().0, a);
-        assert_eq!(t.wait(a, true).unwrap(), None); // the replacement lives
+        assert_eq!(t.wait(a).unwrap(), None); // the replacement lives
         t.die(a, 7);
         assert_eq!(
-            t.wait(a, true).unwrap(),
+            t.wait(a).unwrap(),
             Some(WaitWord { pid: a, status: 7 })
         );
         assert!(t.kill(b).is_ok());
