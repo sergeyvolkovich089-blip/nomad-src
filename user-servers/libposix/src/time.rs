@@ -71,6 +71,10 @@ pub trait Sleeper {
     fn wait_ns(&mut self, ns: u64) -> Result<bool, Errno> {
         self.sleep_ms(ns.div_ceil(1_000_000)).map(|()| false)
     }
+
+    /// Rings the process's own wake handle: a wait inside this process
+    /// may go on (a pipe another thread of it filled).
+    fn ring(&mut self) {}
 }
 
 /// `clock_gettime(2)`: the timespec word from the clock.

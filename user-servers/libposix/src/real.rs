@@ -1531,6 +1531,7 @@ pub(crate) const WAKE_DOOR: usize = 1;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 pub(crate) const WAKE_TERMINAL: usize = 2;
 pub(crate) const WAKE_NET: usize = 4;
+pub(crate) const WAKE_SELF: usize = 8;
 
 /// Signals landing on the front door ring [`WAKE`]. Whether they do.
 fn bind_door(door: CapHandle) -> bool {
@@ -1639,6 +1640,12 @@ impl RealSleeper {
 impl crate::time::Sleeper for RealSleeper {
     fn sleep_ms(&mut self, ms: u64) -> Result<(), Errno> {
         Self::park_ns(ms.saturating_mul(1_000_000))
+    }
+
+    fn ring(&mut self) {
+        if let Some(wake) = process_wake() {
+            let _ = nomad::sleep::sleep_wake(wake, CapKind::Owned, WAKE_SELF);
+        }
     }
 
     fn wait_ns(&mut self, ns: u64) -> Result<bool, Errno> {

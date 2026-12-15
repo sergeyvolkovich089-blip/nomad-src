@@ -7,8 +7,11 @@
 //!   the read end is closed (no `SIGPIPE` is raised), `EAGAIN` on a full
 //!   ring.
 //!
-//! Nothing waits here: without `O_NONBLOCK` the C entry points ask again
-//! until the answer is not `EAGAIN` (ROADMAP B.4, step 3).
+//! Nothing waits here: without `O_NONBLOCK` the caller waits in
+//! [`crate::Posix::block`]. A pipe of this process can only be filled or
+//! emptied by a signal handler (which wakes the wait anyway) or by
+//! another thread, so an end rings the process's wake handle when it
+//! changes something a waiter of the other end asked about.
 //!
 //! An end closes when its open file goes: with the last of the `dup`'d
 //! descriptors.
@@ -31,9 +34,19 @@ struct Pipe {
     ring: RefCell<VecDeque<u8>>,
     reader_open: Cell<bool>,
     writer_open: Cell<bool>,
+    /// A wait for data, or for room, is (about to be) asleep.
+    want_data: Cell<bool>,
+    want_room: Cell<bool>,
 }
 
 impl Pipe {
+    /// Wakes the waiter `want` names, if there is one.
+    fn ring(want: &Cell<bool>, cx: &mut Cx) {
+        if want.replace(false) {
+            cx.planes.sleeper().ring();
+        }
+    }
+
     fn stat(&self) -> Stat {
         Stat::from_synth(S_IFIFO, self.ino, self.ino, 0)
     }
@@ -54,6 +67,8 @@ pub fn pipe(ino: u64) -> (ReadEnd, WriteEnd) {
         ring: RefCell::new(VecDeque::new()),
         reader_open: Cell::new(true),
         writer_open: Cell::new(true),
+        want_data: Cell::new(false),
+        want_room: Cell::new(false),
     });
     (ReadEnd(Rc::clone(&pipe)), WriteEnd(pipe))
 }
@@ -83,6 +98,8 @@ impl FileOps for ReadEnd {
         for (to, from) in buf.iter_mut().zip(ring.drain(..n)) {
             *to = from;
         }
+        drop(ring);
+        Pipe::ring(&self.0.want_room, cx);
         Ok(n)
     }
 
@@ -105,6 +122,16 @@ impl FileOps for ReadEnd {
     fn pipe_buf(&self) -> Option<usize> {
         Some(PIPE_CAP)
     }
+
+    fn rings(&self, _cx: &mut Cx) -> bool {
+        self.0.want_data.set(true);
+        true
+    }
+
+    fn release(&self, cx: &mut Cx) -> Result<(), Errno> {
+        Pipe::ring(&self.0.want_room, cx);
+        Ok(())
+    }
 }
 
 impl FileOps for WriteEnd {
@@ -112,7 +139,7 @@ impl FileOps for WriteEnd {
         Err(Errno::BadF)
     }
 
-    fn write(&self, _file: &OpenFile, _cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
+    fn write(&self, _file: &OpenFile, cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
         if data.is_empty() {
             return Ok(0);
         }
@@ -125,6 +152,8 @@ impl FileOps for WriteEnd {
             return Err(Errno::Again);
         }
         ring.extend(&data[..n]);
+        drop(ring);
+        Pipe::ring(&self.0.want_data, cx);
         Ok(n)
     }
 
@@ -143,5 +172,15 @@ impl FileOps for WriteEnd {
 
     fn pipe_buf(&self) -> Option<usize> {
         Some(PIPE_CAP)
+    }
+
+    fn rings(&self, _cx: &mut Cx) -> bool {
+        self.0.want_room.set(true);
+        true
+    }
+
+    fn release(&self, cx: &mut Cx) -> Result<(), Errno> {
+        Pipe::ring(&self.0.want_data, cx);
+        Ok(())
     }
 }

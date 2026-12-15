@@ -561,6 +561,21 @@ fn a_signal_ends_every_wait() {
     assert_eq!(r.p.poll_wait(&mut rows, -1), Err(Errno::Intr));
 }
 
+/// An empty pipe of this process is not polled: only a handler or
+/// another thread can fill it, and both wake the wait.
+#[test]
+fn an_empty_pipe_is_not_polled() {
+    let mut r = rig();
+    r.p.sigaction(SIGALRM, Some(catch())).unwrap();
+    let (pr, _pw) = r.p.pipe().unwrap();
+    let mut buf = [0u8; 8];
+    let before = *r.asked.borrow();
+    r.p.alarm(3);
+    assert_eq!(r.p.block_on(pr, |p| p.read(pr, &mut buf)), Err(Errno::Intr));
+    // The fake sleeper ends each sleep early; polling would take ~1500.
+    assert!(*r.asked.borrow() - before <= 40, "{} sleeps", *r.asked.borrow() - before);
+}
+
 /// `poll`'s timeout, and `O_NONBLOCK`, which never waits.
 #[test]
 fn a_wait_ends_by_its_deadline() {
