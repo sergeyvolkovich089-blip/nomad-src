@@ -45,6 +45,8 @@ const GRID_ORDER: usize = 6;
 const ROWS_MAX: usize = 256;
 /// The input ring's frame order (16 KiB).
 const INPUT_RING_ORDER: usize = 2;
+/// The most wake lanes a session keeps (SET_WAKE).
+const WAKES_MAX: usize = 8;
 
 /// Feature bits (OPEN's reply).
 /// Cell colors are indexes into the xterm 256-color table (else 16).
@@ -238,4 +240,19 @@ op BELL = 5 {
 
 /// The client changed GridHeader.title (at most 64 bytes).
 op TITLE = 6 {
+}
+
+/// The client's wake lane: a send-only channel reference. The provider
+/// sends it a word (any value: "look at the input ring again") at once,
+/// then after every record it pushes and at hangup. It sends without
+/// waiting: a full lane already holds a wake, a closed one is dropped.
+/// Every process that uses the session registers its own lane (a
+/// child that inherited the terminal too), so lanes are not keyed by
+/// the badge. Beyond WAKES_MAX lanes the cap is dropped unanswered.
+/// A client that never gets the first word keeps polling the ring: an
+/// older provider ignores this opcode.
+op SET_WAKE = 7 {
+    request {
+        cap0 wake: cap;
+    }
 }

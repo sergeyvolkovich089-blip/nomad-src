@@ -48,6 +48,8 @@ pub const TERM_GRID_ORDER: usize = 6;
 pub const TERM_ROWS_MAX: usize = 256;
 /// The input ring's frame order (16 KiB).
 pub const TERM_INPUT_RING_ORDER: usize = 2;
+/// The most wake lanes a session keeps (SET_WAKE).
+pub const TERM_WAKES_MAX: usize = 8;
 /// Feature bits (OPEN's reply).
 /// Cell colors are indexes into the xterm 256-color table (else 16).
 pub const TERM_FEATURE_COLOR256: u64 = 1;
@@ -146,13 +148,23 @@ pub const TERM_OP_SCROLLED: u64 = 4;
 pub const TERM_OP_BELL: u64 = 5;
 /// The client changed GridHeader.title (at most 64 bytes).
 pub const TERM_OP_TITLE: u64 = 6;
+/// The client's wake lane: a send-only channel reference. The provider
+/// sends it a word (any value: "look at the input ring again") at once,
+/// then after every record it pushes and at hangup. It sends without
+/// waiting: a full lane already holds a wake, a closed one is dropped.
+/// Every process that uses the session registers its own lane (a
+/// child that inherited the terminal too), so lanes are not keyed by
+/// the badge. Beyond WAKES_MAX lanes the cap is dropped unanswered.
+/// A client that never gets the first word keeps polling the ring: an
+/// older provider ignores this opcode.
+pub const TERM_OP_SET_WAKE: u64 = 7;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 6] = [super::TERM_OP_OPEN, super::TERM_OP_EVENT_KICK, super::TERM_OP_CLOSE, super::TERM_OP_SCROLLED, super::TERM_OP_BELL, super::TERM_OP_TITLE];
+    pub const ALL: [u64; 7] = [super::TERM_OP_OPEN, super::TERM_OP_EVENT_KICK, super::TERM_OP_CLOSE, super::TERM_OP_SCROLLED, super::TERM_OP_BELL, super::TERM_OP_TITLE, super::TERM_OP_SET_WAKE];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::TERM_OP_OPEN | super::TERM_OP_EVENT_KICK | super::TERM_OP_CLOSE | super::TERM_OP_SCROLLED | super::TERM_OP_BELL | super::TERM_OP_TITLE)
+        matches!(opcode, super::TERM_OP_OPEN | super::TERM_OP_EVENT_KICK | super::TERM_OP_CLOSE | super::TERM_OP_SCROLLED | super::TERM_OP_BELL | super::TERM_OP_TITLE | super::TERM_OP_SET_WAKE)
     }
 }
 
@@ -678,6 +690,53 @@ pub mod msg {
     }
 
     impl TitleReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// The client's wake lane: a send-only channel reference. The provider
+    /// sends it a word (any value: "look at the input ring again") at once,
+    /// then after every record it pushes and at hangup. It sends without
+    /// waiting: a full lane already holds a wake, a closed one is dropped.
+    /// Every process that uses the session registers its own lane (a
+    /// child that inherited the terminal too), so lanes are not keyed by
+    /// the badge. Beyond WAKES_MAX lanes the cap is dropped unanswered.
+    /// A client that never gets the first word keeps polling the ring: an
+    /// older provider ignores this opcode.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SetWakeRequest {
+        pub tag: u64,
+        /// A capability.
+        pub wake: u64,
+    }
+
+    impl SetWakeRequest {
+        pub const OPCODE: u64 = TERM_OP_SET_WAKE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, 0, 0];
+            *caps = [self.wake, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], wake: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SetWakeReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl SetWakeReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
             *data = [self.tag, self.status, 0, 0];
             *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];

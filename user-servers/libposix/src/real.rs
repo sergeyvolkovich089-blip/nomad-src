@@ -1458,7 +1458,7 @@ static WAKE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::
 
 /// [`WAKE`], created by the first caller; `None` — the kernel refused
 /// one, and waits are plain timed sleeps.
-fn process_wake() -> Option<CapHandle> {
+pub(crate) fn process_wake() -> Option<CapHandle> {
     use core::sync::atomic::Ordering;
     let known = WAKE.load(Ordering::Acquire);
     if known != 0 {
@@ -1476,10 +1476,15 @@ fn process_wake() -> Option<CapHandle> {
     }
 }
 
+/// The badges [`WAKE`] gets: the signal door's, a terminal lane's.
+pub(crate) const WAKE_DOOR: usize = 1;
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+pub(crate) const WAKE_TERMINAL: usize = 2;
+
 /// Signals landing on the front door ring [`WAKE`]. Whether they do.
 fn bind_door(door: CapHandle) -> bool {
     process_wake().is_some_and(|wake| {
-        nomad::ipc::ipc_channel_notify(door, CapKind::Ref, wake, CapKind::Owned, 1).ok().is_some()
+        nomad::ipc::ipc_channel_notify(door, CapKind::Ref, wake, CapKind::Owned, WAKE_DOOR).ok().is_some()
     })
 }
 

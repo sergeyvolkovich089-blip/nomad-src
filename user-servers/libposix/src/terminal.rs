@@ -112,6 +112,11 @@ mod target {
         hung_up: bool,
         pending: VecDeque<u8>,
         rgb_written: usize,
+        /// The SET_WAKE lane's receiving end, bound to the process's
+        /// wake handle.
+        lane: Option<CapHandle>,
+        /// The provider answered on the lane: input rings.
+        rung: bool,
     }
 
     fn ok(result: SysResult) -> Result<usize, Errno> {
@@ -224,9 +229,52 @@ mod target {
                 hung_up: false,
                 pending: VecDeque::new(),
                 rgb_written: 0,
+                lane: None,
+                rung: false,
             };
             terminal.publish();
+            terminal.lane = Self::set_wake(door);
             Ok(terminal)
+        }
+
+        /// Gives the provider a lane to ring. `None` — no lane: the
+        /// reads poll.
+        fn set_wake(door: CapHandle) -> Option<CapHandle> {
+            let wake = crate::real::process_wake()?;
+            let lane = CapHandle(ok(ipc::ipc_channel_create(2)).ok()?);
+            let bound = ipc::ipc_channel_notify(lane, Owned, wake, Owned, crate::real::WAKE_TERMINAL);
+            let sender = cap::cap_mint(lane, Owned, Rights::WRITE.union(Rights::TRANSFER), 0);
+            let sent = match (ok(bound), ok(sender)) {
+                (Ok(_), Ok(sender)) => {
+                    let sender = CapHandle(sender);
+                    let op = TERM_OP_SET_WAKE as usize;
+                    let sent = ok(ipc::ipc_try_send_cap(door, Ref, op, sender, Ref, false)).is_ok();
+                    if !sent {
+                        let _ = cap::cap_destroy(sender);
+                    }
+                    sent
+                }
+                (_, sender) => {
+                    if let Ok(sender) = sender {
+                        let _ = cap::cap_destroy(CapHandle(sender));
+                    }
+                    false
+                }
+            };
+            if !sent {
+                let _ = ipc::ipc_channel_close(lane, Owned);
+                let _ = cap::cap_destroy_owned(lane);
+                return None;
+            }
+            Some(lane)
+        }
+
+        /// Empties the lane: a word means the provider rings.
+        fn drain_lane(&mut self) {
+            let Some(lane) = self.lane else { return };
+            while let SysResult::Ok(_) = ipc::ipc_try_recv(lane, Owned).0 {
+                self.rung = true;
+            }
         }
 
         fn publish(&mut self) {
@@ -308,6 +356,8 @@ mod target {
         }
 
         fn events(&mut self) -> Result<(), Errno> {
+            // Before the ring: a word that comes after is a new look.
+            self.drain_lane();
             let mut raw = [0; TermEvent::LEN];
             // Bound work per read and avoid collecting unbounded pending input.
             for _ in 0..INPUT_LEN / TermEvent::LEN {
@@ -404,11 +454,20 @@ mod target {
         fn framed(&self) -> bool {
             true
         }
+
+        fn rings(&mut self) -> bool {
+            self.drain_lane();
+            self.rung && !self.hung_up
+        }
     }
 
     impl Drop for Terminal {
         fn drop(&mut self) {
             let _ = ipc::ipc_try_send(self.door, Ref, TERM_OP_CLOSE as usize);
+            if let Some(lane) = self.lane.take() {
+                let _ = ipc::ipc_channel_close(lane, Owned);
+                let _ = cap::cap_destroy_owned(lane);
+            }
         }
     }
 }

@@ -24,6 +24,7 @@
 
 struct lw_terminal {
     uint64_t badge, door, grid, input;
+    uint64_t wakes[NM_TERM_WAKES_MAX]; /* SET_WAKE lanes; 0 — free */
     uint64_t head, generation;
     uint64_t dirty[NM_TERM_ROWS_MAX / 64];
     uint64_t last_title, last_bell, ticks_per_ms;
@@ -46,6 +47,17 @@ static uint64_t *input64(size_t offset) {
     return (uint64_t *)(uintptr_t)(INPUT_VA + offset);
 }
 
+/* Each lane gets a word; a full one already holds a wake, a closed one
+ * goes. */
+static void ring(struct lw_terminal *term) {
+    for (size_t i = 0; i < NM_TERM_WAKES_MAX; ++i) {
+        if (term->wakes[i] && nomad_ipc_try_send(term->wakes[i], NOMAD_CAP_REF, 1) == -NOMAD_E_IPC_CLOSED) {
+            (void)nomad_cap_destroy(term->wakes[i]);
+            term->wakes[i] = 0;
+        }
+    }
+}
+
 static bool event_push(struct lw_terminal *term, const struct nm_term_term_event *event) {
     uint64_t tail = __atomic_load_n(input64(INPUT_CTL + 8), __ATOMIC_ACQUIRE);
     if (tail % NM_TERM_TERM_EVENT_LEN != 0 || term->head - tail > INPUT_CAPACITY - NM_TERM_TERM_EVENT_LEN)
@@ -54,7 +66,26 @@ static bool event_push(struct lw_terminal *term, const struct nm_term_term_event
     nm_term_term_event_encode(event, dst, NM_TERM_TERM_EVENT_LEN);
     term->head += NM_TERM_TERM_EVENT_LEN;
     __atomic_store_n(input64(INPUT_CTL), term->head, __ATOMIC_RELEASE);
+    ring(term);
     return true;
+}
+
+/* SET_WAKE: keep the lane and ring it once, which tells the client that
+ * lanes work here. Whether the cap was kept. */
+static bool add_wake(struct lw_terminal *term, uint64_t lane) {
+    nomad_cap_info_t info;
+    if (term->closed || nomad_cap_info(lane, NOMAD_CAP_REF, &info, sizeof info) < 0 ||
+        info.object_type != NOMAD_KOBJ_CHANNEL || !(info.rights_kind & NOMAD_RIGHT_WRITE))
+        return false;
+    ring(term); /* drops the closed ones first */
+    for (size_t i = 0; i < NM_TERM_WAKES_MAX; ++i) {
+        if (!term->wakes[i]) {
+            term->wakes[i] = lane;
+            (void)nomad_ipc_try_send(lane, NOMAD_CAP_REF, 1);
+            return true;
+        }
+    }
+    return false;
 }
 
 struct lw_terminal *lw_terminal_create(const struct gfx_surface *surface, uint64_t badge) {
@@ -187,6 +218,7 @@ static void hangup(struct lw_terminal *term) {
     }
     term->closed = true;
     __atomic_store_n((uint32_t *)(uintptr_t)(INPUT_VA + INPUT_CTL + 20), 1, __ATOMIC_RELEASE);
+    ring(term);
 }
 
 void lw_terminal_service(struct lw_terminal *term) {
@@ -201,13 +233,16 @@ void lw_terminal_service(struct lw_terminal *term) {
         int64_t word = (int64_t)raw;
         if (word < 0)
             break;
+        bool kept = false;
         if (badge == term->badge) {
             if (((uint64_t)word & 255) == NM_TERM_OP_OPEN && cap[0] == 1)
                 open_client(term, cap[1], (uint64_t)word >> 8);
+            if (word == NM_TERM_OP_SET_WAKE && cap[0] == 1)
+                kept = add_wake(term, cap[1]);
             if (word == NM_TERM_OP_CLOSE && cap[0] == 0)
                 hangup(term);
         }
-        if (cap[0] == 1)
+        if (cap[0] == 1 && !kept)
             (void)nomad_cap_destroy(cap[1]);
     }
 }
@@ -385,6 +420,9 @@ void lw_terminal_destroy(struct lw_terminal *term) {
         return;
     if (term->opened && !term->closed)
         hangup(term);
+    for (size_t i = 0; i < NM_TERM_WAKES_MAX; ++i)
+        if (term->wakes[i])
+            (void)nomad_cap_destroy(term->wakes[i]);
     if (term->door) {
         (void)nomad_ipc_channel_close(term->door, NOMAD_CAP_OWNED);
         (void)nomad_cap_revoke(term->door);

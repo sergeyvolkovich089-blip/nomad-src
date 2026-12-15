@@ -163,6 +163,13 @@ pub trait FileOps: Debug {
         None
     }
 
+    /// Whether the file's server rings the process's wake handle when
+    /// a waiting `read`/`write`/`poll` may go on ([`crate::wait`]);
+    /// otherwise the wait polls.
+    fn rings(&self, _cx: &mut Cx) -> bool {
+        false
+    }
+
     /// `isatty(3)`.
     fn is_tty(&self, _cx: &mut Cx) -> bool {
         false

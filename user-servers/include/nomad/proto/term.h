@@ -66,6 +66,10 @@ extern "C" {
  */
 #define NM_TERM_INPUT_RING_ORDER UINT64_C(0x2)
 /*
+ * The most wake lanes a session keeps (SET_WAKE).
+ */
+#define NM_TERM_WAKES_MAX UINT64_C(0x8)
+/*
  * Feature bits (OPEN's reply).
  * Cell colors are indexes into the xterm 256-color table (else 16).
  */
@@ -217,6 +221,18 @@ extern "C" {
  * The client changed GridHeader.title (at most 64 bytes).
  */
 #define NM_TERM_OP_TITLE UINT64_C(6)
+/*
+ * The client's wake lane: a send-only channel reference. The provider
+ * sends it a word (any value: "look at the input ring again") at once,
+ * then after every record it pushes and at hangup. It sends without
+ * waiting: a full lane already holds a wake, a closed one is dropped.
+ * Every process that uses the session registers its own lane (a
+ * child that inherited the terminal too), so lanes are not keyed by
+ * the badge. Beyond WAKES_MAX lanes the cap is dropped unanswered.
+ * A client that never gets the first word keeps polling the ring: an
+ * older provider ignores this opcode.
+ */
+#define NM_TERM_OP_SET_WAKE UINT64_C(7)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_term_known_opcode(uint64_t opcode) {
@@ -227,6 +243,7 @@ static inline bool nm_term_known_opcode(uint64_t opcode) {
     case NM_TERM_OP_SCROLLED:
     case NM_TERM_OP_BELL:
     case NM_TERM_OP_TITLE:
+    case NM_TERM_OP_SET_WAKE:
         return true;
     default:
         return false;
@@ -858,6 +875,65 @@ static inline void nm_term_title_reply_encode(const struct nm_term_title_reply *
 }
 
 static inline void nm_term_title_reply_decode(struct nm_term_title_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * The client's wake lane: a send-only channel reference. The provider
+ * sends it a word (any value: "look at the input ring again") at once,
+ * then after every record it pushes and at hangup. It sends without
+ * waiting: a full lane already holds a wake, a closed one is dropped.
+ * Every process that uses the session registers its own lane (a
+ * child that inherited the terminal too), so lanes are not keyed by
+ * the badge. Beyond WAKES_MAX lanes the cap is dropped unanswered.
+ * A client that never gets the first word keeps polling the ring: an
+ * older provider ignores this opcode.
+ */
+struct nm_term_set_wake_request {
+    uint64_t tag;
+    /*
+     * A capability.
+     */
+    uint64_t wake;
+};
+
+static inline void nm_term_set_wake_request_encode(const struct nm_term_set_wake_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_TERM_OP_SET_WAKE;
+    data[1] = m->tag;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = m->wake;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_term_set_wake_request_decode(struct nm_term_set_wake_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_TERM_OP_SET_WAKE) return false;
+    m->tag = data[1];
+    m->wake = caps[0];
+    return true;
+}
+
+struct nm_term_set_wake_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_term_set_wake_reply_encode(const struct nm_term_set_wake_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_term_set_wake_reply_decode(struct nm_term_set_wake_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     (void)caps;

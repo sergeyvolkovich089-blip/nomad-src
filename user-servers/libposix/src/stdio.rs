@@ -60,6 +60,11 @@ pub trait Console {
     fn winsize(&mut self) -> Option<(u16, u16)> {
         None
     }
+    /// Whether new input rings the process's wake handle
+    /// ([`crate::wait`]); otherwise a waiting read polls.
+    fn rings(&mut self) -> bool {
+        false
+    }
 }
 
 impl<C: Console + ?Sized> Console for alloc::boxed::Box<C> {
@@ -77,6 +82,9 @@ impl<C: Console + ?Sized> Console for alloc::boxed::Box<C> {
     }
     fn winsize(&mut self) -> Option<(u16, u16)> {
         (**self).winsize()
+    }
+    fn rings(&mut self) -> bool {
+        (**self).rings()
     }
 }
 
@@ -184,6 +192,10 @@ impl FileOps for Tty {
 
     fn winsize(&self, cx: &mut Cx) -> Option<(u16, u16)> {
         cx.console.winsize()
+    }
+
+    fn rings(&self, cx: &mut Cx) -> bool {
+        cx.console.rings()
     }
 }
 

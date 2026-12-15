@@ -937,8 +937,20 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 }
             }
         }
-        let got = self.block(None, OnSignal::Restart, |p, _| op(p))?;
+        let got = self.block(None, OnSignal::Restart, |p, wakes| {
+            let got = op(p);
+            wakes.all = matches!(got, Err(Errno::Again)) && p.rings(fd);
+            got
+        })?;
         got.ok_or(Errno::Again)
+    }
+
+    /// [`crate::file::FileOps::rings`] of `fd`.
+    fn rings(&mut self, fd: i32) -> bool {
+        let Ok(file) = self.table.get(fd as usize) else {
+            return false;
+        };
+        file.ops.rings(&mut self.cx(false))
     }
 
     fn nonblocking(&self, fd: i32) -> bool {
@@ -980,9 +992,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             Err(_) => None,
         };
         let got = self.block(until, OnSignal::Fail, |p, wakes| {
-            // No descriptor at all is a plain sleep.
-            wakes.all = fds.iter().all(|f| f.fd < 0);
-            match p.poll(fds)? {
+            let got = p.poll(fds)?;
+            wakes.all = fds.iter().all(|f| f.fd < 0 || p.rings(f.fd));
+            match got {
                 0 => Err(Errno::Again),
                 n => Ok(n),
             }
