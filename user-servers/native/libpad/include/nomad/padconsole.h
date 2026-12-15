@@ -30,6 +30,25 @@ int pad_console_open(struct pad *p, uint64_t ring_va);
  * none (Escape). Output written before is shown first. */
 int pad_console_ask(struct pad *p, const char *prompt, bool secret, char *buf, size_t cap);
 
+/* v2, for a shell: a console session for a child named `name` (its
+ * panel shows the name), a pad or a terminal (NM_PAD_CHILD_*). Returns
+ * a send-only reference to give the child at launch (the caller's to
+ * destroy) and the session's badge in *session; -1 when refused. */
+int64_t pad_console_child(struct pad *p, uint64_t kind, const char *name, uint64_t *session);
+
+/* v2: the child of `session` is gone with `status` (0..255; the
+ * console holds a failed terminal child's last screen); the console
+ * drops its session. */
+void pad_console_child_end(struct pad *p, uint64_t session, int status);
+
+/* v2: the console's Ctrl+C count (pad children in front). A shell
+ * compares it with the count it saw last. */
+uint32_t pad_console_cancels(const struct pad *p);
+
+/* The sleep handle the console's words ring (a shell parks its other
+ * waits on it too); 0 without a console. */
+uint64_t pad_console_wake(const struct pad *p);
+
 /* After pad_close: tells the console the output is complete. */
 void pad_console_close(struct pad *p);
 

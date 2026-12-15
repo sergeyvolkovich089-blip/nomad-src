@@ -154,7 +154,8 @@
 
 //! The protocol version this crate speaks (v9: a program launches
 //! programs — a `LAUNCH` from an app with void `fs` and purse slots
-//! takes the app's own session and pool, its services are capped by
+//! takes the app's own session and pool (the caps ride packed: a
+//! console launch's sender is then `caps[0]`), its services are capped by
 //! the app's, and `PM_OP_NARROW` withholds more; v8: the cross-box signal —
 //! `PM_OP_SIGNAL`'s conveyed proc reference; v7: the process view —
 //! `PM_OP_LIST`/`PM_OP_INFO`; v6: the **watch plane** —

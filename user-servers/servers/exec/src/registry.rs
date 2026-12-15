@@ -128,6 +128,12 @@ impl Apps {
         for _ in 0..span.min(APPS_MAX as u64 + 1) {
             let pid = self.next_pid;
             self.next_pid = if pid >= permabi::PM_PID_MAX { permabi::PM_PID_FIRST } else { pid + 1 };
+            // A pid is a caller's badge too (an app's PM door is badged
+            // with it): never the boot launchers' own brand word, or a
+            // boot launch would pass for that app's child.
+            if pid == permabi::PM_SERVICE_BRAND {
+                continue;
+            }
             if self.by_pid(pid).is_none() && !self.retired.iter().flatten().any(|r| r.pid == pid) {
                 return Some(pid);
             }
@@ -322,6 +328,14 @@ mod tests {
             fs_session: 0,
             app_pool: 0,
         }
+    }
+
+    #[test]
+    fn a_pid_is_never_the_boot_launchers_brand() {
+        let mut apps = Apps::new();
+        apps.next_pid = permabi::PM_SERVICE_BRAND - 1;
+        assert_eq!(apps.alloc_pid(), Some(permabi::PM_SERVICE_BRAND - 1));
+        assert_eq!(apps.alloc_pid(), Some(permabi::PM_SERVICE_BRAND + 1));
     }
 
     #[test]

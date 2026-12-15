@@ -159,6 +159,19 @@ void nm_pm_close(struct nm_pm *pm);
 /* One request; the reply's two words in out[2]. Returns the PM status
  * (0 = PM_OK), or -1 on a transport failure. */
 int64_t nm_pm_call(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t arg2, uint64_t out[2]);
+/* The same with four conveyed caps (NM_VOID_CAP: none), moved with the
+ * call; the reply's cap lands in *reply_cap (NM_VOID_CAP: none). */
+int64_t nm_pm_call_caps(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t arg2, const uint64_t caps[4],
+                        uint64_t out[2], uint64_t *reply_cap);
+
+#define NM_PM_OP_LAUNCH UINT64_C(1)
+#define NM_PM_OP_ARGV UINT64_C(4)
+#define NM_PM_OP_WAIT UINT64_C(6)
+#define NM_PM_OP_LAUNCH_TERMINAL UINT64_C(12)
+#define NM_PM_OP_LAUNCH_PAD UINT64_C(13)
+#define NM_PM_OP_NARROW UINT64_C(16) /* arg = services withheld from the next launch */
+#define NM_PM_WAIT_NOHANG UINT64_C(1)
+#define NM_PM_WAIT_PARK UINT64_C(2)
 
 /* --- srv-input seat0 ---------------------------------------------------- */
 

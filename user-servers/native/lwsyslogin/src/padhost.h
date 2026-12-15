@@ -10,8 +10,9 @@
 
 struct lw_padhost;
 
-/* A session whose sender carries `badge`; NULL when out of resources. */
-struct lw_padhost *lw_padhost_create(uint64_t badge);
+/* A session whose sender carries `badge`, its ring mapped at `ring_va`
+ * (64 KiB); NULL when out of resources. */
+struct lw_padhost *lw_padhost_create(uint64_t badge, uint64_t ring_va);
 
 /* A transferable send-only reference for the child's ROLE_PAD. */
 int64_t lw_padhost_sender(const struct lw_padhost *h);
@@ -33,5 +34,18 @@ void lw_padhost_destroy(struct lw_padhost *h, struct pad *out);
 const char *lw_padhost_asking(const struct lw_padhost *h, bool *secret);
 /* Answers it; `text` null: the user gave no answer. */
 void lw_padhost_answer(struct lw_padhost *h, struct pad *out, const char *text, size_t len);
+
+/* pad v2. A CHILD the client asked for since the last call: its kind
+ * (NM_PAD_CHILD_*), the reply channel (the caller answers it with
+ * lw_padhost_child_reply) and the name the client wrote. */
+bool lw_padhost_child_request(struct lw_padhost *h, uint64_t *kind, uint64_t *reply, char name[64]);
+/* Answers a CHILD: `sender` < 0 refuses; otherwise the reference (moved)
+ * and the session's badge. Releases `reply`. */
+void lw_padhost_child_reply(uint64_t reply, int64_t sender, uint64_t badge);
+/* A CHILD_END the client sent: the child session's badge and the
+ * child's status (0..255). */
+bool lw_padhost_child_ended(struct lw_padhost *h, uint64_t *badge, int *status);
+/* Ctrl+C for the client's child: bumps `cancel` and wakes the client. */
+void lw_padhost_cancel(struct lw_padhost *h);
 
 #endif /* LWSYSLOGIN_PADHOST_H */

@@ -104,7 +104,6 @@ parts = [{ flavor = "login", sources = [
     "native/libpad/src/pad.c",
     "native/libpad/src/wire.c",
     "native/libpad/src/draw.c",
-    "native/nsh/src/nsh.c",
     "native/libnomad-c/src/nm.c",
     "native/lwsyslogin/src/login.c",
     "native/lwsyslogin/src/keymap.c",
@@ -112,6 +111,23 @@ parts = [{ flavor = "login", sources = [
     "native/lwsyslogin/src/terminal.c",
     "native/lwsyslogin/src/padhost.c",
     "native/lwsyslogin/src/main.c",
+] }]
+
+# The shell as a program (2026-12-15): a pad client of the console, it
+# starts the other commands as its own children. Its grants are the
+# ceiling of everything it starts; the console narrows them to the
+# account's rights at launch.
+[program.nsh]
+grants = ["fs", "auth", "devices", "media", "net"]
+parts = [{ flavor = "utility", sources = [
+    "native/nsh/src/nsh.c",
+    "native/nsh/src/main.c",
+    "native/libnomad-c/src/nm.c",
+    "native/libnomad-c/src/fsc.c",
+    "native/libpad/src/pad.c",
+    "native/libpad/src/wire.c",
+    "native/libpad/src/console.c",
+    "native/libgfx/src/gfx.c",
 ] }]
 
 [program.visuedit]
@@ -158,8 +174,8 @@ main = "native/utils/main.c"
 sources = [
     "native/utils/files.c", "native/utils/sha256.c", "native/utils/system.c", "native/utils/network.c",
     "native/utils/proc.c", "native/utils/usr.c", "native/utils/disk.c", "native/utils/dev.c",
-    "native/libnomad-c/src/nm.c", "native/libpad/src/pad.c", "native/libpad/src/wire.c",
-    "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
+    "native/libnomad-c/src/nm.c", "native/libnomad-c/src/fsc.c", "native/libpad/src/pad.c",
+    "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
 ]
 # Entry points whose name libc already takes.
 entry = { date = "nomad_date", free = "nomad_free", stat = "nomad_stat" }

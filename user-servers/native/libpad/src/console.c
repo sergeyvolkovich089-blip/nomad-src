@@ -138,6 +138,65 @@ int pad_console_ask(struct pad *p, const char *prompt, bool secret, char *buf, s
     }
 }
 
+int64_t pad_console_child(struct pad *p, uint64_t kind, const char *name, uint64_t *session) {
+    struct console *c = &console;
+    if (p->backend != PAD_BACKEND_WIRE || c->reply == 0 || p->closed)
+        return -1;
+    /* The name first: the console reads it when CHILD arrives. */
+    char *at = (char *)c->ring.base + NM_PAD_NAME_OFFSET;
+    size_t n = strlen(name);
+    if (n > NM_PAD_NAME_MAX)
+        n = NM_PAD_NAME_MAX;
+    memcpy(at, name, n);
+    at[n] = 0;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    int64_t lane = nomad_ipc_channel_create(2);
+    if (lane < 0)
+        return -1;
+    int64_t result = -1;
+    int64_t sender = nomad_cap_mint((uint64_t)lane, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, 0);
+    uint64_t word = NM_PAD_OP_CHILD | kind << 8, badge = 0;
+    if (sender < 0)
+        goto out;
+    if (nomad_syscall6(NOMAD_SYS_IPC_TRY_SEND, c->door, NOMAD_CAP_REF, word, (uint64_t)sender, NOMAD_CAP_REF, 0) < 0) {
+        (void)nomad_cap_destroy((uint64_t)sender);
+        goto out;
+    }
+    if (nomad_ipc_recv((uint64_t)lane, NOMAD_CAP_OWNED, &badge) != (int64_t)NM_PAD_OK)
+        goto out;
+    uint64_t caps[2] = {0};
+    int64_t got = nomad_ipc_recv_buf((uint64_t)lane, NOMAD_CAP_OWNED, (uint64_t)(uintptr_t)caps, 2, &badge);
+    if (got <= 0 || caps[0] != 1) {
+        if (caps[0] >= 1 && caps[1] != 0 && caps[1] != NM_VOID_CAP)
+            (void)nomad_cap_destroy(caps[1]);
+        goto out;
+    }
+    *session = (uint64_t)got;
+    result = (int64_t)caps[1];
+out:
+    (void)nomad_ipc_channel_close((uint64_t)lane, NOMAD_CAP_OWNED);
+    (void)nomad_cap_destroy_owned((uint64_t)lane);
+    return result;
+}
+
+void pad_console_child_end(struct pad *p, uint64_t session, int status) {
+    if (p->backend != PAD_BACKEND_WIRE || console.reply == 0)
+        return;
+    uint64_t word = NM_PAD_OP_CHILD_END | (session & 0xFFFFFFFFu) << 8 | (uint64_t)(status & 0xFF) << 40;
+    (void)nomad_ipc_try_send(console.door, NOMAD_CAP_REF, word);
+}
+
+uint32_t pad_console_cancels(const struct pad *p) {
+    if (p->backend != PAD_BACKEND_WIRE || console.reply == 0)
+        return 0;
+    (void)nm_drain(console.reply);
+    return __atomic_load_n((const uint32_t *)(console.ring.base + 48), __ATOMIC_ACQUIRE);
+}
+
+uint64_t pad_console_wake(const struct pad *p) {
+    return p->backend == PAD_BACKEND_WIRE ? console.waiter.sync : 0;
+}
+
 void pad_console_close(struct pad *p) {
     if (p->backend != PAD_BACKEND_WIRE || console.reply == 0)
         return;

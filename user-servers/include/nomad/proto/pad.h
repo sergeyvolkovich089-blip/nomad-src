@@ -37,6 +37,14 @@
  * provider may cap a table's rows; rows past the cap are dropped and
  * the transcript says so.
  * Versions only add opcodes, statuses, record kinds and styles.
+ *
+ * v2 (2026-12-15): a shell that starts programs asks its console for a
+ * session per child (CHILD), names the child at NAME_OFFSET, and says
+ * when the child is gone (CHILD_END). The console shows the newest
+ * child's session in front: a terminal on the whole screen, a pad in
+ * the transcript, and goes back to the shell when it ends. Ctrl+C in
+ * front of a pad child bumps `cancel` in the shell's ring header and
+ * sends ROOM_WORD; the shell stops its child.
  */
 #ifndef NOMAD_PROTO_PAD_H
 #define NOMAD_PROTO_PAD_H
@@ -47,7 +55,7 @@
 extern "C" {
 #endif
 
-#define NM_PAD_VERSION UINT64_C(1)
+#define NM_PAD_VERSION UINT64_C(2)
 /*
  * The boot tranche entry for a pad session.
  */
@@ -125,6 +133,18 @@ extern "C" {
  */
 #define NM_PAD_ANSWER_NONE UINT64_C(0xffffffff)
 /*
+ * CHILD's kinds: the child gets a pad session, or a terminal
+ * (proto/term.nidl).
+ */
+#define NM_PAD_CHILD_PAD UINT64_C(0x0)
+#define NM_PAD_CHILD_TERMINAL UINT64_C(0x1)
+/*
+ * The child's name for the console's panel: the shell writes it,
+ * NUL-terminated, at this offset of its ring header page before CHILD.
+ */
+#define NM_PAD_NAME_OFFSET UINT64_C(0x400)
+#define NM_PAD_NAME_MAX UINT64_C(0x3f)
+/*
  * Styles (`KIND_TEXT`'s arg); the provider's palette colors them.
  */
 #define NM_PAD_STYLE_NORMAL UINT64_C(0x0)
@@ -172,6 +192,20 @@ extern "C" {
  * forgets the session (the program's exit does the same).
  */
 #define NM_PAD_OP_CLOSE UINT64_C(3)
+/*
+ * v2: a session for a child of this client. The opcode word carries
+ * CHILD_* above the opcode byte. The reply channel gets the status
+ * word, then (on success) a send-only reference to the new session's
+ * door (for the child's ROLE_PAD or ROLE_TERMINAL) with the session's
+ * badge as the word. The child's name is read from NAME_OFFSET.
+ */
+#define NM_PAD_OP_CHILD UINT64_C(4)
+/*
+ * v2: the child of session `badge` is gone; the console drops its
+ * session (NOTIFY: no reply). The word: the opcode, the badge's low 32
+ * bits above the opcode byte, the child's status (0..255) at bit 40.
+ */
+#define NM_PAD_OP_CHILD_END UINT64_C(5)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_pad_known_opcode(uint64_t opcode) {
@@ -179,6 +213,8 @@ static inline bool nm_pad_known_opcode(uint64_t opcode) {
     case NM_PAD_OP_OPEN:
     case NM_PAD_OP_EVENT_KICK:
     case NM_PAD_OP_CLOSE:
+    case NM_PAD_OP_CHILD:
+    case NM_PAD_OP_CHILD_END:
         return true;
     default:
         return false;
@@ -199,6 +235,7 @@ static inline bool nm_pad_known_opcode(uint64_t opcode) {
  * [36..40] closed
  * [40..44] room_wanted
  * [44..48] answer
+ * [48..52] cancel
  */
 #define NM_PAD_RING_HEADER_LEN 64u
 struct nm_pad_ring_header {
@@ -233,6 +270,12 @@ struct nm_pad_ring_header {
      * the client takes it back to 0.
      */
     uint32_t answer;
+    /*
+     * v2: bumped by the provider on Ctrl+C while a pad child is in
+     * front (then ROOM_WORD); the shell compares it with the count it
+     * saw last.
+     */
+    uint32_t cancel;
 };
 
 /* The bytes `v` encodes to; 0 when a count is out of range. */
@@ -255,6 +298,7 @@ static inline size_t nm_pad_ring_header_encode(const struct nm_pad_ring_header *
     nm_put_le(out + 36, (uint64_t)v->closed, 4);
     nm_put_le(out + 40, (uint64_t)v->room_wanted, 4);
     nm_put_le(out + 44, (uint64_t)v->answer, 4);
+    nm_put_le(out + 48, (uint64_t)v->cancel, 4);
     return len;
 }
 
@@ -279,6 +323,8 @@ static inline bool nm_pad_ring_header_decode(struct nm_pad_ring_header *v, const
     v->room_wanted = (uint32_t)nm_get_le(in + 40, 4);
     if (len < 48) return false;
     v->answer = (uint32_t)nm_get_le(in + 44, 4);
+    if (len < 52) return false;
+    v->cancel = (uint32_t)nm_get_le(in + 48, 4);
     return true;
 }
 
@@ -488,6 +534,114 @@ static inline void nm_pad_close_reply_encode(const struct nm_pad_close_reply *m,
 }
 
 static inline void nm_pad_close_reply_decode(struct nm_pad_close_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * v2: a session for a child of this client. The opcode word carries
+ * CHILD_* above the opcode byte. The reply channel gets the status
+ * word, then (on success) a send-only reference to the new session's
+ * door (for the child's ROLE_PAD or ROLE_TERMINAL) with the session's
+ * badge as the word. The child's name is read from NAME_OFFSET.
+ */
+struct nm_pad_child_request {
+    uint64_t tag;
+    uint64_t kind;
+    /*
+     * A capability.
+     */
+    uint64_t reply_channel;
+};
+
+static inline void nm_pad_child_request_encode(const struct nm_pad_child_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_PAD_OP_CHILD;
+    data[1] = m->tag;
+    data[2] = m->kind;
+    data[3] = 0;
+    caps[0] = m->reply_channel;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_pad_child_request_decode(struct nm_pad_child_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_PAD_OP_CHILD) return false;
+    m->tag = data[1];
+    m->kind = data[2];
+    m->reply_channel = caps[0];
+    return true;
+}
+
+struct nm_pad_child_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_pad_child_reply_encode(const struct nm_pad_child_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_pad_child_reply_decode(struct nm_pad_child_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * v2: the child of session `badge` is gone; the console drops its
+ * session (NOTIFY: no reply). The word: the opcode, the badge's low 32
+ * bits above the opcode byte, the child's status (0..255) at bit 40.
+ */
+struct nm_pad_child_end_request {
+    uint64_t tag;
+    uint64_t badge;
+};
+
+static inline void nm_pad_child_end_request_encode(const struct nm_pad_child_end_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_PAD_OP_CHILD_END;
+    data[1] = m->tag;
+    data[2] = m->badge;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_pad_child_end_request_decode(struct nm_pad_child_end_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_PAD_OP_CHILD_END) return false;
+    m->tag = data[1];
+    m->badge = data[2];
+    (void)caps;
+    return true;
+}
+
+struct nm_pad_child_end_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_pad_child_end_reply_encode(const struct nm_pad_child_end_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_pad_child_end_reply_decode(struct nm_pad_child_end_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     (void)caps;

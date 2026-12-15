@@ -740,6 +740,18 @@ int nm_pm_open(struct nm_pm *pm, uint64_t ring_va) {
 
 void nm_pm_close(struct nm_pm *pm) { nm_session_close(&pm->s); }
 
+int64_t nm_pm_call_caps(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t arg2, const uint64_t caps[4],
+                        uint64_t out[2], uint64_t *reply_cap) {
+    const uint64_t tag = pm->tag++;
+    const uint64_t data[4] = {op, tag, arg, arg2};
+    uint64_t reply[4];
+    if (nm_session_call(&pm->s, data, caps, nullptr, reply, reply_cap) != 0 || reply[0] != tag)
+        return -1;
+    out[0] = reply[2];
+    out[1] = reply[3];
+    return (int64_t)reply[1];
+}
+
 int64_t nm_pm_call(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t arg2, uint64_t out[2]) {
     const uint64_t tag = pm->tag++;
     const uint64_t data[4] = {op, tag, arg, arg2};

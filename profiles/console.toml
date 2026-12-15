@@ -19,7 +19,7 @@ boot = [
 # //system/binaries
 commands = [
     "ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date", "load", "tasks", "pst", "usr",
-    "chpass", "salvol", "invol", "devtree", "visuedit", "vistaskmgr", "policyedit", "netcfg",
+    "chpass", "salvol", "invol", "devtree", "visuedit", "vistaskmgr", "policyedit", "netcfg", "nsh",
 ]
 
 # user-servers/ports/<name>/recipe.toml

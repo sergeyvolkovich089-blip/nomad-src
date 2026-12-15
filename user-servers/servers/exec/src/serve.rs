@@ -336,9 +336,16 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             let mut req = req;
             let mut limits = Limits { ceiling: u64::MAX, withhold };
             if let Some(p) = parent {
-                if req.caps[0] == VOID_CAP && req.caps[1] == VOID_CAP {
-                    if p.fs_session == 0 || p.app_pool == 0 {
+                // No purse: the program's own launch. The caps arrive
+                // packed (a train has no gaps): a console launch's
+                // sender is the first, nothing else rides.
+                if req.caps[1] == VOID_CAP {
+                    let console = permabi::console_launch(req.opcode);
+                    if p.fs_session == 0 || p.app_pool == 0 || (!console && req.caps[0] != VOID_CAP) {
                         return Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY);
+                    }
+                    if console {
+                        req.caps[2] = req.caps[0];
                     }
                     req.caps[0] = p.fs_session;
                     req.caps[1] = p.app_pool;
@@ -835,6 +842,8 @@ mod tests {
         /// The sessions cloned from and the pools split (the source words).
         cloned_from: Vec<u64>,
         split_from: Vec<u64>,
+        /// The console senders granted (sender, role).
+        consoles: Vec<(u64, u64)>,
     }
 
     impl FakeSeam {
@@ -864,11 +873,16 @@ mod tests {
                 fs_clone: None,
                 cloned_from: Vec::new(),
                 split_from: Vec::new(),
+                consoles: Vec::new(),
             }
         }
     }
 
     impl LaunchSeam for FakeSeam {
+        fn console_grant(&mut self, _receiver: u64, sender: u64, role: u64) -> Result<(), u64> {
+            self.consoles.push((sender, role));
+            Ok(())
+        }
         fn pool_split(&mut self, parent_pool: u64) -> Option<u64> {
             self.split_from.push(parent_pool);
             self.app_pool
@@ -1234,6 +1248,17 @@ mod tests {
         assert_eq!((refused.status, refused.word0), (permabi::PM_E_NO_AUTHORITY, permabi::RIGHT_TIMER));
         let narrowing_up = Request { opcode: permabi::PM_OP_NARROW, arg: 0, arg2: 1, ..launch_req() };
         assert_eq!(serve(&mut perm, &mut seam_for(MANIFEST), narrowing_up, p).status, PM_E_ARGS);
+
+        // A console launch: the caps ride packed, the sender first.
+        let mut seam = seam_for(fs_only);
+        let caps = [0x77, permabi::VOID_CAP, permabi::VOID_CAP, permabi::VOID_CAP];
+        let term = Request { opcode: permabi::PM_OP_LAUNCH_TERMINAL, caps, ..launch_req() };
+        assert_eq!(serve(&mut perm, &mut seam, term, p).status, PM_OK);
+        assert_eq!(seam.consoles, [(0x77, nomad::tranche::ROLE_TERMINAL)]);
+        assert_eq!(seam.cloned_from, [0x800]);
+        // A plain launch conveying a cap but no purse is not a program's.
+        let odd = Request { caps, ..launch_req() };
+        assert_eq!(serve(&mut perm, &mut seam_for(fs_only), odd, p).status, permabi::PM_E_NO_AUTHORITY);
     }
 
     /// A launch takes only its own brand's pending words: another

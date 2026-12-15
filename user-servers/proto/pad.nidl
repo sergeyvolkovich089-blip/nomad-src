@@ -34,7 +34,15 @@
 /// provider may cap a table's rows; rows past the cap are dropped and
 /// the transcript says so.
 /// Versions only add opcodes, statuses, record kinds and styles.
-protocol pad version 1;
+///
+/// v2 (2026-12-15): a shell that starts programs asks its console for a
+/// session per child (CHILD), names the child at NAME_OFFSET, and says
+/// when the child is gone (CHILD_END). The console shows the newest
+/// child's session in front: a terminal on the whole screen, a pad in
+/// the transcript, and goes back to the shell when it ends. Ctrl+C in
+/// front of a pad child bumps `cancel` in the shell's ring header and
+/// sends ROOM_WORD; the shell stops its child.
+protocol pad version 2;
 prefix PAD;
 out rust "abi/padabi/src/proto.rs";
 out c "include/nomad/proto/pad.h";
@@ -88,6 +96,15 @@ const ANSWER_MAX: usize = 255;
 /// `RingHeader.answer`: the user gave none (Escape).
 const ANSWER_NONE: u64 = 0xFFFF_FFFF;
 
+/// CHILD's kinds: the child gets a pad session, or a terminal
+/// (proto/term.nidl).
+const CHILD_PAD: u64 = 0;
+const CHILD_TERMINAL: u64 = 1;
+/// The child's name for the console's panel: the shell writes it,
+/// NUL-terminated, at this offset of its ring header page before CHILD.
+const NAME_OFFSET: usize = 1024;
+const NAME_MAX: usize = 63;
+
 /// Styles (`KIND_TEXT`'s arg); the provider's palette colors them.
 const STYLE_NORMAL: u64 = 0;
 const STYLE_DIM: u64 = 1;
@@ -132,6 +149,10 @@ struct RingHeader size 64 {
     /// plus 1, or ANSWER_NONE. The provider sets it and sends ROOM_WORD;
     /// the client takes it back to 0.
     @44 answer: u32;
+    /// v2: bumped by the provider on Ctrl+C while a pad child is in
+    /// front (then ROOM_WORD); the shell compares it with the count it
+    /// saw last.
+    @48 cancel: u32;
 }
 
 /// A record's header; the payload follows.
@@ -166,4 +187,25 @@ op EVENT_KICK = 2 {
 /// The client is done; the provider drains what is published and
 /// forgets the session (the program's exit does the same).
 op CLOSE = 3 {
+}
+
+/// v2: a session for a child of this client. The opcode word carries
+/// CHILD_* above the opcode byte. The reply channel gets the status
+/// word, then (on success) a send-only reference to the new session's
+/// door (for the child's ROLE_PAD or ROLE_TERMINAL) with the session's
+/// badge as the word. The child's name is read from NAME_OFFSET.
+op CHILD = 4 {
+    request {
+        a kind: u64;
+        cap0 reply_channel: cap;
+    }
+}
+
+/// v2: the child of session `badge` is gone; the console drops its
+/// session (NOTIFY: no reply). The word: the opcode, the badge's low 32
+/// bits above the opcode byte, the child's status (0..255) at bit 40.
+op CHILD_END = 5 {
+    request {
+        a badge: u64;
+    }
 }
