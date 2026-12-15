@@ -27,6 +27,9 @@ struct nm_fs {
 
 /* Connects over the tranche's fs door. 0, or -1. */
 int nm_fs_connect(struct nm_fs *fs, uint64_t va);
+/* Connects over `door` (a reference: another session's door, such as
+ * the one LOGON gives for a user). 0, or -1. */
+int nm_fs_connect_door(struct nm_fs *fs, uint64_t door, uint64_t va);
 void nm_fs_disconnect(struct nm_fs *fs);
 
 /* One request; `frame_cap` rides as the page (NM_VOID_CAP: none). The
@@ -49,6 +52,10 @@ void nm_fs_normalize(char *path);
 /* Opens `path` (`len` bytes); a relative path is taken from `wd` (an
  * absolute directory, or NULL for the root). */
 uint64_t nm_fs_open(struct nm_fs *fs, const char *wd, const char *path, size_t len, uint64_t *handle);
+
+/* Creates the directory `name` in the directory at `dir` (absolute)
+ * with the permission bits `mode`. NM_FS_E_EXISTS when it is there. */
+uint64_t nm_fs_mkdir(struct nm_fs *fs, const char *dir, const char *name, unsigned mode);
 
 /* The file's kind (NM_FS_KIND_*). */
 uint64_t nm_fs_kind(struct nm_fs *fs, uint64_t handle, unsigned *kind);

@@ -42,8 +42,8 @@ flags = ["-std=c23", "-O2", "-w"]
 include = ["native/srv-acpi/include", "../third_party/uacpi/include", "../third_party/libdtb/include", "native/libnomad-c/include", "include"]
 
 [flavor.login]
-flags = ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
-include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include"]
+flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
+include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
 
 [flavor.utility]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
@@ -97,7 +97,6 @@ parts = [
 ]
 
 [program.lwsyslogin]
-link = ["--posix"]
 parts = [{ flavor = "login", sources = [
     "native/libgfx/src/gfx.c",
     "native/libgfx/src/font8x16.c",
@@ -105,6 +104,7 @@ parts = [{ flavor = "login", sources = [
     "native/libpad/src/wire.c",
     "native/libpad/src/draw.c",
     "native/libnomad-c/src/nm.c",
+    "native/libnomad-c/src/fsc.c",
     "native/lwsyslogin/src/login.c",
     "native/lwsyslogin/src/keymap.c",
     "native/lwsyslogin/src/term.c",

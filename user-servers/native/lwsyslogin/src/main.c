@@ -16,11 +16,9 @@
 #include <nomad/proto/pad.h>
 #include <nomad/proto/term.h>
 #include <nomad/proto/users.h>
-#include <errno.h>
-#include <signal.h>
-#include <sys/mount.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
+#include <nomad/fsc.h>
+#include <nomad/fsfile.h>
+#include <nomad/proto/fs.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,11 +26,12 @@
 /* This program's own windows (below libc's 0x7D00_0000_0000). */
 #define FB_VA UINT64_C(0x610000000000)
 #define SESSION_VA UINT64_C(0x620000000000) /* rings, 2 pages each */
-#define PM_SESSION_VA (SESSION_VA + 0x30000) /* kill's short session */
+#define PM_SESSION_VA (SESSION_VA + 0x30000) /* srv-exec: the shell's launch, wait, stop */
 #define RING_VA UINT64_C(0x621000000000)
 #define SAS_RING_VA (RING_VA + 0x10000)
 #define SCRATCH_VA UINT64_C(0x622000000000)
 #define LOG_VA UINT64_C(0x623000000000)
+#define USER_FS_VA UINT64_C(0x626000000000) /* the user's file session (64 KiB windows) */
 
 #define ROLE_OWNER NM_TAG('i', 'o', 'w', 'n')
 #define ROLE_ADMIN NM_TAG('i', 'a', 'd', 'm')
@@ -323,12 +322,10 @@ static void forget_keys(struct keyboard *kbd) {
     kbd->del = false;
 }
 
-extern int64_t nomad_spawn_terminal(const char *path, char *const argv[], const char *const envp[], uint64_t sender);
-extern int64_t nomad_spawn_pad(const char *path, char *const argv[], const char *const envp[], uint64_t sender);
-extern int nomad_set_fs_session(uint64_t fs_cap);
-/* libposix's event-loop waits: a live child arms a wake on the handle. */
-extern int64_t nomad_waitpid_arm(int64_t pid, int *status);
-extern int64_t nomad_wait_handle(void);
+/* The user's file session after LOGON: the shell's image is opened in
+ * it, and the shell runs in it. */
+static struct nm_fs user_fs;
+static uint64_t user_fs_door = NM_VOID_CAP;
 
 /* Each console session (a terminal or a pad) gets its own badge. */
 static uint64_t session_badge;
@@ -370,6 +367,8 @@ struct shell {
     struct session st[SESSIONS_MAX];
     int depth;
     int64_t nsh_pid;
+    struct nm_pm pm; /* srv-exec: the shell's launch, wait and stop */
+    bool pm_up;
     /* The input line the top session's question gets. */
     char line[NM_PAD_ANSWER_MAX + 1];
     size_t len;
@@ -400,12 +399,17 @@ static void shell_header(struct shell *s) {
 /* The session ends under a running program: the shell goes first (its
  * children go with the account's session: srv-exec stops every program
  * of a session srv-auth ended). */
-static void check_session(struct shell *s, int64_t pid) {
+static void stop_shell(struct shell *s) {
+    uint64_t out[2];
+    if (s->pm_up && s->nsh_pid > 0)
+        (void)nm_pm_call(&s->pm, NM_PM_OP_KILL, (uint64_t)s->nsh_pid, 0, out);
+}
+
+static void check_session(struct shell *s) {
     if (s->logoff || !session_ended(s->kbd))
         return;
     s->logoff = s->ended = true;
-    if (pid > 0)
-        (void)kill((pid_t)pid, SIGKILL);
+    stop_shell(s);
 }
 
 /* The input panel while a program other than the shell is in front: who
@@ -567,37 +571,138 @@ static void show_top(struct shell *s) {
     }
 }
 
-/* Starts the shell in session 0: as the user (the console's file session
- * is the user's now), with what the account does not hold withheld. */
+static bool blob_put(char *blob, size_t *at, size_t cap, const char *word) {
+    size_t n = strlen(word) + 1;
+    if (*at + n > cap)
+        return false;
+    memcpy(blob + *at, word, n);
+    *at += n;
+    return true;
+}
+
+/* The birth blob srv-exec bakes: argv, envp, an empty fd section. */
+static size_t birth_blob(char *blob, size_t cap, char *const argv[], const char *const envp[]) {
+    size_t at = 0;
+    for (int i = 0; argv[i]; i++)
+        if (!blob_put(blob, &at, cap, argv[i]))
+            return 0;
+    if (!blob_put(blob, &at, cap, ""))
+        return 0;
+    for (int i = 0; envp[i]; i++)
+        if (!blob_put(blob, &at, cap, envp[i]))
+            return 0;
+    if (!blob_put(blob, &at, cap, "") || !blob_put(blob, &at, cap, ""))
+        return 0;
+    return at;
+}
+
+static bool user_dir(const char *path) {
+    uint64_t h;
+    if (nm_fs_open(&user_fs, nullptr, path, strlen(path), &h) != NM_FS_OK)
+        return false;
+    unsigned kind = 0;
+    bool dir = nm_fs_kind(&user_fs, h, &kind) == NM_FS_OK && kind == NM_FS_KIND_DIR;
+    nm_fs_close(&user_fs, h);
+    return dir;
+}
+
+/* srv-exec's LAUNCH_PAD for the shell: the image (and the manifest
+ * beside it in a boot pack) opened in the user's file session, that
+ * session and a purse of this console's pool conveyed, the pad sender.
+ * The pid, or a negative PM status. */
+static int64_t launch_shell(struct shell *s, const char *blob, size_t len, int64_t sender) {
+    uint64_t image, sidecar, out[2];
+    if (nm_fs_open(&user_fs, nullptr, NSH_PATH, strlen(NSH_PATH), &image) != NM_FS_OK)
+        return -3; /* PM_E_BAD_HANDLE */
+    if (nm_fs_open(&user_fs, nullptr, NSH_PATH ".mf", strlen(NSH_PATH ".mf"), &sidecar) != NM_FS_OK)
+        sidecar = image;
+    int64_t result = -7; /* PM_E_RESOURCES */
+    const struct nm_entry *pool = nm_tranche_find(NM_ROLE_POOL, 0, 0);
+    int64_t fs = nomad_cap_mint(user_fs_door, NOMAD_CAP_REF, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, 0);
+    int64_t purse = pool ? nomad_cap_mint(pool->handle, NOMAD_CAP_REF,
+                                          NOMAD_RIGHT_ALLOC | NOMAD_RIGHT_MINT | NOMAD_RIGHT_TRANSFER, 0)
+                         : -1;
+    if (fs < 0 || purse < 0)
+        goto done;
+    for (size_t at = 0; at < len; at += 16) {
+        uint64_t w[2] = {0, 0};
+        memcpy(w, blob + at, len - at < 16 ? len - at : 16);
+        int64_t st = nm_pm_call(&s->pm, NM_PM_OP_ARGV, w[0], w[1], out);
+        if (st != 0) {
+            result = st > 0 ? -st : -7;
+            goto done;
+        }
+    }
+    const uint64_t caps[4] = {(uint64_t)fs, (uint64_t)purse, (uint64_t)sender, NM_VOID_CAP};
+    uint64_t proc = NM_VOID_CAP;
+    int64_t st = nm_pm_call_caps(&s->pm, NM_PM_OP_LAUNCH_PAD, image, sidecar, caps, out, &proc);
+    fs = purse = -1; /* conveyed: spent whatever the answer */
+    if (proc != NM_VOID_CAP)
+        (void)nomad_cap_destroy(proc);
+    result = st == 0 ? (int64_t)out[0] : st > 0 ? -st : -7;
+done:
+    if (fs >= 0)
+        (void)nomad_cap_destroy((uint64_t)fs);
+    if (purse >= 0)
+        (void)nomad_cap_destroy((uint64_t)purse);
+    if (sidecar != image)
+        nm_fs_close(&user_fs, sidecar);
+    nm_fs_close(&user_fs, image);
+    return result;
+}
+
+/* Starts the shell in session 0: as the user (in the user's file
+ * session), with what the account does not hold withheld. */
 static int64_t start_shell(struct shell *s) {
     struct session *e = &s->st[0];
     *e = (struct session){0};
     strcpy(e->name, "nsh");
-    if (!open_pad(s, e, 0))
-        return -12;
+    if (!s->pm_up || !open_pad(s, e, 0))
+        return -7;
     s->depth = 1;
     int64_t sender = lw_padhost_sender(e->pad);
     if (sender < 0)
-        return -12;
+        return -7;
     uint64_t rights = 0;
     if (auth_call(s->kbd->auth, NM_AUTH_OP_SESSION_LIVE, s->kbd->session_id, NM_VOID_CAP, &rights) != 0)
         rights = 0;
-    uint64_t withheld = NSH_RIGHTS & ~rights;
-    struct nm_pm pm;
-    if (withheld && nm_pm_open(&pm, PM_SESSION_VA) == 0) {
-        uint64_t out[2];
-        (void)nm_pm_call(&pm, NM_PM_OP_NARROW, withheld, 0, out);
-        nm_pm_close(&pm);
+    uint64_t withheld = NSH_RIGHTS & ~rights, out[2];
+    if (withheld && nm_pm_call(&s->pm, NM_PM_OP_NARROW, withheld, 0, out) != 0) {
+        (void)nomad_cap_destroy((uint64_t)sender);
+        return -2; /* PM_E_NO_AUTHORITY: never wider than the account */
     }
-    char user[LW_LOGIN_MAX + 8], home[LW_LOGIN_MAX + 16];
+    char user[LW_LOGIN_MAX + 8], home[LW_LOGIN_MAX + 16], dir[LW_LOGIN_MAX + 8];
     snprintf(user, sizeof user, "USER=%s", s->user);
-    char dir[LW_LOGIN_MAX + 8];
     snprintf(dir, sizeof dir, "/home/%s", s->user);
-    struct stat st;
-    snprintf(home, sizeof home, "HOME=%s", stat(dir, &st) == 0 && S_ISDIR(st.st_mode) ? dir : "/tmp");
+    snprintf(home, sizeof home, "HOME=%s", user_dir(dir) ? dir : "/tmp");
     const char *env[] = {user, home, "PWD=/", nullptr};
     char *argv[] = {"nsh", "-l", nullptr};
-    return nomad_spawn_pad(NSH_PATH, argv, env, (uint64_t)sender);
+    static char blob[1024];
+    size_t len = birth_blob(blob, sizeof blob, argv, env);
+    if (len == 0) {
+        (void)nomad_cap_destroy((uint64_t)sender);
+        return -11; /* PM_E_ARGS */
+    }
+    return launch_shell(s, blob, len, sender);
+}
+
+/* Whether the shell is gone. The first look parks a wake on the
+ * console's own handle: srv-exec rings it at the death. */
+static bool shell_gone(struct shell *s, bool *parked) {
+    uint64_t caps[4] = {NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP}, out[2];
+    uint64_t flags = NM_PM_WAIT_NOHANG;
+    if (!*parked) {
+        int64_t ref = nomad_cap_mint(s->kbd->waiter.sync, NOMAD_CAP_OWNED,
+                                     NOMAD_RIGHT_SIGNAL | NOMAD_RIGHT_TRANSFER, 0);
+        if (ref >= 0) {
+            caps[0] = (uint64_t)ref;
+            flags = NM_PM_WAIT_PARK;
+            *parked = true;
+        }
+    }
+    if (nm_pm_call_caps(&s->pm, NM_PM_OP_WAIT, (uint64_t)s->nsh_pid, flags, caps, out, nullptr) != 0)
+        return true; /* no such program: it is gone */
+    return out[0] != 0;
 }
 
 /* Keep the shell pixels private until this account proves its password. */
@@ -624,7 +729,7 @@ static void lock_screen(struct shell *s) {
         present(s->sc, 0, back->height);
         struct key_event keys[2 * KEY_BATCH];
         size_t count = poll_keys(s->kbd, keys);
-        check_session(s, 0);
+        check_session(s);
         if (!count && !s->logoff)
             wait_events(s->kbd, IDLE_MS);
         for (size_t i = 0; i < count && !resume && !s->logoff; ++i) {
@@ -756,6 +861,7 @@ static void session_keys(struct shell *s, struct key_event *ev, size_t n) {
 static bool run_shell(struct screen *sc, struct keyboard *kbd, const char *user) {
     static struct shell s;
     s = (struct shell){.sc = sc, .user = user, .kbd = kbd, .nsh_pid = -1};
+    s.pm_up = nm_pm_open(&s.pm, PM_SESSION_VA) == 0;
     gfx_fill(&sc->back, (struct gfx_rect){0, 0, sc->back.width, sc->back.height}, 0x000000);
     struct lw_clock c;
     now(&c);
@@ -784,7 +890,7 @@ static bool run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
     s.panel_dirty = true;
 
     int last_min = c.min;
-    int status = 0;
+    bool parked = false;
     struct key_event ev[2 * KEY_BATCH];
     while (!s.logoff) {
         /* The sessions' words: records, questions, children. */
@@ -820,8 +926,8 @@ static bool run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
 
         size_t n = poll_keys(kbd, ev);
         session_keys(&s, ev, n);
-        check_session(&s, s.nsh_pid);
-        if (s.nsh_pid < 0 || nomad_waitpid_arm(s.nsh_pid, &status) != 0)
+        check_session(&s);
+        if (s.nsh_pid < 0 || shell_gone(&s, &parked))
             break; /* the shell ended: the session ends with it */
         if (n == 0) {
             wait_events(kbd, t->term ? lw_terminal_next_ms(t->term) : IDLE_MS);
@@ -835,8 +941,8 @@ static bool run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
             }
         }
     }
-    if (s.nsh_pid > 0 && s.logoff)
-        (void)kill((pid_t)s.nsh_pid, SIGKILL);
+    if (s.logoff)
+        stop_shell(&s);
     if (s.nsh_pid < 0 && !s.logoff) {
         /* No shell: the message stays until a key. */
         for (bool held = true; held && !s.logoff;) {
@@ -848,6 +954,8 @@ static bool run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
         }
     }
     pop_to(&s, 0);
+    if (s.pm_up)
+        nm_pm_close(&s.pm);
     sc->back.base = s.shell_pixels;
     free(s.term_pixels);
     free(work);
@@ -933,7 +1041,9 @@ static bool log_on(struct screen *sc, struct keyboard *kbd, struct lw_login *log
         if (kbd->accounts)
             (void)nm_drain(kbd->accounts);
         kbd->session_id = session;
-        if (fs_cap == NM_VOID_CAP || nomad_set_fs_session(fs_cap) != 0 ||
+        user_fs_door = fs_cap;
+        bool fs_up = fs_cap != NM_VOID_CAP && nm_fs_connect_door(&user_fs, fs_cap, USER_FS_VA) == 0;
+        if (!fs_up ||
             auth_call(auth, NM_AUTH_OP_SESSION_LIVE, session, NM_VOID_CAP, nullptr) != 0) {
             nm_log("lwsyslogin: no file session for the user");
             snprintf(login->msg, sizeof login->msg, "the file system is not ready for this account, try again");
@@ -941,7 +1051,10 @@ static bool log_on(struct screen *sc, struct keyboard *kbd, struct lw_login *log
             ended = run_shell(sc, kbd, user);
             ran = true;
         }
-        (void)nomad_set_fs_session(0);
+        if (fs_up)
+            nm_fs_disconnect(&user_fs);
+        user_fs = (struct nm_fs){0};
+        user_fs_door = NM_VOID_CAP;
         (void)auth_call(auth, NM_AUTH_OP_LOGOFF, session, NM_VOID_CAP, nullptr);
     }
     if (fs_cap != NM_VOID_CAP)
@@ -988,12 +1101,8 @@ int main(void) {
     const struct nm_entry *sas = nm_tranche_find(NM_ROLE_SERVICE, NM_INPUT_ROLE_SAS, 0);
     if (!sas || nm_seat_subscribe(&kbd.sas, sas->handle, SESSION_VA + 0x20000, SAS_RING_VA) != 0)
         die("lwsyslogin: no SAS subscription");
-    /* One handle for everything: libposix's own wake handle when it has
-     * one (armed child waits ring it), else a fresh one. */
-    int64_t wake = nomad_wait_handle();
-    if (wake >= 0)
-        kbd.waiter.sync = (uint64_t)wake;
-    else if (nm_waiter_init(&kbd.waiter) != 0)
+    /* One handle for everything: keys, sessions, the shell's death. */
+    if (nm_waiter_init(&kbd.waiter) != 0)
         die("lwsyslogin: no sleep handle");
     if (nm_seat_wake(&kbd.owner, &kbd.waiter, WAKE_KEYS) != 0 || nm_seat_wake(&kbd.sas, &kbd.waiter, WAKE_SAS) != 0)
         nm_log("lwsyslogin: no input wake lane, keys wait for the idle tick");
@@ -1003,8 +1112,13 @@ int main(void) {
         die("lwsyslogin: no auth session");
     watch_accounts(&kbd, &auth);
     nm_log("lwsyslogin: seat0 + auth up");
-    (void)mkdir("/tmp/nethack", 0700);
-    (void)mkdir("/tmp/nethack/save", 0700);
+    /* NetHack's playground (the port's own place, made by the system). */
+    static struct nm_fs fs;
+    if (nm_fs_connect(&fs, USER_FS_VA) == 0) {
+        (void)nm_fs_mkdir(&fs, "/tmp", "nethack", 0700);
+        (void)nm_fs_mkdir(&fs, "/tmp/nethack", "save", 0700);
+        nm_fs_disconnect(&fs);
+    }
 
     lw_keys_init(&kbd.keys);
     int last_min = c.min;

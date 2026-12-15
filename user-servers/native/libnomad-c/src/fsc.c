@@ -21,12 +21,18 @@ int nm_fs_connect(struct nm_fs *fs, uint64_t va) {
     }
     if (!entry)
         return -1;
+    return nm_fs_connect_door(fs, entry->handle, va);
+}
+
+int nm_fs_connect_door(struct nm_fs *fs, uint64_t door, uint64_t va) {
+    if (door == 0 || door == NM_VOID_CAP)
+        return -1;
     fs->va = va;
     int64_t frame = nm_frame_alloc(0);
     if (frame < 0)
         return -1;
     if (nm_map((uint64_t)frame, 1, SCRATCH_VA(fs), NOMAD_MAP_CACHE_DEFAULT) >= 0) {
-        if (nm_session_open(&fs->session, entry->handle, va) == 0) {
+        if (nm_session_open(&fs->session, door, va) == 0) {
             fs->frame = (uint64_t)frame;
             fs->page = (unsigned char *)(uintptr_t)SCRATCH_VA(fs);
             fs->data_len = 0;
@@ -115,6 +121,31 @@ void nm_fs_bind_data(struct nm_fs *fs) {
 
 void nm_fs_close(struct nm_fs *fs, uint64_t handle) {
     (void)nm_fs_request(fs, NM_FS_OP_CLOSE, handle, 0, false, nullptr, nullptr);
+}
+
+/* SETATTR's record: mode, uid, gid (each u64, all-ones: unchanged). */
+#define ATTR_UNSET UINT64_MAX
+#define OP_SETATTR UINT64_C(164)
+
+uint64_t nm_fs_mkdir(struct nm_fs *fs, const char *dir, const char *name, unsigned mode) {
+    size_t n = strlen(name);
+    if (n == 0 || n >= PAGE || strchr(name, '/'))
+        return NM_FS_E_BAD_PATH;
+    uint64_t parent, result[2];
+    uint64_t status = nm_fs_open(fs, nullptr, dir, strlen(dir), &parent);
+    if (status != NM_FS_OK)
+        return status;
+    memcpy(fs->page, name, n + 1);
+    status = nm_fs_request(fs, NM_FS_OP_CREATE, parent, NM_FS_KIND_DIR, true, result, nullptr);
+    nm_fs_close(fs, parent);
+    if (status != NM_FS_OK)
+        return status;
+    /* Born 0777; the mode narrows it (an older server ignores it). */
+    const uint64_t attrs[3] = {mode & 07777u, ATTR_UNSET, ATTR_UNSET};
+    memcpy(fs->page, attrs, sizeof attrs);
+    (void)nm_fs_request(fs, OP_SETATTR, result[0], 0, true, nullptr, nullptr);
+    nm_fs_close(fs, result[0]);
+    return NM_FS_OK;
 }
 
 /* Folds ".", ".." and repeated '/' of an absolute path in place; ".."
