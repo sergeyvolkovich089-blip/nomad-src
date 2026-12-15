@@ -7,4 +7,6 @@ char ***__nomad_environ_slot(void);
 int setenv(const char *name, const char *value, int overwrite);
 int unsetenv(const char *name);
 int putenv(char *word);
+int posix_memalign(void **out, size_t alignment, size_t size);
+const char *getprogname(void);
 #endif

@@ -23,7 +23,7 @@ commands = [
 ]
 
 # user-servers/ports/<name>/recipe.toml
-ports = ["nethack", "lynx", "jove"]
+ports = ["nethack", "lynx", "jove", "gnu-hello"]
 
 [facts]
 auth = ["user-servers/tools/stand-facts/auth-console.txt"]

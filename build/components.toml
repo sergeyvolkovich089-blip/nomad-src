@@ -74,6 +74,13 @@ link = ["--posix"]
 grants = ["fs"]
 parts = [{ flavor = "smoke-posix", sources = ["libc/tests/posix-smoke.c"] }]
 
+[program.posix-root-smoke]
+link = ["--posix-shared"]
+libs = ["libposix.so"]
+grants = ["fs"]
+posix_root = true
+parts = [{ flavor = "smoke-posix", sources = ["libc/tests/posix-root-smoke.c"] }]
+
 [program.zig-smoke]
 zig = "tools/toolchain/zig/smoke.zig"
 

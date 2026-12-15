@@ -120,6 +120,10 @@ private:
   bool eof;
   bool err;
 
+  size_t read_ahead_unlocked() const {
+    return prev_op == FileOp::WRITE ? 0 : read_limit - pos;
+  }
+
   // This is a convenience RAII class to lock and unlock file objects.
   class FileLock {
     File *file;
@@ -195,6 +199,43 @@ public:
   }
 
   int flush_unlocked();
+
+  // Stream extensions used by the POSIX layer.
+  size_t pending_output() {
+    FileLock lock(this);
+    return prev_op == FileOp::WRITE ? pos : 0;
+  }
+
+  bool reading() {
+    FileLock lock(this);
+    return !write_allowed() || prev_op == FileOp::READ || read_ahead_unlocked() != 0;
+  }
+
+  void purge() {
+    FileLock lock(this);
+    read_limit = pos = 0;
+  }
+
+  size_t read_ahead() {
+    FileLock lock(this);
+    return read_ahead_unlocked();
+  }
+
+  // The caller must exclude concurrent operations while using this pointer.
+  const char *read_pointer(size_t *size) {
+    *size = read_ahead_unlocked();
+    return *size == 0 ? nullptr : reinterpret_cast<const char *>(buf + pos);
+  }
+
+  void advance_read_pointer(size_t count) {
+    if (count <= read_ahead_unlocked())
+      pos += count;
+  }
+
+  void set_error() {
+    FileLock lock(this);
+    err = true;
+  }
 
   // Returns EOF on error and keeps the file unchanged.
   int ungetc_unlocked(int c);

@@ -70,11 +70,12 @@ fn valid_cap(cap: u64) -> bool {
     cap != 0 && cap != nomad::wire::VOID_CAP
 }
 
-fn fs_call(session: &mut ClientSession, op: u64, handle: u64) -> Result<fs::Reply, SharedError> {
+fn fs_call(session: &mut ClientSession, op: u64, handle: u64, arg: u64) -> Result<fs::Reply, SharedError> {
     let mut msg = nomad::MsgRegs::ZEROED;
     msg.r[1] = op;
     msg.r[2] = 1;
     msg.r[3] = handle;
+    msg.r[4] = arg;
     let void = CapHandle(nomad::wire::VOID_CAP as usize);
     let mut caps = [void; 4];
     let status = session
@@ -112,12 +113,13 @@ pub unsafe fn prepare(
     scratch: usize,
     bytes: &[u8],
     bias: u64,
+    posix_root: bool,
 ) -> Result<Entry, SharedError> {
     let len = bytes.len() as u64;
     if !(1..=START_IMAGE_LIMIT).contains(&len) {
         return Err(SharedError::Bounds);
     }
-    let snapshot = fs_call(session, fs::FS_OP_IMAGE_WINDOW, file)?;
+    let snapshot = fs_call(session, fs::FS_OP_IMAGE_WINDOW, file, 0)?;
     if !valid_cap(snapshot.window_cap) {
         return Err(SharedError::Io);
     }
@@ -172,7 +174,8 @@ pub unsafe fn prepare(
     })();
     let _ = nomad::cap::cap_destroy(cap);
     let pages = result?;
-    let child_fs = fs_call(session, fs::FS_OP_CLONE_READ_SESSION, 0)?.window_cap;
+    let flags = if posix_root { fs::FS_CLONE_POSIX } else { 0 };
+    let child_fs = fs_call(session, fs::FS_OP_CLONE_READ_SESSION, 0, flags)?.window_cap;
     if !valid_cap(child_fs) {
         return Err(SharedError::Io);
     }

@@ -17,6 +17,7 @@
 #define O_NOFOLLOW 0400000
 #define O_CLOEXEC 02000000
 #define O_BINARY 0
+#define O_TEXT 0
 
 #define F_DUPFD 0
 #define F_GETFD 1

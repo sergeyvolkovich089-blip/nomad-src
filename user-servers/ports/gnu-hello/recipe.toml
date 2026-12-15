@@ -1,0 +1,32 @@
+version = "2.10"
+prefix = "system/posix/bin"
+posix_root = true
+grants = ["fs"]
+files = ["hello", "hello-COPYING"]
+tools = ["make", "ar", "ranlib", "patch", "nm"]
+
+[[source]]
+dir = "hello"
+url = ["https://ftp.gnu.org/gnu/hello/hello-2.10.tar.gz"]
+sha256 = "31e066137a962676e89f69d1b65382de95a7ef7d914b8cb956f41ea72e0f516b"
+
+[[prepare]]
+in = "hello"
+patch = "nomad.patch"
+
+[[prepare]]
+in = "hello"
+run = '''
+./configure --build=x86_64-pc-linux-gnu --host=x86_64-unknown-elf \
+    --prefix=/ --disable-nls
+'''
+
+[[build]]
+in = "hello"
+run = '''
+make clean
+printf '%s\n' 'nomad-headers: $(BUILT_SOURCES)' | make -j"$JOBS" -f Makefile -f - nomad-headers
+make -j"$JOBS" hello LDFLAGS=-Wl,--posix-shared
+cp hello "$DEST/hello"
+cp COPYING "$DEST/hello-COPYING"
+'''

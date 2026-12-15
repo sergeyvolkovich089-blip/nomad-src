@@ -20,8 +20,11 @@ def main():
     args = sys.argv[2:]
     # --posix: the POSIX world (libposix's headers ahead of libc's, and
     # libposix.a in place of libmalloc.a, which it contains).
-    posix = "--posix" in args
-    args = [arg for arg in args if arg != "--posix"]
+    posix_shared = "--posix-shared" in args
+    if posix_shared and subcmd != "link":
+        sys.exit("nomad-clang: --posix-shared is a link flag")
+    posix = "--posix" in args or posix_shared
+    args = [arg for arg in args if arg not in ("--posix", "--posix-shared")]
     if subcmd == "compile":
         if not (sdk / "include/nomad.h").is_file():
             sys.exit(f"Nomad SDK headers missing in {sdk}; run python3 scripts/build.py sdk")
@@ -76,14 +79,29 @@ def main():
             if not path.is_file():
                 sys.exit(f"Nomad SDK input missing at {path}; run python3 scripts/build.py sdk")
         crt, libc, malloc = map(str, inputs)
-        dynamic = "--dynamic" in args
+        dynamic = "--dynamic" in args or posix_shared
         args = [arg for arg in args if arg != "--dynamic"]
+        posix_dso = []
+        if posix_shared:
+            shared = lib / "libposix.so"
+            if not shared.is_file():
+                sys.exit(f"Nomad SDK input missing at {shared}; run python3 scripts/build.py sdk")
+            # The executable contains the bootstrap, Rust POSIX state and libc.
+            # Export just the symbols the shared POSIX C interface imports.
+            symbols = subprocess.check_output(
+                ["nm", "-D", "-u", "--format=posix", str(shared)], text=True,
+            )
+            for line in symbols.splitlines():
+                name, kind, *_ = line.split()
+                if kind == "U":
+                    posix_dso.extend((f"--undefined={name}", f"--export-dynamic-symbol={name}"))
+            posix_dso.extend(("--no-as-needed", str(shared), "--as-needed"))
         command = [
             zig, "ld.lld", *([] if dynamic else ["-static"]), "-pie",
             "--no-dynamic-linker", "-e", "_start",
             "-z", "max-page-size=4096", "-z", "noexecstack", "--gc-sections",
             "-z", "separate-code", "-z", "now", "-z", "relro",
-            crt, *args, libc, malloc,
+            crt, *args, *posix_dso, libc, malloc,
         ]
     os.execvp(zig, command)
 

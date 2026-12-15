@@ -1002,7 +1002,7 @@ impl LaunchSeam for RealSeam {
         }
     }
 
-    fn fs_clone_session(&mut self, fs_cap: u64, handles: u32) -> Result<Option<(u64, u64)>, u64> {
+    fn fs_clone_session(&mut self, fs_cap: u64, handles: u32, posix_root: bool) -> Result<Option<(u64, u64)>, u64> {
         let mut conn = ReadConn::open(fs_cap, self.as_cap, self.ring_va + 0x2000).ok_or(0x1F2u64)?;
         let void = CapHandle(VOID_CAP as usize);
         let mut msg = nomad::MsgRegs::ZEROED;
@@ -1010,6 +1010,9 @@ impl LaunchSeam for RealSeam {
         msg.r[2] = 1;
         // The handle word: the clone's quota (0 = the launcher's own).
         msg.r[3] = u64::from(handles);
+        if posix_root {
+            msg.r[4] = fs::FS_CLONE_POSIX;
+        }
         let mut reply_caps = [void; 4];
         conn.get()
             .call(&mut msg, &[void; 4], &mut reply_caps)
@@ -1183,6 +1186,7 @@ impl LaunchSeam for RealSeam {
         oracle: &dyn GateOracle,
         ask: &GateRequest,
         libs: &[srv_exec::manifest::LibPin],
+        posix_root: bool,
     ) -> Result<(u64, u64, u64, u64), LoadRefusal> {
         // The load's authorities: the group (the child's AS_CREATE)
         // and the armed request (the reads' session and purse).
@@ -1314,7 +1318,7 @@ impl LaunchSeam for RealSeam {
                 let startup = unsafe {
                     libshared::entry::prepare(
                         image.session.get(), image_handle, child, nomad::caps::Cap::from_word(self.as_cap),
-                        LOAD_COPY_WINDOW as usize, bytes, base,
+                        LOAD_COPY_WINDOW as usize, bytes, base, posix_root,
                     )
                 }
                 .map_err(|_| LoadRefusal::Other(linkabi::LINK_E_RESOURCES))?;

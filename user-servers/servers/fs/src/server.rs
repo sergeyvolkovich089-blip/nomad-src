@@ -185,6 +185,7 @@ pub struct Session {
     pub user: String,
     pub rights: u32,
     namespace: Option<Namespace>,
+    posix_root: bool,
     /// The mounts this session made (MOUNT): the only ones its UMOUNT
     /// may remove — a stack per point, the newest first.
     mounted: Vec<MountRecord>,
@@ -938,30 +939,55 @@ impl Vfs {
     /// The child's session: the source's user, rights and namespace
     /// under `target` (never wider than the source).
     /// `handles`: the clone's quota — `0` the source's, never more.
+    #[cfg(test)]
     pub(crate) fn clone_session(&mut self, source: u64, target: u64, handles: u64) -> Result<(), u64> {
+        self.clone_view(source, target, handles, false, false)
+    }
+
+    pub(crate) fn clone_view(
+        &mut self, source: u64, target: u64, handles: u64, read_only: bool, posix: bool,
+    ) -> Result<(), u64> {
         let session = self.session(source)?;
-        let (user, rights, namespace) = (session.user.clone(), session.rights, session.namespace.clone());
+        if (read_only || posix) && session.rights & R_READ == 0 {
+            return Err(FS_E_PERM);
+        }
+        let user = session.user.clone();
+        let rights = if read_only { R_READ } else { session.rights };
+        let namespace = if posix && !session.posix_root {
+            Some(self.posix_namespace(source)?)
+        } else {
+            session.namespace.clone()
+        };
+        let posix_root = posix || session.posix_root;
         let (labels, uid, id) = (session.labels.clone(), session.uid, session.auth_session);
         let quota = clone_quota(session.handles_max, handles);
         self.register_with(target, &user, rights, namespace, quota, false);
         let clone = self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?;
         (clone.labels, clone.uid, clone.auth_session) = (labels, uid, id);
+        clone.posix_root = posix_root;
         Ok(())
     }
 
-    pub(crate) fn clone_read_session(&mut self, source: u64, target: u64) -> Result<(), u64> {
-        let session = self.session(source)?;
-        if session.rights & R_READ == 0 {
-            return Err(FS_E_PERM);
+    fn posix_namespace(&self, source: u64) -> Result<Namespace, u64> {
+        let inherited = self.namespace(source)?;
+        let mut namespace = Namespace::new();
+        for (path, target) in [("/system/posix", "/"), ("/home", "/home")] {
+            let (binding, rest) = inherited.resolve(path).ok_or(FS_E_NOT_FOUND)?;
+            let node = self.walk_visible(source, binding.backend, &binding.root, &rest, true)?;
+            Self::require_directory(self.backends[binding.backend].as_ref(), node, true)?;
+            namespace.bind(target, &join_rest(&binding.root, &rest), binding.backend);
+            // Match the component boundary so e.g. /home-old stays outside.
+            let prefix = format!("{path}/");
+            for mount in inherited.bindings() {
+                if let Some(relative) = mount.prefix.strip_prefix(&prefix) {
+                    if target == "/" && (relative == "home" || relative.starts_with("home/")) {
+                        continue;
+                    }
+                    namespace.bind(&join_path(target, relative), &mount.root, mount.backend);
+                }
+            }
         }
-        let user = session.user.clone();
-        let namespace = session.namespace.clone();
-        let (labels, uid, id) = (session.labels.clone(), session.uid, session.auth_session);
-        let quota = session.handles_max;
-        self.register_with(target, &user, R_READ, namespace, quota, false);
-        let clone = self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?;
-        (clone.labels, clone.uid, clone.auth_session) = (labels, uid, id);
-        Ok(())
+        Ok(namespace)
     }
 
     /// Grants a session visibility labels (srv-fs's policy: the
@@ -1125,6 +1151,7 @@ impl Vfs {
                 user: String::from(user),
                 rights,
                 namespace,
+                posix_root: false,
                 mounted: Vec::new(),
                 labels: Vec::new(),
                 next_handle: 1,
@@ -3073,6 +3100,45 @@ mod tests {
         assert_eq!(v.open(9, "/9p:[::1]:564/notes"), Err(FS_E_NOT_FOUND));
         assert_eq!(v.open(8, "/9p:[::1]:0/notes"), Err(FS_E_NOT_FOUND));
         assert_eq!(v.open(8, "/9p:[::1]:564/../notes"), Err(FS_E_BAD_PATH));
+    }
+
+    #[test]
+    fn posix_clone_scopes_the_root_and_preserves_home_and_login() {
+        let mut v = vfs();
+        v.seed("/system/posix/bin/hello", b"hello", 0).unwrap();
+        v.seed("/system/secret", b"secret", 0).unwrap();
+        v.seed("/system/posix/home/covered", b"covered", 0).unwrap();
+        v.seed("/home/alice/notes", b"alice", 0).unwrap();
+        v.seed("/home/bob/notes", b"bob", 0).unwrap();
+        v.register_session(7, "system", R_ALL);
+        v.grant_labels(7, &["u1001"]).unwrap();
+        let bob = v.open(7, "/home/bob").unwrap().0;
+        v.xattr_set(7, bob, LABEL_FORK, b"u1001", 0, 0).unwrap();
+        v.user_session(8, 1000, 42).unwrap();
+
+        v.clone_view(8, 9, 32, false, true).unwrap();
+        assert_eq!(v.session_uid(9), Ok(Some(1000)));
+        assert_eq!(v.auth_session(9), Ok(42));
+        assert_eq!(v.session_limits(9).unwrap().0, 32);
+        assert_eq!(v.open(9, "/bin/hello").unwrap().2, 5);
+        assert_eq!(v.open(9, "/system/secret"), Err(FS_E_NOT_FOUND));
+        assert_eq!(v.open(9, "/home/covered"), Err(FS_E_NOT_FOUND));
+        assert_eq!(v.open(9, "/home/bob/notes"), Err(FS_E_NOT_FOUND));
+        let notes = v.open(9, "/home/alice/notes").unwrap().0;
+        v.write(9, notes, 5, b"!", 0).unwrap();
+        assert_eq!(v.open(8, "/home/alice/notes").unwrap().2, 6);
+
+        v.clone_view(9, 10, 0, true, true).unwrap();
+        let notes = v.open(10, "/home/alice/notes").unwrap().0;
+        assert_eq!(v.write(10, notes, 0, b"?", 0), Err(FS_E_PERM));
+        assert_eq!(v.open(10, "/bin/hello").unwrap().2, 5);
+        v.clone_session(9, 11, 0).unwrap();
+        assert_eq!(v.open(11, "/bin/hello").unwrap().2, 5);
+        assert_eq!(v.open(11, "/system/secret"), Err(FS_E_NOT_FOUND));
+
+        v.register_scoped_session(12, "alice", R_ALL, "/home/alice").unwrap();
+        assert_eq!(v.clone_view(12, 13, 0, false, true), Err(FS_E_NOT_FOUND));
+        assert!(!v.has_session(13));
     }
 
     fn labels_hide_entries_from_sessions_without_the_label(native: bool) {

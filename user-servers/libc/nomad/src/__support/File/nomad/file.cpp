@@ -51,11 +51,15 @@ NomadFile *as_nomad(File *f) { return reinterpret_cast<NomadFile *>(f); }
 // these; without it they stay on the kernel log (stdin empty). The
 // stream's handle is the descriptor. They return the byte count, or
 // -1 with the error in *err.
-extern "C" [[gnu::weak]] long __nomad_stdio_write(int fd, const void *data, size_t size, int *err);
-extern "C" [[gnu::weak]] long __nomad_stdio_read(int fd, void *buf, size_t size, int *err);
+extern "C" [[gnu::weak, gnu::visibility("default")]]
+long __nomad_stdio_write(int fd, const void *data, size_t size, int *err);
+extern "C" [[gnu::weak, gnu::visibility("default")]]
+long __nomad_stdio_read(int fd, void *buf, size_t size, int *err);
 // The same seam for streams over any descriptor (__nomad_stdio_fdopen).
-extern "C" [[gnu::weak]] long __nomad_stdio_seek(int fd, long offset, int whence, int *err);
-extern "C" [[gnu::weak]] int __nomad_stdio_close(int fd);
+extern "C" [[gnu::weak, gnu::visibility("default")]]
+long __nomad_stdio_seek(int fd, long offset, int whence, int *err);
+extern "C" [[gnu::weak, gnu::visibility("default")]]
+int __nomad_stdio_close(int fd);
 
 FileIOResult nomad_file_write(File *f, const void *data, size_t size) {
   NomadFile *nf = as_nomad(f);
@@ -249,6 +253,34 @@ FILE *__nomad_stdio_fdopen(int fd, const char *mode, int *err) {
 
 int __nomad_stdio_fileno(FILE *f) {
   return LIBC_NAMESPACE::get_fileno(reinterpret_cast<LIBC_NAMESPACE::File *>(f));
+}
+
+size_t __fpending(FILE *stream) {
+  return reinterpret_cast<LIBC_NAMESPACE::File *>(stream)->pending_output();
+}
+
+int __freading(FILE *stream) {
+  return reinterpret_cast<LIBC_NAMESPACE::File *>(stream)->reading();
+}
+
+void __fpurge(FILE *stream) {
+  reinterpret_cast<LIBC_NAMESPACE::File *>(stream)->purge();
+}
+
+size_t __freadahead(FILE *stream) {
+  return reinterpret_cast<LIBC_NAMESPACE::File *>(stream)->read_ahead();
+}
+
+const char *__freadptr(FILE *stream, size_t *size) {
+  return reinterpret_cast<LIBC_NAMESPACE::File *>(stream)->read_pointer(size);
+}
+
+void __freadptrinc(FILE *stream, size_t count) {
+  reinterpret_cast<LIBC_NAMESPACE::File *>(stream)->advance_read_pointer(count);
+}
+
+void __fseterr(FILE *stream) {
+  reinterpret_cast<LIBC_NAMESPACE::File *>(stream)->set_error();
 }
 
 void __nomad_stdio_flush_all(void) {

@@ -1,7 +1,7 @@
 /* libposix's POSIX names for C programs: bare-named wrappers over the
  * posix_* exports (libposix/src/real.rs). Each moves libposix's errno
  * into the C errno on failure. What nomad does not have answers ENOSYS
- * (fork, exec, popen) rather than pretending. */
+ * (exec, popen) rather than pretending. */
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -53,6 +53,7 @@ int posix_fstat(int fd, struct stat *st);
 char *posix_getcwd(char *buf, size_t size);
 int posix_isatty(int fd);
 long posix_getpid(void);
+int64_t posix_fork(void);
 int posix_kill(long pid, int sig);
 int posix_fcntl(int fd, int cmd, int arg);
 int posix_ioctl(int fd, long req, void *arg);
@@ -63,6 +64,9 @@ int posix_tcsetattr(int fd, int how, const struct termios *t);
 int posix_clock_gettime(int clock, struct timespec *ts);
 int posix_clock_getres(int clock, struct timespec *ts);
 int posix_nanosleep(const struct timespec *req, struct timespec *rem);
+long posix_sysconf(int name);
+int posix_pipe(int fds[2]);
+const char *__nomad_getprogname(void);
 struct posix_sigaction {
     unsigned long handler;
     unsigned mask;
@@ -153,6 +157,12 @@ FILE *fdopen(int fd, const char *mode) {
         errno = err;
     return f;
 }
+
+static_assert(sizeof(off_t) == sizeof(long));
+int fseeko(FILE *stream, off_t offset, int whence) {
+    return fseek(stream, (long)offset, whence);
+}
+off_t ftello(FILE *stream) { return (off_t)ftell(stream); }
 
 FILE *popen(const char *command, const char *mode) {
     (void)command;
@@ -280,6 +290,19 @@ char *getcwd(char *buf, size_t size) {
 }
 int dup(int fd) { CHECK(posix_dup(fd)); }
 int dup2(int fd, int to) { CHECK(posix_dup2(fd, to)); }
+int pipe(int fds[2]) { CHECK(posix_pipe(fds)); }
+long sysconf(int name) {
+    long value = posix_sysconf(name);
+    if (value < 0) {
+        int error = posix_errno();
+        if (error != 0)
+            errno = error;
+    }
+    return value;
+}
+int getpagesize(void) { return (int)sysconf(_SC_PAGESIZE); }
+int getdtablesize(void) { return (int)sysconf(_SC_OPEN_MAX); }
+const char *getprogname(void) { return __nomad_getprogname(); }
 int isatty(int fd) {
     int r = posix_isatty(fd);
     if (!r) {
@@ -351,7 +374,7 @@ int usleep(unsigned long usec) {
     struct timespec ts = {(time_t)(usec / 1000000), (long)(usec % 1000000) * 1000};
     CHECK(posix_nanosleep(&ts, nullptr));
 }
-pid_t fork(void) { return nosys(); }
+pid_t fork(void) { CHECK(posix_fork()); }
 int execl(const char *path, const char *arg, ...) {
     (void)path;
     (void)arg;

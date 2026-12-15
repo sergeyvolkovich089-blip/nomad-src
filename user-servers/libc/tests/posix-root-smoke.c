@@ -1,0 +1,99 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <nomad.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdio_ext.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int check_posix_sdk(void) {
+    nomad_log("posix-root: SDK declarations");
+    if (getpagesize() != 4096 || getdtablesize() <= 3 ||
+        strcmp(getprogname(), "posix-root-smoke") != 0)
+        return 7;
+    void *aligned = NULL;
+    if (posix_memalign(&aligned, 64, 16) != 0 || aligned == NULL || ((uintptr_t)aligned & 63) != 0)
+        return 8;
+    free(aligned);
+    void *untouched = &aligned;
+    if (posix_memalign(&untouched, 3, 16) != EINVAL || untouched != &aligned)
+        return 8;
+    nomad_log("posix-root: pipe and write buffer");
+    int ends[2];
+    if (pipe(ends) != 0)
+        return 9;
+    if (fcntl(ends[0], F_SETFL, O_NONBLOCK) != 0) {
+        close(ends[0]);
+        close(ends[1]);
+        return 9;
+    }
+    FILE *writer = fdopen(ends[1], "w");
+    char byte;
+    int pipe_ok = writer && fputc('y', writer) == 'y' && __fpending(writer) == 1;
+    if (pipe_ok) {
+        __fpurge(writer);
+        pipe_ok = __fpending(writer) == 0 && fputc('x', writer) == 'x';
+    }
+    int closed = writer ? fclose(writer) : close(ends[1]);
+    pipe_ok = pipe_ok && closed == 0 && read(ends[0], &byte, 1) == 1 && byte == 'x';
+    close(ends[0]);
+    if (!pipe_ok)
+        return 10;
+
+    nomad_log("posix-root: seek and read buffer");
+    int fd = open("/home/posix-root-smoke.txt", O_RDONLY);
+    if (fd < 0)
+        return 11;
+    FILE *stream = fdopen(fd, "r");
+    if (!stream) {
+        close(fd);
+        return 11;
+    }
+    if (!__freading(stream) || fgetc(stream) != 'h' || ftello(stream) != 1)
+        return 12;
+    size_t size;
+    const char *ahead = __freadptr(stream, &size);
+    if (!ahead || size != 4 || __freadahead(stream) != size || *ahead != 'o')
+        return 13;
+    __freadptrinc(stream, 1);
+    if (fgetc(stream) != 'm' || fseeko(stream, 0, SEEK_SET) != 0 || fgetc(stream) != 'h')
+        return 14;
+    __fpurge(stream);
+    __fseterr(stream);
+    if (__freadahead(stream) != 0 || __fpending(stream) != 0 || !ferror(stream))
+        return 15;
+    clearerr(stream);
+    return fclose(stream) == 0 ? 0 : 16;
+}
+
+int main(void) {
+    int home = open("/home/posix-root-smoke.txt", O_RDONLY);
+    if (home < 0)
+        return 1;
+    char bytes[4];
+    ssize_t count = read(home, bytes, sizeof(bytes));
+    close(home);
+    if (count != sizeof(bytes) || memcmp(bytes, "home", sizeof(bytes)) != 0)
+        return 2;
+
+    int lib = open("/lib/libposix.so", O_RDONLY);
+    if (lib < 0)
+        return 3;
+    close(lib);
+
+    if (chdir("/home") != 0 || chdir("../..") != 0)
+        return 4;
+    char cwd[16];
+    if (getcwd(cwd, sizeof(cwd)) == NULL || strcmp(cwd, "/") != 0)
+        return 5;
+    if (open("/system/bin/dyn-smoke", O_RDONLY) >= 0 || errno != ENOENT)
+        return 6;
+
+    int result = check_posix_sdk();
+    if (result != 0)
+        return result;
+    puts("POSIX-ROOT-SMOKE-OK");
+    return 0;
+}

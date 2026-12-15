@@ -49,7 +49,8 @@ def check_host(args):
         tools.append("xorriso")
     used = []
     if getattr(args, "profile", None) and args.task in ("iso", "usb", "image", "userspace"):
-        used = profiles.load(args.profile).get("ports", ())
+        profile = profiles.load(args.profile)
+        used = [*profile.get("ports", ()), *(entry["port"] for entry in profile.get("fs_files", ()) if "port" in entry)]
     elif args.task == "port":
         used = args.name
     for port in used:

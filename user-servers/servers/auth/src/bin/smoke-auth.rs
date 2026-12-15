@@ -227,7 +227,11 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         });
     }
     let dyn_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/dyn-smoke", b"/system/bin/dyn-smoke.mf", 0, 0)
-        && run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/posix-smoke", b"/system/bin/posix-smoke.mf", 1, 28);
+        && run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/posix-smoke", b"/system/bin/posix-smoke.mf", 1, 28)
+        && run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/posix/bin/posix-root-smoke",
+            b"/system/posix/bin/posix-root-smoke.mf", 2, 0)
+        && run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/posix/bin/hello",
+            b"/system/posix/bin/hello.mf", 3, 0);
     // 4. The platform epilogue (optional roles): the wall clock's
     //    word on the log, then the power-off — the machine ends the
     //    stand itself instead of the harness's timeout.
@@ -327,6 +331,25 @@ fn run_dyn_smoke(
         nomad::log::log(b"smoke: dyn-smoke no mf");
         return false;
     };
+    // argv[0] followed by the section terminators of the birth blob.
+    let mut birth = [0u8; 32];
+    let program = img_path.rsplit(|&byte| byte == b'/').next().unwrap_or(img_path);
+    if program.len() > birth.len() - 3 {
+        return false;
+    }
+    birth[..program.len()].copy_from_slice(program);
+    let void = CapHandle(nomad::wire::VOID_CAP as usize);
+    for chunk in birth[..(program.len() + 3).next_multiple_of(16)].chunks_exact(16) {
+        let mut msg = MsgRegs::ZEROED;
+        msg.r[1] = permabi::PM_OP_ARGV;
+        msg.r[2] = 0x90;
+        msg.r[3] = u64::from_le_bytes(chunk[..8].try_into().unwrap());
+        msg.r[4] = u64::from_le_bytes(chunk[8..].try_into().unwrap());
+        if exec_session.call(&mut msg, &[void; 4], &mut [void; 4]).is_err() || msg.r[2] != permabi::PM_OK {
+            nomad::log::log(b"smoke: dyn argv refused");
+            return false;
+        }
+    }
     let SysResult::Ok(fs_convey) = nomad::cap::cap_mint(
         CapHandle(fs_door as usize),
         CapKind::Ref,
@@ -346,7 +369,6 @@ fn run_dyn_smoke(
         nomad::log::log(b"smoke: dyn-smoke pool mint");
         return false;
     };
-    let void = CapHandle(nomad::wire::VOID_CAP as usize);
     let launch_req = permabi::Request {
         opcode: permabi::PM_OP_LAUNCH,
         tag: 0x93,

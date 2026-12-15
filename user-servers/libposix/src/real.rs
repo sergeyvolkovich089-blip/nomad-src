@@ -5259,11 +5259,32 @@ pub mod c {
 
     // -- the fork/exec relay (v10) --------------------------------------
 
-    /// `fork(2)`: `-1` + `ENOSYS`, always (2026-12-12) — there is no
-    /// address-space clone in this world, and a restart of `argv[0]` is
-    /// not a fork. `posix_spawn` is the process word.
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    core::arch::global_asm!(
+        include_str!("fork_x86_64.S"),
+        submit = sym posix_fork_submit,
+    );
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    unsafe extern "C" {
+        /// Capture the caller's continuation, then request a process snapshot.
+        pub safe fn posix_fork() -> i64;
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    extern "C" fn posix_fork_submit(_context: *const u8, _resume: usize) -> i64 {
+        // The exec server does not yet accept snapshots. When it does, the
+        // parent must keep the continuation live until the snapshot is complete.
+        fork_result()
+    }
+
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_fork() -> i64 {
+        fork_result()
+    }
+
+    fn fork_result() -> i64 {
         match state() {
             Ok(mut st) => match answer(st.fork()) {
                 Ok(pid) => pid as i64,
@@ -5445,7 +5466,10 @@ pub mod c {
                     -1
                 }
             },
-            Err(_) => -1,
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
         }
     }
 
@@ -6478,11 +6502,23 @@ pub mod c {
         libmalloc::global::free(mem);
     }
 
-    // As posix_spawn's: glibc owns this name on a host build (and its
-    // own 3-arg shape) — the export is the target's alone.
+    /// `posix_memalign(3)` itself — the C name, not a `posix_` wrapper
+    /// of `memalign`: the error number is the answer (`EINVAL`,
+    /// `ENOMEM`) and `*memptr` is set only on success. As
+    /// posix_spawn's: glibc owns this name on a host build — the export
+    /// is the target's alone.
     #[cfg_attr(target_os = "none", unsafe(no_mangle))]
-    pub extern "C" fn posix_memalign(align: usize, size: usize) -> *mut u8 {
-        alloc_answer(libmalloc::global::aligned_alloc(align, size))
+    pub extern "C" fn posix_memalign(memptr: *mut *mut u8, align: usize, size: usize) -> i32 {
+        if memptr.is_null() || align < core::mem::size_of::<usize>() || !align.is_power_of_two() {
+            return Errno::InVal.code();
+        }
+        let p = libmalloc::global::aligned_alloc(align, size);
+        if p.is_null() {
+            return Errno::NoMem.code();
+        }
+        // SAFETY: the caller's out-pointer.
+        unsafe { *memptr = p };
+        0
     }
 
     /// `posix_memalign(3)`: `EINVAL` for an alignment that is not a

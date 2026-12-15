@@ -446,7 +446,7 @@ impl LoadSeam for RealLoad {
                 let startup = crate::transport::shared_sessions::with(fs_cap, purse, as_cap, |session| unsafe {
                     libshared::entry::prepare(
                         session, exec_handle, child, nomad::caps::Cap::from_word(as_cap),
-                        crate::transport::lanes::va(LOAD_COPY_WINDOW), bytes, base,
+                        crate::transport::lanes::va(LOAD_COPY_WINDOW), bytes, base, false,
                     )
                 })
                 .ok_or(linkabi::LINK_E_NO_AUTHORITY)?

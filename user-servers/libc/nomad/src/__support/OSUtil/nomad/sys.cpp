@@ -164,3 +164,14 @@ void log_write(const char *data, size_t size) {
 
 } // namespace nomad_os
 } // namespace LIBC_NAMESPACE_DECL
+
+extern "C" const char *__nomad_getprogname() {
+  const auto &boot = LIBC_NAMESPACE::nomad_os::boot;
+  if (boot.argc == 0 || boot.argv[0] == nullptr)
+    return "";
+  const char *name = boot.argv[0];
+  for (const char *p = name; *p; ++p)
+    if (*p == '/')
+      name = p + 1;
+  return name;
+}

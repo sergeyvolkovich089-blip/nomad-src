@@ -246,6 +246,12 @@ class Build:
                               ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"])
         posix = [self.object(USER / f"libposix/c/{name}.c",
                              ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]) for name in ("names", "net")]
+        posix_pic = [self.object(USER / f"libposix/c/{name}.c",
+                                 ["--posix", "--pic", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror",
+                                  "-D__llvm_libc_errno=__nomad_posix_errno_slot"])
+                     for name in ("names", "net")]
+        self.libc.append(g.build(lib / "libposix.so", "link", posix_pic,
+                                 mode="shared --soname libposix.so", implicit=[stamp]))
         for name, package, extra in (("libmalloc", "mimoza-libmalloc-c", [wayland]),
                                      ("libposix", "mimoza-libposix-c", [*posix, wayland])):
             base = self.rust_library(package, f"{name}.a")
@@ -288,6 +294,8 @@ class Build:
 
     def program(self, name):
         """(the ELF of a program, its grants or None)."""
+        if name == "libposix.so":
+            return rel(COMMON / "sdk/lib/libposix.so"), None
         utility = self.parts["utility"]
         out = COMMON / "programs" / name
         if name in utility["commands"]:
@@ -312,8 +320,12 @@ class Build:
                 elf = self.g.build(out, "link", objects, mode=f"shared --soname {name}", implicit=[self.sdk_stamp])
             else:
                 libs = [self.program(lib)[0] for lib in about.get("libs", ())]
+                # --posix-shared adds the SDK copy and its bootstrap exports.
+                link_libs = [lib for lib in libs if not (
+                    "--posix-shared" in about.get("link", ()) and Path(lib).name == "libposix.so"
+                )]
                 elf = self.g.build(out, "link", objects, mode=command("link", *about.get("link", ())),
-                                   libs=" ".join(libs), implicit=[self.sdk_stamp, *self.libc, *libs])
+                                   libs=" ".join(link_libs), implicit=[self.sdk_stamp, *dict.fromkeys([*self.libc, *libs])])
         return elf, about.get("grants")
 
     # --- files of an image ---------------------------------------------------
@@ -328,9 +340,11 @@ class Build:
         out = rel(COMMON / "files" / name)
         return self.make(out, "trim", [elf, out], [elf])
 
-    def app_manifest(self, name, grants, libs=()):
+    def app_manifest(self, name, grants, libs=(), posix_root=False):
         out = rel(COMMON / "files" / f"{name}.mf")
         words = [w for g in grants for w in ("--grant", g)] + [w for lib in libs for w in ("--lib", lib)]
+        if posix_root:
+            words += ["--fs-root", "posix"]
         return self.make(out, "manifest", [out, name, *words], [BUILD / "components.toml", *libs])
 
     def app(self, name):
@@ -338,8 +352,22 @@ class Build:
         elf, grants = self.program(name)
         if elf is None:
             raise BuildError(f"build/components.toml: нет программы «{name}»")
-        libs = [self.app(lib)[0] for lib in self.parts["program"].get(name, {}).get("libs", ())]
-        return self.trimmed(name, elf), None if grants is None else self.app_manifest(name, grants, libs)
+        about = self.parts["program"].get(name, {})
+        libs = [self.app(lib)[0] for lib in about.get("libs", ())]
+        return self.trimmed(name, elf), None if grants is None else self.app_manifest(
+            name, grants, libs, about.get("posix_root", False),
+        )
+
+    def port_files(self, name):
+        recipe, built = self.port(name)
+        binary, *data = recipe["files"]
+        scoped = recipe.get("posix_root", False)
+        libs = [self.app("libposix.so")[0]] if scoped else []
+        return (
+            recipe["prefix"], binary, self.trimmed(binary, built[binary]),
+            self.app_manifest(binary, recipe["grants"], libs, scoped),
+            {f: built[f] for f in data}, libs,
+        )
 
     def driver(self, name):
         """[(the file's name, where SRV.FS serves it, the file)]: the
@@ -387,6 +415,14 @@ class Build:
 
         served = [f for driver in profile.get("drivers", ()) for f in self.driver(driver)]
         for entry in profile.get("fs_files", ()):
+            if "file" in entry:
+                served.append((Path(entry["path"]).name, entry["path"], entry["file"]))
+                continue
+            if "port" in entry:
+                prefix, binary, file, manifest, _, _ = self.port_files(entry["port"])
+                served.append((binary, f"/{prefix}/{binary}", file))
+                served.append((f"{binary}.mf", f"/{prefix}/{binary}.mf", manifest))
+                continue
             file, manifest = self.app(entry["program"])
             served.append((entry["program"], entry["path"], file))
             if "manifest" in entry:
@@ -486,10 +522,10 @@ class Build:
             for _, served, file in self.driver(driver):
                 files[served.lstrip("/")] = file
         for port in profile.get("ports", ()):
-            recipe, built = self.port(port)
-            binary, *data = recipe["files"]
-            app(recipe["prefix"], self.trimmed(binary, built[binary]), self.app_manifest(binary, recipe["grants"]))
-            files |= {f"{recipe['prefix']}/{f}": built[f] for f in data}
+            prefix, _, file, manifest, data, libs = self.port_files(port)
+            app(prefix, file, manifest)
+            files |= {f"{prefix}/{name}": source for name, source in data.items()}
+            files |= {f"system/posix/lib/{Path(lib).name}": lib for lib in libs}
         plan = self.written(out / "root.json", json.dumps({"dirs": sorted(dirs), "files": files}, indent=1, sort_keys=True))
         held = [files[k] for k in sorted(files)]
         stamp = self.step(out / "root.stamp", "root-tree",

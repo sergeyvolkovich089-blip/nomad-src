@@ -764,7 +764,10 @@ fn find_export<'a>(
     let own = &objects[requester];
     let dependencies = own.needed.iter()
         .filter_map(|h| objects.iter().position(|o| o.id == h.id));
-    core::iter::once(requester).chain(dependencies).find_map(|idx| {
+    // Startup DSOs may import public symbols from the executable. A standalone
+    // SharedEnv has no executable and still resolves only along DT_NEEDED.
+    let executable = (requester != 0 && objects[0].key == "<main>").then_some(0);
+    core::iter::once(requester).chain(dependencies).chain(executable).find_map(|idx| {
         let object = &objects[idx];
         let table = if tls { &object.tls_exports } else { &object.exports };
         table.get(name).map(|export| (idx, export))

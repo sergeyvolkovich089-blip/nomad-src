@@ -17,6 +17,14 @@ pub use wayland_c;
 unsafe extern "C" {
     static __stack_chk_guard: usize;
     fn __stack_chk_fail() -> !;
+    fn __llvm_libc_errno() -> *mut core::ffi::c_int;
+}
+
+/// The shared C interface uses the bootstrap's existing TLS errno slot.
+#[cfg(target_os = "none")]
+#[unsafe(no_mangle)]
+pub extern "C" fn __nomad_posix_errno_slot() -> *mut core::ffi::c_int {
+    unsafe { __llvm_libc_errno() }
 }
 
 #[cfg(target_os = "none")]

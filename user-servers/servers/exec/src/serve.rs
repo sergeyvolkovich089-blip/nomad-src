@@ -897,7 +897,7 @@ mod tests {
         fn user_rights(&mut self, _fs_cap: u64, _auth_door: u64) -> Result<Option<(u64, u64)>, u64> {
             self.user_rights.map(|rights| rights.map(|r| (r, 7)))
         }
-        fn fs_clone_session(&mut self, fs_cap: u64, handles: u32) -> Result<Option<(u64, u64)>, u64> {
+        fn fs_clone_session(&mut self, fs_cap: u64, handles: u32, _posix_root: bool) -> Result<Option<(u64, u64)>, u64> {
             self.fs_quotas.push(handles);
             self.cloned_from.push(fs_cap);
             Ok(self.fs_clone.map(|cap| (cap, 0)))
@@ -1040,6 +1040,7 @@ mod tests {
             oracle: &dyn permgate::GateOracle,
             ask: &permgate::GateRequest,
             libs: &[crate::manifest::LibPin],
+            _posix_root: bool,
         ) -> Result<(u64, u64, u64, u64), LoadRefusal> {
             self.seen_libs.clear();
             self.seen_libs.extend_from_slice(libs);

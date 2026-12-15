@@ -260,6 +260,9 @@ pub const FS_OP_CLONE_READ_SESSION: u64 = 15;
 /// lives until FS_OP_END_SESSION. caps[0] of the reply = the sender,
 /// result0 = its brand.
 pub const FS_OP_CLONE_SESSION: u64 = 17;
+/// Offset flag for both clone operations. View `/system/posix` as `/`
+/// and bind the source session's `/home` at `/home` in the clone.
+pub const FS_CLONE_POSIX: u64 = 1;
 /// SRV.Auth only (the `fsau` brand): a fresh connection for a logged-on
 /// user — user `u<uid>`, full rights, the one label `u<uid>` (the
 /// user's home is labeled so; nobody else sees it). The handle word

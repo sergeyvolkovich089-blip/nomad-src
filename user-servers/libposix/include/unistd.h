@@ -48,6 +48,13 @@ _Noreturn void _exit(int status);
 int gethostname(char *name, size_t len);
 long fpathconf(int fd, int name);
 long pathconf(const char *path, int name);
+long sysconf(int name);
+int getpagesize(void);
+int getdtablesize(void);
+int pipe(int fds[2]);
+#define _SC_OPEN_MAX 4
+#define _SC_PAGESIZE 30
+#define _SC_PAGE_SIZE _SC_PAGESIZE
 #define _PC_LINK_MAX 0
 #define _PC_MAX_CANON 1
 #define _PC_MAX_INPUT 2

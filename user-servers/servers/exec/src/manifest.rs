@@ -98,6 +98,8 @@ pub struct Manifest {
     /// The `fs` grant's `handles` word (`0`: absent — the launcher's
     /// quota).
     pub fs_handles: u32,
+    /// Launch with the POSIX filesystem view.
+    pub posix_root: bool,
 }
 
 impl Manifest {
@@ -204,6 +206,16 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
     }
     name[..value.len()].copy_from_slice(value);
     let name_len = value.len();
+    let spaced = skip_ws(after);
+    let (posix_root, after) = if spaced.len() < after.len() && spaced.starts_with(b"fs-root") {
+        let (root, tail) = attr(spaced, b"fs-root")?;
+        if root != b"posix" {
+            return Err(ParseError("app: fs-root must be posix"));
+        }
+        (true, tail)
+    } else {
+        (false, after)
+    };
     rest = close_tag(after)?;
 
     // The children: `<grant service="…"/>` and `<lib name pin/>`
@@ -247,7 +259,10 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
     if name_len == 0 {
         return Err(ParseError("app: the name is required"));
     }
-    Ok(Manifest { name, name_len, rights, libs, lib_count, fs_handles })
+    if posix_root && rights & permabi::RIGHT_FS == 0 {
+        return Err(ParseError("app: fs-root requires the fs grant"));
+    }
+    Ok(Manifest { name, name_len, rights, libs, lib_count, fs_handles, posix_root })
 }
 
 /// The `handles` word: decimal, no sign, no leading zero, 1..=HANDLES_MAX.
@@ -408,6 +423,14 @@ mod tests {
         assert_eq!(m.libs[1].name(), b"libpng");
         assert_eq!(m.libs[1].pin[0], 0x01);
         assert_eq!(m.libs[1].pin[PIN_BYTES - 1], 0x20);
+    }
+
+    #[test]
+    fn the_posix_root_requires_a_filesystem_grant() {
+        let scoped = br#"<app name="hello" fs-root="posix"><grant service="fs"/></app>"#;
+        assert!(parse(scoped).unwrap().posix_root);
+        assert!(parse(br#"<app name="hello" fs-root="posix"><grant service="timer"/></app>"#).is_err());
+        assert!(parse(br#"<app name="hello" fs-root="/home"><grant service="fs"/></app>"#).is_err());
     }
 
     #[test]

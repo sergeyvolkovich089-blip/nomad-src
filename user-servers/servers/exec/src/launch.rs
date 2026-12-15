@@ -222,8 +222,8 @@ pub trait LaunchSeam {
     /// `fs_cap` directly (used by unit-test seams without FS cloning).
     /// `handles`: the app's handle quota from its manifest (`0` = the
     /// launcher's own; srv-fs never gives more than that).
-    fn fs_clone_session(&mut self, fs_cap: u64, handles: u32) -> Result<Option<(u64, u64)>, u64> {
-        let _ = (fs_cap, handles);
+    fn fs_clone_session(&mut self, fs_cap: u64, handles: u32, posix_root: bool) -> Result<Option<(u64, u64)>, u64> {
+        let _ = (fs_cap, handles, posix_root);
         Ok(None)
     }
     /// The rights of the user whose FS session `fs_cap` is (SRV.Auth's
@@ -310,6 +310,7 @@ pub trait LaunchSeam {
         oracle: &dyn GateOracle,
         ask: &GateRequest,
         libs: &[crate::manifest::LibPin],
+        posix_root: bool,
     ) -> Result<(u64, u64, u64, u64), LoadRefusal>;
 }
 
@@ -507,7 +508,7 @@ pub fn launch<S: LaunchSeam>(
     //    the gate BEFORE the first map; a gate refusal destroys the
     //    never-started, mapless task).
     let (task_id, entry, stack_top, app_proc) =
-        match seam.load_suspended(req.arg, oracle, &ask, &manifest.libs) {
+        match seam.load_suspended(req.arg, oracle, &ask, &manifest.libs, manifest.posix_root) {
         Ok(quadruple) => quadruple,
         Err(LoadRefusal::Gate) => return Err((permabi::PM_E_SIGNATURE, 0)),
         Err(LoadRefusal::Other(detail)) => {
@@ -558,12 +559,16 @@ pub fn launch<S: LaunchSeam>(
         // `fs`: each app gets its own cloned FS session (`FS_OP_CLONE_SESSION`)
         // instead of sharing the launcher's session; closed on death/respawn.
         let (grant_cap, brand) = if word == permabi::SERVICE_FS {
-            match seam.fs_clone_session(*conveyed, manifest.fs_handles) {
+            match seam.fs_clone_session(*conveyed, manifest.fs_handles, manifest.posix_root) {
                 Ok(Some((cloned_cap, _cloned_brand))) => {
                     app_fs_session = cloned_cap;
                     (cloned_cap, word_brand(word))
                 }
-                Ok(None) => (*conveyed, word_brand(word)),
+                Ok(None) if !manifest.posix_root => (*conveyed, word_brand(word)),
+                Ok(None) => {
+                    rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
+                    return Err((permabi::PM_E_RESOURCES, 0));
+                }
                 Err(e) => {
                     rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
                     return Err((permabi::PM_E_RESOURCES, e));

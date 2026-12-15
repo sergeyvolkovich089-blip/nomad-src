@@ -71,8 +71,9 @@ pub const _SC_SHARED_MEMORY_OBJECTS: i32 = 22;
 pub const _SC_VERSION: i32 = 29;
 /// `sysconf`: `_SC_PAGE_SIZE` (musl: 30).
 pub const _SC_PAGE_SIZE: i32 = 30;
-/// `sysconf`: `_SC_PAGESIZE` (musl: 31 — the twin word).
-pub const _SC_PAGESIZE: i32 = 31;
+/// `sysconf`: `_SC_PAGESIZE` (musl: 30, the same number as
+/// `_SC_PAGE_SIZE`; 31 is `_SC_RTSIG_MAX`).
+pub const _SC_PAGESIZE: i32 = _SC_PAGE_SIZE;
 /// `sysconf`: `_SC_THREADS` — **this library's own row number**
 /// (musl's late `_SC_` enum tail is not mirrored; the C shim's
 /// header defines the same number, so a mismatch cannot cross the
@@ -130,7 +131,7 @@ pub fn sysconf(name: i32) -> Result<i64, Errno> {
         _SC_SEMAPHORES => Ok(-1),
         _SC_SHARED_MEMORY_OBJECTS => Ok(-1),
         _SC_VERSION => Ok(_POSIX_VERSION),
-        _SC_PAGE_SIZE | _SC_PAGESIZE => Ok(0x1000),
+        _SC_PAGE_SIZE => Ok(0x1000),
         _SC_THREADS => Ok(-1), // the futex round's own item
         _ => Err(Errno::InVal),
     }

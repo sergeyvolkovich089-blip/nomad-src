@@ -596,8 +596,8 @@ impl<K: KernelSeam> FsServer<K> {
             },
             FS_OP_READ_WINDOW => self.op_read_window(req.tag, brand, req.handle, req.offset, false),
             fs::FS_OP_IMAGE_WINDOW => self.op_read_window_as(req.tag, brand, req.handle, 0, true, true),
-            fs::FS_OP_CLONE_READ_SESSION => self.op_clone_session(req.tag, brand, true, 0),
-            fs::FS_OP_CLONE_SESSION => self.op_clone_session(req.tag, brand, false, req.handle),
+            fs::FS_OP_CLONE_READ_SESSION => self.op_clone_session(req.tag, brand, true, 0, req.offset),
+            fs::FS_OP_CLONE_SESSION => self.op_clone_session(req.tag, brand, false, req.handle, req.offset),
             fs::FS_OP_SESSION_LIMITS => match self.vfs.session_limits(brand) {
                 Ok((quota, held)) => Reply::ok(req.tag, u64::from(quota), held as u64),
                 Err(e) => Reply::err(req.tag, e),
@@ -2088,22 +2088,21 @@ impl<K: KernelSeam> FsServer<K> {
         }
     }
 
-    fn op_clone_session(&mut self, tag: u64, parent: u64, read_only: bool, handles: u64) -> Reply {
+    fn op_clone_session(&mut self, tag: u64, parent: u64, read_only: bool, handles: u64, flags: u64) -> Reply {
+        if flags & !fs::FS_CLONE_POSIX != 0 {
+            return Reply::err(tag, FS_E_BOUNDS);
+        }
+        let posix = flags == fs::FS_CLONE_POSIX;
         if self.link_sessions.len() >= LINK_SESSIONS_MAX {
             return Reply::err(tag, FS_E_BUSY);
         }
-        if read_only && self.link_sessions.contains(&parent) {
+        if read_only && self.link_sessions.contains(&parent) && (!posix || self.read_clones.contains(&parent)) {
             return Reply::err(tag, fs::FS_E_PERM);
         }
         let Some(brand) = self.link_brand() else {
             return Reply::err(tag, FS_E_BUSY);
         };
-        let cloned = if read_only {
-            self.vfs.clone_read_session(parent, brand)
-        } else {
-            self.vfs.clone_session(parent, brand, handles)
-        };
-        if let Err(status) = cloned {
+        if let Err(status) = self.vfs.clone_view(parent, brand, handles, read_only, posix) {
             return Reply::err(tag, status);
         }
         if read_only {

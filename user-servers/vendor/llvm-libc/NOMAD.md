@@ -17,6 +17,15 @@ Local changes (keep this list exact):
 1. `src/__support/threads/mutex.h`: under `LIBC_TARGET_OS_IS_NOMAD`,
    include `src/__support/threads/nomad/mutex.h` (found in
    `user-servers/libc/nomad/` through the include path).
+2. `src/stdio/generic/fputc.cpp`, `putc.cpp`, `putchar.cpp`: on
+   success return the character written (`uc`), as ISO C requires;
+   the vendor returned `0`.
+3. `src/__support/File/file.h`: the stream queries the `stdio_ext.h`
+   functions need (`pending_output`, `reading`, `purge`, `read_ahead`,
+   `read_pointer`, `advance_read_pointer`, `set_error`; the C names
+   `__fpending` etc. are in `user-servers/libc/nomad/.../file.cpp`).
+   `read_pointer`/`advance_read_pointer` take no lock: the caller
+   serializes, as `__freadptr` documents.
 
 Everything else nomad needs lives outside this tree, in
 `user-servers/libc/nomad/`. Two of those files shadow vendor files of

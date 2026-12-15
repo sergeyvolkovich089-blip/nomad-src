@@ -13,6 +13,7 @@
 | `grants` | сервисы в манифесте программы |
 | `files` | файлы порта; первый — сама программа |
 | `tools` | программы, нужные на машине сборки |
+| `posix_root` | необязательный флаг POSIX-рантайма, с `prefix = "system/posix/bin"` и грантом `fs` |
 | `[[source]]` | исходник: `dir` — куда распаковать, дальше `url` (список зеркал) и `sha256` либо `git` и `rev` |
 | `[[prepare]]` | шаг подготовки |
 | `[[build]]` | шаг сборки |
@@ -34,3 +35,5 @@
 | `JOBS` | число параллельных задач |
 
 Отдельный порт собирает команда `python3 scripts/build.py port lynx`. Вывод шагов пишется в `out/common/ports/<имя>/*.log`.
+
+`python3 scripts/build.py port gnu-hello` собирает первый GNU-порт для этого дерева. Ключ `-Wl,--posix-shared` у `nomad-cc` добавляет `DT_NEEDED` на `libposix.so`. Исполняемый файл содержит стартовый код, libc и состояние POSIX, а `libposix.so` предоставляет общие C-обёртки. Профиль `console` устанавливает GNU Hello в `/system/posix/bin/hello` и библиотеку в `/system/posix/lib/libposix.so`.

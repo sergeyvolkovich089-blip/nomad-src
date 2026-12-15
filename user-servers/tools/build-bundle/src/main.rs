@@ -6,7 +6,7 @@
 //! ```text
 //! flatten  ELF OUT                      the loader's flat memory image
 //! trim     ELF OUT                      an ELF without its unloaded tail
-//! manifest OUT NAME [--grant S]... [--lib FILE]...
+//! manifest OUT NAME [--grant S]... [--lib FILE]... [--fs-root posix]
 //!                                       an app's (unsigned) sidecar
 //! sign     KEY IMAGE TEXT OUT           a driver's signed manifest
 //! net-profile TEXT OUT                  netcfg's profile as a facts page
@@ -88,9 +88,11 @@ fn app_manifest(name: &str, options: &[&str]) -> Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
     let mut grants = String::new();
     let mut libs = String::new();
+    let mut root = "";
     for option in options.chunks(2) {
         match option {
             ["--grant", service] => grants += &format!("<grant service=\"{service}\"/>"),
+            ["--fs-root", "posix"] if root.is_empty() => root = " fs-root=\"posix\"",
             ["--lib", file] => {
                 let hex: String = Sha256::digest(read(file)?).iter().map(|b| format!("{b:02x}")).collect();
                 let name = Path::new(file).file_name().and_then(|n| n.to_str()).ok_or("a library without a name")?;
@@ -99,7 +101,7 @@ fn app_manifest(name: &str, options: &[&str]) -> Result<Vec<u8>, String> {
             _ => return Err(USAGE.into()),
         }
     }
-    let mut manifest = format!("<app name=\"{name}\">{grants}{libs}</app>").into_bytes();
+    let mut manifest = format!("<app name=\"{name}\"{root}>{grants}{libs}</app>").into_bytes();
     manifest.extend([0; 64]);
     Ok(manifest)
 }

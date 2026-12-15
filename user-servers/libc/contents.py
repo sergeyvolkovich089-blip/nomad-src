@@ -183,6 +183,7 @@ def cflags(resource, inc):
         "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wconversion", "-Wno-sign-conversion",
         "-DLIBC_FULL_BUILD", f"-DLIBC_NAMESPACE={NAMESPACE}",
         "-DLIBC_COPT_PUBLIC_PACKAGING",
+        '-DLLVM_LIBC_FUNCTION_ATTR=[[gnu::visibility("default")]]',
         "-DLIBC_TARGET_OS_IS_NOMAD",
         "-DLIBC_THREAD_MODE=LIBC_THREAD_MODE_PLATFORM",
         "-DLIBC_ERRNO_MODE=LIBC_ERRNO_MODE_THREAD_LOCAL",
