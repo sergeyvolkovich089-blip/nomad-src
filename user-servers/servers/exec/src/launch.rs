@@ -378,6 +378,21 @@ fn rollback_launch(seam: &mut impl LaunchSeam, proc: u64, fs_session: u64, pool:
     }
 }
 
+/// What the launching side lets the child have (B.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The services the child may hold at most: the calling app's own
+    /// (`u64::MAX` for a launcher that is not an app). A manifest
+    /// asking for more refuses `PM_E_NO_AUTHORITY`.
+    pub ceiling: u64,
+    /// `PM_OP_NARROW`: the services the child starts without.
+    pub withhold: u64,
+}
+
+impl Limits {
+    pub const NONE: Self = Self { ceiling: u64::MAX, withhold: 0 };
+}
+
 /// Runs the whole pipeline for one `LAUNCH` request. The `brand` is
 /// the delivered CALL's word (the registry's key). `blob` is the
 /// caller's pending **birth blob** (empty = the old plain birth, no
@@ -397,6 +412,7 @@ pub fn launch<S: LaunchSeam>(
     blob: &[u8],
     pid: u64,
     oracle: &dyn GateOracle,
+    limits: Limits,
 ) -> Result<Launched, (u64, u64)> {
     // The request's shape: the FS cap and the purse must live (the
     // reads and the load both need them; a void slot is the request
@@ -453,7 +469,7 @@ pub fn launch<S: LaunchSeam>(
         devices: auth.devices_door,
         wayland: auth.wayland_door,
     };
-    let plan = match GrantPlan::plan(&manifest, req, doors) {
+    let mut plan = match GrantPlan::plan(&manifest, req, doors) {
         Ok(plan) => plan,
         Err(crate::policy::PlanError::NoService(word)) => {
             // The detail word names which service (the dictionary's
@@ -461,6 +477,14 @@ pub fn launch<S: LaunchSeam>(
             return Err((permabi::PM_E_NO_SERVICE, permabi::service_right(word).unwrap_or(0)));
         }
     };
+
+    // 3. (cont.) The parent's word: what it withholds goes, and what
+    //    is left may not exceed what the parent holds itself.
+    plan.withhold(limits.withhold);
+    let beyond = plan.mask & !limits.ceiling;
+    if beyond != 0 {
+        return Err((permabi::PM_E_NO_AUTHORITY, beyond));
+    }
 
     // 3a. The user's ceiling: a launch over a logged-on user's FS
     //     session grants no service the account does not hold. The

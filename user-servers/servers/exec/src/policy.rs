@@ -93,6 +93,28 @@ impl GrantPlan {
     }
 }
 
+impl GrantPlan {
+    /// Drops the grants whose right is in `withhold` (the parent's
+    /// narrowing): the child starts without them.
+    pub fn withhold(&mut self, withhold: u64) {
+        let mut kept = 0;
+        for i in 0..self.len {
+            let (word, cap) = self.grants[i];
+            let right = word.and_then(permabi::service_right).unwrap_or(0);
+            if right & withhold != 0 {
+                continue;
+            }
+            self.grants[kept] = (word, cap);
+            kept += 1;
+        }
+        for slot in &mut self.grants[kept..self.len] {
+            *slot = (None, VOID_CAP);
+        }
+        self.len = kept;
+        self.mask &= !withhold;
+    }
+}
+
 /// The rights word the reply audits against the dictionary (a
 /// sanity pin the dispatcher tests hold: the plan's mask and the
 /// manifest's rights agree).

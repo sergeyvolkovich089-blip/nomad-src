@@ -152,7 +152,10 @@
 
 #![no_std]
 
-//! The protocol version this crate speaks (v8: the cross-box signal —
+//! The protocol version this crate speaks (v9: a program launches
+//! programs — a `LAUNCH` from an app with void `fs` and purse slots
+//! takes the app's own session and pool, its services are capped by
+//! the app's, and `PM_OP_NARROW` withholds more; v8: the cross-box signal —
 //! `PM_OP_SIGNAL`'s conveyed proc reference; v7: the process view —
 //! `PM_OP_LIST`/`PM_OP_INFO`; v6: the **watch plane** —
 //! `PM_OP_WATCH_TICKET`/`WATCH`/`UNWATCH`, a class server's
@@ -164,7 +167,7 @@
 //! park-and-signal round — `PM_OP_WAIT`’s `PARK` bit with the conveyed
 //! wake handle, and `PM_OP_SIGNAL`’s doorbell delivery; v2 answered
 //! the pid discipline, v1 the kernel task id).
-pub const PM_VERSION: u64 = 8;
+pub const PM_VERSION: u64 = 9;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -267,6 +270,13 @@ pub const PM_OP_LIST: u64 = 14;
 /// `word1` = the granted mask; [`PM_INFO_NAME`] — `word0`/`word1` =
 /// the name's 16 bytes (argv[0]'s last path element, NUL-padded).
 pub const PM_OP_INFO: u64 = 15;
+/// `NARROW` (v9): `arg` = the service rights (`RIGHT_*`) the NEXT
+/// `LAUNCH` of this brand withholds from the child, `arg2` = flags,
+/// none defined yet (non-zero refuses `PM_E_ARGS`). The child starts
+/// without them even when its manifest declares them. A launch
+/// consumes the word, success or refusal. Narrowing only: no word
+/// widens what the launch would grant.
+pub const PM_OP_NARROW: u64 = 16;
 
 /// `LIST`'s `word1`: the app lives (else a zombie awaiting WAIT).
 pub const PM_LIST_ALIVE: u64 = 1 << 32;
@@ -685,7 +695,7 @@ impl Request {
             PM_OP_WAIT => [self.opcode, self.tag, self.arg, self.arg2],
             PM_OP_SIGNAL => [self.opcode, self.tag, self.arg, self.arg2],
             PM_OP_WATCH => [self.opcode, self.tag, self.arg, 0],
-            PM_OP_INFO => [self.opcode, self.tag, self.arg, self.arg2],
+            PM_OP_INFO | PM_OP_NARROW => [self.opcode, self.tag, self.arg, self.arg2],
             PM_OP_KILL | PM_OP_STATUS | PM_OP_RESPAWN | PM_OP_AUTHORIZE | PM_OP_UNWATCH | PM_OP_LIST => {
                 [self.opcode, self.tag, self.arg, 0]
             }
@@ -733,6 +743,7 @@ impl Request {
                 | PM_OP_UNWATCH
                 | PM_OP_LIST
                 | PM_OP_INFO
+                | PM_OP_NARROW
         )
     }
 }
@@ -897,7 +908,7 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 2048);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 8, "the cross-box signal (SIGNAL's proc reference)");
+        assert_eq!(PM_VERSION, 9, "a program launches programs (NARROW)");
         assert_eq!(PM_PID_FIRST, 0x1000, "the manager's first pid");
         assert_eq!(PM_PID_MAX, 0x7FFF_FFFF, "the wrap word (C's pid_t)");
         assert_eq!(PM_WAIT_FLAG_NOHANG, 1);

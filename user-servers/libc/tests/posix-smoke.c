@@ -14,6 +14,9 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -475,13 +478,40 @@ static int check_waits(void) {
   posix_close(ends[0]);
   posix_close(ends[1]);
 
-#undef CHECK
   if (!bad)
     puts("posix-smoke: waits ok");
   return bad;
 }
 
+extern int posix_spawn(int64_t *pid, const char *path, char *const argv[], char *const envp[],
+                       const void *actions, unsigned long n_actions);
+
+/* B.3: a program launches a program. The child is this very image
+ * (POSIX_SMOKE_CHILD in its environment): it reads a file through the
+ * session it inherited and exits 42; the parent waits for it. */
+static int check_child_launch(void) {
+  int bad = 0;
+  char *argv[] = {"posix-smoke", 0};
+  char *envp[] = {"POSIX_SMOKE_CHILD=1", 0};
+  int64_t pid = 0;
+  CHECK(posix_spawn(&pid, "/system/bin/posix-smoke", argv, envp, 0, 0) == 0);
+  if (bad)
+    return bad;
+  int status = 0;
+  CHECK(waitpid((pid_t)pid, &status, 0) == (pid_t)pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  if (!bad)
+    printf("posix-smoke: child launch ok (pid %ld)\n", (long)pid);
+  return bad;
+}
+
+#undef CHECK
+
 int main(void) {
+  if (getenv("POSIX_SMOKE_CHILD")) {
+    struct stat st;
+    return stat("/system/bin/posix-smoke", &st) == 0 && S_ISREG(st.st_mode) ? 42 : 43;
+  }
   int failures = 0;
   int append_step = long_append();
   if (append_step != 0) {
@@ -610,6 +640,7 @@ int main(void) {
   failures += check_errno();
   failures += check_file_kinds();
   failures += check_waits();
+  failures += check_child_launch();
   failures += check_thread_stack();
   failures += check_upcall_return();
   puts(failures == 0 ? "POSIX-SMOKE-OK" : "POSIX-SMOKE-FAIL");

@@ -1786,6 +1786,21 @@ impl PmClient {
 
     /// Opens one file by path in the caller's own FS session (the
     /// `FS_OP_OPEN_BUF` dialogue — the path rides the scratch page).
+    /// Closes a handle `fs_open` gave (best effort: a launch's image
+    /// and manifest are not the caller's open files).
+    fn fs_close(&mut self, handle: u64) {
+        let tag = self.tag;
+        self.tag = self.tag.wrapping_add(1);
+        let Some(fs) = self.fs.as_mut() else { return };
+        let mut msg = MsgRegs::ZEROED;
+        msg.r[1] = fs::FS_OP_CLOSE;
+        msg.r[2] = tag;
+        msg.r[3] = handle;
+        let void = CapHandle(VOID_CAP as usize);
+        let mut reply_caps = [void; 4];
+        let _ = fs.call(&mut msg, &[void; 4], &mut reply_caps);
+    }
+
     fn fs_open(&mut self, path: &str) -> Result<u64, Errno> {
         let tag = self.tag;
         self.tag = self.tag.wrapping_add(1);
@@ -1851,6 +1866,9 @@ impl PmClient {
         purse: CapHandle,
         terminal: Option<(CapHandle, u64)>,
     ) -> Result<u64, Errno> {
+        // A launcher holding its FS door with MINT conveys it. A
+        // program (an app: its door has no MINT) conveys nothing, and
+        // srv-exec takes the program's own session and pool (B.3).
         let fs = match nomad::cap::cap_mint(
             self.fs_ep,
             CapKind::Ref,
@@ -1858,8 +1876,14 @@ impl PmClient {
             0,
         ) {
             SysResult::Ok(h) => CapHandle(h),
-            SysResult::Err(_) => return Err(Errno::Perm),
+            SysResult::Err(_) => {
+                if purse.0 as u64 != VOID_CAP {
+                    let _ = nomad::cap::cap_destroy(purse);
+                }
+                CapHandle(VOID_CAP as usize)
+            }
         };
+        let purse = if fs.0 as u64 == VOID_CAP { CapHandle(VOID_CAP as usize) } else { purse };
         let caps = [
             fs,
             purse,
@@ -1960,7 +1984,11 @@ impl RealTask {
         let blob = crate::task::encode_birth_blob(&req.argv, &req.envp, &req.fd_map);
         pm.connect_fs()?;
         let image = pm.fs_open(&req.module)?;
-        let sidecar = image;
+        // The manifest is the image's fork; a boot pack serves it
+        // beside the image instead (`<image>.mf`), which srv-exec
+        // reads when the image carries none.
+        let sidecar = pm.fs_open(&format!("{}.mf", req.module)).unwrap_or(image);
+        // No MINT on the pool: a program, srv-exec bills its own pool.
         let purse = match nomad::cap::cap_mint(
             self.pool,
             CapKind::Ref,
@@ -1968,33 +1996,32 @@ impl RealTask {
             0,
         ) {
             SysResult::Ok(h) => CapHandle(h),
-            SysResult::Err(_) => return Err(Errno::NoMem),
+            SysResult::Err(_) => CapHandle(VOID_CAP as usize),
         };
-        if let Err(e) = pm.send_blob(&blob) {
-            let _ = nomad::cap::cap_destroy(purse);
-            return Err(e);
-        }
-        // Arm PM_OP_RESPAWN only after opening the executable and sending the
-        // birth blob, so a failed execve (e.g. ENOENT) never leaves respawn armed.
-        if let Some(pid) = respawn_pid {
-            let reply = match pm.call(
-                permabi::PM_OP_RESPAWN,
-                pid,
-                0,
-                [CapHandle(VOID_CAP as usize); 4],
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = nomad::cap::cap_destroy(purse);
-                    return Err(e);
-                }
-            };
-            if let Err(e) = pm_errno(reply.status) {
-                let _ = nomad::cap::cap_destroy(purse);
-                return Err(e);
+        let launched = (|| {
+            if let Err(e) = pm.send_blob(&blob) {
+                return Err((e, purse));
             }
+            // Arm PM_OP_RESPAWN only after opening the executable and sending the
+            // birth blob, so a failed execve (e.g. ENOENT) never leaves respawn armed.
+            if let Some(pid) = respawn_pid {
+                let reply = pm
+                    .call(permabi::PM_OP_RESPAWN, pid, 0, [CapHandle(VOID_CAP as usize); 4])
+                    .map_err(|e| (e, purse))?;
+                pm_errno(reply.status).map_err(|e| (e, purse))?;
+            }
+            pm.launch(image, sidecar, purse, terminal).map_err(|e| (e, CapHandle(VOID_CAP as usize)))
+        })();
+        if sidecar != image {
+            pm.fs_close(sidecar);
         }
-        pm.launch(image, sidecar, purse, terminal)
+        pm.fs_close(image);
+        launched.map_err(|(e, purse)| {
+            if purse.0 as u64 != VOID_CAP {
+                let _ = nomad::cap::cap_destroy(purse);
+            }
+            e
+        })
     }
 
     /// The exec relay: arm the displace word (the pid's own row),

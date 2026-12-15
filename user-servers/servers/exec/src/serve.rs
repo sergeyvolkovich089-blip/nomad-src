@@ -23,7 +23,7 @@ use permabi::{
     Reply, Request, VOID_CAP,
 };
 
-use crate::launch::{LaunchAuthority, LaunchSeam, launch};
+use crate::launch::{LaunchAuthority, LaunchSeam, Limits, launch};
 use crate::registry::{App, Apps, Retired};
 use crate::watch::{KILL_WORD, WatchRefusal, Watches};
 
@@ -149,6 +149,8 @@ pub struct ArgvStore {
     brand: u64,
     /// The armed respawn's pid (`None` = a plain launch next).
     displace: Option<u64>,
+    /// `NARROW`: the rights the next launch withholds.
+    withhold: u64,
     /// The blob bytes.
     blob: [u8; PM_ARGV_MAX],
     /// The blob's live length.
@@ -160,6 +162,7 @@ impl ArgvStore {
         Self {
             brand: 0,
             displace: None,
+            withhold: 0,
             blob: [0; PM_ARGV_MAX],
             len: 0,
         }
@@ -171,9 +174,7 @@ impl ArgvStore {
     /// the pending length); an append past the budget refuses (the
     /// detail = the budget).
     pub fn append(&mut self, brand: u64, w0: u64, w1: u64) -> Result<usize, usize> {
-        if self.len == 0 {
-            self.brand = brand;
-        } else if self.brand != brand {
+        if !self.claim(brand) {
             return Err(self.len as usize);
         }
         if self.len + 16 > PM_ARGV_MAX {
@@ -188,22 +189,49 @@ impl ArgvStore {
     /// Arms the respawn word: the NEXT launch of this brand displaces
     /// `pid`'s row (the authority was the caller's own — the badge or
     /// the launching brand; the dispatcher checked before arming).
-    pub fn arm(&mut self, brand: u64, pid: u64) {
-        self.brand = brand;
+    pub fn arm(&mut self, brand: u64, pid: u64) -> bool {
+        if !self.claim(brand) {
+            return false;
+        }
         self.displace = Some(pid);
+        true
+    }
+
+    /// `NARROW`: the next launch of `brand` withholds `rights` (words
+    /// add up). `false` — another brand's launch is pending.
+    pub fn narrow(&mut self, brand: u64, rights: u64) -> bool {
+        if !self.claim(brand) {
+            return false;
+        }
+        self.withhold |= rights;
+        true
+    }
+
+    /// The store is `brand`'s: empty, or already its own.
+    fn claim(&mut self, brand: u64) -> bool {
+        if self.len == 0 && self.displace.is_none() && self.withhold == 0 {
+            self.brand = brand;
+        }
+        self.brand == brand
     }
 
     /// Takes the whole pending word — the blob (copied to the
     /// caller's stack; the budget is one page), its length, and the
     /// armed respawn. The store resets: a launch attempt, success or
     /// refusal, consumes everything.
-    pub fn consume(&mut self) -> ([u8; PM_ARGV_MAX], usize, Option<u64>) {
+    pub fn consume(&mut self, brand: u64) -> ([u8; PM_ARGV_MAX], usize, Option<u64>, u64) {
+        let mine = self.brand == brand;
         let blob = self.blob;
-        let len = self.len;
-        let displace = self.displace;
+        let (len, displace, withhold) = (self.len, self.displace, self.withhold);
+        if !mine {
+            // Another brand's pending words are not this launch's: a
+            // launch never takes a stranger's argv, respawn or narrowing.
+            return ([0; PM_ARGV_MAX], 0, None, 0);
+        }
         self.len = 0;
         self.displace = None;
-        (blob, len, displace)
+        self.withhold = 0;
+        (blob, len, displace, withhold)
     }
 
     /// The pending length (the progress word an `ARGV` reply answers).
@@ -285,11 +313,11 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             // displaces. The authority is the badge — the app itself
             // (its PM badge IS its pid) or the brand that launched.
             match state.registry.resolve_respawn(brand, req.arg) {
-                Some(row) => {
-                    state.pending.arm(brand, req.arg);
+                Some(row) if state.pending.arm(brand, req.arg) => {
                     // The armed word: alive (1) + the standing mask.
                     Reply::status(req.tag, 1, row.granted_mask)
                 }
+                Some(_) => Reply::err_detail(req.tag, PM_E_ARGS, state.pending.len() as u64),
                 None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
             }
         }
@@ -297,7 +325,26 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
         PM_OP_LAUNCH | permabi::PM_OP_LAUNCH_TERMINAL | permabi::PM_OP_LAUNCH_PAD => {
             // The conveyor consumes whole: the blob and the armed
             // respawn word, success or refusal (a retry re-sends).
-            let (blob, blob_len, displace) = state.pending.consume();
+            let (blob, blob_len, displace, withhold) = state.pending.consume(brand);
+            // A program launching a program (B.3): the caller is a
+            // registered app (its PM badge IS its pid). A void `fs` and
+            // purse take its own FS session and pool, so the child runs
+            // in the caller's session (the same user, namespace and
+            // labels) and bills the caller's memory; the child's
+            // services never exceed the caller's.
+            let parent = state.registry.by_pid(brand).filter(|p| p.pid == brand && p.exit.is_none());
+            let mut req = req;
+            let mut limits = Limits { ceiling: u64::MAX, withhold };
+            if let Some(p) = parent {
+                if req.caps[0] == VOID_CAP && req.caps[1] == VOID_CAP {
+                    if p.fs_session == 0 || p.app_pool == 0 {
+                        return Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY);
+                    }
+                    req.caps[0] = p.fs_session;
+                    req.caps[1] = p.app_pool;
+                }
+                limits.ceiling = p.granted_mask;
+            }
             // The respawn's standing row (the authority word the
             // dispatcher re-checks at the arm, re-checked here: the
             // row may have died between the arm and the launch).
@@ -333,6 +380,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 &blob[..blob_len],
                 pid,
                 state.gate,
+                limits,
             ) {
                 Ok(launched) => launched,
                 Err((code, detail)) => {
@@ -538,6 +586,15 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             }
             None => Reply::words(req.tag, 0, 0),
         },
+        permabi::PM_OP_NARROW if req.arg2 != 0 => Reply::err_detail(req.tag, PM_E_ARGS, req.arg2),
+        permabi::PM_OP_NARROW => {
+            if state.pending.narrow(brand, req.arg) {
+                Reply::status(req.tag, req.arg, 0)
+            } else {
+                Reply::err_detail(req.tag, PM_E_ARGS, state.pending.len() as u64)
+            }
+        }
+
         permabi::PM_OP_INFO => match state.registry.by_pid(req.arg) {
             Some(app) if req.arg2 == permabi::PM_INFO_CPU => {
                 let ticks = if app.exit.is_none() { seam.cpu_time(app.proc_cap) } else { 0 };
@@ -773,6 +830,11 @@ mod tests {
         seen_libs: Vec<crate::manifest::LibPin>,
         app_pool: Option<u64>,
         stack_reserves: Vec<(u64, u64, u64)>,
+        /// The session an FS clone answers (`None` — no clone).
+        fs_clone: Option<u64>,
+        /// The sessions cloned from and the pools split (the source words).
+        cloned_from: Vec<u64>,
+        split_from: Vec<u64>,
     }
 
     impl FakeSeam {
@@ -799,12 +861,16 @@ mod tests {
                 seen_libs: Vec::new(),
                 app_pool: None,
                 stack_reserves: Vec::new(),
+                fs_clone: None,
+                cloned_from: Vec::new(),
+                split_from: Vec::new(),
             }
         }
     }
 
     impl LaunchSeam for FakeSeam {
-        fn pool_split(&mut self, _parent_pool: u64) -> Option<u64> {
+        fn pool_split(&mut self, parent_pool: u64) -> Option<u64> {
+            self.split_from.push(parent_pool);
             self.app_pool
         }
         fn reserve_stack(&mut self, proc: u64, pool: u64, stack_top: u64) -> Result<(), u64> {
@@ -817,9 +883,10 @@ mod tests {
         fn user_rights(&mut self, _fs_cap: u64, _auth_door: u64) -> Result<Option<(u64, u64)>, u64> {
             self.user_rights.map(|rights| rights.map(|r| (r, 7)))
         }
-        fn fs_clone_session(&mut self, _fs_cap: u64, handles: u32) -> Result<Option<(u64, u64)>, u64> {
+        fn fs_clone_session(&mut self, fs_cap: u64, handles: u32) -> Result<Option<(u64, u64)>, u64> {
             self.fs_quotas.push(handles);
-            Ok(None)
+            self.cloned_from.push(fs_cap);
+            Ok(self.fs_clone.map(|cap| (cap, 0)))
         }
         fn read_file(&mut self, handle: u64, out: &mut [u8]) -> Result<usize, u64> {
             let Some((_, bytes)) = self.files.iter().find(|(h, _)| *h == handle) else {
@@ -1112,6 +1179,80 @@ mod tests {
         assert_eq!(go(Ok(Some(fs | timer | permabi::RIGHT_NET))).0, PM_OK);
         assert_eq!(go(Ok(Some(fs))), (permabi::PM_E_NO_AUTHORITY, timer));
         assert_eq!(go(Err(6)), (permabi::PM_E_NO_AUTHORITY, fs | timer));
+    }
+
+    /// B.3: a program launches a program. The child takes the parent's
+    /// own FS session and pool (the parent conveys neither), its
+    /// services never exceed the parent's, NARROW withholds more, and
+    /// the parent is the child's launching brand (it waits and kills).
+    #[test]
+    fn a_program_launches_a_program_within_its_own_rights() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let void = [permabi::VOID_CAP; 4];
+        let fs_only = b"<app name=\"c\"><grant service=\"fs\"/></app>";
+        let seam_for = |text: &[u8]| {
+            let mut seam = FakeSeam::new();
+            seam.files.push((9, signed_sidecar(text, b"image bytes")));
+            seam.images.push((7, image_digest(b"image bytes")));
+            seam.fs_clone = Some(0x800);
+            seam.app_pool = Some(0x900);
+            seam
+        };
+        // The parent: fs + timer, its own session 0x800 and pool 0x900.
+        let mut seam = seam_for(MANIFEST);
+        let parent = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+        assert_eq!(parent.status, PM_OK);
+        let p = parent.word0;
+
+        // A child with no conveyance: the parent's session and pool.
+        let mut seam = seam_for(fs_only);
+        seam.fs_clone = Some(0x810);
+        seam.app_pool = Some(0x910);
+        let child = serve(&mut perm, &mut seam, Request { caps: void, ..launch_req() }, p);
+        assert_eq!((child.status, child.word1), (PM_OK, permabi::RIGHT_FS));
+        assert_eq!((seam.cloned_from.as_slice(), seam.split_from.as_slice()), (&[0x800][..], &[0x900][..]));
+        assert_eq!(perm.registry.by_pid(child.word0).map(|a| a.brand), Some(p));
+        assert!(perm.registry.resolve(p, child.word0).is_some(), "the parent's own child");
+
+        // Narrowed: the parent withholds timer; the child runs without it.
+        let narrow = Request { opcode: permabi::PM_OP_NARROW, arg: permabi::RIGHT_TIMER, arg2: 0, ..launch_req() };
+        assert_eq!(serve(&mut perm, &mut seam_for(MANIFEST), narrow, p).status, PM_OK);
+        let caps = [permabi::VOID_CAP, permabi::VOID_CAP, permabi::VOID_CAP, 0x73];
+        let child = serve(&mut perm, &mut seam_for(MANIFEST), Request { caps, ..launch_req() }, p);
+        assert_eq!((child.status, child.word1), (PM_OK, permabi::RIGHT_FS));
+        // The word was consumed: the next launch grants timer again.
+        let child = serve(&mut perm, &mut seam_for(MANIFEST), Request { caps, ..launch_req() }, p);
+        assert_eq!((child.status, child.word1), (PM_OK, permabi::RIGHT_FS | permabi::RIGHT_TIMER));
+
+        // Never more than the parent: a child of the fs-only child
+        // asking for timer is refused, the missing right in the detail.
+        let c = perm.registry.iter_live().find(|a| a.brand == p && a.granted_mask == permabi::RIGHT_FS).unwrap().pid;
+        let refused = serve(&mut perm, &mut seam_for(MANIFEST), Request { caps, ..launch_req() }, c);
+        assert_eq!((refused.status, refused.word0), (permabi::PM_E_NO_AUTHORITY, permabi::RIGHT_TIMER));
+        let narrowing_up = Request { opcode: permabi::PM_OP_NARROW, arg: 0, arg2: 1, ..launch_req() };
+        assert_eq!(serve(&mut perm, &mut seam_for(MANIFEST), narrowing_up, p).status, PM_E_ARGS);
+    }
+
+    /// A launch takes only its own brand's pending words: another
+    /// brand's argv, respawn or narrowing never rides it.
+    #[test]
+    fn a_launch_never_takes_a_strangers_pending_words() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files.push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        stream_argv(&mut perm, &mut seam, 0xBB, b"secret\0\0");
+        let narrow = Request { opcode: permabi::PM_OP_NARROW, arg: permabi::RIGHT_FS, arg2: 0, ..launch_req() };
+        assert_eq!(serve(&mut perm, &mut seam, narrow, 0xAA).status, PM_E_ARGS);
+        assert_eq!(serve(&mut perm, &mut seam, launch_req(), 0xAA).status, PM_OK);
+        assert!(seam.baked.is_empty(), "the stranger's blob stayed its own");
+        assert_eq!(perm.pending.len(), 16);
     }
 
     #[test]
