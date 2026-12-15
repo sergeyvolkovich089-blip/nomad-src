@@ -236,7 +236,8 @@ done:
     return result;
 }
 
-/* The death word (abi/permabi): exit code, or 128 + the signal. */
+/* The death word (abi/permabi): exit code, or 128 + the signal (a
+ * kill, a fault, or a libposix default action: PM_EXIT_SIGNALED). */
 static int death_status(uint64_t word) {
     switch (word >> 60) {
     case 2:
@@ -244,6 +245,8 @@ static int death_status(uint64_t word) {
     case 4:
         return 128 + 11;
     default:
+        if ((word & (1ull << 30)) && (word & 0x7f))
+            return 128 + (int)(word & 0x7f);
         return (int)(word & 0xff);
     }
 }

@@ -156,6 +156,31 @@ use alloc::vec::Vec;
 
 /// `WNOHANG` (musl: 1) — the waitpid poll bit.
 pub const WNOHANG: i32 = 1;
+/// `WUNTRACED`/`WSTOPPED` (musl: 2): report stopped children too.
+pub const WSTOPPED: i32 = 2;
+/// `WEXITED` (musl: 4): `waitid` reports ended children.
+pub const WEXITED: i32 = 4;
+/// `WCONTINUED` (musl: 8): report continued children.
+pub const WCONTINUED: i32 = 8;
+/// `WNOWAIT` (musl: 0x1000000): report, leave the child waitable.
+pub const WNOWAIT: i32 = 0x100_0000;
+/// `waitid`'s `idtype_t` (musl).
+pub const P_ALL: i32 = 0;
+pub const P_PID: i32 = 1;
+pub const P_PGID: i32 = 2;
+/// `si_code` of `SIGCHLD` (musl).
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+
+/// `waitid`'s `siginfo_t` words for an ended child, from its `W*`
+/// status: (`si_code`, `si_status`) — the exit code, or the signal.
+pub fn child_info(status: i32) -> (i32, i32) {
+    if wifexited(status) {
+        (CLD_EXITED, wexitstatus(status))
+    } else {
+        (CLD_KILLED, wtermsig(status))
+    }
+}
 
 // -- the fd map's wire words (v5) ---------------------------------------
 
@@ -501,20 +526,38 @@ pub fn compile_fd_map(
     Ok(map.into_values().collect())
 }
 
-/// The death word's plane decode (the manager's raw `TASK_DEATH_*|
-/// payload` onto the wait-status contract above): the kind rides the
-/// top three bits — EXIT (`1<<60`) answers the exit code, KILL
-/// (`1<<61`) answers `-SIGKILL`, FAULT (`1<<62`) answers `-SIGSEGV`
-/// (the vector's own honest simplification — every fault death is a
-/// segfault word; a finer vector row is the signal round's).
+/// The exit word of a process a signal's default action ends
+/// ([`permabi::PM_EXIT_SIGNALED`]): the parent sees `WIFSIGNALED`.
+pub fn signal_exit_word(sig: i32) -> i32 {
+    permabi::PM_EXIT_SIGNALED as i32 | (sig & 0x7f)
+}
+
+/// The signal of a CPU exception that ended a process (x86 vectors):
+/// divide error — `SIGFPE`, breakpoint — `SIGTRAP`, invalid opcode —
+/// `SIGILL`, x87 and SIMD errors — `SIGFPE`, alignment check —
+/// `SIGBUS`, the rest — `SIGSEGV`.
+pub fn fault_signal(vector: u64) -> i32 {
+    match vector {
+        0 | 16 | 19 => 8, // #DE, #MF, #XM
+        3 => 5,           // #BP
+        6 => 4,           // #UD
+        17 => 7,          // #AC
+        _ => 11,
+    }
+}
+
+/// The death word (the manager's `TASK_DEATH_*|payload`) as the wait
+/// status above: an exit code, or the negative signal that ended it —
+/// a libposix default action ([`signal_exit_word`]), `SIGKILL` for a
+/// kill, the exception's signal for a fault.
 pub fn death_word_to_status(word: u64) -> i32 {
     let kind = word >> 60;
-    let payload = (word & permabi::PM_DEATH_MASK) as i32;
+    let payload = word & permabi::PM_DEATH_MASK;
     match kind {
-        1 => payload & 0xff,  // EXIT: the exit code
-        2 => -9,              // KILL: SIGKILL's own word
-        4 => -11,             // FAULT: SIGSEGV's own word
-        _ => payload & 0xff,  // unknown: the payload's word
+        1 if payload & permabi::PM_EXIT_SIGNALED != 0 && payload & 0x7f != 0 => -((payload & 0x7f) as i32),
+        2 => -9,
+        4 => -fault_signal(payload),
+        _ => (payload & 0xff) as i32,
     }
 }
 
@@ -821,6 +864,11 @@ mod tests {
         assert_eq!(death_word_to_status((1 << 60) | 0), 0);
         assert_eq!(death_word_to_status(1 << 61), -9);
         assert_eq!(death_word_to_status((1 << 62) | 14), -11);
+        assert_eq!(death_word_to_status((1 << 62) | 0), -8, "#DE is SIGFPE");
+        assert_eq!(death_word_to_status((1 << 62) | 6), -4, "#UD is SIGILL");
+        let term = signal_exit_word(15) as u64;
+        assert_eq!(death_word_to_status((1 << 60) | term), -15, "a default action's death");
+        assert_eq!(death_word_to_status((1 << 60) | 143), 143, "a plain exit stays an exit");
     }
 
     /// The birth blob's round trip: argv/envp/fd rows whole (the 6-field

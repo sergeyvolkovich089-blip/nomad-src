@@ -28,7 +28,8 @@ typedef unsigned long sigset_t;
 
 /* siginfo_t (B.3 SA_SIGINFO): musl's x86-64 layout — 128 bytes, the
  * payload union at offset 16 (si_pid/si_uid for kill, si_addr for a
- * fault). libposix fills si_signo/si_code and the fault address. */
+ * fault, si_status at 24 for SIGCHLD). libposix fills si_signo/si_code
+ * and the fault address; waitid fills the SIGCHLD words. */
 typedef struct {
     int si_signo;
     int si_errno;
@@ -38,8 +39,10 @@ typedef struct {
         char __pad[112];
         struct { int si_pid; int si_uid; } _kill;
         struct { void *si_addr; } _sigfault;
+        struct { int si_pid; int si_uid; int si_status; } _sigchld;
     } _sifields;
 } siginfo_t;
+#define si_status _sifields._sigchld.si_status
 #define si_pid _sifields._kill.si_pid
 #define si_uid _sifields._kill.si_uid
 #define si_addr _sifields._sigfault.si_addr

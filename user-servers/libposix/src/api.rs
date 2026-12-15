@@ -232,6 +232,10 @@ pub struct Posix<V: Vfs, C: Console, P: Planes> {
     /// monotonic, so a stale close is a safe no-op) and on a spawn
     /// refusal (the rollback word: the child never adopted them).
     child_aliases: BTreeMap<u64, Vec<u64>>,
+    /// Children already taken from the manager but left waitable by
+    /// `WNOWAIT` (`waitid`): the next wait answers them first. The
+    /// status is the `W*`-encoded word.
+    kept: Vec<crate::task::WaitWord>,
     /// The alarm's deadline (nanoseconds on the clock's own scale;
     /// `None` = disarmed).
     alarm_at: Option<u64>,
@@ -281,6 +285,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             editor: LineEditor::new(),
             children: BTreeSet::new(),
             child_aliases: BTreeMap::new(),
+            kept: Vec::new(),
             alarm_at: None,
             umask: 0o022,
             mem: MemCore::default_arena(),
@@ -2095,7 +2100,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 return Ok(()); // the existence probe
             }
             if sig == crate::signal::SIGKILL {
-                self.planes.task().exit(128 + sig); // never returns
+                self.planes.task().exit(crate::task::signal_exit_word(sig)); // never returns
             }
             self.signals.with(|b| b.enqueue(sig))
         } else if pid <= 0 {
@@ -2582,6 +2587,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if !self.children.iter().any(|c| *c == pid || pid == 0) {
             return Err(Errno::Child);
         }
+        if let Some(w) = self.take_kept(pid, false) {
+            return Ok(Some(w));
+        }
         let got = self.planes.task().wait_armed(pid);
         self.reaped(got)
     }
@@ -2596,12 +2604,18 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         &mut self,
         got: Result<Option<crate::task::WaitWord>, Errno>,
     ) -> Result<Option<crate::task::WaitWord>, Errno> {
+        self.reaped_keeping(got, false)
+    }
+
+    /// [`Self::reaped`]; `keep` (`WNOWAIT`) leaves the child waitable:
+    /// its word goes to [`Self::kept`] for the next wait.
+    fn reaped_keeping(
+        &mut self,
+        got: Result<Option<crate::task::WaitWord>, Errno>,
+        keep: bool,
+    ) -> Result<Option<crate::task::WaitWord>, Errno> {
         match got {
             Ok(Some(w)) => {
-                self.children.remove(&w.pid);
-                if let Some(aliases) = self.child_aliases.remove(&w.pid) {
-                    self.close_child_handles(&aliases);
-                }
                 let _ = self.signals.with(|b| b.enqueue(crate::signal::SIGCHLD));
                 let status = if w.status < 0 {
                     // A signal death: the status IS the signal word
@@ -2610,11 +2624,37 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 } else {
                     crate::task::w_exit(w.status)
                 };
-                Ok(Some(crate::task::WaitWord { pid: w.pid, status }))
+                let w = crate::task::WaitWord { pid: w.pid, status };
+                if keep {
+                    self.kept.push(w);
+                } else {
+                    self.retire_child(w.pid);
+                }
+                Ok(Some(w))
             }
             Ok(None) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The child is reported for good: its row and fd aliases go.
+    fn retire_child(&mut self, pid: u64) {
+        self.children.remove(&pid);
+        if let Some(aliases) = self.child_aliases.remove(&pid) {
+            self.close_child_handles(&aliases);
+        }
+    }
+
+    /// A child taken earlier with `WNOWAIT` that `pid` (0 — any)
+    /// matches; `keep` leaves it waitable again.
+    fn take_kept(&mut self, pid: u64, keep: bool) -> Option<crate::task::WaitWord> {
+        let i = self.kept.iter().position(|w| pid == 0 || w.pid == pid)?;
+        let w = self.kept[i];
+        if !keep {
+            self.kept.remove(i);
+            self.retire_child(w.pid);
+        }
+        Some(w)
     }
 
     // -- the termios plane (v9) ---------------------------------------------
@@ -3467,13 +3507,13 @@ pub mod blocking {
     /// Delivers the signals that are due, lowest first: each handler
     /// runs with no borrow of the state (the C surface's owner lets the
     /// lock go for it too), one that ends the process exits here
-    /// (`128 + sig`). `true` — a handler ran. ROADMAP B.4 4b: the poll
+    /// ([`crate::task::signal_exit_word`]). `true` — a handler ran. ROADMAP B.4 4b: the poll
     /// points only notice; this is where delivery happens — between a
     /// wait's tries and when a C call returns.
     pub fn deliver<V: Vfs, C: Console, P: Planes>(h: &mut (impl Held<V, C, P> + ?Sized)) -> bool {
         let signals = h.posix().signals;
         signals.deliver(&mut |sig| {
-            h.posix().planes.task().exit(128 + sig);
+            h.posix().planes.task().exit(crate::task::signal_exit_word(sig));
         })
     }
 
@@ -3606,19 +3646,34 @@ pub mod blocking {
         pid: u64,
         nohang: bool,
     ) -> Result<Option<crate::task::WaitWord>, Errno> {
+        wait_child(h, pid, nohang, false)
+    }
+
+    /// `waitpid`/`waitid` for an ended child: `pid` 0 or `u64::MAX` —
+    /// any. `keep` (`WNOWAIT`) answers the child and leaves it
+    /// waitable.
+    pub fn wait_child<V: Vfs, C: Console, P: Planes>(
+        h: &mut (impl Held<V, C, P> + ?Sized),
+        pid: u64,
+        nohang: bool,
+        keep: bool,
+    ) -> Result<Option<crate::task::WaitWord>, Errno> {
         let p = h.posix();
         let pid = if pid == u64::MAX { 0 } else { pid };
         if !p.children.iter().any(|c| *c == pid || pid == 0) {
             return Err(Errno::Child);
         }
+        if let Some(w) = p.take_kept(pid, keep) {
+            return Ok(Some(w));
+        }
         if nohang {
             let got = p.planes.task().wait(pid);
-            return p.reaped(got);
+            return p.reaped_keeping(got, keep);
         }
         block(h, None, OnSignal::Restart, |p, wakes| {
             let (got, rings) = p.planes.task().wait_ringing(pid)?;
             wakes.all = rings;
-            p.reaped(Ok(got))?.ok_or(Errno::Again)
+            p.reaped_keeping(Ok(got), keep)?.ok_or(Errno::Again)
         })
     }
 }

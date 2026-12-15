@@ -18,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -548,6 +549,18 @@ int gettimeofday(struct timeval *tv, void *tz) {
 }
 pid_t waitpid(pid_t pid, int *status, int options) { CHECK(posix_waitpid(pid, status, options)); }
 pid_t wait(int *status) { return waitpid(-1, status, 0); }
+int posix_waitid(int idtype, long id, siginfo_t *info, int options);
+int waitid(idtype_t idtype, id_t id, siginfo_t *info, int options) {
+    CHECK(posix_waitid((int)idtype, (long)id, info, options));
+}
+/* No times: the manager keeps none for a reaped child. */
+pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage) {
+    pid_t r = waitpid(pid, status, options);
+    if (r > 0 && usage)
+        memset(usage, 0, sizeof(*usage));
+    return r;
+}
+pid_t wait3(int *status, int options, struct rusage *usage) { return wait4(-1, status, options, usage); }
 
 /* --- <pwd.h> ------------------------------------------------------------ */
 

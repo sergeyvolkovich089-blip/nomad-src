@@ -14,4 +14,6 @@
 #include <llvm-libc-types/suseconds_t.h>
 #include <llvm-libc-types/time_t.h>
 #include <llvm-libc-types/uid_t.h>
+/* POSIX: holds a pid_t, uid_t or gid_t (musl: unsigned). */
+typedef unsigned id_t;
 #endif

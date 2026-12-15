@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
@@ -528,6 +529,26 @@ static int check_child_launch(void) {
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
   if (!bad)
     printf("posix-smoke: child launch ok (pid %ld)\n", (long)pid);
+
+  /* Process model A: a child a signal ends is WIFSIGNALED, not an
+   * exit code. waitid with WNOWAIT reports it and leaves it waitable;
+   * waitpid then reaps it; nothing is left. */
+  char *envt[] = {"POSIX_SMOKE_CHILD=term", 0};
+  CHECK(posix_spawn(&pid, "/system/bin/posix-smoke", argv, envt, 0, 0) == 0);
+  if (bad)
+    return bad;
+  siginfo_t si;
+  memset(&si, 0xff, sizeof si);
+  CHECK(waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) == 0);
+  CHECK(si.si_signo == SIGCHLD && si.si_code == CLD_KILLED && si.si_pid == (pid_t)pid &&
+        si.si_status == SIGTERM);
+  status = 0;
+  CHECK(waitpid((pid_t)pid, &status, WNOHANG) == (pid_t)pid);
+  CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM && !WIFEXITED(status));
+  CHECK(waitpid((pid_t)pid, &status, WNOHANG) == -1 && errno == ECHILD);
+  CHECK(waitid(P_ALL, 0, &si, 0) == -1 && errno == EINVAL);
+  if (!bad)
+    puts("posix-smoke: signal death ok");
   return bad;
 }
 
@@ -535,6 +556,10 @@ static int check_child_launch(void) {
 
 int main(void) {
   if (getenv("POSIX_SMOKE_CHILD")) {
+    if (strcmp(getenv("POSIX_SMOKE_CHILD"), "term") == 0) {
+      kill(getpid(), SIGTERM); /* the default action ends it here */
+      return 44;
+    }
     struct stat st;
     return stat("/system/bin/posix-smoke", &st) == 0 && S_ISREG(st.st_mode) ? 42 : 43;
   }

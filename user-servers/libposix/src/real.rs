@@ -2880,7 +2880,7 @@ pub mod c {
     /// border of the calls that take only the signals' lock.
     fn deliver_signals(s: &crate::signal::Signals) -> bool {
         let e = errno();
-        let ran = s.deliver(&mut |sig| nomad::task::task_exit(128 + sig as usize));
+        let ran = s.deliver(&mut |sig| nomad::task::task_exit(crate::task::signal_exit_word(sig) as usize));
         set_errno(e);
         ran
     }
@@ -3329,7 +3329,7 @@ pub mod c {
     /// SIGFPE/SIGBUS/SIGTRAP) goes to the broker: a catch handler runs
     /// right here (it may long-jump out; the kernel's block is lifted
     /// first so that leaving without returning never wedges delivery),
-    /// anything else ends the process with `128+sig`. Returning
+    /// anything else ends the process as killed by `sig`. Returning
     /// resumes the faulting instruction through `UPCALL_RETURN`.
     #[unsafe(no_mangle)]
     extern "C" fn posix_upcall_body(reason: u64, frame: *mut nomad::task::UpcallFrame) {
@@ -3369,7 +3369,7 @@ pub mod c {
         crate::lock::enter();
         let taken = match state() {
             Ok(mut st) => st.fault_take(sig, code, addr),
-            Err(_) => nomad::task::task_exit(128 + sig as usize),
+            Err(_) => nomad::task::task_exit(crate::task::signal_exit_word(sig) as usize),
         };
         crate::lock::leave();
         match taken {
@@ -4846,6 +4846,61 @@ pub mod c {
         }
     }
 
+    /// `waitid(2)`: `P_ALL`/`P_PID` (process groups come with step C of
+    /// the process model); `WEXITED` must be asked, `WNOHANG` and
+    /// `WNOWAIT` are honoured. Stopped and continued children come with
+    /// job control. `info` gets `SIGCHLD`, `CLD_EXITED`/`CLD_KILLED`,
+    /// the pid and the status; with `WNOHANG` and nothing ended its
+    /// `si_pid` is 0.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_waitid(idtype: i32, id: i64, info: *mut u8, options: i32) -> i32 {
+        use crate::task::{P_ALL, P_PID, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED};
+        let known = WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT;
+        if options & !known != 0 || options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let pid = match idtype {
+            P_ALL => 0,
+            P_PID if id > 0 => id as u64,
+            _ => {
+                set_errno(Errno::InVal.code());
+                return -1;
+            }
+        };
+        if options & WEXITED == 0 {
+            // Only stops and continues asked: none are reported yet.
+            set_errno(Errno::Child.code());
+            return -1;
+        }
+        let mut st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let got = crate::api::blocking::wait_child(&mut st, pid, options & WNOHANG != 0, options & WNOWAIT != 0);
+        drop(st);
+        let w = match answer(got) {
+            Ok(w) => w,
+            Err(_) => return -1,
+        };
+        if let Some(info) = unsafe { (info as *mut [u8; 128]).as_mut() } {
+            *info = [0; 128];
+            if let Some(w) = w {
+                let (code, status) = crate::task::child_info(w.status);
+                let put = |b: &mut [u8; 128], at: usize, v: i32| b[at..at + 4].copy_from_slice(&v.to_ne_bytes());
+                put(info, 0, crate::signal::SIGCHLD);
+                put(info, 8, code);
+                put(info, 16, w.pid as i32);
+                put(info, 24, status);
+            }
+        }
+        set_errno(0);
+        0
+    }
+
     /// The event loop's `waitpid` (2026-12-08): like `WNOHANG`, but a
     /// live child also arms a wake on [`nomad_wait_handle`] — the loop
     /// sleeps on that handle (its channels bound to it too) instead of
@@ -4896,7 +4951,7 @@ pub mod c {
                 return -1;
             }
             if sig == crate::signal::SIGKILL {
-                nomad::task::task_exit(128 + sig as usize);
+                nomad::task::task_exit(crate::task::signal_exit_word(sig) as usize);
             }
             if let Err(e) = s.with(|b| b.enqueue(sig)) {
                 set_errno(e.code());

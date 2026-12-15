@@ -14,7 +14,7 @@
 //! broker delivers it AT ONCE ([`SignalBroker::deliver_fault`]): a
 //! catch handler runs (it may long-jump out; returning resumes the
 //! faulting instruction), anything else — default, ignored, blocked —
-//! ends the process with `128+sig`. Armed at `posix_init_full` and by
+//! ends the process as killed by the signal (`task::signal_exit_word`). Armed at `posix_init_full` and by
 //! every spawned thread's trampoline. Stand check: `libc/tests/
 //! posix-smoke.c` (NULL store x2 -> handler -> long jump). An
 //! asynchronous signal arrives as a `TASK_KICK` after the door word and
@@ -770,7 +770,7 @@ pub enum FaultOutcome {
     /// unless the handler left through a long jump).
     Ran,
     /// No handler, ignored or blocked: a synchronous fault cannot be
-    /// ignored (POSIX: undefined) — the process dies with `128+sig`.
+    /// ignored (POSIX: undefined) — the process dies of the signal.
     Die(i32),
 }
 

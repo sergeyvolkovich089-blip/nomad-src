@@ -456,6 +456,13 @@ pub const PM_AUTH_REFUSED: u64 = 3;
 /// statuses are 32-bit). Any other event word IS the death word.
 pub const PM_WATCH_EXEC: u64 = 1 << 59;
 
+/// The exit word of a process a signal ended (ROADMAP B.4, process
+/// model A): libposix exits with `PM_EXIT_SIGNALED | sig` when a
+/// signal's default action ends it, so the parent's `waitpid` answers
+/// `WIFSIGNALED` with `WTERMSIG == sig`, not an exit code. An exit code
+/// is 8 bits, so the bit never meets one.
+pub const PM_EXIT_SIGNALED: u64 = 1 << 30;
+
 /// The kernel's death kinds (mirrors of `TASK_DEATH_*`, the top three
 /// bits of every death word — permabi stays free of the syscall crate).
 pub const PM_DEATH_EXIT: u64 = 1 << 60;
