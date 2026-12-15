@@ -8,15 +8,17 @@
 //!   thread waits;
 //! - while a signal handler runs (`signal::run_handler`): the handler is
 //!   program code and may leave through a long jump, which would
-//!   otherwise keep the lock taken for good.
+//!   otherwise keep the lock taken for good. Since 4b no reference to
+//!   the state is alive then either: handlers run at a call's border.
 //!
 //! Until C has threads (step 5) nothing contends for it: acquiring spins
 //! with a yield, as the thread book's lock does. A futex comes with the
 //! threads.
 //!
-//! The lock order of the library, outer first: [`STATE`] → (from 4b:
-//! signals → directory and umask, environment, children) → the thread
-//! book's lock (`real::c::global_lock`). Take them only in this order;
+//! The lock order of the library, outer first: [`STATE`] → the
+//! signals' lock (`signal::Signals`, 4b) → (from 4c: directory and
+//! umask, environment, children) → the thread book's lock
+//! (`real::c::global_lock`). Take them only in this order;
 //! never take [`STATE`] while holding the thread book's lock.
 //!
 //! [`depth`] counts this thread's libposix calls in flight: the

@@ -398,9 +398,6 @@ pub struct SignalBroker {
     /// row restarts instead of answering `EINTR`. Taken (cleared) by
     /// the C row that reads it.
     restart: bool,
-    /// The blocked word before the running handler wore its mask — the
-    /// restore target (a long-jumping handler skips the restore).
-    mask_before: Sigset,
 }
 
 impl SignalBroker {
@@ -412,7 +409,6 @@ impl SignalBroker {
             actions: from_fn(|_| Sigaction::new()),
             blocked: Sigset::empty(),
             restart: false,
-            mask_before: Sigset::empty(),
         }
     }
 
@@ -540,43 +536,79 @@ impl SignalBroker {
         Ok(())
     }
 
-    /// The delivery word — ONE signal, the lowest deliverable number
-    /// (musl's own order). See [`Outcome`]: the broker never exits
-    /// and never touches the task plane; the api layer owns the
-    /// `Term` path.
-    pub fn deliver(&mut self) -> Outcome {
-        // SIGKILL skips the block check (the unblockable word).
-        let sig = if self.pending.has(SIGKILL) {
-            SIGKILL
-        } else {
-            match self.pending.iter().into_iter().find(|s| !self.blocked.has(*s)) {
-                Some(s) => s,
-                None => return Outcome::Calm,
+    /// The signal [`Self::take`] would deliver next, without taking it:
+    /// the lowest unblocked pending one (`SIGKILL` first).
+    fn next_due(&self) -> Option<i32> {
+        if self.pending.has(SIGKILL) {
+            return Some(SIGKILL);
+        }
+        self.pending.iter().into_iter().find(|s| !self.blocked.has(*s))
+    }
+
+    /// Whether a pending signal would interrupt the call now: one with a
+    /// handler, or one whose default ends the process. Quiet ones
+    /// (ignored, or a default that drops them) are dropped here.
+    /// ROADMAP B.4 4b: the poll point only notices; the handler runs
+    /// later, at the call's border, with no borrow of the state.
+    pub fn due(&mut self) -> bool {
+        while let Some(sig) = self.next_due() {
+            match self.actions[sig as usize].handler {
+                SigHandler::Catch(_) | SigHandler::CatchInfo(_) => return true,
+                SigHandler::Default if default_terminates(sig) => return true,
+                SigHandler::Ignore | SigHandler::Default => self.pending.del(sig),
             }
+        }
+        false
+    }
+
+    /// Takes ONE signal for delivery, the lowest deliverable number
+    /// (musl's own order). A handler's mask is worn at once; the
+    /// caller runs the handler ([`invoke`]) holding nothing, then gives
+    /// the mask back with [`Self::finish`]. The broker never exits and
+    /// never touches the task plane: the caller owns `Term`.
+    pub fn take(&mut self) -> Delivery {
+        let Some(sig) = self.next_due() else {
+            return Delivery::Calm;
         };
         self.pending.del(sig);
         let act = self.actions[sig as usize];
         match act.handler {
-            SigHandler::Ignore => Outcome::Dropped, // raced an un-ignore: quiet
-            SigHandler::Catch(h) => {
-                self.wear_mask(sig, &act);
-                run_handler(h, sig);
-                self.blocked = self.mask_before;
-                Outcome::Ran
-            }
-            SigHandler::CatchInfo(h) => {
-                self.wear_mask(sig, &act);
-                let mut info = SigInfo::user(sig, 0, 0);
-                run_handler_info(h, sig, &mut info);
-                self.blocked = self.mask_before;
-                Outcome::Ran
+            SigHandler::Ignore => Delivery::Dropped, // raced an un-ignore: quiet
+            SigHandler::Catch(_) | SigHandler::CatchInfo(_) => {
+                let restore = self.wear_mask(sig, &act);
+                Delivery::Run(Pending { handler: act.handler, sig, info: SigInfo::user(sig, 0, 0), restore })
             }
             SigHandler::Default => {
                 if default_terminates(sig) {
-                    Outcome::Term(sig)
+                    Delivery::Term(sig)
                 } else {
-                    Outcome::Dropped
+                    Delivery::Dropped
                 }
+            }
+        }
+    }
+
+    /// A handler [`Self::take`] handed out has returned: its mask comes
+    /// off. (A handler that long-jumped out never comes here;
+    /// `siglongjmp` restores the mask it saved.)
+    pub fn finish(&mut self, restore: Sigset) {
+        self.blocked = restore;
+        self.blocked.del(SIGKILL);
+        self.blocked.del(19);
+    }
+
+    /// [`Self::take`], [`invoke`] and [`Self::finish`] in one, for a
+    /// caller that may run the handler where it stands (the broker's
+    /// own tests).
+    pub fn deliver(&mut self) -> Outcome {
+        match self.take() {
+            Delivery::Calm => Outcome::Calm,
+            Delivery::Dropped => Outcome::Dropped,
+            Delivery::Term(sig) => Outcome::Term(sig),
+            Delivery::Run(mut p) => {
+                invoke(&mut p);
+                self.finish(p.restore);
+                Outcome::Ran
             }
         }
     }
@@ -584,14 +616,15 @@ impl SignalBroker {
     /// The handler's mask discipline (shared by both catch shapes):
     /// `SA_RESETHAND` resets BEFORE the call, the worn mask is the old
     /// union `sa_mask` (+ the signal itself unless `SA_NODEFER`), the
-    /// old word stashed for the restore, and the `SA_RESTART` hint set.
-    /// `mask_before` holds the restore word (a long-jumping handler
-    /// never reaches the restore — `siglongjmp` owns that path).
-    fn wear_mask(&mut self, sig: i32, act: &Sigaction) {
+    /// old word answered for the restore (it rides in the [`Pending`],
+    /// so a nested handler keeps its own), and the `SA_RESTART` hint
+    /// set. A long-jumping handler never reaches the restore —
+    /// `siglongjmp` owns that path.
+    fn wear_mask(&mut self, sig: i32, act: &Sigaction) -> Sigset {
         if act.flags & SA_RESETHAND != 0 {
             self.actions[sig as usize] = Sigaction::new();
         }
-        self.mask_before = self.blocked;
+        let before = self.blocked;
         self.blocked = self.blocked.union(act.mask);
         if act.flags & SA_NODEFER == 0 {
             self.blocked.add(sig);
@@ -599,6 +632,108 @@ impl SignalBroker {
         self.blocked.del(SIGKILL);
         self.blocked.del(19);
         self.restart = act.flags & SA_RESTART != 0;
+        before
+    }
+}
+
+/// The process's signals under their own lock (ROADMAP B.4 4b): the
+/// asynchronous trampoline, `kill` to itself, `sigaction`, `sigprocmask`
+/// and `sigpending` take only this lock, never the state's. In the lock
+/// order it comes after the state's lock and before the thread book's.
+/// The lock is never held while a handler runs: [`SignalBroker::take`]
+/// under it, [`invoke`] outside, [`SignalBroker::finish`] under it again.
+pub struct Signals {
+    lock: crate::lock::StateLock,
+    broker: core::cell::UnsafeCell<SignalBroker>,
+}
+
+// SAFETY: the broker is only reached through `with`, under the lock.
+unsafe impl Sync for Signals {}
+
+impl Signals {
+    pub fn new() -> Self {
+        Self { lock: crate::lock::StateLock::new(), broker: core::cell::UnsafeCell::new(SignalBroker::new()) }
+    }
+
+    /// A fresh set that lives as long as the process: `Posix` and the
+    /// lock-free C paths share it by reference.
+    pub fn leak() -> &'static Signals {
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(Signals::new()))
+    }
+
+    /// Runs `f` on the broker under the lock. `f` must not run a handler
+    /// or wait.
+    pub fn with<R>(&self, f: impl FnOnce(&mut SignalBroker) -> R) -> R {
+        self.lock.acquire();
+        // SAFETY: the lock is ours; `f` cannot reach `with` again, as
+        // it only sees the broker.
+        let r = f(unsafe { &mut *self.broker.get() });
+        self.lock.release();
+        r
+    }
+
+    /// Delivers what is due, lowest first, each handler with no lock of
+    /// this set held; `exit` ends the process for a terminating one.
+    /// `true` — a handler ran.
+    pub fn deliver(&self, exit: &mut dyn FnMut(i32)) -> bool {
+        let mut ran = false;
+        loop {
+            match self.with(|b| b.take()) {
+                Delivery::Calm => return ran,
+                Delivery::Dropped => {}
+                Delivery::Term(sig) => exit(sig),
+                Delivery::Run(mut p) => {
+                    invoke(&mut p);
+                    self.with(|b| b.finish(p.restore));
+                    ran = true;
+                }
+            }
+        }
+    }
+}
+
+impl Default for Signals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What [`SignalBroker::take`] hands out.
+#[derive(Clone, Copy, Debug)]
+pub enum Delivery {
+    /// Nothing pending and deliverable.
+    Calm,
+    /// A quiet one was dropped.
+    Dropped,
+    /// A default-terminative signal came due: the caller exits.
+    Term(i32),
+    /// A handler to run, its mask already worn.
+    Run(Pending),
+}
+
+/// A handler taken for delivery ([`SignalBroker::take`]).
+#[derive(Clone, Copy)]
+pub struct Pending {
+    handler: SigHandler,
+    sig: i32,
+    info: SigInfo,
+    /// The blocked set to restore once the handler returns.
+    pub restore: Sigset,
+}
+
+impl core::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Pending").field("sig", &self.sig).finish_non_exhaustive()
+    }
+}
+
+/// Runs a taken handler. The caller must hold no borrow of the state:
+/// the handler is program code and may call libposix (ROADMAP B.4 4b).
+pub fn invoke(p: &mut Pending) {
+    match p.handler {
+        SigHandler::Catch(h) => run_handler(h, p.sig),
+        SigHandler::CatchInfo(h) => run_handler_info(h, p.sig, &mut p.info),
+        SigHandler::Ignore | SigHandler::Default => {}
     }
 }
 
@@ -646,25 +781,29 @@ impl SignalBroker {
     /// fault forever. `code`/`addr` feed the `SA_SIGINFO` handler's
     /// `siginfo_t` (B.3): the `si_code` flavour and the faulting address.
     pub fn deliver_fault(&mut self, sig: i32, code: i32, addr: u64) -> FaultOutcome {
+        match self.take_fault(sig, code, addr) {
+            Ok(mut p) => {
+                invoke(&mut p);
+                self.finish(p.restore);
+                FaultOutcome::Ran
+            }
+            Err(sig) => FaultOutcome::Die(sig),
+        }
+    }
+
+    /// The fault's handler, taken as [`Self::take`] does (mask worn), or
+    /// `Err(sig)`: the process dies (no handler, blocked or ignored).
+    pub fn take_fault(&mut self, sig: i32, code: i32, addr: u64) -> Result<Pending, i32> {
         if !(1..=SIG_WALL).contains(&sig) || self.blocked.has(sig) {
-            return FaultOutcome::Die(sig);
+            return Err(sig);
         }
         let act = self.actions[sig as usize];
         match act.handler {
-            SigHandler::Catch(h) => {
-                self.wear_mask(sig, &act);
-                run_handler(h, sig);
-                self.blocked = self.mask_before;
-                FaultOutcome::Ran
+            SigHandler::Catch(_) | SigHandler::CatchInfo(_) => {
+                let restore = self.wear_mask(sig, &act);
+                Ok(Pending { handler: act.handler, sig, info: SigInfo::fault(sig, code, addr), restore })
             }
-            SigHandler::CatchInfo(h) => {
-                self.wear_mask(sig, &act);
-                let mut info = SigInfo::fault(sig, code, addr);
-                run_handler_info(h, sig, &mut info);
-                self.blocked = self.mask_before;
-                FaultOutcome::Ran
-            }
-            _ => FaultOutcome::Die(sig),
+            _ => Err(sig),
         }
     }
 }
@@ -695,6 +834,52 @@ mod tests {
     static RAN: AtomicI32 = AtomicI32::new(-1);
     extern "C" fn mark(sig: i32) {
         RAN.store(sig, Ordering::Relaxed);
+    }
+
+    /// B.4 4b: the signals' own set — a handler runs with its lock let
+    /// go (the handler may take it: `kill` to itself inside it), a
+    /// terminating one goes to the caller's exit.
+    #[test]
+    fn the_signals_set_delivers_outside_its_lock() {
+        let s = Signals::leak();
+        let act = Sigaction { handler: SigHandler::Catch(mark), mask: Sigset::empty(), flags: 0 };
+        s.with(|b| b.set_action(SIGUSR1, act)).unwrap();
+        s.with(|b| b.enqueue(SIGUSR1)).unwrap();
+        s.with(|b| b.enqueue(SIGTERM)).unwrap();
+        RAN.store(-1, Ordering::Relaxed);
+        let mut exits = alloc::vec::Vec::new();
+        assert!(s.deliver(&mut |sig| exits.push(sig)));
+        assert_eq!(RAN.load(Ordering::Relaxed), SIGUSR1);
+        assert_eq!(exits, alloc::vec![SIGTERM]);
+        assert!(!s.lock.held(), "no lock left behind");
+        assert_eq!(s.with(|b| b.blocked_set()), Sigset::empty());
+    }
+
+    /// B.4 4b: a handler taken while another one runs (the inner
+    /// call's border) keeps its own restore word; each `finish` puts
+    /// back exactly what its `take` covered, and the poll point only
+    /// notices (`due`), dropping the quiet ones.
+    #[test]
+    fn nested_handlers_restore_their_own_masks() {
+        let mut b = SignalBroker::new();
+        let act = Sigaction { handler: SigHandler::Catch(mark), mask: Sigset::empty(), flags: 0 };
+        b.set_action(SIGUSR1, act).unwrap();
+        b.set_action(SIGUSR2, act).unwrap();
+        b.enqueue(SIGCHLD).unwrap(); // default: dropped quietly
+        assert!(!b.due());
+        assert!(b.pending().iter().is_empty());
+        b.enqueue(SIGUSR1).unwrap();
+        assert!(b.due());
+        let Delivery::Run(outer) = b.take() else { panic!("usr1 runs") };
+        assert!(b.blocked_set().has(SIGUSR1));
+        b.enqueue(SIGUSR2).unwrap();
+        let Delivery::Run(inner) = b.take() else { panic!("usr2 runs") };
+        assert!(b.blocked_set().has(SIGUSR1) && b.blocked_set().has(SIGUSR2));
+        b.finish(inner.restore);
+        assert!(b.blocked_set().has(SIGUSR1) && !b.blocked_set().has(SIGUSR2));
+        b.finish(outer.restore);
+        assert_eq!(b.blocked_set(), Sigset::empty());
+        assert!(matches!(b.take(), Delivery::Calm));
     }
 
     /// The action row: install/get round trip, the untouchable pair

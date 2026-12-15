@@ -12,7 +12,7 @@ use crate::errno::Errno;
 use crate::netsock::Socket;
 use crate::planes::Planes;
 use crate::procfs::Facts;
-use crate::signal::{Outcome, SIGALRM, SignalBroker};
+use crate::signal::{SIGALRM, Signals};
 use crate::stat::Stat;
 use crate::stdio::Console;
 use crate::table::{FdTable, OpenFile};
@@ -40,35 +40,34 @@ pub struct Cx<'a> {
     pub console: &'a mut dyn Console,
     pub editor: &'a mut LineEditor,
     pub termios: &'a Termios,
-    /// What [`Cx::poll_gate`] delivers from.
-    pub signals: &'a mut SignalBroker,
+    /// What [`Cx::poll_gate`] notices in.
+    pub signals: &'a Signals,
     pub alarm_at: &'a mut Option<u64>,
-    /// A signal handler ran on the way into this call, or during it.
+    /// A signal that interrupts the call came due on the way in, or
+    /// during it: its handler runs when the call ends.
     pub interrupted: bool,
 }
 
 impl Cx<'_> {
-    /// The border where signals are delivered: the ones other processes
-    /// sent, the alarm when it is due, then the pending set, lowest
-    /// first. A caught one sets [`Cx::interrupted`]; one that
-    /// terminates exits right here (`128 + sig`).
+    /// The point where signals are noticed: the ones other processes
+    /// sent and the alarm when it is due join the pending set. One that
+    /// would run a handler or end the process sets [`Cx::interrupted`]:
+    /// the call answers `EINTR` rather than waiting, and the signal is
+    /// delivered at the call's border (`api::blocking::deliver`).
     pub fn poll_gate(&mut self) {
         for sig in self.planes.task().drain_signals() {
-            let _ = self.signals.enqueue(sig);
+            let _ = self.signals.with(|b| b.enqueue(sig));
         }
         if let Some(deadline) = *self.alarm_at {
             if self.planes.clock().now_ns().unwrap_or(0) >= deadline {
                 *self.alarm_at = None;
-                let _ = self.signals.enqueue(SIGALRM);
+                let _ = self.signals.with(|b| b.enqueue(SIGALRM));
             }
         }
-        loop {
-            match self.signals.deliver() {
-                Outcome::Calm => return,
-                Outcome::Ran => self.interrupted = true,
-                Outcome::Dropped => {}
-                Outcome::Term(sig) => self.planes.task().exit(128 + sig),
-            }
+        // ROADMAP B.4 4b: noticed here, delivered at the call's border
+        // (`api::blocking::deliver`), where nothing borrows the state.
+        if self.signals.with(|b| b.due()) {
+            self.interrupted = true;
         }
     }
 

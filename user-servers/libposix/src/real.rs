@@ -1935,6 +1935,10 @@ impl RealTask {
         if door.is_some_and(|door| !bind_door(door)) {
             nomad::log::log(b"libposix: signals do not wake");
         }
+        OWN_PID.store(pid, core::sync::atomic::Ordering::Release);
+        if let Some(door) = door {
+            SIGNAL_DOOR.store(door.0, core::sync::atomic::Ordering::Release);
+        }
         RealTask { pid, pm, fs_service, boot_fs: fs_service, pool, door, wake: None }
     }
 
@@ -2132,28 +2136,10 @@ impl crate::task::TaskPlane for RealTask {
     /// word drops (the door is the signal word's own reserve — a real
     /// session CONNECT would refuse here, the documented v1).
     fn drain_signals(&mut self) -> Vec<i32> {
-        let mut out = Vec::new();
-        let Some(door) = self.door else {
-            return out;
-        };
-        loop {
-            let (res, _badge) = nomad::ipc::ipc_try_recv(door, CapKind::Ref);
-            match res {
-                SysResult::Ok(word) => {
-                    if word as u64 & permabi::PM_SIGNAL_MARK != 0 {
-                        let sig = (word as u64 & 0x7F) as i32;
-                        if (1..=31).contains(&sig) {
-                            out.push(sig);
-                        }
-                    }
-                    // A foreign word on the door: dropped whole (the
-                    // documented discipline — the door is the signal
-                    // plane's own reserve this round).
-                }
-                SysResult::Err(_) => break, // dry (or dead) — either way, drained
-            }
+        match self.door {
+            Some(door) => drain_door(door),
+            None => Vec::new(),
         }
-        out
     }
 
     /// The F round's delivery: `PM_OP_SIGNAL` over the manager's own
@@ -2176,6 +2162,37 @@ impl crate::task::TaskPlane for RealTask {
     fn exit(&self, status: i32) -> ! {
         nomad::task::task_exit(status as usize)
     }
+}
+
+
+/// The process's pid, for the paths that take no state (`kill` to
+/// itself).
+pub(crate) static OWN_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The process's front door (the signal words), `0` when it has none.
+pub(crate) static SIGNAL_DOOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Takes the signal words waiting on the front door.
+pub(crate) fn drain_door(door: CapHandle) -> Vec<i32> {
+    let mut out = Vec::new();
+    loop {
+        let (res, _badge) = nomad::ipc::ipc_try_recv(door, CapKind::Ref);
+        match res {
+            SysResult::Ok(word) => {
+                if word as u64 & permabi::PM_SIGNAL_MARK != 0 {
+                    let sig = (word as u64 & 0x7F) as i32;
+                    if (1..=31).contains(&sig) {
+                        out.push(sig);
+                    }
+                }
+                // A foreign word on the door: dropped whole (the
+                // documented discipline — the door is the signal
+                // plane's own reserve this round).
+            }
+            SysResult::Err(_) => break, // dry (or dead) — either way, drained
+        }
+    }
+    out
 }
 
 /// The real memory plane — the kernel's MEM verbs over the
@@ -2849,6 +2866,25 @@ pub mod c {
         ERRNO.load(core::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The process's signals (set by `posix_init`): the paths that take
+    /// only the signals' lock (ROADMAP B.4 4b) reach them here.
+    static SIGNALS: core::sync::atomic::AtomicPtr<crate::signal::Signals> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+    fn signals() -> Option<&'static crate::signal::Signals> {
+        // SAFETY: set once from a leaked, never-freed set.
+        unsafe { SIGNALS.load(core::sync::atomic::Ordering::Acquire).as_ref() }
+    }
+
+    /// Delivers what is due on `s` with no lock held (errno kept): the
+    /// border of the calls that take only the signals' lock.
+    fn deliver_signals(s: &crate::signal::Signals) -> bool {
+        let e = errno();
+        let ran = s.deliver(&mut |sig| nomad::task::task_exit(128 + sig as usize));
+        set_errno(e);
+        ran
+    }
+
     /// Answers the state, or `EINVAL`'s refusal (an uninit call —
     /// the caller forgot `posix_init`; the answer is a plain -1 +
     /// EINVAL, never a crash). Takes the state's lock
@@ -2858,15 +2894,6 @@ pub mod c {
     fn state() -> Result<St, i32> {
         crate::lock::STATE.acquire();
         held()
-    }
-
-    /// [`state`] when no other thread holds the lock; `None` otherwise
-    /// (or before `posix_init`).
-    fn try_state() -> Option<St> {
-        if !crate::lock::STATE.try_acquire() {
-            return None;
-        }
-        held().ok()
     }
 
     /// The state under the lock this thread just took.
@@ -2882,21 +2909,34 @@ pub mod c {
         Ok(St(r))
     }
 
-    /// The state reference with a drop word: dropping it leaves the call.
-    pub struct St(&'static mut TargetPosix);
+    /// The state under the lock, with a drop word: dropping it leaves the
+    /// call. It keeps a pointer, not a reference: a reference is made
+    /// for each use, so none is alive while a handler runs or the call
+    /// sleeps with the lock let go.
+    pub struct St(*mut TargetPosix);
     impl core::ops::Deref for St {
         type Target = TargetPosix;
         fn deref(&self) -> &TargetPosix {
-            self.0
+            // SAFETY: the lock is ours (see `held`).
+            unsafe { &*self.0 }
         }
     }
     impl core::ops::DerefMut for St {
         fn deref_mut(&mut self) -> &mut TargetPosix {
-            self.0
+            // SAFETY: the lock is ours (see `held`).
+            unsafe { &mut *self.0 }
         }
     }
     impl Drop for St {
+        /// The outermost call delivers what came due on its way
+        /// (ROADMAP B.4 4b), as a kernel does on its way back to user
+        /// mode; the call's errno survives the handlers.
         fn drop(&mut self) {
+            if crate::lock::depth() == 1 {
+                let e = errno();
+                crate::api::blocking::deliver(self);
+                set_errno(e);
+            }
             crate::lock::leave();
             crate::lock::STATE.release();
         }
@@ -2904,7 +2944,8 @@ pub mod c {
 
     impl crate::api::Held<RealVfs, alloc::boxed::Box<dyn Console>, RealPlanes> for St {
         fn posix(&mut self) -> &mut TargetPosix {
-            self.0
+            // SAFETY: the lock is ours (see `held`).
+            unsafe { &mut *self.0 }
         }
 
         /// Sleeps with the state's lock let go: another thread's call
@@ -3245,6 +3286,10 @@ pub mod c {
             // snapshot leaves the tree empty, the refresh word's own
             // retry discipline).
             let _ = posix.refresh_dev();
+            SIGNALS.store(
+                posix.signals_ref() as *const crate::signal::Signals as *mut crate::signal::Signals,
+                core::sync::atomic::Ordering::Release,
+            );
             *slot = Some(posix);
             // PLAN 5.3: faults become signals on the main thread.
             arm_thread_upcall(MAIN_UPCALL_STACK.0.get() as usize, 65536);
@@ -3316,16 +3361,29 @@ pub mod c {
         };
         // SAFETY: the kernel's frame for this very upcall.
         let addr = unsafe { (*frame).fault_addr };
-        match state() {
-            Ok(mut st) => match st.fault_signal(sig, code, addr) {
-                crate::signal::FaultOutcome::Ran => {}
-                crate::signal::FaultOutcome::Die(s) => {
-                    // SAFETY: the kernel's frame, on our alt stack.
-                    unsafe { log_fatal(s, &*frame) };
-                    nomad::task::task_exit(128 + s as usize)
-                }
-            },
+        // The handler runs with the state let go (ROADMAP B.4 4b); if
+        // it long-jumps out, `siglongjmp` puts the mask back.
+        // Counted as one more call in flight, so the state's drop does
+        // not deliver pending asynchronous signals first: the fault is
+        // synchronous and goes before them.
+        crate::lock::enter();
+        let taken = match state() {
+            Ok(mut st) => st.fault_take(sig, code, addr),
             Err(_) => nomad::task::task_exit(128 + sig as usize),
+        };
+        crate::lock::leave();
+        match taken {
+            Ok(mut pending) => {
+                crate::signal::invoke(&mut pending);
+                if let Ok(mut st) = state() {
+                    st.signal_finish(pending.restore);
+                }
+            }
+            Err(s) => {
+                // SAFETY: the kernel's frame, on our alt stack.
+                unsafe { log_fatal(s, &*frame) };
+                nomad::task::task_exit(128 + s as usize)
+            }
         }
     }
 
@@ -3411,10 +3469,16 @@ pub mod c {
     extern "C" fn posix_async_poll() {
         // As in `posix_upcall_body`: the thread's errno is not ours.
         let interrupted = errno();
-        // Another thread inside libposix: the signal waits for this
-        // thread's next poll point rather than for that call.
-        if let Some(mut st) = try_state() {
-            let _ = st.sigpoll();
+        // Only the signals' lock: another thread's call holding the
+        // state does not hold this up (ROADMAP B.4 4b).
+        if let Some(s) = signals() {
+            let door = SIGNAL_DOOR.load(core::sync::atomic::Ordering::Acquire);
+            if door != 0 {
+                for sig in drain_door(CapHandle(door)) {
+                    let _ = s.with(|b| b.enqueue(sig));
+                }
+            }
+            deliver_signals(s);
         }
         set_errno(interrupted);
     }
@@ -3720,19 +3784,9 @@ pub mod c {
     }
 
     /// One call on the state; the error goes to `errno`.
-    fn call<T>(f: impl FnOnce(&mut TargetPosix) -> Result<T, Errno>) -> Result<T, i32> {
-        match state() {
-            Ok(mut st) => answer(f(&mut st)),
-            Err(code) => {
-                set_errno(code);
-                Err(-1)
-            }
-        }
-    }
-
-    /// [`call`] for a call that may wait: `f` gets the lock's owner, so
-    /// the wait lets the lock go while it sleeps ([`crate::api::Held`]).
-    fn call_held<T>(f: impl FnOnce(&mut St) -> Result<T, Errno>) -> Result<T, i32> {
+    /// One call over the state: `f` gets the lock's owner, so a wait
+    /// lets the lock go while it sleeps ([`crate::api::Held`]).
+    fn call<T>(f: impl FnOnce(&mut St) -> Result<T, Errno>) -> Result<T, i32> {
         match state() {
             Ok(mut st) => answer(f(&mut st)),
             Err(code) => {
@@ -4222,7 +4276,7 @@ pub mod c {
     ) -> i32 {
         // SAFETY: the caller's address row, or NULL.
         let addr = unsafe { addr.as_ref() };
-        call_held(|st| crate::api::blocking::connect_wait(st, fd, addr.ok_or(Errno::InVal)?)).map_or(-1, |()| 0)
+        call(|st| crate::api::blocking::connect_wait(st, fd, addr.ok_or(Errno::InVal)?)).map_or(-1, |()| 0)
     }
 
     /// `listen(2)` — the stream door's word (the port the bind stored;
@@ -4254,7 +4308,7 @@ pub mod c {
     ) -> i32 {
         // SAFETY: the caller's address row, or NULL.
         let mut addr = unsafe { addr.as_mut() };
-        call_held(|st| crate::api::blocking::block_on(st, fd, |p| p.accept(fd, addr.as_deref_mut()))).unwrap_or(-1)
+        call(|st| crate::api::blocking::block_on(st, fd, |p| p.accept(fd, addr.as_deref_mut()))).unwrap_or(-1)
     }
 
     /// Resolves a host name to an IPv4 address (network byte order in
@@ -4266,7 +4320,7 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         };
-        call_held(|st| crate::api::blocking::resolve4(st, name)).map_or(-1, |addr| {
+        call(|st| crate::api::blocking::resolve4(st, name)).map_or(-1, |addr| {
             // SAFETY: the caller's four bytes, checked.
             unsafe { *out = addr };
             0
@@ -4530,7 +4584,7 @@ pub mod c {
         };
         // SAFETY: the caller's address row, or NULL.
         let a = unsafe { addr.as_ref() };
-        call_held(|st| crate::api::blocking::block_on(st, fd, |p| p.send_to(fd, data, a))).map_or(-1, |n| n as isize)
+        call(|st| crate::api::blocking::block_on(st, fd, |p| p.send_to(fd, data, a))).map_or(-1, |n| n as isize)
     }
 
     /// `shutdown(2)` (B.2): the local half-close — SHUT_RD reads EOF,
@@ -4621,7 +4675,7 @@ pub mod c {
         };
         // SAFETY: the caller's address row, or NULL.
         let mut a = unsafe { addr.as_mut() };
-        call_held(|st| crate::api::blocking::block_on(st, fd, |p| p.recv_from(fd, out, a.as_deref_mut()))).map_or(-1, |n| n as isize)
+        call(|st| crate::api::blocking::block_on(st, fd, |p| p.recv_from(fd, out, a.as_deref_mut()))).map_or(-1, |n| n as isize)
     }
 
     // -- the fcntl/poll/time planes -------------------------------------
@@ -4678,7 +4732,7 @@ pub mod c {
             // SAFETY: the caller's pollfd array, `nfds` rows of it.
             unsafe { core::slice::from_raw_parts_mut(fds, nfds) }
         };
-        call_held(|st| crate::api::blocking::poll_wait(st, rows, timeout)).map_or(-1, |n| n as i32)
+        call(|st| crate::api::blocking::poll_wait(st, rows, timeout)).map_or(-1, |n| n as i32)
     }
 
     /// `clock_gettime(2)`.
@@ -4833,6 +4887,25 @@ pub mod c {
     /// refusals).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_kill(pid: i64, sig: i32) -> i32 {
+        // To itself: only the signals' lock, and the signal is delivered
+        // before kill returns (POSIX). SIGKILL ends the process now.
+        let own = OWN_PID.load(core::sync::atomic::Ordering::Acquire) as i64;
+        if let (Some(s), true) = (signals(), pid == own && own > 0) {
+            if !(0..=crate::signal::SIG_WALL).contains(&sig) {
+                set_errno(Errno::InVal.code());
+                return -1;
+            }
+            if sig == crate::signal::SIGKILL {
+                nomad::task::task_exit(128 + sig as usize);
+            }
+            if let Err(e) = s.with(|b| b.enqueue(sig)) {
+                set_errno(e.code());
+                return -1;
+            }
+            deliver_signals(s);
+            set_errno(0);
+            return 0;
+        }
         match state() {
             Ok(mut st) => match answer(st.kill(pid, sig)) {
                 Ok(()) => 0,
@@ -4973,12 +5046,9 @@ pub mod c {
         act: *const CSigaction,
         old: *mut CSigaction,
     ) -> i32 {
-        let mut st = match state() {
-            Ok(s) => s,
-            Err(code) => {
-                set_errno(code);
-                return -1;
-            }
+        let Some(signals) = signals() else {
+            set_errno(Errno::InVal.code());
+            return -1;
         };
         let new = if act.is_null() {
             None
@@ -4991,7 +5061,11 @@ pub mod c {
                 flags: a.flags,
             })
         };
-        match answer(st.sigaction(sig, new)) {
+        let got = signals.with(|b| match new {
+            Some(a) => b.set_action(sig, a),
+            None => b.action(sig),
+        });
+        match answer(got) {
             Ok(prev) => {
                 if let Some(o) = unsafe { old.as_mut() } {
                     *o = CSigaction {
@@ -5010,12 +5084,9 @@ pub mod c {
     /// one-word `sigset_t` shape for the standard row).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_sigprocmask(how: i32, set: *const u32, old: *mut u32) -> i32 {
-        let mut st = match state() {
-            Ok(s) => s,
-            Err(code) => {
-                set_errno(code);
-                return -1;
-            }
+        let Some(signals) = signals() else {
+            set_errno(Errno::InVal.code());
+            return -1;
         };
         let new = if set.is_null() {
             None
@@ -5024,11 +5095,14 @@ pub mod c {
             Some(crate::signal::Sigset::from_bits(unsafe { core::ptr::read(set) }))
         };
         let mut oldv = crate::signal::Sigset::empty();
-        match answer(st.sigprocmask(how, new.as_ref(), Some(&mut oldv))) {
+        match answer(signals.with(|b| b.set_mask(how, new.as_ref(), Some(&mut oldv)))) {
             Ok(()) => {
                 if let Some(o) = unsafe { old.as_mut() } {
                     *o = oldv.bits();
                 }
+                // An unblocked pending one is delivered before the
+                // return (POSIX).
+                deliver_signals(signals);
                 0
             }
             Err(_) => -1,
@@ -5039,10 +5113,7 @@ pub mod c {
     /// blocked word (the C `sigsetjmp` wrapper stashes it).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_sigmask_save() -> u32 {
-        match state() {
-            Ok(st) => st.sigmask_save(),
-            Err(_) => 0,
-        }
+        signals().map_or(0, |s| s.with(|b| b.blocked_set().bits()))
     }
 
     /// `siglongjmp`'s mask restore (B.3): the saved blocked word back
@@ -5050,8 +5121,8 @@ pub mod c {
     /// broker's own restore, so the mask would stay elevated otherwise.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_sigmask_restore(bits: u32) {
-        if let Ok(mut st) = state() {
-            st.sigmask_restore(bits);
+        if let Some(s) = signals() {
+            s.with(|b| b.restore_mask(bits));
         }
     }
 
@@ -5059,10 +5130,7 @@ pub mod c {
     /// on `EINTR` (1 = restart the call, 0 = answer `EINTR`).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_take_restart() -> i32 {
-        match state() {
-            Ok(mut st) => st.take_restart() as i32,
-            Err(_) => 0,
-        }
+        signals().map_or(0, |s| s.with(|b| b.take_restart()) as i32)
     }
 
     /// `sigpending(2)`.
@@ -5072,15 +5140,15 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        match state() {
-            Ok(st) => {
+        match signals() {
+            Some(s) => {
                 // SAFETY: the caller's set word.
-                unsafe { *set = st.sigpending().bits() };
+                unsafe { *set = s.with(|b| b.pending()).bits() };
                 set_errno(0);
                 0
             }
-            Err(code) => {
-                set_errno(code);
+            None => {
+                set_errno(Errno::InVal.code());
                 -1
             }
         }
@@ -5766,7 +5834,7 @@ pub mod c {
             // SAFETY: non-null C buffer of `count` bytes.
             unsafe { core::slice::from_raw_parts_mut(buf, count) }
         };
-        call_held(|st| crate::api::blocking::block_on(st, fd, |p| p.read(fd, out))).map_or(-1, |n| n as isize)
+        call(|st| crate::api::blocking::block_on(st, fd, |p| p.read(fd, out))).map_or(-1, |n| n as isize)
     }
     /// `write(2)`: the count written, or -1.
     #[unsafe(no_mangle)]
@@ -5781,7 +5849,7 @@ pub mod c {
             // SAFETY: non-null C buffer of `count` bytes.
             unsafe { core::slice::from_raw_parts(buf, count) }
         };
-        call_held(|st| crate::api::blocking::block_on(st, fd, |p| p.write(fd, data))).map_or(-1, |n| n as isize)
+        call(|st| crate::api::blocking::block_on(st, fd, |p| p.write(fd, data))).map_or(-1, |n| n as isize)
     }
 
     /// `lseek(2)`: the new position, or -1.

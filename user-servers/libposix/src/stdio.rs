@@ -118,7 +118,7 @@ impl Tty {
         }
         let out = cx.editor.feed(&raw[..n], cx.termios);
         if let Some(sig) = out.signal {
-            let _ = cx.signals.enqueue(sig);
+            let _ = cx.signals.with(|b| b.enqueue(sig));
             cx.poll_gate();
         }
         if !out.echo.is_empty() {

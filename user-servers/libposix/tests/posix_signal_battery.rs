@@ -472,9 +472,12 @@ fn blocked_signals_wait() {
     let mut buf = [0u8; 8];
     assert_eq!(r.p.read(0, &mut buf), Err(Errno::Again));
     assert_eq!(CAUGHT.load(Ordering::Relaxed), 0);
-    // Unblocked: the next border delivers.
+    // Unblocked: the next call answers EINTR, and its border delivers
+    // (B.4 4b: the C surface runs `blocking::deliver` as a call ends).
     r.p.sigprocmask(1, Some(&block), None).unwrap(); // SIG_UNBLOCK
     assert_eq!(r.p.read(0, &mut buf), Err(Errno::Intr));
+    assert_eq!(CAUGHT.load(Ordering::Relaxed), 0, "noticed, not yet delivered");
+    assert!(mimoza_libposix::api::blocking::deliver(&mut r.p));
     assert_eq!(CAUGHT.load(Ordering::Relaxed), SIGUSR1);
 }
 
@@ -492,6 +495,7 @@ fn alarm_fires_at_the_poll_point() {
     *r.now.borrow_mut() += 3_000_000_000;
     let mut buf = [0u8; 8];
     assert_eq!(r.p.read(0, &mut buf), Err(Errno::Intr));
+    assert!(mimoza_libposix::api::blocking::deliver(&mut r.p)); // the border
     assert_eq!(CAUGHT.load(Ordering::Relaxed), SIGALRM);
     // The cancel word.
     r.p.alarm(5);
@@ -709,12 +713,13 @@ fn the_canonical_console_through_the_seam() {
     r.pending.borrow_mut().extend_from_slice(b"\x04");
     assert_eq!(r.p.read(0, &mut buf).unwrap(), 0); // EOF
     assert_eq!(r.p.read(0, &mut buf), Err(Errno::Again));
-    // ISIG: ^C enqueues SIGINT, the handler runs at THIS border, the
-    // read answers EINTR (the classic interrupt, the whole point).
+    // ISIG: ^C enqueues SIGINT, the read answers EINTR (the classic
+    // interrupt, the whole point) and the handler runs at its border.
     r.p.sigaction(SIGINT, Some(catch())).unwrap();
     CAUGHT.store(0, Ordering::Relaxed);
     r.pending.borrow_mut().extend_from_slice(b"\x03");
     assert_eq!(r.p.read(0, &mut buf), Err(Errno::Intr));
+    assert!(mimoza_libposix::api::blocking::deliver(&mut r.p));
     assert_eq!(CAUGHT.load(Ordering::Relaxed), SIGINT);
     // TCSAFLUSH: the pending line drops (the next line rides alone).
     r.pending.borrow_mut().extend_from_slice(b"junk");

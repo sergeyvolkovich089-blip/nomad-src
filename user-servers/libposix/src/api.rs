@@ -83,7 +83,7 @@ use crate::netsock::Socket;
 use crate::path::{self, SYMLOOP_MAX};
 use crate::planes::Planes;
 use crate::procfs::{ProcFile, ProcFs};
-use crate::signal::{Sigaction, Sigset, SignalBroker};
+use crate::signal::{Sigaction, Sigset};
 use crate::stdio::{Console, Tty};
 use crate::stat::{
     pack_dirent, Stat, S_IFBLK, S_IFCHR, S_IFDIR, S_IFMT, UTIME_NOW,
@@ -215,7 +215,8 @@ pub struct Posix<V: Vfs, C: Console, P: Planes> {
     next_row: u64,
     /// The signal broker (the v9's own plane — pending set, action
     /// row, block mask; delivery at the poll points).
-    signals: SignalBroker,
+    /// The signals, under their own lock ([`crate::signal::Signals`]).
+    signals: &'static crate::signal::Signals,
     /// The process's termios row (the born word: raw — the v8
     /// discipline; `ICANON` is the opt-in).
     termios: Termios,
@@ -275,7 +276,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             cmdline: b"\0".to_vec(),
             entropy: crate::devfs::WeakEntropy::new(seed),
             next_row: 1,
-            signals: SignalBroker::new(),
+            signals: crate::signal::Signals::leak(),
             termios: Termios::raw(),
             editor: LineEditor::new(),
             children: BTreeSet::new(),
@@ -831,7 +832,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     // -- read/write -----------------------------------------------------
 
-    /// [`Cx::poll_gate`] on the way into a call; `true` — a handler ran.
+    /// [`Cx::poll_gate`] on the way into a call; `true` — a signal came
+    /// due that interrupts the call (it is delivered at the call's
+    /// border, [`blocking::deliver`]).
     fn poll_gate(&mut self) -> bool {
         let mut cx = self.cx(false);
         cx.poll_gate();
@@ -864,7 +867,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             console: &mut self.console,
             editor: &mut self.editor,
             termios: &self.termios,
-            signals: &mut self.signals,
+            signals: self.signals,
             alarm_at: &mut self.alarm_at,
             interrupted,
         }
@@ -1999,6 +2002,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     // -- the signal plane (v9) --------------------------------------------
 
+    /// The process's signals ([`crate::signal::Signals`]): the C
+    /// surface keeps this reference for the paths that take only the
+    /// signals' lock.
+    pub fn signals_ref(&self) -> &'static crate::signal::Signals {
+        self.signals
+    }
+
     /// `sigaction(2)`: install the row (or query it — `None`), the
     /// previous word home.
     pub fn sigaction(
@@ -2007,8 +2017,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         new: Option<Sigaction>,
     ) -> Result<Sigaction, Errno> {
         match new {
-            Some(a) => self.signals.set_action(sig, a),
-            None => self.signals.action(sig),
+            Some(a) => self.signals.with(|b| b.set_action(sig, a)),
+            None => self.signals.with(|b| b.action(sig)),
         }
     }
 
@@ -2019,45 +2029,50 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         new: Option<&Sigset>,
         old: Option<&mut Sigset>,
     ) -> Result<(), Errno> {
-        self.signals.set_mask(how, new, old)
+        self.signals.with(|b| b.set_mask(how, new, old))
     }
 
     /// `sigpending(2)`: the pending set (blocked ones included).
     pub fn sigpending(&self) -> Sigset {
-        self.signals.pending()
+        self.signals.with(|b| b.pending())
     }
 
-    /// A hardware fault as a signal (PLAN 5.3, the thread upcall's own
-    /// word): delivered at once through the broker. `code`/`addr` feed
-    /// the `SA_SIGINFO` handler's `siginfo_t` (B.3). See
-    /// [`crate::signal::FaultOutcome`].
-    pub fn fault_signal(&mut self, sig: i32, code: i32, addr: u64) -> crate::signal::FaultOutcome {
-        self.signals.deliver_fault(sig, code, addr)
-    }
 
     /// `SA_RESTART`'s hint (B.3, 2026-12-12): take and clear — the data
     /// rows read it on `EINTR` to decide restart-vs-return.
     pub fn take_restart(&mut self) -> bool {
-        self.signals.take_restart()
+        self.signals.with(|b| b.take_restart())
     }
 
     /// `sigsetjmp`'s mask save (B.3): the current blocked word.
     pub fn sigmask_save(&self) -> u32 {
-        self.signals.blocked_set().bits()
+        self.signals.with(|b| b.blocked_set().bits())
     }
 
     /// `siglongjmp`'s mask restore (B.3): the saved blocked word back
     /// before the jump (a long-jumped handler skipped the broker's own
     /// restore).
     pub fn sigmask_restore(&mut self, bits: u32) {
-        self.signals.restore_mask(bits);
+        self.signals.with(|b| b.restore_mask(bits));
     }
 
-    /// The explicit poll point — a program's own pump word (the same
-    /// border every blocking-shaped call crosses). `true` = a catch
-    /// handler ran.
+    /// The explicit poll point — a program's own pump word: notices
+    /// what came and delivers what is due. `true` = a catch handler ran.
     pub fn sigpoll(&mut self) -> bool {
-        self.poll_gate()
+        self.poll_gate();
+        blocking::deliver(self)
+    }
+
+    /// A fault's handler taken for delivery (its mask worn), or
+    /// `Err(sig)`: the process dies. The caller runs it holding no
+    /// borrow of the state, then calls [`Self::signal_finish`].
+    pub fn fault_take(&mut self, sig: i32, code: i32, addr: u64) -> Result<crate::signal::Pending, i32> {
+        self.signals.with(|b| b.take_fault(sig, code, addr))
+    }
+
+    /// A handler taken for delivery has returned: its mask comes off.
+    pub fn signal_finish(&mut self, restore: Sigset) {
+        self.signals.with(|b| b.finish(restore));
     }
 
     /// `kill(2)`: the signal round's own split — a self-signal rides
@@ -2082,7 +2097,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             if sig == crate::signal::SIGKILL {
                 self.planes.task().exit(128 + sig); // never returns
             }
-            self.signals.enqueue(sig)
+            self.signals.with(|b| b.enqueue(sig))
         } else if pid <= 0 {
             // No process groups: EINVAL the honest word.
             Err(Errno::InVal)
@@ -2587,7 +2602,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 if let Some(aliases) = self.child_aliases.remove(&w.pid) {
                     self.close_child_handles(&aliases);
                 }
-                let _ = self.signals.enqueue(crate::signal::SIGCHLD);
+                let _ = self.signals.with(|b| b.enqueue(crate::signal::SIGCHLD));
                 let status = if w.status < 0 {
                     // A signal death: the status IS the signal word
                     // (musl's own discipline — `WIFSIGNALED` reads it).
@@ -3404,33 +3419,42 @@ pub mod blocking {
         let mut over = false;
         let mut unrung = false;
         loop {
-            let (ns, all) = {
+            let (mut got, all) = {
                 let p = h.posix();
                 let mut wakes = Wakes::default();
                 let mut got = op(p, &mut wakes);
                 if matches!(got, Err(Errno::Again)) && p.poll_gate() {
                     got = Err(Errno::Intr);
                 }
-                if unrung && !matches!(got, Err(Errno::Again)) {
-                    nomad::log::log(b"libposix: missed wake");
-                }
-                unrung = false;
-                match got {
-                    Err(Errno::Again) => {}
-                    Err(Errno::Intr) => match on_signal {
-                        OnSignal::Retry => continue,
-                        OnSignal::Restart if p.take_restart() => continue,
-                        _ => return Err(Errno::Intr),
-                    },
-                    got => return got.map(Some),
-                }
-                if over {
-                    return Ok(None);
-                }
+                (got, wakes.all)
+            };
+            // Handlers run here, between the tries, with no borrow of
+            // the state (ROADMAP B.4 4b).
+            if deliver(h) && matches!(got, Err(Errno::Again)) {
+                got = Err(Errno::Intr);
+            }
+            if unrung && !matches!(got, Err(Errno::Again)) {
+                nomad::log::log(b"libposix: missed wake");
+            }
+            unrung = false;
+            match got {
+                Err(Errno::Again) => {}
+                Err(Errno::Intr) => match on_signal {
+                    OnSignal::Retry => continue,
+                    OnSignal::Restart if h.posix().take_restart() => continue,
+                    _ => return Err(Errno::Intr),
+                },
+                got => return got.map(Some),
+            }
+            if over {
+                return Ok(None);
+            }
+            let ns = {
+                let p = h.posix();
                 let now = p.planes.clock().now_ns()?;
-                let longest = if wakes.all { CHECK_NS } else { POLL_NS };
+                let longest = if all { CHECK_NS } else { POLL_NS };
                 let first = [until, p.alarm_at].into_iter().flatten().min();
-                (first.map_or(longest, |at| at.saturating_sub(now).min(longest)), wakes.all)
+                first.map_or(longest, |at| at.saturating_sub(now).min(longest))
             };
             let rang = ns > 0 && h.park(ns)?;
             // By the clock: a sleep may end early.
@@ -3438,6 +3462,19 @@ pub mod blocking {
             over = until.is_some_and(|at| at <= after);
             unrung = !rang && all && ns == CHECK_NS;
         }
+    }
+
+    /// Delivers the signals that are due, lowest first: each handler
+    /// runs with no borrow of the state (the C surface's owner lets the
+    /// lock go for it too), one that ends the process exits here
+    /// (`128 + sig`). `true` — a handler ran. ROADMAP B.4 4b: the poll
+    /// points only notice; this is where delivery happens — between a
+    /// wait's tries and when a C call returns.
+    pub fn deliver<V: Vfs, C: Console, P: Planes>(h: &mut (impl Held<V, C, P> + ?Sized)) -> bool {
+        let signals = h.posix().signals;
+        signals.deliver(&mut |sig| {
+            h.posix().planes.task().exit(128 + sig);
+        })
     }
 
     /// Waits for `op` on `fd`, unless the descriptor is `O_NONBLOCK`:
@@ -3448,12 +3485,15 @@ pub mod blocking {
         mut op: impl FnMut(&mut Posix<V, C, P>) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         if h.posix().nonblocking(fd) {
-            let p = h.posix();
             loop {
-                match op(p) {
-                    Err(Errno::Intr) if p.take_restart() => {}
-                    got => return got,
+                let got = op(h.posix());
+                if matches!(got, Err(Errno::Intr)) {
+                    deliver(h);
+                    if h.posix().take_restart() {
+                        continue;
+                    }
                 }
+                return got;
             }
         }
         let got = block(h, None, OnSignal::Restart, |p, wakes| {

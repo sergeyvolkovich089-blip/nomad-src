@@ -483,6 +483,32 @@ static int check_waits(void) {
   return bad;
 }
 
+/* B.4 4b: a signal is delivered at the call's border, before the call
+ * returns (POSIX: kill to self with the signal unblocked, and a
+ * sigprocmask that unblocks a pending one). */
+static volatile int usr1;
+static void on_usr1(int sig) {
+  (void)sig;
+  usr1++;
+}
+
+static int check_border(void) {
+  int bad = 0;
+  struct sigaction sa = {0};
+  sa.sa_handler = on_usr1;
+  CHECK(sigaction(SIGUSR1, &sa, 0) == 0);
+  CHECK(kill(getpid(), SIGUSR1) == 0 && usr1 == 1);
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGUSR1);
+  CHECK(sigprocmask(SIG_BLOCK, &set, 0) == 0);
+  CHECK(kill(getpid(), SIGUSR1) == 0 && usr1 == 1);
+  CHECK(sigprocmask(SIG_UNBLOCK, &set, 0) == 0 && usr1 == 2);
+  if (!bad)
+    puts("posix-smoke: border delivery ok");
+  return bad;
+}
+
 extern int posix_spawn(int64_t *pid, const char *path, char *const argv[], char *const envp[],
                        const void *actions, unsigned long n_actions);
 
@@ -640,6 +666,7 @@ int main(void) {
   failures += check_errno();
   failures += check_file_kinds();
   failures += check_waits();
+  failures += check_border();
   failures += check_child_launch();
   failures += check_thread_stack();
   failures += check_upcall_return();
