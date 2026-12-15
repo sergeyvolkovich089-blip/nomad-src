@@ -35,7 +35,14 @@ unsafe impl Source for PagerSource {
             .max(Order::CHILD.bytes())
             .next_power_of_two();
 
-        let block = pager.alloc_bytes(want, FRAME_SIZE).map_err(|_| ())?;
+        // Без цельного куска Order::CHILD — кусок по самому запросу: куча
+        // растёт мельче, но ядро не падает, пока у пейджера есть кадры.
+        let least = layout.size().max(min).max(FRAME_SIZE).next_power_of_two();
+        let block = match pager.alloc_bytes(want, FRAME_SIZE) {
+            Ok(block) => block,
+            Err(_) if least < want => pager.alloc_bytes(least, FRAME_SIZE).map_err(|_| ())?,
+            Err(_) => return Err(()),
+        };
         let base = pager.virt(block.phys());
         let size = block.len();
 

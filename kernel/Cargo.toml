@@ -13,6 +13,7 @@ members = ["arch/x86",
             "impl/font8x16",
             
             "extern/klsm-rs",
+            "extern/llfree-rs/core",
             "extern/iommu-rs/intel-iommu",
             "extern/iommu-rs/amd-iommu", "sheduller/carbon"]
 
@@ -26,7 +27,8 @@ intrusive-collections = "0.10"
 spin = { version = "0.12.3", features = ["lock_api"] }
 talc = "5.1.1"
 
-llfree = { git = "https://github.com/luhsra/llfree-rs.git" }
+# LLFree core, vendored with a search fix: extern/llfree-rs/NOMAD-PATCHES.md.
+llfree = { path = "extern/llfree-rs/core" }
 thiserror = { version = "2", default-features = false }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 tock-registers = "0.9"
