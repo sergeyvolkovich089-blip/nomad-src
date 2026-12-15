@@ -2851,18 +2851,36 @@ pub mod c {
 
     /// Answers the state, or `EINVAL`'s refusal (an uninit call —
     /// the caller forgot `posix_init`; the answer is a plain -1 +
-    /// EINVAL, never a crash).
+    /// EINVAL, never a crash). Takes the state's lock
+    /// ([`crate::lock::STATE`]) and counts the call in flight on this
+    /// thread; dropping the answer gives both back.
     #[inline(always)]
     fn state() -> Result<St, i32> {
-        // SAFETY: the no-threads singleton (one thread's whole use).
-        let r = unsafe { (&mut *POSIX.0.get()).as_mut().ok_or(Errno::InVal.code())? };
-        // PLAN 5.3: count the libposix calls in flight (the async
-        // upcall must not alias the state mid-call).
-        LIB_DEPTH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        Ok(St(r))
+        crate::lock::STATE.acquire();
+        held()
     }
 
-    use crate::signal::LIB_DEPTH;
+    /// [`state`] when no other thread holds the lock; `None` otherwise
+    /// (or before `posix_init`).
+    fn try_state() -> Option<St> {
+        if !crate::lock::STATE.try_acquire() {
+            return None;
+        }
+        held().ok()
+    }
+
+    /// The state under the lock this thread just took.
+    fn held() -> Result<St, i32> {
+        // SAFETY: the lock is ours, so no other thread has the state.
+        // The same thread may hold an outer `St` (a call inside a call);
+        // the inner one ends before the outer is used again.
+        let Some(r) = (unsafe { (&mut *POSIX.0.get()).as_mut() }) else {
+            crate::lock::STATE.release();
+            return Err(Errno::InVal.code());
+        };
+        crate::lock::enter();
+        Ok(St(r))
+    }
 
     /// The state reference with a drop word: dropping it leaves the call.
     pub struct St(&'static mut TargetPosix);
@@ -2879,12 +2897,24 @@ pub mod c {
     }
     impl Drop for St {
         fn drop(&mut self) {
-            // Saturating: another thread's handler may have zeroed the count.
-            let _ = LIB_DEPTH.try_update(
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
-                |d| d.checked_sub(1),
-            );
+            crate::lock::leave();
+            crate::lock::STATE.release();
+        }
+    }
+
+    impl crate::api::Held<RealVfs, alloc::boxed::Box<dyn Console>, RealPlanes> for St {
+        fn posix(&mut self) -> &mut TargetPosix {
+            self.0
+        }
+
+        /// Sleeps with the state's lock let go: another thread's call
+        /// goes on meanwhile (the call in flight stays counted).
+        fn park(&mut self, ns: u64) -> Result<bool, Errno> {
+            use crate::time::Sleeper;
+            let held = crate::lock::STATE.release_all();
+            let rang = RealSleeper.wait_ns(ns);
+            crate::lock::STATE.restore(held);
+            rang
         }
     }
 
@@ -3360,13 +3390,12 @@ pub mod c {
     /// # Safety
     /// `frame` is the kernel's frame for this very upcall.
     unsafe fn async_doorbell(frame: *mut nomad::task::UpcallFrame) {
-        use core::sync::atomic::Ordering::*;
         let regs = unsafe { &mut (*frame).regs };
         let sp = regs.rsp as usize;
         if sp < 0x1000 || sp >= (1usize << 47) || sp & 7 != 0 {
             return;
         }
-        if LIB_DEPTH.load(Acquire) != 0 {
+        if crate::lock::depth() != 0 {
             return; // the call in flight polls on its own
         }
         let new_sp = sp - 128 - 8;
@@ -3382,7 +3411,9 @@ pub mod c {
     extern "C" fn posix_async_poll() {
         // As in `posix_upcall_body`: the thread's errno is not ours.
         let interrupted = errno();
-        if let Ok(mut st) = state() {
+        // Another thread inside libposix: the signal waits for this
+        // thread's next poll point rather than for that call.
+        if let Some(mut st) = try_state() {
             let _ = st.sigpoll();
         }
         set_errno(interrupted);
@@ -3566,9 +3597,13 @@ pub mod c {
     /// target may need the same lock to publish its retval.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pthread_join(t: u64, retval: *mut usize) -> i32 {
-        global_lock();
-        let handles = state().and_then(|mut st| st.pthread_join_begin(t).map_err(Errno::code));
-        global_unlock();
+        // The lock order: the state, then the thread book.
+        let handles = state().and_then(|mut st| {
+            global_lock();
+            let r = st.pthread_join_begin(t).map_err(Errno::code);
+            global_unlock();
+            r
+        });
         let handles = match handles {
             Ok(handles) => handles,
             Err(code) => {
@@ -3578,9 +3613,12 @@ pub mod c {
         };
 
         let waited = RealThread::wait_for_exit(handles);
-        global_lock();
-        let out = state().and_then(|mut st| st.pthread_join_finish(t, waited).map_err(Errno::code));
-        global_unlock();
+        let out = state().and_then(|mut st| {
+            global_lock();
+            let r = st.pthread_join_finish(t, waited).map_err(Errno::code);
+            global_unlock();
+            r
+        });
         match out {
             Ok(value) => {
                 if !retval.is_null() {
@@ -3638,20 +3676,23 @@ pub mod c {
     /// == 0` — exits the PROCESS, POSIX's own answer for the main).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pthread_exit(retval: usize) -> ! {
-        global_lock();
+        // The lock order: the state, then the thread book. Both are
+        // given back before the thread ends.
         let code = match state() {
             Ok(mut st) => {
+                global_lock();
                 let t = st.pthread_self();
-                if t == 0 {
+                let code = if t == 0 {
                     retval as i32 as usize
                 } else {
                     st.pthread_exit_state(t, retval);
                     0
-                }
+                };
+                global_unlock();
+                code
             }
             Err(code) => code as usize,
         };
-        global_unlock();
         nomad::task::task_exit(code)
     }
 
@@ -3689,6 +3730,18 @@ pub mod c {
         }
     }
 
+    /// [`call`] for a call that may wait: `f` gets the lock's owner, so
+    /// the wait lets the lock go while it sleeps ([`crate::api::Held`]).
+    fn call_held<T>(f: impl FnOnce(&mut St) -> Result<T, Errno>) -> Result<T, i32> {
+        match state() {
+            Ok(mut st) => answer(f(&mut st)),
+            Err(code) => {
+                set_errno(code);
+                Err(-1)
+            }
+        }
+    }
+
     /// `pthread_mutex_lock(3)` — the D+ discipline: the bucket's
     /// lookup under the book's global lock, then the whole state
     /// machine over the LOCK-FREE seam (the parked locker holds
@@ -3712,6 +3765,8 @@ pub mod c {
         global_lock();
         let bucket = st.planes_mut().thread().futex_bucket(crate::thread::lock_addr(m));
         global_unlock();
+        // The wait holds no state: the owner's unlock needs it.
+        drop(st);
         let bucket = match bucket {
             Ok(b) => b,
             Err(e) => {
@@ -3772,6 +3827,8 @@ pub mod c {
         global_lock();
         let bucket = st.planes_mut().thread().futex_bucket(crate::thread::lock_addr(m));
         global_unlock();
+        // The wait holds no state: the owner's unlock needs it.
+        drop(st);
         let bucket = match bucket {
             Ok(b) => b,
             Err(e) => {
@@ -3835,6 +3892,8 @@ pub mod c {
         let mb = st.planes_mut().thread().futex_bucket(maddr);
         let cb = st.planes_mut().thread().futex_bucket(caddr);
         global_unlock();
+        // The wait holds no state: the thread that signals needs it.
+        drop(st);
         let (mb, cb) = match (mb, cb) {
             (Ok(a), Ok(b)) => (a, b),
             (Err(e), _) | (_, Err(e)) => {
@@ -3870,6 +3929,8 @@ pub mod c {
         global_lock();
         let bucket = st.planes_mut().thread().futex_bucket(addr);
         global_unlock();
+        // The futex call needs no state (and `once` runs program code).
+        drop(st);
         let bucket = match bucket {
             Ok(b) => b,
             Err(e) => {
@@ -3905,6 +3966,8 @@ pub mod c {
         global_lock();
         let bucket = st.planes_mut().thread().futex_bucket(addr);
         global_unlock();
+        // The futex call needs no state (and `once` runs program code).
+        drop(st);
         let bucket = match bucket {
             Ok(b) => b,
             Err(e) => {
@@ -3944,6 +4007,8 @@ pub mod c {
         global_lock();
         let bucket = st.planes_mut().thread().futex_bucket(addr);
         global_unlock();
+        // The futex call needs no state (and `once` runs program code).
+        drop(st);
         let bucket = match bucket {
             Ok(b) => b,
             Err(e) => {
@@ -4157,7 +4222,7 @@ pub mod c {
     ) -> i32 {
         // SAFETY: the caller's address row, or NULL.
         let addr = unsafe { addr.as_ref() };
-        call(|st| st.connect_wait(fd, addr.ok_or(Errno::InVal)?)).map_or(-1, |()| 0)
+        call_held(|st| crate::api::blocking::connect_wait(st, fd, addr.ok_or(Errno::InVal)?)).map_or(-1, |()| 0)
     }
 
     /// `listen(2)` — the stream door's word (the port the bind stored;
@@ -4189,7 +4254,7 @@ pub mod c {
     ) -> i32 {
         // SAFETY: the caller's address row, or NULL.
         let mut addr = unsafe { addr.as_mut() };
-        call(|st| st.block_on(fd, |p| p.accept(fd, addr.as_deref_mut()))).unwrap_or(-1)
+        call_held(|st| crate::api::blocking::block_on(st, fd, |p| p.accept(fd, addr.as_deref_mut()))).unwrap_or(-1)
     }
 
     /// Resolves a host name to an IPv4 address (network byte order in
@@ -4201,7 +4266,7 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         };
-        call(|st| st.resolve4(name)).map_or(-1, |addr| {
+        call_held(|st| crate::api::blocking::resolve4(st, name)).map_or(-1, |addr| {
             // SAFETY: the caller's four bytes, checked.
             unsafe { *out = addr };
             0
@@ -4294,7 +4359,7 @@ pub mod c {
                             return EAI_SYSTEM;
                         }
                     };
-                    match st.resolve4(n) {
+                    match crate::api::blocking::resolve4(&mut st, n) {
                         Ok(addr) => addr,
                         Err(Errno::Again) => return EAI_AGAIN,
                         Err(Errno::NoEnt) => return EAI_NONAME,
@@ -4465,7 +4530,7 @@ pub mod c {
         };
         // SAFETY: the caller's address row, or NULL.
         let a = unsafe { addr.as_ref() };
-        call(|st| st.block_on(fd, |p| p.send_to(fd, data, a))).map_or(-1, |n| n as isize)
+        call_held(|st| crate::api::blocking::block_on(st, fd, |p| p.send_to(fd, data, a))).map_or(-1, |n| n as isize)
     }
 
     /// `shutdown(2)` (B.2): the local half-close — SHUT_RD reads EOF,
@@ -4556,7 +4621,7 @@ pub mod c {
         };
         // SAFETY: the caller's address row, or NULL.
         let mut a = unsafe { addr.as_mut() };
-        call(|st| st.block_on(fd, |p| p.recv_from(fd, out, a.as_deref_mut()))).map_or(-1, |n| n as isize)
+        call_held(|st| crate::api::blocking::block_on(st, fd, |p| p.recv_from(fd, out, a.as_deref_mut()))).map_or(-1, |n| n as isize)
     }
 
     // -- the fcntl/poll/time planes -------------------------------------
@@ -4613,7 +4678,7 @@ pub mod c {
             // SAFETY: the caller's pollfd array, `nfds` rows of it.
             unsafe { core::slice::from_raw_parts_mut(fds, nfds) }
         };
-        call(|st| st.poll_wait(rows, timeout)).map_or(-1, |n| n as i32)
+        call_held(|st| crate::api::blocking::poll_wait(st, rows, timeout)).map_or(-1, |n| n as i32)
     }
 
     /// `clock_gettime(2)`.
@@ -4684,7 +4749,7 @@ pub mod c {
             return -1;
         };
         let m = unsafe { rem.as_mut() };
-        match answer(st.nanosleep(r, m)) {
+        match answer(crate::api::blocking::nanosleep(&mut st, r, m)) {
             Ok(()) => 0,
             Err(_) => -1,
         }
@@ -4715,7 +4780,7 @@ pub mod c {
             }
         };
         let nohang = flags & crate::task::WNOHANG != 0;
-        match answer(st.waitpid(pid as u64, nohang)) {
+        match answer(crate::api::blocking::waitpid(&mut st, pid as u64, nohang)) {
             Ok(Some(w)) => {
                 if let Some(out) = unsafe { status.as_mut() } {
                     *out = w.status;
@@ -5064,7 +5129,7 @@ pub mod c {
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_pause() -> i32 {
         match state() {
-            Ok(mut st) => match answer(st.pause()) {
+            Ok(mut st) => match answer(crate::api::blocking::pause(&mut st)) {
                 Ok(()) => 0,
                 Err(_) => -1,
             },
@@ -5429,7 +5494,10 @@ pub mod c {
                     -1
                 }
             },
-            Err(_) => -1,
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
         }
     }
 
@@ -5466,10 +5534,7 @@ pub mod c {
                     -1
                 }
             },
-            Err(code) => {
-                set_errno(code);
-                -1
-            }
+            Err(_) => -1,
         }
     }
 
@@ -5701,7 +5766,7 @@ pub mod c {
             // SAFETY: non-null C buffer of `count` bytes.
             unsafe { core::slice::from_raw_parts_mut(buf, count) }
         };
-        call(|st| st.block_on(fd, |p| p.read(fd, out))).map_or(-1, |n| n as isize)
+        call_held(|st| crate::api::blocking::block_on(st, fd, |p| p.read(fd, out))).map_or(-1, |n| n as isize)
     }
     /// `write(2)`: the count written, or -1.
     #[unsafe(no_mangle)]
@@ -5716,7 +5781,7 @@ pub mod c {
             // SAFETY: non-null C buffer of `count` bytes.
             unsafe { core::slice::from_raw_parts(buf, count) }
         };
-        call(|st| st.block_on(fd, |p| p.write(fd, data))).map_or(-1, |n| n as isize)
+        call_held(|st| crate::api::blocking::block_on(st, fd, |p| p.write(fd, data))).map_or(-1, |n| n as isize)
     }
 
     /// `lseek(2)`: the new position, or -1.

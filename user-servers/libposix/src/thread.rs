@@ -92,7 +92,7 @@ pub(crate) const UPCALL_STACK_SIZE: usize = 32 * 1024;
 /// How many specific-data keys the TLS block holds.
 pub const KEYS_MAX: usize = 32;
 /// The TLS block's own size (one page, the keys inside).
-pub const TLS_BYTES: usize = tls::ERRNO + 8;
+pub const TLS_BYTES: usize = tls::LIB_DEPTH + 8;
 
 // -- the pthread constants (musl's row) ------------------------------------
 
@@ -132,6 +132,8 @@ pub mod tls {
     /// The thread's errno (an `i32`). The main thread's TCB page has
     /// it at the same offset: the loaders map a zeroed page there.
     pub const ERRNO: usize = KEYS + super::KEYS_MAX * 8;
+    /// The thread's libposix calls in flight ([`crate::lock::depth`]).
+    pub const LIB_DEPTH: usize = ERRNO + 8;
 }
 
 const _: () = assert!(TLS_BYTES as u64 <= nomad::tls::TCB_BYTES);
@@ -538,9 +540,11 @@ pub fn cond_wait(
     c.waiters.fetch_sub(1, Ordering::AcqRel);
     mutex_lock(f, tid, mutex_bucket, m)?;
     // Value mismatch (EAGAIN) means cond_signal/broadcast raced between unlock
-    // and futex_wait — that is a valid wakeup, not an error.
+    // and futex_wait — that is a valid wakeup, not an error. A signal that
+    // broke the wait (EINTR) is a spurious wakeup: POSIX never lets
+    // pthread_cond_wait answer EINTR.
     match r {
-        Ok(()) | Err(Errno::Again) => Ok(()),
+        Ok(()) | Err(Errno::Again) | Err(Errno::Intr) => Ok(()),
         Err(e) => Err(e),
     }
 }

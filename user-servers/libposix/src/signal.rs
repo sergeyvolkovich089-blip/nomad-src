@@ -602,30 +602,27 @@ impl SignalBroker {
     }
 }
 
-/// Libposix calls in flight (the guards `real::c::state` hands out).
-pub(crate) static LIB_DEPTH: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
 /// Runs the program's handler. The call that delivers it is not "in
-/// flight" meanwhile: the handler is program code, and it may long-jump
-/// out — then the count simply stays at zero instead of wedging the
-/// asynchronous delivery for good. A handler that returns finds the
-/// call where it was.
+/// flight" meanwhile, and the state's lock is let go: the handler is
+/// program code, it may call libposix, and it may long-jump out — then
+/// the count stays at zero and the lock free, instead of wedging the
+/// asynchronous delivery and the other threads for good. A handler that
+/// returns finds the call where it was.
 fn run_handler(h: extern "C" fn(i32), sig: i32) {
-    use core::sync::atomic::Ordering::AcqRel;
-    let depth = LIB_DEPTH.swap(0, AcqRel);
+    let (depth, held) = (crate::lock::suspend(), crate::lock::STATE.release_all());
     h(sig);
-    LIB_DEPTH.swap(depth, AcqRel);
+    crate::lock::STATE.restore(held);
+    crate::lock::resume(depth);
 }
 
 /// The `SA_SIGINFO` handler's call (B.3): the same in-flight discipline,
 /// the `siginfo_t` and a NULL ucontext ride along (no full ucontext
 /// reconstruction this round — the fault address lives in the siginfo).
 fn run_handler_info(h: extern "C" fn(i32, *mut SigInfo, *mut core::ffi::c_void), sig: i32, info: &mut SigInfo) {
-    use core::sync::atomic::Ordering::AcqRel;
-    let depth = LIB_DEPTH.swap(0, AcqRel);
+    let (depth, held) = (crate::lock::suspend(), crate::lock::STATE.release_all());
     h(sig, info, core::ptr::null_mut());
-    LIB_DEPTH.swap(depth, AcqRel);
+    crate::lock::STATE.restore(held);
+    crate::lock::resume(depth);
 }
 
 /// The synchronous-fault word's outcome (PLAN 5.3: the thread upcall

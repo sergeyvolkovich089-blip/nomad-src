@@ -877,72 +877,23 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     // -- waiting --------------------------------------------------------
 
-    /// Waits for `op` ([`crate::wait`]): tries it until it answers
-    /// anything but `EAGAIN`. `None` — the clock passed `until` (ns)
-    /// first. Signals are delivered between the tries.
+    /// [`blocking::block`] for a caller that owns the state.
     pub fn block<T>(
         &mut self,
         until: Option<u64>,
         on_signal: OnSignal,
-        mut op: impl FnMut(&mut Self, &mut Wakes) -> Result<T, Errno>,
+        op: impl FnMut(&mut Self, &mut Wakes) -> Result<T, Errno>,
     ) -> Result<Option<T>, Errno> {
-        let mut over = false;
-        let mut unrung = false;
-        loop {
-            let mut wakes = Wakes::default();
-            let mut got = op(self, &mut wakes);
-            if matches!(got, Err(Errno::Again)) && self.poll_gate() {
-                got = Err(Errno::Intr);
-            }
-            if unrung && !matches!(got, Err(Errno::Again)) {
-                nomad::log::log(b"libposix: missed wake");
-            }
-            unrung = false;
-            match got {
-                Err(Errno::Again) => {}
-                Err(Errno::Intr) => match on_signal {
-                    OnSignal::Retry => continue,
-                    OnSignal::Restart if self.take_restart() => continue,
-                    _ => return Err(Errno::Intr),
-                },
-                got => return got.map(Some),
-            }
-            if over {
-                return Ok(None);
-            }
-            let now = self.planes.clock().now_ns()?;
-            let longest = if wakes.all { CHECK_NS } else { POLL_NS };
-            let first = [until, self.alarm_at].into_iter().flatten().min();
-            let ns = first.map_or(longest, |at| at.saturating_sub(now).min(longest));
-            let rang = ns > 0 && self.planes.sleeper().wait_ns(ns)?;
-            // By the clock: a sleep may end early.
-            let after = self.planes.clock().now_ns()?;
-            over = until.is_some_and(|at| at <= after);
-            unrung = !rang && wakes.all && ns == CHECK_NS;
-        }
+        blocking::block(self, until, on_signal, op)
     }
 
-    /// Waits for `op` on `fd`, unless the descriptor is `O_NONBLOCK`:
-    /// then its `EAGAIN` is the answer.
+    /// [`blocking::block_on`] for a caller that owns the state.
     pub fn block_on<T>(
         &mut self,
         fd: i32,
-        mut op: impl FnMut(&mut Self) -> Result<T, Errno>,
+        op: impl FnMut(&mut Self) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
-        if self.nonblocking(fd) {
-            loop {
-                match op(self) {
-                    Err(Errno::Intr) if self.take_restart() => {}
-                    got => return got,
-                }
-            }
-        }
-        let got = self.block(None, OnSignal::Restart, |p, wakes| {
-            let got = op(p);
-            wakes.all = matches!(got, Err(Errno::Again)) && p.rings(fd);
-            got
-        })?;
-        got.ok_or(Errno::Again)
+        blocking::block_on(self, fd, op)
     }
 
     /// [`crate::file::FileOps::rings`] of `fd`.
@@ -957,53 +908,19 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         self.table.get(fd as usize).is_ok_and(|f| f.flags.get() & O_NONBLOCK != 0)
     }
 
-    /// [`Posix::connect`], waiting for a TCP handshake. A non-blocking
-    /// one answers `EINPROGRESS` and goes on.
+    /// [`blocking::connect_wait`] for a caller that owns the state.
     pub fn connect_wait(&mut self, fd: i32, addr: &crate::netsock::SockaddrIn) -> Result<(), Errno> {
-        self.connect(fd, addr)?;
-        if !self.sock_is_stream(fd)? {
-            return Ok(());
-        }
-        if self.nonblocking(fd) {
-            return match self.stream_connect_pending(fd) {
-                Ok(true) => Ok(()),
-                Ok(false) | Err(Errno::Intr) => Err(Errno::InProgress),
-                Err(e) => Err(e),
-            };
-        }
-        self.block_on(fd, |p| match p.stream_connect_pending(fd)? {
-            true => Ok(()),
-            false => Err(Errno::Again),
-        })
+        blocking::connect_wait(self, fd, addr)
     }
 
-    /// The IPv4 address of a host name (`EAGAIN`: no answer in 15 s).
+    /// [`blocking::resolve4`] for a caller that owns the state.
     pub fn resolve4(&mut self, name: &str) -> Result<[u8; 4], Errno> {
-        let query = self.dns_start(name)?;
-        let until = self.planes.clock().now_ns()?.saturating_add(15_000_000_000);
-        let got = self.block(Some(until), OnSignal::Retry, |p, wakes| {
-            let got = p.dns_poll(query);
-            wakes.all = p.planes.net().is_some_and(|net| net.rings());
-            got
-        })?;
-        got.ok_or(Errno::Again)
+        blocking::resolve4(self, name)
     }
 
-    /// `poll(2)` with its timeout in milliseconds (negative: none).
+    /// [`blocking::poll_wait`] for a caller that owns the state.
     pub fn poll_wait(&mut self, fds: &mut [PollFd], timeout: i32) -> Result<usize, Errno> {
-        let until = match u64::try_from(timeout) {
-            Ok(ms) => Some(self.planes.clock().now_ns()?.saturating_add(ms * 1_000_000)),
-            Err(_) => None,
-        };
-        let got = self.block(until, OnSignal::Fail, |p, wakes| {
-            let got = p.poll(fds)?;
-            wakes.all = fds.iter().all(|f| f.fd < 0 || p.rings(f.fd));
-            match got {
-                0 => Err(Errno::Again),
-                n => Ok(n),
-            }
-        })?;
-        Ok(got.unwrap_or(0))
+        blocking::poll_wait(self, fds, timeout)
     }
 
     /// `read(2)` at the cursor; `0` is the end. Signals are delivered
@@ -2066,28 +1983,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         crate::time::clock_gettime(clock_id, self.planes.clock(), out)
     }
 
-    /// `nanosleep(2)`: a caught signal ends it with `EINTR` and the
-    /// time left in `rem`.
+    /// [`blocking::nanosleep`] for a caller that owns the state.
     pub fn nanosleep(
         &mut self,
         req: &crate::stat::Timespec,
         rem: Option<&mut crate::stat::Timespec>,
     ) -> Result<(), Errno> {
-        if req.tv_sec < 0 || !(0..1_000_000_000).contains(&req.tv_nsec) {
-            return Err(Errno::InVal);
-        }
-        let ns = (req.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(req.tv_nsec as u64);
-        let until = self.planes.clock().now_ns()?.saturating_add(ns);
-        let slept = self.block(Some(until), OnSignal::Fail, |_, wakes| {
-            wakes.all = true;
-            Err::<(), _>(Errno::Again)
-        });
-        if let (Err(Errno::Intr), Some(rem)) = (&slept, rem) {
-            let left = until.saturating_sub(self.planes.clock().now_ns()?);
-            rem.tv_sec = (left / 1_000_000_000) as i64;
-            rem.tv_nsec = (left % 1_000_000_000) as i64;
-        }
-        slept.map(|_| ())
+        blocking::nanosleep(self, req, rem)
     }
 
     /// `getpid(2)`: the task plane's own identity word.
@@ -2242,13 +2144,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         prev
     }
 
-    /// `pause(2)`: waits for a signal handler to run, then `EINTR`.
+    /// [`blocking::pause`] for a caller that owns the state.
     pub fn pause(&mut self) -> Result<(), Errno> {
-        self.block(None, OnSignal::Fail, |_, wakes| {
-            wakes.all = true;
-            Err::<(), _>(Errno::Again)
-        })
-        .map(|_| ())
+        blocking::pause(self)
     }
 
     // -- the spawn/waitpid plane (v9) ---------------------------------------
@@ -2659,19 +2557,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         pid: u64,
         nohang: bool,
     ) -> Result<Option<crate::task::WaitWord>, Errno> {
-        let pid = if pid == u64::MAX { 0 } else { pid };
-        if !self.children.iter().any(|c| *c == pid || pid == 0) {
-            return Err(Errno::Child);
-        }
-        if nohang {
-            let got = self.planes.task().wait(pid);
-            return self.reaped(got);
-        }
-        self.block(None, OnSignal::Restart, |p, wakes| {
-            let (got, rings) = p.planes.task().wait_ringing(pid)?;
-            wakes.all = rings;
-            p.reaped(Ok(got))?.ok_or(Errno::Again)
-        })
+        blocking::waitpid(self, pid, nohang)
     }
 
     /// The event loop's `waitpid` ([`crate::task::TaskPlane::wait_armed`]):
@@ -3473,6 +3359,228 @@ fn owner_pair(uid: i32, gid: i32) -> (Option<u64>, Option<u64>) {
         }
     };
     (one(uid), one(gid))
+}
+
+/// Who owns a [`Posix`] while one of its calls waits (ROADMAP B.4 4a).
+///
+/// The calls that wait ([`blocking`]) try their operation on the state,
+/// then sleep through [`Held::park`], holding no borrow of the state
+/// meanwhile: the C surface's owner lets the state's lock go for the
+/// sleep, so another thread's call goes on. `Posix` itself is an owner
+/// (host tests, one thread): its park is the plain sleep.
+pub trait Held<V: Vfs, C: Console, P: Planes> {
+    /// The state, for one step.
+    fn posix(&mut self) -> &mut Posix<V, C, P>;
+
+    /// Sleeps until the process's wake handle rings, at most `ns`;
+    /// `false` — the whole time went by.
+    fn park(&mut self, ns: u64) -> Result<bool, Errno>;
+}
+
+impl<V: Vfs, C: Console, P: Planes> Held<V, C, P> for Posix<V, C, P> {
+    fn posix(&mut self) -> &mut Self {
+        self
+    }
+
+    fn park(&mut self, ns: u64) -> Result<bool, Errno> {
+        self.planes.sleeper().wait_ns(ns)
+    }
+}
+
+/// The calls that wait, over any [`Held`] owner of the state.
+pub mod blocking {
+    use super::*;
+
+    /// Waits for `op` ([`crate::wait`]): tries it until it answers
+    /// anything but `EAGAIN`. `None` — the clock passed `until` (ns)
+    /// first. Signals are delivered between the tries. The state is
+    /// not borrowed while the owner parks.
+    pub fn block<V: Vfs, C: Console, P: Planes, T>(
+        h: &mut (impl Held<V, C, P> + ?Sized),
+        until: Option<u64>,
+        on_signal: OnSignal,
+        mut op: impl FnMut(&mut Posix<V, C, P>, &mut Wakes) -> Result<T, Errno>,
+    ) -> Result<Option<T>, Errno> {
+        let mut over = false;
+        let mut unrung = false;
+        loop {
+            let (ns, all) = {
+                let p = h.posix();
+                let mut wakes = Wakes::default();
+                let mut got = op(p, &mut wakes);
+                if matches!(got, Err(Errno::Again)) && p.poll_gate() {
+                    got = Err(Errno::Intr);
+                }
+                if unrung && !matches!(got, Err(Errno::Again)) {
+                    nomad::log::log(b"libposix: missed wake");
+                }
+                unrung = false;
+                match got {
+                    Err(Errno::Again) => {}
+                    Err(Errno::Intr) => match on_signal {
+                        OnSignal::Retry => continue,
+                        OnSignal::Restart if p.take_restart() => continue,
+                        _ => return Err(Errno::Intr),
+                    },
+                    got => return got.map(Some),
+                }
+                if over {
+                    return Ok(None);
+                }
+                let now = p.planes.clock().now_ns()?;
+                let longest = if wakes.all { CHECK_NS } else { POLL_NS };
+                let first = [until, p.alarm_at].into_iter().flatten().min();
+                (first.map_or(longest, |at| at.saturating_sub(now).min(longest)), wakes.all)
+            };
+            let rang = ns > 0 && h.park(ns)?;
+            // By the clock: a sleep may end early.
+            let after = h.posix().planes.clock().now_ns()?;
+            over = until.is_some_and(|at| at <= after);
+            unrung = !rang && all && ns == CHECK_NS;
+        }
+    }
+
+    /// Waits for `op` on `fd`, unless the descriptor is `O_NONBLOCK`:
+    /// then its `EAGAIN` is the answer.
+    pub fn block_on<V: Vfs, C: Console, P: Planes, T>(
+        h: &mut (impl Held<V, C, P> + ?Sized),
+        fd: i32,
+        mut op: impl FnMut(&mut Posix<V, C, P>) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        if h.posix().nonblocking(fd) {
+            let p = h.posix();
+            loop {
+                match op(p) {
+                    Err(Errno::Intr) if p.take_restart() => {}
+                    got => return got,
+                }
+            }
+        }
+        let got = block(h, None, OnSignal::Restart, |p, wakes| {
+            let got = op(p);
+            wakes.all = matches!(got, Err(Errno::Again)) && p.rings(fd);
+            got
+        })?;
+        got.ok_or(Errno::Again)
+    }
+
+    /// [`Posix::connect`], waiting for a TCP handshake. A non-blocking
+    /// one answers `EINPROGRESS` and goes on.
+    pub fn connect_wait<V: Vfs, C: Console, P: Planes>(
+        h: &mut (impl Held<V, C, P> + ?Sized),
+        fd: i32,
+        addr: &crate::netsock::SockaddrIn,
+    ) -> Result<(), Errno> {
+        let p = h.posix();
+        p.connect(fd, addr)?;
+        if !p.sock_is_stream(fd)? {
+            return Ok(());
+        }
+        if p.nonblocking(fd) {
+            return match p.stream_connect_pending(fd) {
+                Ok(true) => Ok(()),
+                Ok(false) | Err(Errno::Intr) => Err(Errno::InProgress),
+                Err(e) => Err(e),
+            };
+        }
+        block_on(h, fd, |p| match p.stream_connect_pending(fd)? {
+            true => Ok(()),
+            false => Err(Errno::Again),
+        })
+    }
+
+    /// The IPv4 address of a host name (`EAGAIN`: no answer in 15 s).
+    pub fn resolve4<V: Vfs, C: Console, P: Planes>(
+        h: &mut (impl Held<V, C, P> + ?Sized),
+        name: &str,
+    ) -> Result<[u8; 4], Errno> {
+        let p = h.posix();
+        let query = p.dns_start(name)?;
+        let until = p.planes.clock().now_ns()?.saturating_add(15_000_000_000);
+        let got = block(h, Some(until), OnSignal::Retry, |p, wakes| {
+            let got = p.dns_poll(query);
+            wakes.all = p.planes.net().is_some_and(|net| net.rings());
+            got
+        })?;
+        got.ok_or(Errno::Again)
+    }
+
+    /// `poll(2)` with its timeout in milliseconds (negative: none).
+    pub fn poll_wait<V: Vfs, C: Console, P: Planes>(
+        h: &mut (impl Held<V, C, P> + ?Sized),
+        fds: &mut [PollFd],
+        timeout: i32,
+    ) -> Result<usize, Errno> {
+        let until = match u64::try_from(timeout) {
+            Ok(ms) => Some(h.posix().planes.clock().now_ns()?.saturating_add(ms * 1_000_000)),
+            Err(_) => None,
+        };
+        let got = block(h, until, OnSignal::Fail, |p, wakes| {
+            let got = p.poll(fds)?;
+            wakes.all = fds.iter().all(|f| f.fd < 0 || p.rings(f.fd));
+            match got {
+                0 => Err(Errno::Again),
+                n => Ok(n),
+            }
+        })?;
+        Ok(got.unwrap_or(0))
+    }
+
+    /// `nanosleep(2)`: a caught signal ends it with `EINTR` and the
+    /// time left in `rem`.
+    pub fn nanosleep<V: Vfs, C: Console, P: Planes>(
+        h: &mut (impl Held<V, C, P> + ?Sized),
+        req: &crate::stat::Timespec,
+        rem: Option<&mut crate::stat::Timespec>,
+    ) -> Result<(), Errno> {
+        if req.tv_sec < 0 || !(0..1_000_000_000).contains(&req.tv_nsec) {
+            return Err(Errno::InVal);
+        }
+        let ns = (req.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(req.tv_nsec as u64);
+        let until = h.posix().planes.clock().now_ns()?.saturating_add(ns);
+        let slept = block(h, Some(until), OnSignal::Fail, |_, wakes| {
+            wakes.all = true;
+            Err::<(), _>(Errno::Again)
+        });
+        if let (Err(Errno::Intr), Some(rem)) = (&slept, rem) {
+            let left = until.saturating_sub(h.posix().planes.clock().now_ns()?);
+            rem.tv_sec = (left / 1_000_000_000) as i64;
+            rem.tv_nsec = (left % 1_000_000_000) as i64;
+        }
+        slept.map(|_| ())
+    }
+
+    /// `pause(2)`: waits for a signal handler to run, then `EINTR`.
+    pub fn pause<V: Vfs, C: Console, P: Planes>(h: &mut (impl Held<V, C, P> + ?Sized)) -> Result<(), Errno> {
+        block(h, None, OnSignal::Fail, |_, wakes| {
+            wakes.all = true;
+            Err::<(), _>(Errno::Again)
+        })
+        .map(|_| ())
+    }
+
+    /// [`Posix::waitpid`]: the blocking form waits for the child's
+    /// death word.
+    pub fn waitpid<V: Vfs, C: Console, P: Planes>(
+        h: &mut (impl Held<V, C, P> + ?Sized),
+        pid: u64,
+        nohang: bool,
+    ) -> Result<Option<crate::task::WaitWord>, Errno> {
+        let p = h.posix();
+        let pid = if pid == u64::MAX { 0 } else { pid };
+        if !p.children.iter().any(|c| *c == pid || pid == 0) {
+            return Err(Errno::Child);
+        }
+        if nohang {
+            let got = p.planes.task().wait(pid);
+            return p.reaped(got);
+        }
+        block(h, None, OnSignal::Restart, |p, wakes| {
+            let (got, rings) = p.planes.task().wait_ringing(pid)?;
+            wakes.all = rings;
+            p.reaped(Ok(got))?.ok_or(Errno::Again)
+        })
+    }
 }
 
 #[cfg(test)]

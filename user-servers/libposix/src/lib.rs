@@ -53,6 +53,7 @@ pub mod file;
 pub mod fnmatch;
 pub mod fsfile;
 pub mod ipc;
+pub mod lock;
 pub mod mem;
 pub mod netsock;
 pub mod path;

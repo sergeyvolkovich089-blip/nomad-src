@@ -879,3 +879,44 @@ fn sigpipe_is_never_generated() {
     assert!(!r.p.sigpending().has(SIGPIPE));
     r.p.close(pw).unwrap();
 }
+
+/// The state's owner for [`a_wait_sleeps_through_its_owner`]: it sleeps
+/// on its own, as the C surface's owner does with the lock let go.
+struct Owner<'a> {
+    p: &'a mut Posix<TreeVfs, RecConsole, SigPlanes>,
+    now: Rc<RefCell<u64>>,
+    parks: u32,
+}
+
+impl mimoza_libposix::api::Held<TreeVfs, RecConsole, SigPlanes> for Owner<'_> {
+    fn posix(&mut self) -> &mut Posix<TreeVfs, RecConsole, SigPlanes> {
+        self.p
+    }
+    fn park(&mut self, ns: u64) -> Result<bool, Errno> {
+        self.parks += 1;
+        *self.now.borrow_mut() += ns;
+        Ok(false)
+    }
+}
+
+/// ROADMAP B.4 4a: a wait sleeps through its owner's `park` (there the
+/// C surface lets the state's lock go), never through the plane's
+/// sleeper behind the owner's back; a signal still ends it.
+#[test]
+fn a_wait_sleeps_through_its_owner() {
+    use mimoza_libposix::api::blocking;
+    let mut r = rig();
+    let now = Rc::clone(&r.now);
+    let five = Timespec { tv_sec: 5, tv_nsec: 0 };
+    let before = *r.now.borrow();
+    let mut owner = Owner { p: &mut r.p, now: Rc::clone(&now), parks: 0 };
+    blocking::nanosleep(&mut owner, &five, None).unwrap();
+    assert!(owner.parks > 0);
+    assert_eq!(*now.borrow() - before, 5_000_000_000);
+    owner.p.sigaction(SIGALRM, Some(catch())).unwrap();
+    owner.p.alarm(2);
+    let mut rem = Timespec { tv_sec: 9, tv_nsec: 9 };
+    assert_eq!(blocking::nanosleep(&mut owner, &five, Some(&mut rem)), Err(Errno::Intr));
+    assert_eq!((rem.tv_sec, rem.tv_nsec), (3, 0));
+    assert_eq!(*r.asked.borrow(), 0, "the plane's sleeper was never used");
+}
