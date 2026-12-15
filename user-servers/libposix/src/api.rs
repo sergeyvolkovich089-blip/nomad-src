@@ -981,7 +981,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     pub fn resolve4(&mut self, name: &str) -> Result<[u8; 4], Errno> {
         let query = self.dns_start(name)?;
         let until = self.planes.clock().now_ns()?.saturating_add(15_000_000_000);
-        let got = self.block(Some(until), OnSignal::Retry, |p, _| p.dns_poll(query))?;
+        let got = self.block(Some(until), OnSignal::Retry, |p, wakes| {
+            let got = p.dns_poll(query);
+            wakes.all = p.planes.net().is_some_and(|net| net.rings());
+            got
+        })?;
         got.ok_or(Errno::Again)
     }
 

@@ -96,8 +96,8 @@
 /// keep their numbers, the stream words land at the table's end.
 /// v4: the resolver + interface wing (ops 14..16 — DNS_START,
 /// DNS_POLL, IFACE_INFO; the stack's DHCPv4 lease or static facts
-/// answer them).
-pub const VERSION: u64 = 4;
+/// answer them). v5: [`NS_OP_SET_WAKE`].
+pub const VERSION: u64 = 5;
 
 // ---------------------------------------------------------------------------
 // Opcodes
@@ -164,6 +164,15 @@ pub const NS_OP_DNS_POLL: u64 = 15;
 /// low 32) | prefix << 32 | [`IFACE_CONFIGURED`] / [`IFACE_DHCP`] flag
 /// bits; `r1` = gateway (low 32) | first DNS server << 32.
 pub const NS_OP_IFACE_INFO: u64 = 16;
+/// `SET_WAKE` (v5) — `caps[0]` is a send-only channel reference, the
+/// client's wake lane. After a pass of the stack that changed one of
+/// the client's sockets or lookups (data, room, a connection landed or
+/// closed, an answer), srv-net sends it a word: "look again". It sends
+/// without waiting: a full lane already holds a wake, a closed one is
+/// dropped. Changes the client's own requests make do not ring. One
+/// lane per client; a second replaces the first. An older server
+/// answers [`E_BAD_OPCODE`], and the client keeps polling.
+pub const NS_OP_SET_WAKE: u64 = 17;
 
 // ---------------------------------------------------------------------------
 // Status codes
@@ -377,6 +386,11 @@ impl Request {
         Self { op: NS_OP_DNS_POLL, tag, a0: handle, a1: 0 }
     }
 
+    /// Shapes a `SET_WAKE` (v5); the lane rides `caps[0]`.
+    pub fn set_wake(tag: u64) -> Self {
+        Self { op: NS_OP_SET_WAKE, tag, a0: 0, a1: 0 }
+    }
+
     /// Shapes an `IFACE_INFO` (v4).
     pub fn iface_info(tag: u64) -> Self {
         Self { op: NS_OP_IFACE_INFO, tag, a0: 0, a1: 0 }
@@ -576,10 +590,17 @@ mod tests {
     }
 
     #[test]
+    fn the_v5_wake_word_appends_to_the_frozen_table() {
+        assert_eq!((NS_OP_SET_WAKE, VERSION), (17, 5));
+        let req = Request::set_wake(9);
+        assert_eq!(Request::decode(&req.data()), req);
+    }
+
+    #[test]
     fn the_v4_resolver_words_append_to_the_frozen_table() {
         assert_eq!((NS_OP_DNS_START, NS_OP_DNS_POLL, NS_OP_IFACE_INFO), (14, 15, 16));
         assert_eq!(E_NOT_FOUND, 10);
-        assert_eq!(VERSION, 4);
+        assert!(VERSION >= 4);
         for req in [Request::dns_start(1, 11), Request::dns_poll(2, 0x41), Request::iface_info(3)] {
             assert_eq!(Request::decode(&req.data()), req);
         }

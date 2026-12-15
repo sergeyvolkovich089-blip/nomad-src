@@ -218,6 +218,12 @@ pub trait NetPlane {
     fn stream_state(&mut self, _handle: u64) -> Result<(u8, bool, bool), Errno> {
         Err(Errno::NoSys)
     }
+
+    /// Whether srv-net rings the process's wake handle when a socket or
+    /// a lookup changes ([`crate::wait`]); otherwise the waits poll.
+    fn rings(&mut self) -> bool {
+        false
+    }
 }
 
 /// One IPv4 socket: what it knows of its connection. srv-net's own
@@ -565,6 +571,10 @@ impl FileOps for Socket {
 
     fn socket(&self) -> Option<&Socket> {
         Some(self)
+    }
+
+    fn rings(&self, cx: &mut Cx) -> bool {
+        net(cx).is_ok_and(|net| net.rings())
     }
 }
 

@@ -511,6 +511,9 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
             }
         }
 
+        // What the clients' requests changed is not news to them.
+        plane.settle(&sockets);
+
         // 2. The NIC's event words: their content is "look", which the
         //    poll does anyway — drained so the ring never stays full.
         while let (nomad::SysResult::Ok(_), _) =
@@ -528,6 +531,7 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
         let moved = iface.poll(clock.now(), &mut phy, &mut sockets) != PollResult::None;
         phy.flush();
         plane.tick(&mut sockets, now);
+        plane.ring(&sockets, &mut ns_io, moved);
 
         // 4. The lease.
         if let Some(h) = dhcp {

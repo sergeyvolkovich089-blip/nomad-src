@@ -1104,6 +1104,9 @@ pub struct RealNet {
     scratch: CapHandle,
     scratch_va: usize,
     tag: u64,
+    /// The SET_WAKE lane's receiving end, bound to [`WAKE`]; `None` —
+    /// srv-net does not ring, the waits poll.
+    lane: Option<CapHandle>,
 }
 
 impl RealNet {
@@ -1142,7 +1145,47 @@ impl RealNet {
             session.disconnect(as_cap, CapKind::Ref);
             return Err(VfsError::Transport);
         }
-        Ok(RealNet { session, scratch: frame, scratch_va, tag: 1 })
+        let mut net = RealNet { session, scratch: frame, scratch_va, tag: 1, lane: None };
+        net.lane = net.set_wake();
+        Ok(net)
+    }
+
+    /// Gives srv-net a lane to ring (`NS_OP_SET_WAKE`).
+    fn set_wake(&mut self) -> Option<CapHandle> {
+        let wake = process_wake()?;
+        let SysResult::Ok(lane) = nomad::ipc::ipc_channel_create(2) else {
+            return None;
+        };
+        let lane = CapHandle(lane);
+        let forget = |lane| {
+            let _ = nomad::ipc::ipc_channel_close(lane, CapKind::Owned);
+            let _ = nomad::cap::cap_destroy_owned(lane);
+            None
+        };
+        if nomad::ipc::ipc_channel_notify(lane, CapKind::Owned, wake, CapKind::Owned, WAKE_NET).ok().is_none() {
+            return forget(lane);
+        }
+        let SysResult::Ok(sender) =
+            nomad::cap::cap_mint(lane, CapKind::Owned, Rights::WRITE.union(Rights::TRANSFER), 0)
+        else {
+            return forget(lane);
+        };
+        let tag = self.tag;
+        self.tag = self.tag.wrapping_add(1);
+        let data = netsock::Request::set_wake(tag).data();
+        let mut msg = MsgRegs::ZEROED;
+        msg.r[1..5].copy_from_slice(&data);
+        let void = CapHandle(VOID_CAP as usize);
+        let mut reply_caps = [void; 4];
+        if self.session.call(&mut msg, &[CapHandle(sender), void, void, void], &mut reply_caps).is_err() {
+            let _ = nomad::cap::cap_destroy(CapHandle(sender));
+            return forget(lane);
+        }
+        let reply = netsock::Reply::decode(&[msg.r[1], msg.r[2], msg.r[3], msg.r[4]]);
+        if reply.tag != tag || reply.status != netsock::NS_OK {
+            return forget(lane);
+        }
+        Some(lane)
     }
 
     /// One netsockabi dialogue: `data = [op, tag, a0, a1]`, the frame
@@ -1213,6 +1256,13 @@ impl RealNet {
 }
 
 impl crate::netsock::NetPlane for RealNet {
+    fn rings(&mut self) -> bool {
+        // Emptied, so the next word lands and rings again.
+        let Some(lane) = self.lane else { return false };
+        while let (SysResult::Ok(_), _) = nomad::ipc::ipc_try_recv(lane, CapKind::Owned) {}
+        true
+    }
+
     fn dial(&mut self, src_port: u16, dst: [u8; 4], dst_port: u16) -> Result<u64, Errno> {
         let req = netsock::Request::dial(0, Self::ip(dst), dst_port as u64, src_port as u64);
         let reply = self.dialogue(req, false).map_err(|e| e.errno())?;
@@ -1480,6 +1530,7 @@ pub(crate) fn process_wake() -> Option<CapHandle> {
 pub(crate) const WAKE_DOOR: usize = 1;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 pub(crate) const WAKE_TERMINAL: usize = 2;
+pub(crate) const WAKE_NET: usize = 4;
 
 /// Signals landing on the front door ring [`WAKE`]. Whether they do.
 fn bind_door(door: CapHandle) -> bool {

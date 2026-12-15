@@ -138,6 +138,27 @@ pub fn echo_turn(socket: &mut tcp::Socket, port: u16) {
     }
 }
 
+/// A client's wake lane (SET_WAKE) and what its sockets looked like
+/// when it was last told.
+struct Wake {
+    owner: u64,
+    cap: u64,
+    seen: u64,
+}
+
+/// FNV-1a: a short word for "has anything of this client's changed".
+struct Fnv(u64);
+impl core::hash::Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+}
+
 /// The socket table: dial, send, recv, close, poll — pure over the
 /// shared `SocketSet` (the main loop polls the same set's interface;
 /// sends ride the next poll's wire, receives land at the poll's
@@ -153,6 +174,12 @@ pub struct SocketPlane {
     queries: Vec<Option<(u64, u64, dns::QueryHandle)>>,
     /// The closed TCP lanes still talking to their peers.
     lingering: Vec<Lingering>,
+    /// The clients' wake lanes.
+    wakes: Vec<Wake>,
+    /// Bumped by every pass of the stack that moved packets: a client
+    /// with a lookup in flight is told about each (smoltcp has no way
+    /// to look at an answer without taking it).
+    dns_epoch: u64,
     /// A TCP port the stack itself listens on (the echo service).
     pub reserved_tcp: Option<u16>,
     /// The interface's addressing as the stack last applied it (static
@@ -201,6 +228,8 @@ impl SocketPlane {
             dns: None,
             queries: Vec::new(),
             lingering: Vec::new(),
+            wakes: Vec::new(),
+            dns_epoch: 0,
             reserved_tcp: None,
             iface: IfaceInfo::default(),
         }
@@ -285,6 +314,81 @@ impl SocketPlane {
                 }
                 _ => socket.set_timeout(None),
             }
+        }
+    }
+
+    /// `SET_WAKE`: `owner`'s lane is `cap`; the lane it replaces, for
+    /// the caller to release.
+    pub fn set_wake(&mut self, set: &mut SocketSet, owner: u64, cap: u64) -> Option<u64> {
+        let seen = self.signature(set, owner);
+        match self.wakes.iter_mut().find(|w| w.owner == owner) {
+            Some(w) => {
+                w.seen = seen;
+                Some(core::mem::replace(&mut w.cap, cap))
+            }
+            None => {
+                self.wakes.push(Wake { owner, cap, seen });
+                None
+            }
+        }
+    }
+
+    /// The lane of a client that is gone, for the caller to release.
+    pub fn take_wake(&mut self, owner: u64) -> Option<u64> {
+        let i = self.wakes.iter().position(|w| w.owner == owner)?;
+        Some(self.wakes.swap_remove(i).cap)
+    }
+
+    /// A word that changes when anything a client may wait for changes.
+    fn signature(&self, set: &SocketSet, owner: u64) -> u64 {
+        use core::hash::{Hash, Hasher};
+        let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+        for e in self.entries.iter().flatten().filter(|e| e.owner == owner) {
+            e.id.hash(&mut h);
+            match e.kind {
+                Kind::Dgram => {
+                    let s = set.get::<udp::Socket>(e.handle);
+                    (s.can_recv(), s.can_send()).hash(&mut h);
+                }
+                Kind::Listen => landed(set.get::<tcp::Socket>(e.handle)).hash(&mut h),
+                Kind::Stream => {
+                    let s = set.get::<tcp::Socket>(e.handle);
+                    core::mem::discriminant(&s.state()).hash(&mut h);
+                    (s.can_recv(), s.can_send(), s.may_recv()).hash(&mut h);
+                }
+            }
+        }
+        if self.queries.iter().flatten().any(|q| q.0 == owner) {
+            self.dns_epoch.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Before a pass of the stack: what the clients' own requests
+    /// changed is not news to them.
+    pub fn settle(&mut self, set: &SocketSet) {
+        for i in 0..self.wakes.len() {
+            self.wakes[i].seen = self.signature(set, self.wakes[i].owner);
+        }
+    }
+
+    /// After a pass of the stack: a word to every client whose sockets
+    /// changed. `moved` — the pass moved packets.
+    pub fn ring<I: FrameIo>(&mut self, set: &SocketSet, io: &mut I, moved: bool) {
+        if moved {
+            self.dns_epoch = self.dns_epoch.wrapping_add(1);
+        }
+        let mut i = 0;
+        while i < self.wakes.len() {
+            let now = self.signature(set, self.wakes[i].owner);
+            if now != self.wakes[i].seen {
+                self.wakes[i].seen = now;
+                if !io.wake(self.wakes[i].cap) {
+                    io.release(self.wakes.swap_remove(i).cap);
+                    continue;
+                }
+            }
+            i += 1;
         }
     }
 
@@ -1041,6 +1145,11 @@ pub trait FrameIo {
     /// one-shot REF moved into this server's table — once the copy is
     /// done it is nobody's). The default keeps it (host fakes).
     fn release(&mut self, _cap: u64) {}
+    /// Sends a word down a wake lane without waiting; `false` — the
+    /// lane is closed.
+    fn wake(&mut self, _cap: u64) -> bool {
+        true
+    }
 }
 
 /// The real frame IO (the nomad target): one scratch page. Only the
@@ -1123,6 +1232,11 @@ impl FrameIo for RealFrameIo {
     fn release(&mut self, cap: u64) {
         let _ = nomad::cap::cap_destroy(nomad::cap::CapHandle(cap as usize));
     }
+
+    fn wake(&mut self, cap: u64) -> bool {
+        let sent = nomad::ipc::ipc_try_send(nomad::caps::handle_of(cap), nomad::caps::kind_of(cap), 1);
+        !matches!(sent, nomad::SysResult::Err(nomad::abi::code::IPC_CLOSED))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,6 +1273,9 @@ impl<I: FrameIo> SocketsHandler<'_, '_, I> {
 impl<'a, 's, I: FrameIo> nomad::server::Handler for SocketsHandler<'a, 's, I> {
     fn disconnected(&mut self, badge: u64) {
         self.plane.drop_owner(self.set, badge);
+        if let Some(cap) = self.plane.take_wake(badge) {
+            self.io.release(cap);
+        }
     }
 
     /// The plane has no one-way words, but their caps are ours to drop.
@@ -1166,9 +1283,17 @@ impl<'a, 's, I: FrameIo> nomad::server::Handler for SocketsHandler<'a, 's, I> {
         self.release_caps(caps);
     }
 
-    fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> nomad::server::Reply {
+    fn request(&mut self, badge: u64, data: [u64; 4], mut caps: [u64; 4]) -> nomad::server::Reply {
         let req = Request::decode(&data);
         let reply = match req.op {
+            NS_OP_SET_WAKE if caps[0] != nomad::wire::VOID_CAP && caps[0] != 0 => {
+                let lane = core::mem::replace(&mut caps[0], nomad::wire::VOID_CAP);
+                if let Some(old) = self.plane.set_wake(self.set, badge, lane) {
+                    self.io.release(old);
+                }
+                Reply::ok(req.tag, 0, 0)
+            }
+            NS_OP_SET_WAKE => Reply::err(req.tag, E_BAD_ARGS),
             NS_OP_DIAL => {
                 let dst_port = req.a1 & 0xFFFF_FFFF;
                 let src_port = req.a1 >> 32;
@@ -1343,6 +1468,8 @@ mod tests {
         frames: BTreeMap<u64, std::vec::Vec<u8>>,
         fails: bool,
         released: std::vec::Vec<u64>,
+        woken: std::vec::Vec<u64>,
+        closed: std::vec::Vec<u64>,
     }
 
     impl FakeIo {
@@ -1351,6 +1478,8 @@ mod tests {
                 frames: BTreeMap::new(),
                 fails: false,
                 released: std::vec::Vec::new(),
+                woken: std::vec::Vec::new(),
+                closed: std::vec::Vec::new(),
             }
         }
 
@@ -1360,6 +1489,11 @@ mod tests {
     }
 
     impl FrameIo for FakeIo {
+        fn wake(&mut self, cap: u64) -> bool {
+            self.woken.push(cap);
+            !self.closed.contains(&cap)
+        }
+
         fn read_frame(&mut self, cap: u64, len: usize, out: &mut [u8]) -> Result<(), u64> {
             let frame = self.frames.get(&cap).ok_or(E_BAD_ARGS)?;
             if frame.len() < len {
@@ -1466,6 +1600,57 @@ mod tests {
             E_BAD_HANDLE
         );
         plane.close(&mut set, 0xAA, client).expect("close");
+    }
+
+    /// SET_WAKE: a pass of the stack that brings a client something
+    /// rings its lane; what its own requests change does not; a closed
+    /// lane is dropped; the handler keeps the lane cap and releases the
+    /// one it replaces.
+    #[test]
+    fn the_stack_rings_the_clients_it_changed() {
+        let (mut iface, mut dev, mut set) = stack();
+        let mut plane = SocketPlane::new();
+        let mut io = FakeIo::new();
+        let client = plane.dial(&mut set, 0xAA, ip_pack(192, 168, 0, 1), 6000, 5000).unwrap();
+        let server = plane.dial(&mut set, 0xBB, ip_pack(192, 168, 0, 1), 5000, 6000).unwrap();
+        assert_eq!(plane.set_wake(&mut set, 0xAA, 0x901), None);
+        assert_eq!(plane.set_wake(&mut set, 0xBB, 0x902), None);
+
+        io.put(0x30, b"ping");
+        plane.send(&mut set, &mut io, 0xAA, client, 4, 0x30).unwrap();
+        plane.settle(&set);
+        pump(&mut iface, &mut dev, &mut set, 3);
+        plane.ring(&set, &mut io, true);
+        assert_eq!(io.woken, [0x902]);
+
+        // The server takes the datagram: its own doing, no word.
+        io.put(0x40, &alloc::vec![0u8; 1472]);
+        plane.recv(&mut set, &mut io, 0xBB, server, 1472, 0x40).unwrap();
+        plane.settle(&set);
+        pump(&mut iface, &mut dev, &mut set, 1);
+        plane.ring(&set, &mut io, false);
+        assert_eq!(io.woken, [0x902]);
+
+        // A closed lane goes, and its cap is released.
+        io.closed.push(0x902);
+        io.put(0x30, b"pong");
+        plane.send(&mut set, &mut io, 0xAA, client, 4, 0x30).unwrap();
+        plane.settle(&set);
+        pump(&mut iface, &mut dev, &mut set, 3);
+        plane.ring(&set, &mut io, true);
+        assert!(io.released.contains(&0x902));
+        assert_eq!(plane.take_wake(0xBB), None);
+
+        // The handler: SET_WAKE keeps the lane, a second one replaces it.
+        let mut cx = iface.context();
+        let mut handler = SocketsHandler { plane: &mut plane, set: &mut set, io: &mut io, cx: &mut cx };
+        let caps = [0x903, nomad::wire::VOID_CAP, nomad::wire::VOID_CAP, nomad::wire::VOID_CAP];
+        let reply = handler.request(0xAA, Request::set_wake(5).data(), caps);
+        assert!(matches!(reply, nomad::server::Reply::Sync { r0: NS_OK, .. }));
+        assert!(handler.io.released.contains(&0x901));
+        assert!(!handler.io.released.contains(&0x903));
+        handler.disconnected(0xAA);
+        assert!(handler.io.released.contains(&0x903));
     }
 
     /// The v3 stream wing over the REAL stack: a client dials a
