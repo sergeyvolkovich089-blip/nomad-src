@@ -338,6 +338,11 @@ pub const PM_RUNTIME_POSIX: u64 = 1;
 /// members outside the realm are skipped, none reached at all is
 /// [`PM_E_NO_AUTHORITY`], no member is [`PM_E_NO_TASK`].
 pub const PM_SIGNAL_GROUP: u64 = 1 << 8;
+
+/// On the door (v10), beside a terminal stop (`SIGTSTP`/`SIGTTIN`/
+/// `SIGTTOU`): the target's group is orphaned, so at its default the
+/// event is dropped, not a stop (POSIX).
+pub const PM_SIGNAL_ORPHANED: u64 = 1 << 8;
 pub const PM_GROUP_ALL: u64 = u64::MAX;
 
 /// `WAIT`'s group bit (v10): `arg` is a group (0 — the caller's own):

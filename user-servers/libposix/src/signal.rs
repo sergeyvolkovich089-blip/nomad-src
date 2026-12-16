@@ -461,6 +461,14 @@ impl SignalBroker {
     pub fn enqueue_word(&mut self, word: u64) -> Result<(), Errno> {
         let sig = (word & 0x7f) as i32;
         let code = ((word >> 8) & 0xff) as i32;
+        // A terminal stop to a member of an orphaned group: dropped at
+        // its default (POSIX), caught as ever.
+        if (SIGTSTP..=SIGTTOU).contains(&sig)
+            && word & permabi::PM_SIGNAL_ORPHANED != 0
+            && self.actions[sig as usize].handler == SigHandler::Default
+        {
+            return Ok(());
+        }
         if sig == SIGCHLD && code != 0 {
             if matches!(code, crate::task::CLD_STOPPED | crate::task::CLD_CONTINUED) && self.actions[SIGCHLD as usize].flags & SA_NOCLDSTOP != 0 {
                 return Ok(());

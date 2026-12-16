@@ -136,11 +136,29 @@ pub struct Apps {
     slots: [Option<App>; APPS_MAX],
     next_pid: u64,
     retired: [Option<Retired>; RETIRED_MAX],
+    /// An orphaned-group sweep is under way (its own deaths must not
+    /// start another).
+    pub sweeping: bool,
 }
 
 impl Apps {
     pub const fn new() -> Self {
-        Self { slots: [None; APPS_MAX], next_pid: permabi::PM_PID_FIRST, retired: [None; RETIRED_MAX] }
+        Self { slots: [None; APPS_MAX], next_pid: permabi::PM_PID_FIRST, retired: [None; RETIRED_MAX], sweeping: false }
+    }
+
+    /// Whether group `pgid` is orphaned (POSIX): no living member has a
+    /// living parent in another group of the same session. A parent
+    /// that is no app (a console, init) is outside every session.
+    pub fn orphaned(&self, pgid: u64) -> bool {
+        let mut members = self.group(pgid).filter(|m| m.exit.is_none()).peekable();
+        if members.peek().is_none() {
+            return false;
+        }
+        !members.any(|m| {
+            self.by_pid(m.brand)
+                .filter(|p| p.pid == m.brand && p.exit.is_none())
+                .is_some_and(|p| p.pgid != pgid && p.sid == m.sid)
+        })
     }
 
     /// A fresh pid: the counter's next word not live in the registry

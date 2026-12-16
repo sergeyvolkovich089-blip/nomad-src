@@ -347,6 +347,7 @@ fn end_row<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, word: u6
     let (code, status) = death_event(word);
     tell_parent(state.registry, seam, &app, code, status);
     wake_pid_waiters(state.waits, seam, app.pid);
+    orphan_sweep(state, seam, &app);
     Ok(())
 }
 
@@ -411,7 +412,10 @@ fn deliver<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, sig: u64
             };
         }
     }
-    match seam.door_send(app.service, PM_SIGNAL_MARK | sig) {
+    // The terminal's stops to a member of an orphaned group: the runtime
+    // drops them at their default (POSIX), so it is told (bit 8).
+    let orphan = if (20..=22).contains(&sig) && state.registry.orphaned(app.pgid) { permabi::PM_SIGNAL_ORPHANED } else { 0 };
+    match seam.door_send(app.service, PM_SIGNAL_MARK | sig | orphan) {
         Ok(()) => {
             seam.doorbell(app.proc_cap);
             Ok(())
@@ -479,6 +483,39 @@ fn wake_pid_waiters<S: LaunchSeam>(waits: &mut PendingWaits, seam: &mut S, pid: 
         waits.retire(wake);
         let _ = seam.cap_drop(wake);
     }
+}
+
+/// After `gone` died or left its group (v10): a group that is orphaned
+/// now — its own old group, its children's — and has a stopped member
+/// gets SIGHUP, then SIGCONT, on every member (POSIX: nobody is left
+/// to continue it).
+pub fn orphan_sweep<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, gone: &App) {
+    if state.registry.sweeping {
+        return;
+    }
+    state.registry.sweeping = true;
+    let mut groups: Vec<u64> = alloc::vec![gone.pgid];
+    for kid in state.registry.all().filter(|a| a.brand == gone.pid && a.exit.is_none()) {
+        if !groups.contains(&kid.pgid) {
+            groups.push(kid.pgid);
+        }
+    }
+    for g in groups {
+        let stopped = state.registry.group(g).any(|m| m.exit.is_none() && m.job & permabi::PM_STATE_STOPPED != 0);
+        if !stopped || !state.registry.orphaned(g) {
+            continue;
+        }
+        let members: Vec<App> = state.registry.group(g).filter(|m| m.exit.is_none()).collect();
+        for m in &members {
+            let _ = deliver(state, seam, *m, permabi::PM_EV_HANGUP);
+        }
+        for m in &members {
+            if let Some(now) = state.registry.by_pid(m.pid).filter(|a| a.exit.is_none()) {
+                let _ = deliver(state, seam, now, permabi::PM_EV_CONTINUE);
+            }
+        }
+    }
+    state.registry.sweeping = false;
 }
 
 /// `SETPGID` (v10) under POSIX's rules; `Ok` — the group.
@@ -864,8 +901,14 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             let Some(me) = caller_row(state.registry, brand) else {
                 return Reply::err(req.tag, PM_E_NO_TASK);
             };
+            let target = state.registry.by_pid(if req.arg == 0 { me.pid } else { req.arg });
             match setpgid(state.registry, me, req.arg, req.arg2) {
-                Ok(group) => Reply::words(req.tag, group, 0),
+                Ok(group) => {
+                    if let Some(t) = target {
+                        orphan_sweep(state, seam, &t);
+                    }
+                    Reply::words(req.tag, group, 0)
+                }
                 Err(code) => Reply::err_detail(req.tag, code, req.arg),
             }
         }
@@ -882,6 +925,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 a.pgid = me.pid;
                 a.sid = me.pid;
             });
+            orphan_sweep(state, seam, &me);
             Reply::words(req.tag, me.pid, 0)
         }
 
@@ -1049,6 +1093,9 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 });
                 tell_parent(state.registry, seam, &me, permabi::PM_CLD_STOPPED, req.arg);
                 wake_pid_waiters(state.waits, seam, me.pid);
+                // The main thread, if another one stopped the process:
+                // its upcall waits for the continue (the runtime's hold).
+                seam.doorbell(me.proc_cap);
                 Reply::words(req.tag, 0, 0)
             }
             Some(_) => Reply::err_detail(req.tag, PM_E_ARGS, req.arg),
@@ -2390,6 +2437,53 @@ mod tests {
         assert_eq!(call(&mut perm, &mut seam, 102, PM_OP_STOPPED, 19, 0).status, PM_OK);
         assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SIGNAL, 102, 9).status, PM_OK);
         assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_WAIT, 102, PM_WAIT_FLAG_STOPPED), Reply::waited(1, 1, KILL_WORD));
+    }
+
+    /// v10: an orphaned group — its terminal stops are marked, and the
+    /// death of the last link outside it sends its stopped members
+    /// SIGHUP, then SIGCONT.
+    #[test]
+    fn an_orphaned_group_is_hung_up_and_continued() {
+        use permabi::{PM_OP_STOPPED, PM_RUNTIME_POSIX, PM_SIGNAL_ORPHANED};
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        let row = |brand, pid, pgid, sid| App {
+            brand,
+            pid,
+            service: 0x1000 + pid,
+            task_id: pid,
+            proc_cap: 0x2000 + pid,
+            granted_mask: 1,
+            pgid,
+            sid,
+            runtime: PM_RUNTIME_POSIX,
+            ..Default::default()
+        };
+        // A shell 100 (session leader) and its job 101 in group 101: the
+        // shell links the job's group to the session — not orphaned.
+        perm.registry.add(row(0xC0, 100, 100, 100)).unwrap();
+        perm.registry.add(row(100, 101, 101, 100)).unwrap();
+        assert!(!perm.registry.orphaned(101));
+        assert!(perm.registry.orphaned(100), "a login shell's group: its parent is outside");
+        let req = |opcode, arg, arg2| Request { opcode, tag: 1, arg, arg2, caps: [permabi::VOID_CAP; 4] };
+        assert_eq!(serve(&mut perm, &mut seam, req(PM_OP_SIGNAL, 101, 20), 100).status, PM_OK);
+        assert_eq!(seam.doors.last(), Some(&(0x1000 + 101, PM_SIGNAL_MARK | 20)));
+        // The job stops; the shell dies: the job's group is orphaned with
+        // a stopped member — SIGHUP, then SIGCONT.
+        assert_eq!(serve(&mut perm, &mut seam, req(PM_OP_STOPPED, 20, 0), 101).status, PM_OK);
+        seam.doors.clear();
+        let shell = perm.registry.by_pid(100).unwrap();
+        end_row(&mut perm, &mut seam, shell, KILL_WORD).unwrap();
+        assert_eq!(seam.doors, vec![(0x1000 + 101, PM_SIGNAL_MARK | 1), (0x1000 + 101, PM_SIGNAL_MARK | 18)]);
+        assert!(perm.registry.orphaned(101));
+        // From now on a terminal stop to it carries the orphan mark.
+        seam.doors.clear();
+        let job = perm.registry.by_pid(101).unwrap();
+        deliver(&mut perm, &mut seam, job, 20).unwrap();
+        assert_eq!(seam.doors, vec![(0x1000 + 101, PM_SIGNAL_MARK | 20 | PM_SIGNAL_ORPHANED)]);
     }
 
     /// The v3 signal word: the delivery rides the app's OWN door (the

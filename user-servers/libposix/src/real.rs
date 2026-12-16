@@ -2238,6 +2238,10 @@ impl crate::task::TaskPlane for RealTask {
         self.pm_word(permabi::PM_OP_GETPGID, pid, u64::from(session))
     }
 
+    fn hold_threads(&mut self, on: bool) {
+        STOPPER.store(if on { current_tls() } else { 0 }, core::sync::atomic::Ordering::Release);
+    }
+
     fn report_stopped(&mut self, sig: i32) {
         let _ = self.pm_word(permabi::PM_OP_STOPPED, sig as u64, 0);
     }
@@ -2259,6 +2263,10 @@ impl crate::task::TaskPlane for RealTask {
 /// The process's pid, for the paths that take no state (`kill` to
 /// itself).
 pub(crate) static OWN_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The thread that stopped the process (its TLS word), `0` — running:
+/// every other thread's upcall waits while it is set.
+pub(crate) static STOPPER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The process's front door (the signal words), `0` when it has none.
 pub(crate) static SIGNAL_DOOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -2456,6 +2464,10 @@ impl RealThread {
 impl crate::thread::ThreadPlane for RealThread {
     fn armed(&self) -> bool {
         self.armed
+    }
+
+    fn kick(&mut self, handles: crate::thread::ThreadHandles) {
+        let _ = nomad::task::task_kick(handles.ctx, CapKind::Owned);
     }
 
     fn thread_spawn(&mut self, spec: &crate::thread::ThreadSpec) -> Result<crate::thread::ThreadHandles, Errno> {
@@ -3588,6 +3600,17 @@ pub mod c {
     extern "C" fn posix_async_poll() {
         // As in `posix_upcall_body`: the thread's errno is not ours.
         let interrupted = errno();
+        // The process is stopped by another thread: wait here, holding
+        // nothing, until it continues (job control reaches a thread that
+        // makes no calls through this kick).
+        loop {
+            let stopper = STOPPER.load(core::sync::atomic::Ordering::Acquire);
+            if stopper == 0 || stopper == current_tls() {
+                break;
+            }
+            use crate::time::Sleeper;
+            let _ = RealSleeper.wait_ns(10_000_000);
+        }
         // Only the signals' lock: another thread's call holding the
         // state does not hold this up (ROADMAP B.4 4b).
         if let Some(s) = signals() {

@@ -791,6 +791,10 @@ pub trait TaskPlane {
     /// `sig` (its launcher's `WUNTRACED` and `SIGCHLD`).
     fn report_stopped(&mut self, _sig: i32) {}
 
+    /// A stop holds (`true`) or lets go (`false`) the process's other
+    /// threads: a kicked thread waits in its upcall while held.
+    fn hold_threads(&mut self, _on: bool) {}
+
     /// Whether the manager sends the launcher `SIGCHLD` itself, at the
     /// child's death, stop and continue (the real one, v10). Without
     /// it, `waitpid` raises it at the reap.
@@ -909,6 +913,9 @@ impl TaskPlane for FakeTaskPlane {
     }
 
     fn wait(&mut self, pid: u64) -> Result<Option<WaitWord>, Errno> {
+        // The fake keeps every word (a KEEP is its plain behaviour); the
+        // flag words beside the pid are not its business.
+        let pid = pid & !WAIT_FLAGS;
         let target = if pid == 0 { self.exited.map(|(p, _)| p) } else { Some(pid) };
         let Some(_) = target else {
             return Ok(None);

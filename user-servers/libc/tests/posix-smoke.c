@@ -663,6 +663,51 @@ static int image_state_ok(int want_pending) {
   return 1;
 }
 
+static void on_hup_mark(int sig) {
+  (void)sig;
+  int fd = open("/tmp/posix-smoke-hup", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd >= 0)
+    close(fd);
+  _exit(0);
+}
+
+/* A thread that makes no calls: it notes the longest gap between its
+ * rounds (TSC). The main thread stops the process; once continued, the
+ * gap must cover the stop. */
+static volatile unsigned long long spin_gap, spin_rounds;
+static volatile int spin_on;
+static void *spinner(void *arg) {
+  (void)arg;
+  unsigned long long prev = __builtin_ia32_rdtsc();
+  while (spin_on) {
+    unsigned long long now = __builtin_ia32_rdtsc();
+    if (now - prev > spin_gap)
+      spin_gap = now - prev;
+    prev = now;
+    spin_rounds++;
+  }
+  return 0;
+}
+static int spin_through_stop(void) {
+  struct timespec tenth = {0, 100000000};
+  unsigned long long t0 = __builtin_ia32_rdtsc();
+  nanosleep(&tenth, 0);
+  unsigned long long per_100ms = __builtin_ia32_rdtsc() - t0;
+  pthread_t t;
+  spin_on = 1;
+  if (pthread_create(&t, 0, spinner, 0) != 0)
+    return 0;
+  struct timespec ms = {0, 1000000};
+  while (spin_rounds < 1000) /* asleep: a tickless CPU would not share */
+    nanosleep(&ms, 0);
+  spin_gap = 0;
+  raise(SIGSTOP); /* the parent holds us 300 ms, then continues */
+  nanosleep(&tenth, 0);
+  spin_on = 0;
+  pthread_join(t, 0);
+  return spin_gap > per_100ms * 2; /* a gap over 200 ms: the thread stood */
+}
+
 static int child_mode(const char *mode, int argc, char **argv) {
   char *envx[] = {"POSIX_SMOKE_CHILD=execd", 0};
   char *argx[] = {"posix-smoke", 0};
@@ -690,6 +735,30 @@ static int child_mode(const char *mode, int argc, char **argv) {
     for (;;)
       pause();
   }
+  if (strcmp(mode, "hupwatch") == 0) { /* stops itself; a SIGHUP leaves a mark */
+    struct sigaction hup = {0};
+    hup.sa_handler = on_hup_mark;
+    sigaction(SIGHUP, &hup, 0);
+    raise(SIGSTOP);
+    for (;;)
+      pause();
+  }
+  if (strcmp(mode, "orphaner") == 0) { /* stops a job of its own, then leaves */
+    posix_spawnattr_t at;
+    posix_spawnattr_init(&at);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&at, 0);
+    char *env[] = {"POSIX_SMOKE_CHILD=hupwatch", 0};
+    pid_t g;
+    int st;
+    if (posix_spawn(&g, "/system/bin/posix-smoke", 0, &at, argx, env) != 0)
+      return 49;
+    if (waitpid(g, &st, WUNTRACED) != g || !WIFSTOPPED(st))
+      return 50;
+    return 69; /* its job's group is orphaned now, with a stopped member */
+  }
+  if (strcmp(mode, "spinstop") == 0) /* a thread spins through a stop */
+    return spin_through_stop() ? 68 : 48;
   if (strcmp(mode, "selfstop") == 0) { /* stops itself, ends once continued */
     raise(SIGSTOP);
     return 67;
@@ -838,7 +907,13 @@ static int check_jobs(void) {
   info.sa_sigaction = on_chld_info;
   info.sa_flags = SA_SIGINFO | SA_RESTART; /* else a wait is EINTR, as POSIX says */
   sigaction(SIGCHLD, &info, &was_chld);
-  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, 0, argv, sleep_env) == 0);
+  /* A job of its own: our group is orphaned (our launcher is no
+   * process of the session), the job's is not — we link it. */
+  posix_spawnattr_t job;
+  posix_spawnattr_init(&job);
+  posix_spawnattr_setflags(&job, POSIX_SPAWN_SETPGROUP);
+  posix_spawnattr_setpgroup(&job, 0);
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, &job, argv, sleep_env) == 0);
   seen = chld_seen;
   CHECK(kill(kid, SIGSTOP) == 0);
   CHECK(waitpid(kid, &st, WUNTRACED) == kid && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
@@ -851,10 +926,12 @@ static int check_jobs(void) {
   /* The terminal's stop stops it too; SIGKILL ends it stopped. */
   CHECK(kill(kid, SIGTSTP) == 0);
   siginfo_t wi = {0};
+  CHECK(waitid(P_PID, kid, &wi, WSTOPPED | WNOWAIT) == 0 && wi.si_code == CLD_STOPPED);
   CHECK(waitid(P_PID, kid, &wi, WSTOPPED) == 0 && wi.si_code == CLD_STOPPED && wi.si_status == SIGTSTP);
   seen = chld_seen;
   CHECK(kill(kid, SIGKILL) == 0);
   CHECK(chld_after(seen) && chld_code == CLD_KILLED && chld_pid == kid);
+  posix_spawnattr_destroy(&job);
   CHECK(waitpid(kid, &st, 0) == kid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
   /* A child that stops itself and ends once continued. */
   char *selfstop[] = {"POSIX_SMOKE_CHILD=selfstop", 0};
@@ -865,6 +942,27 @@ static int check_jobs(void) {
   CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 67);
   CHECK(chld_seen != seen);
   sigaction(SIGCHLD, &was_chld, 0);
+  /* Every thread stops: one that makes no calls stands too. */
+  char *spin[] = {"POSIX_SMOKE_CHILD=spinstop", 0};
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, 0, argv, spin) == 0);
+  CHECK(waitpid(kid, &st, WUNTRACED) == kid && WIFSTOPPED(st));
+  struct timespec hold = {0, 300000000};
+  nanosleep(&hold, 0);
+  CHECK(kill(kid, SIGCONT) == 0);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 68);
+  /* An orphaned group with a stopped member: SIGHUP, then SIGCONT. */
+  unlink("/tmp/posix-smoke-hup");
+  char *orph[] = {"POSIX_SMOKE_CHILD=orphaner", 0};
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, 0, argv, orph) == 0);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 69);
+  struct stat hs;
+  int marked = 0;
+  for (int i = 0; i < 200 && !marked; i++) {
+    struct timespec t = {0, 10000000};
+    nanosleep(&t, 0);
+    marked = stat("/tmp/posix-smoke-hup", &hs) == 0;
+  }
+  CHECK(marked);
   if (bad == 0)
     puts("posix-smoke: jobs ok");
   return bad;
@@ -1106,9 +1204,11 @@ int main(int argc, char **argv) {
   failures += check_child_launch();
   failures += check_exec();
   failures += check_groups();
-  failures += check_jobs();
   failures += check_thread_stack();
   failures += check_upcall_return();
+  /* Last: its orphaned grandchild gives memory back to our pool late,
+   * which the pool checks above would see. */
+  failures += check_jobs();
   puts(failures == 0 ? "POSIX-SMOKE-OK" : "POSIX-SMOKE-FAIL");
   return failures;
 }

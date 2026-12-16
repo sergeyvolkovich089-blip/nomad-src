@@ -232,10 +232,6 @@ pub struct Posix<V: Vfs, C: Console, P: Planes> {
     /// monotonic, so a stale close is a safe no-op) and on a spawn
     /// refusal (the rollback word: the child never adopted them).
     child_aliases: BTreeMap<u64, Vec<u64>>,
-    /// Children already taken from the manager but left waitable by
-    /// `WNOWAIT` (`waitid`): the next wait answers them first. The
-    /// status is the `W*`-encoded word.
-    kept: Vec<crate::task::WaitWord>,
     /// The alarm's deadline (nanoseconds on the clock's own scale;
     /// `None` = disarmed).
     alarm_at: Option<u64>,
@@ -285,7 +281,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             editor: LineEditor::new(),
             children: BTreeSet::new(),
             child_aliases: BTreeMap::new(),
-            kept: Vec::new(),
             alarm_at: None,
             umask: 0o022,
             mem: MemCore::default_arena(),
@@ -2728,9 +2723,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if !self.children.iter().any(|c| *c == pid || pid == 0) {
             return Err(Errno::Child);
         }
-        if let Some(w) = self.take_kept(pid, false) {
-            return Ok(Some(w));
-        }
         let got = self.planes.task().wait_armed(pid);
         self.reaped(got)
     }
@@ -2749,7 +2741,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     }
 
     /// [`Self::reaped`]; `keep` (`WNOWAIT`) leaves the child waitable:
-    /// its word goes to [`Self::kept`] for the next wait.
+    /// the manager kept it (a `WNOWAIT`), so it is not retired here.
     fn reaped_keeping(
         &mut self,
         got: Result<Option<crate::task::WaitWord>, Errno>,
@@ -2775,9 +2767,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     crate::task::w_exit(w.status)
                 };
                 let w = crate::task::WaitWord { pid: w.pid, status };
-                if keep {
-                    self.kept.push(w);
-                } else {
+                if !keep {
                     self.retire_child(w.pid);
                 }
                 Ok(Some(w))
@@ -2815,18 +2805,6 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if let Some(aliases) = self.child_aliases.remove(&pid) {
             self.close_child_handles(&aliases);
         }
-    }
-
-    /// A child taken earlier with `WNOWAIT` that `pid` (0 — any)
-    /// matches; `keep` leaves it waitable again.
-    fn take_kept(&mut self, pid: u64, keep: bool) -> Option<crate::task::WaitWord> {
-        let i = self.kept.iter().position(|w| pid == 0 || w.pid == pid)?;
-        let w = self.kept[i];
-        if !keep {
-            self.kept.remove(i);
-            self.retire_child(w.pid);
-        }
-        Some(w)
     }
 
     // -- the termios plane (v9) ---------------------------------------------
@@ -3707,6 +3685,14 @@ pub mod blocking {
     /// continue; other signals stay pending until then. `SIGKILL` is the
     /// manager's: it ends the task where it stands.
     pub fn stop<V: Vfs, C: Console, P: Planes>(h: &mut (impl Held<V, C, P> + ?Sized), sig: i32) {
+        // Every other thread stops too: the hold first, then a kick into
+        // each one's upcall, which waits there while held (the main
+        // thread, when it is not this one, the manager kicks at the
+        // report).
+        h.posix().planes.task().hold_threads(true);
+        for t in h.posix().threads.handles() {
+            h.posix().planes.thread().kick(t);
+        }
         h.posix().planes.task().report_stopped(sig);
         let signals = h.posix().signals;
         signals.with(|b| b.stopped = true);
@@ -3724,6 +3710,7 @@ pub mod blocking {
             h.stop_wait(20_000_000);
         }
         signals.with(|b| b.stopped = false);
+        h.posix().planes.task().hold_threads(false);
     }
 
     /// Waits for `op` on `fd`, unless the descriptor is `O_NONBLOCK`:
@@ -3877,14 +3864,10 @@ pub mod blocking {
         if p.children.is_empty() || (!group && !p.children.iter().any(|c| *c == bare || bare == 0)) {
             return Err(Errno::Child);
         }
-        if !group && pid & crate::task::WAIT_NO_EXITED == 0 {
-            if let Some(w) = p.take_kept(bare, keep) {
-                return Ok(Some(w));
-            }
-        }
-        // A group wait's `WNOWAIT` is the manager's: it keeps the zombie
-        // where every later wait — by pid, any or group — finds it.
-        let (pid, local_keep) = if group && keep { (pid | crate::task::WAIT_KEEP, None) } else { (pid, Some(keep)) };
+        // `WNOWAIT` is the manager's: it keeps the zombie, or the stop or
+        // continue unreported, where every later wait — by pid, any or
+        // group — finds it; nothing here retires.
+        let (pid, local_keep) = if keep { (pid | crate::task::WAIT_KEEP, None) } else { (pid, Some(false)) };
         if nohang {
             let got = p.planes.task().wait(pid);
             return p.reaped_or_peeked(got, local_keep);

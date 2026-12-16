@@ -235,6 +235,10 @@ pub trait ThreadPlane {
     /// pointer as arg0, the death bind, and the start.
     fn thread_spawn(&mut self, spec: &ThreadSpec) -> Result<ThreadHandles, Errno>;
 
+    /// Pushes a thread into its upcall (`TASK_KICK`): a process stop
+    /// reaches a thread that makes no calls this way.
+    fn kick(&mut self, _handles: ThreadHandles) {}
+
     /// Wait for the kernel's exit notification. A failed wait leaves the
     /// thread's resources owned by the book.
     fn thread_wait(&self, handles: ThreadHandles) -> Result<(), Errno>;
@@ -332,6 +336,11 @@ pub struct ThreadBook {
 pub struct KeyDtor(pub extern "C" fn(*mut core::ffi::c_void));
 
 impl ThreadBook {
+    /// The handles of every thread the book holds (a stop kicks them).
+    pub fn handles(&self) -> Vec<ThreadHandles> {
+        self.rows.iter().map(|r| r.handles).collect()
+    }
+
     /// The born book (the main thread's own word: id 0, no rows).
     pub fn new() -> Self {
         Self {

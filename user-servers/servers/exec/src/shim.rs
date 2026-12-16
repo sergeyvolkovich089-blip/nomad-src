@@ -105,11 +105,12 @@ pub fn on_delivery<S: LaunchSeam>(
                 let first = app.exit.is_none();
                 world.registry.set_exit(app.pid, word);
                 world.watches.on_death(app.pid, word);
+                wake_waiters(world, seam, app.pid);
                 if first {
                     let (code, status) = crate::serve::death_event(word);
                     crate::serve::tell_parent(world.registry, seam, &app, code, status);
+                    sweep(world, seam, &app);
                 }
-                wake_waiters(world, seam, app.pid);
             }
         }
         OPC_NOTIFY if brand == AUTH_BADGE && data[1] == AUTH_WAKE => {
@@ -194,11 +195,27 @@ pub fn on_delivery<S: LaunchSeam>(
                 }
             }
             wake_waiters(world, seam, brand);
+            if let Some(app) = row.filter(|_| !ended) {
+                sweep(world, seam, &app);
+            }
         }
         _ => {}
     }
     // The keeper's delivery fans out now (never parked on a sink).
     flush_watches(world.watches, seam);
+}
+
+/// The orphaned-group sweep after a death ([`crate::serve::orphan_sweep`]).
+fn sweep<S: LaunchSeam>(world: &mut LoopWorld<'_>, seam: &mut S, gone: &crate::registry::App) {
+    let mut perm = Perm {
+        registry: world.registry,
+        pending: world.pending,
+        waits: world.waits,
+        watches: world.watches,
+        authority: world.authority,
+        gate: world.gate,
+    };
+    crate::serve::orphan_sweep(&mut perm, seam, gone);
 }
 
 /// The parked waiters' wake (the death branch's own second half): the
