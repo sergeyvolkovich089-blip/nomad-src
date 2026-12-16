@@ -264,10 +264,27 @@ impl RunQueue {
 
     /// Завести carbon-слот для задачи реестра (или вернуть готовый).
     /// `slice_ns` — квант: Sys/Fair — слайс, Srt — стартовый бюджет.
+    /// This bridge's entry of `id`: the one under its registry slot
+    /// index, if it is `id`'s and not a dead earlier holder's.
+    fn entry(&self, id: TaskId) -> Option<THandle> {
+        let h = self.slot_of[slot_index(id)]?;
+        (self.id_of[h.slot as usize] == Some(id)).then_some(h)
+    }
+
     fn slot_for(&mut self, id: TaskId, prio: usize, slice_ns: i64) -> Result<THandle, EnqueueError> {
         let idx = slot_index(id);
         if let Some(h) = self.slot_of[idx] {
-            return Ok(h);
+            if self.id_of[h.slot as usize] == Some(id) {
+                return Ok(h);
+            }
+            // The index is the registry slot without its version: the
+            // entry belongs to a task that held the slot before (it died
+            // without this bridge forgetting it — reaped on another CPU,
+            // or stolen through L1). Handing it out would queue `id`
+            // under the dead task's name, and the pick would retire it:
+            // a READY task in no heap (2026-12-16). The dead entry is
+            // retired by the pick when it meets it.
+            self.slot_of[idx] = None;
         }
         let (class, period, weight) = Self::class_of(prio);
         let budget = slice_ns.max(1);
@@ -644,8 +661,7 @@ impl RunQueue {
         let Some(_prio) = push else {
             return Err(EnqueueError::BadState);
         };
-        let idx = slot_index(id);
-        let Some(h) = self.slot_of[idx] else {
+        let Some(h) = self.entry(id) else {
             return Err(EnqueueError::BadState);
         };
         // в peek-модели задача и не покидала куч: достаточно
@@ -699,8 +715,7 @@ impl RunQueue {
     /// wake переставит её с новыми ключами), но current сбрасывает,
     /// чтобы тик не заряжал спящую.
     pub fn on_block(&mut self, id: TaskId) {
-        let idx = slot_index(id);
-        if let Some(h) = self.slot_of[idx] {
+        if let Some(h) = self.entry(id) {
             if self.outstanding == Some(h) {
                 self.outstanding = None;
                 self.resched = false;
@@ -728,8 +743,7 @@ impl RunQueue {
         let Some(prio) = new_prio else {
             return Err(EnqueueError::BadState);
         };
-        let idx = slot_index(id);
-        let Some(h) = self.slot_of[idx] else {
+        let Some(h) = self.entry(id) else {
             return Err(EnqueueError::BadState);
         };
         let arena = self.cpu.arena();
@@ -793,7 +807,11 @@ impl RunQueue {
         self.cpu.local.take_out(h);
         self.cpu.local.disown(h.slot);
         if let Some(id) = self.id_of[h.slot as usize].take() {
-            self.slot_of[slot_index(id)] = None;
+            // Only our own index entry: a newer task with the same
+            // registry slot may own the index by now.
+            if self.slot_of[slot_index(id)] == Some(h) {
+                self.slot_of[slot_index(id)] = None;
+            }
         }
         self.cluster.id_map().unbind(h.slot);
         self.cpu.arena().free(h);
@@ -966,6 +984,33 @@ mod tests {
         rq.enqueue_task(&reg, me, next).unwrap();
         assert!(!rq.forget(first));
         assert_eq!(rq.pop_task(&reg, me).unwrap().id, next);
+    }
+
+    /// A task that died without this CPU's bridge forgetting it (reaped
+    /// on another CPU, or stolen through L1 and dying there) leaves its
+    /// entry under the registry slot index. The next task with the same
+    /// slot (a newer version) must get its own entry and be picked —
+    /// it was lost (READY, in no heap: every CPU halted, 2026-12-16).
+    #[test]
+    fn a_reused_registry_slot_does_not_take_a_dead_tasks_entry() {
+        for running in [false, true] {
+            let (reg, mut rq) = env(16);
+            let me = cpu(0);
+            let first = reg.spawn(me, task(), 100).unwrap();
+            rq.enqueue_task(&reg, me, first).unwrap();
+            if running {
+                assert_eq!(rq.pop_task(&reg, me).unwrap().id, first);
+            }
+            reg.exit(me, first).unwrap(); // no forget: the stale entry stays
+
+            let next = reg.spawn(me, task(), 100).unwrap();
+            assert_eq!(slot_index(first), slot_index(next));
+            assert_ne!(first, next);
+            rq.enqueue_task(&reg, me, next).unwrap();
+            assert_eq!(rq.pop_task(&reg, me).map(|p| p.id), Some(next), "running={running}");
+            assert!(!rq.forget(first));
+            assert!(rq.forget(next));
+        }
     }
 
     #[test]
