@@ -48,4 +48,11 @@ bool lw_padhost_child_ended(struct lw_padhost *h, uint64_t *badge, int *status);
 /* Ctrl+C for the client's child: bumps `cancel` and wakes the client. */
 void lw_padhost_cancel(struct lw_padhost *h);
 
+/* v3: Ctrl+Z in front of this session's child (the `suspend` count). */
+void lw_padhost_suspend(struct lw_padhost *h);
+
+/* v3: the next CHILD_SHOW the client sent: its child's session badge and
+ * whether it goes to the front (else the background). */
+bool lw_padhost_child_show(struct lw_padhost *h, uint64_t *badge, bool *front);
+
 #endif /* LWSYSLOGIN_PADHOST_H */

@@ -45,9 +45,14 @@
 //! the transcript, and goes back to the shell when it ends. Ctrl+C in
 //! front of a pad child bumps `cancel` in the shell's ring header and
 //! sends ROOM_WORD; the shell stops its child.
+//!
+//! v3 (2026-12-16, job control): Ctrl+Z in front of a pad child bumps
+//! `suspend` the same way (the shell stops the child's job). CHILD_SHOW
+//! takes a child's session out of the front (a background job: it lives
+//! on, unseen) or brings it back.
 
 /// The protocol version this schema describes.
-pub const PAD_VERSION: u64 = 2;
+pub const PAD_VERSION: u64 = 3;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
@@ -145,13 +150,18 @@ pub const PAD_OP_CHILD: u64 = 4;
 /// session (NOTIFY: no reply). The word: the opcode, the badge's low 32
 /// bits above the opcode byte, the child's status (0..255) at bit 40.
 pub const PAD_OP_CHILD_END: u64 = 5;
+/// v3: the child of session `badge` goes to the background (bit 40
+/// clear: its session leaves the front, the parent's comes back) or to
+/// the front (bit 40 set) (NOTIFY: no reply). The word: the opcode, the
+/// badge's low 32 bits above the opcode byte, the front bit at 40.
+pub const PAD_OP_CHILD_SHOW: u64 = 6;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 5] = [super::PAD_OP_OPEN, super::PAD_OP_EVENT_KICK, super::PAD_OP_CLOSE, super::PAD_OP_CHILD, super::PAD_OP_CHILD_END];
+    pub const ALL: [u64; 6] = [super::PAD_OP_OPEN, super::PAD_OP_EVENT_KICK, super::PAD_OP_CLOSE, super::PAD_OP_CHILD, super::PAD_OP_CHILD_END, super::PAD_OP_CHILD_SHOW];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::PAD_OP_OPEN | super::PAD_OP_EVENT_KICK | super::PAD_OP_CLOSE | super::PAD_OP_CHILD | super::PAD_OP_CHILD_END)
+        matches!(opcode, super::PAD_OP_OPEN | super::PAD_OP_EVENT_KICK | super::PAD_OP_CLOSE | super::PAD_OP_CHILD | super::PAD_OP_CHILD_END | super::PAD_OP_CHILD_SHOW)
     }
 }
 
@@ -170,6 +180,7 @@ pub mod ops {
 /// `[40..44]` `room_wanted`
 /// `[44..48]` `answer`
 /// `[48..52]` `cancel`
+/// `[52..56]` `suspend`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingHeader {
     pub magic: u64,
@@ -195,6 +206,9 @@ pub struct RingHeader {
     /// front (then ROOM_WORD); the shell compares it with the count it
     /// saw last.
     pub cancel: u32,
+    /// v3: bumped by the provider on Ctrl+Z while a pad child is in
+    /// front (then ROOM_WORD).
+    pub suspend: u32,
 }
 
 impl Default for RingHeader {
@@ -204,7 +218,7 @@ impl Default for RingHeader {
 }
 
 impl RingHeader {
-    pub const ZERO: Self = Self { magic: 0, version: 0, capacity: 0, head: 0, tail: 0, kick_pending: 0, closed: 0, room_wanted: 0, answer: 0, cancel: 0 };
+    pub const ZERO: Self = Self { magic: 0, version: 0, capacity: 0, head: 0, tail: 0, kick_pending: 0, closed: 0, room_wanted: 0, answer: 0, cancel: 0, suspend: 0 };
     /// The largest encoding.
     pub const LEN: usize = 64;
 
@@ -229,6 +243,7 @@ impl RingHeader {
         out[40..44].copy_from_slice(&self.room_wanted.to_le_bytes());
         out[44..48].copy_from_slice(&self.answer.to_le_bytes());
         out[48..52].copy_from_slice(&self.cancel.to_le_bytes());
+        out[52..56].copy_from_slice(&self.suspend.to_le_bytes());
         Some(len)
     }
 
@@ -246,6 +261,7 @@ impl RingHeader {
         value.room_wanted = u32::from_le_bytes(bytes.get(40..44)?.try_into().ok()?);
         value.answer = u32::from_le_bytes(bytes.get(44..48)?.try_into().ok()?);
         value.cancel = u32::from_le_bytes(bytes.get(48..52)?.try_into().ok()?);
+        value.suspend = u32::from_le_bytes(bytes.get(52..56)?.try_into().ok()?);
         bytes.get(..Self::LEN)?;
         Some(value)
     }
@@ -506,6 +522,47 @@ pub mod msg {
     }
 
     impl ChildEndReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// v3: the child of session `badge` goes to the background (bit 40
+    /// clear: its session leaves the front, the parent's comes back) or to
+    /// the front (bit 40 set) (NOTIFY: no reply). The word: the opcode, the
+    /// badge's low 32 bits above the opcode byte, the front bit at 40.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ChildShowRequest {
+        pub tag: u64,
+        pub badge: u64,
+    }
+
+    impl ChildShowRequest {
+        pub const OPCODE: u64 = PAD_OP_CHILD_SHOW;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.badge, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], badge: data[2] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ChildShowReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl ChildShowReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
             *data = [self.tag, self.status, 0, 0];
             *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];

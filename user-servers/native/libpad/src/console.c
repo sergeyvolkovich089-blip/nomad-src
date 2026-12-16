@@ -193,6 +193,20 @@ uint32_t pad_console_cancels(const struct pad *p) {
     return __atomic_load_n((const uint32_t *)(console.ring.base + 48), __ATOMIC_ACQUIRE);
 }
 
+uint32_t pad_console_suspends(const struct pad *p) {
+    if (p->backend != PAD_BACKEND_WIRE || console.reply == 0)
+        return 0;
+    (void)nm_drain(console.reply);
+    return __atomic_load_n((const uint32_t *)(console.ring.base + 52), __ATOMIC_ACQUIRE);
+}
+
+void pad_console_child_show(struct pad *p, uint64_t session, bool front) {
+    if (p->backend != PAD_BACKEND_WIRE || console.reply == 0)
+        return;
+    uint64_t word = NM_PAD_OP_CHILD_SHOW | (session & 0xFFFFFFFFu) << 8 | (uint64_t)front << 40;
+    (void)nomad_ipc_try_send(console.door, NOMAD_CAP_REF, word);
+}
+
 uint64_t pad_console_wake(const struct pad *p) {
     return p->backend == PAD_BACKEND_WIRE ? console.waiter.sync : 0;
 }

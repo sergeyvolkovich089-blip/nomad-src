@@ -884,6 +884,40 @@ static int chld_after(int seen) {
   return chld_seen != seen;
 }
 
+/* ROADMAP B.4 4г: the environment under its lock — threads setting,
+ * reading and removing their own names lose nothing. */
+static void *env_worker(void *arg) {
+  long id = (long)arg, bad = 0;
+  char name[32], value[32];
+  for (int i = 0; i < 200; i++) {
+    snprintf(name, sizeof name, "SMOKE_T%ld_%d", id, i % 8);
+    snprintf(value, sizeof value, "%ld.%d", id, i);
+    if (setenv(name, value, 1) != 0)
+      bad++;
+    const char *got = getenv(name);
+    if (!got || strcmp(got, value) != 0)
+      bad++;
+    if (i % 3 == 0 && (unsetenv(name) != 0 || getenv(name)))
+      bad++;
+  }
+  return (void *)bad;
+}
+static int check_env_threads(void) {
+  int bad = 0;
+  pthread_t t[4];
+  for (long i = 0; i < 4; i++)
+    CHECK(pthread_create(&t[i], 0, env_worker, (void *)i) == 0);
+  for (int i = 0; i < 4; i++) {
+    void *r = (void *)1;
+    CHECK(pthread_join(t[i], &r) == 0 && r == 0);
+  }
+  CHECK(setenv("SMOKE_KEEP", "a", 1) == 0 && setenv("SMOKE_KEEP", "b", 0) == 0);
+  CHECK(strcmp(getenv("SMOKE_KEEP"), "a") == 0);
+  if (bad == 0)
+    puts("posix-smoke: env threads ok");
+  return bad;
+}
+
 /* Process model Г: stop and continue, the launcher's view of them,
  * SIGCHLD when it happens, raise through sigaction. */
 static int check_jobs(void) {
@@ -1206,6 +1240,7 @@ int main(int argc, char **argv) {
   failures += check_groups();
   failures += check_thread_stack();
   failures += check_upcall_return();
+  failures += check_env_threads();
   /* Last: its orphaned grandchild gives memory back to our pool late,
    * which the pool checks above would see. */
   failures += check_jobs();

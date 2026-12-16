@@ -181,14 +181,28 @@ int pclose(FILE *stream) {
 
 /* The environment: the birth blob's array until the first change, then a
  * heap copy of it. Replaced words are not freed (getenv's answers and
- * putenv's words may still be in use). */
-static int env_put(const char *name, size_t n, char *word) {
+ * putenv's words may still be in use). The array changes under a lock
+ * that llvm-libc's getenv takes too (ROADMAP B.4 4г): two threads'
+ * setenv never lose a word or free the array the other reads. A program
+ * reading `environ` itself while another thread changes it is on its
+ * own, as with musl. */
+static pthread_mutex_t env_lock = PTHREAD_MUTEX_INITIALIZER;
+void __nomad_env_lock(void) { (void)pthread_mutex_lock(&env_lock); }
+void __nomad_env_unlock(void) { (void)pthread_mutex_unlock(&env_lock); }
+
+/* Puts `word` (NULL: removes `name`); with `keep` an existing name stays
+ * and `word` is freed. */
+static int env_put_locked(const char *name, size_t n, char *word, bool keep) {
     static char **owned;
     char ***slot = __nomad_environ_slot(), **env = *slot;
     size_t count = 0, at = (size_t)-1;
     for (; env && env[count]; count++)
         if (strncmp(env[count], name, n) == 0 && env[count][n] == '=')
             at = count;
+    if (keep && at != (size_t)-1) {
+        free(word);
+        return 0;
+    }
     if (!word && at == (size_t)-1)
         return 0;
     char **copy = malloc((count + 2) * sizeof *copy);
@@ -208,26 +222,30 @@ static int env_put(const char *name, size_t n, char *word) {
     *slot = owned = copy;
     return 0;
 }
+static int env_put(const char *name, size_t n, char *word, bool keep) {
+    __nomad_env_lock();
+    int r = env_put_locked(name, n, word, keep);
+    __nomad_env_unlock();
+    return r;
+}
 int setenv(const char *name, const char *value, int overwrite) {
     size_t n = strlen(name);
     if (!n || strchr(name, '=')) {
         errno = EINVAL;
         return -1;
     }
-    if (!overwrite && getenv(name))
-        return 0;
     char *word = malloc(n + strlen(value) + 2);
     if (!word) {
         errno = ENOMEM;
         return -1;
     }
     sprintf(word, "%s=%s", name, value);
-    return env_put(name, n, word);
+    return env_put(name, n, word, !overwrite);
 }
-int unsetenv(const char *name) { return env_put(name, strlen(name), nullptr); }
+int unsetenv(const char *name) { return env_put(name, strlen(name), nullptr, false); }
 int putenv(char *word) {
     char *eq = strchr(word, '=');
-    return eq ? env_put(word, (size_t)(eq - word), word) : unsetenv(word);
+    return eq ? env_put(word, (size_t)(eq - word), word, false) : unsetenv(word);
 }
 
 int strncasecmp(const char *a, const char *b, size_t n) {

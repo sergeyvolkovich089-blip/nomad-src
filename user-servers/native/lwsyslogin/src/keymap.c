@@ -72,6 +72,7 @@ enum lw_keycode lw_keys_feed(struct lw_keys *k, uint32_t usage, int32_t value, u
     if (k->lctrl || k->rctrl) {
         switch (plain[usage & 0xffff]) {
         case 'c': return LW_K_CANCEL;
+        case 'z': return LW_K_SUSPEND;
         case 'u': return LW_K_KILL_LINE;
         case 'l': return LW_K_CLEAR;
         default: return LW_K_NONE;

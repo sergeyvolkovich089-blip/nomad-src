@@ -172,6 +172,16 @@ int64_t nm_pm_call_caps(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t ar
 #define NM_PM_OP_NARROW UINT64_C(16) /* arg = services withheld from the next launch */
 #define NM_PM_WAIT_NOHANG UINT64_C(1)
 #define NM_PM_WAIT_PARK UINT64_C(2)
+/* v10 (abi/permabi): job control. LAUNCH_ATTR sets a word of the next
+ * launch (PGROUP 0: the child leads a group of its own); SIGNAL with
+ * SIGNAL_GROUP names a group; WAIT with WAIT_STOPPED also answers a
+ * child stopped since it was last reported (word STATE_STOPPED|sig). */
+#define NM_PM_OP_LAUNCH_ATTR UINT64_C(17)
+#define NM_PM_ATTR_PGROUP UINT64_C(2)
+#define NM_PM_SIGNAL_GROUP (UINT64_C(1) << 8)
+#define NM_PM_WAIT_STOPPED UINT64_C(16)
+#define NM_PM_STATE_STOPPED (UINT64_C(1) << 59)
+#define NM_PM_STATE_CONTINUED (UINT64_C(1) << 58)
 
 /* --- srv-input seat0 ---------------------------------------------------- */
 

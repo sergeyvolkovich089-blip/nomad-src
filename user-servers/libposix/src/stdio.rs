@@ -118,7 +118,12 @@ impl Tty {
         }
         let out = cx.editor.feed(&raw[..n], cx.termios);
         if let Some(sig) = out.signal {
-            let _ = cx.signals.with(|b| b.enqueue(sig));
+            // The terminal's signals go to the program's group (its job,
+            // process model Г4), this process among them; without a
+            // manager, to itself.
+            if cx.planes.task().signal_group(0, sig).is_err() {
+                let _ = cx.signals.with(|b| b.enqueue(sig));
+            }
             cx.poll_gate();
         }
         if !out.echo.is_empty() {

@@ -46,6 +46,7 @@ struct nsh_cmd {
 
 struct nsh_pipeline {
     int stages; /* 0: an empty statement */
+    bool background; /* ended by '&': a job that runs on its own */
     struct nsh_cmd cmd[NSH_MAX_STAGES];
 };
 
@@ -96,7 +97,12 @@ struct nsh_ops {
     /* Changes this shell's namespace. NULL source removes a binding.
      * Returns zero or an error number. */
     int (*bind_mount)(void *ctx, const char *source, const char *target);
+    /* The job builtins (NSH_JOB_*): jobs, fg, bg; `arg` the job ("%n",
+     * "n", NULL — the newest). Returns the status. NULL: no jobs. */
+    int (*job)(void *ctx, int verb, const char *arg);
 };
+
+enum { NSH_JOB_LIST, NSH_JOB_FRONT, NSH_JOB_BACK };
 
 struct nsh {
     struct pad *out;

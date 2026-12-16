@@ -45,6 +45,14 @@ void pad_console_child_end(struct pad *p, uint64_t session, int status);
  * compares it with the count it saw last. */
 uint32_t pad_console_cancels(const struct pad *p);
 
+/* v3: the console's Ctrl+Z count (pad children in front), like
+ * pad_console_cancels. */
+uint32_t pad_console_suspends(const struct pad *p);
+
+/* v3: the child of `session` leaves the front (a background job: it
+ * lives on, unseen) or comes back to it. */
+void pad_console_child_show(struct pad *p, uint64_t session, bool front);
+
 /* The sleep handle the console's words ring (a shell parks its other
  * waits on it too); 0 without a console. */
 uint64_t pad_console_wake(const struct pad *p);

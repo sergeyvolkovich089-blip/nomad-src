@@ -15,6 +15,7 @@ enum lw_keycode {
     LW_K_BACKSPACE,
     LW_K_ESCAPE,
     LW_K_CANCEL,    /* Ctrl+C */
+    LW_K_SUSPEND,   /* Ctrl+Z */
     LW_K_KILL_LINE, /* Ctrl+U */
     LW_K_CLEAR,     /* Ctrl+L */
 };

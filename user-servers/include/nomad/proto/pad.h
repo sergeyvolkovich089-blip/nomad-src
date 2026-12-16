@@ -45,6 +45,11 @@
  * the transcript, and goes back to the shell when it ends. Ctrl+C in
  * front of a pad child bumps `cancel` in the shell's ring header and
  * sends ROOM_WORD; the shell stops its child.
+ *
+ * v3 (2026-12-16, job control): Ctrl+Z in front of a pad child bumps
+ * `suspend` the same way (the shell stops the child's job). CHILD_SHOW
+ * takes a child's session out of the front (a background job: it lives
+ * on, unseen) or brings it back.
  */
 #ifndef NOMAD_PROTO_PAD_H
 #define NOMAD_PROTO_PAD_H
@@ -55,7 +60,7 @@
 extern "C" {
 #endif
 
-#define NM_PAD_VERSION UINT64_C(2)
+#define NM_PAD_VERSION UINT64_C(3)
 /*
  * The boot tranche entry for a pad session.
  */
@@ -206,6 +211,13 @@ extern "C" {
  * bits above the opcode byte, the child's status (0..255) at bit 40.
  */
 #define NM_PAD_OP_CHILD_END UINT64_C(5)
+/*
+ * v3: the child of session `badge` goes to the background (bit 40
+ * clear: its session leaves the front, the parent's comes back) or to
+ * the front (bit 40 set) (NOTIFY: no reply). The word: the opcode, the
+ * badge's low 32 bits above the opcode byte, the front bit at 40.
+ */
+#define NM_PAD_OP_CHILD_SHOW UINT64_C(6)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_pad_known_opcode(uint64_t opcode) {
@@ -215,6 +227,7 @@ static inline bool nm_pad_known_opcode(uint64_t opcode) {
     case NM_PAD_OP_CLOSE:
     case NM_PAD_OP_CHILD:
     case NM_PAD_OP_CHILD_END:
+    case NM_PAD_OP_CHILD_SHOW:
         return true;
     default:
         return false;
@@ -236,6 +249,7 @@ static inline bool nm_pad_known_opcode(uint64_t opcode) {
  * [40..44] room_wanted
  * [44..48] answer
  * [48..52] cancel
+ * [52..56] suspend
  */
 #define NM_PAD_RING_HEADER_LEN 64u
 struct nm_pad_ring_header {
@@ -276,6 +290,11 @@ struct nm_pad_ring_header {
      * saw last.
      */
     uint32_t cancel;
+    /*
+     * v3: bumped by the provider on Ctrl+Z while a pad child is in
+     * front (then ROOM_WORD).
+     */
+    uint32_t suspend;
 };
 
 /* The bytes `v` encodes to; 0 when a count is out of range. */
@@ -299,6 +318,7 @@ static inline size_t nm_pad_ring_header_encode(const struct nm_pad_ring_header *
     nm_put_le(out + 40, (uint64_t)v->room_wanted, 4);
     nm_put_le(out + 44, (uint64_t)v->answer, 4);
     nm_put_le(out + 48, (uint64_t)v->cancel, 4);
+    nm_put_le(out + 52, (uint64_t)v->suspend, 4);
     return len;
 }
 
@@ -325,6 +345,8 @@ static inline bool nm_pad_ring_header_decode(struct nm_pad_ring_header *v, const
     v->answer = (uint32_t)nm_get_le(in + 44, 4);
     if (len < 52) return false;
     v->cancel = (uint32_t)nm_get_le(in + 48, 4);
+    if (len < 56) return false;
+    v->suspend = (uint32_t)nm_get_le(in + 52, 4);
     return true;
 }
 
@@ -642,6 +664,58 @@ static inline void nm_pad_child_end_reply_encode(const struct nm_pad_child_end_r
 }
 
 static inline void nm_pad_child_end_reply_decode(struct nm_pad_child_end_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * v3: the child of session `badge` goes to the background (bit 40
+ * clear: its session leaves the front, the parent's comes back) or to
+ * the front (bit 40 set) (NOTIFY: no reply). The word: the opcode, the
+ * badge's low 32 bits above the opcode byte, the front bit at 40.
+ */
+struct nm_pad_child_show_request {
+    uint64_t tag;
+    uint64_t badge;
+};
+
+static inline void nm_pad_child_show_request_encode(const struct nm_pad_child_show_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_PAD_OP_CHILD_SHOW;
+    data[1] = m->tag;
+    data[2] = m->badge;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_pad_child_show_request_decode(struct nm_pad_child_show_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_PAD_OP_CHILD_SHOW) return false;
+    m->tag = data[1];
+    m->badge = data[2];
+    (void)caps;
+    return true;
+}
+
+struct nm_pad_child_show_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_pad_child_show_reply_encode(const struct nm_pad_child_show_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_pad_child_show_reply_decode(struct nm_pad_child_show_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     (void)caps;

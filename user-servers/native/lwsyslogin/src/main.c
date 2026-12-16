@@ -366,6 +366,11 @@ struct shell {
     bool ended; /* logoff, because the account's session was ended */
     struct session st[SESSIONS_MAX];
     int depth;
+    /* pad v3: background jobs' sessions (out of the stack, unseen), and
+     * the stack index of the session whose child each one is. */
+    struct session bg[SESSIONS_MAX];
+    int bg_parent[SESSIONS_MAX];
+    int bg_n;
     int64_t nsh_pid;
     struct nm_pm pm; /* srv-exec: the shell's launch, wait and stop */
     bool pm_up;
@@ -464,8 +469,20 @@ static void close_session(struct shell *s, struct session *e) {
     *e = (struct session){0};
 }
 
-/* Drops the sessions from index `i` up. */
+/* Drops the background session `k`. */
+static void drop_bg(struct shell *s, int k) {
+    close_session(s, &s->bg[k]);
+    s->bg_n--;
+    s->bg[k] = s->bg[s->bg_n];
+    s->bg_parent[k] = s->bg_parent[s->bg_n];
+    s->bg[s->bg_n] = (struct session){0};
+}
+
+/* Drops the sessions from index `i` up, and the background ones they own. */
 static void pop_to(struct shell *s, int i) {
+    for (int k = s->bg_n - 1; k >= 0; k--)
+        if (s->bg_parent[k] >= i)
+            drop_bg(s, k);
     while (s->depth > i)
         close_session(s, &s->st[--s->depth]);
     s->asked = nullptr;
@@ -479,6 +496,8 @@ static unsigned free_slot(struct shell *s) {
         bool used = false;
         for (int i = 0; i < s->depth; i++)
             used |= s->st[i].pad && s->st[i].slot == slot;
+        for (int k = 0; k < s->bg_n; k++)
+            used |= s->bg[k].pad && s->bg[k].slot == slot;
         if (!used)
             return slot;
     }
@@ -495,6 +514,8 @@ static void child_request(struct shell *s, int i) {
     bool term_open = false;
     for (int j = 0; j < s->depth; j++)
         term_open |= s->st[j].term != nullptr;
+    for (int k = 0; k < s->bg_n; k++)
+        term_open |= s->bg[k].term != nullptr;
     if (i != s->depth - 1 || s->depth == SESSIONS_MAX || (kind == NM_PAD_CHILD_TERMINAL && term_open) ||
         kind > NM_PAD_CHILD_TERMINAL) {
         lw_padhost_child_reply(reply, -1, 0);
@@ -535,6 +556,14 @@ static void child_ended(struct shell *s, int i) {
     uint64_t badge;
     int status;
     while (s->st[i].pad && lw_padhost_child_ended(s->st[i].pad, &badge, &status)) {
+        bool was_bg = false;
+        for (int k = 0; k < s->bg_n && !was_bg; k++)
+            if (s->bg_parent[k] == i && (s->bg[k].badge & 0xFFFFFFFFu) == badge) {
+                drop_bg(s, k);
+                was_bg = true;
+            }
+        if (was_bg)
+            continue;
         int j = i + 1;
         if (j >= s->depth || (s->st[j].badge & 0xFFFFFFFFu) != badge)
             continue;
@@ -548,6 +577,43 @@ static void child_ended(struct shell *s, int i) {
             continue;
         }
         pop_to(s, j);
+    }
+}
+
+/* CHILD_SHOW from session `i` (pad v3): its child's session leaves the
+ * front for the background list, or comes back on top. Only the
+ * child right above `i` leaves; one comes back only while `i` is on
+ * top. */
+static void child_show(struct shell *s, int i) {
+    uint64_t badge;
+    bool front;
+    while (s->st[i].pad && lw_padhost_child_show(s->st[i].pad, &badge, &front)) {
+        if (!front) {
+            int j = i + 1;
+            if (j != s->depth - 1 || (s->st[j].badge & 0xFFFFFFFFu) != badge || s->bg_n == SESSIONS_MAX)
+                continue;
+            s->bg[s->bg_n] = s->st[j];
+            s->bg_parent[s->bg_n++] = i;
+            s->st[j] = (struct session){0};
+            s->depth--;
+        } else {
+            if (i != s->depth - 1 || s->depth == SESSIONS_MAX)
+                continue;
+            for (int k = 0; k < s->bg_n; k++) {
+                if (s->bg_parent[k] != i || (s->bg[k].badge & 0xFFFFFFFFu) != badge)
+                    continue;
+                s->st[s->depth++] = s->bg[k];
+                s->bg_n--;
+                s->bg[k] = s->bg[s->bg_n];
+                s->bg_parent[k] = s->bg_parent[s->bg_n];
+                s->bg[s->bg_n] = (struct session){0};
+                break;
+            }
+        }
+        s->asked = nullptr;
+        s->len = 0;
+        s->line[0] = 0;
+        s->panel_dirty = true;
     }
 }
 
@@ -821,6 +887,12 @@ static void session_keys(struct shell *s, struct key_event *ev, size_t n) {
                 lw_padhost_cancel(s->st[s->depth - 2].pad);
             continue;
         }
+        /* Ctrl+Z the same way (pad v3): its parent stops the job. */
+        if (key == LW_K_SUSPEND && s->depth > 1) {
+            if (s->st[s->depth - 2].pad)
+                lw_padhost_suspend(s->st[s->depth - 2].pad);
+            continue;
+        }
         if (!q)
             continue; /* nobody asks: keys typed now are dropped */
         switch (key) {
@@ -900,8 +972,17 @@ static bool run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
             else if (s.st[i].term)
                 lw_terminal_service(s.st[i].term);
         }
+        /* Background jobs live on: their records reach the transcript. */
+        for (int k = 0; k < s.bg_n; k++) {
+            if (s.bg[k].pad)
+                lw_padhost_service(s.bg[k].pad, &s.pad);
+            else if (s.bg[k].term)
+                lw_terminal_service(s.bg[k].term);
+        }
         for (int i = s.depth - 1; i >= 0; i--)
             child_ended(&s, i);
+        for (int i = s.depth - 1; i >= 0; i--)
+            child_show(&s, i);
         for (int i = 0; i < s.depth; i++)
             child_request(&s, i);
         show_top(&s);

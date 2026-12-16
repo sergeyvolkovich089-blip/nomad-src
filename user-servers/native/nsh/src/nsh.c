@@ -13,7 +13,7 @@ static bool is_space(char c) {
 }
 
 static bool is_end(char c) {
-    return c == 0 || c == ';' || c == '\n';
+    return c == 0 || c == ';' || c == '\n' || c == '&';
 }
 
 enum nsh_parse_status nsh_parse(const char **line, char *buf, size_t bufsz, struct nsh_pipeline *out) {
@@ -21,6 +21,7 @@ enum nsh_parse_status nsh_parse(const char **line, char *buf, size_t bufsz, stru
     size_t used = 0;
     enum nsh_parse_status st = NSH_PARSE_OK;
     out->stages = 0;
+    out->background = false;
     struct nsh_cmd *cmd = nullptr;
     bool want_stage = false; /* a '|' was seen: a command must follow */
 
@@ -99,7 +100,7 @@ enum nsh_parse_status nsh_parse(const char **line, char *buf, size_t bufsz, stru
             if (c == '\\' && p[1]) {
                 lit = p[1];
                 p += 2;
-            } else if (c == 0 || is_space(c) || c == '|' || c == ';' || c == '\n') {
+            } else if (c == 0 || is_space(c) || c == '|' || c == ';' || c == '\n' || c == '&') {
                 break;
             } else {
                 lit = c;
@@ -123,6 +124,8 @@ enum nsh_parse_status nsh_parse(const char **line, char *buf, size_t bufsz, stru
         st = NSH_PARSE_EMPTY_STAGE;
         goto skip;
     }
+    /* "cmd &": the statement runs as a background job. */
+    out->background = *p == '&';
     if (*p)
         p++;
     *line = p;
@@ -674,11 +677,31 @@ static int b_umount(struct nsh *sh, int argc, char *const *argv) {
     return mount_command(sh, argc, argv, false);
 }
 
+static int job_builtin(struct nsh *sh, int verb, int argc, char *const *argv) {
+    if (!sh->ops.job) {
+        pad_text(sh->out, PAD_ERROR, "nsh: %s: no jobs here", argv[0]);
+        return 1;
+    }
+    return sh->ops.job(sh->ops.ctx, verb, argc > 1 ? argv[1] : nullptr);
+}
+static int b_jobs(struct nsh *sh, int argc, char *const *argv) {
+    return job_builtin(sh, NSH_JOB_LIST, argc, argv);
+}
+static int b_fg(struct nsh *sh, int argc, char *const *argv) {
+    return job_builtin(sh, NSH_JOB_FRONT, argc, argv);
+}
+static int b_bg(struct nsh *sh, int argc, char *const *argv) {
+    return job_builtin(sh, NSH_JOB_BACK, argc, argv);
+}
+
 static const struct builtin BUILTINS[] = {
     {"args", "print each argument on its own line", b_args},
+    {"bg", "let a stopped job run in the background (bg %n)", b_bg},
     {"env", "show or change the session environment", b_env},
     {"exit", "end the session", b_exit},
+    {"fg", "bring a job to the front (fg %n)", b_fg},
     {"help", "list the builtins", b_help},
+    {"jobs", "list this shell's jobs", b_jobs},
     {"kill", "stop programs this shell started (pids from tasks)", b_kill},
     {"mount", "bind an existing directory in this session", b_mount},
     {"path", "show or change where commands are looked up", b_path},

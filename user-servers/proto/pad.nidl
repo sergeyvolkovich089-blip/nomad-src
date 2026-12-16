@@ -42,7 +42,12 @@
 /// the transcript, and goes back to the shell when it ends. Ctrl+C in
 /// front of a pad child bumps `cancel` in the shell's ring header and
 /// sends ROOM_WORD; the shell stops its child.
-protocol pad version 2;
+///
+/// v3 (2026-12-16, job control): Ctrl+Z in front of a pad child bumps
+/// `suspend` the same way (the shell stops the child's job). CHILD_SHOW
+/// takes a child's session out of the front (a background job: it lives
+/// on, unseen) or brings it back.
+protocol pad version 3;
 prefix PAD;
 out rust "abi/padabi/src/proto.rs";
 out c "include/nomad/proto/pad.h";
@@ -153,6 +158,9 @@ struct RingHeader size 64 {
     /// front (then ROOM_WORD); the shell compares it with the count it
     /// saw last.
     @48 cancel: u32;
+    /// v3: bumped by the provider on Ctrl+Z while a pad child is in
+    /// front (then ROOM_WORD).
+    @52 suspend: u32;
 }
 
 /// A record's header; the payload follows.
@@ -205,6 +213,16 @@ op CHILD = 4 {
 /// session (NOTIFY: no reply). The word: the opcode, the badge's low 32
 /// bits above the opcode byte, the child's status (0..255) at bit 40.
 op CHILD_END = 5 {
+    request {
+        a badge: u64;
+    }
+}
+
+/// v3: the child of session `badge` goes to the background (bit 40
+/// clear: its session leaves the front, the parent's comes back) or to
+/// the front (bit 40 set) (NOTIFY: no reply). The word: the opcode, the
+/// badge's low 32 bits above the opcode byte, the front bit at 40.
+op CHILD_SHOW = 6 {
     request {
         a badge: u64;
     }

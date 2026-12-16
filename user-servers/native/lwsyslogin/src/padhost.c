@@ -25,6 +25,9 @@ struct lw_padhost {
     uint64_t child_kind, child_reply;
     uint64_t ended[4];
     unsigned ended_n;
+    /* pad v3: a few pending CHILD_SHOWs (the word above the opcode). */
+    uint64_t shows[4];
+    unsigned shows_n;
 };
 
 struct lw_padhost *lw_padhost_create(uint64_t badge, uint64_t ring_va) {
@@ -122,6 +125,8 @@ void lw_padhost_service(struct lw_padhost *h, struct pad *out) {
             }
             if (((uint64_t)word & 255) == NM_PAD_OP_CHILD_END && cap[0] == 0 && h->ended_n < 4)
                 h->ended[h->ended_n++] = (uint64_t)word >> 8;
+            if (((uint64_t)word & 255) == NM_PAD_OP_CHILD_SHOW && cap[0] == 0 && h->shows_n < 4)
+                h->shows[h->shows_n++] = (uint64_t)word >> 8;
             /* EVENT_KICK only wakes us: the drain below polls anyway. */
         }
         if (cap[0] == 1)
@@ -185,12 +190,30 @@ bool lw_padhost_child_ended(struct lw_padhost *h, uint64_t *badge, int *status) 
     return true;
 }
 
-void lw_padhost_cancel(struct lw_padhost *h) {
+static void bump(struct lw_padhost *h, size_t at) {
     if (!h->opened)
         return;
-    __atomic_fetch_add((uint32_t *)(h->ring.base + 48), 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add((uint32_t *)(h->ring.base + at), 1, __ATOMIC_RELEASE);
     if (h->reply)
         (void)nomad_ipc_try_send(h->reply, NOMAD_CAP_REF, NM_PAD_ROOM_WORD);
+}
+
+void lw_padhost_cancel(struct lw_padhost *h) {
+    bump(h, 48);
+}
+
+void lw_padhost_suspend(struct lw_padhost *h) {
+    bump(h, 52);
+}
+
+bool lw_padhost_child_show(struct lw_padhost *h, uint64_t *badge, bool *front) {
+    if (h->shows_n == 0)
+        return false;
+    uint64_t word = h->shows[0];
+    memmove(h->shows, h->shows + 1, --h->shows_n * sizeof h->shows[0]);
+    *badge = word & 0xFFFFFFFFu;
+    *front = (word >> 32) & 1;
+    return true;
 }
 
 int64_t lw_padhost_watch(struct lw_padhost *h, struct nm_waiter *w, uint64_t bit) {

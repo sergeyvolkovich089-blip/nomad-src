@@ -613,6 +613,13 @@ static void test_nsh_parse(void) {
     CHECK(nsh_parse(&p, tiny, sizeof tiny, &pl) == NSH_PARSE_TOO_LONG);
     p = "  ;  ";
     CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.stages == 0);
+    /* '&' ends a statement that runs as a job. */
+    p = "make all & ls; x 'a&b'";
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.background && pl.cmd[0].argc == 2);
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && !pl.background);
+    CHECK_STR(pl.cmd[0].argv[0], "ls");
+    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && !pl.background);
+    CHECK_STR(pl.cmd[0].argv[1], "a&b");
 }
 
 static void test_nsh_path(void) {

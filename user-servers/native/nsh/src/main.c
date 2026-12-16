@@ -55,6 +55,23 @@ struct shell {
 
 static struct shell S;
 
+/* Jobs (process model Г4): every command leads a process group of its
+ * own; one is in front (the shell waits for it), the others run or
+ * stand in the background, their console sessions out of sight. */
+#define JOBS_MAX 8
+#define SIG_INT 2
+#define SIG_KILL 9
+#define SIG_CONT 18
+#define SIG_TSTP 20
+struct job {
+    bool used, stopped;
+    int id;
+    int64_t pid; /* also the group's id */
+    uint64_t session;
+    char name[32];
+};
+static struct job jobs[JOBS_MAX];
+
 /* --- Files ---------------------------------------------------------------- */
 
 static uint64_t open_abs(const char *path, uint64_t *handle) {
@@ -222,6 +239,9 @@ static int64_t launch(const char *path, const char *blob, size_t blob_len, bool 
         if (nm_pm_call(&S.pm, NM_PM_OP_ARGV, w[0], w[1], out) != PM_OK)
             goto done;
     }
+    /* A group of its own: the job's signals reach it and its children,
+     * never the shell. */
+    (void)nm_pm_call(&S.pm, NM_PM_OP_LAUNCH_ATTR, NM_PM_ATTR_PGROUP, 0, out);
     const uint64_t caps[4] = {sender, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP};
     uint64_t proc = NM_VOID_CAP;
     int64_t status = nm_pm_call_caps(&S.pm, terminal ? NM_PM_OP_LAUNCH_TERMINAL : NM_PM_OP_LAUNCH_PAD, image,
@@ -251,27 +271,67 @@ static int death_status(uint64_t word) {
     }
 }
 
-/* Waits for the child; Ctrl+C on the console (a pad child in front)
- * stops it. The wait parks on the console's own wake handle: srv-exec
- * rings it at the death, the console at a Ctrl+C. */
-static int wait_child(int64_t pid) {
+static void signal_job(const struct job *j, int sig) {
+    uint64_t out[2];
+    (void)nm_pm_call(&S.pm, NM_PM_OP_SIGNAL, (uint64_t)j->pid, (uint64_t)sig | NM_PM_SIGNAL_GROUP, out);
+}
+
+static struct job *new_job(int64_t pid, uint64_t session, const char *name) {
+    int id = 1;
+    for (bool taken = true; taken; id++) {
+        taken = false;
+        for (int i = 0; i < JOBS_MAX; i++)
+            taken |= jobs[i].used && jobs[i].id == id;
+        if (!taken)
+            break;
+    }
+    for (int i = 0; i < JOBS_MAX; i++) {
+        if (jobs[i].used)
+            continue;
+        jobs[i] = (struct job){.used = true, .id = id, .pid = pid, .session = session};
+        snprintf(jobs[i].name, sizeof jobs[i].name, "%s", name);
+        return &jobs[i];
+    }
+    return nullptr;
+}
+
+/* The job ended with `status`: its console session goes. */
+static void end_job(struct job *j, int status) {
+    pad_console_child_end(&S.out, j->session, status);
+    *j = (struct job){0};
+}
+
+/* Waits for the job in front: its end (the status), or its stop (it goes
+ * to the background; 128 + the signal). Ctrl+C on the console sends the
+ * job SIGINT, a second one SIGKILL; Ctrl+Z sends SIGTSTP (a program that
+ * cannot stop — no runtime — goes on). The wait parks on the console's
+ * wake handle: srv-exec rings it at the death or stop, the console at a
+ * key. */
+static int wait_job(struct job *j) {
     uint64_t wake = pad_console_wake(&S.out);
-    uint32_t cancels = pad_console_cancels(&S.out);
+    uint32_t cancels = pad_console_cancels(&S.out), suspends = pad_console_suspends(&S.out);
+    int hits = 0;
     struct nm_waiter w = {.sync = wake};
     for (;;) {
         uint64_t caps[4] = {NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP}, out[2];
-        uint64_t flags = NM_PM_WAIT_NOHANG;
+        uint64_t flags = NM_PM_WAIT_NOHANG | NM_PM_WAIT_STOPPED;
         if (wake) {
             int64_t ref = nomad_cap_mint(wake, NOMAD_CAP_OWNED, NOMAD_RIGHT_SIGNAL | NOMAD_RIGHT_TRANSFER, 0);
             if (ref >= 0) {
                 caps[0] = (uint64_t)ref;
-                flags = NM_PM_WAIT_PARK;
+                flags = NM_PM_WAIT_PARK | NM_PM_WAIT_STOPPED;
             }
         }
-        int64_t st = nm_pm_call_caps(&S.pm, NM_PM_OP_WAIT, (uint64_t)pid, flags, caps, out, nullptr);
+        int64_t st = nm_pm_call_caps(&S.pm, NM_PM_OP_WAIT, (uint64_t)j->pid, flags, caps, out, nullptr);
         if (st != PM_OK)
             return 1;
-        if (out[0] != 0)
+        if (out[0] != 0 && out[1] >> 60 == 0 && (out[1] & NM_PM_STATE_STOPPED)) {
+            j->stopped = true;
+            pad_console_child_show(&S.out, j->session, false);
+            pad_text(&S.out, PAD_DIM, "[%d] stopped  %s", j->id, j->name);
+            return 128 + (int)(out[1] & 0x7f);
+        }
+        if (out[0] != 0 && out[1] >> 60 != 0)
             return death_status(out[1]);
         if (wake)
             (void)nm_waiter_wait(&w, nm_deadline_ms(1000));
@@ -280,11 +340,80 @@ static int wait_child(int64_t pid) {
         uint32_t now = pad_console_cancels(&S.out);
         if (now != cancels) {
             cancels = now;
-            uint64_t ignored[2];
-            (void)nm_pm_call(&S.pm, NM_PM_OP_KILL, (uint64_t)pid, 0, ignored);
+            signal_job(j, ++hits == 1 ? SIG_INT : SIG_KILL);
             pad_text(&S.out, PAD_DIM, "^C");
         }
+        now = pad_console_suspends(&S.out);
+        if (now != suspends) {
+            suspends = now;
+            signal_job(j, SIG_TSTP);
+        }
     }
+}
+
+/* Jobs that ended in the background: said once, at the next prompt. */
+static void reap_jobs(void) {
+    for (int i = 0; i < JOBS_MAX; i++) {
+        struct job *j = &jobs[i];
+        if (!j->used)
+            continue;
+        uint64_t caps[4] = {NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP}, out[2];
+        if (nm_pm_call_caps(&S.pm, NM_PM_OP_WAIT, (uint64_t)j->pid, NM_PM_WAIT_NOHANG, caps, out, nullptr) != PM_OK)
+            continue;
+        if (out[0] == 0 || out[1] >> 60 == 0)
+            continue;
+        int status = death_status(out[1]);
+        pad_text(&S.out, PAD_DIM, "[%d] done (%d)  %s", j->id, status, j->name);
+        end_job(j, status);
+    }
+}
+
+/* "%n", "n" or nothing (the newest job). */
+static struct job *find_job(const char *arg) {
+    struct job *best = nullptr;
+    if (arg && *arg) {
+        int id = atoi(arg[0] == '%' ? arg + 1 : arg);
+        for (int i = 0; i < JOBS_MAX; i++)
+            if (jobs[i].used && jobs[i].id == id)
+                return &jobs[i];
+        return nullptr;
+    }
+    for (int i = 0; i < JOBS_MAX; i++)
+        if (jobs[i].used && (!best || jobs[i].id > best->id))
+            best = &jobs[i];
+    return best;
+}
+
+/* The jobs/fg/bg builtins (nsh_ops.job). */
+static int job_command(void *ctx, int verb, const char *arg) {
+    (void)ctx;
+    if (verb == NSH_JOB_LIST) {
+        for (int i = 0; i < JOBS_MAX; i++)
+            if (jobs[i].used)
+                pad_text(&S.out, PAD_NORMAL, "[%d] %-8s %lld  %s", jobs[i].id, jobs[i].stopped ? "stopped" : "running",
+                         (long long)jobs[i].pid, jobs[i].name);
+        return 0;
+    }
+    struct job *j = find_job(arg);
+    if (!j) {
+        pad_text(&S.out, PAD_ERROR, "nsh: %s: no such job", arg && *arg ? arg : "current");
+        return 1;
+    }
+    if (verb == NSH_JOB_BACK) {
+        if (j->stopped)
+            signal_job(j, SIG_CONT);
+        j->stopped = false;
+        pad_text(&S.out, PAD_DIM, "[%d] %s &", j->id, j->name);
+        return 0;
+    }
+    pad_console_child_show(&S.out, j->session, true);
+    if (j->stopped)
+        signal_job(j, SIG_CONT);
+    j->stopped = false;
+    int status = wait_job(j);
+    if (!j->stopped)
+        end_job(j, status);
+    return status;
 }
 
 /* Why a program did not start: -1 for "not found", else 126. */
@@ -372,8 +501,22 @@ static int run_external(void *ctx, struct nsh *sh, const struct nsh_pipeline *p)
         pad_console_child_end(&S.out, session, 0);
         return not_started(typed, pid);
     }
-    int status = wait_child(pid);
-    pad_console_child_end(&S.out, session, status);
+    struct job *j = new_job(pid, session, base ? base + 1 : typed);
+    if (!j) {
+        /* No room to keep it as a job: in front, to the end. */
+        struct job tmp = {.used = true, .pid = pid, .session = session};
+        int status = wait_job(&tmp);
+        end_job(&tmp, status);
+        return status;
+    }
+    if (p->background) {
+        pad_console_child_show(&S.out, session, false);
+        pad_text(&S.out, PAD_DIM, "[%d] %lld", j->id, (long long)pid);
+        return 0;
+    }
+    int status = wait_job(j);
+    if (!j->stopped)
+        end_job(j, status);
     return status;
 }
 
@@ -418,6 +561,7 @@ int main(int argc, char **argv, char **envp) {
                               .ctx = &S,
                               .kill = kill_program,
                               .signal = signal_program,
+                              .job = job_command,
                               .is_file = is_file,
                               .read_text = read_text,
                               .bind_mount = bind_mount});
@@ -436,6 +580,7 @@ int main(int argc, char **argv, char **envp) {
     char prompt[NSH_PATH_MAX + 48];
     for (;;) {
         snprintf(prompt, sizeof prompt, "%s:%s $ ", S.user, S.sh.wd);
+        reap_jobs();
         int n = pad_console_ask(&S.out, prompt, false, line, sizeof line);
         if (n == -1)
             break; /* the console is gone */

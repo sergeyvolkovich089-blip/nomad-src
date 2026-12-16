@@ -1,6 +1,6 @@
 --- a/sysdep.h
 +++ b/sysdep.h
-@@ -14,6 +14,16 @@
+@@ -14,6 +14,18 @@
   * worked.
   */
  
@@ -12,6 +12,8 @@
 +# define NO_IPROCS 1
 +# define NO_MKSTEMP 1
 +# define NO_MKTEMP 1
++/* Job control (process model Г4): ESC S stops jove, fg brings it back. */
++# define JOB_CONTROL 1
 +#endif
 +
  /* The modern *BSD family all have slightly different quirks */

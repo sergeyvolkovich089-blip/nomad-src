@@ -320,7 +320,11 @@ impl LineEditor {
                 continue;
             }
             if t.isig() && b != 0 && b == t.c_cc[VSUSP] {
-                // No SIGTSTP exists to raise: consumed, dropped.
+                // Job control (process model Г4): ^Z stops the job.
+                out.signal = Some(crate::signal::SIGTSTP);
+                if t.c_lflag & NOFLSH == 0 {
+                    self.line.clear();
+                }
                 continue;
             }
             if !t.canon() {
@@ -639,8 +643,8 @@ mod tests {
         assert_eq!(&buf[..2], b"ab");
     }
 
-    /// The ISIG words: ^C raises SIGINT (the line flushed), ^Z is
-    /// consumed and dropped (no job plane).
+    /// The ISIG words: ^C raises SIGINT (the line flushed), ^Z SIGTSTP,
+    /// ^\\ SIGQUIT.
     #[test]
     fn the_isig_words() {
         let t = Termios::cooked();
@@ -651,7 +655,7 @@ mod tests {
         let mut buf = [0u8; 4];
         assert_eq!(ed.take_ready(&mut buf), 0); // the line was flushed
         let out = ed.feed(b"\x1a", &t); // ^Z
-        assert_eq!(out.signal, None); // dropped, not raised
+        assert_eq!(out.signal, Some(crate::signal::SIGTSTP));
         let out = ed.feed(b"\x1c", &t); // ^\
         assert_eq!(out.signal, Some(SIGQUIT));
     }

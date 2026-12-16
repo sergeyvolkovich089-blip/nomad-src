@@ -5,11 +5,17 @@
 #include "src/__support/common.h"
 #include "src/__support/macros/config.h"
 
+// A program with libposix changes the environment from several threads
+// under its lock (setenv): the walk takes it too. The words themselves
+// are never freed, so the answer outlives the lock.
+extern "C" void __nomad_env_lock(void) __attribute__((weak));
+extern "C" void __nomad_env_unlock(void) __attribute__((weak));
+
 namespace LIBC_NAMESPACE_DECL {
 
-LLVM_LIBC_FUNCTION(char *, getenv, (const char *name)) {
+static char *find(const char *name) {
   char **env = nomad_os::boot.envp;
-  if (name == nullptr || name[0] == '\0' || env == nullptr)
+  if (env == nullptr)
     return nullptr;
   for (; *env != nullptr; ++env) {
     const char *n = name;
@@ -22,6 +28,17 @@ LLVM_LIBC_FUNCTION(char *, getenv, (const char *name)) {
       return const_cast<char *>(e + 1);
   }
   return nullptr;
+}
+
+LLVM_LIBC_FUNCTION(char *, getenv, (const char *name)) {
+  if (name == nullptr || name[0] == '\0')
+    return nullptr;
+  if (__nomad_env_lock)
+    __nomad_env_lock();
+  char *found = find(name);
+  if (__nomad_env_unlock)
+    __nomad_env_unlock();
+  return found;
 }
 
 } // namespace LIBC_NAMESPACE_DECL
