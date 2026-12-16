@@ -691,6 +691,20 @@ impl RunQueue {
         Some(sh.prio)
     }
 
+    /// The running task's fair turn is over: carbon, choosing now with
+    /// the running task among the candidates (its key re-pressed every
+    /// tick), would pick another. The timer preempts on it among equal
+    /// priorities (2026-12-16): before, a busy task kept its CPU from
+    /// every equal one woken there — a thread sleeping 100 ms waited
+    /// 104 s beside a spinning sibling.
+    pub fn turn_over(&mut self) -> bool {
+        let Some(cur) = self.outstanding else {
+            return false;
+        };
+        let next = self.cpu.local.dispatch();
+        next.slot != NONE && next.slot != cur.slot
+    }
+
     /// Приблизительное число стоящих (совместимость API).
     pub fn approx_len(&self) -> usize {
         self.approx_len
@@ -948,6 +962,28 @@ mod tests {
         rq.put_prev(&reg, me, cur).unwrap();
         assert_eq!(rq.pop_task(&reg, me).unwrap().id, better2);
         assert!(!rq.take_resched());
+    }
+
+    /// Two equal fair tasks share a CPU: the running one's turn ends
+    /// within a few slices of ticks, and the other is then picked.
+    #[test]
+    fn an_equal_task_gets_its_turn() {
+        let (reg, mut rq) = env(16);
+        let me = cpu(0);
+        let busy = reg.spawn(me, task(), 200).unwrap();
+        rq.enqueue_task(&reg, me, busy).unwrap();
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, busy);
+        assert!(!rq.turn_over()); // alone: nothing to give way to
+        let woken = reg.spawn(me, task(), 200).unwrap();
+        rq.enqueue_task(&reg, me, woken).unwrap();
+        let mut ticks = 0;
+        while !rq.turn_over() {
+            rq.tick_ns(1_000_000);
+            ticks += 1;
+            assert!(ticks < 200, "the busy task never gave way");
+        }
+        rq.put_prev(&reg, me, busy).unwrap();
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, woken);
     }
 
     #[test]

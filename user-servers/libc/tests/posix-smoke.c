@@ -884,6 +884,45 @@ static int chld_after(int seen) {
   return chld_seen != seen;
 }
 
+/* The kernel shares a CPU among equal tasks (2026-12-16): with a
+ * spinning thread on every CPU, a thread that sleeps still wakes on
+ * time. Before, the timer preempted only for a strictly better
+ * priority, and a 100 ms sleep beside a spinner once took 104 s. */
+static volatile int share_on;
+static void *share_spinner(void *arg) {
+  (void)arg;
+  while (share_on)
+    ;
+  return 0;
+}
+static int check_fair_share(void) {
+  int bad = 0;
+  enum { SPINNERS = 4 };
+  pthread_t t[SPINNERS];
+  share_on = 1;
+  for (int i = 0; i < SPINNERS; i++)
+    CHECK(pthread_create(&t[i], 0, share_spinner, 0) == 0);
+  long worst_ms = 0;
+  for (int i = 0; i < 5; i++) {
+    struct timespec a, b, ten = {0, 10000000};
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    nanosleep(&ten, 0);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    long ms = (long)(b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    if (ms > worst_ms)
+      worst_ms = ms;
+  }
+  share_on = 0;
+  for (int i = 0; i < SPINNERS; i++)
+    pthread_join(t[i], 0);
+  CHECK(worst_ms < 500);
+  if (bad)
+    printf("posix-smoke: fair share worst sleep %ld ms\n", worst_ms);
+  else
+    printf("posix-smoke: fair share ok (worst 10 ms sleep: %ld ms)\n", worst_ms);
+  return bad;
+}
+
 /* ROADMAP B.4 4г: the environment under its lock — threads setting,
  * reading and removing their own names lose nothing. */
 static void *env_worker(void *arg) {
@@ -1241,6 +1280,7 @@ int main(int argc, char **argv) {
   failures += check_thread_stack();
   failures += check_upcall_return();
   failures += check_env_threads();
+  failures += check_fair_share();
   /* Last: its orphaned grandchild gives memory back to our pool late,
    * which the pool checks above would see. */
   failures += check_jobs();

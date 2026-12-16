@@ -1409,7 +1409,9 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame) -> bool {
     };
     let need = {
         let mut q = queue_lock();
-        should_preempt(q.best_priority(reg, cpu), cur_prio)
+        let best = q.best_priority(reg, cpu);
+        // Strictly better, or an equal one whose fair turn has come.
+        should_preempt(best, cur_prio) || (best.is_some_and(|b| b <= cur_prio) && q.turn_over())
     };
     if !need {
         return false;
