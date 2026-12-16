@@ -245,11 +245,11 @@ class Build:
         wayland = self.object(USER / "libwayland/c/wayland-c.c",
                               ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"])
         posix = [self.object(USER / f"libposix/c/{name}.c",
-                             ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]) for name in ("names", "net")]
+                             ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]) for name in ("names", "net", "exec")]
         posix_pic = [self.object(USER / f"libposix/c/{name}.c",
                                  ["--posix", "--pic", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror",
                                   "-D__llvm_libc_errno=__nomad_posix_errno_slot"])
-                     for name in ("names", "net")]
+                     for name in ("names", "net", "exec")]
         self.libc.append(g.build(lib / "libposix.so", "link", posix_pic,
                                  mode="shared --soname libposix.so", implicit=[stamp]))
         for name, package, extra in (("libmalloc", "mimoza-libmalloc-c", [wayland]),

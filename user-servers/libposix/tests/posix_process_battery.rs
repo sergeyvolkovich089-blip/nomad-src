@@ -344,6 +344,7 @@ fn the_compiled_map_and_the_marker_adoption() {
                     fd: 5,
                     path: String::from("/in.txt"),
                     flags: O_RDONLY,
+                    mode: 0o666,
                 },
             ],
         )

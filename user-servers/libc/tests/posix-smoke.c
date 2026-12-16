@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <spawn.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -601,8 +602,6 @@ static int check_threads(void) {
   return bad;
 }
 
-extern int posix_spawn(int64_t *pid, const char *path, char *const argv[], char *const envp[],
-                       const void *actions, unsigned long n_actions);
 
 /* B.3: a program launches a program. The child is this very image
  * (POSIX_SMOKE_CHILD in its environment): it reads a file through the
@@ -611,8 +610,8 @@ static int check_child_launch(void) {
   int bad = 0;
   char *argv[] = {"posix-smoke", 0};
   char *envp[] = {"POSIX_SMOKE_CHILD=1", 0};
-  int64_t pid = 0;
-  CHECK(posix_spawn(&pid, "/system/bin/posix-smoke", argv, envp, 0, 0) == 0);
+  pid_t pid = 0;
+  CHECK(posix_spawn(&pid, "/system/bin/posix-smoke", 0, 0, argv, envp) == 0);
   if (bad)
     return bad;
   int status = 0;
@@ -625,7 +624,7 @@ static int check_child_launch(void) {
    * exit code. waitid with WNOWAIT reports it and leaves it waitable;
    * waitpid then reaps it; nothing is left. */
   char *envt[] = {"POSIX_SMOKE_CHILD=term", 0};
-  CHECK(posix_spawn(&pid, "/system/bin/posix-smoke", argv, envt, 0, 0) == 0);
+  CHECK(posix_spawn(&pid, "/system/bin/posix-smoke", 0, 0, argv, envt) == 0);
   if (bad)
     return bad;
   siginfo_t si;
@@ -643,9 +642,169 @@ static int check_child_launch(void) {
   return bad;
 }
 
+/* Process model B: what a new image inherits, the exec family, PATH,
+ * scripts. Each child is this image; its mode says what it checks, its
+ * exit code says how it went (60 + the mode's number on success). */
+static void on_usr1_exec(int sig) { (void)sig; }
+
+static int image_state_ok(int want_pending) {
+  sigset_t now;
+  struct sigaction sa;
+  if (sigprocmask(SIG_BLOCK, 0, &now) != 0 || !sigismember(&now, SIGUSR2))
+    return 0;
+  if (sigaction(SIGPIPE, 0, &sa) != 0 || sa.sa_handler != SIG_IGN)
+    return 0;
+  if (sigaction(SIGUSR1, 0, &sa) != 0 || sa.sa_handler != SIG_DFL)
+    return 0;
+  sigset_t pend;
+  sigemptyset(&pend);
+  if (sigpending(&pend) != 0 || (sigismember(&pend, SIGUSR2) == 1) != want_pending)
+    return 0;
+  return 1;
+}
+
+static int child_mode(const char *mode, int argc, char **argv) {
+  char *envx[] = {"POSIX_SMOKE_CHILD=execd", 0};
+  char *argx[] = {"posix-smoke", 0};
+  if (strcmp(mode, "spawned") == 0) /* posix_spawn: mask, ignored, nothing pending */
+    return image_state_ok(0) ? 61 : 41;
+  if (strcmp(mode, "execd") == 0) /* execve: the pending SIGUSR2 too */
+    return image_state_ok(1) ? 62 : 42;
+  if (strcmp(mode, "exec") == 0) { /* set the state up, then become "execd" */
+    kill(getpid(), SIGUSR2); /* blocked: it stays pending across exec */
+    execve("/system/bin/posix-smoke", argx, envx);
+    return 30 + errno;
+  }
+  if (strcmp(mode, "execvp") == 0) {
+    char *envp[] = {"POSIX_SMOKE_CHILD=pathed", 0};
+    setenv("PATH", "/nowhere:/system/bin", 1);
+    execvpe("posix-smoke", argx, envp);
+    return 30 + errno;
+  }
+  if (strcmp(mode, "pathed") == 0)
+    return 63;
+  if (strcmp(mode, "script") == 0) { /* run as the interpreter: argv = me, "arg", script */
+    return argc == 3 && strcmp(argv[1], "arg") == 0 && strcmp(argv[2], "/tmp/posix-smoke.sh") == 0 ? 64 : 44;
+  }
+  if (strcmp(mode, "fexec") == 0) {
+    char *envp[] = {"POSIX_SMOKE_CHILD=pathed", 0};
+    int fd = open("/system/bin/posix-smoke", O_RDONLY | O_CLOEXEC);
+    fexecve(fd, argx, envp);
+    return 30 + errno;
+  }
+  return 99;
+}
+
+static int run_child(const char *mode, const posix_spawnattr_t *attr) {
+  char env[64];
+  snprintf(env, sizeof env, "POSIX_SMOKE_CHILD=%s", mode);
+  char *envp[] = {env, 0};
+  char *argv[] = {"posix-smoke", 0};
+  pid_t pid;
+  int e = posix_spawn(&pid, "/system/bin/posix-smoke", 0, attr, argv, envp);
+  if (e != 0)
+    return -e;
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+    return -1000;
+  return WEXITSTATUS(status);
+}
+
+static int check_exec(void) {
+  int bad = 0, r;
+  struct sigaction ign = {0}, catch = {0};
+  ign.sa_handler = SIG_IGN;
+  catch.sa_handler = on_usr1_exec;
+  struct sigaction old_pipe, old_usr1;
+  sigset_t block, old_mask;
+  sigemptyset(&block);
+  sigaddset(&block, SIGUSR2);
+  CHECK(sigaction(SIGPIPE, &ign, &old_pipe) == 0 && sigaction(SIGUSR1, &catch, &old_usr1) == 0);
+  CHECK(sigprocmask(SIG_BLOCK, &block, &old_mask) == 0);
+
+  /* posix_spawn keeps the mask and the ignored, resets the caught. */
+  CHECK((r = run_child("spawned", 0)) == 61);
+  if (bad) printf("posix-smoke: spawned=%d\n", r);
+  /* execve keeps the pending one as well. */
+  CHECK((r = run_child("exec", 0)) == 62);
+  if (bad) printf("posix-smoke: exec=%d\n", r);
+  /* The attributes: SETSIGMASK empties the mask, SETSIGDEF un-ignores. */
+  posix_spawnattr_t attr;
+  sigset_t none, pipe_only;
+  sigemptyset(&none);
+  sigemptyset(&pipe_only);
+  sigaddset(&pipe_only, SIGPIPE);
+  posix_spawnattr_init(&attr);
+  CHECK(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF) == 0);
+  posix_spawnattr_setsigmask(&attr, &none);
+  posix_spawnattr_setsigdefault(&attr, &pipe_only);
+  CHECK((r = run_child("spawned", &attr)) == 41); /* the child sees the difference */
+  CHECK(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP) == EINVAL);
+  posix_spawnattr_destroy(&attr);
+  /* PATH search, fexecve. */
+  CHECK((r = run_child("execvp", 0)) == 63);
+  if (bad) printf("posix-smoke: execvp=%d\n", r);
+  CHECK((r = run_child("fexec", 0)) == 63);
+  if (bad) printf("posix-smoke: fexec=%d\n", r);
+  /* addopen's mode: the file the parent creates for the child. */
+  {
+    posix_spawn_file_actions_t fa;
+    char *envp[] = {"POSIX_SMOKE_CHILD=pathed", 0};
+    char *argv[] = {"posix-smoke", 0};
+    pid_t pid;
+    int status = 0;
+    struct stat st;
+    unlink("/tmp/posix-smoke-mode");
+    mode_t old = umask(022);
+    posix_spawn_file_actions_init(&fa);
+    CHECK(posix_spawn_file_actions_addopen(&fa, 5, "/tmp/posix-smoke-mode", O_WRONLY | O_CREAT, 0640) == 0);
+    CHECK(posix_spawn(&pid, "/system/bin/posix-smoke", &fa, 0, argv, envp) == 0);
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 63);
+    CHECK(stat("/tmp/posix-smoke-mode", &st) == 0 && (st.st_mode & 0777) == 0640);
+    if (bad) printf("posix-smoke: mode=%o\n", (unsigned)(st.st_mode & 0777));
+    posix_spawn_file_actions_destroy(&fa);
+    umask(old);
+  }
+  /* A script runs its interpreter with the script as an argument. */
+  int fd = open("/tmp/posix-smoke.sh", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+  static const char line[] = "#!/system/bin/posix-smoke arg\n";
+  CHECK(fd >= 0 && write(fd, line, sizeof line - 1) == (ssize_t)(sizeof line - 1) && close(fd) == 0);
+  {
+    char *envp[] = {"POSIX_SMOKE_CHILD=script", 0};
+    char *argv[] = {"posix-smoke.sh", 0};
+    pid_t pid;
+    int status = 0;
+    CHECK(posix_spawn(&pid, "/tmp/posix-smoke.sh", 0, 0, argv, envp) == 0);
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 64);
+    if (bad) printf("posix-smoke: script=%d\n", WEXITSTATUS(status));
+  }
+  /* Neither a program nor a script: ENOEXEC, the caller keeps running. */
+  fd = open("/tmp/posix-smoke.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0 && write(fd, "text\n", 5) == 5 && close(fd) == 0);
+  {
+    char *argv[] = {"x", 0};
+    CHECK(execv("/tmp/posix-smoke.txt", argv) == -1 && errno == ENOEXEC);
+    int tfd = open("/tmp/posix-smoke.txt", O_RDONLY);
+    CHECK(tfd >= 0 && fexecve(tfd, argv, environ) == -1 && errno == ENOEXEC);
+    close(tfd);
+    CHECK(fexecve(tfd, argv, environ) == -1 && errno == EBADF);
+    CHECK(execl("/nowhere/x", "x", (char *)0) == -1 && errno == ENOENT);
+    CHECK(execlp("no-such-program", "x", (char *)0) == -1 && errno == ENOENT);
+  }
+  sigprocmask(SIG_SETMASK, &old_mask, 0);
+  sigaction(SIGPIPE, &old_pipe, 0);
+  sigaction(SIGUSR1, &old_usr1, 0);
+  if (!bad)
+    puts("posix-smoke: exec family ok");
+  return bad;
+}
+
 #undef CHECK
 
-int main(void) {
+int main(int argc, char **argv) {
+  if (getenv("POSIX_SMOKE_CHILD") && strcmp(getenv("POSIX_SMOKE_CHILD"), "term") != 0 &&
+      strcmp(getenv("POSIX_SMOKE_CHILD"), "1") != 0)
+    return child_mode(getenv("POSIX_SMOKE_CHILD"), argc, argv);
   if (getenv("POSIX_SMOKE_CHILD")) {
     if (strcmp(getenv("POSIX_SMOKE_CHILD"), "term") == 0) {
       kill(getpid(), SIGTERM); /* the default action ends it here */
@@ -785,6 +944,7 @@ int main(void) {
   failures += check_border();
   failures += check_threads();
   failures += check_child_launch();
+  failures += check_exec();
   failures += check_thread_stack();
   failures += check_upcall_return();
   puts(failures == 0 ? "POSIX-SMOKE-OK" : "POSIX-SMOKE-FAIL");

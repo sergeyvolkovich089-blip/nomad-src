@@ -1985,13 +1985,23 @@ impl RealTask {
         let Some(pm) = self.pm.as_mut() else {
             return Err(Errno::NoSys); // no psrv grant: the honest word
         };
-        let blob = crate::task::encode_birth_blob(&req.argv, &req.envp, &req.fd_map);
+        let blob = crate::task::encode_birth_blob_signals(&req.argv, &req.envp, &req.fd_map, &req.signals);
+        // The session's handles are its brand's, whatever connection
+        // carries them: `fexecve`'s copy of its descriptor's handle is
+        // good on this one too, and closes with the launch below.
         pm.connect_fs()?;
-        let image = pm.fs_open(&req.module)?;
+        let image = match req.image {
+            Some(h) => h,
+            None => pm.fs_open(&req.module)?,
+        };
         // The manifest is the image's fork; a boot pack serves it
         // beside the image instead (`<image>.mf`), which srv-exec
         // reads when the image carries none.
-        let sidecar = pm.fs_open(&format!("{}.mf", req.module)).unwrap_or(image);
+        let sidecar = if req.module.is_empty() {
+            image
+        } else {
+            pm.fs_open(&format!("{}.mf", req.module)).unwrap_or(image)
+        };
         // No MINT on the pool: a program, srv-exec bills its own pool.
         let purse = match nomad::cap::cap_mint(
             self.pool,
@@ -5276,6 +5286,8 @@ pub mod c {
         pub arg: i32,
         /// open: the path (`NULL` for the other kinds).
         pub path: *const u8,
+        /// open: the mode a created file gets (less the umask).
+        pub mode: u32,
     }
 
     /// Reads a NUL-terminated pointer row (the `argv`/`envp` shape).
@@ -5384,7 +5396,7 @@ pub mod c {
     // breaks the host process's allocator. The C surface is the
     // target's word: llvm-libc links these, a host build does not.
     #[cfg_attr(target_os = "none", unsafe(no_mangle))]
-    pub extern "C" fn posix_spawn(
+    pub extern "C" fn nomad_posix_spawn_raw(
         pid: *mut i64,
         path: *const u8,
         argv: *const *const u8,
@@ -5392,7 +5404,39 @@ pub mod c {
         actions: *const CSpawnAction,
         n_actions: usize,
     ) -> i32 {
+        posix_spawn_ex(pid, path, argv, envp, actions, n_actions, 0, 0, 0)
+    }
+
+    /// `POSIX_SPAWN_SETSIGDEF` / `POSIX_SPAWN_SETSIGMASK` (spawn.h).
+    pub const SPAWN_SETSIGDEF: u32 = 4;
+    pub const SPAWN_SETSIGMASK: u32 = 8;
+
+    /// [`nomad_posix_spawn_raw`] with the attribute words of `posix_spawnattr_t`:
+    /// `flags` (`SPAWN_SETSIGDEF`, `SPAWN_SETSIGMASK`), the mask and the
+    /// signals put back to their default (sigset words). Other flags
+    /// refuse `EINVAL` (the C header filters them first).
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "C" fn posix_spawn_ex(
+        pid: *mut i64,
+        path: *const u8,
+        argv: *const *const u8,
+        envp: *const *const u8,
+        actions: *const CSpawnAction,
+        n_actions: usize,
+        flags: u32,
+        sigmask: u32,
+        sigdefault: u32,
+    ) -> i32 {
         use alloc::string::ToString;
+        if flags & !(SPAWN_SETSIGDEF | SPAWN_SETSIGMASK) != 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let attr = crate::task::SpawnAttr {
+            sigmask: (flags & SPAWN_SETSIGMASK != 0).then_some(sigmask),
+            sigdefault: if flags & SPAWN_SETSIGDEF != 0 { sigdefault } else { 0 },
+        };
         let mut st = match state() {
             Ok(s) => s,
             Err(code) => {
@@ -5423,6 +5467,7 @@ pub mod c {
                         fd: a.fd,
                         path: open_path.to_string(),
                         flags: a.arg,
+                        mode: a.mode,
                     });
                 }
                 2 => acts.push(crate::task::SpawnAction::Close { fd: a.fd }),
@@ -5434,12 +5479,41 @@ pub mod c {
         }
         let argv = cstr_array(argv);
         let envp = cstr_array(envp);
-        match answer(st.posix_spawn(p, &argv, &envp, &acts)) {
+        match answer(st.posix_spawn_attr(p, &argv, &envp, &acts, &attr)) {
             Ok(kid) => {
                 if let Some(out) = unsafe { pid.as_mut() } {
                     *out = kid as i64;
                 }
                 0
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// The path `fd` was opened by, NUL-terminated into `buf`
+    /// (`fexecve`): its length, or `-1` + errno (`ERANGE` when it does
+    /// not fit).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fd_origin(fd: i32, buf: *mut u8, len: usize) -> i64 {
+        let st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        match answer(st.fd_origin(fd)) {
+            Ok(p) if p.len() < len && !buf.is_null() => {
+                // SAFETY: the caller's buffer, `len` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(p.as_ptr(), buf, p.len());
+                    *buf.add(p.len()) = 0;
+                }
+                p.len() as i64
+            }
+            Ok(_) => {
+                set_errno(Errno::Range.code());
+                -1
             }
             Err(_) => -1,
         }
@@ -5512,6 +5586,29 @@ pub mod c {
         let envp = cstr_array(envp);
         match answer(st.execve(p, &argv, &envp)) {
             Ok(()) => 0, // unreachable on the target (the relay exits)
+            Err(_) => -1,
+        }
+    }
+
+    /// `fexecve(2)` on the descriptor itself (see
+    /// [`crate::api::Posix::fexecve`]): `-1` + errno on refusal.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fexecve(
+        fd: i32,
+        argv: *const *const u8,
+        envp: *const *const u8,
+    ) -> i32 {
+        let mut st = match state() {
+            Ok(s) => s,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        let argv = cstr_array(argv);
+        let envp = cstr_array(envp);
+        match answer(st.fexecve(fd, &argv, &envp)) {
+            Ok(()) => 0,
             Err(_) => -1,
         }
     }

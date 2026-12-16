@@ -528,7 +528,29 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
             st.size = 0;
         }
-        Ok(self.table.alloc(FsFile::open(handle, st.kind, st.size, flags))? as i32)
+        let mut file = FsFile::open(handle, st.kind, st.size, flags);
+        file.origin = Some(resolved.abs);
+        Ok(self.table.alloc(file)? as i32)
+    }
+
+    /// The path `fd` was opened by (`fexecve`): `EBADF` when it is not
+    /// open, `ENOENT` when it is no file of the file system.
+    pub fn fd_origin(&self, fd: i32) -> Result<String, Errno> {
+        let file = usize::try_from(fd).ok().and_then(|fd| self.table.slot(fd)).ok_or(Errno::BadF)?;
+        file.origin.clone().ok_or(Errno::NoEnt)
+    }
+
+    /// The image path a launch names: a relative path with a `/` is
+    /// taken from the working directory (a bare name stays a module
+    /// name, as the boot pack spells them).
+    fn image_path(&self, path: &str) -> Result<String, Errno> {
+        if path.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        if path.starts_with('/') || !path.contains('/') {
+            return Ok(path.to_string());
+        }
+        Ok(path::resolve(path, &self.cwd)?.abs)
     }
 
     /// The open's core: absolute path in, `(handle, stat)` out — the
@@ -2197,6 +2219,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             envp: Vec::new(),
             actions: Vec::new(),
             fd_map,
+            signals: self.signals.with(|b| b.birth_signals(false)),
+            image: None,
         };
         self.launch_child(req, aliases)
     }
@@ -2214,6 +2238,26 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         envp: &[String],
         actions: &[SpawnAction],
     ) -> Result<u64, Errno> {
+        self.posix_spawn_attr(path, argv, envp, actions, &crate::task::SpawnAttr::default())
+    }
+
+    /// [`Self::posix_spawn`] with the `posix_spawnattr_t` words: the
+    /// child keeps the mask and the ignored signals unless `attr` sets
+    /// the mask or puts signals back to their default.
+    pub fn posix_spawn_attr(
+        &mut self,
+        path: &str,
+        argv: &[String],
+        envp: &[String],
+        actions: &[SpawnAction],
+        attr: &crate::task::SpawnAttr,
+    ) -> Result<u64, Errno> {
+        let path = &self.image_path(path)?;
+        let mut signals = self.signals.with(|b| b.birth_signals(false));
+        if let Some(mask) = attr.sigmask {
+            signals.mask = mask;
+        }
+        signals.ignored &= !attr.sigdefault;
         let (fd_map, aliases) = self.build_child_map(actions, true)?;
         let req = SpawnRequest {
             module: path.to_string(),
@@ -2221,6 +2265,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             envp: envp.to_vec(),
             actions: actions.to_vec(),
             fd_map,
+            signals,
+            image: None,
         };
         self.launch_child(req, aliases)
     }
@@ -2242,6 +2288,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 plane: crate::task::PLANE_CONSOLE,
                 cursor: 0,
             }).collect(),
+            signals: Default::default(),
+            image: None,
         };
         let pid = self.planes.task().spawn_terminal(&req, sender, pad)?;
         self.children.insert(pid);
@@ -2335,7 +2383,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// The crossable planes only: an open the map cannot carry (a
     /// claimed stream, a `/proc` node, a `/dev` directory) refuses
     /// `ENOSYS` — the honest boundary word, never a silent drop.
-    fn open_detached(&mut self, path: &str, flags: i32) -> Result<crate::task::FdRow, Errno> {
+    fn open_detached(&mut self, path: &str, flags: i32, mode: u32) -> Result<crate::task::FdRow, Errno> {
         let resolved = self.resolve(path, false)?;
         let abs = resolved.abs;
         // The gate BEFORE the open (a claimed stream's session and a
@@ -2352,7 +2400,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if Self::is_proc(&abs) {
             return Err(Errno::NoSys);
         }
-        let fd = self.open_mode(path, flags, 0o666)?;
+        let fd = self.open_mode(path, flags, mode)?;
         // The CLOEXEC bit rides the row's flags (the child arms its own
         // descriptor at the adoption).
         let d = self.table.detach(fd as usize)?;
@@ -2408,8 +2456,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         // Resolve the Open actions first (POSIX's own word: a refused
         // open refuses the spawn whole).
         for a in actions {
-            if let SpawnAction::Open { path, flags, .. } = a {
-                extra.push(self.open_detached(path, *flags)?);
+            if let SpawnAction::Open { path, flags, mode, .. } = a {
+                extra.push(self.open_detached(path, *flags, *mode)?);
             }
         }
         let mut map = crate::task::compile_fd_map(&view, extra, actions)?;
@@ -2529,17 +2577,54 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         argv: &[String],
         envp: &[String],
     ) -> Result<(), Errno> {
-        if path.is_empty() {
-            return Err(Errno::NoEnt);
+        let path = self.image_path(path)?;
+        self.exec_image(path, None, argv, envp)
+    }
+
+    /// `fexecve(2)`: the file open on `fd` is the image — a copy of its
+    /// handle goes to the launch, so the very file this process opened
+    /// is the one srv-exec checks and loads, whatever its path names
+    /// now. `EBADF` when `fd` is not open for reading, `EACCES` when it
+    /// is no file of the file system.
+    pub fn fexecve(&mut self, fd: i32, argv: &[String], envp: &[String]) -> Result<(), Errno> {
+        let file = usize::try_from(fd).ok().and_then(|fd| self.table.slot(fd)).ok_or(Errno::BadF)?;
+        if !file.readable {
+            return Err(Errno::BadF);
         }
+        let handle = file.ops.fs_handle().ok_or(Errno::Acces)?;
+        let module = file.origin.clone().unwrap_or_default();
+        let image = self.vfs.dup(handle).map_err(|e| e.errno())?;
+        self.exec_image(module, Some(image), argv, envp)
+    }
+
+    fn exec_image(
+        &mut self,
+        path: String,
+        image: Option<u64>,
+        argv: &[String],
+        envp: &[String],
+    ) -> Result<(), Errno> {
+        let path = &path;
         let actions = self.inherit_actions();
-        let (fd_map, opened) = self.build_child_map(&actions, false)?;
+        let (fd_map, opened) = match self.build_child_map(&actions, false) {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(h) = image {
+                    let _ = self.vfs.close(h);
+                }
+                return Err(e);
+            }
+        };
         let req = SpawnRequest {
             module: path.to_string(),
             argv: argv.to_vec(),
             envp: envp.to_vec(),
             actions,
             fd_map,
+            // POSIX exec: the mask, the ignored and the pending signals
+            // stay; caught ones go back to their default.
+            signals: self.signals.with(|b| b.birth_signals(true)),
+            image,
         };
         let own = self.planes.task().pid();
         match self.planes.task().respawn(own, &req) {
@@ -3331,6 +3416,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// born trio and adopt their rows on top.
     pub fn adopt_birth_blob(&mut self, blob: &[u8]) -> Result<(), Errno> {
         let birth = crate::task::parse_birth_blob(blob)?;
+        if let Some(sig) = &birth.signals {
+            self.signals.with(|b| b.adopt_birth(sig));
+        }
         if !birth.argv.is_empty() {
             let mut b = Vec::new();
             for a in &birth.argv {

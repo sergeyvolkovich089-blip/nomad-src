@@ -225,6 +225,8 @@ impl TaskPlane for RecTask {
             envp: req.envp.clone(),
             actions: req.actions.clone(),
             fd_map: req.fd_map.clone(),
+            signals: req.signals,
+            image: req.image,
         });
         Ok(pid)
     }
@@ -653,7 +655,7 @@ fn posix_spawn_carries_the_whole_request() {
     let envp = vec![String::from("HOME=/")];
     let actions = vec![
         SpawnAction::Dup { fd: log, new: 1 },
-        SpawnAction::Open { fd: 3, path: String::from("/log"), flags: O_RDWR },
+        SpawnAction::Open { fd: 3, path: String::from("/log"), flags: O_RDWR, mode: 0o666 },
         SpawnAction::Close { fd: 9 },
     ];
     let kid = r.p.posix_spawn("mod-id", &argv, &envp, &actions).unwrap();

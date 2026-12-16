@@ -65,6 +65,9 @@ pub struct OpenFile {
     /// The getdents resume point (the readdir cookie — `READDIR_END`
     /// when the listing is spent; a dir description's own cursor).
     pub cookie: Cell<u64>,
+    /// The absolute path the file was opened by (files of the file
+    /// system only): `fexecve` runs it.
+    pub origin: Option<alloc::string::String>,
 }
 
 impl OpenFile {
@@ -81,6 +84,7 @@ impl OpenFile {
             cursor: Cell::new(0),
             size: Cell::new(0),
             cookie: Cell::new(0),
+            origin: None,
         }
     }
 

@@ -458,6 +458,45 @@ impl SignalBroker {
         Ok(old)
     }
 
+    /// The signals whose action is `SIG_IGN`.
+    pub fn ignored_set(&self) -> Sigset {
+        let mut out = Sigset::empty();
+        for sig in 1..=SIG_WALL {
+            if self.actions[sig as usize].handler == SigHandler::Ignore {
+                out.add(sig);
+            }
+        }
+        out
+    }
+
+    /// The signal state a new image gets ([`crate::task::BirthSignals`]):
+    /// the mask, the ignored set, and — for `exec` — the pending set.
+    pub fn birth_signals(&self, keep_pending: bool) -> crate::task::BirthSignals {
+        crate::task::BirthSignals {
+            mask: self.blocked.bits(),
+            ignored: self.ignored_set().bits(),
+            pending: if keep_pending { self.pending.bits() } else { 0 },
+        }
+    }
+
+    /// A new image takes the state its creator passed: the mask, the
+    /// ignored signals (`SIGKILL` and `SIGSTOP` never), the pending set
+    /// less what is ignored. Every other action is the default already.
+    pub fn adopt_birth(&mut self, b: &crate::task::BirthSignals) {
+        self.restore_mask(b.mask);
+        let ignored = Sigset::from_bits(b.ignored);
+        for sig in ignored.iter() {
+            if (1..=SIG_WALL).contains(&sig) && sig != SIGKILL && sig != 19 {
+                self.actions[sig as usize] = Sigaction { handler: SigHandler::Ignore, ..Sigaction::new() };
+            }
+        }
+        for sig in Sigset::from_bits(b.pending).iter() {
+            if (1..=SIG_WALL).contains(&sig) && !ignored.has(sig) {
+                self.pending.add(sig);
+            }
+        }
+    }
+
     /// The action row's read word.
     pub fn action(&self, sig: i32) -> Result<Sigaction, Errno> {
         if !(1..=SIG_WALL).contains(&sig) {
@@ -834,6 +873,35 @@ mod tests {
     static RAN: AtomicI32 = AtomicI32::new(-1);
     extern "C" fn mark(sig: i32) {
         RAN.store(sig, Ordering::Relaxed);
+    }
+
+    /// Process model B: what a new image keeps — the mask, the ignored
+    /// signals (never SIGKILL/SIGSTOP), the pending set less the
+    /// ignored; a caught signal is back at its default.
+    #[test]
+    fn a_new_image_keeps_the_mask_and_the_ignored() {
+        let mut b = SignalBroker::new();
+        let ign = Sigaction { handler: SigHandler::Ignore, ..Sigaction::new() };
+        let catch = Sigaction { handler: SigHandler::Catch(mark), ..Sigaction::new() };
+        b.set_action(SIGPIPE, ign).unwrap();
+        b.set_action(SIGUSR1, catch).unwrap();
+        let mut m = Sigset::empty();
+        m.add(SIGUSR2);
+        b.set_mask(SIG_SETMASK, Some(&m), None).unwrap();
+        b.enqueue(SIGUSR2).unwrap();
+        let exec = b.birth_signals(true);
+        assert_eq!(exec.pending, m.bits());
+        assert_eq!(b.birth_signals(false).pending, 0, "a spawned child starts with none pending");
+
+        let mut child = SignalBroker::new();
+        let mut kill = Sigset::empty();
+        kill.add(SIGKILL);
+        child.adopt_birth(&crate::task::BirthSignals { ignored: exec.ignored | kill.bits(), ..exec });
+        assert_eq!(child.blocked_set(), m);
+        assert_eq!(child.action(SIGPIPE).unwrap().handler, SigHandler::Ignore);
+        assert_eq!(child.action(SIGUSR1).unwrap().handler, SigHandler::Default);
+        assert_eq!(child.action(SIGKILL).unwrap().handler, SigHandler::Default);
+        assert!(child.pending().has(SIGUSR2));
     }
 
     /// B.4 4b: the signals' own set — a handler runs with its lock let

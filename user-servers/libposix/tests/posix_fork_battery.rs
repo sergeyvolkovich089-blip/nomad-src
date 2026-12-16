@@ -422,6 +422,7 @@ fn the_execve_passes_handles_whole_and_rolls_back_opens() {
                 fd: 4,
                 path: String::from("/proc/self/status"),
                 flags: O_RDONLY,
+                mode: 0o666,
             }],
         ),
         Err(Errno::NoSys)
@@ -455,7 +456,7 @@ fn the_execve_passes_handles_whole_and_rolls_back_opens() {
 #[test]
 fn a_refused_file_action_closes_the_earlier_ones() {
     let mut w = world();
-    let open = |fd, path: &str| SpawnAction::Open { fd, path: String::from(path), flags: O_RDONLY };
+    let open = |fd, path: &str| SpawnAction::Open { fd, path: String::from(path), flags: O_RDONLY, mode: 0o666 };
     let actions = vec![open(4, "/a"), open(5, "/proc/self/status")];
     let r = w.state.posix_spawn("other", &vec![String::from("other")], &vec![], &actions);
     assert_eq!(r, Err(Errno::NoSys));

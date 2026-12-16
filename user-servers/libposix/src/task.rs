@@ -258,13 +258,37 @@ pub enum SpawnAction {
     /// `adddup2`: the child's `new` names this process's `fd` (the
     /// dup2 discipline — `EBADF` when `fd` is not open here).
     Dup { fd: i32, new: i32 },
-    /// `addopen`: the child opens `path` itself onto `fd` (the
-    /// flags row the `open(2)` owns).
-    Open { fd: i32, path: String, flags: i32 },
+    /// `addopen`: `path` opened onto the child's `fd` with the `open(2)`
+    /// flags and, when it creates the file, `mode` (less the umask).
+    Open { fd: i32, path: String, flags: i32, mode: u32 },
     /// `addclose`: the child closes `fd` (closing an unopened fd is
     /// POSIX's own silent non-error — the action rides, the spawner
     /// is the one who finds nothing there).
     Close { fd: i32 },
+}
+
+/// The signal state a new image starts with (ROADMAP B.4, process
+/// model B): `exec` and `posix_spawn` keep the blocked mask and the
+/// ignored signals; caught ones go back to their default; `exec` also
+/// keeps the pending set (`posix_spawn`'s child starts with none).
+/// The words are [`crate::signal::Sigset`] bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BirthSignals {
+    pub mask: u32,
+    pub ignored: u32,
+    pub pending: u32,
+}
+
+/// The first row of the birth blob's optional fourth section.
+pub const BIRTH_SIG_MARK: &str = "sig";
+
+/// `posix_spawnattr_t`'s words libposix applies (the C header's flags).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpawnAttr {
+    /// `POSIX_SPAWN_SETSIGMASK`: the child's mask is this.
+    pub sigmask: Option<u32>,
+    /// `POSIX_SPAWN_SETSIGDEF`: these signals start at their default.
+    pub sigdefault: u32,
 }
 
 /// The whole spawn request: the module image (a tranche module id in
@@ -291,6 +315,13 @@ pub struct SpawnRequest {
     /// carries it to the child under the `map` marker); the fake
     /// world ignores it (the actions are its own word).
     pub fd_map: Vec<FdRow>,
+    /// The signal state of the new image ([`BirthSignals`]).
+    pub signals: BirthSignals,
+    /// `fexecve`: a srv-fs handle of the caller's own session, the
+    /// image itself — launched instead of `module` opened by path
+    /// (`module` still names the `.mf` beside it). The launch owns it
+    /// and closes it, launched or refused.
+    pub image: Option<u64>,
 }
 
 /// One conveyed descriptor row (the birth blob's fd section word,
@@ -341,6 +372,35 @@ pub struct WaitWord {
 /// parse's own word). The marker rides even with no fd rows: an empty
 /// map is an authoritative word too (a child with nothing open).
 pub fn encode_birth_blob(argv: &[String], envp: &[String], fds: &[FdRow]) -> Vec<u8> {
+    encode_birth_blob_signals(argv, envp, fds, &BirthSignals::default())
+}
+
+/// [`encode_birth_blob`] with the signal state: a fourth section
+/// (`sig`, then `mask=`, `ign=`, `pend=` in hex) when it is not the
+/// born one.
+pub fn encode_birth_blob_signals(
+    argv: &[String],
+    envp: &[String],
+    fds: &[FdRow],
+    sig: &BirthSignals,
+) -> Vec<u8> {
+    let mut out = encode_birth_sections(argv, envp, fds);
+    if *sig != BirthSignals::default() {
+        for row in [
+            String::from(BIRTH_SIG_MARK),
+            format!("mask={:x}", sig.mask),
+            format!("ign={:x}", sig.ignored),
+            format!("pend={:x}", sig.pending),
+        ] {
+            out.extend_from_slice(row.as_bytes());
+            out.push(0);
+        }
+        out.push(0);
+    }
+    out
+}
+
+fn encode_birth_sections(argv: &[String], envp: &[String], fds: &[FdRow]) -> Vec<u8> {
     let mut out = Vec::new();
     for a in argv {
         out.extend_from_slice(a.as_bytes());
@@ -382,6 +442,8 @@ pub struct BirthBlob {
     /// table). The loader's old 4-field blobs answer `false` (the trio
     /// stays).
     pub map: bool,
+    /// The signal state ([`BirthSignals`]), when the blob carried it.
+    pub signals: Option<BirthSignals>,
 }
 
 /// Parses the birth blob (the `ROLE_ARGV` window's bytes): three
@@ -402,7 +464,7 @@ pub fn parse_birth_blob(blob: &[u8]) -> Result<BirthBlob, Errno> {
     // parsed as a valid birth). The flag carries the verdict.
     let mut tail_damage = false;
     for part in blob.split(|&b| b == 0) {
-        if sections.len() == 3 {
+        if sections.len() == 4 {
             if !part.is_empty() {
                 tail_damage = true;
             }
@@ -420,10 +482,15 @@ pub fn parse_birth_blob(blob: &[u8]) -> Result<BirthBlob, Errno> {
     if tail_damage {
         return Err(Errno::InVal);
     }
-    if sections.len() < 3 {
+    if sections.len() < 4 && !rows.is_empty() {
         // The blob's own end closes the last section (no empty row).
         sections.push(rows);
     }
+    let signals = match sections.get(3) {
+        None => None,
+        Some(rows) if rows.is_empty() => None, // the padded tail
+        Some(rows) => Some(parse_birth_signals(rows)?),
+    };
     let fd_rows = sections.get(2).cloned().unwrap_or_default();
     // The marker word: the section's first row decides the shape and
     // the authority (the loader's old sections carry no marker).
@@ -473,6 +540,7 @@ pub fn parse_birth_blob(blob: &[u8]) -> Result<BirthBlob, Errno> {
         envp: sections.get(1).cloned().unwrap_or_default(),
         fds,
         map,
+        signals,
     })
 }
 
@@ -524,6 +592,31 @@ pub fn compile_fd_map(
         }
     }
     Ok(map.into_values().collect())
+}
+
+/// The fourth section's rows: the `sig` marker, then `mask=`, `ign=`
+/// and `pend=` in hex, each once. Anything else refuses the birth.
+fn parse_birth_signals(rows: &[String]) -> Result<BirthSignals, Errno> {
+    if rows.first().map(|r| r.as_str()) != Some(BIRTH_SIG_MARK) {
+        return Err(Errno::InVal);
+    }
+    let mut out = BirthSignals::default();
+    let mut seen = [false; 3];
+    for row in &rows[1..] {
+        let (name, value) = row.split_once('=').ok_or(Errno::InVal)?;
+        let v = u32::from_str_radix(value, 16).map_err(|_| Errno::InVal)?;
+        let i = match name {
+            "mask" => 0,
+            "ign" => 1,
+            "pend" => 2,
+            _ => return Err(Errno::InVal),
+        };
+        if core::mem::replace(&mut seen[i], true) {
+            return Err(Errno::InVal);
+        }
+        *[&mut out.mask, &mut out.ignored, &mut out.pending][i] = v;
+    }
+    Ok(out)
 }
 
 /// The exit word of a process a signal's default action ends
@@ -800,6 +893,8 @@ mod tests {
                 SpawnAction::Close { fd: 9 },
             ],
             fd_map: vec![],
+            signals: Default::default(),
+            image: None,
         };
         let a = t.spawn(&req).unwrap();
         // The fake records the LAST spawn's request (its own word) —
@@ -905,6 +1000,25 @@ mod tests {
         let mut evil = encode_birth_blob(&argv, &envp, &[]);
         evil.extend_from_slice(b"garbage\0\0".as_slice());
         assert!(parse_birth_blob(&evil).is_err());
+        // Process model B: the signal section rides fourth; the born
+        // state writes none, and a zero-padded tail is no section.
+        let sig = BirthSignals { mask: 1 << 10, ignored: (1 << 13) | (1 << 2), pending: 1 << 15 };
+        let with = encode_birth_blob_signals(&argv, &envp, &fds, &sig);
+        let parsed = parse_birth_blob(&with).unwrap();
+        assert_eq!(parsed.signals, Some(sig));
+        assert_eq!(parsed.fds, fds);
+        let mut padded = encode_birth_blob(&argv, &envp, &fds);
+        assert_eq!(parse_birth_blob(&padded).unwrap().signals, None);
+        padded.extend_from_slice(&[0; 16]);
+        assert_eq!(parse_birth_blob(&padded).unwrap().signals, None);
+        let mut padded = with.clone();
+        padded.extend_from_slice(&[0; 16]);
+        assert_eq!(parse_birth_blob(&padded).unwrap().signals, Some(sig));
+        for bad in [&b"sig\0mask=zz\0\0"[..], b"sig\0mask=1\0mask=2\0\0", b"sig\0what=1\0\0", b"sig\0mask=1\0\0junk\0"] {
+            let mut b = encode_birth_blob(&argv, &envp, &[]);
+            b.extend_from_slice(bad);
+            assert!(parse_birth_blob(&b).is_err(), "{:?}", core::str::from_utf8(bad));
+        }
         // The loader's old word (no marker): bare 4-field rows decode
         // as Fs-plane rows at cursor 0, the born trio NOT freed.
         let old = b"prog\0-v\0\0HOME=/\0\0fd=3:17:0:0\0fd=4:18:1:1\0\0";
@@ -934,7 +1048,7 @@ mod tests {
         let extra = vec![FdRow { fd: 9, handle: 77, flags: 0, kind: 0, plane: PLANE_FS, cursor: 0 }];
         let actions = vec![
             SpawnAction::Dup { fd: 3, new: 1 }, // a redirect: the child's 1 names the parent's 3
-            SpawnAction::Open { fd: 4, path: "log".to_string(), flags: 1 },
+            SpawnAction::Open { fd: 4, path: "log".to_string(), flags: 1, mode: 0o666 },
             SpawnAction::Close { fd: 5 },
             SpawnAction::Close { fd: 9 }, // silent: the child never had it
         ];
@@ -961,7 +1075,7 @@ mod tests {
         // An Open without its resolved row: the wiring lie refuses.
         assert_eq!(
             compile_fd_map(&view, &[], &[SpawnAction::Open {
-                fd: 8, path: "x".to_string(), flags: 0
+                fd: 8, path: "x".to_string(), flags: 0, mode: 0o666
             }]),
             Err(Errno::InVal)
         );

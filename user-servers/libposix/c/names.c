@@ -377,16 +377,6 @@ int usleep(unsigned long usec) {
     CHECK(posix_nanosleep(&ts, nullptr));
 }
 pid_t fork(void) { CHECK(posix_fork()); }
-int execl(const char *path, const char *arg, ...) {
-    (void)path;
-    (void)arg;
-    return nosys();
-}
-int execv(const char *path, char *const argv[]) {
-    (void)path;
-    (void)argv;
-    return nosys();
-}
 _Noreturn void _exit(int status) { _Exit(status); }
 
 /* --- <fcntl.h>, <sys/stat.h> ------------------------------------------- */
@@ -504,6 +494,18 @@ int sigfillset(sigset_t *set) {
         return -1;
     }
     *set = ~0ul;
+    return 0;
+}
+int posix_sigpending(unsigned *set);
+int sigpending(sigset_t *set) {
+    unsigned bits = 0;
+    if (!set) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (posix_sigpending(&bits) < 0)
+        return fail();
+    *set = bits;
     return 0;
 }
 int sigaddset(sigset_t *set, int sig) {
