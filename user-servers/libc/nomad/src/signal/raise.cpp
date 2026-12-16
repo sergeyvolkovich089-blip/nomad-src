@@ -7,9 +7,15 @@
 
 #include <signal.h>
 
+// A program with libposix: its signals are libposix's (sigaction, the
+// mask, job control), so raise is a kill to itself there.
+extern "C" int __nomad_posix_raise(int) __attribute__((weak));
+
 namespace LIBC_NAMESPACE_DECL {
 
 LLVM_LIBC_FUNCTION(int, raise, (int sig)) {
+  if (__nomad_posix_raise)
+    return __nomad_posix_raise(sig);
   if (sig < 1 || sig > nomad_os::SIGNAL_MAX)
     return -1;
   // ISO C 7.14.1.1: the disposition resets to SIG_DFL before the

@@ -690,6 +690,10 @@ static int child_mode(const char *mode, int argc, char **argv) {
     for (;;)
       pause();
   }
+  if (strcmp(mode, "selfstop") == 0) { /* stops itself, ends once continued */
+    raise(SIGSTOP);
+    return 67;
+  }
   if (strcmp(mode, "setsid") == 0) /* leaves for a session of its own */
     return setsid() == getpid() && getsid(0) == getpid() && getpgrp() == getpid() ? 65 : 45;
   if (strcmp(mode, "leader") == 0) /* started by POSIX_SPAWN_SETSID */
@@ -786,6 +790,83 @@ static int check_groups(void) {
   sigaction(SIGUSR1, &was, 0);
   if (bad == 0)
     puts("posix-smoke: groups ok");
+  return bad;
+}
+
+static volatile sig_atomic_t chld_seen, chld_code, chld_pid, usr2_seen;
+static void on_chld_info(int sig, siginfo_t *si, void *uc) {
+  (void)sig;
+  (void)uc;
+  chld_seen++;
+  chld_code = si->si_code;
+  chld_pid = si->si_pid;
+}
+static void on_usr2_raise(int sig) {
+  (void)sig;
+  usr2_seen++;
+}
+
+/* Waits (a little) for the SIGCHLD handler to have run. */
+static int chld_after(int seen) {
+  for (int i = 0; i < 200 && chld_seen == seen; i++) {
+    struct timespec t = {0, 5000000};
+    nanosleep(&t, 0);
+  }
+  return chld_seen != seen;
+}
+
+/* Process model Г: stop and continue, the launcher's view of them,
+ * SIGCHLD when it happens, raise through sigaction. */
+static int check_jobs(void) {
+  int bad = 0, st = 0, seen;
+  pid_t kid;
+  char *argv[] = {"posix-smoke", 0};
+  char *sleep_env[] = {"POSIX_SMOKE_CHILD=sleep", 0};
+  /* raise and signal() go through sigaction. */
+  struct sigaction on = {0}, was_usr2, was_chld;
+  on.sa_handler = on_usr2_raise;
+  sigaction(SIGUSR2, &on, &was_usr2);
+  usr2_seen = 0;
+  CHECK(raise(SIGUSR2) == 0 && usr2_seen == 1);
+  CHECK(signal(SIGUSR2, SIG_IGN) == on_usr2_raise);
+  CHECK(raise(SIGUSR2) == 0 && usr2_seen == 1);
+  struct sigaction now;
+  CHECK(sigaction(SIGUSR2, 0, &now) == 0 && now.sa_handler == SIG_IGN);
+  sigaction(SIGUSR2, &was_usr2, 0);
+  /* SIGCHLD with what happened, before any wait. */
+  struct sigaction info = {0};
+  info.sa_sigaction = on_chld_info;
+  info.sa_flags = SA_SIGINFO | SA_RESTART; /* else a wait is EINTR, as POSIX says */
+  sigaction(SIGCHLD, &info, &was_chld);
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, 0, argv, sleep_env) == 0);
+  seen = chld_seen;
+  CHECK(kill(kid, SIGSTOP) == 0);
+  CHECK(waitpid(kid, &st, WUNTRACED) == kid && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
+  CHECK(chld_after(seen) && chld_code == CLD_STOPPED && chld_pid == kid);
+  CHECK(waitpid(kid, &st, WUNTRACED | WNOHANG) == 0); /* reported once */
+  seen = chld_seen;
+  CHECK(kill(kid, SIGCONT) == 0);
+  CHECK(waitpid(kid, &st, WCONTINUED) == kid && WIFCONTINUED(st));
+  CHECK(chld_after(seen) && chld_code == CLD_CONTINUED && chld_pid == kid);
+  /* The terminal's stop stops it too; SIGKILL ends it stopped. */
+  CHECK(kill(kid, SIGTSTP) == 0);
+  siginfo_t wi = {0};
+  CHECK(waitid(P_PID, kid, &wi, WSTOPPED) == 0 && wi.si_code == CLD_STOPPED && wi.si_status == SIGTSTP);
+  seen = chld_seen;
+  CHECK(kill(kid, SIGKILL) == 0);
+  CHECK(chld_after(seen) && chld_code == CLD_KILLED && chld_pid == kid);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+  /* A child that stops itself and ends once continued. */
+  char *selfstop[] = {"POSIX_SMOKE_CHILD=selfstop", 0};
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, 0, argv, selfstop) == 0);
+  CHECK(waitpid(kid, &st, WUNTRACED) == kid && WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP);
+  seen = chld_seen;
+  CHECK(kill(kid, SIGCONT) == 0);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 67);
+  CHECK(chld_seen != seen);
+  sigaction(SIGCHLD, &was_chld, 0);
+  if (bad == 0)
+    puts("posix-smoke: jobs ok");
   return bad;
 }
 
@@ -1025,6 +1106,7 @@ int main(int argc, char **argv) {
   failures += check_child_launch();
   failures += check_exec();
   failures += check_groups();
+  failures += check_jobs();
   failures += check_thread_stack();
   failures += check_upcall_return();
   puts(failures == 0 ? "POSIX-SMOKE-OK" : "POSIX-SMOKE-FAIL");

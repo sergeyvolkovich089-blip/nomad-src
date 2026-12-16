@@ -102,8 +102,13 @@ pub fn on_delivery<S: LaunchSeam>(
                         seam.pool_drop(app.app_pool);
                     }
                 }
+                let first = app.exit.is_none();
                 world.registry.set_exit(app.pid, word);
                 world.watches.on_death(app.pid, word);
+                if first {
+                    let (code, status) = crate::serve::death_event(word);
+                    crate::serve::tell_parent(world.registry, seam, &app, code, status);
+                }
                 wake_waiters(world, seam, app.pid);
             }
         }
@@ -183,6 +188,10 @@ pub fn on_delivery<S: LaunchSeam>(
             }
             if !ended {
                 let _ = world.registry.set_exit(brand, data[1]);
+                if let Some(app) = row {
+                    let (code, status) = crate::serve::death_event(data[1]);
+                    crate::serve::tell_parent(world.registry, seam, &app, code, status);
+                }
             }
             wake_waiters(world, seam, brand);
         }

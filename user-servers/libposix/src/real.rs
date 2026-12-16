@@ -2082,8 +2082,17 @@ impl RealTask {
             return Err(Errno::NoSys);
         };
         let group = if pid & crate::task::WAIT_GROUP != 0 { permabi::PM_WAIT_FLAG_GROUP } else { 0 };
-        let keep = if pid & crate::task::WAIT_KEEP != 0 { permabi::PM_WAIT_FLAG_KEEP } else { 0 };
-        let pid = pid & !(crate::task::WAIT_GROUP | crate::task::WAIT_KEEP);
+        let mut keep = if pid & crate::task::WAIT_KEEP != 0 { permabi::PM_WAIT_FLAG_KEEP } else { 0 };
+        for (bit, flag) in [
+            (crate::task::WAIT_STOPPED, permabi::PM_WAIT_FLAG_STOPPED),
+            (crate::task::WAIT_CONTINUED, permabi::PM_WAIT_FLAG_CONTINUED),
+            (crate::task::WAIT_NO_EXITED, permabi::PM_WAIT_FLAG_NO_EXITED),
+        ] {
+            if pid & bit != 0 {
+                keep |= flag;
+            }
+        }
+        let pid = pid & !crate::task::WAIT_FLAGS;
         let flags = if wake.is_none() {
             permabi::PM_WAIT_FLAG_NOHANG
         } else {
@@ -2184,7 +2193,7 @@ impl crate::task::TaskPlane for RealTask {
     /// marked words (the high bit) land in the broker, any foreign
     /// word drops (the door is the signal word's own reserve — a real
     /// session CONNECT would refuse here, the documented v1).
-    fn drain_signals(&mut self) -> Vec<i32> {
+    fn drain_signals(&mut self) -> Vec<u64> {
         match self.door {
             Some(door) => drain_door(door),
             None => Vec::new(),
@@ -2229,6 +2238,14 @@ impl crate::task::TaskPlane for RealTask {
         self.pm_word(permabi::PM_OP_GETPGID, pid, u64::from(session))
     }
 
+    fn report_stopped(&mut self, sig: i32) {
+        let _ = self.pm_word(permabi::PM_OP_STOPPED, sig as u64, 0);
+    }
+
+    fn tells_child_events(&self) -> bool {
+        self.pm.is_some()
+    }
+
     fn declare_runtime(&mut self) {
         let _ = self.pm_word(permabi::PM_OP_RUNTIME, permabi::PM_RUNTIME_POSIX, 0);
     }
@@ -2247,17 +2264,17 @@ pub(crate) static OWN_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 pub(crate) static SIGNAL_DOOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Takes the signal words waiting on the front door.
-pub(crate) fn drain_door(door: CapHandle) -> Vec<i32> {
+pub(crate) fn drain_door(door: CapHandle) -> Vec<u64> {
     let mut out = Vec::new();
     loop {
         let (res, _badge) = nomad::ipc::ipc_try_recv(door, CapKind::Ref);
         match res {
             SysResult::Ok(word) => {
-                if word as u64 & permabi::PM_SIGNAL_MARK != 0 {
-                    let sig = (word as u64 & 0x7F) as i32;
-                    if (1..=31).contains(&sig) {
-                        out.push(sig);
-                    }
+                let word = word as u64;
+                if word & permabi::PM_SIGNAL_MARK != 0 && (1..=31).contains(&(word & 0x7F)) {
+                    // The number and, for a child event, what happened
+                    // (permabi's `pm_child_word`).
+                    out.push(word & !permabi::PM_SIGNAL_MARK);
                 }
                 // A foreign word on the door: dropped whole (the
                 // documented discipline — the door is the signal
@@ -2954,10 +2971,27 @@ pub mod c {
     /// border of the calls that take only the signals' lock.
     fn deliver_signals(s: &crate::signal::Signals) -> bool {
         let e = errno();
-        let ran = s.deliver(&mut |sig| nomad::task::task_exit(crate::task::signal_exit_word(sig) as usize));
+        let ran = s.deliver(&mut |fate| match fate {
+            crate::signal::Fate::Term(sig) => nomad::task::task_exit(crate::task::signal_exit_word(sig) as usize),
+            // A stop needs the state (the manager's word, the lock the
+            // other threads wait on). A thread already inside a call
+            // leaves it to that call's border; otherwise it takes the
+            // state and stops here.
+            crate::signal::Fate::Stop(sig) => {
+                if crate::lock::depth() > 0 {
+                    DEFERRED_STOP.store(sig, core::sync::atomic::Ordering::Release);
+                } else if let Ok(mut st) = state() {
+                    crate::api::blocking::stop(&mut st, sig);
+                }
+            }
+        });
         set_errno(e);
         ran
     }
+
+    /// A stop that came due where the state could not be taken: the
+    /// border of the call in flight carries it out.
+    static DEFERRED_STOP: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
     /// Answers the state, or `EINVAL`'s refusal (an uninit call —
     /// the caller forgot `posix_init`; the answer is a plain -1 +
@@ -3008,6 +3042,10 @@ pub mod c {
         fn drop(&mut self) {
             if crate::lock::depth() == 1 {
                 let e = errno();
+                let deferred = DEFERRED_STOP.swap(0, core::sync::atomic::Ordering::AcqRel);
+                if deferred != 0 {
+                    crate::api::blocking::stop(self, deferred);
+                }
                 crate::api::blocking::deliver(self);
                 set_errno(e);
             }
@@ -3030,6 +3068,13 @@ pub mod c {
             let rang = RealSleeper.wait_ns(ns);
             crate::lock::STATE.restore(held);
             rang
+        }
+
+        /// A stopped process sleeps holding the state's lock: the other
+        /// threads' calls wait for the continue.
+        fn stop_wait(&mut self, ns: u64) {
+            use crate::time::Sleeper;
+            let _ = RealSleeper.wait_ns(ns);
         }
     }
 
@@ -3548,8 +3593,8 @@ pub mod c {
         if let Some(s) = signals() {
             let door = SIGNAL_DOOR.load(core::sync::atomic::Ordering::Acquire);
             if door != 0 {
-                for sig in drain_door(CapHandle(door)) {
-                    let _ = s.with(|b| b.enqueue(sig));
+                for word in drain_door(CapHandle(door)) {
+                    let _ = s.with(|b| b.enqueue_word(word));
                 }
             }
             deliver_signals(s);
@@ -4960,12 +5005,19 @@ pub mod c {
         };
         let nohang = flags & crate::task::WNOHANG != 0;
         // -1 — any child; 0 — the caller's group; -pgid — that group.
-        let pid = match pid {
+        let mut pid = match pid {
             -1 => 0,
             0 => crate::task::WAIT_GROUP,
             p if p < 0 => crate::task::WAIT_GROUP | p.unsigned_abs(),
             p => p as u64,
         };
+        // WUNTRACED (WSTOPPED's value) and WCONTINUED.
+        if flags & crate::task::WSTOPPED != 0 {
+            pid |= crate::task::WAIT_STOPPED;
+        }
+        if flags & crate::task::WCONTINUED != 0 {
+            pid |= crate::task::WAIT_CONTINUED;
+        }
         match answer(crate::api::blocking::waitpid(&mut st, pid, nohang)) {
             Ok(Some(w)) => {
                 if let Some(out) = unsafe { status.as_mut() } {
@@ -4992,7 +5044,7 @@ pub mod c {
             set_errno(Errno::InVal.code());
             return -1;
         }
-        let pid = match idtype {
+        let mut pid = match idtype {
             P_ALL => 0,
             P_PID if id > 0 => id as u64,
             // Process model C: 0 — the caller's own group.
@@ -5002,10 +5054,16 @@ pub mod c {
                 return -1;
             }
         };
+        // Process model Г: stops and continues when asked; without
+        // WEXITED ended children are left alone.
+        if options & WSTOPPED != 0 {
+            pid |= crate::task::WAIT_STOPPED;
+        }
+        if options & WCONTINUED != 0 {
+            pid |= crate::task::WAIT_CONTINUED;
+        }
         if options & WEXITED == 0 {
-            // Only stops and continues asked: none are reported yet.
-            set_errno(Errno::Child.code());
-            return -1;
+            pid |= crate::task::WAIT_NO_EXITED;
         }
         let mut st = match state() {
             Ok(s) => s,

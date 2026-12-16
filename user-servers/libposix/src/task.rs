@@ -171,11 +171,18 @@ pub const P_PGID: i32 = 2;
 /// `si_code` of `SIGCHLD` (musl).
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
+pub const CLD_DUMPED: i32 = 3;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
 
 /// `waitid`'s `siginfo_t` words for an ended child, from its `W*`
 /// status: (`si_code`, `si_status`) — the exit code, or the signal.
 pub fn child_info(status: i32) -> (i32, i32) {
-    if wifexited(status) {
+    if status == 0xffff {
+        (CLD_CONTINUED, crate::signal::SIGCONT)
+    } else if status & 0xff == 0x7f {
+        (CLD_STOPPED, (status >> 8) & 0xff)
+    } else if wifexited(status) {
         (CLD_EXITED, wexitstatus(status))
     } else {
         (CLD_KILLED, wtermsig(status))
@@ -313,6 +320,22 @@ pub const WAIT_GROUP: u64 = 1 << 62;
 /// [`TaskPlane::wait`]'s keep word beside [`WAIT_GROUP`] (`WNOWAIT`):
 /// the manager answers the zombie and keeps it.
 pub const WAIT_KEEP: u64 = 1 << 61;
+/// [`TaskPlane::wait`]'s job-control words (`WUNTRACED`, `WCONTINUED`,
+/// and `waitid` without `WEXITED`).
+pub const WAIT_STOPPED: u64 = 1 << 60;
+pub const WAIT_CONTINUED: u64 = 1 << 59;
+pub const WAIT_NO_EXITED: u64 = 1 << 58;
+/// Every flag word a wait's pid may carry.
+pub const WAIT_FLAGS: u64 = WAIT_GROUP | WAIT_KEEP | WAIT_STOPPED | WAIT_CONTINUED | WAIT_NO_EXITED;
+/// A [`WaitWord::status`] already in the `W*` shape: a stop or continue
+/// (the child has not ended).
+pub const STATUS_RAW: i32 = 1 << 20;
+
+/// Whether a plane status is a [`STATUS_RAW`] one (a death's is an exit
+/// code, or a negative signal).
+pub const fn is_raw_status(status: i32) -> bool {
+    status > 0 && status & STATUS_RAW != 0
+}
 /// [`TaskPlane::signal_group`]'s "every process I reach" (`kill(-1)`).
 pub const GROUP_ALL: u64 = u64::MAX;
 
@@ -671,6 +694,12 @@ pub fn fault_signal(vector: u64) -> i32 {
 /// a libposix default action ([`signal_exit_word`]), `SIGKILL` for a
 /// kill, the exception's signal for a fault.
 pub fn death_word_to_status(word: u64) -> i32 {
+    if word >> 60 == 0 && word & permabi::PM_STATE_STOPPED != 0 {
+        return STATUS_RAW | (((word & 0x7f) as i32) << 8) | 0x7f;
+    }
+    if word >> 60 == 0 && word & permabi::PM_STATE_CONTINUED != 0 {
+        return STATUS_RAW | 0xffff;
+    }
     let kind = word >> 60;
     let payload = word & permabi::PM_DEATH_MASK;
     match kind {
@@ -754,8 +783,19 @@ pub trait TaskPlane {
     /// channel — drained at the poll points, landed in the broker.
     /// The default is the empty word (no door: nothing to drain — the
     /// battery's fakes never see a cross-process signal).
-    fn drain_signals(&mut self) -> Vec<i32> {
+    fn drain_signals(&mut self) -> Vec<u64> {
         Vec::new()
+    }
+
+    /// Job control: tells the process manager this process stopped on
+    /// `sig` (its launcher's `WUNTRACED` and `SIGCHLD`).
+    fn report_stopped(&mut self, _sig: i32) {}
+
+    /// Whether the manager sends the launcher `SIGCHLD` itself, at the
+    /// child's death, stop and continue (the real one, v10). Without
+    /// it, `waitpid` raises it at the reap.
+    fn tells_child_events(&self) -> bool {
+        false
     }
 
     /// The **cross-process signal word** (the F round's other half):
@@ -899,12 +939,11 @@ impl TaskPlane for FakeTaskPlane {
     /// The door's drain (the F round's battery word): every marked
     /// word in the script lands as its signal number; the script
     /// empties whole (the poll point's own word).
-    fn drain_signals(&mut self) -> Vec<i32> {
+    fn drain_signals(&mut self) -> Vec<u64> {
         let mut out = Vec::new();
         for word in self.door_words.drain(..) {
-            let sig = (word & 0x7F) as i32;
-            if (1..=31).contains(&sig) {
-                out.push(sig);
+            if (1..=31).contains(&(word & 0x7F)) {
+                out.push(word & !permabi::PM_SIGNAL_MARK);
             }
         }
         out

@@ -307,6 +307,13 @@ pub const PM_OP_SETSID: u64 = 20;
 /// the group, 1 for the session. `word0` = the answer. Only processes of
 /// the caller's realm ([`pm_same_realm`]).
 pub const PM_OP_GETPGID: u64 = 21;
+/// `STOPPED` (v10, job control): the CALLING app's runtime has stopped
+/// it on event `arg` (a stop signal). The manager records the stop for
+/// its launcher's `WAIT` with [`PM_WAIT_FLAG_STOPPED`] and puts
+/// [`PM_EV_CHILD`] on the launcher's door. The continue is the
+/// manager's own: a [`PM_EV_CONTINUE`] sent to a stopped app records it
+/// (for [`PM_WAIT_FLAG_CONTINUED`]) and tells the launcher the same way.
+pub const PM_OP_STOPPED: u64 = 22;
 
 /// `LAUNCH_ATTR` attributes. `SIGNALS`: the child's ignored signals in
 /// the low 32 bits, its blocked ones in the high 32 (sigset words: bit
@@ -341,6 +348,34 @@ pub const PM_WAIT_FLAG_GROUP: u64 = 4;
 /// `WAIT`'s keep bit (v10, `WNOWAIT`): the zombie answers and stays
 /// waitable.
 pub const PM_WAIT_FLAG_KEEP: u64 = 8;
+/// `WAIT`'s stopped bit (v10, `WUNTRACED`): a child stopped since it was
+/// last reported answers [`PM_STATE_STOPPED`]`|sig`, and stays.
+pub const PM_WAIT_FLAG_STOPPED: u64 = 16;
+/// `WAIT`'s continued bit (v10, `WCONTINUED`): a child continued since
+/// it was last reported answers [`PM_STATE_CONTINUED`], and stays.
+pub const PM_WAIT_FLAG_CONTINUED: u64 = 32;
+/// `WAIT`'s no-exited bit (v10, `waitid` without `WEXITED`): ended
+/// children are not answered.
+pub const PM_WAIT_FLAG_NO_EXITED: u64 = 64;
+/// The `WAIT` words for a child that has not ended (v10): bits 59 and 58,
+/// below the death kinds of bits 60..63.
+pub const PM_STATE_STOPPED: u64 = 1 << 59;
+pub const PM_STATE_CONTINUED: u64 = 1 << 58;
+
+/// The child event on a launcher's door (v10): `PM_SIGNAL_MARK |
+/// PM_EV_CHILD` and, above the number, what happened — bits 8..16 the
+/// POSIX `si_code` (`CLD_*`), 16..24 the status (exit code or signal),
+/// 24..56 the child's pid. A runtime that reads only the low 7 bits
+/// sees a plain SIGCHLD.
+pub const fn pm_child_word(code: u64, status: u64, pid: u64) -> u64 {
+    PM_SIGNAL_MARK | PM_EV_CHILD | (code & 0xff) << 8 | (status & 0xff) << 16 | (pid & 0xffff_ffff) << 24
+}
+/// POSIX's `CLD_*` codes the child word carries.
+pub const PM_CLD_EXITED: u64 = 1;
+pub const PM_CLD_KILLED: u64 = 2;
+pub const PM_CLD_DUMPED: u64 = 3;
+pub const PM_CLD_STOPPED: u64 = 5;
+pub const PM_CLD_CONTINUED: u64 = 6;
 
 /// Control events (v10): one vocabulary for every box. The values are
 /// the POSIX signal numbers — the door word stays `PM_SIGNAL_MARK|n`,
@@ -813,7 +848,7 @@ impl Request {
             PM_OP_SIGNAL => [self.opcode, self.tag, self.arg, self.arg2],
             PM_OP_WATCH => [self.opcode, self.tag, self.arg, 0],
             PM_OP_INFO | PM_OP_NARROW => [self.opcode, self.tag, self.arg, self.arg2],
-            PM_OP_LAUNCH_ATTR | PM_OP_RUNTIME | PM_OP_SETPGID | PM_OP_SETSID | PM_OP_GETPGID => {
+            PM_OP_LAUNCH_ATTR | PM_OP_RUNTIME | PM_OP_SETPGID | PM_OP_SETSID | PM_OP_GETPGID | PM_OP_STOPPED => {
                 [self.opcode, self.tag, self.arg, self.arg2]
             }
             PM_OP_KILL | PM_OP_STATUS | PM_OP_RESPAWN | PM_OP_AUTHORIZE | PM_OP_UNWATCH | PM_OP_LIST => {
@@ -869,6 +904,7 @@ impl Request {
                 | PM_OP_SETPGID
                 | PM_OP_SETSID
                 | PM_OP_GETPGID
+                | PM_OP_STOPPED
         )
     }
 }

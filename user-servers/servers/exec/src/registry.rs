@@ -83,6 +83,11 @@ pub struct App {
     /// The image is not the one its launcher started (an exec happened):
     /// the launcher's `setpgid` on it refuses.
     pub execd: bool,
+    /// Job control (v10): `PM_STATE_STOPPED|sig` or `PM_STATE_CONTINUED`
+    /// since the last change, 0 — running as launched.
+    pub job: u64,
+    /// The launcher's `WAIT` has reported [`Self::job`].
+    pub job_reported: bool,
 }
 
 /// The process view's name: argv[0] of a birth blob (the first
@@ -319,6 +324,7 @@ impl Apps {
         row.ignored = fresh.ignored;
         row.blocked = fresh.blocked;
         row.execd = true;
+        row.job = 0;
         row.exit = None; // the replacement lives
         Some(*row)
     }

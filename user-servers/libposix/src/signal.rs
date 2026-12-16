@@ -111,6 +111,21 @@ pub const SIGTERM: i32 = 15;
 /// `SIGCHLD` (musl: 17) — reaped by the waitpid-lite word (the only
 /// GENERATED signal this v9 owns).
 pub const SIGCHLD: i32 = 17;
+/// `SIGCONT` (musl: 18) — continues a stopped process (job control).
+pub const SIGCONT: i32 = 18;
+/// `SIGSTOP` (musl: 19) — stops; never caught, blocked or ignored.
+pub const SIGSTOP: i32 = 19;
+/// `SIGTSTP` (musl: 20) — the terminal's stop (^Z).
+pub const SIGTSTP: i32 = 20;
+/// `SIGTTIN` (musl: 21) — a background read from the terminal.
+pub const SIGTTIN: i32 = 21;
+/// `SIGTTOU` (musl: 22) — a background write with `TOSTOP`.
+pub const SIGTTOU: i32 = 22;
+
+/// Whether a signal's default action stops the process.
+pub fn default_stops(sig: i32) -> bool {
+    matches!(sig, 19..=22)
+}
 /// `SIGWINCH` (musl: 28).
 pub const SIGWINCH: i32 = 28;
 
@@ -300,6 +315,15 @@ impl SigInfo {
     /// A user-sent signal's row (`kill`/`raise`): `SI_USER`, the
     /// sender's pid/uid (0 when unknown — the async door word carries
     /// no sender identity this round).
+    /// A child event's row (`SIGCHLD`): the `CLD_*` code, the child's
+    /// pid and its status (`_sigchld`: pid, uid, status).
+    pub fn child(code: i32, pid: i32, status: i32) -> Self {
+        let mut s = SigInfo { si_signo: SIGCHLD, si_errno: 0, si_code: code, __pad0: 0, __payload: [0; 112] };
+        s.__payload[0..4].copy_from_slice(&pid.to_ne_bytes());
+        s.__payload[8..12].copy_from_slice(&status.to_ne_bytes());
+        s
+    }
+
     pub fn user(sig: i32, pid: i32, uid: i32) -> Self {
         let mut s = SigInfo { si_signo: sig, si_errno: 0, si_code: SI_USER, __pad0: 0, __payload: [0; 112] };
         s.__payload[0..4].copy_from_slice(&pid.to_ne_bytes());
@@ -385,6 +409,8 @@ pub enum Outcome {
     Term(i32),
     /// A quiet default (CHLD/URG/WINCH/POLL) was dropped.
     Dropped,
+    /// A stop signal's default came due: the CALLER stops.
+    Stop(i32),
 }
 
 /// The signal broker: the pending set, the action row, the block mask
@@ -398,6 +424,14 @@ pub struct SignalBroker {
     /// row restarts instead of answering `EINTR`. Taken (cleared) by
     /// the C row that reads it.
     restart: bool,
+    /// Job control: a `SIGCONT` arrived — the stop ends (POSIX: whatever
+    /// its action and mask). Taken by the stopped thread.
+    cont: bool,
+    /// The process is stopped: nothing is delivered until it continues.
+    pub stopped: bool,
+    /// The last child event's `siginfo` (the launcher's door word):
+    /// what a `SA_SIGINFO` handler of `SIGCHLD` sees.
+    child: Option<SigInfo>,
 }
 
 impl SignalBroker {
@@ -409,7 +443,33 @@ impl SignalBroker {
             actions: from_fn(|_| Sigaction::new()),
             blocked: Sigset::empty(),
             restart: false,
+            cont: false,
+            stopped: false,
+            child: None,
         }
+    }
+
+    /// The stop has ended if a `SIGCONT` came (taken: the flag clears).
+    pub fn take_continue(&mut self) -> bool {
+        core::mem::replace(&mut self.cont, false)
+    }
+
+    /// One word from the signal door (process model Г): the number in
+    /// the low 7 bits; a child event (`SIGCHLD` with a `CLD_*` code
+    /// above it, permabi's `pm_child_word`) keeps its `siginfo`, and a
+    /// stop or continue of the child drops under `SA_NOCLDSTOP`.
+    pub fn enqueue_word(&mut self, word: u64) -> Result<(), Errno> {
+        let sig = (word & 0x7f) as i32;
+        let code = ((word >> 8) & 0xff) as i32;
+        if sig == SIGCHLD && code != 0 {
+            if matches!(code, crate::task::CLD_STOPPED | crate::task::CLD_CONTINUED) && self.actions[SIGCHLD as usize].flags & SA_NOCLDSTOP != 0 {
+                return Ok(());
+            }
+            let status = ((word >> 16) & 0xff) as i32;
+            let pid = ((word >> 24) & 0xffff_ffff) as i32;
+            self.child = Some(SigInfo::child(code, pid, status));
+        }
+        self.enqueue(sig)
     }
 
     /// `SA_RESTART`'s hint (B.3): take and clear — `true` when the last
@@ -564,9 +624,16 @@ impl SignalBroker {
         if sig == 0 {
             return Ok(()); // the existence probe's own word
         }
-        if is_job_control(sig) {
-            // No session plane, no stop verb: ENOSYS the honest word.
-            return Err(Errno::NoSys);
+        // Job control's generation rules (POSIX): a continue discards
+        // the pending stops and resumes the process whatever its action
+        // and mask; a stop discards a pending continue.
+        if sig == SIGCONT {
+            for s in 19..=22 {
+                self.pending.del(s);
+            }
+            self.cont = true;
+        } else if default_stops(sig) {
+            self.pending.del(SIGCONT);
         }
         if self.actions[sig as usize].handler == SigHandler::Ignore {
             return Ok(());
@@ -578,6 +645,9 @@ impl SignalBroker {
     /// The signal [`Self::take`] would deliver next, without taking it:
     /// the lowest unblocked pending one (`SIGKILL` first).
     fn next_due(&self) -> Option<i32> {
+        if self.stopped {
+            return None; // a stopped process runs no handler
+        }
         if self.pending.has(SIGKILL) {
             return Some(SIGKILL);
         }
@@ -593,7 +663,7 @@ impl SignalBroker {
         while let Some(sig) = self.next_due() {
             match self.actions[sig as usize].handler {
                 SigHandler::Catch(_) | SigHandler::CatchInfo(_) => return true,
-                SigHandler::Default if default_terminates(sig) => return true,
+                SigHandler::Default if default_terminates(sig) || default_stops(sig) => return true,
                 SigHandler::Ignore | SigHandler::Default => self.pending.del(sig),
             }
         }
@@ -615,10 +685,16 @@ impl SignalBroker {
             SigHandler::Ignore => Delivery::Dropped, // raced an un-ignore: quiet
             SigHandler::Catch(_) | SigHandler::CatchInfo(_) => {
                 let restore = self.wear_mask(sig, &act);
-                Delivery::Run(Pending { handler: act.handler, sig, info: SigInfo::user(sig, 0, 0), restore })
+                let info = match (sig, self.child.take()) {
+                    (SIGCHLD, Some(info)) => info,
+                    _ => SigInfo::user(sig, 0, 0),
+                };
+                Delivery::Run(Pending { handler: act.handler, sig, info, restore })
             }
             SigHandler::Default => {
-                if default_terminates(sig) {
+                if default_stops(sig) {
+                    Delivery::Stop(sig)
+                } else if default_terminates(sig) {
                     Delivery::Term(sig)
                 } else {
                     Delivery::Dropped
@@ -644,6 +720,7 @@ impl SignalBroker {
             Delivery::Calm => Outcome::Calm,
             Delivery::Dropped => Outcome::Dropped,
             Delivery::Term(sig) => Outcome::Term(sig),
+            Delivery::Stop(sig) => Outcome::Stop(sig),
             Delivery::Run(mut p) => {
                 invoke(&mut p);
                 self.finish(p.restore);
@@ -714,13 +791,14 @@ impl Signals {
     /// Delivers what is due, lowest first, each handler with no lock of
     /// this set held; `exit` ends the process for a terminating one.
     /// `true` — a handler ran.
-    pub fn deliver(&self, exit: &mut dyn FnMut(i32)) -> bool {
+    pub fn deliver(&self, fate: &mut dyn FnMut(Fate)) -> bool {
         let mut ran = false;
         loop {
             match self.with(|b| b.take()) {
                 Delivery::Calm => return ran,
                 Delivery::Dropped => {}
-                Delivery::Term(sig) => exit(sig),
+                Delivery::Term(sig) => fate(Fate::Term(sig)),
+                Delivery::Stop(sig) => fate(Fate::Stop(sig)),
                 Delivery::Run(mut p) => {
                     invoke(&mut p);
                     self.with(|b| b.finish(p.restore));
@@ -746,8 +824,19 @@ pub enum Delivery {
     Dropped,
     /// A default-terminative signal came due: the caller exits.
     Term(i32),
+    /// A stop signal's default came due: the caller stops the process.
+    Stop(i32),
     /// A handler to run, its mask already worn.
     Run(Pending),
+}
+
+/// What [`Signals::deliver`] asks its caller to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// End the process as killed by the signal.
+    Term(i32),
+    /// Stop the process until a `SIGCONT`.
+    Stop(i32),
 }
 
 /// A handler taken for delivery ([`SignalBroker::take`]).
@@ -918,7 +1007,7 @@ mod tests {
         let mut exits = alloc::vec::Vec::new();
         assert!(s.deliver(&mut |sig| exits.push(sig)));
         assert_eq!(RAN.load(Ordering::Relaxed), SIGUSR1);
-        assert_eq!(exits, alloc::vec![SIGTERM]);
+        assert_eq!(exits, alloc::vec![Fate::Term(SIGTERM)]);
         assert!(!s.lock.held(), "no lock left behind");
         assert_eq!(s.with(|b| b.blocked_set()), Sigset::empty());
     }
@@ -1006,15 +1095,35 @@ mod tests {
         assert_eq!(b.set_mask(9, None, None), Err(Errno::InVal));
     }
 
-    /// The enqueue word: the job-control row refuses ENOSYS, SIG_IGN
-    /// drops at the door, the pending set answers.
+    /// The enqueue word: job control's generation rules, SIG_IGN drops
+    /// at the door, the pending set answers.
     #[test]
     fn the_enqueue_word() {
         let mut b = SignalBroker::new();
         b.enqueue(SIGUSR1).unwrap();
         assert!(b.pending().has(SIGUSR1));
-        assert_eq!(b.enqueue(19), Err(Errno::NoSys));
-        assert_eq!(b.enqueue(18), Err(Errno::NoSys));
+        // A stop at its default stops; a continue discards it and
+        // resumes; a stop discards a pending continue.
+        assert!(matches!(b.take(), Delivery::Term(SIGUSR1)));
+        b.enqueue(SIGTSTP).unwrap();
+        assert!(matches!(b.take(), Delivery::Stop(SIGTSTP)));
+        b.enqueue(SIGSTOP).unwrap();
+        b.enqueue(SIGCONT).unwrap();
+        assert!(!b.pending().has(SIGSTOP) && b.take_continue() && !b.take_continue());
+        b.enqueue(SIGSTOP).unwrap();
+        assert!(!b.pending().has(SIGCONT));
+        b.stopped = true;
+        assert!(matches!(b.take(), Delivery::Calm), "a stopped process runs nothing");
+        b.stopped = false;
+        assert!(matches!(b.take(), Delivery::Stop(SIGSTOP)));
+        // A child event under SA_NOCLDSTOP: a stop drops, an exit stays.
+        extern "C" fn quiet(_: i32) {}
+        b.set_action(SIGCHLD, Sigaction { handler: SigHandler::Catch(quiet), mask: Sigset::empty(), flags: SA_NOCLDSTOP })
+            .unwrap();
+        b.enqueue_word(permabi::pm_child_word(5, 19, 0x1234)).unwrap();
+        assert!(!b.pending().has(SIGCHLD));
+        b.enqueue_word(permabi::pm_child_word(1, 3, 0x1234)).unwrap();
+        assert!(b.pending().has(SIGCHLD));
         b.set_action(SIGUSR2, Sigaction {
             handler: SigHandler::Ignore,
             mask: Sigset::empty(),

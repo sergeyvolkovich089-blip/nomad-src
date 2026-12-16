@@ -344,11 +344,9 @@ fn end_row<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, word: u6
     }
     state.registry.set_exit(app.pid, word);
     state.watches.on_death(app.pid, word);
-    for (wake, badge) in state.waits.wakees_of(app.pid) {
-        let _ = seam.wake(wake, badge);
-        state.waits.retire(wake);
-        let _ = seam.cap_drop(wake);
-    }
+    let (code, status) = death_event(word);
+    tell_parent(state.registry, seam, &app, code, status);
+    wake_pid_waiters(state.waits, seam, app.pid);
     Ok(())
 }
 
@@ -368,6 +366,29 @@ fn deliver<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, sig: u64
     if sig == permabi::PM_EV_KILL {
         return end_row(state, seam, app, KILL_WORD).map_err(|d| (PM_E_NO_TASK, d));
     }
+    // A continue resumes a stopped app whatever it does with the event
+    // (POSIX): the manager records it and tells the launcher; the door
+    // word wakes the runtime's stop.
+    if sig == permabi::PM_EV_CONTINUE && app.job & permabi::PM_STATE_STOPPED != 0 {
+        state.registry.update(app.pid, |a| {
+            a.job = permabi::PM_STATE_CONTINUED;
+            a.job_reported = false;
+        });
+        tell_parent(state.registry, seam, &app, permabi::PM_CLD_CONTINUED, permabi::PM_EV_CONTINUE);
+        wake_pid_waiters(state.waits, seam, app.pid);
+        if app.runtime != 0 {
+            return match seam.door_send(app.service, PM_SIGNAL_MARK | sig) {
+                Ok(()) => {
+                    seam.doorbell(app.proc_cap);
+                    Ok(())
+                }
+                Err(_) => {
+                    seam.doorbell(app.proc_cap);
+                    Err((PM_E_RESOURCES, 0))
+                }
+            };
+        }
+    }
     if app.runtime == 0 {
         let bit = if sig <= 32 { 1u32 << (sig - 1) } else { 0 };
         if app.ignored & bit != 0 {
@@ -378,6 +399,13 @@ fn deliver<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, sig: u64
                 permabi::PmDefault::Terminate => {
                     let word = permabi::PM_DEATH_EXIT | permabi::PM_EXIT_SIGNALED | sig;
                     end_row(state, seam, app, word).map_err(|d| (PM_E_NO_TASK, d))
+                }
+                // Stop and continue wait on the door: a runtime that has
+                // not started yet carries them out when it does (a native
+                // program never reads them).
+                permabi::PmDefault::Nothing if (18..=22).contains(&sig) => {
+                    let _ = seam.door_send(app.service, PM_SIGNAL_MARK | sig);
+                    Ok(())
                 }
                 permabi::PmDefault::Nothing => Ok(()),
             };
@@ -395,6 +423,61 @@ fn deliver<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, sig: u64
             Err((PM_E_RESOURCES, 0))
         }
         Err(detail) => Err((PM_E_NO_TASK, detail)),
+    }
+}
+
+/// What a `WAIT` with `flags` may answer for `a` (v10): its death word,
+/// or a stop or continue not yet reported when the flags ask for it.
+fn waitable(a: &App, flags: u64) -> Option<u64> {
+    if let Some(word) = a.exit {
+        return (flags & permabi::PM_WAIT_FLAG_NO_EXITED == 0).then_some(word);
+    }
+    if a.job_reported || a.job == 0 {
+        return None;
+    }
+    let stopped = a.job & permabi::PM_STATE_STOPPED != 0;
+    let asked = if stopped { permabi::PM_WAIT_FLAG_STOPPED } else { permabi::PM_WAIT_FLAG_CONTINUED };
+    (flags & asked != 0).then_some(a.job)
+}
+
+/// The child event to the launcher's runtime (v10): `PM_EV_CHILD` with
+/// the `CLD_*` code, the status and the pid on its door. A launcher
+/// that is no app, has no runtime, or has ended hears nothing (its
+/// default for the event is to ignore it).
+pub fn tell_parent<S: LaunchSeam>(registry: &Apps, seam: &mut S, child: &App, code: u64, status: u64) {
+    let Some(parent) = registry.by_pid(child.brand).filter(|p| p.pid == child.brand) else {
+        return;
+    };
+    if parent.runtime == 0 || parent.exit.is_some() {
+        return;
+    }
+    let word = permabi::pm_child_word(code, status, child.pid);
+    // A full door loses the word, not the child: its WAIT still answers.
+    let _ = seam.door_send(parent.service, word);
+    seam.doorbell(parent.proc_cap);
+}
+
+/// The `CLD_*` code and status of a death word (v10).
+pub fn death_event(word: u64) -> (u64, u64) {
+    let payload = word & permabi::PM_DEATH_MASK;
+    if word & permabi::PM_DEATH_FAULT != 0 {
+        (permabi::PM_CLD_DUMPED, 11)
+    } else if word & permabi::PM_DEATH_KILL != 0 {
+        (permabi::PM_CLD_KILLED, 9)
+    } else if payload & permabi::PM_EXIT_SIGNALED != 0 && payload & 0x7f != 0 {
+        (permabi::PM_CLD_KILLED, payload & 0x7f)
+    } else {
+        (permabi::PM_CLD_EXITED, payload & 0xff)
+    }
+}
+
+/// Wakes the parked waits on `pid` and the any-child ones (a stop or
+/// continue changes what they may answer).
+fn wake_pid_waiters<S: LaunchSeam>(waits: &mut PendingWaits, seam: &mut S, pid: u64) {
+    for (wake, badge) in waits.wakees_of(pid) {
+        let _ = seam.wake(wake, badge);
+        waits.retire(wake);
+        let _ = seam.cap_drop(wake);
     }
 }
 
@@ -862,118 +945,115 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
         },
 
         PM_OP_WAIT => {
-            // The death relay. `pid = 0` names any zombie of the
-            // brand (POSIX's any-child word); a named pid must be the
-            // brand's own. The server NEVER parks on its own loop —
-            // the park is the CALLER's word (the flag is the client's;
-            // a living child answers `reaped = 0`).
-            //
-            // The v3 `PARK` bit: a live child plus a conveyed wake
-            // handle registers the wait — the caller parks on its OWN
-            // sleep object (the real kernel park), the manager's death
-            // watch wakes it (the badge the dead pid — the re-poll
-            // reaps the zombie the death stored). The reply answers
-            // `PM_WAIT_PARKED` so the client knows the wait REGISTERED
-            // (a v2 server's "lives" word carries the plain zero — the
-            // fallback poll cadence, never an unwakeable park).
-            let _ = req.arg2 & PM_WAIT_FLAG_NOHANG;
-            // v10: a group's children (0 — the caller's own group). Only
-            // the manager knows who is in a group: a child may have
-            // moved itself.
-            if req.arg2 & permabi::PM_WAIT_FLAG_GROUP != 0 {
-                let group = match (req.arg, caller_row(state.registry, brand)) {
-                    (0, Some(me)) => me.pgid,
-                    (0, None) => return Reply::err(req.tag, PM_E_NO_TASK),
-                    (g, _) => g,
-                };
-                let in_group = |a: &App| a.brand == brand && a.pgid == group && a.pid != brand;
-                let first = state.registry.all().find(in_group);
-                let zombie = state.registry.all().find(|a| in_group(a) && a.exit.is_some());
-                if let Some(app) = zombie {
-                    if req.arg2 & permabi::PM_WAIT_FLAG_KEEP == 0 {
-                        state.registry.remove_by_pid(app.pid);
-                    }
-                    if req.caps[0] != VOID_CAP {
-                        let _ = seam.cap_drop(req.caps[0]);
-                    }
-                    return Reply::waited(req.tag, app.pid, app.exit.unwrap_or(0));
-                }
-                if first.is_none() {
-                    if req.caps[0] != VOID_CAP {
-                        let _ = seam.cap_drop(req.caps[0]);
-                    }
-                    return Reply::err_detail(req.tag, PM_E_NO_TASK, group);
-                }
-                // Children of the group live: park on any child's death.
-                if req.arg2 & PM_WAIT_FLAG_PARK != 0 && req.caps[0] != VOID_CAP {
-                    return match state.waits.register(brand, 0, req.caps[0]) {
-                        Ok(old) => {
-                            if let Some(old) = old {
-                                let _ = seam.cap_drop(old);
-                            }
-                            Reply::waited(req.tag, 0, PM_WAIT_PARKED)
-                        }
-                        Err(()) => {
-                            let _ = seam.cap_drop(req.caps[0]);
-                            Reply::waited(req.tag, 0, 0)
-                        }
-                    };
-                }
+            // The death relay. `pid = 0` names any child of the brand
+            // (POSIX's any-child word), the GROUP bit a group of them
+            // (v10; 0 — the caller's own group: only the manager knows
+            // who is in a group, a child may have moved itself); a named
+            // pid must be the brand's own. A zombie answers its death
+            // word and retires (KEEP: stays); with STOPPED/CONTINUED a
+            // child stopped or continued since it was last reported
+            // answers that and stays (v10). The server NEVER parks on its
+            // own loop — the park is the CALLER's word: the v3 `PARK`
+            // bit with a conveyed wake handle registers the wait (the
+            // manager's death, stop and continue words wake it; the
+            // re-poll answers), `PM_WAIT_PARKED` says it registered.
+            let flags = req.arg2;
+            let drop_wake = |seam: &mut S| {
                 if req.caps[0] != VOID_CAP {
                     let _ = seam.cap_drop(req.caps[0]);
                 }
-                return Reply::waited(req.tag, 0, 0);
-            }
-            let target: Option<App> = if req.arg == 0 {
-                state.registry.first_zombie(brand)
-            } else {
-                state
-                    .registry
-                    .resolve(brand, req.arg)
-                    .filter(|a| a.exit.is_some())
             };
-            match target {
-                Some(app) => {
-                    let word = app.exit.unwrap_or(0);
-                    if req.arg2 & permabi::PM_WAIT_FLAG_KEEP == 0 {
-                        state.registry.remove_by_pid(app.pid);
+            let group = if flags & permabi::PM_WAIT_FLAG_GROUP != 0 {
+                match (req.arg, caller_row(state.registry, brand)) {
+                    (0, Some(me)) => Some(me.pgid),
+                    (0, None) => {
+                        drop_wake(seam);
+                        return Reply::err(req.tag, PM_E_NO_TASK);
                     }
-                    if req.caps[0] != VOID_CAP {
-                        let _ = seam.cap_drop(req.caps[0]); // no park to arm
-                    }
-                    // v10: an any-child wait answers the pid it reaped
-                    // (a named one keeps the plain 1).
-                    Reply::waited(req.tag, if req.arg == 0 { app.pid } else { 1 }, word)
+                    (g, _) => Some(g),
                 }
-                None if req.arg != 0 && state.registry.resolve(brand, req.arg).is_none() => {
-                    // Not ours to wait on (or never was).
-                    Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg)
+            } else {
+                None
+            };
+            let in_scope = |a: &App| {
+                a.brand == brand
+                    && a.pid != brand
+                    && match group {
+                        Some(g) => a.pgid == g,
+                        None => req.arg == 0 || a.pid == req.arg,
+                    }
+            };
+            // A named pid or a group with nothing of ours in it: not
+            // ours to wait on. Any child with none at all: the plain
+            // "nothing yet" word (the old answer; libposix says ECHILD
+            // from its own book first).
+            let mut any = false;
+            let mut found = None;
+            for a in state.registry.all() {
+                if !in_scope(&a) {
+                    continue;
+                }
+                any = true;
+                if let Some(word) = waitable(&a, flags) {
+                    found = Some((a, word));
+                    break;
+                }
+            }
+            if let Some((app, word)) = found {
+                if flags & permabi::PM_WAIT_FLAG_KEEP == 0 {
+                    if app.exit.is_some() {
+                        state.registry.remove_by_pid(app.pid);
+                    } else {
+                        state.registry.update(app.pid, |a| a.job_reported = true);
+                    }
+                }
+                drop_wake(seam);
+                // An any-child or group wait answers the pid (v10); a
+                // named one keeps the plain 1.
+                let who = if req.arg == 0 || group.is_some() { app.pid } else { 1 };
+                return Reply::waited(req.tag, who, word);
+            }
+            if !any && (req.arg != 0 || group.is_some()) {
+                drop_wake(seam);
+                return Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg);
+            }
+            // The child lives: the park registration when the wake
+            // handle rode the request — else the poll word. A group
+            // wait parks on any child's word.
+            let _ = flags & PM_WAIT_FLAG_NOHANG;
+            let parked = flags & PM_WAIT_FLAG_PARK != 0 && req.caps[0] != VOID_CAP && any;
+            let key = if group.is_some() { 0 } else { req.arg };
+            match parked.then(|| state.waits.register(brand, key, req.caps[0])) {
+                Some(Ok(old)) => {
+                    if let Some(old) = old {
+                        let _ = seam.cap_drop(old);
+                    }
+                    Reply::waited(req.tag, 0, PM_WAIT_PARKED)
+                }
+                Some(Err(())) => {
+                    let _ = seam.cap_drop(req.caps[0]);
+                    Reply::waited(req.tag, 0, 0)
                 }
                 None => {
-                    // The child lives: the park registration when the
-                    // wake handle rode the request — else the poll word.
-                    let parked = req.arg2 & PM_WAIT_FLAG_PARK != 0 && req.caps[0] != VOID_CAP;
-                    match parked.then(|| state.waits.register(brand, req.arg, req.caps[0])) {
-                        Some(Ok(old)) => {
-                            if let Some(old) = old {
-                                let _ = seam.cap_drop(old);
-                            }
-                            Reply::waited(req.tag, 0, PM_WAIT_PARKED)
-                        }
-                        Some(Err(())) => {
-                            let _ = seam.cap_drop(req.caps[0]);
-                            Reply::waited(req.tag, 0, 0)
-                        }
-                        None => {
-                            if req.caps[0] != VOID_CAP {
-                                let _ = seam.cap_drop(req.caps[0]);
-                            }
-                            Reply::waited(req.tag, 0, 0)
-                        }
-                    }
+                    drop_wake(seam);
+                    Reply::waited(req.tag, 0, 0)
                 }
             }
         }
+
+        permabi::PM_OP_STOPPED => match caller_row(state.registry, brand) {
+            Some(me) if (1..=31).contains(&req.arg) && me.exit.is_none() => {
+                state.registry.update(me.pid, |a| {
+                    a.job = permabi::PM_STATE_STOPPED | req.arg;
+                    a.job_reported = false;
+                });
+                tell_parent(state.registry, seam, &me, permabi::PM_CLD_STOPPED, req.arg);
+                wake_pid_waiters(state.waits, seam, me.pid);
+                Reply::words(req.tag, 0, 0)
+            }
+            Some(_) => Reply::err_detail(req.tag, PM_E_ARGS, req.arg),
+            None => Reply::err(req.tag, PM_E_NO_TASK),
+        },
 
         PM_OP_WATCH_TICKET => {
             // The caller's consent to be watched: the badge IS the pid
@@ -2255,7 +2335,9 @@ mod tests {
         // manager ends it as killed by SIGINT; nothing on its door.
         assert_eq!(call(&mut perm, &mut seam, 0xC0, PM_OP_SIGNAL, 101, 2 | PM_SIGNAL_GROUP), Reply::words(1, 1, 0));
         assert_eq!(perm.registry.by_pid(101).unwrap().exit, Some(PM_DEATH_EXIT | PM_EXIT_SIGNALED | 2));
-        assert!(seam.doors.is_empty());
+        // Nothing on 101's door; its launcher (a runtime) hears the death.
+        assert_eq!(seam.doors, vec![(0x1000 + 100, permabi::pm_child_word(permabi::PM_CLD_KILLED, 2, 101))]);
+        seam.doors.clear();
         // The shell's own group, SIGUSR1: both runtimes get the door word.
         assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SIGNAL, 0, 10 | PM_SIGNAL_GROUP), Reply::words(1, 2, 0));
         assert_eq!(seam.doors, vec![(0x1000 + 100, PM_SIGNAL_MARK | 10), (0x1000 + 102, PM_SIGNAL_MARK | 10)]);
@@ -2285,6 +2367,29 @@ mod tests {
         assert_eq!(call(&mut perm, &mut seam, 102, PM_OP_SETSID, 0, 0), Reply::words(1, 102, 0));
         let me = perm.registry.by_pid(102).unwrap();
         assert_eq!((me.pgid, me.sid), (102, 102));
+        // Job control: 102's runtime stops it; the shell hears it and its
+        // WUNTRACED wait reports it once; a continue the same way.
+        use permabi::{PM_OP_STOPPED, PM_STATE_CONTINUED, PM_STATE_STOPPED, PM_WAIT_FLAG_CONTINUED, PM_WAIT_FLAG_STOPPED};
+        seam.doors.clear();
+        assert_eq!(call(&mut perm, &mut seam, 102, PM_OP_STOPPED, 20, 0).status, PM_OK);
+        assert_eq!(seam.doors, vec![(0x1000 + 100, permabi::pm_child_word(permabi::PM_CLD_STOPPED, 20, 102))]);
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_WAIT, 102, 0), Reply::waited(1, 0, 0));
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_WAIT, 102, PM_WAIT_FLAG_STOPPED), Reply::waited(1, 1, PM_STATE_STOPPED | 20));
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_WAIT, 102, PM_WAIT_FLAG_STOPPED), Reply::waited(1, 0, 0));
+        seam.doors.clear();
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SIGNAL, 102, 18).status, PM_OK);
+        assert_eq!(
+            seam.doors,
+            vec![
+                (0x1000 + 100, permabi::pm_child_word(permabi::PM_CLD_CONTINUED, 18, 102)),
+                (0x1000 + 102, PM_SIGNAL_MARK | 18)
+            ]
+        );
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_WAIT, 0, PM_WAIT_FLAG_CONTINUED), Reply::waited(1, 102, PM_STATE_CONTINUED));
+        // SIGKILL to a stopped child: a zombie as ever.
+        assert_eq!(call(&mut perm, &mut seam, 102, PM_OP_STOPPED, 19, 0).status, PM_OK);
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SIGNAL, 102, 9).status, PM_OK);
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_WAIT, 102, PM_WAIT_FLAG_STOPPED), Reply::waited(1, 1, KILL_WORD));
     }
 
     /// The v3 signal word: the delivery rides the app's OWN door (the

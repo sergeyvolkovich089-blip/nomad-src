@@ -9,6 +9,10 @@
 
 #include <signal.h>
 
+// A program with libposix: signal() is a sigaction there, so kill,
+// raise and the mask see the handler.
+extern "C" void (*__nomad_posix_signal(int, void (*)(int)))(int) __attribute__((weak));
+
 namespace LIBC_NAMESPACE_DECL {
 
 namespace nomad_os {
@@ -18,6 +22,8 @@ Handler signal_handlers[SIGNAL_MAX + 1] = {};
 using HandlerFn = void (*)(int);
 
 LLVM_LIBC_FUNCTION(HandlerFn, signal, (int sig, HandlerFn handler)) {
+  if (__nomad_posix_signal)
+    return __nomad_posix_signal(sig, handler);
   if (sig < 1 || sig > nomad_os::SIGNAL_MAX || handler == SIG_ERR) {
     libc_errno = EINVAL;
     return SIG_ERR;

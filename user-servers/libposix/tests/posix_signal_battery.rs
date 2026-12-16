@@ -424,9 +424,10 @@ fn the_signal_round_trips_the_broker() {
     r.p.raise(SIGUSR2).unwrap();
     assert!(r.p.sigpoll());
     assert_eq!(CAUGHT.load(Ordering::Relaxed), SIGUSR2);
-    // The job-control row refuses ENOSYS.
-    assert_eq!(r.p.kill(4242, 19), Err(Errno::NoSys));
-    assert_eq!(r.p.kill(4242, 18), Err(Errno::NoSys));
+    // Job control (process model Г): a stop to itself is taken, and the
+    // continue right behind it discards it before any border stops.
+    assert_eq!(r.p.kill(4242, 19), Ok(()));
+    assert_eq!(r.p.kill(4242, 18), Ok(()));
     // The range words.
     assert_eq!(r.p.kill(4242, 0), Ok(())); // the probe
     assert_eq!(r.p.kill(4242, 32), Err(Errno::InVal));

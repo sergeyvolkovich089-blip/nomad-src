@@ -2145,7 +2145,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 let words = self.planes.task().drain_signals();
                 self.signals.with(|b| {
                     for w in words {
-                        let _ = b.enqueue(w);
+                        let _ = b.enqueue_word(w);
                     }
                 });
             }
@@ -2756,8 +2756,17 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         keep: bool,
     ) -> Result<Option<crate::task::WaitWord>, Errno> {
         match got {
+            // A stop or continue (process model Г): the child has not
+            // ended — nothing to retire or keep.
+            Ok(Some(w)) if crate::task::is_raw_status(w.status) => {
+                Ok(Some(crate::task::WaitWord { pid: w.pid, status: w.status & 0xffff }))
+            }
             Ok(Some(w)) => {
-                let _ = self.signals.with(|b| b.enqueue(crate::signal::SIGCHLD));
+                // The manager sends SIGCHLD at the death itself (v10);
+                // without one, the reap raises it.
+                if !self.planes.task().tells_child_events() {
+                    let _ = self.signals.with(|b| b.enqueue(crate::signal::SIGCHLD));
+                }
                 let status = if w.status < 0 {
                     // A signal death: the status IS the signal word
                     // (musl's own discipline — `WIFSIGNALED` reads it).
@@ -2789,7 +2798,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             Some(keep) => self.reaped_keeping(got, keep),
             None => Ok(got?.map(|w| crate::task::WaitWord {
                 pid: w.pid,
-                status: if w.status < 0 { (-w.status) & 0x7f } else { crate::task::w_exit(w.status) },
+                status: if crate::task::is_raw_status(w.status) {
+                    w.status & 0xffff
+                } else if w.status < 0 {
+                    (-w.status) & 0x7f
+                } else {
+                    crate::task::w_exit(w.status)
+                },
             })),
         }
     }
@@ -3590,6 +3605,13 @@ pub trait Held<V: Vfs, C: Console, P: Planes> {
     /// Sleeps until the process's wake handle rings, at most `ns`;
     /// `false` — the whole time went by.
     fn park(&mut self, ns: u64) -> Result<bool, Errno>;
+
+    /// A stopped process's sleep ([`blocking::stop`]): like
+    /// [`Self::park`], but an owner that can keeps the state's lock, so
+    /// the other threads' calls stop too.
+    fn stop_wait(&mut self, ns: u64) {
+        let _ = self.park(ns);
+    }
 }
 
 impl<V: Vfs, C: Console, P: Planes> Held<V, C, P> for Posix<V, C, P> {
@@ -3672,9 +3694,36 @@ pub mod blocking {
     /// wait's tries and when a C call returns.
     pub fn deliver<V: Vfs, C: Console, P: Planes>(h: &mut (impl Held<V, C, P> + ?Sized)) -> bool {
         let signals = h.posix().signals;
-        signals.deliver(&mut |sig| {
-            h.posix().planes.task().exit(crate::task::signal_exit_word(sig));
+        signals.deliver(&mut |fate| match fate {
+            crate::signal::Fate::Term(sig) => h.posix().planes.task().exit(crate::task::signal_exit_word(sig)),
+            crate::signal::Fate::Stop(sig) => stop(h, sig),
         })
+    }
+
+    /// Job control: the process stops on `sig` until a `SIGCONT`. The
+    /// manager hears it (the launcher's `WUNTRACED` and `SIGCHLD`); the
+    /// caller keeps the state's lock meanwhile, so the process's other
+    /// calls wait too, and no handler runs. The door is drained for the
+    /// continue; other signals stay pending until then. `SIGKILL` is the
+    /// manager's: it ends the task where it stands.
+    pub fn stop<V: Vfs, C: Console, P: Planes>(h: &mut (impl Held<V, C, P> + ?Sized), sig: i32) {
+        h.posix().planes.task().report_stopped(sig);
+        let signals = h.posix().signals;
+        signals.with(|b| b.stopped = true);
+        loop {
+            let words = h.posix().planes.task().drain_signals();
+            let cont = signals.with(|b| {
+                for w in words {
+                    let _ = b.enqueue_word(w);
+                }
+                b.take_continue()
+            });
+            if cont {
+                break;
+            }
+            h.stop_wait(20_000_000);
+        }
+        signals.with(|b| b.stopped = false);
     }
 
     /// Waits for `op` on `fd`, unless the descriptor is `O_NONBLOCK`:
@@ -3821,13 +3870,15 @@ pub mod blocking {
         let p = h.posix();
         let pid = if pid == u64::MAX { 0 } else { pid };
         // A group wait (process model C): only the manager knows who is
-        // in the group — a child may have moved itself.
+        // in the group — a child may have moved itself. The job-control
+        // words (process model Г) ride beside the pid.
         let group = pid & crate::task::WAIT_GROUP != 0;
-        if p.children.is_empty() || (!group && !p.children.iter().any(|c| *c == pid || pid == 0)) {
+        let bare = pid & !crate::task::WAIT_FLAGS;
+        if p.children.is_empty() || (!group && !p.children.iter().any(|c| *c == bare || bare == 0)) {
             return Err(Errno::Child);
         }
-        if !group {
-            if let Some(w) = p.take_kept(pid, keep) {
+        if !group && pid & crate::task::WAIT_NO_EXITED == 0 {
+            if let Some(w) = p.take_kept(bare, keep) {
                 return Ok(Some(w));
             }
         }

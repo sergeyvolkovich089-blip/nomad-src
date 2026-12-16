@@ -549,6 +549,19 @@ int sigismember(const sigset_t *set, int sig) {
     return (int)((*set >> (sig - 1)) & 1);
 }
 int kill(pid_t pid, int sig) { CHECK(posix_kill(pid, sig)); }
+
+/* llvm-libc's raise and signal come here in a program with libposix
+ * (weak references): one signal table, the one sigaction keeps. */
+int posix_raise(int sig);
+int __nomad_posix_raise(int sig) { CHECK(posix_raise(sig)); }
+void (*__nomad_posix_signal(int sig, void (*handler)(int)))(int) {
+    struct sigaction sa = {0}, old;
+    sa.sa_handler = handler;
+    sa.sa_flags = SA_RESTART; /* signal()'s BSD meaning, as musl */
+    if (sigaction(sig, &sa, &old) < 0)
+        return SIG_ERR;
+    return old.sa_handler;
+}
 int killpg(pid_t pgrp, int sig) {
     if (pgrp < 0) {
         errno = EINVAL;

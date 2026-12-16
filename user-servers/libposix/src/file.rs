@@ -55,8 +55,8 @@ impl Cx<'_> {
     /// the call answers `EINTR` rather than waiting, and the signal is
     /// delivered at the call's border (`api::blocking::deliver`).
     pub fn poll_gate(&mut self) {
-        for sig in self.planes.task().drain_signals() {
-            let _ = self.signals.with(|b| b.enqueue(sig));
+        for word in self.planes.task().drain_signals() {
+            let _ = self.signals.with(|b| b.enqueue_word(word));
         }
         if let Some(deadline) = *self.alarm_at {
             if self.planes.clock().now_ns().unwrap_or(0) >= deadline {
