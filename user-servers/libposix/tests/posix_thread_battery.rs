@@ -13,7 +13,7 @@ use devabi::DevInfoRecord;
 use mimoza_libposix::task::{FakeTaskPlane, TaskPlane};
 use mimoza_libposix::thread::{
     self as th, FakeThread, PthreadAttr, ThreadPlane, CREATE_DETACHED, MUTEX_ERRORCHECK,
-    MUTEX_NORMAL, MUTEX_RECURSIVE,
+    MUTEX_NORMAL,
 };
 use mimoza_libposix::vfs::{DirEntry, NodeStat, Vfs, VfsError, READDIR_END};
 use mimoza_libposix::{Console, DevRegistry, Errno, FakeMem, MemPlane, Planes, Posix};
@@ -380,8 +380,8 @@ fn the_synchronization_row() {
     let mut w = world(16);
     let mut m = core::mem::MaybeUninit::<th::Mutex>::zeroed();
     let m = unsafe { m.assume_init_mut() };
+    assert_eq!(th::mutex_init(m, 7), Err(Errno::InVal));
     th::mutex_init(m, MUTEX_ERRORCHECK).unwrap();
-    assert_eq!(th::mutex_init(m, MUTEX_RECURSIVE), Err(Errno::NoSys));
     // The seam's own fake — the bucket's resolution, then the
     // LOCK-FREE state machines over the captured handles.
     let mut f = th::FakeThread::new();
@@ -391,7 +391,7 @@ fn the_synchronization_row() {
     assert!(th::mutex_trylock(tid, m).is_err());
     assert_eq!(
         th::mutex_lock(&f, tid, bucket, m),
-        Err(Errno::InVal),
+        Err(Errno::DeadLk),
         "errorcheck: the self-lock word"
     );
     th::mutex_unlock(&f, tid, bucket, m).unwrap();

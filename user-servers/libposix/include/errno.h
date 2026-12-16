@@ -18,4 +18,7 @@
 #define EHOSTUNREACH 113
 #define EALREADY 114
 #define EINPROGRESS 115
+#ifndef EDEADLK
+#define EDEADLK 35
+#endif
 #endif

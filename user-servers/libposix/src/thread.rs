@@ -104,7 +104,7 @@ pub const CREATE_JOINABLE: i32 = 0;
 pub const MUTEX_NORMAL: i32 = 0;
 /// `PTHREAD_MUTEX_ERRORCHECK` (musl: 1).
 pub const MUTEX_ERRORCHECK: i32 = 1;
-/// `PTHREAD_MUTEX_RECURSIVE` (musl: 2) — `ENOSYS` this round.
+/// `PTHREAD_MUTEX_RECURSIVE` (musl: 2).
 pub const MUTEX_RECURSIVE: i32 = 2;
 
 // -- the TLS block's layout words -------------------------------------------
@@ -142,7 +142,9 @@ const _: () = assert!(TLS_BYTES as u64 <= nomad::tls::TCB_BYTES);
 
 /// `pthread_attr_t` — the attribute word (this library's own shape):
 /// the detached state, the stack size ask (clamped to the
-/// power-of-two mask discipline at use), and the priority band.
+/// power-of-two mask discipline at use), and the priority band. The
+/// C header's `pthread_attr_t` has this layout.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PthreadAttr {
     /// `PTHREAD_CREATE_JOINABLE` (0) or `PTHREAD_CREATE_DETACHED` (1).
@@ -425,6 +427,11 @@ impl ThreadBook {
 
 // -- the mutex/cond/once state machines (the caller's own structs) -----------
 
+const _: () = assert!(core::mem::size_of::<PthreadAttr>() == 24);
+const _: () = assert!(core::mem::size_of::<Mutex>() == 20);
+const _: () = assert!(core::mem::size_of::<Cond>() == 8);
+const _: () = assert!(core::mem::size_of::<Once>() == 4);
+
 /// `pthread_mutex_t` — the mutex word (the layout is THIS library's
 /// own; the C headers ride with it).
 #[repr(C)]
@@ -438,16 +445,20 @@ pub struct Mutex {
     pub kind: i32,
     /// The waiters ledger (whether the unlock must wake).
     pub waiters: AtomicU32,
+    /// How many times the owner holds a recursive mutex (only the owner
+    /// touches it).
+    pub count: AtomicU32,
 }
 
 /// `pthread_mutex_init` — the born mutex (the kind word rides).
 pub fn mutex_init(m: &mut Mutex, kind: i32) -> Result<(), Errno> {
-    if !(MUTEX_NORMAL..=MUTEX_ERRORCHECK).contains(&kind) {
-        return Err(Errno::NoSys); // recursive & friends: this round's own refusal
+    if !(MUTEX_NORMAL..=MUTEX_RECURSIVE).contains(&kind) {
+        return Err(Errno::InVal);
     }
     m.lock = AtomicU32::new(0);
     m.owner = AtomicU32::new(0);
     m.waiters = AtomicU32::new(0);
+    m.count = AtomicU32::new(0);
     m.kind = kind;
     Ok(())
 }
@@ -461,9 +472,12 @@ pub fn mutex_lock(f: &dyn RawFutex, tid: u32, bucket: u64, m: &Mutex) -> Result<
     // Owner zero is reserved for an unlocked mutex, including when
     // the main thread has ID zero.
     let owner = tid.wrapping_add(1);
+    if m.kind == MUTEX_RECURSIVE && m.owner.load(Ordering::Acquire) == owner {
+        return recurse(m);
+    }
     if m.lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
         if m.kind == MUTEX_ERRORCHECK && m.owner.load(Ordering::Acquire) == owner {
-            return Err(Errno::InVal);
+            return Err(Errno::DeadLk);
         }
         m.waiters.fetch_add(1, Ordering::Relaxed);
         while m.lock.swap(2, Ordering::Acquire) != 0 {
@@ -472,16 +486,33 @@ pub fn mutex_lock(f: &dyn RawFutex, tid: u32, bucket: u64, m: &Mutex) -> Result<
         m.waiters.fetch_sub(1, Ordering::Relaxed);
     }
     m.owner.store(owner, Ordering::Release);
+    m.count.store(1, Ordering::Relaxed);
     Ok(())
 }
 
-/// `pthread_mutex_trylock` — the one CAS word.
+/// One more hold of a recursive mutex its owner already has.
+fn recurse(m: &Mutex) -> Result<(), Errno> {
+    let n = m.count.load(Ordering::Relaxed);
+    if n == u32::MAX {
+        return Err(Errno::Again); // POSIX: the recursion limit
+    }
+    m.count.store(n + 1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// `pthread_mutex_trylock` — the one CAS word (a recursive mutex's
+/// owner takes it again).
 pub fn mutex_trylock(tid: u32, m: &Mutex) -> Result<(), Errno> {
+    let owner = tid.wrapping_add(1);
+    if m.kind == MUTEX_RECURSIVE && m.owner.load(Ordering::Acquire) == owner {
+        return recurse(m);
+    }
     if m.lock
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
-        m.owner.store(tid.wrapping_add(1), Ordering::Release);
+        m.owner.store(owner, Ordering::Release);
+        m.count.store(1, Ordering::Relaxed);
         return Ok(());
     }
     Err(Errno::Busy)
@@ -493,6 +524,14 @@ pub fn mutex_unlock(f: &dyn RawFutex, tid: u32, bucket: u64, m: &Mutex) -> Resul
     if m.lock.load(Ordering::Relaxed) == 0 || m.owner.load(Ordering::Acquire) != tid.wrapping_add(1) {
         return Err(Errno::Perm); // not ours: EPERM, the honest word
     }
+    if m.kind == MUTEX_RECURSIVE {
+        let n = m.count.load(Ordering::Relaxed);
+        if n > 1 {
+            m.count.store(n - 1, Ordering::Relaxed);
+            return Ok(());
+        }
+    }
+    m.count.store(0, Ordering::Relaxed);
     m.owner.store(0, Ordering::Relaxed);
     if m.lock.swap(0, Ordering::Release) == 2 {
         let _ = f.wake(bucket, 1);
@@ -795,16 +834,30 @@ mod tests {
         mutex_init(m, MUTEX_ERRORCHECK).unwrap();
         let bucket = (lock_addr(m) >> 12) as u64;
         mutex_lock(&p, tid, bucket, m).unwrap();
-        assert_eq!(mutex_lock(&p, tid, bucket, m), Err(Errno::InVal), "errorcheck: self-lock");
+        assert_eq!(mutex_lock(&p, tid, bucket, m), Err(Errno::DeadLk), "errorcheck: self-lock");
         assert_eq!(mutex_trylock(tid, m), Err(Errno::Busy));
         mutex_unlock(&p, tid, bucket, m).unwrap();
         assert_eq!(mutex_unlock(&p, tid, bucket, m), Err(Errno::Perm));
         assert!(mutex_trylock(tid, m).is_ok());
         mutex_unlock(&p, tid, bucket, m).unwrap();
-        // The kinds row: recursive refuses.
+        // Recursive: the owner takes it again (lock and trylock), each
+        // unlock gives one hold back, the last one frees it.
         let mut r = core::mem::MaybeUninit::<Mutex>::zeroed();
         let r = unsafe { r.assume_init_mut() };
-        assert_eq!(mutex_init(r, MUTEX_RECURSIVE), Err(Errno::NoSys));
+        mutex_init(r, MUTEX_RECURSIVE).unwrap();
+        let rb = (lock_addr(r) >> 12) as u64;
+        mutex_lock(&p, tid, rb, r).unwrap();
+        mutex_lock(&p, tid, rb, r).unwrap();
+        mutex_trylock(tid, r).unwrap();
+        assert_eq!(r.count.load(Ordering::Relaxed), 3);
+        mutex_unlock(&p, tid, rb, r).unwrap();
+        mutex_unlock(&p, tid, rb, r).unwrap();
+        assert_ne!(r.lock.load(Ordering::Relaxed), 0, "still held once");
+        assert_eq!(mutex_trylock(tid + 1, r), Err(Errno::Busy), "another thread waits");
+        mutex_unlock(&p, tid, rb, r).unwrap();
+        assert_eq!(r.lock.load(Ordering::Relaxed), 0);
+        assert_eq!(mutex_unlock(&p, tid, rb, r), Err(Errno::Perm));
+        assert_eq!(mutex_init(r, 7), Err(Errno::InVal));
     }
 
     /// The cond/once state machines: the sequence bumps, the broadcast
@@ -868,6 +921,7 @@ mod tests {
             owner: AtomicU32::new(0),
             kind: 0,
             waiters: AtomicU32::new(0),
+            count: AtomicU32::new(0),
         };
         assert_eq!(lock_addr(&m), &m.lock as *const AtomicU32 as usize);
     }

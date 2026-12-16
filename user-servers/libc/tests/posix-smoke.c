@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <nomad.h>
 #include <poll.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -510,6 +511,96 @@ static int check_border(void) {
   return bad;
 }
 
+/* ROADMAP B.4 step 5: C threads through pthread.h. Four threads at once
+ * take a shared mutex, write into one pipe and open and read files
+ * through libposix (the state's lock under contention); once, keys, a
+ * recursive mutex and a condition wait. */
+#define THREADS 4
+#define ROUNDS 200
+static pthread_mutex_t counter_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t counter_moved = PTHREAD_COND_INITIALIZER;
+static pthread_once_t once_word = PTHREAD_ONCE_INIT;
+static pthread_key_t own_key;
+static volatile int counter, once_runs, file_errors, key_errors;
+static int pipe_ends[2];
+
+static void once_init(void) { once_runs++; }
+
+static void *worker(void *arg) {
+  uintptr_t me = (uintptr_t)arg;
+  pthread_once(&once_word, once_init);
+  if (pthread_setspecific(own_key, (void *)(me + 1)) != 0)
+    key_errors++;
+  for (int i = 0; i < ROUNDS; i++) {
+    pthread_mutex_lock(&counter_lock);
+    counter++;
+    pthread_cond_signal(&counter_moved);
+    pthread_mutex_unlock(&counter_lock);
+    char byte = (char)('a' + me);
+    if (write(pipe_ends[1], &byte, 1) != 1)
+      __atomic_fetch_add(&file_errors, 1, __ATOMIC_RELAXED);
+    if (i % 20 == 0) {
+      int fd = open("/system/bin/posix-smoke", O_RDONLY);
+      char head[4];
+      if (fd < 0 || read(fd, head, 4) != 4 || head[1] != 'E' || close(fd) != 0)
+        __atomic_fetch_add(&file_errors, 1, __ATOMIC_RELAXED);
+    }
+  }
+  if ((uintptr_t)pthread_getspecific(own_key) != me + 1)
+    key_errors++;
+  return (void *)(me * 10);
+}
+
+static int check_threads(void) {
+  int bad = 0;
+  pthread_t t[THREADS];
+  CHECK(pipe(pipe_ends) == 0);
+  CHECK(pthread_key_create(&own_key, 0) == 0);
+  for (uintptr_t i = 0; i < THREADS; i++)
+    CHECK(pthread_create(&t[i], 0, worker, (void *)i) == 0);
+  /* The condition: wait until every round counted. */
+  pthread_mutex_lock(&counter_lock);
+  while (counter < THREADS * ROUNDS)
+    pthread_cond_wait(&counter_moved, &counter_lock);
+  pthread_mutex_unlock(&counter_lock);
+  for (uintptr_t i = 0; i < THREADS; i++) {
+    void *r = 0;
+    CHECK(pthread_join(t[i], &r) == 0 && (uintptr_t)r == i * 10);
+  }
+  char buf[THREADS * ROUNDS];
+  size_t got = 0;
+  while (got < sizeof(buf)) {
+    ssize_t n = read(pipe_ends[0], buf + got, sizeof(buf) - got);
+    if (n <= 0)
+      break;
+    got += (size_t)n;
+  }
+  int per[THREADS] = {0};
+  for (size_t i = 0; i < got; i++)
+    if (buf[i] >= 'a' && buf[i] < 'a' + THREADS)
+      per[buf[i] - 'a']++;
+  CHECK(got == sizeof(buf));
+  for (int i = 0; i < THREADS; i++)
+    CHECK(per[i] == ROUNDS);
+  CHECK(counter == THREADS * ROUNDS && once_runs == 1 && file_errors == 0 && key_errors == 0);
+  close(pipe_ends[0]);
+  close(pipe_ends[1]);
+
+  pthread_mutexattr_t ma;
+  pthread_mutex_t rec;
+  CHECK(pthread_mutexattr_init(&ma) == 0 && pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE) == 0);
+  CHECK(pthread_mutex_init(&rec, &ma) == 0);
+  CHECK(pthread_mutex_lock(&rec) == 0 && pthread_mutex_lock(&rec) == 0 && pthread_mutex_trylock(&rec) == 0);
+  CHECK(pthread_mutex_unlock(&rec) == 0 && pthread_mutex_unlock(&rec) == 0 && pthread_mutex_unlock(&rec) == 0);
+  CHECK(pthread_mutex_unlock(&rec) == EPERM);
+  pthread_mutex_t ec;
+  CHECK(pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_ERRORCHECK) == 0 && pthread_mutex_init(&ec, &ma) == 0);
+  CHECK(pthread_mutex_lock(&ec) == 0 && pthread_mutex_lock(&ec) == EDEADLK && pthread_mutex_unlock(&ec) == 0);
+  if (!bad)
+    puts("posix-smoke: threads ok");
+  return bad;
+}
+
 extern int posix_spawn(int64_t *pid, const char *path, char *const argv[], char *const envp[],
                        const void *actions, unsigned long n_actions);
 
@@ -692,6 +783,7 @@ int main(void) {
   failures += check_file_kinds();
   failures += check_waits();
   failures += check_border();
+  failures += check_threads();
   failures += check_child_launch();
   failures += check_thread_stack();
   failures += check_upcall_return();

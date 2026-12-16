@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -670,3 +671,146 @@ int closedir(DIR *dir) {
     free(dir);
     return close(fd);
 }
+
+/* -- POSIX threads (ROADMAP B.4 step 5) ----------------------------------
+ * The posix_pthread_* exports answer -1 and set libposix's errno; POSIX
+ * wants the error number back and errno untouched. */
+int posix_pthread_attr_init(pthread_attr_t *attr);
+int posix_pthread_attr_setstacksize(pthread_attr_t *attr, size_t size);
+size_t posix_pthread_attr_getstacksize(const pthread_attr_t *attr);
+int posix_pthread_attr_setdetachstate(pthread_attr_t *attr, int state);
+int posix_pthread_create(const pthread_attr_t *attr, uintptr_t (*start)(uintptr_t), uintptr_t arg,
+                         uint64_t *out);
+int posix_pthread_join(uint64_t thread, uintptr_t *result);
+int posix_pthread_detach(uint64_t thread);
+uint64_t posix_pthread_self(void);
+int posix_pthread_equal(uint64_t a, uint64_t b);
+_Noreturn void posix_pthread_exit(uintptr_t result);
+int posix_pthread_mutex_init(pthread_mutex_t *mutex, int kind);
+int posix_pthread_mutex_lock(pthread_mutex_t *mutex);
+int posix_pthread_mutex_trylock(pthread_mutex_t *mutex);
+int posix_pthread_mutex_unlock(pthread_mutex_t *mutex);
+int posix_pthread_cond_init(pthread_cond_t *cond);
+int posix_pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex);
+int posix_pthread_cond_signal(pthread_cond_t *cond);
+int posix_pthread_cond_broadcast(pthread_cond_t *cond);
+int posix_pthread_once(pthread_once_t *once, void (*init)(void));
+int posix_pthread_key_create(size_t *key, void (*destructor)(void *));
+int posix_pthread_key_delete(size_t key);
+int posix_pthread_setspecific(size_t key, uintptr_t value);
+uintptr_t posix_pthread_getspecific(size_t key);
+
+static int pthread_answer(int r) {
+    if (r >= 0)
+        return 0;
+    int saved = errno, e = posix_errno();
+    errno = saved;
+    return e ? e : EINVAL;
+}
+
+int pthread_attr_init(pthread_attr_t *attr) { return pthread_answer(posix_pthread_attr_init(attr)); }
+int pthread_attr_destroy(pthread_attr_t *attr) {
+    (void)attr;
+    return 0;
+}
+int pthread_attr_setstacksize(pthread_attr_t *attr, size_t size) {
+    return pthread_answer(posix_pthread_attr_setstacksize(attr, size));
+}
+int pthread_attr_getstacksize(const pthread_attr_t *attr, size_t *size) {
+    if (!attr || !size)
+        return EINVAL;
+    *size = posix_pthread_attr_getstacksize(attr);
+    return 0;
+}
+int pthread_attr_setdetachstate(pthread_attr_t *attr, int state) {
+    return pthread_answer(posix_pthread_attr_setdetachstate(attr, state));
+}
+int pthread_attr_getdetachstate(const pthread_attr_t *attr, int *state) {
+    if (!attr || !state)
+        return EINVAL;
+    *state = attr->__detached;
+    return 0;
+}
+
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
+    /* void *(*)(void *) and uintptr_t (*)(uintptr_t) pass and return one
+     * register word the same way. */
+    return pthread_answer(
+        posix_pthread_create(attr, (uintptr_t (*)(uintptr_t))(void *)start, (uintptr_t)arg, thread));
+}
+int pthread_join(pthread_t thread, void **result) {
+    uintptr_t r = 0;
+    int e = pthread_answer(posix_pthread_join(thread, &r));
+    if (!e && result)
+        *result = (void *)r;
+    return e;
+}
+int pthread_detach(pthread_t thread) { return pthread_answer(posix_pthread_detach(thread)); }
+pthread_t pthread_self(void) { return posix_pthread_self(); }
+int pthread_equal(pthread_t a, pthread_t b) { return posix_pthread_equal(a, b); }
+_Noreturn void pthread_exit(void *result) { posix_pthread_exit((uintptr_t)result); }
+
+int pthread_mutexattr_init(pthread_mutexattr_t *attr) {
+    if (!attr)
+        return EINVAL;
+    attr->__kind = PTHREAD_MUTEX_DEFAULT;
+    return 0;
+}
+int pthread_mutexattr_destroy(pthread_mutexattr_t *attr) {
+    (void)attr;
+    return 0;
+}
+int pthread_mutexattr_settype(pthread_mutexattr_t *attr, int kind) {
+    if (!attr || kind < PTHREAD_MUTEX_NORMAL || kind > PTHREAD_MUTEX_RECURSIVE)
+        return EINVAL;
+    attr->__kind = kind;
+    return 0;
+}
+int pthread_mutexattr_gettype(const pthread_mutexattr_t *attr, int *kind) {
+    if (!attr || !kind)
+        return EINVAL;
+    *kind = attr->__kind;
+    return 0;
+}
+int pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *attr) {
+    return pthread_answer(posix_pthread_mutex_init(mutex, attr ? attr->__kind : PTHREAD_MUTEX_DEFAULT));
+}
+int pthread_mutex_destroy(pthread_mutex_t *mutex) { return mutex && mutex->__lock ? EBUSY : 0; }
+int pthread_mutex_lock(pthread_mutex_t *mutex) { return pthread_answer(posix_pthread_mutex_lock(mutex)); }
+int pthread_mutex_trylock(pthread_mutex_t *mutex) { return pthread_answer(posix_pthread_mutex_trylock(mutex)); }
+int pthread_mutex_unlock(pthread_mutex_t *mutex) { return pthread_answer(posix_pthread_mutex_unlock(mutex)); }
+
+int pthread_condattr_init(pthread_condattr_t *attr) {
+    if (!attr)
+        return EINVAL;
+    attr->__unused = 0;
+    return 0;
+}
+int pthread_condattr_destroy(pthread_condattr_t *attr) {
+    (void)attr;
+    return 0;
+}
+int pthread_cond_init(pthread_cond_t *cond, const pthread_condattr_t *attr) {
+    (void)attr;
+    return pthread_answer(posix_pthread_cond_init(cond));
+}
+int pthread_cond_destroy(pthread_cond_t *cond) { return cond && cond->__waiters ? EBUSY : 0; }
+int pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex) {
+    return pthread_answer(posix_pthread_cond_wait(cond, mutex));
+}
+int pthread_cond_signal(pthread_cond_t *cond) { return pthread_answer(posix_pthread_cond_signal(cond)); }
+int pthread_cond_broadcast(pthread_cond_t *cond) { return pthread_answer(posix_pthread_cond_broadcast(cond)); }
+
+int pthread_once(pthread_once_t *once, void (*init)(void)) { return pthread_answer(posix_pthread_once(once, init)); }
+int pthread_key_create(pthread_key_t *key, void (*destructor)(void *)) {
+    size_t k = 0;
+    int e = pthread_answer(posix_pthread_key_create(&k, destructor));
+    if (!e)
+        *key = (pthread_key_t)k;
+    return e;
+}
+int pthread_key_delete(pthread_key_t key) { return pthread_answer(posix_pthread_key_delete(key)); }
+int pthread_setspecific(pthread_key_t key, const void *value) {
+    return pthread_answer(posix_pthread_setspecific(key, (uintptr_t)value));
+}
+void *pthread_getspecific(pthread_key_t key) { return (void *)posix_pthread_getspecific(key); }
