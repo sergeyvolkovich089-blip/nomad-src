@@ -690,7 +690,7 @@ pub fn launch<S: LaunchSeam>(
             exit: None,
             name: crate::registry::app_name(blob),
             fs_session: app_fs_session,
-            app_pool,
+            app_pool, ..Default::default()
         },
         launcher_proc,
     })

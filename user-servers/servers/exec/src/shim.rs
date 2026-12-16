@@ -161,7 +161,11 @@ pub fn on_delivery<S: LaunchSeam>(
             // Only a row of ours is a death the watchers may hear (a
             // foreign badge is nobody's word).
             let row = world.registry.by_pid(brand);
-            if row.is_some() {
+            // v10: a row the manager already ended (a kill, a default
+            // action) keeps the word it was ended with — the task's own
+            // later death word is the same death, not a second one.
+            let ended = row.is_some_and(|a| a.exit.is_some());
+            if row.is_some() && !ended {
                 world.watches.on_death(brand, data[1]);
             }
             // The first death releases what the manager held for the
@@ -177,7 +181,9 @@ pub fn on_delivery<S: LaunchSeam>(
                     seam.pool_drop(app.app_pool);
                 }
             }
-            let _ = world.registry.set_exit(brand, data[1]);
+            if !ended {
+                let _ = world.registry.set_exit(brand, data[1]);
+            }
             wake_waiters(world, seam, brand);
         }
         _ => {}
@@ -364,7 +370,7 @@ mod tests {
         for (pid, id) in [(7, 42), (8, 0), (9, 43), (10, 42)] {
             apps.add(App { brand: 12, pid, task_id: pid, proc_cap: pid, auth_session: id,
                            service: 99, granted_mask: 0, exit: None, name: [0; 16],
-                           fs_session: 0, app_pool: 0 }).unwrap();
+                           fs_session: 0, app_pool: 0, ..Default::default() }).unwrap();
         }
         let mut world = LoopWorld {
             registry: &mut apps, pending: &mut ArgvStore::new(), waits: &mut PendingWaits::new(),
@@ -397,7 +403,7 @@ mod tests {
             exit: None,
             name: [0; 16],
             fs_session: 0,
-            app_pool: 0,
+            app_pool: 0, ..Default::default()
         })
         .unwrap();
         let mut pending = ArgvStore::new();
@@ -454,7 +460,7 @@ mod tests {
             exit: None,
             name: [0; 16],
             fs_session: 0,
-            app_pool: 0,
+            app_pool: 0, ..Default::default()
         })
         .unwrap();
         let mut pending = ArgvStore::new();
@@ -479,7 +485,7 @@ mod tests {
     #[test]
     fn a_keeper_death_fans_out_to_the_watchers_and_a_suppressed_one_does_not() {
         let mut apps = Apps::new();
-        apps.add(App { brand: 0xAA, pid: 9, service: 0x90, task_id: 0x91, proc_cap: 0x92, auth_session: 0, granted_mask: 1, exit: None, name: [0; 16], fs_session: 0, app_pool: 0 })
+        apps.add(App { brand: 0xAA, pid: 9, service: 0x90, task_id: 0x91, proc_cap: 0x92, auth_session: 0, granted_mask: 1, exit: None, name: [0; 16], fs_session: 0, app_pool: 0, ..Default::default() })
             .unwrap();
         let mut pending = ArgvStore::new();
         let mut waits = PendingWaits::new();

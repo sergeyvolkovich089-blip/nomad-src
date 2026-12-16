@@ -520,7 +520,7 @@ fn the_kill_words() {
     let kid = spawn(&mut w);
     assert!(w.state.kill(kid as i64, 0).is_ok()); // the probe
     assert!(w.state.kill(kid as i64, SIGKILL).is_ok()); // the lever
-    assert_eq!(w.state.kill(-1, 0), Err(Errno::InVal)); // no process groups
+    assert_eq!(w.state.kill(-1, 0), Err(Errno::Srch)); // groups: no manager here, nobody to reach
     assert_eq!(w.state.kill(kid as i64, -1), Err(Errno::InVal)); // a bad signal word
     // The self-KILL word exits through the task plane — never here
     // (the battery never arms it: the fake's exit is unreachable).

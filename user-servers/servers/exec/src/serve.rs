@@ -144,6 +144,21 @@ impl Default for PendingWaits {
 /// (the pid the NEXT launch of this brand displaces — the exec
 /// relay's word). A launch attempt consumes both (a failed launch
 /// re-sends — the honest word, never a stale blob riding twice).
+/// The v10 launch attributes ([`permabi::PM_OP_LAUNCH_ATTR`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchAttrs {
+    /// Ignored (low 32 bits) and blocked (high 32) events.
+    pub signals: Option<u64>,
+    /// The child's group (0 — its own pid).
+    pub pgroup: Option<u64>,
+    /// The child starts its own session.
+    pub setsid: bool,
+}
+
+impl LaunchAttrs {
+    pub const NONE: Self = Self { signals: None, pgroup: None, setsid: false };
+}
+
 pub struct ArgvStore {
     /// The claiming brand (the blob's owner — `0` when empty).
     brand: u64,
@@ -151,6 +166,8 @@ pub struct ArgvStore {
     displace: Option<u64>,
     /// `NARROW`: the rights the next launch withholds.
     withhold: u64,
+    /// `LAUNCH_ATTR` (v10): the next launch's group words.
+    attrs: LaunchAttrs,
     /// The blob bytes.
     blob: [u8; PM_ARGV_MAX],
     /// The blob's live length.
@@ -163,6 +180,7 @@ impl ArgvStore {
             brand: 0,
             displace: None,
             withhold: 0,
+            attrs: LaunchAttrs::NONE,
             blob: [0; PM_ARGV_MAX],
             len: 0,
         }
@@ -207,9 +225,25 @@ impl ArgvStore {
         true
     }
 
+    /// `LAUNCH_ATTR`: one attribute of the next launch of `brand`.
+    /// `false` — another brand's launch is pending, or no such attribute.
+    pub fn attr(&mut self, brand: u64, kind: u64, value: u64) -> bool {
+        if !matches!(kind, permabi::PM_ATTR_SIGNALS | permabi::PM_ATTR_PGROUP | permabi::PM_ATTR_SETSID)
+            || !self.claim(brand)
+        {
+            return false;
+        }
+        match kind {
+            permabi::PM_ATTR_SIGNALS => self.attrs.signals = Some(value),
+            permabi::PM_ATTR_PGROUP => self.attrs.pgroup = Some(value),
+            _ => self.attrs.setsid = true,
+        }
+        true
+    }
+
     /// The store is `brand`'s: empty, or already its own.
     fn claim(&mut self, brand: u64) -> bool {
-        if self.len == 0 && self.displace.is_none() && self.withhold == 0 {
+        if self.len == 0 && self.displace.is_none() && self.withhold == 0 && self.attrs == LaunchAttrs::NONE {
             self.brand = brand;
         }
         self.brand == brand
@@ -220,18 +254,25 @@ impl ArgvStore {
     /// armed respawn. The store resets: a launch attempt, success or
     /// refusal, consumes everything.
     pub fn consume(&mut self, brand: u64) -> ([u8; PM_ARGV_MAX], usize, Option<u64>, u64) {
+        let (blob, len, displace, withhold, _) = self.consume_all(brand);
+        (blob, len, displace, withhold)
+    }
+
+    /// [`Self::consume`] with the v10 launch attributes.
+    pub fn consume_all(&mut self, brand: u64) -> ([u8; PM_ARGV_MAX], usize, Option<u64>, u64, LaunchAttrs) {
         let mine = self.brand == brand;
         let blob = self.blob;
-        let (len, displace, withhold) = (self.len, self.displace, self.withhold);
+        let (len, displace, withhold, attrs) = (self.len, self.displace, self.withhold, self.attrs);
         if !mine {
             // Another brand's pending words are not this launch's: a
             // launch never takes a stranger's argv, respawn or narrowing.
-            return ([0; PM_ARGV_MAX], 0, None, 0);
+            return ([0; PM_ARGV_MAX], 0, None, 0, LaunchAttrs::NONE);
         }
         self.len = 0;
         self.displace = None;
         self.withhold = 0;
-        (blob, len, displace, withhold)
+        self.attrs = LaunchAttrs::NONE;
+        (blob, len, displace, withhold, attrs)
     }
 
     /// The pending length (the progress word an `ARGV` reply answers).
@@ -268,6 +309,119 @@ pub struct Perm<'a> {
     /// (the loader split's own word: the signature check lives in
     /// SRV.Perm now, the consult is the seam).
     pub gate: &'a dyn permgate::GateOracle,
+}
+
+/// The caller's own row (v10): a registered app calls with its pid as
+/// its badge.
+fn caller_row(registry: &Apps, brand: u64) -> Option<App> {
+    registry.by_pid(brand).filter(|a| a.pid == brand)
+}
+
+/// Whether the caller reaches `t` for the group calls (v10). An app
+/// reaches its realm ([`permabi::pm_same_realm`]); a launcher that is
+/// no app (a console, a login) reaches what it launched and the POSIX
+/// sessions those started — the console's Ctrl+C to its shell's jobs.
+fn reaches(registry: &Apps, brand: u64, me: Option<App>, t: &App) -> bool {
+    match me {
+        Some(me) => {
+            t.pid == me.pid || permabi::pm_same_realm(me.auth_session, me.sid, t.auth_session, t.sid)
+        }
+        None => t.brand == brand || registry.by_pid(t.sid).is_some_and(|leader| leader.brand == brand),
+    }
+}
+
+/// Ends a living row as killed (v10): the task and its levers go, the
+/// row stays a zombie with `word` for its WAIT, the watchers and the
+/// parked waiters hear it.
+fn end_row<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, word: u64) -> Result<(), u64> {
+    seam.task_destroy(app.proc_cap)?;
+    let _ = seam.cap_drop(app.service);
+    if app.fs_session != 0 {
+        seam.fs_end_session(app.fs_session);
+    }
+    if app.app_pool != 0 {
+        seam.pool_drop(app.app_pool);
+    }
+    state.registry.set_exit(app.pid, word);
+    state.watches.on_death(app.pid, word);
+    for (wake, badge) in state.waits.wakees_of(app.pid) {
+        let _ = seam.wake(wake, badge);
+        state.waits.retire(wake);
+        let _ = seam.cap_drop(wake);
+    }
+    Ok(())
+}
+
+/// One event to one living row (v10). `SIGKILL` ends it. A program
+/// whose runtime reads its door gets the word there; one without a
+/// runtime (a native program, or an image that has not started its
+/// runtime yet) gets the default action from the manager: an event it
+/// was started ignoring drops, a blocked one waits on the door, a
+/// terminating one ends it as killed by the event, the rest drop.
+fn deliver<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, sig: u64) -> Result<(), (u64, u64)> {
+    if app.exit.is_some() {
+        return Err((PM_E_NO_TASK, app.pid));
+    }
+    if sig == 0 {
+        return Ok(());
+    }
+    if sig == permabi::PM_EV_KILL {
+        return end_row(state, seam, app, KILL_WORD).map_err(|d| (PM_E_NO_TASK, d));
+    }
+    if app.runtime == 0 {
+        let bit = if sig <= 32 { 1u32 << (sig - 1) } else { 0 };
+        if app.ignored & bit != 0 {
+            return Ok(());
+        }
+        if app.blocked & bit == 0 {
+            return match permabi::pm_default(sig) {
+                permabi::PmDefault::Terminate => {
+                    let word = permabi::PM_DEATH_EXIT | permabi::PM_EXIT_SIGNALED | sig;
+                    end_row(state, seam, app, word).map_err(|d| (PM_E_NO_TASK, d))
+                }
+                permabi::PmDefault::Nothing => Ok(()),
+            };
+        }
+    }
+    match seam.door_send(app.service, PM_SIGNAL_MARK | sig) {
+        Ok(()) => {
+            seam.doorbell(app.proc_cap);
+            Ok(())
+        }
+        // The door is full of undrained signals: ring again, and say
+        // this one was not queued.
+        Err(PM_E_RESOURCES) => {
+            seam.doorbell(app.proc_cap);
+            Err((PM_E_RESOURCES, 0))
+        }
+        Err(detail) => Err((PM_E_NO_TASK, detail)),
+    }
+}
+
+/// `SETPGID` (v10) under POSIX's rules; `Ok` — the group.
+fn setpgid(registry: &mut Apps, me: App, pid: u64, group: u64) -> Result<u64, u64> {
+    let pid = if pid == 0 { me.pid } else { pid };
+    let t = registry
+        .by_pid(pid)
+        .filter(|t| t.exit.is_none() && (t.pid == me.pid || t.brand == me.pid))
+        .ok_or(PM_E_NO_TASK)?;
+    if t.pid != me.pid {
+        if t.sid != me.sid {
+            return Err(permabi::PM_E_NO_AUTHORITY);
+        }
+        if t.execd {
+            return Err(permabi::PM_E_EXECD);
+        }
+    }
+    if t.pid == t.sid {
+        return Err(permabi::PM_E_NO_AUTHORITY); // a session leader stays
+    }
+    let group = if group == 0 { t.pid } else { group };
+    if group != t.pid && !registry.all().any(|a| a.pgid == group && a.sid == me.sid) {
+        return Err(permabi::PM_E_NO_AUTHORITY);
+    }
+    registry.update(t.pid, |a| a.pgid = group);
+    Ok(group)
 }
 
 /// Serves one request. `brand` is the delivered CALL's word (the
@@ -325,7 +479,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
         PM_OP_LAUNCH | permabi::PM_OP_LAUNCH_TERMINAL | permabi::PM_OP_LAUNCH_PAD => {
             // The conveyor consumes whole: the blob and the armed
             // respawn word, success or refusal (a retry re-sends).
-            let (blob, blob_len, displace, withhold) = state.pending.consume(brand);
+            let (blob, blob_len, displace, withhold, attrs) = state.pending.consume_all(brand);
             // A program launching a program (B.3): the caller is a
             // registered app (its PM badge IS its pid). A void `fs` and
             // purse take its own FS session and pool, so the child runs
@@ -351,6 +505,20 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     req.caps[1] = p.app_pool;
                 }
                 limits.ceiling = p.granted_mask;
+            }
+            // v10: the group and session the child starts in — its
+            // launcher's, unless the attributes say otherwise; a launcher
+            // that is no app starts a session. A group named must be
+            // one of the launcher's session; checked before the launch.
+            if attrs.setsid && attrs.pgroup.is_some() {
+                return Reply::err(req.tag, PM_E_ARGS);
+            }
+            let inherited = parent.map(|p| (p.pgid, p.sid));
+            if let Some(g) = attrs.pgroup.filter(|g| *g != 0) {
+                let ok = inherited.is_some_and(|(_, sid)| state.registry.all().any(|a| a.pgid == g && a.sid == sid));
+                if !ok {
+                    return Reply::err_detail(req.tag, permabi::PM_E_NO_AUTHORITY, g);
+                }
             }
             // The respawn's standing row (the authority word the
             // dispatcher re-checks at the arm, re-checked here: the
@@ -389,7 +557,24 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 state.gate,
                 limits,
             ) {
-                Ok(launched) => launched,
+                Ok(mut launched) => {
+                    let (pgid, sid) = match (attrs.setsid, attrs.pgroup, inherited) {
+                        (false, Some(0), Some((_, sid))) => (pid, sid),
+                        (false, Some(g), Some((_, sid))) => (g, sid),
+                        (false, None, Some(both)) => both,
+                        _ => (pid, pid),
+                    };
+                    let signals = attrs.signals.unwrap_or(0);
+                    launched.app.pgid = pgid;
+                    launched.app.sid = sid;
+                    launched.app.ignored = signals as u32;
+                    launched.app.blocked = (signals >> 32) as u32;
+                    // Without fork every child is a new image: POSIX's
+                    // "has exec'd" — the launcher sets its group through
+                    // the attributes, not `setpgid`.
+                    launched.app.execd = true;
+                    launched
+                }
                 Err((code, detail)) => {
                     // A refused respawn: the row keeps running — the
                     // bind's suppression must come OFF (the old ctx's
@@ -467,28 +652,11 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
         }
 
         PM_OP_KILL => match state.registry.resolve(brand, req.arg) {
-            Some(app) if app.exit.is_none() => match seam.task_destroy(app.proc_cap) {
-                Ok(()) => {
-                    state.registry.remove_by_pid(app.pid);
-                    let _ = seam.cap_drop(app.service);
-                    if app.fs_session != 0 {
-                        seam.fs_end_session(app.fs_session);
-                    }
-                    if app.app_pool != 0 {
-                        seam.pool_drop(app.app_pool);
-                    }
-                    state.watches.on_death(app.pid, KILL_WORD);
-                    // The parked waiters of the killed pid wake (the
-                    // row never zombies — the death word died with the
-                    // lever; the waiter's re-poll answers NO_TASK, the
-                    // honest ECHILD word, never a stranded park).
-                    for (wake, badge) in state.waits.wakees_of(app.pid) {
-                        let _ = seam.wake(wake, badge);
-                        state.waits.retire(wake);
-                        let _ = seam.cap_drop(wake);
-                    }
-                    Reply::killed(req.tag)
-                }
+            // v10: the killed row stays a zombie with the kill word —
+            // the parent's WAIT reaps it as killed by SIGKILL (POSIX's
+            // `waitpid` after `kill`), the parked waiters wake to it.
+            Some(app) if app.exit.is_none() => match end_row(state, seam, app, KILL_WORD) {
+                Ok(()) => Reply::killed(req.tag),
                 Err(detail) => Reply::err_detail(req.tag, PM_E_NO_TASK, detail),
             },
             // A zombie (or no row at all): nothing to kill — the
@@ -500,16 +668,63 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
         },
 
+        PM_OP_SIGNAL if req.arg2 & permabi::PM_SIGNAL_GROUP != 0 => {
+            // v10: a group (0 — the caller's own; PM_GROUP_ALL — every
+            // process the caller reaches but itself). Members the caller
+            // does not reach are skipped; the count comes back.
+            let sig = req.arg2 & 0x7F;
+            let me = caller_row(state.registry, brand);
+            let group = match (req.arg, me) {
+                (0, Some(me)) => me.pgid,
+                (0, None) => return Reply::err(req.tag, PM_E_NO_TASK),
+                (g, _) => g,
+            };
+            let members: Vec<App> = state
+                .registry
+                .all()
+                .filter(|a| {
+                    if group == permabi::PM_GROUP_ALL {
+                        me.map_or(true, |me| a.pid != me.pid)
+                    } else {
+                        a.pgid == group
+                    }
+                })
+                .collect();
+            let (mut sent, mut denied, mut failed) = (0u64, 0u64, None);
+            for app in &members {
+                if !reaches(state.registry, brand, me, app) {
+                    denied += 1;
+                    continue;
+                }
+                if app.exit.is_some() {
+                    sent += 1; // a zombie member: nothing left to do
+                    continue;
+                }
+                match deliver(state, seam, *app, sig) {
+                    Ok(()) => sent += 1,
+                    Err(e) => failed = Some(e),
+                }
+            }
+            match (sent, denied, failed) {
+                (0, 0, None) => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
+                (0, _, Some((code, detail))) => Reply::err_detail(req.tag, code, detail),
+                (0, _, None) => Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY),
+                (n, _, _) => Reply::words(req.tag, n, 0),
+            }
+        }
+
         PM_OP_SIGNAL => {
             // The cross-process signal word (v3): the delivery is a
             // door word onto the target's OWN service channel — the
             // channel the pid names, the manager's own mint (the app's
             // libposix drains the door at its poll points and the
             // broker lands the signal). `sig == 0` is the existence
-            // probe; `SIGKILL` routes the destroy lever (the kill
-            // word's own shape); the registry is brand-scoped as ever
-            // (a session signals the apps it launched — the pid alone
-            // is not authority).
+            // probe; `SIGKILL` ends the row (a zombie with the kill
+            // word); a program whose runtime reads no events gets the
+            // event's default action from the manager (v10, see
+            // [`deliver`]). The registry is brand-scoped as ever (a
+            // session signals the apps it launched — the pid alone is
+            // not authority).
             //
             // v8 (2026-12-12): a conveyed proc reference in caps[0] IS
             // the authority — the cross-box word. CAP_SAME against each
@@ -537,45 +752,68 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             };
             match target {
                 Some(_app) if sig == 0 => Reply::killed(req.tag),
-                Some(app) if app.exit.is_some() => {
-                    // A zombie: nothing to signal — the row retires at
-                    // its WAIT (the kill word's own refusal).
-                    Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg)
-                }
-                Some(app) if sig == 9 => match seam.task_destroy(app.proc_cap) {
-                    Ok(()) => {
-                        state.registry.remove_by_pid(app.pid);
-                        let _ = seam.cap_drop(app.service);
-                        if app.fs_session != 0 {
-                            seam.fs_end_session(app.fs_session);
-                        }
-                        if app.app_pool != 0 {
-                            seam.pool_drop(app.app_pool);
-                        }
-                        state.watches.on_death(app.pid, KILL_WORD);
-                        for (wake, badge) in state.waits.wakees_of(app.pid) {
-                            let _ = seam.wake(wake, badge);
-                            state.waits.retire(wake);
-                            let _ = seam.cap_drop(wake);
-                        }
-                        Reply::killed(req.tag)
-                    }
-                    Err(detail) => Reply::err_detail(req.tag, PM_E_NO_TASK, detail),
-                },
-                Some(app) => match seam.door_send(app.service, PM_SIGNAL_MARK | sig) {
-                    Ok(()) => {
-                        seam.doorbell(app.proc_cap);
-                        Reply::killed(req.tag)
-                    }
-                    // The door is full of undrained signals: ring again,
-                    // and say this one was not queued.
-                    Err(PM_E_RESOURCES) => {
-                        seam.doorbell(app.proc_cap);
-                        Reply::err(req.tag, PM_E_RESOURCES)
-                    }
-                    Err(detail) => Reply::err_detail(req.tag, PM_E_NO_TASK, detail),
+                Some(app) => match deliver(state, seam, app, sig) {
+                    Ok(()) => Reply::killed(req.tag),
+                    Err((code, detail)) => Reply::err_detail(req.tag, code, detail),
                 },
                 None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
+            }
+        }
+
+        permabi::PM_OP_LAUNCH_ATTR => {
+            if state.pending.attr(brand, req.arg, req.arg2) {
+                Reply::words(req.tag, 0, 0)
+            } else {
+                Reply::err_detail(req.tag, PM_E_ARGS, req.arg)
+            }
+        }
+
+        permabi::PM_OP_RUNTIME => match caller_row(state.registry, brand) {
+            Some(me) if req.arg == permabi::PM_RUNTIME_POSIX => {
+                state.registry.update(me.pid, |a| a.runtime = req.arg);
+                Reply::words(req.tag, 0, 0)
+            }
+            Some(_) => Reply::err_detail(req.tag, PM_E_ARGS, req.arg),
+            None => Reply::err(req.tag, PM_E_NO_TASK),
+        },
+
+        permabi::PM_OP_SETPGID => {
+            let Some(me) = caller_row(state.registry, brand) else {
+                return Reply::err(req.tag, PM_E_NO_TASK);
+            };
+            match setpgid(state.registry, me, req.arg, req.arg2) {
+                Ok(group) => Reply::words(req.tag, group, 0),
+                Err(code) => Reply::err_detail(req.tag, code, req.arg),
+            }
+        }
+
+        permabi::PM_OP_SETSID => {
+            let Some(me) = caller_row(state.registry, brand) else {
+                return Reply::err(req.tag, PM_E_NO_TASK);
+            };
+            // A group leader may not: its group would straddle sessions.
+            if state.registry.all().any(|a| a.pgid == me.pid) {
+                return Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY);
+            }
+            state.registry.update(me.pid, |a| {
+                a.pgid = me.pid;
+                a.sid = me.pid;
+            });
+            Reply::words(req.tag, me.pid, 0)
+        }
+
+        permabi::PM_OP_GETPGID => {
+            let me = caller_row(state.registry, brand);
+            let pid = match (req.arg, me) {
+                (0, Some(me)) => me.pid,
+                (0, None) => return Reply::err(req.tag, PM_E_NO_TASK),
+                (pid, _) => pid,
+            };
+            match state.registry.by_pid(pid) {
+                Some(t) if me.map_or(false, |me| me.pid == t.pid) || reaches(state.registry, brand, me, &t) => {
+                    Reply::words(req.tag, if req.arg2 == 1 { t.sid } else { t.pgid }, 0)
+                }
+                _ => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
             }
         }
 
@@ -639,6 +877,53 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             // (a v2 server's "lives" word carries the plain zero — the
             // fallback poll cadence, never an unwakeable park).
             let _ = req.arg2 & PM_WAIT_FLAG_NOHANG;
+            // v10: a group's children (0 — the caller's own group). Only
+            // the manager knows who is in a group: a child may have
+            // moved itself.
+            if req.arg2 & permabi::PM_WAIT_FLAG_GROUP != 0 {
+                let group = match (req.arg, caller_row(state.registry, brand)) {
+                    (0, Some(me)) => me.pgid,
+                    (0, None) => return Reply::err(req.tag, PM_E_NO_TASK),
+                    (g, _) => g,
+                };
+                let in_group = |a: &App| a.brand == brand && a.pgid == group && a.pid != brand;
+                let first = state.registry.all().find(in_group);
+                let zombie = state.registry.all().find(|a| in_group(a) && a.exit.is_some());
+                if let Some(app) = zombie {
+                    if req.arg2 & permabi::PM_WAIT_FLAG_KEEP == 0 {
+                        state.registry.remove_by_pid(app.pid);
+                    }
+                    if req.caps[0] != VOID_CAP {
+                        let _ = seam.cap_drop(req.caps[0]);
+                    }
+                    return Reply::waited(req.tag, app.pid, app.exit.unwrap_or(0));
+                }
+                if first.is_none() {
+                    if req.caps[0] != VOID_CAP {
+                        let _ = seam.cap_drop(req.caps[0]);
+                    }
+                    return Reply::err_detail(req.tag, PM_E_NO_TASK, group);
+                }
+                // Children of the group live: park on any child's death.
+                if req.arg2 & PM_WAIT_FLAG_PARK != 0 && req.caps[0] != VOID_CAP {
+                    return match state.waits.register(brand, 0, req.caps[0]) {
+                        Ok(old) => {
+                            if let Some(old) = old {
+                                let _ = seam.cap_drop(old);
+                            }
+                            Reply::waited(req.tag, 0, PM_WAIT_PARKED)
+                        }
+                        Err(()) => {
+                            let _ = seam.cap_drop(req.caps[0]);
+                            Reply::waited(req.tag, 0, 0)
+                        }
+                    };
+                }
+                if req.caps[0] != VOID_CAP {
+                    let _ = seam.cap_drop(req.caps[0]);
+                }
+                return Reply::waited(req.tag, 0, 0);
+            }
             let target: Option<App> = if req.arg == 0 {
                 state.registry.first_zombie(brand)
             } else {
@@ -650,11 +935,15 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             match target {
                 Some(app) => {
                     let word = app.exit.unwrap_or(0);
-                    state.registry.remove_by_pid(app.pid);
+                    if req.arg2 & permabi::PM_WAIT_FLAG_KEEP == 0 {
+                        state.registry.remove_by_pid(app.pid);
+                    }
                     if req.caps[0] != VOID_CAP {
                         let _ = seam.cap_drop(req.caps[0]); // no park to arm
                     }
-                    Reply::waited(req.tag, 1, word)
+                    // v10: an any-child wait answers the pid it reaped
+                    // (a named one keeps the plain 1).
+                    Reply::waited(req.tag, if req.arg == 0 { app.pid } else { 1 }, word)
                 }
                 None if req.arg != 0 && state.registry.resolve(brand, req.arg).is_none() => {
                     // Not ours to wait on (or never was).
@@ -1675,7 +1964,8 @@ mod tests {
         let reply = serve(&mut perm, &mut seam, wait, 0xAA);
         assert_eq!(reply.status, PM_E_NO_TASK);
         // KILL from the foreign brand refuses; from the launcher it
-        // destroys, unregisters, answers.
+        // destroys and answers; the row stays a zombie with the kill
+        // word for the launcher's WAIT (v10).
         let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
         let pid2 = reply.word0;
         let kill = Request {
@@ -1689,8 +1979,9 @@ mod tests {
         assert_eq!(reply.status, PM_E_NO_TASK);
         let reply = serve(&mut perm, &mut seam, kill, 0xAA);
         assert_eq!(reply.status, PM_OK);
-        assert!(perm.registry.is_empty(), "the kill unregistered the app");
-        // The dead pid answers for the launcher too.
+        assert_eq!(perm.registry.by_pid(pid2).map(|a| a.exit), Some(Some(KILL_WORD)));
+        // The dead pid answers dead for the launcher, then its WAIT
+        // reaps the kill word and the pid is gone.
         let status = Request {
             opcode: PM_OP_STATUS,
             tag: 2,
@@ -1698,6 +1989,10 @@ mod tests {
             arg2: 0,
             caps: [permabi::VOID_CAP; 4],
         };
+        let reply = serve(&mut perm, &mut seam, status, 0xAA);
+        assert_eq!((reply.status, reply.word0), (PM_OK, 0));
+        let wait2 = Request { opcode: PM_OP_WAIT, tag: 4, arg: pid2, arg2: 0, caps: [permabi::VOID_CAP; 4] };
+        assert_eq!(serve(&mut perm, &mut seam, wait2, 0xAA), Reply::waited(4, 1, KILL_WORD));
         let reply = serve(&mut perm, &mut seam, status, 0xAA);
         assert_eq!(reply.status, PM_E_NO_TASK);
     }
@@ -1742,7 +2037,7 @@ mod tests {
         perm.registry.set_exit(b, (1 << 60) | 7);
         assert_eq!(
             serve(&mut perm, &mut seam, any, 0xAA),
-            Reply::waited(2, 1, (1 << 60) | 7)
+            Reply::waited(2, b, (1 << 60) | 7)
         );
         assert!(perm.registry.by_pid(a).is_some());
         assert!(perm.registry.by_pid(b).is_none());
@@ -1900,6 +2195,98 @@ mod tests {
         assert!(seam.log.is_empty());
     }
 
+    /// v10: groups and sessions under POSIX's rules, group signals in
+    /// the caller's realm, the default actions for a program without a
+    /// runtime, group waits.
+    #[test]
+    fn groups_sessions_and_default_actions() {
+        use permabi::{
+            PM_DEATH_EXIT, PM_E_EXECD, PM_E_NO_AUTHORITY, PM_EXIT_SIGNALED, PM_OP_GETPGID, PM_OP_SETPGID,
+            PM_OP_SETSID, PM_RUNTIME_POSIX, PM_SIGNAL_GROUP, PM_WAIT_FLAG_GROUP,
+        };
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        let row = |brand, pid, pgid, sid, runtime| App {
+            brand,
+            pid,
+            service: 0x1000 + pid,
+            task_id: pid,
+            proc_cap: 0x2000 + pid,
+            granted_mask: 1,
+            pgid,
+            sid,
+            runtime,
+            ..Default::default()
+        };
+        // A console (0xC0, no row) started a shell 100 (a session
+        // leader); the shell's children 101 (native) and 102 (libposix);
+        // a stranger 200 started by another console.
+        perm.registry.add(row(0xC0, 100, 100, 100, PM_RUNTIME_POSIX)).unwrap();
+        perm.registry.add(row(100, 101, 100, 100, 0)).unwrap();
+        perm.registry.add(row(100, 102, 100, 100, PM_RUNTIME_POSIX)).unwrap();
+        perm.registry.add(row(0xC1, 200, 200, 200, PM_RUNTIME_POSIX)).unwrap();
+        let req = |opcode, arg, arg2| Request { opcode, tag: 1, arg, arg2, caps: [permabi::VOID_CAP; 4] };
+        let call = |perm: &mut Perm<'_>, seam: &mut FakeSeam, brand, opcode, arg, arg2| {
+            serve(perm, seam, req(opcode, arg, arg2), brand)
+        };
+        // The shell moves 101 into a group of its own (a job).
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SETPGID, 101, 0), Reply::words(1, 101, 0));
+        // The stranger can neither move the shell's child nor join its job.
+        assert_eq!(call(&mut perm, &mut seam, 200, PM_OP_SETPGID, 101, 0).status, PM_E_NO_TASK);
+        assert_eq!(call(&mut perm, &mut seam, 200, PM_OP_SETPGID, 0, 101).status, PM_E_NO_AUTHORITY);
+        // A session leader keeps its group; a group leader makes no session.
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SETPGID, 0, 0).status, PM_E_NO_AUTHORITY);
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SETSID, 0, 0).status, PM_E_NO_AUTHORITY);
+        // 102 back into the shell's group is fine; after an exec it is not.
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SETPGID, 102, 100).status, PM_OK);
+        perm.registry.update(102, |a| a.execd = true);
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SETPGID, 102, 0).status, PM_E_EXECD);
+        // The group's own word and the session's.
+        assert_eq!(call(&mut perm, &mut seam, 102, PM_OP_GETPGID, 101, 0), Reply::words(1, 101, 0));
+        assert_eq!(call(&mut perm, &mut seam, 102, PM_OP_GETPGID, 0, 1), Reply::words(1, 100, 0));
+        assert_eq!(call(&mut perm, &mut seam, 102, PM_OP_GETPGID, 200, 0).status, PM_E_NO_TASK);
+        // Outside any user session the realm is the POSIX session: the
+        // stranger reaches nobody of the shell's.
+        assert_eq!(call(&mut perm, &mut seam, 200, PM_OP_SIGNAL, 100, 10 | PM_SIGNAL_GROUP).status, PM_E_NO_AUTHORITY);
+        // The console's Ctrl+C to the job: 101 has no runtime — the
+        // manager ends it as killed by SIGINT; nothing on its door.
+        assert_eq!(call(&mut perm, &mut seam, 0xC0, PM_OP_SIGNAL, 101, 2 | PM_SIGNAL_GROUP), Reply::words(1, 1, 0));
+        assert_eq!(perm.registry.by_pid(101).unwrap().exit, Some(PM_DEATH_EXIT | PM_EXIT_SIGNALED | 2));
+        assert!(seam.doors.is_empty());
+        // The shell's own group, SIGUSR1: both runtimes get the door word.
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SIGNAL, 0, 10 | PM_SIGNAL_GROUP), Reply::words(1, 2, 0));
+        assert_eq!(seam.doors, vec![(0x1000 + 100, PM_SIGNAL_MARK | 10), (0x1000 + 102, PM_SIGNAL_MARK | 10)]);
+        // The shell waits for its job: the reaped pid comes back.
+        let keep = permabi::PM_WAIT_FLAG_KEEP;
+        let w = call(&mut perm, &mut seam, 100, PM_OP_WAIT, 101, PM_WAIT_FLAG_GROUP | keep);
+        assert_eq!(w, Reply::waited(1, 101, PM_DEATH_EXIT | PM_EXIT_SIGNALED | 2));
+        let w = call(&mut perm, &mut seam, 100, PM_OP_WAIT, 101, PM_WAIT_FLAG_GROUP);
+        assert_eq!(w, Reply::waited(1, 101, PM_DEATH_EXIT | PM_EXIT_SIGNALED | 2));
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_WAIT, 101, PM_WAIT_FLAG_GROUP).status, PM_E_NO_TASK);
+        // Its own group's children live: nothing yet.
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_WAIT, 0, PM_WAIT_FLAG_GROUP), Reply::waited(1, 0, 0));
+        // An ignored event drops, a blocked one waits on the door.
+        perm.registry.update(102, |a| {
+            a.runtime = 0;
+            a.ignored = 1 << 14; // SIGTERM
+            a.blocked = 1 << 1; // SIGINT
+        });
+        let n = seam.doors.len();
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SIGNAL, 102, 15).status, PM_OK);
+        assert_eq!(seam.doors.len(), n);
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SIGNAL, 102, 2).status, PM_OK);
+        assert_eq!(seam.doors.last(), Some(&(0x1000 + 102, PM_SIGNAL_MARK | 2)));
+        assert!(perm.registry.by_pid(102).unwrap().exit.is_none());
+        // A child that leaves: its own session and group.
+        perm.registry.update(102, |a| a.runtime = PM_RUNTIME_POSIX);
+        assert_eq!(call(&mut perm, &mut seam, 102, PM_OP_SETSID, 0, 0), Reply::words(1, 102, 0));
+        let me = perm.registry.by_pid(102).unwrap();
+        assert_eq!((me.pgid, me.sid), (102, 102));
+    }
+
     /// The v3 signal word: the delivery rides the app's OWN door (the
     /// channel the pid names), the number the low bits of the marked
     /// word; a foreign brand's pid is nobody's (NO_TASK).
@@ -1915,6 +2302,7 @@ mod tests {
         seam.images.push((7, image_digest(b"image bytes")));
         let launched = serve(&mut perm, &mut seam, launch_req(), 0xAA);
         let pid = launched.word0;
+        perm.registry.update(pid, |a| a.runtime = permabi::PM_RUNTIME_POSIX);
         // The word: SIGUSR2 (12) onto the door the pid names.
         let req = Request {
             opcode: PM_OP_SIGNAL,
@@ -1962,7 +2350,7 @@ mod tests {
         assert_eq!(seam.log.last(), Some(&"destroy"));
         assert_eq!(seam.wakes, vec![(0x55, pid)]);
         assert!(perm.waits.is_empty());
-        assert_eq!(apps.len(), 0);
+        assert_eq!(perm.registry.by_pid(pid).map(|a| a.exit), Some(Some(KILL_WORD)), "a zombie for the WAIT");
     }
 
     /// The v8 cross-box signal (2026-12-12): a conveyed proc reference
@@ -1981,6 +2369,7 @@ mod tests {
         seam.images.push((7, image_digest(b"image bytes")));
         let launched = serve(&mut perm, &mut seam, launch_req(), 0xAA);
         let pid = launched.word0;
+        perm.registry.update(pid, |a| a.runtime = permabi::PM_RUNTIME_POSIX);
         let lever = 0x99; // the fake load's proc lever (load_suspended)
         const REF: u64 = 0x9100;
         const VOID: [u64; 4] = [permabi::VOID_CAP; 4];
@@ -2027,7 +2416,7 @@ mod tests {
         assert_eq!(seam.log.last(), Some(&"destroy"));
         assert_eq!(seam.wakes, vec![(0x55, pid)]);
         assert!(perm.waits.is_empty());
-        assert_eq!(apps.len(), 0);
+        assert_eq!(perm.registry.by_pid(pid).map(|a| a.exit), Some(Some(KILL_WORD)), "a zombie for the WAIT");
     }
 
     /// The v3 parked wait: a live child plus a conveyed wake handle
@@ -2109,7 +2498,7 @@ mod tests {
                 exit: None,
                 name: [0; 16],
                 fs_session: 0,
-                app_pool: 0,
+                app_pool: 0, ..Default::default()
             })
             .unwrap();
         }
@@ -2151,7 +2540,7 @@ mod tests {
             exit: None,
             name: [0; 16],
             fs_session: 0,
-            app_pool: 0,
+            app_pool: 0, ..Default::default()
         })
         .unwrap();
     }
@@ -2294,7 +2683,7 @@ mod tests {
             exit: Some(1 << 60),
             name: crate::registry::app_name(b"/system/binaries/nethack\0-u\0\0"),
             fs_session: 0,
-            app_pool: 0,
+            app_pool: 0, ..Default::default()
         })
         .unwrap();
         let mut pending = ArgvStore::new();

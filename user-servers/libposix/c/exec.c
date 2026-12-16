@@ -31,7 +31,7 @@ struct __nomad_spawn_action {
 };
 int posix_spawn_ex(int64_t *pid, const char *path, char *const argv[], char *const envp[],
                    const struct __nomad_spawn_action *actions, size_t n, unsigned flags, unsigned sigmask,
-                   unsigned sigdefault);
+                   unsigned sigdefault, int64_t pgroup);
 
 #define ARGS_MAX 4096
 #define DEFAULT_PATH "/bin:/usr/bin"
@@ -340,7 +340,8 @@ int fexecve(int fd, char *const argv[], char *const envp[]) {
 /* -- posix_spawn --------------------------------------------------------- */
 
 #define ALLOWED_FLAGS                                                                                               \
-    (POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_USEVFORK)
+    (POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK |              \
+     POSIX_SPAWN_USEVFORK | POSIX_SPAWN_SETSID)
 
 int posix_spawnattr_init(posix_spawnattr_t *attr) {
     *attr = (posix_spawnattr_t){0};
@@ -436,10 +437,13 @@ static int spawn_image(pid_t *pid, const char *path, const posix_spawn_file_acti
     if (!path || !*path)
         return ENOENT;
     unsigned flags = 0, mask = 0, def = 0;
+    int64_t pgroup = 0;
     if (attr) {
         if ((unsigned)attr->__flags & ~ALLOWED_FLAGS)
             return EINVAL;
-        flags = (unsigned)attr->__flags & (POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
+        flags = (unsigned)attr->__flags &
+                (POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSID);
+        pgroup = attr->__pgrp;
         mask = (unsigned)attr->__mask;
         def = (unsigned)attr->__def;
     }
@@ -462,7 +466,7 @@ static int spawn_image(pid_t *pid, const char *path, const posix_spawn_file_acti
     int64_t kid = 0;
     int saved = errno;
     int r = posix_spawn_ex(&kid, path, argv, envp ? envp : environ, fa ? fa->__actions : 0,
-                           fa ? (size_t)fa->__n : 0, flags, mask, def);
+                           fa ? (size_t)fa->__n : 0, flags, mask, def, pgroup);
     int e = r < 0 ? posix_errno() : 0;
     errno = saved;
     free(wrapped);

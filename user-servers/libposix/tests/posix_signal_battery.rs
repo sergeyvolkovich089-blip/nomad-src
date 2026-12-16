@@ -227,6 +227,7 @@ impl TaskPlane for RecTask {
             fd_map: req.fd_map.clone(),
             signals: req.signals,
             image: req.image,
+            group: req.group,
         });
         Ok(pid)
     }
@@ -429,7 +430,7 @@ fn the_signal_round_trips_the_broker() {
     // The range words.
     assert_eq!(r.p.kill(4242, 0), Ok(())); // the probe
     assert_eq!(r.p.kill(4242, 32), Err(Errno::InVal));
-    assert_eq!(r.p.kill(-1, SIGUSR1), Err(Errno::InVal)); // no groups
+    assert_eq!(r.p.kill(-1, SIGUSR1), Err(Errno::Srch)); // groups: no manager here
 }
 
 /// The EINTR swap: the dry console's `EAGAIN` becomes `EINTR` when a

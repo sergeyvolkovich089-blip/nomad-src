@@ -2126,8 +2126,30 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
             self.signals.with(|b| b.enqueue(sig))
         } else if pid <= 0 {
-            // No process groups: EINVAL the honest word.
-            Err(Errno::InVal)
+            // Process model C: 0 — the caller's group, -1 — every
+            // process it reaches but itself, -pgid — that group. The
+            // manager fans out; a group holding the caller sends to its
+            // door too, drained here so the caller has it before
+            // `kill` returns (POSIX: at least one signal to self).
+            let group = match pid {
+                0 => 0,
+                -1 => crate::task::GROUP_ALL,
+                g => g.unsigned_abs(),
+            };
+            let n = self.planes.task().signal_group(group, sig).map_err(|e| match e {
+                Errno::NoSys => Errno::Srch,
+                e => e,
+            })?;
+            let _ = n;
+            if sig != 0 && pid != -1 {
+                let words = self.planes.task().drain_signals();
+                self.signals.with(|b| {
+                    for w in words {
+                        let _ = b.enqueue(w);
+                    }
+                });
+            }
+            Ok(())
         } else if sig == 0 {
             if self.children.contains(&(pid as u64)) {
                 Ok(()) // our own child: the probe's plain word
@@ -2158,6 +2180,36 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 Err(Errno::NoSys) => Err(Errno::Srch),
                 other => other,
             }
+        }
+    }
+
+    /// Process model C: the signal door is read by this runtime now.
+    pub fn declare_runtime(&mut self) {
+        self.planes.task().declare_runtime();
+    }
+
+    /// `setpgid(2)` (process model C).
+    pub fn setpgid(&mut self, pid: i64, pgid: i64) -> Result<(), Errno> {
+        if pid < 0 || pgid < 0 {
+            return Err(Errno::InVal);
+        }
+        self.planes.task().set_group(pid as u64, pgid as u64).map(|_| ())
+    }
+
+    /// `setsid(2)`.
+    pub fn setsid(&mut self) -> Result<u64, Errno> {
+        self.planes.task().new_session()
+    }
+
+    /// `getpgid(2)` / `getsid(2)` (`session`); 0 — the caller.
+    pub fn getpgid(&mut self, pid: i64, session: bool) -> Result<u64, Errno> {
+        if pid < 0 {
+            return Err(Errno::Srch);
+        }
+        match self.planes.task().group_of(pid as u64, session) {
+            // No manager: a lone process is its own group and session.
+            Err(Errno::NoSys) if pid == 0 || pid as u64 == self.planes.task().pid() => Ok(self.planes.task().pid()),
+            other => other,
         }
     }
 
@@ -2221,6 +2273,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             fd_map,
             signals: self.signals.with(|b| b.birth_signals(false)),
             image: None,
+            group: crate::task::SpawnGroup::Inherit,
         };
         self.launch_child(req, aliases)
     }
@@ -2267,6 +2320,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             fd_map,
             signals,
             image: None,
+            group: attr.group,
         };
         self.launch_child(req, aliases)
     }
@@ -2290,6 +2344,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }).collect(),
             signals: Default::default(),
             image: None,
+            group: crate::task::SpawnGroup::Inherit,
         };
         let pid = self.planes.task().spawn_terminal(&req, sender, pad)?;
         self.children.insert(pid);
@@ -2625,6 +2680,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             // stay; caught ones go back to their default.
             signals: self.signals.with(|b| b.birth_signals(true)),
             image,
+            group: crate::task::SpawnGroup::Inherit,
         };
         let own = self.planes.task().pid();
         match self.planes.task().respawn(own, &req) {
@@ -2719,6 +2775,22 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
             Ok(None) => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::reaped_keeping`]; `None` — the manager kept the zombie
+    /// (a group `WNOWAIT`): only the status is decoded.
+    pub(crate) fn reaped_or_peeked(
+        &mut self,
+        got: Result<Option<crate::task::WaitWord>, Errno>,
+        keep: Option<bool>,
+    ) -> Result<Option<crate::task::WaitWord>, Errno> {
+        match keep {
+            Some(keep) => self.reaped_keeping(got, keep),
+            None => Ok(got?.map(|w| crate::task::WaitWord {
+                pid: w.pid,
+                status: if w.status < 0 { (-w.status) & 0x7f } else { crate::task::w_exit(w.status) },
+            })),
         }
     }
 
@@ -3748,20 +3820,28 @@ pub mod blocking {
     ) -> Result<Option<crate::task::WaitWord>, Errno> {
         let p = h.posix();
         let pid = if pid == u64::MAX { 0 } else { pid };
-        if !p.children.iter().any(|c| *c == pid || pid == 0) {
+        // A group wait (process model C): only the manager knows who is
+        // in the group — a child may have moved itself.
+        let group = pid & crate::task::WAIT_GROUP != 0;
+        if p.children.is_empty() || (!group && !p.children.iter().any(|c| *c == pid || pid == 0)) {
             return Err(Errno::Child);
         }
-        if let Some(w) = p.take_kept(pid, keep) {
-            return Ok(Some(w));
+        if !group {
+            if let Some(w) = p.take_kept(pid, keep) {
+                return Ok(Some(w));
+            }
         }
+        // A group wait's `WNOWAIT` is the manager's: it keeps the zombie
+        // where every later wait — by pid, any or group — finds it.
+        let (pid, local_keep) = if group && keep { (pid | crate::task::WAIT_KEEP, None) } else { (pid, Some(keep)) };
         if nohang {
             let got = p.planes.task().wait(pid);
-            return p.reaped_keeping(got, keep);
+            return p.reaped_or_peeked(got, local_keep);
         }
         block(h, None, OnSignal::Restart, |p, wakes| {
             let (got, rings) = p.planes.task().wait_ringing(pid)?;
             wakes.all = rings;
-            p.reaped_keeping(Ok(got), keep)?.ok_or(Errno::Again)
+            p.reaped_or_peeked(Ok(got), local_keep)?.ok_or(Errno::Again)
         })
     }
 }

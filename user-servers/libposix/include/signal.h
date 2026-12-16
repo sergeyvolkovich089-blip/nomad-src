@@ -81,6 +81,7 @@ int sigaddset(sigset_t *set, int sig);
 int sigdelset(sigset_t *set, int sig);
 int sigismember(const sigset_t *set, int sig);
 int kill(pid_t pid, int sig);
+int killpg(pid_t pgrp, int sig);
 
 /* sigsetjmp/siglongjmp (B.3): setjmp/longjmp plus the broker's signal
  * mask — a handler that long-jumps out restores the saved mask (the

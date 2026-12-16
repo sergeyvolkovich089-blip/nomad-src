@@ -282,6 +282,19 @@ pub struct BirthSignals {
 /// The first row of the birth blob's optional fourth section.
 pub const BIRTH_SIG_MARK: &str = "sig";
 
+/// The group and session a child starts in (process model C).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpawnGroup {
+    /// The parent's group and session.
+    #[default]
+    Inherit,
+    /// `POSIX_SPAWN_SETPGROUP`: this group of the parent's session; 0 —
+    /// a new group, the child's own pid.
+    Join(u64),
+    /// `POSIX_SPAWN_SETSID`: a new session and group.
+    NewSession,
+}
+
 /// `posix_spawnattr_t`'s words libposix applies (the C header's flags).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpawnAttr {
@@ -289,7 +302,19 @@ pub struct SpawnAttr {
     pub sigmask: Option<u32>,
     /// `POSIX_SPAWN_SETSIGDEF`: these signals start at their default.
     pub sigdefault: u32,
+    /// `POSIX_SPAWN_SETPGROUP` / `POSIX_SPAWN_SETSID`.
+    pub group: SpawnGroup,
 }
+
+/// [`TaskPlane::wait`]'s group word (process model C): `pid` with this
+/// bit names a group — `waitpid(0)` or `waitpid(-pgid)`; 0 under it is
+/// the caller's own group. Pids never reach it.
+pub const WAIT_GROUP: u64 = 1 << 62;
+/// [`TaskPlane::wait`]'s keep word beside [`WAIT_GROUP`] (`WNOWAIT`):
+/// the manager answers the zombie and keeps it.
+pub const WAIT_KEEP: u64 = 1 << 61;
+/// [`TaskPlane::signal_group`]'s "every process I reach" (`kill(-1)`).
+pub const GROUP_ALL: u64 = u64::MAX;
 
 /// The whole spawn request: the module image (a tranche module id in
 /// this world — there is no PATH search and no exec of arbitrary
@@ -322,6 +347,8 @@ pub struct SpawnRequest {
     /// (`module` still names the `.mf` beside it). The launch owns it
     /// and closes it, launched or refused.
     pub image: Option<u64>,
+    /// The group and session the child starts in (process model C).
+    pub group: SpawnGroup,
 }
 
 /// One conveyed descriptor row (the birth blob's fd section word,
@@ -739,6 +766,33 @@ pub trait TaskPlane {
     fn signal(&mut self, _pid: u64, _sig: i32) -> Result<(), Errno> {
         Err(Errno::NoSys)
     }
+
+    /// `kill(-pgid)`, `kill(0)`, `kill(-1)` (process model C): the
+    /// signal to every process of `group` the caller may reach (0 —
+    /// its own group, [`GROUP_ALL`] — all but itself). `Ok` — how many
+    /// got it.
+    fn signal_group(&mut self, _group: u64, _sig: i32) -> Result<u64, Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// `setpgid(pid, pgid)` (0s — the caller, the pid). `Ok` — the group.
+    fn set_group(&mut self, _pid: u64, _group: u64) -> Result<u64, Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// `setsid()`. `Ok` — the new session.
+    fn new_session(&mut self) -> Result<u64, Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// `getpgid(pid)`, or with `session` `getsid(pid)` (0 — the caller).
+    fn group_of(&mut self, _pid: u64, _session: bool) -> Result<u64, Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// Tells the process manager this runtime reads the signal door
+    /// from now on (until then it carries out the default actions).
+    fn declare_runtime(&mut self) {}
 }
 
 /// The fake task plane — the battery's own child book, driven by the
@@ -895,6 +949,7 @@ mod tests {
             fd_map: vec![],
             signals: Default::default(),
             image: None,
+            group: SpawnGroup::Inherit,
         };
         let a = t.spawn(&req).unwrap();
         // The fake records the LAST spawn's request (its own word) —

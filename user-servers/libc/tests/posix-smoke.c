@@ -686,6 +686,14 @@ static int child_mode(const char *mode, int argc, char **argv) {
   if (strcmp(mode, "script") == 0) { /* run as the interpreter: argv = me, "arg", script */
     return argc == 3 && strcmp(argv[1], "arg") == 0 && strcmp(argv[2], "/tmp/posix-smoke.sh") == 0 ? 64 : 44;
   }
+  if (strcmp(mode, "sleep") == 0) { /* a job that waits to be signalled */
+    for (;;)
+      pause();
+  }
+  if (strcmp(mode, "setsid") == 0) /* leaves for a session of its own */
+    return setsid() == getpid() && getsid(0) == getpid() && getpgrp() == getpid() ? 65 : 45;
+  if (strcmp(mode, "leader") == 0) /* started by POSIX_SPAWN_SETSID */
+    return getsid(0) == getpid() && getpgrp() == getpid() && setsid() == -1 && errno == EPERM ? 66 : 46;
   if (strcmp(mode, "fexec") == 0) {
     char *envp[] = {"POSIX_SMOKE_CHILD=pathed", 0};
     int fd = open("/system/bin/posix-smoke", O_RDONLY | O_CLOEXEC);
@@ -708,6 +716,77 @@ static int run_child(const char *mode, const posix_spawnattr_t *attr) {
   if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
     return -1000;
   return WEXITSTATUS(status);
+}
+
+static volatile sig_atomic_t group_usr1;
+static void on_group_usr1(int sig) {
+  (void)sig;
+  group_usr1++;
+}
+
+/* Process model C: groups, sessions, group signals and waits. */
+static int check_groups(void) {
+  int bad = 0, st = 0;
+  pid_t me = getpid(), kid, kid2;
+  char *argv[] = {"posix-smoke", 0};
+  char *sleep_env[] = {"POSIX_SMOKE_CHILD=sleep", 0};
+  /* Started by a launcher that is no program: a session of our own. */
+  CHECK(getpgrp() == me && getsid(0) == me && getpgid(0) == me);
+  errno = 0;
+  CHECK(setsid() == -1 && errno == EPERM);
+  /* A job in a group of its own; the launcher cannot move it after. */
+  posix_spawnattr_t at;
+  posix_spawnattr_init(&at);
+  CHECK(posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP) == 0);
+  posix_spawnattr_setpgroup(&at, 0);
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, &at, argv, sleep_env) == 0);
+  CHECK(getpgid(kid) == kid && getsid(kid) == me);
+  errno = 0;
+  CHECK(setpgid(kid, 0) == -1 && errno == EACCES);
+  /* A second job joins the first one's group. */
+  posix_spawnattr_setpgroup(&at, kid);
+  CHECK(posix_spawn(&kid2, "/system/bin/posix-smoke", 0, &at, argv, sleep_env) == 0);
+  CHECK(getpgid(kid2) == kid);
+  /* One signal to the group ends both; the group wait names each. */
+  CHECK(killpg(kid, SIGTERM) == 0);
+  siginfo_t peek = {0};
+  CHECK(waitid(P_PGID, kid, &peek, WEXITED | WNOWAIT) == 0 && (peek.si_pid == kid || peek.si_pid == kid2));
+  pid_t a = waitpid(peek.si_pid, &st, 0); /* still waitable after the peek */
+  CHECK(a == peek.si_pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
+  pid_t b = waitpid(-kid, &st, 0);
+  CHECK((b == kid || b == kid2) && b != a && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
+  errno = 0;
+  CHECK(waitpid(-kid, &st, WNOHANG) == -1 && errno == ECHILD);
+  errno = 0;
+  CHECK(kill(-kid, SIGTERM) == -1 && errno == ESRCH);
+  /* SIGKILL leaves a child to wait for. */
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, 0, argv, sleep_env) == 0);
+  CHECK(getpgid(kid) == me);
+  CHECK(kill(kid, SIGKILL) == 0);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+  /* waitpid(-1) answers the pid it reaped. */
+  char *pathed[] = {"POSIX_SMOKE_CHILD=pathed", 0};
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, 0, argv, pathed) == 0);
+  CHECK(waitpid(-1, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 63);
+  /* A child leaves for its own session; another is born in one. */
+  CHECK(run_child("setsid", 0) == 65);
+  CHECK(posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID) == 0);
+  CHECK(run_child("leader", &at) == 66);
+  /* A group of another session is not ours to join. */
+  posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+  posix_spawnattr_setpgroup(&at, 1);
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, &at, argv, pathed) == EPERM);
+  posix_spawnattr_destroy(&at);
+  /* A group holding the caller: the caller has its signal on return. */
+  struct sigaction on = {0}, was;
+  on.sa_handler = on_group_usr1;
+  sigaction(SIGUSR1, &on, &was);
+  group_usr1 = 0;
+  CHECK(kill(0, SIGUSR1) == 0 && group_usr1 == 1);
+  sigaction(SIGUSR1, &was, 0);
+  if (bad == 0)
+    puts("posix-smoke: groups ok");
+  return bad;
 }
 
 static int check_exec(void) {
@@ -739,7 +818,7 @@ static int check_exec(void) {
   posix_spawnattr_setsigmask(&attr, &none);
   posix_spawnattr_setsigdefault(&attr, &pipe_only);
   CHECK((r = run_child("spawned", &attr)) == 41); /* the child sees the difference */
-  CHECK(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP) == EINVAL);
+  CHECK(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSCHEDULER) == EINVAL);
   posix_spawnattr_destroy(&attr);
   /* PATH search, fexecve. */
   CHECK((r = run_child("execvp", 0)) == 63);
@@ -945,6 +1024,7 @@ int main(int argc, char **argv) {
   failures += check_threads();
   failures += check_child_launch();
   failures += check_exec();
+  failures += check_groups();
   failures += check_thread_stack();
   failures += check_upcall_return();
   puts(failures == 0 ? "POSIX-SMOKE-OK" : "POSIX-SMOKE-FAIL");

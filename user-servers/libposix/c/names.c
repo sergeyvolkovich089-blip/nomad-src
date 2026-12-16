@@ -316,6 +316,23 @@ int isatty(int fd) {
 pid_t getpid(void) { return (pid_t)posix_getpid(); }
 pid_t getppid(void) { return 1; }
 
+/* Process groups and sessions (process model C): srv-exec keeps them. */
+int posix_setpgid(int64_t pid, int64_t pgid);
+int64_t posix_setsid(void);
+int64_t posix_getpgid(int64_t pid, int session);
+static pid_t moved(int64_t r) {
+    if (r < 0)
+        errno = posix_errno();
+    return (pid_t)r;
+}
+int setpgid(pid_t pid, pid_t pgid) { return moved(posix_setpgid(pid, pgid)); }
+pid_t setsid(void) { return moved(posix_setsid()); }
+pid_t getpgid(pid_t pid) { return moved(posix_getpgid(pid, 0)); }
+pid_t getpgrp(void) { return moved(posix_getpgid(0, 0)); }
+pid_t getsid(pid_t pid) { return moved(posix_getpgid(pid, 1)); }
+int posix_pause(void);
+int pause(void) { return moved(posix_pause()); }
+
 /* nomad has no numeric users: a process is its caps. One fixed id keeps
  * ported programs' "is it mine" checks consistent with themselves. */
 #define SESSION_ID 1000
@@ -532,6 +549,13 @@ int sigismember(const sigset_t *set, int sig) {
     return (int)((*set >> (sig - 1)) & 1);
 }
 int kill(pid_t pid, int sig) { CHECK(posix_kill(pid, sig)); }
+int killpg(pid_t pgrp, int sig) {
+    if (pgrp < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return kill(-pgrp, sig);
+}
 
 /* --- <sys/time.h>, <sys/wait.h> ---------------------------------------- */
 

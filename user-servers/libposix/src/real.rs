@@ -1913,6 +1913,7 @@ fn pm_errno(status: u64) -> Result<(), Errno> {
         s if s == permabi::PM_E_RESOURCES || s == permabi::PM_E_TABLE_FULL => Err(Errno::NoMem),
         s if s == permabi::PM_E_NO_AUTHORITY => Err(Errno::Perm),
         s if s == permabi::PM_E_NO_SERVICE => Err(Errno::NoEnt),
+        s if s == permabi::PM_E_EXECD => Err(Errno::Acces),
         // No manifest fork on the image, or one that does not parse.
         s if s == permabi::PM_E_BAD_HANDLE || s == permabi::PM_E_BAD_MANIFEST => Err(Errno::NoExec),
         _ => Err(Errno::Io),
@@ -2016,6 +2017,24 @@ impl RealTask {
             if let Err(e) = pm.send_blob(&blob) {
                 return Err((e, purse));
             }
+            // Process model C: what the manager honours until the
+            // child's runtime takes over, and the child's group.
+            let sig = &req.signals;
+            let mut attrs = Vec::new();
+            if sig.ignored != 0 || sig.mask != 0 {
+                attrs.push((permabi::PM_ATTR_SIGNALS, u64::from(sig.ignored) | (u64::from(sig.mask) << 32)));
+            }
+            match req.group {
+                crate::task::SpawnGroup::Inherit => {}
+                crate::task::SpawnGroup::Join(g) => attrs.push((permabi::PM_ATTR_PGROUP, g)),
+                crate::task::SpawnGroup::NewSession => attrs.push((permabi::PM_ATTR_SETSID, 0)),
+            }
+            for (kind, value) in attrs {
+                let reply = pm
+                    .call(permabi::PM_OP_LAUNCH_ATTR, kind, value, [CapHandle(VOID_CAP as usize); 4])
+                    .map_err(|e| (e, purse))?;
+                pm_errno(reply.status).map_err(|e| (e, purse))?;
+            }
             // Arm PM_OP_RESPAWN only after opening the executable and sending the
             // birth blob, so a failed execve (e.g. ENOENT) never leaves respawn armed.
             if let Some(pid) = respawn_pid {
@@ -2062,6 +2081,9 @@ impl RealTask {
         let Some(pm) = self.pm.as_mut() else {
             return Err(Errno::NoSys);
         };
+        let group = if pid & crate::task::WAIT_GROUP != 0 { permabi::PM_WAIT_FLAG_GROUP } else { 0 };
+        let keep = if pid & crate::task::WAIT_KEEP != 0 { permabi::PM_WAIT_FLAG_KEEP } else { 0 };
+        let pid = pid & !(crate::task::WAIT_GROUP | crate::task::WAIT_KEEP);
         let flags = if wake.is_none() {
             permabi::PM_WAIT_FLAG_NOHANG
         } else {
@@ -2081,17 +2103,34 @@ impl RealTask {
                 caps[0] = CapHandle(h);
             }
         }
-        let reply = pm.call(permabi::PM_OP_WAIT, pid, flags, caps)?;
+        let reply = pm.call(permabi::PM_OP_WAIT, pid, flags | group | keep, caps)?;
+        // A group with no children of ours in it: ECHILD.
+        if group != 0 && reply.status == permabi::PM_E_NO_TASK {
+            return Err(Errno::Child);
+        }
         pm_errno(reply.status)?;
         if reply.word0 != 0 {
             Ok(Some(crate::task::WaitWord {
-                pid,
+                // An any-child or group wait answers the reaped pid.
+                pid: if pid == 0 || group != 0 { reply.word0 } else { pid },
                 status: crate::task::death_word_to_status(reply.word1),
             }))
         } else {
             *registered = reply.word1 == permabi::PM_WAIT_PARKED;
             Ok(None)
         }
+    }
+}
+
+impl RealTask {
+    /// One plain manager call; `Ok` — the reply's `word0`.
+    fn pm_word(&mut self, op: u64, arg: u64, arg2: u64) -> Result<u64, Errno> {
+        let Some(pm) = self.pm.as_mut() else {
+            return Err(Errno::NoSys);
+        };
+        let reply = pm.call(op, arg, arg2, [CapHandle(VOID_CAP as usize); 4])?;
+        pm_errno(reply.status)?;
+        Ok(reply.word0)
     }
 }
 
@@ -2167,6 +2206,31 @@ impl crate::task::TaskPlane for RealTask {
             [CapHandle(VOID_CAP as usize); 4],
         )?;
         pm_errno(reply.status)
+    }
+
+    fn signal_group(&mut self, group: u64, sig: i32) -> Result<u64, Errno> {
+        let reply = self.pm_word(
+            permabi::PM_OP_SIGNAL,
+            if group == crate::task::GROUP_ALL { permabi::PM_GROUP_ALL } else { group },
+            (sig & 0x7F) as u64 | permabi::PM_SIGNAL_GROUP,
+        )?;
+        Ok(reply)
+    }
+
+    fn set_group(&mut self, pid: u64, group: u64) -> Result<u64, Errno> {
+        self.pm_word(permabi::PM_OP_SETPGID, pid, group)
+    }
+
+    fn new_session(&mut self) -> Result<u64, Errno> {
+        self.pm_word(permabi::PM_OP_SETSID, 0, 0)
+    }
+
+    fn group_of(&mut self, pid: u64, session: bool) -> Result<u64, Errno> {
+        self.pm_word(permabi::PM_OP_GETPGID, pid, u64::from(session))
+    }
+
+    fn declare_runtime(&mut self) {
+        let _ = self.pm_word(permabi::PM_OP_RUNTIME, permabi::PM_RUNTIME_POSIX, 0);
     }
 
     fn exit(&self, status: i32) -> ! {
@@ -4213,6 +4277,7 @@ pub mod c {
         let Some(entry) = tranche.first(nomad::tranche::ROLE_ARGV) else {
             // No conveyor: the plain birth (the v11 world) — a plain
             // success, never a failure of what never rode.
+            st.declare_runtime();
             set_errno(0);
             return 0;
         };
@@ -4221,7 +4286,12 @@ pub mod c {
         // baked (the entry's aux word).
         let blob = unsafe { core::slice::from_raw_parts(entry.aux as *const u8, len) };
         match answer(st.adopt_birth_blob(blob)) {
-            Ok(()) => 0,
+            // The signal state is ours now: the manager stops carrying
+            // out default actions and leaves the door to us.
+            Ok(()) => {
+                st.declare_runtime();
+                0
+            }
             Err(_) => -1,
         }
     }
@@ -4830,6 +4900,51 @@ pub mod c {
         }
     }
 
+    /// `setpgid(2)` (process model C).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_setpgid(pid: i64, pgid: i64) -> i32 {
+        match state() {
+            Ok(mut st) => match answer(st.setpgid(pid, pgid)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `setsid(2)`: the new session's id.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_setsid() -> i64 {
+        match state() {
+            Ok(mut st) => match answer(st.setsid()) {
+                Ok(sid) => sid as i64,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `getpgid(2)`, and with `session` set `getsid(2)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getpgid(pid: i64, session: i32) -> i64 {
+        match state() {
+            Ok(mut st) => match answer(st.getpgid(pid, session != 0)) {
+                Ok(g) => g as i64,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
     /// `waitpid(2)` (`WNOHANG` is the flags' bit 1; a `NULL` status
     /// is a plain success; the status comes home in the `W*`-encoded
     /// shape — `WEXITSTATUS` decodes it). `-1` + `ENOSYS` until the
@@ -4844,7 +4959,14 @@ pub mod c {
             }
         };
         let nohang = flags & crate::task::WNOHANG != 0;
-        match answer(crate::api::blocking::waitpid(&mut st, pid as u64, nohang)) {
+        // -1 — any child; 0 — the caller's group; -pgid — that group.
+        let pid = match pid {
+            -1 => 0,
+            0 => crate::task::WAIT_GROUP,
+            p if p < 0 => crate::task::WAIT_GROUP | p.unsigned_abs(),
+            p => p as u64,
+        };
+        match answer(crate::api::blocking::waitpid(&mut st, pid, nohang)) {
             Ok(Some(w)) => {
                 if let Some(out) = unsafe { status.as_mut() } {
                     *out = w.status;
@@ -4864,7 +4986,7 @@ pub mod c {
     /// `si_pid` is 0.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_waitid(idtype: i32, id: i64, info: *mut u8, options: i32) -> i32 {
-        use crate::task::{P_ALL, P_PID, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED};
+        use crate::task::{P_ALL, P_PGID, P_PID, WAIT_GROUP, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED};
         let known = WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT;
         if options & !known != 0 || options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
             set_errno(Errno::InVal.code());
@@ -4873,6 +4995,8 @@ pub mod c {
         let pid = match idtype {
             P_ALL => 0,
             P_PID if id > 0 => id as u64,
+            // Process model C: 0 — the caller's own group.
+            P_PGID if id >= 0 => WAIT_GROUP | id as u64,
             _ => {
                 set_errno(Errno::InVal.code());
                 return -1;
@@ -5404,12 +5528,14 @@ pub mod c {
         actions: *const CSpawnAction,
         n_actions: usize,
     ) -> i32 {
-        posix_spawn_ex(pid, path, argv, envp, actions, n_actions, 0, 0, 0)
+        posix_spawn_ex(pid, path, argv, envp, actions, n_actions, 0, 0, 0, 0)
     }
 
     /// `POSIX_SPAWN_SETSIGDEF` / `POSIX_SPAWN_SETSIGMASK` (spawn.h).
     pub const SPAWN_SETSIGDEF: u32 = 4;
     pub const SPAWN_SETSIGMASK: u32 = 8;
+    pub const SPAWN_SETPGROUP: u32 = 2;
+    pub const SPAWN_SETSID: u32 = 128;
 
     /// [`nomad_posix_spawn_raw`] with the attribute words of `posix_spawnattr_t`:
     /// `flags` (`SPAWN_SETSIGDEF`, `SPAWN_SETSIGMASK`), the mask and the
@@ -5427,15 +5553,26 @@ pub mod c {
         flags: u32,
         sigmask: u32,
         sigdefault: u32,
+        pgroup: i64,
     ) -> i32 {
         use alloc::string::ToString;
-        if flags & !(SPAWN_SETSIGDEF | SPAWN_SETSIGMASK) != 0 {
+        if flags & !(SPAWN_SETSIGDEF | SPAWN_SETSIGMASK | SPAWN_SETPGROUP | SPAWN_SETSID) != 0
+            || (flags & SPAWN_SETPGROUP != 0 && pgroup < 0)
+        {
             set_errno(Errno::InVal.code());
             return -1;
         }
+        let group = if flags & SPAWN_SETSID != 0 {
+            crate::task::SpawnGroup::NewSession
+        } else if flags & SPAWN_SETPGROUP != 0 {
+            crate::task::SpawnGroup::Join(pgroup as u64)
+        } else {
+            crate::task::SpawnGroup::Inherit
+        };
         let attr = crate::task::SpawnAttr {
             sigmask: (flags & SPAWN_SETSIGMASK != 0).then_some(sigmask),
             sigdefault: if flags & SPAWN_SETSIGDEF != 0 { sigdefault } else { 0 },
+            group,
         };
         let mut st = match state() {
             Ok(s) => s,

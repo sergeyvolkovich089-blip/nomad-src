@@ -25,7 +25,7 @@ pub const APPS_MAX: usize = 64;
 pub const BRAND_APPS_MAX: usize = 16;
 
 /// One launched app.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct App {
     /// The launching brand (the delivered CALL's brand word — the
     /// identity the registry keys on).
@@ -65,6 +65,24 @@ pub struct App {
     /// refunded back to the parent pool after the app's address space is
     /// torn down. `0` = none (direct parent pool mint).
     pub app_pool: u64,
+    /// The process group (v10): a POSIX `pgid`, a Windows console
+    /// process group — the group calls' coordinate. Inherited from the
+    /// launching app, else the app's own pid.
+    pub pgid: u64,
+    /// The POSIX session (`setsid`): inherited, else the app's own pid.
+    /// Inside a Nomad user session, never across one.
+    pub sid: u64,
+    /// The runtime that reads control events from the door
+    /// (`PM_RUNTIME_*`); 0 — none, the manager carries out the default
+    /// actions. Each image declares its own.
+    pub runtime: u64,
+    /// Until a runtime takes over: the events the image starts ignoring
+    /// (dropped) and blocking (left on the door) — sigset words.
+    pub ignored: u32,
+    pub blocked: u32,
+    /// The image is not the one its launcher started (an exec happened):
+    /// the launcher's `setpgid` on it refuses.
+    pub execd: bool,
 }
 
 /// The process view's name: argv[0] of a birth blob (the first
@@ -134,7 +152,9 @@ impl Apps {
             if pid == permabi::PM_SERVICE_BRAND {
                 continue;
             }
-            if self.by_pid(pid).is_none() && !self.retired.iter().flatten().any(|r| r.pid == pid) {
+            // Nor a group or session still named by a row (v10): a new
+            // process must not join a group it never entered.
+            if !self.names(pid) && !self.retired.iter().flatten().any(|r| r.pid == pid) {
                 return Some(pid);
             }
         }
@@ -183,6 +203,32 @@ impl Apps {
 
     /// The app tracked under `pid`, if any (any brand's — the
     /// internal lookup; the protocol's surface filters by brand).
+    /// Whether a row names `id` as its pid, group or session.
+    pub fn names(&self, id: u64) -> bool {
+        self.slots.iter().flatten().any(|a| a.pid == id || a.pgid == id || a.sid == id)
+    }
+
+    /// The rows of group `pgid` (v10), living and zombie.
+    pub fn group(&self, pgid: u64) -> impl Iterator<Item = App> + '_ {
+        self.slots.iter().flatten().filter(move |a| a.pgid == pgid).copied()
+    }
+
+    /// Every row (the realm scans of `kill(-1)` and `SETPGID`).
+    pub fn all(&self) -> impl Iterator<Item = App> + '_ {
+        self.slots.iter().flatten().copied()
+    }
+
+    /// Changes the row under `pid` in place.
+    pub fn update(&mut self, pid: u64, f: impl FnOnce(&mut App)) -> bool {
+        match self.slots.iter_mut().flatten().find(|a| a.pid == pid) {
+            Some(a) => {
+                f(a);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn by_pid(&self, pid: u64) -> Option<App> {
         self.slots.iter().flatten().find(|a| a.pid == pid).copied()
     }
@@ -266,6 +312,13 @@ impl Apps {
         row.fs_session = fresh.fs_session;
         row.app_pool = fresh.app_pool;
         row.name = fresh.name;
+        // v10: the group and the session stay; the new image has no
+        // runtime until it declares one, and starts with what its exec
+        // said it ignores and blocks; its launcher may no longer move it.
+        row.runtime = 0;
+        row.ignored = fresh.ignored;
+        row.blocked = fresh.blocked;
+        row.execd = true;
         row.exit = None; // the replacement lives
         Some(*row)
     }
@@ -327,6 +380,7 @@ mod tests {
             name: [0; 16],
             fs_session: 0,
             app_pool: 0,
+            ..Default::default()
         }
     }
 
@@ -390,7 +444,7 @@ mod tests {
             exit: None,
             name: [0; 16],
             fs_session: 0,
-            app_pool: 0,
+            app_pool: 0, ..Default::default()
         };
         let rekeyed = apps.rekey(0x47, fresh).unwrap();
         assert_eq!(rekeyed.pid, 7);

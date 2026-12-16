@@ -168,7 +168,9 @@
 //! park-and-signal round — `PM_OP_WAIT`’s `PARK` bit with the conveyed
 //! wake handle, and `PM_OP_SIGNAL`’s doorbell delivery; v2 answered
 //! the pid discipline, v1 the kernel task id).
-pub const PM_VERSION: u64 = 9;
+/// v10 (2026-12-16, ROADMAP B.4 process model C): process groups and
+/// sessions, control events for every program, the launch attributes.
+pub const PM_VERSION: u64 = 10;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -206,6 +208,8 @@ pub const PM_OP_RESPAWN: u64 = 5;
 /// retires (`waitpid`'s server half, W4). `flags` bit0 = `NOHANG`
 /// (the poll word: a living child answers `reaped = 0`; the CALLER
 /// parks — the server's one loop never may).
+/// v10: the reply's `word0` is the reaped pid when the wait named any
+/// child (`pid = 0`), the plain 1 when it named one.
 pub const PM_OP_WAIT: u64 = 6;
 /// `SIGNAL` (v3): the cross-process signal word — the delivery is a
 /// doorbell word (`PM_SIGNAL_MARK|sig`) the manager SENDs onto the
@@ -279,6 +283,109 @@ pub const PM_OP_INFO: u64 = 15;
 /// widens what the launch would grant.
 pub const PM_OP_NARROW: u64 = 16;
 
+/// `LAUNCH_ATTR` (v10): a word for the NEXT `LAUNCH`/`RESPAWN` of this
+/// brand, like `NARROW`: `arg` = the attribute ([`PM_ATTR_SIGNALS`],
+/// [`PM_ATTR_PGROUP`], [`PM_ATTR_SETSID`]), `arg2` = its value. A launch
+/// consumes them, success or refusal.
+pub const PM_OP_LAUNCH_ATTR: u64 = 17;
+/// `RUNTIME` (v10): the CALLING app's runtime reads control events from
+/// its door from now on. `arg` = the dialect ([`PM_RUNTIME_POSIX`]).
+/// Until a program says so — a native one never does — the manager
+/// carries out each event's default action itself ([`pm_default`]).
+/// An exec'd image starts without it.
+pub const PM_OP_RUNTIME: u64 = 18;
+/// `SETPGID` (v10): `arg` = the pid (0 — the caller), `arg2` = the group
+/// (0 — that pid). POSIX's rules: the caller or its own child, in the
+/// caller's session, not a session leader, a child that has not
+/// exec'd ([`PM_E_EXECD`]), into its own group or one that exists in
+/// that session.
+pub const PM_OP_SETPGID: u64 = 19;
+/// `SETSID` (v10): the caller starts a session and a group, both its
+/// pid; a group leader refuses [`PM_E_NO_AUTHORITY`]. `word0` = the sid.
+pub const PM_OP_SETSID: u64 = 20;
+/// `GETPGID` (v10): `arg` = the pid (0 — the caller), `arg2` = 0 for
+/// the group, 1 for the session. `word0` = the answer. Only processes of
+/// the caller's realm ([`pm_same_realm`]).
+pub const PM_OP_GETPGID: u64 = 21;
+
+/// `LAUNCH_ATTR` attributes. `SIGNALS`: the child's ignored signals in
+/// the low 32 bits, its blocked ones in the high 32 (sigset words: bit
+/// `n-1` is signal `n`) — what the manager honours until the child's
+/// runtime takes over: an ignored event drops, a blocked one waits on
+/// the door.
+pub const PM_ATTR_SIGNALS: u64 = 1;
+/// The child's group: 0 — its own pid, else a group of the caller's
+/// session.
+pub const PM_ATTR_PGROUP: u64 = 2;
+/// The child starts its own session (and group).
+pub const PM_ATTR_SETSID: u64 = 3;
+
+/// `RUNTIME` dialects: what the runtime calls the events. The words on
+/// the door are the same for all (see [`PM_EV_INTERRUPT`]); a dialect
+/// names who translates them.
+pub const PM_RUNTIME_POSIX: u64 = 1;
+
+/// `SIGNAL`'s group bit (v10, in `arg2` beside the number): `arg` is a
+/// group — 0 the caller's own, [`PM_GROUP_ALL`] every process of the
+/// caller's realm but itself (`kill(-1)`). `word0` = how many got it;
+/// members outside the realm are skipped, none reached at all is
+/// [`PM_E_NO_AUTHORITY`], no member is [`PM_E_NO_TASK`].
+pub const PM_SIGNAL_GROUP: u64 = 1 << 8;
+pub const PM_GROUP_ALL: u64 = u64::MAX;
+
+/// `WAIT`'s group bit (v10): `arg` is a group (0 — the caller's own):
+/// a zombie child of the caller in it — `word0` is then its pid (not the
+/// plain 1 a pid wait answers), `word1` the death word — or 0 while
+/// children of the group live, or [`PM_E_NO_TASK`] when it has none.
+pub const PM_WAIT_FLAG_GROUP: u64 = 4;
+/// `WAIT`'s keep bit (v10, `WNOWAIT`): the zombie answers and stays
+/// waitable.
+pub const PM_WAIT_FLAG_KEEP: u64 = 8;
+
+/// Control events (v10): one vocabulary for every box. The values are
+/// the POSIX signal numbers — the door word stays `PM_SIGNAL_MARK|n`,
+/// libposix reads it as the signal, another runtime maps the names (a
+/// Windows console runtime: `INTERRUPT` is `CTRL_C_EVENT`, `QUIT` is
+/// `CTRL_BREAK_EVENT`, `HANGUP` is `CTRL_CLOSE_EVENT`).
+pub const PM_EV_HANGUP: u64 = 1;
+pub const PM_EV_INTERRUPT: u64 = 2;
+pub const PM_EV_QUIT: u64 = 3;
+pub const PM_EV_KILL: u64 = 9;
+pub const PM_EV_TERMINATE: u64 = 15;
+pub const PM_EV_CHILD: u64 = 17;
+pub const PM_EV_CONTINUE: u64 = 18;
+pub const PM_EV_STOP: u64 = 19;
+pub const PM_EV_TERMINAL_STOP: u64 = 20;
+
+/// What the manager does for a program whose runtime does not read
+/// events (v10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmDefault {
+    /// The program ends as killed by the event (POSIX's terminate and
+    /// core-dump defaults).
+    Terminate,
+    /// Nothing: ignored by default (child, urgent, window size), or a
+    /// stop/continue a program without a runtime cannot do.
+    Nothing,
+}
+
+/// The default action of event `n` (1..=31) for a program without a
+/// runtime.
+pub const fn pm_default(n: u64) -> PmDefault {
+    match n {
+        17 | 18 | 19 | 20 | 21 | 22 | 23 | 28 => PmDefault::Nothing,
+        1..=31 => PmDefault::Terminate,
+        _ => PmDefault::Nothing,
+    }
+}
+
+/// The realm the group calls reach (v10): the same Nomad user session
+/// (`auth_session`), and for programs outside any user session (0) the
+/// same POSIX session too — system programs do not form one realm.
+pub const fn pm_same_realm(auth_a: u64, sid_a: u64, auth_b: u64, sid_b: u64) -> bool {
+    auth_a == auth_b && (auth_a != 0 || sid_a == sid_b)
+}
+
 /// `LIST`'s `word1`: the app lives (else a zombie awaiting WAIT).
 pub const PM_LIST_ALIVE: u64 = 1 << 32;
 /// `LIST`'s `word1`: the caller's own brand launched the app (it may
@@ -330,6 +437,8 @@ pub const PM_E_BAD_FLAGS: u64 = 10;
 /// was asked to bake with none pending (the detail word is the
 /// pending length, or the budget).
 pub const PM_E_ARGS: u64 = 11;
+/// 14 (v10) — `SETPGID` on a child that has exec'd (POSIX's `EACCES`).
+pub const PM_E_EXECD: u64 = 14;
 /// The AUTHORIZE consult's frame refusal (v4): a void frame cap, a
 /// wrong object type, or a refused read-only map (the detail word
 /// rides the kernel's code). Fail-closed is the gate's own law — an
@@ -704,6 +813,9 @@ impl Request {
             PM_OP_SIGNAL => [self.opcode, self.tag, self.arg, self.arg2],
             PM_OP_WATCH => [self.opcode, self.tag, self.arg, 0],
             PM_OP_INFO | PM_OP_NARROW => [self.opcode, self.tag, self.arg, self.arg2],
+            PM_OP_LAUNCH_ATTR | PM_OP_RUNTIME | PM_OP_SETPGID | PM_OP_SETSID | PM_OP_GETPGID => {
+                [self.opcode, self.tag, self.arg, self.arg2]
+            }
             PM_OP_KILL | PM_OP_STATUS | PM_OP_RESPAWN | PM_OP_AUTHORIZE | PM_OP_UNWATCH | PM_OP_LIST => {
                 [self.opcode, self.tag, self.arg, 0]
             }
@@ -752,6 +864,11 @@ impl Request {
                 | PM_OP_LIST
                 | PM_OP_INFO
                 | PM_OP_NARROW
+                | PM_OP_LAUNCH_ATTR
+                | PM_OP_RUNTIME
+                | PM_OP_SETPGID
+                | PM_OP_SETSID
+                | PM_OP_GETPGID
         )
     }
 }
@@ -916,7 +1033,7 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 2048);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 9, "a program launches programs (NARROW)");
+        assert_eq!(PM_VERSION, 10, "process groups and control events");
         assert_eq!(PM_PID_FIRST, 0x1000, "the manager's first pid");
         assert_eq!(PM_PID_MAX, 0x7FFF_FFFF, "the wrap word (C's pid_t)");
         assert_eq!(PM_WAIT_FLAG_NOHANG, 1);
