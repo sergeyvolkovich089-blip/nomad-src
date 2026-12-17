@@ -170,7 +170,8 @@
 //! the pid discipline, v1 the kernel task id).
 /// v10 (2026-12-16, ROADMAP B.4 process model C): process groups and
 /// sessions, control events for every program, the launch attributes.
-pub const PM_VERSION: u64 = 11;
+/// v11: pipes the manager owns. v12 (2026-12-17): `FILE_PASS`.
+pub const PM_VERSION: u64 = 12;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -346,6 +347,14 @@ pub const PM_OP_GETPPID: u64 = 28;
 /// Poll the forked child's bootstrap. A successful reply's word0 is 1
 /// once libposix has restored its process-local resources.
 pub const PM_OP_FORK_STATUS: u64 = 29;
+/// `FILE_PASS` (v12): `arg` = an open handle of the caller's FS
+/// session; its next launch (or respawn) hands the child a copy under
+/// the same number in the child's own session (srv-fs `GIVE`), before
+/// the child runs. A handle the caller does not hold refuses the
+/// launch; a refused launch passes nothing.
+pub const PM_OP_FILE_PASS: u64 = 30;
+/// Files one launch hands on at most ([`PM_OP_FILE_PASS`]).
+pub const PM_FILE_PASSES_MAX: usize = 64;
 
 /// A pipe's read end ([`PM_OP_PIPE_CLOSE`], [`PM_OP_PIPE_PASS`]).
 pub const PM_PIPE_READ: u64 = 1;
@@ -900,7 +909,7 @@ impl Request {
             PM_OP_INFO | PM_OP_NARROW => [self.opcode, self.tag, self.arg, self.arg2],
             PM_OP_LAUNCH_ATTR | PM_OP_RUNTIME | PM_OP_SETPGID | PM_OP_SETSID | PM_OP_GETPGID | PM_OP_STOPPED
             | PM_OP_PIPE_CREATE | PM_OP_PIPE_CAPS | PM_OP_PIPE_CLOSE | PM_OP_PIPE_PASS
-            | PM_OP_FORK | PM_OP_GETPPID | PM_OP_FORK_STATUS => {
+            | PM_OP_FORK | PM_OP_GETPPID | PM_OP_FORK_STATUS | PM_OP_FILE_PASS => {
                 [self.opcode, self.tag, self.arg, self.arg2]
             }
             PM_OP_KILL | PM_OP_STATUS | PM_OP_RESPAWN | PM_OP_AUTHORIZE | PM_OP_UNWATCH | PM_OP_LIST => {
@@ -964,6 +973,7 @@ impl Request {
                 | PM_OP_FORK
                 | PM_OP_GETPPID
                 | PM_OP_FORK_STATUS
+                | PM_OP_FILE_PASS
         )
     }
 }
@@ -1128,7 +1138,7 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 2048);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 11, "pipes the manager owns");
+        assert_eq!(PM_VERSION, 12, "files handed to the child");
         assert_eq!(PM_PID_FIRST, 0x1000, "the manager's first pid");
         assert_eq!(PM_PID_MAX, 0x7FFF_FFFF, "the wrap word (C's pid_t)");
         assert_eq!(PM_WAIT_FLAG_NOHANG, 1);

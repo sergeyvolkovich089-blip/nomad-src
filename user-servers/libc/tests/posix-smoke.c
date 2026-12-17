@@ -776,6 +776,24 @@ static int child_mode(const char *mode, int argc, char **argv) {
       if (write(1, buf, sizeof buf) <= 0)
         return 54;
   }
+  if (strcmp(mode, "execfile") == 0) { /* an open file (no CLOEXEC) at fd 3, then exec */
+    char *args[] = {"posix-smoke", 0};
+    char *envr[] = {"POSIX_SMOKE_CHILD=readfd3", 0};
+    int fd = open("/system/bin/posix-smoke", O_RDONLY);
+    if (fd < 0 || (fd != 3 && dup2(fd, 3) != 3))
+      return 55;
+    execve("/system/bin/posix-smoke", args, envr);
+    return 30 + errno;
+  }
+  if (strcmp(mode, "readfd3") == 0) { /* the file the old image left at fd 3 */
+    char head[4];
+    ssize_t n = read(3, head, 4);
+    if (n != 4) {
+      fprintf(stderr, "readfd3 n=%d e=%d\n", (int)n, errno);
+      return 56;
+    }
+    return memcmp(head, "\177ELF", 4) == 0 ? 73 : 57;
+  }
   if (strcmp(mode, "readstdin") == 0) { /* an open file as stdin: the ELF word */
     char head[4];
     ssize_t n = read(0, head, 4);
@@ -1096,6 +1114,19 @@ static int check_pipe_lives(void) {
   CHECK(waitpid(kid, &st, 0) == kid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
   close(p[0]);
   printf("posix-smoke: pipe lives %s (exec %ld ms, two writers %ld ms)\n", bad ? "FAILED" : "ok", ms_exec, ms_two);
+  return bad;
+}
+
+/* An open regular file across execve (`cmd < file` in a shell is
+ * fork, open, dup2, execve). */
+static int check_exec_file(void) {
+  int bad = 0;
+  int got = run_child("execfile", 0);
+  if (got != 73) {
+    printf("posix-smoke: exec file got=%d\n", got);
+    bad++;
+  } else
+    puts("posix-smoke: exec file ok");
   return bad;
 }
 
@@ -1641,9 +1672,8 @@ int main(int argc, char **argv) {
   failures += check_cross_pipe();
   failures += check_fork_pipe();
   failures += check_pipe_lives();
-  /* Off until srv-fs hands handles between sessions: the child gets
-   * EBADF today (ROADMAP B.3). */
-  (void)check_spawn_file;
+  failures += check_spawn_file();
+  failures += check_exec_file();
   failures += check_env_threads();
   failures += check_fair_share();
   /* Last: its orphaned grandchild gives memory back to our pool late,

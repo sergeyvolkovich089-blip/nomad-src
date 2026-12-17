@@ -2461,6 +2461,10 @@ impl crate::task::TaskPlane for RealTask {
         pipes::unmap(pipe);
     }
 
+    fn file_pass(&mut self, handle: u64) -> Result<(), Errno> {
+        self.pm_word(permabi::PM_OP_FILE_PASS, handle, 0).map(|_| ())
+    }
+
     fn pipe_ring(&mut self, channel: u64) {
         let _ = nomad::ipc::ipc_try_send(CapHandle(channel as usize), CapKind::Ref, pipeabi::PIPE_WAKE_WORD as usize);
     }

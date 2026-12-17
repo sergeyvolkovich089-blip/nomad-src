@@ -1189,6 +1189,31 @@ impl LaunchSeam for RealSeam {
         self.clone_fs(fs_cap, handles, if posix_root { fs::FS_CLONE_POSIX } else { 0 }).map(Some)
     }
 
+    fn fs_give(&mut self, source: u64, target: u64, handles: &[u64]) -> Result<(), u64> {
+        let mut conn = ReadConn::open(source, self.as_cap, self.ring_va + 0x2000).ok_or(0x1F2u64)?;
+        let void = CapHandle(VOID_CAP as usize);
+        for &handle in handles {
+            let mut msg = nomad::MsgRegs::ZEROED;
+            msg.r[1] = fs::FS_OP_GIVE;
+            msg.r[2] = 1;
+            msg.r[3] = handle;
+            msg.r[4] = target;
+            let mut reply_caps = [void; 4];
+            conn.get().call(&mut msg, &[void; 4], &mut reply_caps).map_err(|_| 0x1F3u64)?;
+            let reply = fs::Reply::decode(
+                &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]],
+                &reply_caps.map(|c| c.0 as u64),
+            );
+            if reply.window_cap != VOID_CAP {
+                let _ = nomad::cap::cap_destroy(CapHandle(reply.window_cap as usize));
+            }
+            if reply.status != fs::FS_OK {
+                return Err(reply.status);
+            }
+        }
+        Ok(())
+    }
+
     fn fs_end_session(&mut self, fs_cap: u64) {
         if fs_cap == 0 || fs_cap == VOID_CAP {
             return;

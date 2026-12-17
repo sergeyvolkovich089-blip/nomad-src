@@ -296,6 +296,13 @@ pub const FS_OP_OFD_BEGIN: u64 = 202;
 pub const FS_OP_OFD_END: u64 = 203;
 /// Set the status flags while this session holds the description's claim.
 pub const FS_OP_OFD_FLAGS: u64 = 204;
+/// `GIVE` (2026-12-17): `handle` = an open handle of the caller's
+/// session, `offset` = the brand of a session cloned from it (the
+/// `result0` of its `CLONE_SESSION`). The clone gets a copy of the
+/// handle under the same number, an open reference of its own charged
+/// to it. How srv-exec hands a launched child the files its
+/// descriptors name, before the child runs.
+pub const FS_OP_GIVE: u64 = 205;
 
 /// FS_OP_CLONE_SESSION's handle word: the clone's handle quota. `0`
 /// takes the source's; a larger word than the source holds is cut to
@@ -1561,7 +1568,7 @@ impl Request {
                 | FS_OP_XGET | FS_OP_XSET | FS_OP_XLIST | FS_OP_XREMOVE
                 | FS_OP_WATCH | FS_OP_EVENTS
                 | FS_OP_BIND_DATA | FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY
-                | FS_OP_SEARCH | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS
+                | FS_OP_SEARCH | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS | FS_OP_GIVE
         )
     }
 
@@ -1668,7 +1675,7 @@ impl Request {
             FS_OP_CACHE_PAGE if decode_cache_page(self.offset).is_none() => Err(FS_E_BOUNDS),
             FS_OP_CLOSE | FS_OP_REMOVE | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE
                 | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_SESSION_USER | FS_OP_TRUNCATE | FS_OP_DUP
-                | FS_OP_FSYNC | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS => Ok(()),
+                | FS_OP_FSYNC | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS | FS_OP_GIVE => Ok(()),
             // The byte count is the server's check (the area's size).
             FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY => Ok(()),
             _ => Err(FS_E_BAD_OPCODE), // unreachable past known_opcode

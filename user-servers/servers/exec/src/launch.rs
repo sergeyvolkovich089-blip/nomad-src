@@ -255,6 +255,14 @@ pub trait LaunchSeam {
         let _ = (fs_cap, handles, posix_root);
         Ok(None)
     }
+    /// v12: hands the session cloned under `target` (its brand) copies
+    /// of `handles` from the session `source` (srv-fs `GIVE`, on the
+    /// source's own cap: only the session a clone came from may give
+    /// it handles). The default gives nothing (a seam without FS).
+    fn fs_give(&mut self, source: u64, target: u64, handles: &[u64]) -> Result<(), u64> {
+        let _ = (source, target, handles);
+        Ok(())
+    }
     /// The rights of the user whose FS session `fs_cap` is (SRV.Auth's
     /// word behind `auth_door`): `Ok(None)` for a session of no user (a
     /// system server's), `Err` when the user's rights cannot be had (no
@@ -507,6 +515,10 @@ pub struct Limits {
     /// and channels; memfd later), each a tranche entry of role
     /// `PIPE_ROLE_FD_CAP`.
     pub fd_grants: [Option<FdGrant>; FD_GRANTS_MAX],
+    /// v12: FS handles of the caller's session the child gets under
+    /// the same numbers in its own (srv-fs `GIVE`, before it runs).
+    pub files: [u64; permabi::PM_FILE_PASSES_MAX],
+    pub nfiles: usize,
 }
 
 /// The most capabilities one launch hands on as descriptors.
@@ -534,7 +546,10 @@ pub struct FdGrant {
 }
 
 impl Limits {
-    pub const NONE: Self = Self { ceiling: u64::MAX, withhold: 0, fd_grants: [None; FD_GRANTS_MAX] };
+    pub const NONE: Self = Self {
+        ceiling: u64::MAX, withhold: 0, fd_grants: [None; FD_GRANTS_MAX],
+        files: [0; permabi::PM_FILE_PASSES_MAX], nfiles: 0,
+    };
 }
 
 /// Runs the whole pipeline for one `LAUNCH` request. The `brand` is
@@ -704,8 +719,16 @@ pub fn launch<S: LaunchSeam>(
         // instead of sharing the launcher's session; closed on death/respawn.
         let (grant_cap, brand) = if word == permabi::SERVICE_FS {
             match seam.fs_clone_session(*conveyed, manifest.fs_handles, manifest.posix_root) {
-                Ok(Some((cloned_cap, _cloned_brand))) => {
+                Ok(Some((cloned_cap, cloned_brand))) => {
                     app_fs_session = cloned_cap;
+                    // v12: the files the parent's descriptors name.
+                    let files = &limits.files[..limits.nfiles];
+                    if !files.is_empty() {
+                        if let Err(e) = seam.fs_give(*conveyed, cloned_brand, files) {
+                            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
+                            return Err((permabi::PM_E_NO_AUTHORITY, e));
+                        }
+                    }
                     (cloned_cap, word_brand(word))
                 }
                 Ok(None) if !manifest.posix_root => (*conveyed, word_brand(word)),

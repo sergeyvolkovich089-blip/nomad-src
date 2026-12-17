@@ -2524,6 +2524,41 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
         }
         let mut map = crate::task::compile_fd_map(&view, extra, actions)?;
+        // PM v12 (2026-12-17): the child has a session of its own; the
+        // manager has srv-fs copy each file the map names into it under
+        // the same number before the child runs. Inherited handles stay
+        // the parent's (no alias, no reap-close); the files opened for
+        // the child ride the ledger and close at the reap (or now, on a
+        // refusal). An old manager answers ENOSYS: the DUP word below.
+        let mut given: BTreeSet<u64> = BTreeSet::new();
+        let mut passing = true;
+        for row in map.iter().filter(|r| r.plane == crate::task::PLANE_FS) {
+            if !given.insert(row.handle) {
+                continue;
+            }
+            match self.planes.task().file_pass(row.handle) {
+                Ok(()) => {}
+                Err(Errno::NoSys) if given.len() == 1 => {
+                    passing = false;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if passing {
+            let aliases: Vec<u64> = extra
+                .iter()
+                .filter(|r| r.plane == crate::task::PLANE_FS)
+                .map(|r| r.handle)
+                .collect();
+            let mut passed: BTreeSet<u64> = BTreeSet::new();
+            for row in map.iter().filter(|r| r.plane == crate::task::PLANE_PIPE) {
+                if passed.insert(row.handle) {
+                    self.planes.task().pipe_pass(row.handle >> 2, row.handle & 3)?;
+                }
+            }
+            return Ok((map, aliases));
+        }
         // The alias word: the inherited Fs rows DUP (one alias per
         // HANDLE — a Dup action's copy reuses it), the freshly opened
         // rows already belong to the child (the parent holds them

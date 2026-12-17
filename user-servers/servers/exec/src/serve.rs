@@ -156,13 +156,24 @@ pub struct LaunchAttrs {
     /// v11 `PIPE_PASS`: pipe ends the child gets, `id << 2 | ends`.
     pub passes: [u64; PASSES_MAX],
     pub npasses: usize,
+    /// v12 `FILE_PASS`: FS handles of the caller the child gets.
+    pub files: [u64; permabi::PM_FILE_PASSES_MAX],
+    pub nfiles: usize,
 }
 
 /// The most pipes one launch hands on (each takes three grants).
 pub const PASSES_MAX: usize = 4;
 
 impl LaunchAttrs {
-    pub const NONE: Self = Self { signals: None, pgroup: None, setsid: false, passes: [0; PASSES_MAX], npasses: 0 };
+    pub const NONE: Self = Self {
+        signals: None, pgroup: None, setsid: false, passes: [0; PASSES_MAX], npasses: 0,
+        files: [0; permabi::PM_FILE_PASSES_MAX], nfiles: 0,
+    };
+
+    /// The FS handles the child gets.
+    pub fn files(&self) -> &[u64] {
+        &self.files[..self.nfiles]
+    }
 
     /// The passes as (id, ends).
     pub fn passes(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
@@ -261,6 +272,25 @@ impl ArgvStore {
         }
         self.attrs.passes[self.attrs.npasses] = id << 2 | ends;
         self.attrs.npasses += 1;
+        true
+    }
+
+    /// `FILE_PASS`: the next launch of `brand` hands on its FS handle
+    /// `handle` (srv-fs checks it at the launch). A handle named twice
+    /// passes once. `false` — another brand's launch is pending, or the
+    /// launch passes [`permabi::PM_FILE_PASSES_MAX`] already.
+    pub fn pass_file(&mut self, brand: u64, handle: u64) -> bool {
+        if !self.claim(brand) {
+            return false;
+        }
+        if self.attrs.files().contains(&handle) {
+            return true;
+        }
+        if self.attrs.nfiles == permabi::PM_FILE_PASSES_MAX {
+            return false;
+        }
+        self.attrs.files[self.attrs.nfiles] = handle;
+        self.attrs.nfiles += 1;
         true
     }
 
@@ -756,6 +786,9 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     at += 1;
                 }
             }
+            // v12: the caller's files the child gets (srv-fs GIVE).
+            limits.files = attrs.files;
+            limits.nfiles = attrs.nfiles;
             if let Some(p) = parent {
                 // No purse: the program's own launch. The caps arrive
                 // packed (a train has no gaps): a console launch's
@@ -1040,6 +1073,15 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
 
         permabi::PM_OP_PIPE_CREATE | permabi::PM_OP_PIPE_CAPS | permabi::PM_OP_PIPE_CLOSE | permabi::PM_OP_PIPE_PASS => {
             pipe_op(state, seam, &req, brand)
+        }
+        permabi::PM_OP_FILE_PASS => {
+            if caller_row(state.registry, brand).filter(|a| a.exit.is_none()).is_none() {
+                Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY)
+            } else if state.pending.pass_file(brand, req.arg) {
+                Reply::words(req.tag, 0, 0)
+            } else {
+                Reply::err_detail(req.tag, PM_E_ARGS, req.arg)
+            }
         }
         permabi::PM_OP_LAUNCH_ATTR => {
             if state.pending.attr(brand, req.arg, req.arg2) {
@@ -1421,6 +1463,9 @@ mod tests {
         fs_clone: Option<u64>,
         /// The sessions cloned from and the pools split (the source words).
         cloned_from: Vec<u64>,
+        /// `fs_give` calls: (source, target brand, handles).
+        gives: Vec<(u64, u64, Vec<u64>)>,
+        give_refusal: Option<u64>,
         split_from: Vec<u64>,
         /// The console senders granted (sender, role).
         consoles: Vec<(u64, u64)>,
@@ -1452,6 +1497,8 @@ mod tests {
                 stack_reserves: Vec::new(),
                 fs_clone: None,
                 cloned_from: Vec::new(),
+                gives: Vec::new(),
+                give_refusal: None,
                 split_from: Vec::new(),
                 consoles: Vec::new(),
             }
@@ -1480,7 +1527,14 @@ mod tests {
         fn fs_clone_session(&mut self, fs_cap: u64, handles: u32, _posix_root: bool) -> Result<Option<(u64, u64)>, u64> {
             self.fs_quotas.push(handles);
             self.cloned_from.push(fs_cap);
-            Ok(self.fs_clone.map(|cap| (cap, 0)))
+            Ok(self.fs_clone.map(|cap| (cap, cap + 1)))
+        }
+        fn fs_give(&mut self, source: u64, target: u64, handles: &[u64]) -> Result<(), u64> {
+            if let Some(e) = self.give_refusal {
+                return Err(e);
+            }
+            self.gives.push((source, target, handles.to_vec()));
+            Ok(())
         }
         fn read_file(&mut self, handle: u64, out: &mut [u8]) -> Result<usize, u64> {
             let Some((_, bytes)) = self.files.iter().find(|(h, _)| *h == handle) else {
@@ -1841,6 +1895,29 @@ mod tests {
         // A plain launch conveying a cap but no purse is not a program's.
         let odd = Request { caps, ..launch_req() };
         assert_eq!(serve(&mut perm, &mut seam_for(fs_only), odd, p).status, permabi::PM_E_NO_AUTHORITY);
+
+        // v12: the files named go to the child's clone, from the
+        // parent's session, once each; the word is consumed.
+        let pass = |h| Request { opcode: permabi::PM_OP_FILE_PASS, arg: h, arg2: 0, ..launch_req() };
+        for h in [5, 9, 5] {
+            assert_eq!(serve(&mut perm, &mut seam_for(fs_only), pass(h), p).status, PM_OK);
+        }
+        let mut seam = seam_for(fs_only);
+        seam.fs_clone = Some(0x820);
+        let child = serve(&mut perm, &mut seam, Request { caps: void, ..launch_req() }, p);
+        assert_eq!(child.status, PM_OK);
+        assert_eq!(seam.gives, [(0x800, 0x821, alloc::vec![5, 9])]);
+        let mut seam = seam_for(fs_only);
+        assert_eq!(serve(&mut perm, &mut seam, Request { caps: void, ..launch_req() }, p).status, PM_OK);
+        assert!(seam.gives.is_empty(), "a pass rides one launch");
+        // srv-fs refuses a handle: the launch refuses whole.
+        assert_eq!(serve(&mut perm, &mut seam_for(fs_only), pass(77), p).status, PM_OK);
+        let mut seam = seam_for(fs_only);
+        seam.give_refusal = Some(fs::FS_E_BAD_HANDLE);
+        let refused = serve(&mut perm, &mut seam, Request { caps: void, ..launch_req() }, p);
+        assert_eq!((refused.status, refused.word0), (permabi::PM_E_NO_AUTHORITY, fs::FS_E_BAD_HANDLE));
+        // Not a registered app: no files to pass.
+        assert_eq!(serve(&mut perm, &mut seam_for(fs_only), pass(5), 0xDEAD).status, permabi::PM_E_NO_AUTHORITY);
     }
 
     /// A launch takes only its own brand's pending words: another

@@ -225,6 +225,9 @@ pub struct Session {
     /// The logged-on user the session was made for (a clone's is its
     /// source's); `None` for every other session.
     uid: Option<u32>,
+    /// The session this one was cloned from (2026-12-17): only that
+    /// session may hand it open handles ([`Vfs::give`]).
+    cloned_from: Option<u64>,
     auth_session: u64,
 }
 
@@ -992,6 +995,7 @@ impl Vfs {
         let clone = self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?;
         (clone.labels, clone.uid, clone.auth_session) = (labels, uid, id);
         clone.posix_root = posix_root;
+        clone.cloned_from = Some(source);
         Ok(())
     }
 
@@ -1016,6 +1020,7 @@ impl Vfs {
             system: false,
             uid: session.uid,
             auth_session: session.auth_session,
+            cloned_from: Some(source),
         };
         self.handle_spent += clone.charge;
         for fid in clone.fids.values() {
@@ -1268,6 +1273,7 @@ impl Vfs {
                 system,
                 uid: None,
                 auth_session: 0,
+                cloned_from: None,
             },
         );
         // The attach handle rides every registration (the Tattach
@@ -2545,6 +2551,34 @@ impl Vfs {
             fid.clone()
         };
         self.alloc_handle(brand, fid)
+    }
+
+    /// `GIVE` (2026-12-17): the open handle `handle` of `source` gets
+    /// a copy under the SAME number in `target`, a session cloned from
+    /// `source` (a launched child's, before it runs: srv-exec hands it
+    /// the files the parent's descriptors name). The copy is an open
+    /// reference of its own — closing either leaves the other — and is
+    /// charged to `target`. No authority is widened: the node, the
+    /// generation and the clone's rights mask are what the source
+    /// already holds. The number taken in `target` refuses `BUSY`.
+    pub fn give(&mut self, source: u64, handle: u64, target: u64) -> Result<(), u64> {
+        if self.session(target)?.cloned_from != Some(source) {
+            return Err(FS_E_PERM);
+        }
+        let fid = self.fid(source, handle)?.clone();
+        if self.session(target)?.fids.contains_key(&handle) {
+            return Err(fs::FS_E_BUSY);
+        }
+        let cost = fid.cost();
+        self.charge_handle(target, cost)?;
+        let key = (fid.backend, fid.node);
+        let session = self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?;
+        session.fids.insert(handle, fid);
+        session.next_handle = session.next_handle.max(handle.saturating_add(1));
+        session.charge += cost;
+        self.handle_spent += cost;
+        *self.open_refs.entry(key).or_insert(0) += 1;
+        Ok(())
     }
 
     /// `FSYNC`: the durability fence (plan #1, 2026-11-15) — the

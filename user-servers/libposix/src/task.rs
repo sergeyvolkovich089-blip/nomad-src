@@ -893,6 +893,13 @@ pub trait TaskPlane {
     /// Unmaps the pipe and drops the references (both ends gone here).
     fn pipe_forget(&mut self, _pipe: &SharedPipe) {}
 
+    /// PM v12: the next launch hands the child a copy of this FS handle
+    /// under the same number in its own session. `ENOSYS` — an old
+    /// manager: the child shares the session (the DUP alias word).
+    fn file_pass(&mut self, _handle: u64) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
+
     /// One wake word onto a pipe channel.
     fn pipe_ring(&mut self, _channel: u64) {}
 
@@ -931,6 +938,10 @@ pub struct FakeTaskPlane {
     pub pipes: Vec<(u64, Vec<u64>, u64)>,
     /// The `PIPE_PASS` ledger.
     pub passes: Vec<(u64, u64)>,
+    /// v12: the fake hands files on (off — `ENOSYS`, an old manager).
+    pub files_on: bool,
+    /// The `FILE_PASS` ledger.
+    pub file_passes: Vec<u64>,
 }
 
 impl FakeTaskPlane {
@@ -960,6 +971,8 @@ impl FakeTaskPlane {
             pipes_on: false,
             pipes: Vec::new(),
             passes: Vec::new(),
+            files_on: false,
+            file_passes: Vec::new(),
         }
     }
 
@@ -1001,6 +1014,14 @@ impl TaskPlane for FakeTaskPlane {
     fn pipe_pass(&mut self, id: u64, ends: u64) -> Result<(), Errno> {
         self.passes.push((id, ends));
         self.pipe_counts(id);
+        Ok(())
+    }
+
+    fn file_pass(&mut self, handle: u64) -> Result<(), Errno> {
+        if !self.files_on {
+            return Err(Errno::NoSys);
+        }
+        self.file_passes.push(handle);
         Ok(())
     }
 

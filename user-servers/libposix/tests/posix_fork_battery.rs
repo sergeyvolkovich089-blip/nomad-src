@@ -167,6 +167,9 @@ impl TaskPlane for SharedTask {
     fn pipe_pass(&mut self, id: u64, ends: u64) -> Result<(), Errno> {
         self.inner.borrow_mut().pipe_pass(id, ends)
     }
+    fn file_pass(&mut self, handle: u64) -> Result<(), Errno> {
+        self.inner.borrow_mut().file_pass(handle)
+    }
     fn spawn(&mut self, req: &SpawnRequest) -> Result<u64, Errno> {
         if self.refuse_spawn.get() {
             return Err(Errno::NoSys); // the plane refused: the rollback's own word
@@ -383,6 +386,30 @@ fn the_cloexec_filter() {
     let row = req.fd_map.iter().find(|r| r.fd == 5).unwrap();
     assert_eq!((row.plane, row.handle), (PLANE_FS, 101));
     assert!(!req.fd_map.iter().any(|r| r.fd == 3 || r.fd == 4 || r.fd == 9));
+}
+
+/// PM v12: the child's own session gets the parent's files under the
+/// same numbers — the map names the parent's handles, the manager is
+/// told each once, nothing is DUP'd and nothing rides the reap ledger.
+#[test]
+fn a_manager_that_hands_files_on_gets_the_parents_own_handles() {
+    let mut w = world();
+    w.task.borrow_mut().files_on = true;
+    let a = w.state.open("/a", O_RDONLY).unwrap();
+    let b = w.state.open("/b", O_RDONLY | O_CLOEXEC).unwrap();
+    assert_eq!(w.state.dup2(a, 7).unwrap(), 7);
+    spawn(&mut w);
+    let req = w.task.borrow().last_request.clone().unwrap();
+    let rows: Vec<_> = req.fd_map.iter().filter(|r| r.plane == PLANE_FS).collect();
+    assert_eq!(rows.len(), 2, "{:?}", req.fd_map);
+    let own = rows[0].handle;
+    assert!(own < 101, "the parent's own handle, not a DUP alias: {own}");
+    assert!(rows.iter().all(|r| r.handle == own && (r.fd == a || r.fd == 7)));
+    assert!(!req.fd_map.iter().any(|r| r.fd == b));
+    assert_eq!(w.task.borrow().file_passes, vec![own], "once per handle");
+    // The parent's file is its own still: it reads after the launch.
+    let mut buf = [0u8; 4];
+    assert!(w.state.read(a, &mut buf).is_ok());
 }
 
 /// The alias ledger's reap word: a reaped child's handles close on

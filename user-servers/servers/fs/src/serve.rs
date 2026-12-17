@@ -605,6 +605,10 @@ impl<K: KernelSeam> FsServer<K> {
                     Err(status) => Reply::err(req.tag, status),
                 }
             }
+            fs::FS_OP_GIVE => match self.vfs.give(brand, req.handle, req.offset) {
+                Ok(()) => Reply::ok(req.tag, 0, 0),
+                Err(e) => Reply::err(req.tag, e),
+            },
             fs::FS_OP_SESSION_LIMITS => match self.vfs.session_limits(brand) {
                 Ok((quota, held)) => Reply::ok(req.tag, u64::from(quota), held as u64),
                 Err(e) => Reply::err(req.tag, e),
@@ -2835,6 +2839,35 @@ mod tests {
         assert_eq!(request(&mut srv, child, fs::FS_OP_OFD_BEGIN, 0).status, fs::FS_OK);
         assert_eq!(call(&mut srv, child, [fs::FS_OP_END_SESSION, 1, 0, 0], caps).status, fs::FS_OK);
         assert_eq!(request(&mut srv, 7, fs::FS_OP_OFD_BEGIN, 0).result0, 20);
+    }
+
+    #[test]
+    fn a_clone_is_given_its_parents_file_under_the_same_number() {
+        let mut srv = world();
+        let caps = [VOID_CAP; 4];
+        let handle = open_inline(&mut srv, 7, "/boot/note.txt").result0;
+        let child = call(&mut srv, 7, [fs::FS_OP_CLONE_SESSION, 1, 0, 0], caps).result0;
+        let stranger = call(&mut srv, 7, [fs::FS_OP_CLONE_SESSION, 1, 0, 0], caps).result0;
+        // Not yet given: the child's table has no such handle.
+        let mut buf = [0u8; 8];
+        assert_eq!(srv.vfs.read(child, handle, 0, &mut buf), Err(fs::FS_E_BAD_HANDLE));
+        let give = |srv: &mut FsServer<FakeKernel>, from: u64, h: u64, to: u64| {
+            call(srv, from, [fs::FS_OP_GIVE, 1, h, to], caps).status
+        };
+        assert_eq!(give(&mut srv, 7, handle, child), fs::FS_OK);
+        assert_eq!(give(&mut srv, 7, handle, child), fs::FS_E_BUSY, "the number is taken");
+        // Only the session it was cloned from gives; no handle, no gift.
+        assert_eq!(give(&mut srv, stranger, handle, child), fs::FS_E_PERM);
+        assert_eq!(give(&mut srv, child, handle, stranger), fs::FS_E_PERM);
+        assert_eq!(give(&mut srv, 7, 999, stranger), fs::FS_E_BAD_HANDLE);
+        let n = srv.vfs.read(child, handle, 0, &mut buf).unwrap();
+        assert!(n > 0);
+        // A copy of its own: the parent's close leaves it; a new open in
+        // the child never lands on the given number.
+        srv.vfs.close(7, handle).unwrap();
+        assert_eq!(srv.vfs.read(child, handle, 0, &mut buf).unwrap(), n);
+        let fresh = open_inline(&mut srv, child, "/boot/note.txt").result0;
+        assert!(fresh > handle);
     }
 
     #[test]
