@@ -27,6 +27,10 @@ struct FrameWorld {
     written: HashMap<u64, Vec<u8>>,
     dropped: Vec<u64>,
     next: u64,
+    sent: Vec<(u64, u64)>,
+    /// Channels that answer Dead / Full.
+    dead: Vec<u64>,
+    full: Vec<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -69,6 +73,17 @@ impl Frames for Frames_ {
     }
     fn drop_cap(&mut self, cap: u64) {
         self.0.borrow_mut().dropped.push(cap);
+    }
+    fn send_word(&mut self, cap: u64, word: u64) -> Sent {
+        let mut w = self.0.borrow_mut();
+        if w.dead.contains(&cap) {
+            return Sent::Dead;
+        }
+        if w.full.contains(&cap) {
+            return Sent::Full;
+        }
+        w.sent.push((cap, word));
+        Sent::Yes
     }
 }
 
@@ -486,10 +501,14 @@ fn trust_query_epoch_and_the_anchor_list() {
 fn events_are_queued_for_the_watchers() {
     let mut w = world();
     let short = id(&kp(1)).short();
-    call(&mut w, ADMIN, KEYS_OP_ANCHOR_REVOKE, short, 0, VOID_CAP);
+    // `prepare` leaves the queue for the watchers' flush (`serve` flushes).
+    w.keys.prepare(ADMIN, [KEYS_OP_ANCHOR_REVOKE, 77, short, 0], [VOID_CAP; 4]);
     let proof = w.frames.put(&statement(&w, &kp(1), true, 1));
     // The root is revoked now: the statement is refused, no event for it.
-    assert_ne!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, proof)), KEYS_OK);
+    match w.keys.prepare(USER, [KEYS_OP_DEVMODE_SET, 78, 1, 0], [proof, VOID_CAP, VOID_CAP, VOID_CAP]) {
+        crate::core::Prepared::Done(a) => assert_ne!(a.data[1], KEYS_OK),
+        _ => panic!("a quick word"),
+    }
     let ev = w.keys.take_events();
     assert_eq!(ev, std::vec![KEYS_EVENT_REVOKED << 32 | short & 0xFFFF_FFFF]);
     assert!(w.keys.take_events().is_empty());
@@ -498,7 +517,7 @@ fn events_are_queued_for_the_watchers() {
 #[test]
 fn later_stage_words_answer_unsupported_and_unknown_ones_bad_opcode() {
     let mut w = world();
-    for op in [KEYS_OP_KEY_OPEN, KEYS_OP_SIGN, KEYS_OP_UNWRAP, KEYS_OP_SYNC, KEYS_OP_LICENSE_OPEN, KEYS_OP_WATCH] {
+    for op in [KEYS_OP_KEY_OPEN, KEYS_OP_SIGN, KEYS_OP_UNWRAP, KEYS_OP_SYNC, KEYS_OP_LICENSE_OPEN] {
         assert_eq!(status(call(&mut w, ADMIN, op, 0, 0, VOID_CAP)), KEYS_E_UNSUPPORTED, "op {op}");
     }
     assert_eq!(status(call(&mut w, ADMIN, 9999, 0, 0, VOID_CAP)), KEYS_E_BAD_OPCODE);
@@ -599,4 +618,270 @@ fn without_a_platform_key_no_statement_is_accepted() {
     let cap = w.frames.put(&proof);
     let r = keys.serve(USER, [KEYS_OP_DEVMODE_SET, 3, 1, 0], [cap, VOID_CAP, VOID_CAP, VOID_CAP]).data;
     assert_eq!(r[1], KEYS_E_DENIED);
+}
+
+// -- watchers ---------------------------------------------------------------
+
+fn watch(w: &mut World, badge: u64, word: u64, cap: u64) -> u64 {
+    status(call(w, badge, KEYS_OP_WATCH, word, 0, cap))
+}
+
+fn revoke_app(w: &mut World) {
+    assert_eq!(status(call(w, ADMIN, KEYS_OP_ANCHOR_REVOKE, id(&kp(2)).short(), 0, VOID_CAP)), KEYS_OK);
+}
+
+#[test]
+fn a_watcher_hears_the_events_and_keeps_its_channel() {
+    let mut w = world();
+    let ch = w.frames.blank();
+    assert_eq!(watch(&mut w, USER, 0, ch), KEYS_OK);
+    assert_eq!(w.keys.watcher_count(), 1);
+    assert!(!w.frames.0.borrow().dropped.contains(&ch), "the table keeps the channel");
+    revoke_app(&mut w);
+    let ev = KEYS_EVENT_REVOKED << 32 | id(&kp(2)).short() & 0xFFFF_FFFF;
+    assert_eq!(w.frames.0.borrow().sent, std::vec![(ch, ev)]);
+    // The queue is drained: another request sends nothing more.
+    call(&mut w, USER, KEYS_OP_EPOCH, 0, 0, VOID_CAP);
+    assert_eq!(w.frames.0.borrow().sent.len(), 1);
+}
+
+#[test]
+fn a_watcher_may_ask_for_a_word_of_its_own() {
+    let mut w = world();
+    let ch = w.frames.blank();
+    assert_eq!(watch(&mut w, USER, 0xAB, ch), KEYS_OK);
+    revoke_app(&mut w);
+    assert_eq!(w.frames.0.borrow().sent, std::vec![(ch, 0xAB)]);
+}
+
+#[test]
+fn a_second_subscription_of_a_client_replaces_the_first() {
+    let mut w = world();
+    let (a, b) = (w.frames.blank(), w.frames.blank());
+    assert_eq!(watch(&mut w, USER, 0, a), KEYS_OK);
+    assert_eq!(watch(&mut w, USER, 0, b), KEYS_OK);
+    assert_eq!(w.keys.watcher_count(), 1);
+    assert!(w.frames.0.borrow().dropped.contains(&a), "the old channel is closed");
+    revoke_app(&mut w);
+    let sent = w.frames.0.borrow().sent.clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, b);
+    // Another client has its own.
+    let c = w.frames.blank();
+    assert_eq!(watch(&mut w, USER + 1, 0, c), KEYS_OK);
+    assert_eq!(w.keys.watcher_count(), 2);
+}
+
+#[test]
+fn a_dead_channel_ends_the_subscription_a_full_one_loses_the_event() {
+    let mut w = world();
+    let (dead, full, ok) = (w.frames.blank(), w.frames.blank(), w.frames.blank());
+    {
+        let mut f = w.frames.0.borrow_mut();
+        f.dead.push(dead);
+        f.full.push(full);
+    }
+    assert_eq!(watch(&mut w, 11, 0, dead), KEYS_OK);
+    assert_eq!(watch(&mut w, 12, 0, full), KEYS_OK);
+    assert_eq!(watch(&mut w, 13, 0, ok), KEYS_OK);
+    revoke_app(&mut w);
+    assert_eq!(w.keys.watcher_count(), 2, "only the dead one is gone");
+    assert!(w.frames.0.borrow().dropped.contains(&dead));
+    assert!(!w.frames.0.borrow().dropped.contains(&full));
+    assert_eq!(w.frames.0.borrow().sent.len(), 1, "only the live channel heard it");
+}
+
+#[test]
+fn a_gone_client_loses_its_subscription() {
+    let mut w = world();
+    let ch = w.frames.blank();
+    watch(&mut w, USER, 0, ch);
+    w.keys.disconnected(USER);
+    assert_eq!(w.keys.watcher_count(), 0);
+    assert!(w.frames.0.borrow().dropped.contains(&ch));
+    revoke_app(&mut w);
+    assert!(w.frames.0.borrow().sent.is_empty());
+}
+
+#[test]
+fn the_watcher_table_is_bounded_and_a_void_channel_is_refused() {
+    let mut w = world();
+    assert_eq!(watch(&mut w, USER, 0, VOID_CAP), KEYS_E_BAD_FRAME);
+    for badge in 0..crate::core::MAX_WATCHERS as u64 {
+        let ch = w.frames.blank();
+        assert_eq!(watch(&mut w, 100 + badge, 0, ch), KEYS_OK);
+    }
+    let extra = w.frames.blank();
+    assert_eq!(watch(&mut w, 999, 0, extra), KEYS_E_FULL);
+    assert!(w.frames.0.borrow().dropped.contains(&extra), "a refused channel is closed");
+    // A client already in the table may still replace its own.
+    let again = w.frames.blank();
+    assert_eq!(watch(&mut w, 100, 0, again), KEYS_OK);
+}
+
+// -- workers ----------------------------------------------------------------
+
+use crate::serve::{KeysHandler, Lanes};
+use nomad::server::{Handler, Reply, ReplyToken};
+
+/// Lanes that run their jobs when the test says so.
+#[derive(Default)]
+struct QueueLanes {
+    queued: std::collections::VecDeque<crate::core::Job>,
+    done: std::collections::VecDeque<crate::core::Done>,
+    capacity: usize,
+}
+
+#[derive(Clone, Default)]
+struct SharedLanes(Rc<std::cell::RefCell<QueueLanes>>);
+
+impl SharedLanes {
+    fn with_capacity(n: usize) -> Self {
+        let l = SharedLanes::default();
+        l.0.borrow_mut().capacity = n;
+        l
+    }
+    fn run_all(&self) {
+        let mut l = self.0.borrow_mut();
+        while let Some(job) = l.queued.pop_front() {
+            let done = job.run();
+            l.done.push_back(done);
+        }
+    }
+}
+
+impl Lanes for SharedLanes {
+    fn submit(&mut self, job: crate::core::Job) -> Result<(), crate::core::Job> {
+        let mut l = self.0.borrow_mut();
+        if l.queued.len() >= l.capacity {
+            return Err(job);
+        }
+        l.queued.push_back(job);
+        Ok(())
+    }
+    fn take(&mut self) -> Option<crate::core::Done> {
+        self.0.borrow_mut().done.pop_front()
+    }
+}
+
+fn sync_data(r: &Reply) -> [u64; 4] {
+    match r {
+        Reply::Sync { data, .. } => *data,
+        _ => panic!("not a sync reply"),
+    }
+}
+
+#[test]
+fn a_verification_goes_to_a_worker_and_its_reply_comes_later() {
+    let mut w = world();
+    let lanes = SharedLanes::with_capacity(8);
+    let f = verify_frame(&msg(1), &kp(2), &id(&kp(2)).0, &[]);
+    let cap = w.frames.put(&f);
+    let mut h = KeysHandler::new(&mut w.keys, Some(Box::new(lanes.clone())));
+    let token = ReplyToken::for_test(1, 1);
+    let r = h.request_token(token, USER, [KEYS_OP_VERIFY, 5, KEYS_PURPOSE_APP_SIGN, 0], [cap, VOID_CAP, VOID_CAP, VOID_CAP]);
+    assert!(matches!(r, Reply::Deferred));
+    assert_eq!(h.pending(), 1);
+    assert!(h.take_completed().is_none(), "the worker has not run yet");
+    lanes.run_all();
+    let (t, reply) = h.take_completed().expect("completed");
+    assert_eq!(t.conn(), 1);
+    let d = sync_data(&reply);
+    assert_eq!((d[0], d[1]), (5, KEYS_OK));
+    assert_eq!(h.pending(), 0);
+    assert!(h.take_completed().is_none());
+}
+
+#[test]
+fn quick_words_answer_at_once_and_the_gate_rides_a_worker() {
+    let mut w = world();
+    let lanes = SharedLanes::with_capacity(8);
+    let rec = w.frames.put(&gate_record(&kp(2), 1, 2));
+    let mut h = KeysHandler::new(&mut w.keys, Some(Box::new(lanes.clone())));
+    let r = h.request_token(ReplyToken::for_test(1, 1), USER, [KEYS_OP_EPOCH, 3, 0, 0], [VOID_CAP; 4]);
+    assert_eq!(sync_data(&r)[1], KEYS_OK);
+    assert_eq!(h.pending(), 0);
+    let r = h.request_token(
+        ReplyToken::for_test(2, 2),
+        permabi::PM_GATE_BRAND,
+        [permabi::PM_OP_AUTHORIZE, 4, 0, 0],
+        [rec, VOID_CAP, VOID_CAP, VOID_CAP],
+    );
+    assert!(matches!(r, Reply::Deferred));
+    lanes.run_all();
+    let (_, reply) = h.take_completed().unwrap();
+    assert_eq!(sync_data(&reply), [4, permabi::PM_OK, permabi::PM_AUTH_VERIFIED, 0]);
+}
+
+#[test]
+fn a_full_queue_is_served_on_the_front() {
+    let mut w = world();
+    let lanes = SharedLanes::with_capacity(0);
+    let f = verify_frame(&msg(1), &kp(2), &id(&kp(2)).0, &[]);
+    let cap = w.frames.put(&f);
+    let mut h = KeysHandler::new(&mut w.keys, Some(Box::new(lanes)));
+    let r = h.request_token(ReplyToken::for_test(1, 1), USER, [KEYS_OP_VERIFY, 6, 1, 0], [cap, VOID_CAP, VOID_CAP, VOID_CAP]);
+    assert_eq!(sync_data(&r)[1], KEYS_OK);
+    assert_eq!(h.pending(), 0);
+}
+
+#[test]
+fn no_workers_means_the_front_verifies() {
+    let mut w = world();
+    let f = verify_frame(&msg(1), &kp(2), &id(&kp(2)).0, &[]);
+    let cap = w.frames.put(&f);
+    let mut h = KeysHandler::new(&mut w.keys, None);
+    let r = h.request_token(ReplyToken::for_test(1, 1), USER, [KEYS_OP_VERIFY, 6, 1, 0], [cap, VOID_CAP, VOID_CAP, VOID_CAP]);
+    assert_eq!(sync_data(&r)[1], KEYS_OK);
+    assert!(h.take_completed().is_none());
+}
+
+#[test]
+fn a_job_finishes_under_the_snapshot_it_was_received_under() {
+    let mut w = world();
+    let lanes = SharedLanes::with_capacity(8);
+    let f = verify_frame(&msg(1), &kp(2), &id(&kp(2)).0, &[]);
+    let cap = w.frames.put(&f);
+    let short = id(&kp(2)).short();
+    let mut h = KeysHandler::new(&mut w.keys, Some(Box::new(lanes.clone())));
+    let r = h.request_token(ReplyToken::for_test(1, 1), USER, [KEYS_OP_VERIFY, 7, 1, 0], [cap, VOID_CAP, VOID_CAP, VOID_CAP]);
+    assert!(matches!(r, Reply::Deferred));
+    // The anchor is revoked while the job waits: a request received
+    // before the revocation completes before it (epoch 1), and the next
+    // request sees the revocation.
+    let r = h.request_token(ReplyToken::for_test(2, 2), ADMIN, [KEYS_OP_ANCHOR_REVOKE, 8, short, 0], [VOID_CAP; 4]);
+    assert_eq!(sync_data(&r)[1], KEYS_OK);
+    lanes.run_all();
+    let (_, reply) = h.take_completed().unwrap();
+    let d = sync_data(&reply);
+    assert_eq!((d[1], d[2]), (KEYS_OK, 1));
+}
+
+#[test]
+fn jobs_run_on_real_threads_and_share_the_cache() {
+    crate::sync::set_threaded();
+    let mut w = world();
+    let (root, leaf) = (kp(1), kp(21));
+    let lc = cert(&root, &leaf, purpose::APP_SIGN, 0);
+    // Prepare many jobs on the front, run them on threads.
+    let mut jobs = Vec::new();
+    for n in 0..24u8 {
+        let f = verify_frame(&msg(n), &leaf, &[0; 32], &[lc]);
+        let cap = w.frames.put(&f);
+        match w.keys.prepare(USER, [KEYS_OP_VERIFY, n as u64, 1, 1], [cap, VOID_CAP, VOID_CAP, VOID_CAP]) {
+            crate::core::Prepared::Job(j) => jobs.push(j),
+            _ => panic!("a verification is a job"),
+        }
+    }
+    let handles: Vec<_> = jobs.into_iter().map(|j| std::thread::spawn(move || j.run())).collect();
+    let mut ok = 0;
+    for h in handles {
+        let d = h.join().unwrap();
+        assert_eq!(d.answer.data[1], KEYS_OK);
+        ok += 1;
+    }
+    assert_eq!(ok, 24);
+    // The chain was verified a few times at most (races on a cold cache),
+    // and served from the cache otherwise.
+    assert!(w.keys.cache_hits() >= 1, "hits: {}", w.keys.cache_hits());
 }

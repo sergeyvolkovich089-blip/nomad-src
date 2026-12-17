@@ -12,6 +12,7 @@
 //! verifies (anchors that never expire need no clock, anchors that
 //! expire are refused).
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -22,6 +23,8 @@ use libtrust::{
     Context, DevModeStatement, KeyId, RevokedList, TrustError, Verified, ALG_ED25519, CERT_LEN,
 };
 use sha2::{Digest, Sha256};
+
+use crate::sync::Lock;
 
 /// The clock skew tolerated at the ends of a validity window (HLFS
 /// tokens: ±30 s).
@@ -43,6 +46,18 @@ pub trait Frames {
     fn write_frame(&mut self, cap: u64, data: &[u8]) -> Result<(), ()>;
     /// Drops a cap this server holds and will not keep.
     fn drop_cap(&mut self, cap: u64);
+    /// Sends one word on a watcher's channel sender. Never blocks.
+    fn send_word(&mut self, cap: u64, word: u64) -> Sent;
+}
+
+/// What became of a watcher's word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Yes,
+    /// The channel is full: this event is lost, the subscription stays.
+    Full,
+    /// The channel is gone: the subscription ends.
+    Dead,
 }
 
 /// The wall clock: nanoseconds since 1601, or `None` before it is known.
@@ -140,6 +155,132 @@ impl VerifyCache {
     }
 }
 
+/// The verdict cache the front and the workers share.
+type Cache = Lock<VerifyCache>;
+
+/// One verification, ready to run on any thread: everything it reads is
+/// in the job (a copy of the client's frame, the snapshot it was
+/// received under, the wall clock then). The only shared state it
+/// touches is the cache, behind its lock. Workers never touch the
+/// kernel, the watchers or the front's tables.
+pub struct Job {
+    pub id: u64,
+    tag: u64,
+    kind: JobKind,
+    snap: Arc<Snapshot>,
+    now: Option<u64>,
+    cache: Arc<Cache>,
+}
+
+enum JobKind {
+    /// VERIFY.
+    Verify { want: u32, count: usize, frame: Box<VerifyFrame> },
+    /// The loader's consult: the record's head, no signer named.
+    Gate { rec: [u8; permgate::GATE_FRAME_LEN] },
+}
+
+/// A finished job: its id and the reply words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Done {
+    pub id: u64,
+    pub answer: Answer,
+}
+
+impl Job {
+    /// Runs the verification. Pure but for the cache.
+    pub fn run(self) -> Done {
+        let answer = match &self.kind {
+            JobKind::Verify { want, count, frame } => run_verify(&self, *want, *count, frame),
+            JobKind::Gate { rec } => run_gate(&self, rec),
+        };
+        Done { id: self.id, answer }
+    }
+}
+
+fn run_verify(job: &Job, want: u32, count: usize, f: &VerifyFrame) -> Answer {
+    let tag = job.tag;
+    let snap = &job.snap;
+    let list = RevokedList(&snap.revoked);
+    let verdict = if count == 0 {
+        let ctx = snap.context(job.now.unwrap_or(u64::MAX), &list);
+        if f.signer == [0; 32] {
+            // An unnamed signer: whichever active anchor it is.
+            verify_any_anchor(&ctx, &snap.anchors, want, &f.msg, &f.sig)
+        } else {
+            verify_anchor_direct(&ctx, &snap.anchors, &KeyId(f.signer), want, &f.msg, &f.sig)
+        }
+    } else {
+        let Some(now) = job.now else {
+            return Answer::status(tag, KEYS_E_NO_CLOCK);
+        };
+        let ctx = snap.context(now, &list);
+        let leaf = match Cert::from_bytes(&f.certs[..CERT_LEN]) {
+            Ok(c) => c,
+            Err(e) => return Answer::status(tag, status_of(e)),
+        };
+        let mut h = Sha256::new();
+        h.update(want.to_le_bytes());
+        h.update([count as u8]);
+        h.update(&f.certs[..count * CERT_LEN]);
+        let key: [u8; 32] = h.finalize().into();
+        // The lock is held for the lookup only, never across crypto.
+        let hit = job.cache.lock().get(snap.epoch, &key, now);
+        let chain = match hit {
+            Some(v) => Ok(v),
+            None => {
+                let mut rest = Vec::new();
+                for i in 1..count {
+                    match Cert::from_bytes(&f.certs[i * CERT_LEN..(i + 1) * CERT_LEN]) {
+                        Ok(c) => rest.push(c),
+                        Err(e) => return Answer::status(tag, status_of(e)),
+                    }
+                }
+                let v = verify_chain(&ctx, &snap.anchors, &leaf, &rest, want);
+                if let Ok(v) = v {
+                    job.cache.lock().put(snap.epoch, key, v);
+                }
+                v
+            }
+        };
+        // The data signature is never cached: the digest is new every time.
+        chain.and_then(|v| verify_message(&leaf.pubkey, &f.msg, &f.sig).map(|_| v))
+    };
+    match verdict {
+        Ok(v) => Answer::ok(tag, snap.epoch, v.allowed as u64 | (v.via_dev as u64) << 32),
+        Err(e) => Answer::status(tag, status_of(e)),
+    }
+}
+
+fn run_gate(job: &Job, rec: &[u8; permgate::GATE_FRAME_LEN]) -> Answer {
+    let reply = |word: u64| Answer { data: [job.tag, permabi::PM_OK, word, 0] };
+    let snap = &job.snap;
+    let list = RevokedList(&snap.revoked);
+    let ctx = snap.context(job.now.unwrap_or(u64::MAX), &list);
+    let sig: [u8; 64] = rec[64..128].try_into().unwrap();
+    match verify_any_anchor(&ctx, &snap.anchors, purpose::APP_SIGN, &rec[..64], &sig) {
+        Ok(_) => reply(permabi::PM_AUTH_VERIFIED),
+        Err(_) => reply(permabi::PM_AUTH_REFUSED),
+    }
+}
+
+/// What the front does with a request: answer now, or hand a job to a
+/// worker (and answer when it is done).
+pub enum Prepared {
+    Done(Answer),
+    Job(Job),
+}
+
+/// One subscription (WATCH): a channel sender and the word to send in
+/// place of the event, if the client asked for one.
+struct Watcher {
+    badge: u64,
+    cap: u64,
+    word: u64,
+}
+
+/// The most watchers at once.
+pub const MAX_WATCHERS: usize = 32;
+
 /// The server.
 pub struct Keys<F: Frames, C: Clock> {
     pub frames: F,
@@ -149,7 +290,9 @@ pub struct Keys<F: Frames, C: Clock> {
     /// all). Only the gate dialect reads it; VERIFY always checks.
     pub signcheck: bool,
     snap: Arc<Snapshot>,
-    cache: VerifyCache,
+    cache: Arc<Cache>,
+    next_job: u64,
+    watchers: Vec<Watcher>,
     /// Words for the watchers: `EVENT << 32 | detail`. The serve layer
     /// drains them with [`Keys::take_events`].
     events: Vec<u64>,
@@ -157,7 +300,16 @@ pub struct Keys<F: Frames, C: Clock> {
 
 impl<F: Frames, C: Clock> Keys<F, C> {
     pub fn new(frames: F, clock: C, snapshot: Snapshot) -> Self {
-        Keys { frames, clock, signcheck: true, snap: Arc::new(snapshot), cache: VerifyCache::default(), events: Vec::new() }
+        Keys {
+            frames,
+            clock,
+            signcheck: true,
+            snap: Arc::new(snapshot),
+            cache: Arc::new(Lock::new(VerifyCache::default())),
+            next_job: 1,
+            watchers: Vec::new(),
+            events: Vec::new(),
+        }
     }
 
     /// The published snapshot (cheap: an `Arc` clone).
@@ -167,7 +319,7 @@ impl<F: Frames, C: Clock> Keys<F, C> {
 
     /// Chain verdicts served from the cache so far (tests, diagnostics).
     pub fn cache_hits(&self) -> u64 {
-        self.cache.hits
+        self.cache.lock().hits
     }
 
     /// The event words queued since the last call.
@@ -179,32 +331,57 @@ impl<F: Frames, C: Clock> Keys<F, C> {
     fn publish(&mut self, mut next: Snapshot, event: u64) {
         next.epoch += 1;
         self.snap = Arc::new(next);
-        self.cache.entries.clear();
+        self.cache.lock().entries.clear();
         self.events.push(event);
     }
 
+    /// Answers one request on this thread, running any verification job
+    /// inline (the host tests, and the server without workers).
     pub fn serve(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Answer {
+        let answer = match self.prepare(badge, data, caps) {
+            Prepared::Done(a) => a,
+            Prepared::Job(job) => job.run().answer,
+        };
+        self.flush_events();
+        answer
+    }
+
+    /// The front's half: everything that touches the kernel, the
+    /// watchers or the state happens here; a verification comes back
+    /// as a [`Job`] any thread may run.
+    pub fn prepare(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Prepared {
         let [op, tag, a, b] = data;
-        let answer = if badge == permabi::PM_GATE_BRAND {
+        // A cap a request carries is read here and dropped after, except
+        // a watcher's channel, which the table keeps.
+        let mut keep = VOID_CAP;
+        let prepared = if badge == permabi::PM_GATE_BRAND {
             // The loader's door speaks the gate dialect and nothing else.
             self.gate(tag, op, caps[0])
         } else {
-            self.dispatch(badge, op, tag, a, b, caps)
+            match op {
+                KEYS_OP_VERIFY => self.verify(tag, a, b, caps[0]),
+                KEYS_OP_WATCH => {
+                    let answer = self.watch(badge, tag, a, caps[0]);
+                    if answer.data[1] == KEYS_OK {
+                        keep = caps[0];
+                    }
+                    Prepared::Done(answer)
+                }
+                _ => Prepared::Done(self.dispatch(badge, op, tag, a, b, caps)),
+            }
         };
-        // Whatever the request carried is read already (or never needed).
         for cap in caps {
-            if cap != VOID_CAP {
+            if cap != VOID_CAP && cap != keep {
                 self.frames.drop_cap(cap);
             }
         }
-        answer
+        prepared
     }
 
     fn dispatch(&mut self, badge: u64, op: u64, tag: u64, a: u64, b: u64, caps: [u64; 4]) -> Answer {
         match op {
             KEYS_OP_ANCHORS_GET => self.anchors_get(tag, a, caps[0]),
             KEYS_OP_TRUST_QUERY => self.trust_query(tag, a, b),
-            KEYS_OP_VERIFY => self.verify(tag, a, b, caps[0]),
             KEYS_OP_EPOCH => Answer::ok(tag, self.snap.epoch, self.snap.devmode as u64),
             KEYS_OP_DEVMODE_SET => self.devmode_set(badge, tag, a, b, caps[0]),
             KEYS_OP_ANCHOR_ADD => self.anchor_add(tag, caps[0]),
@@ -214,14 +391,20 @@ impl<F: Frames, C: Clock> Keys<F, C> {
         }
     }
 
+    fn job(&mut self, tag: u64, kind: JobKind) -> Job {
+        let id = self.next_job;
+        self.next_job += 1;
+        Job { id, tag, kind, snap: self.snap.clone(), now: self.clock.now(), cache: self.cache.clone() }
+    }
+
     /// The loader's consult (permabi's AUTHORIZE): the conveyed record
     /// is `SHA-256(image) ‖ SHA-256(manifest) ‖ signature`, which is
     /// the head of a VerifyFrame; the signer is not named, so every
     /// active anchor holding APP_SIGN is tried. The verdict words are
     /// the loader's own: VERIFIED, UNSIGNED (the development world,
     /// `signcheck` off) or REFUSED. Any refusal here is fail-closed.
-    fn gate(&mut self, tag: u64, op: u64, frame: u64) -> Answer {
-        let reply = |status: u64, word: u64| Answer { data: [tag, status, word, 0] };
+    fn gate(&mut self, tag: u64, op: u64, frame: u64) -> Prepared {
+        let reply = |status: u64, word: u64| Prepared::Done(Answer { data: [tag, status, word, 0] });
         if op != permabi::PM_OP_AUTHORIZE {
             return reply(permabi::PM_E_BAD_OPCODE, 0);
         }
@@ -235,14 +418,59 @@ impl<F: Frames, C: Clock> Keys<F, C> {
         if !self.signcheck {
             return reply(permabi::PM_OK, permabi::PM_AUTH_UNSIGNED);
         }
-        let snap = self.snap.clone();
-        let list = RevokedList(&snap.revoked);
-        let ctx = snap.context(self.clock.now().unwrap_or(u64::MAX), &list);
-        let sig: [u8; 64] = rec[64..128].try_into().unwrap();
-        match verify_any_anchor(&ctx, &snap.anchors, purpose::APP_SIGN, &rec[..64], &sig) {
-            Ok(_) => reply(permabi::PM_OK, permabi::PM_AUTH_VERIFIED),
-            Err(_) => reply(permabi::PM_OK, permabi::PM_AUTH_REFUSED),
+        Prepared::Job(self.job(tag, JobKind::Gate { rec }))
+    }
+
+    // -- watchers --------------------------------------------------------
+
+    /// WATCH: one subscription per client; a second replaces the first.
+    fn watch(&mut self, badge: u64, tag: u64, word: u64, notify: u64) -> Answer {
+        if notify == VOID_CAP {
+            return Answer::status(tag, KEYS_E_BAD_FRAME);
         }
+        if let Some(at) = self.watchers.iter().position(|w| w.badge == badge) {
+            let old = self.watchers.remove(at);
+            self.frames.drop_cap(old.cap);
+        } else if self.watchers.len() >= MAX_WATCHERS {
+            return Answer::status(tag, KEYS_E_FULL);
+        }
+        self.watchers.push(Watcher { badge, cap: notify, word });
+        Answer::ok(tag, self.snap.epoch, 0)
+    }
+
+    /// A client's last session is gone: its subscription ends.
+    pub fn disconnected(&mut self, badge: u64) {
+        while let Some(at) = self.watchers.iter().position(|w| w.badge == badge) {
+            let w = self.watchers.remove(at);
+            self.frames.drop_cap(w.cap);
+        }
+    }
+
+    /// Delivers the queued event words to the watchers. Never blocks: a
+    /// full channel loses the event, a dead one ends the subscription.
+    pub fn flush_events(&mut self) {
+        let events = self.take_events();
+        if events.is_empty() || self.watchers.is_empty() {
+            return;
+        }
+        for event in events {
+            let mut dead = Vec::new();
+            for (i, w) in self.watchers.iter().enumerate() {
+                let word = if w.word != 0 { w.word } else { event };
+                if self.frames.send_word(w.cap, word) == Sent::Dead {
+                    dead.push(i);
+                }
+            }
+            for i in dead.into_iter().rev() {
+                let w = self.watchers.remove(i);
+                self.frames.drop_cap(w.cap);
+            }
+        }
+    }
+
+    /// How many subscriptions are live (tests, diagnostics).
+    pub fn watcher_count(&self) -> usize {
+        self.watchers.len()
     }
 
     /// Reads the client's frame once.
@@ -300,68 +528,19 @@ impl<F: Frames, C: Clock> Keys<F, C> {
         }
     }
 
-    fn verify(&mut self, tag: u64, want: u64, count: u64, frame: u64) -> Answer {
+    fn verify(&mut self, tag: u64, want: u64, count: u64, frame: u64) -> Prepared {
+        let refuse = |s: u64| Prepared::Done(Answer::status(tag, s));
         if want == 0 || want > purpose::ALL as u64 || count as usize > MAX_CERTS {
-            return Answer::status(tag, KEYS_E_BAD_FRAME);
+            return refuse(KEYS_E_BAD_FRAME);
         }
         let mut buf = [0u8; FRAME_LEN];
         if let Err(s) = self.read(frame, &mut buf) {
-            return Answer::status(tag, s);
+            return refuse(s);
         }
         let Some(f) = VerifyFrame::decode(&buf) else {
-            return Answer::status(tag, KEYS_E_BAD_FRAME);
+            return refuse(KEYS_E_BAD_FRAME);
         };
-        let (want, count) = (want as u32, count as usize);
-        let snap = self.snap.clone();
-        let list = RevokedList(&snap.revoked);
-        let now = self.clock.now();
-
-        let verdict = if count == 0 {
-            let ctx = snap.context(now.unwrap_or(u64::MAX), &list);
-            if f.signer == [0; 32] {
-                // An unnamed signer: whichever active anchor it is.
-                verify_any_anchor(&ctx, &snap.anchors, want, &f.msg, &f.sig)
-            } else {
-                verify_anchor_direct(&ctx, &snap.anchors, &KeyId(f.signer), want, &f.msg, &f.sig)
-            }
-        } else {
-            let Some(now) = now else {
-                return Answer::status(tag, KEYS_E_NO_CLOCK);
-            };
-            let ctx = snap.context(now, &list);
-            let leaf = match Cert::from_bytes(&f.certs[..CERT_LEN]) {
-                Ok(c) => c,
-                Err(e) => return Answer::status(tag, status_of(e)),
-            };
-            let mut h = Sha256::new();
-            h.update(want.to_le_bytes());
-            h.update([count as u8]);
-            h.update(&f.certs[..count * CERT_LEN]);
-            let key: [u8; 32] = h.finalize().into();
-            let chain = match self.cache.get(snap.epoch, &key, now) {
-                Some(v) => Ok(v),
-                None => {
-                    let mut rest = Vec::new();
-                    for i in 1..count {
-                        match Cert::from_bytes(&f.certs[i * CERT_LEN..(i + 1) * CERT_LEN]) {
-                            Ok(c) => rest.push(c),
-                            Err(e) => return Answer::status(tag, status_of(e)),
-                        }
-                    }
-                    let v = verify_chain(&ctx, &snap.anchors, &leaf, &rest, want);
-                    if let Ok(v) = v {
-                        self.cache.put(snap.epoch, key, v);
-                    }
-                    v
-                }
-            };
-            // The data signature is never cached: the digest is new every time.
-            chain.and_then(|v| verify_message(&leaf.pubkey, &f.msg, &f.sig).map(|_| v))
-        };
-        match verdict {
-            Ok(v) => Answer::ok(tag, snap.epoch, v.allowed as u64 | (v.via_dev as u64) << 32),
-            Err(e) => Answer::status(tag, status_of(e)),
-        }
+        Prepared::Job(self.job(tag, JobKind::Verify { want: want as u32, count: count as usize, frame: Box::new(f) }))
     }
 
     // -- changes -----------------------------------------------------------

@@ -11,6 +11,7 @@
 //! | `ROLE_DOORBELL` | the service channel (the loop parks here) |
 //! | `ROLE_POOL` | the heap's pages |
 //! | `ROLE_CONFIG` | the `perm.*` facts page (optional: the defaults) |
+//! | `ROLE_DOOR_MINT` | the doorbell's mint (the workers' wake-up sender; optional) |
 //!
 //! The loader's door (`pgsv`) is this server's door under the gate's
 //! brand: exec's consult arrives here unchanged.
@@ -45,7 +46,7 @@ use libtrust::{purpose, Anchor, KeyId};
 use nomad::cap::{CapHandle, CapKind, Rights};
 use nomad::SysResult;
 use permgate::DEV_PUBKEY;
-use srv_keys::core::{Clock, Frames, Keys, Snapshot};
+use srv_keys::core::{Clock, Frames, Keys, Sent, Snapshot};
 
 #[global_allocator]
 static HEAP: libmalloc::global::System = libmalloc::global::System;
@@ -138,6 +139,140 @@ impl Frames for RealFrames {
             _ => nomad::cap::cap_destroy(handle),
         };
     }
+
+    fn send_word(&mut self, cap: u64, word: u64) -> Sent {
+        match nomad::ipc::ipc_try_send(nomad::caps::handle_of(cap), nomad::caps::kind_of(cap), word as usize) {
+            SysResult::Ok(_) => Sent::Yes,
+            SysResult::Err(nomad::abi::code::IPC_WOULD_BLOCK) => Sent::Full,
+            SysResult::Err(_) => Sent::Dead,
+        }
+    }
+}
+
+/// The verification workers: CPU-bound jobs off the front thread. A
+/// worker touches no kernel object but its own wake handle and the
+/// loop's doorbell sender; the front keeps the frames, the watchers and
+/// the state.
+mod workers {
+    use alloc::boxed::Box;
+    use alloc::collections::VecDeque;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use nomad::cap::{CapHandle, CapKind, Rights};
+    use nomad::SysResult;
+    use srv_keys::core::{Done, Job};
+    use srv_keys::serve::Lanes;
+    use srv_keys::sync::Lock;
+
+    /// Workers beside the front (4 CPUs in the stand).
+    const LANES: usize = 3;
+    /// Jobs queued past this run on the front (backpressure).
+    const QUEUE_MAX: usize = 64;
+    /// A worker's stack: Ed25519 and SHA-256 on small buffers.
+    const STACK_BYTES: usize = 128 * 1024;
+    /// The IRQ word a completion rides (the loop drains completions
+    /// after every word; the line itself means nothing).
+    const WORKER_LINE: u64 = 0xF6;
+
+    #[repr(C, align(16))]
+    struct Stack([u8; STACK_BYTES]);
+    static mut STACKS: [Stack; LANES] = [const { Stack([0; STACK_BYTES]) }; LANES];
+
+    static JOBS: [Lock<VecDeque<Job>>; LANES] = [const { Lock::new(VecDeque::new()) }; LANES];
+    static DONE: Lock<VecDeque<Done>> = Lock::new(VecDeque::new());
+    static WAKE: [AtomicUsize; LANES] = [const { AtomicUsize::new(0) }; LANES];
+    static SENDER: AtomicUsize = AtomicUsize::new(0);
+
+    struct RealLanes {
+        started: usize,
+    }
+
+    impl Lanes for RealLanes {
+        fn submit(&mut self, job: Job) -> Result<(), Job> {
+            let lane = (job.id as usize) % self.started;
+            {
+                let mut jobs = JOBS[lane].lock();
+                if jobs.len() >= QUEUE_MAX {
+                    return Err(job);
+                }
+                jobs.push_back(job);
+            }
+            // The wake latches: a worker not yet parked finds it.
+            let _ = nomad::sleep::sleep_wake(CapHandle(WAKE[lane].load(Ordering::Relaxed)), CapKind::Owned, 1);
+            Ok(())
+        }
+
+        fn take(&mut self) -> Option<Done> {
+            DONE.lock().pop_front()
+        }
+    }
+
+    extern "C" fn worker_main(lane: u64) -> ! {
+        let lane = lane as usize;
+        let wake = CapHandle(WAKE[lane].load(Ordering::Acquire));
+        let sender = CapHandle(SENDER.load(Ordering::Acquire));
+        loop {
+            let job = JOBS[lane].lock().pop_front();
+            match job {
+                Some(job) => {
+                    let done = job.run();
+                    DONE.lock().push_back(done);
+                    // A full doorbell is fine: the loop drains every
+                    // completion after any word it serves.
+                    let _ = nomad::server::irq_notify(sender, WORKER_LINE);
+                }
+                None => {
+                    let _ = nomad::sleep::sleep_wait(wake, CapKind::Owned);
+                }
+            }
+        }
+    }
+
+    /// Starts the workers. `None`: no door mint or a kernel refusal;
+    /// the server then verifies on the front, as before.
+    pub(super) fn start(as_cap: u64, door_mint: Option<u64>) -> Option<Box<dyn Lanes>> {
+        let door_mint = door_mint?;
+        let sender = match nomad::cap::cap_mint(
+            nomad::caps::handle_of(door_mint),
+            nomad::caps::kind_of(door_mint),
+            Rights::WRITE,
+            0,
+        ) {
+            SysResult::Ok(h) => h,
+            SysResult::Err(_) => return None,
+        };
+        SENDER.store(sender, Ordering::Release);
+        for wake in &WAKE {
+            match nomad::sleep::sleep_handle_create() {
+                SysResult::Ok(h) => wake.store(h, Ordering::Release),
+                SysResult::Err(_) => return None,
+            }
+        }
+        // From here a busy lock is another thread's.
+        srv_keys::sync::set_threaded();
+        let mut started = 0;
+        for lane in 0..LANES {
+            // SAFETY: each worker gets its own stack, once.
+            let lo = unsafe { core::ptr::addr_of_mut!(STACKS[lane]) } as usize;
+            let spawned = nomad::thread::spawn(
+                nomad::caps::handle_of(as_cap),
+                nomad::caps::kind_of(as_cap),
+                nomad::demux::DEFAULT_PRIO,
+                worker_main,
+                lane as u64,
+                lo + STACK_BYTES,
+            );
+            match spawned {
+                Ok(_) => started += 1,
+                // Fewer lanes than planned: jobs go only to the started ones.
+                Err(_) => break,
+            }
+        }
+        if started == 0 {
+            return None;
+        }
+        Some(Box::new(RealLanes { started }))
+    }
 }
 
 /// The wall clock: UTC nanoseconds once srv-timer has sampled the RTC,
@@ -193,7 +328,12 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         nomad::log::log(b"keys: signcheck OFF (development gate)");
     }
     nomad::log::log(b"keys: up (public plane, the gate dialect)");
-    let code = srv_keys::serve::run(&mut keys, doorbell, as_cap);
+    let door_mint = tranche.first(nomad::tranche::ROLE_DOOR_MINT).map(|e| e.handle);
+    let code = srv_keys::serve::run(&mut keys, doorbell, as_cap, || {
+        let lanes = workers::start(as_entry.handle, door_mint);
+        nomad::log::log(if lanes.is_some() { b"keys: verification workers up" } else { b"keys: verifying on the front" });
+        lanes
+    });
     nomad::log::log(b"keys: loop ended");
     nomad::task::task_exit(code as usize);
 }

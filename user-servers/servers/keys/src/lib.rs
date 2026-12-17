@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod core;
 pub mod serve;
+pub mod sync;
 
 #[cfg(test)]
 mod tests;

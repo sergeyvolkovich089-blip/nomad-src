@@ -912,6 +912,14 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                     Entry { kind: tranche::ROLE_CONFIG, handle: facts.0 as u64, badge: 0, aux: 1 },
                 );
             }
+            // The doorbell's mint: the verification workers wake the
+            // loop through a sender of its own doorbell.
+            push(&mut grants, &mut n, Entry {
+                kind: tranche::ROLE_DOOR_MINT | tranche::GRANT_DELEGATE,
+                handle: 0,
+                badge: 0,
+                aux: 0,
+            });
         }
         BootRole::SrvExec => {
             // The application loader: the root task-group cap (the
