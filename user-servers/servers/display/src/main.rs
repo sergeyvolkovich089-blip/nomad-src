@@ -64,6 +64,8 @@ fn fail(tag: &[u8], code: usize) -> ! {
 /// Where the framebuffer maps: below the session windows, clear of
 /// the loader's fixed area and of the buffer views.
 const FB_VA: u64 = 0x0000_0002_1000_0000;
+/// Where a request's configuration frame is looked at for one copy.
+const REQUEST_VA: u64 = 0x0000_0002_0F00_0000;
 
 /// The tranche's authority.
 struct Authority {
@@ -158,6 +160,25 @@ impl Memory for KernelMemory {
         let handle = nomad::caps::handle_of(frame);
         let _ = nomad::cap::cap_revoke(handle);
         let _ = nomad::cap::cap_destroy_owned(handle);
+    }
+
+    fn read_frame(&mut self, cap: u64, out: &mut [u8]) -> Result<(), KernelError> {
+        // One page is all a configuration needs (AtomicFrame is 144 bytes).
+        checked(nomad::mem::mem_map(
+            nomad::caps::handle_of(cap),
+            nomad::caps::kind_of(cap),
+            self.as_cap,
+            CapKind::Ref,
+            REQUEST_VA as usize,
+            Rights::READ,
+        ))?;
+        // SAFETY: the map above covers the frame's first page; the
+        // client may write meanwhile, so the copy is volatile.
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = unsafe { core::ptr::read_volatile((REQUEST_VA as *const u8).add(i)) };
+        }
+        let _ = nomad::mem::mem_unmap_kind(self.as_cap, CapKind::Ref, REQUEST_VA as usize, 4096);
+        Ok(())
     }
 }
 

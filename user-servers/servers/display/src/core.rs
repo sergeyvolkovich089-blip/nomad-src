@@ -8,6 +8,8 @@
 //! the damage to the output and hands the backend one copy job in the
 //! server's own view of the buffer.
 
+use crate::modeset::{Active, Buffers, Card, Event, Refusal, Transaction};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use displayabi::*;
 
@@ -44,6 +46,10 @@ pub trait Memory {
     /// Kills every reference and mapping of the frame and returns its
     /// pages to the pool.
     fn free(&mut self, frame: u64);
+    /// Copies the first `out.len()` bytes of the frame a client sent
+    /// (a read-only look: map, copy, unmap). The cap stays the
+    /// caller's to drop. `Err` when the frame is smaller or unmappable.
+    fn read_frame(&mut self, cap: u64, out: &mut [u8]) -> Result<(), KernelError>;
 }
 
 /// The output's one mode.
@@ -145,13 +151,38 @@ pub struct Display<M: Memory, S: Scanout> {
     pub sequence: u64,
     slots: Vec<Option<Buffer>>,
     serial: u32,
+    /// The card's modeset, when the backend has one (stage 2).
+    modeset: Option<Box<dyn Card>>,
+    /// The outcomes of the latest commits (operation → event).
+    results: Vec<(u64, Event)>,
+}
+
+/// The newest commit outcomes kept for ATOMIC_STATUS.
+const RESULTS_KEPT: usize = 16;
+
+/// The server's buffers as the modeset sees them.
+struct View<'a>(&'a [Option<Buffer>]);
+
+impl Buffers for View<'_> {
+    fn size_of(&self, owner: u64, id: u32) -> Option<(u32, u32)> {
+        let b = self.0.get((id & 0xFF) as usize)?.as_ref()?;
+        (b.id == id && b.owner == owner).then_some((b.width, b.height))
+    }
 }
 
 impl<M: Memory, S: Scanout> Display<M, S> {
     pub fn new(memory: M, scanout: S, generation: u32) -> Self {
         let mut slots = Vec::new();
         slots.resize_with(SLOTS, || None);
-        Display { memory, scanout, generation, config: 1, sequence: 0, slots, serial: 0 }
+        Display { memory, scanout, generation, config: 1, sequence: 0, slots, serial: 0, modeset: None, results: Vec::new() }
+    }
+
+    /// Gives the server a card to modeset (without one the stage-2
+    /// operations answer E_NOT_SUPPORTED).
+    pub fn with_modeset(mut self, card: Box<dyn Card>) -> Self {
+        self.config = card.config();
+        self.modeset = Some(card);
+        self
     }
 
     /// The live buffers (tests, diagnostics).
@@ -162,13 +193,27 @@ impl<M: Memory, S: Scanout> Display<M, S> {
     /// Serves one request from `badge`. Every cap the request carried
     /// is dropped: no operation of this version takes one.
     pub fn serve(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Answer {
-        for cap in caps {
-            if cap != VOID_CAP {
+        let [op, tag, a, b] = data;
+        // Only the atomic operations take a cap (cap 0, the
+        // configuration frame); it is read once and dropped.
+        let atomic = matches!(op, DISPLAY_OP_ATOMIC_TEST | DISPLAY_OP_ATOMIC_COMMIT);
+        let frame = if atomic { caps[0] } else { VOID_CAP };
+        for (i, cap) in caps.into_iter().enumerate() {
+            if cap != VOID_CAP && !(i == 0 && atomic) {
                 self.memory.drop_cap(cap);
             }
         }
-        let [op, tag, a, b] = data;
+        if atomic {
+            let answer = self.atomic(badge, op, tag, a, b, frame);
+            if frame != VOID_CAP {
+                self.memory.drop_cap(frame);
+            }
+            return answer;
+        }
         match op {
+            DISPLAY_OP_OUTPUT_INFO => self.output_info(tag, a),
+            DISPLAY_OP_MODE_INFO => self.mode_info(tag, a, b),
+            DISPLAY_OP_ATOMIC_STATUS => self.atomic_status(tag, a),
             DISPLAY_OP_GET_INFO => self.get_info(badge, tag),
             DISPLAY_OP_BUF_CREATE => self.buf_create(badge, tag, a, b),
             DISPLAY_OP_BUF_PIECES => self.buf_pieces(badge, tag, a, b),
@@ -340,8 +385,111 @@ impl<M: Memory, S: Scanout> Display<M, S> {
             return Answer::status(tag, DISPLAY_E_BAD_BUFFER);
         };
         let id = buffer.id;
+        if self.modeset.as_ref().is_some_and(|m| m.on_scanout(id)) {
+            return Answer::status(tag, DISPLAY_E_BUSY);
+        }
         self.destroy(id);
         Answer::ok(tag, 0, 0)
+    }
+
+    fn output_info(&mut self, tag: u64, index: u64) -> Answer {
+        let Some(card) = self.modeset.as_ref() else {
+            return Answer::status(tag, DISPLAY_E_NOT_SUPPORTED);
+        };
+        let topo = card.topology();
+        let Some(out) = usize::try_from(index).ok().and_then(|i| topo.outputs.get(i)) else {
+            return Answer::status(tag, DISPLAY_E_BAD_ARG);
+        };
+        let word = out.id as u64 | (out.connected as u64) << 32 | (out.modes.len() as u64) << 40;
+        Answer::ok(tag, word, topo.revision as u64 | (topo.generation as u64) << 32)
+    }
+
+    fn mode_info(&mut self, tag: u64, output: u64, index: u64) -> Answer {
+        let Some(card) = self.modeset.as_ref() else {
+            return Answer::status(tag, DISPLAY_E_NOT_SUPPORTED);
+        };
+        let mode = card
+            .topology()
+            .outputs
+            .iter()
+            .find(|o| o.id as u64 == output)
+            .and_then(|o| usize::try_from(index).ok().and_then(|i| o.modes.get(i)));
+        match mode {
+            Some(m) => Answer::ok(tag, m.id as u64 | (m.width as u64) << 32, m.height as u64 | (m.refresh_mhz as u64) << 32),
+            None => Answer::status(tag, DISPLAY_E_BAD_ARG),
+        }
+    }
+
+    /// ATOMIC_TEST / ATOMIC_COMMIT: read the configuration frame, hand
+    /// it to the card's modeset, and (commit) run the accepted commit.
+    fn atomic(&mut self, badge: u64, op: u64, tag: u64, revision: u64, config: u64, frame: u64) -> Answer {
+        if self.modeset.is_none() {
+            return Answer::status(tag, DISPLAY_E_NOT_SUPPORTED);
+        }
+        if op == DISPLAY_OP_ATOMIC_COMMIT && !is_master(badge) {
+            return Answer::status(tag, DISPLAY_E_DENIED);
+        }
+        let mut raw = [0u8; AtomicFrame::LEN];
+        if frame == VOID_CAP || self.memory.read_frame(frame, &mut raw).is_err() {
+            return Answer::status(tag, DISPLAY_E_BAD_ARG);
+        }
+        let Some(cfg) = AtomicFrame::decode(&raw) else {
+            return Answer::status(tag, DISPLAY_E_BAD_ARG);
+        };
+        let active = cfg
+            .entries_used()
+            .unwrap_or(&[])
+            .iter()
+            .map(|e| Active { output: e.output, mode: e.mode, buffer: e.buffer })
+            .collect();
+        let tx = Transaction {
+            generation: (revision >> 32) as u32,
+            topology: revision as u32,
+            config: config as u32,
+            active,
+        };
+        let mut card = self.modeset.take().expect("checked above");
+        let answer = if op == DISPLAY_OP_ATOMIC_TEST {
+            match card.test(badge, &tx, &View(&self.slots)) {
+                Ok(()) => Answer::ok(tag, 0, 0),
+                Err(why) => Answer::status(tag, refusal_status(why)),
+            }
+        } else {
+            match card.commit(badge, tx, &View(&self.slots)) {
+                Err(why) => Answer::status(tag, refusal_status(why)),
+                Ok(opn) => {
+                    // The card is programmed in turn: this version runs
+                    // the queue to its end before it answers.
+                    while let Some(event) = card.step(&View(&self.slots)) {
+                        let id = match &event {
+                            Event::CommitDone { op, .. } | Event::CommitFailed { op, .. } | Event::DeviceLost { op } => *op,
+                        };
+                        if let Event::CommitDone { config, .. } = &event {
+                            self.config = *config;
+                        }
+                        if self.results.len() == RESULTS_KEPT {
+                            self.results.remove(0);
+                        }
+                        self.results.push((id, event));
+                    }
+                    Answer::ok(tag, opn, 0)
+                }
+            }
+        };
+        self.modeset = Some(card);
+        answer
+    }
+
+    fn atomic_status(&mut self, tag: u64, operation: u64) -> Answer {
+        if self.modeset.is_none() {
+            return Answer::status(tag, DISPLAY_E_NOT_SUPPORTED);
+        }
+        match self.results.iter().find(|(op, _)| *op == operation) {
+            None => Answer::ok(tag, DISPLAY_OP_PENDING, 0),
+            Some((_, Event::CommitDone { config, .. })) => Answer::ok(tag, DISPLAY_OP_DONE, *config as u64),
+            Some((_, Event::CommitFailed { why, .. })) => Answer::ok(tag, DISPLAY_OP_FAILED, refusal_status(*why)),
+            Some((_, Event::DeviceLost { .. })) => Answer::ok(tag, DISPLAY_OP_LOST, 0),
+        }
     }
 
     /// Frees a buffer: the server's view first, then every client ref
@@ -382,6 +530,18 @@ impl<M: Memory, S: Scanout> Display<M, S> {
         }
         self.sequence += 1;
         Answer::ok(tag, self.sequence, 0)
+    }
+}
+
+/// The protocol status a refusal travels as.
+fn refusal_status(why: Refusal) -> u64 {
+    match why {
+        Refusal::Stale => DISPLAY_E_STALE,
+        Refusal::BadOutput | Refusal::BadMode | Refusal::Disconnected => DISPLAY_E_BAD_ARG,
+        Refusal::BadBuffer => DISPLAY_E_BAD_BUFFER,
+        Refusal::Resources => DISPLAY_E_NOT_SUPPORTED,
+        Refusal::Busy => DISPLAY_E_BUSY,
+        Refusal::Lost => DISPLAY_E_BUSY,
     }
 }
 

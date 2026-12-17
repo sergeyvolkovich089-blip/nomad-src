@@ -39,9 +39,18 @@
 //! buffer.
 //!
 //! Versions only add opcodes and statuses.
+//!
+//! **v2 (2026-12-17): topology and atomic modesetting** (DISPLAY.md
+//! §2). OUTPUT_INFO and MODE_INFO publish the snapshot the revisions
+//! belong to. ATOMIC_TEST checks a whole configuration of the card and
+//! changes nothing. ATOMIC_COMMIT (master only) applies it; the reply
+//! is the operation number, the outcome comes from ATOMIC_STATUS. A
+//! configuration names every output that stays on: an output left out
+//! is switched off. A buffer shown by the configuration cannot be
+//! destroyed (E_BUSY) until a later commit moves the output away.
 
 /// The protocol version this schema describes.
-pub const DISPLAY_VERSION: u64 = 1;
+pub const DISPLAY_VERSION: u64 = 2;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
@@ -73,6 +82,13 @@ pub const DISPLAY_BYTES_MAX: u64 = 0x800_0000;
 pub const DISPLAY_FEATURE_PRESENT_SYNC: u64 = 1;
 /// The caller holds the master role.
 pub const DISPLAY_FEATURE_MASTER: u64 = 2;
+/// ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
+pub const DISPLAY_OP_PENDING: u64 = 0;
+pub const DISPLAY_OP_DONE: u64 = 1;
+pub const DISPLAY_OP_FAILED: u64 = 2;
+pub const DISPLAY_OP_LOST: u64 = 3;
+/// The outputs one configuration names at most.
+pub const DISPLAY_ATOMIC_MAX: usize = 8;
 
 // Reply statuses: stable, append only.
 
@@ -115,13 +131,146 @@ pub const DISPLAY_OP_BUF_DESTROY: u64 = 4;
 /// output from its top-left corner; the part past the mode's edge is
 /// not shown. Only the damaged rectangle is guaranteed to be updated.
 pub const DISPLAY_OP_PRESENT: u64 = 5;
+/// An output of the topology snapshot, by index (`0..`; past the end
+/// is E_BAD_ARG, which ends the walk).
+pub const DISPLAY_OP_OUTPUT_INFO: u64 = 6;
+/// A mode of an output, by index.
+pub const DISPLAY_OP_MODE_INFO: u64 = 7;
+/// Check a whole configuration against the card; nothing changes.
+pub const DISPLAY_OP_ATOMIC_TEST: u64 = 8;
+/// Apply a configuration (master only). The reply carries the
+/// operation number.
+pub const DISPLAY_OP_ATOMIC_COMMIT: u64 = 9;
+/// The state of a commit (OP_*). On OP_DONE `r1` is the new
+/// configuration revision; on OP_FAILED the refusal (a STATUS word).
+pub const DISPLAY_OP_ATOMIC_STATUS: u64 = 10;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 5] = [super::DISPLAY_OP_GET_INFO, super::DISPLAY_OP_BUF_CREATE, super::DISPLAY_OP_BUF_PIECES, super::DISPLAY_OP_BUF_DESTROY, super::DISPLAY_OP_PRESENT];
+    pub const ALL: [u64; 10] = [super::DISPLAY_OP_GET_INFO, super::DISPLAY_OP_BUF_CREATE, super::DISPLAY_OP_BUF_PIECES, super::DISPLAY_OP_BUF_DESTROY, super::DISPLAY_OP_PRESENT, super::DISPLAY_OP_OUTPUT_INFO, super::DISPLAY_OP_MODE_INFO, super::DISPLAY_OP_ATOMIC_TEST, super::DISPLAY_OP_ATOMIC_COMMIT, super::DISPLAY_OP_ATOMIC_STATUS];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::DISPLAY_OP_GET_INFO | super::DISPLAY_OP_BUF_CREATE | super::DISPLAY_OP_BUF_PIECES | super::DISPLAY_OP_BUF_DESTROY | super::DISPLAY_OP_PRESENT)
+        matches!(opcode, super::DISPLAY_OP_GET_INFO | super::DISPLAY_OP_BUF_CREATE | super::DISPLAY_OP_BUF_PIECES | super::DISPLAY_OP_BUF_DESTROY | super::DISPLAY_OP_PRESENT | super::DISPLAY_OP_OUTPUT_INFO | super::DISPLAY_OP_MODE_INFO | super::DISPLAY_OP_ATOMIC_TEST | super::DISPLAY_OP_ATOMIC_COMMIT | super::DISPLAY_OP_ATOMIC_STATUS)
+    }
+}
+
+/// One output of a proposed configuration.
+///
+/// Wire layout, little-endian, 16 bytes; bytes no field covers are zero:
+/// `[0..4]` `output`
+/// `[4..8]` `mode`
+/// `[8..12]` `buffer`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtomicEntry {
+    /// The output id of OUTPUT_INFO.
+    pub output: u32,
+    /// The mode id of MODE_INFO.
+    pub mode: u32,
+    /// The buffer shown on it: the caller's, at least the mode's size.
+    pub buffer: u32,
+}
+
+impl Default for AtomicEntry {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl AtomicEntry {
+    pub const ZERO: Self = Self { output: 0, mode: 0, buffer: 0 };
+    /// The largest encoding.
+    pub const LEN: usize = 16;
+
+    /// The bytes this value encodes to.
+    pub fn encoded_len(&self) -> Option<usize> {
+        Some(Self::LEN)
+    }
+
+    /// Writes the encoding to the front of `out`; `None` if it does not fit
+    /// or a count is out of range.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let len = self.encoded_len()?;
+        let out = out.get_mut(..len)?;
+        out.fill(0);
+        out[0..4].copy_from_slice(&self.output.to_le_bytes());
+        out[4..8].copy_from_slice(&self.mode.to_le_bytes());
+        out[8..12].copy_from_slice(&self.buffer.to_le_bytes());
+        Some(len)
+    }
+
+    /// Reads an encoding from the front of `bytes`; `None` when it is short
+    /// or a count is out of range.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut value = Self::ZERO;
+        value.output = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+        value.mode = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+        value.buffer = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?);
+        bytes.get(..Self::LEN)?;
+        Some(value)
+    }
+}
+
+/// A proposed configuration of the whole card.
+///
+/// Wire layout, little-endian, 144 bytes; bytes no field covers are zero:
+/// `[0..4]` `count`
+/// `[16..144]` `entries`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtomicFrame {
+    pub count: u32,
+    /// The first `count` entries are used (0 at least).
+    pub entries: [AtomicEntry; 8],
+}
+
+impl Default for AtomicFrame {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl AtomicFrame {
+    pub const ZERO: Self = Self { count: 0, entries: [AtomicEntry::ZERO; 8] };
+    /// The largest encoding.
+    pub const LEN: usize = 144;
+
+    /// The used part of `entries`, when `count` is in range.
+    pub fn entries_used(&self) -> Option<&[AtomicEntry]> {
+        let n = usize::try_from(self.count).ok()?;
+        (n <= 8).then(|| &self.entries[..n])
+    }
+
+    /// The bytes this value encodes to, `None` when `count` is out of range.
+    pub fn encoded_len(&self) -> Option<usize> {
+        Some(16 + self.entries_used()?.len() * 16)
+    }
+
+    /// Writes the encoding to the front of `out`; `None` if it does not fit
+    /// or a count is out of range.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let len = self.encoded_len()?;
+        let out = out.get_mut(..len)?;
+        out.fill(0);
+        out[0..4].copy_from_slice(&self.count.to_le_bytes());
+        for (i, item) in self.entries_used()?.iter().enumerate() {
+            let at = 16 + i * 16;
+            item.encode_into(&mut out[at..at + 16])?;
+        }
+        Some(len)
+    }
+
+    /// Reads an encoding from the front of `bytes`; `None` when it is short
+    /// or a count is out of range.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut value = Self::ZERO;
+        value.count = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+        let used = usize::try_from(value.count).ok().filter(|n| *n <= 8)?;
+        for i in 0..used {
+            let at = 16 + i * 16;
+            let item = bytes.get(at..at + 16)?;
+            value.entries[i] = AtomicEntry::decode(item)?;
+        }
+        value.encoded_len()?;
+        Some(value)
     }
 }
 
@@ -356,6 +505,219 @@ pub mod msg {
 
         pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
             Self { tag: data[0], status: data[1], sequence: data[2] }
+        }
+    }
+
+    /// An output of the topology snapshot, by index (`0..`; past the end
+    /// is E_BAD_ARG, which ends the walk).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct OutputInfoRequest {
+        pub tag: u64,
+        pub index: u64,
+    }
+
+    impl OutputInfoRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_OUTPUT_INFO;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.index, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], index: data[2] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct OutputInfoReply {
+        pub tag: u64,
+        pub status: u64,
+        /// `output id | connected << 32 | mode_count << 40`.
+        pub output: u64,
+        /// `topology_revision | generation << 32`.
+        pub revision: u64,
+    }
+
+    impl OutputInfoReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.output, self.revision];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], output: data[2], revision: data[3] }
+        }
+    }
+
+    /// A mode of an output, by index.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ModeInfoRequest {
+        pub tag: u64,
+        pub output: u64,
+        pub index: u64,
+    }
+
+    impl ModeInfoRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_MODE_INFO;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.output, self.index];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], output: data[2], index: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ModeInfoReply {
+        pub tag: u64,
+        pub status: u64,
+        /// `mode id | width << 32`.
+        pub id_width: u64,
+        /// `height | refresh_mhz << 32`.
+        pub height_refresh: u64,
+    }
+
+    impl ModeInfoReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.id_width, self.height_refresh];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], id_width: data[2], height_refresh: data[3] }
+        }
+    }
+
+    /// Check a whole configuration against the card; nothing changes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AtomicTestRequest {
+        pub tag: u64,
+        /// `topology_revision | generation << 32`, as OUTPUT_INFO gave.
+        pub revision: u64,
+        /// The configuration revision (GET_INFO).
+        pub config: u64,
+        /// A frame capability carrying [`AtomicFrame`].
+        pub config_frame: u64,
+    }
+
+    impl AtomicTestRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_ATOMIC_TEST;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.revision, self.config];
+            *caps = [self.config_frame, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], revision: data[2], config: data[3], config_frame: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AtomicTestReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl AtomicTestReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// Apply a configuration (master only). The reply carries the
+    /// operation number.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AtomicCommitRequest {
+        pub tag: u64,
+        pub revision: u64,
+        pub config: u64,
+        /// A frame capability carrying [`AtomicFrame`].
+        pub config_frame: u64,
+    }
+
+    impl AtomicCommitRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_ATOMIC_COMMIT;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.revision, self.config];
+            *caps = [self.config_frame, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], revision: data[2], config: data[3], config_frame: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AtomicCommitReply {
+        pub tag: u64,
+        pub status: u64,
+        pub operation: u64,
+    }
+
+    impl AtomicCommitReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.operation, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], operation: data[2] }
+        }
+    }
+
+    /// The state of a commit (OP_*). On OP_DONE `r1` is the new
+    /// configuration revision; on OP_FAILED the refusal (a STATUS word).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AtomicStatusRequest {
+        pub tag: u64,
+        pub operation: u64,
+    }
+
+    impl AtomicStatusRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_ATOMIC_STATUS;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.operation, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], operation: data[2] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AtomicStatusReply {
+        pub tag: u64,
+        pub status: u64,
+        pub state: u64,
+        pub detail: u64,
+    }
+
+    impl AtomicStatusReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.state, self.detail];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], state: data[2], detail: data[3] }
         }
     }
 }

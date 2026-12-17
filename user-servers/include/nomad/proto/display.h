@@ -39,6 +39,15 @@
  * buffer.
  *
  * Versions only add opcodes and statuses.
+ *
+ * **v2 (2026-12-17): topology and atomic modesetting** (DISPLAY.md
+ * §2). OUTPUT_INFO and MODE_INFO publish the snapshot the revisions
+ * belong to. ATOMIC_TEST checks a whole configuration of the card and
+ * changes nothing. ATOMIC_COMMIT (master only) applies it; the reply
+ * is the operation number, the outcome comes from ATOMIC_STATUS. A
+ * configuration names every output that stays on: an output left out
+ * is switched off. A buffer shown by the configuration cannot be
+ * destroyed (E_BUSY) until a later commit moves the output away.
  */
 #ifndef NOMAD_PROTO_DISPLAY_H
 #define NOMAD_PROTO_DISPLAY_H
@@ -49,7 +58,7 @@
 extern "C" {
 #endif
 
-#define NM_DISPLAY_VERSION UINT64_C(1)
+#define NM_DISPLAY_VERSION UINT64_C(2)
 /*
  * The brand of an ordinary client's service cap.
  */
@@ -102,6 +111,17 @@ extern "C" {
  * The caller holds the master role.
  */
 #define NM_DISPLAY_FEATURE_MASTER UINT64_C(0x2)
+/*
+ * ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
+ */
+#define NM_DISPLAY_OP_PENDING UINT64_C(0x0)
+#define NM_DISPLAY_OP_DONE UINT64_C(0x1)
+#define NM_DISPLAY_OP_FAILED UINT64_C(0x2)
+#define NM_DISPLAY_OP_LOST UINT64_C(0x3)
+/*
+ * The outputs one configuration names at most.
+ */
+#define NM_DISPLAY_ATOMIC_MAX UINT64_C(0x8)
 
 /* Reply statuses: stable, append only. */
 /*
@@ -172,6 +192,29 @@ extern "C" {
  * not shown. Only the damaged rectangle is guaranteed to be updated.
  */
 #define NM_DISPLAY_OP_PRESENT UINT64_C(5)
+/*
+ * An output of the topology snapshot, by index (`0..`; past the end
+ * is E_BAD_ARG, which ends the walk).
+ */
+#define NM_DISPLAY_OP_OUTPUT_INFO UINT64_C(6)
+/*
+ * A mode of an output, by index.
+ */
+#define NM_DISPLAY_OP_MODE_INFO UINT64_C(7)
+/*
+ * Check a whole configuration against the card; nothing changes.
+ */
+#define NM_DISPLAY_OP_ATOMIC_TEST UINT64_C(8)
+/*
+ * Apply a configuration (master only). The reply carries the
+ * operation number.
+ */
+#define NM_DISPLAY_OP_ATOMIC_COMMIT UINT64_C(9)
+/*
+ * The state of a commit (OP_*). On OP_DONE `r1` is the new
+ * configuration revision; on OP_FAILED the refusal (a STATUS word).
+ */
+#define NM_DISPLAY_OP_ATOMIC_STATUS UINT64_C(10)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_display_known_opcode(uint64_t opcode) {
@@ -181,10 +224,114 @@ static inline bool nm_display_known_opcode(uint64_t opcode) {
     case NM_DISPLAY_OP_BUF_PIECES:
     case NM_DISPLAY_OP_BUF_DESTROY:
     case NM_DISPLAY_OP_PRESENT:
+    case NM_DISPLAY_OP_OUTPUT_INFO:
+    case NM_DISPLAY_OP_MODE_INFO:
+    case NM_DISPLAY_OP_ATOMIC_TEST:
+    case NM_DISPLAY_OP_ATOMIC_COMMIT:
+    case NM_DISPLAY_OP_ATOMIC_STATUS:
         return true;
     default:
         return false;
     }
+}
+
+/*
+ * One output of a proposed configuration.
+ * Wire layout, little-endian, 16 bytes at most; bytes no field covers are zero:
+ * [0..4] output
+ * [4..8] mode
+ * [8..12] buffer
+ */
+#define NM_DISPLAY_ATOMIC_ENTRY_LEN 16u
+struct nm_display_atomic_entry {
+    /*
+     * The output id of OUTPUT_INFO.
+     */
+    uint32_t output;
+    /*
+     * The mode id of MODE_INFO.
+     */
+    uint32_t mode;
+    /*
+     * The buffer shown on it: the caller's, at least the mode's size.
+     */
+    uint32_t buffer;
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_display_atomic_entry_encoded_len(const struct nm_display_atomic_entry *v) {
+    (void)v;
+    return NM_DISPLAY_ATOMIC_ENTRY_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_display_atomic_entry_encode(const struct nm_display_atomic_entry *v, uint8_t *out, size_t cap) {
+    size_t len = nm_display_atomic_entry_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_put_le(out + 0, (uint64_t)v->output, 4);
+    nm_put_le(out + 4, (uint64_t)v->mode, 4);
+    nm_put_le(out + 8, (uint64_t)v->buffer, 4);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_display_atomic_entry_decode(struct nm_display_atomic_entry *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 4) return false;
+    v->output = (uint32_t)nm_get_le(in + 0, 4);
+    if (len < 8) return false;
+    v->mode = (uint32_t)nm_get_le(in + 4, 4);
+    if (len < 12) return false;
+    v->buffer = (uint32_t)nm_get_le(in + 8, 4);
+    return true;
+}
+
+/*
+ * A proposed configuration of the whole card.
+ * Wire layout, little-endian, 144 bytes at most; bytes no field covers are zero:
+ * [0..4] count
+ * [16..144] entries
+ */
+#define NM_DISPLAY_ATOMIC_FRAME_LEN 144u
+struct nm_display_atomic_frame {
+    uint32_t count;
+    /*
+     * The first `count` entries are used (0 at least).
+     */
+    struct nm_display_atomic_entry entries[8];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_display_atomic_frame_encoded_len(const struct nm_display_atomic_frame *v) {
+    if (v->count < 0u || v->count > 8u) return 0;
+    return 16 + (size_t)v->count * 16;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_display_atomic_frame_encode(const struct nm_display_atomic_frame *v, uint8_t *out, size_t cap) {
+    size_t len = nm_display_atomic_frame_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_put_le(out + 0, (uint64_t)v->count, 4);
+    for (size_t i = 0; i < (size_t)v->count; i++) {
+        if (!nm_display_atomic_entry_encode(&v->entries[i], out + 16 + i * 16, 16)) return 0;
+    }
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_display_atomic_frame_decode(struct nm_display_atomic_frame *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 4) return false;
+    v->count = (uint32_t)nm_get_le(in + 0, 4);
+    if (v->count < 0u || v->count > 8u) return false;
+    for (size_t i = 0; i < (size_t)v->count; i++) {
+        size_t at = 16 + i * 16;
+        if (len < at + 16) return false;
+        if (!nm_display_atomic_entry_decode(&v->entries[i], in + at, 16)) return false;
+    }
+    return true;
 }
 
 /*
@@ -519,6 +666,300 @@ static inline void nm_display_present_reply_decode(struct nm_display_present_rep
     m->tag = data[0];
     m->status = data[1];
     m->sequence = data[2];
+    (void)caps;
+}
+
+/*
+ * An output of the topology snapshot, by index (`0..`; past the end
+ * is E_BAD_ARG, which ends the walk).
+ */
+struct nm_display_output_info_request {
+    uint64_t tag;
+    uint64_t index;
+};
+
+static inline void nm_display_output_info_request_encode(const struct nm_display_output_info_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_OUTPUT_INFO;
+    data[1] = m->tag;
+    data[2] = m->index;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_output_info_request_decode(struct nm_display_output_info_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_OUTPUT_INFO) return false;
+    m->tag = data[1];
+    m->index = data[2];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_output_info_reply {
+    uint64_t tag;
+    uint64_t status;
+    /*
+     * `output id | connected << 32 | mode_count << 40`.
+     */
+    uint64_t output;
+    /*
+     * `topology_revision | generation << 32`.
+     */
+    uint64_t revision;
+};
+
+static inline void nm_display_output_info_reply_encode(const struct nm_display_output_info_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->output;
+    data[3] = m->revision;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_output_info_reply_decode(struct nm_display_output_info_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->output = data[2];
+    m->revision = data[3];
+    (void)caps;
+}
+
+/*
+ * A mode of an output, by index.
+ */
+struct nm_display_mode_info_request {
+    uint64_t tag;
+    uint64_t output;
+    uint64_t index;
+};
+
+static inline void nm_display_mode_info_request_encode(const struct nm_display_mode_info_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_MODE_INFO;
+    data[1] = m->tag;
+    data[2] = m->output;
+    data[3] = m->index;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_mode_info_request_decode(struct nm_display_mode_info_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_MODE_INFO) return false;
+    m->tag = data[1];
+    m->output = data[2];
+    m->index = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_mode_info_reply {
+    uint64_t tag;
+    uint64_t status;
+    /*
+     * `mode id | width << 32`.
+     */
+    uint64_t id_width;
+    /*
+     * `height | refresh_mhz << 32`.
+     */
+    uint64_t height_refresh;
+};
+
+static inline void nm_display_mode_info_reply_encode(const struct nm_display_mode_info_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->id_width;
+    data[3] = m->height_refresh;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_mode_info_reply_decode(struct nm_display_mode_info_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->id_width = data[2];
+    m->height_refresh = data[3];
+    (void)caps;
+}
+
+/*
+ * Check a whole configuration against the card; nothing changes.
+ */
+struct nm_display_atomic_test_request {
+    uint64_t tag;
+    /*
+     * `topology_revision | generation << 32`, as OUTPUT_INFO gave.
+     */
+    uint64_t revision;
+    /*
+     * The configuration revision (GET_INFO).
+     */
+    uint64_t config;
+    /*
+     * A frame capability carrying AtomicFrame.
+     */
+    uint64_t config_frame;
+};
+
+static inline void nm_display_atomic_test_request_encode(const struct nm_display_atomic_test_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_ATOMIC_TEST;
+    data[1] = m->tag;
+    data[2] = m->revision;
+    data[3] = m->config;
+    caps[0] = m->config_frame;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_atomic_test_request_decode(struct nm_display_atomic_test_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_ATOMIC_TEST) return false;
+    m->tag = data[1];
+    m->revision = data[2];
+    m->config = data[3];
+    m->config_frame = caps[0];
+    return true;
+}
+
+struct nm_display_atomic_test_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_display_atomic_test_reply_encode(const struct nm_display_atomic_test_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_atomic_test_reply_decode(struct nm_display_atomic_test_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * Apply a configuration (master only). The reply carries the
+ * operation number.
+ */
+struct nm_display_atomic_commit_request {
+    uint64_t tag;
+    uint64_t revision;
+    uint64_t config;
+    /*
+     * A frame capability carrying AtomicFrame.
+     */
+    uint64_t config_frame;
+};
+
+static inline void nm_display_atomic_commit_request_encode(const struct nm_display_atomic_commit_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_ATOMIC_COMMIT;
+    data[1] = m->tag;
+    data[2] = m->revision;
+    data[3] = m->config;
+    caps[0] = m->config_frame;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_atomic_commit_request_decode(struct nm_display_atomic_commit_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_ATOMIC_COMMIT) return false;
+    m->tag = data[1];
+    m->revision = data[2];
+    m->config = data[3];
+    m->config_frame = caps[0];
+    return true;
+}
+
+struct nm_display_atomic_commit_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t operation;
+};
+
+static inline void nm_display_atomic_commit_reply_encode(const struct nm_display_atomic_commit_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->operation;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_atomic_commit_reply_decode(struct nm_display_atomic_commit_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->operation = data[2];
+    (void)caps;
+}
+
+/*
+ * The state of a commit (OP_*). On OP_DONE `r1` is the new
+ * configuration revision; on OP_FAILED the refusal (a STATUS word).
+ */
+struct nm_display_atomic_status_request {
+    uint64_t tag;
+    uint64_t operation;
+};
+
+static inline void nm_display_atomic_status_request_encode(const struct nm_display_atomic_status_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_ATOMIC_STATUS;
+    data[1] = m->tag;
+    data[2] = m->operation;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_atomic_status_request_decode(struct nm_display_atomic_status_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_ATOMIC_STATUS) return false;
+    m->tag = data[1];
+    m->operation = data[2];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_atomic_status_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t state;
+    uint64_t detail;
+};
+
+static inline void nm_display_atomic_status_reply_encode(const struct nm_display_atomic_status_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->state;
+    data[3] = m->detail;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_atomic_status_reply_decode(struct nm_display_atomic_status_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->state = data[2];
+    m->detail = data[3];
     (void)caps;
 }
 

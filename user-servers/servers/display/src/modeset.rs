@@ -247,6 +247,42 @@ impl<B: Backend> Modeset<B> {
     }
 }
 
+/// A card's modeset as the server holds it: object-safe, so `Display`
+/// does not carry the backend's type.
+pub trait Card {
+    fn topology(&self) -> &Topology;
+    fn config(&self) -> u32;
+    fn is_lost(&self) -> bool;
+    fn on_scanout(&self, id: u32) -> bool;
+    fn test(&mut self, owner: u64, tx: &Transaction, buffers: &dyn Buffers) -> Result<(), Refusal>;
+    fn commit(&mut self, owner: u64, tx: Transaction, buffers: &dyn Buffers) -> Result<u64, Refusal>;
+    fn step(&mut self, buffers: &dyn Buffers) -> Option<Event>;
+}
+
+impl<B: Backend> Card for Modeset<B> {
+    fn topology(&self) -> &Topology {
+        self.backend.topology()
+    }
+    fn config(&self) -> u32 {
+        self.config
+    }
+    fn is_lost(&self) -> bool {
+        Modeset::is_lost(self)
+    }
+    fn on_scanout(&self, id: u32) -> bool {
+        Modeset::on_scanout(self, id)
+    }
+    fn test(&mut self, owner: u64, tx: &Transaction, buffers: &dyn Buffers) -> Result<(), Refusal> {
+        Modeset::test(self, owner, tx, buffers)
+    }
+    fn commit(&mut self, owner: u64, tx: Transaction, buffers: &dyn Buffers) -> Result<u64, Refusal> {
+        Modeset::commit(self, owner, tx, buffers)
+    }
+    fn step(&mut self, buffers: &dyn Buffers) -> Option<Event> {
+        Modeset::step(self, buffers)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;

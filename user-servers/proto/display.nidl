@@ -36,7 +36,16 @@
 /// buffer.
 ///
 /// Versions only add opcodes and statuses.
-protocol display version 1;
+///
+/// **v2 (2026-12-17): topology and atomic modesetting** (DISPLAY.md
+/// §2). OUTPUT_INFO and MODE_INFO publish the snapshot the revisions
+/// belong to. ATOMIC_TEST checks a whole configuration of the card and
+/// changes nothing. ATOMIC_COMMIT (master only) applies it; the reply
+/// is the operation number, the outcome comes from ATOMIC_STATUS. A
+/// configuration names every output that stays on: an output left out
+/// is switched off. A buffer shown by the configuration cannot be
+/// destroyed (E_BUSY) until a later commit moves the output away.
+protocol display version 2;
 prefix DISPLAY;
 out rust "abi/displayabi/src/proto.rs";
 out c "include/nomad/proto/display.h";
@@ -96,6 +105,14 @@ status E_NO_MEMORY = 7;
 status E_BUSY = 8;
 /// The backend cannot do this (a format other than the output's).
 status E_NOT_SUPPORTED = 9;
+
+/// ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
+const OP_PENDING: u64 = 0;
+const OP_DONE: u64 = 1;
+const OP_FAILED: u64 = 2;
+const OP_LOST: u64 = 3;
+/// The outputs one configuration names at most.
+const ATOMIC_MAX: usize = 8;
 
 /// The output's state: its one mode and the revision words.
 op GET_INFO = 1 {
@@ -167,5 +184,85 @@ op PRESENT = 5 {
     reply {
         /// The output's present sequence number after this one.
         r0 sequence: u64;
+    }
+}
+
+/// One output of a proposed configuration.
+struct AtomicEntry size 16 {
+    /// The output id of OUTPUT_INFO.
+    @0 output: u32;
+    /// The mode id of MODE_INFO.
+    @4 mode: u32;
+    /// The buffer shown on it: the caller's, at least the mode's size.
+    @8 buffer: u32;
+}
+
+/// A proposed configuration of the whole card.
+struct AtomicFrame size 144 {
+    @0 count: u32;
+    @16 entries: [AtomicEntry; 8] count count min 0;
+}
+
+/// An output of the topology snapshot, by index (`0..`; past the end
+/// is E_BAD_ARG, which ends the walk).
+op OUTPUT_INFO = 6 {
+    request {
+        a index: u64;
+    }
+    reply {
+        /// `output id | connected << 32 | mode_count << 40`.
+        r0 output: u64;
+        /// `topology_revision | generation << 32`.
+        r1 revision: u64;
+    }
+}
+
+/// A mode of an output, by index.
+op MODE_INFO = 7 {
+    request {
+        a output: u64;
+        b index: u64;
+    }
+    reply {
+        /// `mode id | width << 32`.
+        r0 id_width: u64;
+        /// `height | refresh_mhz << 32`.
+        r1 height_refresh: u64;
+    }
+}
+
+/// Check a whole configuration against the card; nothing changes.
+op ATOMIC_TEST = 8 {
+    request {
+        /// `topology_revision | generation << 32`, as OUTPUT_INFO gave.
+        a revision: u64;
+        /// The configuration revision (GET_INFO).
+        b config: u64;
+        cap0 config_frame: frame<AtomicFrame>;
+    }
+}
+
+/// Apply a configuration (master only). The reply carries the
+/// operation number.
+op ATOMIC_COMMIT = 9 {
+    request {
+        a revision: u64;
+        b config: u64;
+        cap0 config_frame: frame<AtomicFrame>;
+    }
+    reply {
+        r0 operation: u64;
+    }
+}
+
+/// The state of a commit (OP_*). On OP_DONE `r1` is the new
+/// configuration revision; on OP_FAILED the refusal (a STATUS word).
+op ATOMIC_STATUS = 10 {
+    request {
+        a operation: u64;
+    }
+    reply {
+        r0 state: u64;
+        r1 detail: u64;
     }
 }

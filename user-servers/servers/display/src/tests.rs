@@ -24,6 +24,8 @@ struct FakeMemory {
     /// Orders above this are refused (a fragmented pool).
     max_order: u8,
     dropped: BTreeSet<u64>,
+    /// Frames a client sent: cap → bytes (the atomic configurations).
+    sent: BTreeMap<u64, Vec<u8>>,
 }
 
 impl FakeMemory {
@@ -67,6 +69,15 @@ impl Memory for FakeMemory {
     fn drop_cap(&mut self, cap: u64) {
         self.refs.remove(&cap);
         self.dropped.insert(cap);
+    }
+
+    fn read_frame(&mut self, cap: u64, out: &mut [u8]) -> Result<(), KernelError> {
+        let bytes = self.sent.get(&cap).ok_or(KernelError(2))?;
+        if bytes.len() < out.len() {
+            return Err(KernelError(3));
+        }
+        out.copy_from_slice(&bytes[..out.len()]);
+        Ok(())
     }
 
     fn free(&mut self, frame: u64) {
@@ -324,4 +335,122 @@ fn blit_honours_both_pitches() {
     unsafe { blit(src.as_ptr().cast(), 32, dst.as_mut_ptr().cast(), 32, Rect { x: 0, y: 1, w: 8, h: 2 }) };
     assert_eq!(dst[8..24], src[8..24]);
     assert!(dst[..8].iter().chain(&dst[24..]).all(|&p| p == 0));
+}
+
+// ---------------------------------------------------------------------
+// Stage 2 over the wire: topology, ATOMIC_TEST / COMMIT / STATUS
+// ---------------------------------------------------------------------
+
+mod atomic {
+    use super::*;
+    use crate::modeset::{self as ms, Active, ApplyError, Backend, ModeInfo, Modeset, Output, Refusal, Topology};
+
+    struct Card {
+        topo: Topology,
+        fail: bool,
+    }
+
+    impl Backend for Card {
+        fn topology(&self) -> &Topology {
+            &self.topo
+        }
+        fn check(&mut self, active: &[Active]) -> Result<(), Refusal> {
+            // One 1080p output fits; two do not.
+            if active.len() > 1 { Err(Refusal::Resources) } else { Ok(()) }
+        }
+        fn apply(&mut self, _: &[Active]) -> Result<(), ApplyError> {
+            if self.fail { Err(ApplyError::Unrecoverable) } else { Ok(()) }
+        }
+    }
+
+    fn with_card(fail: bool) -> Display<FakeMemory, FakeOutput> {
+        let out = |id| Output {
+            id,
+            connected: true,
+            modes: vec![ModeInfo { id: 10 + id, width: 1920, height: 1080, refresh_mhz: 60_000 }],
+        };
+        let card = Card { topo: Topology { generation: 3, revision: 5, outputs: vec![out(1), out(2)] }, fail };
+        let _ = ms::QUEUE_MAX;
+        display().with_modeset(alloc::boxed::Box::new(Modeset::new(card)))
+    }
+
+    /// Sends `entries` as a configuration frame; returns the cap word.
+    fn send(d: &mut Display<FakeMemory, FakeOutput>, cap: u64, entries: &[(u32, u32, u32)]) -> u64 {
+        let mut frame = AtomicFrame::ZERO;
+        frame.count = entries.len() as u32;
+        for (i, &(output, mode, buffer)) in entries.iter().enumerate() {
+            frame.entries[i] = AtomicEntry { output, mode, buffer };
+        }
+        let mut bytes = vec![0u8; AtomicFrame::LEN];
+        frame.encode_into(&mut bytes).unwrap();
+        d.memory.sent.insert(cap, bytes);
+        cap
+    }
+
+    fn call(d: &mut Display<FakeMemory, FakeOutput>, badge: u64, op: u64, cap: u64, rev: u64, cfg: u64) -> Answer {
+        d.serve(badge, [op, 1, rev, cfg], [cap, VOID_CAP, VOID_CAP, VOID_CAP])
+    }
+
+    const REV: u64 = 5 | 3 << 32;
+
+    #[test]
+    fn the_topology_is_walked_by_index_and_mode() {
+        let mut d = with_card(false);
+        let a = d.serve(CLIENT, [DISPLAY_OP_OUTPUT_INFO, 1, 1, 0], [VOID_CAP; 4]);
+        assert_eq!((a.data[1], a.data[2], a.data[3]), (DISPLAY_OK, 2 | 1 << 32 | 1 << 40, REV));
+        let past = d.serve(CLIENT, [DISPLAY_OP_OUTPUT_INFO, 1, 2, 0], [VOID_CAP; 4]);
+        assert_eq!(past.data[1], DISPLAY_E_BAD_ARG);
+        let m = d.serve(CLIENT, [DISPLAY_OP_MODE_INFO, 1, 2, 0], [VOID_CAP; 4]);
+        assert_eq!((m.data[2], m.data[3]), (12 | 1920 << 32, 1080 | 60_000 << 32));
+        let bad = d.serve(CLIENT, [DISPLAY_OP_MODE_INFO, 1, 2, 1], [VOID_CAP; 4]);
+        assert_eq!(bad.data[1], DISPLAY_E_BAD_ARG);
+        // A server without a card knows none of it.
+        let mut plain = display();
+        let a = plain.serve(CLIENT, [DISPLAY_OP_OUTPUT_INFO, 1, 0, 0], [VOID_CAP; 4]);
+        assert_eq!(a.data[1], DISPLAY_E_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn test_commit_and_status_through_the_wire() {
+        let mut d = with_card(false);
+        let id = create(&mut d, MASTER, 1920, 1080).data[2];
+        let cap = send(&mut d, 0x900, &[(1, 11, id as u32)]);
+        // Anyone may test; a client's commit is denied; the master's goes through.
+        assert_eq!(call(&mut d, CLIENT, DISPLAY_OP_ATOMIC_TEST, cap, REV, 1).data[1], DISPLAY_E_BAD_BUFFER, "not the client's");
+        assert_eq!(call(&mut d, MASTER, DISPLAY_OP_ATOMIC_TEST, cap, REV, 1).data[1], DISPLAY_OK);
+        assert_eq!(call(&mut d, CLIENT, DISPLAY_OP_ATOMIC_COMMIT, cap, REV, 1).data[1], DISPLAY_E_DENIED);
+        let c = call(&mut d, MASTER, DISPLAY_OP_ATOMIC_COMMIT, cap, REV, 1);
+        assert_eq!(c.data[1], DISPLAY_OK);
+        let st = d.serve(MASTER, [DISPLAY_OP_ATOMIC_STATUS, 1, c.data[2], 0], [VOID_CAP; 4]);
+        assert_eq!((st.data[2], st.data[3]), (DISPLAY_OP_DONE, 2));
+        assert_eq!(d.config, 2, "PRESENT follows the new revision");
+        // The cap the request carried was consumed.
+        assert!(d.memory.dropped.contains(&cap));
+        // The shown buffer cannot be destroyed until the output moves off it.
+        let busy = d.serve(MASTER, [DISPLAY_OP_BUF_DESTROY, 1, id, 0], [VOID_CAP; 4]);
+        assert_eq!(busy.data[1], DISPLAY_E_BUSY);
+        let off = send(&mut d, 0x901, &[]);
+        assert_eq!(call(&mut d, MASTER, DISPLAY_OP_ATOMIC_COMMIT, off, REV, 2).data[1], DISPLAY_OK);
+        assert_eq!(d.serve(MASTER, [DISPLAY_OP_BUF_DESTROY, 1, id, 0], [VOID_CAP; 4]).data[1], DISPLAY_OK);
+    }
+
+    #[test]
+    fn refusals_travel_as_statuses_and_a_lost_device_as_a_state() {
+        let mut d = with_card(false);
+        let id = create(&mut d, MASTER, 1920, 1080).data[2] as u32;
+        let two = send(&mut d, 0x910, &[(1, 11, id), (2, 12, id)]);
+        assert_eq!(call(&mut d, MASTER, DISPLAY_OP_ATOMIC_TEST, two, REV, 1).data[1], DISPLAY_E_NOT_SUPPORTED, "together they do not fit");
+        let one = send(&mut d, 0x911, &[(1, 11, id)]);
+        assert_eq!(call(&mut d, MASTER, DISPLAY_OP_ATOMIC_TEST, one, REV + 1, 1).data[1], DISPLAY_E_STALE);
+        assert_eq!(call(&mut d, MASTER, DISPLAY_OP_ATOMIC_TEST, VOID_CAP, REV, 1).data[1], DISPLAY_E_BAD_ARG, "no frame");
+        let unknown = d.serve(MASTER, [DISPLAY_OP_ATOMIC_STATUS, 1, 99, 0], [VOID_CAP; 4]);
+        assert_eq!(unknown.data[2], DISPLAY_OP_PENDING);
+        // An unrecoverable apply: the commit is accepted, the state says lost.
+        let mut lost = with_card(true);
+        let id = create(&mut lost, MASTER, 1920, 1080).data[2] as u32;
+        let cap = send(&mut lost, 0x920, &[(1, 11, id)]);
+        let c = call(&mut lost, MASTER, DISPLAY_OP_ATOMIC_COMMIT, cap, REV, 1);
+        let st = lost.serve(MASTER, [DISPLAY_OP_ATOMIC_STATUS, 1, c.data[2], 0], [VOID_CAP; 4]);
+        assert_eq!(st.data[2], DISPLAY_OP_LOST);
+    }
 }
