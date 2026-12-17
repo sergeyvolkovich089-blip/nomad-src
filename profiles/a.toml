@@ -6,7 +6,9 @@ boot = [
     { name = "srv-net", role = "net", priority = 90, image = "srv-net", facts = "net" },
     # Before exec: Init hands the manager its door.
     { name = "srv-auth", role = "auth", priority = 74, image = "srv-auth", facts = "auth" },
-    { name = "perm", role = "perm", priority = 82, image = "srv-perm", facts = "perm" },
+    # The keyring server answers the loader's gate consult (KEYS.md); it
+    # reads the same `perm.*` facts page srv-perm would.
+    { name = "keys", role = "keys", priority = 83, image = "srv-keys", facts = "perm" },
     { name = "exec", role = "exec", priority = 80, image = "srv-exec" },
     { name = "srv-acpi", role = "acpi", priority = 72, image = "srv-acpi" },
     { name = "smoke-auth", role = "smoke-auth", priority = 70, image = "smoke-auth" },

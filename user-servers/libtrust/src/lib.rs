@@ -32,7 +32,7 @@ pub mod devmode;
 pub mod id;
 
 pub use cert::{verify_ed25519 as verify_message, Cert, CERT_LEN};
-pub use chain::{anchor_active, anchor_purposes, verify_anchor_direct, verify_chain, Anchor, Context, NoRevocations, RevokedList, Revocations, Verified, MAX_CHAIN};
+pub use chain::{anchor_active, anchor_purposes, verify_any_anchor, verify_anchor_direct, verify_chain, Anchor, Context, NoRevocations, RevokedList, Revocations, Verified, MAX_CHAIN};
 pub use devmode::{DevModeStatement, STMT_LEN};
 pub use id::{purpose, KeyId, ALG_ED25519};
 

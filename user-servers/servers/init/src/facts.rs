@@ -196,8 +196,13 @@ pub enum BootRole {
     Usb,
     /// SRV.Perm: the authorization server (its config page is required).
     SrvPerm,
+    /// SRV.Keys (KEYS.md): the keyring server. Reads the same `perm.*`
+    /// facts page as SRV.Perm and, when a stand runs it, answers the
+    /// loader's gate consult in perm's place (exec gets this door
+    /// under `pgsv`).
+    SrvKeys,
     /// SRV.Exec: the application loader — the pool, the root task
-    /// group and SRV.Perm's door under `pgsv`.
+    /// group and the gate's door (SRV.Keys' or SRV.Perm's) under `pgsv`.
     SrvExec,
     /// The reference AUTHR server (guest B).
     Authrem,
@@ -247,6 +252,7 @@ impl BootRole {
             "fs" => BootRole::SrvFs,
             "usb" => BootRole::Usb,
             "perm" => BootRole::SrvPerm,
+            "keys" => BootRole::SrvKeys,
             "exec" => BootRole::SrvExec,
             "authrem" => BootRole::Authrem,
             "kdcref" => BootRole::Kdcref,
@@ -395,7 +401,7 @@ mod tests {
         let words = [
             "timer", "dev", "net", "auth", "fs", "usb", "perm", "exec", "authrem", "kdcref", "smoke-auth",
             "c-smoke", "zig-smoke", "rust-smoke", "rust-std-smoke", "input", "display", "display-smoke", "console",
-            "platform:PNP0B00", "platform:NMD0001", "platform:PNP0303",
+            "platform:PNP0B00", "platform:NMD0001", "platform:PNP0303", "keys",
         ];
         let roles: std::vec::Vec<BootRole> = words.iter().map(|w| BootRole::from_word(w).unwrap()).collect();
         for (i, a) in roles.iter().enumerate() {
@@ -403,7 +409,7 @@ mod tests {
                 assert_ne!(a, b);
             }
         }
-        assert_eq!(roles[19], BootRole::Platform { hid: nomad::boot::plat::ACPI_POWER });
+        assert_eq!(roles[20], BootRole::Platform { hid: nomad::boot::plat::ACPI_POWER });
     }
 
     /// The service brands the composition mints for the spine's doors

@@ -900,6 +900,19 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 },
             );
         }
+        BootRole::SrvKeys => {
+            // The keyring server's facts page — the `perm.*` words (the
+            // gate's mode and the system key). Optional here: without
+            // one the server runs the documented defaults.
+            if let Some(facts) = entry.facts {
+                let facts = facts_page(pool, world.self_as, facts)?;
+                push(
+                    &mut grants,
+                    &mut n,
+                    Entry { kind: tranche::ROLE_CONFIG, handle: facts.0 as u64, badge: 0, aux: 1 },
+                );
+            }
+        }
         BootRole::SrvExec => {
             // The application loader: the root task-group cap (the
             // children's `AS_CREATE` authority — the loader mints the
@@ -921,8 +934,10 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 badge: 0,
                 aux: 0,
             });
-            let perm_door = door_of(world, BootRole::SrvPerm)?;
-            push(&mut grants, &mut n, service_grant(perm_door, permabi::PM_GATE_BRAND, 0));
+            // The gate: SRV.Keys when the stand runs one (it speaks the
+            // loader's AUTHORIZE dialect on this brand), else SRV.Perm.
+            let gate_door = door_of(world, BootRole::SrvKeys).or_else(|| door_of(world, BootRole::SrvPerm))?;
+            push(&mut grants, &mut n, service_grant(gate_door, permabi::PM_GATE_BRAND, 0));
             // The manager's doors to SRV.Auth, the file server's media
             // plane, SRV.Dev and SRV.Net come unbadged: the kernel keeps
             // a reference's first badge, so a badged door would make

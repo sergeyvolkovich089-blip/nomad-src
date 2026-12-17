@@ -1605,8 +1605,12 @@ dependencies = [
  "ed25519-compact",
  "libnomad",
  "mimoza-keysabi",
+ "mimoza-libmalloc",
  "mimoza-libtrust",
+ "mimoza-permabi",
+ "mimoza-permgate",
  "sha2",
+ "srv-perm",
 ]
 
 [[package]]

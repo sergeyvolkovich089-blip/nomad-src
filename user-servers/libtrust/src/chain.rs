@@ -162,6 +162,42 @@ pub fn verify_anchor_direct(
     })
 }
 
+/// A message signed by some anchor, which one the signer does not say
+/// (the shape of the loader's gate frame: digests and a signature, no
+/// signer name). Every active anchor that holds `want` is tried; the
+/// first whose key verifies wins. Few anchors, so the cost is a few
+/// verifications.
+pub fn verify_any_anchor(
+    ctx: &Context,
+    anchors: &[Anchor],
+    want: u32,
+    msg: &[u8],
+    sig: &[u8; 64],
+) -> Result<Verified, TrustError> {
+    let mut held = false;
+    let mut any = false;
+    for a in anchors {
+        if !anchor_active(ctx, a) {
+            continue;
+        }
+        any = true;
+        if a.purpose & want != want {
+            continue;
+        }
+        held = true;
+        if let Ok(v) = verify_anchor_direct(ctx, anchors, &a.id, want, msg, sig) {
+            return Ok(v);
+        }
+    }
+    Err(if !any {
+        TrustError::NoAnchor
+    } else if !held {
+        TrustError::PurposeDenied
+    } else {
+        TrustError::BadSignature
+    })
+}
+
 /// Verifies `leaf` against the anchors, through `chain` (the
 /// intermediates, in any order), for the purposes in `want`.
 pub fn verify_chain(
@@ -554,6 +590,35 @@ mod tests {
         let on = Context { dev_mode: true, ..ctx(&NoRevocations) };
         let v = verify_anchor_direct(&on, &anchors, &id(&dev), purpose::APP_SIGN, &msg, &sig).unwrap();
         assert!(v.via_dev);
+    }
+
+    #[test]
+    fn an_unnamed_signer_is_found_among_the_anchors() {
+        let (a, b, c) = (kp(1), kp(2), kp(3));
+        let anchors = [
+            root_anchor(&a, purpose::TOKEN_ISSUE),
+            root_anchor(&b, purpose::APP_SIGN | purpose::CA),
+            root_anchor(&c, purpose::APP_SIGN | purpose::DEV),
+        ];
+        let msg = [4u8; 64];
+        let off = ctx(&NoRevocations);
+        // b signs: found past an anchor that lacks the purpose.
+        let v = verify_any_anchor(&off, &anchors, purpose::APP_SIGN, &msg, &b.sk.sign(&msg, None)).unwrap();
+        assert_eq!(v.root, id(&b));
+        // c is dormant while the mode is off, a lacks the purpose.
+        let sig = *c.sk.sign(&msg, None);
+        assert_eq!(verify_any_anchor(&off, &anchors, purpose::APP_SIGN, &msg, &sig), Err(TrustError::BadSignature));
+        let on = Context { dev_mode: true, ..ctx(&NoRevocations) };
+        assert!(verify_any_anchor(&on, &anchors, purpose::APP_SIGN, &msg, &sig).unwrap().via_dev);
+        // A stranger, and a purpose nobody holds.
+        let sig = *kp(9).sk.sign(&msg, None);
+        assert_eq!(verify_any_anchor(&off, &anchors, purpose::APP_SIGN, &msg, &sig), Err(TrustError::BadSignature));
+        assert_eq!(
+            verify_any_anchor(&off, &anchors, purpose::LICENSE_ISSUE, &msg, &sig),
+            Err(TrustError::PurposeDenied)
+        );
+        // No anchors at all.
+        assert_eq!(verify_any_anchor(&off, &[], purpose::APP_SIGN, &msg, &sig), Err(TrustError::NoAnchor));
     }
 
     #[test]

@@ -379,8 +379,9 @@ fn a_frame_that_cannot_be_read_is_a_refusal_not_a_pass() {
     let mut w = world();
     assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 1, 0, VOID_CAP)), KEYS_E_BAD_FRAME);
     assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 1, 0, 9999)), KEYS_E_BAD_FRAME);
+    // An empty frame names no signer: whichever anchor it is, none verifies.
     let cap = w.frames.blank();
-    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 1, 0, cap)), KEYS_E_NO_KEY);
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 1, 0, cap)), KEYS_E_BAD_SIG);
     // Out-of-range words.
     let cap = w.frames.blank();
     assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 0, 0, cap)), KEYS_E_BAD_FRAME);
@@ -519,4 +520,83 @@ fn the_cache_is_a_ring() {
     let before = w.keys.cache_hits();
     assert_eq!(status(verify_chain_call(&mut w, &leaf, 2, &[lc])), KEYS_OK);
     assert_eq!(w.keys.cache_hits(), before);
+}
+
+// -- the loader's gate dialect -------------------------------------------
+
+const GATE: u64 = permabi::PM_GATE_BRAND;
+
+fn gate_record(signer: &KeyPair, image: u8, manifest: u8) -> Vec<u8> {
+    let mut rec = std::vec![0u8; 4096];
+    rec[..32].copy_from_slice(&[image; 32]);
+    rec[32..64].copy_from_slice(&[manifest; 32]);
+    let sig = signer.sk.sign(&rec[..64], None);
+    rec[64..128].copy_from_slice(&*sig);
+    rec
+}
+
+fn authorize(w: &mut World, rec: &[u8]) -> [u64; 4] {
+    let cap = w.frames.put(rec);
+    w.keys.serve(GATE, [permabi::PM_OP_AUTHORIZE, 9, 0, 0], [cap, VOID_CAP, VOID_CAP, VOID_CAP]).data
+}
+
+#[test]
+fn the_gate_dialect_admits_what_an_anchor_signed() {
+    let mut w = world();
+    let r = authorize(&mut w, &gate_record(&kp(2), 1, 2));
+    assert_eq!(r, [9, permabi::PM_OK, permabi::PM_AUTH_VERIFIED, 0]);
+    // A stranger's signature, a tampered digest, the dormant dev key.
+    let r = authorize(&mut w, &gate_record(&kp(55), 1, 2));
+    assert_eq!(r[2], permabi::PM_AUTH_REFUSED);
+    let mut rec = gate_record(&kp(2), 1, 2);
+    rec[0] ^= 1;
+    assert_eq!(authorize(&mut w, &rec)[2], permabi::PM_AUTH_REFUSED);
+    assert_eq!(authorize(&mut w, &gate_record(&kp(3), 1, 2))[2], permabi::PM_AUTH_REFUSED);
+    // A revoked anchor stops admitting.
+    call(&mut w, ADMIN, KEYS_OP_ANCHOR_REVOKE, id(&kp(2)).short(), 0, VOID_CAP);
+    assert_eq!(authorize(&mut w, &gate_record(&kp(2), 1, 2))[2], permabi::PM_AUTH_REFUSED);
+}
+
+#[test]
+fn the_gate_dialect_is_unsigned_only_in_the_development_world() {
+    let mut w = world();
+    w.keys.signcheck = false;
+    // Even a bad record: the documented "no check at all" mode.
+    let r = authorize(&mut w, &gate_record(&kp(55), 1, 2));
+    assert_eq!(r, [9, permabi::PM_OK, permabi::PM_AUTH_UNSIGNED, 0]);
+    // VERIFY itself still checks.
+    assert_eq!(status(verify_direct(&mut w, &kp(55), 1)), KEYS_E_NO_KEY);
+}
+
+#[test]
+fn the_gate_door_speaks_nothing_but_authorize_and_keeps_keys_words_out() {
+    let mut w = world();
+    // A keys word on the loader's door is a bad opcode in the loader's tongue.
+    let r = w.keys.serve(GATE, [KEYS_OP_ANCHOR_REVOKE, 4, id(&kp(1)).short(), 0], [VOID_CAP; 4]).data;
+    assert_eq!(r, [4, permabi::PM_E_BAD_OPCODE, 0, 0]);
+    assert_eq!(w.keys.snapshot().revoked.len(), 0, "and it changed nothing");
+    // No frame, an unreadable frame.
+    let r = w.keys.serve(GATE, [permabi::PM_OP_AUTHORIZE, 5, 0, 0], [VOID_CAP; 4]).data;
+    assert_eq!(r[1], permabi::PM_E_BAD_FRAME);
+    let r = w.keys.serve(GATE, [permabi::PM_OP_AUTHORIZE, 6, 0, 0], [9999, VOID_CAP, VOID_CAP, VOID_CAP]).data;
+    assert_eq!(r[1], permabi::PM_E_BAD_HANDLE);
+    // The conveyed frame is dropped, as every cap is.
+    let cap = w.frames.put(&gate_record(&kp(2), 1, 2));
+    w.keys.serve(GATE, [permabi::PM_OP_AUTHORIZE, 7, 0, 0], [cap, VOID_CAP, VOID_CAP, VOID_CAP]);
+    assert!(w.frames.0.borrow().dropped.contains(&cap));
+}
+
+#[test]
+fn without_a_platform_key_no_statement_is_accepted() {
+    let mut w = world();
+    let root = kp(1);
+    // The same statement, but the device fingerprint is unset.
+    let snap = Snapshot::new(w.keys.snapshot().anchors.clone(), KeyId([0; 32]));
+    let mut keys = Keys::new(w.frames.clone(), Clock_(w.clock.clone()), snap);
+    let s = DevModeStatement::sign(&root.sk, id(&root), KeyId([0; 32]), true, NOW + 600 * SEC, 1);
+    let mut proof = std::vec![0u8; 4096];
+    proof[..160].copy_from_slice(&s.to_bytes());
+    let cap = w.frames.put(&proof);
+    let r = keys.serve(USER, [KEYS_OP_DEVMODE_SET, 3, 1, 0], [cap, VOID_CAP, VOID_CAP, VOID_CAP]).data;
+    assert_eq!(r[1], KEYS_E_DENIED);
 }

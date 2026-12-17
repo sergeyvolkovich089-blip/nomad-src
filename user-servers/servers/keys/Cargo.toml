@@ -14,6 +14,18 @@ nomad = { package = "libnomad", path = "../../libnomad" }
 keysabi = { package = "mimoza-keysabi", path = "../../abi/keysabi" }
 libtrust = { package = "mimoza-libtrust", path = "../../libtrust" }
 sha2 = { version = "0.10", default-features = false }
+# The loader's gate dialect: PM_OP_AUTHORIZE over the conveyed record
+# (exec's consult is unchanged — it reaches this server instead of
+# srv-perm when a stand runs one), and the `perm.*` facts reader.
+permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
+permgate = { package = "mimoza-permgate", path = "../../abi/permgate" }
+srv-perm = { path = "../perm" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
+
+[[bin]]
+name = "srv-keys"
+path = "src/main.rs"
+required-features = ["boot"]
 
 [dev-dependencies]
 libtrust = { package = "mimoza-libtrust", path = "../../libtrust", features = ["sign"] }

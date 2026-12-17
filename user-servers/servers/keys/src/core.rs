@@ -17,7 +17,8 @@ use alloc::vec::Vec;
 
 use keysabi::*;
 use libtrust::{
-    anchor_active, anchor_purposes, purpose, verify_anchor_direct, verify_chain, verify_message, Anchor, Cert,
+    anchor_active, anchor_purposes, purpose, verify_any_anchor, verify_anchor_direct, verify_chain, verify_message,
+    Anchor, Cert,
     Context, DevModeStatement, KeyId, RevokedList, TrustError, Verified, ALG_ED25519, CERT_LEN,
 };
 use sha2::{Digest, Sha256};
@@ -143,6 +144,10 @@ impl VerifyCache {
 pub struct Keys<F: Frames, C: Clock> {
     pub frames: F,
     pub clock: C,
+    /// `perm.signcheck`: `false` is the documented development world,
+    /// where the loader's gate consult answers UNSIGNED (no check at
+    /// all). Only the gate dialect reads it; VERIFY always checks.
+    pub signcheck: bool,
     snap: Arc<Snapshot>,
     cache: VerifyCache,
     /// Words for the watchers: `EVENT << 32 | detail`. The serve layer
@@ -152,7 +157,7 @@ pub struct Keys<F: Frames, C: Clock> {
 
 impl<F: Frames, C: Clock> Keys<F, C> {
     pub fn new(frames: F, clock: C, snapshot: Snapshot) -> Self {
-        Keys { frames, clock, snap: Arc::new(snapshot), cache: VerifyCache::default(), events: Vec::new() }
+        Keys { frames, clock, signcheck: true, snap: Arc::new(snapshot), cache: VerifyCache::default(), events: Vec::new() }
     }
 
     /// The published snapshot (cheap: an `Arc` clone).
@@ -180,7 +185,23 @@ impl<F: Frames, C: Clock> Keys<F, C> {
 
     pub fn serve(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Answer {
         let [op, tag, a, b] = data;
-        let answer = match op {
+        let answer = if badge == permabi::PM_GATE_BRAND {
+            // The loader's door speaks the gate dialect and nothing else.
+            self.gate(tag, op, caps[0])
+        } else {
+            self.dispatch(badge, op, tag, a, b, caps)
+        };
+        // Whatever the request carried is read already (or never needed).
+        for cap in caps {
+            if cap != VOID_CAP {
+                self.frames.drop_cap(cap);
+            }
+        }
+        answer
+    }
+
+    fn dispatch(&mut self, badge: u64, op: u64, tag: u64, a: u64, b: u64, caps: [u64; 4]) -> Answer {
+        match op {
             KEYS_OP_ANCHORS_GET => self.anchors_get(tag, a, caps[0]),
             KEYS_OP_TRUST_QUERY => self.trust_query(tag, a, b),
             KEYS_OP_VERIFY => self.verify(tag, a, b, caps[0]),
@@ -190,14 +211,38 @@ impl<F: Frames, C: Clock> Keys<F, C> {
             KEYS_OP_ANCHOR_REVOKE => self.anchor_revoke(badge, tag, a),
             op if ops::known(op) => Answer::status(tag, KEYS_E_UNSUPPORTED),
             _ => Answer::status(tag, KEYS_E_BAD_OPCODE),
-        };
-        // Whatever the request carried is read already (or never needed).
-        for cap in caps {
-            if cap != VOID_CAP {
-                self.frames.drop_cap(cap);
-            }
         }
-        answer
+    }
+
+    /// The loader's consult (permabi's AUTHORIZE): the conveyed record
+    /// is `SHA-256(image) ‖ SHA-256(manifest) ‖ signature`, which is
+    /// the head of a VerifyFrame; the signer is not named, so every
+    /// active anchor holding APP_SIGN is tried. The verdict words are
+    /// the loader's own: VERIFIED, UNSIGNED (the development world,
+    /// `signcheck` off) or REFUSED. Any refusal here is fail-closed.
+    fn gate(&mut self, tag: u64, op: u64, frame: u64) -> Answer {
+        let reply = |status: u64, word: u64| Answer { data: [tag, status, word, 0] };
+        if op != permabi::PM_OP_AUTHORIZE {
+            return reply(permabi::PM_E_BAD_OPCODE, 0);
+        }
+        if frame == VOID_CAP {
+            return reply(permabi::PM_E_BAD_FRAME, 0);
+        }
+        let mut rec = [0u8; permgate::GATE_FRAME_LEN];
+        if self.frames.read_frame(frame, &mut rec).is_err() {
+            return reply(permabi::PM_E_BAD_HANDLE, 0);
+        }
+        if !self.signcheck {
+            return reply(permabi::PM_OK, permabi::PM_AUTH_UNSIGNED);
+        }
+        let snap = self.snap.clone();
+        let list = RevokedList(&snap.revoked);
+        let ctx = snap.context(self.clock.now().unwrap_or(u64::MAX), &list);
+        let sig: [u8; 64] = rec[64..128].try_into().unwrap();
+        match verify_any_anchor(&ctx, &snap.anchors, purpose::APP_SIGN, &rec[..64], &sig) {
+            Ok(_) => reply(permabi::PM_OK, permabi::PM_AUTH_VERIFIED),
+            Err(_) => reply(permabi::PM_OK, permabi::PM_AUTH_REFUSED),
+        }
     }
 
     /// Reads the client's frame once.
@@ -273,7 +318,12 @@ impl<F: Frames, C: Clock> Keys<F, C> {
 
         let verdict = if count == 0 {
             let ctx = snap.context(now.unwrap_or(u64::MAX), &list);
-            verify_anchor_direct(&ctx, &snap.anchors, &KeyId(f.signer), want, &f.msg, &f.sig)
+            if f.signer == [0; 32] {
+                // An unnamed signer: whichever active anchor it is.
+                verify_any_anchor(&ctx, &snap.anchors, want, &f.msg, &f.sig)
+            } else {
+                verify_anchor_direct(&ctx, &snap.anchors, &KeyId(f.signer), want, &f.msg, &f.sig)
+            }
         } else {
             let Some(now) = now else {
                 return Answer::status(tag, KEYS_E_NO_CLOCK);
@@ -331,6 +381,11 @@ impl<F: Frames, C: Clock> Keys<F, C> {
                 }
                 return Answer::ok(tag, self.snap.epoch, 0);
             }
+            return Answer::status(tag, KEYS_E_DENIED);
+        }
+        // No platform key yet (it is generated at install): there is no
+        // device a statement could be bound to, so none is accepted.
+        if snap.device == KeyId([0; 32]) {
             return Answer::status(tag, KEYS_E_DENIED);
         }
         let mut buf = [0u8; FRAME_LEN];
