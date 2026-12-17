@@ -14,6 +14,9 @@ pub use libposix;
 pub use wayland_c;
 
 #[cfg(target_os = "none")]
+mod dl;
+
+#[cfg(target_os = "none")]
 unsafe extern "C" {
     static __stack_chk_guard: usize;
     fn __stack_chk_fail() -> !;
@@ -65,7 +68,6 @@ const fn brand(tag: &[u8; 4]) -> u64 {
 #[cfg(target_os = "none")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __nomad_link_startup(tranche_va: u64) -> i32 {
-    use nomad::tranche::{ROLE_DOORBELL, ROLE_POOL, ROLE_SELF_AS, ROLE_SERVICE};
     if tranche_va == 0 || tranche_va & 0xfff != 0 {
         return 0;
     }
@@ -76,9 +78,20 @@ pub unsafe extern "C" fn __nomad_link_startup(tranche_va: u64) -> i32 {
         ("__stack_chk_guard", core::ptr::addr_of!(__stack_chk_guard) as u64),
         ("__stack_chk_fail", __stack_chk_fail as *const () as u64),
     ]));
-    if unsafe { libshared::entry::link(&tranche, exports) }.is_err() {
+    if unsafe { libshared::entry::link(&tranche, exports, true) }.is_err() {
         return 127;
     }
+    // libposix first, then the startup libraries' constructors (they
+    // may already use stdio and files), then the crt runs the program's.
+    let rc = posix_birth(&tranche, tranche_va);
+    unsafe { libshared::entry::run_startup_inits() };
+    rc
+}
+
+/// libposix's birth from the tranche (see `__nomad_link_startup`).
+#[cfg(target_os = "none")]
+fn posix_birth(tranche: &nomad::tranche::Tranche<'_>, tranche_va: u64) -> i32 {
+    use nomad::tranche::{ROLE_DOORBELL, ROLE_POOL, ROLE_SELF_AS, ROLE_SERVICE};
     let service = |tag: &[u8; 4]| {
         tranche.all(ROLE_SERVICE).find(|e| e.badge == brand(tag)).map_or(0, |e| e.handle as u64)
     };
@@ -120,6 +133,7 @@ pub unsafe extern "C" fn __nomad_link_startup(tranche_va: u64) -> i32 {
         door.map_or(0, |e| e.handle as u64),
     );
     if rc == 0 && libposix::c::posix_birth_blob(tranche_va) == 0 {
+        dl::adopt();
         return 0;
     }
     if has_terminal { 127 } else { 0 }

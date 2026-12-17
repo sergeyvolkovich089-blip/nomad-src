@@ -74,11 +74,17 @@ link = ["--posix"]
 grants = ["fs"]
 parts = [{ flavor = "smoke-posix", sources = ["libc/tests/posix-smoke.c"] }]
 
+[program."libplug.so"]
+shared = true
+parts = [{ flavor = "smoke-pic", sources = ["libc/tests/libplug.c"] }]
+
 [program.posix-root-smoke]
-link = ["--posix-shared"]
+# --export-dynamic: plugins resolve their imports in the executable.
+link = ["--posix-shared", "--export-dynamic"]
 libs = ["libposix.so"]
 grants = ["fs"]
 posix_root = true
+plugin_dirs = ["/lib/plug"]
 parts = [{ flavor = "smoke-posix", sources = ["libc/tests/posix-root-smoke.c"] }]
 
 [program.zig-smoke]

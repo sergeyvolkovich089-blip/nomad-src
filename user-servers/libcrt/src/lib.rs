@@ -205,10 +205,11 @@ extern "C" fn crt_start(arg0: u64, _arg1: u64) -> ! {
                 ("__cxa_finalize", __cxa_finalize as *const () as u64),
                 ("mimoza_syscall4", mimoza_syscall4 as *const () as u64),
             ]));
-            if unsafe { libshared::entry::link(&tranche, exports) }.is_err() {
+            if unsafe { libshared::entry::link(&tranche, exports, false) }.is_err() {
                 nomad::log::log(b"crt: dynamic startup failed");
                 exit(127);
             }
+            unsafe { libshared::entry::run_startup_inits() };
         }
     }
 

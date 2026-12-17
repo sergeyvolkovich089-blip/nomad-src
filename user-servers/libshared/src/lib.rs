@@ -20,7 +20,7 @@ mod toolchain;
 
 pub use dynamic::Dynamic;
 pub use entry::StartupPackage;
-pub use env::{PageSlot, SharedEnv, SharedHandle, SharedExport, SharedObject, SharedSym, TlsState};
+pub use env::{AddrInfo, InitStep, PageSlot, SharedEnv, SharedHandle, SharedExport, SharedObject, SharedSym, TlsState};
 pub use memory::SharedMemory;
 pub use real::{FsSharedSource, SysSharedMemory};
 pub use source::SharedSource;
@@ -100,6 +100,16 @@ pub struct SharedPolicy {
     /// Optional manifest library whitelist + SHA-256 pins (`Some` enforces
     /// `/lib/<soname>` + hash match for every loaded shared object).
     pub pins: Option<alloc::vec::Vec<LibraryPin>>,
+    /// Directories (absolute, no trailing `/`) whose objects an explicit
+    /// open may load besides the pinned `/lib/<name>` set — the
+    /// manifest's plugin directories. `DT_NEEDED` never resolves there.
+    pub plugin_dirs: alloc::vec::Vec<alloc::string::String>,
+    /// Whether an object from a plugin directory still needs a pin (by
+    /// its file name). `false`: hashless.
+    pub plugins_need_pins: bool,
+    /// Whether newly opened objects may carry `PT_TLS` (the startup link
+    /// may; later opens may not until per-thread blocks exist).
+    pub allow_tls: bool,
 }
 
 impl Default for SharedPolicy {
@@ -127,6 +137,9 @@ impl Default for SharedPolicy {
             tls_from_top: false,
             thread_pointer: 0,
             pins: None,
+            plugin_dirs: alloc::vec::Vec::new(),
+            plugins_need_pins: false,
+            allow_tls: true,
         }
     }
 }

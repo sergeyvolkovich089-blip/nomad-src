@@ -106,6 +106,8 @@ pub struct SoSpec {
     /// Make the RX and R segments share a page (the W^X fixture).
     pub overlap: bool,
     pub relro: bool,
+    /// Extra dynamic entries (`DT_INIT`, `DT_INIT_ARRAY`, …) verbatim.
+    pub extra_dynamic: Vec<(i64, u64)>,
 }
 
 impl Default for SoSpec {
@@ -124,6 +126,7 @@ impl Default for SoSpec {
             sections: false,
             overlap: false,
             relro: false,
+            extra_dynamic: Vec::new(),
         }
     }
 }
@@ -269,6 +272,7 @@ pub fn build(spec: &SoSpec) -> (Vec<u8>, SoFacts) {
     if spec.textrel {
         dynamic.push((DT_TEXTREL_T, 0));
     }
+    dynamic.extend(spec.extra_dynamic.iter().copied());
     dynamic.push((DT_NULL_T, 0));
     let dynamic_entries = dynamic.len();
 

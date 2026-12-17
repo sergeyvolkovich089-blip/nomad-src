@@ -1674,6 +1674,7 @@ mod tests {
             oracle: &dyn permgate::GateOracle,
             ask: &permgate::GateRequest,
             libs: &[crate::manifest::LibPin],
+            _plugin_dirs: &[crate::manifest::PluginDir],
             _posix_root: bool,
         ) -> Result<(u64, u64, u64, u64), LoadRefusal> {
             self.seen_libs.clear();

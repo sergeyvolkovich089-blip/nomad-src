@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use elf::abi::{
-    DT_HASH, DT_JMPREL, DT_NEEDED, DT_NULL, DT_PLTREL, DT_PLTRELSZ, DT_RELA, DT_RELAENT,
+    DT_HASH, DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, DT_JMPREL, DT_NEEDED, DT_NULL, DT_PLTREL, DT_PLTRELSZ, DT_RELA, DT_RELAENT,
     DT_RELASZ, DT_SONAME, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, DT_TEXTREL, SHT_DYNSYM,
 };
 use elf::endian::LittleEndian;
@@ -45,6 +45,12 @@ pub struct Dynamic<'a> {
     /// The `DT_JMPREL` table's entries (the PLT plane — `JUMP_SLOT`s,
     /// bound eagerly like the data plane).
     pub jmprel: Vec<Rela>,
+    /// `DT_INIT` — the legacy constructor (a link-time address).
+    pub init: Option<u64>,
+    /// `DT_INIT_ARRAY` + `DT_INIT_ARRAYSZ` — (link-time address,
+    /// entry count). The entries are read after relocation (they are
+    /// `RELATIVE` targets), so only the geometry is checked here.
+    pub init_array: Option<(u64, u64)>,
 }
 
 /// `DT_SYMENT` — the one entry size this parser speaks (Elf64_Sym).
@@ -55,11 +61,14 @@ pub const RELAENT: u64 = 24;
 pub const MAX_DYNAMIC_ENTRIES: usize = 64;
 /// How many `DT_NEEDED` entries one object may carry.
 pub const MAX_NEEDED: usize = 16;
-/// How many relocations one object may carry (both tables together).
-pub const MAX_RELAS: usize = 4096;
+/// How many relocations one object may carry (both tables together) —
+/// an executable linked with `--export-dynamic` carries its whole libc.
+pub const MAX_RELAS: usize = 65_536;
 /// How many dynamic symbols one object may carry (the sizing sources
 /// may not claim more).
-pub const MAX_SYMS: usize = 4096;
+pub const MAX_SYMS: usize = 65_536;
+/// How many `DT_INIT_ARRAY` entries one object may carry.
+pub const MAX_INITS: u64 = 1024;
 /// `DT_PLTREL` must name `DT_RELA` — the REL packing is a refusal.
 pub const DT_RELA_TAG: u64 = DT_RELA as u64;
 /// `DF_TEXTREL` (the `DT_FLAGS` bit) — text relocations refuse either
@@ -179,7 +188,28 @@ impl<'a> Dynamic<'a> {
             parse_relas(bytes, image, va, size, &mut jmprel)?;
         }
 
-        Ok(Self { soname, needed, symtab, strtab, relas, jmprel })
+        // The constructors: DT_INIT, then DT_INIT_ARRAY (its geometry
+        // must sit inside the image; the words are relocated later).
+        let in_image = |va: u64, len: u64| {
+            va >= image.base_vaddr && va.checked_add(len).is_some_and(|end| end <= image.top_vaddr)
+        };
+        let init = match find(&entries, DT_INIT) {
+            Some(0) | None => None,
+            Some(va) if in_image(va, 1) => Some(va),
+            Some(_) => return Err("shared: DT_INIT outside the image"),
+        };
+        let init_array = match (find(&entries, DT_INIT_ARRAY), find(&entries, DT_INIT_ARRAYSZ)) {
+            (None, None) | (Some(_), Some(0)) => None,
+            (Some(va), Some(size)) => {
+                if size % 8 != 0 || va % 8 != 0 || !in_image(va, size) || size / 8 > MAX_INITS {
+                    return Err("shared: DT_INIT_ARRAY outside the image");
+                }
+                Some((va, size / 8))
+            }
+            _ => return Err("shared: DT_INIT_ARRAY without its size"),
+        };
+
+        Ok(Self { soname, needed, symtab, strtab, relas, jmprel, init, init_array })
     }
 
     /// The symbol facts in table order (the export recorder walks these).

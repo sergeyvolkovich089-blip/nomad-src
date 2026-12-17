@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <nomad.h>
@@ -69,6 +70,44 @@ static int check_posix_sdk(void) {
     return fclose(stream) == 0 ? 0 : 16;
 }
 
+/* The plugin calls back here: it needs --export-dynamic. */
+int dl_host_bump(int value) {
+    return value + 2;
+}
+
+static int check_dlopen(void) {
+    nomad_log("posix-root: dlopen");
+    void *self = dlopen(NULL, RTLD_NOW);
+    if (!self || dlsym(self, "dl_host_bump") != (void *)dl_host_bump)
+        return 30;
+    if (dlopen("libmissing.so", RTLD_NOW) != NULL || dlerror() == NULL || dlerror() != NULL)
+        return 31;
+    void *plug = dlopen("libplug.so", RTLD_NOW | RTLD_LOCAL);
+    if (!plug) {
+        printf("posix-root: dlopen libplug.so: %s\n", dlerror());
+        return 32;
+    }
+    if (dlopen("/lib/plug/libplug.so", RTLD_LAZY) != plug || dlopen("libplug.so", RTLD_NOLOAD) != plug)
+        return 33;
+    int (*answer)(void) = (int (*)(void))dlsym(plug, "plug_answer");
+    if (!answer)
+        return 34;
+    if (answer() != 42)
+        return 35;
+    Dl_info info;
+    if (!dladdr((void *)answer, &info) || strcmp(info.dli_fname, "/lib/plug/libplug.so") != 0 ||
+        !info.dli_sname || strcmp(info.dli_sname, "plug_answer") != 0 || info.dli_saddr != (void *)answer)
+        return 36;
+    if (dlsym(RTLD_DEFAULT, "plug_answer") != NULL)
+        return 37;
+    if (dlclose(plug) != 0 || dlclose(plug) != 0 || answer() != 42)
+        return 38;
+    if (dlopen("/home/posix-root-smoke.txt", RTLD_NOW) != NULL)
+        return 39;
+    puts("posix-root: dlopen ok");
+    return 0;
+}
+
 int main(void) {
     int home = open("/home/posix-root-smoke.txt", O_RDONLY);
     if (home < 0)
@@ -93,6 +132,9 @@ int main(void) {
         return 6;
 
     int result = check_posix_sdk();
+    if (result != 0)
+        return result;
+    result = check_dlopen();
     if (result != 0)
         return result;
     pid_t parent = getpid();

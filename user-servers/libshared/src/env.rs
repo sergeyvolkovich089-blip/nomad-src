@@ -90,6 +90,35 @@ pub struct SharedObject {
     /// the block's base in the static surplus (the lazy half — `None`
     /// until the first touch).
     pub tls: Option<TlsState>,
+    /// `RTLD_GLOBAL`: its exports join every object's scope, after the
+    /// executable (the lowest priority — no interposition).
+    pub global: bool,
+    /// The constructors: `DT_INIT` (placed address), then the placed
+    /// `DT_INIT_ARRAY` (address, count). Run once — see
+    /// [`SharedEnv::take_inits`].
+    pub init: Option<u64>,
+    pub init_array: Option<(u64, u64)>,
+    /// Whether [`SharedEnv::take_inits`] already handed them out.
+    pub inited: bool,
+}
+
+/// One object's constructors, in run order: `init` first, then each
+/// word of `array` (address, count) — the words are relocated function
+/// pointers the caller reads from its own memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitStep {
+    pub init: Option<u64>,
+    pub array: Option<(u64, u64)>,
+}
+
+/// The `dladdr` answer: the containing object, and the nearest export
+/// at or below the address (if any).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddrInfo {
+    pub handle: SharedHandle,
+    pub path: String,
+    pub base: u64,
+    pub symbol: Option<(String, u64)>,
 }
 
 /// One object's TLS facts — the `PT_TLS` half of the open.
@@ -208,12 +237,19 @@ impl<S: SharedSource, M: SharedMemory> SharedEnv<S, M> {
             tls_exports: HashMap::new(),
             needed: Vec::new(),
             tls: None,
+            global: false,
+            init: None,
+            init_array: None,
+            // The crt runs the executable's own constructors.
+            inited: true,
         };
-        stage_tls(&image, bytes, &mut main)?;
+        stage_tls(&image, bytes, &mut main, true)?;
         if let Some(tls) = &mut main.tls {
             tls.base = Some(main_tls.ok_or(SharedError::Resources)?);
         }
-        record_exports(&dynamic, &image, &mut main, self.policy.max_exports)?;
+        // An executable linked for plugins (`--export-dynamic`) exports
+        // its whole libc: its table is bounded by the symbol cap only.
+        record_exports(&dynamic, &image, &mut main, crate::dynamic::MAX_SYMS)?;
         self.next_id += 1;
         self.objects.push(main);
         let result = self.finish_main(&image, &planned, &dynamic.needed);
@@ -343,6 +379,84 @@ impl<S: SharedSource, M: SharedMemory> SharedEnv<S, M> {
         &mut self.memory
     }
 
+    /// The policy, to tighten it after startup (plugin dirs, TLS).
+    pub fn policy_mut(&mut self) -> &mut SharedPolicy {
+        &mut self.policy
+    }
+
+    /// The executable's handle (`dlopen(NULL)`), when the env linked one.
+    pub fn main_handle(&self) -> Option<SharedHandle> {
+        self.objects.first().filter(|o| o.key == "<main>").map(|o| SharedHandle { id: o.id })
+    }
+
+    /// Whether `handle` names a live object.
+    pub fn is_live(&self, handle: SharedHandle) -> bool {
+        self.objects.iter().any(|o| o.id == handle.id && o.refs > 0)
+    }
+
+    /// `RTLD_GLOBAL`: the object's exports join every scope (lowest
+    /// priority). Never cleared (musl keeps it for the object's life).
+    pub fn set_global(&mut self, handle: SharedHandle) -> Result<(), SharedError> {
+        let obj = self.objects.iter_mut().find(|o| o.id == handle.id && o.refs > 0)
+            .ok_or(SharedError::NotLoaded)?;
+        obj.global = true;
+        Ok(())
+    }
+
+    /// `dlsym(RTLD_DEFAULT, name)`: the runtime, the executable and its
+    /// dependencies, then the global objects.
+    pub fn sym_default(&mut self, name: &str) -> Result<SharedSym, SharedError> {
+        if let Some(addr) = interpreter_export(name) {
+            return Ok(SharedSym { addr, size: 0 });
+        }
+        // The executable's scope (when this env linked one), then globals.
+        if self.main_handle().is_some()
+            && let Some((_, e)) = find_export(&self.objects, 0, name, false)
+        {
+            return Ok(SharedSym { addr: e.value, size: e.size });
+        }
+        let globals: Vec<usize> = (0..self.objects.len())
+            .filter(|&i| self.objects[i].global && self.objects[i].refs > 0).collect();
+        for idx in globals {
+            if let Some(e) = self.objects[idx].exports.get(name) {
+                return Ok(SharedSym { addr: e.value, size: e.size });
+            }
+        }
+        Err(SharedError::Undefined)
+    }
+
+    /// The constructors not yet run, dependencies first (the reverse of
+    /// placement order: an object is placed before its `DT_NEEDED`).
+    /// Each object is handed out once; the caller runs them outside any
+    /// lock it holds around the env (a constructor may `dlopen`).
+    pub fn take_inits(&mut self) -> Vec<InitStep> {
+        let mut out = Vec::new();
+        for obj in self.objects.iter_mut().rev() {
+            if obj.inited || obj.refs == 0 {
+                continue;
+            }
+            obj.inited = true;
+            if obj.init.is_some() || obj.init_array.is_some() {
+                out.push(InitStep { init: obj.init, array: obj.init_array });
+            }
+        }
+        out
+    }
+
+    /// `dladdr`: the live object whose span holds `addr`, and its
+    /// nearest ordinary export at or below it.
+    pub fn addr_info(&self, addr: u64) -> Option<AddrInfo> {
+        let obj = self.objects.iter().filter(|o| o.refs > 0).find(|o| {
+            let lo = o.base & !(SHARED_PAGE - 1);
+            addr >= lo && addr < lo + o.span_pages * SHARED_PAGE
+        })?;
+        let symbol = obj.exports.iter()
+            .filter(|(_, e)| e.value <= addr)
+            .max_by_key(|(_, e)| e.value)
+            .map(|(n, e)| (n.clone(), e.value));
+        Some(AddrInfo { handle: SharedHandle { id: obj.id }, path: obj.path.clone(), base: obj.base, symbol })
+    }
+
 }
 
 /// The one-pager placement unit's flags: the segment kind's W^X
@@ -419,19 +533,30 @@ fn open_object<S: SharedSource, M: SharedMemory>(
     let share_file_pages = source.shares_file_pages();
     let bytes = source.bytes(path)?;
     if let Some(pins) = &policy.pins {
-        let Some(name) = path.strip_prefix(policy.needed_root) else {
-            return Err(SharedError::Format("shared: library path outside needed root"));
+        // A plugin directory the manifest names: hashless unless the
+        // policy asks for pins there too (then by file name).
+        let plugin = (!dependency).then(|| plugin_name(policy, path)).flatten();
+        let name = match plugin {
+            Some(name) => name,
+            None => {
+                let Some(name) = path.strip_prefix(policy.needed_root) else {
+                    return Err(SharedError::Format("shared: library path outside needed root"));
+                };
+                if name.is_empty() || name.contains('/') {
+                    return Err(SharedError::Format("shared: library path outside needed root"));
+                }
+                name
+            }
         };
-        if name.is_empty() || name.contains('/') {
-            return Err(SharedError::Format("shared: library path outside needed root"));
-        }
-        let Some(pin) = pins.iter().find(|p| p.name == name) else {
-            return Err(SharedError::Format("shared: library not declared in manifest"));
-        };
-        use sha2::Digest as _;
-        let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
-        if digest != pin.sha256 {
-            return Err(SharedError::Format("shared: library sha256 pin mismatch"));
+        if plugin.is_none() || policy.plugins_need_pins {
+            let Some(pin) = pins.iter().find(|p| p.name == name) else {
+                return Err(SharedError::Format("shared: library not declared in manifest"));
+            };
+            use sha2::Digest as _;
+            let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+            if digest != pin.sha256 {
+                return Err(SharedError::Format("shared: library sha256 pin mismatch"));
+            }
         }
     }
     let image = elfobj::parse(bytes).map_err(SharedError::Format)?;
@@ -490,6 +615,10 @@ fn open_object<S: SharedSource, M: SharedMemory>(
         tls_exports: HashMap::new(),
         needed: Vec::new(),
         tls: None,
+        global: false,
+        init: dyn_.init.map(|va| base + (va - image.base_vaddr)),
+        init_array: dyn_.init_array.map(|(va, n)| (base + (va - image.base_vaddr), n)),
+        inited: false,
     });
     // The requester's slot: appends during the dependency loads never
     // shift it (a failed dep load unwinds the whole open anyway).
@@ -554,7 +683,7 @@ fn open_object<S: SharedSource, M: SharedMemory>(
     // overwrite of the requester's pages (the monotonic-cursor rule).
     *next_base = base_page + span_pages * SHARED_PAGE;
 
-    if let Err(e) = stage_tls(&image, bytes, &mut objects[my]) {
+    if let Err(e) = stage_tls(&image, bytes, &mut objects[my], policy.allow_tls) {
         unwind!(e);
     }
     if let Err(e) = record_exports(&dyn_, &image, &mut objects[my], policy.max_exports) {
@@ -619,8 +748,11 @@ fn load_dependencies<S: SharedSource, M: SharedMemory>(
     Ok(())
 }
 
-fn stage_tls(image: &Image, bytes: &[u8], object: &mut SharedObject) -> Result<(), SharedError> {
+fn stage_tls(image: &Image, bytes: &[u8], object: &mut SharedObject, allowed: bool) -> Result<(), SharedError> {
     let Some(tls) = &image.tls else { return Ok(()) };
+    if !allowed {
+        return Err(SharedError::Format("shared: PT_TLS in an object opened after startup (not supported yet)"));
+    }
     if tls.memsz < tls.filesz {
         return Err(SharedError::Format("shared: PT_TLS memsz below filesz"));
     }
@@ -767,10 +899,24 @@ fn find_export<'a>(
     // Startup DSOs may import public symbols from the executable. A standalone
     // SharedEnv has no executable and still resolves only along DT_NEEDED.
     let executable = (requester != 0 && objects[0].key == "<main>").then_some(0);
-    core::iter::once(requester).chain(dependencies).chain(executable).find_map(|idx| {
+    // RTLD_GLOBAL objects come last: they never shadow a nearer definition.
+    let globals = (0..objects.len()).filter(|&idx| objects[idx].global && objects[idx].refs > 0);
+    core::iter::once(requester).chain(dependencies).chain(executable).chain(globals).find_map(|idx| {
         let object = &objects[idx];
         let table = if tls { &object.tls_exports } else { &object.exports };
         table.get(name).map(|export| (idx, export))
+    })
+}
+
+/// The file name of `path` when it lies directly or deeper inside one of
+/// the policy's plugin directories (no `.`/`..`/empty components).
+fn plugin_name<'p>(policy: &SharedPolicy, path: &'p str) -> Option<&'p str> {
+    policy.plugin_dirs.iter().find_map(|dir| {
+        let rest = path.strip_prefix(dir.as_str())?.strip_prefix('/')?;
+        if rest.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+            return None;
+        }
+        rest.rsplit('/').next()
     })
 }
 
@@ -995,6 +1141,154 @@ mod tests {
 
     fn spec() -> SoSpec {
         SoSpec::default()
+    }
+
+    fn pinned_env(dirs: &[&str]) -> SharedEnv<TestSource, TestMemory> {
+        let policy = SharedPolicy {
+            pins: Some(Vec::new()),
+            plugin_dirs: dirs.iter().map(|d| String::from(*d)).collect(),
+            ..SharedPolicy::default()
+        };
+        SharedEnv::with_policy(TestSource::new(), TestMemory::new(), policy)
+    }
+
+    #[test]
+    fn a_plugin_dir_loads_without_pins_and_everything_else_stays_pinned() {
+        let (bytes, _) = house_object();
+        let mut e = pinned_env(&["/apps/x/plugins"]);
+        for path in [
+            "/apps/x/plugins/p.so",
+            "/apps/x/plugins/sub/q.so",
+            "/apps/x/other/p.so",
+            "/apps/x/plugins/../p.so",
+            "/apps/x/pluginsevil/p.so",
+            "/lib/libhouse.so",
+        ] {
+            e.source_mut().put(path, &bytes);
+        }
+        let h = e.open("/apps/x/plugins/p.so", 0).expect("a plugin dir is hashless");
+        // A second path to the same soname dedups.
+        assert_eq!(e.open("/apps/x/plugins/sub/q.so", 0), Ok(h));
+        for refused in ["/apps/x/other/p.so", "/apps/x/plugins/../p.so", "/apps/x/pluginsevil/p.so"] {
+            assert!(matches!(e.open(refused, 0), Err(SharedError::Format(_))), "{refused}");
+        }
+        assert_eq!(
+            e.open("/lib/libhouse.so", 0),
+            Err(SharedError::Format("shared: library not declared in manifest"))
+        );
+
+        // The switch: pins required in plugin dirs too (by file name).
+        let mut strict = pinned_env(&["/apps/x/plugins"]);
+        strict.policy_mut().plugins_need_pins = true;
+        strict.source_mut().put("/apps/x/plugins/p.so", &bytes);
+        assert_eq!(
+            strict.open("/apps/x/plugins/p.so", 0),
+            Err(SharedError::Format("shared: library not declared in manifest"))
+        );
+    }
+
+    #[test]
+    fn a_plugins_dt_needed_still_resolves_only_pinned_libs() {
+        let plugin = SoSpec { soname: Some("libplug.so"), needed: vec!["libdep.so"], ..spec() };
+        let (plugin_bytes, _) = build(&plugin);
+        let (dep_bytes, _) = build(&SoSpec { soname: Some("libdep.so"), ..spec() });
+        let mut e = pinned_env(&["/plugins"]);
+        e.source_mut().put("/plugins/libplug.so", &plugin_bytes);
+        e.source_mut().put("/lib/libdep.so", &dep_bytes);
+        e.source_mut().put("/plugins/libdep.so", &dep_bytes);
+        assert_eq!(
+            e.open("/plugins/libplug.so", 0),
+            Err(SharedError::Format("shared: library not declared in manifest"))
+        );
+        assert!(e.objects().is_empty(), "the refused load unwinds whole");
+    }
+
+    #[test]
+    fn a_global_object_joins_every_scope_last() {
+        let g = SoSpec {
+            soname: Some("libg.so"),
+            syms: vec![SoSym::func("g_fn", 0x80, 4, 1, true)],
+            ..spec()
+        };
+        let (g_bytes, _) = build(&g);
+        let probe = SoSpec {
+            soname: Some("libuser.so"),
+            syms: vec![SoSym::func("g_fn", 0, 0, 1, false)],
+            relas: vec![SoRela { off: 0, ty: GLOB_DAT, sym: 1, addend: 0 }],
+            ..spec()
+        };
+        let facts = build(&probe).1;
+        let user = SoSpec {
+            relas: vec![SoRela { off: facts.rw_base + 0x10, ty: GLOB_DAT, sym: 1, addend: 0 }],
+            ..probe
+        };
+        let (user_bytes, _) = build(&user);
+
+        let mut e = env();
+        e.source_mut().put("/p/libg.so", &g_bytes);
+        e.source_mut().put("/p/libuser.so", &user_bytes);
+        let hg = e.open("/p/libg.so", 0).unwrap();
+        assert_eq!(e.open("/p/libuser.so", 0), Err(SharedError::Undefined), "a local object is not in scope");
+        assert_eq!(e.sym_default("g_fn"), Err(SharedError::Undefined));
+        e.set_global(hg).unwrap();
+        let hu = e.open("/p/libuser.so", 0).expect("a global object is");
+        let g_base = e.object(hg).unwrap().base;
+        let u_base = e.object(hu).unwrap().base;
+        assert_eq!(e.memory_mut().read_u64(u_base + facts.rw_base + 0x10), Some(g_base + 0x80));
+        assert_eq!(e.sym_default("g_fn").map(|s| s.addr), Ok(g_base + 0x80));
+    }
+
+    #[test]
+    fn constructors_come_out_dependencies_first_and_once() {
+        let (dep_bytes, _) = build(&SoSpec {
+            soname: Some("libdep.so"),
+            extra_dynamic: vec![(12, 0x80)],
+            ..spec()
+        });
+        let probe = SoSpec { soname: Some("libtop.so"), needed: vec!["libdep.so"], ..spec() };
+        let facts = build(&probe).1;
+        let (top_bytes, _) = build(&SoSpec {
+            extra_dynamic: vec![(25, facts.rw_base), (27, 16)],
+            ..probe
+        });
+        let mut e = env();
+        e.source_mut().put("/lib/libdep.so", &dep_bytes);
+        e.source_mut().put("/lib/libtop.so", &top_bytes);
+        let top = e.open("/lib/libtop.so", 0).unwrap();
+        let dep = e.find("libdep.so").unwrap();
+        let (top_base, dep_base) = (e.object(top).unwrap().base, e.object(dep).unwrap().base);
+        assert_eq!(
+            e.take_inits(),
+            vec![
+                InitStep { init: Some(dep_base + 0x80), array: None },
+                InitStep { init: None, array: Some((top_base + facts.rw_base, 2)) },
+            ]
+        );
+        assert!(e.take_inits().is_empty(), "handed out once");
+        // A second open of a loaded object brings no new constructors.
+        e.open("/lib/libtop.so", 0).unwrap();
+        assert!(e.take_inits().is_empty());
+    }
+
+    #[test]
+    fn an_init_array_outside_the_image_refuses() {
+        let (bytes, _) = build(&SoSpec { extra_dynamic: vec![(25, 0x7fff_0000), (27, 8)], ..spec() });
+        let mut e = env();
+        e.source_mut().put("/lib/x.so", &bytes);
+        assert_eq!(e.open("/lib/x.so", 0), Err(SharedError::Format("shared: DT_INIT_ARRAY outside the image")));
+    }
+
+    #[test]
+    fn a_tls_object_refuses_once_the_policy_closes_tls() {
+        let (bytes, _) = build(&SoSpec {
+            tls: Some(TlsSpec { template: vec![1, 2, 3, 4], memsz: 16, align: 8 }),
+            ..spec()
+        });
+        let mut e = env();
+        e.policy_mut().allow_tls = false;
+        e.source_mut().put("/lib/t.so", &bytes);
+        assert!(matches!(e.open("/lib/t.so", 0), Err(SharedError::Format(_))));
+        assert!(e.objects().is_empty());
     }
 
     #[test]

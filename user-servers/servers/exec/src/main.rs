@@ -1370,6 +1370,7 @@ impl LaunchSeam for RealSeam {
         oracle: &dyn GateOracle,
         ask: &GateRequest,
         libs: &[srv_exec::manifest::LibPin],
+        plugin_dirs: &[srv_exec::manifest::PluginDir],
         posix_root: bool,
     ) -> Result<(u64, u64, u64, u64), LoadRefusal> {
         // The load's authorities: the group (the child's AS_CREATE)
@@ -1517,8 +1518,9 @@ impl LaunchSeam for RealSeam {
                 for p in libs {
                     pin_refs.push((p.name(), &p.pin));
                 }
+                let dir_refs: alloc::vec::Vec<&[u8]> = plugin_dirs.iter().map(|d| d.path()).collect();
                 let mut pin_page = [0u8; 4096];
-                let pin_len = libshared::entry::encode_lib_pins(&mut pin_page, &pin_refs)
+                let pin_len = libshared::entry::encode_lib_policy(&mut pin_page, &pin_refs, &dir_refs)
                     .ok_or(LoadRefusal::Other(linkabi::LINK_E_FORMAT))?;
                 self.bake_into_child(
                     child,

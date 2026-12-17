@@ -47,5 +47,9 @@ pub unsafe extern "C" fn __nomad_link_startup(tranche: u64) -> i32 {
         ("__stack_chk_guard", core::ptr::addr_of!(__stack_chk_guard) as u64),
         ("__stack_chk_fail", __stack_chk_fail as *const () as u64),
     ]));
-    if unsafe { libshared::entry::link(&tranche, exports) }.is_ok() { 0 } else { 127 }
+    if unsafe { libshared::entry::link(&tranche, exports, false) }.is_err() {
+        return 127;
+    }
+    unsafe { libshared::entry::run_startup_inits() };
+    0
 }

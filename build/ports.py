@@ -28,10 +28,13 @@ def load(name):
     for key, kind in KEYS.items():
         if not isinstance(recipe.get(key), kind):
             raise BuildError(f"{path}: нужен ключ «{key}» ({kind.__name__})")
-    if wrong := recipe.keys() - KEYS.keys() - {"posix_root"}:
+    if wrong := recipe.keys() - KEYS.keys() - {"posix_root", "plugin_dirs"}:
         raise BuildError(f"{path}: неизвестный ключ «{wrong.pop()}»")
     if "posix_root" in recipe and not isinstance(recipe["posix_root"], bool):
         raise BuildError(f"{path}: posix_root должен быть true или false")
+    dirs = recipe.get("plugin_dirs", [])
+    if not isinstance(dirs, list) or not all(isinstance(d, str) and d.startswith("/") for d in dirs):
+        raise BuildError(f"{path}: plugin_dirs — список абсолютных каталогов")
     if recipe.get("posix_root") and ("fs" not in recipe["grants"] or recipe["prefix"] != "system/posix/bin"):
         raise BuildError(f"{path}: POSIX-порту нужны grant fs и prefix system/posix/bin")
     for source in recipe["source"]:

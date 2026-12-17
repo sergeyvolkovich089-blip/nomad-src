@@ -3,7 +3,8 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use nomad::caps::Cap;
 use nomad::session::ClientSession;
@@ -233,9 +234,34 @@ const PIN_RECORD: usize = 64;
 const PIN_NAME_MAX: usize = 31;
 pub const LIB_PINS_MAX: usize = (4096 - PIN_HEADER) / PIN_RECORD;
 
+/// The longest plugin directory path the page carries.
+pub const PLUGIN_DIR_MAX: usize = PIN_RECORD - 1;
+
+/// Whether `dir` is a plugin directory the page (and the manifest) may
+/// name: absolute, no trailing `/`, every component non-empty and not
+/// `.`/`..`, the bytes `[a-z0-9._-]` and `/` only.
+pub fn valid_plugin_dir(dir: &[u8]) -> bool {
+    dir.len() >= 2
+        && dir.len() <= PLUGIN_DIR_MAX
+        && dir[0] == b'/'
+        && dir.iter().all(|&b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'/'))
+        && dir[1..].split(|&b| b == b'/').all(|c| !c.is_empty() && c != b"." && c != b"..")
+}
+
 /// Encode `(name, sha256)` library pins into a 4 KiB page for `ROLE_LIB_PINS`.
 pub fn encode_lib_pins(out: &mut [u8; 4096], pins: &[(&[u8], &[u8; 32])]) -> Option<usize> {
-    if pins.len() > LIB_PINS_MAX {
+    encode_lib_policy(out, pins, &[])
+}
+
+/// The pins, then the manifest's plugin directories (header word at
+/// bytes 8..12 counts them; one 64-byte record each after the pins:
+/// the length byte, then the path).
+pub fn encode_lib_policy(
+    out: &mut [u8; 4096],
+    pins: &[(&[u8], &[u8; 32])],
+    dirs: &[&[u8]],
+) -> Option<usize> {
+    if pins.len() + dirs.len() > LIB_PINS_MAX {
         return None;
     }
     out.fill(0);
@@ -254,7 +280,43 @@ pub fn encode_lib_pins(out: &mut [u8; 4096], pins: &[(&[u8], &[u8; 32])]) -> Opt
         out[off + 1..off + 1 + name.len()].copy_from_slice(name);
         out[off + 32..off + 64].copy_from_slice(sha);
     }
-    Some(PIN_HEADER + pins.len() * PIN_RECORD)
+    out[8..12].copy_from_slice(&(dirs.len() as u32).to_le_bytes());
+    for (i, dir) in dirs.iter().enumerate() {
+        if !valid_plugin_dir(dir) {
+            return None;
+        }
+        let off = PIN_HEADER + (pins.len() + i) * PIN_RECORD;
+        out[off] = dir.len() as u8;
+        out[off + 1..off + 1 + dir.len()].copy_from_slice(dir);
+    }
+    Some(PIN_HEADER + (pins.len() + dirs.len()) * PIN_RECORD)
+}
+
+/// Decode the plugin directories that follow the pins (none on a page
+/// written before they existed: the header word is zero).
+pub fn decode_plugin_dirs(page: &[u8]) -> Result<Vec<String>, SharedError> {
+    const BAD: SharedError = SharedError::Format("shared: malformed plugin dir table");
+    if page.len() < PIN_HEADER || page.len() > 4096 || page[0..4] != PIN_MAGIC {
+        return Err(BAD);
+    }
+    let pins = u32::from_le_bytes([page[4], page[5], page[6], page[7]]) as usize;
+    let count = u32::from_le_bytes([page[8], page[9], page[10], page[11]]) as usize;
+    let needed = PIN_HEADER.saturating_add(pins.saturating_add(count).saturating_mul(PIN_RECORD));
+    if pins.saturating_add(count) > LIB_PINS_MAX || needed > page.len() {
+        return Err(BAD);
+    }
+    let mut dirs = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = PIN_HEADER + (pins + i) * PIN_RECORD;
+        let len = page[off] as usize;
+        let dir = page.get(off + 1..off + 1 + len).ok_or(BAD)?;
+        if len > PLUGIN_DIR_MAX || !valid_plugin_dir(dir) {
+            return Err(BAD);
+        }
+        // valid_plugin_dir admits ASCII only.
+        dirs.push(String::from(core::str::from_utf8(dir).map_err(|_| BAD)?));
+    }
+    Ok(dirs)
 }
 
 /// Decode manifest library pins from a read-only `ROLE_LIB_PINS` page.
@@ -290,17 +352,192 @@ pub fn decode_lib_pins(page: &[u8]) -> Result<Vec<LibraryPin>, SharedError> {
     Ok(pins)
 }
 
+type KeptEnv = SharedEnv<FsSharedSource<RealFs, RealKernel>, SysSharedMemory<RealKernel>>;
+
+/// The env a `keep` link parks for `dlopen`: one per process, behind a
+/// spin lock (the loader is not reentrant; constructors run outside it).
+struct Kept {
+    busy: AtomicBool,
+    env: UnsafeCell<Option<KeptEnv>>,
+}
+
+// SAFETY: every access to `env` holds `busy`.
+unsafe impl Sync for Kept {}
+
+static KEPT: Kept = Kept { busy: AtomicBool::new(false), env: UnsafeCell::new(None) };
+
+struct KeptGuard;
+
+impl KeptGuard {
+    fn take() -> Self {
+        while KEPT
+            .busy
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        KeptGuard
+    }
+
+    fn slot(&mut self) -> &mut Option<KeptEnv> {
+        // SAFETY: the guard holds `busy`.
+        unsafe { &mut *KEPT.env.get() }
+    }
+
+    fn env(&mut self) -> Option<&mut KeptEnv> {
+        self.slot().as_mut()
+    }
+}
+
+impl Drop for KeptGuard {
+    fn drop(&mut self) {
+        KEPT.busy.store(false, Ordering::Release);
+    }
+}
+
+/// Run constructors handed out by [`SharedEnv::take_inits`] — outside
+/// the env lock: a constructor may itself `dlopen`.
+///
+/// # Safety
+/// The steps must come from this process's env (relocated, mapped code).
+unsafe fn run_inits(steps: &[crate::InitStep]) {
+    for step in steps {
+        if let Some(init) = step.init {
+            let f: extern "C" fn() = unsafe { core::mem::transmute(init as usize) };
+            f();
+        }
+        if let Some((array, count)) = step.array {
+            for i in 0..count {
+                let word = unsafe { core::ptr::read((array + i * 8) as *const u64) };
+                if word != 0 && word != u64::MAX {
+                    let f: extern "C" fn() = unsafe { core::mem::transmute(word as usize) };
+                    f();
+                }
+            }
+        }
+    }
+}
+
+/// The handle word a C caller holds: the env's object id (never zero).
+pub type DlHandle = u64;
+
+/// `dlopen`: load `path` (absolute in the startup FS view) and its
+/// `DT_NEEDED` closure, run new constructors, mark it global when asked.
+/// `Err(NotLoaded)` when this process kept no env (a static image, a
+/// system program, a fork child that has no startup door).
+pub fn dl_open(path: &str, global: bool) -> Result<DlHandle, SharedError> {
+    let (handle, inits) = {
+        let mut guard = KeptGuard::take();
+        let env = guard.env().ok_or(SharedError::NotLoaded)?;
+        let opened = env.open(path, 0);
+        env.source_mut().release();
+        let handle = opened?;
+        if global {
+            env.set_global(handle)?;
+        }
+        (handle, env.take_inits())
+    };
+    unsafe { run_inits(&inits) };
+    Ok(handle.id)
+}
+
+/// `dlopen` of a bare name: `/lib/<name>`, then each plugin directory.
+/// A candidate that is absent or not admitted moves on; the last
+/// refusal travels back.
+pub fn dl_open_name(name: &str, global: bool) -> Result<DlHandle, SharedError> {
+    let candidates: Vec<String> = {
+        let mut guard = KeptGuard::take();
+        let env = guard.env().ok_or(SharedError::NotLoaded)?;
+        let policy = env.policy();
+        core::iter::once(alloc::format!("{}{}", policy.needed_root, name))
+            .chain(policy.plugin_dirs.iter().map(|dir| alloc::format!("{dir}/{name}")))
+            .collect()
+    };
+    let mut last = SharedError::NotFound;
+    for path in candidates {
+        match dl_open(&path, global) {
+            Ok(handle) => return Ok(handle),
+            // A found-but-refused object explains more than a later miss.
+            Err(e @ SharedError::Format(_)) => last = e,
+            Err(e @ (SharedError::NotFound | SharedError::Io)) => {
+                if !matches!(last, SharedError::Format(_)) {
+                    last = e;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// `RTLD_NOLOAD`: the handle of an object already loaded under `name`
+/// (its soname, or the path it was opened by), with a new claim.
+pub fn dl_loaded(name: &str) -> Option<DlHandle> {
+    let mut guard = KeptGuard::take();
+    let env = guard.env()?;
+    let handle = env.find(name).or_else(|| {
+        env.objects().iter().find(|o| o.refs > 0 && o.path == name).map(|o| crate::SharedHandle { id: o.id })
+    })?;
+    env.is_live(handle).then_some(handle.id)
+}
+
+/// `dlopen(NULL)`: the executable's handle.
+pub fn dl_main() -> Result<DlHandle, SharedError> {
+    let mut guard = KeptGuard::take();
+    let env = guard.env().ok_or(SharedError::NotLoaded)?;
+    env.main_handle().map(|h| h.id).ok_or(SharedError::NotLoaded)
+}
+
+/// `dlsym(handle, name)`; `handle == None` is `RTLD_DEFAULT`.
+pub fn dl_sym(handle: Option<DlHandle>, name: &str) -> Result<u64, SharedError> {
+    let mut guard = KeptGuard::take();
+    let env = guard.env().ok_or(SharedError::NotLoaded)?;
+    match handle {
+        None => env.sym_default(name),
+        Some(id) => env.sym(crate::SharedHandle { id }, name),
+    }
+    .map(|s| s.addr)
+}
+
+/// `dlclose`: musl's rule — the object stays resident (no unmap, no
+/// destructors); only the handle is checked.
+pub fn dl_close(handle: DlHandle) -> Result<(), SharedError> {
+    let mut guard = KeptGuard::take();
+    let env = guard.env().ok_or(SharedError::NotLoaded)?;
+    if env.is_live(crate::SharedHandle { id: handle }) { Ok(()) } else { Err(SharedError::NotLoaded) }
+}
+
+/// `dladdr`: the containing object's path and base, the nearest export.
+pub fn dl_addr(addr: u64) -> Option<crate::AddrInfo> {
+    let mut guard = KeptGuard::take();
+    guard.env()?.addr_info(addr)
+}
+
+/// Drop the kept env without touching its caps or mappings — a fork
+/// child's copy names caps the child does not hold.
+pub fn dl_forget() {
+    let mut guard = KeptGuard::take();
+    if let Some(env) = guard.slot().take() {
+        core::mem::forget(env);
+    }
+}
+
 /// Complete dynamic startup before constructors and main. Static images are a no-op.
+/// `keep`: park the env (and its FS door) for `dlopen` instead of
+/// closing it; plugin directories from the manifest page apply then.
 ///
 /// # Safety
 /// The tranche and the mappings it describes must come from the process spawner.
 pub unsafe fn link(
     tranche: &Tranche<'_>,
     exports: &'static [(&'static str, u64)],
+    keep: bool,
 ) -> Result<(), SharedError> {
     let Some(pkg) = StartupPackage::from_tranche(tranche)? else {
         return Ok(());
     };
+    let mut plugin_dirs = Vec::new();
     let pins = if let Some(entry) = tranche.first(tranche::ROLE_LIB_PINS) {
         if entry.handle != 0
             || !(16..=4096).contains(&entry.badge)
@@ -310,6 +547,7 @@ pub unsafe fn link(
             return Err(SharedError::Format("shared: malformed lib pins entry"));
         }
         let page = unsafe { core::slice::from_raw_parts(entry.aux as *const u8, entry.badge as usize) };
+        plugin_dirs = decode_plugin_dirs(page)?;
         Some(decode_lib_pins(page)?)
     } else {
         None
@@ -355,18 +593,88 @@ pub unsafe fn link(
     } else {
         runtime::uninstall();
     }
-    // Drops FS windows and disconnects the startup session. The placement
-    // records do not own shared FS frames, and the process keeps its mappings.
-    drop(env);
+    let inits = if result.is_ok() { env.take_inits() } else { Vec::new() };
     let own = Cap::from_word(pkg.aspace);
-    let _ = nomad::cap::cap_destroy(CapHandle(pkg.fs as usize));
+    if keep && result.is_ok() {
+        env.source_mut().release();
+        let policy = env.policy_mut();
+        policy.plugin_dirs = plugin_dirs;
+        // Later opens get no static TLS: the startup snapshot serves
+        // only the blocks placed now (see `tls_address`).
+        policy.allow_tls = false;
+        *KeptGuard::take().slot() = Some(env);
+    } else {
+        // Drops FS windows and disconnects the startup session. The placement
+        // records do not own shared FS frames, and the process keeps its mappings.
+        drop(env);
+        let _ = nomad::cap::cap_destroy(CapHandle(pkg.fs as usize));
+    }
     let _ = nomad::mem::mem_unmap_kind(
         own.handle(),
         own.kind(),
         START_IMAGE_VA as usize,
         pkg.image_pages as usize * 4096,
     );
+    // The startup objects' constructors wait for the caller: it runs
+    // them once its own runtime is up (libposix after its birth), before
+    // the executable's own constructors — see `run_startup_inits`.
+    if !inits.is_empty() {
+        *PENDING.lock() = inits;
+    }
     result
+}
+
+/// The startup objects' constructors `link` set aside.
+static PENDING: SpinVec = SpinVec { busy: AtomicBool::new(false), steps: UnsafeCell::new(Vec::new()) };
+
+struct SpinVec {
+    busy: AtomicBool,
+    steps: UnsafeCell<Vec<crate::InitStep>>,
+}
+
+// SAFETY: `steps` is touched only with `busy` held.
+unsafe impl Sync for SpinVec {}
+
+struct SpinVecGuard<'a>(&'a SpinVec);
+
+impl SpinVec {
+    fn lock(&self) -> SpinVecGuard<'_> {
+        while self.busy.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        SpinVecGuard(self)
+    }
+}
+
+impl core::ops::Deref for SpinVecGuard<'_> {
+    type Target = Vec<crate::InitStep>;
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the guard holds `busy`.
+        unsafe { &*self.0.steps.get() }
+    }
+}
+
+impl core::ops::DerefMut for SpinVecGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: the guard holds `busy`.
+        unsafe { &mut *self.0.steps.get() }
+    }
+}
+
+impl Drop for SpinVecGuard<'_> {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::Release);
+    }
+}
+
+/// Run the startup objects' constructors (dependencies first) — once,
+/// after a successful [`link`], before the executable's own.
+///
+/// # Safety
+/// Call from the process's startup path, after `link` returned `Ok`.
+pub unsafe fn run_startup_inits() {
+    let steps = core::mem::take(&mut *PENDING.lock());
+    unsafe { run_inits(&steps) };
 }
 
 #[cfg(test)]
@@ -390,5 +698,26 @@ mod tests {
         assert!(encode_lib_pins(&mut page, &[(b"", &sha_a)]).is_none());
         page[0] = b'X';
         assert!(decode_lib_pins(&page[..len]).is_err());
+    }
+
+    #[test]
+    fn plugin_dirs_ride_after_the_pins() {
+        use super::{decode_plugin_dirs, encode_lib_policy, valid_plugin_dir};
+        let mut page = [0u8; 4096];
+        let sha = [0x33u8; 32];
+        let len = encode_lib_policy(&mut page, &[(b"liba.so", &sha)], &[b"/system/posix/lib/x", b"/apps/y"]).unwrap();
+        assert_eq!(decode_lib_pins(&page[..len]).unwrap().len(), 1);
+        assert_eq!(decode_plugin_dirs(&page[..len]).unwrap(), ["/system/posix/lib/x", "/apps/y"]);
+        // A pins-only page (the old shape) carries no dirs.
+        let len = encode_lib_pins(&mut page, &[(b"liba.so", &sha)]).unwrap();
+        assert!(decode_plugin_dirs(&page[..len]).unwrap().is_empty());
+        for bad in [&b"relative"[..], b"/", b"/a/", b"/a/../b", b"/a//b", b"/a/./b", b"/A", b"/a b"] {
+            assert!(!valid_plugin_dir(bad), "{bad:?}");
+            assert!(encode_lib_policy(&mut page, &[], &[bad]).is_none());
+        }
+        // A count past the page refuses.
+        let len = encode_lib_policy(&mut page, &[], &[b"/a"]).unwrap();
+        page[8] = 200;
+        assert!(decode_plugin_dirs(&page[..len]).is_err());
     }
 }

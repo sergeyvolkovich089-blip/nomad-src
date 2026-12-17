@@ -391,6 +391,7 @@ mod tests {
             _o: &dyn permgate::GateOracle,
             _a: &permgate::GateRequest,
             _libs: &[crate::manifest::LibPin],
+            _plugin_dirs: &[crate::manifest::PluginDir],
             _posix_root: bool,
         ) -> Result<(u64, u64, u64, u64), LoadRefusal> {
             Err(LoadRefusal::Other(0))

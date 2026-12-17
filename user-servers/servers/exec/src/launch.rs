@@ -347,6 +347,7 @@ pub trait LaunchSeam {
         oracle: &dyn GateOracle,
         ask: &GateRequest,
         libs: &[crate::manifest::LibPin],
+        plugin_dirs: &[crate::manifest::PluginDir],
         posix_root: bool,
     ) -> Result<(u64, u64, u64, u64), LoadRefusal>;
 }
@@ -666,7 +667,7 @@ pub fn launch<S: LaunchSeam>(
     //    the gate BEFORE the first map; a gate refusal destroys the
     //    never-started, mapless task).
     let (task_id, entry, stack_top, app_proc) =
-        match seam.load_suspended(req.arg, oracle, &ask, &manifest.libs, manifest.posix_root) {
+        match seam.load_suspended(req.arg, oracle, &ask, &manifest.libs, &manifest.plugin_dirs, manifest.posix_root) {
         Ok(quadruple) => quadruple,
         Err(LoadRefusal::Gate) => return Err((permabi::PM_E_SIGNATURE, 0)),
         Err(LoadRefusal::Other(detail)) => {

@@ -38,6 +38,11 @@
 //!   against this list and bakes `ROLE_LIB_PINS` into the child; the
 //!   in-process loader (`libshared`) resolves `DT_NEEDED` under
 //!   `/lib/<soname>` and checks the object's SHA-256 against the pin.
+//! * `plugin` (0..=[`PLUGIN_DIRS_MAX`]): `dir` — an absolute directory
+//!   in the app's FS view (`[a-z0-9._-]` components, no `.`/`..`, no
+//!   trailing `/`, at most 63 bytes) whose shared objects the app may
+//!   `dlopen` without a pin. `DT_NEEDED` never resolves there. Doubled
+//!   dirs refuse.
 //! * the optional prolog is exactly `<?xml version="1.0"?>`; every
 //!   other `<?`/`<!` construct rejects; single quotes reject; stray
 //!   text rejects; trailing bytes after the root's close reject.
@@ -63,6 +68,21 @@ pub const HANDLES_MAX: u32 = 65_536;
 pub const PIN_BYTES: usize = 32;
 /// The content address's text width (lowercase hex).
 pub const PIN_TEXT: usize = PIN_BYTES * 2;
+/// How many plugin directories one manifest may name.
+pub const PLUGIN_DIRS_MAX: usize = 8;
+
+/// One `<plugin dir="…"/>`: a directory the app may `dlopen` from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginDir {
+    pub path: [u8; libshared::entry::PLUGIN_DIR_MAX],
+    pub len: usize,
+}
+
+impl PluginDir {
+    pub fn path(&self) -> &[u8] {
+        &self.path[..self.len]
+    }
+}
 
 /// One declared library: the human name and the content address
 /// (the pin). Resolved at `/lib/<name>`; `srv-exec` checks direct
@@ -100,6 +120,8 @@ pub struct Manifest {
     pub fs_handles: u32,
     /// Launch with the POSIX filesystem view.
     pub posix_root: bool,
+    /// The directories the app may `dlopen` from without pins.
+    pub plugin_dirs: alloc::vec::Vec<PluginDir>,
 }
 
 impl Manifest {
@@ -196,6 +218,7 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
     let mut libs = alloc::vec::Vec::new();
     let mut lib_count = 0usize;
     let mut fs_handles = 0u32;
+    let mut plugin_dirs = alloc::vec::Vec::new();
 
     // The root's open tag: `<app name="…">`.
     rest = skip_ws(rest);
@@ -230,6 +253,10 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
             rest = parse_lib(rest, &mut libs, &mut lib_count)?;
             continue;
         }
+        if rest.starts_with(b"<plugin") && matches!(rest.get(7), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            rest = parse_plugin(rest, &mut plugin_dirs)?;
+            continue;
+        }
         rest = tag_open(rest, b"grant")?;
         let (word, after) = attr(rest, b"service")?;
         let bit = permabi::service_right(word_as_str(word)?)
@@ -262,7 +289,32 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
     if posix_root && rights & permabi::RIGHT_FS == 0 {
         return Err(ParseError("app: fs-root requires the fs grant"));
     }
-    Ok(Manifest { name, name_len, rights, libs, lib_count, fs_handles, posix_root })
+    if !plugin_dirs.is_empty() && rights & permabi::RIGHT_FS == 0 {
+        return Err(ParseError("plugin: requires the fs grant"));
+    }
+    Ok(Manifest { name, name_len, rights, libs, lib_count, fs_handles, posix_root, plugin_dirs })
+}
+
+/// Parses one `<plugin dir="…"/>`.
+fn parse_plugin<'a>(
+    bytes: &'a [u8],
+    dirs: &mut alloc::vec::Vec<PluginDir>,
+) -> Result<&'a [u8], ParseError> {
+    let rest = tag_open(bytes, b"plugin")?;
+    let (dir, after) = attr(rest, b"dir")?;
+    if !libshared::entry::valid_plugin_dir(dir) {
+        return Err(ParseError("plugin: the dir's shape refuses"));
+    }
+    if dirs.iter().any(|d| d.path() == dir) {
+        return Err(ParseError("plugin: a doubled dir refuses"));
+    }
+    if dirs.len() == PLUGIN_DIRS_MAX {
+        return Err(ParseError("plugin: too many dirs"));
+    }
+    let mut slot = PluginDir { path: [0; libshared::entry::PLUGIN_DIR_MAX], len: dir.len() };
+    slot.path[..dir.len()].copy_from_slice(dir);
+    dirs.push(slot);
+    self_close(after)
 }
 
 /// The `handles` word: decimal, no sign, no leading zero, 1..=HANDLES_MAX.
@@ -403,6 +455,24 @@ mod tests {
     }
 
     const PIN_A: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn plugin_dirs_parse_and_refuse_their_bad_shapes() {
+        let doc = b"<app name=\"host\" fs-root=\"posix\"><grant service=\"fs\"/><plugin dir=\"/lib/plug\"/><plugin dir=\"/opt/x\"/></app>";
+        let m = parse(doc).unwrap();
+        assert_eq!(m.plugin_dirs.len(), 2);
+        assert_eq!(m.plugin_dirs[0].path(), b"/lib/plug");
+        assert_eq!(m.plugin_dirs[1].path(), b"/opt/x");
+        for bad in [
+            &b"<app name=\"h\"><grant service=\"fs\"/><plugin dir=\"lib\"/></app>"[..],
+            b"<app name=\"h\"><grant service=\"fs\"/><plugin dir=\"/a/../b\"/></app>",
+            b"<app name=\"h\"><grant service=\"fs\"/><plugin dir=\"/a\"/><plugin dir=\"/a\"/></app>",
+            b"<app name=\"h\"><plugin dir=\"/a\"/></app>",
+            b"<app name=\"h\"><grant service=\"fs\"/><plugins dir=\"/a\"/></app>",
+        ] {
+            assert!(parse(bad).is_err(), "{}", core::str::from_utf8(bad).unwrap());
+        }
+    }
 
     #[test]
     fn the_lib_refs_parse_with_their_pins() {

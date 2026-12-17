@@ -340,11 +340,12 @@ class Build:
         out = rel(COMMON / "files" / name)
         return self.make(out, "trim", [elf, out], [elf])
 
-    def app_manifest(self, name, grants, libs=(), posix_root=False):
+    def app_manifest(self, name, grants, libs=(), posix_root=False, plugin_dirs=()):
         out = rel(COMMON / "files" / f"{name}.mf")
         words = [w for g in grants for w in ("--grant", g)] + [w for lib in libs for w in ("--lib", lib)]
         if posix_root:
             words += ["--fs-root", "posix"]
+        words += [w for d in plugin_dirs for w in ("--plugin-dir", d)]
         return self.make(out, "manifest", [out, name, *words], [BUILD / "components.toml", *libs])
 
     def app(self, name):
@@ -355,7 +356,7 @@ class Build:
         about = self.parts["program"].get(name, {})
         libs = [self.app(lib)[0] for lib in about.get("libs", ())]
         return self.trimmed(name, elf), None if grants is None else self.app_manifest(
-            name, grants, libs, about.get("posix_root", False),
+            name, grants, libs, about.get("posix_root", False), about.get("plugin_dirs", ()),
         )
 
     def port_files(self, name):
@@ -365,7 +366,7 @@ class Build:
         libs = [self.app("libposix.so")[0]] if scoped else []
         return (
             recipe["prefix"], binary, self.trimmed(binary, built[binary]),
-            self.app_manifest(binary, recipe["grants"], libs, scoped),
+            self.app_manifest(binary, recipe["grants"], libs, scoped, recipe.get("plugin_dirs", ())),
             {f: built[f] for f in data}, libs,
         )
 
