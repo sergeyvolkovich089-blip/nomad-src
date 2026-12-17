@@ -19,12 +19,16 @@
 #include <nomad/fsc.h>
 #include <nomad/fsfile.h>
 #include <nomad/proto/fs.h>
+#include <nomad/proto/display.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* This program's own windows (below libc's 0x7D00_0000_0000). */
 #define FB_VA UINT64_C(0x610000000000)
+#define DSP_RING_VA UINT64_C(0x627000000000) /* srv-display: its session ring */
+#define DSP_BUF_VA UINT64_C(0x628000000000)  /* srv-display: the pieces of the screen buffer */
+#define DSP_CFG_VA UINT64_C(0x629000000000)  /* srv-display: one configuration frame */
 #define SESSION_VA UINT64_C(0x620000000000) /* rings, 2 pages each */
 #define PM_SESSION_VA (SESSION_VA + 0x30000) /* srv-exec: the shell's launch, wait, stop */
 #define RING_VA UINT64_C(0x621000000000)
@@ -45,11 +49,91 @@ static void die(const char *why) {
 /* --- The screen --------------------------------------------------------- */
 
 struct screen {
-    struct gfx_surface fb;   /* the device */
+    struct gfx_surface fb;   /* the device (direct mode) */
     struct gfx_surface back; /* what we draw */
+    /* Display-server mode: `back` is srv-display's own buffer and the
+     * screen is shown by PRESENT. */
+    bool served;
+    struct nm_session dsp;
+    uint64_t dsp_tag, dsp_buffer, dsp_config;
 };
 
+static int dsp_call(struct screen *sc, uint64_t op, uint64_t a, uint64_t b, uint64_t cap, uint64_t reply[4],
+                    uint64_t *got) {
+    uint64_t data[4] = {op, ++sc->dsp_tag, a, b};
+    uint64_t caps[4] = {cap, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP};
+    const int modes[4] = {0, 0, 0, 0};
+    return nm_session_call(&sc->dsp, data, caps, modes, reply, got);
+}
+
+/* The screen through srv-display, when its master door is ours (the
+ * stand runs it): reads the output, takes a buffer of the output size,
+ * maps its pieces, shows it once with an atomic commit. False means the
+ * direct path of open_screen takes over: the recovery console must
+ * never depend on this server. */
+static bool open_served_screen(struct screen *sc) {
+    const struct nm_entry *door = nm_tranche_find(NM_ROLE_SERVICE, NM_DISPLAY_MASTER_BRAND, 0);
+    uint64_t r[4], cap = NM_VOID_CAP;
+    if (!door || nm_session_open(&sc->dsp, door->handle, DSP_RING_VA) != 0)
+        return false;
+    sc->dsp_tag = 0;
+    if (dsp_call(sc, NM_DISPLAY_OP_GET_INFO, 0, 0, NM_VOID_CAP, r, &cap) != 0 || r[1] != NM_DISPLAY_OK)
+        goto fail;
+    int width = (int)(r[2] & 0xFFFF), height = (int)(r[2] >> 16 & 0xFFFF);
+    uint8_t format = (uint8_t)(r[2] >> 32 & 0xFF);
+    if (dsp_call(sc, NM_DISPLAY_OP_OUTPUT_INFO, 0, 0, NM_VOID_CAP, r, &cap) != 0 || r[1] != NM_DISPLAY_OK)
+        goto fail;
+    uint32_t output = (uint32_t)r[2];
+    uint64_t topology = r[3];
+    if (dsp_call(sc, NM_DISPLAY_OP_MODE_INFO, output, 0, NM_VOID_CAP, r, &cap) != 0 || r[1] != NM_DISPLAY_OK)
+        goto fail;
+    uint32_t mode = (uint32_t)r[2];
+    uint64_t size = (uint64_t)width | (uint64_t)height << 32;
+    if (dsp_call(sc, NM_DISPLAY_OP_BUF_CREATE, size, format, NM_VOID_CAP, r, &cap) != 0 || r[1] != NM_DISPLAY_OK ||
+        cap == NM_VOID_CAP)
+        goto fail;
+    uint32_t buffer = (uint32_t)r[2], pitch = (uint32_t)r[3];
+    uint32_t pieces = (uint32_t)(r[3] >> 32 & 0xFFFF);
+    uint64_t stride = (uint64_t)4096 << (r[3] >> 48 & 0xFF);
+    if (nm_map(cap, 0, DSP_BUF_VA, NOMAD_MAP_CACHE_DEFAULT) < 0)
+        goto fail;
+    for (uint32_t i = 1; i < pieces; i++)
+        if (dsp_call(sc, NM_DISPLAY_OP_BUF_PIECES, buffer, i, NM_VOID_CAP, r, &cap) != 0 || r[1] != NM_DISPLAY_OK ||
+            cap == NM_VOID_CAP || nm_map(cap, 0, DSP_BUF_VA + i * stride, NOMAD_MAP_CACHE_DEFAULT) < 0)
+            goto fail;
+    /* One configuration: the output, its mode, our buffer. */
+    int64_t frame = nm_frame_alloc(0);
+    if (frame < 0 || nm_map((uint64_t)frame, 1, DSP_CFG_VA, NOMAD_MAP_CACHE_DEFAULT) < 0)
+        goto fail;
+    struct nm_display_atomic_frame cfg = {.count = 1};
+    cfg.entries[0] = (struct nm_display_atomic_entry){.output = output, .mode = mode, .buffer = buffer};
+    memset((void *)(uintptr_t)DSP_CFG_VA, 0, 4096);
+    if (nm_display_atomic_frame_encode(&cfg, (uint8_t *)(uintptr_t)DSP_CFG_VA, 4096) == 0)
+        goto fail;
+    if (dsp_call(sc, NM_DISPLAY_OP_GET_INFO, 0, 0, NM_VOID_CAP, r, &cap) != 0 || r[1] != NM_DISPLAY_OK)
+        goto fail;
+    uint64_t config = r[3] & 0xFFFFFFFFu;
+    int64_t ref = nomad_cap_mint((uint64_t)frame, NOMAD_CAP_OWNED,
+                                 NOMAD_RIGHT_READ | NOMAD_RIGHT_MAP | NOMAD_RIGHT_TRANSFER, 0);
+    if (ref < 0 || dsp_call(sc, NM_DISPLAY_OP_ATOMIC_COMMIT, topology, config, (uint64_t)ref, r, &cap) != 0 ||
+        r[1] != NM_DISPLAY_OK)
+        goto fail;
+    if (dsp_call(sc, NM_DISPLAY_OP_GET_INFO, 0, 0, NM_VOID_CAP, r, &cap) != 0 || r[1] != NM_DISPLAY_OK)
+        goto fail;
+    sc->dsp_buffer = buffer;
+    sc->dsp_config = r[3] & 0xFFFFFFFFu;
+    sc->back = (struct gfx_surface){(uint32_t *)(uintptr_t)DSP_BUF_VA, pitch, width, height, format};
+    sc->served = true;
+    nm_log("lwsyslogin: screen through srv-display");
+    return true;
+fail:
+    nm_log("lwsyslogin: srv-display refused, direct framebuffer");
+    return false;
+}
+
 static void open_screen(struct screen *sc) {
+    if (open_served_screen(sc))
+        return;
     const struct nm_entry *e = nm_tranche_find(NM_ROLE_DISPLAY, 0, 0);
     if (!e)
         die("lwsyslogin: no framebuffer");
@@ -69,6 +153,18 @@ static void open_screen(struct screen *sc) {
 }
 
 static void present(struct screen *sc, int lo, int hi) {
+    if (sc->served) {
+        if (lo < 0)
+            lo = 0;
+        if (hi > sc->back.height)
+            hi = sc->back.height;
+        if (hi <= lo)
+            return;
+        uint64_t r[4], cap = NM_VOID_CAP;
+        uint64_t damage = (uint64_t)lo << 16 | (uint64_t)sc->back.width << 32 | (uint64_t)(hi - lo) << 48;
+        (void)dsp_call(sc, NM_DISPLAY_OP_PRESENT, sc->dsp_buffer | sc->dsp_config << 32, damage, NM_VOID_CAP, r, &cap);
+        return;
+    }
     if (lo < 0)
         lo = 0;
     if (hi > sc->fb.height)

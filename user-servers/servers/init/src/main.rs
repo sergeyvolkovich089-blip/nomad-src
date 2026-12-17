@@ -1035,6 +1035,13 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             });
         }
         BootRole::Console => {
+            // srv-display's master door, when the stand runs it: the
+            // console draws through it. Without it (the recovery
+            // stand) the console keeps the boot framebuffer to itself.
+            if let Some(display) = door_of(world, BootRole::SrvDisplay) {
+                let master = u64::from_le_bytes(*b"dmst\0\0\0\0");
+                push(&mut grants, &mut n, service_grant(display, master, 0));
+            }
             // The boot framebuffer: required (no screen, no console).
             let (fb, geometry, pages) = world.framebuffer?;
             push(
