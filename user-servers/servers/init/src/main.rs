@@ -1122,6 +1122,12 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             let scoped_fs = u64::from_le_bytes(*b"fseszig\0");
             push(&mut grants, &mut n, service_grant(fs_door, scoped_fs, 0));
         }
+        BootRole::DisplaySmoke => {
+            // The master door of srv-display (`dmst`) and nothing else.
+            let display = door_of(world, BootRole::SrvDisplay)?;
+            let master = u64::from_le_bytes(*b"dmst\0\0\0\0");
+            push(&mut grants, &mut n, service_grant(display, master, 0));
+        }
         BootRole::CSmoke => {
             // The C runtime's one door: SRV.FS (`fses`) for stdio's
             // files.

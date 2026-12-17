@@ -216,6 +216,9 @@ pub enum BootRole {
     SrvInput,
     /// srv-display (DISPLAY.md): the boot framebuffer and the door mint.
     SrvDisplay,
+    /// The display smoke: the master door of srv-display (a stand's
+    /// stand-in for the compositor).
+    DisplaySmoke,
     /// lwsyslogin, the low-level console login.
     Console,
     /// srv-acpi: the pool alone; the firmware's ports and memory come one
@@ -254,6 +257,7 @@ impl BootRole {
             "rust-std-smoke" => BootRole::RustStdSmoke,
             "input" => BootRole::SrvInput,
             "display" => BootRole::SrvDisplay,
+            "display-smoke" => BootRole::DisplaySmoke,
             "console" => BootRole::Console,
             "acpi" => BootRole::Acpi,
             "log" => BootRole::Log,
@@ -390,7 +394,7 @@ mod tests {
     fn the_role_words_are_closed_and_distinct() {
         let words = [
             "timer", "dev", "net", "auth", "fs", "usb", "perm", "exec", "authrem", "kdcref", "smoke-auth",
-            "c-smoke", "zig-smoke", "rust-smoke", "rust-std-smoke", "input", "display", "console",
+            "c-smoke", "zig-smoke", "rust-smoke", "rust-std-smoke", "input", "display", "display-smoke", "console",
             "platform:PNP0B00", "platform:NMD0001", "platform:PNP0303",
         ];
         let roles: std::vec::Vec<BootRole> = words.iter().map(|w| BootRole::from_word(w).unwrap()).collect();

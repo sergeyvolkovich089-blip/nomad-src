@@ -41,6 +41,10 @@ include = ["native/srv-acpi/include", "../third_party/uacpi/include", "../third_
 flags = ["-std=c23", "-O2", "-w"]
 include = ["native/srv-acpi/include", "../third_party/uacpi/include", "../third_party/libdtb/include", "native/libnomad-c/include", "include"]
 
+[flavor.client]
+flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
+include = ["native/libnomad-c/include", "include"]
+
 [flavor.login]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
 include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
@@ -58,6 +62,9 @@ include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/
 # `libs`: shared libraries linked in and pinned by hash in the manifest.
 [program.c-smoke]
 parts = [{ flavor = "smoke", sources = ["libc/tests/c-smoke.c"] }]
+
+[program.display-smoke]
+parts = [{ flavor = "client", sources = ["libc/tests/display-smoke.c", "native/libnomad-c/src/nm.c"] }]
 
 [program."libsmoke.so"]
 shared = true
