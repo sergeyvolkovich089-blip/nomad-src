@@ -53,6 +53,14 @@ pub struct Local<'a, const N: usize> {
     pub min_khz: u32,
     /// Поколение на момент последнего dispatch (защита от free/realloc).
     pub current_gen: u32,
+    /// The pop model (a kernel that picks through its own dispatcher and
+    /// sets `current` itself): the tick charges `current` and leaves it
+    /// be. Off — carbon's own model, where the tick picks the next one.
+    /// With the tick re-picking under a pop-model kernel, `current` named
+    /// a waiting task: the tick charged it instead of the running one,
+    /// and the shed skipped it and pushed the RUNNING task to L1, where
+    /// no CPU could take it (2026-12-17).
+    pub keep_current: bool,
 }
 
 impl<'a, const N: usize> Local<'a, N> {
@@ -69,6 +77,7 @@ impl<'a, const N: usize> Local<'a, N> {
             now: 0,
             current: THandle { slot: NONE, generation: 0 },
             current_gen: 0,
+            keep_current: false,
             khz: min_khz,
             min_khz,
         }
@@ -591,9 +600,11 @@ impl<'a, const N: usize> Local<'a, N> {
             }
         }
 
-        self.current = self.dispatch();
-        if self.current.slot != NONE {
-            self.current_gen = self.current.generation;
+        if !self.keep_current {
+            self.current = self.dispatch();
+            if self.current.slot != NONE {
+                self.current_gen = self.current.generation;
+            }
         }
     }
 

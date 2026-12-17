@@ -228,7 +228,11 @@ impl RunQueue {
                 resched: false,
                 steal_held: false,
             });
-            b.assume_init()
+            let mut b = b.assume_init();
+            // The kernel picks through its dispatcher (pop model): the
+            // tick must not re-pick `current` under it.
+            b.cpu.local.keep_current = true;
+            b
         }
     }
 
@@ -580,7 +584,16 @@ impl RunQueue {
     /// вернёт вершину. Свои кучи обязаны быть пусты (вызов только из
     /// `pop_task` после пустого dispatch).
     fn pull_from_l1(&mut self, skip: Tid) -> THandle {
-        let f = self.cpu.steal_filter_pub();
+        let mut f = self.cpu.steal_filter_pub();
+        // Our heaps are empty: any waiting task of a class we take is
+        // better here than in L1 (2026-12-17). The horizon compared a
+        // fair task's urgency — its vd on the CPU that shed it — with
+        // OUR clock, which stands still while we idle without a tick:
+        // an idle CPU refused such a task, woke for it, refused it
+        // again, and the task never ran. `arrive` re-bases the task's
+        // virtual time on our queue, so taking it is fair; SRT
+        // feasibility still applies.
+        f.max_urgency_ns = i64::MAX;
         let Some((h, _class, _urg)) = self.cpu.g.scan_pop(self.arena(), &f) else {
             return THandle { slot: NONE, generation: 0 };
         };
@@ -1278,6 +1291,37 @@ mod tests {
             Some(SH_RUNNING),
             "украденная задача не легализована"
         );
+    }
+
+    #[test]
+    fn an_idle_cpu_takes_shed_work_however_far_its_clock_lags() {
+        // CPU0 runs one busy task for 200 s (its fair clock moves on),
+        // then five more arrive and the tick sheds one; CPU1 idled all
+        // along without a tick, its clock at 0. It must take the shed
+        // task (2026-12-17): the steal horizon compared CPU0's vd with
+        // CPU1's standing clock, and the tick's re-pick of `current`
+        // made the shed evict the RUNNING task.
+        let (reg, mut rq0, mut rq1) = smp_env(64);
+        let (c0, c1) = (cpu(0), cpu(1));
+        let busy = reg.spawn(c0, task(), 100).unwrap();
+        rq0.enqueue_task(&reg, c0, busy).unwrap();
+        assert_eq!(rq0.pop_task(&reg, c0).unwrap().id, busy);
+        for _ in 0..200_000 {
+            rq0.tick_ns(1_000_000);
+        }
+        let ids: Vec<_> = (0..5)
+            .map(|_| {
+                let id = reg.spawn(c0, task(), 100).unwrap();
+                rq0.enqueue_task(&reg, c0, id).unwrap();
+                id
+            })
+            .collect();
+        for _ in 0..20 {
+            rq0.tick_ns(1_000_000);
+        }
+        assert!(rq1.l1_has_work(), "CPU0 shed nothing");
+        let p1 = rq1.pop_task(&reg, c1).expect("the idle CPU left the shed task in L1");
+        assert!(ids.contains(&p1.id), "took the running task or a stranger");
     }
 
     #[test]
