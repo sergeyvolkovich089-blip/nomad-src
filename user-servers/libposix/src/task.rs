@@ -201,6 +201,9 @@ pub const PLANE_RANDOM: u8 = 4;
 /// 2 write) of a pipe the process manager owns; the child takes the
 /// frame and channels from its tranche (`PIPE_ROLE_FD_CAP`).
 pub const PLANE_PIPE: u8 = 5;
+/// A socket pair's end: `handle` its read ring's `id << 2 | end`,
+/// `cursor` its write ring's (0 — that direction is shut).
+pub const PLANE_SOCKPAIR: u8 = 6;
 
 /// What a process holds of a shared pipe: the manager's pipe id, the
 /// references it gave (frame, DATA, ROOM) and where the frame is mapped.

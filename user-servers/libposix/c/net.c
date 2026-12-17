@@ -6,12 +6,17 @@
 #include <netdb.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 int posix_errno(void);
 int posix_socket(int domain, int type, int protocol);
+int posix_socketpair(int domain, int type, int protocol, int fds[2]);
+long posix_send(int fd, const void *buf, size_t n, int flags);
+long posix_recv(int fd, void *buf, size_t n, int flags);
 int posix_connect(int fd, const void *addr, size_t len);
 int posix_bind(int fd, const void *addr, size_t len);
 int posix_listen(int fd, int backlog);
@@ -40,6 +45,9 @@ static int no(int e) {
 }
 
 int socket(int domain, int type, int protocol) { CHECK(posix_socket(domain, type, protocol)); }
+int socketpair(int domain, int type, int protocol, int fds[2]) {
+    CHECK(posix_socketpair(domain, type, protocol, fds));
+}
 int connect(int fd, const struct sockaddr *addr, socklen_t len) { CHECK(posix_connect(fd, addr, len)); }
 int bind(int fd, const struct sockaddr *addr, socklen_t len) { CHECK(posix_bind(fd, addr, len)); }
 int listen(int fd, int backlog) { CHECK(posix_listen(fd, backlog)); }
@@ -54,15 +62,80 @@ int accept(int fd, struct sockaddr *addr, socklen_t *len) {
     }
     return got;
 }
-ssize_t send(int fd, const void *buf, size_t n, int flags) {
-    if (flags)
-        return no(EOPNOTSUPP);
-    CHECK(posix_write(fd, buf, n));
+ssize_t send(int fd, const void *buf, size_t n, int flags) { CHECK(posix_send(fd, buf, n, flags)); }
+ssize_t recv(int fd, void *buf, size_t n, int flags) { CHECK(posix_recv(fd, buf, n, flags)); }
+
+/* The iovec gathered into one buffer: one write, whole up to PIPE_BUF. */
+static ssize_t gather_send(int fd, const struct iovec *iov, int count, int flags) {
+    if (count < 0 || count > IOV_MAX)
+        return no(EINVAL);
+    size_t total = 0;
+    for (int i = 0; i < count; i++) {
+        if (iov[i].iov_len > (size_t)-1 / 2 - total)
+            return no(EINVAL);
+        total += iov[i].iov_len;
+    }
+    if (count == 1)
+        return send(fd, iov[0].iov_base, iov[0].iov_len, flags);
+    unsigned char *buf = malloc(total ? total : 1);
+    if (!buf)
+        return no(ENOMEM);
+    size_t at = 0;
+    for (int i = 0; i < count; i++) {
+        memcpy(buf + at, iov[i].iov_base, iov[i].iov_len);
+        at += iov[i].iov_len;
+    }
+    ssize_t r = send(fd, buf, total, flags);
+    int e = errno;
+    free(buf);
+    errno = e;
+    return r;
 }
-ssize_t recv(int fd, void *buf, size_t n, int flags) {
-    if (flags)
+
+/* One read into the first buffers in turn (stops at a short read). */
+static ssize_t scatter_recv(int fd, const struct iovec *iov, int count, int flags) {
+    if (count < 0 || count > IOV_MAX)
+        return no(EINVAL);
+    ssize_t got = 0;
+    for (int i = 0; i < count; i++) {
+        if (iov[i].iov_len == 0)
+            continue;
+        ssize_t r = recv(fd, iov[i].iov_base, iov[i].iov_len, got ? (flags | MSG_DONTWAIT) & ~MSG_WAITALL : flags);
+        if (r < 0)
+            return got ? got : -1;
+        got += r;
+        if ((size_t)r < iov[i].iov_len)
+            break;
+    }
+    return got;
+}
+
+ssize_t writev(int fd, const struct iovec *iov, int count) {
+    /* A plain write path for files: send() on a regular file is write(). */
+    return gather_send(fd, iov, count, 0);
+}
+ssize_t readv(int fd, const struct iovec *iov, int count) { return scatter_recv(fd, iov, count, 0); }
+
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
+    if (!msg)
+        return no(EFAULT);
+    if (msg->msg_controllen)
         return no(EOPNOTSUPP);
-    CHECK(posix_read(fd, buf, n));
+    if (msg->msg_name && msg->msg_namelen) {
+        if (msg->msg_iovlen != 1)
+            return no(EOPNOTSUPP);
+        return sendto(fd, msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len, flags, msg->msg_name,
+                      msg->msg_namelen);
+    }
+    return gather_send(fd, msg->msg_iov, msg->msg_iovlen, flags);
+}
+ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
+    if (!msg)
+        return no(EFAULT);
+    msg->msg_flags = 0;
+    msg->msg_controllen = 0;
+    msg->msg_namelen = 0;
+    return scatter_recv(fd, msg->msg_iov, msg->msg_iovlen, flags);
 }
 ssize_t sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *addr, socklen_t len) {
     if (flags)

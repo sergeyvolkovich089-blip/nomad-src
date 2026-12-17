@@ -651,6 +651,87 @@ fn a_pipe_end_handed_on_moves_the_pipe_to_the_managers_page() {
     assert_eq!(w.state.read(r, &mut buf).unwrap(), 0);
 }
 
+/// socketpair: both directions inside the process, the half-closes,
+/// the socket's kind, the refused families and types.
+#[test]
+fn a_socket_pair_talks_both_ways_and_half_closes() {
+    let mut w = world();
+    let (a, b) = w.state.socketpair(1, 1, 0).unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!(w.state.write(a, b"ping").unwrap(), 4);
+    assert_eq!(w.state.read(b, &mut buf).unwrap(), 4);
+    assert_eq!(&buf[..4], b"ping");
+    assert_eq!(w.state.write(b, b"pong!").unwrap(), 5);
+    assert_eq!(w.state.read(a, &mut buf).unwrap(), 5);
+    assert_eq!(w.state.read(a, &mut buf), Err(Errno::Again), "nothing more yet");
+    let mut st = mimoza_libposix::stat::Stat::from_synth(0, 0, 0, 0);
+    w.state.fstat(a, &mut st).unwrap();
+    assert_eq!(st.st_mode & 0o170000, 0o140000, "S_IFSOCK");
+    // a stops writing: b reads the end; b still writes to a.
+    w.state.shutdown(a, 1).unwrap();
+    assert_eq!(w.state.read(b, &mut buf).unwrap(), 0);
+    assert_eq!(w.state.write(a, b"x"), Err(Errno::Pipe));
+    assert_eq!(w.state.write(b, b"y").unwrap(), 1);
+    assert_eq!(w.state.read(a, &mut buf).unwrap(), 1);
+    // a stops reading: b's writes break.
+    w.state.shutdown(a, 0).unwrap();
+    assert_eq!(w.state.read(a, &mut buf).unwrap(), 0);
+    assert_eq!(w.state.write(b, b"z"), Err(Errno::Pipe));
+    w.state.close(a).unwrap();
+    w.state.close(b).unwrap();
+    assert_eq!(w.state.socketpair(2, 1, 0).unwrap_err(), Errno::AfNoSup);
+    assert_eq!(w.state.socketpair(1, 2, 0).unwrap_err(), Errno::ProtoNoSup);
+    assert_eq!(w.state.socketpair(1, 1, 6).unwrap_err(), Errno::ProtoNoSup);
+}
+
+/// A socket pair end handed to a child: both rings move to the
+/// manager's pages, the row carries both words, bytes queued before
+/// the move come along.
+#[test]
+fn a_socket_pair_end_handed_on_moves_both_rings() {
+    let mut w = world();
+    w.task.borrow_mut().pipes_on = true;
+    let (a, b) = w.state.socketpair(1, 1, 0).unwrap();
+    assert_eq!(w.state.write(a, b"to-b").unwrap(), 4);
+    assert_eq!(w.state.write(b, b"to-a").unwrap(), 4);
+    spawn(&mut w);
+    let req = w.task.borrow().last_request.clone().unwrap();
+    let rows: Vec<_> =
+        req.fd_map.iter().filter(|r| r.plane == mimoza_libposix::task::PLANE_SOCKPAIR).cloned().collect();
+    assert_eq!(rows.len(), 2, "both ends crossed: {:?}", req.fd_map);
+    let row_a = rows.iter().find(|r| r.fd == a).unwrap();
+    let row_b = rows.iter().find(|r| r.fd == b).unwrap();
+    // a reads ring X and writes ring Y; b the other way round.
+    assert_eq!((row_a.handle >> 2, row_a.cursor >> 2), (row_b.cursor >> 2, row_b.handle >> 2));
+    assert_eq!((row_a.handle & 3, row_a.cursor & 3), (1, 2));
+    let mut passes = w.task.borrow().passes.clone();
+    passes.sort();
+    assert_eq!(passes, vec![(1, 1), (1, 2), (2, 1), (2, 2)]);
+    let mut buf = [0u8; 8];
+    assert_eq!(w.state.read(b, &mut buf).unwrap(), 4);
+    assert_eq!(&buf[..4], b"to-b");
+    assert_eq!(w.state.read(a, &mut buf).unwrap(), 4);
+    assert_eq!(&buf[..4], b"to-a");
+    assert_eq!(w.state.write(a, b"more").unwrap(), 4);
+    assert_eq!(w.state.read(b, &mut buf).unwrap(), 4);
+}
+
+/// The smoke's shape: the child gets one end at fd 3 (dup2), the other
+/// end closed in it.
+#[test]
+fn a_socket_pair_end_dup2d_to_fd_3_crosses() {
+    let mut w = world();
+    w.task.borrow_mut().pipes_on = true;
+    let (a, b) = w.state.socketpair(1, 1, 0).unwrap();
+    // a is fd 3 itself: close it first, then move b there.
+    assert_eq!(a, 3);
+    let actions = vec![SpawnAction::Close { fd: a }, SpawnAction::Dup { fd: b, new: 3 }];
+    w.state.posix_spawn("prog", &vec![String::from("prog")], &vec![], &actions).unwrap();
+    let req = w.task.borrow().last_request.clone().unwrap();
+    let row3 = req.fd_map.iter().find(|r| r.fd == 3).unwrap_or_else(|| panic!("no fd 3: {:?}", req.fd_map));
+    assert_eq!(row3.plane, mimoza_libposix::task::PLANE_SOCKPAIR, "{:?}", req.fd_map);
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod continuation {
     // Run the production entry with a stand-in for srv-exec. The submit

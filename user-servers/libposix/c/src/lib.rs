@@ -132,9 +132,20 @@ fn posix_birth(tranche: &nomad::tranche::Tranche<'_>, tranche_va: u64) -> i32 {
         0,
         door.map_or(0, |e| e.handle as u64),
     );
-    if rc == 0 && libposix::c::posix_birth_blob(tranche_va) == 0 {
-        dl::adopt();
-        return 0;
+    if rc == 0 {
+        if libposix::c::posix_birth_blob(tranche_va) == 0 {
+            dl::adopt();
+            return 0;
+        }
+        // The inherited descriptors did not all arrive: say so (the
+        // program still runs, as before, with what did).
+        let mut line = *b"libposix: birth refused errno=000";
+        let e = libposix::c::posix_errno().clamp(0, 999) as u8;
+        let n = line.len();
+        line[n - 3] = b'0' + e / 100;
+        line[n - 2] = b'0' + e / 10 % 10;
+        line[n - 1] = b'0' + e % 10;
+        nomad::log::log(&line);
     }
     if has_terminal { 127 } else { 0 }
 }

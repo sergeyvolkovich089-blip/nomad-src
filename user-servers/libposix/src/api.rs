@@ -1749,6 +1749,33 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         Ok((rf, wf))
     }
 
+    /// `socketpair(2)`: `AF_UNIX`, `SOCK_STREAM` only
+    /// ([`crate::sockpair`]); `SOCK_NONBLOCK`/`SOCK_CLOEXEC` apply to
+    /// both ends.
+    pub fn socketpair(&mut self, domain: i32, ty: i32, proto: i32) -> Result<(i32, i32), Errno> {
+        use crate::netsock::{AF_UNIX, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_STREAM};
+        if domain != AF_UNIX {
+            return Err(Errno::AfNoSup);
+        }
+        if ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != SOCK_STREAM || proto != 0 {
+            return Err(Errno::ProtoNoSup);
+        }
+        let nonblock = if ty & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 };
+        let (a, b) = crate::sockpair::pair(self.next_row_id());
+        let fa = self.table.alloc(OpenFile::new(a, fs::FS_KIND_FILE, O_RDWR | nonblock))?;
+        let fb = match self.table.alloc(OpenFile::new(b, fs::FS_KIND_FILE, O_RDWR | nonblock)) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = self.close(fa as i32);
+                return Err(e);
+            }
+        };
+        let cloexec = ty & SOCK_CLOEXEC != 0;
+        self.table.set_cloexec(fa, cloexec)?;
+        self.table.set_cloexec(fb, cloexec)?;
+        Ok((fa as i32, fb as i32))
+    }
+
     /// `socket(2)`: IPv4, UDP or TCP ([`Socket`]).
     pub fn socket(&mut self, domain: i32, ty: i32, _proto: i32) -> Result<i32, Errno> {
         use crate::netsock::{AF_INET, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM};
@@ -1792,6 +1819,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// `shutdown(2)` ([`Socket::shutdown`]).
     pub fn shutdown(&mut self, fd: i32, how: i32) -> Result<(), Errno> {
+        let file = self.table.get(fd as usize)?;
+        if let Some(end) = file.ops.sock_pair() {
+            return end.shutdown(how, &mut self.cx(false));
+        }
         self.on_socket(fd, |s| s.shutdown(how))?
     }
 
@@ -2428,7 +2459,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 flags: d.flags.get() & !O_CLOEXEC,
                 kind: d.kind,
                 plane,
-                cursor: if plane == crate::task::PLANE_FS { d.cursor.get() } else { 0 },
+                cursor: if plane == crate::task::PLANE_FS { d.cursor.get() } else { d.ops.inherit_cursor().unwrap_or(0) },
             });
         }
         out
@@ -2471,7 +2502,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             flags: d.flags.get(),
             kind: d.kind,
             plane,
-            cursor: if plane == crate::task::PLANE_FS { d.cursor.get() } else { 0 },
+            cursor: if plane == crate::task::PLANE_FS { d.cursor.get() } else { d.ops.inherit_cursor().unwrap_or(0) },
         })
     }
 
@@ -2551,12 +2582,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 .filter(|r| r.plane == crate::task::PLANE_FS)
                 .map(|r| r.handle)
                 .collect();
-            let mut passed: BTreeSet<u64> = BTreeSet::new();
-            for row in map.iter().filter(|r| r.plane == crate::task::PLANE_PIPE) {
-                if passed.insert(row.handle) {
-                    self.planes.task().pipe_pass(row.handle >> 2, row.handle & 3)?;
-                }
-            }
+            self.pass_pipe_rows(&map)?;
             return Ok((map, aliases));
         }
         // The alias word: the inherited Fs rows DUP (one alias per
@@ -2612,13 +2638,27 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
         }
         // B.3: the manager hands the pipe ends on with the launch.
+        self.pass_pipe_rows(&map)?;
+        Ok((map, aliases.into_iter().collect()))
+    }
+
+    /// Names every pipe end the map's rows carry to the manager, once
+    /// each: a pipe row's end, a socket pair row's two rings.
+    fn pass_pipe_rows(&mut self, map: &[crate::task::FdRow]) -> Result<(), Errno> {
         let mut passed: BTreeSet<u64> = BTreeSet::new();
-        for row in map.iter().filter(|r| r.plane == crate::task::PLANE_PIPE) {
-            if passed.insert(row.handle) {
-                self.planes.task().pipe_pass(row.handle >> 2, row.handle & 3)?;
+        for row in map {
+            let words: &[u64] = match row.plane {
+                crate::task::PLANE_PIPE => &[row.handle],
+                crate::task::PLANE_SOCKPAIR => &[row.handle, row.cursor],
+                _ => &[],
+            };
+            for &word in words {
+                if word != 0 && passed.insert(word) {
+                    self.planes.task().pipe_pass(word >> 2, word & 3)?;
+                }
             }
         }
-        Ok((map, aliases.into_iter().collect()))
+        Ok(())
     }
 
     /// The pipe ends a launch hands on (every descriptor without
@@ -2696,20 +2736,20 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     pub(crate) fn rebind_fork_pipes(&mut self) -> Result<(), Errno> {
-        let mut mapped = BTreeMap::new();
+        let mut mapped: BTreeMap<u64, crate::task::SharedPipe> = BTreeMap::new();
+        let task = self.planes.task();
+        let mut adopt = |id: u64| -> Result<crate::task::SharedPipe, Errno> {
+            if let Some(p) = mapped.get(&id) {
+                return Ok(*p);
+            }
+            let p = task.pipe_adopt(id)?;
+            mapped.insert(id, p);
+            Ok(p)
+        };
         for fd in 0..self.table.span() {
             let Some(file) = self.table.slot(fd) else { continue };
             let Some(end) = file.ops.pipe_end() else { continue };
-            let id = file.ops.inherit_handle().ok_or(Errno::BadF)? >> 2;
-            let shared = match mapped.get(&id) {
-                Some(p) => *p,
-                None => {
-                    let p = self.planes.task().pipe_adopt(id)?;
-                    mapped.insert(id, p);
-                    p
-                }
-            };
-            end.rebind_after_fork(shared);
+            end.rebind_after_fork(&mut adopt)?;
         }
         Ok(())
     }
@@ -3668,6 +3708,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         // repeating a handle alias the first adoption's description.
         let mut seen: BTreeMap<u64, usize> = BTreeMap::new();
         let mut pipe_seen: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut pair_seen: BTreeMap<(u64, u64), usize> = BTreeMap::new();
         let mut pipes: BTreeMap<u64, crate::task::SharedPipe> = BTreeMap::new();
         for r in &birth.fds {
             if r.fd < 0 || r.fd >= crate::table::FD_MAX as i32 {
@@ -3698,6 +3739,34 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                             Err(rd) => self.table.install(fd, OpenFile::new(rd, fs::FS_KIND_FILE, r.flags))?,
                         }
                         pipe_seen.insert(r.handle, fd);
+                    }
+                }
+                crate::task::PLANE_SOCKPAIR => {
+                    // One end of a socket pair: its read ring and its
+                    // write ring; rows naming the same pair end share one
+                    // description.
+                    if let Some(src) = pair_seen.get(&(r.handle, r.cursor)).copied() {
+                        self.table.alias(src, fd)?;
+                    } else {
+                        let mut ring = |word: u64| -> Result<Option<crate::task::SharedPipe>, Errno> {
+                            if word == 0 {
+                                return Ok(None);
+                            }
+                            if let Some(p) = pipes.get(&(word >> 2)) {
+                                return Ok(Some(*p));
+                            }
+                            let p = self.planes.task().pipe_adopt(word >> 2)?;
+                            pipes.insert(word >> 2, p);
+                            Ok(Some(p))
+                        };
+                        let rx = ring(r.handle)?;
+                        let tx = ring(r.cursor)?;
+                        let ino = 0x7000_0000 | (r.handle.max(r.cursor) >> 2);
+                        let rx = rx.and_then(|p| crate::pipe::adopted(ino, p, r.handle & 3).err());
+                        let tx = tx.and_then(|p| crate::pipe::adopted(ino, p, r.cursor & 3).ok());
+                        let end = crate::sockpair::SockEnd::from_ends(ino, rx, tx);
+                        self.table.install(fd, OpenFile::new(end, fs::FS_KIND_FILE, r.flags))?;
+                        pair_seen.insert((r.handle, r.cursor), fd);
                     }
                 }
                 word if let Some(well) = Well::inherited(word) => {

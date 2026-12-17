@@ -237,4 +237,15 @@ pub trait FileOps: Debug {
     fn pipe_buf(&self) -> Option<usize> {
         None
     }
+
+    /// A spawned child's fd row's second word (the `cursor` field) on a
+    /// plane that needs two handles (a socket pair's write ring).
+    fn inherit_cursor(&self) -> Option<u64> {
+        None
+    }
+
+    /// A socket pair's end (`socketpair(2)`); `None` — not one.
+    fn sock_pair(&self) -> Option<&crate::sockpair::SockEnd> {
+        None
+    }
 }

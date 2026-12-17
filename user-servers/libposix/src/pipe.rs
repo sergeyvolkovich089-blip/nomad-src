@@ -383,8 +383,10 @@ impl FileOps for WriteEnd {
 pub trait PipeEnd {
     /// Moves the pipe to the manager's page; the row's handle word.
     fn share_for_launch(&self, cx: &mut Cx) -> Result<u64, Errno>;
+    /// After a fork: the pipe's page in the child, by id (`adopt`
+    /// caches one mapping per pipe).
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-    fn rebind_after_fork(&self, shared: SharedPipe);
+    fn rebind_after_fork(&self, adopt: &mut dyn FnMut(u64) -> Result<SharedPipe, Errno>) -> Result<(), Errno>;
 }
 
 impl PipeEnd for ReadEnd {
@@ -393,8 +395,10 @@ impl PipeEnd for ReadEnd {
     }
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-    fn rebind_after_fork(&self, shared: SharedPipe) {
-        self.0.rebind(shared);
+    fn rebind_after_fork(&self, adopt: &mut dyn FnMut(u64) -> Result<SharedPipe, Errno>) -> Result<(), Errno> {
+        let id = self.0.shared().ok_or(Errno::BadF)?.id;
+        self.0.rebind(adopt(id)?);
+        Ok(())
     }
 }
 
@@ -404,7 +408,9 @@ impl PipeEnd for WriteEnd {
     }
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-    fn rebind_after_fork(&self, shared: SharedPipe) {
-        self.0.rebind(shared);
+    fn rebind_after_fork(&self, adopt: &mut dyn FnMut(u64) -> Result<SharedPipe, Errno>) -> Result<(), Errno> {
+        let id = self.0.shared().ok_or(Errno::BadF)?.id;
+        self.0.rebind(adopt(id)?);
+        Ok(())
     }
 }

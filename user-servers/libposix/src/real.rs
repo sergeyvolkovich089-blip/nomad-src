@@ -4632,6 +4632,90 @@ pub mod c {
         }
     }
 
+    /// `socketpair(2)`: `AF_UNIX`, `SOCK_STREAM` (over two pipe rings).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_socketpair(domain: i32, ty: i32, proto: i32, fds: *mut i32) -> i32 {
+        if fds.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        match call(|st| st.socketpair(domain, ty, proto)) {
+            Ok((a, b)) => {
+                // SAFETY: the caller's two-int array.
+                unsafe {
+                    *fds = a;
+                    *fds.add(1) = b;
+                }
+                0
+            }
+            Err(_) => -1,
+        }
+    }
+
+    /// `MSG_PEEK` (musl 2).
+    const MSG_PEEK: i32 = 2;
+    /// `MSG_DONTWAIT` (musl 0x40): this call only, as if `O_NONBLOCK`.
+    const MSG_DONTWAIT: i32 = 0x40;
+    /// `MSG_WAITALL` (musl 0x100): a blocking `recv` fills the buffer
+    /// (or stops at EOF, an error, a signal).
+    const MSG_WAITALL: i32 = 0x100;
+    /// `MSG_NOSIGNAL` (musl 0x4000): libposix raises no `SIGPIPE` anyway.
+    const MSG_NOSIGNAL: i32 = 0x4000;
+
+    /// `send(2)` on a stream: `write` with the flags above; others
+    /// (and `MSG_PEEK`) refuse `EOPNOTSUPP`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_send(fd: i32, buf: *const u8, count: usize, flags: i32) -> isize {
+        if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+            set_errno(Errno::OpNotSup.code());
+            return -1;
+        }
+        if buf.is_null() && count > 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let data = if count == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(buf, count) } };
+        let done = if flags & MSG_DONTWAIT != 0 {
+            call(|st| st.write(fd, data))
+        } else {
+            call(|st| crate::api::blocking::block_on(st, fd, |p| p.write(fd, data)))
+        };
+        done.map_or(-1, |n| n as isize)
+    }
+
+    /// `recv(2)` on a stream: `read` with `MSG_DONTWAIT`/`MSG_WAITALL`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_recv(fd: i32, buf: *mut u8, count: usize, flags: i32) -> isize {
+        if flags & MSG_PEEK != 0 || flags & !(MSG_DONTWAIT | MSG_WAITALL | MSG_NOSIGNAL) != 0 {
+            set_errno(Errno::OpNotSup.code());
+            return -1;
+        }
+        if buf.is_null() && count > 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let out = if count == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(buf, count) } };
+        if flags & MSG_DONTWAIT != 0 {
+            return call(|st| st.read(fd, out)).map_or(-1, |n| n as isize);
+        }
+        let mut got = 0;
+        loop {
+            let rest = &mut out[got..];
+            match call(|st| crate::api::blocking::block_on(st, fd, |p| p.read(fd, rest))) {
+                Ok(0) => return got as isize,
+                Ok(n) => {
+                    got += n;
+                    if flags & MSG_WAITALL == 0 || got == out.len() {
+                        return got as isize;
+                    }
+                }
+                // A partial fill stands; the error waits for the next call.
+                Err(_) if got > 0 => return got as isize,
+                Err(_) => return -1,
+            }
+        }
+    }
+
     /// `socket(2)`: AF_INET datagram slots only (the vocabulary
     /// gate's own refusals ride the errno row).
     #[unsafe(no_mangle)]

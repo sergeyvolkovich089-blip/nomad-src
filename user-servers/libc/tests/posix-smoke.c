@@ -18,7 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -803,6 +805,24 @@ static int child_mode(const char *mode, int argc, char **argv) {
     }
     return memcmp(head, "\177ELF", 4) == 0 ? 72 : 52;
   }
+  if (strcmp(mode, "sockecho") == 0) { /* a socket pair end at fd 3: echoes until EOF */
+    char buf[1024];
+    for (;;) {
+      ssize_t n = recv(3, buf, sizeof buf, 0);
+      if (n == 0)
+        return 74;
+      if (n < 0) {
+        fprintf(stderr, "sockecho recv e=%d\n", errno);
+        return 58;
+      }
+      for (ssize_t at = 0; at < n;) {
+        ssize_t w = send(3, buf + at, (size_t)(n - at), MSG_NOSIGNAL);
+        if (w <= 0)
+          return 59;
+        at += w;
+      }
+    }
+  }
   if (strcmp(mode, "pipequit") == 0) /* B.3: holds stdin (a pipe) and leaves */
     return 71;
   if (strcmp(mode, "spinstop") == 0) /* a thread spins through a stop */
@@ -1178,6 +1198,112 @@ static int check_fork_pipe(void) {
     printf("posix-smoke: fork pipe got=%ld ms=%ld st=%d\n", got, ms, st);
   else
     puts("posix-smoke: fork pipe ok");
+  return bad;
+}
+
+/* socketpair(AF_UNIX, SOCK_STREAM): in the process, across posix_spawn
+ * (an echoing child at fd 3, more bytes each way than a write holds,
+ * shutdown gives it EOF, its exit gives us EPIPE) and across fork. */
+static int check_socketpair(void) {
+  int bad = 0, st = 0, sv[2];
+  char buf[64];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  CHECK(send(sv[0], "ping", 4, 0) == 4 && recv(sv[1], buf, sizeof buf, 0) == 4 && memcmp(buf, "ping", 4) == 0);
+  errno = 0;
+  CHECK(recv(sv[0], buf, sizeof buf, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+  struct iovec iov[2] = {{"ab", 2}, {"cde", 3}};
+  CHECK(writev(sv[1], iov, 2) == 5 && recv(sv[0], buf, 5, MSG_WAITALL) == 5 && memcmp(buf, "abcde", 5) == 0);
+  char ctl[64] = {0};
+  struct msghdr mh = {0};
+  mh.msg_iov = iov;
+  mh.msg_iovlen = 1;
+  mh.msg_control = ctl;
+  mh.msg_controllen = sizeof ctl;
+  errno = 0;
+  CHECK(sendmsg(sv[0], &mh, 0) == -1 && errno == EOPNOTSUPP);
+  struct stat sst;
+  CHECK(fstat(sv[0], &sst) == 0 && S_ISSOCK(sst.st_mode));
+  errno = 0;
+  CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv + 0) == -1 && errno == EPROTONOSUPPORT);
+  close(sv[0]);
+  close(sv[1]);
+  if (bad) {
+    printf("posix-smoke: socketpair local bad=%d\n", bad);
+    return bad;
+  }
+
+  /* Across posix_spawn: the child echoes fd 3. */
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  /* sv[0] may be fd 3 itself: close it first, then move sv[1] there. */
+  posix_spawn_file_actions_addclose(&fa, sv[0]);
+  posix_spawn_file_actions_adddup2(&fa, sv[1], 3);
+  char *argv[] = {"posix-smoke", 0};
+  char *echo[] = {"POSIX_SMOKE_CHILD=sockecho", 0};
+  pid_t kid = -1;
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", &fa, 0, argv, echo) == 0);
+  posix_spawn_file_actions_destroy(&fa);
+  close(sv[1]);
+  static char out[20000], back[20000];
+  for (size_t i = 0; i < sizeof out; i++)
+    out[i] = (char)('a' + i % 26);
+  size_t sent = 0;
+  while (sent < sizeof out) {
+    ssize_t w = send(sv[0], out + sent, sizeof out - sent, MSG_NOSIGNAL);
+    if (w <= 0)
+      break;
+    sent += (size_t)w;
+  }
+  CHECK(sent == sizeof out);
+  CHECK(shutdown(sv[0], SHUT_WR) == 0);
+  ssize_t got = recv(sv[0], back, sizeof back, MSG_WAITALL);
+  CHECK(got == (ssize_t)sizeof back && memcmp(out, back, sizeof back) == 0);
+  CHECK(recv(sv[0], buf, sizeof buf, 0) == 0);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 74);
+  struct sigaction ign = {0}, old;
+  ign.sa_handler = SIG_IGN;
+  sigaction(SIGPIPE, &ign, &old);
+  CHECK(shutdown(sv[0], SHUT_RD) == 0); /* a no-op on the shut side's peer */
+  close(sv[0]);
+  if (bad) {
+    printf("posix-smoke: socketpair spawn sent=%zu got=%zd st=%d\n", sent, got, st);
+    sigaction(SIGPIPE, &old, 0);
+    return bad;
+  }
+
+  /* Across fork, and EPIPE once the peer is gone. */
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  kid = fork();
+  if (kid == 0) {
+    char b[8];
+    close(sv[0]);
+    if (recv(sv[1], b, 4, MSG_WAITALL) != 4 || memcmp(b, "fork", 4) != 0)
+      _exit(60);
+    _exit(send(sv[1], "back", 4, 0) == 4 ? 75 : 61);
+  }
+  CHECK(kid > 0);
+  close(sv[1]);
+  CHECK(send(sv[0], "fork", 4, 0) == 4);
+  CHECK(recv(sv[0], buf, 4, MSG_WAITALL) == 4 && memcmp(buf, "back", 4) == 0);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 75);
+  CHECK(recv(sv[0], buf, sizeof buf, 0) == 0);
+  ssize_t w = -2;
+  errno = 0;
+  for (int i = 0; i < 100 && w != -1; i++) { /* the manager's count lands after the reap */
+    w = send(sv[0], "x", 1, MSG_NOSIGNAL);
+    if (w != -1) {
+      struct timespec t = {0, 10000000};
+      nanosleep(&t, 0);
+    }
+  }
+  CHECK(w == -1 && errno == EPIPE);
+  close(sv[0]);
+  sigaction(SIGPIPE, &old, 0);
+  if (bad)
+    printf("posix-smoke: socketpair fork st=%d w=%zd e=%d\n", st, w, errno);
+  else
+    puts("posix-smoke: socketpair ok");
   return bad;
 }
 
@@ -1665,6 +1791,7 @@ int main(int argc, char **argv) {
   failures += check_border();
   failures += check_threads();
   failures += check_child_launch();
+  failures += check_socketpair();
   failures += check_exec();
   failures += check_groups();
   failures += check_thread_stack();

@@ -99,6 +99,8 @@ pub enum Errno {
     MsgSize = 90,
     /// Family not supported (`EAFNOSUPPORT`, musl 97).
     AfNoSup = 97,
+    /// Protocol not supported (`EPROTONOSUPPORT`, musl 93).
+    ProtoNoSup = 93,
     /// Operation not supported on socket (`EOPNOTSUPP`, musl 95) —
     /// the stream wing's mix wall (a stream verb on a datagram lane,
     /// a listen on a dialed lane).
