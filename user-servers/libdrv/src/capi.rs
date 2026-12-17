@@ -101,6 +101,70 @@ const _: () = assert!(core::mem::size_of::<DrvKitC>() == 9 * 8 + 2 * DRV_IRQ_MAX
 const _: () = assert!(core::mem::offset_of!(DrvKitC, irq_caps) == 9 * 8);
 const _: () = assert!(core::mem::offset_of!(DrvKitC, irq_lines) == 9 * 8 + DRV_IRQ_MAX * 8);
 
+/// The most firmware files the extended kit reports (the manifest's
+/// `FIRMWARE_MAX`).
+pub const DRV_FIRMWARE_MAX: usize = 24;
+
+/// One staged firmware file of the extended kit.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DrvFirmwareC {
+    pub cap: u64,
+    pub len: u64,
+    /// The name's word: `drv_name_word("navi10_sos.bin")` (FNV-1a, the
+    /// same `devabi::dev_name_hash`).
+    pub name_word: u64,
+}
+
+/// The most register-file windows the extended kit reports.
+pub const DRV_WINDOW_MAX: usize = 8;
+
+/// One device-memory window of the extended kit.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DrvWindowC {
+    pub cap: u64,
+    /// The window's physical base (what the BAR decode names).
+    pub base: u64,
+    pub len: u64,
+}
+
+/// The **extended kit**, `repr(C)` — `drv.h`'s `drv_kit2_t`: the v1 kit
+/// plus what a driver with its own run loop needs (a GPU: no GIO, no
+/// ops table). Discovery only — nothing here starts a loop.
+#[repr(C)]
+pub struct DrvKit2C {
+    pub base: DrvKitC,
+    /// The DMA address width the manifest declared (`<dma bits>`);
+    /// `0` or 64 — no limit. Hand it to `DMA_ATTACH`.
+    pub dma_bits: u64,
+    /// The heap's pool (the DMA pool again when no separate fund).
+    pub heap_pool_cap: u64,
+    /// The captured video BIOS (read-only frame), `0` when none.
+    pub vbios_cap: u64,
+    pub vbios_len: u64,
+    /// How many of [`DRV_WINDOW_MAX`] are real: every device-memory
+    /// window the driver holds (BAR frames, the config slice included —
+    /// the config slice is also in `base.config_*`).
+    pub window_count: u64,
+    pub windows: [DrvWindowC; DRV_WINDOW_MAX],
+    /// How many of [`DRV_FIRMWARE_MAX`] are real.
+    pub firmware_count: u64,
+    pub firmware: [DrvFirmwareC; DRV_FIRMWARE_MAX],
+}
+
+const _: () = assert!(core::mem::size_of::<DrvWindowC>() == 3 * 8);
+const _: () = assert!(core::mem::size_of::<DrvFirmwareC>() == 3 * 8);
+const _: () = assert!(
+    core::mem::size_of::<DrvKit2C>()
+        == core::mem::size_of::<DrvKitC>()
+            + 5 * 8
+            + DRV_WINDOW_MAX * 3 * 8
+            + 8
+            + DRV_FIRMWARE_MAX * 3 * 8
+);
+const _: () = assert!(core::mem::offset_of!(DrvKit2C, dma_bits) == core::mem::size_of::<DrvKitC>());
+
 /// The C driver adapter: an ops table + its ctx, driven through the
 /// Rust [`CharDev`] surface (so the C driver plugs into the same
 /// host-tested dispatch the Rust drivers use).
@@ -212,6 +276,67 @@ pub unsafe extern "C" fn drv_discover(out: *mut DrvKitC, tranche_va: u64) -> i32
     // SAFETY: the out-pointer is writable by contract.
     unsafe { *out = kit_into_c(&kit) };
     0
+}
+
+/// `drv_discover2(tranche_va)`: [`drv_discover`] plus the extended
+/// fields — the entry of a driver that runs its own loop. Same return
+/// convention: 0, or 1 when a mandatory authority is missing.
+///
+/// # Safety
+///
+/// As [`drv_discover`], with `out` a writable `DrvKit2C`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn drv_discover2(out: *mut DrvKit2C, tranche_va: u64) -> i32 {
+    if out.is_null() {
+        return 1;
+    }
+    let Some(kit) = discover_tranche(tranche_va) else {
+        return 1;
+    };
+    // SAFETY: the out-pointer is writable by contract.
+    unsafe { out.write(kit2_into_c(&kit)) };
+    0
+}
+
+/// The extended kit in its C shape.
+fn kit2_into_c(kit: &Kit) -> DrvKit2C {
+    let mut out = DrvKit2C {
+        base: kit_into_c(kit),
+        dma_bits: kit.device.dma_bits as u64,
+        heap_pool_cap: kit.heap_pool,
+        vbios_cap: 0,
+        vbios_len: 0,
+        window_count: 0,
+        windows: [DrvWindowC::default(); DRV_WINDOW_MAX],
+        firmware_count: 0,
+        firmware: [DrvFirmwareC::default(); DRV_FIRMWARE_MAX],
+    };
+    for (i, f) in kit.firmware.iter().take(DRV_FIRMWARE_MAX).enumerate() {
+        out.firmware[i] = DrvFirmwareC { cap: f.cap, len: f.len, name_word: f.name_word };
+        out.firmware_count = i as u64 + 1;
+    }
+    if let Some(v) = &kit.vbios {
+        out.vbios_cap = v.cap;
+        out.vbios_len = v.len;
+    }
+    for (i, w) in kit.windows.iter().take(DRV_WINDOW_MAX).enumerate() {
+        out.windows[i] = DrvWindowC { cap: w.cap, base: w.base, len: w.len };
+        out.window_count = i as u64 + 1;
+    }
+    out
+}
+
+/// The name word a firmware file is found by (`drv_kit2_t.firmware`):
+/// `devabi::dev_name_hash` of the NUL-terminated `name`.
+///
+/// # Safety
+///
+/// `name` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn drv_name_word(name: *const core::ffi::c_char) -> u64 {
+    // SAFETY: the caller's contract.
+    let bytes = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
+    devabi::dev_name_hash(bytes)
 }
 
 /// The tranche walk behind both entries (the page at `arg0` — the
@@ -355,6 +480,35 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn the_extended_kit_reports_windows_dma_width_heap_and_vbios() {
+        use crate::kit::{DeviceCap, VbiosCap, WindowCap};
+        let windows: alloc::vec::Vec<WindowCap> = (0..10)
+            .map(|i| WindowCap { cap: 0x40 + i, base: 0xE000_0000 + i * 0x1000, len: 0x1000 })
+            .collect();
+        let kit = Kit {
+            as_cap: 1,
+            service_ep: 2,
+            device: DeviceCap { cap: 3, ecam_id: 0x300, dma_bits: 40 },
+            irqs: alloc::vec::Vec::new(),
+            pool: 5,
+            config: None,
+            windows,
+            vbios: Some(VbiosCap { cap: 0x70, len: 0x1_0000 }),
+            heap_pool: 6,
+            firmware: alloc::vec![crate::kit::FirmwareCap { cap: 9, len: 77, name_word: 5 }],
+        };
+        let c = kit2_into_c(&kit);
+        assert_eq!((c.base.pool_cap, c.heap_pool_cap), (5, 6));
+        assert_eq!(c.dma_bits, 40);
+        assert_eq!((c.vbios_cap, c.vbios_len), (0x70, 0x1_0000));
+        assert_eq!(c.window_count, DRV_WINDOW_MAX as u64, "clamped, never overrun");
+        assert_eq!((c.windows[0].cap, c.windows[7].base), (0x40, 0xE000_7000));
+        assert_eq!((c.firmware_count, c.firmware[0].cap, c.firmware[0].len), (1, 9, 77));
+        let none = kit2_into_c(&Kit { vbios: None, windows: alloc::vec::Vec::new(), ..kit });
+        assert_eq!((none.vbios_cap, none.window_count), (0, 0));
+    }
 
     /// A C-shaped driver written in Rust: the vtable's proof that the
     /// C ABI path drives the same host-tested dispatch. (Edition

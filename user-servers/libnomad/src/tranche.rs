@@ -121,6 +121,17 @@ pub const ROLE_LIB_PINS: u64 = 20;
 /// The kernel's log ring (`BOOT_CAP_LOG`): `handle` = the frame cap
 /// (read-only for the child), `aux` = its page count. srv-log's birthright.
 pub const ROLE_LOG: u64 = 21;
+/// A display adapter's captured video BIOS (srv-dev's boot-time copy of
+/// the option ROM's first image): `handle` = a read-only RAM frame
+/// (`READ | MAP`), `badge` = the image's byte length, `aux` = its page
+/// count. Absent when boot found none (no assigned ROM, failed check).
+pub const ROLE_VBIOS: u64 = 22;
+/// One firmware file of the driver's package (srv-dev stages each file
+/// the signed manifest pins, after checking its SHA-256): `handle` = a
+/// read-only RAM frame (`READ | MAP`), `badge` = the file's byte
+/// length, `aux` = the file name's word (`devabi::dev_name_hash`). One
+/// entry per file, declaration order.
+pub const ROLE_FIRMWARE: u64 = 23;
 
 /// How many entries a tranche page holds (a 4 KiB page: 16-byte
 /// header + 32-byte entries).

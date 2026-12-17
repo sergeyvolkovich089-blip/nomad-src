@@ -104,6 +104,7 @@ parts = [
         "native/srv-acpi/src/backend_nomad.c",
         "native/srv-acpi/src/discover.c",
         "native/srv-acpi/src/fdt.c",
+        "native/srv-acpi/src/gpu.c",
         "native/libnomad-c/src/nm.c",
     ] },
     { flavor = "acpi-vendor", sources = ["../third_party/libdtb/src/*.c", "../third_party/uacpi/source/*.c"] },

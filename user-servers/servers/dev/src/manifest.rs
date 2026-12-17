@@ -149,6 +149,11 @@ pub const LOAD_PURSE_FIXED: u64 = 64;
 /// The specificity penalties (UDI's exact > subsystem > class).
 pub const PENALTY_CLASS24: u32 = 1000;
 pub const PENALTY_SUBCLASS16: u32 = 2000;
+/// A vendor-scoped class rule sits between the exact id and the bare
+/// class: it names whose silicon, so it outranks a rule any vendor's
+/// device would satisfy.
+pub const PENALTY_VENDOR_CLASS24: u32 = 500;
+pub const PENALTY_VENDOR_SUBCLASS16: u32 = 700;
 
 /// The most quiesce steps one manifest declares (a bounded program —
 /// the kill path never runs an unbounded one).
@@ -181,6 +186,12 @@ pub enum MatchRule {
     Class { class_code: u32 },
     /// `<match bus="pci" subclass="cccc"/>` — the 16-bit pair.
     Subclass { class_sub: u16 },
+    /// `<match bus="pci" vendor="vvvv" class="cccccc"/>` — the triple,
+    /// but only from this vendor.
+    VendorClass { vendor: u16, class_code: u32 },
+    /// `<match bus="pci" vendor="vvvv" subclass="cccc"/>` — the pair,
+    /// but only from this vendor (a GPU family without an id list).
+    VendorSubclass { vendor: u16, class_sub: u16 },
 }
 
 impl MatchRule {
@@ -193,6 +204,12 @@ impl MatchRule {
             MatchRule::Platform { .. } => false,
             MatchRule::Class { class_code } => f.class_code == class_code,
             MatchRule::Subclass { class_sub } => (f.class_code >> 8) == class_sub as u32,
+            MatchRule::VendorClass { vendor, class_code } => {
+                f.vendor == vendor && f.class_code == class_code
+            }
+            MatchRule::VendorSubclass { vendor, class_sub } => {
+                f.vendor == vendor && (f.class_code >> 8) == class_sub as u32
+            }
         }
     }
 
@@ -206,6 +223,8 @@ impl MatchRule {
             MatchRule::Exact { .. } | MatchRule::Platform { .. } => 0,
             MatchRule::Class { .. } => PENALTY_CLASS24,
             MatchRule::Subclass { .. } => PENALTY_SUBCLASS16,
+            MatchRule::VendorClass { .. } => PENALTY_VENDOR_CLASS24,
+            MatchRule::VendorSubclass { .. } => PENALTY_VENDOR_SUBCLASS16,
         }
     }
 }
@@ -316,6 +335,14 @@ pub struct Manifest {
     /// `<grant service="timer"/>`: the spawn conveys a sender of SRV.Timer
     /// (`ROLE_SERVICE`, badge `TIMER_SERVICE_BRAND`).
     pub timer: bool,
+    /// `<grant service="reset"/>`: the spawn conveys a sender of Dev's
+    /// door branded with this function's reset brand
+    /// (`devabi::dev_reset_brand`) — the right to ask `DEV_OP_RESET`
+    /// for this device and no other (a GPU driver's recovery lever).
+    pub reset: bool,
+    /// The package's firmware (`<firmware name pin/>`, declaration
+    /// order): staged into frames at spawn, granted as `ROLE_FIRMWARE`.
+    pub firmware: Vec<FirmwareRef>,
     /// `<grant service="dev"/>`: the spawn conveys a sender of Dev's own
     /// catalog door (`ROLE_SERVICE`, badge `DEV_BRAND_SERVICE`) — for a
     /// driver that also provides a class, as drv-usb provides `input`
@@ -350,7 +377,7 @@ pub enum Msi {
 /// log ring), input and display drivers serve through the catalog
 /// (`PROVIDE`/`CLAIM_CLASS`) — their servers' client brands are not a
 /// driver's to hold.
-pub const GRANTABLE: &[&str] = &["dev", "media", "timer"];
+pub const GRANTABLE: &[&str] = &["dev", "media", "timer", "reset"];
 
 /// The manifest's IRQ claims resolved to GSI lines against the baked
 /// routing facts: a `line` claim passes through, a `route` claim
@@ -492,6 +519,8 @@ impl Manifest {
             let mut drain = false;
             let mut memory_pages = 0u32;
             let mut timer = false;
+            let mut reset = false;
+            let mut firmware: Vec<FirmwareRef> = Vec::new();
             let mut catalog = false;
             let mut msi = Msi::Unstated;
             for child in doc.children(driver)? {
@@ -583,12 +612,23 @@ impl Manifest {
                         }
                         quiesce.push(parse_quiesce(&doc, child)?);
                     }
+                    "firmware" => {
+                        if firmware.len() >= FIRMWARE_MAX {
+                            return Err(ParseError("too many firmware files"));
+                        }
+                        let fw = parse_firmware(&doc, child)?;
+                        if firmware.iter().any(|f| f.name == fw.name) {
+                            return Err(ParseError("duplicate firmware name"));
+                        }
+                        firmware.push(fw);
+                    }
                     "grant" => {
                         check_keys(&doc, child, &["service"])?;
                         let flag = match doc.attr(child, "service")? {
                             b"dev" => &mut catalog,
                             b"media" => &mut media,
                             b"timer" => &mut timer,
+                            b"reset" => &mut reset,
                             _ => return Err(ParseError("grant names an unknown service")),
                         };
                         if *flag {
@@ -635,6 +675,8 @@ impl Manifest {
                 autostart,
                 drain,
                 timer,
+                reset,
+                firmware,
                 catalog,
                 msi,
             })
@@ -683,6 +725,7 @@ fn parse_serving_class(value: &[u8]) -> Result<u32, ParseError> {
         b"rtc" => Ok(devabi::DEV_CLASS_RTC),
         b"power" => Ok(devabi::DEV_CLASS_POWER),
         b"input" => Ok(devabi::DEV_CLASS_INPUT),
+        b"display" => Ok(devabi::DEV_CLASS_DISPLAY),
         _ => Err(ParseError("unknown serving class")),
     }
 }
@@ -704,7 +747,7 @@ fn check_keys(doc: &Xml, node: usize, known: &[&str]) -> Result<(), ParseError> 
 /// are errors — a rule that matches nothing or everything by typo is
 /// worse than no rule).
 fn parse_match(doc: &Xml, element: usize) -> Result<MatchRule, ParseError> {
-    check_keys(doc, element, &["bus", "id", "class", "subclass", "hid"])?;
+    check_keys(doc, element, &["bus", "id", "vendor", "class", "subclass", "hid"])?;
     let bus = doc.attr(element, "bus")?;
     if bus == b"platform" {
         check_keys(doc, element, &["bus", "hid"])?;
@@ -719,7 +762,23 @@ fn parse_match(doc: &Xml, element: usize) -> Result<MatchRule, ParseError> {
     let id = doc.attr_opt(element, "id")?;
     let class = doc.attr_opt(element, "class")?;
     let subclass = doc.attr_opt(element, "subclass")?;
+    let vendor = match doc.attr_opt(element, "vendor")? {
+        Some(v) => Some(parse_hex(v, 4, 4, 0xFFFF)? as u16),
+        None => None,
+    };
+    if vendor.is_some() && id.is_some() {
+        return Err(ParseError("an exact id already names its vendor"));
+    }
     match (id, class, subclass) {
+        (None, Some(class), None) if vendor.is_some() => Ok(MatchRule::VendorClass {
+            vendor: vendor.unwrap(),
+            class_code: parse_hex(class, 6, 6, 0xFF_FFFF)?,
+        }),
+        (None, None, Some(subclass)) if vendor.is_some() => Ok(MatchRule::VendorSubclass {
+            vendor: vendor.unwrap(),
+            class_sub: parse_hex(subclass, 4, 4, 0xFFFF)? as u16,
+        }),
+        (None, None, None) if vendor.is_some() => Err(ParseError("vendor wants a class or subclass")),
         (Some(id), None, None) => {
             let Some(colon) = id.iter().position(|&b| b == b':') else {
                 return Err(ParseError("exact rule has no ':'"));
@@ -1060,6 +1119,62 @@ fn parse_name(value: &[u8]) -> Result<String, ParseError> {
     Ok(String::from_utf8_lossy(value).into_owned())
 }
 
+/// The most firmware files one driver package declares.
+pub const FIRMWARE_MAX: usize = 24;
+/// The longest firmware file name (`[A-Za-z0-9._-]`).
+pub const FIRMWARE_NAME_MAX: usize = 47;
+/// The largest single firmware file Dev will stage (GPU microcode runs
+/// to a few hundred KiB; a bigger file is a mistake, not a blob).
+pub const FIRMWARE_FILE_MAX: u64 = 8 << 20;
+
+/// One firmware file of a driver package (`<firmware name pin/>`): the
+/// file's name in the package and the **content address** the signed
+/// manifest vouches for. The manifest's signature covers the pins, so
+/// a file is trusted exactly when it hashes to its pin — the package
+/// directory needs no signatures of its own (the app manifest's
+/// `<lib pin>` rule, for microcode).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirmwareRef {
+    pub name: String,
+    pub pin: [u8; 32],
+}
+
+impl FirmwareRef {
+    /// The word the driver finds its file by in the tranche
+    /// (`devabi::dev_name_hash` of the name).
+    pub fn name_word(&self) -> u64 {
+        devabi::dev_name_hash(self.name.as_bytes())
+    }
+}
+
+/// Where a driver package keeps its firmware: next to the images, a
+/// directory named after the driver (`/system/drv/<name>.fw/`) — the
+/// package is the driver's own, the way a Windows driver package
+/// carries its microcode, and the place is the system's word.
+pub fn firmware_dir(driver_name: &str) -> String {
+    alloc::format!("{DRIVER_DIR}/{driver_name}.fw")
+}
+
+fn parse_firmware(doc: &Xml, element: usize) -> Result<FirmwareRef, ParseError> {
+    check_keys(doc, element, &["name", "pin"])?;
+    let name = doc.attr(element, "name")?;
+    if name.is_empty()
+        || name.len() > FIRMWARE_NAME_MAX
+        || name[0] == b'.'
+        || !name.iter().all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+    {
+        return Err(ParseError("bad firmware name"));
+    }
+    let hex = parse_sha256(doc.attr(element, "pin")?)?;
+    let mut pin = [0u8; 32];
+    for (i, byte) in pin.iter_mut().enumerate() {
+        let hi = hex_val(hex.as_bytes()[2 * i]).ok_or(ParseError("sha256 has a bad digit"))?;
+        let lo = hex_val(hex.as_bytes()[2 * i + 1]).ok_or(ParseError("sha256 has a bad digit"))?;
+        *byte = (hi * 16 + lo) as u8;
+    }
+    Ok(FirmwareRef { name: String::from_utf8_lossy(name).into_owned(), pin })
+}
+
 /// Where every driver image lives. A sidecar names the file alone: the
 /// place is the system's word, so no sidecar can point the manager at
 /// an image outside of it.
@@ -1335,6 +1450,42 @@ mod tests {
             r#"class="10ee:0001" version="70000""#,
         ] {
             let text = alloc::format!("<driver name=\"x\" exec=\"x\" {bad}><match bus=\"pci\" id=\"1af4:1001\"/></driver>");
+            assert!(parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn vendor_scoped_class_rules_claim_one_vendors_display_adapters() {
+        let navi = FunctionInfo {
+            vendor: 0x1002,
+            device_id: 0x731F,
+            class_code: 0x03_00_00,
+            ..virtio_blk()
+        };
+        let nvidia = FunctionInfo { vendor: 0x10DE, ..navi };
+        let by_class = parse(
+            "<driver name=\"amdgpu\" exec=\"a.elf\" class=\"display\"><match bus=\"pci\" vendor=\"1002\" class=\"030000\"/></driver>",
+        )
+        .unwrap();
+        assert_eq!(by_class.serving_class, devabi::DEV_CLASS_DISPLAY);
+        assert_eq!(by_class.effective_rank(&navi), Some(by_class.rank + PENALTY_VENDOR_CLASS24));
+        assert_eq!(by_class.effective_rank(&nvidia), None, "another vendor's GPU is not claimed");
+        let by_sub = parse(
+            "<driver name=\"amdgpu\" exec=\"a.elf\"><match bus=\"pci\" vendor=\"1002\" subclass=\"0300\"/></driver>",
+        )
+        .unwrap();
+        assert_eq!(by_sub.effective_rank(&navi), Some(by_sub.rank + PENALTY_VENDOR_SUBCLASS16));
+        assert_eq!(by_sub.effective_rank(&nvidia), None);
+        // Exact < vendor class < vendor subclass < class < subclass.
+        assert!(PENALTY_VENDOR_CLASS24 < PENALTY_VENDOR_SUBCLASS16);
+        assert!(PENALTY_VENDOR_SUBCLASS16 < PENALTY_CLASS24);
+        for bad in [
+            r#"vendor="1002""#,
+            r#"vendor="1002" id="1002:731f""#,
+            r#"vendor="102" class="030000""#,
+            r#"vendor="1002" class="0300""#,
+        ] {
+            let text = alloc::format!("<driver name=\"x\" exec=\"x\"><match bus=\"pci\" {bad}/></driver>");
             assert!(parse(&text).is_err(), "{bad}");
         }
     }
@@ -1807,6 +1958,44 @@ mod tests {
         assert!(Manifest::parse(base("<drain ms=\"5\"/>").as_bytes()).is_err());
     }
 
+
+    #[test]
+    fn firmware_is_declared_with_content_pins_in_the_package() {
+        let pin = "a".repeat(64);
+        let text = alloc::format!(
+            "<driver name=\"amdgpu-nv\" exec=\"amdgpu-nv.elf\"><match bus=\"pci\" id=\"1002:731f\"/>\
+             <firmware name=\"navi10_sos.bin\" pin=\"{pin}\"/><firmware name=\"navi10_ta.bin\" pin=\"{pin}\"/></driver>"
+        );
+        let m = Manifest::parse(text.as_bytes()).unwrap();
+        assert_eq!(m.firmware.len(), 2);
+        assert_eq!(m.firmware[0].name, "navi10_sos.bin");
+        assert_eq!(m.firmware[0].pin, [0xAA; 32]);
+        assert_ne!(m.firmware[0].name_word(), m.firmware[1].name_word());
+        assert_eq!(firmware_dir(&m.name), "/system/drv/amdgpu-nv.fw");
+        for bad in [
+            alloc::format!("<firmware name=\"a.bin\" pin=\"{}\"/>", "a".repeat(63)),
+            alloc::format!("<firmware name=\".hidden\" pin=\"{pin}\"/>"),
+            alloc::format!("<firmware name=\"../x\" pin=\"{pin}\"/>"),
+            alloc::format!("<firmware name=\"a.bin\" pin=\"{}\"/>", "A".repeat(64)),
+            alloc::format!("<firmware name=\"a.bin\" pin=\"{pin}\"/><firmware name=\"a.bin\" pin=\"{pin}\"/>"),
+            alloc::format!("<firmware name=\"a.bin\"/>"),
+        ] {
+            let text = alloc::format!(
+                "<driver name=\"d\" exec=\"d.elf\"><match bus=\"pci\" id=\"1:1\"/>{bad}</driver>"
+            );
+            assert!(Manifest::parse(text.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_reset_door_is_a_grantable_service() {
+        let m = Manifest::parse(
+            b"<driver name=\"d\" exec=\"d.elf\"><match bus=\"pci\" id=\"1002:731f\"/><grant service=\"reset\"/></driver>",
+        )
+        .unwrap();
+        assert!(m.reset && !m.timer && !m.catalog);
+        assert!(GRANTABLE.contains(&"reset"));
+    }
 
     #[test]
     fn the_timer_is_a_grantable_service() {

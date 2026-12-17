@@ -23,12 +23,12 @@ use devabi::{
     DEV_BRAND_DEATH, DEV_E_BAD_DEVICE, DEV_E_BAD_HANDLE, DEV_E_BAD_MANIFEST, DEV_E_BAD_OPCODE,
     DEV_E_CLASS, DEV_E_IO, DEV_E_LIMIT, DEV_E_NO_DRIVER, DEV_E_NO_MEMORY, DEV_E_REFUSED, DEV_E_SPAWN,
     DEV_ENUM_MAGIC, DEV_ENUM_MAX, DEV_ENUM_VERSION, DEV_EVENTS_MAGIC, DEV_EVENTS_VERSION,
-    DEV_EVT_ARRIVED, DEV_EVT_DEATH, DEV_EVT_DEPARTED, DEV_EVT_DIED_RESTARTABLE,
+    DEV_EVT_ARRIVED, DEV_EVT_DEATH, DEV_EVT_DEPARTED, DEV_EVT_DIED_DECLINED, DEV_EVT_DIED_RESTARTABLE,
     DEV_EVT_DIED_WENT_DEAD, DEV_EVT_RELEASE, DEV_EVT_RESPAWN, DEV_EVT_WATCH_FAILED,
     DEV_EVT_WATCH_REFUSED, DEV_OK, DEV_OP_CLAIM, DEV_OP_CLAIM_CLASS, DEV_OP_ENUM, DEV_OP_EVENTS,
     DEV_OP_LOAD, DEV_OP_RELEASE, DEV_OP_SUBSCRIBE, DEV_STATE_DEAD, DEV_STATE_PRESENT,
     DEV_STATE_RUNNING, DEV_SUB_MAX, PCI_STOP_NA, VOID_CAP, DEV_CLASS_NONE, DEV_E_NO_INSTANCE,
-    DEV_OP_PLATFORM, DEV_OP_PROVIDE, DEV_PROVIDER_BIT,
+    DEV_OP_PLATFORM, DEV_OP_PROVIDE, DEV_OP_RESET, DEV_PROVIDER_BIT, DEV_E_UNSUPPORTED,
 };
 use sha2::{Digest, Sha256};
 
@@ -213,6 +213,54 @@ fn covering_windows(
 /// borrow (the registry's manifest, the registry's BAR spans), the
 /// covering windows ride the stack: a spawn — and the supervision
 /// respawn that rides the death branch — allocates nothing.
+/// Stages the package's firmware (`<firmware name pin/>`): each file
+/// the signed manifest pins is read from the driver's package
+/// directory into a RAM frame Dev keeps, and kept only when its
+/// SHA-256 is the pin — the content address is the whole trust, the
+/// directory needs no signatures. A file already staged under the same
+/// pin (a respawn, or another driver's identical blob) costs nothing.
+///
+/// A missing file is skipped and logged (the driver finds its entry
+/// absent and declines its probe — a package may ship every ASIC's
+/// files and a machine hold only some); a file whose bytes are not its
+/// pin refuses the spawn (`REFUSED`: the package was tampered with), as
+/// does any I/O failure.
+fn stage_firmware<C: CallTransport, K: KernelSeam>(
+    fs: &mut FsClient<C, K>,
+    fs_cap: u64,
+    manifest: &Manifest,
+) -> Result<(), u64> {
+    if manifest.firmware.is_empty() {
+        return Ok(());
+    }
+    let dir = crate::manifest::firmware_dir(&manifest.name);
+    for file in &manifest.firmware {
+        if crate::transport::firmware_book::get(&file.pin).is_some() {
+            continue;
+        }
+        let path = alloc::format!("{dir}/{}", file.name);
+        match fs.load_into_frame(fs_cap, &path, crate::manifest::FIRMWARE_FILE_MAX) {
+            Ok((frame, len, digest)) if digest == file.pin => {
+                if !crate::transport::firmware_book::install(file.pin, frame, len) {
+                    fs.kernel.cap_drop(frame);
+                    spawn_stage_line(b"dev: firmware book full.........");
+                }
+            }
+            Ok((frame, _, _)) => {
+                fs.kernel.cap_drop(frame);
+                spawn_stage_line(b"dev: firmware pin mismatch......");
+                return Err(DEV_E_REFUSED);
+            }
+            Err(FsError::NotFound) => spawn_stage_line(b"dev: firmware file absent......."),
+            Err(_) => {
+                spawn_stage_line(b"dev: firmware read failed.......");
+                return Err(DEV_E_IO);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn open_verified_image<C: CallTransport, K: KernelSeam>(
     fs: &mut FsClient<C, K>,
     fs_cap: u64,
@@ -293,6 +341,18 @@ fn spawn_driver_via<C: CallTransport, K: KernelSeam>(
 ) -> Result<crate::spawn::SpawnedDriver, u64> {
     let fs_cap = auth.fs_cap.unwrap_or(0);
     let (handle, image_bytes) = open_verified_image(fs, fs_cap, manifest)?;
+    if let Err(code) = stage_firmware(fs, fs_cap, manifest) {
+        let _ = fs.close(fs_cap, handle);
+        return Err(code);
+    }
+    // An adapter with no ROM image of its own may have one in the VFCT.
+    crate::vbios::stage_from_vfct(
+        &mut fs.kernel,
+        auth.proc_cap,
+        auth.pool_cap,
+        crate::vbios::VBIOS_STAGE_WINDOW,
+        function,
+    );
     let (irqs, irq_live) = match crate::manifest::resolved_lines(
         manifest,
         function.ecam_id(),
@@ -529,6 +589,9 @@ pub struct Dev<C: CallTransport, K: KernelSeam> {
     /// that claimed the device may release it; nobody else. Empty —
     /// the claimers-only door.
     pub release_brands: Vec<u64>,
+    /// The `DEV_OP_RESET` executor (the config window and clock); none —
+    /// the op answers `UNSUPPORTED`.
+    pub reset_port: Option<Box<dyn crate::reset::ResetPort>>,
     /// The machine's baked IRQ routing facts (`dev.route.N`, the
     /// loader's config data): the function's INTx pin → GSI. The
     /// manifest's portable `<irq route="inta"/>` claims resolve against
@@ -624,6 +687,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             driver_key: None,
             claim_brands: Vec::new(),
             release_brands: Vec::new(),
+            reset_port: None,
             table_window: TABLE_WINDOW,
             table_frame: None,
             quiesce_window: QUIESCE_WINDOW,
@@ -1038,12 +1102,19 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             DEV_OP_PROVIDE => self.provide(tag, req.key, req.aux, req.fs_cap, brand),
             devabi::DEV_OP_DESCRIBE => self.describe(tag, req.key, req.aux, brand),
             DEV_OP_RELEASE => self.release(tag, req.key, brand),
+            DEV_OP_RESET => self.reset(tag, req.key, req.aux, brand),
             DEV_OP_LOAD => self.load_manifest(tag, req.fs_cap, req.key, req.aux, brand),
             DEV_OP_EVENTS => self.events(tag, req.key),
             devabi::DEV_OP_TREE => self.tree(tag),
             DEV_OP_SUBSCRIBE => self.subscribe(tag, req.fs_cap, brand),
             DEV_OP_PLATFORM => {
-                let reply = self.platform_table(tag, req.fs_cap, brand);
+                // key 0: the device table; key 1: the firmware's VFCT
+                // (`aux` = its byte length, the frame holds the pages).
+                let reply = if req.key == 1 {
+                    self.vfct_table(tag, req.fs_cap, req.aux, brand)
+                } else {
+                    self.platform_table(tag, req.fs_cap, brand)
+                };
                 self.drop_cap(req.fs_cap);
                 reply
             }
@@ -2044,6 +2115,33 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         Reply { tag, status: DEV_OK, result0: new, result1: 0, out_cap: VOID_CAP }
     }
 
+    /// Keeps a private copy of the firmware's VFCT table (the source of
+    /// video BIOS images for adapters with no ROM). Same door as the
+    /// device table; the frame is srv-acpi's, read here once.
+    fn vfct_table(&mut self, tag: u64, frame: u64, len: u64, brand: u64) -> Reply {
+        if brand != devabi::DEV_BRAND_PLATFORM {
+            return self.log_refuse(tag, "door", DEV_E_REFUSED);
+        }
+        let len = len as usize;
+        if len < 64 || len > crate::vbios::VFCT_MAX {
+            return Reply::err(tag, DEV_E_BAD_MANIFEST);
+        }
+        let pages = len.div_ceil(4096) as u64;
+        let (proc, window) = (self.auth.proc_cap, self.platform_window);
+        if self.fs.kernel.map(proc, window, pages, map_flags::READ, frame).is_err() {
+            return Reply::err(tag, DEV_E_IO);
+        }
+        let mut table = alloc::vec![0u8; len];
+        for (i, byte) in table.iter_mut().enumerate() {
+            // SAFETY: the frame maps `pages` pages >= len; volatile as
+            // the sender may be writing.
+            *byte = unsafe { core::ptr::read_volatile((window as *const u8).add(i)) };
+        }
+        let _ = self.fs.kernel.unmap(proc, window, pages);
+        crate::vbios::vfct_book::set(table);
+        Reply { tag, status: DEV_OK, result0: len as u64, result1: 0, out_cap: VOID_CAP }
+    }
+
     /// Platform device `idx`'s resources, claimed by now.
     fn platform_resources(&mut self, idx: usize) -> Result<Vec<PlatResource>, u64> {
         for r in &mut self.registry.platform_devices[idx].resources {
@@ -2135,6 +2233,34 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// dead device is Init's to clear. The claimer's authority ends
     /// with the release itself — a second release by the former
     /// owner hears the door, not the idempotent answer.
+    /// `DEV_OP_RESET`: the door is the reset brand — its low bits name
+    /// the one function the holder drives, and only that one may be
+    /// named. Only a running device is reset (an idle one has no
+    /// driver to ask for it), and the reply waits for the reset.
+    fn reset(&mut self, tag: u64, device_id: u64, mode_word: u64, brand: u64) -> Reply {
+        if devabi::dev_reset_target(brand) != Some(device_id) {
+            return self.log_refuse(tag, "reset", DEV_E_REFUSED);
+        }
+        let Some(idx) = self.registry.device_index(device_id) else {
+            return Reply::err(tag, DEV_E_BAD_DEVICE);
+        };
+        if self.registry.devices[idx].state != DevState::Running {
+            return self.log_refuse(tag, "reset", DEV_E_REFUSED);
+        }
+        let Some(mode) = crate::reset::ResetMode::from_word(mode_word) else {
+            return Reply::err(tag, DEV_E_UNSUPPORTED);
+        };
+        let info = self.registry.devices[idx].info;
+        let Some(port) = self.reset_port.as_mut() else {
+            return Reply::err(tag, DEV_E_UNSUPPORTED);
+        };
+        match port.reset(&info, mode) {
+            Ok(()) => Reply::released(tag),
+            Err(crate::reset::ResetError::Unsupported) => Reply::err(tag, DEV_E_UNSUPPORTED),
+            Err(crate::reset::ResetError::NoReturn) => Reply::err(tag, DEV_E_IO),
+        }
+    }
+
     fn release(&mut self, tag: u64, device_id: u64, brand: u64) -> Reply {
         if device_id & nomad::boot::DEVID_PLATFORM != 0 {
             let Some(idx) = self.registry.platform_index(device_id) else {
@@ -2366,6 +2492,13 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// the dead task named). Returns the registry's verdict —
     /// restartable or past the budget.
     pub fn note_driver_death(&mut self, device_id: u64) -> DeathOutcome {
+        self.note_driver_exit(device_id, false)
+    }
+
+    /// [`note_driver_death`] with the exit word's verdict: `declined`
+    /// (a clean `DRV_EXIT_PROBE_DECLINED`) spends no budget and moves
+    /// on to the device's next manifest.
+    pub fn note_driver_exit(&mut self, device_id: u64, declined: bool) -> DeathOutcome {
         // The dead task's id — read before the verdict clears the
         // record (the ledger names what died).
         let mut task_id = 0;
@@ -2393,8 +2526,13 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         // The strike's clock word (no timer — the timeless budget,
         // the strikes never decay; the ledger still names everything).
         let now = self.now_ns().unwrap_or(0);
-        let outcome = self.registry.note_death_at(device_id, now);
+        let outcome = if declined {
+            self.registry.note_decline(device_id, now)
+        } else {
+            self.registry.note_death_at(device_id, now)
+        };
         let verdict = match outcome {
+            DeathOutcome::Declined => DEV_EVT_DIED_DECLINED,
             DeathOutcome::Restartable => DEV_EVT_DIED_RESTARTABLE,
             DeathOutcome::WentDead => DEV_EVT_DIED_WENT_DEAD,
             DeathOutcome::Unknown => return outcome, // no device, no event
@@ -2477,9 +2615,21 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// `max_failures` deaths ever restart, the strike that exhausts
     /// it answers [`DeathOutcome::WentDead`] and never re-spawns.
     pub fn on_death_notification(&mut self, task_id: u64) -> DeathOutcome {
+        self.on_exit_notification(task_id, false)
+    }
+
+    /// [`on_death_notification`] knowing whether the exit was the
+    /// driver's own `DRV_EXIT_PROBE_DECLINED`. A decline respawns too —
+    /// the matchers now skip the decliner, so the pipeline starts the
+    /// next manifest by rank, or refuses `DEV_E_NO_DRIVER` and the
+    /// device stays unserved (the boot framebuffer keeps the screen).
+    pub fn on_exit_notification(&mut self, task_id: u64, declined: bool) -> DeathOutcome {
         let device_id = self.registry.device_of_task(task_id);
-        let outcome = self.note_task_death(task_id);
-        if outcome == DeathOutcome::Restartable {
+        let outcome = match device_id {
+            Some(device_id) => self.note_driver_exit(device_id, declined),
+            None => DeathOutcome::Unknown,
+        };
+        if matches!(outcome, DeathOutcome::Restartable | DeathOutcome::Declined) {
             if let Some(device_id) = device_id {
                 let _ = self.respawn(device_id);
             }
@@ -3015,6 +3165,37 @@ mod tests {
             1,
         );
         assert_eq!(r.status, DEV_OK);
+    }
+
+    #[test]
+    fn a_declined_probe_spends_no_budget_and_never_loops() {
+        let (_world, mut dev) = dev_server();
+        script_spawn(&mut dev);
+        let r = dev.serve(
+            Request { opcode: DEV_OP_CLAIM, tag: 1, key: VBLK, aux: 0, fs_cap: VOID_CAP },
+            1,
+        );
+        assert_eq!(r.status, DEV_OK);
+        // The only manifest declines: no strike, the device stays
+        // Present (behind the boot framebuffer, in the GPU's case), and
+        // nothing is respawned — the decliner is excluded, not retried.
+        assert_eq!(dev.on_exit_notification(7, true), DeathOutcome::Declined);
+        let idx = dev.registry.device_index(VBLK).unwrap();
+        assert_eq!(dev.registry.devices[idx].failures, 0);
+        assert_eq!(dev.registry.devices[idx].state, DevState::Present);
+        assert_eq!(dev.registry.best_match(idx), None, "the decliner is skipped");
+        let lifts = dev
+            .fs
+            .kernel
+            .calls
+            .iter()
+            .filter(|k| matches!(k, KCall::TaskStart { .. }))
+            .count();
+        assert_eq!(lifts, 1, "no respawn of a driver that said no");
+        let death = dev.events.since(0).next().unwrap();
+        assert_eq!((death.kind, death.verdict), (DEV_EVT_DEATH, DEV_EVT_DIED_DECLINED));
+        // A plain death of the same driver would have been a strike.
+        assert_eq!(dev.on_exit_notification(99, true), DeathOutcome::Unknown);
     }
 
     #[test]
@@ -3605,6 +3786,99 @@ mod tests {
             1,
         );
         assert_eq!(r.status, DEV_E_NO_DRIVER);
+    }
+
+    struct ScriptedReset {
+        calls: alloc::rc::Rc<core::cell::RefCell<alloc::vec::Vec<crate::reset::ResetMode>>>,
+        answer: Result<(), crate::reset::ResetError>,
+    }
+    impl crate::reset::ResetPort for ScriptedReset {
+        fn reset(
+            &mut self,
+            _info: &crate::pci::FunctionInfo,
+            mode: crate::reset::ResetMode,
+        ) -> Result<(), crate::reset::ResetError> {
+            self.calls.borrow_mut().push(mode);
+            self.answer
+        }
+    }
+
+    #[test]
+    fn firmware_is_staged_once_by_pin_and_a_wrong_file_refuses_the_spawn() {
+        use sha2::Digest as _;
+        crate::transport::firmware_book::clear();
+        // The file the fake FS "streams": four zero bytes (the host
+        // window the reads land in is zeroed memory).
+        let window: &'static mut [u8] = alloc::vec![0u8; 5 * 4096].leak();
+        let digest: [u8; 32] = sha2::Sha256::digest([0u8; 4]).into();
+        let manifest = |pin: [u8; 32]| {
+            let mut m = Manifest::parse(
+                b"<driver name=\"gpu\" exec=\"gpu.elf\"><match bus=\"pci\" id=\"1002:731f\"/></driver>",
+            )
+            .unwrap();
+            m.firmware.push(crate::manifest::FirmwareRef { name: "a.bin".into(), pin });
+            m
+        };
+        let script = |fs: &mut FsClient<FakeCalls, FakeKernel>| {
+            fs.set_window(window.as_ptr() as u64);
+            fs.calls.reply(fs::FS_OK, 5, 4, VOID_CAP); // OPEN: handle 5, 4 bytes
+            fs.calls.reply(fs::FS_OK, 4, 0, VOID_CAP); // READ: 4 bytes
+            fs.calls.reply(fs::FS_OK, 0, 0, VOID_CAP); // CLOSE
+        };
+        let mut client = FsClient::new(FakeCalls::new(), FakeKernel::new(), PROC, OWN_POOL);
+        script(&mut client);
+        assert_eq!(stage_firmware(&mut client, 11, &manifest(digest)), Ok(()));
+        let staged = crate::transport::firmware_book::get(&digest).expect("staged by its pin");
+        assert_eq!(staged.len, 4);
+        // The second spawn finds it staged: no FS dialogue at all.
+        let before = client.calls.calls.len();
+        assert_eq!(stage_firmware(&mut client, 11, &manifest(digest)), Ok(()));
+        assert_eq!(client.calls.calls.len(), before, "a staged pin is never re-read");
+        // A file that is not its pin refuses and stages nothing.
+        let wrong = [0x11u8; 32];
+        script(&mut client);
+        assert_eq!(stage_firmware(&mut client, 11, &manifest(wrong)), Err(DEV_E_REFUSED));
+        assert!(crate::transport::firmware_book::get(&wrong).is_none());
+        // A missing file is skipped, not fatal.
+        let absent = [0x22u8; 32];
+        client.calls.reply(fs::FS_E_NOT_FOUND, 0, 0, VOID_CAP);
+        assert_eq!(stage_firmware(&mut client, 11, &manifest(absent)), Ok(()));
+        assert!(crate::transport::firmware_book::get(&absent).is_none());
+    }
+
+    #[test]
+    fn reset_is_a_per_device_door_for_a_running_driver() {
+        let (_world, mut dev) = dev_server();
+        script_spawn(&mut dev);
+        let calls = alloc::rc::Rc::new(core::cell::RefCell::new(alloc::vec::Vec::new()));
+        dev.reset_port = Some(Box::new(ScriptedReset { calls: calls.clone(), answer: Ok(()) }));
+        let req = |key, aux| Request { opcode: DEV_OP_RESET, tag: 9, key, aux, fs_cap: VOID_CAP };
+        // Not running yet: refused, nothing executed.
+        let mine = devabi::dev_reset_brand(VBLK);
+        assert_eq!(dev.serve(req(VBLK, devabi::DEV_RESET_FLR), mine).status, DEV_E_REFUSED);
+        dev.serve(
+            Request { opcode: DEV_OP_CLAIM, tag: 1, key: VBLK, aux: 0, fs_cap: VOID_CAP },
+            1,
+        );
+        // The brand names the function: another brand, or another
+        // device id under mine, never reaches the port.
+        assert_eq!(dev.serve(req(VBLK, devabi::DEV_RESET_FLR), 1).status, DEV_E_REFUSED);
+        assert_eq!(dev.serve(req(VBLK + 1, devabi::DEV_RESET_FLR), mine).status, DEV_E_REFUSED);
+        assert!(calls.borrow().is_empty());
+        // The right brand, a known mode.
+        assert_eq!(dev.serve(req(VBLK, devabi::DEV_RESET_BUS), mine).status, DEV_OK);
+        assert_eq!(*calls.borrow(), alloc::vec![crate::reset::ResetMode::BusReset]);
+        // An unknown mode is refused before the port.
+        assert_eq!(dev.serve(req(VBLK, 77), mine).status, DEV_E_UNSUPPORTED);
+        assert_eq!(calls.borrow().len(), 1);
+        // The port's own verdicts map onto the wire.
+        dev.reset_port = Some(Box::new(ScriptedReset {
+            calls: calls.clone(),
+            answer: Err(crate::reset::ResetError::NoReturn),
+        }));
+        assert_eq!(dev.serve(req(VBLK, devabi::DEV_RESET_FLR), mine).status, DEV_E_IO);
+        dev.reset_port = None;
+        assert_eq!(dev.serve(req(VBLK, devabi::DEV_RESET_FLR), mine).status, DEV_E_UNSUPPORTED);
     }
 
     #[test]

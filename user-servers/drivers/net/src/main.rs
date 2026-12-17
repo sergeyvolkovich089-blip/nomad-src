@@ -394,7 +394,11 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
             nomad::SysResult::Err(_) => exit(4),
         },
     };
-    if let nomad::SysResult::Err(_) = nomad::dma::dma_attach_kind(device_cap, device_kind) {
+    if let nomad::SysResult::Err(_) = nomad::dma::dma_attach_bits(
+        device_cap,
+        device_kind,
+        tranche.first(nomad::tranche::ROLE_DEVICE).map_or(0, |e| e.aux as u8),
+    ) {
         exit(4);
     }
     let sys = RealContigSys::new(pool_entry.handle, as_cap, device_cap.0 as u64, device_kind);

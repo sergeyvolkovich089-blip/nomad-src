@@ -24,6 +24,8 @@ extern "C" {
 #define NM_ROLE_SERVICE 8
 #define NM_ROLE_DISPLAY 17
 #define NM_ROLE_LOG 21 /* the kernel log ring: handle = frame, aux = pages */
+#define NM_ROLE_FIRMWARE 23 /* driver package firmware file: handle = RO frame, badge = bytes, aux = name word */
+#define NM_ROLE_VBIOS 22 /* display adapter video BIOS: handle = RO frame, badge = bytes, aux = pages */
 
 struct nm_entry {
     uint64_t kind, handle, badge, aux;
@@ -182,6 +184,17 @@ int64_t nm_pm_call_caps(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t ar
 #define NM_PM_WAIT_STOPPED UINT64_C(16)
 #define NM_PM_STATE_STOPPED (UINT64_C(1) << 59)
 #define NM_PM_STATE_CONTINUED (UINT64_C(1) << 58)
+/* v11 (abi/permabi, proto/pipe.nidl): pipes srv-exec owns. CREATE
+ * answers (id, the frame's cap); PASS names an end the next launch hands
+ * on (its fd row: plane NM_PM_PLANE_PIPE, handle id << 2 | end); CLOSE
+ * gives ends up. */
+#define NM_PM_OP_PIPE_CREATE UINT64_C(23)
+#define NM_PM_OP_PIPE_CAPS UINT64_C(24)
+#define NM_PM_OP_PIPE_CLOSE UINT64_C(25)
+#define NM_PM_OP_PIPE_PASS UINT64_C(26)
+#define NM_PM_PIPE_READ UINT64_C(1)
+#define NM_PM_PIPE_WRITE UINT64_C(2)
+#define NM_PM_PLANE_PIPE 5
 
 /* --- srv-input seat0 ---------------------------------------------------- */
 
@@ -296,6 +309,7 @@ int64_t nm_media_call(struct nm_session *s, uint64_t op, uint64_t a, uint64_t b,
 #define NM_DEV_CLASS_RTC 4
 #define NM_DEV_CLASS_POWER 5
 #define NM_DEV_CLASS_INPUT 6
+#define NM_DEV_CLASS_DISPLAY 7
 
 struct nm_dev_tree_header {
     uint64_t magic, version, count, total;

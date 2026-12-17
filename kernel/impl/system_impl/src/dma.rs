@@ -611,7 +611,25 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
         crate::trace_point("attach: арена");
         let (base, len) = dma.bridge.iova_window();
-        let mut arena = IovaArena::new(base.as_usize() as u64, len as u64);
+        // args[2] = the device's DMA address width in bits (`0` or 64 —
+        // the backend's whole window). A device that cannot drive more
+        // address lines than that (Polaris: 40) must never be handed an
+        // IOVA beyond them: the arena is clamped, not trusted to the
+        // driver's own bookkeeping.
+        let mut len = len as u64;
+        match args[2] {
+            0 | 64 => {}
+            bits @ 16..=63 => {
+                let end = 1u64 << bits;
+                let base = base.as_usize() as u64;
+                if base >= end {
+                    return Err(SysError::BadArgument);
+                }
+                len = len.min(end - base);
+            }
+            _ => return Err(SysError::BadArgument),
+        }
+        let mut arena = IovaArena::new(base.as_usize() as u64, len);
         for (reserved_base, reserved_len) in dma.bridge.reserved_ranges(rec.device_id) {
             arena.reserve(reserved_base, reserved_len)
                 .map_err(|e| SysError::Dma(iommu_code(e)))?;
@@ -1545,6 +1563,34 @@ mod tests {
             .with_process(c.pid, |p| p.owned_object_ids::<DeviceKObj>())
             .unwrap()[0];
         assert!(c.dma.devices.get(dev_obj).is_some());
+    }
+
+    #[test]
+    fn dma_attach_clamps_the_arena_to_the_devices_address_width() {
+        let c = dma_setup();
+        let dev = c.ok(
+            abi::SYS_DEVICE_REGISTER,
+            [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0],
+        );
+        // A width the window's base already exceeds, and nonsense
+        // widths, are refused rather than silently widened.
+        for bits in [8usize, 20, 65, 1000] {
+            assert_eq!(
+                c.err(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, bits, 0, 0, 0]),
+                crate::syserr::code::BAD_ARGUMENT,
+                "{bits}"
+            );
+        }
+        // 24 bits: the window shrinks to 16 MiB - 1 MiB; every mapped
+        // IOVA lands below the device's reach.
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 24, 0, 0, 0]);
+        let fr = c.seed_frame();
+        let map = c.ok(
+            abi::SYS_DMA_MAP,
+            [dev, abi::CAP_KIND_OWNED, fr, abi::CAP_KIND_OWNED, RW, 0],
+        );
+        let iova = c.ok(abi::SYS_DMA_ADDRESS, [map, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert!((iova as u64) < 1 << 24, "IOVA {iova:#x} within 24 bits");
     }
 
     #[test]

@@ -219,7 +219,7 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
 
     // srv-dev registered the function and conveyed its device reference.
     let device = nomad::cap::CapHandle(kit.device.cap as usize);
-    if let nomad::SysResult::Err(_) = nomad::dma::dma_attach_kind(device, nomad::cap::CapKind::Ref) {
+    if let nomad::SysResult::Err(_) = nomad::dma::dma_attach_bits(device, nomad::cap::CapKind::Ref, kit.device.dma_bits) {
         exit(4);
     }
     let sys = RealSlabSys::new_conveyed(kit.pool, kit.as_cap, kit.device.cap);

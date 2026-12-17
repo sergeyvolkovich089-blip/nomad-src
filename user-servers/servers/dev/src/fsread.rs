@@ -319,6 +319,72 @@ impl<C: CallTransport, K: KernelSeam> FsClient<C, K> {
         streamed
     }
 
+    /// Reads the whole file at `path` into a fresh RAM frame (order
+    /// rounded up from its size) and returns `(frame cap, byte length,
+    /// SHA-256)` — the staging of one firmware file. The frame stays
+    /// Dev's, read-write mapped only for the copy; a file over `max`
+    /// bytes, an empty one or any failure frees the frame again and
+    /// answers the error. The digest is the caller's to compare with
+    /// the pin: a frame holding the wrong bytes must never be granted.
+    pub fn load_into_frame(
+        &mut self,
+        fs_cap: u64,
+        path: &str,
+        max: u64,
+    ) -> Result<(u64, u64, [u8; 32]), FsError> {
+        use sha2::{Digest, Sha256};
+        let (handle, size) = self.open(fs_cap, path)?;
+        if size == 0 || size > max {
+            let _ = self.close(fs_cap, handle);
+            return Err(FsError::Io);
+        }
+        let pages = size.div_ceil(FS_PAGE_SIZE);
+        let order = pages.next_power_of_two().trailing_zeros() as u64;
+        let span = 1u64 << order;
+        let frame = match self.kernel.pool_alloc(self.pool, order) {
+            Ok(frame) => frame,
+            Err(_) => {
+                let _ = self.close(fs_cap, handle);
+                return Err(FsError::NoMemory);
+            }
+        };
+        // The destination window: `span` pages from the bump (the same
+        // never-rewind rule `take_window` keeps — Dev's VA is plenty).
+        let dst = self.window;
+        self.window += span * FS_PAGE_SIZE;
+        if self
+            .kernel
+            .map(self.proc, dst, span, map_flags::READ | map_flags::WRITE, frame)
+            .is_err()
+        {
+            let _ = self.close(fs_cap, handle);
+            self.kernel.cap_drop(frame);
+            return Err(FsError::Io);
+        }
+        let mut hasher = Sha256::new();
+        let mut at = 0u64;
+        let streamed = self.hash_file(fs_cap, handle, &mut |chunk| {
+            let room = size.saturating_sub(at) as usize;
+            let take = chunk.len().min(room);
+            // SAFETY: `dst` maps `span` pages >= `size`; `at + take`
+            // never passes `size`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(chunk.as_ptr(), (dst + at) as *mut u8, take);
+            }
+            hasher.update(&chunk[..take]);
+            at += take as u64;
+        });
+        let _ = self.kernel.unmap(self.proc, dst, span);
+        let _ = self.close(fs_cap, handle);
+        match streamed {
+            Ok(()) if at == size => Ok((frame, size, hasher.finalize().into())),
+            other => {
+                self.kernel.cap_drop(frame);
+                Err(other.err().unwrap_or(FsError::Io))
+            }
+        }
+    }
+
     /// The stream loop: page-by-page `FS_READ` into the one window,
     /// both reply shapes, the ride frame's mapping restored after a
     /// mode-1 page grants its own window.
@@ -609,6 +675,65 @@ mod tests {
         assert_eq!(draws, 1, "one ride frame for a 2.5-page file");
     }
 
+
+    /// The firmware staging: open, stream into a rounded-up RAM frame
+    /// while hashing, the frame's bytes exactly the file's, the digest
+    /// the true one, one frame drawn for the destination.
+    #[test]
+    fn load_into_frame_copies_and_hashes_the_whole_file() {
+        use sha2::Digest as _;
+        let mem = WindowMem::new(5);
+        let file: std::vec::Vec<u8> =
+            (0..(PAGE as usize + 2048)).map(|i| (i * 7 % 253) as u8).collect();
+        // dst takes pages 0..2 (a 1.5-page file → order 1), the stream
+        // window is page 2 of the host buffer.
+        let mut calls = RestampCalls {
+            replies: std::vec::Vec::new(),
+            at: 0,
+            window: mem.base() + 2 * PAGE,
+            file: file.clone(),
+            calls: std::vec::Vec::new(),
+        };
+        calls.reply(fs::FS_OK, 5, file.len() as u64); // OPEN: handle, size
+        calls.reply(fs::FS_OK, PAGE, 0);
+        calls.reply(fs::FS_OK, 2048, 0);
+        calls.reply(fs::FS_OK, 0, 0); // CLOSE
+        let mut client = FsClient::new(calls, FakeKernel::new(), 0x50, 0x888);
+        client.set_window(mem.base());
+        let (frame, len, digest) = client
+            .load_into_frame(FS, "/d.fw/blob", 1 << 20)
+            .expect("stages");
+        assert_ne!(frame, 0);
+        assert_eq!(len, file.len() as u64);
+        let mut expect = sha2::Sha256::new();
+        expect.update(&file);
+        assert_eq!(digest, <[u8; 32]>::from(expect.finalize()));
+        assert_eq!(&mem.buf[..file.len()], &file[..], "the frame holds the file");
+        let order1 = client
+            .kernel
+            .calls
+            .iter()
+            .any(|c| matches!(c, KCall::PoolAlloc { order: 1, .. }));
+        assert!(order1, "two pages for a 1.5-page file");
+    }
+
+    #[test]
+    fn load_into_frame_refuses_empty_and_oversized_files() {
+        for size in [0u64, (1 << 20) + 1] {
+            let mut calls = FakeCalls::new();
+            calls.reply(fs::FS_OK, 5, size, VOID_CAP); // OPEN
+            calls.reply(fs::FS_OK, 0, 0, VOID_CAP); // CLOSE
+            let mut client = FsClient::new(calls, FakeKernel::new(), 0x50, 0x888);
+            assert_eq!(
+                client.load_into_frame(FS, "/d.fw/blob", 1 << 20),
+                Err(FsError::Io)
+            );
+            assert!(
+                !client.kernel.calls.iter().any(|c| matches!(c, KCall::PoolAlloc { .. })),
+                "nothing drawn for a file that cannot be staged"
+            );
+        }
+    }
 
     #[test]
     fn the_inline_open_rides_the_two_path_slots() {

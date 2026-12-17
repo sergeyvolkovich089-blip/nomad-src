@@ -4,6 +4,7 @@
 #include "acpi_host.h"
 #include "discover.h"
 #include "fdt.h"
+#include "gpu.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -364,6 +365,47 @@ static uacpi_interrupt_ret on_button(uacpi_handle ctx) {
     return UACPI_INTERRUPT_HANDLED;
 }
 
+/* A VFCT with two adapters' images: the one asked for, nobody else's. */
+static void test_vfct(void) {
+    static uint8_t t[512];
+    memset(t, 0, sizeof t);
+    memcpy(t, "VFCT", 4);
+    uint32_t at = 36 + 16 + 4 + 4 + 16;
+    t[36 + 16] = (uint8_t)at; /* VBIOSImageOffset */
+    struct { uint8_t bus, dev, fn; uint16_t ven, dev_id; uint32_t n; } imgs[2] = {
+        {0, 1, 0, 0x1002, 0x15D8, 0x40},
+        {6, 0, 0, 0x1002, 0x1638, 0x30},
+    };
+    uint32_t off = at;
+    for (int i = 0; i < 2; i++) {
+        uint8_t *h = t + off;
+        h[0] = imgs[i].bus; h[4] = imgs[i].dev; h[8] = imgs[i].fn;
+        h[12] = imgs[i].ven & 0xFF; h[13] = imgs[i].ven >> 8;
+        h[14] = imgs[i].dev_id & 0xFF; h[15] = imgs[i].dev_id >> 8;
+        h[24] = (uint8_t)imgs[i].n;
+        memset(h + 28, 0x10 + i, imgs[i].n);
+        off += 28 + imgs[i].n;
+    }
+    t[4] = (uint8_t)off; t[5] = off >> 8;
+    const uint8_t *img = NULL;
+    struct gpu_id b = {6, 0, 0, 0x1002, 0x1638};
+    CHECK(vfct_image(t, sizeof t, &b, &img) == 0x30 && img[0] == 0x11 && img == t + 28 + at + 0x40 + 28);
+    struct gpu_id a = {0, 1, 0, 0x1002, 0x15D8};
+    CHECK(vfct_image(t, sizeof t, &a, &img) == 0x40 && img[0] == 0x10);
+    /* Right slot, wrong silicon; wrong slot; another vendor. */
+    struct gpu_id no[] = {{6, 0, 0, 0x1002, 0x15D8}, {6, 0, 1, 0x1002, 0x1638}, {6, 0, 0, 0x10DE, 0x1638}};
+    for (unsigned i = 0; i < 3; i++)
+        CHECK(vfct_image(t, sizeof t, &no[i], &img) == 0);
+    /* An image that runs past the table is no image. */
+    uint8_t cut[512];
+    memcpy(cut, t, sizeof cut);
+    cut[4] = (uint8_t)(off - 8);
+    CHECK(vfct_image(cut, sizeof cut, &b, &img) == 0);
+    /* Not a VFCT. */
+    memcpy(cut, "SSDT", 4);
+    CHECK(vfct_image(cut, sizeof cut, &a, &img) == 0);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 2);
     build_machine();
@@ -372,6 +414,7 @@ int main(int argc, char **argv) {
     test_config_space();
     test_work_runs_in_order();
     test_semaphore();
+    test_vfct();
 
     OK(uacpi_initialize(0));
     OK(uacpi_namespace_load());

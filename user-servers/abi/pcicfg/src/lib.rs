@@ -68,6 +68,8 @@ use alloc::vec::Vec;
 pub mod access;
 pub mod bar;
 pub mod bus;
+pub mod cap;
+pub mod rom;
 
 // The window vocabulary the consumers import from the crate root:
 // SRV.Dev re-exports `ConfigWindow`/`EcamImage`/`FunctionWindow`
@@ -77,7 +79,9 @@ pub mod bus;
 pub use access::{ConfigWindow, FunctionWindow};
 #[cfg(feature = "alloc")]
 pub use access::EcamImage;
-pub use bar::{BarInfo, BarSpace, COMMAND_BUS_MASTER, COMMAND_IO, COMMAND_MEMORY};
+pub use bar::{
+    BarInfo, BarSpace, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY,
+};
 
 use access::{REG_CLASS_REVISION, REG_HEADER_LAYOUT, REG_VENDOR_ID};
 
@@ -111,14 +115,19 @@ impl EcamWindow {
         bus: u8,
         device: u8,
         function: u8,
-        register_offset: u8,
+        register_offset: u16,
     ) -> u64 {
         self.base + Self::function_offset(bus, device, function) + register_offset as u64
     }
 }
 
 impl ConfigWindow for EcamWindow {
-    fn read32(&self, bus: u8, device: u8, function: u8, register_offset: u8) -> u32 {
+    fn read32(&self, bus: u8, device: u8, function: u8, register_offset: u16) -> u32 {
+        if bus > self.bus_range || !access::in_config_space(register_offset) {
+            // Outside the mapped grant: the open-slot word, never a
+            // stray load.
+            return u32::MAX;
+        }
         // SAFETY: the caller — the composition root that mapped the
         // ECAM grant — guarantees the mapping covers
         // [base, base + (bus_range + 1) MiB). The requested bus stays
@@ -131,7 +140,10 @@ impl ConfigWindow for EcamWindow {
         }
     }
 
-    fn write32(&mut self, bus: u8, device: u8, function: u8, register_offset: u8, value: u32) {
+    fn write32(&mut self, bus: u8, device: u8, function: u8, register_offset: u16, value: u32) {
+        if bus > self.bus_range || !access::in_config_space(register_offset) {
+            return; // outside the mapped grant
+        }
         // SAFETY: see `read32`; config writes are dword-sized.
         unsafe {
             core::ptr::write_volatile(

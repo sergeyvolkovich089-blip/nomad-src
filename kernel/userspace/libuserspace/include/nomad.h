@@ -1022,7 +1022,15 @@ static inline int64_t nomad_device_register(nomad_cap_t ecam,
 /** `DMA_ATTACH(device, OWNED)` — ленивый домен IOMMU (повтор — отказ). */
 static inline int64_t nomad_dma_attach(nomad_cap_t device)
 {
-    return nomad_syscall2(NOMAD_SYS_DMA_ATTACH, device, NOMAD_CAP_OWNED);
+    return nomad_syscall3(NOMAD_SYS_DMA_ATTACH, device, NOMAD_CAP_OWNED, 0);
+}
+
+/** `DMA_ATTACH` с шириной DMA-адреса устройства (16..=63 бита; 0 — всё
+ *  окно): арена IOVA сжимается до `1 << bits`. */
+static inline int64_t nomad_dma_attach_bits(nomad_cap_t device, uint64_t kind,
+                                            uint64_t bits)
+{
+    return nomad_syscall3(NOMAD_SYS_DMA_ATTACH, device, kind, bits);
 }
 
 /** `DMA_MAP(device, OWNED, frame, OWNED, rights) -> map_handle`:

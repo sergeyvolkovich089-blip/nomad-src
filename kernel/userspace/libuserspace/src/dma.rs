@@ -22,14 +22,24 @@ pub fn device_register(ecam: CapHandle, kind: CapKind, bdf: usize) -> SysResult 
 
 /// `DMA_ATTACH(device_handle, kind)` — ленивый домен IOMMU.
 pub fn dma_attach(device: CapHandle) -> SysResult {
-    syscall2(abi::SYS_DMA_ATTACH, device.0, abi::CAP_KIND_OWNED)
+    // The third word is the address width: always passed, never left
+    // to whatever rdx held (`0` = the backend's whole window).
+    syscall3(abi::SYS_DMA_ATTACH, device.0, abi::CAP_KIND_OWNED, 0)
 }
 
 /// `DMA_ATTACH` над капом устройства заданного вида: драйвер, которому
 /// менеджер устройств передал ссылку (`ROLE_DEVICE` в транше), а не
 /// собственный кап от `DEVICE_REGISTER`.
 pub fn dma_attach_kind(device: CapHandle, kind: CapKind) -> SysResult {
-    syscall2(abi::SYS_DMA_ATTACH, device.0, kind.to_arg())
+    syscall3(abi::SYS_DMA_ATTACH, device.0, kind.to_arg(), 0)
+}
+
+/// `DMA_ATTACH` с шириной DMA-адреса устройства (`bits`: 16..=63; 0 или
+/// 64 — всё окно бэкенда). Арена IOVA сжимается до `1 << bits`: ядро
+/// не выдаст устройству адрес, которого оно не достаёт (манифест
+/// драйвера: `<dma bits="40"/>`).
+pub fn dma_attach_bits(device: CapHandle, kind: CapKind, bits: u8) -> SysResult {
+    syscall3(abi::SYS_DMA_ATTACH, device.0, kind.to_arg(), bits as usize)
 }
 
 /// `DMA_MAP` с явными видами капов устройства и кадра.

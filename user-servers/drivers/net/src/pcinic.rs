@@ -135,35 +135,14 @@ pub fn wait_for(spins: u32, mut done: impl FnMut() -> bool) -> bool {
 // Config space: the capability walk and the vector
 // ---------------------------------------------------------------------------
 
-const REG_COMMAND: u8 = 0x04;
-const REG_CAP_PTR: u8 = 0x34;
-const CAP_WALK_MAX: usize = 48;
-const CAP_ID_MSI: u8 = 0x05;
-const CAP_ID_MSIX: u8 = 0x11;
+use pci::cap::{CAP_ID_MSI, CAP_ID_MSIX};
 /// Command register bit 10: the function's INTx pin is silenced.
-pub const COMMAND_INTX_DISABLE: u32 = 1 << 10;
+pub const COMMAND_INTX_DISABLE: u32 = pci::COMMAND_INTX_DISABLE as u32;
 
-/// The config offset of capability `id`, if the function lists it.
-pub fn find_cap<W: ConfigWindow>(w: &W, bus: u8, dev: u8, func: u8, id: u8) -> Option<u8> {
-    let status = w.read32(bus, dev, func, REG_COMMAND) >> 16;
-    if status & (1 << 4) == 0 {
-        return None; // no capability list
-    }
-    let mut off = (w.read32(bus, dev, func, REG_CAP_PTR) & 0xFC) as u8;
-    for _ in 0..CAP_WALK_MAX {
-        if off < 0x40 {
-            return None;
-        }
-        let head = w.read32(bus, dev, func, off);
-        if head == u32::MAX {
-            return None;
-        }
-        if head as u8 == id {
-            return Some(off);
-        }
-        off = ((head >> 8) & 0xFC) as u8;
-    }
-    None
+/// The config offset of capability `id`, if the function lists it
+/// (the shared bounded walk in `pci::cap`).
+pub fn find_cap<W: ConfigWindow>(w: &W, bus: u8, dev: u8, func: u8, id: u8) -> Option<u16> {
+    pci::cap::find_capability(w, bus, dev, func, id)
 }
 
 /// Which message form the vector rides.
@@ -224,38 +203,19 @@ pub fn wire_vector<W: ConfigWindow, S: MsixSys>(
             }
         }
     }
-    let Some(cap) = find_cap(w, bus, dev, func, CAP_ID_MSI) else {
+    if find_cap(w, bus, dev, func, CAP_ID_MSI).is_none() {
         return Err(VectorError::NoCapability);
-    };
-    let claim = sys.alloc(u64::MAX).map_err(VectorError::Kernel)?;
-    let head = w.read32(bus, dev, func, cap);
-    let ctrl = head >> 16;
-    let is64 = ctrl & (1 << 7) != 0;
-    let maskable = ctrl & (1 << 8) != 0;
-    // Disabled while the words land.
-    w.write32(bus, dev, func, cap, head & !(1 << 16));
-    w.write32(bus, dev, func, cap + 4, claim.addr as u32);
-    let data_at = if is64 {
-        w.write32(bus, dev, func, cap + 8, (claim.addr >> 32) as u32);
-        cap + 12
-    } else {
-        cap + 8
-    };
-    w.write32(bus, dev, func, data_at, claim.data & 0xFFFF);
-    if maskable {
-        w.write32(bus, dev, func, data_at + 4, 0); // vector 0 unmasked
     }
-    // Enable, one message (MME = 0).
-    let head = w.read32(bus, dev, func, cap);
-    w.write32(bus, dev, func, cap, (head & !(0x7 << 20)) | 1 << 16);
-    intx_off(w, bus, dev, func);
+    let claim = sys.alloc(u64::MAX).map_err(VectorError::Kernel)?;
+    // Classic MSI: the shared programming in `pci::cap` (one vector,
+    // INTx silenced). A 32-bit capability cannot take a high address.
+    pci::cap::msi_enable(w, bus, dev, func, claim.addr, claim.data)
+        .ok_or(VectorError::NoCapability)?;
     Ok((claim, VectorKind::Msi))
 }
 
 pub(crate) fn intx_off<W: ConfigWindow>(w: &mut W, bus: u8, dev: u8, func: u8) {
-    let word = w.read32(bus, dev, func, REG_COMMAND);
-    // The status half is RW1C: write it back as zeros.
-    w.write32(bus, dev, func, REG_COMMAND, (word & 0xFFFF) | COMMAND_INTX_DISABLE);
+    pci::cap::intx_disable(w, bus, dev, func);
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +312,9 @@ impl PciNic {
             }
         }
 
+        // The manifest's DMA width rides in the device entry's `aux`
+        // (`0` or 64: no limit; a registered-by-self function has none).
+        let dma_bits = tranche.first(ROLE_DEVICE).map_or(0, |e| e.aux as u8);
         let (device_cap, device_kind) = match tranche.first(ROLE_DEVICE) {
             Some(e) => (e.handle, nomad::cap::CapKind::Ref),
             None => match nomad::dma::device_register(
@@ -364,7 +327,7 @@ impl PciNic {
             },
         };
         if let nomad::SysResult::Err(_) =
-            nomad::dma::dma_attach_kind(nomad::cap::CapHandle(device_cap as usize), device_kind)
+            nomad::dma::dma_attach_bits(nomad::cap::CapHandle(device_cap as usize), device_kind, dma_bits)
         {
             return Err(4);
         }
@@ -437,10 +400,10 @@ mod tests {
     struct Cfg([u32; 64]);
 
     impl ConfigWindow for Cfg {
-        fn read32(&self, _b: u8, _d: u8, _f: u8, off: u8) -> u32 {
+        fn read32(&self, _b: u8, _d: u8, _f: u8, off: u16) -> u32 {
             self.0[off as usize / 4]
         }
-        fn write32(&mut self, _b: u8, _d: u8, _f: u8, off: u8, v: u32) {
+        fn write32(&mut self, _b: u8, _d: u8, _f: u8, off: u16, v: u32) {
             self.0[off as usize / 4] = v;
         }
     }

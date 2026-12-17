@@ -67,6 +67,12 @@ pub struct DeviceRecord {
     /// The function's live memory BARs (the boot decode; bridges and
     /// cap-less devices keep it empty — the spawn mints what it finds).
     pub bars: Vec<BarSpan>,
+    /// Driver records that declined this device at `probe()`
+    /// (`DRV_EXIT_PROBE_DECLINED`): skipped by the matchers, so the
+    /// next manifest by rank gets its turn and a declined driver is
+    /// never respawned in a loop. Cleared by nothing — a re-walk that
+    /// rebuilds the record starts fresh.
+    pub declined: Vec<usize>,
 }
 
 /// One driver record.
@@ -110,6 +116,9 @@ pub enum DeathOutcome {
     Restartable,
     /// The failure budget ran out — the device went `Dead`.
     WentDead,
+    /// The driver declined the device at `probe()`: back to `Present`,
+    /// no strike counted, the driver excluded for this device.
+    Declined,
     /// No such device (a watch armed by an older world).
     Unknown,
 }
@@ -253,6 +262,7 @@ impl Registry {
                 last_strike: 0,
                 claimer: 0,
                 bars: Vec::new(),
+                declined: Vec::new(),
                 info,
             })
             .collect();
@@ -301,6 +311,7 @@ impl Registry {
                 last_strike: 0,
                 claimer: 0,
                 bars: Vec::new(),
+                declined: Vec::new(),
                 info,
             });
             arrived.push(id);
@@ -494,6 +505,9 @@ impl Registry {
         }
         let mut best: Option<(usize, u32)> = None;
         for (idx, rec) in self.drivers.iter().enumerate() {
+            if dev.declined.contains(&idx) {
+                continue;
+            }
             if let Some(rank) = rec.manifest.effective_rank(&dev.info) {
                 if best.is_none() || rank < best.unwrap().1 {
                     best = Some((idx, rank));
@@ -514,7 +528,7 @@ impl Registry {
         }
         let mut best: Option<(usize, u32)> = None;
         for (idx, rec) in self.drivers.iter().enumerate() {
-            if rec.manifest.serving_class != class {
+            if rec.manifest.serving_class != class || dev.declined.contains(&idx) {
                 continue;
             }
             if let Some(rank) = rec.manifest.effective_rank(&dev.info) {
@@ -683,6 +697,31 @@ impl Registry {
             self.max_failures,
             now,
         )
+    }
+
+    /// A driver declined its PCI device at `probe()`
+    /// (`DRV_EXIT_PROBE_DECLINED`): the books move like a death but no
+    /// strike is counted, and the driver record is excluded for this
+    /// device, so the matchers offer the next manifest by rank (or
+    /// nothing — the device stays behind the boot framebuffer). A
+    /// platform device or an unknown id falls back to the plain strike:
+    /// the decline vocabulary is a PCI-probe one.
+    pub fn note_decline(&mut self, device_id: u64, now: u64) -> DeathOutcome {
+        if device_id & nomad::boot::DEVID_PLATFORM != 0 {
+            return self.note_death_at(device_id, now);
+        }
+        let Some(idx) = self.device_index(device_id) else {
+            return DeathOutcome::Unknown;
+        };
+        let driver = self.devices[idx].driver;
+        self.clear_driver_slot(driver);
+        let dev = &mut self.devices[idx];
+        if driver != NO_DRIVER && !dev.declined.contains(&driver) {
+            dev.declined.push(driver);
+        }
+        dev.state = DevState::Present;
+        dev.driver = NO_DRIVER;
+        DeathOutcome::Declined
     }
 
     /// Whether a device id may be claimed right now: present, an

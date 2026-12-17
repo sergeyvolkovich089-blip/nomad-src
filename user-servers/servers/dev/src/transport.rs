@@ -346,6 +346,16 @@ pub trait KernelSeam {
     fn catalog_grant(&mut self, _receiver_proc: u64) -> Result<Option<u64>, KernelError> {
         Ok(None)
     }
+    /// The `<grant service="reset"/>` grant: a sender of Dev's own door
+    /// branded `devabi::dev_reset_brand(function_id)`, as `ROLE_SERVICE`
+    /// — the one lever that resets this function and no other.
+    fn reset_grant(
+        &mut self,
+        _receiver_proc: u64,
+        _function_id: u64,
+    ) -> Result<Option<u64>, KernelError> {
+        Ok(None)
+    }
     /// The `<grant service="timer"/>` grant: a sender of SRV.Timer, badge
     /// `TIMER_SERVICE_BRAND`, as `ROLE_SERVICE`. `Ok(None)` when Dev holds
     /// no delegable timer sender.
@@ -396,11 +406,15 @@ pub trait KernelSeam {
         Ok(false)
     }
     /// Delegates the device authority into `receiver`'s space.
-    /// Returns the id there.
+    /// Returns the id there. `dma_bits` is the manifest's DMA address
+    /// width (`<dma bits=..>`): it rides in the `ROLE_DEVICE` entry's
+    /// `aux`, and the driver hands it to `DMA_ATTACH` so the kernel
+    /// clamps the device's IOVA arena (`0` = no limit declared).
     fn device_grant(
         &mut self,
         receiver_proc: u64,
         dev_cap: u64,
+        dma_bits: u8,
     ) -> Result<u64, KernelError>;
     /// Conveys the IRQ line's seeded cap into `owner`'s space (nomad
     /// IRQ caps are born in the boot tranche, one per line — the
@@ -419,6 +433,31 @@ pub trait KernelSeam {
     /// a kernel seam without claimed port windows.
     fn ioport_grant(&mut self, _receiver: u64, _function_id: u64) -> Result<usize, KernelError> {
         Ok(0)
+    }
+    /// Grants the driver its package's staged firmware: one read-only
+    /// frame per declared file already staged (`firmware_book`), as
+    /// `ROLE_FIRMWARE` (`badge` = byte length, `aux` = the name word).
+    /// Returns how many were granted; an unstaged file is skipped (the
+    /// driver finds its entry absent and decides). The default grants
+    /// nothing.
+    fn firmware_grant(
+        &mut self,
+        _receiver: u64,
+        _files: &[crate::manifest::FirmwareRef],
+    ) -> Result<usize, KernelError> {
+        Ok(0)
+    }
+    /// Grants the function's captured video BIOS (`ROLE_VBIOS`: a
+    /// read-only RAM frame, `badge` = byte length, `aux` = pages) —
+    /// `None` when none was captured (not a display adapter, no
+    /// assigned ROM, an image that failed its check). The default
+    /// grants nothing.
+    fn vbios_grant(
+        &mut self,
+        _receiver: u64,
+        _function_id: u64,
+    ) -> Result<Option<u64>, KernelError> {
+        Ok(None)
     }
     /// Mints one platform resource (`ROLE_IOPORT`, `ROLE_MMIO`, or
     /// `ROLE_IRQ`) into `receiver`'s space with `badge` and `aux`
@@ -624,6 +663,84 @@ pub mod io_ports {
     }
 }
 
+/// The staged firmware, content-addressed: SHA-256 → the RAM frame Dev
+/// owns and its byte length. A file shared by two drivers (same pin) is
+/// staged once; every spawn and respawn re-grants the same frame.
+pub mod firmware_book {
+    use spin::Mutex;
+
+    const FILES: usize = 96;
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Staged {
+        pub pin: [u8; 32],
+        pub cap: u64,
+        pub len: u64,
+    }
+
+    static BOOK: Mutex<[Option<Staged>; FILES]> = Mutex::new([None; FILES]);
+
+    /// The staged file for `pin`, if any.
+    pub(crate) fn get(pin: &[u8; 32]) -> Option<Staged> {
+        BOOK.lock().iter().flatten().find(|s| &s.pin == pin).copied()
+    }
+
+    /// Records a staged file; `false` when the book is full (the caller
+    /// drops the frame — the driver sees the file absent).
+    pub(crate) fn install(pin: [u8; 32], cap: u64, len: u64) -> bool {
+        let mut book = BOOK.lock();
+        match book.iter_mut().find(|s| s.is_none()) {
+            Some(free) => {
+                *free = Some(Staged { pin, cap, len });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Test seam: forget everything.
+    #[cfg(test)]
+    pub(crate) fn clear() {
+        *BOOK.lock() = [None; FILES];
+    }
+}
+
+/// The captured video BIOSes (`crate::vbios`): per display function,
+/// the RAM frame Dev owns and the image's byte length. Filled once at
+/// boot by the composition root, read at every (re)spawn.
+pub mod vbios_book {
+    use spin::Mutex;
+
+    const IMAGES: usize = 16;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Image {
+        pub function: u64,
+        pub cap: u64,
+        pub len: u64,
+    }
+
+    static BOOK: Mutex<[Option<Image>; IMAGES]> = Mutex::new([None; IMAGES]);
+
+    /// Records one captured image (a full book drops the newest: a
+    /// driver without a VBIOS falls back to the other sources).
+    pub fn install(function: u64, cap: u64, len: u64) {
+        let mut book = BOOK.lock();
+        if let Some(free) = book.iter_mut().find(|s| s.is_none()) {
+            *free = Some(Image { function, cap, len });
+        }
+    }
+
+    pub(super) fn of(function: u64) -> Option<Image> {
+        BOOK.lock().iter().flatten().find(|i| i.function == function).copied()
+    }
+
+    /// Whether an image is already kept for `function`.
+    pub fn has(function: u64) -> bool {
+        of(function).is_some()
+    }
+}
+
 /// The birthright grant log: every `CAP_MINT_INTO` the spawn pipeline
 /// drove into one child, in order — the tranche page `task_start`
 /// bakes (the loader's own discipline, lifted into the seam: the
@@ -634,7 +751,7 @@ pub(crate) mod grant_log {
     use super::tranche;
     use spin::Mutex;
 
-    const GRANTS: usize = 24;
+    const GRANTS: usize = 64;
 
     #[derive(Clone, Copy)]
     pub(crate) struct Entry {
@@ -907,6 +1024,32 @@ impl KernelSeam for RealKernel {
         Ok(Some(handle))
     }
 
+    fn reset_grant(
+        &mut self,
+        receiver_proc: u64,
+        function_id: u64,
+    ) -> Result<Option<u64>, KernelError> {
+        let mint = DOOR_MINT.load(core::sync::atomic::Ordering::Relaxed);
+        if mint == 0 {
+            return Ok(None);
+        }
+        let brand = devabi::dev_reset_brand(function_id);
+        let handle = self.mint_into(
+            receiver_proc,
+            mint,
+            nomad::loader::rights_for_role(tranche::ROLE_SERVICE),
+            brand,
+        )?;
+        grant_log::push(grant_log::Entry {
+            receiver: receiver_proc,
+            role: tranche::ROLE_SERVICE,
+            handle,
+            badge: brand,
+            aux: 0,
+        });
+        Ok(Some(handle))
+    }
+
     fn timer_grant(&mut self, receiver_proc: u64) -> Result<Option<u64>, KernelError> {
         let sender = TIMER_SENDER.load(core::sync::atomic::Ordering::Relaxed);
         if sender == 0 {
@@ -1042,7 +1185,12 @@ impl KernelSeam for RealKernel {
         grant_log::annotate_ecam(receiver, handle, base, aux);
     }
 
-    fn device_grant(&mut self, receiver_proc: u64, dev_cap: u64) -> Result<u64, KernelError> {
+    fn device_grant(
+        &mut self,
+        receiver_proc: u64,
+        dev_cap: u64,
+        dma_bits: u8,
+    ) -> Result<u64, KernelError> {
         // MAP: DMA_ATTACH and the DMA mapping verbs resolve the device
         // cap with MAP (the driver's own domain lever); WRITE covers
         // MSI_ALLOC, READ the queries.
@@ -1057,7 +1205,7 @@ impl KernelSeam for RealKernel {
             role: tranche::ROLE_DEVICE,
             handle,
             badge: 0,
-            aux: 0,
+            aux: dma_bits as u64,
         });
         Ok(handle)
     }
@@ -1087,6 +1235,51 @@ impl KernelSeam for RealKernel {
             aux: 0,
         });
         Ok(handle)
+    }
+
+    fn firmware_grant(
+        &mut self,
+        receiver: u64,
+        files: &[crate::manifest::FirmwareRef],
+    ) -> Result<usize, KernelError> {
+        let mut granted = 0;
+        for file in files {
+            let Some(staged) = firmware_book::get(&file.pin) else {
+                continue;
+            };
+            let handle =
+                self.mint_into(receiver, staged.cap, Rights::READ.union(Rights::MAP), 0)?;
+            grant_log::push(grant_log::Entry {
+                receiver,
+                role: tranche::ROLE_FIRMWARE,
+                handle,
+                badge: staged.len,
+                aux: file.name_word(),
+            });
+            granted += 1;
+        }
+        Ok(granted)
+    }
+
+    fn vbios_grant(
+        &mut self,
+        receiver: u64,
+        function_id: u64,
+    ) -> Result<Option<u64>, KernelError> {
+        let Some(image) = vbios_book::of(function_id) else {
+            return Ok(None);
+        };
+        // Read + map, never write: the copy is the one trustworthy
+        // image, and every respawn is handed the same frame.
+        let handle = self.mint_into(receiver, image.cap, Rights::READ.union(Rights::MAP), 0)?;
+        grant_log::push(grant_log::Entry {
+            receiver,
+            role: tranche::ROLE_VBIOS,
+            handle,
+            badge: image.len,
+            aux: image.len.div_ceil(4096),
+        });
+        Ok(Some(handle))
     }
 
     fn ioport_grant(&mut self, receiver: u64, function_id: u64) -> Result<usize, KernelError> {
@@ -1613,7 +1806,7 @@ pub(crate) mod fake {
         EndpointCreate { ep: u64 },
         EndpointGrant { receiver: u64, ep: u64, brand: u64, out: u64 },
         CapMint { receiver: u64, src: u64, rights: u64, base: u64, len: u64, out: u64 },
-        DeviceGrant { receiver: u64, dev: u64, out: u64 },
+        DeviceGrant { receiver: u64, dev: u64, dma_bits: u8, out: u64 },
         IrqCreate { owner: u64, irqc: u64, line: u64, out: u64 },
         PoolCreate { parent: u64, pages: u64, out: u64 },
         /// The pool's remaining budget (plan C1: the cut cache asks).
@@ -1794,11 +1987,11 @@ pub(crate) mod fake {
             Ok(out)
         }
 
-        fn device_grant(&mut self, receiver: u64, dev: u64) -> Result<u64, KernelError> {
+        fn device_grant(&mut self, receiver: u64, dev: u64, dma_bits: u8) -> Result<u64, KernelError> {
             self.ok()?;
             self.caps += 1;
             let out = self.caps;
-            self.calls.push(Call::DeviceGrant { receiver, dev, out });
+            self.calls.push(Call::DeviceGrant { receiver, dev, dma_bits, out });
             Ok(out)
         }
 

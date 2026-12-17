@@ -8,7 +8,7 @@ use crate::registry::BarSpan;
 use alloc::vec::Vec;
 
 const PAGE: u64 = 4096;
-const COMMAND: u8 = 0x04;
+const COMMAND: u16 = 0x04;
 /// I/O and memory decode, bus mastering.
 const COMMAND_LIVE: u32 = 7;
 /// The largest BAR span worth caching (the kernel's `BAR_SPAN_MAX`).
@@ -118,7 +118,7 @@ pub fn place_bars<W: ConfigWindow>(
 
     let mut index = 0u8;
     while index < 6 {
-        let reg = 0x10 + index * 4;
+        let reg = 0x10 + index as u16 * 4;
         let low = window.read32(bus, dev, func, reg);
         let wide = low & 7 == 4;
         index += if wide { 2 } else { 1 };

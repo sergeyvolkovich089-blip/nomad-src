@@ -29,7 +29,7 @@ for f in "$uacpi"/source/*.c "$dtb"/src/*.c; do
 done
 # shellcheck disable=SC2086
 $CC $strict $san -fno-sanitize=alignment -I"$here/include" -isystem "$uacpi/include" \
-    -isystem "$dtb/include" "$here/src/host.c" "$here/src/discover.c" "$here/src/fdt.c" \
+    -isystem "$dtb/include" "$here/src/host.c" "$here/src/discover.c" "$here/src/fdt.c" "$here/src/gpu.c" \
     "$here/tests/test_acpi.c" "$out"/*.c.o -o "$out/test_acpi"
 "$out/test_acpi" "$dtb/dtbfiles/qemu-a64virt.dtb"
 

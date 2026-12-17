@@ -179,6 +179,43 @@ pub const DEV_OP_PLATFORM: u64 = 10;
 /// the one catalog word a [viewer](dev_is_viewer) brand reaches besides
 /// `ENUM`, `DESCRIBE` and `EVENTS`. `key`/`aux` are reserved (zero).
 pub const DEV_OP_TREE: u64 = 11;
+/// `RESET`: reset one function of the device the caller drives (7.18).
+/// `key` = the device id (it must be the one the caller's reset brand
+/// names), `aux` = the mode ([`DEV_RESET_FLR`], [`DEV_RESET_POWER`],
+/// [`DEV_RESET_BUS`]). The door is the [reset brand](dev_reset_brand) a
+/// driver holding `<grant service="reset"/>` was minted at spawn — the
+/// badge is the function, so a driver can name no other device. The
+/// reply is sent after the reset finished (it takes 100 ms to a
+/// second); BARs and `COMMAND` are restored, the rest (MSI, vendor
+/// state) is the driver's to reprogram. Answers: `OK`; `REFUSED`
+/// (not this brand's device, not running); `UNSUPPORTED` (no FLR / no
+/// PM cap / no parent bridge); `IO` (the function never came back).
+pub const DEV_OP_RESET: u64 = 12;
+/// `RESET` modes.
+pub const DEV_RESET_FLR: u64 = 1;
+pub const DEV_RESET_POWER: u64 = 2;
+pub const DEV_RESET_BUS: u64 = 3;
+/// The mode needs something the function or its bridge does not have.
+pub const DEV_E_UNSUPPORTED: u64 = 15;
+
+/// The tag of a **reset** brand (`"dr"` in the top 16 bits); the low 48
+/// bits are the function's device id. Dev mints it onto the door sender
+/// it grants a `<grant service="reset"/>` driver.
+pub const DEV_RESET_TAG: u16 = u16::from_le_bytes(*b"dr");
+
+/// The reset brand of a function.
+pub const fn dev_reset_brand(device_id: u64) -> u64 {
+    ((DEV_RESET_TAG as u64) << 48) | (device_id & 0xFFFF_FFFF_FFFF)
+}
+
+/// The device id a reset brand names (`None` for any other brand).
+pub const fn dev_reset_target(brand: u64) -> Option<u64> {
+    if (brand >> 48) as u16 == DEV_RESET_TAG {
+        Some(brand & 0xFFFF_FFFF_FFFF)
+    } else {
+        None
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The catalog plane: instances, selectors, names
@@ -241,6 +278,7 @@ pub const fn dev_class_stem(class: u32) -> Option<&'static [u8]> {
         DEV_CLASS_RTC => Some(b"rtc"),
         DEV_CLASS_POWER => Some(b"power"),
         DEV_CLASS_INPUT => Some(b"input"),
+        DEV_CLASS_DISPLAY => Some(b"display"),
         _ => None,
     }
 }
@@ -378,6 +416,11 @@ pub const DEV_CLASS_POWER: u32 = 5;
 /// the client. One class, every source: PCI, platform and virtual are
 /// indistinguishable behind it.
 pub const DEV_CLASS_INPUT: u32 = 6;
+/// A display adapter (a GPU's scanout engine: virtio-gpu, amdgpu): the
+/// service contract is the private backend protocol srv-display speaks
+/// (`display_backend.nidl`) — topology, atomic test/commit, present,
+/// and the vblank/hotplug events. srv-display is the one client.
+pub const DEV_CLASS_DISPLAY: u32 = 7;
 
 /// The core classes' ceiling: `1..=0xFFFF` is devabi's own vocabulary
 /// (the constants above — an unassigned core word is refused, the range
@@ -413,6 +456,7 @@ pub const fn dev_class_known(class: u64) -> bool {
         || class == DEV_CLASS_RTC as u64
         || class == DEV_CLASS_POWER as u64
         || class == DEV_CLASS_INPUT as u64
+        || class == DEV_CLASS_DISPLAY as u64
 }
 
 /// Whether `class` names a claimable role: an assigned core class or
@@ -805,6 +849,16 @@ pub const DEV_EVT_WATCH_REFUSED: u32 = 1;
 pub const DEV_EVT_DIED_RESTARTABLE: u32 = 1;
 /// The failure budget ran out: the device went `Dead` — Init's call.
 pub const DEV_EVT_DIED_WENT_DEAD: u32 = 2;
+/// The driver declined the device at `probe()` (exit status
+/// [`DRV_EXIT_PROBE_DECLINED`]): no strike was counted. The manager
+/// tries the next manifest by rank, or leaves the device unserved.
+pub const DEV_EVT_DIED_DECLINED: u32 = 3;
+
+/// The exit status of a driver that **declines** its device on purpose
+/// (a chip generation it does not drive, no IOMMU to confine its DMA):
+/// not a crash, so the manager spends no failure budget on it. Any
+/// other exit — and any kill or fault — is a strike.
+pub const DRV_EXIT_PROBE_DECLINED: u64 = 0xDEC1;
 
 /// The generic function stop's outcomes (the PCI-level half of every
 /// kill path, [`DevEventRecord::pci_stop`]):
@@ -932,6 +986,7 @@ impl Request {
                 | DEV_OP_SUBSCRIBE
                 | DEV_OP_PLATFORM
                 | DEV_OP_TREE
+                | DEV_OP_RESET
         )
     }
 
@@ -1239,6 +1294,13 @@ mod tests {
         assert_eq!(DEV_CLASS_STREAM, 1);
         assert_eq!(DEV_CLASS_BLOCK, 2);
         assert_eq!(DEV_CLASS_NET, 3);
+        assert_eq!(DEV_CLASS_DISPLAY, 7);
+        assert_eq!(DEV_OP_RESET, 12);
+        assert_eq!(dev_reset_target(dev_reset_brand(0x30_8000)), Some(0x30_8000));
+        assert_eq!(dev_reset_target(DEV_BRAND_SERVICE), None);
+        assert!(!dev_is_viewer(dev_reset_brand(1)));
+        assert_eq!(dev_class_stem(DEV_CLASS_DISPLAY), Some(&b"display"[..]));
+        assert!(dev_class_known(DEV_CLASS_DISPLAY as u64));
         assert!(dev_class_known(DEV_CLASS_STREAM as u64));
         assert!(dev_class_known(DEV_CLASS_BLOCK as u64));
         assert!(dev_class_known(DEV_CLASS_NET as u64));

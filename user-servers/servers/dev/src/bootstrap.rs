@@ -30,8 +30,10 @@ pub struct EcamMapping {
 }
 
 impl EcamMapping {
-    fn address(&self, bus: u8, device: u8, function: u8, offset: u8) -> Option<usize> {
-        if bus < self.bus_lo || bus > self.bus_hi || device >= 32 || function >= 8 {
+    fn address(&self, bus: u8, device: u8, function: u8, offset: u16) -> Option<usize> {
+        if bus < self.bus_lo || bus > self.bus_hi || device >= 32 || function >= 8
+            || !pci::access::in_config_space(offset)
+        {
             return None;
         }
         Some(
@@ -45,17 +47,23 @@ impl EcamMapping {
 }
 
 impl ConfigWindow for EcamMapping {
-    fn read32(&self, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+    fn read32(&self, bus: u8, device: u8, function: u8, offset: u16) -> u32 {
         self.address(bus, device, function, offset)
             .map(|address| unsafe { core::ptr::read_volatile(address as *const u32) })
             .unwrap_or(u32::MAX)
     }
-    fn write32(&mut self, bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    fn write32(&mut self, bus: u8, device: u8, function: u8, offset: u16, value: u32) {
         if let Some(address) = self.address(bus, device, function, offset) {
             unsafe { core::ptr::write_volatile(address as *mut u32, value) }
         }
     }
 }
+
+/// The largest BAR the pass publishes: 256 GiB. Resizable-BAR GPUs
+/// (24–32 GiB of VRAM behind `BAR0` with ReBAR, PCIe extended cap
+/// `0x0015`) and their successors fit; anything larger is a decode
+/// error rather than a window.
+pub const MAX_BAR_SIZE: u64 = 1 << 38;
 
 /// Publish each assigned endpoint BAR and the firmware's INTx line.
 /// The callback registers the resource and retains its capability.
@@ -89,7 +97,7 @@ pub fn probe<W: ConfigWindow, E>(
             let bars = pci::bar::bars(window, bus, device, function);
             window.write32(bus, device, function, 4, command);
             for bar in bars.iter().flatten() {
-                if !bar.live() || !bar.size.is_power_of_two() || bar.size > 1 << 34 {
+                if !bar.live() || !bar.size.is_power_of_two() || bar.size > MAX_BAR_SIZE {
                     continue;
                 }
                 let (kind, base, len, flags) = match bar.space {

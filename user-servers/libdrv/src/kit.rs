@@ -43,6 +43,9 @@ pub struct IrqCap {
 pub struct DeviceCap {
     pub cap: u64,
     pub ecam_id: u64,
+    /// The manifest's DMA address width (`<dma bits>`); `0`/64 — no
+    /// limit. Pass it to `dma_attach_bits`.
+    pub dma_bits: u8,
 }
 
 /// One device-memory frame grant — the config window in v2, the BAR
@@ -83,9 +86,47 @@ pub struct Kit {
     /// and the BAR frames alike (discovery keeps them all; the
     /// register file is found by span, not by position).
     pub windows: Vec<WindowCap>,
+    /// The function's captured video BIOS (`ROLE_VBIOS`), when the
+    /// manager found one: a read-only RAM frame, the image's byte
+    /// length. A display driver prefers it to reading the ROM itself.
+    pub vbios: Option<VbiosCap>,
+    /// The pool the driver's heap draws from — the manifest's own
+    /// `<memory>` fund when it declared one, else the DMA pool again.
+    pub heap_pool: u64,
+    /// The driver package's staged firmware, declaration order
+    /// (`ROLE_FIRMWARE`): read-only frames, one per file the manager
+    /// found and verified against the manifest's pin. A file the
+    /// package declares but the manager did not find is absent.
+    pub firmware: Vec<FirmwareCap>,
+}
+
+/// One staged firmware file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirmwareCap {
+    /// The frame cap (`READ | MAP`).
+    pub cap: u64,
+    /// The file's length in bytes.
+    pub len: u64,
+    /// The file name's word (`devabi::dev_name_hash`).
+    pub name_word: u64,
+}
+
+/// A display adapter's video BIOS: the manager's boot-time copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosCap {
+    /// The frame cap (`READ | MAP`).
+    pub cap: u64,
+    /// The image's length in bytes.
+    pub len: u64,
 }
 
 impl Kit {
+    /// The staged firmware file called `name`, if the manager granted it.
+    pub fn firmware_named(&self, name: &str) -> Option<&FirmwareCap> {
+        let word = devabi::dev_name_hash(name.as_bytes());
+        self.firmware.iter().find(|f| f.name_word == word)
+    }
+
     /// The window covering `[base, base + size)`, if the endowment
     /// holds one (the register file's authority — a driver maps its
     /// BAR through exactly this).
@@ -108,7 +149,7 @@ impl Kit {
         for entry in tranche.entries() {
             match entry.kind {
                 ROLE_DEVICE if device.is_none() => {
-                    device = Some(DeviceCap { cap: entry.handle, ecam_id: entry.badge })
+                    device = Some(DeviceCap { cap: entry.handle, ecam_id: entry.badge, dma_bits: entry.aux as u8 })
                 }
                 ROLE_IRQ => irqs.push(IrqCap { cap: entry.handle, line: entry.badge as u32 }),
                 ROLE_MMIO => {
@@ -135,6 +176,14 @@ impl Kit {
             pool: tranche.dma_pool()?.handle,
             config: config.or_else(|| pick_config(&windows, device.as_ref().unwrap())),
             windows,
+            heap_pool: tranche.heap_pool()?.handle,
+            firmware: tranche
+                .all(nomad::tranche::ROLE_FIRMWARE)
+                .map(|e| FirmwareCap { cap: e.handle, len: e.badge, name_word: e.aux })
+                .collect(),
+            vbios: tranche
+                .first(nomad::tranche::ROLE_VBIOS)
+                .map(|e| VbiosCap { cap: e.handle, len: e.badge }),
         })
     }
 
@@ -231,7 +280,7 @@ mod tests {
         assert_eq!(kit.service_ep, 0x31);
         assert_eq!(
             kit.device,
-            DeviceCap { cap: 0x30, ecam_id: devabi::ecam_id(0, 4, 0) }
+            DeviceCap { cap: 0x30, ecam_id: devabi::ecam_id(0, 4, 0), dma_bits: 0 }
         );
         assert_eq!(
             kit.irqs,
@@ -247,6 +296,41 @@ mod tests {
             "the ECAM slice has exactly one page even with its BDF encoded"
         );
         assert_eq!(kit.windows.len(), 2);
+    }
+
+    #[test]
+    fn firmware_files_are_found_by_name() {
+        let page = full_page();
+        assert!(Kit::discover_page(&page).unwrap().firmware.is_empty());
+        let mut with = Tranche::parse(&page).unwrap().entries().to_vec();
+        for (i, name) in ["navi10_sos.bin", "navi10_ta.bin"].iter().enumerate() {
+            with.push(Entry {
+                kind: nomad::tranche::ROLE_FIRMWARE,
+                handle: 0x50 + i as u64,
+                badge: 0x1000 * (i as u64 + 1),
+                aux: devabi::dev_name_hash(name.as_bytes()),
+            });
+        }
+        let mut page = [0u8; 4096];
+        encode_page(&mut page, &with).expect("fits");
+        let kit = Kit::discover_page(&page).unwrap();
+        assert_eq!(kit.firmware.len(), 2);
+        assert_eq!(kit.firmware_named("navi10_ta.bin").map(|f| (f.cap, f.len)), Some((0x51, 0x2000)));
+        assert!(kit.firmware_named("navi14_ta.bin").is_none());
+    }
+
+    #[test]
+    fn the_video_bios_is_optional_and_carries_its_length() {
+        let page = full_page();
+        assert_eq!(Kit::discover_page(&page).unwrap().vbios, None);
+        let mut with = Tranche::parse(&page).unwrap().entries().to_vec();
+        with.push(Entry { kind: nomad::tranche::ROLE_VBIOS, handle: 0x3A, badge: 0xE000, aux: 15 });
+        let mut page = [0u8; 4096];
+        encode_page(&mut page, &with).expect("fits");
+        assert_eq!(
+            Kit::discover_page(&page).unwrap().vbios,
+            Some(VbiosCap { cap: 0x3A, len: 0xE000 })
+        );
     }
 
     #[test]

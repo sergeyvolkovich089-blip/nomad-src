@@ -704,8 +704,9 @@ extern "C" fn _start(tranche_va: usize, _: usize) -> ! {
     let bar_cap = CapHandle(bar.handle as usize);
     checked(mem::mem_map(bar_cap, CapKind::Ref, as_cap, CapKind::Ref, MMIO_VA,
         Rights::READ.union(Rights::WRITE)), "xHCI BAR map");
-    let device = CapHandle(first(tranche::ROLE_DEVICE).handle as usize);
-    checked(dma::dma_attach_kind(device, CapKind::Ref), "attach xHCI DMA");
+    let device_entry = first(tranche::ROLE_DEVICE);
+    let device = CapHandle(device_entry.handle as usize);
+    checked(dma::dma_attach_bits(device, CapKind::Ref, device_entry.aux as u8), "attach xHCI DMA");
     let slabs = dma_pool::DmaPool::new(dma_fund.0 as u64, as_cap.0 as u64, device.0 as u64)
         .unwrap_or_else(|code| fail(&alloc::format!("allocate xHCI DMA memory: {code}")));
     let dma = DeviceDma::new(

@@ -52,6 +52,14 @@ pub const COMMAND_MEMORY: u16 = 0x0002;
 /// Command-register bit 2: bus mastering — the device's right to
 /// initiate transactions (every DMA driver's second gate).
 pub const COMMAND_BUS_MASTER: u16 = 0x0004;
+/// Command-register bit 10: the INTx pin is silenced (a function that
+/// signals by MSI/MSI-X turns its legacy line off).
+pub const COMMAND_INTX_DISABLE: u16 = 0x0400;
+/// The status register's write-1-to-clear error bits (PCI 3.0
+/// §6.2.3): master data parity error (8), signaled target abort (11),
+/// received target abort (12), received master abort (13), signaled
+/// system error (14), detected parity error (15).
+pub const STATUS_RW1C_ERRORS: u16 = 0xF900;
 
 /// Which address space a BAR decodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,7 +119,7 @@ pub fn bars<W: ConfigWindow>(
     }
     let mut index: u8 = 0;
     while index < 6 {
-        let reg = REG_BAR0 + index * 4;
+        let reg = REG_BAR0 + index as u16 * 4;
         let original = window.read32(bus, device, function, reg);
         let io = original & 0x1 != 0;
         let space = if io { BarSpace::Io } else { BarSpace::Memory };
@@ -176,8 +184,13 @@ pub fn bars<W: ConfigWindow>(
 
 /// Opens gates in the command register (the low half of `0x04`): a
 /// read-modify-write that ORs `bits` in and never clears — the boot
-/// environment's settings survive, the status half rides back
-/// verbatim.
+/// environment's settings survive.
+///
+/// The status half (the high 16 bits of the same dword) is
+/// write-1-to-clear on real hardware: writing back what was read would
+/// wipe every latched error bit (a master abort the driver has yet to
+/// see, say). The write therefore carries **zeros** there — a no-op
+/// for RW1C bits and for the read-only rest.
 pub fn command_enable<W: ConfigWindow>(
     window: &mut W,
     bus: u8,
@@ -187,9 +200,44 @@ pub fn command_enable<W: ConfigWindow>(
 ) {
     let word = window.read32(bus, device, function, REG_COMMAND);
     let opened = (word as u16) | bits;
-    // The full dword goes back: command low half OR'ed open, status
-    // high half exactly as read.
-    window.write32(bus, device, function, REG_COMMAND, (word & 0xFFFF_0000) | opened as u32);
+    window.write32(bus, device, function, REG_COMMAND, opened as u32);
+}
+
+/// Closes gates in the command register: clears `bits` and keeps the
+/// rest (the status half written as zeros, see [`command_enable`]).
+pub fn command_disable<W: ConfigWindow>(
+    window: &mut W,
+    bus: u8,
+    device: u8,
+    function: u8,
+    bits: u16,
+) {
+    let word = window.read32(bus, device, function, REG_COMMAND);
+    let closed = (word as u16) & !bits;
+    window.write32(bus, device, function, REG_COMMAND, closed as u32);
+}
+
+/// Reads and acknowledges the status register's latched error bits:
+/// returns the set that was latched and writes exactly those ones back
+/// (RW1C), leaving the command half untouched.
+pub fn status_take_errors<W: ConfigWindow>(
+    window: &mut W,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> u16 {
+    let word = window.read32(bus, device, function, REG_COMMAND);
+    let errors = ((word >> 16) as u16) & STATUS_RW1C_ERRORS;
+    if errors != 0 {
+        window.write32(
+            bus,
+            device,
+            function,
+            REG_COMMAND,
+            (word & 0xFFFF) | ((errors as u32) << 16),
+        );
+    }
+    errors
 }
 
 #[cfg(all(test, feature = "alloc"))]
@@ -305,25 +353,77 @@ mod tests {
         assert_eq!(&raw[at + REG_BAR0 as usize..at + REG_BAR0 as usize + 4], &[0, 0, 0, 0]);
     }
 
+    /// A command/status dword with real RW1C semantics in the high
+    /// half — the image's plain store would hide the bug the gate
+    /// must avoid.
+    struct Rw1c {
+        command: u16,
+        status: u16,
+        writes: std::vec::Vec<u32>,
+    }
+
+    impl ConfigWindow for Rw1c {
+        fn read32(&self, _b: u8, _d: u8, _f: u8, off: u16) -> u32 {
+            match off {
+                REG_VENDOR_ID => 0xC158_1415,
+                REG_COMMAND => (self.status as u32) << 16 | self.command as u32,
+                _ => 0,
+            }
+        }
+        fn write32(&mut self, _b: u8, _d: u8, _f: u8, off: u16, v: u32) {
+            if off == REG_COMMAND {
+                self.writes.push(v);
+                self.command = v as u16;
+                self.status &= !((v >> 16) as u16 & STATUS_RW1C_ERRORS);
+            }
+        }
+    }
+
     #[test]
     fn command_enable_ors_and_never_clears() {
         let mut img = EcamImage::new();
         img.add_function(0, 4, 0, 0x1415, 0xC158, 0x0700_02);
-        // The boot environment's words: status 0x5555 in the high
-        // half, I/O + memory decoding on in the command half.
-        img.write32(0, 4, 0, REG_COMMAND, 0x5555_0003);
+        // The boot environment's words: I/O + memory decoding on in
+        // the command half.
+        img.write32(0, 4, 0, REG_COMMAND, 0x0000_0003);
         command_enable(&mut img, 0, 4, 0, COMMAND_MEMORY | COMMAND_BUS_MASTER);
         assert_eq!(
             img.read32(0, 4, 0, REG_COMMAND),
-            0x5555_0007,
-            "OR'd in, status untouched, nothing cleared"
+            0x0000_0007,
+            "OR'd in, nothing cleared"
         );
         // Idempotent: the same bits again change nothing.
         command_enable(&mut img, 0, 4, 0, COMMAND_MEMORY | COMMAND_BUS_MASTER);
-        assert_eq!(img.read32(0, 4, 0, REG_COMMAND), 0x5555_0007);
+        assert_eq!(img.read32(0, 4, 0, REG_COMMAND), 0x0000_0007);
+        command_disable(&mut img, 0, 4, 0, COMMAND_BUS_MASTER);
+        assert_eq!(img.read32(0, 4, 0, REG_COMMAND), 0x0000_0003);
+        // The image's status half is hardware-shaped: a latched master
+        // abort plus the capability-list bit survive the gates.
+        img.set_status(0, 4, 0, 0x2010);
+        command_enable(&mut img, 0, 4, 0, COMMAND_MEMORY);
+        assert_eq!(img.read32(0, 4, 0, REG_COMMAND), 0x2010_0003);
+        assert_eq!(status_take_errors(&mut img, 0, 4, 0), 0x2000);
+        assert_eq!(img.read32(0, 4, 0, REG_COMMAND), 0x0010_0003);
         // The spec's own values.
         assert_eq!(COMMAND_IO, 0x0001);
         assert_eq!(COMMAND_MEMORY, 0x0002);
         assert_eq!(COMMAND_BUS_MASTER, 0x0004);
+    }
+
+    #[test]
+    fn the_gates_never_clear_latched_status_errors() {
+        // Received master abort (13) and capability list (4) latched.
+        let mut cfg = Rw1c { command: 0x0003, status: 0x2010, writes: std::vec![] };
+        command_enable(&mut cfg, 0, 0, 0, COMMAND_BUS_MASTER);
+        assert_eq!(cfg.command, 0x0007);
+        assert_eq!(cfg.status, 0x2010, "the latched abort survives the gate");
+        assert!(cfg.writes.iter().all(|w| w >> 16 == 0), "zeros in the status half");
+        command_disable(&mut cfg, 0, 0, 0, COMMAND_IO);
+        assert_eq!(cfg.status, 0x2010);
+        // Acknowledging takes exactly the latched errors.
+        assert_eq!(status_take_errors(&mut cfg, 0, 0, 0), 0x2000);
+        assert_eq!(cfg.status, 0x0010, "only the RW1C error cleared");
+        assert_eq!(cfg.command, 0x0006, "the command half untouched");
+        assert_eq!(status_take_errors(&mut cfg, 0, 0, 0), 0, "nothing latched now");
     }
 }

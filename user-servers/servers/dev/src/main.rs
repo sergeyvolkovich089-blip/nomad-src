@@ -57,6 +57,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use devabi::DEV_BRAND_FS;
@@ -298,6 +299,151 @@ fn claim_pci_resources(
     Ok(RuntimePci { found, devices, frames, routes, ports })
 }
 
+/// The scratch windows of the video BIOS capture: the ROM (claimed
+/// device memory, read-only) and the RAM frame it is copied into. Both
+/// are mapped and unmapped inside one capture, never concurrently live
+/// with another.
+const VBIOS_ROM_WINDOW: usize = 0x0000_4500_0000_0000;
+const VBIOS_RAM_WINDOW: usize = 0x0000_4501_0000_0000;
+
+/// Copies a display function's video BIOS into a RAM frame Dev owns
+/// (`srv_dev::vbios` — the sequence and the image check). `None`: not
+/// a display adapter, no assigned ROM, no authority, or an image that
+/// failed its check — never fatal, the driver has other sources.
+/// Returns `(frame cap word, byte length)`.
+fn capture_vbios(
+    br: &Birthrights,
+    window: &mut srv_dev::bootstrap::EcamMapping,
+    info: &FunctionInfo,
+) -> Option<(u64, u64)> {
+    use nomad::cap::{CapHandle, CapKind, Rights};
+    if br.group == 0 || !srv_dev::vbios::wants_vbios(info) {
+        return None;
+    }
+    let as_handle = nomad::caps::handle_of(br.as_cap as u64);
+    let as_kind = nomad::caps::kind_of(br.as_cap as u64);
+    srv_dev::vbios::with_rom_decoded(window, info, |rom| {
+        // Claim only what can be an image: the ROM's first VBIOS_MAX bytes.
+        let span = rom.size.min(srv_dev::vbios::VBIOS_MAX as u64).max(4096);
+        let span = (span + 4095) & !4095;
+        let claim = match nomad::resources::claim(
+            nomad::caps::handle_of(br.group as u64),
+            nomad::caps::kind_of(br.group as u64),
+            nomad::boot::RES_MMIO,
+            rom.base,
+            span,
+            nomad::boot::RES_R | nomad::boot::RES_W | nomad::boot::RES_CACHE_UC,
+        ) {
+            nomad::SysResult::Ok(h) => CapHandle(h),
+            nomad::SysResult::Err(_) => return None,
+        };
+        let result = (|| {
+            if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
+                claim, CapKind::Owned, as_handle, as_kind, VBIOS_ROM_WINDOW, Rights::READ,
+            ) {
+                return None;
+            }
+            let rom_at = VBIOS_ROM_WINDOW as *const u32;
+            let mut header = [0u8; srv_dev::vbios::HEADER_BYTES];
+            for (i, word) in header.chunks_exact_mut(4).enumerate() {
+                // SAFETY: the window maps `span` (>= 4096) bytes of ROM.
+                let v = unsafe { core::ptr::read_volatile(rom_at.add(i)) };
+                word.copy_from_slice(&v.to_le_bytes());
+            }
+            let len = srv_dev::vbios::image_len(&header, info, rom.size)?;
+            let pages = len.div_ceil(4096);
+            let order = pages.next_power_of_two().trailing_zeros() as usize;
+            let frame = match nomad::mem::mem_alloc_kind(
+                nomad::caps::handle_of(br.pool_cap as u64),
+                nomad::caps::kind_of(br.pool_cap as u64),
+                order,
+            ) {
+                nomad::SysResult::Ok(h) => CapHandle(h),
+                nomad::SysResult::Err(_) => return None,
+            };
+            let copied = (|| {
+                if let nomad::SysResult::Err(_) = nomad::mem::mem_map(
+                    frame, CapKind::Owned, as_handle, as_kind, VBIOS_RAM_WINDOW,
+                    Rights::READ.union(Rights::WRITE),
+                ) {
+                    return false;
+                }
+                let ram = VBIOS_RAM_WINDOW as *mut u32;
+                for i in 0..len.div_ceil(4) {
+                    // SAFETY: both windows cover `len` rounded up to
+                    // pages (the ROM span >= len, the frame >= pages).
+                    unsafe { core::ptr::write_volatile(ram.add(i), core::ptr::read_volatile(rom_at.add(i))) };
+                }
+                let _ = nomad::mem::mem_unmap_kind(as_handle, as_kind, VBIOS_RAM_WINDOW, (1usize << order) * 4096);
+                true
+            })();
+            if !copied {
+                let _ = nomad::cap::cap_destroy(frame);
+                return None;
+            }
+            Some((nomad::caps::owned_word(frame.0), len as u64))
+        })();
+        let _ = nomad::mem::mem_unmap_kind(as_handle, as_kind, VBIOS_ROM_WINDOW, span as usize);
+        let _ = nomad::cap::cap_destroy(claim);
+        result
+    })
+}
+
+/// `DEV_OP_RESET`'s executor: Dev's own mapping of the whole ECAM
+/// window (config space of every function, parents included) and the
+/// kernel clock. The waits block the manager's loop — a reset is a
+/// rare recovery path, and 100 ms..1 s of a stalled catalog is cheaper
+/// than a second thread touching the same window.
+struct EcamReset {
+    window: srv_dev::bootstrap::EcamMapping,
+    sleeper: nomad::cap::CapHandle,
+    ticks_per_ms: usize,
+}
+
+impl EcamReset {
+    fn new(window: srv_dev::bootstrap::EcamMapping) -> Option<Self> {
+        let sleeper = match nomad::sleep::sleep_handle_create() {
+            nomad::SysResult::Ok(h) => nomad::cap::CapHandle(h),
+            nomad::SysResult::Err(_) => return None,
+        };
+        let freq = match nomad::time::time_freq() {
+            nomad::SysResult::Ok(f) if f > 0 => f,
+            _ => return None,
+        };
+        Some(Self { window, sleeper, ticks_per_ms: (freq / 1000).max(1) })
+    }
+}
+
+impl srv_dev::reset::ResetPort for EcamReset {
+    fn reset(
+        &mut self,
+        info: &FunctionInfo,
+        mode: srv_dev::reset::ResetMode,
+    ) -> Result<(), srv_dev::reset::ResetError> {
+        let parent = srv_dev::reset::find_parent(
+            &self.window,
+            self.window.bus_lo..=self.window.bus_hi,
+            info.bus,
+        );
+        let target = srv_dev::reset::Target {
+            bus: info.bus,
+            device: info.device,
+            function: info.function,
+            parent,
+        };
+        let (sleeper, per_ms) = (self.sleeper, self.ticks_per_ms);
+        let mut sleep = |ms: u32| {
+            let now = match nomad::time::time_now() {
+                nomad::SysResult::Ok(t) => t,
+                nomad::SysResult::Err(_) => return,
+            };
+            let deadline = now.saturating_add(per_ms.saturating_mul(ms as usize));
+            let _ = nomad::sleep::sleep_wait_until(sleeper, nomad::cap::CapKind::Owned, deadline);
+        };
+        srv_dev::reset::reset_function(&mut self.window, target, mode, &mut sleep)
+    }
+}
+
 /// Reads the config window's channel: the loader's v5 `VarTable` (the
 /// shared reader — the window view *is* the table).
 fn read_config(dev: &mut Dev<RealCalls, RealKernel>, config: (u64, u64)) {
@@ -428,6 +574,7 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
     // C3: the scan window for the periodic re-walk — the same window
     // as the boot walk (no window — no periodic scan).
     let mut scan_range: Option<u8> = None;
+    let mut reset_window: Option<srv_dev::bootstrap::EcamMapping> = None;
     if let Some((ecam_cap, _ecam_phys, ecam_pages)) = ecam {
         // The whole window maps into Dev's space — one `MEM_MAP` of
         // the tranche's frame range (the loader granted it as one
@@ -466,6 +613,9 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
             (found, br.devices.clone())
         };
         if br.ecam_bus_lo == 0 { scan_range = Some(bus_range); }
+        reset_window = Some(srv_dev::bootstrap::EcamMapping {
+            base: ECAM_MAP_WINDOW as usize, bus_lo: br.ecam_bus_lo, bus_hi,
+        });
         registry = Registry::from_enumeration(found, |id| {
             caps.iter().find(|(ecam, _)| *ecam == id).map(|&(_, cap)| cap)
         }, 3);
@@ -485,6 +635,12 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
             }
             let spans = srv_dev::hotplug::memory_bars(&mut window, &record.info);
             registry.install_bars(record.info.ecam_id(), spans);
+            // A display adapter's video BIOS, copied while it is still
+            // quiescent (no driver has run); granted at every spawn.
+            if let Some((cap, len)) = capture_vbios(&br, &mut window, &record.info) {
+                srv_dev::transport::vbios_book::install(record.info.ecam_id(), cap, len);
+                srv_dev::fsread::hex_stage(b"dev: vbios bytes=XXXXXXXX.......", len, 17);
+            }
         }
     }
     nomad::log::log(b"dev: ecam walked");
@@ -532,6 +688,9 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
     );
     let mut dev = Dev::new(fs, auth);
     dev.registry = registry;
+    if let Some(ecam_window) = reset_window {
+        dev.reset_port = EcamReset::new(ecam_window).map(|p| Box::new(p) as Box<dyn srv_dev::reset::ResetPort>);
+    }
     // The platform providers: instances of their classes next to the
     // PCI functions (the catalog's `rtc0`, `power0`).
     for &(class, version, badge, ep) in &br.platform {

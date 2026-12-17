@@ -782,6 +782,9 @@ pub const SYS_DEVICE_REGISTER: usize = 48;
 /// Привязать устройство к домену IOMMU: `DMA_ATTACH(device_handle, kind)`.
 ///
 /// Лениво: арена IOVA + домен бэкенда; повторный attach — ошибка.
+/// Необязательный `args[2]` — ширина DMA-адреса устройства в битах
+/// (16..=63; 0 или 64 — всё окно бэкенда): арена сжимается до
+/// `1 << bits`, прочее — `BAD_ARGUMENT`.
 pub const SYS_DMA_ATTACH: usize = 49;
 /// Отобразить кадр в домен устройства:
 /// `DMA_MAP(device_handle, device_kind, frame_handle, frame_kind, rights_bits)

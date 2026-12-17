@@ -47,14 +47,14 @@ use pci::access::ConfigWindow;
 /// The PCI vendor-capability id (the free-form extension slot).
 const CAP_ID_VENDOR: u8 = 0x09;
 /// The virtio capability list's head (the status register's promise).
-const REG_CAP_PTR: u8 = 0x34;
+const REG_CAP_PTR: u16 = 0x34;
 /// `VIRTIO_PCI_CAP_COMMON_CFG` — the modern common configuration.
 const VIRTIO_CFG_COMMON: u8 = 1;
 /// The walk's bound (the config space's own — a lying pointer loop
 /// dies here, the same rule the pci crate's walker keeps).
 const CAP_WALK_MAX: usize = 48;
 /// The first standard BAR register.
-const REG_BAR0: u8 = 0x10;
+const REG_BAR0: u16 = 0x10;
 
 /// The common config's field offsets — virtio 1.1 §4.1.4.3, the
 /// layout table (the same `repr(C)` the crate's own `CommonCfg` is:
@@ -119,12 +119,12 @@ pub trait MsixSys {
 const CAP_ID_MSIX: u8 = 0x11;
 /// The MSI-X capability's message control: the upper half of the
 /// cap's first dword (PCI 3.0 §6.8.2). Read as that dword, shifted.
-const REG_MSIX_CTRL: u8 = 0;
+const REG_MSIX_CTRL: u16 = 0;
 /// The MSI-X capability's table word (its +4): bits 2:0 = the BIR,
 /// bits 31:3 = the table's offset in the BAR. (+8 is the PBA's word;
 /// this module once read the table from there and wrote the vectors
 /// into the pending-bit array.)
-const REG_MSIX_TABLE: u8 = 4;
+const REG_MSIX_TABLE: u16 = 4;
 /// One MSI-X table entry's byte size (address, data, control).
 const MSIX_ENTRY_BYTES: u64 = 16;
 /// The entry's control word bit 0 — the masked bit (the kernel's
@@ -151,7 +151,7 @@ pub fn find_msix_table<W: ConfigWindow>(
     device: u8,
     function: u8,
 ) -> Option<MsixTable> {
-    let mut offset = (window.read32(bus, device, function, REG_CAP_PTR) & 0xFC) as u8;
+    let mut offset = (window.read32(bus, device, function, REG_CAP_PTR) & 0xFC) as u16;
     for _ in 0..CAP_WALK_MAX {
         if offset < 0x40 || offset > 0xFC {
             return None;
@@ -173,7 +173,7 @@ pub fn find_msix_table<W: ConfigWindow>(
                 entries: ((ctrl & 0x7FF) + 1) as u64,
             });
         }
-        offset = ((head >> 8) & 0xFC) as u8;
+        offset = ((head >> 8) & 0xFC) as u16;
         if offset == 0 {
             return None;
         }
@@ -217,7 +217,7 @@ pub fn find_common_cfg<W: ConfigWindow>(
     device: u8,
     function: u8,
 ) -> Option<CommonCfg> {
-    let mut offset = (window.read32(bus, device, function, REG_CAP_PTR) & 0xFC) as u8;
+    let mut offset = (window.read32(bus, device, function, REG_CAP_PTR) & 0xFC) as u16;
     for _ in 0..CAP_WALK_MAX {
         if offset < 0x40 || offset > 0xFC {
             return None; // a pointer into the header: refuse
@@ -241,7 +241,7 @@ pub fn find_common_cfg<W: ConfigWindow>(
                 return Some(CommonCfg { bar, offset: at });
             }
         }
-        offset = ((head >> 8) & 0xFC) as u8;
+        offset = ((head >> 8) & 0xFC) as u16;
         if offset == 0 {
             return None; // the chain's end
         }
@@ -262,7 +262,7 @@ pub fn bar_phys<W: ConfigWindow>(
     if index >= 6 {
         return None;
     }
-    let reg = REG_BAR0 + index * 4;
+    let reg = REG_BAR0 + index as u16 * 4;
     let low = window.read32(bus, device, function, reg);
     if low & 1 != 0 {
         return None; // an I/O BAR
@@ -496,18 +496,18 @@ mod tests {
             Self { space: [0u8; 256] }
         }
 
-        fn put32(&mut self, at: u8, v: u32) {
+        fn put32(&mut self, at: u16, v: u32) {
             self.space[at as usize..at as usize + 4].copy_from_slice(&v.to_le_bytes());
         }
     }
 
     impl ConfigWindow for FakeCfg {
-        fn read32(&self, _bus: u8, _device: u8, _function: u8, reg: u8) -> u32 {
+        fn read32(&self, _bus: u8, _device: u8, _function: u8, reg: u16) -> u32 {
             let at = reg as usize;
             u32::from_le_bytes(self.space[at..at + 4].try_into().unwrap())
         }
 
-        fn write32(&mut self, _bus: u8, _device: u8, _function: u8, reg: u8, v: u32) {
+        fn write32(&mut self, _bus: u8, _device: u8, _function: u8, reg: u16, v: u32) {
             self.put32(reg, v);
         }
     }
@@ -548,7 +548,7 @@ mod tests {
     /// `cap_off` naming `bar` at `bar_off`, and an MSI-X capability at
     /// `msix_off` with its table in the same BAR at `msix_table_off`
     /// (two entries — the wiring's whole need).
-    fn stamp_common(cfg: &mut FakeCfg, cap_off: u8, bar: u8, bar_off: u32) {
+    fn stamp_common(cfg: &mut FakeCfg, cap_off: u16, bar: u8, bar_off: u32) {
         let (_, _, _) = bus();
         let msix_off = cap_off + 16;
         // PCI Status bit 4 (Capabilities List = bit 20 in Command/Status dword).
@@ -592,9 +592,9 @@ mod tests {
         let mut cfg = FakeCfg::new();
         stamp_common(&mut cfg, 0x40, bar_index, 0x100);
         // The BAR register pair (64-bit when the low type bits say 4).
-        cfg.put32(REG_BAR0 + bar_index * 4, bar_value);
+        cfg.put32(REG_BAR0 + bar_index as u16 * 4, bar_value);
         if (bar_value & 0x6) == 0x4 {
-            cfg.put32(REG_BAR0 + bar_index * 4 + 4, bar_high);
+            cfg.put32(REG_BAR0 + bar_index as u16 * 4 + 4, bar_high);
         }
         let page = std::boxed::Box::leak(std::boxed::Box::new(BarPage([0u8; 4096])));
         let bars = Bars::new();

@@ -13,6 +13,8 @@
 #include <string.h>
 #include <uacpi/event.h>
 #include <uacpi/sleep.h>
+#include <uacpi/acpi.h>
+#include <uacpi/tables.h>
 #include <uacpi/uacpi.h>
 
 #define ACPI_CMD_OFF 1 /* platabi::ACPI_CMD_OFF */
@@ -57,6 +59,42 @@ static void tell_srv_dev(const struct pltb_table *table) {
     else
         snprintf(line, sizeof line, "acpi: table sent st=%u new=%u", (unsigned)reply[1], (unsigned)reply[2]);
     nm_log(line);
+    nm_session_close(&s);
+}
+
+#define VFCT_MAX_BYTES (1u << 20)
+
+/* The firmware's VFCT (the video BIOS of adapters with no ROM of their
+ * own) as a copy in a frame srv-dev may only read; srv-dev picks the
+ * image of each function itself. Nothing to send when there is no VFCT. */
+static void send_vfct(void) {
+    uacpi_table vfct;
+    if (uacpi_table_find_by_signature("VFCT", &vfct) != UACPI_STATUS_OK)
+        return;
+    uint32_t len = vfct.hdr->length;
+    const struct nm_entry *door = nm_tranche_find(NM_ROLE_SERVICE, DEV_BRAND_PLATFORM, 0);
+    unsigned order = 0;
+    while (((uint64_t)PLTB_PAGE_BYTES << order) < len)
+        order++;
+    int64_t frame = door && len >= 64 && len <= VFCT_MAX_BYTES ? nm_frame_alloc(order) : -1;
+    if (frame >= 0 && nm_map((uint64_t)frame, (uint64_t)1 << order, PAGE_VA, NOMAD_MAP_CACHE_DEFAULT) < 0)
+        frame = -1;
+    if (frame < 0) {
+        uacpi_table_unref(&vfct);
+        return;
+    }
+    memcpy((void *)(uintptr_t)PAGE_VA, vfct.ptr, len);
+    uacpi_table_unref(&vfct);
+    nm_unmap(PAGE_VA, (uint64_t)PLTB_PAGE_BYTES << order);
+    int64_t ref = nomad_cap_mint((uint64_t)frame, NOMAD_CAP_OWNED,
+                                 NOMAD_RIGHT_READ | NOMAD_RIGHT_MAP | NOMAD_RIGHT_TRANSFER, 0);
+    struct nm_session s;
+    if (ref < 0 || nm_session_open(&s, door->handle, SESSION_VA) != 0)
+        return;
+    uint64_t data[4] = {DEV_OP_PLATFORM, 2, 1, len}, reply[4] = {0};
+    uint64_t caps[4] = {(uint64_t)ref, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP};
+    nm_log(nm_session_call(&s, data, caps, NULL, reply, NULL) == 0 && reply[1] == 0 ? "acpi: vfct sent"
+                                                                                       : "acpi: vfct refused");
     nm_session_close(&s);
 }
 
@@ -117,6 +155,7 @@ int main(void) {
         }
         tell_srv_dev(&table);
     }
+    send_vfct();
     if (!step(uacpi_install_fixed_event_handler(UACPI_FIXED_EVENT_POWER_BUTTON, on_power_button, NULL),
               "acpi: no power button"))
         nm_log("acpi: the power button is not ours");

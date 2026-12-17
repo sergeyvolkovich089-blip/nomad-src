@@ -1098,6 +1098,7 @@ fn spawn_driver_loaded<K: KernelSeam>(
             proc_cap,
             service_ep,
             dev_cap,
+            dma_bits: manifest.dma_bits,
             driver_pool,
             heap_pool,
             irqc_cap,
@@ -1116,6 +1117,8 @@ fn spawn_driver_loaded<K: KernelSeam>(
             media: manifest.media,
             catalog: manifest.catalog,
             timer: manifest.timer,
+            reset: manifest.reset,
+            firmware: &manifest.firmware,
         },
     );
 
@@ -1154,7 +1157,7 @@ fn birthrights_and_start<K: KernelSeam>(
         .map_err(|e| grant_at(2, e))?;
     // [+2] the device cap — exactly one function (the least-privilege
     // rule: a compromised driver holds one device, never the bus).
-    kernel.device_grant(b.proc_cap, b.dev_cap).map_err(|e| grant_at(3, e))?;
+    kernel.device_grant(b.proc_cap, b.dev_cap, b.dma_bits).map_err(|e| grant_at(3, e))?;
     // [+3..] the manifest's GSI lines, manifest order.
     for &line in b.irqs {
         kernel.irq_create(b.proc_cap, b.irqc_cap, line as u64).map_err(|e| grant_at(4, e))?;
@@ -1202,12 +1205,20 @@ fn birthrights_and_start<K: KernelSeam>(
     // boot): a PIO device's register file — `ROLE_IOPORT` grants after
     // the memory windows.
     kernel.ioport_grant(b.proc_cap, b.function_id).map_err(|e| grant_at(8, e))?;
+    // The captured video BIOS (a display adapter's `ROLE_VBIOS`), if
+    // boot got one: absent is normal — the driver has other sources.
+    kernel.vbios_grant(b.proc_cap, b.function_id).map_err(|e| grant_at(15, e))?;
+    // The package's staged firmware (`ROLE_FIRMWARE`, declaration order).
+    kernel.firmware_grant(b.proc_cap, b.firmware).map_err(|e| grant_at(17, e))?;
     // The FS media lane for a `<media/>` driver (a storage controller).
     if b.media && kernel.media_grant(b.proc_cap, b.service_ep).map_err(|e| grant_at(11, e))?.is_none() {
         crate::fsread::hex_stage(b"dev: media lane absent XXXXXXXX.", b.function_id, 23);
     }
     if b.catalog && kernel.catalog_grant(b.proc_cap).map_err(|e| grant_at(12, e))?.is_none() {
         crate::fsread::hex_stage(b"dev: no catalog door XXXXXXXX...", b.function_id, 21);
+    }
+    if b.reset && kernel.reset_grant(b.proc_cap, b.function_id).map_err(|e| grant_at(16, e))?.is_none() {
+        crate::fsread::hex_stage(b"dev: no reset door XXXXXXXX.....", b.function_id, 19);
     }
     if b.timer && kernel.timer_grant(b.proc_cap).map_err(|e| grant_at(13, e))?.is_none() {
         crate::fsread::hex_stage(b"dev: no timer door XXXXXXXX.....", b.function_id, 19);
@@ -1244,6 +1255,8 @@ struct Birthrights<'a> {
     proc_cap: u64,
     service_ep: u64,
     dev_cap: u64,
+    /// The manifest's DMA address width, riding in `ROLE_DEVICE`'s `aux`.
+    dma_bits: u8,
     driver_pool: u64,
     /// The heap's own fund (`<memory pages>`; `None` — the DMA fund).
     heap_pool: Option<u64>,
@@ -1268,6 +1281,10 @@ struct Birthrights<'a> {
     catalog: bool,
     /// The manifest's `<grant service="timer"/>`: convey SRV.Timer's sender.
     timer: bool,
+    /// The manifest's `<grant service="reset"/>`: convey the function's reset door.
+    reset: bool,
+    /// The manifest's `<firmware/>` list: the staged files to convey.
+    firmware: &'a [crate::manifest::FirmwareRef],
 }
 
 #[cfg(test)]
@@ -1416,7 +1433,7 @@ mod tests {
         );
         assert_eq!(
             dialogue[5],
-            KCall::DeviceGrant { receiver: 0xA001, dev: DEV, out: 0x5003 }
+            KCall::DeviceGrant { receiver: 0xA001, dev: DEV, dma_bits: 64, out: 0x5003 }
         );
         assert_eq!(
             dialogue[6],

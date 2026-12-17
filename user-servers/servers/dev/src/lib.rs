@@ -85,4 +85,8 @@ pub mod standreg;
 #[cfg(feature = "manager")]
 pub mod transport;
 
+pub mod vbios;
+
+pub mod reset;
+
 pub mod bootstrap;

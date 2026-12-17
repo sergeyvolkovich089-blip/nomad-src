@@ -553,7 +553,7 @@ impl ConfigurationAccess for NicConfig {
         // The grant's window answers only its own function; the
         // offset is a byte offset, dword-aligned.
         self.window
-            .read32(self.bus, self.device, self.function, register_offset)
+            .read32(self.bus, self.device, self.function, register_offset as u16)
     }
 
     fn write_word(
@@ -563,7 +563,7 @@ impl ConfigurationAccess for NicConfig {
         data: u32,
     ) {
         self.window
-            .write32(self.bus, self.device, self.function, register_offset, data)
+            .write32(self.bus, self.device, self.function, register_offset as u16, data)
     }
 
     // SAFETY: the window is `Copy` (a plain register base) — the

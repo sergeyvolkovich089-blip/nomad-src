@@ -61,6 +61,7 @@ static const char *serving_text(uint32_t class, char *buf, size_t cap) {
     case NM_DEV_CLASS_RTC: return "rtc";
     case NM_DEV_CLASS_POWER: return "power";
     case NM_DEV_CLASS_INPUT: return "input";
+    case NM_DEV_CLASS_DISPLAY: return "display";
     default: snprintf(buf, cap, "%04x:%04x", class >> 16, class & 0xFFFF); return buf;
     }
 }

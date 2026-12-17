@@ -219,7 +219,9 @@ impl<C: CallTransport, K: KernelSeam> nomad::server::Handler for Dev<C, K> {
             | nomad::abi::TASK_DEATH_FAULT) as u64;
         let marker = crate::transport::DRIVER_EXIT_BADGE;
         if badge & marker != 0 && data[1] & death_mask != 0 {
-            self.on_death_notification(nomad::caps::owned_word((badge & !marker) as usize));
+            let exited = data[1] & nomad::abi::TASK_DEATH_EXIT as u64 != 0;
+            let declined = exited && data[1] & 0xFFFF_FFFF == devabi::DRV_EXIT_PROBE_DECLINED;
+            self.on_exit_notification(nomad::caps::owned_word((badge & !marker) as usize), declined);
         } else if badge == DEV_BRAND_DEATH {
             self.on_death_notification(data[0]);
         }

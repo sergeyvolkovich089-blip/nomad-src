@@ -1,0 +1,57 @@
+/// SRV.Acpi, the display-adapter method door (ROADMAP 6.6; not served yet).
+/// The VFCT video BIOS needs no door: srv-acpi pushes the table to
+/// srv-dev (DEV_OP_PLATFORM key 1) and srv-dev grants the image as
+/// ROLE_VBIOS. What is left here is what needs a call and an answer:
+/// the allow-listed methods of the adapter's ACPI node.
+///
+/// The door is per device: srv-dev mints it with a badge naming the
+/// driver's PCI function (bus, device, function), and the server
+/// answers only about that function. A client cannot name another
+/// BDF; there is no field to put one in.
+///
+/// Methods are an allow-list (ATIF, ATCS, ATRM), evaluated on the ACPI
+/// node of the badge's function. Arguments and results travel in a
+/// frame; the server never hands out a pointer into AML memory.
+protocol acpi version 1;
+prefix ACPI;
+out c "include/nomad/proto/acpi.h";
+
+/// The brand srv-acpi mints a driver's door with (the badge carries the
+/// function: bus << 16 | device << 8 | function).
+const DOOR_BRAND: u64 = tag("acpd");
+
+/// Success.
+status OK = 0;
+/// The opcode is not one this server speaks.
+status E_BAD_OPCODE = 1;
+/// No such table, image or node for this function.
+status E_NOT_FOUND = 2;
+/// The method is not on the allow-list.
+status E_REFUSED = 3;
+/// The method failed or its answer does not fit the reply frame.
+status E_FAILED = 4;
+/// The request is malformed (argument frame missing, length out of range).
+status E_BAD_ARGUMENT = 5;
+
+/// The methods a driver may call on its function's node.
+const METHOD_ATIF: u64 = 1;
+const METHOD_ATCS: u64 = 2;
+const METHOD_ATRM: u64 = 3;
+/// The largest argument or reply buffer (one page).
+const BUF_MAX: usize = 4096;
+
+/// Calls one allow-listed method on the function's ACPI node. `a` is the
+/// method, `b` the byte length of the argument buffer in the frame the
+/// request carries (it may be empty). The reply's `r0` is the length of
+/// the result written back into the same frame.
+op METHOD = 2 {
+    request {
+        a method: u64;
+        b arg_length: u64;
+        cap0 buffer: cap;
+    }
+    reply {
+        r0 result_length: u64;
+        cap0 buffer: cap;
+    }
+}

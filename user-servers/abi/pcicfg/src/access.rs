@@ -42,31 +42,52 @@ use crate::EcamWindow;
 /// `0x00` — the identification dword: vendor id in the low half,
 /// device id in the high half. An open slot reads `0xFFFF` in the
 /// vendor half — the walk's no-device witness.
-pub const REG_VENDOR_ID: u8 = 0x00;
+pub const REG_VENDOR_ID: u16 = 0x00;
 /// `0x04` — the command dword: command register in the low half
 /// ([`crate::COMMAND_IO`] and friends), status register in the high
 /// half (write-1-to-clear on real hardware — a read-modify-write must
 /// carry it back verbatim).
-pub const REG_COMMAND: u8 = 0x04;
+pub const REG_COMMAND: u16 = 0x04;
 /// `0x08` — the class dword: the 24-bit class:subclass:prog-if triple
 /// in bits 31:8, the revision id in bits 7:0.
-pub const REG_CLASS_REVISION: u8 = 0x08;
+pub const REG_CLASS_REVISION: u16 = 0x08;
 /// `0x0C` — the layout dword: BIST in bits 31:24, the header type in
 /// bits 23:16 (bit 7 of the byte = multi-function, valid in function
 /// 0's header only), latency timer in bits 15:8, cache line size in
 /// bits 7:0.
-pub const REG_HEADER_LAYOUT: u8 = 0x0C;
+pub const REG_HEADER_LAYOUT: u16 = 0x0C;
 /// `0x10` — BAR0, the first of the six address registers (`0x10` ..
 /// `0x27`, a dword each; see [`crate::bar`]).
-pub const REG_BAR0: u8 = 0x10;
+pub const REG_BAR0: u16 = 0x10;
 /// `0x18` — type-1 (bridge) headers only: the bus numbers dword —
 /// primary in bits 7:0, secondary in bits 15:8, subordinate in bits
 /// 23:16.
-pub const REG_BRIDGE_BUS_NUMBERS: u8 = 0x18;
+pub const REG_BRIDGE_BUS_NUMBERS: u16 = 0x18;
 /// `0x34` — the capabilities pointer: the head of the linked list the
 /// virtio caps walk (and the MSI-X wiring) follows, dword-granular
 /// (`ptr & !0x3`), `0x00` = the list's end.
-pub const REG_CAP_PTR: u8 = 0x34;
+pub const REG_CAP_PTR: u16 = 0x34;
+/// `0x30` — type-0 headers only: the Expansion ROM base address
+/// register (PCI 3.0 §6.2.5.2) — address bits 31:11, the ROM decoder
+/// enable in bit 0. The VBIOS of a discrete GPU lives behind it.
+pub const REG_EXPANSION_ROM: u16 = 0x30;
+/// `0x3C` — interrupt line (bits 7:0) and pin (bits 15:8).
+pub const REG_INTERRUPT: u16 = 0x3C;
+/// The first byte past the conventional 256-byte header: PCIe
+/// extended capabilities live in `0x100 .. 0x1000` (PCIe §7.6).
+pub const EXTENDED_CONFIG_BASE: u16 = 0x100;
+/// The size of one function's configuration space (PCIe: 4 KiB). A
+/// register offset at or beyond it addresses another function's slice
+/// — every window refuses it (reads all-ones, drops writes).
+pub const CONFIG_SPACE_SIZE: u16 = 0x1000;
+
+/// Whether `register_offset` names a dword inside one function's
+/// 4 KiB space — the bound every window enforces before it touches
+/// memory (a `u16` offset could otherwise walk into the neighbour's
+/// slice).
+pub const fn in_config_space(register_offset: u16) -> bool {
+    register_offset <= CONFIG_SPACE_SIZE - 4
+}
 
 // ---------------------------------------------------------------------------
 // The seam
@@ -82,11 +103,11 @@ pub const REG_CAP_PTR: u8 = 0x34;
 pub trait ConfigWindow {
     /// Reads the `register_offset` dword of function
     /// `(bus, device, function)`'s configuration space.
-    fn read32(&self, bus: u8, device: u8, function: u8, register_offset: u8) -> u32;
+    fn read32(&self, bus: u8, device: u8, function: u8, register_offset: u16) -> u32;
 
     /// Writes the `register_offset` dword of function
     /// `(bus, device, function)`'s configuration space.
-    fn write32(&mut self, bus: u8, device: u8, function: u8, register_offset: u8, value: u32);
+    fn write32(&mut self, bus: u8, device: u8, function: u8, register_offset: u16, value: u32);
 }
 
 // ---------------------------------------------------------------------------
@@ -127,7 +148,7 @@ impl FunctionWindow {
     /// The address of `register_offset`'s dword — the slice's own base
     /// plus the offset (the standard 256-byte header lives at the
     /// slice's start).
-    pub const fn address(&self, register_offset: u8) -> u64 {
+    pub const fn address(&self, register_offset: u16) -> u64 {
         self.base + register_offset as u64
     }
 
@@ -139,20 +160,21 @@ impl FunctionWindow {
 }
 
 impl ConfigWindow for FunctionWindow {
-    fn read32(&self, bus: u8, device: u8, function: u8, register_offset: u8) -> u32 {
-        if !self.owns(bus, device, function) {
+    fn read32(&self, bus: u8, device: u8, function: u8, register_offset: u16) -> u32 {
+        if !self.owns(bus, device, function) || !in_config_space(register_offset) {
             // The grant is this function's own slice: a foreign triple
-            // answers the architectural no-device word.
+            // (or an offset past the 4 KiB slice) answers the
+            // architectural no-device word.
             return u32::MAX;
         }
         // SAFETY: the caller — the composition root that mapped the
         // grant — guarantees the mapping covers [base, base + 4 KiB);
-        // a u8 register offset stays inside it.
+        // `in_config_space` kept the offset inside it.
         unsafe { core::ptr::read_volatile(self.address(register_offset) as *const u32) }
     }
 
-    fn write32(&mut self, bus: u8, device: u8, function: u8, register_offset: u8, value: u32) {
-        if !self.owns(bus, device, function) {
+    fn write32(&mut self, bus: u8, device: u8, function: u8, register_offset: u16, value: u32) {
+        if !self.owns(bus, device, function) || !in_config_space(register_offset) {
             return; // not the window's grant to spend
         }
         // SAFETY: see `read32`.
@@ -200,7 +222,7 @@ pub struct EcamImage {
     /// (bus, device, function, register offset). Writes to a scripted
     /// BAR stick only in these bits — the hardwired size and flag
     /// bits never do.
-    bar_writable: BTreeMap<(u8, u8, u8, u8), u32>,
+    bar_writable: BTreeMap<(u8, u8, u8, u16), u32>,
 }
 
 #[cfg(feature = "alloc")]
@@ -232,8 +254,11 @@ impl EcamImage {
         bus: u8,
         device: u8,
         function: u8,
-        register_offset: u8,
+        register_offset: u16,
     ) -> Option<usize> {
+        if !in_config_space(register_offset) {
+            return None; // past the function's own 4 KiB
+        }
         let at = (bus as usize) << 20
             | (device as usize) << 15
             | (function as usize) << 12
@@ -326,6 +351,15 @@ impl EcamImage {
         self.ensure_bus(subordinate);
     }
 
+    /// Bakes the status register (the high half of `0x04`) — the
+    /// fixture's way to latch errors or advertise a capability list;
+    /// `write32` treats the half as hardware does (read-only, RW1C).
+    pub fn set_status(&mut self, bus: u8, device: u8, function: u8, status: u16) {
+        let at = self.scripted_offset(bus, device, function) + REG_COMMAND as usize;
+        let word = self.load32(at);
+        self.put32(at, ((status as u32) << 16) | (word & 0xFFFF));
+    }
+
     /// Bakes an assigned BAR: `index` (`0..=5`) decodes to the
     /// register at `0x10 + 4 * index`, holding `base` with the flag
     /// nibble OR'ed in.
@@ -356,7 +390,7 @@ impl EcamImage {
             "a BAR size is a power-of-two byte count"
         );
         let at = self.scripted_offset(bus, device, function);
-        let reg = REG_BAR0 + index * 4;
+        let reg = REG_BAR0 + index as u16 * 4;
         let io = flags & 0x1 != 0;
         // The register value: the flag-stripped base with the flag
         // nibble OR'ed back in.
@@ -399,7 +433,7 @@ impl Deref for EcamImage {
 
 #[cfg(feature = "alloc")]
 impl ConfigWindow for EcamImage {
-    fn read32(&self, bus: u8, device: u8, function: u8, register_offset: u8) -> u32 {
+    fn read32(&self, bus: u8, device: u8, function: u8, register_offset: u16) -> u32 {
         match self.backing_offset(bus, device, function, register_offset) {
             // Beyond the covered buses the image answers the way an
             // open ECAM slot does: all ones.
@@ -408,10 +442,21 @@ impl ConfigWindow for EcamImage {
         }
     }
 
-    fn write32(&mut self, bus: u8, device: u8, function: u8, register_offset: u8, value: u32) {
+    fn write32(&mut self, bus: u8, device: u8, function: u8, register_offset: u16, value: u32) {
         let Some(at) = self.backing_offset(bus, device, function, register_offset) else {
             return; // an open slot keeps no words
         };
+        if register_offset == REG_COMMAND {
+            // The status half behaves like silicon: read-only, except
+            // the RW1C error bits a written one clears. (A fixture that
+            // stored the word verbatim would hide a driver that wipes
+            // latched errors — or its own capability-list bit.)
+            let old = self.load32(at);
+            let clear = (value >> 16) & crate::bar::STATUS_RW1C_ERRORS as u32;
+            let status = (old >> 16) & !clear;
+            self.put32(at, (status << 16) | (value & 0xFFFF));
+            return;
+        }
         match self.bar_writable.get(&(bus, device, function, register_offset)) {
             // A scripted BAR: only the writable address bits stick —
             // the hardwired size and flag bits never do. This is the

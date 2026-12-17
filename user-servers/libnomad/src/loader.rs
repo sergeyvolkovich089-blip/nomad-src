@@ -763,6 +763,7 @@ pub fn rights_for_role(role: u64) -> Rights {
         tranche::ROLE_DEVICE => Rights::READ.union(Rights::WRITE).union(Rights::MAP),
         tranche::ROLE_DISPLAY => Rights::READ.union(Rights::WRITE).union(Rights::MAP),
         tranche::ROLE_LOG => Rights::READ.union(Rights::MAP),
+        tranche::ROLE_VBIOS | tranche::ROLE_FIRMWARE => Rights::READ.union(Rights::MAP),
         // The door mint: senders of the child's own door (WRITE to send,
         // TRANSFER to convey them); the grant comes delegable (MINT).
         tranche::ROLE_DOOR_MINT => Rights::WRITE.union(Rights::TRANSFER),

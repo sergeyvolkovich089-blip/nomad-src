@@ -85,6 +85,55 @@ _Static_assert(offsetof(drv_kit_t, irq_lines) == 9 * 8 + DRV_IRQ_MAX * 8,
  * authority is missing (exit: the supervisor counts the failure). */
 int drv_discover(drv_kit_t *out, uint64_t tranche_va);
 
+/* ---- the extended kit: a driver with its own loop -------------------*/
+
+/* A driver that is not a GIO stream (a GPU) runs its own loop: it only
+ * needs the endowment, decoded. drv_discover2 is discovery and nothing
+ * else — no probe, no serve. */
+
+#define DRV_WINDOW_MAX 8
+
+typedef struct drv_window {
+    uint64_t cap;   /* the frame cap (device memory) */
+    uint64_t base;  /* its physical base (what the BAR decode names) */
+    uint64_t len;
+} drv_window_t;
+
+#define DRV_FIRMWARE_MAX 24
+
+typedef struct drv_firmware {
+    uint64_t cap;        /* the frame cap (READ | MAP) */
+    uint64_t len;        /* the file's byte length */
+    uint64_t name_word;  /* drv_name_word("<file name>") */
+} drv_firmware_t;
+
+/* The word a firmware file is found by: devabi's name hash of `name`. */
+uint64_t drv_name_word(const char *name);
+
+typedef struct drv_kit2 {
+    drv_kit_t base;
+    uint64_t dma_bits;       /* the manifest's <dma bits>; 0 or 64 = no limit
+                                (pass to DMA_ATTACH: nomad_dma_attach_bits) */
+    uint64_t heap_pool_cap;  /* the heap's pool (the DMA pool when unified) */
+    uint64_t vbios_cap;      /* the captured video BIOS (RO frame), 0 = none */
+    uint64_t vbios_len;      /* its length in bytes */
+    uint64_t window_count;   /* how many of DRV_WINDOW_MAX are real */
+    drv_window_t windows[DRV_WINDOW_MAX];
+    uint64_t firmware_count; /* the package's staged firmware (read-only frames) */
+    drv_firmware_t firmware[DRV_FIRMWARE_MAX];
+} drv_kit2_t;
+
+_Static_assert(sizeof(drv_window_t) == 24, "drv_window_t layout drifted");
+_Static_assert(sizeof(drv_kit2_t) == sizeof(drv_kit_t) + 5 * 8 + DRV_WINDOW_MAX * 24
+                                      + 8 + DRV_FIRMWARE_MAX * 24,
+               "drv_kit2_t layout drifted");
+_Static_assert(offsetof(drv_kit2_t, dma_bits) == sizeof(drv_kit_t),
+               "drv_kit2_t.dma_bits drifted");
+
+/* drv_discover for the extended kit. Returns 0, or 1 when a mandatory
+ * authority is missing. */
+int drv_discover2(drv_kit2_t *out, uint64_t tranche_va);
+
 /* The whole driver: discover (off the tranche page), probe, serve.
  * Returns the loop's raw exit word (nonzero = the supervisor's cue).
  * `rx_capacity` is the INFO answer — the C driver's receive ring, in
