@@ -17,6 +17,18 @@
 //!                                  the manifest text + the image's digest,
 //!                                  signed with sign/app.key → <elf>.mf
 //!                                  (text, NUL pad, 64-byte signature tail)
+//! mimoza-sign key-pub <seed-file>  the seed's public key (hex)
+//! mimoza-sign key-id <pubkey-hex>  the key's libtrust fingerprint (hex)
+//! mimoza-sign cert-issue <issuer-seed-file> <subject-pubkey-hex>
+//!                        <purposes> <days> <path_len> <out>
+//!                                  a libtrust certificate (KEYS.md §2.2);
+//!                                  purposes: comma list of app-sign,
+//!                                  token-issue,fs-wrap,ca,dev,key-rotate,
+//!                                  license-issue
+//! mimoza-sign devmode-stmt <signer-seed-file> <device-id-hex>
+//!                        <on|off> <hours> <nonce> <out>
+//!                                  the root-signed developer-mode
+//!                                  statement (KEYS.md §3)
 //! ```
 
 use ed25519_compact::{KeyPair, Seed};
@@ -45,13 +57,21 @@ fn main() {
             let elf = std::env::args().nth(3).expect("usage: app-sidecar <manifest> <image>");
             app_sidecar(&mf, &elf);
         }
+        "key-pub" | "key-id" | "cert-issue" | "devmode-stmt" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            trust_command(&mode, &args);
+        }
         _ => {
-            eprintln!("usage: mimoza-sign {{generate|refresh|sign|app-keygen|app-sidecar}}");
+            eprintln!("usage: mimoza-sign {{generate|refresh|sign|app-keygen|app-sidecar|key-pub|key-id|cert-issue|devmode-stmt}}");
             eprintln!("  generate      a fresh dev keypair (the pubkey goes into the loader)");
             eprintln!("  refresh       walk {ESP_DIR}, emit manifest.json");
             eprintln!("  sign          manifest.json + sign/dev.key → manifest.sig");
             eprintln!("  app-keygen    a fresh app keypair (seed → sign/app.key, the perm.key.* words)");
             eprintln!("  app-sidecar   <manifest> <image> → the signed sidecar <image>.mf");
+            eprintln!("  key-pub       <seed-file> → public key (hex)");
+            eprintln!("  key-id        <pubkey-hex> → libtrust fingerprint (hex)");
+            eprintln!("  cert-issue    <issuer-seed> <subject-pubkey> <purposes> <days> <path_len> <out>");
+            eprintln!("  devmode-stmt  <signer-seed> <device-id> <on|off> <hours> <nonce> <out>");
             std::process::exit(2);
         }
     }
@@ -201,6 +221,105 @@ fn app_sidecar(mf_path: &str, elf_path: &str) {
     let out = format!("{elf_path}.mf");
     fs::write(&out, &page).expect("write the sidecar");
     println!("{out}: {text_len} B text + 64 B signature");
+}
+
+/// Nanoseconds since the 1601 anchor (the libtrust clock).
+fn now_1601_ns() -> u64 {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_secs();
+    (unix + 11_644_473_600) * 1_000_000_000
+}
+
+fn seed_file_keypair(path: &str) -> KeyPair {
+    let seed_hex = fs::read_to_string(path).unwrap_or_else(|_| panic!("{path} (hex seed)"));
+    KeyPair::from_seed(Seed::from_slice(&unhex(seed_hex.trim())).expect("32-byte seed"))
+}
+
+fn hex32(s: &str) -> [u8; 32] {
+    unhex(s.trim()).try_into().expect("32 bytes (64 hex chars)")
+}
+
+fn parse_purposes(list: &str) -> u32 {
+    use libtrust::purpose;
+    list.split(',')
+        .map(|name| match name.trim() {
+            "app-sign" => purpose::APP_SIGN,
+            "token-issue" => purpose::TOKEN_ISSUE,
+            "fs-wrap" => purpose::FS_WRAP,
+            "ca" => purpose::CA,
+            "dev" => purpose::DEV,
+            "key-rotate" => purpose::KEY_ROTATE,
+            "license-issue" => purpose::LICENSE_ISSUE,
+            other => panic!("unknown purpose `{other}`"),
+        })
+        .fold(0, |a, b| a | b)
+}
+
+/// The libtrust commands (KEYS.md): key fingerprints, certificates
+/// and the developer-mode statement.
+fn trust_command(mode: &str, args: &[String]) {
+    use libtrust::{Cert, DevModeStatement, KeyId, ALG_ED25519};
+    let need = |n: usize| {
+        if args.len() != n {
+            eprintln!("mimoza-sign {mode}: expects {n} argument(s), got {}", args.len());
+            std::process::exit(2);
+        }
+    };
+    match mode {
+        "key-pub" => {
+            need(1);
+            println!("{}", hex(&seed_file_keypair(&args[0]).pk[..]));
+        }
+        "key-id" => {
+            need(1);
+            println!("{}", hex(&KeyId::of(ALG_ED25519, &hex32(&args[0])).0));
+        }
+        "cert-issue" => {
+            need(6);
+            let issuer = seed_file_keypair(&args[0]);
+            let subject = hex32(&args[1]);
+            let purposes = parse_purposes(&args[2]);
+            let days: u64 = args[3].parse().expect("days");
+            let path_len: u8 = args[4].parse().expect("path_len 0..=255");
+            let now = now_1601_ns();
+            let mut cert = Cert::unsigned(
+                KeyId::of(ALG_ED25519, &issuer.pk),
+                subject,
+                purposes,
+                now,
+                now + days * 86_400 * 1_000_000_000,
+                path_len,
+            );
+            cert.sign(&issuer.sk);
+            fs::write(&args[5], cert.to_bytes()).expect("write the certificate");
+            println!("{}: {} B, subject {}", args[5], libtrust::CERT_LEN, hex(&cert.subject_id.0));
+        }
+        "devmode-stmt" => {
+            need(6);
+            let signer = seed_file_keypair(&args[0]);
+            let device = KeyId(hex32(&args[1]));
+            let on = match args[2].as_str() {
+                "on" => true,
+                "off" => false,
+                other => panic!("`{other}`: on or off"),
+            };
+            let hours: u64 = args[3].parse().expect("hours");
+            let nonce: u64 = args[4].parse().expect("nonce");
+            let stmt = DevModeStatement::sign(
+                &signer.sk,
+                KeyId::of(ALG_ED25519, &signer.pk),
+                device,
+                on,
+                now_1601_ns() + hours * 3_600 * 1_000_000_000,
+                nonce,
+            );
+            fs::write(&args[5], stmt.to_bytes()).expect("write the statement");
+            println!("{}: {} B, devmode {} nonce {nonce}", args[5], libtrust::STMT_LEN, args[2]);
+        }
+        _ => unreachable!(),
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

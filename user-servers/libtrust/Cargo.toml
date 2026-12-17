@@ -1,0 +1,16 @@
+[package]
+name = "mimoza-libtrust"
+version = "0.1.0"
+edition.workspace = true
+description = "libtrust — the trust core of srv-keys (KEYS.md): key ids, the fixed-layout certificate, chain verification with purposes/path_len/validity/revocation, and the root-signed developer-mode statement. no_std, allocation-free, verify-only unless the `sign` feature is on (the signer tools)."
+
+[lib]
+name = "libtrust"
+
+[features]
+# The signing half (mimoza-sign, tests): off in every server.
+sign = []
+
+[dependencies]
+ed25519-compact = { version = "2", default-features = false }
+sha2 = { version = "0.10", default-features = false }

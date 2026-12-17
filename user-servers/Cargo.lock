@@ -1087,6 +1087,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimoza-libtrust"
+version = "0.1.0"
+dependencies = [
+ "ed25519-compact",
+ "sha2",
+]
+
+[[package]]
 name = "mimoza-linkabi"
 version = "0.1.0"
 
@@ -1135,6 +1143,7 @@ name = "mimoza-sign"
 version = "0.1.0"
 dependencies = [
  "ed25519-compact",
+ "mimoza-libtrust",
  "sha2",
 ]
 

@@ -1,0 +1,422 @@
+/// SRV.Keys: the keyring server. Two planes on one door.
+///
+/// The public plane (ANCHORS_GET, TRUST_QUERY, CERT_VERIFY, EPOCH,
+/// WATCH) is open to every holder of the door: trust anchors, the issuer
+/// registry and the revocation epoch hold no secrets. Every verification
+/// goes through the server (CERT_VERIFY is the hot path; the server is
+/// multithreaded and reads its snapshot lock-free). ANCHORS_GET is for
+/// display and diagnostics, not for verifying elsewhere.
+///
+/// The private plane holds secret keys that never leave the server. A
+/// client opens a key (KEY_OPEN) and gets a badged handle with rights
+/// (RIGHT_*); SIGN, WRAP, UNWRAP and DERIVE are calls on that handle.
+/// Rights only narrow. A key's PURPOSE_* comes from its certificate and
+/// is checked on every use.
+///
+/// Licenses (LICENSE_*) are the DRM side: a content key sealed to the
+/// device's public key, kept in the user's ring, opened as a handle
+/// with the license's rights and a lease. The device key's secret half
+/// has no export; a file moved to another machine stays unreadable.
+///
+/// Draft: lives in drafts/ until abi/keysabi exists (KEYS.md §9).
+protocol keys version 1;
+prefix KEYS;
+out rust "abi/keysabi/src/proto.rs";
+out c "include/nomad/proto/keys.h";
+
+const SERVICE_BRAND: u64 = tag("keys");
+/// The brand of a key handle (badge: keyring, key slot, rights).
+const KEY_BRAND: u64 = tag("keyh");
+
+/// Handle rights.
+const RIGHT_SIGN: u64 = 1;
+const RIGHT_WRAP: u64 = 2;
+const RIGHT_UNWRAP: u64 = 4;
+const RIGHT_DERIVE: u64 = 8;
+const RIGHT_EXPORT_PUB: u64 = 16;
+const RIGHT_DELETE: u64 = 32;
+
+/// Certificate purposes (a bit set; a chain keeps the intersection).
+const PURPOSE_APP_SIGN: u64 = 1;
+const PURPOSE_TOKEN_ISSUE: u64 = 2;
+const PURPOSE_FS_WRAP: u64 = 4;
+const PURPOSE_CA: u64 = 8;
+const PURPOSE_DEV: u64 = 16;
+const PURPOSE_KEY_ROTATE: u64 = 32;
+/// May sign licenses of encrypted content (KEYS.md §5.5).
+const PURPOSE_LICENSE_ISSUE: u64 = 64;
+
+/// Algorithms.
+const ALG_ED25519: u64 = 1;
+const ALG_AES256_WRAP: u64 = 2;
+const ALG_HMAC_SHA256: u64 = 3;
+/// X25519 sealed box: a key sealed to a device's public key.
+const ALG_X25519_SEAL: u64 = 4;
+
+/// Keyring kinds.
+const RING_SYSTEM: u64 = 1;
+const RING_USER: u64 = 2;
+const RING_SESSION: u64 = 3;
+const RING_APP: u64 = 4;
+
+/// WATCH events (the word's high half).
+const EVENT_REVOKED: u64 = 1;
+const EVENT_ANCHORS: u64 = 2;
+const EVENT_DEVMODE: u64 = 3;
+const EVENT_RING_LOCKED: u64 = 4;
+/// A sync from the external server was accepted (detail: the source).
+const EVENT_SYNCED: u64 = 5;
+/// The external server was unreachable past max_stale.
+const EVENT_STALE: u64 = 6;
+
+/// SYNC sources (the datalinks under /system/keys/remote).
+const SYNC_CONFIG: u64 = 1;
+const SYNC_REVOCATIONS: u64 = 2;
+const SYNC_USER_RING: u64 = 3;
+const SYNC_DEVICE_CERT: u64 = 4;
+
+/// Frame sizes.
+const CERT_MAX: usize = 512;
+const BLOB_MAX: usize = 256;
+const SIG_LEN: usize = 64;
+
+/// A license's rights (what its handle may do).
+const LIC_PLAY: u64 = 1;
+/// Indexers get content, not only metadata.
+const LIC_INDEX: u64 = 2;
+const LIC_COPY_LOCAL: u64 = 4;
+
+status OK = 0;
+status E_BAD_OPCODE = 1;
+/// Unknown key_id, or no such key in the ring: fail closed.
+status E_NO_KEY = 32;
+/// The handle's rights or the certificate's purpose do not allow this.
+status E_DENIED = 33;
+/// The ring is locked (no login yet, or the session ended).
+status E_LOCKED = 34;
+/// The certificate or chain does not verify.
+status E_BAD_CERT = 35;
+/// Past not_after, before not_before, or the clock is unknown.
+status E_EXPIRED = 36;
+/// The key or its issuer is revoked.
+status E_REVOKED = 37;
+/// An algorithm this server does not speak.
+status E_BAD_ALG = 38;
+/// A malformed frame, or a blob that fails authentication.
+status E_BAD_FRAME = 39;
+/// The ring or the watcher table is full.
+status E_FULL = 40;
+/// The store could not be written.
+status E_IO = 41;
+
+/// A certificate in its fixed wire layout (KEYS.md §2.2).
+struct Cert size 512 {
+    @0 version: u16;
+    @2 alg: u16;
+    @4 purpose: u32;
+    @8 not_before: u64;
+    @16 not_after: u64;
+    @24 path_len: u8;
+    @32 issuer_id: [u8; 32];
+    @64 subject_id: [u8; 32];
+    @96 pubkey: [u8; 32];
+    /// TLV constraints; the rest of the frame up to the signature.
+    @128 constraints: [u8; 320];
+    @448 signature: [u8; 64];
+}
+
+/// An opaque wrapped key or ciphertext, with the key that made it.
+struct Blob size 320 {
+    @0 key_id: u64;
+    @8 len: u32;
+    @16 data: [u8; 256];
+    @272 reserved: [u8; 48];
+}
+
+/// One trust anchor as the public plane shows it.
+struct Anchor size 128 {
+    @0 key_id: [u8; 32];
+    @32 alg: u32;
+    @36 purpose: u32;
+    @40 not_after: u64;
+    /// 1: revoked.
+    @48 flags: u32;
+    @56 pubkey: [u8; 32];
+}
+
+/// The anchors, by cursor (0 first). Fills the frame with Anchors.
+op ANCHORS_GET = 1 {
+    request {
+        a cursor: u64;
+        cap0 out: frame<Anchor>;
+    }
+    reply {
+        r0 next: u64;
+        r1 epoch: u64;
+    }
+}
+
+/// May `key_id` (the 8-byte short form) act for `purpose` right now?
+/// DEV anchors answer only while the developer mode is on.
+op TRUST_QUERY = 2 {
+    request {
+        a key_id: u64;
+        b purpose: u64;
+    }
+    reply {
+        r0 epoch: u64;
+        /// The purposes the chain to the root really allows.
+        r1 allowed: u64;
+    }
+}
+
+/// Verify a chain's leaf: the one path every client uses. The leaf goes
+/// in the frame; the chain follows it in the second.
+op CERT_VERIFY = 3 {
+    request {
+        a purpose: u64;
+        cap0 leaf: frame<Cert>;
+        cap1 chain: frame<Cert>;
+    }
+    reply {
+        r0 epoch: u64;
+    }
+}
+
+/// The current revocation epoch; any reply may stand in for this.
+op EPOCH = 4 {
+    reply {
+        r0 epoch: u64;
+        r1 devmode: u64;
+    }
+}
+
+/// One subscription per client: EVENT_* << 32 | detail lands as a word
+/// on `notify` (a channel sender). The server never blocks on it.
+op WATCH = 5 {
+    request {
+        a word: u64;
+        cap0 notify: cap;
+    }
+}
+
+/// Open a key of a ring by its short id; the handle carries at most
+/// the rights asked and never more than the caller's door allows.
+op KEY_OPEN = 16 {
+    request {
+        a key_id: u64;
+        /// RING_* in the low byte, RIGHT_* from bit 8.
+        b ring_rights: u64;
+    }
+    reply {
+        r0 granted: u64;
+        cap0 handle: cap;
+    }
+}
+
+/// Sign `len` bytes of the first page of `data` (a digest for ed25519
+/// callers that pre-hash); the handle needs RIGHT_SIGN.
+op SIGN = 17 {
+    request {
+        a len: u64;
+        cap0 data: frame<Blob>;
+        cap1 sig_out: frame<Blob>;
+    }
+}
+
+/// Wrap a key under the handle's KEK (RIGHT_WRAP).
+op WRAP = 18 {
+    request {
+        cap0 key: frame<Blob>;
+        cap1 out: frame<Blob>;
+    }
+}
+
+/// Unwrap a blob (RIGHT_UNWRAP). E_LOCKED while the ring is closed.
+op UNWRAP = 19 {
+    request {
+        cap0 blob: frame<Blob>;
+        cap1 out: frame<Blob>;
+    }
+}
+
+/// Derive a subkey for `label` (RIGHT_DERIVE); the result is a new
+/// handle in the same ring, not bytes.
+op DERIVE = 20 {
+    request {
+        a label: u64;
+        b rights: u64;
+    }
+    reply {
+        cap0 handle: cap;
+    }
+}
+
+/// Generate a key in a ring; returns its short id.
+op KEY_GENERATE = 21 {
+    request {
+        /// RING_* in the low byte, ALG_* from bit 8.
+        a ring_alg: u64;
+        b purpose: u64;
+    }
+    reply {
+        r0 key_id: u64;
+    }
+}
+
+/// Import a key whose certificate is in the frame, the secret in the
+/// second (moved, then zeroed in the caller's page).
+op KEY_IMPORT = 22 {
+    request {
+        a ring: u64;
+        cap0 cert: frame<Cert>;
+        cap1 secret: frame<Blob>;
+    }
+    reply {
+        r0 key_id: u64;
+    }
+}
+
+/// Delete a key (RIGHT_DELETE).
+op KEY_DELETE = 23 {
+    request {
+        a ring: u64;
+        b key_id: u64;
+    }
+}
+
+/// SRV.Auth after a good logon: open the user's ring with the derived
+/// key (string2key output, not the password).
+op KEYRING_UNLOCK = 32 {
+    request {
+        a uid: u64;
+        cap0 secret: frame<Blob>;
+    }
+}
+
+/// Close the user's ring; its secrets are zeroed.
+op KEYRING_LOCK = 33 {
+    request {
+        a uid: u64;
+    }
+}
+
+/// Add an anchor (a certificate chained to a CA with KEY_ROTATE).
+op ANCHOR_ADD = 48 {
+    request {
+        cap0 cert: frame<Cert>;
+    }
+    reply {
+        r0 epoch: u64;
+    }
+}
+
+/// Revoke by short id; bumps the epoch and fires EVENT_REVOKED.
+op ANCHOR_REVOKE = 49 {
+    request {
+        a key_id: u64;
+    }
+    reply {
+        r0 epoch: u64;
+    }
+}
+
+/// Developer mode on/off. `proof` is a statement signed by the root
+/// (or a CA with KEY_ROTATE): {device_id, on, not_after, nonce}; the
+/// device_id is the platform key's fingerprint and the nonce only
+/// grows (KEYS.md §3). Only switching off also accepts an
+/// administrator's local call. Logged.
+op DEVMODE_SET = 50 {
+    request {
+        a on: u64;
+        cap0 proof: frame<Blob>;
+    }
+    reply {
+        r0 epoch: u64;
+    }
+}
+
+/// Pull a source from the external server through its datalink
+/// (srv-fs resolves it, hlfs-fetch carries it; KEYS.md §6). The answer
+/// is accepted only if the signature, the version and the purposes
+/// check out here. Privileged; the server also polls on its own.
+op SYNC = 64 {
+    request {
+        a source: u64;
+    }
+    reply {
+        /// The version now held; unchanged if nothing newer came.
+        r0 version: u64;
+        r1 epoch: u64;
+    }
+}
+
+/// When each source last synced and whether the server is STALE.
+op SYNC_STATUS = 65 {
+    request {
+        a source: u64;
+    }
+    reply {
+        /// Nanoseconds since 1601 of the last accepted sync; 0: never.
+        r0 last_ns: u64;
+        /// bit 0: STALE (max_stale passed), bit 1: a pull is in flight.
+        r1 state: u64;
+    }
+}
+
+/// A license, as the issuer signed it (KEYS.md §5.5).
+struct License size 512 {
+    @0 content_id: [u8; 32];
+    /// The issuer's fingerprint (PURPOSE_LICENSE_ISSUE).
+    @32 issuer_id: [u8; 32];
+    /// The device the content key is sealed to.
+    @64 device_id: [u8; 32];
+    /// LIC_* bits.
+    @96 rights: u32;
+    /// Plays left; 0xFFFF_FFFF: unlimited.
+    @100 plays: u32;
+    @104 not_after: u64;
+    /// Grows with every re-issue; an older one is refused.
+    @112 counter: u64;
+    @120 sealed_len: u32;
+    /// The content key, ALG_X25519_SEAL.
+    @128 sealed: [u8; 256];
+    @448 signature: [u8; 64];
+}
+
+/// Install a license into the caller's user ring. Checks the signature
+/// chain, the epoch, device_id and counter; E_DENIED for another device.
+op LICENSE_INSTALL = 80 {
+    request {
+        cap0 license: frame<License>;
+    }
+    reply {
+        r0 epoch: u64;
+    }
+}
+
+/// Open a license by the first 8 bytes of its content_id. The handle
+/// carries the license's rights and a lease; UNWRAP on it returns the
+/// content key, only while the lease lasts.
+op LICENSE_OPEN = 81 {
+    request {
+        a content_id: u64;
+        b rights: u64;
+    }
+    reply {
+        r0 lease_ns: u64;
+        r1 plays_left: u64;
+        cap0 handle: cap;
+    }
+}
+
+/// What a license allows now, without opening it.
+op LICENSE_STATUS = 82 {
+    request {
+        a content_id: u64;
+    }
+    reply {
+        r0 rights: u64;
+        r1 plays_left: u64;
+    }
+}

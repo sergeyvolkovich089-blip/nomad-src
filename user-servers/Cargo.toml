@@ -53,6 +53,7 @@ members = [
     "libdevice",
     "vendor/dlmalloc",
     "libshared",
+    "libtrust",
     "nomad-rt",
     "servers/auth",
     "servers/authcore",
