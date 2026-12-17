@@ -8,6 +8,8 @@
 //! timer: an output that nobody presents to costs nothing.
 
 use crate::core::{Mode, Scanout};
+use crate::modeset::{Active, ApplyError, Backend, ModeInfo, Output, Refusal, Topology};
+use alloc::vec;
 use displayabi::{Rect, BYTES_PER_PIXEL};
 
 /// The framebuffer as the bootloader left it.
@@ -40,6 +42,56 @@ impl Geometry {
             && displayabi::format_known(format)
             && bytes <= pages * 4096;
         ok.then_some(Geometry { width, height, pitch, format })
+    }
+}
+
+/// The id of the one output and the one mode of a GOP card.
+pub const GOP_OUTPUT: u32 = 1;
+pub const GOP_MODE: u32 = 1;
+
+/// The GOP card's modeset face: one connected output, one fixed mode
+/// (the firmware's), no hot-plug. A configuration is valid when it is
+/// empty or names that output in that mode; the scanout itself never
+/// changes, so programming it cannot fail. (Showing the committed
+/// buffer is the server's copy, not the card's.)
+pub struct GopCard {
+    topology: Topology,
+}
+
+impl GopCard {
+    pub fn new(geometry: Geometry, generation: u32) -> Self {
+        let mode = ModeInfo {
+            id: GOP_MODE,
+            width: geometry.width,
+            height: geometry.height,
+            // Nominal: the GOP has no clock of its own.
+            refresh_mhz: 60_000,
+        };
+        GopCard {
+            topology: Topology {
+                generation,
+                revision: 1,
+                outputs: vec![Output { id: GOP_OUTPUT, connected: true, modes: vec![mode] }],
+            },
+        }
+    }
+}
+
+impl Backend for GopCard {
+    fn topology(&self) -> &Topology {
+        &self.topology
+    }
+
+    fn check(&mut self, active: &[Active]) -> Result<(), Refusal> {
+        match active {
+            [] => Ok(()),
+            [a] if a.output == GOP_OUTPUT && a.mode == GOP_MODE => Ok(()),
+            _ => Err(Refusal::BadOutput),
+        }
+    }
+
+    fn apply(&mut self, _active: &[Active]) -> Result<(), ApplyError> {
+        Ok(())
     }
 }
 

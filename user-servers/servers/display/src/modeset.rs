@@ -254,6 +254,8 @@ pub trait Card {
     fn config(&self) -> u32;
     fn is_lost(&self) -> bool;
     fn on_scanout(&self, id: u32) -> bool;
+    /// What the card shows now.
+    fn live(&self) -> &[Active];
     fn test(&mut self, owner: u64, tx: &Transaction, buffers: &dyn Buffers) -> Result<(), Refusal>;
     fn commit(&mut self, owner: u64, tx: Transaction, buffers: &dyn Buffers) -> Result<u64, Refusal>;
     fn step(&mut self, buffers: &dyn Buffers) -> Option<Event>;
@@ -271,6 +273,9 @@ impl<B: Backend> Card for Modeset<B> {
     }
     fn on_scanout(&self, id: u32) -> bool {
         Modeset::on_scanout(self, id)
+    }
+    fn live(&self) -> &[Active] {
+        Modeset::live(self)
     }
     fn test(&mut self, owner: u64, tx: &Transaction, buffers: &dyn Buffers) -> Result<(), Refusal> {
         Modeset::test(self, owner, tx, buffers)

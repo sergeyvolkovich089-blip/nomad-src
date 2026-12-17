@@ -202,7 +202,9 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     // the old one. Zero is never a generation.
     let generation = (nomad::random::u64().unwrap_or(1) as u32).max(1);
     let memory = KernelMemory { pool: auth.pool, as_cap: auth.as_cap };
-    let mut display = Display::new(memory, Gop { geometry, base: FB_VA }, generation);
+    let card = srv_display::modeset::Modeset::new(srv_display::gop::GopCard::new(geometry, generation));
+    let mut display = Display::new(memory, Gop { geometry, base: FB_VA }, generation)
+        .with_modeset(alloc::boxed::Box::new(card));
     nomad::log::log(b"dsp: up, GOP backend");
     let code = srv_display::serve::run(&mut display, auth.doorbell, auth.as_cap);
     nomad::log::log(b"dsp: loop ended");

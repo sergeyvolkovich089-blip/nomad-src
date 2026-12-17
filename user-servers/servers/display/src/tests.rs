@@ -394,6 +394,27 @@ mod atomic {
     const REV: u64 = 5 | 3 << 32;
 
     #[test]
+    fn the_gop_card_shows_a_committed_buffer_and_nothing_else() {
+        use crate::gop::{GopCard, Geometry, GOP_MODE, GOP_OUTPUT};
+        let geometry = Geometry { width: 1920, height: 1080, pitch: 1920, format: DISPLAY_FORMAT_XRGB8888 };
+        let mut d = display().with_modeset(alloc::boxed::Box::new(Modeset::new(GopCard::new(geometry, 3))));
+        let rev = 1 | 3 << 32;
+        let o = d.serve(CLIENT, [DISPLAY_OP_OUTPUT_INFO, 1, 0, 0], [VOID_CAP; 4]);
+        assert_eq!((o.data[2], o.data[3]), (GOP_OUTPUT as u64 | 1 << 32 | 1 << 40, rev));
+        let id = create(&mut d, MASTER, 1920, 1080).data[2] as u32;
+        let cap = send(&mut d, 0x930, &[(GOP_OUTPUT, GOP_MODE, id)]);
+        let c = call(&mut d, MASTER, DISPLAY_OP_ATOMIC_COMMIT, cap, rev, 1);
+        assert_eq!(c.data[1], DISPLAY_OK);
+        assert_eq!(d.scanout.presents.len(), 1, "the commit put the buffer on the output");
+        assert_eq!(d.scanout.presents[0].2, Rect { x: 0, y: 0, w: 1920, h: 1080 });
+        // A second output, or a mode the GOP does not have, is refused.
+        let bad = send(&mut d, 0x931, &[(2, GOP_MODE, id)]);
+        assert_eq!(call(&mut d, MASTER, DISPLAY_OP_ATOMIC_TEST, bad, 1 | 3 << 32, 2).data[1], DISPLAY_E_BAD_ARG);
+        let bad = send(&mut d, 0x932, &[(GOP_OUTPUT, 7, id)]);
+        assert_eq!(call(&mut d, MASTER, DISPLAY_OP_ATOMIC_TEST, bad, 1 | 3 << 32, 2).data[1], DISPLAY_E_BAD_ARG);
+    }
+
+    #[test]
     fn the_topology_is_walked_by_index_and_mode() {
         let mut d = with_card(false);
         let a = d.serve(CLIENT, [DISPLAY_OP_OUTPUT_INFO, 1, 1, 0], [VOID_CAP; 4]);

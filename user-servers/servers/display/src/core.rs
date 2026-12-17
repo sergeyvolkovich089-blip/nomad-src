@@ -466,6 +466,14 @@ impl<M: Memory, S: Scanout> Display<M, S> {
                         };
                         if let Event::CommitDone { config, .. } = &event {
                             self.config = *config;
+                            // The card now shows these buffers: put
+                            // their pixels on the output (the GOP's
+                            // scanout is a copy, so a commit alone
+                            // would leave the old picture).
+                            let shown: Vec<u32> = card.live().iter().map(|a| a.buffer).collect();
+                            for id in shown {
+                                self.show(id);
+                            }
                         }
                         if self.results.len() == RESULTS_KEPT {
                             self.results.remove(0);
@@ -478,6 +486,21 @@ impl<M: Memory, S: Scanout> Display<M, S> {
         };
         self.modeset = Some(card);
         answer
+    }
+
+    /// Copies the whole of buffer `id`, clipped to the mode, to the output.
+    fn show(&mut self, id: u32) {
+        let Some(buffer) = self.slots.get((id & 0xFF) as usize).and_then(Option::as_ref).filter(|b| b.id == id) else {
+            return;
+        };
+        let mode = self.scanout.mode();
+        let whole = Rect { x: 0, y: 0, w: buffer.width, h: buffer.height };
+        let screen = Rect { x: 0, y: 0, w: mode.width, h: mode.height };
+        let (va, pitch) = (buffer.va(), buffer.pitch as u64 * BYTES_PER_PIXEL);
+        if let Some(visible) = screen.intersect(whole) {
+            self.scanout.present(va, pitch, visible);
+            self.sequence += 1;
+        }
     }
 
     fn atomic_status(&mut self, tag: u64, operation: u64) -> Answer {
