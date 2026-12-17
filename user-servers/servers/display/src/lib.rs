@@ -15,6 +15,7 @@ extern crate alloc;
 
 pub mod core;
 pub mod gop;
+pub mod modeset;
 pub mod serve;
 
 #[cfg(test)]
