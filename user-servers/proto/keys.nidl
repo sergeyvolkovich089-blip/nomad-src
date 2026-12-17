@@ -18,13 +18,20 @@
 /// with the license's rights and a lease. The device key's secret half
 /// has no export; a file moved to another machine stays unreadable.
 ///
-/// Draft: lives in drafts/ until abi/keysabi exists (KEYS.md §9).
+/// Stage 2 serves the public plane (ANCHORS_GET, TRUST_QUERY, VERIFY,
+/// EPOCH, DEVMODE_SET, ANCHOR_ADD, ANCHOR_REVOKE); the private plane and
+/// the license and sync words are declared for stage 3 and later and
+/// answer E_UNSUPPORTED until then.
 protocol keys version 1;
 prefix KEYS;
 out rust "abi/keysabi/src/proto.rs";
 out c "include/nomad/proto/keys.h";
 
 const SERVICE_BRAND: u64 = tag("keys");
+/// A door's badge bit that marks an administrator (SRV.Init mints it
+/// for SRV.Auth and the recovery console): ANCHOR_REVOKE and the local
+/// switching-off of the developer mode need it.
+const BADGE_ADMIN: u64 = 9223372036854775808;
 /// The brand of a key handle (badge: keyring, key slot, rights).
 const KEY_BRAND: u64 = tag("keyh");
 
@@ -108,6 +115,20 @@ status E_BAD_FRAME = 39;
 status E_FULL = 40;
 /// The store could not be written.
 status E_IO = 41;
+/// A signature (of the data or of a certificate) does not verify.
+status E_BAD_SIG = 42;
+/// Before not_before.
+status E_NOT_YET = 43;
+/// A developer-mode statement whose nonce is not above the last.
+status E_REPLAY = 44;
+/// A statement for another device.
+status E_WRONG_DEVICE = 45;
+/// A certificate path needs the wall clock and there is none yet.
+status E_NO_CLOCK = 46;
+/// The anchor is already known.
+status E_EXISTS = 47;
+/// A word of the later stages (private plane, licenses, sync).
+status E_UNSUPPORTED = 48;
 
 /// A certificate in its fixed wire layout (KEYS.md §2.2).
 struct Cert size 512 {
@@ -133,31 +154,63 @@ struct Blob size 320 {
     @272 reserved: [u8; 48];
 }
 
+/// How many Anchors one ANCHORS_GET frame carries.
+const MAX_ANCHORS_PER_CALL: usize = 32;
+/// Anchor.flags: the anchor is revoked.
+const ANCHOR_REVOKED: u64 = 1;
+/// Anchor.flags: it holds DEV and the developer mode is off.
+const ANCHOR_DORMANT: u64 = 2;
+
 /// One trust anchor as the public plane shows it.
 struct Anchor size 128 {
     @0 key_id: [u8; 32];
     @32 alg: u32;
     @36 purpose: u32;
     @40 not_after: u64;
-    /// 1: revoked.
+    /// ANCHOR_* bits.
     @48 flags: u32;
+    @52 path_len: u32;
     @56 pubkey: [u8; 32];
 }
 
-/// The anchors, by cursor (0 first). Fills the frame with Anchors.
+/// What VERIFY reads: the signed message, its signature and the
+/// certificates (the leaf first, then the intermediates, each a Cert
+/// of 512 bytes). `signer` names an anchor when there are no
+/// certificates (the anchor signed the message itself).
+struct VerifyFrame size 4096 {
+    /// The signed message: SHA-256(image) then SHA-256(manifest) for a
+    /// launch.
+    @0 msg: [u8; 64];
+    @64 sig: [u8; 64];
+    @128 signer: [u8; 32];
+    @192 certs: [u8; 3584];
+}
+
+/// What DEVMODE_SET reads: the root-signed statement and, when the
+/// signer is a CA below the root, its certificate and the chain.
+struct DevModeProof size 4096 {
+    @0 statement: [u8; 160];
+    @160 certs: [u8; 3584];
+}
+
+/// The anchors from index `cursor` (0 first), as many as the frame
+/// holds (at most MAX_ANCHORS_PER_CALL). `count` zero: no more. For
+/// display and diagnostics, not for verifying elsewhere.
 op ANCHORS_GET = 1 {
     request {
         a cursor: u64;
         cap0 out: frame<Anchor>;
     }
     reply {
-        r0 next: u64;
+        /// Anchors written; the next cursor is `cursor + count`.
+        r0 count: u64;
         r1 epoch: u64;
     }
 }
 
-/// May `key_id` (the 8-byte short form) act for `purpose` right now?
-/// DEV anchors answer only while the developer mode is on.
+/// May the anchor `key_id` (the 8-byte short form) act for `purpose`
+/// right now (0: any)? DEV anchors answer only while the developer mode
+/// is on; E_NO_KEY otherwise.
 op TRUST_QUERY = 2 {
     request {
         a key_id: u64;
@@ -165,21 +218,30 @@ op TRUST_QUERY = 2 {
     }
     reply {
         r0 epoch: u64;
-        /// The purposes the chain to the root really allows.
+        /// The anchor's purposes (an active anchor only).
         r1 allowed: u64;
     }
 }
 
-/// Verify a chain's leaf: the one path every client uses. The leaf goes
-/// in the frame; the chain follows it in the second.
-op CERT_VERIFY = 3 {
+/// Verify a signed message for a purpose: the one path every client
+/// uses. `cert_count` zero: the anchor named by `signer` signed the
+/// message itself (every existing sidecar). Otherwise the frame holds
+/// that many certificates, the leaf first, and the leaf's key signed the
+/// message. The chain verdict is cached per (certificates, purpose,
+/// epoch); the message signature is always checked.
+op VERIFY = 3 {
     request {
+        /// PURPOSE_* the signer must hold (usually APP_SIGN).
         a purpose: u64;
-        cap0 leaf: frame<Cert>;
-        cap1 chain: frame<Cert>;
+        /// 0..=7.
+        b cert_count: u64;
+        cap0 data: frame<VerifyFrame>;
     }
     reply {
         r0 epoch: u64;
+        /// The purposes the path allows in the low 32 bits; bit 32: the
+        /// path ends at a DEV anchor (valid only while the mode is on).
+        r1 allowed: u64;
     }
 }
 
@@ -301,7 +363,9 @@ op KEYRING_LOCK = 33 {
     }
 }
 
-/// Add an anchor (a certificate chained to a CA with KEY_ROTATE).
+/// Add an anchor: a certificate signed by an active anchor that holds
+/// CA and KEY_ROTATE. The new anchor holds the certificate's purposes
+/// narrowed by the issuer's (a certificate can never add DEV).
 op ANCHOR_ADD = 48 {
     request {
         cap0 cert: frame<Cert>;
@@ -311,7 +375,8 @@ op ANCHOR_ADD = 48 {
     }
 }
 
-/// Revoke by short id; bumps the epoch and fires EVENT_REVOKED.
+/// Revoke an anchor by short id (BADGE_ADMIN door; signed revocation
+/// lists arrive with the sync). Bumps the epoch, fires EVENT_REVOKED.
 op ANCHOR_REVOKE = 49 {
     request {
         a key_id: u64;
@@ -321,15 +386,17 @@ op ANCHOR_REVOKE = 49 {
     }
 }
 
-/// Developer mode on/off. `proof` is a statement signed by the root
-/// (or a CA with KEY_ROTATE): {device_id, on, not_after, nonce}; the
-/// device_id is the platform key's fingerprint and the nonce only
-/// grows (KEYS.md §3). Only switching off also accepts an
-/// administrator's local call. Logged.
+/// Developer mode on/off. The proof holds a statement signed by the
+/// root (or a CA with KEY_ROTATE): {device_id, on, not_after, nonce};
+/// the device_id is the platform key's fingerprint and the nonce only
+/// grows (KEYS.md §3). `cert_count` certificates follow the statement
+/// when the signer is a CA. Switching off alone also accepts an
+/// administrator's door (BADGE_ADMIN) with no proof. Logged.
 op DEVMODE_SET = 50 {
     request {
         a on: u64;
-        cap0 proof: frame<Blob>;
+        b cert_count: u64;
+        cap0 proof: frame<DevModeProof>;
     }
     reply {
         r0 epoch: u64;

@@ -1,0 +1,522 @@
+extern crate std;
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::vec::Vec;
+
+use ed25519_compact::{KeyPair, Seed};
+use keysabi::*;
+use libtrust::{purpose, Anchor, Cert, DevModeStatement, KeyId, ALG_ED25519};
+
+use crate::core::*;
+
+const SEC: u64 = 1_000_000_000;
+const NOW: u64 = 1_000_000 * SEC;
+
+fn kp(n: u8) -> KeyPair {
+    KeyPair::from_seed(Seed::new([n; 32]))
+}
+fn id(k: &KeyPair) -> KeyId {
+    KeyId::of(ALG_ED25519, &k.pk)
+}
+
+#[derive(Default)]
+struct FrameWorld {
+    frames: HashMap<u64, Vec<u8>>,
+    written: HashMap<u64, Vec<u8>>,
+    dropped: Vec<u64>,
+    next: u64,
+}
+
+#[derive(Clone, Default)]
+struct Frames_(Rc<std::cell::RefCell<FrameWorld>>);
+
+impl Frames_ {
+    fn put(&self, bytes: &[u8]) -> u64 {
+        let mut w = self.0.borrow_mut();
+        w.next += 1;
+        let cap = 100 + w.next;
+        let mut page = std::vec![0u8; 4096];
+        page[..bytes.len()].copy_from_slice(bytes);
+        w.frames.insert(cap, page);
+        cap
+    }
+    fn blank(&self) -> u64 {
+        self.put(&[])
+    }
+}
+
+impl Frames for Frames_ {
+    fn read_frame(&mut self, cap: u64, out: &mut [u8]) -> Result<(), ()> {
+        let w = self.0.borrow();
+        let f = w.frames.get(&cap).ok_or(())?;
+        if f.len() < out.len() {
+            return Err(());
+        }
+        out.copy_from_slice(&f[..out.len()]);
+        Ok(())
+    }
+    fn write_frame(&mut self, cap: u64, data: &[u8]) -> Result<(), ()> {
+        let mut w = self.0.borrow_mut();
+        let f = w.frames.get_mut(&cap).ok_or(())?;
+        if f.len() < data.len() {
+            return Err(());
+        }
+        f[..data.len()].copy_from_slice(data);
+        w.written.insert(cap, data.to_vec());
+        Ok(())
+    }
+    fn drop_cap(&mut self, cap: u64) {
+        self.0.borrow_mut().dropped.push(cap);
+    }
+}
+
+#[derive(Clone)]
+struct Clock_(Rc<Cell<Option<u64>>>);
+impl Clock for Clock_ {
+    fn now(&self) -> Option<u64> {
+        self.0.get()
+    }
+}
+
+#[allow(dead_code)]
+struct World {
+    keys: Keys<Frames_, Clock_>,
+    frames: Frames_,
+    clock: Rc<Cell<Option<u64>>>,
+    root: KeyPair,
+    app: KeyPair,
+    dev: KeyPair,
+    device: KeyPair,
+}
+
+const ADMIN: u64 = KEYS_BADGE_ADMIN | 1;
+const USER: u64 = 1;
+
+/// root: CA|KEY_ROTATE|APP_SIGN|TOKEN_ISSUE; app: APP_SIGN|CA (the
+/// build's key); dev: APP_SIGN|CA|DEV.
+fn world() -> World {
+    let (root, app, dev, device) = (kp(1), kp(2), kp(3), kp(9));
+    let anchors = std::vec![
+        Anchor::ed25519(*root.pk, purpose::CA | purpose::KEY_ROTATE | purpose::APP_SIGN | purpose::TOKEN_ISSUE, 0, 255),
+        Anchor::ed25519(*app.pk, purpose::APP_SIGN | purpose::CA, 0, 255),
+        Anchor::ed25519(*dev.pk, purpose::APP_SIGN | purpose::CA | purpose::DEV, 0, 255),
+    ];
+    let frames = Frames_::default();
+    let clock = Rc::new(Cell::new(Some(NOW)));
+    let snap = Snapshot::new(anchors, id(&device));
+    let keys = Keys::new(frames.clone(), Clock_(clock.clone()), snap);
+    World { keys, frames, clock, root, app, dev, device }
+}
+
+fn call(w: &mut World, badge: u64, op: u64, a: u64, b: u64, cap: u64) -> [u64; 4] {
+    w.keys.serve(badge, [op, 77, a, b], [cap, VOID_CAP, VOID_CAP, VOID_CAP]).data
+}
+
+fn status(r: [u64; 4]) -> u64 {
+    assert_eq!(r[0], 77, "the tag is echoed");
+    r[1]
+}
+
+fn msg(n: u8) -> [u8; 64] {
+    [n; 64]
+}
+
+fn verify_frame(msg: &[u8; 64], signer: &KeyPair, signer_id: &[u8; 32], certs: &[Cert]) -> Vec<u8> {
+    let mut f = VerifyFrame::ZERO;
+    f.msg = *msg;
+    f.sig = *signer.sk.sign(msg, None);
+    f.signer = *signer_id;
+    for (i, c) in certs.iter().enumerate() {
+        f.certs[i * 512..(i + 1) * 512].copy_from_slice(&c.to_bytes());
+    }
+    let mut out = std::vec![0u8; 4096];
+    f.encode_into(&mut out).unwrap();
+    out
+}
+
+fn cert(issuer: &KeyPair, subject: &KeyPair, purposes: u32, path_len: u8) -> Cert {
+    let mut c = Cert::unsigned(id(issuer), *subject.pk, purposes, NOW - 100 * SEC, NOW + 100 * SEC, path_len);
+    c.sign(&issuer.sk);
+    c
+}
+
+fn verify_direct(w: &mut World, signer: &KeyPair, m: u8) -> [u64; 4] {
+    let f = verify_frame(&msg(m), signer, &id(signer).0, &[]);
+    let cap = w.frames.put(&f);
+    call(w, USER, KEYS_OP_VERIFY, KEYS_PURPOSE_APP_SIGN, 0, cap)
+}
+
+fn verify_chain_call(w: &mut World, leaf_key: &KeyPair, m: u8, certs: &[Cert]) -> [u64; 4] {
+    let f = verify_frame(&msg(m), leaf_key, &[0; 32], certs);
+    let cap = w.frames.put(&f);
+    call(w, USER, KEYS_OP_VERIFY, KEYS_PURPOSE_APP_SIGN, certs.len() as u64, cap)
+}
+
+fn statement(w: &World, signer: &KeyPair, on: bool, nonce: u64) -> Vec<u8> {
+    let s = DevModeStatement::sign(&signer.sk, id(signer), id(&w.device), on, NOW + 600 * SEC, nonce);
+    let mut proof = std::vec![0u8; 4096];
+    proof[..160].copy_from_slice(&s.to_bytes());
+    proof
+}
+
+// ---------------------------------------------------------------------
+
+#[test]
+fn the_abi_and_libtrust_agree_on_purposes() {
+    assert_eq!(KEYS_PURPOSE_APP_SIGN, purpose::APP_SIGN as u64);
+    assert_eq!(KEYS_PURPOSE_TOKEN_ISSUE, purpose::TOKEN_ISSUE as u64);
+    assert_eq!(KEYS_PURPOSE_FS_WRAP, purpose::FS_WRAP as u64);
+    assert_eq!(KEYS_PURPOSE_CA, purpose::CA as u64);
+    assert_eq!(KEYS_PURPOSE_DEV, purpose::DEV as u64);
+    assert_eq!(KEYS_PURPOSE_KEY_ROTATE, purpose::KEY_ROTATE as u64);
+    assert_eq!(KEYS_PURPOSE_LICENSE_ISSUE, purpose::LICENSE_ISSUE as u64);
+    assert_eq!(KEYS_ALG_ED25519, ALG_ED25519 as u64);
+    assert_eq!(libtrust::CERT_LEN, 512);
+}
+
+#[test]
+fn legacy_anchor_direct_signature_launches() {
+    let mut w = world();
+    let app = kp(2);
+    let r = verify_direct(&mut w, &app, 1);
+    assert_eq!(status(r), KEYS_OK);
+    assert_eq!(r[2], 1, "the epoch");
+    assert_eq!(r[3] & 0xFFFF_FFFF, (purpose::APP_SIGN | purpose::CA) as u64);
+    assert_eq!(r[3] >> 32, 0, "not via DEV");
+}
+
+#[test]
+fn a_bad_signature_a_stranger_and_a_wrong_purpose_are_refused() {
+    let mut w = world();
+    // A signature over another message.
+    let mut f = VerifyFrame::ZERO;
+    f.msg = msg(1);
+    f.sig = *kp(2).sk.sign(&msg(2), None);
+    f.signer = id(&kp(2)).0;
+    let mut bytes = std::vec![0u8; 4096];
+    f.encode_into(&mut bytes).unwrap();
+    let cap = w.frames.put(&bytes);
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 1, 0, cap)), KEYS_E_BAD_SIG);
+    // A key nobody trusts.
+    let r = verify_direct(&mut w, &kp(55), 1);
+    assert_eq!(status(r), KEYS_E_NO_KEY);
+    // The anchor does not hold the asked purpose.
+    let f = verify_frame(&msg(1), &kp(2), &id(&kp(2)).0, &[]);
+    let cap = w.frames.put(&f);
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, KEYS_PURPOSE_TOKEN_ISSUE, 0, cap)), KEYS_E_DENIED);
+}
+
+#[test]
+fn the_dev_key_launches_only_in_developer_mode() {
+    let mut w = world();
+    let dev = kp(3);
+    assert_eq!(status(verify_direct(&mut w, &dev, 1)), KEYS_E_NO_KEY);
+    // The root says: on.
+    let root = kp(1);
+    let proof = statement(&w, &root, true, 1);
+    let cap = w.frames.put(&proof);
+    let r = call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, cap);
+    assert_eq!(status(r), KEYS_OK);
+    assert_eq!(r[2], 2, "the epoch moved");
+    let r = verify_direct(&mut w, &dev, 1);
+    assert_eq!(status(r), KEYS_OK);
+    assert_eq!(r[3] >> 32, 1, "the verdict says it ends at a DEV anchor");
+    // The administrator's door switches it off without a proof.
+    let r = call(&mut w, ADMIN, KEYS_OP_DEVMODE_SET, 0, 0, VOID_CAP);
+    assert_eq!(status(r), KEYS_OK);
+    assert_eq!(status(verify_direct(&mut w, &dev, 1)), KEYS_E_NO_KEY);
+    // The build's own key was never affected.
+    assert_eq!(status(verify_direct(&mut w, &kp(2), 1)), KEYS_OK);
+}
+
+#[test]
+fn the_developer_mode_switch_is_guarded() {
+    let mut w = world();
+    let root = kp(1);
+    // No proof, no admin: denied. No proof, admin, but "on": denied.
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 0, 0, VOID_CAP)), KEYS_E_DENIED);
+    assert_eq!(status(call(&mut w, ADMIN, KEYS_OP_DEVMODE_SET, 1, 0, VOID_CAP)), KEYS_E_DENIED);
+    // A statement signed by a key that is not the root.
+    let cap = w.frames.put(&statement(&w, &kp(66), true, 1));
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, cap)), KEYS_E_NO_KEY);
+    // A key that holds no KEY_ROTATE (the app key).
+    let cap = w.frames.put(&statement(&w, &kp(2), true, 1));
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, cap)), KEYS_E_DENIED);
+    // The dev anchor cannot turn itself on.
+    let cap = w.frames.put(&statement(&w, &kp(3), true, 1));
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, cap)), KEYS_E_NO_KEY);
+    // A statement for another device.
+    let other = DevModeStatement::sign(&root.sk, id(&root), id(&kp(10)), true, NOW + 600 * SEC, 1);
+    let mut proof = std::vec![0u8; 4096];
+    proof[..160].copy_from_slice(&other.to_bytes());
+    let cap = w.frames.put(&proof);
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, cap)), KEYS_E_WRONG_DEVICE);
+    // The statement says "off" but the call asks for "on".
+    let cap = w.frames.put(&statement(&w, &root, false, 1));
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, cap)), KEYS_E_BAD_FRAME);
+    assert!(w.keys.snapshot().epoch == 1 && !w.keys.snapshot().devmode, "nothing changed");
+}
+
+#[test]
+fn a_statement_cannot_be_replayed() {
+    let mut w = world();
+    let root = kp(1);
+    let on = w.frames.put(&statement(&w, &root, true, 5));
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, on)), KEYS_OK);
+    // Off by an administrator, then the old "on" again.
+    assert_eq!(status(call(&mut w, ADMIN, KEYS_OP_DEVMODE_SET, 0, 0, VOID_CAP)), KEYS_OK);
+    let again = w.frames.put(&statement(&w, &root, true, 5));
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, again)), KEYS_E_REPLAY);
+    let older = w.frames.put(&statement(&w, &root, true, 3));
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, older)), KEYS_E_REPLAY);
+    let newer = w.frames.put(&statement(&w, &root, true, 6));
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, newer)), KEYS_OK);
+}
+
+#[test]
+fn an_expired_statement_and_no_clock() {
+    let mut w = world();
+    let root = kp(1);
+    w.clock.set(Some(NOW + 3600 * SEC));
+    let cap = w.frames.put(&statement(&w, &root, true, 1));
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, cap)), KEYS_E_EXPIRED);
+    w.clock.set(None);
+    let cap = w.frames.put(&statement(&w, &root, true, 2));
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, cap)), KEYS_E_NO_CLOCK);
+}
+
+#[test]
+fn a_ca_with_key_rotate_may_sign_the_statement() {
+    let mut w = world();
+    let (root, ca) = (kp(1), kp(20));
+    let c = cert(&root, &ca, purpose::CA | purpose::KEY_ROTATE, 0);
+    let s = DevModeStatement::sign(&ca.sk, id(&ca), id(&w.device), true, NOW + 600 * SEC, 1);
+    let mut proof = std::vec![0u8; 4096];
+    proof[..160].copy_from_slice(&s.to_bytes());
+    proof[160..160 + 512].copy_from_slice(&c.to_bytes());
+    let cap = w.frames.put(&proof);
+    // cert_count 0 would mean "the signer is an anchor"; here one cert.
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, cap)), KEYS_E_NO_KEY);
+    let cap = w.frames.put(&proof);
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 1, cap)), KEYS_OK);
+}
+
+#[test]
+fn a_certificate_chain_verifies_and_the_verdict_is_cached() {
+    let mut w = world();
+    let (root, ca, leaf) = (kp(1), kp(20), kp(21));
+    let mid = cert(&root, &ca, purpose::CA | purpose::APP_SIGN, 1);
+    let lc = cert(&ca, &leaf, purpose::APP_SIGN, 0);
+    let r = verify_chain_call(&mut w, &leaf, 1, &[lc, mid]);
+    assert_eq!(status(r), KEYS_OK);
+    assert_eq!(r[3] & 0xFFFF_FFFF, purpose::APP_SIGN as u64);
+    assert_eq!(w.keys.cache_hits(), 0);
+    // The same chain, a different message: a hit, and the message is
+    // still verified.
+    let r = verify_chain_call(&mut w, &leaf, 2, &[lc, mid]);
+    assert_eq!(status(r), KEYS_OK);
+    assert_eq!(w.keys.cache_hits(), 1);
+    // A forged message signature on a cached chain still fails.
+    let mut f = VerifyFrame::ZERO;
+    f.msg = msg(3);
+    f.sig = *kp(99).sk.sign(&msg(3), None);
+    f.certs[..512].copy_from_slice(&lc.to_bytes());
+    f.certs[512..1024].copy_from_slice(&mid.to_bytes());
+    let mut bytes = std::vec![0u8; 4096];
+    f.encode_into(&mut bytes).unwrap();
+    let cap = w.frames.put(&bytes);
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 1, 2, cap)), KEYS_E_BAD_SIG);
+    assert_eq!(w.keys.cache_hits(), 2, "the chain came from the cache, the data did not pass");
+}
+
+#[test]
+fn an_epoch_bump_retires_the_cache_and_a_revoked_root_stops_the_chain() {
+    let mut w = world();
+    let (root, leaf) = (kp(1), kp(21));
+    let lc = cert(&root, &leaf, purpose::APP_SIGN, 0);
+    assert_eq!(status(verify_chain_call(&mut w, &leaf, 1, &[lc])), KEYS_OK);
+    // Revoke the root by short id, as an administrator.
+    let short = id(&root).short();
+    let r = call(&mut w, ADMIN, KEYS_OP_ANCHOR_REVOKE, short, 0, VOID_CAP);
+    assert_eq!(status(r), KEYS_OK);
+    assert_eq!(r[2], 2);
+    assert_eq!(status(verify_chain_call(&mut w, &leaf, 2, &[lc])), KEYS_E_REVOKED);
+    // Revoking is idempotent, needs the admin badge and a known anchor.
+    assert_eq!(status(call(&mut w, ADMIN, KEYS_OP_ANCHOR_REVOKE, short, 0, VOID_CAP)), KEYS_OK);
+    assert_eq!(w.keys.snapshot().epoch, 2);
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_ANCHOR_REVOKE, id(&kp(2)).short(), 0, VOID_CAP)), KEYS_E_DENIED);
+    assert_eq!(status(call(&mut w, ADMIN, KEYS_OP_ANCHOR_REVOKE, 12345, 0, VOID_CAP)), KEYS_E_NO_KEY);
+    // The revoked root's direct signatures stop too.
+    let f = verify_frame(&msg(1), &root, &id(&root).0, &[]);
+    let cap = w.frames.put(&f);
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 1, 0, cap)), KEYS_E_REVOKED);
+}
+
+#[test]
+fn a_cached_verdict_does_not_outlive_the_certificate() {
+    let mut w = world();
+    let (root, leaf) = (kp(1), kp(21));
+    let lc = cert(&root, &leaf, purpose::APP_SIGN, 0); // valid until NOW+100s
+    assert_eq!(status(verify_chain_call(&mut w, &leaf, 1, &[lc])), KEYS_OK);
+    w.clock.set(Some(NOW + 200 * SEC));
+    assert_eq!(status(verify_chain_call(&mut w, &leaf, 2, &[lc])), KEYS_E_EXPIRED);
+}
+
+#[test]
+fn without_a_clock_certificates_fail_closed_but_anchors_still_sign() {
+    let mut w = world();
+    w.clock.set(None);
+    let (root, leaf) = (kp(1), kp(21));
+    let lc = cert(&root, &leaf, purpose::APP_SIGN, 0);
+    assert_eq!(status(verify_chain_call(&mut w, &leaf, 1, &[lc])), KEYS_E_NO_CLOCK);
+    assert_eq!(status(verify_direct(&mut w, &kp(2), 1)), KEYS_OK);
+}
+
+#[test]
+fn a_frame_that_cannot_be_read_is_a_refusal_not_a_pass() {
+    let mut w = world();
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 1, 0, VOID_CAP)), KEYS_E_BAD_FRAME);
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 1, 0, 9999)), KEYS_E_BAD_FRAME);
+    let cap = w.frames.blank();
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 1, 0, cap)), KEYS_E_NO_KEY);
+    // Out-of-range words.
+    let cap = w.frames.blank();
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 0, 0, cap)), KEYS_E_BAD_FRAME);
+    let cap = w.frames.blank();
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 1, 8, cap)), KEYS_E_BAD_FRAME);
+    let cap = w.frames.blank();
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_VERIFY, 0x1000, 0, cap)), KEYS_E_BAD_FRAME);
+}
+
+#[test]
+fn every_cap_a_request_carries_is_dropped() {
+    let mut w = world();
+    let cap = w.frames.put(&verify_frame(&msg(1), &kp(2), &id(&kp(2)).0, &[]));
+    let stray = w.frames.blank();
+    let r = w.keys.serve(USER, [KEYS_OP_EPOCH, 5, 0, 0], [stray, cap, VOID_CAP, VOID_CAP]).data;
+    assert_eq!(r[1], KEYS_OK);
+    let dropped = w.frames.0.borrow().dropped.clone();
+    assert!(dropped.contains(&stray) && dropped.contains(&cap));
+}
+
+#[test]
+fn anchors_are_added_by_a_rotating_issuer_and_narrowed() {
+    let mut w = world();
+    let (root, new) = (kp(1), kp(30));
+    // The root also holds DEV? It does not: the new anchor cannot get it,
+    // whatever the certificate claims.
+    let c = cert(&root, &new, purpose::CA | purpose::APP_SIGN | purpose::DEV | purpose::KEY_ROTATE, 2);
+    let cap = w.frames.put(&c.to_bytes());
+    let r = call(&mut w, USER, KEYS_OP_ANCHOR_ADD, 0, 0, cap);
+    assert_eq!(status(r), KEYS_OK);
+    assert_eq!(r[3], (purpose::CA | purpose::APP_SIGN | purpose::KEY_ROTATE) as u64, "DEV was not inherited");
+    assert_eq!(w.keys.snapshot().anchors.len(), 4);
+    assert_eq!(w.keys.snapshot().epoch, 2);
+    // The new anchor signs a launch directly.
+    assert_eq!(status(verify_direct(&mut w, &new, 1)), KEYS_OK);
+    // Again: it exists.
+    let cap = w.frames.put(&c.to_bytes());
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_ANCHOR_ADD, 0, 0, cap)), KEYS_E_EXISTS);
+    // An issuer without KEY_ROTATE (the app anchor) may not add.
+    let other = cert(&kp(2), &kp(31), purpose::APP_SIGN, 0);
+    let cap = w.frames.put(&other.to_bytes());
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_ANCHOR_ADD, 0, 0, cap)), KEYS_E_DENIED);
+    // An unknown issuer.
+    let stranger = cert(&kp(77), &kp(32), purpose::APP_SIGN, 0);
+    let cap = w.frames.put(&stranger.to_bytes());
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_ANCHOR_ADD, 0, 0, cap)), KEYS_E_NO_KEY);
+    // A certificate whose signature was broken after the fact.
+    let mut bad = cert(&root, &kp(33), purpose::APP_SIGN, 0);
+    bad.purpose |= purpose::TOKEN_ISSUE;
+    let cap = w.frames.put(&bad.to_bytes());
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_ANCHOR_ADD, 0, 0, cap)), KEYS_E_BAD_SIG);
+}
+
+#[test]
+fn anchors_added_below_a_bounded_issuer_get_a_bounded_path() {
+    let mut w = world();
+    let (root, a, b) = (kp(1), kp(30), kp(31));
+    // The first added anchor: a CA with KEY_ROTATE, path_len 1.
+    let ca = cert(&root, &a, purpose::CA | purpose::KEY_ROTATE | purpose::APP_SIGN, 1);
+    let cap = w.frames.put(&ca.to_bytes());
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_ANCHOR_ADD, 0, 0, cap)), KEYS_OK);
+    // It adds a CA below itself: allowed once (path_len 1 → 0).
+    let below = cert(&a, &b, purpose::CA | purpose::APP_SIGN, 5);
+    let cap = w.frames.put(&below.to_bytes());
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_ANCHOR_ADD, 0, 0, cap)), KEYS_OK);
+    let snap = w.keys.snapshot();
+    let added = snap.anchors.iter().find(|x| x.id == id(&b)).unwrap();
+    assert_eq!(added.path_len, 0);
+}
+
+#[test]
+fn trust_query_epoch_and_the_anchor_list() {
+    let mut w = world();
+    let root = kp(1);
+    let short = id(&root).short();
+    let r = call(&mut w, USER, KEYS_OP_TRUST_QUERY, short, 0, VOID_CAP);
+    assert_eq!(status(r), KEYS_OK);
+    assert_eq!(r[3], (purpose::CA | purpose::KEY_ROTATE | purpose::APP_SIGN | purpose::TOKEN_ISSUE) as u64);
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_TRUST_QUERY, short, KEYS_PURPOSE_FS_WRAP, VOID_CAP)), KEYS_E_DENIED);
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_TRUST_QUERY, 4242, 0, VOID_CAP)), KEYS_E_NO_KEY);
+    // The dev anchor is invisible to TRUST_QUERY while the mode is off.
+    assert_eq!(status(call(&mut w, USER, KEYS_OP_TRUST_QUERY, id(&kp(3)).short(), 0, VOID_CAP)), KEYS_E_NO_KEY);
+
+    let r = call(&mut w, USER, KEYS_OP_EPOCH, 0, 0, VOID_CAP);
+    assert_eq!((r[1], r[2], r[3]), (KEYS_OK, 1, 0));
+
+    // The list, with the dev anchor marked dormant.
+    let out = w.frames.blank();
+    let r = call(&mut w, USER, KEYS_OP_ANCHORS_GET, 0, 0, out);
+    assert_eq!((r[1], r[2], r[3]), (KEYS_OK, 3, 1));
+    let bytes = w.frames.0.borrow().written[&out].clone();
+    let rows: Vec<keysabi::Anchor> = (0..3).map(|i| keysabi::Anchor::decode(&bytes[i * 128..]).unwrap()).collect();
+    assert_eq!(rows[0].key_id, id(&root).0);
+    assert_eq!(rows[2].flags as u64 & KEYS_ANCHOR_DORMANT, KEYS_ANCHOR_DORMANT);
+    assert_eq!(rows[1].flags, 0);
+    // Past the end: nothing.
+    let out = w.frames.blank();
+    assert_eq!(call(&mut w, USER, KEYS_OP_ANCHORS_GET, 3, 0, out)[2], 0);
+}
+
+#[test]
+fn events_are_queued_for_the_watchers() {
+    let mut w = world();
+    let short = id(&kp(1)).short();
+    call(&mut w, ADMIN, KEYS_OP_ANCHOR_REVOKE, short, 0, VOID_CAP);
+    let proof = w.frames.put(&statement(&w, &kp(1), true, 1));
+    // The root is revoked now: the statement is refused, no event for it.
+    assert_ne!(status(call(&mut w, USER, KEYS_OP_DEVMODE_SET, 1, 0, proof)), KEYS_OK);
+    let ev = w.keys.take_events();
+    assert_eq!(ev, std::vec![KEYS_EVENT_REVOKED << 32 | short & 0xFFFF_FFFF]);
+    assert!(w.keys.take_events().is_empty());
+}
+
+#[test]
+fn later_stage_words_answer_unsupported_and_unknown_ones_bad_opcode() {
+    let mut w = world();
+    for op in [KEYS_OP_KEY_OPEN, KEYS_OP_SIGN, KEYS_OP_UNWRAP, KEYS_OP_SYNC, KEYS_OP_LICENSE_OPEN, KEYS_OP_WATCH] {
+        assert_eq!(status(call(&mut w, ADMIN, op, 0, 0, VOID_CAP)), KEYS_E_UNSUPPORTED, "op {op}");
+    }
+    assert_eq!(status(call(&mut w, ADMIN, 9999, 0, 0, VOID_CAP)), KEYS_E_BAD_OPCODE);
+}
+
+#[test]
+fn the_cache_is_a_ring() {
+    let mut w = world();
+    let root = kp(1);
+    // CACHE_SIZE + 5 different leaves; all verify, none leaks past the cap.
+    for n in 0..(CACHE_SIZE as u8 + 5) {
+        let leaf = kp(100 + n);
+        let lc = cert(&root, &leaf, purpose::APP_SIGN, 0);
+        assert_eq!(status(verify_chain_call(&mut w, &leaf, 1, &[lc])), KEYS_OK);
+    }
+    // The first leaf was pushed out: no hit, but still a pass.
+    let leaf = kp(100);
+    let lc = cert(&root, &leaf, purpose::APP_SIGN, 0);
+    let before = w.keys.cache_hits();
+    assert_eq!(status(verify_chain_call(&mut w, &leaf, 2, &[lc])), KEYS_OK);
+    assert_eq!(w.keys.cache_hits(), before);
+}

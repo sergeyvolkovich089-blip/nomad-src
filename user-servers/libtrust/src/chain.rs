@@ -74,6 +74,9 @@ pub struct Verified {
     pub depth: usize,
     /// The earliest `not_after` on the path (0: none had one).
     pub valid_until: u64,
+    /// The path ends at an anchor that holds `DEV`: the verdict stands
+    /// only while the developer mode is on (the caller may show it).
+    pub via_dev: bool,
 }
 
 fn in_window(ctx: &Context, not_before: u64, not_after: u64) -> Result<(), TrustError> {
@@ -129,6 +132,36 @@ fn tighten(valid_until: u64, not_after: u64) -> u64 {
     }
 }
 
+/// A message signed by an anchor itself (no certificate): the shape
+/// of every sidecar signed with the build's app key. The anchor must
+/// be in force and hold all of `want`; it need not hold `CA`, an
+/// anchor is a trust point for its own signatures.
+pub fn verify_anchor_direct(
+    ctx: &Context,
+    anchors: &[Anchor],
+    signer: &KeyId,
+    want: u32,
+    msg: &[u8],
+    sig: &[u8; 64],
+) -> Result<Verified, TrustError> {
+    let a = anchors.iter().find(|a| a.id == *signer).ok_or(TrustError::NoAnchor)?;
+    if !anchor_active(ctx, a) {
+        return Err(if ctx.revoked.is_revoked(&a.id) { TrustError::Revoked } else { TrustError::NoAnchor });
+    }
+    if a.purpose & want != want {
+        return Err(TrustError::PurposeDenied);
+    }
+    crate::cert::verify_ed25519(&a.pubkey, msg, sig)?;
+    Ok(Verified {
+        leaf: a.id,
+        root: a.id,
+        allowed: a.purpose,
+        depth: 0,
+        valid_until: a.not_after,
+        via_dev: a.purpose & purpose::DEV != 0,
+    })
+}
+
 /// Verifies `leaf` against the anchors, through `chain` (the
 /// intermediates, in any order), for the purposes in `want`.
 pub fn verify_chain(
@@ -166,7 +199,14 @@ pub fn verify_chain(
             if allowed & want != want {
                 return Err(TrustError::PurposeDenied);
             }
-            return Ok(Verified { leaf: leaf.subject_id, root: a.id, allowed, depth: below, valid_until });
+            return Ok(Verified {
+                leaf: leaf.subject_id,
+                root: a.id,
+                allowed,
+                depth: below,
+                valid_until,
+                via_dev: a.purpose & purpose::DEV != 0,
+            });
         }
 
         // Otherwise a CA intermediate from the supplied chain.
@@ -461,6 +501,68 @@ mod tests {
             verify_chain(&ctx(&NoRevocations), &anchors, &leaf, &chain, purpose::APP_SIGN),
             Err(TrustError::ChainTooDeep)
         );
+    }
+
+    #[test]
+    fn anchor_direct_signature() {
+        let (app, other) = (kp(1), kp(2));
+        let anchors = [root_anchor(&app, purpose::APP_SIGN | purpose::CA)];
+        let msg = [7u8; 64];
+        let sig = *app.sk.sign(&msg, None);
+        let c = ctx(&NoRevocations);
+        let v = verify_anchor_direct(&c, &anchors, &id(&app), purpose::APP_SIGN, &msg, &sig).unwrap();
+        assert_eq!(v.root, id(&app));
+        assert!(!v.via_dev);
+        // Another message, another signer, another purpose, a stranger.
+        assert_eq!(
+            verify_anchor_direct(&c, &anchors, &id(&app), purpose::APP_SIGN, &[8u8; 64], &sig),
+            Err(TrustError::BadSignature)
+        );
+        let theirs = *other.sk.sign(&msg, None);
+        assert_eq!(
+            verify_anchor_direct(&c, &anchors, &id(&app), purpose::APP_SIGN, &msg, &theirs),
+            Err(TrustError::BadSignature)
+        );
+        assert_eq!(
+            verify_anchor_direct(&c, &anchors, &id(&app), purpose::TOKEN_ISSUE, &msg, &sig),
+            Err(TrustError::PurposeDenied)
+        );
+        assert_eq!(
+            verify_anchor_direct(&c, &anchors, &id(&other), purpose::APP_SIGN, &msg, &theirs),
+            Err(TrustError::NoAnchor)
+        );
+        // Revoked.
+        let list = [id(&app)];
+        let r = RevokedList(&list);
+        assert_eq!(
+            verify_anchor_direct(&ctx(&r), &anchors, &id(&app), purpose::APP_SIGN, &msg, &sig),
+            Err(TrustError::Revoked)
+        );
+    }
+
+    #[test]
+    fn anchor_direct_dev_key_follows_the_mode() {
+        let dev = kp(5);
+        let anchors = [root_anchor(&dev, purpose::APP_SIGN | purpose::DEV)];
+        let msg = [1u8; 64];
+        let sig = *dev.sk.sign(&msg, None);
+        let off = ctx(&NoRevocations);
+        assert_eq!(
+            verify_anchor_direct(&off, &anchors, &id(&dev), purpose::APP_SIGN, &msg, &sig),
+            Err(TrustError::NoAnchor)
+        );
+        let on = Context { dev_mode: true, ..ctx(&NoRevocations) };
+        let v = verify_anchor_direct(&on, &anchors, &id(&dev), purpose::APP_SIGN, &msg, &sig).unwrap();
+        assert!(v.via_dev);
+    }
+
+    #[test]
+    fn via_dev_is_reported_through_a_chain() {
+        let (dev, leaf) = (kp(5), kp(2));
+        let anchors = [root_anchor(&dev, purpose::CA | purpose::APP_SIGN | purpose::DEV)];
+        let c = cert(&dev, &leaf, purpose::APP_SIGN, 0);
+        let on = Context { dev_mode: true, ..ctx(&NoRevocations) };
+        assert!(verify_chain(&on, &anchors, &c, &[], purpose::APP_SIGN).unwrap().via_dev);
     }
 
     #[test]

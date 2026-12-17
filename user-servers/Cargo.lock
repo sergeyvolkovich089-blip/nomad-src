@@ -1025,6 +1025,10 @@ name = "mimoza-inputabi"
 version = "0.1.0"
 
 [[package]]
+name = "mimoza-keysabi"
+version = "0.1.0"
+
+[[package]]
 name = "mimoza-krbabi"
 version = "0.1.0"
 
@@ -1592,6 +1596,17 @@ dependencies = [
  "mimoza-devabi",
  "mimoza-inputabi",
  "talc",
+]
+
+[[package]]
+name = "srv-keys"
+version = "0.1.0"
+dependencies = [
+ "ed25519-compact",
+ "libnomad",
+ "mimoza-keysabi",
+ "mimoza-libtrust",
+ "sha2",
 ]
 
 [[package]]

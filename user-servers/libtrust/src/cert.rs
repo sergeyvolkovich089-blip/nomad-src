@@ -255,8 +255,9 @@ impl Cert {
     }
 }
 
-/// One Ed25519 verification, every refusal a `BadSignature`.
-pub(crate) fn verify_ed25519(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> Result<(), TrustError> {
+/// One Ed25519 verification of a message under a public key, every
+/// refusal a `BadSignature`.
+pub fn verify_ed25519(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> Result<(), TrustError> {
     let key = ed25519_compact::PublicKey::from_slice(pubkey).map_err(|_| TrustError::BadSignature)?;
     let sig = ed25519_compact::Signature::from_slice(sig).map_err(|_| TrustError::BadSignature)?;
     key.verify(msg, &sig).map_err(|_| TrustError::BadSignature)

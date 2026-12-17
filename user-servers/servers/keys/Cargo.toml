@@ -1,0 +1,20 @@
+[package]
+name = "srv-keys"
+version = "0.1.0"
+edition.workspace = true
+description = "SRV.Keys — the keyring server (KEYS.md). Stage 2: the public plane (trust anchors, VERIFY, the revocation epoch, the root-signed developer-mode switch). The core is host-tested behind the frame and clock seams; the verdicts are libtrust's."
+
+[features]
+# The bare-metal server binary: built for x86_64-unknown-none only
+# (`required-features` keeps it out of host builds and tests).
+boot = []
+
+[dependencies]
+nomad = { package = "libnomad", path = "../../libnomad" }
+keysabi = { package = "mimoza-keysabi", path = "../../abi/keysabi" }
+libtrust = { package = "mimoza-libtrust", path = "../../libtrust" }
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+libtrust = { package = "mimoza-libtrust", path = "../../libtrust", features = ["sign"] }
+ed25519-compact = { version = "2", default-features = false }
