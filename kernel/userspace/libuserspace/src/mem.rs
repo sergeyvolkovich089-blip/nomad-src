@@ -34,6 +34,37 @@ pub fn as_create(group: CapHandle, group_kind: CapKind) -> SysResult {
     syscall2(abi::SYS_AS_CREATE, group.0, group_kind.to_arg())
 }
 
+/// Snapshot private pages into a suspended child using the loader's owned AS caps.
+pub fn as_snapshot(
+    source: CapHandle,
+    destination: CapHandle,
+    pool: CapHandle,
+    pool_kind: CapKind,
+    skip_page: usize,
+) -> SysResult {
+    crate::syscall::syscall6(
+        crate::abi::SYS_AS_SNAPSHOT,
+        source.0,
+        destination.0,
+        pool.0,
+        pool_kind.to_arg(),
+        skip_page,
+        0,
+    )
+}
+
+/// Copy pooled RAM mappings in the loader's library or TLS interval.
+pub fn as_snapshot_range(
+    source: CapHandle,
+    destination: CapHandle,
+    pool: CapHandle,
+    pool_kind: CapKind,
+    start: usize,
+    end: usize,
+) -> SysResult {
+    syscall6(abi::SYS_AS_SNAPSHOT_RANGE, source.0, destination.0, pool.0, pool_kind.to_arg(), start, end)
+}
+
 /// `MEM_ALLOC(pool_handle, pool_kind, order) -> frame_handle`.
 ///
 /// Результат — владельческий кап `FrameRangeKObj` (2^order кадров 4К);

@@ -1,0 +1,71 @@
+/// The pipe page: a byte ring that several processes share (ROADMAP
+/// B.3, decided 2026-12-14/16).
+///
+/// srv-exec owns every cross-process pipe: the frame (header page,
+/// then the data) and two kernel channels, DATA (readers wait on it)
+/// and ROOM (writers wait on it). Each holder gets references only;
+/// they live as long as srv-exec keeps the pipe — after the creator,
+/// while any process still holds an end. srv-exec keeps the list of
+/// holders itself (who has which end), writes the live counts into
+/// the header and rings both channels when they change: a close, a
+/// death, a launch that hands an end on.
+///
+/// The bytes are the holders' own: a writer appends at `head` under
+/// `write_lock`, a reader takes from `tail` under `read_lock`. Every
+/// access checks the positions — a neighbour may have spoiled them;
+/// a spoiled page reads as an I/O error, never as a wild copy.
+///
+/// Waking: a waiting reader sets `data_wanted`, binds DATA to its own
+/// sleep object (IPC_CHANNEL_NOTIFY), looks again, then sleeps; a
+/// writer that moved `head` and finds `data_wanted` set clears it and
+/// sends one word to DATA (a full channel already holds a wake). The
+/// same with `room_wanted` and ROOM. A channel wakes one sleep object:
+/// with readers waiting in two processes at once, the last to bind is
+/// woken and the other looks again on its own (the library's check
+/// glance).
+protocol pipe version 1;
+prefix PIPE;
+out rust "abi/pipeabi/src/proto.rs";
+out c "include/nomad/proto/pipe.h";
+
+/// The tranche role of a capability a launch hands on as a descriptor
+/// (the pipe's frame, its channels; memfd later).
+const ROLE_FD_CAP: u64 = 20;
+
+const MAGIC: u64 = 0x3150_4950_444D_4E21;
+/// The data start: the header has a page of its own.
+const DATA_OFFSET: usize = 4096;
+/// The frame's order: 32 KiB, 28 KiB of data.
+const RING_ORDER: usize = 3;
+/// A write of at most this many bytes is never interleaved with
+/// another writer's (POSIX PIPE_BUF).
+const ATOMIC_MAX: usize = 4096;
+/// The word a holder sends to DATA or ROOM.
+const WAKE_WORD: u64 = 0x5049_5045;
+
+/// The pipe page's first bytes. srv-exec stamps `magic`, `version`,
+/// `capacity` and keeps `readers`/`writers`; the holders move `head`,
+/// `tail`, the locks and the wanted flags.
+struct PipeHeader size 64 {
+    @0 magic: u64;
+    @8 version: u32;
+    /// Data bytes after DATA_OFFSET.
+    @12 capacity: u32;
+    /// Bytes ever written.
+    @16 head: u64;
+    /// Bytes ever read.
+    @24 tail: u64;
+    /// 0, or the pid (low 32 bits) of the writer copying in; srv-exec
+    /// frees it when that process dies.
+    @32 write_lock: u32;
+    /// The same for readers.
+    @36 read_lock: u32;
+    /// A reader waits for data: the writer that moves `head` rings DATA.
+    @40 data_wanted: u32;
+    /// A writer waits for room: the reader that moves `tail` rings ROOM.
+    @44 room_wanted: u32;
+    /// Processes holding the read end (srv-exec's count).
+    @48 readers: u32;
+    /// Processes holding the write end (srv-exec's count).
+    @52 writers: u32;
+}

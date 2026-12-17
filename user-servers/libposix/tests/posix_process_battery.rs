@@ -278,7 +278,6 @@ fn the_birth_blob_adoption() {
     let blob = b"prog\0-v\0\0HOME=/\0\0fd=3:17:0:0\0fd=4:18:1:0\0\0";
     w.state.adopt_birth_blob(blob).unwrap();
     assert_eq!(w.state.environ().get("HOME"), Some("/"));
-    assert_eq!(w.state.fork(), Err(Errno::NoSys), "no fork in this world");
     // The fd rows adopted: reads work through the handles.
     let mut buf = [0u8; 4];
     let n = w.state.read(3, &mut buf).unwrap_or(0);

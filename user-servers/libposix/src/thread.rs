@@ -336,6 +336,12 @@ pub struct ThreadBook {
 pub struct KeyDtor(pub extern "C" fn(*mut core::ffi::c_void));
 
 impl ThreadBook {
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(crate) fn reset_after_fork(&mut self) {
+        self.rows.clear();
+        self.joining.clear();
+    }
+
     /// The handles of every thread the book holds (a stop kicks them).
     pub fn handles(&self) -> Vec<ThreadHandles> {
         self.rows.iter().map(|r| r.handles).collect()

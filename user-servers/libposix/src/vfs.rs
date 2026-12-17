@@ -173,6 +173,10 @@ pub trait Vfs {
 
     /// `DUP`: a second handle aliasing the same node (the unlink
     /// ledger's own word).
+    fn description_call(&mut self, _op: u64, _handle: u64, _value: u64) -> Result<(u64, u64), VfsError> {
+        Err(VfsError::Fs(fs::FS_E_UNSUPPORTED))
+    }
+
     fn dup(&mut self, handle: u64) -> Result<u64, VfsError>;
 
     /// `STAT`: the handle's own record.

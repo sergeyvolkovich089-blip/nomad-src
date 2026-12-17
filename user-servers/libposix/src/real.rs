@@ -670,6 +670,11 @@ impl Vfs for RealVfs {
         Ok(())
     }
 
+    fn description_call(&mut self, op: u64, handle: u64, value: u64) -> Result<(u64, u64), VfsError> {
+        let reply = Self::checked(self.dialogue(op, handle, value, false)?)?;
+        Ok((reply.result0, reply.result1))
+    }
+
     fn dup(&mut self, handle: u64) -> Result<u64, VfsError> {
         let reply = Self::checked(self.dialogue(fs::FS_OP_DUP, handle, 0, false)?)?;
         Ok(reply.result0)
@@ -1532,6 +1537,119 @@ pub(crate) const WAKE_DOOR: usize = 1;
 pub(crate) const WAKE_TERMINAL: usize = 2;
 pub(crate) const WAKE_NET: usize = 4;
 pub(crate) const WAKE_SELF: usize = 8;
+pub(crate) const WAKE_PIPE: usize = 16;
+
+/// B.3: the shared pipes' pages in this process's space — one 32 KiB
+/// window per slot.
+mod pipes {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    const BASE: usize = 0x0000_3FA0_0000_0000;
+    const SPAN: usize = 4096 << pipeabi::PIPE_RING_ORDER;
+    static SLOTS: AtomicU64 = AtomicU64::new(0);
+
+    fn self_as() -> Option<CapHandle> {
+        // SAFETY: the loaders map the tranche read-only at TRANCHE_VA.
+        let page = unsafe { core::slice::from_raw_parts(nomad::loader::layout::TRANCHE_VA as *const u8, 4096) };
+        let t = nomad::tranche::Tranche::parse(page)?;
+        Some(CapHandle(t.first(nomad::tranche::ROLE_SELF_AS)?.handle as usize))
+    }
+
+    /// Maps the pipe's frame (a reference the manager gave).
+    pub fn map(id: u64, frame: u64, data: u64, room: u64) -> Result<crate::task::SharedPipe, Errno> {
+        let aspace = self_as().ok_or(Errno::Io)?;
+        let slot = loop {
+            let used = SLOTS.load(Ordering::Acquire);
+            let free = (!used).trailing_zeros() as usize;
+            if free >= 64 {
+                return Err(Errno::MFile);
+            }
+            if SLOTS.compare_exchange(used, used | 1 << free, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                break free;
+            }
+        };
+        let va = BASE + slot * SPAN;
+        if nomad::mem::mem_map(
+            CapHandle(frame as usize),
+            CapKind::Ref,
+            aspace,
+            CapKind::Ref,
+            va,
+            Rights::READ.union(Rights::WRITE),
+        )
+        .ok()
+        .is_none()
+        {
+            SLOTS.fetch_and(!(1 << slot), Ordering::AcqRel);
+            return Err(Errno::Io);
+        }
+        Ok(crate::task::SharedPipe { id, frame, data, room, va, len: SPAN })
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub fn reset_after_fork() {
+        // The parent's windows are not in the child (the snapshot copies
+        // anonymous memory only), and its channel bindings were the
+        // parent's: the child maps and binds its own.
+        SLOTS.store(0, Ordering::Release);
+        for b in &BOUND {
+            b.store(0, Ordering::Release);
+        }
+    }
+
+    /// The channels this process bound to its WAKE (0 — free), each
+    /// with the wait epoch of its binding.
+    static BOUND: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    static BOUND_EPOCH: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+    /// Bound in this epoch already (every bind rings WAKE once — the
+    /// kernel's word — so binding on each try would never let the wait
+    /// sleep).
+    pub fn bound(channel: u64, epoch: u64) -> bool {
+        BOUND.iter().zip(&BOUND_EPOCH).any(|(b, e)| {
+            b.load(Ordering::Acquire) == channel && e.load(Ordering::Acquire) == epoch
+        })
+    }
+
+    pub fn mark_bound(channel: u64, epoch: u64) {
+        for (b, e) in BOUND.iter().zip(&BOUND_EPOCH) {
+            if b.load(Ordering::Acquire) == channel {
+                e.store(epoch, Ordering::Release);
+                return;
+            }
+        }
+        for (b, e) in BOUND.iter().zip(&BOUND_EPOCH) {
+            if b.compare_exchange(0, channel, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                e.store(epoch, Ordering::Release);
+                return;
+            }
+        }
+        // Full: the channel gets bound again next time (a spare wake).
+    }
+
+    fn unbind(channel: u64) {
+        for b in &BOUND {
+            let _ = b.compare_exchange(channel, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    /// Unmaps the page and drops the references.
+    pub fn unmap(p: &crate::task::SharedPipe) {
+        unbind(p.data);
+        unbind(p.room);
+        if let Some(aspace) = self_as() {
+            let _ = nomad::mem::mem_unmap_kind(aspace, CapKind::Ref, p.va, p.len);
+        }
+        for cap in [p.data, p.room, p.frame] {
+            let _ = nomad::cap::cap_destroy(CapHandle(cap as usize));
+        }
+        let slot = (p.va - BASE) / SPAN;
+        if slot < 64 {
+            SLOTS.fetch_and(!(1 << slot), Ordering::AcqRel);
+        }
+    }
+}
 
 /// Signals landing on the front door ring [`WAKE`]. Whether they do.
 fn bind_door(door: CapHandle) -> bool {
@@ -1678,7 +1796,7 @@ impl crate::time::Sleeper for RealSleeper {
 /// * **the birth blob conveyor**: the request's argv/envp/fd-map
 ///   streams into the manager's pending store in 16-byte
 ///   `PM_OP_ARGV` appends (the wire's four data words — the blob is
-///   OPAQUE to the manager; the fork marker row rides inside envp);
+///   opaque to the manager);
 /// * **the image and sidecar**: the module word resolves to TWO file
 ///   handles in this process's FS session (the image, `<image>.mf`),
 ///   opened here and named in the `LAUNCH` (the manager reads them
@@ -1908,6 +2026,8 @@ fn pm_errno(status: u64) -> Result<(), Errno> {
     match status {
         s if s == permabi::PM_OK => Ok(()),
         s if s == permabi::PM_E_NO_TASK => Err(Errno::Srch),
+        s if s == permabi::PM_E_FORK_UNSUPPORTED => Err(Errno::NoSys),
+        s if s == permabi::PM_E_FORK_BUSY => Err(Errno::Again),
         s if s == permabi::PM_E_ARGS => Err(Errno::InVal),
         s if s == permabi::PM_E_SIGNATURE => Err(Errno::Acces),
         s if s == permabi::PM_E_RESOURCES || s == permabi::PM_E_TABLE_FULL => Err(Errno::NoMem),
@@ -1970,9 +2090,8 @@ impl RealTask {
         None
     }
 
-    /// The spawn's whole word: the blob (the fork marker row inside
-    /// envp), the image and sidecar handles, the purse mint, the
-    /// `LAUNCH` — the pid answer.
+    /// Send the startup blob, image and sidecar handles, and the purse
+    /// to `LAUNCH` and return the new pid.
     fn do_spawn(&mut self, req: &crate::task::SpawnRequest, terminal: Option<(CapHandle, u64)>) -> Result<u64, Errno> {
         self.do_spawn_inner(req, terminal, None)
     }
@@ -2148,8 +2267,43 @@ impl crate::task::TaskPlane for RealTask {
         self.pid
     }
 
+    fn ppid(&mut self) -> u64 {
+        self.pm_word(permabi::PM_OP_GETPPID, 0, 0).unwrap_or(1)
+    }
+
     fn spawn(&mut self, req: &crate::task::SpawnRequest) -> Result<u64, Errno> {
         self.do_spawn(req, None)
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    fn fork(&mut self, continuation: crate::task::ForkContinuation<'_>) -> Result<core::num::NonZeroU64, Errno> {
+        let pm = self.pm.as_mut().ok_or(Errno::NoSys)?;
+        let mut args = [0; 16];
+        args[..8].copy_from_slice(&current_tls().to_le_bytes());
+        let tranche = c::fork_tranche().ok_or(Errno::NoSys)?;
+        let linked = u64::from(tranche.first(nomad::tranche::ROLE_STARTUP_LINK).is_some());
+        args[8..].copy_from_slice(&linked.to_le_bytes());
+        pm.send_blob(&args)?;
+        let reply = pm.call(
+            permabi::PM_OP_FORK,
+            c::posix_fork_child as *const () as u64,
+            continuation.frame as *const _ as u64,
+            [CapHandle(VOID_CAP as usize); 4],
+        )?;
+        if reply.status == permabi::PM_E_BAD_OPCODE {
+            return Err(Errno::NoSys);
+        }
+        pm_errno(reply.status)?;
+        let pid = core::num::NonZeroU64::new(reply.word0).ok_or(Errno::Io)?;
+        let void = [CapHandle(VOID_CAP as usize); 4];
+        loop {
+            let status = pm.call(permabi::PM_OP_FORK_STATUS, pid.get(), 0, void)?;
+            pm_errno(status.status)?;
+            if status.word0 == 1 {
+                return Ok(pid);
+            }
+            RealSleeper::park_ns(1_000_000)?;
+        }
     }
 
     fn spawn_terminal(&mut self, req: &crate::task::SpawnRequest, sender: u64, pad: bool) -> Result<u64, Errno> {
@@ -2252,6 +2406,84 @@ impl crate::task::TaskPlane for RealTask {
 
     fn declare_runtime(&mut self) {
         let _ = self.pm_word(permabi::PM_OP_RUNTIME, permabi::PM_RUNTIME_POSIX, 0);
+    }
+
+    fn pipe_share(&mut self) -> Result<crate::task::SharedPipe, Errno> {
+        let Some(pm) = self.pm.as_mut() else {
+            return Err(Errno::NoSys);
+        };
+        let void = [CapHandle(VOID_CAP as usize); 4];
+        let made = pm.call(permabi::PM_OP_PIPE_CREATE, 0, 0, void)?;
+        if made.status == permabi::PM_E_TABLE_FULL {
+            return Err(Errno::MFile);
+        }
+        if made.status != permabi::PM_OK {
+            // An older manager, or one that keeps no pipes.
+            return Err(Errno::NoSys);
+        }
+        let id = made.word0;
+        let frame = made.word1;
+        let chans = pm.call(permabi::PM_OP_PIPE_CAPS, id, 0, void)?;
+        if chans.status != permabi::PM_OK {
+            let _ = pm.call(permabi::PM_OP_PIPE_CLOSE, id, 3, void);
+            return Err(Errno::Io);
+        }
+        pipes::map(id, frame, chans.word0, chans.word1).inspect_err(|_| {
+            let _ = pm.call(permabi::PM_OP_PIPE_CLOSE, id, 3, void);
+        })
+    }
+
+    fn pipe_adopt(&mut self, id: u64) -> Result<crate::task::SharedPipe, Errno> {
+        // SAFETY: the loaders map the tranche read-only at TRANCHE_VA.
+        let page = unsafe { core::slice::from_raw_parts(nomad::loader::layout::TRANCHE_VA as *const u8, 4096) };
+        let tranche = nomad::tranche::Tranche::parse(page).ok_or(Errno::Io)?;
+        let mut caps = [None; 3];
+        for e in tranche.all(pipeabi::PIPE_ROLE_FD_CAP).filter(|e| e.aux >> 8 == id) {
+            if let Some(slot) = caps.get_mut((e.aux & 0xFF) as usize) {
+                *slot = Some(e.handle);
+            }
+        }
+        let [Some(frame), Some(data), Some(room)] = caps else {
+            return Err(Errno::BadF);
+        };
+        pipes::map(id, frame, data, room)
+    }
+
+    fn pipe_close(&mut self, id: u64, ends: u64) {
+        let _ = self.pm_word(permabi::PM_OP_PIPE_CLOSE, id, ends);
+    }
+
+    fn pipe_pass(&mut self, id: u64, ends: u64) -> Result<(), Errno> {
+        self.pm_word(permabi::PM_OP_PIPE_PASS, id, ends).map(|_| ())
+    }
+
+    fn pipe_forget(&mut self, pipe: &crate::task::SharedPipe) {
+        pipes::unmap(pipe);
+    }
+
+    fn pipe_ring(&mut self, channel: u64) {
+        let _ = nomad::ipc::ipc_try_send(CapHandle(channel as usize), CapKind::Ref, pipeabi::PIPE_WAKE_WORD as usize);
+    }
+
+    fn pipe_arm(&mut self, channel: u64) -> bool {
+        let ch = CapHandle(channel as usize);
+        // Old words first: the channel holds two, a full one would
+        // drop the next ring.
+        while nomad::ipc::ipc_try_recv(ch, CapKind::Ref).0.ok().is_some() {}
+        // Bound once per wait epoch (crate::pipe::WAIT_EPOCH): every
+        // bind rings WAKE at once, and another waiter's bind replaces
+        // ours.
+        let epoch = crate::pipe::WAIT_EPOCH.load(core::sync::atomic::Ordering::Acquire);
+        if pipes::bound(channel, epoch) {
+            return true;
+        }
+        let ok = process_wake().is_some_and(|wake| {
+            nomad::ipc::ipc_channel_notify(ch, CapKind::Ref, wake, CapKind::Owned, WAKE_PIPE).ok().is_some()
+        });
+        if ok {
+            pipes::mark_bound(channel, epoch);
+        }
+        ok
     }
 
     fn exit(&self, status: i32) -> ! {
@@ -2644,6 +2876,8 @@ pub struct RealPlanes {
     pool: CapHandle,
     as_cap: CapHandle,
     va: usize,
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    va_base: usize,
     /// The VA cursor's ceiling (the caller's budget word — the
     /// window range's own discipline, PORTING-GUIDE's layout).
     va_ceiling: usize,
@@ -2783,6 +3017,8 @@ impl RealPlanes {
             pool,
             as_cap,
             va,
+            #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+            va_base,
             va_ceiling,
             sessions: crate::ipc::Sessions::default(),
         })
@@ -4306,9 +4542,8 @@ pub mod c {
     /// `tranche_va` (the loader's `arg0`), finds the `ROLE_ARGV`
     /// window (the process round's conveyor — one page at the
     /// loader's `ARGV_VA`, the byte length in the entry's badge), and
-    /// adopts it whole (argv rows seed the cmdline, envp rows the
-    /// environment — the fork marker row strips, arming the latch —
-    /// the fd rows adopt as open descriptors). The composition root
+    /// adopts the command line, environment, and open descriptors.
+    /// The composition root
     /// calls it right after `posix_init_full`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_birth_blob(tranche_va: u64) -> i32 {
@@ -5737,11 +5972,10 @@ pub mod c {
         }
     }
 
-    // -- the fork/exec relay (v10) --------------------------------------
-
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     core::arch::global_asm!(
         include_str!("fork_x86_64.S"),
+        entry = sym posix_fork,
         submit = sym posix_fork_submit,
     );
 
@@ -5752,29 +5986,126 @@ pub mod c {
     }
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-    extern "C" fn posix_fork_submit(_context: *const u8, _resume: usize) -> i64 {
-        // The exec server does not yet accept snapshots. When it does, the
-        // parent must keep the continuation live until the snapshot is complete.
-        fork_result()
+    pub(super) fn fork_tranche() -> Option<nomad::tranche::Tranche<'static>> {
+        // SAFETY: srv-exec maps the fixed read-only tranche for the
+        // lifetime of each app which has a process-manager session.
+        let page = unsafe {
+            core::slice::from_raw_parts(nomad::loader::layout::TRANCHE_VA as *const u8, 4096)
+        };
+        nomad::tranche::Tranche::parse(page)
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    extern "C" fn posix_fork_submit(frame: &crate::task::ForkFrame, resume: usize) -> i64 {
+        let mut st = match state() {
+            Ok(st) => st,
+            Err(code) => {
+                set_errno(code);
+                return -1;
+            }
+        };
+        if crate::lock::depth() != 1 || !libmalloc::global::fork_ready() {
+            set_errno(Errno::Again.code());
+            return -1;
+        }
+        if st.planes().task.pm.is_none() || !fork_tranche().is_some_and(|t| {
+            t.first(nomad::tranche::ROLE_TERMINAL).is_none()
+                && t.first(nomad::tranche::ROLE_PAD).is_none()
+        }) || !st.planes().sessions.is_empty()
+            || st.planes().task.fs_service != st.planes().task.boot_fs
+        {
+            set_errno(Errno::NoSys.code());
+            return -1;
+        }
+        let continuation = crate::task::ForkContinuation { frame, resume };
+        match answer(st.prepare_fork_descriptors().and_then(|()| st.fork(continuation))) {
+            Ok(pid) => pid as i64,
+            Err(_) => -1,
+        }
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(super) extern "C" fn posix_fork_child(tranche: usize, frame: &crate::task::ForkFrame) -> ! {
+        unsafe extern "C" {
+            fn __nomad_fork_resume(frame: &crate::task::ForkFrame) -> !;
+        }
+
+        let inherited_errno = errno();
+        if let Err(error) = fork_reconnect(tranche) {
+            nomad::log::log(match error {
+                Errno::Io => b"fork: child reconnect io",
+                _ => b"fork: child reconnect refused",
+            });
+            nomad::task::task_exit(127);
+        }
+        set_errno(inherited_errno);
+        // SAFETY: the loader copied the continuation and its caller's
+        // stack at their original addresses. Reconnection is complete.
+        unsafe { __nomad_fork_resume(frame) }
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    fn fork_reconnect(tranche: usize) -> Result<(), Errno> {
+        use nomad::tranche::{ROLE_DOORBELL, ROLE_POOL, ROLE_SELF_AS, ROLE_SERVICE, Tranche};
+
+        // SAFETY: the child loader mapped the new read-only tranche here.
+        let page = unsafe { core::slice::from_raw_parts(tranche as *const u8, 4096) };
+        let tranche = Tranche::parse(page).ok_or(Errno::Io)?;
+        let cap = |role| tranche.first(role).map(|e| CapHandle(e.handle as usize)).ok_or(Errno::Io);
+        let service = |badge| tranche.all(ROLE_SERVICE).find(|e| e.badge == badge)
+            .map(|e| CapHandle(e.handle as usize)).ok_or(Errno::Io);
+        let pool = cap(ROLE_POOL)?;
+        let aspace = cap(ROLE_SELF_AS)?;
+        let door = tranche.first(ROLE_DOORBELL).ok_or(Errno::Io)?;
+        let fs = service(u32::from_le_bytes(*b"fses") as u64)?;
+        let pm = service(permabi::PM_SERVICE_BRAND)?;
+        crate::lock::reset_after_fork();
+        WAKE.store(0, core::sync::atomic::Ordering::Release);
+        SLEEPER_BUCKET.store(0, core::sync::atomic::Ordering::Release);
+        STOPPER.store(0, core::sync::atomic::Ordering::Release);
+        DEFERRED_STOP.store(0, core::sync::atomic::Ordering::Release);
+        if !libmalloc::global::rebind_after_fork(pool, aspace) {
+            return Err(Errno::Io);
+        }
+        nomad::window::set_pool(pool);
+
+        let mut st = state().map_err(|_| Errno::Io)?;
+        let old = st.vfs_mut();
+        let mut vfs = RealVfs::connect(fs, pool, aspace, old.ring_va, old.scratch_va, old.window_va)
+            .map_err(|_| Errno::Io)?;
+        let old = st.planes();
+        let dev = service(permabi::devices_app_brand(door.badge)).ok();
+        let net = service(permabi::net_app_brand(door.badge)).ok();
+        let mut planes = RealPlanes::connect(
+            dev, net, Some(pm), fs, pool, aspace, old.va_base, old.va_ceiling,
+            door.badge, Some(CapHandle(door.handle as usize)),
+        ).map_err(|_| Errno::Io)?;
+        if let Some(va) = planes.take_va(fs::FS_DATA_MAX_PAGES as usize * PAGE) {
+            let _ = vfs.bind_data(pool, va);
+        }
+        let console = if old.dev_armed() {
+            Some(planes.claim_console()?)
+        } else {
+            None
+        };
+        st.reconnect_after_fork(vfs, planes, console);
+        pipes::reset_after_fork();
+        st.rebind_fork_pipes()?;
+        arm_thread_upcall(MAIN_UPCALL_STACK.0.get() as usize, 65536);
+        st.planes_mut().task.pm_word(permabi::PM_OP_RUNTIME, permabi::PM_RUNTIME_POSIX, 0)?;
+        Ok(())
     }
 
     #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_fork() -> i64 {
-        fork_result()
+        set_errno(Errno::NoSys.code());
+        -1
     }
 
-    fn fork_result() -> i64 {
-        match state() {
-            Ok(mut st) => match answer(st.fork()) {
-                Ok(pid) => pid as i64,
-                Err(_) => -1,
-            },
-            Err(code) => {
-                set_errno(code);
-                -1
-            }
-        }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_getppid() -> i64 {
+        state().map_or(1, |mut st| st.getppid() as i64)
     }
 
     /// `execve(2)`: the respawn relay's C word — `-1` + errno on the

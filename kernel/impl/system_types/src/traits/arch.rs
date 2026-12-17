@@ -40,6 +40,15 @@ pub trait Arch {
         Err(MapError::OutOfMemory)
     }
 
+    /// Copy one 4 KiB allocator-owned page through the kernel direct map.
+    ///
+    /// # Safety
+    /// Both pages must be live, distinct, cacheable RAM. The caller
+    /// holds the source mapping live and owns the destination exclusively.
+    unsafe fn copy_anon_page(_src: PhysicalAddress, _dst: PhysicalAddress) -> Result<(), MapError> {
+        Err(MapError::UnsupportedSize)
+    }
+
     /// Gives the kernel's direct map of `[phys, phys + len)` the memory
     /// type `cache`, so that it agrees with the user mappings of pool
     /// memory mapped with that type (two types for one frame are

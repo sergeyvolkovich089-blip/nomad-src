@@ -250,6 +250,24 @@ impl UnmapRegistry {
         self.index_add(frame, space, va);
     }
 
+    /// Frame-backed runs overlapping a loader-selected snapshot interval.
+    pub fn snapshot_runs(&self, space: usize, start: usize, end: usize) -> Vec<(usize, usize, usize)> {
+        let spaces = self.space_shard(space).lock();
+        let Some(bucket) = spaces.get(&space) else { return Vec::new() };
+        let first = bucket.range(..=start).next_back().map_or(start, |(&va, _)| va);
+        bucket.range(first..end).filter_map(|(&va, rec)| {
+            let lo = start.max(va);
+            let hi = end.min(va + rec.len);
+            (lo < hi).then_some((lo, hi, rec.frame))
+        }).collect()
+    }
+
+    pub fn snapshot_frame_is(&self, space: usize, va: usize, frame: usize) -> bool {
+        let spaces = self.space_shard(space).lock();
+        spaces.get(&space).and_then(|bucket| bucket.range(..=va).next_back())
+            .is_some_and(|(&start, rec)| rec.frame == frame && va < start + rec.len)
+    }
+
     /// Every page in the range must be backed by a live mapping whose
     /// original frame capability allowed the requested permissions.
     pub fn permits(&self, space: usize, va: usize, len: usize, rights: Rights) -> bool {

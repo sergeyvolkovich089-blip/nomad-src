@@ -20,7 +20,7 @@ pub const START_IMAGE_VA: u64 = 0x0000_4000_8000_0000;
 const START_IMAGE_LIMIT: u64 = 4 * 1024 * 1024;
 /// The executable's variant-II region, immediately above the library TLS arena.
 pub const START_TLS_VA: u64 = 0x0000_0002_0200_0000;
-const START_TLS_FLOOR: u64 = START_TLS_VA - 16 * 1024 * 1024;
+pub const START_TLS_FLOOR: u64 = START_TLS_VA - 16 * 1024 * 1024;
 const FILL_SCRATCH_VA: u64 = 0x0000_4000_0000_2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

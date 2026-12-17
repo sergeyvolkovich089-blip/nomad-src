@@ -32,6 +32,8 @@ netsock = { package = "mimoza-netsockabi", path = "../abi/netsockabi" }
 # The application manager's wire shapes (the process round's PM words —
 # the real task plane's transport, LAUNCH/ARGV/RESPAWN/WAIT).
 permabi = { package = "mimoza-permabi", path = "../abi/permabi" }
+# The cross-process pipe page and its ring (B.3).
+pipeabi = { package = "mimoza-pipeabi", path = "../abi/pipeabi" }
 # The HLFS core: the readdir cookie's own hash (the server's own word —
 # a resumed listing depends on the identity staying identical, so the
 # seam links the same implementation, never a mirror).

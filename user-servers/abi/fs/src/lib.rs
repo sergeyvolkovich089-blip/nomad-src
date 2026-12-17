@@ -263,6 +263,8 @@ pub const FS_OP_CLONE_SESSION: u64 = 17;
 /// Offset flag for both clone operations. View `/system/posix` as `/`
 /// and bind the source session's `/home` at `/home` in the clone.
 pub const FS_CLONE_POSIX: u64 = 1;
+/// Clone live file handles with their existing numbers for a forked process.
+pub const FS_CLONE_HANDLES: u64 = 2;
 /// SRV.Auth only (the `fsau` brand): a fresh connection for a logged-on
 /// user — user `u<uid>`, full rights, the one label `u<uid>` (the
 /// user's home is labeled so; nobody else sees it). The handle word
@@ -285,6 +287,16 @@ pub const FS_OP_SESSION_LIMITS: u64 = 194;
 /// result0 = 0 for any other. SRV.Exec asks it of the session a launch
 /// conveys. With handle 1, result0 is the auth session ID (0 for system sessions).
 pub const FS_OP_SESSION_USER: u64 = 195;
+/// Publish a POSIX open file description before cloning handles. The offset
+/// argument is the current byte offset (or directory cookie).
+pub const FS_OP_OFD_INIT: u64 = 201;
+/// Claim the open file description and return its position and status flags.
+pub const FS_OP_OFD_BEGIN: u64 = 202;
+/// Commit the new position and release the description's claim.
+pub const FS_OP_OFD_END: u64 = 203;
+/// Set the status flags while this session holds the description's claim.
+pub const FS_OP_OFD_FLAGS: u64 = 204;
+
 /// FS_OP_CLONE_SESSION's handle word: the clone's handle quota. `0`
 /// takes the source's; a larger word than the source holds is cut to
 /// the source's (a clone never widens).
@@ -1549,7 +1561,7 @@ impl Request {
                 | FS_OP_XGET | FS_OP_XSET | FS_OP_XLIST | FS_OP_XREMOVE
                 | FS_OP_WATCH | FS_OP_EVENTS
                 | FS_OP_BIND_DATA | FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY
-                | FS_OP_SEARCH
+                | FS_OP_SEARCH | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS
         )
     }
 
@@ -1656,7 +1668,7 @@ impl Request {
             FS_OP_CACHE_PAGE if decode_cache_page(self.offset).is_none() => Err(FS_E_BOUNDS),
             FS_OP_CLOSE | FS_OP_REMOVE | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE
                 | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_SESSION_USER | FS_OP_TRUNCATE | FS_OP_DUP
-                | FS_OP_FSYNC => Ok(()),
+                | FS_OP_FSYNC | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS => Ok(()),
             // The byte count is the server's check (the area's size).
             FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY => Ok(()),
             _ => Err(FS_E_BAD_OPCODE), // unreachable past known_opcode

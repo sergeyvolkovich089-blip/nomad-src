@@ -46,11 +46,11 @@
 //! `posix_spawn` request with its file actions, and the level-0
 //! conf words (`sysconf`/`pathconf`/`uname`/rlimits) — each with
 //! its own honest refusals spelled in the module that owns it.
-//! The v10 round grew the **exec relay** (the task module's own
-//! design; the fork half was dropped 2026-12-12 — `fork` answers
-//! `ENOSYS`, no address-space clone exists): `execve` — the respawn relay (the new image under the SAME pid,
-//! then `_exit(0)`; the death watch keyed on the pid survives the
-//! swap), and the pid word itself is the capability-slot index (the
+//! The task plane implements `fork` by asking the process manager
+//! to start a snapshot at the calling continuation. Its `execve`
+//! relay starts the new image under the SAME pid,
+//! then exits the old image; the death watch keyed on the pid survives the
+//! swap. The pid word itself is the capability-slot index (the
 //! task module's own discipline — one number, the spawner's and the
 //! caller's tables both).
 //! The v11 round grew the **memory plane** (the `mem`/`malloc`
@@ -91,7 +91,7 @@ use crate::stat::{
 };
 use crate::synth::SynthDir;
 use crate::table::{FdTable, OpenFile};
-use crate::task::{SpawnAction, SpawnRequest};
+use crate::task::{ForkContinuation, SpawnAction, SpawnRequest};
 use crate::tty::{LineEditor, Termios, Winsize, STUB_COLS, STUB_ROWS};
 use crate::vfs::{DirEntry, NodeStat, Vfs, VfsError, READDIR_END};
 use crate::wait::{OnSignal, Wakes, CHECK_NS, POLL_NS};
@@ -125,10 +125,8 @@ pub const O_NONBLOCK: i32 = 0o4000;
 pub const O_DIRECTORY: i32 = 0o200000;
 /// `O_NOFOLLOW` (musl: 0o400000).
 pub const O_NOFOLLOW: i32 = 0o400000;
-/// `O_CLOEXEC` (musl: 0o2000000) — stored on the description's own
-/// `O_*` row and honored since the v10 exec round: a fork-child's
-/// fd-actions builder and `execve`'s respawn relay skip every fd
-/// carrying it (`FD_CLOEXEC` is the same word on the fd-flags side).
+/// `O_CLOEXEC` (musl: 0o2000000) sets the descriptor's `FD_CLOEXEC`
+/// flag. Fork inherits the descriptor and its flag, and exec closes it.
 pub const O_CLOEXEC: i32 = 0o2000000;
 
 /// `SEEK_SET` (musl: 0).
@@ -164,7 +162,7 @@ pub const F_SETFL: i32 = 4;
 pub const F_DUPFD_CLOEXEC: i32 = 1030;
 /// `FD_CLOEXEC` (musl: 1) — the one fd flag this vocabulary owns:
 /// stored via `F_SETFD` and honored since the v10 exec round (the
-/// fork/exec fd-actions builders skip the rows that carry it).
+/// spawn/exec fd-actions builders skip the rows that carry it).
 pub const FD_CLOEXEC: i32 = 1;
 
 // -- the poll row (musl's poll.h) ----------------------------------------
@@ -956,7 +954,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if !d.readable {
             return Err(Errno::BadF);
         }
-        d.ops.read(&d, &mut self.cx(intr), buf)
+        self.cx(intr).with_description(&d, |cx| d.ops.read(&d, cx, buf))
     }
 
     /// `write(2)` at the cursor, or at the end with `O_APPEND`.
@@ -965,7 +963,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if !d.writable {
             return Err(Errno::BadF);
         }
-        d.ops.write(&d, &mut self.cx(false), data)
+        self.cx(false).with_description(&d, |cx| d.ops.write(&d, cx, data))
     }
 
     // -- lseek ----------------------------------------------------------
@@ -980,27 +978,29 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if !d.ops.seekable() {
             return Err(Errno::SPipe);
         }
-        if d.kind == fs::FS_KIND_DIR {
-            // A directory's position is its readdir cookie (a record's
-            // `d_off`); `rewinddir` is 0.
-            if whence != SEEK_SET || offset < 0 {
+        self.cx(false).with_description(&d, |cx| {
+            if d.kind == fs::FS_KIND_DIR {
+                // A directory's position is its readdir cookie (a record's
+                // `d_off`); `rewinddir` is 0.
+                if whence != SEEK_SET || offset < 0 {
+                    return Err(Errno::InVal);
+                }
+                d.cookie.set(offset as u64);
+                return Ok(offset as u64);
+            }
+            let base = match whence {
+                SEEK_SET => 0,
+                SEEK_CUR => d.cursor.get() as i64,
+                SEEK_END => d.ops.end(&d, cx)? as i64,
+                _ => return Err(Errno::InVal),
+            };
+            let pos = base.checked_add(offset).ok_or(Errno::InVal)?;
+            if pos < 0 {
                 return Err(Errno::InVal);
             }
-            d.cookie.set(offset as u64);
-            return Ok(offset as u64);
-        }
-        let base = match whence {
-            SEEK_SET => 0,
-            SEEK_CUR => d.cursor.get() as i64,
-            SEEK_END => d.ops.end(&d, &mut self.cx(false))? as i64,
-            _ => return Err(Errno::InVal),
-        };
-        let pos = base.checked_add(offset).ok_or(Errno::InVal)?;
-        if pos < 0 {
-            return Err(Errno::InVal);
-        }
-        d.cursor.set(pos as u64);
-        Ok(pos as u64)
+            d.cursor.set(pos as u64);
+            Ok(pos as u64)
+        })
     }
 
     /// Resize the file through its existing handle without moving its cursor.
@@ -1601,33 +1601,35 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if d.kind != fs::FS_KIND_DIR {
             return Err(Errno::NotDir);
         }
-        // A spent listing answers 0 (the resume cookie IS the end
-        // word — re-asking would re-serve the head, an endless loop).
-        if d.cookie.get() == READDIR_END {
-            return Ok(0);
-        }
-        let (entries, next) = d.ops.readdir(&d, &mut self.cx(false))?;
-        let mut pos = 0;
-        let mut packed = 0;
-        for e in &entries {
-            match pack_dirent(buf, pos, dirent_ino(e), e.cookie, e.kind, e.name.as_bytes()) {
-                Some(total) => {
-                    pos += total;
-                    packed += 1;
-                }
-                // A buffer too small for even one record: POSIX's
-                // getdents EINVAL (the caller retries with a bigger
-                // one — one record is the floor).
-                None if pos == 0 => return Err(Errno::InVal),
-                None => break,
+        self.cx(false).with_description(&d, |cx| {
+            // A spent listing answers 0 (the resume cookie IS the end
+            // word — re-asking would re-serve the head, an endless loop).
+            if d.cookie.get() == READDIR_END {
+                return Ok(0);
             }
-        }
-        // The resume point: the LAST packed entry's own cookie (the
-        // next readdir resumes right after it — an unpacked entry is
-        // NOT skipped); the whole page packed resumes at the server's
-        // own next word.
-        d.cookie.set(if packed == entries.len() { next } else { entries[packed - 1].cookie });
-        Ok(pos)
+            let (entries, next) = d.ops.readdir(&d, cx)?;
+            let mut pos = 0;
+            let mut packed = 0;
+            for e in &entries {
+                match pack_dirent(buf, pos, dirent_ino(e), e.cookie, e.kind, e.name.as_bytes()) {
+                    Some(total) => {
+                        pos += total;
+                        packed += 1;
+                    }
+                    // A buffer too small for even one record: POSIX's
+                    // getdents EINVAL (the caller retries with a bigger
+                    // one — one record is the floor).
+                    None if pos == 0 => return Err(Errno::InVal),
+                    None => break,
+                }
+            }
+            // The resume point: the LAST packed entry's own cookie (the
+            // next readdir resumes right after it — an unpacked entry is
+            // NOT skipped); the whole page packed resumes at the server's
+            // own next word.
+            d.cookie.set(if packed == entries.len() { next } else { entries[packed - 1].cookie });
+            Ok(pos)
+        })
     }
 
     /// `lstat(2)`: the path's record WITHOUT following the trailing
@@ -1932,7 +1934,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                     return Err(Errno::BadF);
                 }
                 let d = self.table.get(fd as usize)?;
-                Ok(d.flags.get() & (O_ACCMODE | O_APPEND | O_NONBLOCK))
+                self.cx(false).with_description(&d, |_| {
+                    Ok(d.flags.get() & (O_ACCMODE | O_APPEND | O_NONBLOCK))
+                })
             }
             F_SETFL => {
                 if fd < 0 {
@@ -1940,9 +1944,15 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 }
                 let fd = fd as usize;
                 let d = self.table.get(fd)?;
-                let keep = d.flags.get() & !(O_APPEND | O_NONBLOCK);
-                d.flags.set(keep | (arg & (O_APPEND | O_NONBLOCK)));
-                Ok(0)
+                self.cx(false).with_description(&d, |cx| {
+                    let flags = (d.flags.get() & !(O_APPEND | O_NONBLOCK)) | (arg & (O_APPEND | O_NONBLOCK));
+                    if let Some(handle) = d.ops.fs_handle().filter(|_| d.fork_shared.get()) {
+                        cx.vfs.description_call(fs::FS_OP_OFD_FLAGS, handle, flags as u32 as u64)
+                            .map_err(|error| error.errno())?;
+                    }
+                    d.flags.set(flags);
+                    Ok(0)
+                })
             }
             _ => Err(Errno::InVal),
         }
@@ -2410,7 +2420,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             let Some(plane) = d.ops.inherit_word() else { continue };
             out.push(crate::task::FdRow {
                 fd,
-                handle: d.ops.fs_handle().unwrap_or(0),
+                handle: d.ops.inherit_handle().unwrap_or(0),
                 // The CLOEXEC bit is the descriptor's own word — the
                 // open-time copy never rides a view row (a dup'd
                 // sibling of a cloexec fd inherits clean, POSIX's own
@@ -2457,7 +2467,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let plane = d.ops.inherit_word().ok_or(Errno::NoSys)?;
         Ok(crate::task::FdRow {
             fd, // the compile overrides it with the action's own word
-            handle: d.ops.fs_handle().unwrap_or(0),
+            handle: d.ops.inherit_handle().unwrap_or(0),
             flags: d.flags.get(),
             kind: d.kind,
             plane,
@@ -2502,6 +2512,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         dup: bool,
         extra: &mut Vec<crate::task::FdRow>,
     ) -> Result<(Vec<crate::task::FdRow>, Vec<u64>), Errno> {
+        // B.3: a pipe end that crosses moves the pipe to the manager's
+        // page first; its row then names it.
+        self.share_crossing_pipes(actions)?;
         let view = self.inherit_view();
         // Resolve the Open actions first (POSIX's own word: a refused
         // open refuses the spawn whole).
@@ -2563,20 +2576,128 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 aliases.insert(row.handle);
             }
         }
+        // B.3: the manager hands the pipe ends on with the launch.
+        let mut passed: BTreeSet<u64> = BTreeSet::new();
+        for row in map.iter().filter(|r| r.plane == crate::task::PLANE_PIPE) {
+            if passed.insert(row.handle) {
+                self.planes.task().pipe_pass(row.handle >> 2, row.handle & 3)?;
+            }
+        }
         Ok((map, aliases.into_iter().collect()))
     }
 
-    // -- the fork/exec relay (v10) ---------------------------------------
+    /// The pipe ends a launch hands on (every descriptor without
+    /// CLOEXEC, and the sources of `Dup` actions) move their pipes to
+    /// the manager's page.
+    fn share_crossing_pipes(&mut self, actions: &[SpawnAction]) -> Result<(), Errno> {
+        for fd in 0..self.table.span() {
+            let named = actions.iter().any(|a| matches!(a, SpawnAction::Dup { fd: f, .. } if *f as usize == fd));
+            if self.table.cloexec(fd) && !named {
+                continue;
+            }
+            let Some(d) = self.table.slot(fd).cloned() else { continue };
+            if d.ops.pipe_end().is_none() {
+                continue;
+            }
+            let mut cx = self.cx(false);
+            if let Some(end) = d.ops.pipe_end() {
+                // No manager that keeps pipes: the end stays here, the
+                // row skips (as before B.3).
+                match end.share_for_launch(&mut cx) {
+                    Ok(_) | Err(Errno::NoSys) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
 
-    /// `fork(2)`: `ENOSYS`, honestly (2026-12-12). The kernel has no
-    /// address-space clone (no COW `fork` — ROADMAP §2), and the old
-    /// relay (a fresh start of `argv[0]` whose first `fork()` answered
-    /// `0`) ran the child from the image entry, not from the fork call:
-    /// a program that relies on fork's semantics would silently
-    /// misbehave. `posix_spawn` (with its file actions and the compiled
-    /// fd map) is the process word; `vfork`+`exec` callers should use it.
-    pub fn fork(&mut self) -> Result<u64, Errno> {
-        Err(Errno::NoSys)
+    pub fn getppid(&mut self) -> u64 {
+        self.planes.task().ppid()
+    }
+
+    /// Request a snapshot at the native call site. Only the parent passes
+    /// through this path after success, so it alone registers the child.
+    pub fn fork(&mut self, continuation: ForkContinuation<'_>) -> Result<u64, Errno> {
+        let pid = self.planes.task().fork(continuation)?.get();
+        self.children.insert(pid);
+        Ok(pid)
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(crate) fn prepare_fork_descriptors(&mut self) -> Result<(), Errno> {
+        if (0..self.table.span()).filter_map(|fd| self.table.slot(fd)).any(|file| {
+            file.ops.inherit_word().is_none() && file.ops.pipe_end().is_none()
+        }) {
+            return Err(Errno::NoSys);
+        }
+        for fd in 0..self.table.span() {
+            let Some(file) = self.table.slot(fd).cloned() else { continue };
+            if let Some(end) = file.ops.pipe_end() {
+                end.share_for_launch(&mut self.cx(false))?;
+            }
+        }
+        for fd in 0..self.table.span() {
+            let Some(file) = self.table.slot(fd).cloned() else { continue };
+            let Some(handle) = file.ops.fs_handle().filter(|_| !file.fork_shared.get()) else { continue };
+            let flags = file.flags.get();
+            self.vfs.description_call(fs::FS_OP_OFD_INIT, handle, file.position().get())
+                .map_err(|error| error.errno())?;
+            file.fork_shared.set(true);
+            let result = self.cx(false).with_description(&file, |cx| {
+                cx.vfs.description_call(fs::FS_OP_OFD_FLAGS, handle, flags as u32 as u64)
+                    .map_err(|error| error.errno())?;
+                file.flags.set(flags);
+                Ok(())
+            });
+            if result.is_err() {
+                file.fork_shared.set(false);
+                file.flags.set(flags);
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(crate) fn rebind_fork_pipes(&mut self) -> Result<(), Errno> {
+        let mut mapped = BTreeMap::new();
+        for fd in 0..self.table.span() {
+            let Some(file) = self.table.slot(fd) else { continue };
+            let Some(end) = file.ops.pipe_end() else { continue };
+            let id = file.ops.inherit_handle().ok_or(Errno::BadF)? >> 2;
+            let shared = match mapped.get(&id) {
+                Some(p) => *p,
+                None => {
+                    let p = self.planes.task().pipe_adopt(id)?;
+                    mapped.insert(id, p);
+                    p
+                }
+            };
+            end.rebind_after_fork(shared);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(crate) fn reconnect_after_fork(&mut self, vfs: V, planes: P, console: Option<C>) {
+        self.vfs = vfs;
+        self.planes = planes;
+        if let Some(console) = console {
+            // The copied console's destructor would close the parent's
+            // numerical capabilities in the child's fresh cap table.
+            core::mem::forget(core::mem::replace(&mut self.console, console));
+        }
+        // Alias fids for children of the parent are present in the cloned
+        // FS session. Only that process's children belong in its wait set.
+        let aliases = core::mem::take(&mut self.child_aliases);
+        for handles in aliases.values() {
+            self.close_child_handles(handles);
+        }
+        self.children.clear();
+        self.alarm_at = None;
+        self.signals.with(|broker| broker.reset_after_fork());
+        self.threads.reset_after_fork();
     }
 
     /// The inheritable fd actions: the stdio trio (always — the
@@ -3465,9 +3586,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
 
     /// The birth blob's parse-and-adopt (the composition root's word,
     /// the C `posix_birth_blob`): the `ROLE_ARGV` window's bytes —
-    /// argv rows seed the cmdline, envp rows the environment (the
-    /// fork marker row strips at the seeding, arming the latch), the
-    /// fd rows adopt whole by their **plane words** (the fdmap
+    /// argv rows seed the cmdline, envp rows seed the environment,
+    /// and fd rows are adopted by their **plane words** (the fdmap
     /// round's v5): an `Fs` row installs a file description (the
     /// shared session's handle, the cursor snapshot restored), a
     /// `Console` row a console slot, the three well rows their
@@ -3512,6 +3632,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         // The shared-cursor word: one handle, one description — rows
         // repeating a handle alias the first adoption's description.
         let mut seen: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut pipe_seen: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut pipes: BTreeMap<u64, crate::task::SharedPipe> = BTreeMap::new();
         for r in &birth.fds {
             if r.fd < 0 || r.fd >= crate::table::FD_MAX as i32 {
                 return Err(Errno::BadF);
@@ -3520,6 +3642,28 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             match r.plane {
                 crate::task::PLANE_CONSOLE => {
                     self.table.install(fd, Tty::open(r.flags))?;
+                }
+                crate::task::PLANE_PIPE => {
+                    // B.3: one end of a pipe the manager owns; rows of the
+                    // same pipe end share one description.
+                    if let Some(src) = pipe_seen.get(&r.handle).copied() {
+                        self.table.alias(src, fd)?;
+                    } else {
+                        let p = match pipes.get(&(r.handle >> 2)) {
+                            Some(p) => *p,
+                            None => {
+                                let p = self.planes.task().pipe_adopt(r.handle >> 2)?;
+                                pipes.insert(r.handle >> 2, p);
+                                p
+                            }
+                        };
+                        let ino = 0x7000_0000 | (r.handle >> 2);
+                        match crate::pipe::adopted(ino, p, r.handle & 3) {
+                            Ok(w) => self.table.install(fd, OpenFile::new(w, fs::FS_KIND_FILE, r.flags))?,
+                            Err(rd) => self.table.install(fd, OpenFile::new(rd, fs::FS_KIND_FILE, r.flags))?,
+                        }
+                        pipe_seen.insert(r.handle, fd);
+                    }
                 }
                 word if let Some(well) = Well::inherited(word) => {
                     self.table.install(fd, well.open(r.flags))?;
@@ -3618,6 +3762,7 @@ pub mod blocking {
     ) -> Result<Option<T>, Errno> {
         let mut over = false;
         let mut unrung = false;
+        crate::pipe::new_wait_epoch();
         loop {
             let (mut got, all) = {
                 let p = h.posix();
@@ -3661,6 +3806,9 @@ pub mod blocking {
             let after = h.posix().planes.clock().now_ns()?;
             over = until.is_some_and(|at| at <= after);
             unrung = !rang && all && ns == CHECK_NS;
+            if unrung {
+                crate::pipe::new_wait_epoch();
+            }
         }
     }
 

@@ -736,6 +736,8 @@ mod tests {
             abi::SYS_MEM_RESERVE,
             abi::SYS_MEM_UNRESERVE,
             abi::SYS_TIME_BOOT,
+            abi::SYS_AS_SNAPSHOT,
+            abi::SYS_AS_SNAPSHOT_RANGE,
         ];
         for n in routed {
             assert_ne!(
@@ -754,7 +756,7 @@ mod tests {
         // 79 — POOL_QUERY (2026-12-09); 80/81 — CPU_STATS/AS_CPU_TIME
         // (2026-12-10, учёт нагрузки); 88/89 — MEM_RESERVE/UNRESERVE
         // (2026-12-12, PLAN 5.4); 90 — TIME_BOOT (U4, эпоха запуска).
-        for n in [0usize, 91, 92, usize::MAX] {
+        for n in [0usize, 93, 94, usize::MAX] {
             assert_eq!(
                 decode_error(call(&c, n, [0; 6])),
                 Some(code::BAD_SYSCALL),

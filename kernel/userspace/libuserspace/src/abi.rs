@@ -225,6 +225,13 @@ pub const SYS_TIME_SET_REALTIME: usize = 67;
 /// запуска — uptime/CLOCK_BOOTTIME; абсолютные дедлайны остаются в
 /// сырых тиках TIME_NOW.
 pub const SYS_TIME_BOOT: usize = 90;
+/// Copy private anonymous pages and reservations between two owned address spaces.
+/// `AS_SNAPSHOT(source, destination, pool, pool_kind, skip_page, 0)`.
+/// A nonzero `skip_page` leaves room for a new loader tranche.
+pub const SYS_AS_SNAPSHOT: usize = 91;
+/// Copy frame-backed, pooled write-back RAM in a selected virtual interval.
+/// `AS_SNAPSHOT_RANGE(source, destination, pool, pool_kind, start, end)`.
+pub const SYS_AS_SNAPSHOT_RANGE: usize = 92;
 pub const BOOT_CAP_ROOT_GROUP: usize = 0x100;
 pub const BOOT_CAP_SELF_AS: usize = 0x101;
 pub const BOOT_CAP_ROOT_POOL: usize = 0x102;

@@ -158,6 +158,15 @@ impl TaskPlane for SharedTask {
     fn pid(&self) -> u64 {
         self.inner.borrow().pid()
     }
+    fn pipe_share(&mut self) -> Result<mimoza_libposix::task::SharedPipe, Errno> {
+        self.inner.borrow_mut().pipe_share()
+    }
+    fn pipe_close(&mut self, id: u64, ends: u64) {
+        self.inner.borrow_mut().pipe_close(id, ends)
+    }
+    fn pipe_pass(&mut self, id: u64, ends: u64) -> Result<(), Errno> {
+        self.inner.borrow_mut().pipe_pass(id, ends)
+    }
     fn spawn(&mut self, req: &SpawnRequest) -> Result<u64, Errno> {
         if self.refuse_spawn.get() {
             return Err(Errno::NoSys); // the plane refused: the rollback's own word
@@ -286,8 +295,23 @@ fn the_pid_is_the_slot_word() {
 fn fork_refuses_enosys_and_launches_nothing() {
     let mut w = world();
     w.state.seed_environ(b"HOME=/\0LIBPOSIX_FORK_PID=4242\0");
-    assert_eq!(w.state.fork(), Err(Errno::NoSys));
-    assert_eq!(w.state.fork(), Err(Errno::NoSys), "no one-shot child word either");
+    let frame = mimoza_libposix::task::ForkFrame {
+        rbx: 0,
+        rbp: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+        rsp: 0,
+        mxcsr: 0,
+        x87_control: 0,
+        reserved: 0,
+    };
+    for _ in 0..2 {
+        let continuation = mimoza_libposix::task::ForkContinuation { frame: &frame, resume: 0 };
+        assert_eq!(w.state.fork(continuation), Err(Errno::NoSys));
+    }
+    assert_eq!(w.state.waitpid(0, true), Err(Errno::Child));
     assert!(w.task.borrow().last_request.is_none(), "nothing launched");
     assert_eq!(w.state.environ().get("LIBPOSIX_FORK_PID"), Some("4242"));
 }
@@ -564,4 +588,87 @@ fn the_wnohang_dry_word() {
     let mut w = world();
     let kid = spawn(&mut w);
     assert!(w.state.waitpid(kid, true).unwrap().is_none());
+}
+
+/// B.3: a pipe end handed to a child moves the pipe to the manager's
+/// page — the queued bytes along — and the row names it; this process
+/// goes on reading through the page, and sees the end once no writer
+/// is left (the child's write end passed, ours closed: the fake's child
+/// holds its end, so the end comes when the fake drops it).
+#[test]
+fn a_pipe_end_handed_on_moves_the_pipe_to_the_managers_page() {
+    let mut w = world();
+    w.task.borrow_mut().pipes_on = true;
+    let (r, wr) = w.state.pipe().unwrap();
+    assert_eq!(w.state.write(wr, b"abc").unwrap(), 3);
+    let pid = spawn(&mut w);
+    assert!(pid != 0);
+    let req = w.task.borrow().last_request.clone().unwrap();
+    let rows: Vec<_> = req.fd_map.iter().filter(|r| r.plane == mimoza_libposix::task::PLANE_PIPE).collect();
+    assert_eq!(rows.len(), 2, "both ends crossed: {:?}", req.fd_map);
+    assert!(rows.iter().any(|row| row.fd == r && row.handle == 1 << 2 | 1));
+    assert!(rows.iter().any(|row| row.fd == wr && row.handle == 1 << 2 | 2));
+    assert_eq!(w.task.borrow().passes, vec![(1, 1), (1, 2)]);
+    // The bytes queued before the move come through the page.
+    let mut buf = [0u8; 8];
+    assert_eq!(w.state.read(r, &mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"abc");
+    assert_eq!(w.state.write(wr, b"de").unwrap(), 2);
+    assert_eq!(w.state.read(r, &mut buf).unwrap(), 2);
+    // Our write end closes: the child still holds one — no end yet.
+    w.state.close(wr).unwrap();
+    assert_eq!(w.state.read(r, &mut buf), Err(Errno::Again));
+    // The child's write end goes too: the end of the data.
+    w.task.borrow_mut().passes.retain(|p| p.1 != 2);
+    w.task.borrow_mut().pipe_close(1, 0);
+    assert_eq!(w.state.read(r, &mut buf).unwrap(), 0);
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod continuation {
+    // Run the production entry with a stand-in for srv-exec. The submit
+    // routine either returns a parent pid or jumps to the child entry
+    // while the saved caller stack is still live.
+    core::arch::global_asm!(
+        include_str!("../src/fork_x86_64.S"),
+        ".text",
+        ".global check_fork_branch",
+        "check_fork_branch:",
+        "push rbx",
+        "mov edx, edi",
+        "mov ebx, 73",
+        "call {entry}",
+        "cmp ebx, 73",
+        "je 2f",
+        "mov rax, -1",
+        "2:",
+        "pop rbx",
+        "ret",
+        "test_fork_submit:",
+        "test edx, edx",
+        "jnz 3f",
+        "mov eax, 123",
+        "ret",
+        "3:",
+        "xor ebx, ebx",
+        "jmp rsi",
+        entry = sym test_fork_entry,
+        submit = sym test_fork_submit,
+    );
+
+    unsafe extern "C" {
+        fn check_fork_branch(child: usize) -> i64;
+        fn test_fork_entry();
+        fn test_fork_submit();
+    }
+
+    #[test]
+    fn parent_returns_pid_and_child_resumes_with_zero_and_saved_registers() {
+        // SAFETY: the assembly initializes the continuation on the live stack
+        // and each path preserves the C calling convention.
+        unsafe {
+            assert_eq!(check_fork_branch(0), 123);
+            assert_eq!(check_fork_branch(1), 0);
+        }
+    }
 }

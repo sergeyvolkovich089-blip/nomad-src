@@ -26,6 +26,7 @@ pub mod resources;
 pub mod retire;
 pub mod ipc;
 pub mod mem;
+mod snapshot;
 pub mod sleep;
 pub mod syserr;
 pub mod task;

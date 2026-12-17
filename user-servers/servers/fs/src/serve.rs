@@ -554,7 +554,8 @@ impl<K: KernelSeam> FsServer<K> {
             || req.opcode == fs::FS_OP_END_SESSION
             || req.opcode == fs::FS_OP_READ_DATA
             || req.opcode == fs::FS_OP_WRITE_DATA
-            || req.opcode == fs::FS_OP_CACHE_PAGE;
+            || req.opcode == fs::FS_OP_CACHE_PAGE
+            || req.opcode == fs::FS_OP_OFD_END;
         if !quota_exempt {
             let window = if now_ms != 0 { now_ms / 1000 } else { self.tick / 16384 };
             let entry = self.brand_ops.entry(brand).or_insert((window, 0));
@@ -598,6 +599,12 @@ impl<K: KernelSeam> FsServer<K> {
             fs::FS_OP_IMAGE_WINDOW => self.op_read_window_as(req.tag, brand, req.handle, 0, true, true),
             fs::FS_OP_CLONE_READ_SESSION => self.op_clone_session(req.tag, brand, true, 0, req.offset),
             fs::FS_OP_CLONE_SESSION => self.op_clone_session(req.tag, brand, false, req.handle, req.offset),
+            fs::FS_OP_OFD_INIT | fs::FS_OP_OFD_BEGIN | fs::FS_OP_OFD_END | fs::FS_OP_OFD_FLAGS => {
+                match self.vfs.description_call(brand, req.handle, req.opcode, req.offset) {
+                    Ok((position, flags)) => Reply::ok(req.tag, position, flags),
+                    Err(status) => Reply::err(req.tag, status),
+                }
+            }
             fs::FS_OP_SESSION_LIMITS => match self.vfs.session_limits(brand) {
                 Ok((quota, held)) => Reply::ok(req.tag, u64::from(quota), held as u64),
                 Err(e) => Reply::err(req.tag, e),
@@ -2089,7 +2096,8 @@ impl<K: KernelSeam> FsServer<K> {
     }
 
     fn op_clone_session(&mut self, tag: u64, parent: u64, read_only: bool, handles: u64, flags: u64) -> Reply {
-        if flags & !fs::FS_CLONE_POSIX != 0 {
+        let open_files = flags == fs::FS_CLONE_HANDLES && !read_only && handles == 0;
+        if !open_files && flags & !fs::FS_CLONE_POSIX != 0 {
             return Reply::err(tag, FS_E_BOUNDS);
         }
         let posix = flags == fs::FS_CLONE_POSIX;
@@ -2102,7 +2110,15 @@ impl<K: KernelSeam> FsServer<K> {
         let Some(brand) = self.link_brand() else {
             return Reply::err(tag, FS_E_BUSY);
         };
-        if let Err(status) = self.vfs.clone_view(parent, brand, handles, read_only, posix) {
+        let cloned = if open_files {
+            if self.read_clones.contains(&parent) {
+                return Reply::err(tag, fs::FS_E_PERM);
+            }
+            self.vfs.clone_open_files(parent, brand)
+        } else {
+            self.vfs.clone_view(parent, brand, handles, read_only, posix)
+        };
+        if let Err(status) = cloned {
             return Reply::err(tag, status);
         }
         if read_only {
@@ -2795,6 +2811,30 @@ mod tests {
         let mut out = alloc::vec![0; fs::FormatFrame::LEN];
         frame.encode_into(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn fork_file_handles_share_the_claim_and_release_it_on_session_end() {
+        let mut srv = world();
+        let handle = open_inline(&mut srv, 7, "/boot/note.txt").result0;
+        let caps = [VOID_CAP; 4];
+        let request = |srv: &mut FsServer<FakeKernel>, brand, op, value| {
+            call(srv, brand, [op, 1, handle, value], caps)
+        };
+        assert_eq!(request(&mut srv, 7, fs::FS_OP_OFD_INIT, 13).status, fs::FS_OK);
+        let new = call(&mut srv, 7, [fs::FS_OP_CLONE_SESSION, 1, 0, fs::FS_CLONE_HANDLES], caps);
+        assert_eq!(new.status, fs::FS_OK);
+        let child = new.result0;
+        assert_eq!(request(&mut srv, child, fs::FS_OP_OFD_BEGIN, 0).result0, 13);
+        assert_eq!(request(&mut srv, 7, fs::FS_OP_OFD_BEGIN, 0).status, fs::FS_E_BUSY);
+        assert_eq!(request(&mut srv, child, fs::FS_OP_OFD_FLAGS, 0x400).status, fs::FS_OK);
+        assert_eq!(request(&mut srv, child, fs::FS_OP_OFD_END, 19).status, fs::FS_OK);
+        let parent = request(&mut srv, 7, fs::FS_OP_OFD_BEGIN, 0);
+        assert_eq!((parent.status, parent.result0, parent.result1), (fs::FS_OK, 19, 0x400));
+        assert_eq!(request(&mut srv, 7, fs::FS_OP_OFD_END, 20).status, fs::FS_OK);
+        assert_eq!(request(&mut srv, child, fs::FS_OP_OFD_BEGIN, 0).status, fs::FS_OK);
+        assert_eq!(call(&mut srv, child, [fs::FS_OP_END_SESSION, 1, 0, 0], caps).status, fs::FS_OK);
+        assert_eq!(request(&mut srv, 7, fs::FS_OP_OFD_BEGIN, 0).result0, 20);
     }
 
     #[test]

@@ -31,6 +31,11 @@ impl<S> Default for Sessions<S> {
 }
 
 impl<S> Sessions<S> {
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
     /// Where the next ring goes: a span a closed session left, else
     /// `RING_SPAN` taken from `cursor`, refused past `ceiling`.
     pub fn ring_va(&mut self, cursor: &mut usize, ceiling: usize) -> Result<usize, Errno> {

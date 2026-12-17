@@ -174,7 +174,7 @@ static HEAP: libmalloc::global::System = libmalloc::global::System;
 mod grant_log {
     use core::cell::UnsafeCell;
 
-    const GRANTS: usize = 24;
+    const GRANTS: usize = nomad::tranche::MAX_ENTRIES;
 
     #[derive(Clone, Copy)]
     pub struct Entry {
@@ -317,6 +317,8 @@ pub struct RealSeam {
     auth_notify: u64,
     auth_watched: bool,
     auth: Option<nomad::session::ClientSession>,
+    /// v11: the pipe windows in use (bit per slot of PIPE_VA_BASE).
+    pipe_slots: [u64; permabi::PM_PIPES_MAX / 64],
 }
 
 impl RealSeam {
@@ -332,6 +334,7 @@ impl RealSeam {
             auth: None,
             auth_notify: 0,
             auth_watched: false,
+            pipe_slots: [0; permabi::PM_PIPES_MAX / 64],
             anchor: match nomad::sleep::sleep_handle_create() {
                 SysResult::Ok(h) => Some(nomad::cap::CapHandle(h)),
                 SysResult::Err(_) => {
@@ -391,6 +394,59 @@ impl RealSeam {
         }
     }
 
+    fn clone_fs(&mut self, fs_cap: u64, handles: u32, flags: u64) -> Result<(u64, u64), u64> {
+        let mut conn = ReadConn::open(fs_cap, self.as_cap, self.ring_va + 0x2000).ok_or(0x1F2u64)?;
+        let void = CapHandle(VOID_CAP as usize);
+        let mut msg = nomad::MsgRegs::ZEROED;
+        msg.r[1] = fs::FS_OP_CLONE_SESSION;
+        msg.r[2] = 1;
+        // The handle word: the clone's quota (0 = the launcher's own).
+        msg.r[3] = u64::from(handles);
+        msg.r[4] = flags;
+        let mut reply_caps = [void; 4];
+        conn.get()
+            .call(&mut msg, &[void; 4], &mut reply_caps)
+            .map_err(|_| 0x1F3u64)?;
+        let reply = fs::Reply::decode(
+            &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]],
+            &reply_caps.map(|c| c.0 as u64),
+        );
+        if reply.status != fs::FS_OK || reply.window_cap == VOID_CAP {
+            if reply.window_cap != VOID_CAP {
+                let _ = nomad::cap::cap_destroy(CapHandle(reply.window_cap as usize));
+            }
+            return Err(reply.status);
+        }
+        Ok((reply.window_cap, reply.result0))
+    }
+
+    fn bake_tranche(&self, proc: u64, entries: &[tranche::Entry]) -> Result<(), u64> {
+        let mut page = [0u8; 4096];
+        tranche::encode(&mut page, entries).ok_or(gap::TRANCHE)?;
+        self.bake_into_child(
+            nomad::caps::handle_of(proc), TRANCHE_COPY_WINDOW,
+            layout::TRANCHE_VA, Rights::READ, &|dst| dst.copy_from_slice(&page),
+        )
+    }
+
+    fn create_context(&self, proc: u64) -> Result<CapHandle, u64> {
+        let child = nomad::caps::handle_of(proc);
+        let tcb = match task::task_create(child, CapKind::Owned) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(code) => return Err(code as u64),
+        };
+        match task::task_ctx_create(tcb, CapKind::Owned, APP_PRIO) {
+            SysResult::Ok(h) => {
+                tasks::record(proc, h as u64);
+                Ok(CapHandle(h))
+            }
+            SysResult::Err(code) => {
+                let _ = nomad::cap::cap_destroy_owned(tcb);
+                Err(code as u64)
+            }
+        }
+    }
+
     /// One page mapped into the manager's own space (the tranche bake's
     /// copy window) — map, write, unmap.
     /// One data page into the child at `child_va` (`rights`): an
@@ -420,6 +476,10 @@ impl RealSeam {
 
 /// The ring of the connection to SRV.Auth (above the gate's window).
 const AUTH_RING_BASE: u64 = 0x0000_6A00_0000_0000;
+
+/// v11: the pipe pages, one 32 KiB window per slot (PM_PIPES_MAX).
+const PIPE_VA_BASE: u64 = 0x0000_6B00_0000_0000;
+const PIPE_SPAN: u64 = 4096 << pipeabi::PIPE_RING_ORDER;
 
 impl RealSeam {
     /// One round trip on an open session: the reply's words.
@@ -481,7 +541,94 @@ impl RealSeam {
     }
 }
 
+/// v11: the pipes the manager owns — a frame from its own pool mapped
+/// into its own space, two channels; references go to the holders.
+impl srv_exec::pipes::PipeSeam for RealSeam {
+    fn pipe_alloc(&mut self) -> Result<srv_exec::pipes::PipeObjs, u64> {
+        let slot = (0..permabi::PM_PIPES_MAX)
+            .find(|i| self.pipe_slots[i / 64] & (1 << (i % 64)) == 0)
+            .ok_or(permabi::PM_E_TABLE_FULL)?;
+        let va = PIPE_VA_BASE + slot as u64 * PIPE_SPAN;
+        let frame = match mem::mem_alloc_kind(nomad::window::pool(), CapKind::Ref, pipeabi::PIPE_RING_ORDER) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(c) => return Err(c as u64),
+        };
+        let me = nomad::caps::handle_of(self.as_cap);
+        if let SysResult::Err(c) =
+            mem::mem_map(frame, CapKind::Owned, me, CapKind::Ref, va as usize, Rights::READ.union(Rights::WRITE))
+        {
+            let _ = nomad::cap::cap_destroy_owned(frame);
+            return Err(c as u64);
+        }
+        let channel = || match ipc::ipc_channel_create(2) {
+            SysResult::Ok(h) => Ok(CapHandle(h)),
+            SysResult::Err(c) => Err(c as u64),
+        };
+        let undo = |chans: &[CapHandle]| {
+            for c in chans {
+                let _ = nomad::cap::cap_destroy_owned(*c);
+            }
+            let _ = mem::mem_unmap_kind(me, CapKind::Ref, va as usize, PIPE_SPAN as usize);
+            let _ = nomad::cap::cap_destroy_owned(frame);
+        };
+        let data = channel().inspect_err(|_| undo(&[]))?;
+        let room = channel().inspect_err(|_| undo(&[data]))?;
+        self.pipe_slots[slot / 64] |= 1 << (slot % 64);
+        Ok(srv_exec::pipes::PipeObjs {
+            frame: nomad::caps::owned_word(frame.0),
+            data: nomad::caps::owned_word(data.0),
+            room: nomad::caps::owned_word(room.0),
+            va: va as usize,
+            len: PIPE_SPAN as usize,
+        })
+    }
+
+    fn pipe_free(&mut self, objs: &srv_exec::pipes::PipeObjs) {
+        let me = nomad::caps::handle_of(self.as_cap);
+        let _ = mem::mem_unmap_kind(me, CapKind::Ref, objs.va, objs.len);
+        for cap in [objs.data, objs.room, objs.frame] {
+            let _ = nomad::cap::cap_destroy_owned(nomad::caps::handle_of(cap));
+        }
+        let slot = ((objs.va as u64 - PIPE_VA_BASE) / PIPE_SPAN) as usize;
+        if slot < permabi::PM_PIPES_MAX {
+            self.pipe_slots[slot / 64] &= !(1 << (slot % 64));
+        }
+    }
+
+    fn pipe_give(&mut self, proc: u64, src: u64, cap: srv_exec::pipes::PipeCap) -> Result<u64, u64> {
+        let rights = match cap {
+            srv_exec::pipes::PipeCap::Frame => Rights::READ.union(Rights::WRITE).union(Rights::MAP),
+            _ => Rights::READ.union(Rights::WRITE),
+        };
+        self.mint_into(proc, src, rights, 0)
+    }
+
+    fn pipe_ring(&mut self, channel: u64, word: u64) {
+        let _ = ipc::ipc_try_send(nomad::caps::handle_of(channel), CapKind::Owned, word as usize);
+    }
+}
+
 impl LaunchSeam for RealSeam {
+    fn pipe_seam(&mut self) -> Option<&mut dyn srv_exec::pipes::PipeSeam> {
+        Some(self)
+    }
+
+    fn fd_cap_grant(&mut self, receiver: u64, grant: &srv_exec::launch::FdGrant) -> Result<(), u64> {
+        let rights = match grant.kind {
+            srv_exec::launch::FdCapKind::Frame => Rights::READ.union(Rights::WRITE).union(Rights::MAP),
+            srv_exec::launch::FdCapKind::Channel => Rights::READ.union(Rights::WRITE),
+        };
+        let handle = self.mint_into(receiver, grant.src, rights, 0)?;
+        grant_log::push(grant_log::Entry {
+            receiver,
+            role: pipeabi::PIPE_ROLE_FD_CAP,
+            handle,
+            badge: grant.badge,
+            aux: grant.aux,
+        });
+        Ok(())
+    }
+
     fn session_programs_stopped(&mut self, count: usize) {
         nomad::log::log(alloc::format!("exec: logoff stopped {count}").as_bytes());
     }
@@ -846,6 +993,76 @@ impl LaunchSeam for RealSeam {
         Ok(())
     }
 
+    fn fork_space(&mut self, source: u64, pool: u64, linked: bool) -> Result<u64, (u64, u64)> {
+        let group = nomad::caps::Cap::from_word(self.group);
+        let child = match mem::as_create(group.handle(), group.kind()) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(code) => return Err((permabi::PM_E_RESOURCES, code as u64)),
+        };
+        let proc = nomad::caps::owned_word(child.0);
+        let pool_cap = nomad::caps::Cap::from_word(pool);
+        self.purse = pool;
+        let source = nomad::caps::handle_of(source);
+        let mut snapshot = mem::as_snapshot(
+            source, child, pool_cap.handle(), pool_cap.kind(), layout::TRANCHE_VA as usize,
+        );
+        if linked && matches!(snapshot, SysResult::Ok(_)) {
+            let policy = libshared::SharedPolicy::default();
+            for (start, end) in [
+                (policy.arena_floor, policy.arena_ceiling),
+                (libshared::entry::START_TLS_FLOOR, libshared::entry::START_TLS_VA),
+            ] {
+                snapshot = mem::as_snapshot_range(
+                    source, child, pool_cap.handle(), pool_cap.kind(), start as usize, end as usize,
+                );
+                if matches!(snapshot, SysResult::Err(_)) {
+                    break;
+                }
+            }
+        }
+        match snapshot {
+            SysResult::Ok(_) => Ok(proc),
+            SysResult::Err(code) => {
+                release_child(proc);
+                let status = match code {
+                    nomad::abi::code::UNAVAILABLE => permabi::PM_E_FORK_BUSY,
+                    nomad::abi::code::BAD_SYSCALL => permabi::PM_E_FORK_UNSUPPORTED,
+                    _ => permabi::PM_E_RESOURCES,
+                };
+                Err((status, code as u64))
+            }
+        }
+    }
+
+    fn fork_fs(&mut self, source: u64) -> Result<u64, u64> {
+        self.clone_fs(source, 0, fs::FS_CLONE_HANDLES).map(|(cap, _)| cap)
+    }
+
+    fn fork_start(
+        &mut self, proc: u64, entry: u64, frame: u64, tls: u64, death: u64, pid: u64,
+    ) -> Result<(), u64> {
+        let (grants, n) = grant_log::take_for(proc);
+        let entries: alloc::vec::Vec<_> = grants[..n].iter().map(|g| tranche::Entry {
+            kind: g.role, handle: g.handle, badge: g.badge, aux: g.aux,
+        }).collect();
+        self.bake_tranche(proc, &entries)?;
+        let ctx = self.create_context(proc)?;
+        if let SysResult::Err(code) = task::task_tls(ctx, CapKind::Owned, tls as usize) {
+            return Err(code as u64);
+        }
+        if let SysResult::Err(code) = task::task_ctx_regs(
+            ctx, CapKind::Owned, entry as usize, frame as usize - 8,
+            layout::TRANCHE_VA as usize, frame as usize,
+        ) {
+            return Err(code as u64);
+        }
+        self.watch_ctx(proc, death, pid)?;
+        match task::task_start(ctx, CapKind::Owned) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(code) => Err(code as u64),
+        }
+    }
+
     fn task_start(
         &mut self,
         proc: u64,
@@ -854,7 +1071,6 @@ impl LaunchSeam for RealSeam {
         _arg: u64,
         _tls: u64,
     ) -> Result<(), u64> {
-        let child = nomad::caps::handle_of(proc as u64);
         // 1. The tranche: the birthright grants this launch minted, in
         //    mint order, baked into one page (the loader's discipline —
         //    the child discovers its caps by role, never by
@@ -862,46 +1078,13 @@ impl LaunchSeam for RealSeam {
         //    `tls` (always 0 on this pipeline) are superseded by the
         //    start registers below.
         let (grants, n) = grant_log::take_for(proc);
-        let mut page = [0u8; 4096];
-        let mut entries = [tranche::Entry {
-            kind: 0,
-            handle: 0,
-            badge: 0,
-            aux: 0,
-        }; tranche::MAX_ENTRIES];
-        let self_as_handle = grants
-            .iter()
-            .take(n)
-            .find(|g| g.role == tranche::ROLE_SELF_AS)
-            .map(|g| g.handle)
-            .unwrap_or(0);
-        for (i, g) in grants.iter().take(n).enumerate() {
-            entries[i] = tranche::Entry {
-                kind: g.role,
-                handle: g.handle,
-                badge: g.badge,
-                aux: g.aux,
-            };
-        }
-        tranche::encode(&mut page, &entries[..n]).ok_or(gap::TRANCHE)?;
-        let baked = page;
-        self.bake_into_child(child, TRANCHE_COPY_WINDOW, layout::TRANCHE_VA, Rights::READ, &move |dst: &mut [u8]| {
-            dst.copy_from_slice(&baked);
-        })?;
-        // 2. The program and its main thread (the loader's lift).
-        let tcb = match task::task_create(child, CapKind::Owned) {
-            SysResult::Ok(h) => {
-                CapHandle(h)
-            }
-            SysResult::Err(c) => return Err(c as u64),
-        };
-        let ctx = match task::task_ctx_create(tcb, CapKind::Owned, APP_PRIO) {
-            SysResult::Ok(h) => {
-                CapHandle(h)
-            }
-            SysResult::Err(c) => return Err(c as u64),
-        };
-        tasks::record(proc, ctx.0 as u64);
+        let entries: alloc::vec::Vec<_> = grants[..n].iter().map(|g| tranche::Entry {
+            kind: g.role, handle: g.handle, badge: g.badge, aux: g.aux,
+        }).collect();
+        let self_as_handle = entries.iter().find(|e| e.kind == tranche::ROLE_SELF_AS)
+            .map_or(0, |e| e.handle);
+        self.bake_tranche(proc, &entries)?;
+        let ctx = self.create_context(proc)?;
         // The FS base (2026-12-07): the main thread's TCB, from the
         // load's ROLE_TLS word (a child loaded before it has none and
         // keeps the zero base).
@@ -1003,31 +1186,7 @@ impl LaunchSeam for RealSeam {
     }
 
     fn fs_clone_session(&mut self, fs_cap: u64, handles: u32, posix_root: bool) -> Result<Option<(u64, u64)>, u64> {
-        let mut conn = ReadConn::open(fs_cap, self.as_cap, self.ring_va + 0x2000).ok_or(0x1F2u64)?;
-        let void = CapHandle(VOID_CAP as usize);
-        let mut msg = nomad::MsgRegs::ZEROED;
-        msg.r[1] = fs::FS_OP_CLONE_SESSION;
-        msg.r[2] = 1;
-        // The handle word: the clone's quota (0 = the launcher's own).
-        msg.r[3] = u64::from(handles);
-        if posix_root {
-            msg.r[4] = fs::FS_CLONE_POSIX;
-        }
-        let mut reply_caps = [void; 4];
-        conn.get()
-            .call(&mut msg, &[void; 4], &mut reply_caps)
-            .map_err(|_| 0x1F3u64)?;
-        let reply = fs::Reply::decode(
-            &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]],
-            &reply_caps.map(|c| c.0 as u64),
-        );
-        if reply.status != fs::FS_OK || reply.window_cap == VOID_CAP {
-            if reply.window_cap != VOID_CAP {
-                let _ = nomad::cap::cap_destroy(CapHandle(reply.window_cap as usize));
-            }
-            return Err(reply.status);
-        }
-        Ok(Some((reply.window_cap, reply.result0)))
+        self.clone_fs(fs_cap, handles, if posix_root { fs::FS_CLONE_POSIX } else { 0 }).map(Some)
     }
 
     fn fs_end_session(&mut self, fs_cap: u64) {
@@ -1915,6 +2074,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let mut pending = ArgvStore::new();
     let mut waits = srv_exec::serve::PendingWaits::new();
     let mut watches = srv_exec::watch::Watches::new();
+    let mut pipes = srv_exec::pipes::Pipes::new();
     let mut seam = RealSeam::new(as_cap, group);
     seam.auth_notify = sender;
     let mut world = LoopWorld {
@@ -1930,6 +2090,8 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         // The watch plane (v6): the class servers' death/exec
         // subscriptions — the keeper's deliveries fan out from here.
         watches: &mut watches,
+        // v11: the pipes the manager owns (B.3).
+        pipes: &mut pipes,
         // The death watches' landing zone: the same doorbell the loop
         // parks on (a notification arriving between requests queues on
         // it; one parked wait serves both kinds) — the dev server's

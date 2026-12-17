@@ -419,6 +419,19 @@ impl FrameTable {
         FrameSlot::live(&guard).map(|s| (s.range().phys(), s.range().pages(), s.cache()))
     }
 
+    /// Snapshotting can read pooled write-back RAM through the direct map.
+    /// Seeded and device-backed frames have no such allocator invariant.
+    pub fn snapshot_ram(&self, object_id: usize) -> Option<(usize, usize)> {
+        let slot = self.slot(object_id).ok()?;
+        match &*slot {
+            Some(FrameSlot::Pooled { range, ram: CacheAttr::Wb, retyping: false, .. }) => {
+                let start = range.phys().as_usize();
+                Some((start, start + range.pages() * crate::traits::vm::PageSize::Kb4.bytes()))
+            }
+            _ => None,
+        }
+    }
+
     /// The type a new mapping of the range gets when it asks for
     /// `requested` (`None`: the range's own).
     ///

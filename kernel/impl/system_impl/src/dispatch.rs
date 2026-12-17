@@ -494,6 +494,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
             abi::SYS_AS_CPU_TIME => self.as_cpu_time(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_MOVE => self.mem_move(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_UNMAP => self.mem_unmap(ctx, args).map(HandlerOutcome::Value),
+            abi::SYS_AS_SNAPSHOT => self.as_snapshot(ctx, args, false).map(HandlerOutcome::Value),
+            abi::SYS_AS_SNAPSHOT_RANGE => self.as_snapshot(ctx, args, true).map(HandlerOutcome::Value),
             abi::SYS_AS_CREATE => self.as_create(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_IPC_CHANNEL_CREATE => self
                 .ipc_channel_create(ctx, args)

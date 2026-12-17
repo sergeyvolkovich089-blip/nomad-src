@@ -20,6 +20,8 @@ libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
 # The process words this server speaks (plus the app birthright
 # contract, the service dictionary, and the AUTHORIZE consult's words).
 permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
+# The pipe page and its ring (PM v11 pipes the manager owns).
+pipeabi = { package = "mimoza-pipeabi", path = "../../abi/pipeabi" }
 # The gate's shared half: the frame record, the verdict vocabulary,
 # the GateOracle seam, the local dev gate.
 permgate = { package = "mimoza-permgate", path = "../../abi/permgate" }

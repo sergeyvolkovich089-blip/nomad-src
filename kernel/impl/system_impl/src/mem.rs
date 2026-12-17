@@ -640,7 +640,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
 
     /// Вернуть снятые анонимные страницы пулу (после их TLB-инвалидации,
     /// `fence`) и заряд их группам.
-    fn release_anon(
+    pub(crate) fn release_anon(
         &self,
         freed: &[(PhysicalAddress, system_types::anon::AnonOwner)],
         fence: system_types::frames::Fence,
@@ -2766,6 +2766,55 @@ mod tests {
     /// Шаг 22: группа нового процесса — корневая (кап у вызывающего).
     fn new_aspace(c: &Ctx) -> usize {
         ok(c, abi::SYS_AS_CREATE, [c.group, abi::CAP_KIND_OWNED, 0, 0, 0, 0])
+    }
+
+    #[test]
+    fn snapshot_rebases_reservations_preserves_permissions_and_charges_child_pool() {
+        let c = setup();
+        let source = new_aspace(&c);
+        let target = new_aspace(&c);
+        let (_, src_pool) = new_pool(&c, 16);
+        let (dst_pool_id, dst_pool) = new_pool(&c, 16);
+        let src = c.env.spaces.owner_of(as_object_of(&c, source)).unwrap();
+        let dst = c.env.spaces.owner_of(as_object_of(&c, target)).unwrap();
+        let kinds = abi::CAP_KIND_OWNED | (abi::CAP_KIND_OWNED << 8);
+        let rx = bits(Rights::READ.union(Rights::EXEC));
+        ok(&c, abi::SYS_MEM_ANON, [src_pool, kinds, source, VA, PAGE, rx]);
+        ok(&c, abi::SYS_MEM_ANON, [src_pool, kinds, source, VA + PAGE, PAGE, rw()]);
+        ok(&c, abi::SYS_MEM_RESERVE, [src_pool, kinds, source, VA + 2 * PAGE, 2 * PAGE, rw()]);
+        let args = [source, target, dst_pool, abi::CAP_KIND_OWNED, VA + PAGE, 0];
+        assert_eq!(ok(&c, abi::SYS_AS_SNAPSHOT, args), 1);
+        assert_eq!(c.env.pools.available(dst_pool_id), Some(15));
+        let source_phys = c.env.procs.with_process_ref(src, |p| p.vm().translate(VirtualAddress::new(VA)).unwrap().0).unwrap();
+        c.env.procs.with_process_ref(dst, |p| {
+            let (phys, rights) = p.vm().translate(VirtualAddress::new(VA)).unwrap();
+            assert_ne!(source_phys, phys);
+            assert!(rights.allows_exec() && !rights.allows_write());
+            assert!(p.range_unmapped(VA + PAGE, 3 * PAGE));
+            assert_eq!(p.reserve_at(VA + 2 * PAGE).unwrap().reserve.owner.pool, dst_pool_id);
+        }).unwrap();
+        err(&c, abi::SYS_AS_SNAPSHOT, args);
+        assert_eq!(c.env.pools.available(dst_pool_id), Some(15));
+    }
+
+    #[test]
+    fn snapshot_can_include_selected_pooled_image_pages() {
+        let c = setup();
+        let source = new_aspace(&c);
+        let target = new_aspace(&c);
+        let (_, frame) = alloc_frame(&c, 16, 0);
+        let (pool_id, pool) = new_pool(&c, 16);
+        let dst = c.env.spaces.owner_of(as_object_of(&c, target)).unwrap();
+        let rx = bits(Rights::READ.union(Rights::EXEC));
+        ok(&c, abi::SYS_MEM_MAP, [frame, abi::CAP_KIND_OWNED, source, abi::CAP_KIND_OWNED, VA, rx]);
+        let args = [source, target, pool, abi::CAP_KIND_OWNED, VA, VA + PAGE];
+        assert_eq!(ok(&c, abi::SYS_AS_SNAPSHOT_RANGE, args), 1);
+        c.env.procs.with_process_ref(dst, |p| {
+            let (_, flags) = p.vm().translate(VirtualAddress::new(VA)).unwrap();
+            assert!(flags.allows_exec() && !flags.allows_write());
+            assert!(p.anon_covers(VA, PAGE));
+        }).unwrap();
+        assert_eq!(c.env.pools.available(pool_id), Some(15));
     }
 
     #[test]

@@ -21,6 +21,7 @@ members = [
     "abi/displayabi",
     "abi/termabi",
     "abi/padabi",
+    "abi/pipeabi",
     "abi/linkabi",
     "abi/netplugabi",
     "abi/netsockabi",

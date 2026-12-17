@@ -170,7 +170,7 @@
 //! the pid discipline, v1 the kernel task id).
 /// v10 (2026-12-16, ROADMAP B.4 process model C): process groups and
 /// sessions, control events for every program, the launch attributes.
-pub const PM_VERSION: u64 = 10;
+pub const PM_VERSION: u64 = 11;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -314,6 +314,47 @@ pub const PM_OP_GETPGID: u64 = 21;
 /// manager's own: a [`PM_EV_CONTINUE`] sent to a stopped app records it
 /// (for [`PM_WAIT_FLAG_CONTINUED`]) and tells the launcher the same way.
 pub const PM_OP_STOPPED: u64 = 22;
+
+/// `PIPE_CREATE` (v11, ROADMAP B.3): the manager makes a pipe for the
+/// CALLING app and owns it — the page frame and the DATA and ROOM
+/// channels (`proto/pipe.nidl`) — for as long as any process holds an
+/// end; the caller holds both. References land in the caller's space:
+/// `word0` = the pipe id, `word1` = the frame (READ|WRITE|MAP). At most
+/// [`PM_PIPES_PER_APP`] pipes held per app.
+pub const PM_OP_PIPE_CREATE: u64 = 23;
+/// `PIPE_CAPS` (v11): `arg` = a pipe the caller holds. `word0` = DATA,
+/// `word1` = ROOM (READ|WRITE references in the caller's space).
+pub const PM_OP_PIPE_CAPS: u64 = 24;
+/// `PIPE_CLOSE` (v11): `arg` = the pipe, `arg2` = the ends
+/// ([`PM_PIPE_READ`], [`PM_PIPE_WRITE`]) the caller no longer holds.
+/// The manager updates the page's counts and rings both channels; the
+/// last holder's close frees the pipe.
+pub const PM_OP_PIPE_CLOSE: u64 = 25;
+/// `PIPE_PASS` (v11): `arg` = the pipe, `arg2` = ends the caller holds;
+/// its next launch hands them to the child — the frame and both
+/// channels as tranche entries of role `PIPE_ROLE_FD_CAP`
+/// (`proto/pipe.nidl`), `aux` = `id << 8 | k` (k: 0 frame, 1 DATA,
+/// 2 ROOM), `badge` = the ends — and the child holds them from its
+/// start. A refused launch passes nothing.
+pub const PM_OP_PIPE_PASS: u64 = 26;
+/// Snapshot the calling app. The arguments are child bootstrap IP and saved
+/// frame VA. The pending 16-byte blob carries the caller's TLS base and
+/// a flag word (bit 0 includes the startup linker's library/TLS ranges).
+pub const PM_OP_FORK: u64 = 27;
+/// Return the caller's living parent, or 1 after reparenting.
+pub const PM_OP_GETPPID: u64 = 28;
+/// Poll the forked child's bootstrap. A successful reply's word0 is 1
+/// once libposix has restored its process-local resources.
+pub const PM_OP_FORK_STATUS: u64 = 29;
+
+/// A pipe's read end ([`PM_OP_PIPE_CLOSE`], [`PM_OP_PIPE_PASS`]).
+pub const PM_PIPE_READ: u64 = 1;
+/// A pipe's write end.
+pub const PM_PIPE_WRITE: u64 = 2;
+/// Pipes one app may hold at once.
+pub const PM_PIPES_PER_APP: usize = 32;
+/// Pipes the manager keeps at once.
+pub const PM_PIPES_MAX: usize = 256;
 
 /// `LAUNCH_ATTR` attributes. `SIGNALS`: the child's ignored signals in
 /// the low 32 bits, its blocked ones in the high 32 (sigset words: bit
@@ -479,6 +520,10 @@ pub const PM_E_BAD_FLAGS: u64 = 10;
 pub const PM_E_ARGS: u64 = 11;
 /// 14 (v10) — `SETPGID` on a child that has exec'd (POSIX's `EACCES`).
 pub const PM_E_EXECD: u64 = 14;
+/// The requested operation or caller configuration cannot be forked.
+pub const PM_E_FORK_UNSUPPORTED: u64 = 15;
+/// The source still has multiple live threads.
+pub const PM_E_FORK_BUSY: u64 = 16;
 /// The AUTHORIZE consult's frame refusal (v4): a void frame cap, a
 /// wrong object type, or a refused read-only map (the detail word
 /// rides the kernel's code). Fail-closed is the gate's own law — an
@@ -853,7 +898,9 @@ impl Request {
             PM_OP_SIGNAL => [self.opcode, self.tag, self.arg, self.arg2],
             PM_OP_WATCH => [self.opcode, self.tag, self.arg, 0],
             PM_OP_INFO | PM_OP_NARROW => [self.opcode, self.tag, self.arg, self.arg2],
-            PM_OP_LAUNCH_ATTR | PM_OP_RUNTIME | PM_OP_SETPGID | PM_OP_SETSID | PM_OP_GETPGID | PM_OP_STOPPED => {
+            PM_OP_LAUNCH_ATTR | PM_OP_RUNTIME | PM_OP_SETPGID | PM_OP_SETSID | PM_OP_GETPGID | PM_OP_STOPPED
+            | PM_OP_PIPE_CREATE | PM_OP_PIPE_CAPS | PM_OP_PIPE_CLOSE | PM_OP_PIPE_PASS
+            | PM_OP_FORK | PM_OP_GETPPID | PM_OP_FORK_STATUS => {
                 [self.opcode, self.tag, self.arg, self.arg2]
             }
             PM_OP_KILL | PM_OP_STATUS | PM_OP_RESPAWN | PM_OP_AUTHORIZE | PM_OP_UNWATCH | PM_OP_LIST => {
@@ -910,6 +957,13 @@ impl Request {
                 | PM_OP_SETSID
                 | PM_OP_GETPGID
                 | PM_OP_STOPPED
+                | PM_OP_PIPE_CREATE
+                | PM_OP_PIPE_CAPS
+                | PM_OP_PIPE_CLOSE
+                | PM_OP_PIPE_PASS
+                | PM_OP_FORK
+                | PM_OP_GETPPID
+                | PM_OP_FORK_STATUS
         )
     }
 }
@@ -1074,7 +1128,7 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 2048);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 10, "process groups and control events");
+        assert_eq!(PM_VERSION, 11, "pipes the manager owns");
         assert_eq!(PM_PID_FIRST, 0x1000, "the manager's first pid");
         assert_eq!(PM_PID_MAX, 0x7FFF_FFFF, "the wrap word (C's pid_t)");
         assert_eq!(PM_WAIT_FLAG_NOHANG, 1);

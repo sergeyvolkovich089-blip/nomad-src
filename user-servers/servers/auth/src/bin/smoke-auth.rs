@@ -226,12 +226,13 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
             false => 5,
         });
     }
-    let dyn_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/dyn-smoke", b"/system/bin/dyn-smoke.mf", 0, 0)
-        && run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/posix-smoke", b"/system/bin/posix-smoke.mf", 1, 28)
-        && run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/posix/bin/posix-root-smoke",
-            b"/system/posix/bin/posix-root-smoke.mf", 2, 0)
-        && run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/posix/bin/hello",
-            b"/system/posix/bin/hello.mf", 3, 0);
+    let dyn_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/dyn-smoke", b"/system/bin/dyn-smoke.mf", 0, 0);
+    let posix_root_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/posix/bin/posix-root-smoke",
+        b"/system/posix/bin/posix-root-smoke.mf", 2, 0);
+    let hello_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/posix/bin/hello",
+        b"/system/posix/bin/hello.mf", 3, 0);
+    let posix_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/posix-smoke", b"/system/bin/posix-smoke.mf", 1, 28);
+    let dyn_ok = dyn_ok && posix_root_ok && hello_ok && posix_ok;
     // 4. The platform epilogue (optional roles): the wall clock's
     //    word on the log, then the power-off — the machine ends the
     //    stand itself instead of the harness's timeout.

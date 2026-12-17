@@ -1933,6 +1933,14 @@ impl<A: Arch> Process<A> {
         self.reserves.at(addr)
     }
 
+    /// Install the rebased reservations after copying committed pages into
+    /// a suspended child. The caller has checked that the destination had no
+    /// reservations and that its committed pages match this layout.
+    pub fn install_snapshot_reservations(&mut self, reserves: crate::reserve::ReserveMap) {
+        debug_assert!(self.reserves.is_empty());
+        self.reserves = reserves;
+    }
+
     /// Резервы (диагностика, тесты).
     pub fn reserves(&self) -> &crate::reserve::ReserveMap {
         &self.reserves

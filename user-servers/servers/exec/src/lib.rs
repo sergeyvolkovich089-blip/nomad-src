@@ -67,6 +67,7 @@
 
 pub mod launch;
 pub mod manifest;
+pub mod pipes;
 pub mod policy;
 pub mod registry;
 pub mod serve;

@@ -127,6 +127,19 @@ impl Arch for X86_64 {
         X86Vm::try_empty()
     }
 
+    unsafe fn copy_anon_page(
+        src: system_types::traits::vm::PhysicalAddress,
+        dst: system_types::traits::vm::PhysicalAddress,
+    ) -> Result<(), MapError> {
+        let hhdm = state::hhdm();
+        // SAFETY: both pages belong to the RAM allocator. The destination
+        // is unpublished and the caller keeps the source mapping alive.
+        unsafe {
+            core::ptr::copy_nonoverlapping(hhdm.ptr(src.as_usize()), hhdm.ptr(dst.as_usize()), 4096);
+        }
+        Ok(())
+    }
+
     /// See [`vm::direct::set_type`]: splits the direct map's large pages
     /// over the range and rewrites the type of its 4 KiB leaves.
     fn set_direct_map_type(

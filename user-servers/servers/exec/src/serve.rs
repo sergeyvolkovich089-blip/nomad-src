@@ -153,10 +153,21 @@ pub struct LaunchAttrs {
     pub pgroup: Option<u64>,
     /// The child starts its own session.
     pub setsid: bool,
+    /// v11 `PIPE_PASS`: pipe ends the child gets, `id << 2 | ends`.
+    pub passes: [u64; PASSES_MAX],
+    pub npasses: usize,
 }
 
+/// The most pipes one launch hands on (each takes three grants).
+pub const PASSES_MAX: usize = 4;
+
 impl LaunchAttrs {
-    pub const NONE: Self = Self { signals: None, pgroup: None, setsid: false };
+    pub const NONE: Self = Self { signals: None, pgroup: None, setsid: false, passes: [0; PASSES_MAX], npasses: 0 };
+
+    /// The passes as (id, ends).
+    pub fn passes(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.passes[..self.npasses].iter().map(|w| (w >> 2, w & 3))
+    }
 }
 
 pub struct ArgvStore {
@@ -241,6 +252,18 @@ impl ArgvStore {
         true
     }
 
+    /// `PIPE_PASS`: the next launch of `brand` hands on `ends` of pipe
+    /// `id` (checked by the caller). `false` — another brand's launch is
+    /// pending, or the launch passes [`PASSES_MAX`] already.
+    pub fn pass(&mut self, brand: u64, id: u64, ends: u64) -> bool {
+        if !self.claim(brand) || self.attrs.npasses == PASSES_MAX {
+            return false;
+        }
+        self.attrs.passes[self.attrs.npasses] = id << 2 | ends;
+        self.attrs.npasses += 1;
+        true
+    }
+
     /// The store is `brand`'s: empty, or already its own.
     fn claim(&mut self, brand: u64) -> bool {
         if self.len == 0 && self.displace.is_none() && self.withhold == 0 && self.attrs == LaunchAttrs::NONE {
@@ -309,6 +332,43 @@ pub struct Perm<'a> {
     /// (the loader split's own word: the signature check lives in
     /// SRV.Perm now, the consult is the seam).
     pub gate: &'a dyn permgate::GateOracle,
+    /// v11: the pipes the manager owns.
+    pub pipes: &'a mut crate::pipes::Pipes,
+}
+
+/// The v11 pipe requests: only a living app (it holds ends under its pid).
+fn pipe_op<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: &Request, brand: u64) -> Reply {
+    use crate::pipes::PipeRefusal;
+    let Some(me) = caller_row(state.registry, brand).filter(|a| a.exit.is_none()) else {
+        return Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY);
+    };
+    let refusal = |r: PipeRefusal| match r {
+        PipeRefusal::Full => Reply::err(req.tag, PM_E_TABLE_FULL),
+        PipeRefusal::NotHeld => Reply::err_detail(req.tag, permabi::PM_E_NO_AUTHORITY, req.arg),
+        PipeRefusal::Kernel(d) => Reply::err_detail(req.tag, permabi::PM_E_RESOURCES, d),
+    };
+    if req.opcode == permabi::PM_OP_PIPE_PASS {
+        if !state.pipes.holds(me.pid, req.arg, req.arg2) {
+            return refusal(PipeRefusal::NotHeld);
+        }
+        return if state.pending.pass(brand, req.arg, req.arg2) {
+            Reply::status(req.tag, 0, 0)
+        } else {
+            Reply::err(req.tag, PM_E_ARGS)
+        };
+    }
+    let Some(ps) = seam.pipe_seam() else {
+        return Reply::err(req.tag, permabi::PM_E_NO_SERVICE);
+    };
+    let done = match req.opcode {
+        permabi::PM_OP_PIPE_CREATE => state.pipes.create(ps, me.pid, me.proc_cap),
+        permabi::PM_OP_PIPE_CAPS => state.pipes.caps(ps, me.pid, me.proc_cap, req.arg),
+        _ => state.pipes.close(ps, me.pid, req.arg, req.arg2).map(|()| (0, 0)),
+    };
+    match done {
+        Ok((w0, w1)) => Reply::status(req.tag, w0, w1),
+        Err(r) => refusal(r),
+    }
 }
 
 /// The caller's own row (v10): a registered app calls with its pid as
@@ -348,6 +408,9 @@ fn end_row<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, word: u6
     tell_parent(state.registry, seam, &app, code, status);
     wake_pid_waiters(state.waits, seam, app.pid);
     orphan_sweep(state, seam, &app);
+    if let Some(ps) = seam.pipe_seam() {
+        state.pipes.on_death(ps, app.pid);
+    }
     Ok(())
 }
 
@@ -449,6 +512,10 @@ fn waitable(a: &App, flags: u64) -> Option<u64> {
 /// that is no app, has no runtime, or has ended hears nothing (its
 /// default for the event is to ignore it).
 pub fn tell_parent<S: LaunchSeam>(registry: &Apps, seam: &mut S, child: &App, code: u64, status: u64) {
+    if child.fork_pending {
+        return;
+    }
+
     let Some(parent) = registry.by_pid(child.brand).filter(|p| p.pid == child.brand) else {
         return;
     };
@@ -596,6 +663,74 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             }
         }
 
+        permabi::PM_OP_FORK_STATUS => {
+            let Some(child) = state.registry.by_pid(req.arg).filter(|child| child.brand == brand) else {
+                return Reply::err(req.tag, PM_E_NO_TASK);
+            };
+            if child.fork_pending && let Some(death) = child.exit {
+                state.registry.remove_by_pid(child.pid);
+                return Reply::err_detail(req.tag, PM_E_RESOURCES, death);
+            }
+            Reply::status(req.tag, u64::from(!child.fork_pending), 0)
+        }
+
+        permabi::PM_OP_GETPPID => {
+            let parent = caller_row(state.registry, brand)
+                .and_then(|child| caller_row(state.registry, child.brand))
+                .filter(|parent| parent.exit.is_none())
+                .map_or(1, |parent| parent.pid);
+            Reply::status(req.tag, parent, 0)
+        }
+
+        permabi::PM_OP_FORK => {
+            let (blob, len, displace, withhold, attrs) = state.pending.consume_all(brand);
+            if len != 16 || displace.is_some() || withhold != 0 || attrs != LaunchAttrs::NONE
+                || req.caps.iter().any(|cap| *cap != VOID_CAP)
+            {
+                return Reply::err(req.tag, PM_E_ARGS);
+            }
+            let tls = u64::from_le_bytes(blob[..8].try_into().unwrap());
+            let flags = u64::from_le_bytes(blob[8..16].try_into().unwrap());
+            let user_address = |va| (0x1000..(1u64 << 47)).contains(&va);
+            if !user_address(tls) || !user_address(req.arg) || !user_address(req.arg2) ||
+                req.arg2 % 16 != 0 || flags > 1
+            {
+                return Reply::err(req.tag, PM_E_ARGS);
+            }
+            let Some(parent) = caller_row(state.registry, brand).filter(|app| app.exit.is_none()) else {
+                return Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY);
+            };
+            if parent.runtime != permabi::PM_RUNTIME_POSIX || parent.fs_session == 0
+                || parent.app_pool == 0 || parent.granted_mask != parent.fork_grants
+                || state.authority.service_ep == 0 || state.authority.death_ep == 0
+            {
+                return Reply::err(req.tag, permabi::PM_E_FORK_UNSUPPORTED);
+            }
+            let Some(pid) = state.registry.alloc_pid() else {
+                return Reply::err(req.tag, PM_E_TABLE_FULL);
+            };
+            let pipes: alloc::vec::Vec<_> = state.pipes.inherited(parent.pid).collect();
+            let grants: alloc::vec::Vec<_> = pipes.iter()
+                .filter_map(|&(id, ends)| state.pipes.grants(id, ends))
+                .flatten().collect();
+            let child = match crate::launch::fork(
+                seam, &state.authority, parent, pid, req.arg, req.arg2, tls, flags & 1 != 0, &grants,
+            ) {
+                Ok(child) => child,
+                Err((code, detail)) => return Reply::err_detail(req.tag, code, detail),
+            };
+            if state.registry.add(child).is_err() {
+                crate::launch::rollback_launch(seam, child.proc_cap, child.fs_session, child.app_pool, child.service);
+                return Reply::err(req.tag, PM_E_TABLE_FULL);
+            }
+            if let Some(ps) = seam.pipe_seam() {
+                for (id, ends) in pipes {
+                    state.pipes.adopt(ps, pid, id, ends);
+                }
+            }
+            Reply::status(req.tag, pid, child.granted_mask)
+        }
+
         PM_OP_LAUNCH | permabi::PM_OP_LAUNCH_TERMINAL | permabi::PM_OP_LAUNCH_PAD => {
             // The conveyor consumes whole: the blob and the armed
             // respawn word, success or refusal (a retry re-sends).
@@ -608,7 +743,19 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             // services never exceed the caller's.
             let parent = state.registry.by_pid(brand).filter(|p| p.pid == brand && p.exit.is_none());
             let mut req = req;
-            let mut limits = Limits { ceiling: u64::MAX, withhold };
+            let mut limits = Limits { ceiling: u64::MAX, withhold, ..Limits::NONE };
+            // v11: the pipe ends the child gets — still the caller's to give.
+            let mut at = 0;
+            for (id, ends) in attrs.passes() {
+                let grants = state.pipes.grants(id, ends).filter(|_| state.pipes.holds(brand, id, ends));
+                let Some(grants) = grants else {
+                    return Reply::err_detail(req.tag, permabi::PM_E_NO_AUTHORITY, id);
+                };
+                for g in grants {
+                    limits.fd_grants[at] = Some(g);
+                    at += 1;
+                }
+            }
             if let Some(p) = parent {
                 // No purse: the program's own launch. The caps arrive
                 // packed (a train has no gaps): a console launch's
@@ -693,6 +840,17 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     // "has exec'd" — the launcher sets its group through
                     // the attributes, not `setpgid`.
                     launched.app.execd = true;
+                    if let Some(ps) = seam.pipe_seam() {
+                        if old_row.is_some() {
+                            // execve: the same pid keeps what it handed on.
+                            let keep: alloc::vec::Vec<(u64, u64)> = attrs.passes().collect();
+                            state.pipes.on_exec(ps, pid, &keep);
+                        } else {
+                            for (id, ends) in attrs.passes() {
+                                state.pipes.adopt(ps, pid, id, ends);
+                            }
+                        }
+                    }
                     launched
                 }
                 Err((code, detail)) => {
@@ -880,6 +1038,9 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             }
         }
 
+        permabi::PM_OP_PIPE_CREATE | permabi::PM_OP_PIPE_CAPS | permabi::PM_OP_PIPE_CLOSE | permabi::PM_OP_PIPE_PASS => {
+            pipe_op(state, seam, &req, brand)
+        }
         permabi::PM_OP_LAUNCH_ATTR => {
             if state.pending.attr(brand, req.arg, req.arg2) {
                 Reply::words(req.tag, 0, 0)
@@ -890,7 +1051,10 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
 
         permabi::PM_OP_RUNTIME => match caller_row(state.registry, brand) {
             Some(me) if req.arg == permabi::PM_RUNTIME_POSIX => {
-                state.registry.update(me.pid, |a| a.runtime = req.arg);
+                state.registry.update(me.pid, |a| {
+                    a.runtime = req.arg;
+                    a.fork_pending = false;
+                });
                 Reply::words(req.tag, 0, 0)
             }
             Some(_) => Reply::err_detail(req.tag, PM_E_ARGS, req.arg),
@@ -1532,6 +1696,7 @@ mod tests {
             // The tests' watch plane: a fresh table per state (leaked —
             // the test process is short-lived).
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
+            pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
             authority: LaunchAuthority {
                 keeper_start: 0x50,
                 service_ep: 0x60,
@@ -1974,6 +2139,7 @@ mod tests {
             pending: &mut pending,
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
+            pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
             authority: LaunchAuthority {
                 keeper_start: 0x50,
                 service_ep: 0x60,

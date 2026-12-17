@@ -435,6 +435,15 @@ pub struct SignalBroker {
 }
 
 impl SignalBroker {
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(crate) fn reset_after_fork(&mut self) {
+        self.pending = Sigset::empty();
+        self.restart = false;
+        self.cont = false;
+        self.stopped = false;
+        self.child = None;
+    }
+
     /// The born broker: every action the default, nothing pending,
     /// nothing blocked.
     pub fn new() -> Self {

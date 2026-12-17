@@ -3,9 +3,9 @@
 // its original virtual address, including the return address at the saved RSP.
 .section .text.posix_fork,"ax",@progbits
 .p2align 4
-.global posix_fork
-.type posix_fork,@function
-posix_fork:
+.global {entry}
+.type {entry},@function
+{entry}:
     .cfi_startproc
     sub rsp, 72
     .cfi_adjust_cfa_offset 72
@@ -27,7 +27,7 @@ posix_fork:
     .cfi_adjust_cfa_offset -72
     ret
     .cfi_endproc
-.size posix_fork, .-posix_fork
+.size {entry}, .-{entry}
 
 // Child entry after mappings, TLS and process-local sessions are restored.
 // RDI points to the copied continuation. Return directly to the caller of

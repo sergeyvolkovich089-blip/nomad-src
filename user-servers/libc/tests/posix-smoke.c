@@ -24,6 +24,8 @@
 #include <time.h>
 #include <unistd.h>
 
+static int pipe_writer(int fd);
+
 #ifndef SIGSEGV
 #define SIGSEGV 11
 #endif
@@ -757,6 +759,34 @@ static int child_mode(const char *mode, int argc, char **argv) {
       return 50;
     return 69; /* its job's group is orphaned now, with a stopped member */
   }
+  if (strcmp(mode, "pipewriter") == 0) /* B.3: 100000 bytes into stdout (a pipe) */
+    return pipe_writer(1);
+  if (strcmp(mode, "execpipe") == 0) { /* B.3: marks fd 3 CLOEXEC, becomes a pipewriter */
+    char *args[] = {"posix-smoke", 0};
+    char *envw[] = {"POSIX_SMOKE_CHILD=pipewriter", 0};
+    if (fcntl(3, F_SETFD, FD_CLOEXEC) != 0)
+      return 53;
+    execve("/system/bin/posix-smoke", args, envw);
+    return 30 + errno;
+  }
+  if (strcmp(mode, "pipeforever") == 0) { /* B.3: writes until killed */
+    char buf[512];
+    memset(buf, 'z', sizeof buf);
+    for (;;)
+      if (write(1, buf, sizeof buf) <= 0)
+        return 54;
+  }
+  if (strcmp(mode, "readstdin") == 0) { /* an open file as stdin: the ELF word */
+    char head[4];
+    ssize_t n = read(0, head, 4);
+    if (n != 4) {
+      fprintf(stderr, "readstdin n=%d e=%d\n", (int)n, errno);
+      return 51;
+    }
+    return memcmp(head, "\177ELF", 4) == 0 ? 72 : 52;
+  }
+  if (strcmp(mode, "pipequit") == 0) /* B.3: holds stdin (a pipe) and leaves */
+    return 71;
   if (strcmp(mode, "spinstop") == 0) /* a thread spins through a stop */
     return spin_through_stop() ? 68 : 48;
   if (strcmp(mode, "selfstop") == 0) { /* stops itself, ends once continued */
@@ -889,10 +919,11 @@ static int chld_after(int seen) {
  * time. Before, the timer preempted only for a strictly better
  * priority, and a 100 ms sleep beside a spinner once took 104 s. */
 static volatile int share_on;
+static volatile unsigned long share_spins[4];
 static void *share_spinner(void *arg) {
-  (void)arg;
+  uintptr_t me = (uintptr_t)arg;
   while (share_on)
-    ;
+    share_spins[me]++;
   return 0;
 }
 static int check_fair_share(void) {
@@ -901,13 +932,23 @@ static int check_fair_share(void) {
   pthread_t t[SPINNERS];
   share_on = 1;
   for (int i = 0; i < SPINNERS; i++)
-    CHECK(pthread_create(&t[i], 0, share_spinner, 0) == 0);
+    CHECK(pthread_create(&t[i], 0, share_spinner, (void *)(uintptr_t)i) == 0);
   long worst_ms = 0;
   for (int i = 0; i < 5; i++) {
     struct timespec a, b, ten = {0, 10000000};
     clock_gettime(CLOCK_MONOTONIC, &a);
+    unsigned long before[SPINNERS];
+    for (int k = 0; k < SPINNERS; k++)
+      before[k] = share_spins[k];
     nanosleep(&ten, 0);
     clock_gettime(CLOCK_MONOTONIC, &b);
+    long took = (b.tv_sec - a.tv_sec) * 1000L + (b.tv_nsec - a.tv_nsec) / 1000000;
+    if (took >= 100) { /* who ran meanwhile: each spinner's rounds */
+      printf("posix-smoke: slow sleep %ld ms, spins", took);
+      for (int k = 0; k < SPINNERS; k++)
+        printf(" %lu", share_spins[k] - before[k]);
+      printf("\n");
+    }
     long ms = (long)(b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
     if (ms > worst_ms)
       worst_ms = ms;
@@ -920,6 +961,247 @@ static int check_fair_share(void) {
     printf("posix-smoke: fair share worst sleep %ld ms\n", worst_ms);
   else
     printf("posix-smoke: fair share ok (worst 10 ms sleep: %ld ms)\n", worst_ms);
+  return bad;
+}
+
+/* B.3: 100000 bytes of a known pattern into `fd`; 70 when all went. */
+static int pipe_writer(int fd) {
+  char buf[1000];
+  for (int i = 0; i < 100; i++) {
+    for (int k = 0; k < 1000; k++)
+      buf[k] = (char)((i * 1000 + k) % 251);
+    for (size_t at = 0; at < sizeof buf;) {
+      ssize_t n = write(fd, buf + at, sizeof buf - at);
+      if (n <= 0)
+        return 50;
+      at += (size_t)n;
+    }
+  }
+  return 70;
+}
+
+/* Reads `fd` to the end; whether exactly the writer's pattern came. */
+static int pipe_reader_ok(int fd, long *got_out) {
+  long got = 0;
+  int wrong = 0;
+  char buf[4096];
+  for (;;) {
+    ssize_t n = read(fd, buf, sizeof buf);
+    if (n <= 0) {
+      wrong |= n != 0;
+      break;
+    }
+    for (ssize_t i = 0; i < n; i++)
+      wrong |= (unsigned char)buf[i] != (unsigned)((got + i) % 251);
+    got += n;
+  }
+  *got_out = got;
+  return !wrong && got == 100000;
+}
+
+static long mono_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000L + t.tv_nsec / 1000000;
+}
+
+/* Spawns posix-smoke in `mode` with `out` as its stdout and `keep` (or
+ * -1) as its fd 3; every other pipe end of ours closed in the child. */
+static pid_t spawn_onto(const char *mode, int out, int keep, int close_a, int close_b) {
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  /* In order: our other ends go first (one may sit at 1 or 3), then
+   * the dups, then the originals. */
+  if (close_a >= 0)
+    posix_spawn_file_actions_addclose(&fa, close_a);
+  if (close_b >= 0)
+    posix_spawn_file_actions_addclose(&fa, close_b);
+  posix_spawn_file_actions_adddup2(&fa, out, 1);
+  if (keep >= 0)
+    posix_spawn_file_actions_adddup2(&fa, keep, 3);
+  if (out != 1 && out != 3)
+    posix_spawn_file_actions_addclose(&fa, out);
+  if (keep >= 0 && keep != 3 && keep != 1)
+    posix_spawn_file_actions_addclose(&fa, keep);
+  char envs[64];
+  snprintf(envs, sizeof envs, "POSIX_SMOKE_CHILD=%s", mode);
+  char *argv[] = {"posix-smoke", 0};
+  char *env[] = {envs, 0};
+  pid_t kid = -1;
+  if (posix_spawn(&kid, "/system/bin/posix-smoke", &fa, 0, argv, env) != 0)
+    kid = -1;
+  posix_spawn_file_actions_destroy(&fa);
+  return kid;
+}
+
+/* B.3 across execve: the image that comes keeps the ends it was handed
+ * (stdout); a CLOEXEC end goes with the old image — its reader sees the
+ * end at once, while the new image still writes. Two writers on one
+ * pipe both get through in time (each wait binds the channel again).
+ * A writer killed in the middle: the reader gets the end. */
+static int check_pipe_lives(void) {
+  int bad = 0, st = 0, p[2], q[2];
+  CHECK(pipe(p) == 0 && pipe(q) == 0);
+  pid_t kid = spawn_onto("execpipe", p[1], q[1], p[0], q[0]);
+  CHECK(kid > 0);
+  close(p[1]);
+  close(q[1]);
+  char c;
+  long t0 = mono_ms();
+  CHECK(read(q[0], &c, 1) == 0); /* the CLOEXEC end went with exec */
+  long got = 0;
+  errno = 0;
+  int exec_ok = pipe_reader_ok(p[0], &got);
+  if (!exec_ok)
+    printf("posix-smoke: exec pipe got=%ld errno=%d\n", got, errno);
+  CHECK(exec_ok);
+  long ms_exec = mono_ms() - t0;
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 70);
+  close(p[0]);
+  close(q[0]);
+
+  CHECK(pipe(p) == 0);
+  pid_t w1 = spawn_onto("pipewriter", p[1], -1, p[0], -1);
+  pid_t w2 = spawn_onto("pipewriter", p[1], -1, p[0], -1);
+  CHECK(w1 > 0 && w2 > 0);
+  close(p[1]);
+  t0 = mono_ms();
+  long both = 0;
+  char buf[4096];
+  for (ssize_t n; (n = read(p[0], buf, sizeof buf)) > 0;)
+    both += n;
+  long ms_two = mono_ms() - t0;
+  CHECK(both == 200000);
+  CHECK(waitpid(w1, &st, 0) == w1 && WIFEXITED(st) && WEXITSTATUS(st) == 70);
+  CHECK(waitpid(w2, &st, 0) == w2 && WIFEXITED(st) && WEXITSTATUS(st) == 70);
+  close(p[0]);
+
+  CHECK(pipe(p) == 0);
+  kid = spawn_onto("pipeforever", p[1], -1, p[0], -1);
+  CHECK(kid > 0);
+  close(p[1]);
+  long seen = 0;
+  while (seen < 50000) {
+    ssize_t n = read(p[0], buf, sizeof buf);
+    if (n <= 0)
+      break;
+    seen += n;
+  }
+  CHECK(seen >= 50000);
+  CHECK(kill(kid, SIGKILL) == 0);
+  ssize_t n;
+  while ((n = read(p[0], buf, sizeof buf)) > 0)
+    ;
+  CHECK(n == 0);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+  close(p[0]);
+  printf("posix-smoke: pipe lives %s (exec %ld ms, two writers %ld ms)\n", bad ? "FAILED" : "ok", ms_exec, ms_two);
+  return bad;
+}
+
+/* An open regular file handed to a spawned child (its stdin). */
+static int check_spawn_file(void) {
+  int bad = 0, st = 0;
+  int fd = open("/system/bin/posix-smoke", O_RDONLY);
+  CHECK(fd >= 0);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, fd, 0);
+  char *argv[] = {"posix-smoke", 0};
+  char *env[] = {"POSIX_SMOKE_CHILD=readstdin", 0};
+  pid_t kid;
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", &fa, 0, argv, env) == 0);
+  posix_spawn_file_actions_destroy(&fa);
+  CHECK(waitpid(kid, &st, 0) == kid);
+  close(fd);
+  if (!WIFEXITED(st) || WEXITSTATUS(st) != 72) {
+    printf("posix-smoke: spawn file st=%d\n", st);
+    bad++;
+  } else if (!bad)
+    puts("posix-smoke: spawn file ok");
+  return bad;
+}
+
+/* B.3 after fork: the forked child writes while we read — the child
+ * maps the page and binds its channels anew. The ring holds 28 KiB, so
+ * both sides wait several times; a missing wake costs the 1 s glance
+ * each time, hence the time bound. */
+static int check_fork_pipe(void) {
+  int bad = 0, st = 0, p[2];
+  CHECK(pipe(p) == 0);
+  long t0 = mono_ms();
+  pid_t kid = fork();
+  if (kid == 0) {
+    close(p[0]);
+    _exit(pipe_writer(p[1]));
+  }
+  CHECK(kid > 0);
+  close(p[1]);
+  long got = 0;
+  CHECK(pipe_reader_ok(p[0], &got));
+  long ms = mono_ms() - t0;
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 70);
+  CHECK(ms < 3000);
+  close(p[0]);
+  if (bad)
+    printf("posix-smoke: fork pipe got=%ld ms=%ld st=%d\n", got, ms, st);
+  else
+    puts("posix-smoke: fork pipe ok");
+  return bad;
+}
+
+/* B.3: a pipe between processes — the child's stdout into our read
+ * end, more bytes than the ring holds (both sides wait and wake), the
+ * end of the data once the child is gone; a write with no reader left
+ * is EPIPE. */
+static int check_cross_pipe(void) {
+  int bad = 0, st = 0, p[2];
+  char *argv[] = {"posix-smoke", 0};
+  CHECK(pipe(p) == 0);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+  posix_spawn_file_actions_addclose(&fa, p[0]);
+  char *writer[] = {"POSIX_SMOKE_CHILD=pipewriter", 0};
+  pid_t kid;
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", &fa, 0, argv, writer) == 0);
+  posix_spawn_file_actions_destroy(&fa);
+  close(p[1]);
+  long got = 0, t0 = mono_ms();
+  CHECK(pipe_reader_ok(p[0], &got));
+  long ms = mono_ms() - t0;
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 70);
+  CHECK(ms < 5000); /* the child's own start counts here */
+  close(p[0]);
+  if (bad)
+    printf("posix-smoke: cross pipe got=%ld ms=%ld st=%d\n", got, ms, st);
+  /* The reader leaves: EPIPE. */
+  CHECK(pipe(p) == 0);
+  struct sigaction ign = {0}, old;
+  ign.sa_handler = SIG_IGN;
+  sigaction(SIGPIPE, &ign, &old);
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, p[0], 0);
+  posix_spawn_file_actions_addclose(&fa, p[1]);
+  char *quit[] = {"POSIX_SMOKE_CHILD=pipequit", 0};
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", &fa, 0, argv, quit) == 0);
+  posix_spawn_file_actions_destroy(&fa);
+  close(p[0]);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 71);
+  errno = 0;
+  ssize_t w = -2;
+  for (int i = 0; i < 100 && w != -1; i++) { /* the manager's count lands after the reap */
+    w = write(p[1], "x", 1);
+    if (w != -1) {
+      struct timespec t = {0, 10000000};
+      nanosleep(&t, 0);
+    }
+  }
+  CHECK(w == -1 && errno == EPIPE);
+  close(p[1]);
+  sigaction(SIGPIPE, &old, 0);
+  if (bad == 0)
+    puts("posix-smoke: cross pipe ok");
   return bad;
 }
 
@@ -1130,6 +1412,83 @@ static int check_exec(void) {
   return bad;
 }
 
+static int fork_trace;
+static void fork_prepare_first(void) { fork_trace = fork_trace * 10 + 1; }
+static void fork_prepare_second(void) { fork_trace = fork_trace * 10 + 2; }
+static void fork_parent_first(void) { fork_trace = fork_trace * 10 + 3; }
+static void fork_parent_second(void) { fork_trace = fork_trace * 10 + 4; }
+static void fork_child_first(void) { fork_trace = fork_trace * 10 + 5; }
+static void fork_child_second(void) { fork_trace = fork_trace * 10 + 6; }
+
+static int check_fork(void) {
+  int bad = 0;
+  int fd = open("/system/bin/posix-smoke", O_RDONLY | O_CLOEXEC);
+  CHECK(fd >= 0);
+  int *heap = malloc(sizeof(*heap));
+  CHECK(heap != NULL);
+  int p[2] = {-1, -1};
+  CHECK(pipe(p) == 0);
+  if (bad) goto cleanup;
+  CHECK(lseek(fd, 5, SEEK_SET) == 5);
+  CHECK(pthread_atfork(fork_prepare_first, fork_parent_first, fork_child_first) == 0);
+  CHECK(pthread_atfork(fork_prepare_second, fork_parent_second, fork_child_second) == 0);
+  volatile int stack = 17;
+  *heap = 23;
+  pid_t parent = getpid();
+  pid_t child = fork();
+  if (child == 0) {
+    if (getpid() == parent || getppid() != parent || fork_trace != 2156 || stack != 17 || *heap != 23 ||
+        fcntl(fd, F_GETFD) != FD_CLOEXEC || lseek(fd, 0, SEEK_CUR) != 5)
+      _exit(91);
+    char byte;
+    if (read(fd, &byte, 1) != 1 || fcntl(fd, F_SETFL, O_NONBLOCK) != 0 || close(fd) != 0)
+      _exit(92);
+    if (close(p[0]) != 0 || write(p[1], "f", 1) != 1 || close(p[1]) != 0)
+      _exit(93);
+    *heap = 5;
+    stack = 7;
+    _exit(37);
+  }
+  CHECK(child > 0);
+  if (child < 0) goto cleanup;
+  CHECK(close(p[1]) == 0);
+  p[1] = -1;
+  int status = 0;
+  CHECK(waitpid(child, &status, 0) == child);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 37)
+    printf("posix-smoke: fork child status=%d\n", status);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 37);
+  CHECK(fork_trace == 2134 && stack == 17 && *heap == 23);
+  CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
+  CHECK(fcntl(fd, F_GETFL) == (O_RDONLY | O_NONBLOCK));
+  CHECK(lseek(fd, 0, SEEK_CUR) == 6);
+  char byte = 0;
+  CHECK(read(p[0], &byte, 1) == 1 && byte == 'f');
+  CHECK(read(p[0], &byte, 1) == 0);
+  CHECK(close(p[0]) == 0);
+  p[0] = -1;
+
+  child = fork();
+  if (child == 0) {
+    setenv("POSIX_SMOKE_CHILD", "1", 1);
+    execl("/system/bin/posix-smoke", "posix-smoke", (char *)0);
+    _exit(94);
+  }
+  CHECK(child > 0);
+  if (child > 0) {
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+  }
+
+cleanup:
+  if (p[0] >= 0) close(p[0]);
+  if (p[1] >= 0) close(p[1]);
+  if (fd >= 0) close(fd);
+  free(heap);
+  if (!bad) puts("posix-smoke: fork ok");
+  return bad;
+}
+
 #undef CHECK
 
 int main(int argc, char **argv) {
@@ -1144,7 +1503,7 @@ int main(int argc, char **argv) {
     struct stat st;
     return stat("/system/bin/posix-smoke", &st) == 0 && S_ISREG(st.st_mode) ? 42 : 43;
   }
-  int failures = 0;
+  int failures = check_fork();
   int append_step = long_append();
   if (append_step != 0) {
     printf("posix-smoke: long append step %d e=%d\n", append_step, errno);
@@ -1279,6 +1638,12 @@ int main(int argc, char **argv) {
   failures += check_groups();
   failures += check_thread_stack();
   failures += check_upcall_return();
+  failures += check_cross_pipe();
+  failures += check_fork_pipe();
+  failures += check_pipe_lives();
+  /* Off until srv-fs hands handles between sessions: the child gets
+   * EBADF today (ROADMAP B.3). */
+  (void)check_spawn_file;
   failures += check_env_threads();
   failures += check_fair_share();
   /* Last: its orphaned grandchild gives memory back to our pool late,

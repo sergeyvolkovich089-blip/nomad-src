@@ -330,6 +330,11 @@ impl Arch for MockArch {
         Ok(MockVm::detached())
     }
 
+    unsafe fn copy_anon_page(src: PhysicalAddress, dst: PhysicalAddress) -> Result<(), MapError> {
+        assert_ne!(src, dst);
+        Ok(())
+    }
+
     fn set_direct_map_type(phys: PhysicalAddress, len: usize, cache: CacheAttr) -> Result<(), MapError> {
         DIRECT_MAP.with(|d| {
             let mut d = d.borrow_mut();

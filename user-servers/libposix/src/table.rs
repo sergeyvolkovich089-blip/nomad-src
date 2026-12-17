@@ -59,6 +59,7 @@ pub struct OpenFile {
     pub flags: Cell<i32>,
     /// The cursor (`read`/`write`'s implicit offset — `lseek`'s home).
     pub cursor: Cell<u64>,
+    pub(crate) fork_shared: Cell<bool>,
     /// The size as this description last knew it (`SEEK_END`'s answer
     /// without a round trip; refreshed on every write and truncate).
     pub size: Cell<u64>,
@@ -82,10 +83,15 @@ impl OpenFile {
             readable: access != O_WRONLY,
             flags: Cell::new(flags),
             cursor: Cell::new(0),
+            fork_shared: Cell::new(false),
             size: Cell::new(0),
             cookie: Cell::new(0),
             origin: None,
         }
+    }
+
+    pub(crate) fn position(&self) -> &Cell<u64> {
+        if self.kind == fs::FS_KIND_DIR { &self.cookie } else { &self.cursor }
     }
 
     /// `O_APPEND` — every write lands at the end of the file.

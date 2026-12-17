@@ -191,6 +191,13 @@ mod count {
     }
 }
 
+/// The child returns directly to the caller and never drops the copied guard.
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+pub(crate) fn reset_after_fork() {
+    STATE.release_all();
+    count::set(0);
+}
+
 /// This thread's libposix calls in flight.
 pub fn depth() -> usize {
     count::get()

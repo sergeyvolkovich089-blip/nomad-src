@@ -48,6 +48,10 @@ pub struct App {
     pub proc_cap: u64,
     /// The granted-services mask (the audit word).
     pub granted_mask: u64,
+    /// Services whose grant source can be recreated for a forked child.
+    pub fork_grants: u64,
+    /// The parent is still waiting for the snapshot bootstrap to reconnect.
+    pub fork_pending: bool,
     pub auth_session: u64,
     /// The **death word** a died-but-unwaited app left (the zombie
     /// state — the kernel's raw `TASK_DEATH_*|payload` word; `None` =

@@ -112,6 +112,23 @@ pub trait LaunchSeam {
     /// worlds). Called once per `LAUNCH`, after the shape check and
     /// before any effect — so the pinned effect order never moves.
     fn armed(&mut self, _fs_cap: u64, _purse: u64) {}
+    /// Copy a running caller into a new suspended address space.
+    fn fork_space(&mut self, _source: u64, _pool: u64, _linked: bool) -> Result<u64, (u64, u64)> {
+        Err((permabi::PM_E_FORK_UNSUPPORTED, 0))
+    }
+
+    /// Clone the FS view and its live handle numbers.
+    fn fork_fs(&mut self, _source: u64) -> Result<u64, u64> {
+        Err(permabi::PM_E_FORK_UNSUPPORTED)
+    }
+
+    /// Configure the calling thread's child continuation and start it.
+    fn fork_start(
+        &mut self, _proc: u64, _entry: u64, _frame: u64, _tls: u64, _death: u64, _pid: u64,
+    ) -> Result<(), u64> {
+        Err(permabi::PM_E_FORK_UNSUPPORTED)
+    }
+
     /// Reads one file of the caller's session into `out` — `Ok(len)`
     /// is the file's whole byte length (short files stay short; a
     /// longer-than-`out` file truncates, the caller's budget is the
@@ -142,6 +159,18 @@ pub trait LaunchSeam {
     /// Grant an explicitly conveyed console sender (a terminal or a
     /// pad session) into the child's tranche under `role`.
     fn console_grant(&mut self, _receiver: u64, _sender: u64, _role: u64) -> Result<(), u64> {
+        Err(0)
+    }
+
+    /// v11: the pipe effects ([`crate::pipes::PipeSeam`]); `None` — this
+    /// seam makes no pipes (`PIPE_CREATE` refuses).
+    fn pipe_seam(&mut self) -> Option<&mut dyn crate::pipes::PipeSeam> {
+        None
+    }
+
+    /// v11: a capability the child gets as a descriptor ([`FdGrant`]),
+    /// into its tranche under `PIPE_ROLE_FD_CAP`.
+    fn fd_cap_grant(&mut self, _receiver: u64, _grant: &FdGrant) -> Result<(), u64> {
         Err(0)
     }
 
@@ -366,7 +395,7 @@ impl Launched {
     }
 }
 
-fn rollback_launch(seam: &mut impl LaunchSeam, proc: u64, fs_session: u64, pool: u64, service_ep: u64) {
+pub(crate) fn rollback_launch(seam: &mut impl LaunchSeam, proc: u64, fs_session: u64, pool: u64, service_ep: u64) {
     if fs_session != 0 {
         seam.fs_end_session(fs_session);
     }
@@ -379,6 +408,92 @@ fn rollback_launch(seam: &mut impl LaunchSeam, proc: u64, fs_session: u64, pool:
     }
 }
 
+/// The supervisor's canonical sources. A launch can also use delegated
+/// sources, whose authority cannot be reconstructed from its service mask.
+fn fork_service(auth: &LaunchAuthority, name: &str, pid: u64) -> Option<(u64, u64)> {
+    use permabi::*;
+    let (cap, badge) = match name {
+        SERVICE_AUTH => (auth.auth_door, auth_app_brand(pid)),
+        SERVICE_MEDIA => (auth.media_door, media_app_brand(pid)),
+        SERVICE_NET => (auth.net_door, net_app_brand(pid)),
+        SERVICE_DEVICES => (auth.devices_door, devices_app_brand(pid)),
+        SERVICE_WAYLAND => (auth.wayland_door, PM_WAYLAND_BRAND),
+        _ => return None,
+    };
+    (cap != 0 && cap != VOID_CAP).then_some((cap, badge))
+}
+
+const FORK_SERVICES: [&str; 5] = [
+    permabi::SERVICE_AUTH, permabi::SERVICE_MEDIA, permabi::SERVICE_NET,
+    permabi::SERVICE_DEVICES, permabi::SERVICE_WAYLAND,
+];
+
+pub(crate) fn fork<S: LaunchSeam>(
+    seam: &mut S,
+    auth: &LaunchAuthority,
+    parent: App,
+    pid: u64,
+    entry: u64,
+    frame: u64,
+    tls: u64,
+    linked: bool,
+    grants: &[FdGrant],
+) -> Result<App, (u64, u64)> {
+    let resource = |detail| (permabi::PM_E_RESOURCES, detail);
+    let pool = seam.pool_split(parent.app_pool).filter(|pool| *pool != 0).ok_or(resource(0))?;
+    let proc = match seam.fork_space(parent.proc_cap, pool, linked) {
+        Ok(proc) => proc,
+        Err(error) => {
+            seam.pool_drop(pool);
+            return Err(error);
+        }
+    };
+    let mut fs_session = 0;
+    let mut service = 0;
+    let child = (|| {
+        fs_session = seam.fork_fs(parent.fs_session).map_err(resource)?;
+        service = seam.endpoint_create(APP_SERVICE_BRAND).map_err(resource)?;
+        seam.cap_mint(proc, proc, 0).map_err(resource)?;
+        seam.endpoint_grant(proc, service, pid).map_err(resource)?;
+        seam.cap_mint(proc, pool, rights::DELEGATE).map_err(resource)?;
+        seam.endpoint_grant(proc, fs_session, word_brand(permabi::SERVICE_FS)).map_err(resource)?;
+        for name in FORK_SERVICES {
+            if parent.fork_grants & permabi::service_right(name).unwrap_or(0) != 0 {
+                let (source, badge) = fork_service(auth, name, pid).ok_or((permabi::PM_E_NO_SERVICE, 0))?;
+                seam.endpoint_grant(proc, source, badge).map_err(resource)?;
+            }
+        }
+        seam.manager_grant(proc, auth.service_ep, pid).map_err(resource)?;
+        for grant in grants {
+            seam.fd_cap_grant(proc, grant).map_err(resource)?;
+        }
+        seam.fork_start(proc, entry, frame, tls, auth.death_ep, pid).map_err(resource)?;
+        Ok(App {
+            brand: parent.pid,
+            pid,
+            service,
+            task_id: proc,
+            proc_cap: proc,
+            granted_mask: parent.granted_mask,
+            fork_grants: parent.fork_grants,
+            fork_pending: true,
+            auth_session: parent.auth_session,
+            name: parent.name,
+            fs_session,
+            app_pool: pool,
+            pgid: parent.pgid,
+            sid: parent.sid,
+            ignored: parent.ignored,
+            blocked: parent.blocked,
+            ..App::default()
+        })
+    })();
+    if child.is_err() {
+        rollback_launch(seam, proc, fs_session, pool, service);
+    }
+    child
+}
+
 /// What the launching side lets the child have (B.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -388,10 +503,38 @@ pub struct Limits {
     pub ceiling: u64,
     /// `PM_OP_NARROW`: the services the child starts without.
     pub withhold: u64,
+    /// v11: capabilities the child gets as descriptors (a pipe's frame
+    /// and channels; memfd later), each a tranche entry of role
+    /// `PIPE_ROLE_FD_CAP`.
+    pub fd_grants: [Option<FdGrant>; FD_GRANTS_MAX],
+}
+
+/// The most capabilities one launch hands on as descriptors.
+pub const FD_GRANTS_MAX: usize = 12;
+
+/// How a descriptor's capability is minted for the child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FdCapKind {
+    /// A frame: READ|WRITE|MAP.
+    Frame,
+    /// A channel: READ|WRITE.
+    Channel,
+}
+
+/// One capability a launch hands on as a descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FdGrant {
+    /// The manager's own cap.
+    pub src: u64,
+    pub kind: FdCapKind,
+    /// The tranche entry's badge and aux words (a pipe's: the ends,
+    /// and `id << 8 | k`).
+    pub badge: u64,
+    pub aux: u64,
 }
 
 impl Limits {
-    pub const NONE: Self = Self { ceiling: u64::MAX, withhold: 0 };
+    pub const NONE: Self = Self { ceiling: u64::MAX, withhold: 0, fd_grants: [None; FD_GRANTS_MAX] };
 }
 
 /// Runs the whole pipeline for one `LAUNCH` request. The `brand` is
@@ -554,6 +697,7 @@ pub fn launch<S: LaunchSeam>(
         rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
         return Err((permabi::PM_E_RESOURCES, e));
     }
+    let mut fork_grants = 0;
     for (word, conveyed) in plan.grants[..plan.len].iter() {
         let word = word.unwrap_or("");
         // `fs`: each app gets its own cloned FS session (`FS_OP_CLONE_SESSION`)
@@ -593,6 +737,11 @@ pub fn launch<S: LaunchSeam>(
         } else {
             (*conveyed, word_brand(word))
         };
+        if (word == permabi::SERVICE_FS && app_fs_session != 0)
+            || fork_service(auth, word, pid) == Some((grant_cap, brand))
+        {
+            fork_grants |= permabi::service_right(word).unwrap_or(0);
+        }
         if let Err(e) = seam.endpoint_grant(app_proc, grant_cap, brand) {
             rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
             return Err((permabi::PM_E_RESOURCES, e));
@@ -607,6 +756,12 @@ pub fn launch<S: LaunchSeam>(
         if let Err(detail) = seam.console_grant(app_proc, req.caps[2], role) {
             rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
             return Err((permabi::PM_E_NO_AUTHORITY, detail));
+        }
+    }
+    for grant in limits.fd_grants.iter().flatten() {
+        if let Err(detail) = seam.fd_cap_grant(app_proc, grant) {
+            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
+            return Err((permabi::PM_E_RESOURCES, detail));
         }
     }
     // The process birthright (W1's other half): the manager's own
@@ -687,6 +842,7 @@ pub fn launch<S: LaunchSeam>(
             proc_cap: app_proc,
             auth_session,
             granted_mask: plan.mask,
+            fork_grants,
             exit: None,
             name: crate::registry::app_name(blob),
             fs_session: app_fs_session,

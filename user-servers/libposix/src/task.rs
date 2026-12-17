@@ -19,7 +19,7 @@
 //!   `IPC_RECV` deposits into the *caller's* table — again a fresh
 //!   index; `PM_OP_KILL`/`PM_OP_STATUS` key on it.
 //!
-//! ## The pid word — the capability index (the fork hack)
+//! ## The pid word — the capability index
 //!
 //! **`pid := CapHandle::index()` of the child's TCB-IPC lever** — the
 //! slot the doorbell/proc-cap capability of that task is assigned to.
@@ -41,28 +41,13 @@
 //! index of a live cap slot: unique by the kernel's own allocation,
 //! dense, and reaped exactly when the cap is destroyed.
 //!
-//! ## fork — the relay (no AS-clone verb exists)
+//! ## fork
 //!
-//! POSIX `fork` copies the address space mid-flight; nomad has no
-//! `AS_CLONE`, no COW, no image-replace verb (verified: PORT.md's gap
-//! table, POSIX.md §7's own open items). The honest relay:
-//!
-//! * the parent asks the spawner (the separate server — the loader's
-//!   `PM_OP_LAUNCH` plane, SRV.Exec since the split) to launch a **fork-child of the same
-//!   module image** with its own argv/envp and its open fds conveyed
-//!   as `Dup` file actions (minus the `FD_CLOEXEC`/`O_CLOEXEC` rows —
-//!   both bits go live this round);
-//! * the spawner bakes a **fork marker** into the child's birth words
-//!   — here the marker rides the envp blob as a
-//!   `LIBPOSIX_FORK_PID=<parent>` row, parsed and stripped at
-//!   `posix_init_full` birth: the child's **first** `fork()` answers
-//!   `0` (the one-shot latch), the restart model's own word;
-//! * the restart deviation, stated honestly: the child restarts from
-//!   the image entry, not from the fork call site — no mid-state
-//!   copy exists to take. Programs in the spawn discipline (accept
-//!   loops, `fork → child: work → exit / parent: waitpid` shells)
-//!   behave POSIX-correct; mid-state forkers do not, and no silent
-//!   success pretends otherwise.
+//! The native entry saves a continuation from the calling thread.
+//! A task backend must copy this frame at its original virtual address,
+//! restore the child's process-local state, and register a waitable pid
+//! before the child resumes at the saved entry. SRV.Exec
+//! drives the snapshot for initialized POSIX apps with supported resources.
 //!
 //! ## execve — the respawn relay
 //!
@@ -212,6 +197,23 @@ pub const PLANE_ZERO: u8 = 3;
 /// well.
 pub const PLANE_RANDOM: u8 = 4;
 
+/// The fd map's pipe word (B.3): `handle` = `id << 2 | end` (1 read,
+/// 2 write) of a pipe the process manager owns; the child takes the
+/// frame and channels from its tranche (`PIPE_ROLE_FD_CAP`).
+pub const PLANE_PIPE: u8 = 5;
+
+/// What a process holds of a shared pipe: the manager's pipe id, the
+/// references it gave (frame, DATA, ROOM) and where the frame is mapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedPipe {
+    pub id: u64,
+    pub frame: u64,
+    pub data: u64,
+    pub room: u64,
+    pub va: usize,
+    pub len: usize,
+}
+
 /// The fd section's authoritative-map marker row (v5): when the
 /// section's FIRST row, the rows that follow are 6-field rows and the
 /// child's birth frees its born stdio trio before adopting them — the
@@ -345,7 +347,7 @@ pub const GROUP_ALL: u64 = u64::MAX;
 /// rows, the file actions, the **compiled fd map** (the v5 conveyor:
 /// the parent folds the view, the resolved Open actions and the file
 /// actions into the child's whole fd table — see
-/// [`compile_fd_map`]), and the fork marker.
+/// [`compile_fd_map`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpawnRequest {
     /// The module image id (init's spawn word — NOT a filesystem
@@ -481,8 +483,7 @@ fn encode_birth_sections(argv: &[String], envp: &[String], fds: &[FdRow]) -> Vec
 pub struct BirthBlob {
     /// The argv rows.
     pub argv: Vec<String>,
-    /// The envp rows (`NAME=VALUE`, the fork marker inside — the
-    /// `environ` module's own parse strips it).
+    /// The envp rows (`NAME=VALUE`).
     pub envp: Vec<String>,
     /// The fd rows to adopt.
     pub fds: Vec<FdRow>,
@@ -710,6 +711,35 @@ pub fn death_word_to_status(word: u64) -> i32 {
     }
 }
 
+/// SysV AMD64 continuation saved by `fork_x86_64.S`, in stack order.
+#[repr(C)]
+pub struct ForkFrame {
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rsp: u64,
+    pub mxcsr: u32,
+    pub x87_control: u16,
+    pub reserved: u16,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<ForkFrame>() == 64);
+    assert!(core::mem::offset_of!(ForkFrame, rsp) == 48);
+    assert!(core::mem::offset_of!(ForkFrame, mxcsr) == 56);
+    assert!(core::mem::offset_of!(ForkFrame, x87_control) == 60);
+};
+
+/// The borrow keeps the caller's stack frame live until the synchronous
+/// snapshot request returns. Its address becomes the child entry argument.
+pub struct ForkContinuation<'a> {
+    pub frame: &'a ForkFrame,
+    pub resume: usize,
+}
+
 /// The task plane seam — the process words, typed. The fake drives
 /// the battery; the real adapter (below) serves the honest subset.
 pub trait TaskPlane {
@@ -717,16 +747,18 @@ pub trait TaskPlane {
     /// doorbell badge on the target).
     fn pid(&self) -> u64;
 
-    /// `posix_spawn`'s word — and `fork`'s: one whole spawn request
-    /// (the request's `fork` field discriminates the relay). The
-    /// answer is the **pid: the index of the capability slot the
-    /// child's TCB-IPC lever landed in** (the spawner's doorbell slot
-    /// on the target, the caller's conveyed-cap slot from the reply —
-    /// the module doc's own discipline). This v10's real adapter
-    /// still refuses `ENOSYS` (the loader lift is the loader's own
-    /// `PM_OP_LAUNCH` plane — the server round's item); the fake
-    /// serves the battery from its own slot cursor.
+    fn ppid(&mut self) -> u64 {
+        1
+    }
+
+    /// Create a child with a new image.
     fn spawn(&mut self, req: &SpawnRequest) -> Result<u64, Errno>;
+
+    /// Snapshot the calling process and resume its caller in the child.
+    /// The backend returns the new waitable pid to the parent.
+    fn fork(&mut self, _continuation: ForkContinuation<'_>) -> Result<core::num::NonZeroU64, Errno> {
+        Err(Errno::NoSys)
+    }
 
     /// `pad`: the sender is a pad session (`ROLE_PAD`), else a
     /// terminal (`ROLE_TERMINAL`).
@@ -837,6 +869,38 @@ pub trait TaskPlane {
     /// Tells the process manager this runtime reads the signal door
     /// from now on (until then it carries out the default actions).
     fn declare_runtime(&mut self) {}
+
+    /// B.3: a pipe the process manager owns, mapped here; this process
+    /// holds both ends.
+    fn pipe_share(&mut self) -> Result<SharedPipe, Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// B.3: the pipe `id` the launcher handed on (the tranche's
+    /// `PIPE_ROLE_FD_CAP` entries), mapped here.
+    fn pipe_adopt(&mut self, _id: u64) -> Result<SharedPipe, Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// This process no longer holds `ends` of the pipe.
+    fn pipe_close(&mut self, _id: u64, _ends: u64) {}
+
+    /// The next launch hands `ends` of the pipe to the child.
+    fn pipe_pass(&mut self, _id: u64, _ends: u64) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// Unmaps the pipe and drops the references (both ends gone here).
+    fn pipe_forget(&mut self, _pipe: &SharedPipe) {}
+
+    /// One wake word onto a pipe channel.
+    fn pipe_ring(&mut self, _channel: u64) {}
+
+    /// Before a wait: the channel's words drained, the channel bound to
+    /// this process's sleep object. `true` — a word will wake the wait.
+    fn pipe_arm(&mut self, _channel: u64) -> bool {
+        false
+    }
 }
 
 /// The fake task plane — the battery's own child book, driven by the
@@ -860,9 +924,27 @@ pub struct FakeTaskPlane {
     pub door_words: Vec<u64>,
     /// The signal ledger (the cross-process word's battery record).
     pub signalled: Vec<(u64, i32)>,
+    /// B.3: the fake keeps pipes (the manager's half, for one process):
+    /// off — `pipe_share` refuses `ENOSYS` like an old manager.
+    pub pipes_on: bool,
+    /// (id, page, the ends this process holds).
+    pub pipes: Vec<(u64, Vec<u64>, u64)>,
+    /// The `PIPE_PASS` ledger.
+    pub passes: Vec<(u64, u64)>,
 }
 
 impl FakeTaskPlane {
+    fn pipe_counts(&mut self, id: u64) {
+        if let Some((_, page, mine)) = self.pipes.iter_mut().find(|p| p.0 == id) {
+            // The fake's children hold the passed ends for good.
+            let passed: u64 = self.passes.iter().filter(|p| p.0 == id).fold(0, |a, p| a | p.1);
+            let ends = *mine | passed;
+            // SAFETY: the page lives in the fake.
+            let r = unsafe { pipeabi::ring::Ring::new(page.as_mut_ptr() as *mut u8, page.len() * 8) };
+            r.set_counts((ends & 1) as u32, (ends >> 1 & 1) as u32);
+        }
+    }
+
     /// The birth: this fake's own pid word, the slot cursor seeded
     /// past the boot set (the pid discipline's own non-zero word).
     pub fn new(own_pid: u64) -> Self {
@@ -875,6 +957,9 @@ impl FakeTaskPlane {
             last_respawn: None,
             door_words: Vec::new(),
             signalled: Vec::new(),
+            pipes_on: false,
+            pipes: Vec::new(),
+            passes: Vec::new(),
         }
     }
 
@@ -890,6 +975,33 @@ impl FakeTaskPlane {
 impl TaskPlane for FakeTaskPlane {
     fn pid(&self) -> u64 {
         self.own_pid
+    }
+
+    fn pipe_share(&mut self) -> Result<SharedPipe, Errno> {
+        if !self.pipes_on {
+            return Err(Errno::NoSys);
+        }
+        let id = self.pipes.len() as u64 + 1;
+        let mut page = alloc::vec![0u64; (pipeabi::PIPE_DATA_OFFSET + 8192) / 8];
+        let (va, len) = (page.as_mut_ptr() as usize, page.len() * 8);
+        // SAFETY: the page lives in the fake.
+        unsafe { pipeabi::ring::Ring::new(va as *mut u8, len) }.init();
+        self.pipes.push((id, page, 3));
+        self.pipe_counts(id);
+        Ok(SharedPipe { id, frame: 0, data: 0, room: 0, va, len })
+    }
+
+    fn pipe_close(&mut self, id: u64, ends: u64) {
+        if let Some(p) = self.pipes.iter_mut().find(|p| p.0 == id) {
+            p.2 &= !ends;
+        }
+        self.pipe_counts(id);
+    }
+
+    fn pipe_pass(&mut self, id: u64, ends: u64) -> Result<(), Errno> {
+        self.passes.push((id, ends));
+        self.pipe_counts(id);
+        Ok(())
     }
 
     fn spawn(&mut self, req: &SpawnRequest) -> Result<u64, Errno> {
@@ -977,8 +1089,7 @@ mod tests {
     use alloc::vec;
 
     /// The fake's own words: spawn answers the slot words (the pid
-    /// discipline — unique, dense, never 0), the fork marker rides
-    /// the request whole, respawn keeps the pid and resets the
+    /// discipline — unique, dense, never 0), respawn keeps the pid and resets the
     /// status, wait reaps a death, kill gates on ownership.
     #[test]
     fn the_fake_s_own_words() {

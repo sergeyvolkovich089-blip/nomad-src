@@ -267,6 +267,13 @@ pub const SYS_TIME_FREQ: usize = 21;
 /// тиках `TIME_NOW`; `TIME_BOOT` — только для «сколько прошло с
 /// загрузки» (uptime, CLOCK_BOOTTIME).
 pub const SYS_TIME_BOOT: usize = 90;
+/// Copy private anonymous pages and reservations between two owned address spaces.
+/// `AS_SNAPSHOT(source, destination, pool, pool_kind, skip_page, 0)`.
+/// A nonzero `skip_page` leaves room for a new loader tranche.
+pub const SYS_AS_SNAPSHOT: usize = 91;
+/// Copy frame-backed, pooled write-back RAM in a selected virtual interval.
+/// `AS_SNAPSHOT_RANGE(source, destination, pool, pool_kind, start, end)`.
+pub const SYS_AS_SNAPSHOT_RANGE: usize = 92;
 /// Привязать линию IRQ к хендлу сна: `IRQ_BIND(irq_handle, irq_kind, sync_handle, sync_kind, badge)`.
 ///
 /// Шестой аргумент — режим линии GSI (0: линию не трогать, она уже
@@ -954,6 +961,8 @@ mod tests {
             SYS_MEM_UNMAP,
             SYS_MEM_PROTECT,
             SYS_AS_CREATE,
+            SYS_AS_SNAPSHOT,
+            SYS_AS_SNAPSHOT_RANGE,
             SYS_CAP_MINT_INTO,
             SYS_IPC_CHANNEL_CREATE,
             SYS_IPC_SEND,

@@ -58,6 +58,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use fs::{
     FS_E_BAD_HANDLE, FS_E_BAD_PATH, FS_E_IO, FS_E_NOT_FOUND, FS_E_PERM, FS_E_READ_ONLY,
@@ -120,11 +121,28 @@ pub struct Fid {
     generation: u64,
 }
 
+/// Only the server loop updates these words. Atomics keep the handle records
+/// usable by the same transport as ordinary fids.
+#[derive(Debug)]
+struct OpenDescription {
+    owner: AtomicU64,
+    position: AtomicU64,
+    flags: AtomicU64,
+}
+
+impl OpenDescription {
+    fn release(&self, brand: u64) {
+        let _ = self.owner.compare_exchange(brand, fs::VOID_CAP, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
 /// What one handle's table row costs beyond its path bytes: the `Fid`
 /// itself, its `BTreeMap` slot (key, value, node share) and the path
 /// allocation's header. Rounded up: the charge may overstate, never
 /// understate, so the budget is a real bound on the heap.
 pub const HANDLE_FIXED_BYTES: u64 = 128;
+/// The shared description allocation and its side-table entry.
+const DESCRIPTION_BYTES: u64 = 96;
 
 /// A session's handle quota unless its maker says otherwise (a boot
 /// session, a user session, a clone asked for `0`): well above
@@ -194,6 +212,7 @@ pub struct Session {
     labels: Vec<String>,
     next_handle: u64,
     fids: BTreeMap<u64, Fid>,
+    descriptions: BTreeMap<u64, Arc<OpenDescription>>,
     /// How many handles the session may hold at once (its
     /// `RLIMIT_NOFILE` seen from the server). Its byte share of the
     /// handle budget is this times [`SESSION_BYTES_PER_HANDLE`].
@@ -905,11 +924,19 @@ impl Vfs {
             self.ns.bind("/", "/", 0);
             self.pivot = None;
         }
-        for session in self.sessions.values_mut() {
+        for (&brand, session) in &mut self.sessions {
             session.forget_backend(backend);
             let before = session.charge;
             session.fids.retain(|_, fid| fid.backend != backend);
-            session.charge = session.fids.values().map(Fid::cost).sum();
+            session.descriptions.retain(|handle, desc| {
+                let keep = session.fids.contains_key(handle);
+                if !keep {
+                    desc.release(brand);
+                }
+                keep
+            });
+            session.charge = session.fids.values().map(Fid::cost).sum::<u64>()
+                + session.descriptions.len() as u64 * DESCRIPTION_BYTES;
             self.handle_spent = self.handle_spent.saturating_sub(before - session.charge);
         }
         self.open_refs.retain(|&(index, _), _| index != backend);
@@ -966,6 +993,82 @@ impl Vfs {
         (clone.labels, clone.uid, clone.auth_session) = (labels, uid, id);
         clone.posix_root = posix_root;
         Ok(())
+    }
+
+    pub(crate) fn clone_open_files(&mut self, source: u64, target: u64) -> Result<(), u64> {
+        let session = self.session(source)?;
+        let ceiling = self.handle_budget.saturating_sub(self.handle_reserve);
+        if self.handle_spent.saturating_add(session.charge) > ceiling {
+            return Err(fs::FS_E_NFILE);
+        }
+        let clone = Session {
+            user: session.user.clone(),
+            rights: session.rights,
+            namespace: session.namespace.clone(),
+            posix_root: session.posix_root,
+            mounted: session.mounted.clone(),
+            labels: session.labels.clone(),
+            next_handle: session.next_handle,
+            fids: session.fids.clone(),
+            descriptions: session.descriptions.clone(),
+            handles_max: session.handles_max,
+            charge: session.charge,
+            system: false,
+            uid: session.uid,
+            auth_session: session.auth_session,
+        };
+        self.handle_spent += clone.charge;
+        for fid in clone.fids.values() {
+            *self.open_refs.entry((fid.backend, fid.node)).or_insert(0) += 1;
+        }
+        self.sessions.insert(target, clone);
+        Ok(())
+    }
+
+    pub(crate) fn description_call(
+        &mut self, brand: u64, handle: u64, opcode: u64, value: u64,
+    ) -> Result<(u64, u64), u64> {
+        self.fid(brand, handle)?;
+        let session = self.sessions.get_mut(&brand).ok_or(FS_E_BAD_HANDLE)?;
+        if opcode == fs::FS_OP_OFD_INIT {
+            if !session.descriptions.contains_key(&handle) {
+                let ceiling = if session.system {
+                    self.handle_budget
+                } else {
+                    self.handle_budget.saturating_sub(self.handle_reserve)
+                };
+                if session.charge + DESCRIPTION_BYTES > u64::from(session.handles_max) * SESSION_BYTES_PER_HANDLE {
+                    return Err(fs::FS_E_HANDLES);
+                }
+                if self.handle_spent + DESCRIPTION_BYTES > ceiling {
+                    return Err(fs::FS_E_NFILE);
+                }
+                session.descriptions.insert(handle, Arc::new(OpenDescription {
+                    owner: AtomicU64::new(fs::VOID_CAP),
+                    position: AtomicU64::new(value),
+                    flags: AtomicU64::new(0),
+                }));
+                session.charge += DESCRIPTION_BYTES;
+                self.handle_spent += DESCRIPTION_BYTES;
+            }
+            return Ok((0, 0));
+        }
+        let desc = session.descriptions.get(&handle).ok_or(FS_E_BAD_HANDLE)?;
+        if opcode == fs::FS_OP_OFD_BEGIN {
+            desc.owner.compare_exchange(fs::VOID_CAP, brand, Ordering::Relaxed, Ordering::Relaxed)
+                .map_err(|_| fs::FS_E_BUSY)?;
+            return Ok((desc.position.load(Ordering::Relaxed), desc.flags.load(Ordering::Relaxed)));
+        }
+        if desc.owner.load(Ordering::Relaxed) != brand {
+            return Err(FS_E_PERM);
+        }
+        if opcode == fs::FS_OP_OFD_END {
+            desc.position.store(value, Ordering::Relaxed);
+            desc.release(brand);
+        } else {
+            desc.flags.store(value, Ordering::Relaxed);
+        }
+        Ok((0, 0))
     }
 
     fn posix_namespace(&self, source: u64) -> Result<Namespace, u64> {
@@ -1140,6 +1243,9 @@ impl Vfs {
     ) {
         if let Some(old) = self.sessions.remove(&brand) {
             self.handle_spent = self.handle_spent.saturating_sub(old.charge);
+            for desc in old.descriptions.values() {
+                desc.release(brand);
+            }
             for (_, fid) in old.fids {
                 self.unref_node(fid.backend, fid.node);
             }
@@ -1156,6 +1262,7 @@ impl Vfs {
                 labels: Vec::new(),
                 next_handle: 1,
                 fids: BTreeMap::new(),
+                descriptions: BTreeMap::new(),
                 handles_max: handles_max.clamp(1, SESSION_HANDLES_HARD_MAX),
                 charge: 0,
                 system,
@@ -1190,8 +1297,13 @@ impl Vfs {
         // The attach handle is never refused for budget: a session
         // without its root could not even close what it has.
         if let Some(old) = session.fids.insert(ROOT_HANDLE, fid) {
-            session.charge -= old.cost();
-            self.handle_spent = self.handle_spent.saturating_sub(old.cost());
+            let mut cost = old.cost();
+            if let Some(desc) = session.descriptions.remove(&ROOT_HANDLE) {
+                desc.release(brand);
+                cost += DESCRIPTION_BYTES;
+            }
+            session.charge -= cost;
+            self.handle_spent = self.handle_spent.saturating_sub(cost);
         }
         session.charge += cost;
         self.handle_spent += cost;
@@ -1205,6 +1317,9 @@ impl Vfs {
     pub fn drop_session(&mut self, brand: u64) -> bool {
         let Some(session) = self.sessions.remove(&brand) else { return false };
         self.handle_spent = self.handle_spent.saturating_sub(session.charge);
+        for desc in session.descriptions.values() {
+            desc.release(brand);
+        }
         for (_, fid) in session.fids {
             self.unref_node(fid.backend, fid.node);
         }
@@ -1215,6 +1330,9 @@ impl Vfs {
     pub(crate) fn clear_session_handles(&mut self, brand: u64) {
         let Some(session) = self.sessions.get_mut(&brand) else { return };
         self.handle_spent = self.handle_spent.saturating_sub(core::mem::take(&mut session.charge));
+        for desc in core::mem::take(&mut session.descriptions).values() {
+            desc.release(brand);
+        }
         for (_, fid) in core::mem::take(&mut session.fids) {
             self.unref_node(fid.backend, fid.node);
         }
@@ -1342,13 +1460,18 @@ impl Vfs {
     /// — the last one releases the node (CLOSE's whole body, REMOVE's
     /// tail).
     fn clunk(&mut self, brand: u64, handle: u64) -> Result<(), u64> {
-        let fid = {
+        let (fid, cost) = {
             let session = self.sessions.get_mut(&brand).ok_or(FS_E_BAD_HANDLE)?;
             let fid = session.fids.remove(&handle).ok_or(FS_E_BAD_HANDLE)?;
-            session.charge -= fid.cost();
-            fid
+            let mut cost = fid.cost();
+            if let Some(desc) = session.descriptions.remove(&handle) {
+                desc.release(brand);
+                cost += DESCRIPTION_BYTES;
+            }
+            session.charge -= cost;
+            (fid, cost)
         };
-        self.handle_spent = self.handle_spent.saturating_sub(fid.cost());
+        self.handle_spent = self.handle_spent.saturating_sub(cost);
         self.unref_node(fid.backend, fid.node);
         Ok(())
     }

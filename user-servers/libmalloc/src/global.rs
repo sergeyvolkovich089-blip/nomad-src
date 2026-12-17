@@ -132,6 +132,20 @@ pub fn init(pool: CapHandle, pool_kind: CapKind, aspace: CapHandle, as_kind: Cap
     true
 }
 
+/// Replace the copied heap's kernel authorities before the child allocates.
+pub fn rebind_after_fork(pool: CapHandle, aspace: CapHandle) -> bool {
+    with_heap(false, |heap| {
+        *heap.source().frames() = KernelFrames {
+            pool, pool_kind: CapKind::Ref, aspace, as_kind: CapKind::Ref,
+        };
+        true
+    })
+}
+
+pub fn fork_ready() -> bool {
+    GLOBAL.armed.load(Ordering::Acquire) && GLOBAL.lock.load(Ordering::Acquire) == 0
+}
+
 /// Arm from the loader's tranche page (`arg0` of every spawned server):
 /// its `ROLE_POOL` and `ROLE_SELF_AS` entries, conveyed references. The
 /// servers' first word at `_start`, before anything allocates.

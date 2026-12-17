@@ -56,6 +56,7 @@ char *posix_getcwd(char *buf, size_t size);
 int posix_isatty(int fd);
 long posix_getpid(void);
 int64_t posix_fork(void);
+int64_t posix_getppid(void);
 int posix_kill(long pid, int sig);
 int posix_fcntl(int fd, int cmd, int arg);
 int posix_ioctl(int fd, long req, void *arg);
@@ -332,7 +333,7 @@ int isatty(int fd) {
     return r;
 }
 pid_t getpid(void) { return (pid_t)posix_getpid(); }
-pid_t getppid(void) { return 1; }
+pid_t getppid(void) { return posix_getppid(); }
 
 /* Process groups and sessions (process model C): srv-exec keeps them. */
 int posix_setpgid(int64_t pid, int64_t pgid);
@@ -411,7 +412,62 @@ int usleep(unsigned long usec) {
     struct timespec ts = {(time_t)(usec / 1000000), (long)(usec % 1000000) * 1000};
     CHECK(posix_nanosleep(&ts, nullptr));
 }
-pid_t fork(void) { CHECK(posix_fork()); }
+struct fork_handler {
+    void (*prepare)(void);
+    void (*parent)(void);
+    void (*child)(void);
+    struct fork_handler *previous;
+    struct fork_handler *next;
+};
+
+static pthread_mutex_t fork_handlers_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct fork_handler *fork_handlers_head, *fork_handlers_tail;
+
+int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void)) {
+    struct fork_handler *entry = malloc(sizeof(*entry));
+    if (!entry)
+        return ENOMEM;
+    int error = pthread_mutex_lock(&fork_handlers_lock);
+    if (error) {
+        free(entry);
+        return error;
+    }
+    *entry = (struct fork_handler){prepare, parent, child, fork_handlers_tail, NULL};
+    if (fork_handlers_tail)
+        fork_handlers_tail->next = entry;
+    else
+        fork_handlers_head = entry;
+    fork_handlers_tail = entry;
+    pthread_mutex_unlock(&fork_handlers_lock);
+    return 0;
+}
+
+pid_t fork(void) {
+    int error = pthread_mutex_lock(&fork_handlers_lock);
+    if (error) {
+        errno = error;
+        return -1;
+    }
+    struct fork_handler *first = fork_handlers_head, *last = fork_handlers_tail;
+    pthread_mutex_unlock(&fork_handlers_lock);
+    for (struct fork_handler *entry = last; entry; entry = entry->previous)
+        if (entry->prepare)
+            entry->prepare();
+    pid_t pid = posix_fork();
+    error = pid < 0 ? posix_errno() : 0;
+    for (struct fork_handler *entry = first; entry;) {
+        void (*handler)(void) = pid == 0 ? entry->child : entry->parent;
+        if (handler)
+            handler();
+        if (entry == last)
+            break;
+        entry = entry->next;
+    }
+    if (pid < 0)
+        errno = error;
+    return pid;
+}
+
 _Noreturn void _exit(int status) { _Exit(status); }
 
 /* --- <fcntl.h>, <sys/stat.h> ------------------------------------------- */

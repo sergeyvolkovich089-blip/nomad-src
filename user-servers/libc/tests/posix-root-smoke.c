@@ -6,6 +6,7 @@
 #include <stdio_ext.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int check_posix_sdk(void) {
@@ -94,6 +95,16 @@ int main(void) {
     int result = check_posix_sdk();
     if (result != 0)
         return result;
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (child == 0)
+        _exit(getppid() == parent && getpagesize() == 4096 ? 23 : 24);
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 23) {
+        printf("posix-root: fork failed pid=%ld errno=%d status=%d\n", (long)child, errno, status);
+        return 17;
+    }
+    puts("posix-root: dynamic fork ok");
     puts("POSIX-ROOT-SMOKE-OK");
     return 0;
 }

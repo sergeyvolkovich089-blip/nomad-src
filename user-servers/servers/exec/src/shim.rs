@@ -57,6 +57,8 @@ pub struct LoopWorld<'a> {
     /// composition, the compiled-in local gate in the perm-less dev
     /// world).
     pub gate: &'a dyn GateOracle,
+    /// v11: the pipes the manager owns.
+    pub pipes: &'a mut crate::pipes::Pipes,
 }
 
 /// Auth's callback uses a badge outside the PID range and a word routed
@@ -214,8 +216,12 @@ fn sweep<S: LaunchSeam>(world: &mut LoopWorld<'_>, seam: &mut S, gone: &crate::r
         watches: world.watches,
         authority: world.authority,
         gate: world.gate,
+        pipes: world.pipes,
     };
     crate::serve::orphan_sweep(&mut perm, seam, gone);
+    if let Some(ps) = seam.pipe_seam() {
+        perm.pipes.on_death(ps, gone.pid);
+    }
 }
 
 /// The parked waiters' wake (the death branch's own second half): the
@@ -289,6 +295,7 @@ impl<S: LaunchSeam> nomad::server::Handler for PermHandler<'_, '_, S> {
             watches: self.world.watches,
             authority: self.world.authority,
             gate: self.world.gate,
+            pipes: self.world.pipes,
         };
         let reply = serve(&mut perm, self.seam, req, badge);
         let (mut out_data, mut out_caps) = ([0u64; 4], [0u64; 4]);
@@ -400,7 +407,7 @@ mod tests {
         }
         let mut world = LoopWorld {
             registry: &mut apps, pending: &mut ArgvStore::new(), waits: &mut PendingWaits::new(),
-            watches: &mut Watches::new(), gate: gate(),
+            watches: &mut Watches::new(), gate: gate(), pipes: &mut crate::pipes::Pipes::new(),
             authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 1,
                 media_door: 0, net_door: 0, devices_door: 0, wayland_door: 0 },
         };
@@ -439,6 +446,7 @@ mod tests {
             pending: &mut pending,
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
+            pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
             authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0, wayland_door: 0 },
             gate: gate(),
         };
@@ -496,6 +504,7 @@ mod tests {
             pending: &mut pending,
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
+            pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
             authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0, wayland_door: 0 },
             gate: gate(),
         };
@@ -520,6 +529,7 @@ mod tests {
             pending: &mut pending,
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
+            pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
             authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0, wayland_door: 0 },
             gate: gate(),
         };

@@ -1069,6 +1069,7 @@ dependencies = [
  "mimoza-libmalloc",
  "mimoza-netsockabi",
  "mimoza-permabi",
+ "mimoza-pipeabi",
  "mimoza-termabi",
  "srv-fs",
 ]
@@ -1120,6 +1121,10 @@ dependencies = [
  "ed25519-compact",
  "sha2",
 ]
+
+[[package]]
+name = "mimoza-pipeabi"
+version = "0.1.0"
 
 [[package]]
 name = "mimoza-platabi"
@@ -1526,6 +1531,7 @@ dependencies = [
  "mimoza-linkabi",
  "mimoza-permabi",
  "mimoza-permgate",
+ "mimoza-pipeabi",
  "sha2",
 ]
 

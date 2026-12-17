@@ -49,6 +49,37 @@ pub struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    /// Update the position and flags of an open description under srv-fs's
+    /// claim. Forked processes have different client locks and FD tables.
+    pub(crate) fn with_description<T>(
+        &mut self,
+        file: &OpenFile,
+        run: impl FnOnce(&mut Self) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        let Some(handle) = file.ops.fs_handle().filter(|_| file.fork_shared.get()) else {
+            return run(self);
+        };
+        let (position, flags) = loop {
+            match self.vfs.description_call(fs::FS_OP_OFD_BEGIN, handle, 0) {
+                Ok(words) => break words,
+                Err(error) if error.errno() == Errno::Busy => {
+                    self.poll_gate();
+                    if self.interrupted {
+                        return Err(Errno::Intr);
+                    }
+                    self.planes.sleeper().sleep_ms(1)?;
+                }
+                Err(error) => return Err(error.errno()),
+            }
+        };
+        file.position().set(position);
+        file.flags.set(flags as i32);
+        let result = run(self);
+        let released = self.vfs.description_call(fs::FS_OP_OFD_END, handle, file.position().get())
+            .map_err(|error| error.errno());
+        result.and_then(|value| released.map(|_| value))
+    }
+
     /// The point where signals are noticed: the ones other processes
     /// sent and the alarm when it is due join the pending set. One that
     /// would run a handler or end the process sets [`Cx::interrupted`]:
@@ -162,6 +193,12 @@ pub trait FileOps: Debug {
         None
     }
 
+    /// The handle word a spawned child's fd row carries: srv-fs's
+    /// handle, or a pipe's `id << 2 | end` (B.3).
+    fn inherit_handle(&self) -> Option<u64> {
+        self.fs_handle()
+    }
+
     /// Whether the file's server rings the process's wake handle when
     /// a waiting `read`/`write`/`poll` may go on ([`crate::wait`]);
     /// otherwise the wait polls.
@@ -192,6 +229,11 @@ pub trait FileOps: Debug {
     }
 
     /// `fpathconf(_PC_PIPE_BUF)`; `None` — not a pipe.
+    /// A pipe end a launch can hand on (B.3).
+    fn pipe_end(&self) -> Option<&dyn crate::pipe::PipeEnd> {
+        None
+    }
+
     fn pipe_buf(&self) -> Option<usize> {
         None
     }
