@@ -61,6 +61,8 @@ pub enum Errno {
     /// Not a tty (`ENOTTY`, musl 25) — the isatty word's refusal.
     NoTTY = 25,
     /// No space left on device (`ENOSPC`, musl 28).
+    /// `EFBIG`.
+    FBig = 27,
     NoSpc = 28,
     /// Read-only file system (`EROFS`, musl 30).
     RoFs = 30,

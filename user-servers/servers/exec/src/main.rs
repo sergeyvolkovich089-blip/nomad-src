@@ -553,6 +553,36 @@ impl RealSeam {
 
 /// v11: the pipes the manager owns — a frame from its own pool mapped
 /// into its own space, two channels; references go to the holders.
+impl srv_exec::memfds::MemfdSeam for RealSeam {
+    fn memfd_alloc(&mut self, pool: u64, order: u32) -> Result<u64, u64> {
+        match mem::mem_alloc_kind(nomad::caps::handle_of(pool), nomad::caps::kind_of(pool), order as usize) {
+            SysResult::Ok(h) => Ok(nomad::caps::owned_word(h)),
+            SysResult::Err(c) => Err(c as u64),
+        }
+    }
+
+    fn memfd_free(&mut self, frame: u64) {
+        let _ = nomad::cap::cap_destroy_owned(nomad::caps::handle_of(frame));
+    }
+
+    fn memfd_map(&mut self, proc: u64, frame: u64, first: u64, pages: u64, va: u64, write: bool) -> Result<(), u64> {
+        let rights = if write { Rights::READ.union(Rights::WRITE) } else { Rights::READ };
+        match mem::mem_map_range(
+            nomad::caps::handle_of(frame),
+            CapKind::Owned,
+            nomad::caps::handle_of(proc),
+            nomad::caps::kind_of(proc),
+            va as usize,
+            rights,
+            first as usize,
+            pages as usize,
+        ) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(c) => Err(c as u64),
+        }
+    }
+}
+
 impl srv_exec::pipes::PipeSeam for RealSeam {
     fn pipe_alloc(&mut self) -> Result<srv_exec::pipes::PipeObjs, u64> {
         let slot = (0..permabi::PM_PIPES_MAX)
@@ -620,6 +650,10 @@ impl srv_exec::pipes::PipeSeam for RealSeam {
 
 impl LaunchSeam for RealSeam {
     fn pipe_seam(&mut self) -> Option<&mut dyn srv_exec::pipes::PipeSeam> {
+        Some(self)
+    }
+
+    fn memfd_seam(&mut self) -> Option<&mut dyn srv_exec::memfds::MemfdSeam> {
         Some(self)
     }
 
@@ -2135,6 +2169,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let mut waits = srv_exec::serve::PendingWaits::new();
     let mut watches = srv_exec::watch::Watches::new();
     let mut pipes = srv_exec::pipes::Pipes::new();
+    let mut memfds = srv_exec::memfds::Memfds::new();
     let mut seam = RealSeam::new(as_cap, group);
     seam.auth_notify = sender;
     // The doors come unbadged (each app's grant gets its own badge); the
@@ -2173,6 +2208,8 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         watches: &mut watches,
         // v11: the pipes the manager owns (B.3).
         pipes: &mut pipes,
+        // v14: the shared memory objects.
+        memfds: &mut memfds,
         // The death watches' landing zone: the same doorbell the loop
         // parks on (a notification arriving between requests queues on
         // it; one parked wait serves both kinds) — the dev server's

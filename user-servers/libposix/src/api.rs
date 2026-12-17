@@ -1010,6 +1010,17 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
         let fd = fd as usize;
         let d = self.table.get(fd)?;
+        if let Some(m) = d.ops.memfd() {
+            if !d.writable {
+                return Err(Errno::InVal);
+            }
+            let id = m.id;
+            let old = self.planes.task().memfd_size(id)?;
+            if (len as u64) < old {
+                crate::memfd::Memfd::new(id).zero(&mut self.cx(false), len as u64, old)?;
+            }
+            return self.planes.task().memfd_resize(id, len as u64);
+        }
         let Some(handle) = d.ops.fs_handle().filter(|_| d.writable) else {
             return Err(Errno::InVal);
         };
@@ -2441,9 +2452,19 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// `Pipe`/`Sock` rows cannot cross (in-process planes — the
     /// honest skip, never a silent lie).
     fn inherit_view(&self) -> Vec<crate::task::FdRow> {
+        self.view_rows(false)
+    }
+
+    /// The close-on-exec descriptors' rows (the file actions' sources).
+    fn cloexec_view(&self) -> Vec<crate::task::FdRow> {
+        self.view_rows(true)
+    }
+
+    /// The rows of the descriptors whose close-on-exec bit is `cloexec`.
+    fn view_rows(&self, cloexec: bool) -> Vec<crate::task::FdRow> {
         let mut out = Vec::new();
         for fd in 0..self.table.span() as i32 {
-            if self.table.cloexec(fd as usize) {
+            if self.table.cloexec(fd as usize) != cloexec {
                 continue;
             }
             let Some(d) = self.table.slot(fd as usize) else { continue };
@@ -2459,7 +2480,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 flags: d.flags.get() & !O_CLOEXEC,
                 kind: d.ops.inherit_kind().unwrap_or(d.kind),
                 plane,
-                cursor: if plane == crate::task::PLANE_FS { d.cursor.get() } else { d.ops.inherit_cursor().unwrap_or(0) },
+                cursor: if plane == crate::task::PLANE_FS || plane == crate::task::PLANE_MEMFD { d.cursor.get() } else { d.ops.inherit_cursor().unwrap_or(0) },
             });
         }
         out
@@ -2502,7 +2523,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             flags: d.flags.get(),
             kind: d.ops.inherit_kind().unwrap_or(d.kind),
             plane,
-            cursor: if plane == crate::task::PLANE_FS { d.cursor.get() } else { d.ops.inherit_cursor().unwrap_or(0) },
+            cursor: if plane == crate::task::PLANE_FS || plane == crate::task::PLANE_MEMFD { d.cursor.get() } else { d.ops.inherit_cursor().unwrap_or(0) },
         })
     }
 
@@ -2554,7 +2575,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 extra.push(self.open_detached(path, *flags, *mode)?);
             }
         }
-        let mut map = crate::task::compile_fd_map(&view, extra, actions)?;
+        let hidden: Vec<crate::task::FdRow> = self
+            .cloexec_view()
+            .into_iter()
+            .filter(|r| actions.iter().any(|a| matches!(a, SpawnAction::Dup { fd, .. } if *fd == r.fd)))
+            .collect();
+        let mut map = crate::task::compile_fd_map_with(&view, &hidden, extra, actions)?;
         // PM v12 (2026-12-17): the child has a session of its own; the
         // manager has srv-fs copy each file the map names into it under
         // the same number before the child runs. Inherited handles stay
@@ -2584,10 +2610,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 .collect();
             self.pass_pipe_rows(&map)?;
             self.pass_net_rows(&mut map)?;
+            self.pass_memfd_rows(&mut map)?;
             return Ok((map, aliases));
         }
-        // A manager this old hands no sockets on: their lanes stay here.
-        map.retain(|r| r.plane != crate::task::PLANE_NET || r.handle == 0);
+        // A manager this old hands no sockets or objects on.
+        map.retain(|r| (r.plane != crate::task::PLANE_NET || r.handle == 0) && r.plane != crate::task::PLANE_MEMFD);
         // The alias word: the inherited Fs rows DUP (one alias per
         // HANDLE — a Dup action's copy reuses it), the freshly opened
         // rows already belong to the child (the parent holds them
@@ -2682,6 +2709,39 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 }
                 Err(e) => return Err(e),
             }
+        }
+        Ok(())
+    }
+
+    /// PM v14: each shared memory object the map names is handed on.
+    /// No manager to do it: the rows go.
+    fn pass_memfd_rows(&mut self, map: &mut Vec<crate::task::FdRow>) -> Result<(), Errno> {
+        let mut passed: BTreeSet<u64> = BTreeSet::new();
+        for row in map.iter().filter(|r| r.plane == crate::task::PLANE_MEMFD) {
+            if !passed.insert(row.handle) {
+                continue;
+            }
+            match self.planes.task().memfd_pass(row.handle) {
+                Ok(()) => {}
+                Err(Errno::NoSys) => {
+                    map.retain(|r| r.plane != crate::task::PLANE_MEMFD);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// PM v14: a fork child maps its shared objects again at the same
+    /// addresses (the fork copied only private memory; srv-exec gave
+    /// the child the parent's references).
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(crate) fn rebind_fork_memfds(&mut self) -> Result<(), Errno> {
+        for (id, first, va, pages, prot) in self.mem.shared_spans() {
+            let flags = permabi::PM_MEMFD_MAP_READ
+                | if prot & PROT_WRITE != 0 { permabi::PM_MEMFD_MAP_WRITE } else { 0 };
+            self.planes.task().memfd_map(id, flags, first, va, pages as u64)?;
         }
         Ok(())
     }
@@ -3228,6 +3288,24 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             return Err(Errno::InVal); // neither word (or both): EINVAL
         }
         let anon = flags & MAP_ANONYMOUS != 0;
+        // PM v14: a shared memory object's pages, shared or copied.
+        let object = if anon || fd < 0 {
+            None
+        } else {
+            let d = self.table.get(fd as usize)?;
+            d.ops.memfd().map(|m| (m.id, d.readable, d.writable))
+        };
+        if let Some((id, readable, writable)) = object {
+            return self.mmap_object(addr, len, prot, flags, id, readable, writable, off);
+        }
+        // Shared anonymous memory is an object of its own, so a fork
+        // child shares it too (no manager: the in-process word below).
+        if shared && anon && prot != PROT_NONE && prot & PROT_EXEC == 0 {
+            match self.mmap_shared_anon(addr, len, prot, flags) {
+                Err(Errno::NoSys) => {}
+                other => return other,
+            }
+        }
         if shared && !anon {
             // The honest word: no cross-process FILE-sharing plane
             // exists (a shared file cache is the fs server's own
@@ -3329,8 +3407,170 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// to the next page. The address must be page-aligned.
     pub fn munmap(&mut self, addr: usize, len: usize) -> Result<(), Errno> {
         let len = len.checked_next_multiple_of(PAGE).ok_or(Errno::InVal)?;
+        let before = self.mem.shm_ids();
         let plane = self.planes.mem();
-        self.mem.unmap_span(plane, addr, len)
+        let done = self.mem.unmap_span(plane, addr, len);
+        self.settle_shm(&before);
+        done
+    }
+
+    /// PM v14: the objects whose last mapping went give back the
+    /// mapping's reference.
+    fn settle_shm(&mut self, before: &BTreeSet<u64>) {
+        let after = self.mem.shm_ids();
+        for id in before.difference(&after) {
+            let _ = self.planes.task().memfd_close(*id);
+        }
+    }
+
+    /// `memfd_create(2)`: a new empty object (`MFD_CLOEXEC` = 1;
+    /// `MFD_ALLOW_SEALING` = 2 is accepted, the seals themselves are
+    /// refused at `fcntl`).
+    pub fn memfd_create(&mut self, flags: u32) -> Result<i32, Errno> {
+        if flags & !3 != 0 {
+            return Err(Errno::InVal);
+        }
+        let id = self.planes.task().memfd_create()?;
+        let file = OpenFile::new(crate::memfd::Memfd::new(id), fs::FS_KIND_FILE, O_RDWR);
+        let fd = match self.table.alloc(file) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = self.planes.task().memfd_close(id);
+                return Err(e);
+            }
+        };
+        self.table.set_cloexec(fd, flags & 1 != 0)?;
+        Ok(fd as i32)
+    }
+
+    /// `mmap` of a shared memory object: `MAP_SHARED` maps its pages
+    /// (srv-exec maps them here), `MAP_PRIVATE` a copy. Executable
+    /// mappings refuse (`EACCES`).
+    #[allow(clippy::too_many_arguments)]
+    fn mmap_object(
+        &mut self,
+        addr: usize,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        id: u64,
+        readable: bool,
+        writable: bool,
+        off: u64,
+    ) -> Result<usize, Errno> {
+        let shared = flags & MAP_SHARED != 0;
+        if !readable || prot & PROT_EXEC != 0 || (shared && prot & PROT_WRITE != 0 && !writable) {
+            return Err(Errno::Acces);
+        }
+        if off % PAGE as u64 != 0 {
+            return Err(Errno::InVal);
+        }
+        let first = off / PAGE as u64;
+        let pages = len.checked_next_multiple_of(PAGE).ok_or(Errno::InVal)? / PAGE;
+        let va = self.mem.choose_va(addr, flags, pages)?;
+        let before = self.mem.shm_ids();
+        if flags & MAP_FIXED != 0 {
+            let plane = self.planes.mem();
+            self.mem.unmap_span(plane, va, pages * PAGE)?;
+        }
+        let placed = if prot == PROT_NONE {
+            let plane = self.planes.mem();
+            self.mem.map_region(plane, va, pages, prot, true)
+        } else if shared {
+            // Before any MAP_FIXED carve: the carved mapping's reference
+            // is this one's (settle_shm sees the id on both sides).
+            let take = !before.contains(&id);
+            self.map_object_at(va, pages, prot, id, first, take)
+        } else {
+            self.copy_object_at(va, pages, prot, id, first)
+        };
+        self.settle_shm(&before);
+        placed.map(|()| va)
+    }
+
+    /// Maps object `id` from page `first` at `va` and registers it;
+    /// `take` — this process's first mapping of it (one more reference).
+    fn map_object_at(&mut self, va: usize, pages: usize, prot: i32, id: u64, first: u64, take: bool) -> Result<(), Errno> {
+        let flags = permabi::PM_MEMFD_MAP_READ
+            | if prot & PROT_WRITE != 0 { permabi::PM_MEMFD_MAP_WRITE } else { 0 }
+            | if take { permabi::PM_MEMFD_MAP_REF } else { 0 };
+        self.planes.task().memfd_map(id, flags, first, va, pages as u64)?;
+        // srv-exec maps only the pages the object's size covers; the rest
+        // of the span is reserved, not live (a touch faults, an unmap
+        // skips it).
+        let size = self.planes.task().memfd_size(id).unwrap_or(0);
+        let live = (size.div_ceil(PAGE as u64).saturating_sub(first) as usize).min(pages);
+        if let Err(e) = self.mem.register_shared(va, pages, live, prot, id, first) {
+            let _ = self.planes.mem().unmap(va, pages * PAGE);
+            if take {
+                let _ = self.planes.task().memfd_close(id);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// A private copy of object `id`'s pages from `first` at `va`.
+    fn copy_object_at(&mut self, va: usize, pages: usize, prot: i32, id: u64, first: u64) -> Result<(), Errno> {
+        let size = self.planes.task().memfd_size(id)?;
+        {
+            let plane = self.planes.mem();
+            self.mem.map_region(plane, va, pages, PROT_READ | PROT_WRITE, true)?;
+        }
+        let have = size.div_ceil(PAGE as u64).saturating_sub(first).min(pages as u64) as usize;
+        let mut done = 0;
+        let mut result = Ok(());
+        while done < have {
+            let n = (have - done).min(crate::memfd::IO_PAGES);
+            let at = first + done as u64;
+            if let Err(e) = self.planes.task().memfd_map(id, permabi::PM_MEMFD_MAP_READ, at, crate::memfd::IO_VA, n as u64) {
+                result = Err(e);
+                break;
+            }
+            // SAFETY: srv-exec mapped `n` pages at the window, and `va`
+            // is this region's own fresh mapping.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    crate::memfd::IO_VA as *const u8,
+                    (va + done * PAGE) as *mut u8,
+                    n * PAGE,
+                );
+            }
+            let _ = self.planes.mem().unmap(crate::memfd::IO_VA, n * PAGE);
+            done += n;
+        }
+        if result.is_ok() && prot != PROT_READ | PROT_WRITE {
+            let plane = self.planes.mem();
+            result = self.mem.protect_span(plane, va, pages * PAGE, prot);
+        }
+        if result.is_err() {
+            let plane = self.planes.mem();
+            let _ = self.mem.unmap_span(plane, va, pages * PAGE);
+        }
+        result
+    }
+
+    /// `MAP_SHARED|MAP_ANONYMOUS` as an object of its own (the
+    /// creation's reference is the mapping's). `ENOSYS` — no manager.
+    fn mmap_shared_anon(&mut self, addr: usize, len: usize, prot: i32, flags: i32) -> Result<usize, Errno> {
+        let pages = len.checked_next_multiple_of(PAGE).ok_or(Errno::InVal)? / PAGE;
+        let id = self.planes.task().memfd_create()?;
+        let placed = (|| {
+            self.planes.task().memfd_resize(id, (pages * PAGE) as u64)?;
+            let va = self.mem.choose_va(addr, flags, pages)?;
+            let before = self.mem.shm_ids();
+            if flags & MAP_FIXED != 0 {
+                let plane = self.planes.mem();
+                self.mem.unmap_span(plane, va, pages * PAGE)?;
+            }
+            let r = self.map_object_at(va, pages, prot, id, 0, false);
+            self.settle_shm(&before);
+            r.map(|()| va)
+        })();
+        if placed.is_err() {
+            let _ = self.planes.task().memfd_close(id);
+        }
+        placed
     }
 
     /// `msync(2)` — the C+ word: a span inside a live `MAP_SHARED`
@@ -3735,6 +3975,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let mut pipe_seen: BTreeMap<u64, usize> = BTreeMap::new();
         let mut pair_seen: BTreeMap<(u64, u64), usize> = BTreeMap::new();
         let mut net_seen: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut memfd_seen: BTreeMap<u64, usize> = BTreeMap::new();
         let mut pipes: BTreeMap<u64, crate::task::SharedPipe> = BTreeMap::new();
         for r in &birth.fds {
             if r.fd < 0 || r.fd >= crate::table::FD_MAX as i32 {
@@ -3765,6 +4006,19 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                             Err(rd) => self.table.install(fd, OpenFile::new(rd, fs::FS_KIND_FILE, r.flags))?,
                         }
                         pipe_seen.insert(r.handle, fd);
+                    }
+                }
+                crate::task::PLANE_MEMFD => {
+                    // A shared memory object (PM v14): srv-exec made it
+                    // ours (one reference: one description).
+                    match memfd_seen.get(&r.handle).copied() {
+                        Some(src) => self.table.alias(src, fd)?,
+                        None => {
+                            let file = OpenFile::new(crate::memfd::Memfd::new(r.handle), fs::FS_KIND_FILE, r.flags);
+                            file.cursor.set(r.cursor);
+                            self.table.install(fd, file)?;
+                            memfd_seen.insert(r.handle, fd);
+                        }
                     }
                 }
                 crate::task::PLANE_NET => {

@@ -170,6 +170,24 @@ impl TaskPlane for SharedTask {
     fn file_pass(&mut self, handle: u64) -> Result<(), Errno> {
         self.inner.borrow_mut().file_pass(handle)
     }
+    fn sock_pass(&mut self, handle: u64) -> Result<(), Errno> {
+        self.inner.borrow_mut().sock_pass(handle)
+    }
+    fn memfd_create(&mut self) -> Result<u64, Errno> {
+        self.inner.borrow_mut().memfd_create()
+    }
+    fn memfd_resize(&mut self, id: u64, size: u64) -> Result<(), Errno> {
+        self.inner.borrow_mut().memfd_resize(id, size)
+    }
+    fn memfd_size(&mut self, id: u64) -> Result<u64, Errno> {
+        self.inner.borrow_mut().memfd_size(id)
+    }
+    fn memfd_close(&mut self, id: u64) -> Result<(), Errno> {
+        self.inner.borrow_mut().memfd_close(id)
+    }
+    fn memfd_pass(&mut self, id: u64) -> Result<(), Errno> {
+        self.inner.borrow_mut().memfd_pass(id)
+    }
     fn spawn(&mut self, req: &SpawnRequest) -> Result<u64, Errno> {
         if self.refuse_spawn.get() {
             return Err(Errno::NoSys); // the plane refused: the rollback's own word
@@ -816,4 +834,35 @@ fn a_net_socket_rides_the_childs_map() {
     assert_eq!(st.st_ino, st6.st_ino, "one description");
     // No net plane in this child: the socket answers, the birth stood.
     assert!(child.state.write(5, b"x").is_err());
+}
+
+/// PM v14: a memfd is an object of the manager's: its size is the
+/// manager's, its description holds one reference (given back at the
+/// last close), a spawned child gets a `PLANE_MEMFD` row and the object
+/// passed; with no manager `memfd_create` refuses `ENOSYS`.
+#[test]
+fn a_memfd_rides_the_childs_map_and_counts_its_reference() {
+    use mimoza_libposix::task::PLANE_MEMFD;
+    let mut w = world();
+    assert_eq!(w.state.memfd_create(0), Err(Errno::NoSys));
+    w.task.borrow_mut().memfds = Some(Default::default());
+    let fd = w.state.memfd_create(0).unwrap();
+    let hidden = w.state.memfd_create(1).unwrap();
+    w.state.ftruncate(fd, 5000).unwrap();
+    let mut st = mimoza_libposix::stat::Stat::from_synth(0, 0, 0, 0);
+    w.state.fstat(fd, &mut st).unwrap();
+    assert_eq!((st.st_size, st.st_mode & 0o170000), (5000, 0o100000));
+    assert_eq!(w.state.lseek(fd, 0, 2).unwrap(), 5000, "SEEK_END is the object's size");
+    let dup = w.state.dup(fd).unwrap();
+    spawn(&mut w);
+    let req = w.task.borrow().last_request.clone().unwrap();
+    let rows: Vec<_> = req.fd_map.iter().filter(|r| r.plane == PLANE_MEMFD).collect();
+    assert_eq!(rows.len(), 2, "fd and its dup; the close-on-exec one stays: {:?}", req.fd_map);
+    assert_eq!(w.task.borrow().memfd_passes, [1], "one object, passed once");
+    // The description's reference goes at the last close only.
+    w.state.close(fd).unwrap();
+    assert_eq!(w.task.borrow().memfds.as_ref().unwrap()[&1].1, 1);
+    w.state.close(dup).unwrap();
+    assert_eq!(w.task.borrow().memfds.as_ref().unwrap()[&1].1, 0);
+    let _ = hidden;
 }

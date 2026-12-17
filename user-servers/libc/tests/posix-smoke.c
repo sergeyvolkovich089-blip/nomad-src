@@ -844,6 +844,17 @@ static int child_mode(const char *mode, int argc, char **argv) {
     }
     return send(3, b, 4, 0) == 4 ? 79 : 65;
   }
+  if (strcmp(mode, "memfdkid") == 0) { /* PM v14: a shared memory object at fd 3 */
+    char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, 3, 0);
+    if (m == MAP_FAILED) {
+      fprintf(stderr, "memfdkid mmap e=%d\n", errno);
+      return 67;
+    }
+    if (memcmp(m, "hello", 5) != 0)
+      return 68;
+    memcpy(m + 100, "kid", 3);
+    return 81;
+  }
   if (strcmp(mode, "pipequit") == 0) /* B.3: holds stdin (a pipe) and leaves */
     return 71;
   if (strcmp(mode, "spinstop") == 0) /* a thread spins through a stop */
@@ -1325,6 +1336,114 @@ static int check_socketpair(void) {
     printf("posix-smoke: socketpair fork st=%d w=%zd e=%d\n", st, w, errno);
   else
     puts("posix-smoke: socketpair ok");
+  return bad;
+}
+
+/* PM v14: shared memory — anonymous shared memory stays shared across
+ * fork; a memfd reads, writes, grows, is mapped by a spawned child, a
+ * private mapping is a copy, and a mapping outlives close(fd) and the
+ * parent's own unmapping. */
+static int check_memfd(void) {
+  int bad = 0, st = 0;
+  volatile char *a = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(a != MAP_FAILED);
+  if (bad)
+    return bad;
+  a[0] = 1;
+  pid_t kid = fork();
+  if (kid == 0) {
+    a[0] = 42;
+    _exit(80);
+  }
+  CHECK(kid > 0 && waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 80);
+  CHECK(a[0] == 42);
+  CHECK(munmap((void *)a, 4096) == 0);
+  if (bad) {
+    printf("posix-smoke: memfd fork shared a=%d st=%d\n", a[0], st);
+    return bad;
+  }
+
+  int fd = memfd_create("smoke", MFD_CLOEXEC);
+  CHECK(fd >= 0);
+  if (bad)
+    return bad;
+  char buf[16];
+  CHECK(ftruncate(fd, 8192) == 0);
+  CHECK(write(fd, "hello", 5) == 5);
+  CHECK(lseek(fd, 0, SEEK_SET) == 0 && read(fd, buf, 5) == 5 && memcmp(buf, "hello", 5) == 0);
+  struct stat sb;
+  CHECK(fstat(fd, &sb) == 0 && sb.st_size == 8192);
+  char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(m != MAP_FAILED);
+  if (bad)
+    return bad;
+  CHECK(memcmp(m, "hello", 5) == 0 && m[6000] == 0);
+  m[4096] = 'Z';
+  CHECK(lseek(fd, 4096, SEEK_SET) == 4096 && read(fd, buf, 1) == 1 && buf[0] == 'Z');
+
+  /* A spawned child maps it (fd 3) and writes. */
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, fd, 3);
+  char *argv[] = {"posix-smoke", 0};
+  char *env[] = {"POSIX_SMOKE_CHILD=memfdkid", 0};
+  kid = -1;
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", &fa, 0, argv, env) == 0);
+  posix_spawn_file_actions_destroy(&fa);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 81);
+  CHECK(memcmp(m + 100, "kid", 3) == 0);
+
+  /* Grown while mapped; the larger size maps. */
+  CHECK(ftruncate(fd, 3 * 4096) == 0);
+  char *m3 = mmap(0, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(m3 != MAP_FAILED);
+  if (m3 != MAP_FAILED) {
+    CHECK(m3[8192 + 50] == 0 && memcmp(m3 + 100, "kid", 3) == 0);
+    m3[8192] = 'G';
+    CHECK(lseek(fd, 8192, SEEK_SET) == 8192 && read(fd, buf, 1) == 1 && buf[0] == 'G');
+    CHECK(munmap(m3, 3 * 4096) == 0);
+  }
+
+  /* Shrink then grow: the bytes past the shrink read zero again. */
+  CHECK(lseek(fd, 9000, SEEK_SET) == 9000 && write(fd, "A", 1) == 1);
+  CHECK(ftruncate(fd, 8192) == 0 && ftruncate(fd, 3 * 4096) == 0);
+  CHECK(lseek(fd, 9000, SEEK_SET) == 9000 && read(fd, buf, 1) == 1 && buf[0] == 0);
+  /* A mapping longer than the object: the tail is reserved, unmapping
+   * all of it works. */
+  char *big = mmap(0, 8 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(big != MAP_FAILED);
+  if (big != MAP_FAILED) {
+    CHECK(memcmp(big + 100, "kid", 3) == 0);
+    CHECK(munmap(big, 8 * 4096) == 0);
+  }
+
+  /* A private mapping is a copy. */
+  char *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+  CHECK(p != MAP_FAILED);
+  if (p != MAP_FAILED) {
+    CHECK(memcmp(p, "hello", 5) == 0);
+    p[0] = 'X';
+    CHECK(m[0] == 'h');
+    CHECK(munmap(p, 4096) == 0);
+  }
+
+  /* The mapping outlives the descriptor, and a fork child's copy of it
+   * outlives the parent's. */
+  CHECK(close(fd) == 0);
+  m[1] = 'E';
+  kid = fork();
+  if (kid == 0) {
+    struct timespec w = {0, 100000000};
+    nanosleep(&w, 0);
+    _exit(m[1] == 'E' && m[4096] == 'Z' ? 82 : 69);
+  }
+  CHECK(kid > 0);
+  CHECK(munmap(m, 8192) == 0);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 82);
+  if (bad)
+    printf("posix-smoke: memfd st=%d\n", st);
+  else
+    puts("posix-smoke: memfd ok");
   return bad;
 }
 
@@ -1956,6 +2075,7 @@ int main(int argc, char **argv) {
   failures += check_child_launch();
   failures += check_socketpair();
   failures += check_net_socket();
+  failures += check_memfd();
   failures += check_exec();
   failures += check_groups();
   failures += check_thread_stack();

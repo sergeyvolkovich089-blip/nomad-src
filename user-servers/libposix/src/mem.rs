@@ -638,6 +638,10 @@ pub struct Region {
     /// PLAN 5.4: the span is a kernel reserve (`MAP_NORESERVE`) — its
     /// pages commit on first touch, the kernel's ledger, not `live`.
     pub reserved: bool,
+    /// PM v14: a shared mapping of object `id`, its page `first` at
+    /// the region's base (srv-exec mapped the pages; a fork child maps
+    /// them again, [`MemCore::shared_spans`]).
+    pub shm: Option<(u64, u64)>,
 }
 
 impl Region {
@@ -834,6 +838,7 @@ impl MemCore {
                                 anonymous: r.anonymous,
                                 live: PageRuns::span(s, p),
                                 reserved: false,
+                                shm: r.shm.map(|(id, first)| (id, first + ((s - base) / PAGE) as u64)),
                             },
                         ));
                     }
@@ -894,6 +899,47 @@ impl MemCore {
         Err(Errno::NoMem)
     }
 
+    /// PM v14: registers `[va, va+pages)` as a shared mapping of object
+    /// `id` from its page `first`; the pages are already mapped (by
+    /// srv-exec).
+    pub fn register_shared(&mut self, va: usize, pages: usize, live: usize, prot: i32, id: u64, first: u64) -> Result<(), Errno> {
+        let len = pages.checked_mul(PAGE).ok_or(Errno::InVal)?;
+        let end = va.checked_add(len).ok_or(Errno::InVal)?;
+        if va % PAGE != 0 || pages == 0 || self.hits_brk(va, len) || !self.overlapping(va, end).is_empty() {
+            return Err(Errno::AddrInUse);
+        }
+        self.regions.insert(
+            va,
+            Region {
+                pages,
+                prot,
+                anonymous: false,
+                live: if live == 0 { PageRuns::new() } else { PageRuns::span(va, live) },
+                reserved: false,
+                shm: Some((id, first)),
+            },
+        );
+        Ok(())
+    }
+
+    /// The objects this process maps (each once).
+    pub fn shm_ids(&self) -> alloc::collections::BTreeSet<u64> {
+        self.regions.values().filter_map(|r| r.shm.map(|s| s.0)).collect()
+    }
+
+    /// Every live span of a shared mapping: `(id, first page, va, pages,
+    /// prot)` — what a fork child maps again.
+    pub fn shared_spans(&self) -> Vec<(u64, u64, usize, usize, i32)> {
+        let mut out = Vec::new();
+        for (&base, r) in &self.regions {
+            let Some((id, first)) = r.shm else { continue };
+            for (s, p) in r.live_spans() {
+                out.push((id, first + ((s - base) / PAGE) as u64, s, p, r.prot));
+            }
+        }
+        out
+    }
+
     /// The mapping word: one `MEM_ANON` over `[va, va+pages)`, the
     /// region registered with its `prot` word. `PROT_NONE`'s guard
     /// registers the region with no live pages at all (the pages stay
@@ -924,7 +970,7 @@ impl MemCore {
             plane.anon(va, len, rights)?;
             PageRuns::span(va, pages)
         };
-        self.regions.insert(va, Region { pages, prot, anonymous, live, reserved: false });
+        self.regions.insert(va, Region { pages, prot, anonymous, live, reserved: false, shm: None });
         Ok(())
     }
 
@@ -953,7 +999,7 @@ impl MemCore {
         plane.reserve(va, len, rights)?;
         self.regions.insert(
             va,
-            Region { pages, prot, anonymous: true, live: PageRuns::new(), reserved: true },
+            Region { pages, prot, anonymous: true, live: PageRuns::new(), reserved: true, shm: None },
         );
         Ok(())
     }
@@ -981,6 +1027,7 @@ impl MemCore {
                             anonymous: true,
                             live: PageRuns::new(),
                             reserved: true,
+                            shm: None,
                         },
                     );
                 }

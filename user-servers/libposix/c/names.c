@@ -31,6 +31,7 @@
 int posix_errno(void);
 void *posix_mmap(uintptr_t addr, size_t len, int prot, int flags, int fd, size_t offset);
 int posix_munmap(uintptr_t addr, size_t len);
+int posix_memfd_create(unsigned int flags);
 int posix_mprotect(uintptr_t addr, size_t len, int prot);
 int posix_msync(uintptr_t addr, size_t len, int flags);
 int posix_open(const char *path, int flags);
@@ -279,6 +280,8 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset) {
 }
 
 int munmap(void *addr, size_t len) { CHECK(posix_munmap((uintptr_t)addr, len)); }
+/* The name is only a label on Linux (/proc/self/fd); nomad keeps none. */
+int memfd_create(const char *name, unsigned int flags) { (void)name; return posix_memfd_create(flags); }
 int mprotect(void *addr, size_t len, int prot) { CHECK(posix_mprotect((uintptr_t)addr, len, prot)); }
 int msync(void *addr, size_t len, int flags) { CHECK(posix_msync((uintptr_t)addr, len, flags)); }
 

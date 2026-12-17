@@ -171,8 +171,9 @@
 /// v10 (2026-12-16, ROADMAP B.4 process model C): process groups and
 /// sessions, control events for every program, the launch attributes.
 /// v11: pipes the manager owns. v12 (2026-12-17): `FILE_PASS`.
-/// v13: `SOCK_PASS` — net sockets handed to the child.
-pub const PM_VERSION: u64 = 13;
+/// v13: `SOCK_PASS` — net sockets handed to the child. v14: shared
+/// memory objects (`MEMFD_*`).
+pub const PM_VERSION: u64 = 14;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -366,6 +367,70 @@ pub const PM_FILE_PASSES_MAX: usize = 64;
 pub const PM_OP_SOCK_PASS: u64 = 32;
 /// Sockets one launch hands on at most ([`PM_OP_SOCK_PASS`]).
 pub const PM_SOCK_PASSES_MAX: usize = 64;
+
+// -- v14: shared memory objects (memfd) --------------------------------
+//
+// The manager owns each object's frames (allocated from the pool of the
+// app that grows it, so the memory is billed to it) and the list of
+// processes holding it. A process holds an object by references it
+// counts itself: one per open description, and one while it has any
+// mapping of it. The object is freed when no process holds a reference
+// (freeing earlier would unmap it under a holder). The manager maps
+// the frames into the caller's space itself; the app never holds them.
+
+/// `MEMFD_CREATE` (v14): a new empty object; the caller holds one
+/// reference. Answers the id.
+pub const PM_OP_MEMFD_CREATE: u64 = 33;
+/// `MEMFD_RESIZE`: `arg` the id, `arg2` the size in bytes. Growing adds
+/// frames from the caller's pool (contents stay, new bytes are zero);
+/// shrinking keeps the frames (the pages past the end are not mapped
+/// again). Answers nothing.
+pub const PM_OP_MEMFD_RESIZE: u64 = 34;
+/// `MEMFD_SIZE`: `arg` the id. Answers the size in bytes.
+pub const PM_OP_MEMFD_SIZE: u64 = 35;
+/// `MEMFD_MAP`: maps pages of the object into the caller's space;
+/// the words are [`memfd_map_words`]. Pages past the object's size are
+/// left unmapped. With [`PM_MEMFD_MAP_REF`] the caller takes one more
+/// reference (its first mapping of the object).
+pub const PM_OP_MEMFD_MAP: u64 = 36;
+/// `MEMFD_CLOSE`: `arg` the id; the caller drops one reference.
+pub const PM_OP_MEMFD_CLOSE: u64 = 37;
+/// `MEMFD_PASS`: `arg` the id; the caller's next launch hands the child
+/// the object (one reference), a respawn keeps it (every object not
+/// passed is let go). `fork` needs no pass: the child holds what the
+/// parent holds, with the same references.
+pub const PM_OP_MEMFD_PASS: u64 = 38;
+/// Objects the manager keeps at most.
+pub const PM_MEMFDS_MAX: usize = 1024;
+/// Objects one app holds at most.
+pub const PM_MEMFDS_PER_APP: usize = 64;
+/// Objects one launch hands on at most.
+pub const PM_MEMFD_PASSES_MAX: usize = 16;
+/// The largest object, in pages (256 MiB).
+pub const PM_MEMFD_MAX_PAGES: u64 = 1 << 16;
+/// Frames (each an owned capability of the manager's) one object, one
+/// app and the manager hold at most: the manager's capability table
+/// must never be an app's to fill.
+pub const PM_MEMFD_FRAMES_PER_OBJECT: usize = 1024;
+pub const PM_MEMFD_FRAMES_PER_APP: usize = 2048;
+pub const PM_MEMFD_FRAMES_MAX: usize = 8192;
+/// `MEMFD_MAP`'s prot bits.
+pub const PM_MEMFD_MAP_READ: u64 = 1;
+pub const PM_MEMFD_MAP_WRITE: u64 = 2;
+/// `MEMFD_MAP`: the caller takes a reference.
+pub const PM_MEMFD_MAP_REF: u64 = 4;
+
+/// `MEMFD_MAP`'s two words: `arg` = id (24 bits) | flags (3 bits) << 24
+/// | first page << 27; `arg2` = page-aligned VA | page count << 47 >> 12
+/// (the count rides the VA's free bits: 47-bit VA, 29-bit count).
+pub const fn memfd_map_words(id: u64, flags: u64, first: u64, va: u64, pages: u64) -> (u64, u64) {
+    (id & 0xFF_FFFF | (flags & 7) << 24 | first << 27, (va >> 12) | pages << 35)
+}
+
+/// [`memfd_map_words`] read back: `(id, flags, first, va, pages)`.
+pub const fn memfd_map_unpack(arg: u64, arg2: u64) -> (u64, u64, u64, u64, u64) {
+    (arg & 0xFF_FFFF, arg >> 24 & 7, arg >> 27, (arg2 & ((1 << 35) - 1)) << 12, arg2 >> 35)
+}
 
 /// A pipe's read end ([`PM_OP_PIPE_CLOSE`], [`PM_OP_PIPE_PASS`]).
 pub const PM_PIPE_READ: u64 = 1;
@@ -920,7 +985,9 @@ impl Request {
             PM_OP_INFO | PM_OP_NARROW => [self.opcode, self.tag, self.arg, self.arg2],
             PM_OP_LAUNCH_ATTR | PM_OP_RUNTIME | PM_OP_SETPGID | PM_OP_SETSID | PM_OP_GETPGID | PM_OP_STOPPED
             | PM_OP_PIPE_CREATE | PM_OP_PIPE_CAPS | PM_OP_PIPE_CLOSE | PM_OP_PIPE_PASS
-            | PM_OP_FORK | PM_OP_GETPPID | PM_OP_FORK_STATUS | PM_OP_FILE_PASS | PM_OP_SOCK_PASS => {
+            | PM_OP_FORK | PM_OP_GETPPID | PM_OP_FORK_STATUS | PM_OP_FILE_PASS | PM_OP_SOCK_PASS
+            | PM_OP_MEMFD_CREATE | PM_OP_MEMFD_RESIZE | PM_OP_MEMFD_SIZE | PM_OP_MEMFD_MAP
+            | PM_OP_MEMFD_CLOSE | PM_OP_MEMFD_PASS => {
                 [self.opcode, self.tag, self.arg, self.arg2]
             }
             PM_OP_KILL | PM_OP_STATUS | PM_OP_RESPAWN | PM_OP_AUTHORIZE | PM_OP_UNWATCH | PM_OP_LIST => {
@@ -986,6 +1053,12 @@ impl Request {
                 | PM_OP_FORK_STATUS
                 | PM_OP_FILE_PASS
                 | PM_OP_SOCK_PASS
+                | PM_OP_MEMFD_CREATE
+                | PM_OP_MEMFD_RESIZE
+                | PM_OP_MEMFD_SIZE
+                | PM_OP_MEMFD_MAP
+                | PM_OP_MEMFD_CLOSE
+                | PM_OP_MEMFD_PASS
         )
     }
 }
@@ -1150,7 +1223,9 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 2048);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 13, "sockets handed to the child");
+        assert_eq!(PM_VERSION, 14, "shared memory objects");
+        let (a, b) = memfd_map_words(0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000);
+        assert_eq!(memfd_map_unpack(a, b), (0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000));
         assert_eq!(PM_OP_SOCK_PASS, 32, "31 is kept for the plugin gate");
         assert_eq!(PM_PID_FIRST, 0x1000, "the manager's first pid");
         assert_eq!(PM_PID_MAX, 0x7FFF_FFFF, "the wrap word (C's pid_t)");

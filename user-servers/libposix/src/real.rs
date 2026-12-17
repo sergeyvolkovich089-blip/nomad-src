@@ -2252,6 +2252,17 @@ impl RealTask {
 
 impl RealTask {
     /// One plain manager call; `Ok` — the reply's `word0`.
+    /// A v14 object word: an older manager (or none) answers `ENOSYS`.
+    fn memfd_word(&mut self, op: u64, arg: u64, arg2: u64) -> Result<u64, Errno> {
+        let pm = self.pm.as_mut().ok_or(Errno::NoSys)?;
+        let reply = pm.call(op, arg, arg2, [CapHandle(VOID_CAP as usize); 4])?;
+        if reply.status == permabi::PM_E_BAD_OPCODE || reply.status == permabi::PM_E_NO_SERVICE {
+            return Err(Errno::NoSys);
+        }
+        pm_errno(reply.status)?;
+        Ok(reply.word0)
+    }
+
     fn pm_word(&mut self, op: u64, arg: u64, arg2: u64) -> Result<u64, Errno> {
         let Some(pm) = self.pm.as_mut() else {
             return Err(Errno::NoSys);
@@ -2463,6 +2474,31 @@ impl crate::task::TaskPlane for RealTask {
 
     fn file_pass(&mut self, handle: u64) -> Result<(), Errno> {
         self.pm_word(permabi::PM_OP_FILE_PASS, handle, 0).map(|_| ())
+    }
+
+    fn memfd_create(&mut self) -> Result<u64, Errno> {
+        self.memfd_word(permabi::PM_OP_MEMFD_CREATE, 0, 0)
+    }
+
+    fn memfd_resize(&mut self, id: u64, size: u64) -> Result<(), Errno> {
+        self.memfd_word(permabi::PM_OP_MEMFD_RESIZE, id, size).map(|_| ())
+    }
+
+    fn memfd_size(&mut self, id: u64) -> Result<u64, Errno> {
+        self.memfd_word(permabi::PM_OP_MEMFD_SIZE, id, 0)
+    }
+
+    fn memfd_map(&mut self, id: u64, flags: u64, first: u64, va: usize, pages: u64) -> Result<(), Errno> {
+        let (a, b) = permabi::memfd_map_words(id, flags, first, va as u64, pages);
+        self.memfd_word(permabi::PM_OP_MEMFD_MAP, a, b).map(|_| ())
+    }
+
+    fn memfd_close(&mut self, id: u64) -> Result<(), Errno> {
+        self.memfd_word(permabi::PM_OP_MEMFD_CLOSE, id, 0).map(|_| ())
+    }
+
+    fn memfd_pass(&mut self, id: u64) -> Result<(), Errno> {
+        self.memfd_word(permabi::PM_OP_MEMFD_PASS, id, 0).map(|_| ())
     }
 
     fn sock_pass(&mut self, handle: u64) -> Result<(), Errno> {
@@ -4642,6 +4678,12 @@ pub mod c {
         }
     }
 
+    /// `memfd_create(2)` (PM v14).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_memfd_create(flags: u32) -> i32 {
+        call(|st| st.memfd_create(flags)).unwrap_or(-1)
+    }
+
     /// `socketpair(2)`: `AF_UNIX`, `SOCK_STREAM` (over two pipe rings).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_socketpair(domain: i32, ty: i32, proto: i32, fds: *mut i32) -> i32 {
@@ -6189,6 +6231,7 @@ pub mod c {
         st.reconnect_after_fork(vfs, planes, console);
         pipes::reset_after_fork();
         st.rebind_fork_pipes()?;
+        st.rebind_fork_memfds()?;
         arm_thread_upcall(MAIN_UPCALL_STACK.0.get() as usize, 65536);
         st.planes_mut().task.pm_word(permabi::PM_OP_RUNTIME, permabi::PM_RUNTIME_POSIX, 0)?;
         Ok(())

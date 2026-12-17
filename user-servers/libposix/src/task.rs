@@ -208,6 +208,9 @@ pub const PLANE_SOCKPAIR: u8 = 6;
 /// the socket's state bits, `cursor` its ports and peer
 /// ([`crate::netsock::Socket::inherit_cursor`]).
 pub const PLANE_NET: u8 = 7;
+/// A shared memory object (PM v14): `handle` srv-exec's id, `cursor`
+/// the description's position.
+pub const PLANE_MEMFD: u8 = 8;
 
 /// What a process holds of a shared pipe: the manager's pipe id, the
 /// references it gave (frame, DATA, ROOM) and where the frame is mapped.
@@ -628,13 +631,28 @@ pub fn compile_fd_map(
     extra: &[FdRow],
     actions: &[SpawnAction],
 ) -> Result<Vec<FdRow>, Errno> {
+    compile_fd_map_with(view, &[], extra, actions)
+}
+
+/// [`compile_fd_map`] with the close-on-exec rows: POSIX runs the file
+/// actions before the exec, so a close-on-exec descriptor is a `Dup`
+/// source (its copy is not close-on-exec) but never reaches the child
+/// itself.
+pub fn compile_fd_map_with(
+    view: &[FdRow],
+    cloexec: &[FdRow],
+    extra: &[FdRow],
+    actions: &[SpawnAction],
+) -> Result<Vec<FdRow>, Errno> {
     let mut map: BTreeMap<i32, FdRow> = view.iter().map(|r| (r.fd, *r)).collect();
+    let mut hidden: BTreeMap<i32, FdRow> = cloexec.iter().map(|r| (r.fd, *r)).collect();
     let mut extras = extra.iter();
     for a in actions {
         match *a {
             SpawnAction::Dup { fd, new } => {
-                let mut row = *map.get(&fd).ok_or(Errno::BadF)?;
+                let mut row = *map.get(&fd).or(hidden.get(&fd)).ok_or(Errno::BadF)?;
                 row.fd = new;
+                hidden.remove(&new);
                 map.insert(new, row);
             }
             SpawnAction::Open { fd, .. } => {
@@ -646,6 +664,7 @@ pub fn compile_fd_map(
             }
             SpawnAction::Close { fd } => {
                 map.remove(&fd);
+                hidden.remove(&fd);
             }
         }
     }
@@ -914,6 +933,38 @@ pub trait TaskPlane {
         Err(Errno::NoSys)
     }
 
+    /// PM v14 `MEMFD_CREATE`: a new empty object, held once; its id.
+    fn memfd_create(&mut self) -> Result<u64, Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// `MEMFD_RESIZE`.
+    fn memfd_resize(&mut self, _id: u64, _size: u64) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// `MEMFD_SIZE`.
+    fn memfd_size(&mut self, _id: u64) -> Result<u64, Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// `MEMFD_MAP`: `pages` pages from page `first` at `va` in this
+    /// process (`flags`: permabi's `PM_MEMFD_MAP_*`).
+    fn memfd_map(&mut self, _id: u64, _flags: u64, _first: u64, _va: usize, _pages: u64) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// `MEMFD_CLOSE`: one reference less.
+    fn memfd_close(&mut self, _id: u64) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
+
+    /// `MEMFD_PASS`: the next launch hands the object on. `ENOSYS` — no
+    /// manager to do it: the row stays behind.
+    fn memfd_pass(&mut self, _id: u64) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
+
     /// One wake word onto a pipe channel.
     fn pipe_ring(&mut self, _channel: u64) {}
 
@@ -956,6 +1007,11 @@ pub struct FakeTaskPlane {
     pub files_on: bool,
     /// The manager hands sockets on (PM v13).
     pub socks_on: bool,
+    /// The manager keeps shared memory objects (PM v14): id → (size,
+    /// this process's references).
+    pub memfds: Option<BTreeMap<u64, (u64, u64)>>,
+    /// The objects the launches asked to hand on.
+    pub memfd_passes: Vec<u64>,
     /// The socket passes the launches asked for.
     pub sock_passes: Vec<u64>,
     /// The `FILE_PASS` ledger.
@@ -991,6 +1047,8 @@ impl FakeTaskPlane {
             passes: Vec::new(),
             files_on: false,
             socks_on: false,
+            memfds: None,
+            memfd_passes: Vec::new(),
             sock_passes: Vec::new(),
             file_passes: Vec::new(),
         }
@@ -1034,6 +1092,39 @@ impl TaskPlane for FakeTaskPlane {
     fn pipe_pass(&mut self, id: u64, ends: u64) -> Result<(), Errno> {
         self.passes.push((id, ends));
         self.pipe_counts(id);
+        Ok(())
+    }
+
+    fn memfd_create(&mut self) -> Result<u64, Errno> {
+        let objs = self.memfds.as_mut().ok_or(Errno::NoSys)?;
+        let id = objs.keys().last().map_or(1, |k| k + 1);
+        objs.insert(id, (0, 1));
+        Ok(id)
+    }
+
+    fn memfd_resize(&mut self, id: u64, size: u64) -> Result<(), Errno> {
+        let objs = self.memfds.as_mut().ok_or(Errno::NoSys)?;
+        objs.get_mut(&id).filter(|o| o.1 > 0).ok_or(Errno::Perm)?.0 = size;
+        Ok(())
+    }
+
+    fn memfd_size(&mut self, id: u64) -> Result<u64, Errno> {
+        let objs = self.memfds.as_mut().ok_or(Errno::NoSys)?;
+        objs.get(&id).filter(|o| o.1 > 0).map(|o| o.0).ok_or(Errno::Perm)
+    }
+
+    fn memfd_close(&mut self, id: u64) -> Result<(), Errno> {
+        let objs = self.memfds.as_mut().ok_or(Errno::NoSys)?;
+        let o = objs.get_mut(&id).filter(|o| o.1 > 0).ok_or(Errno::Perm)?;
+        o.1 -= 1;
+        Ok(())
+    }
+
+    fn memfd_pass(&mut self, id: u64) -> Result<(), Errno> {
+        if self.memfds.is_none() {
+            return Err(Errno::NoSys);
+        }
+        self.memfd_passes.push(id);
         Ok(())
     }
 
@@ -1331,6 +1422,15 @@ mod tests {
                 &[],
                 &[SpawnAction::Dup { fd: 9, new: 8 }]
             ),
+            Err(Errno::BadF)
+        );
+        // A close-on-exec descriptor is a Dup source, never a row itself.
+        let hidden = [FdRow { fd: 9, handle: 99, flags: 2, kind: 0, plane: PLANE_MEMFD, cursor: 0 }];
+        let map = compile_fd_map_with(&view, &hidden, &[], &[SpawnAction::Dup { fd: 9, new: 3 }]).unwrap();
+        assert!(map.iter().any(|r| r.fd == 3 && r.handle == 99));
+        assert!(map.iter().all(|r| r.fd != 9));
+        assert_eq!(
+            compile_fd_map_with(&view, &hidden, &[], &[SpawnAction::Close { fd: 9 }, SpawnAction::Dup { fd: 9, new: 3 }]),
             Err(Errno::BadF)
         );
         // An Open without its resolved row: the wiring lie refuses.

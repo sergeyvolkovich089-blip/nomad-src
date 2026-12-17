@@ -162,6 +162,9 @@ pub struct LaunchAttrs {
     /// v13 `SOCK_PASS`: SRV.Net sockets of the caller the child gets.
     pub socks: [u64; permabi::PM_SOCK_PASSES_MAX],
     pub nsocks: usize,
+    /// v14 `MEMFD_PASS`: shared memory objects the child holds too.
+    pub memfds: [u64; permabi::PM_MEMFD_PASSES_MAX],
+    pub nmemfds: usize,
 }
 
 /// The most pipes one launch hands on (each takes three grants).
@@ -172,7 +175,13 @@ impl LaunchAttrs {
         signals: None, pgroup: None, setsid: false, passes: [0; PASSES_MAX], npasses: 0,
         files: [0; permabi::PM_FILE_PASSES_MAX], nfiles: 0,
         socks: [0; permabi::PM_SOCK_PASSES_MAX], nsocks: 0,
+        memfds: [0; permabi::PM_MEMFD_PASSES_MAX], nmemfds: 0,
     };
+
+    /// The shared memory objects the child gets.
+    pub fn memfds(&self) -> &[u64] {
+        &self.memfds[..self.nmemfds]
+    }
 
     /// The sockets the child gets.
     pub fn socks(&self) -> &[u64] {
@@ -321,6 +330,23 @@ impl ArgvStore {
         true
     }
 
+    /// `MEMFD_PASS`: the next launch of `brand` hands on object `id`
+    /// (the caller holds it — checked by the dispatcher).
+    pub fn pass_memfd(&mut self, brand: u64, id: u64) -> bool {
+        if !self.claim(brand) {
+            return false;
+        }
+        if self.attrs.memfds().contains(&id) {
+            return true;
+        }
+        if self.attrs.nmemfds == permabi::PM_MEMFD_PASSES_MAX {
+            return false;
+        }
+        self.attrs.memfds[self.attrs.nmemfds] = id;
+        self.attrs.nmemfds += 1;
+        true
+    }
+
     /// The store is `brand`'s: empty, or already its own.
     fn claim(&mut self, brand: u64) -> bool {
         if self.len == 0 && self.displace.is_none() && self.withhold == 0 && self.attrs == LaunchAttrs::NONE {
@@ -391,6 +417,8 @@ pub struct Perm<'a> {
     pub gate: &'a dyn permgate::GateOracle,
     /// v11: the pipes the manager owns.
     pub pipes: &'a mut crate::pipes::Pipes,
+    /// v14: the shared memory objects the manager owns.
+    pub memfds: &'a mut crate::memfds::Memfds,
 }
 
 /// The v11 pipe requests: only a living app (it holds ends under its pid).
@@ -421,6 +449,59 @@ fn pipe_op<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: &Request, bra
         permabi::PM_OP_PIPE_CREATE => state.pipes.create(ps, me.pid, me.proc_cap),
         permabi::PM_OP_PIPE_CAPS => state.pipes.caps(ps, me.pid, me.proc_cap, req.arg),
         _ => state.pipes.close(ps, me.pid, req.arg, req.arg2).map(|()| (0, 0)),
+    };
+    match done {
+        Ok((w0, w1)) => Reply::status(req.tag, w0, w1),
+        Err(r) => refusal(r),
+    }
+}
+
+/// The v14 object words: the caller is a living app.
+fn memfd_op<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: &Request, brand: u64) -> Reply {
+    use crate::memfds::MemfdRefusal;
+    let Some(me) = caller_row(state.registry, brand).filter(|a| a.exit.is_none()) else {
+        return Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY);
+    };
+    let refusal = |r: MemfdRefusal| match r {
+        MemfdRefusal::Full => Reply::err(req.tag, PM_E_TABLE_FULL),
+        MemfdRefusal::NotHeld => Reply::err_detail(req.tag, permabi::PM_E_NO_AUTHORITY, req.arg),
+        MemfdRefusal::Args => Reply::err(req.tag, PM_E_ARGS),
+        MemfdRefusal::Kernel(d) => Reply::err_detail(req.tag, permabi::PM_E_RESOURCES, d),
+    };
+    let done = match req.opcode {
+        permabi::PM_OP_MEMFD_CREATE => state.memfds.create(me.pid).map(|id| (id, 0)),
+        permabi::PM_OP_MEMFD_SIZE => state.memfds.size(me.pid, req.arg).map(|n| (n, 0)),
+        permabi::PM_OP_MEMFD_PASS => {
+            if !state.memfds.holds(me.pid, req.arg) {
+                Err(MemfdRefusal::NotHeld)
+            } else if state.pending.pass_memfd(brand, req.arg) {
+                Ok((0, 0))
+            } else {
+                Err(MemfdRefusal::Args)
+            }
+        }
+        op => {
+            let Some(ms) = seam.memfd_seam() else {
+                return Reply::err(req.tag, permabi::PM_E_NO_SERVICE);
+            };
+            match op {
+                permabi::PM_OP_MEMFD_RESIZE if me.app_pool == 0 => Err(MemfdRefusal::Args),
+                permabi::PM_OP_MEMFD_RESIZE => {
+                    state.memfds.resize(ms, me.pid, me.app_pool, req.arg, req.arg2).map(|()| (0, 0))
+                }
+                permabi::PM_OP_MEMFD_MAP => {
+                    let (id, flags, first, va, pages) = permabi::memfd_map_unpack(req.arg, req.arg2);
+                    if flags & permabi::PM_MEMFD_MAP_READ == 0 {
+                        Err(MemfdRefusal::Args)
+                    } else {
+                        let write = flags & permabi::PM_MEMFD_MAP_WRITE != 0;
+                        let take = flags & permabi::PM_MEMFD_MAP_REF != 0;
+                        state.memfds.map(ms, me.pid, me.proc_cap, id, first, pages, va, write, take).map(|()| (0, 0))
+                    }
+                }
+                _ => state.memfds.close(ms, me.pid, req.arg).map(|()| (0, 0)),
+            }
+        }
     };
     match done {
         Ok((w0, w1)) => Reply::status(req.tag, w0, w1),
@@ -467,6 +548,9 @@ fn end_row<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, word: u6
     orphan_sweep(state, seam, &app);
     if let Some(ps) = seam.pipe_seam() {
         state.pipes.on_death(ps, app.pid);
+    }
+    if let Some(ms) = seam.memfd_seam() {
+        state.memfds.on_death(ms, app.pid);
     }
     net_drop(state.authority.net_door, seam, &app);
     Ok(())
@@ -802,6 +886,9 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     state.pipes.adopt(ps, pid, id, ends);
                 }
             }
+            // v14: the child holds the parent's objects (its descriptions
+            // and mappings are copies; it maps them again itself).
+            state.memfds.fork(parent.pid, pid);
             Reply::status(req.tag, pid, child.granted_mask)
         }
 
@@ -928,6 +1015,18 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     // "has exec'd" — the launcher sets its group through
                     // the attributes, not `setpgid`.
                     launched.app.execd = true;
+                    // v14: the objects handed on (an execve keeps only them).
+                    if old_row.is_some() {
+                        if let Some(ms) = seam.memfd_seam() {
+                            state.memfds.on_exec(ms, pid, attrs.memfds());
+                        }
+                    } else {
+                        for &id in attrs.memfds() {
+                            if state.memfds.holds(brand, id) {
+                                state.memfds.adopt(pid, id);
+                            }
+                        }
+                    }
                     if let Some(ps) = seam.pipe_seam() {
                         if old_row.is_some() {
                             // execve: the same pid keeps what it handed on.
@@ -1142,6 +1241,10 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             } else {
                 Reply::err_detail(req.tag, PM_E_ARGS, req.arg)
             }
+        }
+        permabi::PM_OP_MEMFD_CREATE | permabi::PM_OP_MEMFD_RESIZE | permabi::PM_OP_MEMFD_SIZE
+        | permabi::PM_OP_MEMFD_MAP | permabi::PM_OP_MEMFD_CLOSE | permabi::PM_OP_MEMFD_PASS => {
+            memfd_op(state, seam, &req, brand)
         }
         permabi::PM_OP_SOCK_PASS => {
             let me = caller_row(state.registry, brand).filter(|a| a.exit.is_none());
@@ -1542,6 +1645,10 @@ mod tests {
         give_refusal: Option<u64>,
         /// `net_word` calls: (door, op, a0, a1).
         nets: Vec<(u64, u64, u64, u64)>,
+        /// v14: frames drawn (pool, order) and mapped (proc, frame, first, pages, va).
+        memfd_frames: Vec<(u64, u32)>,
+        memfd_maps: Vec<(u64, u64, u64, u64, u64)>,
+        memfd_freed: Vec<u64>,
         /// What SRV.Net answers a GIVE.
         net_refusal: Option<u64>,
         split_from: Vec<u64>,
@@ -1577,6 +1684,9 @@ mod tests {
                 cloned_from: Vec::new(),
                 gives: Vec::new(),
                 nets: Vec::new(),
+                memfd_frames: Vec::new(),
+                memfd_maps: Vec::new(),
+                memfd_freed: Vec::new(),
                 net_refusal: None,
                 give_refusal: None,
                 split_from: Vec::new(),
@@ -1585,7 +1695,24 @@ mod tests {
         }
     }
 
+    impl crate::memfds::MemfdSeam for FakeSeam {
+        fn memfd_alloc(&mut self, pool: u64, order: u32) -> Result<u64, u64> {
+            self.memfd_frames.push((pool, order));
+            Ok(0x5000 + self.memfd_frames.len() as u64)
+        }
+        fn memfd_free(&mut self, frame: u64) {
+            self.memfd_freed.push(frame);
+        }
+        fn memfd_map(&mut self, proc: u64, frame: u64, first: u64, pages: u64, va: u64, _write: bool) -> Result<(), u64> {
+            self.memfd_maps.push((proc, frame, first, pages, va));
+            Ok(())
+        }
+    }
+
     impl LaunchSeam for FakeSeam {
+        fn memfd_seam(&mut self) -> Option<&mut dyn crate::memfds::MemfdSeam> {
+            Some(self)
+        }
         fn console_grant(&mut self, _receiver: u64, sender: u64, role: u64) -> Result<(), u64> {
             self.consoles.push((sender, role));
             Ok(())
@@ -1839,6 +1966,7 @@ mod tests {
             // the test process is short-lived).
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
             pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
+            memfds: std::boxed::Box::leak(std::boxed::Box::new(crate::memfds::Memfds::new())),
             authority: LaunchAuthority {
                 keeper_start: 0x50,
                 service_ep: 0x60,
@@ -2063,6 +2191,53 @@ mod tests {
         assert_eq!(seam.nets, [(0x66, drop, c, 0)]);
         // Not a registered app: nothing to pass.
         assert_eq!(serve(&mut perm, &mut seam_for(net_app), pass(3), 0xDEAD).status, permabi::PM_E_NO_AUTHORITY);
+    }
+
+    /// v14: an app makes an object, grows it from its own pool, maps it
+    /// into its own space, hands it to a child; the object goes with
+    /// the last reference.
+    #[test]
+    fn a_shared_memory_object_reaches_a_child() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let void = [permabi::VOID_CAP; 4];
+        let fs_only = b"<app name=\"c\"><grant service=\"fs\"/></app>";
+        let seam_for = || {
+            let mut seam = FakeSeam::new();
+            seam.files.push((9, signed_sidecar(fs_only, b"image bytes")));
+            seam.images.push((7, image_digest(b"image bytes")));
+            seam.fs_clone = Some(0x800);
+            seam.app_pool = Some(0x900);
+            seam
+        };
+        let mut seam = seam_for();
+        let p = serve(&mut perm, &mut seam, launch_req(), 0xAA).word0;
+        let word = |op, arg, arg2| Request { opcode: op, arg, arg2, caps: void, ..launch_req() };
+        let id = serve(&mut perm, &mut seam, word(permabi::PM_OP_MEMFD_CREATE, 0, 0), p).word0;
+        assert_eq!(serve(&mut perm, &mut seam, word(permabi::PM_OP_MEMFD_RESIZE, id, 5000), p).status, PM_OK);
+        assert_eq!(seam.memfd_frames, [(0x900, 2)], "one 16 KiB frame from the app's own pool");
+        assert_eq!(serve(&mut perm, &mut seam, word(permabi::PM_OP_MEMFD_SIZE, id, 0), p).word0, 5000);
+        let flags = permabi::PM_MEMFD_MAP_READ | permabi::PM_MEMFD_MAP_WRITE | permabi::PM_MEMFD_MAP_REF;
+        let (a, b) = permabi::memfd_map_words(id, flags, 0, 0x4000_0000, 4);
+        assert_eq!(serve(&mut perm, &mut seam, word(permabi::PM_OP_MEMFD_MAP, a, b), p).status, PM_OK);
+        let proc = perm.registry.by_pid(p).unwrap().proc_cap;
+        assert_eq!(seam.memfd_maps, [(proc, 0x5001, 0, 2, 0x4000_0000)], "only the pages the size covers");
+        // Handed to a child, which holds it once.
+        assert_eq!(serve(&mut perm, &mut seam, word(permabi::PM_OP_MEMFD_PASS, id, 0), p).status, PM_OK);
+        let mut seam = seam_for();
+        let c = serve(&mut perm, &mut seam, Request { caps: void, ..launch_req() }, p).word0;
+        assert_eq!(serve(&mut perm, &mut seam, word(permabi::PM_OP_MEMFD_SIZE, id, 0), c).word0, 5000);
+        // A stranger reaches nothing.
+        assert_eq!(serve(&mut perm, &mut seam, word(permabi::PM_OP_MEMFD_SIZE, id, 0), 0xDEAD).status, permabi::PM_E_NO_AUTHORITY);
+        // The parent lets go of both references; the child still holds it.
+        for _ in 0..2 {
+            assert_eq!(serve(&mut perm, &mut seam, word(permabi::PM_OP_MEMFD_CLOSE, id, 0), p).status, PM_OK);
+        }
+        assert!(seam.memfd_freed.is_empty());
+        assert_eq!(serve(&mut perm, &mut seam, word(permabi::PM_OP_MEMFD_CLOSE, id, 0), c).status, PM_OK);
+        assert_eq!(seam.memfd_freed, [0x5001]);
     }
 
     /// A launch takes only its own brand's pending words: another
@@ -2362,6 +2537,7 @@ mod tests {
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
             pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
+            memfds: std::boxed::Box::leak(std::boxed::Box::new(crate::memfds::Memfds::new())),
             authority: LaunchAuthority {
                 keeper_start: 0x50,
                 service_ep: 0x60,

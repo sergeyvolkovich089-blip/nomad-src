@@ -168,6 +168,12 @@ pub trait LaunchSeam {
         None
     }
 
+    /// v14: the shared memory effects ([`crate::memfds::MemfdSeam`]);
+    /// `None` — this seam makes none (`MEMFD_CREATE` refuses).
+    fn memfd_seam(&mut self) -> Option<&mut dyn crate::memfds::MemfdSeam> {
+        None
+    }
+
     /// v11: a capability the child gets as a descriptor ([`FdGrant`]),
     /// into its tranche under `PIPE_ROLE_FD_CAP`.
     fn fd_cap_grant(&mut self, _receiver: u64, _grant: &FdGrant) -> Result<(), u64> {

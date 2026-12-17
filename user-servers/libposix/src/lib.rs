@@ -59,6 +59,7 @@ pub mod netsock;
 pub mod path;
 pub mod pipe;
 pub mod sockpair;
+pub mod memfd;
 pub mod planes;
 pub mod procfs;
 pub mod real;

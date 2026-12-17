@@ -20,6 +20,10 @@
 #define MS_INVALIDATE 2
 #define MS_SYNC       4
 
+/* memfd_create(2): an anonymous shared memory object. */
+#define MFD_CLOEXEC       0x0001U
+#define MFD_ALLOW_SEALING 0x0002U
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -28,6 +32,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset);
 int munmap(void *addr, size_t len);
 int mprotect(void *addr, size_t len, int prot);
 int msync(void *addr, size_t len, int flags);
+int memfd_create(const char *name, unsigned int flags);
 
 #ifdef __cplusplus
 }

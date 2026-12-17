@@ -59,6 +59,8 @@ pub struct LoopWorld<'a> {
     pub gate: &'a dyn GateOracle,
     /// v11: the pipes the manager owns.
     pub pipes: &'a mut crate::pipes::Pipes,
+    /// v14: the shared memory objects the manager owns.
+    pub memfds: &'a mut crate::memfds::Memfds,
 }
 
 /// Auth's callback uses a badge outside the PID range and a word routed
@@ -133,6 +135,9 @@ pub fn on_delivery<S: LaunchSeam>(
                 if app.fs_session != 0 { seam.fs_end_session(app.fs_session); }
                 if app.app_pool != 0 { seam.pool_drop(app.app_pool); }
                 crate::serve::net_drop(world.authority.net_door, seam, &app);
+                if let Some(ms) = seam.memfd_seam() {
+                    world.memfds.on_death(ms, app.pid);
+                }
                 world.watches.on_death(app.pid, crate::watch::KILL_WORD);
                 wake_waiters(world, seam, app.pid);
                 world.registry.remove_by_pid(app.pid);
@@ -218,10 +223,14 @@ fn sweep<S: LaunchSeam>(world: &mut LoopWorld<'_>, seam: &mut S, gone: &crate::r
         authority: world.authority,
         gate: world.gate,
         pipes: world.pipes,
+        memfds: world.memfds,
     };
     crate::serve::orphan_sweep(&mut perm, seam, gone);
     if let Some(ps) = seam.pipe_seam() {
         perm.pipes.on_death(ps, gone.pid);
+    }
+    if let Some(ms) = seam.memfd_seam() {
+        perm.memfds.on_death(ms, gone.pid);
     }
     crate::serve::net_drop(world.authority.net_door, seam, gone);
 }
@@ -298,6 +307,7 @@ impl<S: LaunchSeam> nomad::server::Handler for PermHandler<'_, '_, S> {
             authority: self.world.authority,
             gate: self.world.gate,
             pipes: self.world.pipes,
+            memfds: self.world.memfds,
         };
         let reply = serve(&mut perm, self.seam, req, badge);
         let (mut out_data, mut out_caps) = ([0u64; 4], [0u64; 4]);
@@ -410,7 +420,7 @@ mod tests {
         }
         let mut world = LoopWorld {
             registry: &mut apps, pending: &mut ArgvStore::new(), waits: &mut PendingWaits::new(),
-            watches: &mut Watches::new(), gate: gate(), pipes: &mut crate::pipes::Pipes::new(),
+            watches: &mut Watches::new(), gate: gate(), pipes: &mut crate::pipes::Pipes::new(), memfds: &mut crate::memfds::Memfds::new(),
             authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 1,
                 media_door: 0, net_door: 0, devices_door: 0, wayland_door: 0 },
         };
@@ -450,6 +460,7 @@ mod tests {
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
             pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
+            memfds: std::boxed::Box::leak(std::boxed::Box::new(crate::memfds::Memfds::new())),
             authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0, wayland_door: 0 },
             gate: gate(),
         };
@@ -508,6 +519,7 @@ mod tests {
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
             pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
+            memfds: std::boxed::Box::leak(std::boxed::Box::new(crate::memfds::Memfds::new())),
             authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0, wayland_door: 0 },
             gate: gate(),
         };
@@ -533,6 +545,7 @@ mod tests {
             waits: &mut waits,
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
             pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
+            memfds: std::boxed::Box::leak(std::boxed::Box::new(crate::memfds::Memfds::new())),
             authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0, wayland_door: 0 },
             gate: gate(),
         };

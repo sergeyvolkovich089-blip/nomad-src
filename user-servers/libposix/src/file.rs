@@ -244,6 +244,11 @@ pub trait FileOps: Debug {
         None
     }
 
+    /// A shared memory object's description (`memfd_create`).
+    fn memfd(&self) -> Option<&crate::memfd::Memfd> {
+        None
+    }
+
     /// A spawned child's fd row's `kind` word when it is not the
     /// description's (a socket's state bits).
     fn inherit_kind(&self) -> Option<u8> {
