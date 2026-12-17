@@ -923,11 +923,17 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             });
             let perm_door = door_of(world, BootRole::SrvPerm)?;
             push(&mut grants, &mut n, service_grant(perm_door, permabi::PM_GATE_BRAND, 0));
+            // The manager's doors to SRV.Auth, the file server's media
+            // plane, SRV.Dev and SRV.Net come unbadged: the kernel keeps
+            // a reference's first badge, so a badged door would make
+            // every app the manager's own caller (SRV.Auth's System, no
+            // `fm`/`dv`/`nt` app tag). The manager badges each app's grant,
+            // and its own calls, itself.
             // SRV.Auth's door, delegable: the apps' `auth` grants
             // (manifest-declared). Absent on a stand without srv-auth.
             if let Some(auth_door) = door_of(world, BootRole::SrvAuth) {
                 push(&mut grants, &mut n, Entry {
-                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE,
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
                     ..service_grant(auth_door, permabi::PM_AUTH_BRAND, 0)
                 });
             }
@@ -935,7 +941,7 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             // (disk utilities; the server restricts the words by badge).
             if let Some(fs_door) = door_of(world, BootRole::SrvFs) {
                 push(&mut grants, &mut n, Entry {
-                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE,
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
                     ..service_grant(fs_door, permabi::PM_MEDIA_BRAND, 0)
                 });
             }
@@ -944,15 +950,17 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             // acting word).
             if let Some(dev_door) = door_of(world, BootRole::Dev) {
                 push(&mut grants, &mut n, Entry {
-                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE,
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
                     ..service_grant(dev_door, permabi::PM_DEVICES_BRAND, 0)
                 });
             }
             // SRV.Net's door, delegable: the apps' `net` grants. Absent on
-            // a stand without srv-net.
+            // a stand without srv-net. Unbadged: srv-net keys sockets by
+            // badge, so the manager badges each app's grant (`nt` + pid)
+            // and its own holder words (`ntpm`) itself.
             if let Some(net_door) = door_of(world, BootRole::SrvNet) {
                 push(&mut grants, &mut n, Entry {
-                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE,
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
                     ..service_grant(net_door, permabi::PM_NET_BRAND, 0)
                 });
             }

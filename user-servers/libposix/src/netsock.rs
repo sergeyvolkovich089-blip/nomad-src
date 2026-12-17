@@ -259,6 +259,14 @@ pub struct Socket {
 /// The first of the ephemeral ports.
 const EPHEMERAL_BASE: u16 = 49152;
 
+/// The state bits a child's fd row carries in its `kind` word (PM v13).
+const CROSS_STREAM: u8 = 1;
+const CROSS_LISTENING: u8 = 2;
+const CROSS_CONNECTING: u8 = 4;
+const CROSS_SHUT_RD: u8 = 8;
+const CROSS_SHUT_WR: u8 = 16;
+const CROSS_PEER: u8 = 32;
+
 impl Socket {
     /// A socket with no lane. `salt` shifts the ephemeral ports, so a
     /// program started again does not dial from the port its last run
@@ -277,6 +285,25 @@ impl Socket {
             shut_rd: Cell::new(false),
             shut_wr: Cell::new(false),
         }
+    }
+
+    /// The socket a spawned child gets (PM v13): the parent's lane, now
+    /// held by both, and what the parent knew of it — the row's `kind`
+    /// bits and `cursor` word ([`FileOps::inherit_kind`],
+    /// [`FileOps::inherit_cursor`]). A pending `SO_ERROR` stays behind.
+    pub fn adopted(id: u64, salt: u64, bits: u8, lane: u64, cursor: u64) -> Self {
+        let s = Self::new(id, salt, bits & CROSS_STREAM != 0);
+        s.lane.set((lane != 0).then_some(lane));
+        s.port.set(cursor as u16);
+        if bits & CROSS_PEER != 0 {
+            let ip = ((cursor >> 32) as u32).to_be_bytes();
+            s.peer.set(Some((ip, (cursor >> 16) as u16)));
+        }
+        s.listening.set(bits & CROSS_LISTENING != 0);
+        s.connecting.set(bits & CROSS_CONNECTING != 0);
+        s.shut_rd.set(bits & CROSS_SHUT_RD != 0);
+        s.shut_wr.set(bits & CROSS_SHUT_WR != 0);
+        s
     }
 
     /// Whether this is a TCP socket.
@@ -571,6 +598,32 @@ impl FileOps for Socket {
 
     fn socket(&self) -> Option<&Socket> {
         Some(self)
+    }
+
+    fn inherit_word(&self) -> Option<u8> {
+        Some(crate::task::PLANE_NET)
+    }
+
+    fn inherit_handle(&self) -> Option<u64> {
+        Some(self.lane.get().unwrap_or(0))
+    }
+
+    fn inherit_kind(&self) -> Option<u8> {
+        let bit = |on: bool, b: u8| if on { b } else { 0 };
+        Some(
+            bit(self.stream, CROSS_STREAM)
+                | bit(self.listening.get(), CROSS_LISTENING)
+                | bit(self.connecting.get(), CROSS_CONNECTING)
+                | bit(self.shut_rd.get(), CROSS_SHUT_RD)
+                | bit(self.shut_wr.get(), CROSS_SHUT_WR)
+                | bit(self.peer.get().is_some(), CROSS_PEER),
+        )
+    }
+
+    /// The local port, the peer's port `<< 16`, its address `<< 32`.
+    fn inherit_cursor(&self) -> Option<u64> {
+        let (ip, pport) = self.peer.get().unwrap_or(([0; 4], 0));
+        Some(u64::from(self.port.get()) | u64::from(pport) << 16 | u64::from(u32::from_be_bytes(ip)) << 32)
     }
 
     fn rings(&self, cx: &mut Cx) -> bool {

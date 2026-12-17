@@ -132,6 +132,7 @@ pub fn on_delivery<S: LaunchSeam>(
                 let _ = seam.cap_drop(app.service);
                 if app.fs_session != 0 { seam.fs_end_session(app.fs_session); }
                 if app.app_pool != 0 { seam.pool_drop(app.app_pool); }
+                crate::serve::net_drop(world.authority.net_door, seam, &app);
                 world.watches.on_death(app.pid, crate::watch::KILL_WORD);
                 wake_waiters(world, seam, app.pid);
                 world.registry.remove_by_pid(app.pid);
@@ -222,6 +223,7 @@ fn sweep<S: LaunchSeam>(world: &mut LoopWorld<'_>, seam: &mut S, gone: &crate::r
     if let Some(ps) = seam.pipe_seam() {
         perm.pipes.on_death(ps, gone.pid);
     }
+    crate::serve::net_drop(world.authority.net_door, seam, gone);
 }
 
 /// The parked waiters' wake (the death branch's own second half): the

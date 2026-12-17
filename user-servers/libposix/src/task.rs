@@ -204,6 +204,10 @@ pub const PLANE_PIPE: u8 = 5;
 /// A socket pair's end: `handle` its read ring's `id << 2 | end`,
 /// `cursor` its write ring's (0 — that direction is shut).
 pub const PLANE_SOCKPAIR: u8 = 6;
+/// A srv-net socket (PM v13): `handle` the lane (0 — none yet), `kind`
+/// the socket's state bits, `cursor` its ports and peer
+/// ([`crate::netsock::Socket::inherit_cursor`]).
+pub const PLANE_NET: u8 = 7;
 
 /// What a process holds of a shared pipe: the manager's pipe id, the
 /// references it gave (frame, DATA, ROOM) and where the frame is mapped.
@@ -903,6 +907,13 @@ pub trait TaskPlane {
         Err(Errno::NoSys)
     }
 
+    /// PM v13: the next launch hands the child this srv-net socket (the
+    /// same lane, held by both); a respawn keeps it. `ENOSYS` — no
+    /// manager or no net plane to hand it on: the row stays behind.
+    fn sock_pass(&mut self, _handle: u64) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
+
     /// One wake word onto a pipe channel.
     fn pipe_ring(&mut self, _channel: u64) {}
 
@@ -943,6 +954,10 @@ pub struct FakeTaskPlane {
     pub passes: Vec<(u64, u64)>,
     /// v12: the fake hands files on (off — `ENOSYS`, an old manager).
     pub files_on: bool,
+    /// The manager hands sockets on (PM v13).
+    pub socks_on: bool,
+    /// The socket passes the launches asked for.
+    pub sock_passes: Vec<u64>,
     /// The `FILE_PASS` ledger.
     pub file_passes: Vec<u64>,
 }
@@ -975,6 +990,8 @@ impl FakeTaskPlane {
             pipes: Vec::new(),
             passes: Vec::new(),
             files_on: false,
+            socks_on: false,
+            sock_passes: Vec::new(),
             file_passes: Vec::new(),
         }
     }
@@ -1017,6 +1034,14 @@ impl TaskPlane for FakeTaskPlane {
     fn pipe_pass(&mut self, id: u64, ends: u64) -> Result<(), Errno> {
         self.passes.push((id, ends));
         self.pipe_counts(id);
+        Ok(())
+    }
+
+    fn sock_pass(&mut self, handle: u64) -> Result<(), Errno> {
+        if !self.socks_on {
+            return Err(Errno::NoSys);
+        }
+        self.sock_passes.push(handle);
         Ok(())
     }
 

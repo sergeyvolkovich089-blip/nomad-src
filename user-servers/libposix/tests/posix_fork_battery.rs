@@ -780,3 +780,40 @@ mod continuation {
         }
     }
 }
+
+/// PM v13: a TCP socket crosses to a spawned child as a `PLANE_NET` row
+/// (a socket with no lane yet needs no pass); the child adopts it with
+/// its state; a socket marked close-on-exec stays behind.
+#[test]
+fn a_net_socket_rides_the_childs_map() {
+    use mimoza_libposix::task::{encode_birth_blob, FdRow, PLANE_NET};
+    let mut w = world();
+    w.task.borrow_mut().socks_on = true;
+    let s = w.state.socket(2, 1, 0).unwrap();
+    let hidden = w.state.socket(2, 1 | 0o2000000, 0).unwrap();
+    spawn(&mut w);
+    let req = w.task.borrow().last_request.clone().unwrap();
+    let row = req.fd_map.iter().find(|r| r.fd == s).unwrap_or_else(|| panic!("{:?}", req.fd_map));
+    assert_eq!((row.plane, row.handle, row.kind & 1), (PLANE_NET, 0, 1));
+    assert!(req.fd_map.iter().all(|r| r.fd != hidden), "close-on-exec stays");
+    assert!(w.task.borrow().sock_passes.is_empty(), "no lane, nothing to pass");
+
+    // The child's side: a connected lane with its peer; two rows of one
+    // lane share one description.
+    let peer = u64::from(u32::from_be_bytes([10, 0, 0, 7]));
+    let cursor = 49200 | 80 << 16 | peer << 32;
+    let rows = vec![
+        FdRow { fd: 5, handle: 33, flags: 2, kind: 1 | 32, plane: PLANE_NET, cursor },
+        FdRow { fd: 6, handle: 33, flags: 2, kind: 1 | 32, plane: PLANE_NET, cursor },
+    ];
+    let mut child = world();
+    child.state.adopt_birth_blob(&encode_birth_blob(&[String::from("c")], &[], &rows)).unwrap();
+    let mut st = mimoza_libposix::stat::Stat::from_synth(0, 0, 0, 0);
+    child.state.fstat(5, &mut st).unwrap();
+    assert_eq!(st.st_mode & 0o170000, 0o140000, "a socket");
+    let mut st6 = mimoza_libposix::stat::Stat::from_synth(0, 0, 0, 0);
+    child.state.fstat(6, &mut st6).unwrap();
+    assert_eq!(st.st_ino, st6.st_ino, "one description");
+    // No net plane in this child: the socket answers, the birth stood.
+    assert!(child.state.write(5, b"x").is_err());
+}

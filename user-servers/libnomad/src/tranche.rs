@@ -152,10 +152,15 @@ pub const PLAT_AUX_SHIFT: u32 = 48;
 pub const GRANT_DELEGATE: u64 = 1 << 63;
 /// The grant source is a reference, for example a restricted ECAM page.
 pub const GRANT_FROM_REF: u64 = 1 << 62;
+/// The grant is minted with no badge; its `badge` is only the tranche's
+/// label (how the child finds it). A badge on a reference can never be
+/// replaced (the kernel keeps the first), so a manager that badges each
+/// of its children at a door needs the door unbadged.
+pub const GRANT_UNBADGED: u64 = 1 << 61;
 
-/// The role a grant's `kind` names (the delegation mark stripped).
+/// The role a grant's `kind` names (the spawner's marks stripped).
 pub const fn role_of(kind: u64) -> u64 {
-    kind & !(GRANT_DELEGATE | GRANT_FROM_REF)
+    kind & !(GRANT_DELEGATE | GRANT_FROM_REF | GRANT_UNBADGED)
 }
 
 /// ECAM grant metadata: page count, first bus and the selected function.

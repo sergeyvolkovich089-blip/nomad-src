@@ -244,6 +244,12 @@ pub trait FileOps: Debug {
         None
     }
 
+    /// A spawned child's fd row's `kind` word when it is not the
+    /// description's (a socket's state bits).
+    fn inherit_kind(&self) -> Option<u8> {
+        None
+    }
+
     /// A socket pair's end (`socketpair(2)`); `None` — not one.
     fn sock_pair(&self) -> Option<&crate::sockpair::SockEnd> {
         None

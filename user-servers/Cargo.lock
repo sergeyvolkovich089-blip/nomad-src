@@ -1529,6 +1529,7 @@ dependencies = [
  "mimoza-fs",
  "mimoza-libmalloc",
  "mimoza-linkabi",
+ "mimoza-netsockabi",
  "mimoza-permabi",
  "mimoza-permgate",
  "mimoza-pipeabi",

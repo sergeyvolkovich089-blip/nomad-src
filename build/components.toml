@@ -71,7 +71,7 @@ parts = [{ flavor = "smoke", sources = ["libc/tests/dyn-smoke.c"] }]
 
 [program.posix-smoke]
 link = ["--posix"]
-grants = ["fs"]
+grants = ["fs", "net"]
 parts = [{ flavor = "smoke-posix", sources = ["libc/tests/posix-smoke.c"] }]
 
 [program."libplug.so"]

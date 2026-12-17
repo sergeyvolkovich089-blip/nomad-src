@@ -2465,6 +2465,16 @@ impl crate::task::TaskPlane for RealTask {
         self.pm_word(permabi::PM_OP_FILE_PASS, handle, 0).map(|_| ())
     }
 
+    fn sock_pass(&mut self, handle: u64) -> Result<(), Errno> {
+        let pm = self.pm.as_mut().ok_or(Errno::NoSys)?;
+        let reply = pm.call(permabi::PM_OP_SOCK_PASS, handle, 0, [CapHandle(VOID_CAP as usize); 4])?;
+        // An older manager, or one without srv-net: the socket stays here.
+        if reply.status == permabi::PM_E_BAD_OPCODE || reply.status == permabi::PM_E_NO_SERVICE {
+            return Err(Errno::NoSys);
+        }
+        pm_errno(reply.status)
+    }
+
     fn pipe_ring(&mut self, channel: u64) {
         let _ = nomad::ipc::ipc_try_send(CapHandle(channel as usize), CapKind::Ref, pipeabi::PIPE_WAKE_WORD as usize);
     }

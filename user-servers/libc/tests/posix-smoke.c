@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -823,6 +824,26 @@ static int child_mode(const char *mode, int argc, char **argv) {
       }
     }
   }
+  if (strcmp(mode, "netlisten") == 0) { /* PM v13: a listening TCP socket at fd 3 */
+    int e = 0;
+    errno = 0;
+    if (accept(3, 0, 0) != -1 || errno != EAGAIN)
+      e = errno ? errno : -1;
+    char b;
+    while (read(4, &b, 1) > 0) { /* held until the parent closes the pipe */
+    }
+    if (e)
+      fprintf(stderr, "netlisten accept e=%d\n", e);
+    return e ? 62 : 76;
+  }
+  if (strcmp(mode, "netecho") == 0) { /* PM v13: a connected TCP socket at fd 3 */
+    char b[4];
+    if (recv(3, b, 4, MSG_WAITALL) != 4) {
+      fprintf(stderr, "netecho recv e=%d\n", errno);
+      return 64;
+    }
+    return send(3, b, 4, 0) == 4 ? 79 : 65;
+  }
   if (strcmp(mode, "pipequit") == 0) /* B.3: holds stdin (a pipe) and leaves */
     return 71;
   if (strcmp(mode, "spinstop") == 0) /* a thread spins through a stop */
@@ -1304,6 +1325,148 @@ static int check_socketpair(void) {
     printf("posix-smoke: socketpair fork st=%d w=%zd e=%d\n", st, w, errno);
   else
     puts("posix-smoke: socketpair ok");
+  return bad;
+}
+
+/* A listening TCP socket on `port`, non-blocking; -1 — refused. */
+static int tcp_door(int port) {
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s < 0)
+    return -1;
+  struct sockaddr_in a = {0};
+  a.sin_family = AF_INET;
+  a.sin_port = htons((unsigned short)port);
+  a.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 || listen(s, 4) != 0) {
+    int e = errno;
+    close(s);
+    errno = e;
+    return -1;
+  }
+  fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
+  return s;
+}
+
+/* PM v13: a srv-net socket handed to a child (posix_spawn) is held by
+ * both: the child still has it once the parent closes its copy (the
+ * port stays taken), and it closes when the child is gone. Across fork
+ * the child holds it too, and its exit leaves the parent's. */
+static int check_net_socket(void) {
+  int bad = 0, st = 0, p[2];
+  int s = tcp_door(5555);
+  if (s < 0 && errno == EIO) { /* no net plane on this stand */
+    puts("posix-smoke: net socket skipped");
+    return 0;
+  }
+  CHECK(s >= 0);
+  CHECK(pipe(p) == 0);
+  if (bad)
+    return bad;
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  /* The door at 3, the pipe's read end at 4 (each may sit on the other's
+   * number: move them out of the way first). */
+  int s9 = dup2(s, 9), p8 = dup2(p[0], 8);
+  close(s);
+  close(p[0]);
+  posix_spawn_file_actions_adddup2(&fa, s9, 3);
+  posix_spawn_file_actions_adddup2(&fa, p8, 4);
+  posix_spawn_file_actions_addclose(&fa, p[1]);
+  char *argv[] = {"posix-smoke", 0};
+  char *env[] = {"POSIX_SMOKE_CHILD=netlisten", 0};
+  pid_t kid = -1;
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", &fa, 0, argv, env) == 0);
+  posix_spawn_file_actions_destroy(&fa);
+  close(s9);
+  close(p8);
+  /* Our copy is gone; the child's holds the port. */
+  errno = 0;
+  int t = tcp_door(5555);
+  int busy = errno;
+  CHECK(t == -1 && busy == EADDRINUSE);
+  close(p[1]);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 76);
+  /* The child is gone: the manager lets its holding go, the port frees. */
+  for (int i = 0; i < 100 && (t = tcp_door(5555)) < 0; i++) {
+    struct timespec w = {0, 10000000};
+    nanosleep(&w, 0);
+  }
+  CHECK(t >= 0);
+  if (bad) {
+    printf("posix-smoke: net socket spawn busy=%d st=%d t=%d\n", busy, st, t);
+    return bad;
+  }
+
+  /* Data over a handed-on connection: dial our own door (the guest's
+   * address on profile a), then a spawned child and a forked one each
+   * wait for bytes on the accepted end and answer. */
+  int c = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in me = {0};
+  me.sin_family = AF_INET;
+  me.sin_port = htons(5555);
+  me.sin_addr.s_addr = htonl(0x0A000001);
+  fcntl(c, F_SETFL, fcntl(c, F_GETFL) | O_NONBLOCK);
+  int cr = connect(c, (struct sockaddr *)&me, sizeof me);
+  int a = -1;
+  for (int i = 0; i < 300 && a < 0; i++) {
+    a = accept(t, 0, 0);
+    if (a < 0) {
+      struct timespec w = {0, 10000000};
+      nanosleep(&w, 0);
+    }
+  }
+  if (a < 0) {
+    printf("posix-smoke: net socket self-dial unreachable (connect=%d e=%d), data not checked\n", cr, errno);
+    close(c);
+  } else {
+    fcntl(c, F_SETFL, fcntl(c, F_GETFL) & ~O_NONBLOCK);
+    fcntl(a, F_SETFL, fcntl(a, F_GETFL) & ~O_NONBLOCK);
+    char got[4];
+    /* posix_spawn: the accepted end at 3. */
+    int a9 = dup2(a, 9);
+    close(a);
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, a9, 3);
+    char *echo[] = {"POSIX_SMOKE_CHILD=netecho", 0};
+    CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", &fa, 0, argv, echo) == 0);
+    posix_spawn_file_actions_destroy(&fa);
+    CHECK(send(c, "ping", 4, 0) == 4 && recv(c, got, 4, MSG_WAITALL) == 4 && memcmp(got, "ping", 4) == 0);
+    CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 79);
+    /* fork: the child blocks in recv until we write. */
+    kid = fork();
+    if (kid == 0) {
+      char b[4];
+      _exit(recv(a9, b, 4, MSG_WAITALL) == 4 && send(a9, "pong", 4, 0) == 4 ? 78 : 66);
+    }
+    CHECK(kid > 0);
+    struct timespec w = {0, 200000000};
+    nanosleep(&w, 0);
+    CHECK(send(c, "wake", 4, 0) == 4 && recv(c, got, 4, MSG_WAITALL) == 4 && memcmp(got, "pong", 4) == 0);
+    CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 78);
+    close(a9);
+    close(c);
+    if (bad) {
+      printf("posix-smoke: net socket data st=%d\n", st);
+      return bad;
+    }
+    puts("posix-smoke: net socket data ok");
+  }
+
+  /* Across fork: the child accepts on it; the parent's stays. */
+  kid = fork();
+  if (kid == 0) {
+    errno = 0;
+    _exit(accept(t, 0, 0) == -1 && errno == EAGAIN ? 77 : 63);
+  }
+  CHECK(kid > 0);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 77);
+  errno = 0;
+  CHECK(accept(t, 0, 0) == -1 && errno == EAGAIN);
+  close(t);
+  if (bad)
+    printf("posix-smoke: net socket fork st=%d\n", st);
+  else
+    puts("posix-smoke: net socket ok");
   return bad;
 }
 
@@ -1792,6 +1955,7 @@ int main(int argc, char **argv) {
   failures += check_threads();
   failures += check_child_launch();
   failures += check_socketpair();
+  failures += check_net_socket();
   failures += check_exec();
   failures += check_groups();
   failures += check_thread_stack();

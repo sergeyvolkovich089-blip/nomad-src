@@ -2457,7 +2457,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 // sibling of a cloexec fd inherits clean, POSIX's own
                 // rule).
                 flags: d.flags.get() & !O_CLOEXEC,
-                kind: d.kind,
+                kind: d.ops.inherit_kind().unwrap_or(d.kind),
                 plane,
                 cursor: if plane == crate::task::PLANE_FS { d.cursor.get() } else { d.ops.inherit_cursor().unwrap_or(0) },
             });
@@ -2500,7 +2500,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             fd, // the compile overrides it with the action's own word
             handle: d.ops.inherit_handle().unwrap_or(0),
             flags: d.flags.get(),
-            kind: d.kind,
+            kind: d.ops.inherit_kind().unwrap_or(d.kind),
             plane,
             cursor: if plane == crate::task::PLANE_FS { d.cursor.get() } else { d.ops.inherit_cursor().unwrap_or(0) },
         })
@@ -2583,8 +2583,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 .map(|r| r.handle)
                 .collect();
             self.pass_pipe_rows(&map)?;
+            self.pass_net_rows(&mut map)?;
             return Ok((map, aliases));
         }
+        // A manager this old hands no sockets on: their lanes stay here.
+        map.retain(|r| r.plane != crate::task::PLANE_NET || r.handle == 0);
         // The alias word: the inherited Fs rows DUP (one alias per
         // HANDLE — a Dup action's copy reuses it), the freshly opened
         // rows already belong to the child (the parent holds them
@@ -2656,6 +2659,28 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 if word != 0 && passed.insert(word) {
                     self.planes.task().pipe_pass(word >> 2, word & 3)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// PM v13: each srv-net lane the map names is handed on (the child
+    /// holds it too). No manager or net plane to do it: the lanes stay
+    /// here and their rows go (as before v13); a socket with no lane yet
+    /// crosses as it is.
+    fn pass_net_rows(&mut self, map: &mut Vec<crate::task::FdRow>) -> Result<(), Errno> {
+        let mut passed: BTreeSet<u64> = BTreeSet::new();
+        for row in map.iter().filter(|r| r.plane == crate::task::PLANE_NET && r.handle != 0) {
+            if !passed.insert(row.handle) {
+                continue;
+            }
+            match self.planes.task().sock_pass(row.handle) {
+                Ok(()) => {}
+                Err(Errno::NoSys) => {
+                    map.retain(|r| r.plane != crate::task::PLANE_NET || r.handle == 0);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(())
@@ -3709,6 +3734,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let mut seen: BTreeMap<u64, usize> = BTreeMap::new();
         let mut pipe_seen: BTreeMap<u64, usize> = BTreeMap::new();
         let mut pair_seen: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+        let mut net_seen: BTreeMap<u64, usize> = BTreeMap::new();
         let mut pipes: BTreeMap<u64, crate::task::SharedPipe> = BTreeMap::new();
         for r in &birth.fds {
             if r.fd < 0 || r.fd >= crate::table::FD_MAX as i32 {
@@ -3739,6 +3765,21 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                             Err(rd) => self.table.install(fd, OpenFile::new(rd, fs::FS_KIND_FILE, r.flags))?,
                         }
                         pipe_seen.insert(r.handle, fd);
+                    }
+                }
+                crate::task::PLANE_NET => {
+                    // A srv-net socket (PM v13): the lane the manager
+                    // made ours too; rows naming one lane share one
+                    // description. No net plane here: the socket answers
+                    // EIO, the birth goes on.
+                    match net_seen.get(&r.handle).copied().filter(|_| r.handle != 0) {
+                        Some(src) => self.table.alias(src, fd)?,
+                        None => {
+                            let id = self.next_row_id();
+                            let socket = crate::netsock::Socket::adopted(id, self.port_salt, r.kind, r.handle, r.cursor);
+                            self.table.install(fd, OpenFile::new(socket, fs::FS_KIND_FILE, r.flags))?;
+                            net_seen.insert(r.handle, fd);
+                        }
                     }
                 }
                 crate::task::PLANE_SOCKPAIR => {

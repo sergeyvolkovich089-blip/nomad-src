@@ -341,3 +341,22 @@ fn a_bound_datagram_socket_can_be_aimed() {
     s.connect([10, 0, 0, 1], 53, &mut net).unwrap();
     assert_eq!(s.send(b"x", None, &mut net), Ok(1));
 }
+
+/// PM v13: what a socket hands a child (its row's kind bits and cursor
+/// word) rebuilds it there: the same lane, ports and peer.
+#[test]
+fn a_socket_crosses_with_its_state() {
+    use mimoza_libposix::file::FileOps;
+    let mut net = StreamNet::default();
+    let s = Socket::new(7, 0, true);
+    s.bind(0, &mut net).unwrap();
+    s.connect([10, 0, 0, 1], 80, &mut net).unwrap();
+    s.shutdown(1).unwrap();
+    let bits = s.inherit_kind().unwrap();
+    let c = Socket::adopted(9, 0, bits, s.inherit_handle().unwrap(), s.inherit_cursor().unwrap());
+    assert!(c.is_stream());
+    assert_eq!(c.lane(), s.lane());
+    assert_eq!(c.port(), s.port());
+    assert_eq!(c.peer(), Some(([10, 0, 0, 1], 80)));
+    assert_eq!(c.send(b"x", None, &mut net), Err(Errno::Pipe), "the write half stayed shut");
+}

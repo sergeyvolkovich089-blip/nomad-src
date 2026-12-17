@@ -553,7 +553,8 @@ impl<'a> Loader<'a> {
             } else {
                 crate::CapKind::Owned
             };
-            let handle_in_child = self.sys.mint_into(as_cap, source, kind, rights_for_grant(g.kind), g.badge)
+            let badge = if g.kind & tranche::GRANT_UNBADGED != 0 { 0 } else { g.badge };
+            let handle_in_child = self.sys.mint_into(as_cap, source, kind, rights_for_grant(g.kind), badge)
                 .map_err(SpawnError::Kernel)?;
             entries[i] = *g;
             entries[i].kind = tranche::role_of(g.kind);
@@ -1173,5 +1174,8 @@ mod tests {
         assert!(window.contains(rights_for_role(tranche::ROLE_MMIO).union(Rights::MINT).union(Rights::TRANSFER)));
         assert!(!window.contains(Rights::SHARE));
         assert_eq!(tranche::role_of(tranche::ROLE_MMIO | tranche::GRANT_DELEGATE), tranche::ROLE_MMIO);
+        let unbadged = tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED;
+        assert_eq!(tranche::role_of(unbadged), tranche::ROLE_SERVICE, "the spawner's marks never reach the child");
+        assert_eq!(rights_for_grant(unbadged), rights_for_grant(tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE));
     }
 }

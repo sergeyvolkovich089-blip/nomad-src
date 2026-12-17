@@ -263,6 +263,13 @@ pub trait LaunchSeam {
         let _ = (source, target, handles);
         Ok(())
     }
+    /// v13: one holder word to SRV.Net through the manager's door
+    /// (`GIVE`/`CLONE`/`KEEP`/`DROP`, netsockabi v6). The default has no
+    /// net plane.
+    fn net_word(&mut self, door: u64, op: u64, a0: u64, a1: u64) -> Result<(), u64> {
+        let _ = (door, op, a0, a1);
+        Err(permabi::PM_E_NO_SERVICE)
+    }
     /// The rights of the user whose FS session `fs_cap` is (SRV.Auth's
     /// word behind `auth_door`): `Ok(None)` for a session of no user (a
     /// system server's), `Err` when the user's rights cannot be had (no
@@ -459,6 +466,7 @@ pub(crate) fn fork<S: LaunchSeam>(
     };
     let mut fs_session = 0;
     let mut service = 0;
+    let mut net_cloned = 0;
     let child = (|| {
         fs_session = seam.fork_fs(parent.fs_session).map_err(resource)?;
         service = seam.endpoint_create(APP_SERVICE_BRAND).map_err(resource)?;
@@ -470,6 +478,12 @@ pub(crate) fn fork<S: LaunchSeam>(
             if parent.fork_grants & permabi::service_right(name).unwrap_or(0) != 0 {
                 let (source, badge) = fork_service(auth, name, pid).ok_or((permabi::PM_E_NO_SERVICE, 0))?;
                 seam.endpoint_grant(proc, source, badge).map_err(resource)?;
+                if name == permabi::SERVICE_NET {
+                    // v13: the child holds every socket the parent does.
+                    seam.net_word(source, netsockabi::NS_OP_CLONE, parent.pid, pid)
+                        .map_err(|e| (permabi::PM_E_RESOURCES, e))?;
+                    net_cloned = source;
+                }
             }
         }
         seam.manager_grant(proc, auth.service_ep, pid).map_err(resource)?;
@@ -498,6 +512,9 @@ pub(crate) fn fork<S: LaunchSeam>(
         })
     })();
     if child.is_err() {
+        if net_cloned != 0 {
+            let _ = seam.net_word(net_cloned, netsockabi::NS_OP_DROP, pid, 0);
+        }
         rollback_launch(seam, proc, fs_session, pool, service);
     }
     child
@@ -520,6 +537,13 @@ pub struct Limits {
     /// the same numbers in its own (srv-fs `GIVE`, before it runs).
     pub files: [u64; permabi::PM_FILE_PASSES_MAX],
     pub nfiles: usize,
+    /// v13: SRV.Net sockets of the caller the child holds too (`GIVE`,
+    /// before it runs).
+    pub socks: [u64; permabi::PM_SOCK_PASSES_MAX],
+    pub nsocks: usize,
+    /// v13: a respawn of a net app — the image keeps `socks` and lets go
+    /// of the rest (`KEEP`, just before the lift) instead of `GIVE`.
+    pub keep_socks: bool,
 }
 
 /// The most capabilities one launch hands on as descriptors.
@@ -550,6 +574,7 @@ impl Limits {
     pub const NONE: Self = Self {
         ceiling: u64::MAX, withhold: 0, fd_grants: [None; FD_GRANTS_MAX],
         files: [0; permabi::PM_FILE_PASSES_MAX], nfiles: 0,
+        socks: [0; permabi::PM_SOCK_PASSES_MAX], nsocks: 0, keep_socks: false,
     };
 }
 
@@ -756,7 +781,14 @@ pub fn launch<S: LaunchSeam>(
             (*conveyed, permabi::devices_app_brand(pid))
         } else if word == permabi::SERVICE_NET && *conveyed == auth.net_door {
             // `net` off the manager's door: each app its own badge (SRV.Net
-            // keys the sockets by it).
+            // keys the sockets by it). v13: the caller's sockets the child
+            // holds too.
+            for &h in limits.socks[..limits.nsocks].iter().filter(|_| !limits.keep_socks) {
+                if let Err(e) = seam.net_word(auth.net_door, netsockabi::NS_OP_GIVE, h, brand | pid << 32) {
+                    rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
+                    return Err((permabi::PM_E_NO_AUTHORITY, e));
+                }
+            }
             (*conveyed, permabi::net_app_brand(pid))
         } else {
             (*conveyed, word_brand(word))
@@ -819,6 +851,17 @@ pub fn launch<S: LaunchSeam>(
             rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
             return Err((permabi::PM_E_RESOURCES, e));
         }
+    }
+
+    // v13: an execve'd net app keeps the sockets it passed — before the
+    // new image runs, so nothing it opens is taken. (A lift that fails
+    // after this leaves the old image without its close-on-exec
+    // sockets.)
+    if limits.keep_socks {
+        for &h in &limits.socks[..limits.nsocks] {
+            let _ = seam.net_word(auth.net_door, netsockabi::NS_OP_KEEP, pid, h);
+        }
+        let _ = seam.net_word(auth.net_door, netsockabi::NS_OP_KEEP, pid, 0);
     }
 
     // 7. The lift.

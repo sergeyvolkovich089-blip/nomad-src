@@ -319,6 +319,13 @@ pub struct RealSeam {
     auth: Option<nomad::session::ClientSession>,
     /// v11: the pipe windows in use (bit per slot of PIPE_VA_BASE).
     pipe_slots: [u64; permabi::PM_PIPES_MAX / 64],
+    /// v13: the manager's own sender at SRV.Net, badged `ntpm` (the
+    /// holder words); minted at boot from the unbadged door. 0 — none.
+    net_manager: u64,
+    /// The manager's own sender at SRV.Auth, badged `aupm` (its users'
+    /// rights queries); minted at boot from the unbadged door. 0 — use
+    /// the door as conveyed.
+    auth_self: u64,
 }
 
 impl RealSeam {
@@ -335,6 +342,8 @@ impl RealSeam {
             auth_notify: 0,
             auth_watched: false,
             pipe_slots: [0; permabi::PM_PIPES_MAX / 64],
+            net_manager: 0,
+            auth_self: 0,
             anchor: match nomad::sleep::sleep_handle_create() {
                 SysResult::Ok(h) => Some(nomad::cap::CapHandle(h)),
                 SysResult::Err(_) => {
@@ -517,6 +526,7 @@ impl RealSeam {
     }
 
     fn ask_auth(&mut self, door: u64, data: [u64; 4]) -> Option<[u64; 4]> {
+        let door = if self.auth_self != 0 { self.auth_self } else { door };
         // A dead connection (SRV.Auth restarted) is opened once more.
         for _ in 0..2 {
             if self.auth.is_none() {
@@ -1210,6 +1220,29 @@ impl LaunchSeam for RealSeam {
             if reply.status != fs::FS_OK {
                 return Err(reply.status);
             }
+        }
+        Ok(())
+    }
+
+    fn net_word(&mut self, door: u64, op: u64, a0: u64, a1: u64) -> Result<(), u64> {
+        if door == 0 || door == VOID_CAP || self.net_manager == 0 {
+            return Err(permabi::PM_E_NO_SERVICE);
+        }
+        let mut conn = ReadConn::open(self.net_manager, self.as_cap, self.ring_va + 0x2000).ok_or(0x1F4u64)?;
+        let void = CapHandle(VOID_CAP as usize);
+        let mut msg = nomad::MsgRegs::ZEROED;
+        let data = netsockabi::Request { op, tag: 1, a0, a1 }.data();
+        msg.r[1..5].copy_from_slice(&data);
+        let mut reply_caps = [void; 4];
+        conn.get().call(&mut msg, &[void; 4], &mut reply_caps).map_err(|_| 0x1F5u64)?;
+        for cap in reply_caps {
+            if cap.0 as u64 != VOID_CAP {
+                let _ = nomad::cap::cap_destroy(cap);
+            }
+        }
+        let reply = netsockabi::Reply::decode(&[msg.r[1], msg.r[2], msg.r[3], msg.r[4]]);
+        if reply.status != netsockabi::NS_OK {
+            return Err(reply.status);
         }
         Ok(())
     }
@@ -2104,6 +2137,27 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let mut pipes = srv_exec::pipes::Pipes::new();
     let mut seam = RealSeam::new(as_cap, group);
     seam.auth_notify = sender;
+    // The doors come unbadged (each app's grant gets its own badge); the
+    // manager's own calls ride senders badged with its brands.
+    let own_sender = |door: u64, brand: u64| -> u64 {
+        if door == 0 {
+            return 0;
+        }
+        match nomad::cap::cap_mint(
+            nomad::caps::handle_of(door),
+            nomad::caps::kind_of(door),
+            Rights::WRITE.union(Rights::TRANSFER),
+            brand as usize,
+        ) {
+            SysResult::Ok(h) => nomad::caps::Cap::new(h, CapKind::Ref).word(),
+            SysResult::Err(_) => {
+                nomad::log::log(b"exec: no own sender at a door");
+                0
+            }
+        }
+    };
+    seam.net_manager = own_sender(net_door, permabi::PM_NET_BRAND);
+    seam.auth_self = own_sender(auth_door, permabi::PM_AUTH_BRAND);
     let mut world = LoopWorld {
         registry: &mut apps,
         // The caller's pending conveyor (the process round's store —

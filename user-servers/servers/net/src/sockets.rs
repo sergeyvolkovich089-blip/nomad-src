@@ -79,7 +79,9 @@ struct Entry {
     /// the server's life; the row index is NOT the id, a CLOSE frees
     /// the row for a later socket under a fresh id).
     id: u64,
-    owner: u64,
+    /// Who holds it (v6): the dialer, and the apps the manager gave it
+    /// to. It closes when the last one lets go.
+    holders: Vec<u64>,
     kind: Kind,
     dst: Option<IpEndpoint>,
     /// The local port: smoltcp hands a packet to the first socket that
@@ -176,6 +178,8 @@ pub struct SocketPlane {
     lingering: Vec<Lingering>,
     /// The clients' wake lanes.
     wakes: Vec<Wake>,
+    /// `KEEP` marks: `(owner, handle)` to survive the owner's execve.
+    keeps: Vec<(u64, u64)>,
     /// Bumped by every pass of the stack that moved packets: a client
     /// with a lookup in flight is told about each (smoltcp has no way
     /// to look at an answer without taking it).
@@ -229,6 +233,7 @@ impl SocketPlane {
             queries: Vec::new(),
             lingering: Vec::new(),
             wakes: Vec::new(),
+            keeps: Vec::new(),
             dns_epoch: 0,
             reserved_tcp: None,
             iface: IfaceInfo::default(),
@@ -343,7 +348,7 @@ impl SocketPlane {
     fn signature(&self, set: &SocketSet, owner: u64) -> u64 {
         use core::hash::{Hash, Hasher};
         let mut h = Fnv(0xcbf2_9ce4_8422_2325);
-        for e in self.entries.iter().flatten().filter(|e| e.owner == owner) {
+        for e in self.entries.iter().flatten().filter(|e| e.holders.contains(&owner)) {
             e.id.hash(&mut h);
             match e.kind {
                 Kind::Dgram => {
@@ -519,8 +524,7 @@ impl SocketPlane {
     /// A free row for one more of `owner`'s sockets (the table grows);
     /// `None` — `owner` already holds [`SOCKETS_PER_CLIENT`].
     fn free_slot(&mut self, owner: u64) -> Option<usize> {
-        let held = self.entries.iter().flatten().filter(|e| e.owner == owner).count();
-        if held >= SOCKETS_PER_CLIENT {
+        if self.held(owner) >= SOCKETS_PER_CLIENT {
             return None;
         }
         Some(match self.entries.iter().position(|e| e.is_none()) {
@@ -540,7 +544,7 @@ impl SocketPlane {
         }
         self.entries
             .iter()
-            .position(|e| matches!(e, Some(en) if en.id == handle && en.owner == owner))
+            .position(|e| matches!(e, Some(en) if en.id == handle && en.holders.contains(&owner)))
     }
 
     /// The datagram verbs' wall: a TCP lane (or door) under a UDP verb
@@ -595,7 +599,7 @@ impl SocketPlane {
 
         self.entries[slot] = Some(Entry {
             id,
-            owner,
+            holders: alloc::vec![owner],
             kind: Kind::Dgram,
             dst: Some(dst),
             port: src_port as u16,
@@ -635,7 +639,7 @@ impl SocketPlane {
         self.next = self.next.saturating_add(1);
         self.entries[slot] = Some(Entry {
             id,
-            owner,
+            holders: alloc::vec![owner],
             kind: Kind::Dgram,
             dst: None,
             port: port as u16,
@@ -802,34 +806,108 @@ impl SocketPlane {
             return Ok(());
         }
         let idx = self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
-        let entry = self.entries[idx].take().expect("checked by find");
-        self.release_entry(set, entry);
+        self.let_go(set, idx, owner);
         Ok(())
     }
 
-    fn release_entry(&mut self, set: &mut SocketSet, entry: Entry) {
+    /// `owner` stops holding row `idx`; the last holder's going closes it.
+    fn let_go(&mut self, set: &mut SocketSet, idx: usize, owner: u64) {
+        let Some(entry) = self.entries[idx].as_mut() else { return };
+        entry.holders.retain(|&h| h != owner);
+        if entry.holders.is_empty() {
+            let entry = self.entries[idx].take().expect("present");
+            self.release_entry(set, entry, owner);
+        }
+    }
+
+    fn release_entry(&mut self, set: &mut SocketSet, entry: Entry, closer: u64) {
         match entry.kind {
             Kind::Dgram => {
                 set.remove(entry.handle);
             }
             Kind::Listen | Kind::Stream => {
-                self.retire(set, entry.owner, entry.handle, entry.kind == Kind::Listen)
+                self.retire(set, closer, entry.handle, entry.kind == Kind::Listen)
             }
         }
     }
 
-    /// The client behind `owner` is gone: its sockets and lookups go too.
-    pub fn drop_owner(&mut self, set: &mut SocketSet, owner: u64) {
+    /// How many sockets `owner` holds.
+    fn held(&self, owner: u64) -> usize {
+        self.entries.iter().flatten().filter(|e| e.holders.contains(&owner)).count()
+    }
+
+    /// `owner`'s lookups end (they never pass to another holder).
+    pub fn drop_lookups(&mut self, set: &mut SocketSet, owner: u64) {
         let lookups: Vec<u64> =
             self.queries.iter().flatten().filter(|q| q.0 == owner).map(|q| q.1).collect();
         for id in lookups {
             self.dns_cancel(set, owner, id);
         }
+    }
+
+    /// `owner` is gone: its lookups end, it lets go of every socket, and
+    /// a socket nobody else holds closes.
+    pub fn drop_owner(&mut self, set: &mut SocketSet, owner: u64) {
+        self.drop_lookups(set, owner);
+        self.keeps.retain(|k| k.0 != owner);
         for idx in 0..self.entries.len() {
-            if let Some(entry) = self.entries[idx].take_if(|e| e.owner == owner) {
-                self.release_entry(set, entry);
+            if self.entries[idx].as_ref().is_some_and(|e| e.holders.contains(&owner)) {
+                self.let_go(set, idx, owner);
             }
         }
+    }
+
+    /// `GIVE` (v6): `dst` holds `src`'s socket `handle` too.
+    pub fn give(&mut self, src: u64, handle: u64, dst: u64) -> Result<(), u64> {
+        let idx = self.find(src, handle).ok_or(E_BAD_HANDLE)?;
+        if self.entries[idx].as_ref().is_some_and(|e| e.holders.contains(&dst)) {
+            return Ok(());
+        }
+        if self.held(dst) >= SOCKETS_PER_CLIENT {
+            return Err(E_REFUSED);
+        }
+        self.entries[idx].as_mut().expect("found").holders.push(dst);
+        Ok(())
+    }
+
+    /// `CLONE` (v6): `dst` holds every socket `src` holds — or none.
+    pub fn clone_holder(&mut self, src: u64, dst: u64) -> Result<(), u64> {
+        let new = self
+            .entries
+            .iter()
+            .flatten()
+            .filter(|e| e.holders.contains(&src) && !e.holders.contains(&dst))
+            .count();
+        if self.held(dst) + new > SOCKETS_PER_CLIENT {
+            return Err(E_REFUSED);
+        }
+        for e in self.entries.iter_mut().flatten() {
+            if e.holders.contains(&src) && !e.holders.contains(&dst) {
+                e.holders.push(dst);
+            }
+        }
+        Ok(())
+    }
+
+    /// `KEEP` (v6): `handle` ≠ 0 marks one of `owner`'s sockets to
+    /// survive its `execve`; 0 commits — `owner` lets go of the rest.
+    pub fn keep(&mut self, set: &mut SocketSet, owner: u64, handle: u64) -> Result<(), u64> {
+        if handle != NO_HANDLE {
+            self.find(owner, handle).ok_or(E_BAD_HANDLE)?;
+            if !self.keeps.contains(&(owner, handle)) {
+                self.keeps.push((owner, handle));
+            }
+            return Ok(());
+        }
+        self.drop_lookups(set, owner);
+        for idx in 0..self.entries.len() {
+            let Some(e) = self.entries[idx].as_ref() else { continue };
+            if e.holders.contains(&owner) && !self.keeps.contains(&(owner, e.id)) {
+                self.let_go(set, idx, owner);
+            }
+        }
+        self.keeps.retain(|k| k.0 != owner);
+        Ok(())
     }
 
     /// `POLL` — is a datagram waiting on the handle?
@@ -900,7 +978,7 @@ impl SocketPlane {
         self.next = self.next.saturating_add(1);
         self.entries[slot] = Some(Entry {
             id,
-            owner,
+            holders: alloc::vec![owner],
             kind: Kind::Stream,
             dst: Some(dst),
             port: src_port as u16,
@@ -935,7 +1013,7 @@ impl SocketPlane {
         self.next = self.next.saturating_add(1);
         self.entries[slot] = Some(Entry {
             id,
-            owner,
+            holders: alloc::vec![owner],
             kind: Kind::Listen,
             dst: None,
             port: port as u16,
@@ -970,6 +1048,7 @@ impl SocketPlane {
         let peer = socket.remote_endpoint();
         let port = entry.port;
         let accepted = entry.handle;
+        let door_holders = entry.holders.clone();
         // The accepted stream: the connected socket moves to a fresh
         // slot under a fresh id (POSIX's accepted fd).
         let Some(free) = self.free_slot(owner) else {
@@ -980,7 +1059,7 @@ impl SocketPlane {
         self.next = self.next.saturating_add(1);
         self.entries[free] = Some(Entry {
             id: acc_id,
-            owner,
+            holders: alloc::vec![owner],
             kind: Kind::Stream,
             dst: peer,
             port,
@@ -994,7 +1073,7 @@ impl SocketPlane {
         let lhandle = set.add(listener);
         self.entries[idx] = Some(Entry {
             id: handle,
-            owner,
+            holders: door_holders,
             kind: Kind::Listen,
             dst: None,
             port,
@@ -1261,6 +1340,40 @@ pub struct SocketsHandler<'a, 's, I: FrameIo> {
 }
 
 impl<I: FrameIo> SocketsHandler<'_, '_, I> {
+    /// The v6 holder words: the process manager's door only; apps are
+    /// named by pid (32 bits in GIVE's packed word).
+    fn manager(&mut self, badge: u64, req: &Request) -> Reply {
+        if badge != NET_MANAGER_BRAND {
+            return Reply::err(req.tag, E_REFUSED);
+        }
+        let app = |pid: u64| (pid != 0 && pid <= 0xFFFF_FFFF).then(|| net_app_badge(pid));
+        let done = match req.op {
+            NS_OP_GIVE => match (app(req.a1 & 0xFFFF_FFFF), app(req.a1 >> 32)) {
+                (Some(src), Some(dst)) if src != dst => self.plane.give(src, req.a0, dst),
+                _ => Err(E_BAD_ARGS),
+            },
+            NS_OP_CLONE => match (app(req.a0), app(req.a1)) {
+                (Some(src), Some(dst)) if src != dst => self.plane.clone_holder(src, dst),
+                _ => Err(E_BAD_ARGS),
+            },
+            NS_OP_KEEP => match app(req.a0) {
+                Some(owner) => self.plane.keep(self.set, owner, req.a1),
+                None => Err(E_BAD_ARGS),
+            },
+            _ => match app(req.a0) {
+                Some(owner) => {
+                    self.plane.drop_owner(self.set, owner);
+                    Ok(())
+                }
+                None => Err(E_BAD_ARGS),
+            },
+        };
+        match done {
+            Ok(()) => Reply::ok(req.tag, 0, 0),
+            Err(code) => Reply::err(req.tag, code),
+        }
+    }
+
     fn release_caps(&mut self, caps: [u64; 4]) {
         for cap in caps {
             if cap != nomad::wire::VOID_CAP && cap != 0 {
@@ -1272,7 +1385,14 @@ impl<I: FrameIo> SocketsHandler<'_, '_, I> {
 
 impl<'a, 's, I: FrameIo> nomad::server::Handler for SocketsHandler<'a, 's, I> {
     fn disconnected(&mut self, badge: u64) {
-        self.plane.drop_owner(self.set, badge);
+        // An app's sockets are the manager's to end (its DROP, KEEP):
+        // the session of an execve'd image, or of a child that never
+        // connected, says nothing about them. Others end here.
+        if is_app_badge(badge) {
+            self.plane.drop_lookups(self.set, badge);
+        } else {
+            self.plane.drop_owner(self.set, badge);
+        }
         if let Some(cap) = self.plane.take_wake(badge) {
             self.io.release(cap);
         }
@@ -1286,6 +1406,7 @@ impl<'a, 's, I: FrameIo> nomad::server::Handler for SocketsHandler<'a, 's, I> {
     fn request(&mut self, badge: u64, data: [u64; 4], mut caps: [u64; 4]) -> nomad::server::Reply {
         let req = Request::decode(&data);
         let reply = match req.op {
+            NS_OP_GIVE | NS_OP_CLONE | NS_OP_KEEP | NS_OP_DROP => self.manager(badge, &req),
             NS_OP_SET_WAKE if caps[0] != nomad::wire::VOID_CAP && caps[0] != 0 => {
                 let lane = core::mem::replace(&mut caps[0], nomad::wire::VOID_CAP);
                 if let Some(old) = self.plane.set_wake(self.set, badge, lane) {
@@ -2256,7 +2377,7 @@ mod tests {
         w.dial(0xAA, HOME, 80, 5000).unwrap();
         w.run(6, 1);
         assert_eq!(w.state(0xBB, door), STREAM_ESTABLISHED);
-        let dialed = w.plane.entries.iter().flatten().find(|e| e.owner == 0xAA).unwrap().handle;
+        let dialed = w.plane.entries.iter().flatten().find(|e| e.holders.contains(&0xAA)).unwrap().handle;
         w.set.get_mut::<tcp::Socket>(dialed).abort();
         w.run(6, 1);
         assert_eq!(w.plane.stream_accept(&mut w.set, 0xBB, door).unwrap_err(), E_EMPTY);
@@ -2273,7 +2394,7 @@ mod tests {
         let mut w = World::new();
         let door = w.plane.stream_listen(&mut w.set, 0xBB, 80).unwrap();
         let client = w.dial(0xAA, HOME, 80, 5000).unwrap();
-        let dialed = w.plane.entries.iter().flatten().find(|e| e.owner == 0xAA).unwrap().handle;
+        let dialed = w.plane.entries.iter().flatten().find(|e| e.holders.contains(&0xAA)).unwrap().handle;
         let handle = w.plane.entries.iter().flatten().find(|e| e.id == door).unwrap().handle;
         // Only the SYN crosses; then the dialer vanishes without a word.
         while w.set.get::<tcp::Socket>(handle).state() == tcp::State::Listen {
@@ -2285,7 +2406,7 @@ mod tests {
         assert_eq!(w.state(0xBB, door), STREAM_CONNECTING);
         let _ = client;
         w.set.remove(dialed);
-        w.plane.entries.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.owner == 0xAA)).unwrap().take();
+        w.plane.entries.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.holders.contains(&0xAA))).unwrap().take();
         w.run(30, 1000);
         assert_eq!(w.set.get::<tcp::Socket>(handle).state(), tcp::State::Listen);
     }
@@ -2361,6 +2482,112 @@ mod tests {
         w.io.fails = false;
         assert_eq!(w.recv(0xBB, lane).unwrap(), b"KEEP");
         assert_eq!(w.recv(0xBB, lane).unwrap_err(), E_EMPTY);
+    }
+
+    fn manager_word(w: &mut World, badge: u64, op: u64, a0: u64, a1: u64) -> u64 {
+        let mut handler = SocketsHandler {
+            plane: &mut w.plane,
+            set: &mut w.set,
+            io: &mut w.io,
+            cx: w.iface.context(),
+        };
+        let void = nomad::wire::VOID_CAP;
+        match handler.request(badge, [op, 7, a0, a1], [void; 4]) {
+            nomad::server::Reply::Sync { data, .. } => Reply::decode(&data).status,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// v6: a lane given to a child serves both; the parent's close does
+    /// not end it; the last holder's close sends the FIN.
+    #[test]
+    fn a_given_lane_lives_until_its_last_holder_closes() {
+        let (parent, child) = (net_app_badge(10), net_app_badge(11));
+        let mut w = World::new();
+        let door = w.plane.stream_listen(&mut w.set, 0xBB, 80).unwrap();
+        let lane = w.dial(parent, HOME, 80, 5000).unwrap();
+        w.run(6, 1);
+        let (peer, _) = w.plane.stream_accept(&mut w.set, 0xBB, door).unwrap();
+        assert_eq!(manager_word(&mut w, NET_MANAGER_BRAND, NS_OP_GIVE, lane, 10 | 11 << 32), NS_OK);
+        assert_eq!(w.send(child, lane, b"KID"), 3);
+        w.plane.close(&mut w.set, parent, lane).unwrap();
+        assert_eq!(w.plane.stream_state(&mut w.set, parent, lane).unwrap_err(), E_BAD_HANDLE);
+        w.run(6, 1);
+        assert_eq!(w.recv(0xBB, peer).unwrap(), b"KID");
+        assert_eq!(w.recv(0xBB, peer).unwrap_err(), E_EMPTY, "no FIN while the child holds it");
+        w.plane.close(&mut w.set, child, lane).unwrap();
+        w.run(6, 1);
+        assert_eq!(w.recv(0xBB, peer).unwrap(), b"", "the last close is the FIN");
+    }
+
+    /// v6: data landing on a shared lane wakes every holder that waits
+    /// (a forked child blocked in recv, and its parent).
+    #[test]
+    fn data_on_a_shared_lane_wakes_every_holder() {
+        let (parent, child) = (net_app_badge(30), net_app_badge(31));
+        let mut w = World::new();
+        let door = w.plane.stream_listen(&mut w.set, 0xBB, 80).unwrap();
+        let lane = w.dial(parent, HOME, 80, 5000).unwrap();
+        w.run(6, 1);
+        let (peer, _) = w.plane.stream_accept(&mut w.set, 0xBB, door).unwrap();
+        assert_eq!(manager_word(&mut w, NET_MANAGER_BRAND, NS_OP_CLONE, 30, 31), NS_OK);
+        assert_eq!(w.plane.set_wake(&mut w.set, parent, 0x71), None);
+        assert_eq!(w.plane.set_wake(&mut w.set, child, 0x72), None);
+        w.run(3, 1);
+        w.plane.ring(&w.set, &mut w.io, true);
+        w.io.woken.clear();
+        assert_eq!(w.send(0xBB, peer, b"DATA"), 4);
+        w.plane.settle(&w.set);
+        w.run(6, 1);
+        w.plane.ring(&w.set, &mut w.io, true);
+        assert!(w.io.woken.contains(&0x71) && w.io.woken.contains(&0x72), "{:?}", w.io.woken);
+        assert_eq!(w.recv(child, lane).unwrap(), b"DATA");
+    }
+
+    /// v6: an app's session ending leaves its sockets (an execve'd image
+    /// reconnects); the manager's DROP ends them; others end at once.
+    #[test]
+    fn an_app_socket_outlives_its_session_until_drop() {
+        let app = net_app_badge(12);
+        let mut w = World::new();
+        let door = w.plane.stream_listen(&mut w.set, app, 80).unwrap();
+        let mut handler = SocketsHandler {
+            plane: &mut w.plane,
+            set: &mut w.set,
+            io: &mut w.io,
+            cx: w.iface.context(),
+        };
+        handler.disconnected(app);
+        handler.disconnected(0xAA);
+        assert!(w.plane.stream_state(&mut w.set, app, door).is_ok());
+        assert_eq!(manager_word(&mut w, NET_MANAGER_BRAND, NS_OP_DROP, 12, 0), NS_OK);
+        assert_eq!(w.plane.stream_state(&mut w.set, app, door).unwrap_err(), E_BAD_HANDLE);
+        assert!(w.plane.entries.iter().flatten().next().is_none());
+    }
+
+    /// v6: CLONE copies every holding (fork); KEEP keeps the marked ones
+    /// (execve); only the manager's badge is heard; a stranger's handle
+    /// cannot be given.
+    #[test]
+    fn clone_keep_and_the_manager_wall() {
+        let (a, b) = (net_app_badge(20), net_app_badge(21));
+        let mut w = World::new();
+        let one = w.plane.stream_listen(&mut w.set, a, 80).unwrap();
+        let two = w.plane.stream_listen(&mut w.set, a, 81).unwrap();
+        let other = w.plane.stream_listen(&mut w.set, 0xCC, 82).unwrap();
+        assert_eq!(manager_word(&mut w, a, NS_OP_CLONE, 20, 21), E_REFUSED, "an app is not the manager");
+        assert_eq!(manager_word(&mut w, NET_MANAGER_BRAND, NS_OP_GIVE, other, 20 | 21 << 32), E_BAD_HANDLE);
+        assert_eq!(manager_word(&mut w, NET_MANAGER_BRAND, NS_OP_CLONE, 20, 20), E_BAD_ARGS);
+        assert_eq!(manager_word(&mut w, NET_MANAGER_BRAND, NS_OP_CLONE, 20, 21), NS_OK);
+        assert!(w.plane.stream_state(&mut w.set, b, one).is_ok());
+        assert!(w.plane.stream_state(&mut w.set, b, two).is_ok());
+        assert!(w.plane.stream_state(&mut w.set, b, other).is_err());
+        assert_eq!(manager_word(&mut w, NET_MANAGER_BRAND, NS_OP_KEEP, 21, other), E_BAD_HANDLE);
+        assert_eq!(manager_word(&mut w, NET_MANAGER_BRAND, NS_OP_KEEP, 21, two), NS_OK);
+        assert_eq!(manager_word(&mut w, NET_MANAGER_BRAND, NS_OP_KEEP, 21, 0), NS_OK);
+        assert!(w.plane.stream_state(&mut w.set, b, one).is_err());
+        assert!(w.plane.stream_state(&mut w.set, b, two).is_ok());
+        assert!(w.plane.stream_state(&mut w.set, a, one).is_ok(), "a still holds it");
     }
 
     /// Every conveyed cap is released, whatever the opcode asks for.

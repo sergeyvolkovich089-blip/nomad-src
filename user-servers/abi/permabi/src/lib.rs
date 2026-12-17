@@ -171,7 +171,8 @@
 /// v10 (2026-12-16, ROADMAP B.4 process model C): process groups and
 /// sessions, control events for every program, the launch attributes.
 /// v11: pipes the manager owns. v12 (2026-12-17): `FILE_PASS`.
-pub const PM_VERSION: u64 = 12;
+/// v13: `SOCK_PASS` — net sockets handed to the child.
+pub const PM_VERSION: u64 = 13;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -355,6 +356,16 @@ pub const PM_OP_FORK_STATUS: u64 = 29;
 pub const PM_OP_FILE_PASS: u64 = 30;
 /// Files one launch hands on at most ([`PM_OP_FILE_PASS`]).
 pub const PM_FILE_PASSES_MAX: usize = 64;
+/// `SOCK_PASS` (v13): `arg` = a socket handle the caller holds at
+/// SRV.Net; its next launch hands the child the same socket under the
+/// same handle (SRV.Net `GIVE`, before the child runs), a respawn keeps
+/// it (every socket not passed closes for the new image). A socket the
+/// caller does not hold refuses the launch. A manager without SRV.Net
+/// refuses [`PM_E_NO_SERVICE`] at the pass. `fork` needs no pass: the
+/// child holds every socket the parent does.
+pub const PM_OP_SOCK_PASS: u64 = 32;
+/// Sockets one launch hands on at most ([`PM_OP_SOCK_PASS`]).
+pub const PM_SOCK_PASSES_MAX: usize = 64;
 
 /// A pipe's read end ([`PM_OP_PIPE_CLOSE`], [`PM_OP_PIPE_PASS`]).
 pub const PM_PIPE_READ: u64 = 1;
@@ -909,7 +920,7 @@ impl Request {
             PM_OP_INFO | PM_OP_NARROW => [self.opcode, self.tag, self.arg, self.arg2],
             PM_OP_LAUNCH_ATTR | PM_OP_RUNTIME | PM_OP_SETPGID | PM_OP_SETSID | PM_OP_GETPGID | PM_OP_STOPPED
             | PM_OP_PIPE_CREATE | PM_OP_PIPE_CAPS | PM_OP_PIPE_CLOSE | PM_OP_PIPE_PASS
-            | PM_OP_FORK | PM_OP_GETPPID | PM_OP_FORK_STATUS | PM_OP_FILE_PASS => {
+            | PM_OP_FORK | PM_OP_GETPPID | PM_OP_FORK_STATUS | PM_OP_FILE_PASS | PM_OP_SOCK_PASS => {
                 [self.opcode, self.tag, self.arg, self.arg2]
             }
             PM_OP_KILL | PM_OP_STATUS | PM_OP_RESPAWN | PM_OP_AUTHORIZE | PM_OP_UNWATCH | PM_OP_LIST => {
@@ -974,6 +985,7 @@ impl Request {
                 | PM_OP_GETPPID
                 | PM_OP_FORK_STATUS
                 | PM_OP_FILE_PASS
+                | PM_OP_SOCK_PASS
         )
     }
 }
@@ -1138,7 +1150,8 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 2048);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 12, "files handed to the child");
+        assert_eq!(PM_VERSION, 13, "sockets handed to the child");
+        assert_eq!(PM_OP_SOCK_PASS, 32, "31 is kept for the plugin gate");
         assert_eq!(PM_PID_FIRST, 0x1000, "the manager's first pid");
         assert_eq!(PM_PID_MAX, 0x7FFF_FFFF, "the wrap word (C's pid_t)");
         assert_eq!(PM_WAIT_FLAG_NOHANG, 1);

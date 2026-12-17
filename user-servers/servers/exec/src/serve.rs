@@ -159,6 +159,9 @@ pub struct LaunchAttrs {
     /// v12 `FILE_PASS`: FS handles of the caller the child gets.
     pub files: [u64; permabi::PM_FILE_PASSES_MAX],
     pub nfiles: usize,
+    /// v13 `SOCK_PASS`: SRV.Net sockets of the caller the child gets.
+    pub socks: [u64; permabi::PM_SOCK_PASSES_MAX],
+    pub nsocks: usize,
 }
 
 /// The most pipes one launch hands on (each takes three grants).
@@ -168,7 +171,13 @@ impl LaunchAttrs {
     pub const NONE: Self = Self {
         signals: None, pgroup: None, setsid: false, passes: [0; PASSES_MAX], npasses: 0,
         files: [0; permabi::PM_FILE_PASSES_MAX], nfiles: 0,
+        socks: [0; permabi::PM_SOCK_PASSES_MAX], nsocks: 0,
     };
+
+    /// The sockets the child gets.
+    pub fn socks(&self) -> &[u64] {
+        &self.socks[..self.nsocks]
+    }
 
     /// The FS handles the child gets.
     pub fn files(&self) -> &[u64] {
@@ -291,6 +300,24 @@ impl ArgvStore {
         }
         self.attrs.files[self.attrs.nfiles] = handle;
         self.attrs.nfiles += 1;
+        true
+    }
+
+    /// `SOCK_PASS`: the next launch of `brand` hands on its socket
+    /// `handle` (SRV.Net checks it at the launch); the rules of
+    /// [`Self::pass_file`].
+    pub fn pass_sock(&mut self, brand: u64, handle: u64) -> bool {
+        if handle == 0 || !self.claim(brand) {
+            return false;
+        }
+        if self.attrs.socks().contains(&handle) {
+            return true;
+        }
+        if self.attrs.nsocks == permabi::PM_SOCK_PASSES_MAX {
+            return false;
+        }
+        self.attrs.socks[self.attrs.nsocks] = handle;
+        self.attrs.nsocks += 1;
         true
     }
 
@@ -441,8 +468,25 @@ fn end_row<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, word: u6
     if let Some(ps) = seam.pipe_seam() {
         state.pipes.on_death(ps, app.pid);
     }
+    net_drop(state.authority.net_door, seam, &app);
     Ok(())
 }
+
+/// Whether `app` holds the net plane off the manager's door (its badge
+/// there is `nt` + pid, and its sockets are the manager's to end).
+fn net_app(door: u64, app: &App) -> bool {
+    door != 0 && app.fork_grants & permabi::service_right(permabi::SERVICE_NET).unwrap_or(0) != 0
+}
+
+/// v13: a dead app lets go of its sockets (SRV.Net `DROP`; its session
+/// ending alone does not end them).
+pub(crate) fn net_drop<S: LaunchSeam>(door: u64, seam: &mut S, app: &App) {
+    if net_app(door, app) {
+        let _ = seam.net_word(door, netsockabi::NS_OP_DROP, app.pid, 0);
+    }
+}
+
+
 
 /// One event to one living row (v10). `SIGKILL` ends it. A program
 /// whose runtime reads its door gets the word there; one without a
@@ -789,6 +833,17 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             // v12: the caller's files the child gets (srv-fs GIVE).
             limits.files = attrs.files;
             limits.nfiles = attrs.nfiles;
+            // v13: the caller's sockets the child gets (SRV.Net GIVE); a
+            // net app's respawn keeps them instead (KEEP).
+            limits.socks = attrs.socks;
+            limits.nsocks = attrs.nsocks;
+            if let Some(pid) = displace {
+                let old = state.registry.by_pid(pid);
+                limits.keep_socks = old.is_some_and(|o| net_app(state.authority.net_door, &o));
+                if !limits.keep_socks {
+                    limits.nsocks = 0;
+                }
+            }
             if let Some(p) = parent {
                 // No purse: the program's own launch. The caps arrive
                 // packed (a train has no gaps): a console launch's
@@ -887,6 +942,11 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     launched
                 }
                 Err((code, detail)) => {
+                    // The sockets a refused launch gave go back (the
+                    // launch may have failed after its GIVEs).
+                    if limits.nsocks != 0 && !limits.keep_socks {
+                        let _ = seam.net_word(state.authority.net_door, netsockabi::NS_OP_DROP, pid, 0);
+                    }
                     // A refused respawn: the row keeps running — the
                     // bind's suppression must come OFF (the old ctx's
                     // eventual death is a death again, the honest
@@ -1078,6 +1138,20 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             if caller_row(state.registry, brand).filter(|a| a.exit.is_none()).is_none() {
                 Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY)
             } else if state.pending.pass_file(brand, req.arg) {
+                Reply::words(req.tag, 0, 0)
+            } else {
+                Reply::err_detail(req.tag, PM_E_ARGS, req.arg)
+            }
+        }
+        permabi::PM_OP_SOCK_PASS => {
+            let me = caller_row(state.registry, brand).filter(|a| a.exit.is_none());
+            if me.is_none() {
+                Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY)
+            } else if !me.is_some_and(|a| net_app(state.authority.net_door, &a)) {
+                // No net plane, or one the launcher conveyed (its sockets
+                // are not under the caller's own badge): they stay.
+                Reply::err(req.tag, permabi::PM_E_NO_SERVICE)
+            } else if state.pending.pass_sock(brand, req.arg) {
                 Reply::words(req.tag, 0, 0)
             } else {
                 Reply::err_detail(req.tag, PM_E_ARGS, req.arg)
@@ -1466,6 +1540,10 @@ mod tests {
         /// `fs_give` calls: (source, target brand, handles).
         gives: Vec<(u64, u64, Vec<u64>)>,
         give_refusal: Option<u64>,
+        /// `net_word` calls: (door, op, a0, a1).
+        nets: Vec<(u64, u64, u64, u64)>,
+        /// What SRV.Net answers a GIVE.
+        net_refusal: Option<u64>,
         split_from: Vec<u64>,
         /// The console senders granted (sender, role).
         consoles: Vec<(u64, u64)>,
@@ -1498,6 +1576,8 @@ mod tests {
                 fs_clone: None,
                 cloned_from: Vec::new(),
                 gives: Vec::new(),
+                nets: Vec::new(),
+                net_refusal: None,
                 give_refusal: None,
                 split_from: Vec::new(),
                 consoles: Vec::new(),
@@ -1528,6 +1608,13 @@ mod tests {
             self.fs_quotas.push(handles);
             self.cloned_from.push(fs_cap);
             Ok(self.fs_clone.map(|cap| (cap, cap + 1)))
+        }
+        fn net_word(&mut self, door: u64, op: u64, a0: u64, a1: u64) -> Result<(), u64> {
+            self.nets.push((door, op, a0, a1));
+            match self.net_refusal {
+                Some(e) if op == netsockabi::NS_OP_GIVE => Err(e),
+                _ => Ok(()),
+            }
         }
         fn fs_give(&mut self, source: u64, target: u64, handles: &[u64]) -> Result<(), u64> {
             if let Some(e) = self.give_refusal {
@@ -1919,6 +2006,63 @@ mod tests {
         assert_eq!((refused.status, refused.word0), (permabi::PM_E_NO_AUTHORITY, fs::FS_E_BAD_HANDLE));
         // Not a registered app: no files to pass.
         assert_eq!(serve(&mut perm, &mut seam_for(fs_only), pass(5), 0xDEAD).status, permabi::PM_E_NO_AUTHORITY);
+    }
+
+    /// v13: a program hands its sockets to a child (SRV.Net GIVE from
+    /// its pid to the child's, before the child runs); a refused GIVE
+    /// refuses the launch and takes back what was given; a dead net app
+    /// lets go of its sockets (DROP).
+    #[test]
+    fn a_program_hands_its_sockets_to_a_child() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let void = [permabi::VOID_CAP; 4];
+        let net_app = b"<app name=\"n\"><grant service=\"fs\"/><grant service=\"net\"/></app>";
+        let seam_for = |text: &[u8]| {
+            let mut seam = FakeSeam::new();
+            seam.files.push((9, signed_sidecar(text, b"image bytes")));
+            seam.images.push((7, image_digest(b"image bytes")));
+            seam.fs_clone = Some(0x800);
+            seam.app_pool = Some(0x900);
+            seam
+        };
+        let pass = |h| Request { opcode: permabi::PM_OP_SOCK_PASS, arg: h, arg2: 0, ..launch_req() };
+        // No net plane: the pass refuses (libposix then leaves the
+        // socket behind, as before).
+        let q = serve(&mut perm, &mut seam_for(net_app), launch_req(), 0xAA).word0;
+        assert_eq!(serve(&mut perm, &mut seam_for(net_app), pass(3), q).status, permabi::PM_E_NO_SERVICE);
+        perm.authority.net_door = 0x66;
+        // Net the launcher conveyed (caps[2]): not under the app's own
+        // badge — refused the same way.
+        let conveyed = serve(&mut perm, &mut seam_for(net_app), launch_req(), 0xAA).word0;
+        assert_eq!(serve(&mut perm, &mut seam_for(net_app), pass(3), conveyed).status, permabi::PM_E_NO_SERVICE);
+        // Net off the manager's door: the parent's sockets can go.
+        let caps = [0x40, 0x51, permabi::VOID_CAP, permabi::VOID_CAP];
+        let p = serve(&mut perm, &mut seam_for(net_app), Request { caps, ..launch_req() }, 0xAA).word0;
+        let (give, drop) = (netsockabi::NS_OP_GIVE, netsockabi::NS_OP_DROP);
+        for h in [3, 4, 3] {
+            assert_eq!(serve(&mut perm, &mut seam_for(net_app), pass(h), p).status, PM_OK);
+        }
+        let mut seam = seam_for(net_app);
+        let child = serve(&mut perm, &mut seam, Request { caps: void, ..launch_req() }, p);
+        assert_eq!(child.status, PM_OK);
+        let c = child.word0;
+        assert_eq!(seam.nets, [(0x66, give, 3, p | c << 32), (0x66, give, 4, p | c << 32)]);
+        // A socket the parent does not hold: refused whole, given back.
+        assert_eq!(serve(&mut perm, &mut seam_for(net_app), pass(9), p).status, PM_OK);
+        let mut seam = seam_for(net_app);
+        seam.net_refusal = Some(netsockabi::E_BAD_HANDLE);
+        let refused = serve(&mut perm, &mut seam, Request { caps: void, ..launch_req() }, p);
+        assert_eq!((refused.status, refused.word0), (permabi::PM_E_NO_AUTHORITY, netsockabi::E_BAD_HANDLE));
+        assert_eq!(seam.nets.last().map(|n| n.1), Some(drop));
+        // The child is killed: its holdings end.
+        let mut seam = seam_for(net_app);
+        assert_eq!(serve(&mut perm, &mut seam, Request { opcode: PM_OP_SIGNAL, arg: c, arg2: 9, caps: void, ..launch_req() }, p).status, PM_OK);
+        assert_eq!(seam.nets, [(0x66, drop, c, 0)]);
+        // Not a registered app: nothing to pass.
+        assert_eq!(serve(&mut perm, &mut seam_for(net_app), pass(3), 0xDEAD).status, permabi::PM_E_NO_AUTHORITY);
     }
 
     /// A launch takes only its own brand's pending words: another
@@ -2483,6 +2627,32 @@ mod tests {
         };
         let reply = serve(&mut perm, &mut seam, wait, 0xAA);
         assert_eq!(reply, Reply::waited(4, 1, (1 << 60) | 5));
+    }
+
+    /// v13: an execve'd net app keeps the sockets it passed (KEEP each,
+    /// then the commit); none is given to anyone.
+    #[test]
+    fn an_execve_keeps_the_passed_sockets() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        perm.authority.net_door = 0x66;
+        let net_app = b"<app name=\"n\"><grant service=\"fs\"/><grant service=\"net\"/></app>";
+        let mut seam = FakeSeam::new();
+        seam.files.push((9, signed_sidecar(net_app, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        let caps = [0x40, 0x51, permabi::VOID_CAP, permabi::VOID_CAP];
+        let pid = serve(&mut perm, &mut seam, Request { caps, ..launch_req() }, 0xAA).word0;
+        let pass = Request { opcode: permabi::PM_OP_SOCK_PASS, arg: 5, arg2: 0, caps: [VOID_CAP; 4], ..launch_req() };
+        assert_eq!(serve(&mut perm, &mut seam, pass, pid).status, PM_OK);
+        let arm = Request { opcode: PM_OP_RESPAWN, tag: 3, arg: pid, arg2: 0, caps: [VOID_CAP; 4] };
+        assert_eq!(serve(&mut perm, &mut seam, arm, pid).status, PM_OK);
+        seam.nets.clear();
+        let reply = serve(&mut perm, &mut seam, Request { caps, ..launch_req() }, pid);
+        assert_eq!((reply.status, reply.word0), (PM_OK, pid));
+        let keep = netsockabi::NS_OP_KEEP;
+        assert_eq!(seam.nets, [(0x66, keep, pid, 5), (0x66, keep, pid, 0)]);
     }
 
     #[test]

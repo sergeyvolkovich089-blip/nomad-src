@@ -96,8 +96,9 @@
 /// keep their numbers, the stream words land at the table's end.
 /// v4: the resolver + interface wing (ops 14..16 — DNS_START,
 /// DNS_POLL, IFACE_INFO; the stack's DHCPv4 lease or static facts
-/// answer them). v5: [`NS_OP_SET_WAKE`].
-pub const VERSION: u64 = 5;
+/// answer them). v5: [`NS_OP_SET_WAKE`]. v6: sockets with several
+/// holders — the process manager's GIVE/CLONE/KEEP/DROP (ops 18..21).
+pub const VERSION: u64 = 6;
 
 // ---------------------------------------------------------------------------
 // Opcodes
@@ -173,6 +174,24 @@ pub const NS_OP_IFACE_INFO: u64 = 16;
 /// lane per client; a second replaces the first. An older server
 /// answers [`E_BAD_OPCODE`], and the client keeps polling.
 pub const NS_OP_SET_WAKE: u64 = 17;
+/// `GIVE` (v6, the manager's door only — [`NET_MANAGER_BRAND`]): the
+/// socket `a0` that app `a1 & 0xFFFF_FFFF` holds gains the holder app
+/// `a1 >> 32` under the same handle (a launched child). Apps are named
+/// by pid ([`net_app_badge`]). The source must hold it
+/// ([`E_BAD_HANDLE`]); the target must have room ([`E_REFUSED`]).
+pub const NS_OP_GIVE: u64 = 18;
+/// `CLONE` (v6, manager only): every socket app `a0` holds gains app
+/// `a1` (a forked child). All or nothing: no room → [`E_REFUSED`].
+pub const NS_OP_CLONE: u64 = 19;
+/// `KEEP` (v6, manager only): app `a0` replaces its image (`execve`).
+/// `a1` ≠ 0 marks that handle to survive; `a1` = 0 commits: the app
+/// stops holding every socket not marked.
+pub const NS_OP_KEEP: u64 = 20;
+/// `DROP` (v6, manager only): app `a0` is gone — it stops holding
+/// everything; a socket nobody holds closes. An app's sockets end only
+/// by its own CLOSE, KEEP or DROP: its session ending (an `execve`, a
+/// child that never connected) does not touch them.
+pub const NS_OP_DROP: u64 = 21;
 
 // ---------------------------------------------------------------------------
 // Status codes
@@ -496,6 +515,23 @@ pub const fn send_to_src(a1: u64) -> u64 {
 /// composition's `ROLE_SERVICE` grant that `NsClient` looks up).
 pub const NET_SERVICE_BRAND: u64 = u32::from_le_bytes(*b"nsrv") as u64;
 
+/// The process manager's own door (permabi's `PM_NET_BRAND`): the only
+/// badge the v6 holder words answer.
+pub const NET_MANAGER_BRAND: u64 = u32::from_le_bytes(*b"ntpm") as u64;
+/// The tag of an app's badge (permabi's `NET_APP_TAG`).
+pub const NET_APP_TAG: u16 = u16::from_le_bytes(*b"nt");
+
+/// An app's badge at the net door: its pid under [`NET_APP_TAG`]
+/// (permabi's `net_app_brand`).
+pub const fn net_app_badge(pid: u64) -> u64 {
+    (NET_APP_TAG as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
+/// Whether `badge` is an app's (the manager decides its holdings).
+pub const fn is_app_badge(badge: u64) -> bool {
+    badge >> 48 == NET_APP_TAG as u64
+}
+
 // ---------------------------------------------------------------------------
 // Host tests: the wire contract pinned (the frozen-ABI discipline —
 // these bytes are the protocol, not the implementation).
@@ -591,7 +627,8 @@ mod tests {
 
     #[test]
     fn the_v5_wake_word_appends_to_the_frozen_table() {
-        assert_eq!((NS_OP_SET_WAKE, VERSION), (17, 5));
+        assert_eq!((NS_OP_SET_WAKE, VERSION), (17, 6));
+        assert_eq!((NS_OP_GIVE, NS_OP_CLONE, NS_OP_KEEP, NS_OP_DROP), (18, 19, 20, 21));
         let req = Request::set_wake(9);
         assert_eq!(Request::decode(&req.data()), req);
     }
