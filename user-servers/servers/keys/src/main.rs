@@ -292,6 +292,21 @@ impl Clock for RealClock {
     }
 }
 
+/// `perm.crashtest_ms` (stand only): arm the one fault if this instance
+/// started before the moment (a restart, started after it, is immune).
+fn arm_crash_test(ms: Option<u64>) {
+    let Some(ms) = ms else { return };
+    let (nomad::SysResult::Ok(now), nomad::SysResult::Ok(freq)) = (nomad::time::time_boot(), nomad::time::time_freq())
+    else {
+        return;
+    };
+    let at = (ms as u128 * freq as u128 / 1000) as u64;
+    if (now as u64) < at {
+        srv_keys::serve::CRASH_AT.store(at.max(1), core::sync::atomic::Ordering::Relaxed);
+        nomad::log::log(b"keys: crash test armed");
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     // SAFETY: the loader mapped the tranche page before TASK_START.
@@ -314,7 +329,10 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     // The facts: a malformed window refuses to boot (never a silent
     // fallback to a weaker gate); no window is the documented default.
     let (checking, key) = match srv_perm::vars::gate_from_config(&tranche, as_cap) {
-        Ok(v) => (v.checking, v.key),
+        Ok(v) => {
+            arm_crash_test(v.crashtest_ms);
+            (v.checking, v.key)
+        }
         Err(srv_perm::vars::GateFactsError::NoWindow) => (true, DEV_PUBKEY),
         Err(_) => fail(b"keys: bad facts window (the closed dictionary)", 2),
     };

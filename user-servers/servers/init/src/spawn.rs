@@ -135,6 +135,9 @@ pub struct Spawned {
     /// source of every future client sender ref (the old rule — the
     /// spawner keeps the endpoint's mint source — carried over).
     pub doorbell: CapHandle,
+    /// The doorbell is the predecessor's ([`respawn_on_door`]): never
+    /// released on a rollback.
+    pub door_reused: bool,
 }
 
 /// The spawn path's kernel effects **around** the loader pipeline: the
@@ -244,16 +247,54 @@ pub fn spawn_with<S: LoaderSys + SupervisorSys>(
     extra_grants: &[Entry],
     badge: u64,
     prio: usize,
+    placement: nomad::loader::Placement,
+) -> Result<Spawned, SpawnError> {
+    spawn_on(sys, auth, plan, image, extra_grants, badge, prio, placement, None)
+}
+
+/// [`spawn_with`] on an existing door: a restarted server receives on the
+/// channel its predecessor had, so every client keeps its sender and only
+/// has to connect again (SERVER-IPC, P1 «восстановление клиентов»). The
+/// door stays the spawner's: a refusal never destroys it.
+pub fn respawn_on_door<S: LoaderSys + SupervisorSys>(
+    sys: &mut S,
+    auth: &SpawnAuthority,
+    plan: &SpawnPlan,
+    image: &[u8],
+    extra_grants: &[Entry],
+    badge: u64,
+    prio: usize,
+    placement: nomad::loader::Placement,
+    door: CapHandle,
+) -> Result<Spawned, SpawnError> {
+    spawn_on(sys, auth, plan, image, extra_grants, badge, prio, placement, Some(door))
+}
+
+fn spawn_on<S: LoaderSys + SupervisorSys>(
+    sys: &mut S,
+    auth: &SpawnAuthority,
+    plan: &SpawnPlan,
+    image: &[u8],
+    extra_grants: &[Entry],
+    badge: u64,
+    prio: usize,
     mut placement: nomad::loader::Placement,
+    door: Option<CapHandle>,
 ) -> Result<Spawned, SpawnError> {
     if placement.relro.is_none() {
         placement.relro = plan.relro;
     }
     // 1. The child's doorbell — before anything else, so a refusal
-    //    leaves no half-conveyed birthright behind.
-    let doorbell = sys
-        .channel_create(DOORBELL_CAPACITY)
-        .map_err(SpawnError::Kernel)?;
+    //    leaves no half-conveyed birthright behind. A restart takes the
+    //    old one (and never releases it on a refusal: it is still the
+    //    door the clients hold).
+    let reused = door.is_some();
+    let doorbell = match door {
+        Some(d) => d,
+        None => sys
+            .channel_create(DOORBELL_CAPACITY)
+            .map_err(SpawnError::Kernel)?,
+    };
 
     // 2. The grants: the doorbell receiver, then the caller's entries.
     //    (Fixed-size staging: the tranche page holds ~127 entries; the
@@ -319,7 +360,15 @@ pub fn spawn_with<S: LoaderSys + SupervisorSys>(
         nomad::loader::layout::WINDOW_BASE,
         nomad::loader::layout::WINDOW_CEILING,
     );
-    let out = loader.spawn_suspended(&loader_plan, image, plan.base, placement)?;
+    let out = match loader.spawn_suspended(&loader_plan, image, plan.base, placement) {
+        Ok(out) => out,
+        Err(e) => {
+            if !reused {
+                let _ = sys.channel_destroy(doorbell);
+            }
+            return Err(e.into());
+        }
+    };
 
     // 4. The supervision binds — while the child is still suspended,
     //    so an early fault or exit can no longer escape the watches
@@ -328,12 +377,16 @@ pub fn spawn_with<S: LoaderSys + SupervisorSys>(
     //    killed, the doorbell channel released.
     if let Err(code) = sys.fault_bind(out.ctx, auth.supervision, badge) {
         let _ = sys.task_kill(out.ctx);
-        let _ = sys.channel_destroy(doorbell);
+        if !reused {
+            let _ = sys.channel_destroy(doorbell);
+        }
         return Err(SpawnError::Kernel(code));
     }
     if let Err(code) = sys.exit_bind(out.ctx, auth.supervision, badge) {
         let _ = sys.task_kill(out.ctx);
-        let _ = sys.channel_destroy(doorbell);
+        if !reused {
+            let _ = sys.channel_destroy(doorbell);
+        }
         return Err(SpawnError::Kernel(code));
     }
 
@@ -343,5 +396,6 @@ pub fn spawn_with<S: LoaderSys + SupervisorSys>(
         ctx: out.ctx,
         image_end: out.image_end,
         doorbell,
+        door_reused: reused,
     })
 }

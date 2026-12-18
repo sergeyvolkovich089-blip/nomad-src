@@ -7,8 +7,8 @@
 
 use srv_init::plan::{SegmentKind, SpawnPlan, PAGE, SERVER_STACK_BYTES};
 use srv_init::spawn::{
-    doorbell_grant, loader_segments, spawn, SpawnAuthority, SpawnError, SupervisorSys,
-    DOORBELL_CAPACITY,
+    doorbell_grant, loader_segments, respawn_on_door, spawn, SpawnAuthority, SpawnError,
+    SupervisorSys, DOORBELL_CAPACITY,
 };
 use srv_init::SPAWNED_SERVICE_BRAND;
 
@@ -628,4 +628,61 @@ fn a_channel_refusal_leaves_no_pipeline_effects() {
     assert_eq!(err, SpawnError::Kernel(0x131));
     // Nothing was drawn and nothing spawned.
     assert!(seam.log.is_empty());
+}
+
+/// A restart receives on its predecessor's door (SERVER-IPC P1): no new
+/// channel, the old one in the doorbell grant, marked reused.
+#[test]
+fn a_restart_receives_on_the_old_door() {
+    let blob = module(&[(0x100, SegmentKind::Rx), (0x100, SegmentKind::Rw)]);
+    let base = nomad::loader::layout::IMAGE_BASE;
+    let plan = SpawnPlan::from_module(&blob, base, blob.len() as u64).unwrap();
+    let mut seam = Mock::new();
+    let door = CapHandle(0x77);
+    let out = respawn_on_door(
+        &mut seam,
+        &auth(),
+        &plan,
+        &blob,
+        &timer_grants(9, 0x11),
+        CHILD_BADGE,
+        PRIO,
+        nomad::loader::Placement::fixed(),
+        door,
+    )
+    .expect("the restart succeeds");
+    assert_eq!(out.doorbell, door);
+    assert!(out.door_reused);
+    let log = seam.log.join("\n");
+    assert!(!log.contains("channel_create"), "no new door:\n{log}");
+    assert!(log.contains(&format!("handle={}", h(0x77))) || log.contains("0x77"), "{log}");
+}
+
+/// A refused restart never releases the old door: the clients still
+/// hold senders to it.
+#[test]
+fn a_refused_restart_keeps_the_old_door() {
+    let blob = module(&[(0x100, SegmentKind::Rx), (0x100, SegmentKind::Rw)]);
+    let base = nomad::loader::layout::IMAGE_BASE;
+    let plan = SpawnPlan::from_module(&blob, base, blob.len() as u64).unwrap();
+    let mut seam = Mock::new();
+    // No channel effect on a restart: the fault bind is gate 0.
+    seam.fail_supervisor_at = Some((0, 0x131));
+    let err = respawn_on_door(
+        &mut seam,
+        &auth(),
+        &plan,
+        &blob,
+        &timer_grants(9, 0x11),
+        CHILD_BADGE,
+        PRIO,
+        nomad::loader::Placement::fixed(),
+        CapHandle(0x77),
+    )
+    .err()
+    .expect("the refusal propagates");
+    assert_eq!(err, SpawnError::Kernel(0x131));
+    let log = seam.log.join("\n");
+    assert!(!log.contains("channel_destroy"), "the old door stays:\n{log}");
+    assert!(log.contains("task_kill"));
 }

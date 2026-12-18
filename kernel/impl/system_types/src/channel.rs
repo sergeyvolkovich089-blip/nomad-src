@@ -146,6 +146,11 @@ pub struct KernelChannel {
     /// прерванным кодом. `notify_qid` = индекс очереди + 1 (0 — не привязано).
     notify_qid: core::sync::atomic::AtomicUsize,
     notify_badge: core::sync::atomic::AtomicUsize,
+    /// `IPC_CHANNEL_ORPHAN_CLOSE` (2026-12-18): владелец попросил закрыть
+    /// канал, когда у него не останется ни одной ссылки — только его
+    /// собственный кап владения. Так клиент узнаёт о смерти сервера,
+    /// державшего единственного отправителя в его канал ответа.
+    orphan_close: core::sync::atomic::AtomicBool,
 }
 
 /// Исход [`KernelChannel::push_guarded`].
@@ -185,6 +190,18 @@ impl KernelChannel {
     /// задач и очередь).
     pub fn close(&self) {
         self.closed.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Включить закрытие при сиротстве (`IPC_CHANNEL_ORPHAN_CLOSE`).
+    /// Срабатывает только переход: последняя ссылка ушла, остался
+    /// владелец. Если ссылок нет уже сейчас, канал не закрывается.
+    pub fn arm_orphan_close(&self) {
+        self.orphan_close.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Включено ли закрытие при сиротстве.
+    pub fn orphan_close_armed(&self) -> bool {
+        self.orphan_close.load(core::sync::atomic::Ordering::Acquire)
     }
 
     /// Взять сообщение; `None` — очередь пуста. Получатели после close
@@ -387,6 +404,7 @@ impl ChannelTable {
             revoked: core::sync::atomic::AtomicBool::new(false),
             notify_qid: core::sync::atomic::AtomicUsize::new(0),
             notify_badge: core::sync::atomic::AtomicUsize::new(0),
+            orphan_close: core::sync::atomic::AtomicBool::new(false),
         }));
         Ok(Self::channel_object_id_at(index, slot.generation))
     }

@@ -1512,16 +1512,16 @@ impl<A: Arch> Process<A> {
     }
 
     /// Уменьшить счётчик владельческой записи объекта (глобальный
-    /// декремент, шаг ProcessTable::decrement_source). true — нашлась.
-    pub fn decrement_owned_reference<O: KernelObjectIndex>(&mut self, object_id: usize) -> bool {
-        let mut done = false;
+    /// декремент, шаг ProcessTable::decrement_source). `Some(осталось)` —
+    /// запись нашлась (сколько держателей у неё осталось, с владельцем).
+    pub fn decrement_owned_reference<O: KernelObjectIndex>(&mut self, object_id: usize) -> Option<usize> {
+        let mut left = None;
         self.owned.for_each_in_kind::<O>(|d| {
-            if !done && d.referenced_object == object_id {
-                d.remove_reference();
-                done = true;
+            if left.is_none() && d.referenced_object == object_id {
+                left = Some(d.remove_reference());
             }
         });
-        done
+        left
     }
 
     /// Шаг 24 (хендлы-в-сообщении): типо-стёртый инкремент счётчика
@@ -1544,19 +1544,16 @@ impl<A: Arch> Process<A> {
     /// Шаг 24 (хендлы-в-сообщении): типо-стёртый декремент счётчика
     /// записи-владельца в таблице owned этого процесса (глобальный
     /// `ProcessTable::decrement_source_raw` обходит процессы и зовёт
-    /// это). `true` — запись нашлась и счётчик уменьшен.
-    pub fn decrement_owned_raw(&mut self, object_type: usize, object_id: usize) -> bool {
-        let Some(kind) = self.owned.kinds.get_mut(object_type) else {
-            return false;
-        };
-        let mut done = false;
+    /// это). `Some(осталось)` — запись нашлась и счётчик уменьшен.
+    pub fn decrement_owned_raw(&mut self, object_type: usize, object_id: usize) -> Option<usize> {
+        let kind = self.owned.kinds.get_mut(object_type)?;
+        let mut left = None;
         for d in kind.map.values_mut() {
-            if !done && d.referenced_object == object_id {
-                d.remove_reference();
-                done = true;
+            if left.is_none() && d.referenced_object == object_id {
+                left = Some(d.remove_reference());
             }
         }
-        done
+        left
     }
 
     /// Увеличить счётчик владельческой записи объекта (глобальный

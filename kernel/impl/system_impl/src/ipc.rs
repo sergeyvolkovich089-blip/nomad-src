@@ -683,6 +683,23 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(0)
     }
 
+    /// `IPC_CHANNEL_ORPHAN_CLOSE(handle, kind)` — включить закрытие канала
+    /// при уходе последней ссылки (см. `abi`). Только кап владения:
+    /// решает тот, чей канал.
+    pub fn ipc_channel_orphan_close(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        args: &[usize; 6],
+    ) -> Result<usize, SysError> {
+        let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
+        if !matches!(kind, CapKind::Owned) {
+            return Err(SysError::BadArgument);
+        }
+        let object_id = self.resolve_channel_cap(ctx, args[0], kind, Rights::READ)?.0;
+        self.channels.with_channel(object_id, |ch| ch.arm_orphan_close())?;
+        Ok(0)
+    }
+
     /// Общий close + drain-wake (используется и ревокацией капов).
     /// Возврат — число разбуженных задач (диагностика).
     pub(crate) fn close_channel(
@@ -981,6 +998,147 @@ mod tests {
                 "ёмкость {bad} обязана отклоняться"
             );
         }
+    }
+
+    /// `IPC_CHANNEL_ORPHAN_CLOSE`: уход последней ссылки закрывает
+    /// канал; остаток дочитывается, затем `Closed`.
+    #[test]
+    fn orphan_close_closes_when_the_last_reference_goes() {
+        let c = setup();
+        let h = channel(&c, 4);
+        assert_eq!(ok(&c, abi::SYS_IPC_CHANNEL_ORPHAN_CLOSE, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+        let w = system_types::capability::Rights::WRITE.bits() as usize;
+        let a = ok(&c, abi::SYS_CAP_MINT, [h, abi::CAP_KIND_OWNED, w, 1, 0, 0]);
+        let b = ok(&c, abi::SYS_CAP_MINT, [h, abi::CAP_KIND_OWNED, w, 2, 0, 0]);
+        ok(&c, abi::SYS_IPC_TRY_SEND, [a, abi::CAP_KIND_REF, VAL, 0, 0, 0]);
+        ok(&c, abi::SYS_CAP_DESTROY, [a, 0, 0, 0, 0, 0]);
+        ok(&c, abi::SYS_IPC_TRY_SEND, [b, abi::CAP_KIND_REF, VAL + 1, 0, 0, 0]);
+        // Последняя ссылка: канал закрыт.
+        ok(&c, abi::SYS_CAP_DESTROY, [b, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            ok(&c, abi::SYS_IPC_TRY_RECV, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]),
+            VAL,
+            "остаток дочитывается"
+        );
+        assert_eq!(ok(&c, abi::SYS_IPC_TRY_RECV, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), VAL + 1);
+        assert_eq!(
+            err(&c, abi::SYS_IPC_TRY_RECV, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]),
+            code::IPC_CLOSED,
+            "после остатка — закрыт"
+        );
+    }
+
+    /// Без включения уход ссылок канал не закрывает; включение до первой
+    /// ссылки ничего не закрывает само.
+    #[test]
+    fn orphan_close_is_opt_in_and_edge_triggered() {
+        let c = setup();
+        let plain = channel(&c, 2);
+        let w = system_types::capability::Rights::WRITE.bits() as usize;
+        let r = ok(&c, abi::SYS_CAP_MINT, [plain, abi::CAP_KIND_OWNED, w, 0, 0, 0]);
+        ok(&c, abi::SYS_CAP_DESTROY, [r, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            err(&c, abi::SYS_IPC_TRY_RECV, [plain, abi::CAP_KIND_OWNED, 0, 0, 0, 0]),
+            code::IPC_WOULD_BLOCK,
+            "не включено — канал жив"
+        );
+        let armed = channel(&c, 2);
+        ok(&c, abi::SYS_IPC_CHANNEL_ORPHAN_CLOSE, [armed, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert_eq!(
+            err(&c, abi::SYS_IPC_TRY_RECV, [armed, abi::CAP_KIND_OWNED, 0, 0, 0, 0]),
+            code::IPC_WOULD_BLOCK,
+            "ссылок не было — закрывать нечего"
+        );
+        ok(&c, abi::SYS_IPC_TRY_SEND, [armed, abi::CAP_KIND_OWNED, 1, 0, 0, 0]);
+        assert_eq!(ok(&c, abi::SYS_IPC_TRY_RECV, [armed, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 1);
+    }
+
+    /// Включает только владелец: ссылка (даже с READ) — отказ.
+    #[test]
+    fn orphan_close_takes_only_the_owned_cap() {
+        let c = setup();
+        let h = channel(&c, 2);
+        let rd = ok(
+            &c,
+            abi::SYS_CAP_MINT,
+            [h, abi::CAP_KIND_OWNED, system_types::capability::Rights::READ.bits() as usize, 0, 0, 0],
+        );
+        assert_eq!(
+            err(&c, abi::SYS_IPC_CHANNEL_ORPHAN_CLOSE, [rd, abi::CAP_KIND_REF, 0, 0, 0, 0]),
+            code::BAD_ARGUMENT
+        );
+    }
+
+    /// Смерть процесса, державшего единственного отправителя (путь kill:
+    /// его ссылки отпускаются `retire::release_ref`), закрывает канал.
+    #[test]
+    fn orphan_close_on_the_death_of_the_holder() {
+        use system_types::capability::Rights;
+        use system_types::kobject::ChannelKObj;
+        use system_types::task::{cap_handle_index, CapId};
+        let c = setup();
+        let h = channel(&c, 2);
+        ok(&c, abi::SYS_IPC_CHANNEL_ORPHAN_CLOSE, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let server = c.env.procs.create(Process::new()).unwrap();
+        c.env
+            .procs
+            .with_two_processes(c.pid, server, |from, to| {
+                Process::grant_reference::<ChannelKObj>(
+                    CapId::new(cap_handle_index(h)),
+                    from,
+                    to,
+                    Rights::WRITE,
+                    None,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let gone = c.env.procs.destroy(server).unwrap();
+        for (_, _, object_id) in gone.refs_snapshot() {
+            assert!(crate::retire::release_ref(
+                &c.env.procs,
+                &c.env.reg,
+                &c.env.nt,
+                &c.env.channels,
+                object_id,
+                c.env.me,
+                &mut *c.env.queue.lock(),
+            ));
+        }
+        assert_eq!(
+            err(&c, abi::SYS_IPC_TRY_RECV, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]),
+            code::IPC_CLOSED,
+            "сервер умер — клиент не ждёт"
+        );
+    }
+
+    /// Ждущий получатель просыпается, когда последняя ссылка уходит, и
+    /// его рестарт видит `Closed`.
+    #[test]
+    fn orphan_close_wakes_a_parked_receiver() {
+        let c = setup();
+        let h = channel(&c, 2);
+        ok(&c, abi::SYS_IPC_CHANNEL_ORPHAN_CLOSE, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let w = system_types::capability::Rights::WRITE.bits() as usize;
+        let r = ok(&c, abi::SYS_CAP_MINT, [h, abi::CAP_KIND_OWNED, w, 0, 0, 0]);
+        let sc = c.env.syscall();
+        let ctx = c.env.ctx(c.task, c.pid);
+        let mut f = frame(abi::SYS_IPC_RECV, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert_eq!(sc.dispatch(&ctx, &mut f, &mut c.env.queue.lock()), SyscallFlow::Blocked);
+        let other = c.env.spawn_running(c.pid, 5);
+        let ctx2 = c.env.ctx(other, c.pid);
+        let mut d = frame(abi::SYS_CAP_DESTROY, [r, 0, 0, 0, 0, 0]);
+        assert_eq!(sc.dispatch(&ctx2, &mut d, &mut c.env.queue.lock()), SyscallFlow::Returned);
+        let popped = c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap();
+        assert_eq!(popped.id, c.task, "получатель разбужен");
+        assert_eq!(sc.dispatch(&ctx, &mut f, &mut c.env.queue.lock()), SyscallFlow::Returned);
+        assert_eq!(decode_error(f.result), Some(code::IPC_CLOSED));
+        c.env
+            .reg
+            .with_task_mut(c.env.me, c.task, |rec| {
+                rec.task.restart_syscall = false;
+            })
+            .unwrap();
     }
 
     /// try-круг: send×2 → recv×2 (значение+бейдж) → пустое кольцо = WOULD_BLOCK.

@@ -146,6 +146,15 @@ pub fn ipc_channel_close(chan: CapHandle, kind: CapKind) -> SysResult {
     syscall2(abi::SYS_IPC_CHANNEL_CLOSE, chan.0, kind.to_arg())
 }
 
+/// `IPC_CHANNEL_ORPHAN_CLOSE(handle, OWNED)` — ядро закроет канал
+/// (graceful), когда уйдёт последняя ссылка на него и останется только
+/// кап владельца: смерть держателя, `CAP_DESTROY`. Срабатывает переход,
+/// так что включать можно до выдачи первой ссылки. Клиент так узнаёт
+/// о смерти сервера, державшего отправителя в его канал ответа.
+pub fn ipc_channel_orphan_close(chan: CapHandle) -> SysResult {
+    syscall2(abi::SYS_IPC_CHANNEL_ORPHAN_CLOSE, chan.0, CapKind::Owned.to_arg())
+}
+
 /// `IPC_CHANNEL_NOTIFY(ch, ch_kind, sync, sync_kind, badge)`: доставки
 /// в канал и его close будят хендл сна `sync` словом `badge` (ненулевым).
 /// Привязка сразу будит хендл один раз (сообщения до неё не теряются).

@@ -116,6 +116,27 @@ pub struct ClientSession {
     seq: u64,
     /// The server said BYE: no call on this session gets an answer.
     closed: bool,
+    /// The reply lane was closed by the kernel, not by a BYE: the server
+    /// instance is gone (`IPC_CHANNEL_ORPHAN_CLOSE` — it held the only
+    /// sender) or its door was revoked. The next call connects again
+    /// through the service door ([`Self::reconnect`]).
+    peer_gone: bool,
+    /// The local resources (ring, reply lane, own sender) are already
+    /// released: a reconnect that failed half-way.
+    released: bool,
+    /// How many times this session connected again: a protocol client
+    /// that keeps server-side state (handles, subscriptions) compares it
+    /// to know that state is gone.
+    generation: u32,
+    /// What a reconnect needs: the service sender the caller supplied
+    /// (srv-init keeps its door across restarts), the pool and the own
+    /// AS the ring comes from and is mapped with.
+    service: CapHandle,
+    service_kind: CapKind,
+    pool: CapHandle,
+    pool_kind: CapKind,
+    as_cap: CapHandle,
+    as_kind: CapKind,
 }
 
 impl ClientSession {
@@ -238,6 +259,12 @@ impl ClientSession {
                 return Err(SessionError::Kernel(c));
             }
         };
+        // The server will hold the only sender into the reply lane: when
+        // it dies (or drops the connection) the kernel closes the lane,
+        // and a call waiting for its answer wakes with `IPC_CLOSED`
+        // instead of waiting for good. An older kernel refuses the word;
+        // the session then works as before.
+        let _ = ipc::ipc_channel_orphan_close(reply);
         // The reply sender: a WRITE-narrowed reference (the server only
         // sends on it; the client keeps the receive side).
         let release = |reply: CapHandle| {
@@ -314,6 +341,15 @@ impl ClientSession {
             reply,
             seq: 0,
             closed: false,
+            peer_gone: false,
+            released: false,
+            generation: 0,
+            service: doorbell,
+            service_kind: doorbell_kind,
+            pool,
+            pool_kind,
+            as_cap,
+            as_kind,
         };
         // The ring on the connection's own sender (COPY — the server
         // maps it, the client keeps ownership and frees it at drop).
@@ -366,11 +402,22 @@ impl ClientSession {
         msg: &mut MsgRegs,
         caps: &[CapHandle; 4],
         reply_caps: &mut [CapHandle; 4],
+        progress: Option<&mut dyn FnMut() -> Result<(), SessionError>>,
+    ) -> Result<u64, SessionError> {
+        self.ready()?;
+        match self.call_once(msg, caps, reply_caps, progress) {
+            Err(error) => Err(self.note_failure(error)),
+            ok => ok,
+        }
+    }
+
+    fn call_once(
+        &mut self,
+        msg: &mut MsgRegs,
+        caps: &[CapHandle; 4],
+        reply_caps: &mut [CapHandle; 4],
         mut progress: Option<&mut dyn FnMut() -> Result<(), SessionError>>,
     ) -> Result<u64, SessionError> {
-        if self.closed {
-            return Err(SessionError::Closed);
-        }
         // Compact non-VOID_CAP handles so the cap train matches `[0..k]`.
         let mut packed = [CapHandle(wire::VOID_CAP as usize); 4];
         let mut k = 0usize;
@@ -479,9 +526,96 @@ impl ClientSession {
     }
 
     fn send_inner(&mut self, msg: &MsgRegs, caps: &[CapHandle; 4], nonblocking: bool) -> Result<(), SessionError> {
-        if self.closed {
+        self.ready()?;
+        match self.send_once(msg, caps, nonblocking) {
+            Err(error) => Err(self.note_failure(error)),
+            ok => ok,
+        }
+    }
+
+    /// Before a call or a send: a session whose server is gone connects
+    /// again (the server's restart keeps its door, see srv-init); one the
+    /// server said BYE to stays closed.
+    fn ready(&mut self) -> Result<(), SessionError> {
+        if !self.closed {
+            return Ok(());
+        }
+        if !self.peer_gone {
             return Err(SessionError::Closed);
         }
+        self.reconnect()
+    }
+
+    /// A failed call or send: a lane the kernel closed (the server died,
+    /// its door was revoked) marks the session for a reconnect and reads
+    /// as `Closed` — the operation's outcome is unknown, the caller
+    /// decides whether to repeat it.
+    fn note_failure(&mut self, error: SessionError) -> SessionError {
+        match error {
+            SessionError::Kernel(crate::abi::code::IPC_CLOSED) => {
+                self.closed = true;
+                self.peer_gone = true;
+                SessionError::Closed
+            }
+            other => other,
+        }
+    }
+
+    /// Whether the server said BYE or is gone (the next call reconnects
+    /// in the second case).
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// How many times this session connected again. Server-side state
+    /// tied to the connection (open handles, subscriptions) does not
+    /// survive a reconnect: a protocol client compares this number.
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Connects again through the service sender the session was made
+    /// with, at the same ring address: the server instance this session
+    /// spoke to is gone. The old local resources go first. On a refusal
+    /// the session stays closed and the next call tries again.
+    pub fn reconnect(&mut self) -> Result<(), SessionError> {
+        if !self.released {
+            self.release_parts();
+            self.released = true;
+        }
+        let fresh = Self::connect_with_kinds(
+            self.service,
+            self.service_kind,
+            self.pool,
+            self.pool_kind,
+            self.as_cap,
+            self.as_kind,
+            self.ring_va,
+            None,
+        );
+        match fresh {
+            Ok(mut fresh) => {
+                fresh.generation = self.generation.wrapping_add(1);
+                *self = fresh;
+                Ok(())
+            }
+            Err(SessionError::Kernel(crate::abi::code::IPC_CLOSED)) => Err(SessionError::Closed),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The local resources: the connection's own sender, the reply lane,
+    /// the ring's mapping and frame.
+    fn release_parts(&self) {
+        if self.own_door {
+            let _ = crate::cap::cap_destroy(self.doorbell);
+        }
+        let _ = crate::cap::cap_destroy_owned(self.reply);
+        let _ = mem::mem_unmap_kind(self.as_cap, self.as_kind, self.ring_va, wire::RING_PAGES * 4096);
+        let _ = crate::cap::cap_destroy_owned(self.ring_frame);
+    }
+
+    fn send_once(&mut self, msg: &MsgRegs, caps: &[CapHandle; 4], nonblocking: bool) -> Result<(), SessionError> {
         let mut packed = [CapHandle(wire::VOID_CAP as usize); 4];
         let mut k = 0usize;
         for &c in caps.iter() {
@@ -542,13 +676,18 @@ impl ClientSession {
     /// connection's own sender included). The caller still owns the
     /// service sender it originally supplied.
     pub fn disconnect(self, as_cap: CapHandle, as_kind: CapKind) {
-        let word = wire::doorbell(wire::door::BYE, 0, 0, 0);
-        let _ = ipc::ipc_send(self.doorbell, self.doorbell_kind, word as usize);
+        if !self.released && !self.peer_gone {
+            let word = wire::doorbell(wire::door::BYE, 0, 0, 0);
+            let _ = ipc::ipc_send(self.doorbell, self.doorbell_kind, word as usize);
+        }
         self.release_local(as_cap, as_kind);
     }
 
     /// Release the local end after the server has replaced this connection.
     pub fn release_local(self, as_cap: CapHandle, as_kind: CapKind) {
+        if self.released {
+            return;
+        }
         if self.own_door {
             let _ = crate::cap::cap_destroy(self.doorbell);
         }

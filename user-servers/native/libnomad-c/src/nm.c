@@ -233,6 +233,11 @@ int nm_session_open_deadline(struct nm_session *s, uint64_t door, uint64_t ring_
     __atomic_store_n(&h->publish_lock, 0, __ATOMIC_RELEASE);
 
     int64_t reply = nomad_ipc_channel_create(16);
+    /* The server holds the only sender into the reply lane: when it dies
+     * the kernel closes the lane, and a call waiting for its answer wakes
+     * instead of waiting for good (an older kernel refuses the word). */
+    if (!failed(reply))
+        (void)nomad_ipc_channel_orphan_close((uint64_t)reply);
     int64_t sender = failed(reply) ? reply
                                    : nomad_cap_mint((uint64_t)reply, NOMAD_CAP_OWNED,
                                                     NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, 0);
@@ -254,7 +259,7 @@ int nm_session_open_deadline(struct nm_session *s, uint64_t door, uint64_t ring_
                 if (!failed(door_send(conn, nm_doorbell(NM_DOOR_CONNECT_REPLY, 1, 0, NM_RING_PAGES),
                                       (uint64_t)ring, NM_CAP_COPY_OWNED, deadline))) {
                     *s = (struct nm_session){.door = conn, .own_door = own, .reply = (uint64_t)reply,
-                                             .ring = (uint64_t)ring, .ring_va = ring_va};
+                                             .ring = (uint64_t)ring, .ring_va = ring_va, .service = door};
                     return 0;
                 }
                 (void)nomad_ipc_send(conn, NOMAD_CAP_REF, nm_doorbell(NM_DOOR_BYE, 0, 0, 0));
@@ -272,16 +277,42 @@ int nm_session_open_deadline(struct nm_session *s, uint64_t door, uint64_t ring_
     return -1;
 }
 
-void nm_session_close(struct nm_session *s) {
-    if (!s->door)
-        return;
-    (void)nomad_ipc_send(s->door, NOMAD_CAP_REF, nm_doorbell(NM_DOOR_BYE, 0, 0, 0));
+/* The session's local resources: its own sender, the reply lane, the
+ * ring's mapping and frame. */
+static void session_release(struct nm_session *s) {
     if (s->own_door)
         nomad_cap_destroy(s->door);
     nomad_cap_destroy_owned(s->reply);
     nm_unmap(s->ring_va, NM_RING_PAGES * PAGE);
     nomad_cap_destroy_owned(s->ring);
+}
+
+void nm_session_close(struct nm_session *s) {
+    if (!s->door) {
+        *s = (struct nm_session){0};
+        return;
+    }
+    if (!s->peer_gone)
+        (void)nomad_ipc_send(s->door, NOMAD_CAP_REF, nm_doorbell(NM_DOOR_BYE, 0, 0, 0));
+    session_release(s);
     *s = (struct nm_session){0};
+}
+
+int nm_session_reconnect(struct nm_session *s, uint64_t deadline) {
+    uint64_t service = s->service, ring_va = s->ring_va;
+    uint32_t generation = s->generation;
+    if (service == 0 || ring_va == 0)
+        return -1;
+    if (s->door) /* not yet released (a failed reconnect already did) */
+        session_release(s);
+    if (nm_session_open_deadline(s, service, ring_va, deadline) != 0) {
+        /* Nothing held; the next call tries again. */
+        *s = (struct nm_session){.broken = 1, .peer_gone = 1, .generation = generation,
+                                 .service = service, .ring_va = ring_va};
+        return -1;
+    }
+    s->generation = generation + 1;
+    return 0;
 }
 
 /* Rolls the slot a failed doorbell left published back off the ring.
@@ -331,6 +362,8 @@ int nm_session_call_deadline(struct nm_session *s, const uint64_t data[4], const
                              const int modes[4], uint64_t reply[4], uint64_t *reply_cap, uint64_t deadline) {
     if (reply_cap)
         *reply_cap = NM_VOID_CAP;
+    if (s->broken && s->peer_gone && nm_session_reconnect(s, deadline) != 0)
+        return -1;
     if (s->broken)
         return -1;
     struct nm_ring_header *h = (struct nm_ring_header *)(uintptr_t)s->ring_va;
@@ -393,8 +426,11 @@ int nm_session_call_deadline(struct nm_session *s, const uint64_t data[4], const
         /* The reply lane died, spoke another word, or the budget ran
          * out: the server's side of the protocol can no longer be
          * paired with ours (a late DONE must not answer the next
-         * call). */
+         * call). A lane the kernel closed means the server is gone:
+         * the next call connects again. */
         s->broken = 1;
+        if (word == -(int64_t)NOMAD_E_IPC_CLOSED)
+            s->peer_gone = 1;
         return -1;
     }
     uint64_t announced = nm_doorbell_caps((uint64_t)word);

@@ -323,15 +323,22 @@ impl<A: Arch> ProcessTable<A> {
     /// Глобальный декремент владельческой записи объекта: обход до первого
     /// процесса, где запись нашлась (владелец записи уникален).
     pub fn decrement_source<O: KernelObjectIndex>(&self, object_id: usize) -> bool {
+        self.release_source::<O>(object_id).is_some()
+    }
+
+    /// [`Self::decrement_source`] со счётом: `Some(осталось)` — сколько
+    /// держателей осталось у записи владельца (с самим владельцем; `1` —
+    /// ссылок больше нет).
+    pub fn release_source<O: KernelObjectIndex>(&self, object_id: usize) -> Option<usize> {
         for cell in &self.slots {
             let mut slot = cell.lock();
             if let Some(p) = slot.proc.as_mut()
-                && p.decrement_owned_reference::<O>(object_id)
+                && let Some(left) = p.decrement_owned_reference::<O>(object_id)
             {
-                return true;
+                return Some(left);
             }
         }
-        false
+        None
     }
 
     /// Глобальный инкремент владельческой записи объекта в любом процессе,
@@ -411,15 +418,20 @@ impl<A: Arch> ProcessTable<A> {
     /// (не циклится с двухъядерными захватами), как у
     /// [`Self::decrement_source`].
     pub fn decrement_source_raw(&self, object_type: usize, object_id: usize) -> bool {
+        self.release_source_raw(object_type, object_id).is_some()
+    }
+
+    /// [`Self::decrement_source_raw`] со счётом (см. [`Self::release_source`]).
+    pub fn release_source_raw(&self, object_type: usize, object_id: usize) -> Option<usize> {
         for cell in &self.slots {
             let mut slot = cell.lock();
             if let Some(p) = slot.proc.as_mut()
-                && p.decrement_owned_raw(object_type, object_id)
+                && let Some(left) = p.decrement_owned_raw(object_type, object_id)
             {
-                return true;
+                return Some(left);
             }
         }
-        false
+        None
     }
 
     /// Шаг 24 (TASK_GROUP_KILL): живые процессы (pid, группа) — снимок

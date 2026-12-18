@@ -268,6 +268,19 @@ fn say_bye(lane: CapHandle) {
     let _ = ipc::ipc_try_send(lane, CapKind::Ref, word as usize);
 }
 
+/// Where a loop's connection ids start: random, not 1. A restarted
+/// server receives on its predecessor's door (srv-init keeps the door,
+/// SERVER-IPC P1), and the old instance's connection senders are still
+/// in clients' hands; counting from 1 again would give a new client the
+/// badge an old sender carries. In 2^62 ids a random start does not meet
+/// the old ones.
+fn first_conn() -> u64 {
+    match crate::random::u64() {
+        Ok(w) => (w & !wire::CONN_BADGE).max(1),
+        Err(_) => 1,
+    }
+}
+
 /// Refuses a connection: BYE, and our sender goes.
 fn refuse_lane(lane: CapHandle) {
     say_bye(lane);
@@ -365,7 +378,7 @@ impl ServerLoop {
             ),
             // Our own channel: we mint its senders ourselves.
             door_mint: Some((doorbell, CapKind::Owned)),
-            next_conn: 1,
+            next_conn: first_conn(),
             accepted: 0,
         })
     }
@@ -412,7 +425,7 @@ impl ServerLoop {
                 ring_hi,
             ),
             door_mint: conveyed_door_mint(),
-            next_conn: 1,
+            next_conn: first_conn(),
             accepted: 0,
         })
     }

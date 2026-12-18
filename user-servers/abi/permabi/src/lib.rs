@@ -938,6 +938,11 @@ pub const MANIFEST_MAX: usize = SIDECAR_MAX - SIG_BYTES;
 /// `on`): the signature gate's mode. `off` is the documented dev
 /// mode — unsigned apps launch, the check skipped loudly.
 pub const VAR_SIGNCHECK: &str = "perm.signcheck";
+/// Stand only (2026-12-18): srv-keys faults once, on its first request
+/// this many milliseconds after boot or later — an instance started
+/// after that never does. Tests that a restarted server's clients are
+/// served again (SERVER-IPC P1). Absent: never.
+pub const VAR_CRASHTEST_MS: &str = "perm.crashtest_ms";
 /// The signature dictionary's words.
 pub const SIGNCHECK_ON: &str = "on";
 pub const SIGNCHECK_OFF: &str = "off";

@@ -113,7 +113,7 @@ pub fn retire_channel<A: Arch, P: Arch>(
     };
     for msg in chan.revoke() {
         for reference in msg.caps.into_iter().flatten() {
-            procs.decrement_source_raw(cap_handle_type(reference.object_id()), reference.object_id());
+            release_ref(procs, reg, nt, channels, reference.object_id(), cpu, queue);
         }
         out.drained += 1;
     }
@@ -123,6 +123,57 @@ pub fn retire_channel<A: Arch, P: Arch>(
     let b = drain_and_free_queue(nt, reg, recv_q, cpu, queue);
     out.queues_freed = a && b;
     Ok(out)
+}
+
+/// Ссылка на объект `object_id` умерла: декремент записи владельца и,
+/// если это была последняя ссылка на канал с `IPC_CHANNEL_ORPHAN_CLOSE`,
+/// закрытие канала ([`close_if_orphaned`]). `false` — записи владельца
+/// не нашлось (владелец уже умер или отозвал объект).
+pub fn release_ref<A: Arch, P: Arch>(
+    procs: &ProcessTable<P>,
+    reg: &TaskRegistry<A>,
+    nt: &NotificationTable<A>,
+    channels: &ChannelTable,
+    object_id: usize,
+    cpu: CpuId,
+    queue: &mut impl ReadyQueueOps,
+) -> bool {
+    let left = procs.release_source_raw(cap_handle_type(object_id), object_id);
+    if left == Some(1) {
+        close_if_orphaned(reg, nt, channels, object_id, cpu, queue);
+    }
+    left.is_some()
+}
+
+/// Закрыть канал, у которого не осталось ссылок, если владелец включил
+/// `IPC_CHANNEL_ORPHAN_CLOSE`: graceful close (получатель дочитывает
+/// остаток, затем `Closed`), ждущие обеих сторон разбужены, привязанный
+/// хендл сна (`IPC_CHANNEL_NOTIFY`) получает свой бейдж. Вызывать после
+/// декремента, вернувшего «остался только владелец». `true` — закрыт.
+pub fn close_if_orphaned<A: Arch>(
+    reg: &TaskRegistry<A>,
+    nt: &NotificationTable<A>,
+    channels: &ChannelTable,
+    object_id: usize,
+    cpu: CpuId,
+    queue: &mut impl ReadyQueueOps,
+) -> bool {
+    if !is_channel(object_id) {
+        return false;
+    }
+    let Ok(chan) = channels.get(object_id) else {
+        return false;
+    };
+    if !chan.orphan_close_armed() || chan.is_closed() {
+        return false;
+    }
+    chan.close();
+    if let Some((qid, badge)) = chan.notify_target() {
+        let _ = nt.signal(reg, qid, badge, cpu, queue);
+    }
+    wake_all(nt, reg, chan.send_q, cpu, queue);
+    wake_all(nt, reg, chan.recv_q, cpu, queue);
+    true
 }
 
 /// Является ли object id каналом (для путей, перебирающих капы).

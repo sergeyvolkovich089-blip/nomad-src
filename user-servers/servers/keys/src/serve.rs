@@ -44,13 +44,34 @@ fn reply(done: Done) -> Reply {
     Reply::Sync { r0: 0, data: done.answer.data, caps: [VOID_CAP; 4] }
 }
 
+/// The stand's crash test (`perm.crashtest_ms`): the `TIME_BOOT` tick
+/// from which the next request faults; 0 = never. Set by `main` only
+/// when this instance started before it, so a restart is immune.
+pub static CRASH_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn crash_test() {
+    let at = CRASH_AT.load(core::sync::atomic::Ordering::Relaxed);
+    if at == 0 {
+        return;
+    }
+    if let nomad::SysResult::Ok(now) = nomad::time::time_boot()
+        && now as u64 >= at
+    {
+        nomad::log::log(b"keys: crash test - faulting now");
+        // SAFETY: none — the deliberate fault is the test.
+        unsafe { core::ptr::null_mut::<u64>().write_volatile(0) };
+    }
+}
+
 impl<F: Frames, C: Clock> Handler for KeysHandler<'_, F, C> {
     fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Reply {
+        crash_test();
         let answer = self.keys.serve(badge, data, caps);
         Reply::Sync { r0: 0, data: answer.data, caps: [VOID_CAP; 4] }
     }
 
     fn request_token(&mut self, token: ReplyToken, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Reply {
+        crash_test();
         let prepared = self.keys.prepare(badge, data, caps);
         self.keys.flush_events();
         match prepared {

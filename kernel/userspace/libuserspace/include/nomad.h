@@ -197,6 +197,7 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_IPC_TRY_SEND        25
 #define NOMAD_SYS_IPC_TRY_RECV        26
 #define NOMAD_SYS_IPC_CHANNEL_CLOSE   27
+#define NOMAD_SYS_IPC_CHANNEL_ORPHAN_CLOSE 93 /* 2026-12-18: закрыть, когда ссылок не останется */
 #define NOMAD_SYS_IPC_UPCALL_REGISTER  13 /* шаг 23: точка входа доната */
 #define NOMAD_SYS_IPC_WORKER_DONATE   14 /* шаг 23: Processor.Donate (URPC) */
 #define NOMAD_SYS_IPC_WORKER_RETURN   15 /* шаг 23: возврат воркера */
@@ -1530,6 +1531,15 @@ static inline int64_t nomad_ipc_channel_close(nomad_cap_t chan,
                                                enum nomad_cap_kind kind)
 {
     return nomad_syscall2(NOMAD_SYS_IPC_CHANNEL_CLOSE, chan, (uint64_t)kind);
+}
+
+/** `IPC_CHANNEL_ORPHAN_CLOSE(chan, OWNED)` — ядро закроет канал (graceful),
+ *  когда уйдёт последняя ссылка на него и останется только кап владельца
+ *  (смерть держателя, `CAP_DESTROY`). Срабатывает переход: включать можно
+ *  до выдачи первой ссылки. Клиент так узнаёт о смерти сервера. */
+static inline int64_t nomad_ipc_channel_orphan_close(nomad_cap_t chan)
+{
+    return nomad_syscall2(NOMAD_SYS_IPC_CHANNEL_ORPHAN_CLOSE, chan, (uint64_t)NOMAD_CAP_OWNED);
 }
 
 /** `UPCALL_REGISTER(entry, stack)` (шаг 23): точка входа доната СВОЕГО

@@ -330,7 +330,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         use crate::abi;
         match number {
             abi::SYS_CAP_MINT => self.cap_mint(ctx, args).map(HandlerOutcome::Value),
-            abi::SYS_CAP_DESTROY => self.cap_destroy(ctx, args).map(HandlerOutcome::Value),
+            abi::SYS_CAP_DESTROY => self.cap_destroy(ctx, args, queue).map(HandlerOutcome::Value),
             abi::SYS_CAP_DESTROY_OWNED => {
                 self.cap_destroy_owned(ctx, args, queue).map(HandlerOutcome::Value)
             }
@@ -511,6 +511,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 .map(HandlerOutcome::Value),
             abi::SYS_IPC_CHANNEL_CLOSE => self
                 .ipc_channel_close(ctx, args, queue)
+                .map(HandlerOutcome::Value),
+            abi::SYS_IPC_CHANNEL_ORPHAN_CLOSE => self
+                .ipc_channel_orphan_close(ctx, args)
                 .map(HandlerOutcome::Value),
             abi::SYS_DEVICE_REGISTER => self.device_register(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_DMA_ATTACH => self.dma_attach(ctx, args).map(HandlerOutcome::Value),

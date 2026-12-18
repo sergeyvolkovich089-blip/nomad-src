@@ -275,11 +275,13 @@ impl<'a, A: Arch> Syscall<'a, A> {
         )
     }
 
-    /// `CAP_DESTROY(handle)` — закрыть ссылку.
+    /// `CAP_DESTROY(handle)` — закрыть ссылку. Последняя ссылка на канал
+    /// с `IPC_CHANNEL_ORPHAN_CLOSE` закрывает его (см. `retire`).
     pub fn cap_destroy(
         &self,
         ctx: &SyscallCtx<'a>,
         args: &[usize; 6],
+        queue: &mut impl crate::dispatch::ReadyQueueOps,
     ) -> Result<usize, SysError> {
         let handle = args[0];
         if cap_handle_type(handle) >= OBJECT_TYPE_COUNT {
@@ -290,7 +292,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             handle,
             destroy_ref_typed,
             Err(SysError::BadCapHandle(handle)),
-            (ctx, handle),
+            (ctx, handle, queue),
             IRQKObj,
             TaskKObj,
             MemoryPoolKObj,
@@ -810,6 +812,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         &self,
         ctx: &SyscallCtx<'a>,
         handle: usize,
+        queue: &mut impl crate::dispatch::ReadyQueueOps,
     ) -> Result<usize, SysError>
     where
         O: KernelObjectIndex,
@@ -827,10 +830,17 @@ impl<'a, A: Arch> Syscall<'a, A> {
         };
         // Шаг 2: глобальный декремент — та половина, которую
         // `remove_referenced_capability` сделать не может.
-        if self
-            .procs
-            .decrement_source::<O>(reference.object_id())
-        {
+        if let Some(left) = self.procs.release_source::<O>(reference.object_id()) {
+            if left == 1 {
+                crate::retire::close_if_orphaned(
+                    self.reg,
+                    self.nt,
+                    self.channels,
+                    reference.object_id(),
+                    ctx.cpu,
+                    queue,
+                );
+            }
             return Ok(0);
         }
         // Шаг 3: откат. Провал декремента означает нарушение инварианта ядра

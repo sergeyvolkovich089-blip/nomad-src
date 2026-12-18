@@ -45,6 +45,8 @@ pub const SYS_IPC_TRY_SEND: usize = 25;
 pub const SYS_IPC_TRY_RECV: usize = 26;
 /// Закрыть канал (graceful).
 pub const SYS_IPC_CHANNEL_CLOSE: usize = 27;
+/// Закрыть канал, когда у него не останется ссылок (только владелец).
+pub const SYS_IPC_CHANNEL_ORPHAN_CLOSE: usize = 93;
 /// Зарегистрировать upcall-точку своего процесса (шаг 23: донат-приём).
 pub const SYS_IPC_UPCALL_REGISTER: usize = 13;
 /// Задонатить текущий воркер приёмнику (Processor.Donate, URPC).
@@ -539,6 +541,7 @@ mod tests {
             SYS_IPC_TRY_SEND,
             SYS_IPC_TRY_RECV,
             SYS_IPC_CHANNEL_CLOSE,
+            SYS_IPC_CHANNEL_ORPHAN_CLOSE,
             SYS_IPC_CHANNEL_NOTIFY,
             SYS_MEM_MAP_RANGE,
             SYS_MEM_SLICE_AT,

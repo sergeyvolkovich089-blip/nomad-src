@@ -314,6 +314,13 @@ struct World {
     /// endpoint, the composition mints the clients' sender refs). One
     /// per boot-set entry.
     doors: [Option<CapHandle>; PLAN_MAX],
+    /// Each raised child's own task group, by boot-set index (a child of
+    /// the root group, kept across restarts): `TASK_GROUP_KILL` on it
+    /// takes every thread of the server, not just the main one the
+    /// binds name — a crashed server with worker threads used to live
+    /// on, holding its caps. `None`: the child runs in the root group
+    /// (the subgroup could not be made).
+    groups: [Option<CapHandle>; PLAN_MAX],
     /// Platform devices (devid with the platform bit): every record,
     /// matched to drivers by PnP-ID — never by address.
     platform: [Option<PlatRes>; MAX_PLATFORM],
@@ -412,6 +419,7 @@ fn discover_world() -> Option<World> {
         ecam_bus_lo,
         timer_irq,
         doors: [const { None }; PLAN_MAX],
+        groups: [const { None }; PLAN_MAX],
         platform,
         framebuffer,
         log_ring: boot::lookup_seed(abi::BOOT_CAP_LOG).map(|c| (c, 128)),
@@ -1486,7 +1494,7 @@ fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
     };
 
     let auth = SpawnAuthority {
-        group: world.group,
+        group: module_group(world, index),
         pool,
         self_as: world.self_as,
         supervision: world.supervision,
@@ -1497,16 +1505,33 @@ fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
         self_as: world.self_as,
     };
     let _ = sys.auth_group;
-    let result = spawn::spawn_with(
-        &mut sys,
-        &auth,
-        &plan,
-        entry.image,
-        grants.as_slice(),
-        badge,
-        entry.prio,
-        placement,
-    );
+    // A restart receives on its predecessor's door: the clients keep
+    // their senders and only connect again (SERVER-IPC P1). The first
+    // raise makes the door.
+    let old_door = world.doors.get(index).copied().flatten();
+    let result = match old_door {
+        Some(door) => spawn::respawn_on_door(
+            &mut sys,
+            &auth,
+            &plan,
+            entry.image,
+            grants.as_slice(),
+            badge,
+            entry.prio,
+            placement,
+            door,
+        ),
+        None => spawn::spawn_with(
+            &mut sys,
+            &auth,
+            &plan,
+            entry.image,
+            grants.as_slice(),
+            badge,
+            entry.prio,
+            placement,
+        ),
+    };
     for grant in grants.as_slice() {
         if grant.kind & tranche::GRANT_FROM_REF != 0 {
             let _ = nomad::cap::cap_destroy(CapHandle(grant.handle as usize));
@@ -1528,9 +1553,12 @@ fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
             if registered.is_err() {
                 say(b"init: registry full - unkept...");
                 // The honest refusal: kill what cannot be kept, and
-                // release its doorbell (the slot was never handed out).
+                // release its doorbell (the slot was never handed out) —
+                // unless it is the predecessor's door the clients hold.
                 let _ = nomad::task::task_kill(spawned.ctx, CapKind::Owned);
-                let _ = nomad::cap::cap_destroy_owned(spawned.doorbell);
+                if !spawned.door_reused {
+                    let _ = nomad::cap::cap_destroy_owned(spawned.doorbell);
+                }
                 return None;
             }
             // The door slot is the boot-set index's own — handed out
@@ -1545,9 +1573,11 @@ fn raise_entry(world: &mut World, index: usize, budget: u8) -> Option<Spawned> {
                 say(b"init: spawn: start refused");
                 world.children.remove_by_badge(badge);
                 let _ = nomad::task::task_kill(spawned.ctx, CapKind::Owned);
-                let _ = nomad::cap::cap_destroy_owned(spawned.doorbell);
-                if let Some(slot) = world.doors.get_mut(index) {
-                    *slot = None;
+                if !spawned.door_reused {
+                    let _ = nomad::cap::cap_destroy_owned(spawned.doorbell);
+                    if let Some(slot) = world.doors.get_mut(index) {
+                        *slot = None;
+                    }
                 }
                 return None;
             }
@@ -1695,6 +1725,8 @@ fn handle_supervision(world: &mut World, badge: u64, sup: Supervision) {
                 }
             }
             world.children.remove_by_badge(badge);
+            // Its other threads too (a server with workers).
+            kill_module(world, child.module as usize);
             // The restart half: a crash with budget left re-raises
             // the bundle entry (a fresh child, one notch lower).
             match world.policy.on_crash(&child) {
@@ -1705,12 +1737,14 @@ fn handle_supervision(world: &mut World, badge: u64, sup: Supervision) {
                     say(&tag);
                     if raise_entry(world, module, budget).is_none() {
                         say(b"init: restart refused...........");
+                        retire_door(world, module);
                     }
                 }
                 CrashVerdict::Dead => {
                     let mut tag: [u8; 32] = *b"init: child XX dead (budget)....";
                     hex_into(&mut tag[13..15], badge);
                     say(&tag);
+                    retire_door(world, child.module as usize);
                 }
             }
         }
@@ -1722,14 +1756,58 @@ fn handle_supervision(world: &mut World, badge: u64, sup: Supervision) {
             let Some(child) = world.children.by_badge(badge) else {
                 return;
             };
-            let _ = child;
             world.children.remove_by_badge(badge);
+            // Its other threads end with it; nobody will receive on
+            // the door again.
+            kill_module(world, child.module as usize);
+            retire_door(world, child.module as usize);
             let status = word & ((1u64 << 60) - 1);
             let mut tag: [u8; 32] = *b"init: exit task=XX code=XX......";
             hex_into(&mut tag[16..18], badge);
             hex_into(&mut tag[24..26], status);
             say(&tag);
         }
+    }
+}
+
+/// The boot-set entry's own task group (made on its first raise, kept
+/// for its restarts); the root group if the kernel refuses one.
+fn module_group(world: &mut World, index: usize) -> CapHandle {
+    if let Some(Some(g)) = world.groups.get(index) {
+        return *g;
+    }
+    match nomad::task_group::task_group_create(world.group, CapKind::Owned) {
+        SysResult::Ok(h) => {
+            let g = CapHandle(h);
+            if let Some(slot) = world.groups.get_mut(index) {
+                *slot = Some(g);
+            }
+            g
+        }
+        SysResult::Err(_) => world.group,
+    }
+}
+
+/// Every thread of a dead (or dying) server goes: the binds name its
+/// main thread only, and a process lives while any of its threads does.
+/// Before a restart — the successor joins the same group afterwards.
+fn kill_module(world: &World, module: usize) {
+    if let Some(Some(g)) = world.groups.get(module) {
+        let _ = nomad::task_group::task_group_kill(*g, CapKind::Owned);
+    }
+}
+
+/// A server that will not run again (exited, out of restarts, restart
+/// refused): its door goes. A restart keeps the door (`raise_entry`), so
+/// clients only connect again; with no successor the revoke drains the
+/// door's queue, and the reply lanes riding queued CONNECTs close
+/// (`IPC_CHANNEL_ORPHAN_CLOSE`) — a client waiting to connect again
+/// hears `Closed` instead of waiting for good. Later sends see no cap.
+fn retire_door(world: &mut World, module: usize) {
+    if let Some(slot) = world.doors.get_mut(module)
+        && let Some(door) = slot.take()
+    {
+        let _ = nomad::cap::cap_revoke(door);
     }
 }
 

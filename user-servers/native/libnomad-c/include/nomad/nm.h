@@ -98,6 +98,13 @@ struct nm_session {
     uint64_t ring_va;
     uint64_t seq;
     int broken;     /* a transport error desynchronized the ring: refuse */
+    /* The kernel closed the reply lane (not a BYE): the server instance
+     * is gone (IPC_CHANNEL_ORPHAN_CLOSE — it held the only sender) or its
+     * door was revoked. The next call connects again through `service`
+     * (srv-init keeps a restarted server's door). */
+    int peer_gone;
+    uint32_t generation; /* reconnects so far: server-side state did not survive them */
+    uint64_t service;    /* the service sender the session was opened with */
 };
 
 /* How a request's cap travels (per slot). */
@@ -116,6 +123,12 @@ int nm_session_open_deadline(struct nm_session *s, uint64_t door, uint64_t ring_
 
 /* Disconnects and frees local resources. The caller still owns the door. */
 void nm_session_close(struct nm_session *s);
+
+/* Connects again through the service door, at the same ring address: the
+ * server this session spoke to is gone. A call on a session whose server
+ * died does this by itself (the call that saw the death failed: its
+ * outcome is unknown). 0, or -1 (the session stays closed). */
+int nm_session_reconnect(struct nm_session *s, uint64_t deadline);
 
 /* One call: data[4] out, caps[4] (NM_VOID_CAP-padded) with their modes,
  * reply[4] back (the server's data words). 0, or -1 on a transport

@@ -139,11 +139,18 @@ impl CapabilityData {
             .is_ok()
     }
 
-    /// Убрать одну ссылку (насыщающе: из нуля не уходит).
-    pub(crate) fn remove_reference(&self) {
-        let _ = self
+    /// Убрать одну ссылку (насыщающе: из нуля не уходит). Возврат —
+    /// сколько держателей осталось (владелец учитывается): `1` значит,
+    /// что ссылок больше нет и объект держит только владелец (наблюдение
+    /// `IPC_CHANNEL_ORPHAN_CLOSE`).
+    pub(crate) fn remove_reference(&self) -> usize {
+        match self
             .reference_count
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_sub(1));
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_sub(1))
+        {
+            Ok(previous) => previous - 1,
+            Err(_) => 0,
+        }
     }
 }
 

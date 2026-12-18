@@ -439,6 +439,17 @@ fn teardown_dead_impl<A>(
                         // become orphans; the rest go back now.
                         orphans.extend(dead_frames(&gone, procs));
                         release_orphans(&orphans);
+                        // 2026-12-18: its references into other
+                        // processes' objects die with it — each owner's
+                        // count goes down (it used to stay raised for
+                        // good, so an owner could never destroy an
+                        // object a dead process had held), and a channel
+                        // left with no reference closes if its owner
+                        // asked (`IPC_CHANNEL_ORPHAN_CLOSE`): the client
+                        // of a dead server stops waiting for its reply.
+                        // Last, after the AS is gone: an owner whose count
+                        // drops must not free frames the dead AS still maps.
+                        release_dead_refs(&gone, procs, cpu, reg, nt, queue);
                         drop(gone); // owned-капы дропнуты
                         }
                         Err(e) => crate::boot::trace(&alloc::format!(
@@ -596,6 +607,36 @@ fn retire_dead_dma<P: Arch>(
             "kill: {owner:?} — IOMMU не отвязал устройств: {} (их кадры остаются занятыми)",
             dead.stuck
         ));
+    }
+}
+
+/// The dead process's references (see the call): one owner decrement
+/// each; the process is already out of the table, so references to its
+/// own objects find no owner and are skipped.
+fn release_dead_refs<A, P>(
+    gone: &system_types::task::Process<P>,
+    procs: &system_types::process_table::ProcessTable<P>,
+    cpu: CpuId,
+    reg: &TaskRegistry<A>,
+    nt: &NotificationTable<A>,
+    queue: &mut impl ReadyQueueOps,
+) where
+    A: Arch,
+    P: Arch,
+{
+    let channels = crate::boot::CHANNELS.get();
+    for (_, _, object_id) in gone.refs_snapshot() {
+        match channels {
+            Some(channels) => {
+                let _ = system_impl::retire::release_ref(procs, reg, nt, channels, object_id, cpu, queue);
+            }
+            None => {
+                let _ = procs.release_source_raw(
+                    system_types::task::cap_handle_type(object_id),
+                    object_id,
+                );
+            }
+        }
     }
 }
 

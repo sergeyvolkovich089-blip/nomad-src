@@ -11,7 +11,7 @@
 use boot_protocol::vars::VarWindow;
 use boot_protocol::VarError;
 
-use permabi::{VAR_KEY_W0, VAR_KEY_W1, VAR_KEY_W2, VAR_KEY_W3, VAR_SIGNCHECK};
+use permabi::{VAR_CRASHTEST_MS, VAR_KEY_W0, VAR_KEY_W1, VAR_KEY_W2, VAR_KEY_W3, VAR_SIGNCHECK};
 
 use permgate::DEV_PUBKEY;
 
@@ -22,6 +22,8 @@ pub struct PermVars {
     pub checking: bool,
     /// The verifying key (the facts' words or the dev key).
     pub key: [u8; 32],
+    /// `perm.crashtest_ms` (stand only): see permabi.
+    pub crashtest_ms: Option<u64>,
 }
 
 /// The lookup: the two facts the bring-up reads, as one record.
@@ -56,7 +58,8 @@ pub fn perm_vars(window: &VarWindow<'_>) -> Result<PermVars, VarError> {
         // not at all): the compiled-in dev key.
         DEV_PUBKEY
     };
-    Ok(PermVars { checking, key })
+    let crashtest_ms = word(VAR_CRASHTEST_MS)?;
+    Ok(PermVars { checking, key, crashtest_ms })
 }
 
 #[cfg(test)]
