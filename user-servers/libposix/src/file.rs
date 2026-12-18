@@ -256,6 +256,11 @@ pub trait FileOps: Debug {
     }
 
     /// A socket pair's end (`socketpair(2)`); `None` — not one.
+    /// A PTY's side: its core and whether this is the master.
+    fn pty(&self) -> Option<(&alloc::rc::Rc<crate::pty::PtyCore>, bool)> {
+        None
+    }
+
     fn sock_pair(&self) -> Option<&crate::sockpair::SockEnd> {
         None
     }

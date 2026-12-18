@@ -4723,6 +4723,43 @@ pub mod c {
         call(|st| st.memfd_create(flags)).unwrap_or(-1)
     }
 
+    /// `posix_openpt(3)`: a PTY's master.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pty_open(flags: i32) -> i32 {
+        call(|st| st.posix_openpt(flags)).unwrap_or(-1)
+    }
+
+    /// `grantpt(3)` (`op` 0) and `unlockpt(3)` (`op` 1).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pty_ctl(fd: i32, op: i32) -> i32 {
+        call(|st| if op == 0 { st.grantpt(fd) } else { st.unlockpt(fd) }).map_or(-1, |()| 0)
+    }
+
+    /// `ptsname_r(3)` into `buf` (NUL-terminated); `ERANGE` if it does
+    /// not fit.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pty_name(fd: i32, buf: *mut u8, len: usize) -> i32 {
+        if buf.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        match call(|st| st.ptsname(fd)) {
+            Ok(name) if name.len() < len => {
+                // SAFETY: the caller's buffer of `len` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(name.as_ptr(), buf, name.len());
+                    *buf.add(name.len()) = 0;
+                }
+                0
+            }
+            Ok(_) => {
+                set_errno(Errno::Range.code());
+                -1
+            }
+            Err(_) => -1,
+        }
+    }
+
     /// `socketpair(2)`: `AF_UNIX`, `SOCK_STREAM` (over two pipe rings).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_socketpair(domain: i32, ty: i32, proto: i32, fds: *mut i32) -> i32 {
@@ -6468,6 +6505,39 @@ pub mod c {
                     Ok(()) => 0,
                     Err(_) => -1,
                 }
+            }
+            crate::tty::TIOCSWINSZ => {
+                if arg.is_null() {
+                    set_errno(Errno::InVal.code());
+                    return -1;
+                }
+                // SAFETY: the caller's winsize word.
+                let ws = unsafe { *(arg as *const crate::tty::Winsize) };
+                answer(st.ioctl_set_winsize(fd, &ws)).map_or(-1, |()| 0)
+            }
+            crate::tty::TIOCSCTTY => answer(st.take_ctty(fd, false)).map_or(-1, |()| 0),
+            crate::tty::TIOCGPTN => {
+                if arg.is_null() {
+                    set_errno(Errno::InVal.code());
+                    return -1;
+                }
+                match answer(st.ioctl_ptn(fd)) {
+                    Ok(n) => {
+                        // SAFETY: the caller's unsigned int.
+                        unsafe { *(arg as *mut u32) = n as u32 };
+                        0
+                    }
+                    Err(_) => -1,
+                }
+            }
+            crate::tty::TIOCSPTLCK => {
+                if arg.is_null() {
+                    set_errno(Errno::InVal.code());
+                    return -1;
+                }
+                // SAFETY: the caller's int.
+                let lock = unsafe { *(arg as *const i32) } != 0;
+                answer(st.ioctl_ptlck(fd, lock)).map_or(-1, |()| 0)
             }
             _ => {
                 set_errno(Errno::NoSys.code());

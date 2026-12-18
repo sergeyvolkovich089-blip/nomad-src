@@ -9,4 +9,10 @@ int unsetenv(const char *name);
 int putenv(char *word);
 int posix_memalign(void **out, size_t alignment, size_t size);
 const char *getprogname(void);
+/* Pseudo-terminals (libposix's pty.rs). */
+int posix_openpt(int flags);
+int grantpt(int fd);
+int unlockpt(int fd);
+char *ptsname(int fd);
+int ptsname_r(int fd, char *buf, size_t len);
 #endif

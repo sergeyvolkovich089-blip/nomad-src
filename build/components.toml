@@ -87,6 +87,12 @@ link = ["--posix"]
 grants = ["fs"]
 parts = [{ flavor = "smoke-posix", sources = ["libc/tests/term-smoke.c"] }]
 
+# Pseudo-terminals, run by posix-smoke.
+[program.pty-smoke]
+link = ["--posix"]
+grants = ["fs"]
+parts = [{ flavor = "smoke-posix", sources = ["libc/tests/pty-smoke.c"] }]
+
 [program."libplug.so"]
 shared = true
 parts = [{ flavor = "smoke-pic", sources = ["libc/tests/libplug.c"] }]

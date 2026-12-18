@@ -21,6 +21,7 @@ fs_files = [
     { program = "libsmoke.so", path = "/lib/libsmoke.so" },
     { program = "dyn-smoke", path = "/system/bin/dyn-smoke", manifest = "/system/bin/dyn-smoke.mf" },
     { program = "posix-smoke", path = "/system/bin/posix-smoke", manifest = "/system/bin/posix-smoke.mf" },
+    { program = "pty-smoke", path = "/system/bin/pty-smoke", manifest = "/system/bin/pty-smoke.mf" },
     { program = "libposix.so", path = "/system/posix/lib/libposix.so" },
     { program = "libplug.so", path = "/system/posix/lib/plug/libplug.so" },
     { program = "posix-root-smoke", path = "/system/posix/bin/posix-root-smoke", manifest = "/system/posix/bin/posix-root-smoke.mf" },

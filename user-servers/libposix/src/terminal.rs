@@ -226,36 +226,6 @@ mod target {
         mapped.map(|_| value)
     }
 
-    /// musl's x86-64 `struct termios` as bytes (60 of them).
-    fn termios_bytes(t: &Termios) -> [u8; 60] {
-        let mut b = [0u8; 60];
-        b[0..4].copy_from_slice(&t.c_iflag.to_le_bytes());
-        b[4..8].copy_from_slice(&t.c_oflag.to_le_bytes());
-        b[8..12].copy_from_slice(&t.c_cflag.to_le_bytes());
-        b[12..16].copy_from_slice(&t.c_lflag.to_le_bytes());
-        b[16] = t.c_line;
-        b[17..49].copy_from_slice(&t.c_cc);
-        b[52..56].copy_from_slice(&t.c_ispeed.to_le_bytes());
-        b[56..60].copy_from_slice(&t.c_ospeed.to_le_bytes());
-        b
-    }
-
-    fn termios_of(b: &[u8; 60]) -> Termios {
-        let word = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-        let mut cc = [0u8; crate::tty::NCCS];
-        cc.copy_from_slice(&b[17..49]);
-        Termios {
-            c_iflag: word(0),
-            c_oflag: word(4),
-            c_cflag: word(8),
-            c_lflag: word(12),
-            c_line: b[16],
-            c_cc: cc,
-            c_ispeed: word(52),
-            c_ospeed: word(56),
-        }
-    }
-
     impl Terminal {
         /// Opens the session `door` names. `pid` makes this process's
         /// name in a shared session.
@@ -794,7 +764,7 @@ mod target {
                 *byte = state_u8(S_TERMIOS + i).load(Relaxed);
             }
             self.unlock();
-            Some(set.then(|| termios_of(&b)))
+            Some(set.then(|| Termios::from_bytes(&b)))
         }
 
         fn set_shared_termios(&mut self, t: &Termios) {
@@ -802,7 +772,7 @@ mod target {
                 return;
             }
             self.lock();
-            for (i, &byte) in termios_bytes(t).iter().enumerate() {
+            for (i, &byte) in t.to_bytes().iter().enumerate() {
                 state_u8(S_TERMIOS + i).store(byte, Relaxed);
             }
             state_u32(S_TERMIOS_SET).store(1, Release);

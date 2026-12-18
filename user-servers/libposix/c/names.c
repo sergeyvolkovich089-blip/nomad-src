@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <pty.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -32,6 +33,9 @@ int posix_errno(void);
 void *posix_mmap(uintptr_t addr, size_t len, int prot, int flags, int fd, size_t offset);
 int posix_munmap(uintptr_t addr, size_t len);
 int posix_memfd_create(unsigned int flags);
+int posix_pty_open(int flags);
+int posix_pty_ctl(int fd, int op);
+int posix_pty_name(int fd, char *buf, size_t len);
 int posix_mprotect(uintptr_t addr, size_t len, int prot);
 int posix_msync(uintptr_t addr, size_t len, int flags);
 int posix_open(const char *path, int flags);
@@ -285,6 +289,56 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset) {
 int munmap(void *addr, size_t len) { CHECK(posix_munmap((uintptr_t)addr, len)); }
 /* The name is only a label on Linux (/proc/self/fd); nomad keeps none. */
 int memfd_create(const char *name, unsigned int flags) { (void)name; return posix_memfd_create(flags); }
+
+/* --- <stdlib.h>, <pty.h>: pseudo-terminals ------------------------------ */
+
+int posix_openpt(int flags) { CHECK(posix_pty_open(flags)); }
+int grantpt(int fd) { CHECK(posix_pty_ctl(fd, 0)); }
+int unlockpt(int fd) { CHECK(posix_pty_ctl(fd, 1)); }
+int ptsname_r(int fd, char *buf, size_t len) {
+    if (posix_pty_name(fd, buf, len) < 0)
+        return posix_errno();
+    return 0;
+}
+char *ptsname(int fd) {
+    static char name[32];
+    return posix_pty_name(fd, name, sizeof name) < 0 ? (fail(), (char *)0) : name;
+}
+int openpty(int *master, int *slave, char *name, const struct termios *t, const struct winsize *w) {
+    char path[32];
+    int m = posix_openpt(O_RDWR | O_NOCTTY);
+    if (m < 0)
+        return -1;
+    if (grantpt(m) < 0 || unlockpt(m) < 0 || posix_pty_name(m, path, sizeof path) < 0) {
+        int e = errno ? errno : posix_errno();
+        close(m);
+        errno = e;
+        return -1;
+    }
+    int s = open(path, O_RDWR | O_NOCTTY);
+    if (s < 0) {
+        int e = errno;
+        close(m);
+        errno = e;
+        return -1;
+    }
+    if ((t && tcsetattr(s, TCSANOW, t) < 0) || (w && ioctl(m, TIOCSWINSZ, w) < 0)) {
+        int e = errno;
+        close(s);
+        close(m);
+        errno = e;
+        return -1;
+    }
+    if (name) {
+        int i = 0;
+        for (; path[i]; i++)
+            name[i] = path[i];
+        name[i] = 0;
+    }
+    *master = m;
+    *slave = s;
+    return 0;
+}
 int mprotect(void *addr, size_t len, int prot) { CHECK(posix_mprotect((uintptr_t)addr, len, prot)); }
 int msync(void *addr, size_t len, int flags) { CHECK(posix_msync((uintptr_t)addr, len, flags)); }
 

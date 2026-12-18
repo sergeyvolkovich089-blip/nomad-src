@@ -226,6 +226,42 @@ impl FileOps for ReadEnd {
     }
 
     fn read(&self, _file: &OpenFile, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.read_bytes(cx, buf)
+    }
+
+    fn write(&self, _file: &OpenFile, _cx: &mut Cx, _data: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::BadF)
+    }
+
+    fn stat(&self, _file: &OpenFile, _cx: &mut Cx) -> Result<Stat, Errno> {
+        Ok(self.0.stat())
+    }
+
+    fn poll(&self, _file: &OpenFile, _cx: &mut Cx) -> Ready {
+        self.ready()
+    }
+
+    fn pipe_buf(&self) -> Option<usize> {
+        Some(PIPE_CAP)
+    }
+
+    fn rings(&self, cx: &mut Cx) -> bool {
+        self.arm(cx)
+    }
+
+    fn release(&self, cx: &mut Cx) -> Result<(), Errno> {
+        self.close(cx)
+    }
+
+    fn pipe_end(&self) -> Option<&dyn PipeEnd> {
+        Some(self)
+    }
+}
+
+impl ReadEnd {
+    /// `read`: the queued bytes; `EAGAIN` (or `EINTR`) while a writer is
+    /// left, `Ok(0)` once none is.
+    pub(crate) fn read_bytes(&self, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -251,15 +287,7 @@ impl FileOps for ReadEnd {
         Ok(n)
     }
 
-    fn write(&self, _file: &OpenFile, _cx: &mut Cx, _data: &[u8]) -> Result<usize, Errno> {
-        Err(Errno::BadF)
-    }
-
-    fn stat(&self, _file: &OpenFile, _cx: &mut Cx) -> Result<Stat, Errno> {
-        Ok(self.0.stat())
-    }
-
-    fn poll(&self, _file: &OpenFile, _cx: &mut Cx) -> Ready {
+    pub(crate) fn ready(&self) -> Ready {
         if let Some(p) = self.0.shared() {
             let r = ring_of(&p);
             return Ready { read: r.readable(), hup: !r.writers_alive(), ..Ready::default() };
@@ -268,11 +296,8 @@ impl FileOps for ReadEnd {
         Ready { read: !ring.is_empty(), hup: !self.0.writer_open.get(), ..Ready::default() }
     }
 
-    fn pipe_buf(&self) -> Option<usize> {
-        Some(PIPE_CAP)
-    }
-
-    fn rings(&self, cx: &mut Cx) -> bool {
+    /// Asks for the wake of new data (see [`FileOps::rings`]).
+    pub(crate) fn arm(&self, cx: &mut Cx) -> bool {
         if let Some(p) = self.0.shared() {
             ring_of(&p).want_data();
             return cx.planes.task().pipe_arm(p.data);
@@ -281,7 +306,8 @@ impl FileOps for ReadEnd {
         true
     }
 
-    fn release(&self, cx: &mut Cx) -> Result<(), Errno> {
+    /// This holder no longer reads.
+    pub(crate) fn close(&self, cx: &mut Cx) -> Result<(), Errno> {
         self.0.reader_open.set(false);
         if self.0.shared().is_some() {
             self.0.closed(END_READ, cx);
@@ -289,10 +315,6 @@ impl FileOps for ReadEnd {
             Pipe::ring(&self.0.want_room, cx);
         }
         Ok(())
-    }
-
-    fn pipe_end(&self) -> Option<&dyn PipeEnd> {
-        Some(self)
     }
 }
 
@@ -310,6 +332,38 @@ impl FileOps for WriteEnd {
     }
 
     fn write(&self, _file: &OpenFile, cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
+        self.write_bytes(cx, data)
+    }
+
+    fn stat(&self, _file: &OpenFile, _cx: &mut Cx) -> Result<Stat, Errno> {
+        Ok(self.0.stat())
+    }
+
+    fn poll(&self, _file: &OpenFile, _cx: &mut Cx) -> Ready {
+        self.ready()
+    }
+
+    fn pipe_buf(&self) -> Option<usize> {
+        Some(PIPE_CAP)
+    }
+
+    fn rings(&self, cx: &mut Cx) -> bool {
+        self.arm(cx)
+    }
+
+    fn release(&self, cx: &mut Cx) -> Result<(), Errno> {
+        self.close(cx)
+    }
+
+    fn pipe_end(&self) -> Option<&dyn PipeEnd> {
+        Some(self)
+    }
+}
+
+impl WriteEnd {
+    /// `write`: the accepted count; `EAGAIN` on a full ring, `EPIPE`
+    /// once no reader is left.
+    pub(crate) fn write_bytes(&self, cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
         if data.is_empty() {
             return Ok(0);
         }
@@ -336,11 +390,7 @@ impl FileOps for WriteEnd {
         Ok(n)
     }
 
-    fn stat(&self, _file: &OpenFile, _cx: &mut Cx) -> Result<Stat, Errno> {
-        Ok(self.0.stat())
-    }
-
-    fn poll(&self, _file: &OpenFile, _cx: &mut Cx) -> Ready {
+    pub(crate) fn ready(&self) -> Ready {
         if let Some(p) = self.0.shared() {
             let r = ring_of(&p);
             let broken = !r.readers_alive();
@@ -351,11 +401,8 @@ impl FileOps for WriteEnd {
         Ready { write: open && ring.len() < PIPE_CAP, err: !open, ..Ready::default() }
     }
 
-    fn pipe_buf(&self) -> Option<usize> {
-        Some(PIPE_CAP)
-    }
-
-    fn rings(&self, cx: &mut Cx) -> bool {
+    /// Asks for the wake of room (see [`FileOps::rings`]).
+    pub(crate) fn arm(&self, cx: &mut Cx) -> bool {
         if let Some(p) = self.0.shared() {
             ring_of(&p).want_room();
             return cx.planes.task().pipe_arm(p.room);
@@ -364,7 +411,14 @@ impl FileOps for WriteEnd {
         true
     }
 
-    fn release(&self, cx: &mut Cx) -> Result<(), Errno> {
+    /// No other process holds this write end (a shared pipe's count;
+    /// a pipe inside the process: this end is the one).
+    pub(crate) fn last_writer(&self) -> bool {
+        self.0.shared().is_none_or(|p| ring_of(&p).writers() <= 1)
+    }
+
+    /// This holder no longer writes.
+    pub(crate) fn close(&self, cx: &mut Cx) -> Result<(), Errno> {
         self.0.writer_open.set(false);
         if self.0.shared().is_some() {
             self.0.closed(END_WRITE, cx);
@@ -372,10 +426,6 @@ impl FileOps for WriteEnd {
             Pipe::ring(&self.0.want_data, cx);
         }
         Ok(())
-    }
-
-    fn pipe_end(&self) -> Option<&dyn PipeEnd> {
-        Some(self)
     }
 }
 

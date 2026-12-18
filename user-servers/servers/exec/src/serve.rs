@@ -522,10 +522,30 @@ fn caller_row(registry: &Apps, brand: u64) -> Option<App> {
 fn reaches(registry: &Apps, brand: u64, me: Option<App>, t: &App) -> bool {
     match me {
         Some(me) => {
-            t.pid == me.pid || permabi::pm_same_realm(me.auth_session, me.sid, t.auth_session, t.sid)
+            t.pid == me.pid
+                || permabi::pm_same_realm(me.auth_session, me.sid, t.auth_session, t.sid)
+                || descends(registry, t, me.pid)
         }
         None => t.brand == brand || registry.by_pid(t.sid).is_some_and(|leader| leader.brand == brand),
     }
+}
+
+/// `t` was launched by `ancestor` or by one of its descendants: what a
+/// process started (a PTY's master its session across `setsid`) it may
+/// signal. The launch chain is the brand (a launching app's brand is its
+/// pid); bounded against a cycle of reused pids.
+fn descends(registry: &Apps, t: &App, ancestor: u64) -> bool {
+    let mut brand = t.brand;
+    for _ in 0..64 {
+        if brand == ancestor {
+            return true;
+        }
+        match registry.by_pid(brand).filter(|p| p.pid == brand) {
+            Some(parent) => brand = parent.brand,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// Ends a living row as killed (v10): the task and its levers go, the
@@ -3045,6 +3065,11 @@ mod tests {
         assert_eq!(call(&mut perm, &mut seam, 102, PM_OP_SETSID, 0, 0), Reply::words(1, 102, 0));
         let me = perm.registry.by_pid(102).unwrap();
         assert_eq!((me.pgid, me.sid), (102, 102));
+        // Its launcher still reaches it across the session (a PTY's
+        // master its setsid child); the stranger does not.
+        seam.doors.clear();
+        assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SIGNAL, 102, 10 | PM_SIGNAL_GROUP), Reply::words(1, 1, 0));
+        assert_eq!(call(&mut perm, &mut seam, 200, PM_OP_SIGNAL, 102, 10 | PM_SIGNAL_GROUP).status, PM_E_NO_AUTHORITY);
         // Job control: 102's runtime stops it; the shell hears it and its
         // WUNTRACED wait reports it once; a continue the same way.
         use permabi::{PM_OP_STOPPED, PM_STATE_CONTINUED, PM_STATE_STOPPED, PM_WAIT_FLAG_CONTINUED, PM_WAIT_FLAG_STOPPED};

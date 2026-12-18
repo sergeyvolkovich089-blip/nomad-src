@@ -121,6 +121,9 @@ pub const O_APPEND: i32 = 0o2000;
 /// non-blocking, `EAGAIN` the "nothing yet" answer; the blocking
 /// round is the park-point one).
 pub const O_NONBLOCK: i32 = 0o4000;
+/// `O_NOCTTY` (musl: 0o400): opening a terminal does not make it the
+/// controlling one.
+pub const O_NOCTTY: i32 = 0o400;
 /// `O_DIRECTORY` (musl: 0o200000).
 pub const O_DIRECTORY: i32 = 0o200000;
 /// `O_NOFOLLOW` (musl: 0o400000).
@@ -244,6 +247,11 @@ pub struct Posix<V: Vfs, C: Console, P: Planes> {
     editor: LineEditor,
     /// The child registry (spawn's own words — the waitpid gate).
     children: BTreeSet<u64>,
+    /// The PTYs this process holds, by `/dev/pts` number (`crate::pty`).
+    ptys: BTreeMap<u64, alloc::rc::Weak<crate::pty::PtyCore>>,
+    /// The controlling terminal when it is a PTY's slave (`/dev/tty`);
+    /// `None` — the console.
+    ctty: Option<alloc::rc::Weak<crate::pty::PtyCore>>,
     /// The child alias ledger (the fdmap round's word): every FS
     /// handle this process DUP'd or opened FOR a child, keyed by the
     /// child's pid — closed at the reap (the child's own closes
@@ -304,6 +312,8 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             termios: Termios::raw(),
             editor: LineEditor::new(),
             children: BTreeSet::new(),
+            ptys: BTreeMap::new(),
+            ctty: None,
             child_aliases: BTreeMap::new(),
             alarm_at: None,
             umask: 0o022,
@@ -422,6 +432,15 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let rest = abs.strip_prefix("/dev").unwrap_or("");
         let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
         match segs.as_slice() {
+            ["ptmx"] => self.posix_openpt(flags),
+            ["pts", n] => {
+                let n: u64 = n.parse().map_err(|_| Errno::NoEnt)?;
+                self.open_pts(n, flags)
+            }
+            ["tty"] if self.ctty.as_ref().and_then(|w| w.upgrade()).is_some() => {
+                let n = self.ctty.as_ref().and_then(|w| w.upgrade()).map(|c| c.n).unwrap_or(0);
+                self.open_pts(n, flags)
+            }
             ["device", vendor, device, ecam] => {
                 let Some(r) = self.devfs.find(vendor, device, ecam).copied() else {
                     return Err(Errno::NoEnt);
@@ -468,6 +487,146 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             },
             _ => Err(Errno::NoEnt),
         }
+    }
+
+    // -- PTYs (`crate::pty`) -----------------------------------------------
+
+    /// `posix_openpt(3)`, `open("/dev/ptmx")`: a new PTY's master.
+    pub fn posix_openpt(&mut self, flags: i32) -> Result<i32, Errno> {
+        let core = crate::pty::PtyCore::create(&mut self.cx(false))?;
+        let file = OpenFile::new(crate::pty::Master(core.clone()), crate::devfs::NODE_CHAR, flags & !O_CLOEXEC);
+        let fd = match self.table.alloc(file) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = crate::file::FileOps::release(&crate::pty::Master(core.clone()), &mut self.cx(false));
+                return Err(e);
+            }
+        };
+        if flags & O_CLOEXEC != 0 {
+            self.table.set_cloexec(fd, true)?;
+        }
+        self.ptys.insert(core.n, alloc::rc::Rc::downgrade(&core));
+        Ok(fd as i32)
+    }
+
+    /// `open("/dev/pts/N")`: the slave of a PTY this process holds,
+    /// unlocked (`unlockpt`).
+    fn open_pts(&mut self, n: u64, flags: i32) -> Result<i32, Errno> {
+        let core = self.ptys.get(&n).and_then(|w| w.upgrade()).ok_or(Errno::NoEnt)?;
+        if !core.holds(false) {
+            return Err(Errno::NoEnt);
+        }
+        if !core.unlocked() {
+            return Err(Errno::Io);
+        }
+        core.opened(false);
+        let file = OpenFile::new(crate::pty::Slave(core.clone()), crate::devfs::NODE_CHAR, flags & !O_CLOEXEC);
+        let fd = match self.table.alloc(file) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = crate::file::FileOps::release(&crate::pty::Slave(core), &mut self.cx(false));
+                return Err(e);
+            }
+        };
+        if flags & O_CLOEXEC != 0 {
+            self.table.set_cloexec(fd, true)?;
+        }
+        // POSIX: a session leader without a terminal that opens one gets
+        // it (unless O_NOCTTY).
+        if flags & O_NOCTTY == 0 {
+            let _ = self.take_ctty(fd as i32, false);
+        }
+        Ok(fd as i32)
+    }
+
+    /// The PTY behind `fd`, and whether `fd` is its master.
+    fn pty_of(&self, fd: i32) -> Result<(alloc::rc::Rc<crate::pty::PtyCore>, bool), Errno> {
+        let d = self.table.get(fd as usize)?;
+        d.ops.pty().map(|(c, m)| (c.clone(), m)).ok_or(Errno::NoTTY)
+    }
+
+    /// `grantpt(3)`: nothing to grant (the slave belongs to whoever
+    /// holds the master).
+    pub fn grantpt(&mut self, fd: i32) -> Result<(), Errno> {
+        match self.pty_of(fd)? {
+            (_, true) => Ok(()),
+            _ => Err(Errno::InVal),
+        }
+    }
+
+    /// `unlockpt(3)`.
+    pub fn unlockpt(&mut self, fd: i32) -> Result<(), Errno> {
+        match self.pty_of(fd)? {
+            (core, true) => {
+                core.unlock();
+                Ok(())
+            }
+            _ => Err(Errno::InVal),
+        }
+    }
+
+    /// `ptsname(3)`.
+    pub fn ptsname(&mut self, fd: i32) -> Result<String, Errno> {
+        match self.pty_of(fd)? {
+            (core, true) => Ok(crate::pty::ptsname(core.n)),
+            _ => Err(Errno::NoTTY),
+        }
+    }
+
+    /// `TIOCSCTTY` (and an open of a slave without `O_NOCTTY`, and the
+    /// birth): `fd`'s PTY becomes the controlling terminal of this
+    /// process's session — if it is a session leader and no session has
+    /// that PTY. A terminal its session already has is taken as it is.
+    /// `quiet`: no error, the answer only.
+    pub fn take_ctty(&mut self, fd: i32, quiet: bool) -> Result<(), Errno> {
+        let (core, master) = self.pty_of(fd)?;
+        if master {
+            return Err(Errno::NoTTY);
+        }
+        let sid = self.getpgid(0, true)?;
+        let (held, _) = core.job_words();
+        if held == sid {
+            self.ctty = Some(alloc::rc::Rc::downgrade(&core));
+            return Ok(());
+        }
+        let me = self.planes.task().pid();
+        if held != 0 || sid != me || self.ctty.as_ref().is_some_and(|w| w.upgrade().is_some()) {
+            return if quiet { Ok(()) } else { Err(Errno::Perm) };
+        }
+        let group = self.getpgid(0, false)?;
+        if !core.claim(sid, group) {
+            return Err(Errno::Perm);
+        }
+        self.ctty = Some(alloc::rc::Rc::downgrade(&core));
+        Ok(())
+    }
+
+    /// `TIOCSWINSZ`.
+    pub fn ioctl_set_winsize(&mut self, fd: i32, ws: &Winsize) -> Result<(), Errno> {
+        match self.pty_of(fd) {
+            Ok((core, _)) => {
+                core.set_winsize(&mut self.cx(false), ws.ws_col, ws.ws_row);
+                Ok(())
+            }
+            Err(_) if self.is_tty_fd(fd) => Err(Errno::NoSys),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `TIOCGPTN`: the master's slave number.
+    pub fn ioctl_ptn(&mut self, fd: i32) -> Result<u64, Errno> {
+        match self.pty_of(fd)? {
+            (core, true) => Ok(core.n),
+            _ => Err(Errno::NoTTY),
+        }
+    }
+
+    /// `TIOCSPTLCK` with 0: `unlockpt`.
+    pub fn ioctl_ptlck(&mut self, fd: i32, lock: bool) -> Result<(), Errno> {
+        if lock {
+            return self.pty_of(fd).map(|_| ());
+        }
+        self.unlockpt(fd)
     }
 
     /// A claimed stream's fd: the session over the claimed cap, the
@@ -2734,7 +2893,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             return Ok((map, aliases));
         }
         // A manager this old hands no sockets or objects on.
-        map.retain(|r| (r.plane != crate::task::PLANE_NET || r.handle == 0) && r.plane != crate::task::PLANE_MEMFD);
+        map.retain(|r| {
+            (r.plane != crate::task::PLANE_NET || r.handle == 0)
+                && r.plane != crate::task::PLANE_MEMFD
+                && r.plane != crate::task::PLANE_PTY
+        });
         // The alias word: the inherited Fs rows DUP (one alias per
         // HANDLE — a Dup action's copy reuses it), the freshly opened
         // rows already belong to the child (the parent holds them
@@ -2800,6 +2963,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             let words: &[u64] = match row.plane {
                 crate::task::PLANE_PIPE => &[row.handle],
                 crate::task::PLANE_SOCKPAIR => &[row.handle, row.cursor],
+                crate::task::PLANE_PTY => &[row.handle, row.cursor & 0xffff_ffff],
                 _ => &[],
             };
             for &word in words {
@@ -2837,14 +3001,23 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// No manager to do it: the rows go.
     fn pass_memfd_rows(&mut self, map: &mut Vec<crate::task::FdRow>) -> Result<(), Errno> {
         let mut passed: BTreeSet<u64> = BTreeSet::new();
-        for row in map.iter().filter(|r| r.plane == crate::task::PLANE_MEMFD) {
-            if !passed.insert(row.handle) {
+        let ids: Vec<u64> = map
+            .iter()
+            .filter_map(|r| match r.plane {
+                crate::task::PLANE_MEMFD => Some(r.handle),
+                // A PTY's state object goes along with its side.
+                crate::task::PLANE_PTY => Some(r.cursor >> 32),
+                _ => None,
+            })
+            .collect();
+        for id in ids {
+            if !passed.insert(id) {
                 continue;
             }
-            match self.planes.task().memfd_pass(row.handle) {
+            match self.planes.task().memfd_pass(id) {
                 Ok(()) => {}
                 Err(Errno::NoSys) => {
-                    map.retain(|r| r.plane != crate::task::PLANE_MEMFD);
+                    map.retain(|r| r.plane != crate::task::PLANE_MEMFD && r.plane != crate::task::PLANE_PTY);
                     return Ok(());
                 }
                 Err(e) => return Err(e),
@@ -2955,6 +3128,19 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             let Some(file) = self.table.slot(fd) else { continue };
             let Some(end) = file.ops.pipe_end() else { continue };
             end.rebind_after_fork(&mut adopt)?;
+        }
+        // PTYs: their rings and their state pages, once a PTY.
+        let cores: Vec<_> = self.ptys.values().filter_map(|w| w.upgrade()).collect();
+        let mut pages: Vec<(u64, usize)> = Vec::new();
+        for core in &cores {
+            core.rebind_after_fork(&mut adopt, &mut |id, va| {
+                pages.push((id, va));
+                Ok(())
+            })?;
+        }
+        for (id, va) in pages {
+            let flags = permabi::PM_MEMFD_MAP_READ | permabi::PM_MEMFD_MAP_WRITE;
+            self.planes.task().memfd_map(id, flags, 0, va, 1)?;
         }
         Ok(())
     }
@@ -3222,6 +3408,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if !self.is_tty_fd(fd) {
             return Err(Errno::NoTTY);
         }
+        if let Ok((core, _)) = self.pty_of(fd) {
+            return Ok(core.termios());
+        }
         if let Some(Some(t)) = self.console.shared_termios() {
             self.termios = t;
         }
@@ -3238,8 +3427,15 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
         match opt {
             crate::tty::TCSANOW | crate::tty::TCSADRAIN => {}
-            crate::tty::TCSAFLUSH => self.editor.flush(),
+            crate::tty::TCSAFLUSH => match self.pty_of(fd) {
+                Ok((core, _)) => core.flush_input(),
+                Err(_) => self.editor.flush(),
+            },
             _ => return Err(Errno::InVal),
+        }
+        if let Ok((core, _)) = self.pty_of(fd) {
+            core.set_termios(&t);
+            return Ok(());
         }
         self.termios = t;
         self.console.set_shared_termios(&t);
@@ -3254,6 +3450,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             return Err(Errno::NoTTY);
         }
         let sid = self.getpgid(0, true)?;
+        if let Ok((core, master)) = self.pty_of(fd) {
+            // The master answers its slave's words (a terminal emulator
+            // asks them); the slave only to its own session.
+            let (held, fg) = core.job_words();
+            return if master || held == sid { Ok((held, fg)) } else { Err(Errno::NoTTY) };
+        }
         match self.console.job_words() {
             Some((held, fg)) if held == sid => Ok((sid, fg)),
             Some(_) => Err(Errno::NoTTY),
@@ -3279,6 +3481,18 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             return Err(Errno::InVal);
         }
         let (sid, _) = self.job_words(fd)?;
+        if let Ok((core, master)) = self.pty_of(fd) {
+            if master || sid == 0 {
+                return Err(Errno::NoTTY);
+            }
+            match self.getpgid(group, true) {
+                Ok(s) if s == sid => {}
+                _ => return Err(Errno::Perm),
+            }
+            core.job_gate(&mut self.cx(false), crate::signal::SIGTTOU)?;
+            core.set_foreground(group as u64);
+            return Ok(());
+        }
         if self.console.job_words().is_none() {
             // A terminal of one process: its own group only.
             return if group as u64 == self.getpgid(0, false)? { Ok(()) } else { Err(Errno::Perm) };
@@ -4146,6 +4360,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let mut net_seen: BTreeMap<u64, usize> = BTreeMap::new();
         let mut memfd_seen: BTreeMap<u64, usize> = BTreeMap::new();
         let mut pipes: BTreeMap<u64, crate::task::SharedPipe> = BTreeMap::new();
+        let mut pty_seen: BTreeMap<(u64, u8), usize> = BTreeMap::new();
         for r in &birth.fds {
             if r.fd < 0 || r.fd >= crate::table::FD_MAX as i32 {
                 return Err(Errno::BadF);
@@ -4205,6 +4420,45 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                         }
                     }
                 }
+                crate::task::PLANE_PTY => {
+                    // A PTY's side: its two rings and the state object;
+                    // rows naming one side share one description.
+                    let id = r.cursor >> 32;
+                    let (rw, ww) = (r.handle, r.cursor & 0xffff_ffff);
+                    let master = r.kind == crate::pty::KIND_MASTER;
+                    if let Some(src) = pty_seen.get(&(id, r.kind)).copied() {
+                        self.table.alias(src, fd)?;
+                    } else {
+                        let mut ring = |word: u64| -> Result<crate::task::SharedPipe, Errno> {
+                            if let Some(p) = pipes.get(&(word >> 2)) {
+                                return Ok(*p);
+                            }
+                            let p = self.planes.task().pipe_adopt(word >> 2)?;
+                            pipes.insert(word >> 2, p);
+                            Ok(p)
+                        };
+                        let (rx, tx) = (ring(rw)?, ring(ww)?);
+                        let core = match self.ptys.get(&id).and_then(|w| w.upgrade()) {
+                            Some(core) => {
+                                core.join(r.kind, rx, rw & 3, tx, ww & 3)?;
+                                core
+                            }
+                            None => {
+                                let core = crate::pty::PtyCore::adopt(&mut self.cx(false), id, r.kind, rx, rw & 3, tx, ww & 3)?;
+                                self.ptys.insert(id, alloc::rc::Rc::downgrade(&core));
+                                core
+                            }
+                        };
+                        core.opened(master);
+                        let file: OpenFile = if master {
+                            OpenFile::new(crate::pty::Master(core), crate::devfs::NODE_CHAR, r.flags & !O_CLOEXEC)
+                        } else {
+                            OpenFile::new(crate::pty::Slave(core), crate::devfs::NODE_CHAR, r.flags & !O_CLOEXEC)
+                        };
+                        self.table.install(fd, file)?;
+                        pty_seen.insert((id, r.kind), fd);
+                    }
+                }
                 crate::task::PLANE_SOCKPAIR => {
                     // One end of a socket pair: its read ring and its
                     // write ring; rows naming the same pair end share one
@@ -4258,6 +4512,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             if r.flags & O_CLOEXEC != 0 {
                 self.table.set_cloexec(r.fd as usize, true)?;
             }
+        }
+        // A session leader born on a PTY's slave no session has takes it
+        // as its controlling terminal; a process of the session that has
+        // it knows it as its own (`crate::pty`'s module word).
+        if !pty_seen.is_empty() && self.pty_of(0).is_ok_and(|(_, m)| !m) {
+            let _ = self.take_ctty(0, true);
         }
         Ok(())
     }

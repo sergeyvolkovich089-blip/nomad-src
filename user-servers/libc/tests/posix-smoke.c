@@ -2073,6 +2073,23 @@ int main(int argc, char **argv) {
     return stat("/system/bin/posix-smoke", &st) == 0 && S_ISREG(st.st_mode) ? 42 : 43;
   }
   int failures = check_fork();
+  {
+    /* Pseudo-terminals: pty-smoke plays both ends (its own marker). */
+    char *pargv[] = {"pty-smoke", NULL};
+    char *penv[] = {"TERM=linux", NULL};
+    pid_t p = -1;
+    int st = 0;
+    pid_t got = -1;
+    if (posix_spawn(&p, "/system/bin/pty-smoke", 0, 0, pargv, penv) == 0)
+      while ((got = waitpid(p, &st, 0)) < 0 && errno == EINTR) {
+      }
+    if (got != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+      printf("posix-smoke: pty-smoke status %#x\n", st);
+      failures++;
+    } else {
+      puts("posix-smoke: pty ok");
+    }
+  }
   int append_step = long_append();
   if (append_step != 0) {
     printf("posix-smoke: long append step %d e=%d\n", append_step, errno);

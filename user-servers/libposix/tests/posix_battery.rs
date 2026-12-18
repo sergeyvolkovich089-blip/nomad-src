@@ -6,7 +6,7 @@
 use mimoza_libposix::vfs::{DirEntry, NodeStat, Vfs, VfsError};
 use mimoza_libposix::{
     Clock, DevRegistry, Errno, FakeMem, MemPlane, NetPlane, Planes, Posix, Sleeper,
-    StreamSession, TaskPlane, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
+    StreamSession, TaskPlane, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use srv_fs::ramfs::RamFs;
 use srv_fs::server::{Entry, Vfs as FsServer, R_ALL};
@@ -998,4 +998,50 @@ fn a_small_handle_quota_is_the_processs_own_wall() {
         }
     }
     assert_eq!(n, 7, "10 less the stdio trio");
+}
+
+/// A PTY inside one process (no manager: the state page is the
+/// process's own): a cooked line from the master reaches the slave
+/// whole, its echo comes back CR LF, the slave's output reaches the
+/// master; raw mode passes bytes at once; the slave opens only after
+/// `unlockpt`, the master answers `ptsname`.
+#[test]
+fn a_pty_carries_a_cooked_line_and_its_echo() {
+    let mut p = posix();
+    let m = p.open("/dev/ptmx", O_RDWR).unwrap();
+    let name = p.ptsname(m).unwrap();
+    assert!(name.starts_with("/dev/pts/"));
+    assert!(p.open(&name, O_RDWR).is_err(), "locked until unlockpt");
+    p.grantpt(m).unwrap();
+    p.unlockpt(m).unwrap();
+    let s = p.open(&name, O_RDWR).unwrap();
+    assert!(p.isatty(s).is_ok() && p.isatty(m).is_ok());
+
+    let mut buf = [0u8; 32];
+    // Half a line: nothing for the slave yet.
+    assert_eq!(p.write(m, b"ab").unwrap(), 2);
+    assert!(p.read(s, &mut buf).is_err());
+    assert_eq!(p.write(m, b"c\r").unwrap(), 2);
+    assert_eq!(p.read(s, &mut buf).unwrap(), 4);
+    assert_eq!(&buf[..4], b"abc\n", "ICRNL: Enter's CR reads as NL");
+    let n = p.read(m, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"abc\r\n", "the echo, NL as CR LF");
+    assert_eq!(p.write(s, b"out\n").unwrap(), 4);
+    let n = p.read(m, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"out\r\n");
+
+    // Raw: bytes at once, no echo.
+    let mut t = p.tcgetattr(s).unwrap();
+    t.c_lflag = 0;
+    t.c_oflag = 0;
+    p.tcsetattr(s, 0, t).unwrap();
+    assert_eq!(p.tcgetattr(m).unwrap().c_lflag, 0, "one termios for both sides");
+    p.write(m, b"x").unwrap();
+    assert_eq!(p.read(s, &mut buf).unwrap(), 1);
+    assert!(p.read(m, &mut buf).is_err(), "no echo");
+
+    // The master gone: the slave reads the end.
+    p.close(m).unwrap();
+    assert_eq!(p.read(s, &mut buf).unwrap(), 0);
+    p.close(s).unwrap();
 }

@@ -211,6 +211,10 @@ pub const PLANE_NET: u8 = 7;
 /// A shared memory object (PM v14): `handle` srv-exec's id, `cursor`
 /// the description's position.
 pub const PLANE_MEMFD: u8 = 8;
+/// A PTY's side (`crate::pty`): `handle` its read ring's word, `cursor`
+/// its write ring's word with the state object's id above bit 32,
+/// `kind` 1 the master, 2 the slave.
+pub const PLANE_PTY: u8 = 9;
 
 /// What a process holds of a shared pipe: the manager's pipe id, the
 /// references it gave (frame, DATA, ROOM) and where the frame is mapped.

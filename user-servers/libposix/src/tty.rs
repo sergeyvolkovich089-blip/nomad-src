@@ -182,6 +182,38 @@ impl Termios {
         t
     }
 
+    /// musl's x86-64 layout as bytes (60 of them): what a shared page
+    /// keeps.
+    pub fn to_bytes(&self) -> [u8; 60] {
+        let mut b = [0u8; 60];
+        b[0..4].copy_from_slice(&self.c_iflag.to_le_bytes());
+        b[4..8].copy_from_slice(&self.c_oflag.to_le_bytes());
+        b[8..12].copy_from_slice(&self.c_cflag.to_le_bytes());
+        b[12..16].copy_from_slice(&self.c_lflag.to_le_bytes());
+        b[16] = self.c_line;
+        b[17..49].copy_from_slice(&self.c_cc);
+        b[52..56].copy_from_slice(&self.c_ispeed.to_le_bytes());
+        b[56..60].copy_from_slice(&self.c_ospeed.to_le_bytes());
+        b
+    }
+
+    /// [`Termios::to_bytes`] read back.
+    pub fn from_bytes(b: &[u8; 60]) -> Self {
+        let word = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let mut cc = [0u8; NCCS];
+        cc.copy_from_slice(&b[17..49]);
+        Termios {
+            c_iflag: word(0),
+            c_oflag: word(4),
+            c_cflag: word(8),
+            c_lflag: word(12),
+            c_line: b[16],
+            c_cc: cc,
+            c_ispeed: word(52),
+            c_ospeed: word(56),
+        }
+    }
+
     /// The canonical word.
     pub fn canon(&self) -> bool {
         self.c_lflag & ICANON != 0
@@ -209,6 +241,14 @@ pub struct Winsize {
 
 /// `TIOCGWINSZ` (musl x86-64: 0x5413).
 pub const TIOCGWINSZ: i64 = 0x5413;
+/// `TIOCSWINSZ`: a PTY's new window size (`SIGWINCH` to its foreground).
+pub const TIOCSWINSZ: i64 = 0x5414;
+/// `TIOCSCTTY`: the terminal becomes the controlling one.
+pub const TIOCSCTTY: i64 = 0x540E;
+/// `TIOCGPTN`: a PTY master's slave number.
+pub const TIOCGPTN: i64 = 0x8004_5430;
+/// `TIOCSPTLCK`: lock (non-zero) or unlock a PTY's slave.
+pub const TIOCSPTLCK: i64 = 0x4004_5431;
 /// The stub window: 24 rows, 80 columns — **no display plane exists**
 /// anywhere in nomad, so the size is a fixed word, documented (the
 /// display round swaps the stub for a real one).
@@ -243,6 +283,7 @@ pub struct FeedOut {
 /// `VDISCARD` ride the line as plain bytes (no extended discipline);
 /// `VMIN`/`VTIME` are stored never timed (the reads are the
 /// non-blocking word until the park round).
+#[derive(Debug)]
 pub struct LineEditor {
     line: Vec<u8>,
     ready: Vec<u8>,

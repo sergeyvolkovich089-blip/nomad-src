@@ -235,6 +235,11 @@ impl Ring {
         self.u32(OFF_READERS).load(Ordering::SeqCst) != 0
     }
 
+    /// How many processes hold the write end.
+    pub fn writers(&self) -> u32 {
+        self.u32(OFF_WRITERS).load(Ordering::SeqCst)
+    }
+
     /// Whether some process still holds the write end.
     pub fn writers_alive(&self) -> bool {
         self.u32(OFF_WRITERS).load(Ordering::SeqCst) != 0

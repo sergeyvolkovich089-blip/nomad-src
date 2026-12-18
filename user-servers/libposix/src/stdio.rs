@@ -133,6 +133,223 @@ impl<C: Console + ?Sized> Console for alloc::boxed::Box<C> {
     }
 }
 
+// -- the terminal line (console and PTY slave alike) -------------------
+
+/// What a terminal line needs from its device: raw bytes in and out,
+/// the settings, the job words, the line editor. The console
+/// ([`ConsoleLine`]) and a PTY's slave side ([`crate::pty`]) are the two.
+pub(crate) trait LineDev {
+    /// Typed bytes, up to `buf.len()`: `Ok(0)` the end of the input,
+    /// `EAGAIN` nothing yet.
+    fn raw_read(&self, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno>;
+    /// Output bytes; the count accepted.
+    fn raw_write(&self, cx: &mut Cx, data: &[u8]) -> Result<usize, Errno>;
+    /// A write may take part of the bytes (a pipe; the console takes all).
+    fn partial(&self) -> bool {
+        false
+    }
+    /// The line's settings now (another process may have changed them).
+    fn termios(&self, cx: &mut Cx) -> crate::tty::Termios;
+    /// The session and the foreground group (`None` — no job control).
+    fn job_words(&self, cx: &mut Cx) -> Option<(u64, u64)>;
+    /// The line hung up: reads end, writes fail.
+    fn hung_up(&self, cx: &mut Cx) -> bool;
+    fn feed(&self, cx: &mut Cx, raw: &[u8], t: &crate::tty::Termios) -> crate::tty::FeedOut;
+    fn has_ready(&self, cx: &mut Cx) -> bool;
+    fn take_ready(&self, cx: &mut Cx, buf: &mut [u8]) -> usize;
+    fn take_eof(&self, cx: &mut Cx) -> bool;
+}
+
+/// This process's group, asked once.
+fn my_group(cx: &mut Cx) -> Option<u64> {
+    let mut mine = MY_GROUP.load(Relaxed);
+    if mine == 0 {
+        mine = cx.planes.task().group_of(0, false).ok()?;
+        MY_GROUP.store(mine, Relaxed);
+    }
+    Some(mine)
+}
+
+/// This process is outside the line's foreground group.
+fn background(dev: &dyn LineDev, cx: &mut Cx) -> bool {
+    let Some((_, fg)) = dev.job_words(cx) else {
+        return false;
+    };
+    fg != 0 && my_group(cx).is_some_and(|mine| mine != fg)
+}
+
+/// POSIX job control: a process outside the foreground group that
+/// reads (`SIGTTIN`), or writes under `TOSTOP` (`SIGTTOU`), stops its
+/// group instead — unless it ignores or blocks the signal: then a read
+/// fails `EIO` and a write goes on.
+pub(crate) fn job_gate(dev: &dyn LineDev, cx: &mut Cx, sig: i32) -> Result<(), Errno> {
+    if !background(dev, cx) {
+        return Ok(());
+    }
+    let refused = cx.signals.with(|b| b.ignored_set().has(sig) || b.blocked_set().has(sig));
+    if refused {
+        return if sig == crate::signal::SIGTTIN { Err(Errno::Io) } else { Ok(()) };
+    }
+    if cx.planes.task().signal_group(0, sig).is_err() {
+        let _ = cx.signals.with(|b| b.enqueue(sig));
+    }
+    cx.poll_gate();
+    Err(Errno::Intr)
+}
+
+/// Moves what was typed, up to `limit` bytes, through the line editor;
+/// `Ok(0)` is the end of the input, `EAGAIN` nothing typed. A signal
+/// character the editor finds is delivered here: its `EINTR` belongs to
+/// this very call. `gate`: a background reader is stopped (else it only
+/// sees nothing).
+fn pump(dev: &dyn LineDev, cx: &mut Cx, limit: usize, gate: bool) -> Result<usize, Errno> {
+    let t = dev.termios(cx);
+    if gate {
+        job_gate(dev, cx, crate::signal::SIGTTIN)?;
+    } else if background(dev, cx) {
+        return Err(Errno::Again);
+    }
+    let mut raw = [0; 256];
+    let len = limit.min(raw.len());
+    let n = dev.raw_read(cx, &mut raw[..len])?;
+    let out = dev.feed(cx, &raw[..n], &t);
+    if let Some(sig) = out.signal {
+        // The terminal's signals go to the program's group (its job,
+        // process model Г4), this process among them; without a
+        // manager, to itself.
+        if cx.planes.task().signal_group(0, sig).is_err() {
+            let _ = cx.signals.with(|b| b.enqueue(sig));
+        }
+        cx.poll_gate();
+    }
+    if !out.echo.is_empty() {
+        let _ = put(dev, cx, &out.echo);
+    }
+    Ok(n)
+}
+
+/// Writes with the output settings applied: `OPOST | ONLCR` turns a
+/// line feed into CR LF. The count is `data`'s.
+fn put(dev: &dyn LineDev, cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
+    let t = dev.termios(cx);
+    if t.c_lflag & TOSTOP != 0 {
+        job_gate(dev, cx, crate::signal::SIGTTOU)?;
+    }
+    if t.c_oflag & (OPOST | ONLCR) != (OPOST | ONLCR) {
+        return dev.raw_write(cx, data);
+    }
+    if dev.partial() {
+        // A line feed goes as CR LF, whole (two bytes a pipe takes at
+        // once); the count is of `data` taken so far.
+        let mut done = 0;
+        while done < data.len() {
+            let rest = &data[done..];
+            let step = match rest.iter().position(|&b| b == b'\n') {
+                Some(0) => dev.raw_write(cx, b"\r\n").map(|n| (n == 2) as usize),
+                at => dev.raw_write(cx, &rest[..at.unwrap_or(rest.len())]),
+            };
+            match step {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(_) if done > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(done);
+    }
+    let mut out = Vec::with_capacity(data.len() + data.len() / 8);
+    for &b in data {
+        if b == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    dev.raw_write(cx, &out).map(|_| data.len())
+}
+
+/// `read(2)` on a terminal line.
+pub(crate) fn line_read(dev: &dyn LineDev, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    if dev.hung_up(cx) && !dev.has_ready(cx) {
+        return Ok(0);
+    }
+    if !dev.has_ready(cx) {
+        match pump(dev, cx, buf.len(), true) {
+            Ok(0) => return Ok(0),
+            Err(Errno::Again) => return Err(cx.would_block()),
+            r => r?,
+        };
+    }
+    match dev.take_ready(cx, buf) {
+        0 if dev.take_eof(cx) => Ok(0),
+        0 => Err(cx.would_block()),
+        n => Ok(n),
+    }
+}
+
+/// `write(2)` on a terminal line.
+pub(crate) fn line_write(dev: &dyn LineDev, cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
+    put(dev, cx, data)
+}
+
+/// `poll(2)` on a terminal line: readable when a line (or the end) is
+/// there. A background process polls without being stopped.
+pub(crate) fn line_poll(dev: &dyn LineDev, cx: &mut Cx) -> Ready {
+    let end = !dev.has_ready(cx) && pump(dev, cx, usize::MAX, false) == Ok(0);
+    Ready { read: end || dev.has_ready(cx), write: true, hup: end, ..Ready::default() }
+}
+
+/// The process's console as a terminal line: its editor and settings
+/// are the process's (a shared terminal's settings its session's).
+pub(crate) struct ConsoleLine;
+
+impl LineDev for ConsoleLine {
+    fn raw_read(&self, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno> {
+        let n = cx.console.read(buf)?;
+        if n == 0 && !cx.console.framed() {
+            return Err(Errno::Again);
+        }
+        Ok(n)
+    }
+
+    fn raw_write(&self, cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
+        cx.console.write(data)
+    }
+
+    fn termios(&self, cx: &mut Cx) -> crate::tty::Termios {
+        if let Some(Some(t)) = cx.console.shared_termios() {
+            *cx.termios = t;
+        }
+        *cx.termios
+    }
+
+    fn job_words(&self, cx: &mut Cx) -> Option<(u64, u64)> {
+        cx.console.job_words()
+    }
+
+    fn hung_up(&self, cx: &mut Cx) -> bool {
+        cx.console.hung_up()
+    }
+
+    fn feed(&self, cx: &mut Cx, raw: &[u8], t: &crate::tty::Termios) -> crate::tty::FeedOut {
+        cx.editor.feed(raw, t)
+    }
+
+    fn has_ready(&self, cx: &mut Cx) -> bool {
+        cx.editor.has_ready()
+    }
+
+    fn take_ready(&self, cx: &mut Cx, buf: &mut [u8]) -> usize {
+        cx.editor.take_ready(buf)
+    }
+
+    fn take_eof(&self, cx: &mut Cx) -> bool {
+        cx.editor.take_eof()
+    }
+}
+
 /// An open file over the process's terminal ([`Cx::console`]). Holds
 /// nothing: the terminal, its line editor and its settings are one per
 /// process.
@@ -150,136 +367,25 @@ impl Tty {
         Stat::from_char(0x636F_6E73, 0)
     }
 
-    /// Moves what was typed, up to `limit` bytes, through the line
-    /// editor; `Ok(0)` is the end of the input, `EAGAIN` nothing typed.
-    /// A signal character is delivered here: its `EINTR` belongs to
-    /// this very call.
-    fn pump(cx: &mut Cx, limit: usize, gate: bool) -> Result<usize, Errno> {
-        Self::refresh(cx);
-        if gate {
-            Self::job_gate(cx, crate::signal::SIGTTIN)?;
-        } else if Self::background(cx) {
-            return Err(Errno::Again);
-        }
-        let mut raw = [0; 256];
-        let len = limit.min(raw.len());
-        let n = cx.console.read(&mut raw[..len])?;
-        if n == 0 && !cx.console.framed() {
-            return Err(Errno::Again);
-        }
-        let out = cx.editor.feed(&raw[..n], cx.termios);
-        if let Some(sig) = out.signal {
-            // The terminal's signals go to the program's group (its job,
-            // process model Г4), this process among them; without a
-            // manager, to itself.
-            if cx.planes.task().signal_group(0, sig).is_err() {
-                let _ = cx.signals.with(|b| b.enqueue(sig));
-            }
-            cx.poll_gate();
-        }
-        if !out.echo.is_empty() {
-            let _ = Self::put(cx, &out.echo);
-        }
-        Ok(n)
-    }
-
-    /// Writes with the output settings applied: `OPOST | ONLCR` turns a
-    /// line feed into CR LF. The count is `data`'s.
-    fn put(cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
-        Self::refresh(cx);
-        if cx.termios.c_lflag & TOSTOP != 0 {
-            Self::job_gate(cx, crate::signal::SIGTTOU)?;
-        }
-        let cooked = cx.termios.c_oflag & (OPOST | ONLCR) == (OPOST | ONLCR);
-        if !cooked || !cx.console.is_tty() {
-            return cx.console.write(data);
-        }
-        let mut out = Vec::with_capacity(data.len());
-        for &b in data {
-            if b == b'\n' {
-                out.push(b'\r');
-            }
-            out.push(b);
-        }
-        cx.console.write(&out).map(|_| data.len())
-    }
-}
-
-impl Tty {
-    /// This process is outside the shared terminal's foreground group.
-    fn background(cx: &mut Cx) -> bool {
-        let Some((_, fg)) = cx.console.job_words() else {
-            return false;
-        };
-        if fg == 0 {
-            return false;
-        }
-        let mut mine = MY_GROUP.load(Relaxed);
-        if mine == 0 {
-            mine = match cx.planes.task().group_of(0, false) {
-                Ok(g) => g,
-                Err(_) => return false,
-            };
-            MY_GROUP.store(mine, Relaxed);
-        }
-        mine != fg
-    }
-
-    /// A shared terminal's settings are its session's: another process
-    /// may have changed them.
-    fn refresh(cx: &mut Cx) {
-        if let Some(Some(t)) = cx.console.shared_termios() {
-            *cx.termios = t;
-        }
-    }
-
-    /// POSIX job control on a shared terminal: a process outside the
-    /// foreground group that reads (`SIGTTIN`), or writes under
-    /// `TOSTOP` (`SIGTTOU`), stops its group instead — unless it ignores
-    /// or blocks the signal: then a read fails `EIO` and a write goes on.
+    /// Job control on the console (`tcsetpgrp`'s `SIGTTOU`).
     pub(crate) fn job_gate(cx: &mut Cx, sig: i32) -> Result<(), Errno> {
-        if !Self::background(cx) {
-            return Ok(());
-        }
-        let refused = cx.signals.with(|b| b.ignored_set().has(sig) || b.blocked_set().has(sig));
-        if refused {
-            return if sig == crate::signal::SIGTTIN { Err(Errno::Io) } else { Ok(()) };
-        }
-        if cx.planes.task().signal_group(0, sig).is_err() {
-            let _ = cx.signals.with(|b| b.enqueue(sig));
-        }
-        cx.poll_gate();
-        Err(Errno::Intr)
+        job_gate(&ConsoleLine, cx, sig)
     }
 }
 
 impl FileOps for Tty {
     fn read(&self, _file: &OpenFile, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
         if !cx.console.is_tty() {
-            return cx.console.read(buf);
+            return if buf.is_empty() { Ok(0) } else { cx.console.read(buf) };
         }
-        if cx.console.hung_up() && !cx.editor.has_ready() {
-            return Ok(0);
-        }
-        if !cx.editor.has_ready() {
-            match Self::pump(cx, buf.len(), true) {
-                Ok(0) => return Ok(0),
-                Err(Errno::Again) => return Err(cx.would_block()),
-                r => r?,
-            };
-        }
-        match cx.editor.take_ready(buf) {
-            0 if cx.editor.take_eof() => Ok(0),
-            0 => Err(cx.would_block()),
-            n => Ok(n),
-        }
+        line_read(&ConsoleLine, cx, buf)
     }
 
     fn write(&self, _file: &OpenFile, cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
-        Self::put(cx, data)
+        if !cx.console.is_tty() {
+            return cx.console.write(data);
+        }
+        line_write(&ConsoleLine, cx, data)
     }
 
     fn stat(&self, _file: &OpenFile, _cx: &mut Cx) -> Result<Stat, Errno> {
@@ -288,9 +394,11 @@ impl FileOps for Tty {
 
     fn poll(&self, _file: &OpenFile, cx: &mut Cx) -> Ready {
         // A console that is no terminal reads as the end of the file.
-        let end = !cx.console.is_tty()
-            || (!cx.editor.has_ready() && Self::pump(cx, usize::MAX, false) == Ok(0));
-        Ready { read: end || cx.editor.has_ready(), write: true, ..Ready::default() }
+        if !cx.console.is_tty() {
+            return Ready { read: true, write: true, ..Ready::default() };
+        }
+        let r = line_poll(&ConsoleLine, cx);
+        Ready { hup: false, ..r }
     }
 
     fn inherit_word(&self) -> Option<u8> {
