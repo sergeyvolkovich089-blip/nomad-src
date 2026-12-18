@@ -687,21 +687,33 @@ impl RunQueue {
         Ok(())
     }
 
-    /// Приоритет лучшей записи БЕЗ извлечения (для балансировщика):
-    /// минимум по эффективным ключам куч. Может вернуть приоритет
-    /// устаревшей записи (эвристика, как у ReadyQueue::best_priority).
+    /// Приоритет лучшей ГОТОВОЙ записи без выдачи (решение о
+    /// вытеснении: таймер, выход из сисколла). Записи мёртвых задач
+    /// сверху снимаются, как в фазе 1 [`Self::pop_task`]:
+    /// прежде такая запись отвечала «готовых нет», и лучшая задача за
+    /// ней ждала тика (c-smoke TASK_START, ~1 загрузка из 40,
+    /// 2026-12-18).
     pub fn best_priority<A: Arch>(&mut self, reg: &TaskRegistry<A>, _cpu: CpuId) -> Option<usize> {
         let skip = self.outstanding.map(|h| h.slot).unwrap_or(NONE);
-        let next = self.cpu.local.dispatch_skipping(skip);
-        if next.slot == NONE {
-            return None;
+        loop {
+            let next = self.cpu.local.dispatch_skipping(skip);
+            if next.slot == NONE {
+                return None;
+            }
+            let Some(id) = self.id_of[next.slot as usize] else {
+                self.retire(next);
+                continue;
+            };
+            match reg.shadow(id) {
+                Some(sh) if sh.state == crate::registry::SH_READY => return Some(sh.prio),
+                // Только мёртвые снимаются здесь: запись Running/Blocked
+                // может быть живой задачей не этой выдачи (донат воркера
+                // исполняет другую задачу) — её судьбу решает выбор.
+                None => self.retire(next),
+                Some(sh) if sh.state == crate::registry::SH_ZOMBIE => self.retire(next),
+                Some(_) => return None,
+            }
         }
-        let id = self.id_of[next.slot as usize]?;
-        let sh = reg.shadow(id)?;
-        if sh.state != crate::registry::SH_READY {
-            return None; // Running/Zombie: готовых нет
-        }
-        Some(sh.prio)
     }
 
     /// The running task's fair turn is over: carbon, choosing now with
@@ -1060,6 +1072,28 @@ mod tests {
             assert!(!rq.forget(first));
             assert!(rq.forget(next));
         }
+    }
+
+    /// A dead task's entry on top of the heaps (it died without this
+    /// bridge forgetting it) must not hide a better READY task from
+    /// the syscall-exit check: c-smoke's TASK_START found the new task
+    /// not yet run, about 1 boot in 40 (2026-12-18).
+    #[test]
+    fn best_priority_looks_past_a_dead_entry() {
+        let (reg, mut rq) = env(16);
+        let me = cpu(0);
+        let cur = reg.spawn(me, task(), 60).unwrap();
+        rq.enqueue_task(&reg, me, cur).unwrap();
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, cur);
+        let dead = reg.spawn(me, task(), 1).unwrap();
+        rq.enqueue_task(&reg, me, dead).unwrap();
+        reg.exit(me, dead).unwrap(); // no forget: the stale entry stays on top
+        let better = reg.spawn(me, task(), 5).unwrap();
+        rq.enqueue_task(&reg, me, better).unwrap();
+        assert!(rq.take_resched());
+        assert_eq!(rq.best_priority(&reg, me), Some(5));
+        rq.put_prev(&reg, me, cur).unwrap();
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, better);
     }
 
     #[test]

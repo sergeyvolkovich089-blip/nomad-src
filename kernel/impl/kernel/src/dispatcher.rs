@@ -1275,7 +1275,14 @@ unsafe fn preempt_at_syscall_exit(cpu: CpuId, ctx: *mut Context) {
     };
     let requeued = {
         let mut q = queue_lock();
-        should_preempt(q.best_priority(reg, cpu), cur) && q.put_prev(reg, cpu, tid).is_ok()
+        // The hint said a strictly better task woke here. A peek that
+        // finds no ready task met an entry it cannot judge (a live task
+        // not of this issue): the pick below settles it, and picks us
+        // again if nobody is better. Before, such an entry hid the woken
+        // task until the next tick (c-smoke TASK_START, ~1 boot in 40,
+        // 2026-12-18).
+        let best = q.best_priority(reg, cpu);
+        (best.is_none() || should_preempt(best, cur)) && q.put_prev(reg, cpu, tid).is_ok()
     };
     if !requeued {
         return;
