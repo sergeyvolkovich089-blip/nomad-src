@@ -30,6 +30,16 @@
  * the provider clears kick_pending before taking a snapshot.
  * The input ring is a nomad EventFrame of 32-byte TermEvent records.
  * Versions only add opcodes, statuses, event kinds and feature bits.
+ *
+ * Version 2 (2026-12-18, ROADMAP Г3): the terminal is shared by the
+ * processes of its session, as a POSIX controlling terminal is. Every
+ * process opens the same session (a version 1 OPEN still gets E_BUSY
+ * the second time); with FEATURE_SHARED the reply adds the state frame
+ * (StateHeader): the terminal-wide state every opener works on under
+ * its lock — the VT emulator's state and the screen not shown,
+ * termios, the line being edited, the foreground process group. The
+ * provider reads termios and the foreground group from it (ISIG) and
+ * never parses the client area.
  */
 #ifndef NOMAD_PROTO_TERM_H
 #define NOMAD_PROTO_TERM_H
@@ -40,7 +50,7 @@
 extern "C" {
 #endif
 
-#define NM_TERM_VERSION UINT64_C(1)
+#define NM_TERM_VERSION UINT64_C(2)
 /*
  * The boot tranche entry for a terminal session.
  */
@@ -90,6 +100,29 @@ extern "C" {
 #define NM_TERM_FEATURE_PASTE UINT64_C(0x20)
 #define NM_TERM_FEATURE_MOUSE UINT64_C(0x40)
 #define NM_TERM_RGB_COLORS UINT64_C(0x100)
+/*
+ * The session is shared (version 2): the state frame follows OPEN.
+ */
+#define NM_TERM_FEATURE_SHARED UINT64_C(0x80)
+/*
+ * The state frame's order (512 KiB: room for the screen not shown at
+ * the grid's capacity) and its header magic ("NMDTST01").
+ */
+#define NM_TERM_STATE_ORDER UINT64_C(0x7)
+#define NM_TERM_STATE_MAGIC UINT64_C(0x3130545354444d4e)
+/*
+ * Where the client area starts and ends in the state frame's header.
+ */
+#define NM_TERM_STATE_CLIENT_OFFSET UINT64_C(0x100)
+/*
+ * Where the screen not shown (the other of primary and alternate)
+ * starts: cells like the grid's, capacity (frame - this) / 8.
+ */
+#define NM_TERM_STATE_CELLS_OFFSET UINT64_C(0x4000)
+/*
+ * StateHeader.flags: the provider hung the session up.
+ */
+#define NM_TERM_STATE_HANGUP UINT64_C(0x1)
 #define NM_TERM_PASTE_BYTES UINT64_C(0x1000)
 /*
  * Fixed-size writable frame for scrolled cells. For a given epoch,
@@ -205,7 +238,8 @@ extern "C" {
 #define NM_TERM_OP_EVENT_KICK UINT64_C(2)
 /*
  * The client is done: the provider unmaps the frames and forgets the
- * session (the program's exit does the same).
+ * session (the program's exit does the same). Version 2: ignored — a
+ * shared session ends when the provider ends it, with a hangup.
  */
 #define NM_TERM_OP_CLOSE UINT64_C(3)
 /*
@@ -476,6 +510,111 @@ static inline bool nm_term_grid_header_decode(struct nm_term_grid_header *v, con
 }
 
 /*
+ * The state frame's first bytes (version 2, FEATURE_SHARED). The
+ * provider stamps magic, version, sid and the first foreground group
+ * at creation and sets `flags`; the openers write the rest under the
+ * lock. `lock` is 0 when free, else the holder's pid: a holder that
+ * died is found by its pid (srv-exec answers that it is gone) and the
+ * lock taken over. `writer` names the process instance whose VT state
+ * the frame and the grid hold: an opener whose token differs loads
+ * the state before feeding bytes, and stores it before unlocking.
+ * Wire layout, little-endian, 256 bytes at most; bytes no field covers are zero:
+ * [0..8] magic
+ * [8..12] version
+ * [12..16] reserved
+ * [16..24] lock
+ * [24..32] writer
+ * [32..40] fg_pgrp
+ * [40..48] sid
+ * [48..56] flags
+ * [56..60] termios_set
+ * [60..64] reserved2
+ * [64..128] termios
+ */
+#define NM_TERM_STATE_HEADER_LEN 256u
+struct nm_term_state_header {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t reserved;
+    uint64_t lock;
+    uint64_t writer;
+    /*
+     * The foreground process group (tcsetpgrp); 0 — none yet.
+     */
+    uint64_t fg_pgrp;
+    /*
+     * The session's leader (its process group and session id).
+     */
+    uint64_t sid;
+    /*
+     * STATE_* bits.
+     */
+    uint64_t flags;
+    /*
+     * termios is set (else every opener takes its default).
+     */
+    uint32_t termios_set;
+    uint32_t reserved2;
+    /*
+     * musl's x86-64 struct termios (60 bytes).
+     */
+    uint8_t termios[64];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_term_state_header_encoded_len(const struct nm_term_state_header *v) {
+    (void)v;
+    return NM_TERM_STATE_HEADER_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_term_state_header_encode(const struct nm_term_state_header *v, uint8_t *out, size_t cap) {
+    size_t len = nm_term_state_header_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_put_le(out + 0, (uint64_t)v->magic, 8);
+    nm_put_le(out + 8, (uint64_t)v->version, 4);
+    nm_put_le(out + 12, (uint64_t)v->reserved, 4);
+    nm_put_le(out + 16, (uint64_t)v->lock, 8);
+    nm_put_le(out + 24, (uint64_t)v->writer, 8);
+    nm_put_le(out + 32, (uint64_t)v->fg_pgrp, 8);
+    nm_put_le(out + 40, (uint64_t)v->sid, 8);
+    nm_put_le(out + 48, (uint64_t)v->flags, 8);
+    nm_put_le(out + 56, (uint64_t)v->termios_set, 4);
+    nm_put_le(out + 60, (uint64_t)v->reserved2, 4);
+    nm_copy(out + 64, v->termios, 64);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_term_state_header_decode(struct nm_term_state_header *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 8) return false;
+    v->magic = (uint64_t)nm_get_le(in + 0, 8);
+    if (len < 12) return false;
+    v->version = (uint32_t)nm_get_le(in + 8, 4);
+    if (len < 16) return false;
+    v->reserved = (uint32_t)nm_get_le(in + 12, 4);
+    if (len < 24) return false;
+    v->lock = (uint64_t)nm_get_le(in + 16, 8);
+    if (len < 32) return false;
+    v->writer = (uint64_t)nm_get_le(in + 24, 8);
+    if (len < 40) return false;
+    v->fg_pgrp = (uint64_t)nm_get_le(in + 32, 8);
+    if (len < 48) return false;
+    v->sid = (uint64_t)nm_get_le(in + 40, 8);
+    if (len < 56) return false;
+    v->flags = (uint64_t)nm_get_le(in + 48, 8);
+    if (len < 60) return false;
+    v->termios_set = (uint32_t)nm_get_le(in + 56, 4);
+    if (len < 64) return false;
+    v->reserved2 = (uint32_t)nm_get_le(in + 60, 4);
+    if (len < 128) return false;
+    nm_copy(v->termios, in + 64, 64);
+    return true;
+}
+
+/*
  * One input record, 32 bytes (the input ring's unit).
  * Wire layout, little-endian, 32 bytes at most; bytes no field covers are zero:
  * [0..8] time_ns
@@ -615,7 +754,9 @@ struct nm_term_open_reply {
      */
     uint64_t paste;
     /*
-     * Optional scrollback rows, written by the client.
+     * Optional scrollback rows, written by the client. With
+     * FEATURE_SHARED one more message comes last: a word and the
+     * state frame (StateHeader), read-write.
      * A frame capability.
      */
     uint64_t history;
@@ -692,7 +833,8 @@ static inline void nm_term_event_kick_reply_decode(struct nm_term_event_kick_rep
 
 /*
  * The client is done: the provider unmaps the frames and forgets the
- * session (the program's exit does the same).
+ * session (the program's exit does the same). Version 2: ignored — a
+ * shared session ends when the provider ends it, with a hangup.
  */
 struct nm_term_close_request {
     uint64_t tag;

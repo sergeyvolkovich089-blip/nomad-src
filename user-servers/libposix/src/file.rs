@@ -39,7 +39,7 @@ pub struct Cx<'a> {
     /// The process's terminal ([`crate::stdio::Tty`]).
     pub console: &'a mut dyn Console,
     pub editor: &'a mut LineEditor,
-    pub termios: &'a Termios,
+    pub termios: &'a mut Termios,
     /// What [`Cx::poll_gate`] notices in.
     pub signals: &'a Signals,
     pub alarm_at: &'a mut Option<u64>,

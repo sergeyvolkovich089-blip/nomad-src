@@ -98,6 +98,7 @@ struct termios {
 int tcgetattr(int fd, struct termios *t);
 int tcsetattr(int fd, int how, const struct termios *t);
 int tcflush(int fd, int queue);
+pid_t tcgetsid(int fd);
 speed_t cfgetospeed(const struct termios *t);
 speed_t cfgetispeed(const struct termios *t);
 int cfsetospeed(struct termios *t, speed_t s);

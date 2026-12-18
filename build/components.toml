@@ -81,6 +81,12 @@ link = ["--posix"]
 grants = ["fs", "net"]
 parts = [{ flavor = "smoke-posix", sources = ["libc/tests/posix-smoke.c"] }]
 
+# The shared terminal (ROADMAP Г3), run by hand on the console: `!term-smoke`.
+[program.term-smoke]
+link = ["--posix"]
+grants = ["fs"]
+parts = [{ flavor = "smoke-posix", sources = ["libc/tests/term-smoke.c"] }]
+
 [program."libplug.so"]
 shared = true
 parts = [{ flavor = "smoke-pic", sources = ["libc/tests/libplug.c"] }]

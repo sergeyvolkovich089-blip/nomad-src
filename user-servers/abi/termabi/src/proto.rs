@@ -30,9 +30,19 @@
 //! the provider clears kick_pending before taking a snapshot.
 //! The input ring is a nomad EventFrame of 32-byte TermEvent records.
 //! Versions only add opcodes, statuses, event kinds and feature bits.
+//!
+//! Version 2 (2026-12-18, ROADMAP Г3): the terminal is shared by the
+//! processes of its session, as a POSIX controlling terminal is. Every
+//! process opens the same session (a version 1 OPEN still gets E_BUSY
+//! the second time); with FEATURE_SHARED the reply adds the state frame
+//! (StateHeader): the terminal-wide state every opener works on under
+//! its lock — the VT emulator's state and the screen not shown,
+//! termios, the line being edited, the foreground process group. The
+//! provider reads termios and the foreground group from it (ISIG) and
+//! never parses the client area.
 
 /// The protocol version this schema describes.
-pub const TERM_VERSION: u64 = 1;
+pub const TERM_VERSION: u64 = 2;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
@@ -63,6 +73,19 @@ pub const TERM_FEATURE_SCROLLBACK: u64 = 16;
 pub const TERM_FEATURE_PASTE: u64 = 32;
 pub const TERM_FEATURE_MOUSE: u64 = 64;
 pub const TERM_RGB_COLORS: usize = 256;
+/// The session is shared (version 2): the state frame follows OPEN.
+pub const TERM_FEATURE_SHARED: u64 = 128;
+/// The state frame's order (512 KiB: room for the screen not shown at
+/// the grid's capacity) and its header magic ("NMDTST01").
+pub const TERM_STATE_ORDER: usize = 7;
+pub const TERM_STATE_MAGIC: u64 = 0x3130_5453_5444_4d4e;
+/// Where the client area starts and ends in the state frame's header.
+pub const TERM_STATE_CLIENT_OFFSET: usize = 256;
+/// Where the screen not shown (the other of primary and alternate)
+/// starts: cells like the grid's, capacity (frame - this) / 8.
+pub const TERM_STATE_CELLS_OFFSET: usize = 16384;
+/// StateHeader.flags: the provider hung the session up.
+pub const TERM_STATE_HANGUP: u64 = 1;
 pub const TERM_PASTE_BYTES: usize = 4096;
 /// Fixed-size writable frame for scrolled cells. For a given epoch,
 /// the row count is the largest power of two fitting whole rows.
@@ -139,7 +162,8 @@ pub const TERM_OP_OPEN: u64 = 1;
 /// The client changed the grid (NOTIFY — no reply).
 pub const TERM_OP_EVENT_KICK: u64 = 2;
 /// The client is done: the provider unmaps the frames and forgets the
-/// session (the program's exit does the same).
+/// session (the program's exit does the same). Version 2: ignored — a
+/// shared session ends when the provider ends it, with a hangup.
 pub const TERM_OP_CLOSE: u64 = 3;
 /// The client published rows scrolled above the top. The provider
 /// derives epoch and count from its last accepted snapshot.
@@ -374,6 +398,103 @@ impl GridHeader {
     }
 }
 
+/// The state frame's first bytes (version 2, FEATURE_SHARED). The
+/// provider stamps magic, version, sid and the first foreground group
+/// at creation and sets `flags`; the openers write the rest under the
+/// lock. `lock` is 0 when free, else the holder's pid: a holder that
+/// died is found by its pid (srv-exec answers that it is gone) and the
+/// lock taken over. `writer` names the process instance whose VT state
+/// the frame and the grid hold: an opener whose token differs loads
+/// the state before feeding bytes, and stores it before unlocking.
+///
+/// Wire layout, little-endian, 256 bytes; bytes no field covers are zero:
+/// `[0..8]` `magic`
+/// `[8..12]` `version`
+/// `[12..16]` `reserved`
+/// `[16..24]` `lock`
+/// `[24..32]` `writer`
+/// `[32..40]` `fg_pgrp`
+/// `[40..48]` `sid`
+/// `[48..56]` `flags`
+/// `[56..60]` `termios_set`
+/// `[60..64]` `reserved2`
+/// `[64..128]` `termios`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateHeader {
+    pub magic: u64,
+    pub version: u32,
+    pub reserved: u32,
+    pub lock: u64,
+    pub writer: u64,
+    /// The foreground process group (tcsetpgrp); 0 — none yet.
+    pub fg_pgrp: u64,
+    /// The session's leader (its process group and session id).
+    pub sid: u64,
+    /// STATE_* bits.
+    pub flags: u64,
+    /// termios is set (else every opener takes its default).
+    pub termios_set: u32,
+    pub reserved2: u32,
+    /// musl's x86-64 struct termios (60 bytes).
+    pub termios: [u8; 64],
+}
+
+impl Default for StateHeader {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl StateHeader {
+    pub const ZERO: Self = Self { magic: 0, version: 0, reserved: 0, lock: 0, writer: 0, fg_pgrp: 0, sid: 0, flags: 0, termios_set: 0, reserved2: 0, termios: [0; 64] };
+    /// The largest encoding.
+    pub const LEN: usize = 256;
+
+    /// The bytes this value encodes to.
+    pub fn encoded_len(&self) -> Option<usize> {
+        Some(Self::LEN)
+    }
+
+    /// Writes the encoding to the front of `out`; `None` if it does not fit
+    /// or a count is out of range.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let len = self.encoded_len()?;
+        let out = out.get_mut(..len)?;
+        out.fill(0);
+        out[0..8].copy_from_slice(&self.magic.to_le_bytes());
+        out[8..12].copy_from_slice(&self.version.to_le_bytes());
+        out[12..16].copy_from_slice(&self.reserved.to_le_bytes());
+        out[16..24].copy_from_slice(&self.lock.to_le_bytes());
+        out[24..32].copy_from_slice(&self.writer.to_le_bytes());
+        out[32..40].copy_from_slice(&self.fg_pgrp.to_le_bytes());
+        out[40..48].copy_from_slice(&self.sid.to_le_bytes());
+        out[48..56].copy_from_slice(&self.flags.to_le_bytes());
+        out[56..60].copy_from_slice(&self.termios_set.to_le_bytes());
+        out[60..64].copy_from_slice(&self.reserved2.to_le_bytes());
+        out[64..128].copy_from_slice(&self.termios);
+        Some(len)
+    }
+
+    /// Reads an encoding from the front of `bytes`; `None` when it is short
+    /// or a count is out of range.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut value = Self::ZERO;
+        value.magic = u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?);
+        value.version = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?);
+        value.reserved = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?);
+        value.lock = u64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?);
+        value.writer = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?);
+        value.fg_pgrp = u64::from_le_bytes(bytes.get(32..40)?.try_into().ok()?);
+        value.sid = u64::from_le_bytes(bytes.get(40..48)?.try_into().ok()?);
+        value.flags = u64::from_le_bytes(bytes.get(48..56)?.try_into().ok()?);
+        value.termios_set = u32::from_le_bytes(bytes.get(56..60)?.try_into().ok()?);
+        value.reserved2 = u32::from_le_bytes(bytes.get(60..64)?.try_into().ok()?);
+        value.termios.copy_from_slice(bytes.get(64..128)?);
+        bytes.get(..Self::LEN)?;
+        Some(value)
+    }
+}
+
 /// One input record, 32 bytes (the input ring's unit).
 ///
 /// Wire layout, little-endian, 32 bytes; bytes no field covers are zero:
@@ -497,7 +618,9 @@ pub mod msg {
         /// Optional paste data, read-only for the client.
         /// A frame capability.
         pub paste: u64,
-        /// Optional scrollback rows, written by the client.
+        /// Optional scrollback rows, written by the client. With
+        /// FEATURE_SHARED one more message comes last: a word and the
+        /// state frame (StateHeader), read-write.
         /// A frame capability.
         pub history: u64,
     }
@@ -551,7 +674,8 @@ pub mod msg {
     }
 
     /// The client is done: the provider unmaps the frames and forgets the
-    /// session (the program's exit does the same).
+    /// session (the program's exit does the same). Version 2: ignored — a
+    /// shared session ends when the provider ends it, with a hangup.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct CloseRequest {
         pub tag: u64,

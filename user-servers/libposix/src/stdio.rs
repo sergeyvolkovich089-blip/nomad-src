@@ -31,8 +31,18 @@ use crate::errno::Errno;
 use crate::file::{Cx, FileOps, Ready};
 use crate::stat::Stat;
 use crate::table::OpenFile;
-use crate::tty::{ONLCR, OPOST};
+use crate::tty::{ONLCR, OPOST, TOSTOP};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// This process's group, as a shared terminal compares it with its
+/// foreground (0 — ask the manager again: `setpgid`/`setsid` forget it).
+static MY_GROUP: AtomicU64 = AtomicU64::new(0);
+
+/// The group changed (or may have): ask again next time.
+pub(crate) fn forget_group() {
+    MY_GROUP.store(0, Relaxed);
+}
 use nomad::log as klog;
 
 /// The console plane: the stdio trio's own seam (the claimed
@@ -65,6 +75,26 @@ pub trait Console {
     fn rings(&mut self) -> bool {
         false
     }
+    /// A terminal its session's processes share (term v2, ROADMAP Г3):
+    /// `Some` with the session's termios (`None` inside — none set yet);
+    /// `None` — the console is this process's own.
+    fn shared_termios(&mut self) -> Option<Option<crate::tty::Termios>> {
+        None
+    }
+    fn set_shared_termios(&mut self, _t: &crate::tty::Termios) {}
+    /// A shared terminal's session and foreground group (0 — not yet).
+    fn job_words(&mut self) -> Option<(u64, u64)> {
+        None
+    }
+    /// Sets the foreground group; the session is taken when there is
+    /// none yet, refused when it is another (false).
+    fn set_job_words(&mut self, _sid: u64, _fg: u64) -> bool {
+        false
+    }
+    /// The terminal hung up: reads end, writes fail.
+    fn hung_up(&mut self) -> bool {
+        false
+    }
 }
 
 impl<C: Console + ?Sized> Console for alloc::boxed::Box<C> {
@@ -85,6 +115,21 @@ impl<C: Console + ?Sized> Console for alloc::boxed::Box<C> {
     }
     fn rings(&mut self) -> bool {
         (**self).rings()
+    }
+    fn shared_termios(&mut self) -> Option<Option<crate::tty::Termios>> {
+        (**self).shared_termios()
+    }
+    fn set_shared_termios(&mut self, t: &crate::tty::Termios) {
+        (**self).set_shared_termios(t)
+    }
+    fn job_words(&mut self) -> Option<(u64, u64)> {
+        (**self).job_words()
+    }
+    fn set_job_words(&mut self, sid: u64, fg: u64) -> bool {
+        (**self).set_job_words(sid, fg)
+    }
+    fn hung_up(&mut self) -> bool {
+        (**self).hung_up()
     }
 }
 
@@ -109,7 +154,13 @@ impl Tty {
     /// editor; `Ok(0)` is the end of the input, `EAGAIN` nothing typed.
     /// A signal character is delivered here: its `EINTR` belongs to
     /// this very call.
-    fn pump(cx: &mut Cx, limit: usize) -> Result<usize, Errno> {
+    fn pump(cx: &mut Cx, limit: usize, gate: bool) -> Result<usize, Errno> {
+        Self::refresh(cx);
+        if gate {
+            Self::job_gate(cx, crate::signal::SIGTTIN)?;
+        } else if Self::background(cx) {
+            return Err(Errno::Again);
+        }
         let mut raw = [0; 256];
         let len = limit.min(raw.len());
         let n = cx.console.read(&mut raw[..len])?;
@@ -135,6 +186,10 @@ impl Tty {
     /// Writes with the output settings applied: `OPOST | ONLCR` turns a
     /// line feed into CR LF. The count is `data`'s.
     fn put(cx: &mut Cx, data: &[u8]) -> Result<usize, Errno> {
+        Self::refresh(cx);
+        if cx.termios.c_lflag & TOSTOP != 0 {
+            Self::job_gate(cx, crate::signal::SIGTTOU)?;
+        }
         let cooked = cx.termios.c_oflag & (OPOST | ONLCR) == (OPOST | ONLCR);
         if !cooked || !cx.console.is_tty() {
             return cx.console.write(data);
@@ -150,6 +205,54 @@ impl Tty {
     }
 }
 
+impl Tty {
+    /// This process is outside the shared terminal's foreground group.
+    fn background(cx: &mut Cx) -> bool {
+        let Some((_, fg)) = cx.console.job_words() else {
+            return false;
+        };
+        if fg == 0 {
+            return false;
+        }
+        let mut mine = MY_GROUP.load(Relaxed);
+        if mine == 0 {
+            mine = match cx.planes.task().group_of(0, false) {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            MY_GROUP.store(mine, Relaxed);
+        }
+        mine != fg
+    }
+
+    /// A shared terminal's settings are its session's: another process
+    /// may have changed them.
+    fn refresh(cx: &mut Cx) {
+        if let Some(Some(t)) = cx.console.shared_termios() {
+            *cx.termios = t;
+        }
+    }
+
+    /// POSIX job control on a shared terminal: a process outside the
+    /// foreground group that reads (`SIGTTIN`), or writes under
+    /// `TOSTOP` (`SIGTTOU`), stops its group instead — unless it ignores
+    /// or blocks the signal: then a read fails `EIO` and a write goes on.
+    pub(crate) fn job_gate(cx: &mut Cx, sig: i32) -> Result<(), Errno> {
+        if !Self::background(cx) {
+            return Ok(());
+        }
+        let refused = cx.signals.with(|b| b.ignored_set().has(sig) || b.blocked_set().has(sig));
+        if refused {
+            return if sig == crate::signal::SIGTTIN { Err(Errno::Io) } else { Ok(()) };
+        }
+        if cx.planes.task().signal_group(0, sig).is_err() {
+            let _ = cx.signals.with(|b| b.enqueue(sig));
+        }
+        cx.poll_gate();
+        Err(Errno::Intr)
+    }
+}
+
 impl FileOps for Tty {
     fn read(&self, _file: &OpenFile, cx: &mut Cx, buf: &mut [u8]) -> Result<usize, Errno> {
         if buf.is_empty() {
@@ -158,8 +261,11 @@ impl FileOps for Tty {
         if !cx.console.is_tty() {
             return cx.console.read(buf);
         }
+        if cx.console.hung_up() && !cx.editor.has_ready() {
+            return Ok(0);
+        }
         if !cx.editor.has_ready() {
-            match Self::pump(cx, buf.len()) {
+            match Self::pump(cx, buf.len(), true) {
                 Ok(0) => return Ok(0),
                 Err(Errno::Again) => return Err(cx.would_block()),
                 r => r?,
@@ -183,7 +289,7 @@ impl FileOps for Tty {
     fn poll(&self, _file: &OpenFile, cx: &mut Cx) -> Ready {
         // A console that is no terminal reads as the end of the file.
         let end = !cx.console.is_tty()
-            || (!cx.editor.has_ready() && Self::pump(cx, usize::MAX) == Ok(0));
+            || (!cx.editor.has_ready() && Self::pump(cx, usize::MAX, false) == Ok(0));
         Ready { read: end || cx.editor.has_ready(), write: true, ..Ready::default() }
     }
 

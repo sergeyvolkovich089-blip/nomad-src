@@ -149,6 +149,9 @@ pub struct Vt {
     history_cells: usize,
     features: u64,
     rgb: Vec<u32>,
+    /// Bumped whenever the screen not shown may have changed (a switch,
+    /// a resize, a reset): a shared terminal stores it again then.
+    hidden_epoch: u32,
 }
 
 impl Vt {
@@ -211,6 +214,7 @@ impl Vt {
             history_cells: 0,
             features: termabi::TERM_FEATURE_COLOR256,
             rgb: Vec::new(),
+            hidden_epoch: 0,
         };
         vt.reset_tabs();
         vt.mark_all();
@@ -304,6 +308,7 @@ impl Vt {
             return;
         }
         self.scrolled = 0;
+        self.hidden_epoch = self.hidden_epoch.wrapping_add(1);
         self.history.clear();
         self.history_cells = history_rows(cols, self.features) * cols;
         for screen in [&mut self.primary, &mut self.alternate] {
@@ -714,6 +719,7 @@ impl Vt {
         if alt == self.on_alt {
             return;
         }
+        self.hidden_epoch = self.hidden_epoch.wrapping_add(1);
         if alt {
             if with_cursor {
                 self.save_cursor();
@@ -983,7 +989,9 @@ impl Vt {
         let rgb = core::mem::take(&mut self.rgb);
         let features = self.features;
         let responses = core::mem::take(&mut self.responses);
+        let hidden_epoch = self.hidden_epoch.wrapping_add(1);
         *self = Vt::new(cols, rows);
+        self.hidden_epoch = hidden_epoch;
         self.bell = bell;
         self.scrolled = scrolled;
         self.features = features;
@@ -1211,6 +1219,235 @@ fn dec_graphic(cp: u32) -> u32 {
         0x252C, 0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3, 0x00B7, // w x y z { | } ~
     ];
     if (0x5F..=0x7E).contains(&cp) { TABLE[(cp - 0x5F) as usize] } else { cp }
+}
+
+// -- the shared image (term v2, ROADMAP Г3) -------------------------------
+
+/// The words [`Vt::save_image`] writes: everything but the cells and
+/// the outputs a publish drains (dirty rows, history, title, responses).
+pub(crate) const IMAGE_WORDS: usize = 160;
+const IMAGE_MAGIC: u32 = 0x5654_4931; // "VTI1"
+const I_SAVED: usize = 32;
+const I_SAVED_ALT: usize = 40;
+const I_PARAMS: usize = 48;
+const I_TABS: usize = I_PARAMS + PARAMS_MAX; // 64
+const I_OSC: usize = I_TABS + COLS_MAX / 32; // 96
+const _: () = assert!(I_OSC + OSC_MAX / 4 == IMAGE_WORDS);
+
+fn state_code(s: State) -> (u32, u32) {
+    match s {
+        State::Ground => (0, 0),
+        State::Escape => (1, 0),
+        State::EscInter(b) => (2, b as u32),
+        State::CsiEntry => (3, 0),
+        State::CsiParam => (4, 0),
+        State::CsiInter => (5, 0),
+        State::CsiIgnore => (6, 0),
+        State::Osc => (7, 0),
+        State::OscEsc => (8, 0),
+        State::SkipString => (9, 0),
+        State::SkipStringEsc => (10, 0),
+    }
+}
+
+fn state_of(code: u32, arg: u32) -> State {
+    match code {
+        1 => State::Escape,
+        2 => State::EscInter(arg as u8),
+        3 => State::CsiEntry,
+        4 => State::CsiParam,
+        5 => State::CsiInter,
+        6 => State::CsiIgnore,
+        7 => State::Osc,
+        8 => State::OscEsc,
+        9 => State::SkipString,
+        10 => State::SkipStringEsc,
+        _ => State::Ground,
+    }
+}
+
+fn charset_code(c: Charset) -> u32 {
+    u32::from(c == Charset::DecGraphics)
+}
+
+fn charset_of(w: u32) -> Charset {
+    if w == 1 { Charset::DecGraphics } else { Charset::Ascii }
+}
+
+fn save_saved(s: &Saved, out: &mut [u32]) {
+    out[0] = s.x as u32;
+    out[1] = s.y as u32;
+    out[2] = s.attr;
+    out[3] = charset_code(s.g[0]);
+    out[4] = charset_code(s.g[1]);
+    out[5] = s.gl as u32;
+    out[6] = u32::from(s.origin) | u32::from(s.wrap_pending) << 1;
+}
+
+fn load_saved(w: &[u32], cols: usize, rows: usize) -> Saved {
+    Saved {
+        x: (w[0] as usize).min(cols - 1),
+        y: (w[1] as usize).min(rows - 1),
+        attr: w[2] & termabi::TERM_ATTR_MASK as u32,
+        g: [charset_of(w[3]), charset_of(w[4])],
+        gl: (w[5] as usize).min(1),
+        origin: w[6] & 1 != 0,
+        wrap_pending: w[6] & 2 != 0,
+    }
+}
+
+impl Vt {
+    /// Which screen is not shown, and since when (see `hidden_epoch`):
+    /// `Some` only on the alternate screen — the primary is then kept
+    /// aside. The alternate screen is cleared whenever it is entered,
+    /// so on the primary nothing hidden needs keeping.
+    pub(crate) fn hidden(&self) -> Option<(u32, &[Cell])> {
+        self.on_alt.then_some((self.hidden_epoch, &self.primary.cells[..]))
+    }
+
+    /// Every row counts as changed (the next publish draws them all).
+    #[cfg(target_os = "none")]
+    pub(crate) fn touch_all(&mut self) {
+        self.mark_all();
+    }
+
+    /// Writes the state into `out` (at least [`IMAGE_WORDS`] long).
+    pub(crate) fn save_image(&self, out: &mut [u32]) {
+        out[..IMAGE_WORDS].fill(0);
+        let flags = [
+            self.on_alt, self.wrap_pending, self.autowrap, self.origin, self.insert, self.newline,
+            self.app_cursor, self.app_keypad, self.cursor_visible, self.param_started,
+        ]
+        .iter()
+        .enumerate()
+        .fold(0u32, |acc, (i, &on)| acc | u32::from(on) << i);
+        let (state, arg) = state_code(self.state);
+        let head = [
+            IMAGE_MAGIC, self.cols as u32, self.rows as u32, flags,
+            self.x as u32, self.y as u32, self.last, self.attr,
+            self.top as u32, self.bottom as u32, charset_code(self.g[0]), charset_code(self.g[1]),
+            self.gl as u32, self.cursor_shape, state, arg,
+            self.nparams as u32, self.private as u32, self.inter as u32, self.utf8_need as u32,
+            self.utf8_acc, self.utf8_min, self.bell, self.scrolled,
+            self.rgb.len() as u32, self.hidden_epoch, self.osc.len() as u32, self.features as u32,
+            (self.features >> 32) as u32,
+        ];
+        out[..head.len()].copy_from_slice(&head);
+        save_saved(&self.saved, &mut out[I_SAVED..I_SAVED + 7]);
+        save_saved(&self.saved_alt, &mut out[I_SAVED_ALT..I_SAVED_ALT + 7]);
+        for (i, &p) in self.params.iter().enumerate() {
+            out[I_PARAMS + i] = p as u32;
+        }
+        for (x, &stop) in self.tabs.iter().enumerate() {
+            out[I_TABS + x / 32] |= u32::from(stop) << (x % 32);
+        }
+        for (i, &b) in self.osc.iter().enumerate() {
+            out[I_OSC + i / 4] |= (b as u32) << (8 * (i % 4));
+        }
+    }
+
+    /// Takes the state another process saved: `words` from
+    /// [`Vt::save_image`], the shown screen's cells from `shown`, the
+    /// palette from `rgb`, and, on the alternate screen, the primary's
+    /// cells from `hidden`. Everything is bounded and clamped (the image
+    /// is another process's writing). `None` — no image there (the
+    /// state stays as it was).
+    pub(crate) fn load_image(
+        &mut self,
+        words: &[u32],
+        capacity: usize,
+        shown: impl Fn(usize) -> Cell,
+        hidden: impl Fn(usize) -> Cell,
+        rgb: impl Fn(usize) -> u32,
+    ) -> Option<()> {
+        let w = words.get(..IMAGE_WORDS)?;
+        let (cols, rows) = (w[1] as usize, w[2] as usize);
+        if w[0] != IMAGE_MAGIC
+            || !(1..=COLS_MAX).contains(&cols)
+            || !(1..=ROWS_MAX).contains(&rows)
+            || cols * rows > capacity
+        {
+            return None;
+        }
+        let flag = |i: u32| w[3] & (1 << i) != 0;
+        let features = w[27] as u64 | (w[28] as u64) << 32;
+        if cols != self.cols || rows != self.rows {
+            self.primary.cells = vec![BLANK; cols * rows];
+            self.alternate.cells = vec![BLANK; cols * rows];
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.on_alt = flag(0);
+        self.wrap_pending = flag(1);
+        self.autowrap = flag(2);
+        self.origin = flag(3);
+        self.insert = flag(4);
+        self.newline = flag(5);
+        self.app_cursor = flag(6);
+        self.app_keypad = flag(7);
+        self.cursor_visible = flag(8);
+        self.param_started = flag(9);
+        self.x = (w[4] as usize).min(cols - 1);
+        self.y = (w[5] as usize).min(rows - 1);
+        self.last = w[6];
+        self.attr = w[7] & termabi::TERM_ATTR_MASK as u32;
+        self.bottom = (w[9] as usize).min(rows - 1);
+        self.top = (w[8] as usize).min(self.bottom);
+        self.g = [charset_of(w[10]), charset_of(w[11])];
+        self.gl = (w[12] as usize).min(1);
+        self.cursor_shape = w[13];
+        self.state = state_of(w[14], w[15]);
+        self.nparams = (w[16] as usize).min(PARAMS_MAX);
+        self.private = w[17] as u8;
+        self.inter = w[18] as u8;
+        self.utf8_need = (w[19] as u8).min(3);
+        self.utf8_acc = w[20] & 0x1f_ffff;
+        self.utf8_min = w[21] & 0x1f_ffff;
+        self.bell = w[22];
+        self.scrolled = w[23];
+        let rgb_len = (w[24] as usize).min(termabi::TERM_RGB_COLORS);
+        self.hidden_epoch = w[25];
+        let osc_len = (w[26] as usize).min(OSC_MAX);
+        self.features = features;
+        self.history_cells = history_rows(cols, features) * cols;
+        self.saved = load_saved(&w[I_SAVED..I_SAVED + 7], cols, rows);
+        self.saved_alt = load_saved(&w[I_SAVED_ALT..I_SAVED_ALT + 7], cols, rows);
+        for (i, p) in self.params.iter_mut().enumerate() {
+            *p = w[I_PARAMS + i] as u16;
+        }
+        self.tabs = (0..cols).map(|x| w[I_TABS + x / 32] & (1 << (x % 32)) != 0).collect();
+        self.osc = (0..osc_len).map(|i| (w[I_OSC + i / 4] >> (8 * (i % 4))) as u8).collect();
+        self.rgb = (0..rgb_len).map(rgb).collect();
+        let count = cols * rows;
+        let (on, off) = if self.on_alt {
+            (&mut self.alternate, &mut self.primary)
+        } else {
+            (&mut self.primary, &mut self.alternate)
+        };
+        for (i, cell) in on.cells.iter_mut().enumerate().take(count) {
+            *cell = clean(shown(i));
+        }
+        if self.on_alt {
+            for (i, cell) in off.cells.iter_mut().enumerate().take(count) {
+                *cell = clean(hidden(i));
+            }
+        }
+        // What a publish drains starts empty here: the saver published.
+        self.dirty = [0; ROWS_MAX / 64];
+        self.history.clear();
+        self.title = None;
+        self.responses.clear();
+        Some(())
+    }
+}
+
+/// A cell read from shared memory: a scalar value and known bits only.
+fn clean(cell: Cell) -> Cell {
+    let ok = char::from_u32(cell.codepoint).is_some();
+    Cell {
+        codepoint: if ok { cell.codepoint } else { 0xfffd },
+        attr: cell.attr & termabi::TERM_ATTR_MASK as u32,
+    }
 }
 
 pub(crate) fn history_rows(cols: usize, features: u64) -> usize {
@@ -1483,6 +1720,81 @@ mod tests {
         assert_eq!(history[0].codepoint, 'X' as u32);
         assert_ne!(history[0].attr & ATTR_FG_RGB, 0);
         assert_eq!(vt.row(0)[0].attr & ATTR_FG_RGB, 0);
+    }
+
+    /// Two processes writing in turn through the shared image end where
+    /// one would: cursor, modes, both screens, a sequence or a UTF-8
+    /// scalar split between them.
+    #[test]
+    fn the_image_carries_a_terminal_between_processes() {
+        let stream: &[u8] = "plain \x1b[1;31mred\x1b[0m\r\n\x1b[5;10Hthere \u{0436}\u{4e2d}x\x1b]0;tit\
+le\x07\x1b[?1049h\x1b[2Jalt \x1b(0lqk\x1b(B\x1b[3;4r\x1b[?7l\x1b[38;2;10;20;30mrgb\x1b7\x1b[?1049lback\t|"
+            .as_bytes();
+        let mut one = Vt::new(40, 12);
+        one.feed(stream);
+        for cut in 0..stream.len() {
+            for cut2 in [cut, (cut + 7).min(stream.len())] {
+                let (mut a, mut b) = (Vt::new(40, 12), Vt::new(40, 12));
+                let mut grid = vec![BLANK; 40 * 12];
+                let mut aside = vec![BLANK; 40 * 12];
+                let mut words = [0u32; IMAGE_WORDS];
+                let mut pass = |from: &mut Vt, to: &mut Vt, bytes: &[u8]| {
+                    from.feed(bytes);
+                    let dirty = from.take_dirty();
+                    for y in 0..from.rows() {
+                        if dirty[y / 64] & (1 << (y % 64)) != 0 {
+                            grid[y * 40..y * 40 + 40].copy_from_slice(from.row(y));
+                        }
+                    }
+                    if let Some((_, cells)) = from.hidden() {
+                        aside.copy_from_slice(cells);
+                    }
+                    let _ = from.take_title();
+                    from.save_image(&mut words);
+                    let rgb = from.rgb().to_vec();
+                    to.load_image(&words, 40 * 12, |i| grid[i], |i| aside[i], |i| rgb[i]).unwrap();
+                };
+                pass(&mut a, &mut b, &stream[..cut]);
+                pass(&mut b, &mut a, &stream[cut..cut2]);
+                pass(&mut a, &mut b, &stream[cut2..]);
+                for y in 0..12 {
+                    assert_eq!(b.row(y), one.row(y), "cut {cut}/{cut2} row {y}");
+                }
+                assert_eq!(b.cursor(), one.cursor(), "cut {cut}/{cut2}");
+                assert_eq!(b.rgb(), one.rgb());
+                b.feed(b"\x1b[?1049h\x1b8z\x1b[?1049l");
+                one.feed(b"");
+                let mut again = Vt::new(40, 12);
+                again.feed(stream);
+                again.feed(b"\x1b[?1049h\x1b8z\x1b[?1049l");
+                for y in 0..12 {
+                    assert_eq!(b.row(y), again.row(y), "after: cut {cut}/{cut2} row {y}");
+                }
+            }
+        }
+    }
+
+    /// Garbage in the image is refused or clamped, never a panic.
+    #[test]
+    fn a_garbage_image_is_bounded() {
+        let mut vt = Vt::new(10, 5);
+        let mut words = [0u32; IMAGE_WORDS];
+        vt.save_image(&mut words);
+        let mut seed = 0x1234_5678u32;
+        for round in 0..2000 {
+            let mut w = words;
+            for _ in 0..(round % 40 + 1) {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let i = (seed >> 8) as usize % IMAGE_WORDS;
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                w[i] = if i == 1 || i == 2 { seed % 40 } else { seed };
+            }
+            if vt.load_image(&w, 10 * 5 * 4, |_| Cell { codepoint: seed, attr: seed }, |_| BLANK, |_| 0).is_some() {
+                vt.feed(b"\x1b[10;10Hxyz\x1b[?1049h\x1b[Mok\r\n\x1b[?1049l\x1b8\xe2\x82");
+                let (x, y, _) = vt.cursor();
+                assert!(x < vt.cols() && y < vt.rows());
+            }
+        }
     }
 
     /// Any byte stream: no panic, the cursor inside, the responses

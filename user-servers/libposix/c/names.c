@@ -66,6 +66,8 @@ long posix_fpathconf(int fd, int name);
 long posix_pathconf(const char *path, int name);
 int posix_tcgetattr(int fd, struct termios *t);
 int posix_tcsetattr(int fd, int how, const struct termios *t);
+long posix_tcgetpgrp(int fd, int session);
+int posix_tcsetpgrp(int fd, long group);
 int posix_clock_gettime(int clock, struct timespec *ts);
 int posix_clock_getres(int clock, struct timespec *ts);
 int posix_nanosleep(const struct timespec *req, struct timespec *rem);
@@ -541,6 +543,9 @@ mode_t umask(mode_t mask) { return posix_umask(mask); }
 
 int tcgetattr(int fd, struct termios *t) { CHECK(posix_tcgetattr(fd, t)); }
 int tcsetattr(int fd, int how, const struct termios *t) { CHECK(posix_tcsetattr(fd, how, t)); }
+pid_t tcgetpgrp(int fd) { return moved(posix_tcgetpgrp(fd, 0)); }
+pid_t tcgetsid(int fd) { return moved(posix_tcgetpgrp(fd, 1)); }
+int tcsetpgrp(int fd, pid_t group) { CHECK(posix_tcsetpgrp(fd, group)); }
 int tcflush(int fd, int queue) {
     (void)queue;
     return isatty(fd) ? 0 : -1;

@@ -964,7 +964,12 @@ static void session_keys(struct shell *s, struct key_event *ev, size_t n) {
                     .mods = lw_keys_modifiers(&s->kbd->keys), .usage = raw->usage,
                     .codepoint = cp, .value = raw->value,
                 };
-                lw_terminal_key(t->term, &key);
+                uint64_t group = 0;
+                int sig = lw_terminal_key(t->term, &key, &group);
+                if (sig && s->pm_up) {
+                    uint64_t out[2];
+                    (void)nm_pm_call(&s->pm, NM_PM_OP_SIGNAL, group, (uint64_t)sig | NM_PM_SIGNAL_GROUP, out);
+                }
             }
             continue;
         }

@@ -27,7 +27,17 @@
 /// the provider clears kick_pending before taking a snapshot.
 /// The input ring is a nomad EventFrame of 32-byte TermEvent records.
 /// Versions only add opcodes, statuses, event kinds and feature bits.
-protocol term version 1;
+///
+/// Version 2 (2026-12-18, ROADMAP Г3): the terminal is shared by the
+/// processes of its session, as a POSIX controlling terminal is. Every
+/// process opens the same session (a version 1 OPEN still gets E_BUSY
+/// the second time); with FEATURE_SHARED the reply adds the state frame
+/// (StateHeader): the terminal-wide state every opener works on under
+/// its lock — the VT emulator's state and the screen not shown,
+/// termios, the line being edited, the foreground process group. The
+/// provider reads termios and the foreground group from it (ISIG) and
+/// never parses the client area.
+protocol term version 2;
 prefix TERM;
 out rust "abi/termabi/src/proto.rs";
 out c "include/nomad/proto/term.h";
@@ -62,6 +72,19 @@ const FEATURE_SCROLLBACK: u64 = 16;
 const FEATURE_PASTE: u64 = 32;
 const FEATURE_MOUSE: u64 = 64;
 const RGB_COLORS: usize = 256;
+/// The session is shared (version 2): the state frame follows OPEN.
+const FEATURE_SHARED: u64 = 128;
+/// The state frame's order (512 KiB: room for the screen not shown at
+/// the grid's capacity) and its header magic ("NMDTST01").
+const STATE_ORDER: usize = 7;
+const STATE_MAGIC: u64 = 0x3130_5453_5444_4D4E;
+/// Where the client area starts and ends in the state frame's header.
+const STATE_CLIENT_OFFSET: usize = 256;
+/// Where the screen not shown (the other of primary and alternate)
+/// starts: cells like the grid's, capacity (frame - this) / 8.
+const STATE_CELLS_OFFSET: usize = 16384;
+/// StateHeader.flags: the provider hung the session up.
+const STATE_HANGUP: u64 = 1;
 const PASTE_BYTES: usize = 4096;
 /// Fixed-size writable frame for scrolled cells. For a given epoch,
 /// the row count is the largest power of two fitting whole rows.
@@ -180,6 +203,33 @@ struct GridHeader size 4096 {
     @192 rgb: [u32; 256];
 }
 
+/// The state frame's first bytes (version 2, FEATURE_SHARED). The
+/// provider stamps magic, version, sid and the first foreground group
+/// at creation and sets `flags`; the openers write the rest under the
+/// lock. `lock` is 0 when free, else the holder's pid: a holder that
+/// died is found by its pid (srv-exec answers that it is gone) and the
+/// lock taken over. `writer` names the process instance whose VT state
+/// the frame and the grid hold: an opener whose token differs loads
+/// the state before feeding bytes, and stores it before unlocking.
+struct StateHeader size 256 {
+    @0 magic: u64;
+    @8 version: u32;
+    @12 reserved: u32;
+    @16 lock: u64;
+    @24 writer: u64;
+    /// The foreground process group (tcsetpgrp); 0 — none yet.
+    @32 fg_pgrp: u64;
+    /// The session's leader (its process group and session id).
+    @40 sid: u64;
+    /// STATE_* bits.
+    @48 flags: u64;
+    /// termios is set (else every opener takes its default).
+    @56 termios_set: u32;
+    @60 reserved2: u32;
+    /// musl's x86-64 struct termios (60 bytes).
+    @64 termios: [u8; 64];
+}
+
 /// One input record, 32 bytes (the input ring's unit).
 struct TermEvent size 32 {
     @0 time_ns: u64;
@@ -215,7 +265,9 @@ op OPEN = 1 {
         cap1 input: frame;
         /// Optional paste data, read-only for the client.
         cap2 paste: frame;
-        /// Optional scrollback rows, written by the client.
+        /// Optional scrollback rows, written by the client. With
+        /// FEATURE_SHARED one more message comes last: a word and the
+        /// state frame (StateHeader), read-write.
         cap3 history: frame;
     }
 }
@@ -225,7 +277,8 @@ op EVENT_KICK = 2 {
 }
 
 /// The client is done: the provider unmaps the frames and forgets the
-/// session (the program's exit does the same).
+/// session (the program's exit does the same). Version 2: ignored — a
+/// shared session ends when the provider ends it, with a hangup.
 op CLOSE = 3 {
 }
 

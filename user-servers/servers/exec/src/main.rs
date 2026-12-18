@@ -964,7 +964,12 @@ impl LaunchSeam for RealSeam {
         if status.err().is_some() || words[0] != KOBJ_CHANNEL || words[2] == 0 {
             return Err(0);
         }
-        let handle = self.mint_into(receiver, sender, Rights::WRITE, words[2])?;
+        // A terminal is shared by the processes of its session (ROADMAP
+        // Г3): the child may hand it on (TRANSFER) and keep its own copy
+        // while doing so (MINT) — as far as the sender it came from
+        // allowed. WRITE is the session's one need.
+        let passable = Rights((words[1] as u32) & (Rights::TRANSFER.0 | Rights::MINT.0));
+        let handle = self.mint_into(receiver, sender, Rights::WRITE.union(passable), words[2])?;
         grant_log::push(grant_log::Entry {
             receiver, role, handle, badge: words[2], aux: 0,
         });

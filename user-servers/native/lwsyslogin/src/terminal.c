@@ -17,19 +17,22 @@
 #define INPUT_VA (GRID_VA + GRID_LEN)
 #define INPUT_LEN (4096u << NM_TERM_INPUT_RING_ORDER)
 #define INPUT_CAPACITY (INPUT_LEN - 4096u)
+#define STATE_VA (INPUT_VA + INPUT_LEN)
+#define STATE_LEN (4096u << NM_TERM_STATE_ORDER)
 #define INPUT_MAGIC UINT64_C(0x3130304752444D4E)
 #define INPUT_CTL 64u
 #define INPUT_DATA 4096u
 #define TITLE_HEIGHT 16
 
 struct lw_terminal {
-    uint64_t badge, door, grid, input;
+    uint64_t badge, door, grid, input, state;
+    unsigned version; /* the version the session was opened in (0 — not yet) */
     uint64_t wakes[NM_TERM_WAKES_MAX]; /* SET_WAKE lanes; 0 — free */
     uint64_t head, generation;
     uint64_t dirty[NM_TERM_ROWS_MAX / 64];
     uint64_t last_title, last_bell, ticks_per_ms;
     uint32_t cols, rows, epoch, cursor, flags, title_gen, bell;
-    bool opened, closed, redraw, phase, title_pending, grid_mapped, input_mapped;
+    bool opened, closed, redraw, phase, title_pending, grid_mapped, input_mapped, state_mapped;
     char title[64];
     size_t title_len;
     uint64_t *saved, *scratch;
@@ -45,6 +48,10 @@ static uint64_t *grid64(size_t offset) {
 
 static uint64_t *input64(size_t offset) {
     return (uint64_t *)(uintptr_t)(INPUT_VA + offset);
+}
+
+static uint64_t *state64(size_t offset) {
+    return (uint64_t *)(uintptr_t)(STATE_VA + offset);
 }
 
 /* Each lane gets a word; a full one already holds a wake, a closed one
@@ -114,10 +121,12 @@ struct lw_terminal *lw_terminal_create(const struct gfx_surface *surface, uint64
     int64_t door = nomad_ipc_channel_create(16);
     int64_t grid = nm_frame_alloc(NM_TERM_GRID_ORDER);
     int64_t input = nm_frame_alloc(NM_TERM_INPUT_RING_ORDER);
+    int64_t state = nm_frame_alloc(NM_TERM_STATE_ORDER);
     term->door = door > 0 ? (uint64_t)door : 0;
     term->grid = grid > 0 ? (uint64_t)grid : 0;
     term->input = input > 0 ? (uint64_t)input : 0;
-    if (!term->saved || !term->scratch || !term->door || !term->grid || !term->input) {
+    term->state = state > 0 ? (uint64_t)state : 0;
+    if (!term->saved || !term->scratch || !term->door || !term->grid || !term->input || !term->state) {
         char why[72];
         snprintf(why, sizeof why, "terminal: ch=%d grid=%d input=%d buffers=%d",
                  (int)door, (int)grid, (int)input, term->saved && term->scratch);
@@ -131,10 +140,14 @@ struct lw_terminal *lw_terminal_create(const struct gfx_surface *surface, uint64
         mapped = nm_map(term->input, 1, INPUT_VA, NOMAD_MAP_CACHE_DEFAULT);
         term->input_mapped = mapped >= 0;
     }
-    if (!term->input_mapped) {
+    if (term->input_mapped) {
+        mapped = nm_map(term->state, 1, STATE_VA, NOMAD_MAP_CACHE_DEFAULT);
+        term->state_mapped = mapped >= 0;
+    }
+    if (!term->state_mapped) {
         char why[48];
         snprintf(why, sizeof why, "terminal: %s map failed (%d)",
-                 term->grid_mapped ? "input" : "grid", (int)mapped);
+                 !term->grid_mapped ? "grid" : !term->input_mapped ? "input" : "state", (int)mapped);
         nm_log(why);
         lw_terminal_destroy(term);
         return nullptr;
@@ -154,11 +167,18 @@ struct lw_terminal *lw_terminal_create(const struct gfx_surface *surface, uint64
     ring[0] = INPUT_MAGIC;
     ring[1] = ((uint64_t)NM_TERM_INPUT_RING_ORDER << 32) | 1;
     ring[2] = INPUT_CAPACITY;
+    /* The state frame (term v2): the openers own all but these words. */
+    memset((void *)(uintptr_t)STATE_VA, 0, 4096);
+    *state64(0) = NM_TERM_STATE_MAGIC;
+    *(uint32_t *)(uintptr_t)(STATE_VA + 8) = (uint32_t)NM_TERM_VERSION;
     return term;
 }
 
 int64_t lw_terminal_sender(const struct lw_terminal *term) {
-    return nomad_cap_mint(term->door, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, term->badge);
+    /* MINT: the session's processes share it (each keeps a copy when it
+     * hands one to a child). */
+    return nomad_cap_mint(term->door, NOMAD_CAP_OWNED,
+                          NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER | NOMAD_RIGHT_MINT, term->badge);
 }
 
 static int64_t frame_sender(uint64_t frame) {
@@ -175,38 +195,59 @@ static void open_client(struct lw_terminal *term, uint64_t reply, uint64_t versi
     if (nomad_cap_info(reply, NOMAD_CAP_REF, &info, sizeof info) < 0 ||
         info.object_type != NOMAD_KOBJ_CHANNEL || !(info.rights_kind & NOMAD_RIGHT_WRITE))
         return;
-    if (version != NM_TERM_VERSION) {
+    if (version != 1 && version != NM_TERM_VERSION) {
         (void)nomad_ipc_try_send(reply, NOMAD_CAP_REF, NM_TERM_E_VERSION);
         return;
     }
-    if (term->opened || term->closed) {
+    /* Version 2 shares the session among its processes; version 1 is one
+     * program's, and neither mixes with the other. */
+    if (term->closed || (term->opened && (version == 1 || term->version == 1))) {
         (void)nomad_ipc_try_send(reply, NOMAD_CAP_REF, NM_TERM_E_BUSY);
         return;
     }
+    bool shared = version != 1;
     int64_t grid = frame_sender(term->grid);
     int64_t input = frame_sender(term->input);
-    if (grid < 0 || input < 0) {
+    int64_t state = shared ? frame_sender(term->state) : 0;
+    if (grid < 0 || input < 0 || state < 0) {
         if (grid >= 0)
             (void)nomad_cap_destroy((uint64_t)grid);
         if (input >= 0)
             (void)nomad_cap_destroy((uint64_t)input);
+        if (state > 0)
+            (void)nomad_cap_destroy((uint64_t)state);
         (void)nomad_ipc_try_send(reply, NOMAD_CAP_REF, NM_TERM_E_NO_MEMORY);
         return;
     }
     uint64_t geometry = term->cols | (uint64_t)term->rows << 16 | (uint64_t)term->epoch << 32;
+    uint64_t features = NM_TERM_FEATURE_FOCUS | (shared ? NM_TERM_FEATURE_SHARED : 0);
     if (nomad_ipc_try_send(reply, NOMAD_CAP_REF, NM_TERM_OK) < 0 ||
         send_frame(reply, geometry, (uint64_t)grid) < 0) {
         (void)nomad_cap_destroy((uint64_t)grid);
         (void)nomad_cap_destroy((uint64_t)input);
+        if (state > 0)
+            (void)nomad_cap_destroy((uint64_t)state);
         return;
     }
-    if (send_frame(reply, NM_TERM_FEATURE_FOCUS, (uint64_t)input) < 0) {
+    if (send_frame(reply, features, (uint64_t)input) < 0) {
         (void)nomad_cap_destroy((uint64_t)input);
-        term->closed = true;
+        if (state > 0)
+            (void)nomad_cap_destroy((uint64_t)state);
+        /* A version 1 client holds a grid now and nothing else: done. A
+         * shared session stays for its other processes. */
+        if (!term->opened)
+            term->closed = true;
         return;
     }
-    term->opened = true;
-    (void)event_push(term, &(struct nm_term_term_event){.kind = NM_TERM_EVENT_FOCUS, .value = 1});
+    if (shared && send_frame(reply, 0, (uint64_t)state) < 0) {
+        (void)nomad_cap_destroy((uint64_t)state);
+        return;
+    }
+    if (!term->opened) {
+        term->opened = true;
+        term->version = (unsigned)version;
+        (void)event_push(term, &(struct nm_term_term_event){.kind = NM_TERM_EVENT_FOCUS, .value = 1});
+    }
 }
 
 static void hangup(struct lw_terminal *term) {
@@ -218,6 +259,7 @@ static void hangup(struct lw_terminal *term) {
     }
     term->closed = true;
     __atomic_store_n((uint32_t *)(uintptr_t)(INPUT_VA + INPUT_CTL + 20), 1, __ATOMIC_RELEASE);
+    __atomic_fetch_or(state64(48), NM_TERM_STATE_HANGUP, __ATOMIC_RELEASE);
     ring(term);
 }
 
@@ -239,7 +281,8 @@ void lw_terminal_service(struct lw_terminal *term) {
                 open_client(term, cap[1], (uint64_t)word >> 8);
             if (word == NM_TERM_OP_SET_WAKE && cap[0] == 1)
                 kept = add_wake(term, cap[1]);
-            if (word == NM_TERM_OP_CLOSE && cap[0] == 0)
+            /* A shared session ends when the provider ends it. */
+            if (word == NM_TERM_OP_CLOSE && cap[0] == 0 && term->version == 1)
                 hangup(term);
         }
         if (cap[0] == 1 && !kept)
@@ -247,9 +290,60 @@ void lw_terminal_service(struct lw_terminal *term) {
     }
 }
 
-void lw_terminal_key(struct lw_terminal *term, const struct nm_term_term_event *event) {
-    if (term->opened && !term->closed)
-        (void)event_push(term, event);
+/* The byte a key makes, as the client's key_bytes would, for the keys
+ * a termios control character can be: -1 for the others. */
+static int key_byte(const struct nm_term_term_event *event) {
+    if (event->value != 1 && event->value != 2)
+        return -1;
+    if ((event->usage >> 16) != 7)
+        return -1;
+    uint32_t id = event->usage & 0xffff, cp = event->codepoint;
+    if (id == 0x2a)
+        return 0x7f;
+    if (id == 0x29)
+        return 0x1b;
+    if (cp == 0 || cp > 0x7f)
+        return -1;
+    if (event->mods & NM_TERM_MOD_CTRL) {
+        uint32_t c = cp >= 'a' && cp <= 'z' ? cp - 32 : cp;
+        if (c >= '@' && c <= '_')
+            return (int)(c & 0x1f);
+        if (c == ' ')
+            return 0;
+        if (c == '?')
+            return 0x7f;
+    }
+    return (int)cp;
+}
+
+/* ISIG at the terminal (ROADMAP Г3): the session's termios in the state
+ * frame says which keys are signals; the foreground group gets them even
+ * while it computes and reads nothing. */
+int lw_terminal_key(struct lw_terminal *term, const struct nm_term_term_event *event, uint64_t *group) {
+    if (!term->opened || term->closed)
+        return 0;
+    if (term->version != 1) {
+        const uint8_t *st = (const uint8_t *)(uintptr_t)STATE_VA;
+        uint32_t set = __atomic_load_n((const uint32_t *)(st + 56), __ATOMIC_ACQUIRE);
+        uint32_t lflag = __atomic_load_n((const uint32_t *)(st + 64 + 12), __ATOMIC_RELAXED);
+        uint64_t fg = __atomic_load_n(state64(32), __ATOMIC_ACQUIRE);
+        int byte = key_byte(event);
+        if (set && (lflag & 1u /* ISIG */) && fg != 0 && byte > 0) {
+            static const struct {
+                unsigned cc;
+                int sig;
+            } keys[] = {{0 /* VINTR */, 2}, {1 /* VQUIT */, 3}, {10 /* VSUSP */, 20}};
+            for (size_t i = 0; i < sizeof keys / sizeof *keys; ++i) {
+                uint8_t cc = __atomic_load_n(st + 64 + 17 + keys[i].cc, __ATOMIC_RELAXED);
+                if (cc != 0 && cc == (uint8_t)byte) {
+                    *group = fg;
+                    return keys[i].sig;
+                }
+            }
+        }
+    }
+    (void)event_push(term, event);
+    return 0;
 }
 
 static uint64_t clean_cell(uint64_t word) {
@@ -439,6 +533,12 @@ void lw_terminal_destroy(struct lw_terminal *term) {
             nm_unmap(INPUT_VA, INPUT_LEN);
         (void)nomad_cap_revoke(term->input);
         (void)nomad_cap_destroy_owned(term->input);
+    }
+    if (term->state) {
+        if (term->state_mapped)
+            nm_unmap(STATE_VA, STATE_LEN);
+        (void)nomad_cap_revoke(term->state);
+        (void)nomad_cap_destroy_owned(term->state);
     }
     free(term->saved);
     free(term->scratch);

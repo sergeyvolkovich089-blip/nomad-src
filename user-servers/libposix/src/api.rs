@@ -316,7 +316,23 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     #[cfg(target_os = "none")]
     pub(crate) fn attach_terminal(&mut self, console: C) {
         self.console = console;
-        self.termios = Termios::cooked();
+        // A shared terminal (ROADMAP Г3) keeps one termios for its
+        // session: the first opener sets the cooked one, the others
+        // take what is there.
+        self.termios = match self.console.shared_termios() {
+            Some(Some(t)) => t,
+            _ => Termios::cooked(),
+        };
+        if let Some(None) = self.console.shared_termios() {
+            self.console.set_shared_termios(&self.termios);
+        }
+        // The session's first process names it and makes its group the
+        // foreground one.
+        if let Some((0, _)) = self.console.job_words() {
+            if let (Ok(sid), Ok(group)) = (self.getpgid(0, true), self.getpgid(0, false)) {
+                let _ = self.console.set_job_words(sid, group);
+            }
+        }
     }
 
     /// The seam back out (the caller that needs the raw row again).
@@ -914,7 +930,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             table: &self.table,
             console: &mut self.console,
             editor: &mut self.editor,
-            termios: &self.termios,
+            termios: &mut self.termios,
             signals: self.signals,
             alarm_at: &mut self.alarm_at,
             interrupted,
@@ -2342,11 +2358,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if pid < 0 || pgid < 0 {
             return Err(Errno::InVal);
         }
+        crate::stdio::forget_group();
         self.planes.task().set_group(pid as u64, pgid as u64).map(|_| ())
     }
 
     /// `setsid(2)`.
     pub fn setsid(&mut self) -> Result<u64, Errno> {
+        crate::stdio::forget_group();
         self.planes.task().new_session()
     }
 
@@ -3204,6 +3222,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         if !self.is_tty_fd(fd) {
             return Err(Errno::NoTTY);
         }
+        if let Some(Some(t)) = self.console.shared_termios() {
+            self.termios = t;
+        }
         Ok(self.termios)
     }
 
@@ -3221,7 +3242,53 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             _ => return Err(Errno::InVal),
         }
         self.termios = t;
+        self.console.set_shared_termios(&t);
         Ok(())
+    }
+
+    /// The shared terminal's session and foreground group, if `fd` is
+    /// this process's controlling terminal (ENOTTY otherwise). A
+    /// terminal of one process answers that process's own group.
+    fn job_words(&mut self, fd: i32) -> Result<(u64, u64), Errno> {
+        if !self.is_tty_fd(fd) {
+            return Err(Errno::NoTTY);
+        }
+        let sid = self.getpgid(0, true)?;
+        match self.console.job_words() {
+            Some((held, fg)) if held == sid => Ok((sid, fg)),
+            Some(_) => Err(Errno::NoTTY),
+            None => Ok((sid, self.getpgid(0, false)?)),
+        }
+    }
+
+    /// `tcgetpgrp(3)`.
+    pub fn tcgetpgrp(&mut self, fd: i32) -> Result<u64, Errno> {
+        self.job_words(fd).map(|(_, fg)| fg)
+    }
+
+    /// `tcgetsid(3)`.
+    pub fn tcgetsid(&mut self, fd: i32) -> Result<u64, Errno> {
+        self.job_words(fd).map(|(sid, _)| sid)
+    }
+
+    /// `tcsetpgrp(3)`: the group must be of the caller's session; a
+    /// caller in the background gets `SIGTTOU` (unless it ignores or
+    /// blocks it), as a job-control shell expects.
+    pub fn tcsetpgrp(&mut self, fd: i32, group: i64) -> Result<(), Errno> {
+        if group <= 0 {
+            return Err(Errno::InVal);
+        }
+        let (sid, _) = self.job_words(fd)?;
+        if self.console.job_words().is_none() {
+            // A terminal of one process: its own group only.
+            return if group as u64 == self.getpgid(0, false)? { Ok(()) } else { Err(Errno::Perm) };
+        }
+        match self.getpgid(group, true) {
+            Ok(s) if s == sid => {}
+            _ => return Err(Errno::Perm),
+        }
+        crate::stdio::Tty::job_gate(&mut self.cx(false), crate::signal::SIGTTOU)?;
+        if self.console.set_job_words(sid, group as u64) { Ok(()) } else { Err(Errno::NoTTY) }
     }
 
     /// `ioctl(TIOCGWINSZ)`: the stub window (24x80 — no display

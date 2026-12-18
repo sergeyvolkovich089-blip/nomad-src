@@ -1838,6 +1838,10 @@ pub struct RealTask {
     /// The process's own sleep handle (lazily created — the parked
     /// waitpid's park object; the manager's death watch wakes it).
     wake: Option<CapHandle>,
+    /// The controlling terminal's session (the tranche's
+    /// `ROLE_TERMINAL`): a copy goes to every child and every `execve`
+    /// image but a new session's (ROADMAP Г3).
+    terminal: Option<CapHandle>,
 }
 
 /// The PM client — one session over the manager's doorbell, a scratch
@@ -2066,7 +2070,7 @@ impl RealTask {
         if let Some(door) = door {
             SIGNAL_DOOR.store(door.0, core::sync::atomic::Ordering::Release);
         }
-        RealTask { pid, pm, fs_service, boot_fs: fs_service, pool, door, wake: None }
+        RealTask { pid, pm, fs_service, boot_fs: fs_service, pool, door, wake: None, terminal: None }
     }
 
     /// Switches the FS session cap used for spawning children (or
@@ -2108,17 +2112,44 @@ impl RealTask {
         terminal: Option<(CapHandle, u64)>,
         respawn_pid: Option<u64>,
     ) -> Result<u64, Errno> {
+        // The controlling terminal goes on unless the child starts a
+        // session of its own (it may pass it on in turn: MINT).
+        let minted = terminal.is_none();
+        let terminal = terminal.or_else(|| {
+            let door = self.terminal?;
+            if matches!(req.group, crate::task::SpawnGroup::NewSession) {
+                return None;
+            }
+            match nomad::cap::cap_mint(
+                door,
+                CapKind::Ref,
+                Rights::WRITE.union(Rights::TRANSFER).union(Rights::MINT),
+                0,
+            ) {
+                SysResult::Ok(h) => Some((CapHandle(h), permabi::PM_OP_LAUNCH_TERMINAL)),
+                SysResult::Err(_) => None,
+            }
+        });
         let Some(pm) = self.pm.as_mut() else {
+            if let Some((copy, _)) = terminal {
+                let _ = nomad::cap::cap_destroy(copy);
+            }
             return Err(Errno::NoSys); // no psrv grant: the honest word
         };
         let blob = crate::task::encode_birth_blob_signals(&req.argv, &req.envp, &req.fd_map, &req.signals);
         // The session's handles are its brand's, whatever connection
         // carries them: `fexecve`'s copy of its descriptor's handle is
         // good on this one too, and closes with the launch below.
-        pm.connect_fs()?;
+        let drop_copy = |e: Errno| {
+            if let (true, Some((copy, _))) = (minted, terminal) {
+                let _ = nomad::cap::cap_destroy(copy);
+            }
+            e
+        };
+        pm.connect_fs().map_err(drop_copy)?;
         let image = match req.image {
             Some(h) => h,
-            None => pm.fs_open(&req.module)?,
+            None => pm.fs_open(&req.module).map_err(drop_copy)?,
         };
         // The manifest is the image's fork; a boot pack serves it
         // beside the image instead (`<image>.mf`), which srv-exec
@@ -4623,8 +4654,10 @@ pub mod c {
                 set_errno(Errno::InVal.code());
                 return -1;
             };
+            let pid = st.planes().task.pid;
+            st.planes_mut().task.terminal = Some(CapHandle(entry.handle as usize));
             match crate::terminal::Terminal::open(
-                CapHandle(entry.handle as usize), CapHandle(aspace.handle as usize),
+                CapHandle(entry.handle as usize), CapHandle(aspace.handle as usize), pid,
             ) {
                 Ok(terminal) => st.attach_terminal(alloc::boxed::Box::new(terminal)),
                 Err(e) => {
@@ -6350,6 +6383,39 @@ pub mod c {
                 0
             }
             Err(_) => -1,
+        }
+    }
+
+    /// `tcgetpgrp(3)`, and with `session` set `tcgetsid(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_tcgetpgrp(fd: i32, session: i32) -> i64 {
+        match state() {
+            Ok(mut st) => {
+                let r = if session != 0 { st.tcgetsid(fd) } else { st.tcgetpgrp(fd) };
+                match answer(r) {
+                    Ok(g) => g as i64,
+                    Err(_) => -1,
+                }
+            }
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `tcsetpgrp(3)`.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_tcsetpgrp(fd: i32, group: i64) -> i32 {
+        match state() {
+            Ok(mut st) => match answer(st.tcsetpgrp(fd, group)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
         }
     }
 

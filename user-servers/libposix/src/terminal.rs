@@ -84,6 +84,8 @@ fn key_bytes(event: &TermEvent, vt: &Vt, out: &mut [u8; 8]) -> usize {
 #[cfg(target_os = "none")]
 mod target {
     use super::*;
+    use crate::tty::Termios;
+    use crate::vt::IMAGE_WORDS;
     use crate::{Console, Errno};
     use alloc::collections::VecDeque;
     use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*};
@@ -100,16 +102,50 @@ mod target {
     const PASTE_VA: usize = INPUT_VA + INPUT_LEN;
     const HISTORY_VA: usize = PASTE_VA + TERM_PASTE_BYTES;
     const HISTORY_LEN: usize = PAGE << TERM_HISTORY_ORDER;
+    const STATE_VA: usize = HISTORY_VA + HISTORY_LEN;
+    const STATE_LEN: usize = PAGE << TERM_STATE_ORDER;
     const CELL_CAPACITY: usize = (GRID_LEN - TERM_CELLS_OFFSET) / Cell::LEN;
+    const HIDDEN_CAPACITY: usize = (STATE_LEN - TERM_STATE_CELLS_OFFSET) / Cell::LEN;
+
+    // StateHeader (term.nidl).
+    const S_LOCK: usize = 16;
+    const S_WRITER: usize = 24;
+    const S_FG: usize = 32;
+    const S_SID: usize = 40;
+    const S_FLAGS: usize = 48;
+    const S_TERMIOS_SET: usize = 56;
+    const S_TERMIOS: usize = 64;
+    /// The acquisitions counter (StateHeader.reserved): a waiter tells a
+    /// holder that keeps the lock from one that takes it again and again.
+    const S_TAKEN: usize = 12;
+    // The client area: this library's own layout (the provider never
+    // reads it).
+    const C_EPOCH: usize = TERM_STATE_CLIENT_OFFSET;
+    const C_FOCUSED: usize = C_EPOCH + 4;
+    const C_PENDING_HEAD: usize = C_EPOCH + 8;
+    const C_PENDING_LEN: usize = C_EPOCH + 12;
+    /// The hidden_epoch of the cells at TERM_STATE_CELLS_OFFSET (+1; 0 none).
+    const C_HIDDEN: usize = C_EPOCH + 16;
+    const C_IMAGE: usize = C_EPOCH + 256;
+    const C_PENDING: usize = C_IMAGE + IMAGE_WORDS * 4 + 128;
+    const PENDING_MAX: usize = TERM_PASTE_BYTES;
+    const _: () = assert!(C_PENDING + PENDING_MAX <= TERM_STATE_CELLS_OFFSET);
+    /// A holder keeps the lock for one bounded operation, never across a
+    /// wait or a stop (signals stop a process at its call's border): one
+    /// that keeps it this long without letting go died holding it.
+    const LOCK_LEASE_NS: u64 = 1_000_000_000;
 
     pub struct Terminal {
         door: CapHandle,
         input: Ring,
         vt: Vt,
         features: u64,
+        version: u64,
         epoch: u32,
         focused: bool,
         hung_up: bool,
+        /// Typed bytes not read yet, when the terminal is this process's
+        /// alone (shared: in the state frame).
         pending: VecDeque<u8>,
         rgb_written: usize,
         /// The SET_WAKE lane's receiving end, bound to the process's
@@ -117,6 +153,9 @@ mod target {
         lane: Option<CapHandle>,
         /// The provider answered on the lane: input rings.
         rung: bool,
+        /// This process instance's name in the state frame (lock holder,
+        /// writer); 0 — not shared.
+        token: u64,
     }
 
     fn ok(result: SysResult) -> Result<usize, Errno> {
@@ -141,6 +180,34 @@ mod target {
         unsafe { &*((GRID_VA + offset) as *const AtomicU64) }
     }
 
+    fn state_u32(offset: usize) -> &'static AtomicU32 {
+        // Mapped for the lifetime of a shared Terminal.
+        unsafe { &*((STATE_VA + offset) as *const AtomicU32) }
+    }
+
+    fn state_u64(offset: usize) -> &'static AtomicU64 {
+        unsafe { &*((STATE_VA + offset) as *const AtomicU64) }
+    }
+
+    fn state_u8(offset: usize) -> &'static AtomicU8 {
+        unsafe { &*((STATE_VA + offset) as *const AtomicU8) }
+    }
+
+    fn cell_of(word: u64) -> Cell {
+        Cell { codepoint: word as u32, attr: (word >> 32) as u32 }
+    }
+
+    fn word_of(cell: &Cell) -> u64 {
+        u64::from(cell.codepoint) | (u64::from(cell.attr) << 32)
+    }
+
+    fn now_ns() -> u64 {
+        match (nomad::time::time_now(), nomad::time::time_freq()) {
+            (SysResult::Ok(t), SysResult::Ok(f)) if f > 0 => (t as u128 * 1_000_000_000 / f as u128) as u64,
+            _ => 0,
+        }
+    }
+
     fn recv_frame(
         reply: CapHandle,
         aspace: CapHandle,
@@ -159,48 +226,106 @@ mod target {
         mapped.map(|_| value)
     }
 
+    /// musl's x86-64 `struct termios` as bytes (60 of them).
+    fn termios_bytes(t: &Termios) -> [u8; 60] {
+        let mut b = [0u8; 60];
+        b[0..4].copy_from_slice(&t.c_iflag.to_le_bytes());
+        b[4..8].copy_from_slice(&t.c_oflag.to_le_bytes());
+        b[8..12].copy_from_slice(&t.c_cflag.to_le_bytes());
+        b[12..16].copy_from_slice(&t.c_lflag.to_le_bytes());
+        b[16] = t.c_line;
+        b[17..49].copy_from_slice(&t.c_cc);
+        b[52..56].copy_from_slice(&t.c_ispeed.to_le_bytes());
+        b[56..60].copy_from_slice(&t.c_ospeed.to_le_bytes());
+        b
+    }
+
+    fn termios_of(b: &[u8; 60]) -> Termios {
+        let word = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let mut cc = [0u8; crate::tty::NCCS];
+        cc.copy_from_slice(&b[17..49]);
+        Termios {
+            c_iflag: word(0),
+            c_oflag: word(4),
+            c_cflag: word(8),
+            c_lflag: word(12),
+            c_line: b[16],
+            c_cc: cc,
+            c_ispeed: word(52),
+            c_ospeed: word(56),
+        }
+    }
+
     impl Terminal {
-        pub fn open(door: CapHandle, aspace: CapHandle) -> Result<Self, Errno> {
-            let reply = CapHandle(ok(ipc::ipc_channel_create(8))?);
-            let result = Self::handshake(door, aspace, reply);
-            let _ = ipc::ipc_channel_close(reply, Owned);
-            let _ = cap::cap_destroy_owned(reply);
-            if result.is_err() {
-                for (va, len) in [
-                    (GRID_VA, GRID_LEN),
-                    (INPUT_VA, INPUT_LEN),
-                    (PASTE_VA, TERM_PASTE_BYTES),
-                    (HISTORY_VA, HISTORY_LEN),
-                ] {
-                    let _ = mem::mem_unmap_kind(aspace, Ref, va, len);
+        /// Opens the session `door` names. `pid` makes this process's
+        /// name in a shared session.
+        pub fn open(door: CapHandle, aspace: CapHandle, pid: u64) -> Result<Self, Errno> {
+            let mut last = Err(Errno::Io);
+            // A provider of version 1 answers version 2 with E_VERSION.
+            for version in [TERM_VERSION, 1] {
+                let reply = CapHandle(ok(ipc::ipc_channel_create(8))?);
+                let result = Self::handshake(door, aspace, reply, version, pid);
+                let _ = ipc::ipc_channel_close(reply, Owned);
+                let _ = cap::cap_destroy_owned(reply);
+                if result.is_err() {
+                    for (va, len) in [
+                        (GRID_VA, GRID_LEN),
+                        (INPUT_VA, INPUT_LEN),
+                        (PASTE_VA, TERM_PASTE_BYTES),
+                        (HISTORY_VA, HISTORY_LEN),
+                        (STATE_VA, STATE_LEN),
+                    ] {
+                        let _ = mem::mem_unmap_kind(aspace, Ref, va, len);
+                    }
+                }
+                match result {
+                    Err(Errno::NoSys) => last = Err(Errno::Io),
+                    other => return other,
                 }
             }
-            result
+            last
         }
 
-        fn handshake(door: CapHandle, aspace: CapHandle, reply: CapHandle) -> Result<Self, Errno> {
+        fn handshake(
+            door: CapHandle,
+            aspace: CapHandle,
+            reply: CapHandle,
+            version: u64,
+            pid: u64,
+        ) -> Result<Self, Errno> {
             let sender = CapHandle(ok(cap::cap_mint(
                 reply,
                 Owned,
                 Rights::WRITE.union(Rights::TRANSFER),
                 0,
             ))?);
-            let open = (TERM_OP_OPEN | (TERM_VERSION << 8)) as usize;
+            let open = (TERM_OP_OPEN | (version << 8)) as usize;
             if ok(ipc::ipc_try_send_cap(door, Ref, open, sender, Ref, false)).is_err() {
                 let _ = cap::cap_destroy(sender);
                 return Err(Errno::Io);
             }
-            if ok(ipc::ipc_recv(reply, Owned).0)? != TERM_OK as usize {
-                return Err(Errno::Io);
+            match ok(ipc::ipc_recv(reply, Owned).0)? as u64 {
+                TERM_OK => {}
+                TERM_E_VERSION if version != 1 => return Err(Errno::NoSys),
+                _ => return Err(Errno::Io),
             }
             let rw = Rights::READ.union(Rights::WRITE);
             let geometry = recv_frame(reply, aspace, GRID_VA, rw)?;
-            let features = recv_frame(reply, aspace, INPUT_VA, rw)? as u64;
+            let mut features = recv_frame(reply, aspace, INPUT_VA, rw)? as u64;
             if features & TERM_FEATURE_PASTE != 0 {
                 recv_frame(reply, aspace, PASTE_VA, Rights::READ)?;
             }
             if features & TERM_FEATURE_SCROLLBACK != 0 {
                 recv_frame(reply, aspace, HISTORY_VA, rw)?;
+            }
+            if version == 1 {
+                features &= !TERM_FEATURE_SHARED;
+            }
+            if features & TERM_FEATURE_SHARED != 0 {
+                recv_frame(reply, aspace, STATE_VA, rw)?;
+                if state_u64(0).load(Acquire) != TERM_STATE_MAGIC {
+                    return Err(Errno::Io);
+                }
             }
             let (cols, rows, epoch) = (
                 geometry & 0xffff,
@@ -209,7 +334,7 @@ mod target {
             );
             if !valid_geometry(cols, rows)
                 || grid_u64(0).load(Acquire) != TERM_GRID_MAGIC
-                || u64::from(grid_u32(8).load(Relaxed)) != TERM_VERSION
+                || u64::from(grid_u32(8).load(Relaxed)) != version
             {
                 return Err(Errno::Io);
             }
@@ -219,11 +344,22 @@ mod target {
                 .ring();
             let mut vt = Vt::new(cols, rows);
             vt.set_features(features);
+            let token = if features & TERM_FEATURE_SHARED != 0 {
+                // The pid, and the clock against a pid used again.
+                let stamp = match nomad::time::time_now() {
+                    SysResult::Ok(t) => t as u64,
+                    SysResult::Err(_) => 0,
+                };
+                (pid & 0xffff_ffff) | (stamp << 32) | 1 << 63
+            } else {
+                0
+            };
             let mut terminal = Self {
                 door,
                 input,
                 vt,
                 features,
+                version,
                 epoch,
                 focused: features & TERM_FEATURE_FOCUS == 0,
                 hung_up: false,
@@ -231,10 +367,184 @@ mod target {
                 rgb_written: 0,
                 lane: None,
                 rung: false,
+                token,
             };
-            terminal.publish();
+            if terminal.shared() {
+                terminal.lock();
+                if state_u64(S_WRITER).load(Acquire) == 0 {
+                    // The first opener: its fresh screen is the session's.
+                    state_u32(C_EPOCH).store(epoch, Relaxed);
+                    state_u32(C_FOCUSED).store(u32::from(terminal.focused), Relaxed);
+                    terminal.publish();
+                } else {
+                    terminal.sync_in();
+                }
+                terminal.leave();
+            } else {
+                terminal.publish();
+            }
             terminal.lane = Self::set_wake(door);
             Ok(terminal)
+        }
+
+        fn shared(&self) -> bool {
+            self.token != 0
+        }
+
+        /// Takes the state frame's lock (shared only).
+        fn lock(&mut self) {
+            let lock = state_u64(S_LOCK);
+            let taken = state_u32(S_TAKEN);
+            let mut seen = (0, 0);
+            let mut since = 0;
+            let mut spins = 0u32;
+            loop {
+                let holder = match lock.compare_exchange(0, self.token, Acquire, Relaxed) {
+                    Ok(_) => break,
+                    Err(holder) => holder,
+                };
+                let now = (holder, taken.load(Relaxed));
+                if now != seen {
+                    seen = now;
+                    since = now_ns();
+                } else if now_ns().wrapping_sub(since) > LOCK_LEASE_NS
+                    && lock.compare_exchange(holder, self.token, Acquire, Relaxed).is_ok()
+                {
+                    // The holder died in the middle: whatever it left is
+                    // reloaded and drawn again, and the grid's batch it
+                    // opened is closed.
+                    let generation = grid_u64(32);
+                    let g = generation.load(Relaxed);
+                    if g & 1 != 0 {
+                        generation.store(g.wrapping_add(1), SeqCst);
+                    }
+                    state_u64(S_WRITER).store(1, Relaxed);
+                    break;
+                }
+                spins += 1;
+                if spins < 100 {
+                    core::hint::spin_loop();
+                } else {
+                    let _ = nomad::task::task_yield();
+                }
+            }
+            taken.fetch_add(1, Relaxed);
+        }
+
+        fn unlock(&mut self) {
+            let _ = state_u64(S_LOCK).compare_exchange(self.token, 0, Release, Relaxed);
+        }
+
+        /// Lock and take the session's state (shared); nothing alone.
+        fn enter(&mut self) {
+            if self.shared() {
+                self.lock();
+                self.sync_in();
+            }
+        }
+
+        /// Store the state and unlock (shared); nothing alone.
+        fn leave(&mut self) {
+            if self.shared() {
+                self.sync_out();
+                self.unlock();
+            }
+        }
+
+        /// Another process wrote last: its state becomes ours.
+        fn sync_in(&mut self) {
+            let writer = state_u64(S_WRITER).load(Acquire);
+            if writer == self.token {
+                return;
+            }
+            let mut words = [0u32; IMAGE_WORDS];
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = state_u32(C_IMAGE + 4 * i).load(Relaxed);
+            }
+            let hidden = state_u32(C_HIDDEN).load(Relaxed) != 0;
+            let loaded = self.vt.load_image(
+                &words,
+                CELL_CAPACITY,
+                |i| cell_of(grid_u64(TERM_CELLS_OFFSET + i * Cell::LEN).load(Relaxed)),
+                |i| {
+                    if hidden && i < HIDDEN_CAPACITY {
+                        cell_of(state_u64(TERM_STATE_CELLS_OFFSET + i * Cell::LEN).load(Relaxed))
+                    } else {
+                        Cell { codepoint: 0, attr: crate::vt::ATTR_PLAIN }
+                    }
+                },
+                |i| grid_u32(192 + i * 4).load(Relaxed),
+            );
+            if loaded.is_some() {
+                self.rgb_written = self.vt.rgb().len();
+                self.epoch = state_u32(C_EPOCH).load(Relaxed);
+                self.focused = state_u32(C_FOCUSED).load(Relaxed) != 0;
+            }
+            if writer == 1 || loaded.is_none() {
+                // Left by a holder that died, or never saved: draw it all.
+                self.vt.touch_all();
+            }
+        }
+
+        fn sync_out(&mut self) {
+            let mut words = [0u32; IMAGE_WORDS];
+            self.vt.save_image(&mut words);
+            for (i, &w) in words.iter().enumerate() {
+                state_u32(C_IMAGE + 4 * i).store(w, Relaxed);
+            }
+            if let Some((epoch, cells)) = self.vt.hidden() {
+                let mark = epoch.wrapping_add(1).max(1);
+                if state_u32(C_HIDDEN).load(Relaxed) != mark && cells.len() <= HIDDEN_CAPACITY {
+                    for (i, cell) in cells.iter().enumerate() {
+                        state_u64(TERM_STATE_CELLS_OFFSET + i * Cell::LEN).store(word_of(cell), Relaxed);
+                    }
+                    state_u32(C_HIDDEN).store(mark, Relaxed);
+                }
+            }
+            state_u32(C_EPOCH).store(self.epoch, Relaxed);
+            state_u32(C_FOCUSED).store(u32::from(self.focused), Relaxed);
+            state_u64(S_WRITER).store(self.token, Release);
+        }
+
+        fn pending_len(&self) -> usize {
+            if self.shared() {
+                (state_u32(C_PENDING_LEN).load(Relaxed) as usize).min(PENDING_MAX)
+            } else {
+                self.pending.len()
+            }
+        }
+
+        fn push_pending(&mut self, bytes: &[u8]) {
+            if !self.shared() {
+                self.pending.extend(bytes);
+                return;
+            }
+            let head = state_u32(C_PENDING_HEAD).load(Relaxed) as usize % PENDING_MAX;
+            let mut len = self.pending_len();
+            for &b in bytes.iter().take(PENDING_MAX - len) {
+                state_u8(C_PENDING + (head + len) % PENDING_MAX).store(b, Relaxed);
+                len += 1;
+            }
+            state_u32(C_PENDING_LEN).store(len as u32, Relaxed);
+        }
+
+        fn take_pending(&mut self, buf: &mut [u8]) -> usize {
+            if !self.shared() {
+                let n = buf.len().min(self.pending.len());
+                for (dst, src) in buf.iter_mut().zip(self.pending.drain(..n)) {
+                    *dst = src;
+                }
+                return n;
+            }
+            let head = state_u32(C_PENDING_HEAD).load(Relaxed) as usize % PENDING_MAX;
+            let len = self.pending_len();
+            let n = buf.len().min(len);
+            for (i, dst) in buf[..n].iter_mut().enumerate() {
+                *dst = state_u8(C_PENDING + (head + i) % PENDING_MAX).load(Relaxed);
+            }
+            state_u32(C_PENDING_HEAD).store(((head + n) % PENDING_MAX) as u32, Relaxed);
+            state_u32(C_PENDING_LEN).store((len - n) as u32, Relaxed);
+            n
         }
 
         /// Gives the provider a lane to ring. `None` — no lane: the
@@ -288,8 +598,7 @@ mod target {
                 }
                 for (col, cell) in self.vt.row(row).iter().enumerate() {
                     let index = row * self.vt.cols() + col;
-                    let word = u64::from(cell.codepoint) | (u64::from(cell.attr) << 32);
-                    grid_u64(TERM_CELLS_OFFSET + index * Cell::LEN).store(word, Relaxed);
+                    grid_u64(TERM_CELLS_OFFSET + index * Cell::LEN).store(word_of(cell), Relaxed);
                 }
             }
             let (x, y, visible) = self.vt.cursor();
@@ -320,9 +629,8 @@ mod target {
                 for (i, cell) in history.into_iter().enumerate() {
                     let row = first.wrapping_add((i / cols) as u32) as usize & (rows - 1);
                     let offset = (row * cols + i % cols) * Cell::LEN;
-                    let word = u64::from(cell.codepoint) | (u64::from(cell.attr) << 32);
                     // HISTORY_VA was mapped writable when this feature was negotiated.
-                    unsafe { &*((HISTORY_VA + offset) as *const AtomicU64) }.store(word, Relaxed);
+                    unsafe { &*((HISTORY_VA + offset) as *const AtomicU64) }.store(word_of(&cell), Relaxed);
                 }
             }
             grid_u32(164).store(scrolled, Relaxed);
@@ -361,7 +669,7 @@ mod target {
             let mut raw = [0; TermEvent::LEN];
             // Bound work per read and avoid collecting unbounded pending input.
             for _ in 0..INPUT_LEN / TermEvent::LEN {
-                if self.pending.len() >= TERM_PASTE_BYTES {
+                if self.pending_len() >= TERM_PASTE_BYTES - 8 {
                     break;
                 }
                 if self.input.read_into(&mut raw).map_err(|_| Errno::Io)? != raw.len() {
@@ -385,11 +693,11 @@ mod target {
                     TERM_EVENT_KEY if self.focused => {
                         let mut bytes = [0; 8];
                         let len = key_bytes(&event, &self.vt, &mut bytes);
-                        self.pending.extend(&bytes[..len]);
+                        self.push_pending(&bytes[..len]);
                     }
                     TERM_EVENT_TEXT if self.focused => {
                         if let Some(ch) = char::from_u32(event.codepoint) {
-                            self.pending.extend(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                            self.push_pending(ch.encode_utf8(&mut [0; 4]).as_bytes());
                         }
                     }
                     TERM_EVENT_PASTE if self.features & TERM_FEATURE_PASTE != 0 => {
@@ -403,7 +711,8 @@ mod target {
                                 core::slice::from_raw_parts((PASTE_VA + offset) as *const u8, len)
                             };
                             if core::str::from_utf8(bytes).is_ok() {
-                                self.pending.extend(bytes);
+                                let bytes = alloc::vec::Vec::from(bytes);
+                                self.push_pending(&bytes);
                             }
                         }
                         grid_u32(168).store(event.usage, Release);
@@ -411,35 +720,46 @@ mod target {
                     _ => {}
                 }
             }
-            self.hung_up |= self.input.is_closed();
+            self.hung_up |= self.input.is_closed()
+                || (self.shared() && state_u64(S_FLAGS).load(Acquire) & TERM_STATE_HANGUP != 0);
             Ok(())
         }
-    }
 
-    impl Console for Terminal {
-        fn write(&mut self, data: &[u8]) -> Result<usize, Errno> {
+        fn write_locked(&mut self, data: &[u8]) -> Result<usize, Errno> {
             self.events()?;
             if self.hung_up {
                 return Err(Errno::Io);
             }
             self.vt.feed(data);
-            let room = TERM_PASTE_BYTES.saturating_sub(self.pending.len());
-            self.pending
-                .extend(self.vt.take_responses().into_iter().take(room));
+            let responses = self.vt.take_responses();
+            self.push_pending(&responses);
             self.publish();
             Ok(data.len())
         }
 
-        fn read(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
+        fn read_locked(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
             self.events()?;
-            let n = buf.len().min(self.pending.len());
+            let n = self.take_pending(buf);
             if n == 0 && !self.hung_up {
                 return Err(Errno::Again);
             }
-            for (dst, src) in buf.iter_mut().zip(self.pending.drain(..n)) {
-                *dst = src;
-            }
             Ok(n)
+        }
+    }
+
+    impl Console for Terminal {
+        fn write(&mut self, data: &[u8]) -> Result<usize, Errno> {
+            self.enter();
+            let result = self.write_locked(data);
+            self.leave();
+            result
+        }
+
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
+            self.enter();
+            let result = self.read_locked(buf);
+            self.leave();
+            result
         }
 
         fn is_tty(&self) -> bool {
@@ -447,8 +767,11 @@ mod target {
         }
 
         fn winsize(&mut self) -> Option<(u16, u16)> {
+            self.enter();
             let _ = self.events();
-            Some((self.vt.cols() as u16, self.vt.rows() as u16))
+            let size = (self.vt.cols() as u16, self.vt.rows() as u16);
+            self.leave();
+            Some(size)
         }
 
         fn framed(&self) -> bool {
@@ -459,11 +782,66 @@ mod target {
             self.drain_lane();
             self.rung && !self.hung_up
         }
+
+        fn shared_termios(&mut self) -> Option<Option<Termios>> {
+            if !self.shared() {
+                return None;
+            }
+            self.lock();
+            let set = state_u32(S_TERMIOS_SET).load(Relaxed) != 0;
+            let mut b = [0u8; 60];
+            for (i, byte) in b.iter_mut().enumerate() {
+                *byte = state_u8(S_TERMIOS + i).load(Relaxed);
+            }
+            self.unlock();
+            Some(set.then(|| termios_of(&b)))
+        }
+
+        fn set_shared_termios(&mut self, t: &Termios) {
+            if !self.shared() {
+                return;
+            }
+            self.lock();
+            for (i, &byte) in termios_bytes(t).iter().enumerate() {
+                state_u8(S_TERMIOS + i).store(byte, Relaxed);
+            }
+            state_u32(S_TERMIOS_SET).store(1, Release);
+            self.unlock();
+        }
+
+        fn job_words(&mut self) -> Option<(u64, u64)> {
+            self.shared()
+                .then(|| (state_u64(S_SID).load(Acquire), state_u64(S_FG).load(Acquire)))
+        }
+
+        fn set_job_words(&mut self, sid: u64, fg: u64) -> bool {
+            if !self.shared() {
+                return false;
+            }
+            self.lock();
+            let held = state_u64(S_SID).load(Relaxed);
+            let ok = held == 0 || held == sid;
+            if ok {
+                state_u64(S_SID).store(sid, Relaxed);
+                state_u64(S_FG).store(fg, Release);
+            }
+            self.unlock();
+            ok
+        }
+
+        fn hung_up(&mut self) -> bool {
+            self.hung_up
+                || self.input.is_closed()
+                || (self.shared() && state_u64(S_FLAGS).load(Acquire) & TERM_STATE_HANGUP != 0)
+        }
     }
 
     impl Drop for Terminal {
         fn drop(&mut self) {
-            let _ = ipc::ipc_try_send(self.door, Ref, TERM_OP_CLOSE as usize);
+            // A shared session outlives any one of its processes.
+            if self.version == 1 {
+                let _ = ipc::ipc_try_send(self.door, Ref, TERM_OP_CLOSE as usize);
+            }
             if let Some(lane) = self.lane.take() {
                 let _ = ipc::ipc_channel_close(lane, Owned);
                 let _ = cap::cap_destroy_owned(lane);
