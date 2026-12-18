@@ -339,11 +339,10 @@ impl PtyCore {
         }
         if master {
             if let Some((tx, rx)) = self.master.borrow_mut().take() {
-                // The last master anywhere: the line hangs up.
-                let last = tx.last_writer();
-                let _ = tx.close(cx);
-                let _ = rx.close(cx);
-                if last {
+                // The last master anywhere: the line hangs up. SIGHUP
+                // goes first, the end of input after it (as Linux: the
+                // slave's reader sees the signal pending before its EOF).
+                if tx.last_writer() {
                     self.u32(P_FLAGS).fetch_or(F_HANGUP, AcqRel);
                     let (_, fg) = self.job_words();
                     if fg != 0 {
@@ -351,6 +350,8 @@ impl PtyCore {
                         let _ = cx.planes.task().signal_group(fg, crate::signal::SIGCONT);
                     }
                 }
+                let _ = tx.close(cx);
+                let _ = rx.close(cx);
             }
         } else if let Some((rx, tx)) = self.slave.borrow_mut().take() {
             let _ = rx.close(cx);
