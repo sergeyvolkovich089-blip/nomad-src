@@ -813,14 +813,21 @@ pub fn launch<S: LaunchSeam>(
         } else {
             (*conveyed, word_brand(word))
         };
+        match seam.endpoint_grant(app_proc, grant_cap, brand) {
+            Ok(_) => {}
+            // The service's server ended for good and srv-init took its
+            // door back (a console without a NIC: srv-net exits): the
+            // service is absent, as if the manager never had it.
+            Err(e) if e == u64::from(nomad::abi::code::CAP_NOT_FOUND) && word != permabi::SERVICE_FS => continue,
+            Err(e) => {
+                rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
+                return Err((permabi::PM_E_RESOURCES, e));
+            }
+        }
         if (word == permabi::SERVICE_FS && app_fs_session != 0)
             || fork_service(auth, word, pid) == Some((grant_cap, brand))
         {
             fork_grants |= permabi::service_right(word).unwrap_or(0);
-        }
-        if let Err(e) = seam.endpoint_grant(app_proc, grant_cap, brand) {
-            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
-            return Err((permabi::PM_E_RESOURCES, e));
         }
     }
     if permabi::console_launch(req.opcode) {
@@ -948,7 +955,7 @@ pub fn launch<S: LaunchSeam>(
 /// word (the dictionary's identity — the downstream server's
 /// per-brand table keys on it; the app and its session share the
 /// row, which is the UPM inheritance shape).
-fn word_brand(word: &str) -> u64 {
+pub(crate) fn word_brand(word: &str) -> u64 {
     match word {
         permabi::SERVICE_FS => u32::from_le_bytes(*b"fses") as u64,
         permabi::SERVICE_NET => u32::from_le_bytes(*b"nete") as u64,

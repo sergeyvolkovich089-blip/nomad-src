@@ -1803,6 +1803,10 @@ mod tests {
             if self.fail_step == Some("grant") || (self.fail_step == Some("late_grant") && !self.cloned_from.is_empty()) {
                 return Err(77);
             }
+            // "gone_timer": the timer server ended and its door was revoked.
+            if self.fail_step == Some("gone_timer") && _brand == crate::launch::word_brand("timer") {
+                return Err(u64::from(nomad::abi::code::CAP_NOT_FOUND));
+            }
             let cap = self.next_cap;
             self.next_cap += 1;
             Ok(cap)
@@ -2848,6 +2852,24 @@ mod tests {
         assert_ne!(serve(&mut perm, &mut seam, Request { caps, ..launch_req() }, pid).status, PM_OK);
         assert_eq!(seam.cloned_from, [0x40], "refused past the clone");
         assert_eq!(seam.lock_moves.len(), 1, "a refused execve keeps the old image's locks");
+    }
+
+    /// A service whose server ended for good (srv-init revoked its door)
+    /// is absent: the launch goes on without it. A failing grant of any
+    /// other kind still refuses the launch.
+    #[test]
+    fn a_revoked_service_door_is_an_absent_service() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files.push((9, signed_sidecar(MANIFEST, b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        seam.fail_step = Some("gone_timer");
+        assert_eq!(serve(&mut perm, &mut seam, launch_req(), 0xAA).status, PM_OK);
+        seam.fail_step = Some("grant");
+        assert_ne!(serve(&mut perm, &mut seam, launch_req(), 0xAA).status, PM_OK);
     }
 
     #[test]
