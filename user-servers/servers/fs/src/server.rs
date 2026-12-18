@@ -418,6 +418,8 @@ pub struct Vfs {
     /// after the first (see `readdir`). One entry: listings are walked
     /// page after page by one client at a time in practice.
     listing: core::cell::RefCell<Option<(ListingKey, Vec<Entry>)>>,
+    /// The advisory locks (v12), keyed by node, owned by session brand.
+    locks: crate::locks::LockTable,
 }
 
 /// What a cached listing is valid for.
@@ -573,6 +575,7 @@ impl Vfs {
             root_volume: None,
             pivot: None,
             listing: core::cell::RefCell::new(None),
+            locks: crate::locks::LockTable::new(),
         }
     }
 
@@ -943,6 +946,7 @@ impl Vfs {
             self.handle_spent = self.handle_spent.saturating_sub(before - session.charge);
         }
         self.open_refs.retain(|&(index, _), _| index != backend);
+        self.locks.drop_backend(backend);
         self.watches.retain(|_, watch| watch.backend != backend);
         self.backends[backend] = Box::new(crate::constfs::ConstFs::new(&[]));
         self.vacant_media_backends.push(backend);
@@ -1330,6 +1334,7 @@ impl Vfs {
             self.unref_node(fid.backend, fid.node);
         }
         self.watches.retain(|&(b, _), _| b != brand);
+        self.locks.drop_owner(brand);
         true
     }
 
@@ -1343,6 +1348,7 @@ impl Vfs {
             self.unref_node(fid.backend, fid.node);
         }
         self.watches.retain(|&(owner, _), _| owner != brand);
+        self.locks.drop_owner(brand);
         let _ = self.mint_root(brand);
     }
 
@@ -1496,6 +1502,7 @@ impl Vfs {
         };
         if last {
             self.open_refs.remove(&(backend, node));
+            self.locks.drop_node((backend, node));
             if let Some(b) = self.backends.get_mut(backend) {
                 b.release(node);
             }
@@ -2561,6 +2568,84 @@ impl Vfs {
     /// charged to `target`. No authority is widened: the node, the
     /// generation and the clone's rights mask are what the source
     /// already holds. The number taken in `target` refuses `BUSY`.
+    /// `LOCK` (v12): the advisory lock word on the handle's node. A
+    /// shared lock needs the session's read right, an exclusive one its
+    /// write right. GET answers the first other owner's lock in the way
+    /// (`kind` = [`fs::FS_LOCK_UNLOCK`]: none).
+    pub fn lock(&mut self, brand: u64, handle: u64, rec: &fs::LockRec) -> Result<fs::LockRec, u64> {
+        use crate::locks::LockRefusal;
+        let fid = self.fid(brand, handle)?;
+        let key = (fid.backend, fid.node);
+        let rights = self.session(brand)?.rights;
+        if rec.owner_kind != fs::FS_LOCK_OWNER_SESSION || rec.start > rec.end {
+            return Err(FS_E_BAD_PATH);
+        }
+        let kind = match rec.kind {
+            fs::FS_LOCK_SHARED => Some(false),
+            fs::FS_LOCK_EXCLUSIVE => Some(true),
+            fs::FS_LOCK_UNLOCK => None,
+            _ => return Err(FS_E_BAD_PATH),
+        };
+        // GET grants nothing: only taking a lock needs the right.
+        let needed = match kind {
+            Some(true) if rec.cmd == fs::FS_LOCK_SET => R_WRITE,
+            Some(false) if rec.cmd == fs::FS_LOCK_SET => R_READ,
+            _ => 0,
+        };
+        if rights & needed != needed {
+            return Err(FS_E_PERM);
+        }
+        let refusal = |r| match r {
+            LockRefusal::Conflict => fs::FS_E_LOCKED,
+            LockRefusal::Full => fs::FS_E_NOLCK,
+        };
+        let mut out = *rec;
+        match rec.cmd {
+            fs::FS_LOCK_SET => {
+                self.locks.set(key, brand, rec.pid, rec.start, rec.end, kind).map_err(refusal)?;
+            }
+            fs::FS_LOCK_GET => {
+                let Some(exclusive) = kind else { return Err(FS_E_BAD_PATH) };
+                match self.locks.conflict(key, brand, rec.start, rec.end, exclusive) {
+                    Some(l) => {
+                        out.kind = if l.exclusive { fs::FS_LOCK_EXCLUSIVE } else { fs::FS_LOCK_SHARED };
+                        out.start = l.start;
+                        out.end = l.end;
+                        out.pid = l.pid;
+                    }
+                    None => out.kind = fs::FS_LOCK_UNLOCK,
+                }
+            }
+            fs::FS_LOCK_UNLOCK_ALL => {
+                self.locks.unlock_all(key, brand);
+                out.pid = self.locks.held_by(brand) as u64;
+            }
+            _ => return Err(FS_E_BAD_PATH),
+        }
+        Ok(out)
+    }
+
+    /// `LOCK_MOVE` (v12): the caller's locks become `target`'s, a
+    /// session cloned from the caller (an `execve`'s new session) — on
+    /// the nodes `target` holds a handle of only (the files GIVE handed
+    /// on). The rest were the old image's close-on-exec files: POSIX
+    /// drops them with the exec, and they end with the old session.
+    pub fn lock_move(&mut self, source: u64, target: u64) -> Result<(), u64> {
+        let session = self.session(target)?;
+        if session.cloned_from != Some(source) {
+            return Err(FS_E_PERM);
+        }
+        let held: alloc::collections::BTreeSet<(usize, NodeId)> =
+            session.fids.values().map(|f| (f.backend, f.node)).collect();
+        self.locks.move_owner(source, target, |key| held.contains(&key));
+        Ok(())
+    }
+
+    /// The lock table (tests).
+    pub fn locks(&self) -> &crate::locks::LockTable {
+        &self.locks
+    }
+
     pub fn give(&mut self, source: u64, handle: u64, target: u64) -> Result<(), u64> {
         if self.session(target)?.cloned_from != Some(source) {
             return Err(FS_E_PERM);

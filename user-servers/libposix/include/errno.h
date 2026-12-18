@@ -22,4 +22,7 @@
 #ifndef EDEADLK
 #define EDEADLK 35
 #endif
+#ifndef ENOLCK
+#define ENOLCK 37
+#endif
 #endif

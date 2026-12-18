@@ -85,6 +85,7 @@ pub mod hadris_backend;
 pub mod heap;
 pub mod hlfs_backend;
 pub mod lanes;
+pub mod locks;
 pub mod media;
 pub mod mounts;
 pub mod namespace;

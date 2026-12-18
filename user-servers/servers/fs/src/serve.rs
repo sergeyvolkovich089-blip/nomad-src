@@ -609,6 +609,11 @@ impl<K: KernelSeam> FsServer<K> {
                 Ok(()) => Reply::ok(req.tag, 0, 0),
                 Err(e) => Reply::err(req.tag, e),
             },
+            fs::FS_OP_LOCK => self.op_lock(req.tag, brand, req.handle, req.frame_cap),
+            fs::FS_OP_LOCK_MOVE => match self.vfs.lock_move(brand, req.offset) {
+                Ok(()) => Reply::ok(req.tag, 0, 0),
+                Err(e) => Reply::err(req.tag, e),
+            },
             fs::FS_OP_SESSION_LIMITS => match self.vfs.session_limits(brand) {
                 Ok((quota, held)) => Reply::ok(req.tag, u64::from(quota), held as u64),
                 Err(e) => Reply::err(req.tag, e),
@@ -1436,6 +1441,27 @@ impl<K: KernelSeam> FsServer<K> {
             Ok(()) => Reply::ok(tag, 0, 0),
             Err(e) => Reply::err(tag, e),
         }
+    }
+
+    /// `LOCK` (v12): one [`fs::LockRec`] in the frame, the answer back
+    /// into it.
+    fn op_lock(&mut self, tag: u64, brand: u64, handle: u64, frame: u64) -> Reply {
+        let mut view = match self.kernel.map_frame(frame, true) {
+            Ok(view) => view,
+            Err(_) => return Reply::err(tag, FS_E_IO),
+        };
+        let reply = match fs::LockRec::decode(view.bytes()) {
+            None => Reply::err(tag, FS_E_BAD_PATH),
+            Some(rec) => match self.vfs.lock(brand, handle, &rec) {
+                Ok(out) => {
+                    out.encode_into(view.bytes_mut());
+                    Reply::ok(tag, 0, 0)
+                }
+                Err(e) => Reply::err(tag, e),
+            },
+        };
+        let _ = self.kernel.unmap(&view);
+        reply
     }
 
     /// `XGET`: the name in the request frame, the value out the reply
@@ -2868,6 +2894,65 @@ mod tests {
         assert_eq!(srv.vfs.read(child, handle, 0, &mut buf).unwrap(), n);
         let fresh = open_inline(&mut srv, child, "/boot/note.txt").result0;
         assert!(fresh > handle);
+    }
+
+    #[test]
+    fn advisory_locks_are_the_sessions_and_keyed_by_node() {
+        let mut srv = world();
+        let caps = [VOID_CAP; 4];
+        let rec = |cmd, kind, start, end, pid| fs::LockRec { cmd, kind, owner_kind: 0, start, end, pid };
+        let (set, get, all) = (fs::FS_LOCK_SET, fs::FS_LOCK_GET, fs::FS_LOCK_UNLOCK_ALL);
+        let (rd, wr, un) = (fs::FS_LOCK_SHARED, fs::FS_LOCK_EXCLUSIVE, fs::FS_LOCK_UNLOCK);
+        let mine = open_inline(&mut srv, 7, "/boot/note.txt").result0;
+        let other = call(&mut srv, 7, [fs::FS_OP_CLONE_SESSION, 1, 0, 0], caps).result0;
+        let theirs = open_inline(&mut srv, other, "/boot/note.txt").result0;
+        srv.vfs.lock(7, mine, &rec(set, wr, 0, 99, 10)).unwrap();
+        // Another session, another handle number, the same node.
+        assert_eq!(srv.vfs.lock(other, theirs, &rec(set, rd, 50, 50, 20)), Err(fs::FS_E_LOCKED));
+        let seen = srv.vfs.lock(other, theirs, &rec(get, rd, 50, 50, 20)).unwrap();
+        assert_eq!((seen.kind, seen.start, seen.end, seen.pid), (wr, 0, 99, 10));
+        srv.vfs.lock(other, theirs, &rec(set, rd, 100, u64::MAX, 20)).unwrap();
+        assert_eq!(srv.vfs.lock(7, mine, &rec(get, rd, 0, 99, 10)).unwrap().kind, un, "its own never conflicts");
+        // A close keeps the session's locks; UNLOCK_ALL drops them.
+        let second = open_inline(&mut srv, 7, "/boot/note.txt").result0;
+        srv.vfs.close(7, second).unwrap();
+        assert_eq!(srv.vfs.locks().len(), 2);
+        assert_eq!(srv.vfs.lock(7, mine, &rec(all, un, 0, 0, 10)).unwrap().pid, 0, "none left anywhere");
+        srv.vfs.lock(other, theirs, &rec(set, wr, 0, 99, 20)).unwrap();
+        // A clone starts with none; LOCK_MOVE hands it those on the files
+        // it was given (execve), from its source only. A lock on a file
+        // not given (a close-on-exec one) stays and ends with the source.
+        srv.vfs.seed("/boot/side.txt", b"side", 0).unwrap();
+        let side = open_inline(&mut srv, other, "/boot/side.txt");
+        assert_eq!(side.status, fs::FS_OK);
+        let side = side.result0;
+        srv.vfs.lock(other, side, &rec(set, wr, 0, 0, 20)).unwrap();
+        let next = call(&mut srv, other, [fs::FS_OP_CLONE_SESSION, 2, 0, 0], caps).result0;
+        assert_eq!(srv.vfs.lock_move(7, next), Err(fs::FS_E_PERM));
+        assert_eq!(call(&mut srv, other, [fs::FS_OP_GIVE, 6, theirs, next], caps).status, fs::FS_OK);
+        assert_eq!(call(&mut srv, other, [fs::FS_OP_LOCK_MOVE, 3, 0, next], caps).status, fs::FS_OK);
+        assert_eq!(call(&mut srv, other, [fs::FS_OP_END_SESSION, 4, 0, 0], caps).status, fs::FS_OK);
+        assert_eq!(srv.vfs.lock(7, mine, &rec(set, rd, 0, 0, 10)), Err(fs::FS_E_LOCKED), "moved, not dropped");
+        assert_eq!(srv.vfs.locks().len(), 2, "the lock on the file not given ended with its session");
+        // The session's end drops them; so does the node's last close.
+        assert_eq!(call(&mut srv, next, [fs::FS_OP_END_SESSION, 5, 0, 0], caps).status, fs::FS_OK);
+        srv.vfs.lock(7, mine, &rec(set, wr, 0, u64::MAX, 10)).unwrap();
+        srv.vfs.close(7, mine).unwrap();
+        assert!(srv.vfs.locks().is_empty());
+        // Words outside the record's grammar refuse.
+        let h = open_inline(&mut srv, 7, "/boot/note.txt").result0;
+        assert_eq!(srv.vfs.lock(7, h, &rec(set, 9, 0, 0, 10)), Err(fs::FS_E_BAD_PATH));
+        assert_eq!(srv.vfs.lock(7, h, &rec(set, wr, 5, 4, 10)), Err(fs::FS_E_BAD_PATH));
+        assert_eq!(srv.vfs.lock(7, h, &fs::LockRec { owner_kind: 1, ..rec(set, wr, 0, 0, 10) }), Err(fs::FS_E_BAD_PATH));
+        // A read-only session takes shared locks and asks GET of any
+        // kind; an exclusive lock needs the write right.
+        let ro = call(&mut srv, 7, [fs::FS_OP_CLONE_READ_SESSION, 7, 0, 0], caps);
+        assert_eq!(ro.status, fs::FS_OK);
+        let ro = ro.result0;
+        let rh = open_inline(&mut srv, ro, "/boot/note.txt").result0;
+        assert_eq!(srv.vfs.lock(ro, rh, &rec(set, wr, 0, 0, 30)), Err(fs::FS_E_PERM));
+        assert_eq!(srv.vfs.lock(ro, rh, &rec(get, wr, 0, 0, 30)).map(|r| r.kind), Ok(un));
+        srv.vfs.lock(ro, rh, &rec(set, rd, 0, 0, 30)).unwrap();
     }
 
     #[test]

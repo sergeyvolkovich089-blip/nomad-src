@@ -924,6 +924,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             // net app's respawn keeps them instead (KEEP).
             limits.socks = attrs.socks;
             limits.nsocks = attrs.nsocks;
+            limits.move_locks = displace.is_some();
             if let Some(pid) = displace {
                 let old = state.registry.by_pid(pid);
                 limits.keep_socks = old.is_some_and(|o| net_app(state.authority.net_door, &o));
@@ -1642,6 +1643,7 @@ mod tests {
         cloned_from: Vec<u64>,
         /// `fs_give` calls: (source, target brand, handles).
         gives: Vec<(u64, u64, Vec<u64>)>,
+        lock_moves: Vec<(u64, u64)>,
         give_refusal: Option<u64>,
         /// `net_word` calls: (door, op, a0, a1).
         nets: Vec<(u64, u64, u64, u64)>,
@@ -1683,6 +1685,7 @@ mod tests {
                 fs_clone: None,
                 cloned_from: Vec::new(),
                 gives: Vec::new(),
+                lock_moves: Vec::new(),
                 nets: Vec::new(),
                 memfd_frames: Vec::new(),
                 memfd_maps: Vec::new(),
@@ -1743,6 +1746,9 @@ mod tests {
                 _ => Ok(()),
             }
         }
+        fn fs_lock_move(&mut self, source: u64, target: u64) {
+            self.lock_moves.push((source, target));
+        }
         fn fs_give(&mut self, source: u64, target: u64, handles: &[u64]) -> Result<(), u64> {
             if let Some(e) = self.give_refusal {
                 return Err(e);
@@ -1793,7 +1799,8 @@ mod tests {
             _brand: u64,
         ) -> Result<u64, u64> {
             self.log.push("grant");
-            if self.fail_step == Some("grant") {
+            // "late_grant": the grants refuse once a session was cloned.
+            if self.fail_step == Some("grant") || (self.fail_step == Some("late_grant") && !self.cloned_from.is_empty()) {
                 return Err(77);
             }
             let cap = self.next_cap;
@@ -2818,8 +2825,10 @@ mod tests {
         let mut seam = FakeSeam::new();
         seam.files.push((9, signed_sidecar(net_app, b"image bytes")));
         seam.images.push((7, image_digest(b"image bytes")));
+        seam.fs_clone = Some(0x820);
         let caps = [0x40, 0x51, permabi::VOID_CAP, permabi::VOID_CAP];
         let pid = serve(&mut perm, &mut seam, Request { caps, ..launch_req() }, 0xAA).word0;
+        assert!(seam.lock_moves.is_empty(), "a launch starts with no locks");
         let pass = Request { opcode: permabi::PM_OP_SOCK_PASS, arg: 5, arg2: 0, caps: [VOID_CAP; 4], ..launch_req() };
         assert_eq!(serve(&mut perm, &mut seam, pass, pid).status, PM_OK);
         let arm = Request { opcode: PM_OP_RESPAWN, tag: 3, arg: pid, arg2: 0, caps: [VOID_CAP; 4] };
@@ -2829,6 +2838,16 @@ mod tests {
         assert_eq!((reply.status, reply.word0), (PM_OK, pid));
         let keep = netsockabi::NS_OP_KEEP;
         assert_eq!(seam.nets, [(0x66, keep, pid, 5), (0x66, keep, pid, 0)]);
+        // FS v12: the old session's advisory locks move to the new one.
+        assert_eq!(seam.lock_moves, [(0x40, 0x821)]);
+        // A respawn refused after its session was cloned moves none: the
+        // old image runs on with them.
+        assert_eq!(serve(&mut perm, &mut seam, arm, pid).status, PM_OK);
+        seam.fail_step = Some("late_grant");
+        seam.cloned_from.clear();
+        assert_ne!(serve(&mut perm, &mut seam, Request { caps, ..launch_req() }, pid).status, PM_OK);
+        assert_eq!(seam.cloned_from, [0x40], "refused past the clone");
+        assert_eq!(seam.lock_moves.len(), 1, "a refused execve keeps the old image's locks");
     }
 
     #[test]

@@ -177,6 +177,11 @@ pub trait Vfs {
         Err(VfsError::Fs(fs::FS_E_UNSUPPORTED))
     }
 
+    /// `LOCK` (FS v12): the advisory lock word; GET's answer comes back.
+    fn lock(&mut self, _handle: u64, _rec: &fs::LockRec) -> Result<fs::LockRec, VfsError> {
+        Err(VfsError::Fs(fs::FS_E_UNSUPPORTED))
+    }
+
     fn dup(&mut self, handle: u64) -> Result<u64, VfsError>;
 
     /// `STAT`: the handle's own record.

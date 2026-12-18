@@ -303,6 +303,74 @@ pub const FS_OP_OFD_FLAGS: u64 = 204;
 /// to it. How srv-exec hands a launched child the files its
 /// descriptors name, before the child runs.
 pub const FS_OP_GIVE: u64 = 205;
+/// `LOCK` (v12): an advisory byte-range lock on the handle's node. The
+/// request frame holds one [`LockRec`]; `GET` writes the answer back
+/// into it. Locks belong to the session (POSIX `fcntl` record locks:
+/// the process); they never ride a CLOSE, only `UNLOCK_ALL`, the
+/// session's end, or the node's last open reference.
+pub const FS_OP_LOCK: u64 = 206;
+/// `LOCK_MOVE` (v12): the caller's locks become the session's whose
+/// brand is `offset` (one cloned from the caller): an `execve` keeps
+/// its locks across the new session.
+pub const FS_OP_LOCK_MOVE: u64 = 207;
+
+/// [`LockRec::cmd`]: take, change or drop the range.
+pub const FS_LOCK_SET: u32 = 1;
+/// [`LockRec::cmd`]: the first other owner's lock that would refuse the
+/// range (`kind` = [`FS_LOCK_UNLOCK`] — none).
+pub const FS_LOCK_GET: u32 = 2;
+/// [`LockRec::cmd`]: drop every lock of the caller's on the node. The
+/// answer's `pid` word is the number of locks the session still holds
+/// on any node (`0`: a client may stop sending this word at closes).
+pub const FS_LOCK_UNLOCK_ALL: u32 = 3;
+/// [`LockRec::kind`]: shared (POSIX `F_RDLCK`).
+pub const FS_LOCK_SHARED: u32 = 0;
+/// [`LockRec::kind`]: exclusive (POSIX `F_WRLCK`).
+pub const FS_LOCK_EXCLUSIVE: u32 = 1;
+/// [`LockRec::kind`]: none (POSIX `F_UNLCK`).
+pub const FS_LOCK_UNLOCK: u32 = 2;
+/// [`LockRec::owner_kind`]: the session (POSIX `fcntl` record locks).
+/// Other kinds (`flock`'s open description) are refused for now.
+pub const FS_LOCK_OWNER_SESSION: u32 = 0;
+/// A [`LockRec`]'s bytes.
+pub const FS_LOCK_REC_FIXED: usize = 40;
+
+/// One LOCK record: the request, and GET's answer in the same frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockRec {
+    pub cmd: u32,
+    pub kind: u32,
+    pub owner_kind: u32,
+    /// The first byte.
+    pub start: u64,
+    /// The last byte, inclusive (`u64::MAX`: to the end of any size).
+    pub end: u64,
+    /// The caller's process id (kept for GET's answer: POSIX `l_pid`).
+    pub pid: u64,
+}
+
+impl LockRec {
+    /// Encodes into `out`; `None` when it is short.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let out = out.get_mut(..FS_LOCK_REC_FIXED)?;
+        out[0..4].copy_from_slice(&self.cmd.to_le_bytes());
+        out[4..8].copy_from_slice(&self.kind.to_le_bytes());
+        out[8..12].copy_from_slice(&self.owner_kind.to_le_bytes());
+        out[12..16].fill(0);
+        out[16..24].copy_from_slice(&self.start.to_le_bytes());
+        out[24..32].copy_from_slice(&self.end.to_le_bytes());
+        out[32..40].copy_from_slice(&self.pid.to_le_bytes());
+        Some(FS_LOCK_REC_FIXED)
+    }
+
+    /// Decodes the record (`None`: short input).
+    pub fn decode(bytes: &[u8]) -> Option<LockRec> {
+        let b = bytes.get(..FS_LOCK_REC_FIXED)?;
+        let w32 = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        let w64 = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        Some(LockRec { cmd: w32(0), kind: w32(4), owner_kind: w32(8), start: w64(16), end: w64(24), pid: w64(32) })
+    }
+}
 
 /// FS_OP_CLONE_SESSION's handle word: the clone's handle quota. `0`
 /// takes the source's; a larger word than the source holds is cut to
@@ -1569,6 +1637,7 @@ impl Request {
                 | FS_OP_WATCH | FS_OP_EVENTS
                 | FS_OP_BIND_DATA | FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY
                 | FS_OP_SEARCH | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS | FS_OP_GIVE
+                | FS_OP_LOCK | FS_OP_LOCK_MOVE
         )
     }
 
@@ -1643,7 +1712,7 @@ impl Request {
                 }
                 Ok(())
             }
-            FS_OP_EVENTS | FS_OP_MOUNT | FS_OP_UMOUNT | FS_OP_LINK => {
+            FS_OP_EVENTS | FS_OP_MOUNT | FS_OP_UMOUNT | FS_OP_LINK | FS_OP_LOCK => {
                 if self.frame_cap == VOID_CAP {
                     return Err(FS_E_BOUNDS);
                 }
@@ -1675,7 +1744,8 @@ impl Request {
             FS_OP_CACHE_PAGE if decode_cache_page(self.offset).is_none() => Err(FS_E_BOUNDS),
             FS_OP_CLOSE | FS_OP_REMOVE | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE
                 | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_SESSION_USER | FS_OP_TRUNCATE | FS_OP_DUP
-                | FS_OP_FSYNC | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS | FS_OP_GIVE => Ok(()),
+                | FS_OP_FSYNC | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS | FS_OP_GIVE
+                | FS_OP_LOCK_MOVE => Ok(()),
             // The byte count is the server's check (the area's size).
             FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY => Ok(()),
             _ => Err(FS_E_BAD_OPCODE), // unreachable past known_opcode
@@ -2076,7 +2146,14 @@ mod tests {
         // opcode 194. v9 adds status 20 (E_XDEV — LINK across volumes).
         // v10 adds APPEND (25) and the search plane (SEARCH 200).
         // v11 adds SESSION_USER (195).
-        assert_eq!((FS_VERSION, FS_OP_SESSION_USER), (11, 195));
+        // v12 adds the advisory locks (LOCK 206, LOCK_MOVE 207,
+        // statuses 21-22).
+        assert_eq!((FS_VERSION, FS_OP_SESSION_USER), (12, 195));
+        assert_eq!((FS_OP_LOCK, FS_OP_LOCK_MOVE, FS_E_LOCKED, FS_E_NOLCK), (206, 207, 21, 22));
+        let rec = LockRec { cmd: 1, kind: 1, owner_kind: 0, start: 5, end: u64::MAX, pid: 9 };
+        let mut b = [0u8; FS_LOCK_REC_FIXED];
+        assert_eq!(rec.encode_into(&mut b), Some(FS_LOCK_REC_FIXED));
+        assert_eq!(LockRec::decode(&b), Some(rec));
         assert_eq!((FS_E_HANDLES, FS_E_NFILE, FS_OP_SESSION_LIMITS), (18, 19, 194));
         assert_eq!(FS_E_XDEV, 20);
         assert_eq!((FS_OP_APPEND, FS_OP_APPEND_BUF, FS_OP_SEARCH), (25, 26, 200));

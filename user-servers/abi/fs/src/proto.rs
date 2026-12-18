@@ -14,12 +14,14 @@
 //! v9 the cross-volume refusal (status 20, E_XDEV — LINK's EXDEV), v10
 //! the file plane's APPEND (25) and the search plane's SEARCH (200, the
 //! FS-level term index — HLFS 0.4 §13; both declared by hand in
-//! `abi/fs`, like the rest of the file plane), v11 SESSION_USER (195).
+//! `abi/fs`, like the rest of the file plane), v11 SESSION_USER (195),
+//! v12 the advisory locks (LOCK 206, LOCK_MOVE 207 by hand in
+//! `abi/fs`; statuses 21-22).
 //! An older server answers a newer opcode with E_BAD_OPCODE; there is
 //! no other negotiation.
 
 /// The protocol version this schema describes.
-pub const FS_VERSION: u64 = 11;
+pub const FS_VERSION: u64 = 12;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
@@ -104,6 +106,12 @@ pub const FS_E_NFILE: u64 = 19;
 /// E_UNSUPPORTED: the protocol and the backing both speak the op,
 /// only the pair of volumes refuses it.
 pub const FS_E_XDEV: u64 = 20;
+/// Another owner's lock covers part of the range (POSIX EAGAIN on
+/// F_SETLK).
+pub const FS_E_LOCKED: u64 = 21;
+/// The lock table is full: the session's share or the server's whole
+/// (POSIX ENOLCK).
+pub const FS_E_NOLCK: u64 = 22;
 
 // Opcodes: stable, never renumbered.
 

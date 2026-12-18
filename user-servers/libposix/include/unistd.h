@@ -22,6 +22,12 @@ off_t lseek(int fd, off_t off, int whence);
 int unlink(const char *path);
 int rmdir(const char *path);
 int ftruncate(int fd, off_t size);
+/* lockf(3)'s commands (musl's numbers). */
+#define F_ULOCK 0
+#define F_LOCK 1
+#define F_TLOCK 2
+#define F_TEST 3
+int lockf(int fd, int op, off_t size);
 ssize_t readlink(const char *path, char *buf, size_t size);
 int link(const char *old, const char *new_path);
 int access(const char *path, int mode);

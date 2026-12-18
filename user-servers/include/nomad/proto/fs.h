@@ -14,7 +14,9 @@
  * v9 the cross-volume refusal (status 20, E_XDEV — LINK's EXDEV), v10
  * the file plane's APPEND (25) and the search plane's SEARCH (200, the
  * FS-level term index — HLFS 0.4 §13; both declared by hand in
- * `abi/fs`, like the rest of the file plane), v11 SESSION_USER (195).
+ * `abi/fs`, like the rest of the file plane), v11 SESSION_USER (195),
+ * v12 the advisory locks (LOCK 206, LOCK_MOVE 207 by hand in
+ * `abi/fs`; statuses 21-22).
  * An older server answers a newer opcode with E_BAD_OPCODE; there is
  * no other negotiation.
  */
@@ -27,7 +29,7 @@
 extern "C" {
 #endif
 
-#define NM_FS_VERSION UINT64_C(11)
+#define NM_FS_VERSION UINT64_C(12)
 /*
  * The badge of the storage supervisor's FS sender: only it may use
  * the whole media plane.
@@ -164,6 +166,16 @@ extern "C" {
  * only the pair of volumes refuses it.
  */
 #define NM_FS_E_XDEV UINT64_C(20)
+/*
+ * Another owner's lock covers part of the range (POSIX EAGAIN on
+ * F_SETLK).
+ */
+#define NM_FS_E_LOCKED UINT64_C(21)
+/*
+ * The lock table is full: the session's share or the server's whole
+ * (POSIX ENOLCK).
+ */
+#define NM_FS_E_NOLCK UINT64_C(22)
 
 /* Opcodes: stable, never renumbered. */
 /*

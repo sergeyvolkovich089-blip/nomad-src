@@ -713,6 +713,8 @@ static int spin_through_stop(void) {
   return spin_gap > per_100ms * 2; /* a gap over 200 ms: the thread stood */
 }
 
+static int lock_probe(void);
+
 static int child_mode(const char *mode, int argc, char **argv) {
   char *envx[] = {"POSIX_SMOKE_CHILD=execd", 0};
   char *argx[] = {"posix-smoke", 0};
@@ -843,6 +845,15 @@ static int child_mode(const char *mode, int argc, char **argv) {
       return 64;
     }
     return send(3, b, 4, 0) == 4 ? 79 : 65;
+  }
+  if (strcmp(mode, "lockkid") == 0) /* FS v12: the parent holds [0, 10) */
+    return lock_probe() ? 90 : 66;
+  if (strcmp(mode, "execlock") == 0) { /* FS v12: our image before execve locked [0, 10) */
+    pid_t g = fork();
+    if (g == 0)
+      _exit(lock_probe() ? 90 : 66);
+    int gst = 0;
+    return waitpid(g, &gst, 0) == g && WIFEXITED(gst) && WEXITSTATUS(gst) == 90 ? 94 : 69;
   }
   if (strcmp(mode, "memfdkid") == 0) { /* PM v14: a shared memory object at fd 3 */
     char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, 3, 0);
@@ -1343,6 +1354,125 @@ static int check_socketpair(void) {
  * fork; a memfd reads, writes, grows, is mapped by a spawned child, a
  * private mapping is a copy, and a mapping outlives close(fd) and the
  * parent's own unmapping. */
+/* FS v12 record locks. The parent holds an exclusive lock on bytes
+ * [0, 10) of LOCK_PATH; another process (a fork child, a spawned one)
+ * must be refused there, see the parent as the holder, and lock past
+ * it freely. */
+#define LOCK_PATH "/tmp/posix-lock"
+static struct flock lock_span(short type, off_t start, off_t len) {
+  struct flock l;
+  memset(&l, 0, sizeof l);
+  l.l_type = type;
+  l.l_whence = SEEK_SET;
+  l.l_start = start;
+  l.l_len = len;
+  return l;
+}
+
+static int lock_probe(void) {
+  int fd = open(LOCK_PATH, O_RDWR);
+  if (fd < 0)
+    return 0;
+  struct flock l = lock_span(F_WRLCK, 5, 1);
+  int refused = fcntl(fd, F_SETLK, &l) < 0 && (errno == EAGAIN || errno == EACCES);
+  l = lock_span(F_RDLCK, 0, 10);
+  int seen = fcntl(fd, F_GETLK, &l) == 0 && l.l_type == F_WRLCK && l.l_start == 0 &&
+             l.l_len == 10 && l.l_pid == getppid();
+  struct flock got = l;
+  l = lock_span(F_WRLCK, 20, 10);
+  int past = fcntl(fd, F_SETLK, &l) == 0;
+  if (!(refused && seen && past))
+    fprintf(stderr, "lock_probe refused=%d seen=%d (type %d start %ld len %ld pid %d/%d) past=%d\n", refused, seen,
+            got.l_type, (long)got.l_start, (long)got.l_len, (int)got.l_pid, (int)getppid(), past);
+  close(fd);
+  return refused && seen && past;
+}
+
+static int check_locks(void) {
+  int bad = 0, st = 0;
+  int fd = open(LOCK_PATH, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  CHECK(fd >= 0);
+  if (fd < 0)
+    return bad;
+  char buf[100];
+  memset(buf, 'L', sizeof buf);
+  CHECK(write(fd, buf, sizeof buf) == (ssize_t)sizeof buf);
+  struct flock l = lock_span(F_WRLCK, 0, 10);
+  CHECK(fcntl(fd, F_SETLK, &l) == 0);
+  /* Our own lock never refuses us; GETLK sees nothing in the way. */
+  l = lock_span(F_WRLCK, 0, 0);
+  CHECK(fcntl(fd, F_GETLK, &l) == 0 && l.l_type == F_UNLCK);
+
+  /* A fork child is another owner: no locks inherited. */
+  pid_t kid = fork();
+  if (kid == 0)
+    _exit(lock_probe() ? 90 : 66);
+  CHECK(kid > 0 && waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 90);
+
+  /* A spawned program: the same. */
+  char *argv[] = {"posix-smoke", 0};
+  char *env[] = {"POSIX_SMOKE_CHILD=lockkid", 0};
+  kid = -1;
+  CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, 0, argv, env) == 0);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 90);
+
+  /* lockf: from the cursor on. */
+  CHECK(lseek(fd, 50, SEEK_SET) == 50 && lockf(fd, F_TLOCK, 10) == 0 && lockf(fd, F_TEST, 10) == 0);
+
+  /* The waiting form: the child waits until a close of a dup of ours
+   * drops the lock (POSIX: any close of the file releases). */
+  int dup_fd = dup(fd);
+  CHECK(dup_fd >= 0);
+  kid = fork();
+  if (kid == 0) {
+    int cfd = open(LOCK_PATH, O_RDWR);
+    struct flock w = lock_span(F_WRLCK, 0, 10);
+    if (cfd < 0 || fcntl(cfd, F_SETLKW, &w) != 0)
+      _exit(67);
+    _exit(92);
+  }
+  struct timespec nap = {0, 100 * 1000 * 1000};
+  nanosleep(&nap, 0);
+  CHECK(waitpid(kid, &st, WNOHANG) == 0); /* still waiting */
+  CHECK(close(dup_fd) == 0);
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 92);
+
+  /* A child that dies holding a lock leaves it free. */
+  kid = fork();
+  if (kid == 0) {
+    int cfd = open(LOCK_PATH, O_RDWR);
+    struct flock h = lock_span(F_WRLCK, 70, 10);
+    _exit(cfd >= 0 && fcntl(cfd, F_SETLK, &h) == 0 ? 93 : 68);
+  }
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 93);
+  l = lock_span(F_WRLCK, 70, 10);
+  CHECK(fcntl(fd, F_SETLK, &l) == 0);
+  /* An execve keeps the process's locks (a grandchild of the new image
+   * still meets them, held by the same pid). */
+  kid = fork();
+  if (kid == 0) {
+    int cfd = open(LOCK_PATH, O_RDWR);
+    struct flock h = lock_span(F_WRLCK, 0, 10);
+    if (cfd < 0 || fcntl(cfd, F_SETLK, &h) != 0)
+      _exit(70);
+    char *xargv[] = {"posix-smoke", 0};
+    char *xenv[] = {"POSIX_SMOKE_CHILD=execlock", 0};
+    execve("/system/bin/posix-smoke", xargv, xenv);
+    _exit(71);
+  }
+  CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 94);
+  /* A shared lock wants a readable descriptor. */
+  int wo = open(LOCK_PATH, O_WRONLY);
+  l = lock_span(F_RDLCK, 0, 1);
+  CHECK(wo >= 0 && fcntl(wo, F_SETLK, &l) < 0 && errno == EBADF);
+  close(wo);
+  close(fd);
+  unlink(LOCK_PATH);
+  if (!bad)
+    printf("posix-smoke: locks ok\n");
+  return bad;
+}
+
 static int check_memfd(void) {
   int bad = 0, st = 0;
   volatile char *a = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -2076,6 +2206,7 @@ int main(int argc, char **argv) {
   failures += check_socketpair();
   failures += check_net_socket();
   failures += check_memfd();
+  failures += check_locks();
   failures += check_exec();
   failures += check_groups();
   failures += check_thread_stack();

@@ -74,6 +74,8 @@ pub enum Errno {
     Range = 34,
     /// Resource deadlock avoided (`EDEADLK`, musl 35).
     DeadLk = 35,
+    /// No lock entry left (`ENOLCK`, musl 37) — srv-fs's `FS_E_NOLCK`.
+    NoLck = 37,
     /// Broken pipe (`EPIPE`, musl 32) — the pipe plane's no-reader
     /// word (no `SIGPIPE` exists to deliver — the refusal IS the
     /// word; no signal plane in nomad).
@@ -144,6 +146,10 @@ impl Errno {
             fs::FS_E_PERM => Errno::Acces,
             fs::FS_E_UNSUPPORTED => Errno::NoSys,
             fs::FS_E_XDEV => Errno::XDev,
+            // FS v12: another owner's lock is in the way (F_SETLK's
+            // EAGAIN); the lock table is full.
+            fs::FS_E_LOCKED => Errno::Again,
+            fs::FS_E_NOLCK => Errno::NoLck,
             fs::FS_E_NOSPC => Errno::NoSpc,
             fs::FS_E_BUSY => Errno::Busy,
             fs::FS_E_NOATTR => Errno::NoData,

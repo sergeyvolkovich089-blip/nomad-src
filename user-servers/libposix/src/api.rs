@@ -160,6 +160,27 @@ pub const F_GETFL: i32 = 3;
 pub const F_SETFL: i32 = 4;
 /// `F_DUPFD_CLOEXEC` (musl: 1030).
 pub const F_DUPFD_CLOEXEC: i32 = 1030;
+/// `F_GETLK`/`F_SETLK`/`F_SETLKW` (musl x86-64: 5, 6, 7): the
+/// advisory record locks (srv-fs v12).
+pub const F_GETLK: i32 = 5;
+pub const F_SETLK: i32 = 6;
+pub const F_SETLKW: i32 = 7;
+/// `struct flock`'s `l_type` words (musl: 0, 1, 2).
+pub const F_RDLCK: i16 = 0;
+pub const F_WRLCK: i16 = 1;
+pub const F_UNLCK: i16 = 2;
+
+/// musl's x86-64 `struct flock`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Flock {
+    pub l_type: i16,
+    pub l_whence: i16,
+    pub l_start: i64,
+    pub l_len: i64,
+    pub l_pid: i32,
+}
+
 /// `FD_CLOEXEC` (musl: 1) — the one fd flag this vocabulary owns:
 /// stored via `F_SETFD` and honored since the v10 exec round (the
 /// spawn/exec fd-actions builders skip the rows that carry it).
@@ -237,6 +258,11 @@ pub struct Posix<V: Vfs, C: Console, P: Planes> {
     /// bits the create paths clear off the mode word — musl's born
     /// 0o022, `umask(2)`'s own home.
     umask: u32,
+    /// The process may hold advisory locks (it took one, or was born
+    /// with files an `execve` may have kept locks on): every close of
+    /// a file then drops the process's locks on it first (POSIX: any
+    /// close of the file releases them all).
+    locks_used: bool,
     /// The memory plane's client ledger (the v11 word): the arenas,
     /// the region table, the brk chunk row.
     mem: MemCore,
@@ -281,6 +307,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             child_aliases: BTreeMap::new(),
             alarm_at: None,
             umask: 0o022,
+            locks_used: false,
             mem: MemCore::default_arena(),
             threads: crate::thread::ThreadBook::new(),
         }
@@ -842,6 +869,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// console plane's close is a plain success (POSIX's own word
     /// for the stdio trio).
     pub fn close(&mut self, fd: i32) -> Result<(), Errno> {
+        self.drop_locks_of(fd);
         // `None`: the console, or a `dup`'d sibling keeps the
         // description — the backend hears nothing.
         match self.table.free(fd as usize)? {
@@ -1057,6 +1085,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         // Into or out of a console slot alike: the table moves the
         // slot whole (`cmd > file` is `dup2(file, 1)`, `2>&1` is
         // `dup2(1, 2)`).
+        if fd != new && self.fd_exists(fd) {
+            self.drop_locks_of(new);
+        }
         let retired = self.table.dup2(fd as usize, new as usize)?;
         if let Some(file) = retired {
             let _ = file.ops.release(&mut self.cx(false));
@@ -1337,6 +1368,77 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let r = f(&mut self.vfs, handle);
         let _ = self.vfs.close(handle);
         r.map_err(|e| e.errno())
+    }
+
+    /// POSIX's close rule for record locks: closing any descriptor of a
+    /// file drops every lock the process holds on it (even when a dup
+    /// keeps the description). Only once the process took a lock.
+    fn drop_locks_of(&mut self, fd: i32) {
+        if !self.locks_used || fd < 0 {
+            return;
+        }
+        let Some(handle) = self.table.get(fd as usize).ok().and_then(|d| d.ops.fs_handle()) else { return };
+        let rec = fs::LockRec { cmd: fs::FS_LOCK_UNLOCK_ALL, kind: fs::FS_LOCK_UNLOCK, ..Default::default() };
+        // The answer counts what the process still holds anywhere: none,
+        // and later closes need not ask (a new lock sets the word again).
+        if let Ok(left) = self.vfs.lock(handle, &rec) {
+            if left.pid == 0 {
+                self.locks_used = false;
+            }
+        }
+    }
+
+    /// `fcntl(F_GETLK | F_SETLK)`: the advisory record lock words
+    /// (`F_SETLKW` is [`blocking::setlkw`]). The range is the client's
+    /// to resolve: `SEEK_CUR` is the descriptor's cursor, `SEEK_END` the
+    /// file's size; a zero length runs to the end of any size, a
+    /// negative one ends before `l_start`.
+    pub fn fcntl_lock(&mut self, fd: i32, cmd: i32, fl: &mut Flock) -> Result<(), Errno> {
+        if fd < 0 {
+            return Err(Errno::BadF);
+        }
+        let d = self.table.get(fd as usize)?;
+        let handle = d.ops.fs_handle().ok_or(Errno::InVal)?;
+        let (readable, writable) = (d.readable, d.writable);
+        let kind = match fl.l_type {
+            F_RDLCK => fs::FS_LOCK_SHARED,
+            F_WRLCK => fs::FS_LOCK_EXCLUSIVE,
+            F_UNLCK if cmd == F_SETLK => fs::FS_LOCK_UNLOCK,
+            _ => return Err(Errno::InVal),
+        };
+        if cmd == F_SETLK && ((kind == fs::FS_LOCK_SHARED && !readable) || (kind == fs::FS_LOCK_EXCLUSIVE && !writable)) {
+            return Err(Errno::BadF);
+        }
+        let base: i64 = match fl.l_whence as i32 {
+            SEEK_SET => 0,
+            SEEK_CUR => self.lseek(fd, 0, SEEK_CUR)? as i64,
+            SEEK_END => {
+                let mut st = crate::stat::Stat::from_synth(0, 0, 0, 0);
+                self.fstat(fd, &mut st)?;
+                st.st_size
+            }
+            _ => return Err(Errno::InVal),
+        };
+        let (start, end) = lock_range(base, fl.l_start, fl.l_len)?;
+        let pid = self.planes.task().pid();
+        let cmd_word = if cmd == F_GETLK { fs::FS_LOCK_GET } else { fs::FS_LOCK_SET };
+        let rec = fs::LockRec { cmd: cmd_word, kind, owner_kind: fs::FS_LOCK_OWNER_SESSION, start, end, pid };
+        if cmd_word == fs::FS_LOCK_SET && kind != fs::FS_LOCK_UNLOCK {
+            self.locks_used = true;
+        }
+        let out = self.vfs.lock(handle, &rec).map_err(|e| e.errno())?;
+        if cmd == F_GETLK {
+            if out.kind == fs::FS_LOCK_UNLOCK {
+                fl.l_type = F_UNLCK;
+            } else {
+                fl.l_type = if out.kind == fs::FS_LOCK_EXCLUSIVE { F_WRLCK } else { F_RDLCK };
+                fl.l_whence = SEEK_SET as i16;
+                fl.l_start = out.start as i64;
+                fl.l_len = if out.end == u64::MAX { 0 } else { (out.end - out.start + 1) as i64 };
+                fl.l_pid = out.pid as i32;
+            }
+        }
+        Ok(())
     }
 
     /// The server's handle behind `fd` (`ENOSYS`: only srv-fs's files
@@ -4073,6 +4175,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                         self.table.alias(src, fd)?;
                     } else {
                         let size = self.vfs.stat(r.handle).map_or(0, |s| s.size);
+                        // An execve keeps the process's locks (srv-fs
+                        // moved them): closes must drop them.
+                        self.locks_used = true;
                         let file = FsFile::open(r.handle, r.kind, size, r.flags);
                         file.cursor.set(r.cursor);
                         self.table.install(fd, file)?;
@@ -4373,6 +4478,27 @@ pub mod blocking {
         slept.map(|_| ())
     }
 
+    /// `fcntl(F_SETLKW)`: `F_SETLK` until the range is free. srv-fs has
+    /// no waiting queue yet, so this polls (1 ms growing to 50 ms
+    /// between tries); a caught signal ends it with `EINTR`. No
+    /// fairness and no `EDEADLK` until the server queues the waiters.
+    pub fn setlkw<V: Vfs, C: Console, P: Planes>(
+        h: &mut (impl Held<V, C, P> + ?Sized),
+        fd: i32,
+        fl: &mut Flock,
+    ) -> Result<(), Errno> {
+        let mut pause_ns: i64 = 1_000_000;
+        loop {
+            match h.posix().fcntl_lock(fd, F_SETLK, fl) {
+                Err(Errno::Again) => {}
+                done => return done,
+            }
+            let nap = crate::stat::Timespec { tv_sec: 0, tv_nsec: pause_ns };
+            nanosleep(h, &nap, None)?;
+            pause_ns = (pause_ns * 2).min(50_000_000);
+        }
+    }
+
     /// `pause(2)`: waits for a signal handler to run, then `EINTR`.
     pub fn pause<V: Vfs, C: Console, P: Planes>(h: &mut (impl Held<V, C, P> + ?Sized)) -> Result<(), Errno> {
         block(h, None, OnSignal::Fail, |_, wakes| {
@@ -4431,6 +4557,22 @@ pub mod blocking {
 mod tests {
     use super::*;
 
+    /// `struct flock` ranges: a length runs forward, zero to the end of
+    /// any size, a negative one ends before the start; nothing starts
+    /// before byte 0 or runs past `off_t`.
+    #[test]
+    fn flock_ranges_resolve_to_inclusive_spans() {
+        assert_eq!(lock_range(0, 10, 5), Ok((10, 14)));
+        assert_eq!(lock_range(100, -10, 0), Ok((90, u64::MAX)));
+        assert_eq!(lock_range(100, 0, -10), Ok((90, 99)));
+        assert_eq!(lock_range(0, 0, -1), Err(Errno::InVal));
+        assert_eq!(lock_range(5, -10, 1), Err(Errno::InVal));
+        assert_eq!(lock_range(0, 5, -10), Err(Errno::InVal));
+        assert_eq!(lock_range(i64::MAX, 1, 1), Err(Errno::InVal));
+        assert_eq!(lock_range(i64::MAX - 1, 0, 2), Ok(((i64::MAX - 1) as u64, i64::MAX as u64)));
+        assert_eq!(core::mem::size_of::<Flock>(), 32, "musl x86-64's struct flock");
+    }
+
     /// The musl O_* row, frozen exactly where the tarball spells it.
     #[test]
     fn the_o_row_is_musls_own_bits() {
@@ -4460,4 +4602,27 @@ mod tests {
         assert_eq!(POLLERR, 0x008);
         assert_eq!(POLLNVAL, 0x020);
     }
+}
+
+/// A `struct flock` range as srv-fs's inclusive `[start, end]`
+/// (`end` = `u64::MAX`: to the end of any size). A start before byte 0
+/// is `EINVAL`; a range past `off_t` is `EOVERFLOW`'s, answered `EINVAL`
+/// here as musl's callers treat both alike.
+pub fn lock_range(base: i64, start: i64, len: i64) -> Result<(u64, u64), Errno> {
+    let first = base.checked_add(start).ok_or(Errno::InVal)?;
+    let (first, end) = if len > 0 {
+        (first, first.checked_add(len - 1).ok_or(Errno::InVal)? as u64)
+    } else if len == 0 {
+        (first, u64::MAX)
+    } else {
+        let from = first.checked_add(len).ok_or(Errno::InVal)?;
+        if first == 0 {
+            return Err(Errno::InVal);
+        }
+        (from, (first - 1) as u64)
+    };
+    if first < 0 {
+        return Err(Errno::InVal);
+    }
+    Ok((first as u64, end))
 }

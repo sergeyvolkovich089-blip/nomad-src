@@ -265,6 +265,11 @@ pub trait LaunchSeam {
     /// of `handles` from the session `source` (srv-fs `GIVE`, on the
     /// source's own cap: only the session a clone came from may give
     /// it handles). The default gives nothing (a seam without FS).
+    /// FS v12 `LOCK_MOVE`: `source`'s advisory locks become `target`'s
+    /// (an `execve` keeps its locks). Best effort: an older server
+    /// refuses and the locks go with the old session.
+    fn fs_lock_move(&mut self, _source: u64, _target: u64) {}
+
     fn fs_give(&mut self, source: u64, target: u64, handles: &[u64]) -> Result<(), u64> {
         let _ = (source, target, handles);
         Ok(())
@@ -550,6 +555,9 @@ pub struct Limits {
     /// v13: a respawn of a net app — the image keeps `socks` and lets go
     /// of the rest (`KEEP`, just before the lift) instead of `GIVE`.
     pub keep_socks: bool,
+    /// A respawn (`execve`): the old session's advisory locks move to the
+    /// new one (POSIX keeps them across exec).
+    pub move_locks: bool,
 }
 
 /// The most capabilities one launch hands on as descriptors.
@@ -580,7 +588,7 @@ impl Limits {
     pub const NONE: Self = Self {
         ceiling: u64::MAX, withhold: 0, fd_grants: [None; FD_GRANTS_MAX],
         files: [0; permabi::PM_FILE_PASSES_MAX], nfiles: 0,
-        socks: [0; permabi::PM_SOCK_PASSES_MAX], nsocks: 0, keep_socks: false,
+        socks: [0; permabi::PM_SOCK_PASSES_MAX], nsocks: 0, keep_socks: false, move_locks: false,
     };
 }
 
@@ -745,6 +753,9 @@ pub fn launch<S: LaunchSeam>(
         return Err((permabi::PM_E_RESOURCES, e));
     }
     let mut fork_grants = 0;
+    // FS v12: the (old session, new brand) pair an execve's locks move
+    // between, done at the point of no return below.
+    let mut lock_move: Option<(u64, u64)> = None;
     for (word, conveyed) in plan.grants[..plan.len].iter() {
         let word = word.unwrap_or("");
         // `fs`: each app gets its own cloned FS session (`FS_OP_CLONE_SESSION`)
@@ -760,6 +771,9 @@ pub fn launch<S: LaunchSeam>(
                             rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
                             return Err((permabi::PM_E_NO_AUTHORITY, e));
                         }
+                    }
+                    if limits.move_locks {
+                        lock_move = Some((*conveyed, cloned_brand));
                     }
                     (cloned_cap, word_brand(word))
                 }
@@ -868,6 +882,11 @@ pub fn launch<S: LaunchSeam>(
             let _ = seam.net_word(auth.net_door, netsockabi::NS_OP_KEEP, pid, h);
         }
         let _ = seam.net_word(auth.net_door, netsockabi::NS_OP_KEEP, pid, 0);
+    }
+    // FS v12: an execve keeps its advisory locks — moved only here, so a
+    // launch refused earlier leaves them with the running old image.
+    if let Some((source, target)) = lock_move {
+        seam.fs_lock_move(source, target);
     }
 
     // 7. The lift.

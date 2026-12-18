@@ -675,6 +675,12 @@ impl Vfs for RealVfs {
         Ok((reply.result0, reply.result1))
     }
 
+    fn lock(&mut self, handle: u64, rec: &fs::LockRec) -> Result<fs::LockRec, VfsError> {
+        rec.encode_into(self.page_mut()).ok_or(VfsError::Protocol)?;
+        Self::checked(self.dialogue(fs::FS_OP_LOCK, handle, 0, true)?)?;
+        fs::LockRec::decode(self.page()).ok_or(VfsError::Protocol)
+    }
+
     fn dup(&mut self, handle: u64) -> Result<u64, VfsError> {
         let reply = Self::checked(self.dialogue(fs::FS_OP_DUP, handle, 0, false)?)?;
         Ok(reply.result0)
@@ -5202,6 +5208,23 @@ pub mod c {
     }
 
     // -- the fcntl/poll/time planes -------------------------------------
+
+    /// `fcntl(2)`'s record-lock commands (`F_GETLK`, `F_SETLK`,
+    /// `F_SETLKW`): the `struct flock` the C surface passes.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fcntl_lock(fd: i32, cmd: i32, fl: *mut crate::api::Flock) -> i32 {
+        // SAFETY: the caller's struct flock, or NULL.
+        let Some(fl) = (unsafe { fl.as_mut() }) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        let r = if cmd == crate::api::F_SETLKW {
+            call(|st| crate::api::blocking::setlkw(st, fd, fl))
+        } else {
+            call(|st| st.fcntl_lock(fd, cmd, fl))
+        };
+        r.map_or(-1, |_| 0)
+    }
 
     /// `fcntl(2)`.
     #[unsafe(no_mangle)]

@@ -10,6 +10,7 @@
 //! kill/probe words.
 
 use devabi::DevInfoRecord;
+use fs;
 use mimoza_libposix::signal::{SIGCHLD, SIGKILL};
 use mimoza_libposix::task::{
     w_exit, wexitstatus, wifexited, FakeTaskPlane, FdRow, PLANE_CONSOLE, PLANE_FS, SpawnAction,
@@ -40,6 +41,11 @@ use std::vec::Vec;
 struct TreeInner {
     next: u64,
     closed: Vec<u64>,
+    /// The LOCK words sent (handle, record); GET answers `held`.
+    locks: Vec<(u64, fs::LockRec)>,
+    held: Option<fs::LockRec>,
+    /// UNLOCK_ALL's answer: the locks left anywhere.
+    left: u64,
 }
 
 struct TreeVfs(Rc<RefCell<TreeInner>>);
@@ -97,6 +103,17 @@ impl Vfs for TreeVfs {
     }
     fn readlink(&mut self, _h: u64) -> Result<String, VfsError> {
         Err(VfsError::Fs(13))
+    }
+    fn lock(&mut self, h: u64, rec: &fs::LockRec) -> Result<fs::LockRec, VfsError> {
+        let mut inner = self.0.borrow_mut();
+        inner.locks.push((h, *rec));
+        if rec.cmd == fs::FS_LOCK_GET {
+            return Ok(inner.held.unwrap_or(fs::LockRec { kind: fs::FS_LOCK_UNLOCK, ..*rec }));
+        }
+        if rec.cmd == fs::FS_LOCK_UNLOCK_ALL {
+            return Ok(fs::LockRec { pid: inner.left, ..*rec });
+        }
+        Ok(*rec)
     }
 }
 
@@ -264,7 +281,7 @@ fn world() -> World {
     let task = Rc::new(RefCell::new(FakeTaskPlane::new(4242)));
     let refuse = Rc::new(Cell::new(false));
     let refuse_spawn = Rc::new(Cell::new(false));
-    let tree = Rc::new(RefCell::new(TreeInner { next: 100, closed: Vec::new() }));
+    let tree = Rc::new(RefCell::new(TreeInner { next: 100, closed: Vec::new(), locks: Vec::new(), held: None, left: 0 }));
     let planes = ForkPlanes {
         dev: EmptyDev,
         clock: FixedClock(7),
@@ -865,4 +882,63 @@ fn a_memfd_rides_the_childs_map_and_counts_its_reference() {
     w.state.close(dup).unwrap();
     assert_eq!(w.task.borrow().memfds.as_ref().unwrap()[&1].1, 0);
     let _ = hidden;
+}
+
+/// FS v12 record locks: the client resolves the `struct flock` range
+/// (SEEK_SET/CUR/END, zero and negative lengths), checks the access
+/// direction, maps GET's answer back; once a lock was taken, closing
+/// any descriptor of the file drops the process's locks on it — a
+/// process that never locked sends nothing.
+#[test]
+fn record_locks_resolve_ranges_and_any_close_drops_them() {
+    use mimoza_libposix::api::{Flock, F_GETLK, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK};
+    use mimoza_libposix::{SEEK_CUR, SEEK_END, SEEK_SET};
+    let mut w = world();
+    let quiet = w.state.open("/q", O_RDWR).unwrap();
+    w.state.close(quiet).unwrap();
+    assert!(w.tree.borrow().locks.is_empty(), "no lock taken, no lock word on close");
+    let fd = w.state.open("/f", O_RDWR).unwrap();
+    let mut fl = Flock { l_type: F_WRLCK, l_whence: SEEK_END as i16, l_start: -6, l_len: 0, l_pid: 0 };
+    w.state.fcntl_lock(fd, F_SETLK, &mut fl).unwrap();
+    w.state.lseek(fd, 4, SEEK_SET).unwrap();
+    let mut fl = Flock { l_type: F_RDLCK, l_whence: SEEK_CUR as i16, l_start: 1, l_len: 2, l_pid: 0 };
+    w.state.fcntl_lock(fd, F_SETLK, &mut fl).unwrap();
+    let mut fl = Flock { l_type: F_UNLCK, l_whence: SEEK_SET as i16, l_start: 0, l_len: 0, l_pid: 0 };
+    w.state.fcntl_lock(fd, F_SETLK, &mut fl).unwrap();
+    {
+        let t = w.tree.borrow();
+        let words: Vec<_> = t.locks.iter().map(|(_, r)| (r.cmd, r.kind, r.start, r.end, r.pid)).collect();
+        assert_eq!(words, [
+            (fs::FS_LOCK_SET, fs::FS_LOCK_EXCLUSIVE, 10, u64::MAX, 4242),
+            (fs::FS_LOCK_SET, fs::FS_LOCK_SHARED, 5, 6, 4242),
+            (fs::FS_LOCK_SET, fs::FS_LOCK_UNLOCK, 0, u64::MAX, 4242),
+        ]);
+    }
+    // GET: the holder's range and pid come back; a free range is F_UNLCK.
+    let mut probe = Flock { l_type: F_WRLCK, l_whence: SEEK_SET as i16, l_start: 0, l_len: 1, l_pid: 0 };
+    w.state.fcntl_lock(fd, F_GETLK, &mut probe).unwrap();
+    assert_eq!(probe.l_type, F_UNLCK);
+    w.tree.borrow_mut().held = Some(fs::LockRec { cmd: 2, kind: fs::FS_LOCK_EXCLUSIVE, owner_kind: 0, start: 3, end: 12, pid: 77 });
+    probe.l_type = F_RDLCK; // the answer overwrote it
+    w.state.fcntl_lock(fd, F_GETLK, &mut probe).unwrap();
+    assert_eq!((probe.l_type, probe.l_start, probe.l_len, probe.l_pid), (F_WRLCK, 3, 10, 77));
+    // The access direction: a shared lock needs a readable descriptor.
+    let wo = w.state.open("/f", mimoza_libposix::O_WRONLY).unwrap();
+    let mut fl = Flock { l_type: F_RDLCK, ..Default::default() };
+    assert_eq!(w.state.fcntl_lock(wo, F_SETLK, &mut fl), Err(Errno::BadF));
+    let mut fl = Flock { l_type: F_WRLCK, l_whence: 9, ..Default::default() };
+    assert_eq!(w.state.fcntl_lock(fd, F_SETLK, &mut fl), Err(Errno::InVal));
+    // Closing a dup (the description lives on) still drops them; while
+    // the server says some are left elsewhere, every close asks.
+    let dup = w.state.dup(fd).unwrap();
+    let dup2 = w.state.dup(fd).unwrap();
+    w.tree.borrow_mut().locks.clear();
+    w.tree.borrow_mut().left = 1;
+    w.state.close(dup).unwrap();
+    w.tree.borrow_mut().left = 0;
+    w.state.close(dup2).unwrap();
+    // None left anywhere: later closes stay quiet.
+    w.state.close(fd).unwrap();
+    let t = w.tree.borrow();
+    assert_eq!(t.locks.iter().map(|(_, r)| r.cmd).collect::<Vec<_>>(), [fs::FS_LOCK_UNLOCK_ALL; 2]);
 }

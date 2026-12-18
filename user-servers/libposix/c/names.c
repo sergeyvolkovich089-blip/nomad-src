@@ -60,6 +60,7 @@ int64_t posix_fork(void);
 int64_t posix_getppid(void);
 int posix_kill(long pid, int sig);
 int posix_fcntl(int fd, int cmd, int arg);
+int posix_fcntl_lock(int fd, int cmd, struct flock *fl);
 int posix_ioctl(int fd, long req, void *arg);
 long posix_fpathconf(int fd, int name);
 long posix_pathconf(const char *path, int name);
@@ -336,6 +337,30 @@ int isatty(int fd) {
     return r;
 }
 pid_t getpid(void) { return (pid_t)posix_getpid(); }
+/* lockf(3) over the fcntl record locks (the range runs from the cursor:
+ * size bytes on, the rest of the file for 0, before it if negative). */
+int lockf(int fd, int op, off_t size) {
+    struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_CUR, .l_start = 0, .l_len = size};
+    switch (op) {
+    case F_TEST:
+        l.l_type = F_RDLCK;
+        if (fcntl(fd, F_GETLK, &l) < 0)
+            return -1;
+        if (l.l_type == F_UNLCK || l.l_pid == getpid())
+            return 0;
+        errno = EACCES;
+        return -1;
+    case F_ULOCK:
+        l.l_type = F_UNLCK;
+        return fcntl(fd, F_SETLK, &l);
+    case F_TLOCK:
+        return fcntl(fd, F_SETLK, &l);
+    case F_LOCK:
+        return fcntl(fd, F_SETLKW, &l);
+    }
+    errno = EINVAL;
+    return -1;
+}
 pid_t getppid(void) { return posix_getppid(); }
 
 /* Process groups and sessions (process model C): srv-exec keeps them. */
@@ -489,8 +514,13 @@ int creat(const char *path, mode_t mode) {
     CHECK(posix_open_mode(path, O_CREAT | O_WRONLY | O_TRUNC, mode));
 }
 int fcntl(int fd, int cmd, ...) {
-    if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW)
-        return nosys(); /* no record locks yet */
+    if (cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW) {
+        va_list ap;
+        va_start(ap, cmd);
+        struct flock *fl = va_arg(ap, struct flock *);
+        va_end(ap);
+        CHECK(posix_fcntl_lock(fd, cmd, fl));
+    }
     int arg = 0;
     if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC || cmd == F_SETFD || cmd == F_SETFL) {
         va_list ap;
