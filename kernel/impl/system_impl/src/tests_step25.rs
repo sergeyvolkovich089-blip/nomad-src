@@ -603,6 +603,7 @@ fn msi_alloc_routes_to_requested_cpu() {
 fn msi_free_returns_line_to_pool_for_reuse() {
     let c = msi_setup();
     let (_, _, h) = c.alloc(abi::MSI_CPU_DEFAULT);
+    let obj = irq_object_of(&c, h);
     // free: гасит IRTE, снимает привязку, возвращает линию в пул.
     assert_eq!(c.call(abi::SYS_MSI_FREE, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
     assert!(c
@@ -610,13 +611,15 @@ fn msi_free_returns_line_to_pool_for_reuse() {
         .lock()
         .iter()
         .any(|(w, l, _)| *w == "free" && *l == MSI_IRQ_BASE));
+    // Кап погашенной линии снят: чужой линией не управить (аудит).
+    assert_eq!(
+        decode_error(c.call(abi::SYS_CAP_RIGHTS, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0])),
+        Some(code::CAP_NOT_FOUND),
+        "кап пережил MSI_FREE"
+    );
     // LIFO-реюз: следующий alloc выдаёт ту же линию.
     let (_, _, h2) = c.alloc(abi::MSI_CPU_DEFAULT);
-    assert_eq!(
-        irq_object_of(&c, h2),
-        irq_object_of(&c, h),
-        "снятая линия реюзится (LIFO-пул)"
-    );
+    assert_eq!(irq_object_of(&c, h2), obj, "снятая линия реюзится (LIFO-пул)");
 }
 
 #[test]
@@ -658,12 +661,12 @@ fn irq_affinity_routes_msi_and_gsi() {
         0
     );
     assert_eq!(c.routes.lock().as_slice(), &[(3, 1)]);
-    // Погашенная MSI-линия — отказ бэкенда.
+    // Погашенная MSI-линия: кап снят вместе с линией (аудит 2026-12-19).
     assert_eq!(c.call(abi::SYS_MSI_FREE, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
     assert_eq!(
         decode_error(c.call(abi::SYS_IRQ_AFFINITY, [h, abi::CAP_KIND_OWNED, 2, 0, 0, 0])),
-        Some(dma_code::MSI_NOT_ALLOCATED),
-        "аффинность погашенной линии — отказ бэкенда"
+        Some(code::CAP_NOT_FOUND),
+        "аффинность погашенной линии — кап снят"
     );
 }
 

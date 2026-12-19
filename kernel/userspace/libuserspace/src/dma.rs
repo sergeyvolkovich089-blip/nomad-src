@@ -108,8 +108,8 @@ pub fn msi_alloc(device: CapHandle, kind: CapKind, cpu: usize) -> (SysResult, u6
 
 /// `MSI_FREE(irq_handle, irq_kind)` — право `WRITE` на капе линии
 /// (шаг 25): гасит IRTE, снимает привязку, возвращает линию в пул.
-/// Таблицу устройства раз маскирует драйвер сам; кап линии остаётся
-/// (линии глобальны, как GSI).
+/// Таблицу устройства раз маскирует драйвер сам; кап линии и ссылки
+/// на неё гаснут — линия может уйти другому драйверу.
 pub fn msi_free(irq: CapHandle, irq_kind: CapKind) -> SysResult {
     syscall2(abi::SYS_MSI_FREE, irq.0, irq_kind.to_arg())
 }

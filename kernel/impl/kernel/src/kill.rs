@@ -423,7 +423,7 @@ fn finish_process_teardown<A: Arch>(
     // 2026-12-09: its devices and DMA mappings —
     // IOMMU unmap + invalidation now, long before
     // `dead_frames` below hands frames back.
-    retire_dead_dma(&gone, owner, procs);
+    retire_dead_dma(&gone, owner, procs, nt);
     // PROCS (шаг 22): процесс покинул группу — квота
     // вернулась по полю группы умершего.
     if let Some(g) = gone.group()
@@ -680,17 +680,28 @@ fn release_orphans(orphans: &[system_types::unmap::Orphan]) {
 /// reach it (what others still map stays pinned by `maps_frame`).
 /// References to the dead mappings are not swept: their records are
 /// gone, and a generation-checked id never resolves to a new one.
-fn retire_dead_dma<P: Arch>(
+fn retire_dead_dma<A: Arch, P: Arch>(
     gone: &system_types::task::Process<P>,
     owner: ProcessId,
     procs: &system_types::process_table::ProcessTable<P>,
+    nt: &NotificationTable<A>,
 ) {
-    use system_types::kobject::DeviceKObj;
+    use system_types::kobject::{DeviceKObj, IRQKObj};
     let Some(dma) = crate::boot::DMA.get() else {
         return;
     };
     for oid in gone.owned_object_ids::<DeviceKObj>() {
         let _ = revoke_refs_of_dead_owner(procs, DeviceKObj::OBJID, oid);
+    }
+    // MSI-линии мёртвого драйвера — в пул домена: IRTE гаснет, привязка
+    // снимается, чужие ссылки гаснут (аудит 2026-12-19: раньше линии
+    // утекали — все 96 домена).
+    for line in dma.msi.take_owner_lines(owner) {
+        let _ = dma.bridge.free_msi(line);
+        nt.unbind_irq(line);
+        dma.msi.free(line);
+        let oid = NotificationTable::<A>::irq_object_id(line);
+        let _ = revoke_refs_of_dead_owner(procs, IRQKObj::OBJID, oid);
     }
     let dead = dma.retire_dead_owner(owner, gone);
     if dead == system_impl::dma::DeadDma::default() {

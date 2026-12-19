@@ -1074,7 +1074,8 @@ static inline int64_t nomad_msi_alloc(nomad_cap_t device,
 
 /** `MSI_FREE(irq, kind)` (право WRITE; шаг 25): гасит IRTE, снимает
  *  привязку, возвращает линию в пул. Таблицу устройства раз маскирует
- *  драйвер сам; кап линии остаётся (линии глобальны, как GSI). */
+ *  драйвер сам; кап линии и ссылки на неё гаснут (линия может уйти
+ *  другому драйверу). */
 static inline int64_t nomad_msi_free(nomad_cap_t irq,
                                      enum nomad_cap_kind kind)
 {

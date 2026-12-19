@@ -36,7 +36,7 @@ use alloc::vec::Vec;
 
 use ksync::Mutex;
 
-use system_types::capability::{CapError, CapabilityData, Rights};
+use system_types::capability::{CapError, CapabilityData, KernelObjectIndex, Rights};
 use system_types::device::{DeviceError, DeviceTable, DmaError, DmaRecord, DmaTable};
 use system_types::iova::IovaArena;
 use system_types::kobject::{DmaMappingKObj, DeviceKObj, IRQKObj};
@@ -148,13 +148,15 @@ pub trait DmaBridge {
 ///
 /// Политика — как у хендлов IRTE и индексов каналов: монотонный
 /// счётчик, снятие — в LIFO-пул (горячий реюз), исчерпание — честный
-/// `None`. Линии глобальны и переживают процессы (как GSI): кап
-/// `IRQKObj` держит `object_id` с индексом линии.
+/// `None`. У каждой живой линии есть владелец: смерть драйвера
+/// возвращает его линии в пул (аудит 2026-12-19 — раньше они утекали).
 pub struct MsiLines {
     /// Число выданных из домена (счётчик монотонен).
     allocated: core::sync::atomic::AtomicUsize,
     /// Снятые линии (LIFO-реюз).
     free: Mutex<Vec<u32>>,
+    /// Владелец каждой живой линии (номер линии, процесс).
+    owners: Mutex<Vec<(u32, ProcessId)>>,
 }
 
 impl MsiLines {
@@ -163,12 +165,14 @@ impl MsiLines {
         Self {
             allocated: core::sync::atomic::AtomicUsize::new(0),
             free: Mutex::new(Vec::new()),
+            owners: Mutex::new(Vec::new()),
         }
     }
 
-    /// Выделить линию домена MSI; `None` — домен исчерпан.
-    pub fn alloc(&self) -> Option<IrqId> {
+    /// Выделить линию домена MSI владельцу; `None` — домен исчерпан.
+    pub fn alloc(&self, owner: ProcessId) -> Option<IrqId> {
         if let Some(line) = self.free.lock().pop() {
+            self.owners.lock().push((line, owner));
             return Some(IrqId::new(line));
         }
         loop {
@@ -188,7 +192,9 @@ impl MsiLines {
                 )
                 .is_ok()
             {
-                return Some(IrqId::new(MSI_IRQ_BASE + n as u32));
+                let line = MSI_IRQ_BASE + n as u32;
+                self.owners.lock().push((line, owner));
+                return Some(IrqId::new(line));
             }
         }
     }
@@ -196,7 +202,23 @@ impl MsiLines {
     /// Вернуть линию в пул (после гашения IRTE).
     pub fn free(&self, irq: IrqId) {
         debug_assert!(irq.is_msi(), "в пул домена MSI — только MSI-линия");
+        self.owners.lock().retain(|&(l, _)| l != irq.as_u32());
         self.free.lock().push(irq.as_u32());
+    }
+
+    /// Снять и вернуть все линии владельца (смерть драйвера): IRTE и
+    /// привязку гасит вызывающий, линии возвращаются `free`.
+    pub fn take_owner_lines(&self, owner: ProcessId) -> Vec<IrqId> {
+        let mut out = Vec::new();
+        self.owners.lock().retain(|&(l, p)| {
+            if p == owner {
+                out.push(IrqId::new(l));
+                false
+            } else {
+                true
+            }
+        });
+        out
     }
 }
 
@@ -823,7 +845,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         } else {
             Some(CpuId::new(args[2] as u32))
         };
-        let Some(line) = dma.msi.alloc() else {
+        let Some(line) = dma.msi.alloc(ctx.proc) else {
             return Err(SysError::Dma(dma_code::MSI_EXHAUSTED));
         };
         // IRTE: сбой — линия назад в пул ДО каких-либо последствий
@@ -863,9 +885,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
     ///
     /// Гасит IRTE (not-present + IEC-инвалидация бэкенда), снимает
     /// привязку линии (привязка живёт у очереди нотификаций) и
-    /// возвращает линию в пул домена. Кап остаётся у вызывающего —
-    /// линии глобальны (как GSI): следующая MSI_ALLOC может выдать её
-    /// снова. Демонтаж таблицы устройства — за драйвером.
+    /// возвращает линию в пул домена. Кап линии и ссылки на неё гаснут:
+    /// следующая MSI_ALLOC может выдать линию другому драйверу, и
+    /// прежний кап не должен управлять чужой линией (аудит 2026-12-19;
+    /// раньше кап оставался у вызывающего). Демонтаж таблицы
+    /// устройства — за драйвером.
     pub fn msi_free(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
         let dma = self.dma.as_ref().ok_or(SysError::Dma(dma_code::DMA_NO_IOMMU))?;
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
@@ -881,6 +905,13 @@ impl<'a, A: Arch> Syscall<'a, A> {
         dma.bridge.free_msi(irq).map_err(|e| SysError::Dma(msi_code(e)))?;
         self.nt.unbind_irq(irq);
         dma.msi.free(irq);
+        // Линия уходит следующему владельцу: кап и ссылки не должны
+        // пережить её. Под серий-локом объекта — против mint в полёте.
+        {
+            let _obj = OBJECT_LOCKS.lock(irq_object);
+            let _ = self.procs.remove_refs_everywhere(IRQKObj::OBJID, irq_object);
+            self.procs.remove_owned_everywhere::<IRQKObj>(irq_object);
+        }
         Ok(0)
     }
 }
