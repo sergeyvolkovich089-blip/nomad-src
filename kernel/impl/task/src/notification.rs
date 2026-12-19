@@ -521,7 +521,11 @@ impl<A: Arch> NotificationTable<A> {
         let mut interrupted = false;
 
         reg.with_task_mut(cpu, id, |rec| {
-            if interruptible && rec.task.intr_pending {
+            if rec.task.kill_pending {
+                // Приговорённая задача не засыпает: её добьёт собственная
+                // безопасная точка после возврата сисколла (аудит 2026-12-19).
+                interrupted = true;
+            } else if interruptible && rec.task.intr_pending {
                 rec.task.intr_pending = false;
                 interrupted = true;
             } else if by_kick && rec.task.kick_ready() {

@@ -263,6 +263,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
             match self.mark_kill(tid, system_types::task::TASK_DEATH_KILL) {
                 Ok(_) => marked += 1,
                 Err(SysError::QueueExhausted) => break,
+                // Задача умерла сама между снимком и приговором: казнить
+                // некого — обход группы продолжается (аудит 2026-12-19).
+                Err(SysError::Registry(task_manager::registry::RegistryError::Unknown(_))) => {}
                 Err(e) => return Err(e),
             }
         }

@@ -1421,6 +1421,9 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame) -> bool {
     };
     let need = {
         let mut q = queue_lock();
+        // Пробуждение, встретившее лок очереди, осталось в mailbox этого
+        // CPU: без дренажа оно ждёт следующего выбора (аудит 2026-12-19).
+        nt.drain_wakes(reg, cpu, &mut q);
         let best = q.best_priority(reg, cpu);
         // Strictly better, or an equal one whose fair turn has come.
         should_preempt(best, cur_prio) || (best.is_some_and(|b| b <= cur_prio) && q.turn_over())

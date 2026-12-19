@@ -492,6 +492,12 @@ impl<A: Arch> TaskRegistry<A> {
                 home: Some(rec.home),
             });
         }
+        if matches!(rec.task.state, TaskState::Blocked { .. } | TaskState::Faulted { .. }) {
+            // Спящую/фолтнувшую задачу не крадут: токен пробуждения уже
+            // летит на home, и enqueue нашёл бы задачу ушедшей — потеря
+            // пробуждения (аудит 2026-12-19). Отказ — steal вернёт её в L1.
+            return Err(RegistryError::NotOwner { home: Some(rec.home) });
+        }
         if rec.task.ctx.on_cpu() {
             // Новый CPU запустил бы задачу на стеке, который прежний ещё
             // не покинул, с недописанным kernel_rsp.

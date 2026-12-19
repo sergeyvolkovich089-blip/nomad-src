@@ -314,6 +314,35 @@ fn task_kill_of_blocked_victim_is_reapable_cross_core() {
     assert!(c.env.reg.shadow(tid).is_none(), "запись снята с реестра");
 }
 
+/// A victim sentenced while in user mode whose next syscall blocks: no
+/// safe point comes after the park, so the sentence must reach it there.
+#[test]
+fn a_running_victim_that_parks_is_still_killed() {
+    let _kill_guard = KILL_QUEUE_LOCK.lock();
+    let c = setup_with(8);
+    let victim = spawn_victim(&c, 50);
+    let tid = tid_of(&c, victim);
+    assert_eq!(c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap().id, tid);
+    let h = ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
+    assert_eq!(ok(&c, abi::SYS_TASK_KILL, [victim, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    let sc = c.env.syscall();
+    let ctx = c.env.ctx(tid, c.pid);
+    let mut f = frame(
+        abi::SYS_SLEEP_WAIT,
+        [h, abi::CAP_KIND_OWNED, abi::SLEEP_DEADLINE_FOREVER, 0, 0, 0],
+    );
+    let flow = sc.dispatch(&ctx, &mut f, &mut c.env.queue.lock());
+    // Returned: the dispatcher's safe point kills it. Blocked: only the
+    // kill queue can, and a second TASK_KILL must not be a no-op.
+    assert_eq!(ok(&c, abi::SYS_TASK_KILL, [victim, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    let queued = crate::kill_flow::take_all().iter().any(|(t, _)| *t == tid);
+    let parked = c.env.reg.blocked_queue(tid).is_some();
+    assert!(
+        flow == SyscallFlow::Returned || queued,
+        "sentenced, parked={parked}, not in the kill queue: it lives for ever"
+    );
+}
+
 // ---------- EXIT_BIND / FAULT_BIND ----------
 
 #[test]
