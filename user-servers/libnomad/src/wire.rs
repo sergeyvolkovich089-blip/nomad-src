@@ -404,6 +404,17 @@ impl<'a> RingPublish<'a> {
     /// for this publication is returned (the slot index) — the caller
     /// sends it after this returns.
     pub fn publish(&self, frame: &SlotFrame) -> Result<u64, RingError> {
+        let Ok(counter) = self.publish_with(frame, |_| Ok::<(), core::convert::Infallible>(()))?;
+        Ok(counter)
+    }
+
+    /// Publish before notifying so a woken server can read the slot.
+    /// A failed notification leaves the slot unannounced and reusable.
+    pub(crate) fn publish_with<E>(
+        &self,
+        frame: &SlotFrame,
+        notify: impl FnOnce(u64) -> Result<(), E>,
+    ) -> Result<Result<u64, E>, RingError> {
         let h = self.header;
         if h
             .publish_lock
@@ -413,7 +424,7 @@ impl<'a> RingPublish<'a> {
             return Err(RingError::Busy);
         }
         let tail = h.tail.load(Ordering::Relaxed);
-        if tail.wrapping_sub(h.head.load(Ordering::Relaxed)) >= SLOTS as u64 {
+        if tail.wrapping_sub(h.head.load(Ordering::Acquire)) >= SLOTS as u64 {
             h.publish_lock.store(0, Ordering::Release);
             return Err(RingError::Full);
         }
@@ -424,8 +435,12 @@ impl<'a> RingPublish<'a> {
         let words = unsafe { core::slice::from_raw_parts_mut(slot as *mut u64, SLOT_WORDS) };
         frame.encode(words).expect("slot geometry is fixed");
         h.tail.store(tail.wrapping_add(1), Ordering::Release);
+        let sent = notify(tail);
+        if sent.is_err() {
+            h.tail.store(tail, Ordering::Release);
+        }
         h.publish_lock.store(0, Ordering::Release);
-        Ok(tail)
+        Ok(sent.map(|()| tail))
     }
 }
 
@@ -457,6 +472,33 @@ impl<'a> RingConsume<'a> {
             );
             SlotFrame::decode(words, cap_override)
         }
+    }
+
+    /// Consume the frame named by the doorbell. Earlier slots without
+    /// a doorbell can be skipped, including those left by older clients.
+    pub(crate) fn take_announced(
+        &self,
+        kind: u64,
+        seq: u64,
+        aux: u64,
+        caps: Option<[u64; 4]>,
+    ) -> Option<(u64, SlotFrame)> {
+        let h = self.header;
+        let head = h.head.load(Ordering::Relaxed);
+        let pending = h.tail.load(Ordering::Acquire).wrapping_sub(head);
+        let distance = u64::from((aux as u32).wrapping_sub(head as u32));
+        if pending > SLOTS as u64 || distance >= pending {
+            return None;
+        }
+        let counter = head.wrapping_add(distance);
+        // The matching doorbell was sent successfully, so the publisher
+        // cannot retract this slot. Head still pins it.
+        let frame = unsafe { self.peek(counter, caps) }?;
+        if (frame.kind, frame.seq) != (kind, seq) {
+            return None;
+        }
+        h.head.store(counter.wrapping_add(1), Ordering::Release);
+        Some((counter, frame))
     }
 
     /// Takes the next published frame (acquire-loads `tail`, copies
@@ -592,6 +634,22 @@ mod tests {
             unsafe { RingHeader::validate(base) }.err(),
             Some(RingError::BadLayout)
         );
+    }
+
+    #[test]
+    fn failed_notification_gives_the_slot_back() {
+        let frame = TestFrame::new();
+        let header = frame.header();
+        let publisher = RingPublish::bind(header);
+        for _ in 0..SLOTS {
+            let result = publisher.publish_with(&SlotFrame::default(), |counter| {
+                assert_eq!(counter, 0);
+                Err("channel full")
+            });
+            assert_eq!(result, Ok(Err("channel full")));
+            assert_eq!(header.pending(), 0);
+        }
+        assert_eq!(publisher.publish(&SlotFrame::default()), Ok(0));
     }
 
     #[test]

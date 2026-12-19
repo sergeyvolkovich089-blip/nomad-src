@@ -371,7 +371,7 @@ mod tests {
         fn watch_ctx(&mut self, _p: u64, _e: u64, _b: u64) -> Result<(), u64> {
             Ok(())
         }
-        fn task_start(&mut self, _p: u64, _i: u64, _s: u64, _a: u64, _t: u64) -> Result<(), u64> {
+        fn task_start(&mut self, _p: u64, _i: u64, _s: u64, _a: u64, _t: u64, _d: Option<(u64, u64)>) -> Result<(), u64> {
             Ok(())
         }
         fn session_ended(&mut self, _: u64, id: u64) -> bool { id == 42 }

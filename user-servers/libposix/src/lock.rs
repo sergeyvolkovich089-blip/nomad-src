@@ -155,7 +155,7 @@ pub static STATE: StateLock = StateLock::new();
 
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 mod count {
-    use crate::thread::tls::LIB_DEPTH;
+    use crate::thread::tls::{KICKED, LIB_DEPTH};
 
     pub fn get() -> usize {
         let v: usize;
@@ -174,6 +174,26 @@ mod count {
                 options(nostack, preserves_flags));
         }
     }
+
+    pub fn set_kicked(v: usize) {
+        // SAFETY: as in `get`.
+        unsafe {
+            core::arch::asm!("mov qword ptr fs:[{at}], {v}", at = const KICKED, v = in(reg) v,
+                options(nostack, preserves_flags));
+        }
+    }
+
+    /// Reads and clears the mark in one instruction: a kick comes
+    /// between instructions of this very thread.
+    pub fn take_kicked() -> bool {
+        let mut v = 0usize;
+        // SAFETY: as in `get`.
+        unsafe {
+            core::arch::asm!("xchg qword ptr fs:[{at}], {v}", at = const KICKED, v = inout(reg) v,
+                options(nostack, preserves_flags));
+        }
+        v != 0
+    }
 }
 
 #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
@@ -181,6 +201,15 @@ mod count {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static DEPTH: AtomicUsize = AtomicUsize::new(0);
+    static KICKED: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn set_kicked(v: usize) {
+        KICKED.store(v, Ordering::Relaxed);
+    }
+
+    pub fn take_kicked() -> bool {
+        KICKED.swap(0, Ordering::Relaxed) != 0
+    }
 
     pub fn get() -> usize {
         DEPTH.load(Ordering::Relaxed)
@@ -196,6 +225,7 @@ mod count {
 pub(crate) fn reset_after_fork() {
     STATE.release_all();
     count::set(0);
+    count::set_kicked(0);
 }
 
 /// This thread's libposix calls in flight.
@@ -209,9 +239,27 @@ pub fn enter() {
 }
 
 /// One call fewer (never below zero: a handler that long-jumped out
-/// left the count at zero).
+/// left the count at zero). The last one takes up a kick that came
+/// during the call ([`note_kick`]): the caller holds no lock by now.
 pub fn leave() {
+    leave_quiet();
+    if count::get() == 0 && count::take_kicked() {
+        #[cfg(target_os = "none")]
+        crate::real::c::posix_async_poll();
+    }
+}
+
+/// [`leave`] that puts a noted kick off to the next one.
+pub fn leave_quiet() {
     count::set(count::get().saturating_sub(1));
+}
+
+/// The upcall found this thread inside a call. The kernel's kick is
+/// spent, and the call may be past its last look at the signal door:
+/// [`leave`] looks again. Without the mark the signal waited for the
+/// program's next call that polls.
+pub fn note_kick() {
+    count::set_kicked(1);
 }
 
 /// Sets the count to zero; the answer is for [`resume`].

@@ -444,15 +444,17 @@ impl RealSeam {
             SysResult::Ok(h) => CapHandle(h),
             SysResult::Err(code) => return Err(code as u64),
         };
-        match task::task_ctx_create(tcb, CapKind::Owned, APP_PRIO) {
+        let created = task::task_ctx_create(tcb, CapKind::Owned, APP_PRIO);
+        let released = nomad::cap::cap_destroy_owned(tcb);
+        match created {
             SysResult::Ok(h) => {
                 tasks::record(proc, h as u64);
-                Ok(CapHandle(h))
+                match released {
+                    SysResult::Ok(_) => Ok(CapHandle(h)),
+                    SysResult::Err(code) => Err(code as u64),
+                }
             }
-            SysResult::Err(code) => {
-                let _ = nomad::cap::cap_destroy_owned(tcb);
-                Err(code as u64)
-            }
+            SysResult::Err(code) => Err(code as u64),
         }
     }
 
@@ -1119,6 +1121,7 @@ impl LaunchSeam for RealSeam {
         sp: u64,
         _arg: u64,
         _tls: u64,
+        death: Option<(u64, u64)>,
     ) -> Result<(), u64> {
         // 1. The tranche: the birthright grants this launch minted, in
         //    mint order, baked into one page (the loader's discipline —
@@ -1161,6 +1164,9 @@ impl LaunchSeam for RealSeam {
             self_as_handle as usize,
         ) {
             return Err(c as u64);
+        }
+        if let Some((ep, badge)) = death {
+            self.watch_ctx(proc, ep, badge)?;
         }
         match task::task_start(ctx, CapKind::Owned) {
             SysResult::Ok(_) => {}
@@ -1238,20 +1244,22 @@ impl LaunchSeam for RealSeam {
         self.clone_fs(fs_cap, handles, if posix_root { fs::FS_CLONE_POSIX } else { 0 }).map(Some)
     }
 
-    fn fs_lock_move(&mut self, source: u64, target: u64) {
-        let Some(mut conn) = ReadConn::open(source, self.as_cap, self.ring_va + 0x2000) else { return };
+    fn fs_lock_move(&mut self, source: u64, target: u64, commit: bool) -> Result<(), u64> {
+        let mut conn = ReadConn::open(source, self.as_cap, self.ring_va + 0x2000).ok_or(0x1F2u64)?;
         let void = CapHandle(VOID_CAP as usize);
         let mut msg = nomad::MsgRegs::ZEROED;
-        msg.r[1] = fs::FS_OP_LOCK_MOVE;
+        msg.r[1] = if commit { fs::FS_OP_LOCK_MOVE_COMMIT } else { fs::FS_OP_LOCK_MOVE_PREPARE };
         msg.r[2] = 1;
         msg.r[4] = target;
         let mut reply_caps = [void; 4];
-        let _ = conn.get().call(&mut msg, &[void; 4], &mut reply_caps);
+        conn.get().call(&mut msg, &[void; 4], &mut reply_caps).map_err(|_| 0x1F3u64)?;
         for cap in reply_caps {
-            if cap.0 as u64 != VOID_CAP {
+            if cap != void {
                 let _ = nomad::cap::cap_destroy(cap);
             }
         }
+        let reply = fs::Reply::decode(&[msg.r[1], msg.r[2], msg.r[3], msg.r[4]], &[VOID_CAP; 4]);
+        if reply.status == fs::FS_OK { Ok(()) } else { Err(reply.status) }
     }
 
     fn fs_give(&mut self, source: u64, target: u64, handles: &[u64]) -> Result<(), u64> {

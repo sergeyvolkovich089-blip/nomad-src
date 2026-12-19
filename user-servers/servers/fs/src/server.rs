@@ -228,6 +228,8 @@ pub struct Session {
     /// The session this one was cloned from (2026-12-17): only that
     /// session may hand it open handles ([`Vfs::give`]).
     cloned_from: Option<u64>,
+    /// The source of a prepared exec lock transfer, until commit.
+    pending_lock_move: Option<u64>,
     auth_session: u64,
 }
 
@@ -1025,6 +1027,7 @@ impl Vfs {
             uid: session.uid,
             auth_session: session.auth_session,
             cloned_from: Some(source),
+            pending_lock_move: None,
         };
         self.handle_spent += clone.charge;
         for fid in clone.fids.values() {
@@ -1278,6 +1281,7 @@ impl Vfs {
                 uid: None,
                 auth_session: 0,
                 cloned_from: None,
+                pending_lock_move: None,
             },
         );
         // The attach handle rides every registration (the Tattach
@@ -1327,6 +1331,13 @@ impl Vfs {
     pub fn drop_session(&mut self, brand: u64) -> bool {
         let Some(session) = self.sessions.remove(&brand) else { return false };
         self.handle_spent = self.handle_spent.saturating_sub(session.charge);
+        // An ended source can no longer receive a rollback. Clear its
+        // markers before a later session can reuse the source brand.
+        for child in self.sessions.values_mut() {
+            if child.pending_lock_move == Some(brand) {
+                child.pending_lock_move = None;
+            }
+        }
         for desc in session.descriptions.values() {
             desc.release(brand);
         }
@@ -1334,12 +1345,17 @@ impl Vfs {
             self.unref_node(fid.backend, fid.node);
         }
         self.watches.retain(|&(b, _), _| b != brand);
-        self.locks.drop_owner(brand);
+        if let Some(source) = session.pending_lock_move.filter(|source| self.sessions.contains_key(source)) {
+            self.locks.move_owner(brand, source, |_| true);
+        } else {
+            self.locks.drop_owner(brand);
+        }
         true
     }
 
     pub(crate) fn clear_session_handles(&mut self, brand: u64) {
         let Some(session) = self.sessions.get_mut(&brand) else { return };
+        let source = session.pending_lock_move.take();
         self.handle_spent = self.handle_spent.saturating_sub(core::mem::take(&mut session.charge));
         for desc in core::mem::take(&mut session.descriptions).values() {
             desc.release(brand);
@@ -1348,7 +1364,11 @@ impl Vfs {
             self.unref_node(fid.backend, fid.node);
         }
         self.watches.retain(|&(owner, _), _| owner != brand);
-        self.locks.drop_owner(brand);
+        if let Some(source) = source.filter(|source| self.sessions.contains_key(source)) {
+            self.locks.move_owner(brand, source, |_| true);
+        } else {
+            self.locks.drop_owner(brand);
+        }
         let _ = self.mint_root(brand);
     }
 
@@ -2602,6 +2622,9 @@ impl Vfs {
         let mut out = *rec;
         match rec.cmd {
             fs::FS_LOCK_SET => {
+                if let Some(session) = self.sessions.get_mut(&brand) {
+                    session.pending_lock_move = None;
+                }
                 self.locks.set(key, brand, rec.pid, rec.start, rec.end, kind).map_err(refusal)?;
             }
             fs::FS_LOCK_GET => {
@@ -2617,6 +2640,9 @@ impl Vfs {
                 }
             }
             fs::FS_LOCK_UNLOCK_ALL => {
+                if let Some(session) = self.sessions.get_mut(&brand) {
+                    session.pending_lock_move = None;
+                }
                 self.locks.unlock_all(key, brand);
                 out.pid = self.locks.held_by(brand) as u64;
             }
@@ -2635,9 +2661,34 @@ impl Vfs {
         if session.cloned_from != Some(source) {
             return Err(FS_E_PERM);
         }
+        if session.pending_lock_move.is_some() || self.session(source)?.pending_lock_move.is_some() {
+            return Err(fs::FS_E_BUSY);
+        }
         let held: alloc::collections::BTreeSet<(usize, NodeId)> =
             session.fids.values().map(|f| (f.backend, f.node)).collect();
         self.locks.move_owner(source, target, |key| held.contains(&key));
+        Ok(())
+    }
+
+    pub fn prepare_lock_move(&mut self, source: u64, target: u64) -> Result<(), u64> {
+        let session = self.session(target)?;
+        if session.pending_lock_move == Some(source) {
+            return Ok(());
+        }
+        if session.pending_lock_move.is_some() || self.locks.held_by(target) != 0 {
+            return Err(fs::FS_E_BUSY);
+        }
+        self.lock_move(source, target)?;
+        self.sessions.get_mut(&target).unwrap().pending_lock_move = Some(source);
+        Ok(())
+    }
+
+    pub fn commit_lock_move(&mut self, source: u64, target: u64) -> Result<(), u64> {
+        let session = self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?;
+        if session.cloned_from != Some(source) {
+            return Err(FS_E_PERM);
+        }
+        session.pending_lock_move = None;
         Ok(())
     }
 

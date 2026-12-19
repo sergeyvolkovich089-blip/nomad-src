@@ -845,9 +845,9 @@ pub trait TaskPlane {
     /// channel — drained at the poll points, landed in the broker.
     /// The default is the empty word (no door: nothing to drain — the
     /// battery's fakes never see a cross-process signal).
-    fn drain_signals(&mut self) -> Vec<u64> {
-        Vec::new()
-    }
+    /// Each word goes to `land`; nothing here allocates (a stop drains
+    /// on a thread that may have been interrupted inside `malloc`).
+    fn drain_signals(&mut self, _land: &mut dyn FnMut(u64)) {}
 
     /// Job control: tells the process manager this process stopped on
     /// `sig` (its launcher's `WUNTRACED` and `SIGCHLD`).
@@ -1202,14 +1202,12 @@ impl TaskPlane for FakeTaskPlane {
     /// The door's drain (the F round's battery word): every marked
     /// word in the script lands as its signal number; the script
     /// empties whole (the poll point's own word).
-    fn drain_signals(&mut self) -> Vec<u64> {
-        let mut out = Vec::new();
+    fn drain_signals(&mut self, land: &mut dyn FnMut(u64)) {
         for word in self.door_words.drain(..) {
             if (1..=31).contains(&(word & 0x7F)) {
-                out.push(word & !permabi::PM_SIGNAL_MARK);
+                land(word & !permabi::PM_SIGNAL_MARK);
             }
         }
-        out
     }
 
     /// The cross-process signal word (the fake's record: the pm

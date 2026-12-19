@@ -1431,17 +1431,15 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                         None => req.arg == 0 || a.pid == req.arg,
                     }
             };
-            // A named pid or a group with nothing of ours in it: not
-            // ours to wait on. Any child with none at all: the plain
-            // "nothing yet" word (the old answer; libposix says ECHILD
-            // from its own book first).
-            let mut any = false;
+            // Only a live child can produce a new event. An exited
+            // child excluded by NO_EXITED must not keep this wait open.
+            let mut live = false;
             let mut found = None;
             for a in state.registry.all() {
                 if !in_scope(&a) {
                     continue;
                 }
-                any = true;
+                live |= a.exit.is_none();
                 if let Some(word) = waitable(&a, flags) {
                     found = Some((a, word));
                     break;
@@ -1461,7 +1459,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 let who = if req.arg == 0 || group.is_some() { app.pid } else { 1 };
                 return Reply::waited(req.tag, who, word);
             }
-            if !any && (req.arg != 0 || group.is_some()) {
+            if !live && (req.arg != 0 || group.is_some() || flags & permabi::PM_WAIT_FLAG_NO_EXITED != 0) {
                 drop_wake(seam);
                 return Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg);
             }
@@ -1469,7 +1467,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             // handle rode the request — else the poll word. A group
             // wait parks on any child's word.
             let _ = flags & PM_WAIT_FLAG_NOHANG;
-            let parked = flags & PM_WAIT_FLAG_PARK != 0 && req.caps[0] != VOID_CAP && any;
+            let parked = flags & PM_WAIT_FLAG_PARK != 0 && req.caps[0] != VOID_CAP && live;
             let key = if group.is_some() { 0 } else { req.arg };
             match parked.then(|| state.waits.register(brand, key, req.caps[0])) {
                 Some(Ok(old)) => {
@@ -1663,7 +1661,7 @@ mod tests {
         cloned_from: Vec<u64>,
         /// `fs_give` calls: (source, target brand, handles).
         gives: Vec<(u64, u64, Vec<u64>)>,
-        lock_moves: Vec<(u64, u64)>,
+        lock_moves: Vec<(u64, u64, bool)>,
         give_refusal: Option<u64>,
         /// `net_word` calls: (door, op, a0, a1).
         nets: Vec<(u64, u64, u64, u64)>,
@@ -1766,8 +1764,9 @@ mod tests {
                 _ => Ok(()),
             }
         }
-        fn fs_lock_move(&mut self, source: u64, target: u64) {
-            self.lock_moves.push((source, target));
+        fn fs_lock_move(&mut self, source: u64, target: u64, commit: bool) -> Result<(), u64> {
+            self.lock_moves.push((source, target, commit));
+            Ok(())
         }
         fn fs_give(&mut self, source: u64, target: u64, handles: &[u64]) -> Result<(), u64> {
             if let Some(e) = self.give_refusal {
@@ -1847,12 +1846,16 @@ mod tests {
         }
         fn task_start(
             &mut self,
-            _proc: u64,
+            proc: u64,
             _ip: u64,
             _sp: u64,
             _arg: u64,
             _tls: u64,
+            death: Option<(u64, u64)>,
         ) -> Result<(), u64> {
+            if let Some((ep, badge)) = death {
+                self.watch_ctx(proc, ep, badge)?;
+            }
             self.log.push("start");
             if self.fail_step == Some("start") {
                 return Err(77);
@@ -2338,7 +2341,7 @@ mod tests {
         // The effect order (the pipeline's contract): read → load →
         // ep → mint(+0) → grant(+1 doorbell, badged pid) → mint(+2
         // pool) → grant(fs) → grant(timer) → grant(pm) → keeper →
-        // start → watch-ctx (ON the ctx) → mint-launcher.
+        // mint-launcher → watch-ctx (before the first instruction) → start.
         assert_eq!(
             seam.log,
             vec![
@@ -2352,9 +2355,9 @@ mod tests {
                 "grant",
                 "grant",
                 "keeper",
-                "start",
-                "watch-ctx",
                 "mint-launcher",
+                "watch-ctx",
+                "start",
             ]
         );
         assert_eq!(apps.len(), 1);
@@ -2388,7 +2391,13 @@ mod tests {
                 assert!(seam.drops.is_empty());
             } else {
                 assert!(seam.log.contains(&"ep"));
-                assert_eq!(seam.drops, [first_cap]);
+                if step == "start" {
+                    // The launcher's view is prepared before TASK_START
+                    // and must be destroyed along with the service cap.
+                    assert_eq!(seam.drops, [seam.next_cap - 1, first_cap]);
+                } else {
+                    assert_eq!(seam.drops, [first_cap]);
+                }
             }
 
             seam.fail_step = None;
@@ -2863,7 +2872,7 @@ mod tests {
         let keep = netsockabi::NS_OP_KEEP;
         assert_eq!(seam.nets, [(0x66, keep, pid, 5), (0x66, keep, pid, 0)]);
         // FS v12: the old session's advisory locks move to the new one.
-        assert_eq!(seam.lock_moves, [(0x40, 0x821)]);
+        assert_eq!(seam.lock_moves, [(0x40, 0x821, false), (0x40, 0x821, true)]);
         // A respawn refused after its session was cloned moves none: the
         // old image runs on with them.
         assert_eq!(serve(&mut perm, &mut seam, arm, pid).status, PM_OK);
@@ -2871,7 +2880,14 @@ mod tests {
         seam.cloned_from.clear();
         assert_ne!(serve(&mut perm, &mut seam, Request { caps, ..launch_req() }, pid).status, PM_OK);
         assert_eq!(seam.cloned_from, [0x40], "refused past the clone");
-        assert_eq!(seam.lock_moves.len(), 1, "a refused execve keeps the old image's locks");
+        assert_eq!(seam.lock_moves.len(), 2, "a refused execve keeps the old image's locks");
+
+        // A failed lift ends the prepared FS clone without a commit.
+        assert_eq!(serve(&mut perm, &mut seam, arm, pid).status, PM_OK);
+        seam.fail_step = Some("start");
+        assert_ne!(serve(&mut perm, &mut seam, Request { caps, ..launch_req() }, pid).status, PM_OK);
+        assert_eq!(seam.lock_moves[2..], [(0x40, 0x821, false)]);
+        assert!(perm.registry.by_pid(pid).is_some());
     }
 
     /// A service whose server ended for good (srv-init revoked its door)
@@ -3336,6 +3352,30 @@ mod tests {
         assert_eq!(reaped.word0, 1);
         assert_eq!(reaped.word1, (1 << 60) | 3);
         assert_eq!(perm.registry.len(), 0);
+    }
+
+    #[test]
+    fn stop_only_wait_does_not_park_on_an_exited_child() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        perm.registry.add(App {
+            brand: 100, pid: 101, task_id: 101, exit: Some(permabi::PM_DEATH_EXIT),
+            ..Default::default()
+        }).unwrap();
+        let req = Request {
+            opcode: PM_OP_WAIT,
+            tag: 1,
+            arg: 101,
+            arg2: permabi::PM_WAIT_FLAG_PARK | permabi::PM_WAIT_FLAG_STOPPED | permabi::PM_WAIT_FLAG_NO_EXITED,
+            caps: [0x55, VOID_CAP, VOID_CAP, VOID_CAP],
+        };
+        assert_eq!(serve(&mut perm, &mut seam, req, 100).status, PM_E_NO_TASK);
+        assert_eq!(serve(&mut perm, &mut seam, Request { arg: 0, ..req }, 100).status, PM_E_NO_TASK);
+        assert_eq!(perm.waits.len(), 0);
+        assert!(perm.registry.by_pid(101).is_some(), "an exit wait may still reap it");
     }
 
     #[test]

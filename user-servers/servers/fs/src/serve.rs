@@ -18,23 +18,10 @@
 //! window cap in reply caps[0] (the train moves it back), every other
 //! slot void.
 //!
-//! ## The async delivery contract (the §7 correction)
-//!
-//! `IPC_SEND` on a full channel blocks the sender (the kernel's
-//! rendezvous rule). A single-threaded server therefore cannot send
-//! completions before replying: the ring's caller is parked awaiting
-//! the DONE word, nobody drains the completion endpoint, and the
-//! server deadlocks mid-request. The async BATCH rides **NOTIFY
-//! delivery** instead: the client fire-and-forgets the request (a
-//! `ClientSession::send` at the service doorbell — the parked server
-//! takes it immediately), then drains its completion endpoint; the
-//! server executes, sends one completion per entry (the requester is
-//! draining its endpoint in a loop — a full channel may park the
-//! server between two completions, never past the client's next
-//! recv), and parks again. A REQ-delivered BATCH with the ASYNC flag
-//! set is the deadlock shape and answers `FS_E_BAD_OPCODE`; it
-//! returns per the spec's literal table the day the kernel grows a
-//! non-blocking endpoint enqueue (the open seam, fs-abi-v2.md §7).
+//! Async BATCH uses NOTIFY and a completion channel. Completions retain
+//! their position in the word train across a full channel, while the
+//! server keeps dispatching requests and serving other completion lanes.
+//! A REQ carrying ASYNC is refused with `FS_E_BAD_OPCODE`.
 //!
 //! ## The clock
 //!
@@ -207,7 +194,8 @@ pub struct FsServer<K: KernelSeam> {
     link_sessions: alloc::collections::BTreeSet<u64>,
     /// The read clones among them (die with their client).
     read_clones: alloc::collections::BTreeSet<u64>,
-    /// Per-brand FS operation quota: `brand -> (window_id, ops_in_window)`.
+    /// Per-brand FS operation quota: `brand -> (window start, ops in it)`,
+    /// the start in ms (0 — not read yet: the clock is asked at the limit).
     /// Non-system brands exceeding `FS_BRAND_OPS_PER_WINDOW` in one window
     /// receive `FS_E_BUSY` (CLOSE and END_SESSION are always permitted).
     brand_ops: alloc::collections::BTreeMap<u64, (u64, u32)>,
@@ -244,6 +232,26 @@ pub struct FsServer<K: KernelSeam> {
     /// Data areas whose connection went (or rebound) while a job still
     /// wrote into them: unmapped when the brand's last job is done.
     retired_areas: Vec<(u64, MapView)>,
+    batch_completions: alloc::collections::VecDeque<BatchCompletions>,
+}
+
+const MAX_COMPLETION_BATCHES: usize = 32;
+const MAX_COMPLETION_ENTRIES: usize = 4096;
+
+struct BatchCompletions {
+    endpoint: u64,
+    replies: Vec<Reply>,
+    entry: usize,
+    next_word: usize,
+}
+
+impl BatchCompletions {
+    fn release(self) {
+        for reply in &self.replies[self.entry..] {
+            destroy_invocation_caps([reply.window_cap, VOID_CAP, VOID_CAP, VOID_CAP]);
+        }
+        destroy_invocation_caps([self.endpoint, VOID_CAP, VOID_CAP, VOID_CAP]);
+    }
 }
 
 /// A data request's resolved target and its lane.
@@ -330,6 +338,7 @@ impl<K: KernelSeam> FsServer<K> {
             deferred: None,
             finished: alloc::collections::VecDeque::new(),
             retired_areas: Vec::new(),
+            batch_completions: alloc::collections::VecDeque::new(),
         }
     }
 
@@ -544,28 +553,37 @@ impl<K: KernelSeam> FsServer<K> {
         // Per-brand FS-op quota: prevent a runaway app from starving the
         // server with an unbounded metadata storm. System brands (boot/auth/dev),
         // teardown ops (CLOSE / END_SESSION), and bulk data-plane ops
-        // (READ_DATA / WRITE_DATA / CACHE_PAGE) are exempt so legitimate
-        // high-throughput file copies never hit false EBUSY.
-        const FS_BRAND_OPS_PER_WINDOW: u32 = 65_536;
+        // (READ / WRITE, READ_DATA / WRITE_DATA / CACHE_PAGE) are exempt so
+        // legitimate high-throughput file copies never hit false EBUSY.
+        // The clock is read only at the limit: most ops carry no time
+        // (`reads_no_clock`), and a window keyed by a time they lack never
+        // moved — a launcher, whose session the images are read with, was
+        // refused for good after 65536 pages (2026-12-19).
         let quota_exempt = brand == fs::FS_AUTH_BRAND
             || brand == fs::FS_SERVICE_BRAND
             || brand == (u32::from_le_bytes(*b"devf") as u64)
             || req.opcode == FS_OP_CLOSE
             || req.opcode == fs::FS_OP_END_SESSION
+            || req.opcode == FS_OP_READ
+            || req.opcode == FS_OP_WRITE
+            || req.opcode == fs::FS_OP_WRITE_BUF
             || req.opcode == fs::FS_OP_READ_DATA
             || req.opcode == fs::FS_OP_WRITE_DATA
             || req.opcode == fs::FS_OP_CACHE_PAGE
-            || req.opcode == fs::FS_OP_OFD_END;
+            || req.opcode == fs::FS_OP_OFD_END
+            || req.opcode == fs::FS_OP_LOCK_MOVE_COMMIT;
         if !quota_exempt {
-            let window = if now_ms != 0 { now_ms / 1000 } else { self.tick / 16384 };
-            let entry = self.brand_ops.entry(brand).or_insert((window, 0));
-            if entry.0 != window {
-                *entry = (window, 1);
-            } else if entry.1 >= FS_BRAND_OPS_PER_WINDOW {
-                return Reply::err(req.tag, FS_E_BUSY);
+            let (start, ops) = self.brand_ops.get(&brand).copied().unwrap_or((now_ms, 0));
+            let window = if ops < FS_BRAND_OPS_PER_WINDOW {
+                (start, ops + 1)
             } else {
-                entry.1 += 1;
-            }
+                let now = if now_ms != 0 { now_ms } else { self.now_ms() };
+                if now.saturating_sub(start) < FS_BRAND_WINDOW_MS {
+                    return Reply::err(req.tag, FS_E_BUSY);
+                }
+                (now, 1)
+            };
+            self.brand_ops.insert(brand, window);
         }
 
         match req.opcode {
@@ -610,10 +628,17 @@ impl<K: KernelSeam> FsServer<K> {
                 Err(e) => Reply::err(req.tag, e),
             },
             fs::FS_OP_LOCK => self.op_lock(req.tag, brand, req.handle, req.frame_cap),
-            fs::FS_OP_LOCK_MOVE => match self.vfs.lock_move(brand, req.offset) {
-                Ok(()) => Reply::ok(req.tag, 0, 0),
-                Err(e) => Reply::err(req.tag, e),
-            },
+            fs::FS_OP_LOCK_MOVE | fs::FS_OP_LOCK_MOVE_PREPARE | fs::FS_OP_LOCK_MOVE_COMMIT => {
+                let result = match req.opcode {
+                    fs::FS_OP_LOCK_MOVE_PREPARE => self.vfs.prepare_lock_move(brand, req.offset),
+                    fs::FS_OP_LOCK_MOVE_COMMIT => self.vfs.commit_lock_move(brand, req.offset),
+                    _ => self.vfs.lock_move(brand, req.offset),
+                };
+                match result {
+                    Ok(()) => Reply::ok(req.tag, 0, 0),
+                    Err(e) => Reply::err(req.tag, e),
+                }
+            }
             fs::FS_OP_SESSION_LIMITS => match self.vfs.session_limits(brand) {
                 Ok((quota, held)) => Reply::ok(req.tag, u64::from(quota), held as u64),
                 Err(e) => Reply::err(req.tag, e),
@@ -2268,7 +2293,7 @@ impl<K: KernelSeam> FsServer<K> {
         // The async contract's endpoint: the flag without the
         // endpoint is a malformed word (validate() checks the frame,
         // this checks the raw slot the Request type does not model).
-        if async_mode && completion_ep == VOID_CAP {
+        if async_mode && (completion_ep == 0 || completion_ep == VOID_CAP) {
             return Reply::err(tag, FS_E_BOUNDS);
         }
 
@@ -2289,6 +2314,18 @@ impl<K: KernelSeam> FsServer<K> {
             if words.iter().all(|&w| w == 0) {
                 entries = index;
                 break;
+            }
+        }
+
+        if async_mode && entries != 0 {
+            let queued: usize = self.batch_completions.iter()
+                .map(|batch| batch.replies.len())
+                .sum();
+            if self.batch_completions.len() >= MAX_COMPLETION_BATCHES
+                || entries > MAX_COMPLETION_ENTRIES - queued
+            {
+                let _ = self.kernel.unmap(&view);
+                return Reply::err(tag, FS_E_BUSY);
             }
         }
 
@@ -2425,16 +2462,10 @@ impl<K: KernelSeam> FsServer<K> {
             }
         }
         if async_mode {
-            // The async contract: one completion per entry on caps[1].
-            // (Grouping never happens here — the per-entry discipline
-            // above kept the replies' honesty one SEND at a time.)
-            for reply in &replies {
-                let (mut data, mut caps) = ([0u64; 4], [VOID_CAP; 4]);
-                reply.encode(&mut data, &mut caps);
-                if self.kernel.send(completion_ep, &data, &caps).is_err() {
-                    let _ = self.kernel.unmap(&view);
-                    return Reply::err(tag, FS_E_IO);
-                }
+            if !replies.is_empty() {
+                self.batch_completions.push_back(BatchCompletions {
+                    endpoint: completion_ep, replies, entry: 0, next_word: 0,
+                });
             }
         } else {
             // The in-place replies: [tag, status, r0, r1] + void cap
@@ -2525,6 +2556,43 @@ impl<K: KernelSeam> FsServer<K> {
         }
     }
 
+    /// Send at most one reply per ready lane in each pass. If multiple
+    /// batches share a channel, finish the oldest train on that channel
+    /// first, even when each batch conveyed a different reference.
+    fn flush_batch_completions(&mut self) -> bool {
+        let mut earlier = [0; MAX_COMPLETION_BATCHES];
+        let mut earlier_count = 0;
+        let mut progressed = false;
+        for _ in 0..self.batch_completions.len() {
+            let mut batch = self.batch_completions.pop_front().unwrap();
+            if !earlier[..earlier_count].iter().any(|&ep| self.kernel.same_completion_endpoint(ep, batch.endpoint)) {
+                match self.kernel.try_send_completion(
+                    batch.endpoint, &batch.replies[batch.entry], &mut batch.next_word,
+                ) {
+                    Ok(true) => {
+                        progressed = true;
+                        batch.entry += 1;
+                        batch.next_word = 0;
+                        if batch.entry == batch.replies.len() {
+                            batch.release();
+                            continue;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        batch.release();
+                        progressed = true;
+                        continue;
+                    }
+                }
+            }
+            earlier[earlier_count] = batch.endpoint;
+            earlier_count += 1;
+            self.batch_completions.push_back(batch);
+        }
+        progressed
+    }
+
     // -- The run loop ----------------------------------------------------
 
     /// The run loop (the port's entry plane): the one park point is
@@ -2542,9 +2610,39 @@ impl<K: KernelSeam> FsServer<K> {
         ) else {
             return 1;
         };
-        // The supervisor's cue: the doorbell died or the kernel
-        // refused (the disk shim's `loop_exit` table).
-        match server.run(self) {
+        let retry = nomad::sleep::sleep_handle_create().ok().map(nomad::cap::CapHandle);
+        let error = loop {
+            let progressed = self.flush_batch_completions();
+            if self.batch_completions.is_empty() {
+                if let Err(error) = server.wait_once(self) {
+                    break error;
+                }
+                continue;
+            }
+            match server.poll_once(self) {
+                Ok(true) => {}
+                Ok(false) if progressed => {}
+                Ok(false) => {
+                    if let (Some(wait), Some(now), Some(freq)) =
+                        (retry, nomad::time::time_now().ok(), nomad::time::time_freq().ok())
+                    {
+                        let until = now.saturating_add((freq / 1000).max(1));
+                        if nomad::sleep::sleep_wait_until(wait, nomad::cap::CapKind::Owned, until).ok().is_some() {
+                            continue;
+                        }
+                    }
+                    let _ = nomad::task::task_yield();
+                }
+                Err(error) => break error,
+            }
+        };
+        while let Some(batch) = self.batch_completions.pop_front() {
+            batch.release();
+        }
+        if let Some(wait) = retry {
+            let _ = nomad::cap::cap_destroy_owned(wait);
+        }
+        match error {
             nomad::server::LoopError::Kernel(c) => 0x100 + c,
             nomad::server::LoopError::Window(_) => 0x200,
             nomad::server::LoopError::Protocol => 0x201,
@@ -2628,6 +2726,9 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
         // GIO probe on the same worker. No reply lane is open here.
         let mut inv = Invocation::send_delivered(badge, data, caps);
         let (reply, _) = self.handle(&inv);
+        if inv.data[0] == FS_OP_BATCH && reply[1] == fs::FS_OK && reply[2] != 0 {
+            inv.caps[1] = VOID_CAP; // the pending batch owns its completion sender
+        }
         if inv.data[0] == fs::FS_OP_MEDIA_ARRIVE && reply[1] == fs::FS_OK {
             inv.caps[0] = VOID_CAP;
             // One line per volume: "+" mounted, "-" left unmounted.
@@ -2678,6 +2779,11 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
 
 /// The ops that never stamp a time (the read plane): `handle` skips the
 /// clock for them. Anything not listed gets the clock.
+/// How many quota-counted operations one brand gets in one window.
+const FS_BRAND_OPS_PER_WINDOW: u32 = 65_536;
+/// The quota window.
+const FS_BRAND_WINDOW_MS: u64 = 1_000;
+
 /// The most link sessions (per-program clones, users) at once: each
 /// dies with its last connection.
 pub const LINK_SESSIONS_MAX: usize = 1024;
@@ -2843,6 +2949,24 @@ mod tests {
         out
     }
 
+    /// Most operations carry no time: the quota's window must move all
+    /// the same, or a session is refused for good (2026-12-19).
+    #[test]
+    fn the_op_quota_ends_with_its_window() {
+        let mut srv = world();
+        let caps = [VOID_CAP; 4];
+        let mut ask = |srv: &mut FsServer<FakeKernel>| call(srv, 7, [fs::FS_OP_SESSION_USER, 1, 0, 0], caps).status;
+        srv.kernel.clock_ns = Some(5_000_000_000);
+        // The first limit finds a window without a start and opens one.
+        for _ in 0..2 * FS_BRAND_OPS_PER_WINDOW {
+            assert_ne!(ask(&mut srv), fs::FS_E_BUSY);
+        }
+        srv.kernel.clock_ns = Some(5_900_000_000);
+        assert_eq!(ask(&mut srv), fs::FS_E_BUSY, "the limit holds inside the window");
+        srv.kernel.clock_ns = Some(6_000_000_000);
+        assert_ne!(ask(&mut srv), fs::FS_E_BUSY, "the next window is open");
+    }
+
     #[test]
     fn fork_file_handles_share_the_claim_and_release_it_on_session_end() {
         let mut srv = world();
@@ -2894,6 +3018,37 @@ mod tests {
         assert_eq!(srv.vfs.read(child, handle, 0, &mut buf).unwrap(), n);
         let fresh = open_inline(&mut srv, child, "/boot/note.txt").result0;
         assert!(fresh > handle);
+    }
+
+    #[test]
+    fn ending_an_uncommitted_exec_clone_restores_its_sources_locks() {
+        let mut srv = world();
+        let caps = [VOID_CAP; 4];
+        let parent = 7;
+        let handle = open_inline(&mut srv, parent, "/boot/note.txt").result0;
+        let lock = fs::LockRec {
+            cmd: fs::FS_LOCK_SET, kind: fs::FS_LOCK_EXCLUSIVE,
+            owner_kind: fs::FS_LOCK_OWNER_SESSION, start: 1, end: 8, pid: 40,
+        };
+        srv.vfs.lock(parent, handle, &lock).unwrap();
+        for commit in [false, true] {
+            let child = call(&mut srv, parent, [fs::FS_OP_CLONE_SESSION, 1, 0, 0], caps).result0;
+            assert_eq!(call(&mut srv, parent, [fs::FS_OP_GIVE, 1, handle, child], caps).status, fs::FS_OK);
+            assert_eq!(
+                call(&mut srv, parent, [fs::FS_OP_LOCK_MOVE_PREPARE, 1, 0, child], caps).status,
+                fs::FS_OK
+            );
+            assert_eq!(srv.vfs.locks().held_by(child), 1);
+            assert_eq!(srv.vfs.locks().held_by(parent), 0);
+            if commit {
+                assert_eq!(
+                    call(&mut srv, parent, [fs::FS_OP_LOCK_MOVE_COMMIT, 1, 0, child], caps).status,
+                    fs::FS_OK
+                );
+            }
+            assert_eq!(call(&mut srv, child, [fs::FS_OP_END_SESSION, 1, 0, 0], caps).status, fs::FS_OK);
+            assert_eq!(srv.vfs.locks().held_by(parent), usize::from(!commit));
+        }
     }
 
     #[test]
@@ -3984,6 +4139,8 @@ mod tests {
         assert_eq!(reply.status, fs::FS_OK);
         assert_eq!(reply.result0, 2, "entries executed");
 
+        assert!(srv.flush_batch_completions());
+        assert!(srv.flush_batch_completions());
         // The CQ: two completions on the endpoint, one per entry —
         // the second carries the READ_WINDOW's cap.
         assert_eq!(srv.kernel.completions.len(), 2);
@@ -3995,6 +4152,30 @@ mod tests {
         assert_eq!(ep, 0xE001);
         assert_eq!([data[0], data[1], data[2]], [32, fs::FS_OK, 8]);
         assert_ne!(caps[0], VOID_CAP, "the window cap rides the completion");
+    }
+
+    #[test]
+    fn a_full_completion_lane_does_not_delay_other_lanes_or_restart_a_word_train() {
+        let mut srv = world();
+        for (ep, tag) in [(0xE001, 1), (0xE001, 2), (0xE002, 3)] {
+            srv.batch_completions.push_back(BatchCompletions {
+                endpoint: ep, replies: alloc::vec![Reply::ok(tag, 0, 0)], entry: 0, next_word: 0,
+            });
+        }
+        srv.kernel.blocked_completion = Some(0xE001);
+        assert!(srv.flush_batch_completions());
+        assert_eq!(srv.kernel.completions[0].1[0], 3);
+        assert_eq!(srv.batch_completions[0].next_word, 2);
+        assert_eq!(srv.batch_completions[1].next_word, 0);
+        assert!(!srv.flush_batch_completions());
+        srv.kernel.blocked_completion = None;
+        assert!(srv.flush_batch_completions());
+        assert!(!srv.flush_batch_completions());
+        assert_eq!(
+            srv.kernel.completions.iter().map(|(_, data, _)| data[0]).collect::<Vec<_>>(),
+            [3, 1, 2]
+        );
+        assert!(srv.batch_completions.is_empty());
     }
 
     #[test]

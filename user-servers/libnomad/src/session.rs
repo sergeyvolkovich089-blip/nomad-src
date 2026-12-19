@@ -268,7 +268,7 @@ impl ClientSession {
         // The reply sender: a WRITE-narrowed reference (the server only
         // sends on it; the client keeps the receive side).
         let release = |reply: CapHandle| {
-            let _ = crate::cap::cap_destroy_owned(reply);
+            take_back(reply);
             let _ = mem::mem_unmap_kind(as_cap, as_kind, va, wire::RING_PAGES * 4096);
             let _ = crate::cap::cap_destroy_owned(frame);
         };
@@ -418,98 +418,66 @@ impl ClientSession {
         reply_caps: &mut [CapHandle; 4],
         mut progress: Option<&mut dyn FnMut() -> Result<(), SessionError>>,
     ) -> Result<u64, SessionError> {
-        // Compact non-VOID_CAP handles so the cap train matches `[0..k]`.
-        let mut packed = [CapHandle(wire::VOID_CAP as usize); 4];
-        let mut k = 0usize;
-        for &c in caps.iter() {
-            if c.0 != wire::VOID_CAP as usize {
-                packed[k] = c;
-                k += 1;
-            }
-        }
-        let frame = SlotFrame {
-            kind: wire::door::REQ,
-            seq: self.seq,
-            no_reply: false,
-            regs: *msg,
-            // The publisher's cap words are placeholders; the real
-            // handles travel by train and the server records its own.
-            caps: [wire::VOID_CAP; 4],
-        };
-        let counter = RingPublish::bind(unsafe { RingHeader::at(self.ring_va) }).publish(&frame)?;
-        self.seq = self.seq.wrapping_add(1) & 0xFFFF;
+        let seq = self.seq;
+        let counter = self.publish_request(wire::door::REQ, msg, caps, false)?;
 
-        // The train: cap 0 rides the REQ word itself.
-        let aux = (counter & 0xFFFF_FFFF) as u64;
-        if k > 0 {
-            let word = wire::doorbell(wire::door::REQ, k as u64, frame.seq, aux);
-            check(ipc::ipc_send_cap(
-                self.doorbell,
-                self.doorbell_kind,
-                word as usize,
-                packed[0],
-                CapKind::Ref,
-                false,
-            ))?;
-            for c in packed[1..k].iter() {
-                let word = wire::doorbell(wire::door::TRAIN, 1, frame.seq, aux);
-                check(ipc::ipc_send_cap(
-                    self.doorbell,
-                    self.doorbell_kind,
-                    word as usize,
-                    *c,
-                    CapKind::Ref,
-                    false,
-                ))?;
-            }
-        } else {
-            let word = wire::doorbell(wire::door::REQ, 0, frame.seq, aux);
-            check(ipc::ipc_send(self.doorbell, self.doorbell_kind, word as usize))?;
-        }
-
-        // Block for the reply; the DONE word carries r0 in AUX and the
-        // reply caps ride the train.
         let mut capbuf = [0usize; 5];
-        let mut value = receive_reply(self.reply, &mut capbuf, &mut progress)?;
-        while wire::doorbell_split(value as u64).0 == wire::door::PROBE {
-            capbuf = [0usize; 5];
-            value = receive_reply(self.reply, &mut capbuf, &mut progress)?;
-        }
-        let (kind, kreply, _seq, aux) = wire::doorbell_split(value as u64);
+        let done = loop {
+            let word = receive_reply(self.reply, &mut capbuf, &mut progress)?;
+            if wire::doorbell_split(word as u64).0 != wire::door::PROBE {
+                break word;
+            }
+            discard_reply_caps(&capbuf);
+            capbuf = [0; 5];
+        };
+        let (kind, count, reply_seq, aux) = wire::doorbell_split(done as u64);
         if kind == wire::door::BYE {
+            discard_reply_caps(&capbuf);
             self.closed = true;
             return Err(SessionError::Closed);
         }
-        if kind != wire::door::DONE {
+        let index = u64::from(counter as u32);
+        if (kind, reply_seq, aux) != (wire::door::DONE, seq, index)
+            || count > 4 || capbuf[0] as u64 > count
+        {
+            discard_reply_caps(&capbuf);
             return Err(SessionError::Protocol);
         }
-        // Reply caps: the first rode the DONE word (capbuf[1..]), the
-        // rest arrived as TRAIN words on the reply channel.
-        let n = (capbuf[0] as usize).min(4);
+
         let mut got = [CapHandle(wire::VOID_CAP as usize); 4];
-        for i in 0..n {
+        let first = capbuf[0];
+        for i in 0..first {
             got[i] = CapHandle(capbuf[1 + i]);
         }
-        for i in n..kreply as usize {
-            receive_reply(self.reply, &mut capbuf, &mut progress)?;
-            if capbuf[0] < 1 {
-                return Err(SessionError::Protocol);
+        let reply = (|| {
+            for cap in &mut got[first..count as usize] {
+                capbuf = [0; 5];
+                let word = receive_reply(self.reply, &mut capbuf, &mut progress)?;
+                if wire::doorbell_split(word as u64) != (wire::door::TRAIN, 1, seq, index) || capbuf[0] != 1 {
+                    discard_reply_caps(&capbuf);
+                    return Err(SessionError::Protocol);
+                }
+                *cap = CapHandle(capbuf[1]);
             }
-            got[i] = CapHandle(capbuf[1]);
+            // SAFETY: DONE names this call's slot, and the session has
+            // not published another frame since starting the call.
+            unsafe { RingConsume::bind(RingHeader::at(self.ring_va)).peek(counter, None) }
+                .filter(|frame| (frame.kind, frame.seq) == (wire::door::DONE, seq))
+                .ok_or(SessionError::Protocol)
+        })();
+        match reply {
+            Ok(back) => {
+                *reply_caps = got;
+                msg.r = back.regs.r;
+                Ok(back.regs.r[0])
+            }
+            Err(error) => {
+                for cap in got.into_iter().filter(|cap| cap.0 != wire::VOID_CAP as usize) {
+                    let _ = crate::cap::cap_destroy(cap);
+                }
+                Err(error)
+            }
         }
-        *reply_caps = got;
-
-        // The reply body: our own in-out slot — r0 rides regs.r[0]
-        // (lossless for every u64 the old ABI could return).
-        // SAFETY: the slot was published by this session and the
-        // server wrote its reply into exactly that slot.
-        let back = unsafe {
-            RingConsume::bind(RingHeader::at(self.ring_va)).peek(counter, None)
-        }
-        .ok_or(SessionError::Protocol)?;
-        msg.r = back.regs.r;
-        let _ = aux; // the slot index (diagnostics)
-        Ok(back.regs.r[0])
     }
 
     /// A fire-and-forget send (the old `SYS_SEND`): publishes the
@@ -556,6 +524,10 @@ impl ClientSession {
                 self.closed = true;
                 self.peer_gone = true;
                 SessionError::Closed
+            }
+            SessionError::Protocol => {
+                self.closed = true;
+                SessionError::Protocol
             }
             other => other,
         }
@@ -610,61 +582,56 @@ impl ClientSession {
         if self.own_door {
             let _ = crate::cap::cap_destroy(self.doorbell);
         }
-        let _ = crate::cap::cap_destroy_owned(self.reply);
+        take_back(self.reply);
         let _ = mem::mem_unmap_kind(self.as_cap, self.as_kind, self.ring_va, wire::RING_PAGES * 4096);
-        let _ = crate::cap::cap_destroy_owned(self.ring_frame);
+        take_back(self.ring_frame);
     }
 
     fn send_once(&mut self, msg: &MsgRegs, caps: &[CapHandle; 4], nonblocking: bool) -> Result<(), SessionError> {
-        let mut packed = [CapHandle(wire::VOID_CAP as usize); 4];
-        let mut k = 0usize;
-        for &c in caps.iter() {
-            if c.0 != wire::VOID_CAP as usize {
-                packed[k] = c;
-                k += 1;
-            }
-        }
+        self.publish_request(wire::door::NOTIFY, msg, caps, nonblocking)
+            .map(|_| ())
+    }
+
+    fn publish_request(
+        &mut self,
+        kind: u64,
+        msg: &MsgRegs,
+        caps: &[CapHandle; 4],
+        nonblocking: bool,
+    ) -> Result<u64, SessionError> {
+        let mut train = caps.iter().copied().filter(|c| c.0 != wire::VOID_CAP as usize);
+        let k = train.clone().count() as u64;
+        let first = train.next();
         let frame = SlotFrame {
-            kind: wire::door::NOTIFY,
+            kind,
             seq: self.seq,
-            no_reply: true,
+            no_reply: kind == wire::door::NOTIFY,
             regs: *msg,
             caps: [wire::VOID_CAP; 4],
         };
-        let counter = RingPublish::bind(unsafe { RingHeader::at(self.ring_va) }).publish(&frame)?;
+        let ring = RingPublish::bind(unsafe { RingHeader::at(self.ring_va) });
+        let counter = ring.publish_with(&frame, |counter| {
+            let word = wire::doorbell(kind, k, frame.seq, counter) as usize;
+            let result = match first {
+                Some(cap) => ipc::ipc_send_cap(self.doorbell, self.doorbell_kind, word, cap, CapKind::Ref, false),
+                None if nonblocking => ipc::ipc_try_send(self.doorbell, self.doorbell_kind, word),
+                None => ipc::ipc_send(self.doorbell, self.doorbell_kind, word),
+            };
+            check(result).map(|_| ())
+        })??;
         self.seq = self.seq.wrapping_add(1) & 0xFFFF;
-        let aux = (counter & 0xFFFF_FFFF) as u64;
-        if k > 0 {
-            let word = wire::doorbell(wire::door::NOTIFY, k as u64, frame.seq, aux);
+        for cap in train {
+            let word = wire::doorbell(wire::door::TRAIN, 1, frame.seq, counter);
             check(ipc::ipc_send_cap(
                 self.doorbell,
                 self.doorbell_kind,
                 word as usize,
-                packed[0],
+                cap,
                 CapKind::Ref,
                 false,
             ))?;
-            for c in packed[1..k].iter() {
-                let word = wire::doorbell(wire::door::TRAIN, 1, frame.seq, aux);
-                check(ipc::ipc_send_cap(
-                    self.doorbell,
-                    self.doorbell_kind,
-                    word as usize,
-                    *c,
-                    CapKind::Ref,
-                    false,
-                ))?;
-            }
-        } else {
-            let word = wire::doorbell(wire::door::NOTIFY, 0, frame.seq, aux);
-            let res = if nonblocking {
-                ipc::ipc_try_send(self.doorbell, self.doorbell_kind, word as usize)
-            } else {
-                ipc::ipc_send(self.doorbell, self.doorbell_kind, word as usize)
-            };
-            check(res)?;
         }
-        Ok(())
+        Ok(counter)
     }
 
     /// The session's ring VA (for window bookkeeping at teardown).
@@ -691,10 +658,21 @@ impl ClientSession {
         if self.own_door {
             let _ = crate::cap::cap_destroy(self.doorbell);
         }
-        let _ = crate::cap::cap_destroy_owned(self.reply);
+        take_back(self.reply);
         let _ = mem::mem_unmap_kind(as_cap, as_kind, self.ring_va, wire::RING_PAGES * 4096);
-        let _ = crate::cap::cap_destroy_owned(self.ring_frame);
+        take_back(self.ring_frame);
     }
+}
+
+/// Ends an object the server shares (the reply lane, the ring): revoked,
+/// not destroyed. The server lets its references go when it reads the
+/// BYE, usually later than this; a destroy was then refused
+/// (`HasReferences`) and the object stayed for good — after some 480
+/// launches the kernel's frame table was full, for every process
+/// (2026-12-19). The server's mapping of the ring is pinned: it outlives
+/// the revoke, and the frame goes back with it.
+fn take_back(cap: CapHandle) {
+    let _ = crate::cap::cap_revoke(cap);
 }
 
 /// Wait for a local IPC peer whose service capability is revoked on exit.
@@ -713,6 +691,12 @@ pub fn peer_progress(
             return Err(SessionError::Closed);
         }
         check(crate::task::task_yield()).map(|_| ())
+    }
+}
+
+fn discard_reply_caps(buf: &[usize; 5]) {
+    for &cap in buf.iter().skip(1).take(buf[0]) {
+        let _ = crate::cap::cap_destroy(CapHandle(cap));
     }
 }
 

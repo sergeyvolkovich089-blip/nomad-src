@@ -92,7 +92,7 @@ pub(crate) const UPCALL_STACK_SIZE: usize = 32 * 1024;
 /// How many specific-data keys the TLS block holds.
 pub const KEYS_MAX: usize = 32;
 /// The TLS block's own size (one page, the keys inside).
-pub const TLS_BYTES: usize = tls::LIB_DEPTH + 8;
+pub const TLS_BYTES: usize = tls::KICKED + 8;
 
 // -- the pthread constants (musl's row) ------------------------------------
 
@@ -134,6 +134,8 @@ pub mod tls {
     pub const ERRNO: usize = KEYS + super::KEYS_MAX * 8;
     /// The thread's libposix calls in flight ([`crate::lock::depth`]).
     pub const LIB_DEPTH: usize = ERRNO + 8;
+    /// A kick came during a call in flight ([`crate::lock::note_kick`]).
+    pub const KICKED: usize = LIB_DEPTH + 8;
 }
 
 const _: () = assert!(TLS_BYTES as u64 <= nomad::tls::TCB_BYTES);
@@ -342,9 +344,10 @@ impl ThreadBook {
         self.joining.clear();
     }
 
-    /// The handles of every thread the book holds (a stop kicks them).
-    pub fn handles(&self) -> Vec<ThreadHandles> {
-        self.rows.iter().map(|r| r.handles).collect()
+    /// The handles of the `at`-th thread the book holds (a stop kicks
+    /// them all; it may not allocate, see [`crate::lock::note_kick`]).
+    pub fn handles_at(&self, at: usize) -> Option<ThreadHandles> {
+        self.rows.get(at).map(|r| r.handles)
     }
 
     /// The born book (the main thread's own word: id 0, no rows).

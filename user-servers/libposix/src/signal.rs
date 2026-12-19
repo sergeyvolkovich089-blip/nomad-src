@@ -69,7 +69,6 @@
 //! `u32` word.
 
 use crate::errno::Errno;
-use alloc::vec::Vec;
 use core::array::from_fn;
 
 // -- the musl signal row (arch/x86_64) ------------------------------------
@@ -257,8 +256,10 @@ impl Sigset {
     }
 
     /// The member row, ascending (the delivery order's own source).
-    pub fn iter(self) -> Vec<i32> {
-        (1..=SIG_WALL).filter(|&s| self.has(s)).collect()
+    /// Walks the bits, with no memory of its own: the delivery runs on
+    /// a thread that may have been interrupted inside `malloc`.
+    pub fn iter(self) -> impl Iterator<Item = i32> {
+        (1..=SIG_WALL).filter(move |&s| self.has(s))
     }
 
     /// The union.
@@ -668,7 +669,7 @@ impl SignalBroker {
         if self.pending.has(SIGKILL) {
             return Some(SIGKILL);
         }
-        self.pending.iter().into_iter().find(|s| !self.blocked.has(*s))
+        self.pending.iter().find(|s| !self.blocked.has(*s))
     }
 
     /// Whether a pending signal would interrupt the call now: one with a
@@ -795,13 +796,16 @@ impl Signals {
     }
 
     /// Runs `f` on the broker under the lock. `f` must not run a handler
-    /// or wait.
+    /// or wait. Counts as a call in flight: a kick that comes meanwhile
+    /// runs its handlers after the lock is let go, not under it.
     pub fn with<R>(&self, f: impl FnOnce(&mut SignalBroker) -> R) -> R {
+        crate::lock::enter();
         self.lock.acquire();
         // SAFETY: the lock is ours; `f` cannot reach `with` again, as
         // it only sees the broker.
         let r = f(unsafe { &mut *self.broker.get() });
         self.lock.release();
+        crate::lock::leave();
         r
     }
 
@@ -1041,7 +1045,7 @@ mod tests {
         b.set_action(SIGUSR2, act).unwrap();
         b.enqueue(SIGCHLD).unwrap(); // default: dropped quietly
         assert!(!b.due());
-        assert!(b.pending().iter().is_empty());
+        assert_eq!(b.pending(), Sigset::empty());
         b.enqueue(SIGUSR1).unwrap();
         assert!(b.due());
         let Delivery::Run(outer) = b.take() else { panic!("usr1 runs") };
@@ -1207,9 +1211,9 @@ mod tests {
         assert!(f.has(1) && f.has(31) && !f.has(0) && !f.has(32));
         let mut a = Sigset::empty();
         a.add(SIGINT);
-        assert_eq!(a.iter(), alloc::vec![SIGINT]);
+        assert!(a.iter().eq([SIGINT]));
         a.del(SIGINT);
-        assert!(a.iter().is_empty());
+        assert_eq!(a.iter().next(), None);
         assert_eq!(Sigset::from_bits(0xFFFF_FFFF).bits(), 0x7FFF_FFFF);
     }
 

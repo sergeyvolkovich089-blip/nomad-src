@@ -738,6 +738,14 @@ static int child_mode(const char *mode, int argc, char **argv) {
   if (strcmp(mode, "script") == 0) { /* run as the interpreter: argv = me, "arg", script */
     return argc == 3 && strcmp(argv[1], "arg") == 0 && strcmp(argv[2], "/tmp/posix-smoke.sh") == 0 ? 64 : 44;
   }
+  if (strcmp(mode, "mallocspin") == 0) { /* signalled inside malloc or free */
+    for (;;) {
+      char *volatile p = malloc(64);
+      if (p)
+        *p = 1;
+      free(p);
+    }
+  }
   if (strcmp(mode, "sleep") == 0) { /* a job that waits to be signalled */
     for (;;)
       pause();
@@ -906,6 +914,88 @@ static volatile sig_atomic_t group_usr1;
 static void on_group_usr1(int sig) {
   (void)sig;
   group_usr1++;
+}
+
+/* A signal that finds the program inside malloc or free: its delivery
+ * may not need the heap, whose lock the interrupted call holds. */
+static int check_signal_in_malloc(void) {
+  int bad = 0;
+  char *argv[] = {"posix-smoke", 0};
+  char *envp[] = {"POSIX_SMOKE_CHILD=mallocspin", 0};
+  struct timespec start = {0, 50000000}, step = {0, 10000000};
+  for (int i = 0; i < 8 && !bad; i++) {
+    pid_t kid, got = 0;
+    int st = 0;
+    CHECK(posix_spawn(&kid, "/system/bin/posix-smoke", 0, 0, argv, envp) == 0);
+    if (bad)
+      break;
+    nanosleep(&start, 0);
+    CHECK(kill(kid, SIGTERM) == 0);
+    for (int w = 0; w < 500 && (got = waitpid(kid, &st, WNOHANG)) == 0; w++)
+      nanosleep(&step, 0);
+    CHECK(got == kid && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
+    if (got == 0) {
+      printf("posix-smoke: round %d: stuck in malloc\n", i);
+      kill(kid, SIGKILL);
+      waitpid(kid, &st, 0);
+    }
+  }
+  if (bad == 0)
+    puts("posix-smoke: signal in malloc ok");
+  return bad;
+}
+
+/* Launch stress, off by default: set to a number of pairs (400 takes a
+ * few minutes in QEMU) after a change to launching, sessions or signals.
+ * The leaks it found on 2026-12-19 showed only after 35 to 240 pairs. */
+#ifndef POSIX_SMOKE_PAIRS
+#define POSIX_SMOKE_PAIRS 0
+#endif
+
+/* Pairs of children in a group of their own, ended by one killpg, often
+ * before their first instruction. */
+static int check_launch_pairs(int pairs) {
+  int bad = 0;
+  char *argv[] = {"posix-smoke", 0};
+  char *envp[] = {"POSIX_SMOKE_CHILD=sleep", 0};
+  struct timespec step = {0, 5000000};
+  posix_spawnattr_t at;
+  CHECK(posix_spawnattr_init(&at) == 0);
+  CHECK(posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP) == 0);
+  int i = 0;
+  for (; i < pairs && !bad; i++) {
+    pid_t kid[2] = {0, 0};
+    for (int j = 0; j < 2 && !bad; j++) {
+      posix_spawnattr_setpgroup(&at, kid[0]);
+      int e = posix_spawn(&kid[j], "/system/bin/posix-smoke", 0, &at, argv, envp);
+      if (e != 0) {
+        printf("posix-smoke: pair %d: spawn error %d\n", i, e);
+        kid[j] = 0;
+        bad = 1;
+      }
+    }
+    if (kid[0] > 0)
+      CHECK(killpg(kid[0], SIGTERM) == 0);
+    for (int j = 0; j < 2; j++) {
+      int st = 0;
+      pid_t got = 0;
+      if (kid[j] <= 0)
+        continue;
+      for (int w = 0; w < 600 && (got = waitpid(kid[j], &st, WNOHANG)) == 0; w++)
+        nanosleep(&step, 0);
+      CHECK(got == kid[j] && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM);
+      if (got == 0) {
+        printf("posix-smoke: pair %d: child %d outlived SIGTERM\n", i, j);
+        kill(kid[j], SIGKILL);
+        waitpid(kid[j], &st, 0);
+      }
+    }
+    if (i % 50 == 49)
+      printf("posix-smoke: %d pairs\n", i + 1);
+  }
+  posix_spawnattr_destroy(&at);
+  printf("posix-smoke: launch pairs %s, %d\n", bad ? "FAILED" : "ok", i);
+  return bad;
 }
 
 /* Process model C: groups, sessions, group signals and waits. */
@@ -2225,6 +2315,9 @@ int main(int argc, char **argv) {
   failures += check_memfd();
   failures += check_locks();
   failures += check_exec();
+  failures += check_signal_in_malloc();
+  if (POSIX_SMOKE_PAIRS > 0)
+    failures += check_launch_pairs(POSIX_SMOKE_PAIRS);
   failures += check_groups();
   failures += check_thread_stack();
   failures += check_upcall_return();

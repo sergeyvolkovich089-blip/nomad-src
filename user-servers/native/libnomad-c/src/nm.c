@@ -272,8 +272,8 @@ int nm_session_open_deadline(struct nm_session *s, uint64_t door, uint64_t ring_
     }
     nm_unmap(ring_va, NM_RING_PAGES * PAGE);
     if (!failed(reply))
-        nomad_cap_destroy_owned((uint64_t)reply);
-    nomad_cap_destroy_owned((uint64_t)ring);
+        (void)nomad_cap_revoke((uint64_t)reply); /* the server may hold them */
+    (void)nomad_cap_revoke((uint64_t)ring);
     return -1;
 }
 
@@ -282,9 +282,12 @@ int nm_session_open_deadline(struct nm_session *s, uint64_t door, uint64_t ring_
 static void session_release(struct nm_session *s) {
     if (s->own_door)
         nomad_cap_destroy(s->door);
-    nomad_cap_destroy_owned(s->reply);
+    /* Revoked, not destroyed: the server lets its references go only when
+     * it reads the BYE, and a destroy before that is refused — the object
+     * then stayed for good. Its mapping of the ring is pinned. */
+    (void)nomad_cap_revoke(s->reply);
     nm_unmap(s->ring_va, NM_RING_PAGES * PAGE);
-    nomad_cap_destroy_owned(s->ring);
+    (void)nomad_cap_revoke(s->ring);
 }
 
 void nm_session_close(struct nm_session *s) {

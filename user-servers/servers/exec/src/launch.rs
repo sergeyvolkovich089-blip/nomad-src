@@ -193,19 +193,17 @@ pub trait LaunchSeam {
     /// bytes are OPAQUE — argv\0\0envp\0\0fd-map, the child's birth
     /// parses).
     fn argv_bake(&mut self, receiver: u64, blob: &[u8]) -> Result<(), u64>;
-    /// The death watch **on the live ctx** (W1's order fix): the
-    /// `TASK_EXIT_BIND` on the context the lift created (the old
-    /// `watch` word bound the AS handle before the ctx existed — the
-    /// kernel refused `BAD_CAP_TYPE` and the `let _ =` swallowed it:
-    /// the watch was dead on arrival; this word lands after
-    /// `task_start`, keyed on the ctx `tasks::ctx_of(proc)`).
-    /// The badge is the caller's word — the pid (the death word
-    /// arrives pre-badged), or `pid | PM_DEATH_SUPPRESS` for a
-    /// respawn's suppressed relay-exit.
+    /// The death watch on a context that exists: `TASK_EXIT_BIND`,
+    /// badged with the caller's word. A new child's is bound by
+    /// [`Self::task_start`]; this one re-badges it — the pid, or
+    /// `pid | PM_DEATH_SUPPRESS` for a respawn's suppressed relay-exit.
     fn watch_ctx(&mut self, proc: u64, ep: u64, badge: u64) -> Result<(), u64>;
     /// The lift: `TASK_CREATE` + `TASK_CTX_*` + `TASK_START` over the
     /// suspended child (the tranche page is arg0 — the birthright
-    /// contract's port spelling).
+    /// contract's port spelling). `death` is the endpoint and the badge
+    /// of its death word, bound BEFORE the first instruction: a child
+    /// that ended sooner left a row alive for good, and its launcher's
+    /// `waitpid` with it. A refused bind refuses the start.
     fn task_start(
         &mut self,
         proc: u64,
@@ -213,6 +211,7 @@ pub trait LaunchSeam {
         sp: u64,
         arg: u64,
         tls: u64,
+        death: Option<(u64, u64)>,
     ) -> Result<(), u64>;
     /// The abort path's teardown: kill the context, revoke the
     /// half-built space.
@@ -265,10 +264,11 @@ pub trait LaunchSeam {
     /// of `handles` from the session `source` (srv-fs `GIVE`, on the
     /// source's own cap: only the session a clone came from may give
     /// it handles). The default gives nothing (a seam without FS).
-    /// FS v12 `LOCK_MOVE`: `source`'s advisory locks become `target`'s
-    /// (an `execve` keeps its locks). Best effort: an older server
-    /// refuses and the locks go with the old session.
-    fn fs_lock_move(&mut self, _source: u64, _target: u64) {}
+    /// Prepare or commit the advisory locks inherited by the new FS
+    /// session. Ending a prepared session rolls the move back.
+    fn fs_lock_move(&mut self, _source: u64, _target: u64, _commit: bool) -> Result<(), u64> {
+        Ok(())
+    }
 
     fn fs_give(&mut self, source: u64, target: u64, handles: &[u64]) -> Result<(), u64> {
         let _ = (source, target, handles);
@@ -880,6 +880,23 @@ pub fn launch<S: LaunchSeam>(
         }
     }
 
+    // Prepare the launcher's cap before letting the replacement run.
+    let launcher_proc = match seam.cap_mint(0, app_proc, 0) {
+        Ok(cap) => cap,
+        Err(e) => {
+            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
+            return Err((permabi::PM_E_RESOURCES, e));
+        }
+    };
+
+    if let Some((source, target)) = lock_move
+        && let Err(e) = seam.fs_lock_move(source, target, false)
+    {
+        let _ = seam.cap_drop(launcher_proc);
+        rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
+        return Err((permabi::PM_E_RESOURCES, e));
+    }
+
     // v13: an execve'd net app keeps the sockets it passed — before the
     // new image runs, so nothing it opens is taken. (A lift that fails
     // after this leaves the old image without its close-on-exec
@@ -890,47 +907,19 @@ pub fn launch<S: LaunchSeam>(
         }
         let _ = seam.net_word(auth.net_door, netsockabi::NS_OP_KEEP, pid, 0);
     }
-    // FS v12: an execve keeps its advisory locks — moved only here, so a
-    // launch refused earlier leaves them with the running old image.
-    if let Some((source, target)) = lock_move {
-        seam.fs_lock_move(source, target);
-    }
-
-    // 7. The lift.
-    if let Err(e) = seam.task_start(app_proc, entry, stack_top, arg, 0) {
+    // The death watch is bound before the first instruction.
+    let death = (auth.death_ep != 0).then_some((auth.death_ep, pid));
+    if let Err(e) = seam.task_start(app_proc, entry, stack_top, arg, 0, death) {
+        let _ = seam.cap_drop(launcher_proc);
         rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
         return Err((permabi::PM_E_RESOURCES, e));
     }
 
-    // 8. The death watch — ON THE CTX the lift just created, badged
-    //    with the pid (the old pre-lift `watch` bound the AS handle
-    //    before the ctx existed: `BAD_CAP_TYPE`, swallowed — the
-    //    watchless word; W1's own order fix). Best-effort (a
-    //    watchless app still runs; it only loses the exit word).
-    if auth.death_ep != 0 {
-        if let Err(code) = seam.watch_ctx(app_proc, auth.death_ep, pid) {
-            #[cfg(target_os = "none")]
-            {
-                let mut line = *b"exec: dw refused ????????";
-                for (i, b) in line[17..].iter_mut().enumerate() {
-                    *b = b"0123456789abcdef"[((code >> ((7 - i) * 4)) & 0xF) as usize];
-                }
-                nomad::log::log(&line);
-            }
-            #[cfg(not(target_os = "none"))]
-            let _ = code;
-        }
+    if let Some((source, target)) = lock_move
+        && seam.fs_lock_move(source, target, true).is_err()
+    {
+        nomad::log::log(b"exec: FS lock transfer commit refused");
     }
-
-    // 9. The launcher's own proc-cap view (a derivation the manager
-    //    keeps the source of — the reply conveys this one).
-    let launcher_proc = match seam.cap_mint(0, app_proc, 0) {
-        Ok(cap) => cap,
-        Err(e) => {
-            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
-            return Err((permabi::PM_E_RESOURCES, e));
-        }
-    };
 
     Ok(Launched {
         app: App {

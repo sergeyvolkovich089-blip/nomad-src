@@ -2269,8 +2269,7 @@ impl RealTask {
             }
         }
         let reply = pm.call(permabi::PM_OP_WAIT, pid, flags | group | keep, caps)?;
-        // A group with no children of ours in it: ECHILD.
-        if group != 0 && reply.status == permabi::PM_E_NO_TASK {
+        if reply.status == permabi::PM_E_NO_TASK {
             return Err(Errno::Child);
         }
         pm_errno(reply.status)?;
@@ -2395,10 +2394,9 @@ impl crate::task::TaskPlane for RealTask {
     /// marked words (the high bit) land in the broker, any foreign
     /// word drops (the door is the signal word's own reserve — a real
     /// session CONNECT would refuse here, the documented v1).
-    fn drain_signals(&mut self) -> Vec<u64> {
-        match self.door {
-            Some(door) => drain_door(door),
-            None => Vec::new(),
+    fn drain_signals(&mut self, land: &mut dyn FnMut(u64)) {
+        if let Some(door) = self.door {
+            drain_door(door, land);
         }
     }
 
@@ -2590,9 +2588,11 @@ pub(crate) static STOPPER: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 /// The process's front door (the signal words), `0` when it has none.
 pub(crate) static SIGNAL_DOOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Takes the signal words waiting on the front door.
-pub(crate) fn drain_door(door: CapHandle) -> Vec<u64> {
-    let mut out = Vec::new();
+/// Hands `land` the signal words waiting on the front door. It may not
+/// allocate: the asynchronous trampoline runs it on a thread stopped
+/// anywhere, inside `malloc` with the heap's lock taken too (a SIGTERM
+/// there hung the process for good, 2026-12-19).
+pub(crate) fn drain_door(door: CapHandle, land: &mut dyn FnMut(u64)) {
     loop {
         let (res, _badge) = nomad::ipc::ipc_try_recv(door, CapKind::Ref);
         match res {
@@ -2601,7 +2601,7 @@ pub(crate) fn drain_door(door: CapHandle) -> Vec<u64> {
                 if word & permabi::PM_SIGNAL_MARK != 0 && (1..=31).contains(&(word & 0x7F)) {
                     // The number and, for a child event, what happened
                     // (permabi's `pm_child_word`).
-                    out.push(word & !permabi::PM_SIGNAL_MARK);
+                    land(word & !permabi::PM_SIGNAL_MARK);
                 }
                 // A foreign word on the door: dropped whole (the
                 // documented discipline — the door is the signal
@@ -2610,7 +2610,6 @@ pub(crate) fn drain_door(door: CapHandle) -> Vec<u64> {
             SysResult::Err(_) => break, // dry (or dead) — either way, drained
         }
     }
-    out
 }
 
 /// The real memory plane — the kernel's MEM verbs over the
@@ -3335,6 +3334,9 @@ pub mod c {
     /// thread; dropping the answer gives both back.
     #[inline(always)]
     fn state() -> Result<St, i32> {
+        // Counted first: a kick between the two would run a handler
+        // over a half-taken lock.
+        crate::lock::enter();
         crate::lock::STATE.acquire();
         held()
     }
@@ -3346,9 +3348,9 @@ pub mod c {
         // the inner one ends before the outer is used again.
         let Some(r) = (unsafe { (&mut *POSIX.0.get()).as_mut() }) else {
             crate::lock::STATE.release();
+            crate::lock::leave();
             return Err(Errno::InVal.code());
         };
-        crate::lock::enter();
         Ok(St(r))
     }
 
@@ -3384,8 +3386,8 @@ pub mod c {
                 crate::api::blocking::deliver(self);
                 set_errno(e);
             }
-            crate::lock::leave();
             crate::lock::STATE.release();
+            crate::lock::leave();
         }
     }
 
@@ -3825,7 +3827,7 @@ pub mod c {
             Ok(mut st) => st.fault_take(sig, code, addr),
             Err(_) => nomad::task::task_exit(crate::task::signal_exit_word(sig) as usize),
         };
-        crate::lock::leave();
+        crate::lock::leave_quiet();
         match taken {
             Ok(mut pending) => {
                 crate::signal::invoke(&mut pending);
@@ -3896,8 +3898,9 @@ pub mod c {
     /// [`posix_async_tramp`] — a call-shaped detour that saves every
     /// register, delivers through the broker on the thread's OWN stack
     /// (so a handler may long-jump out) and resumes the interrupted
-    /// instruction. Mid-call interruptions are left to the poll points
-    /// (the old discipline): the redirect would alias the state.
+    /// instruction. A kick in the middle of a call is noted and taken up
+    /// when the call leaves ([`crate::lock::leave`]): the redirect would
+    /// alias the state.
     ///
     /// # Safety
     /// `frame` is the kernel's frame for this very upcall.
@@ -3908,7 +3911,10 @@ pub mod c {
             return;
         }
         if crate::lock::depth() != 0 {
-            return; // the call in flight polls on its own
+            // The call in flight may have polled already: it looks once
+            // more when it leaves.
+            crate::lock::note_kick();
+            return;
         }
         let new_sp = sp - 128 - 8;
         // SAFETY: the thread's own stack, below its red zone — the slot
@@ -3920,7 +3926,7 @@ pub mod c {
 
     /// Runs on the interrupted thread's stack inside the trampoline.
     #[unsafe(no_mangle)]
-    extern "C" fn posix_async_poll() {
+    pub(crate) extern "C" fn posix_async_poll() {
         // As in `posix_upcall_body`: the thread's errno is not ours.
         let interrupted = errno();
         // The process is stopped by another thread: wait here, holding
@@ -3939,9 +3945,9 @@ pub mod c {
         if let Some(s) = signals() {
             let door = SIGNAL_DOOR.load(core::sync::atomic::Ordering::Acquire);
             if door != 0 {
-                for word in drain_door(CapHandle(door)) {
+                drain_door(CapHandle(door), &mut |word| {
                     let _ = s.with(|b| b.enqueue_word(word));
-                }
+                });
             }
             deliver_signals(s);
         }

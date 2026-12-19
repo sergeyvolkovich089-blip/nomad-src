@@ -186,8 +186,8 @@ impl TaskPlane for RecTask {
     }
     /// The door's drain (the F round's rig word): the script's marked
     /// words land as signals — the poll point's own delivery shape.
-    fn drain_signals(&mut self) -> std::vec::Vec<u64> {
-        self.inner.borrow_mut().drain_signals()
+    fn drain_signals(&mut self, land: &mut dyn FnMut(u64)) {
+        self.inner.borrow_mut().drain_signals(land)
     }
     /// The cross-process signal word (the F round's rig word): the
     /// fake's own-scoped registry answer.

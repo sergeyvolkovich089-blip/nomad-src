@@ -313,6 +313,11 @@ pub const FS_OP_LOCK: u64 = 206;
 /// brand is `offset` (one cloned from the caller): an `execve` keeps
 /// its locks across the new session.
 pub const FS_OP_LOCK_MOVE: u64 = 207;
+/// Move inherited locks to a fresh clone. Dropping that clone before
+/// commit restores the locks to its source.
+pub const FS_OP_LOCK_MOVE_PREPARE: u64 = 208;
+/// Finalize the prepared lock move to the clone named by `offset`.
+pub const FS_OP_LOCK_MOVE_COMMIT: u64 = 209;
 
 /// [`LockRec::cmd`]: take, change or drop the range.
 pub const FS_LOCK_SET: u32 = 1;
@@ -1637,7 +1642,7 @@ impl Request {
                 | FS_OP_WATCH | FS_OP_EVENTS
                 | FS_OP_BIND_DATA | FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY
                 | FS_OP_SEARCH | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS | FS_OP_GIVE
-                | FS_OP_LOCK | FS_OP_LOCK_MOVE
+                | FS_OP_LOCK | FS_OP_LOCK_MOVE | FS_OP_LOCK_MOVE_PREPARE | FS_OP_LOCK_MOVE_COMMIT
         )
     }
 
@@ -1745,7 +1750,7 @@ impl Request {
             FS_OP_CLOSE | FS_OP_REMOVE | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE
                 | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_SESSION_USER | FS_OP_TRUNCATE | FS_OP_DUP
                 | FS_OP_FSYNC | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS | FS_OP_GIVE
-                | FS_OP_LOCK_MOVE => Ok(()),
+                | FS_OP_LOCK_MOVE | FS_OP_LOCK_MOVE_PREPARE | FS_OP_LOCK_MOVE_COMMIT => Ok(()),
             // The byte count is the server's check (the area's size).
             FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY => Ok(()),
             _ => Err(FS_E_BAD_OPCODE), // unreachable past known_opcode
@@ -1821,11 +1826,11 @@ pub const FS_BATCH_ENTRY_WORDS: usize = 8;
 /// Bytes per BATCH entry.
 pub const FS_BATCH_ENTRY_SIZE: usize = FS_BATCH_ENTRY_WORDS * 8;
 
-/// The async flag (BATCH's data[2]): the server answers "accepted"
-/// immediately and SENDs one completion per entry to caps[1]'s
-/// endpoint as the entries finish — each a standard reply shape, caps
-/// included, which the in-frame reply cannot carry: capabilities never
-/// serialize into frames.
+/// The async flag (BATCH's data[2]). Send the batch as a notification
+/// with a dedicated completion channel sender in caps[1]. Arm orphan
+/// close on the channel and transfer its last sender so a refusal or
+/// abandoned batch is observable as end of stream. Each completed entry
+/// has the standard reply shape, including its optional capability.
 pub const FS_BATCH_FLAG_ASYNC: u64 = 1 << 0;
 
 /// Entries a frame of `coverage` bytes holds (the frame is the quantum

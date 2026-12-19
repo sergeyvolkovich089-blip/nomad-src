@@ -2466,11 +2466,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             })?;
             let _ = n;
             if sig != 0 && pid != -1 {
-                let words = self.planes.task().drain_signals();
-                self.signals.with(|b| {
-                    for w in words {
-                        let _ = b.enqueue_word(w);
-                    }
+                let signals = self.signals;
+                self.planes.task().drain_signals(&mut |w| {
+                    let _ = signals.with(|b| b.enqueue_word(w));
                 });
             }
             Ok(())
@@ -4669,21 +4667,19 @@ pub mod blocking {
         // thread, when it is not this one, the manager kicks at the
         // report).
         h.posix().planes.task().hold_threads(true);
-        for t in h.posix().threads.handles() {
+        let mut at = 0;
+        while let Some(t) = h.posix().threads.handles_at(at) {
             h.posix().planes.thread().kick(t);
+            at += 1;
         }
         h.posix().planes.task().report_stopped(sig);
         let signals = h.posix().signals;
         signals.with(|b| b.stopped = true);
         loop {
-            let words = h.posix().planes.task().drain_signals();
-            let cont = signals.with(|b| {
-                for w in words {
-                    let _ = b.enqueue_word(w);
-                }
-                b.take_continue()
+            h.posix().planes.task().drain_signals(&mut |w| {
+                let _ = signals.with(|b| b.enqueue_word(w));
             });
-            if cont {
+            if signals.with(|b| b.take_continue()) {
                 break;
             }
             h.stop_wait(20_000_000);

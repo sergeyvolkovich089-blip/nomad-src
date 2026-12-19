@@ -21,7 +21,7 @@
 //! | `SYS_MAP`/`SYS_UNMAP` keyed by phys | `MEM_MAP`/`MEM_UNMAP` keyed by **VA** (the frame names the range) |
 //! | `SYS_POOL_ALLOC` → (cap, phys) | `MEM_ALLOC(pool, order)` (the frame cap alone — no phys base exists; the trait's second word stays for the pair shape, 0 under nomad) |
 //! | `SYS_CAP_MINT` over `[phys+off, +len)` | `CAP_MINT(frame, Ref, READ\|MAP, badge)` — **kernel gap** (PORT.md — window narrowing): the mint conveys the WHOLE frame range; the intended sub-window span rides the reply words (READ's `result0` = n, READ_WINDOW's `result0` = window_len) — dev's documented approach |
-//! | `SYS_SEND` (4 data + 4 caps) | the completion channel's word train: `IPC_SEND` per data word, `IPC_SEND_CAP` per non-void cap (a nomad channel carries one word + one cap per message) |
+//! | `SYS_SEND` (4 data + 4 caps) | the completion channel's word train: `IPC_TRY_SEND` per data word, `IPC_TRY_SEND_CAP` per non-void cap (a nomad channel carries one word + one cap per message) |
 //! | `SYS_CALL`/`SYS_RETURN` | the timer dialogue over one connected [`ClientSession`] (the ring + doorbell + cap-train hybrid) |
 //!
 //! The `Real*` implementation speaks the **nomad** kernel through
@@ -194,16 +194,15 @@ pub trait KernelSeam {
     fn mint_image_subwindow(&mut self, _frame: u64, _byte_off: u64, _len: u64) -> Result<u64, KernelError> {
         Err(KernelError(0x101))
     }
-    /// Sends one completion to `ep` (the async BATCH plane): the
-    /// standard reply shape, caps included. The Real adapter speaks a
-    /// nomad channel's word train — four `IPC_SEND`s (one per data
-    /// word) then one `IPC_SEND_CAP` per non-void cap — so nothing of
-    /// the reply is lost; `IPC_SEND` blocks on a full channel (the
-    /// rendezvous rule) — safe in the async discipline because the
-    /// requester is not blocked awaiting a reply (it sent
-    /// fire-and-forget, then drains the endpoint); see serve.rs's
-    /// delivery contract.
-    fn send(&mut self, ep: u64, data: &[u64; 4], caps: &[u64; 4]) -> Result<(), KernelError>;
+    /// Continue a completion's existing word train without blocking.
+    /// False means the channel is full. `next` counts sent data words;
+    /// the optional capability is moved only on a successful finish.
+    fn try_send_completion(
+        &mut self, ep: u64, reply: &fs::Reply, next: &mut usize,
+    ) -> Result<bool, KernelError>;
+    fn same_completion_endpoint(&self, a: u64, b: u64) -> bool {
+        a == b
+    }
     /// Один синхронный диалог (план #6, 2026-11-15): CALL на чужой
     /// эндпоинт и ответ. Возвращает сырой `r0` (0 — диалог состоялся;
     /// слово ошибки — иное) и регистры ответа. Единственный сегодняший
@@ -609,39 +608,37 @@ impl KernelSeam for RealKernel {
         self.subwindow(frame, byte_off, len, rights)
     }
 
-    fn send(&mut self, ep: u64, data: &[u64; 4], caps: &[u64; 4]) -> Result<(), KernelError> {
-        // The completion channel's word train: a nomad channel
-        // carries one word (and optionally one cap) per message, so
-        // the four data words ride four IPC_SENDs and every non-void
-        // cap one IPC_SEND_CAP. The requester of an async batch is
-        // draining this endpoint in a loop — never blocked awaiting a
-        // reply — so the rendezvous rule (a full channel blocks the
-        // sender) is the client's own backpressure, not a deadlock.
+    fn try_send_completion(
+        &mut self, ep: u64, reply: &fs::Reply, next: &mut usize,
+    ) -> Result<bool, KernelError> {
         let kind = self.kind_of(ep);
-        for word in data.iter() {
-            match ipc::ipc_send(nomad::caps::handle_of(ep as u64), kind, *word as usize) {
-                SysResult::Ok(_) => {}
+        let channel = nomad::caps::handle_of(ep);
+        let data = [reply.tag, reply.status, reply.result0, reply.result1];
+        while let Some(&word) = data.get(*next) {
+            match ipc::ipc_try_send(channel, kind, word as usize) {
+                SysResult::Ok(_) => *next += 1,
+                SysResult::Err(nomad::abi::code::IPC_WOULD_BLOCK) => return Ok(false),
                 SysResult::Err(c) => return Err(err(c)),
             }
         }
-        for c in caps.iter() {
-            if *c == VOID_CAP || *c == 0 {
-                continue;
-            }
-            let cap_kind = self.kind_of(*c);
-            match ipc::ipc_send_cap(
-                nomad::caps::handle_of(ep as u64),
-                kind,
-                0,
-                nomad::caps::handle_of(*c as u64),
-                cap_kind,
-                false,
-            ) {
-                SysResult::Ok(_) => {}
-                SysResult::Err(c) => return Err(err(c)),
-            }
+        let cap = reply.window_cap;
+        if cap == VOID_CAP || cap == 0 {
+            return Ok(true);
         }
-        Ok(())
+        match ipc::ipc_try_send_cap(
+            channel, kind, 0, nomad::caps::handle_of(cap), self.kind_of(cap), false,
+        ) {
+            SysResult::Ok(_) => Ok(true),
+            SysResult::Err(nomad::abi::code::IPC_WOULD_BLOCK) => Ok(false),
+            SysResult::Err(c) => Err(err(c)),
+        }
+    }
+
+    fn same_completion_endpoint(&self, a: u64, b: u64) -> bool {
+        matches!(nomad::cap::cap_same(
+            nomad::caps::handle_of(a), self.kind_of(a),
+            nomad::caps::handle_of(b), self.kind_of(b),
+        ), SysResult::Ok(1))
     }
 
     fn kernel_time_now(&mut self) -> Option<u64> {
@@ -755,9 +752,12 @@ pub(crate) mod fake {
         pub calls: Vec<Call>,
         /// Every completion sent (the async BATCH tests' CQ).
         pub completions: Vec<(u64, [u64; 4], [u64; 4])>,
+        pub blocked_completion: Option<u64>,
         /// The fake timer's TIME_NOW answer (план #6: the clock's
         /// stand-in — ns since boot, the tests' to set).
         pub now_ns: u64,
+        /// The kernel clock's answer, ns (`None` — it has none).
+        pub clock_ns: Option<u64>,
         /// The frames' backing memory, by cap id (insert-only).
         frames: BTreeMap<u64, Vec<u8>>,
         /// The minted windows: cap id → (source frame, byte offset,
@@ -779,7 +779,9 @@ pub(crate) mod fake {
             Self {
                 calls: Vec::new(),
                 completions: Vec::new(),
+                blocked_completion: None,
                 now_ns: 0,
+                clock_ns: None,
                 frames: BTreeMap::new(),
                 mints: BTreeMap::new(),
                 fail_after: usize::MAX,
@@ -837,6 +839,10 @@ pub(crate) mod fake {
     }
 
     impl KernelSeam for FakeKernel {
+        fn kernel_time_now(&mut self) -> Option<u64> {
+            self.clock_ns
+        }
+
         fn map_frame(&mut self, frame: u64, writable: bool) -> Result<MapView, KernelError> {
             self.ok()?;
             self.calls.push(Call::MapFrame { frame, writable });
@@ -937,11 +943,19 @@ pub(crate) mod fake {
             Ok(cap)
         }
 
-        fn send(&mut self, ep: u64, data: &[u64; 4], caps: &[u64; 4]) -> Result<(), KernelError> {
+        fn try_send_completion(
+            &mut self, ep: u64, reply: &fs::Reply, next: &mut usize,
+        ) -> Result<bool, KernelError> {
             self.ok()?;
-            self.calls.push(Call::Send { ep, data: *data, caps: *caps });
-            self.completions.push((ep, *data, *caps));
-            Ok(())
+            if self.blocked_completion == Some(ep) {
+                *next = 2; // the receiver has only the first two words
+                return Ok(false);
+            }
+            let (mut data, mut caps) = ([0; 4], [VOID_CAP; 4]);
+            reply.encode(&mut data, &mut caps);
+            self.calls.push(Call::Send { ep, data, caps });
+            self.completions.push((ep, data, caps));
+            Ok(true)
         }
 
         fn call(&mut self, ep: u64, data: &[u64; 4], caps: &[u64; 4]) -> (i64, [u64; 4], [u64; 4]) {
