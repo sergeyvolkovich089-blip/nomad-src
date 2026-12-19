@@ -160,7 +160,13 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Приёмник умер между фазами — откат: снимок в кадр, заём назад.
         if self
             .procs
-            .with_process(target, |p| p.vm().set_as_current())
+            .with_process(target, |p| {
+                // Донат-воркер — «задача» приёмника, пока он в его AS:
+                // иначе смерть последней настоящей задачи разберёт
+                // память под исполняющимся воркером (аудит 2026-12-19).
+                p.tasks_inc();
+                p.vm().set_as_current()
+            })
             .is_err()
         {
             self.rollback_donation(ctx, target);
@@ -205,6 +211,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // владелец-донор; для вложенных — предыдущий приёмник).
         self.procs
             .with_process(from_proc, |p| p.vm().set_as_current())?;
+        // Воркер покинул AS приёмника: его «задача» убывает (после
+        // смены CR3 — teardown приёмника не тронет текущий контекст).
+        self.donation_task_dec(target_proc, ctx.cpu);
         Ok(HandlerOutcome::Value(status))
     }
 
@@ -264,6 +273,20 @@ impl<'a, A: Arch> Syscall<'a, A> {
             }
         });
         self.group_refund_of_proc(target, TG_QUOTA_LOANS, 1);
+        self.donation_task_dec(target, ctx.cpu);
+    }
+
+    /// Ступень доната снята: воркер больше не исполняется в AS приёмника,
+    /// его «задача» убывает. Была последней (процесс держался донатом) —
+    /// teardown тем же швом, что смерть последней задачи.
+    fn donation_task_dec(&self, target: ProcessId, cpu: system_types::traits::irq::CpuId) {
+        let last = self.procs.with_process(target, |p| p.tasks_dec()).ok().flatten();
+        if last.is_some()
+            && let Some(teardown) = self.process_teardown
+            && let Ok(Some(gone)) = self.procs.destroy_if_idle(target)
+        {
+            teardown(self, target, gone, cpu);
+        }
     }
 
     /// Резолв AS-капа донора: (object id, бейдж капа) — как

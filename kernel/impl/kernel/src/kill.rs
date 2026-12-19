@@ -291,6 +291,11 @@ fn teardown_dead_impl<A>(
             }
         }
     }
+    // «Задачи» воркера у приёмников тоже убывают (инкремент — в
+    // WORKER_DONATE): процесс, который держался донатом, разбирается.
+    for frame in boxed.task.donations.iter() {
+        donation_task_dec(frame.target_proc, cpu, reg, nt, queue);
+    }
     // 2. Слоты: жертва была текущей — её ctx больше не валиден.
     //    Казнь из kill-очереди — текущая другая, слоты живут дальше.
     if current {
@@ -373,6 +378,28 @@ pub(crate) fn retire_idle_process(
 ) {
     let mut queue = crate::boot::MailboxWake { nt: sc.nt };
     finish_process_teardown(gone, owner, sc.procs, cpu, sc.reg, sc.nt, &mut queue);
+}
+
+/// Донат-воркер покинул AS приёмника (WORKER_RETURN, отзыв, смерть):
+/// «задача» приёмника убывает. Была последней (процесс держался донатом) —
+/// teardown: иначе анонимная память ушла бы в пул раньше TLB, пока в ней
+/// ещё исполняется одолженный воркер (аудит 2026-12-19).
+pub(crate) fn donation_task_dec<A: Arch>(
+    target: ProcessId,
+    cpu: CpuId,
+    reg: &TaskRegistry<A>,
+    nt: &NotificationTable<A>,
+    queue: &mut impl ReadyQueueOps,
+) where
+    A::Context: Send + Sync,
+{
+    let Some(procs) = crate::boot::PROCS.get() else { return };
+    let last = procs.with_process(target, |p| p.tasks_dec()).ok().flatten();
+    if last.is_some()
+        && let Ok(Some(gone)) = procs.destroy_if_idle(target)
+    {
+        finish_process_teardown(gone, target, procs, cpu, reg, nt, queue);
+    }
 }
 
 fn finish_process_teardown<A: Arch>(

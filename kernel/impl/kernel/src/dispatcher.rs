@@ -768,6 +768,11 @@ fn execute_recall(cpu: CpuId, tid: TaskId) -> bool {
         let _ = procs.with_process(from_proc, |p| p.vm().set_as_current());
     }
     refresh_current(cpu, tid);
+    // «Задача» приёмника убывает: процесс, который держался донатом,
+    // разбирается (аудит 2026-12-19) — после смены CR3, как WORKER_RETURN.
+    if let Some(nt) = crate::boot::NOTIFICATIONS.get() {
+        crate::kill::donation_task_dec(target_proc, cpu, reg, nt, &mut queue_lock());
+    }
     ktrace!(
         "core: recall воркера {:?} — ступень снята, CR3 к {:?}",
         tid, from_proc
