@@ -63,7 +63,7 @@ use system_types::capability::{CapabilityData, KernelObjectIndex, Rights};
 use system_types::kobject::{AddressSpaceKObj, ChannelKObj, SyncKObj, TaskKObj, TcbKObj};
 use system_types::tcb::TcbError;
 use system_types::task::{
-    cap_handle_index, CapId, NotifyTarget, ProcessId, Task, TaskId, TaskState, TASK_DEATH_KILL,
+    cap_handle_index, CapId, ExitBinding, NotifyTarget, ProcessId, Task, TaskId, TaskState, TASK_DEATH_KILL,
 };
 use system_types::task_group::{TG_QUOTA_TCBS, TG_QUOTA_WORKERS};
 use system_types::traits::arch::{Arch, TaskFrame as _};
@@ -195,34 +195,29 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Таблица TCB — состояние ядра; без неё группа честно UNAVAILABLE
         // (host-тесты без task-механики).
         let tcbs = self.tcbs.ok_or(SysError::Unavailable)?;
-        let object_id = tcbs.create(owner, space_obj).map_err(SysError::Tcb)?;
-        // Шаг 22: TCBS — группе владельца AS (программа живёт в его
-        // памяти), ДО вставки капа (deny — записи TCB нет). Отказ вставки
-        // откатывает запись (release) и заряд.
-        if let Err(e) = self.group_charge_of_proc(owner, TG_QUOTA_TCBS, 1) {
-            let _ = tcbs.release(object_id);
-            return Err(e);
-        }
-        // Кап TcbKObj — ВЫЗЫВАЮЩЕМУ (создатель держит управление; mint/
-        // grant передадут якорь дальше). object_id несёт тип и монотонный
-        // индекс — снятие записи версией не гасится, но и не подменяется
-        // (индексы не перевыдаются).
-        match self.procs.with_process(ctx.proc, |p| {
-            p.insert_owned::<TcbKObj>(CapabilityData::new(object_id))
-        }) {
-            Ok(Ok(id)) => Ok(id.handle()),
-            Ok(Err(e)) => {
-                // Квота кап-таблицы вызывающего: откат — записи TCB и
-                // заряда TCBS нет.
+        let groups = self.groups.ok_or(SysError::Unavailable)?;
+        // Hold the owner's process slot through creation and publication
+        // of the cap, so teardown cannot miss a just-created TCB.
+        let create = |group, receiver: &mut system_types::task::Process<A>| {
+            let object_id = tcbs.create(owner, space_obj, group).map_err(SysError::Tcb)?;
+            if let Some(group) = group
+                && let Err(error) = groups.charge(group, TG_QUOTA_TCBS, 1)
+            {
                 let _ = tcbs.release(object_id);
-                self.group_refund_of_proc(owner, TG_QUOTA_TCBS, 1);
-                Err(SysError::Cap(e))
+                return Err(SysError::TaskGroup(error));
             }
-            Err(e) => {
-                let _ = tcbs.release(object_id);
-                self.group_refund_of_proc(owner, TG_QUOTA_TCBS, 1);
-                Err(SysError::Process(e))
+            match receiver.insert_owned::<TcbKObj>(CapabilityData::new(object_id)) {
+                Ok(id) => Ok(id.handle()),
+                Err(error) => {
+                    self.release_tcb_record(object_id);
+                    Err(SysError::Cap(error))
+                }
             }
+        };
+        if owner == ctx.proc {
+            self.procs.with_process(owner, |p| create(p.group(), p))?
+        } else {
+            self.procs.with_two_processes(owner, ctx.proc, |p, receiver| create(p.group(), receiver))?
         }
     }
 
@@ -259,16 +254,24 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // память). Живучесть владельца проверит tasks_inc ниже
         // (with_process мёртвого/переиспользованного id — Unknown).
         let owner = tcb.owner;
-        // Шаг 22: WORKERS — группе владельца программы, ДО arch-клея (deny —
-        // без выделенных стеков; отказ не разбирает ничего). Полный откат
-        // всех последующих фаз возвращает заряд.
-        self.group_charge_of_proc(owner, TG_QUOTA_WORKERS, 1)?;
-        // Arch-клей: шов не подключен (host/платформа без арх-механики
-        // спавна) — честный UNAVAILABLE.
         let glue = self.spawn.ok_or(SysError::Unavailable)?;
-        // kernel-стек и XSAVE-кадр ДО реестра — откат не должен разбирать
-        // чужие локи.
-        let res = glue.alloc_context_resources()?;
+        let groups = self.groups.ok_or(SysError::Unavailable)?;
+        let group = self.procs.with_process_ref(owner, |p| p.group())?;
+        if let Some(group) = group {
+            groups.charge(group, TG_QUOTA_WORKERS, 1).map_err(SysError::TaskGroup)?;
+        }
+        let refund = || {
+            if let Some(group) = group {
+                groups.refund(group, TG_QUOTA_WORKERS, 1);
+            }
+        };
+        let res = match glue.alloc_context_resources() {
+            Ok(res) => res,
+            Err(error) => {
+                refund();
+                return Err(error);
+            }
+        };
         // Контекст: запись реестра (Init, home = ядро вызывателя —
         // стартовать обязан тот же CPU; см. task_start). user_stack = 0:
         // регистров ещё нет, TASK_START их потребует (TASK_NO_REGS).
@@ -278,7 +281,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             Ok(tid) => tid,
             Err(e) => {
                 glue.free_context_resources(&res);
-                self.group_refund_of_proc(owner, TG_QUOTA_WORKERS, 1);
+                refund();
                 return Err(SysError::Registry(e));
             }
         };
@@ -296,48 +299,33 @@ impl<'a, A: Arch> Syscall<'a, A> {
         {
             glue.free_context_resources(&res);
             let _ = self.reg.exit(ctx.cpu, tid);
-            self.group_refund_of_proc(owner, TG_QUOTA_WORKERS, 1);
+            refund();
             return Err(e);
         }
-        // п.7: точка спавна инкрементит счётчик задач ПРОЦЕССА-ВЛАДЕЛЬЦА
-        // TCB (владелец может быть чужим — посредник с TCB-капом заводит
-        // потоки программе клиента; kill-путь владельца разберёт процесс
-        // по этому счётчику). Мёртвый владелец — отказ с полным откатом.
-        if let Err(e) = self
-            .procs
-            .with_process(owner, |p| p.tasks_inc())
-            .map_err(SysError::Process)
-        {
-            glue.free_context_resources(&res);
-            let _ = self.reg.exit(ctx.cpu, tid);
-            self.group_refund_of_proc(owner, TG_QUOTA_WORKERS, 1);
-            return Err(e);
-        }
-        // Кап TaskKObj — ВЫЗЫВАЮЩЕМУ (создатель держит управление; mint/
-        // grant передадут его дальше). object_id — упакованный TaskId:
-        // смерть контекста гасит хендл версией слота.
-        let object_id = pack_task_id(tid);
-        match self.procs.with_process(ctx.proc, |p| {
-            p.insert_owned::<TaskKObj>(CapabilityData::new(object_id))
-        }) {
+        // Attach and publish the context together. If the last AS cap
+        // was revoked before this point, the owner slot is already gone.
+        // An insertion failure leaves the owner's task count unchanged.
+        let object = CapabilityData::new(pack_task_id(tid));
+        let attached = if owner == ctx.proc {
+            self.procs.with_process(owner, |p| {
+                let id = p.insert_owned::<TaskKObj>(object)?;
+                p.tasks_inc();
+                Ok(id)
+            })
+        } else {
+            self.procs.with_two_processes(owner, ctx.proc, |p, receiver| {
+                let id = receiver.insert_owned::<TaskKObj>(object)?;
+                p.tasks_inc();
+                Ok(id)
+            })
+        };
+        match attached {
             Ok(Ok(id)) => Ok(id.handle()),
-            Ok(Err(e)) => {
-                // Квота кап-таблицы вызывающего: откат спавна целиком.
-                // Сигнал tasks_dec «последняя задача» здесь игнорируем —
-                // процесс жил до нашего инкремента (это его вызыватель
-                // или владелец программы).
-                glue.free_context_resources(&res);
+            result => {
                 let _ = self.reg.exit(ctx.cpu, tid);
-                let _ = self.procs.with_process(owner, |p| p.tasks_dec());
-                self.group_refund_of_proc(owner, TG_QUOTA_WORKERS, 1);
-                Err(SysError::Cap(e))
-            }
-            Err(e) => {
                 glue.free_context_resources(&res);
-                let _ = self.reg.exit(ctx.cpu, tid);
-                let _ = self.procs.with_process(owner, |p| p.tasks_dec());
-                self.group_refund_of_proc(owner, TG_QUOTA_WORKERS, 1);
-                Err(SysError::Process(e))
+                refund();
+                result?.map(|id| id.handle()).map_err(SysError::Cap)
             }
         }
     }
@@ -751,15 +739,41 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // очереди/канале супервизора, Zircon-модель).
         target.set_badge(badge);
         let tid = unpack_task_id(task_obj).ok_or(SysError::BadCapHandle(args[0]))?;
-        self.reg
-            .update_task(tid, |rec| {
-                if fault {
-                    rec.task.fault_bind = Some(target);
+        if fault {
+            self.reg.update_task(tid, |rec| rec.task.fault_bind = Some(target))?;
+        } else {
+            let channel = match target {
+                NotifyTarget::Channel(object_id, _) => Some(self.channels.get(object_id)?),
+                NotifyTarget::Sleep(..) => None,
+            };
+            let mut previous = None;
+            let mut reserve_error = None;
+            self.reg.update_task(tid, |rec| {
+                let binding = if let Some(channel) = channel.as_ref() {
+                    if let Some(ExitBinding::Channel(reservation, old_badge)) = rec.task.death_bind.as_mut()
+                        && reservation.belongs_to(channel)
+                    {
+                        *old_badge = badge;
+                        return;
+                    }
+                    match channel.reserve_exit() {
+                        Ok(reservation) => ExitBinding::Channel(reservation, badge),
+                        Err(error) => {
+                            reserve_error = Some(error);
+                            return;
+                        }
+                    }
                 } else {
-                    rec.task.death_bind = Some(target);
-                }
-            })
-            .map_err(SysError::Registry)?;
+                    let NotifyTarget::Sleep(qid, badge) = target else { unreachable!() };
+                    ExitBinding::Sleep(qid, badge)
+                };
+                previous = rec.task.death_bind.replace(binding);
+            })?;
+            drop(previous);
+            if let Some(error) = reserve_error {
+                return Err(error.into());
+            }
+        }
         Ok(0)
     }
 
@@ -958,27 +972,24 @@ impl<'a, A: Arch> Syscall<'a, A> {
     pub(crate) fn tcb_release(&self, ctx: &SyscallCtx<'a>, handle: usize) -> Result<usize, SysError> {
         let id = CapId::<TcbKObj>::new(cap_handle_index(handle));
         // Таблица нужна ДО изъятия капа: без неё запись не погасить.
-        let Some(tcbs) = self.tcbs else {
+        if self.tcbs.is_none() {
             return Err(SysError::Unavailable);
-        };
-        // `remove_owned_capability` сам возвращает запись на место при
-        // `HasReferences`, откат здесь не нужен.
+        }
         let removed = self
             .procs
             .with_process(ctx.proc, |p| p.remove_owned_capability::<TcbKObj>(id))??;
-        // Шаг 22: возврат TCBS — группе ВЛАДЕЛЬЦА программы (заряд шёл ей,
-        // см. task_create); владелец берётся из записи ДО её погашения.
-        // Мёртвый владелец — молча (записи TCB мёртвых владельцев и так
-        // известный пробел — заряд отражает живую запись).
-        let owner = tcbs.record_of(removed.object_id()).map(|r| r.owner);
-        // Погасить запись программы. Записи может уже не быть — успех
-        // (двойной destroy по разным путям); подмены нет: индексы
-        // монотонны и не перевыдаются.
-        let _ = tcbs.release(removed.object_id());
-        if let Some(owner) = owner {
-            self.group_refund_of_proc(owner, TG_QUOTA_TCBS, 1);
-        }
+        self.release_tcb_record(removed.object_id());
         Ok(0)
+    }
+
+    pub(crate) fn release_tcb_record(&self, object_id: usize) {
+        if let Some(tcbs) = self.tcbs
+            && let Ok(record) = tcbs.release(object_id)
+            && let Some(group) = record.group
+            && let Some(groups) = self.groups
+        {
+            groups.refund(group, TG_QUOTA_TCBS, 1);
+        }
     }
 }
 

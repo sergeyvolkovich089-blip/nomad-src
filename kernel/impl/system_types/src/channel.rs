@@ -32,12 +32,13 @@
 //! Индексы монотонны и не перевыдаются (как [`crate::frames::FrameTable`]):
 //! уцелевший кап не должен начать означать чужой канал (CWE-672).
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use nipc::MpmcQueue;
 
-use alloc::sync::Arc;
-use spin::Mutex;
+use alloc::sync::{Arc, Weak};
+use spin::{Mutex, Once};
 
 use crate::capability::{
     decode_object_index, decode_object_type, encode_object_id, CapabilityReference,
@@ -45,6 +46,7 @@ use crate::capability::{
 };
 use crate::kobject::ChannelKObj;
 use crate::task::WaitQueueId;
+use crate::traits::irq::IrqId;
 
 /// Потолок капов в одном сообщении (шаг 24, хендлы-в-сообщении).
 /// Кольцо предвыделяет слоты: 4 капа держат цену слота в разумных
@@ -131,6 +133,9 @@ pub struct KernelChannel {
     pub send_q: WaitQueueId,
     /// Ждущие получатели (кольцо пусто) — пробуждает успешный push.
     pub recv_q: WaitQueueId,
+    // Выделяется при IRQ_BIND. Под локом не более одной записи на линию.
+    irq_overflow: Once<ksync::Mutex<IrqOverflow>>,
+    exit_events: ksync::Mutex<ExitEvents>,
     closed: core::sync::atomic::AtomicBool,
     /// Финальная смерть слота (ревокация): новые отправки и приёмы
     /// гаснут, дренаж кольца делает teardown. В отличие от graceful
@@ -151,6 +156,58 @@ pub struct KernelChannel {
     /// собственный кап владения. Так клиент узнаёт о смерти сервера,
     /// державшего единственного отправителя в его канал ответа.
     orphan_close: core::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct IrqOverflow {
+    pending: VecDeque<(IrqId, u64)>,
+    prefer_ring: bool,
+}
+
+// Also bounds undelivered events if a subscriber stops reading while
+// processes continue to exit. Refusal happens when binding, before start.
+const MAX_EXIT_EVENTS: usize = 4096;
+
+#[derive(Default)]
+struct ExitEvents {
+    pending: VecDeque<Message>,
+    reserved: usize,
+    prefer_regular: bool,
+}
+
+/// One slot reserved by TASK_EXIT_BIND. Dropping a replaced binding
+/// returns its reservation. A binding does not keep the channel alive.
+pub struct ExitReservation {
+    channel: Weak<KernelChannel>,
+}
+
+impl ExitReservation {
+    pub fn belongs_to(&self, channel: &Arc<KernelChannel>) -> bool {
+        self.channel.as_ptr() == Arc::as_ptr(channel)
+    }
+
+    pub fn deliver(mut self, word: usize, badge: usize) -> Option<Arc<KernelChannel>> {
+        let channel = core::mem::take(&mut self.channel).upgrade()?;
+        let mut events = channel.exit_events.lock();
+        events.reserved -= 1;
+        if channel.is_closed() || channel.is_revoked() {
+            return None;
+        }
+        let msg = Message::plain(word, badge as u64);
+        if !events.pending.is_empty() || channel.queue.try_push(msg).is_err() {
+            events.pending.push_back(msg);
+        }
+        drop(events);
+        Some(channel)
+    }
+}
+
+impl Drop for ExitReservation {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.upgrade() {
+            channel.exit_events.lock().reserved -= 1;
+        }
+    }
 }
 
 /// Исход [`KernelChannel::push_guarded`].
@@ -189,6 +246,8 @@ impl KernelChannel {
     /// вызывающего (сисколл-слой будит drain-wake, у него есть реестр
     /// задач и очередь).
     pub fn close(&self) {
+        let _exit = self.exit_events.lock();
+        let _irq = self.irq_overflow.get().map(|overflow| overflow.lock());
         self.closed.store(true, core::sync::atomic::Ordering::Release);
     }
 
@@ -208,7 +267,87 @@ impl KernelChannel {
     /// дочитывают остаток: пусто + closed = «больше ничего не будет»,
     /// различает вызывавший по `is_closed`.
     pub fn try_pop(&self) -> Option<Message> {
+        let mut events = self.exit_events.lock();
+        if events.prefer_regular
+            && let Some(msg) = self.try_pop_regular()
+        {
+            events.prefer_regular = false;
+            return Some(msg);
+        }
+        if let Some(msg) = events.pending.pop_front() {
+            events.prefer_regular = true;
+            return Some(msg);
+        }
+        self.try_pop_regular()
+    }
+
+    /// Recheck after observing close: a producer could have committed
+    /// its last message between the first pop and the close flag.
+    pub fn pop_or_closed(&self) -> (Option<Message>, bool) {
+        match self.try_pop() {
+            None if self.is_closed() => (self.try_pop(), true),
+            msg => (msg, false),
+        }
+    }
+
+    /// Reserve space for an exit even if normal IPC fills the ring.
+    pub fn reserve_exit(self: &Arc<Self>) -> Result<ExitReservation, ChannelError> {
+        let mut events = self.exit_events.lock();
+        if self.is_closed() || self.is_revoked() || events.pending.len() + events.reserved >= MAX_EXIT_EVENTS {
+            return Err(ChannelError::Exhausted);
+        }
+        let additional = events.reserved + 1;
+        events.pending.try_reserve(additional).map_err(|_| ChannelError::Exhausted)?;
+        events.reserved += 1;
+        Ok(ExitReservation { channel: Arc::downgrade(self) })
+    }
+
+    fn try_pop_regular(&self) -> Option<Message> {
+        let Some(overflow) = self.irq_overflow.get() else {
+            return self.queue.try_pop();
+        };
+        let mut overflow = overflow.lock();
+        // Чередуем источники, чтобы ни заполненное кольцо, ни поток IRQ
+        // не мешали второй очереди продвигаться.
+        if overflow.prefer_ring {
+            if let Some(msg) = self.queue.try_pop() {
+                overflow.prefer_ring = false;
+                return Some(msg);
+            }
+        }
+        if let Some((irq, badge)) = overflow.pending.pop_front() {
+            overflow.prefer_ring = true;
+            return Some(Message::plain(irq.as_u32() as usize, badge));
+        }
         self.queue.try_pop()
+    }
+
+    /// Зарезервировать место под все линии в контексте привязки.
+    pub fn prepare_irq_delivery(&self, line_count: usize) {
+        let overflow = self.irq_overflow.call_once(|| ksync::Mutex::new(IrqOverflow::default()));
+        let mut overflow = overflow.lock();
+        let len = overflow.pending.len();
+        overflow.pending.reserve(line_count.saturating_sub(len));
+    }
+
+    /// Доставка без аллокации. При полном кольце сохраняется одна
+    /// отложенная нотификация на линию.
+    pub fn push_irq(&self, irq: IrqId, badge: u64) -> bool {
+        let Some(overflow) = self.irq_overflow.get() else {
+            return false;
+        };
+        let mut overflow = overflow.lock();
+        if self.is_closed() || self.is_revoked() {
+            return false;
+        }
+        let pending = &mut overflow.pending;
+        if let Some((_, previous)) = pending.iter_mut().find(|(line, _)| *line == irq) {
+            *previous |= badge;
+        } else if self.queue.try_push(Message::plain(irq.as_u32() as usize, badge)).is_err() {
+            assert!(pending.len() < pending.capacity(), "IRQ overflow must be preallocated");
+            pending.push_back((irq, badge));
+        }
+        true
     }
 
     /// Положить сообщение; `Err(msg)` — кольцо полно.
@@ -287,7 +426,7 @@ impl KernelChannel {
     /// и graceful-close (мёртвый канал закрыт вдвойне).
     pub fn mark_revoked(&self) {
         self.revoked.store(true, core::sync::atomic::Ordering::Release);
-        self.closed.store(true, core::sync::atomic::Ordering::Release);
+        self.close();
     }
 
     /// Финальная ревокация слота (teardown): флаг `revoked` (атомарно,
@@ -305,7 +444,7 @@ impl KernelChannel {
     /// Дренаж кольца мёртвого канала (teardown).
     pub fn drain(&self) -> Vec<Message> {
         let mut drained = Vec::new();
-        while let Some(m) = self.queue.try_pop() {
+        while let Some(m) = self.try_pop() {
             drained.push(m);
         }
         drained
@@ -400,6 +539,8 @@ impl ChannelTable {
             queue: MpmcQueue::with_capacity(capacity),
             send_q,
             recv_q,
+            irq_overflow: Once::new(),
+            exit_events: ksync::Mutex::new(ExitEvents::default()),
             closed: core::sync::atomic::AtomicBool::new(false),
             revoked: core::sync::atomic::AtomicBool::new(false),
             notify_qid: core::sync::atomic::AtomicUsize::new(0),
@@ -495,6 +636,19 @@ mod tests {
 
     fn qid(n: usize) -> WaitQueueId {
         WaitQueueId(n)
+    }
+
+    #[test]
+    fn replacing_an_exit_binding_releases_its_reservation() {
+        let table = ChannelTable::new(1);
+        let id = table.register(2, qid(0), qid(1)).unwrap();
+        let channel = table.get(id).unwrap();
+        let mut reserved = (0..MAX_EXIT_EVENTS).map(|_| channel.reserve_exit().unwrap()).collect::<Vec<_>>();
+        assert!(matches!(channel.reserve_exit(), Err(ChannelError::Exhausted)));
+        drop(reserved.pop());
+        assert!(channel.reserve_exit().is_ok());
+        table.revoke(id).unwrap();
+        assert!(reserved.pop().unwrap().deliver(1, 2).is_none());
     }
 
     #[test]

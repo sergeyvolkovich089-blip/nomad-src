@@ -318,9 +318,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let (object_id, _) = self.resolve_channel_cap(ctx, args[0], kind, Rights::READ)?;
         let (cap_buf, cap_buf_len) = (args[2], args[3]);
         loop {
-            let (msg, send_q) = self
+            let ((msg, closed), send_q, recv_q) = self
                 .channels
-                .with_channel(object_id, |ch| (ch.try_pop(), ch.send_q))?;
+                .with_channel(object_id, |ch| (ch.pop_or_closed(), ch.send_q, ch.recv_q))?;
             if let Some(msg) = msg {
                 // Доставка ПЕРВОЙ (шаг 24): PI-буст читает припаркованных
                 // отправителей — их будит шаг ниже, иначе очередь пуста.
@@ -329,9 +329,6 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 self.wake_one(send_q, ctx, queue);
                 return out;
             }
-            let (closed, recv_q) = self
-                .channels
-                .with_channel(object_id, |ch| (ch.is_closed(), ch.recv_q))?;
             if closed {
                 return Err(SysError::Ipc(IpcError::Closed));
             }
@@ -353,9 +350,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let (object_id, _) = self.resolve_channel_cap(ctx, args[0], kind, Rights::READ)?;
         let (cap_buf, cap_buf_len) = (args[2], args[3]);
-        let (msg, send_q) = self
+        let ((msg, closed), send_q) = self
             .channels
-            .with_channel(object_id, |ch| (ch.try_pop(), ch.send_q))?;
+            .with_channel(object_id, |ch| (ch.pop_or_closed(), ch.send_q))?;
         match msg {
             Some(m) => {
                 // Доставка первой (PI читает ждущих отправителей), затем
@@ -365,9 +362,6 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 out
             }
             None => {
-                let closed = self
-                    .channels
-                    .with_channel(object_id, |ch| ch.is_closed())?;
                 Err(if closed {
                     SysError::Ipc(IpcError::Closed)
                 } else {

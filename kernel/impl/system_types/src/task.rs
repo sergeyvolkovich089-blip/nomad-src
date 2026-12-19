@@ -107,6 +107,13 @@ impl NotifyTarget {
     }
 }
 
+/// A one-shot exit binding. Channel bindings reserve a delivery slot
+/// when installed, so task teardown does not allocate or lose the event.
+pub enum ExitBinding {
+    Sleep(WaitQueueId, usize),
+    Channel(crate::channel::ExitReservation, usize),
+}
+
 /// Слово о смерти задачи в сообщении/бейдже EXIT_BIND (шаг 24).
 /// Клад рода — отдельные СТАРШИЕ биты (60/61/62 — попарно непересекающиеся),
 /// полезная нагрузка — младшие 60 бит:
@@ -165,7 +172,7 @@ pub struct Task<A: Arch> {
     /// смерть задачи (exit/kill/fault) будит хендл сна или кладёт
     /// бейдж в канал (слово — `death_word`, бейдж — бейдж привязки).
     /// `None` — подписки нет (смерть молчит).
-    pub death_bind: Option<NotifyTarget>,
+    pub death_bind: Option<ExitBinding>,
     /// Шаг 24 (TASK_FAULT_BIND): цель сообщения о фолте — фолт ВМЕСТО
     /// kill переводит задачу в `Faulted` и будит обработчик. `None` —
     /// фолт убивает задачу (прежний контракт п.6).
@@ -792,6 +799,7 @@ pub struct Process<A: Arch> {
     /// ноль на dec — «последняя задача умерла» — сигнал kill-пути на
     /// `ProcessTable::destroy`. Доступ только под PC-локом ячейки.
     tasks: usize,
+    ever_attached: bool,
     /// Группа задач (шаг 22): object id записи `TaskGroupTable`, либо
     /// `None` — процесс вне группового учёта (boot-легаси; все процессы
     /// юзерспейса заводятся через `AS_CREATE` и группу имеют).
@@ -835,6 +843,7 @@ impl<A: Arch> Process<A> {
             owned: ObjectTable::new(),
             refs: ObjectTable::new(),
             tasks: 0,
+            ever_attached: false,
             group: None,
             ipc_entry: None,
             anon: AnonMap::new(),
@@ -860,6 +869,7 @@ impl<A: Arch> Process<A> {
             owned: ObjectTable::new(),
             refs: ObjectTable::new(),
             tasks: 0,
+            ever_attached: false,
             group: None,
             ipc_entry: None,
             anon: AnonMap::new(),
@@ -877,6 +887,7 @@ impl<A: Arch> Process<A> {
             owned: ObjectTable::new_capped(per_table),
             refs: ObjectTable::new_capped(per_table),
             tasks: 0,
+            ever_attached: false,
             group: None,
             ipc_entry: None,
             anon: AnonMap::new(),
@@ -897,6 +908,7 @@ impl<A: Arch> Process<A> {
             owned: ObjectTable::new(),
             refs: ObjectTable::new(),
             tasks: 0,
+            ever_attached: false,
             group: Some(group),
             ipc_entry: None,
             anon: AnonMap::new(),
@@ -916,6 +928,7 @@ impl<A: Arch> Process<A> {
             owned: ObjectTable::new_capped(start),
             refs: ObjectTable::new_capped(start),
             tasks: 0,
+            ever_attached: false,
             group: Some(group),
             ipc_entry: None,
             anon: AnonMap::new(),
@@ -992,6 +1005,7 @@ impl<A: Arch> Process<A> {
     /// Задача заспавнена в этот процесс (п.7): счётчик живых задач + 1.
     /// Обязан вызываться точкой spawn'а ядра под PC-локом ячейки.
     pub fn tasks_inc(&mut self) {
+        self.ever_attached = true;
         self.tasks = self.tasks.saturating_add(1);
     }
 
@@ -1005,6 +1019,12 @@ impl<A: Arch> Process<A> {
         }
         self.tasks -= 1;
         (self.tasks == 0).then_some(())
+    }
+
+    /// A loader can abandon this process directly until a context is
+    /// attached. After that, the task's exit owns process teardown.
+    pub(crate) fn is_unstarted(&self) -> bool {
+        !self.ever_attached
     }
 
     /// Число живых задач (диагностика/тесты).

@@ -26,7 +26,7 @@
 //! `TaskId` отклоняются без обращения к директории.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use attachable_slab_allocator::{SlabBox, SlabCache, locks::SpinLock};
 use intrusive_collections::{LinkedListLink, RBTreeLink};
@@ -224,9 +224,9 @@ pub struct TaskRegistry<A: Arch> {
     shadow: Vec<AtomicU64>,
     /// Бейджи нотификаций на слот (seL4-стиль: будильщик накапливает
     /// биты до пробуждения, home-ядро забирает их при выборе задачи).
-    /// Lock-free доставка: [`TaskRegistry::post_badge`] проверяет версию
-    /// по теневому слову и делает fetch_or без директорного лока.
-    badges: Vec<AtomicUsize>,
+    /// Лок слота связывает проверку поколения, запись бейджа и смену
+    /// владельца слота. Директорный лок для доставки не нужен.
+    badges: Vec<Mutex<usize>>,
     max_tasks: usize,
 }
 
@@ -246,7 +246,7 @@ impl<A: Arch> TaskRegistry<A> {
             // SlotMap держит сентинел в слоте 0: пользовательские
             // индексы — 1..=max_tasks, поэтому слов на единицу больше.
             shadow: (0..max_tasks + 1).map(|_| AtomicU64::new(0)).collect(),
-            badges: (0..max_tasks + 1).map(|_| AtomicUsize::new(0)).collect(),
+            badges: (0..max_tasks + 1).map(|_| Mutex::new(0)).collect(),
             max_tasks,
         }
     }
@@ -302,7 +302,8 @@ impl<A: Arch> TaskRegistry<A> {
         // Публикация после вставки: до неё lock-free читатели видят слово
         // старой версии (или ноль) и получают None — «задачи ещё нет».
         // Бейдж гасим до публикации: слот мог остаться от прошлой жизни.
-        self.badges[slot_of(id)].store(0, Ordering::Relaxed);
+        let mut badge = self.badges[slot_of(id)].lock();
+        *badge = 0;
         self.publish(&inner.map[id]);
 
         Ok(id)
@@ -459,33 +460,24 @@ impl<A: Arch> TaskRegistry<A> {
         }
     }
 
-    /// Lock-free доставка бейджа: version-проверка по теневому слову +
-    /// fetch_or, директорный лок не берётся. false — id устарел (слово
-    /// пусто или версия не совпала). Между проверкой и fetch_or слот
-    /// теоретически может быть переиспользован (TOCTOU) — для скелета
-    /// безвредно: гонка возможна только с exit+spawn на том же слоте
-    /// одновременно с сигналом, и spawn гасит бейдж до публикации.
+    /// Доставить бейдж, если слот всё ещё принадлежит указанной задаче.
     pub fn post_badge(&self, id: TaskId, badge: usize) -> bool {
-        let (Some(cell), Some(word)) = (self.badges.get(slot_of(id)), self.shadow.get(slot_of(id)))
-        else {
-            return false;
-        };
-        let w = word.load(Ordering::Acquire);
-        let (state, _, _, ver) = unpack_word(w);
-        if state == SH_FREE || ver != version_of(id) {
-            return false;
-        }
-        cell.fetch_or(badge, Ordering::AcqRel);
-        true
+        self.with_badge(id, |word| *word |= badge).is_some()
     }
 
-    /// Забрать накопленный бейдж задачи (swap на 0). Вызывается home-ядром
-    /// при выборе задачи из ready-очереди; lock-free.
+    /// Забрать накопленный бейдж при выборе задачи из ready-очереди.
     pub fn take_badge(&self, id: TaskId) -> usize {
-        self.badges
-            .get(slot_of(id))
-            .map(|c| c.swap(0, Ordering::AcqRel))
-            .unwrap_or(0)
+        self.with_badge(id, core::mem::take).unwrap_or(0)
+    }
+
+    fn with_badge<T>(&self, id: TaskId, f: impl FnOnce(&mut usize) -> T) -> Option<T> {
+        let slot = slot_of(id);
+        let mut badge = self.badges.get(slot)?.lock();
+        let (state, _, _, version) = unpack_word(self.shadow[slot].load(Ordering::Acquire));
+        if state == SH_FREE || version != version_of(id) {
+            return None;
+        }
+        Some(f(&mut badge))
     }
 
     /// Миграция = переставить поле home: запись физически не переезжает
@@ -552,8 +544,9 @@ impl<A: Arch> TaskRegistry<A> {
             !bx.wait_link.is_linked() && !bx.pi_link.is_linked(),
             "exit_any припаркованной задачи: используйте NotificationTable::reap_any"
         );
+        let mut badge = self.badges[slot_of(id)].lock();
         self.shadow[slot_of(id)].store(0, Ordering::Release);
-        self.badges[slot_of(id)].store(0, Ordering::Release);
+        *badge = 0;
         Ok(bx)
     }
 
@@ -586,8 +579,9 @@ impl<A: Arch> TaskRegistry<A> {
         // Гасим ПОСЛЕ удаления: конкурентный try_wake до этой точки мог
         // вернуть Awoke — вызванный им enqueue упрётся в отсутствующую
         // запись и будет выброшен, потеря невозможна.
+        let mut badge = self.badges[slot_of(id)].lock();
         self.shadow[slot_of(id)].store(0, Ordering::Release);
-        self.badges[slot_of(id)].store(0, Ordering::Release);
+        *badge = 0;
 
         Ok(bx)
     }
@@ -598,6 +592,22 @@ mod tests {
     use super::*;
     use crate::mock::{MockArch, cpu, task};
     use system_types::task::WaitQueueId;
+
+    #[test]
+    fn stale_id_cannot_read_or_write_a_reused_slots_badge() {
+        let registry = TaskRegistry::<MockArch>::new(1, 1);
+        let old = registry.spawn(cpu(0), task(), 1).unwrap();
+        assert!(registry.post_badge(old, 0x10));
+        drop(registry.exit_any(old).unwrap());
+        let new = registry.spawn(cpu(0), task(), 1).unwrap();
+        assert_eq!(slot_of(old), slot_of(new));
+        assert_ne!(old, new);
+        assert_eq!(registry.take_badge(new), 0);
+        assert!(registry.post_badge(new, 0x20));
+        assert!(!registry.post_badge(old, 0x40));
+        assert_eq!(registry.take_badge(old), 0);
+        assert_eq!(registry.take_badge(new), 0x20);
+    }
 
     #[test]
     fn spawn_routes_and_shadows() {

@@ -174,8 +174,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             let irq_object = self.resolve_cap_object::<IRQKObj>(ctx, args[0], irq_kind, Rights::WRITE)?;
             let irq = irq_from_object_id(irq_object).ok_or(SysError::BadCapHandle(args[0]))?;
             let channel = self.resolve_channel_for_irq(ctx, args[2], sync_kind)?;
-            self.nt.bind_irq_channel(irq, channel, args[4])?;
-            self.irq_mode(irq, args[5])?;
+            self.nt.bind_irq_channel(irq, channel, args[4], || self.irq_mode(irq, args[5]))?;
             return Ok(0);
         }
         let (irq_object, sync_object) = self.procs.with_process_ref(ctx.proc, |p| {
@@ -186,13 +185,12 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let irq = irq_from_object_id(irq_object).ok_or(SysError::BadCapHandle(args[0]))?;
         let qid = NotificationTable::<A>::qid_from_sync_cap(sync_object)
             .ok_or(SysError::BadCapHandle(args[2]))?;
-        self.nt.bind_irq(irq, qid, args[4])?;
-        self.irq_mode(irq, args[5])?;
+        self.nt.bind_irq(irq, qid, args[4], || self.irq_mode(irq, args[5]))?;
         Ok(0)
     }
 
     /// Режим линии GSI из шестого аргумента `IRQ_BIND` (см. `IRQ_MODE_*`):
-    /// срабатывание, затем снятие маски — привязка уже на месте.
+    /// срабатывание, затем снятие маски. Доставка ждёт завершения привязки.
     fn irq_mode(&self, irq: IrqId, word: usize) -> Result<(), SysError> {
         if word & abi::IRQ_MODE_SET == 0 {
             return Ok(());
@@ -657,6 +655,57 @@ mod tests {
         assert_eq!(
             err(&c, abi::SYS_IPC_TRY_RECV, [chan, abi::CAP_KIND_OWNED, 0, 0, 0, 0]),
             code::IPC_WOULD_BLOCK
+        );
+    }
+
+    #[test]
+    fn full_irq_channel_preserves_each_overflowing_line() {
+        let c = setup_with(8);
+        let chan = ok(&c, abi::SYS_IPC_CHANNEL_CREATE, [2, 0, 0, 0, 0, 0]);
+        let kind = abi::CAP_KIND_OWNED;
+        for line in [1, 2] {
+            let irq = seed_owned_irq(&c, IrqId::new(line));
+            ok(&c, abi::SYS_IRQ_BIND, [irq, kind, chan, kind, line as usize * 10, 0]);
+        }
+        for value in [30, 40] {
+            ok(&c, abi::SYS_IPC_TRY_SEND, [chan, kind, value, 0, 0, 0]);
+        }
+        let handler = c.env.nt.irq_handler(&c.env.reg, c.env.me, &c.env.queue);
+        for line in [1, 1, 2] {
+            assert_eq!(handler.on_irq(IrqId::new(line)), IrqResult::Handled);
+        }
+
+        let sc = c.env.syscall();
+        let ctx = c.env.ctx(c.task, c.pid);
+        for expected in [(1, 10), (30, 0), (2, 20), (40, 0)] {
+            let mut f = frame(abi::SYS_IPC_TRY_RECV, [chan, kind, 0, 0, 0, 0]);
+            assert_eq!(sc.dispatch(&ctx, &mut f, &mut c.env.queue.lock()), SyscallFlow::Returned);
+            assert_eq!((f.result, f.aux), expected);
+        }
+        assert_eq!(err(&c, abi::SYS_IPC_TRY_RECV, [chan, kind, 0, 0, 0, 0]), code::IPC_WOULD_BLOCK);
+    }
+
+    #[test]
+    fn failed_irq_bind_preserves_existing_target() {
+        let c = setup_with(8);
+        let irq = IrqId::new(1);
+        let irq_handle = seed_owned_irq(&c, irq);
+        let old = new_handle(&c);
+        let new = new_handle(&c);
+        let chan = ok(&c, abi::SYS_IPC_CHANNEL_CREATE, [2, 0, 0, 0, 0, 0]);
+        let kind = abi::CAP_KIND_OWNED;
+        ok(&c, abi::SYS_IRQ_BIND, [irq_handle, kind, old, kind, 0x10, 0]);
+        for target in [new, chan] {
+            assert_eq!(
+                err(&c, abi::SYS_IRQ_BIND, [irq_handle, kind, target, kind, 0x20, abi::IRQ_MODE_SET]),
+                code::UNAVAILABLE
+            );
+        }
+        let handler = c.env.nt.irq_handler(&c.env.reg, c.env.me, &c.env.queue);
+        assert_eq!(handler.on_irq(irq), IrqResult::Handled);
+        assert_eq!(
+            ok(&c, abi::SYS_SLEEP_WAIT, [old, kind, abi::SLEEP_DEADLINE_FOREVER, 0, 0, 0]),
+            0x10
         );
     }
 

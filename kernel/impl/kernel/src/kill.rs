@@ -55,7 +55,7 @@ use memory_allocator::page_manager::order::Order;
 use system_impl::cap::revoke_refs_of_dead_owner;
 use system_types::capability::KernelObjectIndex as _;
 use system_types::kobject::{AddressSpaceKObj, ChannelKObj, SyncKObj};
-use system_types::task::{NotifyTarget, ProcessId, TaskId, TASK_DEATH_KILL};
+use system_types::task::{ExitBinding, NotifyTarget, ProcessId, TaskId, TASK_DEATH_KILL};
 use system_types::traits::arch::Arch;
 use system_types::traits::arch::TaskFrame as _;
 use system_types::traits::irq::CpuId;
@@ -205,27 +205,29 @@ pub fn fire_task_bind<A>(
             let Some(channels) = crate::boot::CHANNELS.get() else {
                 return;
             };
-            let Ok((recv_q, alive)) = channels.with_channel(object_id, |ch| (ch.recv_q, !ch.is_closed())) else {
-                return; // канал снят — сообщение о событии терять нельзя,
-                        // но и адресата нет: молчим (документировано)
-            };
-            if !alive {
+            let Ok(channel) = channels.get(object_id) else {
                 return;
-            }
+            };
             let msg = system_types::channel::Message::plain(word, badge as u64);
-            let pushed =
-                channels.with_channel(object_id, |ch| ch.try_push(msg).is_ok()).unwrap_or(false);
-            if pushed {
-                let _ = nt.signal(reg, recv_q, 1, cpu, queue);
-                // Нотификация приёмника (IPC_CHANNEL_NOTIFY): супервизор
-                // ждёт смерть на своём хендле wait-any.
-                if let Ok(Some((qid, badge))) =
-                    channels.with_channel(object_id, |ch| ch.notify_target())
-                {
-                    let _ = nt.signal(reg, qid, badge, cpu, queue);
-                }
+            if !channel.is_closed() && !channel.is_revoked() && channel.try_push(msg).is_ok() {
+                signal_task_channel(&channel, cpu, reg, nt, queue);
             }
         }
+    }
+}
+
+fn signal_task_channel<A: Arch>(
+    channel: &system_types::channel::KernelChannel,
+    cpu: CpuId,
+    reg: &TaskRegistry<A>,
+    nt: &NotificationTable<A>,
+    queue: &mut impl ReadyQueueOps,
+) where
+    A::Context: Send + Sync,
+{
+    let _ = nt.signal(reg, channel.recv_q, 1, cpu, queue);
+    if let Some((qid, badge)) = channel.notify_target() {
+        let _ = nt.signal(reg, qid, badge, cpu, queue);
     }
 }
 
@@ -252,7 +254,7 @@ fn teardown_dead<A>(
 #[allow(clippy::too_many_arguments)]
 fn teardown_dead_impl<A>(
     cpu: CpuId,
-    boxed: task_manager::registry::RecordBox<A>,
+    mut boxed: task_manager::registry::RecordBox<A>,
     current: bool,
     reg: &TaskRegistry<A>,
     nt: &NotificationTable<A>,
@@ -270,7 +272,7 @@ fn teardown_dead_impl<A>(
     } else {
         boxed.task.death_word
     };
-    let death_bind = boxed.task.death_bind;
+    let death_bind = boxed.task.death_bind.take();
     // Шаг 23 (URPC): счётчики и teardown — по ВЛАДЕЛЬЦУ, а не по
     // эффективному процессу (донат-воркер может умирать в чужом AS;
     // слот CURRENT хранит приёмника — он тут НЕ хозяин).
@@ -330,128 +332,9 @@ fn teardown_dead_impl<A>(
                     // Шаг 24 (фикс регрессии шага 23): разбираем ВЛАДЕЛЬЦА
                     // (донат-воркер умирает в чужом AS — ctx.proc хранит
                     // приёмника; сносил бы чужой процесс).
-                    match procs.destroy(owner) {
-                        Ok(mut gone) => {
-                            // Правка 2026-12-08: каналы и sync-объекты
-                            // мёртвого владельца умирают с ним — чужие
-                            // ссылки гаснут (отправитель получает отказ, а
-                            // не вечную парковку на канале без
-                            // получателя), ждущие просыпаются, слоты и
-                            // очереди возвращаются в таблицы.
-                            retire_owned_objects(&gone, owner, procs, cpu, reg, nt, queue);
-                            // 2026-12-09: its devices and DMA mappings —
-                            // IOMMU unmap + invalidation now, long before
-                            // `dead_frames` below hands frames back.
-                            retire_dead_dma(&gone, owner, procs);
-                            // PROCS (шаг 22): процесс покинул группу — квота
-                            // вернулась по полю группы умершего.
-                            if let Some(g) = gone.group()
-                                && let Some(groups) = crate::boot::TASK_GROUPS.get()
-                            {
-                                groups.refund(g, system_types::task_group::TG_QUOTA_PROCS, 1);
-                            }
-                            // п.7: записи SPACES умирают с процессом —
-                            // «запись AS обязан снимать kill-путь» (aspace.rs).
-                            // AS_CREATE (шаг 21): записей ДВА источника —
-                            // (а) за owned-капами УМИРАЮЩЕГО (смерть владельца
-                            // капа); (б) записи, которыми владел сам процесс
-                            // (кап AS у загрузчика — асимметрия владения:
-                            // запись принадлежит НОВОМУ процессу, а не
-                            // держателю капа). release выше уже опустошил
-                            // записи из (а), поэтому release_owned_by вернёт
-                            // только «беспризорные» — дублей в списке нет.
-                            let mut dead_as = gone.owned_object_ids::<AddressSpaceKObj>();
-                        if let Some(spaces) = crate::boot::SPACES.get() {
-                            for oid in dead_as.iter() {
-                                // Повторное снятие/чужой oid — молча.
-                                let _ = spaces.release(*oid);
-                            }
-                            let orphaned = spaces.release_owned_by(owner);
-                            if !orphaned.is_empty() {
-                                ktrace!(
-                                    "kill: процесс {:?} — снято AS-записей по владельцу (AS_CREATE): {}",
-                                    owner,
-                                    orphaned.len()
-                                );
-                            }
-                            dead_as.extend(orphaned);
-                        }
-                        // Шаг 14 (unmap-реестр): ведро умершего AS — в мусор:
-                        // teardown ниже разбирает таблицы, и места отображений
-                        // этого AS перестают означать что-либо (см.
-                        // `UnmapRegistry::forget_space`). Идемпотентно, как
-                        // release выше; вырывать отображения не надо — их нет.
-                        // `MAP_PIN` (2026-12-09): ranges whose owner is
-                        // gone and whose last mapping lived here come back
-                        // after the teardown below.
-                        let mut orphans = alloc::vec::Vec::new();
-                        if let Some(unmap) = crate::boot::UNMAP.get() {
-                            for oid in dead_as.iter() {
-                                // The space's lock: a MEM_MAP into it
-                                // records before this or not at all.
-                                let _space = system_impl::cap::OBJECT_LOCKS.lock(*oid);
-                                orphans.extend(unmap.forget_space(*oid));
-                            }
-                        }
-                        // Шаг 12 (ревокация REF, план §3.3): мёртвый
-                        // владелец — гасим чужие REF-капы на каждый его AS
-                        // sweep'ом — «revoke-by-destruction» доведён до
-                        // конца: держатели теряют капы, а не инертные
-                        // хендлы. Серий-лок деривации внутри закрывает окно
-                        // «mint в полёте» на другом ядре. Замапленные
-                        // производные гасит teardown AS ниже (юзерская
-                        // половина корня — в ноль).
-                        for oid in dead_as {
-                            // `procs` — статик boot'а (ProcessTable<X86_64>):
-                            // тип выводится по нему, а не по A kill_task.
-                            let revoked = revoke_refs_of_dead_owner(
-                                procs,
-                                AddressSpaceKObj::OBJID,
-                                oid,
-                            );
-                            if revoked != 0 {
-                                ktrace!(
-                                    "kill: AS {oid:#x} — погашено чужих REF-капов: {revoked}"
-                                );
-                            }
-                        }
-                        // п.10 (шаг 11): PT-кадры AS — пулу. teardown сам
-                        // уходит с активного CR3 умирающего AS на корень
-                        // ядра (см. X86Vm::teardown), так что инлайн-вызов
-                        // на стеке задачи безопасен.
-                        // Правка 2026-12-08 (MEM_ANON): анонимные страницы
-                        // AS — пулу, заряд — группам, ДО разбора таблиц
-                        // (после него физадресов не прочесть).
-                        let anon = release_dead_anon(&mut gone);
-                        if anon != 0 {
-                            ktrace!(
-                                "kill: процесс {:?} — анонимных страниц пулу: {}",
-                                owner, anon
-                            );
-                        }
-                        let freed = gone.teardown_vm();
-                        ktrace!(
-                            "kill: процесс {:?} — AS разобран, {} кадров пулу",
-                            owner, freed
-                        );
-                        // Its own frame ranges (rings, buffers): they used to
-                        // stay allocated forever. Ranges others still map
-                        // become orphans; the rest go back now.
-                        orphans.extend(dead_frames(&gone, procs));
-                        release_orphans(&orphans);
-                        // 2026-12-18: its references into other
-                        // processes' objects die with it — each owner's
-                        // count goes down (it used to stay raised for
-                        // good, so an owner could never destroy an
-                        // object a dead process had held), and a channel
-                        // left with no reference closes if its owner
-                        // asked (`IPC_CHANNEL_ORPHAN_CLOSE`): the client
-                        // of a dead server stops waiting for its reply.
-                        // Last, after the AS is gone: an owner whose count
-                        // drops must not free frames the dead AS still maps.
-                        release_dead_refs(&gone, procs, cpu, reg, nt, queue);
-                        drop(gone); // owned-капы дропнуты
-                        }
+                    match procs.destroy_if_idle(owner) {
+                        Ok(Some(gone)) => finish_process_teardown(gone, owner, procs, cpu, reg, nt, queue),
+                        Ok(None) => {}
                         Err(e) => crate::boot::trace(&alloc::format!(
                             "kill: destroy процесса {:?}: {:?}",
                             owner, e
@@ -466,8 +349,187 @@ fn teardown_dead_impl<A>(
     // положить сообщение в канал (бейдж различает жертву). Вызов —
     // последним: до него все ресурсы жертвы уже разобраны, подписчик
     // видит CONSISTENT картину (последняя задача — процесс снесён).
-    if let Some(bind) = death_bind {
-        fire_task_bind(&bind, death_word, cpu, reg, nt, queue);
+    match death_bind {
+        Some(ExitBinding::Sleep(qid, badge)) => {
+            let _ = nt.signal(reg, qid, badge, cpu, queue);
+        }
+        Some(ExitBinding::Channel(reservation, badge)) => {
+            if let Some(channel) = reservation.deliver(death_word, badge) {
+                signal_task_channel(&channel, cpu, reg, nt, queue);
+            }
+        }
+        None => {}
+    }
+}
+
+/// CAP_REVOKE/CAP_DESTROY_OWNED can retire a child before its first
+/// context exists. The syscall dispatcher may already hold a run queue,
+/// so wakes from this teardown go through the existing mailbox path.
+pub(crate) fn retire_idle_process(
+    sc: &system_impl::dispatch::Syscall<'_, arch_x86::X86_64>,
+    owner: ProcessId,
+    gone: alloc::boxed::Box<system_types::task::Process<arch_x86::X86_64>>,
+    cpu: CpuId,
+) {
+    let mut queue = crate::boot::MailboxWake { nt: sc.nt };
+    finish_process_teardown(gone, owner, sc.procs, cpu, sc.reg, sc.nt, &mut queue);
+}
+
+fn finish_process_teardown<A: Arch>(
+    mut gone: alloc::boxed::Box<system_types::task::Process<arch_x86::X86_64>>,
+    owner: ProcessId,
+    procs: &system_types::process_table::ProcessTable<arch_x86::X86_64>,
+    cpu: CpuId,
+    reg: &TaskRegistry<A>,
+    nt: &NotificationTable<A>,
+    queue: &mut impl ReadyQueueOps,
+) where
+    A::Context: Send + Sync,
+{
+    // Правка 2026-12-08: каналы и sync-объекты
+    // мёртвого владельца умирают с ним — чужие
+    // ссылки гаснут (отправитель получает отказ, а
+    // не вечную парковку на канале без
+    // получателя), ждущие просыпаются, слоты и
+    // очереди возвращаются в таблицы.
+    retire_owned_objects(&gone, owner, procs, cpu, reg, nt, queue);
+    // 2026-12-09: its devices and DMA mappings —
+    // IOMMU unmap + invalidation now, long before
+    // `dead_frames` below hands frames back.
+    retire_dead_dma(&gone, owner, procs);
+    // PROCS (шаг 22): процесс покинул группу — квота
+    // вернулась по полю группы умершего.
+    if let Some(g) = gone.group()
+        && let Some(groups) = crate::boot::TASK_GROUPS.get()
+    {
+        groups.refund(g, system_types::task_group::TG_QUOTA_PROCS, 1);
+    }
+    retire_dead_tcbs(&gone, owner, procs);
+    // п.7: записи SPACES умирают с процессом —
+    // «запись AS обязан снимать kill-путь» (aspace.rs).
+    // AS_CREATE (шаг 21): записей ДВА источника —
+    // (а) за owned-капами УМИРАЮЩЕГО (смерть владельца
+    // капа); (б) записи, которыми владел сам процесс
+    // (кап AS у загрузчика — асимметрия владения:
+    // запись принадлежит НОВОМУ процессу, а не
+    // держателю капа). release выше уже опустошил
+    // записи из (а), поэтому release_owned_by вернёт
+    // только «беспризорные» — дублей в списке нет.
+    let mut dead_as = gone.owned_object_ids::<AddressSpaceKObj>();
+    if let Some(spaces) = crate::boot::SPACES.get() {
+        for oid in dead_as.iter() {
+            // Повторное снятие/чужой oid — молча.
+            let _ = spaces.release(*oid);
+        }
+        let orphaned = spaces.release_owned_by(owner);
+        if !orphaned.is_empty() {
+            ktrace!(
+                "kill: процесс {:?} — снято AS-записей по владельцу (AS_CREATE): {}",
+                owner,
+                orphaned.len()
+            );
+        }
+        dead_as.extend(orphaned);
+    }
+    // Шаг 14 (unmap-реестр): ведро умершего AS — в мусор:
+    // teardown ниже разбирает таблицы, и места отображений
+    // этого AS перестают означать что-либо (см.
+    // `UnmapRegistry::forget_space`). Идемпотентно, как
+    // release выше; вырывать отображения не надо — их нет.
+    // `MAP_PIN` (2026-12-09): ranges whose owner is
+    // gone and whose last mapping lived here come back
+    // after the teardown below.
+    let mut orphans = alloc::vec::Vec::new();
+    if let Some(unmap) = crate::boot::UNMAP.get() {
+        for oid in dead_as.iter() {
+            // The space's lock: a MEM_MAP into it
+            // records before this or not at all.
+            let _space = system_impl::cap::OBJECT_LOCKS.lock(*oid);
+            orphans.extend(unmap.forget_space(*oid));
+        }
+    }
+    // Шаг 12 (ревокация REF, план §3.3): мёртвый
+    // владелец — гасим чужие REF-капы на каждый его AS
+    // sweep'ом — «revoke-by-destruction» доведён до
+    // конца: держатели теряют капы, а не инертные
+    // хендлы. Серий-лок деривации внутри закрывает окно
+    // «mint в полёте» на другом ядре. Замапленные
+    // производные гасит teardown AS ниже (юзерская
+    // половина корня — в ноль).
+    for oid in dead_as {
+        // `procs` — статик boot'а (ProcessTable<X86_64>):
+        // тип выводится по нему, а не по A kill_task.
+        let revoked = revoke_refs_of_dead_owner(
+            procs,
+            AddressSpaceKObj::OBJID,
+            oid,
+        );
+        if revoked != 0 {
+            ktrace!(
+                "kill: AS {oid:#x} — погашено чужих REF-капов: {revoked}"
+            );
+        }
+    }
+    // п.10 (шаг 11): PT-кадры AS — пулу. teardown сам
+    // уходит с активного CR3 умирающего AS на корень
+    // ядра (см. X86Vm::teardown), так что инлайн-вызов
+    // на стеке задачи безопасен.
+    // Правка 2026-12-08 (MEM_ANON): анонимные страницы
+    // AS — пулу, заряд — группам, ДО разбора таблиц
+    // (после него физадресов не прочесть).
+    let anon = release_dead_anon(&mut gone);
+    if anon != 0 {
+        ktrace!(
+            "kill: процесс {:?} — анонимных страниц пулу: {}",
+            owner, anon
+        );
+    }
+    let freed = gone.teardown_vm();
+    ktrace!(
+        "kill: процесс {:?} — AS разобран, {} кадров пулу",
+        owner, freed
+    );
+    // Its own frame ranges (rings, buffers): they used to
+    // stay allocated forever. Ranges others still map
+    // become orphans; the rest go back now.
+    orphans.extend(dead_frames(&gone, procs));
+    release_orphans(&orphans);
+    // 2026-12-18: its references into other
+    // processes' objects die with it — each owner's
+    // count goes down (it used to stay raised for
+    // good, so an owner could never destroy an
+    // object a dead process had held), and a channel
+    // left with no reference closes if its owner
+    // asked (`IPC_CHANNEL_ORPHAN_CLOSE`): the client
+    // of a dead server stops waiting for its reply.
+    // Last, after the AS is gone: an owner whose count
+    // drops must not free frames the dead AS still maps.
+    release_dead_refs(&gone, procs, cpu, reg, nt, queue);
+    drop(gone); // owned-капы дропнуты
+}
+
+fn retire_dead_tcbs(
+    gone: &system_types::task::Process<arch_x86::X86_64>,
+    owner: ProcessId,
+    procs: &system_types::process_table::ProcessTable<arch_x86::X86_64>,
+) {
+    use system_types::kobject::TcbKObj;
+    let Some(tcbs) = crate::boot::TCBS.get() else { return };
+    let mut released = tcbs.release_owned_by(owner);
+    for object_id in gone.owned_object_ids::<TcbKObj>() {
+        if let Ok(record) = tcbs.release(object_id) {
+            released.push((object_id, record));
+        }
+    }
+    for (object_id, record) in released {
+        let _object = system_impl::cap::OBJECT_LOCKS.lock(object_id);
+        procs.remove_owned_everywhere::<TcbKObj>(object_id);
+        procs.remove_refs_everywhere(TcbKObj::OBJID, object_id);
+        if let Some(group) = record.group
+            && let Some(groups) = crate::boot::TASK_GROUPS.get()
+        {
+            groups.refund(group, system_types::task_group::TG_QUOTA_TCBS, 1);
+        }
     }
 }
 

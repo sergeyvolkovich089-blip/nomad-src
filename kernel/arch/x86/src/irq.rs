@@ -170,6 +170,11 @@ pub fn bind_msi_domain(handler: Box<dyn IrqHandler + Send + Sync>) {
 /// замаскирован).
 pub fn handle_gsi(vector: u8) {
     let gsi = (vector - IRQ_BASE_VECTOR) as u32;
+    // Mask before waking the driver: a remote IRQ_ACK may run as soon
+    // as the handler delivers the event.
+    if let Some(io) = crate::ioapic::try_ioapic() {
+        io.mask_if_level(gsi);
+    }
     let result = {
         let d = dispatch().lock();
         match d.gsi.get(gsi as usize) {
@@ -179,11 +184,6 @@ pub fn handle_gsi(vector: u8) {
     };
     // Лок отпущен ДО EOI: обработчик мог поставить wake в mailbox.
     let _ = result;
-    // Уровневая линия: маска ДО EOI, иначе источник, ещё не обслуженный
-    // в юзере, возвращает то же прерывание сразу. Снимает IRQ_ACK.
-    if let Some(io) = crate::ioapic::try_ioapic() {
-        io.mask_if_level(gsi);
-    }
     lapic().eoi(IrqId::new(gsi));
 }
 

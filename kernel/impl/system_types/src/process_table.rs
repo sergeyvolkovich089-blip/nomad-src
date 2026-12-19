@@ -158,18 +158,19 @@ impl<A: Arch> ProcessTable<A> {
     }
 
     /// Зарегистрировать готовый процесс и вернуть его живой `ProcessId`.
-    pub fn create(&self, proc: Process<A>) -> Result<ProcessId, ProcessError> {
+    pub fn create(&self, mut proc: Process<A>) -> Result<ProcessId, ProcessError> {
         let pid = {
             let mut dir = self.directory.lock();
-            if dir.len() >= self.max_procs {
-                return Err(ProcessError::Exhausted);
-            }
-            dir.insert(())
+            (dir.len() < self.max_procs).then(|| dir.insert(()))
+        };
+        let Some(pid) = pid else {
+            proc.teardown_vm();
+            return Err(ProcessError::Exhausted);
         };
         let Some(cell) = self.slots.get(slot_of(pid)) else {
-            // slotmap не выдаёт индекс за пределом числа живых ключей; сюда
-            // попадаем только при рассогласовании пределов — ключ возвращаем.
+            // SlotMap should never allocate beyond the slot count.
             self.directory.lock().remove(pid);
+            proc.teardown_vm();
             return Err(ProcessError::Exhausted);
         };
         let mut slot = cell.lock();
@@ -186,26 +187,47 @@ impl<A: Arch> ProcessTable<A> {
     /// `refs_snapshot`. Берёт тот же лок ячейки, что и любой сисколл, поэтому
     /// «невидимой мутации обречённого процесса» не возникает.
     pub fn destroy(&self, pid: ProcessId) -> Result<Box<Process<A>>, ProcessError> {
-        {
-            let mut dir = self.directory.lock();
-            if dir.remove(pid).is_none() {
+        self.destroy_where(pid, |_| true)?
+            .ok_or(ProcessError::Unknown(pid))
+    }
+
+    /// Remove a taskless process under the same slot lock used by
+    /// TASK_CTX_CREATE to attach a context.
+    pub fn destroy_if_idle(&self, pid: ProcessId) -> Result<Option<Box<Process<A>>>, ProcessError> {
+        self.destroy_where(pid, |p| p.tasks_alive() == 0)
+    }
+
+    pub fn destroy_unstarted(&self, pid: ProcessId) -> Result<Option<Box<Process<A>>>, ProcessError> {
+        self.destroy_where(pid, Process::is_unstarted)
+    }
+
+    fn destroy_where(
+        &self,
+        pid: ProcessId,
+        eligible: impl FnOnce(&Process<A>) -> bool,
+    ) -> Result<Option<Box<Process<A>>>, ProcessError> {
+        let cell = self.slots.get(slot_of(pid)).ok_or(ProcessError::Unknown(pid))?;
+        let p = {
+            let mut directory = self.directory.lock();
+            let mut slot = cell.lock();
+            if slot.version != version_of(pid) {
                 return Err(ProcessError::Unknown(pid));
             }
-        }
-        let cell = self
-            .slots
-            .get(slot_of(pid))
-            .ok_or(ProcessError::Unknown(pid))?;
-        let mut slot = cell.lock();
-        slot.version = 0;
-        if let Some(c) = self.cpu.get(slot_of(pid)) {
-            c.version.store(0, Ordering::Release);
-        }
-        let p = slot.proc.take().ok_or(ProcessError::Unknown(pid))?;
+            let p = slot.proc.as_deref().ok_or(ProcessError::Unknown(pid))?;
+            if !eligible(p) {
+                return Ok(None);
+            }
+            directory.remove(pid).ok_or(ProcessError::Unknown(pid))?;
+            slot.version = 0;
+            if let Some(c) = self.cpu.get(slot_of(pid)) {
+                c.version.store(0, Ordering::Release);
+            }
+            slot.proc.take().expect("process slot checked above")
+        };
         if let (Some(groups), Some(group)) = (self.budget, p.group()) {
             groups.refund(group, TG_QUOTA_MEM, p.cap_pages_charged());
         }
-        Ok(p)
+        Ok(Some(p))
     }
 
     /// Жив ли процесс: версия ключа сверяется под локом ячейки.
@@ -383,6 +405,16 @@ impl<A: Arch> ProcessTable<A> {
             }
         }
         total
+    }
+
+    /// Remove an owning cap for an object that has already died.
+    /// The caller serializes this with cap derivation.
+    pub fn remove_owned_everywhere<O: KernelObjectIndex>(&self, object_id: usize) {
+        for cell in &self.slots {
+            if let Some(p) = cell.lock().proc.as_mut() {
+                p.remove_owned_by_object::<O>(object_id);
+            }
+        }
     }
 
     /// Шаг 24 (хендлы-в-сообщении): типо-стёртый инкремент счётчика

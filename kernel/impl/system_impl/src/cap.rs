@@ -869,10 +869,20 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let removed = self
             .procs
             .with_process(ctx.proc, |p| p.remove_owned_capability::<O>(id))??;
-        // Явный drop-маркер: запись изъята из таблицы и забыта (каналы и
-        // sync-объекты сюда не приходят — их снятие = ревокация).
-        let _ = removed;
+        if O::OBJID == AddressSpaceKObj::OBJID {
+            self.retire_idle_space(ctx, removed.object_id());
+        }
         Ok(0)
+    }
+
+    fn retire_idle_space(&self, ctx: &SyscallCtx<'a>, object_id: usize) {
+        let Some(teardown) = self.process_teardown else { return };
+        let Some(pid) = self.spaces.owner_of(object_id) else { return };
+        if pid != ctx.proc
+            && let Ok(Some(process)) = self.procs.destroy_unstarted(pid)
+        {
+            teardown(self, pid, process, ctx.cpu);
+        }
     }
 
     fn rights_typed<O>(
@@ -971,6 +981,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 }
             }
         }
+        if O::OBJID == AddressSpaceKObj::OBJID {
+            self.retire_idle_space(ctx, object_id);
+        }
         if O::OBJID == ChannelKObj::OBJID {
             let _drained = self.revoke_channel(object_id, ctx, queue)?;
         }
@@ -985,10 +998,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Шаг 20: ревокация TCB гасит запись программы (ссылки уже
         // погашены фазой 2). Созданные контексты НЕ убиваются: их
         // исполнение — записи реестра задач (см. `system_types::tcb`).
-        if O::OBJID == TcbKObj::OBJID
-            && let Some(tcbs) = self.tcbs
-        {
-            let _ = tcbs.release(object_id);
+        if O::OBJID == TcbKObj::OBJID {
+            self.release_tcb_record(object_id);
         }
         // Шаг 22: ревокация группы гасит её запись (ссылки уже погашены
         // фазой 2) — симметрично TCB. Заряд GROUPS родителю возвращает

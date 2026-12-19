@@ -131,6 +131,7 @@ pub struct Syscall<'a, A: Arch> {
     /// `None` — таблица не подключена (host-тесты без task-группы):
     /// task-группа отвечает `UNAVAILABLE`.
     pub tcbs: Option<&'a TcbTable>,
+    pub(crate) process_teardown: Option<ProcessTeardown<A>>,
     /// Реестр групп задач (шаг 22): контейнеры процессов с квотами.
     /// `None` — шов не подключен (host-тесты без групп): группы
     /// отвечают `UNAVAILABLE`.
@@ -167,6 +168,13 @@ impl TimerShim {
     }
 }
 
+type ProcessTeardown<A> = fn(
+    &Syscall<'_, A>,
+    ProcessId,
+    alloc::boxed::Box<system_types::task::Process<A>>,
+    CpuId,
+);
+
 impl<'a, A: Arch> Syscall<'a, A> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -199,6 +207,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             port_io: None,
             spawn: None,
             tcbs: None,
+            process_teardown: None,
             groups: None,
             irq_eoi: None,
             irq_route: None,
@@ -276,6 +285,12 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// Таблица — состояние ядра (как SPACES), но подключается билдером,
     /// чтобы не менять сигнатуру `Syscall::new` у всех групп разом:
     /// без таблицы task-группа отвечает `UNAVAILABLE`.
+    /// The same platform teardown used when a process loses its last task.
+    pub fn with_process_teardown(mut self, teardown: ProcessTeardown<A>) -> Self {
+        self.process_teardown = Some(teardown);
+        self
+    }
+
     pub fn with_tcbs(mut self, tcbs: &'a TcbTable) -> Self {
         self.tcbs = Some(tcbs);
         self

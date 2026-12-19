@@ -12,7 +12,7 @@ use system_types::capability::{CapabilityData, KernelObjectIndex, Rights, TypeRi
 use system_types::channel::IPC_MAX_MSG_CAPS;
 use system_types::kobject::{ChannelKObj, SyncKObj, TaskGroupKObj, TaskKObj};
 use system_types::task::{
-    NotifyTarget, TaskState, WaitQueueId, TASK_DEATH_EXIT, TASK_DEATH_FAULT, TASK_DEATH_KILL,
+    ExitBinding, NotifyTarget, TaskState, WaitQueueId, TASK_DEATH_EXIT, TASK_DEATH_FAULT, TASK_DEATH_KILL,
 };
 use system_types::task_group::TG_QUOTA_PROCS;
 use system_types::traits::irq::{IrqHandler as _, IrqId, IrqResult};
@@ -331,9 +331,12 @@ fn exit_and_fault_bind_store_target_by_handle_type() {
         ),
         0
     );
-    let mut bind = None;
-    c.env.reg.update_task(tid, |rec| bind = rec.task.death_bind).unwrap();
-    assert_eq!(bind, Some(NotifyTarget::Sleep(qid_of(&c, sleep_h), 0x77)));
+    let mut bound = false;
+    let sleep_q = qid_of(&c, sleep_h);
+    c.env.reg.update_task(tid, |rec| {
+        bound = matches!(rec.task.death_bind, Some(ExitBinding::Sleep(qid, 0x77)) if qid == sleep_q);
+    }).unwrap();
+    assert!(bound);
     // ChannelKObj → сообщение (READ-право цели).
     let chan = ok(&c, abi::SYS_IPC_CHANNEL_CREATE, [2, 0, 0, 0, 0, 0]);
     let send_only = ok(
@@ -358,11 +361,22 @@ fn exit_and_fault_bind_store_target_by_handle_type() {
         0
     );
     let mut bind2 = None;
-    c.env.reg.update_task(tid, |rec| bind2 = rec.task.death_bind).unwrap();
-    assert_eq!(
-        bind2,
-        Some(NotifyTarget::Channel(object_of::<ChannelKObj>(&c, chan), 0x11))
-    );
+    c.env.reg.update_task(tid, |rec| bind2 = rec.task.death_bind.take()).unwrap();
+    let Some(ExitBinding::Channel(reservation, badge)) = bind2 else {
+        panic!("a channel exit binding must reserve delivery space");
+    };
+    let channel = c.env.channels.get(object_of::<ChannelKObj>(&c, chan)).unwrap();
+    let normal = system_types::channel::Message::plain(7, 0);
+    channel.try_push(normal).unwrap();
+    channel.try_push(normal).unwrap();
+    assert_eq!(channel.try_push(normal), Err(normal));
+    let delivered = reservation.deliver(TASK_DEATH_EXIT, badge).unwrap();
+    assert!(alloc::sync::Arc::ptr_eq(&delivered, &channel));
+    channel.close();
+    let received = [(); 3].map(|_| channel.pop_or_closed().0.unwrap());
+    assert_eq!(received.iter().filter(|msg| **msg == normal).count(), 2);
+    assert!(received.contains(&system_types::channel::Message::plain(TASK_DEATH_EXIT, 0x11)));
+    assert_eq!(channel.pop_or_closed(), (None, true));
     // FAULT_BIND — то же, другим полем.
     assert_eq!(
         ok(

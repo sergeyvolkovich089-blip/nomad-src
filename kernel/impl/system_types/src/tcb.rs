@@ -67,6 +67,8 @@ pub struct TcbRecord {
     /// переотображает (`MEM_MAP` остаётся единственной точкой отображений),
     /// трансляции (например TLS) идут через `vm` владельца.
     pub space: usize,
+    /// Group that paid for this TCB, even if the process slot is gone.
+    pub group: Option<usize>,
 }
 
 /// Реестр TCB: индекс -> (владелец, AS программы).
@@ -101,9 +103,9 @@ impl TcbTable {
 
     /// Завести TCB программы в памяти процесса-владельца AS `space`
     /// и вернуть его object id.
-    pub fn create(&self, owner: ProcessId, space: usize) -> Result<usize, TcbError> {
+    pub fn create(&self, owner: ProcessId, space: usize, group: Option<usize>) -> Result<usize, TcbError> {
         let mut guard = self.slots.claim().ok_or(TcbError::Exhausted)?;
-        *guard = Some(TcbRecord { owner, space });
+        *guard = Some(TcbRecord { owner, space, group });
         Ok(Self::tcb_object_id(guard.index()))
     }
 
@@ -128,6 +130,19 @@ impl TcbTable {
             .ok_or(TcbError::NoSuchTcb(object_id))?
             .take()
             .ok_or(TcbError::NoSuchTcb(object_id))
+    }
+
+    /// Retire records whose address space owner exited, including TCBs
+    /// whose owning capabilities were held by a loader.
+    pub fn release_owned_by(&self, owner: ProcessId) -> alloc::vec::Vec<(usize, TcbRecord)> {
+        let mut released = alloc::vec::Vec::new();
+        self.slots.for_each_live(|guard| {
+            if guard.as_ref().is_some_and(|record| record.owner == owner) {
+                let object_id = Self::tcb_object_id(guard.index());
+                released.push((object_id, guard.take().unwrap()));
+            }
+        });
+        released
     }
 }
 
@@ -158,12 +173,13 @@ mod tests {
         let e = setup::<crate::mock::TestArch>(8);
         let pid = e.procs.create(Process::new()).unwrap();
         let space = 0x4_0000_0000_0001; // object id AS (с типом)
-        let id = e.tcbs.create(pid, space).unwrap();
+        let id = e.tcbs.create(pid, space, None).unwrap();
         assert_eq!(decode_object_type(id), TcbKObj::OBJID);
         assert_eq!(
             e.tcbs.record_of(id),
             Some(TcbRecord {
                 owner: pid,
+                group: None,
                 space
             })
         );
@@ -178,7 +194,7 @@ mod tests {
     fn foreign_type_and_ahead_of_counter_are_not_tcbs() {
         let e = setup::<crate::mock::TestArch>(8);
         let pid = e.procs.create(Process::new()).unwrap();
-        let _ = e.tcbs.create(pid, 0).unwrap();
+        let _ = e.tcbs.create(pid, 0, None).unwrap();
         let foreign = encode_object_id(SyncKObj::OBJID, 0);
         assert_eq!(TcbTable::tcb_from_object_id(foreign), None);
         for bogus in [foreign, TcbTable::tcb_object_id(5)] {
@@ -192,18 +208,19 @@ mod tests {
     fn release_removes_record_and_second_release_fails() {
         let e = setup::<crate::mock::TestArch>(8);
         let pid = e.procs.create(Process::new()).unwrap();
-        let id = e.tcbs.create(pid, 0x77).unwrap();
+        let id = e.tcbs.create(pid, 0x77, None).unwrap();
         assert_eq!(
             e.tcbs.release(id),
             Ok(TcbRecord {
                 owner: pid,
+                group: None,
                 space: 0x77
             })
         );
         assert_eq!(e.tcbs.record_of(id), None);
         assert_eq!(e.tcbs.release(id), Err(TcbError::NoSuchTcb(id)));
         // Снятый TCB не оживает: слот переиспользован под новым поколением.
-        let id2 = e.tcbs.create(pid, 0).unwrap();
+        let id2 = e.tcbs.create(pid, 0, None).unwrap();
         assert_ne!(id, id2);
         assert_eq!(e.tcbs.record_of(id), None);
         assert_eq!(e.tcbs.allocated(), 1, "фронтир не вырос");
@@ -213,14 +230,14 @@ mod tests {
     fn exhaustion_counts_live_tcbs_only() {
         let e = setup::<crate::mock::TestArch>(2);
         let pid = e.procs.create(Process::new()).unwrap();
-        let a = e.tcbs.create(pid, 0).unwrap();
-        let b = e.tcbs.create(pid, 0).unwrap();
+        let a = e.tcbs.create(pid, 0, None).unwrap();
+        let b = e.tcbs.create(pid, 0, None).unwrap();
         assert_ne!(a, b, "один процесс вправе иметь несколько программ");
         assert_eq!(e.tcbs.allocated(), 2);
-        assert_eq!(e.tcbs.create(pid, 0), Err(TcbError::Exhausted));
+        assert_eq!(e.tcbs.create(pid, 0, None), Err(TcbError::Exhausted));
         assert_eq!(TcbTable::tcb_from_object_id(b), Some(1));
         e.tcbs.release(a).unwrap();
-        assert!(e.tcbs.create(pid, 0).is_ok());
+        assert!(e.tcbs.create(pid, 0, None).is_ok());
     }
 
     /// Несколько TCB одного владельца — и запись хранит AS каждой:
@@ -230,11 +247,29 @@ mod tests {
     fn several_programs_of_one_owner_keep_own_spaces() {
         let e = setup::<crate::mock::TestArch>(8);
         let pid = e.procs.create(Process::new()).unwrap();
-        let a = e.tcbs.create(pid, 0x1000).unwrap();
-        let b = e.tcbs.create(pid, 0x2000).unwrap();
+        let a = e.tcbs.create(pid, 0x1000, None).unwrap();
+        let b = e.tcbs.create(pid, 0x2000, None).unwrap();
         assert_eq!(e.tcbs.owner_of(a), Some(pid));
         assert_eq!(e.tcbs.owner_of(b), Some(pid));
         assert_eq!(e.tcbs.record_of(a).unwrap().space, 0x1000);
         assert_eq!(e.tcbs.record_of(b).unwrap().space, 0x2000);
     }
+
+    #[test]
+    fn owner_exit_retires_its_tcbs_and_preserves_the_charged_group() {
+        let e = setup::<crate::mock::TestArch>(2);
+        let first = e.procs.create(Process::new()).unwrap();
+        let second = e.procs.create(Process::new()).unwrap();
+        let dead = e.tcbs.create(first, 0x1000, Some(3)).unwrap();
+        let alive = e.tcbs.create(second, 0x2000, Some(4)).unwrap();
+
+        assert_eq!(e.tcbs.release_owned_by(first), [(dead, TcbRecord {
+            owner: first, space: 0x1000, group: Some(3),
+        })]);
+        assert!(e.tcbs.release_owned_by(first).is_empty());
+        assert!(e.tcbs.record_of(dead).is_none());
+        assert!(e.tcbs.record_of(alive).is_some());
+        assert_ne!(e.tcbs.create(second, 0x2000, Some(4)).unwrap(), dead);
+    }
+
 }

@@ -1653,8 +1653,8 @@ impl system_types::traits::irq::IrqHandler for IrqNotify {
 /// Адаптер `ReadyQueueOps` для IRQ-пути, не имеющего права блокироваться
 /// на локе ready-очереди: постановка = mailbox home-ядра + пинок
 /// ([`NotificationTable::defer_wake`]).
-struct MailboxWake<'a> {
-    nt: &'a NotificationTable<X86_64>,
+pub(crate) struct MailboxWake<'a> {
+    pub(crate) nt: &'a NotificationTable<X86_64>,
 }
 
 impl ReadyQueueOps for MailboxWake<'_> {

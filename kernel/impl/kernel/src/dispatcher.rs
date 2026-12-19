@@ -301,7 +301,7 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
     // ядра, XSAVE-кадр из пользовательского пула, кадр контекста x86-64
     // (регистров не несёт — их привезёт TASK_CTX_REGS). Шов статичен и
     // stateless — подключается всегда (диспетчер один).
-    sc = sc.with_spawn(&crate::spawn::GLUE);
+    sc = sc.with_spawn(&crate::spawn::GLUE).with_process_teardown(crate::kill::retire_idle_process);
     // Реестр TCB (шаг 20): программы для task-группы (TASK_CREATE).
     // Статик boot'а — подключается всегда; для симметрии с швами
     // диспетчер делает это условно (ранний syscall до call_once —

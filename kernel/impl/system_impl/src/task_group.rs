@@ -713,8 +713,11 @@ mod tests {
         // Снятие капа TCB (tcb_release) возвращает квоту TCBS.
         ok(&c, abi::SYS_CAP_DESTROY_OWNED, [tcb, 0, 0, 0, 0, 0]);
         assert_eq!(usage_of(&c, g, TG_QUOTA_TCBS), 0);
-        // И снова можно заводить программы.
-        let _tcb2 = ok(&c, abi::SYS_TASK_CREATE, [as_new, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let tcb2 = ok(&c, abi::SYS_TASK_CREATE, [as_new, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert_eq!(usage_of(&c, g, TG_QUOTA_TCBS), 1);
+        ok(&c, abi::SYS_CAP_REVOKE, [tcb2, 0, 0, 0, 0, 0]);
+        assert_eq!(usage_of(&c, g, TG_QUOTA_TCBS), 0);
+        ok(&c, abi::SYS_TASK_CREATE, [as_new, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
     }
 
     #[test]

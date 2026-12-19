@@ -287,7 +287,7 @@ mod tests {
         let nt = NotificationTable::<MockArch>::new(1, 4, 2, 8, Box::new(NoKick));
         let qid = nt.alloc_queue().unwrap();
         let irq = IrqId::new(5);
-        nt.bind_irq(irq, qid, 1 << 5).unwrap();
+        nt.bind_irq(irq, qid, 1 << 5, || Ok::<_, crate::notification::NotifyError>(())).unwrap();
         let q = Mutex::new(ReadyQueue::new(0));
         let me = cpu(0);
         let id = running_task(&reg, &q, me, 1);
@@ -319,7 +319,7 @@ mod tests {
         );
         let qid = nt.alloc_queue().unwrap();
         let irq = IrqId::new(1);
-        nt.bind_irq(irq, qid, 0b11).unwrap();
+        nt.bind_irq(irq, qid, 0b11, || Ok::<_, crate::notification::NotifyError>(())).unwrap();
         let q = Mutex::new(ReadyQueue::new(0));
         let me = cpu(0);
         let id = running_task(&reg, &q, me, 1);

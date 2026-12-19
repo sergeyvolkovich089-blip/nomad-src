@@ -209,7 +209,13 @@ impl TaskSpawnOps<arch_x86::X86_64> for X86SpawnGlue {
             .map_err(|_| SysError::Map(MapError::OutOfMemory))?;
         let ks_top = alloc_guarded_kstack(ks.phys())
             .unwrap_or_else(|| (pager.virt(ks.phys()) as usize) + (KSTACK_FRAMES << 12));
-        let fpu_area = alloc_fpu_area()?;
+        let fpu_area = match alloc_fpu_area() {
+            Ok(area) => area,
+            Err(error) => {
+                self.free_context_resources(&TaskContextResources { kstack_top: ks_top, fpu_area: 0 });
+                return Err(error);
+            }
+        };
         Ok(TaskContextResources {
             kstack_top: ks_top,
             fpu_area,
@@ -241,16 +247,18 @@ impl TaskSpawnOps<arch_x86::X86_64> for X86SpawnGlue {
         // SAFETY: hhdm-объект статичен (init boot'а); ptr(0) — база HHDM,
         // чистое вычисление над указателем без разыменования.
         let hhdm_base = unsafe { arch_x86::state::hhdm().ptr(0) as usize };
-        // Kernel-стек — пейджеру ядра (базис = вершина − 16К).
-        if res.kstack_top != 0
-            && let Ok(order) = Order::new(KSTACK_ORDER)
-            && let Some(phys) = res
-                .kstack_top
+        // Guarded stacks have a separate virtual arena, outside HHDM.
+        if let Ok(order) = Order::new(KSTACK_ORDER) {
+            if let Some(phys) = kstack_phys_of(res.kstack_top) {
+                kstack_unmap_by_phys(phys);
+                let _ = pager.free_block_at(phys, order);
+            } else if let Some(phys) = res.kstack_top
                 .checked_sub(KSTACK_FRAMES << 12)
                 .and_then(|base| base.checked_sub(hhdm_base))
-            && phys & 0xFFF == 0
-        {
-            let _ = pager.free_block_at(phys, order);
+                && phys & 0xFFF == 0
+            {
+                let _ = pager.free_block_at(phys, order);
+            }
         }
         // XSAVE-кадр — в пользовательский пул: scrub (CWE-226) + free
         // (refund бюджета) — зеркально kill::free_fpu_frame.

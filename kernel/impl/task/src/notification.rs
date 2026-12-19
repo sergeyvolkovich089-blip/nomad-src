@@ -8,8 +8,8 @@
 //!   следующий `wait` забирает слово сразу (без парковки);
 //! * сигнал при ожидающих будит РОВНО ОДНОГО (FIFO) и отдаёт ему всё
 //!   накопленное слово;
-//! * бейдж доставляется в атомарный слот реестра ([`TaskRegistry::post_badge`],
-//!   lock-free), задача читает его при выборе из ready-очереди
+//! * бейдж доставляется в слот реестра ([`TaskRegistry::post_badge`]),
+//!   задача читает его при выборе из ready-очереди
 //!   ([`crate::ready_queue::Popped::badge`]).
 //!
 //! Ожидающие хранятся ИНТРУЗИВНО: узел (`wait_link`) внутри записи
@@ -1154,33 +1154,48 @@ impl<A: Arch> NotificationTable<A> {
     /// Привязать IRQ-линию к очереди: обработчик линии будет делать
     /// signal(qid, badge). Badge линии обычно отличает источник
     /// (например, бит номера линии).
-    pub fn bind_irq(&self, irq: IrqId, qid: WaitQueueId, badge: usize) -> Result<(), NotifyError> {
-        // Очередь должна существовать: привязка мёртвой линии хуже отказа.
+    pub fn bind_irq<E: From<NotifyError>>(
+        &self,
+        irq: IrqId,
+        qid: WaitQueueId,
+        badge: usize,
+        configure: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         drop(self.live(qid)?);
-        let slot = self
-            .irq_bindings
-            .get(irq.as_u32() as usize)
-            .ok_or(NotifyError::NoBinding(irq))?;
-        *slot.lock() = Some(IrqBinding { target: IrqTarget::Sleep(qid), badge });
-        Ok(())
+        self.install_irq_binding(irq, IrqTarget::Sleep(qid), badge, configure)
     }
 
-    /// Привязать IRQ-линию к IPC-каналу: каждое срабатывание кладёт в
-    /// канал сообщение `Message::plain(irq, badge)` и будит получателя
-    /// (и нотификацию приёмника). Полное кольцо — срабатывание
-    /// сливается с уже ждущими (потери нет: приёмник дочитывает канал).
-    pub fn bind_irq_channel(
+    /// Привязать IRQ-линию к IPC-каналу. При полном кольце канал
+    /// хранит отложенную нотификацию отдельно для каждой линии.
+    pub fn bind_irq_channel<E: From<NotifyError>>(
         &self,
         irq: IrqId,
         channel: alloc::sync::Arc<system_types::channel::KernelChannel>,
         badge: usize,
-    ) -> Result<(), NotifyError> {
+        configure: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        channel.prepare_irq_delivery(self.irq_bindings.len());
+        self.install_irq_binding(irq, IrqTarget::Channel(channel), badge, configure)
+    }
+
+    fn install_irq_binding<E: From<NotifyError>>(
+        &self,
+        irq: IrqId,
+        target: IrqTarget,
+        badge: usize,
+        configure: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         let slot = self
             .irq_bindings
             .get(irq.as_u32() as usize)
             .ok_or(NotifyError::NoBinding(irq))?;
-        let old = slot.lock().replace(IrqBinding { target: IrqTarget::Channel(channel), badge });
-        drop(old); // последний Arc уходит здесь, вне лока и вне IRQ
+        let mut binding = slot.lock();
+        // IRQ_BIND runs with interrupts disabled. Remote delivery waits
+        // for configuration and sees either the old or the new binding.
+        configure()?;
+        let old = binding.replace(IrqBinding { target, badge });
+        drop(binding);
+        drop(old);
         Ok(())
     }
 
@@ -1205,21 +1220,9 @@ impl<A: Arch> NotificationTable<A> {
             .irq_bindings
             .get(irq.as_u32() as usize)
             .ok_or(NotifyError::NoBinding(irq))?;
-        // IRQ-путь: лок привязки — try (его держит bind/unbind в обычном
-        // контексте на этом же ядре; ждать его в прерывании нельзя).
-        // Короткий ограниченный спин на другом ядре; не взяли — сигнал
-        // считается слитым (привязку как раз меняют).
-        let mut guard = None;
-        for _ in 0..1024 {
-            if let Some(g) = slot.try_lock() {
-                guard = Some(g);
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        let Some(guard) = guard else {
-            return Ok(SignalReport { woken: None, badge: 0, cross_core: false });
-        };
+        // IRQ_BIND/UNBIND run with local interrupts disabled. Waiting
+        // for a remote update avoids dropping an IRQ during reconfiguration.
+        let guard = slot.lock();
         let Some(b) = guard.as_ref() else {
             return Err(NotifyError::NoBinding(irq));
         };
@@ -1231,11 +1234,9 @@ impl<A: Arch> NotificationTable<A> {
                 self.signal(reg, qid, badge, local_cpu, local_q)
             }
             IrqTarget::Channel(ch) => {
-                if ch.is_closed() || ch.is_revoked() {
+                if !ch.push_irq(irq, badge as u64) {
                     return Ok(SignalReport { woken: None, badge: 0, cross_core: false });
                 }
-                // Полное кольцо — ждущие получатели и так будятся ниже.
-                let _ = ch.try_push(system_types::channel::Message::plain(irq.as_u32() as usize, badge as u64));
                 let (recv_q, notify) = (ch.recv_q, ch.notify_target());
                 drop(guard);
                 let report = self.signal(reg, recv_q, 1, local_cpu, local_q);
@@ -1646,7 +1647,7 @@ mod tests {
             nt.signal_irq(&reg, irq, me, &mut q).err(),
             Some(NotifyError::NoBinding(irq))
         );
-        nt.bind_irq(irq, qid, 1 << irq.as_u32()).unwrap();
+        nt.bind_irq(irq, qid, 1 << irq.as_u32(), || Ok::<_, NotifyError>(())).unwrap();
         let id = running_task(&reg, &mut q, me, 1);
         assert_eq!(nt.wait(&reg, qid, me, id).unwrap(), WaitOutcome::Parked);
         let rep = nt.signal_irq(&reg, irq, me, &mut q).unwrap();

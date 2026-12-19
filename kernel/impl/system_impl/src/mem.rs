@@ -1152,8 +1152,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let space_oid = match self.spaces.register(pid) {
             Ok(oid) => oid,
             Err(e) => {
-                let _ = self.procs.destroy(pid);
-                self.refund_group_procs(group);
+                self.rollback_as_create(pid, group);
                 return Err(SysError::Space(e));
             }
         };
@@ -1165,17 +1164,22 @@ impl<'a, A: Arch> Syscall<'a, A> {
             Ok(Ok(id)) => Ok(id.handle()),
             Ok(Err(e)) => {
                 let _ = self.spaces.release(space_oid);
-                let _ = self.procs.destroy(pid);
-                self.refund_group_procs(group);
+                self.rollback_as_create(pid, group);
                 Err(SysError::Cap(e))
             }
             Err(e) => {
                 let _ = self.spaces.release(space_oid);
-                let _ = self.procs.destroy(pid);
-                self.refund_group_procs(group);
+                self.rollback_as_create(pid, group);
                 Err(SysError::Process(e))
             }
         }
+    }
+
+    fn rollback_as_create(&self, pid: system_types::task::ProcessId, group: usize) {
+        if let Ok(mut process) = self.procs.destroy(pid) {
+            process.teardown_vm();
+        }
+        self.refund_group_procs(group);
     }
 
     /// Откат заряда `TG_QUOTA_PROCS` группы нового процесса (шаг 22):
@@ -2842,6 +2846,42 @@ mod tests {
         );
         // AS_CREATE не создаёт задач и не трогает очередь планировщика.
         assert_eq!(c.env.queue.lock().approx_len(), 0);
+    }
+
+    #[test]
+    fn dropping_an_as_cap_retires_only_taskless_processes() {
+        let c = setup();
+        let sc = c.env.syscall().with_process_teardown(|sc, pid, mut process, _| {
+            assert_eq!(process.tasks_alive(), 0);
+            assert_eq!(sc.spaces.release_owned_by(pid).len(), 1);
+            process.teardown_vm();
+            sc.groups.unwrap().refund(process.group().unwrap(), TG_QUOTA_PROCS, 1);
+        });
+        let ctx = c.env.ctx(c.task, c.pid);
+        for revoke in [false, true] {
+            for (attached, live) in [(false, false), (true, true), (true, false)] {
+                let cap = new_aspace(&c);
+                let object = as_object_of(&c, cap);
+                let pid = c.env.spaces.owner_of(object).unwrap();
+                if attached {
+                    c.env.procs.with_process(pid, |p| {
+                        p.tasks_inc();
+                        if !live {
+                            p.tasks_dec();
+                        }
+                    }).unwrap();
+                }
+                let args = [cap, 0, 0, 0, 0, 0];
+                let mut queue = c.env.queue.lock();
+                if revoke {
+                    sc.cap_revoke(&ctx, &args, &mut *queue).unwrap();
+                } else {
+                    sc.cap_destroy_owned(&ctx, &args, &mut *queue).unwrap();
+                }
+                assert_eq!(c.env.procs.alive(pid), attached);
+                assert_eq!(c.env.spaces.owner_of(object), attached.then_some(pid));
+            }
+        }
     }
 
     /// Конвейер загрузки исполняемого кода ЦЕЛИКОМ (шаг 21): vmap-диапазон
