@@ -5,3 +5,7 @@
 ## Хранилище (S5, проход 2026-12-13)
 
 Профиль `full` упаковывает VirtIO Block и AHCI. В QEMU прошли чтение 256 КиБ на VirtIO Block и явное подключение AHCI с чтением через GIO и последующим `RELEASE`. Автоматическая публикация томов AHCI в `srv-fs` остаётся отдельной задачей. [Результаты приёмки](AUDIT-PLAN-2026-12-12.md#2-системные-серверы-и-профиль-full), [сценарий AHCI](user-servers/SERVER-IPC.md#сценарий-подключения-ahci-s5).
+
+## Аудит ядра 2026-12-19: закрытые дефекты
+
+- Кадр под живой DMA-мапой не возвращается в пул: `CAP_DESTROY_OWNED`/`CAP_REVOKE` отказывают `HasReferences`, пока `maps_frame` истинно (`kernel/impl/system_impl/src/mem.rs:1238`, `kernel/impl/system_impl/src/cap.rs:960`); снятие или отзыв капа DMA-отображения рвёт мапу (`cap.rs:875`, `cap.rs:1006`); `DMA_MAP` создаёт мапу под серий-локом кадра, тем же, что и проверка отказа (`dma.rs:668`). Тесты: `dma::tests::audit_destroy_owned_frame_under_live_dma`, `audit_revoke_frame_under_live_dma`, `audit_destroying_a_mapping_cap_unmaps`.

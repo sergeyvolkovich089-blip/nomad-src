@@ -1231,7 +1231,16 @@ impl<'a, A: Arch> Syscall<'a, A> {
             let (_object, object_id, removed) = self.with_owned_locked::<FrameRangeKObj, _>(
                 ctx.proc,
                 id,
-                |p| p.remove_owned_capability::<FrameRangeKObj>(id),
+                |p| {
+                    let removed = p.remove_owned_capability::<FrameRangeKObj>(id)?;
+                    // Живая DMA-мапа — тоже ссылка: устройство пишет в кадр,
+                    // пул не должен получить его обратно (аудит 2026-12-19).
+                    if self.dma.as_ref().is_some_and(|d| d.mappings.maps_frame(removed.object_id())) {
+                        p.restore_owned_capability::<FrameRangeKObj>(id, removed);
+                        return Err(CapError::HasReferences);
+                    }
+                    Ok(removed)
+                },
             )?;
             let removed = removed?;
             // Число страниц — ДО возврата кадров (запись реестра умирает).

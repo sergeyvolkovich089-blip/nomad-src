@@ -869,6 +869,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let removed = self
             .procs
             .with_process(ctx.proc, |p| p.remove_owned_capability::<O>(id))??;
+        if O::OBJID == DmaMappingKObj::OBJID
+            && let Some(dma) = self.dma.as_ref()
+        {
+            self.dma_unmap_record(dma, removed.object_id());
+        }
         if O::OBJID == AddressSpaceKObj::OBJID {
             self.retire_idle_space(ctx, removed.object_id());
         }
@@ -945,8 +950,22 @@ impl<'a, A: Arch> Syscall<'a, A> {
             // Фаза 1: изъять владельческую запись БЕЗ HasReferences-проверки —
             // смысл revoke именно в отзыве при живых ссылках. Under the
             // object's lock, with the cap still naming that object.
-            let (_object, object_id, _taken) =
-                self.with_owned_locked::<O, _>(ctx.proc, id, |p| p.take_owned_capability::<O>(id))?;
+            let (_object, object_id, taken) =
+                self.with_owned_locked::<O, _>(ctx.proc, id, |p| {
+                    let taken = p.take_owned_capability::<O>(id);
+                    // Живая DMA-мапа держит кадр: revoke отказывает, как
+                    // destroy, пока мапа не снята (DMA_UNMAP или её кап).
+                    if O::OBJID == FrameRangeKObj::OBJID
+                        && taken.as_ref().is_some_and(|t| {
+                            self.dma.as_ref().is_some_and(|d| d.mappings.maps_frame(t.object_id()))
+                        })
+                    {
+                        p.restore_owned_capability::<O>(id, taken.unwrap());
+                        return Err(SysError::Cap(CapError::HasReferences));
+                    }
+                    Ok(taken)
+                })?;
+            let _taken = taken?;
             // Фаза 2: глобальное гашение ссылок во всех процессах (включая
             // вызывающего — init мог наминтить ссылок и себе).
             let revoked = self.procs.remove_refs_everywhere(O::OBJID, object_id);
@@ -980,6 +999,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
                     self.group_refund_of_proc(ctx.proc, TG_QUOTA_MEM, pages);
                 }
             }
+        }
+        if O::OBJID == DmaMappingKObj::OBJID
+            && let Some(dma) = self.dma.as_ref()
+        {
+            self.dma_unmap_record(dma, object_id);
         }
         if O::OBJID == AddressSpaceKObj::OBJID {
             self.retire_idle_space(ctx, object_id);

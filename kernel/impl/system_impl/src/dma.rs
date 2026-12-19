@@ -50,6 +50,7 @@ use system_types::traits::msix::{MsiError, MsiMessage};
 use system_types::traits::vm::PageSize;
 
 use crate::abi::{self, CapKind};
+use crate::cap::OBJECT_LOCKS;
 use crate::dispatch::{HandlerOutcome, Syscall, SyscallCtx};
 use crate::sleep::irq_from_object_id;
 use crate::syserr::{SysError, code};
@@ -661,7 +662,20 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let flags = DmaFlags::from_bits(args[4] as u8).ok_or(SysError::BadArgument)?;
 
         // Кадр: резолв капа под локом ячейки, физадрес/длина — из реестра.
-        let (frame_obj, phys, pages, _, _) = self.frame_range(ctx, args[2], frame_kind, Rights::MAP)?;
+        // Серий-лок кадра держится до записи мапы: проверка maps_frame в
+        // CAP_DESTROY_OWNED/CAP_REVOKE идёт под тем же локом, кадр не уйдёт
+        // в пул между резолвом и появлением мапы.
+        let (frame_obj, phys, pages, _cap_rights, _frame_guard) = loop {
+            let (obj, _, _, _, _) = self.frame_range(ctx, args[2], frame_kind, Rights::MAP)?;
+            let guard = OBJECT_LOCKS.lock(obj);
+            match self.frame_range(ctx, args[2], frame_kind, Rights::MAP) {
+                Ok((obj2, phys, pages, _, rights)) if obj2 == obj => {
+                    break (obj, phys, pages, rights, guard);
+                }
+                Ok(_) => continue,
+                Err(e) => return Err(e),
+            }
+        };
 
         let (dev_obj, _rec) = self.resolve_device(ctx, args[0], dev_kind, Rights::MAP)?;
         let len = pages
@@ -728,7 +742,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
     }
 
     /// Внутренний разрыв мапы по object id (общий путь unmap/отвката).
-    fn dma_unmap_record(&self, dma: &DmaState, object_id: usize) -> Option<DmaRecord> {
+    pub(crate) fn dma_unmap_record(&self, dma: &DmaState, object_id: usize) -> Option<DmaRecord> {
         dma.retire_mapping(object_id)
     }
 
@@ -1003,7 +1017,9 @@ mod tests {
             iova: DmaAddress,
             len: usize,
         ) -> Result<PhysicalAddress, IommuError> {
-            domain.unmap(iova, len)
+            let phys = domain.unmap(iova, len)?;
+            self.maps.lock().retain(|&(i, _, l)| !(i == iova.as_usize() as u64 && l == len as u64));
+            Ok(phys)
         }
         fn iova_window(&self) -> (DmaAddress, usize) {
             (DmaAddress::new(0x10_0000), 1 << 32) // окно 4Г от 1М
@@ -1648,5 +1664,44 @@ mod tests {
             crate::dispatch::SyscallFlow::Returned
         );
         assert_eq!(decode_error(f.result), Some(crate::syserr::code::DMA_NO_IOMMU));
+    }
+
+    // ---------- Аудит памяти 2026-12-19 (падение = ошибка ядра) ----------
+
+    fn audit_mapped() -> (DmaCtx, usize, usize) {
+        let c = dma_setup();
+        let dev = c.ok(abi::SYS_DEVICE_REGISTER, [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0]);
+        let fr = c.seed_frame();
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let map = c.ok(abi::SYS_DMA_MAP, [dev, abi::CAP_KIND_OWNED, fr, abi::CAP_KIND_OWNED, RW, 0]);
+        (c, fr, map)
+    }
+
+    fn audit_check(c: &DmaCtx, what: &str) {
+        let device_maps = c.maps.lock().len();
+        let live = c.env.pages_state.lock().live.len();
+        assert!(device_maps == 0 || live == 1, "{what}: у устройства отображений {device_maps}, живых кадров {live}");
+    }
+
+    #[test]
+    fn audit_destroy_owned_frame_under_live_dma() {
+        let (c, fr, _) = audit_mapped();
+        let _ = c.call(abi::SYS_CAP_DESTROY_OWNED, [fr, 0, 0, 0, 0, 0]);
+        audit_check(&c, "CAP_DESTROY_OWNED");
+    }
+
+    #[test]
+    fn audit_revoke_frame_under_live_dma() {
+        let (c, fr, _) = audit_mapped();
+        let _ = c.call(abi::SYS_CAP_REVOKE, [fr, 0, 0, 0, 0, 0]);
+        audit_check(&c, "CAP_REVOKE");
+    }
+
+    /// Снятие капа мапы общим путём (не DMA_UNMAP) обязано рвать мапу.
+    #[test]
+    fn audit_destroying_a_mapping_cap_unmaps() {
+        let (c, _, map) = audit_mapped();
+        c.ok(abi::SYS_CAP_DESTROY_OWNED, [map, 0, 0, 0, 0, 0]);
+        assert_eq!(c.maps.lock().len(), 0, "кап мапы снят, устройство всё ещё пишет в кадр");
     }
 }
