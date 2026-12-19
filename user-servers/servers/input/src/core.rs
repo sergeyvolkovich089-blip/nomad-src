@@ -412,6 +412,11 @@ impl InputCore {
     /// subscription (a client that reopens after a `SEAT_ASSIGN` reads
     /// the epoch and knows it is a fresh world); the first owner-open
     /// after an assign delivers the ENTER frame.
+    ///
+    /// A seat nobody was assigned yet goes to the first holder of the
+    /// `ROLE_OWNER` badge that opens it: only init mints that badge, so
+    /// its holder is already init's choice. A session without a seat
+    /// admin (the compositor's) needs no SEAT_ASSIGN.
     pub fn open_seat<Ctx: Sinks + Clock>(
         &mut self,
         badge: u64,
@@ -420,6 +425,11 @@ impl InputCore {
     ) -> Result<u64, u64> {
         if seat != self.seat.word {
             return Err(INPUT_E_NO_INSTANCE);
+        }
+        if self.seat.owner == 0 && badge == ROLE_OWNER {
+            self.seat.owner = badge;
+            self.seat.epoch += 1;
+            self.seat.pending_enter = true;
         }
         let role = self.role_of(badge).ok_or(INPUT_E_PERM)?;
         self.subs.retain(|s| s.badge != badge);
@@ -1205,6 +1215,22 @@ mod tests {
         let mut no_nul = kbd();
         no_nul.name = [0x41; 64];
         assert_eq!(core.register(SRC + 1, no_nul), Err(INPUT_E_BAD_FRAME));
+    }
+
+    #[test]
+    fn a_vacant_seat_goes_to_the_owner_badge_and_an_assigned_one_does_not() {
+        let (mut core, mut world) = world();
+        // A stranger and the SAS holder never become the owner.
+        assert_eq!(core.open_seat(0xBEEF, SEAT0, &mut world), Err(INPUT_E_PERM));
+        open(&mut core, &mut world, ROLE_SAS);
+        assert_eq!(core.seat.owner, 0);
+        assert_eq!(core.open_seat(ROLE_OWNER, SEAT0, &mut world), Ok(1));
+        let id = core.register(SRC, kbd()).unwrap();
+        core.event(SRC, id, ev(id, 3, 1, true), &mut world);
+        assert!(world.of(ROLE_OWNER).iter().any(|e| e.value == 1));
+        // The admin moves the seat: the badge alone does not take it back.
+        core.seat_assign(ADMIN, 0xBEEF, &mut world).unwrap();
+        assert_eq!(core.open_seat(ROLE_OWNER, SEAT0, &mut world), Err(INPUT_E_PERM));
     }
 
     #[test]

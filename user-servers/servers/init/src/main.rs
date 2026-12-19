@@ -1166,6 +1166,22 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             let master = u64::from_le_bytes(*b"dmst\0\0\0\0");
             push(&mut grants, &mut n, service_grant(display, master, 0));
         }
+        BootRole::Compositor => {
+            // The screen through srv-display (never ROLE_DISPLAY: one
+            // writer of the boot framebuffer) and seat0's input. SAS and
+            // SEAT_ADMIN stay out: they belong to the login screen.
+            let display = door_of(world, BootRole::SrvDisplay)?;
+            let master = u64::from_le_bytes(*b"dmst\0\0\0\0");
+            push(&mut grants, &mut n, service_grant(display, master, 0));
+            let input = door_of(world, BootRole::SrvInput)?;
+            push(&mut grants, &mut n, service_grant(input, inputabi::INPUT_ROLE_OWNER, 0));
+            // Fonts, themes and settings.
+            let fs_door = door_of(world, BootRole::SrvFs)?;
+            push(&mut grants, &mut n, service_grant(fs_door, fs::FS_SERVICE_BRAND, 0));
+            if let Some(timer_door) = door_of(world, BootRole::Timer) {
+                push(&mut grants, &mut n, service_grant(timer_door, timerabi::TIMER_SERVICE_BRAND, 0));
+            }
+        }
         BootRole::CSmoke => {
             // The C runtime's one door: SRV.FS (`fses`) for stdio's
             // files.

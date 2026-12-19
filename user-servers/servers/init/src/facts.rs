@@ -224,6 +224,9 @@ pub enum BootRole {
     /// The display smoke: the master door of srv-display (a stand's
     /// stand-in for the compositor).
     DisplaySmoke,
+    /// The graphical session's compositor (DISPLAY.md §11): the master
+    /// door of srv-display and the owner door of seat0.
+    Compositor,
     /// lwsyslogin, the low-level console login.
     Console,
     /// srv-acpi: the pool alone; the firmware's ports and memory come one
@@ -264,6 +267,7 @@ impl BootRole {
             "input" => BootRole::SrvInput,
             "display" => BootRole::SrvDisplay,
             "display-smoke" => BootRole::DisplaySmoke,
+            "compositor" => BootRole::Compositor,
             "console" => BootRole::Console,
             "acpi" => BootRole::Acpi,
             "log" => BootRole::Log,
@@ -402,6 +406,7 @@ mod tests {
             "timer", "dev", "net", "auth", "fs", "usb", "perm", "exec", "authrem", "kdcref", "smoke-auth",
             "c-smoke", "zig-smoke", "rust-smoke", "rust-std-smoke", "input", "display", "display-smoke", "console",
             "platform:PNP0B00", "platform:NMD0001", "platform:PNP0303", "keys",
+            "compositor",
         ];
         let roles: std::vec::Vec<BootRole> = words.iter().map(|w| BootRole::from_word(w).unwrap()).collect();
         for (i, a) in roles.iter().enumerate() {

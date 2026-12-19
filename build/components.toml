@@ -66,6 +66,9 @@ parts = [{ flavor = "smoke", sources = ["libc/tests/c-smoke.c"] }]
 [program.display-smoke]
 parts = [{ flavor = "client", sources = ["libc/tests/display-smoke.c", "native/libnomad-c/src/nm.c"] }]
 
+[program.compositor-smoke]
+parts = [{ flavor = "client", sources = ["libc/tests/compositor-smoke.c", "native/libnomad-c/src/nm.c"] }]
+
 [program."libsmoke.so"]
 shared = true
 parts = [{ flavor = "smoke-pic", sources = ["libc/tests/libsmoke.c"] }]

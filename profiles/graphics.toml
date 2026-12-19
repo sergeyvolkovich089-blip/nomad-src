@@ -1,0 +1,14 @@
+description = "графическая сессия: srv-display, srv-input и роль compositor (DISPLAY.md §11)"
+inherits = "base"
+
+# The console is not here: lwsyslogin is the recovery console, and only
+# srv-display writes to the boot framebuffer.
+boot = [
+    { name = "ps2", role = "platform:PNP0303", priority = 115, image = "drv-ps2" },
+    { name = "dev", role = "dev", priority = 105, image = "srv-dev", facts = "dev" },
+    { name = "input", role = "input", priority = 112, image = "srv-input" },
+    { name = "display", role = "display", priority = 101, image = "srv-display" },
+    { name = "srv-acpi", role = "acpi", priority = 72, image = "srv-acpi" },
+    # A stand-in until GiraffaDesktop is ported.
+    { name = "compositor", role = "compositor", priority = 100, image = "compositor-smoke" },
+]
