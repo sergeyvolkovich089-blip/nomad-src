@@ -54,7 +54,7 @@ use system_types::kobject::{
     IRQKObj, MemoryPoolKObj, SyncKObj, TaskGroupKObj, TaskKObj, TcbKObj, OBJECT_TYPE_COUNT,
 };
 use system_types::process_table::ProcessError;
-use system_types::task_group::TG_QUOTA_MEM;
+use system_types::task_group::{TaskGroupError, TG_QUOTA_GROUPS, TG_QUOTA_MEM, TG_QUOTA_PROCS};
 use system_types::task::{cap_handle_index, cap_handle_type, CapId, Process, ProcessId};
 use system_types::traits::arch::Arch;
 use system_types::userptr::{UserSlice, Write as UserWrite};
@@ -944,9 +944,26 @@ impl<'a, A: Arch> Syscall<'a, A> {
         O: KernelObjectIndex,
     {
         let id = CapId::<O>::new(cap_handle_index(handle));
+        // Непустую группу отозвать нельзя: release откажет, а изъятый
+        // раньше кап оставил бы группу без владельца (аудит 2026-12-19).
+        // Проверка до фазы 1; гонку с новым членом закрывает возврат
+        // капа при отказе release ниже.
+        if O::OBJID == TaskGroupKObj::OBJID
+            && let Some(groups) = self.groups
+        {
+            let obj = self
+                .procs
+                .with_process_ref(ctx.proc, |p| p.owned_cap::<O>(id).map(|d| d.object_id()))?
+                .ok_or(SysError::Cap(CapError::NotFound))?;
+            if let Some(rec) = groups.record_of(obj)
+                && (rec.usage[TG_QUOTA_PROCS] > 0 || rec.usage[TG_QUOTA_GROUPS] > 0)
+            {
+                return Err(SysError::TaskGroup(TaskGroupError::NotEmpty));
+            }
+        }
         // Сериал деривации: чужой mint и отзыв не перемежаются. Держится
         // ТОЛЬКО на фазах 1–2 (барьеров нет); фазы 2.5/3 — после drop.
-        let (object_id, revoked) = {
+        let (object_id, revoked, taken) = {
             // Фаза 1: изъять владельческую запись БЕЗ HasReferences-проверки —
             // смысл revoke именно в отзыве при живых ссылках. Under the
             // object's lock, with the cap still naming that object.
@@ -965,11 +982,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
                     }
                     Ok(taken)
                 })?;
-            let _taken = taken?;
+            let taken = taken?;
             // Фаза 2: глобальное гашение ссылок во всех процессах (включая
             // вызывающего — init мог наминтить ссылок и себе).
             let revoked = self.procs.remove_refs_everywhere(O::OBJID, object_id);
-            (object_id, revoked)
+            (object_id, revoked, taken)
         };
         // Фаза 2.5 (шаг 14): производные отображения диапазона — из ЖИВЫХ
         // vspace ДО возврата кадров пулу. Для прочих типов O sweep не
@@ -1032,7 +1049,16 @@ impl<'a, A: Arch> Syscall<'a, A> {
         if O::OBJID == TaskGroupKObj::OBJID
             && let Some(groups) = self.groups
         {
-            let _ = groups.release(object_id);
+            if let Err(TaskGroupError::NotEmpty) = groups.release(object_id) {
+                // Член появился между предпроверкой и release: вернуть
+                // кап — группа не должна остаться без владельца.
+                if let Some(cap) = taken {
+                    let _ = self.procs.with_process(ctx.proc, |p| {
+                        p.restore_owned_capability::<O>(id, cap);
+                    });
+                }
+                return Err(SysError::TaskGroup(TaskGroupError::NotEmpty));
+            }
         }
         if O::OBJID == MemoryPoolKObj::OBJID {
             self.pools.destroy(object_id);

@@ -73,6 +73,7 @@
 
 use alloc::vec::Vec;
 
+use ksync::Mutex;
 
 use crate::capability::{
     decode_object_index, decode_object_type, encode_object_id, KernelObjectIndex,
@@ -176,6 +177,11 @@ impl TaskGroupRecord {
 /// `AddressSpaceTable`).
 pub struct TaskGroupTable {
     slots: GenSlots<TaskGroupRecord>,
+    /// Снятые группы: object id -> родитель. Остаточные заряды снятой
+    /// группы (кадры, пережившие процесс, MAP_PIN) возвращаются предкам,
+    /// а не в пустоту (аудит 2026-12-19). Запись живёт до переиспользования
+    /// слота под новую группу (`create` снимает её).
+    released: Mutex<Vec<(usize, usize)>>,
 }
 
 impl TaskGroupTable {
@@ -183,6 +189,7 @@ impl TaskGroupTable {
     pub fn new(max_groups: usize) -> Self {
         Self {
             slots: GenSlots::new(max_groups),
+            released: Mutex::new(Vec::new()),
         }
     }
 
@@ -225,7 +232,10 @@ impl TaskGroupTable {
             usage: [0; TG_QUOTA_KINDS],
             limit: [TG_QUOTA_UNLIMITED; TG_QUOTA_KINDS],
         });
-        Ok(Self::group_object_id(guard.index()))
+        let oid = Self::group_object_id(guard.index());
+        // Слот переиспользован: надгробие прежней группы больше не нужно.
+        self.released.lock().retain(|&(o, _)| o != oid);
+        Ok(oid)
     }
 
     /// Снапшот записи группы (владелец, usage, лимиты). `None` — записи
@@ -374,7 +384,12 @@ impl TaskGroupTable {
             return;
         }
         let Ok(path) = self.chain(object_id) else {
-            return; // записи нет (снята): откатывать нечего
+            // Запись снята: остаточный заряд идёт родителю (и выше, если
+            // и он снят) — иначе предки заряжены навсегда (аудит 2026-12-19).
+            if let Some(parent) = self.released_parent(object_id) {
+                self.refund(parent, kind, amount);
+            }
+            return;
         };
         for oid in &path {
             let Ok(mut guard) = self.slot(*oid) else {
@@ -406,9 +421,20 @@ impl TaskGroupTable {
         }
         drop(guard);
         if let Some(parent) = rec.parent {
+            self.released.lock().push((object_id, parent));
             self.refund(parent, TG_QUOTA_GROUPS, 1);
         }
         Ok(rec)
+    }
+
+    /// Родитель снятой группы (надгробие); `None` — группа не снималась
+    /// или была корнем.
+    fn released_parent(&self, object_id: usize) -> Option<usize> {
+        self.released
+            .lock()
+            .iter()
+            .find(|&&(o, _)| o == object_id)
+            .map(|&(_, p)| p)
     }
 
     /// Цепочка узлов «группа -> корень» (без локов: родительство

@@ -3,7 +3,8 @@
 
 use alloc::vec::Vec;
 use system_types::capability::{encode_object_id, CapabilityData, KernelObjectIndex, Rights};
-use system_types::kobject::{AddressSpaceKObj, IOPortKObj, TaskKObj};
+use system_types::kobject::{AddressSpaceKObj, IOPortKObj, TaskGroupKObj, TaskKObj};
+use system_types::task_group::{TaskGroupTable, TG_QUOTA_MEM};
 use system_types::task::{cap_handle_index, CapId, Process, ProcessId, TaskId};
 use system_types::traits::usercopy::UserCopy;
 use system_types::traits::vm::MemoryFlags;
@@ -38,6 +39,10 @@ fn object<O: KernelObjectIndex>(c: &Ctx, h: usize) -> usize {
         .procs
         .with_process_ref(c.pid, |p| p.owned_cap(CapId::<O>::new(cap_handle_index(h))).unwrap().object_id())
         .unwrap()
+}
+
+fn usage(c: &Ctx, g: usize, kind: usize) -> u64 {
+    c.env.groups.record_of(g).unwrap().usage[kind]
 }
 
 #[derive(Default)]
@@ -146,4 +151,29 @@ fn a_dead_holder_releases_its_task_reference() {
         &c.env.procs, &c.env.reg, &c.env.nt, &c.env.channels, TaskKObj::OBJID, obj, cpu(0), &mut ReadyQueue::new(0),
     );
     assert!(freed, "владелец не найден: счётчик ссылок на задачу остаётся завышен");
+}
+
+#[test]
+fn revoke_of_a_group_with_members_does_not_orphan_it() {
+    let c = setup_with(8);
+    let g = ok(&c, abi::SYS_TASK_GROUP_CREATE, [c.group, OWN, 0, 0, 0, 0]);
+    let obj = object::<TaskGroupKObj>(&c, g);
+    ok(&c, abi::SYS_AS_CREATE, [g, OWN, 0, 0, 0, 0]);
+    let revoked = call(&c, abi::SYS_CAP_REVOKE, [g, 0, 0, 0, 0, 0]);
+    let cap_left = decode_error(call(&c, abi::SYS_CAP_RIGHTS, [g, OWN, 0, 0, 0, 0])).is_none();
+    assert!(
+        c.env.groups.record_of(obj).is_none() || cap_left,
+        "REVOKE ответил {revoked}, запись группы жива, а капа на неё больше ни у кого нет"
+    );
+}
+
+#[test]
+fn a_released_group_does_not_leave_its_charges_on_the_parent() {
+    let t = TaskGroupTable::new(4);
+    let root = t.create(None).unwrap();
+    let child = t.create(Some(root)).unwrap();
+    t.charge(child, TG_QUOTA_MEM, 5).unwrap(); // кадры, пережившие процесс (MAP_PIN)
+    let released = t.release(child).is_ok();
+    t.refund(child, TG_QUOTA_MEM, 5); // release_orphan позже
+    assert_eq!(t.record_of(root).unwrap().usage[TG_QUOTA_MEM], 0, "release={released}: родитель заряжен навсегда");
 }
