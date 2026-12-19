@@ -359,7 +359,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Аргументы — честные отказы вместо ассертов arch-слоя
         // (выравнивание entry — контракт трямплина x86-64, пустой стек —
         // фолт на первом же push).
-        if entry == 0 || entry & 0xF != 0 || user_stack == 0 {
+        // Оба адреса уйдут в iretq/sysretq: только пользовательская половина.
+        let user = system_types::upcall::canonical_user;
+        if !user(entry as u64) || entry & 0xF != 0 || !user(user_stack as u64) {
             return Err(SysError::BadArgument);
         }
         let object_id = self.resolve_cap_object::<TaskKObj>(ctx, args[0], kind, Rights::WRITE)?;
@@ -830,6 +832,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let action = args[2];
         if !matches!(action, RESUME_CONTINUE | RESUME_SET_RIP | RESUME_KILL) {
             return Err(SysError::Task(TaskError::BadAction));
+        }
+        if action == RESUME_SET_RIP && !system_types::upcall::canonical_user(args[3] as u64) {
+            return Err(SysError::BadArgument);
         }
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let object_id = self.resolve_cap_object::<TaskKObj>(ctx, args[0], kind, Rights::SCHED)?;
@@ -1818,5 +1823,17 @@ mod tests {
         );
         // Запись жива: контексты заводятся.
         assert!(c.env.tcbs.record_of(tcb_object_of(&c, tcb)).is_some());
+    }
+
+    /// iretq/sysretq to a non-canonical rip is #GP in ring 0.
+    #[test]
+    fn audit_ctx_regs_rejects_a_non_canonical_entry() {
+        let c = setup();
+        let tcb = make_tcb(&c);
+        let (h, _) = make_ctx(&c, tcb);
+        assert_eq!(
+            err(&c, abi::SYS_TASK_CTX_REGS, [h, abi::CAP_KIND_OWNED, 1 << 47, STACK, 0, 0]),
+            code::BAD_ARGUMENT
+        );
     }
 }

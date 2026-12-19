@@ -63,7 +63,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
         args: &[usize; 6],
     ) -> Result<usize, SysError> {
         let (entry, stack) = (args[0], args[1]);
-        if entry == 0 || entry & 0xF != 0 || stack == 0 {
+        let user = system_types::upcall::canonical_user;
+        if !user(entry as u64) || entry & 0xF != 0 || !user(stack as u64) {
             return Err(SysError::BadArgument);
         }
         self.procs
@@ -813,6 +814,16 @@ mod tests {
             ),
             code::CAP_RIGHTS_MISMATCH,
             "MAP-кап приёмника не открывает его таблицы"
+        );
+    }
+
+    /// the donated frame leaves by sysretq with this rip and rsp.
+    #[test]
+    fn audit_upcall_register_rejects_a_non_canonical_entry() {
+        let c = setup();
+        assert_eq!(
+            err(&c, abi::SYS_IPC_UPCALL_REGISTER, [1 << 47, 0xffff_8000_0000_1000, 0, 0, 0, 0]),
+            code::BAD_ARGUMENT
         );
     }
 }

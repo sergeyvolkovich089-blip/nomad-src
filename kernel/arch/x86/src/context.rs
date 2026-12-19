@@ -590,12 +590,31 @@ unsafe extern "sysv64" fn task_trampoline() -> ! {
         // теперь trampoline их доносит до userspace.
         "mov rdi, [r11 + {u_rdi}]",
         "mov rsi, [r11 + {u_rsi}]",
+        // Остальные регистры держат адреса ядра (r11 — сам Context):
+        // новой задаче они не принадлежат. r11 гасится последним.
+        "xor eax, eax",
+        "xor ecx, ecx",
+        "xor edx, edx",
+        "xor ebx, ebx",
+        "xor ebp, ebp",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "xor r10d, r10d",
+        "xor r12d, r12d",
+        "xor r13d, r13d",
+        "xor r14d, r14d",
+        "xor r15d, r15d",
         // iret-кадр: SS, RSP, RFLAGS, CS, RIP
         "push 0x1B",                         // user data | RPL3 (см. gdt.rs)
         "push qword ptr [r11 + {u_rsp}]",
         "push qword ptr [r11 + {u_flags}]",
         "push 0x23",                         // user code | RPL3
         "push qword ptr [r11 + {u_rip}]",
+        "xor r11d, r11d",
+        // Симметрично обоим эпилогам: KERNEL_GS_BASE снова PerCpu, что
+        // бы кольцо 3 ни сделало со своей базой (`mov gs, sel` обнуляет
+        // её). Без swapgs первый же вход новой задачи ставил ядру GS = 0.
+        "swapgs",
         "iretq",
         fs = const offset_of!(Context, fs_base),
         u_rsp = const offset_of!(Context, user_rsp),
@@ -778,5 +797,41 @@ mod tests {
         assert_eq!(ctx2.frame_tag, 0);
         assert_eq!(ctx2.user_rcx, 0);
         assert_eq!(ctx2.user_r11, 0);
+    }
+
+    /// every way into ring 3 must put PerCpu into
+    /// KERNEL_GS_BASE. The trampoline leaves by a bare iretq.
+    #[test]
+    fn audit_trampoline_swaps_gs_before_iretq() {
+        let p = task_trampoline as *const () as *const u8;
+        // SAFETY: own code; the function is longer than its iretq offset.
+        let code: std::vec::Vec<u8> = (0..160).map(|i| unsafe { *p.add(i) }).collect();
+        let iretq = code.windows(2).position(|w| w == [0x48, 0xCF]).expect("iretq");
+        assert!(
+            code[..iretq].windows(3).any(|w| w == [0x0F, 0x01, 0xF8]),
+            "no swapgs before iretq: {:02x?}", &code[..iretq + 2]
+        );
+    }
+
+    /// ring 3 zeroes the GS base by loading a data selector
+    /// (no FSGSBASE, no privilege) - shown on the host CPU.
+    #[test]
+    fn audit_ring3_zeroes_gs_base_with_a_selector_load() {
+        fn prctl(code: u64, arg: u64) -> i64 {
+            let r: i64;
+            // SAFETY: Linux arch_prctl (158) on this thread's GS, unused by std.
+            unsafe { core::arch::asm!("syscall", inlateout("rax") 158i64 => r, in("rdi") code, in("rsi") arg, out("rcx") _, out("r11") _) };
+            r
+        }
+        let cell = 0u64;
+        let want = &raw const cell as u64;
+        let mut base = 0u64;
+        assert_eq!(prctl(0x1001, want), 0);
+        assert_eq!(prctl(0x1004, &raw mut base as u64), 0);
+        assert_eq!(base, want);
+        // SAFETY: 0x2B is Linux's flat user data selector; GS is unused.
+        unsafe { core::arch::asm!("mov gs, {0:x}", in(reg) 0x2Bu64) };
+        assert_eq!(prctl(0x1004, &raw mut base as u64), 0);
+        assert_eq!(base, 0, "the selector load replaced the base");
     }
 }

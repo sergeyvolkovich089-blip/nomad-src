@@ -61,7 +61,11 @@ pub const KERNEL_VA_BASE: usize = 0xFFFF_8000_0000_0000;
 /// VirtAddr::new на ней ПАНИКУЕТ (x86_64 0.15.5), поэтому всякий
 /// user-controlled адрес отсекается этой константой ДО конструирования
 /// (аудит P1-1: MEM_MAP с VA в дыре был DoS).
-pub const USER_VA_LIMIT: usize = 0x0000_8000_0000_0000;
+///
+/// Последняя страница перед 2^47 не отображается: `syscall` в её
+/// последних двух байтах вернулся бы на неканонический 2^47, а
+/// `sysretq` на Intel даёт тогда #GP в CPL0 со стеком пользователя.
+pub const USER_VA_LIMIT: usize = 0x0000_8000_0000_0000 - 4096;
 
 // ---------- Перевод флагов ----------
 //
@@ -1721,5 +1725,22 @@ mod tests {
         setup();
         assert_eq!(walk(crate::state::get().kernel_root, VirtualAddress::new(KERNEL_VA_BASE)), Err(MapError::NotMapped));
         assert_eq!(walk(crate::state::get().kernel_root, VirtualAddress::new(0x0000_F000_0000_0000)), Err(MapError::OutOfRegion));
+    }
+
+    /// `syscall` in the last two bytes of the page below 2^47
+    /// returns to the non-canonical 2^47; SYSRET then faults in ring 0
+    /// on Intel with the user's RSP loaded.
+    #[test]
+    fn audit_last_user_page_is_not_mappable() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        let mut vm = X86Vm::empty();
+        let va = (1 << 47) - KB4;
+        let next_rip = (va + KB4 - 2 + 2) as u64;
+        assert!(VirtAddr::try_new(next_rip).is_err(), "next rip is non-canonical");
+        assert!(
+            vm.map(VirtualAddress::new(va), PhysicalAddress::new(0x5000_0000), KB4, PageSize::Kb4, rw()).is_err(),
+            "page {va:#x} was mapped for the user"
+        );
     }
 }

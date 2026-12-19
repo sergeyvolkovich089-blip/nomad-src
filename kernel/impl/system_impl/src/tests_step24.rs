@@ -488,6 +488,17 @@ fn task_resume_set_rip_and_kill_close_the_fault_cycle() {
         decode_error(call(&c, abi::SYS_TASK_RESUME, [victim, abi::CAP_KIND_OWNED, 9, 0, 0, 0])),
         Some(code::TASK_BAD_ACTION)
     );
+    // Неканонический rip: iretq дал бы #GP в CPL0.
+    for rip in [0, 1 << 47, usize::MAX] {
+        assert_eq!(
+            decode_error(call(
+                &c,
+                abi::SYS_TASK_RESUME,
+                [victim, abi::CAP_KIND_OWNED, abi::RESUME_SET_RIP, rip, 0, 0]
+            )),
+            Some(code::BAD_ARGUMENT)
+        );
+    }
     // SET_RIP: Faulted → Ready, новый rip в кадре (MockCtx: entry).
     const NEW_RIP: usize = 0x402_000;
     assert_eq!(

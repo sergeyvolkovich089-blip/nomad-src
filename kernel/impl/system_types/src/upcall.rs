@@ -80,7 +80,11 @@ pub struct UpcallCfg {
     pub alt_len: u64,
 }
 
-fn canonical_user(addr: u64) -> bool {
+/// Адрес, который можно отдать `iretq`/`sysretq` как rip или rsp:
+/// пользовательская половина. Неканонический rip даёт #GP внутри самой
+/// инструкции возврата, ещё в CPL0 (у `sysretq` на Intel — уже со
+/// стеком пользователя, класс CVE-2012-0217).
+pub fn canonical_user(addr: u64) -> bool {
     addr != 0 && addr < USER_TOP
 }
 
