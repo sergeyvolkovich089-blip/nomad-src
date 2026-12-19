@@ -202,6 +202,22 @@ fn audit_dropping_a_taskless_space_frees_it() {
     assert!(!alive && left == 64 && procs == procs0, "alive={alive} left={left} procs={procs} (было {procs0})");
 }
 
+/// MEM_MOVE из резерва, отказ приёмника: "отказ возвращает всё на место".
+#[test]
+fn audit_refused_move_out_of_a_reserve_returns_the_pages() {
+    let c = setup();
+    let (p, ph) = pool(&c, 16);
+    let (ah, _, _) = child(&c);
+    ok(&c, abi::SYS_MEM_RESERVE, [ph, OO, c.aspace, VA, 4 * PAGE, rw()]);
+    assert!(c.env.syscall().commit_reserved(c.pid, VA, true, false));
+    ok(&c, abi::SYS_MEM_RESERVE, [ph, OO, ah, DST, 4 * PAGE, rw()]);
+    err(&c, abi::SYS_MEM_MOVE, [c.aspace, OO | (rw() << 16), ah, VA, DST, PAGE]);
+    let mapped = c.env.procs.with_process_ref(c.pid, |p| p.range_mapped(VA, PAGE)).unwrap();
+    ok(&c, abi::SYS_MEM_UNRESERVE, [c.aspace, OWN, VA, 4 * PAGE, 0, 0]);
+    let live = c.env.pages_state.lock().live.len();
+    assert!(mapped && live == 0 && left(&c, p) == 16, "mapped={mapped} live={live} left={}", left(&c, p));
+}
+
 /// Гонка MEM_MOVE с заменой страницы кадровым отображением: запись реестра
 /// не должна пережить своё отображение (иначе MEM_PROTECT верит её правам).
 #[test]

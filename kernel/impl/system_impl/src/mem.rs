@@ -931,11 +931,12 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// `MEM_MOVE(src_as, kinds, dst_as, src_va, dst_va, len)` — см.
     /// [`crate::abi::SYS_MEM_MOVE`].
     ///
-    /// Атомарно: предпроверки (src — целиком анонимная память, dst —
-    /// целиком свободен), заряд группы dst, снятие из src со сбором
-    /// кадров, отображение в dst пробегами одного пула. Отказ в dst —
-    /// кадры ложатся обратно в src (листья только что сняты, таблицы на
-    /// месте — отображение назад памяти не просит).
+    /// Атомарно: предпроверки (src — целиком анонимная память вне
+    /// резервов, dst — целиком свободен и вне резервов), заряд группы
+    /// dst, снятие из src со сбором кадров, отображение в dst пробегами
+    /// одного пула. Отказ в dst — кадры ложатся обратно в src (листья
+    /// только что сняты, таблицы на месте — отображение назад памяти
+    /// не просит).
     pub fn mem_move(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
         use system_types::anon::AnonOwner;
         let (src_kind, dst_kind, rights_bits) = split_kinds(args[1])?;
@@ -966,6 +967,15 @@ impl<'a, A: Arch> Syscall<'a, A> {
             return Err(SysError::Map(MapError::NotMapped));
         }
         if !self.procs.with_process_ref(dst, |p| p.range_unmapped(dst_va, len))? {
+            return Err(SysError::Map(MapError::AlreadyMapped));
+        }
+        // Резерв владеет учётом своих страниц (заряд пула, коммит по #PF):
+        // перенос из него оставил бы резерв ждать страницу, которой нет,
+        // а перенос в него конфликтует с коммитом. Отказ ДО снятия —
+        // откат в зарезервированный src невозможен (аудит 2026-12-19).
+        if self.procs.with_process_ref(src, |p| p.reserves().overlaps(src_va, len))?
+            || self.procs.with_process_ref(dst, |p| p.reserves().overlaps(dst_va, len))?
+        {
             return Err(SysError::Map(MapError::AlreadyMapped));
         }
         if let (Some(g), Some(table)) = (dst_group, self.groups) {
