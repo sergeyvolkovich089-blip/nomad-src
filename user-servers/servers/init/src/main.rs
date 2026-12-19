@@ -1056,6 +1056,11 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 &mut n,
                 Entry { kind: tranche::ROLE_DISPLAY, handle: fb.0 as u64, badge: geometry, aux: pages },
             );
+            // srv-dev's door: the PCI walk switches the video card's
+            // memory off for a moment, so the server waits it out.
+            if let Some(dev_door) = door_of(world, BootRole::Dev) {
+                push(&mut grants, &mut n, service_grant(dev_door, devabi::DEV_BRAND_SERVICE, 0));
+            }
             // A sender per connection: the compositor's reconnects and
             // its helpers never share a ring.
             push(&mut grants, &mut n, Entry {
