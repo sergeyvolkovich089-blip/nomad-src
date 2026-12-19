@@ -546,6 +546,17 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // PI клиент → сервер: припаркованные отправители ждут НАС —
         // наследуем лучший их приоритет до следующей парковки.
         self.inherit_sender_prio(object_id, ctx);
+        // Запись-владелец погашена (CAP_REVOKE или смерть): ссылка в полёте
+        // умирает вместе с ней и не доезжает до приёмника. Декремента нет —
+        // счётчик умер вместе с записью. Обход ДО лока ячейки приёмника:
+        // проверка живучести берёт ячейки процессов по одной.
+        for slot in msg.caps.iter_mut() {
+            if let Some((object_type, reference)) = slot
+                && !self.procs.owned_record_alive(*object_type, reference.object_id())
+            {
+                *slot = None;
+            }
+        }
         let n = msg.cap_count();
         if n == 0 {
             return Ok(HandlerOutcome::ValueWithAux(msg.value, msg.badge));

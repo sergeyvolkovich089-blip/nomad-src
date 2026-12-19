@@ -1561,6 +1561,14 @@ impl<A: Arch> Process<A> {
         done
     }
 
+    /// Жива ли владельческая запись объекта в этой таблице (без инкремента):
+    /// приём ссылки в полёте сверяет с ней отзыв/смерть владельца.
+    pub fn owns_raw(&self, object_type: usize, object_id: usize) -> bool {
+        self.owned.kinds.get(object_type).is_some_and(|kind| {
+            kind.map.values().any(|d| d.referenced_object == object_id)
+        })
+    }
+
     /// Шаг 24 (хендлы-в-сообщении): типо-стёртый декремент счётчика
     /// записи-владельца в таблице owned этого процесса (глобальный
     /// `ProcessTable::decrement_source_raw` обходит процессы и зовёт

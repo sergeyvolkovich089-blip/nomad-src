@@ -2,16 +2,16 @@
 //! ПРАВИЛЬНОЕ поведение, поэтому падает, пока ошибка не исправлена.
 
 use alloc::vec::Vec;
-use system_types::capability::{KernelObjectIndex, Rights};
-use system_types::kobject::TaskKObj;
-use system_types::task::{cap_handle_index, CapId, ProcessId, TaskId};
+use system_types::capability::{encode_object_id, CapabilityData, KernelObjectIndex, Rights};
+use system_types::kobject::{AddressSpaceKObj, IOPortKObj, TaskKObj};
+use system_types::task::{cap_handle_index, CapId, Process, ProcessId, TaskId};
 use system_types::traits::usercopy::UserCopy;
 use system_types::traits::vm::MemoryFlags;
 use task_manager::ready_queue::ReadyQueue;
 
 use crate::abi::{self, CAP_KIND_OWNED as OWN, CAP_KIND_REF as REF};
-use crate::mock::{call, cpu, frame, ok, setup_with, Ctx};
-use crate::syserr::decode_error;
+use crate::mock::{call, cpu, frame, ok, setup_with, Ctx, MockVm};
+use crate::syserr::{code, decode_error};
 
 #[derive(Default)]
 struct Uc(ksync::Mutex<Vec<u8>>);
@@ -51,6 +51,63 @@ impl system_types::traits::ioport::PortIo for Ports {
     fn out32(&self, _: u16, _: u32) {}
 }
 static PORTS: Ports = Ports(core::sync::atomic::AtomicUsize::new(0));
+
+/// Держатель ссылки прячет её в СВОЙ канал, владелец отзывает объект,
+/// держатель достаёт ссылку назад и ПОЛЬЗУЕТСЯ ею: `(номер, args)`, хендл
+/// встаёт в args[0]. Возврат: код отказа (`None` — операция удалась).
+fn hide_revoke_use(c: &Ctx, owned: usize, rights: Rights, number: usize, mut args: [usize; 6]) -> Option<u32> {
+    let uc = Uc::default();
+    let (vm, st) = MockVm::new(0);
+    st.lock().entries.push((0x20_0000, 0x1000, 0x9000_0000, MemoryFlags::empty()));
+    let pid = c.env.procs.create(Process::with_vm(vm)).unwrap();
+    let space = c.env.register_aspace(pid);
+    let space = c
+        .env
+        .procs
+        .with_process(c.pid, |p| p.insert_owned::<AddressSpaceKObj>(CapabilityData::new(space)).unwrap().handle())
+        .unwrap();
+    let evil = (c.env.spawn_running(pid, 10), pid);
+    let r = ok(c, abi::SYS_CAP_MINT_INTO, [space, OWN, owned, OWN, rights.union(Rights::TRANSFER).bits() as usize, 0]);
+    let ch = call_as(c, &uc, evil, abi::SYS_IPC_CHANNEL_CREATE, [2, 0, 0, 0, 0, 0]);
+    assert_eq!(decode_error(ch), None);
+    assert_eq!(call_as(c, &uc, evil, abi::SYS_IPC_TRY_SEND, [ch, OWN, 1, r, REF, 0]), 0);
+    ok(c, abi::SYS_CAP_REVOKE, [owned, 0, 0, 0, 0, 0]);
+    let got = call_as(c, &uc, evil, abi::SYS_IPC_TRY_RECV, [ch, OWN, 0x20_0000, 8, 0, 0]);
+    if decode_error(got).is_some() {
+        return decode_error(got);
+    }
+    let buf = uc.0.lock().clone();
+    if buf.len() < 16 {
+        // Отзыв достал ссылку в полёте: держателю нечего использовать
+        // (слово без капов буфера хендлов не пишет).
+        return Some(code::CAP_NOT_FOUND);
+    }
+    let h = usize::from_le_bytes(buf[8..16].try_into().unwrap());
+    args[0] = h;
+    decode_error(call_as(c, &uc, evil, number, args))
+}
+
+#[test]
+fn revoke_reaches_a_port_reference_hidden_in_a_channel() {
+    let c = setup_with(8);
+    let ports = encode_object_id(IOPortKObj::OBJID, (8 << 16) | 0x3f8);
+    let owned = c
+        .env
+        .procs
+        .with_process(c.pid, |p| p.insert_owned::<IOPortKObj>(CapabilityData::new(ports)).unwrap().handle())
+        .unwrap();
+    let e = hide_revoke_use(&c, owned, Rights::WRITE, abi::SYS_IOPORT_WRITE8, [0, REF, 0, 0x41, 0, 0]);
+    let port = PORTS.0.load(core::sync::atomic::Ordering::Relaxed);
+    assert!(e.is_some() && port == 0, "после CAP_REVOKE запись в порт {port:#x} прошла, код {e:?}");
+}
+
+#[test]
+fn revoke_reaches_a_space_reference_hidden_in_a_channel() {
+    let c = setup_with(8);
+    let victim = ok(&c, abi::SYS_AS_CREATE, [c.group, OWN, 0, 0, 0, 0]);
+    let e = hide_revoke_use(&c, victim, Rights::MAP, abi::SYS_TASK_CREATE, [0, REF, 0, 0, 0, 0]);
+    assert!(e.is_some(), "после CAP_REVOKE бывший держатель завёл программу в чужом живом AS");
+}
 
 /// Кап задачи, проехавший через канал: тип хендла у получателя.
 #[test]

@@ -443,6 +443,21 @@ impl<A: Arch> ProcessTable<A> {
         false
     }
 
+    /// Жива ли ещё владельческая запись объекта хоть в одном процессе:
+    /// CAP_REVOKE изымает её, смерть владельца уносит с собой. Ссылка в
+    /// полёте не должна пережить запись-источник (аудит 2026-12-19).
+    pub fn owned_record_alive(&self, object_type: usize, object_id: usize) -> bool {
+        for cell in self.slots.iter() {
+            let slot = cell.lock();
+            if let Some(p) = slot.proc.as_ref()
+                && p.owns_raw(object_type, object_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Шаг 24 (хендлы-в-сообщении): типо-стёртый декремент счётчика
     /// владельческой записи объекта в любом процессе (смерть капа в
     /// полёте — ревокация/сброс канала с недоставленными сообщениями).
