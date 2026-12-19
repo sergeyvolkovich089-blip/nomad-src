@@ -9,3 +9,4 @@
 ## Аудит ядра 2026-12-19: закрытые дефекты
 
 - Кадр под живой DMA-мапой не возвращается в пул: `CAP_DESTROY_OWNED`/`CAP_REVOKE` отказывают `HasReferences`, пока `maps_frame` истинно (`kernel/impl/system_impl/src/mem.rs:1238`, `kernel/impl/system_impl/src/cap.rs:960`); снятие или отзыв капа DMA-отображения рвёт мапу (`cap.rs:875`, `cap.rs:1006`); `DMA_MAP` создаёт мапу под серий-локом кадра, тем же, что и проверка отказа (`dma.rs:668`). Тесты: `dma::tests::audit_destroy_owned_frame_under_live_dma`, `audit_revoke_frame_under_live_dma`, `audit_destroying_a_mapping_cap_unmaps`.
+- `DMA_MAP` не даёт устройству больше прав, чем несёт кап кадра: флаги READ/WRITE требуют соответствующих прав капа, иначе `CAP_RIGHTS_MISMATCH` (`kernel/impl/system_impl/src/dma.rs:681`). ABI не менялся. Тест: `dma::tests::audit_dma_write_needs_write_on_the_frame_cap`.

@@ -36,7 +36,7 @@ use alloc::vec::Vec;
 
 use ksync::Mutex;
 
-use system_types::capability::{CapabilityData, Rights};
+use system_types::capability::{CapError, CapabilityData, Rights};
 use system_types::device::{DeviceError, DeviceTable, DmaError, DmaRecord, DmaTable};
 use system_types::iova::IovaArena;
 use system_types::kobject::{DmaMappingKObj, DeviceKObj, IRQKObj};
@@ -665,7 +665,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Серий-лок кадра держится до записи мапы: проверка maps_frame в
         // CAP_DESTROY_OWNED/CAP_REVOKE идёт под тем же локом, кадр не уйдёт
         // в пул между резолвом и появлением мапы.
-        let (frame_obj, phys, pages, _cap_rights, _frame_guard) = loop {
+        let (frame_obj, phys, pages, cap_rights, _frame_guard) = loop {
             let (obj, _, _, _, _) = self.frame_range(ctx, args[2], frame_kind, Rights::MAP)?;
             let guard = OBJECT_LOCKS.lock(obj);
             match self.frame_range(ctx, args[2], frame_kind, Rights::MAP) {
@@ -676,6 +676,13 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 Err(e) => return Err(e),
             }
         };
+        // Устройство не получает больше прав, чем даёт кап кадра:
+        // READ|MAP-ссылка не открывает устройству запись (аудит 2026-12-19).
+        if (flags.contains(DmaFlags::READ) && !cap_rights.contains(Rights::READ))
+            || (flags.contains(DmaFlags::WRITE) && !cap_rights.contains(Rights::WRITE))
+        {
+            return Err(SysError::Cap(CapError::RightsMismatch));
+        }
 
         let (dev_obj, _rec) = self.resolve_device(ctx, args[0], dev_kind, Rights::MAP)?;
         let len = pages
@@ -1703,5 +1710,18 @@ mod tests {
         let (c, _, map) = audit_mapped();
         c.ok(abi::SYS_CAP_DESTROY_OWNED, [map, 0, 0, 0, 0, 0]);
         assert_eq!(c.maps.lock().len(), 0, "кап мапы снят, устройство всё ещё пишет в кадр");
+    }
+
+    /// Кап кадра только на чтение не даёт устройству права записи.
+    #[test]
+    fn audit_dma_write_needs_write_on_the_frame_cap() {
+        let c = dma_setup();
+        let dev = c.ok(abi::SYS_DEVICE_REGISTER, [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0]);
+        let fr = c.seed_frame();
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let ro = Rights::READ.union(Rights::MAP).bits() as usize;
+        let r = c.ok(abi::SYS_CAP_MINT, [fr, abi::CAP_KIND_OWNED, ro, 0, 0, 0]);
+        let v = c.call(abi::SYS_DMA_MAP, [dev, abi::CAP_KIND_OWNED, r, abi::CAP_KIND_REF, RW, 0]);
+        assert!(decode_error(v).is_some(), "DMA_MAP на запись прошёл по капу READ|MAP");
     }
 }
