@@ -3,9 +3,9 @@
 //! что найдёт ACPI, сборка [`DmaState`] поверх шова [`DmaBridge`].
 //!
 //! Boot-порядок: после таблиц ядра и arch-state (нужны UserFrames и
-//! HHDM), до первого dispatch. Отсутствие IOMMU — НЕ фатал: ядро
-//! работает, DMA-группа сисколлов отвечает `DMA_NO_IOMMU`
-//! (полевые испытания юзерспейса не обязаны требовать VT-d).
+//! HHDM), до первого dispatch. IOMMU обязателен: без него ядро
+//! останавливается с паникой (решение 2026-12-19) — драйверы получают
+//! DMA только через домены, обходного пути нет.
 //!
 //! DMAR ищется по RSDP из BootInfo: загрузчик отдаёт физадрес
 //! (`acpi_rsdp`), ядро само проходит XSDT (таблицы ACPI —
@@ -377,9 +377,8 @@ pub fn unit_pages(rsdp_phys: u64, hhdm: HhdmView) -> Vec<(u64, u64)> {
     out
 }
 
-/// Инициализация: DMAR/IVRS -> бэкенд -> DmaState. `Ok(None)` —
-/// IOMMU нет (легальная платформа: DMA-группа сисколлов отвечает
-/// отказом), `Err` — IOMMU есть, но не поднялся. `ecam` — окно из
+/// Инициализация: DMAR/IVRS -> бэкенд -> DmaState. `Err` —
+/// IOMMU нет или он не поднялся; boot падает с паникой. `ecam` — окно из
 /// видовой записи `BADGE_ECAM` (гейт `DEVICE_REGISTER`, п.12;
 /// None — запись не найдена: динамическая регистрация закрыта,
 /// seed-путь per-BDF работает). `apic_ids` — таблица «логический
@@ -391,11 +390,11 @@ pub fn init(
     hhdm: HhdmView,
     ecam: Option<system_impl::dma::EcamWindow>,
     apic_ids: Vec<u64>,
-) -> Result<Option<(DmaState, alloc::string::String)>, &'static str> {
+) -> Result<(DmaState, alloc::string::String), &'static str> {
     // Приоритет: DMAR (Intel) -> IVRS (AMD). Одновременное наличие
     // на x86-платформе не встречается; если firmware положила обе,
     // работает первая найденная. Таблица CPU→APIC публикуется сразу
-    // (маршрутизация GSI живёт и без IOMMU — RoutedIntc).
+    // (её же читает маршрутизация GSI — RoutedIntc).
     let apic: &'static [u64] = Box::leak(apic_ids.into_boxed_slice());
     if let Some(dmar_bytes) = unsafe { find_table(rsdp_phys, hhdm, b"DMAR") } {
         let dmar = DmarTable::new(dmar_bytes).map_err(|_| "DMAR: битая таблица")?;
@@ -418,7 +417,7 @@ pub fn init(
             rmrr,
         };
         let state = DmaState::new(Box::new(bridge), ecam);
-        return Ok(Some((state, desc)));
+        return Ok((state, desc));
     }
 
     if let Some(ivrs_bytes) = unsafe { find_table(rsdp_phys, hhdm, b"IVRS") } {
@@ -457,12 +456,12 @@ pub fn init(
             rmrr,
         };
         let state = DmaState::new(Box::new(bridge), ecam);
-        return Ok(Some((state, desc)));
+        return Ok((state, desc));
     }
 
-    // No IOMMU: nothing remaps, x2APIC is ours to switch on.
-    arch_x86::apic::select_mode(true);
-    Ok(None)
+    // Fatal by design: without remapping no driver can do DMA, and a system
+    // with no disk, network or USB is worse than a clear stop at boot.
+    Err("IOMMU не найден (нет DMAR и IVRS): включите VT-d или AMD-Vi в прошивке")
 }
 
 /// IDs of the IO-APICs a MADT declares (entry type 1: type, length, ID,

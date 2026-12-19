@@ -99,7 +99,8 @@ pub struct Syscall<'a, A: Arch> {
     /// (кольцо Вьюкова), парковка — очереди нотификаций планировщика.
     pub channels: &'a system_types::channel::ChannelTable,
     /// DMA-подсистема: устройства, мапы, шов к IOMMU. `None` —
-    /// платформа без IOMMU: DMA-группа отвечает `DMA_NO_IOMMU`.
+    /// только в host-тестах (ядро без IOMMU не грузится): DMA-группа
+    /// отвечает `DMA_NO_IOMMU`.
     pub dma: Option<&'a DmaState>,
     /// Таймер-шов (п.8): one-shot для дедлайнов SLEEP_WAIT и источник
     /// времени. `None` — таймаут-сны отклоняются (платформа без

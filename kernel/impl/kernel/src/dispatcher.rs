@@ -265,8 +265,7 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
         crate::boot::UNMAP.get().unwrap(),
         crate::boot::CHANNELS.get().unwrap(),
     );
-    // DMA-группа: если VT-d поднялся — диспетчер получает шов; иначе
-    // группа отвечает DMA_NO_IOMMU (платформа без IOMMU легальна).
+    // DMA-группа: шов есть всегда — без IOMMU boot падает с паникой.
     if let Some(dma) = crate::boot::DMA.get() {
         sc = sc.with_dma(dma);
     }

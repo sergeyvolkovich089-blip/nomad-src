@@ -540,8 +540,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     say("nomad kernel: gdt/idt/lstar ok");
 
     // 7.5. IOMMU: DMAR по RSDP из BootInfo -> VT-d юниты (root/context/
-    // QI/IR-таблицы, TE+IRE). Нет IOMMU — не фатал (DMA-группа
-    // сисколлов отвечает DMA_NO_IOMMU); отказ init'а — фатал: VT-d
+    // QI/IR-таблицы, TE+IRE). Нет IOMMU — фатал (без него
+    // драйверам недоступен DMA); отказ init'а — тоже фатал: VT-d
     // наполовину не бывает (устройства за необученным IOMMU молча
     // теряют DMA, а это хуже паники на boot). Окно ECAM — из видовой
     // записи BADGE_ECAM: гейт DEVICE_REGISTER (п.12). Таблица
@@ -594,7 +594,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         ecam,
         apic_ids,
     ) {
-        Ok(Some((state, desc))) => {
+        Ok((state, desc)) => {
             // Точка трассировки DMA-сисколлов: serial-смоук (диагностика
             // полевых испытаний IOMMU; убирается со стабильным IRQ-путём).
             system_impl::TRACE.call_once(|| |what: &str| {
@@ -606,14 +606,6 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
             DMA.call_once(|| state);
             let msg = alloc::format!("nomad kernel: iommu ok: {desc}");
             say(&msg);
-        }
-        Ok(None) => {
-            say("nomad kernel: iommu нет (DMAR не найден) — DMA off");
-            // Полигон 2026-12-05: трейс-хук system_impl ставится и без
-            // IOMMU — иначе точки трассировки (regs/start) молчат.
-            system_impl::TRACE.call_once(|| |what: &str| {
-                trace(&alloc::format!("si: {what}"));
-            });
         }
         Err(e) => {
             let msg = alloc::format!("PANIC: {e}");
