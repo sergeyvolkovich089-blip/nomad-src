@@ -284,6 +284,7 @@ impl RunQueue {
         let idx = slot_index(id);
         if let Some(h) = self.slot_of[idx] {
             if self.id_of[h.slot as usize] == Some(id) {
+                self.rekey(h, prio);
                 return Ok(h);
             }
             // The index is the registry slot without its version: the
@@ -347,6 +348,59 @@ impl RunQueue {
                 }
             }
             self.overflow.pop_front();
+        }
+    }
+
+    /// Give the entry the class, deadline and weight of `prio`. `true` —
+    /// it was in a heap and left it: the caller queues it again.
+    fn rekey(&mut self, h: THandle, prio: usize) -> bool {
+        let snap = self.cpu.arena().snapshot(h.slot);
+        if snap.loc == Location::Global || snap.cpu != self.cpu.cpu_id() {
+            return false; // in L1: another CPU may be claiming it
+        }
+        let (class, period, weight) = Self::class_of(prio);
+        // SAFETY: an entry of this bridge (contract of `slot_for`).
+        let t = unsafe { self.cpu.arena().task(h.slot) };
+        let same = t.class == class
+            && t.weight == weight
+            && (class != Class::Sys || t.deadline == prio as i64);
+        if same {
+            return false;
+        }
+        // Out first: the heap's weight sum counts the old weight.
+        let was_queued = self.cpu.local.take_out(h);
+        // SAFETY: as above.
+        let t = unsafe { self.cpu.arena().task(h.slot) };
+        t.class = class;
+        t.prio = prio.min(255) as u8;
+        t.weight = weight;
+        let budget = t.slice_ns.max(1) as u64;
+        match class {
+            Class::Sys => {
+                t.period_ns = 0;
+                t.deadline = prio as i64;
+            }
+            Class::Srt => {
+                self.cpu.set_srt_task(h, period, budget, prio.min(255) as u8, 1, &[0], 0);
+            }
+            _ => t.period_ns = 0,
+        }
+        was_queued
+    }
+
+    /// The task issued last stopped running (blocked, faulted): its entry
+    /// leaves the heaps. It used to stay: it hid READY tasks from the
+    /// timer's check, and the shed pushed it to L1 (2026-12-19).
+    fn settle_outstanding<A: Arch>(&mut self, reg: &TaskRegistry<A>) {
+        let Some(h) = self.outstanding else { return };
+        let running = self.id_of[h.slot as usize]
+            .and_then(|id| reg.shadow(id))
+            .is_some_and(|s| s.state == crate::registry::SH_RUNNING);
+        if !running {
+            // The slot goes back too: a sleeper may be killed on another
+            // CPU, which does not know this bridge, and the arena is
+            // smaller than the registry.
+            self.retire(h);
         }
     }
 
@@ -443,6 +497,8 @@ impl RunQueue {
                 self.cpu.cpu_id(),
             );
         }
+        // SAFETY: an entry of this bridge.
+        unsafe { self.cpu.arena().task(h.slot) }.runnable = true;
         self.cpu.local.arrive(h, self.cpu.cpu_id(), |_, _| None);
     }
 
@@ -477,6 +533,7 @@ impl RunQueue {
         // A pick settles any pending resched hint.
         self.resched = false;
         self.steal_held = false;
+        self.settle_outstanding(reg);
         self.retry_overflow(reg);
         let skip = self.outstanding.map(|h| h.slot).unwrap_or(NONE);
         // ---- Фаза 1: свои кучи (цикл ограничен: retire каждого
@@ -727,6 +784,9 @@ impl RunQueue {
         let mut push: Option<usize> = None;
         reg.with_task_mut(cpu, id, |rec| {
             if matches!(rec.task.state, TaskState::Running) {
+                if rec.task.kill_pending {
+                    return; // its own safe point kills it: stay Running
+                }
                 rec.task.transition_running_to_ready();
                 push = Some(rec.prio);
             }
@@ -845,32 +905,7 @@ impl RunQueue {
         let Some(h) = self.entry(id) else {
             return Err(EnqueueError::BadState);
         };
-        let arena = self.cpu.arena();
-        let t = unsafe { arena.task(h.slot) };
-        let (class, period, weight) = Self::class_of(prio);
-        let class_changed = t.class != class;
-        t.class = class;
-        t.prio = prio.min(255) as u8;
-        t.weight = weight;
-        if class_changed {
-            // смена класса = пересборка ключей: снять и поставить
-            // заново через requeue (локация → Blocked → arrive)
-            self.cpu.local.take_out(h);
-            if class == Class::Srt {
-                self.cpu.set_srt_task(
-                    h,
-                    period,
-                    t.slice_ns.max(1) as u64,
-                    prio.min(255) as u8,
-                    1,
-                    &[0],
-                    0,
-                );
-            }
-            if class == Class::Sys {
-                // псевдо-дедлайн из нового prio: rt-порядок по нему
-                unsafe { self.cpu.arena().task(h.slot) }.deadline = prio as i64;
-            }
+        if self.rekey(h, prio) {
             self.requeue(h);
         }
         Ok(())

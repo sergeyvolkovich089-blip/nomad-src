@@ -376,7 +376,7 @@ impl<'a, const N: usize> Local<'a, N> {
             t.deadline = t.next_release;
             t.demoted = false;
         }
-        if was_demoted || was_queued {
+        if was_queued || (was_demoted && self.t(slot).runnable_flag()) {
             // promote_back: снять со старого места и поставить заново
             self.dequeue(h);
             self.enqueue(h, cpu);

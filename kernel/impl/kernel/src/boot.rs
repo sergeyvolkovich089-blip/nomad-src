@@ -1796,7 +1796,10 @@ fn on_user_fault(vector: u32, errcode: u64, rip: u64, cr2: u64, frame: &arch_x86
         rec.task.ctx.frame_tag = 1;
         rec.task.fault_addr = cr2;
         rec.task.fault_rip = rip;
-        if rec.task.fault_bind.is_some() && matches!(rec.task.state, system_types::task::TaskState::Running) {
+        if !rec.task.kill_pending
+            && rec.task.fault_bind.is_some()
+            && matches!(rec.task.state, system_types::task::TaskState::Running)
+        {
             rec.task.transition_running_to_faulted(vector, errcode);
             stopped = true;
             bind = rec.task.fault_bind;

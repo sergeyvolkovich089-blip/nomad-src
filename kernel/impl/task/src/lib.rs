@@ -14,6 +14,8 @@ pub mod registry;
 
 #[cfg(test)]
 pub(crate) mod mock;
+#[cfg(test)]
+mod audit_tests;
 
 /// Тестовые хуки slab-аллокатора.
 ///

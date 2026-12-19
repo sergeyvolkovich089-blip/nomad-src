@@ -33,15 +33,15 @@
 ## Открыто: потерянные задачи и события
 
 - [x] **Приговорённая задача засыпает и становится неубиваемой:** `wait_with` не смотрит на `kill_pending`. Тест. Закрыто: `kill_pending` → `Interrupted` до парковки (`notification.rs:524`). Тест: `tests_step24::a_running_victim_that_parks_is_still_killed`.
-- [x] **Кража спящей задачи из L1 теряет пробуждение:** `migrate` не проверяет состояние. Тест. Закрыто: `migrate` отказывает Blocked/Faulted (`registry.rs:496`), steal возвращает запись в L1. Тест: `task::audit_tests` (сливается с набросками).
+- [x] **Кража спящей задачи из L1 теряет пробуждение:** `migrate` не проверяет состояние. Тест. Закрыто: `migrate` отказывает Blocked/Faulted (`registry.rs:496`), steal возвращает запись в L1. Тесты: `task::audit_tests::a_wake_racing_a_steal_is_not_lost`, `a_ready_task_behind_a_blocked_one_in_l1_is_stolen`.
 - [x] **Поколение слота:** 16 бит в L1, 20 в арене, растёт и на засыпаниях; после переполнения READY-задача выпадает из очередей. Тест. Закрыто: поколение арены заворачивается по `GEN_MASK` (`arena.rs:288`), payload L1 несёт те же 20 бит (`slot:16|gen:20|cycles:28`, `global.rs:47`). Тест: `carbon::arena::tests::the_generation_wraps_into_a_live_handle`.
-- [x] **Полная арена (512 слотов) теряет READY-задачу.** Тест. Закрыто: `ArenaFull` паркует задачу в `overflow`-очередь моста (`carbon_bridge.rs:387`), каждый выбор повторяет попытку (`retry_overflow`, `carbon_bridge.rs:334`). Тест: `task::audit_tests` (сливается с набросками).
-- [ ] **Спящая задача на вершине кучи** отключает вытеснение таймером (`best_priority` → `None`) и прячет READY в L1. Тест.
+- [x] **Полная арена (512 слотов) теряет READY-задачу.** Тест. Закрыто: `ArenaFull` паркует задачу в `overflow`-очередь моста (`carbon_bridge.rs:387`), каждый выбор повторяет попытку (`retry_overflow`, `carbon_bridge.rs:334`). Тест: `task::audit_tests::a_full_arena_does_not_lose_a_ready_task`.
+- [x] **Спящая задача на вершине кучи** отключает вытеснение таймером (`best_priority` → `None`) и прячет READY в L1. Тест. Закрыто: выбор снимает выдачу, которая больше не Running (`settle_outstanding`, `carbon_bridge.rs:394`, вызов в `pop_task` :536); спящие не держат слоты арены. Тесты: `task::audit_tests::a_blocked_task_does_not_hide_*`, `sleepers_hold_no_arena_slots`.
 - [ ] **Слово смерти теряется при полном канале** (`kill.rs`, `fire_task_bind`). Предложение: узел, выделенный при `EXIT_BIND`, который при полном кольце цепляется в список канала. Код.
 - [ ] **Получатель видит Closed, хотя сообщение лежит в кольце** (`ipc_recv`, `ipc_try_recv`): перед ответом Closed нужен ещё один `try_pop`. Тест, гонка.
 - [x] **Пробуждение застревает в mailbox занятого CPU** до следующего выбора. Код. Закрыто: `maybe_preempt` дренирует mailbox под локом очереди перед peek (`dispatcher.rs:1426`).
 - [ ] **Уровневая линия IO-APIC остаётся замаскированной:** `mask_if_level` стоит после обработчика. Код.
-- [ ] **`TASK_SET_PRIO` и буст** не переставляют задачу в очереди; понижение не действует. Тест.
+- [x] **`TASK_SET_PRIO` и буст** не переставляют задачу в очереди; понижение не действует. Тест. Закрыто: `rekey` меняет класс/вес/дедлайн и переставляет запись при любом изменении ключа (`carbon_bridge.rs:356`), зовётся из `reprio` и `slot_for` (:287); promote в carbon учитывает runnable (`local.rs:379`). Тесты: `task::audit_tests::set_prio_moves_a_task_within_its_class`, `a_new_prio_takes_effect_at_the_next_wake`.
 - [x] **`TASK_GROUP_KILL`** обрывается на задаче, которая умерла сама. Код. Закрыто: `Registry(Unknown)` между снимком и приговором — пропуск, обход продолжается (`task_group.rs:268`).
 
 ## Открыто: утечки
