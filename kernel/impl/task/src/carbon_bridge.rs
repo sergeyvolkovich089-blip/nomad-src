@@ -504,8 +504,25 @@ impl RunQueue {
             }
         };
         // ---- Фаза 2: одна попытка кражи из L1 ----
+        // Мёртвая запись (задача умерла, пока ждала в L1) снимается, и
+        // кража повторяется: возвращённая, она стояла бы перед живыми.
+        // Цикл ограничен — каждый круг убирает запись из L1.
         if next.slot == NONE {
-            next = self.pull_from_l1(skip);
+            loop {
+                next = self.pull_from_l1(skip);
+                if next.slot == NONE {
+                    break;
+                }
+                let dead = self.id_of[next.slot as usize]
+                    .and_then(|id| reg.shadow(id))
+                    .is_none_or(|sh| sh.state == crate::registry::SH_ZOMBIE);
+                if !dead {
+                    break;
+                }
+                // The entry was not counted here: it came from L1.
+                self.approx_len += 1;
+                self.retire(next);
+            }
         }
         if next.slot == NONE {
             self.cpu.local.current = THandle { slot: NONE, generation: 0 };
@@ -602,11 +619,17 @@ impl RunQueue {
         if !self.arena().claim_global(h.slot, Sub::Rt, self.cpu.cpu_id()) {
             return THandle { slot: NONE, generation: 0 };
         }
-        // подтянуть TaskId украденной задачи (слот заведён другим
-        // CPU: читаем общую карту кластера)
-        if self.id_of[h.slot as usize].is_none() {
-            if let Some(id) = self.cluster.id_map().task_id(h.slot).and_then(id_unpack) {
-                self.id_of[h.slot as usize] = Some(id);
+        // TaskId украденной задачи — всегда из общей карты кластера:
+        // слот завёл другой CPU. Своя запись может называть прежнего
+        // жильца слота (он ушёл через L1 и умер на другом CPU): с ней
+        // живую задачу приняли бы за мёртвую и возвращали бы в L1
+        // вечно (2026-12-19).
+        let id = self.cluster.id_map().task_id(h.slot).and_then(id_unpack);
+        let was = core::mem::replace(&mut self.id_of[h.slot as usize], id);
+        if let Some(old) = was.filter(|old| Some(*old) != id) {
+            let entry = &mut self.slot_of[slot_index(old)];
+            if entry.is_some_and(|e| e.slot == h.slot) {
+                *entry = None;
             }
         }
         self.cpu.local.arrive(h, self.cpu.cpu_id(), |_, _| None);
@@ -1382,6 +1405,48 @@ mod tests {
         }
         let got = rq1.pop_task(&reg, c1).expect("the task stayed in L1");
         assert!(ids.contains(&got.id) && !rq1.take_steal_held());
+    }
+
+    /// An arena slot outlives its task: rq0 entered T, T was stolen and
+    /// died on CPU1, and the slot went to U. rq0 must steal U, not take
+    /// it for the dead T and put it back for ever (2026-12-19).
+    #[test]
+    fn smp_steal_names_the_slots_task_of_now() {
+        let (reg, mut rq0, mut rq1) = smp_env(64);
+        let (c0, c1) = (cpu(0), cpu(1));
+        let t = reg.spawn(c0, task(), 100).unwrap();
+        rq0.enqueue_task(&reg, c0, t).unwrap();
+        let slot = rq0.entry(t).unwrap();
+        rq0.push_back_to_l1(slot);
+        assert_eq!(rq1.pop_task(&reg, c1).map(|p| p.id), Some(t));
+        reg.exit(c1, t).unwrap();
+        assert!(rq1.forget(t));
+
+        let u = reg.spawn(c1, task(), 100).unwrap();
+        rq1.enqueue_task(&reg, c1, u).unwrap();
+        let reused = rq1.entry(u).unwrap();
+        assert_eq!(reused.slot, slot.slot, "the test needs the same arena slot");
+        rq1.push_back_to_l1(reused);
+        assert_eq!(rq0.pop_task(&reg, c0).map(|p| p.id), Some(u));
+    }
+
+    /// A task that died while it waited in L1 is dropped by the CPU that
+    /// claims it: put back, it would stand before the live ones.
+    #[test]
+    fn smp_steal_drops_a_dead_task() {
+        let (reg, mut rq0, mut rq1) = smp_env(64);
+        let (c0, c1) = (cpu(0), cpu(1));
+        let dead = reg.spawn(c0, task(), 100).unwrap();
+        rq0.enqueue_task(&reg, c0, dead).unwrap();
+        let slot = rq0.entry(dead).unwrap();
+        rq0.push_back_to_l1(slot);
+        reg.exit(c0, dead).unwrap(); // nobody forgets the L1 entry
+        let live = reg.spawn(c0, task(), 100).unwrap();
+        rq0.enqueue_task(&reg, c0, live).unwrap();
+        let slot = rq0.entry(live).unwrap();
+        rq0.push_back_to_l1(slot);
+        let got: Vec<_> = (0..3).filter_map(|_| rq1.pop_task(&reg, c1)).map(|p| p.id).collect();
+        assert_eq!(got, [live]);
     }
 
     #[test]
