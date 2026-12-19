@@ -955,6 +955,13 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let src = self.spaces.owner_of(src_obj).ok_or(SysError::BadCapHandle(args[0]))?;
         let dst = self.spaces.owner_of(dst_obj).ok_or(SysError::BadCapHandle(args[2]))?;
         let dst_group = self.group_of(dst)?;
+        // Серий-локи обоих пространств: «предпроверки → снятие →
+        // отображение» атомарны против MEM_MAP/MEM_UNMAP/MEM_PROTECT
+        // любого из них (те держат лок пространства вокруг «map →
+        // запись»). Без лока кадровый map, вклинившийся в перенос,
+        // оставлял запись реестра переживать своё отображение, и
+        // MEM_PROTECT верил её правам (аудит 2026-12-19).
+        let _spaces = OBJECT_LOCKS.lock_two(src_obj, dst_obj);
         if !self.procs.with_process_ref(src, |p| p.anon_covers(src_va, len))? {
             return Err(SysError::Map(MapError::NotMapped));
         }
@@ -993,6 +1000,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 });
             }
         }
+        // Записи реестра src-диапазона умирают вместе с отображением:
+        // MEM_PROTECT не должен верить записи без отображения.
+        let _ = self.unmap.forget(src_obj, src_va, len);
         let attached = self
             .procs
             .with_process(dst, |p| map_runs(p, dst_va, &taken, rights, Some(dst_group)));
@@ -1005,6 +1015,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
             refund_dst();
             return Err(e);
         }
+        // Барьер — вне серий-локов (тело сисколла с IF=0).
+        drop(_spaces);
         // Src больше не видит страниц: барьер до возврата.
         let _ = crate::flush_barrier();
         self.refund_anon_groups(taken.iter().map(|(_, o)| o.group));

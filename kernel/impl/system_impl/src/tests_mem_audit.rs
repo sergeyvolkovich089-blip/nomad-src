@@ -10,7 +10,7 @@ use system_types::traits::vm::{VirtualAddress, VirtualMemory};
 use system_types::unmap::{Keep, Orphan};
 
 use crate::abi;
-use crate::mock::{err, ok, setup, Ctx};
+use crate::mock::{call, err, ok, setup, Ctx};
 use crate::syserr::code;
 
 const PAGE: usize = 4096;
@@ -201,3 +201,61 @@ fn audit_dropping_a_taskless_space_frees_it() {
     let (alive, left, procs) = (c.env.procs.alive(pid), left(&c, p), usage(&c, TG_QUOTA_PROCS));
     assert!(!alive && left == 64 && procs == procs0, "alive={alive} left={left} procs={procs} (было {procs0})");
 }
+
+/// Гонка MEM_MOVE с заменой страницы кадровым отображением: запись реестра
+/// не должна пережить своё отображение (иначе MEM_PROTECT верит её правам).
+#[test]
+fn audit_move_racing_a_map_leaves_no_stale_record() {
+    let c = setup();
+    let (_, ph) = pool(&c, 2048);
+    let (ah, _, _) = child(&c);
+    let f = ok(&c, abi::SYS_MEM_ALLOC, [ph, OWN, 0, 0, 0, 0]);
+    let fobj = obj_of::<FrameRangeKObj>(&c, f);
+    // Чужая память "только чтение": две страницы, ссылка READ|MAP.
+    let g = ok(&c, abi::SYS_MEM_ALLOC, [ph, OWN, 1, 0, 0, 0]);
+    let ro = Rights::READ.union(Rights::MAP).bits() as usize;
+    let g_ro = ok(&c, abi::SYS_CAP_MINT, [g, OWN, ro, 0, 0, 0]);
+    let mut gate_passed = 0;
+    let mut stale = 0;
+    // Мок аллокатора не переиспользует кадры (4096 на тест): раунды ограничены.
+    for _ in 0..2000 {
+        if call(&c, abi::SYS_MEM_ANON, [ph, OO, c.aspace, VA, 2 * PAGE, rw()]) != 0 {
+            break;
+        }
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let (sc, ctx) = (c.env.syscall(), c.env.ctx(c.task, c.pid));
+                let _ = sc.mem_move(&ctx, &[c.aspace, OO | (rw() << 16), ah, VA, DST, 2 * PAGE]);
+            });
+            s.spawn(|| {
+                let (sc, ctx) = (c.env.syscall(), c.env.ctx(c.task, c.pid));
+                if sc.mem_unmap(&ctx, &[c.aspace, OWN, VA, PAGE, 0, 0]).is_ok() {
+                    let _ = sc.mem_map(&ctx, &[f, OWN, c.aspace, OWN, VA, rw()]);
+                }
+            });
+        });
+        let fphys = c.env.frames.range_info(fobj).unwrap().0;
+        let backed = c.env.procs.with_process_ref(c.pid, |p| p.vm().translate(VirtualAddress::new(VA))).unwrap().is_some_and(|(p, _)| p == fphys);
+        if c.env.unmap.site_count(fobj) != 0 && !backed {
+            stale += 1;
+            // Освободить VA, не трогая запись: MEM_MOVE реестр не чистит.
+            // Только сисколлы, состояние реестра руками не подделывается.
+            ok(&c, abi::SYS_MEM_MOVE, [c.aspace, OO | (rw() << 16), ah, VA, DST + 64 * PAGE, PAGE]);
+            ok(&c, abi::SYS_MEM_UNMAP, [ah, OWN, DST + 64 * PAGE, PAGE, 0, 0]);
+            assert_ne!(c.env.unmap.site_count(fobj), 0, "запись пережила и второй перенос");
+            ok(&c, abi::SYS_MEM_MAP, [g_ro, abi::CAP_KIND_REF, c.aspace, OWN, VA - PAGE, Rights::READ.bits() as usize]);
+            // Верный ответ - CAP_RIGHTS_MISMATCH; иной код значит, что проверка
+            // прав пройдена (мок не умеет менять права части отображения).
+            if err(&c, abi::SYS_MEM_PROTECT, [c.aspace, OWN, VA, PAGE, rw(), 0]) != code::CAP_RIGHTS_MISMATCH {
+                gate_passed += 1;
+            }
+            ok(&c, abi::SYS_MEM_UNMAP, [c.aspace, OWN, VA - PAGE, 2 * PAGE, 0, 0]);
+        }
+        for (a, v) in [(c.aspace, VA), (c.aspace, VA + PAGE), (ah, DST), (ah, DST + PAGE)] {
+            let _ = call(&c, abi::SYS_MEM_UNMAP, [a, OWN, v, PAGE, 0, 0]);
+        }
+        c.env.unmap.forget(c.as_obj, VA, 2 * PAGE);
+    }
+    assert_eq!((stale, gate_passed), (0, 0), "(записей без отображения, MEM_PROTECT RW поверх READ пропущен)");
+}
+
