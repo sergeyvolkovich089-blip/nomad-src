@@ -96,6 +96,7 @@ pub struct KillCtx {
 /// Размер kernel-стека задачи в кадрах (байт — см. boot: alloc_frames(4)).
 /// `pub(crate)`: спавн-клей (`crate::spawn`) сверяет свою константу с этой.
 pub(crate) const KSTACK_FRAMES: usize = 4;
+const KSTACK_ORDER: u8 = 2;
 
 /// Убрать задачу: reap + слоты + teardown.
 ///
@@ -305,7 +306,10 @@ fn teardown_dead_impl<A>(
     //    в per-CPU слот; свободит idle-континуация (шаг 4 доки модуля).
     //    TASK_EXIT-путь ещё ИСПОЛНЯЕТСЯ на этом стеке — инлайн-освобождение
     //    отдало бы кадры под чужую аллокацию поверх живого стека.
-    defer_kstack_free(boxed.task.kernel_stack.as_usize());
+    let stack = kstack_block_of(boxed.task.kernel_stack.as_usize());
+    if let Some(phys) = stack.filter(|_| current) {
+        arch_x86::percpu::defer_stack_free(phys);
+    }
     // 3.5 И11: XSAVE-кадр юзера — ДАННЫЕ, не исполняемый стек: возврат
     //    инлайн (запись задачи ниже дропается — ссылок на кадр больше
     //    нет; запись через HHDM от CR3 задачи не зависит).
@@ -313,6 +317,12 @@ fn teardown_dead_impl<A>(
     // 4. Drop записи: разрушает Task (интрузивные ссылки уже отцеплены
     //    reap'ом), возвращает slab-слот.
     drop(boxed);
+    // Чужая жертва со своего стека уже ушла (не current): свободить
+    // инлайн. Per-CPU слот ОДИН, а один проход казнит много задач —
+    // отложенный возврат терял все стеки кроме последнего (аудит 2026-12-19).
+    if let Some(phys) = stack.filter(|_| !current) {
+        kstack_free(phys, KSTACK_ORDER);
+    }
     free_fpu_frame(fpu_area);
     // 5. Процесс (п.7 доработка): счётчик живых задач решает — последняя?
     //    Ячейка может быть уже изъята (двойной kill-путь) — молча.
@@ -792,31 +802,26 @@ fn retire_owned_objects<A, P>(
     }
 }
 
-/// Записать физ-базис 16К kernel-стека в per-CPU слот отложенного
-/// освобождения (п.10). `top` — вершина стека (HHDM VMA, как в
-/// `Task.kernel_stack`); базис = top − 16К; физ = HHDM-вычитание.
-fn defer_kstack_free(top_vma: usize) {
+/// Физ-базис 16К kernel-стека по вершине (п.10). `top` — вершина стека
+/// (HHDM VMA, как в `Task.kernel_stack`); базис = top − 16К;
+/// физ = HHDM-вычитание. `None` — стека нет или блок не опознан.
+fn kstack_block_of(top_vma: usize) -> Option<usize> {
     if top_vma == 0 {
-        return; // Entry-заглушка (idle): стека задачи нет
+        return None; // Entry-заглушка (idle): стека задачи нет
     }
     if let Some(phys) = crate::spawn::kstack_phys_of(top_vma) {
-        arch_x86::percpu::defer_stack_free(phys);
-        return;
+        return Some(phys);
     }
     // SAFETY: hhdm-объект статичен (init boot'а); ptr(0) — база HHDM
     // (чистое вычисление над указателем без разыменования).
     let hhdm_base = unsafe { arch_x86::state::hhdm().ptr(0) as usize };
-    let Some(base_vma) = top_vma.checked_sub(KSTACK_FRAMES << 12) else {
-        return;
-    };
+    let base_vma = top_vma.checked_sub(KSTACK_FRAMES << 12)?;
     let Some(phys) = base_vma.checked_sub(hhdm_base) else {
         crate::boot::trace("kill: стек вне HHDM — возврат невозможен");
-        return;
+        return None;
     };
-    if phys & 0xFFF != 0 {
-        return; // не выровнен на кадр — не наш блок (страховка)
-    }
-    arch_x86::percpu::defer_stack_free(phys);
+    // не выровнен на кадр — не наш блок (страховка)
+    (phys & 0xFFF == 0).then_some(phys)
 }
 
 /// Потребитель отложенного освобождения (idle-континуация CPU):
@@ -826,6 +831,11 @@ pub fn kstack_free_pending() {
     let Some((phys, order_no)) = arch_x86::percpu::take_deferred_stack() else {
         return;
     };
+    kstack_free(phys, order_no);
+}
+
+/// Вернуть kernel-стек, на котором никто не исполняется.
+fn kstack_free(phys: usize, order_no: u8) {
     let Ok(order) = Order::new(order_no) else {
         crate::boot::trace("kill: отложенный стек с кривым порядком — пропуск");
         return;
