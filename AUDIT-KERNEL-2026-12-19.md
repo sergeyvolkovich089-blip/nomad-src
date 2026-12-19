@@ -6,14 +6,14 @@
 
 **Тест** — есть хостовый тест, который падает на коде без исправления. **Код** — дефект виден при чтении, тестом не показан.
 
-Тесты и наброски исправлений лежат в деревьях `.claude/worktrees/agent-*` (ветки `worktree-agent-*`):
+Тесты и наброски исправлений лежали в деревьях `.claude/worktrees/agent-*` (ветки `worktree-agent-*`); **полностью слиты в основное дерево, деревья и ветки удалены 2026-12-19**:
 
-| Область | Дерево | Где тесты |
+| Область | Бывшее дерево | Куда слито |
 | --- | --- | --- |
-| планировщик, задачи | `agent-a3763b934eec95a9a` | `impl/task/src/audit_tests.rs`, `tests_step24.rs`, есть наброски исправлений |
-| память | `agent-a0c633e887f735a0c` | `impl/system_impl/src/tests_mem_audit.rs`, `dma.rs` |
+| планировщик, задачи | `agent-a3763b934eec95a9a` | `impl/task/src/audit_tests.rs`, `tests_step24.rs`, carbon/мост/реестр/нотификации |
+| память | `agent-a0c633e887f735a0c` | `impl/system_impl/src/tests_mem_audit.rs`, инлайн-тесты `dma.rs` |
 | права, IPC, группы | `agent-a04d5ec39e530513a` | `impl/system_impl/src/tests_audit_caps.rs` |
-| x86, устройства | `agent-a8457f7d8b78cc98e` | `arch/x86/src/iommu.rs`, `impl/system_impl/src/dma.rs` |
+| x86, устройства | `agent-a8457f7d8b78cc98e` | инлайн-тесты `arch/x86/src/iommu.rs`, `dma.rs` (прочие уже были в дереве) |
 
 ## Исправлено
 
