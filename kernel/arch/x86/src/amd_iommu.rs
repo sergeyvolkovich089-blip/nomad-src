@@ -789,6 +789,17 @@ impl AmdDomain {
         }
         unreachable!("walk: 4 уровня всегда возвращаются на уровне 2")
     }
+
+    /// Откат частично установленной мапы: уже записанные PTE — в ноль
+    /// (аудит 2026-12-19, та же ошибка, что в VT-d).
+    fn undo_partial(&mut self, iova: u64, written: u64) {
+        for off in (0..written).step_by(4096) {
+            if let Ok(pte) = self.walk(iova + off, false) {
+                unsafe { ptr::write_volatile(pte, 0) };
+                flush_lines(pte as *const u8, 8);
+            }
+        }
+    }
 }
 
 impl IommuDomain for AmdDomain {
@@ -831,9 +842,17 @@ impl IommuDomain for AmdDomain {
         if flags.contains(DmaFlags::WRITE) {
             pte_bits |= 1 << 62;
         }
+        let mut written = 0u64;
         for off in (0..len as u64).step_by(4096) {
-            let pte = self.walk(iova + off, true)?;
+            let pte = match self.walk(iova + off, true) {
+                Ok(pte) => pte,
+                Err(e) => {
+                    self.undo_partial(iova, written);
+                    return Err(e);
+                }
+            };
             if unsafe { ptr::read_volatile(pte) } & 1 != 0 {
+                self.undo_partial(iova, written);
                 return Err(IommuError::AlreadyMapped);
             }
             unsafe {
@@ -843,6 +862,7 @@ impl IommuDomain for AmdDomain {
                 )
             };
             flush_lines(pte as *const u8, 8);
+            written += 4096;
         }
         Ok(())
     }

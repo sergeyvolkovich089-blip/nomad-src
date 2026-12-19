@@ -1724,4 +1724,23 @@ mod tests {
         let v = c.call(abi::SYS_DMA_MAP, [dev, abi::CAP_KIND_OWNED, r, abi::CAP_KIND_REF, RW, 0]);
         assert!(decode_error(v).is_some(), "DMA_MAP на запись прошёл по капу READ|MAP");
     }
+
+    /// audit: the owner gives up a frame a device still maps.
+    #[test]
+    fn audit_dropping_a_dma_mapped_frame_does_not_recycle_it() {
+        let c = dma_setup();
+        let dev = c.ok(abi::SYS_DEVICE_REGISTER, [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0]);
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let fr = c.seed_frame();
+        c.ok(abi::SYS_DMA_MAP, [dev, abi::CAP_KIND_OWNED, fr, abi::CAP_KIND_OWNED, RW, 0]);
+        let frame_obj = mapped_frames(&c, c.pid)[0];
+        let phys = c.env.frames.range_info(frame_obj).unwrap().0;
+        let dropped = c.call(abi::SYS_CAP_DESTROY_OWNED, [fr, 0, 0, 0, 0, 0]);
+        let still_mapped = c.obs.lock().domains[0].1.lock().entries.iter().any(|e| e.2 == phys.as_usize() as u64);
+        assert!(
+            !still_mapped || c.env.frames.range_info(frame_obj).is_some(),
+            "destroy={:?}: frame {phys:?} went back to the pool, the device still reaches it",
+            decode_error(dropped)
+        );
+    }
 }

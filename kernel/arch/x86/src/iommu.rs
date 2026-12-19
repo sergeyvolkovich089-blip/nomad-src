@@ -681,6 +681,17 @@ impl VtdDomain {
         let idx = ((iova >> 12) & 0x1FF) as usize;
         Ok(unsafe { ((self.hhdm.base() as u64 + table) as *mut u64).add(idx) })
     }
+
+    /// Откат частично установленной мапы: уже записанные PTE — в ноль,
+    /// иначе неудачный map оставляет устройству достижимые страницы
+    /// (аудит 2026-12-19). Таблицы уровней остаются жить в домене.
+    fn undo_partial(&mut self, iova: u64, written: u64) {
+        for off in (0..written).step_by(4096) {
+            if let Ok(pte) = self.walk_ss(iova + off, false) {
+                unsafe { ptr::write_volatile(pte, 0) };
+            }
+        }
+    }
 }
 
 impl IommuDomain for VtdDomain {
@@ -723,12 +734,23 @@ impl IommuDomain for VtdDomain {
         if flags.contains(DmaFlags::WRITE) {
             pte_bits |= 0x2;
         }
+        let mut written = 0u64;
         for off in (0..len as u64).step_by(4096) {
-            let pte = self.walk_ss(iova + off, true)?;
-            if unsafe { ptr::read_volatile(pte) } & 0x1 != 0 {
+            let pte = match self.walk_ss(iova + off, true) {
+                Ok(pte) => pte,
+                Err(e) => {
+                    self.undo_partial(iova, written);
+                    return Err(e);
+                }
+            };
+            // Присутствие — READ или WRITE: мапа только на запись тоже
+            // занята (бит 0 один — не признак присутствия).
+            if unsafe { ptr::read_volatile(pte) } & 0x3 != 0 {
+                self.undo_partial(iova, written);
                 return Err(IommuError::AlreadyMapped);
             }
             unsafe { ptr::write_volatile(pte, (phys + off) | pte_bits) };
+            written += 4096;
         }
         Ok(())
     }
@@ -742,7 +764,7 @@ impl IommuDomain for VtdDomain {
         for off in (0..len as u64).step_by(4096) {
             let pte = self.walk_ss(iova + off, false)?;
             let old = unsafe { ptr::read_volatile(pte) };
-            if old & 0x1 == 0 {
+            if old & 0x3 == 0 {
                 return Err(IommuError::NotMapped);
             }
             if first.is_none() {
@@ -758,7 +780,7 @@ impl IommuDomain for VtdDomain {
     fn translate(&self, iova: DmaAddress) -> Option<(PhysicalAddress, DmaFlags)> {
         let pte = self.walk_ss(iova.as_usize() as u64, false).ok()?;
         let v = unsafe { ptr::read_volatile(pte) };
-        if v & 0x1 == 0 {
+        if v & 0x3 == 0 {
             return None;
         }
         let mut flags = DmaFlags::empty();
@@ -1395,5 +1417,39 @@ mod tests {
         assert_eq!((msg.address >> 5) & 0xFFFF, 0x11);
         assert_eq!(msg.address & (1 << 4), 1 << 4, "XTD-бит установлен");
         assert_eq!(msg.data, 0, "subhandle = 0");
+    }
+
+    fn audit_domain() -> VtdDomain {
+        crate::test_support::setup();
+        let hhdm = crate::state::hhdm();
+        let alloc: &'static dyn SystemPageAllocator = crate::test_support::alloc();
+        let sspt = HwPages::alloc_zeroed(1, alloc, hhdm).unwrap();
+        VtdDomain { did: 1, ssptptr: sspt.phys, sspt, hhdm, alloc, mgaw_bits: 48 }
+    }
+
+    /// audit: DMA_MAP accepts WRITE without READ (rights 0b10).
+    #[test]
+    fn audit_write_only_mapping_can_be_unmapped() {
+        let _arena = crate::test_support::arena_lock();
+        let mut d = audit_domain();
+        let iova = DmaAddress::new(0x1000);
+        d.map(iova, PhysicalAddress::new(0x5000_0000), 4096, PageSize::Kb4, DmaFlags::WRITE).unwrap();
+        assert_eq!(d.unmap(iova, 4096), Ok(PhysicalAddress::new(0x5000_0000)));
+    }
+
+    /// audit: a map that fails half way must leave nothing the device
+    /// can reach: the caller records no mapping for it.
+    #[test]
+    fn audit_failed_map_leaves_no_pages() {
+        let _arena = crate::test_support::arena_lock();
+        let mut d = audit_domain();
+        let a = crate::test_support::alloc();
+        // PDPT + PD + the first PT succeed, the second PT does not.
+        a.fail_after.store(a.issued_frames() + 3, core::sync::atomic::Ordering::Relaxed);
+        let iova = DmaAddress::new(4 << 20);
+        let r = d.map(iova, PhysicalAddress::new(0x5000_0000), 4 << 20, PageSize::Kb4, DmaFlags::READ | DmaFlags::WRITE);
+        a.fail_after.store(0, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(r, Err(IommuError::OutOfMemory));
+        assert!(d.translate(iova).is_none(), "still mapped: {:?}", d.translate(iova));
     }
 }
