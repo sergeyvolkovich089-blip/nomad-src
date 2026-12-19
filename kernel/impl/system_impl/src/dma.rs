@@ -288,22 +288,19 @@ impl DmaState {
     /// mapping (already gone: double unmap, or its device retired).
     pub fn retire_mapping(&self, object_id: usize) -> Option<DmaRecord> {
         let mut domains = self.domains.lock();
-        let rec = self.mappings.remove(object_id)?;
+        let rec = self.mappings.get(object_id)?;
         if let Some((_, dd)) = domains.iter_mut().find(|(o, _)| *o == rec.device_obj) {
-            match self.bridge.unmap(dd.domain.as_mut(), DmaAddress::new(rec.iova), rec.len) {
-                Ok(_) => {
-                    let _ = dd.arena.free(DmaAddress::new(rec.iova));
-                }
-                Err(_) => {
-                    // Not proven unreachable (entry or invalidation
-                    // failed): keep an ownerless record so the frame
-                    // stays pinned (`maps_frame`) and the IOVA stays
-                    // taken; retiring the device clears it.
-                    let _ = self.mappings.insert(rec);
-                    return Some(rec);
-                }
+            // Frame release reads the mapping table independently of the
+            // domains lock. Keep the record visible through IOTLB invalidation.
+            let iova = DmaAddress::new(rec.iova);
+            if self.bridge.unmap(dd.domain.as_mut(), iova, rec.len).is_err() {
+                // The device may still reach the frame. Retain the same
+                // record and IOVA until the device is safely detached.
+                return Some(rec);
             }
+            let _ = dd.arena.free(iova);
         }
+        self.mappings.remove(object_id)?;
         self.devices.bump_mappings(rec.device_obj, -1);
         Some(rec)
     }
@@ -1010,6 +1007,7 @@ mod tests {
         detached: Vec<u32>,
         /// Make `detach` fail (a broken IOMMU).
         fail_detach: bool,
+        complete_unmap: Option<Box<dyn Fn() -> Result<(), IommuError> + Send + Sync>>,
     }
 
     type AtomicUsizeLike = core::sync::atomic::AtomicUsize;
@@ -1056,6 +1054,9 @@ mod tests {
             len: usize,
         ) -> Result<PhysicalAddress, IommuError> {
             let phys = domain.unmap(iova, len)?;
+            if let Some(complete) = &self.obs.lock().complete_unmap {
+                complete()?;
+            }
             self.maps.lock().retain(|&(i, _, l)| !(i == iova.as_usize() as u64 && l == len as u64));
             Ok(phys)
         }
@@ -1741,6 +1742,29 @@ mod tests {
         let (c, _, map) = audit_mapped();
         c.ok(abi::SYS_CAP_DESTROY_OWNED, [map, 0, 0, 0, 0, 0]);
         assert_eq!(c.maps.lock().len(), 0, "кап мапы снят, устройство всё ещё пишет в кадр");
+    }
+
+    #[test]
+    fn a_frame_stays_pinned_until_unmap_invalidation_succeeds() {
+        for fail in [false, true] {
+            let (c, _, map) = audit_mapped();
+            let object_id = c.env.procs.with_process_ref(c.pid, |p| {
+                let id = CapId::<DmaMappingKObj>::new(system_types::task::cap_handle_index(map));
+                p.owned_cap(id).unwrap().object_id()
+            }).unwrap();
+            let dma = Arc::new(c.dma);
+            let record = dma.mappings.get(object_id).unwrap();
+            let weak = Arc::downgrade(&dma);
+            c.obs.lock().complete_unmap = Some(Box::new(move || {
+                let dma = weak.upgrade().unwrap();
+                assert!(dma.mappings.maps_frame(record.frame_obj));
+                if fail { Err(IommuError::NotSupported) } else { Ok(()) }
+            }));
+
+            assert!(dma.retire_mapping(object_id).is_some());
+            assert_eq!(dma.mappings.maps_frame(record.frame_obj), fail);
+            assert_eq!(dma.mappings.get(object_id).is_some(), fail);
+        }
     }
 
     /// Кап кадра только на чтение не даёт устройству права записи.
