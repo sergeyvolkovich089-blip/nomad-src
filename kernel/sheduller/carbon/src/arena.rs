@@ -68,6 +68,10 @@ const SUB_MASK: u32 = 0b11 << SUB_SHIFT;
 const CPU_SHIFT: u32 = SUB_SHIFT + 2;
 const CPU_MASK: u32 = 0xFF << CPU_SHIFT;
 const GEN_SHIFT: u32 = CPU_SHIFT + 8;
+/// Generation bits in the word. A handle and an L1 payload carry the
+/// same number: a narrower copy makes every live entry look dead.
+pub const GEN_BITS: u32 = 32 - GEN_SHIFT;
+pub const GEN_MASK: u32 = (1 << GEN_BITS) - 1;
 
 /// Максимально поддерживаемое число CPU (поле cpu — 8 бит).
 pub const MAX_CPUS: u32 = 256;
@@ -281,11 +285,12 @@ impl<const N: usize> Arena<N> {
                 if s.loc != Location::Free {
                     continue;
                 }
-                let new = Word::raw_of(Location::Blocked, Sub::Rt, cpu, s.generation.wrapping_add(1));
+                let generation = s.generation.wrapping_add(1) & GEN_MASK;
+                let new = Word::raw_of(Location::Blocked, Sub::Rt, cpu, generation);
                 if w.cas_raw(cur, new).is_ok() {
                     let h = THandle {
                         slot: i as Tid,
-                        generation: s.generation.wrapping_add(1),
+                        generation,
                     };
                     // SAFETY: слот только что эксклюзивно занят этим CPU
                     // (CAS), предыдущий жилец освобождён синхронно до
@@ -692,6 +697,15 @@ impl PiCell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_generation_wraps_into_a_live_handle() {
+        let a: Box<Arena<4>> = Box::new(Arena::new());
+        a.w(0).store(Location::Free, Sub::Rt, 0, 0x00FF_FFFF);
+        let (h, _) = a.alloc(0, 0).ok().unwrap();
+        assert_eq!(h.slot, 0);
+        assert!(a.is_live(h), "handle {h:?}, word {:?}", a.snapshot(0));
+    }
 
     #[test]
     fn alloc_free_cycle_bumps_gen() {

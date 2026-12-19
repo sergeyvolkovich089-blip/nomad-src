@@ -37,13 +37,15 @@ use alloc::vec::Vec;
 
 use klsm::{Handle, Klsm};
 
-use crate::arena::{Arena, Location, THandle};
+use crate::arena::{Arena, GEN_BITS, GEN_MASK, Location, THandle};
 use crate::key::{pack_l1, unpack_l1};
 use crate::units::cyc_to_ns;
 use crate::{Class, ClassMask, Tid};
 
-/// Payload L1: `slot:16 | generation:16 | cycles:32`.
+/// Payload L1: `slot:16 | generation:20 | cycles:28` (saturating).
 pub type L1Payload = u64;
+const CYCLES_SHIFT: u32 = 16 + GEN_BITS;
+const CYCLES_MAX: u32 = (1 << (64 - CYCLES_SHIFT)) - 1;
 
 /// Максимальный размер батча публикации.
 pub const BATCH: usize = 64;
@@ -54,8 +56,8 @@ pub const SCAN_LIMIT: usize = 256;
 
 #[inline]
 fn payload_pack(h: THandle, cycles: u32) -> L1Payload {
-    ((cycles as u64) << 32)
-        | (((h.generation as u64) & 0xFFFF) << 16)
+    ((cycles.min(CYCLES_MAX) as u64) << CYCLES_SHIFT)
+        | (((h.generation & GEN_MASK) as u64) << 16)
         | h.slot as u64
 }
 
@@ -64,9 +66,9 @@ fn payload_unpack(p: L1Payload) -> (THandle, u32) {
     (
         THandle {
             slot: (p & 0xFFFF) as Tid,
-            generation: ((p >> 16) & 0xFFFF) as u32,
+            generation: (p >> 16) as u32 & GEN_MASK,
         },
-        (p >> 32) as u32,
+        (p >> CYCLES_SHIFT) as u32,
     )
 }
 

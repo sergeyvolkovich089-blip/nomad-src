@@ -158,6 +158,9 @@ pub struct RunQueue {
     /// The last pick left a stolen task in L1 because its CPU was still
     /// on its stack: an idle CPU must pick again, not sleep.
     steal_held: bool,
+    /// READY tasks the full arena had no slot for (at most `max_tasks`,
+    /// allocated once). Every pick retries them first.
+    overflow: alloc::collections::VecDeque<TaskId>,
 }
 
 impl RunQueue {
@@ -227,6 +230,7 @@ impl RunQueue {
                 outstanding: None,
                 resched: false,
                 steal_held: false,
+                overflow: alloc::collections::VecDeque::new(),
             });
             let mut b = b.assume_init();
             // The kernel picks through its dispatcher (pop model): the
@@ -251,6 +255,7 @@ impl RunQueue {
     pub fn bind_registry(&mut self, max_tasks: usize) {
         self.slot_of = alloc::vec![None; max_tasks].into_boxed_slice();
         self.id_of = alloc::vec![None; ARENA_SLOTS].into_boxed_slice();
+        self.overflow = alloc::collections::VecDeque::with_capacity(max_tasks);
     }
 
     /// carbon-класс и параметры по приоритету ядра.
@@ -325,6 +330,26 @@ impl RunQueue {
         Ok(h)
     }
 
+    /// Give arena slots to the tasks that found none.
+    fn retry_overflow<A: Arch>(&mut self, reg: &TaskRegistry<A>) {
+        while let Some(&id) = self.overflow.front() {
+            if let Some(sh) = reg.shadow(id).filter(|s| s.state == crate::registry::SH_READY) {
+                match self.slot_for(id, sh.prio, 3_000_000) {
+                    Ok(h) => {
+                        self.requeue(h);
+                        self.approx_len += 1;
+                    }
+                    Err(_) => {
+                        // Slots come back on any CPU: do not sleep on it.
+                        self.steal_held = true;
+                        return;
+                    }
+                }
+            }
+            self.overflow.pop_front();
+        }
+    }
+
     /// Push с легализацией: Init/Blocked/Ready → Ready (реестр
     /// републикует тень), затем задача ставится в кучи carbon.
     /// Running/Zombie — [`EnqueueError::BadState`].
@@ -355,7 +380,18 @@ impl RunQueue {
         let Some((prio, _proc)) = setup else {
             return Err(EnqueueError::BadState);
         };
-        let h = self.slot_for(id, prio, 3_000_000)?;
+        let h = match self.slot_for(id, prio, 3_000_000) {
+            Ok(h) => h,
+            // The record is READY already: refusing here would leave the
+            // task in no queue, and no caller retries.
+            Err(EnqueueError::ArenaFull) => {
+                if !self.overflow.contains(&id) {
+                    self.overflow.push_back(id);
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         // wake после блока: прежняя выдача погашена (задача была
         // Running → Blocked → Ready) — outstanding больше не она
         if self.outstanding == Some(h) {
@@ -441,6 +477,7 @@ impl RunQueue {
         // A pick settles any pending resched hint.
         self.resched = false;
         self.steal_held = false;
+        self.retry_overflow(reg);
         let skip = self.outstanding.map(|h| h.slot).unwrap_or(NONE);
         // ---- Фаза 1: свои кучи (цикл ограничен: retire каждого
         // устаревшего уменьшает кучи, новых записей не появляется) ----
