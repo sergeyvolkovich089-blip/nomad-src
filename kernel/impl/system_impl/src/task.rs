@@ -940,10 +940,13 @@ impl<'a, A: Arch> Syscall<'a, A> {
         self.reg
             .update_task(tid, |rec| {
                 pending = rec.task.kill_pending;
-                rec.base_prio = prio;
                 // Бустнутая задача (PI) сохраняет эффективный приоритет
-                // до unboost; не бустнутая — меняется сразу.
-                if rec.prio == rec.base_prio || rec.prio > prio {
+                // до unboost; не бустнутая — меняется сразу. Буст читается
+                // ДО перезаписи base_prio: иначе понижение не действует
+                // (аудит 2026-12-19).
+                let boosted = rec.prio != rec.base_prio;
+                rec.base_prio = prio;
+                if !boosted || rec.prio > prio {
                     rec.prio = prio;
                 }
                 home = Some(rec.home);

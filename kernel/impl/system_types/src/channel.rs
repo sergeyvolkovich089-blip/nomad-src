@@ -390,6 +390,23 @@ impl KernelChannel {
         PushOutcome::Pushed
     }
 
+    /// Возврат вынутого сообщения в кольцо (путь HasCaps-отката):
+    /// graceful-close НЕ отказывает — остаток дочитывается получателем;
+    /// ревокация отслеживается как [`Self::push_guarded`].
+    pub fn push_back_guarded(&self, msg: Message) -> PushOutcome {
+        if self.is_revoked() {
+            return PushOutcome::Refused;
+        }
+        if self.queue.try_push(msg).is_err() {
+            return PushOutcome::Full;
+        }
+        if self.is_revoked() {
+            let (own_returned, residue) = self.reclaim_own(&msg);
+            return PushOutcome::Revoked { own_returned, residue };
+        }
+        PushOutcome::Pushed
+    }
+
     /// Самогашение: изъять из кольца своё сообщение. Возвращает
     /// (нашлось ли своё, изъятые чужие). Чужие НЕ возвращаются в
     /// кольцо — окно teardown'а дегарирует их один раз здесь или

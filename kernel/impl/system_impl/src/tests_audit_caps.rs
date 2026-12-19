@@ -3,15 +3,15 @@
 
 use alloc::vec::Vec;
 use system_types::capability::{encode_object_id, CapabilityData, KernelObjectIndex, Rights};
-use system_types::kobject::{AddressSpaceKObj, IOPortKObj, TaskGroupKObj, TaskKObj};
-use system_types::task_group::{TaskGroupTable, TG_QUOTA_MEM};
+use system_types::kobject::{AddressSpaceKObj, IOPortKObj, SyncKObj, TaskGroupKObj, TaskKObj};
+use system_types::task_group::{TaskGroupTable, TG_QUOTA_MEM, TG_QUOTA_PROCS, TG_QUOTA_TCBS, TG_QUOTA_WORKERS};
 use system_types::task::{cap_handle_index, CapId, Process, ProcessId, TaskId};
 use system_types::traits::usercopy::UserCopy;
 use system_types::traits::vm::MemoryFlags;
 use task_manager::ready_queue::ReadyQueue;
 
 use crate::abi::{self, CAP_KIND_OWNED as OWN, CAP_KIND_REF as REF};
-use crate::mock::{call, cpu, frame, ok, setup_with, Ctx, MockVm};
+use crate::mock::{call, cpu, frame, ok, setup, setup_with, Ctx, MockVm};
 use crate::syserr::{code, decode_error};
 
 #[derive(Default)]
@@ -176,4 +176,247 @@ fn a_released_group_does_not_leave_its_charges_on_the_parent() {
     let released = t.release(child).is_ok();
     t.refund(child, TG_QUOTA_MEM, 5); // release_orphan позже
     assert_eq!(t.record_of(root).unwrap().usage[TG_QUOTA_MEM], 0, "release={released}: родитель заряжен навсегда");
+}
+
+#[test]
+fn failed_context_allocation_returns_the_workers_charge() {
+    let c = setup();
+    let tcb = ok(&c, abi::SYS_TASK_CREATE, [c.aspace, OWN, 0, 0, 0, 0]);
+    let before = usage(&c, c.env.root_group, TG_QUOTA_WORKERS);
+    c.env.spawn_state.lock().fail_alloc = true;
+    assert!(decode_error(call(&c, abi::SYS_TASK_CTX_CREATE, [tcb, OWN, 128, 0, 0, 0])).is_some());
+    assert_eq!(usage(&c, c.env.root_group, TG_QUOTA_WORKERS), before, "заряд WORKERS утёк");
+}
+
+/// Один запуск srv-exec: create_context (хендл TCB забыт), start, смерть
+/// (шаги kill.rs::teardown_dead_impl), release_child. `drop_tcb` — вариант,
+/// где сервер снимает TCB после смерти ребёнка.
+fn launch(c: &Ctx, group: usize, drop_tcb: bool) -> Result<(), u32> {
+    let step = |n, a| {
+        let v = call(c, n, a);
+        decode_error(v).map_or(Ok(v), Err)
+    };
+    let space = step(abi::SYS_AS_CREATE, [group, OWN, 0, 0, 0, 0])?;
+    let space_obj = object::<AddressSpaceKObj>(c, space);
+    let pid = c.env.spaces.owner_of(space_obj).unwrap();
+    let tcb = step(abi::SYS_TASK_CREATE, [space, OWN, 0, 0, 0, 0])?;
+    let ctx = step(abi::SYS_TASK_CTX_CREATE, [tcb, OWN, 128, 0, 0, 0])?;
+    let ch = step(abi::SYS_IPC_CHANNEL_CREATE, [2, 0, 0, 0, 0, 0])?;
+    step(abi::SYS_CAP_MINT_INTO, [space, OWN, ch, OWN, Rights::WRITE.bits() as usize, 0])?;
+    step(abi::SYS_TASK_CTX_REGS, [ctx, OWN, 0x401_000, 0x7fff_f000, 0, 0])?;
+    step(abi::SYS_TASK_START, [ctx, OWN, 0, 0, 0, 0])?;
+    // Смерть: ядро.
+    let tid = crate::task::unpack_task_id(object::<TaskKObj>(c, ctx)).unwrap();
+    drop(c.env.nt.reap_any(&c.env.reg, tid).unwrap());
+    task_manager::ReadyQueueOps::forget_task(&mut *c.env.queue.lock(), tid);
+    let g = c.env.procs.with_process(pid, |p| (p.tasks_dec(), p.group())).unwrap().1.unwrap();
+    c.env.groups.refund(g, TG_QUOTA_WORKERS, 1);
+    let gone = c.env.procs.destroy(pid).unwrap();
+    c.env.groups.refund(g, TG_QUOTA_PROCS, 1);
+    // Записи TCB умершего (kill.rs::retire_dead_tcbs): забытый хендл не
+    // должен держать запись и заряд TCBS вечно.
+    let mut released = c.env.tcbs.release_owned_by(pid);
+    for oid in gone.owned_object_ids::<system_types::kobject::TcbKObj>() {
+        if let Ok(record) = c.env.tcbs.release(oid) {
+            released.push((oid, record));
+        }
+    }
+    for (oid, record) in released {
+        let _object = crate::cap::OBJECT_LOCKS.lock(oid);
+        c.env.procs.remove_owned_everywhere::<system_types::kobject::TcbKObj>(oid);
+        c.env.procs.remove_refs_everywhere(system_types::kobject::TcbKObj::OBJID, oid);
+        if let Some(g) = record.group {
+            c.env.groups.refund(g, TG_QUOTA_TCBS, 1);
+        }
+    }
+    c.env.spaces.release_owned_by(pid);
+    crate::cap::revoke_refs_of_dead_owner(&c.env.procs, AddressSpaceKObj::OBJID, space_obj);
+    for (object_type, _, oid) in gone.refs_snapshot() {
+        c.env.procs.release_source_raw(object_type, oid);
+    }
+    // release_child.
+    step(abi::SYS_CAP_REVOKE, [space, 0, 0, 0, 0, 0])?;
+    step(abi::SYS_CAP_DESTROY_OWNED, [ctx, 0, 0, 0, 0, 0])?;
+    step(abi::SYS_CAP_DESTROY_OWNED, [ch, 0, 0, 0, 0, 0])?;
+    if drop_tcb {
+        // Ядро уже сняло запись TCB со смертью ребёнка (retire_dead_tcbs)
+        // и погасило забытый хендл: поздний destroy сервера — no-op.
+        let e = decode_error(call(c, abi::SYS_CAP_DESTROY_OWNED, [tcb, 0, 0, 0, 0, 0]));
+        if e.is_some() && e != Some(code::CAP_NOT_FOUND) {
+            return Err(e.unwrap());
+        }
+    }
+    Ok(())
+}
+
+fn thousand_launches(drop_tcb: bool) {
+    let mut c = setup_with(8);
+    c.env.tcbs = system_types::tcb::TcbTable::new(1024); // как boot.rs:372
+    c.env.procs.with_process(c.pid, |p| p.set_cap_quota(1 << 16)).unwrap();
+    let g = c.env.root_group;
+    let before = c.env.groups.record_of(g).unwrap().usage;
+    let chans = c.env.channels.live();
+    let queues = c.env.nt.queues_in_use();
+    for i in 0..1100 {
+        if let Err(e) = launch(&c, c.group, drop_tcb) {
+            panic!("запуск {i} отказан: код {e:#x}, usage {:?}", c.env.groups.record_of(g).unwrap().usage);
+        }
+    }
+    assert_eq!(c.env.channels.live(), chans);
+    assert_eq!(c.env.nt.queues_in_use(), queues);
+    assert_eq!(c.env.groups.record_of(g).unwrap().usage, before, "заряды группы [MEM,WORKERS,TCBS,PROCS,CHANNELS,GROUPS,..]");
+}
+
+#[test]
+fn launches_with_the_forgotten_tcb() {
+    thousand_launches(false);
+}
+
+#[test]
+fn launches_with_the_tcb_dropped_after_death() {
+    thousand_launches(true);
+}
+
+#[test]
+fn a_space_that_never_got_a_task_dies_with_its_cap() {
+    let c = setup();
+    // Шов платформы — как kill::retire_idle_process (мок по умолчанию
+    // его не подключает): процесс без задач разбирается при отзыве капа.
+    let sc = c.env.syscall().with_process_teardown(|sc, pid, mut gone, _| {
+        let _ = sc.spaces.release_owned_by(pid);
+        gone.teardown_vm();
+        if let Some(g) = gone.group() {
+            sc.groups.unwrap().refund(g, TG_QUOTA_PROCS, 1);
+        }
+    });
+    let ctx = c.env.ctx(c.task, c.pid);
+    for i in 0..20 {
+        let v = call(&c, abi::SYS_AS_CREATE, [c.group, OWN, 0, 0, 0, 0]);
+        assert_eq!(decode_error(v), None, "AS_CREATE №{i}, PROCS={}", usage(&c, c.env.root_group, TG_QUOTA_PROCS));
+        let mut queue = c.env.queue.lock();
+        sc.cap_revoke(&ctx, &[v, 0, 0, 0, 0, 0], &mut *queue).unwrap();
+    }
+}
+
+#[test]
+fn lowering_a_priority_takes_effect() {
+    let c = setup();
+    let tcb = ok(&c, abi::SYS_TASK_CREATE, [c.aspace, OWN, 0, 0, 0, 0]);
+    let t = ok(&c, abi::SYS_TASK_CTX_CREATE, [tcb, OWN, 100, 0, 0, 0]);
+    ok(&c, abi::SYS_TASK_SET_PRIO, [t, OWN, 130, 0, 0, 0]);
+    let tid = crate::task::unpack_task_id(object::<TaskKObj>(&c, t)).unwrap();
+    let mut got = (0, 0);
+    c.env.reg.update_task(tid, |r| got = (r.prio, r.base_prio)).unwrap();
+    assert_eq!(got, (130, 130), "(эффективный, базовый)");
+}
+
+const HOLE: usize = 1 << 47;
+
+#[test]
+fn a_non_canonical_entry_is_refused_by_ctx_regs() {
+    let c = setup();
+    let tcb = ok(&c, abi::SYS_TASK_CREATE, [c.aspace, OWN, 0, 0, 0, 0]);
+    let t = ok(&c, abi::SYS_TASK_CTX_CREATE, [tcb, OWN, 128, 0, 0, 0]);
+    let v = call(&c, abi::SYS_TASK_CTX_REGS, [t, OWN, HOLE, 0x7fff_f000, 0, 0]);
+    assert_eq!(decode_error(v), Some(code::BAD_ARGUMENT), "entry {HOLE:#x} принят: iretq в CPL0 даст #GP");
+}
+
+#[test]
+fn a_non_canonical_entry_is_refused_by_upcall_register() {
+    let c = setup();
+    let v = call(&c, abi::SYS_IPC_UPCALL_REGISTER, [HOLE, 0xffff_8000_0000_1000, 0, 0, 0, 0]);
+    assert_eq!(decode_error(v), Some(code::BAD_ARGUMENT), "entry {HOLE:#x}, rsp ядра приняты: sysretq даст #GP в CPL0 на этом rsp");
+}
+
+#[test]
+fn a_non_canonical_rip_is_refused_by_resume() {
+    let c = setup();
+    let tcb = ok(&c, abi::SYS_TASK_CREATE, [c.aspace, OWN, 0, 0, 0, 0]);
+    let t = ok(&c, abi::SYS_TASK_CTX_CREATE, [tcb, OWN, 128, 0, 0, 0]);
+    let tid = crate::task::unpack_task_id(object::<TaskKObj>(&c, t)).unwrap();
+    c.env
+        .reg
+        .update_task(tid, |r| r.task.state = system_types::task::TaskState::Faulted { vector: 14, errcode: 0 })
+        .unwrap();
+    let v = call(&c, abi::SYS_TASK_RESUME, [t, OWN, abi::RESUME_SET_RIP, HOLE, 0, 0]);
+    assert_eq!(decode_error(v), Some(code::BAD_ARGUMENT), "rip {HOLE:#x} принят");
+}
+
+#[test]
+fn revoke_of_a_tcb_returns_its_charge() {
+    let c = setup();
+    let tcb = ok(&c, abi::SYS_TASK_CREATE, [c.aspace, OWN, 0, 0, 0, 0]);
+    ok(&c, abi::SYS_CAP_REVOKE, [tcb, 0, 0, 0, 0, 0]);
+    assert_eq!(usage(&c, c.env.root_group, TG_QUOTA_TCBS), 0, "заряд TCBS остался после CAP_REVOKE");
+}
+
+fn sync_send<T: Sync>(_: &T) {}
+
+/// Сервер кладёт последний ответ и канал закрывается; получатель обязан
+/// дочитать остаток (контракт graceful close), а не увидеть Closed.
+#[test]
+fn a_message_sent_before_close_is_never_lost() {
+    let c = setup_with(8);
+    sync_send(&c.env);
+    let uc = Uc::default();
+    let peer = (c.env.spawn_running(c.pid, 10), c.pid);
+    let mut lost = 0;
+    let mut seen = None;
+    for _ in 0..100_000 {
+        let ch = ok(&c, abi::SYS_IPC_CHANNEL_CREATE, [2, 0, 0, 0, 0, 0]);
+        let gate = std::sync::Barrier::new(2);
+        let got = std::thread::scope(|s| {
+            s.spawn(|| {
+                gate.wait();
+                assert_eq!(call_as(&c, &uc, peer, abi::SYS_IPC_TRY_SEND, [ch, OWN, 7, 0, 0, 0]), 0);
+                call_as(&c, &uc, peer, abi::SYS_IPC_CHANNEL_CLOSE, [ch, OWN, 0, 0, 0, 0]);
+            });
+            gate.wait();
+            loop {
+                let v = call_as(&c, &uc, (c.task, c.pid), abi::SYS_IPC_TRY_RECV, [ch, OWN, 0, 0, 0, 0]);
+                if decode_error(v) != Some(code::IPC_WOULD_BLOCK) {
+                    break v;
+                }
+            }
+        });
+        lost += usize::from(got != 7);
+        seen = decode_error(got);
+        ok(&c, abi::SYS_CAP_REVOKE, [ch, 0, 0, 0, 0, 0]);
+        if lost != 0 {
+            break;
+        }
+    }
+    assert_eq!(lost, 0, "сообщение осталось в кольце, код получателя {seen:?} (IPC_CLOSED={})", code::IPC_CLOSED);
+}
+
+/// Приёмник без буфера капов против CAP_REVOKE канала: кап в полёте обязан
+/// быть списан с владельца ровно один раз.
+#[test]
+fn push_back_against_revoke_releases_the_carried_cap() {
+    let c = setup_with(8);
+    let uc = Uc::default();
+    let peer = (c.env.spawn_running(c.pid, 10), c.pid);
+    let s = ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
+    let refs = || {
+        c.env
+            .procs
+            .with_process_ref(c.pid, |p| p.owned_cap(CapId::<SyncKObj>::new(cap_handle_index(s))).unwrap().reference_count())
+            .unwrap()
+    };
+    for i in 0..100_000 {
+        let ch = ok(&c, abi::SYS_IPC_CHANNEL_CREATE, [2, 0, 0, 0, 0, 0]);
+        ok(&c, abi::SYS_IPC_TRY_SEND, [ch, OWN, 7, s, OWN, abi::IPC_CAP_COPY]);
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                gate.wait();
+                while decode_error(call_as(&c, &uc, peer, abi::SYS_IPC_TRY_RECV, [ch, OWN, 0, 0, 0, 0]))
+                    == Some(code::IPC_HAS_CAPS)
+                {}
+            });
+            gate.wait();
+            call_as(&c, &uc, (c.task, c.pid), abi::SYS_CAP_REVOKE, [ch, 0, 0, 0, 0, 0]);
+        });
+        assert_eq!(refs(), 1, "итерация {i}: ссылка в полёте потеряна без декремента");
+    }
 }

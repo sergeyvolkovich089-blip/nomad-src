@@ -637,17 +637,38 @@ impl<'a, A: Arch> Syscall<'a, A> {
         err: IpcError,
     ) -> Result<HandlerOutcome, SysError> {
         let _ = ctx;
-        let pushed = self
-            .channels
-            .with_channel(object_id, |ch| ch.try_push(*msg).is_ok())?;
-        if !pushed {
+        let mut decrement = |msg: &mut Message| {
             for slot in msg.caps.iter_mut() {
                 if let Some((object_type, reference)) = slot.take() {
                     self.procs.decrement_source_raw(object_type, reference.object_id());
                 }
             }
+        };
+        // push_back_guarded, не try_push: возврат в кольцо гонится с
+        // ревокацией (дренаж мог уже пройти) — учёт капов как у отправки.
+        match self.channels.with_channel(object_id, |ch| ch.push_back_guarded(*msg)) {
+            Ok(PushOutcome::Pushed) => Err(SysError::Ipc(err)),
+            Ok(PushOutcome::Revoked { own_returned, mut residue }) => {
+                if own_returned {
+                    decrement(msg);
+                }
+                for m in &mut residue {
+                    decrement(m);
+                }
+                Err(SysError::Ipc(err))
+            }
+            // Кольцо полно / канал закрыт до попытки: сообщение не в
+            // кольце, дренаж его не видел — капы списать здесь.
+            Ok(_) => {
+                decrement(msg);
+                Err(SysError::Ipc(err))
+            }
+            // Канал уже снят: сообщение вынуто нами до дренажа — списать.
+            Err(e) => {
+                decrement(msg);
+                Err(SysError::Channel(e))
+            }
         }
-        Err(SysError::Ipc(err))
     }
 
     /// PI приёма (шаг 24): буст приёмника до приоритета лучшего из
