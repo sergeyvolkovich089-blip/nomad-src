@@ -87,6 +87,8 @@ mod tests_step24;
 
 #[cfg(test)]
 mod tests_step25;
+#[cfg(test)]
+mod tests_mem_audit;
 
 #[cfg(test)]
 mod test_alloc_hooks;

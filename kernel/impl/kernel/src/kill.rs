@@ -415,11 +415,20 @@ fn finish_process_teardown<A: Arch>(
     // держателю капа). release выше уже опустошил
     // записи из (а), поэтому release_owned_by вернёт
     // только «беспризорные» — дублей в списке нет.
-    let mut dead_as = gone.owned_object_ids::<AddressSpaceKObj>();
+    // Правка 2026-12-19 (аудит): owned-кап умершего может именовать ЧУЖОЙ
+    // AS (загрузчик держит кап ребёнка). Запись и память такого пространства
+    // принадлежат живому владельцу: кап умирает с держателем, а запись,
+    // реестр отображений и ссылки не трогаются — иначе смерть загрузчика
+    // освобождает кадры, которые отображает живой ребёнок.
+    let mut dead_as = alloc::vec::Vec::new();
     if let Some(spaces) = crate::boot::SPACES.get() {
-        for oid in dead_as.iter() {
-            // Повторное снятие/чужой oid — молча.
-            let _ = spaces.release(*oid);
+        for oid in gone.owned_object_ids::<AddressSpaceKObj>() {
+            if spaces.owner_of(oid) != Some(owner) {
+                continue;
+            }
+            // Повторное снятие — молча.
+            let _ = spaces.release(oid);
+            dead_as.push(oid);
         }
         let orphaned = spaces.release_owned_by(owner);
         if !orphaned.is_empty() {
