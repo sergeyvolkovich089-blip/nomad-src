@@ -696,16 +696,13 @@ fn release_dead_refs<A, P>(
     P: Arch,
 {
     let channels = crate::boot::CHANNELS.get();
-    for (_, _, object_id) in gone.refs_snapshot() {
+    for (object_type, _, object_id) in gone.refs_snapshot() {
         match channels {
             Some(channels) => {
-                let _ = system_impl::retire::release_ref(procs, reg, nt, channels, object_id, cpu, queue);
+                let _ = system_impl::retire::release_ref(procs, reg, nt, channels, object_type, object_id, cpu, queue);
             }
             None => {
-                let _ = procs.release_source_raw(
-                    system_types::task::cap_handle_type(object_id),
-                    object_id,
-                );
+                let _ = procs.release_source_raw(object_type, object_id);
             }
         }
     }

@@ -477,7 +477,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 reference,
             }
         };
-        match msg.push_cap(reference) {
+        match msg.push_cap(object_type, reference) {
             Ok(()) => Ok((msg, Some(undo))),
             Err(reference) => {
                 let undo = match undo {
@@ -570,10 +570,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
             let mut handles = Vec::with_capacity(n);
             let mut taken: Vec<(usize, usize)> = Vec::with_capacity(n);
             for slot in msg.caps.iter_mut() {
-                let Some(reference) = slot.take() else {
+                let Some((object_type, reference)) = slot.take() else {
                     continue;
                 };
-                let object_type = cap_handle_type(reference.object_id());
                 match p.insert_ref_raw(object_type, reference) {
                     Ok(index) => {
                         handles.push(system_types::capability::encode_object_id(
@@ -585,7 +584,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                         // Квота таблицы refs исчерпана — откат вставки.
                         for (t, i) in taken.drain(..) {
                             if let Some(r) = p.take_ref_raw(t, i) {
-                                let _ = msg.push_cap(r);
+                                let _ = msg.push_cap(t, r);
                             }
                         }
                         return Err(SysError::Cap(CapError::Limit));
@@ -601,7 +600,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 // Копия в юзера не удалась: откат вставки (выше — симметрия).
                 for (t, i) in taken {
                     if let Some(r) = p.take_ref_raw(t, i) {
-                        let _ = msg.push_cap(r);
+                        let _ = msg.push_cap(t, r);
                     }
                 }
                 return Err(SysError::Map(e));
@@ -632,11 +631,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
             .with_channel(object_id, |ch| ch.try_push(*msg).is_ok())?;
         if !pushed {
             for slot in msg.caps.iter_mut() {
-                if let Some(reference) = slot.take() {
-                    self.procs.decrement_source_raw(
-                        cap_handle_type(reference.object_id()),
-                        reference.object_id(),
-                    );
+                if let Some((object_type, reference)) = slot.take() {
+                    self.procs.decrement_source_raw(object_type, reference.object_id());
                 }
             }
         }
@@ -787,11 +783,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
     fn decrement_message_caps(&self, msgs: &[Message]) {
         for msg in msgs {
             for slot in msg.caps {
-                if let Some(reference) = slot {
-                    self.procs.decrement_source_raw(
-                        cap_handle_type(reference.object_id()),
-                        reference.object_id(),
-                    );
+                if let Some((object_type, reference)) = slot {
+                    self.procs.decrement_source_raw(object_type, reference.object_id());
                 }
             }
         }
@@ -1088,12 +1081,13 @@ mod tests {
             .unwrap()
             .unwrap();
         let gone = c.env.procs.destroy(server).unwrap();
-        for (_, _, object_id) in gone.refs_snapshot() {
+        for (object_type, _, object_id) in gone.refs_snapshot() {
             assert!(crate::retire::release_ref(
                 &c.env.procs,
                 &c.env.reg,
                 &c.env.nt,
                 &c.env.channels,
+                object_type,
                 object_id,
                 c.env.me,
                 &mut *c.env.queue.lock(),

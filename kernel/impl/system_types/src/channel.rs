@@ -69,9 +69,11 @@ pub const IPC_MAX_MSG_CAPS: usize = 4;
 pub struct Message {
     pub value: usize,
     pub badge: u64,
-    /// Капы в полёте: `None` — слот пуст. Порядок сохраняется
+    /// Капы в полёте: `None` — слот пуст; иначе (тип объекта, ссылка).
+    /// Тип едет с отправителя: object id задачи — сырой ключ слотмапы,
+    /// тип из него не декодируется (аудит 2026-12-19). Порядок сохраняется
     /// (получатель забирает хендлы в порядке отправки).
-    pub caps: [Option<CapabilityReference>; IPC_MAX_MSG_CAPS],
+    pub caps: [Option<(usize, CapabilityReference)>; IPC_MAX_MSG_CAPS],
 }
 
 impl Message {
@@ -91,11 +93,15 @@ impl Message {
 
     /// Поставить кап в первый свободный слот; `Err(reference)` — все
     /// слоты заняты (отправитель обязан вернуть кап в таблицу/списать).
-    pub fn push_cap(&mut self, reference: CapabilityReference) -> Result<(), CapabilityReference> {
+    pub fn push_cap(
+        &mut self,
+        object_type: usize,
+        reference: CapabilityReference,
+    ) -> Result<(), CapabilityReference> {
         let slot = self.caps.iter_mut().find(|c| c.is_none());
         match slot {
             Some(s) => {
-                *s = Some(reference);
+                *s = Some((object_type, reference));
                 Ok(())
             }
             None => Err(reference),

@@ -31,7 +31,7 @@ use system_types::capability::KernelObjectIndex;
 use system_types::channel::{ChannelError, ChannelTable};
 use system_types::kobject::ChannelKObj;
 use system_types::process_table::ProcessTable;
-use system_types::task::{cap_handle_type, WaitQueueId};
+use system_types::task::WaitQueueId;
 use system_types::traits::arch::Arch;
 use system_types::traits::irq::CpuId;
 use task_manager::notification::NotificationTable;
@@ -112,8 +112,8 @@ pub fn retire_channel<A: Arch, P: Arch>(
         ..Retired::default()
     };
     for msg in chan.revoke() {
-        for reference in msg.caps.into_iter().flatten() {
-            release_ref(procs, reg, nt, channels, reference.object_id(), cpu, queue);
+        for (object_type, reference) in msg.caps.into_iter().flatten() {
+            release_ref(procs, reg, nt, channels, object_type, reference.object_id(), cpu, queue);
         }
         out.drained += 1;
     }
@@ -134,11 +134,12 @@ pub fn release_ref<A: Arch, P: Arch>(
     reg: &TaskRegistry<A>,
     nt: &NotificationTable<A>,
     channels: &ChannelTable,
+    object_type: usize,
     object_id: usize,
     cpu: CpuId,
     queue: &mut impl ReadyQueueOps,
 ) -> bool {
-    let left = procs.release_source_raw(cap_handle_type(object_id), object_id);
+    let left = procs.release_source_raw(object_type, object_id);
     if left == Some(1) {
         close_if_orphaned(reg, nt, channels, object_id, cpu, queue);
     }
