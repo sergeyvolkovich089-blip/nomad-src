@@ -3,12 +3,14 @@
 //! card's whole configuration, a bounded queue, the revision rechecks,
 //! rollback, and the buffer release that waits for the switch.
 //!
-//! The card's own judgement sits behind [`Backend`]: it says whether a
-//! whole configuration is possible (shared bandwidth, routes) and
-//! programs it. This module never touches a register.
+//! The card sits behind [`Backend`]: it says whether a whole
+//! configuration is possible (shared bandwidth, routes), programs it
+//! and shows the buffers. This module never touches a register.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use displayabi::Rect;
 
 /// One mode an output publishes. The id is valid for one topology
 /// revision.
@@ -43,6 +45,16 @@ pub struct Topology {
 impl Topology {
     fn output(&self, id: u32) -> Option<&Output> {
         self.outputs.iter().find(|o| o.id == id)
+    }
+
+    /// The mode of an output by its id.
+    pub fn mode(&self, output: u32, mode: u32) -> Option<ModeInfo> {
+        self.output(output)?.modes.iter().find(|m| m.id == mode).copied()
+    }
+
+    /// The first connected output and its preferred (first) mode.
+    pub fn default_route(&self) -> Option<(u32, ModeInfo)> {
+        self.outputs.iter().filter(|o| o.connected).find_map(|o| Some((o.id, *o.modes.first()?)))
     }
 }
 
@@ -96,14 +108,101 @@ pub enum ApplyError {
     Unrecoverable,
 }
 
-/// The card, as far as this module needs it.
+/// A server buffer as a backend sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub id: u32,
+    /// The server's own linear view.
+    pub va: u64,
+    pub width: u32,
+    pub height: u32,
+    /// The layout the client got (pitch in pixels, pieces).
+    pub layout: displayabi::Layout,
+    pub format: u64,
+}
+
+/// Why a buffer did not reach the output or the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowError {
+    /// The card is sound and shows what it showed before.
+    Refused,
+    /// The card is out of memory for another buffer.
+    NoMemory,
+    /// The card stopped answering.
+    Lost,
+}
+
+/// How a backend shows pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Traits {
+    /// PRESENT copies into a fixed framebuffer (the GOP): no buffer is
+    /// ever on the scanout itself, and one smaller than the mode is fine.
+    pub copies: bool,
+    /// The buffer is free for the next frame when PRESENT returns.
+    pub sync: bool,
+}
+
+/// The card: its outputs and the way pixels get there. Every call
+/// returns when the card has done the work.
 pub trait Backend {
+    /// The snapshot of the last [`Backend::refresh`].
     fn topology(&self) -> &Topology;
+    /// Looks at the monitors again.
+    fn refresh(&mut self) -> Result<(), ShowError> {
+        Ok(())
+    }
+    fn traits(&self) -> Traits;
+    /// The formats the card shows, the preferred one first.
+    fn formats(&self) -> &[u64];
     /// Whether the whole configuration is possible. Leaves the card as
     /// it is.
     fn check(&mut self, active: &[Active]) -> Result<(), Refusal>;
-    /// Programs the configuration.
+    /// Programs the configuration and shows its buffers. Every one of
+    /// them was attached before.
     fn apply(&mut self, active: &[Active]) -> Result<(), ApplyError>;
+    /// Gives the card access to a buffer. `piece` mints the reference to
+    /// the piece with that index (`None`: the kernel refused).
+    fn attach(&mut self, _image: &Image, _piece: &mut dyn FnMut(usize) -> Option<u64>) -> Result<(), ShowError> {
+        Ok(())
+    }
+    /// Ends that access. After `Ok` the card cannot reach the memory.
+    fn detach(&mut self, _id: u32) -> Result<(), ShowError> {
+        Ok(())
+    }
+    /// Shows `rect` of the image on a lit output. The caller keeps the
+    /// rectangle inside both the image and the mode.
+    fn present(&mut self, output: u32, image: &Image, rect: Rect) -> Result<(), ShowError>;
+}
+
+/// The composition root picks the card at run time.
+impl Backend for Box<dyn Backend> {
+    fn topology(&self) -> &Topology {
+        (**self).topology()
+    }
+    fn refresh(&mut self) -> Result<(), ShowError> {
+        (**self).refresh()
+    }
+    fn traits(&self) -> Traits {
+        (**self).traits()
+    }
+    fn formats(&self) -> &[u64] {
+        (**self).formats()
+    }
+    fn check(&mut self, active: &[Active]) -> Result<(), Refusal> {
+        (**self).check(active)
+    }
+    fn apply(&mut self, active: &[Active]) -> Result<(), ApplyError> {
+        (**self).apply(active)
+    }
+    fn attach(&mut self, image: &Image, piece: &mut dyn FnMut(usize) -> Option<u64>) -> Result<(), ShowError> {
+        (**self).attach(image, piece)
+    }
+    fn detach(&mut self, id: u32) -> Result<(), ShowError> {
+        (**self).detach(id)
+    }
+    fn present(&mut self, output: u32, image: &Image, rect: Rect) -> Result<(), ShowError> {
+        (**self).present(output, image, rect)
+    }
 }
 
 /// What the server knows about buffers.
@@ -140,6 +239,9 @@ pub struct Modeset<B: Backend> {
     /// The configuration revision (bumped by every committed change).
     pub config: u32,
     live: Vec<Active>,
+    /// The modes of `live`, entry by entry: a hot-plug may take a mode
+    /// off the list while the output still runs in it.
+    lit: Vec<ModeInfo>,
     queue: VecDeque<Pending>,
     next_op: u64,
     lost: bool,
@@ -147,7 +249,7 @@ pub struct Modeset<B: Backend> {
 
 impl<B: Backend> Modeset<B> {
     pub fn new(backend: B) -> Self {
-        Modeset { backend, config: 1, live: Vec::new(), queue: VecDeque::new(), next_op: 1, lost: false }
+        Modeset { backend, config: 1, live: Vec::new(), lit: Vec::new(), queue: VecDeque::new(), next_op: 1, lost: false }
     }
 
     /// What the card shows now.
@@ -213,30 +315,34 @@ impl<B: Backend> Modeset<B> {
     /// re-checks, then programs. `None` when the queue is empty.
     pub fn step(&mut self, buffers: &dyn Buffers) -> Option<Event> {
         let Pending { op, owner, tx } = self.queue.pop_front()?;
-        let failed = |why| Some(Event::CommitFailed { op, why });
-        if let Err(why) = self.validate(owner, &tx, buffers) {
-            return failed(why);
-        }
-        if let Err(why) = self.backend.check(&tx.active) {
-            return failed(why);
-        }
-        match self.backend.apply(&tx.active) {
+        let old: Vec<u32> = self.live.iter().map(|a| a.buffer).collect();
+        match self.switch(owner, tx, buffers) {
             Ok(()) => {
-                let old = core::mem::replace(&mut self.live, tx.active);
                 self.config += 1;
-                let released = old
-                    .iter()
-                    .map(|a| a.buffer)
-                    .filter(|id| !self.live.iter().any(|n| n.buffer == *id))
-                    .collect();
+                let released = old.into_iter().filter(|&id| !self.on_scanout(id)).collect();
                 Some(Event::CommitDone { op, config: self.config, released })
             }
-            Err(ApplyError::Untouched | ApplyError::RolledBack) => failed(Refusal::Resources),
+            Err(Refusal::Lost) => Some(Event::DeviceLost { op }),
+            Err(why) => Some(Event::CommitFailed { op, why }),
+        }
+    }
+
+    /// Checks a configuration against the state as it is now and
+    /// programs it.
+    fn switch(&mut self, owner: u64, tx: Transaction, buffers: &dyn Buffers) -> Result<(), Refusal> {
+        self.validate(owner, &tx, buffers)?;
+        self.backend.check(&tx.active)?;
+        let topo = self.backend.topology();
+        let lit: Vec<ModeInfo> = tx.active.iter().filter_map(|a| topo.mode(a.output, a.mode)).collect();
+        match self.backend.apply(&tx.active) {
+            Ok(()) => {
+                (self.live, self.lit) = (tx.active, lit);
+                Ok(())
+            }
+            Err(ApplyError::Untouched | ApplyError::RolledBack) => Err(Refusal::Resources),
             Err(ApplyError::Unrecoverable) => {
-                self.lost = true;
-                self.live.clear();
-                self.queue.clear();
-                Some(Event::DeviceLost { op })
+                self.give_up();
+                Err(Refusal::Lost)
             }
         }
     }
@@ -245,46 +351,89 @@ impl<B: Backend> Modeset<B> {
     pub fn is_lost(&self) -> bool {
         self.lost
     }
-}
 
-/// A card's modeset as the server holds it: object-safe, so `Display`
-/// does not carry the backend's type.
-pub trait Card {
-    fn topology(&self) -> &Topology;
-    fn config(&self) -> u32;
-    fn is_lost(&self) -> bool;
-    fn on_scanout(&self, id: u32) -> bool;
-    /// What the card shows now.
-    fn live(&self) -> &[Active];
-    fn test(&mut self, owner: u64, tx: &Transaction, buffers: &dyn Buffers) -> Result<(), Refusal>;
-    fn commit(&mut self, owner: u64, tx: Transaction, buffers: &dyn Buffers) -> Result<u64, Refusal>;
-    fn step(&mut self, buffers: &dyn Buffers) -> Option<Event>;
-}
+    /// Gives the device up: it shows nothing and takes nothing more.
+    pub fn give_up(&mut self) {
+        self.lost = true;
+        self.live.clear();
+        self.lit.clear();
+        self.queue.clear();
+    }
 
-impl<B: Backend> Card for Modeset<B> {
-    fn topology(&self) -> &Topology {
-        self.backend.topology()
+    /// Looks at the monitors again.
+    pub fn refresh(&mut self) {
+        if !self.lost && self.backend.refresh() == Err(ShowError::Lost) {
+            self.give_up();
+        }
     }
-    fn config(&self) -> u32 {
-        self.config
+
+    /// The output PRESENT means, with its mode: the first lit one, or
+    /// the default route of a dark card.
+    pub fn primary(&self) -> Option<(u32, ModeInfo)> {
+        match self.live.first() {
+            Some(a) => self.lit_mode(a.output).map(|m| (a.output, m)),
+            None => self.backend.topology().default_route(),
+        }
     }
-    fn is_lost(&self) -> bool {
-        Modeset::is_lost(self)
+
+    /// The mode a lit output runs in.
+    pub fn lit_mode(&self, output: u32) -> Option<ModeInfo> {
+        let at = self.live.iter().position(|a| a.output == output)?;
+        self.lit.get(at).copied()
     }
-    fn on_scanout(&self, id: u32) -> bool {
-        Modeset::on_scanout(self, id)
+
+    /// Lights the default route of a dark card with `buffer`, for a
+    /// client that presents without a commit. The revision stays: the
+    /// client drew for this very mode.
+    pub fn light_default(&mut self, owner: u64, buffer: u32, buffers: &dyn Buffers) -> Result<(), Refusal> {
+        let topo = self.backend.topology();
+        let (output, mode) = topo.default_route().ok_or(Refusal::Disconnected)?;
+        let tx = Transaction {
+            generation: topo.generation,
+            topology: topo.revision,
+            config: self.config,
+            active: alloc::vec![Active { output, mode: mode.id, buffer }],
+        };
+        self.switch(owner, tx, buffers)
     }
-    fn live(&self) -> &[Active] {
-        Modeset::live(self)
+
+    /// A buffer replaced another one on a lit output (a page flip).
+    pub fn flipped(&mut self, output: u32, buffer: u32) {
+        if let Some(a) = self.live.iter_mut().find(|a| a.output == output) {
+            a.buffer = buffer;
+        }
     }
-    fn test(&mut self, owner: u64, tx: &Transaction, buffers: &dyn Buffers) -> Result<(), Refusal> {
-        Modeset::test(self, owner, tx, buffers)
-    }
-    fn commit(&mut self, owner: u64, tx: Transaction, buffers: &dyn Buffers) -> Result<u64, Refusal> {
-        Modeset::commit(self, owner, tx, buffers)
-    }
-    fn step(&mut self, buffers: &dyn Buffers) -> Option<Event> {
-        Modeset::step(self, buffers)
+
+    /// Takes every buffer `gone` names off the outputs: its owner left.
+    /// The outputs go dark, the others keep their picture.
+    pub fn retire(&mut self, gone: &dyn Fn(u32) -> bool) {
+        if self.lost || !self.live.iter().any(|a| gone(a.buffer)) {
+            return;
+        }
+        let (mut live, mut lit) = (Vec::new(), Vec::new());
+        for (a, m) in self.live.iter().zip(&self.lit).filter(|(a, _)| !gone(a.buffer)) {
+            live.push(*a);
+            lit.push(*m);
+        }
+        // A monitor unplugged meanwhile can spoil the remaining set;
+        // all dark is always possible on a sound card.
+        let applied = self.backend.apply(&live).or_else(|why| match why {
+            ApplyError::Unrecoverable => Err(why),
+            _ => {
+                live.clear();
+                lit.clear();
+                self.backend.apply(&[])
+            }
+        });
+        match applied {
+            Ok(()) => {
+                (self.live, self.lit) = (live, lit);
+                self.config += 1;
+            }
+            // Without the switch nobody can tell when the card stops
+            // reading the buffer.
+            Err(_) => self.give_up(),
+        }
     }
 }
 
@@ -322,6 +471,15 @@ mod tests {
     impl Backend for Card {
         fn topology(&self) -> &Topology {
             &self.topo
+        }
+        fn traits(&self) -> Traits {
+            Traits { copies: false, sync: true }
+        }
+        fn formats(&self) -> &[u64] {
+            &[displayabi::DISPLAY_FORMAT_XRGB8888]
+        }
+        fn present(&mut self, _: u32, _: &Image, _: Rect) -> Result<(), ShowError> {
+            Ok(())
         }
         fn check(&mut self, active: &[Active]) -> Result<(), Refusal> {
             let px: u64 = active

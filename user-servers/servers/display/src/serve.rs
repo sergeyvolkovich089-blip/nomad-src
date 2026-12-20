@@ -1,15 +1,16 @@
 //! The display state as a [`nomad::server::Handler`]: one request in,
 //! one reply out; a gone identity frees its buffers.
 
-use crate::core::{Display, Memory, Scanout};
+use crate::core::{Display, Memory};
+use crate::modeset::Backend;
 use displayabi::VOID_CAP;
 use nomad::server::{Handler, Reply};
 
-pub struct DisplayHandler<'a, M: Memory, S: Scanout> {
-    pub display: &'a mut Display<M, S>,
+pub struct DisplayHandler<'a, M: Memory, B: Backend> {
+    pub display: &'a mut Display<M, B>,
 }
 
-impl<M: Memory, S: Scanout> Handler for DisplayHandler<'_, M, S> {
+impl<M: Memory, B: Backend> Handler for DisplayHandler<'_, M, B> {
     fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Reply {
         let answer = self.display.serve(badge, data, caps);
         if answer.caps == [VOID_CAP; 4] {
@@ -47,8 +48,8 @@ impl<M: Memory, S: Scanout> Handler for DisplayHandler<'_, M, S> {
 
 /// The run loop over the tranche's doorbell and self-AS. Returns the
 /// loop's error word as the exit code. **Runs only on the nomad target.**
-pub fn run<M: Memory, S: Scanout>(
-    display: &mut Display<M, S>,
+pub fn run<M: Memory, B: Backend>(
+    display: &mut Display<M, B>,
     doorbell: nomad::cap::CapHandle,
     as_cap: nomad::cap::CapHandle,
 ) -> u32 {

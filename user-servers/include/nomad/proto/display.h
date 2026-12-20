@@ -48,6 +48,16 @@
  * configuration names every output that stays on: an output left out
  * is switched off. A buffer shown by the configuration cannot be
  * destroyed (E_BUSY) until a later commit moves the output away.
+ *
+ * **v3 (2026-12-20): hardware outputs** (DISPLAY.md §12). With
+ * FEATURE_HARDWARE a video card's driver shows the buffers and PRESENT
+ * is a page flip: the presented buffer is the one on the output, so
+ * it answers E_BUSY to BUF_DESTROY until another one replaces it.
+ * PRESENT shows on the first lit output, PRESENT_OUTPUT on any. While
+ * nothing is lit, PRESENT lights the first connected output in its
+ * preferred mode, and the configuration revision stays. When the
+ * owner of a shown buffer goes, its outputs go dark and the revision
+ * moves on.
  */
 #ifndef NOMAD_PROTO_DISPLAY_H
 #define NOMAD_PROTO_DISPLAY_H
@@ -58,7 +68,7 @@
 extern "C" {
 #endif
 
-#define NM_DISPLAY_VERSION UINT64_C(2)
+#define NM_DISPLAY_VERSION UINT64_C(3)
 /*
  * The brand of an ordinary client's service cap.
  */
@@ -111,6 +121,11 @@ extern "C" {
  * The caller holds the master role.
  */
 #define NM_DISPLAY_FEATURE_MASTER UINT64_C(0x2)
+/*
+ * A video card's driver shows the buffers (modes, several outputs,
+ * page flips), not a copy into the boot framebuffer.
+ */
+#define NM_DISPLAY_FEATURE_HARDWARE UINT64_C(0x4)
 /*
  * ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
  */
@@ -167,6 +182,11 @@ extern "C" {
  * The backend cannot do this (a format other than the output's).
  */
 #define NM_DISPLAY_E_NOT_SUPPORTED UINT64_C(9)
+/*
+ * The video card stopped answering. Its outputs are unusable until
+ * the server restarts.
+ */
+#define NM_DISPLAY_E_DEVICE_LOST UINT64_C(10)
 
 /* Opcodes: stable, never renumbered. */
 /*
@@ -215,6 +235,10 @@ extern "C" {
  * configuration revision; on OP_FAILED the refusal (a STATUS word).
  */
 #define NM_DISPLAY_OP_ATOMIC_STATUS UINT64_C(10)
+/*
+ * PRESENT on a chosen output (master only). The output must be lit.
+ */
+#define NM_DISPLAY_OP_PRESENT_OUTPUT UINT64_C(11)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_display_known_opcode(uint64_t opcode) {
@@ -229,6 +253,7 @@ static inline bool nm_display_known_opcode(uint64_t opcode) {
     case NM_DISPLAY_OP_ATOMIC_TEST:
     case NM_DISPLAY_OP_ATOMIC_COMMIT:
     case NM_DISPLAY_OP_ATOMIC_STATUS:
+    case NM_DISPLAY_OP_PRESENT_OUTPUT:
         return true;
     default:
         return false;
@@ -960,6 +985,69 @@ static inline void nm_display_atomic_status_reply_decode(struct nm_display_atomi
     m->status = data[1];
     m->state = data[2];
     m->detail = data[3];
+    (void)caps;
+}
+
+/*
+ * PRESENT on a chosen output (master only). The output must be lit.
+ */
+struct nm_display_present_output_request {
+    uint64_t tag;
+    /*
+     * `buffer | config_revision << 32`.
+     */
+    uint64_t target;
+    /*
+     * `x | y << 14 | w << 28 | h << 42 | output << 56`: the damaged
+     * rectangle (zero: the whole buffer) and the output id.
+     */
+    uint64_t place;
+};
+
+static inline void nm_display_present_output_request_encode(const struct nm_display_present_output_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_PRESENT_OUTPUT;
+    data[1] = m->tag;
+    data[2] = m->target;
+    data[3] = m->place;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_present_output_request_decode(struct nm_display_present_output_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_PRESENT_OUTPUT) return false;
+    m->tag = data[1];
+    m->target = data[2];
+    m->place = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_present_output_reply {
+    uint64_t tag;
+    uint64_t status;
+    /*
+     * The server's present sequence number after this one.
+     */
+    uint64_t sequence;
+};
+
+static inline void nm_display_present_output_reply_encode(const struct nm_display_present_output_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->sequence;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_present_output_reply_decode(struct nm_display_present_output_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->sequence = data[2];
     (void)caps;
 }
 

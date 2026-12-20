@@ -113,6 +113,11 @@ def run_qemu(args, build_dir, machine):
                     "-device", f"usb-storage,id=stick,drive=usb,bus=xhci.0{hub_port(4)}"]
     if args.rng:
         command += ["-device", "virtio-rng-pci,iommu_platform=on,disable-legacy=on,addr=06.0"]
+    if args.gpu:
+        # virtio-vga keeps a VGA framebuffer for the firmware's GOP and
+        # leaves it at the driver's first SET_SCANOUT.
+        command += ["-vga", "none", "-device",
+                    f"virtio-vga,iommu_platform=on,disable-legacy=on,max_outputs={args.gpu},addr=09.0"]
     if args.hotplug:
         # A free slot: echo 'device_add virtio-rng-pci,bus=hp0,id=d,...' | nc -U <monitor>.
         command += ["-device", "pcie-root-port,id=hp0,chassis=1,addr=07.0"]
@@ -174,6 +179,8 @@ def main():
     launch.add_argument("--usb-disk", type=Path, help="подключить RAW-образ как USB-накопитель")
     launch.add_argument("--usb-write", action="store_true", help="писать в --usb-disk по-настоящему (без snapshot)")
     launch.add_argument("--rng", action="store_true", help="подключить virtio-rng-pci (IOMMU)")
+    launch.add_argument("--gpu", type=positive_int, choices=range(1, 9), nargs="?", const=1, metavar="N",
+                        help="virtio-vga вместо обычной VGA, N выходов (драйвер drv-virtio-gpu)")
     launch.add_argument("--usb-hub", type=positive_int, choices=range(1, 6), metavar="N",
                         help="USB-накопитель и клавиатура за цепочкой из N хабов (1–5, хабы USB 1.1)")
     launch.add_argument("--usb-kbd", action="store_true", help="USB-клавиатура на xHCI (sendkey в мониторе)")

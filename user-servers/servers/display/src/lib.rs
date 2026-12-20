@@ -5,8 +5,10 @@
 //! framebuffer to itself.
 //!
 //! * [`core`] — the state machine behind the [`core::Memory`] and
-//!   [`core::Scanout`] seams (host-tested).
-//! * [`gop`] — the boot-framebuffer backend.
+//!   [`modeset::Backend`] seams (host-tested).
+//! * [`modeset`] — one card's configuration and its transactions.
+//! * [`gop`] — the boot framebuffer as a card.
+//! * [`remote`] — a video card behind its driver's private protocol.
 //! * [`serve`] — the [`nomad::server::Handler`] over the core.
 
 #![cfg_attr(not(test), no_std)]
@@ -16,6 +18,7 @@ extern crate alloc;
 pub mod core;
 pub mod gop;
 pub mod modeset;
+pub mod remote;
 pub mod serve;
 
 #[cfg(test)]

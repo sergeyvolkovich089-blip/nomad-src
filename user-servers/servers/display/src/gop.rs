@@ -7,8 +7,7 @@
 //! client may draw into the buffer again at once. There is no idle
 //! timer: an output that nobody presents to costs nothing.
 
-use crate::core::{Mode, Scanout};
-use crate::modeset::{Active, ApplyError, Backend, ModeInfo, Output, Refusal, Topology};
+use crate::modeset::{Active, ApplyError, Backend, Image, ModeInfo, Output, Refusal, ShowError, Topology, Traits};
 use alloc::vec;
 use displayabi::{Rect, BYTES_PER_PIXEL};
 
@@ -49,17 +48,19 @@ impl Geometry {
 pub const GOP_OUTPUT: u32 = 1;
 pub const GOP_MODE: u32 = 1;
 
-/// The GOP card's modeset face: one connected output, one fixed mode
-/// (the firmware's), no hot-plug. A configuration is valid when it is
-/// empty or names that output in that mode; the scanout itself never
-/// changes, so programming it cannot fail. (Showing the committed
-/// buffer is the server's copy, not the card's.)
-pub struct GopCard {
+/// The GOP as a card: one connected output, one fixed mode (the
+/// firmware's), no hot-plug. A configuration is valid when it is empty
+/// or names that output in that mode. The scanout itself never changes,
+/// so programming it cannot fail, and a buffer is shown by copying it
+/// into the framebuffer (mapped write-combined at `base`).
+pub struct Gop {
+    geometry: Geometry,
+    base: u64,
     topology: Topology,
 }
 
-impl GopCard {
-    pub fn new(geometry: Geometry, generation: u32) -> Self {
+impl Gop {
+    pub fn new(geometry: Geometry, base: u64, generation: u32) -> Self {
         let mode = ModeInfo {
             id: GOP_MODE,
             width: geometry.width,
@@ -67,7 +68,9 @@ impl GopCard {
             // Nominal: the GOP has no clock of its own.
             refresh_mhz: 60_000,
         };
-        GopCard {
+        Gop {
+            geometry,
+            base,
             topology: Topology {
                 generation,
                 revision: 1,
@@ -77,9 +80,17 @@ impl GopCard {
     }
 }
 
-impl Backend for GopCard {
+impl Backend for Gop {
     fn topology(&self) -> &Topology {
         &self.topology
+    }
+
+    fn traits(&self) -> Traits {
+        Traits { copies: true, sync: true }
+    }
+
+    fn formats(&self) -> &[u64] {
+        core::slice::from_ref(&self.geometry.format)
     }
 
     fn check(&mut self, active: &[Active]) -> Result<(), Refusal> {
@@ -93,26 +104,16 @@ impl Backend for GopCard {
     fn apply(&mut self, _active: &[Active]) -> Result<(), ApplyError> {
         Ok(())
     }
-}
 
-/// The framebuffer, mapped write-combined at `base` in this process.
-pub struct Gop {
-    pub geometry: Geometry,
-    pub base: u64,
-}
-
-impl Scanout for Gop {
-    fn mode(&self) -> Mode {
-        Mode { width: self.geometry.width, height: self.geometry.height, format: self.geometry.format }
-    }
-
-    fn present(&mut self, src_va: u64, src_pitch: u64, rect: Rect) {
+    fn present(&mut self, _output: u32, image: &Image, rect: Rect) -> Result<(), ShowError> {
+        let src_pitch = image.layout.pitch as u64 * BYTES_PER_PIXEL;
         let dst_pitch = self.geometry.pitch as u64 * BYTES_PER_PIXEL;
         // SAFETY: the core passes a rectangle inside both the buffer
-        // (mapped at `src_va` for the buffer's life) and the mode; the
+        // (mapped at `va` for the buffer's life) and the mode; the
         // framebuffer stays mapped for the process's life.
-        unsafe { blit(src_va as *const u8, src_pitch, self.base as *mut u8, dst_pitch, rect) };
+        unsafe { blit(image.va as *const u8, src_pitch, self.base as *mut u8, dst_pitch, rect) };
         drain_write_combining();
+        Ok(())
     }
 }
 

@@ -48,9 +48,19 @@
 //! configuration names every output that stays on: an output left out
 //! is switched off. A buffer shown by the configuration cannot be
 //! destroyed (E_BUSY) until a later commit moves the output away.
+//!
+//! **v3 (2026-12-20): hardware outputs** (DISPLAY.md §12). With
+//! FEATURE_HARDWARE a video card's driver shows the buffers and PRESENT
+//! is a page flip: the presented buffer is the one on the output, so
+//! it answers E_BUSY to BUF_DESTROY until another one replaces it.
+//! PRESENT shows on the first lit output, PRESENT_OUTPUT on any. While
+//! nothing is lit, PRESENT lights the first connected output in its
+//! preferred mode, and the configuration revision stays. When the
+//! owner of a shown buffer goes, its outputs go dark and the revision
+//! moves on.
 
 /// The protocol version this schema describes.
-pub const DISPLAY_VERSION: u64 = 2;
+pub const DISPLAY_VERSION: u64 = 3;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
@@ -82,6 +92,9 @@ pub const DISPLAY_BYTES_MAX: u64 = 0x800_0000;
 pub const DISPLAY_FEATURE_PRESENT_SYNC: u64 = 1;
 /// The caller holds the master role.
 pub const DISPLAY_FEATURE_MASTER: u64 = 2;
+/// A video card's driver shows the buffers (modes, several outputs,
+/// page flips), not a copy into the boot framebuffer.
+pub const DISPLAY_FEATURE_HARDWARE: u64 = 4;
 /// ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
 pub const DISPLAY_OP_PENDING: u64 = 0;
 pub const DISPLAY_OP_DONE: u64 = 1;
@@ -115,6 +128,9 @@ pub const DISPLAY_E_NO_MEMORY: u64 = 7;
 pub const DISPLAY_E_BUSY: u64 = 8;
 /// The backend cannot do this (a format other than the output's).
 pub const DISPLAY_E_NOT_SUPPORTED: u64 = 9;
+/// The video card stopped answering. Its outputs are unusable until
+/// the server restarts.
+pub const DISPLAY_E_DEVICE_LOST: u64 = 10;
 
 // Opcodes: stable, never renumbered.
 
@@ -144,13 +160,15 @@ pub const DISPLAY_OP_ATOMIC_COMMIT: u64 = 9;
 /// The state of a commit (OP_*). On OP_DONE `r1` is the new
 /// configuration revision; on OP_FAILED the refusal (a STATUS word).
 pub const DISPLAY_OP_ATOMIC_STATUS: u64 = 10;
+/// PRESENT on a chosen output (master only). The output must be lit.
+pub const DISPLAY_OP_PRESENT_OUTPUT: u64 = 11;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 10] = [super::DISPLAY_OP_GET_INFO, super::DISPLAY_OP_BUF_CREATE, super::DISPLAY_OP_BUF_PIECES, super::DISPLAY_OP_BUF_DESTROY, super::DISPLAY_OP_PRESENT, super::DISPLAY_OP_OUTPUT_INFO, super::DISPLAY_OP_MODE_INFO, super::DISPLAY_OP_ATOMIC_TEST, super::DISPLAY_OP_ATOMIC_COMMIT, super::DISPLAY_OP_ATOMIC_STATUS];
+    pub const ALL: [u64; 11] = [super::DISPLAY_OP_GET_INFO, super::DISPLAY_OP_BUF_CREATE, super::DISPLAY_OP_BUF_PIECES, super::DISPLAY_OP_BUF_DESTROY, super::DISPLAY_OP_PRESENT, super::DISPLAY_OP_OUTPUT_INFO, super::DISPLAY_OP_MODE_INFO, super::DISPLAY_OP_ATOMIC_TEST, super::DISPLAY_OP_ATOMIC_COMMIT, super::DISPLAY_OP_ATOMIC_STATUS, super::DISPLAY_OP_PRESENT_OUTPUT];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::DISPLAY_OP_GET_INFO | super::DISPLAY_OP_BUF_CREATE | super::DISPLAY_OP_BUF_PIECES | super::DISPLAY_OP_BUF_DESTROY | super::DISPLAY_OP_PRESENT | super::DISPLAY_OP_OUTPUT_INFO | super::DISPLAY_OP_MODE_INFO | super::DISPLAY_OP_ATOMIC_TEST | super::DISPLAY_OP_ATOMIC_COMMIT | super::DISPLAY_OP_ATOMIC_STATUS)
+        matches!(opcode, super::DISPLAY_OP_GET_INFO | super::DISPLAY_OP_BUF_CREATE | super::DISPLAY_OP_BUF_PIECES | super::DISPLAY_OP_BUF_DESTROY | super::DISPLAY_OP_PRESENT | super::DISPLAY_OP_OUTPUT_INFO | super::DISPLAY_OP_MODE_INFO | super::DISPLAY_OP_ATOMIC_TEST | super::DISPLAY_OP_ATOMIC_COMMIT | super::DISPLAY_OP_ATOMIC_STATUS | super::DISPLAY_OP_PRESENT_OUTPUT)
     }
 }
 
@@ -718,6 +736,50 @@ pub mod msg {
 
         pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
             Self { tag: data[0], status: data[1], state: data[2], detail: data[3] }
+        }
+    }
+
+    /// PRESENT on a chosen output (master only). The output must be lit.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PresentOutputRequest {
+        pub tag: u64,
+        /// `buffer | config_revision << 32`.
+        pub target: u64,
+        /// `x | y << 14 | w << 28 | h << 42 | output << 56`: the damaged
+        /// rectangle (zero: the whole buffer) and the output id.
+        pub place: u64,
+    }
+
+    impl PresentOutputRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_PRESENT_OUTPUT;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.target, self.place];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], target: data[2], place: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PresentOutputReply {
+        pub tag: u64,
+        pub status: u64,
+        /// The server's present sequence number after this one.
+        pub sequence: u64,
+    }
+
+    impl PresentOutputReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.sequence, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], sequence: data[2] }
         }
     }
 }

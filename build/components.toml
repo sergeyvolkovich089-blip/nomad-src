@@ -11,6 +11,7 @@ kdcref = "srv-auth"
 smoke-auth = "srv-auth"
 drv-nic = "drv-net"
 drv-rng = "drv-net"
+drv-virtio-gpu = "drv-gpu"
 
 # PCI drivers SRV.Dev spawns: /system/drv/<name>.elf, the manifest is
 # the file's signed `nomad.driver` fork.
@@ -20,6 +21,7 @@ nic = { bin = "drv-nic", manifest = "drivers/net/nic.drv" }
 rng = { bin = "drv-rng", manifest = "drivers/net/rng.drv" }
 serial = { bin = "srv-serial", manifest = "drivers/serial/pci-serial.drv" }
 usb = { bin = "drv-usb", manifest = "drivers/usb/usb.drv" }
+gpu = { bin = "drv-virtio-gpu", manifest = "drivers/gpu/gpu.drv" }
 disk = { bin = "ioserver-disk", manifest = "servers/disk/disk.drv" }
 ahci = { bin = "drv-ahci", manifest = "drivers/ahci/ahci.drv" }
 

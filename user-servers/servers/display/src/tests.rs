@@ -4,6 +4,7 @@ extern crate std;
 
 use crate::core::*;
 use crate::gop::{blit, Geometry};
+use crate::modeset::{Active, ApplyError, Backend, Image, ModeInfo, Output, Refusal, ShowError, Topology, Traits};
 use displayabi::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::vec;
@@ -24,6 +25,10 @@ struct FakeMemory {
     /// Orders above this are refused (a fragmented pool).
     max_order: u8,
     dropped: BTreeSet<u64>,
+    /// The references minted for a card's driver: cap → frame.
+    card_refs: std::rc::Rc<std::cell::RefCell<BTreeMap<u64, u64>>>,
+    /// Frames a device maps: the kernel will not take them back.
+    device_maps: std::rc::Rc<std::cell::RefCell<BTreeSet<u64>>>,
     /// Frames a client sent: cap → bytes (the atomic configurations).
     sent: BTreeMap<u64, Vec<u8>>,
 }
@@ -66,6 +71,12 @@ impl Memory for FakeMemory {
         Ok(self.next)
     }
 
+    fn mint_card(&mut self, frame: u64) -> Result<u64, KernelError> {
+        self.mint_client(frame).inspect(|&cap| {
+            self.card_refs.borrow_mut().insert(cap, frame);
+        })
+    }
+
     fn drop_cap(&mut self, cap: u64) {
         self.refs.remove(&cap);
         self.dropped.insert(cap);
@@ -80,28 +91,49 @@ impl Memory for FakeMemory {
         Ok(())
     }
 
-    fn free(&mut self, frame: u64) {
+    fn free(&mut self, frame: u64) -> Result<(), KernelError> {
+        if self.device_maps.borrow().contains(&frame) {
+            return Err(KernelError(4));
+        }
         assert!(self.frames.remove(&frame).is_some(), "frees a live frame once");
         assert!(!self.maps.values().any(|&f| f == frame), "the server view is gone first");
         self.refs.retain(|_, &mut f| f != frame);
+        Ok(())
     }
 }
 
-#[derive(Default)]
+/// A copying output of one mode, as the GOP is.
 struct FakeOutput {
-    mode: Option<Mode>,
+    topology: Topology,
     presents: Vec<(u64, u64, Rect)>,
 }
 
-impl Scanout for FakeOutput {
-    fn mode(&self) -> Mode {
-        self.mode.unwrap()
+impl Backend for FakeOutput {
+    fn topology(&self) -> &Topology {
+        &self.topology
     }
 
-    fn present(&mut self, src_va: u64, src_pitch: u64, rect: Rect) {
-        let mode = self.mode.unwrap();
+    fn traits(&self) -> Traits {
+        Traits { copies: true, sync: true }
+    }
+
+    fn formats(&self) -> &[u64] {
+        &[DISPLAY_FORMAT_XRGB8888]
+    }
+
+    fn check(&mut self, _: &[Active]) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    fn apply(&mut self, _: &[Active]) -> Result<(), ApplyError> {
+        Ok(())
+    }
+
+    fn present(&mut self, output: u32, image: &Image, rect: Rect) -> Result<(), ShowError> {
+        let mode = self.topology.outputs.iter().find(|o| o.id == output).unwrap().modes[0];
         assert!(rect.x + rect.w <= mode.width && rect.y + rect.h <= mode.height, "clipped to the mode");
-        self.presents.push((src_va, src_pitch, rect));
+        self.presents.push((image.va, image.layout.pitch as u64 * 4, rect));
+        Ok(())
     }
 }
 
@@ -110,19 +142,18 @@ const CLIENT: u64 = DISPLAY_SERVICE_BRAND | 7 << 32;
 const OTHER: u64 = DISPLAY_SERVICE_BRAND | 8 << 32;
 
 fn display() -> Display<FakeMemory, FakeOutput> {
-    let output = FakeOutput {
-        mode: Some(Mode { width: 1920, height: 1080, format: DISPLAY_FORMAT_XRGB8888 }),
-        presents: Vec::new(),
-    };
-    Display::new(FakeMemory::new(), output, 3)
+    let mode = ModeInfo { id: 1, width: 1920, height: 1080, refresh_mhz: 60_000 };
+    let outputs = vec![Output { id: 1, connected: true, modes: vec![mode] }];
+    let topology = Topology { generation: 3, revision: 1, outputs };
+    Display::new(FakeMemory::new(), FakeOutput { topology, presents: Vec::new() })
 }
 
-fn create(d: &mut Display<FakeMemory, FakeOutput>, badge: u64, w: u32, h: u32) -> Answer {
+fn create<B: Backend>(d: &mut Display<FakeMemory, B>, badge: u64, w: u32, h: u32) -> Answer {
     d.serve(badge, [DISPLAY_OP_BUF_CREATE, 1, size_word(w, h), DISPLAY_FORMAT_XRGB8888], [VOID_CAP; 4])
 }
 
-fn present(d: &mut Display<FakeMemory, FakeOutput>, badge: u64, id: u64, damage: u64) -> Answer {
-    let target = id | (d.config as u64) << 32;
+fn present<B: Backend>(d: &mut Display<FakeMemory, B>, badge: u64, id: u64, damage: u64) -> Answer {
+    let target = id | (d.card.config as u64) << 32;
     d.serve(badge, [DISPLAY_OP_PRESENT, 2, target, damage], [VOID_CAP; 4])
 }
 
@@ -233,14 +264,14 @@ fn present_copies_the_clipped_damage() {
     let a = present(&mut d, MASTER, id, 0);
     assert_eq!(a.data[..3], [2, DISPLAY_OK, 1]);
     // The whole buffer, cut at the mode's right edge.
-    assert_eq!(d.scanout.presents, vec![(va, 2000 * 4, Rect { x: 0, y: 0, w: 1920, h: 1000 })]);
+    assert_eq!(d.card.backend.presents, vec![(va, 2000 * 4, Rect { x: 0, y: 0, w: 1920, h: 1000 })]);
     let damage = Rect { x: 10, y: 20, w: 30, h: 40 };
     assert_eq!(present(&mut d, MASTER, id, damage.word()).data[2], 2);
-    assert_eq!(d.scanout.presents[1].2, damage);
+    assert_eq!(d.card.backend.presents[1].2, damage);
     // Damage wholly off screen: accepted, nothing to copy.
     let off = Rect { x: 1950, y: 0, w: 10, h: 10 };
     assert_eq!(present(&mut d, MASTER, id, off.word()).data[1], DISPLAY_OK);
-    assert_eq!(d.scanout.presents.len(), 2);
+    assert_eq!(d.card.backend.presents.len(), 2);
 }
 
 #[test]
@@ -257,7 +288,7 @@ fn present_checks_role_revision_owner_and_bounds() {
     assert_eq!(present(&mut d, MASTER, id, outside.word()).data[1], DISPLAY_E_BAD_ARG);
     let empty = Rect { x: 1, y: 1, w: 0, h: 3 };
     assert_eq!(present(&mut d, MASTER, id, empty.word()).data[1], DISPLAY_E_BAD_ARG);
-    assert!(d.scanout.presents.is_empty());
+    assert!(d.card.backend.presents.is_empty());
     assert_eq!(d.sequence, 0);
 }
 
@@ -343,8 +374,6 @@ fn blit_honours_both_pitches() {
 
 mod atomic {
     use super::*;
-    use crate::modeset::{self as ms, Active, ApplyError, Backend, ModeInfo, Modeset, Output, Refusal, Topology};
-
     struct Card {
         topo: Topology,
         fail: bool,
@@ -354,6 +383,12 @@ mod atomic {
         fn topology(&self) -> &Topology {
             &self.topo
         }
+        fn traits(&self) -> Traits {
+            Traits { copies: false, sync: true }
+        }
+        fn formats(&self) -> &[u64] {
+            &[DISPLAY_FORMAT_XRGB8888]
+        }
         fn check(&mut self, active: &[Active]) -> Result<(), Refusal> {
             // One 1080p output fits; two do not.
             if active.len() > 1 { Err(Refusal::Resources) } else { Ok(()) }
@@ -361,21 +396,23 @@ mod atomic {
         fn apply(&mut self, _: &[Active]) -> Result<(), ApplyError> {
             if self.fail { Err(ApplyError::Unrecoverable) } else { Ok(()) }
         }
+        fn present(&mut self, _: u32, _: &Image, _: Rect) -> Result<(), ShowError> {
+            Ok(())
+        }
     }
 
-    fn with_card(fail: bool) -> Display<FakeMemory, FakeOutput> {
+    fn with_card(fail: bool) -> Display<FakeMemory, Card> {
         let out = |id| Output {
             id,
             connected: true,
             modes: vec![ModeInfo { id: 10 + id, width: 1920, height: 1080, refresh_mhz: 60_000 }],
         };
-        let card = Card { topo: Topology { generation: 3, revision: 5, outputs: vec![out(1), out(2)] }, fail };
-        let _ = ms::QUEUE_MAX;
-        display().with_modeset(alloc::boxed::Box::new(Modeset::new(card)))
+        let topo = Topology { generation: 3, revision: 5, outputs: vec![out(1), out(2)] };
+        Display::new(FakeMemory::new(), Card { topo, fail })
     }
 
     /// Sends `entries` as a configuration frame; returns the cap word.
-    fn send(d: &mut Display<FakeMemory, FakeOutput>, cap: u64, entries: &[(u32, u32, u32)]) -> u64 {
+    pub fn send<B: Backend>(d: &mut Display<FakeMemory, B>, cap: u64, entries: &[(u32, u32, u32)]) -> u64 {
         let mut frame = AtomicFrame::ZERO;
         frame.count = entries.len() as u32;
         for (i, &(output, mode, buffer)) in entries.iter().enumerate() {
@@ -387,26 +424,58 @@ mod atomic {
         cap
     }
 
-    fn call(d: &mut Display<FakeMemory, FakeOutput>, badge: u64, op: u64, cap: u64, rev: u64, cfg: u64) -> Answer {
+    pub fn call<B: Backend>(d: &mut Display<FakeMemory, B>, badge: u64, op: u64, cap: u64, rev: u64, cfg: u64) -> Answer {
         d.serve(badge, [op, 1, rev, cfg], [cap, VOID_CAP, VOID_CAP, VOID_CAP])
     }
 
-    const REV: u64 = 5 | 3 << 32;
+    pub const REV: u64 = 5 | 3 << 32;
+
+    /// The GOP card, its copies recorded instead of done: the fake
+    /// memory backs no buffer.
+    struct Shown {
+        gop: crate::gop::Gop,
+        presents: Vec<Rect>,
+    }
+
+    impl Backend for Shown {
+        fn topology(&self) -> &Topology {
+            self.gop.topology()
+        }
+        fn traits(&self) -> Traits {
+            self.gop.traits()
+        }
+        fn formats(&self) -> &[u64] {
+            self.gop.formats()
+        }
+        fn check(&mut self, active: &[Active]) -> Result<(), Refusal> {
+            self.gop.check(active)
+        }
+        fn apply(&mut self, active: &[Active]) -> Result<(), ApplyError> {
+            self.gop.apply(active)
+        }
+        fn present(&mut self, _: u32, _: &Image, rect: Rect) -> Result<(), ShowError> {
+            self.presents.push(rect);
+            Ok(())
+        }
+    }
 
     #[test]
     fn the_gop_card_shows_a_committed_buffer_and_nothing_else() {
-        use crate::gop::{GopCard, Geometry, GOP_MODE, GOP_OUTPUT};
-        let geometry = Geometry { width: 1920, height: 1080, pitch: 1920, format: DISPLAY_FORMAT_XRGB8888 };
-        let mut d = display().with_modeset(alloc::boxed::Box::new(Modeset::new(GopCard::new(geometry, 3))));
+        // The boot framebuffer as plain memory.
+        use crate::gop::{Gop, GOP_MODE, GOP_OUTPUT};
+        let geometry = Geometry { width: 8, height: 4, pitch: 16, format: DISPLAY_FORMAT_XRGB8888 };
+        let screen = vec![0u32; 16 * 4];
+        let card = Gop::new(geometry, screen.as_ptr() as u64, 3);
+        let mut d = Display::new(FakeMemory::new(), Shown { gop: card, presents: Vec::new() });
         let rev = 1 | 3 << 32;
         let o = d.serve(CLIENT, [DISPLAY_OP_OUTPUT_INFO, 1, 0, 0], [VOID_CAP; 4]);
         assert_eq!((o.data[2], o.data[3]), (GOP_OUTPUT as u64 | 1 << 32 | 1 << 40, rev));
-        let id = create(&mut d, MASTER, 1920, 1080).data[2] as u32;
+        let id = create(&mut d, MASTER, 8, 4).data[2] as u32;
         let cap = send(&mut d, 0x930, &[(GOP_OUTPUT, GOP_MODE, id)]);
         let c = call(&mut d, MASTER, DISPLAY_OP_ATOMIC_COMMIT, cap, rev, 1);
         assert_eq!(c.data[1], DISPLAY_OK);
-        assert_eq!(d.scanout.presents.len(), 1, "the commit put the buffer on the output");
-        assert_eq!(d.scanout.presents[0].2, Rect { x: 0, y: 0, w: 1920, h: 1080 });
+        assert_eq!(d.card.backend.presents.len(), 1, "the commit put the buffer on the output");
+        assert_eq!(d.card.backend.presents[0], Rect { x: 0, y: 0, w: 8, h: 4 });
         // A second output, or a mode the GOP does not have, is refused.
         let bad = send(&mut d, 0x931, &[(2, GOP_MODE, id)]);
         assert_eq!(call(&mut d, MASTER, DISPLAY_OP_ATOMIC_TEST, bad, 1 | 3 << 32, 2).data[1], DISPLAY_E_BAD_ARG);
@@ -425,10 +494,6 @@ mod atomic {
         assert_eq!((m.data[2], m.data[3]), (12 | 1920 << 32, 1080 | 60_000 << 32));
         let bad = d.serve(CLIENT, [DISPLAY_OP_MODE_INFO, 1, 2, 1], [VOID_CAP; 4]);
         assert_eq!(bad.data[1], DISPLAY_E_BAD_ARG);
-        // A server without a card knows none of it.
-        let mut plain = display();
-        let a = plain.serve(CLIENT, [DISPLAY_OP_OUTPUT_INFO, 1, 0, 0], [VOID_CAP; 4]);
-        assert_eq!(a.data[1], DISPLAY_E_NOT_SUPPORTED);
     }
 
     #[test]
@@ -444,7 +509,7 @@ mod atomic {
         assert_eq!(c.data[1], DISPLAY_OK);
         let st = d.serve(MASTER, [DISPLAY_OP_ATOMIC_STATUS, 1, c.data[2], 0], [VOID_CAP; 4]);
         assert_eq!((st.data[2], st.data[3]), (DISPLAY_OP_DONE, 2));
-        assert_eq!(d.config, 2, "PRESENT follows the new revision");
+        assert_eq!(d.card.config, 2, "PRESENT follows the new revision");
         // The cap the request carried was consumed.
         assert!(d.memory.dropped.contains(&cap));
         // The shown buffer cannot be destroyed until the output moves off it.
@@ -475,3 +540,5 @@ mod atomic {
         assert_eq!(st.data[2], DISPLAY_OP_LOST);
     }
 }
+
+mod card;

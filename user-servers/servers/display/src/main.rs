@@ -1,5 +1,5 @@
-//! srv-display on the target: the boot framebuffer behind the display
-//! protocol (DISPLAY.md, stage 1 of §7).
+//! srv-display on the target: the first video card srv-dev has a driver
+//! for, or the boot framebuffer (DISPLAY.md §12).
 //!
 //! ## The birthright tranche
 //!
@@ -10,7 +10,7 @@
 //! | `ROLE_POOL` | the buffers' memory |
 //! | `ROLE_DISPLAY` | the boot framebuffer (badge = geometry, aux = pages, height above bit 32) |
 //! | `ROLE_DOOR_MINT` | a sender per connection (optional) |
-//! | `ROLE_SERVICE` (`devs`) | srv-dev's door: wait for its PCI scan (optional) |
+//! | `ROLE_SERVICE` (`devv`) | srv-dev's door: wait for its PCI scan, claim the video driver (optional) |
 //!
 //! ## Exit codes
 //!
@@ -31,8 +31,12 @@ use nomad::cap::{CapHandle, CapKind, Rights};
 use nomad::session::{ClientSession, SessionError};
 use nomad::mem::MapCache;
 use nomad::SysResult;
+use alloc::boxed::Box;
+use nomad::wire::{MsgRegs, VOID_CAP};
 use srv_display::core::{Display, KernelError, Memory};
 use srv_display::gop::{Geometry, Gop};
+use srv_display::modeset::Backend;
+use srv_display::remote::{Link, LinkDown, Remote};
 
 #[global_allocator]
 static HEAP: libmalloc::global::System = libmalloc::global::System;
@@ -70,10 +74,16 @@ const FB_VA: u64 = 0x0000_0002_1000_0000;
 const REQUEST_VA: u64 = 0x0000_0002_0F00_0000;
 /// The ring of the one short session with srv-dev.
 const DEV_RING_VA: usize = 0x0000_0002_0E00_0000;
-/// The brand of srv-dev's client door (`devabi::DEV_BRAND_SERVICE`).
-const DEV_BRAND: u64 = u32::from_le_bytes(*b"devs") as u64;
+/// The ring of the session with the video card's driver.
+const CARD_RING_VA: usize = 0x0000_0002_0D00_0000;
 /// How long the PCI scan may hold the first frame back.
 const SCAN_WAIT_SECONDS: usize = 10;
+/// How long the claim may take: srv-dev reads the driver from the disk
+/// and starts it.
+const CLAIM_WAIT_SECONDS: usize = 20;
+/// How long one call to the driver may take. The driver itself gives a
+/// command three seconds, and a modeset is a handful of them.
+const CARD_WAIT_SECONDS: usize = 15;
 
 /// The tranche's authority.
 struct Authority {
@@ -102,47 +112,176 @@ fn authority(tranche_va: usize) -> Option<Authority> {
         fb_aux: fb.aux,
         dev: t
             .all(nomad::tranche::ROLE_SERVICE)
-            .find(|e| e.badge == DEV_BRAND)
+            .find(|e| e.badge == devabi::DEV_BRAND_DISPLAY)
             .map_or(0, |e| e.handle),
     })
 }
 
-/// Waits until srv-dev has walked the PCI bus.
-///
-/// The walk measures BARs with memory decode off, the video card's
-/// included, and a pixel written in that window is lost. srv-dev accepts
-/// connections only after the walk, so an accepted one is the signal.
-/// A silent srv-dev delays the screen, it does not take it away.
-fn wait_for_pci_scan(auth: &Authority) {
-    if auth.dev == 0 {
-        return;
+/// Lets a session wait for its peer, a millisecond at a time, until a
+/// deadline.
+struct Patience {
+    pause: CapHandle,
+    freq: usize,
+}
+
+impl Patience {
+    fn new() -> Option<Self> {
+        let (SysResult::Ok(freq), SysResult::Ok(pause)) = (nomad::time::time_freq(), nomad::sleep::sleep_handle_create())
+        else {
+            return None;
+        };
+        Some(Patience { pause: CapHandle(pause), freq })
     }
-    let (SysResult::Ok(now), SysResult::Ok(freq)) = (nomad::time::time_now(), nomad::time::time_freq()) else {
-        return;
-    };
-    let SysResult::Ok(pause) = nomad::sleep::sleep_handle_create() else {
-        return;
-    };
-    let deadline = now.saturating_add(freq.saturating_mul(SCAN_WAIT_SECONDS));
+
+    /// The progress check of one wait of `seconds`. The first looks only
+    /// yield: a driver answers a page flip within microseconds.
+    fn wait(&self, seconds: usize) -> impl FnMut() -> Result<(), SessionError> {
+        const EAGER: u32 = 200;
+        let (pause, freq) = (self.pause, self.freq);
+        let deadline = nomad::time::time_now().ok().map(|now| now.saturating_add(freq.saturating_mul(seconds)));
+        let mut looks = 0u32;
+        move || match (nomad::time::time_now(), deadline) {
+            (SysResult::Ok(now), Some(deadline)) if now < deadline => {
+                looks = looks.saturating_add(1);
+                if looks < EAGER {
+                    let _ = nomad::task::task_yield();
+                } else {
+                    let _ = nomad::sleep::sleep_wait_until(pause, CapKind::Owned, now + freq / 1000);
+                }
+                Ok(())
+            }
+            _ => Err(SessionError::Closed),
+        }
+    }
+}
+
+/// Opens a session with srv-dev.
+///
+/// srv-dev accepts connections only after it has walked the PCI bus,
+/// and the first frame must wait for that: the walk measures BARs with
+/// memory decode off, the video card's included, and a pixel written in
+/// that window is lost. A silent srv-dev delays the screen, it does not
+/// take it away.
+fn open_dev(auth: &Authority, patience: &Patience) -> Option<ClientSession> {
+    if auth.dev == 0 {
+        return None;
+    }
     let session = ClientSession::connect_conveyed_with_progress(
         nomad::caps::handle_of(auth.dev),
         nomad::caps::kind_of(auth.dev),
         nomad::caps::handle_of(auth.pool),
         auth.as_cap,
         DEV_RING_VA,
-        || match nomad::time::time_now() {
-            SysResult::Ok(now) if now < deadline => {
-                let _ = nomad::sleep::sleep_wait_until(CapHandle(pause), CapKind::Owned, now + freq / 1000);
-                Ok(())
-            }
-            _ => Err(SessionError::Closed),
-        },
+        patience.wait(SCAN_WAIT_SECONDS),
     );
-    match session {
-        Ok(session) => session.disconnect(auth.as_cap, CapKind::Ref),
-        Err(_) => nomad::log::log(b"dsp: srv-dev silent, drawing anyway"),
+    if session.is_err() {
+        nomad::log::log(b"dsp: srv-dev silent, drawing anyway");
     }
-    let _ = nomad::cap::cap_destroy_owned(CapHandle(pause));
+    session.ok()
+}
+
+/// Asks srv-dev for the driver of the first video card: its door, or
+/// `None` when the machine has no card with a driver.
+fn claim_card(dev: &mut ClientSession, patience: &Patience) -> Option<CapHandle> {
+    let request = devabi::Request {
+        opcode: devabi::DEV_OP_CLAIM_CLASS,
+        tag: 0,
+        key: devabi::dev_class_key(devabi::DEV_CLASS_DISPLAY, 1),
+        aux: devabi::dev_selector(devabi::DEV_SEL_INDEX, 0),
+        fs_cap: VOID_CAP,
+    };
+    let (mut data, mut caps) = ([0; 4], [VOID_CAP; 4]);
+    request.encode(&mut data, &mut caps);
+    let (data, caps) = exchange(dev, data, caps, patience.wait(CLAIM_WAIT_SECONDS)).ok()?;
+    let reply = devabi::Reply::decode(&data, &caps);
+    let door = (reply.status == devabi::DEV_OK && reply.out_cap != VOID_CAP).then_some(reply.out_cap);
+    for cap in caps.into_iter().filter(|&c| c != VOID_CAP && Some(c) != door) {
+        let _ = nomad::cap::cap_destroy(CapHandle(cap as usize));
+    }
+    door.map(|cap| CapHandle(cap as usize))
+}
+
+/// One call over a session: the four words and the caps both ways.
+fn exchange(
+    session: &mut ClientSession,
+    data: [u64; 4],
+    caps: [u64; 4],
+    progress: impl FnMut() -> Result<(), SessionError>,
+) -> Result<([u64; 4], [u64; 4]), SessionError> {
+    let mut msg = MsgRegs::ZEROED;
+    msg.r[1..5].copy_from_slice(&data);
+    let mut back = [CapHandle(VOID_CAP as usize); 4];
+    session.call_with_progress(&mut msg, &caps.map(|c| CapHandle(c as usize)), &mut back, progress)?;
+    Ok(([msg.r[1], msg.r[2], msg.r[3], msg.r[4]], back.map(|c| c.0 as u64)))
+}
+
+/// The session with the video card's driver.
+struct CardLink {
+    session: ClientSession,
+    patience: Patience,
+    down: bool,
+}
+
+impl Link for CardLink {
+    fn call(&mut self, data: [u64; 4], caps: [u64; 4]) -> Result<[u64; 4], LinkDown> {
+        if self.down {
+            for cap in caps.into_iter().filter(|&c| c != VOID_CAP) {
+                self.drop_cap(cap);
+            }
+            return Err(LinkDown);
+        }
+        match exchange(&mut self.session, data, caps, self.patience.wait(CARD_WAIT_SECONDS)) {
+            Ok((data, caps)) => {
+                // The protocol conveys nothing back.
+                for cap in caps.into_iter().filter(|&c| c != VOID_CAP) {
+                    self.drop_cap(cap);
+                }
+                Ok(data)
+            }
+            Err(_) => {
+                // A late answer would be taken for the next call's, and
+                // a driver that restarted knows none of our buffers.
+                self.down = true;
+                nomad::log::log(b"dsp: the video driver is gone");
+                Err(LinkDown)
+            }
+        }
+    }
+
+    fn drop_cap(&mut self, cap: u64) {
+        let _ = nomad::cap::cap_destroy(CapHandle(cap as usize));
+    }
+}
+
+/// The first video card with a driver and a monitor.
+fn open_card(auth: &Authority, dev: &mut ClientSession, patience: Patience, generation: u32) -> Option<Remote<CardLink>> {
+    let door = claim_card(dev, &patience)?;
+    let session = ClientSession::connect_conveyed_with_progress(
+        door,
+        CapKind::Ref,
+        nomad::caps::handle_of(auth.pool),
+        auth.as_cap,
+        CARD_RING_VA,
+        patience.wait(CARD_WAIT_SECONDS),
+    );
+    let Ok(session) = session else {
+        nomad::log::log(b"dsp: the video driver refused us");
+        return None;
+    };
+    let unused = match Remote::new(CardLink { session, patience, down: false }, generation) {
+        // Without a monitor on the card the firmware's screen is the
+        // one that may be seen.
+        Ok(card) if card.topology().default_route().is_some() => return Some(card),
+        Ok(card) => card.into_link(),
+        Err(link) => link,
+    };
+    nomad::log::log(b"dsp: no monitor on the card");
+    if unused.down {
+        unused.session.release_local(auth.as_cap, CapKind::Ref);
+    } else {
+        unused.session.disconnect(auth.as_cap, CapKind::Ref);
+    }
+    None
 }
 
 /// Maps the framebuffer write-combined (the plain mapping when the
@@ -159,6 +298,10 @@ fn map_framebuffer(auth: &Authority) -> bool {
 struct KernelMemory {
     pool: u64,
     as_cap: CapHandle,
+}
+
+fn mint(frame: u64, rights: Rights) -> Result<u64, KernelError> {
+    checked(nomad::cap::cap_mint(nomad::caps::handle_of(frame), nomad::caps::kind_of(frame), rights, 0)).map(|h| h as u64)
 }
 
 fn checked(r: SysResult) -> Result<usize, KernelError> {
@@ -194,9 +337,12 @@ impl Memory for KernelMemory {
 
     fn mint_client(&mut self, frame: u64) -> Result<u64, KernelError> {
         // TRANSFER: the ref is minted for its reply, which moves it.
-        let rights = Rights::READ.union(Rights::WRITE).union(Rights::MAP).union(Rights::TRANSFER);
-        checked(nomad::cap::cap_mint(nomad::caps::handle_of(frame), nomad::caps::kind_of(frame), rights, 0))
-            .map(|h| h as u64)
+        mint(frame, Rights::READ.union(Rights::WRITE).union(Rights::MAP).union(Rights::TRANSFER))
+    }
+
+    fn mint_card(&mut self, frame: u64) -> Result<u64, KernelError> {
+        // No WRITE: the card reads the image and changes nothing.
+        mint(frame, Rights::READ.union(Rights::MAP).union(Rights::TRANSFER))
     }
 
     fn drop_cap(&mut self, cap: u64) {
@@ -207,11 +353,10 @@ impl Memory for KernelMemory {
         };
     }
 
-    fn free(&mut self, frame: u64) {
+    fn free(&mut self, frame: u64) -> Result<(), KernelError> {
         // Every client ref and mapping dies, then the frames go back.
-        let handle = nomad::caps::handle_of(frame);
-        let _ = nomad::cap::cap_revoke(handle);
-        let _ = nomad::cap::cap_destroy_owned(handle);
+        // The kernel refuses while a device maps the frame.
+        checked(nomad::cap::cap_revoke(nomad::caps::handle_of(frame))).map(|_| ())
     }
 
     fn read_frame(&mut self, cap: u64, out: &mut [u8]) -> Result<(), KernelError> {
@@ -249,16 +394,31 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     if !map_framebuffer(&auth) {
         fail(b"dsp: framebuffer map refused", 2);
     }
-    wait_for_pci_scan(&auth);
     // The generation tells this instance's revisions from a previous
     // one's: a restarted server must not accept a PRESENT drawn for
     // the old one. Zero is never a generation.
     let generation = (nomad::random::u64().unwrap_or(1) as u32).max(1);
+    let patience = Patience::new();
+    let mut dev = patience.as_ref().and_then(|p| open_dev(&auth, p));
+    let remote = match (dev.as_mut(), patience) {
+        (Some(dev), Some(patience)) => open_card(&auth, dev, patience, generation),
+        _ => None,
+    };
+    if let Some(dev) = dev {
+        dev.disconnect(auth.as_cap, CapKind::Ref);
+    }
+    let card: Box<dyn Backend> = match remote {
+        Some(card) => {
+            nomad::log::log(b"dsp: up, video card backend");
+            Box::new(card)
+        }
+        None => {
+            nomad::log::log(b"dsp: up, GOP backend");
+            Box::new(Gop::new(geometry, FB_VA, generation))
+        }
+    };
     let memory = KernelMemory { pool: auth.pool, as_cap: auth.as_cap };
-    let card = srv_display::modeset::Modeset::new(srv_display::gop::GopCard::new(geometry, generation));
-    let mut display = Display::new(memory, Gop { geometry, base: FB_VA }, generation)
-        .with_modeset(alloc::boxed::Box::new(card));
-    nomad::log::log(b"dsp: up, GOP backend");
+    let mut display = Display::new(memory, card);
     let code = srv_display::serve::run(&mut display, auth.doorbell, auth.as_cap);
     nomad::log::log(b"dsp: loop ended");
     nomad::task::task_exit(code as usize);

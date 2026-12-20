@@ -5,3 +5,4 @@ boot = [
     { name = "display", role = "display", priority = 95, image = "srv-display" },
     { name = "display-smoke", role = "display-smoke", priority = 50, image = "display-smoke" },
 ]
+drivers = ["gpu"]

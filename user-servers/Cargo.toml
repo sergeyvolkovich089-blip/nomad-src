@@ -33,6 +33,7 @@ members = [
     "abi/nicabi",
     "abi/timerabi",
     "drivers/ahci",
+    "drivers/gpu",
     "drivers/net",
     "drivers/power",
     "drivers/ps2",

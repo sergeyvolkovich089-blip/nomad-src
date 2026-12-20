@@ -1,15 +1,21 @@
 //! The display state machine: buffers, budgets, roles, revisions and
 //! PRESENT. It is generic over two seams: [`Memory`] (the kernel's
-//! frames, mappings and caps) and [`Scanout`] (the backend that puts
-//! pixels on the output). The composition root instantiates it over
-//! the real kernel and the boot framebuffer; the tests use fakes.
+//! frames, mappings and caps) and [`Backend`] (the card that shows
+//! pixels). The composition root instantiates it over the real kernel
+//! and the boot framebuffer or a video card's driver; the tests use
+//! fakes.
 //!
 //! The core never touches pixels. PRESENT validates the request, clips
-//! the damage to the output and hands the backend one copy job in the
-//! server's own view of the buffer.
+//! the damage to the output and hands the backend the buffer.
+//!
+//! **Freeing.** A card reads the buffers by DMA, so a buffer dies in
+//! order: the card lets go and confirms it, then the client's access is
+//! revoked and the frames return to the pool. The kernel refuses to
+//! take a frame the card still maps. Such frames wait in `stuck` and
+//! are tried again later: they never go back while a device can read
+//! them.
 
-use crate::modeset::{Active, Buffers, Card, Event, Refusal, Transaction};
-use alloc::boxed::Box;
+use crate::modeset::{Active, Backend, Buffers, Event, Image, ModeInfo, Modeset, Refusal, ShowError, Transaction};
 use alloc::vec::Vec;
 use displayabi::*;
 
@@ -40,35 +46,19 @@ pub trait Memory {
     fn unmap(&mut self, va: u64, bytes: u64);
     /// A reference for a client: READ | WRITE | MAP, movable.
     fn mint_client(&mut self, frame: u64) -> Result<u64, KernelError>;
+    /// A reference for a video card's driver: READ | MAP, movable.
+    fn mint_card(&mut self, frame: u64) -> Result<u64, KernelError>;
     /// Drops a cap this server holds but will not keep (a stray cap a
     /// request carried, a minted ref whose reply was refused).
     fn drop_cap(&mut self, cap: u64);
     /// Kills every reference and mapping of the frame and returns its
-    /// pages to the pool.
-    fn free(&mut self, frame: u64);
+    /// pages to the pool. An error leaves the frame owned: a device
+    /// still maps it.
+    fn free(&mut self, frame: u64) -> Result<(), KernelError>;
     /// Copies the first `out.len()` bytes of the frame a client sent
     /// (a read-only look: map, copy, unmap). The cap stays the
     /// caller's to drop. `Err` when the frame is smaller or unmappable.
     fn read_frame(&mut self, cap: u64, out: &mut [u8]) -> Result<(), KernelError>;
-}
-
-/// The output's one mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Mode {
-    pub width: u32,
-    pub height: u32,
-    pub format: u64,
-}
-
-/// The backend that shows pixels.
-pub trait Scanout {
-    /// The current mode.
-    fn mode(&self) -> Mode;
-    /// Copies `rect` of the image at `src_va` (rows `src_pitch` bytes
-    /// apart, 4 bytes per pixel) to the same place on the output. The
-    /// caller guarantees the rectangle lies inside both the image and
-    /// the mode. Returns when the pixels have reached the output.
-    fn present(&mut self, src_va: u64, src_pitch: u64, rect: Rect);
 }
 
 /// One live buffer.
@@ -89,6 +79,8 @@ pub struct Buffer {
     pub pieces: Vec<u64>,
     /// The pages drawn for it (its budget charge).
     pub pages: u64,
+    /// The card has access to it.
+    pub attached: bool,
 }
 
 impl Buffer {
@@ -107,6 +99,21 @@ impl Buffer {
 
     fn bytes(&self) -> u64 {
         self.pages * 4096
+    }
+
+    fn whole(&self) -> Rect {
+        Rect { x: 0, y: 0, w: self.width, h: self.height }
+    }
+
+    fn image(&self) -> Image {
+        Image {
+            id: self.id,
+            va: self.va(),
+            width: self.width,
+            height: self.height,
+            layout: self.layout(),
+            format: self.format,
+        }
     }
 }
 
@@ -140,21 +147,18 @@ impl Answer {
 }
 
 /// The display server's state.
-pub struct Display<M: Memory, S: Scanout> {
+pub struct Display<M: Memory, B: Backend> {
     pub memory: M,
-    pub scanout: S,
-    /// The device instance generation (a restart or reset bumps it).
-    pub generation: u32,
-    /// The configuration revision (a modeset bumps it).
-    pub config: u32,
+    /// The card, with the configuration and its revisions.
+    pub card: Modeset<B>,
     /// The present sequence (every accepted PRESENT bumps it).
     pub sequence: u64,
     slots: Vec<Option<Buffer>>,
     serial: u32,
-    /// The card's modeset, when the backend has one (stage 2).
-    modeset: Option<Box<dyn Card>>,
     /// The outcomes of the latest commits (operation → event).
     results: Vec<(u64, Event)>,
+    /// Frames of dead buffers the kernel would not take back yet.
+    stuck: Vec<u64>,
 }
 
 /// The newest commit outcomes kept for ATOMIC_STATUS.
@@ -170,19 +174,19 @@ impl Buffers for View<'_> {
     }
 }
 
-impl<M: Memory, S: Scanout> Display<M, S> {
-    pub fn new(memory: M, scanout: S, generation: u32) -> Self {
+impl<M: Memory, B: Backend> Display<M, B> {
+    pub fn new(memory: M, card: B) -> Self {
         let mut slots = Vec::new();
         slots.resize_with(SLOTS, || None);
-        Display { memory, scanout, generation, config: 1, sequence: 0, slots, serial: 0, modeset: None, results: Vec::new() }
-    }
-
-    /// Gives the server a card to modeset (without one the stage-2
-    /// operations answer E_NOT_SUPPORTED).
-    pub fn with_modeset(mut self, card: Box<dyn Card>) -> Self {
-        self.config = card.config();
-        self.modeset = Some(card);
-        self
+        Display {
+            memory,
+            card: Modeset::new(card),
+            sequence: 0,
+            slots,
+            serial: 0,
+            results: Vec::new(),
+            stuck: Vec::new(),
+        }
     }
 
     /// The live buffers (tests, diagnostics).
@@ -190,8 +194,13 @@ impl<M: Memory, S: Scanout> Display<M, S> {
         self.slots.iter().flatten()
     }
 
+    /// The frames that wait for a device to let go (tests, diagnostics).
+    pub fn stuck(&self) -> usize {
+        self.stuck.len()
+    }
+
     /// Serves one request from `badge`. Every cap the request carried
-    /// is dropped: no operation of this version takes one.
+    /// is dropped before the answer leaves.
     pub fn serve(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Answer {
         let [op, tag, a, b] = data;
         // Only the atomic operations take a cap (cap 0, the
@@ -218,27 +227,47 @@ impl<M: Memory, S: Scanout> Display<M, S> {
             DISPLAY_OP_BUF_CREATE => self.buf_create(badge, tag, a, b),
             DISPLAY_OP_BUF_PIECES => self.buf_pieces(badge, tag, a, b),
             DISPLAY_OP_BUF_DESTROY => self.buf_destroy(badge, tag, a),
-            DISPLAY_OP_PRESENT => self.present(badge, tag, a, b),
+            DISPLAY_OP_PRESENT => {
+                let damage = Rect::from_word(b);
+                self.present(badge, tag, a, None, (b != 0).then_some(damage))
+            }
+            DISPLAY_OP_PRESENT_OUTPUT => {
+                let (output, damage) = place_of_word(b);
+                let empty = damage == Rect { x: 0, y: 0, w: 0, h: 0 };
+                self.present(badge, tag, a, Some(output), (!empty).then_some(damage))
+            }
             _ => Answer::status(tag, DISPLAY_E_BAD_OPCODE),
         }
     }
 
-    /// The identity's last connection is gone: its buffers die.
+    /// The identity's last connection is gone: its pictures leave the
+    /// outputs and its buffers die.
     pub fn disconnected(&mut self, badge: u64) {
         let ids: Vec<u32> = self.buffers().filter(|b| b.owner == badge).map(|b| b.id).collect();
+        self.card.retire(&|id| ids.contains(&id));
         for id in ids {
             self.destroy(id);
         }
     }
 
     fn get_info(&mut self, badge: u64, tag: u64) -> Answer {
-        let mode = self.scanout.mode();
-        let mut features = DISPLAY_FEATURE_PRESENT_SYNC;
-        if is_master(badge) {
-            features |= DISPLAY_FEATURE_MASTER;
+        self.card.refresh();
+        let traits = self.card.backend.traits();
+        let mut features = 0;
+        for (on, bit) in [
+            (traits.sync, DISPLAY_FEATURE_PRESENT_SYNC),
+            (is_master(badge), DISPLAY_FEATURE_MASTER),
+            (!traits.copies, DISPLAY_FEATURE_HARDWARE),
+        ] {
+            if on {
+                features |= bit;
+            }
         }
-        let word = ModeWord { width: mode.width, height: mode.height, format: mode.format, features }.word();
-        Answer::ok(tag, word, revision_word(self.generation, self.config))
+        // No monitor at all is a zero size.
+        let (width, height) = self.card.primary().map_or((0, 0), |(_, m)| (m.width, m.height));
+        let format = self.card.backend.formats().first().copied().unwrap_or(0);
+        let word = ModeWord { width, height, format, features }.word();
+        Answer::ok(tag, word, revision_word(self.card.backend.topology().generation, self.card.config))
     }
 
     fn buf_create(&mut self, badge: u64, tag: u64, size: u64, format: u64) -> Answer {
@@ -247,9 +276,10 @@ impl<M: Memory, S: Scanout> Display<M, S> {
         if width == 0 || height == 0 || width > max || height > max || !format_known(format) {
             return Answer::status(tag, DISPLAY_E_BAD_ARG);
         }
-        if format != self.scanout.mode().format {
+        if !self.card.backend.formats().contains(&format) {
             return Answer::status(tag, DISPLAY_E_NOT_SUPPORTED);
         }
+        self.reclaim();
         let pitch = (width as u64).next_multiple_of(DISPLAY_PITCH_ALIGN);
         let pages = (pitch * height as u64 * BYTES_PER_PIXEL).div_ceil(4096);
         // The budget: count and bytes per identity. The rounding of the
@@ -278,6 +308,7 @@ impl<M: Memory, S: Scanout> Display<M, S> {
             piece_order,
             pages: pieces.iter().enumerate().map(|(i, _)| piece_pages(pages, piece_order, i)).sum(),
             pieces,
+            attached: false,
         };
         // The server's own view: every piece at its fixed stride.
         let va = buffer.va();
@@ -285,9 +316,7 @@ impl<M: Memory, S: Scanout> Display<M, S> {
         for (i, &frame) in buffer.pieces.iter().enumerate() {
             if self.memory.map(frame, va + i as u64 * stride).is_err() {
                 self.memory.unmap(va, i as u64 * stride);
-                for &frame in &buffer.pieces {
-                    self.memory.free(frame);
-                }
+                self.free_all(buffer.pieces);
                 return Answer::status(tag, DISPLAY_E_NO_MEMORY);
             }
         }
@@ -326,9 +355,7 @@ impl<M: Memory, S: Scanout> Display<M, S> {
             if !refused {
                 return Some((order, frames));
             }
-            for frame in frames {
-                self.memory.free(frame);
-            }
+            self.free_all(frames);
             if order == floor {
                 return None;
             }
@@ -385,7 +412,7 @@ impl<M: Memory, S: Scanout> Display<M, S> {
             return Answer::status(tag, DISPLAY_E_BAD_BUFFER);
         };
         let id = buffer.id;
-        if self.modeset.as_ref().is_some_and(|m| m.on_scanout(id)) {
+        if self.card.on_scanout(id) {
             return Answer::status(tag, DISPLAY_E_BUSY);
         }
         self.destroy(id);
@@ -393,10 +420,11 @@ impl<M: Memory, S: Scanout> Display<M, S> {
     }
 
     fn output_info(&mut self, tag: u64, index: u64) -> Answer {
-        let Some(card) = self.modeset.as_ref() else {
-            return Answer::status(tag, DISPLAY_E_NOT_SUPPORTED);
-        };
-        let topo = card.topology();
+        // A walk starts with a fresh look and stays on one snapshot.
+        if index == 0 {
+            self.card.refresh();
+        }
+        let topo = self.card.backend.topology();
         let Some(out) = usize::try_from(index).ok().and_then(|i| topo.outputs.get(i)) else {
             return Answer::status(tag, DISPLAY_E_BAD_ARG);
         };
@@ -405,10 +433,9 @@ impl<M: Memory, S: Scanout> Display<M, S> {
     }
 
     fn mode_info(&mut self, tag: u64, output: u64, index: u64) -> Answer {
-        let Some(card) = self.modeset.as_ref() else {
-            return Answer::status(tag, DISPLAY_E_NOT_SUPPORTED);
-        };
-        let mode = card
+        let mode = self
+            .card
+            .backend
             .topology()
             .outputs
             .iter()
@@ -423,9 +450,6 @@ impl<M: Memory, S: Scanout> Display<M, S> {
     /// ATOMIC_TEST / ATOMIC_COMMIT: read the configuration frame, hand
     /// it to the card's modeset, and (commit) run the accepted commit.
     fn atomic(&mut self, badge: u64, op: u64, tag: u64, revision: u64, config: u64, frame: u64) -> Answer {
-        if self.modeset.is_none() {
-            return Answer::status(tag, DISPLAY_E_NOT_SUPPORTED);
-        }
         if op == DISPLAY_OP_ATOMIC_COMMIT && !is_master(badge) {
             return Answer::status(tag, DISPLAY_E_DENIED);
         }
@@ -448,65 +472,92 @@ impl<M: Memory, S: Scanout> Display<M, S> {
             config: config as u32,
             active,
         };
-        let mut card = self.modeset.take().expect("checked above");
-        let answer = if op == DISPLAY_OP_ATOMIC_TEST {
-            match card.test(badge, &tx, &View(&self.slots)) {
-                Ok(()) => Answer::ok(tag, 0, 0),
-                Err(why) => Answer::status(tag, refusal_status(why)),
+        self.card.refresh();
+        let refuse = |why| Answer::status(tag, refusal_status(why));
+        if let Err(why) = self.card.test(badge, &tx, &View(&self.slots)) {
+            return refuse(why);
+        }
+        if op == DISPLAY_OP_ATOMIC_TEST {
+            return Answer::ok(tag, 0, 0);
+        }
+        for i in 0..tx.active.len() {
+            if let Err(status) = self.attach(tx.active[i].buffer) {
+                return Answer::status(tag, status);
             }
-        } else {
-            match card.commit(badge, tx, &View(&self.slots)) {
-                Err(why) => Answer::status(tag, refusal_status(why)),
-                Ok(opn) => {
-                    // The card is programmed in turn: this version runs
-                    // the queue to its end before it answers.
-                    while let Some(event) = card.step(&View(&self.slots)) {
-                        let id = match &event {
-                            Event::CommitDone { op, .. } | Event::CommitFailed { op, .. } | Event::DeviceLost { op } => *op,
-                        };
-                        if let Event::CommitDone { config, .. } = &event {
-                            self.config = *config;
-                            // The card now shows these buffers: put
-                            // their pixels on the output (the GOP's
-                            // scanout is a copy, so a commit alone
-                            // would leave the old picture).
-                            let shown: Vec<u32> = card.live().iter().map(|a| a.buffer).collect();
-                            for id in shown {
-                                self.show(id);
-                            }
-                        }
-                        if self.results.len() == RESULTS_KEPT {
-                            self.results.remove(0);
-                        }
-                        self.results.push((id, event));
-                    }
-                    Answer::ok(tag, opn, 0)
-                }
+        }
+        match self.card.commit(badge, tx, &View(&self.slots)) {
+            Err(why) => refuse(why),
+            Ok(operation) => {
+                self.run_commits();
+                Answer::ok(tag, operation, 0)
             }
-        };
-        self.modeset = Some(card);
-        answer
+        }
     }
 
-    /// Copies the whole of buffer `id`, clipped to the mode, to the output.
-    fn show(&mut self, id: u32) {
-        let Some(buffer) = self.slots.get((id & 0xFF) as usize).and_then(Option::as_ref).filter(|b| b.id == id) else {
+    /// Programs the accepted commits in turn: this version runs the
+    /// queue to its end before it answers.
+    fn run_commits(&mut self) {
+        while let Some(event) = self.card.step(&View(&self.slots)) {
+            let (Event::CommitDone { op, .. } | Event::CommitFailed { op, .. } | Event::DeviceLost { op }) = event;
+            if matches!(event, Event::CommitDone { .. }) {
+                self.show_live();
+            }
+            if self.results.len() == RESULTS_KEPT {
+                self.results.remove(0);
+            }
+            self.results.push((op, event));
+        }
+    }
+
+    /// After a commit: a card shows the buffers by itself, a copying
+    /// output still needs their pixels.
+    fn show_live(&mut self) {
+        let live: Vec<Active> = self.card.live().to_vec();
+        self.sequence += live.len() as u64;
+        if !self.card.backend.traits().copies {
             return;
+        }
+        for a in live {
+            let Some(mode) = self.card.lit_mode(a.output) else { continue };
+            let Some(buffer) = self.slots.iter().flatten().find(|b| b.id == a.buffer) else { continue };
+            if let Some(visible) = screen(mode).intersect(buffer.whole()) {
+                let _ = self.card.backend.present(a.output, &buffer.image(), visible);
+            }
+        }
+    }
+
+    /// Gives the card access to buffer `id`, once.
+    fn attach(&mut self, id: u32) -> Result<(), u64> {
+        let Some(buffer) = self.slots[(id & 0xFF) as usize].as_mut().filter(|b| b.id == id) else {
+            return Err(DISPLAY_E_BAD_BUFFER);
         };
-        let mode = self.scanout.mode();
-        let whole = Rect { x: 0, y: 0, w: buffer.width, h: buffer.height };
-        let screen = Rect { x: 0, y: 0, w: mode.width, h: mode.height };
-        let (va, pitch) = (buffer.va(), buffer.pitch as u64 * BYTES_PER_PIXEL);
-        if let Some(visible) = screen.intersect(whole) {
-            self.scanout.present(va, pitch, visible);
-            self.sequence += 1;
+        if buffer.attached || self.card.backend.traits().copies {
+            return Ok(());
+        }
+        let (memory, pieces) = (&mut self.memory, &buffer.pieces);
+        let mut mint = |i: usize| pieces.get(i).and_then(|&frame| memory.mint_card(frame).ok());
+        match self.card.backend.attach(&buffer.image(), &mut mint) {
+            Ok(()) => {
+                buffer.attached = true;
+                Ok(())
+            }
+            Err(why) => Err(self.show_failed(why)),
+        }
+    }
+
+    /// The status of a card's refusal; a lost card is given up.
+    fn show_failed(&mut self, why: ShowError) -> u64 {
+        match why {
+            ShowError::Refused => DISPLAY_E_NOT_SUPPORTED,
+            ShowError::NoMemory => DISPLAY_E_NO_MEMORY,
+            ShowError::Lost => {
+                self.card.give_up();
+                DISPLAY_E_DEVICE_LOST
+            }
         }
     }
 
     fn atomic_status(&mut self, tag: u64, operation: u64) -> Answer {
-        if self.modeset.is_none() {
-            return Answer::status(tag, DISPLAY_E_NOT_SUPPORTED);
-        }
         match self.results.iter().find(|(op, _)| *op == operation) {
             None => Answer::ok(tag, DISPLAY_OP_PENDING, 0),
             Some((_, Event::CommitDone { config, .. })) => Answer::ok(tag, DISPLAY_OP_DONE, *config as u64),
@@ -515,45 +566,107 @@ impl<M: Memory, S: Scanout> Display<M, S> {
         }
     }
 
-    /// Frees a buffer: the server's view first, then every client ref
-    /// and mapping with the frames. The GOP backend copies, so no
-    /// scanout holds the memory past its PRESENT.
+    /// Frees a buffer that is on no output: the card lets go first,
+    /// then the server's view ends, then the frames go back.
     fn destroy(&mut self, id: u32) {
         let slot = (id & 0xFF) as usize;
         let Some(buffer) = self.slots[slot].take() else {
             return;
         };
+        if buffer.attached && !self.card.is_lost() && self.card.backend.detach(id).is_err() {
+            // A card that cannot say it let go may still be reading.
+            self.card.give_up();
+        }
         let stride = 4096u64 << buffer.piece_order;
         self.memory.unmap(buffer.va(), buffer.pieces.len() as u64 * stride);
-        for frame in buffer.pieces {
-            self.memory.free(frame);
+        self.free_all(buffer.pieces);
+        self.reclaim();
+    }
+
+    fn free_all(&mut self, frames: Vec<u64>) {
+        for frame in frames {
+            if self.memory.free(frame).is_err() {
+                self.stuck.push(frame);
+            }
         }
     }
 
-    fn present(&mut self, badge: u64, tag: u64, target: u64, damage: u64) -> Answer {
+    /// Tries the stuck frames again: a driver that died has lost its
+    /// mappings by now.
+    fn reclaim(&mut self) {
+        let stuck = core::mem::take(&mut self.stuck);
+        self.free_all(stuck);
+    }
+
+    /// Shows a buffer on `output` (`None`: the one PRESENT means).
+    /// `damage` is `None` for the whole buffer.
+    fn present(&mut self, badge: u64, tag: u64, target: u64, output: Option<u32>, damage: Option<Rect>) -> Answer {
         if !is_master(badge) {
             return Answer::status(tag, DISPLAY_E_DENIED);
         }
-        if (target >> 32) as u32 != self.config {
+        if (target >> 32) as u32 != self.card.config {
             return Answer::status(tag, DISPLAY_E_STALE);
+        }
+        if self.card.is_lost() {
+            return Answer::status(tag, DISPLAY_E_DEVICE_LOST);
         }
         let Some(buffer) = self.owned(badge, target & 0xFFFF_FFFF) else {
             return Answer::status(tag, DISPLAY_E_BAD_BUFFER);
         };
-        let whole = Rect { x: 0, y: 0, w: buffer.width, h: buffer.height };
-        let rect = if damage == 0 { whole } else { Rect::from_word(damage) };
+        let (id, image, whole) = (buffer.id, buffer.image(), buffer.whole());
+        let rect = damage.unwrap_or(whole);
         if rect.w == 0 || rect.h == 0 || whole.intersect(rect) != Some(rect) {
             return Answer::status(tag, DISPLAY_E_BAD_ARG);
         }
-        let mode = self.scanout.mode();
-        let screen = Rect { x: 0, y: 0, w: mode.width, h: mode.height };
-        let (va, pitch) = (buffer.va(), buffer.pitch as u64 * BYTES_PER_PIXEL);
-        if let Some(visible) = screen.intersect(rect) {
-            self.scanout.present(va, pitch, visible);
+        let route = match output {
+            None => self.card.primary(),
+            Some(o) => self.card.lit_mode(o).map(|m| (o, m)),
+        };
+        let Some((output, mode)) = route else {
+            return Answer::status(tag, DISPLAY_E_BAD_ARG);
+        };
+        match self.show(badge, id, &image, output, mode, rect) {
+            Ok(()) => {
+                self.sequence += 1;
+                Answer::ok(tag, self.sequence, 0)
+            }
+            Err(status) => Answer::status(tag, status),
         }
-        self.sequence += 1;
-        Answer::ok(tag, self.sequence, 0)
     }
+
+    fn show(&mut self, badge: u64, id: u32, image: &Image, output: u32, mode: ModeInfo, rect: Rect) -> Result<(), u64> {
+        let visible = screen(mode).intersect(rect);
+        if self.card.backend.traits().copies {
+            return match visible {
+                Some(visible) => {
+                    self.card.backend.present(output, image, visible).map_err(|why| self.show_failed(why))
+                }
+                None => Ok(()),
+            };
+        }
+        // The card scans the buffer itself, so it must cover the mode.
+        if image.width < mode.width || image.height < mode.height {
+            return Err(DISPLAY_E_BAD_BUFFER);
+        }
+        self.attach(id)?;
+        if self.card.live().is_empty() {
+            return self.card.light_default(badge, id, &View(&self.slots)).map_err(refusal_status);
+        }
+        // Damage past the mode's edge shows nothing, but the flip counts.
+        let corner = Rect { x: 0, y: 0, w: 1, h: 1 };
+        match self.card.backend.present(output, image, visible.unwrap_or(corner)) {
+            Ok(()) => {
+                self.card.flipped(output, id);
+                Ok(())
+            }
+            Err(why) => Err(self.show_failed(why)),
+        }
+    }
+}
+
+/// The whole picture of a mode.
+fn screen(mode: ModeInfo) -> Rect {
+    Rect { x: 0, y: 0, w: mode.width, h: mode.height }
 }
 
 /// The protocol status a refusal travels as.
@@ -564,7 +677,7 @@ fn refusal_status(why: Refusal) -> u64 {
         Refusal::BadBuffer => DISPLAY_E_BAD_BUFFER,
         Refusal::Resources => DISPLAY_E_NOT_SUPPORTED,
         Refusal::Busy => DISPLAY_E_BUSY,
-        Refusal::Lost => DISPLAY_E_BUSY,
+        Refusal::Lost => DISPLAY_E_DEVICE_LOST,
     }
 }
 

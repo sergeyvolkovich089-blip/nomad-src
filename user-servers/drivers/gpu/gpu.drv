@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<!-- The virtio video card (drv-virtio-gpu), 1af4:1050: virtio-gpu-pci
+     and virtio-vga. srv-display claims the class.
+     No irq: every command is waited for, and the monitors are re-read
+     when the server asks.
+     The DMA pool holds the control queue and its command page run. The
+     images live in srv-display's frames, mapped here for reading.
+     The stop program resets the card (device_status = 0), which also
+     gives virtio-vga's screen back to the VGA framebuffer. The status
+     sits at BAR 2 + 0x1014 on virtio-vga and at BAR 4 + 0x14 on
+     virtio-gpu-pci. The other card's step does no harm: virtio-gpu-pci
+     has no BAR 2 (the step is skipped), and on virtio-vga BAR 4 + 0x14
+     is an address word of an MSI-X entry nobody arms. -->
+<driver class="display" name="gpu" exec="gpu.elf" rank="100">
+  <match bus="pci" id="1af4:1050"/>
+  <dma pages="96" bits="64"/>
+  <quiesce bar="2" offset="1014" size="1" value="00"/>
+  <quiesce bar="4" offset="14" size="1" value="00"/>
+</driver>

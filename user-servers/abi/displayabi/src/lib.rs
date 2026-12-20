@@ -6,9 +6,16 @@
 
 #![no_std]
 
+mod backend_proto;
 mod proto;
 
 pub use proto::*;
+
+/// The private protocol between srv-display and a video card's driver
+/// (`proto/display_backend.nidl`).
+pub mod backend {
+    pub use crate::backend_proto::*;
+}
 
 /// Bytes per pixel of every format this version knows.
 pub const BYTES_PER_PIXEL: u64 = 4;
@@ -135,9 +142,38 @@ pub const fn target_word(buffer: u32, config: u32) -> u64 {
     buffer as u64 | (config as u64) << 32
 }
 
+/// The PRESENT_OUTPUT `place` word: `x | y << 14 | w << 28 | h << 42 |
+/// output << 56`. 14 bits hold DIMENSION_MAX itself.
+pub const fn place_word(output: u32, damage: Rect) -> u64 {
+    const M: u64 = 0x3FFF;
+    (damage.x as u64 & M)
+        | (damage.y as u64 & M) << 14
+        | (damage.w as u64 & M) << 28
+        | (damage.h as u64 & M) << 42
+        | (output as u64 & 0xFF) << 56
+}
+
+/// The output and the damage of a `place` word.
+pub const fn place_of_word(word: u64) -> (u32, Rect) {
+    const M: u64 = 0x3FFF;
+    let damage = Rect {
+        x: (word & M) as u32,
+        y: (word >> 14 & M) as u32,
+        w: (word >> 28 & M) as u32,
+        h: (word >> 42 & M) as u32,
+    };
+    ((word >> 56) as u32, damage)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_holds_the_largest_rectangle() {
+        let r = Rect { x: 0, y: 8191, w: 8192, h: 8192 };
+        assert_eq!(place_of_word(place_word(255, r)), (255, r));
+    }
 
     #[test]
     fn the_words_round_trip() {

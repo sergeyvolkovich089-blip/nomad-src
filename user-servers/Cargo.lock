@@ -468,6 +468,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "drv-gpu"
+version = "0.1.0"
+dependencies = [
+ "drv-net",
+ "libnomad",
+ "mimoza-devabi",
+ "mimoza-displayabi",
+ "mimoza-drv",
+ "mimoza-libmalloc",
+ "mimoza-pci",
+ "virtio-drivers",
+]
+
+[[package]]
 name = "drv-net"
 version = "0.1.0"
 dependencies = [
@@ -1525,7 +1539,9 @@ dependencies = [
 name = "srv-display"
 version = "0.1.0"
 dependencies = [
+ "drv-gpu",
  "libnomad",
+ "mimoza-devabi",
  "mimoza-displayabi",
  "mimoza-libmalloc",
 ]

@@ -1503,7 +1503,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// (`dev.claim.brand.N`) may claim — an unstated policy serves
     /// no one, exactly like the LOAD door.
     fn claim(&mut self, tag: u64, device_id: u64, brand: u64) -> Reply {
-        if !self.claim_brands.contains(&brand) {
+        if !self.claims_at_all(brand) {
             return self.log_refuse(tag, "door", DEV_E_REFUSED);
         }
         // The gate's verdict, voiced (the claim's refusal path is the
@@ -1522,13 +1522,22 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             Err(ClaimRefusal::NoAuthority(_)) => {
                 return self.log_refuse(tag, "noauth", DEV_E_REFUSED)
             }
-            Err(ClaimRefusal::Running(idx)) => return self.mint_service(tag, idx, brand),
+            Err(ClaimRefusal::Running(idx)) => {
+                let driver = self.registry.devices[idx].driver;
+                if !self.may_claim(brand, self.registry.drivers[driver].manifest.serving_class) {
+                    return self.log_refuse(tag, "class", DEV_E_REFUSED);
+                }
+                return self.mint_service(tag, idx, brand);
+            }
         };
 
         // The best driver for the device — the rank ladder.
         let Some((driver, _rank)) = self.registry.best_match(idx) else {
             return self.log_refuse(tag, "nodrv", DEV_E_NO_DRIVER);
         };
+        if !self.may_claim(brand, self.registry.drivers[driver].manifest.serving_class) {
+            return self.log_refuse(tag, "class", DEV_E_REFUSED);
+        }
         if let Some(reply) = self.defer_claim(idx, driver, tag, brand) {
             return reply;
         }
@@ -1605,12 +1614,15 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     fn claim_class(&mut self, tag: u64, key: u64, selector: u64, brand: u64) -> Reply {
         // The door first — the role claim is a claim (the same brands,
         // the same refusal).
-        if !self.claim_brands.contains(&brand) {
+        if !self.claims_at_all(brand) {
             return self.log_refuse(tag, "door", DEV_E_REFUSED);
         }
         let (class, min_version) = devabi::dev_class_key_split(key).unwrap_or((0, 0));
         let (kind, _) = devabi::dev_selector_split(selector);
         if kind == devabi::DEV_SEL_ANY {
+            if !self.may_claim(brand, class) {
+                return self.log_refuse(tag, "class", DEV_E_REFUSED);
+            }
             // Any instance: the first that can serve at the version
             // asked, catalog order.
             let all = self.registry.instances_of(class);
@@ -1632,9 +1644,28 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             Ok(found) => found,
             Err(code) => return self.log_refuse(tag, "select", code),
         };
+        // The found class: a name alone does not say it in the key.
+        if !self.may_claim(brand, found_class) {
+            return self.log_refuse(tag, "class", DEV_E_REFUSED);
+        }
         match self.claim_instance(tag, inst, found_class, brand) {
             Some(reply) => reply,
             None => self.log_refuse(tag, "unserved", DEV_E_REFUSED),
+        }
+    }
+
+    /// Whether the brand may claim anything.
+    fn claims_at_all(&self, brand: u64) -> bool {
+        brand == devabi::DEV_BRAND_DISPLAY || self.claim_brands.contains(&brand)
+    }
+
+    /// Whether the brand may claim a driver of `class`. The video cards
+    /// are srv-display's alone, and nothing else is.
+    fn may_claim(&self, brand: u64, class: u32) -> bool {
+        if class == devabi::DEV_CLASS_DISPLAY {
+            brand == devabi::DEV_BRAND_DISPLAY
+        } else {
+            self.claim_brands.contains(&brand)
         }
     }
 
@@ -5149,6 +5180,52 @@ mod tests {
         let idx = dev.registry.device_index(rng_id).unwrap();
         assert!(matches!(dev.registry.devices[idx].state, DevState::Running));
         assert_eq!(dev.registry.devices[idx].claimer, 0);
+    }
+
+    /// A video driver serves one client and cannot check who it is: Dev
+    /// hands its door to srv-display's brand and to nobody else, however
+    /// the driver is named and whether or not it already runs.
+    #[test]
+    fn a_video_card_goes_to_the_display_server_alone() {
+        const SCREEN: u64 = devabi::DEV_BRAND_DISPLAY;
+        let (_world, mut dev) = dev_server();
+        dev.registry.install(
+            Manifest::parse(
+                b"<driver class=\"display\" name=\"gpu\" exec=\"gpu.elf\" rank=\"1\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+            )
+            .unwrap(),
+        );
+        let display = devabi::DEV_CLASS_DISPLAY as u64;
+        let by_index = devabi::dev_selector(devabi::DEV_SEL_INDEX, 0);
+        let by_device = devabi::dev_selector(devabi::DEV_SEL_DEVICE, VBLK);
+        // By class, by index, by device with and without the class, by slot.
+        let ways = [
+            (DEV_OP_CLAIM_CLASS, display, 0),
+            (DEV_OP_CLAIM_CLASS, display, by_index),
+            (DEV_OP_CLAIM_CLASS, display, by_device),
+            (DEV_OP_CLAIM_CLASS, 0, by_device),
+            (DEV_OP_CLAIM, VBLK, 0),
+        ];
+        let strangers_get_nothing = |dev: &mut Dev<FakeCalls, FakeKernel>| {
+            for (opcode, key, aux) in ways {
+                let r = dev.serve(Request { opcode, tag: 1, key, aux, fs_cap: VOID_CAP }, 1);
+                assert_eq!((r.status, r.out_cap), (DEV_E_REFUSED, VOID_CAP), "op {opcode} key {key:#x} aux {aux:#x}");
+            }
+        };
+        strangers_get_nothing(&mut dev);
+        let idx = dev.registry.device_index(VBLK).unwrap();
+        assert_eq!(dev.registry.devices[idx].state, DevState::Present, "nothing was started for them");
+
+        script_spawn(&mut dev);
+        let r = dev.serve(Request { opcode: DEV_OP_CLAIM_CLASS, tag: 2, key: display, aux: by_index, fs_cap: VOID_CAP }, SCREEN);
+        assert_eq!(r.status, DEV_OK);
+        assert_ne!(r.out_cap, VOID_CAP);
+        strangers_get_nothing(&mut dev);
+
+        // The brand opens nothing else.
+        let net = devabi::DEV_CLASS_NET as u64;
+        let r = dev.serve(Request { opcode: DEV_OP_CLAIM_CLASS, tag: 3, key: net, aux: 0, fs_cap: VOID_CAP }, SCREEN);
+        assert_eq!(r.status, DEV_E_REFUSED);
     }
 
     #[test]

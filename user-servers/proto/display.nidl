@@ -45,7 +45,17 @@
 /// configuration names every output that stays on: an output left out
 /// is switched off. A buffer shown by the configuration cannot be
 /// destroyed (E_BUSY) until a later commit moves the output away.
-protocol display version 2;
+///
+/// **v3 (2026-12-20): hardware outputs** (DISPLAY.md §12). With
+/// FEATURE_HARDWARE a video card's driver shows the buffers and PRESENT
+/// is a page flip: the presented buffer is the one on the output, so
+/// it answers E_BUSY to BUF_DESTROY until another one replaces it.
+/// PRESENT shows on the first lit output, PRESENT_OUTPUT on any. While
+/// nothing is lit, PRESENT lights the first connected output in its
+/// preferred mode, and the configuration revision stays. When the
+/// owner of a shown buffer goes, its outputs go dark and the revision
+/// moves on.
+protocol display version 3;
 prefix DISPLAY;
 out rust "abi/displayabi/src/proto.rs";
 out c "include/nomad/proto/display.h";
@@ -81,6 +91,9 @@ const BYTES_MAX: u64 = 134217728;
 const FEATURE_PRESENT_SYNC: u64 = 1;
 /// The caller holds the master role.
 const FEATURE_MASTER: u64 = 2;
+/// A video card's driver shows the buffers (modes, several outputs,
+/// page flips), not a copy into the boot framebuffer.
+const FEATURE_HARDWARE: u64 = 4;
 
 /// Success.
 status OK = 0;
@@ -105,6 +118,9 @@ status E_NO_MEMORY = 7;
 status E_BUSY = 8;
 /// The backend cannot do this (a format other than the output's).
 status E_NOT_SUPPORTED = 9;
+/// The video card stopped answering. Its outputs are unusable until
+/// the server restarts.
+status E_DEVICE_LOST = 10;
 
 /// ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
 const OP_PENDING: u64 = 0;
@@ -264,5 +280,20 @@ op ATOMIC_STATUS = 10 {
     reply {
         r0 state: u64;
         r1 detail: u64;
+    }
+}
+
+/// PRESENT on a chosen output (master only). The output must be lit.
+op PRESENT_OUTPUT = 11 {
+    request {
+        /// `buffer | config_revision << 32`.
+        a target: u64;
+        /// `x | y << 14 | w << 28 | h << 42 | output << 56`: the damaged
+        /// rectangle (zero: the whole buffer) and the output id.
+        b place: u64;
+    }
+    reply {
+        /// The server's present sequence number after this one.
+        r0 sequence: u64;
     }
 }

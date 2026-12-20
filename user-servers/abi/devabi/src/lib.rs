@@ -510,6 +510,11 @@ pub const DEV_BRAND_SERVICE: u64 = u32::from_le_bytes(*b"devs") as u64;
 /// `srv-acpi`'s brand at Dev's door: the one sender of
 /// [`DEV_OP_PLATFORM`], and nothing else there is for it.
 pub const DEV_BRAND_PLATFORM: u64 = u32::from_le_bytes(*b"devp") as u64;
+/// `srv-display`'s brand at Dev's door: the one claimer of
+/// [`DEV_CLASS_DISPLAY`], and it claims nothing else. A video driver
+/// serves a single client and cannot tell two apart (the claimed cap
+/// carries the claimer's brand), so Dev decides who that client is.
+pub const DEV_BRAND_DISPLAY: u64 = u32::from_le_bytes(*b"devv") as u64;
 /// The `aux` flag of a **platform provider** grant Init conveys to Dev
 /// (`ROLE_SERVICE`, a delegable ref on the service endpoint of an
 /// Init-spawned platform driver — the RTC, the power button). The low

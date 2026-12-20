@@ -1,0 +1,168 @@
+/// The private protocol between srv-display and a video card's driver
+/// (DISPLAY.md §12): a driver of the catalog class `display` serves it
+/// on its door, and srv-display is the one client. srv-dev lets only
+/// srv-display's brand (DEV_BRAND_DISPLAY) claim a driver of this class,
+/// so the driver does not check who calls.
+///
+/// **Direction.** Only srv-display calls, the driver only answers. A
+/// call returns when the card has done the work, so the server never
+/// has to guess what the hardware holds. Nothing here may call back
+/// into srv-display: both loops would wait for each other.
+///
+/// **Buffers.** srv-display owns the memory. BUF_BEGIN names a buffer
+/// and its layout, BUF_PIECES conveys its frames (READ | MAP
+/// references, four to a call), and the driver maps each one for the
+/// card's reads. BUF_REMOVE answers OK only after the card has let the
+/// buffer go and the DMA mappings are gone. The frames may return to
+/// the pool only then, and the kernel refuses to take them earlier.
+///
+/// **Configurations.** STAGE collects the outputs that stay on, CHECK
+/// judges the whole set, APPLY programs it. An output that is not
+/// staged goes dark.
+///
+/// **Topology.** CARD_INFO re-reads the card's monitors. A new revision
+/// means the outputs or their modes have changed.
+///
+/// When the session ends, the driver turns every output off and drops
+/// every buffer.
+protocol display_backend version 1;
+prefix DISPLAY_BACKEND;
+out rust "abi/displayabi/src/backend_proto.rs";
+out c "include/nomad/proto/display_backend.h";
+
+/// The outputs one configuration names at most.
+const OUTPUTS_MAX: u64 = 8;
+
+/// CARD_INFO flags.
+/// PRESENT copies the image into the card: the buffer is free for the
+/// next frame as soon as the call returns, even while it is shown.
+const FLAG_SYNC: u64 = 1;
+
+/// Success.
+status OK = 0;
+/// The opcode is not one this driver speaks.
+status E_BAD_OPCODE = 1;
+/// A malformed argument, or pieces that do not match the layout.
+status E_BAD_ARG = 2;
+/// No such output, or it has no monitor.
+status E_BAD_OUTPUT = 3;
+/// A mode the output does not publish.
+status E_BAD_MODE = 4;
+/// The buffer is unknown, incomplete or smaller than the mode.
+status E_BAD_BUFFER = 5;
+/// The card cannot drive the whole configuration at once.
+status E_RESOURCES = 6;
+/// The buffer is on an output.
+status E_BUSY = 7;
+/// The kernel or the card refused memory.
+status E_NO_MEMORY = 8;
+/// APPLY failed before the outputs changed.
+status E_UNTOUCHED = 9;
+/// APPLY failed and the previous configuration is back.
+status E_ROLLED_BACK = 10;
+/// The card does not answer. Nothing more is accepted.
+status E_LOST = 11;
+
+/// The card as it is now.
+op CARD_INFO = 1 {
+    reply {
+        /// `outputs | flags << 8 | formats << 16` (bit `f` of `formats`:
+        /// the card shows DISPLAY_FORMAT `f`).
+        r0 card: u64;
+        /// The topology revision.
+        r1 revision: u64;
+    }
+}
+
+/// An output by index.
+op OUTPUT = 2 {
+    request {
+        a index: u64;
+    }
+    reply {
+        /// `output id | connected << 32 | mode_count << 40`.
+        r0 output: u64;
+    }
+}
+
+/// A mode of an output, by index. The preferred one comes first.
+op MODE = 3 {
+    request {
+        a output: u64;
+        b index: u64;
+    }
+    reply {
+        /// `mode id | width << 32`.
+        r0 id_width: u64;
+        /// `height | refresh_mhz << 32`.
+        r1 height_refresh: u64;
+    }
+}
+
+/// Announce a buffer. Its pieces follow.
+op BUF_BEGIN = 4 {
+    request {
+        /// `buffer | width << 32 | height << 48`.
+        a buffer: u64;
+        /// `pitch | pieces << 32 | piece_order << 48 | format << 56`.
+        b layout: u64;
+    }
+}
+
+/// The next pieces, in order. With the last one the buffer is ready.
+/// A refusal drops the whole buffer.
+op BUF_PIECES = 5 {
+    request {
+        a buffer: u64;
+        /// How many caps the call carries (1..=4).
+        b count: u64;
+        cap0 piece0: frame;
+        cap1 piece1: frame;
+        cap2 piece2: frame;
+        cap3 piece3: frame;
+    }
+}
+
+/// Let a buffer go. After OK the card cannot reach its memory.
+op BUF_REMOVE = 6 {
+    request {
+        a buffer: u64;
+    }
+}
+
+/// Add an output to the staged configuration. Index 0 starts a new one.
+op STAGE = 7 {
+    request {
+        /// `output | mode << 32`.
+        a route: u64;
+        /// `buffer | index << 32`.
+        b buffer: u64;
+    }
+}
+
+/// Judge the staged configuration of `count` outputs (its buffers need
+/// not be known yet).
+op CHECK = 8 {
+    request {
+        a count: u64;
+    }
+}
+
+/// Program the staged configuration of `count` outputs. Zero turns
+/// everything off.
+op APPLY = 9 {
+    request {
+        a count: u64;
+    }
+}
+
+/// Show a buffer on a lit output.
+op PRESENT = 10 {
+    request {
+        /// `buffer | output << 32`.
+        a target: u64;
+        /// The damaged rectangle, as in the client protocol, already
+        /// cut to the mode.
+        b damage: u64;
+    }
+}

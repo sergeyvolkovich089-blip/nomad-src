@@ -12,3 +12,7 @@ boot = [
     # A stand-in until GiraffaDesktop is ported.
     { name = "compositor", role = "compositor", priority = 100, image = "compositor-smoke" },
 ]
+
+# srv-display claims it when the machine has a virtio video card
+# (scripts/debug.py run --gpu) and draws into the GOP otherwise.
+drivers = ["gpu"]
