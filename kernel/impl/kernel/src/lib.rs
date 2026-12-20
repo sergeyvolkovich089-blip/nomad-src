@@ -13,7 +13,7 @@ extern crate alloc;
 macro_rules! ktrace {
     ($($arg:tt)*) => {
         if cfg!(feature = "syscall-trace") {
-            crate::boot::trace(&alloc::format!($($arg)*));
+            crate::boot::trace_args(format_args!($($arg)*));
         }
     };
 }

@@ -1029,6 +1029,9 @@ dependencies = [
 [[package]]
 name = "mimoza-fs"
 version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
 
 [[package]]
 name = "mimoza-gio"
@@ -1072,6 +1075,7 @@ dependencies = [
  "libnomad",
  "libshared",
  "mimoza-libmalloc",
+ "nomad-rt",
  "wayland-c",
 ]
 
@@ -1101,6 +1105,7 @@ dependencies = [
  "mimoza-libmalloc",
  "mimoza-libposix",
  "mimoza-permabi",
+ "nomad-rt",
  "wayland-c",
 ]
 
@@ -1139,6 +1144,9 @@ version = "0.1.0"
 [[package]]
 name = "mimoza-permabi"
 version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
 
 [[package]]
 name = "mimoza-permgate"
@@ -1151,6 +1159,9 @@ dependencies = [
 [[package]]
 name = "mimoza-pipeabi"
 version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
 
 [[package]]
 name = "mimoza-platabi"
@@ -1228,7 +1239,12 @@ name = "nomad-rt"
 version = "0.1.0"
 dependencies = [
  "libnomad",
+ "libshared",
+ "mimoza-fs",
  "mimoza-libmalloc",
+ "mimoza-permabi",
+ "mimoza-pipeabi",
+ "rustc-std-workspace-alloc",
  "rustc-std-workspace-core",
 ]
 
@@ -1366,6 +1382,10 @@ checksum = "2ac66a5ee8adfc0986d3b0e067f00000f7825eb771709f89d0ab261b557d7268"
 dependencies = [
  "thiserror",
 ]
+
+[[package]]
+name = "rustc-std-workspace-alloc"
+version = "1.0.0"
 
 [[package]]
 name = "rustc-std-workspace-core"

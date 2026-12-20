@@ -454,7 +454,9 @@ pub trait FsBackend {
             ctime_sec: sec,
             ctime_nsec: ms * 1_000_000,
             size: st.size,
-            ino: u64::from_le_bytes(st.ident[..8].try_into().unwrap_or([0; 8])),
+            // Inode identity is per backing, not the content hash:
+            // separately named equal files must not be equivalent.
+            ino: (node as u64).wrapping_add(1),
         })
     }
 

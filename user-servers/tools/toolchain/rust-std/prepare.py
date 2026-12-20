@@ -55,9 +55,17 @@ def prepare(library, destination):
         "random": "mod nomad;\n        pub use nomad::fill_bytes;",
         "stdio": "mod nomad;\n        pub use nomad::*;",
         "args": "mod nomad;\n        pub use nomad::*;",
+        "thread": "mod nomad;\n        pub use nomad::*;",
+        "fs": "pub(super) mod nomad;\n        use nomad as imp;",
+        "env": "mod nomad;\n        pub use nomad::*;",
+        "paths": "mod nomad;\n        use nomad as imp;",
+        "process": "pub(super) mod nomad;\n        use nomad as imp;",
+        "pipe": "pub(super) mod nomad;\n        pub use nomad::{Pipe, pipe};",
     }.items():
         replace_once(sys / name / "mod.rs", '    target_os = "motor" => {',
                      f'    target_os = "nomad" => {{\n        {declaration}\n    }}\n    target_os = "motor" => {{')
+    replace_once(sys / "env/mod.rs", '    target_os = "motor",',
+                 '    target_os = "motor",\n    target_os = "nomad",')
     replace_once(sys / "args/mod.rs", '    target_os = "motor",',
                  '    target_os = "motor",\n    target_os = "nomad",')
     for primitive in ("mutex", "rwlock", "once", "condvar", "thread_parking"):
@@ -75,6 +83,52 @@ def prepare(library, destination):
     replace_once(sys / "thread_local/mod.rs", '        target_os = "solid_asp3" => {\n            mod solid;',
                  '        target_os = "nomad" => {\n            pub(crate) fn enable() {}\n        }\n'
                  '        target_os = "solid_asp3" => {\n            mod solid;')
+    # Reuse the pinned std command builder, including its env bookkeeping.
+    # Only the platform-dependent process methods are replaced.
+    proc = sys / "process/nomad.rs"
+    shutil.copyfile(sys / "process/unsupported.rs", proc)
+    replace_once(proc, 'use crate::num::NonZero;\n', '')
+    replace_once(proc, 'use crate::sys::unsupported;\n', '')
+    replace_once(proc, 'use crate::{fmt, io};', 'use crate::{fmt, io};\n#[path = "nomad/implementation.rs"]\npub(crate) mod native;\npub use native::{ExitStatus, ExitStatusError, Process};')
+    replace_once(proc, """        _default: Stdio,
+        _needs_stdin: bool,
+    ) -> io::Result<(Process, StdioPipes)> {
+        unsupported()
+    }""", """        default: Stdio,
+        needs_stdin: bool,
+    ) -> io::Result<(Process, StdioPipes)> {
+        native::spawn(self, default, needs_stdin)
+    }""")
+    replace_once(proc, """pub fn output(_cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    unsupported()
+}""", """pub fn output(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    native::output(cmd)
+}""")
+    contents = proc.read_text()
+    first = contents.index('#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]\npub struct ExitStatus')
+    last = contents.index('#[derive(PartialEq, Eq, Clone, Copy, Debug)]\npub struct ExitCode', first)
+    contents = contents[:first] + contents[last:]
+    first = contents.index('pub struct Process(!);')
+    last = contents.index("pub struct CommandArgs<'a>", first)
+    proc.write_text(contents[:first] + contents[last:])
+    replace_once(proc, "    MakePipe,", "    MakePipe,\n    Pipe(ChildPipe),")
+    replace_once(proc, '        pipe.diverge()', '        Stdio::Pipe(pipe)')
+    replace_once(proc, """pub fn read_output(
+    out: ChildPipe,
+    _stdout: &mut Vec<u8>,
+    _err: ChildPipe,
+    _stderr: &mut Vec<u8>,
+) -> io::Result<()> {
+    match out.diverge() {}
+}""", """pub fn read_output(
+    out: ChildPipe,
+    stdout: &mut Vec<u8>,
+    err: ChildPipe,
+    stderr: &mut Vec<u8>,
+) -> io::Result<()> {
+    native::read_output(out, stdout, err, stderr)
+}""")
+    replace_once(proc, 'panic!("no pids on this platform")', 'nomad_rt::exec::id()')
     shutil.copytree(HERE / "sys", sys, dirs_exist_ok=True)
 
 

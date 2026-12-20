@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+use alloc::vec::Vec;
 use core::marker::PhantomData;
 use slotmap::new_key_type;
 
@@ -519,27 +519,83 @@ pub const fn cap_id_from_handle<O: KernelObjectIndex>(
 /// устаревший хендл мёртв навсегда, безо всяких поколений и их предела
 /// в 65 536 переиспользований на слот (прежняя схема, Д-15).
 struct KindTable<T> {
-    map: BTreeMap<u64, T>,
+    map: CapEntries<T>,
     next_id: u64,
 }
 
-impl<T> KindTable<T> {
-    fn new() -> Self {
-        Self {
-            map: BTreeMap::new(),
-            next_id: 0,
+// Monotonic IDs append; lookup remains logarithmic. Removing entries
+// shifts the tail instead of allocating B-tree nodes. A temporary take
+// reserves an invisible entry (None) until the cross-lock operation ends.
+struct CapEntries<T> {
+    entries: Vec<(u64, Option<T>)>,
+}
+
+impl<T> CapEntries<T> {
+    fn new() -> Self { Self { entries: Vec::new() } }
+    fn index(&self, id: &u64) -> Result<usize, usize> {
+        self.entries.binary_search_by_key(id, |(key, _)| *key)
+    }
+    fn get(&self, id: &u64) -> Option<&T> {
+        self.entries.get(self.index(id).ok()?)?.1.as_ref()
+    }
+    fn get_mut(&mut self, id: &u64) -> Option<&mut T> {
+        let i = self.index(id).ok()?;
+        self.entries[i].1.as_mut()
+    }
+    fn remove(&mut self, id: &u64) -> Option<T> {
+        let i = self.index(id).ok()?;
+        self.entries[i].1.as_ref()?;
+        self.entries.remove(i).1
+    }
+    fn take_pending(&mut self, id: &u64) -> Option<T> {
+        let i = self.index(id).ok()?;
+        self.entries[i].1.take()
+    }
+    fn finish_pending(&mut self, id: &u64) -> bool {
+        let Ok(i) = self.index(id) else { return false };
+        if self.entries[i].1.is_some() { return false; }
+        self.entries.remove(i);
+        true
+    }
+    /// True iff the insertion occupies a new (not previously reserved) slot.
+    fn insert(&mut self, id: u64, value: T) -> Result<bool, CapError> {
+        match self.index(&id) {
+            Ok(i) => {
+                self.entries[i].1 = Some(value);
+                Ok(false)
+            }
+            Err(i) => {
+                crate::fallible::reserve(&mut self.entries, 1).map_err(|_| CapError::OutOfMemory)?;
+                self.entries.insert(i, (id, Some(value)));
+                Ok(true)
+            }
         }
     }
+    fn len(&self) -> usize { self.entries.len() }
+    fn iter(&self) -> impl Iterator<Item = (&u64, &T)> {
+        self.entries.iter().filter_map(|(id, val)| val.as_ref().map(|v| (id, v)))
+    }
+    fn values(&self) -> impl Iterator<Item = &T> { self.iter().map(|(_, v)| v) }
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.entries.iter_mut().filter_map(|(_, v)| v.as_mut())
+    }
+    fn retain(&mut self, mut pred: impl FnMut(&u64, &T) -> bool) {
+        self.entries.retain(|(id, v)| v.as_ref().is_none_or(|v| pred(id, v)));
+    }
+}
+
+impl<T> KindTable<T> {
+    fn new() -> Self { Self { map: CapEntries::new(), next_id: 0 } }
 }
 
 /// Одна таблица на каждый тип объекта. Считает живые записи: квота
 /// пер-процессных слотов (п.20) держится здесь, а не в сисколл-слое —
 /// обойти её нельзя ни mint-ом, ни grant-ом.
 pub struct ObjectTable<T> {
-    kinds: Box<[KindTable<T>]>,
+    kinds: Vec<KindTable<T>>,
     /// Квота живых записей (вставка сверх — `CapError::Limit`).
     limit: usize,
-    /// Число живых записей по всем видам (вставка/изъятие).
+    /// Число занятых записей, включая временно изъятые под откат.
     used: usize,
 }
 
@@ -557,7 +613,7 @@ pub const CAP_QUOTA_MAX: usize = 1 << 20;
 pub const CAP_LOW_WATER: usize = 32;
 /// Шаг роста кап-таблиц (слотов на каждую из owned/refs).
 pub const CAP_GROW_SLOTS: usize = 128;
-/// Оценка цены одного слота в куче ядра (узел BTreeMap + запись).
+/// Консервативная оценка цены слота с запасом на рост массива.
 pub const CAP_SLOT_BYTES: usize = 128;
 
 /// Страниц бюджета за `slots` слотов в обеих таблицах (owned + refs).
@@ -580,22 +636,24 @@ impl<T> ObjectTable<T> {
 
     /// Таблица с заданной квотой живых записей (init — из boot-цепочки).
     pub fn new_capped(limit: usize) -> Self {
-        Self {
-            kinds: (0..crate::kobject::OBJECT_TYPE_COUNT)
-                .map(|kind| {
-                    let mut table = KindTable::new();
-                    // Type 0 is IRQ: its first cap would be the handle 0
-                    // that IPC reads as "no cap" (2026-12-11: srv-acpi's
-                    // SCI line arrived without its cap). Skip index 0.
-                    if kind == crate::kobject::IRQKObj::OBJID {
-                        table.next_id = 1;
-                    }
-                    table
-                })
-                .collect(),
-            limit,
-            used: 0,
+        Self::try_new_capped(limit).expect("boot/test capability tables")
+    }
+
+    /// Allocate the per-kind directory before exposing a new process.
+    /// Each sorted array is initially empty; there is only one allocation.
+    pub fn try_new_capped(limit: usize) -> Result<Self, MapError> {
+        let mut kinds = Vec::new();
+        kinds.try_reserve_exact(crate::kobject::OBJECT_TYPE_COUNT)
+            .map_err(|_| MapError::OutOfMemory)?;
+        for kind in 0..crate::kobject::OBJECT_TYPE_COUNT {
+            let mut table = KindTable::new();
+            // Type 0 is IRQ: handle 0 means "no cap" in IPC.
+            if kind == crate::kobject::IRQKObj::OBJID {
+                table.next_id = 1;
+            }
+            kinds.push(table);
         }
+        Ok(Self { kinds, limit, used: 0 })
     }
 
     /// Текущая квота живых записей (для диагностики/тестов).
@@ -631,8 +689,8 @@ impl<T> ObjectTable<T> {
         taken
     }
 
-    /// Вставить значение под свежим монотонным ID. O(log n) на вставку
-    /// (BTreeMap, без линейного скана свободных слотов прежней схемы);
+    /// Вставить значение под свежим монотонным ID (добавление в конец
+    /// отсортированного массива);
     /// отказы — исчерпание квоты живых записей ([`CapError::Limit`], п.20)
     /// и 2^48 ID пер-типового пространства (TableExhausted).
     pub fn insert<O: KernelObjectIndex>(&mut self, v: T) -> Result<CapId<O>, CapError> {
@@ -644,10 +702,24 @@ impl<T> ObjectTable<T> {
         if id >= CAP_ID_LIMIT {
             return Err(CapError::TableExhausted);
         }
+        kind.map.insert(id, v)?;
         kind.next_id += 1;
-        kind.map.insert(id, v);
         self.used += 1;
         Ok(CapId::new(id as usize))
+    }
+
+    /// Detach without freeing the slot. Replacing this ID cannot allocate,
+    /// even if another thread fills the remaining quota before rollback.
+    fn take_pending_raw(&mut self, object_type: usize, index: usize) -> Option<T> {
+        self.kinds.get_mut(object_type)?.map.take_pending(&(index as u64))
+    }
+
+    fn finish_pending_raw(&mut self, object_type: usize, index: usize) {
+        if let Some(kind) = self.kinds.get_mut(object_type)
+            && kind.map.finish_pending(&(index as u64))
+        {
+            self.used -= 1;
+        }
     }
 
     /// Вернуть значение на место изъятия (откат неудачной операции).
@@ -660,19 +732,20 @@ impl<T> ObjectTable<T> {
     /// поколение и убивал хендл отправителя.
     pub fn replace<O: KernelObjectIndex>(&mut self, id: CapId<O>, v: T) -> Result<(), CapError> {
         let kind = self.kinds.get_mut(O::OBJID).ok_or(CapError::InvalidType)?;
-        if kind.map.insert(id.0 as u64, v).is_none() {
+        if kind.map.insert(id.0 as u64, v)? {
             self.used += 1; // откат изъятия — запись снова жива
         }
         Ok(())
     }
 
-    /// Живые значения вида `object_type` (числом — для kill-каскада
-    /// п.7/п.10: object id AS-капов умирающего процесса).
+    /// Borrow live values without copying the table (also used by teardown
+    /// under memory pressure).
+    pub fn values_of_type_iter(&self, object_type: usize) -> impl Iterator<Item = &T> {
+        self.kinds.get(object_type).into_iter().flat_map(|k| k.map.values())
+    }
+
     pub fn values_of_type(&self, object_type: usize) -> Vec<&T> {
-        match self.kinds.get(object_type) {
-            Some(k) => k.map.values().collect(),
-            None => Vec::new(),
-        }
+        self.values_of_type_iter(object_type).collect()
     }
 
     // ---------- Тип-стёртый доступ (только перенос капов в IPC) ----------
@@ -706,7 +779,7 @@ impl<T> ObjectTable<T> {
         v: T,
     ) -> Result<(), CapError> {
         let kind = self.kinds.get_mut(object_type).ok_or(CapError::InvalidType)?;
-        if kind.map.insert(index as u64, v).is_none() {
+        if kind.map.insert(index as u64, v)? {
             self.used += 1;
         }
         Ok(())
@@ -722,8 +795,8 @@ impl<T> ObjectTable<T> {
         if id >= CAP_ID_LIMIT {
             return Err(CapError::TableExhausted);
         }
+        kind.map.insert(id, v)?;
         kind.next_id += 1;
-        kind.map.insert(id, v);
         self.used += 1;
         Ok(id as usize)
     }
@@ -747,31 +820,21 @@ impl<T> ObjectTable<T> {
         }
     }
 
-    /// Изъять все записи вида, удовлетворяющие предикату; вернуть изъятые
-    /// `(id, значение)` (п.20: глобальное гашение ссылок при revoke).
-    pub fn drain_where(
+    /// In-place revocation; it must be possible to remove capabilities
+    /// without allocating a list of the entries being removed.
+    pub fn remove_where(
         &mut self,
         object_type: usize,
         mut pred: impl FnMut(&T) -> bool,
-    ) -> Vec<(usize, T)> {
-        let mut out = Vec::new();
-        let Some(kind) = self.kinds.get_mut(object_type) else {
-            return out;
-        };
-        let ids: Vec<u64> = kind
-            .map
-            .iter()
-            .filter(|(_, v)| pred(v))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
-            if let Some(v) = kind.map.remove(&id) {
-                self.used -= 1;
-                out.push((id as usize, v));
-            }
-        }
-        out
+    ) -> usize {
+        let Some(kind) = self.kinds.get_mut(object_type) else { return 0 };
+        let before = kind.map.len();
+        kind.map.retain(|_, value| !pred(value));
+        let removed = before - kind.map.len();
+        self.used -= removed;
+        removed
     }
+
 }
 
 // ---------- Процесс ----------
@@ -922,11 +985,35 @@ impl<A: Arch> Process<A> {
     /// (`TG_QUOTA_CAPS` группы; UNLIMITED → [`DEFAULT_CAP_QUOTA`]).
     /// Заряд PROCS — тоже на вызывающем (как у `with_vm_and_group`).
     pub fn with_vm_group_quota(vm: A::Vm, group: usize, ceiling: usize) -> Self {
+        Self::try_with_vm_group_quota(vm, group, ceiling).expect("boot/test process tables")
+    }
+
+    /// AS_CREATE is fallible even after the page-table root was allocated.
+    /// If either capability directory fails, retire that fresh VM explicitly.
+    pub fn try_with_vm_group_quota(vm: A::Vm, group: usize, ceiling: usize) -> Result<Self, MapError> {
+        Self::try_with_vm_group_quota_using(
+            vm, group, ceiling, ObjectTable::try_new_capped, ObjectTable::try_new_capped,
+        )
+    }
+
+    fn try_with_vm_group_quota_using(
+        mut vm: A::Vm,
+        group: usize,
+        ceiling: usize,
+        make_owned: impl FnOnce(usize) -> Result<ObjectTable<CapabilityData>, MapError>,
+        make_refs: impl FnOnce(usize) -> Result<ObjectTable<CapabilityReference>, MapError>,
+    ) -> Result<Self, MapError> {
         let start = ceiling.min(DEFAULT_CAP_QUOTA);
-        Self {
-            vm,
-            owned: ObjectTable::new_capped(start),
-            refs: ObjectTable::new_capped(start),
+        let tables = make_owned(start).and_then(|owned| make_refs(start).map(|refs| (owned, refs)));
+        let (owned, refs) = match tables {
+            Ok(tables) => tables,
+            Err(e) => {
+                vm.teardown();
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            vm, owned, refs,
             tasks: 0,
             ever_attached: false,
             group: Some(group),
@@ -935,7 +1022,7 @@ impl<A: Arch> Process<A> {
             reserves: crate::reserve::ReserveMap::new(),
             cap_ceiling: ceiling,
             cap_pages: 0,
-        }
+        })
     }
 
     /// Зарегистрировать upcall-точку доната (шаг 23): только сам процесс
@@ -1274,8 +1361,7 @@ impl<A: Arch> Process<A> {
     /// Возвращает число изъятых. Тип-стёртый — вызывается из ProcessTable.
     pub fn remove_refs_by_object_raw(&mut self, object_type: usize, object_id: usize) -> usize {
         self.refs
-            .drain_where(object_type, |r| r.object_id() == object_id)
-            .len()
+            .remove_where(object_type, |r| r.object_id() == object_id)
     }
 
     /// Изъять ссылку БЕЗ декремента источника: декремент делает ядро
@@ -1286,6 +1372,31 @@ impl<A: Arch> Process<A> {
         id: CapId<O>,
     ) -> Option<CapabilityReference> {
         self.refs.take(id)
+    }
+
+    pub fn take_reference_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) -> Option<CapabilityReference> {
+        self.refs.take_pending_raw(O::OBJID, id.index())
+    }
+
+    pub fn finish_reference_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) {
+        self.refs.finish_pending_raw(O::OBJID, id.index());
+    }
+
+    /// For a release/revoke which can fail after the process lock is dropped.
+    pub fn take_owned_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) -> Option<CapabilityData> {
+        self.owned.take_pending_raw(O::OBJID, id.index())
+    }
+
+    pub fn remove_owned_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) -> Result<CapabilityData, CapError> {
+        let cap = self.owned.get(id).ok_or(CapError::NotFound)?;
+        if cap.reference_count() > 1 {
+            return Err(CapError::HasReferences);
+        }
+        self.take_owned_pending(id).ok_or(CapError::NotFound)
+    }
+
+    pub fn finish_owned_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) {
+        self.owned.finish_pending_raw(O::OBJID, id.index());
     }
 
     /// Вернуть изъятую ссылку на место (откат кап-передачи: справа
@@ -1399,6 +1510,14 @@ impl<A: Arch> Process<A> {
     /// `ProcessTable::decrement_source`. Иначе счётчик владельца навсегда
     /// останется завышенным, а `remove_owned_capability` — заблокированным
     /// `HasReferences`.
+    pub fn take_ref_pending_raw(&mut self, object_type: usize, index: usize) -> Option<CapabilityReference> {
+        self.refs.take_pending_raw(object_type, index)
+    }
+
+    pub fn finish_ref_pending_raw(&mut self, object_type: usize, index: usize) {
+        self.refs.finish_pending_raw(object_type, index);
+    }
+
     pub fn take_ref_raw(&mut self, object_type: usize, index: usize) -> Option<CapabilityReference> {
         self.refs.take_raw(object_type, index)
     }
@@ -1517,7 +1636,7 @@ impl<A: Arch> Process<A> {
     /// Убрать владельческую запись по объекту (epoch-lite: последняя
     /// ссылка закрыта — запись больше не нужна). true — нашлась.
     pub fn remove_owned_by_object<O: KernelObjectIndex>(&mut self, object_id: usize) -> bool {
-        let Some(kind) = self.owned.kinds.get_mut(O::OBJID) else {
+        let Some(kind) = self.owned.kinds.get(O::OBJID) else {
             return false;
         };
         let Some(key) = kind
@@ -1528,7 +1647,7 @@ impl<A: Arch> Process<A> {
         else {
             return false;
         };
-        kind.map.remove(&key).is_some()
+        self.owned.take::<O>(CapId::new(key as usize)).is_some()
     }
 
     /// Уменьшить счётчик владельческой записи объекта (глобальный
@@ -1617,16 +1736,16 @@ impl<A: Arch> Process<A> {
 
     // ---------- Задачи ----------
 
-    /// Все живые ссылки: (OBJID, ID, объект) — teardown каскадом
-    /// закрывает каждую.
+    /// All live references, borrowed from the process (OBJID, ID, object).
+    /// The removed process is private to teardown so no snapshot is needed.
+    pub fn refs_iter(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        self.refs.kinds.iter().enumerate().flat_map(|(objid, kind)| {
+            kind.map.iter().map(move |(id, r)| (objid, *id as usize, r.referenced_object))
+        })
+    }
+
     pub fn refs_snapshot(&self) -> Vec<(usize, usize, usize)> {
-        let mut out = Vec::new();
-        for (objid, kind) in self.refs.kinds.iter().enumerate() {
-            for (id, r) in kind.map.iter() {
-                out.push((objid, *id as usize, r.referenced_object));
-            }
-        }
-        out
+        self.refs_iter().collect()
     }
 
     /// Адресное пространство процесса (трансляция — валидация буферов).
@@ -1653,12 +1772,12 @@ impl<A: Arch> Process<A> {
     /// Живые object id owned-капов вида `O` (kill-каскад п.7/п.10:
     /// снять записи SPACES умирающего процесса — aspace.rs требует
     /// «запись AS обязан снимать kill-путь»).
+    pub fn owned_object_ids_iter<O: KernelObjectIndex>(&self) -> impl Iterator<Item = usize> + '_ {
+        self.owned.values_of_type_iter(O::OBJID).map(|d| d.object_id())
+    }
+
     pub fn owned_object_ids<O: KernelObjectIndex>(&self) -> Vec<usize> {
-        self.owned
-            .values_of_type(O::OBJID)
-            .iter()
-            .map(|d| d.object_id())
-            .collect()
+        self.owned_object_ids_iter::<O>().collect()
     }
 
     // ---------- Отображение user-памяти ----------
@@ -1789,6 +1908,7 @@ impl<A: Arch> Process<A> {
         let page = PageSize::Kb4.bytes();
         let flags = MemoryFlags::for_rights(rights.union(Rights::MAP))?
             | crate::frames::CacheAttr::Wb.flags();
+        self.anon.prepare_insert(va.as_usize(), len, owner)?;
         let mut i = 0;
         while i < phys.len() {
             let mut j = i + 1;
@@ -1805,7 +1925,7 @@ impl<A: Arch> Process<A> {
             }
             i = j;
         }
-        self.anon.insert(va.as_usize(), len, owner);
+        self.anon.insert_prepared(va.as_usize(), len, owner);
         Ok(())
     }
 
@@ -1822,7 +1942,12 @@ impl<A: Arch> Process<A> {
     ) -> Result<(), MapError> {
         let page = PageSize::Kb4.bytes();
         let mark = freed.len();
-        for piece in self.anon.pieces(va.as_usize(), len) {
+        self.anon.prepare_remove(va.as_usize(), len)?;
+        let count = self.anon.pieces_iter(va.as_usize(), len)
+            .try_fold(0usize, |sum, p| sum.checked_add(p.len.div_ceil(page)))
+            .ok_or(MapError::OutOfMemory)?;
+        crate::fallible::reserve(freed, count)?;
+        for piece in self.anon.pieces_iter(va.as_usize(), len) {
             for off in (0..piece.len).step_by(page) {
                 match self.vm.translate(VirtualAddress::new(piece.va + off)) {
                     Some((phys, _)) => freed.push((phys, piece.owner)),
@@ -1837,8 +1962,77 @@ impl<A: Arch> Process<A> {
             freed.truncate(mark);
             return Err(e);
         }
-        self.anon.remove(va.as_usize(), len);
+        self.anon.remove_prepared(va.as_usize(), len);
         Ok(())
+    }
+
+    /// Transfer anonymous memory while the caller holds both process
+    /// locks (one for an intra-process move). The quota callback runs
+    /// after all extent storage is reserved, before the VM transaction.
+    /// The caller refunds the charge if the VM refuses the move.
+    pub fn move_anon_to<E: From<MapError>>(
+        &mut self,
+        mut dst: Option<&mut Self>,
+        src_va: usize,
+        dst_va: usize,
+        len: usize,
+        rights: Rights,
+        charge: impl FnOnce(&[crate::anon::AnonPiece]) -> Result<(), E>,
+    ) -> Result<Vec<crate::anon::AnonPiece>, E> {
+        let page = PageSize::Kb4.bytes();
+        let src_end = src_va.checked_add(len).ok_or(MapError::OutOfRegion)?;
+        let dst_end = dst_va.checked_add(len).ok_or(MapError::OutOfRegion)?;
+        if len == 0 || !len.is_multiple_of(page) {
+            return Err(MapError::InvalidLength.into());
+        }
+        if !src_va.is_multiple_of(page) || !dst_va.is_multiple_of(page) {
+            return Err(MapError::NotAligned.into());
+        }
+        if dst.is_none() && src_va < dst_end && dst_va < src_end {
+            return Err(MapError::AlreadyMapped.into());
+        }
+        let flags = MemoryFlags::for_rights(rights.union(Rights::MAP))?
+            | crate::frames::CacheAttr::Wb.flags();
+        if !self.anon.covers(src_va, len) {
+            return Err(MapError::NotMapped.into());
+        }
+        let target = dst.as_deref().unwrap_or(self);
+        if self.reserves.overlaps(src_va, len) || target.reserves.overlaps(dst_va, len) {
+            return Err(MapError::AlreadyMapped.into());
+        }
+        target.vm.check_unmapped_user(VirtualAddress::new(dst_va), len)?;
+        let group = target.group;
+        let mut pieces = Vec::new();
+        for piece in self.anon.pieces_iter(src_va, len) {
+            crate::fallible::reserve(&mut pieces, 1)?;
+            pieces.push(piece);
+        }
+        if let Some(target) = dst.as_deref_mut() {
+            self.anon.prepare_remove(src_va, len)?;
+            target.anon.prepare_move_growth(pieces.len())?;
+        } else {
+            // Both changes share one array: a cut may split an existing
+            // extent in two, then each destination piece adds one.
+            self.anon.prepare_move_growth(pieces.len() + 1)?;
+        }
+        charge(&pieces)?;
+
+        // Architecturally atomic on error. No metadata mutation or
+        // allocation follows a failed VM transaction.
+        self.vm.move_pages(
+            dst.as_deref_mut().map(|p| &mut p.vm),
+            VirtualAddress::new(src_va),
+            VirtualAddress::new(dst_va),
+            len,
+            flags,
+        )?;
+        self.anon.remove_prepared(src_va, len);
+        let target = dst.unwrap_or(self);
+        for piece in &pieces {
+            let owner = AnonOwner { group, ..piece.owner };
+            target.anon.insert_prepared(dst_va + (piece.va - src_va), piece.len, owner);
+        }
+        Ok(pieces)
     }
 
     /// Покрыт ли `[va, va + len)` анонимной памятью этого AS целиком.
@@ -1874,7 +2068,7 @@ impl<A: Arch> Process<A> {
     /// — после него физадресов уже не прочесть.
     pub fn drain_anon(&mut self, mut f: impl FnMut(PhysicalAddress, AnonOwner)) {
         let page = PageSize::Kb4.bytes();
-        for piece in self.anon.drain() {
+        for piece in self.anon.drain_iter() {
             for off in (0..piece.len).step_by(page) {
                 if let Some((phys, _)) = self.vm.translate(VirtualAddress::new(piece.va + off)) {
                     f(phys, piece.owner);
@@ -1895,13 +2089,20 @@ impl<A: Arch> Process<A> {
     ) -> Result<(), MapError> {
         // W^X и кодировку прав решает единственная точка перевода —
         // `for_rights`; MAP в наборе — как у map_user (политика шва).
-        if self.reserves.overlaps(va.as_usize(), len) {
-            // Резерв хранит свои права: смена прав по его кускам — не
-            // в этом раунде (PLAN 5.4), честный отказ.
+        let flags = MemoryFlags::for_rights(rights.union(Rights::MAP))?;
+        if !self.reserves.overlaps(va.as_usize(), len) {
+            return self.vm.protect(va, len, flags);
+        }
+        // A present x86 user leaf is readable even without WRITE/EXEC.
+        // Do not accept a no-access reservation change which would deny
+        // future faults but silently leave committed pages readable.
+        if !rights.intersects(Rights::READ | Rights::WRITE | Rights::EXEC) {
             return Err(MapError::PermissionDenied);
         }
-        let flags = MemoryFlags::for_rights(rights.union(Rights::MAP))?;
-        self.vm.protect(va, len, flags)
+        let plan = self.reserves.plan_protect(va.as_usize(), len, rights)?;
+        self.vm.protect_sparse(va, len, flags)?;
+        self.reserves.apply_protect(&plan, rights);
+        Ok(())
     }
 
     /// Reserve an unmapped user interval under the process lock.
@@ -1921,7 +2122,7 @@ impl<A: Arch> Process<A> {
         if self.reserves.occupied_count() >= crate::reserve::MAX_RESERVES {
             return Err(MapError::OutOfMemory);
         }
-        if !self.reserves.insert(va, len, crate::reserve::Reserve { owner, pool_serial, rights }) {
+        if !self.reserves.insert(va, len, crate::reserve::Reserve { owner, pool_serial, rights })? {
             return Err(MapError::AlreadyMapped);
         }
         Ok(())
@@ -1998,6 +2199,158 @@ mod tests {
     fn process() -> Process<TestArch> {
         //possibly incorrect
         Process::new()
+    }
+
+    #[test]
+    fn anon_map_metadata_oom_precedes_vm_mapping() {
+        let (vm, state) = MockVm::new(0);
+        let mut p = Process::<TestArch>::with_vm(vm);
+        let owner = AnonOwner { pool: 1, group: None };
+        let va = VirtualAddress::new(0x1000);
+        let frames = [PhysicalAddress::new(0x8000)];
+        crate::fallible::fail_next_growth();
+        assert_eq!(p.map_anon(va, &frames, Rights::READ, owner), Err(MapError::OutOfMemory));
+        assert_eq!(state.lock().unwrap().calls, 0);
+        assert_eq!(p.anon().bytes(), 0);
+        p.map_anon(va, &frames, Rights::READ, owner).unwrap();
+        assert_eq!(p.anon().bytes(), 4096);
+    }
+
+    #[test]
+    fn anon_move_metadata_oom_precedes_quota_and_vm_changes() {
+        let (vm, src_state) = MockVm::new(0);
+        let mut src = Process::<TestArch>::with_vm(vm);
+        let (vm, dst_state) = MockVm::new(0);
+        let mut dst = Process::<TestArch>::with_vm(vm);
+        let owner = AnonOwner { pool: 1, group: None };
+        let src_va = 0x1000;
+        let dst_va = 0x4000;
+        src.map_anon(VirtualAddress::new(src_va), &[PhysicalAddress::new(0x8000)], Rights::READ, owner).unwrap();
+        let before = src_state.lock().unwrap().entries.clone();
+        for n in 0..2 {
+            // First allocation: source piece list. Second: target extents.
+            crate::fallible::fail_growth_after(n);
+            let result = src.move_anon_to(Some(&mut dst), src_va, dst_va, 4096, Rights::WRITE, |_| -> Result<(), MapError> {
+                panic!("quota must not be touched before metadata reservation")
+            });
+            assert!(matches!(result, Err(MapError::OutOfMemory)));
+            assert_eq!(src_state.lock().unwrap().entries, before);
+            assert!(dst_state.lock().unwrap().entries.is_empty());
+            assert_eq!(src.anon().bytes(), 4096);
+            assert_eq!(dst.anon().bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn anon_unmap_buffer_oom_preserves_mapping_and_owner() {
+        let (vm, state) = MockVm::new(0);
+        let mut p = Process::<TestArch>::with_vm(vm);
+        let owner = AnonOwner { pool: 1, group: None };
+        let va = VirtualAddress::new(0x1000);
+        let frames = [PhysicalAddress::new(0x8000)];
+        p.map_anon(va, &frames, Rights::READ, owner).unwrap();
+        let mut freed = Vec::new();
+        crate::fallible::fail_next_growth();
+        assert_eq!(p.unmap_user_collect(va, 4096, &mut freed), Err(MapError::OutOfMemory));
+        assert_eq!(state.lock().unwrap().entries.len(), 1);
+        assert_eq!(p.anon().bytes(), 4096);
+        assert!(freed.is_empty());
+        p.unmap_user_collect(va, 4096, &mut freed).unwrap();
+        assert!(state.lock().unwrap().entries.is_empty());
+        assert_eq!(p.anon().bytes(), 0);
+        assert_eq!(freed, alloc::vec![(frames[0], owner)]);
+    }
+
+    #[test]
+    fn cap_growth_failure_does_not_consume_id_or_quota() {
+        let mut t = ObjectTable::<u32>::new_capped(2);
+        crate::fallible::fail_next_growth();
+        assert!(matches!(t.insert::<TaskKObj>(1), Err(CapError::OutOfMemory)));
+        assert_eq!(t.used(), 0);
+        let id = t.insert::<TaskKObj>(2).unwrap();
+        assert_eq!(id.index(), 0);
+        assert_eq!(t.get(id), Some(&2));
+        assert_eq!(t.used(), 1);
+    }
+
+    #[test]
+    fn failed_ref_growth_rolls_back_source_count() {
+        let mut p = process();
+        let cap = p.insert_owned::<SyncKObj>(CapabilityData::new(10)).unwrap();
+        crate::fallible::fail_next_growth();
+        assert!(matches!(p.mint_reference(cap, Rights::WAIT, None), Err(CapError::OutOfMemory)));
+        assert_eq!(p.refs.used(), 0);
+        assert_eq!(p.owned_cap(cap).unwrap().reference_count(), 1);
+        let r = p.mint_reference(cap, Rights::WAIT, None).unwrap();
+        assert_eq!(r.index(), 0);
+        assert_eq!(p.owned_cap(cap).unwrap().reference_count(), 2);
+    }
+
+    #[test]
+    fn pending_cap_preserves_slot_and_quota_until_commit() {
+        let mut t = ObjectTable::<u32>::new_capped(2);
+        let a = t.insert::<TaskKObj>(1).unwrap();
+        assert_eq!(t.take_pending_raw(TaskKObj::OBJID, a.index()), Some(1));
+        assert!(t.get(a).is_none());
+        assert_eq!(t.used(), 1);
+        let b = t.insert::<TaskKObj>(2).unwrap();
+        assert!(matches!(t.insert::<TaskKObj>(3), Err(CapError::Limit)));
+        let cap = t.kinds[TaskKObj::OBJID].map.entries.capacity();
+        t.replace(a, 1).unwrap();
+        assert_eq!(t.kinds[TaskKObj::OBJID].map.entries.capacity(), cap);
+        assert_eq!(t.used(), 2);
+        assert_eq!(t.get(a), Some(&1));
+        assert_eq!(t.get(b), Some(&2));
+        assert_eq!(t.take_pending_raw(TaskKObj::OBJID, a.index()), Some(1));
+        t.finish_pending_raw(TaskKObj::OBJID, a.index());
+        assert_eq!(t.used(), 1);
+        let c = t.insert::<TaskKObj>(3).unwrap();
+        assert!(c.index() > b.index());
+        assert!(t.get(a).is_none());
+    }
+
+    #[test]
+    fn new_process_retires_vm_if_either_cap_directory_fails() {
+        for fail_owned in [true, false] {
+            let (vm, state) = MockVm::new(0);
+            let result = Process::<TestArch>::try_with_vm_group_quota_using(
+                vm, 9, 64,
+                |limit| {
+                    if fail_owned { Err(MapError::OutOfMemory) }
+                    else { ObjectTable::try_new_capped(limit) }
+                },
+                |_| {
+                    assert!(!fail_owned, "do not allocate refs after owned failed");
+                    Err(MapError::OutOfMemory)
+                },
+            );
+            assert!(matches!(result, Err(MapError::OutOfMemory)));
+            assert_eq!(state.lock().unwrap().teardowns, 1);
+        }
+    }
+
+    #[test]
+    fn revoke_reclaims_reference_slots_and_preserves_unrelated_refs() {
+        let (vm, _) = MockVm::new(0);
+        let mut p = Process::<TestArch>::with_vm_and_quota(vm, 3);
+        let a = p.insert_reference_value::<SyncKObj>(
+            CapabilityReference::raw(Rights::WAIT, 10, None)).unwrap();
+        let b = p.insert_reference_value::<SyncKObj>(
+            CapabilityReference::raw(Rights::WAIT, 20, None)).unwrap();
+        let c = p.insert_reference_value::<SyncKObj>(
+            CapabilityReference::raw(Rights::WAIT, 10, None)).unwrap();
+        assert_eq!(p.remove_refs_by_object_raw(SyncKObj::OBJID, 10), 2);
+        assert_eq!(p.remove_refs_by_object_raw(SyncKObj::OBJID, 10), 0);
+        assert!(p.ref_cap(a).is_none() && p.ref_cap(c).is_none());
+        assert_eq!(p.ref_cap(b).unwrap().object_id(), 20);
+        assert_eq!(p.refs_iter().count(), 1);
+        for id in [30, 40] {
+            p.insert_reference_value::<SyncKObj>(
+                CapabilityReference::raw(Rights::WAIT, id, None)).unwrap();
+        }
+        assert_eq!(p.refs.used(), 3);
+        assert!(matches!(p.insert_reference_value::<SyncKObj>(
+            CapabilityReference::raw(Rights::WAIT, 50, None)), Err(CapError::Limit)));
     }
 
     /// п.7: счётчик живых задач — инкременты спавна и dec'ы kill-пути;

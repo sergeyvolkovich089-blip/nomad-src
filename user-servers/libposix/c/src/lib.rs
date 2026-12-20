@@ -10,6 +10,8 @@ extern crate alloc;
 
 pub use libmalloc::global;
 pub use libposix;
+#[cfg(target_os = "none")]
+pub use nomad_rt::c as native_runtime;
 // libwayland's C ABI rides in the same archive (one Rust core per link).
 pub use wayland_c;
 

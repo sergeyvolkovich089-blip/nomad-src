@@ -1,0 +1,109 @@
+# nomad additions to <wctype.h>: llvm-libc 22 has only iswalpha.
+types:
+  - type_name: wctype_t
+  - type_name: wctrans_t
+functions:
+  - name: iswalnum
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+  - name: iswblank
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+  - name: iswcntrl
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+  - name: iswdigit
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+  - name: iswgraph
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+  - name: iswlower
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+  - name: iswprint
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+  - name: iswpunct
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+  - name: iswspace
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+  - name: iswupper
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+  - name: iswxdigit
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+  - name: iswctype
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: wint_t
+      - type: wctype_t
+  - name: wctype
+    standard:
+      - stdc
+    return_type: wctype_t
+    arguments:
+      - type: const char *
+  - name: towlower
+    standard:
+      - stdc
+    return_type: wint_t
+    arguments:
+      - type: wint_t
+  - name: towupper
+    standard:
+      - stdc
+    return_type: wint_t
+    arguments:
+      - type: wint_t
+  - name: towctrans
+    standard:
+      - stdc
+    return_type: wint_t
+    arguments:
+      - type: wint_t
+      - type: wctrans_t
+  - name: wctrans
+    standard:
+      - stdc
+    return_type: wctrans_t
+    arguments:
+      - type: const char *

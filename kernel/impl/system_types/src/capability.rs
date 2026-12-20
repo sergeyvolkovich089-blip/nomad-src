@@ -261,6 +261,8 @@ pub enum CapError {
     AlreadyMapped,
     #[error("квота процесса исчерпана")]
     Limit,
+    #[error("нехватка памяти для таблицы capabilities")]
+    OutOfMemory,
     #[error("ошибка пула кадров при ревокации")]
     Allocator,
     #[error("ресурс уже занят другим владельцем")]

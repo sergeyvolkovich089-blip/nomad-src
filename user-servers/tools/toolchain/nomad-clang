@@ -10,7 +10,7 @@ import sys
 
 def main():
     if len(sys.argv) < 3 or sys.argv[1] not in ("compile", "link", "shared"):
-        sys.exit("usage: nomad-clang {compile [--pic]|link [--dynamic|--shared]|shared [--soname NAME]} INPUT... -o OUTPUT")
+        sys.exit("usage: nomad-clang {compile [--pic]|link [--dynamic|--libc-shared|--shared]|shared [--soname NAME]} INPUT... -o OUTPUT")
 
     here = Path(__file__).resolve().parent
     default_sdk = here.parent if here.name == "bin" else here.parents[2] / "out/common/sdk"
@@ -23,8 +23,17 @@ def main():
     posix_shared = "--posix-shared" in args
     if posix_shared and subcmd != "link":
         sys.exit("nomad-clang: --posix-shared is a link flag")
+    # --cxx: native C++20, using the independent Nomad libc++ PAL.
+    cxx = "--cxx" in args
+    libc_shared = "--libc-shared" in args
     posix = "--posix" in args or posix_shared
-    args = [arg for arg in args if arg not in ("--posix", "--posix-shared")]
+    if libc_shared and (subcmd != "link" or posix or "--shared" in args):
+        sys.exit("nomad-clang: --libc-shared links native programs only")
+    if cxx and posix:
+        sys.exit("nomad-clang: native --cxx cannot be combined with --posix")
+    args = [arg for arg in args if arg not in ("--posix", "--posix-shared", "--cxx", "--libc-shared")]
+    if cxx and (posix_shared or subcmd == "shared" or "--dynamic" in args or "--shared" in args):
+        sys.exit("nomad-clang: use --cxx --libc-shared for native dynamic C++")
     if subcmd == "compile":
         if not (sdk / "include/nomad.h").is_file():
             sys.exit(f"Nomad SDK headers missing in {sdk}; run python3 scripts/build.py sdk")
@@ -37,9 +46,14 @@ def main():
         pic_flag = "-fPIC" if pic else "-fPIE"
         tls_flag = "-ftls-model=global-dynamic" if pic else "-ftls-model=local-exec"
         command = [
-            zig, "clang", "--target=x86_64-unknown-none-elf", "-std=c17",
-            "-ffreestanding", "-nostdinc", pic_flag, "-mno-red-zone",
+            zig, "clang", "--target=x86_64-unknown-none-elf", "-D__nomad__",
+            *(["-x", "c++", "-std=gnu++20", "-nostdinc++", "-fexceptions", "-fcxx-exceptions", "-frtti",
+               "-funwind-tables"] if cxx else ["-std=c17", "-ffreestanding"]),
+            "-nostdinc", pic_flag, "-mno-red-zone",
             "-fstack-protector-strong", "-Xclang", "-fstack-clash-protection", tls_flag,
+            # libc++'s headers wrap the C ones: they come first.
+            *(["-isystem", str(sdk / "c++/include")] if cxx else []),
+            *(["-isystem", str(sdk / "c++/platform")] if cxx else []),
             *(["-isystem", str(sdk / "posix/include")] if posix else []),
             "-isystem", str(sdk / "include"),
             "-isystem", str(Path(lib_dir[1]) / "include"), "-c", *args,
@@ -74,12 +88,15 @@ def main():
         ]
     else:
         lib = sdk / "lib"
-        inputs = [lib / name for name in ("crt1.o", "libc.a", "libposix.a" if posix else "libmalloc.a")]
+        inputs = [lib / name for name in ("crt1-shared.o" if libc_shared else "crt1.o",
+                                        "libc.so" if libc_shared else "libc.a",
+                                        "libposix.a" if posix else "libmalloc.a",
+                                        *(["libc++.so" if libc_shared else "libc++.a"] if cxx else []))]
         for path in inputs:
             if not path.is_file():
                 sys.exit(f"Nomad SDK input missing at {path}; run python3 scripts/build.py sdk")
-        crt, libc, malloc = map(str, inputs)
-        dynamic = "--dynamic" in args or posix_shared
+        crt, libc, malloc, *libcxx = map(str, inputs)
+        dynamic = "--dynamic" in args or posix_shared or libc_shared
         args = [arg for arg in args if arg != "--dynamic"]
         posix_dso = []
         if posix_shared:
@@ -96,12 +113,35 @@ def main():
                 if kind == "U":
                     posix_dso.extend((f"--undefined={name}", f"--export-dynamic-symbol={name}"))
             posix_dso.extend(("--no-as-needed", str(shared), "--as-needed"))
+        if libc_shared:
+            # Export only the strong imports not supplied by another DSO.
+            dsos = [*libcxx, libc]
+            def names(path, option):
+                output = subprocess.check_output(
+                    ["nm", "-D", option, "--format=posix", path], text=True,
+                )
+                return [line.split() for line in output.splitlines()]
+            provided = {row[0] for dso in dsos for row in names(dso, "--defined-only")}
+            imports = {row[0] for dso in dsos for row in names(dso, "-u") if row[1] == "U"}
+            exports = [flag for name in sorted(imports - provided)
+                       for flag in (f"--undefined={name}", f"--export-dynamic-symbol={name}")]
+            # Resolve compiler-builtins from the archive before seeing the
+            # DSO. The loader and allocator use these before libshared links.
+            bootstrap = [f"--undefined={n}" for n in ("memcpy", "memmove", "memset", "memcmp", "bcmp")]
+            command = [zig, "ld.lld", "-pie", "--no-dynamic-linker", "-e", "_start",
+                       "-z", "max-page-size=4096", "-z", "noexecstack", "--gc-sections",
+                       "-z", "separate-code", "-z", "now", "-z", "relro",
+                       *exports, *bootstrap, *(["--eh-frame-hdr"] if cxx else []), crt, *args, malloc,
+                       "--no-as-needed", *dsos, "--as-needed"]
+            os.execvp(zig, command)
         command = [
             zig, "ld.lld", *([] if dynamic else ["-static"]), "-pie",
             "--no-dynamic-linker", "-e", "_start",
             "-z", "max-page-size=4096", "-z", "noexecstack", "--gc-sections",
             "-z", "separate-code", "-z", "now", "-z", "relro",
-            crt, *args, *posix_dso, libc, malloc,
+            # The unwinder finds frames through PT_GNU_EH_FRAME.
+            *(["--eh-frame-hdr"] if cxx else []),
+            crt, *args, *posix_dso, *libcxx, libc, malloc,
         ]
     os.execvp(zig, command)
 

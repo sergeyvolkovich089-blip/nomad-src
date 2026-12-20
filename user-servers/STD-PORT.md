@@ -102,8 +102,8 @@ JSON-таргет с `-Zbuild-std` годится только для быстр
 | `fs` | Протокол `srv-fs`: `OPENAT`, `READ`/`WRITE` через кадры, `STAT`/`GETATTR`/`SETATTR`, `READDIR`, `CREATE` (в т. ч. симлинк), `REMOVE`, `RENAME`, `TRUNCATE`, `FSYNC`, `DUP` | В основном есть. Нет жёстких ссылок и блокировок файлов |
 | `io`, коды ошибок | `RawOsError = i32`, errno-совместимые коды — таблица `libposix/src/errno.rs`. Статусы серверов → `io::ErrorKind` | Сделать (S2). На ревью Motor это требовали |
 | `stdio` | Сейчас консоль поверх `srv-serial` (GIO-поток), затем терминал восстановления / PTY | Есть (serial) |
-| `pipe` и `Stdio::piped()` | **Нет.** Межпроцессных каналов в системе нет: `pipe` в `libposix` — кольцо внутри одного процесса (`libposix/src/pipe.rs`) | Пробел K3 |
-| `process` | `srv-exec`: `PM_OP_LAUNCH`/`ARGV`/`WAIT`/`KILL`/`STATUS`/`SIGNAL`. Карта fd ребёнка — блоб рождения в дисциплине `posix_spawn` (`SPAWN-FDMAP-REWORK.md`). Без `fork` по построению | Есть, кроме pipe и `current_exe` (K5) |
+| `pipe` и `Stdio::piped()` | Нативный клиент `nomad-rt::pipe` использует общий кадр и два канала srv-exec (`pipeabi`). Поддержаны `std::io::pipe`, `Stdio::piped`, `Stdio::from(PipeReader/PipeWriter)`, EOF, BrokenPipe и захват вывода без libposix | Реализовано (K3); только для управляемых процессов |
+| `process` | `srv-exec`: `PM_OP_LAUNCH`/`ARGV`/`WAIT`/`KILL`/`STATUS`/`SIGNAL`. Карта fd ребёнка — блоб рождения в дисциплине `posix_spawn` (`SPAWN-FDMAP-REWORK.md`). Без `fork` по построению | Есть, включая pipe; кроме file-based Stdio и `current_exe` (K5) |
 | `thread` | `TASK_CTX_CREATE` → `TASK_TLS` → `TASK_CTX_REGS` → `TASK_START`; стек — `MEM_ALLOC`+`MEM_MAP` с дырой-защитой ниже. `join` — `TASK_EXIT_BIND` на канал. `sleep` — `FUTEX_WAIT` с дедлайном на собственном слове (без IPC). `yield` — `TASK_YIELD` | Есть |
 | `thread_local` | Этап 1: ключи (`has_thread_local = false`), таблица ключей в блоке потока по базе FS. Этап 4: `PT_TLS` в загрузчике → нативный `#[thread_local]` | K2 |
 | `sync` | Примитивы std на futex (`Mutex`, `Condvar`, `RwLock`, `Once`, park). Ядерный futex с таймаутом есть (55/56), но **ключ — хендл sync-объекта, а не адрес**; std передаёт только адрес | K1 |
@@ -120,9 +120,9 @@ JSON-таргет с `-Zbuild-std` годится только для быстр
 |---|---|---|---|
 | K1 | **Futex по адресу** | `futex_wait(&AtomicU32, expected, timeout)` / `futex_wake(&AtomicU32)` | Ядро: `FUTEX_WAIT(uaddr, expected, deadline)` / `FUTEX_WAKE(uaddr, count)` с хешем по (AS, va), как приватный futex Linux. Временно — таблица вёдер в `nomad-rt`, но с `wake` → разбудить всех в ведре (см. ниже) |
 | K2 | `PT_TLS` в `libnomad::loader` | Быстрый `thread_local!` (`#[thread_local]`, модель local-exec для статического бинарника) | Блок TLS при создании потока, база FS — `TASK_TLS` |
-| K3 | Межпроцессные каналы | `Stdio::piped()`, `std::io::pipe` | Кольцо в общем кадре — тот же `libnomad::ring`, что предложен для ввода (`INPUT.md`, D6). Концы передаются капами через блоб рождения (новый `PLANE_PIPE` рядом с `PLANE_FS`/`PLANE_CONSOLE`) |
+| K3 | Межпроцессные каналы | `Stdio::piped()`, `std::io::pipe` | Кольцо `pipeabi` в общем кадре, DATA/ROOM, учёт держателей в srv-exec; передача через PM_OP_PIPE_PASS, birth context и отдельную tranche role 24 |
 | K4 | Энтропия ядра | `random` безопасного качества | `RDRAND` для старта; `SYS_RANDOM` — блокер безопасности по GAPS §4.1 |
-| K5 | `current_exe()`, текущий каталог | Абсолютный путь образа, `env::current_dir` | `srv-exec` кладёт абсолютный путь образа в блоб рождения; cwd — хендл файловой сессии |
+| K5 | `current_exe()`, текущий каталог | С 2026-12-20 `env::current_dir` и `set_current_dir` используют нативный cwd из birth blob (строка в namespace). | `srv-exec` должен ещё передать достоверный абсолютный путь образа; закрепить cwd хендлом файловой сессии и автоматически наследовать его в spawn. |
 | K6 | DNS-резолвер | `ToSocketAddrs` для имён | Резолвер в `srv-net` (в GAPS — этап 2, п. 12) |
 | K7 | Раскрутка | `panic=unwind`, `catch_unwind`, бэктрейсы | `PT_GNU_EH_FRAME` в загрузчике + llvm libunwind |
 | K8 | Сообщение о переполнении стека | «thread … has overflowed its stack» | Фолт на защитной странице через `TASK_FAULT_BIND` (уже есть) — необязательно |
@@ -151,13 +151,13 @@ JSON-таргет с `-Zbuild-std` годится только для быстр
 
 **Этап 3 — fs, потоки, процессы.**
 
-- `std::fs` поверх `srv-fs`, `thread::spawn`/`join`, `process::Command` без перехвата вывода.
+- `std::fs` поверх `srv-fs`, `thread::spawn`/`join`, `process::Command` с нативным перехватом stdout/stderr.
 - Прогон тестов std на nomad: порт `remote-test-server` (поверх TCP `srv-net` или serial), чтобы `x.py test library/std --target x86_64-unknown-nomad` гонял тесты в QEMU (Motor тоже запускает собранные тестовые бинарники в своих ВМ; механизм `remote-test-server` — штатный для кросс-таргетов rustc).
 
 **Этап 4 — сеть и закрытие пробелов.**
 
 - `std::net` (TCP/UDP IPv4).
-- K1 (futex по адресу), K2 (`PT_TLS`, переход на `has_thread_local = true`), K3 (каналы → `Stdio::piped`), K5.
+- K1 (futex по адресу), K2 (`PT_TLS`, переход на `has_thread_local = true`), K5; K3 реализован через srv-exec (без libposix).
 
 **Этап 5 — раскрутка и апстрим.**
 
@@ -174,3 +174,9 @@ JSON-таргет с `-Zbuild-std` годится только для быстр
 | S4 | `OsString` | Байтовая строка, как у unix; пути через `/` |
 | S5 | Апстрим или форк | Начинаем в форке. Для апстрима нужны мейнтейнер и лицензия `MIT OR Apache-2.0` на то, что входит в `rust-lang/rust` и `nomad-rt` |
 | S6 | Порядок с K1/K2 | Не ждать ядро: этапы 2–3 на временных решениях (вёдра, ключевой TLS), K1/K2 — к этапу 4 |
+
+### Нативные стандартные потоки
+
+Назначения stdin/stdout/stderr в birth context: default, null, pipe ID. Сам ID не является полномочием: рантайм проверяет выданные frame/DATA/ROOM caps и направления. Счётчик Arc локальных копий конца отделён от списка процессов-держателей в srv-exec; последние закрытия и гибель процесса дают EOF/BrokenPipe. Захват двух выходных потоков использует отдельный поток чтения, чтобы объём данных не ограничивался кольцом. При конкуренции за привязку каналов уведомления дополнены ограниченным повторным ожиданием (20 мс). Роль pipe изменена с 20 на 24, чтобы не пересекаться с ROLE_LIB_PINS (20); PM v16, старые приложения должны быть пересобраны.
+
+Приёмка (2026-12-20, QEMU 4 CPU): 35 повторных созданий/удалений каналов, локальные копии конца, BrokenPipe, 96 КиБ на stdout и stderr каждый, 96 КиБ echo stdin → stdout, объединение потоков и EOF при kill. Rust запускает динамически связанный C++ и захватывает оба его потока (`CXX-NATIVE-PIPE-CAPTURE-OK`); `POSIX-SMOKE-OK`, `RUST-STD-BIRTH-EXIT-OK` и штатный power-off. Для динамических запусков из приложения srv-fs разрешает read-only clone полной сессии с теми же namespace, пользователем, метками и квотой; read-only clone не может напрямую клонировать новый read-only сеанс. Zig использует тот же stdio ABI, его базовый smoke проходит; запуск Zig с pipe ещё не проверен (лимит метаданных образа).

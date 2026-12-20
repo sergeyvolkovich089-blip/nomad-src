@@ -213,11 +213,18 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 return Err(SysError::Ipc(IpcError::Closed));
             }
             let (msg, undo) = self.take_send_cap(ctx, &pay)?;
-            let (out, recv_q) = self
-                .channels
-                .with_channel(object_id, |ch| (ch.push_guarded(msg), ch.recv_q))?;
+            let (out, recv_q) = match self.channels
+                .with_channel(object_id, |ch| (ch.push_guarded(msg), ch.recv_q))
+            {
+                Ok(value) => value,
+                Err(e) => {
+                    self.undo_send_cap(ctx, undo)?;
+                    return Err(SysError::Channel(e));
+                }
+            };
             match out {
                 PushOutcome::Pushed => {
+                    self.finish_send_cap(ctx, undo);
                     self.wake_one(recv_q, ctx, queue);
                     self.notify_receiver(object_id, ctx, queue);
                     return Ok(HandlerOutcome::Value(0));
@@ -244,6 +251,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
                     // остаток — декремент здесь (учёт один раз).
                     if own_returned {
                         self.undo_send_cap(ctx, undo)?;
+                    } else {
+                        self.finish_send_cap(ctx, undo);
                     }
                     self.decrement_message_caps(&residue);
                     return Err(SysError::Ipc(IpcError::Closed));
@@ -272,11 +281,18 @@ impl<'a, A: Arch> Syscall<'a, A> {
             return Err(SysError::Ipc(IpcError::Closed));
         }
         let (msg, undo) = self.take_send_cap(ctx, &pay)?;
-        let (out, recv_q) = self
-            .channels
-            .with_channel(object_id, |ch| (ch.push_guarded(msg), ch.recv_q))?;
+        let (out, recv_q) = match self.channels
+            .with_channel(object_id, |ch| (ch.push_guarded(msg), ch.recv_q))
+        {
+            Ok(value) => value,
+            Err(e) => {
+                self.undo_send_cap(ctx, undo)?;
+                return Err(SysError::Channel(e));
+            }
+        };
         match out {
             PushOutcome::Pushed => {
+                self.finish_send_cap(ctx, undo);
                 self.wake_one(recv_q, ctx, queue);
                 self.notify_receiver(object_id, ctx, queue);
                 Ok(0)
@@ -295,6 +311,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
             } => {
                 if own_returned {
                     self.undo_send_cap(ctx, undo)?;
+                } else {
+                    self.finish_send_cap(ctx, undo);
                 }
                 self.decrement_message_caps(&residue);
                 Err(SysError::Ipc(IpcError::Closed))
@@ -451,7 +469,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             // владельческой записи не меняется; обязан нести TRANSFER.
             let reference = self
                 .procs
-                .with_process(ctx.proc, |p| p.take_ref_raw(object_type, index))
+                .with_process(ctx.proc, |p| p.take_ref_pending_raw(object_type, index))
                 .map_err(SysError::Process)?
                 .ok_or(SysError::Cap(CapError::NotFound))?;
             if !reference.rights().contains(Rights::TRANSFER) {
@@ -479,31 +497,17 @@ impl<'a, A: Arch> Syscall<'a, A> {
         };
         match msg.push_cap(object_type, reference) {
             Ok(()) => Ok((msg, Some(undo))),
-            Err(reference) => {
-                let undo = match undo {
-                    CapUndo::Moved {
-                        object_type,
-                        index,
-                        ..
-                    } => CapUndo::Moved {
-                        object_type,
-                        index,
-                        reference,
-                    },
-                    CapUndo::Copied { .. } => {
-                        // Копию некуда деть: счётчик уже +1 — декремент
-                        // источника (возврата в таблицу не было).
-                        self.procs
-                            .decrement_source_raw(object_type, reference.object_id());
-                        CapUndo::Copied {
-                            object_type,
-                            object_id: reference.object_id(),
-                        }
-                    }
-                };
-                let _ = undo;
+            Err(_) => {
+                self.undo_send_cap(ctx, Some(undo))?;
                 Err(SysError::BadArgument)
             }
+        }
+    }
+
+    /// Commit the temporary move without touching the object's refcount.
+    fn finish_send_cap(&self, ctx: &SyscallCtx<'a>, undo: Option<CapUndo>) {
+        if let Some(CapUndo::Moved { object_type, index, .. }) = undo {
+            let _ = self.procs.with_process(ctx.proc, |p| p.finish_ref_pending_raw(object_type, index));
         }
     }
 

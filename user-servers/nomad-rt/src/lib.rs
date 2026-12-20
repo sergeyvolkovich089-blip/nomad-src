@@ -1,5 +1,5 @@
 #![no_std]
-#![cfg(target_os = "nomad")]
+#![cfg(any(target_os = "nomad", all(target_os = "none", feature = "c-abi")))]
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nomad::cap::{CapHandle, CapKind};
@@ -10,8 +10,26 @@ pub use nomad::{SysResult, log, task, time};
 pub mod alloc;
 pub mod clock;
 pub mod futex;
+pub mod fs;
+mod lock;
+pub mod process;
+pub mod exec;
+pub mod pipe;
+pub mod stdio;
+pub mod thread;
+#[cfg(feature = "c-abi")]
+pub mod c;
 
 static TRANCHE_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+
+fn tranche() -> Option<Tranche<'static>> {
+    let address = TRANCHE_ADDRESS.load(Ordering::Acquire);
+    if address == 0 {
+        return None;
+    }
+    // The loader's read-only tranche remains mapped throughout the process.
+    Tranche::parse(unsafe { core::slice::from_raw_parts(address as *const u8, 4096) })
+}
 
 /// Enter a single-threaded process from the Nomad loader and initialize its heap.
 ///
@@ -44,17 +62,31 @@ pub unsafe fn initialize(tranche_address: usize) {
     ) {
         exit(127);
     }
+    adopt(tranche_address);
+}
+
+// The C CRT has already initialized the allocator when it calls this.
+pub(crate) fn adopt(tranche_address: usize) {
     TRANCHE_ADDRESS.store(tranche_address, Ordering::Release);
+    let Some(birth) = birth() else { exit(127) };
+    process::adopt(birth.cwd());
+    if stdio::adopt(birth.stdio()).is_err() { exit(127); }
 }
 
 pub fn exit(status: i32) -> ! {
     task::task_exit(status as u8 as usize)
 }
 
+pub fn birth() -> Option<nomad::birth::Birth<'static>> {
+    nomad::birth::Birth::parse(birth_blob()).ok()
+}
+
 pub fn birth_args() -> impl Iterator<Item = &'static [u8]> {
-    birth_blob()
-        .split(|&byte| byte == 0)
-        .take_while(|arg| !arg.is_empty())
+    birth().into_iter().flat_map(|b| b.args())
+}
+
+pub fn birth_env() -> impl Iterator<Item = &'static [u8]> {
+    birth().into_iter().flat_map(|b| b.env())
 }
 
 fn birth_blob() -> &'static [u8] {

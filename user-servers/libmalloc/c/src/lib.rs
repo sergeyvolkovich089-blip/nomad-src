@@ -9,6 +9,8 @@
 extern crate alloc;
 
 pub use libmalloc::global;
+#[cfg(target_os = "none")]
+pub use nomad_rt::c as native_threads;
 // libwayland's C ABI rides in the same archive (one Rust core per link).
 pub use wayland_c;
 
@@ -37,6 +39,19 @@ static ALLOCATOR: libmalloc::global::System = libmalloc::global::System;
 #[cfg(target_os = "none")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __nomad_link_startup(tranche: u64) -> i32 {
+    let status = unsafe { __nomad_link_startup_deferred(tranche) };
+    if status == 0 {
+        unsafe { __nomad_run_startup_inits() };
+    }
+    status
+}
+
+/// The shared CRT adopts the birth record before running DSO constructors.
+/// # Safety
+/// Same startup contract as __nomad_link_startup.
+#[cfg(target_os = "none")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nomad_link_startup_deferred(tranche: u64) -> i32 {
     if tranche == 0 || tranche & 0xfff != 0 {
         return 0;
     }
@@ -47,9 +62,30 @@ pub unsafe extern "C" fn __nomad_link_startup(tranche: u64) -> i32 {
         ("__stack_chk_guard", core::ptr::addr_of!(__stack_chk_guard) as u64),
         ("__stack_chk_fail", __stack_chk_fail as *const () as u64),
     ]));
-    if unsafe { libshared::entry::link(&tranche, exports, false) }.is_err() {
+    if let Err(error) = unsafe { libshared::entry::link(&tranche, exports, false) } {
+        nomad_rt::console_write(alloc::format!("shared startup: {error:?}").as_bytes());
         return 127;
     }
-    unsafe { libshared::entry::run_startup_inits() };
     0
+}
+
+#[cfg(target_os = "none")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nomad_run_startup_inits() {
+    unsafe { libshared::entry::run_startup_inits() };
+}
+
+#[cfg(target_os = "none")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nomad_visit_startup_phdrs(
+    visit: unsafe extern "C" fn(*mut libshared::entry::PhdrInfo, usize, *mut core::ffi::c_void) -> i32,
+    data: *mut core::ffi::c_void,
+    result: *mut i32,
+) -> bool {
+    if let Some(value) = unsafe { libshared::entry::visit_startup_phdrs(visit, data) } {
+        unsafe { result.write(value) };
+        true
+    } else {
+        false
+    }
 }

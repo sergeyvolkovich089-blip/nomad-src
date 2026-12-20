@@ -87,9 +87,10 @@ pub const ROLE_DEVICE: u64 = 12;
 /// process round bakes — one page mapped read-only at the loader's
 /// `ARGV_VA` (the entry's `aux`), the byte length in `badge`, and
 /// **no cap** (`handle = 0`: the window is pure data — the child's
-/// birth parses it, `libposix`'s `environ`/`task` modules' own word:
-/// argv\0\0envp\0\0fd-map rows, the `LIBPOSIX_FORK_PID` marker row
-/// inside envp stripped at the parse).
+/// birth parses it: argv and envp NUL-terminated sections followed by
+/// optional context. See [`crate::birth`] for the native cwd format.
+/// Legacy POSIX fd-map rows and the `LIBPOSIX_FORK_PID` marker are
+/// not interpreted as native context).
 pub const ROLE_ARGV: u64 = 13;
 /// The **static TLS** word (`PT_TLS`, 2026-12-07): no cap (`handle =
 /// 0`), `badge` = the template's VA in the child (0 without `PT_TLS`),
@@ -132,6 +133,8 @@ pub const ROLE_VBIOS: u64 = 22;
 /// length, `aux` = the file name's word (`devabi::dev_name_hash`). One
 /// entry per file, declaration order.
 pub const ROLE_FIRMWARE: u64 = 23;
+/// A pipe frame or channel passed to a child (PIPE_ROLE_FD_CAP).
+pub const ROLE_PIPE: u64 = 24;
 
 /// How many entries a tranche page holds (a 4 KiB page: 16-byte
 /// header + 32-byte entries).

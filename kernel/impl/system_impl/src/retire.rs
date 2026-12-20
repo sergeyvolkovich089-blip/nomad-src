@@ -111,7 +111,8 @@ pub fn retire_channel<A: Arch, P: Arch>(
         woken: wake_all(nt, reg, chan.send_q, cpu, queue) + wake_all(nt, reg, chan.recv_q, cpu, queue),
         ..Retired::default()
     };
-    for msg in chan.revoke() {
+    chan.mark_revoked();
+    while let Some(msg) = chan.try_pop() {
         for (object_type, reference) in msg.caps.into_iter().flatten() {
             release_ref(procs, reg, nt, channels, object_type, reference.object_id(), cpu, queue);
         }

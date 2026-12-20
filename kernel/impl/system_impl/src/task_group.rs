@@ -146,12 +146,15 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // не нужен, как у tcb_release).
         let removed = self
             .procs
-            .with_process(ctx.proc, |p| p.remove_owned_capability::<TaskGroupKObj>(id))??;
+            .with_process(ctx.proc, |p| p.remove_owned_pending::<TaskGroupKObj>(id))??;
         let object_id = removed.object_id();
         match groups.release(object_id) {
             // Пустая группа снята; заряд GROUPS родителю таблица
             // вернула сама. Подмены нет: индексы монотонны.
-            Ok(_rec) => Ok(0),
+            Ok(_rec) => {
+                let _ = self.procs.with_process(ctx.proc, |p| p.finish_owned_pending(id));
+                Ok(0)
+            }
             Err(e) => {
                 // Откат: владение на место (тот же индекс), вызывающий
                 // сохраняет управление группой.

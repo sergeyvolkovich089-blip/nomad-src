@@ -1142,7 +1142,11 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 push(&mut grants, &mut n, service_grant(power, platabi::POWER_SERVICE_BRAND, 0));
             }
         }
-        BootRole::RustSmoke | BootRole::RustStdSmoke => {}
+        BootRole::RustSmoke => {}
+        BootRole::RustStdSmoke => {
+            let fs_door = door_of(world, BootRole::SrvFs)?;
+            push(&mut grants, &mut n, service_grant(fs_door, fs::FS_SERVICE_BRAND, 0));
+        }
         BootRole::Acpi => {
             // Where its device table goes.
             if let Some(dev_door) = door_of(world, BootRole::Dev) {

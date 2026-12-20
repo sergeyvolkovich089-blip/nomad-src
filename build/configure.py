@@ -23,7 +23,7 @@ import profiles
 import toolchain
 from common import BUILD, COMMON, KERNEL, OUT, PORTS, PROFILES, ROOT, SETTINGS, TARGET, USER, BuildError, write_if_changed
 
-sys.path.insert(0, str(USER / "libc"))
+sys.path += [str(USER / "libc"), str(USER / "libcxx")]
 
 DEFAULTS = {"net_profile": None, "syscall_trace": False, "root_guid": None, "mount_table": None}
 
@@ -108,7 +108,8 @@ class Build:
         self.lib_dir = toolchain.zig_lib_dir(self.zig)
         # Files whose change means another graph.
         self.sources = [BUILD, *sorted(BUILD.glob("*.py")), *sorted(BUILD.glob("*.toml")), PROFILES,
-                        *sorted(PROFILES.glob("*.toml")), PORTS, USER / "libc/contents.py", USER / "libc/iso-c.txt"]
+                        *sorted(PROFILES.glob("*.toml")), PORTS, USER / "libc/contents.py", USER / "libc/iso-c.txt",
+                        USER / "libcxx/libcxx.py"]
 
     # --- rules -------------------------------------------------------------
 
@@ -137,6 +138,8 @@ class Build:
                deps="gcc", description="LIBC $in")
         g.rule("cc", f"{clang} compile $flags -MD -MF $out.d $in -o $out", depfile="$out.d", deps="gcc",
                description="CC $in")
+        g.rule("compiler_rt", f"env {cache} {zig} build-obj -target x86_64-freestanding-none -O ReleaseSmall -fPIC -fcompiler-rt -femit-bin=$out.raw && objcopy --strip-symbol=__stack_chk_guard --strip-symbol=__stack_chk_fail $out.raw $out && rm -f $out.raw",
+               description="COMPILER-RT $out")
         g.rule("link", f"{clang} $mode $in $libs -o $out", description="LINK $out")
         g.rule("nomad_zig", f"{tools} {rel(COMMON / 'sdk/bin/nomad-zig')} $in -o $out", description="ZIG $out")
         # `zig ar` adds to an archive that is there.
@@ -210,6 +213,7 @@ class Build:
     def sdk(self):
         """Returns (the stamp of the headers and drivers, the libraries)."""
         import contents
+        import libcxx
         g, out, sdk = self.g, COMMON / "libc", COMMON / "sdk"
         overlay, vendor = contents.OVERLAY, contents.VENDOR
         headers = self.step(
@@ -218,10 +222,11 @@ class Build:
                       *files_in(vendor / "include"), *files_in(vendor / "utils/hdrgen", "*.py")])
         flags = command(*map(self.local, contents.cflags(self.lib_dir / "include", out / "include")))
 
-        def compile_cxx(source):
+        def compile_cxx(source, pic=False):
             base, tag = (overlay, "nomad") if source.is_relative_to(overlay) else (vendor, "vendor")
-            obj = out / "obj" / tag / source.relative_to(base).with_suffix(".o")
-            return g.build(obj, "libc_cxx", [source], implicit=[headers], flags=flags)
+            obj = out / ("pic" if pic else "obj") / tag / source.relative_to(base).with_suffix(".o")
+            pic_flags = " -fPIC -ftls-model=global-dynamic" if pic else ""
+            return g.build(obj, "libc_cxx", [source], implicit=[headers], flags=flags + pic_flags)
 
         objects = sorted(compile_cxx(s) for s in contents.contents()[2])
         self.sources += [p for p in files_in(overlay) if p.is_dir()]
@@ -231,8 +236,8 @@ class Build:
         stamp = self.step(
             COMMON / "sdk.stamp", "sdk",
             ["--out", rel(sdk), "--stamp", rel(COMMON / "sdk.stamp"), "--libc-include", rel(out / "include"),
-             "--protocols", protocols, "--protocols-version", pin["version"]], "SDK",
-            implicit=[headers, protocols, KERNEL / "userspace/libuserspace/include/nomad.h",
+             "--protocols", protocols, "--protocols-version", pin["version"], "--zig-lib", self.lib_dir], "SDK",
+            implicit=[headers, protocols, USER / "libc/contents.py", USER / "libc/iso-c.txt", USER / "libcxx/libcxx.py", *files_in(USER / "libcxx/include"), *files_in(USER / "libcxx/platform"), KERNEL / "userspace/libuserspace/include/nomad.h",
                       *files_in(USER / "include/nomad"), *files_in(USER / "libwayland/c/include"),
                       *files_in(USER / "libposix/include"), USER / "tools/toolchain",
                       *sorted((USER / "tools/toolchain").glob("nomad-*")), *files_in(USER / "tools/toolchain/zig")])
@@ -240,6 +245,17 @@ class Build:
         lib = sdk / "lib"
         self.libc = [g.build(lib / "crt1.o", "copy", [compile_cxx(contents.CRT1)], order_only=[stamp]),
                      g.build(lib / "libc.a", "ar", objects, order_only=[stamp])]
+        # Shared native C runtime. The guard and the allocator are owned by
+        # the early executable bootstrap, not copied into the DSO.
+        startup = overlay / "startup"
+        stack_chk = overlay / "src/__support/OSUtil/nomad/stack_chk.cpp"
+        pic = [compile_cxx(source, pic=True) for source in contents.contents()[2] if source != stack_chk]
+        pic.append(compile_cxx(startup / "shared-entry.cpp", pic=True))
+        self.shared_crt = g.build(lib / "crt1-shared.o", "copy", [compile_cxx(startup / "crt1-shared.cpp")], order_only=[stamp])
+        builtins = g.build(out / "compiler-rt-pic.o", "compiler_rt", implicit=[self.lib_dir / "compiler_rt.zig"])
+        self.shared_libc = g.build(lib / "libc.so", "link", [*pic, builtins],
+                                   mode=command("shared", "--soname", "libc.so", "--gc-sections", "--version-script", rel(lib / "libc.exports")),
+                                   implicit=[stamp])
         # libwayland's variadic half goes into both Rust archives (the
         # Rust half is already in them: libwayland/c).
         wayland = self.object(USER / "libwayland/c/wayland-c.c",
@@ -258,7 +274,17 @@ class Build:
             self.libc.append(self.step(
                 lib / f"{name}.a", "archive", ["--out", rel(lib / f"{name}.a"), "--base", base, "--zig", self.zig, *extra],
                 "AR", implicit=[base, *extra], order_only=[stamp]))
-        return stamp, self.libc
+        # C++'s runtime: one archive, outside self.libc so that a C
+        # program does not wait for it.
+        sources = libcxx.objects(self.lib_dir, self.local)
+        runtime = [self.object(source, flags) for source, flags in sources]
+        self.libcxx = g.build(lib / "libc++.a", "ar", runtime, order_only=[stamp])
+        runtime_pic = [self.object(source, [*flags, "--pic"]) for source, flags in sources]
+        self.shared_cxx = g.build(lib / "libc++.so", "link", [*runtime_pic, builtins],
+                                  mode=command("shared", "--soname", "libcxx.so", "--eh-frame-hdr",
+                                               "--gc-sections"),
+                                  libs=command("--no-as-needed", self.shared_libc), implicit=[self.shared_libc, stamp])
+        return stamp, [*self.libc, self.libcxx, self.shared_crt, self.shared_libc, self.shared_cxx]
 
     @staticmethod
     def local(flag):
@@ -273,7 +299,9 @@ class Build:
     def object(self, source, flags, include=()):
         """One object per source and set of flags, shared by all programs."""
         words = [*flags, *(f"-I{rel(USER / i)}" for i in include)]
-        place = rel(source).removesuffix(".c")
+        place = rel(source).removesuffix(".c").removesuffix(".cpp")
+        if Path(place).is_absolute():  # zig's own libc++ sources
+            place = f"zig/{Path(place).relative_to(self.lib_dir)}"
         variant = hashlib.sha256(json.dumps(words).encode()).hexdigest()[:8]
         obj = COMMON / "obj" / f"{place}.{variant}.o"
         return self.g.build(obj, "cc", [source], implicit=[self.sdk_stamp], flags=command(*words))
@@ -294,8 +322,12 @@ class Build:
 
     def program(self, name):
         """(the ELF of a program, its grants or None)."""
-        if name == "libposix.so":
-            return rel(COMMON / "sdk/lib/libposix.so"), None
+        # The boot-pack/manifest alphabet does not include '+'. The SDK
+        # keeps the conventional filename; the deployed SONAME is libcxx.so.
+        if name == "libcxx.so":
+            return rel(COMMON / "sdk/lib/libc++.so"), None
+        if name in ("libposix.so", "libc.so"):
+            return rel(COMMON / "sdk/lib" / name), None
         utility = self.parts["utility"]
         out = COMMON / "programs" / name
         if name in utility["commands"]:
@@ -324,8 +356,17 @@ class Build:
                 link_libs = [lib for lib in libs if not (
                     "--posix-shared" in about.get("link", ()) and Path(lib).name == "libposix.so"
                 )]
+                cxx = "--cxx" in about.get("link", ())
+                shared_crt = "--libc-shared" in about.get("link", ())
+                if shared_crt:
+                    link_libs = [lib for lib in link_libs if Path(lib).name not in ("libc.so", "libc++.so", "libcxx.so")]
+                    sdk_libs = [self.shared_crt, self.shared_libc,
+                                *[lib for lib in self.libc if Path(lib).name == "libmalloc.a"]]
+                else:
+                    sdk_libs = [lib for lib in self.libc if not cxx or not Path(lib).name.startswith("libposix.")]
                 elf = self.g.build(out, "link", objects, mode=command("link", *about.get("link", ())),
-                                   libs=" ".join(link_libs), implicit=[self.sdk_stamp, *dict.fromkeys([*self.libc, *libs])])
+                                   libs=" ".join(link_libs), implicit=[self.sdk_stamp, *dict.fromkeys([
+                                       *sdk_libs, *([self.shared_cxx if shared_crt else self.libcxx] if cxx else []), *libs])])
         return elf, about.get("grants")
 
     # --- files of an image ---------------------------------------------------
@@ -425,9 +466,10 @@ class Build:
                 served.append((f"{binary}.mf", f"/{prefix}/{binary}.mf", manifest))
                 continue
             file, manifest = self.app(entry["program"])
-            served.append((entry["program"], entry["path"], file))
+            module = entry.get("module", entry["program"])
+            served.append((module, entry["path"], file))
             if "manifest" in entry:
-                served.append((f"{entry['program']}.mf", entry["manifest"], manifest))
+                served.append((f"{module}.mf", entry["manifest"], manifest))
 
         # The plan (grammar: srv_init::facts::parse_plan_line) and what it names.
         plan = [f"# boot plan, profile {name} (profiles/{name}.toml)", "# name role prio image [facts=] [modules=]"]
@@ -451,7 +493,11 @@ class Build:
             packed = dict(images)
             for page in sorted(pages):
                 packed[f"facts-{page}.bin"] = self.facts(out, page, profile, served, guid)
-            packed |= {n: f for n, _, f in served if any(e.get("modules") for e in profile["boot"])}
+            if any(e.get("modules") for e in profile["boot"]):
+                for n, _, f in served:
+                    if n in packed and packed[n] != f:
+                        raise BuildError(f"конфликт имени модуля boot.pak: {n}; задайте отдельное module в fs_files")
+                    packed[n] = f
             plan_file = self.written(out / "boot.plan", "\n".join(plan) + "\n")
             pack = self.make(out / "boot.pak", "pack",
                              [plan_file, rel(out / "boot.pak"), *(f"{n}={f}" for n, f in packed.items())],

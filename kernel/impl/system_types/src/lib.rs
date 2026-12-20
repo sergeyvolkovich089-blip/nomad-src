@@ -8,6 +8,7 @@ pub mod pcie;
 pub mod channel;
 pub mod device;
 pub mod frames;
+mod fallible;
 pub mod gen_slots;
 pub mod iova;
 pub mod irq;

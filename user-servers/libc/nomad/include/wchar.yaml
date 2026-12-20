@@ -1,0 +1,69 @@
+# nomad additions to <wchar.h>: ISO functions llvm-libc 22 lacks.
+functions:
+  - name: wcscoll
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: const wchar_t *
+      - type: const wchar_t *
+  - name: wcsxfrm
+    standard:
+      - stdc
+    return_type: size_t
+    arguments:
+      - type: wchar_t *__restrict
+      - type: const wchar_t *__restrict
+      - type: size_t
+  - name: fgetwc
+    standard:
+      - stdc
+    return_type: wint_t
+    arguments:
+      - type: FILE *
+  - name: getwc
+    standard:
+      - stdc
+    return_type: wint_t
+    arguments:
+      - type: FILE *
+  - name: getwchar
+    standard:
+      - stdc
+    return_type: wint_t
+    arguments:
+      - type: void
+  - name: ungetwc
+    standard:
+      - stdc
+    return_type: wint_t
+    arguments:
+      - type: wint_t
+      - type: FILE *
+  - name: fputwc
+    standard:
+      - stdc
+    return_type: wint_t
+    arguments:
+      - type: wchar_t
+      - type: FILE *
+  - name: putwc
+    standard:
+      - stdc
+    return_type: wint_t
+    arguments:
+      - type: wchar_t
+      - type: FILE *
+  - name: putwchar
+    standard:
+      - stdc
+    return_type: wint_t
+    arguments:
+      - type: wchar_t
+  - name: fputws
+    standard:
+      - stdc
+    return_type: int
+    arguments:
+      - type: const wchar_t *__restrict
+      - type: FILE *__restrict

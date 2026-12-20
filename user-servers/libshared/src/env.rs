@@ -60,10 +60,52 @@ pub struct PageSlot {
     pub frame: u64,
 }
 
+/// ELF64 ABI program header, kept independently of the transient file view.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Phdr {
+    pub typ: u32,
+    pub flags: u32,
+    pub offset: u64,
+    pub vaddr: u64,
+    pub paddr: u64,
+    pub filesz: u64,
+    pub memsz: u64,
+    pub align: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ImageHeaders {
+    pub bias: u64,
+    pub name: Vec<u8>,
+    pub phdr: Vec<Phdr>,
+}
+
+impl ImageHeaders {
+    fn new(bytes: &[u8], bias: u64, path: &str) -> Result<Self, SharedError> {
+        let elf = elf::ElfBytes::<elf::endian::LittleEndian>::minimal_parse(bytes)
+            .map_err(|_| SharedError::Format("shared: invalid program headers"))?;
+        let headers = elf.segments().ok_or(SharedError::Format("shared: missing program headers"))?;
+        // Bound the snapshot independently of load-segment limits.
+        if headers.len() > 128 {
+            return Err(SharedError::Bounds);
+        }
+        let mut name = path.as_bytes().to_vec();
+        name.push(0);
+        let phdr = headers.iter().map(|p| Phdr {
+            typ: p.p_type, flags: p.p_flags, offset: p.p_offset,
+            vaddr: p.p_vaddr, paddr: p.p_paddr, filesz: p.p_filesz,
+            memsz: p.p_memsz, align: p.p_align,
+        }).collect();
+        Ok(Self { bias, name, phdr })
+    }
+}
+
 /// One link-map member: the object's facts and its two ledgers (pages,
 /// dependency claims).
 #[derive(Clone, Debug)]
 pub struct SharedObject {
+    headers: ImageHeaders,
     /// The dedup key: `DT_SONAME`, else the path the object was opened
     /// by (soname-less objects dedup by path only — documented).
     pub key: String,
@@ -226,6 +268,7 @@ impl<S: SharedSource, M: SharedMemory> SharedEnv<S, M> {
         let dynamic = Dynamic::parse(bytes, &image).map_err(SharedError::Format)?;
         let planned = plan_relocations(&dynamic)?;
         let mut main = SharedObject {
+            headers: ImageHeaders::new(bytes, bias, "")?,
             key: String::from("<main>"),
             path: String::new(),
             id: self.next_id,
@@ -275,11 +318,17 @@ impl<S: SharedSource, M: SharedMemory> SharedEnv<S, M> {
         Ok(())
     }
 
-    /// Snapshot the startup thread's dynamic TLS index.
-    pub(crate) fn tls_layout(&self) -> Vec<(u64, u64, u64)> {
+    pub(crate) fn image_headers(&self) -> Vec<ImageHeaders> {
+        self.objects.iter().map(|obj| obj.headers.clone()).collect()
+    }
+
+    /// Snapshot the relocated, immutable TLS templates, not the mutable
+    /// blocks of the initial thread (which constructors may change).
+    pub(crate) fn tls_templates(&self) -> Vec<(u64, TlsState)> {
         self.objects.iter().filter_map(|obj| {
             let tls = obj.tls.as_ref()?;
-            Some((obj.id, tls.base?, tls.memsz))
+            tls.base?;
+            Some((obj.id, tls.clone()))
         }).collect()
     }
 
@@ -604,6 +653,7 @@ fn open_object<S: SharedSource, M: SharedMemory>(
     let id = *next_id;
     *next_id += 1;
     objects.push(SharedObject {
+        headers: ImageHeaders::new(bytes, base.checked_sub(image.base_vaddr).ok_or(SharedError::Bounds)?, path)?,
         key,
         path: String::from(path),
         id,
@@ -802,7 +852,10 @@ fn relocate_object<M: SharedMemory>(
     let base = objects[requester].base;
     let bias = base.wrapping_sub(image.base_vaddr);
     let map = |va: u64| -> Result<u64, &'static str> {
-        if va < image.base_vaddr || va >= image.top_vaddr {
+        // An ELF pointer may denote the one-past-end sentinel (e.g.
+        // a C++ static array's end). This never authorizes a write there:
+        // rw_target below independently validates the full 8-byte target.
+        if va < image.base_vaddr || va > image.top_vaddr {
             return Err("elf: relocation address outside the image");
         }
         Ok(bias.wrapping_add(va))
@@ -1361,6 +1414,34 @@ mod tests {
     }
 
     #[test]
+    fn relative_end_sentinel_is_a_value_not_a_write_target() {
+        let facts = build(&SoSpec {
+            relas: vec![SoRela { off: 0, ty: RELATIVE, sym: 0, addend: 0 }],
+            ..spec()
+        }).1;
+        let top = facts.rw_base + facts.rw_memsz;
+        for (target, addend, accepted) in [
+            (facts.rw_base + 0x10, top, true),
+            (facts.rw_base + 0x10, top + 1, false),
+            (top, top, false),
+        ] {
+            let probe = SoSpec {
+                relas: vec![SoRela { off: target, ty: RELATIVE, sym: 0, addend: addend as i64 }],
+                ..spec()
+            };
+            let bytes = build(&probe).0;
+            let mut e = env();
+            e.source_mut().put("/lib/librel.so", &bytes);
+            let opened = e.open("/lib/librel.so", 0);
+            assert_eq!(opened.is_ok(), accepted, "target={target:#x} addend={addend:#x}");
+            if let Ok(h) = opened {
+                let base = e.object(h).unwrap().base;
+                assert_eq!(e.memory_mut().read_u64(base + target), Some(base + top));
+            }
+        }
+    }
+
+    #[test]
     fn a_relative_relocation_points_back_into_the_text() {
         let probe = SoSpec {
             soname: Some("librel.so"),
@@ -1895,7 +1976,9 @@ mod tests {
         memory.place(frame, key, bias + facts.rw_base, RW_FLAGS, &[]).unwrap();
         unsafe { env.link_main(&main, bias, Some(main_tls)) }.unwrap();
         let library_tls = tls_region - SHARED_PAGE;
-        assert_eq!(env.tls_layout(), vec![(1, main_tls, 0x80), (2, library_tls, 0x100)]);
+        let layout: Vec<_> = env.tls_templates().iter()
+            .map(|(id, tls)| (*id, tls.base.unwrap(), tls.memsz)).collect();
+        assert_eq!(layout, vec![(1, main_tls, 0x80), (2, library_tls, 0x100)]);
         assert_eq!(env.memory_mut().read_u64(bias + 0x2010), Some(2));
         assert_eq!(env.memory_mut().read_u64(bias + 0x2018), Some((library_tls + 8).wrapping_sub(tp)));
         assert_eq!(env.memory_mut().read_u64(bias + 0x2020), Some((main_tls + 4).wrapping_sub(tp)));

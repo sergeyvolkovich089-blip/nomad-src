@@ -1418,12 +1418,18 @@ impl<K: KernelSeam> FsServer<K> {
             Ok(row) => row,
             Err(e) => return Reply::err(tag, e),
         };
+        // The second word distinguishes inode numbers from different
+        // mounted backings. Older clients ignore it (no frame ABI change).
+        let dev = match self.vfs.handle_backend(brand, handle) {
+            Ok(backend) => backend as u64 + 1,
+            Err(e) => return Reply::err(tag, e),
+        };
         let mut view = match self.kernel.map_frame(frame, true) {
             Ok(view) => view,
             Err(_) => return Reply::err(tag, FS_E_IO),
         };
         let reply = match row.encode_into(view.bytes_mut()) {
-            Some(total) => Reply::ok(tag, total as u64, 0),
+            Some(total) => Reply::ok(tag, total as u64, dev),
             None => Reply::err(tag, FS_E_BOUNDS),
         };
         let _ = self.kernel.unmap(&view);
@@ -2159,7 +2165,11 @@ impl<K: KernelSeam> FsServer<K> {
         if self.link_sessions.len() >= LINK_SESSIONS_MAX {
             return Reply::err(tag, FS_E_BUSY);
         }
-        if read_only && self.link_sessions.contains(&parent) && (!posix || self.read_clones.contains(&parent)) {
+        // A full session, including a managed native app's cloned view,
+        // can attenuate itself to the startup linker's read-only view.
+        // The clone inherits its namespace, principal, labels and quota.
+        // A linker-only read clone still cannot create another clone.
+        if read_only && self.read_clones.contains(&parent) {
             return Reply::err(tag, fs::FS_E_PERM);
         }
         let Some(brand) = self.link_brand() else {
@@ -3120,12 +3130,18 @@ mod tests {
         // The clone writes (the parent's rights, not the read clone's).
         let child = open_inline(&mut srv, brand, "/boot/note.txt").result0;
         assert_eq!(srv.vfs.write(brand, child, 0, b"abc", 0), Ok(3));
-        // Nesting: a full clone clones again; a read clone of a clone
-        // still refuses (the linker road's rule).
+        // Both a full child and its attenuated startup linker view
+        // can be created from a managed application's full session.
         let grand = call(&mut srv, brand, [fs::FS_OP_CLONE_SESSION, 2, 0, 0], [VOID_CAP; 4]);
         assert_eq!(grand.status, fs::FS_OK);
         let read = call(&mut srv, brand, [fs::FS_OP_CLONE_READ_SESSION, 3, 0, 0], [VOID_CAP; 4]);
-        assert_eq!(read.status, fs::FS_E_PERM);
+        assert_eq!(read.status, fs::FS_OK);
+        let read_brand = read.window_cap;
+        let read_file = open_inline(&mut srv, read_brand, "/boot/note.txt").result0;
+        assert_eq!(srv.vfs.write(read_brand, read_file, 0, b"x", 0), Err(fs::FS_E_PERM));
+        let nested_read = call(&mut srv, read_brand, [fs::FS_OP_CLONE_READ_SESSION, 6, 0, 0], [VOID_CAP; 4]);
+        assert_eq!(nested_read.status, fs::FS_E_PERM);
+        assert_eq!(call(&mut srv, read_brand, [fs::FS_OP_END_SESSION, 7, 0, 0], [VOID_CAP; 4]).status, fs::FS_OK);
         // The parent's own session is untouched; the clone outlives
         // its connections and ends on its own word (a boot session
         // refuses it).
@@ -4812,6 +4828,7 @@ mod tests {
     );
     assert_eq!(r.status, fs::FS_OK);
     assert_eq!(r.result0, fs::FS_ATTR_ROW_FIXED as u64);
+    assert_eq!(r.result1, srv.vfs.handle_backend(brand, file).unwrap() as u64 + 1);
     let (row, _) = fs::AttrRow::decode(srv.kernel.frame_bytes(rframe).unwrap()).unwrap();
     assert_eq!(row.mode, 0x8000 | 0o666);
     assert_eq!(row.nlink, 1);

@@ -827,6 +827,17 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             Err(detail) => Reply::err_detail(req.tag, PM_E_ARGS, detail as u64),
         },
 
+        permabi::PM_OP_ARGV_RESET => {
+            if req.arg != 0 || req.arg2 != 0 || req.caps != [VOID_CAP; 4] {
+                for cap in req.caps {
+                    if cap != VOID_CAP { let _ = seam.cap_drop(cap); }
+                }
+                return Reply::err(req.tag, permabi::PM_E_BAD_FLAGS);
+            }
+            let _ = state.pending.consume_all(brand);
+            Reply::words(req.tag, 0, 0)
+        }
+
         PM_OP_RESPAWN => {
             // Arm the exec relay: the pid the caller's next launch
             // displaces. The authority is the badge — the app itself
@@ -1150,12 +1161,9 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 Ok(()) => Reply::killed(req.tag),
                 Err(detail) => Reply::err_detail(req.tag, PM_E_NO_TASK, detail),
             },
-            // A zombie (or no row at all): nothing to kill — the
-            // zombie's row retires at the word, the honest refusal.
-            Some(app) => {
-                state.registry.remove_by_pid(app.pid);
-                Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg)
-            }
+            // Preserve the death word until WAIT, including the race
+            // where the child exits just before a parent's kill.
+            Some(_) => Reply::killed(req.tag),
             None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
         },
 
@@ -2501,6 +2509,22 @@ mod tests {
     }
 
     #[test]
+    fn cancel_pending_launch_is_brand_scoped() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        assert!(stream_argv(&mut perm, &mut seam, 0xAA, b"old").iter().all(|r| r.status == PM_OK));
+        let reset = Request { opcode: permabi::PM_OP_ARGV_RESET, tag: 5, arg: 0, arg2: 0, caps: [VOID_CAP; 4] };
+        assert_eq!(serve(&mut perm, &mut seam, reset, 0xBB).status, PM_OK);
+        assert_eq!(perm.pending.len(), 16);
+        assert_eq!(serve(&mut perm, &mut seam, reset, 0xAA).status, PM_OK);
+        assert_eq!(perm.pending.len(), 0);
+        assert!(stream_argv(&mut perm, &mut seam, 0xBB, b"new").iter().all(|r| r.status == PM_OK));
+    }
+
+    #[test]
     fn the_argv_budget_refuses_loudly() {
         let mut apps = Apps::new();
         let mut pending = ArgvStore::new();
@@ -2722,6 +2746,8 @@ mod tests {
         };
         let reply = serve(&mut perm, &mut seam, status, 0xAA);
         assert_eq!((reply.status, reply.word0), (PM_OK, 0));
+        // Killing an already exited child must not eat its wait word.
+        assert_eq!(serve(&mut perm, &mut seam, kill, 0xAA).status, PM_OK);
         let wait2 = Request { opcode: PM_OP_WAIT, tag: 4, arg: pid2, arg2: 0, caps: [permabi::VOID_CAP; 4] };
         assert_eq!(serve(&mut perm, &mut seam, wait2, 0xAA), Reply::waited(4, 1, KILL_WORD));
         let reply = serve(&mut perm, &mut seam, status, 0xAA);

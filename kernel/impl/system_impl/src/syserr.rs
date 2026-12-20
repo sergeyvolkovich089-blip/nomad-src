@@ -357,6 +357,7 @@ fn tcb_code(e: &TcbError) -> u32 {
 fn task_group_code(e: &TaskGroupError) -> u32 {
     match e {
         TaskGroupError::Exhausted => code::TASK_GROUP_EXHAUSTED,
+        TaskGroupError::OutOfMemory => code::MAP_OUT_OF_MEMORY,
         TaskGroupError::NoSuchGroup(_) => code::TASK_GROUP_NO_SUCH,
         TaskGroupError::NotEmpty => code::TASK_GROUP_NOT_EMPTY,
         TaskGroupError::Quota { .. } => code::TASK_GROUP_QUOTA,
@@ -385,6 +386,7 @@ fn cap_code(e: &CapError) -> u32 {
         CapError::RightsMismatch => code::CAP_RIGHTS_MISMATCH,
         CapError::AlreadyMapped => code::CAP_ALREADY_MAPPED,
         CapError::Limit => code::CAP_LIMIT,
+        CapError::OutOfMemory => code::MAP_OUT_OF_MEMORY,
         CapError::Allocator => code::CAP_ALLOCATOR,
         CapError::InUse => code::CAP_IN_USE,
         CapError::TableExhausted => code::CAP_TABLE_EXHAUSTED,
@@ -402,6 +404,7 @@ fn map_code(e: &MapError) -> u32 {
         MapError::NotMapped => code::MAP_NOT_MAPPED,
         MapError::PermissionDenied => code::MAP_PERMISSION_DENIED,
         MapError::CopyFault => code::MAP_COPY_FAULT,
+        MapError::ShootdownTimeout => code::UNAVAILABLE,
     }
 }
 
@@ -419,6 +422,7 @@ fn process_code(e: &ProcessError) -> u32 {
     match e {
         ProcessError::Unknown(_) => code::PROC_UNKNOWN,
         ProcessError::Exhausted => code::PROC_EXHAUSTED,
+        ProcessError::OutOfMemory => code::MAP_OUT_OF_MEMORY,
         ProcessError::SameProcess => code::PROC_SAME_PROCESS,
     }
 }
@@ -680,6 +684,10 @@ mod tests {
         assert_eq!(
             SysError::from(ProcessError::SameProcess).code(),
             code::PROC_SAME_PROCESS
+        );
+        assert_eq!(
+            SysError::from(ProcessError::OutOfMemory).code(),
+            code::MAP_OUT_OF_MEMORY
         );
         // вложенная ошибка реестра разворачивается в свою полосу, а не в NOTIFY_*
         let nested = NotifyError::Registry(RegistryError::NotOwner { home: None });

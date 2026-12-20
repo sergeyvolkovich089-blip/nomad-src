@@ -900,7 +900,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 })?;
         } else {
             // Чужое home: mailbox + wake-IPI (легализует home-диспетчер).
-            self.nt.handoff_remote(tid, home, ctx.cpu);
+            self.nt.handoff_remote(self.reg, tid, home, ctx.cpu);
         }
         Ok(0)
     }

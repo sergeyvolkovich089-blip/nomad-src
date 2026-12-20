@@ -419,12 +419,13 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // было 16 — сид-капы RES_IRQ гасились выше 15. Шаг 25: + домен
     // MSI-линий (64..160) — привязки IRQ_BIND видят обе полосы.
     NOTIFICATIONS.call_once(|| {
-        NotificationTable::new(
+        NotificationTable::new_with_task_limit(
             core_count,
             256,
             64,
             (system_types::traits::irq::MSI_IRQ_BASE + system_types::traits::irq::MSI_IRQ_COUNT)
                 as usize,
+            4096, // same limit as TaskRegistry above
             Box::new(LapicKick),
         )
     });
@@ -1659,8 +1660,7 @@ impl ReadyQueueOps for MailboxWake<'_> {
         // Задача уже переведена в Ready (try_wake в signal сделал CAS):
         // осталось положить её в mailbox home — легализует home-ядро.
         // Запись могла умереть в окне (reap): молчим, как drain_wakes.
-        let _ = reg;
-        self.nt.defer_wake(id, cpu);
+        self.nt.defer_wake(reg, id, cpu);
         Ok(())
     }
 }
@@ -1803,21 +1803,21 @@ fn on_user_fault(vector: u32, errcode: u64, rip: u64, cr2: u64, frame: &arch_x86
     if stopped {
         // Полигон 2026-12-05: CR2 в трейс (адрес фолта — разводка
         // «какая страница» без дампа ядра).
-        say(&alloc::format!(
+        say_args(format_args!(
             "core: user fault v={vector} e={errcode:#x} rip={rip:#x} cr2={cr2:#x} — fault-bind: задача остановлена"
         ));
         // Полигон 2026-12-05: дамп юзер-регистров и стека фолта —
         // разводка мусорных указателей в серверах (исполнительный
         // контекст на момент падения: GPR + верх стека).
-        say(&alloc::format!(
+        say_args(format_args!(
             "flt-regs: rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x}",
             frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi
         ));
-        say(&alloc::format!(
+        say_args(format_args!(
             "flt-regs: r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
             frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15
         ));
-        say(&alloc::format!(
+        say_args(format_args!(
             "flt-regs: rsp={:#x} rbp={:#x}",
             frame.user_rsp, frame.rbp
         ));
@@ -1857,17 +1857,17 @@ fn on_user_fault(vector: u32, errcode: u64, rip: u64, cr2: u64, frame: &arch_x86
             } else {
                 0
             };
-            let mut line = alloc::string::String::with_capacity(got * 19 + 10);
+            let mut line = StackLine::new();
             for (i, w) in words[..got].iter().enumerate() {
                 if i % 6 == 0 {
-                    line.push_str(&alloc::format!("\nflt-stack[{i:02}]: "));
+                    let _ = write!(line, "\nflt-stack[{i:02}]: ");
                 }
-                line.push_str(&alloc::format!("{w:#x} "));
+                let _ = write!(line, "{w:#x} ");
             }
             if got < words.len() {
-                line.push_str(&alloc::format!("\nflt-stack: обрыв на {got} слов (граница страницы/фолт)"));
+                let _ = write!(line, "\nflt-stack: обрыв на {got} слов (граница страницы/фолт)");
             }
-            say(&line);
+            say(line.as_str());
         }
         // Сообщение обработчику (значение = вектор, бейдж привязки)
         // — ВНЕ лока реестра (порядок: реестр уже отпущен).
@@ -1887,7 +1887,7 @@ fn on_user_fault(vector: u32, errcode: u64, rip: u64, cr2: u64, frame: &arch_x86
         // вечный контекст CPU. Не возвращается.
         unsafe { crate::dispatcher::idle_from_dead() }
     }
-    say(&alloc::format!(
+    say_args(format_args!(
         "core: user fault v={vector} e={errcode:#x} rip={rip:#x} — kill task"
     ));
     // Жертва помечена DYING; kill исполнит idle_loop ПОСЛЕ свитча
@@ -1917,10 +1917,48 @@ pub(crate) fn say(s: &str) {
     debug::log("\n");
 }
 
+/// Bounded formatting for diagnostics during user faults and teardown.
+/// Overflow truncates the line at a UTF-8 boundary rather than asking
+/// the allocator for memory. Sized for the complete 24-word fault dump.
+struct StackLine {
+    bytes: [u8; 768],
+    len: usize,
+}
+
+impl StackLine {
+    fn new() -> Self { Self { bytes: [0; 768], len: 0 } }
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Write for StackLine {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let mut end = s.len().min(self.bytes.len() - self.len);
+        while !s.is_char_boundary(end) { end -= 1; }
+        self.bytes[self.len..self.len + end].copy_from_slice(&s.as_bytes()[..end]);
+        self.len += end;
+        if end == s.len() { Ok(()) } else { Err(core::fmt::Error) }
+    }
+}
+
+fn say_args(msg: core::fmt::Arguments<'_>) {
+    let mut line = StackLine::new();
+    let _ = line.write_fmt(msg);
+    say(line.as_str());
+}
+
 /// Диагностический вывод ядра (п.3 — убрать по стабилизации).
 pub(crate) fn trace(msg: &str) {
     let mut sink = debug::SerialSink;
     let _ = writeln!(sink, "{msg}");
+}
+
+/// Diagnostics in the teardown path must work without the kernel heap.
+pub(crate) fn trace_args(msg: core::fmt::Arguments<'_>) {
+    let mut line = StackLine::new();
+    let _ = line.write_fmt(msg);
+    trace(line.as_str());
 }
 
 /// Печать литерала + останов (для путей без fmt).

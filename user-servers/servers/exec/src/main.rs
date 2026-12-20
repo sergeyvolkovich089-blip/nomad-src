@@ -628,8 +628,14 @@ impl srv_exec::pipes::PipeSeam for RealSeam {
     fn pipe_free(&mut self, objs: &srv_exec::pipes::PipeObjs) {
         let me = nomad::caps::handle_of(self.as_cap);
         let _ = mem::mem_unmap_kind(me, CapKind::Ref, objs.va, objs.len);
+        // CLOSE is sent while the final holder may still have its three
+        // references mapped; destroying an owned cap with live references
+        // returns CAP_HAS_REFERENCES. At this point no holder remains, so
+        // revoke the pipe's grants before dropping the owned objects.
         for cap in [objs.data, objs.room, objs.frame] {
-            let _ = nomad::cap::cap_destroy_owned(nomad::caps::handle_of(cap));
+            let h = nomad::caps::handle_of(cap);
+            let _ = nomad::cap::cap_revoke(h);
+            let _ = nomad::cap::cap_destroy_owned(h);
         }
         let slot = ((objs.va as u64 - PIPE_VA_BASE) / PIPE_SPAN) as usize;
         if slot < permabi::PM_PIPES_MAX {

@@ -48,7 +48,7 @@ NomadFile *as_nomad(File *f) { return reinterpret_cast<NomadFile *>(f); }
 
 // The standard streams' seam: a program linked with libposix routes
 // stdin/stdout/stderr to its descriptors 0/1/2 (the terminal) through
-// these; without it they stay on the kernel log (stdin empty). The
+// these; otherwise they use the native birth-context streams. The
 // stream's handle is the descriptor. They return the byte count, or
 // -1 with the error in *err.
 extern "C" [[gnu::weak, gnu::visibility("default")]]
@@ -60,6 +60,9 @@ extern "C" [[gnu::weak, gnu::visibility("default")]]
 long __nomad_stdio_seek(int fd, long offset, int whence, int *err);
 extern "C" [[gnu::weak, gnu::visibility("default")]]
 int __nomad_stdio_close(int fd);
+extern "C" [[gnu::visibility("default")]] long __nomad_native_stdio_write(int slot, const void *data, size_t size, int *err);
+extern "C" [[gnu::visibility("default")]] long __nomad_native_stdio_read(int slot, void *data, size_t size, int *err);
+extern "C" [[gnu::visibility("default")]] void __nomad_native_stdio_close(int slot);
 
 FileIOResult nomad_file_write(File *f, const void *data, size_t size) {
   NomadFile *nf = as_nomad(f);
@@ -71,8 +74,13 @@ FileIOResult nomad_file_write(File *f, const void *data, size_t size) {
       long n = __nomad_stdio_write(static_cast<int>(nf->handle), data, size, &err);
       return n < 0 ? FileIOResult{0, err} : FileIOResult{static_cast<size_t>(n), 0};
     }
-    nomad_os::log_write(static_cast<const char *>(data), size);
-    return size;
+    if (nf->kind != NomadFile::Kind::LOG)
+      return {0, EBADF};
+    {
+      int err = 0;
+      long n = __nomad_native_stdio_write(static_cast<int>(nf->handle), data, size, &err);
+      return n < 0 ? FileIOResult{0, err} : FileIOResult{static_cast<size_t>(n), 0};
+    }
   case NomadFile::Kind::EMPTY:
     return {0, EBADF};
   case NomadFile::Kind::FS:
@@ -95,6 +103,11 @@ FileIOResult nomad_file_read(File *f, void *buf, size_t size) {
   if ((nf->kind == NomadFile::Kind::EMPTY || nf->kind == NomadFile::Kind::FD) && __nomad_stdio_read) {
     int err = 0;
     long n = __nomad_stdio_read(static_cast<int>(nf->handle), buf, size, &err);
+    return n < 0 ? FileIOResult{0, err} : FileIOResult{static_cast<size_t>(n), 0};
+  }
+  if (nf->kind == NomadFile::Kind::EMPTY) {
+    int err = 0;
+    long n = __nomad_native_stdio_read(static_cast<int>(nf->handle), buf, size, &err);
     return n < 0 ? FileIOResult{0, err} : FileIOResult{static_cast<size_t>(n), 0};
   }
   if (nf->kind != NomadFile::Kind::FS)
@@ -143,8 +156,11 @@ ErrorOr<off_t> nomad_file_seek(File *f, off_t offset, int whence) {
 
 int nomad_file_close(File *f) {
   NomadFile *nf = as_nomad(f);
-  if (nf->kind != NomadFile::Kind::FS && nf->kind != NomadFile::Kind::FD)
+  if (nf->kind != NomadFile::Kind::FS && nf->kind != NomadFile::Kind::FD) {
+    if (!__nomad_stdio_close)
+      __nomad_native_stdio_close(static_cast<int>(nf->handle));
     return 0; // the standard streams are static
+  }
   list_remove(nf);
   int err;
   if (nf->kind == NomadFile::Kind::FS)

@@ -203,39 +203,128 @@ pub const TIMEOUT_BADGE: usize = 1 << 63;
 /// супервизор без разбора — честный `QUEUE_EXHAUSTED`, повтор после
 /// drain. Содержимое — TaskId + слово смерти (сработает EXIT_BIND).
 pub mod kill_flow {
-    use alloc::vec::Vec;
     use ksync::Mutex;
+    use system_types::task::TaskId;
 
-    /// (жертва, слово смерти — TASK_DEATH_* | причина)
-    static PENDING: Mutex<Vec<(system_types::task::TaskId, usize)>> =
-        Mutex::new(Vec::new());
-
-    /// Предел очереди (защита от супервизор-шторма без разбора).
     pub const QUEUE_LIMIT: usize = 64;
 
-    /// Поставить приговор. `false` — очередь полна (повтор после drain).
-    pub fn request(tid: system_types::task::TaskId, death_word: usize) -> bool {
-        let mut q = PENDING.lock();
-        if q.len() >= QUEUE_LIMIT {
-            return false;
+    #[derive(Clone, Copy)]
+    struct Pending {
+        tid: TaskId,
+        word: usize,
+        in_flight: bool,
+    }
+
+    struct KillQueue {
+        slots: Mutex<[Option<Pending>; QUEUE_LIMIT]>,
+    }
+
+    impl KillQueue {
+        const fn new() -> Self {
+            Self { slots: Mutex::new([None; QUEUE_LIMIT]) }
         }
-        q.push((tid, death_word));
-        true
+
+        fn request(&self, tid: TaskId, word: usize) -> bool {
+            let mut slots = self.slots.lock();
+            let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else { return false };
+            *slot = Some(Pending { tid, word, in_flight: false });
+            true
+        }
+
+        /// At most one attempt per slot per pass. Other CPUs may claim
+        /// other slots; the in-flight slot remains occupied until the
+        /// executor either finishes or requeues it. No allocation, no
+        /// queue lock held across the kill (which may wake other CPUs).
+        fn drain(&self, mut execute: impl FnMut(TaskId, usize) -> bool) -> bool {
+            let mut retry = false;
+            for index in 0..QUEUE_LIMIT {
+                let pending = {
+                    let mut slots = self.slots.lock();
+                    let Some(p) = slots[index].as_mut() else { continue };
+                    if p.in_flight { continue; }
+                    p.in_flight = true;
+                    *p
+                };
+                let done = execute(pending.tid, pending.word);
+                let mut slots = self.slots.lock();
+                if done {
+                    slots[index] = None;
+                } else {
+                    slots[index] = Some(Pending { in_flight: false, ..pending });
+                    retry = true;
+                }
+            }
+            retry
+        }
     }
 
-    /// Вернуть приговор, который пока нельзя исполнить (CPU жертвы ещё
-    /// на её стеке). Предел не действует: место уже было занято.
-    pub fn put_back(tid: system_types::task::TaskId, death_word: usize) {
-        PENDING.lock().push((tid, death_word));
+    static PENDING: KillQueue = KillQueue::new();
+
+    pub fn request(tid: TaskId, death_word: usize) -> bool {
+        PENDING.request(tid, death_word)
     }
 
-    /// Разобрать очередь (dispatcher ядра: после dispatch, idle, wake-IPI).
-    /// Возвращает копию приговоров — исполнитель решает судьбы по одному.
-    pub fn take_all() -> Vec<(system_types::task::TaskId, usize)> {
-        let mut q = PENDING.lock();
-        let drained = q.clone();
-        q.clear();
+    /// True iff an attempted victim still needs a retry.
+    pub fn drain(execute: impl FnMut(TaskId, usize) -> bool) -> bool {
+        PENDING.drain(execute)
+    }
+
+    #[cfg(test)]
+    pub fn take_all() -> alloc::vec::Vec<(TaskId, usize)> {
+        let mut drained = alloc::vec::Vec::new();
+        drain(|tid, word| {
+            drained.push((tid, word));
+            true
+        });
         drained
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use slotmap::SlotMap;
+
+        #[test]
+        fn full_queue_keeps_in_flight_capacity_for_retry() {
+            let mut tasks = SlotMap::<TaskId, ()>::with_key();
+            let ids: alloc::vec::Vec<_> = (0..=QUEUE_LIMIT).map(|_| tasks.insert(())).collect();
+            let queue = KillQueue::new();
+            for &tid in &ids[..QUEUE_LIMIT] {
+                assert!(queue.request(tid, 7));
+            }
+            let mut n = 0;
+            assert!(queue.drain(|_, word| {
+                assert_eq!(word, 7);
+                // Another producer cannot steal the temporarily
+                // detached victim's slot, even with a full queue.
+                assert!(!queue.request(ids[QUEUE_LIMIT], 8));
+                n += 1;
+                false
+            }));
+            assert_eq!(n, QUEUE_LIMIT);
+            let mut seen = alloc::vec::Vec::new();
+            assert!(!queue.drain(|tid, _| { seen.push(tid); true }));
+            assert_eq!(seen, ids[..QUEUE_LIMIT]);
+            assert!(queue.request(ids[QUEUE_LIMIT], 8));
+        }
+
+        #[test]
+        fn concurrent_drain_cannot_claim_same_victim() {
+            let mut tasks = SlotMap::<TaskId, ()>::with_key();
+            let a = tasks.insert(());
+            let b = tasks.insert(());
+            let queue = KillQueue::new();
+            assert!(queue.request(a, 1));
+            assert!(queue.request(b, 2));
+            assert!(!queue.drain(|tid, _| {
+                assert_eq!(tid, a);
+                assert!(!queue.drain(|other, _| {
+                    assert_eq!(other, b);
+                    true
+                }));
+                true
+            }));
+        }
     }
 }
 

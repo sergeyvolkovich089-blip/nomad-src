@@ -2880,14 +2880,21 @@ pub struct RealFutex;
 
 impl crate::thread::RawFutex for RealFutex {
     fn wait(&self, bucket: u64, uaddr: usize, expected: u32) -> Result<(), Errno> {
+        // FOREVER — the mutex discipline's own word.
+        self.wait_until(bucket, uaddr, expected, usize::MAX)
+    }
+
+    fn wait_until(&self, bucket: u64, uaddr: usize, expected: u32, deadline: usize) -> Result<(), Errno> {
         let r = nomad::sleep::futex_wait(
             uaddr,
             expected as usize,
             CapHandle(bucket as usize),
             CapKind::Owned,
-            usize::MAX, // FOREVER — the mutex discipline's own word
+            deadline,
         );
         match r {
+            // The timeout is a badge, not an error.
+            nomad::SysResult::Ok(word) if word & nomad::abi::FUTEX_TIMEOUT_BADGE != 0 => Err(Errno::TimedOut),
             nomad::SysResult::Ok(_) => Ok(()),
             // The VALUE-MISMATCH word (819): the caller re-reads and
             // retries — EAGAIN, musl's own map.
@@ -4397,6 +4404,48 @@ pub mod c {
         c: *mut crate::thread::Cond,
         m: *mut crate::thread::Mutex,
     ) -> i32 {
+        cond_wait_c(c, m, None)
+    }
+
+    /// `pthread_cond_timedwait(3)`: `abstime` is a moment of
+    /// `CLOCK_REALTIME`. The kernel counts in ticks, so the time left is
+    /// taken once, here: a clock set during the wait does not move it.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_pthread_cond_timedwait(
+        c: *mut crate::thread::Cond,
+        m: *mut crate::thread::Mutex,
+        abstime: *const crate::stat::Timespec,
+    ) -> i32 {
+        if abstime.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the caller's timespec word.
+        let until = unsafe { *abstime };
+        if !(0..1_000_000_000).contains(&until.tv_nsec) {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let mut now = crate::stat::Timespec { tv_sec: 0, tv_nsec: 0 };
+        if posix_clock_gettime(crate::time::CLOCK_REALTIME, &mut now) != 0 {
+            return -1;
+        }
+        let left = (until.tv_sec as i128 - now.tv_sec as i128) * 1_000_000_000
+            + (until.tv_nsec as i128 - now.tv_nsec as i128);
+        match RealSleeper::deadline_ticks(left.clamp(0, u64::MAX as i128) as u64) {
+            Ok(deadline) => cond_wait_c(c, m, Some(deadline)),
+            Err(e) => {
+                set_errno(e.code());
+                -1
+            }
+        }
+    }
+
+    fn cond_wait_c(
+        c: *mut crate::thread::Cond,
+        m: *mut crate::thread::Mutex,
+        deadline: Option<usize>,
+    ) -> i32 {
         if c.is_null() || m.is_null() {
             set_errno(Errno::InVal.code());
             return -1;
@@ -4426,7 +4475,10 @@ pub mod c {
                 return -1;
             }
         };
-        let r = crate::thread::cond_wait(&RealFutex, tid, mb, cb, c, m);
+        let r = match deadline {
+            None => crate::thread::cond_wait(&RealFutex, tid, mb, cb, c, m),
+            Some(deadline) => crate::thread::cond_wait_until(&RealFutex, tid, mb, cb, c, m, deadline),
+        };
         match answer(r) {
             Ok(()) => 0,
             Err(_) => -1,
@@ -6558,6 +6610,9 @@ pub mod c {
     /// `-1` + `EINVAL` the unknown name (the C side reads errno).
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_sysconf(name: i32) -> i64 {
+        if matches!(name, crate::conf::_SC_NPROCESSORS_CONF | crate::conf::_SC_NPROCESSORS_ONLN) {
+            return nomad::time::cpu_count() as i64;
+        }
         match state() {
             Ok(mut st) => match st.sysconf(name) {
                 Ok(v) => {
@@ -6995,6 +7050,16 @@ pub mod c {
                 -1
             }
         }
+    }
+
+    /// `symlink(2)` in the C order: what the link says, then its name.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_symlink(target: *const u8, path: *const u8) -> i32 {
+        let Some(target) = cstr(target) else {
+            set_errno(Errno::InVal.code());
+            return -1;
+        };
+        wrap_unit(state(), path, |st, p| st.symlink(p, target))
     }
 
     /// `link(2)`.

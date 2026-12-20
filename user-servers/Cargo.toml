@@ -102,3 +102,6 @@ version = "0.1.0"
 # crab-usb with smaller endpoint rings: vendor/crab-usb/NOMAD-PATCHES.md.
 [patch.crates-io]
 crab-usb = { path = "vendor/crab-usb" }
+
+# Offline workspace resolution; build-std supplies its own sysroot shim.
+rustc-std-workspace-alloc = { path = "vendor/rustc-std-workspace-alloc" }

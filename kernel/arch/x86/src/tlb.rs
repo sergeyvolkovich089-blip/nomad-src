@@ -345,55 +345,66 @@ static DEAD_LIVE: AtomicUsize = AtomicUsize::new(0);
 struct Retired {
     epoch: usize,
     root: u64,
-    frames: alloc::vec::Vec<usize>,
+    tables: alloc::vec::Vec<usize>,
+    free_root: bool,
     free: fn(usize),
 }
 
-static RETIRED: ksync::Mutex<alloc::vec::Vec<Retired>> = ksync::Mutex::new(alloc::vec::Vec::new());
+// Each dead-root mark owns one record. The records must not allocate:
+// AS_CREATE can reach this path precisely because heap allocation failed.
+static RETIRED: ksync::Mutex<[Option<Retired>; DEAD_SLOTS]> =
+    ksync::Mutex::new([const { None }; DEAD_SLOTS]);
 
-/// Retires the dead address space `root`: `frames` (its root and
-/// tables, physical addresses) go to `free` once no CPU can walk them.
-/// Never waits for another CPU. The caller already left `root` on this
-/// CPU and cleared its user half.
-pub fn retire_root(root: u64, frames: alloc::vec::Vec<usize>, free: fn(usize)) {
+/// Retire page tables and, if owned, the root itself. The caller already
+/// left the root on this CPU and cleared its user half. Normally returns
+/// without waiting. A saturated quarantine waits for a marked root to
+/// become reapable rather than freeing an unmarked, possibly loaded root.
+pub fn retire_root(root: u64, tables: alloc::vec::Vec<usize>, free_root: bool, free: fn(usize)) {
     let root = root & 0x000F_FFFF_FFFF_F000;
     let me = my_cpu();
-    if frames.is_empty() {
+    if tables.is_empty() && !free_root {
         return;
     }
-    // A slot first: a holder that sees the request below sees the slot.
-    if !claim_dead_slot(root) {
-        reap_retired();
-        if !claim_dead_slot(root) {
-            // Every slot is taken by a retirement still waiting: this
-            // one waits for its holders here instead (rare; correct).
-            let (epoch, targets) = publish_dead(me, root);
-            send(targets);
-            stamp_own(epoch);
-            while !confirmed(epoch) {
+    let slot = match claim_dead_slot(root) {
+        Some(slot) => slot,
+        None => {
+            // IF=0: service not only our own requests, but enable the
+            // spin-lock service hook on other CPUs and retry their IPIs.
+            WAITERS.fetch_add(1, Ordering::AcqRel);
+            let mut spins = 0usize;
+            let slot = loop {
+                on_shootdown_ipi();
+                reap_retired();
+                if let Some(slot) = claim_dead_slot(root) { break slot; }
+                spins = spins.wrapping_add(1);
+                if spins % RESEND_EVERY == 0 {
+                    resend(lagging(GEN.load(Ordering::Acquire)));
+                }
                 core::hint::spin_loop();
-            }
-            for f in frames {
-                free(f);
-            }
-            return;
+            };
+            WAITERS.fetch_sub(1, Ordering::AcqRel);
+            slot
         }
-    }
+    };
     let (epoch, targets) = publish_dead(me, root);
-    RETIRED.lock().push(Retired { epoch, root, frames, free });
+    {
+        let mut records = RETIRED.lock();
+        debug_assert!(records[slot].is_none());
+        records[slot] = Some(Retired { epoch, root, tables, free_root, free });
+    }
     send(targets);
     stamp_own(epoch);
     reap_retired();
 }
 
-fn claim_dead_slot(root: u64) -> bool {
-    for slot in &DEAD {
+fn claim_dead_slot(root: u64) -> Option<usize> {
+    for (idx, slot) in DEAD.iter().enumerate() {
         if slot.compare_exchange(0, root, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             DEAD_LIVE.fetch_add(1, Ordering::SeqCst);
-            return true;
+            return Some(idx);
         }
     }
-    false
+    None
 }
 
 fn release_dead_slot(root: u64) {
@@ -455,19 +466,21 @@ pub fn reap_retired() {
     if DEAD_LIVE.load(Ordering::Acquire) == 0 {
         return;
     }
-    let Some(mut list) = RETIRED.try_lock() else {
+    let Some(mut records) = RETIRED.try_lock() else {
         return;
     };
-    let mut i = 0;
-    while i < list.len() {
-        if confirmed(list[i].epoch) {
-            let r = list.swap_remove(i);
-            for &f in &r.frames {
+    for entry in records.iter_mut() {
+        if entry.as_ref().is_some_and(|r| confirmed(r.epoch)) {
+            let r = entry.take().expect("confirmed record");
+            // Remove the dead mark before the owned root can re-enter
+            // the allocator and be used for a new address space.
+            release_dead_slot(r.root);
+            for f in r.tables {
                 (r.free)(f);
             }
-            release_dead_slot(r.root);
-        } else {
-            i += 1;
+            if r.free_root {
+                (r.free)(r.root as usize);
+            }
         }
     }
 }
@@ -1262,8 +1275,14 @@ mod tests {
         const DEAD: u64 = 0x7_FFFF_0000_0000; // no arena root of a parallel vm test
         const OTHER: u64 = 0x7_FFFE_0000_0000;
         // Nobody holds it: freed at once.
-        retire_root(DEAD, alloc::vec![0xA000, 0xB000], record_free);
+        retire_root(DEAD, alloc::vec![0xA000, 0xB000], false, record_free);
         assert!(freed(0xA000) && freed(0xB000));
+        assert_eq!(retired_pending(), 0);
+        // The OOM rollback of an AS with no user-page tables must not
+        // allocate a frames vector just to retire its root.
+        const EMPTY: u64 = 0x7_FFFD_0000_0000;
+        retire_root(EMPTY, alloc::vec::Vec::new(), true, record_free);
+        assert!(freed(EMPTY as usize));
         assert_eq!(retired_pending(), 0);
 
         // CPU 1 runs the dead root, CPU 2 another one.
@@ -1271,7 +1290,7 @@ mod tests {
         set_online(2);
         CUR_ROOT[1].store(DEAD, Ordering::SeqCst);
         CUR_ROOT[2].store(OTHER, Ordering::SeqCst);
-        retire_root(DEAD, alloc::vec![0xC000], record_free);
+        retire_root(DEAD, alloc::vec![0xC000], false, record_free);
         assert!(!freed(0xC000), "CPU 1 has not left it yet");
         assert_eq!(retired_pending(), 1);
         reap_retired();
@@ -1294,7 +1313,7 @@ mod tests {
         // the dead one — still a holder.
         CUR_ROOT[1].store(OTHER, Ordering::SeqCst);
         LOADED[1].store(DEAD, Ordering::SeqCst);
-        retire_root(DEAD, alloc::vec![0xD000], record_free);
+        retire_root(DEAD, alloc::vec![0xD000], false, record_free);
         assert!(!freed(0xD000));
         LOADED[1].store(OTHER, Ordering::SeqCst);
         TEST_CPU.with(|c| c.set(1));

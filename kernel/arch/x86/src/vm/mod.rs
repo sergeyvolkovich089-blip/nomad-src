@@ -337,7 +337,7 @@ pub struct X86Vm {
     /// teardown'ом — неявного повторного входа нет (Drain) — double-free
     /// невозможен; unmap таблицы НЕ возвращает (пустые безвредны, запись
     /// в учёте остаётся).
-    tables: Vec<PhysicalAddress>,
+    tables: Vec<usize>,
     /// TLB identity (PCID slots, shootdown generations): never reused,
     /// so a root freed and taken again starts with no stale entries.
     tlb: crate::pcid::AsTlb,
@@ -430,7 +430,6 @@ impl X86Vm {
         if self.root == 0 {
             return 0; // уже разобран (повторный вход валиден — no-op)
         }
-        let mut freed = 0usize;
         // 1. Активен ли наш корень на этом CPU.
         if Self::current_cr3() == self.root {
             // SAFETY: kernel_root — валидный вечный корень (boot-протокол);
@@ -454,12 +453,12 @@ impl X86Vm {
         //    this root in CR3 (mid-switch, or a thread of this process
         //    in the kernel). Nobody waits: the frames wait for the
         //    holders to leave (crate::tlb::retire_root).
-        let mut frames: Vec<usize> = self.tables.drain(..).map(|f| f.as_usize()).collect();
-        if !self.adopted {
-            frames.push(self.root);
-        }
-        freed += frames.len();
-        crate::tlb::retire_root(self.root as u64, frames, free_table_frame);
+        // Move the existing backing allocation, and keep the root frame
+        // separate: even a never-used AS can be torn down under heap OOM.
+        let frames = core::mem::take(&mut self.tables);
+        let free_root = !self.adopted;
+        let freed = frames.len() + usize::from(free_root);
+        crate::tlb::retire_root(self.root as u64, frames, free_root, free_table_frame);
         // VM мёртв: root=0 — маркер (root_phys() больше недействителен),
         // дальнейшие входы teardown — no-op, double-free невозможен.
         self.root = 0;
@@ -492,7 +491,7 @@ impl X86Vm {
         let frame = fresh.pop().expect("map: the count pass undercounted tables");
         // SAFETY: as above; the frame is zeroed and ours.
         unsafe { set(table, i, frame as u64 | PARENT_FLAGS.bits()) };
-        self.tables.push(PhysicalAddress::new(frame));
+        self.tables.push(frame);
         frame
     }
 
@@ -513,9 +512,8 @@ impl X86Vm {
     /// mapped but never recorded by the caller (a use-after-free once
     /// the frames went back to the pool). Its rollback also freed
     /// linked tables without a TLB flush.
-    fn map_range(&mut self, virt: usize, phys: usize, len: usize, pte: u64, large: bool) -> Result<MapStats, MapError> {
-        let end = virt + len;
-        let eligible = |va: usize, next: usize| large && whole_chunk(va, next) && (phys + (va - virt)).is_multiple_of(LARGE);
+    /// Validate empty leaves and count the unlinked tables required.
+    fn count_map_tables(&self, virt: usize, end: usize, eligible: impl Fn(usize, usize) -> bool) -> Result<usize, MapError> {
         // Pass 1: everything free, tables counted.
         let mut need = 0usize;
         let (mut last_pdpt, mut last_pd) = (usize::MAX, usize::MAX);
@@ -556,6 +554,13 @@ impl X86Vm {
             }
             va = next;
         }
+        Ok(need)
+    }
+
+    fn map_range(&mut self, virt: usize, phys: usize, len: usize, pte: u64, large: bool) -> Result<MapStats, MapError> {
+        let end = virt + len;
+        let eligible = |va: usize, next: usize| large && whole_chunk(va, next) && (phys + (va - virt)).is_multiple_of(LARGE);
+        let need = self.count_map_tables(virt, end, eligible)?;
         // Pass 2: the frames, and room to account them.
         self.tables.try_reserve(need).map_err(|_| MapError::OutOfMemory)?;
         let mut fresh = take_frames(need)?;
@@ -590,11 +595,11 @@ impl X86Vm {
         Ok(stats)
     }
 
-    /// Pass 1 of `unmap`/`protect`: every page of `[virt, end)` mapped,
-    /// no 1 GiB leaf. Returns how many 2 MiB leaves the range covers in
-    /// part (each needs a page table to split into) and the first
-    /// page's frame.
-    fn covered(&self, virt: usize, end: usize) -> Result<(usize, usize), MapError> {
+    /// Pass 1 of unmap/protect: reject holes unless sparse was requested;
+    /// reject 1 GiB leaves. Returns the number of partial 2 MiB leaves
+    /// (each needs a page table to split into) and the first present
+    /// page's frame, if any.
+    fn covered(&self, virt: usize, end: usize, sparse: bool) -> Result<(usize, Option<usize>), MapError> {
         let mut splits = 0;
         let mut first = None;
         let mut va = virt;
@@ -602,9 +607,16 @@ impl X86Vm {
             let next = chunk_end(va, end);
             // SAFETY: root is live; va < USER_VA_LIMIT (`user_range`).
             match unsafe { chunk_at(self.root, va) } {
+                Chunk::NoPd { pdpt_missing } if sparse => {
+                    let span = if pdpt_missing { 1usize << 39 } else { 1usize << 30 };
+                    va = (va | (span - 1)) + 1;
+                    continue;
+                }
                 Chunk::NoPd { .. } => return Err(MapError::NotMapped),
                 Chunk::Giant => return Err(MapError::UnsupportedSize),
-                Chunk::Pd { pde, .. } if pde & E_PRESENT == 0 => return Err(MapError::NotMapped),
+                Chunk::Pd { pde, .. } if pde & E_PRESENT == 0 => {
+                    if !sparse { return Err(MapError::NotMapped); }
+                }
                 Chunk::Pd { pde, .. } if pde & E_HUGE != 0 => {
                     if !whole_chunk(va, next) {
                         splits += 1;
@@ -617,6 +629,7 @@ impl X86Vm {
                         // SAFETY: the PT is live.
                         let e = unsafe { get(pt, ix(a, 3)) };
                         if e & E_PRESENT == 0 {
+                            if sparse { continue; }
                             return Err(MapError::NotMapped);
                         }
                         first.get_or_insert((e & ADDR_4K) as usize);
@@ -625,7 +638,7 @@ impl X86Vm {
             }
             va = next;
         }
-        Ok((splits, first.expect("range is non-empty")))
+        Ok((splits, first))
     }
 
     /// Replaces the 2 MiB leaf `pde` at entry `i2` of `pd` with the page
@@ -659,7 +672,7 @@ impl X86Vm {
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
             set(pd, i2, frame as u64 | PARENT_FLAGS.bits());
         }
-        self.tables.push(PhysicalAddress::new(frame));
+        self.tables.push(frame);
         frame
     }
 
@@ -668,12 +681,19 @@ impl X86Vm {
     fn unmap_range(&mut self, virt: VirtualAddress, len: usize, partial: Partial) -> Result<PhysicalAddress, MapError> {
         let end = user_range(virt, len)?;
         let virt = virt.as_usize();
-        let (splits, first) = self.covered(virt, end)?;
+        let (splits, first) = self.covered(virt, end, false)?;
         let mut fresh = match self.tables.try_reserve(splits).map_err(|_| MapError::OutOfMemory).and_then(|()| take_frames(splits)) {
             Ok(f) => f,
             Err(e) if partial == Partial::Refuse => return Err(e),
             Err(_) => Vec::new(),
         };
+        self.clear_covered(virt, end, &mut fresh, None);
+        Ok(PhysicalAddress::new(first.expect("covered range is non-empty")))
+    }
+
+    /// Commit a validated unmap with all split frames already secured.
+    /// An empty split buffer is allowed only for the covering revoke.
+    fn clear_covered(&mut self, virt: usize, end: usize, fresh: &mut Vec<usize>, mut undo: Option<&mut Vec<(usize, usize, u64)>>) {
         let mut va = virt;
         while va < end {
             let next = chunk_end(va, end);
@@ -691,16 +711,175 @@ impl X86Vm {
                 match pt {
                     Some(pt) => {
                         for a in (va..next).step_by(SMALL) {
-                            set(pt, ix(a, 3), 0);
+                            let i = ix(a, 3);
+                            if let Some(log) = undo.as_deref_mut() {
+                                log.push((pt, i, get(pt, i)));
+                            }
+                            set(pt, i, 0);
                         }
                     }
                     // The whole leaf goes (covered, or `Partial::Widen`).
-                    None => set(pd, i2, 0),
+                    None => {
+                        if let Some(log) = undo.as_deref_mut() {
+                            log.push((pd, i2, pde));
+                        }
+                        set(pd, i2, 0);
+                    }
                 }
             }
             va = next;
         }
-        Ok(PhysicalAddress::new(first))
+    }
+
+    /// Install a non-contiguous list of frames in a prechecked empty
+    /// range. Every needed table frame and accounting slot is reserved.
+    fn install_moved_pages(&mut self, va: usize, phys: &[PhysicalAddress], pte: u64, fresh: &mut Vec<usize>) {
+        let mut offset = 0;
+        while offset < phys.len() {
+            let at = va + offset * SMALL;
+            let count = ((LARGE - (at & (LARGE - 1))) / SMALL).min(phys.len() - offset);
+            // SAFETY: count_map_tables verified the complete destination;
+            // all intermediate tables and their accounting were reserved.
+            unsafe {
+                let pdpt = self.descend(self.root, ix(at, 0), fresh);
+                let pd = self.descend(pdpt, ix(at, 1), fresh);
+                let pt = self.descend(pd, ix(at, 2), fresh);
+                for i in 0..count {
+                    set(pt, ix(at + i * SMALL, 3), phys[offset + i].as_usize() as u64 | pte);
+                }
+            }
+            offset += count;
+        }
+    }
+
+    fn move_pages_transaction(
+        &mut self,
+        mut dst: Option<&mut Self>,
+        src_va: VirtualAddress,
+        dst_va: VirtualAddress,
+        len: usize,
+        flags: MemoryFlags,
+        confirm: impl FnOnce() -> bool,
+    ) -> Result<(), MapError> {
+        let src_end = user_range(src_va, len)?;
+        let dst_end = user_range(dst_va, len)?;
+        let src_start = src_va.as_usize();
+        let dst_start = dst_va.as_usize();
+        if dst.is_none() && src_start < dst_end && dst_start < src_end {
+            return Err(MapError::AlreadyMapped);
+        }
+        let (splits, _) = self.covered(src_start, src_end, false)?;
+        // Prefer 4 KiB destination leaves: source frames need not be
+        // physically contiguous. The counting pass does not link tables.
+        let need = dst.as_deref().unwrap_or(self).count_map_tables(dst_start, dst_end, |_, _| false)?;
+        let mut phys = Vec::new();
+        phys.try_reserve_exact(len / SMALL).map_err(|_| MapError::OutOfMemory)?;
+        for at in (src_start..src_end).step_by(SMALL) {
+            let (frame, _) = self.translate(VirtualAddress::new(at)).ok_or(MapError::NotMapped)?;
+            phys.push(frame);
+        }
+
+        // A bounded leaf journal permits a no-allocation rollback if
+        // a CPU fails to acknowledge the source invalidation.
+        let mut undo = Vec::new();
+        undo.try_reserve_exact(len / SMALL).map_err(|_| MapError::OutOfMemory)?;
+
+        // Secure both VMs' bookkeeping before touching their PTEs. For
+        // a same-VM move the combined count must fit the one array.
+        let total = splits.checked_add(need).ok_or(MapError::OutOfMemory)?;
+        if let Some(target) = dst.as_deref_mut() {
+            self.tables.try_reserve(splits).map_err(|_| MapError::OutOfMemory)?;
+            target.tables.try_reserve(need).map_err(|_| MapError::OutOfMemory)?;
+        } else {
+            self.tables.try_reserve(total).map_err(|_| MapError::OutOfMemory)?;
+        }
+        // Single all-or-nothing pool allocation: even if the final
+        // frame fails, every earlier frame is still unlinked and freed.
+        let mut fresh = take_frames(total)?;
+
+        // Break before make: source TLB entries must be gone before
+        // another address space can access the same physical frames.
+        self.clear_covered(src_start, src_end, &mut fresh, Some(&mut undo));
+        debug_assert_eq!(fresh.len(), need);
+        self.flush(src_va, len);
+        // The bounded barrier services pending requests itself; CPUs
+        // spinning on our locks service them through ksync's relax hook.
+        if !confirm() {
+            for (table, index, entry) in undo {
+                // SAFETY: the source tables remain owned and live, with
+                // precisely these leaves cleared. Partial huge leaves
+                // can stay split, with the original translations.
+                unsafe { set(table, index, entry) };
+            }
+            self.flush(src_va, len);
+            for frame in fresh {
+                free_table_frame(frame);
+            }
+            return Err(MapError::ShootdownTimeout);
+        }
+        let target = dst.unwrap_or(self);
+        target.install_moved_pages(dst_start, &phys, to_pte_flags(flags).bits(), &mut fresh);
+        debug_assert!(fresh.is_empty());
+        Ok(())
+    }
+
+    fn protect_pages(
+        &mut self,
+        virt: VirtualAddress,
+        len: usize,
+        flags: MemoryFlags,
+        sparse: bool,
+    ) -> Result<(), MapError> {
+        let end = user_range(virt, len)?;
+        let start = virt.as_usize();
+        let (splits, first) = self.covered(start, end, sparse)?;
+        if first.is_none() {
+            return Ok(());
+        }
+        self.tables.try_reserve(splits).map_err(|_| MapError::OutOfMemory)?;
+        let mut fresh = take_frames(splits)?;
+        let new = to_pte_flags(flags).bits();
+        let mut va = start;
+        while va < end {
+            let next = chunk_end(va, end);
+            // SAFETY: pass 1 walked this path; the tables are ours.
+            unsafe {
+                let (pd, pde) = match chunk_at(self.root, va) {
+                    Chunk::NoPd { pdpt_missing } if sparse => {
+                        let span = if pdpt_missing { 1usize << 39 } else { 1usize << 30 };
+                        va = (va | (span - 1)) + 1;
+                        continue;
+                    }
+                    Chunk::Pd { pde, .. } if sparse && pde & E_PRESENT == 0 => {
+                        va = next;
+                        continue;
+                    }
+                    Chunk::Pd { pd, pde } => (pd, pde),
+                    _ => unreachable!("checked by covered"),
+                };
+                let i2 = ix(va, 2);
+                let pt = if pde & E_HUGE == 0 {
+                    (pde & ADDR_4K) as usize
+                } else if whole_chunk(va, next) {
+                    let old = small_attrs(pde & !ADDR_2M);
+                    set(pd, i2, (pde & ADDR_2M) | large_attrs(reprotect(old, new)));
+                    va = next;
+                    continue;
+                } else {
+                    let f = fresh.pop().expect("protect: a frame for every split");
+                    self.split(pd, i2, pde, f)
+                };
+                for a in (va..next).step_by(SMALL) {
+                    let i = ix(a, 3);
+                    let e = get(pt, i);
+                    if sparse && e & E_PRESENT == 0 { continue; }
+                    set(pt, i, (e & ADDR_4K) | reprotect(e & !ADDR_4K, new));
+                }
+            }
+            va = next;
+        }
+        self.flush(virt, len);
+        Ok(())
     }
 
     /// Трансляция с признаком крупного листа. Внутренний механизм
@@ -841,6 +1020,17 @@ unsafe impl VirtualMemory for X86Vm {
         Ok(())
     }
 
+    fn move_pages(
+        &mut self,
+        dst: Option<&mut Self>,
+        src_va: VirtualAddress,
+        dst_va: VirtualAddress,
+        len: usize,
+        flags: MemoryFlags,
+    ) -> Result<(), MapError> {
+        self.move_pages_transaction(dst, src_va, dst_va, len, flags, crate::tlb::shootdown_barrier)
+    }
+
     /// A 2 MiB leaf the range covers in part is split first (one page
     /// table each, at most two per call); without a frame for that the
     /// unmap refuses, `OutOfMemory`, and nothing changes.
@@ -890,45 +1080,15 @@ unsafe impl VirtualMemory for X86Vm {
     /// локов. Тип памяти (PWT/PCD/PAT) остаётся тем, с которым диапазон
     /// отображён ([`reprotect`]; до 2026-12-09 protect сбрасывал WC/UC в WB).
     fn protect(
-        &mut self,
-        virt: VirtualAddress,
-        len: usize,
-        flags: MemoryFlags,
+        &mut self, virt: VirtualAddress, len: usize, flags: MemoryFlags,
     ) -> Result<(), MapError> {
-        let end = user_range(virt, len)?;
-        let start = virt.as_usize();
-        let (splits, _) = self.covered(start, end)?;
-        self.tables.try_reserve(splits).map_err(|_| MapError::OutOfMemory)?;
-        let mut fresh = take_frames(splits)?;
-        let new = to_pte_flags(flags).bits();
-        let mut va = start;
-        while va < end {
-            let next = chunk_end(va, end);
-            // SAFETY: pass 1 walked this path; the tables are ours.
-            unsafe {
-                let Chunk::Pd { pd, pde } = chunk_at(self.root, va) else { unreachable!("checked by covered") };
-                let i2 = ix(va, 2);
-                let pt = if pde & E_HUGE == 0 {
-                    (pde & ADDR_4K) as usize
-                } else if whole_chunk(va, next) {
-                    let old = small_attrs(pde & !ADDR_2M);
-                    set(pd, i2, (pde & ADDR_2M) | large_attrs(reprotect(old, new)));
-                    va = next;
-                    continue;
-                } else {
-                    let f = fresh.pop().expect("protect: a frame for every split");
-                    self.split(pd, i2, pde, f)
-                };
-                for a in (va..next).step_by(SMALL) {
-                    let i = ix(a, 3);
-                    let e = get(pt, i);
-                    set(pt, i, (e & ADDR_4K) | reprotect(e & !ADDR_4K, new));
-                }
-            }
-            va = next;
-        }
-        self.flush(virt, len);
-        Ok(())
+        self.protect_pages(virt, len, flags, false)
+    }
+
+    fn protect_sparse(
+        &mut self, virt: VirtualAddress, len: usize, flags: MemoryFlags,
+    ) -> Result<(), MapError> {
+        self.protect_pages(virt, len, flags, true)
     }
 
     /// п.10 (шаг 11): разрушение AS — учёт и возврат PT-кадров пулу
@@ -1095,6 +1255,34 @@ mod tests {
 
     /// MEM_PROTECT changes rights only: a write-combined or uncached
     /// mapping keeps its memory type (it used to fall back to WB).
+    #[test]
+    fn sparse_protect_preserves_holes_and_frames() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        let base = va_base(12);
+        let mut vm = X86Vm::empty();
+        let rw = MemoryFlags::NO_EXEC;
+        for (off, phys) in [(0, 0xB000_0000), (2 * KB4, 0xB000_2000), (LARGE + KB4, 0xB020_1000)] {
+            vm.map(VirtualAddress::new(base + off), PhysicalAddress::new(phys),
+                KB4, PageSize::Kb4, rw).unwrap();
+        }
+        let tables = vm.table_frames();
+        let len = LARGE + 2 * KB4;
+        let ro = rw | MemoryFlags::READ_ONLY;
+        assert_eq!(vm.protect(VirtualAddress::new(base), len, ro), Err(MapError::NotMapped));
+        assert_eq!(vm.translate(VirtualAddress::new(base)).unwrap().1, rw);
+        vm.protect_sparse(VirtualAddress::new(base), len, ro).unwrap();
+        for (off, phys) in [(0, 0xB000_0000), (2 * KB4, 0xB000_2000), (LARGE + KB4, 0xB020_1000)] {
+            assert_eq!(vm.translate(VirtualAddress::new(base + off)), Some((PhysicalAddress::new(phys), ro)));
+        }
+        for off in [KB4, 3 * KB4, LARGE] {
+            assert_eq!(vm.translate(VirtualAddress::new(base + off)), None);
+        }
+        assert_eq!(vm.table_frames(), tables);
+        vm.protect_sparse(VirtualAddress::new(base + 2 * LARGE), LARGE, ro).unwrap();
+        assert_eq!(vm.table_frames(), tables);
+    }
+
     #[test]
     fn protect_keeps_memory_type() {
         setup();
@@ -1522,6 +1710,82 @@ mod tests {
 
     fn is_huge(vm: &X86Vm, va: usize) -> bool {
         vm.probe(VirtualAddress::new(va)).unwrap().2
+    }
+
+    #[test]
+    fn move_prepares_every_table_before_clearing_a_large_source() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        let base = va_base(14);
+        let dst_base = base + 2 * MB2;
+        let phys = 0x4000_0000;
+        let mut src = X86Vm::empty();
+        let mut dst = X86Vm::empty();
+        src.map_range(base, phys, MB2, to_pte_flags(flags_user_ro()).bits(), true).unwrap();
+        let src_tables = src.table_frames();
+        let dst_tables = dst.table_frames();
+        let from = VirtualAddress::new(base + KB4);
+        let to = VirtualAddress::new(dst_base);
+        let a = alloc();
+        // One source split, plus three destination tables.
+        for n in 0..4 {
+            let issued = a.issued_frames();
+            a.take_freed();
+            a.fail_after.store(issued + n, Ordering::Relaxed);
+            let result = src.move_pages(Some(&mut dst), from, to, 2 * KB4, rw());
+            a.fail_after.store(0, Ordering::Relaxed);
+            assert_eq!(result, Err(MapError::OutOfMemory));
+            assert_eq!(a.take_freed().len(), n);
+            assert_eq!((src.table_frames(), dst.table_frames()), (src_tables, dst_tables));
+            for i in 0..4 {
+                let at = base + i * KB4;
+                assert!(is_huge(&src, at));
+                assert_eq!(src.translate(VirtualAddress::new(at)), Some((PhysicalAddress::new(phys + i * KB4), flags_user_ro())));
+            }
+            assert_eq!(dst.translate(to), None);
+        }
+        // The last fallible step is now behind us; a missing TLB
+        // acknowledgement still must not expose the destination.
+        assert_eq!(src.move_pages_transaction(Some(&mut dst), from, to, 2 * KB4, rw(), || false), Err(MapError::ShootdownTimeout));
+        assert_eq!(dst.table_frames(), dst_tables);
+        assert_eq!(dst.translate(to), None);
+        for i in 0..4 {
+            assert_eq!(src.translate(VirtualAddress::new(base + i * KB4)), Some((PhysicalAddress::new(phys + i * KB4), flags_user_ro())));
+        }
+        src.move_pages_transaction(Some(&mut dst), from, to, 2 * KB4, rw(), || true).unwrap();
+        for i in 0..2 {
+            assert_eq!(src.translate(VirtualAddress::new(base + (i + 1) * KB4)), None);
+            assert_eq!(dst.translate(VirtualAddress::new(dst_base + i * KB4)), Some((PhysicalAddress::new(phys + (i + 1) * KB4), rw())));
+        }
+        for i in [0, 3] {
+            assert_eq!(src.translate(VirtualAddress::new(base + i * KB4)), Some((PhysicalAddress::new(phys + i * KB4), flags_user_ro())));
+        }
+    }
+
+    #[test]
+    fn move_within_one_vm_preserves_discontiguous_frames_and_neighbor_rights() {
+        setup();
+        let _arena = crate::test_support::arena_lock();
+        let base = va_base(14);
+        let dst = base + MB2;
+        let mut vm = X86Vm::empty();
+        let frames = [0x4000_0000, 0x5000_0000, 0x6000_0000];
+        for (i, p) in frames.into_iter().enumerate() {
+            vm.map(VirtualAddress::new(base + i * KB4), PhysicalAddress::new(p), KB4, PageSize::Kb4, if i == 0 { flags_user_ro() } else { rw() }).unwrap();
+        }
+        let from = VirtualAddress::new(base + KB4);
+        let to = VirtualAddress::new(dst);
+        assert_eq!(vm.move_pages_transaction(None, from, to, 2 * KB4, flags_user_ro(), || false), Err(MapError::ShootdownTimeout));
+        for i in 1..3 {
+            assert_eq!(vm.translate(VirtualAddress::new(base + i * KB4)), Some((PhysicalAddress::new(frames[i]), rw())));
+        }
+        assert_eq!(vm.translate(to), None);
+        vm.move_pages_transaction(None, from, to, 2 * KB4, flags_user_ro(), || true).unwrap();
+        assert_eq!(vm.translate(VirtualAddress::new(base)), Some((PhysicalAddress::new(frames[0]), flags_user_ro())));
+        for i in 0..2 {
+            assert_eq!(vm.translate(VirtualAddress::new(base + (i + 1) * KB4)), None);
+            assert_eq!(vm.translate(VirtualAddress::new(dst + i * KB4)), Some((PhysicalAddress::new(frames[i + 1]), flags_user_ro())));
+        }
     }
 
     /// A framebuffer-sized mapping (8 MiB, aligned): four 2 MiB leaves

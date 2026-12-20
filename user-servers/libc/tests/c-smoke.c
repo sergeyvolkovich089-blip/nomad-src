@@ -103,11 +103,58 @@ __attribute__((aligned(16))) static void upcall_entry(unsigned long reason,
   }
 }
 
-__attribute__((noinline)) static void fault_null(void) {
-  __asm__ volatile("xor %%eax, %%eax\n\t"
-                   "movl %%eax, (%%rax)\n\t"
+__attribute__((noinline)) static void fault_store(uint64_t addr) {
+  __asm__ volatile("movl $0, (%0)\n\t"
                    ".globl smoke_resume\n"
-                   "smoke_resume:" ::: "rax", "memory");
+                   "smoke_resume:" :: "r"(addr) : "memory");
+}
+
+/* Native lazy reservation test: one page is present, the other is absent
+ * when protection changes. Both must reject writes; a read of the second
+ * page must demand-commit a zeroed frame with the new rights. */
+static void check_reserved_protect(void) {
+  const uint64_t *tranche = (const uint64_t *)__nomad_tranche;
+  nomad_cap_t self_as = 0, pool = 0;
+  for (uint64_t i = 0; i < tranche[1]; ++i) {
+    const uint64_t *entry = &tranche[2 + 4 * i];
+    if (entry[0] == 1) self_as = entry[1]; /* ROLE_SELF_AS */
+    if (entry[0] == 2 && !pool) pool = entry[1]; /* ROLE_POOL */
+  }
+  CHECK(self_as && pool);
+  if (!self_as || !pool) return;
+  const uint64_t va = 0x600000000000ull;
+  const uint64_t page = 4096;
+  volatile unsigned *a = (volatile unsigned *)va;
+  volatile unsigned *b = (volatile unsigned *)(va + page);
+  const nomad_rights_t rw = NOMAD_RIGHT_READ | NOMAD_RIGHT_WRITE;
+  int64_t rc = nomad_mem_reserve(pool, NOMAD_CAP_REF, self_as,
+      NOMAD_CAP_REF, va, 2 * page, rw);
+  CHECK(rc == 0);
+  if (rc != 0) return;
+  *a = 0x12345678u;
+  rc = nomad_syscall5(NOMAD_SYS_MEM_PROTECT, self_as, NOMAD_CAP_REF,
+      va, 2 * page, NOMAD_RIGHT_READ);
+  CHECK(rc == 0);
+  if (rc == 0) {
+    unsigned long before = up_hits;
+    fault_store(va);
+    CHECK(up_hits == before + 1 && up_addr == va && *a == 0x12345678u);
+    fault_store(va + page);
+    CHECK(up_hits == before + 2 && up_addr == va + page);
+    CHECK(*b == 0);
+    fault_store(va + page);
+    CHECK(up_hits == before + 3 && up_addr == va + page);
+    rc = nomad_syscall5(NOMAD_SYS_MEM_PROTECT, self_as, NOMAD_CAP_REF,
+        va, 2 * page, rw);
+    CHECK(rc == 0);
+    if (rc == 0) {
+      *a = 42;
+      *b = 43;
+      CHECK(*a == 42 && *b == 43);
+    }
+  }
+  CHECK(nomad_mem_unreserve(self_as, NOMAD_CAP_REF, va, 2 * page) == 0);
+  if (failures == 0) puts("MEM-RESERVE-PROTECT-OK");
 }
 
 int main(int argc, char **argv, char **envp) {
@@ -146,12 +193,13 @@ int main(int argc, char **argv, char **envp) {
   /* Thread upcall: a fault is delivered, repaired and resumed — twice
    * (the block must come back with the frame). */
   CHECK(nomad_thread_upcall_set((void *)upcall_entry, up_alt, sizeof up_alt) == 0);
-  fault_null();
+  fault_store(0);
   CHECK(up_hits == 1 && (up_reason & 0xFFFFFFFF) == 14 && up_addr == 0);
   CHECK(up_blocked_in == 1);
   CHECK(nomad_upcall_block(0) == 0); /* ... and restored on return */
-  fault_null();
+  fault_store(0);
   CHECK(up_hits == 2);
+  check_reserved_protect();
   CHECK(nomad_thread_upcall_set(NULL, NULL, 0) == 0);
   check_preempted_syscall();
 

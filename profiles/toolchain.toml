@@ -4,7 +4,11 @@ inherits = "a"
 boot = [
     { name = "zig-smoke", role = "zig-smoke", priority = 60, image = "zig-smoke" },
     { name = "rust-smoke", role = "rust-smoke", priority = 60, image = "rust-smoke" },
-    { name = "rust-std-smoke", role = "rust-std-smoke", priority = 60, image = "rust-std-smoke" },
+    { name = "rust-std-smoke", role = "rust-std-smoke", priority = 100, image = "rust-std-smoke" },
+]
+
+fs_files = [
+    { program = "rust-std-smoke", module = "rust-std-exec", path = "/system/bin/rust-std-smoke", manifest = "/system/bin/rust-std-smoke.mf" },
 ]
 
 [facts]

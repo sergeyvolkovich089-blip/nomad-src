@@ -19,6 +19,11 @@
 #define O_BINARY 0
 #define O_TEXT 0
 
+/* The *at calls take AT_FDCWD or an absolute path: libposix has no
+ * lookup from a directory's descriptor yet. */
+#define AT_FDCWD (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+
 #define F_DUPFD 0
 #define F_GETFD 1
 #define F_SETFD 2

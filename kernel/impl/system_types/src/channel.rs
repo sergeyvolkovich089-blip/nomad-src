@@ -507,7 +507,7 @@ impl ChannelTable {
                 .map(|_| Mutex::new(ChannelSlot { generation: 0, chan: None }))
                 .collect(),
             allocated: core::sync::atomic::AtomicUsize::new(0),
-            free: Mutex::new(Vec::new()),
+            free: Mutex::new(Vec::with_capacity(max_channels.min(SLOT_MASK + 1))),
         }
     }
 

@@ -255,7 +255,9 @@ pub fn mem_unreserve(aspace: CapHandle, as_kind: CapKind, va: usize, len: usize)
 /// `[src_va, +len)` из `src` в `dst` по `dst_va` с правами `rights`, без
 /// копии. Источник — целиком анонимная память, место назначения —
 /// целиком свободно. За вызов не больше [`abi::MEM_MOVE_MAX_PAGES`]
-/// страниц; [`mem_move_all`] режет длинный перенос сам.
+/// страниц; [`mem_move_all`] режет длинный перенос сам. Отказ отдельного
+/// вызова сохраняет исходные страницы и права, в том числе при OOM
+/// и таймауте подтверждения TLB (`UNAVAILABLE`).
 pub fn mem_move(
     src: CapHandle,
     src_kind: CapKind,
@@ -304,7 +306,8 @@ pub fn mem_move_all(
 /// `MEM_PROTECT(as_handle, as_kind, va, len, rights_bits)` — №35
 /// (шаг 24): смена прав отображения НА МЕСТЕ (CoW-расщепление,
 /// W^X-переход; окно без отображения не возникает). W^X действует:
-/// WRITE|EXEC — `MAP_PERMISSION_DENIED`.
+/// WRITE|EXEC — `MAP_PERMISSION_DENIED`. Для живых резервов права
+/// обновляются и для будущих коммитов, без выделения новых страниц.
 pub fn mem_protect(
     aspace: CapHandle,
     va: usize,

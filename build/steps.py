@@ -17,8 +17,13 @@ import uuid
 
 sys.dont_write_bytecode = True
 
+sys.path.append(str(Path(__file__).resolve().parents[1] / "user-servers/libcxx"))
+sys.path.append(str(Path(__file__).resolve().parents[1] / "user-servers/libc"))
+
+import contents
 import disk
 import fetch
+import libcxx
 import ports
 from common import BOOTLOADER, USER, BuildError, clean_env, sync_tree, write_if_changed
 
@@ -130,16 +135,20 @@ def sdk(args):
     tree(USER / "libwayland/c/include", "include")
     tree(USER / "libposix/include", "posix/include", skip=("README",))
     toolchain = USER / "tools/toolchain"
-    for name in ("nomad-clang", "nomad-cc", "nomad-zig", "nomad-posix-cc"):
+    for name in ("nomad-clang", "nomad-cc", "nomad-zig", "nomad-posix-cc", "nomad-c++"):
         files[f"bin/{name}"] = toolchain / name
-    # The same script under its linker name.
+    # Link drivers for the two independent runtime families.
     files["bin/nomad-posix-ld"] = toolchain / "nomad-posix-cc"
+    files["bin/nomad-ld++"] = toolchain / "nomad-c++"
+    files |= {f"c++/include/{name}": data for name, data in libcxx.headers(args.zig_lib).items()}
+    tree(USER / "libcxx/platform", "c++/platform")
     for name in ("nomad.zig", "io.zig"):
         files[f"share/nomad/zig/{name}"] = toolchain / "zig" / name
     files["nomad-posix.cross"] = CROSS.encode()
     files |= wayland_metadata(args.protocols, args.protocols_version)
+    files["lib/libc.exports"] = contents.shared_exports().encode()
     # Owned by the graph: kept.
-    for name in ("crt1.o", "libc.a", "libmalloc.a", "libposix.a"):
+    for name in ("crt1.o", "crt1-shared.o", "libc.a", "libc.so", "libmalloc.a", "libposix.a", "libposix.so", "libc++.a", "libc++.so"):
         if (lib := args.out / "lib" / name).is_file():
             files[f"lib/{name}"] = lib
     changed = sync_tree(args.out, files)
@@ -242,7 +251,7 @@ def main():
          env={"action": "append", "default": []}, command=dict(many))
     step(bootloader, "prefix", zig={"required": True})
     step(libc_headers, "out")
-    step(sdk, "out", "stamp", "libc_include", "protocols", protocols_version={"required": True})
+    step(sdk, "out", "stamp", "libc_include", "protocols", "zig_lib", protocols_version={"required": True})
     step(archive, "out", "base", zig={"required": True}, objects={**many, "type": Path})
     step(driver_key, "key")
     step(root_guid, "out", profile={"required": True}, inputs={**many, "type": Path})

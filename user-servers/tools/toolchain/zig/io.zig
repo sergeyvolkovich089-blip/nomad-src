@@ -3,6 +3,8 @@ const Io = std.Io;
 const File = Io.File;
 const Dir = Io.Dir;
 
+extern fn __nomad_fs_getcwd(buf: [*]u8, len: usize) c_int;
+extern fn __nomad_fs_chdir(path: [*:0]const u8) c_int;
 extern fn __nomad_zig_open(path: [*:0]const u8, create: bool, exclusive: bool, truncate: bool, handle: *u64) c_int;
 extern fn __nomad_zig_read(handle: u64, offset: u64, bytes: [*]u8, len: usize, count: *usize) c_int;
 extern fn __nomad_zig_write(handle: u64, offset: u64, bytes: [*]const u8, len: usize, count: *usize) c_int;
@@ -13,7 +15,9 @@ extern fn __nomad_zig_ticks() i64;
 extern fn __nomad_zig_frequency() i64;
 extern fn __nomad_zig_realtime() i64;
 extern fn __nomad_zig_random(bytes: [*]u8, len: usize) bool;
-extern fn __nomad_zig_log(bytes: [*]const u8, len: usize) void;
+extern fn __nomad_native_stdio_read(slot: c_int, bytes: [*]u8, len: usize, err: *c_int) isize;
+extern fn __nomad_native_stdio_write(slot: c_int, bytes: [*]const u8, len: usize, err: *c_int) isize;
+extern fn __nomad_native_stdio_close(slot: c_int) void;
 extern fn __nomad_zig_abort() noreturn;
 
 const OpenFile = struct {
@@ -33,6 +37,9 @@ const vtable: Io.VTable = blk: {
     v.dirOpenFile = openFile;
     v.dirCreateFile = createFile;
     v.dirDeleteFile = deleteFile;
+    v.processCurrentPath = currentPath;
+    v.processSetCurrentPath = setCurrentPath;
+    v.processSetCurrentDir = setCurrentDir;
     v.fileClose = closeFiles;
     v.fileLength = length;
     v.fileReadPositional = readAt;
@@ -56,6 +63,34 @@ fn pathFor(dir: Dir, path: []const u8, buffer: *[4096]u8) error{ BadPathName, Na
     @memcpy(buffer[0..path.len], path);
     buffer[path.len] = 0;
     return buffer[0..path.len :0];
+}
+
+fn currentPath(_: ?*anyopaque, buffer: []u8) std.process.CurrentPathError!usize {
+    var scratch: [4096]u8 = undefined;
+    if (__nomad_fs_getcwd(&scratch, scratch.len) != 0) return error.Unexpected;
+    const len = std.mem.indexOfScalar(u8, &scratch, 0) orelse return error.PathExceedsLimit;
+    if (buffer.len < len) return error.NameTooLong;
+    @memcpy(buffer[0..len], scratch[0..len]);
+    return len;
+}
+
+fn setCurrentPath(_: ?*anyopaque, path: []const u8) std.process.SetCurrentPathError!void {
+    var buffer: [4096]u8 = undefined;
+    const name = try pathFor(cwd(), path, &buffer);
+    return switch (__nomad_fs_chdir(name)) {
+        0 => {},
+        2 => error.FileNotFound,
+        13 => error.AccessDenied,
+        20 => error.NotDir,
+        22 => error.BadPathName,
+        36 => error.NameTooLong,
+        40 => error.SymLinkLoop,
+        else => error.Unexpected,
+    };
+}
+
+fn setCurrentDir(_: ?*anyopaque, dir: Dir) std.process.SetCurrentDirError!void {
+    if (dir.handle != cwd().handle) return error.OperationUnsupported;
 }
 
 fn openFile(_: ?*anyopaque, dir: Dir, path: []const u8, options: Dir.OpenFileOptions) File.OpenError!File {
@@ -123,6 +158,10 @@ fn get(file: File) ?OpenFile {
 
 fn closeFiles(_: ?*anyopaque, open_files: []const File) void {
     for (open_files) |file| {
+        if (file.handle >= 0 and file.handle < first_file) {
+            __nomad_native_stdio_close(@intCast(file.handle));
+            continue;
+        }
         const slot = fileSlot(file) orelse continue;
         if (slot.*) |entry| __nomad_zig_close(entry.handle);
         slot.* = null;
@@ -177,13 +216,30 @@ fn firstWritePart(header: []const u8, data: []const []const u8, splat: usize) []
 fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
     switch (operation) {
         .file_read_streaming => |request| {
-            if (request.file.handle == 0) return .{ .file_read_streaming = error.EndOfStream };
+            if (request.file.handle == 0) {
+                for (request.data) |bytes| {
+                    if (bytes.len == 0) continue;
+                    var err: c_int = 0;
+                    const n = __nomad_native_stdio_read(0, bytes.ptr, bytes.len, &err);
+                    if (n == 0) return .{ .file_read_streaming = error.EndOfStream };
+                    if (n < 0) return .{ .file_read_streaming = if (err == 12) error.SystemResources else error.InputOutput };
+                    return .{ .file_read_streaming = @intCast(n) };
+                }
+                return .{ .file_read_streaming = 0 };
+            }
         },
         .file_write_streaming => |request| {
             if (request.file.handle == 1 or request.file.handle == 2) {
                 const bytes = firstWritePart(request.header, request.data, request.splat);
-                if (bytes.len != 0) __nomad_zig_log(bytes.ptr, bytes.len);
-                return .{ .file_write_streaming = bytes.len };
+                if (bytes.len == 0) return .{ .file_write_streaming = 0 };
+                var err: c_int = 0;
+                const n = __nomad_native_stdio_write(@intCast(request.file.handle), bytes.ptr, bytes.len, &err);
+                if (n < 0) return .{ .file_write_streaming = switch (err) {
+                    32 => error.BrokenPipe,
+                    12 => error.SystemResources,
+                    else => error.InputOutput,
+                } };
+                return .{ .file_write_streaming = @intCast(n) };
             }
         },
         else => {},

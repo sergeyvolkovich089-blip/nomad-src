@@ -9,7 +9,7 @@
 namespace LIBC_NAMESPACE_DECL {
 
 LLVM_LIBC_FUNCTION(int, timespec_getres, (struct timespec * ts, int base)) {
-  if (base != TIME_UTC)
+  if (base != TIME_UTC && base != TIME_MONOTONIC)
     return 0;
   long ns = nomad_os::resolution_ns();
   if (ns == 0)

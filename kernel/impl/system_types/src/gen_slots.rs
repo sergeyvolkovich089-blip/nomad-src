@@ -98,11 +98,11 @@ impl<T> Drop for GenGuard<'_, T> {
         if self.was_live && self.cell.value.is_none() {
             self.cell.generation = self.cell.generation.wrapping_add(1) & GENERATION_MASK;
             // Лист: список свободных под локом ячейки (порядок модуля).
-            // Нет памяти под запись — слот теряется (не алиасинг).
+            // Capacity for one entry per slot was reserved at boot.
+            // Returning an object must never need memory or lose a slot.
             let mut free = self.table.free.lock();
-            if free.try_reserve(1).is_ok() {
-                free.push(self.slot);
-            }
+            debug_assert!(free.len() < free.capacity());
+            free.push(self.slot);
         }
     }
 }
@@ -110,19 +110,19 @@ impl<T> Drop for GenGuard<'_, T> {
 impl<T> GenSlots<T> {
     /// Реестр на `max` одновременно занятых слотов.
     pub fn new(max: usize) -> Self {
+        let max = max.min(SLOT_MASK + 1);
         Self {
-            cells: (0..max.min(SLOT_MASK + 1))
+            cells: (0..max)
                 .map(|_| Mutex::new(Cell { generation: 0, value: None }))
                 .collect(),
             frontier: AtomicUsize::new(0),
-            free: Mutex::new(Vec::new()),
+            free: Mutex::new(Vec::with_capacity(max)),
         }
     }
 
     /// Занять свободный слот и запереть его (значение `None`): вызывающий
-    /// пишет значение; id — [`GenGuard::index`]. Оставленный пустым слот
-    /// просто остаётся свободным... но вне списка: вызывающий обязан
-    /// заполнить его.
+    /// пишет значение; id — [`GenGuard::index`]. Если вызывающий
+    /// оставил слот пустым, Drop возвращает его в список свободных.
     pub fn claim(&self) -> Option<GenGuard<'_, T>> {
         let popped = self.free.lock().pop();
         let slot = match popped {
@@ -176,6 +176,24 @@ impl<T> GenSlots<T> {
         }
     }
 
+    /// Remove matching live records in one scan, yielding each only
+    /// after its slot lock has been released and its generation bumped.
+    /// Used by teardown: neither the iterator nor returning a slot allocates.
+    pub fn drain_where<'a>(&'a self, mut pick: impl FnMut(&T) -> bool + 'a) -> impl Iterator<Item = (usize, T)> + 'a {
+        let n = self.frontier.load(Ordering::Acquire);
+        (0..n).filter_map(move |slot| {
+            let cell = self.cells[slot].lock();
+            if !cell.value.as_ref().is_some_and(&mut pick) {
+                return None;
+            }
+            let mut guard = GenGuard { table: self, slot, was_live: true, cell };
+            let index = guard.index();
+            let value = guard.take().unwrap();
+            drop(guard);
+            Some((index, value))
+        })
+    }
+
     /// Фронтир (сколько слотов когда-либо выдано).
     pub fn frontier(&self) -> usize {
         self.frontier.load(Ordering::Acquire)
@@ -190,6 +208,53 @@ impl<T> GenSlots<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drain_releases_lock_and_generation_before_yield() {
+        let table = GenSlots::new(3);
+        let mut ids = [0; 3];
+        for (i, id) in ids.iter_mut().enumerate() {
+            let mut g = table.claim().unwrap();
+            *g = Some(i);
+            *id = g.index();
+        }
+        let mut drained = table.drain_where(|v| *v != 1);
+        assert_eq!(drained.next(), Some((ids[0], 0)));
+        assert!(table.lock(ids[0]).is_none());
+        // Reenter the registry while the no-allocation iterator is live.
+        let new = {
+            let mut g = table.claim().unwrap();
+            *g = Some(7);
+            g.index()
+        };
+        assert_ne!(new, ids[0]);
+        assert_eq!(drained.next(), Some((ids[2], 2)));
+        assert_eq!(drained.next(), None);
+        assert_eq!(*table.lock(ids[1]).unwrap(), Some(1));
+        assert_eq!(*table.lock(new).unwrap(), Some(7));
+    }
+
+    #[test]
+    fn returning_every_slot_needs_no_free_list_growth() {
+        let t: GenSlots<usize> = GenSlots::new(32);
+        let ids: Vec<_> = (0..32).map(|v| {
+            let mut g = t.claim().unwrap();
+            *g = Some(v);
+            g.index()
+        }).collect();
+        let reserved_capacity = t.free.lock().capacity();
+        for id in &ids {
+            t.lock(*id).unwrap().take();
+        }
+        assert_eq!(t.live(), 0);
+        assert_eq!(t.free.lock().capacity(), reserved_capacity);
+        for v in 0..32 {
+            let mut g = t.claim().unwrap();
+            assert!(!ids.contains(&g.index()));
+            *g = Some(v);
+        }
+        assert!(t.claim().is_none());
+    }
 
     #[test]
     fn a_vacated_slot_returns_under_a_new_generation() {

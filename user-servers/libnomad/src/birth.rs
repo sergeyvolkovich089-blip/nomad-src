@@ -1,0 +1,212 @@
+//! Native process launch data in ROLE_ARGV (one page). Legacy argv/envp
+//! sections remain readable; a native context is an optional, distinct
+//! third section. POSIX fd-map/signal sections are not native context.
+
+pub const MAX_BLOB: usize = 4096;
+pub const CONTEXT: &[u8] = b"nomad-context-v1";
+const CWD: &[u8] = b"cwd=";
+/// A native standard stream; meaning of Default is determined by its
+/// slot (stdin EOF, stdout/stderr console). Pipe IDs are not authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stdio { Default, Null, Pipe(u64) }
+
+const STREAM_KEYS: [&[u8]; 3] = [b"stdin=", b"stdout=", b"stderr="];
+
+fn stream(bytes: &[u8]) -> Result<Stdio, Error> {
+    match bytes {
+        b"default" => Ok(Stdio::Default),
+        b"null" => Ok(Stdio::Null),
+        _ => {
+            let hex = bytes.strip_prefix(b"pipe:").ok_or(Error::Invalid)?;
+            let s = core::str::from_utf8(hex).map_err(|_| Error::Invalid)?;
+            if hex.len() != 16 { return Err(Error::Invalid); }
+            let id = u64::from_str_radix(s, 16).map_err(|_| Error::Invalid)?;
+            if id == 0 || id > u64::MAX >> 8 { return Err(Error::Invalid); }
+            Ok(Stdio::Pipe(id))
+        }
+    }
+}
+
+const FORK_MARK: &[u8] = b"LIBPOSIX_FORK_PID=";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Bounds,
+    Invalid,
+}
+
+/// The two legacy rows plus optional native context. Rows include their
+/// terminating NUL but not the empty row that terminates the section.
+#[derive(Clone, Copy)]
+pub struct Birth<'a> {
+    argv: &'a [u8],
+    env: &'a [u8],
+    cwd: Option<&'a str>,
+    stdio: [Stdio; 3],
+}
+
+fn section(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut i = 0;
+    while i < bytes.len() {
+        let n = bytes[i..].iter().position(|b| *b == 0)?;
+        if n == 0 {
+            return Some((&bytes[..i], &bytes[i + 1..]));
+        }
+        i += n + 1;
+    }
+    None
+}
+
+fn rows(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes.split(|b| *b == 0).filter(|r| !r.is_empty())
+}
+
+pub fn valid_env(row: &[u8]) -> bool {
+    row.iter().position(|b| *b == b'=').is_some_and(|n| n != 0)
+        && !row.contains(&0)
+        && !row.starts_with(FORK_MARK)
+}
+
+pub fn valid_cwd(path: &str) -> bool {
+    path.starts_with('/') && path.len() < MAX_BLOB && !path.as_bytes().contains(&0)
+        && (path == "/" || path[1..].split('/').all(|p| !p.is_empty() && p != "." && p != ".."))
+}
+
+impl<'a> Birth<'a> {
+    pub fn parse(blob: &'a [u8]) -> Result<Self, Error> {
+        if blob.len() > MAX_BLOB {
+            return Err(Error::Bounds);
+        }
+        if blob.is_empty() {
+            return Ok(Self { argv: &[], env: &[], cwd: None, stdio: [Stdio::Default; 3] });
+        }
+        let (argv, tail) = section(blob).ok_or(Error::Invalid)?;
+        // Older launchers conveyed only argv (with a section close).
+        let (env, tail) = if tail.is_empty() { (&[][..], &[][..]) }
+            else { section(tail).ok_or(Error::Invalid)? };
+        let mut cwd = None;
+        let mut stdio = [Stdio::Default; 3];
+        if tail.starts_with(CONTEXT) && tail.get(CONTEXT.len()) == Some(&0) {
+            let (native, rest) = section(tail).ok_or(Error::Invalid)?;
+            let mut data = rows(native);
+            let _ = data.next();
+            let row = data.next().ok_or(Error::Invalid)?;
+            let path = core::str::from_utf8(row.strip_prefix(CWD).ok_or(Error::Invalid)?)
+                .map_err(|_| Error::Invalid)?;
+            if let Some(first) = data.next() {
+                for (i, key) in STREAM_KEYS.iter().enumerate() {
+                    let row = if i == 0 { first } else { data.next().ok_or(Error::Invalid)? };
+                    stdio[i] = stream(row.strip_prefix(*key).ok_or(Error::Invalid)?)?;
+                }
+            }
+            if !valid_cwd(path) || data.next().is_some() || rest.iter().any(|b| *b != 0) {
+                return Err(Error::Invalid);
+            }
+            cwd = Some(path);
+        }
+        Ok(Self { argv, env, cwd, stdio })
+    }
+
+    pub fn args(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        rows(self.argv)
+    }
+
+    pub fn env(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        rows(self.env).filter(|r| valid_env(r))
+    }
+
+    pub fn arg_section(&self) -> &'a [u8] { self.argv }
+    pub fn env_section(&self) -> &'a [u8] { self.env }
+    pub fn cwd(&self) -> &'a str { self.cwd.unwrap_or("/") }
+    pub fn stdio(&self) -> [Stdio; 3] { self.stdio }
+}
+
+/// Encode the native context, retaining the legacy first two sections.
+/// Does not allocate. Empty argv rows are unrepresentable by the current
+/// conveyor and deliberately rejected rather than silently truncated.
+pub fn encode(argv: &[&[u8]], env: &[&[u8]], cwd: &str, out: &mut [u8]) -> Result<usize, Error> {
+    encode_with_stdio(argv, env, cwd, [Stdio::Default; 3], out)
+}
+
+/// Encode native stream assignments in the optional context, without an
+/// fd map. Every Pipe must additionally be passed through srv-exec.
+pub fn encode_with_stdio(argv: &[&[u8]], env: &[&[u8]], cwd: &str, stdio: [Stdio; 3], out: &mut [u8]) -> Result<usize, Error> {
+    if stdio.iter().any(|s| matches!(s, Stdio::Pipe(id) if *id == 0 || *id > u64::MAX >> 8))
+        || !valid_cwd(cwd) || argv.iter().any(|r| r.is_empty() || r.contains(&0))
+        || env.iter().any(|r| !valid_env(r))
+    {
+        return Err(Error::Invalid);
+    }
+    let cap = out.len().min(MAX_BLOB);
+    let mut n = 0usize;
+    let mut put = |bytes: &[u8]| -> Result<(), Error> {
+        let end = n.checked_add(bytes.len()).ok_or(Error::Bounds)?;
+        if end > cap { return Err(Error::Bounds); }
+        out[n..end].copy_from_slice(bytes);
+        n = end;
+        Ok(())
+    };
+    for r in argv { put(r)?; put(&[0])?; }
+    put(&[0])?;
+    for r in env { put(r)?; put(&[0])?; }
+    put(&[0])?;
+    put(CONTEXT)?; put(&[0])?;
+    put(CWD)?; put(cwd.as_bytes())?; put(&[0])?;
+    if stdio != [Stdio::Default; 3] {
+        for (key, stream) in STREAM_KEYS.iter().zip(stdio) {
+            put(key)?;
+            match stream {
+                Stdio::Default => put(b"default")?,
+                Stdio::Null => put(b"null")?,
+                Stdio::Pipe(id) => {
+                    put(b"pipe:")?;
+                    let mut hex = [0u8; 16];
+                    for (i, b) in hex.iter_mut().enumerate() {
+                        *b = b"0123456789abcdef"[((id >> ((15 - i) * 4)) & 15) as usize];
+                    }
+                    put(&hex)?;
+                }
+            }
+            put(&[0])?;
+        }
+    }
+    put(&[0])?;
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_round_trip_and_legacy() {
+        let mut buf = [0u8; 256];
+        let n = encode(&[b"prog", b"arg"], &[b"EMPTY=", b"RAW=\xff"], "/tmp", &mut buf).unwrap();
+        let birth = Birth::parse(&buf[..n]).unwrap();
+        assert_eq!(birth.cwd(), "/tmp");
+        assert_eq!(birth.args().collect::<std::vec::Vec<_>>(), [b"prog".as_slice(), b"arg".as_slice()]);
+        assert_eq!(birth.env().collect::<std::vec::Vec<_>>(), [b"EMPTY=".as_slice(), b"RAW=\xff".as_slice()]);
+        assert_eq!(Birth::parse(&buf).unwrap().cwd(), "/tmp");
+        let old = Birth::parse(b"prog\0\0A=B\0LIBPOSIX_FORK_PID=1\0\0map\0\0").unwrap();
+        assert_eq!(old.cwd(), "/");
+        assert_eq!(old.env().collect::<std::vec::Vec<_>>(), [b"A=B".as_slice()]);
+    }
+    #[test]
+    fn stdio_round_trip() {
+        let mut out = [0u8; 256];
+        let streams = [Stdio::Null, Stdio::Pipe(12), Stdio::Pipe(12)];
+        let n = encode_with_stdio(&[b"prog"], &[], "/", streams, &mut out).unwrap();
+        assert_eq!(Birth::parse(&out[..n]).unwrap().stdio(), streams);
+        assert!(Birth::parse(b"x\0\0\0nomad-context-v1\0cwd=/\0stdin=pipe:bad\0\0").is_err());
+        assert_eq!(encode_with_stdio(&[b"prog"], &[], "/", [Stdio::Pipe(0); 3], &mut out), Err(Error::Invalid));
+    }
+    #[test]
+    fn malformed_context_and_bounds() {
+        let mut out = [0u8; 12];
+        assert_eq!(encode(&[b"x"], &[], "/tmp", &mut out), Err(Error::Bounds));
+        assert_eq!(encode(&[], &[], "/tmp/..", &mut out), Err(Error::Invalid));
+        assert_eq!(encode(&[b""], &[], "/", &mut out), Err(Error::Invalid));
+        assert!(Birth::parse(b"x\0\0\0nomad-context-v1\0cwd=relative\0\0").is_err());
+        assert!(Birth::parse(b"x\0\0\0nomad-context-v1\0cwd=/tmp\0\0junk").is_err());
+        assert!(Birth::parse(b"x\0\0\0nomad-context-v1\0cwd=/tmp").is_err());
+    }
+}

@@ -1,0 +1,7 @@
+description = "нативные Rust std и C++ без POSIX-окружения"
+inherits = "base"
+
+boot = [
+    { name = "rust-std-smoke", role = "rust-std-smoke", priority = 100, image = "rust-std-smoke" },
+    { name = "cxx-smoke", role = "c-smoke", priority = 100, image = "cxx-smoke" },
+]

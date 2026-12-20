@@ -121,6 +121,69 @@ unsafe impl VirtualMemory for MockVm {
         Ok(())
     }
 
+    fn move_pages(
+        &mut self, dst: Option<&mut Self>, src_va: VirtualAddress,
+        dst_va: VirtualAddress, len: usize, flags: MemoryFlags,
+    ) -> Result<(), MapError> {
+        let src = src_va.as_usize();
+        let to = dst_va.as_usize();
+        let end = src.checked_add(len).ok_or(MapError::OutOfRegion)?;
+        let top = to.checked_add(len).ok_or(MapError::OutOfRegion)?;
+        if len == 0 { return Err(MapError::InvalidLength); }
+        type Entry = (usize, usize, usize, MemoryFlags);
+        let mut source = self.state.lock();
+        // Build the new source and destination records as detached
+        // scratch. Tests can inject a refusal at any prospective run.
+        let mut kept: Vec<Entry> = Vec::new();
+        kept.try_reserve(source.entries.len() + 1).map_err(|_| MapError::OutOfMemory)?;
+        for &(v, l, p, f) in &source.entries {
+            if v + l <= src || v >= end {
+                kept.push((v, l, p, f));
+            } else {
+                if v < src { kept.push((v, src - v, p, f)); }
+                if v + l > end { kept.push((end, v + l - end, p + end - v, f)); }
+            }
+        }
+        let mut runs: Vec<Entry> = Vec::new();
+        runs.try_reserve(len / PageSize::Kb4.bytes()).map_err(|_| MapError::OutOfMemory)?;
+        let mut cursor = src;
+        while cursor < end {
+            let &(v, l, p, _) = source.entries.iter().find(|&&(v, l, _, _)| v <= cursor && cursor < v + l)
+                .ok_or(MapError::NotMapped)?;
+            let next = (v + l).min(end);
+            runs.push((to + cursor - src, next - cursor, p + cursor - v, flags));
+            cursor = next;
+        }
+        let prepare = |target: &mut MockVmState| -> Result<(), MapError> {
+            if target.entries.iter().any(|&(v, l, _, _)| v < top && to < v + l) {
+                return Err(MapError::AlreadyMapped);
+            }
+            for _ in &runs {
+                target.calls += 1;
+                if target.calls == target.fail_on_call {
+                    return Err(MapError::OutOfMemory);
+                }
+            }
+            Ok(())
+        };
+        source.flushes.try_reserve(1).map_err(|_| MapError::OutOfMemory)?;
+        if let Some(dst) = dst {
+            let mut target = dst.state.lock();
+            prepare(&mut target)?;
+            target.entries.try_reserve(runs.len()).map_err(|_| MapError::OutOfMemory)?;
+            source.entries = kept;
+            source.flushes.push((src, len));
+            target.entries.extend(runs);
+        } else {
+            prepare(&mut source)?;
+            kept.try_reserve(runs.len()).map_err(|_| MapError::OutOfMemory)?;
+            kept.extend(runs);
+            source.entries = kept;
+            source.flushes.push((src, len));
+        }
+        Ok(())
+    }
+
     fn unmap(&mut self, virt: VirtualAddress, len: usize) -> Result<PhysicalAddress, MapError> {
         let mut st = self.state.lock();
         if len == 0 {
@@ -202,6 +265,32 @@ unsafe impl VirtualMemory for MockVm {
             return Err(MapError::UnsupportedSize);
         }
         entry.3 = flags;
+        Ok(())
+    }
+
+    fn protect_sparse(&mut self, virt: VirtualAddress, len: usize, flags: MemoryFlags) -> Result<(), MapError> {
+        let v = virt.as_usize();
+        let end = v.checked_add(len).ok_or(MapError::OutOfRegion)?;
+        if len == 0 || len % 4096 != 0 { return Err(MapError::InvalidLength); }
+        if v % 4096 != 0 { return Err(MapError::NotAligned); }
+        let mut st = self.state.lock();
+        st.protects += 1;
+        let mut out = alloc::vec::Vec::new();
+        let cache = MemoryFlags::NO_CACHE | MemoryFlags::WRITE_COMBINE;
+        for &(base, len, phys, old) in &st.entries {
+            let top = base + len;
+            if top <= v || base >= end {
+                out.push((base, len, phys, old));
+                continue;
+            }
+            let lo = base.max(v);
+            let hi = top.min(end);
+            if base < lo { out.push((base, lo - base, phys, old)); }
+            out.push((lo, hi - lo, phys + lo - base, (flags - cache) | (old & cache)));
+            if hi < top { out.push((hi, top - hi, phys + hi - base, old)); }
+        }
+        st.entries = out;
+        st.flushes.push((v, len));
         Ok(())
     }
 

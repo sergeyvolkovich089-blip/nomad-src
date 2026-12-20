@@ -823,7 +823,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let taken = self
             .procs
             .with_process(ctx.proc, |p| {
-                p.take_reference::<O>(id).map(|r| (id.index(), r))
+                p.take_reference_pending::<O>(id).map(|r| (id.index(), r))
             })?;
         let Some((index, reference)) = taken else {
             return Err(SysError::Cap(CapError::NotFound));
@@ -831,6 +831,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // Шаг 2: глобальный декремент — та половина, которую
         // `remove_referenced_capability` сделать не может.
         if let Some(left) = self.procs.release_source::<O>(reference.object_id()) {
+            let _ = self.procs.with_process(ctx.proc, |p| p.finish_reference_pending(id));
             if left == 1 {
                 crate::retire::close_if_orphaned(
                     self.reg,
@@ -969,7 +970,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
             // object's lock, with the cap still naming that object.
             let (_object, object_id, taken) =
                 self.with_owned_locked::<O, _>(ctx.proc, id, |p| {
-                    let taken = p.take_owned_capability::<O>(id);
+                    let taken = if O::OBJID == TaskGroupKObj::OBJID {
+                        p.take_owned_pending::<O>(id)
+                    } else {
+                        p.take_owned_capability::<O>(id)
+                    };
                     // Живая DMA-мапа держит кадр: revoke отказывает, как
                     // destroy, пока мапа не снята (DMA_UNMAP или её кап).
                     if O::OBJID == FrameRangeKObj::OBJID
@@ -1059,6 +1064,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 }
                 return Err(SysError::TaskGroup(TaskGroupError::NotEmpty));
             }
+        }
+        if O::OBJID == TaskGroupKObj::OBJID {
+            let _ = self.procs.with_process(ctx.proc, |p| p.finish_owned_pending(id));
         }
         if O::OBJID == MemoryPoolKObj::OBJID {
             self.pools.destroy(object_id);

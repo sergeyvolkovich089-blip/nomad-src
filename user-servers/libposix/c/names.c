@@ -7,7 +7,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <nomad.h>
 #include <pthread.h>
+#include <sched.h>
 #include <pty.h>
 #include <pwd.h>
 #include <signal.h>
@@ -22,6 +24,7 @@
 #include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -53,6 +56,13 @@ int posix_mkdir(const char *path);
 int posix_mkdir_mode(const char *path, unsigned mode);
 int posix_chdir(const char *path);
 int posix_chmod(const char *path, unsigned mode);
+int posix_fchmod(int fd, unsigned mode);
+int posix_fchmodat(const char *path, unsigned mode, int flag);
+int posix_utimensat(const char *path, const struct timespec *times, int flag);
+int posix_futimens(int fd, const struct timespec *times);
+int posix_symlink(const char *target, const char *path);
+char *posix_realpath(const char *path, char *buf, size_t size);
+int posix_getentropy(void *buf, size_t len);
 unsigned posix_umask(unsigned mask);
 int posix_stat(const char *path, struct stat *st);
 int posix_lstat(const char *path, struct stat *st);
@@ -349,6 +359,7 @@ int unlink(const char *path) { CHECK(posix_unlink(path)); }
 ssize_t readlink(const char *path, char *buf, size_t size) { CHECK(posix_readlink(path, buf, size)); }
 int ftruncate(int fd, off_t size) { CHECK(posix_ftruncate(fd, size)); }
 int rmdir(const char *path) { CHECK(posix_rmdir(path)); }
+int symlink(const char *target, const char *path) { CHECK(posix_symlink(target, path)); }
 int link(const char *old, const char *new_path) { CHECK(posix_link(old, new_path)); }
 /* The box model's bind-only mount plane (2026-12-12): source is an
  * existing directory, the bind lives in the session's own namespace;
@@ -590,6 +601,74 @@ int stat(const char *path, struct stat *st) { CHECK(posix_stat(path, st)); }
 int lstat(const char *path, struct stat *st) { CHECK(posix_lstat(path, st)); }
 int fstat(int fd, struct stat *st) { CHECK(posix_fstat(fd, st)); }
 int mkdir(const char *path, mode_t mode) { CHECK(posix_mkdir_mode(path, mode)); }
+int fchmod(int fd, mode_t mode) { CHECK(posix_fchmod(fd, mode)); }
+/* The *at calls: libposix looks paths up from the working directory, so
+ * a descriptor only goes with an absolute path, which ignores it. */
+static int at_base(int dir, const char *path) {
+    if (dir == AT_FDCWD || (path && *path == '/'))
+        return 0;
+    errno = ENOSYS;
+    return -1;
+}
+int fchmodat(int dir, const char *path, mode_t mode, int flags) {
+    if (at_base(dir, path))
+        return -1;
+    CHECK(posix_fchmodat(path, mode, flags));
+}
+int utimensat(int dir, const char *path, const struct timespec times[2], int flags) {
+    if (at_base(dir, path))
+        return -1;
+    CHECK(posix_utimensat(path, times, flags));
+}
+int futimens(int fd, const struct timespec times[2]) { CHECK(posix_futimens(fd, times)); }
+int getentropy(void *buf, size_t len) { CHECK(posix_getentropy(buf, len)); }
+char *realpath(const char *path, char *resolved) {
+    char *buf = resolved ? resolved : malloc(PATH_MAX);
+    if (!buf) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    if (posix_realpath(path, buf, PATH_MAX))
+        return buf;
+    int error = posix_errno();
+    if (!resolved)
+        free(buf);
+    errno = error;
+    return NULL;
+}
+int truncate(const char *path, off_t size) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0)
+        return -1;
+    int r = ftruncate(fd, size), error = errno;
+    close(fd);
+    errno = error;
+    return r;
+}
+int statvfs(const char *path, struct statvfs *st) {
+    (void)path, (void)st;
+    errno = ENOSYS;
+    return -1;
+}
+int fstatvfs(int fd, struct statvfs *st) {
+    (void)fd, (void)st;
+    errno = ENOSYS;
+    return -1;
+}
+int sched_yield(void) {
+    nomad_task_yield();
+    return 0;
+}
+int strerror_r(int error, char *buf, size_t len) {
+    const char *text = strerror(error);
+    size_t n = strlen(text);
+    if (len == 0)
+        return ERANGE;
+    size_t kept = n < len ? n : len - 1;
+    memcpy(buf, text, kept);
+    buf[kept] = 0;
+    return n < len ? 0 : ERANGE;
+}
 int chmod(const char *path, mode_t mode) { CHECK(posix_chmod(path, mode)); }
 mode_t umask(mode_t mask) { return posix_umask(mask); }
 
@@ -825,9 +904,6 @@ int wcswidth(const wchar_t *s, size_t n) {
     }
     return total;
 }
-/* ISO <wctype.h>, not in the libc yet. */
-int iswprint(wint_t c) { return wcwidth((wchar_t)c) >= 0 && c != 0; }
-
 /* --- <dirent.h> --------------------------------------------------------- */
 
 struct __nomad_dir {
@@ -897,6 +973,7 @@ int posix_pthread_mutex_trylock(pthread_mutex_t *mutex);
 int posix_pthread_mutex_unlock(pthread_mutex_t *mutex);
 int posix_pthread_cond_init(pthread_cond_t *cond);
 int posix_pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex);
+int posix_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *abstime);
 int posix_pthread_cond_signal(pthread_cond_t *cond);
 int posix_pthread_cond_broadcast(pthread_cond_t *cond);
 int posix_pthread_once(pthread_once_t *once, void (*init)(void));
@@ -1002,6 +1079,9 @@ int pthread_cond_init(pthread_cond_t *cond, const pthread_condattr_t *attr) {
 int pthread_cond_destroy(pthread_cond_t *cond) { return cond && cond->__waiters ? EBUSY : 0; }
 int pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex) {
     return pthread_answer(posix_pthread_cond_wait(cond, mutex));
+}
+int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *abstime) {
+    return pthread_answer(posix_pthread_cond_timedwait(cond, mutex, abstime));
 }
 int pthread_cond_signal(pthread_cond_t *cond) { return pthread_answer(posix_pthread_cond_signal(cond)); }
 int pthread_cond_broadcast(pthread_cond_t *cond) { return pthread_answer(posix_pthread_cond_broadcast(cond)); }

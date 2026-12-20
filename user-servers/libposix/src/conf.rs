@@ -63,6 +63,11 @@ pub const _SC_MEMLOCK: i32 = 17;
 pub const _SC_MEMORY_PROTECTION: i32 = 19;
 /// `sysconf`: `_SC_MESSAGE_PASSING` (musl: 20).
 pub const _SC_MESSAGE_PASSING: i32 = 20;
+/// `sysconf`: `_SC_NPROCESSORS_CONF` (musl: 83).
+pub const _SC_NPROCESSORS_CONF: i32 = 83;
+/// `sysconf`: `_SC_NPROCESSORS_ONLN` (musl: 84). The C surface answers
+/// both from the kernel's count of started cores.
+pub const _SC_NPROCESSORS_ONLN: i32 = 84;
 /// `sysconf`: `_SC_SEMAPHORES` (musl: 21).
 pub const _SC_SEMAPHORES: i32 = 21;
 /// `sysconf`: `_SC_SHARED_MEMORY_OBJECTS` (musl: 22).

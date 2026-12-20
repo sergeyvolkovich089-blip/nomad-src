@@ -42,6 +42,8 @@ pub enum ProcessError {
     Unknown(ProcessId),
     /// Достигнут предел `max_procs` — честный отказ, не алиасинг.
     Exhausted,
+    /// Allocating the process descriptor failed, not the directory limit.
+    OutOfMemory,
     /// Операция над двумя процессами вызвана с одним и тем же id:
     /// spin-mutex не реентерабелен, это защита от самоблокировки.
     SameProcess,
@@ -158,7 +160,32 @@ impl<A: Arch> ProcessTable<A> {
     }
 
     /// Зарегистрировать готовый процесс и вернуть его живой `ProcessId`.
-    pub fn create(&self, mut proc: Process<A>) -> Result<ProcessId, ProcessError> {
+    pub fn create(&self, proc: Process<A>) -> Result<ProcessId, ProcessError> {
+        self.create_using(proc, Self::try_box)
+    }
+
+    fn try_box(proc: Process<A>) -> Result<Box<Process<A>>, Process<A>> {
+        // Box::try_new is not available on the stable toolchain. Use
+        // the same Global allocation layout as Box and handle null.
+        let layout = core::alloc::Layout::new::<Process<A>>();
+        // SAFETY: Process has nonzero size, layout is the exact Box layout.
+        let ptr = unsafe { alloc::alloc::alloc(layout) }.cast::<Process<A>>();
+        if ptr.is_null() {
+            return Err(proc);
+        }
+        // SAFETY: ptr is aligned, uniquely allocated, and points to
+        // enough uninitialized storage. Transfer ownership to Box.
+        unsafe {
+            ptr.write(proc);
+            Ok(Box::from_raw(ptr))
+        }
+    }
+
+    fn create_using(
+        &self,
+        mut proc: Process<A>,
+        allocate: impl FnOnce(Process<A>) -> Result<Box<Process<A>>, Process<A>>,
+    ) -> Result<ProcessId, ProcessError> {
         let pid = {
             let mut dir = self.directory.lock();
             (dir.len() < self.max_procs).then(|| dir.insert(()))
@@ -173,9 +200,19 @@ impl<A: Arch> ProcessTable<A> {
             proc.teardown_vm();
             return Err(ProcessError::Exhausted);
         };
+        // The reserved directory slot is not visible as a live process
+        // until both its version and boxed record are published.
+        let boxed = match allocate(proc) {
+            Ok(p) => p,
+            Err(mut p) => {
+                self.directory.lock().remove(pid);
+                p.teardown_vm();
+                return Err(ProcessError::OutOfMemory);
+            }
+        };
         let mut slot = cell.lock();
         slot.version = version_of(pid);
-        slot.proc = Some(Box::new(proc));
+        slot.proc = Some(boxed);
         if let Some(c) = self.cpu.get(slot_of(pid)) {
             c.ticks.store(0, Ordering::Relaxed);
             c.version.store(version_of(pid), Ordering::Release);
@@ -297,6 +334,11 @@ impl<A: Arch> ProcessTable<A> {
             return Err(ProcessError::SameProcess);
         }
         let (ia, ib) = (slot_of(a), slot_of(b));
+        // Distinct generations of the same slot cannot both be live.
+        // Never acquire the same cell mutex twice on a stale key.
+        if ia == ib {
+            return Err(ProcessError::Unknown(if self.alive(a) { b } else { a }));
+        }
         let (lo_idx, lo_pid, hi_idx, hi_pid) = if ia < ib {
             (ia, a, ib, b)
         } else {
@@ -548,6 +590,33 @@ mod tests {
     }
 
     #[test]
+    fn allocation_failure_retires_vm_and_recycles_directory_slot() {
+        let t = ProcessTable::<TestArch>::new(1);
+        let (vm, state) = crate::mock::MockVm::new(0);
+        let p = Process::with_vm(vm);
+        assert_eq!(t.create_using(p, Err), Err(ProcessError::OutOfMemory));
+        assert_eq!(state.lock().unwrap().teardowns, 1);
+        let pid = t.create(Process::new()).unwrap();
+        assert!(t.alive(pid));
+        // Refusal from the actual table limit is still distinct from OOM.
+        assert_eq!(t.create(Process::new()), Err(ProcessError::Exhausted));
+    }
+
+    #[test]
+    fn removing_retired_owned_object_reclaims_cap_quota() {
+        use crate::kobject::TcbKObj;
+        let t = ProcessTable::<TestArch>::new(1);
+        let (vm, _) = crate::mock::MockVm::new(0);
+        let pid = t.create(Process::with_vm_and_quota(vm, 1)).unwrap();
+        for object in 1..=10 {
+            let id = t.with_process(pid, |p| p.insert_owned::<TcbKObj>(CapabilityData::new(object))).unwrap().unwrap();
+            t.remove_owned_everywhere::<TcbKObj>(object);
+            t.remove_owned_everywhere::<TcbKObj>(object);
+            assert!(t.with_process_ref(pid, |p| p.owned_cap(id).is_none()).unwrap());
+        }
+    }
+
+    #[test]
     fn create_yields_distinct_live_ids() {
         let t = table();
         let a = t.create(Process::new()).unwrap();
@@ -630,6 +699,16 @@ mod tests {
             t.with_two_processes(a, a, |_, _| ()).err(),
             Some(ProcessError::SameProcess)
         );
+    }
+
+    #[test]
+    fn with_two_processes_rejects_stale_generation_of_same_slot() {
+        let t = table();
+        let old = t.create(Process::new()).unwrap();
+        t.destroy(old).unwrap();
+        let new = t.create(Process::new()).unwrap();
+        assert_eq!(t.with_two_processes(old, new, |_, _| panic!("stale pid")).err(), Some(ProcessError::Unknown(old)));
+        assert_eq!(t.with_two_processes(new, old, |_, _| panic!("stale pid")).err(), Some(ProcessError::Unknown(old)));
     }
 
     #[test]

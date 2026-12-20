@@ -7,9 +7,14 @@ description = "Entry point and allocation support for freestanding Nomad Rust pr
 [dependencies]
 nomad = { package = "libnomad", path = "../libnomad" }
 libmalloc = { package = "mimoza-libmalloc", path = "../libmalloc", default-features = false }
+libshared = { path = "../libshared", optional = true }
+pipeabi = { package = "mimoza-pipeabi", path = "../abi/pipeabi" }
+permabi = { package = "mimoza-permabi", path = "../abi/permabi" }
+fsabi = { package = "mimoza-fs", path = "../abi/fs" }
 
 [target.'cfg(target_os = "nomad")'.dependencies]
 core = { package = "rustc-std-workspace-core", version = "1.0", optional = true }
+alloc = { package = "rustc-std-workspace-alloc", version = "1.0", optional = true }
 
 [[bin]]
 name = "rust-smoke"
@@ -20,7 +25,8 @@ bench = false
 
 [features]
 smoke = []
-rustc-dep-of-std = ["dep:core", "libmalloc/rustc-dep-of-std", "nomad/rustc-dep-of-std"]
+c-abi = ["dep:libshared"]
+rustc-dep-of-std = ["dep:core", "dep:alloc", "libmalloc/rustc-dep-of-std", "nomad/rustc-dep-of-std", "fsabi/rustc-dep-of-std", "permabi/rustc-dep-of-std", "pipeabi/rustc-dep-of-std"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nomad"))'] }

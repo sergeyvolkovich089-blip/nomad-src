@@ -292,6 +292,20 @@ impl<A: Arch> NotificationTable<A> {
         max_irqs: usize,
         kick: Box<dyn IpiKick>,
     ) -> Self {
+        Self::new_with_task_limit(cpu_count, max_queues, max_pi_queues, max_irqs, 4096, kick)
+    }
+
+    /// The mailbox has at most one entry per registry slot on each CPU.
+    /// Reserve that bound at construction, not when a dying process
+    /// wakes a foreign waiter. max_tasks must cover the registry size.
+    pub fn new_with_task_limit(
+        cpu_count: usize,
+        max_queues: usize,
+        max_pi_queues: usize,
+        max_irqs: usize,
+        max_tasks: usize,
+        kick: Box<dyn IpiKick>,
+    ) -> Self {
         Self {
             queues: (0..max_queues)
                 .map(|_| {
@@ -303,7 +317,7 @@ impl<A: Arch> NotificationTable<A> {
                 })
                 .collect(),
             allocated: AtomicUsize::new(0),
-            free: Mutex::new(Vec::new()),
+            free: Mutex::new(Vec::with_capacity(max_queues)),
             pi: (0..max_pi_queues)
                 .map(|_| {
                     Mutex::new(PiState {
@@ -315,7 +329,7 @@ impl<A: Arch> NotificationTable<A> {
                 .collect(),
             pi_allocated: AtomicUsize::new(0),
             mailboxes: (0..cpu_count)
-                .map(|_| Mutex::new(VecDeque::new()))
+                .map(|_| Mutex::new(VecDeque::with_capacity(max_tasks)))
                 .collect(),
             irq_bindings: (0..max_irqs).map(|_| Mutex::new(None)).collect(),
             kick,
@@ -437,6 +451,27 @@ impl<A: Arch> NotificationTable<A> {
 
     fn mailbox(&self, cpu: CpuId) -> &Mutex<VecDeque<TaskId>> {
         &self.mailboxes[cpu.as_u32() as usize]
+    }
+
+    /// Post one wake per registry slot. Under the mailbox lock, check
+    /// the generation against the lock-free registry shadow before
+    /// replacing an old incarnation; a delayed old wake cannot
+    /// overwrite a new task's notification. No allocation at runtime.
+    fn post_wake<B: Arch>(&self, reg: &TaskRegistry<B>, home: CpuId, id: TaskId) {
+        {
+            let mut mailbox = self.mailbox(home).lock();
+            if reg.route(id) != Some(home) {
+                return;
+            }
+            let slot = crate::registry::slot_of(id);
+            if let Some(old) = mailbox.iter_mut().find(|old| crate::registry::slot_of(**old) == slot) {
+                *old = id;
+            } else {
+                assert!(mailbox.len() < mailbox.capacity(), "mailbox must cover registry slots");
+                mailbox.push_back(id);
+            }
+        }
+        self.kick.kick(home);
     }
 
     fn pi_queue(&self, qid: WaitQueueId) -> Result<&Mutex<PiState<A>>, NotifyError> {
@@ -655,8 +690,7 @@ impl<A: Arch> NotificationTable<A> {
         match reg.try_wake(id) {
             WakeOutcome::Awoke { home } => {
                 if home != local_cpu {
-                    self.mailbox(home).lock().push_back(id);
-                    self.kick.kick(home);
+                    self.post_wake(reg, home, id);
                 } else {
                     let _ = local_q.enqueue_wake(reg, home, id);
                 }
@@ -716,8 +750,7 @@ impl<A: Arch> NotificationTable<A> {
                 WakeOutcome::Awoke { home } => {
                     let cross_core = home != local_cpu;
                     if cross_core {
-                        self.mailbox(home).lock().push_back(id);
-                        self.kick.kick(home);
+                        self.post_wake(reg, home, id);
                     } else {
                         // Home-ядро само легализует Blocked → Ready → очередь.
                         let _ = local_q.enqueue_wake(reg, home, id);
@@ -803,8 +836,7 @@ impl<A: Arch> NotificationTable<A> {
                 WakeOutcome::Awoke { home } => {
                     let cross_core = home != local_cpu;
                     if cross_core {
-                        self.mailbox(home).lock().push_back(id);
-                        self.kick.kick(home);
+                        self.post_wake(reg, home, id);
                     } else {
                         let _ = local_q.enqueue_wake(reg, home, id);
                     }
@@ -926,8 +958,7 @@ impl<A: Arch> NotificationTable<A> {
                 WakeOutcome::Awoke { home } => {
                     let cross_core = home != cpu;
                     if cross_core {
-                        self.mailbox(home).lock().push_back(next);
-                        self.kick.kick(home);
+                        self.post_wake(reg, home, next);
                     } else {
                         let _ = local_q.enqueue_wake(reg, home, next);
                     }
@@ -1297,12 +1328,11 @@ impl<A: Arch> NotificationTable<A> {
     /// возобновляемая задача остановлена фолтом. Почтовый ящик home-ядра
     /// + пинок IPI: home легализует запись в свою ready-очередь
     /// (`drain_wakes` → `enqueue_wake`).
-    pub fn handoff_remote(&self, id: TaskId, home: CpuId, from: CpuId) {
+    pub fn handoff_remote(&self, reg: &TaskRegistry<A>, id: TaskId, home: CpuId, from: CpuId) {
         if home == from {
             return;
         }
-        self.mailbox(home).lock().push_back(id);
-        self.kick.kick(home);
+        self.post_wake(reg, home, id);
     }
 
     /// Отложить пробуждение в mailbox home-ядра + пинок (шаг 25,
@@ -1313,9 +1343,8 @@ impl<A: Arch> NotificationTable<A> {
     /// дисциплина WakeDrain (полигон 2026-12-02). Home-диспетчер заберёт:
     /// входящий wake-IPI (в т.ч. self-IPI из пинка) или ближайший
     /// `pick_with_wakes` (drain идёт в диспетчере под тем же локом).
-    pub fn defer_wake(&self, id: TaskId, home: CpuId) {
-        self.mailbox(home).lock().push_back(id);
-        self.kick.kick(home);
+    pub fn defer_wake<B: Arch>(&self, reg: &TaskRegistry<B>, id: TaskId, home: CpuId) {
+        self.post_wake(reg, home, id);
     }
 }
 
@@ -1461,6 +1490,25 @@ mod tests {
             nt.signal(&reg, qid, 0b1, me, &mut q).unwrap(),
             SignalReport::default()
         );
+    }
+
+    #[test]
+    fn mailbox_reuses_wake_slot_and_ignores_delayed_old_generation() {
+        let me = cpu(0);
+        let reg: TaskRegistry<MockArch> = TaskRegistry::new(1, 1);
+        let nt = NotificationTable::<MockArch>::new_with_task_limit(1, 1, 0, 0, 1, Box::new(NoKick));
+        let old = reg.spawn(me, task(), 1).unwrap();
+        nt.defer_wake(&reg, old, me);
+        nt.defer_wake(&reg, old, me);
+        assert_eq!(nt.mailbox(me).lock().len(), 1);
+        drop(reg.exit_any(old).unwrap());
+        let now = reg.spawn(me, task(), 1).unwrap();
+        assert_ne!(old, now);
+        nt.defer_wake(&reg, now, me);
+        nt.defer_wake(&reg, old, me);
+        let mut mailbox = nt.mailbox(me).lock();
+        assert_eq!(mailbox.len(), 1);
+        assert_eq!(mailbox.pop_front(), Some(now));
     }
 
     #[test]

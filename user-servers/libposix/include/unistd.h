@@ -21,6 +21,8 @@ int close(int fd);
 off_t lseek(int fd, off_t off, int whence);
 int unlink(const char *path);
 int rmdir(const char *path);
+int getentropy(void *buf, size_t len);
+int truncate(const char *path, off_t size);
 int ftruncate(int fd, off_t size);
 /* lockf(3)'s commands (musl's numbers). */
 #define F_ULOCK 0
@@ -29,6 +31,7 @@ int ftruncate(int fd, off_t size);
 #define F_TEST 3
 int lockf(int fd, int op, off_t size);
 ssize_t readlink(const char *path, char *buf, size_t size);
+int symlink(const char *target, const char *path);
 int link(const char *old, const char *new_path);
 int access(const char *path, int mode);
 int chdir(const char *path);
@@ -75,6 +78,8 @@ int pipe(int fds[2]);
 #define _SC_OPEN_MAX 4
 #define _SC_PAGESIZE 30
 #define _SC_PAGE_SIZE _SC_PAGESIZE
+#define _SC_NPROCESSORS_CONF 83
+#define _SC_NPROCESSORS_ONLN 84
 #define _PC_LINK_MAX 0
 #define _PC_MAX_CANON 1
 #define _PC_MAX_INPUT 2

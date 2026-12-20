@@ -15,6 +15,7 @@ doctest = false
 libmalloc = { package = "mimoza-libmalloc", path = "..", features = ["c-abi"] }
 nomad = { package = "libnomad", path = "../../libnomad" }
 libshared = { path = "../../libshared" }
+nomad-rt = { path = "../../nomad-rt", features = ["c-abi"] }
 # libwayland-client/-server's C ABI (wl_*); its variadic half, wayland-c.c,
 # is added to the archive by the SDK build (build/configure.py).
 wayland-c = { path = "../../libwayland/c" }

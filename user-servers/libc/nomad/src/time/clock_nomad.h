@@ -22,6 +22,16 @@ inline bool realtime(struct timespec *ts) {
   return true;
 }
 
+// Monotonic TSC time converted without intermediate overflow.
+inline bool monotonic(struct timespec *ts) {
+  int64_t ticks = nomad_time_now(), freq = nomad_time_freq();
+  if (ticks < 0 || freq <= 0)
+    return false;
+  ts->tv_sec = static_cast<time_t>(ticks / freq);
+  ts->tv_nsec = static_cast<long>(static_cast<__uint128_t>(ticks % freq) * 1000000000 / freq);
+  return true;
+}
+
 // The kernel time base's resolution in nanoseconds (at least 1).
 inline long resolution_ns() {
   int64_t freq = nomad_time_freq();

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Native C++ compiler/link driver. No POSIX headers, archive, or startup.
+set -eu
+sdk=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+if [ "${0##*/}" = nomad-ld++ ]; then
+    exec "${ZIG:-zig}" ld.lld -static -pie --no-dynamic-linker -e _start \
+        -z max-page-size=4096 -z noexecstack --gc-sections \
+        -z separate-code -z now -z relro --eh-frame-hdr \
+        "$sdk/lib/crt1.o" "$@" "$sdk/lib/libc++.a" "$sdk/lib/libc.a" "$sdk/lib/libmalloc.a"
+fi
+exec "${CLANG:-clang}" --driver-mode=g++ --ld-path="$sdk/bin/nomad-ld++" \
+    --target=x86_64-unknown-none-elf -D__nomad__ -Qunused-arguments \
+    -nostdlib -nostdinc -nostdinc++ -std=gnu++20 \
+    -fexceptions -fcxx-exceptions -frtti -funwind-tables \
+    -fPIE -mno-red-zone -fstack-protector-strong -Xclang -fstack-clash-protection -ftls-model=local-exec \
+    "$@" -isystem "$sdk/c++/include" -isystem "$sdk/c++/platform" \
+    -isystem "$sdk/include" -isystem "$("${CLANG:-clang}" -print-resource-dir)/include"

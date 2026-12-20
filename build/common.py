@@ -33,7 +33,7 @@ def cache_dir():
 # What a build step may see of the caller's environment. Everything else
 # (RUSTFLAGS, CFLAGS, CPATH, CARGO_PROFILE_*...) would change the output
 # behind the graph's back.
-PASSED = ("PATH", "HOME", "USER", "TMPDIR", "XDG_CACHE_HOME", "NOMAD_CACHE", "CARGO_HOME", "RUSTUP_HOME",
+PASSED = ("PATH", "HOME", "USER", "TMPDIR", "XDG_CACHE_HOME", "NOMAD_CACHE", "CARGO_HOME", "RUSTUP_HOME", "CARGO_NET_OFFLINE",
           "TERM", "http_proxy", "https_proxy", "no_proxy", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
           "SSL_CERT_FILE", "SSL_CERT_DIR")
 

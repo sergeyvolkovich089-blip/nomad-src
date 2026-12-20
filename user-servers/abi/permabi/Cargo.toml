@@ -5,3 +5,12 @@ edition.workspace = true
 description = "PM_ABI v1 — the SRV.Perm protocol (docs/servers.md §14): the application manager's launch/kill/status surface, the service dictionary (the manifest's grant words mapped to the conveyance slots) and the app birthright contract."
 
 [dependencies]
+
+[features]
+rustc-dep-of-std = ["dep:core"]
+
+[target.'cfg(target_os = "nomad")'.dependencies]
+core = { package = "rustc-std-workspace-core", version = "1.0", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nomad"))'] }

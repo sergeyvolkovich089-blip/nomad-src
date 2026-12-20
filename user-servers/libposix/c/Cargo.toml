@@ -17,6 +17,8 @@ libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc", features =
 nomad = { package = "libnomad", path = "../../libnomad" }
 permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
 libshared = { path = "../../libshared" }
+# Native libc FILE uses the same FS transport even in a compatibility build.
+nomad-rt = { path = "../../nomad-rt", features = ["c-abi"] }
 # libwayland-client/-server's C ABI (wl_*); its variadic half, wayland-c.c,
 # is added to the archive by the SDK build (build/configure.py).
 wayland-c = { path = "../../libwayland/c" }

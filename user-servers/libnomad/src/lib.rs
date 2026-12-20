@@ -77,6 +77,7 @@ pub use libuserspace::{
 
 // ---------- The port layer (the Mimoza world on nomad) ----------
 
+pub mod birth;
 pub mod caps;
 pub mod demux;
 pub mod loader;

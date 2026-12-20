@@ -30,7 +30,7 @@ out c "include/nomad/proto/pipe.h";
 
 /// The tranche role of a capability a launch hands on as a descriptor
 /// (the pipe's frame, its channels; memfd later).
-const ROLE_FD_CAP: u64 = 20;
+const ROLE_FD_CAP: u64 = 24;
 
 const MAGIC: u64 = 0x3150_4950_444D_4E21;
 /// The data start: the header has a page of its own.

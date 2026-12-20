@@ -9,9 +9,11 @@
 namespace LIBC_NAMESPACE_DECL {
 
 LLVM_LIBC_FUNCTION(int, timespec_get, (struct timespec * ts, int base)) {
-  if (base != TIME_UTC || !nomad_os::realtime(ts))
-    return 0;
-  return base;
+  if (base == TIME_UTC && nomad_os::realtime(ts))
+    return base;
+  if (base == TIME_MONOTONIC && nomad_os::monotonic(ts))
+    return base;
+  return 0;
 }
 
 } // namespace LIBC_NAMESPACE_DECL

@@ -109,6 +109,8 @@ pub enum Errno {
     /// the stream wing's mix wall (a stream verb on a datagram lane,
     /// a listen on a dialed lane).
     OpNotSup = 95,
+    /// The time ran out (`ETIMEDOUT`, musl 110).
+    TimedOut = 110,
     /// Connection refused (`ECONNREFUSED`, musl 111).
     ConnRefused = 111,
     /// The socket is already connected (`EISCONN`, musl 106).

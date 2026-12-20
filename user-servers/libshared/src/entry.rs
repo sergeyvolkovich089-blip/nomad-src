@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use nomad::caps::Cap;
 use nomad::session::ClientSession;
@@ -201,15 +201,95 @@ pub unsafe fn prepare(
 
 struct StartupTls {
     tp: u64,
-    modules: Vec<(u64, u64, u64)>,
+    modules: Vec<(u64, crate::TlsState)>,
+}
+
+impl StartupTls {
+    fn prefix(&self) -> u64 {
+        self.modules.iter().filter_map(|(_, tls)| tls.base)
+            .map(|base| START_TLS_VA.saturating_sub(base))
+            .max().unwrap_or(0).next_multiple_of(4096)
+    }
+
+    fn address(&self, tp: u64, module: u64, offset: u64) -> Option<u64> {
+        let (_, tls) = self.modules.iter().find(|(id, _)| *id == module)?;
+        if offset >= tls.memsz {
+            return None;
+        }
+        let distance = self.tp.checked_sub(tls.base?)?;
+        tp.checked_sub(distance)?.checked_add(offset)
+    }
+
+    fn fill(&self, region: &mut [u8], va: u64, tp: u64) -> Result<(), SharedError> {
+        for (_, tls) in &self.modules {
+            let distance = self.tp.checked_sub(tls.base.ok_or(SharedError::Bounds)?)
+                .ok_or(SharedError::Bounds)?;
+            let start = tp.checked_sub(distance).and_then(|base| base.checked_sub(va))
+                .ok_or(SharedError::Bounds)? as usize;
+            let end = start.checked_add(tls.memsz as usize).ok_or(SharedError::Bounds)?;
+            if end > region.len() || tls.template.len() > end - start ||
+                va.checked_add(end as u64).is_none_or(|end| end > tp)
+            {
+                return Err(SharedError::Bounds);
+            }
+            region[start..end].fill(0);
+            region[start..start + tls.template.len()].copy_from_slice(&tls.template);
+        }
+        Ok(())
+    }
 }
 
 static STARTUP_TLS: AtomicPtr<StartupTls> = AtomicPtr::new(core::ptr::null_mut());
+// NativeThread has at most 64 auxiliary contexts. A TP is published only
+// after its TLS has been initialized, and removed before unmapping/reuse.
+static THREAD_TLS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+fn startup_tls() -> Option<&'static StartupTls> {
+    // The layout is immutable and leaked for the process lifetime.
+    unsafe { STARTUP_TLS.load(Ordering::Acquire).as_ref() }
+}
+
+/// Page-aligned surplus below the executable's variant-II TLS region.
+pub fn thread_tls_prefix() -> usize {
+    startup_tls().map_or(0, |layout| layout.prefix() as usize)
+}
+
+/// Initialize all startup TLS modules and publish the TP for the resolver.
+/// The caller owns the new thread's contiguous surplus + executable TLS +
+/// TCB mapping, and has already initialized its TCB. No thread may run in
+/// the mapping until this returns. Returns false for a static executable.
+/// # Safety
+/// The slice must describe the mapping at `va`, with a unique TP and no running context.
+pub unsafe fn register_thread_tls(region: &mut [u8], va: u64, tp: u64) -> Result<bool, SharedError> {
+    let Some(layout) = startup_tls() else { return Ok(false) };
+    if tp == 0 || tp == layout.tp || tp & 4095 != 0 || region.as_ptr() as u64 != va
+        || tp.checked_sub(va).and_then(|at| at.checked_add(4096)).is_none_or(|end| end > region.len() as u64)
+    {
+        return Err(SharedError::Bounds);
+    }
+    layout.fill(region, va, tp)?;
+    for slot in &THREAD_TLS {
+        if slot.compare_exchange(0, tp, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return Ok(true);
+        }
+    }
+    Err(SharedError::Resources)
+}
+
+/// Remove a previously registered TP, after its context stopped (or was
+/// never started), and before unmapping or reusing its region.
+/// # Safety
+/// The caller owns this registration and its context is no longer running.
+pub unsafe fn unregister_thread_tls(tp: u64) {
+    for slot in &THREAD_TLS {
+        if slot.compare_exchange(tp, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return;
+        }
+    }
+}
 
 unsafe extern "sysv64" fn tls_address(module: u64, offset: u64) -> u64 {
-    let Some(layout) = (unsafe { STARTUP_TLS.load(Ordering::Acquire).as_ref() }) else {
-        return 0;
-    };
+    let Some(layout) = startup_tls() else { return 0 };
     #[cfg(target_arch = "x86_64")]
     let tp: u64;
     #[cfg(target_arch = "x86_64")]
@@ -218,14 +298,49 @@ unsafe extern "sysv64" fn tls_address(module: u64, offset: u64) -> u64 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let tp = 0;
-    if tp != layout.tp {
+    if tp == 0 || (tp != layout.tp && !THREAD_TLS.iter().any(|slot| slot.load(Ordering::Acquire) == tp)) {
         return 0;
     }
-    layout
-        .modules
-        .iter()
-        .find(|&&(id, _, size)| id == module && offset < size)
-        .map_or(0, |&(_, base, _)| base + offset)
+    layout.address(tp, module, offset).unwrap_or(0)
+}
+
+/// Startup-only program headers for the native unwinder. The loader retains
+/// the immutable snapshot even when its FS session is closed.
+static STARTUP_IMAGES: AtomicPtr<Vec<crate::env::ImageHeaders>> = AtomicPtr::new(core::ptr::null_mut());
+
+#[repr(C)]
+pub struct PhdrInfo {
+    pub addr: u64,
+    pub name: *const u8,
+    pub phdr: *const crate::env::Phdr,
+    pub phnum: u16,
+    pub adds: u64,
+    pub subs: u64,
+    pub tls_modid: usize,
+    pub tls_data: *mut core::ffi::c_void,
+}
+
+/// Return None if this is a static process, otherwise visit the pinned
+/// startup objects. Later dlopen objects are deliberately not included.
+/// # Safety
+/// The callback and its data must be valid for the duration of the call.
+pub unsafe fn visit_startup_phdrs(
+    visit: unsafe extern "C" fn(*mut PhdrInfo, usize, *mut core::ffi::c_void) -> i32,
+    data: *mut core::ffi::c_void,
+) -> Option<i32> {
+    let images = unsafe { STARTUP_IMAGES.load(Ordering::Acquire).as_ref() }?;
+    for image in images {
+        let mut info = PhdrInfo {
+            addr: image.bias, name: image.name.as_ptr(), phdr: image.phdr.as_ptr(),
+            phnum: image.phdr.len() as u16, adds: images.len() as u64, subs: 0,
+            tls_modid: 0, tls_data: core::ptr::null_mut(),
+        };
+        let result = unsafe { visit(&mut info, core::mem::size_of::<PhdrInfo>(), data) };
+        if result != 0 {
+            return Some(result);
+        }
+    }
+    Some(0)
 }
 
 const PIN_MAGIC: [u8; 4] = *b"LPIN";
@@ -578,6 +693,9 @@ pub unsafe fn link(
             tls_from_top: true,
             thread_pointer: tp,
             pins,
+            // libc++ has thousands of public ABI symbols; startup libraries
+            // are pinned and still bounded by the dynamic symbol-table cap.
+            max_exports: 8192,
             ..SharedPolicy::default()
         },
     );
@@ -587,9 +705,10 @@ pub unsafe fn link(
     if result.is_ok() {
         let tls = Box::new(StartupTls {
             tp,
-            modules: env.tls_layout(),
+            modules: env.tls_templates(),
         });
         STARTUP_TLS.store(Box::into_raw(tls), Ordering::Release);
+        STARTUP_IMAGES.store(Box::into_raw(Box::new(env.image_headers())), Ordering::Release);
     } else {
         runtime::uninstall();
     }
@@ -602,6 +721,7 @@ pub unsafe fn link(
         // Later opens get no static TLS: the startup snapshot serves
         // only the blocks placed now (see `tls_address`).
         policy.allow_tls = false;
+        policy.max_exports = SharedPolicy::default().max_exports;
         *KeptGuard::take().slot() = Some(env);
     } else {
         // Drops FS windows and disconnects the startup session. The placement
@@ -679,6 +799,38 @@ pub unsafe fn run_startup_inits() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn startup_templates_clone_at_identical_tp_offsets_without_thread_state() {
+        use super::{StartupTls, START_TLS_VA};
+        use crate::TlsState;
+        let layout = StartupTls {
+            tp: START_TLS_VA + 4096,
+            modules: alloc::vec![
+                (1, TlsState { template: alloc::vec![0x11], memsz: 8, align: 8,
+                    base: Some(START_TLS_VA + 4096 - 8) }),
+                (2, TlsState { template: alloc::vec![0x22, 0x33], memsz: 16, align: 16,
+                    base: Some(START_TLS_VA - 4096) }),
+            ],
+        };
+        assert_eq!(layout.prefix(), 4096);
+        let va = 0x1_0000_0000;
+        let tp = va + 8192;
+        let mut a = alloc::vec![0xff; 12288];
+        let mut b = a.clone();
+        layout.fill(&mut a, va, tp).unwrap();
+        assert_eq!(layout.address(tp, 2, 1), Some(va + 1));
+        assert_eq!(layout.address(tp, 1, 0), Some(tp - 8));
+        assert_eq!(layout.address(tp, 2, 16), None);
+        assert_eq!(layout.address(tp, 3, 0), None);
+        assert_eq!(&a[..16], &[0x22, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&a[8184..8192], &[0x11, 0, 0, 0, 0, 0, 0, 0]);
+        a[0] = 99;
+        layout.fill(&mut b, va, tp).unwrap();
+        assert_eq!(b[0], 0x22);
+        assert!(layout.fill(&mut b, va + 4096, tp).is_err());
+    }
+
+
     use super::{decode_lib_pins, encode_lib_pins};
 
     #[test]

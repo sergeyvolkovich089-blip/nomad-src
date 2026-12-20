@@ -41,7 +41,7 @@ extern "C" {
  * The tranche role of a capability a launch hands on as a descriptor
  * (the pipe's frame, its channels; memfd later).
  */
-#define NM_PIPE_ROLE_FD_CAP UINT64_C(0x14)
+#define NM_PIPE_ROLE_FD_CAP UINT64_C(0x18)
 #define NM_PIPE_MAGIC UINT64_C(0x31504950444d4e21)
 /*
  * The data start: the header has a page of its own.

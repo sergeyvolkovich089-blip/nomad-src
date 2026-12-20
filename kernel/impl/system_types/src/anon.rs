@@ -29,8 +29,9 @@
 //! * Права меняются только `MEM_PROTECT`, физадрес — никогда: учёт и
 //!   PTE не расходятся.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use crate::traits::vm::MapError;
+use crate::fallible::reserve as grow;
 
 /// Кому вернуть страницу: пул (бюджет кадров) и группа задач, которой
 /// страница заряжена (`TG_QUOTA_MEM`).
@@ -51,69 +52,82 @@ pub struct AnonPiece {
     pub owner: AnonOwner,
 }
 
-/// Интервальная карта анонимных экстентов: va -> (длина, владелец).
+/// Sorted, disjoint extents. Growth is prepared before changing PTEs.
 #[derive(Default)]
 pub struct AnonMap {
-    extents: BTreeMap<usize, (usize, AnonOwner)>,
+    extents: Vec<AnonPiece>,
 }
 
 impl AnonMap {
-    /// Пустая карта.
     pub const fn new() -> Self {
-        Self { extents: BTreeMap::new() }
+        Self { extents: Vec::new() }
     }
 
-    /// Записать экстент. Соседние экстенты того же владельца сливаются —
-    /// карта растёт с числом разрывов, а не с числом вызовов.
-    pub fn insert(&mut self, va: usize, len: usize, owner: AnonOwner) {
+    /// VM mapping and metadata insertion run under the same process lock.
+    pub(crate) fn prepare_insert(&mut self, va: usize, len: usize, owner: AnonOwner) -> Result<(), MapError> {
+        let end = va.checked_add(len).ok_or(MapError::OutOfRegion)?;
+        let pos = self.extents.partition_point(|p| p.va < va);
+        let left = pos > 0 && self.extents[pos - 1].va + self.extents[pos - 1].len == va
+            && self.extents[pos - 1].owner == owner;
+        let right = self.extents.get(pos).is_some_and(|p| p.va == end && p.owner == owner);
+        if len != 0 && !left && !right {
+            grow(&mut self.extents, 1)?;
+        }
+        Ok(())
+    }
+
+    /// Reserve worst-case growth for a multi-extent transfer before
+    /// the VM commits it. Each inserted extent grows the array by at
+    /// most one; a source cut in the same map can add one more.
+    pub(crate) fn prepare_move_growth(&mut self, extents: usize) -> Result<(), MapError> {
+        grow(&mut self.extents, extents)
+    }
+
+    /// Adjacent extents with the same owner merge, without allocating.
+    pub(crate) fn insert_prepared(&mut self, va: usize, len: usize, owner: AnonOwner) {
         if len == 0 {
             return;
         }
-        let (mut start, mut end) = (va, va + len);
-        if let Some((&lva, &(llen, lowner))) = self.extents.range(..va).next_back()
-            && lva + llen == va
-            && lowner == owner
+        let mut p = AnonPiece { va, len, owner };
+        let mut pos = self.extents.partition_point(|old| old.va < p.va);
+        if pos > 0 && self.extents[pos - 1].va + self.extents[pos - 1].len == p.va
+            && self.extents[pos - 1].owner == p.owner
         {
-            self.extents.remove(&lva);
-            start = lva;
+            pos -= 1;
+            let left = self.extents.remove(pos);
+            p.va = left.va;
+            p.len += left.len;
         }
-        if let Some(&(rlen, rowner)) = self.extents.get(&end)
-            && rowner == owner
-        {
-            self.extents.remove(&end);
-            end += rlen;
+        if self.extents.get(pos).is_some_and(|old| old.va == p.va + p.len && old.owner == p.owner) {
+            p.len += self.extents.remove(pos).len;
         }
-        self.extents.insert(start, (end - start, owner));
+        debug_assert!(self.extents.capacity() > self.extents.len());
+        self.extents.insert(pos, p);
     }
 
-    /// Куски экстентов, пересекающие `[va, va + len)`, обрезанные по нему.
-    pub fn pieces(&self, va: usize, len: usize) -> Vec<AnonPiece> {
-        self.pieces_iter(va, len).collect()
+    #[cfg(test)]
+    fn insert(&mut self, va: usize, len: usize, owner: AnonOwner) {
+        self.prepare_insert(va, len, owner).unwrap();
+        self.insert_prepared(va, len, owner);
     }
 
     pub fn first_piece(&self, va: usize, len: usize) -> Option<AnonPiece> {
         self.pieces_iter(va, len).next()
     }
 
-    fn pieces_iter(&self, va: usize, len: usize) -> impl Iterator<Item = AnonPiece> + '_ {
+    pub fn pieces_iter(&self, va: usize, len: usize) -> impl Iterator<Item = AnonPiece> + '_ {
         let hi = va.checked_add(len).unwrap_or(va);
-        // Экстент слева от va может заходить внутрь интервала.
-        let first = self
-            .extents
-            .range(..=va)
-            .next_back()
-            .map_or(va, |(&s, _)| s);
-        self.extents.range(first..hi).filter_map(move |(&s, &(l, owner))| {
-            let (lo, top) = (s.max(va), (s + l).min(hi));
-            (lo < top).then(|| AnonPiece { va: lo, len: top - lo, owner })
+        let first = self.extents.partition_point(|p| p.va + p.len <= va);
+        self.extents[first..].iter().take_while(move |p| p.va < hi).filter_map(move |p| {
+            let (lo, top) = (p.va.max(va), (p.va + p.len).min(hi));
+            (lo < top).then_some(AnonPiece { va: lo, len: top.saturating_sub(lo), owner: p.owner })
         })
     }
 
-    /// Покрыт ли `[va, va + len)` анонимными экстентами целиком.
     pub fn covers(&self, va: usize, len: usize) -> bool {
         let Some(hi) = va.checked_add(len) else { return false };
         let mut cursor = va;
-        for piece in self.pieces(va, len) {
+        for piece in self.pieces_iter(va, len) {
             if piece.va != cursor {
                 return false;
             }
@@ -122,47 +136,51 @@ impl AnonMap {
         cursor >= hi && len != 0
     }
 
-    /// Вычеркнуть `[va, va + len)`: задетые экстенты расщепляются, остатки
-    /// слева и справа остаются с точными длинами.
-    pub fn remove(&mut self, va: usize, len: usize) {
+    /// Only a cut strictly inside one extent can increase the count.
+    pub(crate) fn prepare_remove(&mut self, va: usize, len: usize) -> Result<(), MapError> {
+        let hi = va.checked_add(len).ok_or(MapError::OutOfRegion)?;
+        let first = self.extents.partition_point(|p| p.va + p.len <= va);
+        if len != 0 && self.extents.get(first).is_some_and(|p| p.va < va && p.va + p.len > hi) {
+            grow(&mut self.extents, 1)?;
+        }
+        Ok(())
+    }
+
+    /// Remove after a successful VM unmap; capacity was prepared above.
+    pub(crate) fn remove_prepared(&mut self, va: usize, len: usize) {
         let Some(hi) = va.checked_add(len) else { return };
-        let hit: Vec<(usize, usize, AnonOwner)> = {
-            let first = self
-                .extents
-                .range(..=va)
-                .next_back()
-                .map_or(va, |(&s, _)| s);
-            self.extents
-                .range(first..hi)
-                .filter(|&(&s, &(l, _))| s + l > va)
-                .map(|(&s, &(l, o))| (s, l, o))
-                .collect()
-        };
-        for (s, l, owner) in hit {
-            self.extents.remove(&s);
-            if s < va {
-                self.extents.insert(s, (va - s, owner));
-            }
-            if s + l > hi {
-                self.extents.insert(hi, (s + l - hi, owner));
-            }
+        if len == 0 { return; }
+        let first = self.extents.partition_point(|p| p.va + p.len <= va);
+        let end = self.extents.partition_point(|p| p.va < hi);
+        if first >= end { return; }
+        let left = self.extents[first];
+        let right = self.extents[end - 1];
+        self.extents.drain(first..end);
+        let mut pos = first;
+        if left.va < va {
+            self.extents.insert(pos, AnonPiece { len: va - left.va, ..left });
+            pos += 1;
+        }
+        if right.va + right.len > hi {
+            debug_assert!(self.extents.capacity() > self.extents.len());
+            self.extents.insert(pos, AnonPiece { va: hi, len: right.va + right.len - hi, ..right });
         }
     }
 
-    /// Изъять все экстенты (разбор AS).
-    pub fn drain(&mut self) -> Vec<AnonPiece> {
-        let all = core::mem::take(&mut self.extents);
-        all.into_iter()
-            .map(|(va, (len, owner))| AnonPiece { va, len, owner })
-            .collect()
+    #[cfg(test)]
+    fn remove(&mut self, va: usize, len: usize) {
+        self.prepare_remove(va, len).unwrap();
+        self.remove_prepared(va, len);
     }
 
-    /// Сумма длин в байтах (диагностика, тесты).
+    pub fn drain_iter(&mut self) -> impl Iterator<Item = AnonPiece> {
+        core::mem::take(&mut self.extents).into_iter()
+    }
+
     pub fn bytes(&self) -> usize {
-        self.extents.values().map(|&(l, _)| l).sum()
+        self.extents.iter().map(|p| p.len).sum()
     }
 
-    /// Число экстентов (диагностика, тесты).
     pub fn extents(&self) -> usize {
         self.extents.len()
     }
@@ -175,6 +193,21 @@ mod tests {
     const A: AnonOwner = AnonOwner { pool: 1, group: Some(7) };
     const B: AnonOwner = AnonOwner { pool: 2, group: None };
     const P: usize = 0x1000;
+
+    #[test]
+    fn failed_growth_does_not_modify_extents() {
+        let mut m = AnonMap::new();
+        crate::fallible::fail_next_growth();
+        assert_eq!(m.prepare_insert(10 * P, 3 * P, A), Err(MapError::OutOfMemory));
+        assert_eq!(m.extents(), 0);
+        m.extents = alloc::vec![AnonPiece { va: 10 * P, len: 3 * P, owner: A }];
+        let original = m.extents.clone();
+        crate::fallible::fail_next_growth();
+        assert_eq!(m.prepare_remove(11 * P, P), Err(MapError::OutOfMemory));
+        assert_eq!(m.extents, original);
+        m.remove(11 * P, P);
+        assert_eq!(m.extents(), 2);
+    }
 
     #[test]
     fn adjacent_extents_of_one_owner_merge() {
@@ -193,7 +226,7 @@ mod tests {
         let mut m = AnonMap::new();
         m.insert(0x10 * P, 8 * P, A);
         assert_eq!(
-            m.pieces(0x0f * P, 3 * P),
+            m.pieces_iter(0x0f * P, 3 * P).collect::<Vec<_>>(),
             alloc::vec![AnonPiece { va: 0x10 * P, len: 2 * P, owner: A }]
         );
         m.remove(0x12 * P, 2 * P);
@@ -220,7 +253,11 @@ mod tests {
         let mut m = AnonMap::new();
         m.insert(0x10 * P, P, A);
         m.insert(0x20 * P, P, B);
-        assert_eq!(m.drain().len(), 2);
+        let mut drained = m.drain_iter();
+        assert_eq!(drained.next(), Some(AnonPiece { va: 0x10 * P, len: P, owner: A }));
+        assert_eq!(drained.next(), Some(AnonPiece { va: 0x20 * P, len: P, owner: B }));
+        assert_eq!(drained.next(), None);
+        drop(drained);
         assert_eq!(m.bytes(), 0);
     }
 }

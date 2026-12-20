@@ -511,7 +511,8 @@ pub const FS_OP_STATVFS: u64 = 160;
 // are.
 
 /// `GETATTR`: the handle's whole fixed-attribute row — one 96-byte
-/// [`AttrRow`] record into the reply frame (`result0` = 96). One RTT
+/// [`AttrRow`] record into the reply frame (`result0` = 96; `result1`
+/// is the server-local backing identity, nonzero on newer servers). One RTT
 /// for the whole `struct stat` the client composes; the v3 `STAT`
 /// (kind/size/mtime/ident) stays untouched for the walks and listings
 /// that never needed the POSIX words.
@@ -1347,7 +1348,7 @@ pub struct AttrRow {
     pub ctime_nsec: u64,
     /// The byte size (a dir's entry count — the STAT contract).
     pub size: u64,
-    /// The content identity's first word (the `st_ino` half).
+    /// The node identity within its backing (the `st_ino` half).
     pub ino: u64,
 }
 

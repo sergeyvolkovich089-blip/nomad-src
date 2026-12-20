@@ -46,9 +46,12 @@ impl<A: Arch> Syscall<'_, A> {
             self.unmap.snapshot_runs(src_obj, start, end)
         } else {
             self.procs.with_process_ref(src, |p| {
-                p.anon().pieces(0, usize::MAX).into_iter()
-                    .map(|piece| (piece.va, piece.va + piece.len, 0)).collect::<Vec<_>>()
-            })?
+                let mut runs = Vec::new();
+                runs.try_reserve_exact(p.anon().extents()).map_err(|_| MapError::OutOfMemory)?;
+                runs.extend(p.anon().pieces_iter(0, usize::MAX)
+                    .map(|piece| (piece.va, piece.va + piece.len, 0)));
+                Ok::<_, MapError>(runs)
+            })??
         };
         let pages = runs.iter().try_fold(0usize, |total, (lo, hi, _)| {
             total.checked_add((hi - lo) / PAGE)
@@ -77,12 +80,12 @@ impl<A: Arch> Syscall<'_, A> {
                 }
                 let mut reservations = ReserveMap::new();
                 if !selected {
-                    for piece in p.reserves().pieces(0, usize::MAX) {
+                    for piece in p.reserves().pieces_iter(0, usize::MAX) {
                         if skip != 0 && (piece.va..piece.va + piece.len).contains(&skip) {
                             return Err(SysError::BadArgument);
                         }
                         let reserve = Reserve { owner: who, pool_serial, rights: piece.reserve.rights };
-                        if !reservations.insert(piece.va, piece.len, reserve) {
+                        if !reservations.insert(piece.va, piece.len, reserve)? {
                             return Err(SysError::BadArgument);
                         }
                     }

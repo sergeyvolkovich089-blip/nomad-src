@@ -66,7 +66,7 @@ STD_TYPES = {
     "string.h": {"size_t"},
     "time.h": {"clock_t", "time_t", "struct tm", "struct timespec", "size_t"},
     "uchar.h": {"mbstate_t", "size_t", "char8_t", "char16_t", "char32_t"},
-    "wchar.h": {"wchar_t", "wint_t", "mbstate_t", "size_t", "struct tm", "FILE"},
+    "wchar.h": {"wchar_t", "wint_t", "mbstate_t", "size_t", "struct_tm", "FILE"},
     "wctype.h": {"wint_t", "wctype_t", "wctrans_t"},
 }
 
@@ -105,8 +105,19 @@ def read_iso():
 
 SRC_DIR = {"uchar": "wchar", "errno": "errno"}
 
+# nomad sources that hold a family of functions each.
+GROUPED = {
+    "src/wctype/classes.cpp": "iswalnum iswblank iswcntrl iswdigit iswgraph iswlower iswprint iswpunct iswspace "
+                              "iswupper iswxdigit iswctype wctype towlower towupper towctrans wctrans",
+    "src/wchar/collate.cpp": "wcscoll wcsxfrm",
+    "src/wchar/wide_stdio.cpp": "fgetwc getwc getwchar ungetwc fputwc putwc putwchar fputws",
+}
+FAMILY = {name: OVERLAY / path for path, names in GROUPED.items() for name in names.split()}
+
 
 def find_source(header, name):
+    if name in FAMILY:
+        return FAMILY[name]
     d = SRC_DIR.get(header, header)
     for c in [
         OVERLAY / "src" / d / f"{name}.cpp",
@@ -117,7 +128,7 @@ def find_source(header, name):
         if c.exists():
             return c
     if header == "errno" and name == "__llvm_libc_errno":
-        return VENDOR / "src/errno/libc_errno.cpp"
+        return OVERLAY / "src/errno/libc_errno.cpp"
     return None
 
 
@@ -143,6 +154,10 @@ def stage_headers(iso, available, stage, inc):
         if allowed is not None:
             y["types"] = [t for t in y.get("types") or []
                           if t["type_name"] in allowed or t["type_name"].startswith("__")]
+        for f in y.get("functions") or []:
+            # llvm-libc 22 forgot the const of ISO C's `const time_t *`.
+            if f["name"] in ("gmtime", "gmtime_r") and f["arguments"][0]["type"] == "time_t *":
+                f["arguments"][0]["type"] = "const time_t *"
         y_path.write_text(yaml.safe_dump(y, sort_keys=False))
     hdrgen = VENDOR / "utils" / "hdrgen" / "main.py"
     for header, names in iso.items():
@@ -164,10 +179,10 @@ def stage_headers(iso, available, stage, inc):
     for d in ["llvm-libc-macros", "llvm-libc-types"]:
         shutil.copytree(VENDOR / "include" / d, inc / d, dirs_exist_ok=True)
     shutil.copy(VENDOR / "include" / "__llvm-libc-common.h", inc)
-    # nomad's macro overrides (signal numbers, further errno codes): the
-    # same files the library's own sources see through -I nomad.
-    shutil.copytree(OVERLAY / "include" / "llvm-libc-macros", inc / "llvm-libc-macros",
-                    dirs_exist_ok=True)
+    # nomad's macro overrides (signal numbers, further errno codes) and
+    # types: the same files the library's own sources see through -I nomad.
+    for d in ["llvm-libc-macros", "llvm-libc-types"]:
+        shutil.copytree(OVERLAY / "include" / d, inc / d, dirs_exist_ok=True)
 
 
 def cflags(resource, inc):
@@ -221,6 +236,25 @@ def contents():
     srcs = list(sources) + [VENDOR / s for s in SUPPORT]
     srcs += sorted((OVERLAY / "src" / "__support").rglob("*.cpp"))
     return iso, available, list(dict.fromkeys(srcs)), gaps
+
+
+def shared_exports():
+    """Unversioned ELF surface: ISO C plus the reserved native CRT ABI.
+
+    The allocator and canary live in the early executable bootstrap.
+    The DSO's private arithmetic builtins are not part of this ABI.
+    """
+    _, available, _, _ = contents()
+    private = {
+        "__nomad_libc_run", "__llvm_libc_errno", "__assert_fail",
+        "__cxa_atexit", "__cxa_finalize", "__cxa_thread_finalize",
+        "__nomad_environ_slot", "__nomad_getprogname", "__nomad_stdio_flush_all",
+        "stdin", "stdout", "stderr",
+        *("__nomad_fs_" + name for name in (
+            "lookup", "child", "unlink", "open", "close", "attr", "mode", "times", "resize", "space", "create",
+            "link", "remove", "rename", "readlink", "canonical", "getcwd", "chdir", "readdir", "copy")),
+    }
+    return "{\n  global:\n" + "".join(f"    {name};\n" for name in sorted(available | private)) + "  local: *;\n};\n"
 
 
 # The program entry, linked first (not part of the archive).

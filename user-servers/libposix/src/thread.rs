@@ -289,6 +289,10 @@ pub trait RawFutex {
     /// and retries).
     fn wait(&self, bucket: u64, uaddr: usize, expected: u32) -> Result<(), Errno>;
 
+    /// [`RawFutex::wait`] until the kernel tick `deadline`: `ETIMEDOUT`
+    /// when it passed first.
+    fn wait_until(&self, bucket: u64, uaddr: usize, expected: u32, deadline: usize) -> Result<(), Errno>;
+
     /// `FUTEX_WAKE(bucket, count)`: wakes up to `count` waiters parked
     /// on the bucket — the answer is how many woke.
     fn wake(&self, bucket: u64, count: usize) -> Result<usize, Errno>;
@@ -587,13 +591,43 @@ pub fn cond_wait(
     c: &Cond,
     m: &Mutex,
 ) -> Result<(), Errno> {
+    cond_park(f, tid, mutex_bucket, cond_bucket, c, m, None)
+}
+
+/// `pthread_cond_timedwait` — [`cond_wait`] until the kernel tick
+/// `deadline`; `ETIMEDOUT` also answers with the mutex held.
+pub fn cond_wait_until(
+    f: &dyn RawFutex,
+    tid: u32,
+    mutex_bucket: u64,
+    cond_bucket: u64,
+    c: &Cond,
+    m: &Mutex,
+    deadline: usize,
+) -> Result<(), Errno> {
+    cond_park(f, tid, mutex_bucket, cond_bucket, c, m, Some(deadline))
+}
+
+fn cond_park(
+    f: &dyn RawFutex,
+    tid: u32,
+    mutex_bucket: u64,
+    cond_bucket: u64,
+    c: &Cond,
+    m: &Mutex,
+    deadline: Option<usize>,
+) -> Result<(), Errno> {
     let seen = c.seq.load(Ordering::Acquire);
     c.waiters.fetch_add(1, Ordering::AcqRel);
     if let Err(e) = mutex_unlock(f, tid, mutex_bucket, m) {
         c.waiters.fetch_sub(1, Ordering::AcqRel);
         return Err(e);
     }
-    let r = f.wait(cond_bucket, (&c.seq as *const AtomicU32) as usize, seen);
+    let word = (&c.seq as *const AtomicU32) as usize;
+    let r = match deadline {
+        None => f.wait(cond_bucket, word, seen),
+        Some(deadline) => f.wait_until(cond_bucket, word, seen, deadline),
+    };
     c.waiters.fetch_sub(1, Ordering::AcqRel);
     mutex_lock(f, tid, mutex_bucket, m)?;
     // Value mismatch (EAGAIN) means cond_signal/broadcast raced between unlock
@@ -787,6 +821,12 @@ impl RawFutex for FakeThread {
         Ok(())
     }
 
+    /// Nobody else runs on the host: a timed wait always runs out.
+    fn wait_until(&self, bucket: u64, uaddr: usize, expected: u32, _deadline: usize) -> Result<(), Errno> {
+        self.wait(bucket, uaddr, expected)?;
+        Err(Errno::TimedOut)
+    }
+
     fn wake(&self, bucket: u64, count: usize) -> Result<usize, Errno> {
         let woke = self
             .parked
@@ -897,6 +937,11 @@ mod tests {
         mutex_lock(&p, tid, mb, m).unwrap();
         cond_wait(&p, tid, mb, cb, &c, m).unwrap();
         assert_eq!(c.seq.load(Ordering::Acquire), 0);
+        // The timed form answers the timeout with the mutex held again
+        // and nobody left on the waiters' count.
+        assert_eq!(cond_wait_until(&p, tid, mb, cb, &c, m, 1), Err(Errno::TimedOut));
+        assert_eq!(c.waiters.load(Ordering::Acquire), 0);
+        assert_eq!(mutex_trylock(tid, m), Err(Errno::Busy));
         cond_signal(&p, cb, &c).unwrap();
         assert_eq!(c.seq.load(Ordering::Acquire), 1);
         c.waiters.store(3, Ordering::Release);

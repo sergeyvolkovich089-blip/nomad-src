@@ -164,8 +164,8 @@ impl MsiLines {
     pub fn new() -> Self {
         Self {
             allocated: core::sync::atomic::AtomicUsize::new(0),
-            free: Mutex::new(Vec::new()),
-            owners: Mutex::new(Vec::new()),
+            free: Mutex::new(Vec::with_capacity(MSI_IRQ_COUNT as usize)),
+            owners: Mutex::new(Vec::with_capacity(MSI_IRQ_COUNT as usize)),
         }
     }
 
@@ -206,19 +206,13 @@ impl MsiLines {
         self.free.lock().push(irq.as_u32());
     }
 
-    /// Снять и вернуть все линии владельца (смерть драйвера): IRTE и
-    /// привязку гасит вызывающий, линии возвращаются `free`.
-    pub fn take_owner_lines(&self, owner: ProcessId) -> Vec<IrqId> {
-        let mut out = Vec::new();
-        self.owners.lock().retain(|&(l, p)| {
-            if p == owner {
-                out.push(IrqId::new(l));
-                false
-            } else {
-                true
-            }
-        });
-        out
+    /// Detach one line from the dead owner without an allocation.
+    /// It is not reusable until the caller has invalidated the IRTE and
+    /// returned it with free().
+    pub fn take_owner_line(&self, owner: ProcessId) -> Option<IrqId> {
+        let mut owners = self.owners.lock();
+        let pos = owners.iter().position(|&(_, p)| p == owner)?;
+        Some(IrqId::new(owners.swap_remove(pos).0))
     }
 }
 
@@ -321,8 +315,7 @@ impl DmaState {
         gone: &system_types::task::Process<A>,
     ) -> DeadDma {
         let mut out = DeadDma::default();
-        let owned_devices = gone.owned_object_ids::<DeviceKObj>();
-        for &oid in &owned_devices {
+        for oid in gone.owned_object_ids_iter::<DeviceKObj>() {
             match self.retire_device(oid) {
                 Ok(n) => {
                     out.devices += 1;
@@ -336,7 +329,7 @@ impl DmaState {
             let mut domains = self.domains.lock();
             let mut pos = 0;
             while let Some((device_obj, domain)) = domains.get(pos) {
-                if domain.attached_by == owner && !owned_devices.contains(device_obj) {
+                if domain.attached_by == owner && !gone.owned_object_ids_iter::<DeviceKObj>().any(|oid| oid == *device_obj) {
                     if let Some(device) = self.devices.get(*device_obj) {
                         match self.detach_domain(&mut domains, pos, device.device_id) {
                             Ok(n) => {
@@ -350,7 +343,7 @@ impl DmaState {
                 pos += 1;
             }
         }
-        for oid in gone.owned_object_ids::<DmaMappingKObj>() {
+        for oid in gone.owned_object_ids_iter::<DmaMappingKObj>() {
             if self.retire_mapping(oid).is_some() {
                 out.mappings += 1;
             }
@@ -929,6 +922,34 @@ mod tests {
     use system_types::task::{cap_handle_type, Process};
     use system_types::traits::iommu::DmaFlags;
     use system_types::traits::vm::{PageSize, PhysicalAddress};
+
+    #[test]
+    fn dying_msi_owner_streams_lines_without_growth_or_early_reuse() {
+        let mut ids = slotmap::SlotMap::<ProcessId, ()>::with_key();
+        let dying = ids.insert(());
+        let live = ids.insert(());
+        let lines = MsiLines::new();
+        let max = MSI_IRQ_COUNT as usize;
+        let owners_cap = lines.owners.lock().capacity();
+        let free_cap = lines.free.lock().capacity();
+        for i in 0..max {
+            lines.alloc(if i % 2 == 0 { dying } else { live }).unwrap();
+        }
+        assert!(lines.alloc(live).is_none());
+        let first = lines.take_owner_line(dying).unwrap();
+        assert!(lines.alloc(live).is_none(), "detached IRTE not yet reusable");
+        lines.free(first);
+        assert_eq!(lines.alloc(live), Some(first));
+        let mut freed = 1;
+        while let Some(line) = lines.take_owner_line(dying) {
+            lines.free(line);
+            freed += 1;
+        }
+        assert_eq!(freed, max / 2);
+        assert_eq!(lines.owners.lock().len(), max / 2 + 1);
+        assert_eq!(lines.owners.lock().capacity(), owners_cap);
+        assert_eq!(lines.free.lock().capacity(), free_cap);
+    }
 
     // ---------- Мок-домен и мок-бэкенд ----------
 

@@ -31,6 +31,7 @@ def c_define(name):
 
 
 def c_int(expr):
+    expr = re.sub(r"/\*.*?\*/", "", expr).strip()
     expr = re.sub(r"UINT64_C\((\w+)\)", r"\1", expr)
     for name in re.findall(r"NM_\w+", expr):
         expr = expr.replace(name, str(c_int(c_define(name))))
@@ -92,7 +93,7 @@ def fs_c(name):
 for name in ["FS_SERVICE_BRAND", "FS_OP_READ", "FS_OP_WRITE", "FS_OP_CLOSE",
              "FS_OP_OPEN_BUF", "FS_OP_STAT", "FS_OP_READDIR", "FS_OP_CREATE", "FS_OP_REMOVE",
              "FS_OP_MOUNT", "FS_OP_UMOUNT", "FS_OP_LINK",
-             "FS_OP_RENAME", "FS_OP_TRUNCATE", "FS_OP_STATVFS", "FS_OP_WRITE_BUF", "FS_WRITE_BUF_HEADER",
+             "FS_OP_RENAME", "FS_OP_TRUNCATE", "FS_OP_STATVFS", "FS_OP_GETATTR", "FS_OP_SETATTR", "FS_OP_SETTIME", "FS_OP_WRITE_BUF", "FS_WRITE_BUF_HEADER",
              "FS_KIND_FILE", "FS_KIND_DIR", "FS_KIND_SYMLINK", "FS_STAT_FIXED", "FS_STATVFS_FIXED",
              "FS_READDIR_END", "FS_NAME_MAX"]:
     same(name, fs_rust(name), fs_c("NM_" + name))

@@ -125,6 +125,8 @@ pub enum TaskGroupError {
     /// Заняты все `max_groups` слотов одновременно (слоты
     /// переиспользуются под поколением, правка 2026-12-08).
     Exhausted,
+    /// Kernel scratch allocation failed before updating any quota.
+    OutOfMemory,
     /// Нет такой группы: чужой тип объекта, индекс за счётчиком или
     /// запись уже снята (destroy/ревокация капа).
     NoSuchGroup(usize),
@@ -342,8 +344,8 @@ impl TaskGroupTable {
         // Локи всех узлов цепочки в порядке «лист -> корень» (см. доку
         // модуля): канонический порядок исключает цикл. Пропавший по
         // дороге узел (ревокация капа группы) — честный NoSuchGroup.
-        let mut guards: Vec<GenGuard<'_, TaskGroupRecord>> =
-            Vec::with_capacity(path.len());
+        let mut guards: Vec<GenGuard<'_, TaskGroupRecord>> = Vec::new();
+        crate::fallible::reserve(&mut guards, path.len()).map_err(|_| TaskGroupError::OutOfMemory)?;
         for oid in &path {
             let Ok(guard) = self.slot(*oid) else {
                 return Err(TaskGroupError::NoSuchGroup(*oid));
@@ -383,22 +385,20 @@ impl TaskGroupTable {
         if kind >= TG_QUOTA_KINDS || amount == 0 {
             return;
         }
-        let Ok(path) = self.chain(object_id) else {
-            // Запись снята: остаточный заряд идёт родителю (и выше, если
-            // и он снят) — иначе предки заряжены навсегда (аудит 2026-12-19).
-            if let Some(parent) = self.released_parent(object_id) {
-                self.refund(parent, kind, amount);
-            }
-            return;
-        };
-        for oid in &path {
-            let Ok(mut guard) = self.slot(*oid) else {
-                return;
+        // Parent links are immutable. Walk one slot at a time; neither
+        // a temporary path nor recursion is needed when reclaiming memory.
+        let mut current = Some(object_id);
+        while let Some(oid) = current {
+            current = match self.slot(oid) {
+                Ok(mut guard) => match guard.as_mut() {
+                    Some(rec) => {
+                        rec.usage[kind] = rec.usage[kind].saturating_sub(amount);
+                        rec.parent
+                    }
+                    None => self.released_parent(oid),
+                },
+                Err(_) => self.released_parent(oid),
             };
-            let Some(rec) = guard.as_mut() else {
-                return;
-            };
-            rec.usage[kind] = rec.usage[kind].saturating_sub(amount);
         }
     }
 
@@ -446,6 +446,7 @@ impl TaskGroupTable {
             let Some(rec) = self.record_of(current) else {
                 return Err(TaskGroupError::NoSuchGroup(current));
             };
+            crate::fallible::reserve(&mut path, 1).map_err(|_| TaskGroupError::OutOfMemory)?;
             path.push(current);
             match rec.parent {
                 Some(parent) => current = parent,
@@ -518,6 +519,22 @@ mod tests {
                 Err(TaskGroupError::NoSuchGroup(bogus))
             );
         }
+    }
+
+    #[test]
+    fn charge_metadata_oom_never_partially_charges_ancestors() {
+        let t = table(8);
+        let root = t.create(None).unwrap();
+        let child = t.create(Some(root)).unwrap();
+        for n in 0..2 {
+            crate::fallible::fail_growth_after(n);
+            assert_eq!(t.charge(child, TG_QUOTA_MEM, 1), Err(TaskGroupError::OutOfMemory));
+            assert_eq!(t.record_of(root).unwrap().usage[TG_QUOTA_MEM], 0);
+            assert_eq!(t.record_of(child).unwrap().usage[TG_QUOTA_MEM], 0);
+        }
+        t.charge(child, TG_QUOTA_MEM, 1).unwrap();
+        assert_eq!(t.record_of(root).unwrap().usage[TG_QUOTA_MEM], 1);
+        assert_eq!(t.record_of(child).unwrap().usage[TG_QUOTA_MEM], 1);
     }
 
     #[test]

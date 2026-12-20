@@ -86,7 +86,7 @@ fn state_code(state: &TaskState) -> u32 {
 }
 
 /// Индекс теневого слота из ключа (низ 32 бит упаковки KeyData).
-fn slot_of(id: TaskId) -> usize {
+pub(crate) fn slot_of(id: TaskId) -> usize {
     id.data().as_ffi() as u32 as usize
 }
 

@@ -293,7 +293,7 @@ impl FrameTable {
     pub fn new(max_ranges: usize) -> Self {
         Self {
             slots: GenSlots::new(max_ranges),
-            deferred: Mutex::new(Vec::new()),
+            deferred: Mutex::new(Vec::with_capacity(max_ranges)),
             deferred_len: AtomicUsize::new(0),
         }
     }
@@ -663,7 +663,17 @@ impl FrameTable {
         if let Fence::Pending(epoch) = fence
             && !direct.confirmed(epoch)
         {
-            return self.defer(Deferred { phys, order, pool, epoch });
+            let d = Deferred { phys, order, pool, epoch };
+            if self.defer(d).is_ok() {
+                return Ok(());
+            }
+            // Under memory pressure first reclaim confirmed entries;
+            // their slots may be reused, without growing the quarantine.
+            self.drain_deferred(pools, frames, direct);
+            if direct.confirmed(epoch) {
+                return Self::free_to_pool(pools, frames, phys, order, pool);
+            }
+            return self.defer(d);
         }
         Self::free_to_pool(pools, frames, phys, order, pool)
     }
@@ -711,25 +721,37 @@ impl FrameTable {
         if self.deferred_len.load(Ordering::Acquire) == 0 {
             return 0;
         }
-        let ready: Vec<Deferred> = {
-            let mut q = self.deferred.lock();
-            let mut ready = Vec::new();
-            let mut i = 0;
-            while i < q.len() {
-                if direct.confirmed(q[i].epoch) && ready.try_reserve(1).is_ok() {
-                    ready.push(q.swap_remove(i));
-                } else {
-                    i += 1;
+        // Bounded stack batch: return confirmed ranges outside the
+        // quarantine lock even when the heap is exhausted.
+        const BATCH: usize = 16;
+        let mut freed = 0;
+        let mut budget = self.deferred_len.load(Ordering::Acquire);
+        while budget != 0 {
+            let mut ready = [None; BATCH];
+            let count = {
+                let mut q = self.deferred.lock();
+                let mut count = 0;
+                let mut i = 0;
+                while i < q.len() && count < BATCH {
+                    if direct.confirmed(q[i].epoch) {
+                        ready[count] = Some(q.swap_remove(i));
+                        count += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                self.deferred_len.store(q.len(), Ordering::Release);
+                count
+            };
+            for d in ready.into_iter().flatten() {
+                if Self::free_to_pool(pools, frames, d.phys, d.order, d.pool).is_ok() {
+                    freed += 1;
                 }
             }
-            self.deferred_len.store(q.len(), Ordering::Release);
-            ready
-        };
-        let mut freed = 0;
-        for d in ready {
-            if Self::free_to_pool(pools, frames, d.phys, d.order, d.pool).is_ok() {
-                freed += 1;
+            if count < BATCH {
+                break;
             }
+            budget = budget.saturating_sub(count);
         }
         freed
     }
@@ -869,6 +891,28 @@ mod tests {
         assert_eq!(Fence::Pending(8).join(Fence::Pending(4)), Fence::Pending(8));
         assert_eq!(Fence::from_epoch(Fence::Pending(6).epoch()), Fence::Pending(6));
         assert_eq!(Fence::from_epoch(Fence::Done.epoch()), Fence::Done);
+    }
+
+    #[test]
+    fn deferred_drain_crosses_batches_without_growing_quarantine() {
+        let e = setup(40, 1024);
+        let dm = FenceMap::new(0);
+        let initial_capacity = e.frames.deferred.lock().capacity();
+        for i in 0..37 {
+            let id = e.alloc(0).unwrap();
+            let epoch = if i == 0 { 8 } else { 4 };
+            e.frames.release_after(&e.pools, &e.a, &dm, id, Fence::Pending(epoch)).unwrap();
+        }
+        assert_eq!(e.frames.deferred(), 37);
+        assert_eq!(e.frames.deferred.lock().capacity(), initial_capacity);
+        dm.confirm(4);
+        assert_eq!(e.frames.drain_deferred(&e.pools, &e.a, &dm), 36);
+        assert_eq!(e.frames.deferred(), 1);
+        assert_eq!(e.budget(), 1023);
+        dm.confirm(8);
+        assert_eq!(e.frames.drain_deferred(&e.pools, &e.a, &dm), 1);
+        assert_eq!(e.budget(), 1024);
+        assert_eq!(e.frames.deferred.lock().capacity(), initial_capacity);
     }
 
     /// Снятые отображения не подтверждены: запись снята, но кадры и

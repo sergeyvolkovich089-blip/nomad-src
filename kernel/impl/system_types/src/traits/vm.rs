@@ -128,6 +128,8 @@ pub enum MapError {
     /// Копирование user-памяти не удалось (фолт во время копии, гонка с unmap).
     /// Отличается от `NotMapped`: трансляция прошла, сбой — в самой копии.
     CopyFault,
+    /// Source invalidation was not confirmed; the move was rolled back.
+    ShootdownTimeout,
 }
 
 /// Одна запись таблицы (PTE/PDE/...).
@@ -199,6 +201,26 @@ pub unsafe trait VirtualMemory {
         flags: MemoryFlags,
     ) -> Result<(), MapError>;
 
+    /// Transfer a complete, non-overlapping range without copying its
+    /// frames. `None` means another range in this same VM. All source
+    /// leaves, destination holes and required page-table allocations
+    /// must be checked/prepared before changing either VM. An error
+    /// leaves both translations (including source rights) intact.
+    /// On success, source TLB invalidation must be confirmed before
+    /// publishing the destination leaves. On timeout, restore the
+    /// source leaves without allocating; the destination stays empty.
+    /// Only anonymous, writeback user memory is passed by the caller.
+    fn move_pages(
+        &mut self,
+        _dst: Option<&mut Self>,
+        _src_va: VirtualAddress,
+        _dst_va: VirtualAddress,
+        _len: usize,
+        _flags: MemoryFlags,
+    ) -> Result<(), MapError> where Self: Sized {
+        Err(MapError::UnsupportedSize)
+    }
+
     /// Разорвать отображение диапазона `[virt, virt + len)`.
     ///
     /// The leaves may be larger than the caller's granule (x86: 2 MiB
@@ -256,6 +278,13 @@ pub unsafe trait VirtualMemory {
     /// отказывает, а не гонит опасный путь «unmap + map» (номер 35
     /// держался за этим швом с шага 14).
     fn protect(&mut self, _virt: VirtualAddress, _len: usize, _flags: MemoryFlags) -> Result<(), MapError> {
+        Err(MapError::UnsupportedSize)
+    }
+
+    /// Like protect, but leave absent pages absent. Callers must establish
+    /// that every hole is covered by a live reservation and authorize every
+    /// present mapping. Errors must leave the entire range unchanged.
+    fn protect_sparse(&mut self, _virt: VirtualAddress, _len: usize, _flags: MemoryFlags) -> Result<(), MapError> {
         Err(MapError::UnsupportedSize)
     }
 

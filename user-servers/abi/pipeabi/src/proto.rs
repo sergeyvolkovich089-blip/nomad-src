@@ -34,7 +34,7 @@ pub const VOID_CAP: u64 = u64::MAX;
 
 /// The tranche role of a capability a launch hands on as a descriptor
 /// (the pipe's frame, its channels; memfd later).
-pub const PIPE_ROLE_FD_CAP: u64 = 20;
+pub const PIPE_ROLE_FD_CAP: u64 = 24;
 pub const PIPE_MAGIC: u64 = 0x3150_4950_444d_4e21;
 /// The data start: the header has a page of its own.
 pub const PIPE_DATA_OFFSET: usize = 4096;

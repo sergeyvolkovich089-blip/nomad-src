@@ -32,6 +32,9 @@
 #define NM_FS_OP_WRITE_BUF UINT64_C(13) /* handle, offset, frame: u64 count + data */
 #define NM_FS_OP_RENAME   UINT64_C(152) /* old dir, new dir, frame: old NUL new NUL */
 #define NM_FS_OP_TRUNCATE UINT64_C(154) /* handle, length */
+#define NM_FS_OP_GETATTR UINT64_C(162)
+#define NM_FS_OP_SETATTR UINT64_C(164)
+#define NM_FS_OP_SETTIME UINT64_C(166)
 #define NM_FS_OP_STATVFS  UINT64_C(160) /* handle -> five u64 capacity fields */
 #define NM_FS_OP_BIND_DATA  UINT64_C(18) /* frame kept as the session's data area -> bytes */
 #define NM_FS_OP_READ_DATA  UINT64_C(19) /* handle | count << 32, offset -> n bytes into the area */

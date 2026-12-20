@@ -172,8 +172,9 @@
 /// sessions, control events for every program, the launch attributes.
 /// v11: pipes the manager owns. v12 (2026-12-17): `FILE_PASS`.
 /// v13: `SOCK_PASS` — net sockets handed to the child. v14: shared
-/// memory objects (`MEMFD_*`).
-pub const PM_VERSION: u64 = 14;
+/// memory objects (`MEMFD_*`). v15: cancel pending launch context.
+/// v16: pipe grants have a distinct tranche role (24, not library pins).
+pub const PM_VERSION: u64 = 16;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -400,6 +401,9 @@ pub const PM_OP_MEMFD_CLOSE: u64 = 37;
 /// passed is let go). `fork` needs no pass: the child holds what the
 /// parent holds, with the same references.
 pub const PM_OP_MEMFD_PASS: u64 = 38;
+/// Discard only this brand's pending launch context, if any. No child
+/// is started; another brand's pending launch is never affected.
+pub const PM_OP_ARGV_RESET: u64 = 39;
 /// Objects the manager keeps at most.
 pub const PM_MEMFDS_MAX: usize = 1024;
 /// Objects one app holds at most.
@@ -1064,6 +1068,7 @@ impl Request {
                 | PM_OP_MEMFD_MAP
                 | PM_OP_MEMFD_CLOSE
                 | PM_OP_MEMFD_PASS
+                | PM_OP_ARGV_RESET
         )
     }
 }
@@ -1228,7 +1233,7 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 2048);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 14, "shared memory objects");
+        assert_eq!(PM_VERSION, 16, "distinct pipe grant role");
         let (a, b) = memfd_map_words(0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000);
         assert_eq!(memfd_map_unpack(a, b), (0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000));
         assert_eq!(PM_OP_SOCK_PASS, 32, "31 is kept for the plugin gate");

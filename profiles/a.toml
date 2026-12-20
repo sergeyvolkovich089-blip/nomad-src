@@ -19,8 +19,13 @@ boot = [
 # manifest is served.
 fs_files = [
     { program = "libsmoke.so", path = "/lib/libsmoke.so" },
+    { program = "libc.so", path = "/lib/libc.so" },
+    { program = "libcxx.so", path = "/lib/libcxx.so" },
+    { program = "cxx-shared-smoke", path = "/system/bin/cxx-shared-smoke", manifest = "/system/bin/cxx-shared-smoke.mf" },
+    { program = "shared-crt-smoke", path = "/system/bin/shared-crt-smoke", manifest = "/system/bin/shared-crt-smoke.mf" },
     { program = "dyn-smoke", path = "/system/bin/dyn-smoke", manifest = "/system/bin/dyn-smoke.mf" },
     { program = "posix-smoke", path = "/system/bin/posix-smoke", manifest = "/system/bin/posix-smoke.mf" },
+    { program = "cxx-smoke", path = "/system/bin/cxx-smoke", manifest = "/system/bin/cxx-smoke.mf" },
     { program = "pty-smoke", path = "/system/bin/pty-smoke", manifest = "/system/bin/pty-smoke.mf" },
     { program = "libposix.so", path = "/system/posix/lib/libposix.so" },
     { program = "libplug.so", path = "/system/posix/lib/plug/libplug.so" },

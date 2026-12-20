@@ -287,6 +287,17 @@ impl UnmapRegistry {
         true
     }
 
+    /// Allocation-free defensive check used before transferring
+    /// anonymous pages: they must never have capability-map records.
+    pub fn overlaps(&self, space: usize, va: usize, len: usize) -> bool {
+        let Some(end) = va.checked_add(len) else { return true };
+        if len == 0 { return false; }
+        let spaces = self.space_shard(space).lock();
+        spaces.get(&space).is_some_and(|bucket| {
+            bucket.range(..end).any(|(&start, rec)| start.saturating_add(rec.len) > va)
+        })
+    }
+
     /// Запись кадрового отображения, накрывающая адрес `at` в `space`:
     /// `(начало, длина, права капа кадра)`. Нужна `MEM_PROTECT` для
     /// диапазонов, где кадровые отображения чередуются с анонимной
@@ -367,13 +378,33 @@ impl UnmapRegistry {
     /// больше нет, записи о его местах — мусор. Returns the orphans
     /// this space was the last to map.
     pub fn forget_space(&self, space: usize) -> Vec<Orphan> {
-        let mut spaces = self.space_shard(space).lock();
-        let Some(bucket) = spaces.remove(&space) else { return Vec::new() };
         let mut done = Vec::new();
-        for (va, rec) in bucket {
-            done.extend(self.index_remove(rec.frame, space, va, true));
-        }
+        self.forget_space_with(space, |orphan| done.push(orphan));
         done
+    }
+
+    /// Allocation-free teardown. The caller has retired the AS and
+    /// synchronized with mapping operations, so no new records can appear.
+    /// Remove one record together with its reverse-index entry under the
+    /// shard lock; deliver a settled orphan only after both locks are gone.
+    pub fn forget_space_with(&self, space: usize, mut settle: impl FnMut(Orphan)) {
+        loop {
+            let orphan = {
+                let mut spaces = self.space_shard(space).lock();
+                let Some(bucket) = spaces.get_mut(&space) else { return };
+                let Some((va, rec)) = bucket.pop_first() else {
+                    spaces.remove(&space);
+                    return;
+                };
+                if bucket.is_empty() {
+                    spaces.remove(&space);
+                }
+                self.index_remove(rec.frame, space, va, true)
+            };
+            if let Some(orphan) = orphan {
+                settle(orphan);
+            }
+        }
     }
 
     /// Изъять ВСЕ места производных отображений диапазона (sweep
@@ -680,6 +711,32 @@ mod tests {
         assert_eq!(s.torn.len(), 1);
         assert!(!s.orphaned);
         assert!(!reg.is_orphan(FRAME));
+    }
+
+    #[test]
+    fn stream_dead_space_settles_last_orphan_once_outside_locks() {
+        let reg = UnmapRegistry::new();
+        reg.record(FRAME, SPACE, 0x4000_0000, 4096, Rights::READ);
+        reg.record(FRAME, SPACE, 0x4000_1000, 4096, Rights::READ);
+        reg.record(OTHER, SPACE, 0x4000_2000, 4096, Rights::READ);
+        reg.record(OTHER, SPACE + 1, 0x4000_2000, 4096, Rights::READ);
+        assert!(reg.sweep(FRAME, Keep::All, ORPHAN).orphaned);
+        assert!(reg.sweep(OTHER, Keep::All, ORPHAN).orphaned);
+        let mut calls = 0;
+        reg.forget_space_with(SPACE, |o| {
+            assert_eq!(o.frame, FRAME);
+            // Reenter both indexes: callback must not hold a shard lock.
+            assert_eq!(reg.site_count(FRAME), 0);
+            assert!(!reg.is_orphan(FRAME));
+            assert_eq!(reg.total(), 2);
+            calls += 1;
+        });
+        assert_eq!(calls, 1);
+        reg.forget_space_with(SPACE, |_| panic!("already retired"));
+        assert_eq!(reg.site_count(OTHER), 1);
+        reg.forget_space_with(SPACE + 1, |o| { assert_eq!(o.frame, OTHER); calls += 1; });
+        assert_eq!(calls, 2);
+        assert_eq!(reg.total(), 0);
     }
 
     #[test]

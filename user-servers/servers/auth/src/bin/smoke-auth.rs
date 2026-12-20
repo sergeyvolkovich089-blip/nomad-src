@@ -226,13 +226,25 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
             false => 5,
         });
     }
-    let dyn_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/dyn-smoke", b"/system/bin/dyn-smoke.mf", 0, 0);
+    let dyn_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/dyn-smoke", b"/system/bin/dyn-smoke.mf", 0, 0, 0);
+    let shared_crt_ok = run_dyn_smoke(&tranche, pool_cap, as_cap,
+        b"/system/bin/shared-crt-smoke", b"/system/bin/shared-crt-smoke.mf", 5, 0, 0);
+    nomad::log::log(if shared_crt_ok { b"SHARED-CRT-EXIT-OK" } else { b"SHARED-CRT-EXIT-FAIL" });
+    let shared_cxx_ok = run_dyn_smoke(&tranche, pool_cap, as_cap,
+        b"/system/bin/cxx-shared-smoke", b"/system/bin/cxx-shared-smoke.mf", 6, 0, 64);
+    nomad::log::log(if shared_cxx_ok { b"CXX-SHARED-EXIT-OK" } else { b"CXX-SHARED-EXIT-FAIL" });
     let posix_root_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/posix/bin/posix-root-smoke",
-        b"/system/posix/bin/posix-root-smoke.mf", 2, 0);
+        b"/system/posix/bin/posix-root-smoke.mf", 2, 0, 0);
     let hello_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/posix/bin/hello",
-        b"/system/posix/bin/hello.mf", 3, 0);
-    let posix_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/posix-smoke", b"/system/bin/posix-smoke.mf", 1, 28);
-    let dyn_ok = dyn_ok && posix_root_ok && hello_ok && posix_ok;
+        b"/system/posix/bin/hello.mf", 3, 0, 0);
+    let posix_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/posix-smoke", b"/system/bin/posix-smoke.mf", 1, 28, 0);
+    let cxx_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/cxx-smoke", b"/system/bin/cxx-smoke.mf", 4, 0, 64);
+    nomad::log::log(if cxx_ok { b"CXX-SMOKE-EXIT-OK" } else { b"CXX-SMOKE-EXIT-FAIL" });
+    // The independent toolchain profile also installs Rust as a launchable
+    // executable. A profile without that optional image skips this case.
+    let rust_birth_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/rust-std-smoke",
+        b"/system/bin/rust-std-smoke.mf", 7, 0, 0);
+    let dyn_ok = dyn_ok && shared_crt_ok && shared_cxx_ok && posix_root_ok && hello_ok && posix_ok && cxx_ok && rust_birth_ok;
     // 4. The platform epilogue (optional roles): the wall clock's
     //    word on the log, then the power-off — the machine ends the
     //    stand itself instead of the harness's timeout.
@@ -304,6 +316,7 @@ fn run_dyn_smoke(
     mf_path: &[u8],
     slot: u64,
     signal: u64,
+    expected_exit: u64,
 ) -> bool {
     let fs_door = tranche
         .all(nomad::tranche::ROLE_SERVICE)
@@ -324,7 +337,12 @@ fn run_dyn_smoke(
         nomad::log::log(b"smoke: dyn-smoke no exec");
         return false;
     };
+    let rust_birth = img_path == b"/system/bin/rust-std-smoke";
     let Some(img_h) = open_fs_buf(&mut fs_session, pool_cap, as_cap, 0x91, img_path) else {
+        if rust_birth {
+            nomad::log::log(b"RUST-STD-BIRTH-SKIP");
+            return true;
+        }
         nomad::log::log(b"smoke: dyn-smoke no img");
         return false;
     };
@@ -332,15 +350,24 @@ fn run_dyn_smoke(
         nomad::log::log(b"smoke: dyn-smoke no mf");
         return false;
     };
-    // argv[0] followed by the section terminators of the birth blob.
-    let mut birth = [0u8; 32];
+    // Native C++ and Rust get the same launch context, through the
+    // existing PM_OP_ARGV conveyor. Keep POSIX/legacy launchers unchanged.
+    let mut birth = [0u8; 256];
     let program = img_path.rsplit(|&byte| byte == b'/').next().unwrap_or(img_path);
-    if program.len() > birth.len() - 3 {
-        return false;
-    }
-    birth[..program.len()].copy_from_slice(program);
+    let native = rust_birth || program == b"cxx-smoke" || program == b"cxx-shared-smoke";
+    let n = if native {
+        match nomad::birth::encode(&[program, b"birth-test"], &[b"NOMAD_SMOKE_CONTEXT=from-launcher",
+            b"EMPTY=", b"RAW=\xff"], "/tmp", &mut birth) {
+            Ok(n) => n,
+            Err(_) => return false,
+        }
+    } else {
+        if program.len() > birth.len() - 3 { return false; }
+        birth[..program.len()].copy_from_slice(program);
+        program.len() + 3
+    };
     let void = CapHandle(nomad::wire::VOID_CAP as usize);
-    for chunk in birth[..(program.len() + 3).next_multiple_of(16)].chunks_exact(16) {
+    for chunk in birth[..n.next_multiple_of(16)].chunks_exact(16) {
         let mut msg = MsgRegs::ZEROED;
         msg.r[1] = permabi::PM_OP_ARGV;
         msg.r[2] = 0x90;
@@ -483,8 +510,8 @@ fn run_dyn_smoke(
         if wreply.word0 == 1 {
             let _ = nomad::cap::cap_destroy_owned(CapHandle(wake_owned));
             let death = wreply.word1;
-            if death & permabi::PM_DEATH_EXIT != 0 && (death & permabi::PM_DEATH_MASK) == 0 {
-                nomad::log::log(b"smoke: dyn-smoke ok");
+            if death & permabi::PM_DEATH_EXIT != 0 && (death & permabi::PM_DEATH_MASK) == expected_exit {
+                nomad::log::log(if rust_birth { b"RUST-STD-BIRTH-EXIT-OK" } else { b"smoke: dyn-smoke ok" });
                 return true;
             }
             log_num(b"smoke: dyn exit=", death & 0xffff);

@@ -134,15 +134,13 @@ impl TcbTable {
 
     /// Retire records whose address space owner exited, including TCBs
     /// whose owning capabilities were held by a loader.
+    pub fn drain_owned_by(&self, owner: ProcessId) -> impl Iterator<Item = (usize, TcbRecord)> + '_ {
+        self.slots.drain_where(move |record| record.owner == owner)
+            .map(|(index, record)| (Self::tcb_object_id(index), record))
+    }
+
     pub fn release_owned_by(&self, owner: ProcessId) -> alloc::vec::Vec<(usize, TcbRecord)> {
-        let mut released = alloc::vec::Vec::new();
-        self.slots.for_each_live(|guard| {
-            if guard.as_ref().is_some_and(|record| record.owner == owner) {
-                let object_id = Self::tcb_object_id(guard.index());
-                released.push((object_id, guard.take().unwrap()));
-            }
-        });
-        released
+        self.drain_owned_by(owner).collect()
     }
 }
 

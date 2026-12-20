@@ -66,9 +66,15 @@ static struct shell S;
 struct job {
     bool used, stopped;
     int id;
-    int64_t pid; /* also the group's id */
-    uint64_t session;
+    int64_t pid; /* the first stage: also the group's id */
+    uint64_t session; /* the last stage's console, the one shown */
     char name[32];
+    /* The stages of a pipeline (one for a plain command). */
+    int n;
+    int64_t pids[NSH_MAX_STAGES];
+    uint64_t sessions[NSH_MAX_STAGES];
+    bool done[NSH_MAX_STAGES];
+    int status; /* the last stage's, once it ended */
 };
 static struct job jobs[JOBS_MAX];
 
@@ -175,8 +181,10 @@ static bool blob_put(char *blob, size_t *at, const char *word) {
 
 /* argv, then envp, then the fd section (each closed by an empty row).
  * A terminal child's three standard descriptors are its console
- * (libposix's console plane, read-write). */
-static size_t birth_blob(char *blob, char *const argv[], const char *const envp[], bool terminal) {
+ * (libposix's console plane, read-write). In a pipeline stdin and stdout
+ * may be pipe ends instead (`in`/`out`: id << 2 | end, 0 = the console). */
+static size_t birth_blob(char *blob, char *const argv[], const char *const envp[], bool terminal, uint64_t in,
+                         uint64_t out) {
     size_t at = 0;
     for (int i = 0; argv[i]; i++)
         if (!blob_put(blob, &at, argv[i]))
@@ -188,9 +196,20 @@ static size_t birth_blob(char *blob, char *const argv[], const char *const envp[
             return 0;
     if (!blob_put(blob, &at, ""))
         return 0;
-    if (terminal && !(blob_put(blob, &at, "map") && blob_put(blob, &at, "0:0:2:0:1:0") &&
-                      blob_put(blob, &at, "1:0:2:0:1:0") && blob_put(blob, &at, "2:0:2:0:1:0")))
-        return 0;
+    if (terminal || in || out) {
+        char r0[48], r1[48];
+        if (in)
+            snprintf(r0, sizeof r0, "0:%llu:0:0:%d:0", (unsigned long long)in, NM_PM_PLANE_PIPE);
+        else
+            snprintf(r0, sizeof r0, "0:0:2:0:1:0");
+        if (out)
+            snprintf(r1, sizeof r1, "1:%llu:1:0:%d:0", (unsigned long long)out, NM_PM_PLANE_PIPE);
+        else
+            snprintf(r1, sizeof r1, "1:0:2:0:1:0");
+        if (!(blob_put(blob, &at, "map") && blob_put(blob, &at, r0) && blob_put(blob, &at, r1) &&
+              blob_put(blob, &at, "2:0:2:0:1:0")))
+            return 0;
+    }
     if (!blob_put(blob, &at, ""))
         return 0;
     return at;
@@ -224,7 +243,8 @@ static void child_env(const char *envp[ENV_WORDS], char *wd, size_t wd_n, char *
  * pack), the birth blob streamed in 16-byte words, the console sender.
  * The shell conveys no file session and no purse: srv-exec gives the
  * child the shell's own. The pid, or a negative PM status. */
-static int64_t launch(const char *path, const char *blob, size_t blob_len, bool terminal, uint64_t sender) {
+static int64_t launch(const char *path, const char *blob, size_t blob_len, bool terminal, uint64_t sender,
+                      int64_t group, const uint64_t passes[2]) {
     uint64_t image, sidecar, out[2];
     if (open_abs(path, &image) != NM_FS_OK)
         return -(int64_t)PM_E_BAD_HANDLE;
@@ -239,9 +259,13 @@ static int64_t launch(const char *path, const char *blob, size_t blob_len, bool 
         if (nm_pm_call(&S.pm, NM_PM_OP_ARGV, w[0], w[1], out) != PM_OK)
             goto done;
     }
-    /* A group of its own: the job's signals reach it and its children,
-     * never the shell. */
-    (void)nm_pm_call(&S.pm, NM_PM_OP_LAUNCH_ATTR, NM_PM_ATTR_PGROUP, 0, out);
+    /* The pipe ends it gets (id << 2 | end; 0 = none). */
+    for (int k = 0; k < 2; k++)
+        if (passes[k] && nm_pm_call(&S.pm, NM_PM_OP_PIPE_PASS, passes[k] >> 2, passes[k] & 3, out) != PM_OK)
+            goto done;
+    /* A group of its own (or the pipeline's, its first stage's): the
+     * job's signals reach it and its children, never the shell. */
+    (void)nm_pm_call(&S.pm, NM_PM_OP_LAUNCH_ATTR, NM_PM_ATTR_PGROUP, (uint64_t)group, out);
     const uint64_t caps[4] = {sender, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP};
     uint64_t proc = NM_VOID_CAP;
     int64_t status = nm_pm_call_caps(&S.pm, terminal ? NM_PM_OP_LAUNCH_TERMINAL : NM_PM_OP_LAUNCH_PAD, image,
@@ -288,7 +312,9 @@ static struct job *new_job(int64_t pid, uint64_t session, const char *name) {
     for (int i = 0; i < JOBS_MAX; i++) {
         if (jobs[i].used)
             continue;
-        jobs[i] = (struct job){.used = true, .id = id, .pid = pid, .session = session};
+        jobs[i] = (struct job){.used = true, .id = id, .pid = pid, .session = session, .n = 1};
+        jobs[i].pids[0] = pid;
+        jobs[i].sessions[0] = session;
         snprintf(jobs[i].name, sizeof jobs[i].name, "%s", name);
         return &jobs[i];
     }
@@ -297,7 +323,8 @@ static struct job *new_job(int64_t pid, uint64_t session, const char *name) {
 
 /* The job ended with `status`: its console session goes. */
 static void end_job(struct job *j, int status) {
-    pad_console_child_end(&S.out, j->session, status);
+    for (int k = 0; k < j->n; k++)
+        pad_console_child_end(&S.out, j->sessions[k], status);
     *j = (struct job){0};
 }
 
@@ -312,7 +339,11 @@ static int wait_job(struct job *j) {
     uint32_t cancels = pad_console_cancels(&S.out), suspends = pad_console_suspends(&S.out);
     int hits = 0;
     struct nm_waiter w = {.sync = wake};
-    for (;;) {
+    for (int k = j->n - 1; k >= 0;) {
+        if (j->done[k]) {
+            k--;
+            continue;
+        }
         uint64_t caps[4] = {NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP}, out[2];
         uint64_t flags = NM_PM_WAIT_NOHANG | NM_PM_WAIT_STOPPED;
         if (wake) {
@@ -322,17 +353,25 @@ static int wait_job(struct job *j) {
                 flags = NM_PM_WAIT_PARK | NM_PM_WAIT_STOPPED;
             }
         }
-        int64_t st = nm_pm_call_caps(&S.pm, NM_PM_OP_WAIT, (uint64_t)j->pid, flags, caps, out, nullptr);
-        if (st != PM_OK)
-            return 1;
+        int64_t st = nm_pm_call_caps(&S.pm, NM_PM_OP_WAIT, (uint64_t)j->pids[k], flags, caps, out, nullptr);
+        if (st != PM_OK) {
+            j->done[k] = true;
+            if (k == j->n - 1)
+                j->status = 1;
+            continue;
+        }
         if (out[0] != 0 && out[1] >> 60 == 0 && (out[1] & NM_PM_STATE_STOPPED)) {
             j->stopped = true;
             pad_console_child_show(&S.out, j->session, false);
             pad_text(&S.out, PAD_DIM, "[%d] stopped  %s", j->id, j->name);
             return 128 + (int)(out[1] & 0x7f);
         }
-        if (out[0] != 0 && out[1] >> 60 != 0)
-            return death_status(out[1]);
+        if (out[0] != 0 && out[1] >> 60 != 0) {
+            j->done[k] = true;
+            if (k == j->n - 1)
+                j->status = death_status(out[1]);
+            continue;
+        }
         if (wake)
             (void)nm_waiter_wait(&w, nm_deadline_ms(1000));
         else
@@ -349,6 +388,7 @@ static int wait_job(struct job *j) {
             signal_job(j, SIG_TSTP);
         }
     }
+    return j->status;
 }
 
 /* Jobs that ended in the background: said once, at the next prompt. */
@@ -357,12 +397,24 @@ static void reap_jobs(void) {
         struct job *j = &jobs[i];
         if (!j->used)
             continue;
-        uint64_t caps[4] = {NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP}, out[2];
-        if (nm_pm_call_caps(&S.pm, NM_PM_OP_WAIT, (uint64_t)j->pid, NM_PM_WAIT_NOHANG, caps, out, nullptr) != PM_OK)
+        bool all = true;
+        for (int k = 0; k < j->n; k++) {
+            if (j->done[k])
+                continue;
+            uint64_t caps[4] = {NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP}, out[2] = {0, 0};
+            if (nm_pm_call_caps(&S.pm, NM_PM_OP_WAIT, (uint64_t)j->pids[k], NM_PM_WAIT_NOHANG, caps, out, nullptr) !=
+                    PM_OK ||
+                (out[0] != 0 && out[1] >> 60 != 0)) {
+                j->done[k] = true;
+                if (k == j->n - 1)
+                    j->status = out[0] != 0 && out[1] >> 60 != 0 ? death_status(out[1]) : 1;
+            } else {
+                all = false;
+            }
+        }
+        if (!all)
             continue;
-        if (out[0] == 0 || out[1] >> 60 == 0)
-            continue;
-        int status = death_status(out[1]);
+        int status = j->status;
         pad_text(&S.out, PAD_DIM, "[%d] done (%d)  %s", j->id, status, j->name);
         end_job(j, status);
     }
@@ -450,74 +502,192 @@ static bool wants_terminal(const char *path) {
     return false;
 }
 
-static int run_external(void *ctx, struct nsh *sh, const struct nsh_pipeline *p) {
-    (void)ctx;
-    if (p->stages != 1) {
-        pad_text(sh->out, PAD_ERROR, "nsh: pipelines of programs are not supported yet");
-        return 2;
-    }
+/* One stage, ready to start: its path, argv (argv[0] as typed, without
+ * '!') and whether it wants a terminal. -1: not found. */
+struct stage {
+    char path[NSH_PATH_MAX];
     char *argv[NSH_MAX_ARGS + 1];
-    memcpy(argv, p->cmd[0].argv, sizeof argv);
-    const char *name = argv[0];
-    bool terminal = name[0] == '!';
-    if (terminal)
+    char *typed;
+    bool terminal;
+};
+
+static int resolve_stage(struct nsh *sh, const struct nsh_cmd *cmd, struct stage *st) {
+    memcpy(st->argv, cmd->argv, sizeof st->argv);
+    const char *name = st->argv[0];
+    st->terminal = name[0] == '!';
+    if (st->terminal)
         name++;
-    char *typed = (char *)name; /* the child's argv[0], without '!' */
+    st->typed = (char *)name;
     if (!strcmp(name, "nethack") || !strcmp(name, "/games/nethack"))
         name = "/games/nethack/nethack";
     if (!name[0])
         return -1;
-    char path[NSH_PATH_MAX];
-    if (nsh_resolve(sh, name, path, sizeof path) != 0 || !is_file(nullptr, path))
+    if (nsh_resolve(sh, name, st->path, sizeof st->path) != 0 || !is_file(nullptr, st->path))
         return -1;
-    terminal = terminal || wants_terminal(path);
-    argv[0] = typed;
-    if (!S.pm_up) {
-        pad_text(sh->out, PAD_ERROR, "nsh: no launcher (psrv) for this shell");
-        return 126;
-    }
+    st->terminal = st->terminal || wants_terminal(st->path);
+    st->argv[0] = st->typed;
+    return 0;
+}
 
+/* Starts one stage under its own console session: in/out are its pipe
+ * ends (id << 2 | end, 0 = the console), group the pipeline's (0: a group
+ * of its own). The pid, or -1 with the shell's status in *why (-1: not
+ * found, said by the caller; otherwise said here). */
+static int64_t start_stage(struct stage *st, uint64_t in, uint64_t out, int64_t group, uint64_t *session, int *why) {
     static char wd[NSH_PATH_MAX + 8], search[NSH_PATH_DIRS * (NSH_PATH_MAX + 1) + 8];
     const char *env[ENV_WORDS];
     child_env(env, wd, sizeof wd, search, sizeof search,
-              terminal ? (const char *const[]){"TERM=linux", "HOME=/tmp", nullptr} : nullptr);
+              st->terminal ? (const char *const[]){"TERM=linux", "HOME=/tmp", nullptr} : nullptr);
     static char blob[BLOB_MAX];
-    size_t blob_len = birth_blob(blob, argv, env, terminal);
+    size_t blob_len = birth_blob(blob, st->argv, env, st->terminal, in, out);
     if (blob_len == 0) {
-        pad_text(sh->out, PAD_ERROR, "nsh: %s: the arguments are too long", typed);
-        return 2;
+        pad_text(&S.out, PAD_ERROR, "nsh: %s: the arguments are too long", st->typed);
+        *why = 2;
+        return -1;
     }
-
-    const char *base = strrchr(typed, '/');
-    uint64_t session = 0;
-    int64_t sender = pad_console_child(&S.out, terminal ? NM_PAD_CHILD_TERMINAL : NM_PAD_CHILD_PAD,
-                                       base ? base + 1 : typed, &session);
+    const char *base = strrchr(st->typed, '/');
+    int64_t sender = pad_console_child(&S.out, st->terminal ? NM_PAD_CHILD_TERMINAL : NM_PAD_CHILD_PAD,
+                                       base ? base + 1 : st->typed, session);
     if (sender < 0) {
-        pad_text(sh->out, PAD_ERROR, "nsh: the console gave no session for %s", typed);
-        return 126;
+        pad_text(&S.out, PAD_ERROR, "nsh: the console gave no session for %s", st->typed);
+        *why = 126;
+        return -1;
     }
-    int64_t pid = launch(path, blob, blob_len, terminal, (uint64_t)sender);
+    const uint64_t passes[2] = {in, out};
+    int64_t pid = launch(st->path, blob, blob_len, st->terminal, (uint64_t)sender, group, passes);
     if (pid < 0) {
-        pad_console_child_end(&S.out, session, 0);
-        return not_started(typed, pid);
+        pad_console_child_end(&S.out, *session, 0);
+        *why = not_started(st->typed, pid);
+        return -1;
     }
-    struct job *j = new_job(pid, session, base ? base + 1 : typed);
-    if (!j) {
-        /* No room to keep it as a job: in front, to the end. */
-        struct job tmp = {.used = true, .pid = pid, .session = session};
-        int status = wait_job(&tmp);
-        end_job(&tmp, status);
-        return status;
-    }
-    if (p->background) {
-        pad_console_child_show(&S.out, session, false);
-        pad_text(&S.out, PAD_DIM, "[%d] %lld", j->id, (long long)pid);
+    return pid;
+}
+
+/* The job in front: waited for; a background one said. */
+static int run_job(struct job *j, bool background) {
+    if (background) {
+        pad_console_child_show(&S.out, j->session, false);
+        pad_text(&S.out, PAD_DIM, "[%d] %lld", j->id, (long long)j->pid);
         return 0;
     }
     int status = wait_job(j);
     if (!j->stopped)
         end_job(j, status);
     return status;
+}
+
+/* `a | b | c`: a pipe between each two stages (srv-exec keeps them), all
+ * stages in the first one's process group, one job; the status is the
+ * last stage's. A program that does not read its fd rows (a native one)
+ * talks to its console as before, and the stage after it sees the end. */
+static int run_pipeline_of_programs(struct nsh *sh, const struct nsh_pipeline *p) {
+    static struct stage st[NSH_MAX_STAGES];
+    for (int i = 0; i < p->stages; i++) {
+        if (resolve_stage(sh, &p->cmd[i], &st[i]) != 0) {
+            pad_text(&S.out, PAD_ERROR, "nsh: %s: not found", p->cmd[i].argv[0]);
+            return 127;
+        }
+        if (st[i].terminal) {
+            pad_text(&S.out, PAD_ERROR, "nsh: %s: a terminal program cannot be part of a pipeline", st[i].typed);
+            return 2;
+        }
+    }
+    uint64_t ids[NSH_MAX_STAGES] = {0}, out[2];
+    int made = 0;
+    for (; made < p->stages - 1; made++) {
+        if (nm_pm_call(&S.pm, NM_PM_OP_PIPE_CREATE, 0, 0, out) != PM_OK)
+            break;
+        ids[made] = out[0];
+        /* The shell never maps the page: its frame cap goes. */
+        (void)nomad_cap_destroy(out[1]);
+    }
+    struct job tmp = {0};
+    struct job *j = nullptr;
+    int status = 126;
+    if (made < p->stages - 1) {
+        pad_text(&S.out, PAD_ERROR, "nsh: no pipe for the pipeline");
+        goto close_pipes;
+    }
+    int64_t group = 0;
+    for (int i = 0; i < p->stages; i++) {
+        uint64_t in = i > 0 ? ids[i - 1] << 2 | NM_PM_PIPE_READ : 0;
+        uint64_t to = i < p->stages - 1 ? ids[i] << 2 | NM_PM_PIPE_WRITE : 0;
+        uint64_t session = 0;
+        int why = 126;
+        /* The console gives a session only under the one in front: the
+         * stage before leaves it, and the last one stays. */
+        if (i > 0)
+            pad_console_child_show(&S.out, j->session, false);
+        int64_t pid = start_stage(&st[i], in, to, group, &session, &why);
+        if (pid < 0) {
+            /* The stages already running go with their group. */
+            if (group)
+                (void)nm_pm_call(&S.pm, NM_PM_OP_SIGNAL, (uint64_t)group, SIG_KILL | NM_PM_SIGNAL_GROUP, out);
+            if (why == -1)
+                pad_text(&S.out, PAD_ERROR, "nsh: %s: not found", st[i].typed);
+            status = why == -1 ? 127 : why;
+            if (j) {
+                (void)wait_job(j);
+                end_job(j, status);
+            }
+            goto close_pipes;
+        }
+        if (i == 0) {
+            group = pid;
+            j = new_job(pid, session, st[0].typed);
+            if (!j) {
+                j = &tmp;
+                *j = (struct job){.used = true, .pid = pid};
+            }
+            j->n = 0;
+        }
+        j->pids[j->n] = pid;
+        j->sessions[j->n] = session;
+        j->done[j->n] = false;
+        j->n++;
+        j->session = session; /* the last stage's console is the one shown */
+    }
+    /* The ends are the stages' now. */
+    for (int i = 0; i < made; i++)
+        (void)nm_pm_call(&S.pm, NM_PM_OP_PIPE_CLOSE, ids[i], NM_PM_PIPE_READ | NM_PM_PIPE_WRITE, out);
+    made = 0;
+    snprintf(j->name, sizeof j->name, "%s | ...", st[0].typed);
+    status = run_job(j, p->background && j != &tmp);
+    return status;
+close_pipes:
+    for (int i = 0; i < made; i++)
+        (void)nm_pm_call(&S.pm, NM_PM_OP_PIPE_CLOSE, ids[i], NM_PM_PIPE_READ | NM_PM_PIPE_WRITE, out);
+    return status;
+}
+
+static int run_external(void *ctx, struct nsh *sh, const struct nsh_pipeline *p) {
+    (void)ctx;
+    if (!S.pm_up) {
+        pad_text(sh->out, PAD_ERROR, "nsh: no launcher (psrv) for this shell");
+        return 126;
+    }
+    if (p->stages != 1)
+        return run_pipeline_of_programs(sh, p);
+    static struct stage one;
+    if (resolve_stage(sh, &p->cmd[0], &one) != 0)
+        return -1;
+    uint64_t session = 0;
+    int why = 126;
+    int64_t pid = start_stage(&one, 0, 0, 0, &session, &why);
+    if (pid < 0)
+        return why;
+    const char *base = strrchr(one.typed, '/');
+    struct job *j = new_job(pid, session, base ? base + 1 : one.typed);
+    if (!j) {
+        /* No room to keep it as a job: in front, to the end. */
+        struct job tmp = {.used = true, .pid = pid, .session = session, .n = 1};
+        tmp.pids[0] = pid;
+        tmp.sessions[0] = session;
+        int status = wait_job(&tmp);
+        end_job(&tmp, status);
+        return status;
+    }
+    return run_job(j, p->background);
 }
 
 /* --- The session ------------------------------------------------------- */

@@ -1,4 +1,4 @@
-# LANG-PORT — Clang, Rust и Zig для Nomad
+# LANG-PORT — Clang, C++, Rust и Zig для Nomad
 
 Низкоуровневый ABI описан в [LOWLEVEL.md](LOWLEVEL.md), C-рантайм в [LIBC.md](LIBC.md), дальнейшие этапы Rust `std` в [STD-PORT.md](STD-PORT.md).
 
@@ -10,15 +10,22 @@
 python3 scripts/build.py sdk
 out/common/sdk/bin/nomad-clang compile -O2 prog.c -o prog.o
 out/common/sdk/bin/nomad-clang link prog.o -o prog
+# Экспериментальный нативный shared CRT:
+out/common/sdk/bin/nomad-clang compile --pic -O2 prog.c -o prog-pic.o
+out/common/sdk/bin/nomad-clang link --libc-shared prog-pic.o -o prog-shared
+out/common/sdk/bin/nomad-clang compile --cxx -O2 prog.cpp -o prog.o
+out/common/sdk/bin/nomad-clang link --cxx prog.o -o prog
 out/common/sdk/bin/nomad-zig prog.zig -o prog
 cd user-servers
 python3 tools/toolchain/rust-std/prepare.py --core -p nomad-rt --features smoke --bin rust-smoke --release
 python3 tools/toolchain/rust-std/prepare.py --manifest-path tools/toolchain/rust-std/smoke/Cargo.toml --release
 ```
 
-Rust использует `x86_64-unknown-nomad.json`. Без `--core` драйвер накладывает PAL на отдельную копию `rust-src` в `out/common/cargo/user/` и вызывает Cargo с `-Zbuild-std`. Приложение пишет обычную `fn main()`. PAL делегирует старт, аллокатор, вывод, время, энтропию и futex в `nomad-rt`. `args_os()` читает блоб рождения. UTC доступно после публикации часов сервером времени. `std::fs`, сеть, запуск дочерних процессов и создание потоков остаются отдельными этапами.
+Rust использует `x86_64-unknown-nomad.json`. Без `--core` драйвер накладывает PAL на отдельную копию `rust-src` в `out/common/cargo/user/` и вызывает Cargo с `-Zbuild-std`. Приложение пишет обычную `fn main()`. PAL делегирует старт, аллокатор, вывод, время, энтропию, futex, создание и join потоков в `nomad-rt`. `args_os()` читает блоб рождения. UTC доступно после публикации часов сервером времени. `std::fs` использует нативный `FS_ABI` через сессию `srv-fs` (абсолютные и относительные UTF-8 пути, файлы, каталоги, метаданные и позиционный ввод-вывод). Общий с C/C++ клиент и разрешение путей находятся в `nomad-rt`. `std::env` читает аргументы и окружение из birth blob, поддерживает локальные изменения окружения и текущий каталог оттуда же. Нативный `std::process` через `srv-exec` реализует `Command::spawn/status`, поиск PATH, наследование argv/env/cwd, `Child::wait/try_wait/kill`. Исполняемый путь разрешается относительно cwd родителя, независимо от каталога ребёнка. Нужны выданные загрузчиком FS и PM-сессии; потомок не получает больше прав родителя. Нативный stdio через `nomad-rt` поддерживает console/EOF, Null и переданные pipe-капы: `std::io::pipe`, `Stdio::piped`, `Command::output`, `Child::wait_with_output`, передачу pipe в `Stdio`. C/C++ и Zig используют тот же контекст потоков без POSIX-дескрипторов. Создание pipe требует управления srv-exec; прямое назначение файла в Stdio, пустые аргументы и birth blob больше 2048 байт пока не поддержаны. Сеть, `current_exe`, закрепление cwd хендлом, блокировки файлов и полноценный unwind остаются отдельными этапами. Оба языка независимы от `libposix`.
 
-Zig-программа экспортирует C-совместимую `main`, точку входа даёт `crt1.o`. Пример подключает `nomad.std_options`, `nomad.io`, `nomad.cwd` и обработчик паники. В `std.Io` реализованы создание, открытие и удаление обычных файлов, позиционное чтение и запись, размер, вывод, часы и энтропия. Доступ к файлам требует выданной загрузчиком двери `fses`. `-lc` при сборке `.o` выбирает целочисленный тип хендла в Zig 0.17.1. Финальная линковка использует архивы SDK Nomad.
+C++20/23: SDK собирает `libc++.a` из libc++, libc++abi и libunwind закреплённого Zig. Вариант `--cxx` линкует `crt1.o`, нативные `libc.a`, `libmalloc.a` и `libc++.a`; `compile --cxx --pic` + `link --cxx --libc-shared` использует нативные DSO (`libcxx.so` и `libc.so`); драйвер `nomad-c++` также поддерживает компиляцию с линковкой за один вызов. Потоки, futex и TLS — через тот же нативный рантайм. `fstream` использует ISO C FILE, а `std::filesystem` — нативные операции той же сессии srv-fs через служебный ABI libc; терминальная часть пока выключена. Подробности и ограничения в [libcxx/README.md](libcxx/README.md).
+
+Zig-программа экспортирует C-совместимую `main`, точку входа даёт `crt1.o`. Пример подключает `nomad.std_options`, `nomad.io`, `nomad.cwd` и обработчик паники. В `std.Io` реализованы создание, открытие и удаление обычных файлов, позиционное чтение и запись, размер, вывод, часы и энтропия. Текущий каталог доступен через `std.Io` (путь и специальный cwd-handle); он использует C-провода того же нативного рантайма. Доступ к файлам требует выданной загрузчиком двери `fses`. `-lc` при сборке `.o` выбирает целочисленный тип хендла в Zig 0.17.1. Финальная линковка использует архивы SDK Nomad.
 
 ### Проверка в QEMU
 
@@ -27,7 +34,16 @@ python3 scripts/build.py image --profile toolchain
 python3 scripts/debug.py run --profile toolchain
 ```
 
-В журнале `serial.log` должны появиться `C-SMOKE-OK`, `ZIG-SMOKE-OK`, `RUST-SMOKE-OK` и `RUST-STD-SMOKE-OK`.
+В журнале `serial.log` должны появиться `C-SMOKE-OK`, `ZIG-SMOKE-OK`, `RUST-SMOKE-OK`, `RUST-STD-SMOKE-OK`, `RUST-NATIVE-CHILD-OK`, `RUST-NATIVE-PROCESS-OK`, а для динамических нативных рантаймов — `DYN-THREAD-TLS-OK`, `SHARED-CRT-THREAD-TLS-OK`, `SHARED-CRT-SMOKE-OK`, `SHARED-CRT-ATEXIT-OK`, `SHARED-CRT-EXIT-OK`, `CXX-SHARED-SMOKE-OK` и `CXX-SHARED-EXIT-OK`.
+
+Независимая приёмка нативных языков (профиль не включает POSIX-программы и `libposix.so`):
+
+```sh
+CARGO_NET_OFFLINE=true python3 scripts/build.py image --profile native-toolchain
+python3 scripts/debug.py run --profile native-toolchain --cpus 4
+```
+
+Приёмочные маркеры: `RUST-STD-FS-OK`, `RUST-STD-SMOKE-OK`, `CXX-SMOKE-OK`, завершение C++ со статусом 64 (0x40). Время и тесты контеншена требуют рабочей публикации UTC. В этом профиле архивы Rust std/C++ статические; DSO-профиль `toolchain` отдельно проверяет `libshared`, нативные `libc.so` и `libcxx.so` без обязательной зависимости от POSIX. Rust std пока статический. Подробности и текущие ограничения: [LIBC.md §7.1](LIBC.md#71-нативная-динамическая-линковка-2026-12-19).
 
 ## Проектирование
 
@@ -62,7 +78,7 @@ python3 scripts/debug.py run --profile toolchain
 | файлы | `libnomad::session` + `abi/fs` | `fs.cpp` в libc, провода `ring.h`/`fsfile.h` |
 | argv, окружение | birth blob (`ROLE_ARGV`) | там же |
 | сеть | `netsockabi` (srv-net), сокеты libposix | — |
-| процессы | srv-exec; spawn — в libposix | — |
+| процессы | srv-exec; нативные запуск, ожидание, kill в nomad-rt | Rust PAL |
 | выход, код возврата | `TASK_EXIT` | там же |
 
 Чего нет ни у кого: асинхронной доставки сигналов в программу и процессорного времени задачи. Остальные пробелы со стороны ядра перечислены в [STD-PORT.md](STD-PORT.md) §4 (K1–K8).
@@ -75,7 +91,7 @@ python3 scripts/debug.py run --profile toolchain
 
 - `libnomad` — вызовы, сессии, транш, TLS;
 - `libmalloc` — `GlobalAlloc`;
-- клиент FS, повторяющий 7 операций `libc/nomad/.../fs.cpp` (а лучше вынести общий клиент из `libposix::RealVfs` в отдельный крейт, чтобы его делили libposix и `nomad-rt`);
+- общий нативный клиент FS, разрешение путей и cwd в `nomad-rt`, C-провода для libc и Zig; POSIX-адаптер пока использует собственные сессии и fd-семантику;
 - потоки и `Mutex`/`Condvar`/`Once` на futex (варианты синхронизации — в шапке STD-PORT.md).
 
 Опции таргета:
@@ -119,6 +135,6 @@ python3 scripts/debug.py run --profile toolchain
 
 ## 5. Порядок работ (предложение)
 
-1. Вынести клиент FS из `libposix::RealVfs` в общий крейт. Его используют libposix, будущий `nomad-rt` и, через C-провода, сверку с libc.
+1. Общий нативный клиент FS в `nomad-rt` используется Rust, C/C++ и Zig; унификация с POSIX не требуется для нативного SDK.
 2. Zig: пакет `nomad` (аллокатор, `_start`, `logFn`, `NomadIo` с файлами и временем) и пример на стенде, как `c-smoke`. Это дешевле всего и проверяет провода третьей реализацией.
 3. Rust: расширять нативный `nomad-rt` и PAL по STD-PORT.md §2–§5.

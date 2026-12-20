@@ -19,6 +19,7 @@ pub(crate) struct MockState {
     pub(crate) entries: Vec<(usize, usize, usize, MemoryFlags)>,
     /// Вызовы set_as_current.
     pub(crate) switches: usize,
+    pub(crate) teardowns: usize,
     /// (va, len) — вызовы flush.
     pub(crate) flushes: Vec<(usize, usize)>,
     /// Вызовы protect (шаг 24, MEM_PROTECT).
@@ -123,8 +124,39 @@ unsafe impl VirtualMemory for MockVm {
         Ok(())
     }
 
+    fn protect_sparse(&mut self, virt: VirtualAddress, len: usize, flags: MemoryFlags) -> Result<(), MapError> {
+        let v = virt.as_usize();
+        let end = v.checked_add(len).ok_or(MapError::OutOfRegion)?;
+        if len == 0 || len % 4096 != 0 { return Err(MapError::InvalidLength); }
+        if v % 4096 != 0 { return Err(MapError::NotAligned); }
+        let mut st = self.state.lock().unwrap();
+        st.protects += 1;
+        let mut out = alloc::vec::Vec::new();
+        let cache = MemoryFlags::NO_CACHE | MemoryFlags::WRITE_COMBINE;
+        for &(base, len, phys, old) in &st.entries {
+            let top = base + len;
+            if top <= v || base >= end {
+                out.push((base, len, phys, old));
+                continue;
+            }
+            let lo = base.max(v);
+            let hi = top.min(end);
+            if base < lo { out.push((base, lo - base, phys, old)); }
+            out.push((lo, hi - lo, phys + lo - base, (flags - cache) | (old & cache)));
+            if hi < top { out.push((hi, top - hi, phys + hi - base, old)); }
+        }
+        st.entries = out;
+        st.flushes.push((v, len));
+        Ok(())
+    }
+
     fn set_as_current(&self) {
         self.state.lock().unwrap().switches += 1;
+    }
+
+    fn teardown(&mut self) -> usize {
+        self.state.lock().unwrap().teardowns += 1;
+        0
     }
 }
 

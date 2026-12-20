@@ -16,10 +16,8 @@
 //! поднабором прав капа кадра, иначе отчеканенная с одним `READ`
 //! ссылка смогла бы отобразить кадр на запись.
 //!
-//! `MEM_PROTECT` здесь намеренно нет (номер 35 зарезервирован в `crate::abi`):
-//! смена прав требует переписать PTE на месте, а доступный путь «unmap + map»
-//! оставляет окно без отображения, в котором соседний поток того же процесса
-//! получил бы фолт.
+//! `MEM_PROTECT` меняет PTE на месте, без окна «unmap + map»; для
+//! ленивых резервов также меняются права, используемые при будущем коммите.
 //!
 //! # Порядок локов
 //!
@@ -140,52 +138,6 @@ fn page_count(va: usize, len: usize) -> Result<usize, SysError> {
     }
     va.checked_add(len).ok_or(SysError::Map(MapError::OutOfRegion))?;
     Ok(len / PAGE_BYTES)
-}
-
-/// Отобразить собранные анонимные кадры подряд с `va` пробегами одного
-/// владельца. `group`: `Some(g)` — новый владелец-группа (перенос в
-/// чужое AS), `None` — прежние владельцы (возврат на место).
-fn map_runs<A: Arch>(
-    p: &mut system_types::task::Process<A>,
-    va: usize,
-    taken: &[(PhysicalAddress, system_types::anon::AnonOwner)],
-    rights: Rights,
-    group: Option<Option<usize>>,
-) -> Result<(), MapError> {
-    let mut i = 0;
-    let mut phys = Vec::new();
-    while i < taken.len() {
-        let owner = taken[i].1;
-        let mut j = i;
-        phys.clear();
-        while j < taken.len() && taken[j].1 == owner {
-            phys.push(taken[j].0);
-            j += 1;
-        }
-        let who = match group {
-            Some(g) => system_types::anon::AnonOwner { pool: owner.pool, group: g },
-            None => owner,
-        };
-        if let Err(e) = p.map_anon(VirtualAddress::new(va + i * PAGE_BYTES), &phys, rights, who) {
-            // Уже отображённые пробеги — снять: вызов атомарен для вызывающего.
-            if i > 0 {
-                let mut scratch = Vec::new();
-                let _ = p.unmap_user_collect(VirtualAddress::new(va), i * PAGE_BYTES, &mut scratch);
-            }
-            return Err(e);
-        }
-        i = j;
-    }
-    Ok(())
-}
-
-/// `with_process` + внутренний `Result` в один `SysError`.
-fn flatten<T>(r: Result<Result<T, MapError>, system_types::process_table::ProcessError>) -> Result<T, SysError> {
-    match r {
-        Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(SysError::Map(e)),
-        Err(e) => Err(SysError::Process(e)),
-    }
 }
 
 impl<'a, A: Arch> Syscall<'a, A> {
@@ -928,17 +880,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
     }
 
-    /// `MEM_MOVE(src_as, kinds, dst_as, src_va, dst_va, len)` — см.
-    /// [`crate::abi::SYS_MEM_MOVE`].
-    ///
-    /// Атомарно: предпроверки (src — целиком анонимная память вне
-    /// резервов, dst — целиком свободен и вне резервов), заряд группы
-    /// dst, снятие из src со сбором кадров, отображение в dst пробегами
-    /// одного пула. Отказ в dst — кадры ложатся обратно в src (листья
-    /// только что сняты, таблицы на месте — отображение назад памяти
-    /// не просит).
+    /// Transfer anonymous pages with one transaction across both VMs.
+    /// The VM prepares every page-table allocation before clearing the
+    /// source; the extent maps and destination quota are also prepared
+    /// before commit. No fallible remap/rollback after source removal.
     pub fn mem_move(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
-        use system_types::anon::AnonOwner;
         let (src_kind, dst_kind, rights_bits) = split_kinds(args[1])?;
         let rights = rights_from_arg(rights_bits)?;
         MemoryFlags::for_rights(rights.union(Rights::MAP))?;
@@ -950,86 +896,64 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
         let src_obj = self.resolve_cap_object::<AddressSpaceKObj>(ctx, args[0], src_kind, Rights::MAP)?;
         let dst_obj = self.resolve_cap_object::<AddressSpaceKObj>(ctx, args[2], dst_kind, Rights::MAP)?;
-        if src_obj == dst_obj && src_va < dst_va + len && dst_va < src_va + len {
-            return Err(SysError::BadArgument);
-        }
+        let _spaces = OBJECT_LOCKS.lock_two(src_obj, dst_obj);
         let src = self.spaces.owner_of(src_obj).ok_or(SysError::BadCapHandle(args[0]))?;
         let dst = self.spaces.owner_of(dst_obj).ok_or(SysError::BadCapHandle(args[2]))?;
+        if src == dst && src_va < dst_va + len && dst_va < src_va + len {
+            return Err(SysError::BadArgument);
+        }
         let dst_group = self.group_of(dst)?;
-        // Серий-локи обоих пространств: «предпроверки → снятие →
-        // отображение» атомарны против MEM_MAP/MEM_UNMAP/MEM_PROTECT
-        // любого из них (те держат лок пространства вокруг «map →
-        // запись»). Без лока кадровый map, вклинившийся в перенос,
-        // оставлял запись реестра переживать своё отображение, и
-        // MEM_PROTECT верил её правам (аудит 2026-12-19).
-        let _spaces = OBJECT_LOCKS.lock_two(src_obj, dst_obj);
-        if !self.procs.with_process_ref(src, |p| p.anon_covers(src_va, len))? {
+
+        // Anonymous pages cannot legitimately have a capability mapping
+        // record. Reject an inconsistency before moving anything, rather
+        // than a post-commit forget() that might allocate or lose an orphan.
+        if self.unmap.overlaps(src_obj, src_va, len) {
             return Err(SysError::Map(MapError::NotMapped));
         }
-        if !self.procs.with_process_ref(dst, |p| p.range_unmapped(dst_va, len))? {
+        if self.unmap.overlaps(dst_obj, dst_va, len) {
             return Err(SysError::Map(MapError::AlreadyMapped));
         }
-        // Резерв владеет учётом своих страниц (заряд пула, коммит по #PF):
-        // перенос из него оставил бы резерв ждать страницу, которой нет,
-        // а перенос в него конфликтует с коммитом. Отказ ДО снятия —
-        // откат в зарезервированный src невозможен (аудит 2026-12-19).
-        if self.procs.with_process_ref(src, |p| p.reserves().overlaps(src_va, len))?
-            || self.procs.with_process_ref(dst, |p| p.reserves().overlaps(dst_va, len))?
-        {
-            return Err(SysError::Map(MapError::AlreadyMapped));
-        }
-        if let (Some(g), Some(table)) = (dst_group, self.groups) {
-            table.charge(g, TG_QUOTA_MEM, pages as u64).map_err(SysError::TaskGroup)?;
-        }
-        let refund_dst = || {
+        let mut charged = 0;
+        let charge = |pieces: &[system_types::anon::AnonPiece]| -> Result<(), SysError> {
+            // Moving within a group does not require headroom for a
+            // second copy. Charge only pages changing their group.
             if let (Some(g), Some(table)) = (dst_group, self.groups) {
-                table.refund(g, TG_QUOTA_MEM, pages as u64);
+                let count = pieces.iter().filter(|p| p.owner.group != dst_group)
+                    .map(|p| (p.len / PAGE_BYTES) as u64).sum::<u64>();
+                if count != 0 {
+                    table.charge(g, TG_QUOTA_MEM, count).map_err(SysError::TaskGroup)?;
+                    charged = count;
+                }
+            }
+            Ok(())
+        };
+
+        // Process locks, not just object locks, keep both VM owners alive
+        // across preflight and commit (also serializing #PF lazy commit).
+        let moved = if src == dst {
+            self.procs.with_process(src, |p| p.move_anon_to(None, src_va, dst_va, len, rights, charge))?
+        } else {
+            self.procs.with_two_processes(src, dst, |p, q| p.move_anon_to(Some(q), src_va, dst_va, len, rights, charge))?
+        };
+        let pieces = match moved {
+            Ok(pieces) => pieces,
+            Err(e) => {
+                if let (Some(g), Some(table)) = (dst_group, self.groups) {
+                    table.refund(g, TG_QUOTA_MEM, charged);
+                }
+                return Err(e);
             }
         };
-        let mut taken: Vec<(PhysicalAddress, AnonOwner)> = Vec::new();
-        if taken.try_reserve_exact(pages).is_err() {
-            refund_dst();
-            return Err(SysError::Map(MapError::OutOfMemory));
-        }
-        // Снять из src. Гонка с потоком src (unmap между предпроверкой и
-        // снятием) — честный отказ: собранное возвращается на место.
-        let detached = self.procs.with_process(src, |p| {
-            p.unmap_user_collect(VirtualAddress::new(src_va), len, &mut taken)
-        });
-        match detached {
-            Ok(Ok(())) if taken.len() == pages => {}
-            other => {
-                if !taken.is_empty() {
-                    let _ = self.procs.with_process(src, |p| map_runs(p, src_va, &taken, rights, None));
+        drop(_spaces);
+        if let Some(table) = self.groups {
+            for piece in pieces {
+                if let Some(group) = piece.owner.group
+                    && Some(group) != dst_group
+                {
+                    table.refund(group, TG_QUOTA_MEM, (piece.len / PAGE_BYTES) as u64);
                 }
-                refund_dst();
-                return Err(match other {
-                    Ok(Err(e)) => SysError::Map(e),
-                    Err(e) => SysError::Process(e),
-                    Ok(Ok(())) => SysError::Map(MapError::NotMapped),
-                });
             }
         }
-        // Записи реестра src-диапазона умирают вместе с отображением:
-        // MEM_PROTECT не должен верить записи без отображения.
-        let _ = self.unmap.forget(src_obj, src_va, len);
-        let attached = self
-            .procs
-            .with_process(dst, |p| map_runs(p, dst_va, &taken, rights, Some(dst_group)));
-        if let Err(e) = flatten(attached) {
-            // Назад в src с прежними владельцами и правами чтения-записи
-            // (права src до переноса не сохранялись: память анонимная,
-            // её хозяин — src, и RW — его исходная форма).
-            let back = Rights::READ.union(Rights::WRITE);
-            let _ = self.procs.with_process(src, |p| map_runs(p, src_va, &taken, back, None));
-            refund_dst();
-            return Err(e);
-        }
-        // Барьер — вне серий-локов (тело сисколла с IF=0).
-        drop(_spaces);
-        // Src больше не видит страниц: барьер до возврата.
-        let _ = crate::flush_barrier();
-        self.refund_anon_groups(taken.iter().map(|(_, o)| o.group));
         Ok(0)
     }
 
@@ -1059,6 +983,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // W^X — до проверок отображений (WRITE|EXEC — PermissionDenied
         // при любом состоянии таблиц).
         MemoryFlags::for_rights(rights.union(Rights::MAP))?;
+        page_count(args[2], args[3])?;
         {
             let _space = OBJECT_LOCKS.lock(space_obj);
             self.procs.with_process(owner, |p| {
@@ -1073,9 +998,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(0)
     }
 
-    /// Каждая страница `[va, va + len)` — анонимная память AS (права
-    /// любые с W^X: она своя) либо кадровое отображение, чей кап кадра
-    /// разрешал `rights`. Не отображённое — `NotMapped`, кадр без
+    /// Каждая страница `[va, va + len)` — анонимная память или живой
+    /// резерв AS (права с W^X: она своя) либо кадровое отображение, чей
+    /// кап кадра разрешал `rights`. Дыра вне резервов — `NotMapped`, кадр без
     /// нужных прав — `RightsMismatch`. Под `OBJECT_LOCKS` и ячейкой
     /// владельца (реестр — листовой лок).
     fn protect_allowed(
@@ -1089,7 +1014,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let end = va.checked_add(len).ok_or(SysError::Map(MapError::OutOfRegion))?;
         let mut cursor = va;
         while cursor < end {
-            if let Some(piece) = p.anon().pieces(cursor, end - cursor).first()
+            if let Some(piece) = p.reserve_at(cursor) {
+                cursor = piece.va + piece.len;
+                continue;
+            }
+            if let Some(piece) = p.anon().first_piece(cursor, end - cursor)
                 && piece.va == cursor
             {
                 cursor += piece.len;
@@ -1162,7 +1091,14 @@ impl<'a, A: Arch> Syscall<'a, A> {
             }
         };
         // 2. Процесс: группа + наследованная квота кап-таблиц.
-        let pid = match self.procs.create(Process::with_vm_group_quota(vm, group, caps)) {
+        let process = match Process::try_with_vm_group_quota(vm, group, caps) {
+            Ok(process) => process,
+            Err(e) => {
+                self.refund_group_procs(group);
+                return Err(SysError::Map(e));
+            }
+        };
+        let pid = match self.procs.create(process) {
             Ok(pid) => pid,
             Err(e) => {
                 self.refund_group_procs(group);
@@ -1816,8 +1752,9 @@ mod tests {
         assert!(touch(&c, VA, true));
     }
 
-    /// Внутри резерва — только коммит: кап, `MEM_ANON` и `MEM_PROTECT`
-    /// туда не ложатся; резервы не пересекаются; W^X — как у `MEM_ANON`.
+    /// Внутри резерва — только коммит: `MEM_ANON` туда не ложится;
+    /// `MEM_PROTECT` меняет права, но не отображает новые страницы.
+    /// Резервы не пересекаются; W^X — как у `MEM_ANON`.
     #[test]
     fn nothing_but_a_commit_lands_inside_a_reserve() {
         let c = setup();
@@ -1828,7 +1765,9 @@ mod tests {
         assert_eq!(err(&c, abi::SYS_MEM_RESERVE, [pool, kinds(abi::CAP_KIND_OWNED, abi::CAP_KIND_OWNED), c.aspace, VA + 3 * PAGE, 2 * PAGE, rw()]), code::MAP_ALREADY_MAPPED);
         assert_eq!(err(&c, abi::SYS_MEM_ANON, [pool, kinds(abi::CAP_KIND_OWNED, abi::CAP_KIND_OWNED), c.aspace, VA + PAGE, PAGE, rw()]), code::MAP_ALREADY_MAPPED);
         assert!(touch(&c, VA, true));
-        assert_eq!(err(&c, abi::SYS_MEM_PROTECT, [c.aspace, abi::CAP_KIND_OWNED, VA, PAGE, bits(Rights::READ), 0]), code::MAP_PERMISSION_DENIED);
+        assert_eq!(ok(&c, abi::SYS_MEM_PROTECT, [c.aspace, abi::CAP_KIND_OWNED, VA, 2 * PAGE, bits(Rights::READ), 0]), 0);
+        assert!(!touch(&c, VA + PAGE, true));
+        assert!(touch(&c, VA + PAGE, false));
         // Анонимная память уже на месте — резерв поверх неё нельзя.
         assert_eq!(anon(&c, pool, VA + 8 * PAGE, 1, rw()), 0);
         assert_eq!(err(&c, abi::SYS_MEM_RESERVE, [pool, kinds(abi::CAP_KIND_OWNED, abi::CAP_KIND_OWNED), c.aspace, VA + 8 * PAGE, PAGE, rw()]), code::MAP_ALREADY_MAPPED);
@@ -2108,6 +2047,71 @@ mod tests {
             err(&c, abi::SYS_MEM_MOVE, [c.aspace, k, child_as, VA, 0x80_0000, (abi::MEM_MOVE_MAX_PAGES + 1) * PAGE]),
             code::BAD_ARGUMENT
         );
+    }
+
+    #[test]
+    fn mem_move_oom_on_second_run_preserves_frames_rights_and_quota() {
+        let c = setup();
+        let (pool_a, a) = new_pool(&c, 16);
+        let (pool_b, b) = new_pool(&c, 16);
+        let group = ok(&c, abi::SYS_TASK_GROUP_CREATE, [c.group, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let child_as = ok(&c, abi::SYS_AS_CREATE, [group, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let child = c.env.spaces.owner_of(as_object_of(&c, child_as)).unwrap();
+        let (child_group, child_vm) = c.env.procs.with_process_ref(child, |p| (p.group().unwrap(), p.vm().state.clone())).unwrap();
+        let rx = bits(Rights::READ.union(Rights::EXEC));
+        assert_eq!(anon(&c, a, VA, 1, rx), 0);
+        assert_eq!(anon(&c, b, VA + PAGE, 1, rw()), 0);
+        let before = c.vm.lock().entries.clone();
+        let flushed = c.vm.lock().flushes.clone();
+        let root_usage = group_mem(&c);
+        let child_usage = c.env.groups.record_of(child_group).unwrap().usage[TG_QUOTA_MEM];
+        child_vm.lock().fail_on_call = 2;
+        let k = kinds(abi::CAP_KIND_OWNED, abi::CAP_KIND_OWNED) | (rx << 16);
+        const DST: usize = 0x40_0000;
+        assert_eq!(err(&c, abi::SYS_MEM_MOVE, [c.aspace, k, child_as, VA, DST, 2 * PAGE]), code::MAP_OUT_OF_MEMORY);
+        assert_eq!(c.vm.lock().entries, before);
+        assert_eq!(c.vm.lock().flushes, flushed);
+        assert!(child_vm.lock().entries.is_empty());
+        assert_eq!(anon_bytes(&c, c.pid), 2 * PAGE);
+        assert_eq!(anon_bytes(&c, child), 0);
+        assert_eq!(group_mem(&c), root_usage);
+        assert_eq!(c.env.groups.record_of(child_group).unwrap().usage[TG_QUOTA_MEM], child_usage);
+        assert_eq!(c.env.pools.available(pool_a), Some(15));
+        assert_eq!(c.env.pools.available(pool_b), Some(15));
+
+        child_vm.lock().fail_on_call = 0;
+        assert_eq!(ok(&c, abi::SYS_MEM_MOVE, [c.aspace, k, child_as, VA, DST, 2 * PAGE]), 0);
+        assert_eq!(anon_bytes(&c, c.pid), 0);
+        assert_eq!(anon_bytes(&c, child), 2 * PAGE);
+        assert_eq!(group_mem(&c), root_usage);
+        assert_eq!(c.env.groups.record_of(child_group).unwrap().usage[TG_QUOTA_MEM], child_usage + 2);
+        let target = child_vm.lock();
+        for (i, entry) in before.iter().enumerate() {
+            assert_eq!(target.entries[i].2, entry.2);
+            assert!(target.entries[i].3.allows_exec());
+        }
+    }
+
+    #[test]
+    fn mem_move_in_same_as_needs_no_extra_group_headroom() {
+        let c = setup();
+        let (pool_obj, pool) = new_pool(&c, 16);
+        assert_eq!(anon(&c, pool, VA, 3, rw()), 0);
+        let before = group_mem(&c);
+        c.env.groups.set_limit(c.env.root_group, TG_QUOTA_MEM, before).unwrap();
+        let phys = c.vm.lock().entries[0].2;
+        let rx = bits(Rights::READ.union(Rights::EXEC));
+        let k = kinds(abi::CAP_KIND_OWNED, abi::CAP_KIND_OWNED) | (rx << 16);
+        const DST: usize = 0x40_0000;
+        assert_eq!(ok(&c, abi::SYS_MEM_MOVE, [c.aspace, k, c.aspace, VA + PAGE, DST, PAGE]), 0);
+        assert_eq!(anon_bytes(&c, c.pid), 3 * PAGE);
+        assert_eq!(group_mem(&c), before);
+        assert_eq!(c.env.pools.available(pool_obj), Some(13));
+        let vm = c.vm.lock();
+        assert_eq!(vm.entries.len(), 3);
+        assert!(vm.entries.iter().any(|e| e.0 == VA && e.2 == phys && e.3.allows_write()));
+        assert!(vm.entries.iter().any(|e| e.0 == VA + 2 * PAGE && e.2 == phys + 2 * PAGE && e.3.allows_write()));
+        assert!(vm.entries.iter().any(|e| e.0 == DST && e.2 == phys + PAGE && e.3.allows_exec() && !e.3.allows_write()));
     }
 
     #[test]

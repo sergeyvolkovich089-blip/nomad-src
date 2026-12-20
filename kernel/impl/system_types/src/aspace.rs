@@ -129,15 +129,14 @@ impl AddressSpaceTable {
     ///
     /// Выравнивать с `forget_space`/REF-sweep обязан вызывающий — по
     /// возвращённому списку, как и для записей за owned-капами.
+    pub fn drain_owned_by(&self, owner: ProcessId) -> impl Iterator<Item = usize> + '_ {
+        self.slots.drain_where(move |pid| *pid == owner)
+            .map(|(index, _)| Self::space_object_id(index))
+    }
+
+    /// Collecting convenience for non-teardown callers.
     pub fn release_owned_by(&self, owner: ProcessId) -> Vec<usize> {
-        let mut released = Vec::new();
-        self.slots.for_each_live(|guard| {
-            if guard.as_ref().is_some_and(|pid| *pid == owner) {
-                released.push(Self::space_object_id(guard.index()));
-                **guard = None;
-            }
-        });
-        released
+        self.drain_owned_by(owner).collect()
     }
 }
 

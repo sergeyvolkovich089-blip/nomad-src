@@ -930,7 +930,9 @@ static inline int64_t nomad_mem_unreserve(nomad_cap_t aspace,
 
 /** `MEM_MOVE` (2026-12-08): move anonymous pages `[src_va, +len)` of `src`
  *  to `dst_va` in `dst` with `rights`, without copying; at most
- *  `NOMAD_MEM_MOVE_MAX_PAGES` pages per call, atomic. */
+ *  `NOMAD_MEM_MOVE_MAX_PAGES` pages per call, atomic on error.
+ *  Destination publication follows source TLB acknowledgement; timeout
+ *  returns UNAVAILABLE and preserves source translations and rights. */
 static inline int64_t nomad_mem_move(nomad_cap_t src,
                                      enum nomad_cap_kind src_kind,
                                      nomad_cap_t dst,
@@ -976,7 +978,8 @@ static inline int64_t nomad_mem_unmap(nomad_cap_t aspace, uint64_t va,
 
 /** `MEM_PROTECT(aspace, kind, va, len, rights)` — №35 (шаг 24): смена
  *  прав НА МЕСТЕ (CoW/W^X-переходы; окно без отображения не возникает).
- *  WRITE|EXEC — NOMAD_E_MAP_PERMISSION_DENIED. */
+ *  WRITE|EXEC — NOMAD_E_MAP_PERMISSION_DENIED. In a live reserve,
+ *  absent pages stay absent and first-touch uses the new rights. */
 static inline int64_t nomad_mem_protect(nomad_cap_t aspace, uint64_t va,
                                           uint64_t len,
                                           nomad_rights_t rights)

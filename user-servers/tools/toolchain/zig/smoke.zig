@@ -6,7 +6,16 @@ pub const std_options_debug_io = nomad.io;
 pub const std_options_cwd = nomad.cwd;
 pub const panic = std.debug.FullPanic(nomad.panic);
 
-export fn main(_: c_int, _: ?[*]const ?[*:0]const u8, _: ?[*]const ?[*:0]const u8) callconv(.c) c_int {
+export fn main(argc: c_int, argv: ?[*]const ?[*:0]const u8, _: ?[*]const ?[*:0]const u8) callconv(.c) c_int {
+    if (argc == 2 and argv != null) {
+        if (argv.?[1]) |arg| {
+            if (std.mem.eql(u8, std.mem.span(arg), "pipe-child")) {
+                std.Io.File.stdout().writeStreamingAll(nomad.io, "ZIG-NATIVE-PIPE-OUT\n") catch return 1;
+                std.Io.File.stderr().writeStreamingAll(nomad.io, "ZIG-NATIVE-PIPE-ERR\n") catch return 1;
+                return 0;
+            }
+        }
+    }
     smoke() catch |err| {
         std.log.err("ZIG-SMOKE-FAIL {s}", .{@errorName(err)});
         return 1;
@@ -25,7 +34,12 @@ fn smoke() !void {
     if (std.mem.allEqual(u8, bytes, 0)) return error.EmptyEntropy;
 
     // This guest's FS session is rooted at the system's /tmp mount.
-    const path = "/zig-smoke.bin";
+    var cwd_buf: [4096]u8 = undefined;
+    const cwd_len = try std.process.currentPath(io, &cwd_buf);
+    if (!std.mem.eql(u8, cwd_buf[0..cwd_len], "/")) return error.WrongCwd;
+    try std.process.setCurrentPath(io, "/");
+    std.log.info("ZIG-CWD-OK", .{});
+    const path = "zig-smoke.bin";
     const cwd = std.Io.Dir.cwd();
     const file = try cwd.createFile(io, path, .{ .read = true });
     errdefer cwd.deleteFile(io, path) catch {};
