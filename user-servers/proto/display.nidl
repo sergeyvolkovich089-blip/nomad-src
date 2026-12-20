@@ -55,7 +55,14 @@
 /// preferred mode, and the configuration revision stays. When the
 /// owner of a shown buffer goes, its outputs go dark and the revision
 /// moves on.
-protocol display version 3;
+///
+/// **v4 (2026-12-20): events.** SUBSCRIBE gives the server a wake lane,
+/// one per identity. The server sends a word into it when something a
+/// client should know has happened (EVENT_*), and the client asks EVENTS
+/// what it was. A word says "look", never how often: a full lane already
+/// holds a wake. PRESENT needs no event: under FEATURE_PRESENT_SYNC its
+/// reply is the completion.
+protocol display version 4;
 prefix DISPLAY;
 out rust "abi/displayabi/src/proto.rs";
 out c "include/nomad/proto/display.h";
@@ -94,6 +101,13 @@ const FEATURE_MASTER: u64 = 2;
 /// A video card's driver shows the buffers (modes, several outputs,
 /// page flips), not a copy into the boot framebuffer.
 const FEATURE_HARDWARE: u64 = 4;
+
+/// The monitors or their modes changed: walk OUTPUT_INFO again.
+const EVENT_HOTPLUG: u64 = 1;
+/// The video card stopped answering (E_DEVICE_LOST from now on).
+const EVENT_DEVICE_LOST: u64 = 2;
+/// The identities that may be subscribed at once.
+const SUBSCRIBERS_MAX: u64 = 32;
 
 /// Success.
 status OK = 0;
@@ -295,5 +309,25 @@ op PRESENT_OUTPUT = 11 {
     reply {
         /// The server's present sequence number after this one.
         r0 sequence: u64;
+    }
+}
+
+/// Install the caller's wake lane: a send-only channel reference
+/// (moved). Repeating replaces it. It ends with the identity's last
+/// connection. What changed before the subscription wakes nobody:
+/// subscribe first, then walk OUTPUT_INFO.
+op SUBSCRIBE = 12 {
+    request {
+        cap0 wake: cap;
+    }
+}
+
+/// What has happened since the last ask (EVENT_* bits, cleared here).
+/// Without a subscription there are none.
+op EVENTS = 13 {
+    reply {
+        r0 events: u64;
+        /// `topology_revision | generation << 32`.
+        r1 revision: u64;
     }
 }

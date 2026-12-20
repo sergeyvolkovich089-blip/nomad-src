@@ -12,6 +12,11 @@
  * has to guess what the hardware holds. Nothing here may call back
  * into srv-display: both loops would wait for each other.
  *
+ * **Events.** SET_WAKE gives the driver a sender of srv-display's own
+ * doorbell. When the monitors change or the card is lost, the driver
+ * sends one IRQ word with WAKE_LINE there (never blocking) and nothing
+ * more: the server looks with CARD_INFO.
+ *
  * **Buffers.** srv-display owns the memory. BUF_BEGIN names a buffer
  * and its layout, BUF_PIECES conveys its frames (READ | MAP
  * references, four to a call), and the driver maps each one for the
@@ -38,11 +43,15 @@
 extern "C" {
 #endif
 
-#define NM_DISPLAY_BACKEND_VERSION UINT64_C(1)
+#define NM_DISPLAY_BACKEND_VERSION UINT64_C(2)
 /*
  * The outputs one configuration names at most.
  */
 #define NM_DISPLAY_BACKEND_OUTPUTS_MAX UINT64_C(0x8)
+/*
+ * The line number of the driver's wake word.
+ */
+#define NM_DISPLAY_BACKEND_WAKE_LINE UINT64_C(0x1)
 /*
  * CARD_INFO flags.
  * PRESENT copies the image into the card: the buffer is free for the
@@ -144,6 +153,10 @@ extern "C" {
  * Show a buffer on a lit output.
  */
 #define NM_DISPLAY_BACKEND_OP_PRESENT UINT64_C(10)
+/*
+ * The sender for the card's wake words (moved). Repeating replaces it.
+ */
+#define NM_DISPLAY_BACKEND_OP_SET_WAKE UINT64_C(11)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_display_backend_known_opcode(uint64_t opcode) {
@@ -158,6 +171,7 @@ static inline bool nm_display_backend_known_opcode(uint64_t opcode) {
     case NM_DISPLAY_BACKEND_OP_CHECK:
     case NM_DISPLAY_BACKEND_OP_APPLY:
     case NM_DISPLAY_BACKEND_OP_PRESENT:
+    case NM_DISPLAY_BACKEND_OP_SET_WAKE:
         return true;
     default:
         return false;
@@ -727,6 +741,57 @@ static inline void nm_display_backend_present_reply_encode(const struct nm_displ
 }
 
 static inline void nm_display_backend_present_reply_decode(struct nm_display_backend_present_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * The sender for the card's wake words (moved). Repeating replaces it.
+ */
+struct nm_display_backend_set_wake_request {
+    uint64_t tag;
+    /*
+     * A capability.
+     */
+    uint64_t wake;
+};
+
+static inline void nm_display_backend_set_wake_request_encode(const struct nm_display_backend_set_wake_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_BACKEND_OP_SET_WAKE;
+    data[1] = m->tag;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = m->wake;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_backend_set_wake_request_decode(struct nm_display_backend_set_wake_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_BACKEND_OP_SET_WAKE) return false;
+    m->tag = data[1];
+    m->wake = caps[0];
+    return true;
+}
+
+struct nm_display_backend_set_wake_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_display_backend_set_wake_reply_encode(const struct nm_display_backend_set_wake_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_backend_set_wake_reply_decode(struct nm_display_backend_set_wake_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     (void)caps;

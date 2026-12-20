@@ -9,7 +9,7 @@
 //! | `ROLE_DOORBELL` | the service channel (the loop parks here) |
 //! | `ROLE_POOL` | the buffers' memory |
 //! | `ROLE_DISPLAY` | the boot framebuffer (badge = geometry, aux = pages, height above bit 32) |
-//! | `ROLE_DOOR_MINT` | a sender per connection (optional) |
+//! | `ROLE_DOOR_MINT` | a sender per connection, and the video driver's wake lane (optional) |
 //! | `ROLE_SERVICE` (`devv`) | srv-dev's door: wait for its PCI scan, claim the video driver (optional) |
 //!
 //! ## Exit codes
@@ -95,6 +95,8 @@ struct Authority {
     fb_aux: u64,
     /// srv-dev's door, 0 when the stand has none.
     dev: u64,
+    /// Mint authority over the own door, 0 without it.
+    door_mint: u64,
 }
 
 fn authority(tranche_va: usize) -> Option<Authority> {
@@ -114,6 +116,7 @@ fn authority(tranche_va: usize) -> Option<Authority> {
             .all(nomad::tranche::ROLE_SERVICE)
             .find(|e| e.badge == devabi::DEV_BRAND_DISPLAY)
             .map_or(0, |e| e.handle),
+        door_mint: t.first(nomad::tranche::ROLE_DOOR_MINT).map_or(0, |e| e.handle),
     })
 }
 
@@ -253,6 +256,18 @@ impl Link for CardLink {
     }
 }
 
+/// The identity of the driver's wake words at this server's door.
+const CARD_BADGE: usize = u32::from_le_bytes(*b"dcrd") as usize;
+
+/// A sender of this server's own doorbell for the video driver.
+fn wake_lane(auth: &Authority) -> Option<u64> {
+    if auth.door_mint == 0 {
+        return None;
+    }
+    let rights = Rights::WRITE.union(Rights::TRANSFER);
+    nomad::cap::cap_mint(CapHandle(auth.door_mint as usize), CapKind::Ref, rights, CARD_BADGE).ok().map(|h| h as u64)
+}
+
 /// The first video card with a driver and a monitor.
 fn open_card(auth: &Authority, dev: &mut ClientSession, patience: Patience, generation: u32) -> Option<Remote<CardLink>> {
     let door = claim_card(dev, &patience)?;
@@ -271,7 +286,12 @@ fn open_card(auth: &Authority, dev: &mut ClientSession, patience: Patience, gene
     let unused = match Remote::new(CardLink { session, patience, down: false }, generation) {
         // Without a monitor on the card the firmware's screen is the
         // one that may be seen.
-        Ok(card) if card.topology().default_route().is_some() => return Some(card),
+        Ok(mut card) if card.topology().default_route().is_some() => {
+            if let Some(lane) = wake_lane(auth) {
+                card.set_wake(lane);
+            }
+            return Some(card);
+        }
         Ok(card) => card.into_link(),
         Err(link) => link,
     };
@@ -343,6 +363,13 @@ impl Memory for KernelMemory {
     fn mint_card(&mut self, frame: u64) -> Result<u64, KernelError> {
         // No WRITE: the card reads the image and changes nothing.
         mint(frame, Rights::READ.union(Rights::MAP).union(Rights::TRANSFER))
+    }
+
+    fn wake(&mut self, lane: u64) -> bool {
+        match nomad::ipc::ipc_try_send(nomad::caps::handle_of(lane), nomad::caps::kind_of(lane), 1) {
+            SysResult::Ok(_) | SysResult::Err(nomad::abi::code::IPC_WOULD_BLOCK) => true,
+            SysResult::Err(_) => false,
+        }
     }
 
     fn drop_cap(&mut self, cap: u64) {

@@ -19,8 +19,11 @@ extern crate alloc;
 use alloc::vec::Vec;
 use drv::mmio::Mapper;
 use drv_gpu::card::{Card, Control, Dead, Dma};
-use drv_gpu::serve::CardHandler;
+use displayabi::backend::DISPLAY_BACKEND_WAKE_LINE;
+use displayabi::VOID_CAP;
+use drv_gpu::serve::{CardHandler, Waker};
 use drv_net::adapter::{Bars, ContigSlab, HalMount, HalNet, NicConfig, RealContigSys, PAGE};
+use drv_net::msix::{wire_sources, RealMsix, Source};
 use drv_net::platform::PlatformTransport;
 use nomad::cap::{CapHandle, CapKind};
 use nomad::server::{LoopError, ServerLoop};
@@ -177,6 +180,33 @@ impl Dma for Domain {
     }
 }
 
+/// The server's wake lane and the card's one interrupt line.
+struct Lane {
+    wake: u64,
+}
+
+impl Waker for Lane {
+    fn set(&mut self, lane: u64) {
+        let old = core::mem::replace(&mut self.wake, lane);
+        if old != VOID_CAP {
+            let _ = nomad::cap::cap_destroy(nomad::caps::handle_of(old));
+        }
+    }
+
+    fn wake(&mut self) {
+        if self.wake != VOID_CAP {
+            // A full doorbell belongs to a busy server: it looks at the
+            // card before its next topology answer anyway.
+            let _ = nomad::server::irq_notify(nomad::caps::handle_of(self.wake), DISPLAY_BACKEND_WAKE_LINE);
+        }
+    }
+
+    fn ack(&mut self, line: u64) {
+        // The demux worker forwards the vector's own handle as its line.
+        let _ = nomad::sleep::irq_ack(CapHandle(line as usize), CapKind::Owned);
+    }
+}
+
 /// Negotiates the device and brings its control queue up.
 fn bring_up(mut transport: GpuTransport) -> Option<(Queue, u32)> {
     transport.begin_init(Feature::VERSION_1);
@@ -265,11 +295,28 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     let Ok(transport) = PciTransport::new::<RealHal, _>(&mut root, function) else { exit(3) };
     let Some((queue, scanouts)) = bring_up(PlatformTransport::new(transport)) else { exit(3) };
     let Ok(mut card) = Card::new(queue, Domain { device: device_cap, kind }, scanouts) else { exit(5) };
-    nomad::log::log(b"drv-virtio-gpu: up");
+    // SAFETY: mounted above; the book is read-only after the bring-up.
+    let bars = unsafe { HAL.net_ref().bars() };
+    let vector = wire_sources(
+        &mut window,
+        bus,
+        dev,
+        func,
+        bars,
+        &mut RealMsix::new(device.handle, kind),
+        [Source::Config],
+    );
+    let armed = vector.is_ok_and(|[line]| {
+        let line = nomad::demux::DemuxLine { cap: CapHandle(line as usize), kind: CapKind::Owned, line };
+        drv::serve::spawn_demux_lines(as_cap, door, &[line])
+    });
+    // Without the interrupt the server still sees a changed monitor
+    // whenever it asks.
+    nomad::log::log(if armed { b"drv-virtio-gpu: up" } else { b"drv-virtio-gpu: up, no irq" });
 
     let (door, as_cap) = (CapHandle(door as usize), CapHandle(as_cap as usize));
     let end = match ServerLoop::bind_conveyed(door, as_cap) {
-        Ok(mut server) => server.run(&mut CardHandler { card: &mut card }),
+        Ok(mut server) => server.run(&mut CardHandler { card: &mut card, waker: Lane { wake: VOID_CAP } }),
         Err(e) => e,
     };
     exit(match end {
@@ -280,7 +327,7 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     })
 }
 
-/// The physical bases of the BARs the virtio capabilities name.
+/// The physical bases of the BARs the virtio and MSI-X capabilities name.
 fn virtio_bars(window: &FunctionWindow, bus: u8, dev: u8, func: u8) -> Vec<u64> {
     use pci::access::ConfigWindow as _;
     let read = |offset: u16| window.read32(bus, dev, func, offset);
@@ -292,8 +339,13 @@ fn virtio_bars(window: &FunctionWindow, bus: u8, dev: u8, func: u8) -> Vec<u64> 
             break;
         }
         let head = read(at);
-        let bar = (read(at + 4) & 0xFF) as u16;
-        if head & 0xFF == 0x09 && bar < 6 {
+        // Virtio names its BAR in a byte, MSI-X in the table word's low bits.
+        let bar = match head & 0xFF {
+            0x09 => (read(at + 4) & 0xFF) as u16,
+            0x11 => (read(at + 4) & 0x7) as u16,
+            _ => 6,
+        };
+        if bar < 6 {
             let low = read(0x10 + bar * 4);
             let wide = low & 0b110 == 0b100 && bar < 5;
             let high = if wide { read(0x14 + bar * 4) } else { 0 };

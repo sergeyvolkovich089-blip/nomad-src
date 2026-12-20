@@ -84,6 +84,11 @@ uint64_t nm_deadline_ms(unsigned ms);
 /* Drops every plain word waiting in an owned channel (wake lanes);
  * returns how many. */
 unsigned nm_drain(uint64_t chan);
+/* A wake lane for a server that sends "look" words (SET_WAKE,
+ * SUBSCRIBE): makes a channel, watches it with `bit` and puts the
+ * send-only reference to convey into `sender`. Returns the channel to
+ * nm_drain after each wake, or a negative step. */
+int64_t nm_wake_lane(struct nm_waiter *w, uint64_t bit, uint64_t *sender);
 
 /* The kernel log console: one line, cut to the log's budget. */
 void nm_log(const char *line);

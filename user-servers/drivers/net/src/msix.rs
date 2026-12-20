@@ -299,18 +299,17 @@ pub struct Armed {
     pub tx_cap: u64,
 }
 
-/// Wires the vectors — the nomad contract's whole driver half:
-/// claims the two vectors through the kernel seam (`MSI_ALLOC` — the
-/// line caps ride the kit's books for the demux round), writes the
-/// kernel-answered messages into the device's own MSI-X table entries
-/// (entry 0 = the RX queue's, entry 1 = the TX queue's — the address,
-/// the data, then the unmask; the kernel creates the entry masked),
-/// then writes the virtio common config's vector fields through the
-/// driver's own mapped BAR.
-///
-/// `bars` is the bring-up book (the mapped register files); the
-/// common cfg's span the wiring touches is 32 bytes, and the device's
-/// MSI-X table is looked up by the capability's own BIR/offset words.
+/// What a vector signals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The device changed its configuration.
+    Config,
+    /// This queue has used buffers.
+    Queue(u16),
+}
+
+/// Wires the RX and TX queues' vectors (entries 0 and 1) and leaves the
+/// configuration change without one: [`wire_sources`] for a NIC.
 pub fn wire<W: ConfigWindow, S: MsixSys>(
     window: &mut W,
     bus: u8,
@@ -319,6 +318,32 @@ pub fn wire<W: ConfigWindow, S: MsixSys>(
     bars: &crate::adapter::Bars,
     sys: &mut S,
 ) -> Result<Armed, WireError> {
+    let lines = wire_sources(window, bus, device, function, bars, sys, [Source::Queue(0), Source::Queue(1)])?;
+    let _ = DRIVER_MSIX_BRAND; // the entry words' wake ride the lines
+    Ok(Armed { rx_entry: 0, tx_entry: 1, rx_cap: lines[0], tx_cap: lines[1] })
+}
+
+/// Wires the vectors — the nomad contract's whole driver half:
+/// claims a vector per source through the kernel seam (`MSI_ALLOC` —
+/// the line caps ride the kit's books for the demux round), writes the
+/// kernel-answered messages into the device's own MSI-X table entries
+/// (entry `i` = source `i` — the address, the data, then the unmask;
+/// the kernel creates the entry masked), then writes the virtio common
+/// config's vector fields through the driver's own mapped BAR. Answers
+/// the line caps in the order of `sources`.
+///
+/// `bars` is the bring-up book (the mapped register files); the
+/// common cfg's span the wiring touches is 32 bytes, and the device's
+/// MSI-X table is looked up by the capability's own BIR/offset words.
+pub fn wire_sources<W: ConfigWindow, S: MsixSys, const N: usize>(
+    window: &mut W,
+    bus: u8,
+    device: u8,
+    function: u8,
+    bars: &crate::adapter::Bars,
+    sys: &mut S,
+    sources: [Source; N],
+) -> Result<[u64; N], WireError> {
     let cfg = find_common_cfg(window, bus, device, function)
         .ok_or(WireError::NoCommonCfg)?;
     let cfg_phys = bar_phys(window, bus, device, function, cfg.bar)
@@ -333,8 +358,8 @@ pub fn wire<W: ConfigWindow, S: MsixSys>(
     // The device's MSI-X table: the capability's own placement words.
     let table = find_msix_table(window, bus, device, function)
         .ok_or(WireError::NoMsixTable)?;
-    if table.entries < 2 {
-        return Err(WireError::NoMsixTable); // one vector per queue, fail-closed
+    if table.entries < N as u64 {
+        return Err(WireError::NoMsixTable); // one vector per source, fail-closed
     }
     let tbl_phys = bar_phys(window, bus, device, function, table.bar)
         .ok_or(WireError::IoBar)?;
@@ -345,10 +370,12 @@ pub fn wire<W: ConfigWindow, S: MsixSys>(
     };
     let tbl_ptr: NonNull<u8> = tbl_base.ok_or(WireError::UnmappedBar)?;
 
-    // The vector claims: entry 0 = the RX queue, entry 1 = the TX
-    // queue — the kernel answers each with the line and the message.
-    let rx = sys.alloc(u64::MAX).map_err(WireError::Kernel)?;
-    let tx = sys.alloc(u64::MAX).map_err(WireError::Kernel)?;
+    // The vector claims, in entry order — the kernel answers each with
+    // the line and the message.
+    let mut claims = [MsixClaim { line: 0, addr: 0, data: 0 }; N];
+    for claim in &mut claims {
+        *claim = sys.alloc(u64::MAX).map_err(WireError::Kernel)?;
+    }
 
     // The device's table entries: the message lands, then the unmask
     // (the kernel creates the entry masked — the step-25 contract).
@@ -357,7 +384,7 @@ pub fn wire<W: ConfigWindow, S: MsixSys>(
     // layout is the spec's own 16 bytes.
     unsafe {
         let entry_at = |i: u64| tbl_ptr.as_ptr().add((i * MSIX_ENTRY_BYTES) as usize);
-        for (i, claim) in [rx, tx].into_iter().enumerate() {
+        for (i, claim) in claims.iter().enumerate() {
             let at = entry_at(i as u64);
             let control = at.add(12) as *mut u32;
             core::ptr::write_volatile(control, MSIX_VEC_MASKED); // masked while the words land
@@ -378,7 +405,7 @@ pub fn wire<W: ConfigWindow, S: MsixSys>(
     }
 
     // The virtio wiring (volatile u16s — the compiler keeps out):
-    // no config-change vector, both queues' own entries.
+    // the config-change vector or none, and each queue's own entry.
     // SAFETY: the book's window covers [cfg_ptr, cfg_ptr+32) — the
     // mapped register file, the kernel's device memtype forced; the
     // volatiles keep the two-byte fields exactly the widths the
@@ -386,14 +413,16 @@ pub fn wire<W: ConfigWindow, S: MsixSys>(
     unsafe {
         let at = cfg_ptr.as_ptr();
         let u16_at = |off: u64| at.add(off as usize) as *mut u16;
-        core::ptr::write_volatile(u16_at(OFF_MSIX_CONFIG), NO_VECTOR);
-        core::ptr::write_volatile(u16_at(OFF_QUEUE_SELECT), 0);
-        core::ptr::write_volatile(u16_at(OFF_QUEUE_MSIX), 0);
-        core::ptr::write_volatile(u16_at(OFF_QUEUE_SELECT), 1);
-        core::ptr::write_volatile(u16_at(OFF_QUEUE_MSIX), 1);
+        let config = sources.iter().position(|s| *s == Source::Config).map_or(NO_VECTOR, |i| i as u16);
+        core::ptr::write_volatile(u16_at(OFF_MSIX_CONFIG), config);
+        for (i, source) in sources.iter().enumerate() {
+            if let Source::Queue(queue) = *source {
+                core::ptr::write_volatile(u16_at(OFF_QUEUE_SELECT), queue);
+                core::ptr::write_volatile(u16_at(OFF_QUEUE_MSIX), i as u16);
+            }
+        }
     }
-    let _ = DRIVER_MSIX_BRAND; // the entry words' wake ride the lines
-    Ok(Armed { rx_entry: 0, tx_entry: 1, rx_cap: rx.line, tx_cap: tx.line })
+    Ok(claims.map(|c| c.line))
 }
 
 /// The real kernel seam over the nomad verbs. **Runs only on the
@@ -690,6 +719,24 @@ mod tests {
         assert_eq!(OFF_MSIX_CONFIG, 0x10, "msix_config");
         assert_eq!(OFF_QUEUE_SELECT, 0x16, "queue_select");
         assert_eq!(OFF_QUEUE_MSIX, 0x1A, "queue_msix_vector");
+    }
+
+    /// A video card asks for its configuration vector alone: the queues
+    /// keep none.
+    #[test]
+    fn one_source_takes_one_vector() {
+        let (mut cfg, page, bars) = armed_world(4, 0xF000_0000, 0);
+        let (b, d, f) = bus();
+        let mut msix = FakeMsix::new();
+        let lines = wire_sources(&mut cfg, b, d, f, &bars, &mut msix, [Source::Config]);
+        assert_eq!(lines, Ok([0x3000]));
+        assert_eq!(msix.dialogue.len(), 1);
+        // SAFETY: the page is leaked and nobody writes it any more.
+        let word = |off: u64| unsafe {
+            core::ptr::read_volatile((page as *const BarPage as *const u8).add(0x100 + off as usize) as *const u16)
+        };
+        assert_eq!(word(OFF_MSIX_CONFIG), 0, "entry 0");
+        assert_eq!((word(OFF_QUEUE_SELECT), word(OFF_QUEUE_MSIX)), (0, 0), "no queue was touched");
     }
 
     #[test]

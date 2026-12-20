@@ -58,9 +58,16 @@
 //! preferred mode, and the configuration revision stays. When the
 //! owner of a shown buffer goes, its outputs go dark and the revision
 //! moves on.
+//!
+//! **v4 (2026-12-20): events.** SUBSCRIBE gives the server a wake lane,
+//! one per identity. The server sends a word into it when something a
+//! client should know has happened (EVENT_*), and the client asks EVENTS
+//! what it was. A word says "look", never how often: a full lane already
+//! holds a wake. PRESENT needs no event: under FEATURE_PRESENT_SYNC its
+//! reply is the completion.
 
 /// The protocol version this schema describes.
-pub const DISPLAY_VERSION: u64 = 3;
+pub const DISPLAY_VERSION: u64 = 4;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
@@ -95,6 +102,12 @@ pub const DISPLAY_FEATURE_MASTER: u64 = 2;
 /// A video card's driver shows the buffers (modes, several outputs,
 /// page flips), not a copy into the boot framebuffer.
 pub const DISPLAY_FEATURE_HARDWARE: u64 = 4;
+/// The monitors or their modes changed: walk OUTPUT_INFO again.
+pub const DISPLAY_EVENT_HOTPLUG: u64 = 1;
+/// The video card stopped answering (E_DEVICE_LOST from now on).
+pub const DISPLAY_EVENT_DEVICE_LOST: u64 = 2;
+/// The identities that may be subscribed at once.
+pub const DISPLAY_SUBSCRIBERS_MAX: u64 = 32;
 /// ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
 pub const DISPLAY_OP_PENDING: u64 = 0;
 pub const DISPLAY_OP_DONE: u64 = 1;
@@ -162,13 +175,21 @@ pub const DISPLAY_OP_ATOMIC_COMMIT: u64 = 9;
 pub const DISPLAY_OP_ATOMIC_STATUS: u64 = 10;
 /// PRESENT on a chosen output (master only). The output must be lit.
 pub const DISPLAY_OP_PRESENT_OUTPUT: u64 = 11;
+/// Install the caller's wake lane: a send-only channel reference
+/// (moved). Repeating replaces it. It ends with the identity's last
+/// connection. What changed before the subscription wakes nobody:
+/// subscribe first, then walk OUTPUT_INFO.
+pub const DISPLAY_OP_SUBSCRIBE: u64 = 12;
+/// What has happened since the last ask (EVENT_* bits, cleared here).
+/// Without a subscription there are none.
+pub const DISPLAY_OP_EVENTS: u64 = 13;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 11] = [super::DISPLAY_OP_GET_INFO, super::DISPLAY_OP_BUF_CREATE, super::DISPLAY_OP_BUF_PIECES, super::DISPLAY_OP_BUF_DESTROY, super::DISPLAY_OP_PRESENT, super::DISPLAY_OP_OUTPUT_INFO, super::DISPLAY_OP_MODE_INFO, super::DISPLAY_OP_ATOMIC_TEST, super::DISPLAY_OP_ATOMIC_COMMIT, super::DISPLAY_OP_ATOMIC_STATUS, super::DISPLAY_OP_PRESENT_OUTPUT];
+    pub const ALL: [u64; 13] = [super::DISPLAY_OP_GET_INFO, super::DISPLAY_OP_BUF_CREATE, super::DISPLAY_OP_BUF_PIECES, super::DISPLAY_OP_BUF_DESTROY, super::DISPLAY_OP_PRESENT, super::DISPLAY_OP_OUTPUT_INFO, super::DISPLAY_OP_MODE_INFO, super::DISPLAY_OP_ATOMIC_TEST, super::DISPLAY_OP_ATOMIC_COMMIT, super::DISPLAY_OP_ATOMIC_STATUS, super::DISPLAY_OP_PRESENT_OUTPUT, super::DISPLAY_OP_SUBSCRIBE, super::DISPLAY_OP_EVENTS];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::DISPLAY_OP_GET_INFO | super::DISPLAY_OP_BUF_CREATE | super::DISPLAY_OP_BUF_PIECES | super::DISPLAY_OP_BUF_DESTROY | super::DISPLAY_OP_PRESENT | super::DISPLAY_OP_OUTPUT_INFO | super::DISPLAY_OP_MODE_INFO | super::DISPLAY_OP_ATOMIC_TEST | super::DISPLAY_OP_ATOMIC_COMMIT | super::DISPLAY_OP_ATOMIC_STATUS | super::DISPLAY_OP_PRESENT_OUTPUT)
+        matches!(opcode, super::DISPLAY_OP_GET_INFO | super::DISPLAY_OP_BUF_CREATE | super::DISPLAY_OP_BUF_PIECES | super::DISPLAY_OP_BUF_DESTROY | super::DISPLAY_OP_PRESENT | super::DISPLAY_OP_OUTPUT_INFO | super::DISPLAY_OP_MODE_INFO | super::DISPLAY_OP_ATOMIC_TEST | super::DISPLAY_OP_ATOMIC_COMMIT | super::DISPLAY_OP_ATOMIC_STATUS | super::DISPLAY_OP_PRESENT_OUTPUT | super::DISPLAY_OP_SUBSCRIBE | super::DISPLAY_OP_EVENTS)
     }
 }
 
@@ -780,6 +801,89 @@ pub mod msg {
 
         pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
             Self { tag: data[0], status: data[1], sequence: data[2] }
+        }
+    }
+
+    /// Install the caller's wake lane: a send-only channel reference
+    /// (moved). Repeating replaces it. It ends with the identity's last
+    /// connection. What changed before the subscription wakes nobody:
+    /// subscribe first, then walk OUTPUT_INFO.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SubscribeRequest {
+        pub tag: u64,
+        /// A capability.
+        pub wake: u64,
+    }
+
+    impl SubscribeRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_SUBSCRIBE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, 0, 0];
+            *caps = [self.wake, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], wake: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SubscribeReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl SubscribeReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// What has happened since the last ask (EVENT_* bits, cleared here).
+    /// Without a subscription there are none.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct EventsRequest {
+        pub tag: u64,
+    }
+
+    impl EventsRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_EVENTS;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct EventsReply {
+        pub tag: u64,
+        pub status: u64,
+        pub events: u64,
+        /// `topology_revision | generation << 32`.
+        pub revision: u64,
+    }
+
+    impl EventsReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.events, self.revision];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], events: data[2], revision: data[3] }
         }
     }
 }

@@ -12,6 +12,11 @@
 //! has to guess what the hardware holds. Nothing here may call back
 //! into srv-display: both loops would wait for each other.
 //!
+//! **Events.** SET_WAKE gives the driver a sender of srv-display's own
+//! doorbell. When the monitors change or the card is lost, the driver
+//! sends one IRQ word with WAKE_LINE there (never blocking) and nothing
+//! more: the server looks with CARD_INFO.
+//!
 //! **Buffers.** srv-display owns the memory. BUF_BEGIN names a buffer
 //! and its layout, BUF_PIECES conveys its frames (READ | MAP
 //! references, four to a call), and the driver maps each one for the
@@ -30,12 +35,14 @@
 //! every buffer.
 
 /// The protocol version this schema describes.
-pub const DISPLAY_BACKEND_VERSION: u64 = 1;
+pub const DISPLAY_BACKEND_VERSION: u64 = 2;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
 /// The outputs one configuration names at most.
 pub const DISPLAY_BACKEND_OUTPUTS_MAX: u64 = 8;
+/// The line number of the driver's wake word.
+pub const DISPLAY_BACKEND_WAKE_LINE: u64 = 1;
 /// CARD_INFO flags.
 /// PRESENT copies the image into the card: the buffer is free for the
 /// next frame as soon as the call returns, even while it is shown.
@@ -93,13 +100,15 @@ pub const DISPLAY_BACKEND_OP_CHECK: u64 = 8;
 pub const DISPLAY_BACKEND_OP_APPLY: u64 = 9;
 /// Show a buffer on a lit output.
 pub const DISPLAY_BACKEND_OP_PRESENT: u64 = 10;
+/// The sender for the card's wake words (moved). Repeating replaces it.
+pub const DISPLAY_BACKEND_OP_SET_WAKE: u64 = 11;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 10] = [super::DISPLAY_BACKEND_OP_CARD_INFO, super::DISPLAY_BACKEND_OP_OUTPUT, super::DISPLAY_BACKEND_OP_MODE, super::DISPLAY_BACKEND_OP_BUF_BEGIN, super::DISPLAY_BACKEND_OP_BUF_PIECES, super::DISPLAY_BACKEND_OP_BUF_REMOVE, super::DISPLAY_BACKEND_OP_STAGE, super::DISPLAY_BACKEND_OP_CHECK, super::DISPLAY_BACKEND_OP_APPLY, super::DISPLAY_BACKEND_OP_PRESENT];
+    pub const ALL: [u64; 11] = [super::DISPLAY_BACKEND_OP_CARD_INFO, super::DISPLAY_BACKEND_OP_OUTPUT, super::DISPLAY_BACKEND_OP_MODE, super::DISPLAY_BACKEND_OP_BUF_BEGIN, super::DISPLAY_BACKEND_OP_BUF_PIECES, super::DISPLAY_BACKEND_OP_BUF_REMOVE, super::DISPLAY_BACKEND_OP_STAGE, super::DISPLAY_BACKEND_OP_CHECK, super::DISPLAY_BACKEND_OP_APPLY, super::DISPLAY_BACKEND_OP_PRESENT, super::DISPLAY_BACKEND_OP_SET_WAKE];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::DISPLAY_BACKEND_OP_CARD_INFO | super::DISPLAY_BACKEND_OP_OUTPUT | super::DISPLAY_BACKEND_OP_MODE | super::DISPLAY_BACKEND_OP_BUF_BEGIN | super::DISPLAY_BACKEND_OP_BUF_PIECES | super::DISPLAY_BACKEND_OP_BUF_REMOVE | super::DISPLAY_BACKEND_OP_STAGE | super::DISPLAY_BACKEND_OP_CHECK | super::DISPLAY_BACKEND_OP_APPLY | super::DISPLAY_BACKEND_OP_PRESENT)
+        matches!(opcode, super::DISPLAY_BACKEND_OP_CARD_INFO | super::DISPLAY_BACKEND_OP_OUTPUT | super::DISPLAY_BACKEND_OP_MODE | super::DISPLAY_BACKEND_OP_BUF_BEGIN | super::DISPLAY_BACKEND_OP_BUF_PIECES | super::DISPLAY_BACKEND_OP_BUF_REMOVE | super::DISPLAY_BACKEND_OP_STAGE | super::DISPLAY_BACKEND_OP_CHECK | super::DISPLAY_BACKEND_OP_APPLY | super::DISPLAY_BACKEND_OP_PRESENT | super::DISPLAY_BACKEND_OP_SET_WAKE)
     }
 }
 
@@ -511,6 +520,45 @@ pub mod msg {
     }
 
     impl PresentReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// The sender for the card's wake words (moved). Repeating replaces it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SetWakeRequest {
+        pub tag: u64,
+        /// A capability.
+        pub wake: u64,
+    }
+
+    impl SetWakeRequest {
+        pub const OPCODE: u64 = DISPLAY_BACKEND_OP_SET_WAKE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, 0, 0];
+            *caps = [self.wake, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], wake: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SetWakeReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl SetWakeReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
             *data = [self.tag, self.status, 0, 0];
             *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];

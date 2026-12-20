@@ -9,6 +9,11 @@
 /// has to guess what the hardware holds. Nothing here may call back
 /// into srv-display: both loops would wait for each other.
 ///
+/// **Events.** SET_WAKE gives the driver a sender of srv-display's own
+/// doorbell. When the monitors change or the card is lost, the driver
+/// sends one IRQ word with WAKE_LINE there (never blocking) and nothing
+/// more: the server looks with CARD_INFO.
+///
 /// **Buffers.** srv-display owns the memory. BUF_BEGIN names a buffer
 /// and its layout, BUF_PIECES conveys its frames (READ | MAP
 /// references, four to a call), and the driver maps each one for the
@@ -25,13 +30,16 @@
 ///
 /// When the session ends, the driver turns every output off and drops
 /// every buffer.
-protocol display_backend version 1;
+protocol display_backend version 2;
 prefix DISPLAY_BACKEND;
 out rust "abi/displayabi/src/backend_proto.rs";
 out c "include/nomad/proto/display_backend.h";
 
 /// The outputs one configuration names at most.
 const OUTPUTS_MAX: u64 = 8;
+
+/// The line number of the driver's wake word.
+const WAKE_LINE: u64 = 1;
 
 /// CARD_INFO flags.
 /// PRESENT copies the image into the card: the buffer is free for the
@@ -164,5 +172,12 @@ op PRESENT = 10 {
         /// The damaged rectangle, as in the client protocol, already
         /// cut to the mode.
         b damage: u64;
+    }
+}
+
+/// The sender for the card's wake words (moved). Repeating replaces it.
+op SET_WAKE = 11 {
+    request {
+        cap0 wake: cap;
     }
 }

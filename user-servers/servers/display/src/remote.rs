@@ -45,6 +45,14 @@ impl<L: Link> Remote<L> {
         }
     }
 
+    /// Hands the driver the lane for its wake words. A driver that
+    /// refuses it leaves the server to find changes when it looks.
+    pub fn set_wake(&mut self, lane: u64) {
+        let _ = self.call_with(DISPLAY_BACKEND_OP_SET_WAKE, 0, 0, [lane, VOID_CAP, VOID_CAP, VOID_CAP]);
+        // A change before the lane was there woke nobody.
+        let _ = self.refresh();
+    }
+
     /// Gives the card up for its link.
     pub fn into_link(self) -> L {
         self.link

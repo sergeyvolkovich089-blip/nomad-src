@@ -8,6 +8,16 @@ use nomad::server::{Handler, Reply};
 /// CARD_INFO's format mask.
 const FORMATS: u64 = 1 << DISPLAY_FORMAT_XRGB8888 | 1 << DISPLAY_FORMAT_XBGR8888;
 
+/// Sends the server its wake words.
+pub trait Waker {
+    /// Takes a new lane; the old one is dropped (`VOID_CAP`: none).
+    fn set(&mut self, lane: u64);
+    /// One wake word, without waiting.
+    fn wake(&mut self);
+    /// The interrupt line is served: it may fire again.
+    fn ack(&mut self, line: u64);
+}
+
 /// One request: the words in, the reply's words out (`[tag, status, r0,
 /// r1]`). Every cap of the request is used or dropped here.
 pub fn serve<C: Control, D: Dma>(card: &mut Card<C, D>, data: [u64; 4], caps: [u64; 4]) -> [u64; 4] {
@@ -67,13 +77,34 @@ pub fn serve<C: Control, D: Dma>(card: &mut Card<C, D>, data: [u64; 4], caps: [u
     }
 }
 
-pub struct CardHandler<'a, C: Control, D: Dma> {
+pub struct CardHandler<'a, C: Control, D: Dma, W: Waker> {
     pub card: &'a mut Card<C, D>,
+    pub waker: W,
 }
 
-impl<C: Control, D: Dma> Handler for CardHandler<'_, C, D> {
-    fn request(&mut self, _badge: u64, data: [u64; 4], caps: [u64; 4]) -> Reply {
+impl<C: Control, D: Dma, W: Waker> Handler for CardHandler<'_, C, D, W> {
+    fn request(&mut self, _badge: u64, data: [u64; 4], mut caps: [u64; 4]) -> Reply {
+        if data[0] == DISPLAY_BACKEND_OP_SET_WAKE {
+            let lane = core::mem::replace(&mut caps[0], VOID_CAP);
+            let status = if lane == VOID_CAP { DISPLAY_BACKEND_E_BAD_ARG } else { DISPLAY_BACKEND_OK };
+            if lane != VOID_CAP {
+                self.waker.set(lane);
+            }
+            for cap in caps.into_iter().filter(|&c| c != VOID_CAP) {
+                self.card.dma.drop_cap(cap);
+            }
+            return Reply::ok([data[1], status, 0, 0]);
+        }
         Reply::ok(serve(self.card, data, caps))
+    }
+
+    /// The card's configuration vector: its monitors may have changed.
+    fn irq(&mut self, line: u64) {
+        self.waker.ack(line);
+        let before = self.card.revision();
+        if self.card.refresh() != Ok(before) {
+            self.waker.wake();
+        }
     }
 
     fn notify(&mut self, _badge: u64, _data: [u64; 4], caps: [u64; 4]) {
@@ -87,6 +118,7 @@ impl<C: Control, D: Dma> Handler for CardHandler<'_, C, D> {
     /// that ends is the server's. A restarted server replaces the old
     /// connection, and that ends it as well.
     fn connection_closed(&mut self, _conn: u64, _principal: u64) {
+        self.waker.set(VOID_CAP);
         self.card.reset();
     }
 }

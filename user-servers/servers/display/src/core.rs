@@ -48,6 +48,9 @@ pub trait Memory {
     fn mint_client(&mut self, frame: u64) -> Result<u64, KernelError>;
     /// A reference for a video card's driver: READ | MAP, movable.
     fn mint_card(&mut self, frame: u64) -> Result<u64, KernelError>;
+    /// Sends one wake word into a client's lane, without waiting.
+    /// `false`: the lane is dead.
+    fn wake(&mut self, lane: u64) -> bool;
     /// Drops a cap this server holds but will not keep (a stray cap a
     /// request carried, a minted ref whose reply was refused).
     fn drop_cap(&mut self, cap: u64);
@@ -159,6 +162,18 @@ pub struct Display<M: Memory, B: Backend> {
     results: Vec<(u64, Event)>,
     /// Frames of dead buffers the kernel would not take back yet.
     stuck: Vec<u64>,
+    subscribers: Vec<Subscriber>,
+    /// What the subscribers were last told: the topology revision and
+    /// whether the card is lost.
+    told: (u32, bool),
+}
+
+/// An identity with a wake lane.
+struct Subscriber {
+    badge: u64,
+    lane: u64,
+    /// EVENT_* bits it has not asked for yet.
+    events: u64,
 }
 
 /// The newest commit outcomes kept for ATOMIC_STATUS.
@@ -178,6 +193,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
     pub fn new(memory: M, card: B) -> Self {
         let mut slots = Vec::new();
         slots.resize_with(SLOTS, || None);
+        let told = (card.topology().revision, false);
         Display {
             memory,
             card: Modeset::new(card),
@@ -186,7 +202,66 @@ impl<M: Memory, B: Backend> Display<M, B> {
             serial: 0,
             results: Vec::new(),
             stuck: Vec::new(),
+            subscribers: Vec::new(),
+            told,
         }
+    }
+
+    /// The driver's wake word: something about the card changed.
+    pub fn card_event(&mut self) {
+        self.card.refresh();
+        self.announce();
+    }
+
+    /// Tells the subscribers what changed since they were last told.
+    fn announce(&mut self) {
+        let now = (self.card.backend.topology().revision, self.card.is_lost());
+        let mut events = 0;
+        if now.0 != self.told.0 {
+            events |= DISPLAY_EVENT_HOTPLUG;
+        }
+        if now.1 && !self.told.1 {
+            events |= DISPLAY_EVENT_DEVICE_LOST;
+        }
+        self.told = now;
+        if events == 0 {
+            return;
+        }
+        let memory = &mut self.memory;
+        self.subscribers.retain_mut(|s| {
+            s.events |= events;
+            let alive = memory.wake(s.lane);
+            if !alive {
+                memory.drop_cap(s.lane);
+            }
+            alive
+        });
+    }
+
+    fn subscribe(&mut self, badge: u64, tag: u64, lane: u64) -> Answer {
+        if lane == VOID_CAP {
+            return Answer::status(tag, DISPLAY_E_BAD_ARG);
+        }
+        if let Some(s) = self.subscribers.iter_mut().find(|s| s.badge == badge) {
+            let old = core::mem::replace(&mut s.lane, lane);
+            self.memory.drop_cap(old);
+        } else if self.subscribers.len() as u64 >= DISPLAY_SUBSCRIBERS_MAX {
+            self.memory.drop_cap(lane);
+            return Answer::status(tag, DISPLAY_E_LIMIT);
+        } else {
+            self.subscribers.push(Subscriber { badge, lane, events: 0 });
+        }
+        Answer::ok(tag, 0, 0)
+    }
+
+    fn events(&mut self, badge: u64, tag: u64) -> Answer {
+        let events = self
+            .subscribers
+            .iter_mut()
+            .find(|s| s.badge == badge)
+            .map_or(0, |s| core::mem::take(&mut s.events));
+        let topo = self.card.backend.topology();
+        Answer::ok(tag, events, topo.revision as u64 | (topo.generation as u64) << 32)
     }
 
     /// The live buffers (tests, diagnostics).
@@ -202,13 +277,20 @@ impl<M: Memory, B: Backend> Display<M, B> {
     /// Serves one request from `badge`. Every cap the request carried
     /// is dropped before the answer leaves.
     pub fn serve(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Answer {
+        let answer = self.dispatch(badge, data, caps);
+        // The request may have found the card changed or lost.
+        self.announce();
+        answer
+    }
+
+    fn dispatch(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Answer {
         let [op, tag, a, b] = data;
-        // Only the atomic operations take a cap (cap 0, the
-        // configuration frame); it is read once and dropped.
+        // Cap 0 is the atomic operations' configuration frame, read
+        // once and dropped, or the lane SUBSCRIBE keeps.
         let atomic = matches!(op, DISPLAY_OP_ATOMIC_TEST | DISPLAY_OP_ATOMIC_COMMIT);
         let frame = if atomic { caps[0] } else { VOID_CAP };
         for (i, cap) in caps.into_iter().enumerate() {
-            if cap != VOID_CAP && !(i == 0 && atomic) {
+            if cap != VOID_CAP && !(i == 0 && (atomic || op == DISPLAY_OP_SUBSCRIBE)) {
                 self.memory.drop_cap(cap);
             }
         }
@@ -220,6 +302,8 @@ impl<M: Memory, B: Backend> Display<M, B> {
             return answer;
         }
         match op {
+            DISPLAY_OP_SUBSCRIBE => self.subscribe(badge, tag, caps[0]),
+            DISPLAY_OP_EVENTS => self.events(badge, tag),
             DISPLAY_OP_OUTPUT_INFO => self.output_info(tag, a),
             DISPLAY_OP_MODE_INFO => self.mode_info(tag, a, b),
             DISPLAY_OP_ATOMIC_STATUS => self.atomic_status(tag, a),
@@ -243,11 +327,16 @@ impl<M: Memory, B: Backend> Display<M, B> {
     /// The identity's last connection is gone: its pictures leave the
     /// outputs and its buffers die.
     pub fn disconnected(&mut self, badge: u64) {
+        if let Some(at) = self.subscribers.iter().position(|s| s.badge == badge) {
+            let gone = self.subscribers.swap_remove(at);
+            self.memory.drop_cap(gone.lane);
+        }
         let ids: Vec<u32> = self.buffers().filter(|b| b.owner == badge).map(|b| b.id).collect();
         self.card.retire(&|id| ids.contains(&id));
         for id in ids {
             self.destroy(id);
         }
+        self.announce();
     }
 
     fn get_info(&mut self, badge: u64, tag: u64) -> Answer {

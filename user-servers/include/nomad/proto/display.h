@@ -58,6 +58,13 @@
  * preferred mode, and the configuration revision stays. When the
  * owner of a shown buffer goes, its outputs go dark and the revision
  * moves on.
+ *
+ * **v4 (2026-12-20): events.** SUBSCRIBE gives the server a wake lane,
+ * one per identity. The server sends a word into it when something a
+ * client should know has happened (EVENT_*), and the client asks EVENTS
+ * what it was. A word says "look", never how often: a full lane already
+ * holds a wake. PRESENT needs no event: under FEATURE_PRESENT_SYNC its
+ * reply is the completion.
  */
 #ifndef NOMAD_PROTO_DISPLAY_H
 #define NOMAD_PROTO_DISPLAY_H
@@ -68,7 +75,7 @@
 extern "C" {
 #endif
 
-#define NM_DISPLAY_VERSION UINT64_C(3)
+#define NM_DISPLAY_VERSION UINT64_C(4)
 /*
  * The brand of an ordinary client's service cap.
  */
@@ -126,6 +133,18 @@ extern "C" {
  * page flips), not a copy into the boot framebuffer.
  */
 #define NM_DISPLAY_FEATURE_HARDWARE UINT64_C(0x4)
+/*
+ * The monitors or their modes changed: walk OUTPUT_INFO again.
+ */
+#define NM_DISPLAY_EVENT_HOTPLUG UINT64_C(0x1)
+/*
+ * The video card stopped answering (E_DEVICE_LOST from now on).
+ */
+#define NM_DISPLAY_EVENT_DEVICE_LOST UINT64_C(0x2)
+/*
+ * The identities that may be subscribed at once.
+ */
+#define NM_DISPLAY_SUBSCRIBERS_MAX UINT64_C(0x20)
 /*
  * ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
  */
@@ -239,6 +258,18 @@ extern "C" {
  * PRESENT on a chosen output (master only). The output must be lit.
  */
 #define NM_DISPLAY_OP_PRESENT_OUTPUT UINT64_C(11)
+/*
+ * Install the caller's wake lane: a send-only channel reference
+ * (moved). Repeating replaces it. It ends with the identity's last
+ * connection. What changed before the subscription wakes nobody:
+ * subscribe first, then walk OUTPUT_INFO.
+ */
+#define NM_DISPLAY_OP_SUBSCRIBE UINT64_C(12)
+/*
+ * What has happened since the last ask (EVENT_* bits, cleared here).
+ * Without a subscription there are none.
+ */
+#define NM_DISPLAY_OP_EVENTS UINT64_C(13)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_display_known_opcode(uint64_t opcode) {
@@ -254,6 +285,8 @@ static inline bool nm_display_known_opcode(uint64_t opcode) {
     case NM_DISPLAY_OP_ATOMIC_COMMIT:
     case NM_DISPLAY_OP_ATOMIC_STATUS:
     case NM_DISPLAY_OP_PRESENT_OUTPUT:
+    case NM_DISPLAY_OP_SUBSCRIBE:
+    case NM_DISPLAY_OP_EVENTS:
         return true;
     default:
         return false;
@@ -1048,6 +1081,115 @@ static inline void nm_display_present_output_reply_decode(struct nm_display_pres
     m->tag = data[0];
     m->status = data[1];
     m->sequence = data[2];
+    (void)caps;
+}
+
+/*
+ * Install the caller's wake lane: a send-only channel reference
+ * (moved). Repeating replaces it. It ends with the identity's last
+ * connection. What changed before the subscription wakes nobody:
+ * subscribe first, then walk OUTPUT_INFO.
+ */
+struct nm_display_subscribe_request {
+    uint64_t tag;
+    /*
+     * A capability.
+     */
+    uint64_t wake;
+};
+
+static inline void nm_display_subscribe_request_encode(const struct nm_display_subscribe_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_SUBSCRIBE;
+    data[1] = m->tag;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = m->wake;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_subscribe_request_decode(struct nm_display_subscribe_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_SUBSCRIBE) return false;
+    m->tag = data[1];
+    m->wake = caps[0];
+    return true;
+}
+
+struct nm_display_subscribe_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_display_subscribe_reply_encode(const struct nm_display_subscribe_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_subscribe_reply_decode(struct nm_display_subscribe_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * What has happened since the last ask (EVENT_* bits, cleared here).
+ * Without a subscription there are none.
+ */
+struct nm_display_events_request {
+    uint64_t tag;
+};
+
+static inline void nm_display_events_request_encode(const struct nm_display_events_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_EVENTS;
+    data[1] = m->tag;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_events_request_decode(struct nm_display_events_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_EVENTS) return false;
+    m->tag = data[1];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_events_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t events;
+    /*
+     * `topology_revision | generation << 32`.
+     */
+    uint64_t revision;
+};
+
+static inline void nm_display_events_reply_encode(const struct nm_display_events_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->events;
+    data[3] = m->revision;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_events_reply_decode(struct nm_display_events_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->events = data[2];
+    m->revision = data[3];
     (void)caps;
 }
 

@@ -169,6 +169,11 @@ impl<C: Control, D: Dma> Card<C, D> {
         Ok(self.revision)
     }
 
+    /// The topology revision of the last look.
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+
     pub fn outputs(&self) -> usize {
         self.sockets.len()
     }

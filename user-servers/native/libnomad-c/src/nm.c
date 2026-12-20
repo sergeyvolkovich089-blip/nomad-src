@@ -103,6 +103,21 @@ unsigned nm_drain(uint64_t chan) {
     return n;
 }
 
+int64_t nm_wake_lane(struct nm_waiter *w, uint64_t bit, uint64_t *sender) {
+    int64_t lane = nomad_ipc_channel_create(2);
+    if (lane < 0)
+        return -1;
+    int64_t ref = nomad_cap_mint((uint64_t)lane, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, 0);
+    if (ref < 0 || nm_waiter_watch(w, (uint64_t)lane, 1, bit) < 0) {
+        /* The minted reference first: a channel with references stays. */
+        (void)nomad_cap_revoke((uint64_t)lane);
+        (void)nomad_cap_destroy_owned((uint64_t)lane);
+        return -2;
+    }
+    *sender = (uint64_t)ref;
+    return lane;
+}
+
 void nm_log(const char *line) {
     char buf[32];
     size_t n = strlen(line);
@@ -553,24 +568,17 @@ int nm_seat_subscribe(struct nm_seat *seat, uint64_t door, uint64_t session_va, 
 int nm_seat_wake(struct nm_seat *seat, struct nm_waiter *w, uint64_t bit) {
     if (seat->capacity == 0)
         return -1;
-    int64_t lane = nomad_ipc_channel_create(2);
+    uint64_t sender;
+    int64_t lane = nm_wake_lane(w, bit, &sender);
     if (lane < 0)
         return -2;
-    int64_t sender = nomad_cap_mint((uint64_t)lane, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, 0);
-    if (sender < 0) {
-        (void)nomad_cap_destroy_owned((uint64_t)lane);
-        return -3;
-    }
     uint64_t data[4], caps[4], reply[4];
-    struct nm_input_set_wake_request req = {.tag = 3, .wake = (uint64_t)sender};
+    struct nm_input_set_wake_request req = {.tag = 3, .wake = sender};
     nm_input_set_wake_request_encode(&req, data, caps);
     if (nm_session_call(&seat->owner, data, caps, nullptr, reply, nullptr) != 0 || reply[1] != NM_INPUT_OK) {
+        (void)nomad_cap_revoke((uint64_t)lane);
         (void)nomad_cap_destroy_owned((uint64_t)lane);
         return -4;
-    }
-    if (nm_waiter_watch(w, (uint64_t)lane, 1, bit) < 0) {
-        (void)nomad_cap_destroy_owned((uint64_t)lane);
-        return -5;
     }
     seat->wake = (uint64_t)lane;
     return 0;

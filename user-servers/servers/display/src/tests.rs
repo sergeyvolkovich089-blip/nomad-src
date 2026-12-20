@@ -25,6 +25,9 @@ struct FakeMemory {
     /// Orders above this are refused (a fragmented pool).
     max_order: u8,
     dropped: BTreeSet<u64>,
+    /// Wake words sent: lane by lane.
+    wakes: Vec<u64>,
+    dead_lanes: BTreeSet<u64>,
     /// The references minted for a card's driver: cap → frame.
     card_refs: std::rc::Rc<std::cell::RefCell<BTreeMap<u64, u64>>>,
     /// Frames a device maps: the kernel will not take them back.
@@ -69,6 +72,12 @@ impl Memory for FakeMemory {
         self.next += 1;
         self.refs.insert(self.next, frame);
         Ok(self.next)
+    }
+
+    fn wake(&mut self, lane: u64) -> bool {
+        assert!(!self.dropped.contains(&lane), "a dropped lane is never used");
+        self.wakes.push(lane);
+        !self.dead_lanes.contains(&lane)
     }
 
     fn mint_card(&mut self, frame: u64) -> Result<u64, KernelError> {

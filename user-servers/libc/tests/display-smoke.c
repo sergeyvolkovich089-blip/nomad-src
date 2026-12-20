@@ -203,12 +203,25 @@ int main(void) {
             return fail(why);
         nm_log("DISPLAY-MODES-OK");
     }
-    /* Stay up so the picture stays mapped and on the screen. */
-    for (uint64_t seen = topology;;) {
-        nm_sleep_ms(500);
-        if (read_output() == 0 || topology == seen)
+    /* Stay up so the picture stays mapped and on the screen. No timeout:
+     * only the card's interrupt gets a word into the lane. */
+    static struct nm_waiter waiter;
+    uint64_t sender, r[4], cap;
+    int64_t lane = nm_waiter_init(&waiter) == 0 ? nm_wake_lane(&waiter, 1, &sender) : -1;
+    if (lane < 0 || call(NM_DISPLAY_OP_SUBSCRIBE, 0, 0, sender, r, &cap) != 0 || r[1] != NM_DISPLAY_OK)
+        return fail("SUBSCRIBE");
+    /* A change before the subscription woke nobody. */
+    if (read_output() == 0)
+        return fail("OUTPUT_INFO");
+    for (;;) {
+        (void)nm_waiter_wait(&waiter, NM_WAIT_FOREVER);
+        (void)nm_drain((uint64_t)lane);
+        if (!ask(NM_DISPLAY_OP_EVENTS, 0, 0, r))
+            return fail("EVENTS");
+        if (r[2] & NM_DISPLAY_EVENT_DEVICE_LOST)
+            return fail("the card is lost");
+        if (!(r[2] & NM_DISPLAY_EVENT_HOTPLUG) || read_output() == 0)
             continue;
-        seen = topology;
         uint32_t next;
         if (!read_mode(0, &m) || !(next = picture(&m, 1)) || !commit(&m, next) || destroy(shown) != NM_DISPLAY_OK)
             return fail("the changed monitor");

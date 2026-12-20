@@ -255,6 +255,105 @@ impl Stand {
     }
 }
 
+/// The driver's side of the wake lane.
+#[derive(Default)]
+struct Wakes {
+    lane: Option<u64>,
+    sent: u32,
+    acked: Vec<u64>,
+}
+
+impl drv_gpu::serve::Waker for Wakes {
+    fn set(&mut self, lane: u64) {
+        self.lane = (lane != VOID_CAP).then_some(lane);
+    }
+    fn wake(&mut self) {
+        self.sent += self.lane.is_some() as u32;
+    }
+    fn ack(&mut self, line: u64) {
+        self.acked.push(line);
+    }
+}
+
+#[test]
+fn the_driver_wakes_the_server_only_for_a_real_change() {
+    use displayabi::backend::*;
+    use nomad::server::{Handler, Reply};
+    let s = stand(&[(1280, 800, true)]);
+    let mut card = s.card.borrow_mut();
+    let mut h = drv_gpu::serve::CardHandler { card: &mut card, waker: Wakes::default() };
+    let set = |cap| ([DISPLAY_BACKEND_OP_SET_WAKE, 5, 0, 0], [cap, VOID_CAP, VOID_CAP, VOID_CAP]);
+    let (data, caps) = set(VOID_CAP);
+    assert_eq!(h.request(0, data, caps), Reply::ok([5, DISPLAY_BACKEND_E_BAD_ARG, 0, 0]));
+    let (data, caps) = set(0x77);
+    assert_eq!(h.request(0, data, caps), Reply::ok([5, DISPLAY_BACKEND_OK, 0, 0]));
+    // Served, acknowledged, nothing new: the server sleeps on.
+    h.irq(9);
+    s.device.borrow_mut().event = true;
+    h.irq(9);
+    assert_eq!((h.waker.sent, h.waker.acked.len()), (0, 2));
+    s.device.borrow_mut().monitors[0] = (1024, 768, true);
+    s.device.borrow_mut().event = true;
+    h.irq(9);
+    assert_eq!(h.waker.sent, 1);
+    // A card that dies under the look is news as well.
+    s.device.borrow_mut().silent = true;
+    s.device.borrow_mut().event = true;
+    h.irq(9);
+    assert_eq!(h.waker.sent, 2);
+    h.connection_closed(1, 2);
+    assert_eq!(h.waker.lane, None);
+}
+
+#[test]
+fn subscribers_learn_of_monitors_and_of_a_lost_card_once() {
+    let mut s = stand(&[(1280, 800, true)]);
+    let ask = |s: &mut Stand, badge, op, cap| s.d.serve(badge, [op, 1, 0, 0], [cap, VOID_CAP, VOID_CAP, VOID_CAP]).data;
+    assert_eq!(ask(&mut s, CLIENT, DISPLAY_OP_SUBSCRIBE, VOID_CAP)[1], DISPLAY_E_BAD_ARG);
+    assert_eq!(ask(&mut s, MASTER, DISPLAY_OP_SUBSCRIBE, 0x51)[1], DISPLAY_OK);
+    assert_eq!(ask(&mut s, CLIENT, DISPLAY_OP_SUBSCRIBE, 0x52)[1], DISPLAY_OK);
+    s.d.card_event();
+    assert!(s.d.memory.wakes.is_empty(), "nothing changed, nobody wakes");
+    let replug = |s: &Stand, w, h| {
+        s.device.borrow_mut().monitors[0] = (w, h, true);
+        s.device.borrow_mut().event = true;
+    };
+    replug(&s, 1024, 768);
+    s.d.card_event();
+    s.d.card_event();
+    assert_eq!(s.d.memory.wakes, [0x51, 0x52]);
+    let revision = 2 | (GENERATION as u64) << 32;
+    assert_eq!(ask(&mut s, MASTER, DISPLAY_OP_EVENTS, VOID_CAP)[2..], [DISPLAY_EVENT_HOTPLUG, revision]);
+    assert_eq!(ask(&mut s, MASTER, DISPLAY_OP_EVENTS, VOID_CAP)[2], 0, "told once");
+    assert_eq!(ask(&mut s, OTHER, DISPLAY_OP_EVENTS, VOID_CAP)[2], 0, "not subscribed");
+    // Another client's question finds the change: the others hear of it.
+    replug(&s, 800, 600);
+    s.d.memory.dead_lanes.insert(0x52);
+    ask(&mut s, OTHER, DISPLAY_OP_GET_INFO, VOID_CAP);
+    assert_eq!(s.d.memory.wakes[2..], [0x51, 0x52]);
+    assert!(s.d.memory.dropped.contains(&0x52), "a dead lane is let go");
+    // A new lane replaces the old one, and the pending event stays.
+    assert_eq!(ask(&mut s, MASTER, DISPLAY_OP_SUBSCRIBE, 0x53)[1], DISPLAY_OK);
+    assert!(s.d.memory.dropped.contains(&0x51));
+    s.device.borrow_mut().silent = true;
+    s.device.borrow_mut().event = true;
+    s.d.card_event();
+    s.d.card_event();
+    assert_eq!(s.d.memory.wakes[4..], [0x53]);
+    assert_eq!(
+        ask(&mut s, MASTER, DISPLAY_OP_EVENTS, VOID_CAP)[2],
+        DISPLAY_EVENT_HOTPLUG | DISPLAY_EVENT_DEVICE_LOST
+    );
+    s.d.disconnected(MASTER);
+    assert!(s.d.memory.dropped.contains(&0x53));
+    // Too many identities.
+    for i in 0..DISPLAY_SUBSCRIBERS_MAX {
+        assert_eq!(ask(&mut s, CLIENT | i << 40, DISPLAY_OP_SUBSCRIBE, 0x100 + i)[1], DISPLAY_OK);
+    }
+    assert_eq!(ask(&mut s, OTHER | 99 << 40, DISPLAY_OP_SUBSCRIBE, 0x200)[1], DISPLAY_E_LIMIT);
+    assert!(s.d.memory.dropped.contains(&0x200));
+}
+
 #[test]
 fn a_present_lights_the_monitor_with_the_clients_pixels() {
     let mut s = stand(&[(1366, 768, true)]);
@@ -424,7 +523,8 @@ fn a_restarted_server_finds_a_clean_card() {
     present(&mut s.d, MASTER, id, 0);
     // The server dies without a goodbye; the next one's connection
     // replaces its own.
-    drv_gpu::serve::CardHandler { card: &mut s.card.borrow_mut() }.connection_closed(1, 2);
+    let waker = Wakes::default();
+    drv_gpu::serve::CardHandler { card: &mut s.card.borrow_mut(), waker }.connection_closed(1, 2);
     assert_eq!((s.mapped(), s.pixel(0, 0, 0)), (0, None));
     s.d = Display::new(FakeMemory::new(), Remote::new(Driver(s.card.clone()), GENERATION + 1).ok().unwrap());
     s.device.borrow_mut().maps = s.d.memory.device_maps.clone();

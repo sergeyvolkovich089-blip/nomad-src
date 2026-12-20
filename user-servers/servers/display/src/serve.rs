@@ -41,6 +41,12 @@ impl<M: Memory, B: Backend> Handler for DisplayHandler<'_, M, B> {
         }
     }
 
+    /// The video driver's wake word. Any client can send one too, and it
+    /// costs no more than a GET_INFO.
+    fn irq(&mut self, _line: u64) {
+        self.display.card_event();
+    }
+
     fn disconnected(&mut self, badge: u64) {
         self.display.disconnected(badge);
     }
