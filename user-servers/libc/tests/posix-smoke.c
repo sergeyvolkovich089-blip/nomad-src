@@ -1135,6 +1135,57 @@ static int check_fair_share(void) {
   return bad;
 }
 
+/* Twice as many busy threads as CPUs: none waits long, each gets its
+ * share (2026-12-22). Before, the program could stand still here. */
+static struct crowd {
+  _Alignas(64) volatile unsigned long spins;
+  volatile unsigned long long longest; /* wait, in TSC ticks */
+} crowd[16];
+static void *crowd_spinner(void *arg) {
+  struct crowd *me = arg;
+  unsigned long long last = __builtin_ia32_rdtsc();
+  while (share_on) {
+    /* The clock now and then: QEMU's RDTSC takes a lock of all CPUs. */
+    for (int i = 0; i < 1000; i++)
+      me->spins++;
+    unsigned long long now = __builtin_ia32_rdtsc();
+    if (now - last > me->longest)
+      me->longest = now - last;
+    last = now;
+  }
+  return 0;
+}
+static int check_crowd(void) {
+  int bad = 0;
+  int n = 2 * (int)sysconf(_SC_NPROCESSORS_ONLN);
+  if (n > 16)
+    n = 16;
+  pthread_t t[16];
+  share_on = 1;
+  for (int i = 0; i < n; i++)
+    CHECK(pthread_create(&t[i], 0, crowd_spinner, &crowd[i]) == 0);
+  struct timespec a, b, span = {0, 400000000};
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  unsigned long long ticks = __builtin_ia32_rdtsc();
+  nanosleep(&span, 0);
+  clock_gettime(CLOCK_MONOTONIC, &b);
+  ticks = __builtin_ia32_rdtsc() - ticks;
+  share_on = 0;
+  unsigned long long per_ms = ticks / ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
+  unsigned long least = -1ul, most = 1;
+  unsigned long long wait = 0;
+  for (int i = 0; i < n; i++) {
+    CHECK(pthread_join(t[i], 0) == 0);
+    least = crowd[i].spins < least ? crowd[i].spins : least;
+    most = crowd[i].spins > most ? crowd[i].spins : most;
+    wait = crowd[i].longest > wait ? crowd[i].longest : wait;
+  }
+  CHECK(wait / per_ms < 200 && least >= most / 5);
+  printf("posix-smoke: crowd %s (longest wait %llu ms, least/most %lu%%)\n", bad ? "bad" : "ok", wait / per_ms,
+         least * 100 / most);
+  return bad;
+}
+
 /* B.3: 100000 bytes of a known pattern into `fd`; 70 when all went. */
 static int pipe_writer(int fd) {
   char buf[1000];
@@ -2328,6 +2379,7 @@ int main(int argc, char **argv) {
   failures += check_exec_file();
   failures += check_env_threads();
   failures += check_fair_share();
+  failures += check_crowd();
   /* Last: its orphaned grandchild gives memory back to our pool late,
    * which the pool checks above would see. */
   failures += check_jobs();

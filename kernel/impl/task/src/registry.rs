@@ -26,9 +26,10 @@
 //! `TaskId` отклоняются без обращения к директории.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use attachable_slab_allocator::{SlabBox, SlabCache, locks::SpinLock};
+use carbon::local::Carry;
 use intrusive_collections::{LinkedListLink, RBTreeLink};
 use slotmap::{Key, SlotMap};
 use ksync::Mutex;
@@ -228,7 +229,35 @@ pub struct TaskRegistry<A: Arch> {
     /// владельца слота. Директорный лок для доставки не нужен.
     badges: Vec<Mutex<usize>>,
     max_tasks: usize,
+    /// What the scheduler keeps of a task that is in no queue.
+    sched: Vec<SchedCell>,
+    cpus: Vec<CpuCell>,
 }
+
+/// The scheduler's state of a sleeping or moving task ([`Carry`]), by
+/// registry slot. Only the task's home CPU writes and reads it, under
+/// its queue lock; the mailbox hands it over with the task. Atomics keep
+/// a late reader harmless: the id tells it the cell is not its task's.
+struct SchedCell {
+    id: AtomicU64,
+    lag_ns: AtomicI64,
+    deadline: AtomicI64,
+    left: AtomicI64,
+    at: AtomicI64,
+    burst_ns: AtomicI64,
+}
+
+/// What the CPUs tell each other about one of them: a cache line each.
+#[repr(align(64))]
+struct CpuCell {
+    /// The weight of its busy tasks, waiting ones included.
+    load: AtomicU32,
+    /// A task in its queue has a new priority.
+    new_prio: AtomicBool,
+}
+
+/// The load of a CPU that has not come up: nobody gives it work.
+const LOAD_OFFLINE: u32 = u32::MAX;
 
 impl<A: Arch> TaskRegistry<A> {
     pub fn new(cpu_count: usize, max_tasks: usize) -> Self {
@@ -248,13 +277,28 @@ impl<A: Arch> TaskRegistry<A> {
             shadow: (0..max_tasks + 1).map(|_| AtomicU64::new(0)).collect(),
             badges: (0..max_tasks + 1).map(|_| Mutex::new(0)).collect(),
             max_tasks,
+            sched: (0..max_tasks + 1)
+                .map(|_| SchedCell {
+                    id: AtomicU64::new(0),
+                    lag_ns: AtomicI64::new(0),
+                    deadline: AtomicI64::new(0),
+                    left: AtomicI64::new(0),
+                    at: AtomicI64::new(0),
+                    burst_ns: AtomicI64::new(0),
+                })
+                .collect(),
+            cpus: (0..cpu_count)
+                .map(|_| CpuCell { load: AtomicU32::new(LOAD_OFFLINE), new_prio: AtomicBool::new(false) })
+                .collect(),
         }
     }
 
     /// Публикация теневого слова из записи (Release: читатели слова
     /// видят тело записи, согласованное с этим состоянием).
     fn publish(&self, rec: &TaskRecord<A>) {
-        self.shadow[slot_of(rec.id)].store(
+        let word = &self.shadow[slot_of(rec.id)];
+        let (state, _, prio, version) = unpack_word(word.load(Ordering::Relaxed));
+        word.store(
             pack_word(
                 state_code(&rec.task.state),
                 rec.home,
@@ -263,6 +307,23 @@ impl<A: Arch> TaskRegistry<A> {
             ),
             Ordering::Release,
         );
+        // Its queue holds it by the old one: here, so that no path that
+        // changes a priority can forget to say so.
+        if matches!(state, SH_READY | SH_RUNNING)
+            && version == version_of(rec.id)
+            && prio != rec.prio.min(MAX_SHADOW_PRIO)
+            && let Some(cpu) = self.cpus.get(rec.home.as_u32() as usize)
+        {
+            cpu.new_prio.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether a task in the queue of `cpu` has got a new priority since
+    /// the last call: the shadow has it already.
+    pub fn take_new_prio(&self, cpu: CpuId) -> bool {
+        self.cpus.get(cpu.as_u32() as usize).is_some_and(|cell| {
+            cell.new_prio.load(Ordering::Relaxed) && cell.new_prio.swap(false, Ordering::Acquire)
+        })
     }
 
     /// Зарегистрировать задачу на данном CPU. Запись живёт в slab'е:
@@ -508,6 +569,49 @@ impl<A: Arch> TaskRegistry<A> {
         self.publish(rec);
 
         Ok(())
+    }
+
+    /// Keeps `carry` for the task until [`Self::load_sched`]. Home CPU only.
+    pub fn save_sched(&self, id: TaskId, carry: Carry) {
+        let Some(cell) = self.sched.get(slot_of(id)) else { return };
+        cell.lag_ns.store(carry.lag_ns, Ordering::Relaxed);
+        cell.deadline.store(carry.deadline, Ordering::Relaxed);
+        cell.left.store(carry.left, Ordering::Relaxed);
+        cell.at.store(carry.at, Ordering::Relaxed);
+        cell.burst_ns.store(carry.burst_ns, Ordering::Relaxed);
+        cell.id.store(id.data().as_ffi(), Ordering::Release);
+    }
+
+    /// What was kept for the task; nothing yet for a new one.
+    pub fn load_sched(&self, id: TaskId) -> Carry {
+        match self.sched.get(slot_of(id)) {
+            Some(cell) if cell.id.load(Ordering::Acquire) == id.data().as_ffi() => Carry {
+                lag_ns: cell.lag_ns.load(Ordering::Relaxed),
+                deadline: cell.deadline.load(Ordering::Relaxed),
+                left: cell.left.load(Ordering::Relaxed),
+                at: cell.at.load(Ordering::Relaxed),
+                burst_ns: cell.burst_ns.load(Ordering::Relaxed),
+            },
+            _ => Carry::default(),
+        }
+    }
+
+    /// Publishes the weight of the busy tasks of a CPU.
+    pub fn set_load(&self, cpu: CpuId, load: u32) {
+        if let Some(cell) = self.cpus.get(cpu.as_u32() as usize) {
+            cell.load.store(load.min(LOAD_OFFLINE - 1), Ordering::Relaxed);
+        }
+    }
+
+    /// The CPU with the least to run, `me` left out, and that weight.
+    /// Among equals the next one after `me`: each CPU has its turn.
+    pub fn least_loaded(&self, me: CpuId) -> Option<(CpuId, u32)> {
+        let (me, all) = (me.as_u32() as usize, self.cpus.len());
+        (me + 1..me + all)
+            .map(|cpu| cpu % all)
+            .map(|cpu| (CpuId::new(cpu as u32), self.cpus[cpu].load.load(Ordering::Relaxed)))
+            .filter(|&(_, load)| load != LOAD_OFFLINE)
+            .min_by_key(|&(_, load)| load)
     }
 
     /// Снимок всех живых задач (шаг 24, TASK_GROUP_KILL): (id, владелец,

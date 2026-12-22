@@ -192,7 +192,7 @@ x86-64, инструкция `syscall`:
 2. Стек: кадр из пула, отображённый в AS.
 3. `TASK_CTX_REGS(ctx, kind, entry, stack, arg0, arg1)` — `entry` выровнен на 16, `stack` ≠ 0, аргументы приходят в `rdi`/`rsi`.
 4. TLS: блок по шаблону `ROLE_TLS`, затем `TASK_TLS(ctx, kind, tp)`.
-5. `TASK_START(ctx, kind)` (право `SCHED`) ставит поток в очередь того ядра, где контекст создан.
+5. `TASK_START(ctx, kind)` (право `SCHED`) запускает поток. Вызвать можно с любого CPU.
 
 Новый процесс — `AS_CREATE`, `TASK_CREATE(as)` и дальше то же самое плюс отображение образа и транш. Готовый загрузчик — `libnomad::loader`, им пользуются init, srv-exec и srv-dev. Сам процесс себе процессы обычно не создаёт: это работа srv-exec.
 

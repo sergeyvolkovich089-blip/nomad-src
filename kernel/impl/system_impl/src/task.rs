@@ -28,7 +28,7 @@
 //! 4. `TASK_TLS(ctx, kind, tls_va)`: привязка TLS-vmap — трансляцией
 //!    сверяется, что адрес жив в AS владельца, база сегмента (x86-64:
 //!    FS) пишется в кадр контекста и поле TCB.
-//! 5. `TASK_START(ctx, kind)`: `Init → Ready` через `enqueue_wake`;
+//! 5. `TASK_START(ctx, kind)`: `Init → Ready` на CPU вызывающего;
 //!    без регистров — отказ `TASK_NO_REGS`.
 //!
 //! Смерть контекста — существующие пути (TASK_EXIT/фолт-контракт): kill
@@ -74,7 +74,7 @@ use alloc::vec::Vec;
 
 use task_manager::notification::NotificationTable;
 use task_manager::ready_queue::EnqueueError;
-use task_manager::registry::{RegistryError, MAX_SHADOW_PRIO, SH_INIT};
+use task_manager::registry::{RegistryError, MAX_SHADOW_PRIO};
 use task_manager::ReadyQueueOps;
 
 use crate::abi::CapKind;
@@ -376,11 +376,12 @@ impl<'a, A: Arch> Syscall<'a, A> {
 
     /// `TASK_START(ctx_handle, ctx_kind)` — право `SCHED`.
     ///
-    /// `Init → Ready` + постановка в ready-очередь СВОЕГО ядра (home):
-    /// контекст приписан ядру, где его создали, — очередь у точки входа
-    /// одна, и чужое ядро получает честный `REG_NOT_OWNER`. Без
-    /// настроенных регистров — `TASK_NO_REGS` (ядро не парсит ELF:
-    /// вход обязан быть сообщён до старта).
+    /// `Init → Ready` + постановка в ready-очередь CPU вызывающего, где
+    /// бы контекст ни создали: между двумя сисколлами создателя могли
+    /// перенести на другой CPU, и `pthread_create` изредка получал
+    /// `REG_NOT_OWNER` (2026-12-22). Без настроенных регистров —
+    /// `TASK_NO_REGS` (ядро не парсит ELF: вход обязан быть сообщён до
+    /// старта).
     pub fn task_start(
         &self,
         ctx: &SyscallCtx<'a>,
@@ -390,54 +391,32 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let object_id = self.resolve_cap_object::<TaskKObj>(ctx, args[0], kind, Rights::SCHED)?;
         let tid = unpack_task_id(object_id).ok_or(SysError::BadCapHandle(args[0]))?;
-        // Состояние и home — по теневому слову (публикация под локом
-        // реестра, чтение lock-free). Init покидается только home-ядром
-        // (enqueue/exit — owner-путь), мы на home — гонки нет.
-        let Some(info) = self.reg.shadow(tid) else {
-            return Err(SysError::Registry(RegistryError::Unknown(tid)));
-        };
-        if info.state != SH_INIT {
-            return Err(SysError::Task(TaskError::NotInit));
-        }
-        if info.home != ctx.cpu {
-            return Err(SysError::Registry(RegistryError::NotOwner {
-                home: Some(info.home),
-            }));
-        }
-        // Регистры обязаны быть настроены: без входа первый dispatch
-        // ушёл бы в юзер по rip=0 (Entry-заглушка). Проверка под локом
-        // реестра; не-Init здесь — параллельный старт/смерть (отказ
-        // NotInit, как у enqueue ниже — состояние между проверками
-        // могли легально поменять только мы сами на home).
-        let (mut is_init, mut has_regs) = (false, false);
-        let mut pending = false;
+        // Контекст, который ещё не исполнялся, не стоит ни в чьей очереди:
+        // проверки, новый дом и переход — под одним локом реестра, и из
+        // двух одновременных стартов проходит один.
+        let mut verdict = Ok(());
         self.reg
             .update_task(tid, |rec| {
-                is_init = matches!(rec.task.state, TaskState::Init);
-                has_regs = rec.task.user_stack.as_usize() != 0;
-                pending = rec.task.kill_pending;
+                let task = &mut rec.task;
+                verdict = if !matches!(task.state, TaskState::Init) {
+                    Err(TaskError::NotInit)
+                } else if task.kill_pending {
+                    // Шаг 24: приговорённую задачу не запускают — казнь
+                    // уже назначена (TASK_KILL/TASK_GROUP_KILL).
+                    Err(TaskError::KillPending)
+                } else if task.user_stack.as_usize() == 0 {
+                    // Без входа первый dispatch ушёл бы в юзер по rip=0.
+                    Err(TaskError::NoRegs)
+                } else {
+                    task.transition_init_to_ready();
+                    rec.home = ctx.cpu;
+                    Ok(())
+                };
             })
             .map_err(SysError::Registry)?;
-        if !is_init {
-            return Err(SysError::Task(TaskError::NotInit));
-        }
-        if pending {
-            // Шаг 24: приговорённую задачу не запускают — казнь
-            // уже назначена (TASK_KILL/TASK_GROUP_KILL).
-            return Err(SysError::Task(TaskError::KillPending));
-        }
-        if !has_regs {
-            return Err(SysError::Task(TaskError::NoRegs));
-        }
-        // Легализация Init → Ready под локом реестра + постановка в
-        // очередь (готовые движки принимают Init/Blocked/Ready; сюда
-        // контекст приходит Init — сверка выше).
-        queue
-            .enqueue_wake(self.reg, ctx.cpu, tid)
-            .map_err(|e| match e {
-                EnqueueError::Registry(e) => SysError::Registry(e),
-                EnqueueError::BadState => SysError::Task(TaskError::NotInit),
-            })?;
+        verdict.map_err(SysError::Task)?;
+        // Отказ — задачу убили сразу после старта.
+        let _ = queue.enqueue_wake(self.reg, ctx.cpu, tid);
         Ok(0)
     }
 
@@ -920,8 +899,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
     ///
     /// Меняет БАЗОВЫЙ приоритет (бустнутая PI-задача сохраняет
     /// эффективный до unboost). Home-ядро задачи — перестановка ключей
-    /// куч сразу (`RunQueue::reprio`); чужое — запись и тень, ключи
-    /// переставит ближайший requeue (честная асинхронность, см. abi).
+    /// куч сразу (`RunQueue::reprio`); чужое увидит новый приоритет на
+    /// своём ближайшем тике (`TaskRegistry::take_new_prio`).
     pub fn task_set_prio(
         &self,
         ctx: &SyscallCtx<'a>,
@@ -1007,7 +986,7 @@ mod tests {
     use system_types::capability::{KernelObjectIndex, Rights, TypeRights};
     use system_types::task::{cap_handle_type, CapId};
     use system_types::tcb::TcbTable;
-    use task_manager::registry::{SH_READY, SH_RUNNING};
+    use task_manager::registry::{SH_INIT, SH_READY, SH_RUNNING};
 
     /// Вход и стек, как их передал бы загрузчик юзерспейса (ELF ядро не
     /// парсит — адрес входа сообщается TASK_CTX_REGS).
@@ -1602,6 +1581,19 @@ mod tests {
         assert_eq!(popped.id, tid);
         assert_eq!(popped.proc, c.pid, "контекст — задача процесса-программы");
         assert_eq!(c.env.reg.shadow(tid).unwrap().state, SH_RUNNING);
+    }
+
+    /// Создателя могли перенести на другой CPU между TASK_CTX_CREATE и
+    /// TASK_START: программа этого не видит и отказа получить не должна.
+    #[test]
+    fn task_start_works_from_another_cpu() {
+        let c = setup();
+        let (handle, tid) = configured_ctx(&c);
+        let elsewhere = crate::mock::cpu(c.env.me.as_u32() + 1);
+        c.env.reg.update_task(tid, |rec| rec.home = elsewhere).unwrap();
+        ok(&c, abi::SYS_TASK_START, [handle, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let popped = c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap();
+        assert_eq!(popped.id, tid);
     }
 
     #[test]

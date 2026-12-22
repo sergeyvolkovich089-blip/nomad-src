@@ -139,11 +139,10 @@ where
         }
         if let WakeOutcome::Awoke { home } = reg.try_wake(task) {
             reg.post_badge(task, TIMEOUT_BADGE);
-            let q = crate::boot::queue_of(home);
-            let _ = q.lock().enqueue_task(reg, home, task);
-            if home != cpu {
-                // разбудить home-ядро (IPI вектора WAKE)
-                let _ = arch_x86::irq::wake_ipi(&[1u64 << home.as_u32()]);
+            if home == cpu {
+                let _ = crate::boot::queue_of(cpu).lock().enqueue_task(reg, cpu, task);
+            } else {
+                nt.defer_wake(reg, task, home);
             }
         }
     }

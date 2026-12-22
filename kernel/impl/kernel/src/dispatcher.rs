@@ -20,7 +20,8 @@
 //! * Вся per-CPU динамика (текущая задача, DYING, idle-контекст) живёт
 //!   в GS-блоке [`arch_x86::percpu`]; номер CPU — `percpu::current_cpu()`.
 //! * Каждому CPU — свой `RunQueue` (общие арена+L1 кластера carbon);
-//!   выбор идёт только из своей очереди (steal — внутри carbon).
+//!   выбор идёт только из своей очереди; ждущую задачу чужой CPU отдаёт
+//!   сам ([`share_out`]).
 //! * TSS.rsp0 = kernel-стек выбранной задачи (обновляется в
 //!   [`dispatch_preamble`]); idle-континуация — idle-стек CPU. Прерывание
 //!   из user кладёт кадр на стек задачи, из ядра — на текущий стек.
@@ -33,8 +34,8 @@
 //! трогает только ассемблер; И3 CR3 до switch_to (только при выборе
 //! задачи; прямой путь Returned — CR3 не трогаем); И4 бейдж через
 //! with_task_mut ДО switch_to, Task.wake_result не читаем; И9 (п.9,
-//! шаг 10) put_prev ЖИВ: таймер-IRQ вытесняет по строго лучшему
-//! кандидату ([`maybe_preempt`]); И12 ровно один current на CPU.
+//! шаг 10) put_prev ЖИВ: таймер-IRQ вытесняет по решению очереди
+//! ([`maybe_preempt`]); И12 ровно один current на CPU.
 //! И11 (шаг 11): XSAVE-кадр юзера — РЕАЛИЗОВАН: ядро без SSE (таргет
 //! x86_64-unknown-none) не трогает XMM на всём пути юзер→ядро→юзер,
 //! поэтому кадр переключается ровно в трёх точках: выгрузка уходящей
@@ -503,12 +504,12 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
         // Полигон 2026-12-06: сдающая задача — Running, не Blocked: без
         // возврата в очередь (как у maybe_preempt) выбор её не видит и
         // она теряется навсегда — её никто не разбудит (authrem после
-        // первого POLL→YIELD не исполнялся ни разу). put_prev:
-        // Running → Ready; если лучше никого нет, выбор вернёт нас же
-        // (ветка `next == ctx` в dispatch_until_switch).
+        // первого POLL→YIELD не исполнялся ни разу). yield_prev:
+        // Running → Ready, очередь уступлена; если уступать некому, выбор
+        // вернёт нас же (ветка `next == ctx` в dispatch_until_switch).
         let requeued = match current_task() {
             Some((tid, _)) => queue_lock()
-                .put_prev(REGISTRY.get().unwrap(), cpu, tid)
+                .yield_prev(REGISTRY.get().unwrap(), cpu, tid)
                 .is_ok(),
             None => false,
         };
@@ -890,7 +891,9 @@ unsafe fn dispatch_until_switch(cpu: CpuId, ctx: *mut Context) {
     }
 }
 
-/// drain_wakes + pop_task под одним локом очереди (порядок И1).
+/// drain_wakes + pop_task под одним локом очереди (порядок И1). The
+/// tasks left waiting go to idle CPUs: whoever woke them has just left
+/// this one.
 fn pick_with_wakes(
     reg: &task_manager::registry::TaskRegistry<arch_x86::X86_64>,
     nt: &task_manager::notification::NotificationTable<arch_x86::X86_64>,
@@ -898,7 +901,18 @@ fn pick_with_wakes(
     q: &mut task_manager::carbon_bridge::RunQueue,
 ) -> Option<Popped> {
     nt.drain_wakes(reg, cpu, q);
-    q.pop_task(reg, cpu)
+    let p = q.pop_task(reg, cpu);
+    if p.is_some() {
+        share_out(q, cpu, i64::MIN);
+    }
+    p
+}
+
+/// Gives the tasks waiting on this CPU to others (`RunQueue::spread`),
+/// through the mailbox and the wake-IPI of their new home.
+fn share_out(q: &mut task_manager::carbon_bridge::RunQueue, cpu: CpuId, since: i64) {
+    let (reg, nt) = (REGISTRY.get().unwrap(), NOTIFICATIONS.get().unwrap());
+    q.spread(reg, cpu, crate::boot::idle_cpus(cpu), since, |id, to| nt.defer_wake(reg, id, to));
 }
 
 /// Преамбула выбора: И4 (бейдж в кадр), И1 (слоты), CURRENT, И3 (CR3) —
@@ -1108,7 +1122,7 @@ unsafe extern "sysv64" fn idle_loop_reentry() -> ! {
 ///
 /// Тело цикла исполняется под cli (полигон 2026-12-02, шаг-15 LAPIC):
 /// pick берёт лок СВОЕЙ очереди, kill/wake — локи реестра; при IF=1
-/// таймер-IRQ этого же CPU (tick_ns → тот же лок очереди) наступал на
+/// таймер-IRQ этого же CPU (tick → тот же лок очереди) наступал на
 /// занятый лок и навсегда засыпал в cmpxchg-спине с IF=0 — все 4 CPU
 /// разом (классическое IRQ-само-дедлок на ksync::Mutex). Единственная
 /// точка ожидания прерывания — hlt (sti рядом с ним).
@@ -1147,13 +1161,7 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
         // Ушедшая в idle задача: её отрезок закрыт.
         account_switch(ci, None);
 
-        let steal_held;
-        let popped = {
-            let mut q = queue_lock();
-            let p = pick_with_wakes(reg, nt, cpu, &mut q);
-            steal_held = q.take_steal_held();
-            p
-        };
+        let popped = pick_with_wakes(reg, nt, cpu, &mut queue_lock());
 
         if let Some(p) = popped {
             crate::boot::tick_resume(cpu);
@@ -1161,12 +1169,6 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
             // SAFETY: idle-контекст и next — этого CPU.
             unsafe { (*idle_ctx()).switch_to(&mut *next) };
             // Свитч «вернулся» = кто-то ушёл в idle: новый круг выбора.
-            continue;
-        }
-        if steal_held {
-            // Готовая задача есть, её CPU вот-вот сойдёт с её стека.
-            arch_x86::tlb::quiesce();
-            core::hint::spin_loop();
             continue;
         }
         // Idle-континуация наследует RFLAGS без IF: включаем явно —
@@ -1231,41 +1233,29 @@ pub unsafe fn idle_from_dead() -> ! {
 
 // ---------- Вытеснение из таймер-IRQ (п.9) ----------
 
-/// Порог решения: вытеснять, если в очереди есть кандидат со СТРОГО
-/// лучшим (меньшим) эффективным приоритетом. Fair-задачи с равным
-/// приоритетом не вытесняют друг друга — перебалансировка у carbon на
-/// блокировках/пробуждениях; приоритетное вытеснение обслуживает
-/// срочные (Sys/Srt) полосы и wake-прилёты с лучшим классом.
-fn should_preempt(best: Option<usize>, cur: usize) -> bool {
-    best.is_some_and(|b| b < cur)
-}
-
-/// A wake in IRQ context (wake-IPI, a device interrupt) made a task
-/// strictly better than the running one ready on this CPU: fire the
-/// timer now, and its handler preempts through the full frame
+/// After wakes in IRQ context (wake-IPI, a device interrupt): the woken
+/// tasks go to idle CPUs, and if one of those left should run here now,
+/// the timer fires and its handler preempts through the full frame
 /// (2026-12-09). The woken task used to wait for the next tick — up to
 /// 1 ms for an audio or input thread behind a busy fair task. `q` is
-/// this CPU's queue, held by the caller.
-pub fn preempt_soon_if_better(q: &mut task_manager::carbon_bridge::RunQueue) {
-    let Some((tid, _)) = current_task() else {
+/// this CPU's queue, held by the caller; `came` — the interrupt's time.
+pub fn after_wakes(q: &mut task_manager::carbon_bridge::RunQueue, came: i64) {
+    if current_task().is_none() {
         return; // idle: the idle loop picks right after the IRQ
-    };
-    let reg = REGISTRY.get().unwrap();
-    let Some(cur) = reg.shadow(tid).map(|s| s.prio) else {
-        return;
-    };
-    if should_preempt(q.best_priority(reg, current_cpu()), cur) {
+    }
+    share_out(q, current_cpu(), came);
+    if q.must_yield(REGISTRY.get().unwrap()) {
         crate::boot::timer_fire_now();
     }
 }
 
 /// Preempt at syscall return (2026-12-09): the syscall's wake readied,
-/// on this CPU, a task strictly better than the caller (the queue's
-/// resched hint). Same decision as the timer path ([`should_preempt`]
-/// on carbon's next pick), but switched right here — the syscall frame
-/// is a plain kernel continuation, so no timer round trip and no IRQ
-/// frame: put_prev + the dispatcher, as TASK_YIELD does. The caller
-/// resumes with its own result: see [`seal_syscall_frame`].
+/// on this CPU, a task that runs before the caller (the queue's resched
+/// hint). The queue decides as it does at a tick, but the switch is right
+/// here — the syscall frame is a plain kernel continuation, so no timer
+/// round trip and no IRQ frame: put_prev + the dispatcher, as TASK_YIELD
+/// does. The caller resumes with its own result: see
+/// [`seal_syscall_frame`].
 ///
 /// # Safety
 /// ctx — the current task's context on this CPU (И8/И12), IF=0.
@@ -1274,22 +1264,11 @@ unsafe fn preempt_at_syscall_exit(cpu: CpuId, ctx: *mut Context) {
         return;
     };
     let reg = REGISTRY.get().unwrap();
-    let Some(cur) = reg.shadow(tid).map(|s| s.prio) else {
-        return;
-    };
-    let requeued = {
+    {
         let mut q = queue_lock();
-        // The hint said a strictly better task woke here. A peek that
-        // finds no ready task met an entry it cannot judge (a live task
-        // not of this issue): the pick below settles it, and picks us
-        // again if nobody is better. Before, such an entry hid the woken
-        // task until the next tick (c-smoke TASK_START, ~1 boot in 40,
-        // 2026-12-18).
-        let best = q.best_priority(reg, cpu);
-        (best.is_none() || should_preempt(best, cur)) && q.put_prev(reg, cpu, tid).is_ok()
-    };
-    if !requeued {
-        return;
+        if !q.must_yield(reg) || q.put_prev(reg, cpu, tid).is_err() {
+            return;
+        }
     }
     // SAFETY: ctx is ours (see the contract); the switch does not come
     // back here — the sealed frame carries the result.
@@ -1299,71 +1278,42 @@ unsafe fn preempt_at_syscall_exit(cpu: CpuId, ctx: *mut Context) {
     }
 }
 
-/// Вытеснение текущей задачи из таймер-IRQ (п.9).
+/// The end of the timer interrupt (п.9): the safe points of the running
+/// task, the waiting ones to other CPUs, and the switch, if the queue
+/// says so (`RunQueue::must_yield`). The caller has done the rest of the
+/// tick and sent the EOI: a switch does not come back here. `came` — when
+/// the interrupt came: a task it woke may go to an idle CPU at once.
 ///
-/// Вызывается таймер-замыканием ПОСЛЕ обычной работы тика (списание
-/// бюджетов, будильники, перевзвод) — EOI замыкание уже сделало.
-/// Сценарий: тик пережал ключи, в кучах появился кандидат строго лучше
-/// текущей; юзерский кадр — полный (стаб `timer_preempt_stub`).
+/// It returns if the task goes on (the stub unwinds the frame).
+/// Otherwise (И9 — CPU покидают не только Blocked):
 ///
-/// Решение и переключение (И9 с этого момента жив — CPU покидают не
-/// только Blocked):
-///
-/// 1. `best_priority` (peek-кандидат минус наша выдача) против prio
-///    текущей — хуже или равен: вернуть `false`, стаб разворачивает
-///    кадр и юзер продолжает с прерванной инструкции (прозрачно).
-/// 2. `put_prev` (Running→Ready, выдача погашена) + выбор
-///    `pick_with_wakes` под тем же локом очереди.
-///    Выбрали НАС ЖЕ (лучше никого не оказалось) — состояние снова
-///    Running, возвращаемся — прозрачный путь.
-/// 3. Кадр копируется в `Task.ctx` (все 16 GPR + rip/rsp/rflags;
+/// 1. `put_prev` (Running → Ready) and the pick under one queue lock.
+///    Picked ourselves — the task goes on.
+/// 2. Кадр копируется в `Task.ctx` (все 16 GPR + rip/rsp/rflags;
 ///    rcx/r11 — юзерские, у IRQ-входа они не затёрты ABI syscall),
-///    `frame_tag = 1` — маршрут возобновления iretq-эпилога.
-///    `post_badge(rax)`: диспетчерская преамбула при повторном выборе
-///    пишет бейдж в `user_rax` — это же значение и есть сохранённый
-///    юзерский rax, потерь нет (ячейка Running пуста по построению:
-///    wake-бейджи туда не попадают).
-/// 4. `dispatch_preamble(next)` (слоты/CR3/rsp0) и `switch_to`:
-///    возврата из свитча в ЭТОЙ кадр нет — задача возобновится
+///    `frame_tag = 1` — маршрут возобновления iretq-эпилога. rax едет
+///    только через ctx: бейдж-ячейка — OR-аккумулятор слов пробуждения,
+///    и прогон rax через неё смешивал его с чужим словом (2026-12-05).
+/// 3. `dispatch_preamble(next)` (слоты/CR3/rsp0) и `switch_to`:
+///    возврата из свитча в ЭТОТ кадр нет — задача возобновится
 ///    `resume_stub` → iretq-эпилогом при следующем выборе.
 ///
-/// НЕ вытесняются: кадры kernel-CS (ядро под IF=0 — до сюда не доходит,
-/// кроме idle-hlt без текущей задачи) и задачи без слотов (idle).
-/// XMM не трогаем (И11): ядро без SSE не портит регистры юзера — кадр
-/// выгрузится в преамбуле следующего выбора ([`dispatch_preamble`]).
+/// Вытесняется любой юзерский кадр: ядро исполняется под IF=0, и таймер
+/// из ядра приходит лишь в idle-hlt. The CPU itself wrote the frame's CS;
+/// the user's rip and rsp may be anything — a thread that set rsp to 0
+/// was neither preempted nor killed (2026-12-22). XMM не трогаем (И11):
+/// ядро без SSE не портит регистры юзера — кадр выгрузит преамбула
+/// выбранной ([`dispatch_preamble`]).
 ///
 /// # Safety
 /// Стаб передал валидный кадр; мы в IRQ этого CPU с IF=0; слоты
 /// текущей задачи живы (или её нет — тогда ранний выход).
-#[must_use = "п.9: true = свитч ушёл, стабу разворачиваться не надо"]
-pub unsafe fn maybe_preempt(frame: &mut PreemptFrame) -> bool {
-    // Вытеснять можно только юзерский кадр: ядро исполняется под IF=0,
-    // таймер из ядра приходит лишь в idle-hlt (текущей задачи нет).
+pub unsafe fn maybe_preempt(frame: &mut PreemptFrame, came: i64) {
     if frame.cs & 3 != 3 {
-        return false;
-    }
-    // Полигон 2026-12-05 (защита в глубину): кадр, ЗАЯВЛЯЮЩИЙ себя
-    // юзерским, обязан нести канонические юзерские rip/rsp (ниже
-    // 2^47, rsp ненулевой). Для ЯДЕРНОГО кадра (CPL0→CPL0: CPU без
-    // SS/RSP) поля за rflags читают мусор со стека — если какой-то
-    // путь вновь пропустит такой кадр мимо cs-гарда (окно загрузки
-    // регистров эпилогов), здесь миспарс превращается в отказ с
-    // трассой, а не в полусборный «пользовательский» кадр в Task.ctx
-    // (симптом 2026-12-05: задача с нуля с arg0=0). Легитимный юзер
-    // всегда ниже 2^47 — HHDM ядра начинается с 0xffff8000...
-    if frame.rip >= (1u64 << 47)
-        || frame.rsp >= (1u64 << 47)
-        || frame.rsp == 0
-        || frame.rip == 0
-    {
-        crate::boot::trace(&alloc::format!(
-            "preempt: не-юзерский кадр отвергнут (cs={:#x} rip={:#x} rsp={:#x})",
-            frame.cs, frame.rip, frame.rsp
-        ));
-        return false;
+        return;
     }
     let Some((tid, pid)) = current_task() else {
-        return false;
+        return;
     };
     let cpu = current_cpu();
     let reg = REGISTRY.get().unwrap();
@@ -1371,9 +1321,8 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame) -> bool {
 
     // ---------- Шаг 24: безопасные точки таймера ----------
     // Тик — безопасная точка текущей задачи: приговор (kill_pending) и
-    // отзыв (recall_pending) исполняются здесь независимо от приоритета
-    // (should_preempt ниже — нет: high-prio busy-loop без сисколлов
-    // всё равно тикает).
+    // отзыв (recall_pending) исполняются здесь независимо от того,
+    // уступит ли она CPU: цикл без сисколлов всё равно тикает.
     let (mut kill_me, mut recall_me, mut kick_ready) = (false, false, false);
     let _ = reg.with_task_mut(cpu, tid, |rec| {
         kill_me = rec.task.kill_pending;
@@ -1413,143 +1362,62 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame) -> bool {
         }
     }
 
-    // 1. Решение: строго лучший кандидат (peek, минус наша выдача).
-    let cur_prio = reg.shadow(tid).map(|s| s.prio);
-    let Some(cur_prio) = cur_prio else {
-        return false; // записи нет (гонка с kill) — не трогаем
-    };
-    let need = {
+    // 1. Решение и выбор под одним локом очереди.
+    let next = {
         let mut q = queue_lock();
         // Пробуждение, встретившее лок очереди, осталось в mailbox этого
         // CPU: без дренажа оно ждёт следующего выбора (аудит 2026-12-19).
         nt.drain_wakes(reg, cpu, &mut q);
-        let best = q.best_priority(reg, cpu);
-        // Strictly better, or an equal one whose fair turn has come.
-        should_preempt(best, cur_prio) || (best.is_some_and(|b| b <= cur_prio) && q.turn_over())
-    };
-    if !need {
-        return false;
-    }
-
-    // 2. Перестановка + выбор под одним локом очереди.
-    let popped = {
-        let mut q = queue_lock();
-        if q.put_prev(reg, cpu, tid).is_err() {
-            // Состояние изменилось под нами (kill/PI) — юзер продолжится
-            // прозрачным путём, запись останется Running.
-            return false;
+        share_out(&mut q, cpu, came);
+        // put_prev refuses a task condemned since the check above: it
+        // stays Running, and the next tick kills it.
+        if !q.must_yield(reg) || q.put_prev(reg, cpu, tid).is_err() {
+            return;
         }
-        let p = pick_with_wakes(reg, nt, cpu, &mut q);
-        match p {
-            // Лучше никого не оказалось: pop легализовал НАС обратно
-            // (Ready→Running, выдача восстановлена) — прозрачный путь.
-            Some(Popped { id, .. }) if id == tid => return false,
-            // Пусто при Ready-записи в кучах невозможно (выбор видит
-            // нашу задачу); страховка: запись в куче устарела и будет
-            // снята следующим pop — система самовосстанавливается.
-            None => {
-                crate::boot::trace("preempt: пустой выбор при Ready-записи — пропуск");
-                return false;
-            }
-            Some(p) => p,
-        }
+        pick_with_wakes(reg, nt, cpu, &mut q)
     };
-
-    // 3. Кадр → Task.ctx + бейдж = юзерский rax (п.9, И4-совместимо).
-    let cur_ctx = syscall::current_ctx();
-    if cur_ctx.is_null() {
-        // Слоты исчезли между решением и записью — кадр не сохранить,
-        // задача Running без нас: прозрачный путь (стаб развернёт).
-        return false;
+    if next.is_some_and(|p| p.id == tid) {
+        return;
     }
-    let saved = {
-        let mut saved = false;
-        let _ = reg.with_task_mut(cpu, tid, |rec| {
-            let c = &mut rec.task.ctx;
-            // Полигон 2026-12-05 (детектор гибридных кадров): если
-            // rip кадра совпадает с rip записи (та же точка), а rdi
-            // РАСХОДИТСЯ — IRQ-кадр собран из ДРУГОЙ execution-контекста
-            // (симптом: свежая задача вытеснена «на входе» с нулями
-            // при реальных аргументах в записи → resume с arg0=0 →
-            // exit(1) драйверов).
-            if c.user_rip == frame.rip && c.user_rdi != frame.rdi {
-                crate::boot::trace(&alloc::format!(
-                    // Полигон 2026-12-06: расширенный дамп — разводка
-                    // «нулевых кадров». Сигнатуры: (а) донат-перезапуск
-                    // на точку входа — frame rbp/r12 несут СТАРЫЕ
-                    // юзерские значения (callee-saved пережили
-                    // set_user_regs), rdi=badge (Owned-кап = 0);
-                    // (б) свежая задача/чужой контекст — rbp/r12 нули
-                    // или ядровые адреса. Плюс tag записи и её r14.
-                    "preempt: РАСХОЖДЕНИЕ кадр/запись (cpu{}): ctx rdi={:#x} vs frame rdi={:#x} rsi={:#x}/{:#x} rip={:#x} | frame rbp={:#x} r12={:#x} r14={:#x} r15={:#x} rbx={:#x} | ctx tag={} rsp={:#x} r14={:#x}",
-                    cpu.as_u32(),
-                    c.user_rdi,
-                    frame.rdi,
-                    c.user_rsi,
-                    frame.rsi,
-                    frame.rip,
-                    frame.rbp,
-                    frame.r12,
-                    frame.r14,
-                    frame.r15,
-                    frame.rbx,
-                    c.frame_tag,
-                    c.user_rsp,
-                    c.user_r14
-                ));
-            }
-            c.user_rax = frame.rax;
-            c.user_rcx = frame.rcx;
-            c.user_rdx = frame.rdx;
-            c.user_rsi = frame.rsi;
-            c.user_rdi = frame.rdi;
-            c.user_r8 = frame.r8;
-            c.user_r9 = frame.r9;
-            c.user_r10 = frame.r10;
-            c.user_r11 = frame.r11;
-            c.user_rbx = frame.rbx;
-            c.user_rbp = frame.rbp;
-            c.user_r12 = frame.r12;
-            c.user_r13 = frame.r13;
-            c.user_r14 = frame.r14;
-            c.user_r15 = frame.r15;
-            c.user_rip = frame.rip;
-            c.user_rsp = frame.rsp;
-            c.user_rflags = frame.rflags;
-            // fs_base не трогаем: это TLS задачи (MSR на момент
-            // прерывания равен её же значению — оно и в ctx).
-            c.frame_tag = 1; // маршрут iretq при возобновлении
-            saved = true;
-        });
-        saved
-    };
-    if !saved {
-        // Запись умерла между решением и записью — кадр не сохранить.
-        // Задача Running в реестре, но её больше нет: пусть о ней
-        // позаботится idle-путь (запись в куче будет снята как устаревшая).
-        crate::boot::trace("preempt: запись исчезла до сохранения кадра");
-        return false;
-    }
-    // Полигон 2026-12-05: post_badge(rax) УДАЛЁН. Бейдж-ячейка —
-    // OR-аккумулятор слов пробуждения; прогон rax через неё (ради
-    // обратной записи в user_rax преамбулой) был гонкой: чужой wake
-    // мог OR-нуть своё слово (post_badge не проверяет состояние
-    // задачи) — преамбула писала гибрид в ЖИВОЙ rax вытесненной
-    // задачи (srv-net: hash id → 7 → паника VarWindow::find). rax
-    // теперь едет ТОЛЬКО через ctx.user_rax (сохранён выше) —
-    // преамбула tag=1 кадров не трогает, iretq-эпилог восстановит.
 
+    // 2. Кадр → Task.ctx. Запись жива и наша: пока мы на её стеке
+    // (`on_cpu`), её не казнят и не перенесут на другой CPU.
+    let ctx = syscall::current_ctx();
+    let saved = reg.with_task_mut(cpu, tid, |rec| {
+        let c = &mut rec.task.ctx;
+        c.user_rax = frame.rax;
+        c.user_rcx = frame.rcx;
+        c.user_rdx = frame.rdx;
+        c.user_rsi = frame.rsi;
+        c.user_rdi = frame.rdi;
+        c.user_r8 = frame.r8;
+        c.user_r9 = frame.r9;
+        c.user_r10 = frame.r10;
+        c.user_r11 = frame.r11;
+        c.user_rbx = frame.rbx;
+        c.user_rbp = frame.rbp;
+        c.user_r12 = frame.r12;
+        c.user_r13 = frame.r13;
+        c.user_r14 = frame.r14;
+        c.user_r15 = frame.r15;
+        c.user_rip = frame.rip;
+        c.user_rsp = frame.rsp;
+        c.user_rflags = frame.rflags;
+        // fs_base не трогаем: это TLS задачи (MSR на момент
+        // прерывания равен её же значению — оно и в ctx).
+        c.frame_tag = 1; // маршрут iretq при возобновлении
+    });
+    if let Err(e) = saved {
+        fatal_err("PANIC: preempt: no record of the running task: ", &e);
+    }
     ktrace!(
         // Полигон 2026-12-05 (разводка «перезапись кадра»): rip/rdi/rsp
-        // СОХРАНЁННОГО кадра — если тут уже мусор (rdi=0 при юзерском
-        // cs) — кадр собран в окне загрузки; если честный, а повторный
-        // dispatch видит нули — запись затирают между сохранением и
-        // выбором (SMP-гонка по записи реестра).
-        "core: preempt cpu{} tid={:?} -> tid={:?} (prio {cur_prio} → {}) [saved rip={:#x} rdi={:#x} rsi={:#x} rdx={:#x} rsp={:#x} r14={:#x}]",
+        // СОХРАНЁННОГО кадра — мусор здесь собран до вытеснения, мусор
+        // только в повторном dispatch — запись затёрли между ними.
+        "core: preempt cpu{} tid={:?} -> {:?} [saved rip={:#x} rdi={:#x} rsi={:#x} rdx={:#x} rsp={:#x} r14={:#x}]",
         cpu.as_u32(),
         tid,
-        popped.id,
-        popped.prio,
+        next.map(|p| (p.id, p.prio)),
         frame.rip,
         frame.rdi,
         frame.rsi,
@@ -1558,15 +1426,27 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame) -> bool {
         frame.r14
     );
 
-    // 4. Преамбула следующей + свитч из IRQ (возврата сюда нет).
-    let next = dispatch_preamble(cpu, popped);
-    // SAFETY: cur_ctx — живая slab-запись вытесненной задачи (сло́ты
-    // преамбула уже переставила на следующую, но память записи валидна);
-    // next — кадр выбранной. switch_to сохранит callee/rsp текущей в ЕЁ
-    // ctx и прыгнет в следующую; возобновление вытесненной — resume_stub
-    // по frame_tag=1 (iretq-эпилог, полный кадр).
-    unsafe {
-        (*cur_ctx).switch_to(&mut *next);
+    // 3. Свитч из IRQ (возврата сюда нет).
+    if let Some(p) = next {
+        let next = dispatch_preamble(cpu, p);
+        // SAFETY: ctx — живая slab-запись вытесненной задачи (сло́ты
+        // преамбула уже переставила на следующую, но память записи
+        // валидна); next — кадр выбранной. switch_to сохранит callee/rsp
+        // текущей в ЕЁ ctx и прыгнет в следующую; возобновление
+        // вытесненной — resume_stub по frame_tag=1 (iretq-эпилог).
+        unsafe { (*ctx).switch_to(&mut *next) };
+    } else {
+        // Condemned between put_prev and the pick, and nobody else waits:
+        // the killer waits for this stack. Returning to the user, the task
+        // would run on while its record is READY.
+        // SAFETY: ctx and the idle context are this CPU's, IF=0; the
+        // order is that of `dispatch_until_switch`.
+        unsafe {
+            arch_x86::fpu::switch_out(&mut *ctx);
+            syscall::clear_current();
+            set_current_task(None);
+            switch_to_idle(ctx, cpu);
+        }
     }
     unreachable!("п.9: свитч вытеснения не возвращается")
 }

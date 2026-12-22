@@ -51,15 +51,13 @@ pub mod off {
     pub const CURRENT_TASK: usize = 48;
     /// `dying_task`.
     pub const DYING_TASK: usize = 64;
-    /// `last_tsc` (тиков на момент последнего таймер-IRQ).
-    pub const LAST_TSC: usize = 80;
     /// `next_tick_tsc` (TSC границы очередного тика).
-    pub const NEXT_TICK_TSC: usize = 88;
+    pub const NEXT_TICK_TSC: usize = 80;
     /// `lapic_bus_hz`.
-    pub const LAPIC_BUS_HZ: usize = 96;
+    pub const LAPIC_BUS_HZ: usize = 88;
     /// `pending_stack` (п.10: отложенный возврат kernel-стека).
     /// Naked-код поле НЕ читает (конец блока, не в контракте gs:).
-    pub const PENDING_STACK: usize = 104;
+    pub const PENDING_STACK: usize = 96;
 }
 
 /// Per-CPU данные ядра. Поля, которых касается naked-код, — первые и
@@ -83,8 +81,6 @@ pub struct PerCpu {
     pub current_task: UnsafeCell<u128>,
     /// Отложенный kill (фолт-жертва) этого CPU.
     pub dying_task: UnsafeCell<u128>,
-    /// TSC последнего обработанного таймер-IRQ (тик-дельты).
-    pub last_tsc: UnsafeCell<u64>,
     /// TSC-граница следующего периодического тика.
     pub next_tick_tsc: UnsafeCell<u64>,
     /// Частота шины LAPIC-таймера ЭТОГО CPU (калибровка per-CPU).
@@ -174,7 +170,6 @@ pub fn init(cpu: usize) -> &'static PerCpu {
         idle_ctx: UnsafeCell::new(0),
         current_task: UnsafeCell::new(0),
         dying_task: UnsafeCell::new(0),
-        last_tsc: UnsafeCell::new(0),
         next_tick_tsc: UnsafeCell::new(0),
         lapic_bus_hz: UnsafeCell::new(0),
         pending_stack: UnsafeCell::new(0),

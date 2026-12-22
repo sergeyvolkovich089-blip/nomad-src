@@ -47,6 +47,25 @@ impl<K: Copy + Ord + Default, const N: usize> Heap<K, N> {
         }
     }
 
+    /// The minimum with `skip` left out.
+    #[inline]
+    pub fn peek_except(&self, skip: crate::Tid) -> Option<(K, crate::Tid)> {
+        let top = self.peek()?;
+        if top.1 != skip {
+            return Some(top);
+        }
+        // The next one is a child of the root.
+        let below = &self.item[1..self.len.min(3)];
+        below.iter().copied().min_by_key(|e| e.0)
+    }
+
+    /// Changes every key by `f`, which must keep their order.
+    pub fn shift(&mut self, f: impl Fn(K) -> K) {
+        for e in &mut self.item[..self.len] {
+            e.0 = f(e.0);
+        }
+    }
+
     #[inline]
     pub fn contains(&self, id: crate::Tid) -> bool {
         self.pos[id as usize] != crate::NONE
