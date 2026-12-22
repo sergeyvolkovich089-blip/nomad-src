@@ -77,9 +77,14 @@ def run_qemu(args, build_dir, machine):
         "-serial", "chardev:com1",
         "-chardev", f"file,id=pci,path={qemu_path(logs / 'pci-serial.log')}",
         "-device", "pci-serial,chardev=pci",
-        "-device", ("amd-iommu,dma-remap=on,intremap=on" + (",xtsup=on" if args.x2apic else "")) if args.amd_iommu else ("intel-iommu,eim=on" if args.x2apic else "intel-iommu"),
-        "-nic", "none",
     ]
+    if args.amd_iommu:
+        # Its PCI function gets a slot of its own: QEMU would put it in 03.0, the NIC's.
+        command += ["-device", "AMDVI-PCI,id=amdvi,addr=0a.0", "-device",
+                    "amd-iommu,pci-id=amdvi,dma-remap=on,intremap=on" + (",xtsup=on" if args.x2apic else "")]
+    else:
+        command += ["-device", "intel-iommu,eim=on" if args.x2apic else "intel-iommu"]
+    command += ["-nic", "none"]
     # NOMAD_QEMU_TRACE="amdvi_ir*": QEMU trace events (to stderr).
     if os.environ.get("NOMAD_QEMU_TRACE"):
         command += ["-trace", os.environ["NOMAD_QEMU_TRACE"]]
