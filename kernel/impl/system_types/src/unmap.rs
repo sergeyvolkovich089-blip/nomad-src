@@ -371,6 +371,20 @@ impl UnmapRegistry {
         done
     }
 
+    /// Drops the one record that starts at exactly `(space, va)`; returns
+    /// the orphan if this was the range's last mapping. For mappings that
+    /// are only ever removed whole (a device's DMA mapping): asks for no
+    /// memory.
+    pub fn forget_site(&self, space: usize, va: usize) -> Option<Orphan> {
+        let mut spaces = self.space_shard(space).lock();
+        let bucket = spaces.get_mut(&space)?;
+        let rec = bucket.remove(&va)?;
+        if bucket.is_empty() {
+            spaces.remove(&space);
+        }
+        self.index_remove(rec.frame, space, va, true)
+    }
+
     /// Ронять все записи данного AS (teardown kill-каскадом).
     ///
     /// Идемпотентен: повтор для уже очищенного пространства — no-op.
@@ -589,6 +603,23 @@ mod tests {
             "коллизия (AS, va) замещается последней записью"
         );
         assert_eq!(reg.total(), 1);
+    }
+
+    /// One site out of several: the orphan comes with the last of them.
+    #[test]
+    fn forget_site_settles_the_last_mapping() {
+        let reg = UnmapRegistry::new();
+        reg.record_with(FRAME, SPACE, 0x1000, 0x2000, Rights::READ, true);
+        reg.record_with(FRAME, SPACE2, 0x1000, 0x2000, Rights::READ, true);
+        reg.record_with(OTHER, SPACE, 0x3000, 0x1000, Rights::READ, true);
+        let orphan = Orphan { frame: FRAME, group: Some(7), pages: Some(2) };
+        assert!(reg.sweep(FRAME, Keep::All, orphan).orphaned);
+        assert_eq!(reg.forget_site(SPACE, 0x2000), None, "only a record's own start names it");
+        assert_eq!(reg.forget_site(SPACE, 0x1000), None);
+        assert_eq!(reg.forget_site(SPACE, 0x1000), None, "gone already");
+        assert_eq!(reg.forget_site(SPACE2, 0x1000), Some(orphan));
+        assert_eq!(reg.forget_site(SPACE, 0x3000), None, "its owner lives");
+        assert_eq!((reg.total(), reg.spaces()), (0, 0));
     }
 
     #[test]

@@ -1044,7 +1044,8 @@ static inline int64_t nomad_dma_attach_bits(nomad_cap_t device, uint64_t kind,
 }
 
 /** `DMA_MAP(device, OWNED, frame, OWNED, rights) -> map_handle`:
- *  IOVA из арены устройства, отображение кадра в домен. */
+ *  IOVA из арены устройства, отображение кадра в домен. Адрес выровнен
+ *  на степень двойки не меньше длины диапазона. */
 static inline int64_t nomad_dma_map(nomad_cap_t device, nomad_cap_t frame,
                                    uint64_t rights)
 {
@@ -1084,7 +1085,8 @@ static inline int64_t nomad_msi_alloc(nomad_cap_t device,
 /** `MSI_FREE(irq, kind)` (право WRITE; шаг 25): гасит IRTE, снимает
  *  привязку, возвращает линию в пул. Таблицу устройства раз маскирует
  *  драйвер сам; кап линии и ссылки на неё гаснут (линия может уйти
- *  другому драйверу). */
+ *  другому драйверу). То же делают nomad_cap_destroy_owned и
+ *  nomad_cap_revoke капа линии. */
 static inline int64_t nomad_msi_free(nomad_cap_t irq,
                                      enum nomad_cap_kind kind)
 {

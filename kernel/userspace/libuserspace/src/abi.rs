@@ -126,7 +126,8 @@ pub const SYS_FUTEX_WAKE: usize = 56;
 /// Выделить MSI-X вектор устройства:
 /// `MSI_ALLOC(device_handle, device_kind, cpu) -> (msi_address, msi_data)`.
 pub const SYS_MSI_ALLOC: usize = 57;
-/// Освободить MSI-X вектор: `MSI_FREE(irq_handle, irq_kind)`.
+/// Освободить MSI-X вектор: `MSI_FREE(irq_handle, irq_kind)`; то же
+/// делают `CAP_DESTROY_OWNED` и `CAP_REVOKE` капа линии.
 pub const SYS_MSI_FREE: usize = 58;
 /// Перенаправить линию на CPU: `IRQ_AFFINITY(irq_handle, irq_kind, cpu)`.
 pub const SYS_IRQ_AFFINITY: usize = 59;

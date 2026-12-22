@@ -565,7 +565,9 @@ fn release_dead_anon<P: Arch>(gone: &mut system_types::task::Process<P>) -> usiz
 /// revoked (no new mappings), every mapping still recorded keeps its
 /// range alive as an orphan ([`system_types::unmap::Keep::All`]).
 /// Releases unpinned ranges one at a time, after the owner's AS teardown.
-/// A range a device still DMAs into stays allocated (the old behaviour).
+/// A range another driver's device still DMAs into is an orphan too: the
+/// mapping is recorded beside the ordinary ones, and `DMA_UNMAP`, or that
+/// driver's death, returns the frames.
 fn retire_dead_frames<P: Arch>(
     gone: &system_types::task::Process<P>,
     procs: &system_types::process_table::ProcessTable<P>,
@@ -575,12 +577,8 @@ fn retire_dead_frames<P: Arch>(
     let (Some(unmap), Some(frames)) = (crate::boot::UNMAP.get(), crate::boot::FRAMES.get()) else {
         return;
     };
-    let dma = crate::boot::DMA.get();
     let group = gone.group();
     for oid in gone.owned_object_ids_iter::<FrameRangeKObj>() {
-        if dma.is_some_and(|d| d.mappings.maps_frame(oid)) {
-            continue;
-        }
         let _ = revoke_refs_of_dead_owner(procs, FrameRangeKObj::OBJID, oid);
         let pages = frames.range_info(oid).map(|(_, p, _)| p as u64);
         let orphan = Orphan { frame: oid, group, pages };
@@ -629,7 +627,8 @@ fn release_orphans(orphans: &[system_types::unmap::Orphan]) {
 /// dropped (also those a REF holder made) — and its own mappings into
 /// other devices are unmapped with their IOTLB flush. Runs before
 /// `retire_dead_frames`: a frame goes back to a pool only once no device can
-/// reach it (what others still map stays pinned by `maps_frame`).
+/// reach it (what others still map keeps it as an orphan). Frames of
+/// clients that died earlier go back here, with their last mapping.
 /// References to the dead mappings are not swept: their records are
 /// gone, and a generation-checked id never resolves to a new one.
 fn retire_dead_dma<A: Arch, P: Arch>(
@@ -639,7 +638,7 @@ fn retire_dead_dma<A: Arch, P: Arch>(
     nt: &NotificationTable<A>,
 ) {
     use system_types::kobject::{DeviceKObj, IRQKObj};
-    let Some(dma) = crate::boot::DMA.get() else {
+    let (Some(dma), Some(unmap)) = (crate::boot::DMA.get(), crate::boot::UNMAP.get()) else {
         return;
     };
     for oid in gone.owned_object_ids_iter::<DeviceKObj>() {
@@ -649,13 +648,22 @@ fn retire_dead_dma<A: Arch, P: Arch>(
     // снимается, чужие ссылки гаснут (аудит 2026-12-19: раньше линии
     // утекали — все 96 домена).
     while let Some(line) = dma.msi.take_owner_line(owner) {
-        let _ = dma.bridge.free_msi(line);
-        nt.unbind_irq(line);
-        dma.msi.free(line);
-        let oid = NotificationTable::<A>::irq_object_id(line);
-        let _ = revoke_refs_of_dead_owner(procs, IRQKObj::OBJID, oid);
+        let cleared = dma.retire_line(line, || {
+            // References first: a holder's `IRQ_BIND` in flight ends
+            // before they are gone, and the unbinding takes it back.
+            let _ = revoke_refs_of_dead_owner(procs, IRQKObj::OBJID, dma.msi.object_id(line));
+            nt.unbind_irq(line);
+        });
+        if cleared.is_err() {
+            crate::boot::trace_args(format_args!(
+                "kill: {owner:?} — IOMMU не погасил линию {}: она изъята из пула",
+                line.as_u32()
+            ));
+        }
     }
-    let dead = dma.retire_dead_owner(owner, gone);
+    let dead = dma.retire_dead_owner(unmap, owner, gone, &mut |orphan| {
+        release_orphans(core::slice::from_ref(&orphan));
+    });
     if dead == system_impl::dma::DeadDma::default() {
         return;
     }

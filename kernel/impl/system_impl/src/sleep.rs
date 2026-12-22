@@ -34,11 +34,12 @@ use system_types::userptr::{Read as UserRead, UserSlice};
 use task_manager::notification::{NotificationTable, WaitOutcome};
 
 use crate::abi::{self, CapKind, WAKE_CROSS_CORE, WAKE_WOKE};
-use crate::cap::resolve_in_process;
 use crate::dispatch::{HandlerOutcome, Syscall, SyscallCtx};
 use crate::syserr::{code, SysError};
 
 /// Обратное к `NotificationTable::irq_object_id`: id объекта -> линия IRQ.
+/// Поколение MSI-линии ([`crate::dma::MsiLines::object_id`]) отбрасывается:
+/// живой кап всегда называет текущую выдачу.
 ///
 /// Живёт здесь, а не в `impl/task`, потому что нужен только сисколл-слою.
 /// Когда та же обратимость понадобится IRQ-диспетчеру, перенести в
@@ -47,11 +48,7 @@ pub(crate) fn irq_from_object_id(object_id: usize) -> Option<IrqId> {
     if decode_object_type(object_id) != IRQKObj::OBJID {
         return None;
     }
-    let index = decode_object_index(object_id);
-    if index > u32::MAX as usize {
-        return None;
-    }
-    Some(IrqId::new(index as u32))
+    Some(IrqId::new(system_types::gen_slots::slot_of(decode_object_index(object_id)) as u32))
 }
 
 impl<'a, A: Arch> Syscall<'a, A> {
@@ -155,10 +152,30 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(out)
     }
 
+    /// Resolves an interrupt line's cap and holds the line's object lock
+    /// with the cap still naming it. An MSI line goes to another driver
+    /// once its caps are gone (`MSI_FREE`, the owner's death): an
+    /// operation on the line either ends before that or finds no cap.
+    pub(crate) fn lock_irq(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        handle: usize,
+        kind: CapKind,
+        need: Rights,
+    ) -> Result<(IrqId, usize, system_types::objlock::ObjectGuard<'static>), SysError> {
+        loop {
+            let object = self.resolve_cap_object::<IRQKObj>(ctx, handle, kind, need)?;
+            let guard = crate::cap::OBJECT_LOCKS.lock(object);
+            if self.resolve_cap_object::<IRQKObj>(ctx, handle, kind, need)? == object {
+                let irq = irq_from_object_id(object).ok_or(SysError::BadCapHandle(handle))?;
+                return Ok((irq, object, guard));
+            }
+        }
+    }
+
     /// `IRQ_BIND(irq_handle, irq_kind, sync_handle, sync_kind, badge)`.
     ///
-    /// Оба капа принадлежат одному процессу, поэтому резолвятся под ОДНИМ
-    /// локом ячейки. Право `WRITE` на линии — это право управления ею в
+    /// Право `WRITE` на линии — это право управления ею в
     /// `IRQKObj::RIGHTS`; право `WAIT` на хендле нужно, чтобы привязать линию
     /// мог только тот, кто вправе на нём спать.
     pub fn irq_bind(
@@ -170,19 +187,13 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let sync_kind = CapKind::from_arg(args[3]).ok_or(SysError::BadArgument)?;
         // Цель — IPC-канал (2026-12-11): линия кладёт в него сообщение
         // `(irq, badge)`; нужно право отправки (`WRITE`) на канале.
+        let (irq, _, _line) = self.lock_irq(ctx, args[0], irq_kind, Rights::WRITE)?;
         if system_types::task::cap_handle_type(args[2]) == system_types::kobject::ChannelKObj::OBJID {
-            let irq_object = self.resolve_cap_object::<IRQKObj>(ctx, args[0], irq_kind, Rights::WRITE)?;
-            let irq = irq_from_object_id(irq_object).ok_or(SysError::BadCapHandle(args[0]))?;
             let channel = self.resolve_channel_for_irq(ctx, args[2], sync_kind)?;
             self.nt.bind_irq_channel(irq, channel, args[4], || self.irq_mode(irq, args[5]))?;
             return Ok(0);
         }
-        let (irq_object, sync_object) = self.procs.with_process_ref(ctx.proc, |p| {
-            let irq = resolve_in_process::<A, IRQKObj>(p, args[0], irq_kind, Rights::WRITE)?;
-            let sync = resolve_in_process::<A, SyncKObj>(p, args[2], sync_kind, Rights::WAIT)?;
-            Ok::<_, SysError>((irq, sync))
-        })??;
-        let irq = irq_from_object_id(irq_object).ok_or(SysError::BadCapHandle(args[0]))?;
+        let sync_object = self.resolve_cap_object::<SyncKObj>(ctx, args[2], sync_kind, Rights::WAIT)?;
         let qid = NotificationTable::<A>::qid_from_sync_cap(sync_object)
             .ok_or(SysError::BadCapHandle(args[2]))?;
         self.nt.bind_irq(irq, qid, args[4], || self.irq_mode(irq, args[5]))?;
@@ -217,9 +228,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         args: &[usize; 6],
     ) -> Result<usize, SysError> {
         let irq_kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
-        let irq_object =
-            self.resolve_cap_object::<IRQKObj>(ctx, args[0], irq_kind, Rights::WRITE)?;
-        let irq = irq_from_object_id(irq_object).ok_or(SysError::BadCapHandle(args[0]))?;
+        let (irq, _, _line) = self.lock_irq(ctx, args[0], irq_kind, Rights::WRITE)?;
         self.nt.unbind_irq(irq);
         Ok(0)
     }
@@ -371,8 +380,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         args: &[usize; 6],
     ) -> Result<usize, SysError> {
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
-        let irq_object = self.resolve_cap_object::<IRQKObj>(ctx, args[0], kind, Rights::WRITE)?;
-        let irq = irq_from_object_id(irq_object).ok_or(SysError::BadCapHandle(args[0]))?;
+        let (irq, _, _line) = self.lock_irq(ctx, args[0], kind, Rights::WRITE)?;
         let cpu = CpuId::new(args[2] as u32);
         if irq.is_msi() {
             // MSI: перезапись IRTE бэкенда (мост переводит логический

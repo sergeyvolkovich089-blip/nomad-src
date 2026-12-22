@@ -59,7 +59,7 @@ pub enum IommuError {
     AlreadyAttached,
     /// Устройство не привязано к домену.
     NotAttached,
-    /// Трансляция для устройства недоступна (только bypass).
+    /// Трансляция для устройства недоступна.
     NotSupported,
     AlreadyMapped,
     NotMapped,
@@ -68,6 +68,10 @@ pub enum IommuError {
     UnsupportedSize,
     InvalidLength,
     OutOfRegion,
+    /// The IOMMU did not confirm an invalidation in time: the device may
+    /// still use the old translation, or already use the new one. The
+    /// memory stays taken until the device is detached.
+    NotFlushed,
 }
 
 /// Домен трансляции IOMMU — аналог `VirtualMemory` для DMA: собственное
@@ -115,8 +119,14 @@ pub trait IommuBackend: Send + Sync {
     /// Находится ли устройство за этим IOMMU.
     fn manages(&self, dev: DeviceId) -> bool;
 
-    /// Создать пустой домен трансляции.
-    fn new_domain(&self) -> Result<Box<dyn IommuDomain + Send>, IommuError>;
+    /// Создать пустой домен трансляции для устройства `dev`: таблицы и
+    /// идентификатор домена принадлежат блоку IOMMU, за которым оно стоит.
+    fn new_domain(&self, dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError>;
+
+    /// Take back a domain no device is attached to and whose cached
+    /// translations are gone (`detach` + a flush of the whole domain):
+    /// its table pages go to their allocator, its id to later domains.
+    fn retire_domain(&self, domain: Box<dyn IommuDomain + Send>);
 
     /// Привязать устройство к домену: программирование контекста и
     /// инвалидация кэшей IOMMU. `&mut` даёт реализации право привести
@@ -127,19 +137,22 @@ pub trait IommuBackend: Send + Sync {
     /// не привяжут снова.
     fn detach(&self, dev: DeviceId) -> Result<(), IommuError>;
 
-    /// Режим пропуска трансляции (identity mapping) — для устройств
-    /// с багами DMA и на этапе приведения ядра. `false` возвращает
-    /// устройство в заблокированное состояние, как после `detach`.
-    fn set_bypass(&self, dev: DeviceId, bypass: bool) -> Result<(), IommuError>;
-
     /// Окно шинных адресов, из которого DMA-менеджер ядра выделяет
-    /// IOVA для доменов этого бэкенда: (база, размер байт).
+    /// IOVA для домена устройства: (база, размер байт).
     ///
-    /// По умолчанию — 47 бит над страницей 0: нулевой шинный адрес не
+    /// По умолчанию — 47 бит без страницы 0: нулевой шинный адрес не
     /// выдаётся («пустой» маркер для драйверов, как null-указатель),
     /// младшие адреса уходят первыми — 32-битные устройства получают
     /// досягаемые диапазоны, пока арена молода.
-    fn iova_window(&self) -> (DmaAddress, usize) {
-        (DmaAddress::new(0x1000), 1 << 47)
+    fn iova_window(&self, _dev: DeviceId) -> (DmaAddress, usize) {
+        (DmaAddress::new(0x1000), (1 << 47) - 0x1000)
+    }
+
+    /// Bus addresses this IOMMU does not translate: `(base, length)`.
+    /// DMA to them never reaches a domain's tables (on x86 a write to
+    /// `0xFEEx_xxxx` is an interrupt message), so no mapping may be
+    /// given such an address.
+    fn untranslated(&self) -> &'static [(u64, u64)] {
+        &[]
     }
 }

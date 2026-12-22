@@ -49,10 +49,11 @@ use intel_iommu::regs::{self, Cap, Ecap, Gcmd, Gsts};
 use system_types::traits::iommu::{
     DeviceId, DmaAddress, DmaFlags, IommuBackend, IommuDomain, IommuError,
 };
-use system_types::traits::irq::{CpuId, IrqId};
+use system_types::traits::irq::{CpuId, IrqId, MSI_IRQ_COUNT};
 use system_types::traits::msix::{MsiController, MsiError, MsiMessage};
-use system_types::traits::vm::{PageSize, PhysicalAddress, SystemPageAllocator};
+use system_types::traits::vm::{MapError, PageSize, PhysicalAddress, SystemPageAllocator};
 
+use crate::iommu_tables::{DomainIds, ENTRY_ADDR, HwPages, free_tree};
 use crate::state::HhdmView;
 
 // ---------- MMIO ----------
@@ -122,10 +123,17 @@ impl fmt::Display for VtdError {
     }
 }
 
+impl From<MapError> for VtdError {
+    fn from(_: MapError) -> Self {
+        Self::OutOfMemory
+    }
+}
+
 impl From<VtdError> for IommuError {
     fn from(e: VtdError) -> Self {
         match e {
             VtdError::OutOfMemory => IommuError::OutOfMemory,
+            VtdError::Timeout => IommuError::NotFlushed,
             _ => IommuError::NotSupported,
         }
     }
@@ -142,53 +150,14 @@ const IR_ORDER: u8 = 13;
 /// DID 0 зарезервирован («не привязан»); счёт с 1.
 const DID_NONE: u16 = 0;
 
-/// Выделенные физически-непрерывные страницы: таблицы VT-d.
-///
-/// Кадры у аллокатора не выкупаются: таблицы живут от boot до
-/// выключения, возврата нет (образец учёта/возврата для shutdown-пути —
-/// `X86Vm::teardown` шага 11; shutdown-теardown VT-d — вне рамок:
-/// путь выключения в ядре не реализован).
-struct HwPages {
-    phys: u64,
-    ptr: *mut u8,
-    /// Держатель владения: число страниц (для аудита длины).
-    #[allow(dead_code)]
-    pages: usize,
-}
-
-// Доступ к сырым указателям дисциплинирован локом владельца-юнита.
-unsafe impl Send for HwPages {}
-unsafe impl Sync for HwPages {}
-
-impl HwPages {
-    /// Выделить `pages` обнулённых физически непрерывных страниц.
-    fn alloc_zeroed(
-        pages: usize,
-        alloc: &dyn SystemPageAllocator,
-        hhdm: HhdmView,
-    ) -> Result<Self, VtdError> {
-        debug_assert!(pages > 0 && pages.is_power_of_two());
-        let order = pages.trailing_zeros() as usize;
-        let phys = alloc
-            .alloc_range(order)
-            .map_err(|_| VtdError::OutOfMemory)?
-            .as_usize() as u64;
-        let ptr = unsafe { hhdm.ptr(phys as usize) };
-        unsafe { ptr::write_bytes(ptr, 0, pages * 4096) };
-        Ok(Self { phys, ptr, pages })
-    }
-}
-
 // ---------- Юнит ----------
 
-/// Один юнит VT-d (DRHD): MMIO-регистры + root/QI/IR-таблицы.
-/// Один юнит VT-d (DRHD): MMIO-регистры + root/QI/IR-таблицы.
-///
-/// Сырые указатели (таблицы, статус-слово) трогает только владелец под
-/// локом `Vtd::units` — Send/Sync ручные.
+// Сырые указатели (таблицы, статус-слово) трогает только владелец под
+// локом `Vtd::units` — Send/Sync ручные.
 unsafe impl Send for VtdUnit {}
 unsafe impl Sync for VtdUnit {}
 
+/// Один юнит VT-d (DRHD): MMIO-регистры + root/QI/IR-таблицы.
 pub struct VtdUnit {
     /// Физадрес MMIO-блока регистров.
     pub reg_base: u64,
@@ -211,8 +180,10 @@ pub struct VtdUnit {
     status_word_phys: u64,
     /// Статус-слово wait-дескриптора: HHDM-указатель (для поллинга).
     status_word_ptr: *mut u32,
-    /// Счётчик выданных DID.
-    next_did: u16,
+    /// Число, которое запишет туда последний wait-дескриптор.
+    wait_seq: u32,
+    /// Живые домены юнита и их DID.
+    ids: DomainIds,
     /// CAP (декодирован).
     pub cap: Cap,
     /// ECAP (декодирован).
@@ -223,11 +194,6 @@ pub struct VtdUnit {
 }
 
 impl VtdUnit {
-    /// Магия статус-слова: значение, которое QEMU пишет по завершении
-    /// wait-дескриптора (любое ненулевое; выбрано не-нулевым и не
-    /// совпадающим с мусором свежей страницы — страница обнулена).
-    const STATUS_MAGIC: u32 = 0x5A5A_0001;
-
     /// Регистры юнита: читать/писать 32/64.
     fn r32(&self, off: u64) -> u32 {
         unsafe { self.mmio.read32(self.reg_base, off) }
@@ -307,7 +273,8 @@ impl VtdUnit {
             qi_entries,
             status_word_phys,
             status_word_ptr,
-            next_did: 1,
+            wait_seq: 0,
+            ids: DomainIds::new(cap.domain_ids()),
             cap,
             ecap,
             alloc,
@@ -385,23 +352,33 @@ impl VtdUnit {
     /// QEMU записывает `status_data` по `status_addr` по завершении
     /// обработки — поллим это слово; IQH не гоняем (аппаратная голова
     /// может идти с задержкой, статус-запись — архитектурный сигнал).
+    ///
+    /// У каждого ожидания своё число: ответ прошлого, опоздавший после
+    /// таймаута, не сойдёт за ответ этого. Пока на прошлое не ответили,
+    /// новое не ставится — кольцо замершей очереди не переполнится.
     fn qi_sync(&mut self, d: QiDesc) -> Result<(), VtdError> {
+        if !self.answered() {
+            return Err(VtdError::Timeout);
+        }
+        self.wait_seq = self.wait_seq.wrapping_add(1);
         self.qi_submit(d);
         self.qi_submit(QiDesc::Wait(QiWait::status_write(
             self.status_word_phys,
-            Self::STATUS_MAGIC,
+            self.wait_seq,
         )));
-        // Ждём статус-слово от железа.
         for _ in 0..1_000_000u32 {
-            let v = unsafe { ptr::read_volatile(self.status_word_ptr as *const u32) };
-            if v == Self::STATUS_MAGIC {
-                // Сброс для следующего раунда.
-                unsafe { ptr::write_volatile(self.status_word_ptr as *mut u32, 0) };
+            if self.answered() {
                 return Ok(());
             }
             core::hint::spin_loop();
         }
         Err(VtdError::Timeout)
+    }
+
+    /// Последний wait-дескриптор исполнен.
+    fn answered(&self) -> bool {
+        // SAFETY: слово в странице юнита, пишет его железо.
+        unsafe { ptr::read_volatile(self.status_word_ptr) == self.wait_seq }
     }
 
     /// Инвалидация контекст-кэша (после записей в context entries).
@@ -498,43 +475,19 @@ impl VtdUnit {
         self.inval_context_cache()
     }
 
-    /// Перевод устройства в pass-through (bypass).
-    fn set_pass_through(&mut self, dev: DeviceId) -> Result<(), VtdError> {
-        let bdf = dev.as_u32();
-        let bus = (bdf >> 8) as usize;
-        let devfn = (bdf & 0xFF) as usize;
-        let root_entries =
-            unsafe { core::slice::from_raw_parts_mut(self.root.ptr as *mut RootEntry, 256) };
-        let re = &mut root_entries[bus];
-        if !re.present() {
-            let ct = HwPages::alloc_zeroed(1, self.alloc, self.hhdm)?;
-            *re = RootEntry::new(ct.phys);
-        }
-        let ct = unsafe {
-            core::slice::from_raw_parts_mut(
-                self.hhdm.ptr(re.context_table() as usize) as *mut ContextEntry,
-                256,
-            )
-        };
-        ct[devfn] = ContextEntry::new()
-            .with_present(true)
-            .with_translation_type(TransType::PassThrough);
-        self.inval_context_cache()
-    }
-
-    /// Выделить DID (монотонный счёт; переполнение = отказ).
-    fn alloc_did(&mut self) -> Result<u16, VtdError> {
-        let d = self.next_did;
-        if (d as u32) >= self.cap.domain_ids() {
+    /// Новый пустой домен: SS-PML4 + DID.
+    fn new_domain(&mut self) -> Result<VtdDomain, VtdError> {
+        let sspt = HwPages::alloc_zeroed(1, self.alloc, self.hhdm)?;
+        if self.ids.insert(sspt.phys).is_none() {
+            let _ = self.alloc.free_range(PhysicalAddress::new(sspt.phys as usize), 0);
             return Err(VtdError::OutOfMemory);
         }
-        self.next_did += 1;
-        Ok(d)
-    }
-
-    /// Выделить обнулённую SS-PML4 домена.
-    fn alloc_sspt(&self) -> Result<HwPages, VtdError> {
-        HwPages::alloc_zeroed(1, self.alloc, self.hhdm)
+        Ok(VtdDomain {
+            ssptptr: sspt.phys,
+            hhdm: self.hhdm,
+            alloc: self.alloc,
+            mgaw_bits: self.mgaw_bits(),
+        })
     }
 
     /// MGAW юнита: предел IOVA (диагностика/проверки).
@@ -566,13 +519,7 @@ impl VtdUnit {
         source_id: u16,
         svt: SourceValidationType,
         sq: SourceQualifier,
-    ) -> MsiRemapMsg {
-        let entries = unsafe {
-            core::slice::from_raw_parts_mut(
-                self.ir.ptr as *mut Irte,
-                1usize << (IR_ORDER + 1),
-            )
-        };
+    ) -> Result<MsiRemapMsg, VtdError> {
         let irte = Irte::new_remapped()
             .with_present(true)
             .with_destination_mode_logical(false)
@@ -584,75 +531,53 @@ impl VtdUnit {
             .with_source_id(source_id)
             .with_source_qualifier(sq)
             .with_source_validation(svt);
-        entries[handle as usize] = irte;
-        let _ = self.inval_iec();
-        MsiRemapMsg::remapped(handle)
+        // Источник (старшее слово) — до бита P; вектор и адресат лежат
+        // вместе с P в младшем: смена маршрута не бывает половинчатой.
+        let slot = self.irte_slot(handle);
+        let [low, high] = irte.words();
+        unsafe {
+            ptr::write_volatile(slot.add(1), high);
+            ptr::write_volatile(slot, low);
+        }
+        self.inval_iec()?;
+        Ok(MsiRemapMsg::remapped(handle))
     }
 
-    /// Прочитать IRTE (диагностика тестов).
-    fn read_irte(&self, handle: u16) -> Option<[u64; 2]> {
-        let entries = unsafe {
-            core::slice::from_raw_parts(self.ir.ptr as *const Irte, 1usize << (IR_ORDER + 1))
-        };
-        entries.get(handle as usize).map(|e| e.words())
+    /// Запись IR-таблицы: два слова по 64 бита.
+    fn irte_slot(&self, handle: u16) -> *mut u64 {
+        // SAFETY: хендлы выдаёт `IrteBook` в пределах таблицы.
+        unsafe { (self.ir.ptr as *mut u64).add(handle as usize * 2) }
     }
 
-    /// Погасить IRTE (шаг 12: освобождение по линии): not-present-запись
-    /// (`Irte::new_remapped()` без `with_present` — все биты нули) +
-    /// IEC-инвалидация, чтобы железо забыло кэш записи. Возвращает прежние
-    /// слова — диагностика «что гасили».
-    fn clear_irte(&mut self, handle: u16) -> [u64; 2] {
-        let entries = unsafe {
-            core::slice::from_raw_parts_mut(
-                self.ir.ptr as *mut Irte,
-                1usize << (IR_ORDER + 1),
-            )
-        };
-        let old = entries[handle as usize].words();
-        entries[handle as usize] = Irte::new_remapped(); // present = 0
-        let _ = self.inval_iec();
-        old
+    /// Погасить IRTE (шаг 12: освобождение по линии): запись без бита P +
+    /// IEC-инвалидация, чтобы железо её забыло. Отказ — линия может ещё
+    /// прийти, хендл нельзя выдавать снова.
+    fn clear_irte(&mut self, handle: u16) -> Result<(), VtdError> {
+        let slot = self.irte_slot(handle);
+        unsafe {
+            ptr::write_volatile(slot, 0);
+            ptr::write_volatile(slot.add(1), 0);
+        }
+        self.inval_iec()
     }
 }
 
 // ---------- Домен ----------
 
-/// Домен трансляции VT-d: SS-PML4 + DID + собственный аллокатор таблиц.
+/// Домен трансляции VT-d: дерево second-stage таблиц.
 ///
-/// Инвалидации после map/unmap делает владелец (`Vtd::
-/// flush_domain_after_map/unmap`): QI-очередь одна на юнит. Для этого
-/// домен открывает DID через `IommuDomain::root`-независимый геттер
-/// ниже (мост impl/kernel сохраняет пару root→did при создании).
+/// DID знает юнит, по корню дерева ([`VtdUnit::ids`]); он же делает
+/// инвалидации после map/unmap (`Vtd::flush_domain_after_map/unmap`):
+/// QI-очередь одна на юнит. Страницы дерева возвращает
+/// [`IommuBackend::retire_domain`].
 pub struct VtdDomain {
-    did: u16,
     ssptptr: u64,
-    /// Держатель владения SS-PML4: живёт до выключения (учёт-образец —
-    /// `X86Vm::teardown` шага 11; shutdown-пути в ядре нет).
-    #[allow(dead_code)]
-    sspt: HwPages,
     hhdm: HhdmView,
     alloc: &'static dyn SystemPageAllocator,
     mgaw_bits: u32,
 }
 
 impl VtdDomain {
-    /// Новый пустой домен: SS-PML4 + DID (выделил юнит).
-    fn new(unit: &VtdUnit, did: u16, sspt: HwPages) -> Self {
-        Self {
-            did,
-            ssptptr: sspt.phys,
-            sspt,
-            hhdm: unit.hhdm,
-            alloc: unit.alloc,
-            mgaw_bits: unit.cap.mgaw(),
-        }
-    }
-
-    /// DID домена (для привязки устройств контекстом юнита).
-    pub fn did(&self) -> u16 {
-        self.did
-    }
-
     /// Обход second-stage таблиц: указатель на PTE-лист 4К для IOVA.
     ///
     /// `create = true` строит недостающие промежуточные уровни
@@ -676,7 +601,7 @@ impl VtdDomain {
                 // Промежуточный уровень: READ|WRITE — права решает лист.
                 unsafe { ptr::write_volatile(entry, nt.phys | 0x3) };
             }
-            table = unsafe { ptr::read_volatile(entry) } & 0x000F_FFFF_FFFF_F000;
+            table = unsafe { ptr::read_volatile(entry) } & ENTRY_ADDR;
         }
         let idx = ((iova >> 12) & 0x1FF) as usize;
         Ok(unsafe { ((self.hhdm.base() as u64 + table) as *mut u64).add(idx) })
@@ -718,7 +643,12 @@ impl IommuDomain for VtdDomain {
         if iova & 0xFFF != 0 || phys & 0xFFF != 0 {
             return Err(IommuError::NotAligned);
         }
-        if (iova >> self.mgaw_bits) != 0 || phys >> 52 != 0 {
+        // Весь диапазон, а не только его начало: хвост за MGAW юнит
+        // отвергал бы уже на железе.
+        let ends_within = |base: u64, bits: u32| {
+            base.checked_add(len as u64 - 1).is_some_and(|last| last >> bits == 0)
+        };
+        if !ends_within(iova, self.mgaw_bits.min(48)) || !ends_within(phys, 52) {
             return Err(IommuError::OutOfRegion);
         }
         // EPT-подобные права: READ = бит 0, WRITE = бит 1. COHERENT на
@@ -768,7 +698,7 @@ impl IommuDomain for VtdDomain {
                 return Err(IommuError::NotMapped);
             }
             if first.is_none() {
-                first = Some(old & 0x000F_FFFF_FFFF_F000);
+                first = Some(old & ENTRY_ADDR);
             }
             unsafe { ptr::write_volatile(pte, 0) };
         }
@@ -790,7 +720,7 @@ impl IommuDomain for VtdDomain {
         if v & 0x2 != 0 {
             flags |= DmaFlags::WRITE;
         }
-        Some((PhysicalAddress::new((v & 0x000F_FFFF_FFFF_F000) as usize), flags))
+        Some((PhysicalAddress::new((v & ENTRY_ADDR) as usize), flags))
     }
 
     fn flush(&mut self, _iova: DmaAddress, _len: usize) {
@@ -832,7 +762,8 @@ struct IrteBook {
     /// Монотонный источник новых хендлов (не перевыдаётся).
     next: usize,
     /// Живые линии: хендл + параметры записи IRTE (для перепрограм
-    /// мирования маршрута без смены сообщения).
+    /// мирования маршрута без смены сообщения). Место под все линии
+    /// домена MSI занято сразу: выдача и возврат памяти не просят.
     live: Vec<Line>,
     /// Возвращённые хендлы (LIFO — горячий реюз).
     free: Vec<u16>,
@@ -852,8 +783,8 @@ impl IrteBook {
     fn new() -> Self {
         Self {
             next: 1,
-            live: Vec::new(),
-            free: Vec::new(),
+            live: Vec::with_capacity(MSI_IRQ_COUNT as usize),
+            free: Vec::with_capacity(MSI_IRQ_COUNT as usize),
         }
     }
 
@@ -918,11 +849,8 @@ impl IrteBook {
 /// единственный писатель до раздачи капов.
 pub struct Vtd {
     units: ksync::Mutex<Vec<VtdUnit>>,
-    /// HHDM/аллокатор юнитов (держатели для повторной инициализации
-    /// таблиц доменов; читаются через юниты).
-    #[allow(dead_code)]
+    /// Откуда таблицы доменов взяты и куда возвращаются.
     hhdm: HhdmView,
-    #[allow(dead_code)]
     alloc: &'static dyn SystemPageAllocator,
     /// Реестр IRTE-хендлов (шаг 12): «линия → хендл» + LIFO-пул
     /// возвращённых — освобождение сообщений по линии.
@@ -932,10 +860,12 @@ pub struct Vtd {
     /// вектором из пула `crate::irq::msi_vector` — вектор опознаёт
     /// линию на приёме.
     pub irq_vector: u8,
-    /// Живые домены: (корень SS-таблиц -> DID). Мост impl/kernel
-    /// зовёт map/unmap через `dyn IommuDomain`, а QI-инвалидациим
-    /// нужен DID — его даёт эта карта (заполняет new_domain).
-    domain_roots: ksync::Mutex<Vec<(u64, u16)>>,
+}
+
+/// Юнит, за которым стоит устройство. QEMU: единственный юнит сегмента
+/// 0, INCLUDE_PCI_ALL.
+fn unit_index(units: &[VtdUnit], _dev: DeviceId) -> Option<usize> {
+    (!units.is_empty()).then_some(0)
 }
 
 impl Vtd {
@@ -966,7 +896,6 @@ impl Vtd {
             alloc,
             irq_handles: ksync::Mutex::new(IrteBook::new()),
             irq_vector,
-            domain_roots: ksync::Mutex::new(Vec::new()),
         })
     }
 
@@ -975,25 +904,17 @@ impl Vtd {
         self.units.lock().iter().all(|u| u.eime)
     }
 
-    /// DID по корню SS-таблиц (для инвалидаций моста).
-    fn did_of_root(&self, root: u64) -> Option<u16> {
-        self.domain_roots
-            .lock()
-            .iter()
-            .find(|(r, _)| *r == root)
-            .map(|(_, d)| *d)
-    }
-
-    /// Новый домен (типизированный: ядро хранит `VtdDomain`, трейт-
-    /// обёртки ниже — для `dyn IommuBackend`).
-    pub fn new_domain(&self) -> Result<VtdDomain, IommuError> {
+    /// Забыть всё, что юнит закэшировал о домене: IOTLB и кэш
+    /// промежуточных записей (инвалидация по домену, не по страницам).
+    pub fn flush_whole_domain(&self, domain: &dyn IommuDomain) -> Result<(), IommuError> {
+        let root = domain.root().as_usize() as u64;
         let mut units = self.units.lock();
-        let unit = &mut units[0];
-        let did = unit.alloc_did().map_err(IommuError::from)?;
-        let sspt = unit.alloc_sspt().map_err(IommuError::from)?;
-        let d = VtdDomain::new(unit, did, sspt);
-        self.domain_roots.lock().push((d.root().as_usize() as u64, did));
-        Ok(d)
+        for unit in units.iter_mut() {
+            if let Some(d) = unit.ids.get(root) {
+                return unit.inval_iotlb_domain(d.did).map_err(IommuError::from);
+            }
+        }
+        Err(IommuError::NotBehind)
     }
 
     /// Инвалидация IOTLB домена после map (мост звал домен напрямую).
@@ -1003,14 +924,7 @@ impl Vtd {
         _iova: DmaAddress,
         _len: usize,
     ) -> Result<(), IommuError> {
-        let root = domain.root().as_usize() as u64;
-        let Some(did) = self.did_of_root(root) else {
-            return Err(IommuError::NotBehind);
-        };
-        let mut units = self.units.lock();
-        units[0]
-            .inval_iotlb_domain(did)
-            .map_err(IommuError::from)
+        self.flush_whole_domain(domain)
     }
 
     /// Инвалидация IOTLB домена после unmap.
@@ -1020,72 +934,7 @@ impl Vtd {
         _iova: DmaAddress,
         _len: usize,
     ) -> Result<(), IommuError> {
-        self.flush_domain_after_map(domain, _iova, _len)
-    }
-
-    /// Привязать устройство к домену: context entry + инвалидации.
-    pub fn attach_domain(&self, dev: DeviceId, domain: &VtdDomain) -> Result<(), IommuError> {
-        let mut units = self.units.lock();
-        let unit = &mut units[0];
-        crate::iommu::trace_point("vtd: set_context");
-        unit.set_context(dev, domain.did(), domain.root().as_usize() as u64)
-            .map_err(IommuError::from)?;
-        crate::iommu::trace_point("vtd: inval_iotlb");
-        unit.inval_iotlb_domain(domain.did())
-            .map_err(IommuError::from)?;
-        crate::iommu::trace_point("vtd: attach_domain готов");
-        Ok(())
-    }
-
-    /// Отвязать устройство: DMA блокируется до новой привязки.
-    pub fn detach(&self, dev: DeviceId) -> Result<(), IommuError> {
-        let mut units = self.units.lock();
-        units[0].clear_context(dev).map_err(IommuError::from)?;
-        Ok(())
-    }
-
-    /// Bypass-режим устройства (pass-through context entry).
-    pub fn set_bypass(&self, dev: DeviceId, bypass: bool) -> Result<(), IommuError> {
-        let mut units = self.units.lock();
-        let unit = &mut units[0];
-        if bypass {
-            unit.set_pass_through(dev).map_err(IommuError::from)?;
-        } else {
-            unit.clear_context(dev).map_err(IommuError::from)?;
-        }
-        Ok(())
-    }
-
-    /// Отобразить кадры в домен + инвалидация IOTLB (единая точка:
-    /// QI-очередь юнита принадлежит владельцу).
-    pub fn map_domain(
-        &self,
-        domain: &mut VtdDomain,
-        iova: DmaAddress,
-        phys: PhysicalAddress,
-        len: usize,
-        flags: DmaFlags,
-    ) -> Result<(), IommuError> {
-        domain.map(iova, phys, len, PageSize::Kb4, flags)?;
-        let mut units = self.units.lock();
-        units[0]
-            .inval_iotlb_domain(domain.did())
-            .map_err(IommuError::from)
-    }
-
-    /// Разорвать отображение + инвалидация IOTLB.
-    pub fn unmap_domain(
-        &self,
-        domain: &mut VtdDomain,
-        iova: DmaAddress,
-        len: usize,
-    ) -> Result<PhysicalAddress, IommuError> {
-        let phys = domain.unmap(iova, len)?;
-        let mut units = self.units.lock();
-        units[0]
-            .inval_iotlb_domain(domain.did())
-            .map_err(IommuError::from)?;
-        Ok(phys)
+        self.flush_whole_domain(domain)
     }
 
     /// Выделить remapped-MSI для линии: IRTE + сообщение.
@@ -1135,6 +984,8 @@ impl Vtd {
             let unit = &mut units[0];
             unit.write_irte(handle, self.vector_of_line(irq), dst, false, sid, svt, sq)
         };
+        // Хендл с несброшенной записью не возвращается: он потерян.
+        let msg = msg.map_err(|_| MsiError::Unsupported)?;
         book.insert(irq, handle, source_id, false);
         Ok(MsiMessage {
             address: msg.address,
@@ -1179,7 +1030,8 @@ impl Vtd {
             sid,
             svt,
             sq,
-        );
+        )
+        .map_err(|_| MsiError::Unsupported)?;
         Ok(())
     }
 
@@ -1202,47 +1054,59 @@ impl Vtd {
         s
     }
 
-    /// Число юнитов.
-    pub fn unit_count(&self) -> usize {
-        self.units.lock().len()
-    }
-
-    /// Прочитать IRTE (тесты/диагностика).
-    pub fn irte_words(&self, handle: u16) -> Option<[u64; 2]> {
-        self.units.lock()[0].read_irte(handle)
-    }
 }
 
 impl IommuBackend for Vtd {
     fn manages(&self, dev: DeviceId) -> bool {
-        // QEMU: единственный юнит сегмента 0, INCLUDE_PCI_ALL.
-        let _ = dev;
-        !self.units.lock().is_empty()
+        unit_index(&self.units.lock(), dev).is_some()
     }
 
-    fn new_domain(&self) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
-        Vtd::new_domain(self)
-            .map(|d| Box::new(d) as Box<dyn IommuDomain + Send>)
+    fn new_domain(&self, dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
+        let mut units = self.units.lock();
+        let at = unit_index(&units, dev).ok_or(IommuError::NotBehind)?;
+        Ok(Box::new(units[at].new_domain()?))
+    }
+
+    fn retire_domain(&self, domain: Box<dyn IommuDomain + Send>) {
+        let root = domain.root().as_usize() as u64;
+        drop(domain);
+        let known = self.units.lock().iter_mut().find_map(|u| u.ids.remove(root));
+        if known.is_some() {
+            // SAFETY: дерево построил `VtdDomain` из страниц `alloc`;
+            // устройство отвязано, кэши домена сброшены (контракт
+            // трейта), самого домена уже нет.
+            unsafe { free_tree(root, self.hhdm, self.alloc) };
+        }
     }
 
     fn attach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
-        // Домен создан этим бэкендом (BackendBridge) — приведение к
-        // VtdDomain легально: только типизированный домен знает DID
-        // (нужен для context entry и QI-инвалидаций).
-        let d = unsafe {
-            (domain as *mut dyn IommuDomain as *mut VtdDomain)
-                .as_ref()
-                .ok_or(IommuError::NotSupported)?
-        };
-        Vtd::attach_domain(self, dev, d)
+        let root = domain.root().as_usize() as u64;
+        let mut units = self.units.lock();
+        let at = unit_index(&units, dev).ok_or(IommuError::NotBehind)?;
+        let unit = &mut units[at];
+        let did = unit.ids.get(root).ok_or(IommuError::NotBehind)?.did;
+        trace_point("vtd: set_context");
+        unit.set_context(dev, did, root)?;
+        trace_point("vtd: inval_iotlb");
+        unit.inval_iotlb_domain(did)?;
+        trace_point("vtd: attach готов");
+        Ok(())
     }
 
     fn detach(&self, dev: DeviceId) -> Result<(), IommuError> {
-        Vtd::detach(self, dev)
+        let mut units = self.units.lock();
+        let at = unit_index(&units, dev).ok_or(IommuError::NotBehind)?;
+        Ok(units[at].clear_context(dev)?)
     }
 
-    fn set_bypass(&self, dev: DeviceId, bypass: bool) -> Result<(), IommuError> {
-        Vtd::set_bypass(self, dev, bypass)
+    fn iova_window(&self, dev: DeviceId) -> (DmaAddress, usize) {
+        let units = self.units.lock();
+        let bits = unit_index(&units, dev).map_or(47, |at| units[at].mgaw_bits().min(47));
+        (DmaAddress::new(0x1000), (1 << bits) - 0x1000)
+    }
+
+    fn untranslated(&self) -> &'static [(u64, u64)] {
+        &[crate::iommu_tables::MSI_WINDOW]
     }
 }
 
@@ -1261,18 +1125,14 @@ impl MsiController for Vtd {
     }
 
     fn free_message(&self, irq: IrqId) -> Result<(), MsiError> {
-        // Шаг 12 (IRTE-освобождение по линии): снять пару «линия →
-        // хендл», погасить запись IRTE (not-present + IEC-инвалидация),
-        // вернуть хендл в пул — следующий alloc линии переиспользует
-        // его. Невыданной линии честно отказываем.
+        // Шаг 12 (IRTE-освобождение по линии): погасить запись IRTE
+        // (not-present + IEC-инвалидация), затем снять пару «линия →
+        // хендл» и вернуть хендл в пул — следующий alloc линии
+        // переиспользует его. Невыданной линии честно отказываем.
         let mut book = self.irq_handles.lock();
-        let Some(handle) = book.take(irq) else {
-            return Err(MsiError::NotAllocated);
-        };
-        {
-            let mut units = self.units.lock();
-            let _old = units[0].clear_irte(handle);
-        }
+        let handle = book.handle_of(irq).ok_or(MsiError::NotAllocated)?;
+        self.units.lock()[0].clear_irte(handle).map_err(|_| MsiError::Unsupported)?;
+        let _ = book.take(irq);
         Ok(())
     }
 
@@ -1311,8 +1171,7 @@ pub(crate) fn trace_point2(msg: &str) {
 mod tests {
     //! Host-тесты реестра IRTE-хендлов (`IrteBook`, шаг 12):
     //! освобождение по линии — чистая логика, железо (запись IRTE,
-    //! IEC-инвалидация) — тонкая обвязка, покрытая структурно и смоуком
-    //! через `irte_words`.
+    //! IEC-инвалидация) — тонкая обвязка, её проверяет загрузка в QEMU.
 
     use super::*;
 
@@ -1424,7 +1283,25 @@ mod tests {
         let hhdm = crate::state::hhdm();
         let alloc: &'static dyn SystemPageAllocator = crate::test_support::alloc();
         let sspt = HwPages::alloc_zeroed(1, alloc, hhdm).unwrap();
-        VtdDomain { did: 1, ssptptr: sspt.phys, sspt, hhdm, alloc, mgaw_bits: 48 }
+        VtdDomain { ssptptr: sspt.phys, hhdm, alloc, mgaw_bits: 48 }
+    }
+
+    /// The whole range must be within the unit's address width: checking
+    /// its start alone let the tail through, and the unit refused it.
+    #[test]
+    fn a_range_that_ends_beyond_the_address_width_is_refused() {
+        let _arena = crate::test_support::arena_lock();
+        let mut d = audit_domain();
+        d.mgaw_bits = 39;
+        let phys = PhysicalAddress::new(0x5000_0000);
+        let top = 1usize << 39;
+        let mut map = |iova: usize, len| {
+            d.map(DmaAddress::new(iova), phys, len, PageSize::Kb4, DmaFlags::READ)
+        };
+        assert_eq!(map(top - 0x1000, 0x1000), Ok(()), "the last page fits");
+        assert_eq!(map(top - 0x2000, 0x3000), Err(IommuError::OutOfRegion));
+        assert_eq!(map(top, 0x1000), Err(IommuError::OutOfRegion));
+        assert_eq!(map(usize::MAX & !0xFFF, 0x2000), Err(IommuError::OutOfRegion), "no wrap-around");
     }
 
     /// audit: DMA_MAP accepts WRITE without READ (rights 0b10).

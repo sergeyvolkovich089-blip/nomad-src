@@ -60,6 +60,7 @@ pub mod gdt;
 pub mod harden;
 pub mod idt;
 pub mod iommu;
+mod iommu_tables;
 pub mod ioport;
 pub mod ioapic;
 pub mod klog;

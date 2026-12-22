@@ -530,6 +530,8 @@ pub const SYS_MSI_ALLOC: usize = 57;
 /// линию в пулы. Таблицу устройства раз маскирует драйвер сам. Кап
 /// линии и ссылки на неё гаснут: линия может уйти другому драйверу
 /// (аудит 2026-12-19; прежняя семантика оставляла кап вызывающему).
+/// То же делают `CAP_DESTROY_OWNED` и `CAP_REVOKE` капа линии
+/// (2026-12-22); у линии IO-APIC они снимают привязку.
 pub const SYS_MSI_FREE: usize = 58;
 /// Перенаправить линию на CPU: `IRQ_AFFINITY(irq_handle, irq_kind, cpu)`
 /// — право `WRITE` на капе линии.
@@ -798,6 +800,11 @@ pub const SYS_DMA_ATTACH: usize = 49;
 /// Отобразить кадр в домен устройства:
 /// `DMA_MAP(device_handle, device_kind, frame_handle, frame_kind, rights_bits)
 /// -> map_handle`. Rights: 1 = READ, 2 = WRITE (биты DmaFlags).
+///
+/// Диапазон — любой длины в страницах; шинный адрес выровнен на
+/// степень двойки не меньше неё. Владелец кадров не может вернуть их
+/// в пул, пока мапа жива; если он умирает, кадры уходят в пул с
+/// последней мапой.
 pub const SYS_DMA_MAP: usize = 50;
 /// Шинный адрес мапы: `DMA_ADDRESS(map_handle, kind) -> iova` (READ-право).
 pub const SYS_DMA_ADDRESS: usize = 51;

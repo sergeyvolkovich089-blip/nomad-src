@@ -875,6 +875,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         {
             self.dma_unmap_record(dma, removed.object_id());
         }
+        if O::OBJID == IRQKObj::OBJID {
+            self.retire_irq_object(removed.object_id());
+        }
         if O::OBJID == AddressSpaceKObj::OBJID {
             self.retire_idle_space(ctx, removed.object_id());
         }
@@ -1026,6 +1029,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
             && let Some(dma) = self.dma.as_ref()
         {
             self.dma_unmap_record(dma, object_id);
+        }
+        if O::OBJID == IRQKObj::OBJID {
+            self.retire_irq_object(object_id);
         }
         if O::OBJID == AddressSpaceKObj::OBJID {
             self.retire_idle_space(ctx, object_id);

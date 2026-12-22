@@ -365,7 +365,7 @@ impl DmaBridge for MsiBridge {
     ) -> Result<(), system_types::traits::iommu::IommuError> {
         unreachable!("MSI-тесты домены не поднимают")
     }
-    fn iova_window(&self) -> (system_types::traits::iommu::DmaAddress, usize) {
+    fn iova_window(&self, _dev: DeviceId) -> (system_types::traits::iommu::DmaAddress, usize) {
         (system_types::traits::iommu::DmaAddress::new(0x10_0000), 1 << 32)
     }
     fn alloc_msi(
@@ -617,9 +617,59 @@ fn msi_free_returns_line_to_pool_for_reuse() {
         Some(code::CAP_NOT_FOUND),
         "кап пережил MSI_FREE"
     );
-    // LIFO-реюз: следующий alloc выдаёт ту же линию.
+    // LIFO-реюз: следующий alloc выдаёт ту же линию под новым именем —
+    // ссылка с прошлой выдачи (в канале, в пути) её не назовёт.
     let (_, _, h2) = c.alloc(abi::MSI_CPU_DEFAULT);
-    assert_eq!(irq_object_of(&c, h2), obj, "снятая линия реюзится (LIFO-пул)");
+    let again = irq_object_of(&c, h2);
+    let line = crate::sleep::irq_from_object_id;
+    assert_eq!(line(again), line(obj), "снятая линия реюзится (LIFO-пул)");
+    assert_ne!(again, obj);
+}
+
+/// Кап линии ушёл общим путём (не `MSI_FREE`): линия возвращается в пул
+/// и там, иначе её прерывания шли бы дальше, а сама она терялась до
+/// смерти драйвера (2026-12-22).
+#[test]
+fn giving_up_the_line_cap_frees_the_line() {
+    for number in [abi::SYS_CAP_DESTROY_OWNED, abi::SYS_CAP_REVOKE] {
+        let c = msi_setup();
+        let (_, _, h) = c.alloc(abi::MSI_CPU_DEFAULT);
+        let obj = irq_object_of(&c, h);
+        assert_eq!(decode_error(c.call(number, [h, 0, 0, 0, 0, 0])), None);
+        assert_eq!(c.calls.lock().last(), Some(&("free", MSI_IRQ_BASE, 0)));
+        let (_, _, h2) = c.alloc(abi::MSI_CPU_DEFAULT);
+        let line = crate::sleep::irq_from_object_id;
+        assert_eq!(line(irq_object_of(&c, h2)), line(obj), "линия снова выдаётся");
+    }
+}
+
+/// Два снятия одной линии (два потока драйвера): второе приходит, когда
+/// линия уже у следующего владельца, и не должно её тронуть.
+#[test]
+fn a_late_second_free_does_not_reach_the_next_owner() {
+    let c = msi_setup();
+    let (_, _, h) = c.alloc(abi::MSI_CPU_DEFAULT);
+    let old = irq_object_of(&c, h);
+    assert_eq!(c.call(abi::SYS_MSI_FREE, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    let _ = c.alloc(abi::MSI_CPU_DEFAULT);
+    let calls = c.calls.lock().len();
+    c.env.syscall().with_dma(&c.dma).retire_irq_object(old);
+    assert_eq!(c.calls.lock().len(), calls, "IRTE новой линии не погашен");
+    assert!(c.dma.msi.take(IrqId::new(MSI_IRQ_BASE)), "владелец новой линии на месте");
+}
+
+/// Бэкенд не погасил IRTE: устройство ещё может поднять линию, поэтому
+/// другому драйверу она не достаётся.
+#[test]
+fn a_line_the_backend_did_not_clear_is_not_reused() {
+    let c = msi_setup();
+    let (_, _, h) = c.alloc(abi::MSI_CPU_DEFAULT);
+    // Мок забыл линию: `free_msi` ответит отказом.
+    c.dma.bridge.free_msi(IrqId::new(MSI_IRQ_BASE)).unwrap();
+    assert!(decode_error(c.call(abi::SYS_MSI_FREE, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0])).is_some());
+    let (_, _, h2) = c.alloc(abi::MSI_CPU_DEFAULT);
+    let line = crate::sleep::irq_from_object_id(irq_object_of(&c, h2));
+    assert_eq!(line, Some(IrqId::new(MSI_IRQ_BASE + 1)));
 }
 
 #[test]

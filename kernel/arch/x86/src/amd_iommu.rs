@@ -48,11 +48,12 @@ use ksync::Mutex;
 use system_types::traits::iommu::{
     DeviceId, DmaAddress, DmaFlags, IommuBackend, IommuDomain, IommuError,
 };
-use system_types::traits::irq::{CpuId, IrqId};
+use system_types::traits::irq::{CpuId, IrqId, MSI_IRQ_COUNT};
 use system_types::traits::msix::{MsiController, MsiError, MsiMessage};
-use system_types::traits::vm::{PageSize, PhysicalAddress, SystemPageAllocator};
+use system_types::traits::vm::{MapError, PageSize, PhysicalAddress, SystemPageAllocator};
 
 use crate::iommu::Mmio;
+use crate::iommu_tables::{DomainIds, ENTRY_ADDR, HwPages, MSI_WINDOW, free_tree};
 use crate::state::HhdmView;
 
 /// Ошибка драйвера AMD-Vi.
@@ -63,6 +64,23 @@ pub enum AmdError {
     OutOfMemory,
     Timeout,
     BadDevice,
+}
+
+impl From<MapError> for AmdError {
+    fn from(_: MapError) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+impl From<AmdError> for IommuError {
+    fn from(e: AmdError) -> Self {
+        match e {
+            AmdError::OutOfMemory => IommuError::OutOfMemory,
+            AmdError::Timeout => IommuError::NotFlushed,
+            AmdError::BadDevice => IommuError::NotBehind,
+            _ => IommuError::NotSupported,
+        }
+    }
 }
 
 impl core::fmt::Display for AmdError {
@@ -100,34 +118,6 @@ mod ivhd_flags {
 
 /// Тайм-аут инвалидации в CONTROL: 4 = 1 с (как у Linux).
 const INV_TIMEOUT_1S: u8 = 4;
-
-/// Выделенные физически-непрерывные страницы (как HwPages у VT-d).
-struct HwPages {
-    phys: u64,
-    ptr: *mut u8,
-    pages: usize,
-}
-
-unsafe impl Send for HwPages {}
-unsafe impl Sync for HwPages {}
-
-impl HwPages {
-    fn alloc_zeroed(
-        pages: usize,
-        alloc: &dyn SystemPageAllocator,
-        hhdm: HhdmView,
-    ) -> Result<Self, AmdError> {
-        debug_assert!(pages > 0 && pages.is_power_of_two());
-        let order = pages.trailing_zeros() as usize;
-        let phys = alloc
-            .alloc_range(order)
-            .map_err(|_| AmdError::OutOfMemory)?
-            .as_usize() as u64;
-        let ptr = unsafe { hhdm.ptr(phys as usize) };
-        unsafe { ptr::write_bytes(ptr, 0, pages * 4096) };
-        Ok(Self { phys, ptr, pages })
-    }
-}
 
 /// Блок без когерентного обхода таблиц (IVHD без Coherent) читает
 /// память мимо кэша CPU: каждую запись таблиц, которую он читает, надо
@@ -320,6 +310,8 @@ struct AmdUnit {
     status_phys: u64,
     /// Статусное слово: HHDM-указатель.
     status_ptr: *mut u32,
+    /// Число, которое запишет туда последний CompletionWait.
+    wait_seq: u32,
     /// Включён ли блок: до включения DTE пишутся без инвалидаций.
     enabled: bool,
     /// 128-битные IRTE с 32-битным получателем (GAEn + XTEn): x2APIC.
@@ -344,9 +336,6 @@ unsafe impl Send for AmdUnit {}
 unsafe impl Sync for AmdUnit {}
 
 impl AmdUnit {
-    /// Магия статус-слова CompletionWait.
-    const STATUS_MAGIC: u32 = 0x5A5A_0002;
-
     fn w32(&self, off: u64, v: u32) {
         unsafe { self.mmio.write32(self.reg_base, off, v) }
     }
@@ -421,26 +410,41 @@ impl AmdUnit {
         self.w32(aregs::CMD_TAIL, (self.cmd_tail * 16) as u32);
     }
 
-    /// Синхронизация: CompletionWait со store в статус-слово (поллим
-    /// слово; магия чистится перед каждой отправкой).
-    fn cmd_sync(&mut self) -> Result<(), AmdError> {
-        unsafe { ptr::write_volatile(self.status_ptr, 0) };
-        flush_lines(self.status_ptr as *const u8, 4);
-        let cw = CompletionWait::new()
-            .with_store(self.status_phys, Self::STATUS_MAGIC as u64);
+    /// Исполнить команды: за ними — CompletionWait со store в
+    /// статус-слово, которое и поллим.
+    ///
+    /// У каждого ожидания своё число: ответ прошлого, опоздавший после
+    /// таймаута, не сойдёт за ответ этого. Пока на прошлое не ответили,
+    /// новые команды не ставятся — кольцо замершего блока не
+    /// переполнится.
+    fn run(&mut self, commands: &[[u32; 4]]) -> Result<(), AmdError> {
+        if !self.answered() {
+            return Err(AmdError::Timeout);
+        }
+        self.wait_seq = self.wait_seq.wrapping_add(1);
+        for &command in commands {
+            self.cmd_submit(command);
+        }
+        let cw = CompletionWait::new().with_store(self.status_phys, u64::from(self.wait_seq));
         self.cmd_submit(cw.encode());
         for _ in 0..1_000_000u32 {
-            if FLUSH_TABLES.load(Ordering::Relaxed) {
-                // Некогерентный блок пишет слово мимо кэша.
-                unsafe { core::arch::x86_64::_mm_clflush(self.status_ptr as *const u8) };
-            }
-            let v = unsafe { ptr::read_volatile(self.status_ptr) };
-            if v == Self::STATUS_MAGIC {
+            if self.answered() {
                 return Ok(());
             }
             core::hint::spin_loop();
         }
         Err(AmdError::Timeout)
+    }
+
+    /// Последний CompletionWait исполнен.
+    fn answered(&self) -> bool {
+        if FLUSH_TABLES.load(Ordering::Relaxed) {
+            // Некогерентный блок пишет слово мимо кэша.
+            // SAFETY: строка статусной страницы блока.
+            unsafe { core::arch::x86_64::_mm_clflush(self.status_ptr as *const u8) };
+        }
+        // SAFETY: слово в странице блока, пишет его железо.
+        unsafe { ptr::read_volatile(self.status_ptr) == self.wait_seq }
     }
 
     /// Разбирает журнал событий блока (16-байтные записи между EVT_HEAD
@@ -559,6 +563,7 @@ impl AmdUnit {
     /// MSI и ставится в его DTE (домен и права не меняются).
     fn irte_alloc(&mut self, id: u16, alloc: &dyn SystemPageAllocator, hhdm: HhdmView) -> Result<u16, MsiError> {
         if !self.irts.iter().any(|t| t.dev == id) {
+            self.irts.try_reserve(1).map_err(|_| MsiError::Exhausted)?;
             let pages = if self.ga { 4 } else { 1 };
             let table = HwPages::alloc_zeroed(pages, alloc, hhdm).map_err(|_| MsiError::Exhausted)?;
             flush_lines(table.ptr, pages * 4096);
@@ -578,7 +583,8 @@ impl AmdUnit {
     }
 
     /// Записать IRTE: RemapEn, Fixed, физический режим, получатель (APIC
-    /// ID), вектор; `None` гасит запись и освобождает индекс. Формат —
+    /// ID), вектор; `None` гасит запись и, когда блок её забыл,
+    /// освобождает индекс. Формат —
     /// 32-битный (GAEn=0: получатель 8 бит) или 128-битный с GuestMode=0
     /// (получатель 31:8 + 127:120, вектор 71:64). Затем
     /// INVALIDATE_INTERRUPT_TABLE для устройства и его алиаса.
@@ -589,10 +595,8 @@ impl AmdUnit {
                 return Err(MsiError::InvalidCpu);
             }
         }
-        let irt = self.irts.iter_mut().find(|t| t.dev == id).ok_or(MsiError::NotAllocated)?;
-        if target.is_none() {
-            irt.used[index as usize / 64] &= !(1 << (index % 64));
-        }
+        let at = self.irts.iter().position(|t| t.dev == id).ok_or(MsiError::NotAllocated)?;
+        let irt = &self.irts[at];
         if ga {
             let (lo, hi) = match target {
                 Some((vector, dest)) => (
@@ -615,11 +619,18 @@ impl AmdUnit {
             unsafe { ptr::write_volatile(slot, value) };
             flush_lines(slot as *const u8, 4);
         }
-        let alias = self.alias_of(id);
-        for dev in core::iter::once(id).chain(alias) {
-            self.cmd_submit([u32::from(dev), (Opcode::INVALIDATE_INTERRUPT_TABLE.0 as u32) << 28, 0, 0]);
+        let forget = |dev: u16| {
+            [u32::from(dev), (Opcode::INVALIDATE_INTERRUPT_TABLE.0 as u32) << 28, 0, 0]
+        };
+        match self.alias_of(id) {
+            Some(alias) => self.run(&[forget(id), forget(alias)]),
+            None => self.run(&[forget(id)]),
         }
-        self.cmd_sync().map_err(|_| MsiError::Unsupported)
+        .map_err(|_| MsiError::Unsupported)?;
+        if target.is_none() {
+            self.irts[at].used[index as usize / 64] &= !(1 << (index % 64));
+        }
+        Ok(())
     }
 
     fn write_dte(&mut self, id: u16, dte: DeviceTableEntry) -> Result<(), AmdError> {
@@ -642,8 +653,7 @@ impl AmdUnit {
         }
         // Кэш DTE у железа сбрасывается командой (спека 2.4.2).
         let (d0, d1) = InvalidateDevTabEntry { device_id: id }.encode();
-        self.cmd_submit([d0, d1, 0, 0]);
-        self.cmd_sync()
+        self.run(&[[d0, d1, 0, 0]])
     }
 
     /// Инвалидация `[iova, iova+len)` домена: наименьший выровненный
@@ -651,9 +661,7 @@ impl AmdUnit {
     /// (после map: новые таблицы уровней; NpCache без PCI config не
     /// узнать, поэтому сброс после map остаётся).
     fn inval_pages(&mut self, did: u16, iova: u64, len: u64, pde: bool) -> Result<(), AmdError> {
-        let inv = InvalidateIommuPages::range(did, iova, len, pde);
-        self.cmd_submit(inv.encode());
-        self.cmd_sync()
+        self.run(&[InvalidateIommuPages::range(did, iova, len, pde).encode()])
     }
 
     /// Программирование блока: базы буферов (CONTROL ещё выключен).
@@ -718,8 +726,7 @@ impl AmdUnit {
         }
         self.enabled = true;
         if self.efr & efr::IA_SUP != 0 {
-            self.cmd_submit([0, (Opcode::INVALIDATE_IOMMU_ALL.0 as u32) << 28, 0, 0]);
-            self.cmd_sync()?;
+            self.run(&[[0, (Opcode::INVALIDATE_IOMMU_ALL.0 as u32) << 28, 0, 0]])?;
         }
         Ok(())
     }
@@ -727,18 +734,15 @@ impl AmdUnit {
 
 // ---------- Домен ----------
 
-/// Домен AMD-Vi: v1 host-таблицы (NPT) + DID.
+/// Домен AMD-Vi: дерево v1 host-таблиц (NPT).
 ///
 /// Проход 4 уровней (Mode=4): PTE — NextLevel 000b (лист), PR (бит 0),
-/// права IR/IW (61/62). Физика — биты 51:12. Инвалидации после
-/// map/unmap делает владелец (`AmdVi::flush_domain_*`): командные
-/// кольца у блоков.
+/// права IR/IW (61/62). Физика — биты 51:12. DID знает [`AmdVi`], по
+/// корню дерева; он же делает инвалидации после map/unmap
+/// (`AmdVi::flush_domain_*`): командные кольца у блоков. Страницы
+/// дерева возвращает [`IommuBackend::retire_domain`].
 pub struct AmdDomain {
-    did: u16,
     root_phys: u64,
-    /// Держатель PML4-таблицы.
-    #[allow(dead_code)]
-    tables: HwPages,
     hhdm: HhdmView,
     alloc: &'static dyn SystemPageAllocator,
 }
@@ -778,13 +782,12 @@ impl AmdDomain {
                 let nl = (level - 2) as u64;
                 // IR/IW на промежуточных: AMD-Vi проверяет права на каждом
                 // уровне обхода (И по пути); ограничивает лист.
-                let entry = (pages.phys & 0x000F_FFFF_FFFF_F000) | 1 | (nl << 9) | (1 << 61) | (1 << 62);
+                let entry = (pages.phys & ENTRY_ADDR) | 1 | (nl << 9) | (1 << 61) | (1 << 62);
                 unsafe { ptr::write_volatile(pte, entry) };
                 flush_lines(pte as *const u8, 8);
-                core::mem::forget(pages);
-                table = entry & 0x000F_FFFF_FFFF_F000;
+                table = pages.phys;
             } else {
-                table = v & 0x000F_FFFF_FFFF_F000;
+                table = v & ENTRY_ADDR;
             }
         }
         unreachable!("walk: 4 уровня всегда возвращаются на уровне 2")
@@ -827,7 +830,10 @@ impl IommuDomain for AmdDomain {
             return Err(IommuError::NotAligned);
         }
         // 4 уровня = 48 бит IOVA (HATS ≥ 4 у любого блока).
-        if (iova + len as u64 - 1) >> 48 != 0 || phys >> 52 != 0 {
+        let ends_within = |base: u64, bits: u32| {
+            base.checked_add(len as u64 - 1).is_some_and(|last| last >> bits == 0)
+        };
+        if !ends_within(iova, 48) || !ends_within(phys, 52) {
             return Err(IommuError::OutOfRegion);
         }
         let rw = flags.contains(DmaFlags::READ) || flags.contains(DmaFlags::WRITE);
@@ -858,7 +864,7 @@ impl IommuDomain for AmdDomain {
             unsafe {
                 ptr::write_volatile(
                     pte,
-                    ((phys + off) & 0x000F_FFFF_FFFF_F000) | pte_bits,
+                    ((phys + off) & ENTRY_ADDR) | pte_bits,
                 )
             };
             flush_lines(pte as *const u8, 8);
@@ -880,7 +886,7 @@ impl IommuDomain for AmdDomain {
                 return Err(IommuError::NotMapped);
             }
             if first.is_none() {
-                first = Some(old & 0x000F_FFFF_FFFF_F000);
+                first = Some(old & ENTRY_ADDR);
             }
             unsafe { ptr::write_volatile(pte, 0) };
             flush_lines(pte as *const u8, 8);
@@ -912,11 +918,11 @@ impl IommuDomain for AmdDomain {
                     flags |= DmaFlags::WRITE;
                 }
                 return Some((
-                    PhysicalAddress::new((v & 0x000F_FFFF_FFFF_F000) as usize),
+                    PhysicalAddress::new((v & ENTRY_ADDR) as usize),
                     flags,
                 ));
             }
-            table = v & 0x000F_FFFF_FFFF_F000;
+            table = v & ENTRY_ADDR;
         }
         None
     }
@@ -929,19 +935,14 @@ impl IommuDomain for AmdDomain {
 
 // ---------- Бэкенд ----------
 
-/// Живые домены: DID общий на все блоки.
-struct DomainBook {
-    next_did: u16,
-    /// `(корень NPT, DID, маска блоков, к которым домен привязывали)`.
-    live: Vec<(u64, u16, u32)>,
-}
-
 /// AMD-Vi бэкенд: блоки из IVRS + карта доменов.
 pub struct AmdVi {
     units: Mutex<Vec<AmdUnit>>,
-    /// Порядок локов: `msi_book` → `units` → `domains`.
-    domains: Mutex<DomainBook>,
-    /// Выданные MSI: `(линия, DeviceID, индекс IRTE)`.
+    /// Живые домены: DID общий на все блоки, домен помнит, к каким его
+    /// привязывали. Порядок локов: `msi_book` → `units` → `domains`.
+    domains: Mutex<DomainIds>,
+    /// Выданные MSI: `(линия, DeviceID, индекс IRTE)`. Место под все
+    /// линии домена MSI занято сразу.
     msi_book: Mutex<Vec<(u32, u16, u16)>>,
     /// Вектор IDT для remapped-прерываний (единый, как у VT-d).
     pub irq_vector: u8,
@@ -1012,7 +1013,6 @@ impl AmdVi {
             let status_page = HwPages::alloc_zeroed(1, alloc, hhdm)?;
             let status_phys = status_page.phys;
             let status_ptr = status_page.ptr as *mut u32;
-            core::mem::forget(status_page);
             let mut unit = AmdUnit {
                 reg_base,
                 segment: ivhd.segment(),
@@ -1026,6 +1026,7 @@ impl AmdVi {
                 cmd_entries: 4096 / 16,
                 status_phys,
                 status_ptr,
+                wait_seq: 0,
                 enabled: false,
                 ga: false,
                 ranges,
@@ -1063,8 +1064,8 @@ impl AmdVi {
         }
         let amd = Self {
             units: Mutex::new(units),
-            domains: Mutex::new(DomainBook { next_did: 1, live: Vec::new() }),
-            msi_book: Mutex::new(Vec::new()),
+            domains: Mutex::new(DomainIds::new(1 << 16)),
+            msi_book: Mutex::new(Vec::with_capacity(MSI_IRQ_COUNT as usize)),
             irq_vector,
             alloc,
             hhdm,
@@ -1163,7 +1164,7 @@ impl AmdVi {
             }
             cuts.sort_unstable();
             cuts.dedup();
-            let mut sets: Vec<(u64, u64, u16)> = Vec::new();
+            let mut sets: Vec<(u64, u64)> = Vec::new();
             for w in cuts.windows(2) {
                 let (first, last) = (w[0] as u16, (w[1] - 1) as u16);
                 let mask = mine
@@ -1174,20 +1175,19 @@ impl AmdVi {
                 if mask == 0 {
                     continue;
                 }
-                let (root, did) = match sets.iter().find(|s| s.0 == mask) {
-                    Some(&(_, root, did)) => (root, did),
+                let root = match sets.iter().find(|s| s.0 == mask) {
+                    Some(&(_, root)) => root,
                     None => {
+                        // Живёт до выключения машины.
                         let mut domain = self.new_domain_inner()?;
                         for (_, r) in mine.iter().enumerate().filter(|(i, _)| mask & 1 << i != 0) {
                             map_identity(&mut domain, r).map_err(|_| AmdError::OutOfMemory)?;
                         }
-                        let ids = (domain.root_phys, domain.did);
-                        core::mem::forget(domain); // живёт до выключения машины
-                        sets.push((mask, ids.0, ids.1));
-                        ids
+                        sets.push((mask, domain.root_phys));
+                        domain.root_phys
                     }
                 };
-                self.mark_attached(root, ui);
+                let did = self.domains.lock().mark(root, ui).ok_or(AmdError::OutOfMemory)?.did;
                 unit.unity.push((first, last, root, did));
                 for id in first..=last {
                     unit.write_dte_aliased(id, domain_dte(root, did))?;
@@ -1203,54 +1203,32 @@ impl AmdVi {
         Ok(())
     }
 
-    /// Отметить, что домен привязан к блоку `ui` (туда идут инвалидации).
-    fn mark_attached(&self, root: u64, ui: usize) {
-        let mut book = self.domains.lock();
-        if let Some(e) = book.live.iter_mut().find(|e| e.0 == root) {
-            e.2 |= 1 << ui;
-        }
-    }
-
     /// Новый домен: NPT-PML4 + свободный DID (общий на все блоки).
     fn new_domain_inner(&self) -> Result<AmdDomain, AmdError> {
-        let tables = HwPages::alloc_zeroed(1, self.alloc, self.hhdm)?;
-        flush_lines(tables.ptr, 4096);
-        let root_phys = tables.phys;
-        let mut book = self.domains.lock();
-        let mut did = None;
-        for _ in 0..u16::MAX {
-            let d = book.next_did;
-            book.next_did = book.next_did.wrapping_add(1).max(1);
-            if !book.live.iter().any(|e| e.1 == d) {
-                did = Some(d);
-                break;
-            }
+        let table = HwPages::alloc_zeroed(1, self.alloc, self.hhdm)?;
+        flush_lines(table.ptr, 4096);
+        if self.domains.lock().insert(table.phys).is_none() {
+            let _ = self.alloc.free_range(PhysicalAddress::new(table.phys as usize), 0);
+            return Err(AmdError::OutOfMemory);
         }
-        let did = did.ok_or(AmdError::OutOfMemory)?;
-        book.live.push((root_phys, did, 0));
-        Ok(AmdDomain { did, root_phys, tables, hhdm: self.hhdm, alloc: self.alloc })
+        Ok(AmdDomain { root_phys: table.phys, hhdm: self.hhdm, alloc: self.alloc })
     }
 
     /// Инвалидация `[iova, iova+len)` домена во всех блоках, к которым
     /// он привязан. Домен, ещё ни к кому не привязанный, кэшей не имеет.
     fn flush_range(&self, domain: &dyn IommuDomain, iova: DmaAddress, len: usize, pde: bool) -> Result<(), IommuError> {
         let root = domain.root().as_usize() as u64;
-        let (did, mask) = {
-            let book = self.domains.lock();
-            let e = book.live.iter().find(|e| e.0 == root).ok_or(IommuError::NotBehind)?;
-            (e.1, e.2)
-        };
-        if mask == 0 {
+        let live = self.domains.lock().get(root).ok_or(IommuError::NotBehind)?;
+        if live.units == 0 {
             return Ok(());
         }
         let mut units = self.units.lock();
         for (ui, unit) in units.iter_mut().enumerate() {
-            if mask & 1 << ui == 0 {
+            if live.units & 1 << ui == 0 {
                 continue;
             }
             unit.drain_events();
-            unit.inval_pages(did, iova.as_usize() as u64, len as u64, pde)
-                .map_err(|_| IommuError::OutOfMemory)?;
+            unit.inval_pages(live.did, iova.as_usize() as u64, len as u64, pde)?;
         }
         Ok(())
     }
@@ -1276,6 +1254,12 @@ impl AmdVi {
         len: usize,
     ) -> Result<(), IommuError> {
         self.flush_range(domain, iova, len, false)
+    }
+
+    /// Забыть всё, что блоки закэшировали о домене, вместе с
+    /// промежуточными записями: его таблицы сейчас вернутся в пул.
+    pub fn flush_whole_domain(&self, domain: &dyn IommuDomain) -> Result<(), IommuError> {
+        self.flush_range(domain, DmaAddress::new(0), usize::MAX, true)
     }
 
     /// Описание для смоука.
@@ -1318,27 +1302,32 @@ impl IommuBackend for AmdVi {
         unit_index(&self.units.lock(), dev.as_u32()).is_some()
     }
 
-    fn new_domain(&self) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
-        let d = self.new_domain_inner().map_err(|e| match e {
-            AmdError::OutOfMemory => IommuError::OutOfMemory,
-            _ => IommuError::NotSupported,
-        })?;
-        Ok(Box::new(d))
+    fn new_domain(&self, _dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
+        Ok(Box::new(self.new_domain_inner()?))
+    }
+
+    fn retire_domain(&self, domain: Box<dyn IommuDomain + Send>) {
+        let root = domain.root().as_usize() as u64;
+        drop(domain);
+        let known = self.domains.lock().remove(root);
+        if known.is_some() {
+            // SAFETY: дерево построил `AmdDomain` из страниц `alloc`; DTE
+            // устройства и его алиаса переписаны, кэши домена сброшены
+            // вместе с промежуточными записями (контракт трейта), самого
+            // домена уже нет.
+            unsafe { free_tree(root, self.hhdm, self.alloc) };
+        }
     }
 
     fn attach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
-        // Приведение к AmdDomain: бэкенд создаёт домены сам.
-        let d = unsafe {
-            (domain as *mut dyn IommuDomain as *mut AmdDomain).as_ref().ok_or(IommuError::NotSupported)?
-        };
+        let root = domain.root().as_usize() as u64;
         let mut units = self.units.lock();
         let ui = unit_index(&units, dev.as_u32()).ok_or(IommuError::NotBehind)?;
         // Сначала маска: инвалидации после attach уже должны идти сюда.
-        self.mark_attached(d.root_phys, ui);
+        let did = self.domains.lock().mark(root, ui).ok_or(IommuError::NotBehind)?.did;
         let unit = &mut units[ui];
         unit.drain_events();
-        unit.write_dte_aliased(dev.as_u32() as u16, domain_dte(d.root_phys, d.did))
-            .map_err(|_| IommuError::NotBehind)
+        Ok(unit.write_dte_aliased(dev.as_u32() as u16, domain_dte(root, did))?)
     }
 
     fn detach(&self, dev: DeviceId) -> Result<(), IommuError> {
@@ -1353,12 +1342,13 @@ impl IommuBackend for AmdVi {
             Some((root, did)) => domain_dte(root, did),
             None => deny_dte(),
         };
-        unit.write_dte_aliased(id, dte).map_err(|_| IommuError::NotBehind)
+        Ok(unit.write_dte_aliased(id, dte)?)
     }
 
-    fn set_bypass(&self, dev: DeviceId, _bypass: bool) -> Result<(), IommuError> {
-        // Транзит (V=1, TV=0) не выдаём: блокируем как detach.
-        self.detach(dev)
+    fn untranslated(&self) -> &'static [(u64, u64)] {
+        // Вторая область — служебные адреса HyperTransport (спека 2.1.2,
+        // таблица 3): FD_0000_0000h..FF_FFFF_FFFFh.
+        &[MSI_WINDOW, (0xFD_0000_0000, 0x3_0000_0000)]
     }
 }
 
@@ -1397,10 +1387,14 @@ impl MsiController for AmdVi {
     fn free_message(&self, irq: IrqId) -> Result<(), MsiError> {
         let mut book = self.msi_book.lock();
         let at = book.iter().position(|e| e.0 == irq.as_u32()).ok_or(MsiError::NotAllocated)?;
-        let (_, id, index) = book.swap_remove(at);
-        let mut units = self.units.lock();
-        let ui = unit_index(&units, u32::from(id)).ok_or(MsiError::NotAllocated)?;
-        units[ui].irte_write(id, index, None)
+        let (_, id, index) = book[at];
+        {
+            let mut units = self.units.lock();
+            let ui = unit_index(&units, u32::from(id)).ok_or(MsiError::NotAllocated)?;
+            units[ui].irte_write(id, index, None)?;
+        }
+        book.swap_remove(at);
+        Ok(())
     }
 
     fn route_message(&self, irq: IrqId, cpu: CpuId) -> Result<(), MsiError> {

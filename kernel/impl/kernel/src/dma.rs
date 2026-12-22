@@ -52,6 +52,9 @@ trait FlushHost {
         -> Result<(), IommuError>;
     fn flush_unmap(&self, domain: &dyn IommuDomain, iova: DmaAddress, len: usize)
         -> Result<(), IommuError>;
+    /// Every translation of the domain, cached table entries included:
+    /// what must precede [`IommuBackend::retire_domain`].
+    fn flush_domain(&self, domain: &dyn IommuDomain) -> Result<(), IommuError>;
 }
 
 #[derive(Clone, Copy)]
@@ -213,6 +216,9 @@ impl FlushHost for Vtd {
     fn flush_unmap(&self, domain: &dyn IommuDomain, iova: DmaAddress, len: usize) -> Result<(), IommuError> {
         self.flush_domain_after_unmap(domain, iova, len)
     }
+    fn flush_domain(&self, domain: &dyn IommuDomain) -> Result<(), IommuError> {
+        self.flush_whole_domain(domain)
+    }
 }
 
 impl FlushHost for AmdVi {
@@ -221,6 +227,9 @@ impl FlushHost for AmdVi {
     }
     fn flush_unmap(&self, domain: &dyn IommuDomain, iova: DmaAddress, len: usize) -> Result<(), IommuError> {
         self.flush_domain_after_unmap(domain, iova, len)
+    }
+    fn flush_domain(&self, domain: &dyn IommuDomain) -> Result<(), IommuError> {
+        self.flush_whole_domain(domain)
     }
 }
 
@@ -242,6 +251,26 @@ struct BackendBridge<B: FlushHost + IommuBackend + MsiController + 'static> {
 }
 
 impl<B: FlushHost + IommuBackend + MsiController + 'static> BackendBridge<B> {
+    /// Identity-maps the firmware's regions of `dev` into its new domain.
+    fn map_firmware_regions(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
+        for region in self.rmrr.iter().filter(|r| r.target.contains(dev)) {
+            for offset in (0..region.len).step_by(4096) {
+                let address = region.base + offset;
+                let iova = DmaAddress::new(address as usize);
+                if let Some((phys, flags)) = domain.translate(iova) {
+                    if phys.as_usize() as u64 != address || !flags.contains(region.flags) {
+                        return Err(IommuError::AlreadyMapped);
+                    }
+                    continue;
+                }
+                domain.map(iova, PhysicalAddress::new(address as usize), 4096,
+                    PageSize::Kb4, region.flags)?;
+            }
+            self.backend.flush_map(domain, DmaAddress::new(region.base as usize), region.len as usize)?;
+        }
+        Ok(())
+    }
+
     /// Физический APIC ID логического ядра (маршрут доставки MSI).
     fn apic_of(&self, cpu: CpuId) -> CpuId {
         let idx = cpu.as_u32() as usize;
@@ -260,35 +289,35 @@ impl<B: FlushHost + IommuBackend + MsiController + 'static> DmaBridge for Backen
     }
 
     fn attach_new_domain(&self, dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
-        let mut domain = self.backend.new_domain()?;
-        for region in self.rmrr.iter().filter(|r| r.target.contains(dev)) {
-            for offset in (0..region.len).step_by(4096) {
-                let address = region.base + offset;
-                let iova = DmaAddress::new(address as usize);
-                if let Some((phys, flags)) = domain.translate(iova) {
-                    if phys.as_usize() as u64 != address || !flags.contains(region.flags) {
-                        return Err(IommuError::AlreadyMapped);
-                    }
-                    continue;
-                }
-                domain.map(iova, PhysicalAddress::new(address as usize), 4096,
-                    PageSize::Kb4, region.flags)?;
-            }
-            self.backend.flush_map(&*domain, DmaAddress::new(region.base as usize), region.len as usize)?;
+        let mut domain = self.backend.new_domain(dev)?;
+        if let Err(e) = self.map_firmware_regions(dev, &mut *domain) {
+            // No device has seen this domain.
+            self.backend.retire_domain(domain);
+            return Err(e);
         }
-        self.backend.attach(dev, &mut *domain)?;
+        if let Err(e) = self.backend.attach(dev, &mut *domain) {
+            // The device may already walk the tables: they go back only
+            // if it is certainly off them. Otherwise they stay allocated.
+            if self.backend.detach(dev).is_ok() && self.backend.flush_domain(&*domain).is_ok() {
+                self.backend.retire_domain(domain);
+            }
+            return Err(e);
+        }
         Ok(domain)
     }
 
-    fn reserved_ranges(&self, dev: DeviceId) -> Vec<(u64, u64)> {
-        let (window, len) = self.iova_window();
-        let start = window.as_usize() as u64;
-        let end = start + len as u64;
-        self.rmrr.iter().filter(|r| r.target.contains(dev)).filter_map(|r| {
-            let first = r.base.max(start);
-            let last = (r.base + r.len).min(end);
-            (first < last).then_some((first, last - first))
-        }).collect()
+    fn reserved_ranges(
+        &self,
+        dev: DeviceId,
+        each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
+    ) -> Result<(), IommuError> {
+        for &(base, len) in self.backend.untranslated() {
+            each(base, len)?;
+        }
+        for region in self.rmrr.iter().filter(|r| r.target.contains(dev)) {
+            each(region.base, region.len)?;
+        }
+        Ok(())
     }
 
     fn map(
@@ -300,8 +329,10 @@ impl<B: FlushHost + IommuBackend + MsiController + 'static> DmaBridge for Backen
         flags: DmaFlags,
     ) -> Result<(), IommuError> {
         domain.map(iova, phys, len, PageSize::Kb4, flags)?;
-        // IOTLB-инвалидация домена: типизированный путь бэкенда.
-        self.backend.flush_map(domain, iova, len)
+        // IOTLB-инвалидация домена: типизированный путь бэкенда. Отказ —
+        // не откат: страницы уже в таблицах, и устройство могло их
+        // увидеть (`NotFlushed` велит вызывающему держать память).
+        self.backend.flush_map(domain, iova, len).map_err(|_| IommuError::NotFlushed)
     }
 
     fn unmap(
@@ -315,18 +346,21 @@ impl<B: FlushHost + IommuBackend + MsiController + 'static> DmaBridge for Backen
         Ok(phys)
     }
 
-    fn iova_window(&self) -> (DmaAddress, usize) {
-        (DmaAddress::new(0x1000), 1 << 47)
+    fn iova_window(&self, dev: DeviceId) -> (DmaAddress, usize) {
+        self.backend.iova_window(dev)
     }
 
     fn detach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
-        // Context (VT-d: + context-cache invalidation; AMD-Vi: DTE V=0),
-        // then the domain's IOTLB and paging-structure caches — both
-        // synchronous (QI wait / completion wait), so on return no
+        // Context (VT-d: + context-cache invalidation; AMD-Vi: the DTE
+        // refuses), then the domain's IOTLB and paging-structure caches —
+        // both synchronous (QI wait / completion wait), so on return no
         // cached translation of the domain is left.
         self.backend.detach(dev)?;
-        let (base, len) = self.iova_window();
-        self.backend.flush_unmap(domain, base, len)
+        self.backend.flush_domain(domain)
+    }
+
+    fn retire_domain(&self, domain: Box<dyn IommuDomain + Send>) {
+        self.backend.retire_domain(domain);
     }
 
     // ---------- Шаг 25: MSI-X ----------
