@@ -14,6 +14,7 @@
 //! | `TG_QUOTA_CHANNELS` | `IPC_CHANNEL_CREATE` — канал, группа вызывающего | `CAP_REVOKE` над капом канала (graceful-close запись НЕ снимает) |
 //! | `TG_QUOTA_GROUPS` | `TASK_GROUP_CREATE` — ребёнок (делает сама таблица) | `TASK_GROUP_DESTROY` |
 //! | `TG_QUOTA_CAPS` | не заряд: `AS_CREATE` применяет лимит к кап-таблицам нового процесса | — (живёт в пер-процессных `ObjectTable`) |
+//! | `TG_QUOTA_PRIO` | не заряд: `TASK_CTX_CREATE` и `TASK_SET_PRIO` сверяют приоритет с группой владельца задачи | — |
 //!
 //! # Правило зарядки
 //!
@@ -47,11 +48,14 @@
 
 use system_types::capability::{CapabilityData, Rights};
 use system_types::kobject::TaskGroupKObj;
-use system_types::task_group::{TaskGroupError, TG_QUOTA_CAPS, TG_QUOTA_KINDS, TG_QUOTA_UNLIMITED};
+use system_types::task_group::{
+    TaskGroupError, TG_QUOTA_CAPS, TG_QUOTA_KINDS, TG_QUOTA_PRIO, TG_QUOTA_UNLIMITED,
+};
 use system_types::task::{cap_handle_index, CapId, ProcessId, CAP_QUOTA_MAX};
 #[cfg(doc)]
 use system_types::task::DEFAULT_CAP_QUOTA;
 use system_types::traits::arch::Arch;
+use task_manager::registry::MAX_SHADOW_PRIO;
 
 use alloc::vec::Vec;
 
@@ -174,7 +178,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// потребления допустим: живое не отнимается, отказ получают новые
     /// заряды (cgroups-семантика). Нулевой `TG_QUOTA_CAPS` —
     /// `BAD_ARGUMENT`: нулевые кап-таблицы бессмысленны; лимиты прочих
-    /// видов в 0 допустимы (полный запрет новых зарядов).
+    /// видов в 0 допустимы (полный запрет новых зарядов). `TG_QUOTA_PRIO`
+    /// — номер приоритета: за полосой приоритетов — `BAD_ARGUMENT`
+    /// (такой лимит запретил бы заводить потоки вообще).
     pub fn task_group_limit(
         &self,
         ctx: &SyscallCtx<'a>,
@@ -186,6 +192,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
             return Err(SysError::TaskGroup(TaskGroupError::BadQuota(quota_kind)));
         }
         if quota_kind == TG_QUOTA_CAPS && value == 0 {
+            return Err(SysError::BadArgument);
+        }
+        if quota_kind == TG_QUOTA_PRIO && value != TG_QUOTA_UNLIMITED && value > MAX_SHADOW_PRIO as u64 {
             return Err(SysError::BadArgument);
         }
         let groups = self.groups.ok_or(SysError::Unavailable)?;
@@ -310,6 +319,26 @@ impl<'a, A: Arch> Syscall<'a, A> {
             return;
         };
         groups.refund(g, kind, amount);
+    }
+
+    /// Вправе ли задача группы `group` просить приоритет `prio`
+    /// (`TG_QUOTA_PRIO`, строжайший на цепочке). Группа — владельца
+    /// ЗАДАЧИ, кто бы ни просил: лимит ограничивает то, что в группе
+    /// исполняется. `None`-группа (boot-легаси) — вне учёта.
+    pub(crate) fn check_prio(&self, group: Option<usize>, prio: usize) -> Result<(), SysError> {
+        let Some(group) = group else {
+            return Ok(());
+        };
+        let groups = self.groups.ok_or(SysError::Unavailable)?;
+        let best = groups.best_prio(group).map_err(SysError::TaskGroup)?;
+        if (prio as u64) < best {
+            return Err(SysError::TaskGroup(TaskGroupError::Quota {
+                kind: TG_QUOTA_PRIO,
+                requested: prio as u64,
+                available: best,
+            }));
+        }
+        Ok(())
     }
 
     /// Наследуемый потолок кап-таблиц процесса группы (`TG_QUOTA_CAPS`;
@@ -542,6 +571,72 @@ mod tests {
             [tcb, abi::CAP_KIND_OWNED, 128, 0, 0, 0],
         );
         assert_eq!(usage_of(&c, g, TG_QUOTA_WORKERS), 2);
+    }
+
+    /// Приоритет потоков ограничивает группа их владельца, кто бы ни
+    /// просил; отказ не оставляет следов, а наследование (PI) им не
+    /// связано.
+    #[test]
+    fn prio_limit_binds_the_groups_tasks() {
+        let c = setup();
+        let bound = make_group(&c);
+        let limit = |g, value: usize| {
+            [g, abi::CAP_KIND_OWNED, TG_QUOTA_PRIO, value, 0, 0]
+        };
+        ok(&c, abi::SYS_TASK_GROUP_LIMIT, limit(bound, 96));
+        assert_eq!(quota_of(&c, bound, TG_QUOTA_PRIO), (96, 0));
+        // Номер за полосой приоритетов запретил бы потоки вообще.
+        for bad in [MAX_SHADOW_PRIO + 1, usize::MAX - 1] {
+            assert_eq!(err(&c, abi::SYS_TASK_GROUP_LIMIT, limit(bound, bad)), code::BAD_ARGUMENT);
+        }
+        // Держатель дочерней группы лимит предка не ослабит.
+        let g = ok(&c, abi::SYS_TASK_GROUP_CREATE, [bound, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        ok(&c, abi::SYS_TASK_GROUP_LIMIT, limit(g, 0));
+        ok(&c, abi::SYS_TASK_GROUP_LIMIT, limit(g, u64::MAX as usize));
+
+        let as_new = ok(&c, abi::SYS_AS_CREATE, [g, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let tcb = ok(&c, abi::SYS_TASK_CREATE, [as_new, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let create = |tcb, prio| [tcb, abi::CAP_KIND_OWNED, prio, 0, 0, 0];
+        for refused in [0, 95] {
+            assert_eq!(
+                err(&c, abi::SYS_TASK_CTX_CREATE, create(tcb, refused)),
+                code::TASK_GROUP_QUOTA
+            );
+        }
+        assert_eq!(usage_of(&c, g, TG_QUOTA_WORKERS), 0, "отказ ничего не списал");
+        let thread = ok(&c, abi::SYS_TASK_CTX_CREATE, create(tcb, 96));
+
+        // Просит вызывающий из корневой группы — судят группу задачи.
+        let set = |prio| [thread, abi::CAP_KIND_OWNED, prio, 0, 0, 0];
+        let object_id = c
+            .env
+            .procs
+            .with_process_ref(c.pid, |p| {
+                p.owned_cap(CapId::<system_types::kobject::TaskKObj>::new(cap_handle_index(thread)))
+                    .unwrap()
+                    .object_id()
+            })
+            .unwrap();
+        let tid = crate::task::unpack_task_id(object_id).unwrap();
+        let prios = || {
+            let mut got = (0, 0);
+            c.env.reg.update_task(tid, |rec| got = (rec.base_prio, rec.prio)).unwrap();
+            got
+        };
+        assert_eq!(err(&c, abi::SYS_TASK_SET_PRIO, set(95)), code::TASK_GROUP_QUOTA);
+        assert_eq!(prios(), (96, 96), "отказ не тронул запись");
+        ok(&c, abi::SYS_TASK_SET_PRIO, set(130));
+        ok(&c, abi::SYS_TASK_SET_PRIO, set(96));
+        assert_eq!(prios(), (96, 96));
+
+        // Наследование поднимает и её: ждущий важнее лимита.
+        c.env.nt.boost(&c.env.reg, tid, 10).unwrap();
+        assert_eq!(prios(), (96, 10));
+
+        // Вне группы — как прежде.
+        let as_root = ok(&c, abi::SYS_AS_CREATE, [c.group, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let free = ok(&c, abi::SYS_TASK_CREATE, [as_root, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        ok(&c, abi::SYS_TASK_CTX_CREATE, create(free, 0));
     }
 
     #[test]

@@ -168,6 +168,8 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_UPCALL_BLOCK      87 /* on (0/1) -> old */
 #define NOMAD_SYS_MEM_RESERVE       88 /* pool, kinds, as, va, len, rights: commit on first touch */
 #define NOMAD_SYS_MEM_UNRESERVE     89 /* as, kind, va, len: drop reserves + their committed pages */
+#define NOMAD_SYS_AS_SNAPSHOT       91 /* source, destination, pool, kind, skip_page: copy the private pages */
+#define NOMAD_SYS_AS_SNAPSHOT_RANGE 92 /* source, destination, pool, kind, start, end */
 #define NOMAD_STATS_MEMORY          (UINT64_MAX - 1) /* CPU_STATS: free, rdx = total frames */
 #define NOMAD_SYS_TIME_REALTIME     66
 #define NOMAD_SYS_TIME_SET_REALTIME 67
@@ -404,8 +406,12 @@ typedef struct nomad_resdesc {
  * списывается из WORKERS приёмника: воркер остаётся в квоте донора
  * (work-conserving), но предел займов защищает группу от донат-шторма. */
 #define NOMAD_TG_QUOTA_LOANS      7
+/* Самый важный приоритет (меньше — важнее), который могут просить задачи
+ * группы (TASK_CTX_CREATE, TASK_SET_PRIO). Действует строжайший лимит
+ * цепочки. Не счётчик: usage для вида не ведётся. */
+#define NOMAD_TG_QUOTA_PRIO       8
 /* Число видов. */
-#define NOMAD_TG_QUOTA_KINDS      8
+#define NOMAD_TG_QUOTA_KINDS      9
 /* «Без лимита» (значение по умолчанию). */
 #define NOMAD_TG_QUOTA_UNLIMITED  UINT64_MAX
 /* Шаг 24: флаги и слова новых сисколлов. */
@@ -1271,7 +1277,9 @@ static inline int64_t nomad_task_yield(void)
     return nomad_syscall0(NOMAD_SYS_TASK_YIELD);
 }
 
-/** `TASK_SET_PRIO(task, kind, prio)` (право SCHED): базовый приоритет. */
+/** `TASK_SET_PRIO(task, kind, prio)` (право SCHED): базовый приоритет.
+ *  Важнее, чем разрешено группе задачи (NOMAD_TG_QUOTA_PRIO), —
+ *  TASK_GROUP_QUOTA. */
 static inline int64_t nomad_task_set_prio(nomad_cap_t task,
                                            enum nomad_cap_kind kind,
                                            uint64_t prio)

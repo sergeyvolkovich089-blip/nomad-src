@@ -275,8 +275,12 @@ pub const TG_QUOTA_CAPS: usize = 6;
 /// Одалженные воркеры (шаг 23, URPC): заряд — WORKER_DONATE (группе
 /// приёмника), возврат — WORKER_RETURN и смерть донат-воркера.
 pub const TG_QUOTA_LOANS: usize = 7;
+/// Самый важный приоритет (меньше — важнее), который могут просить задачи
+/// группы (TASK_CTX_CREATE, TASK_SET_PRIO). Действует строжайший лимит
+/// цепочки. Не счётчик: usage для вида не ведётся.
+pub const TG_QUOTA_PRIO: usize = 8;
 /// Число видов квот.
-pub const TG_QUOTA_KINDS: usize = 8;
+pub const TG_QUOTA_KINDS: usize = 9;
 /// «Без лимита» (значение по умолчанию).
 pub const TG_QUOTA_UNLIMITED: u64 = u64::MAX;
 

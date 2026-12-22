@@ -27,14 +27,15 @@
 //!
 //! # Виды квот («символы»)
 //!
-//! Виды — именованные константы [`TG_QUOTA_MEM`]..[`TG_QUOTA_CAPS`]:
+//! Виды — именованные константы [`TG_QUOTA_MEM`]..[`TG_QUOTA_PRIO`]:
 //! заряд идёт в точке создания ресурса, возврат — в точке освобождения
 //! (см. `system_impl::task_group`, где перечислены все пары). Квоты
 //! считаются в «единицах ресурса»: память — в страницах 4К, остальное —
 //! штуками. [`TG_QUOTA_CAPS`] отличается по природе: это не счётчик, а
 //! ПАРАМЕТР — пер-процессная квота кап-таблиц (план 3.6.2), которую
 //! наследуют новые процессы группы (`AS_CREATE` применяет её к их
-//! таблицам владения/ссылок).
+//! таблицам владения/ссылок). [`TG_QUOTA_PRIO`] — тоже параметр: самый
+//! важный приоритет, который могут просить задачи группы.
 //!
 //! # Порядок локов
 //!
@@ -112,9 +113,17 @@ pub const TG_QUOTA_CAPS: usize = 6;
 /// приёмника (воркер остаётся в квоте донора — work-conserving), но
 /// ограничивает, сколько чужих воркеров группа обязана терпеть (анти-DoS).
 pub const TG_QUOTA_LOANS: usize = 7;
+/// Самый важный приоритет (меньше — важнее), который могут просить
+/// задачи группы: `TASK_CTX_CREATE` и `TASK_SET_PRIO` с меньшим числом
+/// получают отказ. Действует строжайший лимит цепочки
+/// ([`TaskGroupTable::best_prio`]): держатель `WRITE` на группе не
+/// ослабит лимит предка. НЕ счётчик: usage не ведётся; живые задачи
+/// новый лимит не трогает, а наследование приоритета (PI) им не связано —
+/// это срочность ждущего, а не просьба владельца.
+pub const TG_QUOTA_PRIO: usize = 8;
 
 /// Число видов квот.
-pub const TG_QUOTA_KINDS: usize = 8;
+pub const TG_QUOTA_KINDS: usize = 9;
 
 /// «Без лимита»: значение по умолчанию для всех видов у новой группы.
 pub const TG_QUOTA_UNLIMITED: u64 = u64::MAX;
@@ -325,6 +334,24 @@ impl TaskGroupTable {
         })
     }
 
+    /// Самый важный приоритет, разрешённый задачам группы `object_id`:
+    /// строжайший [`TG_QUOTA_PRIO`] на пути к корню (`0` — лимита нет).
+    /// Локи по одному, без аллокаций.
+    pub fn best_prio(&self, object_id: usize) -> Result<u64, TaskGroupError> {
+        let mut best = 0;
+        let mut current = Some(object_id);
+        while let Some(oid) = current {
+            let guard = self.slot(oid)?;
+            let rec = guard.as_ref().ok_or(TaskGroupError::NoSuchGroup(oid))?;
+            let limit = rec.limit[TG_QUOTA_PRIO];
+            if limit != TG_QUOTA_UNLIMITED {
+                best = best.max(limit);
+            }
+            current = rec.parent;
+        }
+        Ok(best)
+    }
+
     /// Заряд `amount` единиц вида `kind` группе и всем её предкам
     /// (walk-up): цепочка собирается без локов (родительство иммутабельно),
     /// затем локи всех узлов берутся снизу вверх, лимиты проверяются на
@@ -496,6 +523,29 @@ mod tests {
         TaskGroupTable::new(max)
     }
 
+    /// Приоритет ограничивает строжайший лимит цепочки: потомок может
+    /// ужесточить его, но не ослабить; у соседа — только общий предок.
+    #[test]
+    fn the_strictest_priority_on_the_chain_binds() {
+        let t = table(8);
+        let root = t.create(None).unwrap();
+        let bound = t.create(Some(root)).unwrap();
+        let child = t.create(Some(bound)).unwrap();
+        let other = t.create(Some(root)).unwrap();
+        t.set_limit(bound, TG_QUOTA_PRIO, 96).unwrap();
+        assert_eq!(t.best_prio(child), Ok(96), "лимит предка действует");
+        t.set_limit(child, TG_QUOTA_PRIO, 0).unwrap();
+        assert_eq!(t.best_prio(child), Ok(96), "потомок его не ослабит");
+        t.set_limit(child, TG_QUOTA_PRIO, 120).unwrap();
+        assert_eq!(t.best_prio(child), Ok(120), "но ужесточит");
+        assert_eq!(t.best_prio(bound), Ok(96), "предка это не касается");
+        assert_eq!(t.best_prio(other), Ok(0));
+        t.set_limit(child, TG_QUOTA_PRIO, TG_QUOTA_UNLIMITED).unwrap();
+        assert_eq!(t.best_prio(child), Ok(96), "«без лимита» — не строжайший");
+        t.release(child).unwrap();
+        assert_eq!(t.best_prio(child), Err(TaskGroupError::NoSuchGroup(child)));
+    }
+
     #[test]
     fn root_and_child_creation_charges_parent_groups() {
         let t = table(8);
@@ -518,6 +568,8 @@ mod tests {
             child
         );
         let _ = grand;
+        // Приоритет: у новой группы лимита нет.
+        assert_eq!(t.best_prio(grand), Ok(0));
     }
 
     #[test]

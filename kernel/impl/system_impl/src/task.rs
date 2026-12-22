@@ -257,6 +257,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let glue = self.spawn.ok_or(SysError::Unavailable)?;
         let groups = self.groups.ok_or(SysError::Unavailable)?;
         let group = self.procs.with_process_ref(owner, |p| p.group())?;
+        self.check_prio(group, prio)?;
         if let Some(group) = group {
             groups.charge(group, TG_QUOTA_WORKERS, 1).map_err(SysError::TaskGroup)?;
         }
@@ -898,7 +899,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// `TASK_SET_PRIO(task, task_kind, prio)` — право `SCHED`.
     ///
     /// Меняет БАЗОВЫЙ приоритет (бустнутая PI-задача сохраняет
-    /// эффективный до unboost). Home-ядро задачи — перестановка ключей
+    /// эффективный до unboost). Важнее, чем разрешено группе владельца
+    /// задачи (`TG_QUOTA_PRIO`), — `TASK_GROUP_QUOTA`, запись не тронута.
+    /// Home-ядро задачи — перестановка ключей
     /// куч сразу (`RunQueue::reprio`); чужое увидит новый приоритет на
     /// своём ближайшем тике (`TaskRegistry::take_new_prio`).
     pub fn task_set_prio(
@@ -914,6 +917,16 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
         let object_id = self.resolve_cap_object::<TaskKObj>(ctx, args[0], kind, Rights::SCHED)?;
         let tid = unpack_task_id(object_id).ok_or(SysError::BadCapHandle(args[0]))?;
+        // Владелец задачи неизменен: группа читается до правки, под
+        // локом записи — ни ячеек процессов, ни групп.
+        let mut owner = None;
+        self.reg
+            .update_task(tid, |rec| owner = Some(rec.task.owner))
+            .map_err(SysError::Registry)?;
+        if let Some(owner) = owner {
+            let group = self.procs.with_process_ref(owner, |p| p.group())?;
+            self.check_prio(group, prio)?;
+        }
         let mut home = None;
         let mut pending = false;
         self.reg
