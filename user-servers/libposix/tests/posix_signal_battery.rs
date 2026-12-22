@@ -17,8 +17,8 @@ use mimoza_libposix::fnmatch::{
 };
 use mimoza_libposix::netsock::SockaddrIn;
 use mimoza_libposix::signal::{
-    SigHandler, Sigaction, Sigset, SIGALRM, SIGCHLD, SIGINT, SIGKILL, SIGPIPE, SIGUSR1,
-    SIGUSR2,
+    SigHandler, Sigaction, Sigset, SIGALRM, SIGCHLD, SIGHUP, SIGINT, SIGKILL, SIGPIPE,
+    SIGUSR1, SIGUSR2,
 };
 use mimoza_libposix::stat::{Stat, Timespec};
 use mimoza_libposix::task::{
@@ -31,7 +31,7 @@ use mimoza_libposix::{
     PollFd, POLLIN, Posix, Sleeper, StreamSession, TaskPlane, F_GETFL, F_SETFL, O_NONBLOCK,
 };
 use std::boxed::Box;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::string::String;
@@ -203,6 +203,8 @@ struct RecTask {
     spawned: Vec<u64>,
     dead: BTreeMap<u64, i32>,
     last_request: Option<SpawnRequest>,
+    /// Signals of other processes, not noticed yet.
+    door: Rc<RefCell<Vec<u64>>>,
 }
 
 impl RecTask {
@@ -258,6 +260,9 @@ impl TaskPlane for RecTask {
     fn exit(&self, _status: i32) -> ! {
         unreachable!("the battery never arms a default-terminative delivery")
     }
+    fn drain_signals(&mut self, land: &mut dyn FnMut(u64)) {
+        self.door.borrow_mut().drain(..).for_each(land);
+    }
 }
 
 /// The fake planes bundle (the battery's own composition root —
@@ -307,6 +312,8 @@ impl Planes for SigPlanes {
 struct RecConsole {
     pending: Rc<RefCell<Vec<u8>>>,
     out: Rc<RefCell<Vec<u8>>>,
+    door: Rc<RefCell<Vec<u64>>>,
+    hangs_up: Rc<Cell<bool>>,
 }
 impl Console for RecConsole {
     fn write(&mut self, data: &[u8]) -> Result<usize, Errno> {
@@ -327,6 +334,13 @@ impl Console for RecConsole {
     fn is_tty(&self) -> bool {
         true
     }
+    /// Hangs up at the very moment it is asked, its `SIGHUP` first.
+    fn hung_up(&mut self) -> bool {
+        if self.hangs_up.get() {
+            self.door.borrow_mut().push(SIGHUP as u64);
+        }
+        self.hangs_up.get()
+    }
 }
 
 /// The battery's birth: the clock cell, the console captures, the
@@ -337,6 +351,7 @@ struct Rig {
     asked: Rc<RefCell<u64>>,
     pending: Rc<RefCell<Vec<u8>>>,
     out: Rc<RefCell<Vec<u8>>>,
+    hangs_up: Rc<Cell<bool>>,
     /// Held for the test's lifetime: the handlers write one shared
     /// `CAUGHT`, so the battery's tests must not interleave.
     _serial: std::sync::MutexGuard<'static, ()>,
@@ -364,12 +379,14 @@ fn rig() -> Rig {
     let asked = Rc::new(RefCell::new(0u64));
     let pending = Rc::new(RefCell::new(Vec::new()));
     let out = Rc::new(RefCell::new(Vec::new()));
+    let task = RecTask::default();
+    let (door, hangs_up) = (Rc::clone(&task.door), Rc::new(Cell::new(false)));
     let planes = SigPlanes {
         dev: EmptyDev,
         net: DryNet,
         clock: AdvClock { now: Rc::clone(&now) },
         sleeper: AdvSleeper { now: Rc::clone(&now), asked: Rc::clone(&asked) },
-        task: RecTask::default(),
+        task,
         stream: RecStream,
         mem: FakeMem::new(64),
         thread: mimoza_libposix::thread::FakeThread::new(),
@@ -377,9 +394,11 @@ fn rig() -> Rig {
     let console = RecConsole {
         pending: Rc::clone(&pending),
         out: Rc::clone(&out),
+        door,
+        hangs_up: Rc::clone(&hangs_up),
     };
     let p = Posix::with_cwd_and_planes(TreeVfs, console, planes, "/");
-    Rig { p, now, asked, pending, out, _serial: serial }
+    Rig { p, now, asked, pending, out, hangs_up, _serial: serial }
 }
 
 /// The handler's own counter (the C contract's shape).
@@ -457,6 +476,19 @@ fn eintr_swaps_the_dry_console() {
     let (pr, _pw) = r.p.pipe().unwrap();
     r.p.kill(4242, SIGUSR1).unwrap();
     assert_eq!(r.p.read(pr, &mut buf), Err(Errno::Intr));
+}
+
+/// A terminal sends `SIGHUP` before it ends the input: the read that
+/// finds the end delivers it, also when both came after the call began.
+#[test]
+fn a_hangup_comes_before_the_end_of_input() {
+    let mut r = rig();
+    r.p.sigaction(SIGHUP, Some(catch())).unwrap();
+    CAUGHT.store(0, Ordering::Relaxed);
+    r.hangs_up.set(true);
+    assert_eq!(r.p.read(0, &mut [0u8; 8]), Ok(0));
+    assert!(mimoza_libposix::api::blocking::deliver(&mut r.p));
+    assert_eq!(CAUGHT.load(Ordering::Relaxed), SIGHUP);
 }
 
 /// The mask words: a blocked signal stays pending (sigpending names

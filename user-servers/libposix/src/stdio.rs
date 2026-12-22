@@ -272,12 +272,14 @@ pub(crate) fn line_read(dev: &dyn LineDev, cx: &mut Cx, buf: &mut [u8]) -> Resul
     if buf.is_empty() {
         return Ok(0);
     }
-    if dev.hung_up(cx) && !dev.has_ready(cx) {
-        return Ok(0);
-    }
     if !dev.has_ready(cx) {
-        match pump(dev, cx, buf.len(), true) {
-            Ok(0) => return Ok(0),
+        match if dev.hung_up(cx) { Ok(0) } else { pump(dev, cx, buf.len(), true) } {
+            // A line that hangs up sends its SIGHUP before it ends: the
+            // program sees them in this order too.
+            Ok(0) => {
+                cx.poll_gate();
+                return Ok(0);
+            }
             Err(Errno::Again) => return Err(cx.would_block()),
             r => r?,
         };

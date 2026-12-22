@@ -343,12 +343,13 @@ impl PtyCore {
                 // goes first, the end of input after it (as Linux: the
                 // slave's reader sees the signal pending before its EOF).
                 if tx.last_writer() {
-                    self.u32(P_FLAGS).fetch_or(F_HANGUP, AcqRel);
                     let (_, fg) = self.job_words();
                     if fg != 0 {
                         let _ = cx.planes.task().signal_group(fg, crate::signal::SIGHUP);
                         let _ = cx.planes.task().signal_group(fg, crate::signal::SIGCONT);
                     }
+                    // The flag alone ends a read that begins now.
+                    self.u32(P_FLAGS).fetch_or(F_HANGUP, AcqRel);
                 }
                 let _ = tx.close(cx);
                 let _ = rx.close(cx);
