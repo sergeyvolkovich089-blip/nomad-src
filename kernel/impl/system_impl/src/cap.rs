@@ -1054,15 +1054,18 @@ impl<'a, A: Arch> Syscall<'a, A> {
         if O::OBJID == TaskGroupKObj::OBJID
             && let Some(groups) = self.groups
         {
-            if let Err(TaskGroupError::NotEmpty) = groups.release(object_id) {
-                // Член появился между предпроверкой и release: вернуть
-                // кап — группа не должна остаться без владельца.
+            // Член появился между предпроверкой и release либо нет
+            // памяти под остаток зарядов: вернуть кап — группа не должна
+            // остаться без владельца.
+            if let Err(e @ (TaskGroupError::NotEmpty | TaskGroupError::OutOfMemory)) =
+                groups.release(object_id)
+            {
                 if let Some(cap) = taken {
                     let _ = self.procs.with_process(ctx.proc, |p| {
                         p.restore_owned_capability::<O>(id, cap);
                     });
                 }
-                return Err(SysError::TaskGroup(TaskGroupError::NotEmpty));
+                return Err(SysError::TaskGroup(e));
             }
         }
         if O::OBJID == TaskGroupKObj::OBJID {

@@ -179,11 +179,18 @@ impl TaskGroupRecord {
 /// `AddressSpaceTable`).
 pub struct TaskGroupTable {
     slots: GenSlots<TaskGroupRecord>,
-    /// Снятые группы: object id -> родитель. Остаточные заряды снятой
-    /// группы (кадры, пережившие процесс, MAP_PIN) возвращаются предкам,
-    /// а не в пустоту (аудит 2026-12-19). Запись живёт до переиспользования
-    /// слота под новую группу (`create` снимает её).
-    released: Mutex<Vec<(usize, usize)>>,
+    /// Снятые группы с непогашенными зарядами. Остаток снятой группы
+    /// (кадры, пережившие процесс, MAP_PIN) возвращается предкам, а не в
+    /// пустоту (аудит 2026-12-19). Надгробие живёт, пока остаток не
+    /// возвращён целиком; у группы без остатка его нет.
+    released: Mutex<Vec<Tombstone>>,
+}
+
+/// Снятая группа, за которой ещё числятся заряды.
+struct Tombstone {
+    object_id: usize,
+    parent: usize,
+    usage: [u64; TG_QUOTA_KINDS],
 }
 
 impl TaskGroupTable {
@@ -191,7 +198,7 @@ impl TaskGroupTable {
     pub fn new(max_groups: usize) -> Self {
         Self {
             slots: GenSlots::new(max_groups),
-            released: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::with_capacity(max_groups)),
         }
     }
 
@@ -234,10 +241,7 @@ impl TaskGroupTable {
             usage: [0; TG_QUOTA_KINDS],
             limit: [TG_QUOTA_UNLIMITED; TG_QUOTA_KINDS],
         });
-        let oid = Self::group_object_id(guard.index());
-        // Слот переиспользован: надгробие прежней группы больше не нужно.
-        self.released.lock().retain(|&(o, _)| o != oid);
-        Ok(oid)
+        Ok(Self::group_object_id(guard.index()))
     }
 
     /// Снапшот записи группы (владелец, usage, лимиты). `None` — записи
@@ -395,9 +399,9 @@ impl TaskGroupTable {
                         rec.usage[kind] = rec.usage[kind].saturating_sub(amount);
                         rec.parent
                     }
-                    None => self.released_parent(oid),
+                    None => self.refund_released(oid, kind, amount),
                 },
-                Err(_) => self.released_parent(oid),
+                Err(_) => self.refund_released(oid, kind, amount),
             };
         }
     }
@@ -409,32 +413,50 @@ impl TaskGroupTable {
     /// (kill-группы в ядре нет: смерть задач — у держателей их капов,
     /// «ядро — нотариус»). Заряд GROUPS родителю возвращает сама
     /// таблица — симметрично `create`.
+    ///
+    /// Остаток других видов (кадры, пережившие процесс) переходит в
+    /// надгробие ДО снятия записи: нет памяти под него — отказ
+    /// [`TaskGroupError::OutOfMemory`], группа остаётся как была.
     pub fn release(&self, object_id: usize) -> Result<TaskGroupRecord, TaskGroupError> {
         let mut guard = self.slot(object_id)?;
-        let rec = guard
-            .take()
-            .ok_or(TaskGroupError::NoSuchGroup(object_id))?;
+        let rec = (*guard).ok_or(TaskGroupError::NoSuchGroup(object_id))?;
         if rec.usage[TG_QUOTA_PROCS] > 0 || rec.usage[TG_QUOTA_GROUPS] > 0 {
-            // Откат take: запись возвращается на место под тем же локом.
-            *guard = Some(rec);
             return Err(TaskGroupError::NotEmpty);
         }
-        drop(guard);
         if let Some(parent) = rec.parent {
-            self.released.lock().push((object_id, parent));
+            if rec.usage.iter().any(|&n| n > 0) {
+                // Под локом ячейки: возврат, ждущий её, увидит уже надгробие.
+                let mut released = self.released.lock();
+                crate::fallible::reserve(&mut released, 1).map_err(|_| TaskGroupError::OutOfMemory)?;
+                released.push(Tombstone { object_id, parent, usage: rec.usage });
+            }
+            *guard = None;
+            drop(guard);
             self.refund(parent, TG_QUOTA_GROUPS, 1);
+        } else {
+            *guard = None;
         }
         Ok(rec)
     }
 
-    /// Родитель снятой группы (надгробие); `None` — группа не снималась
-    /// или была корнем.
-    fn released_parent(&self, object_id: usize) -> Option<usize> {
-        self.released
-            .lock()
-            .iter()
-            .find(|&&(o, _)| o == object_id)
-            .map(|&(_, p)| p)
+    /// Возврат заряда снятой группе: остаток в надгробии уменьшается,
+    /// погашенное целиком снимается. Ответ — родитель, которому вернуть
+    /// дальше; `None` — группа не снималась, была корнем или погашена.
+    fn refund_released(&self, object_id: usize, kind: usize, amount: u64) -> Option<usize> {
+        let mut released = self.released.lock();
+        let at = released.iter().position(|t| t.object_id == object_id)?;
+        let tomb = &mut released[at];
+        tomb.usage[kind] = tomb.usage[kind].saturating_sub(amount);
+        let parent = tomb.parent;
+        if tomb.usage.iter().all(|&n| n == 0) {
+            released.swap_remove(at);
+        }
+        Some(parent)
+    }
+
+    /// Снятых групп с непогашенным остатком (диагностика, тесты).
+    pub fn residual_groups(&self) -> usize {
+        self.released.lock().len()
     }
 
     /// Цепочка узлов «группа -> корень» (без локов: родительство
@@ -665,6 +687,58 @@ mod tests {
         assert_ne!(again, child);
         assert_eq!(t.record_of(grand), None);
         assert_eq!(t.allocated(), 3);
+    }
+
+    /// A released group leaves nothing behind once its charges are back:
+    /// the create/destroy cycle used to add one record per round, forever.
+    #[test]
+    fn a_released_group_is_remembered_only_while_it_owes() {
+        let t = table(4);
+        let root = t.create(None).unwrap();
+        for _ in 0..1000 {
+            let g = t.create(Some(root)).unwrap();
+            t.release(g).unwrap();
+        }
+        assert_eq!(t.residual_groups(), 0, "nothing owed, nothing kept");
+
+        // Frames outlive the group: the charge still walks to the root,
+        // through a released parent too, and the records go with it.
+        let mid = t.create(Some(root)).unwrap();
+        let leaf = t.create(Some(mid)).unwrap();
+        t.charge(leaf, TG_QUOTA_MEM, 5).unwrap();
+        t.release(leaf).unwrap();
+        t.release(mid).unwrap();
+        assert_eq!(t.residual_groups(), 2);
+        // The slots are reused meanwhile: the new groups owe nothing.
+        let (a, b) = (t.create(Some(root)).unwrap(), t.create(Some(root)).unwrap());
+        t.refund(leaf, TG_QUOTA_MEM, 2);
+        assert_eq!(t.record_of(root).unwrap().usage[TG_QUOTA_MEM], 3);
+        assert_eq!(t.residual_groups(), 2);
+        t.refund(leaf, TG_QUOTA_MEM, 3);
+        assert_eq!(t.record_of(root).unwrap().usage[TG_QUOTA_MEM], 0);
+        assert_eq!(t.residual_groups(), 0);
+        for g in [a, b] {
+            assert_eq!(t.record_of(g).unwrap().usage, [0; TG_QUOTA_KINDS]);
+        }
+    }
+
+    #[test]
+    fn a_release_without_memory_for_the_residue_changes_nothing() {
+        let t = table(2);
+        let root = t.create(None).unwrap();
+        // Use up the space reserved at boot.
+        for _ in 0..2 {
+            let g = t.create(Some(root)).unwrap();
+            t.charge(g, TG_QUOTA_MEM, 1).unwrap();
+            t.release(g).unwrap();
+        }
+        let g = t.create(Some(root)).unwrap();
+        t.charge(g, TG_QUOTA_MEM, 1).unwrap();
+        crate::fallible::fail_next_growth();
+        assert_eq!(t.release(g), Err(TaskGroupError::OutOfMemory));
+        assert_eq!(t.record_of(g).unwrap().usage[TG_QUOTA_MEM], 1);
+        assert_eq!(t.record_of(root).unwrap().usage[TG_QUOTA_GROUPS], 1);
+        t.release(g).unwrap();
     }
 
     #[test]
