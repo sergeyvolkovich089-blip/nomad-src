@@ -9,13 +9,17 @@
 //!
 //! **Direction.** Only srv-display calls, the driver only answers. A
 //! call returns when the card has done the work, so the server never
-//! has to guess what the hardware holds. Nothing here may call back
-//! into srv-display: both loops would wait for each other.
+//! has to guess what the hardware holds. The one exception is PRESENT:
+//! it may answer FLIP_PENDING, and FLIP_STATE tells the end. Nothing
+//! here may call back into srv-display: both loops would wait for each
+//! other.
 //!
 //! **Events.** SET_WAKE gives the driver a sender of srv-display's own
-//! doorbell. When the monitors change or the card is lost, the driver
-//! sends one IRQ word with WAKE_LINE there (never blocking) and nothing
-//! more: the server looks with CARD_INFO.
+//! doorbell. The driver sends IRQ words there, never blocking: WAKE_LINE
+//! when the monitors change or the card is lost (the server looks with
+//! CARD_INFO), WAKE_FLIP when a pending present is over (FLIP_STATE). A
+//! word may be lost on a full doorbell, so the server also asks about a
+//! pending present from time to time.
 //!
 //! **Buffers.** srv-display owns the memory. BUF_BEGIN names a buffer
 //! and its layout, BUF_PIECES conveys its frames (READ | MAP
@@ -35,18 +39,27 @@
 //! every buffer.
 
 /// The protocol version this schema describes.
-pub const DISPLAY_BACKEND_VERSION: u64 = 2;
+pub const DISPLAY_BACKEND_VERSION: u64 = 3;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
 /// The outputs one configuration names at most.
 pub const DISPLAY_BACKEND_OUTPUTS_MAX: u64 = 8;
-/// The line number of the driver's wake word.
+/// The line numbers of the driver's wake words.
 pub const DISPLAY_BACKEND_WAKE_LINE: u64 = 1;
+pub const DISPLAY_BACKEND_WAKE_FLIP: u64 = 2;
+/// PRESENT and FLIP_STATE: the image is on the output, or the card is
+/// still at it.
+pub const DISPLAY_BACKEND_FLIP_DONE: u64 = 0;
+pub const DISPLAY_BACKEND_FLIP_PENDING: u64 = 1;
 /// CARD_INFO flags.
 /// PRESENT copies the image into the card: the buffer is free for the
-/// next frame as soon as the call returns, even while it is shown.
+/// next frame as soon as the present is over, even while it is shown.
 pub const DISPLAY_BACKEND_FLAG_SYNC: u64 = 1;
+/// A present is over at the start of a refresh.
+pub const DISPLAY_BACKEND_FLAG_VBLANK: u64 = 2;
+/// The outputs have a cursor.
+pub const DISPLAY_BACKEND_FLAG_CURSOR: u64 = 4;
 
 // Reply statuses: stable, append only.
 
@@ -64,7 +77,7 @@ pub const DISPLAY_BACKEND_E_BAD_MODE: u64 = 4;
 pub const DISPLAY_BACKEND_E_BAD_BUFFER: u64 = 5;
 /// The card cannot drive the whole configuration at once.
 pub const DISPLAY_BACKEND_E_RESOURCES: u64 = 6;
-/// The buffer is on an output.
+/// The buffer is on an output, or the output's last present is pending.
 pub const DISPLAY_BACKEND_E_BUSY: u64 = 7;
 /// The kernel or the card refused memory.
 pub const DISPLAY_BACKEND_E_NO_MEMORY: u64 = 8;
@@ -98,17 +111,26 @@ pub const DISPLAY_BACKEND_OP_CHECK: u64 = 8;
 /// Program the staged configuration of `count` outputs. Zero turns
 /// everything off.
 pub const DISPLAY_BACKEND_OP_APPLY: u64 = 9;
-/// Show a buffer on a lit output.
+/// Show a buffer on a lit output. Until the present is over, the old and
+/// the new buffer are both on the output.
 pub const DISPLAY_BACKEND_OP_PRESENT: u64 = 10;
 /// The sender for the card's wake words (moved). Repeating replaces it.
 pub const DISPLAY_BACKEND_OP_SET_WAKE: u64 = 11;
+/// The last PRESENT of an output: FLIP_*, or the status it failed with
+/// (the old image is back then). The answer stays until the next one.
+pub const DISPLAY_BACKEND_OP_FLIP_STATE: u64 = 12;
+/// The cursor of a lit output, as in the client protocol. The image is
+/// in the card when the call returns.
+pub const DISPLAY_BACKEND_OP_CURSOR_SET: u64 = 13;
+/// Move a shown cursor.
+pub const DISPLAY_BACKEND_OP_CURSOR_MOVE: u64 = 14;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 11] = [super::DISPLAY_BACKEND_OP_CARD_INFO, super::DISPLAY_BACKEND_OP_OUTPUT, super::DISPLAY_BACKEND_OP_MODE, super::DISPLAY_BACKEND_OP_BUF_BEGIN, super::DISPLAY_BACKEND_OP_BUF_PIECES, super::DISPLAY_BACKEND_OP_BUF_REMOVE, super::DISPLAY_BACKEND_OP_STAGE, super::DISPLAY_BACKEND_OP_CHECK, super::DISPLAY_BACKEND_OP_APPLY, super::DISPLAY_BACKEND_OP_PRESENT, super::DISPLAY_BACKEND_OP_SET_WAKE];
+    pub const ALL: [u64; 14] = [super::DISPLAY_BACKEND_OP_CARD_INFO, super::DISPLAY_BACKEND_OP_OUTPUT, super::DISPLAY_BACKEND_OP_MODE, super::DISPLAY_BACKEND_OP_BUF_BEGIN, super::DISPLAY_BACKEND_OP_BUF_PIECES, super::DISPLAY_BACKEND_OP_BUF_REMOVE, super::DISPLAY_BACKEND_OP_STAGE, super::DISPLAY_BACKEND_OP_CHECK, super::DISPLAY_BACKEND_OP_APPLY, super::DISPLAY_BACKEND_OP_PRESENT, super::DISPLAY_BACKEND_OP_SET_WAKE, super::DISPLAY_BACKEND_OP_FLIP_STATE, super::DISPLAY_BACKEND_OP_CURSOR_SET, super::DISPLAY_BACKEND_OP_CURSOR_MOVE];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::DISPLAY_BACKEND_OP_CARD_INFO | super::DISPLAY_BACKEND_OP_OUTPUT | super::DISPLAY_BACKEND_OP_MODE | super::DISPLAY_BACKEND_OP_BUF_BEGIN | super::DISPLAY_BACKEND_OP_BUF_PIECES | super::DISPLAY_BACKEND_OP_BUF_REMOVE | super::DISPLAY_BACKEND_OP_STAGE | super::DISPLAY_BACKEND_OP_CHECK | super::DISPLAY_BACKEND_OP_APPLY | super::DISPLAY_BACKEND_OP_PRESENT | super::DISPLAY_BACKEND_OP_SET_WAKE)
+        matches!(opcode, super::DISPLAY_BACKEND_OP_CARD_INFO | super::DISPLAY_BACKEND_OP_OUTPUT | super::DISPLAY_BACKEND_OP_MODE | super::DISPLAY_BACKEND_OP_BUF_BEGIN | super::DISPLAY_BACKEND_OP_BUF_PIECES | super::DISPLAY_BACKEND_OP_BUF_REMOVE | super::DISPLAY_BACKEND_OP_STAGE | super::DISPLAY_BACKEND_OP_CHECK | super::DISPLAY_BACKEND_OP_APPLY | super::DISPLAY_BACKEND_OP_PRESENT | super::DISPLAY_BACKEND_OP_SET_WAKE | super::DISPLAY_BACKEND_OP_FLIP_STATE | super::DISPLAY_BACKEND_OP_CURSOR_SET | super::DISPLAY_BACKEND_OP_CURSOR_MOVE)
     }
 }
 
@@ -488,7 +510,8 @@ pub mod msg {
         }
     }
 
-    /// Show a buffer on a lit output.
+    /// Show a buffer on a lit output. Until the present is over, the old and
+    /// the new buffer are both on the output.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PresentRequest {
         pub tag: u64,
@@ -517,16 +540,20 @@ pub mod msg {
     pub struct PresentReply {
         pub tag: u64,
         pub status: u64,
+        /// FLIP_*.
+        pub state: u64,
+        /// FLIP_DONE: when, in TIME_NOW ticks.
+        pub time: u64,
     }
 
     impl PresentReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
-            *data = [self.tag, self.status, 0, 0];
+            *data = [self.tag, self.status, self.state, self.time];
             *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
         }
 
         pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
-            Self { tag: data[0], status: data[1] }
+            Self { tag: data[0], status: data[1], state: data[2], time: data[3] }
         }
     }
 
@@ -559,6 +586,130 @@ pub mod msg {
     }
 
     impl SetWakeReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// The last PRESENT of an output: FLIP_*, or the status it failed with
+    /// (the old image is back then). The answer stays until the next one.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FlipStateRequest {
+        pub tag: u64,
+        pub output: u64,
+        /// Nonzero: answer when the present is over.
+        pub wait: u64,
+    }
+
+    impl FlipStateRequest {
+        pub const OPCODE: u64 = DISPLAY_BACKEND_OP_FLIP_STATE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.output, self.wait];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], output: data[2], wait: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FlipStateReply {
+        pub tag: u64,
+        pub status: u64,
+        pub state: u64,
+        pub time: u64,
+    }
+
+    impl FlipStateReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.state, self.time];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], state: data[2], time: data[3] }
+        }
+    }
+
+    /// The cursor of a lit output, as in the client protocol. The image is
+    /// in the card when the call returns.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CursorSetRequest {
+        pub tag: u64,
+        /// `buffer | output << 32 | hot_x << 40 | hot_y << 48`.
+        pub image: u64,
+        /// `x | y << 32`.
+        pub position: u64,
+    }
+
+    impl CursorSetRequest {
+        pub const OPCODE: u64 = DISPLAY_BACKEND_OP_CURSOR_SET;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.image, self.position];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], image: data[2], position: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CursorSetReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl CursorSetReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// Move a shown cursor.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CursorMoveRequest {
+        pub tag: u64,
+        pub output: u64,
+        pub position: u64,
+    }
+
+    impl CursorMoveRequest {
+        pub const OPCODE: u64 = DISPLAY_BACKEND_OP_CURSOR_MOVE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.output, self.position];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], output: data[2], position: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CursorMoveReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl CursorMoveReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
             *data = [self.tag, self.status, 0, 0];
             *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];

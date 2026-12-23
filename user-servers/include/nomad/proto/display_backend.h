@@ -9,13 +9,17 @@
  *
  * **Direction.** Only srv-display calls, the driver only answers. A
  * call returns when the card has done the work, so the server never
- * has to guess what the hardware holds. Nothing here may call back
- * into srv-display: both loops would wait for each other.
+ * has to guess what the hardware holds. The one exception is PRESENT:
+ * it may answer FLIP_PENDING, and FLIP_STATE tells the end. Nothing
+ * here may call back into srv-display: both loops would wait for each
+ * other.
  *
  * **Events.** SET_WAKE gives the driver a sender of srv-display's own
- * doorbell. When the monitors change or the card is lost, the driver
- * sends one IRQ word with WAKE_LINE there (never blocking) and nothing
- * more: the server looks with CARD_INFO.
+ * doorbell. The driver sends IRQ words there, never blocking: WAKE_LINE
+ * when the monitors change or the card is lost (the server looks with
+ * CARD_INFO), WAKE_FLIP when a pending present is over (FLIP_STATE). A
+ * word may be lost on a full doorbell, so the server also asks about a
+ * pending present from time to time.
  *
  * **Buffers.** srv-display owns the memory. BUF_BEGIN names a buffer
  * and its layout, BUF_PIECES conveys its frames (READ | MAP
@@ -43,21 +47,36 @@
 extern "C" {
 #endif
 
-#define NM_DISPLAY_BACKEND_VERSION UINT64_C(2)
+#define NM_DISPLAY_BACKEND_VERSION UINT64_C(3)
 /*
  * The outputs one configuration names at most.
  */
 #define NM_DISPLAY_BACKEND_OUTPUTS_MAX UINT64_C(0x8)
 /*
- * The line number of the driver's wake word.
+ * The line numbers of the driver's wake words.
  */
 #define NM_DISPLAY_BACKEND_WAKE_LINE UINT64_C(0x1)
+#define NM_DISPLAY_BACKEND_WAKE_FLIP UINT64_C(0x2)
+/*
+ * PRESENT and FLIP_STATE: the image is on the output, or the card is
+ * still at it.
+ */
+#define NM_DISPLAY_BACKEND_FLIP_DONE UINT64_C(0x0)
+#define NM_DISPLAY_BACKEND_FLIP_PENDING UINT64_C(0x1)
 /*
  * CARD_INFO flags.
  * PRESENT copies the image into the card: the buffer is free for the
- * next frame as soon as the call returns, even while it is shown.
+ * next frame as soon as the present is over, even while it is shown.
  */
 #define NM_DISPLAY_BACKEND_FLAG_SYNC UINT64_C(0x1)
+/*
+ * A present is over at the start of a refresh.
+ */
+#define NM_DISPLAY_BACKEND_FLAG_VBLANK UINT64_C(0x2)
+/*
+ * The outputs have a cursor.
+ */
+#define NM_DISPLAY_BACKEND_FLAG_CURSOR UINT64_C(0x4)
 
 /* Reply statuses: stable, append only. */
 /*
@@ -89,7 +108,7 @@ extern "C" {
  */
 #define NM_DISPLAY_BACKEND_E_RESOURCES UINT64_C(6)
 /*
- * The buffer is on an output.
+ * The buffer is on an output, or the output's last present is pending.
  */
 #define NM_DISPLAY_BACKEND_E_BUSY UINT64_C(7)
 /*
@@ -150,13 +169,28 @@ extern "C" {
  */
 #define NM_DISPLAY_BACKEND_OP_APPLY UINT64_C(9)
 /*
- * Show a buffer on a lit output.
+ * Show a buffer on a lit output. Until the present is over, the old and
+ * the new buffer are both on the output.
  */
 #define NM_DISPLAY_BACKEND_OP_PRESENT UINT64_C(10)
 /*
  * The sender for the card's wake words (moved). Repeating replaces it.
  */
 #define NM_DISPLAY_BACKEND_OP_SET_WAKE UINT64_C(11)
+/*
+ * The last PRESENT of an output: FLIP_*, or the status it failed with
+ * (the old image is back then). The answer stays until the next one.
+ */
+#define NM_DISPLAY_BACKEND_OP_FLIP_STATE UINT64_C(12)
+/*
+ * The cursor of a lit output, as in the client protocol. The image is
+ * in the card when the call returns.
+ */
+#define NM_DISPLAY_BACKEND_OP_CURSOR_SET UINT64_C(13)
+/*
+ * Move a shown cursor.
+ */
+#define NM_DISPLAY_BACKEND_OP_CURSOR_MOVE UINT64_C(14)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_display_backend_known_opcode(uint64_t opcode) {
@@ -172,6 +206,9 @@ static inline bool nm_display_backend_known_opcode(uint64_t opcode) {
     case NM_DISPLAY_BACKEND_OP_APPLY:
     case NM_DISPLAY_BACKEND_OP_PRESENT:
     case NM_DISPLAY_BACKEND_OP_SET_WAKE:
+    case NM_DISPLAY_BACKEND_OP_FLIP_STATE:
+    case NM_DISPLAY_BACKEND_OP_CURSOR_SET:
+    case NM_DISPLAY_BACKEND_OP_CURSOR_MOVE:
         return true;
     default:
         return false;
@@ -689,7 +726,8 @@ static inline void nm_display_backend_apply_reply_decode(struct nm_display_backe
 }
 
 /*
- * Show a buffer on a lit output.
+ * Show a buffer on a lit output. Until the present is over, the old and
+ * the new buffer are both on the output.
  */
 struct nm_display_backend_present_request {
     uint64_t tag;
@@ -727,13 +765,21 @@ static inline bool nm_display_backend_present_request_decode(struct nm_display_b
 struct nm_display_backend_present_reply {
     uint64_t tag;
     uint64_t status;
+    /*
+     * FLIP_*.
+     */
+    uint64_t state;
+    /*
+     * FLIP_DONE: when, in TIME_NOW ticks.
+     */
+    uint64_t time;
 };
 
 static inline void nm_display_backend_present_reply_encode(const struct nm_display_backend_present_reply *m, uint64_t data[4], uint64_t caps[4]) {
     data[0] = m->tag;
     data[1] = m->status;
-    data[2] = 0;
-    data[3] = 0;
+    data[2] = m->state;
+    data[3] = m->time;
     caps[0] = NM_VOID_CAP;
     caps[1] = NM_VOID_CAP;
     caps[2] = NM_VOID_CAP;
@@ -743,6 +789,8 @@ static inline void nm_display_backend_present_reply_encode(const struct nm_displ
 static inline void nm_display_backend_present_reply_decode(struct nm_display_backend_present_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
+    m->state = data[2];
+    m->time = data[3];
     (void)caps;
 }
 
@@ -792,6 +840,174 @@ static inline void nm_display_backend_set_wake_reply_encode(const struct nm_disp
 }
 
 static inline void nm_display_backend_set_wake_reply_decode(struct nm_display_backend_set_wake_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * The last PRESENT of an output: FLIP_*, or the status it failed with
+ * (the old image is back then). The answer stays until the next one.
+ */
+struct nm_display_backend_flip_state_request {
+    uint64_t tag;
+    uint64_t output;
+    /*
+     * Nonzero: answer when the present is over.
+     */
+    uint64_t wait;
+};
+
+static inline void nm_display_backend_flip_state_request_encode(const struct nm_display_backend_flip_state_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_BACKEND_OP_FLIP_STATE;
+    data[1] = m->tag;
+    data[2] = m->output;
+    data[3] = m->wait;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_backend_flip_state_request_decode(struct nm_display_backend_flip_state_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_BACKEND_OP_FLIP_STATE) return false;
+    m->tag = data[1];
+    m->output = data[2];
+    m->wait = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_backend_flip_state_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t state;
+    uint64_t time;
+};
+
+static inline void nm_display_backend_flip_state_reply_encode(const struct nm_display_backend_flip_state_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->state;
+    data[3] = m->time;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_backend_flip_state_reply_decode(struct nm_display_backend_flip_state_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->state = data[2];
+    m->time = data[3];
+    (void)caps;
+}
+
+/*
+ * The cursor of a lit output, as in the client protocol. The image is
+ * in the card when the call returns.
+ */
+struct nm_display_backend_cursor_set_request {
+    uint64_t tag;
+    /*
+     * `buffer | output << 32 | hot_x << 40 | hot_y << 48`.
+     */
+    uint64_t image;
+    /*
+     * `x | y << 32`.
+     */
+    uint64_t position;
+};
+
+static inline void nm_display_backend_cursor_set_request_encode(const struct nm_display_backend_cursor_set_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_BACKEND_OP_CURSOR_SET;
+    data[1] = m->tag;
+    data[2] = m->image;
+    data[3] = m->position;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_backend_cursor_set_request_decode(struct nm_display_backend_cursor_set_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_BACKEND_OP_CURSOR_SET) return false;
+    m->tag = data[1];
+    m->image = data[2];
+    m->position = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_backend_cursor_set_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_display_backend_cursor_set_reply_encode(const struct nm_display_backend_cursor_set_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_backend_cursor_set_reply_decode(struct nm_display_backend_cursor_set_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * Move a shown cursor.
+ */
+struct nm_display_backend_cursor_move_request {
+    uint64_t tag;
+    uint64_t output;
+    uint64_t position;
+};
+
+static inline void nm_display_backend_cursor_move_request_encode(const struct nm_display_backend_cursor_move_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_BACKEND_OP_CURSOR_MOVE;
+    data[1] = m->tag;
+    data[2] = m->output;
+    data[3] = m->position;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_backend_cursor_move_request_decode(struct nm_display_backend_cursor_move_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_BACKEND_OP_CURSOR_MOVE) return false;
+    m->tag = data[1];
+    m->output = data[2];
+    m->position = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_backend_cursor_move_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_display_backend_cursor_move_reply_encode(const struct nm_display_backend_cursor_move_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_backend_cursor_move_reply_decode(struct nm_display_backend_cursor_move_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     (void)caps;

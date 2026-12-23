@@ -372,6 +372,10 @@ impl Memory for KernelMemory {
         }
     }
 
+    fn now(&mut self) -> u64 {
+        nomad::time::time_now().unwrap_or(0) as u64
+    }
+
     fn drop_cap(&mut self, cap: u64) {
         let handle = nomad::caps::handle_of(cap);
         let _ = match nomad::caps::kind_of(cap) {

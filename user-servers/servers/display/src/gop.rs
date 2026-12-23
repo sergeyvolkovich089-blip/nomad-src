@@ -7,7 +7,7 @@
 //! client may draw into the buffer again at once. There is no idle
 //! timer: an output that nobody presents to costs nothing.
 
-use crate::modeset::{Active, ApplyError, Backend, Image, ModeInfo, Output, Refusal, ShowError, Topology, Traits};
+use crate::modeset::{Active, ApplyError, Backend, Flip, Image, ModeInfo, Output, Refusal, ShowError, Topology, Traits};
 use alloc::vec;
 use displayabi::{Rect, BYTES_PER_PIXEL};
 
@@ -86,7 +86,7 @@ impl Backend for Gop {
     }
 
     fn traits(&self) -> Traits {
-        Traits { copies: true, sync: true }
+        Traits { copies: true, sync: true, vblank: false, cursor: false }
     }
 
     fn formats(&self) -> &[u64] {
@@ -105,7 +105,7 @@ impl Backend for Gop {
         Ok(())
     }
 
-    fn present(&mut self, _output: u32, image: &Image, rect: Rect) -> Result<(), ShowError> {
+    fn present(&mut self, _output: u32, image: &Image, rect: Rect) -> Result<Flip, ShowError> {
         let src_pitch = image.layout.pitch as u64 * BYTES_PER_PIXEL;
         let dst_pitch = self.geometry.pitch as u64 * BYTES_PER_PIXEL;
         // SAFETY: the core passes a rectangle inside both the buffer
@@ -113,7 +113,7 @@ impl Backend for Gop {
         // framebuffer stays mapped for the process's life.
         unsafe { blit(image.va as *const u8, src_pitch, self.base as *mut u8, dst_pitch, rect) };
         drain_write_combining();
-        Ok(())
+        Ok(Flip::Shown { time: 0 })
     }
 }
 

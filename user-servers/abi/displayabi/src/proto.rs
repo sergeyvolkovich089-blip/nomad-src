@@ -63,11 +63,33 @@
 //! one per identity. The server sends a word into it when something a
 //! client should know has happened (EVENT_*), and the client asks EVENTS
 //! what it was. A word says "look", never how often: a full lane already
-//! holds a wake. PRESENT needs no event: under FEATURE_PRESENT_SYNC its
-//! reply is the completion.
+//! holds a wake.
+//!
+//! **v5 (2026-12-23): presents that do not wait, and the cursor.**
+//! PRESENT and PRESENT_OUTPUT answer when the image is shown.
+//! PRESENT_QUEUE answers as soon as the card has the request, and
+//! EVENT_PRESENT says that it is over; PRESENT_STATE tells how and when.
+//! An output takes one present at a time: E_BUSY until the previous one
+//! is over. Until then neither the new buffer nor the one it replaces
+//! can be destroyed.
+//!
+//! *Pacing.* Under FEATURE_VBLANK a present is over at the start of the
+//! refresh that shows it, so its completion is the signal for the next
+//! frame. Without that bit the output has no refresh of its own and a
+//! present is over as soon as the copy is: a client that draws on every
+//! completion would spin. It keeps the pace itself, by PRESENT_STATE's
+//! time and the mode's refresh_mhz.
+//!
+//! *When a buffer may be drawn into again.* Under FEATURE_PRESENT_SYNC
+//! it is free once its present is over, even while it is shown. Without
+//! that bit it is free once another buffer has replaced it.
+//!
+//! *Cursor.* Under FEATURE_CURSOR an output has a small image over the
+//! picture that moves without a PRESENT. Without it the client draws the
+//! pointer itself.
 
 /// The protocol version this schema describes.
-pub const DISPLAY_VERSION: u64 = 4;
+pub const DISPLAY_VERSION: u64 = 5;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
@@ -80,6 +102,9 @@ pub const DISPLAY_MASTER_BRAND: u64 = 0x7473_6d64; // tag("dmst")
 pub const DISPLAY_FORMAT_XRGB8888: u64 = 1;
 /// 32-bit pixels, red in the lowest byte (`R, G, B, X` in memory).
 pub const DISPLAY_FORMAT_XBGR8888: u64 = 2;
+/// 32-bit pixels with alpha in the highest byte (`B, G, R, A` in
+/// memory), colours premultiplied. Cursor images only.
+pub const DISPLAY_FORMAT_ARGB8888: u64 = 3;
 /// The largest piece: 512 pages (2 MiB, one large leaf when aligned).
 pub const DISPLAY_PIECE_ORDER_MAX: u64 = 9;
 /// The smallest piece the server falls back to on a fragmented pool.
@@ -102,10 +127,18 @@ pub const DISPLAY_FEATURE_MASTER: u64 = 2;
 /// A video card's driver shows the buffers (modes, several outputs,
 /// page flips), not a copy into the boot framebuffer.
 pub const DISPLAY_FEATURE_HARDWARE: u64 = 4;
+/// Presents are over at the start of a refresh, never in between.
+pub const DISPLAY_FEATURE_VBLANK: u64 = 8;
+/// The outputs have a cursor (CURSOR_SET, CURSOR_MOVE).
+pub const DISPLAY_FEATURE_CURSOR: u64 = 16;
+/// A cursor image is this many pixels wide and tall.
+pub const DISPLAY_CURSOR_SIZE: u64 = 64;
 /// The monitors or their modes changed: walk OUTPUT_INFO again.
 pub const DISPLAY_EVENT_HOTPLUG: u64 = 1;
 /// The video card stopped answering (E_DEVICE_LOST from now on).
 pub const DISPLAY_EVENT_DEVICE_LOST: u64 = 2;
+/// A PRESENT_QUEUE of the caller is over: ask PRESENT_STATE.
+pub const DISPLAY_EVENT_PRESENT: u64 = 4;
 /// The identities that may be subscribed at once.
 pub const DISPLAY_SUBSCRIBERS_MAX: u64 = 32;
 /// ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
@@ -183,13 +216,27 @@ pub const DISPLAY_OP_SUBSCRIBE: u64 = 12;
 /// What has happened since the last ask (EVENT_* bits, cleared here).
 /// Without a subscription there are none.
 pub const DISPLAY_OP_EVENTS: u64 = 13;
+/// PRESENT_OUTPUT without the wait (master only): the answer comes as
+/// soon as the card has the request. E_BUSY while the output's previous
+/// present is not over.
+pub const DISPLAY_OP_PRESENT_QUEUE: u64 = 14;
+/// The latest finished present of an output (master only). A present
+/// that failed leaves the old image on the output.
+pub const DISPLAY_OP_PRESENT_STATE: u64 = 15;
+/// The cursor of a lit output (master only). The image is read by this
+/// call: after drawing into it, set it again. The buffer answers E_BUSY
+/// to BUF_DESTROY while it is an output's cursor. An output that goes
+/// dark loses its cursor.
+pub const DISPLAY_OP_CURSOR_SET: u64 = 16;
+/// Move an output's cursor (master only).
+pub const DISPLAY_OP_CURSOR_MOVE: u64 = 17;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 13] = [super::DISPLAY_OP_GET_INFO, super::DISPLAY_OP_BUF_CREATE, super::DISPLAY_OP_BUF_PIECES, super::DISPLAY_OP_BUF_DESTROY, super::DISPLAY_OP_PRESENT, super::DISPLAY_OP_OUTPUT_INFO, super::DISPLAY_OP_MODE_INFO, super::DISPLAY_OP_ATOMIC_TEST, super::DISPLAY_OP_ATOMIC_COMMIT, super::DISPLAY_OP_ATOMIC_STATUS, super::DISPLAY_OP_PRESENT_OUTPUT, super::DISPLAY_OP_SUBSCRIBE, super::DISPLAY_OP_EVENTS];
+    pub const ALL: [u64; 17] = [super::DISPLAY_OP_GET_INFO, super::DISPLAY_OP_BUF_CREATE, super::DISPLAY_OP_BUF_PIECES, super::DISPLAY_OP_BUF_DESTROY, super::DISPLAY_OP_PRESENT, super::DISPLAY_OP_OUTPUT_INFO, super::DISPLAY_OP_MODE_INFO, super::DISPLAY_OP_ATOMIC_TEST, super::DISPLAY_OP_ATOMIC_COMMIT, super::DISPLAY_OP_ATOMIC_STATUS, super::DISPLAY_OP_PRESENT_OUTPUT, super::DISPLAY_OP_SUBSCRIBE, super::DISPLAY_OP_EVENTS, super::DISPLAY_OP_PRESENT_QUEUE, super::DISPLAY_OP_PRESENT_STATE, super::DISPLAY_OP_CURSOR_SET, super::DISPLAY_OP_CURSOR_MOVE];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::DISPLAY_OP_GET_INFO | super::DISPLAY_OP_BUF_CREATE | super::DISPLAY_OP_BUF_PIECES | super::DISPLAY_OP_BUF_DESTROY | super::DISPLAY_OP_PRESENT | super::DISPLAY_OP_OUTPUT_INFO | super::DISPLAY_OP_MODE_INFO | super::DISPLAY_OP_ATOMIC_TEST | super::DISPLAY_OP_ATOMIC_COMMIT | super::DISPLAY_OP_ATOMIC_STATUS | super::DISPLAY_OP_PRESENT_OUTPUT | super::DISPLAY_OP_SUBSCRIBE | super::DISPLAY_OP_EVENTS)
+        matches!(opcode, super::DISPLAY_OP_GET_INFO | super::DISPLAY_OP_BUF_CREATE | super::DISPLAY_OP_BUF_PIECES | super::DISPLAY_OP_BUF_DESTROY | super::DISPLAY_OP_PRESENT | super::DISPLAY_OP_OUTPUT_INFO | super::DISPLAY_OP_MODE_INFO | super::DISPLAY_OP_ATOMIC_TEST | super::DISPLAY_OP_ATOMIC_COMMIT | super::DISPLAY_OP_ATOMIC_STATUS | super::DISPLAY_OP_PRESENT_OUTPUT | super::DISPLAY_OP_SUBSCRIBE | super::DISPLAY_OP_EVENTS | super::DISPLAY_OP_PRESENT_QUEUE | super::DISPLAY_OP_PRESENT_STATE | super::DISPLAY_OP_CURSOR_SET | super::DISPLAY_OP_CURSOR_MOVE)
     }
 }
 
@@ -884,6 +931,182 @@ pub mod msg {
 
         pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
             Self { tag: data[0], status: data[1], events: data[2], revision: data[3] }
+        }
+    }
+
+    /// PRESENT_OUTPUT without the wait (master only): the answer comes as
+    /// soon as the card has the request. E_BUSY while the output's previous
+    /// present is not over.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PresentQueueRequest {
+        pub tag: u64,
+        /// `buffer | config_revision << 32`.
+        pub target: u64,
+        /// PRESENT_OUTPUT's `place`.
+        pub place: u64,
+    }
+
+    impl PresentQueueRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_PRESENT_QUEUE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.target, self.place];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], target: data[2], place: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PresentQueueReply {
+        pub tag: u64,
+        pub status: u64,
+        /// The present's number.
+        pub sequence: u64,
+    }
+
+    impl PresentQueueReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.sequence, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], sequence: data[2] }
+        }
+    }
+
+    /// The latest finished present of an output (master only). A present
+    /// that failed leaves the old image on the output.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PresentStateRequest {
+        pub tag: u64,
+        pub output: u64,
+    }
+
+    impl PresentStateRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_PRESENT_STATE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.output, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], output: data[2] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PresentStateReply {
+        pub tag: u64,
+        pub status: u64,
+        /// `sequence | outcome << 56` (outcome: a STATUS word); zero when
+        /// nothing was presented yet.
+        pub finished: u64,
+        /// When it was over, in TIME_NOW ticks.
+        pub time: u64,
+    }
+
+    impl PresentStateReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.finished, self.time];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], finished: data[2], time: data[3] }
+        }
+    }
+
+    /// The cursor of a lit output (master only). The image is read by this
+    /// call: after drawing into it, set it again. The buffer answers E_BUSY
+    /// to BUF_DESTROY while it is an output's cursor. An output that goes
+    /// dark loses its cursor.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CursorSetRequest {
+        pub tag: u64,
+        /// `buffer | output << 32 | hot_x << 40 | hot_y << 48`. The
+        /// buffer is CURSOR_SIZE square and FORMAT_ARGB8888; buffer zero
+        /// takes the cursor off. The hot spot is the image's pixel that
+        /// lies on the position.
+        pub image: u64,
+        /// The position on the output: `x | y << 32`.
+        pub position: u64,
+    }
+
+    impl CursorSetRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_CURSOR_SET;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.image, self.position];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], image: data[2], position: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CursorSetReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl CursorSetReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// Move an output's cursor (master only).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CursorMoveRequest {
+        pub tag: u64,
+        pub output: u64,
+        /// `x | y << 32`.
+        pub position: u64,
+    }
+
+    impl CursorMoveRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_CURSOR_MOVE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.output, self.position];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], output: data[2], position: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CursorMoveReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl CursorMoveReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
         }
     }
 }

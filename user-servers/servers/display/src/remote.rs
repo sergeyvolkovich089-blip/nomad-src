@@ -2,13 +2,14 @@
 //! `display_backend` protocol as a [`Backend`].
 //!
 //! Every call waits for the driver's answer, and the answer comes when
-//! the card has done the work. The link gives up after a deadline, and
-//! a card that missed one is lost: nobody knows what it still reads.
+//! the card has done the work. Only a present may be left pending. The
+//! link gives up after a deadline, and a card that missed one is lost:
+//! nobody knows what it still reads.
 
-use crate::modeset::{Active, ApplyError, Backend, Image, ModeInfo, Output, Refusal, ShowError, Topology, Traits};
+use crate::modeset::{Active, ApplyError, Backend, Flip, Image, ModeInfo, Output, Refusal, ShowError, Topology, Traits};
 use alloc::vec::Vec;
 use displayabi::backend::*;
-use displayabi::{Rect, DISPLAY_FORMAT_XBGR8888, DISPLAY_FORMAT_XRGB8888, VOID_CAP};
+use displayabi::{size_word, Cursor, Rect, DISPLAY_FORMAT_XBGR8888, DISPLAY_FORMAT_XRGB8888, VOID_CAP};
 
 /// The link broke or went silent. It is never used again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +31,10 @@ pub struct Remote<L: Link> {
     link: L,
     topology: Topology,
     formats: Vec<u64>,
-    sync: bool,
+    /// DISPLAY_BACKEND_FLAG_*.
+    flags: u64,
+    /// The driver can tell when a pending present is over.
+    pub(crate) wakes: bool,
 }
 
 impl<L: Link> Remote<L> {
@@ -38,7 +42,7 @@ impl<L: Link> Remote<L> {
     /// or shows no format this server knows.
     pub fn new(link: L, generation: u32) -> Result<Self, L> {
         let topology = Topology { generation, revision: 0, outputs: Vec::new() };
-        let mut card = Remote { link, topology, formats: Vec::new(), sync: false };
+        let mut card = Remote { link, topology, formats: Vec::new(), flags: 0, wakes: false };
         match card.read() {
             Ok(()) if !card.formats.is_empty() => Ok(card),
             _ => Err(card.link),
@@ -48,7 +52,7 @@ impl<L: Link> Remote<L> {
     /// Hands the driver the lane for its wake words. A driver that
     /// refuses it leaves the server to find changes when it looks.
     pub fn set_wake(&mut self, lane: u64) {
-        let _ = self.call_with(DISPLAY_BACKEND_OP_SET_WAKE, 0, 0, [lane, VOID_CAP, VOID_CAP, VOID_CAP]);
+        self.wakes = self.call_with(DISPLAY_BACKEND_OP_SET_WAKE, 0, 0, [lane, VOID_CAP, VOID_CAP, VOID_CAP]).is_ok();
         // A change before the lane was there woke nobody.
         let _ = self.refresh();
     }
@@ -60,7 +64,7 @@ impl<L: Link> Remote<L> {
 
     fn read(&mut self) -> Result<(), u64> {
         let (info, revision) = self.call(DISPLAY_BACKEND_OP_CARD_INFO, 0, 0)?;
-        self.sync = info >> 8 & DISPLAY_BACKEND_FLAG_SYNC != 0;
+        self.flags = info >> 8 & 0xFF;
         self.formats = [DISPLAY_FORMAT_XRGB8888, DISPLAY_FORMAT_XBGR8888]
             .into_iter()
             .filter(|f| info >> (16 + f) & 1 != 0)
@@ -122,6 +126,10 @@ fn show_error(status: u64) -> ShowError {
     }
 }
 
+fn flip_of((state, time): (u64, u64)) -> Flip {
+    if state == DISPLAY_BACKEND_FLIP_PENDING { Flip::Pending } else { Flip::Shown { time } }
+}
+
 impl<L: Link> Backend for Remote<L> {
     fn topology(&self) -> &Topology {
         &self.topology
@@ -136,7 +144,13 @@ impl<L: Link> Backend for Remote<L> {
     }
 
     fn traits(&self) -> Traits {
-        Traits { copies: false, sync: self.sync }
+        let has = |flag| self.flags & flag != 0;
+        Traits {
+            copies: false,
+            sync: has(DISPLAY_BACKEND_FLAG_SYNC),
+            vblank: has(DISPLAY_BACKEND_FLAG_VBLANK),
+            cursor: has(DISPLAY_BACKEND_FLAG_CURSOR),
+        }
     }
 
     fn formats(&self) -> &[u64] {
@@ -196,8 +210,23 @@ impl<L: Link> Backend for Remote<L> {
         self.call(DISPLAY_BACKEND_OP_BUF_REMOVE, id as u64, 0).map(|_| ()).map_err(show_error)
     }
 
-    fn present(&mut self, output: u32, image: &Image, rect: Rect) -> Result<(), ShowError> {
+    fn present(&mut self, output: u32, image: &Image, rect: Rect) -> Result<Flip, ShowError> {
         let target = image.id as u64 | (output as u64) << 32;
-        self.call(DISPLAY_BACKEND_OP_PRESENT, target, rect.word()).map(|_| ()).map_err(show_error)
+        let flip = self.call(DISPLAY_BACKEND_OP_PRESENT, target, rect.word()).map(flip_of).map_err(show_error)?;
+        // Without the lane nobody would say when it is over.
+        if flip == Flip::Pending && !self.wakes { self.flip(output, true) } else { Ok(flip) }
+    }
+
+    fn flip(&mut self, output: u32, wait: bool) -> Result<Flip, ShowError> {
+        self.call(DISPLAY_BACKEND_OP_FLIP_STATE, output as u64, wait as u64).map(flip_of).map_err(show_error)
+    }
+
+    fn cursor_set(&mut self, cursor: Cursor) -> Result<(), ShowError> {
+        let (image, position) = cursor.words();
+        self.call(DISPLAY_BACKEND_OP_CURSOR_SET, image, position).map(|_| ()).map_err(show_error)
+    }
+
+    fn cursor_move(&mut self, output: u32, at: (u32, u32)) -> Result<(), ShowError> {
+        self.call(DISPLAY_BACKEND_OP_CURSOR_MOVE, output as u64, size_word(at.0, at.1)).map(|_| ()).map_err(show_error)
     }
 }

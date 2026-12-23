@@ -4,7 +4,7 @@ extern crate std;
 
 use crate::core::*;
 use crate::gop::{blit, Geometry};
-use crate::modeset::{Active, ApplyError, Backend, Image, ModeInfo, Output, Refusal, ShowError, Topology, Traits};
+use crate::modeset::{Active, ApplyError, Backend, Flip, Image, ModeInfo, Output, Refusal, ShowError, Topology, Traits};
 use displayabi::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::vec;
@@ -27,6 +27,7 @@ struct FakeMemory {
     dropped: BTreeSet<u64>,
     /// Wake words sent: lane by lane.
     wakes: Vec<u64>,
+    clock: u64,
     dead_lanes: BTreeSet<u64>,
     /// The references minted for a card's driver: cap → frame.
     card_refs: std::rc::Rc<std::cell::RefCell<BTreeMap<u64, u64>>>,
@@ -80,6 +81,11 @@ impl Memory for FakeMemory {
         !self.dead_lanes.contains(&lane)
     }
 
+    fn now(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
     fn mint_card(&mut self, frame: u64) -> Result<u64, KernelError> {
         self.mint_client(frame).inspect(|&cap| {
             self.card_refs.borrow_mut().insert(cap, frame);
@@ -123,7 +129,7 @@ impl Backend for FakeOutput {
     }
 
     fn traits(&self) -> Traits {
-        Traits { copies: true, sync: true }
+        Traits { copies: true, sync: true, vblank: false, cursor: false }
     }
 
     fn formats(&self) -> &[u64] {
@@ -138,11 +144,11 @@ impl Backend for FakeOutput {
         Ok(())
     }
 
-    fn present(&mut self, output: u32, image: &Image, rect: Rect) -> Result<(), ShowError> {
+    fn present(&mut self, output: u32, image: &Image, rect: Rect) -> Result<Flip, ShowError> {
         let mode = self.topology.outputs.iter().find(|o| o.id == output).unwrap().modes[0];
         assert!(rect.x + rect.w <= mode.width && rect.y + rect.h <= mode.height, "clipped to the mode");
         self.presents.push((image.va, image.layout.pitch as u64 * 4, rect));
-        Ok(())
+        Ok(Flip::Shown { time: 0 })
     }
 }
 
@@ -393,7 +399,7 @@ mod atomic {
             &self.topo
         }
         fn traits(&self) -> Traits {
-            Traits { copies: false, sync: true }
+            Traits { copies: false, sync: true, vblank: false, cursor: false }
         }
         fn formats(&self) -> &[u64] {
             &[DISPLAY_FORMAT_XRGB8888]
@@ -405,8 +411,8 @@ mod atomic {
         fn apply(&mut self, _: &[Active]) -> Result<(), ApplyError> {
             if self.fail { Err(ApplyError::Unrecoverable) } else { Ok(()) }
         }
-        fn present(&mut self, _: u32, _: &Image, _: Rect) -> Result<(), ShowError> {
-            Ok(())
+        fn present(&mut self, _: u32, _: &Image, _: Rect) -> Result<Flip, ShowError> {
+            Ok(Flip::Shown { time: 0 })
         }
     }
 
@@ -462,9 +468,9 @@ mod atomic {
         fn apply(&mut self, active: &[Active]) -> Result<(), ApplyError> {
             self.gop.apply(active)
         }
-        fn present(&mut self, _: u32, _: &Image, rect: Rect) -> Result<(), ShowError> {
+        fn present(&mut self, _: u32, _: &Image, rect: Rect) -> Result<Flip, ShowError> {
             self.presents.push(rect);
-            Ok(())
+            Ok(Flip::Shown { time: 0 })
         }
     }
 

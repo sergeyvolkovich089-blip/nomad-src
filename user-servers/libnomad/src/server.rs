@@ -831,8 +831,10 @@ impl ServerLoop {
 
     /// Delivers the handler's finished deferred replies
     /// ([`Handler::take_completed`]). A reply whose client went away
-    /// meanwhile goes back through [`Handler::undelivered`].
-    fn flush_deferred<H: Handler>(&mut self, handler: &mut H) -> Result<(), LoopError> {
+    /// meanwhile goes back through [`Handler::undelivered`]. The loop does
+    /// it after every word. A root that finishes replies without one (its
+    /// own timer) calls it itself.
+    pub fn flush_deferred<H: Handler>(&mut self, handler: &mut H) -> Result<(), LoopError> {
         while let Some((token, reply)) = handler.take_completed() {
             if !self.deliver(handler, token, reply)? {
                 handler.undelivered(reply);

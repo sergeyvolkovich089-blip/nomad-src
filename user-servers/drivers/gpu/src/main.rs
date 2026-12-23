@@ -1,5 +1,5 @@
 //! drv-virtio-gpu on the target: the tranche, the virtio transport and
-//! the control queue under [`drv_gpu::card::Card`].
+//! the two queues under [`drv_gpu::card::Card`].
 //!
 //! | exit code | why |
 //! |---|---|
@@ -18,10 +18,11 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use drv::mmio::Mapper;
-use drv_gpu::card::{Card, Control, Dead, Dma};
-use displayabi::backend::DISPLAY_BACKEND_WAKE_LINE;
+use drv_gpu::card::{Card, Control, Dead, Dma, CHAIN_MAX};
+use displayabi::backend::DISPLAY_BACKEND_OUTPUTS_MAX;
 use displayabi::VOID_CAP;
 use drv_gpu::serve::{CardHandler, Waker};
+use drv_gpu::wire;
 use drv_net::adapter::{Bars, ContigSlab, HalMount, HalNet, NicConfig, RealContigSys, PAGE};
 use drv_net::msix::{wire_sources, RealMsix, Source};
 use drv_net::platform::PlatformTransport;
@@ -49,14 +50,22 @@ fn exit(code: usize) -> ! {
     nomad::task::task_exit(code)
 }
 
-/// One pool run: the queue, the command and the response.
+/// One pool run: the queues, the commands and the responses.
 const SLAB_ORDER: u64 = 6;
 const SLAB_VA: u64 = 0x0000_6900_0000_0000;
 /// Room for ATTACH_BACKING of the longest piece list: 128 MiB in 64 KiB
 /// pieces is 2048 entries of 16 bytes.
 const COMMAND_BYTES: usize = 9 * PAGE as usize;
-const QUEUE_SIZE: usize = 8;
+/// A command is two descriptors. Every output may have a chain queued,
+/// and one command more is waited for: 50, and the size is a power of two.
+const QUEUE_SIZE: usize = 64;
 const CONTROL_QUEUE: u16 = 0;
+const CURSOR_QUEUE_SIZE: usize = 16;
+const CURSOR_QUEUE: u16 = 1;
+const CHAINS: usize = DISPLAY_BACKEND_OUTPUTS_MAX as usize;
+/// The memory of one queued command: the command, then the response.
+const CELL: usize = 128;
+const CELL_RESPONSE: usize = CELL - wire::HEADER;
 /// A command the host has not answered by then never will be.
 const DEADLINE_SECONDS: usize = 3;
 
@@ -71,34 +80,220 @@ drv_net::define_hal!(RealHal, HAL, RealContigSys);
 
 type GpuTransport = PlatformTransport<PciTransport>;
 
-/// The control queue, one command at a time.
+/// A present's commands on the control queue.
+#[derive(Clone, Copy, Default)]
+struct Chain {
+    /// The commands the device has not answered: token and length.
+    open: [Option<(u16, usize)>; CHAIN_MAX],
+    /// The device refused one of them.
+    refused: bool,
+    /// When the device is given up.
+    end: usize,
+}
+
+/// The device's queues: on the control queue one command that is waited
+/// for, and a chain per output that is not.
 struct Queue {
     transport: GpuTransport,
     queue: VirtQueue<RealHal, QUEUE_SIZE>,
     /// The command and response memory, inside the DMA slab.
     command: &'static mut [u8],
     response: &'static mut [u8],
+    chains: [Chain; CHAINS],
+    /// `CHAINS * CHAIN_MAX` cells, in the slab too.
+    cells: &'static mut [u8],
+    cursors: Option<CursorQueue>,
     dead: bool,
+}
+
+/// The cursor queue. The device answers with an empty used entry.
+struct CursorQueue {
+    queue: VirtQueue<RealHal, CURSOR_QUEUE_SIZE>,
+    /// Cell → the token of the command in it.
+    open: [Option<u16>; CURSOR_QUEUE_SIZE],
+    cells: &'static mut [u8],
+}
+
+impl CursorQueue {
+    /// Frees the cells the device has read.
+    fn reap(&mut self) -> Result<(), Dead> {
+        while let Some(token) = self.queue.peek_used() {
+            let cell = self.open.iter().position(|t| *t == Some(token)).ok_or(Dead)?;
+            let command = &self.cells[cell * wire::CURSOR..][..wire::CURSOR];
+            // SAFETY: the buffer `add` took under this token.
+            unsafe { self.queue.pop_used(token, &[command], &mut []) }.map_err(|_| Dead)?;
+            self.open[cell] = None;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, transport: &mut GpuTransport, command: &[u8], wait: bool) -> Result<(), Dead> {
+        let end = deadline();
+        let cell = loop {
+            self.reap()?;
+            match self.open.iter().position(Option::is_none) {
+                Some(cell) => break cell,
+                None => rest_until(end)?,
+            }
+        };
+        let memory = &mut self.cells[cell * wire::CURSOR..][..wire::CURSOR];
+        memory.copy_from_slice(command);
+        // SAFETY: the cell lives in the slab, and stays untouched until
+        // the token comes back.
+        let token = unsafe { self.queue.add(&[memory], &mut []) }.map_err(|_| Dead)?;
+        self.open[cell] = Some(token);
+        if self.queue.should_notify() {
+            transport.notify(CURSOR_QUEUE);
+        }
+        while wait && self.open[cell].is_some() {
+            rest_until(end)?;
+            self.reap()?;
+        }
+        Ok(())
+    }
+}
+
+impl Queue {
+    /// Nothing the device holds can be trusted from now on: it may still
+    /// write into the buffers, so no queue is used again.
+    fn die(&mut self) -> Dead {
+        if !self.dead {
+            self.dead = true;
+            nomad::log::log(b"drv-virtio-gpu: the card is silent");
+        }
+        Dead
+    }
+
+    /// Books the answers the device has given, up to the command `own`,
+    /// which is its caller's to pop. `true`: `own` is next.
+    fn reap(&mut self, own: Option<u16>) -> Result<bool, Dead> {
+        while let Some(token) = self.queue.peek_used() {
+            if own == Some(token) {
+                return Ok(true);
+            }
+            let found = self.chains.iter().enumerate().find_map(|(slot, chain)| {
+                let n = chain.open.iter().position(|c| c.is_some_and(|(t, _)| t == token))?;
+                Some((slot, n, chain.open[n]?.1))
+            });
+            let Some((slot, n, length)) = found else { return Err(self.die()) };
+            let cell = &mut self.cells[(slot * CHAIN_MAX + n) * CELL..][..CELL];
+            let (command, answer) = cell.split_at_mut(CELL_RESPONSE);
+            // SAFETY: the buffers `start` gave to `add` under this token.
+            let popped = unsafe { self.queue.pop_used(token, &[&command[..length]], &mut [&mut *answer]) };
+            let refused = wire::response(answer) != Some(wire::RESP_OK_NODATA);
+            if popped.is_err() {
+                return Err(self.die());
+            }
+            self.chains[slot].refused |= refused;
+            self.chains[slot].open[n] = None;
+        }
+        Ok(false)
+    }
+
+    /// Whether any chain still waits for the device.
+    fn is_busy(&self) -> bool {
+        self.chains.iter().flat_map(|c| &c.open).any(Option::is_some)
+    }
+
+    fn kick(&mut self) {
+        if self.queue.should_notify() {
+            self.transport.notify(CONTROL_QUEUE);
+        }
+    }
+
+    /// Puts the pair on the queue and waits for the device, yielding the
+    /// CPU. An error is a broken queue or a silent device.
+    fn round_trip(&mut self, length: usize, answer: usize) -> Result<(), Dead> {
+        // SAFETY: both buffers live in the slab for the driver's life, and
+        // nobody touches them before `pop_used` returns the same token.
+        let added = unsafe { self.queue.add(&[&self.command[..length]], &mut [&mut self.response[..answer]]) };
+        let token = added.map_err(|_| Dead)?;
+        self.kick();
+        let end = deadline();
+        while !self.reap(Some(token))? {
+            rest_until(end)?;
+        }
+        // SAFETY: the buffers `add` took under this token.
+        unsafe { self.queue.pop_used(token, &[&self.command[..length]], &mut [&mut self.response[..answer]]) }
+            .map(|_| ())
+            .map_err(|_| Dead)
+    }
 }
 
 impl Control for Queue {
     fn run(&mut self, command: &[u8], response: &mut [u8]) -> Result<(), Dead> {
-        // After a timeout the device may still write into the buffers:
-        // the queue is never used again.
         if self.dead || command.len() > self.command.len() || response.len() > self.response.len() {
             return Err(Dead);
         }
         self.command[..command.len()].copy_from_slice(command);
-        let answer = &mut self.response[..response.len()];
-        answer.fill(0);
-        let done = round_trip(&mut self.queue, &mut self.transport, &self.command[..command.len()], answer);
-        if done.is_none() {
-            self.dead = true;
-            nomad::log::log(b"drv-virtio-gpu: the card is silent");
+        self.response[..response.len()].fill(0);
+        if self.round_trip(command.len(), response.len()).is_err() {
+            return Err(self.die());
+        }
+        response.copy_from_slice(&self.response[..response.len()]);
+        Ok(())
+    }
+
+    fn start(&mut self, slot: usize, chain: &[Vec<u8>]) -> Result<(), Dead> {
+        if self.dead {
             return Err(Dead);
         }
-        response.copy_from_slice(answer);
+        // Only chains need the interrupt: whoever runs a command waits
+        // for it.
+        self.queue.set_dev_notify(true);
+        self.chains[slot] = Chain { end: deadline(), ..Chain::default() };
+        for (n, command) in chain.iter().enumerate() {
+            let cell = &mut self.cells[(slot * CHAIN_MAX + n) * CELL..][..CELL];
+            let (memory, answer) = cell.split_at_mut(CELL_RESPONSE);
+            memory[..command.len()].copy_from_slice(command);
+            answer.fill(0);
+            // SAFETY: the cell lives in the slab, and stays untouched
+            // until `reap` pops the token.
+            let added = unsafe { self.queue.add(&[&memory[..command.len()]], &mut [answer]) };
+            let Ok(token) = added else { return Err(self.die()) };
+            self.chains[slot].open[n] = Some((token, command.len()));
+        }
+        self.kick();
         Ok(())
+    }
+
+    fn chain(&mut self, slot: usize, wait: bool) -> Result<Option<bool>, Dead> {
+        if self.dead {
+            return Err(Dead);
+        }
+        loop {
+            self.reap(None)?;
+            let chain = self.chains[slot];
+            if chain.open.iter().all(Option::is_none) {
+                if !self.is_busy() {
+                    self.queue.set_dev_notify(false);
+                }
+                return Ok(Some(!chain.refused));
+            }
+            if is_past(chain.end) {
+                return Err(self.die());
+            }
+            if !wait {
+                return Ok(None);
+            }
+            let _ = nomad::task::task_yield();
+        }
+    }
+
+    fn cursor(&mut self, command: &[u8], wait: bool) -> Result<(), Dead> {
+        let done = match &mut self.cursors {
+            Some(cursors) if !self.dead => cursors.run(&mut self.transport, command, wait),
+            _ => return Err(Dead),
+        };
+        done.map_err(|_| self.die())
+    }
+
+    fn has_cursor(&self) -> bool {
+        self.cursors.is_some()
+    }
+
+    fn now(&mut self) -> u64 {
+        nomad::time::time_now().unwrap_or(0) as u64
     }
 
     fn display_event(&mut self) -> bool {
@@ -116,29 +311,17 @@ impl Control for Queue {
     }
 }
 
-/// Puts the pair on the queue and waits for the device, yielding the
-/// CPU. `None` past the deadline or on a broken queue.
-fn round_trip(
-    queue: &mut VirtQueue<RealHal, QUEUE_SIZE>,
-    transport: &mut GpuTransport,
-    command: &[u8],
-    answer: &mut [u8],
-) -> Option<u32> {
-    // SAFETY: both buffers live in the slab for the driver's life, and
-    // nobody touches them before `pop_used` returns the same token.
-    let token = unsafe { queue.add(&[command], &mut [&mut *answer]) }.ok()?;
-    if queue.should_notify() {
-        transport.notify(CONTROL_QUEUE);
+fn is_past(end: usize) -> bool {
+    nomad::time::time_now().ok().is_none_or(|now| now >= end)
+}
+
+/// Gives the CPU away once, unless the time is up.
+fn rest_until(end: usize) -> Result<(), Dead> {
+    if is_past(end) {
+        return Err(Dead);
     }
-    let end = deadline();
-    while !queue.can_pop() {
-        if nomad::time::time_now().ok().is_none_or(|now| now >= end) {
-            return None;
-        }
-        let _ = nomad::task::task_yield();
-    }
-    // SAFETY: the buffers `add` took under this token.
-    unsafe { queue.pop_used(token, &[command], &mut [answer]) }.ok()
+    let _ = nomad::task::task_yield();
+    Ok(())
 }
 
 fn deadline() -> usize {
@@ -180,7 +363,7 @@ impl Dma for Domain {
     }
 }
 
-/// The server's wake lane and the card's one interrupt line.
+/// The server's wake lane and the card's interrupt lines.
 struct Lane {
     wake: u64,
 }
@@ -193,11 +376,12 @@ impl Waker for Lane {
         }
     }
 
-    fn wake(&mut self) {
+    fn wake(&mut self, word: u64) {
         if self.wake != VOID_CAP {
             // A full doorbell belongs to a busy server: it looks at the
-            // card before its next topology answer anyway.
-            let _ = nomad::server::irq_notify(nomad::caps::handle_of(self.wake), DISPLAY_BACKEND_WAKE_LINE);
+            // card before its next topology answer anyway, and asks
+            // about a pending present by itself.
+            let _ = nomad::server::irq_notify(nomad::caps::handle_of(self.wake), word);
         }
     }
 
@@ -207,25 +391,35 @@ impl Waker for Lane {
     }
 }
 
-/// Negotiates the device and brings its control queue up.
+/// Negotiates the device and brings its queues up.
 fn bring_up(mut transport: GpuTransport) -> Option<(Queue, u32)> {
     transport.begin_init(Feature::VERSION_1);
     let scanouts = transport.read_config_space::<u32>(CFG_SCANOUTS).ok()?;
-    let queue = VirtQueue::new(&mut transport, CONTROL_QUEUE, false, false).ok()?;
+    let mut queue = VirtQueue::new(&mut transport, CONTROL_QUEUE, false, false).ok()?;
+    queue.set_dev_notify(false);
+    // A card without it only has no cursor.
+    let cursor_queue = VirtQueue::new(&mut transport, CURSOR_QUEUE, false, false).ok();
     transport.finish_init();
     // SAFETY: HAL was mounted before the transport was made.
     let slab = unsafe { &HAL.net_ref().slab };
-    let (command, _) = slab.alloc_zeroed(COMMAND_BYTES)?;
-    let (response, _) = slab.alloc_zeroed(PAGE as usize)?;
-    // SAFETY: two fresh runs of the slab's permanent mapping, owned by
-    // nobody else.
-    let (command, response) = unsafe {
-        (
-            core::slice::from_raw_parts_mut(command, COMMAND_BYTES),
-            core::slice::from_raw_parts_mut(response, PAGE as usize),
-        )
+    let run = |bytes: usize| {
+        let (at, _) = slab.alloc_zeroed(bytes)?;
+        // SAFETY: a fresh run of the slab's permanent mapping, owned by
+        // nobody else.
+        Some(unsafe { core::slice::from_raw_parts_mut(at, bytes) })
     };
-    Some((Queue { transport, queue, command, response, dead: false }, scanouts))
+    let (command, response) = (run(COMMAND_BYTES)?, run(PAGE as usize)?);
+    let cells = run(CHAINS * CHAIN_MAX * CELL)?;
+    let cursors = match cursor_queue {
+        Some(mut queue) => {
+            queue.set_dev_notify(false);
+            let cells = run(CURSOR_QUEUE_SIZE * wire::CURSOR)?;
+            Some(CursorQueue { queue, open: [None; CURSOR_QUEUE_SIZE], cells })
+        }
+        None => None,
+    };
+    let chains = [Chain::default(); CHAINS];
+    Some((Queue { transport, queue, command, response, chains, cells, cursors, dead: false }, scanouts))
 }
 
 #[unsafe(no_mangle)]
@@ -297,26 +491,32 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     let Ok(mut card) = Card::new(queue, Domain { device: device_cap, kind }, scanouts) else { exit(5) };
     // SAFETY: mounted above; the book is read-only after the bring-up.
     let bars = unsafe { HAL.net_ref().bars() };
-    let vector = wire_sources(
+    let vectors = wire_sources(
         &mut window,
         bus,
         dev,
         func,
         bars,
         &mut RealMsix::new(device.handle, kind),
-        [Source::Config],
+        [Source::Config, Source::Queue(CONTROL_QUEUE)],
     );
-    let armed = vector.is_ok_and(|[line]| {
-        let line = nomad::demux::DemuxLine { cap: CapHandle(line as usize), kind: CapKind::Owned, line };
-        drv::serve::spawn_demux_lines(as_cap, door, &[line])
+    let armed = vectors.ok().filter(|lines| {
+        let lines =
+            lines.map(|line| nomad::demux::DemuxLine { cap: CapHandle(line as usize), kind: CapKind::Owned, line });
+        drv::serve::spawn_demux_lines(as_cap, door, &lines)
     });
-    // Without the interrupt the server still sees a changed monitor
-    // whenever it asks.
-    nomad::log::log(if armed { b"drv-virtio-gpu: up" } else { b"drv-virtio-gpu: up, no irq" });
+    // Without the interrupts the server still sees a changed monitor
+    // whenever it asks, and a present answers when it is over.
+    card.interrupts = armed.is_some();
+    nomad::log::log(if card.interrupts { b"drv-virtio-gpu: up" } else { b"drv-virtio-gpu: up, no irq" });
 
     let (door, as_cap) = (CapHandle(door as usize), CapHandle(as_cap as usize));
     let end = match ServerLoop::bind_conveyed(door, as_cap) {
-        Ok(mut server) => server.run(&mut CardHandler { card: &mut card, waker: Lane { wake: VOID_CAP } }),
+        Ok(mut server) => server.run(&mut CardHandler {
+            card: &mut card,
+            waker: Lane { wake: VOID_CAP },
+            queue_line: armed.map(|[_, queue]| queue),
+        }),
         Err(e) => e,
     };
     exit(match end {
