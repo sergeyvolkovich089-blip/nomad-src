@@ -6,6 +6,7 @@
   <match bus="pci" id="1af4:1044"/>
   <match bus="pci" id="1af4:1005"/>
   <dma pages="16" bits="64"/>
-  <quiesce bar="0" offset="20" size="1" value="00"/>
+  <!-- device_status = 0: QEMU keeps the common config at BAR 4. -->
+  <quiesce bar="4" offset="14" size="1" value="00"/>
   <autostart/>
 </driver>

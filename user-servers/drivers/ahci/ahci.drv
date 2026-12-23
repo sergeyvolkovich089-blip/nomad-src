@@ -14,8 +14,9 @@
   <match bus="pci" class="010601"/>
   <dma pages="64" bits="64"/>
   <!-- The abort program (SRV.Dev runs it when the driver dies or is
-       released, through its own BAR-frame authority): GHC.IE=0 and
-       GHC.AE=0 — the HBA engine stops and the interrupts are masked;
-       a dead driver leaves a silent controller behind. -->
-  <quiesce bar="0" offset="4" size="4" value="00"/>
+       released, through its own BAR-frame authority): GHC (BAR 5) with
+       IE=0 masks the interrupts; the bus master bit, cleared before,
+       has stopped the DMA. AE stays on: the next driver reads CAP before
+       it switches AHCI mode on itself. -->
+  <quiesce bar="5" offset="4" size="4" value="80000000"/>
 </driver>

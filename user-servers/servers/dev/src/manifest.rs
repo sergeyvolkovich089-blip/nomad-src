@@ -60,11 +60,16 @@
 //!   (default 16); `bits` — the engine's DMA addressable bits
 //!   16..=64 (default 64; 32 marks a legacy engine).
 //! * `quiesce` (≤ 16): the abort program's MMIO store — `bar` the
-//!   decoded live-MMIO-BAR list index (decimal 0..=5), `offset` the
-//!   byte offset in the span (hex, aligned by `size`), `size` the
+//!   BAR's number in the function's header (decimal 0..=5; a memory
+//!   BAR, a 64-bit one by its low half), `offset` the byte offset in it (hex, aligned by `size`), `size` the
 //!   width (1, 2, 4 or 8), `value` the word (hex, ≤ `2·size`
 //!   nibbles). SRV.Dev runs it on the driver's death and on a planned
 //!   release, without re-entering the driver.
+//! * `handback` (≤ 1): the store that gives the firmware's screen back
+//!   from a video card, in the words of `quiesce`. SRV.Dev names it to the
+//!   kernel when it starts the driver (`PANIC_WRITE`); a panic does it
+//!   before it draws its text, when nobody else runs any more. For a card
+//!   without that BAR it names nothing.
 //! * `memory` (≤ 1): `pages` — the heap's fund in 4 KiB pages, a pool
 //!   apart from `dma`'s (the driver's allocator draws from it, DMA
 //!   buffers from the DMA fund). Absent: one fund for both.
@@ -164,8 +169,8 @@ pub const QUIESCE_MAX: usize = 16;
 /// released) — UDI's `udi_pio_abort_sequence` as manifest data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuiesceOp {
-    /// The index into the device's decoded live-MMIO-BAR list (the
-    /// same list the birthright's BAR frames are minted from).
+    /// The BAR's number in the function's header, as a data sheet and
+    /// `lspci` name it.
     pub bar: u8,
     /// The byte offset inside the BAR span (aligned by `size`).
     pub offset: u64,
@@ -319,6 +324,9 @@ pub struct Manifest {
     /// The abort program: MMIO stores the manager executes when the
     /// driver dies or is released (empty = nothing to stop).
     pub quiesce: Vec<QuiesceOp>,
+    /// `<handback>`: the store with which a dying kernel takes the screen
+    /// back from this driver.
+    pub handback: Option<QuiesceOp>,
     /// `<media/>`: the driver announces storage media to the FS server.
     /// The spawn conveys Dev's FS media sender (`ROLE_SERVICE`, badge
     /// `FS_MEDIA_BRAND`) — the only FS authority a driver can get, and
@@ -514,6 +522,7 @@ impl Manifest {
             let mut irqs = Vec::new();
             let mut dma: Option<(u32, u8)> = None;
             let mut quiesce = Vec::new();
+            let mut handback = None;
             let mut media = false;
             let mut autostart = false;
             let mut drain = false;
@@ -605,6 +614,12 @@ impl Manifest {
                         };
                         dma = Some((pages, bits));
                     }
+                    "handback" => {
+                        if handback.is_some() {
+                            return Err(ParseError("duplicate handback"));
+                        }
+                        handback = Some(parse_quiesce(&doc, child)?);
+                    }
                     "quiesce" => {
                         check_keys(&doc, child, &["bar", "offset", "size", "value"])?;
                         if quiesce.len() >= QUIESCE_MAX {
@@ -671,6 +686,7 @@ impl Manifest {
                 dma_bits: dma.map(|(_, bits)| bits).unwrap_or(DMA_BITS_DEFAULT),
                 memory_pages,
                 quiesce,
+                handback,
                 media,
                 autostart,
                 drain,
@@ -1721,8 +1737,26 @@ mod tests {
             "<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
         )
         .unwrap();
-        assert!(bare.quiesce.is_empty());
+        assert!(bare.quiesce.is_empty() && bare.handback.is_none());
         assert_eq!(bare.dma_bits, DMA_BITS_DEFAULT);
+    }
+
+    #[test]
+    fn a_handback_is_one_store_in_the_words_of_a_quiesce_step() {
+        let with = |steps: &str| {
+            parse(&alloc::format!(
+                "<driver name=\"a\" exec=\"a.elf\"><match bus=\"pci\" id=\"1:1\"/>{steps}</driver>"
+            ))
+        };
+        let one = "<handback bar=\"2\" offset=\"1014\" size=\"1\" value=\"00\"/>";
+        let m = with(one).unwrap();
+        assert_eq!(m.handback, Some(QuiesceOp { bar: 2, offset: 0x1014, size: 1, value: 0 }));
+        assert!(m.quiesce.is_empty(), "a panic's store is not the stop program");
+        assert_eq!(with(&alloc::format!("{one}{one}")), Err(ParseError("duplicate handback")));
+        assert_eq!(
+            with("<handback bar=\"2\" offset=\"1\" size=\"2\" value=\"0\"/>"),
+            Err(ParseError("quiesce offset is misaligned"))
+        );
     }
 
     #[test]

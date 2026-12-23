@@ -78,8 +78,8 @@ const CMD_OFFSET: u64 = 0x04;
 /// page, mapped and unmapped around the RMW (never concurrently
 /// mapped — the single-threaded kill region).
 ///
-/// The defences: no window authority and an endowment whose command
-/// register would straddle the mapped page answer
+/// The defences: no window authority and a function whose config page
+/// lies past the window answer
 /// [`PCI_STOP_NO_WINDOW`]; a refused mapping answers
 /// [`PCI_STOP_MAP_FAILED`] — the kill path continues to the
 /// manifest's program either way, a partial stop beats a failed one.
@@ -89,6 +89,31 @@ pub fn pci_stop<K: KernelSeam>(
     window_va: u64,
     ecam: Option<EcamAuthority>,
     function: &FunctionInfo,
+) -> PciStop {
+    edit_command(kernel, proc_cap, window_va, ecam, function, |word| (word & !CMD_BME) | CMD_INTX_DISABLE)
+}
+
+/// Lets the function's INTx pin speak again, for a driver that is about to
+/// start with the line: [`pci_stop`] silenced it when the last one died.
+/// The manager does it, since a driver on I/O ports has no config window.
+pub fn line_on<K: KernelSeam>(
+    kernel: &mut K,
+    proc_cap: u64,
+    window_va: u64,
+    ecam: Option<EcamAuthority>,
+    function: &FunctionInfo,
+) {
+    edit_command(kernel, proc_cap, window_va, ecam, function, |word| word & !CMD_INTX_DISABLE);
+}
+
+/// Rewrites the function's command register through its config page.
+fn edit_command<K: KernelSeam>(
+    kernel: &mut K,
+    proc_cap: u64,
+    window_va: u64,
+    ecam: Option<EcamAuthority>,
+    function: &FunctionInfo,
+    edit: impl Fn(u16) -> u16,
 ) -> PciStop {
     let Some(ecam) = ecam else {
         return PciStop { status: PCI_STOP_NO_WINDOW, cmd_after: 0 };
@@ -102,34 +127,67 @@ pub fn pci_stop<K: KernelSeam>(
         function.device,
         function.function,
     );
-    // The 2-byte command register must land inside the one mapped page
-    // (a page-aligned endowment always passes: the slice is the
-    // function's 4 KiB ECAM slot and the register sits at offset 4) —
-    // an endowment that would straddle is refused, not probed.
-    if slice & (PAGE - 1) > PAGE - 6 {
+    // The function's page, counted from the window's start. A bus past
+    // the window's end is refused, not probed.
+    let page = (slice - ecam.base) / PAGE;
+    if page >= ecam.pages {
         return PciStop { status: PCI_STOP_NO_WINDOW, cmd_after: 0 };
     }
     if kernel
-        .map(proc_cap, window_va, 1,
+        .map_page(proc_cap, window_va, page,
             map_flags::READ | map_flags::WRITE, ecam.frame_cap)
         .is_err()
     {
         return PciStop { status: PCI_STOP_MAP_FAILED, cmd_after: 0 };
     }
-    // SAFETY: the mapping above covers exactly the page holding the
-    // command register (the offset defence), and the kernel forced the
-    // frame's device memory type — the RMW below is an MMIO
+    // SAFETY: the mapping above is exactly the function's config page,
+    // and the kernel forced the frame's device memory type — the RMW below is an MMIO
     // transaction; the volatiles keep the compiler from widening,
     // eliding or reordering it.
     let cmd_after = unsafe {
-        let at = (window_va + (slice & (PAGE - 1)) + CMD_OFFSET) as *mut u16;
-        let word = core::ptr::read_volatile(at);
-        let word = (word & !CMD_BME) | CMD_INTX_DISABLE;
+        let at = (window_va + CMD_OFFSET) as *mut u16;
+        let word = edit(core::ptr::read_volatile(at));
         core::ptr::write_volatile(at, word);
         word
     };
     let _ = kernel.unmap(proc_cap, window_va, 1);
     PciStop { status: PCI_STOP_STOPPED, cmd_after: cmd_after as u32 }
+}
+
+/// The endowment window that covers the step's BAR, and the store's offset
+/// from the window's start. `None`: the device has no such BAR, the store would leave
+/// it, or no window covers it (offset alignment was parse-enforced, so a
+/// page crossing is impossible).
+fn locate(windows: &[BarWindow], spans: &[BarSpan], op: &QuiesceOp) -> Option<(BarWindow, u64)> {
+    let span = spans.iter().find(|s| s.bar == op.bar)?;
+    if op.offset.checked_add(op.size as u64)? > span.size {
+        return None;
+    }
+    let end = span.base.checked_add(span.size)?;
+    let window = windows
+        .iter()
+        .find(|w| w.base <= span.base && w.base.checked_add(w.len).is_some_and(|wend| end <= wend))?;
+    Some((*window, span.base - window.base + op.offset))
+}
+
+/// Names the manifest's `<handback>` store to the kernel (`PANIC_WRITE`):
+/// from now on a panic takes the screen back from the driver that is about
+/// to start. A card without that BAR names nothing, and what another card
+/// has named stays.
+pub fn hand_back_on_panic<K: KernelSeam>(
+    kernel: &mut K,
+    windows: &[BarWindow],
+    spans: &[BarSpan],
+    op: &QuiesceOp,
+) -> bool {
+    let Some((window, offset)) = locate(windows, spans, op) else { return false };
+    match kernel.panic_write(window.cap, offset, op.size as u64, op.value) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::fsread::hex_stage(b"dev: no handback, code XXXXXXXX.", e.0, 23);
+            false
+        }
+    }
 }
 
 /// Executes the quiesce program: for each record, map the one page of
@@ -147,45 +205,26 @@ pub fn run<K: KernelSeam>(
 ) -> QuiesceReport {
     let mut report = QuiesceReport::default();
     for op in ops {
-        let Some(span) = spans.get(op.bar as usize) else {
+        let Some((window, offset)) = locate(windows, spans, op) else {
             report.skipped += 1;
             continue;
         };
-        // The whole store must land inside the span (offset alignment
-        // was parse-enforced, so a page crossing is impossible).
-        let within =
-            op.offset.checked_add(op.size as u64).is_some_and(|end| end <= span.size);
-        if !within {
-            report.skipped += 1;
-            continue;
-        }
-        let Some(window) = windows.iter().find(|w| {
-            w.base <= span.base
-                && w.base
-                    .checked_add(w.len)
-                    .zip(span.base.checked_add(span.size))
-                    .is_some_and(|(wend, send)| send <= wend)
-        }) else {
-            report.skipped += 1;
-            continue;
-        };
-        let phys = span.base + op.offset;
         if kernel
-            .map(proc_cap, window_va, 1,
+            .map_page(proc_cap, window_va, offset / PAGE,
                 map_flags::READ | map_flags::WRITE, window.cap)
             .is_err()
         {
             report.map_failures += 1;
             continue;
         }
-        // SAFETY: the mapping above covers exactly the page holding
-        // `phys`; the offset inside it is `phys & (PAGE-1) < PAGE`,
+        // SAFETY: the mapping above is exactly the page holding the
+        // store; the offset inside it is `offset % PAGE < PAGE`,
         // and `offset % size == 0` (parse-enforced) keeps the store
         // inside the page. The kernel forced the device memory type —
         // the store is an MMIO transaction; `write_volatile` keeps the
         // compiler from eliding or widening it.
         unsafe {
-            let at = (window_va + (phys & (PAGE - 1))) as *mut u64;
+            let at = (window_va + offset % PAGE) as *mut u64;
             match op.size {
                 1 => core::ptr::write_volatile(at as *mut u8, op.value as u8),
                 2 => core::ptr::write_volatile(at as *mut u16, op.value as u16),
@@ -218,7 +257,7 @@ mod tests {
         (FakeKernel::new(), va, buf)
     }
 
-    const SPAN: BarSpan = BarSpan { base: 0xF000_1000, size: 4096 };
+    const SPAN: BarSpan = BarSpan { bar: 0, base: 0xF000_1000, size: 4096 };
     const WINDOW: BarWindow = BarWindow { cap: 0xB10, base: 0xF000_1000, len: 4096 };
 
     #[test]
@@ -242,7 +281,7 @@ mod tests {
         let maps = kernel
             .calls
             .iter()
-            .filter(|c| matches!(c, Call::Map { frame: 0xB10, flags, .. } if flags & map_flags::WRITE != 0))
+            .filter(|c| matches!(c, Call::MapPage { frame: 0xB10, page: 0, flags, .. } if flags & map_flags::WRITE != 0))
             .count();
         let unmaps = kernel
             .calls
@@ -250,6 +289,20 @@ mod tests {
             .filter(|c| matches!(c, Call::Unmap { proc: 0x50, virt, pages: 1 } if *virt == va))
             .count();
         assert_eq!((maps, unmaps), (3, 3));
+    }
+
+    #[test]
+    fn a_store_maps_the_page_it_lands_in() {
+        let (mut kernel, va, buf) = world();
+        // BAR 2 begins one page into the window, the register sits one page
+        // into the BAR.
+        let window = BarWindow { cap: 0xB10, base: 0xF000_0000, len: 0x4000 };
+        let span = BarSpan { bar: 2, base: 0xF000_1000, size: 0x3000 };
+        let op = QuiesceOp { bar: 2, offset: 0x1014, size: 1, value: 0xAB };
+        assert_eq!(run(&mut kernel, 0x50, va, &[window], &[span], &[op]).executed, 1);
+        assert!(kernel.calls.iter().any(|c| matches!(c, Call::MapPage { frame: 0xB10, page: 2, .. })));
+        assert!(!kernel.calls.iter().any(|c| matches!(c, Call::Map { .. })), "never the whole range");
+        assert_eq!(unsafe { (*buf).0[0x14] }, 0xAB);
     }
 
     #[test]
@@ -265,12 +318,51 @@ mod tests {
         ];
         // The third record's span exists but the only window ends
         // before it (a v2 kernel granted no frame for it).
-        let spans = [SPAN, BarSpan { base: 0xE000_0000, size: 4096 }];
+        let spans = [SPAN, BarSpan { bar: 1, base: 0xE000_0000, size: 4096 }];
         let report = run(&mut kernel, 0x50, va, &[WINDOW], &spans, &ops);
         assert_eq!(report.executed, 0);
         assert_eq!(report.skipped, 3);
         assert!(kernel.calls.is_empty(), "no kernel effect at all");
         assert!(unsafe { (&(*buf).0).iter().all(|&b| b == 0) });
+    }
+
+    #[test]
+    fn the_handback_is_named_inside_the_window_that_covers_the_bar() {
+        let (mut kernel, _, _) = world();
+        // Two BARs on one window: the offset counts from the window.
+        let window = BarWindow { cap: 0xB10, base: 0xF000_0000, len: 0x3000 };
+        let spans = [BarSpan { bar: 0, base: 0xF000_0000, size: 0x1000 }, BarSpan { bar: 2, base: 0xF000_1000, size: 0x2000 }];
+        let op = |bar, offset| QuiesceOp { bar, offset, size: 1, value: 0 };
+        assert!(hand_back_on_panic(&mut kernel, &[window], &spans, &op(2, 0x1014)));
+        // The other card: no such BAR, or a shorter one, or no window. The
+        // number is the header's, not the place in the list: BAR 1 is the
+        // I/O one, or nothing.
+        assert!(!hand_back_on_panic(&mut kernel, &[window], &spans, &op(1, 0x1014)));
+        assert!(!hand_back_on_panic(&mut kernel, &[window], &spans, &op(0, 0x1014)));
+        assert!(!hand_back_on_panic(&mut kernel, &[], &spans, &op(2, 0x1014)));
+        assert_eq!(kernel.panic_writes, [(0xB10, 0x2014, 1, 0)]);
+    }
+
+    #[test]
+    fn the_video_manifest_reaches_the_status_byte_of_both_cards() {
+        let gpu = crate::manifest::Manifest::parse(include_bytes!("../../../drivers/gpu/gpu.drv")).unwrap();
+        let reached = |spans: &[BarSpan]| -> std::vec::Vec<u64> {
+            let windows: std::vec::Vec<_> =
+                spans.iter().map(|s| BarWindow { cap: s.base, base: s.base, len: s.size }).collect();
+            gpu.quiesce.iter().filter_map(|op| locate(&windows, spans, op)).map(|(w, offset)| w.base + offset).collect()
+        };
+        let span = |bar, base, size| BarSpan { bar, base, size };
+        // QEMU's layouts, unused numbers left out as the decoder does.
+        let vga = [span(0, 0x8000_0000, 8 << 20), span(2, 0x9000_0000, 0x4000), span(4, 0x9100_0000, 0x1000)];
+        let pci = [span(1, 0x9100_0000, 0x1000), span(4, 0x9000_0000, 0x4000)];
+        assert_eq!(reached(&vga)[0], 0x9000_1014, "the reset comes first");
+        assert_eq!(reached(&pci), [0x9000_0014]);
+        let handback = gpu.handback.unwrap();
+        let mut kernel = FakeKernel::new();
+        let windows = |spans: &[BarSpan; 3]| spans.map(|s| BarWindow { cap: s.base, base: s.base, len: s.size });
+        assert!(hand_back_on_panic(&mut kernel, &windows(&vga), &vga, &handback));
+        assert_eq!(kernel.panic_writes, [(0x9000_0000, 0x1014, 1, 0)]);
+        assert!(locate(&[], &pci, &handback).is_none() && !pci.iter().any(|s| s.bar == handback.bar));
     }
 
     #[test]
@@ -315,7 +407,7 @@ mod tests {
         }
     }
 
-    const ECAM: EcamAuthority = EcamAuthority { frame_cap: 0xB01, base: 0xB000_0000, pages: 256, bus_lo: 0 };
+    const ECAM: EcamAuthority = EcamAuthority { frame_cap: 0xB01, base: 0xB000_0000, pages: 512, bus_lo: 0 };
 
     #[test]
     fn the_function_stop_clears_bme_and_masks_intx() {
@@ -331,15 +423,15 @@ mod tests {
         );
         unsafe { assert_eq!((&(*buf).0)[4..6], 0x0403u16.to_le_bytes()); }
         // The dialogue: one map of the function's config page through
-        // the ECAM window frame (01:02.0's slot = 0xB011_0000: bus 1 at
-        // 1 MiB, device 2 at 32 KiB, function 0 at 4 KiB), the RMW, one
-        // unmap — the page visits the scratch slot once.
+        // the ECAM window frame (01:02.0 is page 0x110: bus 1 at 1 MiB,
+        // two devices of 32 KiB), the RMW, one unmap — the page visits
+        // the scratch slot once.
         assert!(kernel.calls.iter().any(|c| matches!(
             c,
-            Call::Map { proc: 0x50, virt: v, pages: 1, frame: 0xB01, .. } if *v == va
+            Call::MapPage { proc: 0x50, virt: v, page: 0x110, frame: 0xB01, .. } if *v == va
         )));
         assert_eq!(
-            kernel.calls.iter().filter(|c| matches!(c, Call::Map { .. })).count(),
+            kernel.calls.iter().filter(|c| matches!(c, Call::Map { .. } | Call::MapPage { .. })).count(),
             1,
             "the config page alone"
         );
@@ -347,6 +439,14 @@ mod tests {
             .calls
             .iter()
             .any(|c| matches!(c, Call::Unmap { proc: 0x50, virt, pages: 1 } if *virt == va)));
+    }
+
+    #[test]
+    fn the_next_driver_finds_its_line_open() {
+        let (mut kernel, va, buf) = world();
+        unsafe { (&mut (*buf).0)[4..6].copy_from_slice(&0x0403u16.to_le_bytes()); }
+        line_on(&mut kernel, 0x50, va, Some(ECAM), &fn_info());
+        unsafe { assert_eq!((&(*buf).0)[4..6], 0x0003u16.to_le_bytes(), "the master bit is the driver's"); }
     }
 
     #[test]
@@ -384,15 +484,12 @@ mod tests {
     }
 
     #[test]
-    fn an_endowment_that_would_straddle_the_page_is_refused() {
-        // A window base 5 bytes shy of the page end: the 2-byte command
-        // register at offset 4 would cross the mapped page — refused
-        // by the offset defence, no kernel effect at all.
-        let (mut kernel, va, buf) = world();
-        let odd = EcamAuthority { frame_cap: 0xB01, base: 0xB000_0000 + (PAGE - 5), pages: 256, bus_lo: 0 };
-        let report = pci_stop(&mut kernel, 0x50, va, Some(odd), &fn_info());
+    fn a_function_past_the_window_is_refused() {
+        // One bus of config space, a function on bus 1.
+        let (mut kernel, va, _) = world();
+        let short = EcamAuthority { frame_cap: 0xB01, base: 0xB000_0000, pages: 256, bus_lo: 0 };
+        let report = pci_stop(&mut kernel, 0x50, va, Some(short), &fn_info());
         assert_eq!(report, PciStop { status: PCI_STOP_NO_WINDOW, cmd_after: 0 });
         assert!(kernel.calls.is_empty());
-        let _ = buf;
     }
 }

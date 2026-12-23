@@ -40,7 +40,8 @@ const PLATFORM_WINDOW: u64 = 0x0000_4220_0000_0000;
 pub const TABLE_WINDOW: u64 = 0x0000_4100_0000_0000;
 
 /// The quiesce executor's scratch slot: one page, mapped and unmapped
-/// per program step (never bump — the executor unmaps what it maps).
+/// per program step (never bump — the executor unmaps what it maps). The
+/// spawn worker takes its own ([`crate::transport::lanes::va`]).
 pub const QUIESCE_WINDOW: u64 = 0x0000_4200_0000_0000;
 
 /// The supervision ledger page's window in Dev's own address space:
@@ -331,6 +332,7 @@ fn spawn_driver_via<C: CallTransport, K: KernelSeam>(
     fs: &mut FsClient<C, K>,
     load: &mut dyn LoadSeam,
     auth: &Authority,
+    config_window: u64,
     bar_frames: &[BarWindow],
     routes: &[RouteFact],
     manifest: &Manifest,
@@ -364,7 +366,14 @@ fn spawn_driver_via<C: CallTransport, K: KernelSeam>(
             return Err(DEV_E_BAD_MANIFEST);
         }
     };
+    if irq_live > 0 {
+        quiesce::line_on(&mut fs.kernel, auth.proc_cap, config_window, auth.ecam(), function);
+    }
     let (windows, live) = covering_windows(bar_frames, bars);
+    if let Some(op) = &manifest.handback {
+        // Before the driver runs: it may take the screen at once.
+        quiesce::hand_back_on_panic(&mut fs.kernel, bar_frames, bars, op);
+    }
     let spawned = spawn_driver(
         &mut fs.kernel,
         load,
@@ -383,6 +392,10 @@ fn spawn_driver_via<C: CallTransport, K: KernelSeam>(
         &windows[..live],
         pool_cache,
     );
+    if irq_live > 0 && spawned.is_err() {
+        // Nobody serves the line after all.
+        quiesce::pci_stop(&mut fs.kernel, auth.proc_cap, config_window, auth.ecam(), function);
+    }
     let _ = fs.close(fs_cap, handle);
     finish_spawn_result(spawned)
 }
@@ -510,6 +523,7 @@ impl<C: CallTransport, K: KernelSeam> SpawnEngine<C, K> {
             &mut self.fs,
             &mut *self.load,
             &self.auth,
+            crate::transport::lanes::va(QUIESCE_WINDOW as usize) as u64,
             &job.windows,
             &self.routes,
             &job.manifest,
@@ -958,6 +972,11 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             task_id = driver.task_id;
             let _ = self.fs.kernel.task_destroy(driver.proc_cap);
             self.registry.clear_driver_slot(device.driver);
+        }
+        // Another card may get the place: a panic must not write there.
+        let (windows, live) = covering_windows(&self.bar_frames, &device.bars);
+        for window in &windows[..live] {
+            let _ = self.fs.kernel.panic_write(window.cap, 0, 0, 0);
         }
         if let Some(pos) = self.inflight.iter().position(|j| j.device == id) {
             for w in self.inflight.remove(pos).waiters {
@@ -1550,6 +1569,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             &mut self.fs,
             &mut *self.load,
             &self.auth,
+            self.quiesce_window,
             &self.bar_frames,
             &self.routes,
             &self.registry.drivers[driver].manifest,
@@ -1807,6 +1827,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             &mut self.fs,
             &mut *self.load,
             &self.auth,
+            self.quiesce_window,
             &self.bar_frames,
             &self.routes,
             &self.registry.drivers[driver].manifest,
@@ -1906,6 +1927,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             &mut self.fs,
             &mut *self.load,
             &self.auth,
+            self.quiesce_window,
             &self.bar_frames,
             &self.routes,
             &self.registry.drivers[driver].manifest,
@@ -2458,6 +2480,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
                     &mut self.fs,
                     &mut *self.load,
                     &self.auth,
+                    self.quiesce_window,
                     &self.bar_frames,
                     &self.routes,
                     &self.registry.drivers[driver].manifest,
@@ -2781,6 +2804,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             &mut self.fs,
             &mut *self.load,
             &self.auth,
+            self.quiesce_window,
             &self.bar_frames,
             &self.routes,
             &self.registry.drivers[driver].manifest,
@@ -4722,8 +4746,8 @@ mod tests {
         dev.registry.install_bars(
             VBLK,
             vec![
-                BarSpan { base: 0xF000_1000, size: 4096 },
-                BarSpan { base: 0xF400_0000, size: 8192 },
+                BarSpan { bar: 0, base: 0xF000_1000, size: 4096 },
+                BarSpan { bar: 2, base: 0xF400_0000, size: 8192 },
             ],
         );
         // ...and the kernel granted frames covering them (plus one
@@ -4768,8 +4792,8 @@ mod tests {
         dev.registry.install_bars(
             VBLK,
             vec![
-                BarSpan { base: 0xF000_1000, size: 4096 },  // covered
-                BarSpan { base: 0xFA00_0000, size: 4096 },  // uncovered
+                BarSpan { bar: 0, base: 0xF000_1000, size: 4096 },  // covered
+                BarSpan { bar: 2, base: 0xFA00_0000, size: 4096 },  // uncovered
             ],
         );
         dev.set_bar_frames(vec![BarWindow { cap: 0xB10, base: 0xF000_0000, len: 0x2000 }]);
@@ -4811,7 +4835,7 @@ mod tests {
         )
         .unwrap());
         dev.registry
-            .install_bars(VBLK, vec![BarSpan { base: 0xF000_1000, size: 4096 }]);
+            .install_bars(VBLK, vec![BarSpan { bar: 0, base: 0xF000_1000, size: 4096 }]);
         dev.set_bar_frames(vec![BarWindow { cap: 0xB10, base: 0xF000_1000, len: 4096 }]);
         script_spawn(&mut dev);
         let reply = dev.serve(
@@ -4844,7 +4868,7 @@ mod tests {
             .calls
             .iter()
             .filter(|k| match k {
-                KCall::Map { frame: 0xB10, .. } => true,
+                KCall::MapPage { frame: 0xB10, .. } => true,
                 KCall::Unmap { virt, pages: 1, .. } => *virt == slot,
                 _ => false,
             })
@@ -4881,7 +4905,7 @@ mod tests {
             .kernel
             .calls
             .iter()
-            .position(|k| matches!(k, KCall::Map { frame: 0xB10, .. }))
+            .position(|k| matches!(k, KCall::MapPage { frame: 0xB10, .. }))
             .expect("the quiesce program mapped the frame");
         assert!(destroy_at < quiesce_at);
         // The strike history survived the release — but none happened
@@ -4906,7 +4930,7 @@ mod tests {
         assert_eq!(dev.note_driver_death(VBLK), DeathOutcome::Restartable);
         assert!(!dev.fs.kernel.calls[before..]
             .iter()
-            .any(|k| matches!(k, KCall::Map { .. } | KCall::Unmap { .. })));
+            .any(|k| matches!(k, KCall::Map { .. } | KCall::MapPage { .. } | KCall::Unmap { .. })));
     }
 
     #[test]
@@ -4918,6 +4942,7 @@ mod tests {
         let (_world, buf, mut dev) = quiescing_dev();
         dev.auth.ecam_cap = 0xB01;
         dev.auth.ecam_base = 0xB000_0000;
+        dev.auth.ecam_pages = 0x1_0000;
         // A live function's command register: IO + MEM + bus-master.
         unsafe { (&mut (*buf).0)[4..6].copy_from_slice(&0x0007u16.to_le_bytes()); }
         assert_eq!(dev.note_driver_death(VBLK), DeathOutcome::Restartable);
@@ -4938,16 +4963,44 @@ mod tests {
             .kernel
             .calls
             .iter()
-            .position(|k| matches!(k, KCall::Map { frame: 0xB01, .. }))
+            .position(|k| matches!(k, KCall::MapPage { frame: 0xB01, .. }))
             .expect("the generic stop mapped the config page");
         let program_at = dev
             .fs
             .kernel
             .calls
             .iter()
-            .position(|k| matches!(k, KCall::Map { frame: 0xB10, .. }))
+            .position(|k| matches!(k, KCall::MapPage { frame: 0xB10, .. }))
             .expect("the manifest program mapped the BAR page");
         assert!(config_at < program_at, "the engine stops at the source");
+    }
+
+    #[test]
+    fn a_driver_with_a_line_starts_with_the_pin_open() {
+        // The last driver's stop left INTx disabled. A refused start puts
+        // it back.
+        for (line, starts, command) in [("<irq line=\"32\"/>", true, 0x0003u16), ("<irq line=\"32\"/>", false, 0x0403), ("", true, 0x0403)] {
+            let (_world, mut dev) = dev_server();
+            let buf = std::boxed::Box::leak(std::boxed::Box::new(QuiescePage([0u8; 4096])));
+            buf.0[4..6].copy_from_slice(&0x0403u16.to_le_bytes());
+            dev.set_quiesce_window(buf as *mut QuiescePage as u64);
+            dev.auth.ecam_cap = 0xB01;
+            dev.auth.ecam_base = 0xB000_0000;
+            dev.auth.ecam_pages = 0x1_0000;
+            dev.registry.install(Manifest::parse(std::format!(
+                "<driver name=\"virtio-blk-q\" exec=\"virtio_blk.elf\" rank=\"50\"><match bus=\"pci\" id=\"1af4:1001\"/>{line}</driver>",
+            ).as_bytes()).unwrap());
+            if starts {
+                script_spawn(&mut dev);
+            } else {
+                dev.fs.calls.reply(fs::FS_OK, 5, 0x1000, VOID_CAP);
+                dev.fs.calls.raw(0, [0x4445_5350, linkabi::LINK_E_FORMAT, 0, 0], [VOID_CAP; 4]);
+                dev.fs.calls.reply(fs::FS_OK, 0, 0, VOID_CAP);
+            }
+            let claim = Request { opcode: DEV_OP_CLAIM, tag: 1, key: VBLK, aux: 0, fs_cap: VOID_CAP };
+            assert_eq!(dev.serve(claim, 0xBEEF).status == DEV_OK, starts);
+            assert_eq!(unsafe { core::ptr::read_volatile(&buf.0[4..6] as *const [u8] as *const [u8; 2]) }, command.to_le_bytes());
+        }
     }
 
     #[test]

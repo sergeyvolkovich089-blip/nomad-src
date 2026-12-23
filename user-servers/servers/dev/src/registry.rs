@@ -33,6 +33,9 @@ pub const NO_DRIVER: usize = usize::MAX;
 /// cache is decoded once, while everything is quiescent).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BarSpan {
+    /// The BAR's number in the function's header, 0..=5 (a 64-bit one
+    /// has the number of its low half).
+    pub bar: u8,
     /// The BAR's firmware-programmed base.
     pub base: u64,
     /// The BAR's probed size (a power of two).
@@ -1191,19 +1194,19 @@ mod tests {
         r.install_bars(
             id,
             alloc::vec![
-                BarSpan { base: 0xF000_1000, size: 4096 },
-                BarSpan { base: 0xF400_0000, size: 8192 },
+                BarSpan { bar: 0, base: 0xF000_1000, size: 4096 },
+                BarSpan { bar: 2, base: 0xF400_0000, size: 8192 },
             ],
         );
         assert_eq!(
             r.devices[0].bars,
             alloc::vec![
-                BarSpan { base: 0xF000_1000, size: 4096 },
-                BarSpan { base: 0xF400_0000, size: 8192 }
+                BarSpan { bar: 0, base: 0xF000_1000, size: 4096 },
+                BarSpan { bar: 2, base: 0xF400_0000, size: 8192 }
             ]
         );
         // A function the walk did not table: a no-op, not a panic.
-        r.install_bars(devabi::ecam_id(5, 5, 5), alloc::vec![BarSpan { base: 1, size: 1 }]);
+        r.install_bars(devabi::ecam_id(5, 5, 5), alloc::vec![BarSpan { bar: 0, base: 1, size: 1 }]);
         assert_eq!(r.devices[0].bars.len(), 2);
     }
 

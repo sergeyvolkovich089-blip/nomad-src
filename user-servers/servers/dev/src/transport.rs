@@ -478,6 +478,11 @@ pub trait KernelSeam {
     fn resource_claim(&mut self, _kind: u64, _base: u64, _len: u64) -> Result<u64, KernelError> {
         Err(KernelError(0))
     }
+    /// `PANIC_WRITE`: the store the kernel does first when it dies, into
+    /// Dev's own window `frame`; `size` 0 forgets one named there.
+    fn panic_write(&mut self, _frame: u64, _offset: u64, _size: u64, _value: u64) -> Result<(), KernelError> {
+        Err(KernelError(0))
+    }
     /// `DEVICE_REGISTER`: Dev's own cap of PCI function `id`, by the ECAM
     /// window's authority. A function registers once; the default refuses.
     fn device_register(&mut self, _ecam_cap: u64, _id: u64) -> Result<u64, KernelError> {
@@ -547,6 +552,11 @@ pub trait KernelSeam {
         flags: u64,
         frame: u64,
     ) -> Result<(), KernelError>;
+    /// `MEM_MAP_RANGE`: maps the one page `page` of the frame's range at
+    /// `virt`. For a store into a device window: [`map`](Self::map) would
+    /// map the whole range, so a page address on top of it names the wrong
+    /// register.
+    fn map_page(&mut self, proc: u64, virt: u64, page: u64, flags: u64, frame: u64) -> Result<(), KernelError>;
     /// `MEM_UNMAP`: removes the mapping keyed by **VA** (nomad's key;
     /// the old kernel keyed by phys).
     fn unmap(&mut self, proc: u64, virt: u64, pages: u64) -> Result<(), KernelError>;
@@ -1391,6 +1401,16 @@ impl KernelSeam for RealKernel {
         }
     }
 
+    fn panic_write(&mut self, frame: u64, offset: u64, size: u64, value: u64) -> Result<(), KernelError> {
+        // Only an owned cap: the kernel refuses the reference of a window
+        // that was granted to Dev, not claimed by it.
+        let frame = nomad::caps::handle_of(frame);
+        match nomad::resources::panic_write(frame, offset as usize, size as usize, value) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(c) => Err(KernelError(c as u64)),
+        }
+    }
+
     fn device_register(&mut self, ecam_cap: u64, id: u64) -> Result<u64, KernelError> {
         let (handle, kind) = (nomad::caps::handle_of(ecam_cap), nomad::caps::kind_of(ecam_cap));
         match nomad::dma::device_register(handle, kind, id as usize) {
@@ -1751,6 +1771,23 @@ impl KernelSeam for RealKernel {
         }
     }
 
+    fn map_page(&mut self, proc: u64, virt: u64, page: u64, flags: u64, frame: u64) -> Result<(), KernelError> {
+        let rights = Rights((flags as u32) & (Rights::READ.union(Rights::WRITE).0));
+        match mem::mem_map_range(
+            nomad::caps::handle_of(frame),
+            nomad::caps::kind_of(frame),
+            nomad::caps::handle_of(proc),
+            self.as_kind(proc),
+            virt as usize,
+            rights,
+            page as usize,
+            1,
+        ) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(c) => Err(KernelError(c as u64)),
+        }
+    }
+
     fn unmap(&mut self, proc: u64, virt: u64, pages: u64) -> Result<(), KernelError> {
         let as_kind = self.as_kind(proc);
         match mem::mem_unmap_kind(
@@ -1871,6 +1908,7 @@ pub(crate) mod fake {
         PoolAlloc { pool: u64, order: u64, out_cap: u64 },
         Anon { pool: u64, proc: u64, virt: u64, pages: u64, flags: u64 },
         Map { proc: u64, virt: u64, pages: u64, flags: u64, frame: u64 },
+        MapPage { proc: u64, virt: u64, page: u64, flags: u64, frame: u64 },
         Unmap { proc: u64, virt: u64, pages: u64 },
         FrameInfo { frame: u64 },
         /// One I/O-port window conveyed (only recorded when the test
@@ -1912,6 +1950,8 @@ pub(crate) mod fake {
         /// The resources claimed: `(kind, base, length)`; the cap is
         /// `0xC000_0000 + base`.
         pub claims: Vec<(u64, u64, u64)>,
+        /// The stores named by `panic_write`: `(frame, offset, size, value)`.
+        pub panic_writes: Vec<(u64, u64, u64, u64)>,
         /// The functions `device_register` was called for.
         pub registered: Vec<u64>,
         ep: u64,
@@ -1932,6 +1972,7 @@ pub(crate) mod fake {
                 io_windows: Vec::new(),
                 claims: Vec::new(),
                 registered: Vec::new(),
+                panic_writes: Vec::new(),
                 ep: 0xE000,
                 caps: 0x5000,
                 pools: 0x6000,
@@ -1978,6 +2019,12 @@ pub(crate) mod fake {
             self.ok()?;
             self.claims.push((kind, base, len));
             Ok(0xC000_0000 + base)
+        }
+
+        fn panic_write(&mut self, frame: u64, offset: u64, size: u64, value: u64) -> Result<(), KernelError> {
+            self.ok()?;
+            self.panic_writes.push((frame, offset, size, value));
+            Ok(())
         }
 
         fn device_register(&mut self, _ecam_cap: u64, id: u64) -> Result<u64, KernelError> {
@@ -2146,6 +2193,12 @@ pub(crate) mod fake {
         ) -> Result<(), KernelError> {
             self.ok()?;
             self.calls.push(Call::Map { proc, virt, pages, flags, frame });
+            Ok(())
+        }
+
+        fn map_page(&mut self, proc: u64, virt: u64, page: u64, flags: u64, frame: u64) -> Result<(), KernelError> {
+            self.ok()?;
+            self.calls.push(Call::MapPage { proc, virt, page, flags, frame });
             Ok(())
         }
 

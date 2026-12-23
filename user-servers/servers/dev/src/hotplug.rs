@@ -88,7 +88,7 @@ pub fn memory_bars<W: ConfigWindow>(window: &mut W, f: &FunctionInfo) -> Vec<Bar
                 && b.size >= 16
                 && b.size <= BAR_SPAN_MAX
         })
-        .map(|b| BarSpan { base: b.base, size: b.size })
+        .map(|b| BarSpan { bar: b.index, base: b.base, size: b.size })
         .collect();
     window.write32(f.bus, f.device, f.function, COMMAND, command);
     spans
@@ -224,11 +224,11 @@ pub mod tests {
         plug(&mut img);
         let known = walk(&img, [0].into_iter(), 1);
         // The first page of the plain window is someone's already.
-        let used = [BarSpan { base: 0xC000_0000, size: 0x1000 }];
+        let used = [BarSpan { bar: 0, base: 0xC000_0000, size: 0x1000 }];
         assert!(place_bars(&mut img, &known[1], &known, &used));
         assert_eq!(
             memory_bars(&mut img, &known[1]),
-            [BarSpan { base: 0xC000_1000, size: 4096 }, BarSpan { base: 0x8_0000_0000, size: 16384 }]
+            [BarSpan { bar: 1, base: 0xC000_1000, size: 4096 }, BarSpan { bar: 4, base: 0x8_0000_0000, size: 16384 }]
         );
         assert_eq!(img.read32(1, 0, 0, COMMAND) & 7, 2, "decodes, does not master");
         // Once more: assigned BARs stay where they are.
@@ -241,7 +241,7 @@ pub mod tests {
         let mut img = port();
         plug(&mut img);
         let known = walk(&img, [0].into_iter(), 1);
-        let used = [BarSpan { base: 0xC000_0000, size: 2 << 20 }];
+        let used = [BarSpan { bar: 0, base: 0xC000_0000, size: 2 << 20 }];
         assert!(!place_bars(&mut img, &known[1], &known, &used));
         assert_eq!(img.read32(1, 0, 0, COMMAND) & 7, 0, "and leaves it silent");
     }

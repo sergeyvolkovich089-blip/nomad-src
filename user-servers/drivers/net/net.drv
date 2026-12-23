@@ -28,6 +28,7 @@
        released, through its own BAR-frame authority): the common
        config's device_status = 0 — the device resets; a dead driver
        leaves a quiesced card behind. (The modern common cfg sits at
-       the BAR's start on the smoke's QEMU layout.) -->
-  <quiesce bar="0" offset="20" size="1" value="00"/>
+       the start of BAR 4 on the smoke's QEMU layout, the status at
+       its 0x14.) -->
+  <quiesce bar="4" offset="14" size="1" value="00"/>
 </driver>
