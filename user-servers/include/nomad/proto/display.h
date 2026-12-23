@@ -31,8 +31,9 @@
  * **Revisions.** GET_INFO answers the device instance generation and
  * the configuration revision. PRESENT names the revision it was drawn
  * for. A mismatch is E_STALE: the client re-reads GET_INFO. A restart
- * of the server or a device reset changes the generation. Every buffer
- * id of the old generation is then dead.
+ * of the server or another card in the place of a lost one changes the
+ * generation. A restarted server knows no buffer of the old one;
+ * otherwise the buffers stay.
  *
  * **Words.** A size word is `width | height << 32`. A rectangle word
  * is `x | y << 16 | w << 32 | h << 48` in pixels; zero means the whole
@@ -87,6 +88,15 @@
  * *Cursor.* Under FEATURE_CURSOR an output has a small image over the
  * picture that moves without a PRESENT. Without it the client draws the
  * pointer itself.
+ *
+ * *A lost card.* EVENT_DEVICE_LOST: the card stopped answering, its
+ * outputs show nothing, and requests that need it answer E_DEVICE_LOST.
+ * The server starts the card's driver again, or falls back to the boot
+ * framebuffer, and EVENT_HOTPLUG says that there are outputs again.
+ * Both bits may come together. The client starts over from GET_INFO
+ * (the features, the format and the size may be others) and commits;
+ * its buffers are alive and can be shown at once if format and size
+ * fit. While the server changes cards it answers nobody.
  */
 #ifndef NOMAD_PROTO_DISPLAY_H
 #define NOMAD_PROTO_DISPLAY_H
@@ -173,11 +183,12 @@ extern "C" {
  */
 #define NM_DISPLAY_CURSOR_SIZE UINT64_C(0x40)
 /*
- * The monitors or their modes changed: walk OUTPUT_INFO again.
+ * The monitors or their modes changed, or another card took a lost
+ * one's place: walk OUTPUT_INFO again.
  */
 #define NM_DISPLAY_EVENT_HOTPLUG UINT64_C(0x1)
 /*
- * The video card stopped answering (E_DEVICE_LOST from now on).
+ * The video card stopped answering. EVENT_HOTPLUG follows.
  */
 #define NM_DISPLAY_EVENT_DEVICE_LOST UINT64_C(0x2)
 /*
@@ -245,8 +256,8 @@ extern "C" {
  */
 #define NM_DISPLAY_E_NOT_SUPPORTED UINT64_C(9)
 /*
- * The video card stopped answering. Its outputs are unusable until
- * the server restarts.
+ * The video card stopped answering. Its outputs are gone until
+ * EVENT_HOTPLUG.
  */
 #define NM_DISPLAY_E_DEVICE_LOST UINT64_C(10)
 

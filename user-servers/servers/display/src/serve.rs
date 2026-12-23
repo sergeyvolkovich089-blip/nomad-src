@@ -76,8 +76,9 @@ impl<M: Memory, B: Backend> Handler for DisplayHandler<'_, M, B> {
         }
     }
 
-    /// The video driver's wake word. Any client can send one too, and it
-    /// costs no more than a GET_INFO.
+    /// The video driver's wake word, or srv-dev's: some driver came, went
+    /// or died, maybe ours. Any client can send one too, and it costs no
+    /// more than a GET_INFO.
     fn irq(&mut self, line: u64) {
         if line == DISPLAY_BACKEND_WAKE_FLIP {
             self.display.flip_event();
@@ -106,6 +107,14 @@ pub fn run<M: Memory, B: Backend>(display: &mut Display<M, B>, doorbell: CapHand
     let alarm = Alarm::new(doorbell);
     let mut handler = DisplayHandler::new(display);
     loop {
+        if handler.display.card.is_lost() {
+            // Those who wait learn of it before the restart: it takes
+            // seconds when the card does not come back.
+            if let Err(e) = server.flush_deferred(&mut handler) {
+                return loop_exit(e);
+            }
+            handler.display.restart();
+        }
         let turn = match &alarm {
             Some(alarm) if handler.display.is_waiting() => match server.poll_once(&mut handler) {
                 Ok(false) if alarm.sleep() => {

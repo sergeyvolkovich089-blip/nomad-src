@@ -7,11 +7,13 @@
 //! lands, both the old and the new buffer belong to the output. Nothing
 //! changes the configuration while one is on its way.
 //!
+//! A card that stopped answering is lost: nothing is lit, nothing is
+//! accepted. [`Modeset::restart`] puts another one in its place.
+//!
 //! The card sits behind [`Backend`]: it says whether a whole
 //! configuration is possible (shared bandwidth, routes), programs it
 //! and shows the buffers. This module never touches a register.
 
-use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use displayabi::{Cursor, Rect};
@@ -204,45 +206,11 @@ pub trait Backend {
     fn cursor_move(&mut self, _output: u32, _at: (u32, u32)) -> Result<(), ShowError> {
         Err(ShowError::Refused)
     }
-}
-
-/// The composition root picks the card at run time.
-impl Backend for Box<dyn Backend> {
-    fn topology(&self) -> &Topology {
-        (**self).topology()
-    }
-    fn refresh(&mut self) -> Result<(), ShowError> {
-        (**self).refresh()
-    }
-    fn traits(&self) -> Traits {
-        (**self).traits()
-    }
-    fn formats(&self) -> &[u64] {
-        (**self).formats()
-    }
-    fn check(&mut self, active: &[Active]) -> Result<(), Refusal> {
-        (**self).check(active)
-    }
-    fn apply(&mut self, active: &[Active]) -> Result<(), ApplyError> {
-        (**self).apply(active)
-    }
-    fn attach(&mut self, image: &Image, piece: &mut dyn FnMut(usize) -> Option<u64>) -> Result<(), ShowError> {
-        (**self).attach(image, piece)
-    }
-    fn detach(&mut self, id: u32) -> Result<(), ShowError> {
-        (**self).detach(id)
-    }
-    fn present(&mut self, output: u32, image: &Image, rect: Rect) -> Result<Flip, ShowError> {
-        (**self).present(output, image, rect)
-    }
-    fn flip(&mut self, output: u32, wait: bool) -> Result<Flip, ShowError> {
-        (**self).flip(output, wait)
-    }
-    fn cursor_set(&mut self, cursor: Cursor) -> Result<(), ShowError> {
-        (**self).cursor_set(cursor)
-    }
-    fn cursor_move(&mut self, output: u32, at: (u32, u32)) -> Result<(), ShowError> {
-        (**self).cursor_move(output, at)
+    /// Replaces a lost card: the same one with a fresh driver, or another.
+    /// `true`: the topology is the new card's, of a new generation, all
+    /// of it is dark, and it knows no buffer.
+    fn restart(&mut self) -> bool {
+        false
     }
 }
 
@@ -542,6 +510,18 @@ impl<B: Backend> Modeset<B> {
         for flight in core::mem::take(&mut self.flights) {
             self.landed.push((flight, Err(ShowError::Lost)));
         }
+    }
+
+    /// Puts another card in the place of a lost one. The configuration
+    /// revision grows, as after any other change: whatever a client drew
+    /// for the old card is stale.
+    pub fn restart(&mut self) -> bool {
+        if !self.lost || !self.backend.restart() {
+            return false;
+        }
+        self.lost = false;
+        self.config += 1;
+        true
     }
 
     /// Looks at the monitors again.

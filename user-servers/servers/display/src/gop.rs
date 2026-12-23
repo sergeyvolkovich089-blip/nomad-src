@@ -80,6 +80,13 @@ impl Gop {
     }
 }
 
+impl Gop {
+    /// The framebuffer comes back in a card's place: another topology.
+    pub fn set_generation(&mut self, generation: u32) {
+        self.topology.generation = generation;
+    }
+}
+
 impl Backend for Gop {
     fn topology(&self) -> &Topology {
         &self.topology

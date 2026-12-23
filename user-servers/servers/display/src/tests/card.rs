@@ -1045,3 +1045,257 @@ fn only_a_card_with_a_refresh_promises_one() {
     let mut d = Display::new(FakeMemory::new(), remote);
     assert_eq!(features(d.serve(MASTER, info, NONE).data), ours | DISPLAY_FEATURE_VBLANK);
 }
+
+// ---------------------------------------------------------------------
+// A lost card and what replaces it
+// ---------------------------------------------------------------------
+
+use crate::gop::{Geometry, Gop};
+use crate::screen::{Cards, Screen, RESTARTS_MAX, RESTARTS_WINDOW_MS};
+use std::cell::Cell;
+
+/// The session with a driver that may die.
+struct Cable {
+    driver: Driver,
+    device: Shared,
+    cut: Rc<Cell<bool>>,
+}
+
+impl Link for Cable {
+    fn call(&mut self, data: [u64; 4], caps: [u64; 4]) -> Result<[u64; 4], LinkDown> {
+        if self.cut.get() { Err(LinkDown) } else { self.driver.call(data, caps) }
+    }
+    fn drop_cap(&mut self, _: u64) {}
+}
+
+/// srv-dev's side: the devices its next claims bring up.
+#[derive(Default)]
+struct Bench {
+    next: Vec<Shared>,
+    /// The generations asked for.
+    opened: Vec<u32>,
+    retired: usize,
+    now: u64,
+    cut: Rc<Cell<bool>>,
+}
+
+struct BenchCards(Rc<RefCell<Bench>>);
+
+impl Cards for BenchCards {
+    type Link = Cable;
+    fn open(&mut self, generation: u32) -> Option<Remote<Cable>> {
+        let mut bench = self.0.borrow_mut();
+        bench.opened.push(generation);
+        let device = bench.next.pop()?;
+        let outputs = device.borrow().monitors.len() as u32;
+        let card = Card::new(Queue(device.clone()), Domain(device.clone()), outputs).unwrap();
+        bench.cut = Rc::default();
+        let driver = Driver(Rc::new(RefCell::new(card)));
+        let mut remote = Remote::new(Cable { driver, device, cut: bench.cut.clone() }, generation).ok()?;
+        remote.wakes = true;
+        Some(remote)
+    }
+    fn retire(&mut self, link: Cable) {
+        self.0.borrow_mut().retired += 1;
+        // The driver's DMA mappings die with it.
+        link.device.borrow_mut().maps.borrow_mut().clear();
+    }
+    fn now_ms(&mut self) -> u64 {
+        self.0.borrow().now
+    }
+}
+
+struct Room {
+    d: Display<FakeMemory, Screen<BenchCards>>,
+    bench: Rc<RefCell<Bench>>,
+    devices: Vec<Shared>,
+}
+
+/// A server whose claims bring up a card per entry of `cards`, in order,
+/// and none after them.
+fn room(cards: &[&[(u32, u32, bool)]]) -> Room {
+    let memory = FakeMemory::new();
+    let devices: Vec<Shared> = cards
+        .iter()
+        .map(|monitors| {
+            Rc::new(RefCell::new(Device {
+                monitors: monitors.to_vec(),
+                maps: memory.device_maps.clone(),
+                refs: memory.card_refs.clone(),
+                ..Default::default()
+            }))
+        })
+        .collect();
+    let bench = Rc::new(RefCell::new(Bench { next: devices.iter().rev().cloned().collect(), ..Default::default() }));
+    // Nobody draws into it here: the buffers have no memory of their own.
+    let geometry = Geometry { width: 1920, height: 1080, pitch: 1920, format: DISPLAY_FORMAT_XRGB8888 };
+    let screen = Screen::new(BenchCards(bench.clone()), Gop::new(geometry, 0, GENERATION));
+    Room { d: Display::new(memory, screen), bench, devices }
+}
+
+impl Room {
+    fn ask(&mut self, op: u64, a: u64, b: u64) -> [u64; 4] {
+        self.d.serve(MASTER, [op, 1, a, b], NONE).data
+    }
+
+    /// PRESENT for the configuration the client last read.
+    fn present(&mut self, id: u64, config: u32) -> u64 {
+        self.ask(DISPLAY_OP_PRESENT, target_word(id as u32, config), 0)[1]
+    }
+
+    fn subscribe(&mut self) {
+        self.d.serve(MASTER, [DISPLAY_OP_SUBSCRIBE, 1, 0, 0], [0x51, VOID_CAP, VOID_CAP, VOID_CAP]);
+    }
+
+    /// EVENTS: the bits and the generation.
+    fn events(&mut self) -> (u64, u32) {
+        let r = self.ask(DISPLAY_OP_EVENTS, 0, 0);
+        (r[2], (r[3] >> 32) as u32)
+    }
+
+    fn features(&mut self) -> u64 {
+        ModeWord::from_word(self.ask(DISPLAY_OP_GET_INFO, 0, 0)[2]).features
+    }
+}
+
+#[test]
+fn a_crashed_driver_comes_back_and_the_buffers_live() {
+    let screen: &[_] = &[(1280, 800, true)];
+    let mut r = room(&[screen, screen]);
+    r.subscribe();
+    let a = create(&mut r.d, MASTER, 1280, 800).data[2];
+    let b = create(&mut r.d, MASTER, 1280, 800).data[2];
+    let old = r.d.card.config;
+    assert_eq!(r.present(a, old), DISPLAY_OK);
+    r.events();
+    // The driver dies while nobody draws, and srv-dev's word comes.
+    r.bench.borrow().cut.set(true);
+    r.d.card_event();
+    assert_eq!(r.events(), (DISPLAY_EVENT_DEVICE_LOST, GENERATION));
+    assert_eq!(r.present(a, old), DISPLAY_E_DEVICE_LOST);
+    // Destroyed now, its frames wait for the driver's end.
+    assert_eq!(r.ask(DISPLAY_OP_BUF_DESTROY, a, 0)[1], DISPLAY_OK);
+    assert!(r.d.stuck() > 0);
+    r.d.restart();
+    assert_eq!((r.d.stuck(), r.bench.borrow().retired, r.d.card.is_lost()), (0, 1, false));
+    assert_eq!(r.events(), (DISPLAY_EVENT_HOTPLUG, GENERATION + 1), "the revision alone is the same");
+    assert_eq!(r.d.memory.wakes, [0x51, 0x51]);
+    // What was drawn for the old card is stale; the buffer is not.
+    let new = r.d.card.config;
+    assert_eq!((r.present(b, old), r.present(b, new)), (DISPLAY_E_STALE, DISPLAY_OK));
+    assert_eq!(r.devices[1].borrow().pixel(0, 0, 0), Some(0));
+    assert_eq!(r.ask(DISPLAY_OP_BUF_DESTROY, b, 0)[1], DISPLAY_E_BUSY, "shown by the new card");
+    // A buffer the new card has never seen dies like any other.
+    let c = create(&mut r.d, MASTER, 64, 64).data[2];
+    assert_eq!(r.ask(DISPLAY_OP_BUF_DESTROY, c, 0)[1], DISPLAY_OK);
+    r.d.disconnected(MASTER);
+    assert_eq!((r.d.memory.frames.len(), r.d.card.is_lost()), (0, false));
+    r.d.restart();
+    assert_eq!(r.bench.borrow().retired, 1, "a sound card stays");
+}
+
+#[test]
+fn an_attached_buffer_is_attached_again_after_a_silent_card() {
+    let screen: &[_] = &[(1280, 800, true)];
+    let mut r = room(&[screen, screen]);
+    let a = create(&mut r.d, MASTER, 1280, 800).data[2];
+    let config = r.d.card.config;
+    assert_eq!(r.present(a, config), DISPLAY_OK);
+    r.devices[0].borrow_mut().silent = true;
+    r.subscribe();
+    assert_eq!(r.present(a, config), DISPLAY_E_DEVICE_LOST);
+    r.d.restart();
+    // Both bits, for a client that looks only now.
+    assert_eq!(r.events().0, DISPLAY_EVENT_DEVICE_LOST | DISPLAY_EVENT_HOTPLUG);
+    // The buffer was on the old card: off the new one without a word.
+    assert_eq!(r.ask(DISPLAY_OP_BUF_DESTROY, a, 0)[1], DISPLAY_OK);
+    assert!(!r.d.card.is_lost(), "the new card is not asked about a buffer it does not know");
+    let b = create(&mut r.d, MASTER, 1280, 800).data[2];
+    let config = r.d.card.config;
+    let frame = send(&mut r.d, 0xA000, &[(1, mode_id(1280, 800), b as u32)]);
+    let topo = r.d.card.backend.topology();
+    let revision = topo.revision as u64 | (topo.generation as u64) << 32;
+    let commit = |r: &mut Room, revision| {
+        r.d.serve(MASTER, [DISPLAY_OP_ATOMIC_COMMIT, 1, revision, config as u64], [frame, VOID_CAP, VOID_CAP, VOID_CAP]).data[1]
+    };
+    assert_eq!(commit(&mut r, revision - (1 << 32)), DISPLAY_E_STALE, "the old generation");
+    let frame = send(&mut r.d, 0xA001, &[(1, mode_id(1280, 800), b as u32)]);
+    let again = r.d.serve(MASTER, [DISPLAY_OP_ATOMIC_COMMIT, 1, revision, config as u64], [frame, VOID_CAP, VOID_CAP, VOID_CAP]);
+    assert_eq!(again.data[1], DISPLAY_OK);
+    assert_eq!(r.devices[1].borrow().scanouts.len(), 1);
+}
+
+#[test]
+fn without_a_card_the_framebuffer_takes_over() {
+    let mut r = room(&[&[(1920, 1080, true)]]);
+    assert_eq!(r.features() & (DISPLAY_FEATURE_HARDWARE | DISPLAY_FEATURE_CURSOR), DISPLAY_FEATURE_HARDWARE | DISPLAY_FEATURE_CURSOR);
+    r.subscribe();
+    let same = create(&mut r.d, MASTER, 1920, 1080).data[2];
+    let other = r.d.serve(MASTER, [DISPLAY_OP_BUF_CREATE, 1, size_word(1920, 1080), DISPLAY_FORMAT_XBGR8888], NONE).data[2];
+    let arrow = r.d.serve(MASTER, [DISPLAY_OP_BUF_CREATE, 1, size_word(64, 64), DISPLAY_FORMAT_ARGB8888], NONE).data[2];
+    r.bench.borrow().cut.set(true);
+    r.d.card_event();
+    r.d.restart();
+    assert!(!r.d.card.is_lost() && !r.d.card.backend.has_card());
+    assert_eq!(r.events(), (DISPLAY_EVENT_DEVICE_LOST | DISPLAY_EVENT_HOTPLUG, GENERATION + 1));
+    assert_eq!(r.features() & (DISPLAY_FEATURE_HARDWARE | DISPLAY_FEATURE_CURSOR), 0);
+    let config = r.d.card.config;
+    // The framebuffer has one format.
+    assert_eq!(r.present(other, config), DISPLAY_E_BAD_BUFFER);
+    assert_eq!(r.present(arrow, config), DISPLAY_E_BAD_BUFFER);
+    let revision = 1 | ((GENERATION + 1) as u64) << 32;
+    for (id, status) in [(other, DISPLAY_E_BAD_BUFFER), (same, DISPLAY_OK)] {
+        let frame = send(&mut r.d, 0xA000, &[(1, 1, id as u32)]);
+        let test = [DISPLAY_OP_ATOMIC_TEST, 1, revision, config as u64];
+        assert_eq!(r.d.serve(MASTER, test, [frame, VOID_CAP, VOID_CAP, VOID_CAP]).data[1], status);
+    }
+    for id in [same, other, arrow] {
+        assert_eq!(r.ask(DISPLAY_OP_BUF_DESTROY, id, 0)[1], DISPLAY_OK);
+    }
+    assert_eq!(r.d.memory.frames.len(), 0);
+    r.d.restart();
+    assert_eq!(r.bench.borrow().opened, [GENERATION, GENERATION + 1], "the framebuffer is never lost");
+}
+
+#[test]
+fn a_card_lost_again_and_again_is_left_alone() {
+    let screen: &[_] = &[(1280, 800, true)];
+    let mut r = room(&[screen; RESTARTS_MAX + 4]);
+    let lose = |r: &mut Room, at: u64| {
+        r.bench.borrow_mut().now = at;
+        r.bench.borrow().cut.set(true);
+        r.d.card_event();
+        r.d.restart();
+        r.d.card.backend.has_card()
+    };
+    // Rare losses are forgiven for good.
+    assert!(lose(&mut r, 0) && lose(&mut r, 1000));
+    for i in 0..RESTARTS_MAX as u64 {
+        assert!(lose(&mut r, 2 * RESTARTS_WINDOW_MS + i), "loss {i} of a new window");
+    }
+    let opened = r.bench.borrow().opened.len();
+    assert!(!lose(&mut r, 2 * RESTARTS_WINDOW_MS + 100));
+    let bench = r.bench.borrow();
+    assert_eq!((bench.opened.len(), bench.retired), (opened, RESTARTS_MAX + 3), "stopped, and not started again");
+}
+
+#[test]
+fn the_loss_reaches_a_waiting_present_before_the_restart() {
+    use crate::serve::DisplayHandler;
+    use nomad::server::{Handler, Reply, ReplyToken};
+    let screen: &[_] = &[(1280, 800, true)];
+    let mut r = room(&[screen, screen]);
+    let a = create(&mut r.d, MASTER, 1280, 800).data[2];
+    let config = r.d.card.config;
+    assert_eq!(r.present(a, config), DISPLAY_OK);
+    r.devices[0].borrow_mut().hold = true;
+    let mut h = DisplayHandler::new(&mut r.d);
+    let present = [DISPLAY_OP_PRESENT, 77, target_word(a as u32, config), 0];
+    assert_eq!(h.request_token(ReplyToken::for_test(7, 1), MASTER, present, NONE), Reply::Deferred);
+    r.bench.borrow().cut.set(true);
+    h.irq(devabi::DEV_SUB_LINE);
+    assert!(h.display.card.is_lost());
+    assert_eq!(h.take_completed().map(|(_, r)| r), Some(Reply::ok([77, DISPLAY_E_DEVICE_LOST, 0, 0])));
+    h.display.restart();
+    assert!(h.take_completed().is_none() && !h.display.is_waiting());
+}

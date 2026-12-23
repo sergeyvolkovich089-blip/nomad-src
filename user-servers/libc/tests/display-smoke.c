@@ -4,7 +4,7 @@
  * presents that do not wait: the end of one starts the next. On a video
  * card it goes on: another mode, page flips, the life of a shown buffer,
  * the cursor, and then every change of the monitor gets a picture of the
- * new size.
+ * new size, and a card that replaces a lost one the old picture.
  * The verdict goes to the log; the picture is for the eye (and QEMU's
  * screendump). */
 #include <nomad.h>
@@ -87,9 +87,13 @@ static uint32_t create(uint32_t width, uint32_t height, uint64_t format, uint32_
     static uint64_t next_va = BUF_VA;
     uint64_t r[4], cap;
     uint64_t size = (uint64_t)width | (uint64_t)height << 32;
-    if (call(NM_DISPLAY_OP_BUF_CREATE, size, format, NM_VOID_CAP, r, &cap) != 0 || r[1] != NM_DISPLAY_OK ||
-        cap == NM_VOID_CAP)
+    int lost = call(NM_DISPLAY_OP_BUF_CREATE, size, format, NM_VOID_CAP, r, &cap);
+    if (lost != 0 || r[1] != NM_DISPLAY_OK || cap == NM_VOID_CAP) {
+        char line[32];
+        snprintf(line, sizeof line, "ds: no buffer: %d, %u", lost, lost ? 0 : (uint32_t)r[1]);
+        nm_log(line);
         return 0;
+    }
     uint32_t buffer = (uint32_t)r[2];
     *pitch = (uint32_t)r[3];
     uint32_t pieces = (uint32_t)(r[3] >> 32 & 0xFFFF), order = (uint32_t)(r[3] >> 48 & 0xFF);
@@ -165,7 +169,7 @@ static bool flip(uint32_t buffer) {
 }
 
 /* The video card's half: 1024x768, forty flips between two pictures. */
-static const char *hardware(uint32_t modes, uint32_t *shown) {
+static const char *hardware(uint32_t modes, uint32_t *shown, struct mode *drawn) {
     struct mode m = {0};
     for (uint32_t i = 0; i < modes && m.width != 1024; i++)
         if (!read_mode(i, &m))
@@ -185,6 +189,7 @@ static const char *hardware(uint32_t modes, uint32_t *shown) {
     if (destroy(b) != NM_DISPLAY_OK)
         return "the flip kept the old buffer";
     *shown = a;
+    *drawn = m;
     return nullptr;
 }
 
@@ -296,6 +301,7 @@ int main(void) {
     snprintf(line, sizeof line, "display-smoke: output %ux%u, %u modes", m.width, m.height, modes);
     nm_log(line);
     uint32_t shown = picture(&m, 1);
+    struct mode drawn = m;
     if (!shown || !commit(&m, shown))
         return fail("commit");
     nm_log("DISPLAY-SMOKE-OK");
@@ -309,7 +315,7 @@ int main(void) {
         return fail("the queued present kept its buffer");
     nm_log("DISPLAY-QUEUE-OK");
     if (features & NM_DISPLAY_FEATURE_HARDWARE) {
-        why = hardware(modes, &shown);
+        why = hardware(modes, &shown, &drawn);
         if (why)
             return fail(why);
         nm_log("DISPLAY-MODES-OK");
@@ -330,14 +336,29 @@ int main(void) {
         if (!next_events(NM_WAIT_FOREVER, &events))
             return fail("EVENTS");
         if (events & NM_DISPLAY_EVENT_DEVICE_LOST)
-            return fail("the card is lost");
-        if (!(events & NM_DISPLAY_EVENT_HOTPLUG) || read_output() == 0)
+            nm_log("ds: the card is lost");
+        if (!(events & NM_DISPLAY_EVENT_HOTPLUG))
             continue;
-        uint32_t next;
-        if (!read_mode(0, &m) || !(next = picture(&m, 1)) || !commit(&m, next) || destroy(shown) != NM_DISPLAY_OK)
-            return fail("the changed monitor");
+        /* Another monitor, or another card: everything is read again.
+         * What fails here fails because it changed once more, and that
+         * change has its own word. */
+        if (!read_config(&features) || read_output() == 0 || !read_mode(0, &m))
+            continue;
+        bool fits = m.width == drawn.width && m.height == drawn.height;
+        uint32_t next = fits ? shown : picture(&m, 1);
+        if (!next)
+            return fail("a picture for the changed monitor");
+        if (!commit(&m, next)) {
+            nm_log("ds: commit refused");
+            if (!fits && destroy(next) != NM_DISPLAY_OK)
+                return fail("a buffer never shown");
+            continue;
+        }
+        if (!fits && destroy(shown) != NM_DISPLAY_OK)
+            return fail("the picture of the old monitor");
         shown = next;
-        snprintf(line, sizeof line, "ds: monitor now %ux%u", m.width, m.height);
+        drawn = m;
+        snprintf(line, sizeof line, "ds: %s %ux%u", fits ? "again" : "monitor now", m.width, m.height);
         nm_log(line);
     }
 }

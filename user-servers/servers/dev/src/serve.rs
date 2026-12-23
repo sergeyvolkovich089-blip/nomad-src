@@ -758,13 +758,15 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
 
     /// Defers a claim of `idx` with `driver` to the worker: `Some` — the
     /// claim is answered later (or refused now); `None` — spawn inline.
-    /// A claim of a device already being spawned joins that spawn.
+    /// A claim of a device already being spawned joins that spawn, a
+    /// respawn after a death too: the claimer of a crashed driver comes
+    /// for the next one at once.
     fn defer_claim(&mut self, idx: usize, driver: usize, tag: u64, brand: u64) -> Option<Reply> {
         let token = self.token?;
         self.worker.as_ref()?;
         let device = self.registry.devices[idx].info.ecam_id();
         if let Some(job) = self.inflight.iter_mut().find(|j| j.device == device) {
-            if job.driver != driver || job.respawn.is_some() {
+            if job.driver != driver {
                 return Some(Reply::err(tag, DEV_E_REFUSED));
             }
             job.waiters.push(Waiter { token, tag, brand });
@@ -820,7 +822,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         match done.result {
             Ok(spawned) if matches!(self.registry.devices[idx].state, DevState::Present) => {
                 self.registry.mark_running(idx, job.driver, spawned.task_id, spawned.proc_cap, spawned.service_ep);
-                if let Some(first) = job.waiters.first() {
+                // A respawn keeps its owner: the ones who wait for it
+                // only join.
+                if let Some(first) = job.waiters.first().filter(|_| job.respawn.is_none()) {
                     self.registry.devices[idx].claimer = first.brand;
                 }
                 self.arm_death_watch(idx, spawned.task_id, spawned.proc_cap);
@@ -1703,8 +1707,10 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// An instance's card: the same addressing as `CLAIM_CLASS`, the
     /// same door, but nothing spawned and nothing minted (`ANY` = the
     /// first instance at the version asked).
+    /// srv-display sees the cards of its own class: RELEASE names a
+    /// device by the id it learns here.
     fn describe(&mut self, tag: u64, key: u64, selector: u64, brand: u64) -> Reply {
-        if !self.claim_brands.contains(&brand) && !devabi::dev_is_viewer(brand) {
+        if !self.claims_at_all(brand) && !devabi::dev_is_viewer(brand) {
             return self.log_refuse(tag, "door", DEV_E_REFUSED);
         }
         let (class, min_version) = devabi::dev_class_key_split(key).unwrap_or((0, 0));
@@ -1723,6 +1729,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             Ok(f) => f,
             Err(code) => return Reply::err(tag, code),
         };
+        if brand == devabi::DEV_BRAND_DISPLAY && !self.may_claim(brand, class) {
+            return self.log_refuse(tag, "class", DEV_E_REFUSED);
+        }
         let (state, source) = match inst {
             Instance::Pci(idx) => (
                 match self.registry.devices[idx].state {
@@ -2822,7 +2831,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// frontier `EVENTS` answers, so the subscriber's first re-poll
     /// misses nothing.
     fn subscribe(&mut self, tag: u64, ep: u64, brand: u64) -> Reply {
-        if !self.claim_brands.contains(&brand) {
+        if !self.claims_at_all(brand) {
             return self.log_refuse(tag, "door", DEV_E_REFUSED);
         }
         if ep == VOID_CAP || ep == 0 {
@@ -2973,9 +2982,8 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         self.fire_subs();
     }
 
-    /// Rings every subscriber's endpoint once. A refused lane reaps
-    /// its slot (devabi's own rule — a full or dead channel is its
-    /// own unsubscribe); the loop never dies of a subscriber.
+    /// Rings every subscriber's endpoint once. A dead lane reaps its
+    /// slot (devabi's own rule); the loop never dies of a subscriber.
     fn fire_subs(&mut self) {
         if self.subscribers.is_empty() {
             return;
@@ -3583,6 +3591,31 @@ mod tests {
         assert_eq!(dev.registry.devices[idx].state, DevState::Running);
         assert_eq!(dev.registry.devices[idx].claimer, 0xC0FFEE, "the first claimer owns it");
         assert_eq!(dev.registry.drivers[0].claims, 2);
+    }
+
+    #[test]
+    fn a_claim_joins_the_respawn_of_a_crashed_driver() {
+        let (_world, mut dev) = dev_server();
+        let q = with_worker(&mut dev);
+        let token = |n| nomad::server::ReplyToken::for_test(0x100 + n, n);
+        let spawned = |id, task_id| SpawnDone {
+            id,
+            result: Ok(crate::spawn::SpawnedDriver { task_id, proc_cap: 0xA000 + task_id, service_ep: 0xE000 + task_id }),
+        };
+        assert!(dev.serve_deferrable(token(1), claim(9), 0xC0FFEE).is_none());
+        let id = q.borrow().jobs[0].id;
+        q.borrow_mut().done.push(spawned(id, 7));
+        assert_eq!(dev.take_finished().map(|(_, r)| r.status), Some(DEV_OK));
+        assert_eq!(dev.on_death_notification(7), DeathOutcome::Restartable);
+        assert_eq!(q.borrow().jobs.len(), 2, "the respawn is on its way");
+        assert!(dev.serve_deferrable(token(2), claim(10), 0xD00D).is_none(), "the claim waits for it");
+        assert_eq!(q.borrow().jobs.len(), 2, "and starts nothing of its own");
+        let id = q.borrow().jobs[1].id;
+        q.borrow_mut().done.push(spawned(id, 8));
+        let (t, r) = dev.take_finished().expect("the joiner's answer");
+        assert_eq!((t.conn(), r.tag, r.status), (0x102, 10, DEV_OK));
+        let idx = dev.registry.device_index(VBLK).unwrap();
+        assert_eq!(dev.registry.devices[idx].claimer, 0xC0FFEE, "the owner outlives the driver");
     }
 
     #[test]
@@ -5226,6 +5259,19 @@ mod tests {
         let net = devabi::DEV_CLASS_NET as u64;
         let r = dev.serve(Request { opcode: DEV_OP_CLAIM_CLASS, tag: 3, key: net, aux: 0, fs_cap: VOID_CAP }, SCREEN);
         assert_eq!(r.status, DEV_E_REFUSED);
+        let describe = |key, aux| Request { opcode: devabi::DEV_OP_DESCRIBE, tag: 4, key, aux, fs_cap: VOID_CAP };
+        assert_ne!(dev.serve(describe(net, 0), SCREEN).status, DEV_OK);
+
+        // It learns its card's id, is woken by the ledger, and stops the
+        // driver of a card that fell silent.
+        let card = dev.serve(describe(display, by_index), SCREEN);
+        assert_eq!((card.status, card.result0), (DEV_OK, VBLK));
+        let r = dev.serve(Request { opcode: DEV_OP_SUBSCRIBE, tag: 5, key: 0, aux: 0, fs_cap: 0x9001 }, SCREEN);
+        assert_eq!(r.status, DEV_OK);
+        let release = Request { opcode: DEV_OP_RELEASE, tag: 6, key: VBLK, aux: 0, fs_cap: VOID_CAP };
+        assert_eq!(dev.serve(release, 1).status, DEV_E_REFUSED);
+        assert_eq!(dev.serve(release, SCREEN).status, DEV_OK);
+        assert_eq!(dev.registry.devices[idx].state, DevState::Present);
     }
 
     #[test]

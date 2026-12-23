@@ -397,9 +397,9 @@ pub trait KernelSeam {
     /// `IPC_TRY_SEND` of one subscription doorbell word on a
     /// subscriber's endpoint (the ledger's hot lane —
     /// `DEV_OP_SUBSCRIBE`'s, the `wire::door::IRQ` word whose `aux` is
-    /// `DEV_SUB_LINE`). `Ok(true)` — the word landed; `Ok(false)` —
-    /// the lane refused (its ring is full or the cap is dead): the
-    /// caller reaps the slot ("a dead lane is its own unsubscribe",
+    /// `DEV_SUB_LINE`). `Ok(true)` — the word landed, or the lane is
+    /// full and its owner awake anyway; `Ok(false)` — the lane is dead:
+    /// the caller reaps the slot ("a dead lane is its own unsubscribe",
     /// devabi's own rule). The default refuses — a seam without the
     /// lane.
     fn sub_notify(&mut self, _ep: u64) -> Result<bool, KernelError> {
@@ -1486,10 +1486,9 @@ impl KernelSeam for RealKernel {
             nomad::caps::kind_of(ep),
             word as usize,
         ) {
-            SysResult::Ok(_) => Ok(true),
-            // The lane refused — full or dead. Either way the slot
-            // reaps (the subscriber re-subscribes when it comes
-            // back); a hot lane never kills the server.
+            // A full lane belongs to a busy subscriber: it is awake
+            // and looks at the ledger later.
+            SysResult::Ok(_) | SysResult::Err(nomad::abi::code::IPC_WOULD_BLOCK) => Ok(true),
             SysResult::Err(_) => Ok(false),
         }
     }

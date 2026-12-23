@@ -163,7 +163,7 @@ pub const DEV_OP_DESCRIBE: u64 = 8;
 /// on its own doorbell instead of polling. The reply's `result0` is
 /// the live subscriber count (this one included), `result1` the
 /// ledger's `next_seq` (the caller's first `since`). A dead lane is
-/// its own unsubscribe: the first refused word reaps the slot, and a
+/// its own unsubscribe (a full one misses the word and stays), and a
 /// full table ([`DEV_SUB_MAX`]) answers [`DEV_E_LIMIT`].
 pub const DEV_OP_SUBSCRIBE: u64 = 9;
 /// `PLATFORM`: the platform device table, from `srv-acpi` alone
@@ -514,6 +514,8 @@ pub const DEV_BRAND_PLATFORM: u64 = u32::from_le_bytes(*b"devp") as u64;
 /// [`DEV_CLASS_DISPLAY`], and it claims nothing else. A video driver
 /// serves a single client and cannot tell two apart (the claimed cap
 /// carries the claimer's brand), so Dev decides who that client is.
+/// For the way back after a lost card it may also `DESCRIBE` the class,
+/// `RELEASE` the driver it claimed and `SUBSCRIBE` to the ledger.
 pub const DEV_BRAND_DISPLAY: u64 = u32::from_le_bytes(*b"devv") as u64;
 /// The `aux` flag of a **platform provider** grant Init conveys to Dev
 /// (`ROLE_SERVICE`, a delegable ref on the service endpoint of an

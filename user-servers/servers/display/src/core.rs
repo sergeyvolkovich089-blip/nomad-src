@@ -19,9 +19,13 @@
 //! take a frame the card still maps. Such frames wait in `stuck` and
 //! are tried again later: they never go back while a device can read
 //! them.
+//!
+//! **A lost card.** The clients' buffers outlive it. [`Display::restart`]
+//! puts another card in its place, which to a client is a changed
+//! monitor: it reads the outputs again and commits.
 
 use crate::modeset::{
-    Active, Backend, Buffers, Event, Flight, Image, ModeInfo, Modeset, Refusal, ShowError, Transaction,
+    Active, Backend, Buffers, Event, Flight, Image, ModeInfo, Modeset, Refusal, ShowError, Topology, Transaction,
 };
 use alloc::vec::Vec;
 use displayabi::*;
@@ -93,6 +97,9 @@ pub struct Buffer {
     pub pages: u64,
     /// The card has access to it.
     pub attached: bool,
+    /// The outputs show its format (a cursor's image is for them no
+    /// picture, and another card may know other formats).
+    pub screen: bool,
 }
 
 impl Buffer {
@@ -203,9 +210,9 @@ pub struct Display<M: Memory, B: Backend> {
     finished: Vec<Finished>,
     /// The answers of the PRESENTs that are over, by number.
     answers: Vec<(u64, Answer)>,
-    /// What the subscribers were last told: the topology revision and
-    /// whether the card is lost.
-    told: (u32, bool),
+    /// What the subscribers were last told: the generation and revision
+    /// of the topology, and whether the card is lost.
+    told: ((u32, u32), bool),
 }
 
 /// An identity with a wake lane.
@@ -227,7 +234,7 @@ struct View<'a>(&'a [Option<Buffer>]);
 impl Buffers for View<'_> {
     fn size_of(&self, owner: u64, id: u32) -> Option<(u32, u32)> {
         let b = self.0.get((id & 0xFF) as usize)?.as_ref()?;
-        (b.id == id && b.owner == owner && format_known(b.format)).then_some((b.width, b.height))
+        (b.id == id && b.owner == owner && b.screen).then_some((b.width, b.height))
     }
 }
 
@@ -235,7 +242,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
     pub fn new(memory: M, card: B) -> Self {
         let mut slots = Vec::new();
         slots.resize_with(SLOTS, || None);
-        let told = (card.topology().revision, false);
+        let told = (stamp(card.topology()), false);
         Display {
             memory,
             card: Modeset::new(card),
@@ -262,6 +269,22 @@ impl<M: Memory, B: Backend> Display<M, B> {
     /// pending present may be over, or the card may be gone.
     pub fn flip_event(&mut self) {
         self.card.poll_flights(false);
+        self.announce();
+    }
+
+    /// Puts another card in the place of a lost one, if there is one. It
+    /// may take seconds: whoever waits for an answer should have it.
+    pub fn restart(&mut self) {
+        if !self.card.restart() {
+            return;
+        }
+        let formats = self.card.backend.formats();
+        for b in self.slots.iter_mut().flatten() {
+            b.attached = false;
+            b.screen = formats.contains(&b.format);
+        }
+        // The old driver is gone, and its mappings with it.
+        self.reclaim();
         self.announce();
     }
 
@@ -304,7 +327,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
     /// Tells the subscribers what changed since they were last told.
     fn announce(&mut self) {
         self.land();
-        let now = (self.card.backend.topology().revision, self.card.is_lost());
+        let now = (stamp(self.card.backend.topology()), self.card.is_lost());
         let mut events = 0;
         if now.0 != self.told.0 {
             events |= DISPLAY_EVENT_HOTPLUG;
@@ -518,6 +541,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
             pages: pieces.iter().enumerate().map(|(i, _)| piece_pages(pages, piece_order, i)).sum(),
             pieces,
             attached: false,
+            screen: shown,
         };
         // The server's own view: every piece at its fixed stride.
         let va = buffer.va();
@@ -836,7 +860,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
         if self.card.is_lost() {
             return Err(DISPLAY_E_DEVICE_LOST);
         }
-        let Some(buffer) = self.owned(badge, target & 0xFFFF_FFFF).filter(|b| format_known(b.format)) else {
+        let Some(buffer) = self.owned(badge, target & 0xFFFF_FFFF).filter(|b| b.screen) else {
             return Err(DISPLAY_E_BAD_BUFFER);
         };
         let (image, whole) = (buffer.image(), buffer.whole());
@@ -946,6 +970,10 @@ impl<M: Memory, B: Backend> Display<M, B> {
             Err(why) => Answer::status(tag, show_status(why)),
         }
     }
+}
+
+fn stamp(topology: &Topology) -> (u32, u32) {
+    (topology.generation, topology.revision)
 }
 
 /// The status a card's refusal travels as.
