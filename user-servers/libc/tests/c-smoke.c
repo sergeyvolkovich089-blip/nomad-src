@@ -45,6 +45,55 @@ static void preempt_start_caller(void) {
   nomad_task_exit(0);
 }
 
+/* Starts a task that outranks this one (the boot plan runs c-smoke at
+ * priority 60). Whether it ran before TASK_START returned here. */
+static bool start_outranks_caller(nomad_cap_t self_as) {
+  bool first = false;
+  ran_before_start_returned = 0;
+  int64_t tcb = nomad_task_create(self_as, NOMAD_CAP_REF);
+  CHECK(tcb >= 0);
+  if (tcb < 0)
+    return false;
+  int64_t worker = nomad_task_ctx_create(tcb, NOMAD_CAP_OWNED, 0);
+  CHECK(worker >= 0);
+  if (worker >= 0) {
+    uint64_t sp = (uint64_t)(preempt_stack + sizeof preempt_stack) - 8;
+    int64_t rc = nomad_task_ctx_regs(worker, NOMAD_CAP_OWNED,
+        (uint64_t)preempt_start_caller, sp, 0, 0);
+    CHECK(rc == 0);
+    if (rc == 0) {
+      rc = nomad_task_start(worker, NOMAD_CAP_OWNED);
+      first = ran_before_start_returned == 1;
+      CHECK(rc == 0);
+      /* The next task gets the same stack: this one must be off it. */
+      const uint64_t late = nomad_time_now() + nomad_time_freq();
+      while (rc == 0 && !ran_before_start_returned && (uint64_t)nomad_time_now() < late)
+        nomad_task_yield();
+      CHECK(ran_before_start_returned == 1);
+    }
+    nomad_task_kill(worker, NOMAD_CAP_OWNED);
+    nomad_cap_destroy_owned(worker);
+  }
+  nomad_cap_destroy_owned(tcb);
+  return first;
+}
+
+/* Sleeps past the scheduler's window of 10 ms. */
+static void sleep_a_window(void) {
+  int64_t alarm = nomad_sleep_handle_create();
+  CHECK(alarm >= 0);
+  if (alarm < 0)
+    return;
+  nomad_sleep_wait_until(alarm, NOMAD_CAP_OWNED, (uint64_t)nomad_time_now() + (uint64_t)nomad_time_freq() / 80);
+  nomad_cap_destroy_owned(alarm);
+}
+
+/* A syscall that readies a more important task gives it the CPU before
+ * it returns. By the scheduler's rules (kernel/NOTES.md) the caller may
+ * still go on first: an idle CPU takes the preempted caller at once, and
+ * the important classes get 8 ms of every 10 while others wait. With a
+ * task this short both are rare, so a late start is tried again in
+ * another window. */
 static void check_preempted_syscall(void) {
   /* The boot tranche lists each role, handle, badge and aux after its header. */
   const uint64_t *tranche = (const uint64_t *)__nomad_tranche;
@@ -59,29 +108,13 @@ static void check_preempted_syscall(void) {
   CHECK(self_as != 0);
   if (!self_as)
     return;
-  int64_t tcb = nomad_task_create(self_as, NOMAD_CAP_REF);
-  CHECK(tcb >= 0);
-  if (tcb < 0)
-    return;
-  /* The boot plan runs c-smoke at priority 60. The new task outranks it
-   * on the same CPU and must run before TASK_START returns to c-smoke. */
-  int64_t worker = nomad_task_ctx_create(tcb, NOMAD_CAP_OWNED, 0);
-  CHECK(worker >= 0);
-  if (worker >= 0) {
-    uint64_t sp = (uint64_t)(preempt_stack + sizeof preempt_stack) - 8;
-    int64_t rc = nomad_task_ctx_regs(worker, NOMAD_CAP_OWNED,
-        (uint64_t)preempt_start_caller, sp, 0, 0);
-    CHECK(rc == 0);
-    if (rc == 0) {
-      rc = nomad_task_start(worker, NOMAD_CAP_OWNED);
-      CHECK(rc == 0);
-      CHECK(ran_before_start_returned == 1);
-    }
-    if (!ran_before_start_returned)
-      nomad_task_kill(worker, NOMAD_CAP_OWNED);
-    nomad_cap_destroy_owned(worker);
+  bool first = false;
+  for (int i = 0; i < 20 && !first; i++) {
+    if (i != 0)
+      sleep_a_window();
+    first = start_outranks_caller(self_as);
   }
-  nomad_cap_destroy_owned(tcb);
+  CHECK(first);
 }
 
 /* PLAN 5.3: thread upcall. A NULL store faults; the handler (on the alt
