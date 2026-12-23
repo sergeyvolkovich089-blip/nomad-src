@@ -378,11 +378,21 @@ impl LoadSeam for RealLoad {
         {
             return Err(linkabi::LINK_E_FORMAT);
         }
-        // 3. The child: a fresh address space in the drivers' group.
-        let child = match nomad::mem::as_create(nomad::caps::handle_of(group as u64), nomad::caps::kind_of(group as u64)) {
+        // 3. The child: a fresh address space in a group of its own under
+        //    the drivers', the name all its threads are killed by.
+        let (group, kind) = (nomad::caps::handle_of(group as u64), nomad::caps::kind_of(group as u64));
+        let own = match nomad::task_group::task_group_create(group, kind) {
             SysResult::Ok(h) => CapHandle(h),
-            SysResult::Err(_) => return Err(load_res(1)),
+            SysResult::Err(_) => return Err(load_res(17)),
         };
+        let child = match nomad::mem::as_create(own, CapKind::Owned) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(_) => {
+                let _ = nomad::task_group::task_group_destroy(own, CapKind::Owned);
+                return Err(load_res(1));
+            }
+        };
+        crate::transport::tasks::born(nomad::caps::owned_word(child.0), own);
         let result = (|| {
             // 4. The segments: the loader's placement — PIE images at the
             //    IMAGE_BASE arena (RIP-relative code resolves as

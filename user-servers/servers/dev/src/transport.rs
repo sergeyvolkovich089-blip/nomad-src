@@ -524,7 +524,8 @@ pub trait KernelSeam {
     }
     /// Arms one exit notification for the driver context named by `proc_cap`.
     fn watch(&mut self, proc_cap: u64, ep_cap: u64, brand: u64) -> Result<(), KernelError>;
-    /// Release Dev's handles for a context the kernel already reaped.
+    /// The driver's main thread died: ends the threads it left and lets
+    /// go of Dev's handles. Its device can be attached again after this.
     fn task_release(&mut self, _proc_cap: u64) {}
     /// `MEM_ALLOC`: draws `1 << order` contiguous frames. Returns the
     /// frame cap (nomad maps key by VA and the frame names the range
@@ -817,32 +818,79 @@ pub(crate) mod grant_log {
     }
 }
 
-/// The child task table: the AS cap → the scheduling context the lift
-/// created (the kill path's lever — nomad kills contexts, not spaces).
-mod tasks {
+/// The child task table: the AS cap → the child's group and the main
+/// thread the lift created (the kill path's levers).
+pub(crate) mod tasks {
     use alloc::vec::Vec;
+    use nomad::SysResult;
+    use nomad::cap::{CapHandle, CapKind};
     use spin::Mutex;
 
-    /// AS cap → context, for every live child (grows with the children;
-    /// the old fixed 8 rows silently stopped recording the ninth spawn,
-    /// whose kill then could not stop its context). Locked: the worker
-    /// records, the loop's kill path reads and forgets.
-    static TABLE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    /// One child's own task group and main thread. A driver has more
+    /// threads than the main one (the interrupt pump), and its process
+    /// lives, DMA domain and all, while any of them does: a kill names
+    /// the group.
+    pub(super) struct Child {
+        as_cap: u64,
+        group: u64,
+        ctx: Option<u64>,
+    }
 
-    pub(super) fn record(as_cap: u64, ctx: u64) {
-        let mut t = TABLE.lock();
-        match t.iter_mut().find(|(a, _)| *a == as_cap) {
-            Some(row) => row.1 = ctx,
-            None => t.push((as_cap, ctx)),
+    /// Every child from its address space to its burial. Locked: the
+    /// worker records, the loop's kill path reads and takes.
+    static TABLE: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+    pub(crate) fn born(as_cap: u64, group: CapHandle) {
+        TABLE.lock().push(Child { as_cap, group: group.0 as u64, ctx: None });
+    }
+
+    pub(super) fn started(as_cap: u64, ctx: u64) {
+        if let Some(child) = TABLE.lock().iter_mut().find(|c| c.as_cap == as_cap) {
+            child.ctx = Some(ctx);
         }
     }
 
     pub(super) fn ctx_of(as_cap: u64) -> Option<u64> {
-        TABLE.lock().iter().find(|(a, _)| *a == as_cap).map(|(_, c)| *c)
+        TABLE.lock().iter().find(|c| c.as_cap == as_cap).and_then(|c| c.ctx)
     }
 
-    pub(super) fn forget(as_cap: u64) {
-        TABLE.lock().retain(|(a, _)| *a != as_cap);
+    pub(super) fn take(as_cap: u64) -> Option<Child> {
+        let mut t = TABLE.lock();
+        let at = t.iter().position(|c| c.as_cap == as_cap)?;
+        Some(t.swap_remove(at))
+    }
+
+    /// A thread that runs on another CPU dies at its next safe point,
+    /// which takes microseconds, a timer tick at worst.
+    const BURIAL_MS: usize = 200;
+
+    impl Child {
+        pub(super) fn kill(&self) {
+            let _ = nomad::task_group::task_group_kill(CapHandle(self.group as usize), CapKind::Owned);
+        }
+
+        /// Waits until the process is gone. The kernel lets the group go
+        /// once the process's DMA domain and interrupt lines are back,
+        /// and the next driver of the device needs both.
+        pub(super) fn bury(self) {
+            let group = CapHandle(self.group as usize);
+            let deadline = match (nomad::time::time_now(), nomad::time::time_freq()) {
+                (SysResult::Ok(now), SysResult::Ok(freq)) => now.saturating_add(freq / 1000 * BURIAL_MS),
+                _ => 0,
+            };
+            while let SysResult::Err(_) = nomad::task_group::task_group_destroy(group, CapKind::Owned) {
+                if !matches!(nomad::time::time_now(), SysResult::Ok(now) if now < deadline) {
+                    nomad::log::log(b"dev: a killed driver lives on");
+                    break;
+                }
+                // The kernel's queue of kills is finite: say it again.
+                let _ = nomad::task_group::task_group_kill(group, CapKind::Owned);
+                let _ = nomad::task::task_yield();
+            }
+            if let Some(ctx) = self.ctx {
+                let _ = nomad::cap::cap_destroy_owned(CapHandle(ctx as usize));
+            }
+        }
     }
 }
 
@@ -1544,7 +1592,7 @@ impl KernelSeam for RealKernel {
             }
             SysResult::Err(c) => return Err(KernelError(c as u64)),
         };
-        tasks::record(proc_cap, ctx.0 as u64);
+        tasks::started(proc_cap, ctx.0 as u64);
         // The FS base (2026-12-07): the main thread's TCB, from the
         // load's ROLE_TLS word (`nomad::tls`).
         let tls = grants
@@ -1591,13 +1639,11 @@ impl KernelSeam for RealKernel {
     }
 
     fn task_destroy(&mut self, proc_cap: u64) -> Result<(), KernelError> {
-        // The kill path: the context dies first (nomad kills contexts,
-        // not spaces), then the space's ownership is revoked — the
-        // kernel's reap+teardown refunds the frames and the grants.
-        if let Some(ctx) = tasks::ctx_of(proc_cap) {
-            if let SysResult::Err(c) = task::task_kill(nomad::caps::handle_of(ctx as u64), CapKind::Owned) {
-                return Err(KernelError(c as u64));
-            }
+        // Every thread first, then the space's ownership: the last of
+        // them takes the process, its frames and its DMA along.
+        let child = tasks::take(proc_cap);
+        if let Some(child) = &child {
+            child.kill();
         }
         let _ = nomad::cap::cap_revoke(nomad::caps::handle_of(proc_cap as u64));
         match nomad::cap::cap_destroy_owned(nomad::caps::handle_of(proc_cap as u64)) {
@@ -1607,8 +1653,10 @@ impl KernelSeam for RealKernel {
             // the refusal is the kernel's own idempotence, not ours.
             SysResult::Err(_) => {}
         }
+        if let Some(child) = child {
+            child.bury();
+        }
         grant_log::clear_for(proc_cap);
-        tasks::forget(proc_cap);
         Ok(())
     }
 
@@ -1635,11 +1683,13 @@ impl KernelSeam for RealKernel {
     }
 
     fn task_release(&mut self, proc_cap: u64) {
-        if let Some(ctx) = tasks::ctx_of(proc_cap) {
-            let _ = nomad::cap::cap_destroy_owned(CapHandle(ctx as usize));
-            tasks::forget(proc_cap);
+        // The death named the main thread; the others go now. A child
+        // `task_destroy` already took has nothing left to release.
+        if let Some(child) = tasks::take(proc_cap) {
+            child.kill();
+            self.cap_drop(proc_cap);
+            child.bury();
         }
-        self.cap_drop(proc_cap);
     }
 
     fn keeper_set(&mut self, _proc_cap: u64, _start_cap: u64) -> Result<(), KernelError> {
