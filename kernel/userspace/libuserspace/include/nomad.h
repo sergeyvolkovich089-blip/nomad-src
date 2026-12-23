@@ -768,13 +768,13 @@ static inline int64_t nomad_sleep_wake(nomad_cap_t handle,
     return nomad_syscall3(NOMAD_SYS_SLEEP_WAKE, handle, (uint64_t)kind, badge);
 }
 
-/** `IRQ_BIND(irq, OWNED, sync, OWNED, badge)`: линия IRQ (GSI) получает
- *  право будить очередь ожидания. */
+/** `IRQ_BIND(irq, OWNED, sync, OWNED, badge, mode = 0)`: линия IRQ (GSI)
+ *  получает право будить очередь ожидания; её режим не трогается. */
 static inline int64_t nomad_irq_bind(nomad_cap_t irq, nomad_cap_t sync,
                                      uint64_t badge)
 {
-    return nomad_syscall5(NOMAD_SYS_IRQ_BIND, irq, NOMAD_CAP_OWNED, sync,
-                          NOMAD_CAP_OWNED, badge);
+    return nomad_syscall6(NOMAD_SYS_IRQ_BIND, irq, NOMAD_CAP_OWNED, sync,
+                          NOMAD_CAP_OWNED, badge, 0);
 }
 
 /** `IRQ_UNBIND(irq, kind)` (право WRITE; шаг 24): парность к

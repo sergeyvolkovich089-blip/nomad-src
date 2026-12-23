@@ -2,7 +2,7 @@
 
 use crate::abi::{self, CapKind};
 use crate::cap::{CapHandle, Rights};
-use crate::syscall::{syscall3, syscall5};
+use crate::syscall::{syscall3, syscall6};
 use crate::SysResult;
 
 /// `SLEEP_HANDLE_CREATE() -> owned_handle` (SyncKObj).
@@ -32,14 +32,7 @@ pub fn sleep_wake(handle: CapHandle, kind: CapKind, badge: usize) -> SysResult {
 /// линия IRQ (GSI) получает право будить очередь ожидания.
 pub fn irq_bind(irq: CapHandle, sync: CapHandle, badge: usize) -> SysResult {
     let _ = Rights::ACK; // политику прав проверяет ядро по типу
-    syscall5(
-        abi::SYS_IRQ_BIND,
-        irq.0,
-        abi::CAP_KIND_OWNED,
-        sync.0,
-        abi::CAP_KIND_OWNED,
-        badge,
-    )
+    irq_bind_kind(irq, CapKind::Owned, sync, CapKind::Owned, badge)
 }
 
 /// `IRQ_BIND` с родами обоих капов явными. Заведомо-Ref линия — форма
@@ -47,6 +40,9 @@ pub fn irq_bind(irq: CapHandle, sync: CapHandle, badge: usize) -> SysResult {
 /// ссылку); [`irq_bind`] с жёстким Owned/Owned — форма модуля 0 (init)
 /// и собственных заявок `MSI_ALLOC`. Ядро принимает роды аргументами
 /// (без фолбэка), так что обёртка не меняет контракт.
+///
+/// Режим линии (шестой аргумент) — явный ноль, «не трогать»: без него
+/// ядро прочло бы остаток `r9`, а для MSI любой режим — отказ.
 pub fn irq_bind_kind(
     irq: CapHandle,
     irq_kind: CapKind,
@@ -54,13 +50,14 @@ pub fn irq_bind_kind(
     sync_kind: CapKind,
     badge: usize,
 ) -> SysResult {
-    syscall5(
+    syscall6(
         abi::SYS_IRQ_BIND,
         irq.0,
         irq_kind.to_arg(),
         sync.0,
         sync_kind.to_arg(),
         badge,
+        0,
     )
 }
 
