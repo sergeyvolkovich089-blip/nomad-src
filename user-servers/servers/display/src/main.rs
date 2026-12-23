@@ -34,7 +34,6 @@ use nomad::SysResult;
 use nomad::wire::{MsgRegs, VOID_CAP};
 use srv_display::core::{Display, KernelError, Memory};
 use srv_display::gop::{Geometry, Gop};
-use srv_display::modeset::Backend;
 use srv_display::remote::{Link, LinkDown, Remote};
 use srv_display::screen::{Cards, Screen};
 
@@ -376,15 +375,12 @@ impl Desk {
             down: false,
         };
         match Remote::new(link, generation) {
-            Ok(mut card) if card.topology().default_route().is_some() => {
+            Ok(mut card) => {
                 if let Some(lane) = self.wake_lane(CARD_BADGE) {
                     card.set_wake(lane);
                 }
                 Attempt::Card(card)
             }
-            // Without a monitor on the card the firmware's screen is the
-            // one that may be seen.
-            Ok(_) => Attempt::Nothing,
             Err(link) if link.died() => Attempt::Died,
             Err(_) => Attempt::Silent,
         }
@@ -419,7 +415,11 @@ impl Cards for Desk {
             }
         };
         dev.disconnect(self.auth.as_cap, CapKind::Ref);
-        nomad::log::log(if card.is_some() { b"dsp: video card".as_slice() } else { b"dsp: no video card" });
+        nomad::log::log(match &card {
+            Some(card) if card.has_monitor() => b"dsp: video card".as_slice(),
+            Some(_) => b"dsp: video card, no monitor",
+            None => b"dsp: no video card",
+        });
         card
     }
 

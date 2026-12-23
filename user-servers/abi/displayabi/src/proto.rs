@@ -31,9 +31,10 @@
 //! **Revisions.** GET_INFO answers the device instance generation and
 //! the configuration revision. PRESENT names the revision it was drawn
 //! for. A mismatch is E_STALE: the client re-reads GET_INFO. A restart
-//! of the server or another card in the place of a lost one changes the
-//! generation. A restarted server knows no buffer of the old one;
-//! otherwise the buffers stay.
+//! of the server or another screen (the next card after a lost one, the
+//! boot framebuffer, a card that got a monitor) changes the generation.
+//! A restarted server knows no buffer of the old one; otherwise the
+//! buffers stay.
 //!
 //! **Words.** A size word is `width | height << 32`. A rectangle word
 //! is `x | y << 16 | w << 32 | h << 48` in pixels; zero means the whole
@@ -97,6 +98,11 @@
 //! (the features, the format and the size may be others) and commits;
 //! its buffers are alive and can be shown at once if format and size
 //! fit. While the server changes cards it answers nobody.
+//!
+//! *A card that comes later.* While no card has a monitor, the server
+//! shows on the boot framebuffer. A monitor plugged into a card moves the
+//! picture there: EVENT_HOTPLUG with a new generation and **without**
+//! EVENT_DEVICE_LOST. For the client it is the same start from GET_INFO.
 
 /// The protocol version this schema describes.
 pub const DISPLAY_VERSION: u64 = 5;
@@ -143,8 +149,9 @@ pub const DISPLAY_FEATURE_VBLANK: u64 = 8;
 pub const DISPLAY_FEATURE_CURSOR: u64 = 16;
 /// A cursor image is this many pixels wide and tall.
 pub const DISPLAY_CURSOR_SIZE: u64 = 64;
-/// The monitors or their modes changed, or another card took a lost
-/// one's place: walk OUTPUT_INFO again.
+/// The monitors or their modes changed, or, under a new generation,
+/// another screen took over and its outputs are dark: start over from
+/// GET_INFO, then walk OUTPUT_INFO.
 pub const DISPLAY_EVENT_HOTPLUG: u64 = 1;
 /// The video card stopped answering. EVENT_HOTPLUG follows.
 pub const DISPLAY_EVENT_DEVICE_LOST: u64 = 2;

@@ -57,6 +57,15 @@ impl<L: Link> Remote<L> {
         let _ = self.refresh();
     }
 
+    /// Whether somebody can see what the card shows.
+    pub fn has_monitor(&self) -> bool {
+        self.topology.default_route().is_some()
+    }
+
+    pub fn set_generation(&mut self, generation: u32) {
+        self.topology.generation = generation;
+    }
+
     /// Gives the card up for its link.
     pub fn into_link(self) -> L {
         self.link

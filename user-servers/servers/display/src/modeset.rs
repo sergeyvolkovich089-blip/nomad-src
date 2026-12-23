@@ -212,6 +212,12 @@ pub trait Backend {
     fn restart(&mut self) -> bool {
         false
     }
+    /// A wake word came. `true`: there is a better screen than the one in
+    /// use, and [`restart`](Backend::restart) changes to it. Asked only of
+    /// a sound device.
+    fn better(&mut self) -> bool {
+        false
+    }
 }
 
 /// What the server knows about buffers.
@@ -522,6 +528,16 @@ impl<B: Backend> Modeset<B> {
         self.lost = false;
         self.config += 1;
         true
+    }
+
+    /// Changes to a better screen, if there is one: a [`restart`](Self::restart)
+    /// without a loss.
+    pub fn improve(&mut self) -> bool {
+        if self.lost || !self.backend.better() {
+            return false;
+        }
+        self.give_up();
+        self.restart()
     }
 
     /// Looks at the monitors again.

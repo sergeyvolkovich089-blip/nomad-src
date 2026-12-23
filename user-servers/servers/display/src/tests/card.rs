@@ -1280,6 +1280,59 @@ fn a_card_lost_again_and_again_is_left_alone() {
 }
 
 #[test]
+fn a_monitor_plugged_in_later_brings_the_card_into_use() {
+    let mut r = room(&[&[(1280, 800, false)]]);
+    assert!(!r.d.card.backend.has_card(), "nobody would see what it shows");
+    r.subscribe();
+    let a = create(&mut r.d, MASTER, 1920, 1080).data[2];
+    let old = r.d.card.config;
+    // A word about something else: nothing changes, nobody is woken.
+    r.d.card_event();
+    assert_eq!((r.d.memory.wakes.len(), r.d.card.config, r.d.card.backend.has_card()), (0, old, false));
+
+    r.devices[0].borrow_mut().monitors[0].2 = true;
+    r.devices[0].borrow_mut().event = true;
+    r.d.card_event();
+    assert!(r.d.card.backend.has_card() && !r.d.card.is_lost() && r.d.card.live().is_empty());
+    assert_eq!(r.events(), (DISPLAY_EVENT_HOTPLUG, GENERATION + 1), "nothing was lost");
+    assert_ne!(r.features() & DISPLAY_FEATURE_HARDWARE, 0);
+    // The buffer drawn for the framebuffer is good for the card.
+    let new = r.d.card.config;
+    assert_eq!((r.present(a, old), r.present(a, new)), (DISPLAY_E_STALE, DISPLAY_OK));
+    assert_eq!(r.devices[0].borrow().scanouts.len(), 1);
+    // From here on it is a card like any other.
+    r.bench.borrow().cut.set(true);
+    r.d.card_event();
+    r.d.restart();
+    assert_eq!(r.events(), (DISPLAY_EVENT_DEVICE_LOST | DISPLAY_EVENT_HOTPLUG, GENERATION + 2));
+    let bench = r.bench.borrow();
+    assert_eq!((&bench.opened[..], bench.retired), (&[GENERATION, GENERATION + 2][..], 1));
+}
+
+#[test]
+fn a_waiting_card_that_is_lost_makes_room_for_the_next() {
+    let dark: &[_] = &[(1280, 800, false)];
+    let mut r = room(&[dark, dark, &[(1280, 800, true)]]);
+    r.subscribe();
+    let lose = |r: &mut Room| {
+        r.bench.borrow().cut.set(true);
+        r.d.card_event();
+        (r.d.card.backend.has_card(), r.bench.borrow().retired)
+    };
+    assert_eq!(lose(&mut r), (false, 1));
+    assert_eq!(r.events(), (0, GENERATION), "the clients draw into the framebuffer and need not know");
+    assert_eq!(lose(&mut r), (true, 2));
+    assert_eq!(r.events(), (DISPLAY_EVENT_HOTPLUG, GENERATION + 1));
+    // It is given up like one in use.
+    let mut r = room(&[dark; RESTARTS_MAX + 4]);
+    for _ in 0..RESTARTS_MAX + 3 {
+        lose(&mut r);
+    }
+    let bench = r.bench.borrow();
+    assert_eq!((bench.opened.len(), bench.retired), (RESTARTS_MAX + 1, RESTARTS_MAX + 1));
+}
+
+#[test]
 fn the_loss_reaches_a_waiting_present_before_the_restart() {
     use crate::serve::DisplayHandler;
     use nomad::server::{Handler, Reply, ReplyToken};

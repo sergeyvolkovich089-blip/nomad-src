@@ -31,9 +31,10 @@
  * **Revisions.** GET_INFO answers the device instance generation and
  * the configuration revision. PRESENT names the revision it was drawn
  * for. A mismatch is E_STALE: the client re-reads GET_INFO. A restart
- * of the server or another card in the place of a lost one changes the
- * generation. A restarted server knows no buffer of the old one;
- * otherwise the buffers stay.
+ * of the server or another screen (the next card after a lost one, the
+ * boot framebuffer, a card that got a monitor) changes the generation.
+ * A restarted server knows no buffer of the old one; otherwise the
+ * buffers stay.
  *
  * **Words.** A size word is `width | height << 32`. A rectangle word
  * is `x | y << 16 | w << 32 | h << 48` in pixels; zero means the whole
@@ -97,6 +98,11 @@
  * (the features, the format and the size may be others) and commits;
  * its buffers are alive and can be shown at once if format and size
  * fit. While the server changes cards it answers nobody.
+ *
+ * *A card that comes later.* While no card has a monitor, the server
+ * shows on the boot framebuffer. A monitor plugged into a card moves the
+ * picture there: EVENT_HOTPLUG with a new generation and **without**
+ * EVENT_DEVICE_LOST. For the client it is the same start from GET_INFO.
  */
 #ifndef NOMAD_PROTO_DISPLAY_H
 #define NOMAD_PROTO_DISPLAY_H
@@ -183,8 +189,9 @@ extern "C" {
  */
 #define NM_DISPLAY_CURSOR_SIZE UINT64_C(0x40)
 /*
- * The monitors or their modes changed, or another card took a lost
- * one's place: walk OUTPUT_INFO again.
+ * The monitors or their modes changed, or, under a new generation,
+ * another screen took over and its outputs are dark: start over from
+ * GET_INFO, then walk OUTPUT_INFO.
  */
 #define NM_DISPLAY_EVENT_HOTPLUG UINT64_C(0x1)
 /*

@@ -262,6 +262,9 @@ impl<M: Memory, B: Backend> Display<M, B> {
     /// The driver's wake word: something about the card changed.
     pub fn card_event(&mut self) {
         self.card.refresh();
+        if self.card.improve() {
+            self.adopt();
+        }
         self.announce();
     }
 
@@ -275,9 +278,14 @@ impl<M: Memory, B: Backend> Display<M, B> {
     /// Puts another card in the place of a lost one, if there is one. It
     /// may take seconds: whoever waits for an answer should have it.
     pub fn restart(&mut self) {
-        if !self.card.restart() {
-            return;
+        if self.card.restart() {
+            self.adopt();
+            self.announce();
         }
+    }
+
+    /// Fits the buffers to the screen that has just taken over.
+    fn adopt(&mut self) {
         let formats = self.card.backend.formats();
         for b in self.slots.iter_mut().flatten() {
             b.attached = false;
@@ -285,7 +293,6 @@ impl<M: Memory, B: Backend> Display<M, B> {
         }
         // The old driver is gone, and its mappings with it.
         self.reclaim();
-        self.announce();
     }
 
     /// Whether the card still has a present to finish.
