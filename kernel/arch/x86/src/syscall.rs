@@ -27,7 +27,7 @@
 use core::mem::offset_of;
 
 use x86_64::VirtAddr;
-use x86_64::registers::model_specific::{Efer, EferFlags, KernelGsBase, LStar, SFMask, Star};
+use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 use x86_64::structures::gdt::SegmentSelector;
 
@@ -356,6 +356,9 @@ pub unsafe extern "sysv64" fn iretq_epilogue(_ctx: *mut Context) -> ! {
 /// SYSRET CS с RPL3 = 0x23, SS = 0x1B (DS-до-CS в GDT; Star::write
 /// проверяет смещения и привилегии). SFMASK снимает TF/IF/DF/NT/AC на
 /// входе, чтобы юзер не поднял флаги, которые ядро обязан верить.
+///
+/// The shadow GS base stays 0 (`regs::load_gs_base`): every way out to
+/// ring 3 swaps, so user code never runs with the kernel's address in GS.
 pub fn enable_syscalls() {
     // SAFETY: включение SCE — до первого переключения в юзера; STAR/LSTAR
     // согласованы с gdt.rs (см. debug_assert'ы там).
@@ -379,23 +382,4 @@ pub fn enable_syscalls() {
             | RFlags::NESTED_TASK
             | RFlags::ALIGNMENT_CHECK,
     );
-    // KERNEL_GS_BASE (шаг 15, фикс регрессии step-7): shadow = адрес
-    // PerCpu-блока ЭТОГО CPU. Вход в ring3 у нас ДВУХРОДОВЫЙ: sysret
-    // (эпилог — swapgs возвращает GS юзеру, shadow := наш) и IRED-вход
-    // диспетчера (GS остаётся ядерным PerCpu). При shadow=0 первый же
-    // syscall с IRED-задачи делал swapgs в ноль → `mov %rsp,gs:0x20`
-    // падал по несуществующей странице (поймано QEMU-полигоном
-    // 2026-12-02). С shadow=PerCpu swapgs на любом входе оставляет GS
-    // на блоке — `gs:`-слоты ядра читаются всегда.
-    //
-    // Известный остаток (честно): в ring3 GS-база указывает на блок ядра,
-    // и кольцо-3 МОЖЕТ читать `gs:` — протечка на уровне привилегий;
-    // пользовательский TLS пока едет на FS (setup_entry), GS-дисциплина
-    // юзера (per-task база + swapgs на IRED) — отдельный шаг (нужен
-    // FSGSBASE или таблица MSR на свитче).
-    //
-    // SAFETY: GS-база этого CPU уже загружена вызывающим (boot: шаг 6.5;
-    // ap_init: шаг 1) — percpu::current() валиден.
-    let block = crate::percpu::current();
-    KernelGsBase::write(VirtAddr::new(block as *const _ as u64));
 }

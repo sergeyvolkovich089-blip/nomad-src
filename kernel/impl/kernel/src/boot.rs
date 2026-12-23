@@ -540,6 +540,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // SAFETY: CPU0, единственный вызов (boot).
     arch_x86::gdt::init_ap(0, boot_stack_top());
     idt::init();
+    idt::set_fatal_hook(crate::panic_screen::show);
     syscall::enable_syscalls();
     let _ = usercopy::USER_COPY;
     say("nomad kernel: gdt/idt/lstar ok");
@@ -862,9 +863,6 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     arch_x86::idt::set_fault_hook(on_user_fault);
     arch_x86::idt::set_demand_hook(crate::dispatcher::demand_commit);
 
-    // IRQ-диспетчер: таблица векторов (до первого прерывания).
-    arch_x86::irq::init();
-
     // LAPIC: EOI/IPI/таймер. База — из bootinfo (MADT загрузчика).
     // Таймер-вектор: TIMER_VECTOR (0x40, регистрируется ниже).
     let _lapic = arch_x86::apic::init(
@@ -973,7 +971,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         // SAFETY: мы в IRQ этого CPU (IF=0); кадр — от стаба; слоты —
         // контракт диспетчера (И1/И12).
         unsafe { crate::dispatcher::maybe_preempt(frame, came) };
-    }));
+    }))
+    .expect("bind timer");
 
     // Wake-IPI (IntcKick): NotificationTable получает способность
     // будить (раньше — NoKick). Регистрируем IPI-обработчик вектора
@@ -986,13 +985,14 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     arch_x86::irq::bind_ipi(
         task_manager::ipi::WAKE_IPI_VECTOR as u8,
         alloc::boxed::Box::new(WakeDrain),
-    );
+    )
+    .expect("bind wake IPI");
 
     // Домен MSI (шаг 25): ОДИН обработчик на все линии 0x50..0xAF —
     // вектор опознаёт линию, привязки IRQ_BIND решают, кому доставить.
     // Регистрируется ДО включения прерываний (пул векторов уже жив в
     // IDT с шага 25 стабов).
-    arch_x86::irq::bind_msi_domain(alloc::boxed::Box::new(IrqNotify));
+    arch_x86::irq::bind_msi_domain(alloc::boxed::Box::new(IrqNotify)).expect("bind MSI");
 
     // Шов IRQ_AFFINITY для GSI-линий (шаг 25): IO-APIC с переводом
     // логического CPU в APIC ID. Нет IO-APIC — шов не подключен:
@@ -1026,7 +1026,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     arch_x86::irq::bind_ipi(
         arch_x86::tlb::TLB_VECTOR as u8,
         alloc::boxed::Box::new(arch_x86::tlb::ShootdownIpi),
-    );
+    )
+    .expect("bind shootdown IPI");
 
     // The direct map can take another memory type per 4 KiB page (pool
     // memory a driver maps write-combined): check the split on the

@@ -102,6 +102,51 @@ use alloc::boxed::Box;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+/// Exceptions that may come at any instruction and get a stack of their
+/// own: at the first instructions of a syscall RSP is still the user's
+/// (an NMI there would write into user memory), and a double fault mostly
+/// means that the kernel stack has run out.
+#[derive(Clone, Copy)]
+#[repr(u16)]
+pub enum OwnStack {
+    DoubleFault = 0,
+    Nmi = 1,
+    MachineCheck = 2,
+}
+
+const OWN_STACKS: usize = 3;
+/// Enough for the dump and the panic screen.
+const OWN_STACK_SIZE: usize = 16 << 10;
+
+/// One such stack. The top word is the CPU's GS base: CS does not tell
+/// whose GS is loaded at an arbitrary instruction, so the stub loads the
+/// kernel's from here.
+#[repr(C, align(16))]
+struct ExceptionStack {
+    space: [u8; OWN_STACK_SIZE - 16],
+    gs_base: u64,
+    _pad: u64,
+}
+
+const _: () = assert!(size_of::<ExceptionStack>() == OWN_STACK_SIZE);
+
+/// The CPU's stacks, for ever; the tops for its TSS. No box by value: 48
+/// KiB would pass through the stack of the CPU that starts.
+fn exception_stacks(gs_base: u64) -> [VirtAddr; OWN_STACKS] {
+    let stacks = Box::<[ExceptionStack; OWN_STACKS]>::new_uninit();
+    let first = Box::leak(stacks).as_mut_ptr().cast::<ExceptionStack>();
+    core::array::from_fn(|i| {
+        // SAFETY: three stacks behind `first`, for ever; zeroed memory is
+        // a valid stack.
+        unsafe {
+            let stack = first.add(i);
+            stack.write_bytes(0, 1);
+            (*stack).gs_base = gs_base;
+            VirtAddr::from_ptr(&raw const (*stack).gs_base)
+        }
+    })
+}
+
 /// Число TSS в наборе = перcpu::MAX_CPUS (TSS по одному на CPU).
 const TSS_COUNT: usize = crate::percpu::MAX_CPUS;
 
@@ -150,18 +195,23 @@ fn tss_current() -> *mut TaskStateSegment {
 /// STAR/syscall-контрактом: 0x08/0x10/0x18/0x20, TSS = 0x28).
 ///
 /// GDT AP живёт вечно (Box::leak — per-CPU объекты ядра). Вызов
-/// один раз на AP до включения прерываний и входа в user.
+/// один раз на CPU до загрузки IDT, включения прерываний и входа в
+/// user; блок per-CPU уже в GS (его адрес кладётся в стеки исключений).
 pub fn init_ap(cpu: usize, idle_stack_top: usize) {
     assert!(cpu < TSS_COUNT, "cpu {cpu} вне TSS-набора");
     assert!(
         !CPU_READY[cpu].swap(true, Ordering::AcqRel),
         "TSS CPU {cpu} уже инициализирован"
     );
+    let tops = exception_stacks(crate::percpu::current() as *const _ as u64);
     // SAFETY: слот закреплён за этим CPU (CAS выше).
     unsafe {
         let slot = &mut *TSS_SET.0[cpu].get();
         let mut t = TaskStateSegment::new();
         t.privilege_stack_table[0] = VirtAddr::new(idle_stack_top as u64);
+        let mut own = t.interrupt_stack_table;
+        own[..OWN_STACKS].copy_from_slice(&tops);
+        t.interrupt_stack_table = own;
         *slot = Some(t);
     }
     // per-CPU GDT в куче (навсегда): дескрипторы в том же порядке,

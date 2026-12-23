@@ -20,6 +20,8 @@ use core::mem::{offset_of, size_of};
 
 use spin::Once;
 use x86_64::VirtAddr;
+
+use crate::gdt::OwnStack;
 use x86_64::structures::idt::InterruptDescriptorTable;
 
 // ---------- Кадр исключения ----------
@@ -119,17 +121,50 @@ macro_rules! define_fault_stub {
     };
 }
 
+/// Stub of an exception that may come at any instruction. It runs on its
+/// own stack ([`crate::gdt::OwnStack`]) and takes the kernel's GS from the
+/// top of it. It does not return: the machine is broken, whoever ran.
+macro_rules! define_fatal_stub {
+    ($name:ident, $vector:expr, $errcode:literal) => {
+        #[unsafe(naked)]
+        unsafe extern "sysv64" fn $name() -> ! {
+            core::arch::naked_asm!(
+                $errcode,
+                "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+                "push r8", "push r9", "push r10", "push r11",
+                "push rbx", "push rbp", "push r12", "push r13", "push r14", "push r15",
+                "mov rax, [rsp + {frame}]",
+                "mov rdx, rax",
+                "shr rdx, 32",
+                "mov ecx, 0xC0000101", // IA32_GS_BASE
+                "wrmsr",
+                "mov rdi, rsp",
+                "mov esi, {v}",
+                "and rsp, -16",
+                "cld",
+                "call {h}",
+                "ud2",
+                frame = const size_of::<FaultFrame>(),
+                v = const $vector,
+                h = sym fatal_exception,
+            );
+        }
+    };
+}
+
+define_fatal_stub!(exc2, 2, "push qword ptr 0"); // NMI
+define_fatal_stub!(exc8, 8, ""); // #DF: the CPU pushes the error code
+define_fatal_stub!(exc18, 18, "push qword ptr 0"); // #MC
+
 // Исключения 0..31. Код ошибки подают: DF(8), TS(10), NP(11), SS(12),
 // GP(13), PF(14), AC(17), CP(21), VC(29), SX(30).
 define_fault_stub!(exc0, 0, no_err); // #DE
 define_fault_stub!(exc1, 1, no_err); // #DB
-define_fault_stub!(exc2, 2, no_err); // NMI
 define_fault_stub!(exc3, 3, no_err); // #BP
 define_fault_stub!(exc4, 4, no_err); // #OF
 define_fault_stub!(exc5, 5, no_err); // #BR
 define_fault_stub!(exc6, 6, no_err); // #UD
 define_fault_stub!(exc7, 7, no_err); // #NM
-define_fault_stub!(exc8, 8, has_err); // #DF
 define_fault_stub!(exc9, 9, no_err); // #MF
 define_fault_stub!(exc10, 10, has_err); // #TS
 define_fault_stub!(exc11, 11, has_err); // #NP
@@ -138,7 +173,6 @@ define_fault_stub!(exc13, 13, has_err); // #GP
 define_fault_stub!(exc15, 15, no_err);
 define_fault_stub!(exc16, 16, no_err); // #XF
 define_fault_stub!(exc17, 17, has_err); // #AC
-define_fault_stub!(exc18, 18, no_err); // #MC
 define_fault_stub!(exc19, 19, no_err); // #XM
 define_fault_stub!(exc20, 20, no_err); // #VE
 define_fault_stub!(exc21, 21, has_err); // #CP
@@ -442,6 +476,10 @@ unsafe extern "sysv64" fn timer_preempt_stub() {
 #[unsafe(naked)]
 unsafe extern "sysv64" fn irq_stub_legacy() -> ! {
     core::arch::naked_asm!(
+        "test byte ptr [rsp + 8], 3",
+        "jz 1f",
+        "swapgs",
+        "1:",
         "push qword ptr 0",
         "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
         "push r8", "push r9", "push r10", "push r11",
@@ -453,6 +491,24 @@ unsafe extern "sysv64" fn irq_stub_legacy() -> ! {
         "ud2",
         h = sym irq_dump,
     );
+}
+
+/// The LAPIC's spurious interrupt: counted, nothing else to do — and no
+/// EOI, there is nothing in service.
+#[unsafe(naked)]
+unsafe extern "sysv64" fn spurious_stub() {
+    core::arch::naked_asm!(
+        "lock inc qword ptr [rip + {count}]",
+        "iretq",
+        count = sym SPURIOUS,
+    );
+}
+
+static SPURIOUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Spurious interrupts of all CPUs since boot.
+pub fn spurious_interrupts() -> u64 {
+    SPURIOUS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 // ---------- Rust-сторона ----------
@@ -482,6 +538,75 @@ pub fn set_demand_hook(h: fn(u64, u64) -> bool) {
     DEMAND_HOOK.store(h as usize, core::sync::atomic::Ordering::Release);
 }
 
+/// Shows the last words of a CPU that hit an exception in the kernel:
+/// boot puts the panic screen here, the serial port may not exist.
+static FATAL_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_fatal_hook(h: fn(core::fmt::Arguments<'_>)) {
+    FATAL_HOOK.store(h as usize, core::sync::atomic::Ordering::Release);
+}
+
+fn fatal(message: core::fmt::Arguments<'_>) -> ! {
+    use core::fmt::Write;
+    let _ = writeln!(crate::debug::PanicSink, "PANIC: {message}");
+    let hook = FATAL_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: written by `set_fatal_hook` from a function of this type.
+        let h: fn(core::fmt::Arguments<'_>) = unsafe { core::mem::transmute(hook) };
+        h(message);
+    }
+    crate::regs::halt()
+}
+
+fn cr2() -> u64 {
+    x86_64::registers::control::Cr2::read_raw()
+}
+
+/// NMI, double fault, machine check: the fault of nobody's instruction, so
+/// the task that happened to run is not to blame.
+extern "sysv64" fn fatal_exception(frame: *const FaultFrame, vector: u32) -> ! {
+    // SAFETY: the stub has built the frame.
+    let f = unsafe { &*frame };
+    let what = match vector {
+        2 => "NMI (hardware failure or a watchdog)",
+        // The fault that could not be delivered: at the guard page below a
+        // kernel stack it says that the stack has run out.
+        8 => "double fault",
+        _ => {
+            machine_check_banks();
+            "machine check"
+        }
+    };
+    fatal(format_args!(
+        "{what}: rip={:#x} cs={:#x} rflags={:#x} rsp={:#x} cr2={:#x}",
+        f.rip, f.cs, f.rflags, f.user_rsp, cr2()
+    ))
+}
+
+/// What the hardware recorded about its failure.
+fn machine_check_banks() {
+    use core::fmt::Write;
+    use x86_64::registers::model_specific::Msr;
+    const MCG_CAP: u32 = 0x179;
+    const MCG_STATUS: u32 = 0x17A;
+    const BANK0_STATUS: u32 = 0x401;
+    // SAFETY: a CPU that raised a machine check has these registers.
+    let read = |msr| unsafe { Msr::new(msr).read() };
+    let mut out = crate::debug::PanicSink;
+    let _ = writeln!(out, "machine check: status={:#x}", read(MCG_STATUS));
+    for bank in 0..(read(MCG_CAP) & 0xFF) as u32 {
+        let status = read(BANK0_STATUS + bank * 4);
+        // VAL; ADDRV and MISCV say which of the other two mean anything.
+        if status >> 63 == 0 {
+            continue;
+        }
+        let extra = |bit: u32, msr| if status >> bit & 1 != 0 { read(msr) } else { 0 };
+        let address = extra(58, BANK0_STATUS + bank * 4 + 1);
+        let misc = extra(59, BANK0_STATUS + bank * 4 + 2);
+        let _ = writeln!(out, "machine check: bank {bank}: {status:#x} address={address:#x} misc={misc:#x}");
+    }
+}
+
 /// Дамп исключения: юзерский fault → хук ядра (kill/остановка, п.6),
 /// kernel → печать и останов. Второй вызов хука тем же кадром невозможен:
 /// kill не возвращается в юзерский CS.
@@ -500,28 +625,20 @@ extern "sysv64" fn fault_dump(frame: *mut FaultFrame, vector: u32) -> ! {
             // (контракт хука); на случай бага — честная паника.
         }
     }
-    let mut sink = crate::debug::PanicSink;
-    use core::fmt::Write;
-    let _ = writeln!(
-        sink,
-        "PANIC: exception vector={vector} errcode={:#x} rip={:#x} cs={:#x} rflags={:#x} rsp={:#x}",
+    fatal(format_args!(
+        "exception vector={vector} errcode={:#x} rip={:#x} cs={:#x} rflags={:#x} rsp={:#x}",
         f.errcode, f.rip, f.cs, f.rflags, f.user_rsp
-    );
-    crate::regs::halt()
+    ))
 }
 
 /// Дамп IRQ: линии не обслужены — IRQ-диспетчер (п.4) переопределит.
 extern "sysv64" fn irq_dump(frame: *mut FaultFrame) -> ! {
     // SAFETY: кадр построен ассемблером стаба.
     let f = unsafe { &*frame };
-    let mut sink = crate::debug::PanicSink;
-    use core::fmt::Write;
-    let _ = writeln!(
-        sink,
-        "PANIC: неожиданный irq-вектор (диспетчер жив — вектор без bind): rip={:#x} cs={:#x}",
+    fatal(format_args!(
+        "неожиданный irq-вектор (диспетчер жив — вектор без bind): rip={:#x} cs={:#x}",
         f.rip, f.cs
-    );
-    crate::regs::halt()
+    ))
 }
 
 /// #PF: сначала fault-suppression копий; юзерский fault → kill (п.6);
@@ -540,9 +657,7 @@ extern "sysv64" fn page_fault_handler(frame: *mut FaultFrame) {
         if f.errcode & (1 | 1 << 3) == 0 {
             let demand = DEMAND_HOOK.load(core::sync::atomic::Ordering::Acquire);
             if demand != 0 {
-                let cr2 = x86_64::registers::control::Cr2::read()
-                    .map(|a| a.as_u64())
-                    .unwrap_or(0);
+                let cr2 = cr2();
                 // SAFETY: адрес записан `set_demand_hook` из `fn(u64, u64) -> bool`.
                 let h: fn(u64, u64) -> bool = unsafe { core::mem::transmute(demand) };
                 if h(cr2, f.errcode) {
@@ -553,9 +668,7 @@ extern "sysv64" fn page_fault_handler(frame: *mut FaultFrame) {
         let hook = FAULT_HOOK.load(core::sync::atomic::Ordering::Acquire);
         if hook != 0 {
             // Шаг 24: адрес фолта — CR2 (#PF — единственный вектор с ним).
-            let cr2 = x86_64::registers::control::Cr2::read()
-                .map(|a| a.as_u64())
-                .unwrap_or(0);
+            let cr2 = cr2();
             let h: fn(u32, u64, u64, u64, &FaultFrame) = unsafe { core::mem::transmute(hook) };
             h(14, f.errcode, f.rip, cr2, f);
             // Недостижимо (контракт хука) — но стек fault-стаба требует
@@ -564,64 +677,43 @@ extern "sysv64" fn page_fault_handler(frame: *mut FaultFrame) {
         }
     }
 
-    let mut sink = crate::debug::PanicSink;
-    use core::fmt::Write;
+    // Адрес фолта (CR2), кадр и PTE-прогулка: висячий указатель видно сразу
+    // (P=0 при валидном-looking HHDM-адресе = размапленная страница).
+    let cr2 = cr2();
+    dump_walk(cr2);
+    let has = |bit: u64| f.errcode >> bit & 1;
+    fatal(format_args!(
+        "page fault errcode={:#x} rip={:#x} rsp={:#x} cr2={cr2:#x} rdi={:#x} rsi={:#x} rax={:#x} (P={} W={} U={} RSVD={} I={})",
+        f.errcode, f.rip, f.user_rsp, f.rdi, f.rsi, f.rax,
+        has(0), has(1), has(2), has(3), has(4)
+    ))
+}
 
-    // Полигон 2026-12-06 (klsm EBR NULL-participant): адрес фолта (CR2),
-    // кадр целиком и PTE-прогулка — висячий указатель видно сразу
-    // (P=0 при валидном-looking HHDM-адресе = рас-мапленная страница).
-    let cr2 = x86_64::registers::control::Cr2::read()
-        .map(|a| a.as_u64())
-        .unwrap_or(0);
-    let _ = writeln!(
-        sink,
-        "PANIC: page fault errcode={:#x} rip={:#x} rsp={:#x} cr2={:#x} rdi={:#x} rsi={:#x} rax={:#x} (P={}/{}, U={}, W={})",
-        f.errcode,
-        f.rip,
-        f.user_rsp,
-        cr2,
-        f.rdi,
-        f.rsi,
-        f.rax,
-        f.errcode & 1,
-        (f.errcode >> 1) & 1,
-        (f.errcode >> 2) & 1,
-        (f.errcode >> 3) & 1
-    );
-    // PTE-прогулка по cr2 (текущая CR3 — ядро): печатаем записи всех
-    // четырёх уровней, чтобы отличить «страницы нет» от «таблицы нет».
-    // Таблицы читаем ЧЕРЕЗ HHDM (физадрес напрямую не замаплен линейно).
-    {
-        let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64() as usize;
-        let hhdm = crate::state::hhdm();
-        let virt_of = |phys: usize| -> *mut u64 {
-            // SAFETY: читаем только валидные записи таблиц (см. ниже).
-            unsafe { core::mem::transmute(hhdm.ptr(phys)) }
-        };
-        let mut table = cr3;
-        let _ = writeln!(sink, "PTE: cr3={:#x}", cr3);
-        for level in (0..4u32).rev() {
-            let idx = ((cr2 >> (12 + 12 * level)) & 0x1ff) as usize;
-            // SAFETY: путь от CR3 к листу — только PRESENT-записи.
-            let entry = unsafe { core::ptr::read_volatile(virt_of(table).add(idx)) };
-            let _ = writeln!(
-                sink,
-                "PTE: L{}[{:#x}] phys={:#x} = {:#x}",
-                level,
-                idx,
-                table,
-                entry
-            );
-            if entry & 1 == 0 {
-                break;
-            }
-            if entry & 0x80 != 0 && level > 0 {
-                break; // huge leaf
-            }
-            table = (entry & 0x_000f_ffff_ffff_f000) as usize;
+/// Записи всех уровней таблиц по адресу (текущая CR3): отличить «страницы
+/// нет» от «таблицы нет».
+fn dump_walk(address: u64) {
+    use core::fmt::Write;
+    let mut sink = crate::debug::PanicSink;
+    let hhdm = crate::state::hhdm();
+    let mut table = x86_64::registers::control::Cr3::read_raw().0.start_address().as_u64() as usize;
+    let _ = writeln!(sink, "PTE: cr3={table:#x}");
+    for level in (0..4u32).rev() {
+        let idx = walk_index(address, level);
+        // SAFETY: путь от CR3 к листу — только PRESENT-записи; таблицы
+        // читаем через HHDM.
+        let entry = unsafe { core::ptr::read_volatile((hhdm.ptr(table) as *const u64).add(idx)) };
+        let _ = writeln!(sink, "PTE: L{level}[{idx:#x}] phys={table:#x} = {entry:#x}");
+        let huge = level > 0 && entry & 0x80 != 0;
+        if entry & 1 == 0 || huge {
+            break;
         }
+        table = (entry & 0x000f_ffff_ffff_f000) as usize;
     }
-    crate::regs::halt()
+}
+
+/// The index of `address` in a table of `level` (0 — the leaves).
+const fn walk_index(address: u64, level: u32) -> usize {
+    (address >> (12 + 9 * level) & 0x1ff) as usize
 }
 
 /// IDT: живёт в статике до выключения (`load` требует `'static`).
@@ -696,6 +788,7 @@ fn irq_stub_addr(i: u8) -> usize {
         0x36 => irq_vec_36 as *const () as usize,
         0x37 => irq_vec_37 as *const () as usize,
         0x40 => timer_preempt_stub as *const () as usize,
+        crate::irq::SPURIOUS_VECTOR => spurious_stub as *const () as usize,
         0xFA => irq_vec_fa as *const () as usize,
         0xFB => irq_vec_fb as *const () as usize,
         0x50 => irq_vec_50 as *const () as usize,
@@ -826,7 +919,7 @@ pub fn init() {
             for i in 0..32u8 {
                 if !matches!(
                     i,
-                    3 | 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30 | 15 | 22..=27 | 31 | 18
+                    2 | 3 | 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30 | 15 | 22..=27 | 31 | 18
                 ) {
                     t[i].set_handler_addr(VirtAddr::new(exception_stub_addr(i) as u64));
                 }
@@ -838,7 +931,11 @@ pub fn init() {
             // Входы С err-code / diverging — именованные поля; стабы те же —
             // define_fault_stub нормализует err-code.
             t.double_fault
-                .set_handler_addr(VirtAddr::new(exception_stub_addr(8) as u64));
+                .set_handler_addr(VirtAddr::new(exception_stub_addr(8) as u64))
+                .set_stack_index(OwnStack::DoubleFault as u16);
+            t.non_maskable_interrupt
+                .set_handler_addr(VirtAddr::new(exception_stub_addr(2) as u64))
+                .set_stack_index(OwnStack::Nmi as u16);
             t.invalid_tss
                 .set_handler_addr(VirtAddr::new(exception_stub_addr(10) as u64));
             t.segment_not_present
@@ -850,7 +947,8 @@ pub fn init() {
             t.alignment_check
                 .set_handler_addr(VirtAddr::new(exception_stub_addr(17) as u64));
             t.machine_check
-                .set_handler_addr(VirtAddr::new(exception_stub_addr(18) as u64));
+                .set_handler_addr(VirtAddr::new(exception_stub_addr(18) as u64))
+                .set_stack_index(OwnStack::MachineCheck as u16);
             t.cp_protection_exception
                 .set_handler_addr(VirtAddr::new(exception_stub_addr(21) as u64));
             t.security_exception
@@ -866,4 +964,50 @@ pub fn init() {
         t
     });
     idt.load();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `iretq` works at any privilege level that it does not change.
+    #[test]
+    fn a_spurious_interrupt_changes_only_its_count() {
+        let before = spurious_interrupts();
+        let (mut left, mut flags): (u64, u64);
+        // SAFETY: the frame a CPU would push, back to the next instruction.
+        unsafe {
+            core::arch::asm!(
+                "mov {left}, rsp",
+                "mov {t}, ss",
+                "push {t}",
+                "push {left}",
+                "stc",
+                "pushfq",
+                "mov {t}, cs",
+                "push {t}",
+                "lea {t}, [rip + 2f]",
+                "push {t}",
+                "clc",
+                "jmp {stub}",
+                "2:",
+                "pushfq",
+                "pop {flags}",
+                "sub {left}, rsp",
+                left = out(reg) left,
+                flags = out(reg) flags,
+                t = out(reg) _,
+                stub = sym spurious_stub,
+            );
+        }
+        assert_eq!((left, flags & 1), (0, 1), "the stack and the flags of the interrupted code");
+        assert_eq!(spurious_interrupts(), before + 1);
+    }
+
+    #[test]
+    fn the_dump_walks_the_tables_the_cpu_walked() {
+        let address = 0xFFFF_8000_1234_5678u64;
+        let by_hand = [0x145, 0x91, 0, 0x100];
+        assert_eq!(core::array::from_fn(|level| walk_index(address, level as u32)), by_hand);
+    }
 }

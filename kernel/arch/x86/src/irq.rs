@@ -23,19 +23,21 @@
 //! mailbox живёт независимо).
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 
-use ksync::Mutex;
 use spin::Once;
 
-use system_types::traits::irq::{IrqError, IrqHandler, IrqId, IrqResult, IpiHandler, LocalIntc};
+use system_types::traits::irq::{IrqError, IrqHandler, IrqId, IpiHandler, LocalIntc};
 
 use crate::apic::lapic;
 use crate::idt::PreemptFrame;
 use crate::tlb::TLB_VECTOR_U8;
 
 // ---------- Векторы ----------
+
+/// The LAPIC's spurious vector: an interrupt that was withdrawn before the
+/// CPU took it. It has no in-service bit, so no EOI
+/// ([`crate::idt::spurious_interrupts`] counts them).
+pub const SPURIOUS_VECTOR: u8 = 0xFF;
 
 /// Базовый вектор линий IO-APIC (32..=32+23 на q35: 24 линии).
 /// 0x20 — первое свободное после исключений; векторы 0x20..0x37.
@@ -84,41 +86,37 @@ pub const fn msi_irq_of_vector(vector: u8) -> Option<u32> {
 // ---------- Таблица обработчиков ----------
 
 type Handler = Box<dyn IrqHandler + Send + Sync>;
+type TimerHandler = Box<dyn Fn(&mut PreemptFrame) + Send + Sync>;
 
+/// The handlers: set once during boot, read by every interrupt on every
+/// CPU — with no lock, which would be shared by all of them.
 struct Dispatch {
     /// Линии IO-APIC: gsi → обработчик (bind).
-    gsi: Vec<Option<Handler>>,
+    gsi: [Once<Handler>; MAX_GSI as usize],
     /// Таймер: один обработчик (тик + будильник + вытеснение п.9 —
     /// получает полный кадр IRQ из [`crate::idt::timer_preempt_stub`]).
-    /// `Arc`: копия вынимается из-под лока ДО вызова — замыкание может
-    /// уйти свитчем вытеснения, не вернувшись, и «замороженный» лок
-    /// таблицы мёртвым грузом повесил бы IRQ-пути этого CPU.
-    timer: Option<Arc<dyn Fn(&mut PreemptFrame) + Send + Sync>>,
-    /// IPI-обработчики: вектор → execute_state (WAKE сейчас один).
-    ipi: Vec<(u8, Box<dyn IpiHandler + Send + Sync>)>,
+    timer: Once<TimerHandler>,
+    wake: Once<Box<dyn IpiHandler + Send + Sync>>,
+    tlb: Once<Box<dyn IpiHandler + Send + Sync>>,
     /// Обработчик домена MSI (шаг 25): ОДИН на все линии — вектор
     /// опознаёт линию (`msi_irq_of_vector`), а кому её доставить,
     /// решают привязки `NotificationTable` (IRQ_BIND драйвера).
-    /// Гейт-модель как у таймера: вызов вне лока таблицы.
-    msi: Option<Arc<dyn IrqHandler + Send + Sync>>,
+    msi: Once<Handler>,
 }
 
-static DISPATCH: Once<Mutex<Dispatch>> = Once::new();
+static DISPATCH: Dispatch = Dispatch {
+    gsi: [const { Once::new() }; MAX_GSI as usize],
+    timer: Once::new(),
+    wake: Once::new(),
+    tlb: Once::new(),
+    msi: Once::new(),
+};
 
-fn dispatch() -> &'static Mutex<Dispatch> {
-    DISPATCH.get().expect("IRQ-диспетчер не инициализирован")
-}
-
-/// Инициализация таблицы (boot): ёмкости под линии + таймер + IPI.
-pub fn init() {
-    DISPATCH.call_once(|| {
-        Mutex::new(Dispatch {
-            gsi: (0..MAX_GSI).map(|_| None).collect(),
-            timer: None,
-            ipi: Vec::new(),
-            msi: None,
-        })
-    });
+/// Fills the cell of a handler; the second one is refused.
+fn set<T>(cell: &Once<T>, handler: T) -> Result<(), IrqError> {
+    let mut handler = Some(handler);
+    cell.call_once(|| handler.take().expect("called once"));
+    if handler.is_some() { Err(IrqError::InUse) } else { Ok(()) }
 }
 
 // ---------- Регистрация ----------
@@ -127,15 +125,7 @@ pub fn init() {
 /// Линия маскируется до успешной привязки (IO-APIC уже замаскирован
 /// init'ом; повторный mask безвреден).
 pub fn bind_gsi(gsi: u32, handler: Handler) -> Result<(), IrqError> {
-    if gsi >= MAX_GSI {
-        return Err(IrqError::InvalidIrq);
-    }
-    let mut d = dispatch().lock();
-    if d.gsi[gsi as usize].is_some() {
-        return Err(IrqError::InUse);
-    }
-    d.gsi[gsi as usize] = Some(handler);
-    Ok(())
+    set(DISPATCH.gsi.get(gsi as usize).ok_or(IrqError::InvalidIrq)?, handler)
 }
 
 /// Зарегистрировать обработчик таймера (LAPIC one-shot).
@@ -143,24 +133,24 @@ pub fn bind_gsi(gsi: u32, handler: Handler) -> Result<(), IrqError> {
 /// Замыкание получает полный кадр прерывания (п.9): решение о
 /// вытеснении — по кадру (юзерский CS) и ключам планировщика; само
 /// вытеснение уходит свитчем и НЕ ВОЗВРАЩАЕТСЯ к развороту стаба.
-pub fn bind_timer(f: Box<dyn Fn(&mut PreemptFrame) + Send + Sync>) {
-    let mut d = dispatch().lock();
-    d.timer = Some(Arc::from(f));
+pub fn bind_timer(f: TimerHandler) -> Result<(), IrqError> {
+    set(&DISPATCH.timer, f)
 }
 
-/// Зарегистрировать IPI-обработчик по вектору.
-pub fn bind_ipi(vector: u8, handler: Box<dyn IpiHandler + Send + Sync>) {
-    let mut d = dispatch().lock();
-    d.ipi.retain(|(v, _)| *v != vector);
-    d.ipi.push((vector, handler));
+/// Зарегистрировать IPI-обработчик по вектору ([`WAKE_VECTOR`] или
+/// [`TLB_VECTOR_U8`]).
+pub fn bind_ipi(vector: u8, handler: Box<dyn IpiHandler + Send + Sync>) -> Result<(), IrqError> {
+    match vector {
+        WAKE_VECTOR => set(&DISPATCH.wake, handler),
+        TLB_VECTOR_U8 => set(&DISPATCH.tlb, handler),
+        _ => Err(IrqError::NoVector),
+    }
 }
 
 /// Зарегистрировать обработчик домена MSI (boot): получает линию
 /// (`IrqId` из вектора), судьба линии — привязки `NotificationTable`.
-/// Повторная регистрация перезаписывает (boot-цепочка монотонна).
-pub fn bind_msi_domain(handler: Box<dyn IrqHandler + Send + Sync>) {
-    let mut d = dispatch().lock();
-    d.msi = Some(Arc::from(handler));
+pub fn bind_msi_domain(handler: Handler) -> Result<(), IrqError> {
+    set(&DISPATCH.msi, handler)
 }
 
 // ---------- Точки входа (из IDT-стабов) ----------
@@ -175,38 +165,26 @@ pub fn handle_gsi(vector: u8) {
     if let Some(io) = crate::ioapic::try_ioapic() {
         io.mask_if_level(gsi);
     }
-    let result = {
-        let d = dispatch().lock();
-        match d.gsi.get(gsi as usize) {
-            Some(Some(h)) => h.on_irq(IrqId::new(gsi)),
-            _ => IrqResult::NotMine,
-        }
-    };
-    // Лок отпущен ДО EOI: обработчик мог поставить wake в mailbox.
-    let _ = result;
+    if let Some(h) = DISPATCH.gsi.get(gsi as usize).and_then(Once::get) {
+        h.on_irq(IrqId::new(gsi));
+    }
     lapic().eoi(IrqId::new(gsi));
 }
 
-/// Приём таймера: вынуть Arc-копию обработчика из-под лока и вызвать.
-///
-/// Лок таблицы НЕ держится на время вызова (п.9): обработчик может уйти
-/// свитчем вытеснения без возврата — держать лок означало бы заморозить
-/// IRQ-таблицу навсегда (следующий таймер-IRQ этого CPU мёртвым
-/// дедлоком по_local'у). Контракт обработчика: EOI он делает сам — ДО
+/// Приём таймера. Контракт обработчика: EOI он делает сам — ДО
 /// возможного свитча (не-EOI'нутый вектор глушит LAPIC: доставка
-/// перевззвода не произойдёт) и ДО возврата (прозрачный путь юзера).
+/// перевзвода не произойдёт) и ДО возврата (прозрачный путь юзера).
+/// Обработчик может уйти свитчем вытеснения и не вернуться.
 pub fn handle_timer(frame: &mut PreemptFrame) {
     crate::iommu_tables::poll_faults();
-    let f = dispatch().lock().timer.clone();
-    if let Some(f) = f {
+    if let Some(f) = DISPATCH.timer.get() {
         f(frame);
     }
 }
 
 /// Приём MSI-вектора (шаг 25): вектор опознаёт линию домена MSI,
 /// обработчик домена один (bind_msi_domain) — кому доставить линию,
-/// решают привязки IRQ_BIND. Лок таблицы не держится на время вызова
-/// (как у таймера); EOI — после возврата.
+/// решают привязки IRQ_BIND; EOI — после возврата.
 pub fn handle_msi(vector: u8) {
     let Some(irq) = msi_irq_of_vector(vector) else {
         // Не наш диапазон — диспетчер по вектору сюда не направляет;
@@ -214,23 +192,17 @@ pub fn handle_msi(vector: u8) {
         lapic().eoi(IrqId::new(vector as u32));
         return;
     };
-    let h = dispatch().lock().msi.clone();
-    if let Some(h) = h {
+    if let Some(h) = DISPATCH.msi.get() {
         h.on_irq(IrqId::new(irq));
     }
     lapic().eoi(IrqId::new(vector as u32));
 }
 
-/// Приём IPI (wake): drain обработчик вектора, EOI.
-pub fn handle_ipi(vector: u8) {
-    // Вызов под локом: как handle_timer (таблица статична после boot).
-    let d = dispatch().lock();
-    for (v, h) in d.ipi.iter() {
-        if *v == vector {
-            h.execute_state();
-        }
+/// Приём IPI (wake, TLB): обработчик вектора, EOI.
+fn handle_ipi(vector: u8, handler: &Once<Box<dyn IpiHandler + Send + Sync>>) {
+    if let Some(h) = handler.get() {
+        h.execute_state();
     }
-    drop(d);
     lapic().eoi(IrqId::new(vector as u32));
 }
 
@@ -250,8 +222,8 @@ pub fn dispatch_vector(vector: u8) {
             // существует: вектор замаплен на новый стаб жёстко.
             unreachable!("TIMER_VECTOR диспетчеризуется напрямую из timer_preempt_stub");
         }
-        WAKE_VECTOR => handle_ipi(WAKE_VECTOR),
-        TLB_VECTOR_U8 => handle_ipi(TLB_VECTOR_U8),
+        WAKE_VECTOR => handle_ipi(WAKE_VECTOR, &DISPATCH.wake),
+        TLB_VECTOR_U8 => handle_ipi(TLB_VECTOR_U8, &DISPATCH.tlb),
         _ => {
             // Неизвестный вектор: EOI обязателен (иначе LAPIC замолчит
             // навсегда), диагностика — счётчик (serial из IRQ-пути

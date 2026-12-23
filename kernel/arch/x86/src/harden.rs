@@ -18,6 +18,8 @@ use crate::fpu::{read_cr4, write_cr4};
 #[unsafe(no_mangle)]
 pub static NOMAD_SMAP_ENABLED: AtomicU8 = AtomicU8::new(0);
 
+/// CR4.MCE.
+const CR4_MCE: u64 = 1 << 6;
 /// CR4.UMIP.
 pub const CR4_UMIP: u64 = 1 << 11;
 /// CR4.SMEP.
@@ -27,14 +29,21 @@ pub const CR4_SMAP: u64 = 1 << 21;
 
 /// Включает на ЭТОМ CPU то, что он умеет; возвращает включённые биты.
 pub fn init_cpu() -> u64 {
+    // Without it a machine check does not reach its handler: the CPU
+    // shuts down and the machine restarts without a word.
+    if __cpuid_count(1, 0).edx & (1 << 7) != 0 {
+        // SAFETY: the CPU has the bit; the handler is in the IDT, and
+        // before the IDT is loaded the outcome is the same shutdown.
+        unsafe { write_cr4(read_cr4() | CR4_MCE) };
+    }
     // SAFETY: CPUID leaf 7 subleaf 0 — без побочных эффектов; max leaf
     // проверен leaf 0.
-    let max = unsafe { __cpuid_count(0, 0) }.eax;
+    let max = __cpuid_count(0, 0).eax;
     if max < 7 {
         return 0;
     }
     // SAFETY: см. выше.
-    let l7 = unsafe { __cpuid_count(7, 0) };
+    let l7 = __cpuid_count(7, 0);
     let mut bits = 0;
     if l7.ebx & (1 << 7) != 0 {
         bits |= CR4_SMEP;

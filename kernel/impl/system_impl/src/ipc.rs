@@ -641,7 +641,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         err: IpcError,
     ) -> Result<HandlerOutcome, SysError> {
         let _ = ctx;
-        let mut decrement = |msg: &mut Message| {
+        let decrement = |msg: &mut Message| {
             for slot in msg.caps.iter_mut() {
                 if let Some((object_type, reference)) = slot.take() {
                     self.procs.decrement_source_raw(object_type, reference.object_id());

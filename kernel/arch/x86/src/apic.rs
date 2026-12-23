@@ -58,7 +58,7 @@ const TIMER_CCR: u64 = 0x390;
 const TIMER_DCR: u64 = 0x3E0;
 
 /// SIVR: включение APIC + вектор spurious (0xFF — вне диспетчера).
-const SIVR_ENABLE: u32 = 0x100 | 0xFF;
+const SIVR_ENABLE: u32 = 0x100 | crate::irq::SPURIOUS_VECTOR as u32;
 
 /// Маска LVT-записи (бит 16).
 const LVT_MASKED: u32 = 1 << 16;
@@ -516,6 +516,7 @@ fn plausible_tsc_hz(hz: u64) -> bool {
 }
 
 /// The PIT's input clock, Hz.
+#[cfg(not(test))]
 const PIT_HZ: u64 = 1_193_182;
 
 /// TSC ticks over `PIT_HZ / 100` PIT periods (10 ms), three runs, the
