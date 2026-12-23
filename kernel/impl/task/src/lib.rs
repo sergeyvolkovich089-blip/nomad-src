@@ -77,6 +77,11 @@ pub trait ReadyQueueOps {
     /// Release the scheduler entry of a task reaped on its home CPU.
     fn forget_task(&mut self, _id: system_types::task::TaskId) {}
 
+    /// In the middle of long work, with no other lock held: lets go of the
+    /// queue and lets the waiting interrupts in. The CPU stays with the
+    /// caller. Where that is not possible — nothing.
+    fn breathe(&mut self) {}
+
     /// Шаг 24 (TASK_SET_PRIO): переставить ключи стоящей задачи под
     /// новый (записанный) приоритет. Движки без ключей (klsm) — no-op:
     /// новая постановка прочитает приоритет из записи, стоящая запись

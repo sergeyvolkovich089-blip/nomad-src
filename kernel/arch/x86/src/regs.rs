@@ -131,6 +131,15 @@ pub fn enable_interrupts_and_halt() {
     x86_64::instructions::interrupts::enable_and_hlt();
 }
 
+/// Takes the interrupts that wait, then closes the door again. The caller
+/// holds no lock a handler could want.
+#[inline]
+pub fn let_interrupts_in() {
+    // SAFETY: ring 0. An interrupt is taken after the instruction that
+    // follows `sti`; the handlers save what they use.
+    unsafe { core::arch::asm!("sti", "nop", "cli") };
+}
+
 // ---------- GS-база (per-CPU, п.18) ----------
 
 /// MSR IA32_GS_BASE (значение GS в kernel-режиме после swapgs).

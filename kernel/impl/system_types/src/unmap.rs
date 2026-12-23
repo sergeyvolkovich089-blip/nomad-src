@@ -110,6 +110,11 @@ pub struct Sweep {
     pub orphaned: bool,
 }
 
+/// Records of one address space. They live in the kernel's heap and nobody
+/// is charged for them: without a limit a program with one frame could map
+/// it again and again until the heap is empty for everybody.
+pub const MAX_SITES: usize = 65_536;
+
 /// Shards of the per-space record maps and of the per-frame index
 /// (powers of two). Map/unmap of different address spaces and frames
 /// take different shard locks (2026-12-09: the registry had one lock,
@@ -285,6 +290,20 @@ impl UnmapRegistry {
             cursor = start + rec.len;
         }
         true
+    }
+
+    /// Room for one more record in `space`?
+    pub fn may_map(&self, space: usize) -> bool {
+        self.space_shard(space).lock().get(&space).is_none_or(|bucket| bucket.len() < MAX_SITES)
+    }
+
+    /// May `[va, va + len)` be unmapped: a hole inside one record makes two
+    /// of it.
+    pub fn may_unmap(&self, space: usize, va: usize, len: usize) -> bool {
+        self.space_shard(space).lock().get(&space).is_none_or(|bucket| {
+            bucket.len() < MAX_SITES
+                || bucket.range(..va).next_back().is_none_or(|(&start, rec)| start + rec.len <= va.saturating_add(len))
+        })
     }
 
     /// Allocation-free defensive check used before transferring
@@ -536,6 +555,24 @@ impl Default for UnmapRegistry {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn a_space_has_room_for_so_many_records() {
+        let reg = UnmapRegistry::new();
+        for i in 0..MAX_SITES {
+            assert!(reg.may_map(1));
+            reg.record(7, 1, i * 0x10000, 0x4000, Rights::READ);
+        }
+        assert!(!reg.may_map(1) && reg.may_map(2), "each space for itself");
+        // A hole would make two records of one; cutting an end or taking
+        // whole records does not.
+        assert!(!reg.may_unmap(1, 0x1000, 0x1000));
+        assert!(reg.may_unmap(1, 0x1000, 0x3000));
+        assert!(reg.may_unmap(1, 0, 0x1000));
+        assert!(reg.may_unmap(1, 0x10000, 0x30000));
+        reg.forget(1, 0, 0x4000);
+        assert!(reg.may_map(1) && reg.may_unmap(1, 0x11000, 0x1000));
+    }
 
     #[test]
     fn protecting_a_shared_frame_preserves_its_capability_rights() {

@@ -291,7 +291,6 @@ pub(crate) struct MockAllocState {
     pub(crate) live: Vec<(usize, u8)>,
     pub(crate) alloc_calls: usize,
     pub(crate) free_calls: usize,
-    pub(crate) scrub_calls: usize,
     /// Сбить следующее выделение.
     pub(crate) fail_alloc: bool,
 }
@@ -316,7 +315,6 @@ impl MockPageAllocator {
             live: Vec::new(),
             alloc_calls: 0,
             free_calls: 0,
-            scrub_calls: 0,
             fail_alloc: false,
         }));
         (
@@ -363,10 +361,6 @@ impl SystemPageAllocator for MockPageAllocator {
             .ok_or(MapError::OutOfRegion)?;
         st.live.remove(idx);
         Ok(())
-    }
-
-    fn scrub(&self, _phys: PhysicalAddress, _order: usize) {
-        self.state.lock().unwrap().scrub_calls += 1;
     }
 }
 

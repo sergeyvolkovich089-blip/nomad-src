@@ -24,7 +24,7 @@ pub const REGION_USABLE: u64 = 1;
 pub const REGION_RESERVED: u64 = 2;
 /// Регион memory_map: MMIO-диапазон устройств. Ядро регистрирует его
 /// FrameRange'ом с device-атрибутом: NO_CACHE форсируется при map,
-/// scrub/возврат в пул исключены.
+/// возврат в пул исключён.
 pub const REGION_MMIO: u64 = 3;
 
 /// Пространство бейджей сид-капов: ядро отчеканивает init-серверу

@@ -53,12 +53,14 @@ use arch_x86::idt::PreemptFrame;
 use arch_x86::syscall::{self, set_core_hook};
 use arch_x86::{percpu, Context};
 
-use system_types::traits::arch::{SyscallFrame, TaskFrame};
+use system_types::traits::arch::{Arch, SyscallFrame, TaskFrame};
 use system_types::traits::irq::CpuId;
 use system_types::traits::vm::{SystemPageAllocator, VirtualMemory};
 use system_impl::dispatch::{Syscall, SyscallCtx, SyscallFlow};
 use system_types::task::{ProcessId, TaskId};
-use task_manager::carbon_bridge::Popped;
+use task_manager::ReadyQueueOps;
+use task_manager::carbon_bridge::{Popped, RunQueue};
+use task_manager::registry::TaskRegistry;
 
 use crate::boot::{
     fatal_err, FRAMES, NOTIFICATIONS, POOLS, PROCS, QUEUES, REGISTRY, SPACES, USER_FRAMES,
@@ -805,9 +807,62 @@ fn take_current_task() -> Option<(TaskId, ProcessId)> {
 }
 
 /// Захват локом своей очереди (per-CPU RunQueue за Mutex).
-fn queue_lock() -> ksync::MutexGuard<'static, task_manager::carbon_bridge::RunQueue> {
+fn queue_lock() -> OwnQueue {
+    OwnQueue(Some(lock_own_queue()))
+}
+
+fn lock_own_queue() -> ksync::MutexGuard<'static, RunQueue> {
     let q = QUEUES.get().expect("QUEUES не инициализирована");
     q[current_cpu().as_u32() as usize].lock()
+}
+
+/// This CPU's queue, locked, interrupts off. Long work gives both up for a
+/// moment ([`ReadyQueueOps::breathe`]): an interrupt that comes in the
+/// kernel never switches tasks (`maybe_preempt`), so the work goes on where
+/// it was; what it wakes goes to other CPUs at once and here afterwards.
+struct OwnQueue(Option<ksync::MutexGuard<'static, RunQueue>>);
+
+impl core::ops::Deref for OwnQueue {
+    type Target = RunQueue;
+    fn deref(&self) -> &RunQueue {
+        self.0.as_ref().expect("held outside `breathe`")
+    }
+}
+
+impl core::ops::DerefMut for OwnQueue {
+    fn deref_mut(&mut self) -> &mut RunQueue {
+        self.0.as_mut().expect("held outside `breathe`")
+    }
+}
+
+impl ReadyQueueOps for OwnQueue {
+    fn forget_task(&mut self, id: TaskId) {
+        ReadyQueueOps::forget_task(&mut **self, id);
+    }
+
+    fn enqueue_wake(
+        &mut self,
+        reg: &TaskRegistry<impl Arch>,
+        cpu: CpuId,
+        id: TaskId,
+    ) -> Result<(), task_manager::ready_queue::EnqueueError> {
+        ReadyQueueOps::enqueue_wake(&mut **self, reg, cpu, id)
+    }
+
+    fn reprio(
+        &mut self,
+        reg: &TaskRegistry<impl Arch>,
+        cpu: CpuId,
+        id: TaskId,
+    ) -> Result<(), task_manager::ready_queue::EnqueueError> {
+        ReadyQueueOps::reprio(&mut **self, reg, cpu, id)
+    }
+
+    fn breathe(&mut self) {
+        self.0 = None;
+        arch_x86::regs::let_interrupts_in();
+        self.0 = Some(lock_own_queue());
+    }
 }
 
 /// Исполнить казни из kill-очереди. Жертва, чей CPU ещё на её стеке,
@@ -902,7 +957,7 @@ fn pick_with_wakes(
     reg: &task_manager::registry::TaskRegistry<arch_x86::X86_64>,
     nt: &task_manager::notification::NotificationTable<arch_x86::X86_64>,
     cpu: CpuId,
-    q: &mut task_manager::carbon_bridge::RunQueue,
+    q: &mut RunQueue,
 ) -> Option<Popped> {
     nt.drain_wakes(reg, cpu, q);
     let p = q.pop_task(reg, cpu);
@@ -914,7 +969,7 @@ fn pick_with_wakes(
 
 /// Gives the tasks waiting on this CPU to others (`RunQueue::spread`),
 /// through the mailbox and the wake-IPI of their new home.
-fn share_out(q: &mut task_manager::carbon_bridge::RunQueue, cpu: CpuId, since: i64) {
+fn share_out(q: &mut RunQueue, cpu: CpuId, since: i64) {
     let (reg, nt) = (REGISTRY.get().unwrap(), NOTIFICATIONS.get().unwrap());
     q.spread(reg, cpu, crate::boot::idle_cpus(cpu), since, |id, to| nt.defer_wake(reg, id, to));
 }
@@ -1243,7 +1298,7 @@ pub unsafe fn idle_from_dead() -> ! {
 /// (2026-12-09). The woken task used to wait for the next tick — up to
 /// 1 ms for an audio or input thread behind a busy fair task. `q` is
 /// this CPU's queue, held by the caller; `came` — the interrupt's time.
-pub fn after_wakes(q: &mut task_manager::carbon_bridge::RunQueue, came: i64) {
+pub fn after_wakes(q: &mut RunQueue, came: i64) {
     if current_task().is_none() {
         return; // idle: the idle loop picks right after the IRQ
     }

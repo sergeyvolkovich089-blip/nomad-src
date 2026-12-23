@@ -52,7 +52,11 @@ unsafe impl Source for PagerSource {
             let base = RESERVE.take().ok_or(())?;
             // SAFETY: the block was taken from the pager and belongs to
             // whoever took it out of the reserve.
-            return match unsafe { talc.claim(base.as_ptr(), RESERVE_BYTES) } {
+            let claimed = unsafe {
+                base.as_ptr().write_bytes(0, RESERVE_BYTES);
+                talc.claim(base.as_ptr(), RESERVE_BYTES)
+            };
+            return match claimed {
                 Some(_) => Ok(()),
                 None => {
                     RESERVE.put(base);
@@ -63,8 +67,14 @@ unsafe impl Source for PagerSource {
         let base = pager.virt(block.phys());
         let size = block.len();
 
+        // The frames come back from programs as they left them: nothing of
+        // theirs stays behind in the kernel's heap.
         // SAFETY: блок снят с пула, покрыт HHDM, больше никому не доступен.
-        match unsafe { talc.claim(base, size) } {
+        let claimed = unsafe {
+            base.write_bytes(0, size);
+            talc.claim(base, size)
+        };
+        match claimed {
             Some(_) => {
                 // Блок без Drop: забыть = просто не возвращать в пейджер
                 // (памятью теперь владеет talc). Явный маркер намерения.

@@ -5,13 +5,16 @@ use system_types::anon::AnonOwner;
 use system_types::capability::Rights;
 use system_types::kobject::{AddressSpaceKObj, MemoryPoolKObj};
 use system_types::reserve::{Reserve, ReserveMap};
+use system_types::task::Process;
 use system_types::task_group::TG_QUOTA_MEM;
 use system_types::traits::arch::Arch;
 use system_types::traits::vm::{MapError, MemoryFlags, PageSize, PhysicalAddress, VirtualAddress, VirtualMemory};
 
 use crate::abi::CapKind;
 use crate::dispatch::{Syscall, SyscallCtx};
+use crate::mem::BREATH_PAGES;
 use crate::syserr::SysError;
+use task_manager::ReadyQueueOps;
 
 const PAGE: usize = PageSize::Kb4.bytes();
 // Bound the time spent holding a process lock and the kernel's scratch metadata.
@@ -19,7 +22,7 @@ const MAX_PAGES: usize = 16 * 1024;
 
 impl<A: Arch> Syscall<'_, A> {
     pub(crate) fn as_snapshot(
-        &self, ctx: &SyscallCtx<'_>, args: &[usize; 6], selected: bool,
+        &self, ctx: &SyscallCtx<'_>, args: &[usize; 6], selected: bool, queue: &mut impl ReadyQueueOps,
     ) -> Result<usize, SysError> {
         let [src, dst, pool, kind, start, end] = *args;
         if !start.is_multiple_of(PAGE) || !end.is_multiple_of(PAGE)
@@ -72,10 +75,13 @@ impl<A: Arch> Syscall<'_, A> {
         }
 
         let result = (|| {
+            // The loader parks the caller in its synchronous request. A
+            // second thread could still modify pages through its PTEs.
+            let parked = |p: &Process<A>| {
+                p.tasks_alive() <= 1 && (selected || p.anon().bytes() / PAGE == pages)
+            };
             let reservations = self.procs.with_process_ref(src, |p| {
-                // The loader parks the caller in its synchronous request.
-                // A second thread could still modify pages through its PTEs.
-                if p.tasks_alive() > 1 || (!selected && p.anon().bytes() / PAGE != pages) {
+                if !parked(p) {
                     return Err(SysError::Unavailable);
                 }
                 let mut reservations = ReserveMap::new();
@@ -90,48 +96,62 @@ impl<A: Arch> Syscall<'_, A> {
                         }
                     }
                 }
-                for &(lo, hi, source_frame) in &runs {
-                    let ram = if selected {
-                        let (start, end) = self.frames.snapshot_ram(source_frame)
-                            .ok_or(SysError::Map(MapError::PermissionDenied))?;
-                        Some(start..end)
-                    } else {
-                        None
-                    };
-                    if !selected && !p.anon_covers(lo, hi - lo) {
-                        return Err(SysError::Map(MapError::NotMapped));
-                    }
-                    for va in (lo..hi).step_by(PAGE) {
-                        if skip != 0 && va == skip {
-                            continue;
-                        }
-                        let (phys, flags) = p.vm().translate(VirtualAddress::new(va))
-                            .ok_or(SysError::Map(MapError::NotMapped))?;
-                        if let Some(ram) = &ram {
-                            let forbidden = MemoryFlags::NO_CACHE | MemoryFlags::WRITE_COMBINE | MemoryFlags::SUPERVISOR;
-                            if flags.intersects(forbidden) || !ram.contains(&phys.as_usize())
-                                || !self.unmap.snapshot_frame_is(src_obj, va, source_frame)
-                            {
-                                return Err(SysError::Map(MapError::PermissionDenied));
-                            }
-                        }
-                        let mut rights = Rights::READ;
-                        if flags.allows_write() {
-                            rights = rights.union(Rights::WRITE);
-                        }
-                        if flags.allows_exec() {
-                            rights = rights.union(Rights::EXEC);
-                        }
-                        let frame = self.pages.alloc_range(0).map_err(SysError::Map)?;
-                        copied.push((frame, who));
-                        // SAFETY: anon accounting holds allocator-owned RAM
-                        // live under the source lock. This frame is unpublished.
-                        unsafe { A::copy_anon_page(phys, frame) }.map_err(SysError::Map)?;
-                        layout.push((va, rights));
-                    }
-                }
                 Ok(reservations)
             })??;
+            for &(lo, hi, source_frame) in &runs {
+                let ram = if selected {
+                    let (start, end) = self.frames.snapshot_ram(source_frame)
+                        .ok_or(SysError::Map(MapError::PermissionDenied))?;
+                    Some(start..end)
+                } else {
+                    None
+                };
+                // One copy of a run at a time: between two of them others
+                // get the source's lock and this CPU its interrupts.
+                for from in (lo..hi).step_by(BREATH_PAGES * PAGE) {
+                    let to = hi.min(from + BREATH_PAGES * PAGE);
+                    self.procs.with_process_ref(src, |p| {
+                        if !parked(p) {
+                            return Err(SysError::Unavailable);
+                        }
+                        if !selected && !p.anon_covers(from, to - from) {
+                            return Err(SysError::Map(MapError::NotMapped));
+                        }
+                        for va in (from..to).step_by(PAGE) {
+                            if skip != 0 && va == skip {
+                                continue;
+                            }
+                            let (phys, flags) = p.vm().translate(VirtualAddress::new(va))
+                                .ok_or(SysError::Map(MapError::NotMapped))?;
+                            if let Some(ram) = &ram {
+                                let forbidden = MemoryFlags::NO_CACHE | MemoryFlags::WRITE_COMBINE | MemoryFlags::SUPERVISOR;
+                                if flags.intersects(forbidden) || !ram.contains(&phys.as_usize())
+                                    || !self.unmap.snapshot_frame_is(src_obj, va, source_frame)
+                                {
+                                    return Err(SysError::Map(MapError::PermissionDenied));
+                                }
+                            }
+                            let mut rights = Rights::READ;
+                            if flags.allows_write() {
+                                rights = rights.union(Rights::WRITE);
+                            }
+                            if flags.allows_exec() {
+                                rights = rights.union(Rights::EXEC);
+                            }
+                            // Overwritten whole right here; nobody sees it
+                            // before that, and a failed copy goes back.
+                            let frame = self.pages.alloc_to_overwrite(0).map_err(SysError::Map)?;
+                            copied.push((frame, who));
+                            // SAFETY: anon accounting holds allocator-owned RAM
+                            // live under the source lock. This frame is unpublished.
+                            unsafe { A::copy_anon_page(phys, frame) }.map_err(SysError::Map)?;
+                            layout.push((va, rights));
+                        }
+                        Ok(())
+                    })??;
+                    queue.breathe();
+                }
+            }
 
             self.procs.with_process(dst, |p| {
                 if p.tasks_alive() != 0

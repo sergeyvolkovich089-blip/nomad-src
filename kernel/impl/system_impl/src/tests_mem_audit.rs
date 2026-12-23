@@ -232,7 +232,7 @@ fn audit_move_racing_a_map_leaves_no_stale_record() {
             });
             s.spawn(|| {
                 let (sc, ctx) = (c.env.syscall(), c.env.ctx(c.task, c.pid));
-                if sc.mem_unmap(&ctx, &[c.aspace, OWN, VA, PAGE, 0, 0]).is_ok() {
+                if sc.mem_unmap(&ctx, &[c.aspace, OWN, VA, PAGE, 0, 0], &mut crate::mock::NoQueue).is_ok() {
                     let _ = sc.mem_map(&ctx, &[f, OWN, c.aspace, OWN, VA, rw()]);
                 }
             });

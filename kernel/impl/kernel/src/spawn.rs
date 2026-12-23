@@ -14,7 +14,7 @@
 //!   кладётся в per-CPU слот, idle-континуация зовёт `kstack::free`.
 //! * XSAVE-кадр юзера (И11) — пользовательский пул `USER_FRAMES`
 //!   (`SystemPageAllocator`): бюджет списывается при выделении, kill
-//!   возвращает scrub'ом и `free_range` (refund бюджета) — симметрично.
+//!   возвращает `free_range` (refund бюджета) — симметрично.
 //!   Кадры выдаются обнулёнными (CWE-226).
 //! * кадр контекста — `setup_entry(0, 0, 0)` (трамплин + rflags входа,
 //!   ПОЛЬЗОВАТЕЛЬСКИХ РЕГИСТРОВ НЕТ: ядро ELF не парсит — вход/стек
@@ -79,8 +79,7 @@ impl TaskSpawnOps<arch_x86::X86_64> for X86SpawnGlue {
         // SAFETY: hhdm-объект статичен (init boot'а); ptr(0) — база HHDM,
         // чистое вычисление над указателем без разыменования.
         let hhdm_base = unsafe { arch_x86::state::hhdm().ptr(0) as usize };
-        // XSAVE-кадр — в пользовательский пул: scrub (CWE-226) + free
-        // (refund бюджета) — зеркально kill::free_fpu_frame.
+        // XSAVE-кадр — в пользовательский пул (refund бюджета) — зеркально kill::free_fpu_frame.
         if res.fpu_area != 0
             && let Some(uf) = crate::boot::USER_FRAMES.get()
             && let Some(phys) = res.fpu_area.checked_sub(hhdm_base)
@@ -88,7 +87,6 @@ impl TaskSpawnOps<arch_x86::X86_64> for X86SpawnGlue {
         {
             let area = PhysicalAddress::new(phys);
             let order = arch_x86::fpu::frame_order() as usize;
-            uf.scrub(area, order);
             let _ = uf.free_range(area, order);
         }
     }

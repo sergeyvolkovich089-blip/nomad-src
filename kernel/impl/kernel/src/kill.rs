@@ -438,7 +438,7 @@ fn finish_process_teardown<A: Arch>(
     // Правка 2026-12-08 (MEM_ANON): анонимные страницы
     // AS — пулу, заряд — группам, ДО разбора таблиц
     // (после него физадресов не прочесть).
-    let anon = release_dead_anon(&mut gone);
+    let anon = release_dead_anon(&mut gone, queue);
     if anon != 0 {
         ktrace!(
             "kill: процесс {:?} — анонимных страниц пулу: {}",
@@ -516,11 +516,17 @@ fn retire_dead_tcbs(
     }
 }
 
+/// Pages a dying process returns between two openings for interrupts.
+const BREATH_PAGES: usize = 256;
+
 /// Анонимная память умершего процесса (`MEM_ANON`) — пулу, заряд
 /// `TG_QUOTA_MEM` — группам. Без барьера: как и PT-кадры teardown'а,
 /// страницы AS, в котором не осталось ни одной задачи, ни одно ядро
 /// больше не трогает по юзерским адресам. Возврат — число страниц.
-fn release_dead_anon<P: Arch>(gone: &mut system_types::task::Process<P>) -> usize {
+fn release_dead_anon<P: Arch>(
+    gone: &mut system_types::task::Process<P>,
+    queue: &mut impl ReadyQueueOps,
+) -> usize {
     use system_types::frames::{Fence, NoDirectMap};
     use system_types::task_group::TG_QUOTA_MEM;
     let (Some(frames), Some(pools), Some(uf)) = (
@@ -536,6 +542,10 @@ fn release_dead_anon<P: Arch>(gone: &mut system_types::task::Process<P>) -> usiz
     gone.drain_anon(|phys, owner| {
         let _ = frames.release_pages_after(pools, uf, &NoDirectMap, &[(phys, owner.pool)], Fence::Done);
         count += 1;
+        // The process is out of every table and nothing is locked.
+        if count % BREATH_PAGES == 0 {
+            queue.breathe();
+        }
         let Some(group) = owner.group else { return };
         match run {
             Some((g, n)) if g == group => run = Some((g, n + 1)),
@@ -755,9 +765,8 @@ pub fn kstack_free_pending() {
 
 /// Возврат XSAVE-кадра юзера в пул (И11/п.10): кадр — данные, а не
 /// исполняемый стек, поэтому возврат ИНЛАЙН (никто на нём не
-/// исполняется). Порядок scrub → free — CWE-226: FPU-данные прошлого
-/// процесса не переживают возврат в пул (кадры и так выдаются
-/// обнулёнными — двойная защита).
+/// исполняется). FPU-данные прошлого процесса никому не достанутся:
+/// кадры выдаются обнулёнными.
 fn free_fpu_frame(area_vma: usize) {
     if area_vma == 0 {
         return; // кадра нет (FPU недоступен / заглушка / мок)
@@ -778,10 +787,9 @@ fn free_fpu_frame(area_vma: usize) {
     }
     let order = arch_x86::fpu::frame_order() as usize;
     let area = PhysicalAddress::new(phys);
-    uf.scrub(area, order);
     match uf.free_range(area, order) {
         Ok(()) => ktrace!(
-            "kill: XSAVE-кадр {phys:#x} очищен и возвращён пулу"
+            "kill: XSAVE-кадр {phys:#x} возвращён пулу"
         ),
         Err(_) => crate::boot::trace_args(format_args!(
             "kill: возврат XSAVE-кадра {phys:#x} не прошёл"

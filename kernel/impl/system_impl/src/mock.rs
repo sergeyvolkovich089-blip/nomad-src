@@ -477,7 +477,6 @@ pub(crate) struct MockAllocState {
     pub(crate) live: Vec<(usize, u8)>,
     pub(crate) alloc_calls: usize,
     pub(crate) free_calls: usize,
-    pub(crate) scrub_calls: usize,
     /// Сбить следующее выделение.
     pub(crate) fail_alloc: bool,
 }
@@ -501,7 +500,6 @@ impl MockPageAllocator {
             live: Vec::new(),
             alloc_calls: 0,
             free_calls: 0,
-            scrub_calls: 0,
             fail_alloc: false,
         }));
         (
@@ -546,9 +544,19 @@ impl SystemPageAllocator for MockPageAllocator {
         st.live.remove(idx);
         Ok(())
     }
+}
 
-    fn scrub(&self, _phys: PhysicalAddress, _order: usize) {
-        self.state.lock().scrub_calls += 1;
+/// For calls that wake nobody.
+pub(crate) struct NoQueue;
+
+impl task_manager::ReadyQueueOps for NoQueue {
+    fn enqueue_wake(
+        &mut self,
+        _reg: &TaskRegistry<impl Arch>,
+        _cpu: CpuId,
+        id: TaskId,
+    ) -> Result<(), task_manager::ready_queue::EnqueueError> {
+        panic!("a memory call woke {id:?}")
     }
 }
 
@@ -959,8 +967,6 @@ mod tests {
         st.lock().fail_alloc = true;
         assert_eq!(a.alloc_range(0), Err(MapError::OutOfMemory));
         st.lock().fail_alloc = false;
-        a.scrub(p0, 2);
-        assert_eq!(st.lock().scrub_calls, 1);
         assert!(a.free_range(p0, 2).is_ok());
         assert_eq!(a.free_range(p0, 2), Err(MapError::OutOfRegion));
     }

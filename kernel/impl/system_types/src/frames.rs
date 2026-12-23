@@ -28,7 +28,7 @@
 //!
 //! Ячейка пула -> ячейка диапазона. Обратный порядок запрещён. Аллокатор кадров
 //! вызывается ВНЕ обеих ячеек: до `claim` (в `alloc`) и после снятия записи (в
-//! `release`), поэтому медленный `scrub` не держит лок и два ядра не циклятся.
+//! `release`), поэтому его работа не держит лок и два ядра не циклятся.
 //!
 //! # Карантин кадров до подтверждения TLB (правка 2026-12-07)
 //!
@@ -41,7 +41,7 @@
 //! лежит в отложенном списке: запись снята, квота пула списана, кадры
 //! никому не выдаются. [`FrameTable::drain_deferred`] возвращает в пул
 //! всё, что подтвердилось. Отложенный лок — лист: под ним только
-//! проверка поколения (атомики), `scrub`/`free_range` — после.
+//! проверка поколения (атомики), `free_range` — после.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -372,8 +372,8 @@ impl FrameTable {
     }
 
     /// v3 (п.19): MMIO-спан из BootResourceTable — immortal-диапазон с
-    /// cache-атрибутом res_desc (UC/WC форсируются при map; scrub/возврат
-    /// в пул исключены как у всякого Seeded).
+    /// cache-атрибутом res_desc (UC/WC форсируются при map; возврат
+    /// в пул исключён как у всякого Seeded).
     pub fn seed_mmio(
         &self,
         phys: PhysicalAddress,
@@ -539,15 +539,15 @@ impl FrameTable {
         done.map_err(FrameError::Allocator)
     }
 
-    /// Вернуть диапазон в пул: снять запись, очистить кадры, освободить,
-    /// вернуть квоту.
+    /// Вернуть диапазон в пул: снять запись, освободить кадры, вернуть
+    /// квоту.
     ///
     /// Запись снимается ПОД локом ячейки, поэтому два одновременных `release`
     /// не освободят одни кадры дважды — второй получит `NoSuchFrame`.
     ///
-    /// Порядок `scrub` -> `free_range` -> `refund` обязателен: кадры очищаются
-    /// до того, как их сможет взять чужой `alloc` (CWE-226), а бюджет
-    /// возвращается только за действительно освобождённую память.
+    /// Порядок `free_range` -> `refund` обязателен: бюджет возвращается
+    /// только за действительно освобождённую память. Данные прошлого
+    /// владельца стирает выдача ([`SystemPageAllocator::alloc_range`]).
     ///
     /// Отказ `free_range` означает сбой аллокатора, а не ошибку вызывающего:
     /// запись к этому моменту снята, физика утекает, квота НЕ возвращается
@@ -634,7 +634,7 @@ impl FrameTable {
     }
 
     /// Returns a range taken out of its slot to the pool: writeback
-    /// direct map, scrub, free, refund — or, while a TLB shootdown the
+    /// direct map, free, refund — or, while a TLB shootdown the
     /// frames depend on is unconfirmed (`after`, or the writeback
     /// retype's own barrier), the quarantine.
     #[allow(clippy::too_many_arguments)]
@@ -678,7 +678,7 @@ impl FrameTable {
         Self::free_to_pool(pools, frames, phys, order, pool)
     }
 
-    /// Хвост `retire`: scrub -> free -> refund (порядок — см. `release`).
+    /// Хвост `retire`: free -> refund (порядок — см. `release`).
     fn free_to_pool(
         pools: &PoolTable,
         frames: &dyn SystemPageAllocator,
@@ -686,7 +686,6 @@ impl FrameTable {
         order: u8,
         pool: usize,
     ) -> Result<(), FrameError> {
-        frames.scrub(phys, order as usize);
         frames
             .free_range(phys, order as usize)
             .map_err(FrameError::Allocator)?;
@@ -1161,23 +1160,18 @@ mod tests {
         let s = st.lock().unwrap();
         assert_eq!(s.free_calls, 1, "взятые кадры возвращены");
         assert!(s.live.is_empty());
-        assert_eq!(
-            s.scrub_calls, 0,
-            "не отданная никому память в очистке не нуждается"
-        );
         drop(s);
         assert_eq!(pools.available(pool), Some(1024), "квота возвращена");
     }
 
     #[test]
-    fn release_scrubs_frees_refunds_and_blocks_double_release() {
+    fn release_frees_refunds_and_blocks_double_release() {
         let e = setup(8, 1024);
         let id = e.alloc(3).unwrap();
         assert_eq!(e.budget(), 1024 - 8);
         assert!(e.release(id).is_ok());
         {
             let s = e.st.lock().unwrap();
-            assert_eq!(s.scrub_calls, 1, "CWE-226: очистка до возврата в пул");
             assert_eq!(s.free_calls, 1);
             assert!(s.live.is_empty());
         }

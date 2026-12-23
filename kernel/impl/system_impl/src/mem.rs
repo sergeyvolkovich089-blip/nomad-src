@@ -56,6 +56,7 @@ use crate::abi::CapKind;
 use crate::cap::{resolve_in_process, resolve_with_rights, rights_from_arg, OBJECT_LOCKS};
 use crate::dispatch::{Syscall, SyscallCtx};
 use crate::syserr::SysError;
+use task_manager::ReadyQueueOps;
 use system_types::kobject::TaskGroupKObj;
 use system_types::task_group::{TG_QUOTA_MEM, TG_QUOTA_PROCS};
 use system_types::unmap::Keep;
@@ -115,6 +116,8 @@ const PAGE_BYTES: usize = PageSize::Kb4.bytes();
 /// Пакет анонимной памяти (страниц): столько кадров `MEM_ANON` берёт и
 /// `MEM_UNMAP` возвращает за один заход под локом ячейки (2 МиБ).
 pub(crate) const ANON_BATCH: usize = 512;
+/// Pages zeroed or copied between two openings for interrupts.
+pub(crate) const BREATH_PAGES: usize = 64;
 
 /// The span of a large leaf the arch pager may use (x86: 2 MiB); the
 /// batches of [`Syscall::unmap_range`] align to it.
@@ -471,6 +474,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
             .spaces
             .owner_of(space_obj)
             .ok_or(SysError::BadCapHandle(args[2]))?;
+        if !self.unmap.may_map(space_obj) {
+            return Err(SysError::Map(MapError::OutOfMemory));
+        }
         // Переполнение дало бы короткое отображение вместо ошибки.
         let len = pages
             .checked_mul(PAGE_BYTES)
@@ -512,6 +518,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         &self,
         ctx: &SyscallCtx<'a>,
         args: &[usize; 6],
+        queue: &mut impl ReadyQueueOps,
     ) -> Result<usize, SysError> {
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let space_obj =
@@ -520,7 +527,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             .spaces
             .owner_of(space_obj)
             .ok_or(SysError::BadCapHandle(args[0]))?;
-        self.unmap_range(owner, space_obj, args[2], args[3])?;
+        self.unmap_range(owner, space_obj, args[2], args[3], queue)?;
         Ok(0)
     }
 
@@ -544,6 +551,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         space_obj: usize,
         va: usize,
         len: usize,
+        queue: &mut impl ReadyQueueOps,
     ) -> Result<(), SysError> {
         if len == 0 || len % PAGE_BYTES != 0 || va % PAGE_BYTES != 0 {
             return Err(SysError::Map(MapError::InvalidLength));
@@ -572,6 +580,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
             let n = if cut > at { cut.min(end) - at } else { (end - at).min(batch_bytes) };
             let orphans = {
                 let _space = OBJECT_LOCKS.lock(space_obj);
+                if !self.unmap.may_unmap(space_obj, at, n) {
+                    return Err(SysError::Map(MapError::OutOfMemory));
+                }
                 self.procs.with_process(owner, |p| {
                     p.unmap_user_collect(VirtualAddress::new(at), n, &mut freed)
                 })??;
@@ -586,6 +597,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
             }
             freed.clear();
             at += n;
+            if at < end {
+                queue.breathe();
+            }
         }
         Ok(())
     }
@@ -646,7 +660,12 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// order 0 из аллокатора (обнулены), отображение под локом ячейки
     /// владельца AS. Отказ пакета — его кадры и заряды назад, уже
     /// отображённые пакеты снимаются ([`Self::unmap_range`]).
-    pub fn mem_anon(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
+    pub fn mem_anon(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        args: &[usize; 6],
+        queue: &mut impl ReadyQueueOps,
+    ) -> Result<usize, SysError> {
         let (pool_kind, space_kind, rest) = split_kinds(args[1])?;
         if rest != 0 {
             return Err(SysError::BadArgument);
@@ -669,13 +688,16 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let mut done = 0;
         while done < pages {
             let n = (pages - done).min(ANON_BATCH);
-            if let Err(e) = self.anon_batch(owner, va + done * PAGE_BYTES, n, rights, who) {
+            if let Err(e) = self.anon_batch(owner, va + done * PAGE_BYTES, n, rights, who, queue) {
                 if done > 0 {
-                    let _ = self.unmap_range(owner, space_obj, va, done * PAGE_BYTES);
+                    let _ = self.unmap_range(owner, space_obj, va, done * PAGE_BYTES, queue);
                 }
                 return Err(e);
             }
             done += n;
+            if done < pages {
+                queue.breathe();
+            }
         }
         Ok(0)
     }
@@ -709,7 +731,12 @@ impl<'a, A: Arch> Syscall<'a, A> {
 
     /// Retire the reservation before detaching pages. Its addresses stay
     /// occupied until every batch has been detached and flushed.
-    pub fn mem_unreserve(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
+    pub fn mem_unreserve(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        args: &[usize; 6],
+        queue: &mut impl ReadyQueueOps,
+    ) -> Result<usize, SysError> {
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let (va, len) = (args[2], args[3]);
         page_count(va, len)?;
@@ -735,6 +762,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 })?? {
                     self.release_anon(&freed, crate::flush_barrier());
                     freed.clear();
+                    queue.breathe();
                 }
             }
             Ok(())
@@ -832,6 +860,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         n: usize,
         rights: Rights,
         who: system_types::anon::AnonOwner,
+        queue: &mut impl ReadyQueueOps,
     ) -> Result<(), SysError> {
         self.pools.charge_pages(who.pool, n).map_err(SysError::Pool)?;
         if let (Some(g), Some(table)) = (who.group, self.groups)
@@ -842,7 +871,6 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
         let undo = |phys: &[PhysicalAddress]| {
             for p in phys {
-                // Свежие кадры: нигде не отображались, scrub не нужен.
                 let _ = self.pages.free_range(*p, 0);
             }
             self.pools.refund_pages(who.pool, n);
@@ -855,7 +883,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
             undo(&[]);
             return Err(SysError::Map(MapError::OutOfMemory));
         }
-        for _ in 0..n {
+        for i in 1..=n {
+            // Zeroing takes most of the call; nothing is locked yet.
+            if i % BREATH_PAGES == 0 {
+                queue.breathe();
+            }
             match self.pages.alloc_range(0) {
                 Ok(p) => phys.push(p),
                 Err(e) => {
@@ -1936,6 +1968,40 @@ mod tests {
         assert!(st.entries.iter().all(|e| !e.3.allows_exec()));
     }
 
+    /// Long calls open for interrupts, and hold nothing meanwhile that an
+    /// interrupt or another CPU could want.
+    #[test]
+    fn long_memory_calls_breathe_without_locks() {
+        struct Breaths<'a>(&'a Ctx, usize);
+        impl ReadyQueueOps for Breaths<'_> {
+            fn enqueue_wake(
+                &mut self,
+                _reg: &task_manager::registry::TaskRegistry<impl Arch>,
+                _cpu: system_types::traits::irq::CpuId,
+                _id: system_types::task::TaskId,
+            ) -> Result<(), task_manager::ready_queue::EnqueueError> {
+                unreachable!()
+            }
+            fn breathe(&mut self) {
+                self.1 += 1;
+                self.0.env.procs.with_process(self.0.pid, |_| ()).unwrap();
+                drop(OBJECT_LOCKS.lock(as_object_of(self.0, self.0.aspace)));
+            }
+        }
+        let c = setup();
+        let pages = ANON_BATCH * 2 + 7;
+        let (_, pool) = new_pool(&c, pages + 16);
+        let kinds = abi::CAP_KIND_OWNED | (abi::CAP_KIND_OWNED << 8);
+        let (sc, ctx) = (c.env.syscall(), c.env.ctx(c.task, c.pid));
+        let mut queue = Breaths(&c, 0);
+        sc.mem_anon(&ctx, &[pool, kinds, c.aspace, VA, pages * PAGE, rw()], &mut queue).unwrap();
+        assert!(queue.1 >= pages / BREATH_PAGES);
+        queue.1 = 0;
+        sc.mem_unmap(&ctx, &[c.aspace, abi::CAP_KIND_OWNED, VA, pages * PAGE, 0, 0], &mut queue).unwrap();
+        assert!(queue.1 >= 2);
+        assert_eq!(anon_bytes(&c, c.pid), 0);
+    }
+
     #[test]
     fn mem_unmap_returns_anonymous_pages_piece_by_piece() {
         let c = setup();
@@ -2504,7 +2570,6 @@ mod tests {
         );
         let st = c.env.pages_state.lock();
         assert_eq!(st.free_calls, 1);
-        assert_eq!(st.scrub_calls, 1, "CWE-226: кадры очищены до возврата в пул");
         assert!(st.live.is_empty());
     }
 
@@ -2543,7 +2608,6 @@ mod tests {
         assert_eq!(ok(&c, abi::SYS_CAP_DESTROY_OWNED, [frame, 0, 0, 0, 0, 0]), 0);
         let st = c.env.pages_state.lock();
         assert_eq!(st.free_calls, 0, "чужая память в пул не возвращается");
-        assert_eq!(st.scrub_calls, 0);
         assert_eq!(
             c.env.frames.phys_pages(obj).map(|(_, p)| p),
             Some(3),
@@ -2677,7 +2741,7 @@ mod tests {
                     for _ in 0..200 {
                         sc.mem_map(&ctx, &[frame, abi::CAP_KIND_OWNED, c.aspace, abi::CAP_KIND_OWNED, va, rw()])
                             .unwrap();
-                        sc.mem_unmap(&ctx, &[c.aspace, abi::CAP_KIND_OWNED, va, len_of(0), 0, 0]).unwrap();
+                        sc.mem_unmap(&ctx, &[c.aspace, abi::CAP_KIND_OWNED, va, len_of(0), 0, 0], &mut crate::mock::NoQueue).unwrap();
                     }
                 });
             }
