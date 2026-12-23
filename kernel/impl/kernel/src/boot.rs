@@ -598,15 +598,17 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         hhdm_view,
         ecam,
         apic_ids,
+        regions,
+        bi.ioapic_phys,
     ) {
-        Ok((state, desc)) => {
+        Ok((state, desc, remap)) => {
+            if let Some(remap) = remap {
+                LINE_REMAP.call_once(|| remap);
+            }
             // Точка трассировки DMA-сисколлов: serial-смоук (диагностика
             // полевых испытаний IOMMU; убирается со стабильным IRQ-путём).
             system_impl::TRACE.call_once(|| |what: &str| {
                 trace(&alloc::format!("dma: {what}"));
-            });
-            arch_x86::iommu::set_trace_sink(|what: &str| {
-                trace(&alloc::format!("vtd: {what}"));
             });
             DMA.call_once(|| state);
             let msg = alloc::format!("nomad kernel: iommu ok: {desc}");
@@ -880,7 +882,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     LAPIC_MMIO.store(bi.lapic_mmio, Ordering::Release);
     // IO-APIC: линии маскируются (program зова bind-путь юзера).
     if bi.ioapic_phys != 0 {
-        arch_x86::ioapic::init(bi.ioapic_phys, hhdm_view);
+        arch_x86::ioapic::init(bi.ioapic_phys, hhdm_view, LINE_REMAP.get().copied(), apic_id_of(CPU0))
+            .expect("IO-APIC");
     }
     // Калибровка таймера LAPIC по TSC (boot-задержка ~10мс).
     let tsc_hz = arch_x86::apic::TSC_HZ.load(Ordering::Acquire);
@@ -1007,37 +1010,12 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         // it. The vector is the line's own (`gsi_vector`).
         {
             let ioapic = arch_x86::ioapic::ioapic();
-            for line in 0..ioapic.lines().min(arch_x86::irq::MAX_GSI) {
-                if line == HPET_LEGACY_GSI && bi.hpet_phys != 0 {
-                    continue;
-                }
-                ioapic
-                    .program(
-                        line,
-                        arch_x86::irq::gsi_vector(line),
-                        apic_id_of(CPU0),
-                        TriggerMode::Edge,
-                        Polarity::ActiveHigh,
-                    )
-                    .expect("program GSI");
-                let _ = arch_x86::irq::bind_gsi(line, alloc::boxed::Box::new(IrqNotify));
+            for line in 0..ioapic.lines() {
+                arch_x86::irq::bind_gsi(line, alloc::boxed::Box::new(IrqNotify)).expect("bind GSI");
             }
-        }
-        if bi.hpet_phys != 0 {
-            let ioapic = arch_x86::ioapic::ioapic();
-            let line = HPET_LEGACY_GSI;
-            ioapic
-                .program(
-                    line,
-                    arch_x86::irq::gsi_vector(line),
-                    apic_id_of(CPU0),
-                    TriggerMode::Edge,
-                    Polarity::ActiveHigh,
-                )
-                .expect("program HPET GSI");
-            arch_x86::irq::bind_gsi(line, alloc::boxed::Box::new(IrqNotify))
-                .expect("bind HPET GSI");
-            ioapic.unmask(IrqId::new(line)).expect("unmask HPET GSI");
+            if bi.hpet_phys != 0 {
+                ioapic.unmask(IrqId::new(HPET_LEGACY_GSI)).expect("unmask HPET GSI");
+            }
         }
     }
 
@@ -1668,8 +1646,11 @@ impl IrqController for RoutedIntc {
         arch_x86::ioapic::ioapic().set_trigger(irq, mode, polarity)
     }
     fn route(&self, irq: IrqId, cpu: CpuId) -> Result<(), IrqError> {
-        let apic = apic_id_of(cpu);
-        arch_x86::ioapic::ioapic().route(irq, apic)
+        // A CPU that is not there would lose the interrupts silently.
+        if cpu.as_u32() as usize >= CPU_COUNT.load(Ordering::Acquire) {
+            return Err(IrqError::NotRunning);
+        }
+        arch_x86::ioapic::ioapic().route(irq, apic_id_of(cpu))
     }
     fn mask(&self, irq: IrqId) -> Result<(), IrqError> {
         arch_x86::ioapic::ioapic().mask(irq)
@@ -1684,6 +1665,9 @@ impl IrqController for RoutedIntc {
         arch_x86::ioapic::ioapic().pending(irq)
     }
 }
+
+/// Who remaps the IO-APIC's lines (VT-d); without one they name their CPU.
+static LINE_REMAP: Once<&'static dyn arch_x86::ioapic::LineRemap> = Once::new();
 
 /// Шов `IRQ_AFFINITY` для GSI: поднимается при живом IO-APIC (boot).
 pub static IRQ_ROUTER: Once<&'static dyn IrqController> = Once::new();

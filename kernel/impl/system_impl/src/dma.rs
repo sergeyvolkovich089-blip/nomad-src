@@ -1195,7 +1195,6 @@ mod tests {
                 .find(|(i, ..)| *i == iova.as_usize() as u64)
                 .map(|(_, _, p, f)| (PhysicalAddress::new(*p as usize), *f))
         }
-        fn flush(&mut self, _iova: DmaAddress, _len: usize) {}
     }
 
     /// Мок-бэкенд: домены-счётчики + окно IOVA.

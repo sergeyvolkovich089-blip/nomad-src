@@ -182,8 +182,8 @@ impl QiCc {
 
 /// IOTLB invalidate descriptor (128-bit, section 6.5.2.3).
 ///
-/// Word 0: type, `G` (5:4), `DID` (31:16). Word 1: address (63:12),
-/// address mask `AM` (5:0).
+/// Word 0: type, `G` (5:4), `DW` (6), `DR` (7), `DID` (31:16). Word 1:
+/// address (63:12), address mask `AM` (5:0).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct QiIotlb {
     /// Invalidation granularity.
@@ -194,6 +194,11 @@ pub struct QiIotlb {
     pub addr: u64,
     /// Address mask: invalidate `2^AM` pages starting at `addr`.
     pub am: u8,
+    /// Complete only after the DMA reads that already passed translation
+    /// (`DR`; reserved unless `CAP.DRD`).
+    pub drain_reads: bool,
+    /// The same for DMA writes (`DW`; reserved unless `CAP.DWD`).
+    pub drain_writes: bool,
 }
 
 impl QiIotlb {
@@ -205,7 +210,17 @@ impl QiIotlb {
             did,
             addr,
             am,
+            drain_reads: false,
+            drain_writes: false,
         }
+    }
+
+    /// Set the drain bits: pass what the unit's `CAP` allows.
+    #[must_use]
+    pub const fn draining(mut self, reads: bool, writes: bool) -> Self {
+        self.drain_reads = reads;
+        self.drain_writes = writes;
+        self
     }
 
     /// Decode from descriptor words.
@@ -216,6 +231,8 @@ impl QiIotlb {
             did: extract_bits(w0, 31, 16) as u16,
             addr: w1 & !0xfff,
             am: extract_bits(w1, 5, 0) as u8,
+            drain_reads: extract_bits(w0, 7, 7) != 0,
+            drain_writes: extract_bits(w0, 6, 6) != 0,
         }
     }
 
@@ -224,6 +241,8 @@ impl QiIotlb {
     pub const fn to_words(&self) -> [u64; 2] {
         let w0 = type_bits(QiType::IOTLB.0)
             | (((self.granularity.bits()) as u64) << 4)
+            | ((self.drain_writes as u64) << 6)
+            | ((self.drain_reads as u64) << 7)
             | (((self.did) as u64) << 16);
         let w1 = (self.addr & !0xfff) | (self.am & 0x3f) as u64;
         [w0, w1]
@@ -276,8 +295,8 @@ impl QiDevTlb {
 
 /// Interrupt entry cache invalidate descriptor (128-bit, section 6.5.2.8).
 ///
-/// Word 0: type, `G` (bit 4), index mask `IM` (31:27), start index `IIDX`
-/// (47:32).
+/// Word 0: type, `G` (bit 4: 0 — global, 1 — index-selective), index mask
+/// `IM` (31:27), start index `IIDX` (47:32).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct QiIec {
     /// Global invalidation when set; otherwise index-selective.
@@ -303,7 +322,7 @@ impl QiIec {
     #[must_use]
     pub const fn from_words(w0: u64, _w1: u64) -> Self {
         QiIec {
-            global: extract_bits(w0, 4, 4) != 0,
+            global: extract_bits(w0, 4, 4) == 0,
             start_index: extract_bits(w0, 47, 32) as u16,
             index_mask: extract_bits(w0, 31, 27) as u8,
         }
@@ -313,7 +332,7 @@ impl QiIec {
     #[must_use]
     pub const fn to_words(&self) -> [u64; 2] {
         let w0 = type_bits(QiType::INTERRUPT_ENTRY_CACHE.0)
-            | (((self.global as u8) as u64) << 4)
+            | (((!self.global) as u64) << 4)
             | (((self.index_mask & 0x1f) as u64) << 27)
             | (((self.start_index) as u64) << 32);
         [w0, 0]
@@ -739,6 +758,27 @@ mod tests {
         assert_eq!((w0 >> 16) & 0xffff, 9);
         assert_eq!(w1 & !0xfff, 0xdead_beef_f000);
         assert_eq!(w1 & 0x3f, 4);
+        assert_eq!(extract_bits(w0, 7, 6), 0, "no draining unless asked");
+        // DW is bit 6, DR bit 7.
+        let [w0, w1] = d.draining(false, true).to_words();
+        assert_eq!(extract_bits(w0, 7, 6), 0b01);
+        assert_eq!(QiIotlb::from_words(w0, w1), d.draining(false, true));
+        assert_eq!(extract_bits(d.draining(true, false).to_words()[0], 7, 6), 0b10);
+    }
+
+    /// Bit 4 set selects one entry: with the meanings swapped a "global"
+    /// invalidation dropped entry 0 alone.
+    #[test]
+    fn iec_descriptor_layout() {
+        let [w0, w1] = QiIec::new(true, 0, 0).to_words();
+        assert_eq!((w0, w1), (0x4, 0), "global: the type alone");
+        let one = QiIec::new(false, 0x1234, 3);
+        let [w0, w1] = one.to_words();
+        assert_eq!(QiType::from_word0(w0), QiType::INTERRUPT_ENTRY_CACHE);
+        assert_eq!(extract_bits(w0, 4, 4), 1);
+        assert_eq!(extract_bits(w0, 47, 32), 0x1234);
+        assert_eq!(extract_bits(w0, 31, 27), 3);
+        assert_eq!(QiIec::from_words(w0, w1), one);
     }
 
     #[test]

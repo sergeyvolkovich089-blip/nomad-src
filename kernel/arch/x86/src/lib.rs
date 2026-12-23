@@ -55,6 +55,7 @@ pub mod context;
 pub mod amd_iommu;
 pub mod apic;
 pub mod debug;
+pub mod dmar;
 pub mod fpu;
 pub mod gdt;
 pub mod harden;
@@ -78,6 +79,8 @@ pub mod vm;
 
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod vtd_model;
 
 pub use context::Context;
 pub use debug::{PanicSink, SERIAL, SerialSink};

@@ -103,11 +103,6 @@ pub trait IommuDomain {
 
     /// Трансляция шинного адреса (диагностика, проверка прав).
     fn translate(&self, iova: DmaAddress) -> Option<(PhysicalAddress, DmaFlags)>;
-
-    /// Инвалидировать кэш трансляции (IOTLB) для диапазона.
-    ///
-    /// Вызывается после `unmap` — по аналогии с `VirtualMemory::flush`.
-    fn flush(&mut self, iova: DmaAddress, len: usize);
 }
 
 /// Корневой интерфейс IOMMU системы (VT-d, AMD-Vi, SMMU): создание
@@ -119,8 +114,10 @@ pub trait IommuBackend: Send + Sync {
     /// Находится ли устройство за этим IOMMU.
     fn manages(&self, dev: DeviceId) -> bool;
 
-    /// Создать пустой домен трансляции для устройства `dev`: таблицы и
-    /// идентификатор домена принадлежат блоку IOMMU, за которым оно стоит.
+    /// Создать домен трансляции для устройства `dev`: таблицы и
+    /// идентификатор домена принадлежат блоку IOMMU, за которым оно
+    /// стоит. В нём есть только память, которую прошивка закрепила за
+    /// устройством ([`Self::reserved`]), по её же адресам.
     fn new_domain(&self, dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError>;
 
     /// Take back a domain no device is attached to and whose cached
@@ -148,11 +145,15 @@ pub trait IommuBackend: Send + Sync {
         (DmaAddress::new(0x1000), (1 << 47) - 0x1000)
     }
 
-    /// Bus addresses this IOMMU does not translate: `(base, length)`.
-    /// DMA to them never reaches a domain's tables (on x86 a write to
-    /// `0xFEEx_xxxx` is an interrupt message), so no mapping may be
-    /// given such an address.
-    fn untranslated(&self) -> &'static [(u64, u64)] {
-        &[]
+    /// Bus addresses no mapping for the device may be given, `(base,
+    /// length)` each: those the IOMMU does not translate (on x86 a write
+    /// to `0xFEEx_xxxx` is an interrupt message) and the memory the
+    /// firmware reserved for the device. They may overlap.
+    fn reserved(
+        &self,
+        _dev: DeviceId,
+        _each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
+    ) -> Result<(), IommuError> {
+        Ok(())
     }
 }

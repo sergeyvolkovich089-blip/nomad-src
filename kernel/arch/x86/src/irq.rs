@@ -196,7 +196,7 @@ pub fn handle_gsi(vector: u8) {
 /// возможного свитча (не-EOI'нутый вектор глушит LAPIC: доставка
 /// перевззвода не произойдёт) и ДО возврата (прозрачный путь юзера).
 pub fn handle_timer(frame: &mut PreemptFrame) {
-    crate::amd_iommu::poll_events();
+    crate::iommu_tables::poll_faults();
     let f = dispatch().lock().timer.clone();
     if let Some(f) = f {
         f(frame);

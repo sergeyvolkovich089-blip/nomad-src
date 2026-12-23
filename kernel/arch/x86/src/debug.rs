@@ -30,6 +30,10 @@ const TX_TRIES: u32 = 2_000;
 impl Pio {
     /// None — порта нет (нет ответа scratch-регистра).
     fn probe() -> Option<Pio> {
+        // The host tests may not touch ports.
+        if cfg!(test) {
+            return None;
+        }
         let io = &crate::ioport::PORT_IO;
         for pattern in [0x5A, 0xA5] {
             io.out8(COM1 + 7, pattern);

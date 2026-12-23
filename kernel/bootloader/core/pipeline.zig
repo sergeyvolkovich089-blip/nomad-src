@@ -107,7 +107,8 @@ const Pipeline = struct {
     module_segs: [Limits.MODULES][16]bootinfo.SegmentInfo = undefined,
     module_lsegs: [Limits.MODULES][16]paging.LoadSeg = undefined,
     modules_meta: [Limits.MODULES]bootinfo.ModuleInfo = undefined,
-    ram_spans: [Limits.FW_REGIONS]frames.Span = undefined,
+    /// Карта памяти, регистры IOMMU, LAPIC, IO-APIC, HPET, фреймбуфер.
+    ram_spans: [Limits.FW_REGIONS + acpi.MAX_IOMMU + 4]frames.Span = undefined,
     owned: [Limits.LOADER_SPANS]frames.Span = undefined,
     ap_ids: [Limits.CPUS]u64 = undefined,
     ap_stacks: [Limits.CPUS]u64 = undefined,

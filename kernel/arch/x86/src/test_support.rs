@@ -140,6 +140,49 @@ pub fn arena_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// ---------- The arena as a device sees it ----------
+//
+// A unit that does not snoop the CPU's caches reads what was last
+// written back, and from a page nobody wrote back — what was there
+// before: anything. The models of such units read this copy.
+
+struct Memory {
+    bytes: std::vec::Vec<u8>,
+    /// Lines ever written back.
+    known: std::vec::Vec<bool>,
+}
+
+static MEMORY: std::sync::LazyLock<std::sync::Mutex<Memory>> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(Memory { bytes: vec![0; ARENA_SIZE], known: vec![false; ARENA_SIZE / 64] })
+});
+
+/// The kernel wrote the lines of `[p, p + len)` back.
+pub fn written_back(p: *const u8, len: usize) {
+    let base = crate::state::hhdm().base();
+    let start = (p as usize & !63).wrapping_sub(base);
+    let end = (p as usize + len).next_multiple_of(64).wrapping_sub(base);
+    if end > ARENA_SIZE || start >= end {
+        return;
+    }
+    let mut memory = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    for at in (start..end).step_by(8) {
+        // SAFETY: inside the arena, aligned.
+        let word = unsafe { core::ptr::read_volatile((base + at) as *const u64) };
+        memory.bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        memory.known[at / 64] = true;
+    }
+}
+
+/// A word of memory past the CPU's caches.
+pub fn memory64(phys: u64) -> u64 {
+    let at = phys as usize;
+    let memory = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if !memory.known[at / 64] {
+        return 0xBAD0_BAD0_BAD0_BAD1;
+    }
+    u64::from_le_bytes(memory.bytes[at..at + 8].try_into().unwrap())
+}
+
 /// Дискретные диапазоны VA для параллельных тестов: тест n владеет
 /// [n * GAP, (n+1) * GAP).
 pub const VA_GAP: usize = 1 << 24; // 16 МиБ на тест

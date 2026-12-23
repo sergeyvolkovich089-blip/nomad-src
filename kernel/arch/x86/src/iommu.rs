@@ -1,37 +1,30 @@
-//! Драйвер Intel VT-d поверх крейта `intel-iommu` (форматы + регистры).
+//! Intel VT-d over the `intel-iommu` crate.
 //!
-//! Крейт-библиотека сознательно не делает ни аллокаций, ни MMIO: она
-//! даёт `#[repr(C)]`-оверлеи (RootEntry/ContextEntry/Irte), декодеры
-//! CAP/ECAP и билдеры слов RTADDR/IQA/IRTA/GCMD/QI. Этот модуль —
-//! «движок»: аллокация таблиц из кадров ядра, программирование
-//! регистров через MMIO, queued invalidation, привязка устройств,
-//! interrupt remapping.
+//! The crate has the formats: table entries, capability decoders, command
+//! words. It neither allocates nor touches registers. This module is the
+//! engine: the tables, the registers, the invalidation queue, devices and
+//! domains, interrupt remapping.
 //!
-//! # Модель (решения под QEMU `intel-iommu`, revision 2)
+//! # Model
 //!
-//! * Один [`VtdUnit`] на DRHD; legacy root/context (не scalable):
-//!   QEMU эмулирует legacy-формат. Root-таблица 4К = 256 записей на
-//!   шины; context-таблица 4К = 256 записей на devfn.
-//! * Домен = second-stage (EPT-подобная) страница + DID. Устройство
-//!   привязывается context entry с TT = second-stage-only и AW = 48.
-//! * QI-очередь 256 дескрипторов; каждая инвалидация завершается
-//!   wait-дескриптором с поллингом IQH.
-//! * IR-таблица 2^S+1 записей (S=13 → 16К) по 16Б; записи remapped-
-//!   формата, source validation = validate SID.
-//! * Включение: SRTP → QIE → SIRTP → IRE → TE (IRE до TE: иначе
-//!   MSI-сообщения ранних устройств уходят в compatibility-режим).
+//! * One [`VtdUnit`] per DRHD of the DMAR. A desktop board has at least
+//!   two, the integrated graphics' own and one for the rest. A device's
+//!   context entry, the id of its domain and its interrupts live in the
+//!   unit that serves it ([`crate::dmar`]).
+//! * Legacy root and context tables. A domain is a tree of second-stage
+//!   tables, four levels or three, whatever its unit walks.
+//! * A device without a driver reaches nothing but what the firmware
+//!   reserved for it (RMRR). Those regions are mapped before translation
+//!   goes on, and the device returns to them at detach.
+//! * Interrupts pass only through remapping entries, the IO-APIC's lines
+//!   too: a unit that remaps refuses the ordinary format (QEMU lets it
+//!   through). An entry's index is the number of its line.
+//! * A unit that does not snoop the CPU's caches (`ECAP.C` = 0: every
+//!   desktop chip) reads its tables from memory: each change of a table
+//!   is written back before the unit is told of it.
 //!
-//! # Потоки
-//!
-//! Драйвер инициализируется boot-цепочкой до старта root-задачи, все
-//! дальнейшие вызовы идут из сисколлов. Конкуренция юнитов защищена
-//! [`ksync::Mutex`] на уровне владельца ([`Vtd`]); сам домен —
-//! однозадачный ресурс драйвера юзерспейса.
-//!
-//! # MMIO
-//!
-//! Регистры юнита — HHDM-отображение физадреса из DRHD: ядро мапит
-//! всю физпамять прямой половиной, отдельных регионов не нужно.
+//! Everything is under one lock ([`Vtd`]): system calls take it, the
+//! timer only tries to.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -42,23 +35,28 @@ use core::ptr;
 
 use intel_iommu::context::{AddrWidth, ContextEntry, RootEntry, TransType};
 use intel_iommu::dmar::DmarTable;
+use intel_iommu::fault::FaultRecord;
 use intel_iommu::irte::{DeliveryMode, Irte, SourceQualifier, SourceValidationType};
 use intel_iommu::qi::{Granularity, QiCc, QiDesc, QiIec, QiIotlb, QiWait};
-use intel_iommu::regs::{self, Cap, Ecap, Gcmd, Gsts};
+use intel_iommu::regs::{self, Cap, Ecap, Gcmd, Gsts, Iqa, Irta};
 
-use system_types::traits::iommu::{
-    DeviceId, DmaAddress, DmaFlags, IommuBackend, IommuDomain, IommuError,
-};
-use system_types::traits::irq::{CpuId, IrqId, MSI_IRQ_COUNT};
+use system_types::traits::iommu::{DeviceId, DmaAddress, IommuBackend, IommuDomain, IommuError};
+use system_types::traits::irq::{CpuId, IrqError, IrqId, MSI_IRQ_BASE, MSI_IRQ_COUNT};
 use system_types::traits::msix::{MsiController, MsiError, MsiMessage};
-use system_types::traits::vm::{MapError, PageSize, PhysicalAddress, SystemPageAllocator};
+use system_types::traits::vm::{MapError, SystemPageAllocator};
 
-use crate::iommu_tables::{DomainIds, ENTRY_ADDR, HwPages, free_tree};
+use crate::debug;
+use crate::dmar::{BridgeBuses, Topology, reserved_regions};
+use crate::ioapic::LineRemap;
+use crate::iommu_tables::{
+    DomainIds, DomainTables, ENTRY_ADDR, FaultLog, FirmwareRegion, Format, HwPages, MSI_WINDOW, free_tree,
+    of_set, reserved, runs_by_regions, with_regions, write_back,
+};
 use crate::state::HhdmView;
 
 // ---------- MMIO ----------
 
-/// MMIO-окно юнита: HHDM-базис + физадрес регистра.
+/// Registers through the direct map.
 #[derive(Clone, Copy)]
 pub struct Mmio {
     hhdm_base: usize,
@@ -70,55 +68,70 @@ impl Mmio {
     }
 
     /// # Safety
-    /// `phys + off` обязан попадать в MMIO-блок живого юнита VT-d.
+    /// `phys + off` is a register of a live device in the direct map.
     pub unsafe fn read32(&self, phys: u64, off: u64) -> u32 {
+        #[cfg(test)]
+        if let Some(device) = crate::vtd_model::at(phys) {
+            return device.read32(off);
+        }
         unsafe { ptr::read_volatile((self.hhdm_base + phys as usize + off as usize) as *const u32) }
     }
 
     /// # Safety
-    /// Как [`Mmio::read32`].
+    /// As [`Mmio::read32`].
     pub unsafe fn read64(&self, phys: u64, off: u64) -> u64 {
+        #[cfg(test)]
+        if let Some(device) = crate::vtd_model::at(phys) {
+            return device.read64(off);
+        }
         unsafe { ptr::read_volatile((self.hhdm_base + phys as usize + off as usize) as *const u64) }
     }
 
     /// # Safety
-    /// Как [`Mmio::read32`].
+    /// As [`Mmio::read32`].
     pub unsafe fn write32(&self, phys: u64, off: u64, v: u32) {
+        #[cfg(test)]
+        if let Some(device) = crate::vtd_model::at(phys) {
+            return device.write32(off, v);
+        }
         unsafe { ptr::write_volatile((self.hhdm_base + phys as usize + off as usize) as *mut u32, v) }
     }
 
     /// # Safety
-    /// Как [`Mmio::read32`].
+    /// As [`Mmio::read32`].
     pub unsafe fn write64(&self, phys: u64, off: u64, v: u64) {
+        #[cfg(test)]
+        if let Some(device) = crate::vtd_model::at(phys) {
+            return device.write64(off, v);
+        }
         unsafe { ptr::write_volatile((self.hhdm_base + phys as usize + off as usize) as *mut u64, v) }
     }
 }
 
-// ---------- Ошибки ----------
+// ---------- Errors ----------
 
-/// Отказ инициализации/работы VT-d.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VtdError {
-    /// Требуемой возможности нет: QI, 4-уровневые SS-таблицы, IR.
-    UnsupportedHw,
-    /// Аллокатор кадров отказал.
+    /// The unit cannot do something the kernel relies on.
+    Unsupported(&'static str),
+    /// No frames for a table, or no domain ids left.
     OutOfMemory,
-    /// GCMD-хендшейк не завершился (регистр не установил бит).
+    /// The unit did not confirm a command in time.
     Timeout,
-    /// Битый DMAR: нулевой базовый адрес DRHD.
+    /// A unit without a register address.
     BadDmar,
-    /// DRHD нет — платформа без VT-d.
+    /// No unit is there.
     NotPresent,
 }
 
 impl fmt::Display for VtdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedHw => write!(f, "неподдержанное железо VT-d"),
-            Self::OutOfMemory => write!(f, "отказ аллокатора кадров"),
-            Self::Timeout => write!(f, "таймаут GCMD-хендшейка"),
-            Self::BadDmar => write!(f, "битый DMAR"),
-            Self::NotPresent => write!(f, "VT-d юнитов нет"),
+            Self::Unsupported(what) => write!(f, "a unit lacks {what}"),
+            Self::OutOfMemory => write!(f, "out of memory"),
+            Self::Timeout => write!(f, "a unit does not answer"),
+            Self::BadDmar => write!(f, "DMAR: a unit without registers"),
+            Self::NotPresent => write!(f, "no unit"),
         }
     }
 }
@@ -134,84 +147,176 @@ impl From<VtdError> for IommuError {
         match e {
             VtdError::OutOfMemory => IommuError::OutOfMemory,
             VtdError::Timeout => IommuError::NotFlushed,
+            VtdError::NotPresent => IommuError::NotBehind,
             _ => IommuError::NotSupported,
         }
     }
 }
 
-// ---------- Таблицы ----------
+// ---------- Sizes ----------
 
-/// QI-очередь: IQA считает байты как 2^(QS+12) — QS=0 даёт 4КБ =
-/// 256 дескрипторов по 16Б (смоук 2026-11-29: QS=8 описывал 1МБ,
-/// которых мы не выделяли).
-const QI_ORDER: u16 = 0;
-/// IR-таблица: 2^(13+1) = 16К записей по 16Б = 256К.
-const IR_ORDER: u8 = 13;
-/// DID 0 зарезервирован («не привязан»); счёт с 1.
-const DID_NONE: u16 = 0;
+/// The invalidation queue: one page of 16-byte descriptors.
+const QUEUE_BYTES: usize = 4096;
+/// The remapping table: 2^(7+1) = 256 entries, one page.
+const IR_ORDER: u8 = 7;
+/// Lines with an entry: the IO-APIC's below `MSI_IRQ_BASE`, then the MSI
+/// domain.
+const LINES: usize = (MSI_IRQ_BASE + MSI_IRQ_COUNT) as usize;
+const _: () = assert!(LINES <= 1 << (IR_ORDER + 1));
 
-// ---------- Юнит ----------
+/// Polls of a register or of the status word before a unit counts as
+/// dead: tens of milliseconds.
+const POLLS: u32 = 1_000_000;
 
-// Сырые указатели (таблицы, статус-слово) трогает только владелец под
-// локом `Vtd::units` — Send/Sync ручные.
-unsafe impl Send for VtdUnit {}
-unsafe impl Sync for VtdUnit {}
+/// PMEN: the firmware's protected regions are on, and still active.
+const PMEN_EPM: u32 = 1 << 31;
+const PMEN_PRS: u32 = 1;
 
-/// Один юнит VT-d (DRHD): MMIO-регистры + root/QI/IR-таблицы.
-pub struct VtdUnit {
-    /// Физадрес MMIO-блока регистров.
-    pub reg_base: u64,
-    /// Номер PCIe-сегмента.
-    pub segment: u16,
+/// FSTS: a record is lost, a record is there, the queue has stopped.
+const FSTS_PFO: u32 = 1 << 0;
+const FSTS_PPF: u32 = 1 << 1;
+const FSTS_IQE: u32 = 1 << 4;
+
+/// Second-stage tables: read (bit 0) and write (1), either makes an entry
+/// present.
+pub(crate) const TABLES: Format = Format { present: 0b11, read: 1, write: 2, leaf: 0, link: 0b11, level_at: None };
+/// A leaf that has DMA snoop the CPU's caches even if the device marks it
+/// "no snoop". Reserved unless `ECAP.SC`.
+const LEAF_SNOOP: u64 = 1 << 11;
+
+// ---------- Unit ----------
+
+/// A domain of the firmware's regions: devices `first..=last` are in it
+/// whenever no driver has them.
+struct Reserved {
+    first: u16,
+    last: u16,
+    /// Which regions (`runs_by_regions`).
+    set: u64,
+    root: u64,
+    did: u16,
+}
+
+/// One remapping unit: its registers and the tables only it reads.
+struct VtdUnit {
+    reg_base: u64,
+    segment: u16,
     mmio: Mmio,
-    /// Root table (256 шин).
-    root: HwPages,
-    /// QI-очередь.
-    qi: HwPages,
-    /// IR-таблица.
-    ir: HwPages,
-    /// IR-таблица в режиме x2APIC (EIME): адресат IRTE — 32 бита.
+    cap: Cap,
+    ecap: Ecap,
+    /// Tables on the way from a domain's root to a page: 4 or 3.
+    levels: u8,
+    /// Interrupt destinations are 32-bit x2APIC IDs.
     eime: bool,
-    /// Индекс следующего свободного QI-слота (по модулю очереди).
-    qi_tail: usize,
-    /// Число QI-записей (степень двойки).
-    qi_entries: usize,
-    /// Статус-слово wait-дескриптора: физадрес (для QEMU-записи).
-    status_word_phys: u64,
-    /// Статус-слово wait-дескриптора: HHDM-указатель (для поллинга).
-    status_word_ptr: *mut u32,
-    /// Число, которое запишет туда последний wait-дескриптор.
+    /// The functions of the unit that are on (enable bits of GCMD).
+    on: Gcmd,
+    root: HwPages,
+    queue: HwPages,
+    ir: HwPages,
+    /// The word a wait descriptor writes, at the start of a page.
+    status: HwPages,
+    /// Byte offset of the queue's next free descriptor.
+    tail: usize,
+    /// What the last wait descriptor writes there.
     wait_seq: u32,
-    /// Живые домены юнита и их DID.
     ids: DomainIds,
-    /// CAP (декодирован).
-    pub cap: Cap,
-    /// ECAP (декодирован).
-    pub ecap: Ecap,
-    /// Аллокатор таблиц доменов.
+    reserved: Vec<Reserved>,
+    /// The fault reported last and how often it came again.
+    last_fault: [u64; 2],
+    repeats: u32,
     alloc: &'static dyn SystemPageAllocator,
     hhdm: HhdmView,
 }
 
 impl VtdUnit {
-    /// Регистры юнита: читать/писать 32/64.
     fn r32(&self, off: u64) -> u32 {
+        // SAFETY: the unit's registers, `new`.
         unsafe { self.mmio.read32(self.reg_base, off) }
     }
     fn w32(&self, off: u64, v: u32) {
+        // SAFETY: as above.
         unsafe { self.mmio.write32(self.reg_base, off, v) }
     }
     fn r64(&self, off: u64) -> u64 {
+        // SAFETY: as above.
         unsafe { self.mmio.read64(self.reg_base, off) }
     }
     fn w64(&self, off: u64, v: u64) {
+        // SAFETY: as above.
         unsafe { self.mmio.write64(self.reg_base, off, v) }
     }
 
-    /// Ждать бит GSTS после команды GCMD (хендшейк; QEMU мгновенный).
-    fn wait_gsts(&self, bit: Gsts) -> Result<(), VtdError> {
-        for _ in 0..1_000_000u32 {
-            if Gsts::from_bits_truncate(self.r32(regs::GSTS)).contains(bit) {
+    /// Reads what the unit can do and makes its empty tables; nothing is
+    /// switched on. `None` — nobody answers at the address: firmwares
+    /// list the unit of a disabled graphics card too.
+    fn new(
+        reg_base: u64,
+        segment: u16,
+        alloc: &'static dyn SystemPageAllocator,
+        hhdm: HhdmView,
+    ) -> Result<Option<Self>, VtdError> {
+        if reg_base == 0 {
+            return Err(VtdError::BadDmar);
+        }
+        let mmio = Mmio::new(hhdm.base());
+        // SAFETY: the DMAR names a register block here; the loader put it
+        // into the direct map.
+        let (cap, ecap) = unsafe { (mmio.read64(reg_base, regs::CAP), mmio.read64(reg_base, regs::ECAP)) };
+        if cap == u64::MAX && ecap == u64::MAX {
+            return Ok(None);
+        }
+        let (cap, ecap) = (Cap::new(cap), Ecap::new(ecap));
+        if !ecap.queued_inval() {
+            return Err(VtdError::Unsupported("queued invalidation"));
+        }
+        if !ecap.intr_remap() {
+            return Err(VtdError::Unsupported("interrupt remapping"));
+        }
+        let levels = match cap.sagaw() {
+            s if s & 0b100 != 0 => 4,
+            s if s & 0b010 != 0 => 3,
+            _ => return Err(VtdError::Unsupported("tables of three or four levels")),
+        };
+        let page = || HwPages::alloc_zeroed(1, alloc, hhdm);
+        let unit = Self {
+            reg_base,
+            segment,
+            mmio,
+            cap,
+            ecap,
+            levels,
+            eime: false,
+            on: Gcmd::empty(),
+            root: page()?,
+            queue: page()?,
+            ir: page()?,
+            status: page()?,
+            tail: 0,
+            wait_seq: 0,
+            ids: DomainIds::new(cap.domain_ids()),
+            reserved: Vec::new(),
+            last_fault: [0; 2],
+            repeats: 0,
+            alloc,
+            hhdm,
+        };
+        unit.table_changed(unit.root.ptr, 4096);
+        unit.table_changed(unit.ir.ptr, 4096);
+        Ok(Some(unit))
+    }
+
+    /// The unit must see these bytes of its tables.
+    fn table_changed(&self, p: *const u8, len: usize) {
+        if !self.ecap.coherent() {
+            write_back(p, len);
+        }
+    }
+
+    /// Writes GCMD and waits until `status` reads as `want`.
+    fn command(&self, word: Gcmd, status: Gsts, want: bool) -> Result<(), VtdError> {
+        self.w32(regs::GCMD, word.bits());
+        for _ in 0..POLLS {
+            if Gsts::from_bits_truncate(self.r32(regs::GSTS)).contains(status) == want {
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -219,1114 +324,1074 @@ impl VtdUnit {
         Err(VtdError::Timeout)
     }
 
-    /// Инициализация юнита: таблицы -> SRTP -> QIE -> SIRTP -> IRE -> TE.
-    pub fn init(
-        reg_base: u64,
-        segment: u16,
-        alloc: &'static dyn SystemPageAllocator,
-        hhdm: HhdmView,
-        x2apic: bool,
-    ) -> Result<Self, VtdError> {
-        if reg_base == 0 {
-            return Err(VtdError::BadDmar);
-        }
-        let mmio = Mmio::new(hhdm.base());
-
-        // Возможности — до первой записи в регистры.
-        let cap = Cap::new(unsafe { mmio.read64(reg_base, regs::CAP) });
-        let ecap = Ecap::new(unsafe { mmio.read64(reg_base, regs::ECAP) });
-        if !ecap.queued_inval() {
-            return Err(VtdError::UnsupportedHw); // QI обязателен
-        }
-        if cap.sagaw() & (1 << 2) == 0 {
-            return Err(VtdError::UnsupportedHw); // 4-уровневые SS-таблицы
-        }
-        if !ecap.intr_remap() {
-            return Err(VtdError::UnsupportedHw); // IR обязателен
-        }
-
-        let root = HwPages::alloc_zeroed(1, alloc, hhdm)?;
-        let qi = HwPages::alloc_zeroed(1usize << QI_ORDER, alloc, hhdm)?;
-        let ir = HwPages::alloc_zeroed((1usize << (IR_ORDER + 1)) * 16 / 4096, alloc, hhdm)?;
-        // 4КБ очереди = 256 дескрипторов по 16Б (смоук 2026-11-29:
-        // qi_entries = 1<<QI_ORDER давал 1 запись при QS=0 — IQT
-        // навсегда 0, инвалидации молча не исполнялись).
-        let qi_entries = (1usize << QI_ORDER) * (4096 / 16);
-        // Статус-слово wait-дескрипторов: отдельная страница (QEMU
-        // пишет в неё DMA; страница — из аллокатора ядра, HHDM-вид).
-        let status_page = HwPages::alloc_zeroed(1, alloc, hhdm)?;
-        let status_word_phys = status_page.phys;
-        let status_word_ptr = status_page.ptr as *mut u32;
-
-        // x2APIC просят, а юнит не умеет EIM — остаёмся в xAPIC-формате
-        // (вызывающий узнаёт из `eime()` и не включает x2APIC).
-        let eime = x2apic && ecap.extended_intr_mode();
-        let u = Self {
-            reg_base,
-            segment,
-            mmio,
-            root,
-            qi,
-            ir,
-            eime,
-            qi_tail: 0,
-            qi_entries,
-            status_word_phys,
-            status_word_ptr,
-            wait_seq: 0,
-            ids: DomainIds::new(cap.domain_ids()),
-            cap,
-            ecap,
-            alloc,
-            hhdm,
-        };
-
-        // Порядок включения (спека + семантика QEMU vtd_handle_gcmd_write):
-        // enable-биты TE/QIE/IRE — УРОВНЕВЫЕ: обработчик сравнивает
-        // записанное слово с GSTS (changed = GSTS ^ GCMD), и бит 0 в
-        // записи при живом статусе означает «выключить». Одиночные
-        // записи гасили предыдущие биты — смоук 2026-11-29 показал
-        // финальный GSTS = TES|RTPS|QIES|IRTPS (IRE умер при записи
-        // ENABLE). Поэтому пишем ТЕНЕВОЕ слово с накоплением
-        // enable-битов (как драйвер Linux), а разовые команды (SRTP/
-        // SIRTP) добавляем к нему же.
-
-        // 1. Root table (legacy-формат: RTADDR.TTM = 0).
-        u.w64(regs::RTADDR, intel_iommu::regs::Rtaddr((u.root.phys) | 0).0);
-        u.w32(regs::GCMD, Gcmd::SRTP.bits());
-        u.wait_gsts(Gsts::RTPS)?;
-
-        // 2. QI-очередь.
-        u.w64(
-            regs::IQA,
-            intel_iommu::regs::Iqa::new(u.qi.phys, QI_ORDER, false).0,
-        );
-        u.w32(regs::IQT, 0);
-        let mut cmds = Gcmd::empty();
-        cmds |= Gcmd::QIE;
-        u.w32(regs::GCMD, cmds.bits());
-        u.wait_gsts(Gsts::QIES)?;
-
-        // 3. IR-таблица (EIME = 0: ядро в xAPIC-режиме, 8-битные APIC-ID).
-        u.w64(
-            regs::IRTA,
-            intel_iommu::regs::Irta::new(u.ir.phys, IR_ORDER, eime).0,
-        );
-        cmds |= Gcmd::SIRTP;
-        u.w32(regs::GCMD, cmds.bits());
-        u.wait_gsts(Gsts::IRTPS)?;
-
-        // 4. Interrupt remapping — до трансляции.
-        cmds |= Gcmd::IRE;
-        u.w32(regs::GCMD, cmds.bits());
-        u.wait_gsts(Gsts::IRES)?;
-
-        // 5. Трансляция (в слове сохранены QIE|IRE — не гасим их).
-        cmds |= Gcmd::ENABLE;
-        u.w32(regs::GCMD, cmds.bits());
-        u.wait_gsts(Gsts::TES)?;
-
-        Ok(u)
+    /// Turns a function of the unit on or off. The enable bits of GCMD
+    /// are levels, a zero turns off: every write repeats the others.
+    fn switch(&mut self, bit: Gcmd, status: Gsts, on: bool) -> Result<(), VtdError> {
+        let mut word = self.on;
+        word.set(bit, on);
+        self.command(word, status, on)?;
+        self.on = word;
+        Ok(())
     }
 
-    /// Поставить дескриптор в QI-очередь и толкнуть хвост.
-    fn qi_submit(&mut self, d: QiDesc) {
-        let idx = self.qi_tail % self.qi_entries;
+    /// Has the unit take the pointer that was just written.
+    fn take_pointer(&self, bit: Gcmd, status: Gsts) -> Result<(), VtdError> {
+        self.command(self.on | bit, status, true)
+    }
+
+    /// Stops what the firmware left running with its own tables.
+    fn take_over(&mut self) -> Result<(), VtdError> {
+        let status = Gsts::from_bits_truncate(self.r32(regs::GSTS));
+        for (bit, state) in [(Gcmd::ENABLE, Gsts::TES), (Gcmd::QIE, Gsts::QIES), (Gcmd::IRE, Gsts::IRES)] {
+            self.on.set(bit, status.contains(state));
+        }
+        for (bit, state) in [(Gcmd::ENABLE, Gsts::TES), (Gcmd::IRE, Gsts::IRES), (Gcmd::QIE, Gsts::QIES)] {
+            if !self.on.contains(bit) {
+                continue;
+            }
+            if bit == Gcmd::QIE {
+                // A queue is stopped empty.
+                for _ in 0..POLLS {
+                    if self.r32(regs::IQH) == self.r32(regs::IQT) {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+            self.switch(bit, state, false)?;
+        }
+        Ok(())
+    }
+
+    /// Switches everything on. The queue comes first: whatever the unit
+    /// remembers of older tables has to be dropped after each new pointer.
+    fn enable(&mut self) -> Result<(), VtdError> {
+        self.take_over()?;
+
+        self.w32(regs::IQT, 0);
+        self.w64(regs::IQA, Iqa::new(self.queue.phys, 0, false).0);
+        self.switch(Gcmd::QIE, Gsts::QIES, true)?;
+
+        self.w64(regs::RTADDR, self.root.phys);
+        self.take_pointer(Gcmd::SRTP, Gsts::RTPS)?;
+        self.drop_contexts()?;
+        self.run(&[self.iotlb(Granularity::Global, 0, 0, 0)])?;
+
+        self.w64(regs::IRTA, Irta::new(self.ir.phys, IR_ORDER, self.eime).0);
+        self.take_pointer(Gcmd::SIRTP, Gsts::IRTPS)?;
+        self.run(&[QiDesc::Iec(QiIec::new(true, 0, 0))])?;
+
+        self.switch(Gcmd::IRE, Gsts::IRES, true)?;
+        self.switch(Gcmd::ENABLE, Gsts::TES, true)?;
+
+        // Regions the firmware closed to all DMA until this moment.
+        if self.cap.plmr() || self.cap.phmr() {
+            let pmen = self.r32(regs::PMEN);
+            if pmen & PMEN_EPM != 0 {
+                self.w32(regs::PMEN, pmen & !PMEN_EPM);
+                let off = (0..POLLS).any(|_| {
+                    core::hint::spin_loop();
+                    self.r32(regs::PMEN) & PMEN_PRS == 0
+                });
+                if !off {
+                    return Err(VtdError::Timeout);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---------- Invalidation ----------
+
+    fn put(&mut self, d: QiDesc) {
         let words = d.words();
-        let slot = unsafe { self.qi.ptr.add(idx * 16) as *mut [u64; 2] };
+        // SAFETY: `tail` stays inside the queue's page.
+        let slot = unsafe { self.queue.ptr.add(self.tail) } as *mut u64;
         unsafe {
-            ptr::write_volatile(&mut (*slot)[0], words[0]);
-            ptr::write_volatile(&mut (*slot)[1], words[1]);
+            ptr::write_volatile(slot, words[0]);
+            ptr::write_volatile(slot.add(1), words[1]);
         }
-        self.qi_tail = (self.qi_tail + 1) % self.qi_entries;
-        // IQT — смещение хвоста в байтах.
-        self.w32(regs::IQT, (self.qi_tail * 16) as u32);
+        self.table_changed(slot as *const u8, 16);
+        self.tail = (self.tail + 16) % QUEUE_BYTES;
     }
 
-    /// Синхронная инвалидация: дескриптор + wait со статус-записью.
+    /// Runs invalidations and waits until the unit confirms them.
     ///
-    /// Wait-дескриптор — ТОЛЬКО со Status Write (SW): QEMU (и спека в
-    /// строгом чтении) отвергает «голый» fence — vtd_process_wait_desc
-    /// требует SW или IF, иначе IQE и очередь замирает (смоук
-    /// 2026-11-29: FSTS=0x10, IQH застрял на первом дескрипторе).
-    /// QEMU записывает `status_data` по `status_addr` по завершении
-    /// обработки — поллим это слово; IQH не гоняем (аппаратная голова
-    /// может идти с задержкой, статус-запись — архитектурный сигнал).
-    ///
-    /// У каждого ожидания своё число: ответ прошлого, опоздавший после
-    /// таймаута, не сойдёт за ответ этого. Пока на прошлое не ответили,
-    /// новое не ставится — кольцо замершей очереди не переполнится.
-    fn qi_sync(&mut self, d: QiDesc) -> Result<(), VtdError> {
+    /// The wait descriptor must carry a status write: a bare fence stops
+    /// the queue with an error. Each wait has its number, so an answer
+    /// that comes after a timeout is not taken for the next one's; and
+    /// nothing is queued until the last wait is answered, so the ring of
+    /// a dead unit does not overflow.
+    fn run(&mut self, work: &[QiDesc]) -> Result<(), VtdError> {
+        if !self.on.contains(Gcmd::QIE) {
+            // Before `enable`, which starts with empty caches.
+            return Ok(());
+        }
         if !self.answered() {
             return Err(VtdError::Timeout);
         }
         self.wait_seq = self.wait_seq.wrapping_add(1);
-        self.qi_submit(d);
-        self.qi_submit(QiDesc::Wait(QiWait::status_write(
-            self.status_word_phys,
-            self.wait_seq,
-        )));
-        for _ in 0..1_000_000u32 {
+        for &d in work {
+            self.put(d);
+        }
+        self.put(QiDesc::Wait(QiWait::status_write(self.status.phys, self.wait_seq)));
+        self.w32(regs::IQT, self.tail as u32);
+        for _ in 0..POLLS {
             if self.answered() {
                 return Ok(());
             }
             core::hint::spin_loop();
         }
+        let _ = writeln!(
+            debug::PanicSink,
+            "vtd {:#x}: an invalidation is not confirmed: FSTS={:#x} IQERCD={:#x} IQH={:#x} IQT={:#x}",
+            self.reg_base,
+            self.r32(regs::FSTS),
+            self.r64(regs::IQERCD),
+            self.r32(regs::IQH),
+            self.r32(regs::IQT),
+        );
         Err(VtdError::Timeout)
     }
 
-    /// Последний wait-дескриптор исполнен.
+    /// The unit has executed the last wait descriptor.
     fn answered(&self) -> bool {
-        // SAFETY: слово в странице юнита, пишет его железо.
-        unsafe { ptr::read_volatile(self.status_word_ptr) == self.wait_seq }
+        // SAFETY: the unit's status page; the unit writes the word.
+        unsafe { ptr::read_volatile(self.status.ptr as *const u32) == self.wait_seq }
     }
 
-    /// Инвалидация контекст-кэша (после записей в context entries).
-    fn inval_context_cache(&mut self) -> Result<(), VtdError> {
-        self.qi_sync(QiDesc::ContextCache(QiCc::new(
-            Granularity::Global,
-            DID_NONE,
-            0,
-            0,
-        )))
+    /// Drops all cached context entries.
+    fn drop_contexts(&mut self) -> Result<(), VtdError> {
+        self.run(&[QiDesc::ContextCache(QiCc::new(Granularity::Global, 0, 0, 0))])
     }
 
-    /// Инвалидация IOTLB домена (после map/unmap в SS-таблицах).
-    fn inval_iotlb_domain(&mut self, did: u16) -> Result<(), VtdError> {
-        self.qi_sync(QiDesc::Iotlb(QiIotlb::new(
-            Granularity::Domain,
-            did,
-            0,
-            0,
-        )))
+    /// An IOTLB invalidation that also waits for the DMA already
+    /// translated: without it a write could land after the unmap.
+    fn iotlb(&self, granularity: Granularity, did: u16, addr: u64, am: u8) -> QiDesc {
+        QiDesc::Iotlb(
+            QiIotlb::new(granularity, did, addr, am).draining(self.cap.read_drain(), self.cap.write_drain()),
+        )
     }
 
-    /// Инвалидация IEC (после записи IRTE).
-    fn inval_iec(&mut self) -> Result<(), VtdError> {
-        self.qi_sync(QiDesc::Iec(QiIec::new(true, 0, 0)))
+    /// Drops the cached translations of a range, or of the whole domain
+    /// if the unit cannot do less.
+    fn drop_range(&mut self, did: u16, iova: u64, len: u64) -> Result<(), VtdError> {
+        let block = page_block(iova, len)
+            .filter(|&(_, am)| self.cap.page_selective_inval() && am <= self.cap.max_amask_value());
+        let d = match block {
+            Some((addr, am)) => self.iotlb(Granularity::PageOrDevice, did, addr, am),
+            None => self.iotlb(Granularity::Domain, did, 0, 0),
+        };
+        self.run(&[d])
     }
 
-    /// Записать context entry (bus:devfn) на домен DID/SSPTPTR.
-    fn set_context(&mut self, dev: DeviceId, did: u16, ssptptr: u64) -> Result<(), VtdError> {
-        let bdf = dev.as_u32();
-        let bus = (bdf >> 8) as usize;
-        let devfn = (bdf & 0xFF) as usize;
+    // ---------- Devices ----------
 
-        // Root entry шины: context-таблицу выделяем при первом обращении.
-        trace_point("set_context: root entry");
-        let root_entries =
-            unsafe { core::slice::from_raw_parts_mut(self.root.ptr as *mut RootEntry, 256) };
-        let re = &mut root_entries[bus];
-        let ct_phys = if re.present() {
-            re.context_table()
+    /// The device's context entry. Its bus gets a table if `make`;
+    /// otherwise `None` — the bus has none, nor has the device an entry.
+    fn context_entry(&mut self, id: u16, make: bool) -> Result<Option<*mut u64>, VtdError> {
+        // SAFETY: 256 entries of 16 bytes in the root's page.
+        let slot = unsafe { (self.root.ptr as *mut u64).add(usize::from(id >> 8) * 2) };
+        let entry = unsafe { ptr::read_volatile(slot) };
+        let table = if entry & 1 != 0 {
+            entry & ENTRY_ADDR
+        } else if make {
+            let table = HwPages::alloc_zeroed(1, self.alloc, self.hhdm)?;
+            self.table_changed(table.ptr, 4096);
+            // SAFETY: as above.
+            unsafe { ptr::write_volatile(slot, RootEntry::new(table.phys).low) };
+            self.table_changed(slot as *const u8, 8);
+            table.phys
         } else {
-            let ct = HwPages::alloc_zeroed(1, self.alloc, self.hhdm)?;
-            *re = RootEntry::new(ct.phys);
-            ct.phys
+            return Ok(None);
         };
-
-        trace_point("set_context: запись CE");
-        let ct = unsafe {
-            core::slice::from_raw_parts_mut(
-                self.hhdm.ptr(ct_phys as usize) as *mut ContextEntry,
-                256,
-            )
-        };
-        ct[devfn] = ContextEntry::new()
-            .with_present(true)
-            .with_translation_type(TransType::SecondStage)
-            .with_second_stage_ptr(ssptptr)
-            .with_address_width(AddrWidth::Agaw48)
-            .with_domain_id(did);
-        trace_point("set_context: inval CC");
-        let r = self.inval_context_cache();
-        if r.is_err() {
-            // Дамп регистров ошибок QI: IQERCD (0xb0) + FSTS (0x34) —
-            // смоук сразу видит, что забраковал эмулятор.
-            let iqercd = self.r64(0xb0);
-            let fsts = self.r32(0x34);
-            trace_point2(&alloc::format!(
-                "qi err: IQERCD={iqercd:#x} FSTS={fsts:#x} IQH={:#x} IQT={:#x}",
-                self.r32(regs::IQH),
-                self.r32(regs::IQT)
-            ));
-        }
-        r
+        // SAFETY: 256 entries of 16 bytes in the bus's page.
+        Ok(Some(unsafe { (self.hhdm.ptr(table as usize) as *mut u64).add(usize::from(id as u8) * 2) }))
     }
 
-    /// Снять context entry (detach / блокировка устройства).
-    fn clear_context(&mut self, dev: DeviceId) -> Result<(), VtdError> {
-        let bdf = dev.as_u32();
-        let bus = (bdf >> 8) as usize;
-        let devfn = (bdf & 0xFF) as usize;
-        let root_entries =
-            unsafe { core::slice::from_raw_parts_mut(self.root.ptr as *mut RootEntry, 256) };
-        let re = &root_entries[bus];
-        if !re.present() {
-            return Ok(()); // уже чисто
-        }
-        let ct = unsafe {
-            core::slice::from_raw_parts_mut(
-                self.hhdm.ptr(re.context_table() as usize) as *mut ContextEntry,
-                256,
-            )
+    /// Puts a device into a domain (`(root, did)`) or into none: then the
+    /// unit refuses its DMA.
+    fn set_context(&mut self, id: u16, domain: Option<(u64, u16)>) -> Result<(), VtdError> {
+        let Some(entry) = self.context_entry(id, domain.is_some())? else {
+            return Ok(());
         };
-        ct[devfn] = ContextEntry::new(); // not present
-        self.inval_context_cache()
+        // SAFETY: a live context entry, written under the driver's lock.
+        unsafe {
+            if ptr::read_volatile(entry) & 1 != 0 {
+                // An entry in use is not rewritten: it goes first.
+                ptr::write_volatile(entry, 0);
+                self.table_changed(entry as *const u8, 16);
+                self.drop_contexts()?;
+            }
+            let Some((root, did)) = domain else { return Ok(()) };
+            let new = ContextEntry::new()
+                .with_present(true)
+                .with_translation_type(TransType::SecondStage)
+                .with_second_stage_ptr(root)
+                .with_address_width(if self.levels == 3 { AddrWidth::Agaw39 } else { AddrWidth::Agaw48 })
+                .with_domain_id(did);
+            // The present bit is in the low half: that one goes last.
+            ptr::write_volatile(entry.add(1), new.q1);
+            ptr::write_volatile(entry, new.q0);
+            self.table_changed(entry as *const u8, 16);
+        }
+        // A unit in caching mode remembers that the entry was absent.
+        self.drop_contexts()
     }
 
-    /// Новый пустой домен: SS-PML4 + DID.
-    fn new_domain(&mut self) -> Result<VtdDomain, VtdError> {
-        let sspt = HwPages::alloc_zeroed(1, self.alloc, self.hhdm)?;
-        if self.ids.insert(sspt.phys).is_none() {
-            let _ = self.alloc.free_range(PhysicalAddress::new(sspt.phys as usize), 0);
+    /// The domain of a device nobody drives.
+    fn reserved_of(&self, id: u16) -> Option<(u64, u16)> {
+        self.reserved.iter().find(|r| (r.first..=r.last).contains(&id)).map(|r| (r.root, r.did))
+    }
+
+    /// Bits of a bus address the unit translates.
+    fn address_bits(&self) -> u32 {
+        self.cap.mgaw().min(12 + 9 * u32::from(self.levels))
+    }
+
+    /// An empty domain: its tables and an id.
+    fn new_domain(&mut self) -> Result<DomainTables, VtdError> {
+        let format = Format { leaf: if self.ecap.snoop_control() { LEAF_SNOOP } else { 0 }, ..TABLES };
+        let tables = DomainTables::new(
+            self.levels,
+            self.address_bits(),
+            format,
+            self.ecap.coherent(),
+            self.alloc,
+            self.hhdm,
+        )?;
+        if self.ids.insert(tables.root().as_usize() as u64).is_none() {
+            let _ = self.alloc.free_range(tables.root(), 0);
             return Err(VtdError::OutOfMemory);
         }
-        Ok(VtdDomain {
-            ssptptr: sspt.phys,
-            hhdm: self.hhdm,
-            alloc: self.alloc,
-            mgaw_bits: self.mgaw_bits(),
+        Ok(tables)
+    }
+
+    // ---------- Interrupts ----------
+
+    /// Writes a remapping entry (`None` — clears it) and has the unit
+    /// forget the old one. After an error the old one may still work.
+    fn set_entry(&mut self, index: u16, entry: Option<Irte>) -> Result<(), VtdError> {
+        // SAFETY: indices are line numbers, below the table's 256.
+        let slot = unsafe { (self.ir.ptr as *mut u64).add(usize::from(index) * 2) };
+        // The low half has the present bit, the vector and the CPU: a
+        // change of route is one store, and the source is there before it.
+        unsafe {
+            match entry.map(|e| e.words()) {
+                Some([low, high]) => {
+                    ptr::write_volatile(slot.add(1), high);
+                    ptr::write_volatile(slot, low);
+                }
+                None => {
+                    ptr::write_volatile(slot, 0);
+                    ptr::write_volatile(slot.add(1), 0);
+                }
+            }
+        }
+        self.table_changed(slot as *const u8, 16);
+        self.run(&[QiDesc::Iec(QiIec::new(false, index, 0))])
+    }
+
+    // ---------- Faults ----------
+
+    /// Writes the recorded faults to the kernel's log: what the unit
+    /// refused, to whom and where. A fault that repeats is counted.
+    fn report_faults(&mut self) {
+        let status = self.r32(regs::FSTS);
+        if status & (FSTS_PFO | FSTS_PPF) == 0 {
+            return;
+        }
+        // No heap and no waiting: this runs in the timer's interrupt.
+        let mut out = debug::PanicSink;
+        let records = self.cap.num_fault_regs();
+        let mut at = (status >> 8) as u16 & 0xFF;
+        // A device that fails all the time must not fill the log.
+        const SHOWN: u32 = 8;
+        let mut new = 0;
+        for _ in 0..records {
+            let reg = regs::fault_rec_offset(self.cap, at % records);
+            let high = self.r64(reg + 8);
+            let record = FaultRecord::from_words(self.r64(reg), high);
+            if !record.fault() {
+                break;
+            }
+            // Bit 127 is cleared by writing it: the register is free again.
+            self.w32(reg + 12, 1 << 31);
+            at += 1;
+            if record.words() == self.last_fault {
+                self.repeats += 1;
+                continue;
+            }
+            if self.repeats != 0 {
+                let _ = writeln!(out, "vtd: (repeated {} times)", self.repeats);
+                self.repeats = 0;
+            }
+            self.last_fault = record.words();
+            new += 1;
+            if new > SHOWN {
+                continue;
+            }
+            let id = record.source_id();
+            let reason = record.reason().bits();
+            let _ = write!(out, "vtd: {:02x}:{:02x}.{} ", id >> 8, id >> 3 & 31, id & 7);
+            let _ = if (0x20..0x30).contains(&reason) {
+                writeln!(out, "interrupt refused: index={} reason={:?}", record.words()[0] >> 48, record.reason())
+            } else {
+                let access = if high & 1 << 62 != 0 { "read" } else { "write" };
+                writeln!(out, "DMA {access} refused: addr={:#x} reason={:?}", record.fault_info(), record.reason())
+            };
+        }
+        if new > SHOWN {
+            let _ = writeln!(out, "vtd: {} more faults", new - SHOWN);
+        }
+        if status & FSTS_PFO != 0 {
+            let _ = writeln!(out, "vtd: more faults than records");
+            self.w32(regs::FSTS, FSTS_PFO);
+        }
+        if status & FSTS_IQE != 0 {
+            let _ = writeln!(out, "vtd: the invalidation queue has stopped: IQERCD={:#x}", self.r64(regs::IQERCD));
+        }
+    }
+}
+
+/// The smallest block a page-selective invalidation can name that covers
+/// the range: `(address, am)`, 2^am pages aligned to their number.
+fn page_block(iova: u64, len: u64) -> Option<(u64, u8)> {
+    let first = iova >> 12;
+    let last = iova.checked_add(len)?.checked_sub(1)? >> 12;
+    let am = u64::BITS - (first ^ last).leading_zeros();
+    Some((first >> am << am << 12, am as u8))
+}
+
+// ---------- Driver ----------
+
+/// What the driver has to be told besides the DMAR.
+pub struct Platform<'a> {
+    /// The CPUs should run in x2APIC mode if every unit can address them.
+    pub x2apic: bool,
+    /// ID of the IO-APIC the kernel uses.
+    pub ioapic: Option<u8>,
+    pub bridge_buses: BridgeBuses<'a>,
+    /// Does the kernel give out any of this memory (`base`, `len`)?
+    pub ours: &'a dyn Fn(u64, u64) -> bool,
+}
+
+/// A line that has a remapping entry.
+#[derive(Clone, Copy)]
+struct Line {
+    unit: usize,
+    /// Only this requester may raise it; `None` — anyone behind the unit
+    /// (an IO-APIC the firmware did not list).
+    source: Option<u16>,
+    vector: u8,
+    level: bool,
+}
+
+struct State {
+    /// By the place in the DMAR; `None` — listed, but not there.
+    units: Vec<Option<VtdUnit>>,
+    topology: Topology,
+    /// The IO-APIC's unit and requester ID.
+    ioapic: Option<(usize, Option<u16>)>,
+    lines: [Option<Line>; LINES],
+}
+
+impl State {
+    fn unit_of(&mut self, dev: DeviceId) -> Result<&mut VtdUnit, VtdError> {
+        let at = self.topology.unit_of(dev).ok_or(VtdError::NotPresent)?;
+        self.units[at].as_mut().ok_or(VtdError::NotPresent)
+    }
+
+    /// The unit that made a domain, and the domain's id there.
+    fn owner_of(&mut self, root: u64) -> Option<(&mut VtdUnit, u16)> {
+        self.units.iter_mut().flatten().find_map(|unit| {
+            let did = unit.ids.get(root)?.did;
+            Some((unit, did))
         })
     }
 
-    /// MGAW юнита: предел IOVA (диагностика/проверки).
-    pub fn mgaw_bits(&self) -> u32 {
-        self.cap.mgaw()
-    }
-
-    /// GSTS для смоук-лога.
-    pub fn status_bits(&self) -> u32 {
-        self.r32(regs::GSTS)
-    }
-
-    /// VER для смоук-лога.
-    pub fn version(&self) -> u64 {
-        self.r64(regs::VER)
-    }
-
-    /// Записать IRTE с индексом `handle` в IR-таблицу юнита.
-    ///
-    /// Remapped-формат; source validation задаёт вызывающий (SVT =
-    /// ValidateSid для MSI от известного устройства, NoValidation для
-    /// IO-APIC за remapping). Возвращает remappable-сообщение MSI.
-    fn write_irte(
-        &mut self,
-        handle: u16,
-        vector: u8,
-        dst_apic_id: u32,
-        trigger_level: bool,
-        source_id: u16,
-        svt: SourceValidationType,
-        sq: SourceQualifier,
-    ) -> Result<MsiRemapMsg, VtdError> {
-        let irte = Irte::new_remapped()
-            .with_present(true)
-            .with_destination_mode_logical(false)
-            .with_trigger_mode_level(trigger_level)
-            .with_delivery_mode(DeliveryMode::Fixed)
-            .with_vector(vector)
-            // EIME=0: читаются только биты 47:40 (8-битный APIC ID).
-            .with_destination(if self.eime { dst_apic_id } else { dst_apic_id << 8 })
-            .with_source_id(source_id)
-            .with_source_qualifier(sq)
-            .with_source_validation(svt);
-        // Источник (старшее слово) — до бита P; вектор и адресат лежат
-        // вместе с P в младшем: смена маршрута не бывает половинчатой.
-        let slot = self.irte_slot(handle);
-        let [low, high] = irte.words();
-        unsafe {
-            ptr::write_volatile(slot.add(1), high);
-            ptr::write_volatile(slot, low);
-        }
-        self.inval_iec()?;
-        Ok(MsiRemapMsg::remapped(handle))
-    }
-
-    /// Запись IR-таблицы: два слова по 64 бита.
-    fn irte_slot(&self, handle: u16) -> *mut u64 {
-        // SAFETY: хендлы выдаёт `IrteBook` в пределах таблицы.
-        unsafe { (self.ir.ptr as *mut u64).add(handle as usize * 2) }
-    }
-
-    /// Погасить IRTE (шаг 12: освобождение по линии): запись без бита P +
-    /// IEC-инвалидация, чтобы железо её забыло. Отказ — линия может ещё
-    /// прийти, хендл нельзя выдавать снова.
-    fn clear_irte(&mut self, handle: u16) -> Result<(), VtdError> {
-        let slot = self.irte_slot(handle);
-        unsafe {
-            ptr::write_volatile(slot, 0);
-            ptr::write_volatile(slot.add(1), 0);
-        }
-        self.inval_iec()
-    }
-}
-
-// ---------- Домен ----------
-
-/// Домен трансляции VT-d: дерево second-stage таблиц.
-///
-/// DID знает юнит, по корню дерева ([`VtdUnit::ids`]); он же делает
-/// инвалидации после map/unmap (`Vtd::flush_domain_after_map/unmap`):
-/// QI-очередь одна на юнит. Страницы дерева возвращает
-/// [`IommuBackend::retire_domain`].
-pub struct VtdDomain {
-    ssptptr: u64,
-    hhdm: HhdmView,
-    alloc: &'static dyn SystemPageAllocator,
-    mgaw_bits: u32,
-}
-
-impl VtdDomain {
-    /// Обход second-stage таблиц: указатель на PTE-лист 4К для IOVA.
-    ///
-    /// `create = true` строит недостающие промежуточные уровни
-    /// (PML4 → PDPT → PD → PT). Формат EPT-подобный: бит 0 = READ,
-    /// бит 1 = WRITE, бит 3 у промежуточных = большой лист (не
-    /// используем: листья только 4К).
-    fn walk_ss(&self, iova: u64, create: bool) -> Result<*mut u64, IommuError> {
-        let mut table = self.ssptptr;
-        for level in (1..=3usize).rev() {
-            let shift = 12 + 9 * level;
-            let idx = ((iova >> shift) & 0x1FF) as usize;
-            let entry =
-                unsafe { ((self.hhdm.base() as u64 + table) as *mut u64).add(idx) };
-            let v = unsafe { ptr::read_volatile(entry) };
-            if v & 0x1 == 0 {
-                if !create {
-                    return Err(IommuError::NotMapped);
+    /// Gives each device the firmware's regions it was promised.
+    fn reserve(&mut self, regions: &[FirmwareRegion]) -> Result<(), VtdError> {
+        let mut segments: Vec<u16> = self.units.iter().flatten().map(|u| u.segment).collect();
+        segments.sort_unstable();
+        segments.dedup();
+        for segment in segments {
+            for (first, last, set) in runs_by_regions(regions, segment) {
+                for id in first..=last {
+                    let dev = DeviceId::new(u32::from(segment) << 16 | u32::from(id));
+                    // A run may span units; each has domains of its own.
+                    let Ok(unit) = self.unit_of(dev) else { continue };
+                    let known = unit.reserved.iter().find(|r| r.set == set).map(|r| (r.root, r.did));
+                    let (root, did) = match known {
+                        Some(domain) => domain,
+                        None => {
+                            // Lives until power-off.
+                            let mut domain = unit.new_domain()?;
+                            for region in of_set(regions, set) {
+                                region.map_into(&mut domain).map_err(|_| VtdError::OutOfMemory)?;
+                            }
+                            let root = domain.root().as_usize() as u64;
+                            (root, unit.ids.get(root).ok_or(VtdError::OutOfMemory)?.did)
+                        }
+                    };
+                    if unit.reserved_of(id).is_none() {
+                        unit.reserved.push(Reserved { first, last, set, root, did });
+                    }
+                    unit.set_context(id, Some((root, did)))?;
                 }
-                let nt = HwPages::alloc_zeroed(1, self.alloc, self.hhdm)
-                    .map_err(|_| IommuError::OutOfMemory)?;
-                // Промежуточный уровень: READ|WRITE — права решает лист.
-                unsafe { ptr::write_volatile(entry, nt.phys | 0x3) };
             }
-            table = unsafe { ptr::read_volatile(entry) } & ENTRY_ADDR;
-        }
-        let idx = ((iova >> 12) & 0x1FF) as usize;
-        Ok(unsafe { ((self.hhdm.base() as u64 + table) as *mut u64).add(idx) })
-    }
-
-    /// Откат частично установленной мапы: уже записанные PTE — в ноль,
-    /// иначе неудачный map оставляет устройству достижимые страницы
-    /// (аудит 2026-12-19). Таблицы уровней остаются жить в домене.
-    fn undo_partial(&mut self, iova: u64, written: u64) {
-        for off in (0..written).step_by(4096) {
-            if let Ok(pte) = self.walk_ss(iova + off, false) {
-                unsafe { ptr::write_volatile(pte, 0) };
-            }
-        }
-    }
-}
-
-impl IommuDomain for VtdDomain {
-    fn root(&self) -> PhysicalAddress {
-        PhysicalAddress::new(self.ssptptr as usize)
-    }
-
-    fn map(
-        &mut self,
-        iova: DmaAddress,
-        phys: PhysicalAddress,
-        len: usize,
-        page: PageSize,
-        flags: DmaFlags,
-    ) -> Result<(), IommuError> {
-        if page != PageSize::Kb4 {
-            return Err(IommuError::UnsupportedSize);
-        }
-        let iova = iova.as_usize() as u64;
-        let phys = phys.as_usize() as u64;
-        if len == 0 || len % 4096 != 0 {
-            return Err(IommuError::InvalidLength);
-        }
-        if iova & 0xFFF != 0 || phys & 0xFFF != 0 {
-            return Err(IommuError::NotAligned);
-        }
-        // Весь диапазон, а не только его начало: хвост за MGAW юнит
-        // отвергал бы уже на железе.
-        let ends_within = |base: u64, bits: u32| {
-            base.checked_add(len as u64 - 1).is_some_and(|last| last >> bits == 0)
-        };
-        if !ends_within(iova, self.mgaw_bits.min(48)) || !ends_within(phys, 52) {
-            return Err(IommuError::OutOfRegion);
-        }
-        // EPT-подобные права: READ = бит 0, WRITE = бит 1. COHERENT на
-        // x86 всегда (шейred coherent fabric) — отдельного бита нет.
-        let rw = flags.contains(DmaFlags::READ) || flags.contains(DmaFlags::WRITE);
-        if !rw {
-            return Err(IommuError::NotMapped);
-        }
-        let mut pte_bits: u64 = 0;
-        if flags.contains(DmaFlags::READ) {
-            pte_bits |= 0x1;
-        }
-        if flags.contains(DmaFlags::WRITE) {
-            pte_bits |= 0x2;
-        }
-        let mut written = 0u64;
-        for off in (0..len as u64).step_by(4096) {
-            let pte = match self.walk_ss(iova + off, true) {
-                Ok(pte) => pte,
-                Err(e) => {
-                    self.undo_partial(iova, written);
-                    return Err(e);
-                }
-            };
-            // Присутствие — READ или WRITE: мапа только на запись тоже
-            // занята (бит 0 один — не признак присутствия).
-            if unsafe { ptr::read_volatile(pte) } & 0x3 != 0 {
-                self.undo_partial(iova, written);
-                return Err(IommuError::AlreadyMapped);
-            }
-            unsafe { ptr::write_volatile(pte, (phys + off) | pte_bits) };
-            written += 4096;
         }
         Ok(())
     }
 
-    fn unmap(&mut self, iova: DmaAddress, len: usize) -> Result<PhysicalAddress, IommuError> {
-        let iova = iova.as_usize() as u64;
-        if len == 0 || len % 4096 != 0 || iova & 0xFFF != 0 {
-            return Err(IommuError::NotAligned);
+    /// Points a line at a CPU (APIC ID).
+    fn direct(&mut self, irq: usize, line: Line, apic: u32) -> Result<(), VtdError> {
+        let unit = self.units[line.unit].as_mut().ok_or(VtdError::NotPresent)?;
+        if !unit.eime && apic >= 0xFF {
+            return Err(VtdError::Unsupported("32-bit interrupt destinations"));
         }
-        let mut first: Option<u64> = None;
-        for off in (0..len as u64).step_by(4096) {
-            let pte = self.walk_ss(iova + off, false)?;
-            let old = unsafe { ptr::read_volatile(pte) };
-            if old & 0x3 == 0 {
-                return Err(IommuError::NotMapped);
-            }
-            if first.is_none() {
-                first = Some(old & ENTRY_ADDR);
-            }
-            unsafe { ptr::write_volatile(pte, 0) };
-        }
-        first
-            .map(|p| PhysicalAddress::new(p as usize))
-            .ok_or(IommuError::NotMapped)
-    }
-
-    fn translate(&self, iova: DmaAddress) -> Option<(PhysicalAddress, DmaFlags)> {
-        let pte = self.walk_ss(iova.as_usize() as u64, false).ok()?;
-        let v = unsafe { ptr::read_volatile(pte) };
-        if v & 0x3 == 0 {
-            return None;
-        }
-        let mut flags = DmaFlags::empty();
-        if v & 0x1 != 0 {
-            flags |= DmaFlags::READ;
-        }
-        if v & 0x2 != 0 {
-            flags |= DmaFlags::WRITE;
-        }
-        Some((PhysicalAddress::new((v & ENTRY_ADDR) as usize), flags))
-    }
-
-    fn flush(&mut self, _iova: DmaAddress, _len: usize) {
-        // См. flush_iotlb: инвалидацию делает владелец-юнит.
+        let check = match line.source {
+            Some(_) => SourceValidationType::VerifyRequesterId,
+            None => SourceValidationType::NoValidation,
+        };
+        let entry = Irte::new_remapped()
+            .with_present(true)
+            .with_delivery_mode(DeliveryMode::Fixed)
+            .with_trigger_mode_level(line.level)
+            .with_vector(line.vector)
+            // An xAPIC ID sits in bits 15:8 of the field.
+            .with_destination(if unit.eime { apic } else { apic << 8 })
+            .with_source_id(line.source.unwrap_or(0))
+            .with_source_qualifier(SourceQualifier::FullId)
+            .with_source_validation(check);
+        unit.set_entry(irq as u16, Some(entry))?;
+        self.lines[irq] = Some(line);
+        Ok(())
     }
 }
 
-// ---------- MSI с interrupt remapping ----------
-
-/// Сообщение MSI в remappable-формате VT-d (спека 5.1.5).
-///
-/// Адрес: 0xFEE_00000 | (handle << 5) | SHV(=1)<<3 | Format-bit 4 (XTD,
-/// для x2APIC; EIME=0 — не ставим). Данные: subhandle = 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MsiRemapMsg {
-    pub address: u64,
-    pub data: u32,
-}
-
-impl MsiRemapMsg {
-    /// Remappable-сообщение для IRTE-хендла (EIME = 0, xAPIC).
-    pub const fn remapped(handle: u16) -> Self {
-        Self {
-            address: 0xFEE0_0000 | (1 << 4) | ((handle as u64) << 5),
-            data: 0,
-        }
-    }
-}
-
-// ---------- Реестр IRTE-хендлов (шаг 12: освобождение по линии) ----------
-
-/// Бухгалтерия IRTE-хендлов: пары «линия → хендл» + LIFO-пул свободных.
-///
-/// Чистая логика без железа — покрыта host-тестами модуля; MMIO-часть
-/// (запись/гашение IRTE, IEC-инвалидация) — тонкая обвязка `Vtd` поверх.
-/// Хендлы кратные 0x10 НЕ выдаются: младшие 5 бит MSI-адреса — поле
-/// формата (XTD/SHV/EIME), хендл обязан в него не попадать.
-struct IrteBook {
-    /// Монотонный источник новых хендлов (не перевыдаётся).
-    next: usize,
-    /// Живые линии: хендл + параметры записи IRTE (для перепрограм
-    /// мирования маршрута без смены сообщения). Место под все линии
-    /// домена MSI занято сразу: выдача и возврат памяти не просят.
-    live: Vec<Line>,
-    /// Возвращённые хендлы (LIFO — горячий реюз).
-    free: Vec<u16>,
-}
-
-/// Живая линия реестра: хендл IRTE + параметры, которыми запись писалась.
-struct Line {
-    irq: IrqId,
-    handle: u16,
-    /// Requester ID (SVT = ValidateSid) или None (NoValidation).
-    source_id: Option<u16>,
-    /// Триггер-уровень записи (MSI — edge).
-    trigger_level: bool,
-}
-
-impl IrteBook {
-    fn new() -> Self {
-        Self {
-            next: 1,
-            live: Vec::with_capacity(MSI_IRQ_COUNT as usize),
-            free: Vec::with_capacity(MSI_IRQ_COUNT as usize),
-        }
-    }
-
-    /// Хендл живой линии (идемпотентность alloc_message).
-    fn handle_of(&self, irq: IrqId) -> Option<u16> {
-        self.live.iter().find(|l| l.irq == irq).map(|l| l.handle)
-    }
-
-    /// Параметры живой линии (route_message переписывает запись).
-    fn line_of(&self, irq: IrqId) -> Option<&Line> {
-        self.live.iter().find(|l| l.irq == irq)
-    }
-
-    /// Выделить хендл: из пула (LIFO), иначе из монотонного счётчика,
-    /// пропуская кратные 0x10 — поле формата MSI-адреса. Предел —
-    /// размер IR-таблицы (2^(IR_ORDER+1) записей).
-    fn alloc(&mut self) -> Result<u16, MsiError> {
-        if let Some(h) = self.free.pop() {
-            return Ok(h);
-        }
-        loop {
-            let h = self.next;
-            self.next += 1;
-            if h >= (1 << (IR_ORDER + 1)) {
-                return Err(MsiError::Exhausted);
-            }
-            if h & 0xF != 0 {
-                return Ok(h as u16);
-            }
-        }
-    }
-
-    /// Зарегистрировать линию (после успешной записи IRTE).
-    fn insert(&mut self, irq: IrqId, handle: u16, source_id: Option<u16>, trigger_level: bool) {
-        debug_assert!(
-            self.handle_of(irq).is_none(),
-            "линия уже с хендлом — двойная регистрация"
-        );
-        self.live.push(Line {
-            irq,
-            handle,
-            source_id,
-            trigger_level,
-        });
-    }
-
-    /// Снять линию; хендл — в пул (LIFO-реюз). `None` — линии
-    /// в реестре нет (free по невыделенной — NotAllocated).
-    fn take(&mut self, irq: IrqId) -> Option<u16> {
-        let pos = self.live.iter().position(|l| l.irq == irq)?;
-        let line = self.live.swap_remove(pos);
-        self.free.push(line.handle);
-        Some(line.handle)
-    }
-}
-
-// ---------- Бэкенд ----------
-
-/// Владелец VT-d юнитов: IommuBackend + MsiController.
-///
-/// Юниты под мьютексом: сисколлы DMA и MSI идут из задач, boot —
-/// единственный писатель до раздачи капов.
+/// All VT-d units of the machine.
 pub struct Vtd {
-    units: ksync::Mutex<Vec<VtdUnit>>,
-    /// Откуда таблицы доменов взяты и куда возвращаются.
+    state: ksync::Mutex<State>,
+    /// What the firmware reserved, for the domains of drivers.
+    regions: Vec<FirmwareRegion>,
     hhdm: HhdmView,
     alloc: &'static dyn SystemPageAllocator,
-    /// Реестр IRTE-хендлов (шаг 12): «линия → хендл» + LIFO-пул
-    /// возвращённых — освобождение сообщений по линии.
-    irq_handles: ksync::Mutex<IrteBook>,
-    /// Вектор IDT для не-MSI сообщений за IR (единая точка входа,
-    /// константа смоука). Линии домена MSI (шаг 25) пишутся СВОИМ
-    /// вектором из пула `crate::irq::msi_vector` — вектор опознаёт
-    /// линию на приёме.
-    pub irq_vector: u8,
-}
-
-/// Юнит, за которым стоит устройство. QEMU: единственный юнит сегмента
-/// 0, INCLUDE_PCI_ALL.
-fn unit_index(units: &[VtdUnit], _dev: DeviceId) -> Option<usize> {
-    (!units.is_empty()).then_some(0)
 }
 
 impl Vtd {
-    /// Инициализация по DMAR: юнит на каждый DRHD.
+    /// Brings up every unit of the DMAR: from here on a device reaches
+    /// only what it is given.
     pub fn init(
-        dmar: &DmarTable,
+        dmar: &DmarTable<'_>,
         alloc: &'static dyn SystemPageAllocator,
         hhdm: HhdmView,
-        irq_vector: u8,
-        x2apic: bool,
+        platform: &Platform<'_>,
     ) -> Result<Self, VtdError> {
         let mut units = Vec::new();
         for drhd in dmar.drhd_units() {
-            units.push(VtdUnit::init(
-                drhd.register_base(),
-                drhd.segment(),
-                alloc,
-                hhdm,
-                x2apic,
-            )?);
+            let unit = VtdUnit::new(drhd.register_base(), drhd.segment(), alloc, hhdm)?;
+            if unit.is_none() {
+                debug::log(&alloc::format!("vtd: no unit at {:#x}, its devices get no DMA\n", drhd.register_base()));
+            }
+            units.push(unit);
         }
-        if units.is_empty() {
+        // One mode for all: an interrupt of any device can go to any CPU.
+        let live = || units.iter().flatten();
+        if live().next().is_none() {
             return Err(VtdError::NotPresent);
         }
-        Ok(Self {
-            units: ksync::Mutex::new(units),
-            hhdm,
-            alloc,
-            irq_handles: ksync::Mutex::new(IrteBook::new()),
-            irq_vector,
-        })
-    }
-
-    /// Все юниты приняли адресатов x2APIC (EIME): x2APIC можно включать.
-    pub fn eime(&self) -> bool {
-        self.units.lock().iter().all(|u| u.eime)
-    }
-
-    /// Забыть всё, что юнит закэшировал о домене: IOTLB и кэш
-    /// промежуточных записей (инвалидация по домену, не по страницам).
-    pub fn flush_whole_domain(&self, domain: &dyn IommuDomain) -> Result<(), IommuError> {
-        let root = domain.root().as_usize() as u64;
-        let mut units = self.units.lock();
-        for unit in units.iter_mut() {
-            if let Some(d) = unit.ids.get(root) {
-                return unit.inval_iotlb_domain(d.did).map_err(IommuError::from);
-            }
+        let eime = platform.x2apic && live().all(|u| u.ecap.extended_intr_mode());
+        let topology = Topology::read(dmar, platform.bridge_buses);
+        let ioapic = platform.ioapic.and_then(|id| topology.ioapic(id));
+        if let (Some(id), Some((unit, None))) = (platform.ioapic, ioapic) {
+            debug::log(&alloc::format!("vtd: IO-APIC {id} is not in the DMAR, taken as behind unit {unit}\n"));
         }
-        Err(IommuError::NotBehind)
+        let regions = reserved_regions(dmar, platform.bridge_buses, platform.ours);
+        let mut state = State { units, topology, ioapic, lines: [None; LINES] };
+        state.reserve(&regions)?;
+        for unit in state.units.iter_mut().flatten() {
+            unit.eime = eime;
+            unit.enable()?;
+        }
+        Ok(Self { state: ksync::Mutex::new(state), regions, hhdm, alloc })
     }
 
-    /// Инвалидация IOTLB домена после map (мост звал домен напрямую).
+    /// The units take 32-bit destinations: x2APIC may go on.
+    pub fn eime(&self) -> bool {
+        self.state.lock().units.iter().flatten().all(|u| u.eime)
+    }
+
+    /// The timer reports refused DMA from now on.
+    pub fn watch_faults(&'static self) {
+        crate::iommu_tables::watch(self);
+    }
+
+    /// Everything the unit remembers of a domain is dropped.
+    pub fn flush_whole_domain(&self, domain: &dyn IommuDomain) -> Result<(), IommuError> {
+        let mut state = self.state.lock();
+        let (unit, did) = state.owner_of(domain.root().as_usize() as u64).ok_or(IommuError::NotBehind)?;
+        let d = unit.iotlb(Granularity::Domain, did, 0, 0);
+        Ok(unit.run(&[d])?)
+    }
+
+    /// After a map: only a unit in caching mode, or one that wants its
+    /// write buffer flushed, has anything to forget.
     pub fn flush_domain_after_map(
         &self,
         domain: &dyn IommuDomain,
-        _iova: DmaAddress,
-        _len: usize,
+        iova: DmaAddress,
+        len: usize,
     ) -> Result<(), IommuError> {
-        self.flush_whole_domain(domain)
+        let mut state = self.state.lock();
+        let (unit, did) = state.owner_of(domain.root().as_usize() as u64).ok_or(IommuError::NotBehind)?;
+        if !unit.cap.caching_mode() && !unit.cap.rwbf() {
+            return Ok(());
+        }
+        Ok(unit.drop_range(did, iova.as_usize() as u64, len as u64)?)
     }
 
-    /// Инвалидация IOTLB домена после unmap.
+    /// After an unmap: the range is gone from the unit's caches, and the
+    /// DMA that used it is over.
     pub fn flush_domain_after_unmap(
         &self,
         domain: &dyn IommuDomain,
-        _iova: DmaAddress,
-        _len: usize,
+        iova: DmaAddress,
+        len: usize,
     ) -> Result<(), IommuError> {
-        self.flush_whole_domain(domain)
+        let mut state = self.state.lock();
+        let (unit, did) = state.owner_of(domain.root().as_usize() as u64).ok_or(IommuError::NotBehind)?;
+        Ok(unit.drop_range(did, iova.as_usize() as u64, len as u64)?)
     }
 
-    /// Выделить remapped-MSI для линии: IRTE + сообщение.
-    ///
-    /// `source_id` — Requester ID устройства (SVT = validate SID);
-    /// для не-MSI источников (IO-APIC за IR) — 0 с SVT = no validation.
-    ///
-    /// Шаг 12: линия регистрируется в реестре «линия → хендл» —
-    /// `free_message` гасит запись IRTE и возвращает хендл в пул.
-    /// Повторный alloc для живой линии идемпотентен — выдаётся то же
-    /// сообщение (двойной alloc без free не течёт хендлами).
-    ///
-    /// Шаг 25: линии домена MSI пишутся СВОИМ вектором IDT (биекция
-    /// «линия ↔ вектор», см. `crate::irq::msi_vector`) — на приёме
-    /// вектор опознаёт линию; прежний единый `irq_vector` остался
-    /// не-MSI источникам за IR.
-    ///
-    /// Порядок локов: `irq_handles` → `units` (в `free_message` и
-    /// `route_message` так же; обратный порядок запрещён). Реестр
-    /// держим до конца — пара «линия ↔ хендл» атомарна относительно
-    /// конкурирующих alloc/free той же линии.
-    pub fn alloc_message_for(
-        &self,
-        irq: IrqId,
-        cpu: Option<CpuId>,
-        source_id: Option<u16>,
-    ) -> Result<MsiMessage, MsiError> {
-        let mut book = self.irq_handles.lock();
-        if let Some(h) = book.handle_of(irq) {
-            let msg = MsiRemapMsg::remapped(h);
-            return Ok(MsiMessage {
-                address: msg.address,
-                data: msg.data,
-            });
-        }
-        let handle = book.alloc()?;
-        // Цель: физический APIC ID (ядро в xAPIC). Таблицу «логический
-        // CPU → APIC ID» держит мост impl/kernel (шаг 25); сюда приходит
-        // уже физический идентификатор, None — цель по умолчанию (cpu 0).
-        let dst: u32 = cpu.map(|c| c.as_u32()).unwrap_or(0);
-        let (sid, svt, sq) = match source_id {
-            Some(sid) => (sid, SourceValidationType::VerifyRequesterId, SourceQualifier::FullId),
-            None => (0, SourceValidationType::NoValidation, SourceQualifier::FullId),
-        };
-        let msg = {
-            let mut units = self.units.lock();
-            let unit = &mut units[0];
-            unit.write_irte(handle, self.vector_of_line(irq), dst, false, sid, svt, sq)
-        };
-        // Хендл с несброшенной записью не возвращается: он потерян.
-        let msg = msg.map_err(|_| MsiError::Unsupported)?;
-        book.insert(irq, handle, source_id, false);
-        Ok(MsiMessage {
-            address: msg.address,
-            data: msg.data,
-        })
-    }
-
-    /// Вектор IDT линии (шаг 25): домен MSI — биекция с пулом векторов
-    /// `crate::irq::msi_vector` (на приёме вектор опознаёт линию);
-    /// не-MSI источники за IR — единая точка входа `irq_vector`.
-    fn vector_of_line(&self, irq: IrqId) -> u8 {
-        if irq.as_u32() >= system_types::traits::irq::MSI_IRQ_BASE {
-            crate::irq::msi_vector(irq.as_u32())
-        } else {
-            self.irq_vector
-        }
-    }
-
-    /// Перепрограммировать пункт назначения линии (IRQ affinity, шаг 25):
-    /// та же запись IRTE (хендл, вектор, source validation), новый dst.
-    /// Сообщение (адрес/данные) НЕ меняется — ключ ремаппинга стабилен,
-    /// драйвер не переписывает таблицу MSI-X устройства.
-    ///
-    /// Порядок локов — как у `alloc_message_for` (`irq_handles` →
-    /// `units`). Невыданная линия — `NotAllocated`.
-    pub fn route_message(&self, irq: IrqId, cpu: CpuId) -> Result<(), MsiError> {
-        let book = self.irq_handles.lock();
-        let Some(line) = book.line_of(irq) else {
-            return Err(MsiError::NotAllocated);
-        };
-        let dst: u32 = cpu.as_u32();
-        let (sid, svt, sq) = match line.source_id {
-            Some(sid) => (sid, SourceValidationType::VerifyRequesterId, SourceQualifier::FullId),
-            None => (0, SourceValidationType::NoValidation, SourceQualifier::FullId),
-        };
-        let mut units = self.units.lock();
-        units[0].write_irte(
-            line.handle,
-            self.vector_of_line(irq),
-            dst,
-            line.trigger_level,
-            sid,
-            svt,
-            sq,
-        )
-        .map_err(|_| MsiError::Unsupported)?;
-        Ok(())
-    }
-
-    /// Смоук-сводка юнитов.
+    /// The units, for the boot log.
     pub fn describe(&self) -> String {
         let mut s = String::new();
-        let units = self.units.lock();
-        for (i, u) in units.iter().enumerate() {
+        let state = self.state.lock();
+        for (i, slot) in state.units.iter().enumerate() {
+            let Some(u) = slot else {
+                let _ = write!(s, "vtd[{i}] absent; ");
+                continue;
+            };
+            let version = u.r32(regs::VER);
             let _ = write!(
                 s,
-                "vtd[{i}] base={:#x} seg={} ver={:#x} dids={} mgaw={} te|ire|qie={:#x}; ",
+                "vtd[{i}] base={:#x} seg={} ver={}.{} dids={} mgaw={} levels={} named={} reserved={}{}{} gsts={:#x}; ",
                 u.reg_base,
                 u.segment,
-                u.version(),
+                version >> 4 & 0xF,
+                version & 0xF,
                 u.cap.domain_ids(),
-                u.mgaw_bits(),
-                u.status_bits()
+                u.cap.mgaw(),
+                u.levels,
+                state.topology.named_by(i),
+                u.reserved.len(),
+                if u.ecap.coherent() { "" } else { " non-coherent" },
+                if u.cap.caching_mode() { " caching" } else { "" },
+                u.r32(regs::GSTS)
             );
         }
         s
     }
+}
 
+impl FaultLog for Vtd {
+    fn report_faults(&self) {
+        // The interrupted code may hold the lock: then the next tick.
+        if let Some(mut state) = self.state.try_lock() {
+            state.units.iter_mut().flatten().for_each(VtdUnit::report_faults);
+        }
+    }
 }
 
 impl IommuBackend for Vtd {
     fn manages(&self, dev: DeviceId) -> bool {
-        unit_index(&self.units.lock(), dev).is_some()
+        self.state.lock().unit_of(dev).is_ok()
     }
 
     fn new_domain(&self, dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
-        let mut units = self.units.lock();
-        let at = unit_index(&units, dev).ok_or(IommuError::NotBehind)?;
-        Ok(Box::new(units[at].new_domain()?))
+        let domain = Box::new(self.state.lock().unit_of(dev)?.new_domain()?);
+        with_regions(self, &self.regions, dev, domain)
     }
 
     fn retire_domain(&self, domain: Box<dyn IommuDomain + Send>) {
         let root = domain.root().as_usize() as u64;
         drop(domain);
-        let known = self.units.lock().iter_mut().find_map(|u| u.ids.remove(root));
-        if known.is_some() {
-            // SAFETY: дерево построил `VtdDomain` из страниц `alloc`;
-            // устройство отвязано, кэши домена сброшены (контракт
-            // трейта), самого домена уже нет.
-            unsafe { free_tree(root, self.hhdm, self.alloc) };
-        }
+        let levels = {
+            let mut state = self.state.lock();
+            let Some((unit, _)) = state.owner_of(root) else { return };
+            unit.ids.remove(root);
+            unit.levels
+        };
+        // SAFETY: `DomainTables` built the tree from pages of `alloc`; no
+        // device is in the domain and the unit has forgotten it (the
+        // trait's contract), and the domain itself is gone.
+        unsafe { free_tree(root, levels, self.hhdm, self.alloc) };
     }
 
     fn attach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
         let root = domain.root().as_usize() as u64;
-        let mut units = self.units.lock();
-        let at = unit_index(&units, dev).ok_or(IommuError::NotBehind)?;
-        let unit = &mut units[at];
+        let mut state = self.state.lock();
+        let unit = state.unit_of(dev)?;
         let did = unit.ids.get(root).ok_or(IommuError::NotBehind)?.did;
-        trace_point("vtd: set_context");
-        unit.set_context(dev, did, root)?;
-        trace_point("vtd: inval_iotlb");
-        unit.inval_iotlb_domain(did)?;
-        trace_point("vtd: attach готов");
-        Ok(())
+        unit.report_faults();
+        unit.set_context(dev.as_u32() as u16, Some((root, did)))?;
+        let d = unit.iotlb(Granularity::Domain, did, 0, 0);
+        Ok(unit.run(&[d])?)
     }
 
     fn detach(&self, dev: DeviceId) -> Result<(), IommuError> {
-        let mut units = self.units.lock();
-        let at = unit_index(&units, dev).ok_or(IommuError::NotBehind)?;
-        Ok(units[at].clear_context(dev)?)
+        let mut state = self.state.lock();
+        let unit = state.unit_of(dev)?;
+        let id = dev.as_u32() as u16;
+        unit.report_faults();
+        Ok(unit.set_context(id, unit.reserved_of(id))?)
     }
 
     fn iova_window(&self, dev: DeviceId) -> (DmaAddress, usize) {
-        let units = self.units.lock();
-        let bits = unit_index(&units, dev).map_or(47, |at| units[at].mgaw_bits().min(47));
+        let bits = self.state.lock().unit_of(dev).map_or(47, |u| u.address_bits().min(47));
         (DmaAddress::new(0x1000), (1 << bits) - 0x1000)
     }
 
-    fn untranslated(&self) -> &'static [(u64, u64)] {
-        &[crate::iommu_tables::MSI_WINDOW]
+    fn reserved(
+        &self,
+        dev: DeviceId,
+        each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
+    ) -> Result<(), IommuError> {
+        reserved(&[MSI_WINDOW], &self.regions, dev, each)
     }
+}
+
+// ---------- Interrupts ----------
+
+/// The message that raises entry `index`: remappable format (bit 4), the
+/// index in bits 19:5, no subhandle.
+const fn message(index: u16) -> MsiMessage {
+    MsiMessage { address: MSI_WINDOW.0 | 1 << 4 | (index as u64) << 5, data: 0 }
 }
 
 impl MsiController for Vtd {
-    fn alloc_message(&self, irq: IrqId, cpu: Option<CpuId>) -> Result<MsiMessage, MsiError> {
-        self.alloc_message_for(irq, cpu, None)
-    }
-
-    fn alloc_message_for(
-        &self,
-        irq: IrqId,
-        cpu: Option<CpuId>,
-        source_id: Option<u16>,
-    ) -> Result<MsiMessage, MsiError> {
-        Vtd::alloc_message_for(self, irq, cpu, source_id)
+    fn alloc_message(&self, irq: IrqId, apic: CpuId, source: DeviceId) -> Result<MsiMessage, MsiError> {
+        let index = irq.as_u32() as usize;
+        if !irq.is_msi() {
+            return Err(MsiError::InvalidIndex);
+        }
+        let mut state = self.state.lock();
+        if state.lines[index].is_none() {
+            let unit = state.topology.unit_of(source).ok_or(MsiError::Unsupported)?;
+            let line = Line {
+                unit,
+                source: Some(source.as_u32() as u16),
+                vector: crate::irq::msi_vector(irq.as_u32()),
+                level: false,
+            };
+            if state.direct(index, line, apic.as_u32()).is_err() {
+                // The unit may have seen the entry. The next owner of the
+                // line gets it only with a confirmed invalidation.
+                if let Some(unit) = state.units[unit].as_mut() {
+                    let _ = unit.set_entry(index as u16, None);
+                }
+                return Err(MsiError::Unsupported);
+            }
+        }
+        Ok(message(index as u16))
     }
 
     fn free_message(&self, irq: IrqId) -> Result<(), MsiError> {
-        // Шаг 12 (IRTE-освобождение по линии): погасить запись IRTE
-        // (not-present + IEC-инвалидация), затем снять пару «линия →
-        // хендл» и вернуть хендл в пул — следующий alloc линии
-        // переиспользует его. Невыданной линии честно отказываем.
-        let mut book = self.irq_handles.lock();
-        let handle = book.handle_of(irq).ok_or(MsiError::NotAllocated)?;
-        self.units.lock()[0].clear_irte(handle).map_err(|_| MsiError::Unsupported)?;
-        let _ = book.take(irq);
+        let index = irq.as_u32() as usize;
+        let mut state = self.state.lock();
+        let line = state.lines.get(index).copied().flatten().ok_or(MsiError::NotAllocated)?;
+        let unit = state.units[line.unit].as_mut().ok_or(MsiError::NotAllocated)?;
+        unit.set_entry(index as u16, None).map_err(|_| MsiError::Unsupported)?;
+        state.lines[index] = None;
         Ok(())
     }
 
-    fn route_message(&self, irq: IrqId, cpu: CpuId) -> Result<(), MsiError> {
-        Vtd::route_message(self, irq, cpu)
+    fn route_message(&self, irq: IrqId, apic: CpuId) -> Result<(), MsiError> {
+        let index = irq.as_u32() as usize;
+        let mut state = self.state.lock();
+        let line = state.lines.get(index).copied().flatten().ok_or(MsiError::NotAllocated)?;
+        state.direct(index, line, apic.as_u32()).map_err(|_| MsiError::Unsupported)
     }
 }
 
-// ---------- Трассировка DMA-пути (диагностика смоука) ----------
-
-/// Sink трассировки: ядро регистрирует на boot'е (serial); no-op в
-/// host-тестах арх-слоя. Тот же паттерн, что system_impl::TRACE —
-/// слои не пересекаются.
-static TRACE: spin::Once<fn(&str)> = spin::Once::new();
-
-/// Подключить sink (однократно, boot).
-pub fn set_trace_sink(f: fn(&str)) {
-    TRACE.call_once(|| f);
-}
-
-/// Записать точку трассировки.
-pub(crate) fn trace_point(what: &str) {
-    if let Some(f) = TRACE.get() {
-        f(what);
-    }
-}
-
-/// Трассировка с форматированной строкой (diag-дамп регистров QI).
-pub(crate) fn trace_point2(msg: &str) {
-    if let Some(f) = TRACE.get() {
-        f(msg);
+impl LineRemap for Vtd {
+    fn direct(&self, line: u32, vector: u8, apic: u32, level: bool) -> Result<u16, IrqError> {
+        if line >= MSI_IRQ_BASE {
+            return Err(IrqError::InvalidIrq);
+        }
+        let mut state = self.state.lock();
+        let (unit, source) = state.ioapic.ok_or(IrqError::Unsupported)?;
+        state
+            .direct(line as usize, Line { unit, source, vector, level }, apic)
+            .map_err(|_| IrqError::Unsupported)?;
+        Ok(line as u16)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    //! Host-тесты реестра IRTE-хендлов (`IrteBook`, шаг 12):
-    //! освобождение по линии — чистая логика, железо (запись IRTE,
-    //! IEC-инвалидация) — тонкая обвязка, её проверяет загрузка в QEMU.
-
+pub(crate) mod tests {
     use super::*;
+    use crate::dmar::tests::{buses, dmar, drhd, rmrr};
+    use crate::test_support;
+    use crate::vtd_model::*;
+    use std::vec;
+    use system_types::traits::iommu::DmaFlags;
+    use system_types::traits::vm::{PageSize, PhysicalAddress};
 
-    #[test]
-    fn alloc_skips_format_handles_and_is_monotonic() {
-        let mut book = IrteBook::new();
-        // Первая сотня: 1..0xF, затем пропуск 0x10, 0x11..
-        let mut seen = Vec::new();
-        for _ in 0..100 {
-            seen.push(book.alloc().unwrap());
-        }
-        // Ни один хендл не попадает в поле формата MSI-адреса.
-        assert!(seen.iter().all(|h| h & 0xF != 0), "хендлы кратные 0x10 запрещены");
-        // Монотонность свежих хендлов (пул пуст).
-        assert!(seen.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(seen[0], 1, "счётчик начинается с 1 (0 — не хендл)");
-        assert_eq!(seen[14], 0xF, "последняя выдача перед пропуском 0x10");
-        assert_eq!(seen[15], 0x11, "0x10 пропущен: поле формата адреса");
-        assert_eq!(seen[30], 0x21, "0x20 пропущен тоже");
+    /// 00:02.0, behind the unit that serves nobody else.
+    const GPU: u16 = 0x0010;
+    /// 00:14.0 and 03:00.0, behind the unit for the rest.
+    const USB: u16 = 0x00A0;
+    const NIC: u16 = 0x0300;
+    pub const IOAPIC: u16 = 0xF0F8;
+
+    const RW: DmaFlags = DmaFlags::READ.union(DmaFlags::WRITE);
+
+    pub struct Board {
+        pub vtd: Vtd,
+        gpu: Handle,
+        pub rest: Handle,
     }
 
-    #[test]
-    fn alloc_exhausts_at_ir_table_size() {
-        let mut book = IrteBook::new();
-        // Размер IR-таблицы 2^(IR_ORDER+1) = 16384 записей; хендлы
-        // выдаются из 1..16384 минус кратные 0x10 → 15360 выдач.
-        let mut n = 0usize;
-        loop {
-            match book.alloc() {
-                Ok(_) => n += 1,
-                Err(MsiError::Exhausted) => break,
-                Err(e) => panic!("неожиданная ошибка: {e:?}"),
+    /// A desktop board after its firmware: two units, both left running,
+    /// the IO-APIC behind the second.
+    fn board(gpu: Unit, rest: Unit, regions: &[Vec<u8>], x2apic: bool) -> Result<Board, VtdError> {
+        test_support::setup();
+        let (gpu_base, gpu) = plug(Device::Unit(gpu.used_by_firmware(GPU)));
+        let (rest_base, rest) = plug(Device::Unit(rest.used_by_firmware(USB)));
+        let mut table = vec![
+            drhd(false, gpu_base, &[(1, 0, 0, &[2, 0])]),
+            drhd(true, rest_base, &[(3, 2, 0xF0, &[31, 0])]),
+        ];
+        table.extend(regions.iter().cloned());
+        let table = dmar(&table);
+        let platform = Platform { x2apic, ioapic: Some(2), bridge_buses: &buses, ours: &|_, _| false };
+        let vtd = Vtd::init(
+            &DmarTable::new(&table).unwrap(),
+            test_support::alloc(),
+            crate::state::hhdm(),
+            &platform,
+        )?;
+        Ok(Board { vtd, gpu, rest })
+    }
+
+    pub fn desktop(regions: &[Vec<u8>]) -> Board {
+        let unit = || Unit::new(DESKTOP_CAP, DESKTOP_ECAP);
+        board(unit(), unit(), regions, true).unwrap()
+    }
+
+    fn dev(id: u16) -> DeviceId {
+        DeviceId::new(u32::from(id))
+    }
+
+    /// What the kernel's bridge does for a driver.
+    fn attach(vtd: &Vtd, id: u16) -> Box<dyn IommuDomain + Send> {
+        let mut domain = vtd.new_domain(dev(id)).unwrap();
+        vtd.attach(dev(id), &mut *domain).unwrap();
+        domain
+    }
+
+    fn map(vtd: &Vtd, domain: &mut dyn IommuDomain, iova: u64, phys: u64, len: usize, rights: DmaFlags) {
+        let at = DmaAddress::new(iova as usize);
+        domain.map(at, PhysicalAddress::new(phys as usize), len, PageSize::Kb4, rights).unwrap();
+        vtd.flush_domain_after_map(domain, at, len).unwrap();
+    }
+
+    fn unmap(vtd: &Vtd, domain: &mut dyn IommuDomain, iova: u64, len: usize) {
+        let at = DmaAddress::new(iova as usize);
+        domain.unmap(at, len).unwrap();
+        vtd.flush_domain_after_unmap(domain, at, len).unwrap();
+    }
+
+    fn leave(vtd: &Vtd, id: u16, domain: Box<dyn IommuDomain + Send>) {
+        vtd.detach(dev(id)).unwrap();
+        vtd.flush_whole_domain(&*domain).unwrap();
+        vtd.retire_domain(domain);
+    }
+
+    /// A driver's whole life with its device, on any kind of unit.
+    fn a_driver_comes_and_goes(b: &Board) {
+        let refused = |unit: Handle, id| {
+            for address in [0, 0x5000, 0x3F000, 0x7000_0000] {
+                for write in [false, true] {
+                    let r = unit.unit(|u| u.dma(id, address, write));
+                    assert!(matches!(r, Err(NO_ROOT | NO_CONTEXT)), "{id:#x} {address:#x}: {r:x?}");
+                }
             }
-        }
-        let cap = 1usize << (IR_ORDER + 1);
-        let skipped = (cap - 1) / 16; // 0x10..0x3FF0: 1023 штуки
-        assert_eq!(n, cap - 1 - skipped, "выданы все хендлы, кроме поля формата");
-        // Дальше — только отказ: счётчик не перевыдаётся.
-        assert_eq!(book.alloc(), Err(MsiError::Exhausted));
-    }
-
-    #[test]
-    fn take_recycles_handles_lifo() {
-        let mut book = IrteBook::new();
-        let a = book.alloc().unwrap();
-        let b = book.alloc().unwrap();
-        let c = book.alloc().unwrap();
-        book.insert(IrqId::new(5), a, Some(0x11), false);
-        book.insert(IrqId::new(6), b, None, false);
-        book.insert(IrqId::new(7), c, None, false);
-        // Снимаем среднюю линию: хендл уходит в пул (LIFO).
-        assert_eq!(book.take(IrqId::new(6)), Some(b));
-        // Следующий alloc — реюз освобождённого хендла, не нового.
-        assert_eq!(book.alloc().unwrap(), b, "LIFO-реюз хендла линии 6");
-        // Линия 6 больше не живая: повторный take — None.
-        assert_eq!(book.take(IrqId::new(6)), None);
-    }
-
-    #[test]
-    fn handle_of_is_idempotent_per_line() {
-        let mut book = IrteBook::new();
-        let h1 = book.alloc().unwrap();
-        let h2 = book.alloc().unwrap();
-        let h3 = book.alloc().unwrap();
-        book.insert(IrqId::new(1), h1, None, false);
-        book.insert(IrqId::new(2), h2, Some(0x22), false);
-        book.insert(IrqId::new(3), h3, None, false);
-        // Живая линия видна ровно своим хендлом.
-        assert_eq!(book.handle_of(IrqId::new(2)), Some(h2));
-        assert_eq!(book.handle_of(IrqId::new(9)), None);
-        // Параметры записи линии — маршруту (route_message).
-        assert_eq!(book.line_of(IrqId::new(2)).map(|l| l.source_id), Some(Some(0x22)));
-        assert!(book.line_of(IrqId::new(9)).is_none());
-        // Снятие линии гасит её; чужие — не задеты.
-        assert_eq!(book.take(IrqId::new(2)), Some(h2));
-        assert_eq!(book.handle_of(IrqId::new(2)), None);
-        assert!(book.line_of(IrqId::new(2)).is_none(), "снятая линия теряет и параметры");
-        assert_eq!(book.handle_of(IrqId::new(1)), Some(h1));
-        assert_eq!(book.handle_of(IrqId::new(3)), Some(h3));
-    }
-
-    #[test]
-    fn exhaustion_recovers_after_take() {
-        let mut book = IrteBook::new();
-        // Первая линия — единственная, что выживет после исчерпания.
-        let first = book.alloc().unwrap();
-        book.insert(IrqId::new(0), first, None, false);
-        // Выжигаем все остальные хендлы.
-        while book.alloc().is_ok() {}
-        assert_eq!(book.alloc(), Err(MsiError::Exhausted));
-        // Снятие единственной живой линии возвращает хендл в пул —
-        // аллокатор восстанавливается без переинициализации.
-        assert_eq!(book.take(IrqId::new(0)), Some(first));
-        assert_eq!(book.alloc().unwrap(), first, "хендл снятой линии снова выдан");
-    }
-
-    #[test]
-    fn remapped_message_carries_handle_in_address() {
-        // Договор адреса remappable-MSI: хендл — биты 19:5, XTD — бит 4.
-        let msg = MsiRemapMsg::remapped(0x11);
-        assert_eq!(msg.address & 0xFEE0_0000, 0xFEE0_0000);
-        assert_eq!((msg.address >> 5) & 0xFFFF, 0x11);
-        assert_eq!(msg.address & (1 << 4), 1 << 4, "XTD-бит установлен");
-        assert_eq!(msg.data, 0, "subhandle = 0");
-    }
-
-    fn audit_domain() -> VtdDomain {
-        crate::test_support::setup();
-        let hhdm = crate::state::hhdm();
-        let alloc: &'static dyn SystemPageAllocator = crate::test_support::alloc();
-        let sspt = HwPages::alloc_zeroed(1, alloc, hhdm).unwrap();
-        VtdDomain { ssptptr: sspt.phys, hhdm, alloc, mgaw_bits: 48 }
-    }
-
-    /// The whole range must be within the unit's address width: checking
-    /// its start alone let the tail through, and the unit refused it.
-    #[test]
-    fn a_range_that_ends_beyond_the_address_width_is_refused() {
-        let _arena = crate::test_support::arena_lock();
-        let mut d = audit_domain();
-        d.mgaw_bits = 39;
-        let phys = PhysicalAddress::new(0x5000_0000);
-        let top = 1usize << 39;
-        let mut map = |iova: usize, len| {
-            d.map(DmaAddress::new(iova), phys, len, PageSize::Kb4, DmaFlags::READ)
         };
-        assert_eq!(map(top - 0x1000, 0x1000), Ok(()), "the last page fits");
-        assert_eq!(map(top - 0x2000, 0x3000), Err(IommuError::OutOfRegion));
-        assert_eq!(map(top, 0x1000), Err(IommuError::OutOfRegion));
-        assert_eq!(map(usize::MAX & !0xFFF, 0x2000), Err(IommuError::OutOfRegion), "no wrap-around");
+        refused(b.gpu, GPU);
+        refused(b.rest, USB);
+        refused(b.rest, NIC);
+        for round in 0..3 {
+            let mut usb = attach(&b.vtd, USB);
+            let mut gpu = attach(&b.vtd, GPU);
+            // The tables grow under a device that is already looking.
+            let look = |unit: Handle, id, address, write| unit.unit(|u| u.dma(id, address, write));
+            assert_eq!(look(b.rest, USB, 0x5000, false), Err(NO_READ), "round {round}");
+            map(&b.vtd, &mut *usb, 0x5000, 0x1234_5000, 0x3000, RW);
+            map(&b.vtd, &mut *usb, 0x8000, 0x5678_9000, 0x1000, DmaFlags::READ);
+            map(&b.vtd, &mut *usb, 0x9000, 0x5678_A000, 0x1000, DmaFlags::WRITE);
+            map(&b.vtd, &mut *gpu, 0x5000, 0x4000_0000, 0x1000, RW);
+            assert_eq!(look(b.rest, USB, 0x7123, true), Ok(0x1234_7123));
+            assert_eq!(look(b.rest, USB, 0x8010, false), Ok(0x5678_9010));
+            assert_eq!(look(b.rest, USB, 0x8010, true), Err(NO_WRITE));
+            assert_eq!(look(b.rest, USB, 0x9010, true), Ok(0x5678_A010));
+            assert_eq!(look(b.rest, USB, 0x9010, false), Err(NO_READ));
+            assert_eq!(look(b.rest, USB, 0xA000, false), Err(NO_READ));
+            assert_eq!(look(b.gpu, GPU, 0x5000, true), Ok(0x4000_0000));
+            assert_eq!(look(b.gpu, GPU, 0x6000, true), Err(NO_WRITE));
+            refused(b.rest, NIC);
+            // Exactly the unmapped range is gone, cached or not.
+            unmap(&b.vtd, &mut *usb, 0x6000, 0x2000);
+            assert_eq!(look(b.rest, USB, 0x5000, true), Ok(0x1234_5000));
+            assert_eq!(look(b.rest, USB, 0x6000, true), Err(NO_WRITE));
+            assert_eq!(look(b.rest, USB, 0x7123, true), Err(NO_WRITE));
+            assert_eq!(look(b.rest, USB, 0x8010, false), Ok(0x5678_9010));
+            // The same address again, another page.
+            map(&b.vtd, &mut *usb, 0x6000, 0x7000_0000, 0x1000, RW);
+            assert_eq!(look(b.rest, USB, 0x6000, true), Ok(0x7000_0000));
+            leave(&b.vtd, USB, usb);
+            refused(b.rest, USB);
+            assert_eq!(look(b.gpu, GPU, 0x5000, true), Ok(0x4000_0000));
+            leave(&b.vtd, GPU, gpu);
+            refused(b.gpu, GPU);
+        }
     }
 
-    /// audit: DMA_MAP accepts WRITE without READ (rights 0b10).
     #[test]
-    fn audit_write_only_mapping_can_be_unmapped() {
-        let _arena = crate::test_support::arena_lock();
-        let mut d = audit_domain();
-        let iova = DmaAddress::new(0x1000);
-        d.map(iova, PhysicalAddress::new(0x5000_0000), 4096, PageSize::Kb4, DmaFlags::WRITE).unwrap();
-        assert_eq!(d.unmap(iova, 4096), Ok(PhysicalAddress::new(0x5000_0000)));
+    fn a_device_reaches_only_what_it_is_given() {
+        let _arena = test_support::arena_lock();
+        // Desktop chips; three levels only (Sandy Bridge); a unit that
+        // snoops; one that also remembers absent entries (a hypervisor's);
+        // one without page-selective invalidations.
+        let kinds = [
+            (DESKTOP_CAP, DESKTOP_ECAP),
+            (DESKTOP_CAP & !CAP_SAGAW_48 | CAP_SAGAW_39, DESKTOP_ECAP & !ECAP_SC),
+            (DESKTOP_CAP, DESKTOP_ECAP | ECAP_C),
+            (DESKTOP_CAP | CAP_CM, DESKTOP_ECAP | ECAP_C),
+            (DESKTOP_CAP & !CAP_PSI & !CAP_DRAIN, DESKTOP_ECAP),
+        ];
+        for (cap, ecap) in kinds {
+            let b = board(Unit::new(cap, ecap), Unit::new(cap, ecap), &[], true).unwrap();
+            a_driver_comes_and_goes(&b);
+        }
     }
 
-    /// audit: a map that fails half way must leave nothing the device
-    /// can reach: the caller records no mapping for it.
     #[test]
-    fn audit_failed_map_leaves_no_pages() {
-        let _arena = crate::test_support::arena_lock();
-        let mut d = audit_domain();
-        let a = crate::test_support::alloc();
-        // PDPT + PD + the first PT succeed, the second PT does not.
-        a.fail_after.store(a.issued_frames() + 3, core::sync::atomic::Ordering::Relaxed);
-        let iova = DmaAddress::new(4 << 20);
-        let r = d.map(iova, PhysicalAddress::new(0x5000_0000), 4 << 20, PageSize::Kb4, DmaFlags::READ | DmaFlags::WRITE);
-        a.fail_after.store(0, core::sync::atomic::Ordering::Relaxed);
-        assert_eq!(r, Err(IommuError::OutOfMemory));
-        assert!(d.translate(iova).is_none(), "still mapped: {:?}", d.translate(iova));
+    fn a_wide_range_is_gone_after_one_flush() {
+        let _arena = test_support::arena_lock();
+        let b = desktop(&[]);
+        let mut usb = attach(&b.vtd, USB);
+        // Two leaf tables and an end that no single small block covers.
+        let (base, len) = (0x1F_D000u64, 0x40_5000usize);
+        map(&b.vtd, &mut *usb, base, 0x1000_0000, len, RW);
+        let pages = [0, 0x3000, 0x20_3000, len as u64 - 0x1000];
+        for off in pages {
+            assert_eq!(b.rest.unit(|u| u.dma(USB, base + off, true)), Ok(0x1000_0000 + off));
+        }
+        assert_eq!(b.rest.unit(|u| u.dma(USB, base + len as u64, true)), Err(NO_WRITE));
+        unmap(&b.vtd, &mut *usb, base, len);
+        for off in pages {
+            assert_eq!(b.rest.unit(|u| u.dma(USB, base + off, true)), Err(NO_WRITE));
+        }
+    }
+
+    #[test]
+    fn the_window_ends_where_the_unit_stops_translating() {
+        let _arena = test_support::arena_lock();
+        let b = desktop(&[]);
+        let (base, len) = b.vtd.iova_window(dev(USB));
+        assert_eq!((base.as_usize(), base.as_usize() + len), (0x1000, 1 << 39));
+        let mut usb = attach(&b.vtd, USB);
+        map(&b.vtd, &mut *usb, (1 << 39) - 0x1000, 0x5000_0000, 0x1000, RW);
+        assert_eq!(b.rest.unit(|u| u.dma(USB, (1 << 39) - 1, true)), Ok(0x5000_0FFF));
+        let beyond = usb.map(
+            DmaAddress::new((1 << 39) - 0x1000),
+            PhysicalAddress::new(0x5000_0000),
+            0x2000,
+            PageSize::Kb4,
+            RW,
+        );
+        assert_eq!(beyond, Err(IommuError::OutOfRegion));
+    }
+
+    #[test]
+    fn firmware_regions_are_there_with_and_without_a_driver() {
+        let _arena = test_support::arena_lock();
+        let b = desktop(&[
+            rmrr(0x7B00_0000, 0x7B00_1FFF, &[(1, 0, 0, &[2, 0])]),
+            rmrr(0x7A10_0000, 0x7A10_0FFF, &[(1, 0, 0, &[20, 0])]),
+        ]);
+        let usb_sees = |address| b.rest.unit(|u| u.dma(USB, address, true));
+        assert_eq!(usb_sees(0x7A10_0040), Ok(0x7A10_0040), "before any driver");
+        assert_eq!(usb_sees(0x7B00_0000), Err(NO_WRITE), "another device's region");
+        assert_eq!(b.gpu.unit(|u| u.dma(GPU, 0x7B00_1000, false)), Ok(0x7B00_1000));
+        assert!(matches!(b.rest.unit(|u| u.dma(NIC, 0x7A10_0000, false)), Err(NO_ROOT | NO_CONTEXT)));
+
+        let mut reserved = vec![];
+        b.vtd.reserved(dev(USB), &mut |base, len| Ok(reserved.push((base, len)))).unwrap();
+        assert_eq!(reserved, [(0xFEE0_0000, 0x10_0000), (0x7A10_0000, 0x1000)]);
+
+        let mut domain = attach(&b.vtd, USB);
+        map(&b.vtd, &mut *domain, 0x5000, 0x1234_5000, 0x1000, RW);
+        assert_eq!(usb_sees(0x7A10_0040), Ok(0x7A10_0040), "the driver's domain has it");
+        assert_eq!(usb_sees(0x5000), Ok(0x1234_5000));
+        leave(&b.vtd, USB, domain);
+        assert_eq!(usb_sees(0x7A10_0040), Ok(0x7A10_0040), "and it stays after the driver");
+        assert_eq!(usb_sees(0x5000), Err(NO_WRITE), "the driver's memory does not");
+    }
+
+    #[test]
+    fn only_the_owner_of_a_line_raises_it() {
+        let _arena = test_support::arena_lock();
+        let b = desktop(&[]);
+        let line = |n| IrqId::new(MSI_IRQ_BASE + n);
+        let vector = |n| crate::irq::msi_vector(MSI_IRQ_BASE + n);
+        let raise = |unit: Handle, id, m: MsiMessage| unit.unit(|u| u.interrupt(id, m.address, m.data));
+        let to = |n, apic| Ok(Interrupt { vector: vector(n), apic, level: false });
+
+        assert_eq!(b.vtd.alloc_message(IrqId::new(3), CpuId::new(0), dev(USB)), Err(MsiError::InvalidIndex));
+        assert_eq!(raise(b.rest, USB, message(70)), Err(NO_IRTE), "the entry the firmware left");
+        let usb = b.vtd.alloc_message(line(6), CpuId::new(4), dev(USB)).unwrap();
+        let gpu = b.vtd.alloc_message(line(7), CpuId::new(5), dev(GPU)).unwrap();
+        assert_eq!(raise(b.rest, USB, usb), to(6, 4));
+        assert_eq!(raise(b.gpu, GPU, gpu), to(7, 5), "in the unit of its device");
+        assert_eq!(raise(b.rest, NIC, usb), Err(WRONG_SOURCE));
+        assert_eq!(raise(b.rest, USB ^ 1, usb), Err(WRONG_SOURCE), "another function");
+        assert_eq!(raise(b.rest, USB, gpu), Err(NO_IRTE));
+        let ordinary = MsiMessage { address: 0xFEE0_4000, data: 0x31 };
+        assert_eq!(raise(b.rest, USB, ordinary), Err(ORDINARY_FORMAT), "a vector of its own choice");
+        assert_eq!(b.vtd.alloc_message(line(6), CpuId::new(4), dev(USB)), Ok(usb), "asked again");
+
+        b.vtd.route_message(line(6), CpuId::new(0x1_0002)).unwrap();
+        assert_eq!(raise(b.rest, USB, usb), to(6, 0x1_0002));
+        b.vtd.free_message(line(6)).unwrap();
+        assert_eq!(raise(b.rest, USB, usb), Err(NO_IRTE));
+        assert_eq!(b.vtd.free_message(line(6)), Err(MsiError::NotAllocated));
+        assert_eq!(b.vtd.route_message(line(6), CpuId::new(1)), Err(MsiError::NotAllocated));
+        // The line's next owner: another device, behind another unit.
+        let again = b.vtd.alloc_message(line(6), CpuId::new(1), dev(GPU)).unwrap();
+        assert_eq!(raise(b.gpu, GPU, again), to(6, 1));
+        assert_eq!(raise(b.rest, USB, again), Err(NO_IRTE));
+    }
+
+    #[test]
+    fn eight_bit_destinations_if_one_unit_knows_no_others() {
+        let _arena = test_support::arena_lock();
+        let old = Unit::new(DESKTOP_CAP, DESKTOP_ECAP & !ECAP_EIM);
+        let b = board(old, Unit::new(DESKTOP_CAP, DESKTOP_ECAP), &[], true).unwrap();
+        assert!(!b.vtd.eime(), "one mode for the machine");
+        let line = IrqId::new(MSI_IRQ_BASE);
+        let m = b.vtd.alloc_message(line, CpuId::new(0xAB), dev(USB)).unwrap();
+        let seen = b.rest.unit(|u| u.interrupt(USB, m.address, m.data)).unwrap();
+        assert_eq!(seen.apic, 0xAB);
+        assert_eq!(b.vtd.route_message(line, CpuId::new(0x102)), Err(MsiError::Unsupported));
+        let seen = b.rest.unit(|u| u.interrupt(USB, m.address, m.data)).unwrap();
+        assert_eq!(seen.apic, 0xAB, "a refusal changes nothing");
+        assert!(desktop(&[]).vtd.eime());
+    }
+
+    #[test]
+    fn a_unit_that_is_not_there_costs_only_its_devices() {
+        let _arena = test_support::arena_lock();
+        let b = board(Unit::new(u64::MAX, u64::MAX), Unit::new(DESKTOP_CAP, DESKTOP_ECAP), &[], true).unwrap();
+        assert!(!b.vtd.manages(dev(GPU)));
+        assert_eq!(b.vtd.new_domain(dev(GPU)).err(), Some(IommuError::NotBehind));
+        assert_eq!(
+            b.vtd.alloc_message(IrqId::new(MSI_IRQ_BASE), CpuId::new(0), dev(GPU)),
+            Err(MsiError::Unsupported)
+        );
+        assert!(b.vtd.manages(dev(USB)));
+        leave(&b.vtd, USB, attach(&b.vtd, USB));
+        let nobody = board(Unit::new(u64::MAX, u64::MAX), Unit::new(u64::MAX, u64::MAX), &[], true);
+        assert_eq!(nobody.err(), Some(VtdError::NotPresent));
+    }
+
+    #[test]
+    fn a_unit_the_kernel_cannot_rely_on_stops_the_boot() {
+        let _arena = test_support::arena_lock();
+        for (cap, ecap) in [
+            (DESKTOP_CAP, DESKTOP_ECAP & !ECAP_QI),
+            (DESKTOP_CAP, DESKTOP_ECAP & !ECAP_IR),
+            (DESKTOP_CAP & !CAP_SAGAW_48, DESKTOP_ECAP),
+        ] {
+            let good = Unit::new(DESKTOP_CAP, DESKTOP_ECAP);
+            let r = board(Unit::new(cap, ecap), good, &[], true);
+            assert!(matches!(r, Err(VtdError::Unsupported(_))), "{cap:#x} {ecap:#x}");
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_invalidation_is_an_error_and_its_late_answer_is_no_ones() {
+        let _arena = test_support::arena_lock();
+        let b = desktop(&[]);
+        let mut usb = attach(&b.vtd, USB);
+        map(&b.vtd, &mut *usb, 0x5000, 0x1234_5000, 0x2000, RW);
+        assert_eq!(b.rest.unit(|u| u.dma(USB, 0x5000, true)), Ok(0x1234_5000));
+        b.rest.unit(|u| u.deaf = true);
+        let (at, page) = (DmaAddress::new(0x5000), 0x1000);
+        usb.unmap(at, page).unwrap();
+        assert_eq!(b.vtd.flush_domain_after_unmap(&*usb, at, page), Err(IommuError::NotFlushed));
+        assert_eq!(b.rest.unit(|u| u.dma(USB, 0x5000, true)), Ok(0x1234_5000), "it still reaches the page");
+        // Nothing more is queued: the ring of a dead unit does not wrap.
+        for _ in 0..1000 {
+            assert_eq!(b.vtd.flush_domain_after_unmap(&*usb, at, page), Err(IommuError::NotFlushed));
+        }
+        assert_eq!(b.vtd.free_message(IrqId::new(MSI_IRQ_BASE)), Err(MsiError::NotAllocated));
+        // The other unit does not care.
+        leave(&b.vtd, GPU, attach(&b.vtd, GPU));
+        // It wakes up and answers what it was asked long ago.
+        b.rest.unit(|u| u.wake());
+        assert_eq!(b.rest.unit(|u| u.dma(USB, 0x5000, true)), Err(NO_WRITE));
+        unmap(&b.vtd, &mut *usb, 0x6000, page);
+        assert_eq!(b.rest.unit(|u| u.dma(USB, 0x6000, true)), Err(NO_WRITE));
+    }
+
+    #[test]
+    fn faults_are_read_and_their_records_freed() {
+        let _arena = test_support::arena_lock();
+        let b = desktop(&[]);
+        for address in 0..5u64 {
+            let _ = b.rest.unit(|u| u.dma(NIC, address << 12, false));
+        }
+        assert_eq!(b.rest.unit(|u| u.pending_faults()), (2, true), "two records and an overflow");
+        b.vtd.report_faults();
+        assert_eq!(b.rest.unit(|u| u.pending_faults()), (0, false));
+        // The interrupted code holds the lock: no waiting.
+        let _ = b.rest.unit(|u| u.interrupt(NIC, 0xFEE0_0000, 0x31));
+        let state = b.vtd.state.lock();
+        b.vtd.report_faults();
+        drop(state);
+        assert_eq!(b.rest.unit(|u| u.pending_faults()).0, 1);
+        b.vtd.report_faults();
+        assert_eq!(b.rest.unit(|u| u.pending_faults()).0, 0);
+    }
+
+    #[test]
+    fn domain_ids_come_back_with_the_pages() {
+        let _arena = test_support::arena_lock();
+        // 4 bits of domain id: 15 domains at a time.
+        let few = || Unit::new(DESKTOP_CAP & !7, DESKTOP_ECAP);
+        let b = board(few(), few(), &[], true).unwrap();
+        for _ in 0..100 {
+            leave(&b.vtd, USB, attach(&b.vtd, USB));
+        }
+        let held: Vec<_> = (0..15).map(|_| b.vtd.new_domain(dev(USB)).unwrap()).collect();
+        assert_eq!(b.vtd.new_domain(dev(USB)).err(), Some(IommuError::OutOfMemory));
+        assert!(b.vtd.new_domain(dev(GPU)).is_ok(), "each unit has its own");
+        test_support::alloc().take_freed();
+        held.into_iter().for_each(|d| b.vtd.retire_domain(d));
+        assert_eq!(test_support::alloc().take_freed().len(), 15);
+        assert!(b.vtd.new_domain(dev(USB)).is_ok());
+    }
+
+    #[test]
+    fn an_invalidation_block_covers_its_range() {
+        assert_eq!(page_block(0x5000, 0x1000), Some((0x5000, 0)));
+        assert_eq!(page_block(0x4000, 0x2000), Some((0x4000, 1)));
+        assert_eq!(page_block(0x5000, 0x2000), Some((0x4000, 2)));
+        assert_eq!(page_block(0x1F_F000, 0x2000), Some((0, 10)));
+        assert_eq!(page_block(u64::MAX & !0xFFF, 0x2000), None);
     }
 }
