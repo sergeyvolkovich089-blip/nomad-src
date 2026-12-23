@@ -1,27 +1,27 @@
 //! Индексированная бинарная куча с обратной картой `id -> позиция`.
 //!
 //! Порт из прототипа SUTURE без изменений семантики: push/pop/remove/
-//! update за O(log n), peek за O(1), всё в статических массивах — ноль
-//! аллокаций, пригодно для вызова из тика/ISR.
+//! update за O(log n), peek за O(1); память берётся один раз, при
+//! создании, — пригодно для вызова из тика/ISR.
 //!
 //! Ключ — любой `Copy + Ord` (L0 использует точный составной ключ из
 //! двух i64, см. [`crate::key`]); упаковка в u64 нужна только для L1.
 
+use alloc::boxed::Box;
+
 /// Куча с обратной картой `id -> позиция`: `item` — данные, `pos[id]` —
 /// где сидит `id` (или [`crate::NONE`]).
 pub struct Heap<K: Copy + Ord, const N: usize> {
-    item: [(K, crate::Tid); N],
+    /// In the heap, not inside: a CPU's state is built by value and moved,
+    /// and three of these would take the boot stack.
+    item: Box<[(K, crate::Tid); N]>,
     pos: [u16; N],
     len: usize,
 }
 impl<K: Copy + Ord + Default, const N: usize> Heap<K, N> {
     pub fn new() -> Self {
-        let mut item = [(K::default(), crate::NONE); N];
-        for e in item.iter_mut() {
-            *e = (K::default(), crate::NONE);
-        }
         Self {
-            item,
+            item: crate::boxed_array((K::default(), crate::NONE)),
             pos: [crate::NONE; N],
             len: 0,
         }

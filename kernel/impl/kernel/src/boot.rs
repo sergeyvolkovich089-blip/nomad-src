@@ -142,8 +142,7 @@ pub fn queue_of(cpu: CpuId) -> &'static Mutex<RunQueue> {
     &qs[cpu.as_u32() as usize]
 }
 
-/// Вершина idle-стека CPU: BSP — boot-стек, AP — аллоцированный
-/// (16 КиБ из пейджера, HHDM).
+/// Вершина idle-стека CPU: BSP — boot-стек, AP — из [`crate::kstack`].
 pub fn idle_stack_of(cpu: CpuId) -> usize {
     if cpu.as_u32() == 0 {
         return boot_stack_top();
@@ -155,6 +154,10 @@ pub fn idle_stack_of(cpu: CpuId) -> usize {
 
 /// Idle-стеки AP (вершины; индекс = cpu_id; [0] не используется).
 static IDLE_STACKS: Once<Vec<usize>> = Once::new();
+
+/// Tasks of the whole machine: sizes the registry and everything indexed
+/// by a task's number.
+pub const MAX_TASKS: usize = 4096;
 
 /// Периодический тик планировщика, нс (1 мс): новые периоды, вопрос
 /// «уступить ли», раздача ждущих. Дедлайны будильников перекрывают
@@ -324,6 +327,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     };
     ALLOCATOR.call_once(|| pager);
     say("nomad kernel: SystemPager ok, heap live");
+    assert!(memory_allocator::gallocator::set_reserve_aside(), "no memory for the heap's reserve");
     // Дымовая проверка кучи (kernel-heap: PagerSource над ALLOCATOR).
     let smoke = Vec::from([0u8; 64]);
     debug_assert_eq!(smoke.len(), 64);
@@ -333,7 +337,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     let pager = ALLOCATOR
         .get()
         .expect("ALLOCATOR только что инициализирован");
-    let watermark = (pager.total_frames() / 8).max(1024);
+    let watermark = (pager.usable_frames() / 8).max(1024);
     USER_FRAMES.call_once(|| UserFrames::new(pager, watermark));
     let uf = USER_FRAMES
         .get()
@@ -354,9 +358,10 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // арена kernel-стеков с guard-страницами под каждым стеком задачи.
     verify_kernel_wx_nx(kernel_root as u64, hhdm_base);
     let mod_cr3s: alloc::vec::Vec<u64> = modules.iter().map(|m| m.aspace_cr3).collect();
-    if crate::spawn::init_kstack_arena(kernel_root as u64, &mod_cr3s) {
-        say("nomad kernel: kstack guard arena ok");
+    if !crate::kstack::init(kernel_root as u64, &mod_cr3s) {
+        fatal("PANIC: арена kernel-стеков");
     }
+    say("nomad kernel: kstack guard arena ok");
     say(&alloc::format!(
         "nomad kernel: fpu {} (кадр {} Б, xcr0={:#x})",
         arch_x86::fpu::describe(),
@@ -415,7 +420,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
             None => t,
         }
     });
-    REGISTRY.call_once(|| TaskRegistry::new(core_count, 4096));
+    REGISTRY.call_once(|| TaskRegistry::new(core_count, MAX_TASKS));
+    crate::alarm::init(core_count, MAX_TASKS);
     // IRQ-линии: v3 — GSI-пространство таблицы ресурсов (q35: 0..23+);
     // было 16 — сид-капы RES_IRQ гасились выше 15. Шаг 25: + домен
     // MSI-линий (64..160) — привязки IRQ_BIND видят обе полосы.
@@ -426,7 +432,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
             64,
             (system_types::traits::irq::MSI_IRQ_BASE + system_types::traits::irq::MSI_IRQ_COUNT)
                 as usize,
-            4096, // same limit as TaskRegistry above
+            MAX_TASKS,
             Box::new(LapicKick),
         )
     });
@@ -482,29 +488,24 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     {
         let mut qs: Vec<Mutex<RunQueue>> = Vec::new();
         let (mut rq0, _cluster) = RunQueue::new_shared(0, cpu_khz);
-        rq0.bind_registry(4096);
+        rq0.bind_registry(MAX_TASKS);
         rq0.set_clock(clock_ns);
         qs.push(Mutex::new(*rq0));
         for cpu in 1..core_count {
             let cluster = qs[0].lock().cluster();
             let mut rq = RunQueue::new_in_cluster(cluster, cpu as u8, cpu_khz);
-            rq.bind_registry(4096);
+            rq.bind_registry(MAX_TASKS);
             rq.set_clock(clock_ns);
             qs.push(Mutex::new(*rq));
         }
         QUEUES.call_once(|| qs);
     }
-    // idle-стеки AP: 16 КиБ из пейджера на CPU (вершина = HHDM-адрес).
+    // idle-стеки AP: 16 КиБ с guard-страницей на CPU.
     {
-        let pager = ALLOCATOR.get().unwrap();
         let mut stacks: Vec<usize> = Vec::new();
         stacks.push(0); // [0]: BSP — boot-стек (idle_stack_of)
         for _ in 1..core_count {
-            let ks = pager
-                .alloc_frames(4)
-                .unwrap_or_else(|e| fatal_err("PANIC: idle-стек AP: ", &e));
-            let top = (pager.virt(ks.phys()) as usize) + (4 << 12);
-            stacks.push(top);
+            stacks.push(crate::kstack::alloc().unwrap_or_else(|| fatal("PANIC: idle-стек AP")));
         }
         IDLE_STACKS.call_once(|| stacks);
     }
@@ -774,12 +775,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         seeded += 1;
     }
 
-    // Задача модуля 0: kernel-стек из пейджера (16 КиБ, с guard-страницей).
-    let ks = pager
-        .alloc_frames(4)
-        .unwrap_or_else(|e| fatal_err("PANIC: kernel-стек: ", &e));
-    let ks_top = crate::spawn::alloc_guarded_kstack(ks.phys())
-        .unwrap_or_else(|| (pager.virt(ks.phys()) as usize) + (4 << 12));
+    // Задача модуля 0: kernel-стек 16 КиБ с guard-страницей.
+    let ks_top = crate::kstack::alloc().unwrap_or_else(|| fatal("PANIC: kernel-стек"));
     // XSAVE-кадр юзера (И11, шаг 11): 4К-выровненный обнулённый блок из
     // пейджера (порядок по размеру кадра; XRSTOR из чистого кадра =
     // init-состояние — см. arch_x86::fpu). Пейджер выдаёт кадры как есть —

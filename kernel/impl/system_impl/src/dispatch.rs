@@ -140,6 +140,8 @@ pub struct Syscall<'a, A: Arch> {
     /// CSPRNG (2026-12-08): `RANDOM`/`RANDOM_ADD`. `None` — шов не
     /// подключен: оба отвечают `UNAVAILABLE`.
     pub random: Option<&'a crate::random::RandomState>,
+    /// Is there kernel memory for new objects? `None` — always.
+    pub may_grow: Option<fn() -> bool>,
 }
 
 /// Шов таймера: единая точка архитектуры в syscall-слое.
@@ -213,7 +215,14 @@ impl<'a, A: Arch> Syscall<'a, A> {
             irq_eoi: None,
             irq_route: None,
             random: None,
+            may_grow: None,
         }
+    }
+
+    /// Refuse [`makes_something`] calls while `may_grow` says no.
+    pub fn with_memory_gate(mut self, may_grow: fn() -> bool) -> Self {
+        self.may_grow = Some(may_grow);
+        self
     }
 
     /// Подключить CSPRNG (boot, после засева от RDSEED/RDRAND).
@@ -344,6 +353,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         queue: &mut impl ReadyQueueOps,
     ) -> Result<HandlerOutcome, SysError> {
         use crate::abi;
+        if makes_something(number) && self.may_grow.is_some_and(|may| !may()) {
+            return Err(SysError::Map(system_types::traits::vm::MapError::OutOfMemory));
+        }
         match number {
             abi::SYS_CAP_MINT => self.cap_mint(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_CAP_DESTROY => self.cap_destroy(ctx, args, queue).map(HandlerOutcome::Value),
@@ -541,6 +553,22 @@ impl<'a, A: Arch> Syscall<'a, A> {
     }
 }
 
+/// Calls that leave a new object, mapping or record behind. The rest must
+/// work when memory has run out: they free it, or let others go on.
+const fn makes_something(number: usize) -> bool {
+    use crate::abi::*;
+    matches!(
+        number,
+        SYS_CAP_MINT | SYS_CAP_MINT_INTO | SYS_BOOT_CAP_LOOKUP | SYS_IOPORT_SLICE | SYS_RESOURCE_CLAIM
+            | SYS_MEM_ALLOC | SYS_MEM_SLICE | SYS_MEM_SLICE_AT | SYS_POOL_SPLIT
+            | SYS_MEM_MAP | SYS_MEM_MAP_RANGE | SYS_MEM_ANON | SYS_MEM_RESERVE | SYS_MEM_MOVE | SYS_MEM_PROTECT
+            | SYS_AS_CREATE | SYS_AS_SNAPSHOT | SYS_AS_SNAPSHOT_RANGE
+            | SYS_TASK_CREATE | SYS_TASK_CTX_CREATE | SYS_TASK_GROUP_CREATE
+            | SYS_SLEEP_HANDLE_CREATE | SYS_IPC_CHANNEL_CREATE
+            | SYS_IRQ_BIND | SYS_MSI_ALLOC | SYS_DEVICE_REGISTER | SYS_DMA_ATTACH | SYS_DMA_MAP
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +593,26 @@ mod tests {
         assert!(f.result_set, "результат обязан быть записан в кадр");
         assert_eq!(f.result, encode_error(code::BAD_SYSCALL));
         assert_eq!(decode_error(f.result), Some(code::BAD_SYSCALL));
+    }
+
+    #[test]
+    fn without_memory_only_new_things_are_refused() {
+        let (env, pid, task) = env_with_task();
+        let ctx = env.ctx(task, pid);
+        let call = |number, gate: fn() -> bool| {
+            let mut f = frame(number, [0; 6]);
+            env.syscall().with_memory_gate(gate).dispatch(&ctx, &mut f, &mut env.queue.lock());
+            decode_error(f.result)
+        };
+        let made = env.procs.with_process_ref(pid, |p| p.owned_object_ids::<system_types::kobject::SyncKObj>().len()).unwrap();
+        assert_eq!(call(crate::abi::SYS_SLEEP_HANDLE_CREATE, || false), Some(code::MAP_OUT_OF_MEMORY));
+        assert_eq!(env.procs.with_process_ref(pid, |p| p.owned_object_ids::<system_types::kobject::SyncKObj>().len()).unwrap(), made);
+        assert_eq!(call(crate::abi::SYS_SLEEP_HANDLE_CREATE, || true), None);
+        // What frees, ends or passes on goes through to its own answer.
+        use crate::abi::*;
+        for number in [SYS_CAP_DESTROY, SYS_CAP_REVOKE, SYS_MEM_UNMAP, SYS_TASK_KILL, SYS_TASK_GROUP_KILL, SYS_IPC_TRY_SEND, SYS_DMA_UNMAP] {
+            assert_ne!(call(number, || false), Some(code::MAP_OUT_OF_MEMORY), "call {number}");
+        }
     }
 
     #[test]

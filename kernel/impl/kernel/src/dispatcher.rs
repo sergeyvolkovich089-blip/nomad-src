@@ -314,6 +314,10 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
     // CHANNELS. Ранний syscall до call_once — группа ответит
     // UNAVAILABLE, не паникой.
     sc = sc.with_groups(crate::boot::TASK_GROUPS.get());
+    #[cfg(feature = "kernel-bin")]
+    {
+        sc = sc.with_memory_gate(memory_allocator::gallocator::may_grow);
+    }
     let sctx = SyscallCtx {
         cpu,
         task: tid,

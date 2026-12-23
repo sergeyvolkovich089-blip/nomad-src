@@ -31,7 +31,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use attachable_slab_allocator::{SlabBox, SlabCache, locks::SpinLock};
 use carbon::local::Carry;
 use intrusive_collections::{LinkedListLink, RBTreeLink};
-use slotmap::{Key, SlotMap};
+use slotmap::{Key, KeyData, SlotMap};
 use ksync::Mutex;
 
 use system_types::task::{ProcessId, Task, TaskId, TaskState, WaitQueueId};
@@ -267,7 +267,8 @@ impl<A: Arch> TaskRegistry<A> {
         );
         Self {
             inner: Mutex::new(RegistryInner {
-                map: SlotMap::with_key(),
+                // All of it at once: growing would copy the map under the lock.
+                map: SlotMap::with_capacity_and_key(max_tasks),
                 // Master-плитка slab'а аллоцируется сразу; OOM на старте
                 // ядра — честная паника, деградировать некуда.
                 cache: SlabCache::new().expect("task registry: slab master"),
@@ -614,23 +615,20 @@ impl<A: Arch> TaskRegistry<A> {
             .min_by_key(|&(_, load)| load)
     }
 
-    /// Снимок всех живых задач (шаг 24, TASK_GROUP_KILL): (id, владелец,
-    /// home, состояние) под одним директорным локом. Дальнейшие решения
-    /// (отметить kill_pending, поставить в kill-очередь) вызывающий
-    /// принимает ПОВТОРНО проверяя запись под тем же локом — снимок
-    /// только выбирает кандидатов, не исполняет приговор.
-    pub fn snapshot_tasks(&self) -> Vec<(TaskId, ProcessId, CpuId, u32)> {
-        let inner = self.inner.lock();
-        let mut out = Vec::new();
-        for rec in inner.map.values() {
-            out.push((
-                rec.id,
-                rec.task.owner,
-                rec.home,
-                state_code(&rec.task.state),
-            ));
-        }
-        out
+    /// The live tasks, one after another: the first whose number is above
+    /// `after` (0 — from the start) and the process that owns it. Every
+    /// step takes the lock for itself, so a task may be gone, or a new one
+    /// be there, by the time the caller looks: who acts on an answer
+    /// checks it again.
+    pub fn next_task(&self, after: usize) -> Option<(usize, TaskId, ProcessId)> {
+        (after + 1..self.shadow.len()).find_map(|number| {
+            let (state, _, _, version) = unpack_word(self.shadow[number].load(Ordering::Acquire));
+            if state == SH_FREE {
+                return None;
+            }
+            let id = TaskId::from(KeyData::from_ffi((version as u64) << 32 | number as u64));
+            self.inner.lock().map.get(id).map(|rec| (number, id, rec.task.owner))
+        })
     }
 
     /// Шаг 24 (TASK_KILL): то же без owner-проверки — казнь

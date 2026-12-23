@@ -79,8 +79,8 @@ pub struct UserFrames {
 impl UserFrames {
     /// `watermark_frames` — неснижаемый остаток, зарезервированный за кучей ядра.
     pub fn new(pager: &'static SystemPager, watermark_frames: usize) -> Self {
-        let total = pager.total_frames().saturating_sub(watermark_frames);
-        let budget = FrameBudget::new(pager.total_frames(), watermark_frames);
+        let total = pager.usable_frames().saturating_sub(watermark_frames);
+        let budget = FrameBudget::new(pager.usable_frames(), watermark_frames);
         Self { pager, budget, total }
     }
 

@@ -40,6 +40,13 @@ pub mod local;
 pub mod task;
 pub mod units;
 
+/// `N` copies of `value`, made in the heap: `Box::new([value; N])` would
+/// put them on the stack first.
+pub(crate) fn boxed_array<T: Clone, const N: usize>(value: T) -> alloc::boxed::Box<[T; N]> {
+    let cells = alloc::vec![value; N].into_boxed_slice();
+    cells.try_into().unwrap_or_else(|_| unreachable!("N cells"))
+}
+
 /// Спец-значение Tid: «никто».
 pub const NONE: u16 = u16::MAX;
 /// Масштаб виртуального времени (Q20).

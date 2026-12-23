@@ -6,6 +6,7 @@ extern crate alloc;
 extern crate std;
 
 
+pub mod alarms;
 pub mod carbon_bridge;
 pub mod ipi;
 pub mod notification;

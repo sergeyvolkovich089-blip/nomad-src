@@ -57,7 +57,6 @@ use system_types::task::DEFAULT_CAP_QUOTA;
 use system_types::traits::arch::Arch;
 use task_manager::registry::MAX_SHADOW_PRIO;
 
-use alloc::vec::Vec;
 
 use crate::abi::CapKind;
 use crate::dispatch::{Syscall, SyscallCtx};
@@ -252,24 +251,18 @@ impl<'a, A: Arch> Syscall<'a, A> {
         groups
             .record_of(group)
             .ok_or(SysError::TaskGroup(TaskGroupError::NoSuchGroup(group)))?;
-        // 1. Поддерево группы (замыкание по родителям — списков детей нет).
-        let subtree = groups.descendants(group);
-        // 2. Живые процессы-члены поддерева (группа — поле ячейки).
-        let members: Vec<ProcessId> = self
-            .procs
-            .group_snapshot()
-            .into_iter()
-            .filter(|(_, g)| g.is_some_and(|g| subtree.contains(&g)))
-            .map(|(pid, _)| pid)
-            .collect();
-        // 3. Приговор каждой задаче каждого члена. Снимок реестра — только
-        // кандидаты: сама казнь перепроверяет состояние под локом
-        // (`mark_kill`). Переполнение kill-очереди останавливает обход —
-        // диспетчер разбирает накопленное сразу после возврата, повторный
-        // вызов добивает остальных.
+        // Одна задача за раз, без памяти под списки: остановить группу
+        // нужно как раз тогда, когда память кончилась. Группа процесса и
+        // её место в дереве не меняются; саму задачу `mark_kill`
+        // проверяет под локом заново. Переполнение kill-очереди
+        // останавливает обход — диспетчер разбирает накопленное сразу
+        // после возврата, повторный вызов добивает остальных.
         let mut marked = 0usize;
-        for (tid, owner, _home, _state) in self.reg.snapshot_tasks() {
-            if !members.contains(&owner) {
+        let mut last = 0;
+        while let Some((number, tid, owner)) = self.reg.next_task(last) {
+            last = number;
+            let of = self.procs.with_process_ref(owner, |p| p.group()).ok().flatten();
+            if !of.is_some_and(|g| groups.is_within(g, group)) {
                 continue;
             }
             match self.mark_kill(tid, system_types::task::TASK_DEATH_KILL) {

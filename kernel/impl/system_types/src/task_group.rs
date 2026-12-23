@@ -259,44 +259,17 @@ impl TaskGroupTable {
         *self.slot(object_id).ok()?
     }
 
-    /// Шаг 24 (TASK_GROUP_KILL): поддерево группы как множество object id
-    /// (своя группа + все потомки). Списки детей группы не ведёт
-    /// (родительство иммутабельно, ребёнок знает родителя) — обход один
-    /// проход по таблице, транзитивное замыкание по родителям. Записи
-    /// снимаются между проходами редко (строгий destroy непустых
-    /// запрещён) — отсутствующие родители в цепочке просто обрывают
-    /// ветку.
-    pub fn descendants(&self, object_id: usize) -> Vec<usize> {
-        let mut out = Vec::new();
-        out.push(object_id);
-        // Кандидаты: (группа, родитель) — один проход, локи по одному.
-        let mut table: Vec<(usize, Option<usize>)> = Vec::new();
-        self.slots.for_each_live(|guard| {
-            if let Some(rec) = guard.as_ref() {
-                table.push((Self::group_object_id(guard.index()), rec.parent));
+    /// Does the group `object_id` lie in the subtree of `root` (or is it
+    /// `root`)? A walk to the top, one lock at a time, no memory.
+    pub fn is_within(&self, object_id: usize, root: usize) -> bool {
+        let mut current = Some(object_id);
+        while let Some(group) = current {
+            if group == root {
+                return true;
             }
-        });
-        // Транзитивное замыкание снизу вверх: ребёнок в поддереве, если
-        // его родитель в поддереве. Фиксированный верхний проход — число
-        // уровней вложенности ограничено глубиной таблицы, а циклы в
-        // родительских цепочках исключены `create` (дерево строится
-        // только сверху вниз).
-        loop {
-            let mut grew = false;
-            for (group, parent) in table.iter() {
-                let Some(parent) = parent else {
-                    continue;
-                };
-                if out.contains(parent) && !out.contains(group) {
-                    out.push(*group);
-                    grew = true;
-                }
-            }
-            if !grew {
-                break;
-            }
+            current = self.record_of(group).and_then(|rec| rec.parent);
         }
-        out
+        false
     }
 
     /// Установить лимит вида. Лимит ниже текущего usage допустим
@@ -327,11 +300,14 @@ impl TaskGroupTable {
         if kind >= TG_QUOTA_KINDS {
             return None;
         }
-        let path = self.chain(object_id).ok()?;
-        path.iter().try_fold(u64::MAX, |least, oid| {
-            let rec = self.record_of(*oid)?;
-            Some(least.min(rec.limit[kind].saturating_sub(rec.usage[kind])))
-        })
+        let mut least = u64::MAX;
+        let mut current = Some(object_id);
+        while let Some(group) = current {
+            let rec = self.record_of(group)?;
+            least = least.min(rec.limit[kind].saturating_sub(rec.usage[kind]));
+            current = rec.parent;
+        }
+        Some(least)
     }
 
     /// Самый важный приоритет, разрешённый задачам группы `object_id`:
@@ -353,9 +329,11 @@ impl TaskGroupTable {
     }
 
     /// Заряд `amount` единиц вида `kind` группе и всем её предкам
-    /// (walk-up): цепочка собирается без локов (родительство иммутабельно),
-    /// затем локи всех узлов берутся снизу вверх, лимиты проверяются на
-    /// всей цепочке ДО инкремента — отказ не трогает ни одного счётчика.
+    /// (walk-up). Локи по одному, без памяти: путь горячий (каждый кадр
+    /// памяти группы) и нужен как раз тогда, когда память кончается.
+    /// Отказ на одном из узлов возвращает заряд тем, что ниже него:
+    /// лимит не превышен ни на миг, а пока заявка не отклонена, её
+    /// единицы считаются занятыми.
     ///
     /// [`TG_QUOTA_CAPS`] — не счётчик: заряд этого вида — ошибка
     /// (воспитание лимитов кап-таблиц идёт через `AS_CREATE`).
@@ -371,39 +349,29 @@ impl TaskGroupTable {
         if amount == 0 {
             return Ok(());
         }
-        let path = self.chain(object_id)?;
-        // Локи всех узлов цепочки в порядке «лист -> корень» (см. доку
-        // модуля): канонический порядок исключает цикл. Пропавший по
-        // дороге узел (ревокация капа группы) — честный NoSuchGroup.
-        let mut guards: Vec<GenGuard<'_, TaskGroupRecord>> = Vec::new();
-        crate::fallible::reserve(&mut guards, path.len()).map_err(|_| TaskGroupError::OutOfMemory)?;
-        for oid in &path {
-            let Ok(guard) = self.slot(*oid) else {
-                return Err(TaskGroupError::NoSuchGroup(*oid));
-            };
-            if guard.is_none() {
-                return Err(TaskGroupError::NoSuchGroup(*oid));
+        let mut current = Some(object_id);
+        while let Some(group) = current {
+            match self.charge_one(group, kind, amount) {
+                Ok(parent) => current = parent,
+                Err(refusal) => {
+                    self.refund_below(object_id, Some(group), kind, amount);
+                    return Err(refusal);
+                }
             }
-            guards.push(guard);
-        }
-        // Проверка лимитов на всей цепочке ДО инкремента: отказ
-        // (guards дропнуты) не оставляет частичного списания.
-        for guard in &guards {
-            let rec = guard.as_ref().expect("живость проверена при взятии");
-            let available = rec.limit[kind].saturating_sub(rec.usage[kind]);
-            if available < amount {
-                return Err(TaskGroupError::Quota {
-                    kind,
-                    requested: amount,
-                    available,
-                });
-            }
-        }
-        for guard in &mut guards {
-            let rec = guard.as_mut().expect("живость проверена при взятии");
-            rec.usage[kind] = rec.usage[kind].saturating_add(amount);
         }
         Ok(())
+    }
+
+    /// Заряд одного узла; ответ — его родитель.
+    fn charge_one(&self, group: usize, kind: usize, amount: u64) -> Result<Option<usize>, TaskGroupError> {
+        let mut guard = self.slot(group)?;
+        let rec = guard.as_mut().ok_or(TaskGroupError::NoSuchGroup(group))?;
+        let available = rec.limit[kind].saturating_sub(rec.usage[kind]);
+        if available < amount {
+            return Err(TaskGroupError::Quota { kind, requested: amount, available });
+        }
+        rec.usage[kind] = rec.usage[kind].saturating_add(amount);
+        Ok(rec.parent)
     }
 
     /// Возврат `amount` единиц вида `kind` (walk-up, сатурация к нулю).
@@ -416,10 +384,15 @@ impl TaskGroupTable {
         if kind >= TG_QUOTA_KINDS || amount == 0 {
             return;
         }
+        self.refund_below(object_id, None, kind, amount);
+    }
+
+    /// Возврат узлам от `object_id` вверх, не доходя до `stop`.
+    fn refund_below(&self, object_id: usize, stop: Option<usize>, kind: usize, amount: u64) {
         // Parent links are immutable. Walk one slot at a time; neither
         // a temporary path nor recursion is needed when reclaiming memory.
         let mut current = Some(object_id);
-        while let Some(oid) = current {
+        while let Some(oid) = current.filter(|_| current != stop) {
             current = match self.slot(oid) {
                 Ok(mut guard) => match guard.as_mut() {
                     Some(rec) => {
@@ -484,24 +457,6 @@ impl TaskGroupTable {
     /// Снятых групп с непогашенным остатком (диагностика, тесты).
     pub fn residual_groups(&self) -> usize {
         self.released.lock().len()
-    }
-
-    /// Цепочка узлов «группа -> корень» (без локов: родительство
-    /// иммутабельно). Каждый узел обязан существовать.
-    fn chain(&self, object_id: usize) -> Result<Vec<usize>, TaskGroupError> {
-        let mut path = Vec::new();
-        let mut current = object_id;
-        loop {
-            let Some(rec) = self.record_of(current) else {
-                return Err(TaskGroupError::NoSuchGroup(current));
-            };
-            crate::fallible::reserve(&mut path, 1).map_err(|_| TaskGroupError::OutOfMemory)?;
-            path.push(current);
-            match rec.parent {
-                Some(parent) => current = parent,
-                None => return Ok(path),
-            }
-        }
     }
 
     fn slot(&self, object_id: usize) -> Result<GenGuard<'_, TaskGroupRecord>, TaskGroupError> {
@@ -595,20 +550,19 @@ mod tests {
         }
     }
 
+    /// Memory for lists is short exactly when a charge matters.
     #[test]
-    fn charge_metadata_oom_never_partially_charges_ancestors() {
+    fn charging_needs_no_memory() {
         let t = table(8);
         let root = t.create(None).unwrap();
         let child = t.create(Some(root)).unwrap();
-        for n in 0..2 {
-            crate::fallible::fail_growth_after(n);
-            assert_eq!(t.charge(child, TG_QUOTA_MEM, 1), Err(TaskGroupError::OutOfMemory));
-            assert_eq!(t.record_of(root).unwrap().usage[TG_QUOTA_MEM], 0);
-            assert_eq!(t.record_of(child).unwrap().usage[TG_QUOTA_MEM], 0);
-        }
+        crate::fallible::fail_next_growth();
         t.charge(child, TG_QUOTA_MEM, 1).unwrap();
         assert_eq!(t.record_of(root).unwrap().usage[TG_QUOTA_MEM], 1);
         assert_eq!(t.record_of(child).unwrap().usage[TG_QUOTA_MEM], 1);
+        assert_eq!(t.headroom(child, TG_QUOTA_MEM), Some(TG_QUOTA_UNLIMITED - 1));
+        t.refund(child, TG_QUOTA_MEM, 1);
+        crate::fallible::reset();
     }
 
     #[test]
@@ -851,5 +805,52 @@ mod tests {
             }
         });
         assert_eq!(t.record_of(root).unwrap().usage[TG_QUOTA_MEM], 0);
+    }
+
+    #[test]
+    fn a_refusal_far_up_leaves_nothing_charged() {
+        let t = TaskGroupTable::new(8);
+        let root = t.create(None).unwrap();
+        let mut chain = alloc::vec![root];
+        for _ in 0..4 {
+            chain.push(t.create(Some(*chain.last().unwrap())).unwrap());
+        }
+        let used = |g| t.record_of(g).unwrap().usage[TG_QUOTA_MEM];
+        t.set_limit(chain[1], TG_QUOTA_MEM, 10).unwrap();
+        t.charge(chain[4], TG_QUOTA_MEM, 7).unwrap();
+        assert_eq!(
+            t.charge(chain[4], TG_QUOTA_MEM, 4),
+            Err(TaskGroupError::Quota { kind: TG_QUOTA_MEM, requested: 4, available: 3 })
+        );
+        assert!(chain.iter().all(|&g| used(g) == 7));
+        assert_eq!(t.headroom(chain[4], TG_QUOTA_MEM), Some(3));
+        assert!(t.is_within(chain[4], chain[1]) && t.is_within(chain[1], chain[1]));
+        assert!(!t.is_within(chain[1], chain[2]) && !t.is_within(0, root));
+    }
+
+    #[test]
+    fn a_limit_holds_against_charges_from_everywhere() {
+        let t = TaskGroupTable::new(8);
+        let root = t.create(None).unwrap();
+        let shared = t.create(Some(root)).unwrap();
+        let leaves: Vec<_> = (0..4).map(|_| t.create(Some(shared)).unwrap()).collect();
+        t.set_limit(shared, TG_QUOTA_MEM, 100).unwrap();
+        std::thread::scope(|s| {
+            for &leaf in &leaves {
+                let t = &t;
+                s.spawn(move || {
+                    for i in 0..20_000u64 {
+                        let n = 1 + i % 60;
+                        if t.charge(leaf, TG_QUOTA_MEM, n).is_ok() {
+                            assert!(t.record_of(shared).unwrap().usage[TG_QUOTA_MEM] <= 100);
+                            t.refund(leaf, TG_QUOTA_MEM, n);
+                        }
+                    }
+                });
+            }
+        });
+        for g in leaves.into_iter().chain([shared, root]) {
+            assert_eq!(t.record_of(g).unwrap().usage[TG_QUOTA_MEM], 0);
+        }
     }
 }

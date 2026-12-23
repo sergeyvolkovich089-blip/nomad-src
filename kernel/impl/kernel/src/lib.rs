@@ -22,6 +22,7 @@ pub mod alarm;
 pub mod boot;
 pub mod dispatcher;
 pub mod kill;
+pub mod kstack;
 pub mod panic_screen;
 pub mod dma;
 pub mod spawn;

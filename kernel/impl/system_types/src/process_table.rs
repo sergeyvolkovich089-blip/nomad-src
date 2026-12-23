@@ -522,25 +522,6 @@ impl<A: Arch> ProcessTable<A> {
         }
         None
     }
-
-    /// Шаг 24 (TASK_GROUP_KILL): живые процессы (pid, группа) — снимок
-    /// по одной ячейке за раз (без удержания директорного лока). Группа
-    /// `None` — процесс вне группового учёта (ранний boot).
-    pub fn group_snapshot(&self) -> Vec<(ProcessId, Option<usize>)> {
-        let mut out = Vec::new();
-        for (idx, cell) in self.slots.iter().enumerate() {
-            let slot = cell.lock();
-            let Some(p) = slot.proc.as_ref() else {
-                continue;
-            };
-            // Версия ячейки — по индексу слота: ключи SlotMap младше
-            // своей ячейки не бывают (create держит директорию).
-            let pid_key = slotmap::KeyData::from_ffi(((slot.version as u64) << 32) | idx as u64);
-            let pid = ProcessId::try_from(pid_key).expect("KeyData живой ячейки валиден");
-            out.push((pid, p.group()));
-        }
-        out
-    }
 }
 
 #[cfg(test)]

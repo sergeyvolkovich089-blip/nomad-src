@@ -230,29 +230,21 @@ impl RunQueue {
         cpu_id: u8,
         cfg: CarbonCfg,
     ) -> Box<Self> {
-        // Cpu<512> ≈ 74 КБ (кучи + task_cfg): Self строится прямо в
-        // куче, стек не касаемся.
-        // SAFETY: write в неинициализированный Box ровно один раз и
-        // до любого чтения; assume_init фиксирует.
-        unsafe {
-            let mut b: Box<core::mem::MaybeUninit<Self>> = Box::new_uninit();
-            b.as_mut_ptr().write(Self {
-                cpu: Cpu::new(cpu_id, cluster.arena(), cluster.provider(), cfg),
-                cluster,
-                slot_of: alloc::vec![None; 0].into_boxed_slice(),
-                id_of: alloc::vec![None; 0].into_boxed_slice(),
-                outstanding: None,
-                resched: false,
-                overflow: VecDeque::new(),
-                clock: None,
-                ticks: 0,
-            });
-            let mut b = b.assume_init();
-            // The kernel picks through its dispatcher (pop model): the
-            // tick must not re-pick `current` under it.
-            b.cpu.local.keep_current = true;
-            b
-        }
+        let mut queue = Box::new(Self {
+            cpu: Cpu::new(cpu_id, cluster.arena(), cluster.provider(), cfg),
+            cluster,
+            slot_of: alloc::vec![None; 0].into_boxed_slice(),
+            id_of: alloc::vec![None; 0].into_boxed_slice(),
+            outstanding: None,
+            resched: false,
+            overflow: VecDeque::new(),
+            clock: None,
+            ticks: 0,
+        });
+        // The kernel picks through its dispatcher (pop model): the
+        // tick must not re-pick `current` under it.
+        queue.cpu.local.keep_current = true;
+        queue
     }
 
     /// Общий кластер (арена) — для регистрации новых CPU.
