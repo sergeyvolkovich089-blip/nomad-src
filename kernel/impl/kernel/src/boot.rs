@@ -1353,7 +1353,7 @@ static CLOCK_MULT: AtomicU64 = AtomicU64::new(0);
 /// The clock of the run queues: nanoseconds, the same on every CPU (as
 /// the TSC is — the alarms count on it too). Every switch reads it: one
 /// multiplication, no division.
-fn clock_ns() -> i64 {
+pub(crate) fn clock_ns() -> i64 {
     let mult = CLOCK_MULT.load(Ordering::Relaxed);
     ((arch_x86::regs::read_tsc() as u128 * mult as u128) >> 32) as i64
 }

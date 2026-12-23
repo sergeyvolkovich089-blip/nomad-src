@@ -819,7 +819,8 @@ fn lock_own_queue() -> ksync::MutexGuard<'static, RunQueue> {
 /// This CPU's queue, locked, interrupts off. Long work gives both up for a
 /// moment ([`ReadyQueueOps::breathe`]): an interrupt that comes in the
 /// kernel never switches tasks (`maybe_preempt`), so the work goes on where
-/// it was; what it wakes goes to other CPUs at once and here afterwards.
+/// it was. What woke goes to the CPUs that have nothing to run; the rest
+/// waits here for the end of the call.
 struct OwnQueue(Option<ksync::MutexGuard<'static, RunQueue>>);
 
 impl core::ops::Deref for OwnQueue {
@@ -859,9 +860,12 @@ impl ReadyQueueOps for OwnQueue {
     }
 
     fn breathe(&mut self) {
+        let came = crate::boot::clock_ns();
         self.0 = None;
         arch_x86::regs::let_interrupts_in();
-        self.0 = Some(lock_own_queue());
+        // The handlers leave this to the idle loop or to the preemption,
+        // and neither follows here.
+        share_out(self.0.insert(lock_own_queue()), current_cpu(), came);
     }
 }
 

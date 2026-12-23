@@ -1972,7 +1972,8 @@ mod tests {
     /// interrupt or another CPU could want.
     #[test]
     fn long_memory_calls_breathe_without_locks() {
-        struct Breaths<'a>(&'a Ctx, usize);
+        /// Counts the openings; each takes the locks of these spaces.
+        struct Breaths<'a>(&'a Ctx, usize, Vec<usize>);
         impl ReadyQueueOps for Breaths<'_> {
             fn enqueue_wake(
                 &mut self,
@@ -1984,8 +1985,12 @@ mod tests {
             }
             fn breathe(&mut self) {
                 self.1 += 1;
-                self.0.env.procs.with_process(self.0.pid, |_| ()).unwrap();
-                drop(OBJECT_LOCKS.lock(as_object_of(self.0, self.0.aspace)));
+                for &space in &self.2 {
+                    let object = as_object_of(self.0, space);
+                    drop(OBJECT_LOCKS.lock(object));
+                    let owner = self.0.env.spaces.owner_of(object).unwrap();
+                    self.0.env.procs.with_process(owner, |_| ()).unwrap();
+                }
             }
         }
         let c = setup();
@@ -1993,13 +1998,30 @@ mod tests {
         let (_, pool) = new_pool(&c, pages + 16);
         let kinds = abi::CAP_KIND_OWNED | (abi::CAP_KIND_OWNED << 8);
         let (sc, ctx) = (c.env.syscall(), c.env.ctx(c.task, c.pid));
-        let mut queue = Breaths(&c, 0);
+        let mut queue = Breaths(&c, 0, alloc::vec![c.aspace]);
         sc.mem_anon(&ctx, &[pool, kinds, c.aspace, VA, pages * PAGE, rw()], &mut queue).unwrap();
         assert!(queue.1 >= pages / BREATH_PAGES);
         queue.1 = 0;
         sc.mem_unmap(&ctx, &[c.aspace, abi::CAP_KIND_OWNED, VA, pages * PAGE, 0, 0], &mut queue).unwrap();
         assert!(queue.1 >= 2);
         assert_eq!(anon_bytes(&c, c.pid), 0);
+
+        ok(&c, abi::SYS_MEM_RESERVE, [pool, kinds, c.aspace, VA, pages * PAGE, rw()]);
+        for page in 0..pages {
+            assert!(sc.commit_reserved(c.pid, VA + page * PAGE, true, false));
+        }
+        queue.1 = 0;
+        sc.mem_unreserve(&ctx, &[c.aspace, abi::CAP_KIND_OWNED, VA, pages * PAGE, 0, 0], &mut queue).unwrap();
+        assert!(queue.1 >= 2);
+        assert_eq!(anon_bytes(&c, c.pid), 0);
+
+        let (source, target) = (new_aspace(&c), new_aspace(&c));
+        let pages = BREATH_PAGES * 3;
+        ok(&c, abi::SYS_MEM_ANON, [pool, kinds, source, VA, pages * PAGE, rw()]);
+        let mut queue = Breaths(&c, 0, alloc::vec![c.aspace, source, target]);
+        let args = [source, target, pool, abi::CAP_KIND_OWNED, 0, 0];
+        assert_eq!(sc.as_snapshot(&ctx, &args, false, &mut queue).unwrap(), pages);
+        assert_eq!(queue.1, 3);
     }
 
     #[test]

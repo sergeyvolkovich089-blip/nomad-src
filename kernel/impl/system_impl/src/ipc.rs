@@ -114,9 +114,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
     ///
     /// Две wait-очереди нотификаций (отправители/получатели) выделяются
     /// ДО регистрации канала: при исчерпании таблицы отказ происходит
-    /// до создания чего-либо. Отказ вставки капа откатывает канал;
-    /// wait-очереди при этом остаются (известный пробел освобождения
-    /// очередей — тот же, что у `SLEEP_HANDLE_CREATE`).
+    /// до создания чего-либо. Отказ вставки капа откатывает и канал, и
+    /// обе очереди.
     ///
     /// Шаг 22: канал заряжается группе ВЫЗЫВАЮЩЕГО (`TG_QUOTA_CHANNELS`)
     /// ДО wait-очередей (deny — без выделенных очередей). Возврат —
@@ -1021,6 +1020,29 @@ mod tests {
                 "ёмкость {bad} обязана отклоняться"
             );
         }
+    }
+
+    /// Wherever the creation stops, both queues, the slot and the quota
+    /// come back: the next channel fits after any number of refusals.
+    #[test]
+    fn a_refused_channel_leaves_nothing_behind() {
+        let c = crate::mock::setup_with(5);
+        let create = [4, 0, 0, 0, 0, 0];
+        let used = |c: &Ctx| c.env.groups.record_of(c.env.root_group).unwrap().usage[TG_QUOTA_CHANNELS];
+        channel(&c, 4);
+        for _ in 0..20 {
+            c.env.procs.with_process(c.pid, |p| p.set_cap_quota(0)).unwrap();
+            assert_eq!(err(&c, abi::SYS_IPC_CHANNEL_CREATE, create), code::CAP_LIMIT);
+            assert_eq!(used(&c), 1);
+        }
+        c.env.procs.with_process(c.pid, |p| p.set_cap_quota(256)).unwrap();
+        channel(&c, 4);
+        // One queue is left, a channel needs two.
+        for _ in 0..20 {
+            assert_eq!(err(&c, abi::SYS_IPC_CHANNEL_CREATE, create), code::QUEUE_EXHAUSTED);
+            assert_eq!(used(&c), 2);
+        }
+        ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
     }
 
     /// `IPC_CHANNEL_ORPHAN_CLOSE`: уход последней ссылки закрывает

@@ -222,6 +222,9 @@ pub fn alloc() -> Option<usize> {
     }
     let pager = ALLOCATOR.get()?;
     let phys = pager.alloc_frames(STACK_PAGES).ok()?.phys();
+    // The frames come as their last owner left them, a program perhaps.
+    // SAFETY: frames of our own, covered by the direct map.
+    unsafe { core::ptr::write_bytes(pager.virt(phys), 0, STACK_PAGES * PAGE) };
     let mut arena = ARENA.lock();
     let slot = arena.slots.take_vacant(arch_x86::tlb::confirmed);
     let Some((slot, entries)) = slot.and_then(|slot| match arena.entries(slot) {
