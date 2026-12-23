@@ -875,6 +875,24 @@ pub const SYS_IPC_CHANNEL_CLOSE: usize = 27;
 /// процесса) знает только ядро.
 pub const SYS_IPC_CHANNEL_ORPHAN_CLOSE: usize = 93;
 
+/// The register store the kernel does first when it dies:
+/// `PANIC_WRITE(range, kind, offset, size, value)` (2026-12-23). The
+/// panic text is drawn into the boot framebuffer; once a video driver has
+/// the card, the screen shows the driver's picture instead. Whoever starts
+/// that driver says here which store gives the firmware's screen back
+/// (virtio-vga: 0 into `device_status`).
+///
+/// `range` is an owned (`kind` = `CAP_KIND_OWNED`, right WRITE) range of
+/// device memory: a driver, which holds references, cannot take the
+/// record. `offset` counts from its start and is aligned by `size` (1, 2,
+/// 4 or 8). There is one record, the last wins; `size` = 0 forgets it if it
+/// lies in this range. It stays when the caller dies: device memory never
+/// becomes RAM, and a restarted device server says it again.
+///
+/// In the kernel because nobody else runs any more; what the store means
+/// the kernel does not know.
+pub const SYS_PANIC_WRITE: usize = 94;
+
 /// Значение аргумента `kind` для записи владения.
 pub const CAP_KIND_OWNED: usize = 0;
 /// Значение аргумента `kind` для ссылки.
@@ -1004,6 +1022,7 @@ mod tests {
             SYS_IPC_TRY_RECV,
             SYS_IPC_CHANNEL_CLOSE,
             SYS_IPC_CHANNEL_ORPHAN_CLOSE,
+            SYS_PANIC_WRITE,
             SYS_TASK_KILL,
             SYS_TASK_EXIT_BIND,
             SYS_TASK_FAULT_BIND,

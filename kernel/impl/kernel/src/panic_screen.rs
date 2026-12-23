@@ -11,11 +11,14 @@
 //! до первого пользовательского отображения (одинаковый тип памяти у всех
 //! отображений буфера — SDM 3A §12.12.4).
 //!
-//! Ограничения:
-//! * другие CPU паника не останавливает: пользовательский код на них может
-//!   рисовать поверх сообщения (serial-дамп остаётся первичным);
-//! * после смены режима на virtio-gpu на экране уже не GOP-память — нужен
-//!   `PANIC_SCANOUT_SET` (DISPLAY.md §6 п.2).
+//! Остальные CPU к этому времени остановлены ([`arch_x86::stop`]): рисовать
+//! поверх или поднимать карту заново некому.
+//!
+//! Когда экраном владеет видеодрайвер, карта показывает его буфер, а не
+//! GOP. Экран возвращает одна запись в регистр карты, которую заранее
+//! назвал `srv-dev` (`PANIC_WRITE`; virtio-vga — сброс). Карте без
+//! VGA-половины вернуть нечего: на ней паника видна только в serial
+//! (DISPLAY.md §6 п.2).
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -143,6 +146,24 @@ pub fn boot_line(text: &str) {
     BOOT_BUSY.store(false, Ordering::Release);
 }
 
+/// The firmware's screen comes back: the store `srv-dev` has named.
+fn hand_back() {
+    let Some(store) = crate::boot::PANIC_WRITE.get() else { return };
+    let Some(page) = crate::kstack::map_last_page(store.phys) else { return };
+    // SAFETY: a mapped device page; `PANIC_WRITE` checked that the store is
+    // aligned (so it stays in the page) and lies in the range whose owner
+    // asked for it.
+    unsafe {
+        let at = page.add(store.phys % 4096);
+        match store.size {
+            1 => at.write_volatile(store.value as u8),
+            2 => at.cast::<u16>().write_volatile(store.value as u16),
+            4 => at.cast::<u32>().write_volatile(store.value as u32),
+            _ => at.cast::<u64>().write_volatile(store.value),
+        }
+    }
+}
+
 /// Нарисовать сообщение паники. Без кучи и локов: годится для любого
 /// пути останова. Нет экрана или он уже забран — ничего.
 pub fn show(msg: core::fmt::Arguments<'_>) {
@@ -150,6 +171,7 @@ pub fn show(msg: core::fmt::Arguments<'_>) {
     if TAKEN.swap(true, Ordering::AcqRel) {
         return;
     }
+    hand_back();
     let g = s.geom;
     // SAFETY: base — WC-псевдоним буфера pitch × height слов (init).
     let mut surface = unsafe {
@@ -158,7 +180,7 @@ pub fn show(msg: core::fmt::Arguments<'_>) {
     surface.fill(0, 0, g.width as usize, g.height as usize, BG);
     surface.fill(0, 0, g.width as usize, font8x16::HEIGHT * 2, TITLE_BG);
     let mut title = font8x16::Writer::new(&mut surface, 0, FG, TITLE_BG);
-    let _ = write!(title, " nomad: паника ядра. Система остановлена; подробности — в serial-логе.");
+    let _ = write!(title, " nomad: паника ядра. Система остановлена, подробности в serial-логе.");
     let mut body = font8x16::Writer::new(&mut surface, 3, FG, BG);
     let _ = body.write_fmt(msg);
     // WC-буферы сбрасываются в память только по барьеру.

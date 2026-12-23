@@ -616,11 +616,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
             let msg = alloc::format!("nomad kernel: iommu ok: {desc}");
             say(&msg);
         }
-        Err(e) => {
-            let msg = alloc::format!("PANIC: {e}");
-            say(&msg);
-            fatal(&msg);
-        }
+        Err(e) => last_words(format_args!("PANIC: {e}")),
     }
 
     // 8. Корневой процесс из модуля 0.
@@ -1081,6 +1077,8 @@ pub static RES_TABLE: Once<&'static [system_types::boot::ResDesc]> = Once::new()
 pub static BOOT_CAPS: Once<BootCaps> = Once::new();
 pub static PHYSICAL_REGIONS: Once<&'static [system_types::boot::MemoryRegion]> = Once::new();
 pub static RESOURCE_CLAIMS: system_impl::resources::ResourceClaims = system_impl::resources::ResourceClaims::new();
+/// `PANIC_WRITE`: the store [`crate::panic_screen::show`] does first.
+pub static PANIC_WRITE: system_impl::panic_write::PanicWrite = system_impl::panic_write::PanicWrite::new();
 
 /// Число записей IRQ-линий NotificationTable ядра (см. init NOTIFICATIONS).
 const KERNEL_IRQ_LINES: usize = 64;
@@ -1929,31 +1927,31 @@ pub(crate) fn trace_args(msg: core::fmt::Arguments<'_>) {
 
 /// Печать литерала + останов (для путей без fmt).
 pub fn panic_print(msg: &str) -> ! {
-    debug::log(msg);
-    crate::panic_screen::show(format_args!("{msg}"));
+    last_words(format_args!("{msg}"))
+}
+
+/// Every panic of the kernel's own code ends here. Nothing below waits for
+/// a lock or asks the heap: a CPU that was stopped may hold either.
+fn last_words(msg: core::fmt::Arguments<'_>) -> ! {
+    arch_x86::stop::others();
+    let _ = debug::PanicSink.write_fmt(msg);
+    let _ = debug::PanicSink.write_str("\n");
+    crate::panic_screen::show(msg);
     regs::halt()
 }
 
 /// panic-handler ядра: сериализация PanicInfo в serial.
 pub fn panic_info(info: &PanicInfo) -> ! {
-    let mut sink = debug::PanicSink;
-    let _ = writeln!(sink, "PANIC: {info}");
-    crate::panic_screen::show(format_args!("{info}"));
-    regs::halt()
+    last_words(format_args!("PANIC: {info}"))
 }
 
 fn fatal(msg: &str) -> ! {
-    debug::log(msg);
-    crate::panic_screen::show(format_args!("{msg}"));
-    regs::halt()
+    panic_print(msg)
 }
 
-/// Паника с Debug-ошибкой подсистемы (heap уже жив: после ALLOCATOR).
+/// Паника с Debug-ошибкой подсистемы.
 pub(crate) fn fatal_err<T: core::fmt::Debug>(prefix: &str, e: &T) -> ! {
-    let msg = alloc::format!("{prefix}{e:?}");
-    debug::log(&msg);
-    crate::panic_screen::show(format_args!("{msg}"));
-    regs::halt()
+    last_words(format_args!("{prefix}{e:?}"))
 }
 
 /// Проверяет W^X и NX на страницах образа ядра и размапливает

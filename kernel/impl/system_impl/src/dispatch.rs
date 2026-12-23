@@ -140,6 +140,8 @@ pub struct Syscall<'a, A: Arch> {
     /// CSPRNG (2026-12-08): `RANDOM`/`RANDOM_ADD`. `None` — шов не
     /// подключен: оба отвечают `UNAVAILABLE`.
     pub random: Option<&'a crate::random::RandomState>,
+    /// `PANIC_WRITE`. `None` (host tests): it answers `UNAVAILABLE`.
+    pub(crate) panic_write: Option<&'a crate::panic_write::PanicWrite>,
     /// Is there kernel memory for new objects? `None` — always.
     pub may_grow: Option<fn() -> bool>,
 }
@@ -215,6 +217,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             irq_eoi: None,
             irq_route: None,
             random: None,
+            panic_write: None,
             may_grow: None,
         }
     }
@@ -228,6 +231,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// Подключить CSPRNG (boot, после засева от RDSEED/RDRAND).
     pub fn with_random(mut self, random: &'a crate::random::RandomState) -> Self {
         self.random = Some(random);
+        self
+    }
+
+    pub fn with_panic_write(mut self, record: &'a crate::panic_write::PanicWrite) -> Self {
+        self.panic_write = Some(record);
         self
     }
 
@@ -507,6 +515,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             abi::SYS_IRQ_BIND => self.irq_bind(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_ALLOC => self.mem_alloc(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_RESOURCE_CLAIM => self.resource_claim(ctx, args).map(HandlerOutcome::Value),
+            abi::SYS_PANIC_WRITE => self.panic_write(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_SLICE => self.mem_slice(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_MAP => self.mem_map(ctx, args).map(HandlerOutcome::Value),
             abi::SYS_MEM_ANON => self.mem_anon(ctx, args, queue).map(HandlerOutcome::Value),

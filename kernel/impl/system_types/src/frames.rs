@@ -419,6 +419,14 @@ impl FrameTable {
         FrameSlot::live(&guard).map(|s| (s.range().phys(), s.range().pages(), s.cache()))
     }
 
+    /// Device memory: a seeded range that is not cached. Never RAM — a
+    /// pool's range is not seeded, a firmware table is write-back — and it
+    /// never becomes RAM: seeded ranges do not go back to a pool.
+    pub fn is_device(&self, object_id: usize) -> bool {
+        self.slot(object_id)
+            .is_ok_and(|slot| matches!(&*slot, Some(FrameSlot::Seeded(_, cache)) if *cache != CacheAttr::Wb))
+    }
+
     /// Snapshotting can read pooled write-back RAM through the direct map.
     /// Seeded and device-backed frames have no such allocator invariant.
     pub fn snapshot_ram(&self, object_id: usize) -> Option<(usize, usize)> {
@@ -1075,6 +1083,19 @@ mod tests {
         assert_eq!(e.frames.map_type(regs, Some(CacheAttr::Wc)), Ok(MapType::Weaker));
         assert_eq!(e.frames.map_type(regs, None), Ok(MapType::Ready(CacheAttr::Uc)));
         assert_eq!(e.frames.begin_retype(regs, CacheAttr::Wc), Err(FrameError::Immortal));
+    }
+
+    #[test]
+    fn only_a_seeded_uncached_range_is_a_device() {
+        let e = setup(8, 1024);
+        let seed = |cache| e.frames.seed_mmio(PhysicalAddress::new(0xFE00_0000), 1, cache).unwrap();
+        assert!(e.frames.is_device(seed(CacheAttr::Uc)) && e.frames.is_device(seed(CacheAttr::Wc)));
+        assert!(!e.frames.is_device(seed(CacheAttr::Wb)), "a firmware table");
+        // Pool memory that a device streams from is still memory.
+        let ram = e.alloc(0).unwrap();
+        assert!(!e.frames.is_device(ram));
+        e.frames.begin_retype(ram, CacheAttr::Uc).unwrap();
+        assert!(!e.frames.is_device(ram));
     }
 
     #[test]

@@ -71,6 +71,7 @@ pub mod percpu;
 pub mod regs;
 pub mod rng;
 pub mod state;
+pub mod stop;
 pub mod syscall;
 pub mod pcid;
 pub mod tlb;

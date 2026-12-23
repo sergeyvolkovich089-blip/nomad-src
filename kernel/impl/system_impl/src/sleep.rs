@@ -796,6 +796,7 @@ mod tests {
             abi::SYS_AS_SNAPSHOT,
             abi::SYS_AS_SNAPSHOT_RANGE,
             abi::SYS_IPC_CHANNEL_ORPHAN_CLOSE,
+            abi::SYS_PANIC_WRITE,
         ];
         for n in routed {
             assert_ne!(
@@ -814,8 +815,9 @@ mod tests {
         // 79 — POOL_QUERY (2026-12-09); 80/81 — CPU_STATS/AS_CPU_TIME
         // (2026-12-10, учёт нагрузки); 88/89 — MEM_RESERVE/UNRESERVE
         // (2026-12-12, PLAN 5.4); 90 — TIME_BOOT (U4, эпоха запуска);
-        // 93 — IPC_CHANNEL_ORPHAN_CLOSE (2026-12-18).
-        for n in [0usize, 94, 95, usize::MAX] {
+        // 93 — IPC_CHANNEL_ORPHAN_CLOSE (2026-12-18); 94 — PANIC_WRITE
+        // (2026-12-23).
+        for n in [0usize, 95, 96, usize::MAX] {
             assert_eq!(
                 decode_error(call(&c, n, [0; 6])),
                 Some(code::BAD_SYSCALL),

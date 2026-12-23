@@ -299,6 +299,7 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
     // CSPRNG (2026-12-08): статик, засевается на boot (RDSEED/RDRAND);
     // без аппаратного источника — после RANDOM_ADD драйвера virtio-rng.
     sc = sc.with_random(&crate::boot::RANDOM);
+    sc = sc.with_panic_write(&crate::boot::PANIC_WRITE);
     // Спавн-клей task-группы (TASK_CTX_CREATE): kernel-стек из пейджера
     // ядра, XSAVE-кадр из пользовательского пула, кадр контекста x86-64
     // (регистров не несёт — их привезёт TASK_CTX_REGS). Шов статичен и

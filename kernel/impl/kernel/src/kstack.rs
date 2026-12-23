@@ -12,7 +12,7 @@
 //! that it forgot the old translation — otherwise a task could run on two
 //! different sets of frames at one address.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ksync::Mutex;
 use memory_allocator::page_manager::{ALLOCATOR, order::Order};
@@ -35,11 +35,13 @@ const TABLES: usize = SLOTS.div_ceil(PER_TABLE);
 /// Free stacks kept mapped: 1 MiB at most.
 const READY: usize = 64;
 
-const _: () = assert!(TABLES <= 512, "one page directory");
+const _: () = assert!(TABLES < 512, "one page directory, its last entry is the last page's");
 const _: () = assert!(1 << STACK_ORDER == STACK_PAGES && STACK_PAGES + 2 <= SLOT_PAGES);
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
+/// PCD and PWT: UC in the kernel's PAT and in the power-on one.
+const UNCACHED: u64 = 1 << 4 | 1 << 3;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -131,6 +133,29 @@ impl<const N: usize> Slots<N> {
     }
 }
 
+// ---------- The last page ----------
+
+/// The entry (its address in the direct map) of [`LAST_PAGE`].
+static LAST_ENTRY: AtomicUsize = AtomicUsize::new(0);
+/// The directory's last 2 MiB; no slot reaches them.
+const LAST_PAGE: usize = ARENA_BASE + 511 * 512 * PAGE;
+
+/// Maps the uncached device page at `phys` for a panic, when nothing can be
+/// allocated and no other CPU answers: the tables exist since boot, and the
+/// address was never mapped, so no CPU remembers anything of it. Once; the
+/// caller is alone and does not come back. `None` — boot has not got here.
+pub fn map_last_page(phys: usize) -> Option<*mut u8> {
+    let entry = LAST_ENTRY.swap(0, Ordering::AcqRel);
+    if entry == 0 {
+        return None;
+    }
+    // SAFETY: a live entry of our own table, taken once.
+    unsafe { (entry as *mut u64).write_volatile(phys as u64 & ADDRESS | PRESENT | WRITABLE | UNCACHED | NO_EXECUTE) };
+    // Serializes: the walk below sees the entry.
+    arch_x86::regs::invlpg(LAST_PAGE);
+    Some(LAST_PAGE as *mut u8)
+}
+
 // ---------- The arena ----------
 
 struct Arena {
@@ -162,18 +187,20 @@ fn new_table() -> Option<usize> {
 /// bootloader has already built (later ones copy the kernel's half). Boot,
 /// once, after the page manager.
 pub fn init(kernel_cr3: u64, module_cr3s: &[u64]) -> bool {
-    let (Some(upper), Some(directory)) = (new_table(), new_table()) else {
+    let (Some(upper), Some(directory), Some(last)) = (new_table(), new_table(), new_table()) else {
         return false;
     };
     ARENA.lock().directory = directory;
-    // SAFETY: two empty tables of our own and live roots with a free slot;
+    // SAFETY: three empty tables of our own and live roots with a free slot;
     // no CPU has cached anything for it.
     unsafe {
+        entry(directory, 511).write_volatile(last as u64 | PRESENT | WRITABLE);
         entry(upper, 0).write_volatile(directory as u64 | PRESENT | WRITABLE);
         for &root in core::iter::once(&kernel_cr3).chain(module_cr3s).filter(|&&root| root != 0) {
             entry((root & ADDRESS) as usize, PML4_INDEX).write_volatile(upper as u64 | PRESENT | WRITABLE);
         }
     }
+    LAST_ENTRY.store(entry(last, 0) as usize, Ordering::Release);
     LIVE.store(true, Ordering::Release);
     true
 }

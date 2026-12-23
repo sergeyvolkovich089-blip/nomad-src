@@ -23,6 +23,7 @@ pub mod random;
 pub mod realtime;
 pub mod stats;
 pub mod resources;
+pub mod panic_write;
 pub mod retire;
 pub mod ipc;
 pub mod mem;

@@ -80,6 +80,12 @@ pub fn halt() -> ! {
     }
 }
 
+/// Forgets this CPU's translation of the page at `va`. Serializes: what
+/// comes next walks the tables as they are now.
+pub fn invlpg(va: usize) {
+    x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(va as u64));
+}
+
 /// Прочитать TSC (инвариантный на современных x86 счётчик циклов;
 /// частота публикуется калибровкой LAPIC в `apic::TSC_HZ`).
 /// Обёртки в x86_64 0.15 нет — inline asm (как в Linux read_tsc).

@@ -200,6 +200,7 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_IPC_TRY_RECV        26
 #define NOMAD_SYS_IPC_CHANNEL_CLOSE   27
 #define NOMAD_SYS_IPC_CHANNEL_ORPHAN_CLOSE 93 /* 2026-12-18: закрыть, когда ссылок не останется */
+#define NOMAD_SYS_PANIC_WRITE         94 /* 2026-12-23: the register store a dying kernel does first */
 #define NOMAD_SYS_IPC_UPCALL_REGISTER  13 /* шаг 23: точка входа доната */
 #define NOMAD_SYS_IPC_WORKER_DONATE   14 /* шаг 23: Processor.Donate (URPC) */
 #define NOMAD_SYS_IPC_WORKER_RETURN   15 /* шаг 23: возврат воркера */
@@ -1648,6 +1649,16 @@ static inline int64_t nomad_mem_slice(uint64_t range, enum nomad_cap_kind kind,
                                      uint64_t physical_base, uint64_t bytes)
 {
     return nomad_syscall4(NOMAD_SYS_MEM_SLICE, range, (uint64_t)kind, physical_base, bytes);
+}
+
+/* The register store the kernel does first when it dies: the one that takes
+ * the screen back from a video driver, so that the panic text can be seen.
+ * `range` is an owned range of device memory; `offset` counts from its start
+ * and is aligned by `size` (1, 2, 4 or 8). One record for the machine, the
+ * last wins; `size` = 0 forgets it if it lies in `range`. */
+static inline int64_t nomad_panic_write(uint64_t range, uint64_t offset, uint64_t size, uint64_t value)
+{
+    return nomad_syscall5(NOMAD_SYS_PANIC_WRITE, range, (uint64_t)NOMAD_CAP_OWNED, offset, size, value);
 }
 
 /* The boot root group registers a measured device resource. */

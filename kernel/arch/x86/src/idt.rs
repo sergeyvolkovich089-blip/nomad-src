@@ -548,6 +548,7 @@ pub fn set_fatal_hook(h: fn(core::fmt::Arguments<'_>)) {
 
 fn fatal(message: core::fmt::Arguments<'_>) -> ! {
     use core::fmt::Write;
+    crate::stop::others();
     let _ = writeln!(crate::debug::PanicSink, "PANIC: {message}");
     let hook = FATAL_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if hook != 0 {
@@ -565,6 +566,9 @@ fn cr2() -> u64 {
 /// NMI, double fault, machine check: the fault of nobody's instruction, so
 /// the task that happened to run is not to blame.
 extern "sysv64" fn fatal_exception(frame: *const FaultFrame, vector: u32) -> ! {
+    if vector == 2 {
+        crate::stop::if_told();
+    }
     // SAFETY: the stub has built the frame.
     let f = unsafe { &*frame };
     let what = match vector {
@@ -902,6 +906,7 @@ pub unsafe fn load_on_ap() {
     let idt = IDT.get().expect("IDT не инициализирована (init BSP)");
     // Таблица статична и валидна; load требует &'static — он у нас.
     idt.load();
+    crate::stop::reachable();
 }
 
 pub fn init() {
@@ -964,6 +969,7 @@ pub fn init() {
         t
     });
     idt.load();
+    crate::stop::reachable();
 }
 
 #[cfg(test)]

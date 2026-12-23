@@ -7,6 +7,9 @@ garbage `rip` has no frame to unwind at all. So besides `bt` this dumps
 each CPU's registers and a stack scan: the words on the stack that point
 into kernel text, with their symbols — the return addresses that led
 there.
+
+The dying CPU stops the others with an NMI (`arch_x86::stop`); for them
+the dump goes back to what the NMI interrupted.
 """
 import os
 
@@ -24,11 +27,31 @@ def text_symbol(addr):
     return None if sym.startswith("No symbol") else sym
 
 
+def before_the_nmi(out):
+    """A CPU parked by `arch_x86::stop`: its registers as the NMI found
+    them. The machine is killed after the dump, so they can be set."""
+    frame = gdb.newest_frame()
+    while frame and "fatal_exception" not in (frame.name() or ""):
+        frame = frame.older()
+    if frame is None or not any("stop::park" in line for line in gdb.execute("bt 3", to_string=True).splitlines()):
+        return
+    saved = frame.read_var("frame").dereference()
+    words = {reg: int(saved[field]) for reg, field in (("rip", "rip"), ("rsp", "user_rsp"), ("rbp", "rbp"))}
+    gdb.newest_frame().select()
+    for reg, value in words.items():
+        gdb.execute(f"set ${reg} = {value:#x}")
+    out.write("stopped by the dying CPU; before that:\n")
+
+
 def dump(out):
     out.write("=== nomad panic: all CPUs ===\n")
     for thread in gdb.selected_inferior().threads():
         thread.switch()
         out.write(f"\n--- CPU thread {thread.num} ---\n")
+        try:
+            before_the_nmi(out)
+        except (gdb.error, ValueError) as e:
+            out.write(f"the NMI's frame: {e}\n")
         for cmd in ("bt 32", "info registers rip rsp rbp rax rdi rsi cr2 cr3"):
             try:
                 out.write(gdb.execute(cmd, to_string=True))
@@ -51,17 +74,13 @@ def dump(out):
                 out.write(f"  [rsp+{i * 8:#05x}] {word:#x}  {sym}\n")
 
 
-class PanicStop(gdb.Breakpoint):
-    def stop(self):
-        with open(LOG, "w") as out:
-            dump(out)
-        print(f"nomad: panic caught, see {LOG}", flush=True)
-        gdb.post_event(lambda: gdb.execute("kill"))
-        gdb.post_event(lambda: gdb.execute("quit 1"))
-        return True
-
-
 gdb.execute("set pagination off")
 gdb.execute("set confirm off")
-PanicStop("arch_x86::regs::halt", type=gdb.BP_HARDWARE_BREAKPOINT)
+halt = gdb.Breakpoint("arch_x86::regs::halt", type=gdb.BP_HARDWARE_BREAKPOINT)
 gdb.execute("continue")
+if halt.is_valid() and halt.hit_count:
+    with open(LOG, "w") as out:
+        dump(out)
+    print(f"nomad: panic caught, see {LOG}", flush=True)
+    gdb.execute("kill")
+    gdb.execute("quit 1")
