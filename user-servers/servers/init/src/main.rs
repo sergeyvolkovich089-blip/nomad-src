@@ -297,9 +297,37 @@ struct Span {
     pages: u64,
 }
 
+/// The most important priority a program from the disk may ask for: the
+/// real-time classes (below 96, kernel/NOTES.md) are for the servers init
+/// raises. One thread at priority 0 would take four fifths of a CPU from
+/// everything else.
+const LAUNCHED_BEST_PRIO: u64 = 96;
+
+/// The groups of what the managers start at run time, kept across their
+/// restarts. The limits sit on the common parent, which nobody but init
+/// holds: a manager could lift its own group's limits, not that one's.
+struct Launched {
+    /// SRV.Exec's: the applications.
+    apps: CapHandle,
+    /// SRV.Dev's: the drivers.
+    drivers: CapHandle,
+}
+
+impl Launched {
+    fn create(root: CapHandle) -> Result<Self, u32> {
+        let child_of = |parent| checked(nomad::task_group::task_group_create(parent, CapKind::Owned)).map(CapHandle);
+        let bound = child_of(root)?;
+        checked(nomad::task_group::task_group_limit(bound, CapKind::Owned, abi::TG_QUOTA_PRIO, LAUNCHED_BEST_PRIO))?;
+        Ok(Self { apps: child_of(bound)?, drivers: child_of(bound)? })
+    }
+}
+
 /// Everything the boot and the keeper run on.
 struct World {
     group: CapHandle,
+    /// `None`: the kernel refused the groups, and the managers that start
+    /// programs do not run (never in the root group instead).
+    launched: Option<Launched>,
     self_as: CapHandle,
     pool: Option<CapHandle>,
     /// The root's supervision channel (created, owned): every child's
@@ -409,8 +437,16 @@ fn discover_world() -> Option<World> {
             resource_cap(d).map(|cap| (cap, d.flags, d.len.div_ceil(0x1000) | rows << 32))
         });
 
+    let launched = Launched::create(group);
+    if let Err(code) = launched {
+        let mut msg = *b"init: app groups refused XXXX";
+        hex_into(&mut msg[25..29], u64::from(code));
+        say(&msg);
+    }
+
     Some(World {
         group,
+        launched: launched.ok(),
         self_as,
         pool,
         supervision,
@@ -669,10 +705,10 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
         }
         BootRole::Dev => {
             // The device manager's authority: the root task group
-            // (RESOURCE_CLAIM of the PCI BARs and lines, the drivers'
-            // AS_CREATE) and the whole ECAM window (the walk, the
-            // DEVICE_REGISTER gate, the drivers' function pages). No
-            // window — no PCI on this machine: a loud skip.
+            // (RESOURCE_CLAIM of the PCI BARs and lines), the drivers'
+            // own group (their AS_CREATE) and the whole ECAM window (the
+            // walk, the DEVICE_REGISTER gate, the drivers' function
+            // pages). No window — no PCI on this machine: a loud skip.
             push(
                 &mut grants,
                 &mut n,
@@ -680,6 +716,16 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                     kind: tranche::ROLE_GROUP,
                     handle: world.group.0 as u64,
                     badge: 0,
+                    aux: 0,
+                },
+            );
+            push(
+                &mut grants,
+                &mut n,
+                Entry {
+                    kind: tranche::ROLE_GROUP,
+                    handle: world.launched.as_ref()?.drivers.0 as u64,
+                    badge: tranche::GROUP_BADGE_CHILDREN,
                     aux: 0,
                 },
             );
@@ -930,16 +976,17 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             });
         }
         BootRole::SrvExec => {
-            // The application loader: the root task-group cap (the
+            // The application loader: the applications' group (the
             // children's `AS_CREATE` authority — the loader mints the
-            // child its own ref, rights by role) and SRV.Perm's door
-            // under the gate's `pgsv` brand (the consult's lane).
+            // child its own ref, rights by role; not the root group,
+            // which claims hardware) and SRV.Perm's door under the
+            // gate's `pgsv` brand (the consult's lane).
             push(
                 &mut grants,
                 &mut n,
                 Entry {
                     kind: tranche::ROLE_GROUP,
-                    handle: world.group.0 as u64,
+                    handle: world.launched.as_ref()?.apps.0 as u64,
                     badge: 0,
                     aux: 0,
                 },
@@ -1197,6 +1244,14 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             // files.
             let fs_door = door_of(world, BootRole::SrvFs)?;
             push(&mut grants, &mut n, service_grant(fs_door, fs::FS_SERVICE_BRAND, 0));
+            // The applications' group: it checks what takes a second
+            // process (a lent thread) and makes one.
+            push(&mut grants, &mut n, Entry {
+                kind: tranche::ROLE_GROUP,
+                handle: world.launched.as_ref()?.apps.0 as u64,
+                badge: 0,
+                aux: 0,
+            });
         }
         BootRole::Platform { hid } => {
             // Every record of the device (windows, lines): the driver

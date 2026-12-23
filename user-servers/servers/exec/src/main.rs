@@ -16,7 +16,7 @@
 //! | `ROLE_SELF_AS` | own address space (the read/copy windows) |
 //! | `ROLE_DOORBELL` | the service channel (the loop parks here) |
 //! | `ROLE_POOL` | the memory pool (the heap-free server's transport frames) |
-//! | `ROLE_GROUP` | the task group — the children's `AS_CREATE` authority |
+//! | `ROLE_GROUP` | the applications' group — the children's `AS_CREATE` authority |
 //! | `ROLE_SERVICE`(`pgsv`) | SRV.Perm's door — the gate consult's lane |
 //!
 //! The heap: the digest chain (`sha2`/`digest`) links `alloc`, so
@@ -295,9 +295,9 @@ pub struct RealSeam {
     /// conveyed reference): the self-mint branch's identity test and
     /// the mapping-kind oracle for our own windows.
     as_cap: u64,
-    /// The task group (the tranche's `ROLE_GROUP`) — the children's
-    /// `AS_CREATE` authority; `0` = not granted, the load refuses by
-    /// name.
+    /// The applications' group (the tranche's `ROLE_GROUP`) — the
+    /// children's `AS_CREATE` authority; `0` = not granted, the load
+    /// refuses by name. init sets its limits on the parent group.
     group: u64,
     /// The armed request (the per-launch conveyance — `armed` sets
     /// these; the launches are strictly sequential on the one loop).

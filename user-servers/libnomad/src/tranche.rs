@@ -79,6 +79,10 @@ pub const ROLE_MODULE: u64 = 9;
 pub const ROLE_CONFIG: u64 = 10;
 /// The child's task group (worker spawning).
 pub const ROLE_GROUP: u64 = 11;
+/// The badge of the `ROLE_GROUP` grant whose group takes the processes a
+/// server starts, for one that holds another group for another reason
+/// (srv-dev: the root group is its authority to claim resources).
+pub const GROUP_BADGE_CHILDREN: u64 = u32::from_le_bytes(*b"kids") as u64;
 /// A PCIe device cap (`DEVICE_REGISTER`'s kind); the badge carries the
 /// function's ECAM id — the dev server's endowment (one per delegated
 /// function) and the driver birthright it re-delegates.

@@ -125,6 +125,13 @@ static int check_upcall_return(void) {
   }
   return (munmap(alt, len) != 0) || failed;
 }
+/* On a thread of its own: the check ends with no upcall registered, and
+ * the main thread needs the runtime's. Without it a signal waits there for
+ * a call that sleeps (a child's SIGCHLD came after the wait that reaped it). */
+static uintptr_t upcall_return_thread(uintptr_t arg) {
+  (void)arg;
+  return (uintptr_t)check_upcall_return();
+}
 
 /* 2 MiB of stack, far past the eager 256 KiB: the rest commits on touch. */
 __attribute__((noinline)) static unsigned long deep(int n) {
@@ -157,6 +164,37 @@ static int64_t runtime_pool_pages(void) {
       return nomad_pool_query(entry[1], NOMAD_CAP_REF);
   }
   return -1;
+}
+
+/* The real-time priorities (below 96) are for the servers init raises: a
+ * program from the disk may not ask for one, at a thread's creation or
+ * later (NOMAD_TG_QUOTA_PRIO). The thread here never starts. */
+static int check_prio_limit(void) {
+  const uint64_t *tranche = (const uint64_t *)__nomad_tranche;
+  int64_t tcb = -1;
+  for (uint64_t i = 0; i < tranche[1] && tcb < 0; ++i) {
+    const uint64_t *entry = &tranche[2 + 4 * i];
+    if (entry[0] == 1) /* ROLE_SELF_AS */
+      tcb = nomad_task_create(entry[1], NOMAD_CAP_REF);
+  }
+  if (tcb < 0)
+    return 0;
+  int ok = 1;
+  const uint64_t refused[] = {0, 95};
+  for (int i = 0; i < 2; i++)
+    ok &= nomad_task_ctx_create(tcb, NOMAD_CAP_OWNED, refused[i]) == -NOMAD_E_TASK_GROUP_QUOTA;
+  int64_t thread = nomad_task_ctx_create(tcb, NOMAD_CAP_OWNED, 96);
+  ok &= thread >= 0;
+  if (thread >= 0) {
+    for (int i = 0; i < 2; i++)
+      ok &= nomad_task_set_prio(thread, NOMAD_CAP_OWNED, refused[i]) == -NOMAD_E_TASK_GROUP_QUOTA;
+    ok &= nomad_task_set_prio(thread, NOMAD_CAP_OWNED, 130) == 0;
+    ok &= nomad_task_set_prio(thread, NOMAD_CAP_OWNED, 96) == 0;
+    nomad_task_kill(thread, NOMAD_CAP_OWNED);
+    nomad_cap_destroy_owned(thread);
+  }
+  nomad_cap_destroy_owned(tcb);
+  return ok;
 }
 
 static unsigned int owned_cap_count(uint64_t type) {
@@ -882,6 +920,8 @@ static int child_mode(const char *mode, int argc, char **argv) {
     raise(SIGSTOP);
     return 67;
   }
+  if (strcmp(mode, "prio") == 0) /* asks for priorities it may not have */
+    return check_prio_limit() ? 72 : 52;
   if (strcmp(mode, "setsid") == 0) /* leaves for a session of its own */
     return setsid() == getpid() && getsid(0) == getpid() && getpgrp() == getpid() ? 65 : 45;
   if (strcmp(mode, "leader") == 0) /* started by POSIX_SPAWN_SETSID */
@@ -908,6 +948,16 @@ static int run_child(const char *mode, const posix_spawnattr_t *attr) {
   if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
     return -1000;
   return WEXITSTATUS(status);
+}
+
+static int check_launched_prio(void) {
+  int bad = 0, r = run_child("prio", 0);
+  CHECK(r == 72);
+  if (bad == 0)
+    puts("posix-smoke: priority limit ok");
+  else
+    printf("posix-smoke: prio=%d\n", r);
+  return bad;
 }
 
 static volatile sig_atomic_t group_usr1;
@@ -1082,6 +1132,14 @@ static int chld_after(int seen) {
     struct timespec t = {0, 5000000};
     nanosleep(&t, 0);
   }
+  return chld_seen != seen;
+}
+
+/* The same without a call: the signal interrupts plain code, by the
+ * kernel's kick alone. */
+static int chld_kicks(int seen) {
+  for (long i = 0; i < 2000000000L && chld_seen == seen; i++)
+    __asm__ volatile("");
   return chld_seen != seen;
 }
 
@@ -1995,7 +2053,7 @@ static int check_jobs(void) {
   CHECK(waitid(P_PID, kid, &wi, WSTOPPED) == 0 && wi.si_code == CLD_STOPPED && wi.si_status == SIGTSTP);
   seen = chld_seen;
   CHECK(kill(kid, SIGKILL) == 0);
-  CHECK(chld_after(seen) && chld_code == CLD_KILLED && chld_pid == kid);
+  CHECK(chld_kicks(seen) && chld_code == CLD_KILLED && chld_pid == kid);
   posix_spawnattr_destroy(&job);
   CHECK(waitpid(kid, &st, 0) == kid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
   /* A child that stops itself and ends once continued. */
@@ -2361,6 +2419,7 @@ int main(int argc, char **argv) {
   failures += check_border();
   failures += check_threads();
   failures += check_child_launch();
+  failures += check_launched_prio();
   failures += check_socketpair();
   failures += check_net_socket();
   failures += check_memfd();
@@ -2371,7 +2430,13 @@ int main(int argc, char **argv) {
     failures += check_launch_pairs(POSIX_SMOKE_PAIRS);
   failures += check_groups();
   failures += check_thread_stack();
-  failures += check_upcall_return();
+  uint64_t trapper;
+  uintptr_t trapped = 1;
+  if (posix_pthread_create(0, upcall_return_thread, 0, &trapper) != 0 ||
+      posix_pthread_join(trapper, &trapped) != 0 || trapped != 0) {
+    puts("posix-smoke: upcall return failed");
+    failures++;
+  }
   failures += check_cross_pipe();
   failures += check_fork_pipe();
   failures += check_pipe_lives();

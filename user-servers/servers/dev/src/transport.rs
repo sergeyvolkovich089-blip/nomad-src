@@ -1330,7 +1330,7 @@ impl KernelSeam for RealKernel {
 
     fn resource_claim(&mut self, kind: u64, base: u64, len: u64) -> Result<u64, KernelError> {
         use nomad::boot::{RES_CACHE_UC, RES_IRQ, RES_MMIO, RES_R, RES_W};
-        let group = crate::spawn::loader_env::group();
+        let group = crate::spawn::loader_env::claims();
         let flags = match kind {
             RES_IRQ => 0,
             RES_MMIO => RES_R | RES_W | RES_CACHE_UC,
