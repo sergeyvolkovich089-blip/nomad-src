@@ -335,7 +335,7 @@ typedef struct nomad_resdesc {
 /* Права, теги KOBJ, хендлы                                            */
 /* ------------------------------------------------------------------ */
 
-/** Права capability (12 бит; неизвестные биты ядро отвергает). */
+/** Права capability (14 бит; неизвестные биты ядро отвергает). */
 #define NOMAD_RIGHT_READ    (1u << 0)
 #define NOMAD_RIGHT_WRITE   (1u << 1)
 #define NOMAD_RIGHT_EXEC    (1u << 2)
@@ -348,8 +348,10 @@ typedef struct nomad_resdesc {
 #define NOMAD_RIGHT_SIGNAL  (1u << 9)
 #define NOMAD_RIGHT_ACK     (1u << 10)
 #define NOMAD_RIGHT_SCHED   (1u << 11)
+#define NOMAD_RIGHT_DONATE  (1u << 12) /* на AS-капе: nomad_worker_donate */
+#define NOMAD_RIGHT_CAPS    (1u << 13) /* на AS-капе: nomad_cap_mint_into */
 /** Маска всех известных прав ядра. */
-#define NOMAD_RIGHT_ALL     0xFFFu
+#define NOMAD_RIGHT_ALL     0x3FFFu
 
 /** Тип KOBJ из хендла (старшие 16 бит). */
 #define NOMAD_CAP_KOBJ(h)   ((uint64_t)(h) >> 48)

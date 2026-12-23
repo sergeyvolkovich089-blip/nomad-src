@@ -8,7 +8,8 @@ Rust-обёртки (libuserspace/src/abi.rs) и C-заголовка
 * SYS_<имя> ядра == SYS_<имя> обёртки == NOMAD_SYS_<имя> заголовка;
 * code::<ИМЯ> ядра == <ИМЯ> обёртки == NOMAD_E_<ИМЯ> заголовка;
 * TG_QUOTA_<имя> (символы квот, шаг 22/23) — все три зеркала;
-* теги KOBJ: порядок реестра kobject.rs == NOMAD_KOBJ_* заголовка.
+* теги KOBJ: порядок реестра kobject.rs == NOMAD_KOBJ_* заголовка;
+* права: Rights ядра == Rights обёртки == NOMAD_RIGHT_* заголовка.
 
 Шаг 23: ядро-only-полосы больше НЕТ — IPC/Channel-номера и коды
 зеркалятся как остальные (транспорт стал первым классом libuserspace:
@@ -28,6 +29,8 @@ KERNEL_ABI = ROOT / "impl/system_impl/src/abi.rs"
 KERNEL_SYSERR = ROOT / "impl/system_impl/src/syserr.rs"
 KERNEL_KOBJECT = ROOT / "impl/system_types/src/kobject.rs"
 KERNEL_TG = ROOT / "impl/system_types/src/task_group.rs"
+KERNEL_RIGHTS = ROOT / "impl/system_types/src/capability.rs"
+RUST_RIGHTS = ROOT / "userspace/libuserspace/src/cap.rs"
 RUST_ABI = ROOT / "userspace/libuserspace/src/abi.rs"
 C_HEADER = ROOT / "userspace/libuserspace/include/nomad.h"
 
@@ -143,6 +146,27 @@ for idx, typ in enumerate(k_kobj):
 extra = set(c_kobj) - {kobj_c_name(t) for t in k_kobj}
 if extra:
     problems.append(f"KOBJ: в nomad.h лишние теги: {sorted(extra)}")
+
+# ---------- Права: ядро ↔ Rust-обёртка ↔ C-заголовок ----------
+
+
+def rights(path: Path, pattern: str):
+    found = re.findall(pattern, read(path), re.M)
+    return {name: 1 << int(bit or 0) for name, bit in found}
+
+
+k_rights = rights(KERNEL_RIGHTS, r"^        const ([A-Z]+) = 1(?: << (\d+))?;")
+r_rights = rights(RUST_RIGHTS, r"pub const ([A-Z]+): Rights = Rights\(1(?: << (\d+))?\);")
+c_rights = rights(C_HEADER, r"^#define NOMAD_RIGHT_([A-Z]+)\s+\(1u << (\d+)\)")
+if not k_rights:
+    problems.append("права: Rights ядра не найдены")
+for where, mirror in (("Rust-обёртка", r_rights), ("nomad.h", c_rights)):
+    for name in sorted(k_rights.keys() | mirror.keys()):
+        if k_rights.get(name) != mirror.get(name):
+            problems.append(f"права: {name}: ядро {k_rights.get(name)} != {where} {mirror.get(name)}")
+c_all = re.search(r"#define NOMAD_RIGHT_ALL\s+(0x[0-9A-Fa-f]+)u", read(C_HEADER))
+if not c_all or int(c_all.group(1), 16) != sum(k_rights.values()):
+    problems.append("права: NOMAD_RIGHT_ALL не равна всем правам ядра")
 
 # ---------- Итог ----------
 
