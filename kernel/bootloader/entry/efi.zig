@@ -119,8 +119,8 @@ pub fn main() uefi.Error!void {
     sonly.write("handoff: boot services закрыты\n");
 
     // Подъём AP (MMIO/порты после EBS — identity map ещё жив).
-    sonly.print("bringUp: tramp={x} cr3={x} target={x} lapic={x} aps={d}\n", .{ handoff.tramp_page, handoff.kernel_cr3, handoff.ap_entry, handoff.lapic_mmio, handoff.apic_ids.len });
-    smp.bringUp(
+    sonly.print("bringUp: tramp={x} cr3={x} target={x} lapic={x} cpus={d}\n", .{ handoff.tramp_page, handoff.kernel_cr3, handoff.ap_entry, handoff.lapic_mmio, handoff.apic_ids.len });
+    const cpus = smp.bringUp(
         .{
             .tramp_page_phys = handoff.tramp_page,
             .cr3 = handoff.kernel_cr3,
@@ -134,6 +134,8 @@ pub fn main() uefi.Error!void {
         sonly,
         apMark,
     );
+    pipeline.keepCpus(&handoff, handoff.apic_ids[0..cpus]);
+    sonly.print("bringUp: ядер {d} из {d}\n", .{ cpus, handoff.apic_ids.len });
     marks.put(0x00FFFF); // AP пройдены
 
     // BSP: прыжок через identity-стаб (cr3/NXE/WP/rdi/rsp -> __kstart).
