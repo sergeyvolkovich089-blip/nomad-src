@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Barrier;
 
 use system_types::capability::{CapabilityData, KernelObjectIndex, Rights};
-use system_types::kobject::{AddressSpaceKObj, SyncKObj, TaskKObj};
+use system_types::kobject::{AddressSpaceKObj, SyncKObj, TaskGroupKObj, TaskKObj};
+use system_types::task_group::TG_QUOTA_PROCS;
 use system_types::task::{cap_handle_index, CapId, Process, ProcessId, TaskId};
 use system_types::traits::usercopy::UserCopy;
 use system_types::traits::vm::MemoryFlags;
@@ -568,6 +569,46 @@ fn a_message_put_back_wakes_who_missed_it() {
         for index in refs {
             let handle = system_types::capability::encode_object_id(SyncKObj::OBJID, index);
             ok_as(&c, who, abi::SYS_CAP_DESTROY, [handle, 0, 0, 0, 0, 0]);
+        }
+    }
+}
+
+/// A group gets a member between the check of a revoke and its end: the
+/// owner keeps the group, and can destroy it once it is empty.
+#[test]
+fn a_revoke_that_failed_leaves_a_group_that_can_be_destroyed() {
+    let c = setup_with(8);
+    let (who, space) = client(&c);
+    let rights = Rights::WRITE.bits() as usize;
+    let mut kept = 0;
+    for round in 0..ROUNDS {
+        let group = ok(&c, abi::SYS_TASK_GROUP_CREATE, [c.group, OWN, 0, 0, 0, 0]);
+        let lent = ok(&c, abi::SYS_CAP_MINT_INTO, [space, OWN, group, OWN, rights, 0]);
+        let object = c
+            .env
+            .procs
+            .with_process_ref(c.pid, |p| {
+                p.owned_cap(CapId::<TaskGroupKObj>::new(cap_handle_index(group))).unwrap().object_id()
+            })
+            .unwrap();
+        let (mut revoked, mut member) = (0, 0);
+        both(
+            || member = call_as(&c, who, abi::SYS_AS_CREATE, [lent, REF, 0, 0, 0, 0]),
+            || revoked = call_as(&c, (c.task, c.pid), abi::SYS_CAP_REVOKE, [group, 0, 0, 0, 0, 0]),
+        );
+        if decode_error(member).is_none() {
+            // It dies: its place in the group comes back.
+            c.env.groups.refund(object, TG_QUOTA_PROCS, 1);
+        }
+        if decode_error(revoked).is_some() {
+            // Refused before anything was taken: the reference is alive.
+            let whole = decode_error(call_as(&c, who, abi::SYS_CAP_DESTROY, [lent, 0, 0, 0, 0, 0])).is_none();
+            kept += usize::from(!whole);
+            let gone = call_as(&c, (c.task, c.pid), abi::SYS_CAP_DESTROY_OWNED, [group, 0, 0, 0, 0, 0]);
+            assert_eq!(decode_error(gone), None, "round {round}: an empty group without references stays for ever");
+        }
+        if kept == 3 {
+            return;
         }
     }
 }

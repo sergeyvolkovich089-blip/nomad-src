@@ -48,7 +48,7 @@
 //! самого себя. Поэтому межпроцессный mint из ссылки идёт тремя фазами с
 //! откатом, а не одной операцией под локом.
 
-use system_types::capability::{CapError, KernelObjectIndex, Referenceable, Rights, TypeRights};
+use system_types::capability::{CapabilityData, CapError, KernelObjectIndex, Referenceable, Rights, TypeRights};
 use system_types::kobject::{
     AddressSpaceKObj, ChannelKObj, DmaMappingKObj, DeviceKObj, FrameRangeKObj, IOPortKObj,
     IRQKObj, MemoryPoolKObj, SyncKObj, TaskGroupKObj, TaskKObj, TcbKObj, OBJECT_TYPE_COUNT,
@@ -1069,9 +1069,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
             if let Err(e @ (TaskGroupError::NotEmpty | TaskGroupError::OutOfMemory)) =
                 groups.release(object_id)
             {
-                if let Some(cap) = taken {
+                // Phase 2 took every reference: the owner is the only one
+                // left, whatever the count was before.
+                if taken.is_some() {
                     let _ = self.procs.with_process(ctx.proc, |p| {
-                        p.restore_owned_capability::<O>(id, cap);
+                        p.restore_owned_capability::<O>(id, CapabilityData::new(object_id));
                     });
                 }
                 return Err(SysError::TaskGroup(e));
@@ -1250,7 +1252,6 @@ mod tests {
     use super::*;
     use crate::mock::{err, ok, setup, Ctx, MockArch};
     use crate::syserr::code;
-    use system_types::capability::CapabilityData;
     use system_types::task::ProcessId;
 
     const OBJ: usize = 0x6000;
