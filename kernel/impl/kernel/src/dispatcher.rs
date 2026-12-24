@@ -491,7 +491,7 @@ unsafe fn run_syscall(ctx: *mut Context, turn: Option<WaitQueueId>) {
                 NOTIFICATIONS.get().unwrap(),
                 &mut queue_lock(),
             );
-            crate::boot::trace("core: task kill (safe-point) — kill");
+            ktrace!("core: task kill (safe-point) — kill");
             // SAFETY: как у TASK_EXIT — мы на стеке умершей задачи.
             unsafe { idle_from_dead() };
         }

@@ -127,12 +127,6 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 // передаётся ядром (как в статье: «identity of
                 // the donating address space is made known to
                 // the receiver by the kernel»).
-                // Полигон 2026-12-06: трейс донат-перезапуска —
-                // разводка «нулевых кадров» (кадр на точке входа
-                // с rdi=badge: Owned-кап даёт badge=0 —
-                // неотличим от «пропавших аргументов» без этого
-                // трейса).
-                crate::trace_point("ipc: donate-restart (rdi=badge rsi=donor)");
                 rec.task
                     .ctx
                     .set_user_regs(entry.entry, entry.stack, badge as usize, donor_raw(ctx.proc));
