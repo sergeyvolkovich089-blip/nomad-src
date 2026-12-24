@@ -136,6 +136,8 @@ pub struct Volume<D: BlockDevice> {
     pub(crate) grouped: bool,
     /// Правок с монтирования ([`Volume::unsynced`]).
     pub(crate) changes: u64,
+    /// Барьеры делает владелец ([`Volume::set_tended`]).
+    pub(crate) tended: bool,
     /// Кеш разобранных голов (план №12), LRU по ёмкости
     /// [`HEAD_CACHE_MAX`]: запись таблицы, по которой голова загружена, и
     /// сама голова. Другая запись таблицы — другая голова; новый образ
@@ -256,6 +258,7 @@ impl<D: BlockDevice> Volume<D> {
             stage: Stage::default(),
             grouped: false,
             changes: 0,
+            tended: false,
             heads: Vec::new(),
             dirs: DirMaps::default(),
             tails: alloc::collections::BTreeMap::new(),

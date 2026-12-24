@@ -22,7 +22,7 @@
 //! (table copies at both ends, the three HLFS superblocks), so a stale
 //! layout can never win over the new one.
 
-use alloc::{boxed::Box, collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, format, string::String, sync::Weak, vec, vec::Vec};
 
 use fs::{FormatFrame, PartitionFrame};
 use hadris_fat::exfat::sync::ExFatFs;
@@ -32,7 +32,7 @@ use hadris_part::{DiskLayout, MbrType, PartitionKind, PartitionSpec, PartitionTa
 use hlfs::{block::BlockDevice, consts::BLK, mkfs, volume::Volume};
 
 use crate::backend::FsBackend;
-use crate::disk::{Sectors, Slice};
+use crate::disk::{Disk, Sectors, Slice};
 use crate::hadris_backend::{CLOCK, HadrisBackend, MutationClock};
 use crate::hlfs_backend::HlfsBackend;
 use crate::server::Vfs;
@@ -78,6 +78,8 @@ struct Medium {
 #[derive(Default)]
 pub struct Media {
     entries: BTreeMap<u64, Medium>,
+    /// The connection slots of removed media, until their disks are closed.
+    leaving: Vec<(usize, Weak<()>)>,
 }
 
 /// The text form of a GUID (`fs.root.guid`) as its 16 on-disk bytes.
@@ -226,7 +228,7 @@ impl Medium {
             let attempt = vfs.check_media_name(&vol.name).and_then(|()| opened.map_or_else(|| open(&vol.slice), Ok));
             match attempt {
                 Ok(backend) => {
-                    let cell = crate::shared::cell(backend);
+                    let cell = crate::shared::cell_on(backend, vol.slice.clone());
                     let face: Box<dyn FsBackend> = Box::new(SharedBackend(cell.clone()));
                     vol.backend = Some(if vfs.wants_root(vol.guid) {
                         vfs.mount_root(&vol.name, face)
@@ -291,13 +293,14 @@ impl Media {
         // The lowest free connection slot — no count of its own
         // (2026-12-09; it was 16): the slot picks the device ring's VA,
         // and the connect answers BUSY when that window is spent.
-        let slot = (0..)
-            .find(|&slot| self.entries.values().all(|m| m.slot != slot))
-            .ok_or(fs::FS_E_BUSY)?;
+        // A removed medium keeps its window while a worker is still in it.
+        self.leaving.retain(|(_, open)| open.strong_count() != 0);
+        let taken = |slot| self.entries.values().any(|m| m.slot == slot) || self.leaving.iter().any(|&(s, _)| s == slot);
+        let slot = (0..).find(|&slot| !taken(slot)).ok_or(fs::FS_E_BUSY)?;
         let Device { disk, read_only } = connect(slot)?;
         let mut medium = Medium {
             name: String::from(name),
-            whole: Slice::whole(Arc::new(crate::sync::Lock::new(disk)), read_only),
+            whole: Slice::whole(Disk::shared(disk), read_only),
             slot,
             volumes: Vec::new(),
         };
@@ -320,6 +323,7 @@ impl Media {
 
     pub fn remove(&mut self, vfs: &mut Vfs, id: u64) -> Result<(), u64> {
         let mut medium = self.entries.remove(&id).ok_or(fs::FS_E_NOT_FOUND)?;
+        self.leaving.push((medium.slot, medium.whole.disk().open()));
         medium.unmount(vfs, false)
     }
 

@@ -193,6 +193,18 @@ pub struct NodeStat {
     pub mtime_ms: u64,
 }
 
+/// Where a fence is ([`FsBackend::fence`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fence {
+    /// Everything written before it began is on the media.
+    Done,
+    /// The disk must be flushed, then [`FsBackend::fence_passed`] called
+    /// with this step.
+    Flush(u64),
+    /// Not now: a group of changes is open.
+    Later,
+}
+
 /// One backing. All positions are node ids; all names are single
 /// components (the core validated them against `fs::valid_component`
 /// before they got here — the backends re-check, defence in depth).
@@ -392,6 +404,30 @@ pub trait FsBackend {
     /// answers `Io`.
     fn flush(&mut self) -> Result<(), FsError> {
         Ok(())
+    }
+
+    /// [`Self::flush`] in steps, for a backing whose disk may be flushed
+    /// while other calls go on ([`Self::tend`], `shared::Engine::fence`).
+    fn fence(&mut self) -> Result<Fence, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// The disk flush [`Fence::Flush`] asked for is over.
+    fn fence_passed(&mut self, _step: u64, _flushed: Result<(), FsError>) -> Result<Fence, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Enough changes wait for a fence that it should not wait for its time.
+    fn pressed(&self) -> bool {
+        false
+    }
+
+    /// Somebody will make the changes durable in time: the backing need
+    /// not. `true`: it knows [`Self::fence`], a read that fails for want of
+    /// the disk leaves no trace, and [`Self::release`] only does early what
+    /// the next fence does anyway.
+    fn tend(&mut self) -> bool {
+        false
     }
 
     /// The fence of an unmount: [`Self::flush`], and the volume is left

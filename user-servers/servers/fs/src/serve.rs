@@ -294,6 +294,8 @@ struct JobState {
 enum Then {
     /// The count is the answer (READ, READ_DATA).
     Count,
+    /// FSYNC: only whether it worked. No node is pinned for it.
+    Fence,
     /// A write: the count, and the event on success.
     Write { generation: u64 },
     /// APPEND (v10): the count and the worker's new end, the event on
@@ -379,24 +381,23 @@ impl<K: KernelSeam> FsServer<K> {
         }
     }
 
-    /// After a request that may have changed a volume: its worker makes the
+    /// After a request that may have changed a volume: its flusher makes the
     /// change durable in time. Without workers nobody would, so the reply
     /// waits for the media.
     fn note_unsynced(&mut self) {
         for (lane, cell) in self.routes.values() {
-            // Held: its worker is at it, and looks for itself afterwards.
-            let Some(mut engine) = cell.try_lock() else { continue };
-            if engine.unsynced().is_none() {
-                continue;
-            }
-            match self.lanes.as_mut() {
-                Some(lanes) => {
-                    drop(engine);
-                    lanes.unsynced(*lane);
+            match (self.lanes.as_mut(), cell.try_lock()) {
+                (Some(lanes), Some(engine)) => {
+                    if engine.unsynced().is_some() {
+                        lanes.unsynced(*lane, engine.pressed());
+                    }
                 }
-                None => {
+                // A worker is at it: the flusher looks for itself.
+                (Some(lanes), None) => lanes.unsynced(*lane, false),
+                (None, Some(mut engine)) if engine.unsynced().is_some() => {
                     let _ = engine.flush();
                 }
+                (None, _) => {}
             }
         }
     }
@@ -751,10 +752,7 @@ impl<K: KernelSeam> FsServer<K> {
                 Ok(handle) => Reply::ok(req.tag, handle, 0),
                 Err(e) => Reply::err(req.tag, e),
             },
-            FS_OP_FSYNC => match self.vfs.fsync(brand, req.handle) {
-                Ok(()) => Reply::ok(req.tag, 0, 0),
-                Err(e) => Reply::err(req.tag, e),
-            },
+            FS_OP_FSYNC => self.op_fsync(req.tag, brand, req.handle),
             FS_OP_STATVFS => self.op_statvfs(req.tag, brand, req.handle, req.frame_cap),
             // v4 — the attribute plane (HLFS-spec ЗВ-5): the same
             // frame plumbing, seven more shapes. GETATTR answers a
@@ -2032,7 +2030,7 @@ impl<K: KernelSeam> FsServer<K> {
     fn launch(&mut self, state: JobState, offset: u64, work: Work) -> Reply {
         let id = self.next_job;
         self.next_job += 1;
-        let job = Job { id, lane: state.lane, cell: state.cell.clone(), node: state.node, offset, work };
+        let job = Job::new(id, state.lane, state.cell.clone(), state.node, offset, work);
         self.vfs.pin(state.backend, state.node);
         let submitted = match (self.defer.take(), self.lanes.as_mut()) {
             (Some(token), Some(lanes)) => lanes.submit(job).map(|()| token),
@@ -2045,10 +2043,32 @@ impl<K: KernelSeam> FsServer<K> {
                 self.deferred = Some(id);
                 Reply::ok(tag, 0, 0)
             }
-            Err(job) => {
+            Err(mut job) => {
                 let result = job.run();
                 self.finish(state, result)
             }
+        }
+    }
+
+    /// FSYNC. The flush of a slow disk takes seconds, and the loop serves
+    /// everybody: the lane's flusher does it, and the reply waits there.
+    fn op_fsync(&mut self, tag: u64, brand: u64, handle: u64) -> Reply {
+        let route = self.vfs.handle_backend(brand, handle).ok().and_then(|b| Some((b, self.routes.get(&b)?.clone())));
+        if let (Some((backend, (lane, cell))), Some(token), Some(lanes)) = (route, self.defer, self.lanes.as_mut()) {
+            let id = self.next_job;
+            let job = Job::new(id, lane, cell.clone(), 0, 0, Work::Fence);
+            if lanes.submit(job).is_ok() {
+                self.next_job += 1;
+                self.defer = None;
+                let state = JobState { tag, brand, lane, backend, node: 0, cell, view: None, area: false, then: Then::Fence };
+                self.pending.insert(id, Pending { token, caps: [VOID_CAP; 4], job: state });
+                self.deferred = Some(id);
+                return Reply::ok(tag, 0, 0);
+            }
+        }
+        match self.vfs.fsync(brand, handle) {
+            Ok(()) => Reply::ok(tag, 0, 0),
+            Err(e) => Reply::err(tag, e),
         }
     }
 
@@ -2058,7 +2078,7 @@ impl<K: KernelSeam> FsServer<K> {
         // A medium removed meanwhile took its handles and pins with it;
         // the index may name another mount now.
         let live = self.routes.get(&backend).is_some_and(|(_, c)| alloc::sync::Arc::ptr_eq(c, &cell));
-        if live {
+        if live && !matches!(then, Then::Fence) {
             self.vfs.unpin(backend, node);
         }
         let unmapped = view.as_ref().is_none_or(|view| self.kernel.unmap(view).is_ok());
@@ -2067,7 +2087,7 @@ impl<K: KernelSeam> FsServer<K> {
             Err(e) => Reply::err(tag, e),
         };
         let reply = match then {
-            Then::Count => count(result),
+            Then::Count | Then::Fence => count(result),
             Then::Write { generation } | Then::Append { generation } => {
                 if result.is_ok() && live {
                     self.vfs.note_write(backend, node, generation);
@@ -2102,13 +2122,11 @@ impl<K: KernelSeam> FsServer<K> {
         Some((pending.token, nomad::server::Reply::Transfer { r0: 0, data, caps }))
     }
 
-    /// Waits until the lane of `backend` has no job in flight (its
-    /// replies queue for the loop).
+    /// Waits until no worker moves bytes of `backend` (the replies queue
+    /// for the loop). A fence is no hindrance: it waits for the end of a
+    /// group itself.
     fn quiesce(&mut self, backend: usize) {
-        let Some(lane) = self.routes.get(&backend).map(|(lane, _)| *lane) else {
-            return;
-        };
-        while self.pending.values().any(|p| p.job.lane == lane) {
+        while self.pending.values().any(|p| p.job.backend == backend && !matches!(p.job.then, Then::Fence)) {
             let next = match self.lanes.as_mut() {
                 Some(lanes) => lanes.take(),
                 None => return,
@@ -3642,6 +3660,56 @@ mod tests {
         let mut srv = stick_world();
         assert_eq!(create(&mut srv, "new").status, fs::FS_OK);
         assert!(!owes(&srv), "without workers the reply is the fence");
+    }
+
+    /// The disk may flush for seconds: FSYNC answers later, from the lane's
+    /// flusher, and what drains a lane does not wait for it.
+    #[test]
+    fn fsync_answers_when_the_flusher_is_done() {
+        let (mut srv, lanes) = laned_world();
+        let made = create(&mut srv, "new").result0;
+        let fsync = |srv: &mut _, n| ring(srv, n, [fs::FS_OP_FSYNC, 40 + n, made, 0], [VOID_CAP; 4]);
+        assert!(matches!(fsync(&mut srv, 1), nomad::server::Reply::Deferred));
+        assert!(owes(&srv) && completed(&mut srv).is_none(), "not before it is so");
+        assert_eq!(lanes.run_all(), 1);
+        let reply = completed(&mut srv).unwrap();
+        assert_eq!((reply.tag, reply.status, reply.result0), (41, fs::FS_OK, 0));
+        assert!(!owes(&srv));
+
+        // A handle that is not there is refused at once.
+        let r = ring(&mut srv, 2, [fs::FS_OP_FSYNC, 42, 999, 0], [VOID_CAP; 4]);
+        assert!(matches!(r, nomad::server::Reply::Transfer { .. }));
+
+        // A full queue: the reply itself is the fence.
+        assert_eq!(create(&mut srv, "next").status, fs::FS_OK);
+        lanes.refuse(true);
+        assert!(matches!(fsync(&mut srv, 3), nomad::server::Reply::Transfer { .. }));
+        assert!(!owes(&srv));
+        lanes.refuse(false);
+
+        // The medium leaves under it; the client still gets its answer.
+        assert!(matches!(fsync(&mut srv, 4), nomad::server::Reply::Deferred));
+        assert_eq!(call(&mut srv, 7, [FS_OP_CLOSE, 5, made, 0], [VOID_CAP; 4]).status, fs::FS_OK);
+        srv.retire_provider(4).unwrap();
+        assert_eq!(lanes.queued(), 1, "nobody waited for the flusher");
+
+        // Its connection is still in use: the next medium gets another one.
+        let slots = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+        let seen = slots.clone();
+        srv.set_media_connector(move |_, slot| {
+            seen.borrow_mut().push(slot);
+            Ok(media::Device { disk: Box::new(crate::disk::MemDisk::new(2048 * 8, 512)), read_only: false })
+        });
+        let arrive = |srv: &mut FsServer<FakeKernel>, id: u64| {
+            let name = srv.kernel.frame(alloc::format!("disk{id}\0").as_bytes());
+            call(srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, id, 0], [50 + id, name, VOID_CAP, VOID_CAP]).status
+        };
+        assert_eq!(arrive(&mut srv, 5), fs::FS_OK);
+        lanes.run_all();
+        assert_eq!(completed(&mut srv).unwrap().tag, 44);
+        assert_eq!(srv.pending_jobs(), 0);
+        assert_eq!(arrive(&mut srv, 6), fs::FS_OK);
+        assert_eq!(*slots.borrow(), [1, 0]);
     }
 
     /// A ring REQ with a reply token (the loop's road to deferral).

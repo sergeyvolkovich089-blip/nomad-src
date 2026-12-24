@@ -9,6 +9,9 @@
 //! never contend; there a busy lock is a re-entry bug, and
 //! [`Lock::lock`] says so instead of hanging.
 
+#[cfg(not(target_os = "none"))]
+extern crate std;
+
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +43,22 @@ pub fn threaded() -> bool {
     THREADED.load(Ordering::Acquire)
 }
 
-/// Give lower-priority work a chance to run while a worker holds the lock.
+/// Milliseconds by the machine's clock; `None`: it has none.
+pub fn now_ms() -> Option<u64> {
+    #[cfg(target_os = "none")]
+    {
+        let (ticks, freq) = (nomad::time::time_now().ok()?, nomad::time::time_freq().ok()?);
+        (ticks as u128 * 1000).checked_div(freq as u128).map(|ms| ms as u64)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        Some(START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64)
+    }
+}
+
+/// Give lower-priority work a chance to run while a worker holds the lock:
+/// a sleep of a millisecond.
 pub fn relax() {
     #[cfg(target_os = "none")]
     {
@@ -56,7 +74,9 @@ pub fn relax() {
         let _ = nomad::task::task_yield();
     }
     #[cfg(not(target_os = "none"))]
-    core::hint::spin_loop();
+    if threaded() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// A mutual-exclusion cell: short spins, then sleeps between attempts.
@@ -84,6 +104,12 @@ impl<T> Lock<T> {
     }
 }
 
+impl<T: Default> Default for Lock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
 impl<T: ?Sized> Lock<T> {
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
         self.held
@@ -93,10 +119,22 @@ impl<T: ?Sized> Lock<T> {
     }
 
     pub fn lock(&self) -> Guard<'_, T> {
+        loop {
+            if let Some(guard) = self.lock_unless(&|| false) {
+                return guard;
+            }
+        }
+    }
+
+    /// Waits for the lock while `stop` says no; `None` — it said yes.
+    pub fn lock_unless(&self, stop: &dyn Fn() -> bool) -> Option<Guard<'_, T>> {
         let mut spins = 0u32;
         loop {
             if let Some(guard) = self.try_lock() {
-                return guard;
+                return Some(guard);
+            }
+            if stop() {
+                return None;
             }
             assert!(threaded(), "srv-fs: lock re-entered on its own thread");
             if spins < SPINS {

@@ -100,9 +100,7 @@ impl<D: BlockDevice> Volume<D> {
     /// завершается здесь: освобождённое им раздаётся снова, а в кольце ещё
     /// лежат его прежние образы — и места на второй может не быть.
     fn writable(&mut self) -> HlfsResult<()> {
-        if self.poisoned {
-            return Err(HlfsError::Io("том в read-only после ошибки записи (§8.6)".into()));
-        }
+        self.not_poisoned()?;
         if self.log.legacy {
             self.upgrade()?;
         } else if self.log.settled && self.log.used() > 0 {
@@ -226,10 +224,28 @@ impl<D: BlockDevice> Volume<D> {
         if self.log.used() > ring / 4 * 3 || self.log.cache.len() > CACHE_BLOCKS_MAX {
             return self.checkpoint(SB_DIRTY);
         }
-        if self.log.open.ring_blocks(0, 0) > (OPEN_IMAGES_MAX as u64).min(ring / 8) || self.commit_due() {
-            return self.commit_open();
-        }
-        Ok(())
+        let due = match self.tended {
+            true => self.log.open.ring_blocks(0, 0) > 4 * self.open_limit(),
+            false => self.pressed() || self.commit_due(),
+        };
+        if due { self.commit_open() } else { Ok(()) }
+    }
+
+    /// Блоков кольца, начиная с которых открытой транзакции пора в него.
+    fn open_limit(&self) -> u64 {
+        (OPEN_IMAGES_MAX as u64).min((self.log.used() + self.log.free()) / 8)
+    }
+
+    /// В памяти столько правок, что ждать срока незачем.
+    pub fn pressed(&self) -> bool {
+        self.log.open.ring_blocks(0, 0) > self.open_limit()
+    }
+
+    /// Барьеры тома делает его владелец ([`Self::fence`]): по сроку и когда
+    /// том [`Self::pressed`]. Операция ждёт носителя, только если он не
+    /// поспевает.
+    pub fn set_tended(&mut self, tended: bool) {
+        self.tended = tended;
     }
 
     /// Открытая транзакция ждёт дольше срока (по времени тома).
@@ -243,9 +259,46 @@ impl<D: BlockDevice> Volume<D> {
     /// Барьер (`fsync`): после `Ok` всё записанное переживёт обрыв
     /// питания. Одна транзакция в кольце, один-два `FLUSH`.
     pub fn sync(&mut self) -> HlfsResult<()> {
+        let mut left = self.fence()?;
+        while let Some(step) = left {
+            let flushed = self.dev.flush();
+            left = self.fence_passed(step, flushed)?;
+        }
+        Ok(())
+    }
+
+    /// Тот же барьер по шагам: пока устройство выполняет `FLUSH`, том
+    /// свободен для других операций.
+    ///
+    /// `Some(step)` — владелец делает `FLUSH` устройства и отдаёт исход в
+    /// [`Self::fence_passed`], и так до `None`: теперь на носителе всё, что
+    /// было записано до этого вызова. В кольцо пишет только сам том: поздний
+    /// `FLUSH` безвреден, а поздняя запись попала бы на место, которое
+    /// checkpoint уже отдал другой транзакции.
+    pub fn fence(&mut self) -> HlfsResult<Option<u64>> {
         self.barrier_allowed()?;
         self.settle_all()?;
-        self.commit_open()
+        self.send_open()?;
+        Ok(self.log.step())
+    }
+
+    /// `FLUSH` за шагом `step` закончился. Транзакцию мог тем временем
+    /// завершить сам том (checkpoint, размонтирование) — тогда делать
+    /// больше нечего; а записанное другим барьером после начала этого
+    /// `FLUSH` он не покрыл. После отказа `FLUSH` неизвестно, что пропало:
+    /// том только для чтения (§8.6).
+    pub fn fence_passed(&mut self, step: u64, flushed: HlfsResult<()>) -> HlfsResult<Option<u64>> {
+        self.poisoned |= flushed.is_err();
+        flushed?;
+        self.not_poisoned()?;
+        let now = self.log.step();
+        if now != Some(step) {
+            return Ok(now.filter(|now| now / 2 == step / 2));
+        }
+        let r = self.log.passed(&mut self.dev);
+        self.poisoned |= r.is_err();
+        r?;
+        Ok(self.log.step())
     }
 
     /// Есть то, чего ещё нет на носителе: число, которое меняется с каждой
@@ -254,14 +307,19 @@ impl<D: BlockDevice> Volume<D> {
     /// позже срока. Отравленному тому барьер не поможет, а внутри группы он
     /// невозможен: владелец спросит снова после неё.
     pub fn unsynced(&self) -> Option<u64> {
-        let pending = !self.log.open.is_empty() || !self.tails.is_empty();
+        let pending = !self.log.open.is_empty() || !self.tails.is_empty() || self.log.step().is_some();
         (pending && !self.poisoned && !self.grouped).then_some(self.changes)
     }
 
-    fn barrier_allowed(&self) -> HlfsResult<()> {
+    fn not_poisoned(&self) -> HlfsResult<()> {
         if self.poisoned {
             return Err(HlfsError::Io("том в read-only после ошибки записи (§8.6)".into()));
         }
+        Ok(())
+    }
+
+    fn barrier_allowed(&self) -> HlfsResult<()> {
+        self.not_poisoned()?;
         if self.grouped {
             return Err(HlfsError::Inval("барьер внутри группы".into()));
         }
@@ -269,6 +327,14 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     fn commit_open(&mut self) -> HlfsResult<()> {
+        self.send_open()?;
+        let r = self.log.settle(&mut self.dev);
+        self.poisoned |= r.is_err();
+        r
+    }
+
+    /// Записать открытую транзакцию в кольцо, если в ней что-то есть.
+    fn send_open(&mut self) -> HlfsResult<()> {
         if self.log.open.is_empty() {
             return Ok(());
         }
@@ -285,7 +351,7 @@ impl<D: BlockDevice> Volume<D> {
         }));
         records.extend(open.taken.iter().map(|(&lba, &n)| Record::Taken { lba, n }));
         records.extend(open.freed.iter().map(|&(lba, n)| Record::Freed { lba, n }));
-        let r = self.log.append(&mut self.dev, TxnKind::Changes, &records, self.sb.oid_next, self.table.root());
+        let r = self.log.send(&mut self.dev, TxnKind::Changes, &records, self.sb.oid_next, self.table.root());
         self.poisoned |= r.is_err();
         r
     }
@@ -347,7 +413,8 @@ impl<D: BlockDevice> Volume<D> {
             self.log.put(lba, Box::new(image));
         }
         debug_assert!(self.log.open.blocks.len() <= bound, "{} образов, граница {bound}", self.log.open.blocks.len());
-        self.log.append(&mut self.dev, TxnKind::Checkpoint, &[], self.sb.oid_next, self.table.root())
+        self.log.send(&mut self.dev, TxnKind::Checkpoint, &[], self.sb.oid_next, self.table.root())?;
+        self.log.settle(&mut self.dev)
     }
 
     /// Следующие `n` копий суперблока, по одной (§4.2): порванная не

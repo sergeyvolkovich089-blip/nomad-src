@@ -82,7 +82,7 @@ use hlfs::consts::{EPOCH_OFFSET_UNIX_NS, KIND_DIR, KIND_FILE};
 use hlfs::err::HlfsError;
 use hlfs::volume::{StatOut, Volume};
 
-use crate::backend::{FsBackend, FsError, Kind, NodeId, NodeStat};
+use crate::backend::{Fence, FsBackend, FsError, Kind, NodeId, NodeStat};
 
 /// One mounted HLFS volume as a file tree.
 pub struct HlfsBackend<D: BlockDevice> {
@@ -103,6 +103,10 @@ impl<D: BlockDevice> HlfsBackend<D> {
 
     pub(crate) fn status(error: HlfsError) -> u64 {
         Self::hlfs_err(error).status()
+    }
+
+    fn step(left: Option<u64>) -> Fence {
+        left.map_or(Fence::Done, Fence::Flush)
     }
 
     fn require_writable(&self) -> Result<(), FsError> {
@@ -408,6 +412,31 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
             return Ok(());
         }
         self.vol.borrow_mut().sync().map_err(Self::hlfs_err)
+    }
+
+    fn fence(&mut self) -> Result<Fence, FsError> {
+        if self.read_only {
+            return Ok(Fence::Done);
+        }
+        let mut vol = self.vol.borrow_mut();
+        if vol.grouping() {
+            return Ok(Fence::Later);
+        }
+        vol.fence().map(Self::step).map_err(Self::hlfs_err)
+    }
+
+    fn fence_passed(&mut self, step: u64, flushed: Result<(), FsError>) -> Result<Fence, FsError> {
+        let flushed = flushed.map_err(|_| HlfsError::Io("the disk did not flush".into()));
+        self.vol.borrow_mut().fence_passed(step, flushed).map(Self::step).map_err(Self::hlfs_err)
+    }
+
+    fn pressed(&self) -> bool {
+        self.vol.borrow().pressed()
+    }
+
+    fn tend(&mut self) -> bool {
+        self.vol.borrow_mut().set_tended(true);
+        true
     }
 
     /// The checkpoint: every block at home, the index mirror current, the

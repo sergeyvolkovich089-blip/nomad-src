@@ -10,10 +10,11 @@
 //! partition. It is a block device for both engines: `hlfs` (4 KiB
 //! blocks) and `hadris` (the disk's own sectors).
 
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, sync::{Arc, Weak}, vec, vec::Vec};
 
-use crate::sync::Lock;
+use crate::sync::{Guard, Lock, now_ms, relax};
 use core::fmt;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use hadris_io::{Error, ErrorKind, ErrorType};
 use hadris_storage::{BlockIndex, BlockSize};
@@ -26,6 +27,8 @@ pub enum DiskError {
     Io,
     Bounds,
     ReadOnly,
+    /// The disk is flushing, and the reader does not wait ([`Haste`]).
+    Busy,
 }
 
 impl fmt::Display for DiskError {
@@ -34,6 +37,7 @@ impl fmt::Display for DiskError {
             DiskError::Io => "disk transfer failed",
             DiskError::Bounds => "sector range outside the slice",
             DiskError::ReadOnly => "medium is read-only",
+            DiskError::Busy => "the disk is flushing",
         })
     }
 }
@@ -57,13 +61,119 @@ pub trait Sectors {
 }
 
 /// One medium, shared by its slices and by the threads that reach it
-/// (the front and the medium's worker, `serve::Lanes`).
-pub type SharedDisk = Arc<Lock<Box<dyn Sectors + Send>>>;
+/// (the front and the medium's worker and flusher, [`crate::lanes`]).
+pub struct Disk {
+    sectors: Lock<Box<dyn Sectors + Send>>,
+    /// The holder of the lock is in a flush: that takes much longer than a
+    /// transfer.
+    flushing: AtomicBool,
+    max_transfer: usize,
+    /// Jobs that wait for the end of a flush ([`Self::courtesy`]).
+    waiting: AtomicU32,
+    /// How long the last flush took.
+    flush_ms: AtomicU64,
+    /// The last field: it goes when the device is closed.
+    open: Arc<()>,
+}
+
+/// The least a flush gives way to those who wait: a slow stick reads a piece
+/// of a job (`lanes::FILL_CHUNK`) in this time.
+const COURTESY_MS: u64 = 100;
+
+pub type SharedDisk = Arc<Disk>;
+
+impl Disk {
+    pub fn shared(sectors: Box<dyn Sectors + Send>) -> SharedDisk {
+        let max_transfer = sectors.max_transfer();
+        Arc::new(Self {
+            sectors: Lock::new(sectors),
+            flushing: AtomicBool::new(false),
+            max_transfer,
+            waiting: AtomicU32::new(0),
+            flush_ms: AtomicU64::new(0),
+            open: Arc::new(()),
+        })
+    }
+
+    /// Alive until the device under it is closed.
+    pub fn open(&self) -> Weak<()> {
+        Arc::downgrade(&self.open)
+    }
+
+    /// A job starts or stops waiting for a flush to end.
+    pub fn wait(&self, waits: bool) {
+        if waits {
+            self.waiting.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Before a flush, with nothing locked: those who waited for the last
+    /// one go first. Flushes in a row would leave them the disk for moments
+    /// only; so they get as much time as that flush took.
+    pub fn courtesy(&self) {
+        let Some(start) = now_ms() else { return };
+        let limit = self.flush_ms.load(Ordering::Relaxed).max(COURTESY_MS);
+        while self.waiting.load(Ordering::Relaxed) != 0 && now_ms().is_some_and(|now| now - start < limit) {
+            relax();
+        }
+    }
+
+    pub fn into_inner(self) -> Box<dyn Sectors + Send> {
+        self.sectors.into_inner()
+    }
+
+    pub fn lock(&self) -> Guard<'_, Box<dyn Sectors + Send>> {
+        self.sectors.lock()
+    }
+
+    pub fn flushing(&self) -> bool {
+        self.flushing.load(Ordering::Acquire)
+    }
+
+    /// Everything written before is on the media. `begun` runs as soon as
+    /// the others see [`Self::flushing`].
+    pub fn flush(&self, begun: impl FnOnce()) -> Result<(), DiskError> {
+        let mut sectors = self.lock();
+        self.flushing.store(true, Ordering::Release);
+        begun();
+        let start = now_ms();
+        let flushed = sectors.flush();
+        let took = now_ms().zip(start).map_or(0, |(now, start)| now.saturating_sub(start));
+        self.flush_ms.store(took, Ordering::Relaxed);
+        self.flushing.store(false, Ordering::Release);
+        flushed
+    }
+}
+
+/// Whether the volume over a [`Slice`] waits for a flush of the disk. It may
+/// take seconds, and whoever waits for it inside the volume keeps everybody
+/// else out of it. The volume's lock holder decides ([`crate::shared`]).
+#[derive(Default)]
+pub struct Haste {
+    on: AtomicBool,
+    refused: AtomicBool,
+}
+
+impl Haste {
+    /// From now on reads during a flush are refused, or wait again.
+    pub fn set(&self, on: bool) {
+        self.on.store(on, Ordering::Relaxed);
+    }
+
+    /// A read was refused since the last call. The volume may not have
+    /// passed the refusal on: what it answered is worth nothing.
+    pub fn refused(&self) -> bool {
+        self.refused.swap(false, Ordering::Relaxed)
+    }
+}
 
 /// A window of a shared disk, in the disk's sectors.
 #[derive(Clone)]
 pub struct Slice {
     disk: SharedDisk,
+    haste: Arc<Haste>,
     start: u64,
     len: u64,
     sector: u32,
@@ -76,13 +186,22 @@ impl Slice {
             let d = disk.lock();
             (d.sector_size(), d.sectors())
         };
-        Self { disk, start: 0, len, sector, read_only }
+        Self { disk, haste: Arc::default(), start: 0, len, sector, read_only }
     }
 
     /// The sub-window `[start, start + len)` in this slice's sectors.
     pub fn sub(&self, start: u64, len: u64) -> Option<Self> {
         let end = start.checked_add(len)?;
-        (len > 0 && end <= self.len).then(|| Self { start: self.start + start, len, ..self.clone() })
+        (len > 0 && end <= self.len).then(|| Self { start: self.start + start, len, haste: Arc::default(), ..self.clone() })
+    }
+
+    pub fn disk(&self) -> &SharedDisk {
+        &self.disk
+    }
+
+    /// Shared with this slice's clones: the volume has one of them.
+    pub fn haste(&self) -> &Haste {
+        &self.haste
     }
 
     pub fn start(&self) -> u64 {
@@ -103,7 +222,12 @@ impl Slice {
 
     pub fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError> {
         let at = self.locate(lba, buf.len())?;
-        self.disk.lock().read(at, buf)
+        let hurry = self.haste.on.load(Ordering::Relaxed);
+        let Some(mut disk) = self.disk.sectors.lock_unless(&|| hurry && self.disk.flushing()) else {
+            self.haste.refused.store(true, Ordering::Relaxed);
+            return Err(DiskError::Busy);
+        };
+        disk.read(at, buf)
     }
 
     pub fn write_sectors(&self, lba: u64, data: &[u8], fua: bool) -> Result<(), DiskError> {
@@ -115,7 +239,7 @@ impl Slice {
     }
 
     pub fn flush_disk(&self) -> Result<(), DiskError> {
-        self.disk.lock().flush()
+        self.disk.flush(|| ())
     }
 
     /// Zeroes `count` sectors from `lba`, clamped to the slice.
@@ -182,7 +306,7 @@ impl hlfs::block::BlockDevice for Slice {
     }
 
     fn max_transfer_blocks(&self) -> usize {
-        (self.disk.lock().max_transfer() / BLK).max(1)
+        (self.disk.max_transfer / BLK).max(1)
     }
 
     fn flush(&mut self) -> HlfsResult<()> {
@@ -192,7 +316,7 @@ impl hlfs::block::BlockDevice for Slice {
 
 fn hadris_error(error: DiskError) -> Error<DiskError> {
     let kind = match error {
-        DiskError::Io => ErrorKind::Io,
+        DiskError::Io | DiskError::Busy => ErrorKind::Io,
         DiskError::Bounds => ErrorKind::InvalidInput,
         DiskError::ReadOnly => ErrorKind::ReadOnly,
     };
@@ -282,7 +406,7 @@ impl Sectors for MemDisk {
 
 /// A [`MemDisk`] handed out as a shared disk, with a handle to inspect it.
 pub fn shared(disk: MemDisk) -> SharedDisk {
-    Arc::new(Lock::new(Box::new(disk)))
+    Disk::shared(Box::new(disk))
 }
 
 #[cfg(test)]

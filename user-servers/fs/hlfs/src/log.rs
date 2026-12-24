@@ -10,8 +10,10 @@
 //! ## Порядок
 //!
 //! 1. Данные — на носителе раньше транзакции, что на них ссылается: тело
-//!    транзакции, `FLUSH`, заголовок с FUA. Без новых данных порядок не
-//!    важен (заголовок держит хеш всего) — один `FLUSH` в конце.
+//!    транзакции, `FLUSH`, заголовок, `FLUSH`. Без новых данных порядок не
+//!    важен (заголовок держит хеш всего) — один `FLUSH` в конце. Пока
+//!    `FLUSH` идёт, том работает дальше ([`Log::send`]), но писать в кольцо
+//!    нельзя: следующая транзакция ждёт, пока эта на носителе.
 //! 2. Освобождённый прогон не выдаётся, пока checkpoint не сделал
 //!    долговечным состояние без него: до этого на него ссылается либо
 //!    место, либо образ в кольце.
@@ -25,7 +27,7 @@
 //! 4. В кольце всегда есть место под транзакцию checkpoint
 //!    ([`crate::volume::Volume`] держит запас): место освобождает только он.
 
-use crate::block::{force_retry, write_retry, BlockDevice};
+use crate::block::{write_retry, BlockDevice};
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
 use crate::format::get_u32;
@@ -71,6 +73,15 @@ impl Open {
     }
 }
 
+/// Транзакция в кольце, которую барьер ещё не сделал долговечной.
+struct Sent {
+    txn: u64,
+    at: u64,
+    /// Заголовок, если ему ещё рано на носитель: транзакция ссылается на
+    /// новые данные.
+    header: Option<Block>,
+}
+
 pub struct Log {
     /// Первый блок кольца и его длина.
     first: u64,
@@ -94,6 +105,7 @@ pub struct Log {
     /// Блоки метаданных новее своих мест.
     pub(crate) cache: BTreeMap<u64, Block>,
     pub(crate) open: Open,
+    sent: Option<Sent>,
 }
 
 /// Состояние журнала для утилит.
@@ -142,6 +154,7 @@ impl Log {
             legacy: false,
             cache: BTreeMap::new(),
             open: Open::default(),
+            sent: None,
         }
     }
 
@@ -208,10 +221,11 @@ impl Log {
 
     // ---- Фиксация ------------------------------------------------------------
 
-    /// Отправить открытую транзакцию в кольцо: после `Ok` она на носителе.
+    /// Записать открытую транзакцию в кольцо. На носителе она после
+    /// барьеров: [`Self::passed`] за каждым или [`Self::settle`] сразу.
     /// `records` — её записи без образов. Место обязано быть
     /// (вызывающий держит запас); ошибка — исход неизвестен.
-    pub(crate) fn append<D: BlockDevice>(
+    pub(crate) fn send<D: BlockDevice>(
         &mut self,
         dev: &mut D,
         kind: TxnKind,
@@ -219,6 +233,7 @@ impl Log {
         oid_next: u64,
         obj_root: u64,
     ) -> HlfsResult<()> {
+        self.settle(dev)?;
         let mut stream = Vec::new();
         records.iter().for_each(|r| r.pack(&mut stream));
         self.open.blocks.iter().for_each(|&lba| Record::Image(lba).pack(&mut stream));
@@ -245,21 +260,46 @@ impl Log {
             salt: self.salt,
         };
         let raw = build(header, &stream, images.into_iter());
+        let mut header = None;
         if self.open.data {
             // Заголовок делает транзакцию действительной: до него — всё,
             // на что она ссылается.
             if raw.len() > BLK {
                 self.write(dev, self.at(self.head, 1), &raw[BLK..])?;
             }
-            dev.flush()?;
-            let head: &[u8; BLK] = raw[..BLK].try_into().expect("первый блок");
-            force_retry(dev, self.head, head)?;
+            header = Some(Box::new(raw[..BLK].try_into().expect("первый блок")));
         } else {
             self.write(dev, self.head, &raw)?;
-            dev.flush()?;
         }
+        self.sent = Some(Sent { txn: self.txn_next, at: self.head, header });
         self.advance(blocks, kind, &raw[..BLK]);
         self.open = Open::default();
+        Ok(())
+    }
+
+    /// Шаг, который ждёт барьера: у каждой транзакции их два, и номера
+    /// только растут.
+    pub(crate) fn step(&self) -> Option<u64> {
+        self.sent.as_ref().map(|s| 2 * s.txn + u64::from(s.header.is_none()))
+    }
+
+    /// Барьер прошёл: всё, что было записано до него, на носителе.
+    pub(crate) fn passed<D: BlockDevice>(&mut self, dev: &mut D) -> HlfsResult<()> {
+        if let Some(sent) = &mut self.sent {
+            match sent.header.take() {
+                Some(header) => write_retry(dev, sent.at, &header[..])?,
+                None => self.sent = None,
+            }
+        }
+        Ok(())
+    }
+
+    /// Дождаться, пока записанная транзакция окажется на носителе.
+    pub(crate) fn settle<D: BlockDevice>(&mut self, dev: &mut D) -> HlfsResult<()> {
+        while self.sent.is_some() {
+            dev.flush()?;
+            self.passed(dev)?;
+        }
         Ok(())
     }
 
@@ -273,6 +313,7 @@ impl Log {
 
     /// Блоки кеша — на свои места, подряд идущие — одной записью.
     pub(crate) fn write_home<D: BlockDevice>(&self, dev: &mut D) -> HlfsResult<()> {
+        debug_assert!(self.sent.is_none(), "места новее журнала");
         let mut run: Vec<u8> = Vec::new();
         let mut start = 0u64;
         for (&lba, image) in &self.cache {

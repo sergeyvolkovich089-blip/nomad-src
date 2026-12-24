@@ -454,15 +454,15 @@ impl GioSectors {
 
 // SAFETY: the device (its session ring, its frame window) is used by
 // one thread at a time: the medium's `SharedDisk` lock is the only road
-// to it, from the front or from the medium's worker.
+// to it, from the front or from the medium's threads.
 unsafe impl Send for GioSectors {}
 
-/// The media workers (srv_fs::lanes): threads in this space, each on its
-/// own stack, one queue each. A job comes in with a `SLEEP_WAKE`; its
-/// `Done` goes out through `DONE` with an `IRQ` word on the server's own
-/// doorbell, so the loop wakes and sends the deferred reply. Between jobs a
-/// worker keeps its volumes durable (`Watched`); with nothing owed it
-/// sleeps until it is woken.
+/// The media threads (srv_fs::lanes): a worker and a flusher for each lane,
+/// each on its own stack, one queue each. A job comes in with a
+/// `SLEEP_WAKE`; its `Done` goes out through `DONE` with an `IRQ` word on the
+/// server's own doorbell, so the loop wakes and sends the deferred reply.
+/// The flusher also keeps the lane's volumes durable (`Watched`); with
+/// nothing owed it sleeps until it is woken.
 mod workers {
     use alloc::boxed::Box;
     use alloc::collections::VecDeque;
@@ -470,16 +470,18 @@ mod workers {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use nomad::cap::{CapHandle, CapKind, Rights};
     use nomad::SysResult;
-    use srv_fs::lanes::{Done, Job, Lanes, Watched};
+    use srv_fs::lanes::{Done, Job, Lane, Lanes, Watched, look, round};
     use srv_fs::shared::BackendCell;
-    use srv_fs::sync::Lock;
+    use srv_fs::sync::{Lock, now_ms, relax};
 
-    /// Workers: media take lane `slot % LANES` (two sticks in parallel;
-    /// a third shares a lane).
+    /// Media take lane `slot % LANES` (two sticks in parallel; a third
+    /// shares a lane).
     const LANES: usize = 2;
+    /// Lane `n`'s worker is thread `n`, its flusher thread `LANES + n`.
+    const THREADS: usize = 2 * LANES;
     /// Jobs queued past this run on the front (backpressure).
     const QUEUE_MAX: usize = 64;
-    /// A worker's stack: the HLFS and FAT read/write paths.
+    /// A thread's stack: the HLFS and FAT read/write paths.
     const STACK_BYTES: usize = 256 * 1024;
     /// The IRQ word a completion rides (the loop drains completions
     /// after every word; the line itself means nothing).
@@ -487,80 +489,76 @@ mod workers {
 
     #[repr(C, align(16))]
     struct Stack([u8; STACK_BYTES]);
-    static mut STACKS: [Stack; LANES] = [const { Stack([0; STACK_BYTES]) }; LANES];
+    static mut STACKS: [Stack; THREADS] = [const { Stack([0; STACK_BYTES]) }; THREADS];
 
-    static JOBS: [Lock<VecDeque<Job>>; LANES] = [const { Lock::new(VecDeque::new()) }; LANES];
+    static JOBS: [Lock<VecDeque<Job>>; THREADS] = [const { Lock::new(VecDeque::new()) }; THREADS];
+    static WAKE: [AtomicUsize; THREADS] = [const { AtomicUsize::new(0) }; THREADS];
     static DONE: Lock<VecDeque<Done>> = Lock::new(VecDeque::new());
-    static WAKE: [AtomicUsize; LANES] = [const { AtomicUsize::new(0) }; LANES];
     static SENDER: AtomicUsize = AtomicUsize::new(0);
     static VOLUMES: [Lock<Vec<Watched>>; LANES] = [const { Lock::new(Vec::new()) }; LANES];
-    /// The worker sleeps with a deadline, or looks at its volumes before it
+    /// The flusher sleeps with a deadline, or looks at its volumes before it
     /// sleeps without one: no wake is needed.
     static LOOKING: [AtomicBool; LANES] = [const { AtomicBool::new(false) }; LANES];
 
-    struct RealLanes;
+    /// The first `lanes` lanes: the threads of the others did not start.
+    struct RealLanes {
+        lanes: usize,
+    }
+
+    impl RealLanes {
+        fn lane(&self, slot: usize) -> usize {
+            slot % LANES % self.lanes
+        }
+    }
 
     impl Lanes for RealLanes {
         fn submit(&mut self, job: Job) -> Result<(), Job> {
-            let lane = job.lane % LANES;
-            {
-                let mut jobs = JOBS[lane].lock();
-                if jobs.len() >= QUEUE_MAX {
-                    return Err(job);
-                }
-                jobs.push_back(job);
-            }
-            // The wake latches: a worker not yet parked finds it.
-            let _ = nomad::sleep::sleep_wake(CapHandle(WAKE[lane].load(Ordering::Relaxed)), CapKind::Owned, 1);
-            Ok(())
+            let thread = self.lane(job.lane) + if job.flushes() { LANES } else { 0 };
+            queue(thread, job)
         }
 
         fn take(&mut self) -> Option<Done> {
             DONE.lock().pop_front()
         }
 
+        /// A volume its lane already has keeps its deadline.
         fn watch(&mut self, volumes: &[(usize, BackendCell)]) {
-            watch(volumes, LANES);
+            for (lane, list) in VOLUMES.iter().enumerate().take(self.lanes) {
+                let mut list = list.lock();
+                let mut old = core::mem::take(&mut *list);
+                for (_, cell) in volumes.iter().filter(|(slot, _)| self.lane(*slot) == lane) {
+                    let known = old.iter().position(|w| w.is(cell)).map(|i| old.swap_remove(i));
+                    list.push(known.unwrap_or_else(|| Watched::new(cell.clone())));
+                }
+            }
         }
 
-        fn unsynced(&mut self, lane: usize) {
-            let lane = lane % LANES;
-            if !LOOKING[lane].load(Ordering::SeqCst) {
-                let _ = nomad::sleep::sleep_wake(CapHandle(WAKE[lane].load(Ordering::Relaxed)), CapKind::Owned, 1);
-            }
+        fn unsynced(&mut self, slot: usize, pressed: bool) {
+            unsynced(self.lane(slot), pressed);
         }
     }
 
-    /// Hands each of the first `lanes` workers its volumes; one it already
-    /// has keeps its deadline.
-    fn watch(volumes: &[(usize, BackendCell)], lanes: usize) {
-        for (lane, list) in VOLUMES.iter().enumerate().take(lanes) {
-            let mut list = list.lock();
-            let mut old = core::mem::take(&mut *list);
-            for (_, cell) in volumes.iter().filter(|(slot, _)| slot % LANES % lanes == lane) {
-                let known = old.iter().position(|w| w.is(cell)).map(|i| old.swap_remove(i));
-                list.push(known.unwrap_or_else(|| Watched::new(cell.clone())));
+    fn queue(thread: usize, job: Job) -> Result<(), Job> {
+        {
+            let mut jobs = JOBS[thread].lock();
+            if jobs.len() >= QUEUE_MAX {
+                return Err(job);
             }
+            jobs.push_back(job);
         }
+        wake(thread);
+        Ok(())
     }
 
-    /// The lane's volumes, one look: when to look again.
-    fn look(lane: usize) -> Option<u64> {
-        let now = now_ms();
-        let mut next: Option<u64> = None;
-        for volume in VOLUMES[lane].lock().iter_mut() {
-            let (look, refusal) = volume.turn(now);
-            if let Some(error) = refusal {
-                nomad::log::log(alloc::format!("fs: a volume does not take its writes ({})", error.status()).as_bytes());
-            }
-            next = next.into_iter().chain(look).min();
-        }
-        next
+    /// The wake latches: a thread not yet parked finds it.
+    fn wake(thread: usize) {
+        let _ = nomad::sleep::sleep_wake(CapHandle(WAKE[thread].load(Ordering::Acquire)), CapKind::Owned, 1);
     }
 
-    fn now_ms() -> Option<u64> {
-        let (ticks, freq) = (nomad::time::time_now().ok()?, nomad::time::time_freq().ok()?);
-        (ticks as u128 * 1000).checked_div(freq as u128).map(|ms| ms as u64)
+    fn unsynced(lane: usize, pressed: bool) {
+        if pressed || !LOOKING[lane].load(Ordering::SeqCst) {
+            wake(LANES + lane);
+        }
     }
 
     /// `ms` of [`now_ms`]'s scale in the kernel's ticks.
@@ -569,39 +567,65 @@ mod workers {
         usize::try_from((u128::from(ms) * freq as u128).div_ceil(1000)).ok()
     }
 
+    fn next(thread: usize) -> Option<Job> {
+        JOBS[thread].lock().pop_front()
+    }
+
+    /// A job of `lane` is over: to the front, and to the flusher if it left
+    /// something for it.
+    fn finished(lane: usize, changed: Option<bool>, done: Done) {
+        if let Some(pressed) = changed {
+            unsynced(lane, pressed);
+        }
+        DONE.lock().push_back(done);
+        // A full doorbell is fine: the loop drains every completion after
+        // any word it serves.
+        let _ = nomad::server::irq_notify(CapHandle(SENDER.load(Ordering::Acquire)), WORKER_LINE);
+    }
+
     extern "C" fn worker_main(lane: u64) -> ! {
         let lane = lane as usize;
-        let wake = CapHandle(WAKE[lane].load(Ordering::Acquire));
-        let sender = CapHandle(SENDER.load(Ordering::Acquire));
+        let mut jobs = Lane::default();
         loop {
-            let job = JOBS[lane].lock().pop_front();
-            match job {
-                Some(job) => {
-                    let done = job.done();
-                    drop(job);
-                    DONE.lock().push_back(done);
-                    // A full doorbell is fine: the loop drains every
-                    // completion after any word it serves.
-                    let _ = nomad::server::irq_notify(sender, WORKER_LINE);
-                    // Under a steady stream of jobs the deadline still holds.
-                    look(lane);
-                }
-                None => {
-                    // The flag goes down before the look: a change after
-                    // the look finds it down and wakes, one before is seen.
-                    LOOKING[lane].store(false, Ordering::SeqCst);
-                    let until = look(lane).and_then(ticks);
-                    LOOKING[lane].store(until.is_some(), Ordering::SeqCst);
-                    let _ = match until {
-                        Some(until) => nomad::sleep::sleep_wait_until(wake, CapKind::Owned, until),
-                        None => nomad::sleep::sleep_wait(wake, CapKind::Owned),
-                    };
-                }
+            if jobs.run(&mut || next(lane), &mut |changed, done| finished(lane, changed, done)) {
+                relax();
+            } else {
+                let _ = nomad::sleep::sleep_wait(CapHandle(WAKE[lane].load(Ordering::Acquire)), CapKind::Owned);
             }
         }
     }
 
-    /// Starts the workers. `Err`: the refusal's code (no door mint, a
+    extern "C" fn flusher_main(lane: u64) -> ! {
+        let lane = lane as usize;
+        let wake = CapHandle(WAKE[LANES + lane].load(Ordering::Acquire));
+        let mut fences = Lane::default();
+        loop {
+            // The flag goes down before the look: a change after the look
+            // finds it down and wakes, one before is seen.
+            LOOKING[lane].store(false, Ordering::SeqCst);
+            let (waits, until) = round(
+                &mut fences,
+                &mut || next(LANES + lane),
+                &mut |changed, done| finished(lane, changed, done),
+                &mut || look(&VOLUMES[lane], &now_ms, &mut |error| {
+                    let line = alloc::format!("fs: a volume does not take its writes ({})", error.status());
+                    nomad::log::log(line.as_bytes());
+                }),
+            );
+            if waits {
+                relax();
+                continue;
+            }
+            let until = until.and_then(ticks);
+            LOOKING[lane].store(until.is_some(), Ordering::SeqCst);
+            let _ = match until {
+                Some(until) => nomad::sleep::sleep_wait_until(wake, CapKind::Owned, until),
+                None => nomad::sleep::sleep_wait(wake, CapKind::Owned),
+            };
+        }
+    }
+
+    /// Starts the threads. `Err`: the refusal's code (no door mint, a
     /// kernel refusal); the server then moves every byte itself.
     pub(super) fn start(as_cap: u64, door_mint: Option<u64>) -> Result<Box<dyn Lanes>, u32> {
         let door_mint = door_mint.ok_or(0xD00u32)?;
@@ -623,56 +647,29 @@ mod workers {
         }
         // From here a busy lock is another thread's.
         srv_fs::sync::set_threaded();
-        let mut started = 0;
-        for lane in 0..LANES {
-            // SAFETY: each worker gets its own stack, once.
-            let lo = unsafe { core::ptr::addr_of_mut!(STACKS[lane]) } as usize;
-            let spawned = nomad::thread::spawn(
+        // The thread runs on its own; its handle is not needed.
+        let spawn = |thread: usize, main: extern "C" fn(u64) -> !| {
+            // SAFETY: each thread gets its own stack, once.
+            let lo = unsafe { core::ptr::addr_of_mut!(STACKS[thread]) } as usize;
+            nomad::thread::spawn(
                 nomad::caps::handle_of(as_cap),
                 nomad::caps::kind_of(as_cap),
                 nomad::demux::DEFAULT_PRIO,
-                worker_main,
-                lane as u64,
+                main,
+                (thread % LANES) as u64,
                 lo + STACK_BYTES,
-            );
-            match spawned {
-                // The thread runs on its own; its handle is not needed.
-                Ok(_) => started += 1,
-                Err(c) if started == 0 => return Err(c),
-                // Fewer lanes than planned: their jobs would never run.
-                Err(_) => break,
+            )
+            .map(drop)
+        };
+        for lane in 0..LANES {
+            match spawn(LANES + lane, flusher_main).and_then(|()| spawn(lane, worker_main)) {
+                Ok(()) => {}
+                Err(c) if lane == 0 => return Err(c),
+                // Fewer lanes than planned: jobs of the others go to them.
+                Err(_) => return Ok(Box::new(RealLanes { lanes: lane })),
             }
         }
-        if started < LANES {
-            return Ok(Box::new(Partial { inner: RealLanes, lanes: started }));
-        }
-        Ok(Box::new(RealLanes))
-    }
-
-    /// Some workers failed to start: jobs of the missing lanes go to
-    /// the started ones.
-    struct Partial {
-        inner: RealLanes,
-        lanes: usize,
-    }
-
-    impl Lanes for Partial {
-        fn submit(&mut self, mut job: Job) -> Result<(), Job> {
-            job.lane = job.lane % LANES % self.lanes;
-            self.inner.submit(job)
-        }
-
-        fn watch(&mut self, volumes: &[(usize, BackendCell)]) {
-            watch(volumes, self.lanes);
-        }
-
-        fn unsynced(&mut self, lane: usize) {
-            self.inner.unsynced(lane % LANES % self.lanes);
-        }
-
-        fn take(&mut self) -> Option<Done> {
-            self.inner.take()
-        }
+        Ok(Box::new(RealLanes { lanes: LANES }))
     }
 }
 

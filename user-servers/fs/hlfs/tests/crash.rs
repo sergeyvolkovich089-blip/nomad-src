@@ -17,6 +17,7 @@
 mod common;
 
 use common::{cut, Media, Recorder, Rng};
+use hlfs::block::BlockDevice;
 use hlfs::consts::*;
 use hlfs::err::HlfsResult;
 use hlfs::fsck::fsck_level2;
@@ -230,6 +231,63 @@ impl Run {
         })
     }
 
+    /// The owner's barrier in steps: the volume works on while the device
+    /// flushes, and may finish the transaction before the owner comes back.
+    fn fence(&mut self) -> HlfsResult<()> {
+        let mut left = self.vol.fence()?;
+        self.noted("fence".into());
+        let covered = self.marks.len() - 1;
+        while let Some(txn) = left {
+            self.meanwhile()?;
+            let flushed = self.vol.dev.flush();
+            let batch = self.rng.one_in(6);
+            if batch && flushed.is_ok() {
+                self.vol.group_begin()?;
+                let first = self.change()?;
+                left = self.vol.fence_passed(txn, flushed)?;
+                let second = self.change()?;
+                self.vol.group_commit()?;
+                self.noted(format!("batch over a step [{first}; {second}]"));
+            } else {
+                self.meanwhile()?;
+                left = self.vol.fence_passed(txn, flushed)?;
+            }
+        }
+        // What was there when it began; a nested barrier may cover more.
+        let covered = covered.max(self.synced.last().unwrap().1);
+        self.synced.push((self.vol.dev.events.len(), covered));
+        Ok(())
+    }
+
+    fn meanwhile(&mut self) -> HlfsResult<()> {
+        for _ in 0..self.rng.below(4) {
+            match self.rng.below(12) {
+                0 => self.barrier(false)?,
+                1 => self.barrier(true)?,
+                2 => self.fence()?,
+                _ => {
+                    let what = self.change()?;
+                    self.noted(what);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The program's own barrier, or the unmount's.
+    fn barrier(&mut self, clean: bool) -> HlfsResult<()> {
+        if clean { self.vol.commit()? } else { self.vol.sync()? }
+        self.noted(if clean { "commit" } else { "sync" }.into());
+        self.synced.push((self.vol.dev.events.len(), self.marks.len() - 1));
+        Ok(())
+    }
+
+    fn noted(&mut self, what: String) {
+        self.floors();
+        self.mark();
+        self.log.push(what);
+    }
+
     fn step(&mut self) -> HlfsResult<()> {
         self.clock += self.rng.below(900) * 1_000_000;
         self.vol.set_time(self.clock);
@@ -241,20 +299,11 @@ impl Run {
                 self.vol.group_commit()?;
                 format!("batch [{}]", ops.join("; "))
             }
-            n @ 1..=3 => {
-                // The program's own barrier, and the unmount's.
-                if n < 3 { self.vol.sync()? } else { self.vol.commit()? }
-                self.floors();
-                self.mark();
-                self.synced.push((self.vol.dev.events.len(), self.marks.len() - 1));
-                self.log.push(if n < 3 { "sync" } else { "commit" }.into());
-                return Ok(());
-            }
+            n @ 1..=3 => return self.barrier(n == 3),
+            4..=5 => return self.fence(),
             _ => self.change()?,
         };
-        self.floors();
-        self.mark();
-        self.log.push(what);
+        self.noted(what);
         Ok(())
     }
 }
@@ -397,6 +446,7 @@ fn a_cut_at_any_request_leaves_a_state_the_program_has_seen() {
         let (mut run, base) = start(seed, 0);
         // Tries again are not seen in the log: the device ends the same.
         run.vol.dev.flaky = seed % 5 == 0;
+        run.vol.set_tended(seed % 2 == 0);
         for _ in 0..120 {
             run.go(seed);
         }
@@ -451,6 +501,30 @@ fn a_ring_left_full_is_emptied() {
         sound(&vol.dev.media, "after the cut");
     }
     assert!(least < 4, "the ring was never full: {least} blocks left");
+}
+
+/// Two owners at one barrier: the flush of the second began before the
+/// header was written, so it says nothing about the header.
+#[test]
+fn a_flush_covers_only_what_was_written_before_it() {
+    let (mut run, _) = start(1, 0);
+    let vol = &mut run.vol;
+    vol.sync().unwrap();
+    vol.create("/data", &[7; 50_000]).unwrap();
+    let body = vol.fence().unwrap().expect("the body");
+    assert_eq!(vol.fence().unwrap(), Some(body));
+    let header = vol.fence_passed(body, Ok(())).unwrap().expect("the header");
+    assert_eq!(vol.fence_passed(body, Ok(())).unwrap(), Some(header));
+    assert!(vol.unsynced().is_some());
+    assert_eq!(vol.fence_passed(header, Ok(())).unwrap(), None);
+    assert_eq!(vol.unsynced(), None);
+    // Late for its transaction, and the next one is not its business.
+    vol.create("/small", b"x").unwrap();
+    let next = vol.fence().unwrap().expect("one step: no new data");
+    assert_eq!(vol.fence_passed(header, Ok(())).unwrap(), None);
+    assert!(vol.unsynced().is_some());
+    assert_eq!(vol.fence_passed(next, Ok(())).unwrap(), None);
+    assert_eq!(vol.unsynced(), None);
 }
 
 /// The device refuses from some request on: the volume stops there, says
