@@ -48,7 +48,7 @@ use system_types::traits::vm::{MapError, SystemPageAllocator};
 
 use crate::debug;
 use crate::dmar::{BridgeBuses, Topology, reserved_regions};
-use crate::ioapic::LineRemap;
+use crate::ioapic::{LineRemap, Named};
 use crate::faults::{FAULT_VECTOR, FaultLog, Report};
 use crate::iommu_tables::{
     DomainIds, DomainTables, ENTRY_ADDR, FirmwareRegion, Format, HwPages, MSI_WINDOW, free_tree,
@@ -1088,7 +1088,7 @@ impl MsiController for Vtd {
 }
 
 impl LineRemap for Vtd {
-    fn direct(&self, line: u32, vector: u8, apic: u32, level: bool) -> Result<u16, IrqError> {
+    fn direct(&self, line: u32, vector: u8, apic: u32, level: bool) -> Result<Named, IrqError> {
         if line >= MSI_IRQ_BASE {
             return Err(IrqError::InvalidIrq);
         }
@@ -1097,7 +1097,7 @@ impl LineRemap for Vtd {
         state
             .direct(line as usize, Line { unit, source: source.map(Sender::Id), vector, level }, apic)
             .map_err(|_| IrqError::Unsupported)?;
-        Ok(line as u16)
+        Ok(Named::by_index(line as u16))
     }
 }
 

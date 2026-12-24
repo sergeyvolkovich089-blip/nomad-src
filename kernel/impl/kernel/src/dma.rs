@@ -239,7 +239,7 @@ pub fn unit_pages(rsdp_phys: u64, hhdm: HhdmView) -> Vec<(u64, u64)> {
 /// CPU → APIC ID» (BootInfo.cpus; MSI-маршрутизация шага 25).
 /// `memory` — карта памяти загрузчика, `ioapic_phys` — IO-APIC ядра.
 /// Возвращает состояние, строку описания юнитов для boot-лога и, если
-/// блок переназначает и линии IO-APIC (VT-d), — того, кто это делает.
+/// блок переназначает и линии IO-APIC, — того, кто это делает.
 pub fn init(
     rsdp_phys: u64,
     pages: &'static dyn SystemPageAllocator,
@@ -305,7 +305,7 @@ pub fn init(
     if let Some(ivrs_bytes) = unsafe { find_table(rsdp_phys, hhdm, b"IVRS") } {
         let ivrs = IvrsTable::new(ivrs_bytes).map_err(|_| "IVRS: битая таблица")?;
         let ids: Vec<u8> = ioapics.iter().map(|a| a.0).collect();
-        let amd = match AmdVi::init(&ivrs, pages, hhdm, &ids) {
+        let mut amd = match AmdVi::init(&ivrs, pages, hhdm, &ids) {
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("AMD-Vi init: {e}");
@@ -317,12 +317,13 @@ pub fn init(
         // GASup: 128-bit IRTEs); otherwise xAPIC (unless the firmware left
         // x2APIC on, which stays).
         let x2 = arch_x86::apic::select_mode(amd.x2apic_capable());
-        let desc = alloc::format!("{} x2apic={}", amd.describe(), x2);
+        let lines = amd.take_ioapic(ioapics.iter().find(|a| a.1 == ioapic_phys).map(|a| a.0));
+        let desc = alloc::format!("{} x2apic={} lines={}", amd.describe(), x2, lines);
         let amd: &'static AmdVi = Box::leak(Box::new(amd));
         // SAFETY: boot, one CPU, no driver yet.
         amd.watch_faults(apic[0] as u32, &unsafe { arch_x86::ioport::BootConfig::new() });
         let state = DmaState::new(Box::new(BackendBridge { backend: amd, apic, config }), ecam);
-        return Ok((state, desc, None));
+        return Ok((state, desc, lines.then_some(amd as &'static dyn LineRemap)));
     }
 
     // Fatal by design: without remapping no driver can do DMA, and a system

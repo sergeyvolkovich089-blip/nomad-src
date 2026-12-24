@@ -6,12 +6,11 @@
 //! ([`crate::irq::gsi_vector`]); whoever binds the line chooses only the
 //! trigger mode.
 //!
-//! Behind a VT-d unit a line's interrupt passes through remapping like
-//! any other: the redirection entry then names a remapping entry
-//! ([`LineRemap`]), and that one knows the CPU. Vector and trigger mode
-//! are the same in both. The IO-APIC finds the line an EOI reopens by its
-//! vector, and the EOI is broadcast only for an interrupt that arrived as
-//! level.
+//! A line's interrupt passes through remapping like any other: the
+//! redirection entry then names a remapping entry ([`LineRemap`]), and
+//! that one knows the CPU. Vector and trigger mode are the same in both:
+//! the IO-APIC finds the line an EOI reopens by its vector, and the EOI is
+//! broadcast only for an interrupt that arrived as level.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,15 +25,45 @@ use crate::state::HhdmView;
 /// Interrupt remapping as the IO-APIC needs it.
 pub trait LineRemap: Send + Sync {
     /// Points the remapping entry of `line` at a CPU (APIC ID). Returns
-    /// the entry's index: what the line names instead of a CPU.
-    fn direct(&self, line: u32, vector: u8, apic: u32, level: bool) -> Result<u16, IrqError>;
+    /// how the line names that entry instead of a CPU.
+    fn direct(&self, line: u32, vector: u8, apic: u32, level: bool) -> Result<Named, IrqError>;
+
+    /// The remapping entry has no trigger mode, so the interrupt may arrive
+    /// as edge and its EOI may never be broadcast: the IO-APIC is told
+    /// itself that a level interrupt has been served.
+    fn loses_level(&self) -> bool {
+        false
+    }
+}
+
+/// What a redirection entry holds besides vector and trigger mode when it
+/// names a remapping entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Named {
+    low: u32,
+    high: u32,
+}
+
+impl Named {
+    /// VT-d (5.1.5.1): the index in bits 63:49, its bit 15 in bit 11, and
+    /// the format in bit 48.
+    pub const fn by_index(index: u16) -> Self {
+        Self { low: if index >> 15 != 0 { INDEX_15 } else { 0 }, high: (index as u32) << 17 | REMAPPED }
+    }
+
+    /// AMD-Vi: the entry is the one at the vector's number.
+    pub const BY_VECTOR: Self = Self { low: 0, high: 0 };
 }
 
 /// The two registers of the window: which one, and its value.
 const SELECT: u64 = 0x00;
 const DATA: u64 = 0x10;
 
-/// Bits 23:16 — the number of the last line.
+/// Takes the vector of a level interrupt that has been served. Chips of
+/// version 0x20 and later have it.
+const EOI: u64 = 0x40;
+
+/// Bits 23:16 — the number of the last line, 7:0 — the version.
 const VERSION: u8 = 0x01;
 /// Line 0's entry, low word; the high one follows, then line 1's.
 const ENTRIES: u8 = 0x10;
@@ -112,6 +141,8 @@ pub struct IoApic {
     /// not held while a remapping unit confirms a change.
     setup: ksync::Mutex<[Line; LINES]>,
     window: ksync::Mutex<Window>,
+    /// Tell the chip which level interrupts have been served.
+    explicit_eoi: bool,
     /// Lines given a trigger mode by a binder (`set_trigger`): only these
     /// are opened by an ack — the others stay as boot left them.
     moded: AtomicU64,
@@ -151,7 +182,17 @@ impl IoApic {
     ) -> Result<Self, IrqError> {
         let window = Window { mmio: Mmio::new(hhdm.base()), phys, low: [MASKED; LINES], changing: 0 };
         // Newer chips have 120 lines, as many as 8-bit indices reach.
-        let all = ((window.read(VERSION) >> 16 & 0xFF) as usize + 1).min(120);
+        let version = window.read(VERSION);
+        let all = ((version >> 16 & 0xFF) as usize + 1).min(120);
+        // A chip that cannot be told: its lines pass as they are.
+        let remap = remap.filter(|remap| {
+            let good = !remap.loses_level() || version & 0xFF >= 0x20;
+            if !good {
+                crate::debug::log("ioapic: no EOI register, its lines are not remapped\n");
+            }
+            good
+        });
+        let explicit_eoi = remap.is_some_and(|remap| remap.loses_level());
         for line in 0..all {
             window.write(low_word(line), MASKED);
             window.write(low_word(line) + 1, 0);
@@ -162,6 +203,7 @@ impl IoApic {
             remap,
             setup: ksync::Mutex::new([line; LINES]),
             window: ksync::Mutex::new(window),
+            explicit_eoi,
             moded: AtomicU64::new(0),
         };
         for at in 0..io.lines {
@@ -192,9 +234,9 @@ impl IoApic {
         }
         let target = match self.remap {
             None => Self::direct(new.apic).map(|high| (0, high)),
-            Some(remap) => remap.direct(at as u32, new.vector, new.apic, new.level).map(|index| {
-                (if index >> 15 != 0 { INDEX_15 } else { 0 }, u32::from(index) << 17 | REMAPPED)
-            }),
+            Some(remap) => {
+                remap.direct(at as u32, new.vector, new.apic, new.level).map(|name| (name.low, name.high))
+            }
         };
         let mut window = self.window.lock();
         window.changing &= !(1 << at);
@@ -217,14 +259,26 @@ impl IoApic {
 
     /// Reception closes a level line: until the driver has served the
     /// device, an EOI would bring the same interrupt again. `IRQ_ACK`
-    /// opens it.
-    pub fn mask_if_level(&self, line: u32) {
-        if line < self.lines {
-            let mut window = self.window.lock();
-            if window.low[line as usize] & LEVEL != 0 {
-                window.mask(line as usize, true);
-            }
+    /// opens it. Returns whether [`Self::served`] is to follow the EOI.
+    pub fn mask_if_level(&self, line: u32) -> bool {
+        if line >= self.lines {
+            return false;
         }
+        let mut window = self.window.lock();
+        let level = window.low[line as usize] & LEVEL != 0;
+        if level {
+            window.mask(line as usize, true);
+        }
+        level && self.explicit_eoi
+    }
+
+    /// The CPU is done with a level interrupt of the line. Once more than
+    /// needed is harmless: a line still asserted fires again.
+    pub fn served(&self, line: u32) {
+        let window = self.window.lock();
+        // SAFETY: the registers of the IO-APIC the MADT names; the chip has
+        // this one (`new`).
+        unsafe { window.mmio.write32(window.phys, EOI, window.low[line as usize] & 0xFF) };
     }
 }
 
@@ -358,7 +412,7 @@ mod tests {
     }
 
     impl LineRemap for Remap {
-        fn direct(&self, line: u32, vector: u8, apic: u32, level: bool) -> Result<u16, IrqError> {
+        fn direct(&self, line: u32, vector: u8, apic: u32, level: bool) -> Result<Named, IrqError> {
             if self.refuse.load(Ordering::Relaxed) {
                 return Err(IrqError::Unsupported);
             }
@@ -368,7 +422,7 @@ mod tests {
                 assert_eq!(sent(*model, line as usize).is_none(), closed, "an ack opened a half-made entry");
             }
             self.seen.lock().unwrap().push((line, vector, apic, level));
-            Ok(self.index + line as u16)
+            Ok(Named::by_index(self.index + line as u16))
         }
     }
 
@@ -434,5 +488,75 @@ mod tests {
         // What the driver before this one sent.
         let old = vtd.rest.unit(|u| u.interrupt(source, 0xFEE0_2000, u32::from(vector)));
         assert_eq!(old, Err(ORDINARY_FORMAT));
+    }
+
+    #[test]
+    fn a_line_passes_through_the_amd_unit() {
+        use crate::vtd_model::Interrupt;
+        use system_types::requesters::Requesters;
+        use system_types::traits::iommu::DeviceId;
+        use system_types::traits::irq::MSI_IRQ_BASE;
+        use system_types::traits::msix::MsiController;
+        let _arena = test_support::arena_lock();
+        let mut amd = crate::amd_iommu::tests::desktop(&[], &[]);
+        assert!(amd.amd.take_ioapic(Some(2)));
+        let amd: &'static crate::amd_iommu::tests::Board = std::boxed::Box::leak(std::boxed::Box::new(amd));
+        let (io, model) = board(Some(&amd.amd));
+        let source = crate::amd_iommu::tests::IOAPIC;
+        let arrives = |line: usize, from: u16| {
+            let (address, data) = model.ioapic(|io| io.fire(line)).expect("the line is closed");
+            amd.rest.amd(|u| u.interrupt(from, address, data))
+        };
+        let vector = gsi_vector(2);
+        io.unmask(IrqId::new(2)).unwrap();
+        assert_eq!(arrives(2, source), Ok(Interrupt { vector, apic: 2, level: false }));
+        assert!(arrives(2, 0x0300).is_err(), "a device posing as the IO-APIC");
+        // A CPU an 8-bit destination could not name.
+        io.route(IrqId::new(2), CpuId::new(0x1_0007)).unwrap();
+        assert_eq!(arrives(2, source), Ok(Interrupt { vector, apic: 0x1_0007, level: false }));
+        assert_eq!(io.route(IrqId::new(2), CpuId::new(u32::MAX)), Err(IrqError::Unsupported));
+        assert!(!io.mask_if_level(2), "an edge line needs no EOI");
+
+        let sci = IrqId::new(9);
+        io.set_trigger(sci, TriggerMode::Level, Polarity::ActiveLow).unwrap();
+        io.unmask(sci).unwrap();
+        for _ in 0..3 {
+            assert_eq!(arrives(9, source), Ok(Interrupt { vector: gsi_vector(9), apic: 2, level: true }));
+            assert_eq!(model.ioapic(|io| io.fire(9)), None, "not again before the EOI");
+            assert!(io.mask_if_level(9));
+            io.served(9);
+            io.ack(sci).unwrap();
+        }
+        // The PCI function with the same ID: its messages have entries of
+        // their own, however many there are.
+        let twin = Requesters::alone(DeviceId::new(u32::from(source)));
+        for n in 0..40 {
+            let m = amd.amd.alloc_message(IrqId::new(MSI_IRQ_BASE + n), CpuId::new(1), twin).unwrap();
+            assert!(!(gsi_vector(0)..=gsi_vector(23)).contains(&(m.data as u8)), "{m:?}");
+        }
+        assert_eq!(arrives(9, source).map(|i| i.vector), Ok(gsi_vector(9)));
+        // A vector the kernel gave to no line, or gave to a message.
+        for data in [u32::from(gsi_vector(23)) + 100, 0x1FF] {
+            assert!(amd.rest.amd(|u| u.interrupt(source, 0xFEE0_0000, data)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_chip_that_cannot_be_told_is_not_remapped() {
+        let _arena = test_support::arena_lock();
+        let mut amd = crate::amd_iommu::tests::desktop(&[], &[]);
+        assert!(!amd.amd.take_ioapic(None), "nobody knows its requester ID");
+        assert!(!amd.amd.take_ioapic(Some(7)), "nor does the IVRS");
+        assert!(amd.amd.take_ioapic(Some(2)));
+        let amd: &'static crate::amd_iommu::tests::Board = std::boxed::Box::leak(std::boxed::Box::new(amd));
+        let (base, model) = plug(Device::IoApic(IoApicModel::of_version(0x11)));
+        let io = IoApic::new(base, crate::state::hhdm(), Some(&amd.amd), CpuId::new(2)).unwrap();
+        io.set_trigger(IrqId::new(9), TriggerMode::Level, Polarity::ActiveLow).unwrap();
+        io.unmask(IrqId::new(9)).unwrap();
+        let (address, data) = sent(model, 9).unwrap();
+        let source = crate::amd_iommu::tests::IOAPIC;
+        let arrived = amd.rest.amd(|u| u.interrupt(source, address, data));
+        assert_eq!(arrived.map(|i| (i.vector, i.apic)), Ok((gsi_vector(9), 2)));
+        assert!(!io.mask_if_level(9), "the broadcast does it");
     }
 }

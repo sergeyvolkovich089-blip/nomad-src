@@ -53,11 +53,12 @@ use system_types::requesters::Requesters;
 use system_types::traits::iommu::{
     DeviceId, DmaAddress, DmaFlags, IommuBackend, IommuDomain, IommuError,
 };
-use system_types::traits::irq::{CpuId, IrqId, MSI_IRQ_COUNT};
+use system_types::traits::irq::{CpuId, IrqError, IrqId, MSI_IRQ_COUNT};
 use system_types::traits::msix::{MsiController, MsiError, MsiMessage};
 use system_types::traits::vm::{MapError, SystemPageAllocator};
 
 use crate::faults::{FAULT_VECTOR, FaultLog, PciConfig, Report, set_message};
+use crate::ioapic::{LineRemap, Named};
 use crate::iommu::Mmio;
 use crate::iommu_tables::{
     DomainIds, DomainTables, FirmwareRegion, Format, HwPages, MSI_WINDOW, free_tree, of_set,
@@ -419,7 +420,7 @@ impl AmdUnit {
             // IV=1, 2^9 записей, IntCtl=10b (переназначать fixed/arbitrated).
             dte.q2 |= 1 | (IRT_LEN_LOG2 << 1) | (irt.table.phys & (((1u64 << 46) - 1) << 6)) | (0b10 << 60);
         } else if self.is_special(id) {
-            // IV=0: линии IO-APIC идут как есть.
+            // IV=0: линии IO-APIC идут как есть, пока у него нет таблицы.
         } else if driven {
             // IV=1, IntCtl=00b, ни одного pass-бита.
             dte.q2 |= 1;
@@ -620,14 +621,33 @@ impl AmdUnit {
         }
     }
 
-    /// Свободный индекс IRT устройства; таблица создаётся при первом
-    /// MSI и ставится в DTE всех его номеров (домен и права не меняются).
+    /// Свободный индекс IRT устройства.
     fn irte_alloc(
         &mut self,
         who: &Requesters,
         alloc: &dyn SystemPageAllocator,
         hhdm: HhdmView,
     ) -> Result<u16, MsiError> {
+        self.irt_for(who, alloc, hhdm)?;
+        let id = who.device().as_u32() as u16;
+        let irt = self.irts.iter_mut().find(|t| t.dev == id).ok_or(MsiError::Exhausted)?;
+        for (w, word) in irt.used.iter_mut().enumerate() {
+            if *word != u64::MAX {
+                let bit = (!*word).trailing_zeros() as usize;
+                *word |= 1 << bit;
+                return Ok((w * 64 + bit) as u16);
+            }
+        }
+        Err(MsiError::Exhausted)
+    }
+
+    /// Таблица IRT устройства, поставленная в DTE всех его номеров.
+    fn irt_for(
+        &mut self,
+        who: &Requesters,
+        alloc: &dyn SystemPageAllocator,
+        hhdm: HhdmView,
+    ) -> Result<(), MsiError> {
         let id = who.device().as_u32() as u16;
         if !self.irts.iter().any(|t| t.dev == id) {
             self.irts.try_reserve(1).map_err(|_| MsiError::Exhausted)?;
@@ -650,15 +670,7 @@ impl AmdUnit {
                 self.write_dte(requester, new).map_err(|_| MsiError::Unsupported)?;
             }
         }
-        let irt = self.irts.iter_mut().find(|t| t.dev == id).ok_or(MsiError::Exhausted)?;
-        for (w, word) in irt.used.iter_mut().enumerate() {
-            if *word != u64::MAX {
-                let bit = (!*word).trailing_zeros() as usize;
-                *word |= 1 << bit;
-                return Ok((w * 64 + bit) as u16);
-            }
-        }
-        Err(MsiError::Exhausted)
+        Ok(())
     }
 
     /// Записать IRTE: RemapEn, Fixed, физический режим, получатель (APIC
@@ -868,6 +880,8 @@ pub struct AmdVi {
     msi_book: Mutex<Vec<(u32, DeviceId, u16)>>,
     /// Прямые области прошивки: они есть и в домене драйвера.
     regions: Vec<FirmwareRegion>,
+    /// The requester of the kernel's IO-APIC, if its lines are remapped.
+    ioapic: Option<DeviceId>,
     /// Аллокатор доменных таблиц (копия из init — для new_domain).
     alloc: &'static dyn SystemPageAllocator,
     /// HHDM-вид (копия из init — для new_domain).
@@ -995,6 +1009,7 @@ impl AmdVi {
             domains: Mutex::new(DomainIds::new(1 << 16)),
             msi_book: Mutex::new(Vec::with_capacity(MSI_IRQ_COUNT as usize)),
             regions: ivmd_regions(ivrs),
+            ioapic: None,
             alloc,
             hhdm,
         };
@@ -1003,6 +1018,23 @@ impl AmdVi {
             unit.enable()?;
         }
         Ok(amd)
+    }
+
+    /// The kernel's IO-APIC is the one the MADT calls `id`. Returns whether
+    /// its lines can go through remapping: where the IVRS cannot be relied
+    /// on for the requester ID of an IO-APIC, they pass as they are, and
+    /// reach only the CPUs that 8 bits name.
+    pub fn take_ioapic(&mut self, id: Option<u8>) -> bool {
+        let units = self.units.lock();
+        let found = id.filter(|_| units.iter().all(|u| u.block_irq)).and_then(|id| {
+            units.iter().find_map(|u| {
+                let range = u.ranges.iter().find(|r| r.special == Some(SpecialDevice::IoApic(id)))?;
+                Some(DeviceId::new(u32::from(u.segment) << 16 | u32::from(range.first)))
+            })
+        });
+        drop(units);
+        self.ioapic = found;
+        found.is_some()
     }
 
     /// Можно ли отклонять прерывания устройств без драйвера (IV=1,
@@ -1289,6 +1321,34 @@ impl IommuBackend for AmdVi {
         // FD_0000_0000h..FF_FFFF_FFFFh.
         const HT: (u64, u64) = (0xFD_0000_0000, 0x3_0000_0000);
         reserved(&[MSI_WINDOW, HT], &self.regions, who, each)
+    }
+}
+
+/// The lines of the kernel's IO-APIC go through a table like a device's
+/// messages: a CPU beyond 8 bits is a target too, and nobody but the
+/// IO-APIC raises them.
+///
+/// The low byte of a redirection entry is the index (Table 19), and the
+/// IO-APIC compares the same byte with the vector of an EOI. So a line's
+/// entry is at the number of its vector.
+impl LineRemap for AmdVi {
+    fn direct(&self, _line: u32, vector: u8, apic: u32, _level: bool) -> Result<Named, IrqError> {
+        let source = self.ioapic.ok_or(IrqError::Unsupported)?;
+        let mut units = self.units.lock();
+        let ui = unit_index(&units, source.as_u32()).ok_or(IrqError::Unsupported)?;
+        let (unit, id, index) = (&mut units[ui], source.as_u32() as u16, usize::from(vector));
+        unit.irt_for(&Requesters::alone(source), self.alloc, self.hhdm).map_err(|_| IrqError::Unsupported)?;
+        // The IO-APIC of an FCH has the ID of the SMBus function, 00:14.0:
+        // a message of that device must not get a line's entry.
+        if let Some(irt) = unit.irts.iter_mut().find(|t| t.dev == id) {
+            irt.used[index / 64] |= 1 << (index % 64);
+        }
+        unit.irte_write(id, u16::from(vector), Some((vector, apic))).map_err(|_| IrqError::Unsupported)?;
+        Ok(Named::BY_VECTOR)
+    }
+
+    fn loses_level(&self) -> bool {
+        true
     }
 }
 

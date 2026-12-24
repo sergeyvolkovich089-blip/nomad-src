@@ -163,13 +163,15 @@ pub fn handle_gsi(vector: u8) {
     let gsi = (vector - IRQ_BASE_VECTOR) as u32;
     // Mask before waking the driver: a remote IRQ_ACK may run as soon
     // as the handler delivers the event.
-    if let Some(io) = crate::ioapic::try_ioapic() {
-        io.mask_if_level(gsi);
-    }
+    let ioapic = crate::ioapic::try_ioapic();
+    let to_tell = ioapic.filter(|io| io.mask_if_level(gsi));
     if let Some(h) = DISPATCH.gsi.get(gsi as usize).and_then(Once::get) {
         h.on_irq(IrqId::new(gsi));
     }
     lapic().eoi(IrqId::new(gsi));
+    if let Some(io) = to_tell {
+        io.served(gsi);
+    }
 }
 
 /// Приём таймера. Контракт обработчика: EOI он делает сам — ДО

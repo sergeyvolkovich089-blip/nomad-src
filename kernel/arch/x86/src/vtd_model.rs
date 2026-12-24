@@ -536,10 +536,17 @@ pub struct IoApicModel {
     regs: [u32; 0x40],
 }
 
+/// A level interrupt of the line is on its way or being served.
+const REMOTE_IRR: u32 = 1 << 14;
+
 impl IoApicModel {
     pub fn new() -> Self {
+        Self::of_version(0x20)
+    }
+
+    pub fn of_version(version: u32) -> Self {
         let mut regs = [0; 0x40];
-        regs[1] = 23 << 16 | 0x20;
+        regs[1] = 23 << 16 | version;
         for line in 0..24 {
             // The firmware left the lines open.
             regs[0x10 + line * 2] = 0x30 + line as u32;
@@ -554,6 +561,20 @@ impl IoApicModel {
         let address = 0xFEE0_0000 | u64::from(high >> 16) << 4 | u64::from(low >> 11 & 1) << 2;
         let data = low & 0x700 | low & 0xFF | low & 1 << 15;
         (low & 1 << 16 == 0).then_some((address, data))
+    }
+
+    /// The same for a line that is asserted: a level one does not send
+    /// again before it is told the end of the interrupt.
+    pub fn fire(&mut self, line: usize) -> Option<(u64, u32)> {
+        let message = self.raise(line)?;
+        let low = &mut self.regs[0x10 + line * 2];
+        if *low & REMOTE_IRR != 0 {
+            return None;
+        }
+        if *low & 1 << 15 != 0 {
+            *low |= REMOTE_IRR;
+        }
+        Some(message)
     }
 
     pub fn entry(&self, line: usize) -> (u32, u32) {
@@ -629,7 +650,18 @@ impl Handle {
             Device::Amd(unit) => unit.write32(off, v),
             Device::IoApic(io) => match off {
                 0x00 => io.selected = v,
-                0x10 => io.regs[io.selected as usize] = v,
+                0x10 => {
+                    let reg = &mut io.regs[io.selected as usize];
+                    // Remote IRR is the chip's; an edge line has none.
+                    let keep = if v & 1 << 15 != 0 { *reg & REMOTE_IRR } else { 0 };
+                    *reg = v & !REMOTE_IRR | if io.selected >= 0x10 && io.selected % 2 == 0 { keep } else { 0 };
+                }
+                // The EOI register.
+                0x40 if io.regs[1] & 0xFF >= 0x20 => {
+                    for line in io.regs[0x10..].iter_mut().step_by(2).filter(|l| **l & 0xFF == v) {
+                        *line &= !REMOTE_IRR;
+                    }
+                }
                 _ => panic!("write at {off:#x}"),
             },
         }
