@@ -473,6 +473,8 @@ pub(crate) struct MockAllocState {
     pub(crate) capacity_pages: usize,
     /// Граница уже розданного (bump-указатель).
     pub(crate) next_phys: usize,
+    /// Pages left out after every allocation: no two frames are adjacent.
+    pub(crate) gap: usize,
     /// Живые диапазоны: (phys, order).
     pub(crate) live: Vec<(usize, u8)>,
     pub(crate) alloc_calls: usize,
@@ -497,6 +499,7 @@ impl MockPageAllocator {
             base,
             capacity_pages,
             next_phys: base,
+            gap: 0,
             live: Vec::new(),
             alloc_calls: 0,
             free_calls: 0,
@@ -527,7 +530,7 @@ impl SystemPageAllocator for MockPageAllocator {
         if end > st.base + (st.capacity_pages << 12) {
             return Err(MapError::OutOfMemory);
         }
-        st.next_phys = end;
+        st.next_phys = end + (st.gap << 12);
         st.live.push((phys, order as u8));
         Ok(PhysicalAddress::new(phys))
     }
