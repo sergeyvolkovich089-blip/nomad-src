@@ -12,10 +12,10 @@
 //! Видимость: [`Volume::read`] и [`Volume::stat`] видят хвост (размер,
 //! байты), так что чтение и листинг ничего не сбрасывают. Хвост уходит на
 //! диск целиком при: перезаписи не в конец, удалении объекта (тогда он
-//! просто отбрасывается), [`Volume::commit`], открытии группы, закрытии
-//! последнего дескриптора ([`Volume::settle`] — его зовёт бэкенд), бюджете
-//! памяти и дедлайне. Долговечность — с этих моментов (НФТ-3: окно ≤ 5 с,
-//! пока время идёт; без операций его отсчитывает вызывающий).
+//! просто отбрасывается), [`Volume::sync`], [`Volume::commit`], открытии
+//! группы, закрытии последнего дескриптора ([`Volume::settle`] — его зовёт
+//! бэкенд), бюджете памяти и дедлайне. Это сброс в открытую транзакцию;
+//! долговечность — с барьера или по сроку ([`crate::txn`], НФТ-3).
 //!
 //! Ошибка сброса (место кончилось, том отравлен) отдаётся той операции,
 //! что сбрасывала; байты хвоста при этом теряются — как у отложенной
@@ -30,9 +30,10 @@ use alloc::vec::Vec;
 /// Сколько байт хвостов держит том, прежде чем сбросить самый большой.
 pub const TAIL_BUDGET: usize = 16 << 20;
 
-/// Дедлайн хвоста (нс): старше — уходит на диск при следующей записи
-/// (спецификация: не дольше 5 с).
-pub const TAIL_DEADLINE_NS: u64 = 5_000_000_000;
+/// Дедлайн хвоста (нс): старше — уходит в транзакцию при следующей записи
+/// или с барьером. Меньше срока самой транзакции: вместе они
+/// укладываются в окно НФТ-3.
+pub const TAIL_DEADLINE_NS: u64 = COMMIT_DEADLINE_NS / 2;
 
 /// Отложенный хвост одного файла.
 #[derive(Debug)]
@@ -82,6 +83,7 @@ impl<D: BlockDevice> Volume<D> {
             tail.data.extend_from_slice(data);
             tail.appends = tail.appends.wrapping_add(1);
             self.tail_bytes += data.len();
+            self.changes += 1;
             if self.tails[&oid].data.len() >= self.tail_group_bytes() {
                 self.flush_tail(oid, false)?;
             }
@@ -94,11 +96,10 @@ impl<D: BlockDevice> Volume<D> {
             // Индекс (§13): байты хвоста видны чтению — термам быть;
             // в зеркало они не попадут, пока хвост не сядет на диск
             // (призраков не бывает).
-            if self.group.is_some() {
+            if self.grouped {
                 self.index_undo.push(crate::index::IndexUndo::Write { oid });
             }
             self.index.note_write(oid);
-            self.index_catch_up();
             return Ok(());
         }
         self.settle(oid)?;
@@ -109,7 +110,7 @@ impl<D: BlockDevice> Volume<D> {
     /// отложить: обычный файл без версий, ровно в конец, вне группы, и
     /// места на диске хватит (иначе `ENOSPC` пришёл бы не той операции).
     fn append_end(&mut self, oid: u64, off: u64, len: usize) -> HlfsResult<Option<u64>> {
-        if self.group.is_some() || self.poisoned || oid <= OID_KEYS {
+        if self.grouped || self.poisoned || oid <= OID_INDEX {
             return Ok(None);
         }
         let end = match self.tail_end(oid) {
@@ -149,15 +150,18 @@ impl<D: BlockDevice> Volume<D> {
         }
         let n = (upto - tail.off) as usize;
         // Хвост уже вынут: чтения внутри записи видят только диск.
-        self.write_direct(oid, tail.off, &tail.data[..n])?;
-        if n < tail.data.len() {
+        let r = self.write_direct(oid, tail.off, &tail.data[..n]);
+        if r.is_ok() {
             tail.data.drain(..n);
             tail.off = upto;
             tail.appends = 0;
+        }
+        // Не легло (нет места) — байты остаются: их уже приняли.
+        if !tail.data.is_empty() {
             self.tail_bytes += tail.data.len();
             self.tails.insert(oid, tail);
         }
-        Ok(())
+        r
     }
 
     /// Хвост объекта — на диск целиком (закрытие файла, `fsync`).

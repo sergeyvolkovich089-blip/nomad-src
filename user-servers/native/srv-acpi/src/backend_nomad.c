@@ -184,6 +184,38 @@ bool be_irq_wait(uint32_t ms) {
 
 void be_irq_done(void) { (void)nomad_irq_ack(irq_cap, NOMAD_CAP_REF); }
 
+/* On a lane of its own: an answer after the deadline must not meet the next
+ * window request. */
+bool be_sync_volumes(uint32_t ms) {
+    const struct nm_entry *parent = nm_tranche_find(ROLE_PARENT, 0, 0);
+    int64_t lane = parent ? nomad_ipc_channel_create(2) : -1; /* the least there is */
+    if (lane < 0)
+        return false;
+    uint64_t end = nm_deadline_ms(ms);
+    bool asked = false, synced = false;
+    while (!synced && (uint64_t)nomad_time_now() < end) {
+        if (!asked) {
+            int64_t reply =
+                nomad_cap_mint((uint64_t)lane, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, 0);
+            if (reply < 0)
+                break;
+            asked = nomad_ipc_send_cap(parent->handle, NOMAD_CAP_REF, window_sync(), (uint64_t)reply, NOMAD_CAP_REF,
+                                       0) >= 0;
+            if (!asked)
+                nomad_cap_destroy((uint64_t)reply);
+        }
+        uint64_t badge;
+        int64_t word = nomad_ipc_try_recv((uint64_t)lane, NOMAD_CAP_OWNED, &badge);
+        synced = word == (int64_t)WINDOW_OK;
+        if (word > 0)
+            asked = false; /* the file server's queue was full */
+        if (!synced)
+            be_sleep_ms(10);
+    }
+    nomad_cap_destroy_owned((uint64_t)lane);
+    return synced;
+}
+
 uint64_t be_now_ns(void) {
     uint64_t freq = (uint64_t)nomad_time_freq(), now = (uint64_t)nomad_time_now();
     return freq == 0 ? 0 : now / freq * UINT64_C(1000000000) + now % freq * UINT64_C(1000000000) / freq;

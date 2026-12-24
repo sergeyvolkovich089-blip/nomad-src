@@ -217,6 +217,8 @@ pub struct FsServer<K: KernelSeam> {
     /// The media workers (`crate::lanes`); `None`: every byte moves on
     /// this thread.
     lanes: Option<alloc::boxed::Box<dyn Lanes>>,
+    /// The root's lane (`ROLE_PARENT`), for the answer to `FS_LINE_SYNC`.
+    supervisor: Option<nomad::cap::CapHandle>,
     /// Mounted media volumes by VFS backend index: (lane, engine).
     routes: alloc::collections::BTreeMap<usize, (usize, BackendCell)>,
     /// Replies waiting for their worker, by job id.
@@ -331,6 +333,7 @@ impl<K: KernelSeam> FsServer<K> {
             timer_tag: 0,
             data_areas: alloc::collections::BTreeMap::new(),
             lanes: None,
+            supervisor: None,
             routes: alloc::collections::BTreeMap::new(),
             pending: alloc::collections::BTreeMap::new(),
             next_job: 1,
@@ -340,6 +343,24 @@ impl<K: KernelSeam> FsServer<K> {
             retired_areas: Vec::new(),
             batch_completions: alloc::collections::VecDeque::new(),
         }
+    }
+
+    pub fn set_supervisor(&mut self, lane: Option<nomad::cap::CapHandle>) {
+        self.supervisor = lane;
+    }
+
+    /// The machine is about to stop: all changes on their media, then the
+    /// checkpoints, so the next mount has nothing to replay. The order
+    /// matters when time runs out: what was written comes first.
+    fn sync_volumes(&mut self) {
+        let mut refused = 0;
+        for (_, cell) in self.routes.values() {
+            refused += usize::from(cell.lock().flush().is_err());
+        }
+        for (_, cell) in self.routes.values() {
+            let _ = cell.lock().unmount();
+        }
+        nomad::log::log(alloc::format!("fs: synced volumes={} refused={refused}", self.routes.len()).as_bytes());
     }
 
     /// The media workers: from now on a mounted medium's data requests
@@ -352,6 +373,32 @@ impl<K: KernelSeam> FsServer<K> {
     /// Re-reads the mounted volumes' lanes (after any media change).
     pub fn refresh_routes(&mut self) {
         self.routes = self.media.routes().into_iter().map(|(backend, slot, cell)| (backend, (slot, cell))).collect();
+        if let Some(lanes) = self.lanes.as_mut() {
+            let volumes: Vec<_> = self.routes.values().cloned().collect();
+            lanes.watch(&volumes);
+        }
+    }
+
+    /// After a request that may have changed a volume: its worker makes the
+    /// change durable in time. Without workers nobody would, so the reply
+    /// waits for the media.
+    fn note_unsynced(&mut self) {
+        for (lane, cell) in self.routes.values() {
+            // Held: its worker is at it, and looks for itself afterwards.
+            let Some(mut engine) = cell.try_lock() else { continue };
+            if engine.unsynced().is_none() {
+                continue;
+            }
+            match self.lanes.as_mut() {
+                Some(lanes) => {
+                    drop(engine);
+                    lanes.unsynced(*lane);
+                }
+                None => {
+                    let _ = engine.flush();
+                }
+            }
+        }
     }
 
     /// Replies waiting for a worker (tests, diagnostics).
@@ -491,6 +538,9 @@ impl<K: KernelSeam> FsServer<K> {
         // ops that stamp anything pay it (2026-12-09).
         let now = if reads_no_clock(invocation.request().opcode) { 0 } else { self.now_ms() };
         let reply = self.serve(invocation, now);
+        if now != 0 {
+            self.note_unsynced();
+        }
         let (mut data, mut caps) = ([0u64; 4], [VOID_CAP; 4]);
         reply.encode(&mut data, &mut caps);
         (data, caps)
@@ -2755,6 +2805,17 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
         destroy_invocation_caps(inv.caps);
     }
 
+    fn irq(&mut self, line: u64) {
+        if line != fs::FS_LINE_SYNC {
+            return; // A worker's "done": the loop takes it from the lanes.
+        }
+        self.sync_volumes();
+        if let Some(lane) = self.supervisor {
+            let word = platabi::window::Request::Synced.encode() as usize;
+            let _ = nomad::ipc::ipc_try_send(lane, nomad::cap::CapKind::Ref, word);
+        }
+    }
+
     fn disconnected(&mut self, badge: u64) {
         if let Some(area) = self.data_areas.remove(&badge) {
             self.retire_area(badge, area);
@@ -3509,6 +3570,14 @@ mod tests {
     /// A mounted HLFS stick behind queue lanes: the media world of the
     /// worker tests ("/flash/note" holds "before").
     fn laned_world() -> (FsServer<FakeKernel>, crate::lanes::QueueLanes) {
+        let mut srv = stick_world();
+        let lanes = crate::lanes::QueueLanes::default();
+        srv.set_lanes(lanes.boxed());
+        (srv, lanes)
+    }
+
+    /// The same stick without workers.
+    fn stick_world() -> FsServer<FakeKernel> {
         use crate::disk::MemDisk;
         use hlfs::mkfs::{MkfsOpts, mkfs};
 
@@ -3533,9 +3602,46 @@ mod tests {
         let flash = srv.kernel.frame(b"flash\0");
         let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, 4, 0], [42, flash, VOID_CAP, VOID_CAP]);
         assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
-        let lanes = crate::lanes::QueueLanes::default();
-        srv.set_lanes(lanes.boxed());
-        (srv, lanes)
+        srv
+    }
+
+    /// CREATE of a file at the stick's root.
+    fn create(srv: &mut FsServer<FakeKernel>, name: &str) -> Reply {
+        let root = open_inline(srv, 7, "/flash").result0;
+        let frame = srv.kernel.frame(alloc::format!("{name}\0").as_bytes());
+        call(srv, 7, [FS_OP_CREATE, 5, root, FS_KIND_FILE as u64], [frame, VOID_CAP, VOID_CAP, VOID_CAP])
+    }
+
+    fn owes(srv: &FsServer<FakeKernel>) -> bool {
+        srv.routes.values().any(|(_, cell)| cell.lock().unsynced().is_some())
+    }
+
+    /// A change is in memory until FSYNC or the worker's deadline; the
+    /// worker hears of it. Without workers the reply itself is the fence.
+    #[test]
+    fn a_change_is_made_durable_by_the_worker_or_by_the_reply() {
+        let (mut srv, lanes) = laned_world();
+        assert_eq!(open_inline(&mut srv, 7, "/flash/note").status, fs::FS_OK);
+        assert_eq!((lanes.woken(), lanes.look(0)), (0, None), "reading owes nothing");
+        let made = create(&mut srv, "new");
+        assert_eq!(made.status, fs::FS_OK);
+        assert!(owes(&srv) && lanes.woken() > 0);
+        assert_eq!(call(&mut srv, 7, [fs::FS_OP_FSYNC, 5, made.result0, 0], [VOID_CAP; 4]).status, fs::FS_OK);
+        assert!(!owes(&srv), "FSYNC is the fence");
+        assert_eq!(create(&mut srv, "next").status, fs::FS_OK);
+        let next = lanes.look(0).expect("owed");
+        assert!(owes(&srv));
+        assert_eq!(lanes.look(next), None);
+        assert!(!owes(&srv), "the deadline is the fence");
+        assert_eq!(create(&mut srv, "last").status, fs::FS_OK);
+        nomad::server::Handler::irq(&mut srv, 0xF5);
+        assert!(owes(&srv), "a worker's line");
+        nomad::server::Handler::irq(&mut srv, fs::FS_LINE_SYNC);
+        assert!(!owes(&srv), "the machine may stop");
+
+        let mut srv = stick_world();
+        assert_eq!(create(&mut srv, "new").status, fs::FS_OK);
+        assert!(!owes(&srv), "without workers the reply is the fence");
     }
 
     /// A ring REQ with a reply token (the loop's road to deferral).

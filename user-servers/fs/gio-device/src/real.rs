@@ -166,6 +166,13 @@ impl Drop for RealGio {
     }
 }
 
+/// How long one request may take. A failed call ends the session for good
+/// (the provider may still be writing out of the frame), so the provider
+/// must give up first. A request is one command at most (the frame is what
+/// drv-usb moves at once): 30 s for each of its three transfers, and time
+/// to recover.
+const CALL_SECONDS: usize = 120;
+
 impl GioChannel for RealGio {
     fn frame_cap(&self) -> u64 {
         self.frame_cap.0 as u64
@@ -210,7 +217,7 @@ impl GioChannel for RealGio {
             &mut msg,
             &train,
             &mut reply_caps,
-            nomad::session::peer_progress(self.peer.0, self.peer.1),
+            nomad::session::peer_progress_for(self.peer.0, self.peer.1, CALL_SECONDS),
         );
         if result.is_err() {
             if let Some(frame) = frame_ref {

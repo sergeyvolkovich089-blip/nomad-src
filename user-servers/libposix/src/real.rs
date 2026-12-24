@@ -665,6 +665,11 @@ impl Vfs for RealVfs {
         Ok(())
     }
 
+    fn fsync(&mut self, handle: u64) -> Result<(), VfsError> {
+        Self::checked(self.dialogue(fs::FS_OP_FSYNC, handle, 0, false)?)?;
+        Ok(())
+    }
+
     fn truncate(&mut self, handle: u64, len: u64) -> Result<(), VfsError> {
         Self::checked(self.dialogue(fs::FS_OP_TRUNCATE, handle, len, false)?)?;
         Ok(())
@@ -6934,6 +6939,21 @@ pub mod c {
     pub extern "C" fn posix_ftruncate(fd: i32, len: i64) -> i32 {
         match state() {
             Ok(mut st) => match answer(st.ftruncate(fd, len)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `fsync(2)` (and `fdatasync(2)`: a journal commit has no cheaper half).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fsync(fd: i32) -> i32 {
+        match state() {
+            Ok(mut st) => match answer(st.fsync(fd)) {
                 Ok(()) => 0,
                 Err(_) => -1,
             },

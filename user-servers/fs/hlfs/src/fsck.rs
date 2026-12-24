@@ -137,23 +137,16 @@ fn check_superblocks<D: BlockDevice>(dev: &mut D, rep: &mut FsckReport) {
     }
 }
 
-/// Проверки смонтированного тома (уровень 0 + deep).
+/// Проверки смонтированного тома (уровень 0 + deep). Монтирование доиграло
+/// журнал в память и ничего не записало: проверяется состояние, каким его
+/// увидит любой следующий запуск.
 fn check_mounted<D: BlockDevice>(vol: &mut Volume<D>, deep: bool, rep: &mut FsckReport) {
     let sb = vol.sb.clone();
     let mut buf = [0u8; BLK];
 
-    // Журнал: HLJ1 и (после replay) пустое кольцо.
-    if vol.dev.read_block(sb.journal_off, &mut buf).is_ok() {
-        if let Err(e) = crate::format::superblock::journal_sb::JournalSb::parse(&buf) {
-            rep.issue(format!("journal sb: {e}"));
-        }
-    } else {
-        rep.issue("journal sb: нечитаем".into());
-    }
-    if vol.journal.head != vol.journal.tail {
+    if let Some(txn) = vol.log_damaged {
         rep.issue(format!(
-            "journal: после replay кольцо непусто ({}..{})",
-            vol.journal.tail, vol.journal.head
+            "журнал: зафиксированная транзакция {txn} испорчена — том в состоянии до неё"
         ));
     }
 
@@ -164,7 +157,7 @@ fn check_mounted<D: BlockDevice>(vol: &mut Volume<D>, deep: bool, rep: &mut Fsck
         if base >= sb.vol_blocks {
             break;
         }
-        match vol.dev.read_block(base, &mut buf) {
+        match vol.read_meta(base, &mut buf) {
             Ok(_) => match crate::format::superblock::ag_header::AgHeader::parse(&buf, base) {
                 Ok(h) => {
                     if h.ag_index != i as u32 {
@@ -253,8 +246,6 @@ fn check_mounted<D: BlockDevice>(vol: &mut Volume<D>, deep: bool, rep: &mut Fsck
 
 /// Сверка аллокатора (I4) и учёт блоков (уровень 2).
 fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
-    use crate::format::agtree::{AgTreeNode, SortMode};
-    use crate::format::superblock::ag_header::AgHeader;
     let sb = vol.sb.clone();
     let mut buf = [0u8; BLK];
 
@@ -268,80 +259,17 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
     alloc_iv.push((b_lba, 1));
 
     let ag0 = sb.journal_off + sb.journal_len;
-    let mut ag_total: u64 = 0;
-    let mut free_iv: Vec<(u64, u64)> = Vec::new();
-    for i in 0..sb.ag_count as u64 {
-        let base = ag0 + i * sb.ag_size;
-        if base >= sb.vol_blocks {
-            break;
-        }
-        ag_total += (base + sb.ag_size).min(sb.vol_blocks) - base;
-        vol.dev.read_block(base, &mut buf).ok();
-        match AgHeader::parse(&buf, base) {
-            Ok(h) => {
-                alloc_iv.push((base, 1));
-                for (root, mode, collect_free) in [
-                    (h.free_root, SortMode::ByLba, true),
-                    (h.free_size_root, SortMode::BySize, false),
-                ] {
-                    if root == 0 {
-                        continue;
-                    }
-                    let mut stack = alloc::vec![root];
-                    let mut hops = 0u64;
-                    while let Some(lba) = stack.pop() {
-                        hops += 1;
-                        if hops > 65536 {
-                            rep.issue("AG tree: слишком большое".into());
-                            break;
-                        }
-                        if vol.dev.read_block(lba, &mut buf).is_err() {
-                            rep.issue(format!("AG tree: узел @{lba} нечитаем"));
-                            continue;
-                        }
-                        match AgTreeNode::parse(&buf, lba, mode) {
-                            Ok(n) => {
-                                alloc_iv.push((lba, 1));
-                                if n.leaf {
-                                    if collect_free {
-                                        free_iv.extend(n.leaf_recs.iter().map(|&(l, len)| (l, len)));
-                                    }
-                                } else {
-                                    for &((_, _), child) in &n.int_recs {
-                                        stack.push(child);
-                                    }
-                                }
-                            }
-                            Err(e) => rep.issue(format!("AG tree @{lba}: {e}")),
-                        }
-                    }
-                }
-            }
-            Err(e) => rep.issue(format!("AG @{base}: {e}")),
-        }
-    }
-
-    // Таблица объектов: цепочка HLT1.
-    let mut lba = sb.obj_root;
-    let mut hops = 0;
-    while lba != 0 && hops < 4096 {
-        hops += 1;
-        if vol.dev.read_block(lba, &mut buf).is_err() {
-            rep.issue(format!("HLT1 @{lba}: нечитаем"));
-            break;
-        }
-        if crate::format::get_u32(&buf, 0) != MAGIC_HLT1 {
-            rep.issue(format!("HLT1 @{lba}: не HLT1"));
-            break;
-        }
-        alloc_iv.push((lba, 1));
-        lba = crate::format::get_u64(&buf, 16);
-    }
+    let ag_total = sb.vol_blocks.min(ag0 + sb.ag_count as u64 * sb.ag_size) - ag0;
+    // Деревья сверены при загрузке (CRC, порядок, согласие двух деревьев) и
+    // уже учли журнал: берём их из памяти, иначе не сойдётся ни один том,
+    // которому ещё не сделали checkpoint.
+    let (mut free_iv, nodes) = vol.alloc.layout();
+    alloc_iv.extend(nodes.into_iter().chain(vol.table.blocks()).map(|lba| (lba, 1)));
 
     // Головы, HLD1, данные.
     let cap = sb.cluster_cap as u64;
     for e in vol.obj_table().to_vec() {
-        alloc_iv.push((e.head_block(), 1));
+        alloc_iv.push((e.lba, 1));
         let oid = e.oid;
         match vol.head_of(oid) {
             Ok(hr) => {
@@ -352,7 +280,7 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
                             let mut hops = 0;
                             while l != 0 && hops < 4096 {
                                 hops += 1;
-                                if vol.dev.read_block(l, &mut buf).is_err() {
+                                if vol.read_meta(l, &mut buf).is_err() {
                                     rep.issue(format!("HLD1 @{l}: нечитаем"));
                                     break;
                                 }

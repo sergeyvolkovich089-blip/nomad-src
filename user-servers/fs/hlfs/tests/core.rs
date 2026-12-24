@@ -323,6 +323,7 @@ fn lookup_checks_later_directory_leaves_after_a_match() {
         let name = format!("file-{index:02}-{}", "x".repeat(220));
         vol.create_in(root, name.as_bytes(), KIND_FILE, b"").expect("create file");
     }
+    vol.commit().expect("commit");
 
     let mut buf = [0u8; BLK];
     let head_lba = vol.stat(root).unwrap().head_lba;
@@ -346,14 +347,11 @@ fn head_corruption_detected() {
     let mut dev = MemDevice::new(VOL_BLOCKS);
     let o = opts(vec![("readme.txt", b"data".to_vec())], 0);
     mkfs(&mut dev, &o).expect("mkfs");
-    // Голова readme @707 (после группы big — тут группа не писалась:
-    // файл resident; вычислим из таблицы).
     let mut vol = Volume::mount(dev.clone()).expect("mount");
     let oe = vol.resolve_path("/readme.txt").unwrap();
     let st = vol.stat(oe.oid).unwrap();
     // Портим блок головы (самоссылка/CRC).
-    let head_block = st.head_lba & !0xF;
-    let byte_off = head_block as usize * 4096 + 8; // поле oid
+    let byte_off = st.head_lba as usize * 4096 + 8; // поле oid
     dev.flip_bit(byte_off, 0);
     let mut vol2 = Volume::mount(dev).expect("mount");
     match vol2.stat(oe.oid) {
@@ -373,7 +371,8 @@ fn mini_heads_of_system_objects() {
         let st = vol.stat(oid).expect("stat mini");
         assert_eq!(st.kind, KIND_FILE as u8);
         assert_eq!(st.size, 0);
-        assert_eq!(st.head_lba & 0xF, (oid - OID_DEFECTS) as u64);
+        let entry = vol.obj_table().iter().find(|e| e.oid == oid).expect("entry");
+        assert_eq!((entry.lba, u64::from(entry.slot)), (st.head_lba, oid - OID_DEFECTS));
     }
     // Пустое чтение системного объекта.
     assert!(vol.read_to_vec(OID_TYPES, 0, 0).is_ok());
@@ -433,9 +432,14 @@ fn golden_bytes() {
     assert_eq!(hlfs::format::get_u32(&buf, 4092), hlfs::crc32c::crc32c(&buf[..4092]));
     assert_eq!(hlfs::format::get_u64(&buf, 36), VOL_BLOCKS);
     assert_eq!(hlfs::format::get_u64(&buf, 76), 1); // root_oid
-    // Журнал: HLJ1 на LBA 64.
-    dev.read_block(64, &mut buf).unwrap();
-    assert_eq!(&buf[0..4], b"HLJ1");
+    assert_eq!(hlfs::format::get_u32(&buf, 8), INCOMPAT_LOG);
+    assert_eq!(hlfs::format::get_u64(&buf, 120), 65); // хвост журнала
+    assert_eq!(hlfs::format::get_u64(&buf, 128), 1); // номер первой транзакции
+    // Кольцо чистое.
+    for lba in [64, 65, 66] {
+        dev.read_block(lba, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+    }
     // Таблица объектов: HLT1, записи отсортированы, слоты мини-голов.
     let sb = {
         let mut b2 = [0u8; BLK];
@@ -451,12 +455,13 @@ fn golden_bytes() {
         let oid = hlfs::format::get_u64(&buf, off);
         let lba = hlfs::format::get_u64(&buf, off + 8);
         if (2..=4).contains(&oid) {
-            assert_eq!(lba & 0xF, oid - 2); // слот мини-головы
+            assert_eq!(u64::from(buf[off + 21]), oid - 2 + 1); // слот мини-головы
         }
         if oid == OID_INDEX {
-            // Сеянное зеркало мало — полная голова (16-выровненная);
-            // пустое жило бы в слоте 3 блока HLP1.
-            assert_eq!(lba & 0xF, 0);
+            // Сеянное зеркало — полная голова: в поле слота 1 + 0; пустое
+            // жило бы в слоте 3 блока HLP1.
+            assert_eq!(buf[off + 21], 1);
+            assert_ne!(lba, hlfs::format::get_u64(&buf, 32 + 24 + 8), "не в блоке мини-голов");
         }
         if i > 0 {
             let prev = hlfs::format::get_u64(&buf, 32 + (i - 1) * 24);

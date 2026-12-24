@@ -133,6 +133,10 @@ impl Vfs for FakeVfs {
         self.server.umount(BRAND, target).map_err(VfsError::Fs)
     }
 
+    fn fsync(&mut self, handle: u64) -> Result<(), VfsError> {
+        self.server.fsync(BRAND, handle).map_err(VfsError::Fs)
+    }
+
     fn truncate(&mut self, handle: u64, len: u64) -> Result<(), VfsError> {
         self.server.truncate(BRAND, handle, len, NOW).map_err(VfsError::Fs)
     }
@@ -438,6 +442,18 @@ fn lseek_moves_the_shared_cursor() {
     p.close(fd).unwrap();
     // The console plane refuses ESPIPE.
     assert_eq!(p.lseek(1, 0, SEEK_SET).unwrap_err(), Errno::SPipe);
+}
+
+#[test]
+fn fsync_reaches_the_file_server_and_refuses_what_has_no_medium() {
+    let mut p = posix();
+    seed(&mut p, "/file", b"abcdef");
+    let reader = p.open("/file", O_RDONLY).unwrap();
+    p.fsync(reader).unwrap();
+    let dir = p.open("/", O_RDONLY).unwrap();
+    p.fsync(dir).unwrap();
+    assert_eq!(p.fsync(1), Err(Errno::InVal), "a terminal");
+    assert_eq!(p.fsync(77), Err(Errno::BadF));
 }
 
 #[test]

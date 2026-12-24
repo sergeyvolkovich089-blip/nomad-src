@@ -31,6 +31,16 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// Several consecutive blocks from `data` (a whole multiple of 4096
+    /// bytes), without a barrier. The same single round trip.
+    fn write_blocks(&mut self, lba: u64, data: &[u8]) -> HlfsResult<()> {
+        for (i, chunk) in data.chunks_exact(BLK).enumerate() {
+            let block: &[u8; BLK] = chunk.try_into().expect("exact chunk");
+            self.write_block(lba + i as u64, block, false)?;
+        }
+        Ok(())
+    }
+
     /// The most blocks one [`Self::read_blocks`] moves in one device
     /// round trip (the cache's readahead ceiling).
     fn max_transfer_blocks(&self) -> usize {
@@ -43,6 +53,21 @@ pub trait BlockDevice {
         }
         Ok(())
     }
+}
+
+/// Запись с тремя попытками (§8.6). Барьер не повторяют: после отказа
+/// `flush` неизвестно, что из записанного до него пропало.
+pub(crate) fn write_retry<D: BlockDevice>(dev: &mut D, lba: u64, data: &[u8]) -> HlfsResult<()> {
+    three_times(|| dev.write_blocks(lba, data))
+}
+
+/// То же для блока, который обязан быть на носителе к ответу (FUA).
+pub(crate) fn force_retry<D: BlockDevice>(dev: &mut D, lba: u64, block: &[u8; BLK]) -> HlfsResult<()> {
+    three_times(|| dev.write_block(lba, block, true))
+}
+
+fn three_times(mut write: impl FnMut() -> HlfsResult<()>) -> HlfsResult<()> {
+    write().or_else(|_| write()).or_else(|_| write())
 }
 
 /// Устройство в памяти: для хост-тестов ядра без ОС (НФТ-6, §10.1).

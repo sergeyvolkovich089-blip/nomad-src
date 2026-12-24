@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "hlfs"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "hlfs-tools"
@@ -1600,6 +1600,7 @@ dependencies = [
  "libnomad",
  "mimoza-fs",
  "mimoza-gio",
+ "mimoza-platabi",
  "mimoza-timerabi",
  "sha2",
  "talc",

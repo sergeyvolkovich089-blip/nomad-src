@@ -48,6 +48,7 @@ long posix_read(int fd, void *buf, size_t n);
 long posix_write(int fd, const void *buf, size_t n);
 long posix_lseek(int fd, long off, int whence);
 int posix_ftruncate(int fd, off_t size);
+int posix_fsync(int fd);
 int posix_dup(int fd);
 int posix_dup2(int fd, int to);
 int posix_unlink(const char *path);
@@ -358,6 +359,8 @@ off_t lseek(int fd, off_t off, int whence) { CHECK(posix_lseek(fd, off, whence))
 int unlink(const char *path) { CHECK(posix_unlink(path)); }
 ssize_t readlink(const char *path, char *buf, size_t size) { CHECK(posix_readlink(path, buf, size)); }
 int ftruncate(int fd, off_t size) { CHECK(posix_ftruncate(fd, size)); }
+int fsync(int fd) { CHECK(posix_fsync(fd)); }
+int fdatasync(int fd) { CHECK(posix_fsync(fd)); }
 int rmdir(const char *path) { CHECK(posix_rmdir(path)); }
 int symlink(const char *target, const char *path) { CHECK(posix_symlink(target, path)); }
 int link(const char *old, const char *new_path) { CHECK(posix_link(old, new_path)); }

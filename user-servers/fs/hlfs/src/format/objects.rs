@@ -1,6 +1,8 @@
 //! Таблица объектов: B+tree «OID → LBA головы» (§4.3). M0 — листовой
-//! уровень `HLT1` с цепочкой. Запись — 24 байта: младшие 4 бита LBA
-//! кодируют слот мини-головы в блоке HLP1.
+//! уровень `HLT1` с цепочкой. Запись — 24 байта; слот мини-головы в блоке
+//! HLP1 — отдельный байт (0.5). В записях 0.4 он жил в младших битах LBA,
+//! отчего головы стояли по одной на 16 блоков: такая запись читается, а
+//! при следующей правке пишется по-новому.
 
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
@@ -12,13 +14,17 @@ pub const OBJE_OFF_OID: usize = 0;
 pub const OBJE_OFF_LBA: usize = 8;
 pub const OBJE_OFF_GEN: usize = 16;
 pub const OBJE_OFF_KIND: usize = 20;
+/// 0 — запись 0.4 (слот в младших 4 битах LBA), иначе слот + 1.
+pub const OBJE_OFF_SLOT: usize = 21;
 
 /// Запись таблицы объектов.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjEntry {
     pub oid: u64,
-    /// LBA головы: `block | slot` (слот — для мини-голов).
+    /// Блок головы.
     pub lba: u64,
+    /// Слот мини-головы в блоке (у полной — 0).
+    pub slot: u8,
     pub gen: u32,
     /// 1 = FILE, 2 = DIR.
     pub kind: u8,
@@ -30,11 +36,12 @@ impl ObjEntry {
         put_u64(buf, OBJE_OFF_LBA, self.lba);
         put_u32(buf, OBJE_OFF_GEN, self.gen);
         buf[OBJE_OFF_KIND] = self.kind;
-        buf[21..24].fill(0);
+        buf[OBJE_OFF_SLOT] = self.slot + 1;
+        buf[22..24].fill(0);
     }
 
     pub fn parse(buf: &[u8]) -> HlfsResult<ObjEntry> {
-        if buf[21..24].iter().any(|&x| x != 0) {
+        if buf[22..24].iter().any(|&x| x != 0) {
             return Err(HlfsError::Corrupt("obj entry: reserved".into()));
         }
         let kind = buf[OBJE_OFF_KIND];
@@ -43,21 +50,21 @@ impl ObjEntry {
                 "obj entry: kind {kind}"
             )));
         }
+        let raw = get_u64(buf, OBJE_OFF_LBA);
+        let (lba, slot) = match buf[OBJE_OFF_SLOT] {
+            0 => (raw & !0xF, (raw & 0xF) as u8),
+            n => (raw, n - 1),
+        };
+        if slot as usize >= HLP1_SLOTS {
+            return Err(HlfsError::Corrupt(alloc::format!("obj entry: slot {slot}")));
+        }
         Ok(ObjEntry {
             oid: get_u64(buf, OBJE_OFF_OID),
-            lba: get_u64(buf, OBJE_OFF_LBA),
+            lba,
+            slot,
             gen: get_u32(buf, OBJE_OFF_GEN),
             kind,
         })
-    }
-
-    /// Блок головы (LBA выровнен), младшие 4 бита — слот.
-    pub fn head_block(&self) -> u64 {
-        self.lba & !0xFu64
-    }
-
-    pub fn slot(&self) -> u8 {
-        (self.lba & 0xF) as u8
     }
 }
 

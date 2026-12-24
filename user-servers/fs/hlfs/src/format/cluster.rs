@@ -150,6 +150,10 @@ impl Group {
     pub fn set_page_crc_in_buf(buf: &mut [u8; BLK], entry_count: usize, page_idx: u64, crc: u32) {
         let off = GRP_ENTRIES_OFF + entry_count * GRPE_LEN + page_idx as usize * 4;
         put_u32(buf, off, crc);
+    }
+
+    /// Запечатать заголовок, когда CRC всех страниц на месте.
+    pub fn seal(buf: &mut [u8; BLK]) {
         seal_crc(buf);
     }
 

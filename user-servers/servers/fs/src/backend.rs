@@ -385,13 +385,26 @@ pub trait FsBackend {
 
     /// The durability fence (FSYNC, plan #1 2026-11-15): flush the
     /// backing's dirty state to its media — the disk backing's
-    /// checkpoint, `Ok(())` for the backings whose durability is
+    /// journal commit, `Ok(())` for the backings whose durability is
     /// structural (RamFs is RAM — always durable; ConstFs is
     /// immutable — always durable; exactly the old no-op contract,
     /// now an honest implementation of it). A poisoned disk backing
     /// answers `Io`.
     fn flush(&mut self) -> Result<(), FsError> {
         Ok(())
+    }
+
+    /// The fence of an unmount: [`Self::flush`], and the volume is left
+    /// clean.
+    fn unmount(&mut self) -> Result<(), FsError> {
+        self.flush()
+    }
+
+    /// Changes that no fence covers yet: a number that moves with every
+    /// one of them. The server owes such a backing a [`Self::flush`]
+    /// within five seconds of the first (`crate::lanes::Watched`).
+    fn unsynced(&self) -> Option<u64> {
+        None
     }
 
     /// Групповая фиксация (план #4, 2026-11-15): `begin` — операции

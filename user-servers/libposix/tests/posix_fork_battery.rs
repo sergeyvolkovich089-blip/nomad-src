@@ -866,6 +866,7 @@ fn a_memfd_rides_the_childs_map_and_counts_its_reference() {
     let fd = w.state.memfd_create(0).unwrap();
     let hidden = w.state.memfd_create(1).unwrap();
     w.state.ftruncate(fd, 5000).unwrap();
+    w.state.fsync(fd).unwrap();
     let mut st = mimoza_libposix::stat::Stat::from_synth(0, 0, 0, 0);
     w.state.fstat(fd, &mut st).unwrap();
     assert_eq!((st.st_size, st.st_mode & 0o170000), (5000, 0o100000));

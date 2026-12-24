@@ -7,6 +7,7 @@ pub mod cluster;
 pub mod dir;
 pub mod head;
 pub mod journal;
+pub mod log;
 pub mod objects;
 pub mod superblock;
 

@@ -22,7 +22,12 @@ pub const SB_OFF_OID_NEXT: usize = 96;
 pub const SB_OFF_CLUSTER_CAP: usize = 104;
 pub const SB_OFF_AG_COUNT: usize = 108;
 pub const SB_OFF_SB_C_LBA: usize = 112;
-pub const SB_RSV_BEGIN: usize = 120;
+/// Хвост журнала-лога: блок, номер и CRC предыдущего заголовка (0.5; у
+/// тома без [`INCOMPAT_LOG`] — нули).
+pub const SB_OFF_LOG_TAIL: usize = 120;
+pub const SB_OFF_LOG_TXN: usize = 128;
+pub const SB_OFF_LOG_PREV: usize = 136;
+pub const SB_RSV_BEGIN: usize = 140;
 
 #[derive(Debug, Clone)]
 pub struct Superblock {
@@ -43,6 +48,10 @@ pub struct Superblock {
     pub cluster_cap: u32,
     pub ag_count: u32,
     pub sb_c_lba: u64,
+    /// Первая транзакция журнала, что ещё не вся на своих местах.
+    pub log_tail: u64,
+    pub log_txn: u64,
+    pub log_prev: u32,
 }
 
 impl Default for Superblock {
@@ -65,6 +74,9 @@ impl Default for Superblock {
             cluster_cap: CLUSTER_CAP_DEFAULT,
             ag_count: 1,
             sb_c_lba: 0,
+            log_tail: 0,
+            log_txn: 0,
+            log_prev: 0,
         }
     }
 }
@@ -93,6 +105,9 @@ impl Superblock {
         put_u32(buf, SB_OFF_CLUSTER_CAP, self.cluster_cap);
         put_u32(buf, SB_OFF_AG_COUNT, self.ag_count);
         put_u64(buf, SB_OFF_SB_C_LBA, self.sb_c_lba);
+        put_u64(buf, SB_OFF_LOG_TAIL, self.log_tail);
+        put_u64(buf, SB_OFF_LOG_TXN, self.log_txn);
+        put_u32(buf, SB_OFF_LOG_PREV, self.log_prev);
         seal_crc(buf);
     }
 
@@ -137,6 +152,9 @@ impl Superblock {
             cluster_cap: get_u32(buf, SB_OFF_CLUSTER_CAP),
             ag_count: get_u32(buf, SB_OFF_AG_COUNT),
             sb_c_lba: get_u64(buf, SB_OFF_SB_C_LBA),
+            log_tail: get_u64(buf, SB_OFF_LOG_TAIL),
+            log_txn: get_u64(buf, SB_OFF_LOG_TXN),
+            log_prev: get_u32(buf, SB_OFF_LOG_PREV),
         };
         sb.validate()?;
         Ok(sb)
@@ -184,6 +202,12 @@ impl Superblock {
         if self.sb_c_lba != self.vol_blocks / 2 {
             return Err(HlfsError::Corrupt("superblock: sb_c_lba".into()));
         }
+        let log_ok = self.log_txn != 0
+            && self.log_tail > self.journal_off
+            && self.log_tail < self.journal_off + self.journal_len;
+        if self.incompat & INCOMPAT_LOG != 0 && !log_ok {
+            return Err(HlfsError::Corrupt("superblock: log tail".into()));
+        }
         Ok(())
     }
 
@@ -193,46 +217,18 @@ impl Superblock {
     }
 }
 
-/// Суперблок журнала `HLJ1` (§4.9). Поколение — поколение суперблока
-/// тома на момент сброса журнала; `head == tail` — журнал пуст.
-/// M0-образы имеют head=tail=0: воспринимается как «пусто, легаси» и
-/// нормализуется при первом коммите M2.
+/// Суперблок журнала 0.4 `HLJ1`: только чтение ([`crate::legacy`]).
+/// `head == tail == 0` — журнал с начала кольца.
 pub mod journal_sb {
     use super::*;
 
     pub struct JournalSb {
-        pub generation: u32,
-        pub state: u32,
-        pub head: u64,
         pub tail: u64,
         /// Номер следующей транзакции (монотонный, §4.9).
         pub txn_next: u64,
     }
 
     impl JournalSb {
-        pub fn empty(generation: u32) -> Self {
-            JournalSb {
-                generation,
-                state: JOURNAL_EMPTY,
-                head: 0,
-                tail: 0,
-                txn_next: 1,
-            }
-        }
-
-        pub fn pack_into(&self, buf: &mut [u8; BLK]) {
-            buf.fill(0);
-            put_u32(buf, 0, MAGIC_HLJ1);
-            put_u16(buf, 4, FMT);
-            put_u16(buf, 6, KIND_SUPER);
-            put_u32(buf, 8, self.generation);
-            put_u32(buf, 12, self.state);
-            put_u64(buf, 16, self.head);
-            put_u64(buf, 24, self.tail);
-            put_u64(buf, 32, self.txn_next);
-            seal_crc(buf);
-        }
-
         pub fn parse(buf: &[u8; BLK]) -> HlfsResult<JournalSb> {
             if get_u32(buf, 0) != MAGIC_HLJ1 {
                 return Err(HlfsError::Corrupt("journal sb: bad magic".into()));
@@ -249,9 +245,6 @@ pub mod journal_sb {
                 return Err(HlfsError::Corrupt("journal sb: state".into()));
             }
             Ok(JournalSb {
-                generation: get_u32(buf, 8),
-                state,
-                head: get_u64(buf, 16),
                 tail: get_u64(buf, 24),
                 txn_next: get_u64(buf, 32),
             })

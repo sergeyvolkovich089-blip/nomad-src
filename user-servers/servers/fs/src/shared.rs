@@ -105,6 +105,12 @@ impl FsBackend for SharedBackend {
     fn flush(&mut self) -> Result<(), FsError> {
         self.0.lock().flush()
     }
+    fn unmount(&mut self) -> Result<(), FsError> {
+        self.0.lock().unmount()
+    }
+    fn unsynced(&self) -> Option<u64> {
+        self.0.lock().unsynced()
+    }
     fn group_begin(&mut self) -> Result<bool, FsError> {
         self.0.lock().group_begin()
     }

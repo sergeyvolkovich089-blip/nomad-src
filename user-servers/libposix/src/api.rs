@@ -1235,6 +1235,19 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         Ok(())
     }
 
+    /// `fsync(2)`: files and directories of srv-fs; a memfd is memory and
+    /// has nothing to wait for; the rest cannot (`EINVAL`, as on Linux).
+    /// Closing a file is not a fence: without this call the last seconds
+    /// before a power cut may be lost.
+    pub fn fsync(&mut self, fd: i32) -> Result<(), Errno> {
+        let d = self.table.get(fd as usize)?;
+        if d.ops.memfd().is_some() {
+            return Ok(());
+        }
+        let handle = d.ops.fs_handle().ok_or(Errno::InVal)?;
+        self.vfs.fsync(handle).map_err(|e| e.errno())
+    }
+
     // -- dup ------------------------------------------------------------
 
     /// `dup(2)`: the lowest free descriptor sharing the row (the

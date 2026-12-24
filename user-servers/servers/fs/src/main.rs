@@ -228,6 +228,8 @@ struct Birthrights {
     pool: u64,
     /// The service channel (`ROLE_DOORBELL`).
     doorbell: u64,
+    /// The root's lane (`ROLE_PARENT`).
+    supervisor: Option<u64>,
     session_mint: Option<u64>,
     /// Mint authority over the own doorbell (`ROLE_DOOR_MINT`): the
     /// media workers' completion word to self. `None`: no workers.
@@ -277,7 +279,8 @@ fn parse_tranche(tranche_va: usize) -> Option<Birthrights> {
         .collect();
     let session_mint = tranche.first(nomad::tranche::ROLE_FS_SESSION_MINT).map(|entry| entry.handle);
     let door_mint = tranche.first(nomad::tranche::ROLE_DOOR_MINT).map(|entry| entry.handle);
-    Some(Birthrights { as_cap, pool, doorbell, session_mint, door_mint, timer_ep, disks, config, modules })
+    let supervisor = tranche.first(nomad::tranche::ROLE_PARENT).map(|entry| entry.handle);
+    Some(Birthrights { supervisor, as_cap, pool, doorbell, session_mint, door_mint, timer_ep, disks, config, modules })
 }
 
 /// The heap's bootstrap: the tranche's self-AS and pool alone, **no
@@ -386,6 +389,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let (pool, as_cap) = (br.pool, br.as_cap);
     server.set_media_connector(move |ep, slot| connect_disk(ep, pool, as_cap, slot));
     server.set_timer(br.timer_ep);
+    server.set_supervisor(br.supervisor.map(nomad::caps::handle_of));
     // The media data plane off this thread (srv_fs::lanes). Without
     // the workers every byte still moves here: slower, not broken.
     match workers::start(br.as_cap, br.door_mint) {
@@ -420,11 +424,33 @@ fn connect_disk(ep: u64, pool: u64, as_cap: u64, slot: usize) -> Result<Device, 
     })?;
     let mut disk = GioDevice::new(channel).map_err(|_| fs::FS_E_IO)?;
     disk.channel_mut().retain_doorbell(doorbell);
-    Ok(Device { read_only: disk.media_ro(), disk: Box::new(GioSectors(disk)) })
+    Ok(Device { read_only: disk.media_ro(), disk: Box::new(GioSectors { disk, failed: false }) })
 }
 
 /// A GIO disk addressed in its own sectors (partitions and FAT need them).
-struct GioSectors(GioDevice<RealGio>);
+struct GioSectors {
+    disk: GioDevice<RealGio>,
+    /// The first failure was reported: the ones after it follow from it.
+    failed: bool,
+}
+
+impl GioSectors {
+    fn run<T>(
+        &mut self,
+        what: &str,
+        work: impl FnOnce(&mut GioDevice<RealGio>) -> hlfs::err::HlfsResult<T>,
+    ) -> Result<T, DiskError> {
+        let start = nomad::time::time_now().ok();
+        work(&mut self.disk).map_err(|error| {
+            if !core::mem::replace(&mut self.failed, true) {
+                let ticks = nomad::time::time_now().ok().zip(start).map_or(0, |(now, start)| now.saturating_sub(start));
+                let ms = nomad::time::time_freq().ok().and_then(|freq| ticks.checked_div(freq / 1000)).unwrap_or(0);
+                nomad::log::log(format!("fs: a disk {what} failed after {ms} ms: {error}").as_bytes());
+            }
+            disk_error(error)
+        })
+    }
+}
 
 // SAFETY: the device (its session ring, its frame window) is used by
 // one thread at a time: the medium's `SharedDisk` lock is the only road
@@ -434,14 +460,18 @@ unsafe impl Send for GioSectors {}
 /// The media workers (srv_fs::lanes): threads in this space, each on its
 /// own stack, one queue each. A job comes in with a `SLEEP_WAKE`; its
 /// `Done` goes out through `DONE` with an `IRQ` word on the server's own
-/// doorbell, so the loop wakes and sends the deferred reply.
+/// doorbell, so the loop wakes and sends the deferred reply. Between jobs a
+/// worker keeps its volumes durable (`Watched`); with nothing owed it
+/// sleeps until it is woken.
 mod workers {
     use alloc::boxed::Box;
     use alloc::collections::VecDeque;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use nomad::cap::{CapHandle, CapKind, Rights};
     use nomad::SysResult;
-    use srv_fs::lanes::{Done, Job, Lanes};
+    use srv_fs::lanes::{Done, Job, Lanes, Watched};
+    use srv_fs::shared::BackendCell;
     use srv_fs::sync::Lock;
 
     /// Workers: media take lane `slot % LANES` (two sticks in parallel;
@@ -463,6 +493,10 @@ mod workers {
     static DONE: Lock<VecDeque<Done>> = Lock::new(VecDeque::new());
     static WAKE: [AtomicUsize; LANES] = [const { AtomicUsize::new(0) }; LANES];
     static SENDER: AtomicUsize = AtomicUsize::new(0);
+    static VOLUMES: [Lock<Vec<Watched>>; LANES] = [const { Lock::new(Vec::new()) }; LANES];
+    /// The worker sleeps with a deadline, or looks at its volumes before it
+    /// sleeps without one: no wake is needed.
+    static LOOKING: [AtomicBool; LANES] = [const { AtomicBool::new(false) }; LANES];
 
     struct RealLanes;
 
@@ -484,6 +518,55 @@ mod workers {
         fn take(&mut self) -> Option<Done> {
             DONE.lock().pop_front()
         }
+
+        fn watch(&mut self, volumes: &[(usize, BackendCell)]) {
+            watch(volumes, LANES);
+        }
+
+        fn unsynced(&mut self, lane: usize) {
+            let lane = lane % LANES;
+            if !LOOKING[lane].load(Ordering::SeqCst) {
+                let _ = nomad::sleep::sleep_wake(CapHandle(WAKE[lane].load(Ordering::Relaxed)), CapKind::Owned, 1);
+            }
+        }
+    }
+
+    /// Hands each of the first `lanes` workers its volumes; one it already
+    /// has keeps its deadline.
+    fn watch(volumes: &[(usize, BackendCell)], lanes: usize) {
+        for (lane, list) in VOLUMES.iter().enumerate().take(lanes) {
+            let mut list = list.lock();
+            let mut old = core::mem::take(&mut *list);
+            for (_, cell) in volumes.iter().filter(|(slot, _)| slot % LANES % lanes == lane) {
+                let known = old.iter().position(|w| w.is(cell)).map(|i| old.swap_remove(i));
+                list.push(known.unwrap_or_else(|| Watched::new(cell.clone())));
+            }
+        }
+    }
+
+    /// The lane's volumes, one look: when to look again.
+    fn look(lane: usize) -> Option<u64> {
+        let now = now_ms();
+        let mut next: Option<u64> = None;
+        for volume in VOLUMES[lane].lock().iter_mut() {
+            let (look, refusal) = volume.turn(now);
+            if let Some(error) = refusal {
+                nomad::log::log(alloc::format!("fs: a volume does not take its writes ({})", error.status()).as_bytes());
+            }
+            next = next.into_iter().chain(look).min();
+        }
+        next
+    }
+
+    fn now_ms() -> Option<u64> {
+        let (ticks, freq) = (nomad::time::time_now().ok()?, nomad::time::time_freq().ok()?);
+        (ticks as u128 * 1000).checked_div(freq as u128).map(|ms| ms as u64)
+    }
+
+    /// `ms` of [`now_ms`]'s scale in the kernel's ticks.
+    fn ticks(ms: u64) -> Option<usize> {
+        let freq = nomad::time::time_freq().ok()?;
+        usize::try_from((u128::from(ms) * freq as u128).div_ceil(1000)).ok()
     }
 
     extern "C" fn worker_main(lane: u64) -> ! {
@@ -500,9 +583,19 @@ mod workers {
                     // A full doorbell is fine: the loop drains every
                     // completion after any word it serves.
                     let _ = nomad::server::irq_notify(sender, WORKER_LINE);
+                    // Under a steady stream of jobs the deadline still holds.
+                    look(lane);
                 }
                 None => {
-                    let _ = nomad::sleep::sleep_wait(wake, CapKind::Owned);
+                    // The flag goes down before the look: a change after
+                    // the look finds it down and wakes, one before is seen.
+                    LOOKING[lane].store(false, Ordering::SeqCst);
+                    let until = look(lane).and_then(ticks);
+                    LOOKING[lane].store(until.is_some(), Ordering::SeqCst);
+                    let _ = match until {
+                        Some(until) => nomad::sleep::sleep_wait_until(wake, CapKind::Owned, until),
+                        None => nomad::sleep::sleep_wait(wake, CapKind::Owned),
+                    };
                 }
             }
         }
@@ -565,8 +658,16 @@ mod workers {
 
     impl Lanes for Partial {
         fn submit(&mut self, mut job: Job) -> Result<(), Job> {
-            job.lane %= self.lanes;
+            job.lane = job.lane % LANES % self.lanes;
             self.inner.submit(job)
+        }
+
+        fn watch(&mut self, volumes: &[(usize, BackendCell)]) {
+            watch(volumes, self.lanes);
+        }
+
+        fn unsynced(&mut self, lane: usize) {
+            self.inner.unsynced(lane % LANES % self.lanes);
         }
 
         fn take(&mut self) -> Option<Done> {
@@ -577,27 +678,27 @@ mod workers {
 
 impl Sectors for GioSectors {
     fn sector_size(&self) -> u32 {
-        self.0.info().block_size as u32
+        self.disk.info().block_size as u32
     }
 
     fn sectors(&self) -> u64 {
-        self.0.info().lba_count
+        self.disk.info().lba_count
     }
 
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        self.0.read_sectors(lba, buf).map_err(disk_error)
+        self.run("read", |disk| disk.read_sectors(lba, buf))
     }
 
     fn write(&mut self, lba: u64, data: &[u8], fua: bool) -> Result<(), DiskError> {
-        self.0.write_sectors(lba, data, fua).map_err(disk_error)
+        self.run("write", |disk| disk.write_sectors(lba, data, fua))
     }
 
     fn flush(&mut self) -> Result<(), DiskError> {
-        hlfs::block::BlockDevice::flush(&mut self.0).map_err(disk_error)
+        self.run("flush", hlfs::block::BlockDevice::flush)
     }
 
     fn max_transfer(&self) -> usize {
-        hlfs::block::BlockDevice::max_transfer_blocks(&self.0) * 4096
+        hlfs::block::BlockDevice::max_transfer_blocks(&self.disk) * 4096
     }
 }
 

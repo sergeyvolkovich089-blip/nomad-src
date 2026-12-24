@@ -1,0 +1,209 @@
+//! What a workload costs the medium (НФТ-7, НФТ-9): blocks written, by
+//! destination, and barriers. The calls are the ones srv-fs makes: a file's
+//! last close is `settle`, FSYNC is `sync`.
+//!
+//! The table: `cargo test --release -p hlfs --test write_cost -- --nocapture`.
+
+use hlfs::block::{BlockDevice, MemDevice};
+use hlfs::consts::*;
+use hlfs::err::HlfsResult;
+use hlfs::fsck::fsck_level2;
+use hlfs::mkfs::{mkfs, MkfsOpts};
+use hlfs::volume::Volume;
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Cost {
+    /// Device round trips: one per write call.
+    calls: u64,
+    ring: u64,
+    home: u64,
+    data: u64,
+    flushes: u64,
+    fua: u64,
+}
+
+impl Cost {
+    fn blocks(&self) -> u64 {
+        self.ring + self.home + self.data
+    }
+}
+
+struct Meter {
+    inner: MemDevice,
+    journal: core::ops::Range<u64>,
+    cost: Cost,
+}
+
+impl BlockDevice for Meter {
+    fn nblocks(&self) -> u64 {
+        self.inner.nblocks()
+    }
+    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLK]) -> HlfsResult<()> {
+        self.inner.read_block(lba, buf)
+    }
+    fn write_block(&mut self, lba: u64, buf: &[u8; BLK], fua: bool) -> HlfsResult<()> {
+        let magic = u32::from_le_bytes(buf[..4].try_into().unwrap());
+        let meta = [MAGIC_HLFS, MAGIC_HLH1, MAGIC_HLP1, MAGIC_HLD1, MAGIC_HLT1, MAGIC_HLA1, MAGIC_HLAL, MAGIC_HLAS, MAGIC_HLX1];
+        if self.journal.contains(&lba) {
+            self.cost.ring += 1;
+        } else if meta.contains(&magic) {
+            self.cost.home += 1;
+        } else {
+            self.cost.data += 1;
+        }
+        self.cost.fua += u64::from(fua);
+        self.cost.calls += 1;
+        self.inner.write_block(lba, buf, fua)
+    }
+    fn flush(&mut self) -> HlfsResult<()> {
+        self.cost.flushes += 1;
+        self.inner.flush()
+    }
+}
+
+const BLOCKS: u64 = 1 << 18; // 1 GiB
+
+struct Bench {
+    vol: Volume<Meter>,
+    clock: u64,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let mut dev = MemDevice::new(BLOCKS);
+        let opts = MkfsOpts { vol_blocks: BLOCKS, journal_len_blocks: 0, ag_size_blocks: 0, cluster_cap: 0, uuid: [7; 16], time_ns: 1, embed: vec![] };
+        mkfs(&mut dev, &opts).unwrap();
+        let vol = Volume::mount(Meter { inner: dev, journal: 0..0, cost: Cost::default() }).unwrap();
+        let mut b = Self { vol, clock: 1_000_000_000 };
+        b.vol.dev.journal = b.vol.sb.journal_off..b.vol.sb.journal_off + b.vol.sb.journal_len;
+        b
+    }
+
+    /// 1 ms per operation: the 5 s deadlines act as they would at 1000 ops/s.
+    fn tick(&mut self) {
+        self.clock += 1_000_000;
+        self.vol.set_time(self.clock);
+    }
+
+    fn close(&mut self, oid: u64) {
+        self.vol.settle(oid).unwrap();
+    }
+
+    fn file(&mut self, name: &str, bytes: &[u8]) -> u64 {
+        self.tick();
+        let oid = self.vol.create_in(OID_ROOT, name.as_bytes(), KIND_FILE, &[]).unwrap();
+        if !bytes.is_empty() {
+            self.vol.write(oid, 0, bytes).unwrap();
+        }
+        self.close(oid);
+        oid
+    }
+
+    fn measure(&mut self, ops: u64, f: impl FnOnce(&mut Self)) -> (Cost, u64, std::time::Duration) {
+        self.vol.commit().unwrap();
+        self.vol.dev.cost = Cost::default();
+        let at = std::time::Instant::now();
+        f(self);
+        self.vol.commit().unwrap();
+        (self.vol.dev.cost, ops, at.elapsed())
+    }
+}
+
+/// Prints a row and holds it to a limit: blocks and barriers per operation.
+/// The limits are for any number of files: what an operation costs must not
+/// grow with the volume.
+fn row(name: &str, (c, ops, t): (Cost, u64, std::time::Duration), blocks: f64, barriers: f64) {
+    let per = |v: u64| v as f64 / ops as f64;
+    println!(
+        "{name:<36} {:>9.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>9.1}",
+        per(c.blocks()), per(c.ring), per(c.home), per(c.data), per(c.calls), per(c.flushes + c.fua), t.as_micros() as f64 / ops as f64
+    );
+    assert!(per(c.blocks()) <= blocks, "{name}: {} blocks, limit {blocks}", per(c.blocks()));
+    let waits = per(c.flushes + c.fua);
+    assert!(waits <= barriers, "{name}: {waits} barriers, limit {barriers}");
+}
+
+#[test]
+fn an_operation_costs_what_it_changes() {
+    println!("{:<36} {:>9} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9}", "per operation", "blocks", "ring", "home", "data", "calls", "barrier", "us");
+    for objects in [10u32, 1000, 5000] {
+        println!("-- {objects} files on the volume");
+        let mut b = Bench::new();
+        // Several directories, as a real tree has.
+        let mut dirs = Vec::new();
+        for d in 0..objects.div_ceil(100) {
+            b.tick();
+            dirs.push(b.vol.create_in(OID_ROOT, format!("d{d}").as_bytes(), KIND_DIR, &[]).unwrap());
+        }
+        b.vol.group_begin().unwrap();
+        for i in 0..objects {
+            b.vol.create_in(dirs[i as usize / 100], format!("f{i}").as_bytes(), KIND_FILE, b"seed text").unwrap();
+            if i % 5 == 4 {
+                b.vol.group_commit().unwrap();
+                b.vol.commit().unwrap();
+                b.vol.group_begin().unwrap();
+            }
+        }
+        b.vol.group_commit().unwrap();
+        b.vol.commit().unwrap();
+
+        let n = 200u64;
+        let r = b.measure(n, |b| for i in 0..n { b.file(&format!("e{i}"), &[]); });
+        row("create an empty file, close", r, 3.0, 0.1);
+        let r = b.measure(n, |b| for i in 0..n { b.file(&format!("s{i}"), &[b'a' + (i % 26) as u8; 2000]); });
+        row("create a 2000-byte file, close", r, 3.0, 0.1);
+        let r = b.measure(n, |b| for i in 0..n { b.file(&format!("m{i}"), &vec![i as u8; 16 << 10]); });
+        row("create a 16 KiB file, close", r, 8.0, 0.1);
+
+        let cfg = b.file("cfg", &[1; 1500]);
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            b.vol.write(cfg, 0, &[i as u8; 1500]).unwrap();
+            b.vol.sync().unwrap();
+        });
+        row("rewrite 1500 bytes, fsync", r, 3.0, 1.2);
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            b.vol.write(cfg, 0, &[i as u8; 1500]).unwrap();
+        });
+        row("rewrite 1500 bytes, no fsync", r, 0.6, 0.1);
+
+        let big = b.file("big", &vec![5u8; 32 << 20]);
+        let mut x = 88172645463325252u64;
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            b.vol.write(big, x % (8 << 10) * 4096, &[i as u8; 4096]).unwrap();
+        });
+        // The extent around the rewritten cluster is copied whole.
+        row("4 KiB at random in a 32 MiB file", r, 180.0, 0.1);
+
+        let log = b.file("log", &[]);
+        let r = b.measure(1024, |b| for i in 0..1024u64 {
+            b.tick();
+            b.vol.write(log, i * 4096, &[i as u8; 4096]).unwrap();
+        });
+        row("append 4 KiB (1024 times)", r, 1.2, 0.1);
+        let logs = b.file("logs", &[]);
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            b.vol.write(logs, i * 100, &[b'x'; 100]).unwrap();
+            b.vol.sync().unwrap();
+        });
+        row("append 100 bytes, fsync", r, 7.0, 2.1);
+
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            b.vol.rename_in(OID_ROOT, format!("e{i}").as_bytes(), OID_ROOT, format!("r{i}").as_bytes()).unwrap();
+        });
+        row("rename", r, 3.0, 0.1);
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            b.vol.remove_in(OID_ROOT, format!("m{i}").as_bytes()).unwrap();
+        });
+        row("remove a 16 KiB file", r, 0.6, 0.1);
+
+        let rep = fsck_level2(b.vol.into_device().inner);
+        assert!(rep.healthy(), "{}", rep.summary());
+    }
+}

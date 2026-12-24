@@ -1,11 +1,11 @@
 # HLFS → srv-fs: план интеграции (M1)
 
-Статус: hlfs 0.4.0 перенесена в воркспейс userspace (`fs/hlfs` — ядро,
-`tools/hlfs-tools` — CLI; спека — `HLFS-spec-0.2.md` §0.4, состояние кода —
+Статус: hlfs 0.5.0 перенесена в воркспейс userspace (`fs/hlfs` — ядро,
+`tools/hlfs-tools` — CLI; спека — `HLFS-spec-0.2.md`, состояние кода —
 M0+M2 + термовый индекс и truncate (2026-12-13): WAL, аллокатор AG,
 write-путь create/write/remove/rename/truncate/commit с COW, fsck L0/L2,
 термовый индекс §13 (поиск по имени и содержимому, зеркало OID 5),
-CrashDevice). HLC1-кластеры с TLV и версии `;N` — ещё не реализованы
+журнал-лог §4.9 (0.5, 2026-12-23), стенд обрыва `tests/crash.rs`). HLC1-кластеры с TLV и версии `;N` — ещё не реализованы
 (честные `Unsupported`). Дата: 2026-12-13.
 
 ## 1. Три шва (spec §3.1 → существующий код)
@@ -42,6 +42,9 @@ x86_64-unknown-none ядро собирается как no_std).
 | `truncate(node, size)` | `Volume::truncate` (0.4, §5) | усечение/рост одной транзакцией; граничный кластер — COW, рост — дырой |
 | `rename` | `Volume::rename_in` | одна транзакция, gen переносимого не растёт |
 | `search(query, names_only, limit)` | `Volume::search` (0.4, §13) | пути от корня тома; ядро srv-fs срезает до поддерева поиска |
+| `flush` (FSYNC) | `Volume::sync` | одна транзакция журнала (§4.9) |
+| `unmount` | `Volume::commit` | checkpoint и CLEAN: извлечение носителя, выключение |
+| `unsynced` | `Volume::unsynced` | без новых операций время в томе не идёт: срок НФТ-3 держит рабочий поток srv-fs (`lanes::Watched`) |
 | `statvfs()` | `Volume::df()` | `DfStat` → `StatVfs` |
 | время | `set_time()` | now_ms → нс от якоря 1601 (+11644473600000 мс сдвиг, ×10⁶) |
 

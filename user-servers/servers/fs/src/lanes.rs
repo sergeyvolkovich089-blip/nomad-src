@@ -130,6 +130,70 @@ impl Job {
     }
 }
 
+/// A changed volume is flushed once nothing changed for this long…
+const QUIET_MS: u64 = 1000;
+/// …and at the latest this long after the worker saw the first change. It
+/// may see it a [`QUIET_MS`] late, asleep over another volume. НФТ-3 gives
+/// five seconds: the rest is for the flush itself.
+const OVERDUE_MS: u64 = 3000;
+
+/// A volume whose changes a worker makes durable: a program that wants more
+/// asks for FSYNC, the others lose the last seconds at most.
+pub struct Watched {
+    cell: BackendCell,
+    owed: Option<Owed>,
+    /// The refusal was reported; the next one is the same story.
+    refused: bool,
+}
+
+struct Owed {
+    since: u64,
+    mark: u64,
+    look: u64,
+}
+
+impl Watched {
+    pub fn new(cell: BackendCell) -> Self {
+        Self { cell, owed: None, refused: false }
+    }
+
+    pub fn is(&self, cell: &BackendCell) -> bool {
+        alloc::sync::Arc::ptr_eq(&self.cell, cell)
+    }
+
+    /// Looks at the volume and flushes it if its time has come. Answers
+    /// when to look again (`None`: it owes nothing) and a refusal nobody
+    /// has heard of. Without a clock (`now_ms`: `None`) every change is due.
+    pub fn turn(&mut self, now_ms: Option<u64>) -> (Option<u64>, Option<crate::backend::FsError>) {
+        let now = now_ms.unwrap_or(0);
+        if let Some(owed) = self.owed.as_ref().filter(|owed| now_ms.is_some() && now < owed.look) {
+            return (Some(owed.look), None);
+        }
+        let mut engine = self.cell.lock();
+        let Some(mark) = engine.unsynced() else {
+            self.owed = None;
+            return (None, None);
+        };
+        let since = self.owed.as_ref().map_or(now, |owed| owed.since);
+        let quiet = self.owed.as_ref().is_some_and(|owed| owed.mark == mark);
+        let mut news = None;
+        if quiet || now.saturating_sub(since) >= OVERDUE_MS || now_ms.is_none() {
+            let result = engine.flush();
+            if result.is_ok() {
+                (self.owed, self.refused) = (None, false);
+                return (None, None);
+            }
+            news = result.err().filter(|_| !core::mem::replace(&mut self.refused, true));
+            // Still owed (a full volume may find room) or given up (a dead
+            // one): `unsynced` tells next time.
+        }
+        let since = if news.is_some() || self.refused { now } else { since };
+        let look = (now + QUIET_MS).min(since + OVERDUE_MS);
+        self.owed = Some(Owed { since, mark, look });
+        (Some(look), news)
+    }
+}
+
 /// The workers, as the front sees them.
 pub trait Lanes {
     /// Queues `job` on its lane; `Err` hands it back (a full queue: the
@@ -137,6 +201,11 @@ pub trait Lanes {
     fn submit(&mut self, job: Job) -> Result<(), Job>;
     /// A finished job, if any.
     fn take(&mut self) -> Option<Done>;
+    /// The mounted volumes with their lanes, after any change of them: each
+    /// lane keeps its own ones durable ([`Watched`]).
+    fn watch(&mut self, _volumes: &[(usize, BackendCell)]) {}
+    /// The front changed a volume of `lane`: its worker may be asleep.
+    fn unsynced(&mut self, _lane: usize) {}
     /// Waits a moment for a job to finish (the front draining a lane).
     fn wait(&mut self) {
         crate::sync::relax();
@@ -154,6 +223,8 @@ struct QueueInner {
     jobs: alloc::collections::VecDeque<Job>,
     done: alloc::collections::VecDeque<Done>,
     refuse: bool,
+    volumes: alloc::vec::Vec<Watched>,
+    woken: usize,
 }
 
 impl QueueLanes {
@@ -171,6 +242,16 @@ impl QueueLanes {
 
     pub fn queued(&self) -> usize {
         self.inner.borrow().jobs.len()
+    }
+
+    /// How many times the front told of a changed volume.
+    pub fn woken(&self) -> usize {
+        self.inner.borrow().woken
+    }
+
+    /// One look of the worker at its volumes: when the next is due.
+    pub fn look(&self, now_ms: u64) -> Option<u64> {
+        self.inner.borrow_mut().volumes.iter_mut().filter_map(|v| v.turn(Some(now_ms)).0).min()
     }
 
     /// Refuse submissions from now on (a full queue).
@@ -197,6 +278,14 @@ impl Lanes for QueueLanes {
         self.inner.borrow_mut().done.pop_front()
     }
 
+    fn watch(&mut self, volumes: &[(usize, BackendCell)]) {
+        self.inner.borrow_mut().volumes = volumes.iter().map(|(_, cell)| Watched::new(cell.clone())).collect();
+    }
+
+    fn unsynced(&mut self, _lane: usize) {
+        self.inner.borrow_mut().woken += 1;
+    }
+
     fn wait(&mut self) {
         self.run_all();
     }
@@ -205,7 +294,112 @@ impl Lanes for QueueLanes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::Kind;
+    use crate::backend::{FsBackend, FsError, Kind, NodeStat};
+    use alloc::string::String;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    /// A backend that only owes: `mark` (0 — nothing), `flushes`, `refuse`.
+    #[derive(Default)]
+    struct Debts {
+        mark: AtomicU64,
+        flushes: AtomicU64,
+        refuse: AtomicU64,
+    }
+
+    impl FsBackend for Arc<Debts> {
+        fn root(&self) -> NodeId {
+            0
+        }
+        fn lookup(&self, _: NodeId, _: &str) -> Result<NodeId, FsError> {
+            Err(FsError::NoFile)
+        }
+        fn stat(&self, _: NodeId) -> Option<NodeStat> {
+            None
+        }
+        fn readdir(&self, _: NodeId) -> Result<Vec<(String, NodeStat)>, FsError> {
+            Err(FsError::NoFile)
+        }
+        fn read(&self, _: NodeId, _: u64, _: &mut [u8]) -> Result<u32, FsError> {
+            Err(FsError::NoFile)
+        }
+        fn write(&mut self, _: NodeId, _: u64, _: &[u8], _: u64) -> Result<u32, FsError> {
+            Err(FsError::NoFile)
+        }
+        fn create(&mut self, _: NodeId, _: &str, _: Kind, _: &str, _: u64) -> Result<NodeId, FsError> {
+            Err(FsError::NoFile)
+        }
+        fn remove(&mut self, _: NodeId, _: &str, _: u64) -> Result<NodeId, FsError> {
+            Err(FsError::NoFile)
+        }
+        fn statvfs(&self) -> Result<fs::StatVfs, FsError> {
+            Err(FsError::NoFile)
+        }
+        fn flush(&mut self) -> Result<(), FsError> {
+            self.flushes.fetch_add(1, SeqCst);
+            if self.refuse.load(SeqCst) != 0 {
+                return Err(FsError::NoSpace);
+            }
+            self.mark.store(0, SeqCst);
+            Ok(())
+        }
+        fn unsynced(&self) -> Option<u64> {
+            Some(self.mark.load(SeqCst)).filter(|&m| m != 0)
+        }
+    }
+
+    fn watched() -> (Arc<Debts>, Watched) {
+        let debts = Arc::new(Debts::default());
+        (debts.clone(), Watched::new(crate::shared::cell(Box::new(debts))))
+    }
+
+    #[test]
+    fn a_quiet_volume_is_flushed_after_a_second() {
+        let (debts, mut volume) = watched();
+        assert_eq!(volume.turn(Some(10)), (None, None), "nothing owed: no deadline");
+        debts.mark.store(1, SeqCst);
+        assert_eq!(volume.turn(Some(100)), (Some(1100), None));
+        assert_eq!(volume.turn(Some(600)), (Some(1100), None), "an early wake changes nothing");
+        assert_eq!(debts.flushes.load(SeqCst), 0);
+        assert_eq!(volume.turn(Some(1100)), (None, None));
+        assert_eq!(debts.flushes.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn a_busy_volume_waits_no_longer_than_three_seconds() {
+        let (debts, mut volume) = watched();
+        let mut now = 0;
+        for mark in 1.. {
+            debts.mark.store(mark, SeqCst);
+            match volume.turn(Some(now)).0 {
+                Some(look) => now = look,
+                None => break,
+            }
+        }
+        assert_eq!((now, debts.flushes.load(SeqCst)), (3000, 1));
+    }
+
+    #[test]
+    fn a_refusal_is_told_once_and_tried_again() {
+        let (debts, mut volume) = watched();
+        debts.refuse.store(1, SeqCst);
+        debts.mark.store(1, SeqCst);
+        let mut now = 0;
+        let mut told = 0;
+        for _ in 0..6 {
+            let (look, news) = volume.turn(Some(now));
+            told += u32::from(news.is_some());
+            now = look.expect("still owed");
+        }
+        assert_eq!((told, debts.flushes.load(SeqCst)), (1, 5));
+        debts.refuse.store(0, SeqCst);
+        assert_eq!(volume.turn(Some(now)), (None, None));
+        // Without a clock nothing waits.
+        debts.mark.store(7, SeqCst);
+        assert_eq!(volume.turn(None), (None, None));
+        assert_eq!(debts.flushes.load(SeqCst), 7);
+    }
 
     /// APPEND jobs anchor at the live end: two jobs on one lane
     /// interleave (the second's anchor is the first's new end), never

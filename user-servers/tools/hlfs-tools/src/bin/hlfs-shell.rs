@@ -43,7 +43,7 @@ fn main() -> ExitCode {
     let one_shot: Vec<String> = args[1..].to_vec();
     if !one_shot.is_empty() {
         for cmd in &one_shot {
-            if !run(&mut vol, cmd) {
+            if !(run(&mut vol, cmd) && synced(&mut vol)) {
                 return ExitCode::FAILURE;
             }
         }
@@ -67,6 +67,7 @@ fn main() -> ExitCode {
                     break;
                 }
                 run(&mut vol, t);
+                synced(&mut vol);
             }
             _ => break,
         }
@@ -206,7 +207,9 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
 
 fn info(vol: &mut Volume<FileDevice>) -> bool {
     let sb = &vol.sb;
-    println!("HLFS 0.4, том {} блоков ({:.1} ГиБ)", sb.vol_blocks, sb.vol_blocks as f64 / (1 << 20) as f64);
+    // The first write turns a volume of 0.4 into one of 0.5.
+    let version = if sb.incompat & hlfs::consts::INCOMPAT_LOG != 0 { "0.5" } else { "0.4" };
+    println!("HLFS {version}, том {} блоков ({} МиБ)", sb.vol_blocks, sb.vol_blocks / 256);
     println!("  UUID: {}", hex16(&sb.uuid));
     println!("  AG: {} x {} блоков; журнал: {} блоков @{}", sb.ag_count, sb.ag_size, sb.journal_len, sb.journal_off);
     println!("  корень: OID {}; объектов: {}", sb.root_oid, vol.obj_table().len());
@@ -433,6 +436,17 @@ fn mkdir(vol: &mut Volume<FileDevice>, path: &str) -> bool {
     }
 }
 
+/// После команды — барьер: утилита может кончиться на ней.
+fn synced(vol: &mut Volume<FileDevice>) -> bool {
+    if vol.unsynced().is_none() {
+        return true;
+    }
+    match vol.sync() {
+        Ok(()) => true,
+        Err(e) => fail(e),
+    }
+}
+
 fn df(vol: &mut Volume<FileDevice>) -> bool {
     let d = vol.df();
     println!(
@@ -453,13 +467,11 @@ fn df(vol: &mut Volume<FileDevice>) -> bool {
 }
 
 fn journal_info(vol: &mut Volume<FileDevice>) -> bool {
-    let j = vol.journal.info();
-    println!(
-        "HLJ1: поколение {}, состояние {}, txn_next {}",
-        j.generation,
-        if j.state == 0 { "EMPTY" } else { "ACTIVE" },
-        j.txn_next
-    );
+    let j = vol.log.info();
+    println!("следующая транзакция {}, блоков ждут checkpoint: {}", j.txn_next, j.cached_blocks);
+    if let Some(txn) = vol.log_damaged {
+        println!("транзакция {txn} испорчена: том в состоянии до неё");
+    }
     println!(
         "кольцо: tail={}, head={}, занято {} блоков (регион {}..{})",
         j.tail,

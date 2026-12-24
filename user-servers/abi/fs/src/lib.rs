@@ -703,6 +703,11 @@ impl SearchRow<'_> {
     }
 }
 
+/// The `IRQ` line of the root's word "the machine is about to stop": the
+/// file server puts every volume on its medium and says so on its parent
+/// lane (`platabi::window::Request::Synced`).
+pub const FS_LINE_SYNC: u64 = 0xF6;
+
 /// Media opcodes. Generated in `proto.rs`, listed here for the
 /// dispatcher: every one of them needs the `FS_MEDIA_BRAND` badge.
 pub const fn is_media_opcode(opcode: u64) -> bool {

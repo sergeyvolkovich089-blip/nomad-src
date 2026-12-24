@@ -24,6 +24,8 @@ int rmdir(const char *path);
 int getentropy(void *buf, size_t len);
 int truncate(const char *path, off_t size);
 int ftruncate(int fd, off_t size);
+int fsync(int fd);
+int fdatasync(int fd);
 /* lockf(3)'s commands (musl's numbers). */
 #define F_ULOCK 0
 #define F_LOCK 1

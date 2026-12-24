@@ -921,7 +921,7 @@ impl Vfs {
             if self.media_busy(backend) {
                 return Err(fs::FS_E_BUSY);
             }
-            self.backends[backend].flush().map_err(|e| e.status())?;
+            self.backends[backend].unmount().map_err(|e| e.status())?;
         }
         self.ns.unbind_backend(backend);
         if self.pivot == Some(backend) {

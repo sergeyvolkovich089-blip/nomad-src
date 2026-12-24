@@ -111,11 +111,27 @@ fn hlfs_signature(slice: &Slice) -> bool {
     })
 }
 
+fn say(line: &str) {
+    nomad::log::log(line.as_bytes());
+}
+
 fn open_hlfs(slice: &Slice) -> Option<Backing> {
     // The block cache (2026-12-09): directories, heads and group
     // headers re-read from the cache; sequential reads ride readahead.
-    let volume = Volume::mount(hlfs::cache::CachedDevice::new(slice.clone())).ok()?;
-    Some(Box::new(HlfsBackend::with_read_only(volume, slice.read_only())))
+    match Volume::mount(hlfs::cache::CachedDevice::new(slice.clone())) {
+        Ok(volume) => {
+            if let Some(txn) = volume.log_damaged {
+                say(&format!("fs: hlfs journal damaged at {txn}: what came after is gone"));
+            }
+            Some(Box::new(HlfsBackend::with_read_only(volume, slice.read_only())))
+        }
+        Err(error) => {
+            if hlfs_signature(slice) {
+                say(&format!("fs: hlfs volume refused: {error}"));
+            }
+            None
+        }
+    }
 }
 
 fn mount_options(slice: &Slice) -> MountOptions {

@@ -21,7 +21,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use drv_power::{Block, Ports, Power, Window};
-use nomad::cap::{CapHandle, CapKind};
+use nomad::cap::{CapHandle, CapKind, Rights};
 use nomad::server::{Handler, LoopError, Reply, ServerLoop};
 use nomad::SysResult;
 
@@ -106,29 +106,90 @@ impl Ports for PortWindows {
 
 struct PowerHandler {
     power: Power<PortWindows>,
-    /// The root's lane: it hands the word to srv-acpi, which does the
-    /// firmware's way off (`_PTS`, S5) when it runs.
+    /// The root's lane: it asks the file server to sync, and hands the
+    /// word to srv-acpi, which does the firmware's way off (`_PTS`, S5)
+    /// when it runs.
     parent: Option<CapHandle>,
 }
 
+/// The file server gets this long to put the volumes on their media: a
+/// cheap stick may hold one flush for seconds. A dead one costs nothing
+/// (the root answers for it), a stuck one costs all of it.
+const SYNC_MS: usize = 30_000;
+/// A machine still on this long after srv-acpi was asked is ours to switch
+/// off by the bare PM1 write.
+const ACPI_MS: usize = 3_000;
+const STEP_MS: usize = 10;
+
+/// Sleeps in short steps until `done` or for `ms`.
+fn wait(ms: usize, mut done: impl FnMut() -> bool) -> bool {
+    let sleeper = nomad::sleep::sleep_handle_create().ok().map(CapHandle);
+    let clock = || nomad::time::time_now().ok();
+    let mut finished = done();
+    if let (Some(freq), Some(start), false) = (nomad::time::time_freq().ok(), clock(), finished) {
+        let end = start.saturating_add(freq.saturating_mul(ms) / 1000);
+        while let Some(now) = clock().filter(|&now| now < end && !finished) {
+            let next = now.saturating_add(freq * STEP_MS / 1000);
+            if sleeper.is_none_or(|s| nomad::sleep::sleep_wait_until(s, CapKind::Owned, next).ok().is_none()) {
+                let _ = nomad::task::task_yield();
+            }
+            finished = done();
+        }
+    }
+    if let Some(s) = sleeper {
+        let _ = nomad::cap::cap_destroy_owned(s);
+    }
+    finished
+}
+
 impl PowerHandler {
-    /// Asks srv-acpi and gives it three seconds; a machine still on after
-    /// that is ours to switch off by the bare PM1 write.
+    /// Asks srv-acpi for the firmware's way off and gives it its time.
     fn ask_acpi(&self) {
         let Some(parent) = self.parent else { return };
         let word = platabi::window::Request::PowerOff.encode() as usize;
-        if let SysResult::Err(_) = nomad::ipc::ipc_try_send(parent, CapKind::Ref, word) {
-            return;
+        if nomad::ipc::ipc_try_send(parent, CapKind::Ref, word).ok().is_some() {
+            wait(ACPI_MS, || false);
         }
-        let (SysResult::Ok(freq), SysResult::Ok(start)) = (nomad::time::time_freq(), nomad::time::time_now()) else {
+    }
+
+    /// Before the machine stops: every volume on its medium. A file server
+    /// that does not answer costs the deadline, never the power-off.
+    fn sync_volumes(&self) {
+        let lane = nomad::ipc::ipc_channel_create(2).ok().map(CapHandle);
+        let (Some(parent), Some(lane)) = (self.parent, lane) else {
+            nomad::log::log(b"power: no lane to ask for a sync");
             return;
         };
-        while (match nomad::time::time_now() {
-            SysResult::Ok(now) => now.wrapping_sub(start) < 3 * freq,
-            SysResult::Err(_) => false,
-        }) {
-            core::hint::spin_loop();
+        let rights = Rights::WRITE.union(Rights::TRANSFER);
+        let ask = || {
+            let word = platabi::window::Request::Sync.encode() as usize;
+            let Some(reply) = nomad::cap::cap_mint(lane, CapKind::Owned, rights, 0).ok().map(CapHandle) else {
+                return false;
+            };
+            let sent = nomad::ipc::ipc_try_send_cap(parent, CapKind::Ref, word, reply, CapKind::Ref, false);
+            if sent.ok().is_none() {
+                let _ = nomad::cap::cap_destroy(reply);
+                return false;
+            }
+            true
+        };
+        // Asked again when the root's queue or the file server's was full.
+        let mut asked = false;
+        let synced = wait(SYNC_MS, || {
+            asked = asked || ask();
+            match nomad::ipc::ipc_try_recv(lane, CapKind::Owned).0 {
+                SysResult::Ok(word) if word as u64 == platabi::window::WINDOW_OK => true,
+                SysResult::Ok(_) => {
+                    asked = false;
+                    false
+                }
+                SysResult::Err(_) => false,
+            }
+        });
+        if !synced {
+            nomad::log::log(b"power: the volumes did not sync in time");
         }
+        let _ = nomad::cap::cap_destroy_owned(lane);
     }
 }
 
@@ -143,6 +204,9 @@ impl Handler for PowerHandler {
             platabi::POWER_OP_OFF => nomad::log::log(b"power: S5 (off)"),
             platabi::POWER_OP_REBOOT => nomad::log::log(b"power: reset"),
             _ => {}
+        }
+        if matches!(data[0], platabi::POWER_OP_OFF | platabi::POWER_OP_REBOOT) {
+            self.sync_volumes();
         }
         if data[0] == platabi::POWER_OP_OFF {
             self.ask_acpi();

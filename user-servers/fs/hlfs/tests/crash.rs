@@ -1,0 +1,482 @@
+//! Power cuts at any request, against a model (§8, НФТ-3).
+//!
+//! A run is a random list of operations over a small volume. Every request
+//! to the device is recorded, and for a cut at any of them the media it
+//! could leave is built (`common::cut`), mounted and compared:
+//!
+//! * the tree is the model's at some operation boundary, not older than the
+//!   last barrier the program asked for, and a batch is one operation;
+//! * a file's bytes are the model's; only a tail of appends no barrier
+//!   covered may be missing (its length is a floor, never garbage);
+//! * fsck level 2 finds nothing, before the volume is used and after;
+//! * a second cut, right after the recovery's first writes, changes nothing.
+//!
+//! `HLFS_CRASH_SEEDS`, `HLFS_CRASH_CUTS` — how long to look,
+//! `HLFS_CRASH_FIRST` — from which seed.
+
+mod common;
+
+use common::{cut, Media, Recorder, Rng};
+use hlfs::consts::*;
+use hlfs::err::HlfsResult;
+use hlfs::fsck::fsck_level2;
+use hlfs::mkfs::{mkfs, MkfsOpts};
+use hlfs::volume::Volume;
+use std::collections::BTreeMap;
+
+const BLOCKS: u64 = 6144;
+
+#[derive(Clone, PartialEq, Debug)]
+enum Node {
+    Dir,
+    /// Bytes, and how many of them a barrier or a settled write covers.
+    File(Vec<u8>, usize),
+}
+
+type Tree = BTreeMap<String, Node>;
+
+/// A model state and where in the request log it was reached.
+struct Mark {
+    at: usize,
+    tree: Tree,
+}
+
+struct Run {
+    vol: Volume<Recorder>,
+    tree: Tree,
+    marks: Vec<Mark>,
+    /// (request log position, mark index): a finished barrier.
+    synced: Vec<(usize, usize)>,
+    rng: Rng,
+    clock: u64,
+    log: Vec<String>,
+}
+
+fn split(path: &str) -> (&str, &str) {
+    let at = path.rfind('/').unwrap();
+    (&path[..at], &path[at + 1..])
+}
+
+impl Run {
+    /// `holes`: the free space starts in that many pieces (a tree of them
+    /// has 252 entries to a leaf).
+    fn new(seed: u64, journal: u64, holes: usize) -> (Self, Media) {
+        let mut dev = Recorder::blank(BLOCKS);
+        let opts = MkfsOpts {
+            vol_blocks: BLOCKS,
+            journal_len_blocks: journal,
+            ag_size_blocks: 3000,
+            cluster_cap: 16384,
+            uuid: [9; 16],
+            time_ns: 1,
+            embed: vec![],
+        };
+        mkfs(&mut dev, &opts).unwrap();
+        let mut tree = Tree::new();
+        if holes != 0 {
+            let mut vol = Volume::mount(dev).unwrap();
+            for i in 0..2 * holes {
+                vol.create(&format!("/h{i}"), b"").unwrap();
+            }
+            for i in 0..2 * holes {
+                if i % 2 == 0 {
+                    vol.remove(&format!("/h{i}")).unwrap();
+                } else {
+                    tree.insert(format!("/h{i}"), Node::File(Vec::new(), 0));
+                }
+            }
+            vol.commit().unwrap();
+            dev = vol.into_device();
+        }
+        let base = dev.media;
+        let vol = Volume::mount(Recorder::new(base.clone())).unwrap();
+        let mut run = Self { vol, tree, marks: Vec::new(), synced: Vec::new(), rng: Rng(seed | 1), clock: 1, log: Vec::new() };
+        run.mark();
+        run.synced.push((0, 0));
+        (run, base)
+    }
+
+    fn mark(&mut self) {
+        let at = self.vol.dev.events.len();
+        self.marks.push(Mark { at, tree: self.tree.clone() });
+    }
+
+    fn oid(&mut self, path: &str) -> u64 {
+        if path.is_empty() { OID_ROOT } else { self.vol.resolve_path(path).unwrap().oid }
+    }
+
+    fn pick(&mut self, want_dir: bool) -> Option<String> {
+        let of_kind: Vec<&String> = self.tree.iter().filter(|(_, n)| (**n == Node::Dir) == want_dir).map(|(p, _)| p).collect();
+        if of_kind.is_empty() {
+            return None;
+        }
+        let i = self.rng.below(of_kind.len() as u64) as usize;
+        Some(of_kind[i].clone())
+    }
+
+    /// Long names: a dozen entries already leave the resident area.
+    fn fresh_name(&mut self) -> String {
+        let dir = if self.rng.one_in(3) { String::new() } else { self.pick(true).unwrap_or_default() };
+        let n = self.rng.below(40);
+        let pad = "n".repeat(if n % 2 == 0 { 180 } else { 3 });
+        format!("{dir}/{pad}{n}")
+    }
+
+    fn bytes(&mut self, max: u64) -> Vec<u8> {
+        let len = match self.rng.below(4) {
+            0 => self.rng.below(200),
+            1 => self.rng.below(5000),
+            _ => self.rng.below(max),
+        } as usize;
+        let seed = self.rng.next();
+        (0..len).map(|i| (seed >> (i % 7)) as u8 ^ (i / 251) as u8).collect()
+    }
+
+    /// Whatever is no longer in a file's tail is as durable as the operation
+    /// that settled it.
+    fn floors(&mut self) {
+        let paths: Vec<String> = self.tree.keys().cloned().collect();
+        for p in paths {
+            let oid = self.oid(&p);
+            if self.vol.stat(oid).unwrap().pending == 0 {
+                if let Some(Node::File(b, floor)) = self.tree.get_mut(&p) {
+                    *floor = b.len();
+                }
+            }
+        }
+    }
+
+    fn change(&mut self) -> HlfsResult<String> {
+        Ok(match self.rng.below(12) {
+            0..=2 => {
+                let p = self.fresh_name();
+                if self.tree.contains_key(&p) {
+                    return Ok("busy".into());
+                }
+                let data = self.bytes(30_000);
+                let (dir, name) = split(&p);
+                let dir = self.oid(dir);
+                if self.rng.one_in(6) {
+                    self.vol.create_in(dir, name.as_bytes(), KIND_DIR, &[])?;
+                    self.tree.insert(p.clone(), Node::Dir);
+                    return Ok(format!("mkdir {p}"));
+                }
+                self.vol.create_in(dir, name.as_bytes(), KIND_FILE, &data)?;
+                let n = data.len();
+                self.tree.insert(p.clone(), Node::File(data, n));
+                format!("create {p} {n}")
+            }
+            3..=4 => {
+                let Some(p) = self.pick(false) else { return Ok("none".into()) };
+                let data = self.bytes(20_000);
+                let oid = self.oid(&p);
+                let Some(Node::File(b, _)) = self.tree.get_mut(&p) else { unreachable!() };
+                if b.len() + data.len() > 80_000 {
+                    return Ok("large".into());
+                }
+                self.vol.write(oid, b.len() as u64, &data)?;
+                b.extend_from_slice(&data);
+                format!("append {p} {}", data.len())
+            }
+            5..=6 => {
+                let Some(p) = self.pick(false) else { return Ok("none".into()) };
+                let data = self.bytes(9000);
+                let oid = self.oid(&p);
+                let off = {
+                    let Some(Node::File(b, _)) = self.tree.get(&p) else { unreachable!() };
+                    self.rng.below(b.len() as u64 + 5000) as usize
+                };
+                if data.is_empty() {
+                    return Ok("empty".into());
+                }
+                self.vol.write(oid, off as u64, &data)?;
+                let Some(Node::File(b, _)) = self.tree.get_mut(&p) else { unreachable!() };
+                let end = off + data.len();
+                if b.len() < end {
+                    b.resize(end, 0);
+                }
+                b[off..end].copy_from_slice(&data);
+                format!("write {p} @{off}+{}", data.len())
+            }
+            7 => {
+                let Some(p) = self.pick(false) else { return Ok("none".into()) };
+                let size = self.rng.below(40_000) as usize;
+                let oid = self.oid(&p);
+                self.vol.truncate(oid, size as u64)?;
+                let Some(Node::File(b, _)) = self.tree.get_mut(&p) else { unreachable!() };
+                b.resize(size, 0);
+                format!("truncate {p} {size}")
+            }
+            8..=9 => {
+                let Some(from) = self.pick(false) else { return Ok("none".into()) };
+                let to = if self.rng.one_in(3) { self.pick(false).unwrap() } else { self.fresh_name() };
+                if matches!(self.tree.get(&to), Some(Node::Dir)) || from == to {
+                    return Ok("busy".into());
+                }
+                let (od, on) = split(&from);
+                let (nd, nn) = split(&to);
+                let (od, nd) = (self.oid(od), self.oid(nd));
+                self.vol.rename_in(od, on.as_bytes(), nd, nn.as_bytes())?;
+                let node = self.tree.remove(&from).unwrap();
+                self.tree.insert(to.clone(), node);
+                format!("rename {from} {to}")
+            }
+            _ => {
+                let Some(p) = self.pick(false) else { return Ok("none".into()) };
+                self.vol.remove(&p)?;
+                self.tree.remove(&p);
+                format!("remove {p}")
+            }
+        })
+    }
+
+    fn step(&mut self) -> HlfsResult<()> {
+        self.clock += self.rng.below(900) * 1_000_000;
+        self.vol.set_time(self.clock);
+        let what = match self.rng.below(20) {
+            0 => {
+                self.vol.group_begin()?;
+                let n = 2 + self.rng.below(4);
+                let ops = (0..n).map(|_| self.change()).collect::<HlfsResult<Vec<String>>>()?;
+                self.vol.group_commit()?;
+                format!("batch [{}]", ops.join("; "))
+            }
+            n @ 1..=3 => {
+                // The program's own barrier, and the unmount's.
+                if n < 3 { self.vol.sync()? } else { self.vol.commit()? }
+                self.floors();
+                self.mark();
+                self.synced.push((self.vol.dev.events.len(), self.marks.len() - 1));
+                self.log.push(if n < 3 { "sync" } else { "commit" }.into());
+                return Ok(());
+            }
+            _ => self.change()?,
+        };
+        self.floors();
+        self.mark();
+        self.log.push(what);
+        Ok(())
+    }
+}
+
+fn read_tree<D: hlfs::block::BlockDevice>(vol: &mut Volume<D>) -> Result<Tree, String> {
+    let mut out = Tree::new();
+    let mut dirs = vec![(OID_ROOT, String::new())];
+    while let Some((dir, at)) = dirs.pop() {
+        for e in vol.readdir(dir).map_err(|e| format!("readdir {at}: {e}"))? {
+            let path = format!("{at}/{}", String::from_utf8_lossy(&e.name));
+            if e.kind == KIND_DIR as u8 {
+                dirs.push((e.oid, path.clone()));
+                out.insert(path, Node::Dir);
+            } else {
+                let st = vol.stat(e.oid).map_err(|x| format!("stat {path}: {x}"))?;
+                let bytes = vol.read_to_vec(e.oid, 0, st.size).map_err(|x| format!("read {path}: {x}"))?;
+                let n = bytes.len();
+                out.insert(path, Node::File(bytes, n));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The recovered tree against a model state: same names, same bytes; a file
+/// may end early, but not before its floor.
+fn fits(got: &Tree, want: &Tree) -> bool {
+    got.len() == want.len()
+        && got.iter().zip(want).all(|((gp, g), (wp, w))| {
+            gp == wp
+                && match (g, w) {
+                    (Node::Dir, Node::Dir) => true,
+                    (Node::File(g, _), Node::File(w, floor)) => g.len() >= *floor && w.starts_with(g),
+                    _ => false,
+                }
+        })
+}
+
+fn short(t: &Tree) -> String {
+    t.iter()
+        .map(|(p, n)| match n {
+            Node::Dir => format!("{}/", p.replace("nnnn", "")),
+            Node::File(b, f) => format!("{}:{}({f})", p.replace("nnnn", ""), b.len()),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sound(media: &Media, when: &str) {
+    let rep = fsck_level2(Recorder::new(media.clone()));
+    // A torn superblock copy is what the other two are for.
+    let bad: Vec<_> = rep.issues.iter().filter(|i| !i.contains("superblock") && !i.contains("копий суперблока")).collect();
+    assert!(bad.is_empty(), "{when}: {bad:?}");
+}
+
+fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) {
+    let media = cut(base, &run.vol.dev.events, at, rng);
+    let when = format!("seed {seed}, cut at {at} of {}", run.vol.dev.events.len());
+    let mut vol = Volume::mount(Recorder::new(media.clone())).unwrap_or_else(|e| panic!("{when}: mount: {e}"));
+    assert_eq!(vol.log_damaged, None, "{when}: a cut is not damage");
+    let got = read_tree(&mut vol).unwrap_or_else(|e| panic!("{when}: {e}"));
+    // A forced write the cut fell on may have had no answer yet, and then
+    // neither had the barrier that ends with it.
+    let answered = at - usize::from(at > 0 && matches!(run.vol.dev.events[at - 1], common::Event::Forced(..)));
+    let oldest = run.synced.iter().rev().find(|(pos, _)| *pos <= answered).unwrap().1;
+    let newest = run.marks.iter().position(|m| m.at >= at).unwrap_or(run.marks.len() - 1);
+    // Marks past `newest` at the same position saw no more requests.
+    let newest = (newest..run.marks.len()).take_while(|&i| run.marks[i].at <= at.max(run.marks[newest].at)).last().unwrap_or(newest);
+    let hit = (oldest..=newest).rev().find(|&i| fits(&got, &run.marks[i].tree));
+    if hit.is_none() {
+        panic!(
+            "{when}: no state in {oldest}..={newest}\n got {}\n {}\n ops {:?}",
+            short(&got),
+            (oldest..=newest).map(|i| format!("{i}: {}", short(&run.marks[i].tree))).collect::<Vec<_>>().join("\n "),
+            &run.log[oldest.saturating_sub(1)..newest.min(run.log.len())]
+        );
+    }
+    sound(&media, &when);
+    assert!(vol.dev.events.is_empty(), "{when}: a mount writes nothing");
+    // The recovered volume takes writes, and a cut in the middle of those
+    // brings back the same tree, with the new file or without it.
+    vol.set_time(run.clock + 1);
+    let new = "/after-the-cut";
+    vol.create(new, &[7; 9000]).unwrap_or_else(|e| panic!("{when}: create: {e}"));
+    vol.commit().unwrap_or_else(|e| panic!("{when}: commit: {e}"));
+    sound(&vol.dev.media, &format!("{when}, after a write"));
+    let at = rng.below(vol.dev.events.len() as u64 + 1) as usize;
+    let again = cut(&media, &vol.dev.events, at, rng);
+    let when = format!("{when}, again at {at} of {}", vol.dev.events.len());
+    let mut second = Volume::mount(Recorder::new(again.clone())).unwrap_or_else(|e| panic!("{when}: mount: {e}"));
+    let mut tree = read_tree(&mut second).unwrap_or_else(|e| panic!("{when}: {e}"));
+    if let Some(node) = tree.remove(new) {
+        assert!(node == Node::File(vec![7; 9000], 9000), "{when}: the new file");
+    }
+    assert!(tree == got, "{when}: the second recovery differs\n {}\n {}", short(&got), short(&tree));
+    sound(&again, &when);
+    second.create("/after-two", &[8; 5000]).unwrap_or_else(|e| panic!("{when}: create: {e}"));
+    second.commit().unwrap_or_else(|e| panic!("{when}: commit: {e}"));
+    sound(&second.dev.media, &format!("{when}, after a write"));
+}
+
+fn env(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+impl Run {
+    fn go(&mut self, seed: u64) {
+        let r = self.step();
+        r.unwrap_or_else(|e| panic!("seed {seed}: {e}: {:?} {:?} after {:?}", self.vol.log.info(), self.vol.df(), self.log.last()));
+    }
+}
+
+/// Seeds in lanes, each with its own volume.
+fn seeds(default: u64, each: impl Fn(u64) + Sync) {
+    let first = env("HLFS_CRASH_FIRST", 1);
+    let seeds = first..first + env("HLFS_CRASH_SEEDS", default);
+    std::thread::scope(|scope| {
+        for lane in 0..4 {
+            let (each, seeds) = (&each, seeds.clone());
+            scope.spawn(move || seeds.filter(|s| s % 4 == lane).for_each(each));
+        }
+    });
+}
+
+fn start(seed: u64, holes: usize) -> (Run, Media) {
+    Run::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), [64, 128, 512][seed as usize % 3], holes)
+}
+
+fn cuts(run: &Run, base: &Media, seed: u64, default: u64) {
+    let mut rng = Rng(seed + 77);
+    for _ in 0..env("HLFS_CRASH_CUTS", default) {
+        let at = rng.below(run.vol.dev.events.len() as u64 + 1) as usize;
+        check(run, base, at, &mut rng, seed);
+    }
+}
+
+#[test]
+fn a_cut_at_any_request_leaves_a_state_the_program_has_seen() {
+    seeds(24, |seed| {
+        let (mut run, base) = start(seed, 0);
+        // Tries again are not seen in the log: the device ends the same.
+        run.vol.dev.flaky = seed % 5 == 0;
+        for _ in 0..120 {
+            run.go(seed);
+        }
+        cuts(&run, &base, seed, 40);
+    });
+}
+
+/// The same with free space in hundreds of pieces: its trees have several
+/// nodes, and they split and merge as the run goes.
+#[test]
+fn a_cut_while_the_free_space_trees_change_shape() {
+    seeds(8, |seed| {
+        let (mut run, base) = start(seed, 240 + seed as usize % 40);
+        for _ in 0..120 {
+            run.go(seed);
+        }
+        cuts(&run, &base, seed, 15);
+    });
+}
+
+/// A checkpoint cut between its transaction and the superblock can leave
+/// the ring with no room for another: the next mount finishes that one.
+#[test]
+fn a_ring_left_full_is_emptied() {
+    let (mut run, base) = Run::new(1, JOURNAL_MIN_BLOCKS, 0);
+    let oids: Vec<u64> = (0..70).map(|i| run.vol.create(&format!("/{i}"), b"a").unwrap()).collect();
+    for round in 0..4 {
+        // The largest batch that still fits the ring.
+        let batch = (1..oids.len()).rev().find(|&n| {
+            run.vol.group_begin().unwrap();
+            oids[..n].iter().for_each(|&oid| run.vol.write(oid, 0, &[round as u8; 5]).unwrap());
+            run.vol.group_commit().is_ok()
+        });
+        assert!(batch.is_some_and(|n| n > 50), "{batch:?}");
+    }
+    let copies = [0, BLOCKS / 2, BLOCKS - 1];
+    let mut least = u64::MAX;
+    for (at, event) in run.vol.dev.events.iter().enumerate() {
+        if !matches!(event, common::Event::Forced(lba, _) if copies.contains(lba)) {
+            continue;
+        }
+        let mut media = base.clone();
+        for event in &run.vol.dev.events[..at] {
+            if let common::Event::Write(lba, b) | common::Event::Forced(lba, b) = event {
+                media.blocks.insert(*lba, b.clone());
+            }
+        }
+        let mut vol = Volume::mount(Recorder::new(media)).unwrap();
+        least = least.min(vol.log.info().free_blocks);
+        vol.create("/new", b"b").unwrap_or_else(|e| panic!("cut at {at}: {e}"));
+        vol.commit().unwrap();
+        sound(&vol.dev.media, "after the cut");
+    }
+    assert!(least < 4, "the ring was never full: {least} blocks left");
+}
+
+/// The device refuses from some request on: the volume stops there, says
+/// so to every later operation, and writes nothing more even if the device
+/// comes back.
+#[test]
+fn a_refused_write_stops_the_volume() {
+    seeds(6, |seed| {
+        let (mut whole, base) = start(seed, 0);
+        for _ in 0..60 {
+            whole.go(seed);
+        }
+        let total = whole.vol.dev.events.len();
+        for n in (0..total).step_by(1 + total / 40) {
+            let (mut run, _) = start(seed, 0);
+            run.vol.dev.refuse_after = Some(n);
+            let failed = (0..60).find_map(|_| run.step().err()).unwrap_or_else(|| panic!("seed {seed}, {n} of {total}: no error"));
+            assert!(matches!(failed, hlfs::err::HlfsError::Io(_)), "seed {seed}, {n}: {failed}");
+            assert!(run.vol.poisoned, "seed {seed}, {n}: still writable");
+            run.vol.dev.refuse_after = None;
+            assert!(run.vol.create("/later", b"x").is_err());
+            assert!(run.vol.sync().is_err() && run.vol.commit().is_err() && run.vol.group_begin().is_err());
+            read_tree(&mut run.vol).unwrap_or_else(|e| panic!("seed {seed}, {n}: {e}"));
+            assert_eq!(run.vol.dev.events.len(), n, "seed {seed}, {n}: written after the refusal");
+            let mut rng = Rng(seed + n as u64);
+            check(&whole, &base, n, &mut rng, seed);
+        }
+    });
+}

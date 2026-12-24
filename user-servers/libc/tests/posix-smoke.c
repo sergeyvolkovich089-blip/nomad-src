@@ -1697,7 +1697,7 @@ static int check_memfd(void) {
   if (bad)
     return bad;
   char buf[16];
-  CHECK(ftruncate(fd, 8192) == 0);
+  CHECK(ftruncate(fd, 8192) == 0 && fsync(fd) == 0);
   CHECK(write(fd, "hello", 5) == 5);
   CHECK(lseek(fd, 0, SEEK_SET) == 0 && read(fd, buf, 5) == 5 && memcmp(buf, "hello", 5) == 0);
   struct stat sb;

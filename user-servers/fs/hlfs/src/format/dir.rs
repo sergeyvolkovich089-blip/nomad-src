@@ -18,13 +18,17 @@ pub struct DirEntryRec {
 }
 
 pub(crate) struct DirEntryRef<'a> {
-    hash: u64,
+    pub(crate) hash: u64,
     pub(crate) oid: u64,
     kind: u8,
     pub(crate) name: &'a [u8],
 }
 
 impl DirEntryRef<'_> {
+    pub(crate) fn packed_len(&self) -> usize {
+        18 + self.name.len()
+    }
+
     pub(crate) fn into_owned(self) -> DirEntryRec {
         DirEntryRec {
             hash: self.hash,
@@ -63,6 +67,10 @@ impl DirEntryRec {
             kind,
             name: Vec::from(name),
         })
+    }
+
+    pub(crate) fn packed_len(&self) -> usize {
+        18 + self.name.len()
     }
 
     fn pack(&self, out: &mut Vec<u8>) {
@@ -157,6 +165,8 @@ pub const HLD_OFF_SELF: usize = 8;
 pub const HLD_OFF_NEXT: usize = 16;
 pub const HLD_OFF_COUNT: usize = 24;
 pub const HLD_OFF_LEVEL: usize = 26;
+/// Байт под записи в листе.
+pub const HLD_ROOM: usize = BLK - 4 - 32;
 
 #[derive(Debug)]
 pub struct Hld1Leaf {

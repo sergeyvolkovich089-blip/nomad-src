@@ -365,6 +365,9 @@ struct World {
     acpi_windows_left: u32,
     /// srv-acpi's command lane (a sender it gave away), once it opened it.
     acpi_cmd: Option<CapHandle>,
+    /// Who waits for the volumes to be on their media ([`ask_sync`]):
+    /// srv-acpi and the power role.
+    sync_asks: [Option<CapHandle>; 2],
     /// The next child's supervision badge (nonzero, never reused).
     next_badge: u64,
 }
@@ -464,6 +467,7 @@ fn discover_world() -> Option<World> {
         acpi_line: None,
         acpi_windows_left: ACPI_WINDOWS_MAX,
         acpi_cmd: None,
+        sync_asks: [None; 2],
         next_badge: 1,
     })
 }
@@ -1808,6 +1812,7 @@ fn handle_supervision(world: &mut World, badge: u64, sup: Supervision) {
             world.children.remove_by_badge(badge);
             // Its other threads too (a server with workers).
             kill_module(world, child.module as usize);
+            sync_died(world, child.module as usize);
             // The restart half: a crash with budget left re-raises
             // the bundle entry (a fresh child, one notch lower).
             match world.policy.on_crash(&child) {
@@ -1841,6 +1846,7 @@ fn handle_supervision(world: &mut World, badge: u64, sup: Supervision) {
             // Its other threads end with it; nobody will receive on
             // the door again.
             kill_module(world, child.module as usize);
+            sync_died(world, child.module as usize);
             retire_door(world, child.module as usize);
             let status = word & ((1u64 << 60) - 1);
             let mut tag: [u8; 32] = *b"init: exit task=XX code=XX......";
@@ -1890,6 +1896,50 @@ fn retire_door(world: &mut World, module: usize) {
     {
         let _ = nomad::cap::cap_revoke(door);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The volumes before the machine stops (platabi::window::Request::Sync)
+// ---------------------------------------------------------------------------
+
+fn sync_slot(role: BootRole) -> Option<usize> {
+    match role {
+        BootRole::Acpi => Some(0),
+        BootRole::Platform { hid: boot::plat::ACPI_POWER } => Some(1),
+        _ => None,
+    }
+}
+
+/// Passes the word to the file server and keeps the reply sender. The root
+/// never waits: a stuck file server costs the asker its deadline, not the
+/// machine its keeper. A dead one is answered for ([`sync_died`]).
+fn ask_sync(world: &mut World, slot: usize, reply: CapHandle) {
+    let Some(door) = door_of(world, BootRole::SrvFs) else {
+        return answer_sync(reply, platabi::window::WINDOW_OK);
+    };
+    match ipc::ipc_try_send(door, CapKind::Owned, nomad::server::irq_word(fs::FS_LINE_SYNC)) {
+        SysResult::Ok(_) => {
+            if let Some(old) = world.sync_asks[slot].replace(reply) {
+                let _ = nomad::cap::cap_destroy(old);
+            }
+        }
+        SysResult::Err(_) => answer_sync(reply, platabi::window::WINDOW_E_DENIED),
+    }
+}
+
+/// The file server died with the word in hand: the askers ask again, and
+/// meet its successor, or nobody and so nothing to sync.
+fn sync_died(world: &mut World, module: usize) {
+    if plan()[module].role == BootRole::SrvFs {
+        for ask in world.sync_asks.iter_mut().filter_map(Option::take) {
+            answer_sync(ask, platabi::window::WINDOW_E_DENIED);
+        }
+    }
+}
+
+fn answer_sync(reply: CapHandle, word: u64) {
+    let _ = ipc::ipc_try_send(reply, CapKind::Ref, word as usize);
+    let _ = nomad::cap::cap_destroy(reply);
 }
 
 // ---------------------------------------------------------------------------
@@ -2148,6 +2198,21 @@ extern "C" fn _start(_arg0: usize, _arg1: usize) -> ! {
             {
                 if let Some(lane) = world.acpi_cmd {
                     let _ = ipc::ipc_try_send(lane, CapKind::Ref, platabi::ACPI_CMD_OFF as usize);
+                }
+            }
+            (Some(Some(platabi::window::Request::Sync)), Some(child))
+                if cap_count >= 1 && sync_slot(plan()[child.module as usize].role).is_some() =>
+            {
+                if let Some(slot) = sync_slot(plan()[child.module as usize].role) {
+                    ask_sync(&mut world, slot, CapHandle(caps[1] as usize));
+                    keep = 1;
+                }
+            }
+            (Some(Some(platabi::window::Request::Synced)), Some(child))
+                if plan()[child.module as usize].role == BootRole::SrvFs =>
+            {
+                for ask in world.sync_asks.iter_mut().filter_map(Option::take) {
+                    answer_sync(ask, platabi::window::WINDOW_OK);
                 }
             }
             (Some(Some(platabi::window::Request::CmdLane)), Some(child))

@@ -17,9 +17,10 @@ pub const MAGIC_HLS1: u32 = magic(b"HLS1"); // слот мини-головы (2
 pub const MAGIC_HLC1: u32 = magic(b"HLC1"); // полный кластер (с TLV)
 pub const MAGIC_HLG1: u32 = magic(b"HLG1"); // групповой заголовок кластеров
 pub const MAGIC_HLD1: u32 = magic(b"HLD1"); // узел каталога
-pub const MAGIC_HLJ1: u32 = magic(b"HLJ1"); // суперблок журнала
-pub const MAGIC_HLJD: u32 = magic(b"HLJD"); // дескриптор транзакции журнала (M2, §4.9)
-pub const MAGIC_HLJC: u32 = magic(b"HLJC"); // коммит-блок транзакции журнала (M2, §4.9)
+pub const MAGIC_HLJT: u32 = magic(b"HLJT"); // транзакция журнала-лога (0.5, §4.9)
+pub const MAGIC_HLJ1: u32 = magic(b"HLJ1"); // суперблок журнала 0.4
+pub const MAGIC_HLJD: u32 = magic(b"HLJD"); // дескриптор транзакции журнала 0.4
+pub const MAGIC_HLJC: u32 = magic(b"HLJC"); // коммит-блок транзакции журнала 0.4
 pub const MAGIC_HLX1: u32 = magic(b"HLX1"); // узел экстентов (M3+)
 pub const MAGIC_HLV1: u32 = magic(b"HLV1"); // узел версий (M3+)
 pub const MAGIC_HLT1: u32 = magic(b"HLT1"); // узел таблицы объектов
@@ -71,6 +72,9 @@ pub const INCOMPAT_DEDUP: u32 = 1 << 1;
 pub const INCOMPAT_ENC: u32 = 1 << 2;
 pub const INCOMPAT_COPIES: u32 = 1 << 3;
 pub const INCOMPAT_PARITY: u32 = 1 << 4;
+/// Журнал — лог (0.5, §4.9): метаданные до checkpoint живут только в нём.
+/// Том без флага монтируется и переходит на лог первой записью.
+pub const INCOMPAT_LOG: u32 = 1 << 5;
 /// Известные, но не реализованные incompat-флаги: том с ними не монтируется.
 pub const INCOMPAT_KNOWN_UNIMPL: u32 = INCOMPAT_COMPRESSION
     | INCOMPAT_DEDUP
@@ -86,13 +90,18 @@ pub const JOURNAL_ACTIVE: u32 = 1;
 
 // ---- Журнал (WAL, §4.9; M2) -----------------------------------------------
 
-/// Число целей образов в дескрипторе: (4092 − 24) / 8.
+/// Число целей образов в дескрипторе журнала 0.4: (4092 − 24) / 8.
 pub const JDESC_MAX_IMAGES: usize = 508;
-/// Минимальный размер журнала (блоков): HLJ1 + одна транзакция.
-pub const JOURNAL_MIN_BLOCKS: u64 = 16;
-/// Порог свободного места в кольце (доля), ниже которого коммит
-/// переключается в режим «сначала checkpoint».
-pub const JOURNAL_LOWMARK_FRAC: u64 = 4; // 1/4
+/// Минимальный размер журнала (блоков): операция вместе с checkpoint за
+/// ней обязана помещаться в пустое кольцо.
+pub const JOURNAL_MIN_BLOCKS: u64 = 64;
+/// Образов в открытой транзакции, после которых она уходит в кольцо сама.
+pub const OPEN_IMAGES_MAX: usize = 256;
+/// Блоков метаданных в памяти, после которых пора делать checkpoint.
+pub const CACHE_BLOCKS_MAX: usize = 2048;
+/// Сколько правки ждут в памяти (нс): дольше этого обрыв питания не
+/// уносит ничего (НФТ-3).
+pub const COMMIT_DEADLINE_NS: u64 = 5_000_000_000;
 
 // ---- Деревья свободного места AG (§4.8; M2) --------------------------------
 
@@ -108,6 +117,12 @@ pub const AGT_LEAF_MAX: usize = (BLK - 4 - AGT_HDR) / AGT_LEAF_REC;
 pub const AGT_INT_MAX: usize = (BLK - 4 - AGT_HDR) / AGT_INT_REC;
 /// Предел глубины дерева (§9).
 pub const AGT_DEPTH_MAX: u32 = 8;
+/// Блоков, которые аллокатор держит в каждой AG под рост своих деревьев и
+/// таблицы объектов: checkpoint обязан состояться и на полном томе.
+pub const AG_RESERVE_BLOCKS: u64 = 8;
+/// Свободных блоков кольца, с которыми открывается группа: внутри неё
+/// checkpoint невозможен.
+pub const GROUP_ROOM_BLOCKS: u64 = 256;
 /// Предохранитель цикла назначения LBA новым узлам.
 pub const AGT_ASSIGN_GUARD: usize = 4096;
 
@@ -174,9 +189,6 @@ pub const INDEX_LIMIT_MAX: usize = 64;
 /// Верхняя граница сериализации зеркала: больше — зеркало пишется
 /// без термов содержимого (только имена, флаг деградации).
 pub const INDEX_SERIALIZE_MAX: usize = 1 << 20;
-/// Грязных документов, при котором следующий барьер догоняет зеркало
-/// досрочно (не ждать FSYNC/закрытия).
-pub const INDEX_DIRTY_DOCS_MAX: usize = 32;
 /// Глубина цепочки родителей при сборке пути ответа (страховка от
 /// повреждённых колец, которых быть не должно).
 pub const INDEX_PATH_DEPTH_MAX: usize = 256;

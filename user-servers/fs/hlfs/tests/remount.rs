@@ -13,11 +13,15 @@ use hlfs::mkfs::{mkfs, MkfsOpts};
 use hlfs::volume::Volume;
 
 fn fresh(seed: bool) -> MemDevice {
-    let mut dev = MemDevice::new(4096);
+    sized(4096, seed)
+}
+
+fn sized(blocks: u64, seed: bool) -> MemDevice {
+    let mut dev = MemDevice::new(blocks);
     let embed = if seed { vec![("seed.bin".to_string(), vec![5u8; 70_000])] } else { vec![] };
     mkfs(
         &mut dev,
-        &MkfsOpts { vol_blocks: 4096, journal_len_blocks: 0, ag_size_blocks: 0, cluster_cap: 16384, uuid: [7; 16], time_ns: 1, embed },
+        &MkfsOpts { vol_blocks: blocks, journal_len_blocks: 0, ag_size_blocks: 0, cluster_cap: 16384, uuid: [7; 16], time_ns: 1, embed },
     )
     .unwrap();
     dev
@@ -81,4 +85,24 @@ fn a_damaged_journal_superblock_still_mounts_with_the_newest_commit() {
     again.create("/more", b"x").unwrap();
     let mut third = Volume::mount(again.into_device()).unwrap();
     assert_eq!(contents(&mut third, "/more"), b"x");
+}
+
+/// Every file used to leave a 15-block hole, and at the 253rd free extent
+/// the free-space tree split and lost its left half: ~245 plain creates
+/// gave one block to two owners (found 2026-12-23).
+#[test]
+fn a_directory_of_a_thousand_files_keeps_every_block_to_one_owner() {
+    let mut v = Volume::mount(sized(1 << 15, false)).unwrap();
+    for i in 0..1000u32 {
+        v.create(&format!("/f{i}"), &bytes(i as usize % 9000, i as u8)).unwrap();
+        if i % 3 == 0 {
+            v.remove(&format!("/f{}", i / 2)).unwrap();
+            v.create(&format!("/f{}", i / 2), &bytes(5000, 7)).unwrap();
+        }
+        if i % 250 == 249 {
+            v = Volume::mount(v.into_device()).unwrap();
+        }
+    }
+    let rep = hlfs::fsck::fsck_level2(v.into_device());
+    assert!(rep.healthy(), "{}", rep.summary());
 }

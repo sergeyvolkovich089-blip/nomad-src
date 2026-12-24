@@ -681,16 +681,71 @@ pub fn peer_progress(
     doorbell: CapHandle,
     kind: CapKind,
 ) -> impl FnMut() -> Result<(), SessionError> {
-    let deadline = crate::time::time_now().ok()
-        .zip(crate::time::time_freq().ok().filter(|&freq| freq != 0))
-        .map(|(now, freq)| now.saturating_add(freq.saturating_mul(10)));
+    progress(doorbell, kind, 10, None)
+}
+
+/// [`peer_progress`] with the bound the peer's own work needs: a wait
+/// shorter than that turns a slow answer into a dead session. A short wait
+/// yields; past [`YIELD_MS`] it naps, so a peer busy for seconds does not
+/// cost a CPU. Not for a caller that serves others between two steps: they
+/// would wait for each nap.
+pub fn peer_progress_for(
+    doorbell: CapHandle,
+    kind: CapKind,
+    seconds: usize,
+) -> impl FnMut() -> Result<(), SessionError> {
+    progress(doorbell, kind, seconds, Some(Nap(None)))
+}
+
+fn progress(
+    doorbell: CapHandle,
+    kind: CapKind,
+    seconds: usize,
+    mut nap: Option<Nap>,
+) -> impl FnMut() -> Result<(), SessionError> {
+    let freq = crate::time::time_freq().ok().filter(|&freq| freq != 0);
+    let start = crate::time::time_now().ok();
+    let clock = start.zip(freq);
     move || {
         let mut info = [0u64; 4];
         check(crate::cap::cap_info(doorbell, kind, info.as_mut_ptr() as usize, 32))?;
-        if deadline.is_some_and(|end| crate::time::time_now().ok().is_some_and(|now| now >= end)) {
-            return Err(SessionError::Closed);
+        if let Some(((start, freq), now)) = clock.zip(crate::time::time_now().ok()) {
+            let waited = now.saturating_sub(start);
+            if waited >= freq.saturating_mul(seconds) {
+                return Err(SessionError::Closed);
+            }
+            let long = waited >= freq / 1000 * YIELD_MS;
+            if let Some(nap) = nap.as_mut().filter(|_| long)
+                && nap.until(now.saturating_add(freq / 1000))
+            {
+                return Ok(());
+            }
         }
         check(crate::task::task_yield()).map(|_| ())
+    }
+}
+
+const YIELD_MS: usize = 5;
+
+/// A sleep handle made at the first long wait and given back with it.
+struct Nap(Option<CapHandle>);
+
+impl Nap {
+    fn until(&mut self, deadline: usize) -> bool {
+        if self.0.is_none() {
+            self.0 = crate::sleep::sleep_handle_create().ok().map(CapHandle);
+        }
+        self.0.is_some_and(|handle| {
+            crate::sleep::sleep_wait_until(handle, CapKind::Owned, deadline).err().is_none()
+        })
+    }
+}
+
+impl Drop for Nap {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = crate::cap::cap_destroy_owned(handle);
+        }
     }
 }
 

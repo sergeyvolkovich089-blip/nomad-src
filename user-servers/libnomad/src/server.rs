@@ -1007,11 +1007,15 @@ impl ServerLoop {
 /// Sends one `IRQ` doorbell word to a server's own loop (the demux
 /// worker's half of the IRQ plane).
 pub fn irq_notify(self_sender: CapHandle, line: u64) -> Result<(), u32> {
-    let word = wire::doorbell(wire::door::IRQ, 0, 0, line & 0xFFFF_FFFF);
-    match ipc::ipc_try_send(self_sender, CapKind::Ref, word as usize) {
+    match ipc::ipc_try_send(self_sender, CapKind::Ref, irq_word(line)) {
         SysResult::Ok(_) => Ok(()),
         SysResult::Err(c) => Err(c),
     }
+}
+
+/// The word itself, for a sender that owns the door (the supervisor).
+pub fn irq_word(line: u64) -> usize {
+    wire::doorbell(wire::door::IRQ, 0, 0, line & 0xFFFF_FFFF) as usize
 }
 
 #[cfg(test)]

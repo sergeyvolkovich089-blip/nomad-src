@@ -2,7 +2,7 @@
 //! копится в памяти и уходит на диск целыми группами кластеров.
 
 use hlfs::block::{BlockDevice, MemDevice};
-use hlfs::err::HlfsResult;
+use hlfs::err::{HlfsError, HlfsResult};
 use hlfs::fsck::fsck_level2;
 use hlfs::mkfs::{mkfs, MkfsOpts};
 use hlfs::volume::Volume;
@@ -159,4 +159,57 @@ fn many_open_tails_stay_within_the_budget() {
         let at = 31 * step as u64 + 7;
         assert_eq!(v.read_to_vec(oid, at, 64).unwrap(), pattern(oid * 1000 + at, 64));
     }
+}
+
+/// Что владелец тома видит о несброшенных правках: число меняется с каждой,
+/// барьер их снимает, внутри группы спрашивать рано.
+#[test]
+fn the_owner_sees_what_is_not_on_the_medium() {
+    let mut v = volume(4096);
+    assert_eq!(v.unsynced(), None);
+    let oid = v.create("/f", b"").unwrap();
+    let created = v.unsynced().expect("создание");
+    v.sync().unwrap();
+    assert_eq!(v.unsynced(), None);
+    v.write(oid, 0, b"tail").unwrap();
+    let tail = v.unsynced().expect("хвост");
+    v.write(oid, 4, b"tail").unwrap();
+    assert!(created < tail && v.unsynced() > Some(tail));
+    v.group_begin().unwrap();
+    v.create("/g", b"").unwrap();
+    assert_eq!(v.unsynced(), None);
+    v.group_commit().unwrap();
+    assert!(v.unsynced().is_some());
+    v.commit().unwrap();
+    assert_eq!(v.unsynced(), None);
+}
+
+/// Хвост, которому не нашлось места, не пропадает: байты приняты.
+#[test]
+fn a_tail_without_room_stays_in_memory() {
+    let mut v = volume(1536);
+    let oid = v.create("/log", b"").unwrap();
+    v.write(oid, 0, &pattern(0, 60_000)).unwrap();
+    // Место кончилось уже после того, как их приняли.
+    let mut fillers = Vec::new();
+    for size in [400_000, 40_000, 4000, 0] {
+        for i in 0.. {
+            let name = format!("/fill-{size}-{i}");
+            match v.create(&name, &vec![1; size]) {
+                Ok(_) => fillers.push(name),
+                Err(HlfsError::NoSpace) => break,
+                Err(e) => panic!("{name}: {e}"),
+            }
+        }
+    }
+    assert!(matches!(v.settle(oid), Err(HlfsError::NoSpace)));
+    assert!(matches!(v.sync(), Err(HlfsError::NoSpace)));
+    assert_eq!(v.read_to_vec(oid, 0, 60_000).unwrap(), pattern(0, 60_000));
+    for name in &fillers[..3] {
+        v.remove(name).unwrap();
+    }
+    v.sync().unwrap();
+    let mut v = Volume::mount(v.into_device()).unwrap();
+    assert_eq!(v.read_to_vec(oid, 0, 60_000).unwrap(), pattern(0, 60_000));
+    assert!(fsck_level2(v.into_device().inner).healthy());
 }

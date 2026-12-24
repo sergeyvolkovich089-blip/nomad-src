@@ -38,6 +38,9 @@ pub const DEFAULT_CACHE_BLOCKS: usize = 1024;
 /// The readahead ceiling in blocks when the device allows more.
 pub const MAX_READAHEAD: usize = 32;
 
+/// The longest written run (blocks) that enters the cache whole.
+const WRITE_ALLOCATE: usize = 64;
+
 struct Line {
     lba: u64,
     referenced: bool,
@@ -136,6 +139,15 @@ impl<D: BlockDevice> CachedDevice<D> {
         line.referenced = true;
     }
 
+    /// The media's state is unknown: the next read asks it. The slot stays
+    /// allocated, a free victim.
+    fn forget(&mut self, lba: u64) {
+        if let Some(slot) = self.index.remove(&lba) {
+            self.lines[slot].referenced = false;
+            self.lines[slot].lba = u64::MAX;
+        }
+    }
+
     fn lookup(&mut self, lba: u64, buf: &mut [u8]) -> bool {
         match self.index.get(&lba) {
             Some(&slot) => {
@@ -215,6 +227,21 @@ impl<D: BlockDevice> BlockDevice for CachedDevice<D> {
         self.inner.max_transfer_blocks()
     }
 
+    /// A long run refreshes the lines it covers and takes no new ones: one
+    /// big file must not push every directory out.
+    fn write_blocks(&mut self, lba: u64, data: &[u8]) -> HlfsResult<()> {
+        let result = self.inner.write_blocks(lba, data);
+        let all = data.len() / BLK <= WRITE_ALLOCATE;
+        for (at, block) in (lba..).zip(data.chunks_exact(BLK)) {
+            if result.is_err() {
+                self.forget(at);
+            } else if all || self.index.contains_key(&at) {
+                self.insert(at, block);
+            }
+        }
+        result
+    }
+
     fn write_block(&mut self, lba: u64, data: &[u8; BLK], fua: bool) -> HlfsResult<()> {
         match self.inner.write_block(lba, data, fua) {
             Ok(()) => {
@@ -222,12 +249,7 @@ impl<D: BlockDevice> BlockDevice for CachedDevice<D> {
                 Ok(())
             }
             Err(e) => {
-                // The media's state is unknown: the next read asks it.
-                if let Some(slot) = self.index.remove(&lba) {
-                    // The slot stays allocated; mark it a free victim.
-                    self.lines[slot].referenced = false;
-                    self.lines[slot].lba = u64::MAX;
-                }
+                self.forget(lba);
                 Err(e)
             }
         }
@@ -270,6 +292,49 @@ mod tests {
         assert_eq!(back[0], 0xAA, "write-through");
         c.read_block(3, &mut back).unwrap();
         assert_eq!(back[0], 0xAA);
+    }
+
+    /// A device that takes the first `left` blocks of what it is given.
+    struct Short(MemDevice, usize);
+
+    impl BlockDevice for Short {
+        fn nblocks(&self) -> u64 {
+            self.0.nblocks()
+        }
+        fn read_block(&mut self, lba: u64, buf: &mut [u8; BLK]) -> HlfsResult<()> {
+            self.0.read_block(lba, buf)
+        }
+        fn write_block(&mut self, lba: u64, data: &[u8; BLK], fua: bool) -> HlfsResult<()> {
+            if self.1 == 0 {
+                return Err(crate::err::HlfsError::Io("full".into()));
+            }
+            self.1 -= 1;
+            self.0.write_block(lba, data, fua)
+        }
+        fn flush(&mut self) -> HlfsResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_written_run_is_what_the_next_read_sees() {
+        let mut c = CachedDevice::with_capacity(Short(dev(256), usize::MAX), 100);
+        let mut b = [0u8; BLK];
+        c.read_block(5, &mut b).unwrap();
+        for n in [3usize, 80] {
+            c.write_blocks(4, &vec![n as u8; n * BLK]).unwrap();
+            for lba in 4..4 + n as u64 {
+                c.read_block(lba, &mut b).unwrap();
+                assert_eq!(b, [n as u8; BLK], "run of {n}, block {lba}");
+            }
+        }
+        // A run cut short by the device: both halves come from the media.
+        c.inner_mut().1 = 2;
+        assert!(c.write_blocks(4, &vec![9; 4 * BLK]).is_err());
+        for (lba, want) in [(5, 9), (6, 80)] {
+            c.read_block(lba, &mut b).unwrap();
+            assert_eq!(b[0], want, "block {lba}");
+        }
     }
 
     #[test]

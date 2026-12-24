@@ -36,6 +36,10 @@ bool be_irq_attach(uint32_t gsi, bool level, bool low);
 bool be_irq_wait(uint32_t ms);
 void be_irq_done(void);
 
+/* Before the machine stops: every volume on its medium. False when that
+ * did not happen within `ms`. */
+bool be_sync_volumes(uint32_t ms);
+
 uint64_t be_now_ns(void);
 void be_sleep_ms(uint64_t ms);
 void be_log(const char *line);

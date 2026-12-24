@@ -505,7 +505,8 @@ impl<D: BlockDevice> Volume<D> {
     /// Загрузка индекса при монтировании: зеркало из [`OID_INDEX`],
     /// при порче или отсутствии — перестройка обходом тома (поиск
     /// живёт в памяти, зеркало догонит на первом барьере).
-    pub(crate) fn index_load(&mut self) -> TermIndex {
+    /// `replayed` — журнал доиграл правки, которых зеркало не видело.
+    pub(crate) fn index_load(&mut self, replayed: bool) -> TermIndex {
         // Зеркало читается? Запись жива, голова разбирается —
         // пробуем сериализацию; сбой объекта (не байтов) — ремонт.
         let mut repair = false;
@@ -519,7 +520,7 @@ impl<D: BlockDevice> Volume<D> {
                                     // Зеркало могло отстать от тома: сбой
                                     // после последнего барьера (суперблок
                                     // DIRTY) или другой набор объектов.
-                                    if self.sb.state == SB_DIRTY || !self.index_covers(&idx) {
+                                    if replayed || self.sb.state == SB_DIRTY || !self.index_covers(&idx) {
                                         return self.index_reconcile(idx);
                                     }
                                     return idx;
@@ -685,19 +686,14 @@ impl<D: BlockDevice> Volume<D> {
         self.index.stat()
     }
 
-    /// Догнать зеркало индекса (барьер: `commit`/групповая фиксация/
-    /// размонтирование/закрытие последнего дескриптора). Грязные
-    /// документы токенизируются — кроме хвостатых (байты ещё не на
-    /// носителе: призраков не бывает), их зеркальная запись остаётся
-    /// без термов содержимого до сброса хвоста. Запись зеркала — своя
-    /// транзакция после пользовательских данных; ошибка — наверх
-    /// (барьер честен и для индекса).
+    /// Догнать зеркало индекса: размонтирование ([`Volume::commit`]) и, по
+    /// желанию владельца тома, простой. Это кеш: отставшее зеркало
+    /// монтирование сверяет с каталогами, поэтому обычный барьер его не
+    /// ждёт. Грязные документы токенизируются — кроме хвостатых (байты ещё
+    /// не на носителе: призраков не бывает), их запись остаётся без термов
+    /// содержимого до сброса хвоста.
     pub fn index_flush(&mut self) -> HlfsResult<()> {
-        if self.index_flushing || !self.index.mirror_dirty || self.poisoned {
-            return Ok(());
-        }
-        if self.group.is_some() {
-            // Внутри группы зеркало не пишется: group_commit догонит.
+        if !self.index.mirror_dirty || self.poisoned || self.grouped {
             return Ok(());
         }
         if self.obj_index(OID_INDEX).is_none() && !self.index_repair {
@@ -706,57 +702,28 @@ impl<D: BlockDevice> Volume<D> {
             self.index.degraded = true;
             return Ok(());
         }
-        self.index_flushing = true;
-        let r = (|| {
-            if self.index_repair {
-                self.index_recreate_mirror()?;
-                self.index_repair = false;
-            }
-            let tailed: Vec<u64> = self.tails.keys().copied().collect();
-            let dirty: Vec<u64> = self
-                .index
-                .content_dirty
-                .iter()
-                .copied()
-                .filter(|oid| !tailed.contains(oid))
-                .collect();
-            for oid in dirty {
-                self.index_tokenize(oid);
-            }
-            let Some(bytes) = self.index.serialize(&tailed) else {
-                self.index.degraded = true;
-                return Ok(());
-            };
-            // Запись не сжимает размер (`new_size = max(end, size)`):
-            // усечение хвоста зеркала — той же транзакцией барьера,
-            // чтобы читатель не видел «лишние» байты прошлой
-            // сериализации (fsck проверяет точное исчерпание).
-            let shrink_to = self
-                .stat_stored(OID_INDEX)
-                .ok()
-                .filter(|st| st.size > bytes.len() as u64)
-                .map(|_| bytes.len() as u64);
-            self.write_direct(OID_INDEX, 0, &bytes)?;
-            if let Some(new_len) = shrink_to {
-                self.truncate(OID_INDEX, new_len)?;
-            }
-            self.index.mirror_synced(&tailed);
-            Ok(())
-        })();
-        self.index_flushing = false;
-        r
-    }
-
-    /// Досрочное догонение: грязных документов больше
-    /// [`INDEX_DIRTY_DOCS_MAX`] — не ждать барьера (вызывается из
-    /// хуков мутаций; внутри группы и отравленного тома — no-op).
-    pub(crate) fn index_catch_up(&mut self) {
-        if self.index_flushing || self.group.is_some() || self.poisoned {
-            return;
+        if self.index_repair {
+            self.index_recreate_mirror()?;
+            self.index_repair = false;
         }
-        if self.index.content_dirty.len() > INDEX_DIRTY_DOCS_MAX {
-            let _ = self.index_flush();
+        let tailed: Vec<u64> = self.tails.keys().copied().collect();
+        let dirty: Vec<u64> = self
+            .index
+            .content_dirty
+            .iter()
+            .copied()
+            .filter(|oid| !tailed.contains(oid))
+            .collect();
+        for oid in dirty {
+            self.index_tokenize(oid);
         }
+        let Some(bytes) = self.index.serialize(&tailed) else {
+            self.index.degraded = true;
+            return Ok(());
+        };
+        self.replace_content(OID_INDEX, &bytes)?;
+        self.index.mirror_synced(&tailed);
+        Ok(())
     }
 
     /// Проиграть журнал обратных шагов индекса с конца (откат группы

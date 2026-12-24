@@ -170,13 +170,15 @@ impl hlfs::block::BlockDevice for Slice {
         self.write_sectors(lba * per, data, fua).map_err(hlfs_error)
     }
 
+    // `locate` holds a run to the slice's end.
     fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> HlfsResult<()> {
-        let blocks = (buf.len() / BLK) as u64;
-        if buf.len() % BLK != 0 || lba.checked_add(blocks).is_none_or(|end| end > self.nblocks()) {
-            return Err(HlfsError::Range);
-        }
-        let per = self.per_block().ok_or(HlfsError::Range)?;
-        self.read_sectors(lba * per, buf).map_err(hlfs_error)
+        let at = self.per_block().and_then(|per| lba.checked_mul(per)).ok_or(HlfsError::Range)?;
+        self.read_sectors(at, buf).map_err(hlfs_error)
+    }
+
+    fn write_blocks(&mut self, lba: u64, data: &[u8]) -> HlfsResult<()> {
+        let at = self.per_block().and_then(|per| lba.checked_mul(per)).ok_or(HlfsError::Range)?;
+        self.write_sectors(at, data, false).map_err(hlfs_error)
     }
 
     fn max_transfer_blocks(&self) -> usize {

@@ -1,4 +1,4 @@
-//! # hlfs — ядро файловой системы HLFS (версия 0.4)
+//! # hlfs — ядро файловой системы HLFS (версия 0.5)
 //!
 //! Спецификация: `HLFS-spec-0.2.md`, раздел 3.4: одна `no_std`-библиотека
 //! со всей логикой формата. M0: формат, CRC32C, SipHash-1-3, головы
@@ -30,9 +30,12 @@ pub mod format;
 pub mod allocator;
 pub mod fsck;
 pub mod index;
-pub mod journal;
+pub mod legacy;
+pub mod log;
 pub mod mkfs;
 pub mod ops;
 pub mod sip;
+pub mod table;
 pub mod tail;
+pub mod txn;
 pub mod volume;

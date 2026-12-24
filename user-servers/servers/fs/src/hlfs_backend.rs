@@ -47,8 +47,8 @@
 //! - **the write plane is live** (the 2026-11-15 round: create /
 //!   write / remove / rename ride `create_in`/`write`/`remove_in`/
 //!   `rename_in` — one hlfs transaction per op, the undo ledger and
-//!   the NoSpace word underneath); `flush` is the journal checkpoint
-//!   (FSYNC's real customer, plan #1). Still absent by hlfs's own
+//!   the NoSpace word underneath); `flush` commits the
+//!   journal (FSYNC's real customer, plan #1), `unmount` checkpoints it. Still absent by hlfs's own
 //!   vocabulary: symlinks (`Unsupported` — the feature never existed
 //!   here, not an era) and `truncate` (no hlfs verb yet — the trait's
 //!   read-only default answers).
@@ -259,16 +259,14 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
         Ok(want as u32)
     }
 
-    /// The last handle closed: the file's append tail goes to the disk
-    /// (hlfs::tail; a later error would have no one to answer to, so
-    /// it is the volume's own poison word if the write failed), and
-    /// the index's mirror catches up (§13's own barrier — the tail's
-    /// terms become durable words, not just memory).
+    /// The last handle closed: the file's append tail leaves memory for
+    /// the volume's open transaction. Not a fence: that is FSYNC, or the
+    /// server's timer (`unsynced`). An error has no one to answer to: the
+    /// tail stays and the next fence reports it.
     fn release(&mut self, node: NodeId) {
         if !self.read_only {
             let mut vol = self.vol.borrow_mut();
             let _ = vol.settle(node as u64);
-            let _ = vol.index_flush();
         }
     }
 
@@ -366,8 +364,6 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
     // `window` keeps the trait's copying-backing default (None): the
     // volume's bytes live in BlockDevice pages, not in a frame the
     // server holds — READ_WINDOW materializes through the core.
-    // `release` keeps the no-op default: OIDs are never reused, a
-    // closed handle has nothing to reclaim.
 
     /// TRUNCATE (v10): hlfs 0.4's own verb — усечение/рост одной
     /// транзакцией (граничный кластер — копией при записи, рост —
@@ -405,17 +401,26 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
         })
     }
 
-    /// The durability fence (plan #1): the journal checkpoint. A
+    /// The durability fence (plan #1): one journal transaction. A
     /// poisoned volume answers `Io` — it needs a remount, not a fence.
     fn flush(&mut self) -> Result<(), FsError> {
         if self.read_only {
             return Ok(());
         }
-        let mut vol = self.vol.borrow_mut();
-        if vol.poisoned {
-            return Err(FsError::Io);
+        self.vol.borrow_mut().sync().map_err(Self::hlfs_err)
+    }
+
+    /// The checkpoint: every block at home, the index mirror current, the
+    /// superblocks marked clean.
+    fn unmount(&mut self) -> Result<(), FsError> {
+        if self.read_only {
+            return Ok(());
         }
-        vol.commit().map_err(Self::hlfs_err)
+        self.vol.borrow_mut().commit().map_err(Self::hlfs_err)
+    }
+
+    fn unsynced(&self) -> Option<u64> {
+        self.vol.borrow().unsynced()
     }
 
     /// Группы реальны (план #4): одна транзакция журнала на батч.
