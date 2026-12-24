@@ -38,7 +38,8 @@ use alloc::vec::Vec;
 use nipc::MpmcQueue;
 
 use alloc::sync::{Arc, Weak};
-use spin::{Mutex, Once};
+use ksync::Mutex;
+use spin::Once;
 
 use crate::capability::{
     decode_object_index, decode_object_type, encode_object_id, CapabilityReference,
