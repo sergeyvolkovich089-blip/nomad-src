@@ -1,13 +1,11 @@
 //! What the two IOMMU drivers (VT-d in [`crate::iommu`], AMD-Vi in
 //! [`crate::amd_iommu`]) share: pages for the tables the hardware reads,
-//! a domain's tree of translation tables, the ids of live domains, the
-//! memory the firmware reserves for its devices, and the timer's look at
-//! the fault logs.
+//! a domain's tree of translation tables, the ids of live domains and the
+//! memory the firmware reserves for its devices.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use system_types::traits::iommu::{DeviceId, DmaAddress, DmaFlags, IommuBackend, IommuDomain, IommuError};
 use system_types::traits::vm::{MapError, PageSize, PhysicalAddress, SystemPageAllocator};
@@ -386,35 +384,6 @@ impl IommuDomain for DomainTables {
     }
 }
 
-/// An IOMMU whose log of refused DMA and interrupts the timer reads:
-/// without that a fault is silent, the device just does not answer.
-pub(crate) trait FaultLog: Sync {
-    /// Called from an interrupt: no waiting for locks, no allocation.
-    fn report_faults(&self);
-}
-
-static WATCHED: spin::Once<&'static dyn FaultLog> = spin::Once::new();
-/// TSC of the last look.
-static LAST_LOOK: AtomicU64 = AtomicU64::new(0);
-
-/// From now on the timer reads this log.
-pub(crate) fn watch(iommu: &'static dyn FaultLog) {
-    WATCHED.call_once(|| iommu);
-}
-
-/// The timer's look, once in about 0.1 s (2^28 cycles) for all CPUs.
-pub(crate) fn poll_faults() {
-    let Some(iommu) = WATCHED.get() else { return };
-    // SAFETY: the counter is there on every x86-64.
-    let now = unsafe { core::arch::x86_64::_rdtsc() };
-    let last = LAST_LOOK.load(Ordering::Relaxed);
-    if now.wrapping_sub(last) >= 1 << 28
-        && LAST_LOOK.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
-        iommu.report_faults();
-    }
-}
-
 /// Gives every page of a domain's table tree back to `alloc`; `levels` —
 /// how many tables a walk goes through.
 ///
@@ -514,6 +483,7 @@ impl DomainIds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::Ordering;
     use crate::test_support;
 
     #[test]

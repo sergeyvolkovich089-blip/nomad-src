@@ -46,6 +46,15 @@ const IRES: u32 = 1 << 25;
 const IRTPS: u32 = 1 << 24;
 const LEVELS: u32 = TES | QIES | IRES;
 
+// Fault status: a fault is lost, one is recorded, the queue has stopped.
+const PFO: u32 = 1 << 0;
+const PPF: u32 = 1 << 1;
+const IQE: u32 = 1 << 4;
+const STATUS: u32 = 0x73;
+// Fault event control: held back, waiting.
+const IM: u32 = 1 << 31;
+const IP: u32 = 1 << 30;
+
 /// Fault reasons (table 24 of the specification).
 pub const NO_ROOT: u8 = 0x01;
 pub const NO_CONTEXT: u8 = 0x02;
@@ -81,6 +90,11 @@ pub struct Unit {
     iqt: u64,
     pmen: u32,
     fsts: u32,
+    fectl: u32,
+    /// FEDATA, FEADDR, FEUADDR.
+    event: [u32; 3],
+    /// Messages the unit itself has sent.
+    pub messages: Vec<Interrupt>,
     faults: [[u64; 2]; 2],
     contexts: BTreeMap<u16, [u64; 2]>,
     /// `(domain id, page)` → its leaf entry (0: known to be absent).
@@ -107,6 +121,9 @@ impl Unit {
             iqt: 0,
             pmen: 0,
             fsts: 0,
+            fectl: IM,
+            event: [0; 3],
+            messages: Vec::new(),
             faults: [[0; 2]; 2],
             contexts: BTreeMap::new(),
             pages: BTreeMap::new(),
@@ -130,6 +147,15 @@ impl Unit {
         self
     }
 
+    /// And did not look at its errors: a stopped queue, a lost fault, an
+    /// interrupt of its own.
+    pub fn with_old_errors(mut self) -> Self {
+        self.fsts = PFO | PPF | IQE;
+        self.faults[0] = [0x9000, 1 << 63 | 5 << 32 | 0x10];
+        (self.fectl, self.event) = (0, [0x99, 0xFEE0_0000, 0]);
+        self
+    }
+
     fn coherent(&self) -> bool {
         self.ecap & ECAP_C != 0
     }
@@ -143,6 +169,7 @@ impl Unit {
             0x00 => 0x10,
             0x1C => self.gsts,
             0x34 => self.fsts | self.first_fault() << 8,
+            0x38 => self.fectl,
             0x64 => self.pmen,
             0x80 => self.iqh as u32,
             0x88 => self.iqt as u32,
@@ -178,7 +205,20 @@ impl Unit {
     fn write32(&mut self, off: u64, v: u32) {
         match off {
             0x18 => self.command(v),
-            0x34 => self.fsts &= !(v & 0x71),
+            0x34 => {
+                self.fsts &= !(v & (PFO | IQE | 0x60));
+                self.settle();
+            }
+            0x38 => {
+                assert_eq!(v & !IM, 0, "FECTL: reserved bits");
+                self.fectl = self.fectl & !IM | v;
+                self.send();
+            }
+            0x3C | 0x40 | 0x44 => {
+                assert!(self.fectl & IM != 0, "the message changes while it may be sent");
+                assert!(off != 0x44 || self.ecap & ECAP_EIM != 0, "FEUADDR is reserved here");
+                self.event[(off - 0x3C) as usize / 4] = v;
+            }
             0x64 => self.pmen = v & 1 << 31 | v >> 31,
             0x88 => {
                 assert_eq!(v & 0xF, 0);
@@ -192,8 +232,9 @@ impl Unit {
                 let record = &mut self.faults[(off - 0x20C) as usize / 16];
                 record[1] &= !(u64::from(v) << 32 & 1 << 63);
                 if self.faults.iter().all(|f| f[1] >> 63 == 0) {
-                    self.fsts &= !2;
+                    self.fsts &= !PPF;
                 }
+                self.settle();
             }
             _ => panic!("no 32-bit register at {off:#x}"),
         }
@@ -231,14 +272,13 @@ impl Unit {
             return;
         }
         while self.iqh != self.iqt {
-            if self.deaf || self.fsts & 1 << 4 != 0 {
+            if self.deaf || self.fsts & IQE != 0 {
                 return;
             }
             let at = (self.iqa & !0xFFF) + self.iqh;
             let d = [self.word(at), self.word(at + 8)];
             if !self.execute(d) {
-                self.fsts |= 1 << 4;
-                return;
+                return self.condition(IQE);
             }
             self.done.push(d);
             self.iqh = (self.iqh + 16) % 4096;
@@ -448,10 +488,40 @@ impl Unit {
         match self.faults.iter_mut().find(|f| f[1] >> 63 == 0) {
             Some(free) => {
                 *free = [info, 1 << 63 | u64::from(read) << 62 | u64::from(reason) << 32 | u64::from(id)];
-                self.fsts |= 2;
+                self.condition(PPF);
             }
-            None => self.fsts |= 1,
+            None => self.condition(PFO),
         }
+    }
+
+    // ---------- Its own interrupt (section 7.3) ----------
+
+    /// Something to report: an interrupt, unless software has not dealt
+    /// with the last one yet.
+    fn condition(&mut self, status: u32) {
+        let before = self.fsts;
+        self.fsts |= status;
+        if before & STATUS == 0 {
+            self.fectl |= IP;
+            self.send();
+        }
+    }
+
+    /// Nothing is left to report.
+    fn settle(&mut self) {
+        if self.fsts & STATUS == 0 {
+            self.fectl &= !IP;
+        }
+    }
+
+    fn send(&mut self) {
+        if self.fectl & (IM | IP) != IP {
+            return;
+        }
+        self.fectl &= !IP;
+        let [data, address, upper] = self.event;
+        assert_eq!((address >> 20, address & 0xFFF, upper & 0xFF), (0xFEE, 0, 0));
+        self.messages.push(Interrupt { vector: data as u8, apic: address >> 12 & 0xFF | upper, level: false });
     }
 
     /// Fault records in use and the overflow bit.

@@ -29,6 +29,7 @@ use spin::Once;
 use system_types::traits::irq::{IrqError, IrqHandler, IrqId, IpiHandler, LocalIntc};
 
 use crate::apic::lapic;
+use crate::faults::FAULT_VECTOR;
 use crate::idt::PreemptFrame;
 use crate::tlb::TLB_VECTOR_U8;
 
@@ -53,7 +54,7 @@ pub const MAX_GSI: u32 = 24;
 pub const WAKE_VECTOR: u8 = 0xFB;
 
 /// База пула векторов MSI (шаг 25: линии MSI/MSI-X). 0x50 — после
-/// IRQ-зоны IO-APIC (0x20..0x37), таймера (0x40) и резерва VT-d
+/// IRQ-зоны IO-APIC (0x20..0x37), таймера (0x40) и отказов IOMMU
 /// (0x41); ниже IPI TLB 0xFA и WAKE 0xFB. Пул 0x50..=0xAF — 96
 /// векторов, биекция с доменом MSI-линий `IrqId` (см. traits/irq.rs):
 /// `vector = MSI_VECTOR_BASE + (irq - MSI_IRQ_BASE)`. На приёме вектор
@@ -176,7 +177,7 @@ pub fn handle_gsi(vector: u8) {
 /// перевзвода не произойдёт) и ДО возврата (прозрачный путь юзера).
 /// Обработчик может уйти свитчем вытеснения и не вернуться.
 pub fn handle_timer(frame: &mut PreemptFrame) {
-    crate::iommu_tables::poll_faults();
+    crate::faults::poll();
     if let Some(f) = DISPATCH.timer.get() {
         f(frame);
     }
@@ -209,7 +210,8 @@ fn handle_ipi(vector: u8, handler: &Once<Box<dyn IpiHandler + Send + Sync>>) {
 // ---------- Хелперы для ядра ----------
 
 /// Точка диспетчеризации по вектору (вызывается naked-стабом).
-/// Разделение по диапазонам: линии / таймер / MSI-пул / wake-IPI.
+/// Разделение по диапазонам: линии / таймер / отказы IOMMU / MSI-пул /
+/// wake-IPI.
 pub fn dispatch_vector(vector: u8) {
     match vector {
         v if v >= IRQ_BASE_VECTOR && v < IRQ_BASE_VECTOR + MAX_GSI as u8 => handle_gsi(v),
@@ -221,6 +223,10 @@ pub fn dispatch_vector(vector: u8) {
             // Путь ниже — страховка для «старого» вызова без кадра НЕ
             // существует: вектор замаплен на новый стаб жёстко.
             unreachable!("TIMER_VECTOR диспетчеризуется напрямую из timer_preempt_stub");
+        }
+        FAULT_VECTOR => {
+            crate::faults::interrupt();
+            lapic().eoi(IrqId::new(u32::from(FAULT_VECTOR)));
         }
         WAKE_VECTOR => handle_ipi(WAKE_VECTOR, &DISPATCH.wake),
         TLB_VECTOR_U8 => handle_ipi(TLB_VECTOR_U8, &DISPATCH.tlb),

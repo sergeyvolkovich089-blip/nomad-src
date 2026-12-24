@@ -135,6 +135,21 @@ impl DebugSink for SerialSink {
 /// which beats losing the panic.
 pub struct PanicSink;
 
+/// For interrupt handlers: the kernel's log gets the text in any case,
+/// the port only if it is free. The interrupted code may hold it.
+pub fn log_from_interrupt(s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    crate::klog::push(s.as_bytes());
+    for _ in 0..1 << 12 {
+        if let Some(mut slot) = PORT.try_lock() {
+            return write_port(&mut slot, s);
+        }
+        core::hint::spin_loop();
+    }
+}
+
 impl FmtWrite for PanicSink {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         crate::klog::push(s.as_bytes());

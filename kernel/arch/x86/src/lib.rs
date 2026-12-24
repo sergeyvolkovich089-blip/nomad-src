@@ -56,6 +56,7 @@ pub mod amd_iommu;
 pub mod apic;
 pub mod debug;
 pub mod dmar;
+pub mod faults;
 pub mod fpu;
 pub mod gdt;
 pub mod harden;

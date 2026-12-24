@@ -42,7 +42,7 @@ use core::ptr;
 
 use crate::debug;
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use amd_iommu::cmd::{CompletionWait, InvalidateDevTabEntry, InvalidateIommuPages, Opcode};
 use amd_iommu::dte::{DeviceTableEntry, PagingMode};
 use amd_iommu::ivrs::{dte_setting, DeviceRange, EntryType, Ivhd, IvrsTable, SpecialDevice};
@@ -56,9 +56,10 @@ use system_types::traits::irq::{CpuId, IrqId, MSI_IRQ_COUNT};
 use system_types::traits::msix::{MsiController, MsiError, MsiMessage};
 use system_types::traits::vm::{MapError, SystemPageAllocator};
 
+use crate::faults::{FAULT_VECTOR, FaultLog, PciConfig, Report, set_message};
 use crate::iommu::Mmio;
 use crate::iommu_tables::{
-    DomainIds, DomainTables, FaultLog, FirmwareRegion, Format, HwPages, MSI_WINDOW, free_tree, of_set,
+    DomainIds, DomainTables, FirmwareRegion, Format, HwPages, MSI_WINDOW, free_tree, of_set,
     reserved, runs_by_regions, with_regions, write_back,
 };
 use crate::state::HhdmView;
@@ -247,12 +248,49 @@ fn ivmd_regions(ivrs: &IvrsTable) -> Vec<FirmwareRegion> {
     out
 }
 
+/// Регистр CONTROL блока. Пишут его двое: драйвер под своим локом и
+/// прерывание журнала, которому ждать того лока нельзя. Поэтому у
+/// регистра лок свой, и держат его только с запрещёнными прерываниями.
+struct ControlReg {
+    reg_base: u64,
+    mmio: Mmio,
+    value: Mutex<u64>,
+}
+
+impl ControlReg {
+    fn change(&self, f: impl FnOnce(u64) -> u64) {
+        crate::pcid::without_interrupts(|| {
+            let mut value = self.value.lock();
+            *value = f(*value);
+            // SAFETY: регистр живого блока, как у `AmdUnit::w64`.
+            unsafe { self.mmio.write64(self.reg_base, aregs::CONTROL, *value) };
+        });
+    }
+
+    fn set(&self, bits: Control) {
+        self.change(|v| v | bits.bits());
+    }
+
+    fn clear(&self, bits: Control) {
+        self.change(|v| v & !bits.bits());
+    }
+}
+
+/// XT IOMMU General Interrupt Control (спека 3.4.10): сообщение самого
+/// блока с 32-битным получателем. Получатель 31:8 и 63:56, вектор 39:32.
+const XT_GENERAL_INT: u64 = 0x170;
+
 /// Один блок AMD-Vi: MMIO + таблицы + кольцо команд.
 struct AmdUnit {
     /// Физадрес MMIO-блока (IOMMU MMIO base из IVHD).
     reg_base: u64,
     segment: u16,
     mmio: Mmio,
+    control: Arc<ControlReg>,
+    /// PCI-функция самого блока (DeviceID).
+    function: u16,
+    /// Журнал умеет прерывать: сообщение блока настроено.
+    interrupts: bool,
     /// Флаги выбранного IVHD.
     ivhd_flags: u8,
     /// Extended Feature Register.
@@ -452,19 +490,25 @@ impl AmdUnit {
 
     /// Разбирает журнал событий блока (16-байтные записи между EVT_HEAD
     /// и EVT_TAIL) в журнал ядра: IO_PAGE_FAULT, ILLEGAL_DEV_TABLE_ENTRY
-    /// и прочие. Без этого сбой DMA на железе тих — устройство просто
-    /// «не отвечает». Зовётся на map/unmap/attach/detach и по таймеру
-    /// (EventIntEn ждёт MSI самого IOMMU — нужен PCI config блока).
-    fn drain_events(&mut self) {
-        // Без кучи и без ожидания порта: зовётся и из таймерного IRQ.
-        use core::fmt::Write as _;
-        let mut out = debug::PanicSink;
+    /// и прочие.
+    ///
+    /// `listen` — следующее событие снова прерывает. EventLogInt
+    /// защёлкнут, пока его не сбросят, и новое прерывание даёт только его
+    /// взвод, поэтому порядок такой: сброс, EventIntEn, чтение. Событие
+    /// посередине либо прочтётся здесь, либо прервёт.
+    fn drain_events(&mut self, out: &mut Report<'_>, listen: bool) {
         const SIZE: usize = 4096;
-        const SHOWN: usize = 8;
+        if listen && self.interrupts {
+            self.w64(aregs::STATUS, Status::EVT_INT.bits());
+            self.control.set(Control::EVT_INT_EN);
+        }
+        // Первой строкой: поток событий займёт остальные.
+        let overflow = Status::new(self.r64(aregs::STATUS)).contains(Status::EVT_OVERFLOW);
+        if overflow {
+            out.line(format_args!("amdvi: the event log was full, later events are lost"));
+        }
         let mut head = (self.r64(aregs::EVT_HEAD) as usize) & (SIZE - 1) & !0xF;
         let tail = (self.r64(aregs::EVT_TAIL) as usize) & (SIZE - 1) & !0xF;
-        let mut shown = 0usize;
-        let mut skipped = 0usize;
         while head != tail {
             let w = unsafe {
                 let p = self.evtlog.ptr.add(head) as *const u32;
@@ -487,47 +531,35 @@ impl AmdUnit {
                 continue;
             }
             if self.repeats > 0 {
-                let _ = write!(out, "amdvi: (repeated {} times)\n", self.repeats);
+                out.line(format_args!("amdvi: (repeated {} times)", self.repeats));
                 self.repeats = 0;
             }
             self.last_event = key;
-            if shown < SHOWN {
-                let code = w[1] >> 28;
-                let name = match code {
-                    0x1 => "ILLEGAL_DEV_TABLE_ENTRY",
-                    0x2 => "IO_PAGE_FAULT",
-                    0x3 => "DEV_TAB_HARDWARE_ERROR",
-                    0x4 => "PAGE_TAB_HARDWARE_ERROR",
-                    0x5 => "ILLEGAL_COMMAND_ERROR",
-                    0x6 => "COMMAND_HARDWARE_ERROR",
-                    0x7 => "IOTLB_INV_TIMEOUT",
-                    0x8 => "INVALID_DEVICE_REQUEST",
-                    _ => "event",
-                };
-                let dev = w[0] & 0xFFFF;
-                let addr = (w[3] as u64) << 32 | w[2] as u64;
-                let _ = write!(
-                    out,
-                    "amdvi: {name} dev={:02x}:{:02x}.{} addr={:#x} flags={:#x} dom={:#x}\n",
-                    dev >> 8,
-                    (dev >> 3) & 0x1F,
-                    dev & 7,
-                    addr,
-                    (w[1] >> 16) & 0xFFF,
-                    w[1] & 0xFFFF,
-                );
-                shown += 1;
-            } else {
-                skipped += 1;
-            }
+            let name = match w[1] >> 28 {
+                0x1 => "ILLEGAL_DEV_TABLE_ENTRY",
+                0x2 => "IO_PAGE_FAULT",
+                0x3 => "DEV_TAB_HARDWARE_ERROR",
+                0x4 => "PAGE_TAB_HARDWARE_ERROR",
+                0x5 => "ILLEGAL_COMMAND_ERROR",
+                0x6 => "COMMAND_HARDWARE_ERROR",
+                0x7 => "IOTLB_INV_TIMEOUT",
+                0x8 => "INVALID_DEVICE_REQUEST",
+                _ => "event",
+            };
+            let dev = w[0] & 0xFFFF;
+            out.line(format_args!(
+                "amdvi: {name} dev={:02x}:{:02x}.{} addr={:#x} flags={:#x} dom={:#x}",
+                dev >> 8,
+                (dev >> 3) & 0x1F,
+                dev & 7,
+                (w[3] as u64) << 32 | w[2] as u64,
+                (w[1] >> 16) & 0xFFF,
+                w[1] & 0xFFFF,
+            ));
             head = (head + 16) % SIZE;
         }
         self.w64(aregs::EVT_HEAD, head as u64);
-        if skipped > 0 {
-            let _ = write!(out, "amdvi: {skipped} more events\n");
-        }
-        if Status::new(self.r64(aregs::STATUS)).contains(Status::EVT_OVERFLOW) {
-            let _ = out.write_str("amdvi: event log overflow\n");
+        if overflow {
             self.restart_log();
         }
     }
@@ -540,16 +572,33 @@ impl AmdUnit {
         const TRIES: u32 = 1000;
         let stopped = |st: Status| !st.contains(Status::EVT_RUN);
         self.status_becomes(TRIES, stopped);
-        let ctrl = self.r64(aregs::CONTROL);
-        self.w64(aregs::CONTROL, ctrl & !Control::EVT_LOG_EN.bits());
+        self.control.clear(Control::EVT_LOG_EN);
         if !self.status_becomes(TRIES, stopped) {
-            // Живой журнал не трогать; следующий взгляд попробует снова.
+            // Живой журнал не трогать; следующий взгляд попробует снова:
+            // EventOverflow остался.
             return;
         }
         self.w32(aregs::EVT_HEAD, 0);
         self.w32(aregs::EVT_TAIL, 0);
         self.w64(aregs::STATUS, (Status::EVT_OVERFLOW | Status::EVT_INT).bits());
-        self.w64(aregs::CONTROL, ctrl | Control::EVT_LOG_EN.bits());
+        self.control.set(Control::EVT_LOG_EN);
+    }
+
+    /// Настраивает сообщение, которым блок прерывает ядро `apic`: само
+    /// оно не переназначается. С 32-битными получателями — регистром
+    /// блока, иначе — MSI его PCI-функции (порты достают до сегмента 0).
+    fn route_events(&mut self, apic: u32, config: &dyn PciConfig) -> bool {
+        self.interrupts = if self.ga {
+            let dest = u64::from(apic);
+            let word = (dest & 0xFF_FFFF) << 8 | u64::from(FAULT_VECTOR) << 32 | (dest >> 24) << 56;
+            self.w64(XT_GENERAL_INT, word);
+            self.control.set(Control::INTCAPXT_EN);
+            true
+        } else {
+            // 0xFF — не ядро, а все сразу.
+            self.segment == 0 && apic < 0xFF && set_message(config, self.function, apic as u8)
+        };
+        self.interrupts
     }
 
     /// DTE устройства (через [`Self::compose`]) и его алиаса из IVHD.
@@ -706,7 +755,7 @@ impl AmdUnit {
         if ctrl & Control::IOMMU_EN.bits() != 0 {
             debug::log(&alloc::format!("amdvi: unit {:#x} left enabled by firmware, resetting\n", self.reg_base));
         }
-        self.w64(aregs::CONTROL, 0);
+        self.control.change(|_| 0);
         if !self.status_becomes(1_000_000, |st| !st.intersects(Status::CMD_BUF_RUN | Status::EVT_RUN)) {
             return Err(AmdError::Timeout);
         }
@@ -752,9 +801,9 @@ impl AmdUnit {
             // 32-битные получатели.
             ctrl |= Control::GA_EN.bits() | Control::XT_EN.bits();
         }
-        self.w64(aregs::CONTROL, ctrl);
+        self.control.change(|_| ctrl);
         // IOMMU_EN последним: DTE обрабатываются только при включении.
-        self.w64(aregs::CONTROL, ctrl | Control::IOMMU_EN.bits());
+        self.control.set(Control::IOMMU_EN);
         if !self.status_becomes(1_000_000, |st| st.contains(Status::CMD_BUF_RUN | Status::EVT_RUN)) {
             return Err(AmdError::Timeout);
         }
@@ -791,6 +840,8 @@ impl AmdUnit {
 /// AMD-Vi бэкенд: блоки из IVRS + карта доменов.
 pub struct AmdVi {
     units: Mutex<Vec<AmdUnit>>,
+    /// CONTROL каждого блока — для прерывания, мимо `units`.
+    controls: Vec<Arc<ControlReg>>,
     /// Живые домены: DID общий на все блоки, домен помнит, к каким его
     /// привязывали. Порядок локов: `msi_book` → `units` → `domains`.
     domains: Mutex<DomainIds>,
@@ -865,6 +916,9 @@ impl AmdVi {
                 reg_base,
                 segment: ivhd.segment(),
                 mmio,
+                control: Arc::new(ControlReg { reg_base, mmio, value: Mutex::new(0) }),
+                function: ivhd.device_id(),
+                interrupts: false,
                 ivhd_flags: ivhd.flags(),
                 efr: 0,
                 devtab,
@@ -917,6 +971,7 @@ impl AmdVi {
             debug::log(&alloc::format!("amdvi: interrupts of driverless devices not blocked: {why}\n"));
         }
         let amd = Self {
+            controls: units.iter().map(|u| u.control.clone()).collect(),
             units: Mutex::new(units),
             domains: Mutex::new(DomainIds::new(1 << 16)),
             msi_book: Mutex::new(Vec::with_capacity(MSI_IRQ_COUNT as usize)),
@@ -983,10 +1038,20 @@ impl AmdVi {
         debug::log(&s);
     }
 
-    /// Включает разбор журнала событий по таймеру: сбой DMA виден и
-    /// тогда, когда драйвер завис и отображений больше не делает.
-    pub fn watch_faults(&'static self) {
-        crate::iommu_tables::watch(self);
+    /// С этого момента отказы видны: блоки прерывают ядро `apic`, и
+    /// таймер заглядывает в журналы. Второго хватает там, где сообщение
+    /// блока не настроить. `config` — PCI config сегмента 0 (boot).
+    pub fn watch_faults(&'static self, apic: u32, config: &dyn PciConfig) {
+        self.route_events(apic, config);
+        crate::faults::watch(self);
+    }
+
+    fn route_events(&self, apic: u32, config: &dyn PciConfig) {
+        for unit in self.units.lock().iter_mut() {
+            if !unit.route_events(apic, config) {
+                debug::log(&alloc::format!("amdvi: unit {:#x} has no interrupt of its own, polled\n", unit.reg_base));
+            }
+        }
     }
 
     /// Принимают ли блоки 32-битных получателей (XTSup и GASup у всех:
@@ -1058,7 +1123,6 @@ impl AmdVi {
             if live.units & 1 << ui == 0 {
                 continue;
             }
-            unit.drain_events();
             unit.inval_pages(live.did, iova.as_usize() as u64, len as u64, pde)?;
         }
         Ok(())
@@ -1116,10 +1180,14 @@ impl AmdVi {
 }
 
 impl FaultLog for AmdVi {
-    fn report_faults(&self) {
+    fn silence(&self) {
+        self.controls.iter().for_each(|c| c.clear(Control::EVT_INT_EN));
+    }
+
+    fn read_faults(&self, report: &mut Report<'_>, listen: bool) {
         // Прерванный код мог держать лок сам: тогда — следующий тик.
         if let Some(mut units) = self.units.try_lock() {
-            units.iter_mut().for_each(AmdUnit::drain_events);
+            units.iter_mut().for_each(|u| u.drain_events(report, listen));
         }
     }
 }
@@ -1157,7 +1225,6 @@ impl IommuBackend for AmdVi {
         // Сначала маска: инвалидации после attach уже должны идти сюда.
         let did = self.domains.lock().mark(root, ui).ok_or(IommuError::NotBehind)?.did;
         let unit = &mut units[ui];
-        unit.drain_events();
         Ok(unit.write_dte_aliased(dev.as_u32() as u16, domain_dte(root, did), true)?)
     }
 
@@ -1165,7 +1232,6 @@ impl IommuBackend for AmdVi {
         let mut units = self.units.lock();
         let ui = unit_index(&units, dev.as_u32()).ok_or(IommuError::NotBehind)?;
         let unit = &mut units[ui];
-        unit.drain_events();
         // Обратно к запрету (V=0 открыл бы DMA без трансляции) или к
         // домену прямых областей IVMD, если прошивка их требует.
         let id = dev.as_u32() as u16;
@@ -1238,6 +1304,7 @@ impl MsiController for AmdVi {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::faults;
     use crate::amdvi_model::*;
     use crate::test_support;
     use crate::vtd_model::{Device, Handle, Interrupt, plug};
@@ -1271,6 +1338,7 @@ pub(crate) mod tests {
     fn ivhd(base: u64, flags: u8, entries: &[Vec<u8>]) -> Vec<u8> {
         let mut block = vec![0; 40];
         (block[0], block[1]) = (0x11, flags);
+        block[4..6].copy_from_slice(&((base >> 12) as u16).to_le_bytes());
         block[6..8].copy_from_slice(&CAPABILITY.to_le_bytes());
         block[8..16].copy_from_slice(&base.to_le_bytes());
         entries.iter().for_each(|e| block.extend(e));
@@ -1298,6 +1366,25 @@ pub(crate) mod tests {
         block[16..24].copy_from_slice(&base.to_le_bytes());
         block[24..32].copy_from_slice(&len.to_le_bytes());
         block
+    }
+
+    /// The units' own PCI functions: each is numbered by its registers.
+    struct Functions;
+
+    impl Functions {
+        fn at<R>(id: u16, f: impl FnOnce(&mut Unit) -> R) -> R {
+            crate::vtd_model::at((0xF_0000 | u64::from(id)) << 12).expect("a unit").amd(f)
+        }
+    }
+
+    impl PciConfig for Functions {
+        fn read(&self, id: u16, offset: u8) -> u32 {
+            Self::at(id, |u| u.config[usize::from(offset) / 4])
+        }
+
+        fn write(&self, id: u16, offset: u8, value: u32) {
+            Self::at(id, |u| u.config[usize::from(offset) / 4] = value);
+        }
     }
 
     // ---------- The board ----------
@@ -1652,16 +1739,69 @@ pub(crate) mod tests {
                 let _ = look(b.rest, NIC, address << 12, false);
             }
             assert_eq!(b.rest.amd(|u| (u.pending_events(), u.logging())), ((255, true), false), "round {round}");
-            b.amd.report_faults();
+            assert!(faults::read(&b.amd, true).contains("IO_PAGE_FAULT dev=03:00.0"));
             assert_eq!(b.rest.amd(|u| (u.pending_events(), u.logging())), ((0, false), true));
         }
         // The interrupted code holds the lock: no waiting.
         let _ = look(b.rest, NIC, 0, false);
         let units = b.amd.units.lock();
-        b.amd.report_faults();
+        faults::read(&b.amd, true);
         drop(units);
         assert_eq!(b.rest.amd(|u| u.pending_events().0), 1);
-        b.amd.report_faults();
+        faults::read(&b.amd, true);
         assert_eq!(b.rest.amd(|u| u.pending_events().0), 0);
+    }
+
+    #[test]
+    fn a_refused_access_interrupts_once_until_the_next_look() {
+        let _arena = test_support::arena_lock();
+        // Through the unit's register, or through the MSI of its function;
+        // a unit that keeps its status bit, or one that (as QEMU's) sends a
+        // message for each event.
+        for (efr, apic, chatty) in [(MODERN, 0x1200_3456, false), (MODERN, 7, true), (0, 5, false), (0, 0xFE, true)] {
+            let unit = || {
+                let mut unit = Unit::new(efr);
+                unit.chatty = chatty;
+                unit
+            };
+            let b = board(unit(), unit(), 0, &[], &[]).unwrap();
+            let told = |unit: Handle| unit.amd(|u| core::mem::take(&mut u.messages));
+            let fault = |page: u64| assert!(look(b.rest, NIC, page << 12, true).is_err());
+            fault(1);
+            b.amd.route_events(apic, &Functions);
+            assert!(faults::read(&b.amd, true).contains("0x1000"));
+            assert_eq!(told(b.rest), []);
+            let ours = Interrupt { vector: FAULT_VECTOR, apic, level: false };
+            for round in 0..3 {
+                (0..5).for_each(fault);
+                assert_eq!(told(b.rest), vec![ours; if chatty { 5 } else { 1 }], "round {round}");
+                // The interrupt comes while its lock is taken, then again.
+                let units = b.amd.units.lock();
+                b.amd.silence();
+                faults::read(&b.amd, false);
+                drop(units);
+                assert!(faults::read(&b.amd, false).contains("0x4000"));
+                (0..300).for_each(fault);
+                assert_eq!(told(b.rest), [], "a flood is silent, its overflow too");
+                assert!(faults::read(&b.amd, true).contains("later events are lost"));
+                assert_eq!((told(b.rest), b.rest.amd(|u| u.logging())), (vec![], true));
+            }
+            assert_eq!(told(b.gpu), []);
+        }
+    }
+
+    #[test]
+    fn a_unit_without_an_interrupt_is_polled() {
+        let _arena = test_support::arena_lock();
+        // Its function has no MSI, no capabilities; a CPU 8 bits cannot name.
+        for (capability, status, apic) in [(0x0F | 3 << 16, 1 << 20, 0), (0, 0, 0), (0x0F | 0x64 << 8, 1 << 20, 0x100)] {
+            let b = board(Unit::new(0), Unit::new(0), 0, &[], &[]).unwrap();
+            b.rest.amd(|u| (u.config[0x10], u.config[1]) = (capability, status));
+            b.amd.route_events(apic, &Functions);
+            faults::read(&b.amd, true);
+            assert!(look(b.rest, NIC, 0x5000, true).is_err());
+            assert_eq!(b.rest.amd(|u| u.messages.len()), 0);
+            assert!(faults::read(&b.amd, true).contains("0x5000"));
+        }
     }
 }

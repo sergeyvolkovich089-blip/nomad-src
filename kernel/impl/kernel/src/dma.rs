@@ -263,7 +263,7 @@ pub fn init(
         let x2 = arch_x86::apic::select_mode(vtd.eime());
         let desc = alloc::format!("{} x2apic={}", vtd.describe(), x2);
         let vtd: &'static Vtd = Box::leak(Box::new(vtd));
-        vtd.watch_faults();
+        vtd.watch_faults(apic[0] as u32);
         let state = DmaState::new(Box::new(BackendBridge { backend: vtd, apic }), ecam);
         return Ok((state, desc, Some(vtd)));
     }
@@ -285,7 +285,8 @@ pub fn init(
         let x2 = arch_x86::apic::select_mode(amd.x2apic_capable());
         let desc = alloc::format!("{} x2apic={}", amd.describe(), x2);
         let amd: &'static AmdVi = Box::leak(Box::new(amd));
-        amd.watch_faults();
+        // SAFETY: boot, one CPU, no driver yet.
+        amd.watch_faults(apic[0] as u32, &unsafe { arch_x86::ioport::BootConfig::new() });
         let state = DmaState::new(Box::new(BackendBridge { backend: amd, apic }), ecam);
         return Ok((state, desc, None));
     }
