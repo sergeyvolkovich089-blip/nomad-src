@@ -102,7 +102,7 @@ pub const SYS_WORKER_RECALL: usize = 46;
 pub const SYS_CAP_INFO: usize = 47;
 /// Снять привязку линии IRQ (право WRITE).
 pub const SYS_IRQ_UNBIND: usize = 53;
-/// Подтвердить прерывание драйверу (EOI; право ACK).
+/// Драйвер обслужил устройство: открыть уровневую линию (право ACK).
 pub const SYS_IRQ_ACK: usize = 54;
 
 pub const SYS_DEVICE_REGISTER: usize = 48;

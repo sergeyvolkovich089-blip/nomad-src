@@ -67,9 +67,9 @@ pub fn irq_unbind(irq: CapHandle, irq_kind: CapKind) -> SysResult {
     crate::syscall::syscall2(abi::SYS_IRQ_UNBIND, irq.0, irq_kind.to_arg())
 }
 
-/// `IRQ_ACK(irq, kind)` — право `ACK` (шаг 24): EOI локального
-/// контроллера от драйвера (level-triggered/MSI с обслуживанием вне
-/// handler'а).
+/// `IRQ_ACK(irq, kind)` — право `ACK`: драйвер обслужил устройство,
+/// уровневая линия открывается снова. EOI ядро сделало само; у MSI
+/// открывать нечего, ответ — 0.
 pub fn irq_ack(irq: CapHandle, irq_kind: CapKind) -> SysResult {
     crate::syscall::syscall2(abi::SYS_IRQ_ACK, irq.0, irq_kind.to_arg())
 }

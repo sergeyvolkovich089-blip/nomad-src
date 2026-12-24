@@ -120,9 +120,6 @@ pub struct Syscall<'a, A: Arch> {
     /// сборка кадра контекста). `None` — шов не подключен (host-тесты без
     /// арх-механики): контексты отвечают `UNAVAILABLE`.
     pub spawn: Option<&'a dyn TaskSpawnOps<A>>,
-    /// Шаг 24 (IRQ_ACK): EOI локального контроллера. `None` — шов не
-    /// подключен (host-тесты без LAPIC): IRQ_ACK отвечает `UNAVAILABLE`.
-    pub irq_eoi: Option<&'a dyn system_types::traits::irq::LocalIntc>,
     /// Шаг 25 (IRQ_AFFINITY): внешний контроллер линий (IO-APIC) для
     /// маршрутизации GSI на CPU. `None` — шов не подключен: аффинность
     /// GSI-линий отвечает `UNAVAILABLE` (MSI-линии работают через мост
@@ -214,7 +211,6 @@ impl<'a, A: Arch> Syscall<'a, A> {
             tcbs: None,
             process_teardown: None,
             groups: None,
-            irq_eoi: None,
             irq_route: None,
             random: None,
             panic_write: None,
@@ -282,13 +278,6 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// пейджера/FPU): стеки и кадр контекста — механика платформы.
     pub fn with_spawn(mut self, spawn: &'a dyn TaskSpawnOps<A>) -> Self {
         self.spawn = Some(spawn);
-        self
-    }
-
-    /// Подключить EOI-шов локального контроллера (boot, после поднятия
-    /// LAPIC): IRQ_ACK от драйвера.
-    pub fn with_irq_eoi(mut self, intc: &'a dyn system_types::traits::irq::LocalIntc) -> Self {
-        self.irq_eoi = Some(intc);
         self
     }
 

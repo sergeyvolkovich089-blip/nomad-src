@@ -1279,7 +1279,7 @@ fn cap_info_reports_frame_pages() {
 }
 
 #[test]
-fn irq_unbind_releases_line_and_irq_ack_needs_seam() {
+fn irq_unbind_releases_line_and_irq_ack_needs_an_ioapic() {
     let c = setup_with(8);
     let h = ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
     let irq_handle = seed_owned_irq(&c, IrqId::new(2));
@@ -1295,7 +1295,7 @@ fn irq_unbind_releases_line_and_irq_ack_needs_seam() {
     assert_eq!(ok(&c, abi::SYS_IRQ_UNBIND, [irq_handle, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
     let handler = c.env.nt.irq_handler(&c.env.reg, c.env.me, &c.env.queue);
     assert_eq!(handler.on_irq(IrqId::new(2)), IrqResult::NotMine);
-    // ACK без шва — UNAVAILABLE (host-тесты без LAPIC).
+    // Здесь IO-APIC нет.
     assert_eq!(
         decode_error(call(&c, abi::SYS_IRQ_ACK, [irq_handle, abi::CAP_KIND_OWNED, 0, 0, 0, 0])),
         Some(code::UNAVAILABLE)

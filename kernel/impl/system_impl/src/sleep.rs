@@ -233,13 +233,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(0)
     }
 
-    /// `IRQ_ACK(irq_handle, irq_kind)` — право `ACK` (шаг 24): EOI
-    /// локального контроллера от драйвера.
-    ///
-    /// Бит `ACK` в `IRQKObj::RIGHTS` был с первого шага — сисколла не
-    /// было. Нужен level-triggered/MSI-источникам с обслуживанием ВНЕ
-    /// handler'а (kernel-диспетчер делает EOI сам сразу после handler'а,
-    /// но «маску держим до конца обработки в юзере» — этот путь).
+    /// `IRQ_ACK(irq_handle, irq_kind)`, right `ACK`: the driver has served
+    /// the device. The EOI was the dispatcher's, whatever the source: one
+    /// from here would end some other interrupt of some other CPU. What is
+    /// left is a level line, which the dispatcher masked: it may fire
+    /// again. A message has nothing to open.
     pub fn irq_ack(
         &self,
         ctx: &SyscallCtx<'a>,
@@ -248,16 +246,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let irq_kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let irq_object = self.resolve_cap_object::<IRQKObj>(ctx, args[0], irq_kind, Rights::ACK)?;
         let irq = irq_from_object_id(irq_object).ok_or(SysError::BadCapHandle(args[0]))?;
-        let intc = self.irq_eoi.ok_or(SysError::Unavailable)?;
-        // A GSI line's EOI was the dispatcher's; a level line was masked
-        // there: the ack lets it fire again. MSI keeps the local EOI.
         if !irq.is_msi() {
-            if let Some(route) = self.irq_route {
-                route.ack(irq).map_err(|_| SysError::BadArgument)?;
-                return Ok(0);
-            }
+            self.irq_route.ok_or(SysError::Unavailable)?.ack(irq).map_err(|_| SysError::BadArgument)?;
         }
-        intc.eoi(irq);
         Ok(0)
     }
 
