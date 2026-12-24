@@ -421,21 +421,23 @@ impl DmaState {
     }
 
     /// The device's IDs are its own from now on. Returns those the claim
-    /// is under.
-    fn claim(&self, who: Requesters, what: For) -> Result<Requesters, SysError> {
+    /// is under, and whether it is new: one that an unconfirmed attach
+    /// left is not the caller's to give back.
+    fn claim(&self, who: Requesters, what: For) -> Result<(Requesters, bool), SysError> {
         let (domain, lines) = what.bits();
         let mut claims = self.claims.lock();
         if let Some(mine) = claims.iter_mut().find(|c| c.who.device() == who.device()) {
+            let new = !(mine.domain && domain) && mine.lines & lines == 0;
             mine.domain |= domain;
             mine.lines |= lines;
-            return Ok(mine.who);
+            return Ok((mine.who, new));
         }
         if claims.iter().any(|c| c.who.shares_with(&who)) {
             return Err(SysError::Dma(dma_code::DMA_GROUP_BUSY));
         }
         claims.try_reserve(1).map_err(|_| SysError::Map(MapError::OutOfMemory))?;
         claims.push(Claim { who, domain, lines });
-        Ok(who)
+        Ok((who, true))
     }
 
     /// The device has this no more: the hardware has confirmed it.
@@ -725,7 +727,9 @@ pub(crate) fn msi_code(e: MsiError) -> u32 {
         MsiError::InvalidCpu => dma_code::MSI_INVALID_CPU,
         // InvalidIndex — ошибка таблицы устройства (сторона драйвера),
         // сюда не доходит; Unsupported — бэкенд без ремаппинга.
-        MsiError::InvalidIndex | MsiError::Unsupported => dma_code::MSI_NOT_ALLOCATED,
+        MsiError::InvalidIndex | MsiError::Unsupported | MsiError::NotConfirmed => {
+            dma_code::MSI_NOT_ALLOCATED
+        }
     }
 }
 
@@ -908,8 +912,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
         let mut arena =
             IovaArena::new(base.as_usize() as u64, len).map_err(|e| SysError::Dma(iommu_code(e)))?;
-        // From here on every way out has to give the claim back.
-        let who = dma.claim(who, For::Domain)?;
+        // From here on every way out has to give a new claim back.
+        let (who, new) = dma.claim(who, For::Domain)?;
         crate::trace_point("attach: new_domain");
         let domain = dma
             .bridge
@@ -917,7 +921,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             .map_err(AttachFailed::from)
             .and_then(|()| dma.bridge.attach_new_domain(who))
             .map_err(|e| {
-                if !e.may_be_in {
+                if new && !e.may_be_in {
                     dma.release(who.device(), For::Domain);
                 }
                 SysError::Dma(iommu_code(e.why))
@@ -1129,18 +1133,22 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let Some(line) = dma.msi.alloc(ctx.proc) else {
             return Err(SysError::Dma(dma_code::MSI_EXHAUSTED));
         };
-        let who = dma.claim(who, For::Line(line)).inspect_err(|_| {
+        let (who, _) = dma.claim(who, For::Line(line)).inspect_err(|_| {
             if dma.msi.take(line) {
                 dma.msi.free(line);
             }
         })?;
         // IRTE: сбой — линия назад в пул ДО каких-либо последствий
-        // (капа у драйвера ещё нет).
+        // (капа у драйвера ещё нет). Если блок мог запомнить запись, линия
+        // не достанется никому, как и после отказа `retire_line`.
         let msg = match dma.bridge.alloc_msi(who, line, cpu) {
             Ok(m) => m,
             Err(e) => {
-                dma.release_line(line);
-                if dma.msi.take(line) {
+                let gone = e != MsiError::NotConfirmed;
+                if gone {
+                    dma.release_line(line);
+                }
+                if dma.msi.take(line) && gone {
                     dma.msi.free(line);
                 }
                 return Err(SysError::Dma(msi_code(e)));
@@ -1351,6 +1359,8 @@ mod tests {
         fail_attach: Option<AttachFailed>,
         /// `(card, the ID of a bridge that signs for it)`.
         behind: Vec<(u32, u16)>,
+        /// What `alloc_msi` answers instead of a message.
+        fail_line: Option<MsiError>,
         /// Live interrupt lines and whose they are.
         lines: Vec<(IrqId, u32)>,
         /// What `map` answers once the entry is in the table.
@@ -1442,7 +1452,11 @@ mod tests {
             assert!(!core::mem::replace(&mut st.retired, true), "and once");
         }
         fn alloc_msi(&self, who: Requesters, irq: IrqId, _cpu: Option<CpuId>) -> Result<MsiMessage, MsiError> {
-            self.obs.lock().lines.push((irq, who.device().as_u32()));
+            let mut obs = self.obs.lock();
+            if let Some(e) = obs.fail_line {
+                return Err(e);
+            }
+            obs.lines.push((irq, who.device().as_u32()));
             Ok(MsiMessage { address: 0xFEE0_0000, data: irq.as_u32() })
         }
         fn free_msi(&self, irq: IrqId) -> Result<(), MsiError> {
@@ -2098,10 +2112,31 @@ mod tests {
         assert!(c.dma.claims.lock().is_empty());
         c.obs.lock().fail_attach = Some(AttachFailed { why: IommuError::NotFlushed, may_be_in: true });
         assert_eq!(c.err(attach(one).0, attach(one).1), dma_code::DMA_IOMMU);
+        // An attempt that did not get as far says nothing of that one.
+        c.obs.lock().fail_attach = Some(IommuError::OutOfMemory.into());
+        assert_eq!(c.err(attach(one).0, attach(one).1), dma_code::DMA_IOMMU);
         c.obs.lock().fail_attach = None;
         assert_eq!(c.err(attach(two).0, attach(two).1), dma_code::DMA_GROUP_BUSY);
         // Its own next attempt may succeed.
         c.ok(attach(one).0, attach(one).1);
+    }
+
+    #[test]
+    fn a_line_its_device_may_still_raise_is_given_to_no_one() {
+        let (c, [one, two, other]) = cards_behind_a_bridge();
+        let first = || IrqId::new(MSI_IRQ_BASE);
+        c.obs.lock().fail_line = Some(MsiError::Unsupported);
+        assert_eq!(c.err(message(one).0, message(one).1), dma_code::MSI_NOT_ALLOCATED);
+        assert!(c.dma.claims.lock().is_empty());
+        assert_eq!(*c.dma.msi.free.lock(), [first().as_u32()]);
+
+        c.obs.lock().fail_line = Some(MsiError::NotConfirmed);
+        assert_eq!(c.err(message(one).0, message(one).1), dma_code::MSI_NOT_ALLOCATED);
+        c.obs.lock().fail_line = None;
+        assert!(c.dma.msi.free.lock().is_empty() && c.dma.msi.owners.lock().is_empty());
+        c.ok(message(other).0, message(other).1);
+        assert_ne!(c.obs.lock().lines[0].0, first());
+        assert_eq!(c.err(message(two).0, message(two).1), dma_code::DMA_GROUP_BUSY);
     }
 
     #[test]

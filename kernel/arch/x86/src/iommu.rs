@@ -469,7 +469,9 @@ impl VtdUnit {
         Err(VtdError::Timeout)
     }
 
-    /// The unit has executed the last wait descriptor.
+    /// The unit has executed the last wait descriptor. One that has not is
+    /// given no new device and no new line: it would not confirm that they
+    /// are gone either.
     fn answered(&self) -> bool {
         // SAFETY: the unit's status page; the unit writes the word.
         unsafe { ptr::read_volatile(self.status.ptr as *const u32) == self.wait_seq }
@@ -566,6 +568,9 @@ impl VtdUnit {
 
     /// An empty domain: its tables and an id.
     fn new_domain(&mut self) -> Result<DomainTables, VtdError> {
+        if !self.answered() {
+            return Err(VtdError::Timeout);
+        }
         let format = Format { leaf: if self.ecap.snoop_control() { LEAF_SNOOP } else { 0 }, ..TABLES };
         let tables = DomainTables::new(
             self.levels,
@@ -1051,6 +1056,9 @@ impl MsiController for Vtd {
         let mut state = self.state.lock();
         if state.lines[index].is_none() {
             let unit = state.topology.unit_of(source.device()).ok_or(MsiError::Unsupported)?;
+            if state.units[unit].as_ref().is_none_or(|u| !u.answered()) {
+                return Err(MsiError::Unsupported);
+            }
             let line = Line {
                 unit,
                 source: Some(source.sender()),
@@ -1058,12 +1066,10 @@ impl MsiController for Vtd {
                 level: false,
             };
             if state.direct(index, line, apic.as_u32()).is_err() {
-                // The unit may have seen the entry. The next owner of the
-                // line gets it only with a confirmed invalidation.
-                if let Some(unit) = state.units[unit].as_mut() {
-                    let _ = unit.set_entry(index as u16, None);
-                }
-                return Err(MsiError::Unsupported);
+                // The unit may have seen the entry. The line's next owner
+                // may be behind another one, so nothing would overwrite it.
+                let gone = state.units[unit].as_mut().is_none_or(|u| u.set_entry(index as u16, None).is_ok());
+                return Err(if gone { MsiError::Unsupported } else { MsiError::NotConfirmed });
             }
         }
         Ok(message(index as u16))
@@ -1494,7 +1500,11 @@ pub(crate) mod tests {
         for _ in 0..1000 {
             assert_eq!(b.vtd.flush_domain_after_unmap(&*usb, at, page), Err(IommuError::NotFlushed));
         }
-        assert_eq!(b.vtd.free_message(IrqId::new(MSI_IRQ_BASE)), Err(MsiError::NotAllocated));
+        // Nothing new for it: there would be no way back.
+        assert_eq!(b.vtd.new_domain(dev(USB)).err(), Some(IommuError::NotFlushed));
+        let line = IrqId::new(MSI_IRQ_BASE);
+        assert_eq!(b.vtd.alloc_message(line, CpuId::new(1), dev(USB)), Err(MsiError::Unsupported));
+        assert_eq!(b.vtd.free_message(line), Err(MsiError::NotAllocated));
         // The other unit does not care.
         leave(&b.vtd, GPU, attach(&b.vtd, GPU));
         // It wakes up and answers what it was asked long ago.
@@ -1502,6 +1512,13 @@ pub(crate) mod tests {
         assert_eq!(b.rest.unit(|u| u.dma(USB, 0x5000, true)), Err(NO_WRITE));
         unmap(&b.vtd, &mut *usb, 0x6000, page);
         assert_eq!(b.rest.unit(|u| u.dma(USB, 0x6000, true)), Err(NO_WRITE));
+        // It falls silent over the entry of a line.
+        b.rest.unit(|u| u.deaf = true);
+        assert_eq!(b.vtd.alloc_message(line, CpuId::new(1), dev(USB)), Err(MsiError::NotConfirmed));
+        let next = IrqId::new(MSI_IRQ_BASE + 1);
+        assert_eq!(b.vtd.alloc_message(next, CpuId::new(1), dev(USB)), Err(MsiError::Unsupported));
+        b.rest.unit(|u| u.wake());
+        assert!(b.vtd.alloc_message(next, CpuId::new(1), dev(USB)).is_ok());
     }
 
     #[test]

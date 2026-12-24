@@ -483,7 +483,9 @@ impl AmdUnit {
         Err(AmdError::Timeout)
     }
 
-    /// Последний CompletionWait исполнен.
+    /// Последний CompletionWait исполнен. Блок, который молчит, не получает
+    /// ни новых устройств, ни новых линий: что они убраны, он тоже не
+    /// подтвердит.
     fn answered(&self) -> bool {
         if !self.coherent {
             // Некогерентный блок пишет слово мимо кэша.
@@ -1262,7 +1264,11 @@ impl IommuBackend for AmdVi {
     fn new_domain(&self, who: Requesters) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
         let coherent = {
             let units = self.units.lock();
-            units[unit_index(&units, who.device().as_u32()).ok_or(IommuError::NotBehind)?].coherent
+            let unit = &units[unit_index(&units, who.device().as_u32()).ok_or(IommuError::NotBehind)?];
+            if !unit.answered() {
+                return Err(IommuError::NotFlushed);
+            }
+            unit.coherent
         };
         with_regions(self, &self.regions, who, Box::new(self.new_tables(coherent)?))
     }
@@ -1367,11 +1373,15 @@ impl MsiController for AmdVi {
         let mut units = self.units.lock();
         let ui = unit_index(&units, dev.as_u32()).ok_or(MsiError::Unsupported)?;
         let unit = &mut units[ui];
+        if !unit.answered() {
+            return Err(MsiError::Unsupported);
+        }
         let index = unit.irte_alloc(&source, self.alloc, self.hhdm)?;
         let vector = crate::irq::msi_vector(irq.as_u32());
         if let Err(e) = unit.irte_write(id, index, Some((vector, dest))) {
-            let _ = unit.irte_write(id, index, None);
-            return Err(e);
+            // Запись видел блок этого устройства, а новый владелец линии
+            // может быть за другим.
+            return Err(unit.irte_write(id, index, None).map_or(MsiError::NotConfirmed, |()| e));
         }
         book.push((irq.as_u32(), dev, index));
         Ok(message(index))
@@ -1889,6 +1899,10 @@ pub(crate) mod tests {
         for _ in 0..1000 {
             assert_eq!(b.amd.flush_domain_after_unmap(&*usb, at, page), Err(IommuError::NotFlushed));
         }
+        // Nothing new for it: there would be no way back.
+        assert_eq!(b.amd.new_domain(dev(USB)).err(), Some(IommuError::NotFlushed));
+        let line = |n| IrqId::new(MSI_IRQ_BASE + n);
+        assert_eq!(b.amd.alloc_message(line(0), CpuId::new(1), dev(USB)), Err(MsiError::Unsupported));
         // The other unit does not care.
         leave(&b.amd, GPU, attach(&b.amd, GPU));
         // It wakes up and answers what it was asked long ago.
@@ -1896,6 +1910,13 @@ pub(crate) mod tests {
         assert_eq!(look(b.rest, USB, 0x5000, true), Err(PAGE_FAULT));
         unmap(&b.amd, &mut *usb, 0x6000, page);
         assert_eq!(look(b.rest, USB, 0x6000, true), Err(PAGE_FAULT));
+        // It falls silent over the entry of a line.
+        b.amd.alloc_message(line(0), CpuId::new(1), dev(USB)).unwrap();
+        b.rest.amd(|u| u.deaf = true);
+        assert_eq!(b.amd.alloc_message(line(1), CpuId::new(1), dev(USB)), Err(MsiError::NotConfirmed));
+        assert_eq!(b.amd.alloc_message(line(2), CpuId::new(1), dev(USB)), Err(MsiError::Unsupported));
+        b.rest.amd(|u| u.wake());
+        assert!(b.amd.alloc_message(line(2), CpuId::new(1), dev(USB)).is_ok());
     }
 
     #[test]

@@ -23,6 +23,10 @@ pub enum MsiError {
     /// Индекс вне таблицы MSI-X устройства.
     InvalidIndex,
     Unsupported,
+    /// There is no message, but the device may still raise the line: the
+    /// IOMMU did not confirm that the entry is gone. Nobody else may get
+    /// the line.
+    NotConfirmed,
 }
 
 /// Распределитель MSI-сообщений — уровень архитектуры (LAPIC на x86,
