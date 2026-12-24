@@ -1,0 +1,15 @@
+description = "нагрузка на SMP: TLB, казни, отзыв прав, IPC под прерываниями (scripts/smp_stress.py)"
+inherits = "base"
+
+boot = [
+    { name = "dev", role = "dev", priority = 105, image = "srv-dev", facts = "dev" },
+    { name = "srv-net", role = "net", priority = 90, image = "srv-net", facts = "net" },
+    # The role gives it the FS door, a pool and the applications' group.
+    { name = "smp-stress", role = "c-smoke", priority = 60, image = "smp-stress" },
+]
+
+[facts]
+net = ["profiles/files/net-smp.txt"]
+
+[qemu]
+nic = true

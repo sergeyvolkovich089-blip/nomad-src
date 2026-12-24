@@ -68,7 +68,7 @@ def run_qemu(args, build_dir, machine):
     command = [
         qemu,
         "-machine", "q35,accel=tcg", "-cpu", "max", "-m", str(args.memory),
-        "-smp", str(args.cpus), "-display", "gtk" if args.window else "none",
+        "-smp", args.smp or str(args.cpus), "-display", "gtk" if args.window else "none",
         "-monitor", f"unix:{args.monitor},server,nowait" if args.monitor else "none", "-no-reboot",
         "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(code)}",
         "-drive", f"if=pflash,format=raw,file={qemu_path(vars_copy)}",
@@ -118,6 +118,11 @@ def run_qemu(args, build_dir, machine):
                     "-device", f"usb-storage,id=stick,drive=usb,bus=xhci.0{hub_port(4)}"]
     if args.rng:
         command += ["-device", "virtio-rng-pci,iommu_platform=on,disable-legacy=on,addr=06.0"]
+    if args.pci_bridge:
+        # A conventional PCI bus: requests of its cards carry (its bus, 00.0).
+        command += ["-device", "pcie-pci-bridge,id=pcibr,addr=0b.0"]
+        for slot in range(1, args.pci_bridge + 1):
+            command += ["-device", f"virtio-rng-pci,bus=pcibr,addr={slot:02x}.0,iommu_platform=on,disable-legacy=on"]
     if args.gpu:
         # virtio-vga keeps a VGA framebuffer for the firmware's GOP and
         # leaves it at the driver's first SET_SCANOUT.
@@ -132,6 +137,7 @@ def run_qemu(args, build_dir, machine):
             "-drive", f"if=none,id=vblk,format=raw,snapshot=on,file={qemu_path(vblk)}",
             "-device", "virtio-blk-pci,drive=vblk,iommu_platform=on,disable-legacy=on,addr=05.0",
         ]
+    command += shlex.split(args.qemu or "")
     print(f"Логи QEMU: {logs}", flush=True)
     env = os.environ.copy()
     env.setdefault("TMPDIR", str(logs))
@@ -178,12 +184,17 @@ def main():
     launch.add_argument("--usb-bridge", action="store_true",
                         help="xHCI за корневым портом PCIe (шина 1), как на настоящих платах")
     launch.add_argument("--cpus", type=positive_int, default=4)
+    launch.add_argument("--smp", metavar="SPEC",
+                        help="значение -smp целиком вместо --cpus: 6,sockets=2,cores=3 — APIC ID с дырами")
     launch.add_argument("--memory", type=positive_int, default=2048, help="память гостя в МиБ")
     launch.add_argument("--ovmf-code", type=Path)
     launch.add_argument("--ovmf-vars", type=Path)
     launch.add_argument("--usb-disk", type=Path, help="подключить RAW-образ как USB-накопитель")
     launch.add_argument("--usb-write", action="store_true", help="писать в --usb-disk по-настоящему (без snapshot)")
     launch.add_argument("--rng", action="store_true", help="подключить virtio-rng-pci (IOMMU)")
+    launch.add_argument("--pci-bridge", type=positive_int, choices=range(1, 5), nargs="?", const=1, metavar="N",
+                        help="N карт virtio-rng-pci (IOMMU) за мостом PCIe-to-PCI: одна группа изоляции")
+    launch.add_argument("--qemu", metavar="ARGS", help="ещё аргументы QEMU, одной строкой")
     launch.add_argument("--gpu", type=positive_int, choices=range(1, 9), nargs="?", const=1, metavar="N",
                         help="virtio-vga вместо обычной VGA, N выходов (драйвер drv-virtio-gpu)")
     launch.add_argument("--usb-hub", type=positive_int, choices=range(1, 6), metavar="N",

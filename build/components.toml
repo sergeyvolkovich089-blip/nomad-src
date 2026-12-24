@@ -71,6 +71,9 @@ include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/
 [program.c-smoke]
 parts = [{ flavor = "smoke", sources = ["libc/tests/c-smoke.c"] }]
 
+[program.smp-stress]
+parts = [{ flavor = "smoke", sources = ["libc/tests/smp-stress.c"] }]
+
 [program.display-smoke]
 parts = [{ flavor = "client", sources = ["libc/tests/display-smoke.c", "native/libnomad-c/src/nm.c"] }]
 

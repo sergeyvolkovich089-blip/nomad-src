@@ -1,0 +1,4 @@
+# The guest of QEMU's user network: 10.0.2.15/24, gateway 10.0.2.2.
+u64 net.ip 167772687
+u64 net.prefix 24
+u64 net.gw 167772674
