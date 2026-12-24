@@ -944,9 +944,21 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             return; // no bus is that bare: the window did not answer
         }
         let (arrived, departed) = self.registry.rewalk(found);
+        if !arrived.is_empty() || !departed.is_empty() {
+            self.registry.find_signers(window);
+        }
+        let mut freed: Vec<u64> = Vec::new();
         for device in departed {
+            let id = device.info.ecam_id();
+            if device.driver != crate::registry::NO_DRIVER || self.inflight.iter().any(|j| j.device == id) {
+                freed.extend(device.signer);
+            }
             self.part_with(device);
         }
+        let all = self.registry.devices.iter().enumerate();
+        let behind = all.filter(|(_, d)| d.signer.is_some_and(|s| freed.contains(&s))).map(|(idx, _)| idx);
+        let behind = behind.collect();
+        self.start_waiting(behind);
         for id in arrived {
             self.log_event(DEV_EVT_ARRIVED, DEV_OK as u32, id, 0, StopReport::default());
             let Some(idx) = self.registry.device_index(id) else { continue };
@@ -1561,6 +1573,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         if !self.may_claim(brand, self.registry.drivers[driver].manifest.serving_class) {
             return self.log_refuse(tag, "class", DEV_E_REFUSED);
         }
+        if self.signer_taken(idx) {
+            return self.log_refuse(tag, "bridge", devabi::DEV_E_BUSY);
+        }
         if let Some(reply) = self.defer_claim(idx, driver, tag, brand) {
             return reply;
         }
@@ -1674,6 +1689,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         }
         match self.claim_instance(tag, inst, found_class, brand) {
             Some(reply) => reply,
+            None if matches!(inst, Instance::Pci(idx) if self.signer_taken(idx)) => {
+                self.log_refuse(tag, "bridge", devabi::DEV_E_BUSY)
+            }
             None => self.log_refuse(tag, "unserved", DEV_E_REFUSED),
         }
     }
@@ -1796,7 +1814,8 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// Claims one instance for `class`: a provider mints its client cap,
     /// a running function joins its driver, a present one gets its best
     /// class-matching driver spawned. `None` — this instance cannot
-    /// serve (dead, unclaimable, no driver of the class).
+    /// serve (dead, unclaimable, no driver of the class, a neighbour
+    /// behind its bridge has a driver).
     fn claim_instance(&mut self, tag: u64, inst: Instance, class: u32, brand: u64) -> Option<Reply> {
         let idx = match inst {
             Instance::Provider(p) => return Some(self.mint_provider(tag, p, brand)),
@@ -1820,6 +1839,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             return None;
         }
         let (driver, _rank) = self.registry.best_match_of_class(idx, class)?;
+        if self.signer_taken(idx) {
+            return None;
+        }
         if let Some(reply) = self.defer_claim(idx, driver, tag, brand) {
             return Some(reply);
         }
@@ -1922,6 +1944,9 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// Spawns a driver for `Present` device `idx` without a client
     /// claimer (used by `start_media` and `start_autostart`).
     fn spawn_unclaimed(&mut self, idx: usize, driver: usize) -> Result<(), u64> {
+        if self.signer_taken(idx) {
+            return Err(devabi::DEV_E_BUSY);
+        }
         let dev_cap = self.registry.devices[idx].dev_cap;
         let spawned = spawn_driver_via(
             &mut self.fs,
@@ -2068,12 +2093,42 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         started + self.start_platform_autostart()
     }
 
+    /// Whether another device of the same signer ([`Registry::same_signer`])
+    /// has a driver or is getting one. Two such devices reach memory through
+    /// one IOMMU domain. The kernel gives the second driver neither DMA nor
+    /// interrupts, but with its card's registers in hand the driver would
+    /// not need them: the card would do DMA in the first driver's domain.
+    /// So the second one is not started at all.
+    ///
+    /// [`Registry::same_signer`]: crate::registry::Registry::same_signer
+    fn signer_taken(&self, idx: usize) -> bool {
+        self.registry
+            .same_signer(idx)
+            .any(|i| matches!(self.registry.devices[i].state, DevState::Running) || self.spawning(i))
+    }
+
+    /// A driver is gone and will not be back: the devices it kept from
+    /// having one ([`Self::signer_taken`]) get those that load unasked.
+    /// Not after a `RELEASE`: whoever asked for it may want the device
+    /// again.
+    fn start_waiting(&mut self, devices: Vec<usize>) {
+        for idx in devices {
+            if !self.signer_taken(idx) {
+                self.autoload(idx);
+            }
+        }
+    }
+
     /// Gives device `idx` the driver its manifest loads unasked, if there
     /// is one: through the worker, while the loop serves on.
     fn autoload(&mut self, idx: usize) {
         let Some(driver) = self.media_driver(idx).or_else(|| self.autostart_driver(idx)) else {
             return;
         };
+        if self.signer_taken(idx) {
+            crate::fsread::hex_stage(b"dev: bridge taken XXXXXXXX......", self.registry.devices[idx].info.ecam_id(), 18);
+            return;
+        }
         if let Some(id) = self.submit_spawn(idx, driver) {
             let device = self.registry.devices[idx].info.ecam_id();
             self.inflight.push(InFlight { id, device, driver, waiters: Vec::new(), respawn: None });
@@ -2468,7 +2523,10 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         // order — deterministic, the loader controls the walk's
         // ordering by the ECAM layout itself).
         for idx in 0..self.registry.devices.len() {
-            if !matches!(self.registry.devices[idx].state, DevState::Present) || self.spawning(idx) {
+            if !matches!(self.registry.devices[idx].state, DevState::Present)
+                || self.spawning(idx)
+                || self.signer_taken(idx)
+            {
                 continue;
             }
             if let Some((best, _)) = self.registry.best_match(idx) {
@@ -2697,6 +2755,13 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
                 let _ = self.respawn(device_id);
             }
         }
+        if let Some(idx) = device_id.and_then(|id| self.registry.device_index(id))
+            && !matches!(self.registry.devices[idx].state, DevState::Running)
+            && !self.spawning(idx)
+        {
+            let neighbours = self.registry.same_signer(idx).collect();
+            self.start_waiting(neighbours);
+        }
         outcome
     }
 
@@ -2790,7 +2855,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
         let Some((driver, _rank)) = self.registry.best_match(idx) else {
             return Err(DEV_E_NO_DRIVER);
         };
-        if self.spawning(idx) {
+        if self.spawning(idx) || self.signer_taken(idx) {
             return Err(DEV_E_REFUSED);
         }
         if let Some(id) = self.submit_spawn(idx, driver) {
@@ -5573,5 +5638,205 @@ mod tests {
         dev.registry.drivers[0].manifest.autostart = false;
         plug(&mut dev);
         assert!(dev.registry.claimable(PLUGGED).is_ok());
+    }
+
+    /// The world of [`crate::hotplug::tests::conventional`] and a driver
+    /// for its cards: one that loads unasked, or one that waits for a claim.
+    fn conventional_dev(autostart: bool) -> (Vec<u8>, Vec<u8>, Dev<FakeCalls, FakeKernel>) {
+        let img = crate::hotplug::tests::conventional();
+        let found = crate::hotplug::walk(&img, [0].into_iter(), 5);
+        let mut dev = Dev::new(FsClient::new(FakeCalls::new(), FakeKernel::new(), PROC, OWN_POOL), authority());
+        dev.registry = Registry::from_enumeration(found, |id| Some(0x100 + id), 3);
+        dev.registry.find_signers(&*img);
+        let manifest: &[u8] = if autostart {
+            b"<driver class=\"block\" name=\"rng\" exec=\"rng.elf\"><match bus=\"pci\" id=\"1af4:1044\"/><autostart/></driver>"
+        } else {
+            b"<driver class=\"block\" name=\"rng\" exec=\"rng.elf\"><match bus=\"pci\" id=\"1af4:1044\"/></driver>"
+        };
+        dev.registry.install(Manifest::parse(manifest).unwrap());
+        dev.claim_brands = vec![1];
+        let (table, window) = (vec![0u8; 4096], vec![0u8; 64 * 1024]);
+        dev.set_table_window(table.as_ptr() as u64);
+        dev.fs.set_window(window.as_ptr() as u64);
+        dev.auth.service_ep = SERVICE_EP;
+        (table, window, dev)
+    }
+
+    /// Scripts one successful spawn for each task: its proc cap is
+    /// `0xA000 + task`.
+    fn script_spawns(dev: &mut Dev<FakeCalls, FakeKernel>, tasks: impl Iterator<Item = u64>) {
+        let mut load = FakeLoad::new();
+        for task in tasks {
+            dev.fs.calls.reply(fs::FS_OK, 5, 0x1000, VOID_CAP);
+            dev.fs.calls.reply(fs::FS_OK, 0, 0, VOID_CAP);
+            load = load.ok(task, 0x1000, 0xA000 + task, 0x11000);
+        }
+        dev.load = Box::new(load);
+    }
+
+    fn running(dev: &Dev<FakeCalls, FakeKernel>) -> Vec<(u8, u8)> {
+        let all = dev.registry.devices.iter();
+        all.filter(|d| d.state == DevState::Running).map(|d| (d.info.bus, d.info.device)).collect()
+    }
+
+    fn claim_at(dev: &mut Dev<FakeCalls, FakeKernel>, bus: u8, device: u8) -> u64 {
+        let key = devabi::ecam_id(bus, device, 0);
+        dev.serve(Request { opcode: DEV_OP_CLAIM, tag: 1, key, aux: 0, fs_cap: VOID_CAP }, 1).status
+    }
+
+    #[test]
+    fn one_card_behind_a_bridge_to_conventional_pci_gets_a_driver_at_boot() {
+        let (_table, _window, mut dev) = conventional_dev(true);
+        script_spawns(&mut dev, 1..=6);
+        assert_eq!(dev.start_autostart(), 3);
+        assert_eq!(running(&dev), [(1, 0), (2, 0), (4, 1)], "the ports' cards and one behind the bridge");
+        // Nothing of the others' was given to anyone.
+        let grants: Vec<u64> = dev
+            .fs
+            .kernel
+            .calls
+            .iter()
+            .filter_map(|c| if let KCall::DeviceGrant { dev, .. } = c { Some(*dev) } else { None })
+            .collect();
+        assert_eq!(grants, [(1, 0), (2, 0), (4, 1)].map(|(bus, device)| 0x100 + devabi::ecam_id(bus, device, 0)));
+    }
+
+    #[test]
+    fn a_claim_waits_for_the_neighbour_behind_the_bridge_to_be_released() {
+        let (_table, _window, mut dev) = conventional_dev(false);
+        script_spawns(&mut dev, 1..=2);
+        assert_eq!(claim_at(&mut dev, 4, 2), DEV_OK);
+        let calls = dev.fs.kernel.calls.len();
+        assert_eq!(claim_at(&mut dev, 4, 1), devabi::DEV_E_BUSY);
+        assert_eq!(claim_at(&mut dev, 5, 1), devabi::DEV_E_BUSY, "behind one more bridge");
+        let named = Request {
+            opcode: DEV_OP_CLAIM_CLASS,
+            tag: 2,
+            key: devabi::DEV_CLASS_BLOCK as u64,
+            aux: devabi::dev_selector(devabi::DEV_SEL_DEVICE, devabi::ecam_id(4, 1, 0)),
+            fs_cap: VOID_CAP,
+        };
+        assert_eq!(dev.serve(named, 1).status, devabi::DEV_E_BUSY);
+        assert_eq!(dev.fs.kernel.calls.len(), calls, "refused before anything was done");
+        assert_eq!(claim_at(&mut dev, 4, 2), DEV_OK, "the one that runs is joined as ever");
+
+        let key = devabi::ecam_id(4, 2, 0);
+        let r = dev.serve(Request { opcode: DEV_OP_RELEASE, tag: 3, key, aux: 0, fs_cap: VOID_CAP }, 1);
+        assert_eq!(r.status, DEV_OK);
+        assert_eq!(claim_at(&mut dev, 5, 1), DEV_OK);
+        assert_eq!(running(&dev), [(5, 1)]);
+    }
+
+    #[test]
+    fn a_claim_of_any_instance_passes_over_the_cards_whose_neighbour_runs() {
+        let (_table, _window, mut dev) = conventional_dev(false);
+        // The bridge's cards first in the table.
+        dev.registry.devices.reverse();
+        script_spawns(&mut dev, 1..=3);
+        assert_eq!(claim_at(&mut dev, 4, 1), DEV_OK);
+        // Its own driver now serves another brand's class: ask for a new one.
+        let busy = dev.registry.devices[dev.registry.device_index(devabi::ecam_id(4, 1, 0)).unwrap()].driver;
+        dev.registry.drivers[busy].manifest.serving_class = devabi::DEV_CLASS_NONE;
+        let any = Request {
+            opcode: DEV_OP_CLAIM_CLASS,
+            tag: 2,
+            key: devabi::DEV_CLASS_BLOCK as u64,
+            aux: 0,
+            fs_cap: VOID_CAP,
+        };
+        dev.registry.install(
+            Manifest::parse(b"<driver class=\"block\" name=\"rng2\" exec=\"rng.elf\"><match bus=\"pci\" id=\"1af4:1044\"/></driver>")
+                .unwrap(),
+        );
+        assert_eq!(dev.serve(any, 1).status, DEV_OK);
+        assert_eq!(running(&dev), [(4, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn a_neighbour_whose_driver_is_being_started_counts() {
+        let (_table, _window, mut dev) = conventional_dev(false);
+        let q = with_worker(&mut dev);
+        let token = |n| nomad::server::ReplyToken::for_test(0x100 + n, n);
+        let at = |tag, bus, device| Request {
+            opcode: DEV_OP_CLAIM,
+            tag,
+            key: devabi::ecam_id(bus, device, 0),
+            aux: 0,
+            fs_cap: VOID_CAP,
+        };
+        assert!(dev.serve_deferrable(token(1), at(1, 4, 1), 1).is_none(), "the worker has it");
+        let r = dev.serve_deferrable(token(2), at(2, 4, 2), 1).expect("refused at once");
+        assert_eq!(r.status, devabi::DEV_E_BUSY);
+        assert!(dev.serve_deferrable(token(3), at(3, 1, 0), 1).is_none(), "another port's card is free");
+        assert_eq!(q.borrow().jobs.len(), 2);
+    }
+
+    #[test]
+    fn a_driver_that_is_gone_for_good_makes_room_for_the_neighbours() {
+        let (_table, _window, mut dev) = conventional_dev(true);
+        script_spawns(&mut dev, 1..=6);
+        assert_eq!(dev.start_autostart(), 3);
+        // Task 3 has the card (4, 1). It dies and is started again: the
+        // neighbours stay without.
+        assert_eq!(dev.on_death_notification(3), DeathOutcome::Restartable);
+        assert_eq!(running(&dev), [(1, 0), (2, 0), (4, 1)]);
+        assert_eq!(dev.on_death_notification(4), DeathOutcome::Restartable);
+        assert_eq!(dev.on_death_notification(5), DeathOutcome::WentDead);
+        assert_eq!(running(&dev), [(1, 0), (2, 0), (4, 2)], "one of them, not all");
+        assert_eq!(dev.registry.device_of_task(6), Some(devabi::ecam_id(4, 2, 0)));
+    }
+
+    #[test]
+    fn a_loaded_manifest_drives_no_neighbour_of_a_running_card() {
+        let (_table, mut window, mut dev) = conventional_dev(false);
+        dev.load_brand = Some(0xBEEF);
+        script_spawns(&mut dev, 1..=3);
+        for (bus, device) in [(1, 0), (2, 0), (4, 1)] {
+            assert_eq!(claim_at(&mut dev, bus, device), DEV_OK);
+        }
+        let sidecar = b"<driver name=\"rng2\" exec=\"rng.elf\" rank=\"5\"><match bus=\"pci\" id=\"1af4:1044\"/></driver>";
+        window[..sidecar.len()].copy_from_slice(sidecar);
+        dev.fs.set_window(window.as_ptr() as u64);
+        dev.fs.calls.reply(fs::FS_OK, sidecar.len() as u64, 0, VOID_CAP);
+        let r = dev.serve(Request { opcode: DEV_OP_LOAD, tag: 3, key: 7, aux: 0, fs_cap: 22 }, 0xBEEF);
+        assert_eq!((r.status, r.result0), (DEV_OK, 0), "installed, nothing to drive");
+        assert_eq!(running(&dev), [(1, 0), (2, 0), (4, 1)]);
+    }
+
+    #[test]
+    fn a_respawn_finds_the_neighbour_running_and_leaves_it() {
+        let (_table, _window, mut dev) = conventional_dev(false);
+        script_spawns(&mut dev, 1..=2);
+        assert_eq!(claim_at(&mut dev, 4, 1), DEV_OK);
+        let idx = dev.registry.device_index(devabi::ecam_id(4, 2, 0)).unwrap();
+        assert_eq!(dev.respawn(devabi::ecam_id(4, 2, 0)), Err(DEV_E_REFUSED));
+        assert_eq!((dev.registry.devices[idx].state, dev.registry.devices[idx].failures), (DevState::Present, 0));
+    }
+
+    #[test]
+    fn a_card_plugged_in_behind_the_bridge_waits_for_the_one_that_leaves() {
+        let (_table, _window, mut dev) = conventional_dev(true);
+        script_spawns(&mut dev, 1..=5);
+        assert_eq!(dev.start_autostart(), 3);
+        let world = |cards: &[(u8, u8)]| {
+            let mut img = crate::hotplug::tests::conventional();
+            for (bus, device) in [(4, 1), (4, 2), (4, 3), (5, 1), (5, 2)] {
+                let vendor = if cards.contains(&(bus, device)) { 0x1AF4 } else { 0x1234 };
+                img.add_function(bus, device, 0, vendor, 0x1044, 0x00FF_00);
+                for bar in 0..6 {
+                    img.set_bar(bus, device, 0, bar, 0, 0, 1 << 32);
+                }
+            }
+            ScanSource::Scripted(Box::new(img))
+        };
+        // The others behind the bridge are of a make with no driver.
+        dev.set_scan_source(world(&[(4, 1), (4, 3)]));
+        dev.on_tick();
+        let plugged = dev.registry.device_index(devabi::ecam_id(4, 3, 0)).unwrap();
+        assert_eq!(dev.registry.devices[plugged].signer, Some(devabi::ecam_id(3, 0, 0)));
+        assert_eq!(running(&dev), [(1, 0), (2, 0), (4, 1)]);
+        dev.set_scan_source(world(&[(4, 3)]));
+        dev.on_tick();
+        assert_eq!(running(&dev), [(1, 0), (2, 0), (4, 3)]);
     }
 }

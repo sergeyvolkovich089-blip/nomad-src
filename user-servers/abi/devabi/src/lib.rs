@@ -356,7 +356,9 @@ pub const DEV_E_BAD_DEVICE: u64 = 2;
 /// Nothing matches the device (no manifest, or all out-ranked).
 pub const DEV_E_NO_DRIVER: u64 = 3;
 /// The device is claimed/driven where it must be free — or free where
-/// it must be driven (`RELEASE` of a dead device included).
+/// it must be driven (`RELEASE` of a dead device included). `CLAIM`:
+/// another device behind the same bridge to conventional PCI has a
+/// driver, and the IOMMU cannot tell the two apart.
 pub const DEV_E_BUSY: u64 = 4;
 /// The spawn pipeline failed (the half-built driver was destroyed).
 pub const DEV_E_SPAWN: u64 = 5;

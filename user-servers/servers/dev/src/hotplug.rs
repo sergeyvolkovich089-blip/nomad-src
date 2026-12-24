@@ -4,6 +4,7 @@
 //! given in advance.
 
 use crate::pci::{bar, BarSpace, ConfigWindow, FunctionInfo};
+use pci::cap;
 use crate::registry::BarSpan;
 use alloc::vec::Vec;
 
@@ -58,6 +59,36 @@ pub fn secondaries<W: ConfigWindow>(window: &W, known: &[FunctionInfo]) -> Vec<(
 
 fn secondary<W: ConfigWindow>(window: &W, bridge: &FunctionInfo) -> u8 {
     (window.read32(bridge.bus, bridge.device, bridge.function, 0x18) >> 8) as u8
+}
+
+/// The bridge that signs for what `f` sends: the one nearest the root
+/// among those `f` is behind that lead to a conventional PCI bus. The
+/// IOMMU cannot tell the functions behind one such bridge apart. `None`:
+/// `f` signs for itself. The kernel's rule, which it enforces for DMA and
+/// interrupts (kernel/NOTES.md, «Устройства, которых IOMMU не различает»).
+pub fn signer<W: ConfigWindow>(window: &W, known: &[FunctionInfo], f: &FunctionInfo) -> Option<u64> {
+    let mut bus = f.bus;
+    let mut found = None;
+    // Each step leads to a lower bus number: it ends.
+    while let Some(bridge) =
+        known.iter().find(|b| b.header_type & 0x7F == 1 && b.bus < bus && secondary(window, b) == bus)
+    {
+        if !is_port(window, bridge) {
+            found = Some(bridge.ecam_id());
+        }
+        bus = bridge.bus;
+    }
+    found
+}
+
+/// A bridge between PCI Express links: it passes requests on as they are.
+fn is_port<W: ConfigWindow>(window: &W, b: &FunctionInfo) -> bool {
+    const TO_CONVENTIONAL: u32 = 7;
+    const FROM_CONVENTIONAL: u32 = 8;
+    cap::find_capability(window, b.bus, b.device, b.function, cap::CAP_ID_PCIE).is_some_and(|at| {
+        let kind = window.read32(b.bus, b.device, b.function, at) >> 20 & 0xF;
+        kind != TO_CONVENTIONAL && kind != FROM_CONVENTIONAL
+    })
 }
 
 /// The bridge's memory windows, `[base, end)`: plain and prefetchable.
@@ -244,5 +275,71 @@ pub mod tests {
         let used = [BarSpan { bar: 0, base: 0xC000_0000, size: 2 << 20 }];
         assert!(!place_bars(&mut img, &known[1], &known, &used));
         assert_eq!(img.read32(1, 0, 0, COMMAND) & 7, 0, "and leaves it silent");
+    }
+
+    /// Gives a bridge the PCI Express capability with this port type.
+    pub fn express(img: &mut EcamImage, bus: u8, device: u8, kind: u32) {
+        img.set_status(bus, device, 0, 1 << 4);
+        img.write32(bus, device, 0, 0x34, 0x40);
+        img.write32(bus, device, 0, 0x40, kind << 20 | 0x10);
+    }
+
+    /// Two root ports with a card each (buses 1 and 2), a third with a
+    /// PCIe-to-PCI bridge (bus 3) that leads to bus 4: two cards there, and
+    /// two behind one more bridge (bus 5).
+    pub fn conventional() -> EcamImage {
+        let mut img = EcamImage::new();
+        for (port, bus, last) in [(1, 1, 1), (2, 2, 2), (3, 3, 5)] {
+            img.add_function(0, port, 0, 0x1B36, 0x000C, 0x0604_00);
+            img.set_bridge(0, port, bus, last);
+            express(&mut img, 0, port, 4);
+        }
+        img.add_function(3, 0, 0, 0x1B36, 0x000E, 0x0604_00);
+        img.set_bridge(3, 0, 4, 5);
+        express(&mut img, 3, 0, 7);
+        img.add_function(4, 9, 0, 0x1B36, 0x0001, 0x0604_00);
+        img.set_bridge(4, 9, 5, 5);
+        for (bus, device) in [(1, 0), (2, 0), (4, 1), (4, 2), (5, 1), (5, 2)] {
+            img.add_function(bus, device, 0, 0x1AF4, 0x1044, 0x00FF_00);
+        }
+        img
+    }
+
+    fn signers(img: &EcamImage) -> Vec<(u64, Option<u64>)> {
+        let known = walk(img, [0].into_iter(), 5);
+        let cards = known.iter().filter(|f| f.is_endpoint());
+        cards.map(|f| (f.ecam_id(), signer(img, &known, f))).collect()
+    }
+
+    const fn id(bus: u8, device: u8) -> u64 {
+        devabi::ecam_id(bus, device, 0)
+    }
+
+    #[test]
+    fn a_bridge_to_conventional_pci_signs_for_everything_behind_it() {
+        let mut img = conventional();
+        let behind = |first: Option<u64>, second| {
+            [(id(1, 0), None), (id(2, 0), None), (id(4, 1), first), (id(4, 2), first), (id(5, 1), second), (id(5, 2), second)]
+        };
+        let bridge = Some(id(3, 0));
+        assert_eq!(signers(&img), behind(bridge, bridge), "the one nearest the root");
+        // One without the capability is conventional too.
+        img.set_status(3, 0, 0, 0);
+        assert_eq!(signers(&img), behind(bridge, bridge));
+        // A reverse bridge: conventional above it.
+        express(&mut img, 3, 0, 8);
+        assert_eq!(signers(&img), behind(bridge, bridge));
+        // A switch in its place signs for nothing: the bridge below does.
+        express(&mut img, 3, 0, 5);
+        assert_eq!(signers(&img), behind(None, Some(id(4, 9))));
+    }
+
+    #[test]
+    fn bridges_that_lead_to_each_other_end_the_climb() {
+        let mut img = conventional();
+        img.set_bridge(4, 9, 3, 5); // back up
+        let known = walk(&img, [4, 0].into_iter(), 5); // that one first
+        let card = known.iter().find(|f| (f.bus, f.device) == (4, 1)).unwrap();
+        assert_eq!(signer(&img, &known, card), Some(id(3, 0)));
     }
 }

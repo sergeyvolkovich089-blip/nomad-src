@@ -22,7 +22,7 @@
 use alloc::vec::Vec;
 
 use crate::manifest::Manifest;
-use crate::pci::FunctionInfo;
+use crate::pci::{ConfigWindow, FunctionInfo};
 
 /// No driver record attached.
 pub const NO_DRIVER: usize = usize::MAX;
@@ -76,6 +76,9 @@ pub struct DeviceRecord {
     /// never respawned in a loop. Cleared by nothing — a re-walk that
     /// rebuilds the record starts fresh.
     pub declined: Vec<usize>,
+    /// The bridge that signs for the function's requests
+    /// ([`Registry::find_signers`]); `None` — it signs for itself.
+    pub signer: Option<u64>,
 }
 
 /// One driver record.
@@ -266,6 +269,7 @@ impl Registry {
                 claimer: 0,
                 bars: Vec::new(),
                 declined: Vec::new(),
+                signer: None,
                 info,
             })
             .collect();
@@ -287,6 +291,23 @@ impl Registry {
         if let Some(record) = self.devices.iter_mut().find(|d| d.info.ecam_id() == ecam_id) {
             record.bars = bars;
         }
+    }
+
+    /// Finds out which functions the IOMMU cannot tell apart. Needed
+    /// after every change of the table.
+    pub fn find_signers<W: ConfigWindow>(&mut self, window: &W) {
+        let known: Vec<_> = self.devices.iter().map(|d| d.info).collect();
+        for device in &mut self.devices {
+            device.signer = crate::hotplug::signer(window, &known, &device.info);
+        }
+    }
+
+    /// The other functions the IOMMU cannot tell from `idx`.
+    pub fn same_signer(&self, idx: usize) -> impl Iterator<Item = usize> + '_ {
+        let signer = self.devices[idx].signer;
+        (0..self.devices.len()).filter(move |&i| {
+            i != idx && signer.is_some() && self.devices[i].signer == signer && self.devices[i].info.is_endpoint()
+        })
     }
 
     /// Merges a fresh walk into the table. Arrivals come in `Present`
@@ -315,6 +336,7 @@ impl Registry {
                 claimer: 0,
                 bars: Vec::new(),
                 declined: Vec::new(),
+                signer: None,
                 info,
             });
             arrived.push(id);

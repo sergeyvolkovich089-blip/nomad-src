@@ -639,6 +639,7 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
         let mut window = srv_dev::bootstrap::EcamMapping {
             base: ECAM_MAP_WINDOW as usize, bus_lo: br.ecam_bus_lo, bus_hi,
         };
+        registry.find_signers(&window);
         for record in registry.devices.clone() {
             if record.dev_cap == 0 || !record.info.is_endpoint() {
                 continue;
