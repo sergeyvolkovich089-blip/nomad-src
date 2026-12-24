@@ -493,6 +493,7 @@ impl IoApicModel {
 
 pub enum Device {
     Unit(Unit),
+    Amd(crate::amdvi_model::Unit),
     IoApic(IoApicModel),
 }
 
@@ -525,20 +526,28 @@ impl Handle {
     pub fn unit<R>(&self, f: impl FnOnce(&mut Unit) -> R) -> R {
         match &mut *lock(self.0) {
             Device::Unit(unit) => f(unit),
-            Device::IoApic(_) => panic!("an IO-APIC"),
+            _ => panic!("not a VT-d unit"),
+        }
+    }
+
+    pub fn amd<R>(&self, f: impl FnOnce(&mut crate::amdvi_model::Unit) -> R) -> R {
+        match &mut *lock(self.0) {
+            Device::Amd(unit) => f(unit),
+            _ => panic!("not an AMD-Vi unit"),
         }
     }
 
     pub fn ioapic<R>(&self, f: impl FnOnce(&mut IoApicModel) -> R) -> R {
         match &mut *lock(self.0) {
             Device::IoApic(ioapic) => f(ioapic),
-            Device::Unit(_) => panic!("a VT-d unit"),
+            _ => panic!("not an IO-APIC"),
         }
     }
 
     pub fn read32(&self, off: u64) -> u32 {
         match &mut *lock(self.0) {
             Device::Unit(unit) => unit.read32(off),
+            Device::Amd(unit) => unit.read64(off) as u32,
             Device::IoApic(io) if off == 0x10 => io.regs[io.selected as usize],
             Device::IoApic(_) => panic!("read at {off:#x}"),
         }
@@ -547,6 +556,7 @@ impl Handle {
     pub fn write32(&self, off: u64, v: u32) {
         match &mut *lock(self.0) {
             Device::Unit(unit) => unit.write32(off, v),
+            Device::Amd(unit) => unit.write32(off, v),
             Device::IoApic(io) => match off {
                 0x00 => io.selected = v,
                 0x10 => io.regs[io.selected as usize] = v,
@@ -556,16 +566,36 @@ impl Handle {
     }
 
     pub fn read64(&self, off: u64) -> u64 {
-        self.unit(|u| u.read64(off))
+        match &mut *lock(self.0) {
+            Device::Unit(unit) => unit.read64(off),
+            Device::Amd(unit) => unit.read64(off),
+            Device::IoApic(_) => panic!("read at {off:#x}"),
+        }
     }
 
     pub fn write64(&self, off: u64, v: u64) {
-        self.unit(|u| u.write64(off, v))
+        match &mut *lock(self.0) {
+            Device::Unit(unit) => unit.write64(off, v),
+            Device::Amd(unit) => unit.write64(off, v),
+            Device::IoApic(_) => panic!("write at {off:#x}"),
+        }
+    }
+}
+
+/// The driver stored a part of a device table entry: a unit that snoops
+/// may read it now.
+pub fn stored(p: *const u8) {
+    let phys = (p as usize).wrapping_sub(crate::state::hhdm().base()) as u64;
+    let slots: Vec<_> = lock(&BUS).values().copied().collect();
+    for slot in slots {
+        if let Device::Amd(unit) = &mut *lock(slot) {
+            unit.stored(phys);
+        }
     }
 }
 
 /// Memory as a snooping device sees it.
-fn cached64(phys: u64) -> u64 {
+pub fn cached64(phys: u64) -> u64 {
     // SAFETY: the arena; the driver writes it with volatile stores.
     unsafe { core::ptr::read_volatile(crate::state::hhdm().ptr(phys as usize) as *const u64) }
 }
@@ -574,4 +604,10 @@ fn cached64(phys: u64) -> u64 {
 fn store32(phys: u64, v: u32) {
     // SAFETY: the status word of the unit under test.
     unsafe { core::ptr::write_volatile(crate::state::hhdm().ptr(phys as usize) as *mut u32, v) }
+}
+
+/// The same for a quadword.
+pub fn store64(phys: u64, v: u64) {
+    // SAFETY: the arena: a status word or the event log.
+    unsafe { core::ptr::write_volatile(crate::state::hhdm().ptr(phys as usize) as *mut u64, v) }
 }

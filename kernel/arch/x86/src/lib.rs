@@ -81,6 +81,8 @@ pub mod vm;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
+mod amdvi_model;
+#[cfg(test)]
 mod vtd_model;
 
 pub use context::Context;
