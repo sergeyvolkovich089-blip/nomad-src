@@ -179,13 +179,17 @@ pub struct Task<A: Arch> {
     pub fault_bind: Option<NotifyTarget>,
 
     /// Шаг 15 (IPC): parked-restart протокол. Сисколл, который припаркован
-    /// с этим флагом, при пробуждении НЕ получает бейдж в кадр
+    /// с этим полем, при пробуждении НЕ получает бейдж в кадр
     /// (преамбула диспетчера кадр не трогает — номер и аргументы сисколла
     /// должны пережить переисполнение), а ядро-точка переисполняет ВЕСЬ
     /// сисколл с тем же кадром. Так блокирующий IPC_SEND/IPC_RECV
     /// дожимается до результата без возврата «retry»-кода юзерспейсу.
-    /// `false` — семантика SLEEP_WAIT (бейдж = результат, И4).
-    pub restart_syscall: bool,
+    /// `None` — семантика SLEEP_WAIT (бейдж = результат, И4).
+    ///
+    /// The queue it parked in. A wake takes one waiter out, for one message
+    /// or one free place; a task that ends without having used it owes the
+    /// wake to the next waiter (`NotificationTable::pass_turn`).
+    pub ipc_turn: Option<WaitQueueId>,
 
     /// `TASK_INTERRUPT` (2026-12-11): прерывание ожидания, защёлка.
     /// Ставится вызовом; снимается тем прерываемым ожиданием
@@ -324,7 +328,7 @@ impl<A: Arch> Task<A> {
             death_word: 0,
             death_bind: None,
             fault_bind: None,
-            restart_syscall: false,
+            ipc_turn: None,
             intr_pending: false,
             upcall: crate::upcall::UpcallCfg { entry: 0, alt_base: 0, alt_len: 0 },
             kick_pending: false,
@@ -1372,14 +1376,6 @@ impl<A: Arch> Process<A> {
         id: CapId<O>,
     ) -> Option<CapabilityReference> {
         self.refs.take(id)
-    }
-
-    pub fn take_reference_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) -> Option<CapabilityReference> {
-        self.refs.take_pending_raw(O::OBJID, id.index())
-    }
-
-    pub fn finish_reference_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) {
-        self.refs.finish_pending_raw(O::OBJID, id.index());
     }
 
     /// For a release/revoke which can fail after the process lock is dropped.

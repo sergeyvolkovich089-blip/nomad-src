@@ -473,6 +473,8 @@ pub(crate) struct MockAllocState {
     pub(crate) capacity_pages: usize,
     /// Граница уже розданного (bump-указатель).
     pub(crate) next_phys: usize,
+    /// Pages left out after every allocation: no two frames are adjacent.
+    pub(crate) gap: usize,
     /// Живые диапазоны: (phys, order).
     pub(crate) live: Vec<(usize, u8)>,
     pub(crate) alloc_calls: usize,
@@ -497,6 +499,7 @@ impl MockPageAllocator {
             base,
             capacity_pages,
             next_phys: base,
+            gap: 0,
             live: Vec::new(),
             alloc_calls: 0,
             free_calls: 0,
@@ -527,7 +530,7 @@ impl SystemPageAllocator for MockPageAllocator {
         if end > st.base + (st.capacity_pages << 12) {
             return Err(MapError::OutOfMemory);
         }
-        st.next_phys = end;
+        st.next_phys = end + (st.gap << 12);
         st.live.push((phys, order as u8));
         Ok(PhysicalAddress::new(phys))
     }
@@ -691,6 +694,13 @@ pub(crate) struct TestEnv {
 }
 
 impl TestEnv {
+    /// What the dispatcher does before it runs a parked IPC call again.
+    pub(crate) fn take_turn(&self, tid: TaskId) -> Option<system_types::task::WaitQueueId> {
+        let mut turn = None;
+        self.reg.update_task(tid, |rec| turn = rec.task.ipc_turn.take()).unwrap();
+        turn
+    }
+
     pub fn new(max_procs: usize, max_tasks: usize, max_queues: usize, max_irqs: usize) -> Self {
         let (pages, pages_state) = MockPageAllocator::new(MOCK_PAGES);
         let spawn_mock = MockSpawn::new();
@@ -812,7 +822,12 @@ pub(crate) fn setup() -> Ctx {
 
 /// То же, но с заданным пределом очередей ожидания.
 pub(crate) fn setup_with(max_queues: usize) -> Ctx {
-    let env = TestEnv::new(8, 8, max_queues, 4);
+    setup_sized(8, max_queues)
+}
+
+/// The limits on tasks and wait queues given.
+pub(crate) fn setup_sized(max_tasks: usize, max_queues: usize) -> Ctx {
+    let env = TestEnv::new(8, max_tasks, max_queues, 4);
     let (vm, state) = MockVm::new(0);
     // Вызывающий — ЧЛЕН корневой группы (как init в проде): все его
     // MEM/CHANNELS-заряды идут через root и видны в QUERY-тестах.

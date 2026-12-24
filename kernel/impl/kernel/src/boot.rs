@@ -808,7 +808,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         death_word: 0,
         death_bind: None,
         fault_bind: None,
-        restart_syscall: false,
+        ipc_turn: None,
         intr_pending: false,
         upcall: system_types::upcall::UpcallCfg { entry: 0, alt_base: 0, alt_len: 0 },
         kick_pending: false,
@@ -1846,10 +1846,10 @@ fn on_user_fault(vector: u32, errcode: u64, rip: u64, cr2: u64, frame: &arch_x86
             );
         }
         // Остановленная задача не в очередях: idle-цикл выберет
-        // следующую; TASK_RESUME вернёт её в планировщик.
-        // SAFETY: стек задачи валиден (fault-кадр на нём); idle —
-        // вечный контекст CPU. Не возвращается.
-        unsafe { crate::dispatcher::idle_from_dead() }
+        // следующую; TASK_RESUME вернёт её в планировщик с этим кадром.
+        // SAFETY: ctx — кадр текущей задачи, полный (выше), мы на её
+        // ядерном стеке, IF=0.
+        unsafe { crate::dispatcher::idle_from_frame(arch_x86::syscall::current_ctx(), cpu) }
     }
     say_args(format_args!(
         "core: user fault v={vector} e={errcode:#x} rip={rip:#x} — kill task"

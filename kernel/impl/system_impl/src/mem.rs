@@ -902,7 +902,17 @@ impl<'a, A: Arch> Syscall<'a, A> {
         match mapped {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
-                undo(&phys);
+                // The first pages may have been mapped before the refusal,
+                // and a thread on another CPU may still write to them:
+                // they go back like unmapped ones, after its confirmation.
+                let fence = crate::flush_barrier();
+                let direct = crate::ArchDirectMap::<A>::NEW;
+                for p in &phys {
+                    let _ = self
+                        .frames
+                        .release_pages_after(self.pools, self.pages, &direct, &[(*p, who.pool)], fence);
+                }
+                self.refund_anon_groups(phys.iter().map(|_| who.group));
                 Err(SysError::Map(e))
             }
             Err(e) => {
@@ -2854,6 +2864,37 @@ mod tests {
         let _ = (second, third);
         fence_seam::TIMEOUT.with(|t| t.set(false));
         fence_seam::CONFIRMED.with(|c: &Cell<usize>| c.set(usize::MAX));
+    }
+
+    /// A refused `MEM_ANON` may have mapped its first pages for a moment,
+    /// and a thread on another CPU may have touched them (2026-12-24: the
+    /// frames went back to the pool without waiting for that CPU).
+    #[test]
+    fn a_refused_anon_keeps_frames_another_cpu_may_still_write() {
+        fence_seam::install();
+        let c = setup();
+        let (pool_obj, pool) = new_pool(&c, 16);
+        let frame = ok(&c, abi::SYS_MEM_ALLOC, [pool, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let map = [frame, abi::CAP_KIND_OWNED, c.aspace, abi::CAP_KIND_OWNED, VA + PAGE, rw()];
+        assert_eq!(ok(&c, abi::SYS_MEM_MAP, map), 0);
+        let charged = group_mem(&c);
+        c.env.pages_state.lock().gap = 1;
+
+        fence_seam::TIMEOUT.with(|t| t.set(true));
+        fence_seam::CONFIRMED.with(|c| c.set(0));
+        assert_eq!(crate::syserr::decode_error(anon(&c, pool, VA, 2, rw())), Some(code::MAP_ALREADY_MAPPED));
+        assert_eq!(c.vm.lock().flushes, vec![(VA, PAGE)], "the first page was mapped and taken back");
+        assert_eq!(c.env.frames.deferred(), 2, "nobody else may have them yet");
+        assert_eq!(c.env.pools.available(pool_obj), Some(13));
+        assert_eq!(group_mem(&c), charged);
+
+        // Every CPU has dropped the page: the next call returns them.
+        fence_seam::TIMEOUT.with(|t| t.set(false));
+        fence_seam::CONFIRMED.with(|c| c.set(fence_seam::EPOCH));
+        assert_eq!(anon(&c, pool, VA, 1, rw()), 0);
+        assert_eq!(c.env.frames.deferred(), 0);
+        assert_eq!(c.env.pools.available(pool_obj), Some(14));
+        fence_seam::CONFIRMED.with(|c| c.set(usize::MAX));
     }
 
     /// Реестр переживает отказ map'а: записи нет — нечего ни sweep'ить,

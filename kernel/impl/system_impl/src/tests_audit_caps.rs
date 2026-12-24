@@ -207,7 +207,7 @@ fn launch(c: &Ctx, group: usize, drop_tcb: bool) -> Result<(), u32> {
     step(abi::SYS_TASK_START, [ctx, OWN, 0, 0, 0, 0])?;
     // Смерть: ядро.
     let tid = crate::task::unpack_task_id(object::<TaskKObj>(c, ctx)).unwrap();
-    drop(c.env.nt.reap_any(&c.env.reg, tid).unwrap());
+    drop(c.env.nt.reap_any(&c.env.reg, tid, c.env.me, &mut *c.env.queue.lock()).unwrap());
     task_manager::ReadyQueueOps::forget_task(&mut *c.env.queue.lock(), tid);
     let g = c.env.procs.with_process(pid, |p| (p.tasks_dec(), p.group())).unwrap().1.unwrap();
     c.env.groups.refund(g, TG_QUOTA_WORKERS, 1);

@@ -57,7 +57,7 @@ use system_types::traits::arch::{Arch, SyscallFrame, TaskFrame};
 use system_types::traits::irq::CpuId;
 use system_types::traits::vm::{SystemPageAllocator, VirtualMemory};
 use system_impl::dispatch::{Syscall, SyscallCtx, SyscallFlow};
-use system_types::task::{ProcessId, TaskId};
+use system_types::task::{ProcessId, TaskId, WaitQueueId};
 use task_manager::ReadyQueueOps;
 use task_manager::carbon_bridge::{Popped, RunQueue};
 use task_manager::registry::TaskRegistry;
@@ -238,9 +238,9 @@ unsafe extern "sysv64" fn restart_ipc_impl(ctx: *mut Context) {
     let Some((tid, _)) = current_task() else {
         crate::boot::panic_print("PANIC: IPC restart without current task");
     };
-    take_restart_flag(current_cpu(), tid);
+    let turn = take_ipc_turn(current_cpu(), tid);
     // SAFETY: диспетчер установил слоты и адресное пространство задачи.
-    unsafe { core_syscall_impl(ctx) };
+    unsafe { run_syscall(ctx, turn) };
 }
 
 /// Тело ядро-точки: исполнить ОДИН сисколл. Вернётся только при Returned.
@@ -249,6 +249,15 @@ unsafe extern "sysv64" fn restart_ipc_impl(ctx: *mut Context) {
 /// ctx — адрес, выставленный диспетчером (И1); слоты живы; мы на
 /// kernel-стеке этой задачи.
 unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
+    // SAFETY: the caller's contract.
+    unsafe { run_syscall(ctx, None) }
+}
+
+/// `turn` — the call was parked and a wake let it out of that queue.
+///
+/// # Safety
+/// See [`core_syscall_impl`].
+unsafe fn run_syscall(ctx: *mut Context, turn: Option<WaitQueueId>) {
     let Some((tid, pid)) = current_task() else {
         crate::boot::panic_print("PANIC: syscall: CURRENT пуст — слоты не выставлены (И1)\n");
     };
@@ -386,7 +395,7 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
     let number = unsafe { (*ctx).syscall_number() };
     let mut flow = {
         let mut q = queue_lock();
-        let f = sc.dispatch(&sctx, unsafe { &mut *ctx }, &mut q);
+        let f = sc.dispatch_woken(&sctx, unsafe { &mut *ctx }, &mut q, turn);
         resched = q.take_resched();
         f
     };
@@ -408,16 +417,16 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
         };
         crate::boot::trace(&alloc::format!("{tag}: sys={n} -> rax={r:#x}"));
     }
-    // Шаг 15 (IPC): blocked-restart. Припаркованный IPC_SEND/RECV пометил
-    // задачу restart_syscall ДО парковки; преамбула диспетчера при
+    // Шаг 15 (IPC): blocked-restart. Припаркованный IPC_SEND/RECV оставил
+    // в записи задачи ipc_turn; преамбула диспетчера при
     // пробуждении кадр НЕ затёрла (номер/аргументы живы). Мы вернулись с
     // чужого свитча — переисполняем ВЕСЬ сисколл с тем же кадром: цикл
     // дожимается до Returned (успех/ошибка) либо новой парковки.
     while flow == SyscallFlow::Blocked {
         unsafe { dispatch_until_switch(cpu, ctx) };
-        if take_restart_flag(cpu, tid) {
+        if let turn @ Some(_) = take_ipc_turn(cpu, tid) {
             let mut q = queue_lock();
-            flow = sc.dispatch(&sctx, unsafe { &mut *ctx }, &mut q);
+            flow = sc.dispatch_woken(&sctx, unsafe { &mut *ctx }, &mut q, turn);
             resched = q.take_resched();
         } else {
             break; // чистое пробуждение (SLEEP_WAIT): бейдж уже в кадре (И4)
@@ -482,7 +491,7 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
                 NOTIFICATIONS.get().unwrap(),
                 &mut queue_lock(),
             );
-            crate::boot::trace("core: task kill (safe-point) — kill");
+            ktrace!("core: task kill (safe-point) — kill");
             // SAFETY: как у TASK_EXIT — мы на стеке умершей задачи.
             unsafe { idle_from_dead() };
         }
@@ -790,14 +799,10 @@ fn execute_recall(cpu: CpuId, tid: TaskId) -> bool {
 /// Прочитать и снять флаг рестарта сисколла задачи (шаг 15, IPC).
 /// `true` — задача припаркована IPC-путём и после пробуждения обязана
 /// переисполнить сисколл с тем же кадром (номер/аргументы не затёрты).
-fn take_restart_flag(cpu: CpuId, tid: TaskId) -> bool {
-    let reg = REGISTRY.get().unwrap();
-    let mut flag = false;
-    let _ = reg.with_task_mut(cpu, tid, |rec| {
-        flag = rec.task.restart_syscall;
-        rec.task.restart_syscall = false;
-    });
-    flag
+fn take_ipc_turn(cpu: CpuId, tid: TaskId) -> Option<WaitQueueId> {
+    let mut turn = None;
+    let _ = REGISTRY.get().unwrap().with_task_mut(cpu, tid, |rec| turn = rec.task.ipc_turn.take());
+    turn
 }
 
 /// Забрать текущую задачу этого CPU (снять слот).
@@ -1021,7 +1026,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
         // припаркованного IPC_SEND/RECV обязаны пережить переисполнение
         // (ядро-точка перезапустит сисколл после свитча; результат запишет
         // сам dispatch на дожатии).
-        if rec.task.restart_syscall {
+        if rec.task.ipc_turn.is_some() {
             rec.task.ctx.kernel_rip = restart_ipc_entry as *const () as u64;
             rec.task.ctx.kernel_rsp = rec.task.ctx.kstack_top;
             ktrace!(
@@ -1081,7 +1086,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
             );
         }
         // Рестарт-задача переисполнит сисколл: толчок заберёт его выход.
-        kick_ready = !rec.task.restart_syscall && rec.task.kick_ready();
+        kick_ready = rec.task.ipc_turn.is_none() && rec.task.kick_ready();
         ptr = &raw mut rec.task.ctx as usize;
         kstack = rec.task.ctx.kstack_top as usize;
         // Мы уже обязаны быть единственным CPU задачи (Running).
@@ -1261,6 +1266,28 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
     }
 }
 
+/// The current task leaves this CPU to the idle loop and lives on: its
+/// user frame in `ctx` is full (`frame_tag == 1`). A real switch, so that
+/// it comes back through `resume_stub` with that frame and its vector
+/// registers. A task stopped on a fault used to leave as a dead one does,
+/// and came back by the route of its LAST start: a new thread from its
+/// trampoline with zeroed registers, one woken in IPC by repeating a
+/// syscall it had not made (2026-12-24).
+///
+/// # Safety
+/// `ctx` is the current task's context on this CPU, on its own kernel
+/// stack, interrupts off.
+pub unsafe fn idle_from_frame(ctx: *mut Context, cpu: CpuId) -> ! {
+    // SAFETY: the caller's contract; the order of `dispatch_until_switch`.
+    unsafe {
+        arch_x86::fpu::switch_out(&mut *ctx);
+        syscall::clear_current();
+        set_current_task(None);
+        switch_to_idle(ctx, cpu);
+    }
+    unreachable!("a full frame resumes in resume_stub")
+}
+
 /// Уйти со стека задачи, которой больше не будет, на idle-стек.
 ///
 /// Вызывается со стека жертвы: после `mark_dying` (фолт — запись
@@ -1268,8 +1295,8 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
 /// Поэтому не `switch_to`: он сохранил бы регистры в `ctx`
 /// освобождённой записи, а её место мог занять другой CPU новой
 /// задачей — та получала чужой `kernel_rsp` и падала при первом же
-/// запуске (тройной фолт, 2026-12-14). Третий случай — фолт с
-/// `fault_bind`: запись остаётся ждать решения супервизора.
+/// запуске (тройной фолт, 2026-12-14). Задача, которая ещё вернётся,
+/// уходит через [`idle_from_frame`].
 ///
 /// # Safety
 /// Стек задачи и idle-стек этого CPU валидны, прерывания выключены.
@@ -1277,7 +1304,7 @@ pub unsafe fn idle_from_dead() -> ! {
     // SAFETY: стек принадлежит этому CPU, а idle_entry не возвращается.
     unsafe {
         // Idle-цикл начинается с вершины выделенного стека. Запись
-        // остановленной фолтом задачи жива — отпустить её (`on_cpu`);
+        // после `mark_dying` ещё жива — отпустить её (`on_cpu`);
         // после `kill_task` слот CURRENT уже пуст.
         core::arch::asm!(
             "mov rsp, {rsp}",
@@ -1503,14 +1530,8 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame, came: i64) {
         // Condemned between put_prev and the pick, and nobody else waits:
         // the killer waits for this stack. Returning to the user, the task
         // would run on while its record is READY.
-        // SAFETY: ctx and the idle context are this CPU's, IF=0; the
-        // order is that of `dispatch_until_switch`.
-        unsafe {
-            arch_x86::fpu::switch_out(&mut *ctx);
-            syscall::clear_current();
-            set_current_task(None);
-            switch_to_idle(ctx, cpu);
-        }
+        // SAFETY: ctx is the current task's with its full frame, IF=0.
+        unsafe { idle_from_frame(ctx, cpu) };
     }
     unreachable!("п.9: свитч вытеснения не возвращается")
 }

@@ -331,6 +331,15 @@ impl<A: Arch> TaskRegistry<A> {
     /// O(1) аллокация, стабильный адрес (нужен интрузивным очередям),
     /// возврат слота при `exit` с любого ядра.
     pub fn spawn(&self, cpu: CpuId, task: Task<A>, prio: usize) -> Result<TaskId, RegistryError> {
+        let id = self.spawn_hidden(cpu, task, prio)?;
+        self.reveal(id);
+        Ok(id)
+    }
+
+    /// As [`Self::spawn`], but [`Self::next_task`] passes the task by until
+    /// [`Self::reveal`]. A group kill takes any task it finds apart: one
+    /// whose process does not count it yet must not be found.
+    pub fn spawn_hidden(&self, cpu: CpuId, task: Task<A>, prio: usize) -> Result<TaskId, RegistryError> {
         let mut inner = self.inner.lock();
         if inner.map.len() >= self.max_tasks {
             return Err(RegistryError::Exhausted);
@@ -361,14 +370,16 @@ impl<A: Arch> TaskRegistry<A> {
         }
         let id = inner.map.insert(bx);
         inner.map[id].id = id;
-        // Публикация после вставки: до неё lock-free читатели видят слово
-        // старой версии (или ноль) и получают None — «задачи ещё нет».
-        // Бейдж гасим до публикации: слот мог остаться от прошлой жизни.
-        let mut badge = self.badges[slot_of(id)].lock();
-        *badge = 0;
-        self.publish(&inner.map[id]);
-
+        // До публикации lock-free читатели видят ноль и получают None —
+        // «задачи ещё нет». Бейдж гасим до неё: слот мог остаться от
+        // прошлой жизни.
+        *self.badges[slot_of(id)].lock() = 0;
         Ok(id)
+    }
+
+    /// Lets the others find the task ([`Self::spawn_hidden`]).
+    pub fn reveal(&self, id: TaskId) {
+        let _ = self.update_task(id, |_| {});
     }
 
     /// Lock-free: домашний CPU из теневого слова. None — слово пустое или

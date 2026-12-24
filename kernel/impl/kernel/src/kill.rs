@@ -111,7 +111,7 @@ pub fn kill_task<A>(
     //    Дубликат-выход (задача уже мертва) — RegistryError::Unknown,
     //    молча выходим: второй фолт того же кадра невозможен (CS
     //    проверяется до хука), но SYS_TASK_EXIT после фолта — да.
-    let boxed = match nt.reap(reg, ctx.cpu, ctx.task) {
+    let boxed = match nt.reap(reg, ctx.cpu, ctx.task, queue) {
         Ok(b) => b,
         Err(_) => return,
     };
@@ -139,7 +139,7 @@ where
     A: Arch,
     A::Context: Send + Sync,
 {
-    let boxed = match nt.reap_any(reg, tid) {
+    let boxed = match nt.reap_any(reg, tid, cpu, queue) {
         Ok(boxed) => boxed,
         Err(task_manager::registry::RegistryError::OnCpu(_)) => return false,
         // Запись ушла (казнена другим/сама) или снова исполняется — её
@@ -335,11 +335,9 @@ fn teardown_dead_impl<A>(
                     // приёмника; сносил бы чужой процесс).
                     match procs.destroy_if_idle(owner) {
                         Ok(Some(gone)) => finish_process_teardown(gone, owner, procs, cpu, reg, nt, queue),
-                        Ok(None) => {}
-                        Err(e) => crate::boot::trace_args(format_args!(
-                            "kill: destroy процесса {:?}: {:?}",
-                            owner, e
-                        )),
+                        // A new task came, or a lent thread left at this
+                        // very moment and took the process apart itself.
+                        Ok(None) | Err(_) => {}
                     }
                 }
             }

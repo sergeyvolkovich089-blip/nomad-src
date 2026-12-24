@@ -78,14 +78,15 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// Фазы (каждая с полным откатом):
     /// 1. резолв AS-капа донора (право `DONATE`, бейдж едет в rdi входа);
     /// 2. приёмник — владелец AS; донат себе — `PROC_SAME_PROCESS`;
-    /// 3. upcall-точка приёмника (заодно — его живучесть);
+    /// 3. upcall-точка приёмника; под той же ячейкой воркер становится его
+    ///    «задачей» — с этого места приёмник не умрёт до конца доната;
     /// 4. заряд займа `TG_QUOTA_LOANS` группе приёмника (walk-up);
     /// 5. снимок кадра -> стек донатов -> кадр на точку входа
     ///    (rdi = бейдж, rsi = донор);
     /// 6. CR3 приёмника — до возврата в user: sysret этого сисколла уже
     ///    исполняет код приёмника.
     ///
-    /// Отказ фаз 4-6: заём возвращается, кадр восстанавливается снимком.
+    /// Отказ фаз 4-5: заём и «задача» возвращаются, кадр не тронут.
     pub fn ipc_worker_donate(
         &self,
         ctx: &SyscallCtx<'a>,
@@ -102,76 +103,46 @@ impl<'a, A: Arch> Syscall<'a, A> {
             // (модель `with_two_processes`/`CAP_MINT_INTO` — та же).
             return Err(SysError::Process(ProcessError::SameProcess));
         }
+        // The thread counts as the host's task before anything is charged:
+        // the last real task of the host may die right now, and a dead
+        // process has no group to give the loan back to. It also keeps the
+        // memory under the lent thread (аудит 2026-12-19).
         let entry = self
             .procs
-            .with_process(target, |p| p.ipc_entry())?
+            .with_process(target, |p| p.ipc_entry().inspect(|_| p.tasks_inc()))?
             .ok_or(SysError::Ipc(IpcError::NoUpcall))?;
-        // Заём ДО любых изменений кадра (deny на границе, без следов).
-        self.group_charge_of_proc(target, TG_QUOTA_LOANS, 1)?;
+        if let Err(e) = self.group_charge_of_proc(target, TG_QUOTA_LOANS, 1) {
+            self.donation_task_dec(target, ctx.cpu);
+            return Err(e);
+        }
         // Кадр: снимок -> стек -> точка входа. Глубина исчерпана —
         // заём возвращается, кадр не тронут.
-        let mut donated = false;
-        let mut depth_full = false;
-        self.reg
-            .with_task_mut(ctx.cpu, ctx.task, |rec| {
-                let snapshot = rec.task.ctx.save_user_snapshot();
-                let frame = DonateFrame {
-                    saved: snapshot,
-                    from_proc: ctx.proc,
-                    target_proc: target,
-                };
-                match rec.task.donations.push(frame) {
-                    Ok(()) => {
-                        // rdi = бейдж донат-капа (различение каналов,
-                        // Zircon-модель), rsi = донор — идентификация
-                        // передаётся ядром (как в статье: «identity of
-                        // the donating address space is made known to
-                        // the receiver by the kernel»).
-                        // Полигон 2026-12-06: трейс донат-перезапуска —
-                        // разводка «нулевых кадров» (кадр на точке входа
-                        // с rdi=badge: Owned-кап даёт badge=0 —
-                        // неотличим от «пропавших аргументов» без этого
-                        // трейса).
-                        crate::trace_point("ipc: donate-restart (rdi=badge rsi=donor)");
-                        rec.task
-                            .ctx
-                            .set_user_regs(entry.entry, entry.stack, badge as usize, donor_raw(ctx.proc));
-                        donated = true;
-                    }
-                    Err(_) => depth_full = true,
-                }
-            })
-            .map_err(SysError::Registry)?;
-        if depth_full {
+        let mut lent = false;
+        let found = self.reg.with_task_mut(ctx.cpu, ctx.task, |rec| {
+            let snapshot = rec.task.ctx.save_user_snapshot();
+            let frame = DonateFrame { saved: snapshot, from_proc: ctx.proc, target_proc: target };
+            if rec.task.donations.push(frame).is_ok() {
+                // rdi = бейдж донат-капа (различение каналов,
+                // Zircon-модель), rsi = донор — идентификация
+                // передаётся ядром (как в статье: «identity of
+                // the donating address space is made known to
+                // the receiver by the kernel»).
+                rec.task
+                    .ctx
+                    .set_user_regs(entry.entry, entry.stack, badge as usize, donor_raw(ctx.proc));
+                lent = true;
+            }
+        });
+        if !lent {
             self.group_refund_of_proc(target, TG_QUOTA_LOANS, 1);
+            self.donation_task_dec(target, ctx.cpu);
+            found.map_err(SysError::Registry)?;
             return Err(SysError::Ipc(IpcError::DonateDepth));
-        }
-        if !donated {
-            // Запись задачи исчезла между резолвом и кадром (смерть на
-            // чужом ядре) — заём возвращается, кадр не тронут.
-            self.group_refund_of_proc(target, TG_QUOTA_LOANS, 1);
-            return Err(SysError::Registry(
-                task_manager::registry::RegistryError::Unknown(ctx.task),
-            ));
         }
         // CR3 приёмника: с этого момента (до WORKER_RETURN) воркер
         // исполняется в AS приёмника; преамбула диспетчера подтвердит
         // CR3 на каждом следующем выборе задачи (эффективный процесс).
-        // Приёмник умер между фазами — откат: снимок в кадр, заём назад.
-        if self
-            .procs
-            .with_process(target, |p| {
-                // Донат-воркер — «задача» приёмника, пока он в его AS:
-                // иначе смерть последней настоящей задачи разберёт
-                // память под исполняющимся воркером (аудит 2026-12-19).
-                p.tasks_inc();
-                p.vm().set_as_current()
-            })
-            .is_err()
-        {
-            self.rollback_donation(ctx, target);
-            return Err(SysError::Process(ProcessError::Unknown(target)));
-        }
+        self.procs.with_process(target, |p| p.vm().set_as_current())?;
         Ok(HandlerOutcome::Value(0))
     }
 
@@ -259,21 +230,6 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
         let _ = scheduled; // повторный вызов при живом флаге — идемпотентный успех
         Ok(0)
-    }
-
-    /// Откат доната (фаза CR3): снять ступень, вернуть снимок в кадр,
-    /// вернуть заём. Реестровая операция для живой текущей задачи
-    /// отказать не может — но и её отказ молча не глотаем: снимок
-    /// дороже молчания (кадр без восстановления повис бы в точке
-    /// входа приёмника без его AS).
-    fn rollback_donation(&self, ctx: &SyscallCtx<'a>, target: ProcessId) {
-        let _ = self.reg.with_task_mut(ctx.cpu, ctx.task, |rec| {
-            if let Some(frame) = rec.task.donations.pop() {
-                rec.task.ctx.restore_user_snapshot(&frame.saved);
-            }
-        });
-        self.group_refund_of_proc(target, TG_QUOTA_LOANS, 1);
-        self.donation_task_dec(target, ctx.cpu);
     }
 
     /// Ступень доната снята: воркер больше не исполняется в AS приёмника,
@@ -423,6 +379,56 @@ mod tests {
             })
             .unwrap();
         (server, donate_cap, owned)
+    }
+
+    /// The host dies while a thread is being lent to it: whoever comes
+    /// first, its group has the loan back in the end.
+    #[test]
+    fn a_loan_to_a_dying_host_is_given_back() {
+        let c = setup();
+        let group = ok(&c, abi::SYS_TASK_GROUP_CREATE, [c.group, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let group_object = c
+            .env
+            .procs
+            .with_process_ref(c.pid, |p| {
+                p.owned_cap(CapId::<system_types::kobject::TaskGroupKObj>::new(cap_handle_index(group))).unwrap().object_id()
+            })
+            .unwrap();
+        for round in 0..20_000 {
+            let (server, cap, _) = make_server(&c, group_object, ENTRY);
+            let sc = c.env.syscall().with_process_teardown(|_, _, gone, _| drop(gone));
+            let gate = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    gate.wait();
+                    if c.env.procs.with_process(server, |p| p.tasks_dec()).unwrap().is_some() {
+                        // Gone already, if the lender saw the last task leave too.
+                        let _ = c.env.procs.destroy_if_idle(server);
+                    }
+                });
+                gate.wait();
+                let ctx = c.env.ctx(c.task, c.pid);
+                let mut f = frame(abi::SYS_IPC_WORKER_DONATE, [cap, abi::CAP_KIND_REF, 0, 0, 0, 0]);
+                sc.dispatch(&ctx, &mut f, &mut task_manager::ready_queue::ReadyQueue::new(0));
+                if f.result == 0 {
+                    let mut f = frame(abi::SYS_IPC_WORKER_RETURN, [0; 6]);
+                    sc.dispatch(&ctx, &mut f, &mut task_manager::ready_queue::ReadyQueue::new(0));
+                    assert_eq!(f.result, 0);
+                }
+            });
+            assert_eq!(loan_usage(&c, group), 0, "round {round}: a dead host still holds a loan");
+            assert!(c.env.procs.with_process_ref(server, |_| ()).is_err(), "round {round}: the host outlived its last task");
+            let mut last = 0;
+            while let Some((number, tid, owner)) = c.env.reg.next_task(last) {
+                last = number;
+                if owner == server {
+                    drop(c.env.reg.exit(c.env.me, tid).unwrap());
+                }
+            }
+            c.env.spaces.release_owned_by(server);
+            c.env.groups.refund(group_object, TG_QUOTA_PROCS, 1);
+            ok(&c, abi::SYS_CAP_DESTROY, [cap, 0, 0, 0, 0, 0]);
+        }
     }
 
     /// Сервер без upcall-точки (для отказа IPC_NO_UPCALL): AS + owned-кап +
