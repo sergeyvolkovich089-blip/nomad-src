@@ -335,11 +335,9 @@ fn teardown_dead_impl<A>(
                     // приёмника; сносил бы чужой процесс).
                     match procs.destroy_if_idle(owner) {
                         Ok(Some(gone)) => finish_process_teardown(gone, owner, procs, cpu, reg, nt, queue),
-                        Ok(None) => {}
-                        Err(e) => crate::boot::trace_args(format_args!(
-                            "kill: destroy процесса {:?}: {:?}",
-                            owner, e
-                        )),
+                        // A new task came, or a lent thread left at this
+                        // very moment and took the process apart itself.
+                        Ok(None) | Err(_) => {}
                     }
                 }
             }

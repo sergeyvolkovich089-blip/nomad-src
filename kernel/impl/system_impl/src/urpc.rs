@@ -402,7 +402,8 @@ mod tests {
                 s.spawn(|| {
                     gate.wait();
                     if c.env.procs.with_process(server, |p| p.tasks_dec()).unwrap().is_some() {
-                        drop(c.env.procs.destroy_if_idle(server).unwrap());
+                        // Gone already, if the lender saw the last task leave too.
+                        let _ = c.env.procs.destroy_if_idle(server);
                     }
                 });
                 gate.wait();

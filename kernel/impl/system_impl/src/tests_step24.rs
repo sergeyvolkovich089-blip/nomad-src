@@ -996,6 +996,7 @@ fn task_yield_requests_quantum_handoff() {
 
 #[test]
 fn task_set_prio_updates_record_and_shadow() {
+    let _kill_guard = KILL_QUEUE_LOCK.lock();
     let c = setup();
     let victim = spawn_victim(&c, 100);
     let tid = tid_of(&c, victim);
@@ -1103,6 +1104,7 @@ fn task_group_kill_marks_whole_subtree() {
 
 #[test]
 fn worker_recall_marks_donated_worker_only() {
+    let _kill_guard = KILL_QUEUE_LOCK.lock();
     let c = setup_with(8);
     let victim = spawn_victim(&c, 40);
     // Без доната — IPC_NO_DONATION.
