@@ -4,7 +4,7 @@
 //!
 //! Модель исполнения повторяет диспетчер ядра: блокирующие пути
 //! переисполняются тем же кадром (рестарт-протокол), safe-point-флаги
-//! читает «диспетчер» теста там же, где настоящий (take_restart_flag).
+//! читает «диспетчер» теста там же, где настоящий (take_ipc_turn).
 
 use alloc::vec::Vec;
 
@@ -309,7 +309,7 @@ fn task_kill_of_blocked_victim_is_reapable_cross_core() {
     let pending = crate::kill_flow::take_all();
     assert!(pending.iter().any(|(t, _)| *t == tid), "казнь жертвы в очереди");
     // Кросс-ядерная казнь: запись припаркована, но reap_any отцепляет.
-    let boxed = c.env.nt.reap_any(&c.env.reg, tid).expect("казнь Blocked-жертвы");
+    let boxed = c.env.nt.reap_any(&c.env.reg, tid, c.env.me, &mut *c.env.queue.lock()).expect("казнь Blocked-жертвы");
     assert!(matches!(boxed.task.state, TaskState::Blocked { .. }));
     assert!(c.env.reg.shadow(tid).is_none(), "запись снята с реестра");
 }
@@ -589,7 +589,7 @@ fn task_resume_set_rip_and_kill_close_the_fault_cycle() {
     );
     // Казнь исполнена (drain диспетчера) — записи больше нет: RESUME
     // отвечает кодом реестра (кап жив, записи нет — гонка отзыва).
-    let boxed = c.env.nt.reap_any(&c.env.reg, tid).expect("казнь Faulted-жертвы");
+    let boxed = c.env.nt.reap_any(&c.env.reg, tid, c.env.me, &mut *c.env.queue.lock()).expect("казнь Faulted-жертвы");
     assert!(matches!(boxed.task.state, TaskState::Faulted { .. }));
 }
 
@@ -1523,7 +1523,7 @@ fn an_interrupted_ipc_recv_returns_eintr_but_data_wins() {
     );
     assert!(!latch_of(&c, c.task));
     let mut restart = true;
-    c.env.reg.update_task(c.task, |rec| restart = rec.task.restart_syscall).unwrap();
+    c.env.reg.update_task(c.task, |rec| restart = rec.task.ipc_turn.is_some()).unwrap();
     assert!(!restart, "рестарт снят");
 }
 
@@ -1534,8 +1534,8 @@ fn an_ipc_parked_task_keeps_the_latch_for_its_restart() {
     let tid = tid_of(&c, victim);
     assert_eq!(c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap().id, tid);
     let h = ok(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
-    c.env.reg.update_task(tid, |rec| rec.task.restart_syscall = true).unwrap();
     park_on(&c, tid, qid_of(&c, h));
+    c.env.reg.update_task(tid, |rec| rec.task.ipc_turn = Some(qid_of(&c, h))).unwrap();
     assert_eq!(ok(&c, abi::SYS_TASK_INTERRUPT, [victim, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 1);
     assert!(latch_of(&c, tid), "переисполненный сисколл заберёт её сам");
     let popped = c.env.queue.lock().pop_task(&c.env.reg, c.env.me).unwrap();
@@ -1671,7 +1671,7 @@ fn kick_before_the_park_breaks_sleep_but_not_ipc() {
     assert!(matches!(
         c.env.nt.wait_interruptible(&c.env.reg, q, c.env.me, tid), Ok(WaitOutcome::Interrupted)));
     assert!(matches!(
-        c.env.nt.wait_interruptible_ipc(&c.env.reg, q, c.env.me, tid), Ok(WaitOutcome::Parked)));
+        c.env.nt.wait_ipc(&c.env.reg, q, c.env.me, tid, || false), Ok(WaitOutcome::Parked)));
 }
 
 #[test]

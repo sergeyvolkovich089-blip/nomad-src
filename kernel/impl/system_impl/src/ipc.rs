@@ -18,14 +18,16 @@
 //!   задачу на send-очереди канала, `IPC_RECV` при пустом — на
 //!   recv-очереди. Пробуждение — сигнал той же очереди от чужой
 //!   встречной операции: успешный pop будит одного отправителя,
-//!   успешный push — одного получателя. Накопление бейдж-слва очереди
-//!   закрывает гонку «сигнал до парковки»: слово ждёт в очереди,
-//!   `wait` возвращает `Delivered` немедленно, и транспорт ретраится —
-//!   потерянных пробуждений нет.
-//! * **Restart**: блокирующий путь помечает задачу `restart_syscall`
-//!   ДО парковки (флаг на записи задачи — пер-процессный, не глобальный
-//!   слот, гонок между задачами нет); ядро-точка после пробуждения
-//!   переисполняет ВЕСЬ сисколл с тем же кадром (см. dispatcher ядра).
+//!   успешный push — одного получателя. Сигнал мог прийти до парковки,
+//!   поэтому под локом очереди канал проверяется ещё раз
+//!   (`KernelChannel::has_news`/`has_room`): кто добавил сообщение или
+//!   место, сигналит после. Накопленного слова мало — два сигнала без
+//!   ждущих сливаются в одно.
+//! * **Restart**: парковка оставляет в записи задачи `ipc_turn`;
+//!   ядро-точка после пробуждения переисполняет ВЕСЬ сисколл с тем же
+//!   кадром (см. dispatcher ядра). Одно пробуждение — одно сообщение или
+//!   место: кто проснулся и не воспользовался им (отказ, казнь), отдаёт
+//!   его следующему ждущему (`NotificationTable::pass_turn`).
 //!   Преамбула диспетчера для такой задачи кадр не трогает — номер и
 //!   аргументы обязаны пережить переисполнение.
 //! * **Close** (graceful, как у nipc): новые отправки — `Closed`,
@@ -61,7 +63,7 @@
 //! резолв возвращает числа, не заимствования (конвенция `crate::mem`).
 
 use system_types::capability::{CapError, CapabilityReference, KernelObjectIndex, Rights};
-use system_types::channel::{Message, PushOutcome};
+use system_types::channel::{KernelChannel, Message, PushOutcome};
 use system_types::kobject::{ChannelKObj, SyncKObj, OBJECT_TYPE_COUNT};
 use task_manager::notification::NotificationTable;
 use system_types::task::{cap_handle_index, cap_handle_type, CapId, WaitQueueId};
@@ -232,7 +234,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                     // Полно: кап — назад в таблицу (идемпотентность
                     // рестарта), затем парковка (closed проверен выше).
                     self.undo_send_cap(ctx, undo)?;
-                    if self.park_on(ctx, send_q)? {
+                    if self.park_on(ctx, object_id, send_q, KernelChannel::has_room)? {
                         continue; // накопленный сигнал — немедленный ретрай
                     }
                     return Ok(HandlerOutcome::Blocked);
@@ -342,14 +344,14 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 // Доставка ПЕРВОЙ (шаг 24): PI-буст читает припаркованных
                 // отправителей — их будит шаг ниже, иначе очередь пуста.
                 // Кольцо убыло — разбудим одного ждущего отправителя.
-                let out = self.deliver_recv(ctx, object_id, msg, cap_buf, cap_buf_len);
+                let out = self.deliver_recv(ctx, object_id, msg, cap_buf, cap_buf_len, queue);
                 self.wake_one(send_q, ctx, queue);
                 return out;
             }
             if closed {
                 return Err(SysError::Ipc(IpcError::Closed));
             }
-            if self.park_on(ctx, recv_q)? {
+            if self.park_on(ctx, object_id, recv_q, KernelChannel::has_news)? {
                 continue;
             }
             return Ok(HandlerOutcome::Blocked);
@@ -374,7 +376,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
             Some(m) => {
                 // Доставка первой (PI читает ждущих отправителей), затем
                 // пробуждение отправителя (см. ipc_recv).
-                let out = self.deliver_recv(ctx, object_id, m, cap_buf, cap_buf_len);
+                let out = self.deliver_recv(ctx, object_id, m, cap_buf, cap_buf_len, queue);
                 self.wake_one(send_q, ctx, queue);
                 out
             }
@@ -550,6 +552,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         mut msg: Message,
         cap_buf: usize,
         cap_buf_len: usize,
+        queue: &mut impl ReadyQueueOps,
     ) -> Result<HandlerOutcome, SysError> {
         // PI клиент → сервер: припаркованные отправители ждут НАС —
         // наследуем лучший их приоритет до следующей парковки.
@@ -573,10 +576,10 @@ impl<'a, A: Arch> Syscall<'a, A> {
             // Старый протокол приёма без буфера хендлов: сообщение
             // возвращается в кольцо (не вынимается), приёмник повторяет
             // с буфером.
-            return self.push_back_msg(ctx, object_id, &mut msg, IpcError::HasCaps);
+            return self.put_back_msg(ctx, object_id, msg, IpcError::HasCaps, queue);
         }
         if cap_buf_len < n + 1 {
-            return self.push_back_msg(ctx, object_id, &mut msg, IpcError::CapOverflow);
+            return self.put_back_msg(ctx, object_id, msg, IpcError::CapOverflow, queue);
         }
         let usercopy = self.usercopy.ok_or(SysError::Unavailable)?;
         // PLAN 5.4: буфер в резерве — закоммитить ДО лока ячейки.
@@ -584,7 +587,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let delivered = self.insert_msg_caps(ctx, &mut msg, cap_buf, usercopy);
         match delivered {
             Ok(()) => Ok(HandlerOutcome::ValueWithAux(msg.value, msg.badge)),
-            Err(_e) => self.push_back_msg(ctx, object_id, &mut msg, IpcError::CapOverflow),
+            Err(_e) => self.put_back_msg(ctx, object_id, msg, IpcError::CapOverflow, queue),
         }
     }
 
@@ -648,48 +651,30 @@ impl<'a, A: Arch> Syscall<'a, A> {
         result
     }
 
-    /// Вернуть вынутое сообщение в кольцо (отказ приёмника: нет буфера /
-    /// мала ёмкость / квота / копия). Кольцо переполнилось в окне отката
-    /// (чужой отправитель занял слот) — сообщение теряется, капы
-    /// списываются декрементом источника (документированный угловой
-    /// случай: окно в несколько инструкций требует встречной отправки).
-    fn push_back_msg(
+    /// Вернуть вынутое сообщение в канал (отказ приёмника: нет буфера /
+    /// мала ёмкость / квота / копия). Оно снова первое в очереди; другой
+    /// приёмник мог тем временем застать канал пустым — разбудить его.
+    fn put_back_msg(
         &self,
         ctx: &SyscallCtx<'a>,
         object_id: usize,
-        msg: &mut Message,
+        msg: Message,
         err: IpcError,
+        queue: &mut impl ReadyQueueOps,
     ) -> Result<HandlerOutcome, SysError> {
-        let _ = ctx;
-        let decrement = |msg: &mut Message| {
-            for slot in msg.caps.iter_mut() {
-                if let Some((object_type, reference)) = slot.take() {
-                    self.procs.decrement_source_raw(object_type, reference.object_id());
-                }
-            }
-        };
-        // push_back_guarded, не try_push: возврат в кольцо гонится с
-        // ревокацией (дренаж мог уже пройти) — учёт капов как у отправки.
-        match self.channels.with_channel(object_id, |ch| ch.push_back_guarded(*msg)) {
-            Ok(PushOutcome::Pushed) => Err(SysError::Ipc(err)),
-            Ok(PushOutcome::Revoked { own_returned, mut residue }) => {
-                if own_returned {
-                    decrement(msg);
-                }
-                for m in &mut residue {
-                    decrement(m);
-                }
+        match self.channels.with_channel(object_id, |ch| (ch.put_back(msg), ch.recv_q)) {
+            Ok((Ok(()), recv_q)) => {
+                self.wake_one(recv_q, ctx, queue);
                 Err(SysError::Ipc(err))
             }
-            // Кольцо полно / канал закрыт до попытки: сообщение не в
-            // кольце, дренаж его не видел — капы списать здесь.
-            Ok(_) => {
-                decrement(msg);
+            // Канал отозван, пока сообщение было вынуто: дренаж его не
+            // видел — капы списать здесь.
+            Ok((Err(msg), _)) => {
+                self.decrement_message_caps(&[msg]);
                 Err(SysError::Ipc(err))
             }
-            // Канал уже снят: сообщение вынуто нами до дренажа — списать.
             Err(e) => {
-                decrement(msg);
+                self.decrement_message_caps(&[msg]);
                 Err(SysError::Channel(e))
             }
         }
@@ -846,58 +831,36 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
     }
 
-    /// Park-retry шаг. Возврат `true` — «слово уже накопилось» (немедленный
+    /// Park-retry шаг. Возврат `true` — ждать уже нечего (немедленный
     /// ретрай), `false` — задача припаркована; рестарт произойдёт после
-    /// чужого пробуждения.
-    fn park_on(&self, ctx: &SyscallCtx<'a>, qid: WaitQueueId) -> Result<bool, SysError> {
+    /// чужого пробуждения. `ready` — «канал готов» для этой стороны,
+    /// перепроверяется под локом очереди.
+    fn park_on(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        object_id: usize,
+        qid: WaitQueueId,
+        ready: fn(&KernelChannel) -> bool,
+    ) -> Result<bool, SysError> {
         // Шаг 24 (PI клиент → сервер): буст приёма живёт до следующей
         // блокировки приёмника — цикл «recv → обработка → reply →
         // recv(парк)» наследует приоритет на обработку и возвращает
         // базу на ожидании.
         let _ = self.nt.unboost(self.reg, ctx.task);
-        // Пометка рестарта ДО nt.wait: задача может быть разбужена чужим
-        // сигналом сразу после парковки — флаг обязан уже стоять, иначе
-        // преамбула диспетчера успеет затереть кадр бейджем (И4).
-        self.reg
-            .with_task_mut(ctx.cpu, ctx.task, |rec| {
-                rec.task.restart_syscall = true;
-            })
-            .map_err(SysError::Registry)?;
-        match self.nt.wait_interruptible_ipc(self.reg, qid, ctx.cpu, ctx.task) {
-            Ok(WaitOutcome::Delivered(_word)) => {
-                // Накопленный сигнал: ретрай сейчас, рестарта не будет.
-                self.clear_restart(ctx);
-                Ok(true)
-            }
+        let channel = self.channels.get(object_id)?;
+        match self.nt.wait_ipc(self.reg, qid, ctx.cpu, ctx.task, || ready(&channel)) {
+            Ok(WaitOutcome::Delivered(_word)) => Ok(true),
             // TASK_INTERRUPT: данные уже проверены вызывающим (pop шёл
             // первым) — ожидание обрывается кодом EINTR, рестарта нет.
-            Ok(WaitOutcome::Interrupted) => {
-                self.clear_restart(ctx);
-                Err(SysError::Ipc(IpcError::Interrupted))
-            }
+            Ok(WaitOutcome::Interrupted) => Err(SysError::Ipc(IpcError::Interrupted)),
             Ok(WaitOutcome::Parked) => Ok(false),
             // Очередь освобождена между чтением qid и парковкой: канал
             // разобран (правка 2026-12-08 — очереди переиспользуются).
             Err(task_manager::notification::NotifyError::NoQueue(_)) => {
-                self.clear_restart(ctx);
                 Err(SysError::Ipc(IpcError::Closed))
             }
-            Err(e) => {
-                self.clear_restart(ctx);
-                Err(SysError::Notify(e))
-            }
+            Err(e) => Err(SysError::Notify(e)),
         }
-    }
-
-    fn clear_restart(&self, ctx: &SyscallCtx<'a>) {
-        // Ошибка реестра для живой задачи сисколла невозможна; молчим
-        // (висящий флаг безвреден: следующий parked-сисколл выставит
-        // его заново, а не-restark задача кадр не перечитывает).
-        let _ = self
-            .reg
-            .with_task_mut(ctx.cpu, ctx.task, |rec| {
-                rec.task.restart_syscall = false;
-            });
     }
 
     /// Резолв капа канала: (object id, бейдж капа). Бейдж едет с
@@ -1203,7 +1166,7 @@ mod tests {
         c.env
             .reg
             .with_task_mut(c.env.me, c.task, |rec| {
-                rec.task.restart_syscall = false;
+                rec.task.ipc_turn = None;
             })
             .unwrap();
     }
@@ -1272,7 +1235,7 @@ mod tests {
     /// Сердце шага 15: блокирующий RECV паркуется (пустое кольцо), задача
     /// в Blocked; чужой send будит; рестарт-протокол до-исполняет приём.
     /// Здесь имитируем ядро-точку: park → signal → рестарт dispatch тем же
-    /// кадром — диспетчер ядра делает то же самое (take_restart_flag).
+    /// кадром — диспетчер ядра делает то же самое (take_ipc_turn).
     #[test]
     fn blocking_recv_parks_then_completes_on_wake() {
         let c = setup();
@@ -1294,7 +1257,7 @@ mod tests {
         c.env
             .reg
             .with_task_mut(c.env.me, c.task, |rec| {
-                restart = rec.task.restart_syscall;
+                restart = rec.task.ipc_turn.is_some();
             })
             .unwrap();
         assert!(restart, "парковка пометила рестарт-флаг");
@@ -1321,12 +1284,12 @@ mod tests {
         assert_eq!(f.result, VAL, "рестарт дожал приём");
         assert_eq!(f.aux, 0);
         // Рестарт-флаг остаётся до снятия диспетчером ядра (ядро-точка
-        // снимает его при рестарте — take_restart_flag); здесь его
+        // снимает его при рестарте — take_ipc_turn); здесь его
         // снимает сам тестовый цикл так же, как это делает ядро.
         c.env
             .reg
             .with_task_mut(c.env.me, c.task, |rec| {
-                rec.task.restart_syscall = false;
+                rec.task.ipc_turn = None;
             })
             .unwrap();
     }

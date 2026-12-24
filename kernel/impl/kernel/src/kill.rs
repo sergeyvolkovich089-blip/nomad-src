@@ -111,7 +111,7 @@ pub fn kill_task<A>(
     //    Дубликат-выход (задача уже мертва) — RegistryError::Unknown,
     //    молча выходим: второй фолт того же кадра невозможен (CS
     //    проверяется до хука), но SYS_TASK_EXIT после фолта — да.
-    let boxed = match nt.reap(reg, ctx.cpu, ctx.task) {
+    let boxed = match nt.reap(reg, ctx.cpu, ctx.task, queue) {
         Ok(b) => b,
         Err(_) => return,
     };
@@ -139,7 +139,7 @@ where
     A: Arch,
     A::Context: Send + Sync,
 {
-    let boxed = match nt.reap_any(reg, tid) {
+    let boxed = match nt.reap_any(reg, tid, cpu, queue) {
         Ok(boxed) => boxed,
         Err(task_manager::registry::RegistryError::OnCpu(_)) => return false,
         // Запись ушла (казнена другим/сама) или снова исполняется — её

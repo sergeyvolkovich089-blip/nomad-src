@@ -57,7 +57,7 @@ use system_types::traits::arch::{Arch, SyscallFrame, TaskFrame};
 use system_types::traits::irq::CpuId;
 use system_types::traits::vm::{SystemPageAllocator, VirtualMemory};
 use system_impl::dispatch::{Syscall, SyscallCtx, SyscallFlow};
-use system_types::task::{ProcessId, TaskId};
+use system_types::task::{ProcessId, TaskId, WaitQueueId};
 use task_manager::ReadyQueueOps;
 use task_manager::carbon_bridge::{Popped, RunQueue};
 use task_manager::registry::TaskRegistry;
@@ -238,9 +238,9 @@ unsafe extern "sysv64" fn restart_ipc_impl(ctx: *mut Context) {
     let Some((tid, _)) = current_task() else {
         crate::boot::panic_print("PANIC: IPC restart without current task");
     };
-    take_restart_flag(current_cpu(), tid);
+    let turn = take_ipc_turn(current_cpu(), tid);
     // SAFETY: диспетчер установил слоты и адресное пространство задачи.
-    unsafe { core_syscall_impl(ctx) };
+    unsafe { run_syscall(ctx, turn) };
 }
 
 /// Тело ядро-точки: исполнить ОДИН сисколл. Вернётся только при Returned.
@@ -249,6 +249,15 @@ unsafe extern "sysv64" fn restart_ipc_impl(ctx: *mut Context) {
 /// ctx — адрес, выставленный диспетчером (И1); слоты живы; мы на
 /// kernel-стеке этой задачи.
 unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
+    // SAFETY: the caller's contract.
+    unsafe { run_syscall(ctx, None) }
+}
+
+/// `turn` — the call was parked and a wake let it out of that queue.
+///
+/// # Safety
+/// See [`core_syscall_impl`].
+unsafe fn run_syscall(ctx: *mut Context, turn: Option<WaitQueueId>) {
     let Some((tid, pid)) = current_task() else {
         crate::boot::panic_print("PANIC: syscall: CURRENT пуст — слоты не выставлены (И1)\n");
     };
@@ -386,7 +395,7 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
     let number = unsafe { (*ctx).syscall_number() };
     let mut flow = {
         let mut q = queue_lock();
-        let f = sc.dispatch(&sctx, unsafe { &mut *ctx }, &mut q);
+        let f = sc.dispatch_woken(&sctx, unsafe { &mut *ctx }, &mut q, turn);
         resched = q.take_resched();
         f
     };
@@ -408,16 +417,16 @@ unsafe extern "sysv64" fn core_syscall_impl(ctx: *mut Context) {
         };
         crate::boot::trace(&alloc::format!("{tag}: sys={n} -> rax={r:#x}"));
     }
-    // Шаг 15 (IPC): blocked-restart. Припаркованный IPC_SEND/RECV пометил
-    // задачу restart_syscall ДО парковки; преамбула диспетчера при
+    // Шаг 15 (IPC): blocked-restart. Припаркованный IPC_SEND/RECV оставил
+    // в записи задачи ipc_turn; преамбула диспетчера при
     // пробуждении кадр НЕ затёрла (номер/аргументы живы). Мы вернулись с
     // чужого свитча — переисполняем ВЕСЬ сисколл с тем же кадром: цикл
     // дожимается до Returned (успех/ошибка) либо новой парковки.
     while flow == SyscallFlow::Blocked {
         unsafe { dispatch_until_switch(cpu, ctx) };
-        if take_restart_flag(cpu, tid) {
+        if let turn @ Some(_) = take_ipc_turn(cpu, tid) {
             let mut q = queue_lock();
-            flow = sc.dispatch(&sctx, unsafe { &mut *ctx }, &mut q);
+            flow = sc.dispatch_woken(&sctx, unsafe { &mut *ctx }, &mut q, turn);
             resched = q.take_resched();
         } else {
             break; // чистое пробуждение (SLEEP_WAIT): бейдж уже в кадре (И4)
@@ -790,14 +799,10 @@ fn execute_recall(cpu: CpuId, tid: TaskId) -> bool {
 /// Прочитать и снять флаг рестарта сисколла задачи (шаг 15, IPC).
 /// `true` — задача припаркована IPC-путём и после пробуждения обязана
 /// переисполнить сисколл с тем же кадром (номер/аргументы не затёрты).
-fn take_restart_flag(cpu: CpuId, tid: TaskId) -> bool {
-    let reg = REGISTRY.get().unwrap();
-    let mut flag = false;
-    let _ = reg.with_task_mut(cpu, tid, |rec| {
-        flag = rec.task.restart_syscall;
-        rec.task.restart_syscall = false;
-    });
-    flag
+fn take_ipc_turn(cpu: CpuId, tid: TaskId) -> Option<WaitQueueId> {
+    let mut turn = None;
+    let _ = REGISTRY.get().unwrap().with_task_mut(cpu, tid, |rec| turn = rec.task.ipc_turn.take());
+    turn
 }
 
 /// Забрать текущую задачу этого CPU (снять слот).
@@ -1021,7 +1026,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
         // припаркованного IPC_SEND/RECV обязаны пережить переисполнение
         // (ядро-точка перезапустит сисколл после свитча; результат запишет
         // сам dispatch на дожатии).
-        if rec.task.restart_syscall {
+        if rec.task.ipc_turn.is_some() {
             rec.task.ctx.kernel_rip = restart_ipc_entry as *const () as u64;
             rec.task.ctx.kernel_rsp = rec.task.ctx.kstack_top;
             ktrace!(
@@ -1081,7 +1086,7 @@ fn dispatch_preamble(cpu: CpuId, p: Popped) -> *mut Context {
             );
         }
         // Рестарт-задача переисполнит сисколл: толчок заберёт его выход.
-        kick_ready = !rec.task.restart_syscall && rec.task.kick_ready();
+        kick_ready = rec.task.ipc_turn.is_none() && rec.task.kick_ready();
         ptr = &raw mut rec.task.ctx as usize;
         kstack = rec.task.ctx.kstack_top as usize;
         // Мы уже обязаны быть единственным CPU задачи (Running).

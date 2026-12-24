@@ -808,7 +808,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         death_word: 0,
         death_bind: None,
         fault_bind: None,
-        restart_syscall: false,
+        ipc_turn: None,
         intr_pending: false,
         upcall: system_types::upcall::UpcallCfg { entry: 0, alt_base: 0, alt_len: 0 },
         kick_pending: false,

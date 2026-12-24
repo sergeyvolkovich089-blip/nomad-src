@@ -691,6 +691,13 @@ pub(crate) struct TestEnv {
 }
 
 impl TestEnv {
+    /// What the dispatcher does before it runs a parked IPC call again.
+    pub(crate) fn take_turn(&self, tid: TaskId) -> Option<system_types::task::WaitQueueId> {
+        let mut turn = None;
+        self.reg.update_task(tid, |rec| turn = rec.task.ipc_turn.take()).unwrap();
+        turn
+    }
+
     pub fn new(max_procs: usize, max_tasks: usize, max_queues: usize, max_irqs: usize) -> Self {
         let (pages, pages_state) = MockPageAllocator::new(MOCK_PAGES);
         let spawn_mock = MockSpawn::new();

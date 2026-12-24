@@ -94,9 +94,13 @@ impl<T: Send> MpmcQueue<T> {
     /// Заявленная длина: разница хвост/голова по захватам позиций.
     /// Может завышаться на «захваченное, но ещё не опубликованное» и
     /// потому годится только для предикатов парковки и диагностики.
+    ///
+    /// Голова читается первой: хвост её не обгонит назад, и длина не
+    /// уходит под ноль. Завышение безвредно, а занижение оставило бы
+    /// ждущего рядом с элементом или свободным местом.
     pub fn approx_len(&self) -> usize {
-        let t = self.tail.load(Ordering::Relaxed);
-        let h = self.head.load(Ordering::Relaxed);
+        let h = self.head.load(Ordering::SeqCst);
+        let t = self.tail.load(Ordering::SeqCst);
         t.wrapping_sub(h)
     }
 
@@ -110,6 +114,21 @@ impl<T: Send> MpmcQueue<T> {
         self.approx_len() < self.buf.len()
     }
 
+    /// [`Self::try_pop`] that waits out a push which has taken its place
+    /// and not filled it yet: `None` means that every push whose place was
+    /// taken before the call is accounted for.
+    pub fn pop_settled(&self) -> Option<T> {
+        loop {
+            if let Some(value) = self.try_pop() {
+                return Some(value);
+            }
+            if !self.has_item_approx() {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
     /// Положить без блокировки; `Err(значение)` — кольцо полно.
     pub fn try_push(&self, value: T) -> Result<(), T> {
         let mut pos = self.tail.load(Ordering::Relaxed);
@@ -120,7 +139,10 @@ impl<T: Send> MpmcQueue<T> {
             if dif == 0 {
                 if self
                     .tail
-                    .compare_exchange_weak(pos, pos + 1, Ordering::Relaxed, Ordering::Relaxed)
+                    // SeqCst: a pusher that then looks at a flag, and one
+                    // who raised the flag and then drains, cannot both miss
+                    // each other.
+                    .compare_exchange_weak(pos, pos + 1, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok()
                 {
                     unsafe { (*slot.value.get()).write(value) };

@@ -3,6 +3,7 @@
 //! done, whatever the order they ran in; the threaded ones repeat until
 //! the window has been hit.
 
+use std::prelude::v1::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Barrier;
 
@@ -183,7 +184,7 @@ fn grouped_child(c: &Ctx) -> (usize, usize, ProcessId) {
 /// concerned: the stack goes back, the process counts one task less.
 fn bury_condemned(c: &Ctx) {
     crate::kill_flow::drain(|tid, _| {
-        if let Ok(dead) = c.env.nt.reap_any(&c.env.reg, tid) {
+        if let Ok(dead) = c.env.nt.reap_any(&c.env.reg, tid, c.env.me, &mut ReadyQueue::new(0)) {
             let mut spawned = c.env.spawn_state.lock();
             let stack = dead.task.kernel_stack.as_usize();
             let at = spawned.kstacks.iter().position(|&k| k == stack);
@@ -277,7 +278,7 @@ fn one_group_kill_reaches_the_threads_made_meanwhile() {
         c.env.procs.with_process(child, |p| {
             p.tasks_dec();
             assert_eq!(p.tasks_alive(), 0);
-            let owned: alloc::vec::Vec<_> = p.owned_object_ids_iter::<AddressSpaceKObj>().collect();
+            let owned: Vec<_> = p.owned_object_ids_iter::<AddressSpaceKObj>().collect();
             for object in owned {
                 p.remove_owned_by_object::<AddressSpaceKObj>(object);
             }
@@ -286,7 +287,7 @@ fn one_group_kill_reaches_the_threads_made_meanwhile() {
             c.env.procs.remove_owned_everywhere::<system_types::kobject::TcbKObj>(object);
         }
         c.env.spaces.release(object).unwrap();
-        let contexts: alloc::vec::Vec<_> = c.env.procs.with_process_ref(child, |p| p.owned_object_ids_iter::<TaskKObj>().collect()).unwrap();
+        let contexts: Vec<_> = c.env.procs.with_process_ref(child, |p| p.owned_object_ids_iter::<TaskKObj>().collect()).unwrap();
         for object in contexts {
             c.env.procs.remove_owned_everywhere::<TaskKObj>(object);
         }
@@ -313,4 +314,260 @@ fn a_kill_that_found_no_room_is_refused_to_everyone() {
     crate::kill_flow::drain(|_, _| true);
     ok(&c, abi::SYS_TASK_KILL, [victim, OWN, 0, 0, 0, 0]);
     bury_condemned(&c);
+}
+
+/// Tasks inside a syscall that may park. Each runs on a CPU of its own;
+/// [`Self::settle`] then does the dispatcher's part: whoever was woken runs
+/// its call again, until nobody can.
+struct Callers<'a> {
+    c: &'a Ctx,
+    calls: Vec<(Who, std::sync::Mutex<Call>)>,
+}
+
+struct Call {
+    frame: crate::mock::MockCtx,
+    queue: ReadyQueue,
+    out: Option<usize>,
+}
+
+impl<'a> Callers<'a> {
+    fn new(c: &'a Ctx, calls: impl IntoIterator<Item = (Who, usize, [usize; 6])>) -> Self {
+        let calls = calls
+            .into_iter()
+            .map(|(who, number, args)| {
+                (who, std::sync::Mutex::new(Call { frame: frame(number, args), queue: ReadyQueue::new(0), out: None }))
+            })
+            .collect();
+        Self { c, calls }
+    }
+
+    fn run(&self, at: usize) {
+        let (who, call) = &self.calls[at];
+        let call = &mut *call.lock().unwrap();
+        let sc = self.c.env.syscall().with_usercopy(&Copy);
+        let turn = self.c.env.take_turn(who.0);
+        let ctx = self.c.env.ctx(who.0, who.1);
+        if sc.dispatch_woken(&ctx, &mut call.frame, &mut call.queue, turn) == crate::dispatch::SyscallFlow::Returned {
+            call.out = Some(call.frame.result);
+        }
+    }
+
+    fn settle(&self, others: &mut [ReadyQueue]) {
+        loop {
+            let popped = self
+                .calls
+                .iter()
+                .find_map(|(_, call)| call.lock().unwrap().queue.pop_task(&self.c.env.reg, self.c.env.me))
+                .or_else(|| others.iter_mut().find_map(|q| q.pop_task(&self.c.env.reg, self.c.env.me)));
+            let Some(popped) = popped else { return };
+            let at = self.calls.iter().position(|(who, _)| who.0 == popped.id).unwrap();
+            self.run(at);
+        }
+    }
+
+    fn results(&self) -> Vec<Option<usize>> {
+        self.calls.iter().map(|(_, call)| call.lock().unwrap().out).collect()
+    }
+}
+
+/// A syscall of `who` whose wakes go to `queue`.
+fn call_on(c: &Ctx, queue: &mut ReadyQueue, who: Who, number: usize, args: [usize; 6]) -> usize {
+    let mut f = frame(number, args);
+    let _ = c.env.syscall().with_usercopy(&Copy).dispatch(&c.env.ctx(who.0, who.1), &mut f, queue);
+    f.result
+}
+
+fn all_at_once(jobs: Vec<Box<dyn FnOnce() + Send + '_>>) {
+    let gate = Barrier::new(jobs.len());
+    std::thread::scope(|s| {
+        for job in jobs {
+            let gate = &gate;
+            s.spawn(move || {
+                gate.wait();
+                job();
+            });
+        }
+    });
+}
+
+/// Two receivers find the channel empty, two messages come before either
+/// is parked: both get one.
+#[test]
+fn nobody_parks_beside_a_message() {
+    let c = setup_with(8);
+    let me = (c.task, c.pid);
+    let (a, b) = ((c.env.spawn_running(c.pid, 10), c.pid), (c.env.spawn_running(c.pid, 10), c.pid));
+    let ch = ok(&c, abi::SYS_IPC_CHANNEL_CREATE, [4, 0, 0, 0, 0, 0]);
+    for round in 0..ROUNDS {
+        let recv = [ch, OWN, 0, 0, 0, 0];
+        let callers = Callers::new(&c, [(a, abi::SYS_IPC_RECV, recv), (b, abi::SYS_IPC_RECV, recv)]);
+        let mut sender = [ReadyQueue::new(0)];
+        all_at_once(std::vec![
+            Box::new(|| callers.run(0)),
+            Box::new(|| callers.run(1)),
+            Box::new(|| {
+                for value in 1..3 {
+                    assert_eq!(call_on(&c, &mut sender[0], me, abi::SYS_IPC_TRY_SEND, [ch, OWN, value, 0, 0, 0]), 0);
+                }
+            }),
+        ]);
+        callers.settle(&mut sender);
+        let mut got = callers.results();
+        got.sort();
+        assert_eq!(got, [Some(1), Some(2)], "round {round}: a receiver sleeps beside a message");
+    }
+}
+
+/// The same for two senders and a full channel that is emptied.
+#[test]
+fn nobody_parks_beside_a_free_place() {
+    let c = setup_with(8);
+    let me = (c.task, c.pid);
+    let (a, b) = ((c.env.spawn_running(c.pid, 10), c.pid), (c.env.spawn_running(c.pid, 10), c.pid));
+    let ch = ok(&c, abi::SYS_IPC_CHANNEL_CREATE, [2, 0, 0, 0, 0, 0]);
+    for round in 0..ROUNDS {
+        for _ in 0..2 {
+            ok(&c, abi::SYS_IPC_TRY_SEND, [ch, OWN, 9, 0, 0, 0]);
+        }
+        let send = [ch, OWN, 1, 0, 0, 0];
+        let callers = Callers::new(&c, [(a, abi::SYS_IPC_SEND, send), (b, abi::SYS_IPC_SEND, send)]);
+        let mut receiver = [ReadyQueue::new(0)];
+        all_at_once(std::vec![
+            Box::new(|| callers.run(0)),
+            Box::new(|| callers.run(1)),
+            Box::new(|| {
+                for _ in 0..2 {
+                    assert_eq!(call_on(&c, &mut receiver[0], me, abi::SYS_IPC_TRY_RECV, [ch, OWN, 0, 0, 0, 0]), 9);
+                }
+            }),
+        ]);
+        callers.settle(&mut receiver);
+        assert_eq!(callers.results(), [Some(0), Some(0)], "round {round}: a sender sleeps beside a free place");
+        for _ in 0..2 {
+            ok(&c, abi::SYS_IPC_TRY_RECV, [ch, OWN, 0, 0, 0, 0]);
+        }
+    }
+}
+
+/// Two receivers against a close: both hear of it.
+#[test]
+fn nobody_parks_on_a_closed_channel() {
+    let c = setup_with(8);
+    let me = (c.task, c.pid);
+    let (a, b) = ((c.env.spawn_running(c.pid, 10), c.pid), (c.env.spawn_running(c.pid, 10), c.pid));
+    for round in 0..ROUNDS {
+        let ch = ok(&c, abi::SYS_IPC_CHANNEL_CREATE, [2, 0, 0, 0, 0, 0]);
+        let recv = [ch, OWN, 0, 0, 0, 0];
+        let callers = Callers::new(&c, [(a, abi::SYS_IPC_RECV, recv), (b, abi::SYS_IPC_RECV, recv)]);
+        let mut closer = [ReadyQueue::new(0)];
+        all_at_once(std::vec![
+            Box::new(|| callers.run(0)),
+            Box::new(|| callers.run(1)),
+            Box::new(|| {
+                call_on(&c, &mut closer[0], me, abi::SYS_IPC_CHANNEL_CLOSE, [ch, OWN, 0, 0, 0, 0]);
+            }),
+        ]);
+        callers.settle(&mut closer);
+        for out in callers.results() {
+            assert_eq!(out.and_then(decode_error), Some(code::IPC_CLOSED), "round {round}: a receiver sleeps on a closed channel");
+        }
+        ok(&c, abi::SYS_CAP_REVOKE, [ch, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// `(callers, channel)`: two receivers parked, in order.
+fn two_parked(c: &Ctx) -> (Callers<'_>, usize) {
+    let ch = ok(c, abi::SYS_IPC_CHANNEL_CREATE, [4, 0, 0, 0, 0, 0]);
+    let read = Rights::READ.bits() as usize;
+    let calls = [0, 1].map(|_| {
+        let who = (c.env.spawn_running(c.pid, 10), c.pid);
+        let lent = ok(c, abi::SYS_CAP_MINT, [ch, OWN, read, 0, 0, 0]);
+        (who, abi::SYS_IPC_RECV, [lent, REF, 0, 0, 0, 0])
+    });
+    let callers = Callers::new(c, calls);
+    callers.run(0);
+    callers.run(1);
+    assert_eq!(callers.results(), [None, None]);
+    (callers, ch)
+}
+
+/// The receiver a message woke is killed before it runs: the message goes
+/// to the next one.
+#[test]
+fn a_killed_receiver_leaves_its_turn_to_the_next() {
+    let _serial = KILL_QUEUE_LOCK.lock();
+    let c = setup_with(8);
+    let (callers, ch) = two_parked(&c);
+    let mut woken = [ReadyQueue::new(0)];
+    assert_eq!(call_on(&c, &mut woken[0], (c.task, c.pid), abi::SYS_IPC_TRY_SEND, [ch, OWN, 7, 0, 0, 0]), 0);
+    let doomed = callers.calls[0].0.0;
+    c.env.reg.update_task(doomed, |rec| rec.task.kill_pending = true).unwrap();
+    drop(c.env.nt.reap_any(&c.env.reg, doomed, c.env.me, &mut woken[0]).unwrap());
+    callers.settle(&mut woken);
+    assert_eq!(callers.results(), [None, Some(7)], "the message has no reader, a reader sleeps");
+}
+
+/// The one a message woke has lost its cap to the channel meanwhile.
+#[test]
+fn a_receiver_that_lost_its_cap_leaves_its_turn_to_the_next() {
+    let c = setup_with(8);
+    let (callers, ch) = two_parked(&c);
+    let mut woken = [ReadyQueue::new(0)];
+    assert_eq!(call_on(&c, &mut woken[0], (c.task, c.pid), abi::SYS_IPC_TRY_SEND, [ch, OWN, 7, 0, 0, 0]), 0);
+    let lent = callers.calls[0].1.lock().unwrap().frame.args[0];
+    ok(&c, abi::SYS_CAP_DESTROY, [lent, 0, 0, 0, 0, 0]);
+    callers.settle(&mut woken);
+    let [first, second] = callers.results()[..] else { unreachable!() };
+    assert_eq!(first.and_then(decode_error), Some(code::CAP_NOT_FOUND));
+    assert_eq!(second, Some(7), "the message has no reader, a reader sleeps");
+}
+
+/// A message the receiver could not take stays first in line, and another
+/// receiver that found the channel empty meanwhile is told.
+#[test]
+fn a_message_that_was_not_taken_stays_first() {
+    let c = setup_with(8);
+    let (who, _) = client(&c);
+    let ch = ok_as(&c, who, abi::SYS_IPC_CHANNEL_CREATE, [2, 0, 0, 0, 0, 0]);
+    let s = ok_as(&c, who, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
+    ok_as(&c, who, abi::SYS_IPC_TRY_SEND, [ch, OWN, 1, s, OWN, abi::IPC_CAP_COPY]);
+    ok_as(&c, who, abi::SYS_IPC_TRY_SEND, [ch, OWN, 2, 0, 0, 0]);
+    let refused = call_as(&c, who, abi::SYS_IPC_TRY_RECV, [ch, OWN, 0, 0, 0, 0]);
+    assert_eq!(decode_error(refused), Some(code::IPC_HAS_CAPS));
+    for value in 1..3 {
+        assert_eq!(ok_as(&c, who, abi::SYS_IPC_TRY_RECV, [ch, OWN, CAP_BUF, 8, 0, 0]), value);
+    }
+}
+
+/// One receiver without room for the cap, one with: the second gets the
+/// message, however the two overlap.
+#[test]
+fn a_message_put_back_wakes_who_missed_it() {
+    let c = setup_with(8);
+    let (who, _) = client(&c);
+    let other = (c.env.spawn_running(who.1, 10), who.1);
+    let ch = ok_as(&c, who, abi::SYS_IPC_CHANNEL_CREATE, [2, 0, 0, 0, 0, 0]);
+    let s = ok_as(&c, who, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]);
+    for round in 0..ROUNDS {
+        ok_as(&c, who, abi::SYS_IPC_TRY_SEND, [ch, OWN, 7, s, OWN, abi::IPC_CAP_COPY]);
+        let callers = Callers::new(&c, [(other, abi::SYS_IPC_RECV, [ch, OWN, CAP_BUF, 8, 0, 0])]);
+        let mut poor = [ReadyQueue::new(0)];
+        both(
+            || callers.run(0),
+            || {
+                call_on(&c, &mut poor[0], who, abi::SYS_IPC_TRY_RECV, [ch, OWN, 0, 0, 0, 0]);
+            },
+        );
+        callers.settle(&mut poor);
+        assert_eq!(callers.results(), [Some(7)], "round {round}: a receiver sleeps beside a message");
+        let refs: Vec<usize> = c
+            .env
+            .procs
+            .with_process_ref(who.1, |p| p.refs_iter().filter(|r| r.0 == SyncKObj::OBJID).map(|r| r.1).collect())
+            .unwrap();
+        for index in refs {
+            let handle = system_types::capability::encode_object_id(SyncKObj::OBJID, index);
+            ok_as(&c, who, abi::SYS_CAP_DESTROY, [handle, 0, 0, 0, 0, 0]);
+        }
+    }
 }

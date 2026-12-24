@@ -26,7 +26,7 @@ use system_types::pool::PoolTable;
 use system_types::process_table::ProcessTable;
 use system_types::tcb::TcbTable;
 use system_types::task_group::TaskGroupTable;
-use system_types::task::{ProcessId, TaskId};
+use system_types::task::{ProcessId, TaskId, WaitQueueId};
 use system_types::traits::arch::{Arch, SyscallFrame};
 use system_types::traits::ioport::PortIo;
 use system_types::traits::irq::{CpuId, IrqController};
@@ -330,9 +330,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
         frame: &mut A::Context,
         queue: &mut impl ReadyQueueOps,
     ) -> SyscallFlow {
-        let number = frame.syscall_number();
-        let args = frame.syscall_args();
-        match self.route(ctx, number, &args, queue) {
+        self.dispatch_woken(ctx, frame, queue, None)
+    }
+
+    fn finish(frame: &mut A::Context, out: Result<HandlerOutcome, SysError>) -> SyscallFlow {
+        match out {
             Ok(HandlerOutcome::Value(v)) => {
                 frame.set_syscall_result(v);
                 SyscallFlow::Returned
@@ -349,6 +351,25 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 SyscallFlow::Returned
             }
         }
+    }
+
+    /// [`Self::dispatch`] of a call that was parked in `turn` and woken: if
+    /// it fails, the message or the free place it was woken for is still
+    /// there, and the next waiter gets the wake.
+    pub fn dispatch_woken(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        frame: &mut A::Context,
+        queue: &mut impl ReadyQueueOps,
+        turn: Option<WaitQueueId>,
+    ) -> SyscallFlow {
+        let number = frame.syscall_number();
+        let args = frame.syscall_args();
+        let out = self.route(ctx, number, &args, queue);
+        if out.is_err() && let Some(turn) = turn {
+            self.nt.pass_turn(self.reg, turn, ctx.cpu, queue);
+        }
+        Self::finish(frame, out)
     }
 
     /// Маршрутизация номера сискола. Ветки групп добавляются вместе с

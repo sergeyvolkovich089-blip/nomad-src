@@ -176,6 +176,9 @@ const MAX_EXIT_EVENTS: usize = 4096;
 
 #[derive(Default)]
 struct ExitEvents {
+    /// Messages a receiver took and could not keep, next in line. One per
+    /// receive in progress at most, so no more than there are CPUs.
+    returned: VecDeque<Message>,
     pending: VecDeque<Message>,
     reserved: usize,
     prefer_regular: bool,
@@ -244,7 +247,23 @@ impl KernelChannel {
 
     /// Слот отозван (финальная смерть): и отправка, и приём гаснут.
     pub fn is_revoked(&self) -> bool {
-        self.revoked.load(core::sync::atomic::Ordering::Acquire)
+        self.revoked.load(core::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Would a receive find something: a message (one on its way into the
+    /// ring included) or the end of the channel. Asked by a receiver about
+    /// to park, under the lock of `recv_q`: whoever adds something signals
+    /// that queue afterwards.
+    pub fn has_news(&self) -> bool {
+        self.is_closed() || self.queue.has_item_approx() || {
+            let events = self.exit_events.lock();
+            !events.returned.is_empty() || !events.pending.is_empty()
+        } || self.irq_overflow.get().is_some_and(|overflow| !overflow.lock().pending.is_empty())
+    }
+
+    /// The sender's side of [`Self::has_news`]: a free place or the end.
+    pub fn has_room(&self) -> bool {
+        self.is_closed() || self.queue.has_space_approx()
     }
 
     /// Graceful-close: новая отправка — `Closed`; получатели дочитывают
@@ -274,6 +293,9 @@ impl KernelChannel {
     /// различает вызывавший по `is_closed`.
     pub fn try_pop(&self) -> Option<Message> {
         let mut events = self.exit_events.lock();
+        if let Some(msg) = events.returned.pop_front() {
+            return Some(msg);
+        }
         if events.prefer_regular
             && let Some(msg) = self.try_pop_regular()
         {
@@ -368,7 +390,10 @@ impl KernelChannel {
     /// останется в кольце и будет дочитано получателем (семантика
     /// «остаок дочитывается»); teardown дегарирует его при ревокации.
     /// Гонка с ревокацией обязательна к разрешению: иначе сообщение
-    /// осталось бы в мёртвом кольце и капы утекли бы навсегда.
+    /// осталось бы в мёртвом кольце и капы утекли бы навсегда. Место в
+    /// кольце занято до проверки флага, флаг поднят до дренажа, и обе пары
+    /// упорядочены SeqCst: либо дренаж видит занятое место и дожидается
+    /// сообщения, либо отправитель видит флаг.
     pub fn push_guarded(&self, msg: Message) -> PushOutcome {
         if self.is_closed() || self.is_revoked() {
             return PushOutcome::Refused;
@@ -390,21 +415,19 @@ impl KernelChannel {
         PushOutcome::Pushed
     }
 
-    /// Возврат вынутого сообщения в кольцо (путь HasCaps-отката):
-    /// graceful-close НЕ отказывает — остаток дочитывается получателем;
-    /// ревокация отслеживается как [`Self::push_guarded`].
-    pub fn push_back_guarded(&self, msg: Message) -> PushOutcome {
+    /// The receiver could not keep the message it took: the message is next
+    /// in line again, whatever has come since (a close too: the rest is
+    /// still read). `Err` — the channel was revoked, its caps are the
+    /// caller's to write off. The caller then signals `recv_q`: somebody
+    /// may have found the channel empty meanwhile.
+    pub fn put_back(&self, msg: Message) -> Result<(), Message> {
+        // `mark_revoked` raises the flag, then takes this lock, then drains.
+        let mut events = self.exit_events.lock();
         if self.is_revoked() {
-            return PushOutcome::Refused;
+            return Err(msg);
         }
-        if self.queue.try_push(msg).is_err() {
-            return PushOutcome::Full;
-        }
-        if self.is_revoked() {
-            let (own_returned, residue) = self.reclaim_own(&msg);
-            return PushOutcome::Revoked { own_returned, residue };
-        }
-        PushOutcome::Pushed
+        events.returned.push_front(msg);
+        Ok(())
     }
 
     /// Самогашение: изъять из кольца своё сообщение. Возвращает
@@ -413,7 +436,7 @@ impl KernelChannel {
     /// своим drain'ом; двойного учёта капов нет.
     fn reclaim_own(&self, msg: &Message) -> (bool, Vec<Message>) {
         let mut residue = Vec::new();
-        while let Some(m) = self.queue.try_pop() {
+        while let Some(m) = self.queue.pop_settled() {
             if &m == msg {
                 return (true, residue);
             }
@@ -448,7 +471,7 @@ impl KernelChannel {
     /// полёте увидят флаг пост-проверкой и самогасятся. Атомарно гасит
     /// и graceful-close (мёртвый канал закрыт вдвойне).
     pub fn mark_revoked(&self) {
-        self.revoked.store(true, core::sync::atomic::Ordering::Release);
+        self.revoked.store(true, core::sync::atomic::Ordering::SeqCst);
         self.close();
     }
 
@@ -467,10 +490,16 @@ impl KernelChannel {
     /// Дренаж кольца мёртвого канала (teardown).
     pub fn drain(&self) -> Vec<Message> {
         let mut drained = Vec::new();
-        while let Some(m) = self.try_pop() {
-            drained.push(m);
+        loop {
+            while let Some(m) = self.try_pop() {
+                drained.push(m);
+            }
+            // A push that has taken its place and not filled it yet.
+            match self.queue.pop_settled() {
+                Some(m) => drained.push(m),
+                None => return drained,
+            }
         }
-        drained
     }
 }
 
@@ -800,6 +829,61 @@ mod tests {
             assert_eq!(ch.push_guarded(Message::plain(43, 0)), PushOutcome::Refused);
         })
         .unwrap();
+    }
+
+    /// Two senders against a revoke, a fresh channel each round: every
+    /// message that got in comes out once, through the revoke or through a
+    /// sender that met it.
+    #[test]
+    fn a_revoke_leaves_no_message_in_the_ring() {
+        let t = ChannelTable::new(1);
+        for round in 0..30_000 {
+            let id = t.register(4, qid(0), qid(1)).unwrap();
+            let gate = std::sync::Barrier::new(3);
+            let (entered, left) = std::thread::scope(|s| {
+                let senders = [1, 2].map(|value| {
+                    let (t, gate) = (&t, &gate);
+                    s.spawn(move || {
+                        gate.wait();
+                        match t.with_channel(id, |ch| ch.push_guarded(Message::plain(value, 0))).unwrap() {
+                            PushOutcome::Pushed => (1, 0),
+                            PushOutcome::Revoked { own_returned, residue } => {
+                                (1, usize::from(own_returned) + residue.len())
+                            }
+                            _ => (0, 0),
+                        }
+                    })
+                });
+                gate.wait();
+                let drained = t.revoke(id).unwrap().len();
+                senders
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .fold((0, drained), |(a, b), (c, d)| (a + c, b + d))
+            });
+            assert_eq!(entered, left, "round {round}: a message stayed in a dead ring");
+            t.release(id).unwrap();
+        }
+    }
+
+    /// A message that could not be kept goes back in front, past a full
+    /// ring; a revoke gives it out like the rest.
+    #[test]
+    fn a_message_put_back_is_next_and_never_lost() {
+        let t = ChannelTable::new(1);
+        let id = t.register(2, qid(0), qid(1)).unwrap();
+        let ch = t.get(id).unwrap();
+        ch.try_push(Message::plain(1, 0)).unwrap();
+        ch.try_push(Message::plain(2, 0)).unwrap();
+        let first = ch.try_pop().unwrap();
+        ch.try_push(Message::plain(3, 0)).unwrap();
+        assert!(ch.put_back(first).is_ok(), "the ring is full, the message still has a place");
+        assert!(ch.has_news());
+        assert_eq!(ch.try_pop(), Some(first));
+        ch.close();
+        assert!(ch.put_back(first).is_ok(), "a close lets the rest be read");
+        assert_eq!(ch.revoke().len(), 3);
+        assert_eq!(ch.put_back(first), Err(first));
     }
 
     #[test]
