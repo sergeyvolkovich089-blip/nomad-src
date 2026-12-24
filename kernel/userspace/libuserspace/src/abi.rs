@@ -102,7 +102,7 @@ pub const SYS_WORKER_RECALL: usize = 46;
 pub const SYS_CAP_INFO: usize = 47;
 /// Снять привязку линии IRQ (право WRITE).
 pub const SYS_IRQ_UNBIND: usize = 53;
-/// Подтвердить прерывание драйверу (EOI; право ACK).
+/// Драйвер обслужил устройство: открыть уровневую линию (право ACK).
 pub const SYS_IRQ_ACK: usize = 54;
 
 pub const SYS_DEVICE_REGISTER: usize = 48;
@@ -477,6 +477,10 @@ pub mod code {
     pub const MSI_EXHAUSTED: u32 = 918;
     /// Целевой CPU недопустим (шаг 25).
     pub const MSI_INVALID_CPU: u32 = 919;
+    /// `DMA_ATTACH`, `MSI_ALLOC`: another device the IOMMU cannot tell
+    /// from this one (both are behind a bridge to conventional PCI) has a
+    /// domain or interrupts.
+    pub const DMA_GROUP_BUSY: u32 = 920;
 }
 
 /// Род капа в аргументе `kind`.

@@ -1,14 +1,13 @@
 //! What the two IOMMU drivers (VT-d in [`crate::iommu`], AMD-Vi in
 //! [`crate::amd_iommu`]) share: pages for the tables the hardware reads,
-//! a domain's tree of translation tables, the ids of live domains, the
-//! memory the firmware reserves for its devices, and the timer's look at
-//! the fault logs.
+//! a domain's tree of translation tables, the ids of live domains and the
+//! memory the firmware reserves for its devices.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
 
+use system_types::requesters::Requesters;
 use system_types::traits::iommu::{DeviceId, DmaAddress, DmaFlags, IommuBackend, IommuDomain, IommuError};
 use system_types::traits::vm::{MapError, PageSize, PhysicalAddress, SystemPageAllocator};
 
@@ -94,6 +93,11 @@ impl FirmwareRegion {
         self.segment.is_none_or(|s| u32::from(s) == id >> 16) && (self.first..=self.last).contains(&(id as u16))
     }
 
+    /// The same for a device under any of its IDs.
+    fn concerns(&self, who: &Requesters) -> bool {
+        who.devices().any(|dev| self.applies(dev))
+    }
+
     /// Maps the region into a domain. Pages the domain has already are
     /// another region's: they are left alone.
     pub fn map_into(&self, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
@@ -152,10 +156,10 @@ pub(crate) fn of_set(regions: &[FirmwareRegion], set: u64) -> impl Iterator<Item
 pub(crate) fn with_regions(
     backend: &dyn IommuBackend,
     regions: &[FirmwareRegion],
-    dev: DeviceId,
+    who: Requesters,
     mut domain: Box<dyn IommuDomain + Send>,
 ) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
-    match regions.iter().filter(|r| r.applies(dev)).try_for_each(|r| r.map_into(&mut *domain)) {
+    match regions.iter().filter(|r| r.concerns(&who)).try_for_each(|r| r.map_into(&mut *domain)) {
         Ok(()) => Ok(domain),
         Err(e) => {
             // No device has seen it.
@@ -170,10 +174,10 @@ pub(crate) fn with_regions(
 pub(crate) fn reserved(
     untranslated: &[(u64, u64)],
     regions: &[FirmwareRegion],
-    dev: DeviceId,
+    who: Requesters,
     each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
 ) -> Result<(), IommuError> {
-    let regions = regions.iter().filter(|r| r.applies(dev)).map(|r| (r.base, r.len));
+    let regions = regions.iter().filter(|r| r.concerns(&who)).map(|r| (r.base, r.len));
     untranslated.iter().copied().chain(regions).try_for_each(|(base, len)| each(base, len))
 }
 
@@ -386,35 +390,6 @@ impl IommuDomain for DomainTables {
     }
 }
 
-/// An IOMMU whose log of refused DMA and interrupts the timer reads:
-/// without that a fault is silent, the device just does not answer.
-pub(crate) trait FaultLog: Sync {
-    /// Called from an interrupt: no waiting for locks, no allocation.
-    fn report_faults(&self);
-}
-
-static WATCHED: spin::Once<&'static dyn FaultLog> = spin::Once::new();
-/// TSC of the last look.
-static LAST_LOOK: AtomicU64 = AtomicU64::new(0);
-
-/// From now on the timer reads this log.
-pub(crate) fn watch(iommu: &'static dyn FaultLog) {
-    WATCHED.call_once(|| iommu);
-}
-
-/// The timer's look, once in about 0.1 s (2^28 cycles) for all CPUs.
-pub(crate) fn poll_faults() {
-    let Some(iommu) = WATCHED.get() else { return };
-    // SAFETY: the counter is there on every x86-64.
-    let now = unsafe { core::arch::x86_64::_rdtsc() };
-    let last = LAST_LOOK.load(Ordering::Relaxed);
-    if now.wrapping_sub(last) >= 1 << 28
-        && LAST_LOOK.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
-        iommu.report_faults();
-    }
-}
-
 /// Gives every page of a domain's table tree back to `alloc`; `levels` —
 /// how many tables a walk goes through.
 ///
@@ -514,6 +489,7 @@ impl DomainIds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::Ordering;
     use crate::test_support;
 
     #[test]

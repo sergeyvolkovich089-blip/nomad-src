@@ -289,6 +289,7 @@ define_irq_stub!(irq_vec_34, 0x34);
 define_irq_stub!(irq_vec_35, 0x35);
 define_irq_stub!(irq_vec_36, 0x36);
 define_irq_stub!(irq_vec_37, 0x37);
+define_irq_stub!(irq_vec_41, 0x41);
 define_irq_stub!(irq_vec_fa, 0xFA);
 define_irq_stub!(irq_vec_fb, 0xFB);
 
@@ -763,7 +764,7 @@ fn exception_stub_addr(i: u8) -> usize {
 }
 
 /// Адрес IRQ-стаба вектора (только живые: линии 0x20..0x37, таймер
-/// 0x40, пул MSI 0x50..0xAF (шаг 25), TLB-shootdown 0xFA, wake 0xFB;
+/// 0x40, отказы IOMMU 0x41, пул MSI 0x50..0xAF (шаг 25), TLB-shootdown 0xFA, wake 0xFB;
 /// прочие — irq_dump).
 fn irq_stub_addr(i: u8) -> usize {
     match i {
@@ -792,6 +793,7 @@ fn irq_stub_addr(i: u8) -> usize {
         0x36 => irq_vec_36 as *const () as usize,
         0x37 => irq_vec_37 as *const () as usize,
         0x40 => timer_preempt_stub as *const () as usize,
+        crate::faults::FAULT_VECTOR => irq_vec_41 as *const () as usize,
         crate::irq::SPURIOUS_VECTOR => spurious_stub as *const () as usize,
         0xFA => irq_vec_fa as *const () as usize,
         0xFB => irq_vec_fb as *const () as usize,

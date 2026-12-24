@@ -56,6 +56,8 @@ pub mod amd_iommu;
 pub mod apic;
 pub mod debug;
 pub mod dmar;
+pub mod ecam;
+pub mod faults;
 pub mod fpu;
 pub mod gdt;
 pub mod harden;
@@ -80,6 +82,8 @@ pub mod vm;
 
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod amdvi_model;
 #[cfg(test)]
 mod vtd_model;
 

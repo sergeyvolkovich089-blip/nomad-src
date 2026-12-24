@@ -234,6 +234,9 @@ pub mod code {
     pub const MSI_EXHAUSTED: u32 = 918;
     /// Целевой CPU недопустим.
     pub const MSI_INVALID_CPU: u32 = 919;
+    /// Another device the IOMMU cannot tell from this one has a domain or
+    /// interrupts.
+    pub const DMA_GROUP_BUSY: u32 = 920;
 
     // Футекс (шаг 25): 819 (полоса IPC/sleep-смежных)
     /// Слово футекса не совпало с ожидаемым (EAGAIN-семантика Linux:

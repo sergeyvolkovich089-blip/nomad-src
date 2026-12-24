@@ -40,6 +40,7 @@ use intel_iommu::irte::{DeliveryMode, Irte, SourceQualifier, SourceValidationTyp
 use intel_iommu::qi::{Granularity, QiCc, QiDesc, QiIec, QiIotlb, QiWait};
 use intel_iommu::regs::{self, Cap, Ecap, Gcmd, Gsts, Iqa, Irta};
 
+use system_types::requesters::{Requesters, Sender};
 use system_types::traits::iommu::{DeviceId, DmaAddress, IommuBackend, IommuDomain, IommuError};
 use system_types::traits::irq::{CpuId, IrqError, IrqId, MSI_IRQ_BASE, MSI_IRQ_COUNT};
 use system_types::traits::msix::{MsiController, MsiError, MsiMessage};
@@ -47,9 +48,10 @@ use system_types::traits::vm::{MapError, SystemPageAllocator};
 
 use crate::debug;
 use crate::dmar::{BridgeBuses, Topology, reserved_regions};
-use crate::ioapic::LineRemap;
+use crate::ioapic::{LineRemap, Named};
+use crate::faults::{FAULT_VECTOR, FaultLog, Report};
 use crate::iommu_tables::{
-    DomainIds, DomainTables, ENTRY_ADDR, FaultLog, FirmwareRegion, Format, HwPages, MSI_WINDOW, free_tree,
+    DomainIds, DomainTables, ENTRY_ADDR, FirmwareRegion, Format, HwPages, MSI_WINDOW, free_tree,
     of_set, reserved, runs_by_regions, with_regions, write_back,
 };
 use crate::state::HhdmView;
@@ -176,6 +178,12 @@ const PMEN_PRS: u32 = 1;
 const FSTS_PFO: u32 = 1 << 0;
 const FSTS_PPF: u32 = 1 << 1;
 const FSTS_IQE: u32 = 1 << 4;
+/// A device's own translation cache answered wrongly, or not in time.
+const FSTS_ICE: u32 = 1 << 5;
+const FSTS_ITE: u32 = 1 << 6;
+
+/// FECTL: the unit's interrupt is held back.
+const FECTL_IM: u32 = 1 << 31;
 
 /// Second-stage tables: read (bit 0) and write (1), either makes an entry
 /// present.
@@ -221,6 +229,8 @@ struct VtdUnit {
     wait_seq: u32,
     ids: DomainIds,
     reserved: Vec<Reserved>,
+    /// Its faults may interrupt: the message is set up.
+    interrupts: bool,
     /// The fault reported last and how often it came again.
     last_fault: [u64; 2],
     repeats: u32,
@@ -295,6 +305,7 @@ impl VtdUnit {
             wait_seq: 0,
             ids: DomainIds::new(cap.domain_ids()),
             reserved: Vec::new(),
+            interrupts: false,
             last_fault: [0; 2],
             repeats: 0,
             alloc,
@@ -360,6 +371,10 @@ impl VtdUnit {
             }
             self.switch(bit, state, false)?;
         }
+        // Its interrupt is off until somebody listens. Its errors go: a
+        // queue does not start under an old one.
+        self.w32(regs::FECTL, FECTL_IM);
+        self.w32(regs::FSTS, FSTS_PFO | FSTS_IQE | FSTS_ICE | FSTS_ITE);
         Ok(())
     }
 
@@ -454,7 +469,9 @@ impl VtdUnit {
         Err(VtdError::Timeout)
     }
 
-    /// The unit has executed the last wait descriptor.
+    /// The unit has executed the last wait descriptor. One that has not is
+    /// given no new device and no new line: it would not confirm that they
+    /// are gone either.
     fn answered(&self) -> bool {
         // SAFETY: the unit's status page; the unit writes the word.
         unsafe { ptr::read_volatile(self.status.ptr as *const u32) == self.wait_seq }
@@ -551,6 +568,9 @@ impl VtdUnit {
 
     /// An empty domain: its tables and an id.
     fn new_domain(&mut self) -> Result<DomainTables, VtdError> {
+        if !self.answered() {
+            return Err(VtdError::Timeout);
+        }
         let format = Format { leaf: if self.ecap.snoop_control() { LEAF_SNOOP } else { 0 }, ..TABLES };
         let tables = DomainTables::new(
             self.levels,
@@ -596,18 +616,33 @@ impl VtdUnit {
 
     /// Writes the recorded faults to the kernel's log: what the unit
     /// refused, to whom and where. A fault that repeats is counted.
-    fn report_faults(&mut self) {
+    ///
+    /// The unit interrupts for a fault only if no older one is waiting,
+    /// and keeps that in mind while the interrupt is held back: letting it
+    /// go after the reading loses nothing.
+    fn read_faults(&mut self, out: &mut Report<'_>, listen: bool) {
         let status = self.r32(regs::FSTS);
-        if status & (FSTS_PFO | FSTS_PPF) == 0 {
-            return;
+        if status & (FSTS_PFO | FSTS_PPF) != 0 {
+            self.read_records(status, out);
         }
-        // No heap and no waiting: this runs in the timer's interrupt.
-        let mut out = debug::PanicSink;
+        // An overflow can be cleared only after the records. IQE stays:
+        // the queue is dead, and `run` has said so.
+        let done = status & (FSTS_PFO | FSTS_ICE | FSTS_ITE);
+        if done != 0 {
+            self.w32(regs::FSTS, done);
+        }
+        if listen && self.interrupts {
+            self.w32(regs::FECTL, 0);
+        }
+    }
+
+    fn read_records(&mut self, status: u32, out: &mut Report<'_>) {
         let records = self.cap.num_fault_regs();
         let mut at = (status >> 8) as u16 & 0xFF;
-        // A device that fails all the time must not fill the log.
-        const SHOWN: u32 = 8;
-        let mut new = 0;
+        // The first line: a flood of faults takes the others.
+        if status & FSTS_PFO != 0 {
+            out.line(format_args!("vtd: more faults than records, some are lost"));
+        }
         for _ in 0..records {
             let reg = regs::fault_rec_offset(self.cap, at % records);
             let high = self.r64(reg + 8);
@@ -623,34 +658,36 @@ impl VtdUnit {
                 continue;
             }
             if self.repeats != 0 {
-                let _ = writeln!(out, "vtd: (repeated {} times)", self.repeats);
+                out.line(format_args!("vtd: (repeated {} times)", self.repeats));
                 self.repeats = 0;
             }
             self.last_fault = record.words();
-            new += 1;
-            if new > SHOWN {
-                continue;
-            }
-            let id = record.source_id();
-            let reason = record.reason().bits();
-            let _ = write!(out, "vtd: {:02x}:{:02x}.{} ", id >> 8, id >> 3 & 31, id & 7);
-            let _ = if (0x20..0x30).contains(&reason) {
-                writeln!(out, "interrupt refused: index={} reason={:?}", record.words()[0] >> 48, record.reason())
+            let (id, reason) = (record.source_id(), record.reason());
+            let who = format_args!("{:02x}:{:02x}.{}", id >> 8, id >> 3 & 31, id & 7);
+            if (0x20..0x30).contains(&reason.bits()) {
+                let index = record.words()[0] >> 48;
+                out.line(format_args!("vtd: {who} interrupt refused: index={index} reason={reason:?}"));
             } else {
                 let access = if high & 1 << 62 != 0 { "read" } else { "write" };
-                writeln!(out, "DMA {access} refused: addr={:#x} reason={:?}", record.fault_info(), record.reason())
-            };
+                let address = record.fault_info();
+                out.line(format_args!("vtd: {who} DMA {access} refused: addr={address:#x} reason={reason:?}"));
+            }
         }
-        if new > SHOWN {
-            let _ = writeln!(out, "vtd: {} more faults", new - SHOWN);
+    }
+
+    /// Sets up the message the unit interrupts a CPU with (its own is not
+    /// remapped). `false` — it cannot name this CPU.
+    fn route_faults(&mut self, apic: u32) -> bool {
+        // 0xFF is no CPU but all of them.
+        self.interrupts = self.eime || apic < 0xFF;
+        if self.interrupts {
+            self.w32(regs::FEDATA, u32::from(FAULT_VECTOR));
+            self.w32(regs::FEADDR, 0xFEE0_0000 | (apic & 0xFF) << 12);
+            if self.eime {
+                self.w32(regs::FEUADDR, apic & !0xFF);
+            }
         }
-        if status & FSTS_PFO != 0 {
-            let _ = writeln!(out, "vtd: more faults than records");
-            self.w32(regs::FSTS, FSTS_PFO);
-        }
-        if status & FSTS_IQE != 0 {
-            let _ = writeln!(out, "vtd: the invalidation queue has stopped: IQERCD={:#x}", self.r64(regs::IQERCD));
-        }
+        self.interrupts
     }
 }
 
@@ -672,6 +709,8 @@ pub struct Platform<'a> {
     /// ID of the IO-APIC the kernel uses.
     pub ioapic: Option<u8>,
     pub bridge_buses: BridgeBuses<'a>,
+    /// Under which IDs a device's requests arrive, if it can be told.
+    pub requesters: &'a dyn Fn(DeviceId) -> Option<Requesters>,
     /// Does the kernel give out any of this memory (`base`, `len`)?
     pub ours: &'a dyn Fn(u64, u64) -> bool,
 }
@@ -680,9 +719,9 @@ pub struct Platform<'a> {
 #[derive(Clone, Copy)]
 struct Line {
     unit: usize,
-    /// Only this requester may raise it; `None` — anyone behind the unit
-    /// (an IO-APIC the firmware did not list).
-    source: Option<u16>,
+    /// Who may raise it; `None` — anyone behind the unit (an IO-APIC the
+    /// firmware did not list).
+    source: Option<Sender>,
     vector: u8,
     level: bool,
 }
@@ -750,9 +789,12 @@ impl State {
         if !unit.eime && apic >= 0xFF {
             return Err(VtdError::Unsupported("32-bit interrupt destinations"));
         }
-        let check = match line.source {
-            Some(_) => SourceValidationType::VerifyRequesterId,
-            None => SourceValidationType::NoValidation,
+        let (check, source) = match line.source {
+            Some(Sender::Id(id)) => (SourceValidationType::VerifyRequesterId, id),
+            Some(Sender::Buses(first, last)) => {
+                (SourceValidationType::VerifyBusRange, u16::from(first) << 8 | u16::from(last))
+            }
+            None => (SourceValidationType::NoValidation, 0),
         };
         let entry = Irte::new_remapped()
             .with_present(true)
@@ -761,7 +803,7 @@ impl State {
             .with_vector(line.vector)
             // An xAPIC ID sits in bits 15:8 of the field.
             .with_destination(if unit.eime { apic } else { apic << 8 })
-            .with_source_id(line.source.unwrap_or(0))
+            .with_source_id(source)
             .with_source_qualifier(SourceQualifier::FullId)
             .with_source_validation(check);
         unit.set_entry(irq as u16, Some(entry))?;
@@ -773,6 +815,8 @@ impl State {
 /// All VT-d units of the machine.
 pub struct Vtd {
     state: ksync::Mutex<State>,
+    /// Registers of the units, for the interrupt: past the lock.
+    registers: Vec<(Mmio, u64)>,
     /// What the firmware reserved, for the domains of drivers.
     regions: Vec<FirmwareRegion>,
     hhdm: HhdmView,
@@ -807,14 +851,23 @@ impl Vtd {
         if let (Some(id), Some((unit, None))) = (platform.ioapic, ioapic) {
             debug::log(&alloc::format!("vtd: IO-APIC {id} is not in the DMAR, taken as behind unit {unit}\n"));
         }
-        let regions = reserved_regions(dmar, platform.bridge_buses, platform.ours);
+        let mut regions = reserved_regions(dmar, platform.bridge_buses, platform.ours);
+        // The DMAR names the device, its requests come from the bridge.
+        for at in 0..regions.len() {
+            let region = regions[at];
+            let single = region.segment == Some(0) && region.first == region.last;
+            let who = Some(DeviceId::new(u32::from(region.first))).filter(|_| single);
+            let Some(who) = who.and_then(platform.requesters) else { continue };
+            regions.extend(who.ids()[1..].iter().map(|&id| FirmwareRegion { first: id, last: id, ..region }));
+        }
         let mut state = State { units, topology, ioapic, lines: [None; LINES] };
         state.reserve(&regions)?;
         for unit in state.units.iter_mut().flatten() {
             unit.eime = eime;
             unit.enable()?;
         }
-        Ok(Self { state: ksync::Mutex::new(state), regions, hhdm, alloc })
+        let registers = state.units.iter().flatten().map(|u| (u.mmio, u.reg_base)).collect();
+        Ok(Self { state: ksync::Mutex::new(state), registers, regions, hhdm, alloc })
     }
 
     /// The units take 32-bit destinations: x2APIC may go on.
@@ -822,9 +875,19 @@ impl Vtd {
         self.state.lock().units.iter().flatten().all(|u| u.eime)
     }
 
-    /// The timer reports refused DMA from now on.
-    pub fn watch_faults(&'static self) {
-        crate::iommu_tables::watch(self);
+    /// From now on refused DMA is seen: the units interrupt the CPU
+    /// `apic`, and the timer looks into their records.
+    pub fn watch_faults(&'static self, apic: u32) {
+        self.route_faults(apic);
+        crate::faults::watch(self);
+    }
+
+    fn route_faults(&self, apic: u32) {
+        for unit in self.state.lock().units.iter_mut().flatten() {
+            if !unit.route_faults(apic) {
+                debug::log(&alloc::format!("vtd: unit {:#x} cannot interrupt CPU {apic}, polled\n", unit.reg_base));
+            }
+        }
     }
 
     /// Everything the unit remembers of a domain is dropped.
@@ -896,10 +959,18 @@ impl Vtd {
 }
 
 impl FaultLog for Vtd {
-    fn report_faults(&self) {
+    fn silence(&self) {
+        for &(mmio, base) in &self.registers {
+            // SAFETY: a live unit. IM is the register's only field that
+            // can be written, so there is nothing to keep.
+            unsafe { mmio.write32(base, regs::FECTL, FECTL_IM) };
+        }
+    }
+
+    fn read_faults(&self, report: &mut Report<'_>, listen: bool) {
         // The interrupted code may hold the lock: then the next tick.
         if let Some(mut state) = self.state.try_lock() {
-            state.units.iter_mut().flatten().for_each(VtdUnit::report_faults);
+            state.units.iter_mut().flatten().for_each(|u| u.read_faults(report, listen));
         }
     }
 }
@@ -909,9 +980,9 @@ impl IommuBackend for Vtd {
         self.state.lock().unit_of(dev).is_ok()
     }
 
-    fn new_domain(&self, dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
-        let domain = Box::new(self.state.lock().unit_of(dev)?.new_domain()?);
-        with_regions(self, &self.regions, dev, domain)
+    fn new_domain(&self, who: Requesters) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
+        let domain = Box::new(self.state.lock().unit_of(who.device())?.new_domain()?);
+        with_regions(self, &self.regions, who, domain)
     }
 
     fn retire_domain(&self, domain: Box<dyn IommuDomain + Send>) {
@@ -929,23 +1000,29 @@ impl IommuBackend for Vtd {
         unsafe { free_tree(root, levels, self.hhdm, self.alloc) };
     }
 
-    fn attach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
+    fn attach(&self, who: Requesters, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
         let root = domain.root().as_usize() as u64;
         let mut state = self.state.lock();
-        let unit = state.unit_of(dev)?;
+        // The bridges that sign for the device are above it, on the way to
+        // the same unit.
+        let unit = state.unit_of(who.device())?;
         let did = unit.ids.get(root).ok_or(IommuError::NotBehind)?.did;
-        unit.report_faults();
-        unit.set_context(dev.as_u32() as u16, Some((root, did)))?;
+        for &id in who.ids() {
+            unit.set_context(id, Some((root, did)))?;
+        }
         let d = unit.iotlb(Granularity::Domain, did, 0, 0);
         Ok(unit.run(&[d])?)
     }
 
-    fn detach(&self, dev: DeviceId) -> Result<(), IommuError> {
+    fn detach(&self, who: Requesters) -> Result<(), IommuError> {
         let mut state = self.state.lock();
-        let unit = state.unit_of(dev)?;
-        let id = dev.as_u32() as u16;
-        unit.report_faults();
-        Ok(unit.set_context(id, unit.reserved_of(id))?)
+        let unit = state.unit_of(who.device())?;
+        // Every one of them, whatever became of the others.
+        let mut result = Ok(());
+        for &id in who.ids() {
+            result = result.and(unit.set_context(id, unit.reserved_of(id)));
+        }
+        Ok(result?)
     }
 
     fn iova_window(&self, dev: DeviceId) -> (DmaAddress, usize) {
@@ -955,10 +1032,10 @@ impl IommuBackend for Vtd {
 
     fn reserved(
         &self,
-        dev: DeviceId,
+        who: Requesters,
         each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
     ) -> Result<(), IommuError> {
-        reserved(&[MSI_WINDOW], &self.regions, dev, each)
+        reserved(&[MSI_WINDOW], &self.regions, who, each)
     }
 }
 
@@ -971,27 +1048,28 @@ const fn message(index: u16) -> MsiMessage {
 }
 
 impl MsiController for Vtd {
-    fn alloc_message(&self, irq: IrqId, apic: CpuId, source: DeviceId) -> Result<MsiMessage, MsiError> {
+    fn alloc_message(&self, irq: IrqId, apic: CpuId, source: Requesters) -> Result<MsiMessage, MsiError> {
         let index = irq.as_u32() as usize;
         if !irq.is_msi() {
             return Err(MsiError::InvalidIndex);
         }
         let mut state = self.state.lock();
         if state.lines[index].is_none() {
-            let unit = state.topology.unit_of(source).ok_or(MsiError::Unsupported)?;
+            let unit = state.topology.unit_of(source.device()).ok_or(MsiError::Unsupported)?;
+            if state.units[unit].as_ref().is_none_or(|u| !u.answered()) {
+                return Err(MsiError::Unsupported);
+            }
             let line = Line {
                 unit,
-                source: Some(source.as_u32() as u16),
+                source: Some(source.sender()),
                 vector: crate::irq::msi_vector(irq.as_u32()),
                 level: false,
             };
             if state.direct(index, line, apic.as_u32()).is_err() {
-                // The unit may have seen the entry. The next owner of the
-                // line gets it only with a confirmed invalidation.
-                if let Some(unit) = state.units[unit].as_mut() {
-                    let _ = unit.set_entry(index as u16, None);
-                }
-                return Err(MsiError::Unsupported);
+                // The unit may have seen the entry. The line's next owner
+                // may be behind another one, so nothing would overwrite it.
+                let gone = state.units[unit].as_mut().is_none_or(|u| u.set_entry(index as u16, None).is_ok());
+                return Err(if gone { MsiError::Unsupported } else { MsiError::NotConfirmed });
             }
         }
         Ok(message(index as u16))
@@ -1016,22 +1094,23 @@ impl MsiController for Vtd {
 }
 
 impl LineRemap for Vtd {
-    fn direct(&self, line: u32, vector: u8, apic: u32, level: bool) -> Result<u16, IrqError> {
+    fn direct(&self, line: u32, vector: u8, apic: u32, level: bool) -> Result<Named, IrqError> {
         if line >= MSI_IRQ_BASE {
             return Err(IrqError::InvalidIrq);
         }
         let mut state = self.state.lock();
         let (unit, source) = state.ioapic.ok_or(IrqError::Unsupported)?;
         state
-            .direct(line as usize, Line { unit, source, vector, level }, apic)
+            .direct(line as usize, Line { unit, source: source.map(Sender::Id), vector, level }, apic)
             .map_err(|_| IrqError::Unsupported)?;
-        Ok(line as u16)
+        Ok(Named::by_index(line as u16))
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::faults;
     use crate::dmar::tests::{buses, dmar, drhd, rmrr};
     use crate::test_support;
     use crate::vtd_model::*;
@@ -1066,7 +1145,13 @@ pub(crate) mod tests {
         ];
         table.extend(regions.iter().cloned());
         let table = dmar(&table);
-        let platform = Platform { x2apic, ioapic: Some(2), bridge_buses: &buses, ours: &|_, _| false };
+        let platform = Platform {
+            x2apic,
+            ioapic: Some(2),
+            bridge_buses: &buses,
+            requesters: &|dev| Some(test_support::requesters_of(dev)),
+            ours: &|_, _| false,
+        };
         let vtd = Vtd::init(
             &DmarTable::new(&table).unwrap(),
             test_support::alloc(),
@@ -1081,8 +1166,8 @@ pub(crate) mod tests {
         board(unit(), unit(), regions, true).unwrap()
     }
 
-    fn dev(id: u16) -> DeviceId {
-        DeviceId::new(u32::from(id))
+    fn dev(id: u16) -> Requesters {
+        Requesters::alone(DeviceId::new(u32::from(id)))
     }
 
     /// What the kernel's bridge does for a driver.
@@ -1201,7 +1286,7 @@ pub(crate) mod tests {
     fn the_window_ends_where_the_unit_stops_translating() {
         let _arena = test_support::arena_lock();
         let b = desktop(&[]);
-        let (base, len) = b.vtd.iova_window(dev(USB));
+        let (base, len) = b.vtd.iova_window(dev(USB).device());
         assert_eq!((base.as_usize(), base.as_usize() + len), (0x1000, 1 << 39));
         let mut usb = attach(&b.vtd, USB);
         map(&b.vtd, &mut *usb, (1 << 39) - 0x1000, 0x5000_0000, 0x1000, RW);
@@ -1276,6 +1361,83 @@ pub(crate) mod tests {
         assert_eq!(raise(b.rest, USB, again), Err(NO_IRTE));
     }
 
+    /// Two cards behind a PCIe-to-PCI bridge, and the ID it signs with.
+    const CARD: u16 = 0x0508;
+    const TWIN: u16 = 0x0510;
+    const BRIDGE: u16 = 0x0500;
+
+    #[test]
+    fn a_card_behind_a_bridge_is_served_under_the_bridges_id() {
+        let _arena = test_support::arena_lock();
+        let b = desktop(&[]);
+        let asked = b.gpu.unit(|u| u.done.len());
+        let look = |id, address| b.rest.unit(|u| u.dma(id, address, true));
+        let raise = |id, m: MsiMessage| b.rest.unit(|u| u.interrupt(id, m.address, m.data));
+        let line = |n| IrqId::new(MSI_IRQ_BASE + n);
+        // First the one card, then the other: the bridge signs for both.
+        for (card, phys, n) in [(CARD, 0x1234_5000, 30), (TWIN, 0x5678_9000, 31), (CARD, 0x4000_0000, 32)] {
+            let who = test_support::requesters_of(DeviceId::new(u32::from(card)));
+            let mut domain = b.vtd.new_domain(who).unwrap();
+            b.vtd.attach(who, &mut *domain).unwrap();
+            map(&b.vtd, &mut *domain, 0x5000, phys, 0x1000, RW);
+            assert_eq!((look(BRIDGE, 0x5010), look(card, 0x5010)), (Ok(phys + 0x10), Ok(phys + 0x10)));
+            assert!(look(card ^ 0x18, 0x5010).is_err(), "its neighbour's own ID");
+
+            let m = b.vtd.alloc_message(line(n), CpuId::new(3), who).unwrap();
+            let vector = crate::irq::msi_vector(MSI_IRQ_BASE + n);
+            for id in [BRIDGE, card] {
+                assert_eq!(raise(id, m), Ok(Interrupt { vector, apic: 3, level: false }));
+            }
+            assert_eq!(raise(USB, m), Err(WRONG_SOURCE), "from another bus");
+            assert_eq!(raise(0x0600, m), Err(WRONG_SOURCE), "from the next one");
+            b.vtd.free_message(line(n)).unwrap();
+            assert_eq!(raise(BRIDGE, m), Err(NO_IRTE));
+
+            b.vtd.detach(who).unwrap();
+            b.vtd.flush_whole_domain(&*domain).unwrap();
+            b.vtd.retire_domain(domain);
+            assert!(look(BRIDGE, 0x5010).is_err() && look(card, 0x5010).is_err());
+        }
+        assert_eq!(b.gpu.unit(|u| u.done.len()), asked, "nothing for the other unit");
+    }
+
+    #[test]
+    fn a_firmware_region_of_a_card_behind_a_bridge() {
+        let _arena = test_support::arena_lock();
+        // The scope starts on the card's own bus.
+        let b = desktop(&[rmrr(0x7A10_0000, 0x7A10_0FFF, &[(1, 0, 5, &[1, 0])])]);
+        let region = || b.rest.unit(|u| u.dma(BRIDGE, 0x7A10_0040, true));
+        assert_eq!(region(), Ok(0x7A10_0040), "before any driver");
+        let who = test_support::requesters_of(DeviceId::new(u32::from(CARD)));
+        let mut domain = b.vtd.new_domain(who).unwrap();
+        b.vtd.attach(who, &mut *domain).unwrap();
+        assert_eq!(region(), Ok(0x7A10_0040), "the driver's domain has it");
+        b.vtd.detach(who).unwrap();
+        assert_eq!(region(), Ok(0x7A10_0040), "and it stays after the driver");
+    }
+
+    #[test]
+    fn a_unit_is_asked_about_its_own_devices_only() {
+        let _arena = test_support::arena_lock();
+        let b = desktop(&[]);
+        let asked = |unit: Handle| unit.unit(|u| u.done.len());
+        let before = asked(b.gpu);
+        let mut usb = attach(&b.vtd, USB);
+        map(&b.vtd, &mut *usb, 0x5000, 0x1234_5000, 0x1000, RW);
+        unmap(&b.vtd, &mut *usb, 0x5000, 0x1000);
+        let line = IrqId::new(MSI_IRQ_BASE + 20);
+        b.vtd.alloc_message(line, CpuId::new(1), dev(USB)).unwrap();
+        b.vtd.route_message(line, CpuId::new(2)).unwrap();
+        b.vtd.free_message(line).unwrap();
+        // The IO-APIC is behind the second unit too.
+        b.vtd.direct(4, 0x24, 1, true).unwrap();
+        leave(&b.vtd, USB, usb);
+        assert_eq!(asked(b.gpu), before, "nothing for the other unit");
+        let before = asked(b.rest);
+        leave(&b.vtd, GPU, attach(&b.vtd, GPU));
+        assert_eq!(asked(b.rest), before);
+    }
+
     #[test]
     fn eight_bit_destinations_if_one_unit_knows_no_others() {
         let _arena = test_support::arena_lock();
@@ -1296,13 +1458,13 @@ pub(crate) mod tests {
     fn a_unit_that_is_not_there_costs_only_its_devices() {
         let _arena = test_support::arena_lock();
         let b = board(Unit::new(u64::MAX, u64::MAX), Unit::new(DESKTOP_CAP, DESKTOP_ECAP), &[], true).unwrap();
-        assert!(!b.vtd.manages(dev(GPU)));
+        assert!(!b.vtd.manages(dev(GPU).device()));
         assert_eq!(b.vtd.new_domain(dev(GPU)).err(), Some(IommuError::NotBehind));
         assert_eq!(
             b.vtd.alloc_message(IrqId::new(MSI_IRQ_BASE), CpuId::new(0), dev(GPU)),
             Err(MsiError::Unsupported)
         );
-        assert!(b.vtd.manages(dev(USB)));
+        assert!(b.vtd.manages(dev(USB).device()));
         leave(&b.vtd, USB, attach(&b.vtd, USB));
         let nobody = board(Unit::new(u64::MAX, u64::MAX), Unit::new(u64::MAX, u64::MAX), &[], true);
         assert_eq!(nobody.err(), Some(VtdError::NotPresent));
@@ -1338,7 +1500,11 @@ pub(crate) mod tests {
         for _ in 0..1000 {
             assert_eq!(b.vtd.flush_domain_after_unmap(&*usb, at, page), Err(IommuError::NotFlushed));
         }
-        assert_eq!(b.vtd.free_message(IrqId::new(MSI_IRQ_BASE)), Err(MsiError::NotAllocated));
+        // Nothing new for it: there would be no way back.
+        assert_eq!(b.vtd.new_domain(dev(USB)).err(), Some(IommuError::NotFlushed));
+        let line = IrqId::new(MSI_IRQ_BASE);
+        assert_eq!(b.vtd.alloc_message(line, CpuId::new(1), dev(USB)), Err(MsiError::Unsupported));
+        assert_eq!(b.vtd.free_message(line), Err(MsiError::NotAllocated));
         // The other unit does not care.
         leave(&b.vtd, GPU, attach(&b.vtd, GPU));
         // It wakes up and answers what it was asked long ago.
@@ -1346,6 +1512,13 @@ pub(crate) mod tests {
         assert_eq!(b.rest.unit(|u| u.dma(USB, 0x5000, true)), Err(NO_WRITE));
         unmap(&b.vtd, &mut *usb, 0x6000, page);
         assert_eq!(b.rest.unit(|u| u.dma(USB, 0x6000, true)), Err(NO_WRITE));
+        // It falls silent over the entry of a line.
+        b.rest.unit(|u| u.deaf = true);
+        assert_eq!(b.vtd.alloc_message(line, CpuId::new(1), dev(USB)), Err(MsiError::NotConfirmed));
+        let next = IrqId::new(MSI_IRQ_BASE + 1);
+        assert_eq!(b.vtd.alloc_message(next, CpuId::new(1), dev(USB)), Err(MsiError::Unsupported));
+        b.rest.unit(|u| u.wake());
+        assert!(b.vtd.alloc_message(next, CpuId::new(1), dev(USB)).is_ok());
     }
 
     #[test]
@@ -1356,16 +1529,72 @@ pub(crate) mod tests {
             let _ = b.rest.unit(|u| u.dma(NIC, address << 12, false));
         }
         assert_eq!(b.rest.unit(|u| u.pending_faults()), (2, true), "two records and an overflow");
-        b.vtd.report_faults();
+        let text = faults::read(&b.vtd, true);
+        assert!(text.contains("vtd: 03:00.0 DMA read refused: addr=0x0"), "{text}");
+        assert!(text.contains("more faults than records"), "{text}");
         assert_eq!(b.rest.unit(|u| u.pending_faults()), (0, false));
         // The interrupted code holds the lock: no waiting.
         let _ = b.rest.unit(|u| u.interrupt(NIC, 0xFEE0_0000, 0x31));
         let state = b.vtd.state.lock();
-        b.vtd.report_faults();
+        assert_eq!(faults::read(&b.vtd, true), "");
         drop(state);
         assert_eq!(b.rest.unit(|u| u.pending_faults()).0, 1);
-        b.vtd.report_faults();
+        assert!(faults::read(&b.vtd, true).contains("interrupt refused"));
         assert_eq!(b.rest.unit(|u| u.pending_faults()).0, 0);
+    }
+
+    #[test]
+    fn a_refused_access_interrupts_once_until_the_next_look() {
+        let _arena = test_support::arena_lock();
+        // The CPU is named by 32 bits, or by 8.
+        for (x2apic, apic) in [(true, 0x1_2345), (false, 5)] {
+            let unit = || Unit::new(DESKTOP_CAP, DESKTOP_ECAP).with_old_errors();
+            let b = board(unit(), unit(), &[], x2apic).unwrap();
+            let told = |unit: Handle| unit.unit(|u| core::mem::take(&mut u.messages));
+            let fault = |page: u64| assert!(b.rest.unit(|u| u.dma(NIC, page << 12, true)).is_err());
+            b.vtd.route_faults(apic);
+            faults::read(&b.vtd, true);
+            assert_eq!((told(b.rest), told(b.gpu)), (vec![], vec![]), "the firmware's faults are read");
+            let ours = Interrupt { vector: FAULT_VECTOR, apic, level: false };
+            for round in 0..3 {
+                (0..5).for_each(fault);
+                assert_eq!(told(b.rest), [ours], "round {round}");
+                // The interrupt comes while its lock is taken, then again.
+                let state = b.vtd.state.lock();
+                b.vtd.silence();
+                faults::read(&b.vtd, false);
+                drop(state);
+                faults::read(&b.vtd, false);
+                (0..50).for_each(|page| {
+                    fault(page);
+                    faults::read(&b.vtd, false);
+                });
+                fault(7);
+                assert_eq!(told(b.rest), [], "a flood is silent");
+                assert!(faults::read(&b.vtd, true).contains("0x7000"));
+                assert_eq!(told(b.rest), [], "and read before the unit may interrupt again");
+            }
+            // One that comes between the reading and that moment.
+            b.vtd.silence();
+            fault(9);
+            b.rest.write32(regs::FECTL, 0);
+            assert_eq!(told(b.rest), [ours]);
+            assert_eq!(told(b.gpu), []);
+        }
+    }
+
+    #[test]
+    fn a_cpu_the_unit_cannot_name_gets_no_interrupt() {
+        let _arena = test_support::arena_lock();
+        for apic in [0xFF, 0x105] {
+            let unit = || Unit::new(DESKTOP_CAP, DESKTOP_ECAP);
+            let b = board(unit(), unit(), &[], false).unwrap();
+            b.vtd.route_faults(apic);
+            faults::read(&b.vtd, true);
+            assert!(b.rest.unit(|u| u.dma(NIC, 0x5000, true)).is_err());
+            assert_eq!(b.rest.unit(|u| u.messages.len()), 0);
+            assert!(faults::read(&b.vtd, true).contains("0x5000"), "the timer sees it");
+        }
     }
 
     #[test]

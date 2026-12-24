@@ -331,6 +331,9 @@ typedef struct nomad_resdesc {
 #define NOMAD_E_MSI_NOT_ALLOCATED   917 /* free/route по невыделенной линии */
 #define NOMAD_E_MSI_EXHAUSTED       918 /* домен MSI-линий исчерпан (пул) */
 #define NOMAD_E_MSI_INVALID_CPU     919 /* целевой CPU недопустим */
+/* DMA_ATTACH, MSI_ALLOC: another device behind the same PCI bridge, which
+   the IOMMU cannot tell from this one, has a domain or interrupts. */
+#define NOMAD_E_DMA_GROUP_BUSY      920
 
 /* ------------------------------------------------------------------ */
 /* Права, теги KOBJ, хендлы                                            */
@@ -786,8 +789,9 @@ static inline int64_t nomad_irq_unbind(nomad_cap_t irq,
     return nomad_syscall2(NOMAD_SYS_IRQ_UNBIND, irq, (uint64_t)kind);
 }
 
-/** `IRQ_ACK(irq, kind)` (право ACK; шаг 24): EOI от драйвера
- *  (level-triggered/MSI с обслуживанием вне handler'а). */
+/** `IRQ_ACK(irq, kind)` (право ACK): драйвер обслужил устройство,
+ *  уровневая линия открывается снова. EOI ядро сделало само; у MSI
+ *  открывать нечего, ответ — 0. */
 static inline int64_t nomad_irq_ack(nomad_cap_t irq,
                                      enum nomad_cap_kind kind)
 {
@@ -1074,7 +1078,7 @@ static inline int64_t nomad_dma_unmap(nomad_cap_t map)
  *  WRITE на устройстве): выделяет линию домена MSI + IRTE (SVT =
  *  ValidateSid по BDF); сообщение — драйверу для таблицы MSI-X
  *  устройства (запись создаётся замаскированной), кап линии — в
- *  таблицу вызывающего (привязка nomad_irq_bind, EOI nomad_irq_ack).
+ *  таблицу вызывающего (привязка nomad_irq_bind).
  *  cpu — логический номер ядра-цели (NOMAD_MSI_CPU_DEFAULT — на
  *  усмотрение ядра). rax = адрес, *aux = данные сообщения. */
 static inline int64_t nomad_msi_alloc(nomad_cap_t device,

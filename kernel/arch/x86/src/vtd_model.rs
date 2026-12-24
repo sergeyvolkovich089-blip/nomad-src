@@ -46,6 +46,15 @@ const IRES: u32 = 1 << 25;
 const IRTPS: u32 = 1 << 24;
 const LEVELS: u32 = TES | QIES | IRES;
 
+// Fault status: a fault is lost, one is recorded, the queue has stopped.
+const PFO: u32 = 1 << 0;
+const PPF: u32 = 1 << 1;
+const IQE: u32 = 1 << 4;
+const STATUS: u32 = 0x73;
+// Fault event control: held back, waiting.
+const IM: u32 = 1 << 31;
+const IP: u32 = 1 << 30;
+
 /// Fault reasons (table 24 of the specification).
 pub const NO_ROOT: u8 = 0x01;
 pub const NO_CONTEXT: u8 = 0x02;
@@ -81,6 +90,11 @@ pub struct Unit {
     iqt: u64,
     pmen: u32,
     fsts: u32,
+    fectl: u32,
+    /// FEDATA, FEADDR, FEUADDR.
+    event: [u32; 3],
+    /// Messages the unit itself has sent.
+    pub messages: Vec<Interrupt>,
     faults: [[u64; 2]; 2],
     contexts: BTreeMap<u16, [u64; 2]>,
     /// `(domain id, page)` → its leaf entry (0: known to be absent).
@@ -107,6 +121,9 @@ impl Unit {
             iqt: 0,
             pmen: 0,
             fsts: 0,
+            fectl: IM,
+            event: [0; 3],
+            messages: Vec::new(),
             faults: [[0; 2]; 2],
             contexts: BTreeMap::new(),
             pages: BTreeMap::new(),
@@ -130,6 +147,15 @@ impl Unit {
         self
     }
 
+    /// And did not look at its errors: a stopped queue, a lost fault, an
+    /// interrupt of its own.
+    pub fn with_old_errors(mut self) -> Self {
+        self.fsts = PFO | PPF | IQE;
+        self.faults[0] = [0x9000, 1 << 63 | 5 << 32 | 0x10];
+        (self.fectl, self.event) = (0, [0x99, 0xFEE0_0000, 0]);
+        self
+    }
+
     fn coherent(&self) -> bool {
         self.ecap & ECAP_C != 0
     }
@@ -143,6 +169,7 @@ impl Unit {
             0x00 => 0x10,
             0x1C => self.gsts,
             0x34 => self.fsts | self.first_fault() << 8,
+            0x38 => self.fectl,
             0x64 => self.pmen,
             0x80 => self.iqh as u32,
             0x88 => self.iqt as u32,
@@ -178,7 +205,20 @@ impl Unit {
     fn write32(&mut self, off: u64, v: u32) {
         match off {
             0x18 => self.command(v),
-            0x34 => self.fsts &= !(v & 0x71),
+            0x34 => {
+                self.fsts &= !(v & (PFO | IQE | 0x60));
+                self.settle();
+            }
+            0x38 => {
+                assert_eq!(v & !IM, 0, "FECTL: reserved bits");
+                self.fectl = self.fectl & !IM | v;
+                self.send();
+            }
+            0x3C | 0x40 | 0x44 => {
+                assert!(self.fectl & IM != 0, "the message changes while it may be sent");
+                assert!(off != 0x44 || self.ecap & ECAP_EIM != 0, "FEUADDR is reserved here");
+                self.event[(off - 0x3C) as usize / 4] = v;
+            }
             0x64 => self.pmen = v & 1 << 31 | v >> 31,
             0x88 => {
                 assert_eq!(v & 0xF, 0);
@@ -192,8 +232,9 @@ impl Unit {
                 let record = &mut self.faults[(off - 0x20C) as usize / 16];
                 record[1] &= !(u64::from(v) << 32 & 1 << 63);
                 if self.faults.iter().all(|f| f[1] >> 63 == 0) {
-                    self.fsts &= !2;
+                    self.fsts &= !PPF;
                 }
+                self.settle();
             }
             _ => panic!("no 32-bit register at {off:#x}"),
         }
@@ -231,14 +272,13 @@ impl Unit {
             return;
         }
         while self.iqh != self.iqt {
-            if self.deaf || self.fsts & 1 << 4 != 0 {
+            if self.deaf || self.fsts & IQE != 0 {
                 return;
             }
             let at = (self.iqa & !0xFFF) + self.iqh;
             let d = [self.word(at), self.word(at + 8)];
             if !self.execute(d) {
-                self.fsts |= 1 << 4;
-                return;
+                return self.condition(IQE);
             }
             self.done.push(d);
             self.iqh = (self.iqh + 16) % 4096;
@@ -448,10 +488,40 @@ impl Unit {
         match self.faults.iter_mut().find(|f| f[1] >> 63 == 0) {
             Some(free) => {
                 *free = [info, 1 << 63 | u64::from(read) << 62 | u64::from(reason) << 32 | u64::from(id)];
-                self.fsts |= 2;
+                self.condition(PPF);
             }
-            None => self.fsts |= 1,
+            None => self.condition(PFO),
         }
+    }
+
+    // ---------- Its own interrupt (section 7.3) ----------
+
+    /// Something to report: an interrupt, unless software has not dealt
+    /// with the last one yet.
+    fn condition(&mut self, status: u32) {
+        let before = self.fsts;
+        self.fsts |= status;
+        if before & STATUS == 0 {
+            self.fectl |= IP;
+            self.send();
+        }
+    }
+
+    /// Nothing is left to report.
+    fn settle(&mut self) {
+        if self.fsts & STATUS == 0 {
+            self.fectl &= !IP;
+        }
+    }
+
+    fn send(&mut self) {
+        if self.fectl & (IM | IP) != IP {
+            return;
+        }
+        self.fectl &= !IP;
+        let [data, address, upper] = self.event;
+        assert_eq!((address >> 20, address & 0xFFF, upper & 0xFF), (0xFEE, 0, 0));
+        self.messages.push(Interrupt { vector: data as u8, apic: address >> 12 & 0xFF | upper, level: false });
     }
 
     /// Fault records in use and the overflow bit.
@@ -466,10 +536,17 @@ pub struct IoApicModel {
     regs: [u32; 0x40],
 }
 
+/// A level interrupt of the line is on its way or being served.
+const REMOTE_IRR: u32 = 1 << 14;
+
 impl IoApicModel {
     pub fn new() -> Self {
+        Self::of_version(0x20)
+    }
+
+    pub fn of_version(version: u32) -> Self {
         let mut regs = [0; 0x40];
-        regs[1] = 23 << 16 | 0x20;
+        regs[1] = 23 << 16 | version;
         for line in 0..24 {
             // The firmware left the lines open.
             regs[0x10 + line * 2] = 0x30 + line as u32;
@@ -486,6 +563,20 @@ impl IoApicModel {
         (low & 1 << 16 == 0).then_some((address, data))
     }
 
+    /// The same for a line that is asserted: a level one does not send
+    /// again before it is told the end of the interrupt.
+    pub fn fire(&mut self, line: usize) -> Option<(u64, u32)> {
+        let message = self.raise(line)?;
+        let low = &mut self.regs[0x10 + line * 2];
+        if *low & REMOTE_IRR != 0 {
+            return None;
+        }
+        if *low & 1 << 15 != 0 {
+            *low |= REMOTE_IRR;
+        }
+        Some(message)
+    }
+
     pub fn entry(&self, line: usize) -> (u32, u32) {
         (self.regs[0x10 + line * 2], self.regs[0x11 + line * 2])
     }
@@ -493,6 +584,7 @@ impl IoApicModel {
 
 pub enum Device {
     Unit(Unit),
+    Amd(crate::amdvi_model::Unit),
     IoApic(IoApicModel),
 }
 
@@ -525,20 +617,28 @@ impl Handle {
     pub fn unit<R>(&self, f: impl FnOnce(&mut Unit) -> R) -> R {
         match &mut *lock(self.0) {
             Device::Unit(unit) => f(unit),
-            Device::IoApic(_) => panic!("an IO-APIC"),
+            _ => panic!("not a VT-d unit"),
+        }
+    }
+
+    pub fn amd<R>(&self, f: impl FnOnce(&mut crate::amdvi_model::Unit) -> R) -> R {
+        match &mut *lock(self.0) {
+            Device::Amd(unit) => f(unit),
+            _ => panic!("not an AMD-Vi unit"),
         }
     }
 
     pub fn ioapic<R>(&self, f: impl FnOnce(&mut IoApicModel) -> R) -> R {
         match &mut *lock(self.0) {
             Device::IoApic(ioapic) => f(ioapic),
-            Device::Unit(_) => panic!("a VT-d unit"),
+            _ => panic!("not an IO-APIC"),
         }
     }
 
     pub fn read32(&self, off: u64) -> u32 {
         match &mut *lock(self.0) {
             Device::Unit(unit) => unit.read32(off),
+            Device::Amd(unit) => unit.read64(off) as u32,
             Device::IoApic(io) if off == 0x10 => io.regs[io.selected as usize],
             Device::IoApic(_) => panic!("read at {off:#x}"),
         }
@@ -547,25 +647,57 @@ impl Handle {
     pub fn write32(&self, off: u64, v: u32) {
         match &mut *lock(self.0) {
             Device::Unit(unit) => unit.write32(off, v),
+            Device::Amd(unit) => unit.write32(off, v),
             Device::IoApic(io) => match off {
                 0x00 => io.selected = v,
-                0x10 => io.regs[io.selected as usize] = v,
+                0x10 => {
+                    let reg = &mut io.regs[io.selected as usize];
+                    // Remote IRR is the chip's; an edge line has none.
+                    let keep = if v & 1 << 15 != 0 { *reg & REMOTE_IRR } else { 0 };
+                    *reg = v & !REMOTE_IRR | if io.selected >= 0x10 && io.selected % 2 == 0 { keep } else { 0 };
+                }
+                // The EOI register.
+                0x40 if io.regs[1] & 0xFF >= 0x20 => {
+                    for line in io.regs[0x10..].iter_mut().step_by(2).filter(|l| **l & 0xFF == v) {
+                        *line &= !REMOTE_IRR;
+                    }
+                }
                 _ => panic!("write at {off:#x}"),
             },
         }
     }
 
     pub fn read64(&self, off: u64) -> u64 {
-        self.unit(|u| u.read64(off))
+        match &mut *lock(self.0) {
+            Device::Unit(unit) => unit.read64(off),
+            Device::Amd(unit) => unit.read64(off),
+            Device::IoApic(_) => panic!("read at {off:#x}"),
+        }
     }
 
     pub fn write64(&self, off: u64, v: u64) {
-        self.unit(|u| u.write64(off, v))
+        match &mut *lock(self.0) {
+            Device::Unit(unit) => unit.write64(off, v),
+            Device::Amd(unit) => unit.write64(off, v),
+            Device::IoApic(_) => panic!("write at {off:#x}"),
+        }
+    }
+}
+
+/// The driver stored a part of a device table entry: a unit that snoops
+/// may read it now.
+pub fn stored(p: *const u8) {
+    let phys = (p as usize).wrapping_sub(crate::state::hhdm().base()) as u64;
+    let slots: Vec<_> = lock(&BUS).values().copied().collect();
+    for slot in slots {
+        if let Device::Amd(unit) = &mut *lock(slot) {
+            unit.stored(phys);
+        }
     }
 }
 
 /// Memory as a snooping device sees it.
-fn cached64(phys: u64) -> u64 {
+pub fn cached64(phys: u64) -> u64 {
     // SAFETY: the arena; the driver writes it with volatile stores.
     unsafe { core::ptr::read_volatile(crate::state::hhdm().ptr(phys as usize) as *const u64) }
 }
@@ -574,4 +706,10 @@ fn cached64(phys: u64) -> u64 {
 fn store32(phys: u64, v: u32) {
     // SAFETY: the status word of the unit under test.
     unsafe { core::ptr::write_volatile(crate::state::hhdm().ptr(phys as usize) as *mut u32, v) }
+}
+
+/// The same for a quadword.
+pub fn store64(phys: u64, v: u64) {
+    // SAFETY: the arena: a status word or the event log.
+    unsafe { core::ptr::write_volatile(crate::state::hhdm().ptr(phys as usize) as *mut u64, v) }
 }

@@ -26,6 +26,7 @@ use system_types::traits::usercopy::UserCopy;
 use task_manager::notification::NotificationTable;
 
 use crate::abi;
+use system_types::requesters::Requesters;
 use crate::dma::{DmaBridge, DmaState, dma_code};
 use crate::dispatch::SyscallFlow;
 use crate::mock::{call, frame, setup, Ctx, MockArch};
@@ -330,10 +331,10 @@ impl DmaBridge for MsiBridge {
     }
     fn attach_new_domain(
         &self,
-        _dev: DeviceId,
+        _who: Requesters,
     ) -> Result<
         Box<dyn system_types::traits::iommu::IommuDomain + Send>,
-        system_types::traits::iommu::IommuError,
+        crate::dma::AttachFailed,
     > {
         unreachable!("MSI-тесты домены не поднимают")
     }
@@ -360,7 +361,7 @@ impl DmaBridge for MsiBridge {
     }
     fn detach(
         &self,
-        _dev: DeviceId,
+        _who: Requesters,
         _domain: &mut dyn system_types::traits::iommu::IommuDomain,
     ) -> Result<(), system_types::traits::iommu::IommuError> {
         unreachable!("MSI-тесты домены не поднимают")
@@ -370,13 +371,13 @@ impl DmaBridge for MsiBridge {
     }
     fn alloc_msi(
         &self,
-        dev: DeviceId,
+        who: Requesters,
         irq: IrqId,
         cpu: Option<CpuId>,
     ) -> Result<MsiMessage, system_types::traits::msix::MsiError> {
         self.calls.lock().push((
             "alloc",
-            dev.as_u32(),
+            who.device().as_u32(),
             cpu.map(|c| c.as_u32()).unwrap_or(u32::MAX),
         ));
         self.live.lock().push(irq);
@@ -407,9 +408,10 @@ impl DmaBridge for MsiBridge {
     }
 }
 
-/// Контроллер-мок GSI: журнал route-вызовов.
+/// Контроллер-мок GSI: журнал route-вызовов и снятий маски.
 struct MockIntc {
     routes: Arc<Mutex<Vec<(u32, u32)>>>,
+    opened: Arc<Mutex<Vec<u32>>>,
 }
 
 impl IrqController for MockIntc {
@@ -431,7 +433,8 @@ impl IrqController for MockIntc {
     fn mask(&self, _irq: IrqId) -> Result<(), IrqError> {
         Ok(())
     }
-    fn unmask(&self, _irq: IrqId) -> Result<(), IrqError> {
+    fn unmask(&self, irq: IrqId) -> Result<(), IrqError> {
+        self.opened.lock().push(irq.as_u32());
         Ok(())
     }
     fn pending(&self, _irq: IrqId) -> Result<bool, IrqError> {
@@ -447,6 +450,7 @@ struct MsiCtx {
     dma: DmaState,
     calls: Arc<Mutex<Vec<(&'static str, u32, u32)>>>,
     routes: Arc<Mutex<Vec<(u32, u32)>>>,
+    opened: Arc<Mutex<Vec<u32>>>,
     dev_handle: usize,
 }
 
@@ -479,6 +483,7 @@ fn msi_setup() -> MsiCtx {
         dma,
         calls,
         routes,
+        opened: Arc::default(),
         dev_handle,
     }
 }
@@ -488,6 +493,7 @@ impl MsiCtx {
     fn call(&self, number: usize, args: [usize; 6]) -> usize {
         let intc = MockIntc {
             routes: self.routes.clone(),
+            opened: self.opened.clone(),
         };
         let sc = self
             .env
@@ -718,6 +724,22 @@ fn irq_affinity_routes_msi_and_gsi() {
         Some(code::CAP_NOT_FOUND),
         "аффинность погашенной линии — кап снят"
     );
+}
+
+/// The kernel as it boots has the IO-APIC and nothing else to connect
+/// (2026-12-24: a second seam, never connected, refused every ack, and a
+/// level line fired once in its life).
+#[test]
+fn an_ack_opens_the_line_and_leaves_a_message_alone() {
+    let c = msi_setup();
+    let line = msi_seed_irq(&c, IrqId::new(9));
+    for _ in 0..2 {
+        assert_eq!(c.call(abi::SYS_IRQ_ACK, [line, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    }
+    assert_eq!(*c.opened.lock(), [9, 9]);
+    let (_, _, message) = c.alloc(abi::MSI_CPU_DEFAULT);
+    assert_eq!(c.call(abi::SYS_IRQ_ACK, [message, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    assert_eq!(*c.opened.lock(), [9, 9]);
 }
 
 #[test]
