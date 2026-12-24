@@ -1266,6 +1266,28 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
     }
 }
 
+/// The current task leaves this CPU to the idle loop and lives on: its
+/// user frame in `ctx` is full (`frame_tag == 1`). A real switch, so that
+/// it comes back through `resume_stub` with that frame and its vector
+/// registers. A task stopped on a fault used to leave as a dead one does,
+/// and came back by the route of its LAST start: a new thread from its
+/// trampoline with zeroed registers, one woken in IPC by repeating a
+/// syscall it had not made (2026-12-24).
+///
+/// # Safety
+/// `ctx` is the current task's context on this CPU, on its own kernel
+/// stack, interrupts off.
+pub unsafe fn idle_from_frame(ctx: *mut Context, cpu: CpuId) -> ! {
+    // SAFETY: the caller's contract; the order of `dispatch_until_switch`.
+    unsafe {
+        arch_x86::fpu::switch_out(&mut *ctx);
+        syscall::clear_current();
+        set_current_task(None);
+        switch_to_idle(ctx, cpu);
+    }
+    unreachable!("a full frame resumes in resume_stub")
+}
+
 /// Уйти со стека задачи, которой больше не будет, на idle-стек.
 ///
 /// Вызывается со стека жертвы: после `mark_dying` (фолт — запись
@@ -1273,8 +1295,8 @@ unsafe fn idle_loop_inner(cpu: CpuId) -> ! {
 /// Поэтому не `switch_to`: он сохранил бы регистры в `ctx`
 /// освобождённой записи, а её место мог занять другой CPU новой
 /// задачей — та получала чужой `kernel_rsp` и падала при первом же
-/// запуске (тройной фолт, 2026-12-14). Третий случай — фолт с
-/// `fault_bind`: запись остаётся ждать решения супервизора.
+/// запуске (тройной фолт, 2026-12-14). Задача, которая ещё вернётся,
+/// уходит через [`idle_from_frame`].
 ///
 /// # Safety
 /// Стек задачи и idle-стек этого CPU валидны, прерывания выключены.
@@ -1282,7 +1304,7 @@ pub unsafe fn idle_from_dead() -> ! {
     // SAFETY: стек принадлежит этому CPU, а idle_entry не возвращается.
     unsafe {
         // Idle-цикл начинается с вершины выделенного стека. Запись
-        // остановленной фолтом задачи жива — отпустить её (`on_cpu`);
+        // после `mark_dying` ещё жива — отпустить её (`on_cpu`);
         // после `kill_task` слот CURRENT уже пуст.
         core::arch::asm!(
             "mov rsp, {rsp}",
@@ -1508,14 +1530,8 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame, came: i64) {
         // Condemned between put_prev and the pick, and nobody else waits:
         // the killer waits for this stack. Returning to the user, the task
         // would run on while its record is READY.
-        // SAFETY: ctx and the idle context are this CPU's, IF=0; the
-        // order is that of `dispatch_until_switch`.
-        unsafe {
-            arch_x86::fpu::switch_out(&mut *ctx);
-            syscall::clear_current();
-            set_current_task(None);
-            switch_to_idle(ctx, cpu);
-        }
+        // SAFETY: ctx is the current task's with its full frame, IF=0.
+        unsafe { idle_from_frame(ctx, cpu) };
     }
     unreachable!("п.9: свитч вытеснения не возвращается")
 }

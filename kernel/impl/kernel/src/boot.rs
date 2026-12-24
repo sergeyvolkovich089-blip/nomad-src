@@ -1845,17 +1845,11 @@ fn on_user_fault(vector: u32, errcode: u64, rip: u64, cr2: u64, frame: &arch_x86
                 &mut queue_of(cpu).lock(),
             );
         }
-        // Its XMM/AVX registers are still in this CPU (the kernel does not
-        // touch them), and nobody saves them for it later: the idle loop
-        // starts with no current task. A resumed task must not find what it
-        // had at some earlier switch. No CPU runs it before `on_cpu` drops.
-        // SAFETY: the current task's context, on its own kernel stack.
-        unsafe { arch_x86::fpu::switch_out(&mut *arch_x86::syscall::current_ctx()) };
         // Остановленная задача не в очередях: idle-цикл выберет
-        // следующую; TASK_RESUME вернёт её в планировщик.
-        // SAFETY: стек задачи валиден (fault-кадр на нём); idle —
-        // вечный контекст CPU. Не возвращается.
-        unsafe { crate::dispatcher::idle_from_dead() }
+        // следующую; TASK_RESUME вернёт её в планировщик с этим кадром.
+        // SAFETY: ctx — кадр текущей задачи, полный (выше), мы на её
+        // ядерном стеке, IF=0.
+        unsafe { crate::dispatcher::idle_from_frame(arch_x86::syscall::current_ctx(), cpu) }
     }
     say_args(format_args!(
         "core: user fault v={vector} e={errcode:#x} rip={rip:#x} — kill task"
