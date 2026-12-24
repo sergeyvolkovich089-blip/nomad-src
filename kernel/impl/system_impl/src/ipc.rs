@@ -466,19 +466,16 @@ impl<'a, A: Arch> Syscall<'a, A> {
         } else {
             // Перенос: ссылка покидает таблицу отправителя, счётчик
             // владельческой записи не меняется; обязан нести TRANSFER.
-            let reference = self
-                .procs
-                .with_process(ctx.proc, |p| p.take_ref_pending_raw(object_type, index))
+            self.procs
+                .with_process(ctx.proc, |p| {
+                    let (rights, _, _) = p.ref_cap_raw(object_type, index).ok_or(CapError::NotFound)?;
+                    if !rights.contains(Rights::TRANSFER) {
+                        return Err(CapError::RightsMismatch);
+                    }
+                    p.take_ref_pending_raw(object_type, index).ok_or(CapError::NotFound)
+                })
                 .map_err(SysError::Process)?
-                .ok_or(SysError::Cap(CapError::NotFound))?;
-            if !reference.rights().contains(Rights::TRANSFER) {
-                // Вернуть на место (тот же индекс, хендл жив) и отказ.
-                let _ = self.procs.with_process(ctx.proc, |p| {
-                    p.restore_ref_raw(object_type, index, reference)
-                });
-                return Err(SysError::Cap(CapError::RightsMismatch));
-            }
-            reference
+                .map_err(SysError::Cap)?
         };
         // Слот сообщения: заняты все (отправитель просит больше
         // IPC_MAX_MSG_CAPS в одном слове) — откат изъятия и отказ.
@@ -520,11 +517,19 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 index,
                 reference,
             }) => {
-                self.procs
-                    .with_process(ctx.proc, |p| {
-                        p.restore_ref_raw(object_type, index, reference)
-                    })
-                    .map_err(SysError::Process)??;
+                let back = self.readmit_ref(object_type, reference.object_id(), || {
+                    self.procs
+                        .with_process(ctx.proc, |p| p.restore_ref_raw(object_type, index, reference))
+                });
+                match back {
+                    Some(restored) => restored.map_err(SysError::Process)??,
+                    // Revoked meanwhile: the sender's handle dies too.
+                    None => {
+                        let _ = self
+                            .procs
+                            .with_process(ctx.proc, |p| p.finish_ref_pending_raw(object_type, index));
+                    }
+                }
             }
             Some(CapUndo::Copied { object_type, object_id }) => {
                 self.procs.decrement_source_raw(object_type, object_id);
@@ -576,55 +581,71 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let usercopy = self.usercopy.ok_or(SysError::Unavailable)?;
         // PLAN 5.4: буфер в резерве — закоммитить ДО лока ячейки.
         self.commit_user(ctx.proc, cap_buf, (n + 1) * 8, true);
-        // Вставка капов + запись буфера — под ОДНИМ локом ячейки
-        // приёмника; any-откат возвращает капы в сообщение.
-        let inserted: Result<Vec<usize>, SysError> = self.procs.with_process(ctx.proc, |p| {
-            let slice = UserSlice::<UserWrite>::validate(p.vm(), cap_buf, (n + 1) * 8)
-                .map_err(SysError::Map)?;
-            let mut handles = Vec::with_capacity(n);
-            let mut taken: Vec<(usize, usize)> = Vec::with_capacity(n);
-            for slot in msg.caps.iter_mut() {
-                let Some((object_type, reference)) = slot.take() else {
-                    continue;
-                };
-                match p.insert_ref_raw(object_type, reference) {
-                    Ok(index) => {
-                        handles.push(system_types::capability::encode_object_id(
-                            object_type, index,
-                        ));
-                        taken.push((object_type, index));
-                    }
-                    Err(_) => {
-                        // Квота таблицы refs исчерпана — откат вставки.
-                        for (t, i) in taken.drain(..) {
-                            if let Some(r) = p.take_ref_raw(t, i) {
-                                let _ = msg.push_cap(t, r);
-                            }
-                        }
-                        return Err(SysError::Cap(CapError::Limit));
-                    }
-                }
-            }
-            let mut bytes = Vec::with_capacity((n + 1) * 8);
-            bytes.extend_from_slice(&(handles.len() as u64).to_le_bytes());
-            for h in &handles {
-                bytes.extend_from_slice(&(*h as u64).to_le_bytes());
-            }
-            if let Err(e) = slice.copy_out(usercopy, &bytes) {
-                // Копия в юзера не удалась: откат вставки (выше — симметрия).
-                for (t, i) in taken {
-                    if let Some(r) = p.take_ref_raw(t, i) {
-                        let _ = msg.push_cap(t, r);
-                    }
-                }
-                return Err(SysError::Map(e));
-            }
-            Ok(handles)
-        })?;
-        match inserted {
-            Ok(_handles) => Ok(HandlerOutcome::ValueWithAux(msg.value, msg.badge)),
+        let delivered = self.insert_msg_caps(ctx, &mut msg, cap_buf, usercopy);
+        match delivered {
+            Ok(()) => Ok(HandlerOutcome::ValueWithAux(msg.value, msg.badge)),
             Err(_e) => self.push_back_msg(ctx, object_id, &mut msg, IpcError::CapOverflow),
         }
+    }
+
+    /// The message's references into the receiver's table, their count and
+    /// handles into its buffer. An error puts the ones already inserted
+    /// back into the message.
+    fn insert_msg_caps(
+        &self,
+        ctx: &SyscallCtx<'a>,
+        msg: &mut Message,
+        cap_buf: usize,
+        usercopy: &dyn system_types::traits::usercopy::UserCopy,
+    ) -> Result<(), SysError> {
+        let mut taken: Vec<(usize, usize)> = Vec::with_capacity(msg.cap_count());
+        let mut result = Ok(());
+        for slot in msg.caps.iter_mut() {
+            let Some((object_type, reference)) = *slot else { continue };
+            let inserted = self.readmit_ref(object_type, reference.object_id(), || {
+                self.procs.with_process(ctx.proc, |p| p.insert_ref_raw(object_type, reference))
+            });
+            match inserted {
+                // Revoked on the way: it does not arrive.
+                None => *slot = None,
+                Some(Ok(Ok(index))) => {
+                    *slot = None;
+                    taken.push((object_type, index));
+                }
+                // The table's quota is used up.
+                Some(Ok(Err(e))) => {
+                    result = Err(SysError::Cap(e));
+                    break;
+                }
+                Some(Err(e)) => {
+                    result = Err(SysError::Process(e));
+                    break;
+                }
+            }
+        }
+        let result = result.and_then(|()| {
+            let len = (taken.len() + 1) * 8;
+            let mut bytes = Vec::with_capacity(len);
+            bytes.extend_from_slice(&(taken.len() as u64).to_le_bytes());
+            for &(object_type, index) in &taken {
+                let handle = system_types::capability::encode_object_id(object_type, index);
+                bytes.extend_from_slice(&(handle as u64).to_le_bytes());
+            }
+            self.procs.with_process(ctx.proc, |p| {
+                UserSlice::<UserWrite>::validate(p.vm(), cap_buf, len)?.copy_out(usercopy, &bytes)
+            })?
+            .map_err(SysError::Map)
+        });
+        if result.is_err() {
+            for (object_type, index) in taken {
+                if let Ok(Some(reference)) =
+                    self.procs.with_process(ctx.proc, |p| p.take_ref_raw(object_type, index))
+                {
+                    let _ = msg.push_cap(object_type, reference);
+                }
+            }
+        }
+        result
     }
 
     /// Вернуть вынутое сообщение в кольцо (отказ приёмника: нет буфера /

@@ -92,6 +92,8 @@ mod tests_step25;
 mod tests_mem_audit;
 #[cfg(test)]
 mod tests_audit_caps;
+#[cfg(test)]
+mod tests_smp;
 
 #[cfg(test)]
 mod test_alloc_hooks;

@@ -1374,14 +1374,6 @@ impl<A: Arch> Process<A> {
         self.refs.take(id)
     }
 
-    pub fn take_reference_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) -> Option<CapabilityReference> {
-        self.refs.take_pending_raw(O::OBJID, id.index())
-    }
-
-    pub fn finish_reference_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) {
-        self.refs.finish_pending_raw(O::OBJID, id.index());
-    }
-
     /// For a release/revoke which can fail after the process lock is dropped.
     pub fn take_owned_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) -> Option<CapabilityData> {
         self.owned.take_pending_raw(O::OBJID, id.index())

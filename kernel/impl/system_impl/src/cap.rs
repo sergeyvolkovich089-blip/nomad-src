@@ -74,6 +74,9 @@ use crate::syserr::SysError;
 ///   destroy and the owner's death ("take owner → sweep refs/sites");
 /// * any object: cross-process mint / `CAP_MINT_INTO` ("increment the
 ///   source → insert") against revoke's "take owner → remove refs";
+/// * any object: a reference coming back into a table — from a message or
+///   a refused send (`readmit_ref`) — and one leaving it for good
+///   (`CAP_DESTROY`) against the same sweep;
 /// * address space: "map → record" against "unmap → forget",
 ///   `MEM_PROTECT` and the kill path's `forget_space`.
 ///
@@ -818,39 +821,39 @@ impl<'a, A: Arch> Syscall<'a, A> {
         O: KernelObjectIndex,
     {
         let id = CapId::<O>::new(cap_handle_index(handle));
-        // Шаг 1: изъять ссылку. `take_reference` счётчик НЕ трогает —
-        // decrement_source ниже снимет его с владельческой записи.
-        let taken = self
+        let object_id = self
             .procs
-            .with_process(ctx.proc, |p| {
-                p.take_reference_pending::<O>(id).map(|r| (id.index(), r))
-            })?;
-        let Some((index, reference)) = taken else {
-            return Err(SysError::Cap(CapError::NotFound));
+            .with_process_ref(ctx.proc, |p| p.ref_cap::<O>(id).map(|r| r.object_id()))?
+            .ok_or(SysError::Cap(CapError::NotFound))?;
+        // Both halves under the object's lock: a revoke finds the reference
+        // in the table or not at all. No owner's record left to count down
+        // means the owner just died and its sweep is still to come.
+        let left = {
+            let _object = OBJECT_LOCKS.lock(object_id);
+            self.procs
+                .with_process(ctx.proc, |p| p.take_reference::<O>(id))?
+                .ok_or(SysError::Cap(CapError::NotFound))?;
+            self.procs.release_source::<O>(object_id)
         };
-        // Шаг 2: глобальный декремент — та половина, которую
-        // `remove_referenced_capability` сделать не может.
-        if let Some(left) = self.procs.release_source::<O>(reference.object_id()) {
-            let _ = self.procs.with_process(ctx.proc, |p| p.finish_reference_pending(id));
-            if left == 1 {
-                crate::retire::close_if_orphaned(
-                    self.reg,
-                    self.nt,
-                    self.channels,
-                    reference.object_id(),
-                    ctx.cpu,
-                    queue,
-                );
-            }
-            return Ok(0);
+        if left == Some(1) {
+            crate::retire::close_if_orphaned(self.reg, self.nt, self.channels, object_id, ctx.cpu, queue);
         }
-        // Шаг 3: откат. Провал декремента означает нарушение инварианта ядра
-        // (у каждой живой ссылки есть владельческая запись), но паниковать на
-        // сисколле нельзя: возвращаем ссылку на место и честно сообщаем.
-        let _ = self
-            .procs
-            .with_process(ctx.proc, |p| p.restore_reference::<O>(index, reference));
-        Err(SysError::Cap(CapError::NotFound))
+        Ok(0)
+    }
+
+    /// Puts a reference that was out of every table (carried by a message,
+    /// or by a send that was refused) into one: `insert`, under the object's
+    /// lock and with the owner's record alive. A revoke sweeps the tables
+    /// under the same lock and does not see what is out of them. `None` —
+    /// the owner is gone, and the reference with it.
+    pub(crate) fn readmit_ref<R>(
+        &self,
+        object_type: usize,
+        object_id: usize,
+        insert: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let _object = OBJECT_LOCKS.lock(object_id);
+        self.procs.owned_record_alive(object_type, object_id).then(insert)
     }
 
     fn destroy_owned_typed<O>(
@@ -1595,8 +1598,10 @@ mod tests {
         assert_eq!(ref_count_frame(&c, other, owner), before - 1);
     }
 
+    /// The owner's process has left the table and its sweep is still to
+    /// come: the holder's close succeeds and the handle is gone.
     #[test]
-    fn destroy_ref_rolls_back_when_owner_missing() {
+    fn destroy_ref_of_a_dead_owner_closes_the_handle() {
         let c = setup();
         let orphan = c
             .env
@@ -1607,14 +1612,10 @@ mod tests {
                     .handle()
             })
             .unwrap();
+        assert_eq!(ok(&c, abi::SYS_CAP_DESTROY, [orphan, 0, 0, 0, 0, 0]), 0);
         assert_eq!(
-            err(&c, abi::SYS_CAP_DESTROY, [orphan, 0, 0, 0, 0, 0]),
+            err(&c, abi::SYS_CAP_RIGHTS, [orphan, abi::CAP_KIND_REF, 0, 0, 0, 0]),
             code::CAP_NOT_FOUND
-        );
-        // откат вернул ссылку на место — хендл вызывающего остался жив
-        assert_eq!(
-            ok(&c, abi::SYS_CAP_RIGHTS, [orphan, abi::CAP_KIND_REF, 0, 0, 0, 0]),
-            Rights::MAP.bits() as usize
         );
     }
 
