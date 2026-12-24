@@ -212,48 +212,64 @@ pub mod kill_flow {
     pub const QUEUE_LIMIT: usize = 64;
 
     #[derive(Clone, Copy)]
-    struct Pending {
-        tid: TaskId,
-        word: usize,
-        in_flight: bool,
+    enum Slot {
+        Free,
+        /// Held by a [`Reserved`], or by the CPU that carries the kill out.
+        Taken,
+        Armed { tid: TaskId, word: usize },
     }
 
     struct KillQueue {
-        slots: Mutex<[Option<Pending>; QUEUE_LIMIT]>,
+        slots: Mutex<[Slot; QUEUE_LIMIT]>,
+    }
+
+    /// A place in the queue: [`Self::arm`]ed with a victim, or given back.
+    pub struct Reserved<'a> {
+        queue: &'a KillQueue,
+        index: usize,
+        leaves: Slot,
+    }
+
+    impl Reserved<'_> {
+        pub fn arm(mut self, tid: TaskId, word: usize) {
+            self.leaves = Slot::Armed { tid, word };
+        }
+    }
+
+    impl Drop for Reserved<'_> {
+        fn drop(&mut self) {
+            self.queue.slots.lock()[self.index] = self.leaves;
+        }
     }
 
     impl KillQueue {
         const fn new() -> Self {
-            Self { slots: Mutex::new([None; QUEUE_LIMIT]) }
+            Self { slots: Mutex::new([Slot::Free; QUEUE_LIMIT]) }
         }
 
-        fn request(&self, tid: TaskId, word: usize) -> bool {
+        fn reserve(&self) -> Option<Reserved<'_>> {
             let mut slots = self.slots.lock();
-            let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else { return false };
-            *slot = Some(Pending { tid, word, in_flight: false });
-            true
+            let index = slots.iter().position(|s| matches!(s, Slot::Free))?;
+            slots[index] = Slot::Taken;
+            Some(Reserved { queue: self, index, leaves: Slot::Free })
         }
 
         /// At most one attempt per slot per pass. Other CPUs may claim
-        /// other slots; the in-flight slot remains occupied until the
-        /// executor either finishes or requeues it. No allocation, no
-        /// queue lock held across the kill (which may wake other CPUs).
+        /// other slots; the slot stays taken until the executor either
+        /// finishes or requeues it. No allocation, no queue lock held
+        /// across the kill (which may wake other CPUs).
         fn drain(&self, mut execute: impl FnMut(TaskId, usize) -> bool) -> bool {
             let mut retry = false;
             for index in 0..QUEUE_LIMIT {
-                let pending = {
+                let (tid, word) = {
                     let mut slots = self.slots.lock();
-                    let Some(p) = slots[index].as_mut() else { continue };
-                    if p.in_flight { continue; }
-                    p.in_flight = true;
-                    *p
+                    let Slot::Armed { tid, word } = slots[index] else { continue };
+                    slots[index] = Slot::Taken;
+                    (tid, word)
                 };
-                let done = execute(pending.tid, pending.word);
-                let mut slots = self.slots.lock();
-                if done {
-                    slots[index] = None;
-                } else {
-                    slots[index] = Some(Pending { in_flight: false, ..pending });
+                let mut place = Reserved { queue: self, index, leaves: Slot::Free };
+                if !execute(tid, word) {
+                    place.leaves = Slot::Armed { tid, word };
                     retry = true;
                 }
             }
@@ -263,8 +279,8 @@ pub mod kill_flow {
 
     static PENDING: KillQueue = KillQueue::new();
 
-    pub fn request(tid: TaskId, death_word: usize) -> bool {
-        PENDING.request(tid, death_word)
+    pub fn reserve() -> Option<Reserved<'static>> {
+        PENDING.reserve()
     }
 
     /// True iff an attempted victim still needs a retry.
@@ -293,14 +309,14 @@ pub mod kill_flow {
             let ids: alloc::vec::Vec<_> = (0..=QUEUE_LIMIT).map(|_| tasks.insert(())).collect();
             let queue = KillQueue::new();
             for &tid in &ids[..QUEUE_LIMIT] {
-                assert!(queue.request(tid, 7));
+                queue.reserve().unwrap().arm(tid, 7);
             }
             let mut n = 0;
             assert!(queue.drain(|_, word| {
                 assert_eq!(word, 7);
                 // Another producer cannot steal the temporarily
                 // detached victim's slot, even with a full queue.
-                assert!(!queue.request(ids[QUEUE_LIMIT], 8));
+                assert!(queue.reserve().is_none());
                 n += 1;
                 false
             }));
@@ -308,7 +324,7 @@ pub mod kill_flow {
             let mut seen = alloc::vec::Vec::new();
             assert!(!queue.drain(|tid, _| { seen.push(tid); true }));
             assert_eq!(seen, ids[..QUEUE_LIMIT]);
-            assert!(queue.request(ids[QUEUE_LIMIT], 8));
+            assert!(queue.reserve().is_some());
         }
 
         #[test]
@@ -317,8 +333,8 @@ pub mod kill_flow {
             let a = tasks.insert(());
             let b = tasks.insert(());
             let queue = KillQueue::new();
-            assert!(queue.request(a, 1));
-            assert!(queue.request(b, 2));
+            queue.reserve().unwrap().arm(a, 1);
+            queue.reserve().unwrap().arm(b, 2);
             assert!(!queue.drain(|tid, _| {
                 assert_eq!(tid, a);
                 assert!(!queue.drain(|other, _| {

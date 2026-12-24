@@ -215,7 +215,7 @@ fn ref_alive(c: &Ctx, handle: usize) -> bool {
 // вытесняют приговоры друг друга (окно между kill и take_all). Лок
 // ниже сериализует все тесты, которые читают очередь, — их немного,
 // пул тестов параллельности не замечает.
-static KILL_QUEUE_LOCK: ksync::Mutex<()> = ksync::Mutex::new(());
+pub(crate) static KILL_QUEUE_LOCK: ksync::Mutex<()> = ksync::Mutex::new(());
 
 #[test]
 fn task_kill_marks_and_queues_non_running_victim() {

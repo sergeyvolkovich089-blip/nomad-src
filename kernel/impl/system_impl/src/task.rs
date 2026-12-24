@@ -274,11 +274,14 @@ impl<'a, A: Arch> Syscall<'a, A> {
             }
         };
         // Контекст: запись реестра (Init, home = ядро вызывателя —
-        // стартовать обязан тот же CPU; см. task_start). user_stack = 0:
-        // регистров ещё нет, TASK_START их потребует (TASK_NO_REGS).
+        // стартовать обязан тот же CPU; см. task_start) с готовым кадром.
+        // user_stack = 0: регистров ещё нет, TASK_START их потребует
+        // (TASK_NO_REGS). A group kill must not find it before its process
+        // counts it: the teardown would take off a task nobody put on.
         let mut task = Task::new(owner);
         task.kernel_stack = VirtualAddress::new(res.kstack_top);
-        let tid = match self.reg.spawn(ctx.cpu, task, prio) {
+        glue.setup_context_frame(&mut task.ctx, &res);
+        let tid = match self.reg.spawn_hidden(ctx.cpu, task, prio) {
             Ok(tid) => tid,
             Err(e) => {
                 glue.free_context_resources(&res);
@@ -286,24 +289,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 return Err(SysError::Registry(e));
             }
         };
-        // Кадр контекста — в запись реестра (Init-фаза: контекст ещё
-        // никто не исполняет, первый dispatch увидит готовый кадр —
-        // с нулевым входом юзера, пока TASK_CTX_REGS не привезёт
-        // регистры). Отказ невозможен по построению (запись только что
-        // встала и никому, кроме нас, не видна), но откат — честный.
-        if let Err(e) = self
-            .reg
-            .update_task(tid, |rec| {
-                glue.setup_context_frame(&mut rec.task.ctx, &res);
-            })
-            .map_err(SysError::Registry)
-        {
-            glue.free_context_resources(&res);
-            let _ = self.reg.exit(ctx.cpu, tid);
-            refund();
-            return Err(e);
-        }
-        // Attach and publish the context together. If the last AS cap
+        // Attach the context and hand out its cap together. If the last AS cap
         // was revoked before this point, the owner slot is already gone.
         // An insertion failure leaves the owner's task count unchanged.
         let object = CapabilityData::new(pack_task_id(tid));
@@ -321,7 +307,17 @@ impl<'a, A: Arch> Syscall<'a, A> {
             })
         };
         match attached {
-            Ok(Ok(id)) => Ok(id.handle()),
+            Ok(Ok(id)) => {
+                self.reg.reveal(tid);
+                // A group kill that came by while the task was hidden has
+                // marked its creator: the task goes the same way.
+                let mut condemned = false;
+                let _ = self.reg.update_task(ctx.task, |rec| condemned = rec.task.kill_pending);
+                if condemned {
+                    let _ = self.mark_kill(tid, TASK_DEATH_KILL);
+                }
+                Ok(id.handle())
+            }
             result => {
                 let _ = self.reg.exit(ctx.cpu, tid);
                 glue.free_context_resources(&res);
@@ -502,37 +498,33 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// безопасной точки (выход из сисколла / решение таймера): её кадр и
     /// стек принадлежат её ядру. Повторный приговор идемпотентен
     /// (слово смерти обновляется, вторая запись в очередь не встаёт).
-    pub(crate) fn mark_kill(&self, tid: TaskId, death_word: usize) -> Result<usize, SysError> {
-        let mut already = false;
-        let mut running = false;
+    pub(crate) fn mark_kill(&self, tid: TaskId, death_word: usize) -> Result<bool, SysError> {
+        // The place in the queue comes first: once the mark is there the
+        // scheduler drops the task, and a second killer takes the mark for
+        // a promise. Neither can be taken back.
+        let slot = crate::kill_flow::reserve();
+        let mut verdict = Ok(false);
+        let mut queued = false;
         self.reg
             .update_task(tid, |rec| {
-                if rec.task.kill_pending {
-                    already = true;
-                } else {
+                // Running-жертву убьёт её собственное ядро (safe-point).
+                let running = matches!(rec.task.state, TaskState::Running);
+                if !rec.task.kill_pending {
+                    if !running && slot.is_none() {
+                        verdict = Err(SysError::QueueExhausted);
+                        return;
+                    }
                     rec.task.kill_pending = true;
+                    verdict = Ok(true);
+                    queued = !running;
                 }
                 rec.task.death_word = death_word;
-                running = matches!(rec.task.state, TaskState::Running);
             })
             .map_err(SysError::Registry)?;
-        if already || running {
-            // Running-жертву убьёт её собственное ядро (safe-point); уже
-            // приговорённая — идемпотентный успех.
-            return Ok(0);
+        if queued && let Some(slot) = slot {
+            slot.arm(tid, death_word);
         }
-        if !crate::kill_flow::request(tid, death_word) {
-            // Переполнение kill-очереди — откат флага: без него жертва
-            // зависла бы «приговорённой» без казни (start/resume отклонены,
-            // очередь не стоит).
-            let _ = self.reg.update_task(tid, |rec| {
-                if rec.task.kill_pending {
-                    rec.task.kill_pending = false;
-                }
-            });
-            return Err(SysError::QueueExhausted);
-        }
-        Ok(0)
+        verdict
     }
 
     /// `TASK_INTERRUPT(task, task_kind)` — право `SCHED`; подробности —
@@ -671,7 +663,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
         let object_id = self.resolve_cap_object::<TaskKObj>(ctx, args[0], kind, Rights::SCHED)?;
         let tid = unpack_task_id(object_id).ok_or(SysError::BadCapHandle(args[0]))?;
-        self.mark_kill(tid, TASK_DEATH_KILL)
+        self.mark_kill(tid, TASK_DEATH_KILL).map(|_| 0)
     }
 
     /// `TASK_EXIT_BIND(task, task_kind, target, target_kind, badge)` —
@@ -836,7 +828,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         if action == RESUME_KILL {
             // Тот же путь, что TASK_KILL (Faulted-запись не исполняется —
             // приговор уйдёт в kill-очередь).
-            return self.mark_kill(tid, TASK_DEATH_KILL);
+            return self.mark_kill(tid, TASK_DEATH_KILL).map(|_| 0);
         }
         // CONTINUE / SET_RIP: Faulted → Ready под локом реестра (кадр
         // полный — фолт-хук сохранил его в запись).

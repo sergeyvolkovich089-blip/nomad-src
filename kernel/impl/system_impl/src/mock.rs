@@ -812,7 +812,12 @@ pub(crate) fn setup() -> Ctx {
 
 /// То же, но с заданным пределом очередей ожидания.
 pub(crate) fn setup_with(max_queues: usize) -> Ctx {
-    let env = TestEnv::new(8, 8, max_queues, 4);
+    setup_sized(8, max_queues)
+}
+
+/// The limits on tasks and wait queues given.
+pub(crate) fn setup_sized(max_tasks: usize, max_queues: usize) -> Ctx {
+    let env = TestEnv::new(8, max_tasks, max_queues, 4);
     let (vm, state) = MockVm::new(0);
     // Вызывающий — ЧЛЕН корневой группы (как init в проде): все его
     // MEM/CHANNELS-заряды идут через root и видны в QUERY-тестах.

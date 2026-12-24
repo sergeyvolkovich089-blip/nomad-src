@@ -257,21 +257,32 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // проверяет под локом заново. Переполнение kill-очереди
         // останавливает обход — диспетчер разбирает накопленное сразу
         // после возврата, повторный вызов добивает остальных.
+        //
+        // A thread of the group makes others while it is being walked, and
+        // they may land behind the walk. A condemned one makes none that
+        // outlive it (`task_ctx_create`), so a pass that condemned nobody
+        // new has left nobody out.
         let mut marked = 0usize;
-        let mut last = 0;
-        while let Some((number, tid, owner)) = self.reg.next_task(last) {
-            last = number;
-            let of = self.procs.with_process_ref(owner, |p| p.group()).ok().flatten();
-            if !of.is_some_and(|g| groups.is_within(g, group)) {
-                continue;
+        loop {
+            let before = marked;
+            let mut last = 0;
+            while let Some((number, tid, owner)) = self.reg.next_task(last) {
+                last = number;
+                let of = self.procs.with_process_ref(owner, |p| p.group()).ok().flatten();
+                if !of.is_some_and(|g| groups.is_within(g, group)) {
+                    continue;
+                }
+                match self.mark_kill(tid, system_types::task::TASK_DEATH_KILL) {
+                    Ok(newly) => marked += usize::from(newly),
+                    Err(SysError::QueueExhausted) => return Ok(marked),
+                    // Задача умерла сама между снимком и приговором: казнить
+                    // некого — обход группы продолжается (аудит 2026-12-19).
+                    Err(SysError::Registry(task_manager::registry::RegistryError::Unknown(_))) => {}
+                    Err(e) => return Err(e),
+                }
             }
-            match self.mark_kill(tid, system_types::task::TASK_DEATH_KILL) {
-                Ok(_) => marked += 1,
-                Err(SysError::QueueExhausted) => break,
-                // Задача умерла сама между снимком и приговором: казнить
-                // некого — обход группы продолжается (аудит 2026-12-19).
-                Err(SysError::Registry(task_manager::registry::RegistryError::Unknown(_))) => {}
-                Err(e) => return Err(e),
+            if marked == before {
+                break;
             }
         }
         Ok(marked)
