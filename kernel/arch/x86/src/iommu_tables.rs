@@ -7,6 +7,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr;
 
+use system_types::requesters::Requesters;
 use system_types::traits::iommu::{DeviceId, DmaAddress, DmaFlags, IommuBackend, IommuDomain, IommuError};
 use system_types::traits::vm::{MapError, PageSize, PhysicalAddress, SystemPageAllocator};
 
@@ -92,6 +93,11 @@ impl FirmwareRegion {
         self.segment.is_none_or(|s| u32::from(s) == id >> 16) && (self.first..=self.last).contains(&(id as u16))
     }
 
+    /// The same for a device under any of its IDs.
+    fn concerns(&self, who: &Requesters) -> bool {
+        who.devices().any(|dev| self.applies(dev))
+    }
+
     /// Maps the region into a domain. Pages the domain has already are
     /// another region's: they are left alone.
     pub fn map_into(&self, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
@@ -150,10 +156,10 @@ pub(crate) fn of_set(regions: &[FirmwareRegion], set: u64) -> impl Iterator<Item
 pub(crate) fn with_regions(
     backend: &dyn IommuBackend,
     regions: &[FirmwareRegion],
-    dev: DeviceId,
+    who: Requesters,
     mut domain: Box<dyn IommuDomain + Send>,
 ) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
-    match regions.iter().filter(|r| r.applies(dev)).try_for_each(|r| r.map_into(&mut *domain)) {
+    match regions.iter().filter(|r| r.concerns(&who)).try_for_each(|r| r.map_into(&mut *domain)) {
         Ok(()) => Ok(domain),
         Err(e) => {
             // No device has seen it.
@@ -168,10 +174,10 @@ pub(crate) fn with_regions(
 pub(crate) fn reserved(
     untranslated: &[(u64, u64)],
     regions: &[FirmwareRegion],
-    dev: DeviceId,
+    who: Requesters,
     each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
 ) -> Result<(), IommuError> {
-    let regions = regions.iter().filter(|r| r.applies(dev)).map(|r| (r.base, r.len));
+    let regions = regions.iter().filter(|r| r.concerns(&who)).map(|r| (r.base, r.len));
     untranslated.iter().copied().chain(regions).try_for_each(|(base, len)| each(base, len))
 }
 

@@ -4,6 +4,7 @@ use alloc::boxed::Box;
 
 use bitflags::bitflags;
 
+use crate::requesters::Requesters;
 use crate::traits::vm::{PageSize, PhysicalAddress};
 
 /// Идентификатор устройства для трансляции: Requester ID на PCI
@@ -114,25 +115,32 @@ pub trait IommuBackend: Send + Sync {
     /// Находится ли устройство за этим IOMMU.
     fn manages(&self, dev: DeviceId) -> bool;
 
-    /// Создать домен трансляции для устройства `dev`: таблицы и
+    /// Создать домен трансляции для устройства `who`: таблицы и
     /// идентификатор домена принадлежат блоку IOMMU, за которым оно
     /// стоит. В нём есть только память, которую прошивка закрепила за
     /// устройством ([`Self::reserved`]), по её же адресам.
-    fn new_domain(&self, dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError>;
+    fn new_domain(&self, who: Requesters) -> Result<Box<dyn IommuDomain + Send>, IommuError>;
 
     /// Take back a domain no device is attached to and whose cached
     /// translations are gone (`detach` + a flush of the whole domain):
     /// its table pages go to their allocator, its id to later domains.
     fn retire_domain(&self, domain: Box<dyn IommuDomain + Send>);
 
-    /// Привязать устройство к домену: программирование контекста и
+    /// Привязать устройство к домену — под каждым номером, которым могут
+    /// быть подписаны его запросы: программирование контекста и
     /// инвалидация кэшей IOMMU. `&mut` даёт реализации право привести
     /// домен в согласованное состояние после привязки.
-    fn attach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError>;
+    fn attach(&self, who: Requesters, domain: &mut dyn IommuDomain) -> Result<(), IommuError>;
 
     /// Отвязать устройство: его DMA отвергаются, пока устройство
     /// не привяжут снова.
-    fn detach(&self, dev: DeviceId) -> Result<(), IommuError>;
+    fn detach(&self, who: Requesters) -> Result<(), IommuError>;
+
+    /// The requester ID under which the firmware's tables say the
+    /// device's requests arrive, if it is another one.
+    fn alias_of(&self, _dev: DeviceId) -> Option<u16> {
+        None
+    }
 
     /// Окно шинных адресов, из которого DMA-менеджер ядра выделяет
     /// IOVA для домена устройства: (база, размер байт).
@@ -151,7 +159,7 @@ pub trait IommuBackend: Send + Sync {
     /// firmware reserved for the device. They may overlap.
     fn reserved(
         &self,
-        _dev: DeviceId,
+        _who: Requesters,
         _each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
     ) -> Result<(), IommuError> {
         Ok(())

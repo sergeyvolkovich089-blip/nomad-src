@@ -192,3 +192,18 @@ pub const VA_GAP: usize = 1 << 24; // 16 МиБ на тест
 pub fn va_base(test_id: usize) -> usize {
     VA_GAP * test_id
 }
+
+/// The IDs of a device on a board with one bridge: 00:1c.0, PCIe to PCI,
+/// bus 5 below it.
+pub fn requesters_of(device: system_types::traits::iommu::DeviceId) -> system_types::requesters::Requesters {
+    let read = |bus: u8, slot: u8, offset: u16| match (bus, slot, offset) {
+        (0, 0xE0, 0x00) => 0x5678_8086,
+        (0, 0xE0, 0x04) => 1 << 20,
+        (0, 0xE0, 0x0C) => 1 << 16,
+        (0, 0xE0, 0x18) => 0x0005_0500,
+        (0, 0xE0, 0x34) => 0x40,
+        (0, 0xE0, 0x40) => 7 << 20 | 0x10,
+        _ => u32::MAX,
+    };
+    system_types::requesters::of_device(&read, (0, 0xFF), device).unwrap()
+}

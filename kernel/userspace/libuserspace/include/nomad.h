@@ -331,6 +331,9 @@ typedef struct nomad_resdesc {
 #define NOMAD_E_MSI_NOT_ALLOCATED   917 /* free/route по невыделенной линии */
 #define NOMAD_E_MSI_EXHAUSTED       918 /* домен MSI-линий исчерпан (пул) */
 #define NOMAD_E_MSI_INVALID_CPU     919 /* целевой CPU недопустим */
+/* DMA_ATTACH, MSI_ALLOC: another device behind the same PCI bridge, which
+   the IOMMU cannot tell from this one, has a domain or interrupts. */
+#define NOMAD_E_DMA_GROUP_BUSY      920
 
 /* ------------------------------------------------------------------ */
 /* Права, теги KOBJ, хендлы                                            */

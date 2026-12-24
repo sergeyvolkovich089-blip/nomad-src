@@ -26,6 +26,7 @@ use system_types::traits::usercopy::UserCopy;
 use task_manager::notification::NotificationTable;
 
 use crate::abi;
+use system_types::requesters::Requesters;
 use crate::dma::{DmaBridge, DmaState, dma_code};
 use crate::dispatch::SyscallFlow;
 use crate::mock::{call, frame, setup, Ctx, MockArch};
@@ -330,10 +331,10 @@ impl DmaBridge for MsiBridge {
     }
     fn attach_new_domain(
         &self,
-        _dev: DeviceId,
+        _who: Requesters,
     ) -> Result<
         Box<dyn system_types::traits::iommu::IommuDomain + Send>,
-        system_types::traits::iommu::IommuError,
+        crate::dma::AttachFailed,
     > {
         unreachable!("MSI-тесты домены не поднимают")
     }
@@ -360,7 +361,7 @@ impl DmaBridge for MsiBridge {
     }
     fn detach(
         &self,
-        _dev: DeviceId,
+        _who: Requesters,
         _domain: &mut dyn system_types::traits::iommu::IommuDomain,
     ) -> Result<(), system_types::traits::iommu::IommuError> {
         unreachable!("MSI-тесты домены не поднимают")
@@ -370,13 +371,13 @@ impl DmaBridge for MsiBridge {
     }
     fn alloc_msi(
         &self,
-        dev: DeviceId,
+        who: Requesters,
         irq: IrqId,
         cpu: Option<CpuId>,
     ) -> Result<MsiMessage, system_types::traits::msix::MsiError> {
         self.calls.lock().push((
             "alloc",
-            dev.as_u32(),
+            who.device().as_u32(),
             cpu.map(|c| c.as_u32()).unwrap_or(u32::MAX),
         ));
         self.live.lock().push(irq);

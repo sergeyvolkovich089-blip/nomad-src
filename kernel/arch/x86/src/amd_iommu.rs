@@ -49,6 +49,7 @@ use amd_iommu::ivrs::{dte_setting, DeviceRange, EntryType, Ivhd, IvrsTable, Spec
 use amd_iommu::regs::{self as aregs, BufferBase, Control, DeviceTableBase, Status};
 use ksync::Mutex;
 
+use system_types::requesters::Requesters;
 use system_types::traits::iommu::{
     DeviceId, DmaAddress, DmaFlags, IommuBackend, IommuDomain, IommuError,
 };
@@ -330,6 +331,9 @@ struct AmdUnit {
     unity: Vec<(u16, u16, u64, u16)>,
     /// Таблицы переназначения прерываний (IRT) по устройствам.
     irts: Vec<Irt>,
+    /// Чья таблица у номера: `(requester ID, устройство)`. Номер моста
+    /// достаётся тому устройству за ним, у которого есть линии.
+    signs_for: Vec<(u16, u16)>,
     /// Последнее показанное событие и сколько раз оно повторилось.
     last_event: u64,
     repeats: u64,
@@ -410,7 +414,8 @@ impl AmdUnit {
         let setting = self.setting_of(id);
         dte.q1 = (dte.q1 & !DTE_SYSMGT_MASK) | dte_setting::q1_bits(setting);
         dte.q2 &= !DTE_IR_MASK;
-        if let Some(irt) = self.irts.iter().find(|t| t.dev == id) {
+        let dev = self.signs_for.iter().find(|s| s.0 == id).map(|s| s.1);
+        if let Some(irt) = self.irts.iter().find(|t| Some(t.dev) == dev) {
             // IV=1, 2^9 записей, IntCtl=10b (переназначать fixed/arbitrated).
             dte.q2 |= 1 | (IRT_LEN_LOG2 << 1) | (irt.table.phys & (((1u64 << 46) - 1) << 6)) | (0b10 << 60);
         } else if self.is_special(id) {
@@ -601,15 +606,6 @@ impl AmdUnit {
         self.interrupts
     }
 
-    /// DTE устройства (через [`Self::compose`]) и его алиаса из IVHD.
-    fn write_dte_aliased(&mut self, id: u16, base: DeviceTableEntry, driven: bool) -> Result<(), AmdError> {
-        let dte = self.compose(id, base, driven);
-        self.write_dte(id, dte)?;
-        if let Some(alias) = self.alias_of(id) {
-            self.write_dte(alias, dte)?;
-        }
-        Ok(())
-    }
 
     /// Текущая DTE устройства.
     fn read_dte(&self, id: u16) -> DeviceTableEntry {
@@ -625,8 +621,14 @@ impl AmdUnit {
     }
 
     /// Свободный индекс IRT устройства; таблица создаётся при первом
-    /// MSI и ставится в его DTE (домен и права не меняются).
-    fn irte_alloc(&mut self, id: u16, alloc: &dyn SystemPageAllocator, hhdm: HhdmView) -> Result<u16, MsiError> {
+    /// MSI и ставится в DTE всех его номеров (домен и права не меняются).
+    fn irte_alloc(
+        &mut self,
+        who: &Requesters,
+        alloc: &dyn SystemPageAllocator,
+        hhdm: HhdmView,
+    ) -> Result<u16, MsiError> {
+        let id = who.device().as_u32() as u16;
         if !self.irts.iter().any(|t| t.dev == id) {
             self.irts.try_reserve(1).map_err(|_| MsiError::Exhausted)?;
             let pages = if self.ga { 2 } else { 1 };
@@ -637,10 +639,16 @@ impl AmdUnit {
             self.irts.push(Irt { dev: id, table, used: [0; IRT_ENTRIES / 64] });
         }
         // Повторяется и для готовой таблицы: прошлая запись DTE могла
-        // остаться без ответа блока.
-        let dte = self.read_dte(id);
-        if dte.q2 & DTE_IR_MASK != self.compose(id, dte, true).q2 & DTE_IR_MASK {
-            self.write_dte_aliased(id, dte, true).map_err(|_| MsiError::Unsupported)?;
+        // остаться без ответа блока, а номер моста — побыть у соседа.
+        self.signs_for.try_reserve(who.ids().len()).map_err(|_| MsiError::Exhausted)?;
+        for &requester in who.ids() {
+            self.signs_for.retain(|s| s.0 != requester);
+            self.signs_for.push((requester, id));
+            let old = self.read_dte(requester);
+            let new = self.compose(requester, old, true);
+            if old.q2 & DTE_IR_MASK != new.q2 & DTE_IR_MASK {
+                self.write_dte(requester, new).map_err(|_| MsiError::Unsupported)?;
+            }
         }
         let irt = self.irts.iter_mut().find(|t| t.dev == id).ok_or(MsiError::Exhausted)?;
         for (w, word) in irt.used.iter_mut().enumerate() {
@@ -658,7 +666,7 @@ impl AmdUnit {
     /// освобождает индекс. Формат —
     /// 32-битный (GAEn=0: получатель 8 бит) или 128-битный с GuestMode=0
     /// (получатель 31:8 + 127:120, вектор 71:64). Затем
-    /// INVALIDATE_INTERRUPT_TABLE для устройства и его алиаса.
+    /// INVALIDATE_INTERRUPT_TABLE для всех номеров устройства.
     fn irte_write(&mut self, id: u16, index: u16, target: Option<(u8, u32)>) -> Result<(), MsiError> {
         let ga = self.ga;
         if let Some((_, dest)) = target {
@@ -691,14 +699,24 @@ impl AmdUnit {
             unsafe { ptr::write_volatile(slot, value) };
             self.flush_lines(slot as *const u8, 4);
         }
-        let forget = |dev: u16| {
-            [u32::from(dev), (Opcode::INVALIDATE_INTERRUPT_TABLE.0 as u32) << 28, 0, 0]
-        };
-        match self.alias_of(id) {
-            Some(alias) => self.run(&[forget(id), forget(alias)]),
-            None => self.run(&[forget(id)]),
+        // И номера, под которыми оно было до перенумерации шин: их больше,
+        // чем вмещает набор.
+        let mut next = 0;
+        while next < self.signs_for.len() {
+            let mut commands = [[0u32; 4]; Requesters::MOST];
+            let mut count = 0;
+            while let Some(sign) = self.signs_for.get(next).filter(|_| count < commands.len()) {
+                next += 1;
+                if sign.1 == id {
+                    commands[count] =
+                        [u32::from(sign.0), (Opcode::INVALIDATE_INTERRUPT_TABLE.0 as u32) << 28, 0, 0];
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                self.run(&commands[..count]).map_err(|_| MsiError::Unsupported)?;
+            }
         }
-        .map_err(|_| MsiError::Unsupported)?;
         if target.is_none() {
             self.irts[at].used[index as usize / 64] &= !(1 << (index % 64));
         }
@@ -936,6 +954,7 @@ impl AmdVi {
                 block_irq: false,
                 unity: Vec::new(),
                 irts: Vec::new(),
+                signs_for: Vec::new(),
                 last_event: u64::MAX,
                 repeats: 0,
             };
@@ -1084,7 +1103,13 @@ impl AmdVi {
                 let did = self.domains.lock().mark(root, ui).ok_or(AmdError::OutOfMemory)?.did;
                 unit.unity.push((first, last, root, did));
                 for id in first..=last {
-                    unit.write_dte_aliased(id, domain_dte(root, did), false)?;
+                    // И номер, под которым придут запросы: первому из
+                    // устройств за ним.
+                    let alias = unit.alias_of(id).filter(|&a| unit.unity_of(a).is_none());
+                    unit.unity.extend(alias.map(|a| (a, a, root, did)));
+                    for id in core::iter::once(id).chain(alias) {
+                        unit.write_dte(id, unit.compose(id, domain_dte(root, did), false))?;
+                    }
                 }
             }
             if !sets.is_empty() {
@@ -1197,12 +1222,17 @@ impl IommuBackend for AmdVi {
         unit_index(&self.units.lock(), dev.as_u32()).is_some()
     }
 
-    fn new_domain(&self, dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
+    fn alias_of(&self, dev: DeviceId) -> Option<u16> {
+        let units = self.units.lock();
+        units[unit_index(&units, dev.as_u32())?].alias_of(dev.as_u32() as u16)
+    }
+
+    fn new_domain(&self, who: Requesters) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
         let coherent = {
             let units = self.units.lock();
-            units[unit_index(&units, dev.as_u32()).ok_or(IommuError::NotBehind)?].coherent
+            units[unit_index(&units, who.device().as_u32()).ok_or(IommuError::NotBehind)?].coherent
         };
-        with_regions(self, &self.regions, dev, Box::new(self.new_tables(coherent)?))
+        with_regions(self, &self.regions, who, Box::new(self.new_tables(coherent)?))
     }
 
     fn retire_domain(&self, domain: Box<dyn IommuDomain + Send>) {
@@ -1211,46 +1241,54 @@ impl IommuBackend for AmdVi {
         let known = self.domains.lock().remove(root);
         if known.is_some() {
             // SAFETY: дерево построил `DomainTables` из страниц `alloc`; DTE
-            // устройства и его алиаса переписаны, кэши домена сброшены
+            // всех номеров устройства переписаны, кэши домена сброшены
             // вместе с промежуточными записями (контракт трейта), самого
             // домена уже нет.
             unsafe { free_tree(root, LEVELS, self.hhdm, self.alloc) };
         }
     }
 
-    fn attach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
+    fn attach(&self, who: Requesters, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
         let root = domain.root().as_usize() as u64;
         let mut units = self.units.lock();
-        let ui = unit_index(&units, dev.as_u32()).ok_or(IommuError::NotBehind)?;
+        // Мосты, что подписывают запросы, стоят на пути к тому же блоку.
+        let ui = unit_index(&units, who.device().as_u32()).ok_or(IommuError::NotBehind)?;
         // Сначала маска: инвалидации после attach уже должны идти сюда.
         let did = self.domains.lock().mark(root, ui).ok_or(IommuError::NotBehind)?.did;
         let unit = &mut units[ui];
-        Ok(unit.write_dte_aliased(dev.as_u32() as u16, domain_dte(root, did), true)?)
+        for &id in who.ids() {
+            unit.write_dte(id, unit.compose(id, domain_dte(root, did), true))?;
+        }
+        Ok(())
     }
 
-    fn detach(&self, dev: DeviceId) -> Result<(), IommuError> {
+    fn detach(&self, who: Requesters) -> Result<(), IommuError> {
         let mut units = self.units.lock();
-        let ui = unit_index(&units, dev.as_u32()).ok_or(IommuError::NotBehind)?;
+        let ui = unit_index(&units, who.device().as_u32()).ok_or(IommuError::NotBehind)?;
         let unit = &mut units[ui];
-        // Обратно к запрету (V=0 открыл бы DMA без трансляции) или к
-        // домену прямых областей IVMD, если прошивка их требует.
-        let id = dev.as_u32() as u16;
-        let dte = match unit.unity_of(id) {
-            Some((root, did)) => domain_dte(root, did),
-            None => deny_dte(),
-        };
-        Ok(unit.write_dte_aliased(id, dte, false)?)
+        // Все номера, что бы ни стало с остальными.
+        let mut result = Ok(());
+        for &id in who.ids() {
+            // Обратно к запрету (V=0 открыл бы DMA без трансляции) или к
+            // домену прямых областей IVMD, если прошивка их требует.
+            let dte = match unit.unity_of(id) {
+                Some((root, did)) => domain_dte(root, did),
+                None => deny_dte(),
+            };
+            result = result.and(unit.write_dte(id, unit.compose(id, dte, false)));
+        }
+        Ok(result?)
     }
 
     fn reserved(
         &self,
-        dev: DeviceId,
+        who: Requesters,
         each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
     ) -> Result<(), IommuError> {
         // Служебные адреса HyperTransport (спека 2.1.2, таблица 3):
         // FD_0000_0000h..FF_FFFF_FFFFh.
         const HT: (u64, u64) = (0xFD_0000_0000, 0x3_0000_0000);
-        reserved(&[MSI_WINDOW, HT], &self.regions, dev, each)
+        reserved(&[MSI_WINDOW, HT], &self.regions, who, each)
     }
 }
 
@@ -1258,23 +1296,24 @@ impl MsiController for AmdVi {
     /// Сообщение линии через IRT устройства: адрес FEE0_0000, data —
     /// индекс IRTE. Вектор — из пула MSI ядра (`crate::irq::msi_vector`),
     /// получатель — APIC ID (8 бит в xAPIC, 32 в x2APIC).
-    fn alloc_message(&self, irq: IrqId, cpu: CpuId, source: DeviceId) -> Result<MsiMessage, MsiError> {
-        let (id, dest) = (source.as_u32() as u16, cpu.as_u32());
+    fn alloc_message(&self, irq: IrqId, cpu: CpuId, source: Requesters) -> Result<MsiMessage, MsiError> {
+        let (dev, dest) = (source.device(), cpu.as_u32());
+        let id = dev.as_u32() as u16;
         let message = |index: u16| MsiMessage { address: 0xFEE0_0000, data: u32::from(index) };
         let mut book = self.msi_book.lock();
         if let Some(&(_, _, index)) = book.iter().find(|e| e.0 == irq.as_u32()) {
             return Ok(message(index));
         }
         let mut units = self.units.lock();
-        let ui = unit_index(&units, source.as_u32()).ok_or(MsiError::Unsupported)?;
+        let ui = unit_index(&units, dev.as_u32()).ok_or(MsiError::Unsupported)?;
         let unit = &mut units[ui];
-        let index = unit.irte_alloc(id, self.alloc, self.hhdm)?;
+        let index = unit.irte_alloc(&source, self.alloc, self.hhdm)?;
         let vector = crate::irq::msi_vector(irq.as_u32());
         if let Err(e) = unit.irte_write(id, index, Some((vector, dest))) {
             let _ = unit.irte_write(id, index, None);
             return Err(e);
         }
-        book.push((irq.as_u32(), source, index));
+        book.push((irq.as_u32(), dev, index));
         Ok(message(index))
     }
 
@@ -1359,6 +1398,12 @@ pub(crate) mod tests {
         vec![0x48, 0, 0, 0xD7, handle, id as u8, (id >> 8) as u8, 1]
     }
 
+    /// `id` signs its requests `signs`.
+    fn alias(id: u16, signs: u16) -> Vec<u8> {
+        let ([low, high], [alias_low, alias_high]) = (id.to_le_bytes(), signs.to_le_bytes());
+        vec![0x42, low, high, 0, 0, alias_low, alias_high, 0]
+    }
+
     fn ivmd(id: u16, base: u64, len: u64) -> Vec<u8> {
         let mut block = vec![0; 32];
         (block[0], block[1], block[2]) = (0x21, 0b111, 32);
@@ -1436,8 +1481,8 @@ pub(crate) mod tests {
         board(Unit::new(MODERN), Unit::new(MODERN), 0, extra, regions).unwrap()
     }
 
-    fn dev(id: u16) -> DeviceId {
-        DeviceId::new(u32::from(id))
+    fn dev(id: u16) -> Requesters {
+        Requesters::alone(DeviceId::new(u32::from(id)))
     }
 
     /// What the kernel's bridge does for a driver.
@@ -1652,6 +1697,69 @@ pub(crate) mod tests {
             assert_eq!(raise(b.gpu, GPU, again), to(6, 1));
             assert_eq!(raise(b.rest, USB, again), Err(PAGE_FAULT));
         }
+    }
+
+    /// Two cards behind a PCIe-to-PCI bridge, and the ID it signs with.
+    const CARD: u16 = 0x0508;
+    const TWIN: u16 = 0x0510;
+    const BRIDGE: u16 = 0x0500;
+
+    #[test]
+    fn a_card_behind_a_bridge_is_served_under_the_bridges_id() {
+        let _arena = test_support::arena_lock();
+        let b = desktop(&[], &[]);
+        let asked = b.gpu.amd(|u| u.done.len());
+        let raise = |id, m: MsiMessage| b.rest.amd(|u| u.interrupt(id, m.address, m.data));
+        let line = |n| IrqId::new(MSI_IRQ_BASE + n);
+        // First the one card, then the other: the bridge signs for both.
+        for (card, phys, n) in [(CARD, 0x1234_5000, 30), (TWIN, 0x5678_9000, 31), (CARD, 0x4000_0000, 32)] {
+            let who = test_support::requesters_of(DeviceId::new(u32::from(card)));
+            let mut domain = b.amd.new_domain(who).unwrap();
+            b.amd.attach(who, &mut *domain).unwrap();
+            map(&b.amd, &mut *domain, 0x5000, phys, 0x1000, RW);
+            for id in [BRIDGE, card] {
+                assert_eq!(look(b.rest, id, 0x5010, true), Ok(phys + 0x10));
+            }
+            refused(b.rest, card ^ 0x18);
+
+            // The entry is in the card's own table, whoever signs.
+            let m = b.amd.alloc_message(line(n), CpuId::new(3), who).unwrap();
+            let vector = crate::irq::msi_vector(MSI_IRQ_BASE + n);
+            for id in [BRIDGE, card] {
+                assert_eq!(raise(id, m), Ok(Interrupt { vector, apic: 3, level: false }));
+            }
+            assert_eq!(raise(USB, m), Err(PAGE_FAULT));
+            b.amd.free_message(line(n)).unwrap();
+            assert!(raise(BRIDGE, m).is_err() && raise(card, m).is_err());
+
+            b.amd.detach(who).unwrap();
+            b.amd.flush_whole_domain(&*domain).unwrap();
+            b.amd.retire_domain(domain);
+            refused(b.rest, BRIDGE);
+            refused(b.rest, card);
+        }
+        assert_eq!(b.gpu.amd(|u| u.done.len()), asked, "nothing for the other unit");
+    }
+
+    #[test]
+    fn the_firmware_names_the_id_a_device_signs_with() {
+        let _arena = test_support::arena_lock();
+        // 05:01.0 signs 05:00.0; the region is there before any driver.
+        let b = desktop(&[alias(CARD, BRIDGE)], &[ivmd(CARD, 0x7A10_0000, 0x1000)]);
+        assert_eq!(b.amd.alias_of(dev(CARD).device()), Some(BRIDGE));
+        assert_eq!(b.amd.alias_of(dev(USB).device()), None);
+        let region = || look(b.rest, BRIDGE, 0x7A10_0040, true);
+        assert_eq!(region(), Ok(0x7A10_0040));
+        let mut who = dev(CARD);
+        who.also(BRIDGE).unwrap();
+        let mut domain = b.amd.new_domain(who).unwrap();
+        b.amd.attach(who, &mut *domain).unwrap();
+        map(&b.amd, &mut *domain, 0x5000, 0x1234_5000, 0x1000, RW);
+        assert_eq!(look(b.rest, BRIDGE, 0x5000, true), Ok(0x1234_5000));
+        assert_eq!(region(), Ok(0x7A10_0040));
+        b.amd.detach(who).unwrap();
+        assert_eq!(region(), Ok(0x7A10_0040));
+        assert_eq!(look(b.rest, BRIDGE, 0x5000, true), Err(PAGE_FAULT));
     }
 
     #[test]

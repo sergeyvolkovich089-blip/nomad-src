@@ -23,14 +23,17 @@ use alloc::format;
 use alloc::vec::Vec;
 
 use arch_x86::amd_iommu::AmdVi;
+use arch_x86::ecam::Ecam;
+use arch_x86::faults::PciConfig;
 use arch_x86::ioapic::LineRemap;
 use arch_x86::iommu::{Platform, Vtd};
 use arch_x86::state::HhdmView;
 use amd_iommu::ivrs::IvrsTable;
 use intel_iommu::dmar::DmarTable;
 
-use system_impl::dma::{DmaBridge, DmaState};
+use system_impl::dma::{AttachFailed, DmaBridge, DmaState};
 use system_types::boot::{MemoryRegion, REGION_USABLE};
+use system_types::requesters::{self, Requesters};
 use system_types::traits::iommu::{
     DeviceId, DmaAddress, DmaFlags, IommuBackend, IommuDomain, IommuError,
 };
@@ -86,6 +89,9 @@ struct BackendBridge<B: FlushHost + IommuBackend + MsiController + 'static> {
     backend: &'static B,
     /// Логический CPU → APIC ID (индекс = номер ядра).
     apic: &'static [u64],
+    /// Where the bridges above a device are looked up. `None` — nowhere,
+    /// and only the devices of bus 0 are known to have none.
+    config: Option<Ecam>,
 }
 
 impl<B: FlushHost + IommuBackend + MsiController + 'static> BackendBridge<B> {
@@ -102,25 +108,39 @@ impl<B: FlushHost + IommuBackend + MsiController + 'static> DmaBridge for Backen
         self.backend.manages(dev)
     }
 
-    fn attach_new_domain(&self, dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
-        let mut domain = self.backend.new_domain(dev)?;
-        if let Err(e) = self.backend.attach(dev, &mut *domain) {
+    fn requesters(&self, dev: DeviceId) -> Result<Requesters, IommuError> {
+        let mut who = match &self.config {
+            Some(config) => config.requesters(dev).map_err(|_| IommuError::NotSupported)?,
+            None if dev.as_u32() < 0x100 => Requesters::alone(dev),
+            None => return Err(IommuError::NotSupported),
+        };
+        if let Some(alias) = self.backend.alias_of(dev) {
+            who.also(alias).map_err(|_| IommuError::NotSupported)?;
+        }
+        Ok(who)
+    }
+
+    fn attach_new_domain(&self, who: Requesters) -> Result<Box<dyn IommuDomain + Send>, AttachFailed> {
+        let mut domain = self.backend.new_domain(who)?;
+        if let Err(why) = self.backend.attach(who, &mut *domain) {
             // The device may already walk the tables: they go back only
             // if it is certainly off them. Otherwise they stay allocated.
-            if self.backend.detach(dev).is_ok() && self.backend.flush_domain(&*domain).is_ok() {
+            let may_be_in =
+                self.backend.detach(who).and_then(|()| self.backend.flush_domain(&*domain)).is_err();
+            if !may_be_in {
                 self.backend.retire_domain(domain);
             }
-            return Err(e);
+            return Err(AttachFailed { why, may_be_in });
         }
         Ok(domain)
     }
 
     fn reserved_ranges(
         &self,
-        dev: DeviceId,
+        who: Requesters,
         each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
     ) -> Result<(), IommuError> {
-        self.backend.reserved(dev, each)
+        self.backend.reserved(who, each)
     }
 
     fn map(
@@ -153,12 +173,12 @@ impl<B: FlushHost + IommuBackend + MsiController + 'static> DmaBridge for Backen
         self.backend.iova_window(dev)
     }
 
-    fn detach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
+    fn detach(&self, who: Requesters, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
         // Context (VT-d: + context-cache invalidation; AMD-Vi: the DTE
         // refuses), then the domain's IOTLB and paging-structure caches —
         // both synchronous (QI wait / completion wait), so on return no
         // cached translation of the domain is left.
-        self.backend.detach(dev)?;
+        self.backend.detach(who)?;
         self.backend.flush_domain(domain)
     }
 
@@ -170,11 +190,11 @@ impl<B: FlushHost + IommuBackend + MsiController + 'static> DmaBridge for Backen
 
     fn alloc_msi(
         &self,
-        dev: DeviceId,
+        who: Requesters,
         irq: system_types::traits::irq::IrqId,
         cpu: Option<CpuId>,
     ) -> Result<MsiMessage, MsiError> {
-        self.backend.alloc_message(irq, self.apic_of(cpu.unwrap_or(CpuId::new(0)))?, dev)
+        self.backend.alloc_message(irq, self.apic_of(cpu.unwrap_or(CpuId::new(0)))?, who)
     }
 
     fn free_msi(&self, irq: system_types::traits::irq::IrqId) -> Result<(), MsiError> {
@@ -234,6 +254,12 @@ pub fn init(
     // работает первая найденная. Таблица CPU→APIC публикуется сразу
     // (её же читает маршрутизация GSI — RoutedIntc).
     let apic: &'static [u64] = Box::leak(apic_ids.into_boxed_slice());
+    // SAFETY: the loader took the window from the MCFG; boot, no address
+    // space of user space yet.
+    let config = ecam.and_then(|w| unsafe { Ecam::new(w.base, w.bus_lo, w.bus_hi) }.ok());
+    if config.is_none() {
+        crate::boot::trace("pci: no configuration window, only the devices of bus 0 get DMA");
+    }
     let ioapics = unsafe { find_table(rsdp_phys, hhdm, b"APIC") }.map_or(Vec::new(), madt_ioapics);
     if let Some(dmar_bytes) = unsafe { find_table(rsdp_phys, hhdm, b"DMAR") } {
         let dmar = DmarTable::new(dmar_bytes).map_err(|_| "DMAR: битая таблица")?;
@@ -244,6 +270,14 @@ pub fn init(
             // SAFETY: boot, one CPU, no driver yet.
             bridge_buses: &|bus, device, function| unsafe {
                 arch_x86::dmar::bridge_buses(bus, device, function)
+            },
+            requesters: &|dev| {
+                // SAFETY: as above.
+                let config = unsafe { arch_x86::ioport::BootConfig::new() };
+                let read = |bus, slot, offset| {
+                    config.read(u16::from(bus) << 8 | u16::from(slot), offset as u8)
+                };
+                requesters::of_device(&read, (0, 0xFF), dev).ok()
             },
             ours: &|base, len| {
                 memory.iter().any(|r| {
@@ -264,7 +298,7 @@ pub fn init(
         let desc = alloc::format!("{} x2apic={}", vtd.describe(), x2);
         let vtd: &'static Vtd = Box::leak(Box::new(vtd));
         vtd.watch_faults(apic[0] as u32);
-        let state = DmaState::new(Box::new(BackendBridge { backend: vtd, apic }), ecam);
+        let state = DmaState::new(Box::new(BackendBridge { backend: vtd, apic, config }), ecam);
         return Ok((state, desc, Some(vtd)));
     }
 
@@ -287,7 +321,7 @@ pub fn init(
         let amd: &'static AmdVi = Box::leak(Box::new(amd));
         // SAFETY: boot, one CPU, no driver yet.
         amd.watch_faults(apic[0] as u32, &unsafe { arch_x86::ioport::BootConfig::new() });
-        let state = DmaState::new(Box::new(BackendBridge { backend: amd, apic }), ecam);
+        let state = DmaState::new(Box::new(BackendBridge { backend: amd, apic, config }), ecam);
         return Ok((state, desc, None));
     }
 

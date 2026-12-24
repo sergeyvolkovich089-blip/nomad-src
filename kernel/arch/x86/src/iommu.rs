@@ -40,6 +40,7 @@ use intel_iommu::irte::{DeliveryMode, Irte, SourceQualifier, SourceValidationTyp
 use intel_iommu::qi::{Granularity, QiCc, QiDesc, QiIec, QiIotlb, QiWait};
 use intel_iommu::regs::{self, Cap, Ecap, Gcmd, Gsts, Iqa, Irta};
 
+use system_types::requesters::{Requesters, Sender};
 use system_types::traits::iommu::{DeviceId, DmaAddress, IommuBackend, IommuDomain, IommuError};
 use system_types::traits::irq::{CpuId, IrqError, IrqId, MSI_IRQ_BASE, MSI_IRQ_COUNT};
 use system_types::traits::msix::{MsiController, MsiError, MsiMessage};
@@ -703,6 +704,8 @@ pub struct Platform<'a> {
     /// ID of the IO-APIC the kernel uses.
     pub ioapic: Option<u8>,
     pub bridge_buses: BridgeBuses<'a>,
+    /// Under which IDs a device's requests arrive, if it can be told.
+    pub requesters: &'a dyn Fn(DeviceId) -> Option<Requesters>,
     /// Does the kernel give out any of this memory (`base`, `len`)?
     pub ours: &'a dyn Fn(u64, u64) -> bool,
 }
@@ -711,9 +714,9 @@ pub struct Platform<'a> {
 #[derive(Clone, Copy)]
 struct Line {
     unit: usize,
-    /// Only this requester may raise it; `None` — anyone behind the unit
-    /// (an IO-APIC the firmware did not list).
-    source: Option<u16>,
+    /// Who may raise it; `None` — anyone behind the unit (an IO-APIC the
+    /// firmware did not list).
+    source: Option<Sender>,
     vector: u8,
     level: bool,
 }
@@ -781,9 +784,12 @@ impl State {
         if !unit.eime && apic >= 0xFF {
             return Err(VtdError::Unsupported("32-bit interrupt destinations"));
         }
-        let check = match line.source {
-            Some(_) => SourceValidationType::VerifyRequesterId,
-            None => SourceValidationType::NoValidation,
+        let (check, source) = match line.source {
+            Some(Sender::Id(id)) => (SourceValidationType::VerifyRequesterId, id),
+            Some(Sender::Buses(first, last)) => {
+                (SourceValidationType::VerifyBusRange, u16::from(first) << 8 | u16::from(last))
+            }
+            None => (SourceValidationType::NoValidation, 0),
         };
         let entry = Irte::new_remapped()
             .with_present(true)
@@ -792,7 +798,7 @@ impl State {
             .with_vector(line.vector)
             // An xAPIC ID sits in bits 15:8 of the field.
             .with_destination(if unit.eime { apic } else { apic << 8 })
-            .with_source_id(line.source.unwrap_or(0))
+            .with_source_id(source)
             .with_source_qualifier(SourceQualifier::FullId)
             .with_source_validation(check);
         unit.set_entry(irq as u16, Some(entry))?;
@@ -840,7 +846,15 @@ impl Vtd {
         if let (Some(id), Some((unit, None))) = (platform.ioapic, ioapic) {
             debug::log(&alloc::format!("vtd: IO-APIC {id} is not in the DMAR, taken as behind unit {unit}\n"));
         }
-        let regions = reserved_regions(dmar, platform.bridge_buses, platform.ours);
+        let mut regions = reserved_regions(dmar, platform.bridge_buses, platform.ours);
+        // The DMAR names the device, its requests come from the bridge.
+        for at in 0..regions.len() {
+            let region = regions[at];
+            let single = region.segment == Some(0) && region.first == region.last;
+            let who = Some(DeviceId::new(u32::from(region.first))).filter(|_| single);
+            let Some(who) = who.and_then(platform.requesters) else { continue };
+            regions.extend(who.ids()[1..].iter().map(|&id| FirmwareRegion { first: id, last: id, ..region }));
+        }
         let mut state = State { units, topology, ioapic, lines: [None; LINES] };
         state.reserve(&regions)?;
         for unit in state.units.iter_mut().flatten() {
@@ -961,9 +975,9 @@ impl IommuBackend for Vtd {
         self.state.lock().unit_of(dev).is_ok()
     }
 
-    fn new_domain(&self, dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
-        let domain = Box::new(self.state.lock().unit_of(dev)?.new_domain()?);
-        with_regions(self, &self.regions, dev, domain)
+    fn new_domain(&self, who: Requesters) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
+        let domain = Box::new(self.state.lock().unit_of(who.device())?.new_domain()?);
+        with_regions(self, &self.regions, who, domain)
     }
 
     fn retire_domain(&self, domain: Box<dyn IommuDomain + Send>) {
@@ -981,21 +995,29 @@ impl IommuBackend for Vtd {
         unsafe { free_tree(root, levels, self.hhdm, self.alloc) };
     }
 
-    fn attach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
+    fn attach(&self, who: Requesters, domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
         let root = domain.root().as_usize() as u64;
         let mut state = self.state.lock();
-        let unit = state.unit_of(dev)?;
+        // The bridges that sign for the device are above it, on the way to
+        // the same unit.
+        let unit = state.unit_of(who.device())?;
         let did = unit.ids.get(root).ok_or(IommuError::NotBehind)?.did;
-        unit.set_context(dev.as_u32() as u16, Some((root, did)))?;
+        for &id in who.ids() {
+            unit.set_context(id, Some((root, did)))?;
+        }
         let d = unit.iotlb(Granularity::Domain, did, 0, 0);
         Ok(unit.run(&[d])?)
     }
 
-    fn detach(&self, dev: DeviceId) -> Result<(), IommuError> {
+    fn detach(&self, who: Requesters) -> Result<(), IommuError> {
         let mut state = self.state.lock();
-        let unit = state.unit_of(dev)?;
-        let id = dev.as_u32() as u16;
-        Ok(unit.set_context(id, unit.reserved_of(id))?)
+        let unit = state.unit_of(who.device())?;
+        // Every one of them, whatever became of the others.
+        let mut result = Ok(());
+        for &id in who.ids() {
+            result = result.and(unit.set_context(id, unit.reserved_of(id)));
+        }
+        Ok(result?)
     }
 
     fn iova_window(&self, dev: DeviceId) -> (DmaAddress, usize) {
@@ -1005,10 +1027,10 @@ impl IommuBackend for Vtd {
 
     fn reserved(
         &self,
-        dev: DeviceId,
+        who: Requesters,
         each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
     ) -> Result<(), IommuError> {
-        reserved(&[MSI_WINDOW], &self.regions, dev, each)
+        reserved(&[MSI_WINDOW], &self.regions, who, each)
     }
 }
 
@@ -1021,17 +1043,17 @@ const fn message(index: u16) -> MsiMessage {
 }
 
 impl MsiController for Vtd {
-    fn alloc_message(&self, irq: IrqId, apic: CpuId, source: DeviceId) -> Result<MsiMessage, MsiError> {
+    fn alloc_message(&self, irq: IrqId, apic: CpuId, source: Requesters) -> Result<MsiMessage, MsiError> {
         let index = irq.as_u32() as usize;
         if !irq.is_msi() {
             return Err(MsiError::InvalidIndex);
         }
         let mut state = self.state.lock();
         if state.lines[index].is_none() {
-            let unit = state.topology.unit_of(source).ok_or(MsiError::Unsupported)?;
+            let unit = state.topology.unit_of(source.device()).ok_or(MsiError::Unsupported)?;
             let line = Line {
                 unit,
-                source: Some(source.as_u32() as u16),
+                source: Some(source.sender()),
                 vector: crate::irq::msi_vector(irq.as_u32()),
                 level: false,
             };
@@ -1073,7 +1095,7 @@ impl LineRemap for Vtd {
         let mut state = self.state.lock();
         let (unit, source) = state.ioapic.ok_or(IrqError::Unsupported)?;
         state
-            .direct(line as usize, Line { unit, source, vector, level }, apic)
+            .direct(line as usize, Line { unit, source: source.map(Sender::Id), vector, level }, apic)
             .map_err(|_| IrqError::Unsupported)?;
         Ok(line as u16)
     }
@@ -1117,7 +1139,13 @@ pub(crate) mod tests {
         ];
         table.extend(regions.iter().cloned());
         let table = dmar(&table);
-        let platform = Platform { x2apic, ioapic: Some(2), bridge_buses: &buses, ours: &|_, _| false };
+        let platform = Platform {
+            x2apic,
+            ioapic: Some(2),
+            bridge_buses: &buses,
+            requesters: &|dev| Some(test_support::requesters_of(dev)),
+            ours: &|_, _| false,
+        };
         let vtd = Vtd::init(
             &DmarTable::new(&table).unwrap(),
             test_support::alloc(),
@@ -1132,8 +1160,8 @@ pub(crate) mod tests {
         board(unit(), unit(), regions, true).unwrap()
     }
 
-    fn dev(id: u16) -> DeviceId {
-        DeviceId::new(u32::from(id))
+    fn dev(id: u16) -> Requesters {
+        Requesters::alone(DeviceId::new(u32::from(id)))
     }
 
     /// What the kernel's bridge does for a driver.
@@ -1252,7 +1280,7 @@ pub(crate) mod tests {
     fn the_window_ends_where_the_unit_stops_translating() {
         let _arena = test_support::arena_lock();
         let b = desktop(&[]);
-        let (base, len) = b.vtd.iova_window(dev(USB));
+        let (base, len) = b.vtd.iova_window(dev(USB).device());
         assert_eq!((base.as_usize(), base.as_usize() + len), (0x1000, 1 << 39));
         let mut usb = attach(&b.vtd, USB);
         map(&b.vtd, &mut *usb, (1 << 39) - 0x1000, 0x5000_0000, 0x1000, RW);
@@ -1327,6 +1355,83 @@ pub(crate) mod tests {
         assert_eq!(raise(b.rest, USB, again), Err(NO_IRTE));
     }
 
+    /// Two cards behind a PCIe-to-PCI bridge, and the ID it signs with.
+    const CARD: u16 = 0x0508;
+    const TWIN: u16 = 0x0510;
+    const BRIDGE: u16 = 0x0500;
+
+    #[test]
+    fn a_card_behind_a_bridge_is_served_under_the_bridges_id() {
+        let _arena = test_support::arena_lock();
+        let b = desktop(&[]);
+        let asked = b.gpu.unit(|u| u.done.len());
+        let look = |id, address| b.rest.unit(|u| u.dma(id, address, true));
+        let raise = |id, m: MsiMessage| b.rest.unit(|u| u.interrupt(id, m.address, m.data));
+        let line = |n| IrqId::new(MSI_IRQ_BASE + n);
+        // First the one card, then the other: the bridge signs for both.
+        for (card, phys, n) in [(CARD, 0x1234_5000, 30), (TWIN, 0x5678_9000, 31), (CARD, 0x4000_0000, 32)] {
+            let who = test_support::requesters_of(DeviceId::new(u32::from(card)));
+            let mut domain = b.vtd.new_domain(who).unwrap();
+            b.vtd.attach(who, &mut *domain).unwrap();
+            map(&b.vtd, &mut *domain, 0x5000, phys, 0x1000, RW);
+            assert_eq!((look(BRIDGE, 0x5010), look(card, 0x5010)), (Ok(phys + 0x10), Ok(phys + 0x10)));
+            assert!(look(card ^ 0x18, 0x5010).is_err(), "its neighbour's own ID");
+
+            let m = b.vtd.alloc_message(line(n), CpuId::new(3), who).unwrap();
+            let vector = crate::irq::msi_vector(MSI_IRQ_BASE + n);
+            for id in [BRIDGE, card] {
+                assert_eq!(raise(id, m), Ok(Interrupt { vector, apic: 3, level: false }));
+            }
+            assert_eq!(raise(USB, m), Err(WRONG_SOURCE), "from another bus");
+            assert_eq!(raise(0x0600, m), Err(WRONG_SOURCE), "from the next one");
+            b.vtd.free_message(line(n)).unwrap();
+            assert_eq!(raise(BRIDGE, m), Err(NO_IRTE));
+
+            b.vtd.detach(who).unwrap();
+            b.vtd.flush_whole_domain(&*domain).unwrap();
+            b.vtd.retire_domain(domain);
+            assert!(look(BRIDGE, 0x5010).is_err() && look(card, 0x5010).is_err());
+        }
+        assert_eq!(b.gpu.unit(|u| u.done.len()), asked, "nothing for the other unit");
+    }
+
+    #[test]
+    fn a_firmware_region_of_a_card_behind_a_bridge() {
+        let _arena = test_support::arena_lock();
+        // The scope starts on the card's own bus.
+        let b = desktop(&[rmrr(0x7A10_0000, 0x7A10_0FFF, &[(1, 0, 5, &[1, 0])])]);
+        let region = || b.rest.unit(|u| u.dma(BRIDGE, 0x7A10_0040, true));
+        assert_eq!(region(), Ok(0x7A10_0040), "before any driver");
+        let who = test_support::requesters_of(DeviceId::new(u32::from(CARD)));
+        let mut domain = b.vtd.new_domain(who).unwrap();
+        b.vtd.attach(who, &mut *domain).unwrap();
+        assert_eq!(region(), Ok(0x7A10_0040), "the driver's domain has it");
+        b.vtd.detach(who).unwrap();
+        assert_eq!(region(), Ok(0x7A10_0040), "and it stays after the driver");
+    }
+
+    #[test]
+    fn a_unit_is_asked_about_its_own_devices_only() {
+        let _arena = test_support::arena_lock();
+        let b = desktop(&[]);
+        let asked = |unit: Handle| unit.unit(|u| u.done.len());
+        let before = asked(b.gpu);
+        let mut usb = attach(&b.vtd, USB);
+        map(&b.vtd, &mut *usb, 0x5000, 0x1234_5000, 0x1000, RW);
+        unmap(&b.vtd, &mut *usb, 0x5000, 0x1000);
+        let line = IrqId::new(MSI_IRQ_BASE + 20);
+        b.vtd.alloc_message(line, CpuId::new(1), dev(USB)).unwrap();
+        b.vtd.route_message(line, CpuId::new(2)).unwrap();
+        b.vtd.free_message(line).unwrap();
+        // The IO-APIC is behind the second unit too.
+        b.vtd.direct(4, 0x24, 1, true).unwrap();
+        leave(&b.vtd, USB, usb);
+        assert_eq!(asked(b.gpu), before, "nothing for the other unit");
+        let before = asked(b.rest);
+        leave(&b.vtd, GPU, attach(&b.vtd, GPU));
+        assert_eq!(asked(b.rest), before);
+    }
+
     #[test]
     fn eight_bit_destinations_if_one_unit_knows_no_others() {
         let _arena = test_support::arena_lock();
@@ -1347,13 +1452,13 @@ pub(crate) mod tests {
     fn a_unit_that_is_not_there_costs_only_its_devices() {
         let _arena = test_support::arena_lock();
         let b = board(Unit::new(u64::MAX, u64::MAX), Unit::new(DESKTOP_CAP, DESKTOP_ECAP), &[], true).unwrap();
-        assert!(!b.vtd.manages(dev(GPU)));
+        assert!(!b.vtd.manages(dev(GPU).device()));
         assert_eq!(b.vtd.new_domain(dev(GPU)).err(), Some(IommuError::NotBehind));
         assert_eq!(
             b.vtd.alloc_message(IrqId::new(MSI_IRQ_BASE), CpuId::new(0), dev(GPU)),
             Err(MsiError::Unsupported)
         );
-        assert!(b.vtd.manages(dev(USB)));
+        assert!(b.vtd.manages(dev(USB).device()));
         leave(&b.vtd, USB, attach(&b.vtd, USB));
         let nobody = board(Unit::new(u64::MAX, u64::MAX), Unit::new(u64::MAX, u64::MAX), &[], true);
         assert_eq!(nobody.err(), Some(VtdError::NotPresent));
