@@ -25,12 +25,15 @@ pub mod block;
 pub mod cache;
 pub mod consts;
 pub mod crc32c;
+mod dirmap;
 pub mod err;
 pub mod format;
 pub mod allocator;
 pub mod fsck;
 pub mod index;
 pub mod legacy;
+#[cfg(test)]
+mod live_tests;
 pub mod log;
 pub mod mkfs;
 pub mod ops;

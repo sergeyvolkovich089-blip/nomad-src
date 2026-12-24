@@ -6,6 +6,7 @@
 use crate::allocator::Allocator;
 use crate::block::BlockDevice;
 use crate::consts::*;
+use crate::dirmap::{self, DirMaps, LeafRef};
 use crate::err::{HlfsError, HlfsResult};
 use crate::format::cluster::{page_crc_of, Group as DiskGroup};
 use crate::format::dir::{visit_resident, DirEntryRec, DirEntryRef, Hld1Leaf};
@@ -15,9 +16,35 @@ use crate::format::objects::ObjEntry;
 use crate::format::superblock::Superblock;
 use crate::index::TermIndex;
 use crate::log::{Log, MetaView};
+use crate::sip::siphash13;
 use crate::table::Table;
 use crate::txn::{put_object, Stage};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+/// Годится ли каталог для карты: записи идут по хешу через всю цепочку, и
+/// каждый хеш — хеш своего имени.
+pub(crate) struct Order {
+    uuid: [u8; 16],
+    last: u64,
+    sound: bool,
+}
+
+impl Order {
+    pub(crate) fn new(uuid: [u8; 16]) -> Order {
+        Order { uuid, last: 0, sound: true }
+    }
+
+    pub(crate) fn see(&mut self, entry: &DirEntryRef<'_>) {
+        self.sound &= entry.hash >= self.last && entry.hash == siphash13(&self.uuid, entry.name);
+        self.last = entry.hash;
+    }
+
+    /// Пустой лист первого хеша не имеет.
+    pub(crate) fn holds(&self, map: &[LeafRef]) -> bool {
+        self.sound && map.iter().all(|l| l.used > 0)
+    }
+}
 
 /// Ссылка на голову после загрузки.
 #[derive(Clone)]
@@ -109,11 +136,13 @@ pub struct Volume<D: BlockDevice> {
     pub(crate) grouped: bool,
     /// Правок с монтирования ([`Volume::unsynced`]).
     pub(crate) changes: u64,
-    /// Кеш разобранных голов (план №12): `(oid, gen, ссылка)`, LRU
-    /// по ёмкости [`HEAD_CACHE_MAX`]. Попадание — только при
-    /// совпадении gen из таблицы объектов (застраховано от смены
-    /// поколения). Мутация чистит кеш целиком.
-    pub(crate) heads: Vec<(u64, u32, HeadRef)>,
+    /// Кеш разобранных голов (план №12), LRU по ёмкости
+    /// [`HEAD_CACHE_MAX`]: запись таблицы, по которой голова загружена, и
+    /// сама голова. Другая запись таблицы — другая голова; новый образ
+    /// блока (`put_block`) уносит головы из него, откат — все.
+    pub(crate) heads: Vec<(ObjEntry, Arc<HeadRef>)>,
+    /// Карты листьев больших каталогов ([`crate::dirmap`]).
+    pub(crate) dirs: DirMaps,
     /// Хвосты дописывания (спецификация 0.3, §4.8; `crate::tail`).
     pub(crate) tails: alloc::collections::BTreeMap<u64, crate::tail::Tail>,
     /// Байт во всех хвостах.
@@ -228,6 +257,7 @@ impl<D: BlockDevice> Volume<D> {
             grouped: false,
             changes: 0,
             heads: Vec::new(),
+            dirs: DirMaps::default(),
             tails: alloc::collections::BTreeMap::new(),
             tail_bytes: 0,
             index: TermIndex::new(),
@@ -259,7 +289,7 @@ impl<D: BlockDevice> Volume<D> {
     pub fn head_of(&mut self, oid: u64) -> HlfsResult<HeadRef> {
         self.settle(oid)?;
         let oe = self.entry_of(oid)?;
-        self.load_head(&oe)
+        Ok(HeadRef::clone(&*self.load_head(&oe)?))
     }
 
     /// Экстенты объекта (fsck/утилиты).
@@ -267,7 +297,7 @@ impl<D: BlockDevice> Volume<D> {
         self.settle(oid)?;
         let oe = self.entry_of(oid)?;
         let hr = self.load_head(&oe)?;
-        Ok(match &hr {
+        Ok(match &*hr {
             HeadRef::Full(h) => h.extents.clone(),
             HeadRef::Mini(m) => m.extents.clone(),
         })
@@ -300,38 +330,18 @@ impl<D: BlockDevice> Volume<D> {
     /// блока, самоссылки, OID, gen (§4.3). Попадание в кеш — без
     /// обращения к носителю (план №12): READDIR/lookup/stat по уже
     /// читанным объектам не ходят на диск.
-    pub(crate) fn load_head(&mut self, oe: &ObjEntry) -> HlfsResult<HeadRef> {
-        if let Some(hr) = self.head_cache_get(oe) {
-            return Ok(hr);
+    pub(crate) fn load_head(&mut self, oe: &ObjEntry) -> HlfsResult<Arc<HeadRef>> {
+        if let Some(at) = self.heads.iter().position(|(at, _)| at == oe) {
+            // Недавняя — в конце.
+            self.heads[at..].rotate_left(1);
+            return Ok(self.heads[self.heads.len() - 1].1.clone());
         }
-        let hr = self.load_head_uncached(oe)?;
-        self.head_cache_put(oe.oid, oe.gen, &hr);
-        Ok(hr)
-    }
-
-    /// Попадание в кеш голов: запись с тем же OID **и тем же gen**
-    /// (смена поколения — другой объект-состояние), продвигается в
-    /// конец (LRU).
-    fn head_cache_get(&mut self, oe: &ObjEntry) -> Option<HeadRef> {
-        let pos = self
-            .heads
-            .iter()
-            .position(|(oid, gen, _)| *oid == oe.oid && *gen == oe.gen)?;
-        let entry = self.heads.remove(pos);
-        self.heads.push(entry);
-        let (_, _, hr) = self.heads.last().expect("только что вставили");
-        Some(hr.clone())
-    }
-
-    /// Запись в кеш голов с вытеснением самого старого (LRU).
-    fn head_cache_put(&mut self, oid: u64, gen: u32, hr: &HeadRef) {
-        if let Some(pos) = self.heads.iter().position(|(o, g, _)| *o == oid && *g == gen) {
-            self.heads.remove(pos);
-        }
+        let hr = Arc::new(self.load_head_uncached(oe)?);
         if self.heads.len() >= HEAD_CACHE_MAX {
             self.heads.remove(0);
         }
-        self.heads.push((oid, gen, hr.clone()));
+        self.heads.push((oe.clone(), hr.clone()));
+        Ok(hr)
     }
 
     fn load_head_uncached(&mut self, oe: &ObjEntry) -> HlfsResult<HeadRef> {
@@ -402,12 +412,6 @@ impl<D: BlockDevice> Volume<D> {
         }
     }
 
-    /// Чистка кеша голов — любая мутация зовёт (простой инвариант:
-    /// между мутациями кеш честен, во время — пуст).
-    pub(crate) fn heads_invalidate(&mut self) {
-        self.heads.clear();
-    }
-
     /// `stat` (§5) с учётом хвоста дописывания: размер — до его конца,
     /// `pending` — дописываний в нём (версия меняется с каждым).
     pub fn stat(&mut self, oid: u64) -> HlfsResult<StatOut> {
@@ -429,19 +433,19 @@ impl<D: BlockDevice> Volume<D> {
             gen: hr.gen(),
             kind: hr.kind() as u8,
             size: hr.size(),
-            mtime: match &hr {
+            mtime: match &*hr {
                 HeadRef::Full(h) => h.mtime,
                 HeadRef::Mini(m) => m.mtime,
             },
-            ctime: match &hr {
+            ctime: match &*hr {
                 HeadRef::Full(h) => h.ctime,
                 HeadRef::Mini(m) => m.ctime,
             },
-            ver_cur: match &hr {
+            ver_cur: match &*hr {
                 HeadRef::Full(h) => h.ver_cur,
                 HeadRef::Mini(m) => m.ver_cur,
             },
-            ident: match &hr {
+            ident: match &*hr {
                 HeadRef::Full(h) if h.ident.iter().any(|&b| b != 0) => Some(h.ident),
                 _ => None,
             },
@@ -483,27 +487,40 @@ impl<D: BlockDevice> Volume<D> {
             return Err(HlfsError::NotDir);
         }
         // Мини-голова каталога всегда пуста (§4.3).
-        let HeadRef::Full(head) = &hr else {
+        let HeadRef::Full(head) = &*hr else {
             return Ok(());
         };
         if head.flags & HEAD_RESIDENT != 0 {
             return visit_resident(&head.resident, visit);
         }
-        let mut lba = head.ext_tree;
-        let mut hops = 0;
+        self.walk_leaves(head, |_, entry| visit(entry)).map(|_| ())
+    }
+
+    /// Обойти цепочку листьев каталога, проверяя каждый; `visit` получает
+    /// и номер листа.
+    pub(crate) fn walk_leaves(
+        &mut self,
+        head: &Head,
+        mut visit: impl FnMut(usize, DirEntryRef<'_>),
+    ) -> HlfsResult<Vec<LeafRef>> {
+        let mut leaves = Vec::new();
         let mut buf = [0u8; BLK];
+        let mut lba = head.ext_tree;
         while lba != 0 {
-            if hops > 4096 {
-                return Err(HlfsError::Corrupt("HLD1 chain too long".into()));
-            }
-            if lba >= self.sb.vol_blocks {
-                return Err(HlfsError::Corrupt(alloc::format!("HLD1 {lba} out of range")));
+            if lba >= self.sb.vol_blocks || leaves.len() > 4096 {
+                return Err(HlfsError::Corrupt(alloc::format!("HLD1 {lba}: цепочка каталога {}", head.oid)));
             }
             self.read_meta(lba, &mut buf)?;
-            lba = Hld1Leaf::visit(&buf, lba, &mut visit)?;
-            hops += 1;
+            let (mut first, mut used) = (None, 0);
+            let next = Hld1Leaf::visit(&buf, lba, |entry| {
+                first.get_or_insert(entry.hash);
+                used += entry.packed_len() as u32;
+                visit(leaves.len(), entry);
+            })?;
+            leaves.push(LeafRef { lba, first: first.unwrap_or(0), used });
+            lba = next;
         }
-        Ok(())
+        Ok(leaves)
     }
 
     /// `lookup(dir, имя)` (§5). Грамматика `имя;версия` — M3 (ЗВ-4).
@@ -512,14 +529,69 @@ impl<D: BlockDevice> Volume<D> {
             return Err(HlfsError::Unsupported("version grammar (M3)"));
         }
         DirEntryRec::validate_name(name)?;
+        let oe = self.entry_of(dir_oid)?;
+        let hr = self.load_head(&oe)?;
+        if hr.kind() != KIND_DIR {
+            return Err(HlfsError::NotDir);
+        }
+        let found = match &*hr {
+            HeadRef::Full(head) => self.find_entry(head, name)?,
+            HeadRef::Mini(_) => None,
+        };
+        self.entry_of(found.ok_or(HlfsError::Noent)?)
+    }
+
+    /// OID под этим именем. Первый поиск проверяет каталог целиком, включая
+    /// листья после найденного; следующие — лист, который читают.
+    fn find_entry(&mut self, head: &Head, name: &[u8]) -> HlfsResult<Option<u64>> {
         let mut found = None;
-        // Проверяем весь каталог, включая блоки после первого совпадения.
-        self.visit_dir(dir_oid, |entry| {
+        if head.flags & HEAD_RESIDENT != 0 {
+            visit_resident(&head.resident, |entry| {
+                if found.is_none() && entry.name == name {
+                    found = Some(entry.oid);
+                }
+            })?;
+            return Ok(found);
+        }
+        if let Some(map) = self.dirs.take(head.oid) {
+            if let Some(found) = self.find_by_map(&map, name)? {
+                self.dirs.put(head.oid, map);
+                return Ok(found);
+            }
+        }
+        let mut order = Order::new(self.sb.uuid);
+        let map = self.walk_leaves(head, |_, entry| {
+            order.see(&entry);
             if found.is_none() && entry.name == name {
                 found = Some(entry.oid);
             }
         })?;
-        self.entry_of(found.ok_or(HlfsError::Noent)?)
+        if order.holds(&map) {
+            self.dirs.put(head.oid, map);
+        }
+        Ok(found)
+    }
+
+    /// Поиск по карте; `None` — лист не тот, что в ней: верить ей нельзя.
+    fn find_by_map(&mut self, map: &[LeafRef], name: &[u8]) -> HlfsResult<Option<Option<u64>>> {
+        let mut buf = [0u8; BLK];
+        for at in dirmap::span(map, siphash13(&self.sb.uuid, name)) {
+            self.read_meta(map[at].lba, &mut buf)?;
+            let (mut first, mut found) = (None, None);
+            let next = Hld1Leaf::visit(&buf, map[at].lba, |entry| {
+                first.get_or_insert(entry.hash);
+                if found.is_none() && entry.name == name {
+                    found = Some(entry.oid);
+                }
+            })?;
+            if first != Some(map[at].first) || next != map.get(at + 1).map_or(0, |l| l.lba) {
+                return Ok(None);
+            }
+            if found.is_some() {
+                return Ok(Some(found));
+            }
+        }
+        Ok(Some(None))
     }
 
     /// Разбор пути `/a/b/c`.
@@ -571,7 +643,7 @@ impl<D: BlockDevice> Volume<D> {
         if out.is_empty() {
             return Ok(());
         }
-        match &hr {
+        match &*hr {
             HeadRef::Full(h) if h.flags & HEAD_RESIDENT != 0 => {
                 out.copy_from_slice(&h.resident[off as usize..off as usize + out.len()]);
                 Ok(())
@@ -727,7 +799,7 @@ impl<D: BlockDevice> Volume<D> {
             pages_bad: Vec::new(),
         };
         let cap = hr.cap() as u64;
-        let extents: &[Extent] = match &hr {
+        let extents: &[Extent] = match &*hr {
             HeadRef::Full(h) => &h.extents,
             HeadRef::Mini(m) => &m.extents,
         };

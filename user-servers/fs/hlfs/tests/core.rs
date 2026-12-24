@@ -314,7 +314,7 @@ fn superblock_read_error_uses_redundant_copy() {
 }
 
 #[test]
-fn lookup_checks_later_directory_leaves_after_a_match() {
+fn a_damaged_directory_leaf_is_never_taken_for_an_absent_name() {
     let mut dev = MemDevice::new(VOL_BLOCKS);
     mkfs(&mut dev, &opts(vec![], 0)).expect("mkfs");
     let mut vol = Volume::mount(dev).expect("mount");
@@ -338,8 +338,19 @@ fn lookup_checks_later_directory_leaves_after_a_match() {
     let last = vol.readdir(root).unwrap().pop().unwrap();
     assert_eq!(vol.lookup(root, &last.name).unwrap().oid, last.oid);
 
+    vol.dev.read_block(first_leaf.next_lba, &mut buf).unwrap();
+    let damaged = Hld1Leaf::parse(&buf, first_leaf.next_lba).unwrap();
     vol.dev.flip_bit(first_leaf.next_lba as usize * BLK, 0);
+    // A directory already checked: a search reads the leaf of its name.
+    assert_eq!(vol.lookup(root, &first.name).unwrap().oid, first.oid);
+    assert!(matches!(vol.lookup(root, &damaged.entries[0].name), Err(HlfsError::Corrupt(_))));
+    // Damage once met refuses the directory: the search goes over it whole again.
     assert!(matches!(vol.lookup(root, &first.name), Err(HlfsError::Corrupt(_))));
+    // So does the first search of a mounted volume, also after a match.
+    let mut vol = Volume::mount(vol.into_device()).expect("mount");
+    for _ in 0..2 {
+        assert!(matches!(vol.lookup(root, &first.name), Err(HlfsError::Corrupt(_))));
+    }
 }
 
 #[test]

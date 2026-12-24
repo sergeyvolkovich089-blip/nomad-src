@@ -10,13 +10,15 @@
 
 use crate::block::BlockDevice;
 use crate::consts::*;
+use crate::dirmap::{self, LeafRef};
 use crate::err::{HlfsError, HlfsResult};
 use crate::format::cluster::{page_crc_of, Group as DiskGroup, GroupEntry};
 use crate::format::dir::{pack_resident, parse_resident, DirEntryRec, Hld1Leaf, HLD_ROOM};
 use crate::format::head::{check_extent_layout, Extent, Head, Hlp1Block};
 use crate::format::objects::ObjEntry;
 use crate::index::IndexUndo;
-use crate::volume::{HeadRef, Volume};
+use crate::sip::siphash13;
+use crate::volume::{HeadRef, Order, Volume};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -50,7 +52,18 @@ struct DirLeaf {
 
 impl DirLeaf {
     fn of(entries: Vec<DirEntryRec>) -> DirLeaf {
-        DirLeaf { lba: 0, next: 0, first: entries.first().map_or(0, |e| e.hash), used: used(&entries), entries: Some(entries) }
+        let mut leaf = DirLeaf { lba: 0, next: 0, first: 0, used: 0, entries: Some(entries) };
+        leaf.measure();
+        leaf
+    }
+
+    /// Первый хеш и размер — по записям после правки. Опустевший лист хранит
+    /// прежний хеш: по нему ищут место новой записи, и порядок не рвётся.
+    fn measure(&mut self) {
+        if let Some(entries) = &self.entries {
+            self.first = entries.first().map_or(self.first, |e| e.hash);
+            self.used = used(entries);
+        }
     }
 }
 
@@ -196,9 +209,9 @@ impl<D: BlockDevice> Volume<D> {
     /// (§4.3) в той же операции.
     fn head_for_write(&mut self, oid: u64) -> HlfsResult<Head> {
         let oe = self.entry_of(oid)?;
-        let m = match self.load_head(&oe)? {
-            HeadRef::Full(h) => return Ok(h),
-            HeadRef::Mini(m) => m,
+        let m = match &*self.load_head(&oe)? {
+            HeadRef::Full(h) => return Ok(h.clone()),
+            HeadRef::Mini(m) => m.clone(),
         };
         let mut h = Head::new_file(m.oid, m.gen);
         h.kind = m.kind;
@@ -238,8 +251,6 @@ impl<D: BlockDevice> Volume<D> {
         let mut buf = Box::new([0u8; BLK]);
         head.pack_into(&mut buf);
         self.put_block(head.self_lba, buf);
-        // Разобранная прежде — та же пара (OID, поколение), но не те байты.
-        self.heads_invalidate();
     }
 
     /// Новое поколение содержимого: голова и запись таблицы.
@@ -259,11 +270,11 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Объекта больше нет: блоки свободны, записи таблицы нет.
     fn drop_object(&mut self, oe: &ObjEntry) -> HlfsResult<()> {
-        match self.load_head(oe)? {
+        match &*self.load_head(oe)? {
             HeadRef::Full(h) => {
                 h.extents.iter().for_each(|e| self.drop_extent(e));
                 if h.kind == KIND_DIR && h.flags & HEAD_RESIDENT == 0 {
-                    for leaf in self.dir_leaves(&h, &[])? {
+                    for leaf in self.walk_leaves(h, |_, _| {})? {
                         self.drop_run(leaf.lba, 1);
                     }
                 }
@@ -285,54 +296,76 @@ impl<D: BlockDevice> Volume<D> {
 
     // ---- Каталоги --------------------------------------------------------------
 
-    /// Цепочка листьев каталога. Листья с записями объектов из `gone`
-    /// сразу разобраны и без них.
-    fn dir_leaves(&mut self, head: &Head, gone: &[u64]) -> HlfsResult<Vec<DirLeaf>> {
-        let mut out: Vec<DirLeaf> = Vec::new();
-        let mut buf = [0u8; BLK];
-        let mut lba = head.ext_tree;
-        while lba != 0 {
-            if lba >= self.sb.vol_blocks || out.len() > 4096 {
-                return Err(HlfsError::Corrupt(format!("HLD1 {lba}: цепочка каталога {}", head.oid)));
-            }
-            self.read_meta(lba, &mut buf)?;
-            let (mut first, mut bytes, mut hit) = (None, 0, false);
-            let next = Hld1Leaf::visit(&buf, lba, |e| {
-                first.get_or_insert(e.hash);
-                bytes += e.packed_len();
-                hit |= gone.contains(&e.oid);
-            })?;
-            let mut leaf = DirLeaf { lba, next, first: first.unwrap_or(0), used: bytes, entries: None };
-            if hit {
-                let mut entries = Hld1Leaf::parse(&buf, lba)?.entries;
-                entries.retain(|e| !gone.contains(&e.oid));
-                leaf = DirLeaf { lba, next, ..DirLeaf::of(entries) };
-            }
-            out.push(leaf);
-            lba = next;
+    /// Листья каталога для правки, уже без записей `gone` (объект и его
+    /// имя), и годится ли каталог для карты. По карте читаются только листья
+    /// этих имён, без неё — вся цепочка.
+    fn leaves_without(&mut self, head: &Head, gone: &[(u64, &[u8])]) -> HlfsResult<(Vec<DirLeaf>, bool)> {
+        let known = self.dirs.take(head.oid);
+        let mapped = known.is_some();
+        let mut order = Order::new(self.sb.uuid);
+        let mut hit: Vec<usize> = Vec::new();
+        let map = match known {
+            Some(map) => map,
+            None => self.walk_leaves(head, |at, e| {
+                order.see(&e);
+                if gone.iter().any(|(oid, _)| *oid == e.oid) {
+                    hit.push(at);
+                }
+            })?,
+        };
+        let sound = mapped || order.holds(&map);
+        let mut leaves: Vec<DirLeaf> = Vec::with_capacity(map.len() + 1);
+        for (at, l) in map.iter().enumerate() {
+            let next = map.get(at + 1).map_or(0, |l| l.lba);
+            leaves.push(DirLeaf { lba: l.lba, next, first: l.first, used: l.used as usize, entries: None });
         }
-        Ok(out)
+        if mapped {
+            for (oid, name) in gone {
+                let span = dirmap::span(&map, siphash13(&self.sb.uuid, name));
+                let mut found = false;
+                for at in span {
+                    if self.leaf_entries(&mut leaves[at])?.iter().any(|e| e.oid == *oid) {
+                        hit.push(at);
+                        found = true;
+                    }
+                }
+                if !found {
+                    return Err(HlfsError::Corrupt(format!("каталог {}: карта без записи объекта {oid}", head.oid)));
+                }
+            }
+        }
+        for at in hit {
+            let leaf = &mut leaves[at];
+            self.leaf_entries(leaf)?.retain(|e| !gone.iter().any(|(oid, _)| *oid == e.oid));
+        }
+        Ok((leaves, sound))
     }
 
     fn leaf_entries<'a>(&mut self, leaf: &'a mut DirLeaf) -> HlfsResult<&'a mut Vec<DirEntryRec>> {
         if leaf.entries.is_none() {
             let mut buf = [0u8; BLK];
             self.read_meta(leaf.lba, &mut buf)?;
-            leaf.entries = Some(Hld1Leaf::parse(&buf, leaf.lba)?.entries);
+            let read = Hld1Leaf::parse(&buf, leaf.lba)?;
+            if read.next_lba != leaf.next || read.entries.first().map_or(0, |e| e.hash) != leaf.first {
+                return Err(HlfsError::Corrupt(format!("HLD1 {}: лист не тот, что в карте", leaf.lba)));
+            }
+            leaf.entries = Some(read.entries);
         }
         Ok(leaf.entries.get_or_insert_with(Vec::new))
     }
 
-    /// Правка каталога: убрать записи объектов `gone`, добавить `new`.
-    fn edit_dir(&mut self, dir: u64, gone: &[u64], new: Option<DirEntryRec>) -> HlfsResult<()> {
+    /// Правка каталога: убрать записи `gone` (объект и его имя), добавить
+    /// `new`. Карта каталога после неё — для новых листьев.
+    fn edit_dir(&mut self, dir: u64, gone: &[(u64, &[u8])], new: Option<DirEntryRec>) -> HlfsResult<()> {
         let mut head = self.head_for_write(dir)?;
         let resident = head.flags & HEAD_RESIDENT != 0;
-        let mut leaves = if resident {
+        let (mut leaves, sound) = if resident {
             let mut entries = parse_resident(&head.resident)?;
-            entries.retain(|e| !gone.contains(&e.oid));
-            alloc::vec![DirLeaf::of(entries)]
+            entries.retain(|e| !gone.iter().any(|(oid, _)| *oid == e.oid));
+            let sound = entries.iter().all(|e| e.hash == siphash13(&self.sb.uuid, &e.name));
+            (alloc::vec![DirLeaf::of(entries)], sound)
         } else {
-            self.dir_leaves(&head, gone)?
+            self.leaves_without(&head, gone)?
         };
         if leaves.is_empty() {
             leaves.push(DirLeaf::of(Vec::new()));
@@ -357,9 +390,7 @@ impl<D: BlockDevice> Volume<D> {
                     let right = entries.split_off(cut.unwrap_or(0).max(1));
                     leaves.insert(at + 1, DirLeaf::of(right));
                 }
-                let leaf = &mut leaves[at];
-                let (lba, next) = (leaf.lba, leaf.next);
-                *leaf = DirLeaf { lba, next, ..DirLeaf::of(leaf.entries.take().unwrap_or_default()) };
+                leaves[at].measure();
             }
             at += 1;
         }
@@ -378,7 +409,9 @@ impl<D: BlockDevice> Volume<D> {
             let leaf = &mut leaves[at];
             let entries = self.leaf_entries(leaf)?;
             entries.extend(more);
-            (leaf.first, leaf.used) = (entries.first().map_or(0, |e| e.hash), used(entries));
+            // Соседи могли стоять не по порядку: лист без него не читается.
+            entries.sort_by(|a, b| (a.hash, &a.name).cmp(&(b.hash, &b.name)));
+            leaf.measure();
             if right.lba != 0 {
                 self.drop_run(right.lba, 1);
             }
@@ -415,6 +448,10 @@ impl<D: BlockDevice> Volume<D> {
             head.resident = [0u8; RESIDENT_MAX];
             head.ext_tree = next;
             self.put_head(&head);
+        }
+        if sound && leaves.iter().all(|l| l.used > 0) {
+            let map = leaves.iter().map(|l| LeafRef { lba: l.lba, first: l.first, used: l.used as u32 }).collect();
+            self.dirs.put(dir, map);
         }
         for leaf in leaves {
             if let Some(entries) = leaf.entries {
@@ -799,7 +836,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let target = self.lookup(dir_oid, name)?;
         self.guard_unlink(&target)?;
-        self.edit_dir(dir_oid, &[target.oid], None)?;
+        self.edit_dir(dir_oid, &[(target.oid, name)], None)?;
         self.drop_object(&target)?;
         Ok(target.oid)
     }
@@ -880,11 +917,12 @@ impl<D: BlockDevice> Volume<D> {
         let entry = DirEntryRec::new(target.oid, target.kind, new_name, &self.sb.uuid)?;
         let gone = replaced.as_ref().map(|rp| rp.oid);
         if old_dir == new_dir {
-            let both = [target.oid, gone.unwrap_or(target.oid)];
-            self.edit_dir(old_dir, &both, Some(entry))?;
+            let both = [(target.oid, old_name), (gone.unwrap_or(target.oid), new_name)];
+            self.edit_dir(old_dir, &both[..1 + gone.iter().len()], Some(entry))?;
         } else {
-            self.edit_dir(old_dir, &[target.oid], None)?;
-            self.edit_dir(new_dir, gone.as_slice(), Some(entry))?;
+            self.edit_dir(old_dir, &[(target.oid, old_name)], None)?;
+            let replaced = gone.map(|oid| (oid, new_name));
+            self.edit_dir(new_dir, replaced.as_slice(), Some(entry))?;
         }
         if let Some(rp) = &replaced {
             self.drop_object(rp)?;

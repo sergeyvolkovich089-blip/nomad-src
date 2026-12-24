@@ -55,6 +55,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Новое состояние блока метаданных.
     pub(crate) fn put_block(&mut self, lba: u64, image: Block) {
+        self.heads.retain(|(at, _)| at.lba != lba);
         self.stage.blocks.insert(lba, image);
     }
 
@@ -133,8 +134,6 @@ impl<D: BlockDevice> Volume<D> {
         if !was_grouped && r.is_ok() && !self.fits() {
             r = Err(HlfsError::NoSpace);
         }
-        // Операция меняла головы: разобранные прежде — устарели.
-        self.heads_invalidate();
         if r.is_err() {
             if was_grouped {
                 self.grouped = false;
@@ -149,6 +148,12 @@ impl<D: BlockDevice> Volume<D> {
 
     fn rollback(&mut self) {
         let stage = core::mem::take(&mut self.stage);
+        // Разобранное после правки описывает то, чего не стало. Отказ до
+        // первой правки (имя занято, имени нет) кешей не стоит.
+        if !(stage.blocks.is_empty() && stage.objects.is_empty()) {
+            self.heads.clear();
+            self.dirs.clear();
+        }
         for (lba, n) in stage.taken {
             self.alloc.free_run(lba, n);
         }
@@ -427,7 +432,6 @@ impl<D: BlockDevice> Volume<D> {
         self.grouped = false;
         self.index_rollback();
         self.rollback();
-        self.heads_invalidate();
     }
 
     /// Группа открыта?
