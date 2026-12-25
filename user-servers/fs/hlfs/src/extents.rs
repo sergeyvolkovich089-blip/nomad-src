@@ -12,23 +12,39 @@
 use crate::block::BlockDevice;
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
-use crate::format::cluster::{page_crc_of, Group, GroupEntry};
+use crate::format::cluster::{page_crc_of, Group, GroupEntry, GRPE_LEN, GRP_APART, GRP_ENTRIES_OFF};
 use crate::format::extent::{pages_of, Body, ExtNode, Extent, Place, HLX1_INNER_MAX, HLX1_LEAF_MAX, HLX1_LEVEL_MAX};
 use crate::format::head::Head;
 use crate::volume::Volume;
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 
-/// Блоков, до которых прогон данных собирается в памяти и уходит одной
-/// записью; длиннее — страницы пишутся прямо из буфера вызывающего.
-const GATHER_BLOCKS: u64 = 64;
+/// Блоков в записи, которую собирают в памяти из кусков.
+const GATHER_BLOCKS: usize = 128;
+
+/// Столько страниц подряд уходят на диск прямо из буфера вызывающего.
+const DIRECT_BLOCKS: usize = 64;
+
+/// Записей во всех разобранных заголовках, которые держит память: около
+/// мегабайта.
+const ENTRIES_KNOWN: usize = 1 << 15;
+
+/// Записей в группе, если у каждой одна страница: 42 + 32·126 ≤ 4092.
+pub(crate) const GROUP_ENTRIES_MAX: usize = (BLK - 4 - GRP_ENTRIES_OFF) / (GRPE_LEN + 4);
 
 /// Заголовок группы и страницы сразу за ним читаются одним запросом, если
 /// страниц не больше: у файла, переписанного вразброс, группы — по одной.
 const WITH_HEADER: u64 = 8;
 
+const _: () = assert!(FULL_EXTS <= HLX1_LEAF_MAX);
+
 /// Записей в голове и в узлах дерева. Формат задаёт только верхние
-/// пределы; тесты ставят меньше, чтобы дерево росло на маленьком томе.
+/// пределы; тесты ставят меньше, чтобы дерево росло на маленьком томе. В
+/// лист помещается вся голова: на это рассчитано место, обещанное ждущим
+/// записям ([`crate::pending`]).
 #[derive(Debug, Clone, Copy)]
 pub struct MapLimits {
     pub head: usize,
@@ -71,45 +87,186 @@ struct Kid {
     count: usize,
 }
 
-/// Правка карты: страницы `[a, b)` меняются на `new`.
+/// Правка: страницы `[a, b)` карты — теперь `new`.
+pub(crate) struct Edit {
+    pub(crate) a: u64,
+    pub(crate) b: u64,
+    pub(crate) new: Vec<Extent>,
+}
+
+/// Правки карты за один обход: по порядку, без перекрытий.
 struct Splice<'a> {
     oid: u64,
     born: u32,
-    a: u64,
-    b: u64,
-    /// Правится конец файла: узлы набиваются доверху, дальше растёт он же.
-    at_end: bool,
-    new: &'a [Extent],
+    /// Страниц в карте до правки.
+    pages: u64,
+    edits: &'a [Edit],
     /// Экстенты, которых больше нет.
     gone: Vec<Extent>,
 }
 
+/// Что из правок достаётся узлу: его страницы до `spill` забрал сосед
+/// слева, а новые экстенты правок `own` кладёт он.
+#[derive(Clone)]
+struct Share {
+    spill: u64,
+    own: Range<usize>,
+}
+
 impl Splice<'_> {
-    /// Список экстентов со страницы `first` после правки; `new` кладёт
-    /// только тот, кому принадлежит `a`.
-    fn apply(&mut self, old: &[Extent], first: u64, mine: bool) -> Vec<Extent> {
-        let mut out = Vec::with_capacity(old.len() + self.new.len() + 1);
-        let mut right = Vec::new();
-        let mut at = first;
-        for e in old {
-            let next = at + u64::from(e.pages);
-            let (from, to) = (self.a.clamp(at, next), self.b.clamp(at, next));
-            if from > at {
-                e.part(0, (from - at) as u32).push(&mut out);
-            }
-            if to > from {
-                self.gone.push(e.part((from - at) as u32, (to - from) as u32));
-            }
-            if next > to {
-                right.push(e.part((to.max(from) - at) as u32, (next - to.max(from)) as u32));
-            }
-            at = next;
+    /// Список экстентов со страницы `first` после правки.
+    fn apply(&mut self, old: &[Extent], first: u64, share: &Share) -> Vec<Extent> {
+        let own = &self.edits[share.own.clone()];
+        let mut out = Vec::with_capacity(old.len() + 2 * own.len());
+        let mut left = Walk { list: old, at: first, done: 0 };
+        left.upto(share.spill, |e| self.gone.push(e));
+        for edit in own {
+            left.upto(edit.a, |e| e.push(&mut out));
+            edit.new.iter().for_each(|e| e.push(&mut out));
+            left.upto(edit.b, |e| self.gone.push(e));
         }
-        if mine {
-            self.new.iter().for_each(|e| e.push(&mut out));
-        }
-        right.into_iter().for_each(|e| e.push(&mut out));
+        left.upto(u64::MAX, |e| e.push(&mut out));
         out
+    }
+
+    /// Где кончается узел, стоявший до страницы `end`: новые страницы целиком
+    /// лежат у своего узла, даже если меняли и начало следующего, а конец
+    /// файла ходит.
+    fn end_of(&self, share: &Share, end: u64) -> u64 {
+        match self.edits[share.own.clone()].last() {
+            Some(e) if e.b >= end => e.a + e.new.iter().map(|e| u64::from(e.pages)).sum::<u64>(),
+            _ => end,
+        }
+    }
+}
+
+/// Проход по списку экстентов: `at` — страница, на которой он стоит, `done` —
+/// сколько страниц первого экстента позади.
+struct Walk<'a> {
+    list: &'a [Extent],
+    at: u64,
+    done: u32,
+}
+
+impl Walk<'_> {
+    /// Отдать всё до страницы `page`; экстент на границе режется.
+    fn upto(&mut self, page: u64, mut f: impl FnMut(Extent)) {
+        while let Some((e, rest)) = self.list.split_first().filter(|_| self.at < page) {
+            let n = u64::from(e.pages - self.done).min(page - self.at) as u32;
+            f(e.part(self.done, n));
+            (self.at, self.done) = (self.at + u64::from(n), self.done + n);
+            if self.done == e.pages {
+                (self.list, self.done) = (rest, 0);
+            }
+        }
+    }
+}
+
+/// Кусок файла: первая страница и байты. Длина не кратна странице, только
+/// если дальше в ней нули: файл здесь кончается или кончался.
+pub(crate) type Piece<'a> = (u64, &'a [u8]);
+
+/// Запись группы: страницы файла с `page`, лежащие с блока `lba`.
+struct Part<'a> {
+    page: u64,
+    lba: u64,
+    bytes: &'a [u8],
+}
+
+impl Part<'_> {
+    fn pages(&self) -> u64 {
+        pages_of(self.bytes.len() as u64)
+    }
+}
+
+/// Разобранные заголовки групп, давно не нужные уходят первыми. Файл,
+/// переписанный вразброс, на каждые 16 страниц читает столько же групп, а
+/// всего их у него немного. Записанная группа не меняется; новую на том же
+/// месте встречает [`Volume::write_group`].
+#[derive(Default)]
+pub(crate) struct Groups {
+    known: BTreeMap<u64, (u64, Arc<Group>)>,
+    clock: u64,
+    entries: usize,
+}
+
+impl Groups {
+    fn get(&mut self, lba: u64) -> Option<Arc<Group>> {
+        self.clock += 1;
+        let (used, group) = self.known.get_mut(&lba)?;
+        *used = self.clock;
+        Some(Arc::clone(group))
+    }
+
+    /// Группа в один кусок читается вместе со страницами, такие не нужны.
+    fn put(&mut self, lba: u64, group: &Arc<Group>) {
+        self.forget(lba);
+        if group.entries.len() < 2 {
+            return;
+        }
+        self.entries += group.entries.len();
+        self.known.insert(lba, (self.clock, Arc::clone(group)));
+        if self.entries > ENTRIES_KNOWN {
+            // Сразу восьмую часть: искать самый старый на каждое чтение дорого.
+            let mut used: Vec<u64> = self.known.values().map(|(used, _)| *used).collect();
+            let old = used.len().div_ceil(8);
+            let oldest = *used.select_nth_unstable(old).1;
+            self.known.retain(|_, (used, _)| *used >= oldest);
+            self.entries = self.known.values().map(|(_, g)| g.entries.len()).sum();
+        }
+    }
+
+    fn forget(&mut self, lba: u64) {
+        if let Some((_, group)) = self.known.remove(&lba) {
+            self.entries -= group.entries.len();
+        }
+    }
+}
+
+/// Прогон блоков, который ждёт записи.
+struct Run {
+    lba: u64,
+    bytes: Vec<u8>,
+}
+
+/// Что из кусков ещё не записано: с куска `at`, без `done` его страниц.
+#[derive(Clone)]
+struct Cursor<'a> {
+    pieces: &'a [Piece<'a>],
+    at: usize,
+    done: u64,
+}
+
+impl<'a> Cursor<'a> {
+    fn is_empty(&self) -> bool {
+        self.at == self.pieces.len()
+    }
+
+    /// Записи следующей группы на прогонах `runs`: сколько есть места, сколько
+    /// помещается под заголовок и не больше целых кластеров, чем в группе
+    /// из них одних. Запись не длиннее кластера.
+    fn group(&mut self, runs: &[(u64, u64)], cap: u32) -> Vec<Part<'a>> {
+        let mut parts: Vec<Part<'a>> = Vec::new();
+        let mut pages = 0;
+        for &(mut lba, mut room) in runs {
+            while room > 0 && !self.is_empty() {
+                let header = (BLK - 4 - GRP_ENTRIES_OFF).saturating_sub((parts.len() + 1) * GRPE_LEN) / 4;
+                let most = (header as u64).min(group_pages(cap) as u64).saturating_sub(pages);
+                let (page, bytes) = self.pieces[self.at];
+                let n = (pages_of(bytes.len() as u64) - self.done).min(room).min(most).min(u64::from(cap) / BLK as u64);
+                if n == 0 {
+                    return parts;
+                }
+                let (from, to) = (self.done as usize * BLK, (self.done + n) as usize * BLK);
+                parts.push(Part { page: page + self.done, lba, bytes: &bytes[from..to.min(bytes.len())] });
+                self.done += n;
+                if to >= bytes.len() {
+                    (self.at, self.done) = (self.at + 1, 0);
+                }
+                (lba, room, pages) = (lba + n, room - n, pages + n);
+            }
+        }
+        parts
     }
 }
 
@@ -225,62 +382,63 @@ impl<D: BlockDevice> Volume<D> {
 
     // ---- Правка ----------------------------------------------------------------
 
-    /// Страницы `[a, b)` карты длиной `pages` — теперь `new`. Прежние
-    /// экстенты этих страниц теряют их, узлы и голова правятся на месте.
-    /// Новая длина файла — забота вызывающего.
-    pub(crate) fn splice(&mut self, head: &mut Head, pages: u64, a: u64, b: u64, new: &[Extent]) -> HlfsResult<()> {
-        if a == b && new.is_empty() {
-            return Ok(());
-        }
-        debug_assert!(a <= b && b <= pages);
-        let mut edit = Splice { oid: head.oid, born: head.ver_cur + 1, a, b, at_end: b == pages, new, gone: Vec::new() };
+    /// Правки карты длиной `pages`: прежние экстенты этих страниц теряют
+    /// их, узлы и голова правятся на месте, каждый — один раз. Новая длина
+    /// файла — забота вызывающего.
+    pub(crate) fn splice(&mut self, head: &mut Head, pages: u64, edits: &[Edit]) -> HlfsResult<()> {
+        debug_assert!(edits.windows(2).all(|w| w[0].b <= w[1].a) && edits.iter().all(|e| e.a <= e.b && e.b <= pages));
+        let mut edit = Splice { oid: head.oid, born: head.ver_cur + 1, pages, edits, gone: Vec::new() };
+        let all = Share { spill: 0, own: 0..edits.len() };
         if head.ext_tree == 0 {
-            head.extents = edit.apply(&head.extents, 0, true);
+            head.extents = edit.apply(&head.extents, 0, &all);
         } else {
-            let (level, kids) = self.splice_node(&mut edit, head.ext_tree, None, (0, pages), true)?;
-            self.plant(head, level, kids, edit.at_end)?;
+            let (level, kids) = self.splice_node(&mut edit, head.ext_tree, None, (0, pages), &all)?;
+            let grows = edits.last().is_some_and(|e| e.b == pages);
+            self.plant(head, level, kids, grows)?;
         }
-        edit.gone.iter().try_for_each(|e| self.lose(e))
+        self.lose(edit.gone)
     }
 
     /// Правка узла со страницами `[first, end)`; возвращает его уровень и
     /// то, что от него осталось: ничего, один узел или несколько.
-    fn splice_node(&mut self, edit: &mut Splice<'_>, lba: u64, level: Option<u16>, (first, end): (u64, u64), mine: bool) -> HlfsResult<(u16, Vec<Kid>)> {
+    fn splice_node(&mut self, edit: &mut Splice<'_>, lba: u64, level: Option<u16>, (first, end): (u64, u64), share: &Share) -> HlfsResult<(u16, Vec<Kid>)> {
         let node = self.load_node(edit.oid, lba, level, (first, end))?;
+        // Правится конец файла: последний узел набивается доверху, дальше
+        // растёт он же.
+        let grows = end == edit.pages && edit.edits[share.own.clone()].last().is_some_and(|e| e.b == end);
+        // Начало узла уходит только вместе с его страницами.
+        let start = share.spill.max(first);
         let kids = match node.body {
             Body::Leaf(extents) => {
-                let list = edit.apply(&extents, first, mine);
-                // Начало листа уходит только вместе с его страницами.
-                let first = if edit.a > first || (mine && !edit.new.is_empty()) { first } else { edit.b.max(first) };
-                return Ok((0, self.put_nodes(edit, 0, Some(lba), first, Body::Leaf(list))?));
+                let list = edit.apply(&extents, first, share);
+                return Ok((0, self.put_nodes(edit, 0, Some(lba), start, Body::Leaf(list), grows)?));
             }
             Body::Inner(kids) => kids,
         };
         let level = node.level - 1;
-        let owner = kids.partition_point(|k| k.0 <= edit.a).saturating_sub(1);
         let mut out: Vec<Kid> = Vec::with_capacity(kids.len() + 1);
+        let mut part = share.clone();
         for (i, &(from, kid)) in kids.iter().enumerate() {
             let to = kids.get(i + 1).map_or(end, |k| k.0);
-            let mine = mine && i == owner;
-            if (mine && !edit.new.is_empty()) || (to > edit.a && from < edit.b) {
-                out.extend(self.splice_node(edit, kid, Some(level), (from, to), mine)?.1);
+            // Последнему — и правки, которые начинаются на его конце.
+            let last = i + 1 == kids.len();
+            let mine = edit.edits[part.own.clone()].iter().take_while(|e| last || e.a < to).count();
+            let own = part.own.start..part.own.start + mine;
+            if mine > 0 || part.spill > from {
+                out.extend(self.splice_node(edit, kid, Some(level), (from, to), &Share { spill: part.spill, own: own.clone() })?.1);
             } else {
                 out.push(Kid { first: from, lba: kid, count: 0 });
             }
+            part.spill = edit.edits[own.clone()].last().map_or(part.spill, |e| part.spill.max(e.b));
+            part.own.start = own.end;
         }
-        // Новые страницы целиком лежат у своего узла, даже если меняли и
-        // начало следующих: конец его — там, где они кончились.
-        let end = match mine && edit.b >= end {
-            true => edit.a + edit.new.iter().map(|e| u64::from(e.pages)).sum::<u64>(),
-            false => end,
-        };
-        self.join_sparse(edit, level, &mut out, end)?;
+        self.join_sparse(edit, level, &mut out, edit.end_of(share, end))?;
         let list: Vec<(u64, u64)> = out.iter().map(|k| (k.first, k.lba)).collect();
         if list == kids {
             return Ok((node.level, alloc::vec![Kid { first, lba, count: list.len() }]));
         }
         let first = list.first().map_or(first, |k| k.0);
-        Ok((node.level, self.put_nodes(edit, node.level, Some(lba), first, Body::Inner(list))?))
+        Ok((node.level, self.put_nodes(edit, node.level, Some(lba), first, Body::Inner(list), grows)?))
     }
 
     /// Правленые узлы, заполненные меньше чем на четверть, — к соседу, если
@@ -288,41 +446,41 @@ impl<D: BlockDevice> Volume<D> {
     fn join_sparse(&mut self, edit: &Splice<'_>, level: u16, kids: &mut Vec<Kid>, end: u64) -> HlfsResult<()> {
         let cap = if level == 0 { self.map_limits.leaf } else { self.map_limits.inner };
         let mut at = 0;
-        while at < kids.len() && kids.len() > 1 {
+        'kids: while at < kids.len() {
             if kids[at].count == 0 || kids[at].count >= cap / 4 {
                 at += 1;
                 continue;
             }
-            let left = if at + 1 < kids.len() { at } else { at - 1 };
-            let (l, r) = (kids[left], kids[left + 1]);
-            let stop = kids.get(left + 2).map_or(end, |k| k.first);
-            let into = self.load_node(edit.oid, l.lba, Some(level), (l.first, r.first))?;
-            let from = self.load_node(edit.oid, r.lba, Some(level), (r.first, stop))?;
-            let body = match (into.body, from.body) {
-                (Body::Leaf(mut a), Body::Leaf(b)) if a.len() + b.len() <= cap / 4 * 3 => {
-                    b.into_iter().for_each(|e| e.push(&mut a));
-                    Body::Leaf(a)
-                }
-                (Body::Inner(mut a), Body::Inner(b)) if a.len() + b.len() <= cap / 4 * 3 => {
-                    a.extend(b);
-                    Body::Inner(a)
-                }
-                _ => {
-                    at += 1;
-                    continue;
-                }
-            };
-            self.drop_run(r.lba, 1);
-            let joined = self.put_nodes(edit, level, Some(l.lba), l.first, body)?;
-            kids.splice(left..left + 2, joined);
-            at = left;
+            for left in [Some(at), at.checked_sub(1)].into_iter().flatten().filter(|&i| i + 1 < kids.len()) {
+                let (l, r) = (kids[left], kids[left + 1]);
+                let stop = kids.get(left + 2).map_or(end, |k| k.first);
+                let into = self.load_node(edit.oid, l.lba, Some(level), (l.first, r.first))?;
+                let from = self.load_node(edit.oid, r.lba, Some(level), (r.first, stop))?;
+                let body = match (into.body, from.body) {
+                    (Body::Leaf(mut a), Body::Leaf(b)) if a.len() + b.len() <= cap / 4 * 3 => {
+                        b.into_iter().for_each(|e| e.push(&mut a));
+                        Body::Leaf(a)
+                    }
+                    (Body::Inner(mut a), Body::Inner(b)) if a.len() + b.len() <= cap / 4 * 3 => {
+                        a.extend(b);
+                        Body::Inner(a)
+                    }
+                    _ => continue,
+                };
+                self.drop_run(r.lba, 1);
+                let joined = self.put_nodes(edit, level, Some(l.lba), l.first, body, false)?;
+                kids.splice(left..left + 2, joined);
+                at = left;
+                continue 'kids;
+            }
+            at += 1;
         }
         Ok(())
     }
 
     /// Записать узел уровня `level` в блок `lba` (`None` — в новый);
     /// переполненный делится, пустого не остаётся.
-    fn put_nodes(&mut self, edit: &Splice<'_>, level: u16, lba: Option<u64>, first: u64, body: Body) -> HlfsResult<Vec<Kid>> {
+    fn put_nodes(&mut self, edit: &Splice<'_>, level: u16, lba: Option<u64>, first: u64, body: Body, grows: bool) -> HlfsResult<Vec<Kid>> {
         let (len, cap) = match &body {
             Body::Leaf(l) => (l.len(), self.map_limits.leaf),
             Body::Inner(k) => (k.len(), self.map_limits.inner),
@@ -338,7 +496,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         // Поровну; у растущего конца — доверху.
         let parts = len.div_ceil(cap);
-        let size = if edit.at_end { cap } else { len.div_ceil(parts) };
+        let size = if grows { cap } else { len.div_ceil(parts) };
         let mut bodies: Vec<(u64, Body)> = Vec::with_capacity(parts);
         match body {
             Body::Leaf(list) => {
@@ -373,12 +531,12 @@ impl<D: BlockDevice> Volume<D> {
     /// Корень над узлами `kids` уровня `level`: несколько — надстроить,
     /// один с единственным потомком — опустить, короткий лист — обратно в
     /// голову (с запасом, чтобы не ходить туда-сюда на границе).
-    fn plant(&mut self, head: &mut Head, mut level: u16, mut kids: Vec<Kid>, at_end: bool) -> HlfsResult<()> {
-        let edit = Splice { oid: head.oid, born: head.ver_cur + 1, a: 0, b: 0, at_end, new: &[], gone: Vec::new() };
+    fn plant(&mut self, head: &mut Head, mut level: u16, mut kids: Vec<Kid>, grows: bool) -> HlfsResult<()> {
+        let edit = Splice { oid: head.oid, born: head.ver_cur + 1, pages: 0, edits: &[], gone: Vec::new() };
         while kids.len() > 1 {
             level += 1;
             let list = kids.iter().map(|k| (k.first, k.lba)).collect();
-            kids = self.put_nodes(&edit, level, None, 0, Body::Inner(list))?;
+            kids = self.put_nodes(&edit, level, None, 0, Body::Inner(list), grows)?;
         }
         let Some(mut root) = kids.first().map(|k| (k.lba, k.count)) else {
             head.ext_tree = 0;
@@ -416,85 +574,136 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(());
         }
         let list = core::mem::take(&mut head.extents);
-        let edit = Splice { oid: head.oid, born: head.ver_cur + 1, a: 0, b: 0, at_end: true, new: &[], gone: Vec::new() };
-        let kids = self.put_nodes(&edit, 0, None, 0, Body::Leaf(list))?;
+        let edit = Splice { oid: head.oid, born: head.ver_cur + 1, pages: 0, edits: &[], gone: Vec::new() };
+        let kids = self.put_nodes(&edit, 0, None, 0, Body::Leaf(list), true)?;
         self.plant(head, 0, kids, true)
     }
 
-    /// Страницы экстента больше никому не нужны; вместе с последней
-    /// страницей группы — и её заголовок.
-    pub(crate) fn lose(&mut self, e: &Extent) -> HlfsResult<()> {
-        let Place::Group { lba, first, total } = e.place else { return Ok(()) };
-        let (first, pages) = (u64::from(first), u64::from(e.pages));
-        let left = self.lose_pages(lba, total.into(), pages)?;
-        if left == 0 && first == 0 {
-            self.drop_run(lba, 1 + pages);
-        } else {
-            self.drop_run(lba + 1 + first, pages);
-            if left == 0 {
-                self.drop_run(lba, 1);
+    /// Страницы экстентов больше никому не нужны; вместе с последней
+    /// страницей группы — и её заголовок. Счётчик группы меняется один раз,
+    /// а соседние прогоны уходят одним.
+    pub(crate) fn lose(&mut self, mut gone: Vec<Extent>) -> HlfsResult<()> {
+        gone.sort_unstable_by_key(|e| e.lba());
+        let mut freed: Vec<(u64, u64)> = Vec::with_capacity(gone.len());
+        for group in gone.chunk_by(|a, b| a.lba() == b.lba()) {
+            let Place::Group { lba, total, .. } = group[0].place else { continue };
+            let pages = group.iter().map(|e| u64::from(e.pages)).sum();
+            if self.lose_pages(lba, total.into(), pages)? == 0 {
+                freed.push((lba, 1));
             }
+            freed.extend(group.iter().filter_map(|e| match e.place {
+                Place::Group { at, .. } => Some((at, u64::from(e.pages))),
+                Place::Hole => None,
+            }));
+        }
+        freed.sort_unstable();
+        let mut runs = freed.into_iter().peekable();
+        while let Some((lba, mut n)) = runs.next() {
+            while let Some((_, more)) = runs.next_if(|(next, _)| *next == lba + n) {
+                n += more;
+            }
+            self.drop_run(lba, n);
         }
         Ok(())
     }
 
     // ---- Данные ----------------------------------------------------------------
 
-    /// Записать страницы файла с `page` группами `HLG1`. Прогона нужной
-    /// длины может не найтись: тогда групп больше, а каждая короче.
-    pub(crate) fn write_groups(&mut self, head: &Head, gen: u32, mut page: u64, data: &[u8]) -> HlfsResult<Vec<Extent>> {
+    /// Записать куски файла группами `HLG1`; возвращает экстенты с их
+    /// первыми страницами, по порядку.
+    pub(crate) fn write_groups(&mut self, head: &Head, gen: u32, pieces: &[Piece<'_>]) -> HlfsResult<Vec<(u64, Extent)>> {
         let cap = self.sb.cluster_cap;
-        let most = group_pages(cap) as u64;
         let mut extents = Vec::new();
-        let mut left = data;
+        let mut left = Cursor { pieces, at: 0, done: 0 };
         while !left.is_empty() {
-            let (lba, blocks) = self.take_upto(head.self_lba, 2, 1 + pages_of(left.len() as u64).min(most))?;
-            let pages = blocks - 1;
-            let (bytes, rest) = left.split_at(left.len().min(pages as usize * BLK));
-            left = rest;
-            self.write_group(head.oid, gen, lba, page, bytes)?;
-            Extent { pages: pages as u32, born: head.ver_cur + 1, place: Place::Group { lba, first: 0, total: pages as u16 } }.push(&mut extents);
-            page += pages;
+            let want = left.clone().group(&[(0, u64::MAX)], cap).iter().map(Part::pages).sum();
+            let (lba, runs) = self.take_group(head.self_lba, want)?;
+            let parts = left.group(&runs, cap);
+            // Под заголовком не хватило записей на все прогоны.
+            let used: u64 = parts.iter().map(Part::pages).sum();
+            self.untake(&runs, used);
+            self.write_group(head.oid, gen, lba, &parts)?;
+            let mut first = 0;
+            for part in &parts {
+                let place = Place::Group { lba, at: part.lba, first: first as u16, total: used as u16 };
+                extents.push((part.page, Extent { pages: part.pages() as u32, born: head.ver_cur + 1, place }));
+                first += part.pages();
+            }
         }
         Ok(extents)
     }
 
-    fn write_group(&mut self, oid: u64, gen: u32, lba: u64, page: u64, bytes: &[u8]) -> HlfsResult<()> {
-        let cap = self.sb.cluster_cap as usize;
-        let entries: Vec<GroupEntry> = bytes
-            .chunks(cap)
-            .enumerate()
-            .map(|(i, c)| GroupEntry {
-                logical_off: page * BLK as u64 + (i * cap) as u64,
-                len: c.len() as u32,
-                prev_lba: 0,
+    /// То же для страниц подряд, начиная с `page`.
+    pub(crate) fn write_pages(&mut self, head: &Head, gen: u32, page: u64, data: &[u8]) -> HlfsResult<Vec<Extent>> {
+        let mut extents = Vec::new();
+        if !data.is_empty() {
+            self.write_groups(head, gen, &[(page, data)])?.iter().for_each(|(_, e)| e.push(&mut extents));
+        }
+        Ok(extents)
+    }
+
+    fn write_group(&mut self, oid: u64, gen: u32, lba: u64, parts: &[Part<'_>]) -> HlfsResult<()> {
+        self.groups.forget(lba);
+        let apart = parts[0].lba != lba + 1 || parts.windows(2).any(|w| w[0].lba + w[0].pages() != w[1].lba);
+        let entries: Vec<GroupEntry> = parts
+            .iter()
+            .map(|p| GroupEntry {
+                logical_off: p.page * BLK as u64,
+                len: p.bytes.len() as u32,
+                lba: if apart { p.lba } else { 0 },
                 prev_ver: 0,
                 flags: 0,
             })
             .collect();
-        let pages = pages_of(bytes.len() as u64);
         let mut header = [0u8; BLK];
-        Group::build(&mut header, oid, gen, lba + 1, &entries, 0)?;
-        let mut last = [0u8; BLK];
-        let (whole, rest) = bytes.split_at(bytes.len() / BLK * BLK);
-        last[..rest.len()].copy_from_slice(rest);
-        for (i, block) in whole.chunks_exact(BLK).enumerate() {
-            let block: &[u8; BLK] = block.try_into().expect("страница");
-            Group::set_page_crc_in_buf(&mut header, entries.len(), i as u64, page_crc_of(block, BLK));
-        }
-        if !rest.is_empty() {
-            Group::set_page_crc_in_buf(&mut header, entries.len(), pages - 1, page_crc_of(&last, rest.len()));
+        Group::build(&mut header, oid, gen, lba + 1, &entries, 0, if apart { GRP_APART } else { 0 })?;
+        let mut page = 0;
+        for block in parts.iter().flat_map(|p| p.bytes.chunks(BLK)) {
+            let mut short = [0u8; BLK];
+            let crc = match block.try_into() {
+                Ok(whole) => page_crc_of(whole, BLK),
+                Err(_) => {
+                    short[..block.len()].copy_from_slice(block);
+                    page_crc_of(&short, block.len())
+                }
+            };
+            Group::set_page_crc_in_buf(&mut header, entries.len(), page, crc);
+            page += 1;
         }
         Group::seal(&mut header);
-        let tail: &[u8] = if rest.is_empty() { &[] } else { &last };
-        if 1 + pages <= GATHER_BLOCKS {
-            return self.write_data(lba, &[&header[..], whole, tail].concat());
+        let mut run = Run { lba, bytes: header.to_vec() };
+        for p in parts {
+            self.gather(&mut run, p.lba, p.bytes)?;
         }
-        self.write_data(lba + 1, whole)?;
-        if !tail.is_empty() {
-            self.write_data(lba + pages, tail)?;
+        self.send_run(&mut run)
+    }
+
+    /// Дописать страницы к прогону, который уйдёт одной записью; длинные
+    /// уходят прямо из буфера вызывающего.
+    fn gather(&mut self, run: &mut Run, lba: u64, bytes: &[u8]) -> HlfsResult<()> {
+        let whole = bytes.len() / BLK * BLK;
+        if run.lba + (run.bytes.len() / BLK) as u64 != lba || run.bytes.len() + bytes.len() > GATHER_BLOCKS * BLK {
+            self.send_run(run)?;
+            run.lba = lba;
         }
-        self.write_data(lba, &header)
+        let direct = if whole >= DIRECT_BLOCKS * BLK { whole } else { 0 };
+        if direct > 0 {
+            self.send_run(run)?;
+            self.write_data(lba, &bytes[..direct])?;
+            run.lba = lba + (direct / BLK) as u64;
+        }
+        run.bytes.extend_from_slice(&bytes[direct..]);
+        run.bytes.resize(run.bytes.len().next_multiple_of(BLK), 0);
+        Ok(())
+    }
+
+    fn send_run(&mut self, run: &mut Run) -> HlfsResult<()> {
+        if !run.bytes.is_empty() {
+            self.write_data(run.lba, &run.bytes)?;
+            run.lba += (run.bytes.len() / BLK) as u64;
+            run.bytes.clear();
+        }
+        Ok(())
     }
 
     /// Байты файла с `off` по его карте; весь диапазон — внутри файла.
@@ -506,19 +715,30 @@ impl<D: BlockDevice> Volume<D> {
             let part = &mut out[(from - off) as usize..(to - off) as usize];
             match e.place {
                 Place::Hole => part.fill(0),
-                Place::Group { lba, first, total } => {
+                Place::Group { lba, at: place, first, total } => {
                     let upto = u64::from(first) + pages_of(to) - at;
-                    if upto <= WITH_HEADER {
+                    if upto <= WITH_HEADER && place == lba + 1 + u64::from(first) {
                         self.dev.expect_blocks(lba, 1 + upto);
                     }
-                    let group = self.load_group(map.oid, lba, total)?;
-                    self.read_group(&group, (at, first.into()), from, part)?;
+                    let group = self.known_group(map.oid, lba, total)?;
+                    self.read_group(&group, (at, first.into(), place), from, part)?;
                 }
             }
         }
         Ok(())
     }
 
+    /// Заголовок группы для чтения.
+    pub(crate) fn known_group(&mut self, oid: u64, lba: u64, total: u16) -> HlfsResult<Arc<Group>> {
+        if let Some(group) = self.groups.get(lba).filter(|g| g.oid == oid && g.total_pages() == u64::from(total)) {
+            return Ok(group);
+        }
+        let group = Arc::new(self.load_group(oid, lba, total)?);
+        self.groups.put(lba, &group);
+        Ok(group)
+    }
+
+    /// Заголовок группы с носителя.
     fn load_group(&mut self, oid: u64, lba: u64, total: u16) -> HlfsResult<Group> {
         let mut buf = [0u8; BLK];
         self.dev.read_block(lba, &mut buf)?;
@@ -529,14 +749,15 @@ impl<D: BlockDevice> Volume<D> {
         Ok(group)
     }
 
-    /// Байты файла с `off` из группы, чья страница `first` — страница
-    /// файла `at`; каждая страница — со сверкой CRC.
-    fn read_group(&mut self, group: &Group, (at, first): (u64, u64), off: u64, mut out: &mut [u8]) -> HlfsResult<()> {
+    /// Байты файла с `off` из экстента: он начинается страницей файла `at`,
+    /// страницей группы `first`, в блоке `place`. Каждая страница — со
+    /// сверкой CRC.
+    fn read_group(&mut self, group: &Group, (at, first, place): (u64, u64, u64), off: u64, mut out: &mut [u8]) -> HlfsResult<()> {
         const PAGE: u64 = BLK as u64;
-        let bad = |page: u64, bytes: core::ops::Range<u64>| {
+        let bad = |lba: u64, bytes: core::ops::Range<u64>| {
             HlfsError::Corrupt(alloc::format!(
-                "page @{}: CRC mismatch — байты {}..{} повреждены (остальные страницы кластера читаемы)",
-                group.payload_lba + page, bytes.start, bytes.end
+                "page @{lba}: CRC mismatch — байты {}..{} повреждены (остальные страницы кластера читаемы)",
+                bytes.start, bytes.end
             ))
         };
         let mut page = first + (off / PAGE - at);
@@ -545,21 +766,24 @@ impl<D: BlockDevice> Volume<D> {
         for entry in &group.entries {
             let n = entry.pages();
             while !out.is_empty() && (base..base + n).contains(&page) {
-                // Самоописуемость: запись обязана называть это же место (§4.4).
+                // Самоописуемость: запись обязана называть это же место в
+                // файле и тот же блок (§4.4).
                 let here = (at + page - first) * PAGE;
-                if entry.logical_off.wrapping_add((page - base) * PAGE) != here {
-                    return Err(HlfsError::Corrupt(alloc::format!("group @{}: page {page} is not of byte {here}", group.payload_lba - 1)));
+                let lba = place + page - first;
+                let says = (entry.logical_off.wrapping_add((page - base) * PAGE), group.entry_lba(entry, base).wrapping_add(page - base));
+                if says != (here, lba) {
+                    return Err(HlfsError::Corrupt(alloc::format!("group @{}: page {page} is not of byte {here} @{lba}", group.payload_lba - 1)));
                 }
                 let written = u64::from(entry.len) - (page - base) * PAGE;
                 let whole = (written as usize / BLK).min(out.len() / BLK);
                 if skip == 0 && whole > 0 {
                     // Целые страницы — сразу на место, одним прогоном.
                     let (run, rest) = core::mem::take(&mut out).split_at_mut(whole * BLK);
-                    self.dev.read_blocks(group.payload_lba + page, run)?;
+                    self.dev.read_blocks(lba, run)?;
                     for (i, block) in run.chunks_exact(BLK).enumerate() {
                         if page_crc_of(block.try_into().expect("страница"), BLK) != group.page_crc(page + i as u64)? {
                             let from = here + i as u64 * PAGE;
-                            return Err(bad(page + i as u64, from..from + PAGE));
+                            return Err(bad(lba + i as u64, from..from + PAGE));
                         }
                     }
                     page += whole as u64;
@@ -568,11 +792,11 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 let written = written.min(PAGE) as usize;
                 let mut buf = [0u8; BLK];
-                self.dev.read_block(group.payload_lba + page, &mut buf)?;
+                self.dev.read_block(lba, &mut buf)?;
                 let take = out.len().min(BLK - skip);
                 if page_crc_of(&buf, written) != group.page_crc(page)? {
                     let from = here + skip as u64;
-                    return Err(bad(page, from..from + take as u64));
+                    return Err(bad(lba, from..from + take as u64));
                 }
                 buf[written..].fill(0);
                 let (part, rest) = core::mem::take(&mut out).split_at_mut(take);
@@ -591,23 +815,25 @@ impl<D: BlockDevice> Volume<D> {
     /// `at` — страница файла, с которой экстент начинается; `None` — не
     /// сверять место.
     pub(crate) fn check_pages(&mut self, oid: u64, at: Option<u64>, e: &Extent) -> HlfsResult<Vec<(u64, u64)>> {
-        let Place::Group { lba, first, total } = e.place else { return Ok(Vec::new()) };
+        let Place::Group { lba, at: place, first, total } = e.place else { return Ok(Vec::new()) };
         let group = self.load_group(oid, lba, total)?;
         let mut buf = [0u8; BLK];
         let mut bad = Vec::new();
         let mut page = 0;
         for entry in &group.entries {
+            let blocks = group.entry_lba(entry, page);
             for i in 0..entry.pages() {
                 let wanted = page >= u64::from(first) && page < u64::from(first) + u64::from(e.pages);
                 if wanted {
                     let off = entry.logical_off.wrapping_add(i * BLK as u64);
-                    if at.is_some_and(|at| (at + page - u64::from(first)) * BLK as u64 != off) {
-                        return Err(HlfsError::Corrupt(alloc::format!("group @{lba}: page {page} is of byte {off}")));
+                    let here = place + page - u64::from(first);
+                    if at.is_some_and(|at| (at + page - u64::from(first)) * BLK as u64 != off) || blocks.wrapping_add(i) != here {
+                        return Err(HlfsError::Corrupt(alloc::format!("group @{lba}: page {page} is of byte {off} @{}", blocks.wrapping_add(i))));
                     }
                     let len = (u64::from(entry.len) - i * BLK as u64).min(BLK as u64);
-                    self.dev.read_block(group.payload_lba + page, &mut buf)?;
+                    self.dev.read_block(here, &mut buf)?;
                     if page_crc_of(&buf, len as usize) != group.page_crc(page)? {
-                        bad.push((group.payload_lba + page, len));
+                        bad.push((here, len));
                     }
                 }
                 page += 1;
@@ -619,7 +845,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Байт, записанных в последнюю страницу файла (fsck): больше, чем
     /// говорит размер, быть не может — рост файла открыл бы старое.
     pub(crate) fn last_page_len(&mut self, oid: u64, e: &Extent) -> HlfsResult<u64> {
-        let Place::Group { lba, first, total } = e.place else { return Ok(0) };
+        let Place::Group { lba, first, total, .. } = e.place else { return Ok(0) };
         let group = self.load_group(oid, lba, total)?;
         let mut page = u64::from(first) + u64::from(e.pages) - 1;
         for entry in &group.entries {

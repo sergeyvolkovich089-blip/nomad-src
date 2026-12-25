@@ -182,7 +182,7 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
             mkdir(vol, parts[1])
         }
         "commit" => {
-            match vol.commit() {
+            match vol.commit().and_then(|()| vol.told(None)) {
                 Ok(()) => {
                     println!("checkpoint: журнал зафиксирован, суперблок CLEAN");
                     true

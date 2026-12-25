@@ -9,7 +9,7 @@ use crate::consts::*;
 use crate::dirmap::{self, DirMaps, LeafRef};
 use crate::err::{HlfsError, HlfsResult};
 use crate::format::dir::{visit_resident, DirEntryRec, DirEntryRef, Hld1Leaf};
-use crate::extents::{Map, MapLimits};
+use crate::extents::{Groups, Map, MapLimits};
 use crate::format::extent::{pages_of, Extent};
 use crate::format::head::{Head, Hlp1Block, MiniHead};
 use crate::format::log::Record;
@@ -17,6 +17,7 @@ use crate::format::objects::ObjEntry;
 use crate::format::superblock::Superblock;
 use crate::index::TermIndex;
 use crate::log::{Log, MetaView};
+use crate::pending::{Owed, Pending};
 use crate::sip::siphash13;
 use crate::table::Table;
 use crate::txn::{put_object, Stage};
@@ -73,10 +74,16 @@ impl HeadRef {
             HeadRef::Mini(m) => m.kind,
         }
     }
-    fn size(&self) -> u64 {
+    pub(crate) fn size(&self) -> u64 {
         match self {
             HeadRef::Full(h) => h.size,
             HeadRef::Mini(m) => m.size,
+        }
+    }
+    pub(crate) fn ver_cur(&self) -> u32 {
+        match self {
+            HeadRef::Full(h) => h.ver_cur,
+            HeadRef::Mini(m) => m.ver_cur,
         }
     }
     /// Где лежат страницы файла.
@@ -100,7 +107,7 @@ pub struct StatOut {
     pub ver_cur: u32,
     pub ident: Option<[u8; 32]>, // None = не зафиксировано
     pub head_lba: u64,
-    /// Дописываний в хвосте с его последнего сброса (0 — хвоста нет).
+    /// Записей, которые ждут в памяти: столько раз файл изменился после `gen`.
     pub pending: u32,
 }
 
@@ -153,12 +160,24 @@ pub struct Volume<D: BlockDevice> {
     /// сама голова. Другая запись таблицы — другая голова; новый образ
     /// блока (`put_block`) уносит головы из него, откат — все.
     pub(crate) heads: Vec<(ObjEntry, Arc<HeadRef>)>,
+    pub(crate) groups: Groups,
     /// Карты листьев больших каталогов ([`crate::dirmap`]).
     pub(crate) dirs: DirMaps,
-    /// Хвосты дописывания (спецификация 0.3, §4.8; `crate::tail`).
-    pub(crate) tails: alloc::collections::BTreeMap<u64, crate::tail::Tail>,
-    /// Байт во всех хвостах.
-    pub(crate) tail_bytes: usize,
+    /// Записи, которые ждут в памяти (§4.8; `crate::pending`), сколько в
+    /// них байт, когда принята первая и сколько места им обещано.
+    pub(crate) pending: alloc::collections::BTreeMap<u64, Pending>,
+    pub(crate) pending_bytes: usize,
+    pub(crate) pending_born: u64,
+    pub(crate) owed: Owed,
+    /// Ждущее уходит на диск: фиксировать ещё рано.
+    pub(crate) settling: bool,
+    /// Файлы, чьё ждущее пропало (карту нельзя прочесть), а спросить о них
+    /// ещё не спросили, и сколько таких случаев было всего.
+    pub(crate) lost: alloc::collections::BTreeMap<u64, HlfsError>,
+    pub losses: u64,
+    /// Сколько раз фиксация прошла раньше ждущего: обещанного места не
+    /// хватило.
+    pub unordered: u64,
     /// Термовый индекс (0.4, §13; `crate::index`): всегда точен в
     /// памяти, зеркало на носителе догоняет на барьерах.
     pub index: TermIndex,
@@ -275,9 +294,16 @@ impl<D: BlockDevice> Volume<D> {
             dying,
             map_limits: MapLimits::default(),
             heads: Vec::new(),
+            groups: Groups::default(),
             dirs: DirMaps::default(),
-            tails: alloc::collections::BTreeMap::new(),
-            tail_bytes: 0,
+            pending: alloc::collections::BTreeMap::new(),
+            pending_bytes: 0,
+            pending_born: 0,
+            owed: Owed::default(),
+            settling: false,
+            lost: alloc::collections::BTreeMap::new(),
+            losses: 0,
+            unordered: 0,
             index: TermIndex::new(),
             index_undo: Vec::new(),
             index_repair: false,
@@ -418,13 +444,12 @@ impl<D: BlockDevice> Volume<D> {
         }
     }
 
-    /// `stat` (§5) с учётом хвоста дописывания: размер — до его конца,
-    /// `pending` — дописываний в нём (версия меняется с каждым).
+    /// `stat` (§5) вместе с ждущими записями: размер — с ними, `pending` —
+    /// сколько их (версия меняется с каждой).
     pub fn stat(&mut self, oid: u64) -> HlfsResult<StatOut> {
         let mut st = self.stat_stored(oid)?;
-        if let Some(end) = self.tail_end(oid) {
-            st.size = end;
-            st.pending = self.tail_appends(oid);
+        if let Some(p) = self.pending.get(&oid) {
+            (st.size, st.pending) = (p.size, p.writes);
         }
         Ok(st)
     }
@@ -447,10 +472,7 @@ impl<D: BlockDevice> Volume<D> {
                 HeadRef::Full(h) => h.ctime,
                 HeadRef::Mini(m) => m.ctime,
             },
-            ver_cur: match &*hr {
-                HeadRef::Full(h) => h.ver_cur,
-                HeadRef::Mini(m) => m.ver_cur,
-            },
+            ver_cur: hr.ver_cur(),
             ident: match &*hr {
                 HeadRef::Full(h) if h.ident.iter().any(|&b| b != 0) => Some(h.ident),
                 _ => None,
@@ -627,9 +649,9 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Чтение файла в буфер (§5). Гранулярность ошибки — страница (ФТ-11).
-    /// С учётом хвоста дописывания (`crate::tail`).
+    /// Видит и ждущие записи (`crate::pending`).
     pub fn read(&mut self, oid: u64, off: u64, out: &mut [u8]) -> HlfsResult<()> {
-        if self.read_with_tail(oid, off, out)? {
+        if self.read_pending(oid, off, out)? {
             return Ok(());
         }
         self.read_stored(oid, off, out)

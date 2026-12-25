@@ -15,6 +15,7 @@ use crate::allocator::Place;
 use crate::block::{force_retry, write_retry, BlockDevice};
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
+use crate::extents::GROUP_ENTRIES_MAX;
 use crate::format::log::{txn_blocks, Record, TxnKind};
 use crate::format::objects::ObjEntry;
 use crate::format::superblock::Superblock;
@@ -45,18 +46,67 @@ impl<D: BlockDevice> Volume<D> {
     /// Выделить `n` блоков рядом с `hint`.
     pub(crate) fn take_run(&mut self, hint: u64, n: u64) -> HlfsResult<u64> {
         let spare = self.table.growth(&self.objs, 1);
+        self.leave_owed(n)?;
         let lba = self.alloc.alloc_run(&Place::Near(hint), n, spare)?;
         self.stage.taken.push((lba, n));
         Ok(lba)
     }
 
-    /// Прогон не длиннее `most` и не короче `least`: самый длинный из
-    /// возможных.
-    pub(crate) fn take_upto(&mut self, hint: u64, least: u64, most: u64) -> HlfsResult<(u64, u64)> {
+    /// После выделения `n` блоков ждущему хватит обещанных.
+    fn leave_owed(&self, n: u64) -> HlfsResult<()> {
+        if self.owed.files > 0 && self.alloc.data_blocks() < n + self.owed.blocks(&self.map_limits) + self.undo_room().0 {
+            return Err(HlfsError::NoSpace);
+        }
+        Ok(())
+    }
+
+    /// Пока что-то ждёт, обычная операция оставляет столько блоков и кольца
+    /// сверх обещанного: если она не удастся, узлы деревьев, которые она
+    /// разделила или изменила, всё равно пойдут в образы. Сброс ждущего
+    /// берёт и этот запас.
+    fn undo_room(&self) -> (u64, u64) {
+        match self.settling || self.owed.files == 0 {
+            true => (0, 0),
+            false => (4, ((self.log.used() + self.log.free()) / 16).max(4)),
+        }
+    }
+
+    /// Место группе: заголовок и прогоны, вместе не больше `pages` страниц.
+    /// Прогон, начинающийся сразу за заголовком, — единственный. Порознь
+    /// страницы ложатся, только когда подряд нет и [`RUN_LEAST`] блоков:
+    /// у почти полного тома свободное — это одиночные блоки, оставшиеся от
+    /// переписанных страниц, и другого места на нём нет.
+    pub(crate) fn take_group(&mut self, hint: u64, pages: u64) -> HlfsResult<(u64, Vec<(u64, u64)>)> {
         let spare = self.table.growth(&self.objs, 1);
-        let run = self.alloc.alloc_upto(&Place::Near(hint), least, most, spare)?;
-        self.stage.taken.push(run);
-        Ok(run)
+        self.leave_owed(1 + pages)?;
+        match self.alloc.alloc_upto(&Place::Near(hint), RUN_LEAST.min(1 + pages), 1 + pages, spare) {
+            Err(HlfsError::NoSpace) => {}
+            r => {
+                let (lba, n) = r?;
+                self.stage.taken.push((lba, n));
+                return Ok((lba, alloc::vec![(lba + 1, n - 1)]));
+            }
+        }
+        let (header, runs) = self.alloc.alloc_apart(pages, GROUP_ENTRIES_MAX, spare)?;
+        self.stage.taken.push((header, 1));
+        self.stage.taken.extend(&runs);
+        Ok((header, runs))
+    }
+
+    /// Вернуть из прогонов, взятых этой операцией, всё после их первых
+    /// `used` блоков.
+    pub(crate) fn untake(&mut self, runs: &[(u64, u64)], used: u64) {
+        let mut left = used;
+        for &(lba, n) in runs {
+            let keep = left.min(n);
+            left -= keep;
+            if keep < n {
+                let mine = self.stage.taken.iter_mut().rev().find(|t| (t.0..t.0 + t.1).contains(&lba));
+                mine.expect("прогон этой операции").1 -= n - keep;
+                self.alloc.free_run(lba + keep, n - keep);
+            }
+        }
+        self.stage.taken.retain(|t| t.1 > 0);
     }
 
     /// Группа потеряла `n` страниц; возвращает, сколько осталось.
@@ -118,7 +168,7 @@ impl<D: BlockDevice> Volume<D> {
     /// нет checkpoint, который оборвался перед суперблоком. Такой
     /// завершается здесь: освобождённое им раздаётся снова, а в кольце ещё
     /// лежат его прежние образы — и места на второй может не быть.
-    fn writable(&mut self) -> HlfsResult<()> {
+    pub(crate) fn writable(&mut self) -> HlfsResult<()> {
         self.not_poisoned()?;
         if self.log.legacy || self.sb.incompat & INCOMPAT_PAGED == 0 {
             self.upgrade()?;
@@ -130,15 +180,23 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Выполнить операцию целиком или не выполнить вовсе. Не хватило
-    /// места или кольца — checkpoint отдаёт удержанные блоки и кольцо, и
-    /// операция пробует ещё раз. Отказ внутри группы откатывает всю группу.
+    /// места или кольца — всё, что ждёт, уходит в журнал, checkpoint отдаёт
+    /// удержанные блоки и кольцо, и операция пробует ещё раз. Отказ внутри
+    /// группы откатывает всю группу.
     pub(crate) fn mutate<T>(&mut self, mut op: impl FnMut(&mut Self) -> HlfsResult<T>) -> HlfsResult<T> {
         self.writable()?;
-        self.bury();
+        // Место, обещанное файлу, который сейчас уходит на диск, — только ему.
+        if !self.settling {
+            self.bury();
+        }
         // Отказ закроет группу: повторять одну операцию из неё нельзя.
         let alone = !self.grouped;
         let mut r = self.attempt(&mut op);
-        if matches!(r, Err(HlfsError::NoSpace)) && alone && !self.log_is_empty() {
+        let busy = !self.log_is_empty() || (!self.settling && !self.pending.is_empty());
+        if matches!(r, Err(HlfsError::NoSpace)) && alone && busy {
+            if !self.settling {
+                self.settle_all()?;
+            }
             self.checkpoint(SB_DIRTY)?;
             r = self.attempt(&mut op);
         }
@@ -150,11 +208,17 @@ impl<D: BlockDevice> Volume<D> {
     fn attempt<T>(&mut self, op: &mut impl FnMut(&mut Self) -> HlfsResult<T>) -> HlfsResult<T> {
         let was_grouped = self.grouped;
         self.ring_short = false;
+        if !was_grouped {
+            self.alloc.begin();
+        }
         let mut r = op(self);
-        if !was_grouped && r.is_ok() && !self.fits() {
-            self.ring_short = true;
-            self.log.short += u64::from(self.log_is_empty());
-            r = Err(HlfsError::NoSpace);
+        if !was_grouped && r.is_ok() {
+            self.ring_short = !self.fits();
+            self.log.short += u64::from(self.ring_short && self.log_is_empty());
+            // Освобождённое этой операцией тоже растит запас деревьев.
+            if self.ring_short || self.leave_owed(1 + self.stage.freed.len() as u64 / 8).is_err() {
+                r = Err(HlfsError::NoSpace);
+            }
         }
         if r.is_err() {
             if was_grouped {
@@ -176,12 +240,10 @@ impl<D: BlockDevice> Volume<D> {
             self.heads.clear();
             self.dirs.clear();
         }
-        for (lba, n) in stage.taken {
-            self.alloc.free_run(lba, n);
-        }
-        for (lba, old) in stage.groups.into_iter().rev() {
-            self.alloc.set_group(lba, old);
-        }
+        self.alloc.undo(|alloc| {
+            stage.taken.into_iter().for_each(|(lba, n)| alloc.free_run(lba, n));
+            stage.groups.into_iter().rev().for_each(|(lba, old)| alloc.set_group(lba, old));
+        });
         for (oid, old) in stage.objects.into_iter().rev() {
             put_object(&mut self.objs, oid, old);
         }
@@ -222,19 +284,36 @@ impl<D: BlockDevice> Volume<D> {
     // ---- Место в кольце ----------------------------------------------------------
 
     /// Образов деревьев и таблицы на ближайшем checkpoint, если операция
-    /// освободит `freed` и поправит `objects` записей (верхняя граница).
+    /// освободит `freed` и поправит `objects` записей, а ждущее уйдёт на
+    /// диск (верхняя граница).
     fn tree_images(&self, freed: &[(u64, u64)], objects: usize) -> usize {
-        let (leaves, moves) = self.table.bounds(&self.objs, objects);
-        (leaves + self.alloc.image_bound(freed, moves)) as usize
+        let owed = &self.owed;
+        let (leaves, moves) = self.table.bounds(&self.objs, objects + owed.files);
+        (leaves + self.alloc.image_bound(freed, moves + owed.heads() as u64, owed.takes() as u64)) as usize
     }
 
     /// После операции в кольце хватит места на checkpoint со всем, что
-    /// ещё не записано. Держится всегда: место освобождает только он.
-    fn fits(&self) -> bool {
-        let s = &self.stage;
-        let images = s.blocks.len() + self.tree_images(&s.freed, s.objects.len());
-        let records = s.taken.len() + s.freed.len() + s.objects.len() + s.groups.len();
-        self.log.open.ring_blocks(images, records) <= self.log.free()
+    /// ещё не записано и что ждёт. Держится всегда: место освобождает
+    /// только он.
+    pub(crate) fn fits(&self) -> bool {
+        let [images, trees, records] = self.coming();
+        self.log.open.ring_blocks(images + trees, records) + self.undo_room().1 <= self.log.free()
+    }
+
+    /// Что уйдёт в кольцо сверх открытой транзакции до конца ближайшего
+    /// checkpoint: образы операции и ждущего, образы деревьев и таблицы,
+    /// записи (верхние границы).
+    pub(crate) fn coming(&self) -> [usize; 3] {
+        let (s, owed) = (&self.stage, &self.owed);
+        let images = s.blocks.len() + owed.images(&self.map_limits);
+        let records = s.taken.len() + s.freed.len() + s.objects.len() + s.groups.len() + owed.records(&self.map_limits);
+        [images, self.tree_images(&s.freed, s.objects.len()), records]
+    }
+
+    /// Ждущему хватит и кольца, и свободных блоков.
+    pub(crate) fn owed_fits(&self) -> bool {
+        let blocks = self.owed.blocks(&self.map_limits) + self.undo_room().0 + self.table.growth(&self.objs, 1);
+        self.alloc.data_blocks() >= blocks && self.fits()
     }
 
     /// Нечего ни фиксировать, ни разносить по местам.
@@ -242,20 +321,26 @@ impl<D: BlockDevice> Volume<D> {
         self.log.used() == 0 && self.log.open.is_empty()
     }
 
-    /// После операции: не слишком ли много в памяти и в кольце.
-    fn settle_log(&mut self) -> HlfsResult<()> {
-        if self.grouped {
+    /// После операции: не слишком ли много в памяти и в кольце. Фиксация
+    /// забирает и всё, что ждёт (НФТ-3).
+    pub(crate) fn settle_log(&mut self) -> HlfsResult<()> {
+        if self.grouped || self.settling {
             return Ok(());
         }
         let ring = self.log.used() + self.log.free();
         if self.log.used() > ring / 4 * 3 || self.log.cache.len() > CACHE_BLOCKS_MAX {
+            self.settle_all()?;
             return self.checkpoint(SB_DIRTY);
         }
         let due = match self.tended {
             true => self.log.open.ring_blocks(0, 0) > 4 * self.open_limit(),
             false => self.pressed() || self.commit_due(),
         };
-        if due { self.commit_open() } else { Ok(()) }
+        if due {
+            self.settle_all()?;
+            self.commit_open()?;
+        }
+        Ok(())
     }
 
     /// Блоков кольца, начиная с которых открытой транзакции пора в него.
@@ -275,23 +360,30 @@ impl<D: BlockDevice> Volume<D> {
         self.tended = tended;
     }
 
-    /// Открытая транзакция ждёт дольше срока (по времени тома).
+    /// Первая из незафиксированных операций старше срока (по времени тома).
     fn commit_due(&self) -> bool {
-        let born = self.log.open.born_ns;
-        born != 0 && self.wall_ns.saturating_sub(born) >= COMMIT_DEADLINE_NS && !self.log.open.is_empty()
+        let due = |born: u64| born != 0 && self.wall_ns.saturating_sub(born) >= COMMIT_DEADLINE_NS;
+        !self.log.open.is_empty() && due(self.log.open.born_ns) || !self.pending.is_empty() && due(self.pending_born)
     }
 
     // ---- Фиксация ------------------------------------------------------------------
 
-    /// Барьер (`fsync`): после `Ok` всё записанное переживёт обрыв
-    /// питания. Одна транзакция в кольце, один-два `FLUSH`.
-    pub fn sync(&mut self) -> HlfsResult<()> {
+    /// Всё, что было до вызова, — на носителе. Чьи-то принятые записи могли
+    /// пропасть раньше (карта файла испорчена): это не ошибка барьера, о
+    /// них спрашивают [`Volume::told`].
+    pub fn barrier(&mut self) -> HlfsResult<()> {
         let mut left = self.fence()?;
         while let Some(step) = left {
             let flushed = self.dev.flush();
             left = self.fence_passed(step, flushed)?;
         }
         Ok(())
+    }
+
+    /// Барьер того, чей весь том: и пропавшее — его ошибка.
+    pub fn sync(&mut self) -> HlfsResult<()> {
+        self.barrier()?;
+        self.told(None)
     }
 
     /// Тот же барьер по шагам: пока устройство выполняет `FLUSH`, том
@@ -334,7 +426,7 @@ impl<D: BlockDevice> Volume<D> {
     /// позже срока. Отравленному тому барьер не поможет, а внутри группы он
     /// невозможен: владелец спросит снова после неё.
     pub fn unsynced(&self) -> Option<u64> {
-        let pending = !self.log.open.is_empty() || !self.tails.is_empty() || self.log.step().is_some();
+        let pending = !self.log.open.is_empty() || !self.pending.is_empty() || self.log.step().is_some();
         (pending && !self.poisoned && !self.grouped).then_some(self.changes)
     }
 
@@ -360,6 +452,12 @@ impl<D: BlockDevice> Volume<D> {
         r
     }
 
+    /// Ещё не всё принятое — в открытой транзакции: файл, который сейчас
+    /// уходит на диск, в `pending` уже не числится.
+    fn waits(&self) -> bool {
+        self.settling || !self.pending.is_empty()
+    }
+
     /// Записать открытую транзакцию в кольцо, если в ней что-то есть.
     fn send_open(&mut self) -> HlfsResult<()> {
         if self.log.open.is_empty() {
@@ -370,6 +468,7 @@ impl<D: BlockDevice> Volume<D> {
         if own + txn_blocks(images * crate::format::log::RECORD_MAX, images) > self.log.free() {
             return self.checkpoint(SB_DIRTY);
         }
+        self.unordered += u64::from(self.waits());
         let open = &self.log.open;
         let mut records = Vec::with_capacity(open.objects.len() + open.taken.len() + open.freed.len() + open.groups.len());
         records.extend(open.objects.iter().map(|&oid| match self.obj_index(oid) {
@@ -407,7 +506,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Разнести журнал по местам и отдать кольцо и удержанные блоки. Ошибка
     /// — исход неизвестен: том только для чтения.
-    fn checkpoint(&mut self, state: u32) -> HlfsResult<()> {
+    pub(crate) fn checkpoint(&mut self, state: u32) -> HlfsResult<()> {
         let r = self.checkpoint_inner(state);
         self.poisoned |= r.is_err();
         r
@@ -433,6 +532,7 @@ impl<D: BlockDevice> Volume<D> {
         // Их новые узлы могут лечь на удержанное место, поэтому идут через
         // кольцо, а не прямо домой.
         let bound = self.log.open.blocks.len() + self.tree_images(&[], 0);
+        self.unordered += u64::from(self.waits() && !self.log.open.is_empty());
         self.alloc.release();
         for (lba, image) in self.table.pack(&self.objs, &mut self.alloc)? {
             self.log.put(lba, image);
@@ -497,8 +597,8 @@ impl<D: BlockDevice> Volume<D> {
         if self.grouped {
             return Err(HlfsError::Inval("group_begin внутри группы".into()));
         }
-        // Хвосты — до группы: сброс внутри неё откатился бы вместе с
-        // группой, а хвоста в памяти уже нет.
+        // Ждущее — до группы: сброс внутри неё откатился бы вместе с
+        // группой, а в памяти его уже нет.
         self.settle_all()?;
         // Внутри группы checkpoint невозможен: место и кольцо — заранее.
         let ring_low = self.log.used() > 0 && self.log.free() < GROUP_ROOM_BLOCKS.max(self.log.used());
@@ -506,6 +606,7 @@ impl<D: BlockDevice> Volume<D> {
             self.checkpoint(SB_DIRTY)?;
         }
         self.index_undo.clear();
+        self.alloc.begin();
         self.grouped = true;
         Ok(())
     }

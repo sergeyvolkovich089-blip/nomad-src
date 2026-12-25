@@ -153,8 +153,9 @@ impl Job {
                 let Some(end) = engine.stat_brief(self.node).map(|st| st.size) else { return Some(Err(fs::FS_E_IO)) };
                 Some(engine.write(self.node, end, data, now_ms).map(|n| (n, end + u64::from(n))).map_err(status))
             }
+            // The volume's fence, and what became of this file's writes.
             Work::Fence => match self.cell.fence() {
-                Ok(true) => Some(Ok((0, 0))),
+                Ok(true) => Some(self.cell.lock().lost(self.node).map(|()| (0, 0)).map_err(status)),
                 Ok(false) => None,
                 Err(e) => Some(Err(e.status())),
             },
@@ -266,6 +267,8 @@ pub struct Watched {
     owed: Option<Owed>,
     /// The refusal was reported; the next one is the same story.
     refused: bool,
+    /// Lost writes the log knows of.
+    losses: u64,
 }
 
 struct Owed {
@@ -276,7 +279,7 @@ struct Owed {
 
 impl Watched {
     pub fn new(cell: BackendCell) -> Self {
-        Self { cell, owed: None, refused: false }
+        Self { cell, owed: None, refused: false, losses: 0 }
     }
 
     pub fn is(&self, cell: &BackendCell) -> bool {
@@ -317,8 +320,13 @@ impl Watched {
         // given up (a dead one): `unsynced` tells.
         let since = if refused { now } else { since };
         let look = (now + QUIET_MS).min(since + OVERDUE_MS).max(now + 1);
-        self.owed = self.cell.lock().unsynced().map(|mark| Owed { since, mark, look });
-        (self.owed.as_ref().map(|owed| owed.look), result.err().filter(|_| !told))
+        let engine = self.cell.lock();
+        self.owed = engine.unsynced().map(|mark| Owed { since, mark, look });
+        // A lost write stays for its file's FSYNC: the log only hears of it.
+        let losses = engine.losses();
+        let lost = losses > core::mem::replace(&mut self.losses, losses);
+        let news = result.err().filter(|_| !told).or(lost.then_some(FsError::Io));
+        (self.owed.as_ref().map(|owed| owed.look), news)
     }
 }
 

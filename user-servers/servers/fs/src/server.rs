@@ -624,6 +624,12 @@ impl Vfs {
         Ok(self.fid(brand, handle)?.backend)
     }
 
+    /// The backend and the node a live handle names.
+    pub fn handle_node(&self, brand: u64, handle: u64) -> Result<(usize, NodeId), u64> {
+        let fid = self.fid(brand, handle)?;
+        Ok((fid.backend, fid.node))
+    }
+
     /// Групповая фиксация бекенда (план #4): проброс до бекенда.
     /// `Ok(true)` — группировка реальна (мутации не зафиксированы до
     /// `group_commit`), `Ok(false)` — no-op (бекенд без журнала).
@@ -2725,12 +2731,9 @@ impl Vfs {
     /// validates — every Fid-bearing op does); a handle is already
     /// an open reference, fsync grants no new authority.
     pub fn fsync(&mut self, brand: u64, handle: u64) -> Result<(), u64> {
-        let backend = self.fid(brand, handle)?.backend;
-        self.backends
-            .get_mut(backend)
-            .ok_or(FS_E_NOT_FOUND)?
-            .flush()
-            .map_err(|e| e.status())
+        let (backend, node) = self.handle_node(brand, handle)?;
+        let backend = self.backends.get_mut(backend).ok_or(FS_E_NOT_FOUND)?;
+        backend.flush().and_then(|()| backend.lost(node)).map_err(|e| e.status())
     }
 
     /// `STATVFS`: the backing's capacity facts — one fixed

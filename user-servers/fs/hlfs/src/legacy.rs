@@ -154,7 +154,7 @@ impl OldExtent {
         let pages = pages_of(self.bytes(cap));
         let (hole, group) = match self.flags {
             EXT_HOLE => (pages, None),
-            _ => (0, Some(Extent { pages: pages as u32, born: 1, place: Place::Group { lba: self.lba, first: 0, total: pages as u16 } })),
+            _ => (0, Some(Extent { pages: pages as u32, born: 1, place: Place::Group { lba: self.lba, at: self.lba.saturating_add(1), first: 0, total: pages as u16 } })),
         };
         Extent::holes(hole, 1).chain(group)
     }

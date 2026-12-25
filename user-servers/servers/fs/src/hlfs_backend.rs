@@ -16,7 +16,8 @@
 //!   2026-11-15).
 //! - **`stat`** maps `StatOut`: kind 1→file / 2→dir (anything else —
 //!   a superblock shadow or a future kind — is not representable on
-//!   this wire and reads as not-alive, fail-closed), `version = gen`,
+//!   this wire and reads as not-alive, fail-closed), `version` = gen
+//!   and the writes that still wait in memory above it (each moves it),
 //!   `ident` rides verbatim (None — "not committed" — zeroes, the
 //!   same fail-closed zeros the wire's decoder accepts), and a
 //!   directory's `size` is its entry count per the Stat contract
@@ -192,8 +193,8 @@ impl<D: BlockDevice> HlfsBackend<D> {
             // The mutation counter: the object head's generation (the
             // qid's version half). (`r#gen` — the field's name is a
             // reserved word in this crate's edition.)
-            // Appends still in the volume's tail (hlfs::tail) change
-            // the content without a new generation yet: each counts.
+            // Writes that still wait in the volume's memory (hlfs::pending)
+            // change the content without a new generation yet: each counts.
             version: u64::from(st.r#gen) | (u64::from(st.pending) << 32),
             // None — the ident is not committed: the zeros the wire's
             // decoder accepts (fail-closed, never a half-identity).
@@ -263,14 +264,13 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
         Ok(want as u32)
     }
 
-    /// The last handle closed: the file's append tail leaves memory for
+    /// The last handle closed: what waits for the file leaves memory for
     /// the volume's open transaction. Not a fence: that is FSYNC, or the
-    /// server's timer (`unsynced`). An error has no one to answer to: the
-    /// tail stays and the next fence reports it.
+    /// server's timer (`unsynced`). An error has no one to answer to: it is
+    /// this file's next FSYNC that hears of it (`lost`).
     fn release(&mut self, node: NodeId) {
         if !self.read_only {
-            let mut vol = self.vol.borrow_mut();
-            let _ = vol.settle(node as u64);
+            self.vol.borrow_mut().release(node as u64);
         }
     }
 
@@ -411,7 +411,7 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
         if self.read_only {
             return Ok(());
         }
-        self.vol.borrow_mut().sync().map_err(Self::hlfs_err)
+        self.vol.borrow_mut().barrier().map_err(Self::hlfs_err)
     }
 
     fn fence(&mut self) -> Result<Fence, FsError> {
@@ -440,12 +440,22 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
     }
 
     /// The checkpoint: every block at home, the index mirror current, the
-    /// superblocks marked clean.
+    /// superblocks marked clean. A write lost on the way refuses the first
+    /// unmount: nobody can ask for it after.
     fn unmount(&mut self) -> Result<(), FsError> {
         if self.read_only {
             return Ok(());
         }
-        self.vol.borrow_mut().commit().map_err(Self::hlfs_err)
+        let mut vol = self.vol.borrow_mut();
+        vol.commit().and_then(|()| vol.told(None)).map_err(Self::hlfs_err)
+    }
+
+    fn lost(&mut self, node: NodeId) -> Result<(), FsError> {
+        self.vol.borrow_mut().told(Some(node as u64)).map_err(Self::hlfs_err)
+    }
+
+    fn losses(&self) -> u64 {
+        self.vol.borrow().losses
     }
 
     fn unsynced(&self) -> Option<u64> {
@@ -700,6 +710,7 @@ mod tests {
         // only, the word stable for the node's whole life (the head's
         // gen is the qid's content half, not the incarnation).
         let generation = b.node_gen(readme).expect("alive");
+        let before = b.stat(readme).expect("alive").version;
         assert_eq!(b.node_gen(readme), Some(generation));
         assert!(b.validate(readme, generation));
         assert!(!b.validate(readme, generation + 1), "a wrong pair reads dead");
@@ -713,8 +724,17 @@ mod tests {
         // shape, and the incarnation never moves under a live OID.
         b.write(readme, 0, b"ZZ", 9_001).expect("write");
         assert!(b.validate(readme, generation), "a Fid survives the writes");
-        let st = b.stat(readme).expect("alive");
-        assert_eq!(st.version, 2, "the qid's version half did move");
+        let waits = b.stat(readme).expect("alive").version;
+        assert_ne!(waits, before, "the qid's version half did move");
+        b.write(readme, 0, b"YY", 9_002).expect("write");
+        let again = b.stat(readme).expect("alive").version;
+        assert!(again != waits && again != before, "every write moves it");
+        assert!(fs::pack_qid(fs::FS_KIND_FILE, again).is_some(), "and it fits the wire");
+        // On the medium it is the head's generation alone: two writes that
+        // waited together are one.
+        b.flush().expect("fsync");
+        assert_eq!(b.stat(readme).expect("alive").version, 2);
+        assert!(b.validate(readme, generation));
     }
 
     #[test]
@@ -737,10 +757,11 @@ mod tests {
         let root = root_of(&b);
         let readme = oid_of(&b, root, "readme.txt");
 
-        // WRITE: resident rewrite, gen bumps, content visible.
+        // WRITE: resident rewrite, the version moves, content visible.
+        let before = b.stat(readme).expect("alive").version;
         assert_eq!(b.write(readme, 0, b"XX", 10_000).unwrap(), 2);
         let st = b.stat(readme).expect("alive");
-        assert_eq!(st.version, 2, "write bumps the head gen");
+        assert_ne!(st.version, before, "a write moves the version");
         assert_eq!(st.size, READ_ME.len() as u64, "the write stayed in place");
         let mut buf = [0u8; READ_ME.len()];
         b.read(readme, 0, &mut buf).unwrap();

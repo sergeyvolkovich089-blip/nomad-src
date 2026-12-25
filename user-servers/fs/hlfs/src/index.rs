@@ -706,7 +706,7 @@ impl<D: BlockDevice> Volume<D> {
             self.index_recreate_mirror()?;
             self.index_repair = false;
         }
-        let tailed: Vec<u64> = self.tails.keys().copied().collect();
+        let tailed: Vec<u64> = self.pending.keys().copied().collect();
         let dirty: Vec<u64> = self
             .index
             .content_dirty

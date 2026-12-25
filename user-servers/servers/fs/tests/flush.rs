@@ -11,6 +11,8 @@ use hadris_fat::FatOptions;
 use hadris_fat::sync::{FatFs, format};
 use hadris_fs::MountOptions;
 use hlfs::cache::CachedDevice;
+use hlfs::consts::{BLK, MAGIC_HLX1};
+use hlfs::extents::MapLimits;
 use hlfs::fsck::fsck_level2;
 use hlfs::mkfs::{MkfsOpts, mkfs};
 use hlfs::volume::Volume;
@@ -30,6 +32,8 @@ struct Gate {
     flushes: AtomicUsize,
     /// Every flush takes this long.
     slow_ms: AtomicU64,
+    /// The nodes of file maps read damaged.
+    bad_maps: AtomicBool,
 }
 
 impl Gate {
@@ -78,7 +82,13 @@ impl Sectors for GatedDisk {
         self.0.sectors()
     }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        self.0.read(lba, buf)
+        self.0.read(lba, buf)?;
+        if self.1.bad_maps.load(SeqCst) {
+            for node in buf.chunks_mut(BLK).filter(|b| b.starts_with(&MAGIC_HLX1.to_le_bytes())) {
+                node[100] ^= 1;
+            }
+        }
+        Ok(())
     }
     fn write(&mut self, lba: u64, data: &[u8], fua: bool) -> Result<(), DiskError> {
         self.0.write(lba, data, fua)
@@ -391,6 +401,63 @@ fn an_unmount_overtakes_a_fence() {
     assert_eq!(w.gate.flushes.load(SeqCst), flushes, "the disk is not this volume's any more");
     w.check();
     assert!(w.after_power_cut().cell.lock().lookup(w.root, "a").is_ok());
+}
+
+/// A write was accepted, and then its file's map turned out to be damaged.
+/// The flusher that found it out has nobody to tell; the file's own FSYNC
+/// hears of it, once, and no other file's does.
+#[test]
+fn a_lost_write_is_told_to_its_own_file() {
+    let w = World::new();
+    SharedBackend(w.cell.clone()).unmount().unwrap();
+    // A map in nodes of its own; no cache under the volume.
+    let mut volume = Volume::mount(hlfs_slice(&w.disk)).unwrap();
+    volume.map_limits = MapLimits { head: 4, leaf: 8, inner: 8 };
+    let file = volume.create("/file", &[1; 200 * BLK]).unwrap();
+    for page in (0..200).step_by(2) {
+        volume.write(file, page * BLK as u64, &[2; BLK]).unwrap();
+    }
+    volume.commit().unwrap();
+    let slice = hlfs_slice(&w.disk);
+    let volume = Volume::mount(slice.clone()).unwrap();
+    let w = World { cell: cell_on(Box::new(HlfsBackend::new(volume)), slice), ..w };
+    let (file, note) = (file as NodeId, w.node("note"));
+    let volumes = Lock::new(vec![Watched::new(w.cell.clone())]);
+    let news = || {
+        let mut told = 0;
+        look(&volumes, &|| None, &mut |_| told += 1);
+        told
+    };
+    let fsync = |node| w.job(1, node, Work::Fence).run();
+    let write = |node, off, data: &[u8]| w.cell.lock().write(node, off, data, 1).unwrap();
+
+    write(file, 100 * BLK as u64, &[3; BLK]);
+    write(note, 0, b"behind");
+    w.gate.bad_maps.store(true, SeqCst);
+    assert_eq!(news(), 1, "the log hears of it");
+    assert_eq!(w.cell.lock().unsynced(), None, "and the others are on the disk");
+    write(note, 0, b"BEHIND");
+    assert_eq!((news(), fsync(note)), (0, Ok((0, 0))));
+    assert!(fsync(file).is_err());
+    assert_eq!(fsync(file), Ok((0, 0)), "told once");
+
+    // An FSYNC that finds it out itself; an unmount, which is the last to ask.
+    for last in [false, true] {
+        w.gate.bad_maps.store(false, SeqCst);
+        write(file, 100 * BLK as u64, &[4; BLK]);
+        w.gate.bad_maps.store(true, SeqCst);
+        if last {
+            assert!(SharedBackend(w.cell.clone()).unmount().is_err());
+            assert_eq!(SharedBackend(w.cell.clone()).unmount(), Ok(()));
+        } else {
+            assert_eq!(fsync(note), Ok((0, 0)));
+            assert!(fsync(file).is_err());
+        }
+    }
+    w.gate.bad_maps.store(false, SeqCst);
+    let after = w.after_power_cut();
+    assert_eq!(after.read("note", 6), b"BEHIND");
+    assert_eq!(after.read("file", 200 * BLK)[100 * BLK..][..3], [2; 3]);
 }
 
 /// The three threads of the server at once: files grow on the lane while the

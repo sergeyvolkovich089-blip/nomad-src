@@ -800,7 +800,9 @@ fn data_write_error_poisons_and_rolls_back() {
     vol.dev.power_fail_at = Some(vol.dev.nwrites + 1);
     let big = pattern(600_000, 11);
     let oid = vol.lookup(1, b"f").unwrap().oid;
-    assert!(matches!(vol.write(oid, 0, &big), Err(HlfsError::Io(_))));
+    // Записанное ждёт в памяти: об ошибке говорит барьер.
+    vol.write(oid, 0, &big).unwrap();
+    assert!(matches!(vol.sync(), Err(HlfsError::Io(_))));
     assert!(vol.poisoned, "ошибка плоскости данных — том отравлен (план №3)");
     assert_eq!(vol.df().free_blocks, df0.free_blocks, "откат вернул прогоны");
     // Отравленный том отказывает дальше — даже с «починенным» питанием.

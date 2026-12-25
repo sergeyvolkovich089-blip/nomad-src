@@ -355,13 +355,10 @@ impl<K: KernelSeam> FsServer<K> {
     /// checkpoints, so the next mount has nothing to replay. The order
     /// matters when time runs out: what was written comes first.
     fn sync_volumes(&mut self) {
-        let mut refused = 0;
-        for (_, cell) in self.routes.values() {
-            refused += usize::from(cell.lock().flush().is_err());
-        }
-        for (_, cell) in self.routes.values() {
-            let _ = cell.lock().unmount();
-        }
+        let synced: Vec<bool> = self.routes.values().map(|(_, cell)| cell.lock().flush().is_ok()).collect();
+        // The unmount also refuses for a lost write nobody has asked about.
+        let clean = self.routes.values().zip(synced).filter(|((_, cell), synced)| cell.lock().unmount().is_ok() && *synced).count();
+        let refused = self.routes.len() - clean;
         nomad::log::log(alloc::format!("fs: synced volumes={} refused={refused}", self.routes.len()).as_bytes());
     }
 
@@ -2053,14 +2050,14 @@ impl<K: KernelSeam> FsServer<K> {
     /// FSYNC. The flush of a slow disk takes seconds, and the loop serves
     /// everybody: the lane's flusher does it, and the reply waits there.
     fn op_fsync(&mut self, tag: u64, brand: u64, handle: u64) -> Reply {
-        let route = self.vfs.handle_backend(brand, handle).ok().and_then(|b| Some((b, self.routes.get(&b)?.clone())));
-        if let (Some((backend, (lane, cell))), Some(token), Some(lanes)) = (route, self.defer, self.lanes.as_mut()) {
+        let route = self.vfs.handle_node(brand, handle).ok().and_then(|(b, node)| Some((b, node, self.routes.get(&b)?.clone())));
+        if let (Some((backend, node, (lane, cell))), Some(token), Some(lanes)) = (route, self.defer, self.lanes.as_mut()) {
             let id = self.next_job;
-            let job = Job::new(id, lane, cell.clone(), 0, 0, Work::Fence);
+            let job = Job::new(id, lane, cell.clone(), node, 0, Work::Fence);
             if lanes.submit(job).is_ok() {
                 self.next_job += 1;
                 self.defer = None;
-                let state = JobState { tag, brand, lane, backend, node: 0, cell, view: None, area: false, then: Then::Fence };
+                let state = JobState { tag, brand, lane, backend, node, cell, view: None, area: false, then: Then::Fence };
                 self.pending.insert(id, Pending { token, caps: [VOID_CAP; 4], job: state });
                 self.deferred = Some(id);
                 return Reply::ok(tag, 0, 0);

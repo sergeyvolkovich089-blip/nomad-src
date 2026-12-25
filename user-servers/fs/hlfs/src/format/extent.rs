@@ -29,9 +29,10 @@ pub enum Place {
     /// Нули; на носителе ничего нет.
     Hole,
     Group {
-        /// Заголовок `HLG1`; страницы — сразу за ним.
+        /// Заголовок `HLG1`.
         lba: u64,
-        /// Первая страница экстента внутри группы.
+        /// Первая страница экстента: где лежит и какая она в группе.
+        at: u64,
         first: u16,
         /// Страниц в группе всего.
         total: u16,
@@ -80,7 +81,7 @@ impl Extent {
         debug_assert!(n > 0 && from.checked_add(n).is_some_and(|end| end <= self.pages));
         let place = match self.place {
             Place::Hole => Place::Hole,
-            Place::Group { lba, first, total } => Place::Group { lba, first: first + from as u16, total },
+            Place::Group { lba, at, first, total } => Place::Group { lba, at: at + u64::from(from), first: first + from as u16, total },
         };
         Extent { pages: n, born: self.born, place }
     }
@@ -90,8 +91,9 @@ impl Extent {
         if let Some(last) = list.last_mut() {
             let continues = match (last.place, self.place) {
                 (Place::Hole, Place::Hole) => true,
-                (Place::Group { lba, first, .. }, Place::Group { lba: next, first: from, .. }) => {
-                    lba == next && u32::from(first) + last.pages == u32::from(from) && last.born == self.born
+                (Place::Group { lba, at, first, .. }, Place::Group { lba: next, at: to, first: from, .. }) => {
+                    let n = last.pages;
+                    lba == next && at + u64::from(n) == to && u32::from(first) + n == u32::from(from) && last.born == self.born
                 }
                 _ => false,
             };
@@ -107,43 +109,58 @@ impl Extent {
     pub fn pack(&self, buf: &mut [u8]) {
         let (lba, first, total, flags) = match self.place {
             Place::Hole => (0, 0, 0, EXT_HOLE),
-            Place::Group { lba, first, total } => (lba, first, total, EXT_GROUPED),
+            Place::Group { lba, at, first, total } if at == lba + 1 + u64::from(first) => (lba, first, total, EXT_GROUPED),
+            Place::Group { lba, at, first, total } => {
+                put_u64(buf, 0, at | lba << 48);
+                put_u32(buf, 8, (lba >> 16) as u32);
+                put_u16(buf, 18, self.pages as u16);
+                (0, first, total, EXT_APART)
+            }
         };
-        put_u64(buf, 0, lba);
-        put_u32(buf, 8, self.pages);
+        if flags != EXT_APART {
+            put_u64(buf, 0, lba);
+            put_u32(buf, 8, self.pages);
+            put_u16(buf, 18, 0);
+        }
         put_u16(buf, 12, first);
         put_u16(buf, 14, flags as u16);
         put_u16(buf, 16, total);
-        put_u16(buf, 18, 0);
         put_u32(buf, 20, self.born);
     }
 
     /// Разбор без границ тома: их сверяет [`Self::validate`].
     pub fn parse(buf: &[u8]) -> HlfsResult<Extent> {
-        let (lba, first, total) = (get_u64(buf, 0), get_u16(buf, 12), get_u16(buf, 16));
-        let place = match u32::from(get_u16(buf, 14)) {
-            EXT_HOLE if (lba, first, total) == (0, 0, 0) => Place::Hole,
-            EXT_GROUPED => Place::Group { lba, first, total },
-            flags => return Err(HlfsError::Corrupt(alloc::format!("extent: flags {flags:#x}"))),
+        let (lba, pages, last) = (get_u64(buf, 0), get_u32(buf, 8), get_u16(buf, 18));
+        let (first, total) = (get_u16(buf, 12), get_u16(buf, 16));
+        let (pages, place) = match (u32::from(get_u16(buf, 14)), last) {
+            (EXT_HOLE, 0) if (lba, first, total) == (0, 0, 0) => (pages, Place::Hole),
+            (EXT_GROUPED, 0) => {
+                let at = lba.checked_add(1 + u64::from(first)).ok_or(HlfsError::Corrupt("extent: address".into()))?;
+                (pages, Place::Group { lba, at, first, total })
+            }
+            (EXT_APART, n) => {
+                let (at, lba) = (lba & ((1 << 48) - 1), lba >> 48 | u64::from(pages) << 16);
+                (n.into(), Place::Group { lba, at, first, total })
+            }
+            (flags, last) => return Err(HlfsError::Corrupt(alloc::format!("extent: flags {flags:#x}, reserved {last:#x}"))),
         };
-        if get_u16(buf, 18) != 0 {
-            return Err(HlfsError::Corrupt("extent: reserved bytes".into()));
-        }
-        Ok(Extent { pages: get_u32(buf, 8), born: get_u32(buf, 20), place })
+        Ok(Extent { pages, born: get_u32(buf, 20), place })
     }
 
-    /// fail-closed: длина, место внутри группы, группа внутри тома.
+    /// fail-closed: длина, место внутри группы, страницы и заголовок
+    /// внутри тома.
     pub fn validate(&self, vol_blocks: u64) -> HlfsResult<()> {
         if self.pages == 0 || self.born == 0 {
             return Err(HlfsError::Corrupt("extent: empty".into()));
         }
-        if let Place::Group { lba, first, total } = self.place {
+        if let Place::Group { lba, at, first, total } = self.place {
             let fits = u64::from(first) + u64::from(self.pages) <= u64::from(total) && usize::from(total) <= GROUP_PAGES_MAX;
             if !fits {
                 return Err(HlfsError::Corrupt(alloc::format!("extent: pages {first}+{} of a group of {total}", self.pages)));
             }
-            if lba == 0 || lba.checked_add(1 + u64::from(total)).is_none_or(|end| end > vol_blocks) {
-                return Err(HlfsError::Corrupt(alloc::format!("extent: group {lba}+{total} past vol")));
+            let end = at.checked_add(self.pages.into()).filter(|&end| end <= vol_blocks);
+            if lba == 0 || lba >= vol_blocks || at == 0 || end.is_none_or(|end| (at..end).contains(&lba)) {
+                return Err(HlfsError::Corrupt(alloc::format!("extent: pages {at}+{} of group {lba}", self.pages)));
             }
         }
         Ok(())
@@ -258,18 +275,31 @@ mod tests {
     use super::*;
 
     fn group(lba: u64, first: u16, pages: u32) -> Extent {
-        Extent { pages, born: 1, place: Place::Group { lba, first, total: 900 } }
+        Extent { pages, born: 1, place: Place::Group { lba, at: lba + 1 + u64::from(first), first, total: 900 } }
+    }
+
+    fn apart(lba: u64, at: u64, first: u16, pages: u32) -> Extent {
+        Extent { pages, born: 7, place: Place::Group { lba, at, first, total: 900 } }
     }
 
     #[test]
     fn an_extent_comes_back_from_its_24_bytes() {
-        for e in [group(77, 3, 500), Extent { pages: u32::MAX, born: 9, place: Place::Hole }] {
+        let hole = Extent { pages: u32::MAX, born: 9, place: Place::Hole };
+        for e in [group(77, 3, 500), hole, apart(900, 77, 3, 500), apart(3, 5, 0, 1), apart(999, 4, 899, 1)] {
             let mut raw = [0xff; EXT_LEN];
             e.pack(&mut raw);
             assert_eq!(Extent::parse(&raw).unwrap(), e);
             e.validate(1000).unwrap();
         }
-        assert!(group(100, 0, 5).validate(1000).is_err(), "past the volume");
+        let far = apart((1 << 48) - 1, (1 << 48) - 3, 5, 1);
+        let mut raw = [0; EXT_LEN];
+        far.pack(&mut raw);
+        assert_eq!(Extent::parse(&raw).unwrap(), far);
+        assert!(group(996, 0, 5).validate(1000).is_err(), "past the volume");
+        assert!(apart(1000, 5, 0, 5).validate(1000).is_err(), "the header is past the volume");
+        assert!(apart(8, 5, 0, 5).validate(1000).is_err(), "the header is among the pages");
+        assert!(apart(8, 0, 0, 5).validate(1000).is_err());
+        assert!(apart(0, 5, 0, 5).validate(1000).is_err());
         assert!(group(77, 500, 401).validate(1000).is_err(), "past the group");
         assert!(group(77, 500, 0).validate(1000).is_err());
         let mut hole = [0; EXT_LEN];
@@ -288,6 +318,11 @@ mod tests {
         assert_eq!(list, [whole]);
         group(77, 504, 1).push(&mut list);
         assert_eq!(list.len(), 2, "a page is missing between them");
+        let mut list = alloc::vec![apart(900, 77, 3, 5)];
+        apart(900, 82, 8, 2).push(&mut list);
+        assert_eq!(list, [apart(900, 77, 3, 7)]);
+        apart(900, 85, 10, 2).push(&mut list);
+        assert_eq!(list.len(), 2, "next in the group, but not on the disk");
         let holes: Vec<Extent> = Extent::holes((1 << 34) + 5, 1).collect();
         assert_eq!(holes.len(), 5);
         assert_eq!(holes.iter().map(|e| u64::from(e.pages)).sum::<u64>(), (1 << 34) + 5);

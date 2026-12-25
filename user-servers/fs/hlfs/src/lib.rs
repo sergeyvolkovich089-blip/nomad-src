@@ -43,6 +43,6 @@ pub mod mkfs;
 pub mod ops;
 pub mod sip;
 pub mod table;
-pub mod tail;
+pub mod pending;
 pub mod txn;
 pub mod volume;

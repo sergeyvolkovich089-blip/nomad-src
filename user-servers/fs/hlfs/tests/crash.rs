@@ -6,8 +6,8 @@
 //!
 //! * the tree is the model's at some operation boundary, not older than the
 //!   last barrier the program asked for, and a batch is one operation;
-//! * a file's bytes are the model's; only a tail of appends no barrier
-//!   covered may be missing (its length is a floor, never garbage);
+//! * a file's bytes are the model's at that same boundary, also those that
+//!   waited in memory when the operation after them was committed;
 //! * fsck level 2 finds nothing, before the volume is used and after;
 //! * a second cut, right after the recovery's first writes, changes nothing.
 //!
@@ -31,8 +31,7 @@ const BLOCKS: u64 = 6144;
 #[derive(Clone, PartialEq, Debug)]
 enum Node {
     Dir,
-    /// Bytes, and how many of them a barrier or a settled write covers.
-    File(Vec<u8>, usize),
+    File(Vec<u8>),
 }
 
 type Tree = BTreeMap<String, Node>;
@@ -58,7 +57,7 @@ impl Parts {
     /// The states between `before` and `after`.
     fn between(&self, got: &Tree, before: &Tree) -> bool {
         let (Parts::Shrink(path) | Parts::Write(path, ..)) = self;
-        let (Some(Node::File(g, _)), Some(Node::File(old, _))) = (got.get(path), before.get(path)) else { return false };
+        let (Some(Node::File(g)), Some(Node::File(old))) = (got.get(path), before.get(path)) else { return false };
         let mut want = old.clone();
         match self {
             Parts::Shrink(_) => want.truncate(g.len()),
@@ -71,8 +70,8 @@ impl Parts {
             }
         }
         let mut tree = before.clone();
-        tree.insert(path.clone(), Node::File(want.clone(), want.len()));
-        (g.len() % BLK == 0 || g.len() == old.len()) && fits(got, &tree)
+        tree.insert(path.clone(), Node::File(want));
+        (g.len() % BLK == 0 || g.len() == old.len()) && *got == tree
     }
 }
 
@@ -119,7 +118,7 @@ impl Run {
                 if i % 2 == 0 {
                     vol.remove(&format!("/h{i}")).unwrap();
                 } else {
-                    tree.insert(format!("/h{i}"), Node::File(Vec::new(), 0));
+                    tree.insert(format!("/h{i}"), Node::File(Vec::new()));
                 }
             }
             vol.commit().unwrap();
@@ -169,20 +168,6 @@ impl Run {
         (0..len).map(|i| (seed >> (i % 7)) as u8 ^ (i / 251) as u8).collect()
     }
 
-    /// Whatever is no longer in a file's tail is as durable as the operation
-    /// that settled it.
-    fn floors(&mut self) {
-        let paths: Vec<String> = self.tree.keys().cloned().collect();
-        for p in paths {
-            let oid = self.oid(&p);
-            if self.vol.stat(oid).unwrap().pending == 0 {
-                if let Some(Node::File(b, floor)) = self.tree.get_mut(&p) {
-                    *floor = b.len();
-                }
-            }
-        }
-    }
-
     fn change(&mut self) -> HlfsResult<String> {
         Ok(match self.rng.below(12) {
             0..=2 => {
@@ -200,14 +185,14 @@ impl Run {
                 }
                 self.vol.create_in(dir, name.as_bytes(), KIND_FILE, &data)?;
                 let n = data.len();
-                self.tree.insert(p.clone(), Node::File(data, n));
+                self.tree.insert(p.clone(), Node::File(data));
                 format!("create {p} {n}")
             }
             3..=4 => {
                 let Some(p) = self.pick(false) else { return Ok("none".into()) };
                 let data = self.bytes(20_000);
                 let oid = self.oid(&p);
-                let Some(Node::File(b, _)) = self.tree.get_mut(&p) else { unreachable!() };
+                let Some(Node::File(b)) = self.tree.get_mut(&p) else { unreachable!() };
                 if b.len() + data.len() > 80_000 {
                     return Ok("large".into());
                 }
@@ -220,14 +205,14 @@ impl Run {
                 let data = self.bytes(9000);
                 let oid = self.oid(&p);
                 let off = {
-                    let Some(Node::File(b, _)) = self.tree.get(&p) else { unreachable!() };
+                    let Some(Node::File(b)) = self.tree.get(&p) else { unreachable!() };
                     self.rng.below(b.len() as u64 + 5000) as usize
                 };
                 if data.is_empty() {
                     return Ok("empty".into());
                 }
                 self.vol.write(oid, off as u64, &data)?;
-                let Some(Node::File(b, _)) = self.tree.get_mut(&p) else { unreachable!() };
+                let Some(Node::File(b)) = self.tree.get_mut(&p) else { unreachable!() };
                 let end = off + data.len();
                 if b.len() < end {
                     b.resize(end, 0);
@@ -240,7 +225,7 @@ impl Run {
                 let size = self.rng.below(40_000) as usize;
                 let oid = self.oid(&p);
                 self.vol.truncate(oid, size as u64)?;
-                let Some(Node::File(b, _)) = self.tree.get_mut(&p) else { unreachable!() };
+                let Some(Node::File(b)) = self.tree.get_mut(&p) else { unreachable!() };
                 b.resize(size, 0);
                 format!("truncate {p} {size}")
             }
@@ -319,7 +304,6 @@ impl Run {
     }
 
     fn noted(&mut self, what: String) {
-        self.floors();
         self.mark();
         self.log.push(what);
     }
@@ -344,6 +328,10 @@ impl Run {
     }
 }
 
+/// A file that only takes up room: too large to keep a copy of it for every
+/// state. That its pages are its own and whole, fsck says.
+const REST: &str = "/rest";
+
 fn read_tree<D: hlfs::block::BlockDevice>(vol: &mut Volume<D>) -> Result<Tree, String> {
     let mut out = Tree::new();
     let mut dirs = vec![(OID_ROOT, String::new())];
@@ -353,51 +341,37 @@ fn read_tree<D: hlfs::block::BlockDevice>(vol: &mut Volume<D>) -> Result<Tree, S
             if e.kind == KIND_DIR as u8 {
                 dirs.push((e.oid, path.clone()));
                 out.insert(path, Node::Dir);
-            } else {
+            } else if path != REST {
                 let st = vol.stat(e.oid).map_err(|x| format!("stat {path}: {x}"))?;
                 let bytes = vol.read_to_vec(e.oid, 0, st.size).map_err(|x| format!("read {path}: {x}"))?;
-                let n = bytes.len();
-                out.insert(path, Node::File(bytes, n));
+                out.insert(path, Node::File(bytes));
             }
         }
     }
     Ok(out)
 }
 
-/// The recovered tree against a model state: same names, same bytes; a file
-/// may end early, but not before its floor.
-fn fits(got: &Tree, want: &Tree) -> bool {
-    got.len() == want.len()
-        && got.iter().zip(want).all(|((gp, g), (wp, w))| {
-            gp == wp
-                && match (g, w) {
-                    (Node::Dir, Node::Dir) => true,
-                    (Node::File(g, _), Node::File(w, floor)) => g.len() >= *floor && w.starts_with(g),
-                    _ => false,
-                }
-        })
-}
-
 fn short(t: &Tree) -> String {
     t.iter()
         .map(|(p, n)| match n {
             Node::Dir => format!("{}/", p.replace("nnnn", "")),
-            Node::File(b, f) => format!("{}:{}({f})", p.replace("nnnn", ""), b.len()),
+            Node::File(b) => format!("{}:{}/{:08x}", p.replace("nnnn", ""), b.len(), hlfs::crc32c::crc32c(b)),
         })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// How many files without a name still hold their blocks.
-fn sound(media: &Media, when: &str) -> u64 {
+/// Files without a name that still hold their blocks, and extents that do not
+/// lie behind their group's header.
+fn sound(media: &Media, when: &str) -> [u64; 2] {
     let rep = fsck_level2(Recorder::new(media.clone()));
     // A torn superblock copy is what the other two are for.
     let bad: Vec<_> = rep.issues.iter().filter(|i| !i.contains("superblock") && !i.contains("копий суперблока")).collect();
     assert!(bad.is_empty(), "{when}: {bad:?}");
-    rep.dying
+    [rep.dying, rep.apart]
 }
 
-fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> u64 {
+fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> [u64; 2] {
     let media = cut(base, &run.vol.dev.events, at, rng);
     let when = format!("seed {seed}, cut at {at} of {}", run.vol.dev.events.len());
     let mut vol = Volume::mount(Recorder::new(media.clone())).unwrap_or_else(|e| panic!("{when}: mount: {e}"));
@@ -412,7 +386,7 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> u64 {
     let newest = (newest..run.marks.len()).take_while(|&i| run.marks[i].at <= at.max(run.marks[newest].at)).last().unwrap_or(newest);
     let hit = (oldest..=newest).rev().find(|&i| {
         let parts = run.marks[i].parts.as_ref().filter(|_| i > 0);
-        fits(&got, &run.marks[i].tree) || parts.is_some_and(|p| p.between(&got, &run.marks[i - 1].tree))
+        got == run.marks[i].tree || parts.is_some_and(|p| p.between(&got, &run.marks[i - 1].tree))
     });
     if hit.is_none() {
         panic!(
@@ -422,7 +396,7 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> u64 {
             &run.log[oldest.saturating_sub(1)..newest.min(run.log.len())]
         );
     }
-    let dying = sound(&media, &when);
+    let found = sound(&media, &when);
     assert!(vol.dev.events.is_empty(), "{when}: a mount writes nothing");
     // The recovered volume takes writes, and a cut in the middle of those
     // brings back the same tree, with the new file or without it.
@@ -430,21 +404,21 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> u64 {
     let new = "/after-the-cut";
     vol.create(new, &[7; 9000]).unwrap_or_else(|e| panic!("{when}: create: {e}"));
     vol.commit().unwrap_or_else(|e| panic!("{when}: commit: {e}"));
-    assert_eq!(sound(&vol.dev.media, &format!("{when}, after a write")), 0, "{when}: blocks nobody frees");
+    assert_eq!(sound(&vol.dev.media, &format!("{when}, after a write"))[0], 0, "{when}: blocks nobody frees");
     let at = rng.below(vol.dev.events.len() as u64 + 1) as usize;
     let again = cut(&media, &vol.dev.events, at, rng);
     let when = format!("{when}, again at {at} of {}", vol.dev.events.len());
     let mut second = Volume::mount(Recorder::new(again.clone())).unwrap_or_else(|e| panic!("{when}: mount: {e}"));
     let mut tree = read_tree(&mut second).unwrap_or_else(|e| panic!("{when}: {e}"));
     if let Some(node) = tree.remove(new) {
-        assert!(node == Node::File(vec![7; 9000], 9000), "{when}: the new file");
+        assert!(node == Node::File(vec![7; 9000]), "{when}: the new file");
     }
     assert!(tree == got, "{when}: the second recovery differs\n {}\n {}", short(&got), short(&tree));
     sound(&again, &when);
     second.create("/after-two", &[8; 5000]).unwrap_or_else(|e| panic!("{when}: create: {e}"));
     second.commit().unwrap_or_else(|e| panic!("{when}: commit: {e}"));
     sound(&second.dev.media, &format!("{when}, after a write"));
-    dying
+    found
 }
 
 fn env(name: &str, default: u64) -> u64 {
@@ -474,15 +448,16 @@ fn start(seed: u64, holes: usize) -> (Run, Media) {
     Run::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), [64, 128, 512][seed as usize % 3], holes)
 }
 
-/// Of the cuts, how many left files without a name.
-fn cuts(run: &Run, base: &Media, seed: u64, default: u64) -> u64 {
+/// Of the cuts, how many left files without a name, and extents lying apart.
+fn cuts(run: &Run, base: &Media, seed: u64, default: u64) -> [u64; 2] {
     let mut rng = Rng(seed + 77);
-    let mut dying = 0;
+    let mut found = [0; 2];
     for _ in 0..env("HLFS_CRASH_CUTS", default) {
         let at = rng.below(run.vol.dev.events.len() as u64 + 1) as usize;
-        dying += check(run, base, at, &mut rng, seed).min(1);
+        let after = check(run, base, at, &mut rng, seed);
+        found = [found[0] + after[0].min(1), found[1] + after[1]];
     }
-    dying
+    found
 }
 
 #[test]
@@ -512,6 +487,71 @@ fn a_cut_while_the_free_space_trees_change_shape() {
     });
 }
 
+/// The volume is nearly full and what is free lies in single blocks: a group
+/// is a header and its pages apart from it and from each other. A cut leaves
+/// none of them lost or taken twice.
+#[test]
+fn a_cut_among_single_blocks() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let apart = AtomicU64::new(0);
+    seeds(8, |seed| {
+        let mut rng = Rng(seed * 104_729);
+        let (mut run, _) = start(seed, 0);
+        for (path, pages) in [("/a", 60), ("/b", 40), ("/c", 30)] {
+            let data = vec![seed as u8; pages * BLK];
+            run.vol.create(path, &data).unwrap();
+            run.tree.insert(path.into(), Node::File(data));
+        }
+        let pages = run.vol.df().free_blocks - 500;
+        let rest = run.vol.create(REST, &vec![seed as u8; pages as usize * BLK]).unwrap();
+        let mut rounds = 0;
+        while sound(&run.vol.dev.media, "the base")[1] < 200 {
+            for _ in 0..100 {
+                run.vol.write(rest, rng.below(pages) * BLK as u64, &[rounds; BLK]).unwrap();
+            }
+            run.vol.commit().unwrap();
+            rounds += 1;
+            assert!(rounds < 100, "seed {seed}: the free space stays whole");
+        }
+        // Bytes in any file (a fence makes, renames and removes some between
+        // its steps), many before the next one.
+        let mut writes = |run: &mut Run, n: u64| {
+            for k in 0..n {
+                let Some(path) = run.pick(false) else { return };
+                let oid = run.oid(&path);
+                let Some(Node::File(b)) = run.tree.get_mut(&path) else { unreachable!() };
+                let at = rng.below(b.len().min(60 * BLK) as u64 + 1) as usize;
+                let data = vec![(n * 7 + k) as u8; 1 + rng.below(BLK as u64) as usize];
+                b.resize(b.len().max(at + data.len()), 0);
+                b[at..at + data.len()].copy_from_slice(&data);
+                run.vol.write(oid, at as u64, &data).unwrap();
+                run.noted(format!("write {path} @{at}+{}", data.len()));
+            }
+        };
+        let base = run.vol.dev.media.clone();
+        run.vol = Volume::mount(Recorder::new(base.clone())).unwrap();
+        run.vol.set_tended(seed % 2 == 0);
+        run.marks.clear();
+        run.synced.clear();
+        run.mark();
+        run.synced.push((0, 0));
+        for i in 0..24 {
+            match i % 6 {
+                3 => run.barrier(i % 4 == 0).unwrap(),
+                5 => run.fence().unwrap(),
+                _ => writes(&mut run, 1 + i * 11 % 60),
+            }
+        }
+        assert_eq!(run.vol.unordered, 0, "seed {seed}: committed before what waited");
+        // Those of the run itself, which the log brings back.
+        let old = sound(&base, "the base")[1] * env("HLFS_CRASH_CUTS", 14);
+        apart.fetch_add(cuts(&run, &base, seed, 14)[1] - old, Relaxed);
+    });
+    let apart = apart.into_inner();
+    println!("extents apart from their headers after the cuts: {apart}");
+    assert!(apart > 1000);
+}
+
 /// Files with an extent to every page or two and the smallest log there has
 /// ever been: some operations do not fit one transaction. A name goes at
 /// once, a shrinking file is cut from its end, a large write lands in parts.
@@ -529,9 +569,10 @@ fn a_cut_in_the_middle_of_a_long_change() {
             for page in (0..pages).filter(|p| p % 2 == 0) {
                 data[page * BLK..(page + 1) * BLK].fill(page as u8);
                 run.vol.write(oid, (page * BLK) as u64, &data[page * BLK..(page + 1) * BLK]).unwrap();
+                // Each a group of its own: more to free.
+                run.vol.settle(oid).unwrap();
             }
-            let n = data.len();
-            run.tree.insert(path.into(), Node::File(data, n));
+            run.tree.insert(path.into(), Node::File(data));
         }
         run.vol.commit().unwrap();
         sound(&run.vol.dev.media, "the base");
@@ -541,16 +582,16 @@ fn a_cut_in_the_middle_of_a_long_change() {
         run.vol.map_limits = limits;
         run.marks.clear();
         run.mark();
-        for i in 0..14 {
+        for i in 0..18 {
             let path = ["/a", "/b", "/c"][rng.below(3) as usize].to_string();
-            let Some(Node::File(old, _)) = run.tree.get(&path).cloned() else { continue };
+            let Some(Node::File(old)) = run.tree.get(&path).cloned() else { continue };
             let oid = run.oid(&path);
             let what = match rng.below(8) {
                 0..=2 => {
                     let size = rng.below(old.len() as u64 + 1) as usize;
                     run.vol.truncate(oid, size as u64).unwrap();
                     run.parts = Some(Parts::Shrink(path.clone()));
-                    run.tree.insert(path.clone(), Node::File(old[..size].to_vec(), size));
+                    run.tree.insert(path.clone(), Node::File(old[..size].to_vec()));
                     format!("truncate {path} {size}")
                 }
                 3..=4 => {
@@ -560,12 +601,27 @@ fn a_cut_in_the_middle_of_a_long_change() {
                     let mut new = old;
                     new.resize(new.len().max(off + data.len()), 0);
                     new[off..off + data.len()].copy_from_slice(&data);
-                    let (n, len) = (new.len(), data.len());
+                    let len = data.len();
                     run.parts = Some(Parts::Write(path.clone(), off, data));
-                    run.tree.insert(path.clone(), Node::File(new, n));
+                    run.tree.insert(path.clone(), Node::File(new));
                     format!("write {path} @{off}+{len}")
                 }
                 5 => {
+                    // Pages of all the files in turn: they wait together.
+                    for n in 0..rng.below(60) {
+                        let Some(path) = run.pick(false) else { break };
+                        let oid = run.oid(&path);
+                        let Some(Node::File(b)) = run.tree.get_mut(&path) else { unreachable!() };
+                        let at = rng.below((b.len() / BLK) as u64 + 1) as usize * BLK;
+                        let page = [n as u8 ^ i; BLK];
+                        run.vol.write(oid, at as u64, &page).unwrap();
+                        b.resize(b.len().max(at + BLK), 0);
+                        b[at..at + BLK].copy_from_slice(&page);
+                        run.noted(format!("page {path} @{at}"));
+                    }
+                    continue;
+                }
+                6 if rng.one_in(2) => {
                     run.vol.remove(&path).unwrap();
                     run.tree.remove(&path);
                     format!("remove {path}")
@@ -583,8 +639,9 @@ fn a_cut_in_the_middle_of_a_long_change() {
             };
             run.noted(what);
         }
+        assert_eq!(run.vol.unordered, 0, "seed {seed}: committed before what waited");
         short.fetch_add(run.vol.log.info().short, Relaxed);
-        dying.fetch_add(cuts(&run, &base, seed, 14), Relaxed);
+        dying.fetch_add(cuts(&run, &base, seed, 14)[0], Relaxed);
     });
     let (short, dying) = (short.into_inner(), dying.into_inner());
     println!("operations in parts: {short}, cuts between a name and its blocks: {dying}");

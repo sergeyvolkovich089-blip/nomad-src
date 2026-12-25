@@ -417,6 +417,18 @@ pub trait FsBackend {
         Err(FsError::Unsupported)
     }
 
+    /// Whether a write to `node` that was accepted could not be stored later
+    /// (its file's map is damaged). Told once, to whoever asks for this file's
+    /// durability: after a fence, which by itself says nothing of it.
+    fn lost(&mut self, _node: NodeId) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    /// How many times that has happened: for the log.
+    fn losses(&self) -> u64 {
+        0
+    }
+
     /// Enough changes wait for a fence that it should not wait for its time.
     fn pressed(&self) -> bool {
         false

@@ -237,6 +237,12 @@ impl FsBackend for SharedBackend {
     fn unsynced(&self) -> Option<u64> {
         self.0.lock().unsynced()
     }
+    fn lost(&mut self, node: NodeId) -> Result<(), FsError> {
+        self.0.lock().lost(node)
+    }
+    fn losses(&self) -> u64 {
+        self.0.lock().losses()
+    }
     fn group_begin(&mut self) -> Result<bool, FsError> {
         self.0.lock().group_begin()
     }

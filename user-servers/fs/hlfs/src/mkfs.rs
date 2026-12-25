@@ -328,12 +328,12 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
                 gents.push(GroupEntry {
                     logical_off: (g.data_off as u64) + i * cap as u64,
                     len: clen as u32,
-                    prev_lba: 0,
+                    lba: 0,
                     prev_ver: 0,
                     flags: 0,
                 });
             }
-            Group::build(&mut gbuf, p.oid, 1, g.payload_lba, &gents, 0)?;
+            Group::build(&mut gbuf, p.oid, 1, g.payload_lba, &gents, 0, 0)?;
             let mut page = 0u64;
             let mut off = g.data_off;
             let end = g.data_off + g.data_len;
@@ -376,7 +376,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
             head.resident = area;
         } else {
             for g in &p.groups {
-                let place = At::Group { lba: g.group_lba, first: 0, total: g.pages as u16 };
+                let place = At::Group { lba: g.group_lba, at: g.payload_lba, first: 0, total: g.pages as u16 };
                 head.extents.push(Extent { pages: g.pages as u32, born: 1, place });
             }
             if head.extents.len() > FULL_EXTS {

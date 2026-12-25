@@ -162,7 +162,7 @@ impl Superblock {
 
     /// Геометрия и лимиты (приложение A).
     fn validate(&self) -> HlfsResult<()> {
-        if self.vol_blocks == 0 || self.vol_blocks * BLK as u64 > MAX_VOLUME_BYTES {
+        if self.vol_blocks == 0 || self.vol_blocks > MAX_VOLUME_BYTES / BLK as u64 {
             return Err(HlfsError::Corrupt(alloc::format!(
                 "superblock: vol_blocks {}",
                 self.vol_blocks

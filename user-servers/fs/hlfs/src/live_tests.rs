@@ -327,9 +327,9 @@ fn a_file_with_a_short_cluster_inside_is_read_and_removed() {
     vol.mutate(|v| {
         let mut head = v.head_for_write(oid)?;
         let lba = v.take_run(head.self_lba, 3)?;
-        let entry = crate::format::cluster::GroupEntry { logical_off: 10_000, len: 5000, prev_lba: 0, prev_ver: 0, flags: 0 };
+        let entry = crate::format::cluster::GroupEntry { logical_off: 10_000, len: 5000, lba: 0, prev_ver: 0, flags: 0 };
         let mut buf = [0u8; BLK];
-        crate::format::cluster::Group::build(&mut buf, oid, gen, lba + 1, &[entry], 0)?;
+        crate::format::cluster::Group::build(&mut buf, oid, gen, lba + 1, &[entry], 0, 0)?;
         for (i, len) in [(0, BLK), (1, 5000 - BLK)] {
             let mut page = [0u8; BLK];
             page[..len].fill(2);
@@ -516,4 +516,435 @@ fn caches_answer_what_the_medium_holds() {
             s.spawn(move || run(seed, 600));
         }
     });
+}
+
+/// Том, где свободное — пары блоков: файл из одинаковых страниц на нём
+/// лежит вразброс.
+fn scattered() -> (Volume<Weak>, u64) {
+    let mut vol = blank();
+    let small: Vec<_> = (0..).map_while(|i| vol.create(&format!("/{i}"), &[1; BLK]).ok().map(|_| i)).collect();
+    for i in small.iter().step_by(2) {
+        vol.remove(&format!("/{i}")).unwrap();
+    }
+    vol.commit().unwrap();
+    let oid = vol.create("/f", &[]).unwrap();
+    vol.write(oid, 0, &alloc::vec![7; 40 * BLK]).unwrap();
+    vol.commit().unwrap();
+    (vol, oid)
+}
+
+/// Группа вразброс (§4.4): и запись заголовка, и экстент называют один и
+/// тот же блок. Страницы здесь одинаковые, CRC подмены не видит.
+#[test]
+fn a_page_of_a_scattered_group_is_where_both_say() {
+    use crate::format::cluster::{Group, GRPE_LEN, GRP_ENTRIES_OFF};
+    use crate::format::extent::Place;
+    let (mut vol, oid) = scattered();
+    let places: Vec<(u64, u64, u16)> = vol.extents_of(oid).unwrap().iter().filter_map(|e| match e.place {
+        Place::Group { lba, at, first, .. } => Some((lba, at, first)),
+        Place::Hole => None,
+    }).collect();
+    assert!(places.len() >= 8 && places.iter().all(|p| p.0 == places[0].0), "{places:?}");
+    assert!(places.windows(2).all(|w| w[0].1 + u64::from(w[1].2 - w[0].2) < w[1].1));
+    assert_eq!(vol.read_to_vec(oid, 0, 40 * BLK as u64).unwrap(), alloc::vec![7; 40 * BLK]);
+    assert_eq!(vol.verify_file(oid).unwrap().pages_ok, 40);
+    let whole = vol.into_device().inner;
+    assert!(fsck_level2(whole.clone()).healthy());
+    let refused = |dev: MemDevice, what: &str| {
+        let report = fsck_level2(dev.clone());
+        assert!(!report.healthy(), "{what}: fsck молчит");
+        let mut vol = Volume::mount(Weak { inner: dev, fail_in: None }).unwrap();
+        let r = vol.read_to_vec(oid, 0, 40 * BLK as u64);
+        assert!(matches!(r, Err(HlfsError::Corrupt(_))), "{what}: прочлось");
+    };
+
+    // Заголовок называет чужой блок.
+    let mut dev = whole.clone();
+    let mut buf = [0u8; BLK];
+    dev.read_block(places[0].0, &mut buf).unwrap();
+    let at = GRP_ENTRIES_OFF + 3 * GRPE_LEN + 12;
+    let says = u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
+    assert_eq!(says, places[3].1, "поле адреса — здесь");
+    buf[at..at + 8].copy_from_slice(&places[5].1.to_le_bytes());
+    Group::seal(&mut buf);
+    dev.write_block(places[0].0, &buf, false).unwrap();
+    refused(dev, "заголовок");
+
+    // Чужой блок называет экстент.
+    let mut vol = Volume::mount(Weak { inner: whole, fail_in: None }).unwrap();
+    vol.mutate(|v| {
+        let mut head = v.head_for_write(oid)?;
+        let Place::Group { at: other, .. } = head.extents[5].place else { panic!() };
+        let Place::Group { at, .. } = &mut head.extents[3].place else { panic!() };
+        *at = other;
+        let gen = head.gen + 1;
+        v.save_content(&mut head, gen)
+    })
+    .unwrap();
+    vol.commit().unwrap();
+    refused(vol.into_device().inner, "экстент");
+}
+
+/// Карта испортилась, пока запись ждала: её байт не будет, и об этом один
+/// раз узнаёт тот, кто просит их сохранить; после закрытия файла — ближайший
+/// барьер. Остальные файлы ни при чём.
+#[test]
+fn a_map_damaged_while_a_write_waits_is_told_once() {
+    for (closed, by_barrier) in [(false, false), (false, true), (true, true)] {
+        let mut vol = blank();
+        vol.map_limits = crate::extents::MapLimits { head: 4, leaf: 8, inner: 8 };
+        let oid = vol.create("/f", &alloc::vec![1; 200 * BLK]).unwrap();
+        for page in (0..200).step_by(2) {
+            vol.write(oid, page * BLK as u64, &[2; BLK]).unwrap();
+        }
+        let good = vol.create("/good", &[3; 3 * BLK]).unwrap();
+        vol.commit().unwrap();
+        let mut vol = Volume::mount(vol.into_device()).unwrap();
+        vol.write(oid, 100 * BLK as u64, &[4; BLK]).unwrap();
+        vol.write(good, 0, &[5; BLK]).unwrap();
+        let nodes = {
+            // Не `head_of`: он отправил бы ждущее на диск.
+            let hr = vol.entry_of(oid).and_then(|oe| vol.load_head(&oe)).unwrap();
+            vol.extents_in(&hr.map(), 100, 101).unwrap().nodes
+        };
+        assert_eq!(vol.pending.len(), 2);
+        vol.dev.inner.flip_bit(*nodes.last().unwrap() as usize * BLK + 100, 1);
+        if closed {
+            vol.release(oid);
+        }
+        // Чужая операция, которой понадобилось место, проходит.
+        vol.settle_all().unwrap();
+        assert_eq!((vol.pending_bytes, vol.owed), (0, Default::default()));
+        vol.settle(good).unwrap();
+        if !by_barrier {
+            // Барьер других записей о пропавшем молчит.
+            vol.barrier().unwrap();
+            vol.told(Some(good)).unwrap();
+            assert!(matches!(vol.settle(oid), Err(HlfsError::Corrupt(_))));
+            vol.settle(oid).unwrap();
+        } else {
+            assert!(matches!(vol.sync(), Err(HlfsError::Corrupt(_))));
+        }
+        vol.sync().unwrap();
+        assert_eq!(vol.losses, 1);
+        vol.create("/next", b"next").unwrap();
+        vol.commit().unwrap();
+        let mut vol = Volume::mount(vol.into_device()).unwrap();
+        assert_eq!(vol.read_to_vec(good, 0, BLK as u64).unwrap(), [5; BLK]);
+        assert_eq!(vol.read_to_vec(oid, 0, 10).unwrap(), [2; 10]);
+        assert!(vol.resolve_path("/next").is_ok());
+    }
+}
+
+/// Зёрна до `n` и `odd` — те, на которых что-то ломалось;
+/// `HLFS_SEEDS=from..to` — длинный прогон.
+fn seeds(n: u64, odd: &'static [u64]) -> impl Iterator<Item = u64> {
+    let long = std::env::var("HLFS_SEEDS").ok();
+    let long = long.and_then(|v| v.split_once("..").map(|(a, b)| a.parse().unwrap()..b.parse().unwrap()));
+    let odd = if long.is_some() { &[] } else { odd };
+    long.unwrap_or(1..n + 1).chain(odd.iter().copied())
+}
+
+/// Обещанного ждущему хватает на каждом шаге, пока оно ложится: образов,
+/// записей журнала и свободных блоков после каждого файла занято и обещано
+/// вместе не больше, чем до него. На этом стоит порядок фиксаций (НФТ-3).
+#[test]
+fn a_flush_takes_no_more_than_was_promised() {
+    let lanes: Vec<[f64; 4]> = std::thread::scope(|scope| {
+        let lanes: Vec<_> = (0..6u64).map(|lane| scope.spawn(move || promised(seeds(60, &[]).filter(move |seed| seed % 6 == lane)))).collect();
+        lanes.into_iter().map(|lane| lane.join().unwrap()).collect()
+    });
+    let nearest: [f64; 4] = core::array::from_fn(|i| lanes.iter().map(|l| l[i]).fold(0.0, f64::max));
+    std::println!("ушло от обещанного, самое большее: {nearest:.2?}");
+    assert!(nearest.iter().all(|&n| n > 0.3), "обещано с большим запасом: {nearest:.2?}");
+}
+
+fn promised(seeds: impl Iterator<Item = u64>) -> [f64; 4] {
+    let mut nearest = [0f64; 4];
+    for seed in seeds {
+        let mut dev = MemDevice::new(16384);
+        let opts = MkfsOpts {
+            vol_blocks: 16384, journal_len_blocks: 4096, ag_size_blocks: [0, 1024, 3000][seed as usize % 3],
+            cluster_cap: [0, 16384][seed as usize % 2], uuid: [9; 16], time_ns: 1, embed: Vec::new(),
+        };
+        mkfs(&mut dev, &opts).unwrap();
+        let mut vol = Volume::mount(Weak { inner: dev, fail_in: None }).unwrap();
+        vol.set_tended(true);
+        if seed % 5 > 0 {
+            let leaf = 4 + seed as usize % 30;
+            vol.map_limits = crate::extents::MapLimits { head: 4 + seed as usize % (leaf - 3), leaf, inner: 4 };
+        }
+        let mut x = seed * 0x9E37_79B9 | 1;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        // На половине томов свободное — в крошках.
+        if seed % 4 < 2 {
+            let small: Vec<_> = (0..).map_while(|i| vol.create(&format!("/s{i}"), &alloc::vec![1; BLK * (1 + i % 3)]).ok().map(|_| i)).collect();
+            for i in small.iter().filter(|_| rnd(3) > 0) {
+                vol.remove(&format!("/s{i}")).unwrap();
+            }
+            vol.commit().unwrap();
+        }
+        let oids: Vec<u64> = (0..8).map(|i| vol.create(&format!("/{i}"), &alloc::vec![i as u8; rnd(500_000) as usize]).unwrap()).collect();
+        for round in 0..25 {
+            for _ in 0..1 + rnd(60) {
+                let oid = oids[rnd(8) as usize];
+                let size = vol.stat(oid).unwrap().size;
+                let off = if rnd(5) == 0 { size } else { rnd(size + 1) / BLK as u64 * BLK as u64 };
+                // Самая большая — целая группа: остаток за ней ждёт дальше.
+                let len = [100, BLK as u64, 5 * BLK as u64, 40 * BLK as u64, 400 * BLK as u64][rnd(41) as usize / 10];
+                let r = vol.write(oid, off, &alloc::vec![round; 1 + rnd(len) as usize]);
+                assert!(matches!(r, Ok(()) | Err(HlfsError::NoSpace)), "{r:?}");
+            }
+            let left = |vol: &Volume<Weak>| {
+                let (open, [images, trees, records]) = (&vol.log.open, vol.coming());
+                let known = open.objects.len() + open.taken.len() + open.freed.len() + open.groups.len();
+                let blocks = vol.owed.blocks(&vol.map_limits) as i64 - vol.alloc.data_blocks() as i64;
+                [(open.blocks.len() + images + trees) as i64, trees as i64, (known + records) as i64, blocks]
+            };
+            let waits: Vec<u64> = vol.pending.keys().copied().collect();
+            let first = left(&vol)[1];
+            vol.settling = true;
+            for oid in waits {
+                let (before, promised, used) = (left(&vol), vol.owed, vol.log.used());
+                vol.flush_noted(oid).unwrap();
+                let after = left(&vol);
+                // Checkpoint посреди сброса: сам по себе нарушение.
+                assert!(vol.log.used() >= used && vol.unordered == 0, "seed {seed}, {round}");
+                let limits = &vol.map_limits;
+                let sizes = |o: &crate::pending::Owed| [o.images(limits), 0, o.records(limits), o.blocks(limits) as usize];
+                let had: Vec<usize> = sizes(&promised).iter().zip(sizes(&vol.owed)).map(|(a, b)| a - b).collect();
+                for (i, what) in ["образов", "образов деревьев", "записей", "блоков"].into_iter().enumerate() {
+                    // Деревья отдельно — с округлением, по образу на AG: его
+                    // покрывает запас самого файла.
+                    let slack = if i == 1 { vol.alloc.ags.len() as i64 } else { 0 };
+                    assert!(after[i] <= before[i] + slack, "seed {seed}, {round}: {what} {} вместо {}, обещано {promised:?}", after[i], before[i]);
+                    // Какая доля обещанного ушла; у деревьев — от всей границы.
+                    let had = if i == 1 { before[1] } else { had[i] as i64 };
+                    nearest[i] = nearest[i].max(1.0 - (before[i] - after[i]) as f64 / had.max(1) as f64);
+                }
+            }
+            vol.settling = false;
+            // И за весь сброс округление не накопилось.
+            let (last, ags) = (left(&vol)[1], vol.alloc.ags.len() as i64);
+            assert!(last <= first + ags, "seed {seed}, {round}: образов деревьев {last} вместо {first}");
+            if rnd(3) == 0 {
+                vol.commit().unwrap();
+            }
+        }
+        vol.commit().unwrap();
+        assert!(fsck_level2(vol.into_device().inner).healthy(), "seed {seed}");
+    }
+    nearest
+}
+
+/// Обещанное ждущим не достаётся другим: на томе, где тесно и блокам, и
+/// журналу, после любой операции его хватает. Освобождение тоже занимает
+/// место — в деревьях AG и в кольце.
+#[test]
+fn no_operation_takes_what_was_promised() {
+    let waited: usize = std::thread::scope(|scope| {
+        let lanes: Vec<_> = (0..6u64).map(|lane| scope.spawn(move || seeds(48, &[140, 160, 416]).filter(|seed| seed % 6 == lane).map(kept).sum::<usize>())).collect();
+        lanes.into_iter().map(|lane| lane.join().unwrap()).sum()
+    });
+    std::println!("операций, при которых что-то ждало: {waited}");
+    assert!(waited > 10_000, "{waited}");
+}
+
+fn kept(seed: u64) -> usize {
+    let blocks = 2000 + 500 * (seed % 5);
+    let mut dev = MemDevice::new(blocks);
+    let opts = MkfsOpts {
+        vol_blocks: blocks, journal_len_blocks: [64, 130, 300][seed as usize % 3], ag_size_blocks: if seed % 4 == 0 { 1024 } else { 0 },
+        cluster_cap: 0, uuid: [9; 16], time_ns: 1, embed: Vec::new(),
+    };
+    mkfs(&mut dev, &opts).unwrap();
+    let mut vol = Volume::mount(Weak { inner: dev, fail_in: None }).unwrap();
+    vol.set_tended(true);
+    let mut x = seed * 0x9E37_79B9 | 1;
+    let mut rnd = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) % n
+    };
+    let (mut names, mut next, mut waited) = (Vec::new(), 0, 0);
+    // Полон почти доверху, потом — прореженный.
+    while let Ok(oid) = vol.create(&format!("/{next}"), &alloc::vec![1; rnd(9) as usize * BLK + 5]) {
+        names.push((next, oid));
+        next += 1;
+    }
+    for _ in 0..3000 {
+        let i = rnd(names.len() as u64) as usize;
+        let (name, oid) = names[i];
+        let size = vol.stat(oid).unwrap().size;
+        let what = rnd(20);
+        let r = match what {
+            0..=2 if names.len() > 30 => vol.remove(&format!("/{name}")).map(|()| {
+                names.swap_remove(i);
+            }),
+            3..=4 => vol.create(&format!("/{next}"), &alloc::vec![2; rnd(12) as usize * BLK + 5]).map(|oid| {
+                names.push((next, oid));
+                next += 1;
+            }),
+            5..=6 => vol.truncate(oid, rnd(size + 1)),
+            7 if rnd(10) == 0 => vol.sync(),
+            _ => vol.write(oid, rnd(size / BLK as u64 + 1) * BLK as u64 % (size + 1), &alloc::vec![3; 1 + rnd(3 * BLK as u64) as usize]),
+        };
+        assert!(matches!(r, Ok(()) | Err(HlfsError::NoSpace)), "seed {seed}: {r:?}");
+        promise_holds(&mut vol).unwrap_or_else(|e| panic!("seed {seed}, после {what}: {e}"));
+        waited += usize::from(!vol.pending.is_empty());
+    }
+    vol.commit().unwrap();
+    assert!(fsck_level2(vol.into_device().inner).healthy(), "seed {seed}");
+    waited
+}
+
+/// Обещанное ждущим не меньше того, что им нужно: блоки и кольцо, каким
+/// его увидит сброс.
+fn promise_holds(vol: &mut Volume<Weak>) -> Result<(), alloc::string::String> {
+    vol.alloc.check_known();
+    let (has, owed) = (vol.alloc.data_blocks(), vol.owed.blocks(&vol.map_limits));
+    let outer = core::mem::replace(&mut vol.settling, true);
+    let fits = vol.fits();
+    vol.settling = outer;
+    match has >= owed && fits && vol.unordered == 0 {
+        true => Ok(()),
+        false => Err(format!("блоков {has}, обещано {owed}, кольца {}", if fits { "хватает" } else { "мало" })),
+    }
+}
+
+/// Сброс всего, что ждёт, помещается в обещанное.
+fn settles_within_the_promise(vol: &mut Volume<Weak>, what: &str) {
+    let need = |vol: &Volume<Weak>| vol.log.open.blocks.len() + vol.coming()[0] + vol.coming()[1];
+    let promised = need(vol);
+    assert!(!vol.pending.is_empty());
+    vol.settle_all().unwrap();
+    assert!(need(vol) <= promised, "{what}: образов {} вместо {promised}", need(vol));
+}
+
+/// Том, заполненный файлами по странице, без тех, что `gone`: свободное —
+/// крошки по всему тому.
+fn crumbs(blocks: u64, ag: u64, gone: impl Fn(usize) -> bool) -> (Volume<Weak>, Vec<u64>) {
+    let mut dev = MemDevice::new(blocks);
+    let opts = MkfsOpts {
+        vol_blocks: blocks, journal_len_blocks: 8192.min(blocks / 8), ag_size_blocks: ag, cluster_cap: 0, uuid: [9; 16], time_ns: 1,
+        embed: Vec::new(),
+    };
+    mkfs(&mut dev, &opts).unwrap();
+    let mut vol = Volume::mount(Weak { inner: dev, fail_in: None }).unwrap();
+    vol.set_tended(true);
+    // Запас деревьев отдаёт только checkpoint: заполнять — в несколько приёмов.
+    let mut small = Vec::new();
+    for _ in 0..4 {
+        small.extend((small.len()..).map_while(|i| vol.create(&format!("/{i}"), &[1; BLK]).ok()));
+        vol.commit().unwrap();
+    }
+    for i in (0..small.len()).filter(|&i| gone(i)) {
+        vol.remove(&format!("/{i}")).unwrap();
+    }
+    vol.commit().unwrap();
+    let left = small.into_iter().enumerate().filter(|(i, _)| !gone(*i)).map(|(_, oid)| oid).collect();
+    (vol, left)
+}
+
+/// Деревья места в сотни узлов: граница образов здесь считается по
+/// правкам, а не по узлам.
+#[test]
+fn a_page_on_shredded_space_needs_what_was_promised() {
+    let (mut vol, files) = crumbs(65_536, 0, |i| i % 2 == 0);
+    for (n, some) in files.chunks(10).take(40).enumerate() {
+        vol.commit().unwrap();
+        // Через раз — одни перезаписи: места надо мало, а освобождается
+        // столько же.
+        for &oid in some {
+            vol.write(oid, 0, &[2; BLK]).unwrap();
+            if n % 2 == 0 {
+                vol.write(oid, BLK as u64, &[3; BLK]).unwrap();
+            }
+        }
+        settles_within_the_promise(&mut vol, &format!("десяток {n}"));
+    }
+    vol.commit().unwrap();
+    assert!(fsck_level2(vol.into_device().inner).healthy());
+}
+
+/// В каждой AG свободно понемногу: запись расходится по многим, и у каждой
+/// — свои заголовок и деревья.
+#[test]
+fn a_write_over_many_ags_needs_what_was_promised() {
+    let (mut vol, files) = crumbs(32_768, 1024, |i| i % 40 == 0);
+    assert!(vol.alloc.ags.len() > 24);
+    for (n, oid) in files.into_iter().take(6).enumerate() {
+        vol.commit().unwrap();
+        vol.write(oid, 0, &alloc::vec![2; 60 * BLK]).unwrap();
+        settles_within_the_promise(&mut vol, &format!("файл {n}"));
+    }
+    vol.commit().unwrap();
+    assert!(fsck_level2(vol.into_device().inner).healthy());
+}
+
+/// Checkpoint, которого требует кеш метаданных, тоже забирает ждущее.
+#[test]
+fn a_full_cache_takes_what_waits() {
+    let mut dev = MemDevice::new(40_000);
+    let opts = MkfsOpts {
+        vol_blocks: 40_000, journal_len_blocks: 16_000, ag_size_blocks: 0, cluster_cap: 0, uuid: [9; 16], time_ns: 1, embed: Vec::new(),
+    };
+    mkfs(&mut dev, &opts).unwrap();
+    let mut vol = Volume::mount(Weak { inner: dev, fail_in: None }).unwrap();
+    vol.set_tended(true);
+    let oid = vol.create("/f", &[1; 40 * BLK]).unwrap();
+    let (mut most, mut emptied) = (0, 0);
+    for i in 0..3000u64 {
+        vol.write(oid, i % 40 * BLK as u64, &[i as u8; BLK]).unwrap();
+        vol.create(&format!("/{i}"), &[]).unwrap();
+        emptied += usize::from(vol.log.cache.len() < most);
+        most = vol.log.cache.len();
+    }
+    assert!(emptied > 0, "кеш не переполнился");
+    assert_eq!(vol.unordered, 0);
+}
+
+/// Обещано впритык, и файл из сотен кусков усекают: освобождённое до
+/// checkpoint только занимает место в деревьях.
+#[test]
+fn many_freed_runs_do_not_take_what_was_promised() {
+    let mut close = 0;
+    for pages in (300..340u64).step_by(5) {
+        let mut vol = blank();
+        vol.set_tended(true);
+        let cut = vol.create("/cut", &alloc::vec![1; 2 * pages as usize * BLK]).unwrap();
+        for page in 0..pages {
+            vol.write(cut, 2 * page * BLK as u64, &[2; BLK]).unwrap();
+        }
+        let file = vol.create("/f", &alloc::vec![3; 600 * BLK]).unwrap();
+        for size in [900, 9, 1] {
+            let mut n = 0;
+            while vol.create(&format!("/fill{size}-{n}"), &alloc::vec![4; size * BLK]).is_ok() {
+                n += 1;
+            }
+        }
+        // Под ждущее — сотня-другая блоков.
+        (0..20).for_each(|i| vol.remove(&format!("/fill9-{i}")).unwrap_or(()));
+        vol.commit().unwrap();
+        // Пока до обещанного не останется несколько блоков.
+        for page in (0..600).step_by(2) {
+            if vol.alloc.data_blocks().saturating_sub(vol.owed.blocks(&vol.map_limits)) < 8 {
+                break;
+            }
+            vol.write(file, page * BLK as u64, &[5; BLK]).unwrap();
+        }
+        let left = vol.alloc.data_blocks() as i64 - vol.owed.blocks(&vol.map_limits) as i64;
+        close += usize::from(!vol.pending.is_empty() && left < 8);
+        vol.truncate(cut, pages / 8 * BLK as u64).unwrap();
+        promise_holds(&mut vol).unwrap_or_else(|e| panic!("{pages}: {e}"));
+        vol.commit().unwrap();
+        assert!(fsck_level2(vol.into_device().inner).healthy());
+    }
+    assert!(close >= 6, "впритык только {close} раз");
 }

@@ -31,6 +31,8 @@ pub struct FsckReport {
     pub links: u64,
     /// Удалённых файлов, чьё место освободит следующая запись на том.
     pub dying: u64,
+    /// Экстентов, чьи страницы лежат не за своим заголовком.
+    pub apart: u64,
 }
 
 impl FsckReport {
@@ -352,8 +354,9 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
             },
         }
         for ext in extents {
-            if let Place::Group { lba, first, total } = ext.place {
-                alloc_iv.push((lba + 1 + u64::from(first), ext.pages.into()));
+            if let Place::Group { lba, at, first, total } = ext.place {
+                alloc_iv.push((at, ext.pages.into()));
+                rep.apart += u64::from(at != lba + 1 + u64::from(first));
                 let group = groups.entry(lba).or_insert((oid, total.into(), 0));
                 group.2 += u64::from(ext.pages);
                 if (group.0, group.1) != (oid, total.into()) {

@@ -240,18 +240,26 @@ fn a_file_rewritten_at_random_stays_cheap() {
     let big = b.file("big", &vec![5u8; PAGES as usize * BLK]);
     let mut x = 88172645463325252u64;
     let mut model = vec![5u8; PAGES as usize];
-    for quarter in 0..8u64 {
-        let r = b.measure(PAGES / 4, |b| for i in 0..PAGES / 4 {
+    // Four quarters, then whole passes; the last ones by a writer so slow
+    // that every 50 writes are committed on their own.
+    for step in 0..12u64 {
+        let (n, slow) = (if step < 4 { PAGES / 4 } else { PAGES }, step >= 9);
+        let r = b.measure(n, |b| for i in 0..n {
+            if slow && i % 50 == 0 {
+                b.vol.sync().unwrap();
+            }
             b.tick();
             x ^= x << 13; x ^= x >> 7; x ^= x << 17;
             let page = x % PAGES;
             model[page as usize] = i as u8;
             b.vol.write(big, page * 4096, &[i as u8; 4096]).unwrap();
         });
-        row(&format!("4 KiB at random, {}% rewritten", (quarter + 1) * 25), r, 6.0, 0.1);
+        let done = if step < 4 { (step + 1) * 25 } else { (step - 2) * 100 };
+        let (blocks, barriers, most) = if slow { (2.0, 0.05, 1.18) } else { (1.25, 0.01, 1.08) };
+        row(&format!("4 KiB at random, {done}% rewritten"), r, blocks, barriers);
         let held = empty - b.vol.df().free_blocks;
         println!("    extents {}, space held {:.2} of the size", b.vol.extents_of(big).unwrap().len(), held as f64 / PAGES as f64);
-        assert!(held < PAGES * 5 / 2, "{held} blocks held");
+        assert!((held as f64) < PAGES as f64 * most, "{held} blocks held");
     }
     // Read as srv-fs reads: through the block cache.
     let mut vol = Volume::mount(hlfs::cache::CachedDevice::new(b.vol.into_device())).unwrap();
@@ -262,6 +270,7 @@ fn a_file_rewritten_at_random_stays_cheap() {
         assert!(got.chunks(4096).zip(&model[page as usize..]).all(|(g, m)| g.iter().all(|b| b == m)), "page {page}");
     }
     let c = vol.dev.inner().cost;
+    assert!(c.asked < 17 * PAGES / 16, "{} requests", c.asked);
     println!("read in order by 64 KiB: {:.1} requests, {:.1} blocks a step, {} us", c.asked as f64 / (PAGES / 16) as f64, c.read as f64 / (PAGES / 16) as f64, at.elapsed().as_micros() / (PAGES / 16) as u128);
     assert!(fsck_level2(vol.into_device().inner().inner.clone()).healthy());
 }
