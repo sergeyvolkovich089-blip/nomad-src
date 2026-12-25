@@ -209,6 +209,12 @@ def usb(args):
     part.replace(args.out)
 
 
+def memory_disk(args):
+    """The root volume as a disk of its own, for the boot pack."""
+    guid = uuid.UUID(args.guid.read_text().strip())
+    disk.write_disk(args.out, None, args.root.read_bytes(), str(guid), guid)
+
+
 def iso(args):
     """The ESP partition as the El Torito EFI boot image."""
     stage = args.out.with_name(".iso")
@@ -257,6 +263,7 @@ def main():
     step(root_guid, "out", profile={"required": True}, inputs={**many, "type": Path})
     step(root_tree, "out", "plan", "stamp")
     step(usb, "out", "esp", "root", "guid")
+    step(memory_disk, "out", "root", "guid")
     step(iso, "out", "esp")
     step(fetch_source, source={"positional": True})
     step(port, "dir", "sdk", zig={"required": True}, phase={"choices": ("prepare", "build"), "required": True},

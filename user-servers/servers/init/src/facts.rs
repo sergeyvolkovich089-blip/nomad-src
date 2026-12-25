@@ -290,6 +290,8 @@ pub struct PlanLine<'a> {
     pub facts: Option<&'a str>,
     /// Comma-separated pack files (SRV.FS's boot files); may be empty.
     pub modules: &'a str,
+    /// A disk image in the pack (SRV.FS keeps it in memory).
+    pub disk: Option<&'a str>,
 }
 
 /// Why a plan line refused.
@@ -299,7 +301,7 @@ pub enum PlanError {
     Short,
     UnknownRole,
     BadPriority,
-    /// An option other than `facts=`/`modules=`, or one given twice.
+    /// An option other than `facts=`/`modules=`/`disk=`, or one given twice.
     BadOption,
 }
 
@@ -307,7 +309,7 @@ pub enum PlanError {
 ///
 /// ```text
 /// # comment
-/// <name> <role> <prio> <image> [facts=<file>] [modules=<file>,<file>…]
+/// <name> <role> <prio> <image> [facts=<file>] [modules=<file>,<file>…] [disk=<file>]
 /// fs     fs     110    srv-fs  facts=facts-fs.bin modules=net.elf,net.drv
 /// rtc    platform:PNP0B00 125 drv-rtc
 /// ```
@@ -328,7 +330,7 @@ pub fn parse_plan_line(line: &str) -> Result<Option<PlanLine<'_>>, PlanError> {
     if prio == 0 || prio >= 1 << 20 {
         return Err(PlanError::BadPriority);
     }
-    let (mut facts, mut modules) = (None, None);
+    let (mut facts, mut modules, mut disk) = (None, None, None);
     for word in words {
         if let Some(v) = word.strip_prefix("facts=") {
             if facts.replace(v).is_some() || v.is_empty() {
@@ -338,11 +340,15 @@ pub fn parse_plan_line(line: &str) -> Result<Option<PlanLine<'_>>, PlanError> {
             if modules.replace(v).is_some() {
                 return Err(PlanError::BadOption);
             }
+        } else if let Some(v) = word.strip_prefix("disk=") {
+            if disk.replace(v).is_some() || v.is_empty() {
+                return Err(PlanError::BadOption);
+            }
         } else {
             return Err(PlanError::BadOption);
         }
     }
-    Ok(Some(PlanLine { name, role, prio, image, facts, modules: modules.unwrap_or("") }))
+    Ok(Some(PlanLine { name, role, prio, image, facts, modules: modules.unwrap_or(""), disk }))
 }
 
 /// One boot-set entry, resolved against the mapped pack (the slices
@@ -362,11 +368,13 @@ pub struct BootEntry {
     /// SRV.FS's boot files: pack file names, comma-separated, resolved
     /// at grant time (in order — the facts page names them so).
     pub modules: &'static str,
+    /// SRV.FS's disk in memory: a disk image in the pack.
+    pub disk: Option<&'static [u8]>,
 }
 
 impl BootEntry {
     pub const EMPTY: Self =
-        Self { name: "", role: BootRole::Timer, prio: 0, image: &[], facts: None, modules: "" };
+        Self { name: "", role: BootRole::Timer, prio: 0, image: &[], facts: None, modules: "", disk: None };
 }
 
 #[cfg(test)]
@@ -386,6 +394,10 @@ mod tests {
         assert_eq!(l.image, "srv-fs");
         assert_eq!(l.facts, Some("facts-fs.bin"));
         assert_eq!(l.modules, "net.elf,net.drv");
+        assert_eq!(l.disk, None);
+        let l = parse_plan_line("fs fs 110 srv-fs disk=root.img").unwrap().unwrap();
+        assert_eq!(l.disk, Some("root.img"));
+        assert_eq!(parse_plan_line("fs fs 110 srv-fs disk="), Err(PlanError::BadOption));
         let l = parse_plan_line("rtc platform:PNP0B00 125 drv-rtc").unwrap().unwrap();
         assert_eq!(l.role, BootRole::Platform { hid: nomad::boot::plat::RTC_CMOS });
         assert_eq!(l.facts, None);

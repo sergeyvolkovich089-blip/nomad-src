@@ -454,6 +454,10 @@ class Build:
         kernel, payload = self.kernel()
         efi, mkimage = self.bootloader()
         root = self.root(name, profile) if "root" in profile else None
+        if root:
+            volume = g.build(out / "root.hlfs", "mktree", implicit=[root[0], self.host_tool("hlfs-tools", "hlfs-mktree")],
+                             tree=rel(out / "root"), size=profile["root"].get("size_mib", 128))
+        in_memory = root and profile["root"].get("in_memory", False)
 
         served = [f for driver in profile.get("drivers", ()) for f in self.driver(driver)]
         for entry in profile.get("fs_files", ()):
@@ -485,6 +489,8 @@ class Build:
                 pages.add(page)
             if entry.get("modules"):
                 line += f" modules={','.join(n for n, _, _ in served)}"
+                if in_memory:
+                    line += " disk=root.img"
             plan.append(line)
         if not profile.get("boot"):
             init = []
@@ -498,6 +504,10 @@ class Build:
                     if n in packed and packed[n] != f:
                         raise BuildError(f"конфликт имени модуля boot.pak: {n}; задайте отдельное module в fs_files")
                     packed[n] = f
+            if in_memory:
+                packed["root.img"] = self.step(out / "root.img", "memory-disk",
+                                               ["--out", rel(out / "root.img"), "--root", volume, "--guid", guid], "DISK",
+                                               implicit=[volume, guid, BUILD / "disk.py"])
             plan_file = self.written(out / "boot.plan", "\n".join(plan) + "\n")
             pack = self.make(out / "boot.pak", "pack",
                              [plan_file, rel(out / "boot.pak"), *(f"{n}={f}" for n, f in packed.items())],
@@ -512,9 +522,7 @@ class Build:
         iso = self.step(out / "nomad.iso", "iso", ["--out", rel(out / "nomad.iso"), "--esp", esp], "ISO",
                         implicit=[esp, BUILD / "disk.py"])
         g.phony(f"{name}/iso", iso, symbols)
-        if root:
-            volume = g.build(out / "root.hlfs", "mktree", implicit=[root[0], self.host_tool("hlfs-tools", "hlfs-mktree")],
-                             tree=rel(out / "root"), size=profile["root"].get("size_mib", 128))
+        if root and not in_memory:
             usb = self.step(out / "usb.img", "usb",
                             ["--out", rel(out / "usb.img"), "--esp", esp, "--root", volume, "--guid", guid], "USB",
                             implicit=[esp, volume, guid, BUILD / "disk.py"])

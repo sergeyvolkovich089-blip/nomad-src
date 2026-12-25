@@ -124,6 +124,8 @@ fn boot_pack(plan: &str, files: &[&str]) -> Result<Vec<u8>, String> {
                 names.push(page);
             } else if let Some(list) = option.strip_prefix("modules=") {
                 names.extend(list.split(',').filter(|m| !m.is_empty()));
+            } else if let Some(disk) = option.strip_prefix("disk=") {
+                names.push(disk);
             } else {
                 return Err(format!("{option}: an unknown plan option"));
             }

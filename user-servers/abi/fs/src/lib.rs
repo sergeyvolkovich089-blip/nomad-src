@@ -171,6 +171,9 @@ pub const FS_VIRTIO_MEDIA_PREFIX: u64 = (u32::from_le_bytes(*b"vblk") as u64) <<
 /// controller above bit 16, the controller's PCI BDF below it.
 pub const FS_SATA_MEDIA_PREFIX: u64 = (u32::from_le_bytes(*b"sata") as u64) << 32;
 
+/// The disk that srv-fs keeps in memory (the boot pack's root volume).
+pub const FS_MEMORY_MEDIA_ID: u64 = (u32::from_le_bytes(*b"mem\0") as u64) << 32;
+
 /// Whether a media id names a place in the machine (a VirtIO Block
 /// function, a SATA port) and so comes back when its driver is restarted.
 /// The other providers count their media up.

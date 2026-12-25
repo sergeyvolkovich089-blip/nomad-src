@@ -139,6 +139,10 @@ pub const ROLE_VBIOS: u64 = 22;
 pub const ROLE_FIRMWARE: u64 = 23;
 /// A pipe frame or channel passed to a child (PIPE_ROLE_FD_CAP).
 pub const ROLE_PIPE: u64 = 24;
+/// A disk image inside the boot pack: `handle` = a read-only slice of the
+/// pack (`READ | MAP`), `badge` = the image's byte length, `aux` = its page
+/// count. srv-fs keeps what is written to it in its own memory.
+pub const ROLE_MEMORY_DISK: u64 = 25;
 
 /// How many entries a tranche page holds (a 4 KiB page: 16-byte
 /// header + 32-byte entries).

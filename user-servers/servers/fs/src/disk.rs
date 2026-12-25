@@ -359,6 +359,91 @@ impl hadris_storage::sync::BlockDevice for Slice {
     }
 }
 
+/// A disk image that nothing may write to, with what was written to it kept
+/// in memory: the root volume of a system started from a read-only medium.
+/// It is as large as the image and forgets everything at power-off.
+pub struct Overlay {
+    image: &'static [u8],
+    /// One place per [`BLK`] of the image; `None`: as in the image.
+    changed: Vec<Option<Box<[u8]>>>,
+}
+
+impl Overlay {
+    pub const SECTOR: usize = 512;
+
+    pub fn new(image: &'static [u8]) -> Self {
+        let mut changed = Vec::new();
+        changed.resize_with(image.len().div_ceil(BLK), || None);
+        Self { image, changed }
+    }
+
+    /// The parts of `len` bytes from sector `lba`, block by block:
+    /// (block, offset in it, range of the caller's buffer).
+    fn parts(&self, lba: u64, len: usize) -> Result<impl Iterator<Item = (usize, usize, core::ops::Range<usize>)> + use<>, DiskError> {
+        let start = usize::try_from(lba).ok().and_then(|lba| lba.checked_mul(Self::SECTOR)).ok_or(DiskError::Bounds)?;
+        let end = start.checked_add(len).ok_or(DiskError::Bounds)?;
+        if len % Self::SECTOR != 0 || end > self.image.len() / Self::SECTOR * Self::SECTOR {
+            return Err(DiskError::Bounds);
+        }
+        let mut at = start;
+        Ok(core::iter::from_fn(move || {
+            let (block, offset, from) = (at / BLK, at % BLK, at - start);
+            let take = (BLK - offset).min(end - at);
+            at += take;
+            (take != 0).then_some((block, offset, from..from + take))
+        }))
+    }
+}
+
+impl Sectors for Overlay {
+    fn sector_size(&self) -> u32 {
+        Self::SECTOR as u32
+    }
+
+    fn sectors(&self) -> u64 {
+        (self.image.len() / Self::SECTOR) as u64
+    }
+
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        for (block, offset, range) in self.parts(lba, buf.len())? {
+            let from = match &self.changed[block] {
+                Some(own) => &own[offset..],
+                None => &self.image[block * BLK + offset..],
+            };
+            let len = range.len();
+            buf[range].copy_from_slice(&from[..len]);
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, lba: u64, data: &[u8], _fua: bool) -> Result<(), DiskError> {
+        for (block, offset, range) in self.parts(lba, data.len())? {
+            let place = &mut self.changed[block];
+            if place.is_none() {
+                // No memory is this disk's error, not the server's end.
+                let mut own = Vec::new();
+                own.try_reserve_exact(BLK).map_err(|_| DiskError::Io)?;
+                let old = &self.image[block * BLK..];
+                own.extend_from_slice(&old[..old.len().min(BLK)]);
+                own.resize(BLK, 0);
+                *place = Some(own.into_boxed_slice());
+            }
+            if let Some(own) = place {
+                own[offset..offset + range.len()].copy_from_slice(&data[range]);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), DiskError> {
+        Ok(())
+    }
+
+    fn max_transfer(&self) -> usize {
+        16 * BLK
+    }
+}
+
 /// A disk in memory, for host tests and RAM-backed media.
 pub struct MemDisk {
     pub data: Vec<u8>,
@@ -432,6 +517,33 @@ mod tests {
         assert!(part.read_block(10, &mut [0; BLK]).is_err());
         assert!(whole.sub(150, 51).is_none());
         assert_eq!(part.read_sectors(79, &mut [0; 1024]), Err(DiskError::Bounds));
+    }
+
+    #[test]
+    fn an_overlay_keeps_changes_and_leaves_the_image() {
+        // 5 blocks and a half: the last one is not whole.
+        let image: &'static [u8] = Vec::leak((0..5 * BLK + 2048).map(|i| (i / 512) as u8).collect());
+        let before = image.to_vec();
+        let mut disk = Overlay::new(image);
+        let mut model = before.clone();
+        assert_eq!(disk.sectors(), (image.len() / 512) as u64);
+        // Across blocks, inside one, at the very end, again over the same place.
+        for (n, (lba, sectors)) in [(6u64, 5usize), (17, 1), (40, 4), (0, 44), (7, 9), (43, 1)].into_iter().enumerate() {
+            let data = vec![0xA0 + n as u8; sectors * 512];
+            disk.write(lba, &data, false).unwrap();
+            model[lba as usize * 512..][..data.len()].copy_from_slice(&data);
+            let mut all = vec![0; model.len()];
+            disk.read(0, &mut all).unwrap();
+            assert_eq!(all, model);
+            let mut one = [0; 512];
+            disk.read(lba + sectors as u64 - 1, &mut one).unwrap();
+            assert_eq!(one, [0xA0 + n as u8; 512]);
+        }
+        assert_eq!(image, before);
+        assert_eq!(disk.write(44, &[0; 512], false), Err(DiskError::Bounds));
+        assert_eq!(disk.read(43, &mut [0; 1024]), Err(DiskError::Bounds));
+        assert_eq!(disk.read(0, &mut [0; 100]), Err(DiskError::Bounds));
+        assert_eq!(disk.read(u64::MAX, &mut [0; 512]), Err(DiskError::Bounds));
     }
 
     #[test]

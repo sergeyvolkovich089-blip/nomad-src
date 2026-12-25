@@ -101,6 +101,7 @@ x86-64, инструкция `syscall`:
 | `ROLE_MODULE`, `ROLE_CONFIG` | 9, 10 | модуль и страница фактов |
 | `ROLE_GROUP`, `ROLE_DEVICE` | 11, 12 | группа задач и устройство |
 | `ROLE_ARGV` | 13 | без капа: `aux` — VA birth blob, `badge` — его длина |
+| `ROLE_MEMORY_DISK` | 25 | образ диска внутри `boot.pak`, только чтение: `badge` — длина, `aux` — страницы |
 | `ROLE_TLS` | 14 | без капа: шаблон `PT_TLS` (`badge` — VA, `aux` — размеры и выравнивание) |
 
 Сервис ищут так: `ROLE_SERVICE` с нужным брендом (`tranche_find` в `sys.cpp`, `Tranche::all` в Rust).

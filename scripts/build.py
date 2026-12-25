@@ -119,7 +119,7 @@ def main():
         task.add_argument("--net-profile", type=Path, help="профиль IPv4, созданный netcfg")
 
     image_task("image", "synthetic", "загрузочный GPT/ESP-образ")
-    image_task("iso", "console", "загрузочный EFI ISO")
+    image_task("iso", "rescue", "загрузочный EFI ISO (CD, флешка, Ventoy)")
     image_task("usb", "console", "образ USB-флешки: ESP и корневой том HLFS")
     image_task("userspace", "a", "srv-init и boot.pak")
     port = tasks.add_parser("port", help="отдельный порт", parents=[common])
@@ -157,8 +157,11 @@ def main():
             chosen = profiles.load(profile)
             if chosen.get("abstract"):
                 raise BuildError(f"профиль «{profile}» — только основа для других")
-            if args.task == "usb" and "root" not in chosen:
-                raise BuildError(f"у профиля «{profile}» нет корневого тома ([root])")
+            root = chosen.get("root")
+            if args.task == "usb" and (root is None or root.get("in_memory")):
+                raise BuildError(f"у профиля «{profile}» нет корневого тома на диске ([root])")
+            if args.task == "iso" and root is not None and not root.get("in_memory"):
+                raise BuildError(f"корневой том профиля «{profile}» не попадёт в ISO: нужен in_memory в [root], как у «rescue»")
             if args.task == "userspace" and "boot" not in chosen:
                 raise BuildError(f"профиль «{profile}» не содержит серверов")
         check_host(args)

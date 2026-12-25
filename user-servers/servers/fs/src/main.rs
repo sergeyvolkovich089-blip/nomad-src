@@ -240,6 +240,9 @@ struct Birthrights {
     timer_ep: Option<u64>,
     /// The GIO connects the loader already knows about (media id, handle).
     disks: Vec<(u64, u64)>,
+    /// The root volume's disk inside the boot pack (`ROLE_MEMORY_DISK`:
+    /// handle, bytes, pages).
+    memory_disk: Option<(u64, u64, u64)>,
     /// The config window (`ROLE_CONFIG`: handle, aux = its pages).
     config: Option<(u64, u64)>,
     /// The module windows (`ROLE_MODULE`, in loader order: handle,
@@ -270,6 +273,7 @@ fn parse_tranche(tranche_va: usize) -> Option<Birthrights> {
         .filter(|e| e.badge == gio::GIO_SERVICE_BRAND)
         .map(|e| (e.aux, e.handle))
         .collect();
+    let memory_disk = tranche.first(nomad::tranche::ROLE_MEMORY_DISK).map(|e| (e.handle, e.badge, e.aux));
     let config = tranche
         .first(nomad::tranche::ROLE_CONFIG)
         .map(|e| (e.handle, e.aux.max(1)));
@@ -280,7 +284,7 @@ fn parse_tranche(tranche_va: usize) -> Option<Birthrights> {
     let session_mint = tranche.first(nomad::tranche::ROLE_FS_SESSION_MINT).map(|entry| entry.handle);
     let door_mint = tranche.first(nomad::tranche::ROLE_DOOR_MINT).map(|entry| entry.handle);
     let supervisor = tranche.first(nomad::tranche::ROLE_PARENT).map(|entry| entry.handle);
-    Some(Birthrights { supervisor, as_cap, pool, doorbell, session_mint, door_mint, timer_ep, disks, config, modules })
+    Some(Birthrights { supervisor, as_cap, pool, doorbell, session_mint, door_mint, timer_ep, disks, memory_disk, config, modules })
 }
 
 /// The heap's bootstrap: the tranche's self-AS and pool alone, **no
@@ -351,6 +355,26 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let mut media = Media::default();
     let mut providers = alloc::vec![("root", 0), ("ramfs", 1)];
     let mut vol_mounted = false;
+    // Before any other disk: the root is taken once this one is mounted.
+    if let Some((frame, bytes, pages)) = br.memory_disk {
+        kernel.set_span(frame, pages);
+        let connect = |_| {
+            let view = kernel.map_frame(frame, false).map_err(|_| fs::FS_E_IO)?;
+            // SAFETY: mapped once and never unmapped, like the modules.
+            let image: &'static [u8] = unsafe { core::slice::from_raw_parts(view.bytes().as_ptr(), view.bytes().len()) };
+            let image = image.get(..bytes as usize).ok_or(fs::FS_E_IO)?;
+            Ok(Device { disk: Box::new(srv_fs::disk::Overlay::new(image)), read_only: false })
+        };
+        match media.arrive(&mut vfs, fs::FS_MEMORY_MEDIA_ID, "memory", fs::FS_MEDIA_WHOLE, connect) {
+            Ok(Ok(_)) => {
+                vol_mounted = true;
+                nomad::log::log(b"fs: the root volume is in memory");
+            }
+            Ok(Err(status)) | Err(status) => {
+                nomad::log::log(format!("fs: the disk in memory is unavailable (FS status {status})").as_bytes());
+            }
+        }
+    }
     for &(id, ep) in &br.disks {
         let name = if id == 0 { String::from("disk") } else { format!("disk-{id:x}") };
         // What Init hands over is the system's.

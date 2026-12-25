@@ -185,6 +185,22 @@ fn pack_file(name: &str) -> Option<&'static [u8]> {
     pack.find(name).map(|f| f.data)
 }
 
+/// A pack file as the child's own read-only window: a slice of the pack's
+/// cap, not a copy (a root volume is tens of megabytes).
+fn pack_slice(file: &[u8]) -> Option<Entry> {
+    let cap = boot::lookup_seed(abi::BOOT_CAP_PACK)?;
+    // Pack files start on a page, and the cap spans whole pages.
+    let at = file.as_ptr() as usize - PACK_VA as usize;
+    let span = file.len().next_multiple_of(4096);
+    let SysResult::Ok(slice) = nomad::mem::mem_slice_at(cap, CapKind::Owned, at, span) else { return None };
+    Some(Entry {
+        kind: tranche::ROLE_MEMORY_DISK | tranche::GRANT_FROM_REF,
+        handle: slice as u64,
+        badge: file.len() as u64,
+        aux: (span / 4096) as u64,
+    })
+}
+
 /// "init: <what> <name>" in one log line (names cut to fit).
 fn say_named(what: &[u8], name: &str) {
     let mut line = [b' '; 32];
@@ -266,6 +282,11 @@ fn load_plan(self_as: CapHandle) -> usize {
             say_named(b"no module", missing);
             continue;
         }
+        let disk = parsed.disk.and_then(|name| pack.find(name)).map(|f| f.data);
+        if let Some(name) = parsed.disk.filter(|_| disk.is_none()) {
+            say_named(b"no disk", name);
+            continue;
+        }
         let entry = BootEntry {
             name: parsed.name,
             role: parsed.role,
@@ -273,6 +294,7 @@ fn load_plan(self_as: CapHandle) -> usize {
             image,
             facts,
             modules: parsed.modules,
+            disk,
         };
         // SAFETY: the single boot thread, before any reader.
         unsafe { (*core::ptr::addr_of_mut!(PLAN))[n] = entry };
@@ -932,6 +954,9 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                         },
                     );
                 }
+            }
+            if let Some(image) = entry.disk {
+                push(&mut grants, &mut n, pack_slice(image)?);
             }
         }
         BootRole::Usb => {
