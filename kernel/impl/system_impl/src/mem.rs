@@ -2964,6 +2964,44 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_late_map_oom_refunds_every_frame_and_keeps_source() {
+        let c = setup();
+        let source = new_aspace(&c);
+        let target = new_aspace(&c);
+        let (src_pool_id, src_pool) = new_pool(&c, 16);
+        let (dst_pool_id, dst_pool) = new_pool(&c, 16);
+        let src = c.env.spaces.owner_of(as_object_of(&c, source)).unwrap();
+        let dst = c.env.spaces.owner_of(as_object_of(&c, target)).unwrap();
+        let kinds = abi::CAP_KIND_OWNED | (abi::CAP_KIND_OWNED << 8);
+        let rx = bits(Rights::READ.union(Rights::EXEC));
+        ok(&c, abi::SYS_MEM_ANON, [src_pool, kinds, source, VA, PAGE, rx]);
+        ok(&c, abi::SYS_MEM_ANON, [src_pool, kinds, source, VA + PAGE, 2 * PAGE, rw()]);
+        ok(&c, abi::SYS_MEM_RESERVE, [src_pool, kinds, source, VA + 3 * PAGE, PAGE, rw()]);
+        let src_vm = c.env.procs.with_process_ref(src, |p| p.vm().state.clone()).unwrap();
+        let dst_vm = c.env.procs.with_process_ref(dst, |p| p.vm().state.clone()).unwrap();
+        let before = src_vm.lock().entries.clone();
+        let live = c.env.pages_state.lock().live.clone();
+        let group = group_mem(&c);
+        dst_vm.lock().fail_on_call = 3;
+        let args = [source, target, dst_pool, abi::CAP_KIND_OWNED, 0, 0];
+        assert_eq!(err(&c, abi::SYS_AS_SNAPSHOT, args), code::MAP_OUT_OF_MEMORY);
+        assert_eq!(src_vm.lock().entries, before);
+        assert!(dst_vm.lock().entries.is_empty());
+        assert_eq!(anon_bytes(&c, src), 3 * PAGE);
+        assert_eq!(anon_bytes(&c, dst), 0);
+        assert!(c.env.procs.with_process_ref(dst, |p| p.reserves().is_empty()).unwrap());
+        assert_eq!(c.env.pages_state.lock().live, live);
+        assert_eq!(c.env.pools.available(src_pool_id), Some(13));
+        assert_eq!(c.env.pools.available(dst_pool_id), Some(16));
+        assert_eq!(group_mem(&c), group);
+        dst_vm.lock().fail_on_call = 0;
+        assert_eq!(ok(&c, abi::SYS_AS_SNAPSHOT, args), 3);
+        assert_eq!(anon_bytes(&c, dst), 3 * PAGE);
+        assert_eq!(c.env.pools.available(dst_pool_id), Some(13));
+        assert_eq!(group_mem(&c), group + 3);
+    }
+
+    #[test]
     fn snapshot_can_include_selected_pooled_image_pages() {
         let c = setup();
         let source = new_aspace(&c);

@@ -51,6 +51,7 @@ use alloc::vec::Vec;
 
 use ksync::Mutex;
 use crate::capability::Rights;
+use crate::traits::vm::MapError;
 
 /// Место производного отображения: куда диапазон лёг.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,15 +257,31 @@ impl UnmapRegistry {
     }
 
     /// Frame-backed runs overlapping a loader-selected snapshot interval.
-    pub fn snapshot_runs(&self, space: usize, start: usize, end: usize) -> Vec<(usize, usize, usize)> {
+    /// Bound the work and scratch space as the shard is walked, not after
+    /// an infallible collect. The registry is unchanged on any refusal.
+    pub fn snapshot_runs(
+        &self, space: usize, start: usize, end: usize, max_bytes: usize,
+    ) -> Result<Vec<(usize, usize, usize)>, MapError> {
+        let mut runs = Vec::new();
+        if start >= end {
+            return Ok(runs);
+        }
         let spaces = self.space_shard(space).lock();
-        let Some(bucket) = spaces.get(&space) else { return Vec::new() };
+        let Some(bucket) = spaces.get(&space) else { return Ok(runs) };
         let first = bucket.range(..=start).next_back().map_or(start, |(&va, _)| va);
-        bucket.range(first..end).filter_map(|(&va, rec)| {
+        let mut bytes = 0usize;
+        for (&va, rec) in bucket.range(first..end) {
             let lo = start.max(va);
-            let hi = end.min(va + rec.len);
-            (lo < hi).then_some((lo, hi, rec.frame))
-        }).collect()
+            let hi = end.min(va.saturating_add(rec.len));
+            if lo >= hi {
+                continue;
+            }
+            bytes = bytes.checked_add(hi - lo).filter(|n| *n <= max_bytes)
+                .ok_or(MapError::OutOfMemory)?;
+            crate::fallible::reserve(&mut runs, 1)?;
+            runs.push((lo, hi, rec.frame));
+        }
+        Ok(runs)
     }
 
     pub fn snapshot_frame_is(&self, space: usize, va: usize, frame: usize) -> bool {
@@ -597,6 +614,21 @@ mod tests {
     const OTHER: usize = 0x6000_0002;
     const SPACE: usize = 0x7000_0001;
     const SPACE2: usize = 0x7000_0002;
+
+    #[test]
+    fn snapshot_runs_are_clipped_bounded_and_fallible() {
+        let reg = UnmapRegistry::new();
+        reg.record(FRAME, SPACE, 0x1000, 0x3000, Rights::READ);
+        reg.record(OTHER, SPACE, 0x5000, 0x2000, Rights::READ);
+        let expected = vec![(0x2000, 0x4000, FRAME), (0x5000, 0x6000, OTHER)];
+        assert_eq!(reg.snapshot_runs(SPACE, 0x2000, 0x6000, 0x2000), Err(MapError::OutOfMemory));
+        crate::fallible::fail_next_growth();
+        assert_eq!(reg.snapshot_runs(SPACE, 0x2000, 0x6000, 0x3000), Err(MapError::OutOfMemory));
+        assert_eq!(reg.total(), 2);
+        assert_eq!(reg.snapshot_runs(SPACE, 0x2000, 0x6000, 0x3000).unwrap(), expected);
+        assert!(reg.snapshot_runs(SPACE2, 0x1000, 0x6000, 0).unwrap().is_empty());
+        assert!(reg.snapshot_runs(SPACE, 0x6000, 0x6000, 0).unwrap().is_empty());
+    }
 
     #[test]
     fn record_then_drain_returns_site_and_empties() {

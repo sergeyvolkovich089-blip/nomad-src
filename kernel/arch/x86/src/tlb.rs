@@ -1329,6 +1329,69 @@ mod tests {
         LOADED[1].store(0, Ordering::SeqCst);
     }
 
+    /// Fill every retired-root slot while a simulated CPU withholds
+    /// acknowledgements. An overflowing retire must wait, retain its
+    /// frames, and resume when that CPU acknowledges the coalesced IPI.
+    #[test]
+    fn saturated_retirement_queue_waits_and_reclaims_each_frame_once() {
+        let _arena = crate::test_support::arena_lock();
+        let _tlb = test_lock();
+        const BASE: u64 = 0x7_FFFC_0000_0000;
+        let root = |idx: usize| BASE + (idx as u64) * 0x2000;
+        let frame = move |idx: usize| root(idx) as usize + 0x1000;
+        FREED.lock().unwrap().clear();
+        assert_eq!(retired_pending(), 0);
+        set_online(1);
+        // Model multiple requests coalescing before CPU 1 acknowledges.
+        // Its recorded root moves, but it never advances its stamp.
+        for i in 0..DEAD_SLOTS {
+            CUR_ROOT[1].store(root(i), Ordering::SeqCst);
+            LOADED[1].store(root(i), Ordering::SeqCst);
+            retire_root(root(i), alloc::vec![frame(i)], true, record_free);
+            assert_eq!(retired_pending(), i + 1);
+        }
+        assert!(FREED.lock().unwrap().is_empty());
+
+        let overflow = std::thread::spawn(move || {
+            retire_root(root(DEAD_SLOTS), alloc::vec![frame(DEAD_SLOTS)], true, record_free);
+        });
+        // Observe the actual backpressure path rather than just testing
+        // claim_dead_slot. Always let the waiting thread make progress
+        // before asserting conditions from the saturated state.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while WAITERS.load(Ordering::Acquire) == 0 && !overflow.is_finished()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        let waited = WAITERS.load(Ordering::Acquire) != 0;
+        let pending = retired_pending();
+        let none_freed = FREED.lock().unwrap().is_empty();
+        let finished_early = overflow.is_finished();
+        TEST_CPU.with(|c| c.set(1));
+        on_shootdown_ipi();
+        let left = CUR_ROOT[1].load(Ordering::SeqCst) == TEST_KERNEL_ROOT;
+        TEST_CPU.with(|c| c.set(0));
+        overflow.join().unwrap();
+        reap_retired();
+        ONLINE.fetch_and(!2, Ordering::AcqRel);
+        CUR_ROOT[1].store(0, Ordering::SeqCst);
+        LOADED[1].store(0, Ordering::SeqCst);
+
+        assert!(waited && !finished_early, "the overflow retire must wait");
+        assert_eq!(pending, DEAD_SLOTS);
+        assert!(none_freed, "no unacknowledged frame is reusable");
+        assert!(left, "the coalesced IPI takes the holder off its dead root");
+        assert_eq!(retired_pending(), 0);
+        assert_eq!(WAITERS.load(Ordering::Acquire), 0);
+        let freed = FREED.lock().unwrap();
+        assert_eq!(freed.len(), 2 * (DEAD_SLOTS + 1));
+        for i in 0..=DEAD_SLOTS {
+            assert_eq!(freed.iter().filter(|&&f| f == root(i) as usize).count(), 1);
+            assert_eq!(freed.iter().filter(|&&f| f == frame(i)).count(), 1);
+        }
+    }
+
     /// Маска CR3-адресных бит: PCID/PCD/PWT отбрасываются.
     #[test]
     fn cr3_mask_drops_pcid_bits() {

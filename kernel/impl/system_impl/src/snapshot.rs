@@ -8,7 +8,7 @@ use system_types::reserve::{Reserve, ReserveMap};
 use system_types::task::Process;
 use system_types::task_group::TG_QUOTA_MEM;
 use system_types::traits::arch::Arch;
-use system_types::traits::vm::{MapError, MemoryFlags, PageSize, PhysicalAddress, VirtualAddress, VirtualMemory};
+use system_types::traits::vm::{MapError, MemoryFlags, PageSize, VirtualAddress, VirtualMemory};
 
 use crate::abi::CapKind;
 use crate::dispatch::{Syscall, SyscallCtx};
@@ -46,9 +46,14 @@ impl<A: Arch> Syscall<'_, A> {
         let who = AnonOwner { pool, group: self.procs.with_process_ref(dst, |p| p.group())? };
         let pool_serial = self.pools.serial(pool).ok_or(SysError::BadCapHandle(args[2]))?;
         let runs = if selected {
-            self.unmap.snapshot_runs(src_obj, start, end)
+            self.unmap.snapshot_runs(src_obj, start, end, MAX_PAGES * PAGE)?
         } else {
             self.procs.with_process_ref(src, |p| {
+                // Reject over-limit snapshots before allocating a list
+                // potentially proportional to the entire address space.
+                if p.anon().bytes() / PAGE > MAX_PAGES {
+                    return Err(MapError::OutOfMemory);
+                }
                 let mut runs = Vec::new();
                 runs.try_reserve_exact(p.anon().extents()).map_err(|_| MapError::OutOfMemory)?;
                 runs.extend(p.anon().pieces_iter(0, usize::MAX)
@@ -159,18 +164,7 @@ impl<A: Arch> Syscall<'_, A> {
                 {
                     return Err(SysError::BadArgument);
                 }
-                for (index, &(va, rights)) in layout.iter().enumerate() {
-                    let phys = copied[index].0;
-                    if let Err(error) = p.map_anon(VirtualAddress::new(va), &[phys], rights, who) {
-                        let mut freed = Vec::<(PhysicalAddress, AnonOwner)>::new();
-                        for &(mapped, _) in &layout[..index] {
-                            freed.clear();
-                            p.unmap_user_collect(VirtualAddress::new(mapped), PAGE, &mut freed)
-                                .expect("snapshot mapped an anonymous 4 KiB leaf under this lock");
-                        }
-                        return Err(SysError::Map(error));
-                    }
-                }
+                p.map_anon_snapshot(&layout, &copied)?;
                 if !selected {
                     p.install_snapshot_reservations(reservations);
                 }
