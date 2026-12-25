@@ -1,4 +1,4 @@
-//! Константы формата HLFS 0.4 (приложение A спецификации).
+//! Константы формата HLFS (приложение A спецификации).
 
 use core::mem::size_of;
 
@@ -8,6 +8,9 @@ pub const BLK: usize = 4096;
 /// (термовый индекс, OID 5): тома 0.2 не монтируются, mkfs обязательно
 /// пересоздаёт образ (спецификация 0.4, журнал изменений).
 pub const FMT: u16 = 0x0004;
+/// Структуры с экстентами по страницам (0.6, §4.3): головы и узлы `HLX1`.
+/// Голова с [`FMT`] читается и становится такой при первой же записи.
+pub const FMT_PAGED: u16 = 0x0006;
 
 /// Магические значения структур (little-endian u32 из 4 ASCII-байт).
 pub const MAGIC_HLFS: u32 = magic(b"HLFS"); // суперблок
@@ -21,12 +24,13 @@ pub const MAGIC_HLJT: u32 = magic(b"HLJT"); // транзакция журнал
 pub const MAGIC_HLJ1: u32 = magic(b"HLJ1"); // суперблок журнала 0.4
 pub const MAGIC_HLJD: u32 = magic(b"HLJD"); // дескриптор транзакции журнала 0.4
 pub const MAGIC_HLJC: u32 = magic(b"HLJC"); // коммит-блок транзакции журнала 0.4
-pub const MAGIC_HLX1: u32 = magic(b"HLX1"); // узел экстентов (M3+)
+pub const MAGIC_HLX1: u32 = magic(b"HLX1"); // узел дерева экстентов (0.6, §4.3)
 pub const MAGIC_HLV1: u32 = magic(b"HLV1"); // узел версий (M3+)
 pub const MAGIC_HLT1: u32 = magic(b"HLT1"); // узел таблицы объектов
 pub const MAGIC_HLA1: u32 = magic(b"HLA1"); // заголовок AG
 pub const MAGIC_HLAL: u32 = magic(b"HLAL"); // узел B+tree свободного места по LBA (M2, §4.8)
 pub const MAGIC_HLAS: u32 = magic(b"HLAS"); // узел B+tree по (размер, LBA) (M2, §4.8)
+pub const MAGIC_HLAC: u32 = magic(b"HLAC"); // узел B+tree живых страниц групп (0.6, §4.8)
 pub const MAGIC_HLI1: u32 = magic(b"HLI1"); // сериализация термового индекса (0.4, §13)
 
 pub const fn magic(s: &[u8; 4]) -> u32 {
@@ -37,6 +41,8 @@ pub const fn magic(s: &[u8; 4]) -> u32 {
 
 pub const KIND_FILE: u16 = 1;
 pub const KIND_DIR: u16 = 2;
+/// Только в таблице объектов: имени уже нет, блоки освобождаются по частям.
+pub const KIND_DYING: u16 = 3;
 pub const KIND_SUPER: u16 = 0;
 pub const KIND_DATA: u16 = 1; // HLC1 / HLG1
 pub const KIND_REMOTE: u16 = 2; // HLC1
@@ -75,6 +81,9 @@ pub const INCOMPAT_PARITY: u32 = 1 << 4;
 /// Журнал — лог (0.5, §4.9): метаданные до checkpoint живут только в нём.
 /// Том без флага монтируется и переходит на лог первой записью.
 pub const INCOMPAT_LOG: u32 = 1 << 5;
+/// Экстенты по страницам, `HLX1`, счётчики групп (0.6, §4.3, §4.8). Ставит
+/// первая запись.
+pub const INCOMPAT_PAGED: u32 = 1 << 6;
 /// Известные, но не реализованные incompat-флаги: том с ними не монтируется.
 pub const INCOMPAT_KNOWN_UNIMPL: u32 = INCOMPAT_COMPRESSION
     | INCOMPAT_DEDUP
@@ -92,9 +101,13 @@ pub const JOURNAL_ACTIVE: u32 = 1;
 
 /// Число целей образов в дескрипторе журнала 0.4: (4092 − 24) / 8.
 pub const JDESC_MAX_IMAGES: usize = 508;
-/// Минимальный размер журнала (блоков): операция вместе с checkpoint за
-/// ней обязана помещаться в пустое кольцо.
-pub const JOURNAL_MIN_BLOCKS: u64 = 64;
+/// Наименьший журнал нового тома (блоков): операция вместе с checkpoint за
+/// ней обязана помещаться в пустое кольцо, даже когда свободное место двух AG
+/// раскрошено на отдельные блоки (до 0.6 — 64: тогда в крошках отказывало
+/// и удаление).
+pub const JOURNAL_MIN_BLOCKS: u64 = 256;
+/// Меньше не бывает и у прежних томов.
+pub const JOURNAL_FLOOR_BLOCKS: u64 = 64;
 /// Образов в открытой транзакции, после которых она уходит в кольцо сама.
 pub const OPEN_IMAGES_MAX: usize = 256;
 /// Блоков метаданных в памяти, после которых пора делать checkpoint.
@@ -125,6 +138,15 @@ pub const AG_RESERVE_BLOCKS: u64 = 8;
 pub const GROUP_ROOM_BLOCKS: u64 = 256;
 /// Предохранитель цикла назначения LBA новым узлам.
 pub const AGT_ASSIGN_GUARD: usize = 4096;
+
+/// Страниц в одной группе данных: `K` полных кластеров, а если и один не
+/// помещается (кластер 4 МиБ) — сколько есть места под их CRC.
+pub fn group_pages(cap: u32) -> usize {
+    match group_k_max(cap) as usize {
+        0 => crate::format::extent::GROUP_PAGES_MAX,
+        k => k * (cap as usize / BLK),
+    }
+}
 
 /// Максимум кластеров K в одной группе HLG1 (§4.4): 42 + 28K + 4·K·pages ≤ 4092.
 /// Для cap 256 КиБ → 14, для 64 КиБ → 43, для 16 КиБ → 92 (формула §4.4).

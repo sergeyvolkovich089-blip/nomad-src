@@ -128,7 +128,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         // Запас: хвосты плюс эта запись, вдвое (заголовки, COW-края).
         let need = ((self.tail_bytes + len) as u64).div_ceil(BLK as u64) * 2 + 64;
-        if self.alloc.free_blocks() < need {
+        if self.alloc.data_blocks() < need {
             return Ok(None);
         }
         Ok(Some(end))

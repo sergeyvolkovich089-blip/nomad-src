@@ -1,16 +1,26 @@
-//! Журнал 0.4 — только чтение (§4.9). Том, записанный до журнала-лога,
-//! доигрывается так же, как лог: образы ложатся в кеш, устройство не
-//! меняется. Переводит том на лог первая запись
+//! Прежние форматы — только чтение. Переводит том первая запись
 //! ([`crate::volume::Volume::upgrade`]).
+//!
+//! Журнал 0.4 (§4.9): том, записанный до журнала-лога, доигрывается так же,
+//! как лог: образы ложатся в кеш, устройство не меняется.
+//!
+//! Экстенты до 0.6 (§4.3) меряются кластерами. Разбор головы переводит их в
+//! страницы; остаются лишь те, где короткий кластер оказался в середине
+//! файла: их оставлял рост файла в коде до 14.12.2026.
 
 use crate::block::BlockDevice;
 use crate::consts::*;
 use crate::crc32c::crc32c_chain;
 use crate::err::{HlfsError, HlfsResult};
+use crate::format::cluster::{page_crc_of, Group};
+use crate::format::extent::{pages_of, Extent, Place, GROUP_PAGES_MAX};
+use crate::format::head::Head;
 use crate::format::journal::{TxnCommit, TxnDesc};
 use crate::format::superblock::journal_sb::JournalSb;
 use crate::format::superblock::Superblock;
+use crate::format::{get_u32, get_u64, put_u32, put_u64};
 use crate::log::{target_ok, Block, Replayed};
+use crate::volume::Volume;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -98,4 +108,115 @@ fn read_txn<D: BlockDevice>(dev: &mut D, sb: &Superblock, pos: u64) -> HlfsResul
         .ok()
         .filter(|c| c.txn == desc.txn && c.count as usize == images.len() && c.images_crc == crc)
         .map(|_| Txn { number: desc.txn, next: after(at), images }))
+}
+
+// ---- Экстенты в кластерах ----------------------------------------------------
+
+/// Прогон кластеров: все полные, кроме последнего.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldExtent {
+    lba: u64,
+    count: u32,
+    /// Байт в последнем кластере; 0 — полный.
+    last_len: u32,
+    flags: u32,
+}
+
+impl OldExtent {
+    pub fn parse(buf: &[u8], cap: u32) -> HlfsResult<OldExtent> {
+        let e = OldExtent { lba: get_u64(buf, 0), count: get_u32(buf, 8), last_len: get_u32(buf, 12), flags: get_u32(buf, 16) };
+        let shape = match e.flags {
+            EXT_HOLE => e.lba == 0,
+            EXT_GROUPED => e.lba != 0 && pages_of(e.bytes(cap)) <= GROUP_PAGES_MAX as u64,
+            _ => false,
+        };
+        if !shape || get_u32(buf, 20) != 0 || e.count == 0 || e.last_len > cap || e.bytes(cap) > MAX_FILE_BYTES {
+            return Err(HlfsError::Corrupt(alloc::format!("extent 0.5: {e:?}")));
+        }
+        Ok(e)
+    }
+
+    pub fn pack(&self, buf: &mut [u8]) {
+        put_u64(buf, 0, self.lba);
+        put_u32(buf, 8, self.count);
+        put_u32(buf, 12, self.last_len);
+        put_u32(buf, 16, self.flags);
+        put_u32(buf, 20, 0);
+    }
+
+    fn bytes(&self, cap: u32) -> u64 {
+        let short = if self.last_len == 0 { 0 } else { cap - self.last_len };
+        u64::from(self.count) * u64::from(cap) - u64::from(short)
+    }
+
+    /// Те же блоки — экстентами в страницах.
+    pub fn in_pages(&self, cap: u32) -> impl Iterator<Item = Extent> {
+        let pages = pages_of(self.bytes(cap));
+        let (hole, group) = match self.flags {
+            EXT_HOLE => (pages, None),
+            _ => (0, Some(Extent { pages: pages as u32, born: 1, place: Place::Group { lba: self.lba, first: 0, total: pages as u16 } })),
+        };
+        Extent::holes(hole, 1).chain(group)
+    }
+}
+
+/// Экстенты головы 0.5: в страницах, а если короткий кластер в середине
+/// файла сдвинул остальное — какими были.
+pub(crate) fn in_pages(old: Vec<OldExtent>, cap: u32) -> (Vec<Extent>, Vec<OldExtent>) {
+    let body = &old[..old.len().saturating_sub(1)];
+    if body.iter().any(|e| e.last_len as usize % BLK != 0) {
+        return (Vec::new(), old);
+    }
+    (old.iter().flat_map(|e| e.in_pages(cap)).collect(), Vec::new())
+}
+
+impl<D: BlockDevice> Volume<D> {
+    /// Чтение файла со сдвинутыми экстентами: по байтам, как читал 0.5.
+    pub(crate) fn read_crooked(&mut self, head: &Head, off: u64, out: &mut [u8]) -> HlfsResult<()> {
+        let broken = |what: &str| HlfsError::Corrupt(alloc::format!("obj {}: {what}", head.oid));
+        let cap = u64::from(head.cap);
+        let mut buf = [0u8; BLK];
+        let (mut start, mut pos, mut left) = (0, off, out);
+        for e in &head.crooked {
+            let end = start + e.bytes(head.cap);
+            let group = match e.flags {
+                EXT_GROUPED if pos < end && !left.is_empty() => {
+                    self.dev.read_block(e.lba, &mut buf)?;
+                    Some(Group::parse(&buf, e.lba, head.oid)?)
+                }
+                _ => None,
+            };
+            while pos < end && !left.is_empty() {
+                let Some(group) = &group else {
+                    let (zeros, rest) = left.split_at_mut(left.len().min((end - pos) as usize));
+                    zeros.fill(0);
+                    pos += zeros.len() as u64;
+                    left = rest;
+                    continue;
+                };
+                let (cluster, at) = (((pos - start) / cap) as usize, (pos - start) % cap);
+                let entry = group.entries.get(cluster).ok_or_else(|| broken("cluster missing"))?;
+                let len = (end - start - cluster as u64 * cap).min(cap);
+                if entry.logical_off != pos - at || u64::from(entry.len) != len {
+                    return Err(broken("group entry of another place"));
+                }
+                let page = group.pages_before(cluster) + at / BLK as u64;
+                let skip = at as usize % BLK;
+                let have = (len - at + skip as u64).min(BLK as u64) as usize;
+                self.dev.read_block(group.payload_lba + page, &mut buf)?;
+                if page_crc_of(&buf, have) != group.page_crc(page)? {
+                    return Err(broken(&alloc::format!("page @{}: CRC mismatch", group.payload_lba + page)));
+                }
+                let (part, rest) = left.split_at_mut(left.len().min(have - skip));
+                part.copy_from_slice(&buf[skip..skip + part.len()]);
+                pos += part.len() as u64;
+                left = rest;
+            }
+            start = end;
+        }
+        if start != head.size || !left.is_empty() {
+            return Err(broken(&alloc::format!("extents cover {start} bytes, size says {}", head.size)));
+        }
+        Ok(())
+    }
 }

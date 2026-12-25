@@ -7,6 +7,12 @@
 //! What was done to it: `mkfs` with `seed.txt`; `/dir` with 18 long names,
 //! every third removed; `/big`; `/after` renamed to `/dir/moved`; 5000 bytes
 //! of `/big` rewritten.
+//!
+//! `data/v05-dirty.bin` is by the 0.5 code (2560 blocks, a log of 128,
+//! clusters of 16 KiB), with transactions in the log that a mount replays;
+//! `data/v05-checkpoint.bin` holds the blocks that differ in the same volume
+//! cut inside a checkpoint, before its superblock. Extents there are by
+//! clusters, 159 in `/full`; the first write converts what it touches.
 
 mod common;
 
@@ -19,17 +25,22 @@ use std::rc::Rc;
 
 fn old_volume() -> Media {
     let mut media = Media { blocks: Default::default(), len: 1536 };
-    let mut raw = &include_bytes!("data/v04-dirty.bin")[..];
+    lay(&mut media, include_bytes!("data/v04-dirty.bin"));
+    media
+}
+
+/// The records of `raw` over the volume; a block they name starts from zeros.
+fn lay(media: &mut Media, mut raw: &[u8]) {
+    let mut seen = std::collections::BTreeSet::new();
     while let Some((head, rest)) = raw.split_first_chunk::<8>() {
         let lba = u32::from_le_bytes(head[..4].try_into().unwrap()).into();
         let at = u16::from_le_bytes(head[4..6].try_into().unwrap()) as usize;
         let len = u16::from_le_bytes(head[6..].try_into().unwrap()) as usize;
-        let mut block = media.get(lba);
+        let mut block = if seen.insert(lba) { [0; BLK] } else { media.get(lba) };
         block[at..at + len].copy_from_slice(&rest[..len]);
         media.blocks.insert(lba, Rc::new(block));
         raw = &rest[len..];
     }
-    media
 }
 
 fn bytes(n: usize, k: u64) -> Vec<u8> {
@@ -87,7 +98,7 @@ fn the_first_write_moves_it_to_the_log() {
     vol.remove_in(dir, b"new").unwrap();
     vol.sync().unwrap();
     let moved = vol.dev.media.clone();
-    assert_eq!(copies(&moved), [INCOMPAT_LOG; 3], "no copy is left for the old code");
+    assert_eq!(copies(&moved), [INCOMPAT_LOG | INCOMPAT_PAGED; 3], "no copy is left for the old code");
     holds(&moved, "in the log");
     vol.commit().unwrap();
     holds(&vol.dev.media, "after a clean unmount");
@@ -107,4 +118,162 @@ fn the_first_write_moves_it_to_the_log() {
             }
         }
     }
+}
+
+// ---- 0.5 ----
+
+fn v05(cut_in_checkpoint: bool) -> Media {
+    let mut media = Media { blocks: Default::default(), len: 2560 };
+    lay(&mut media, include_bytes!("data/v05-dirty.bin"));
+    if cut_in_checkpoint {
+        lay(&mut media, include_bytes!("data/v05-checkpoint.bin"));
+    }
+    media
+}
+
+/// Mostly zeros: a number in every page, at its own place.
+fn sparse(n: usize, k: usize) -> Vec<u8> {
+    let mut out = vec![0; n];
+    for p in 0..n.div_ceil(4096) {
+        let at = p * 4096 + p * k * 8 % 4000;
+        if at + 4 <= n {
+            out[at..at + 4].copy_from_slice(&((p * k + 1) as u32).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// What the 0.5 code was told to write.
+fn v05_files() -> Vec<(String, Vec<u8>)> {
+    let mut full = vec![0; 158 * 16384 + 140];
+    for i in 0..79 {
+        full[(2 * i + 1) * 16384 + 5000..][..40].fill(i as u8 + 1);
+    }
+    full[158 * 16384 + 100..].fill(200);
+    let mut big = sparse(600_000, 7);
+    big[100_000..120_000].copy_from_slice(&sparse(20_000, 13));
+    big.extend(sparse(3000, 17));
+    let mut holes = sparse(10_000, 3);
+    holes.resize(200_000, 0);
+    holes[100_000..103_000].copy_from_slice(&sparse(3000, 5));
+    holes.truncate(150_001);
+    let mut files = vec![
+        ("/seed.txt".into(), b"from mkfs".to_vec()),
+        ("/seed.big".into(), sparse(20_000, 9)),
+        ("/full".into(), full),
+        ("/big".into(), big),
+        ("/holes".into(), holes),
+        ("/short".into(), sparse(5001, 11)),
+        ("/dir/moved".into(), sparse(9000, 3)),
+    ];
+    files.extend((0..40).filter(|i| i % 3 != 0).map(|i| (format!("/dir/{}{i:02}", "n".repeat(200)), format!("file {i}").into_bytes())));
+    files
+}
+
+fn same(media: &Media, files: &[(String, Vec<u8>)], when: &str) -> Volume<Recorder> {
+    let rep = fsck_level2(Recorder::new(media.clone()));
+    let bad: Vec<_> = rep.issues.iter().filter(|i| !i.contains("superblock") && !i.contains("копий суперблока")).collect();
+    assert!(bad.is_empty(), "{when}: {bad:?}");
+    let mut vol = Volume::mount(Recorder::new(media.clone())).unwrap_or_else(|e| panic!("{when}: {e}"));
+    for (path, want) in files {
+        let oid = vol.resolve_path(path).unwrap_or_else(|e| panic!("{when}: {path}: {e}")).oid;
+        let size = vol.stat(oid).unwrap().size;
+        assert!(vol.read_to_vec(oid, 0, size).unwrap_or_else(|e| panic!("{when}: {path}: {e}")) == *want, "{when}: {path}");
+        let rep = vol.verify_file(oid).unwrap();
+        assert!(rep.pages_bad.is_empty(), "{when}: {path}");
+    }
+    assert_eq!(rep.links, files.len() as u64 + 1, "{when}");
+    vol
+}
+
+/// Every kind of change on every file, against the model.
+fn rework(vol: &mut Volume<Recorder>, files: &mut Vec<(String, Vec<u8>)>, rng: &mut Rng) {
+    for (path, bytes) in files.iter_mut() {
+        let oid = vol.resolve_path(path).unwrap().oid;
+        for _ in 0..3 {
+            if rng.one_in(3) {
+                let size = rng.below(bytes.len() as u64 + 20_000) as usize;
+                vol.truncate(oid, size as u64).unwrap();
+                bytes.resize(size, 0);
+            } else {
+                let off = rng.below(bytes.len() as u64 + 1) as usize;
+                let data = vec![rng.next() as u8; 1 + rng.below(9000) as usize];
+                vol.write(oid, off as u64, &data).unwrap();
+                bytes.resize(bytes.len().max(off + data.len()), 0);
+                bytes[off..off + data.len()].copy_from_slice(&data);
+            }
+        }
+    }
+    vol.remove(&files.remove(2).0).unwrap();
+}
+
+#[test]
+fn a_volume_of_0_5_is_read_and_converted_by_the_first_write() {
+    for cut_in_checkpoint in [false, true] {
+        let media = v05(cut_in_checkpoint);
+        let before = v05_files();
+        assert_eq!(copies(&media), [INCOMPAT_LOG; 3]);
+        let vol = same(&media, &before, "as it was");
+        assert!(vol.dev.events.is_empty(), "nothing is written before the first write");
+        for seed in 1..=6u64 {
+            let when = format!("cut {cut_in_checkpoint}, seed {seed}");
+            let mut vol = Volume::mount(Recorder::new(media.clone())).unwrap();
+            let mut files = before.clone();
+            rework(&mut vol, &mut files, &mut Rng(seed));
+            vol.sync().unwrap();
+            assert_eq!(copies(&vol.dev.media), [INCOMPAT_LOG | INCOMPAT_PAGED; 3], "no copy is left for the 0.5 code");
+            same(&vol.dev.media, &files, &format!("{when}, in the log"));
+            vol.commit().unwrap();
+            let mut vol = same(&vol.dev.media, &files, &format!("{when}, clean"));
+            for (path, _) in &files {
+                vol.remove(path).unwrap();
+            }
+            vol.commit().unwrap();
+            same(&vol.dev.media, &[], &format!("{when}, empty"));
+        }
+    }
+}
+
+/// The second volume was itself cut inside a checkpoint: the flag goes into
+/// the superblocks first, then that checkpoint is finished, then the write.
+#[test]
+fn a_0_5_volume_cut_during_its_first_writes() {
+    std::thread::scope(|scope| {
+        for cut_in_checkpoint in [false, true] {
+            scope.spawn(move || cut_first_writes(cut_in_checkpoint));
+        }
+    });
+}
+
+fn cut_first_writes(cut_in_checkpoint: bool) {
+    let media = v05(cut_in_checkpoint);
+    let before = v05_files();
+    let mut vol = Volume::mount(Recorder::new(media.clone())).unwrap();
+    let oid = vol.resolve_path("/full").unwrap().oid;
+    vol.write(oid, 70_000, &[9; 5000]).unwrap();
+    let mut after = before.clone();
+    after[2].1[70_000..75_000].fill(9);
+    vol.sync().unwrap();
+    vol.commit().unwrap();
+    let mut rng = Rng(3);
+    let total = vol.dev.events.len();
+    let mut seen = [0; 2];
+    for at in 0..=total {
+        for _ in 0..2 {
+            let when = format!("cut in a checkpoint: {cut_in_checkpoint}, cut at {at} of {total}");
+            let cut = cut(&media, &vol.dev.events, at, &mut rng);
+            let mut again = Volume::mount(Recorder::new(cut.clone())).unwrap_or_else(|e| panic!("{when}: {e}"));
+            let new = again.read_to_vec(oid, 70_000, 1).unwrap() == [9];
+            seen[usize::from(new)] += 1;
+            let files = if new { &after } else { &before };
+            same(&cut, files, &when);
+            // And it goes on from there.
+            again.write(oid, 0, b"on").unwrap_or_else(|e| panic!("{when}: {e}"));
+            again.commit().unwrap_or_else(|e| panic!("{when}: {e}"));
+            let mut files = files.clone();
+            files[2].1[..2].copy_from_slice(b"on");
+            same(&again.dev.media, &files, &format!("{when}, written on"));
+        }
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
 }

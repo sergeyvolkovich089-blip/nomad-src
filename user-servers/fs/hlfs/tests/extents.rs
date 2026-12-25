@@ -3,8 +3,6 @@
 //! кластер перед дырой, и следующая запись делала файл нечитаемым.
 
 use hlfs::block::MemDevice;
-use hlfs::consts::{EXT_GROUPED, EXT_HOLE};
-use hlfs::format::head::{check_extent_layout, Extent};
 use hlfs::fsck::fsck_level2;
 use hlfs::mkfs::{mkfs, MkfsOpts};
 use hlfs::volume::Volume;
@@ -137,18 +135,6 @@ fn random_writes_and_truncates_match_the_model() {
         }
         t.finish();
     }
-}
-
-#[test]
-fn the_layout_check_catches_what_the_old_growth_left() {
-    let data = |count, last_len| Extent { lba: 100, count, last_len, flags: EXT_GROUPED };
-    let hole = |count, last_len| Extent { lba: 0, count, last_len, flags: EXT_HOLE };
-    check_extent_layout(&[], 100, CAP).expect("resident");
-    check_extent_layout(&[data(1, 0), hole(2, 77)], 2 * CAP + 77, CAP).expect("целая раскладка");
-    // Файл 10000 → truncate 600000 в прежней версии: сумма верна.
-    assert!(check_extent_layout(&[data(1, 10_000), hole(3, 65_712)], 600_000, CAP).is_err());
-    // И после записи в его середину: сумма меньше размера.
-    assert!(check_extent_layout(&[data(1, 0), data(1, 85_712)], 600_000, CAP).is_err());
 }
 
 /// Журнал дописей и хвост в памяти меняют те же экстенты.

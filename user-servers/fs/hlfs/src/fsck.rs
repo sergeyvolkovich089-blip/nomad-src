@@ -6,9 +6,11 @@
 
 use crate::block::BlockDevice;
 use crate::consts::*;
-use crate::format::head::check_extent_layout;
+use crate::format::extent::{pages_of, Place};
 use crate::format::superblock::Superblock;
+use crate::err::{HlfsError, HlfsResult};
 use crate::volume::{HeadRef, Volume};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -27,6 +29,8 @@ pub struct FsckReport {
     pub unaccounted_blocks: u64,
     /// Записей каталога (ссылок «родитель, имя»).
     pub links: u64,
+    /// Удалённых файлов, чьё место освободит следующая запись на том.
+    pub dying: u64,
 }
 
 impl FsckReport {
@@ -48,6 +52,9 @@ impl FsckReport {
                 "аллокатор: занято {} блоков, свободно {}, неучтено {}\n",
                 self.allocated_blocks, self.free_blocks, self.unaccounted_blocks
             ));
+        }
+        if self.dying > 0 {
+            s.push_str(&format!("удалённых файлов, чьё место освободит следующая запись: {}\n", self.dying));
         }
         if self.issues.is_empty() {
             s.push_str("том цел\n");
@@ -174,14 +181,18 @@ fn check_mounted<D: BlockDevice>(vol: &mut Volume<D>, deep: bool, rep: &mut Fsck
     let entries: Vec<(u64, u8)> = vol.obj_table().iter().map(|e| (e.oid, e.kind)).collect();
     rep.objects = entries.len();
     for &(oid, kind) in &entries {
+        if kind as u16 == KIND_DYING {
+            // Имени нет, данные никому не нужны; блоки освободит первая
+            // правка, если карта читается ([`check_allocator`]).
+            rep.dying += 1;
+            continue;
+        }
         match vol.stat(oid) {
-            Ok(st) => {
+            Ok(_) => {
                 rep.heads_ok += 1;
                 if kind as u16 == KIND_FILE {
-                    if let Ok(exts) = vol.extents_of(oid) {
-                        if let Err(e) = check_extent_layout(&exts, st.size, sb.cluster_cap as u64) {
-                            rep.issue(format!("объект {oid}: {e}"));
-                        }
+                    if let Err(e) = check_end(vol, oid) {
+                        rep.issue(format!("объект {oid}: {e}"));
                     }
                 }
             }
@@ -244,7 +255,31 @@ fn check_mounted<D: BlockDevice>(vol: &mut Volume<D>, deep: bool, rep: &mut Fsck
     }
 }
 
-/// Сверка аллокатора (I4) и учёт блоков (уровень 2).
+/// Карта покрывает файл, и в последней странице нет байтов за его концом:
+/// рост файла показал бы их вместо нулей.
+fn check_end<D: BlockDevice>(vol: &mut Volume<D>, oid: u64) -> HlfsResult<()> {
+    let hr = vol.head_of(oid)?;
+    if let HeadRef::Full(h) = &hr {
+        if h.flags & HEAD_RESIDENT != 0 {
+            return Ok(());
+        }
+        if !h.crooked.is_empty() {
+            return Err(HlfsError::Corrupt("короткий кластер в середине файла: его можно прочитать и удалить".into()));
+        }
+    }
+    let map = hr.map();
+    let size = vol.stat(oid)?.size;
+    let last = vol.extents_in(&map, map.pages.saturating_sub(1), map.pages)?.extents.pop();
+    if let Some((_, e)) = last {
+        let len = vol.last_page_len(oid, &e)?;
+        if len > size - (pages_of(size) - 1) * BLK as u64 {
+            return Err(HlfsError::Corrupt(format!("в последней странице {len} байт, а размер файла {size}")));
+        }
+    }
+    Ok(())
+}
+
+/// Сверка аллокатора (I4), счётчиков групп (I8) и учёт блоков (уровень 2).
 fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
     let sb = vol.sb.clone();
     let mut buf = [0u8; BLK];
@@ -266,47 +301,85 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
     let (mut free_iv, nodes) = vol.alloc.layout();
     alloc_iv.extend(nodes.into_iter().chain(vol.table.blocks()).map(|lba| (lba, 1)));
 
-    // Головы, HLD1, данные.
-    let cap = sb.cluster_cap as u64;
+    // Головы, HLD1, данные. Блок мини-голов и заголовок группы — на
+    // нескольких владельцев: каждый такой считается один раз.
+    let mut shared: Vec<u64> = Vec::new();
+    // Заголовок группы → (объект, страниц всего, занято экстентами).
+    let mut groups: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
     for e in vol.obj_table().to_vec() {
-        alloc_iv.push((e.lba, 1));
         let oid = e.oid;
-        match vol.head_of(oid) {
-            Ok(hr) => {
-                if hr.kind() == KIND_DIR {
-                    if let HeadRef::Full(h) = &hr {
-                        if h.flags & HEAD_RESIDENT == 0 {
-                            let mut l = h.ext_tree;
-                            let mut hops = 0;
-                            while l != 0 && hops < 4096 {
-                                hops += 1;
-                                if vol.read_meta(l, &mut buf).is_err() {
-                                    rep.issue(format!("HLD1 @{l}: нечитаем"));
-                                    break;
-                                }
-                                alloc_iv.push((l, 1));
-                                l = crate::format::get_u64(&buf, 16);
-                            }
+        // Мимо `entry_of`: файлы без имени тоже занимают место.
+        let hr = match vol.load_head(&e) {
+            Ok(hr) => hr,
+            Err(err) => {
+                shared.push(e.lba);
+                rep.issue(format!("голова {oid}: {err}"));
+                continue;
+            }
+        };
+        match &*hr {
+            HeadRef::Full(_) => alloc_iv.push((e.lba, 1)),
+            HeadRef::Mini(_) => shared.push(e.lba),
+        }
+        if hr.kind() == KIND_DIR {
+            if let HeadRef::Full(h) = &*hr {
+                if h.flags & HEAD_RESIDENT == 0 {
+                    let mut l = h.ext_tree;
+                    let mut hops = 0;
+                    while l != 0 && hops < 4096 {
+                        hops += 1;
+                        if vol.read_meta(l, &mut buf).is_err() {
+                            rep.issue(format!("HLD1 @{l}: нечитаем"));
+                            break;
                         }
-                    }
-                } else {
-                    for ext in vol.extents_of(e.oid).unwrap_or_default() {
-                        if ext.flags & (EXT_HOLE | EXT_UNWRITTEN) != 0 {
-                            continue;
-                        }
-                        let n = Volume::<D>::extent_blocks_pub(&ext, cap);
-                        alloc_iv.push((ext.lba, n));
+                        alloc_iv.push((l, 1));
+                        l = crate::format::get_u64(&buf, 16);
                     }
                 }
             }
-            Err(e) => rep.issue(format!("голова {oid}: {e}")),
+            continue;
+        }
+        let map = hr.map();
+        let mut extents = Vec::new();
+        match &*hr {
+            HeadRef::Full(h) if !h.crooked.is_empty() => extents.extend(h.crooked.iter().flat_map(|e| e.in_pages(h.cap))),
+            _ => match vol.extents_in(&map, 0, map.pages) {
+                Ok(found) => {
+                    alloc_iv.extend(found.nodes.iter().map(|&lba| (lba, 1)));
+                    extents.extend(found.extents.iter().map(|(_, e)| *e));
+                }
+                Err(err) => rep.issue(format!("карта объекта {oid}: {err}")),
+            },
+        }
+        for ext in extents {
+            if let Place::Group { lba, first, total } = ext.place {
+                alloc_iv.push((lba + 1 + u64::from(first), ext.pages.into()));
+                let group = groups.entry(lba).or_insert((oid, total.into(), 0));
+                group.2 += u64::from(ext.pages);
+                if (group.0, group.1) != (oid, total.into()) {
+                    rep.issue(format!("группа {lba}: у объектов {} и {oid} или с разной длиной", group.0));
+                }
+            }
         }
     }
+    shared.sort_unstable();
+    shared.dedup();
+    alloc_iv.extend(shared.into_iter().chain(groups.keys().copied()).map(|lba| (lba, 1)));
 
-    // Сверка. Дубликаты одинаковых интервалов (блок HLP1 по трём записям
-    // мини-голов) схлопываются; разные интервалы с общим LBA — ошибка.
+    // Счётчики живых страниц: запись есть ровно у групп с потерями.
+    let counted: BTreeMap<u64, u64> = vol.alloc.groups().into_iter().collect();
+    for (&lba, &(oid, total, live)) in &groups {
+        let says = counted.get(&lba).copied().unwrap_or(total);
+        if says != live || (live == total) == counted.contains_key(&lba) {
+            rep.issue(format!("группа {lba} объекта {oid}: живых страниц {live} из {total}, счётчик говорит {says}"));
+        }
+    }
+    for lba in counted.keys().filter(|lba| !groups.contains_key(lba)) {
+        rep.issue(format!("счётчик группы {lba}, которой нет"));
+    }
+
+    // Сверка: ни один интервал не занят дважды.
     alloc_iv.sort_unstable();
-    alloc_iv.dedup();
     free_iv.sort_by_key(|&(l, _)| l);
     rep.allocated_blocks = alloc_iv.iter().map(|&(_, n)| n).sum();
     rep.free_blocks = free_iv.iter().map(|&(_, n)| n).sum();

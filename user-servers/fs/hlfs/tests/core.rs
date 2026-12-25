@@ -163,7 +163,7 @@ fn recovery_on_read_page_granularity() {
         vol.dev.read_block(st.head_lba, &mut hbuf).unwrap();
         let head = hlfs::format::head::Head::parse(&hbuf, st.head_lba, oe.oid).expect("head");
         assert!(!head.extents.is_empty());
-        let group_lba = head.extents[0].lba;
+        let group_lba = head.extents[0].lba();
         let mut gbuf = [0u8; BLK];
         vol.dev.read_block(group_lba, &mut gbuf).unwrap();
         let group = hlfs::format::cluster::Group::parse(&gbuf, group_lba, oe.oid).expect("group");
@@ -417,7 +417,7 @@ fn fsck_level0_healthy_and_deep() {
         let mut hbuf = [0u8; BLK];
         vol.dev.read_block(st.head_lba, &mut hbuf).unwrap();
         let head = hlfs::format::head::Head::parse(&hbuf, st.head_lba, oe.oid).expect("head");
-        let group_lba = head.extents[0].lba;
+        let group_lba = head.extents[0].lba();
         let mut gbuf = [0u8; BLK];
         vol.dev.read_block(group_lba, &mut gbuf).unwrap();
         let group = hlfs::format::cluster::Group::parse(&gbuf, group_lba, oe.oid).expect("group");
@@ -443,7 +443,7 @@ fn golden_bytes() {
     assert_eq!(hlfs::format::get_u32(&buf, 4092), hlfs::crc32c::crc32c(&buf[..4092]));
     assert_eq!(hlfs::format::get_u64(&buf, 36), VOL_BLOCKS);
     assert_eq!(hlfs::format::get_u64(&buf, 76), 1); // root_oid
-    assert_eq!(hlfs::format::get_u32(&buf, 8), INCOMPAT_LOG);
+    assert_eq!(hlfs::format::get_u32(&buf, 8), INCOMPAT_LOG | INCOMPAT_PAGED);
     assert_eq!(hlfs::format::get_u64(&buf, 120), 65); // хвост журнала
     assert_eq!(hlfs::format::get_u64(&buf, 128), 1); // номер первой транзакции
     // Кольцо чистое.
@@ -506,7 +506,7 @@ fn crafted_group_count_is_refused_before_anything() {
     let mut hbuf = [0u8; BLK];
     vol.dev.read_block(st.head_lba, &mut hbuf).unwrap();
     let head = hlfs::format::head::Head::parse(&hbuf, st.head_lba, oe.oid).expect("head");
-    let group_lba = head.extents[0].lba;
+    let group_lba = head.extents[0].lba();
     let mut gbuf = [0u8; BLK];
     vol.dev.read_block(group_lba, &mut gbuf).unwrap();
 

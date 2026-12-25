@@ -10,6 +10,10 @@
 //! держат ([`Allocator::hold`]) и отдают деревьям на checkpoint: выданный
 //! раньше, он дал бы двух владельцев после обрыва питания.
 //!
+//! Третье дерево (`HLAC`) — живые страницы групп данных: страницы группы
+//! умирают по одной, а её заголовок нужен, пока жива хоть одна
+//! ([`Allocator::lose`]). Записи есть только у групп с потерями.
+//!
 //! Политика размещения (§4.8): голова — в AG родительского каталога,
 //! данные — рядом с предыдущим экстентом (AG по подсказке); best-fit
 //! по размеру минимизирует фрагментацию.
@@ -18,6 +22,7 @@ use crate::block::BlockDevice;
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
 use crate::format::agtree::{key_of, AgTreeNode, SortMode};
+use crate::format::extent::GROUP_PAGES_MAX;
 use crate::format::superblock::ag_header::AgHeader;
 use crate::format::superblock::Superblock;
 use alloc::collections::BTreeMap;
@@ -62,11 +67,13 @@ struct Tree {
     dropped: Vec<u64>,
     /// Места отцеплённых узлов в `nodes` — для новых узлов.
     spare: Vec<NodeId>,
+    /// Узлов в дереве, у которых ещё нет блока.
+    fresh: usize,
 }
 
 impl Tree {
     fn empty(mode: SortMode) -> Tree {
-        Tree { mode, nodes: Vec::new(), root: None, dropped: Vec::new(), spare: Vec::new() }
+        Tree { mode, nodes: Vec::new(), root: None, dropped: Vec::new(), spare: Vec::new(), fresh: 0 }
     }
 
     #[inline]
@@ -79,6 +86,7 @@ impl Tree {
     }
 
     fn push(&mut self, n: NodeData) -> NodeId {
+        self.fresh += usize::from(n.lba.is_none());
         if let Some(id) = self.spare.pop() {
             self.nodes[id] = n;
             return id;
@@ -95,7 +103,10 @@ impl Tree {
     /// Узел больше не в дереве: блок — в `dropped`, место — в `spare`.
     fn retire(&mut self, id: NodeId) {
         let n = &mut self.nodes[id];
-        self.dropped.extend(n.lba.take());
+        match n.lba.take() {
+            Some(lba) => self.dropped.push(lba),
+            None => self.fresh -= 1,
+        }
         n.dirty = false;
         n.leaf_recs = Vec::new();
         n.kids = Vec::new();
@@ -329,6 +340,33 @@ impl Tree {
         Ins::Split { sep, right }
     }
 
+    /// Самая большая запись.
+    fn last(&self) -> Option<(u64, u64)> {
+        self.root.map(|r| self.last_record_of(r))
+    }
+
+    /// Число при `lba` (дерево счётчиков).
+    fn get(&self, lba: u64) -> Option<u64> {
+        self.lower_bound((lba, 0)).filter(|r| r.0 == lba).map(|r| r.1)
+    }
+
+    /// Новое число при `lba`; `None` — записи нет.
+    fn set(&mut self, lba: u64, n: Option<u64>) {
+        let Some(n) = n else {
+            self.remove((lba, 0));
+            return;
+        };
+        if let Some((_, leaf)) = self.leaf_for((lba, 0)) {
+            let leaf = &mut self.nodes[leaf];
+            if let Ok(at) = leaf.leaf_recs.binary_search_by_key(&lba, |r| r.0) {
+                leaf.leaf_recs[at].1 = n;
+                leaf.dirty = true;
+                return;
+            }
+        }
+        self.insert(lba, n);
+    }
+
     /// Удаление записи по ключу.
     fn remove(&mut self, key: (u64, u64)) -> Option<(u64, u64)> {
         let (path, leaf_id) = self.leaf_for(key)?;
@@ -457,7 +495,7 @@ impl Tree {
 
 // ---- AG ------------------------------------------------------------------------
 
-/// Одна группа выделения: два дерева + границы.
+/// Одна группа выделения: три дерева и границы.
 pub struct AgAlloc {
     pub index: u32,
     /// LBA заголовка AG.
@@ -466,16 +504,21 @@ pub struct AgAlloc {
     pub end: u64,
     by_lba: Tree,
     by_size: Tree,
+    /// Живые страницы групп с потерями: заголовок группы → сколько.
+    groups: Tree,
     /// Корни деревьев в последнем образе заголовка (`None` — не писан).
-    header: Option<(u64, u64)>,
-    /// Свободных блоков (сумма длин отрезков) и отрезков.
+    header: Option<[u64; 3]>,
+    /// Свободных блоков (сумма длин отрезков) и отрезков, из них в один
+    /// блок: данным они не годятся, группе нужно два.
     free: u64,
     extents: usize,
+    singles: u64,
     /// Освобождены, но на носителе ещё чьи-то: ждут checkpoint.
     held: Vec<(u64, u64)>,
     held_blocks: u64,
-    /// Правок деревьев с последних образов.
+    /// Правок деревьев места и дерева групп с последних образов.
     touched: usize,
+    groups_touched: usize,
     /// Деревья разошлись, или освобождено уже свободное: состояние
     /// неизвестно, образы не выдаются (§8.6).
     broken: bool,
@@ -489,12 +532,15 @@ impl AgAlloc {
             end,
             by_lba: Tree::empty(SortMode::ByLba),
             by_size: Tree::empty(SortMode::BySize),
+            groups: Tree::empty(SortMode::Live),
             header: None,
             free: 0,
             extents: 0,
+            singles: 0,
             held: Vec::new(),
             held_blocks: 0,
             touched: 0,
+            groups_touched: 0,
             broken: false,
         }
     }
@@ -551,6 +597,7 @@ impl AgAlloc {
         self.by_size.insert(lba, len);
         self.free += len;
         self.extents += 1;
+        self.singles += u64::from(len == 1);
         self.touched += 1;
     }
 
@@ -559,12 +606,25 @@ impl AgAlloc {
         self.broken |= !same | self.by_size.remove((len, lba)).is_none();
         self.free = self.free.saturating_sub(len);
         self.extents = self.extents.saturating_sub(1);
+        self.singles = self.singles.saturating_sub(u64::from(len == 1));
         self.touched += 1;
     }
 
     /// Блоки, которые обычное выделение оставляет деревьям.
     fn reserve(&self) -> u64 {
-        AG_RESERVE_BLOCKS + ((self.touched + 6 * self.held.len()) / 64) as u64
+        AG_RESERVE_BLOCKS + ((self.touched + 6 * self.held.len()) / 64 + self.groups.fresh) as u64
+    }
+
+    /// Самый длинный прогон, который обычное выделение может отдать.
+    fn longest(&self, spare: u64) -> u64 {
+        let room = self.free.saturating_sub(self.reserve() + spare);
+        self.by_size.last().map_or(0, |(_, len)| len).min(room)
+    }
+
+    /// Живых страниц группы: `None` — все.
+    fn set_group(&mut self, lba: u64, live: Option<u64>) {
+        self.groups.set(lba, live);
+        self.groups_touched += 1;
     }
 
     /// Изъять именно [lba, lba+n): запись журнала о выделении.
@@ -582,19 +642,28 @@ impl AgAlloc {
     /// освободят или займут ещё `more` прогонов (верхняя граница).
     fn image_bound(&self, more: usize) -> u64 {
         let freed = more + self.held.len();
-        if self.touched == 0 && freed == 0 {
+        // Дерево групп уже такое, каким ляжет: правка меняет лист, соседа
+        // и путь к корню.
+        let groups = match self.groups_touched {
+            0 => 0,
+            n => self.groups.live().min(3 * n + self.groups.live() / 64 + 4),
+        };
+        // Его новые узлы и отцеплённые — выделения и освобождения.
+        let moves = self.groups.fresh + self.groups.dropped.len();
+        if self.touched + freed + self.groups_touched == 0 {
             return 0;
         }
-        // Правка меняет лист, его соседа и путь к корню в каждом дереве;
-        // освобождение — до трёх правок. Восемь — сами образы: они тоже
-        // выделяют и освобождают блоки.
-        let edits = self.touched + 6 * freed + 8;
+        // Правка — отрезка нет или отрезок есть — меняет лист, его соседа
+        // и путь к корню в каждом дереве. Освобождение — до трёх правок:
+        // сосед слева и сосед справа уходят, приходит слитый. Восемь — сами
+        // образы: они тоже выделяют и освобождают блоки.
+        let edits = self.touched + 3 * (freed + moves) + 8;
         let live = self.by_lba.live().max(1) + self.by_size.live().max(1);
         if self.extents + edits <= AGT_LEAF_MAX {
             // Ни один лист не переполнится: новых узлов не будет.
-            return 1 + live as u64;
+            return (1 + live + groups) as u64;
         }
-        (1 + (live + edits / 32 + 4).min(5 * edits + live / 64 + 4)) as u64
+        (1 + groups + (live + edits / 32 + 4).min(5 * edits + live / 64 + 4)) as u64
     }
 
     /// Освобождение со слиянием соседей (§4.8) — план №13: соседи
@@ -637,14 +706,17 @@ impl AgAlloc {
         // неподвижной точки, по одному узлу.
         let mut guard = 0usize;
         loop {
-            let dropped = self.by_lba.dropped.pop().or_else(|| self.by_size.dropped.pop());
+            let mut trees = [&mut self.by_lba, &mut self.by_size, &mut self.groups];
+            let dropped = trees.iter_mut().find_map(|t| t.dropped.pop());
             if let Some(lba) = dropped {
                 self.free_extent(lba, 1);
                 continue;
             }
-            let fresh = |t: &Tree| t.reachable().into_iter().find(|&n| t.nodes[n].lba.is_none());
-            let in_lba = fresh(&self.by_lba);
-            let Some(nid) = in_lba.or_else(|| fresh(&self.by_size)) else {
+            let fresh = |t: &Tree| match t.fresh {
+                0 => None,
+                _ => t.reachable().into_iter().find(|&n| t.nodes[n].lba.is_none()),
+            };
+            let Some((of, nid)) = trees.iter().enumerate().find_map(|(i, t)| fresh(t).map(|n| (i, n))) else {
                 break;
             };
             guard += 1;
@@ -654,10 +726,11 @@ impl AgAlloc {
             // Выделение могло расщепить или отцепить узел: место в
             // дереве — за тем, кто в нём остался.
             let lba = self.alloc_raw(1)?;
-            let tree = if in_lba.is_some() { &mut self.by_lba } else { &mut self.by_size };
+            let tree = [&mut self.by_lba, &mut self.by_size, &mut self.groups].into_iter().nth(of).expect("одно из трёх");
             if tree.nodes[nid].lba.is_none() && tree.reachable().contains(&nid) {
                 tree.nodes[nid].lba = Some(lba);
                 tree.nodes[nid].dirty = true;
+                tree.fresh -= 1;
             } else {
                 self.free_extent(lba, 1);
             }
@@ -668,15 +741,15 @@ impl AgAlloc {
         // 2. Заголовок AG при изменении корней.
         let mut images = Vec::new();
         let root = |t: &Tree| t.root.and_then(|r| t.nodes[r].lba).unwrap_or(0);
-        let roots = (root(&self.by_lba), root(&self.by_size));
+        let roots = [root(&self.by_lba), root(&self.by_size), root(&self.groups)];
         if self.header != Some(roots) {
             self.header = Some(roots);
             let hdr = AgHeader {
                 ag_index: self.index,
                 ag_base: self.base,
-                free_root: roots.0,
-                free_size_root: roots.1,
-                refcount_root: 0,
+                free_root: roots[0],
+                free_size_root: roots[1],
+                live_root: roots[2],
             };
             let mut buf = [0u8; BLK];
             hdr.pack_into(&mut buf);
@@ -685,7 +758,9 @@ impl AgAlloc {
         // 3. Грязные узлы.
         images.extend(self.by_lba.pack_dirty(self.index));
         images.extend(self.by_size.pack_dirty(self.index));
+        images.extend(self.groups.pack_dirty(self.index));
         self.touched = 0;
+        self.groups_touched = 0;
         Ok(images)
     }
 }
@@ -756,7 +831,12 @@ fn load_subtree<D: BlockDevice>(
         kids: Vec::new(),
     });
     if node.leaf {
-        for &(lba, len) in &node.leaf_recs {
+        for &(lba, n) in &node.leaf_recs {
+            // У счётчика место занимает только заголовок группы.
+            let len = if tree.mode == SortMode::Live { 1 } else { n };
+            if tree.mode == SortMode::Live && !(1..GROUP_PAGES_MAX as u64).contains(&n) {
+                return Err(HlfsError::Corrupt(alloc::format!("AG tree @{lba}: {n} живых страниц")));
+            }
             if lba <= ag_base || lba + len > ag_end {
                 return Err(HlfsError::Corrupt(alloc::format!(
                     "AG tree @{lba}: отрезок вне AG"
@@ -885,6 +965,12 @@ impl Allocator {
                     sb.vol_blocks, sb.journal_off, sb.journal_len,
                 )?;
             }
+            if h.live_root != 0 {
+                ag.groups = load_tree(
+                    dev, h.live_root, SortMode::Live, i as u32, base, end,
+                    sb.vol_blocks, sb.journal_off, sb.journal_len,
+                )?;
+            }
             // Деревья согласованы: один и тот же набор отрезков.
             let mut vl = Vec::new();
             ag.by_lba.inorder(&mut vl);
@@ -907,9 +993,10 @@ impl Allocator {
                     )));
                 }
             }
-            ag.header = Some((h.free_root, h.free_size_root));
+            ag.header = Some([h.free_root, h.free_size_root, h.live_root]);
             ag.free = vl.iter().map(|&(_, n)| n).sum();
             ag.extents = vl.len();
+            ag.singles = vl.iter().filter(|r| r.1 == 1).count() as u64;
             ags.push(ag);
         }
         Ok(Allocator { ags })
@@ -922,6 +1009,12 @@ impl Allocator {
 
     pub fn free_blocks(&self) -> u64 {
         self.ags.iter().map(|a| a.free_blocks()).sum()
+    }
+
+    /// Свободные блоки, в которые лягут данные: одиночным группа не
+    /// помещается.
+    pub fn data_blocks(&self) -> u64 {
+        self.ags.iter().map(|a| a.free - a.singles).sum()
     }
 
     pub fn total_blocks(&self) -> u64 {
@@ -949,6 +1042,54 @@ impl Allocator {
             }
         }
         Err(HlfsError::NoSpace)
+    }
+
+    /// Прогон в `most` блоков, а если таких нет — самый длинный, но не
+    /// короче `least`.
+    pub(crate) fn alloc_upto(&mut self, place: &Place, least: u64, most: u64, spare: u64) -> HlfsResult<(u64, u64)> {
+        match self.alloc_run(place, most, spare) {
+            Err(HlfsError::NoSpace) => {}
+            r => return r.map(|lba| (lba, most)),
+        }
+        let ag = self.ags.iter_mut().max_by_key(|a| a.longest(spare)).ok_or(HlfsError::NoSpace)?;
+        let n = ag.longest(spare).min(most);
+        if n < least {
+            return Err(HlfsError::NoSpace);
+        }
+        Ok((ag.alloc_raw(n)?, n))
+    }
+
+    // ---- Живые страницы групп ------------------------------------------------
+
+    /// Живых страниц у группы с потерями; `None` — все целы.
+    pub(crate) fn group(&self, lba: u64) -> Option<u64> {
+        self.ags.iter().find(|a| a.contains(lba))?.groups.get(lba)
+    }
+
+    pub(crate) fn set_group(&mut self, lba: u64, live: Option<u64>) {
+        if let Some(ag) = self.ags.iter_mut().find(|a| a.contains(lba)) {
+            ag.set_group(lba, live);
+        }
+    }
+
+    /// Группа из `total` страниц потеряла `n`; возвращает, сколько осталось.
+    /// Ноль — записи больше нет, заголовок никому не нужен.
+    pub(crate) fn lose(&mut self, lba: u64, total: u64, n: u64) -> HlfsResult<u64> {
+        let live = self.group(lba).unwrap_or(total);
+        let left = live.checked_sub(n).filter(|_| live <= total).ok_or_else(|| {
+            HlfsError::Corrupt(alloc::format!("группа {lba}: живых страниц {live} из {total}, теряет {n}"))
+        })?;
+        if live != total || left != 0 {
+            self.set_group(lba, (left > 0).then_some(left));
+        }
+        Ok(left)
+    }
+
+    /// Все счётчики по порядку (fsck).
+    pub(crate) fn groups(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        self.ags.iter().for_each(|a| a.groups.inorder(&mut out));
+        out
     }
 
     /// Блок под метаданные самого checkpoint — из запаса.
@@ -1022,7 +1163,7 @@ impl Allocator {
             ag.by_lba.inorder(&mut free);
             free.extend_from_slice(&ag.held);
             nodes.push(ag.base);
-            for t in [&ag.by_lba, &ag.by_size] {
+            for t in [&ag.by_lba, &ag.by_size, &ag.groups] {
                 nodes.extend(t.reachable().into_iter().filter_map(|n| t.nodes[n].lba));
                 nodes.extend_from_slice(&t.dropped);
             }
@@ -1080,10 +1221,20 @@ mod tests {
         v
     }
 
+    fn groups(ag: &AgAlloc) -> BTreeMap<u64, u64> {
+        let mut v = Vec::new();
+        ag.groups.inorder(&mut v);
+        v.into_iter().collect()
+    }
+
     /// Записать образы и загрузить снова: загрузчик сверяет разделители,
     /// уровни и согласие двух деревьев.
     fn reload(dev: &mut MemDevice, sb: &Superblock, ag: &mut AgAlloc) -> AgAlloc {
         let bound = ag.image_bound(0);
+        // Удержанное освобождает сам checkpoint, граница его уже учла.
+        for (lba, n) in core::mem::take(&mut ag.held) {
+            ag.free_extent(lba, n);
+        }
         let images = ag.flush_images().unwrap();
         assert!(images.len() as u64 <= bound, "{} образов, граница {bound}", images.len());
         for (lba, image) in images {
@@ -1096,6 +1247,8 @@ mod tests {
         assert!(chain.windows(2).all(|w| w[0].1 == w[1].0), "цепочка листьев");
         let mut loaded = Allocator::load(dev, sb).unwrap().ags.remove(0);
         assert_eq!(extents(&loaded), extents(ag));
+        assert_eq!(loaded.singles, extents(ag).iter().filter(|r| r.1 == 1).count() as u64);
+        assert_eq!(groups(&loaded), groups(ag));
         assert_eq!(loaded.free_blocks(), ag.free_blocks());
         assert!(loaded.flush_images().unwrap().is_empty(), "загруженное уже на месте");
         loaded
@@ -1112,6 +1265,9 @@ mod tests {
         let mut held: Vec<(u64, u64)> = Vec::new();
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let mut deepest = 0;
+        // Счётчики групп: у занятых прогонов, с тем же ростом и убылью.
+        let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut most = 0;
         for step in 0..60_000u32 {
             x ^= x << 13;
             x ^= x >> 7;
@@ -1134,13 +1290,23 @@ mod tests {
             } else if !held.is_empty() {
                 let (lba, n) = held.swap_remove((x >> 16) as usize % held.len());
                 ag.free_extent(lba, n);
+                if counts.remove(&lba).is_some() {
+                    ag.set_group(lba, None);
+                }
             }
+            if let Some(&(lba, _)) = held.get((x >> 24) as usize % held.len().max(1)) {
+                let live = 1 + (x >> 40) % 900;
+                counts.insert(lba, live);
+                ag.set_group(lba, Some(live));
+            }
+            most = most.max(ag.groups.live());
             deepest = deepest.max(ag.by_lba.root.map_or(0, |r| ag.by_lba.nodes[r].level));
             // И частые образы, и редкие: граница верна при любом числе правок.
             if step % 997 == 0 || (step % 4096 < 32 && step % 3 == 0) || step + 1 == 60_000 {
                 ag = reload(&mut dev, &sb, &mut ag);
+                assert_eq!(groups(&ag), counts);
                 let mut map: BTreeMap<u64, u64> = extents(&ag).into_iter().collect();
-                let nodes = [&ag.by_lba, &ag.by_size].into_iter().flat_map(|t| t.reachable().into_iter().map(|n| (t.nodes[n].lba.unwrap(), 1)));
+                let nodes = [&ag.by_lba, &ag.by_size, &ag.groups].into_iter().flat_map(|t| t.reachable().into_iter().map(|n| (t.nodes[n].lba.unwrap(), 1)));
                 for (lba, n) in nodes.chain(held.iter().copied()).chain([(BASE, 1)]) {
                     assert!(map.insert(lba, n).is_none(), "блок {lba} у двух владельцев");
                 }
@@ -1153,6 +1319,7 @@ mod tests {
             }
         }
         assert!(deepest >= 1, "деревья не расщеплялись");
+        assert!(most > 4 && counts.len() < 252, "счётчики не росли и не убывали: {most} узлов, {}", counts.len());
     }
 
     /// Больше `AGT_INT_MAX` листьев: третий уровень живёт и грузится.
@@ -1173,6 +1340,99 @@ mod tests {
         }
         let ag = reload(&mut dev, &sb, &mut ag);
         assert!(ag.free_extents() < 200, "{}", ag.free_extents());
+    }
+
+    /// Граница образов держит и checkpoint, который сам освобождает сотни
+    /// прогонов: так кончается удаление раздробленного файла. Прогоны —
+    /// вразброс, подряд, со слиянием соседей с обеих сторон; группы
+    /// теряют счётчики.
+    #[test]
+    fn the_bound_holds_for_any_batch_of_freed_runs() {
+        // Ближайшие к границе случаи: малые пачки в больших деревьях и все.
+        let mut tightest = [(0, 1); 2];
+        for seed in 1..=90u64 {
+            let large = seed % 10 == 0;
+            let blocks = if large { 240_000 } else { 60_000 };
+            let sb = sb(blocks);
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 11) % n
+            };
+            // Занятые прогоны через один-три свободных блока.
+            let (mut segs, mut runs, mut at) = (Vec::new(), Vec::new(), BASE + 1);
+            let spread = 1 + rnd(40);
+            while at + 60 < BASE + blocks {
+                let (free, used) = (1 + rnd(3), 1 + rnd(spread));
+                segs.push((at, free));
+                runs.push((at + free, used));
+                at += free + used;
+            }
+            segs.push((at, BASE + blocks - at));
+            let mut dev = MemDevice::new(blocks + BASE);
+            let mut ag = AgAlloc::new_with_free(0, BASE, BASE + blocks, segs);
+            for (lba, _) in runs.iter().step_by(1 + rnd(4) as usize) {
+                ag.set_group(*lba, Some(1 + rnd(900)));
+            }
+            ag = reload(&mut dev, &sb, &mut ag);
+            for _ in 0..6 {
+                let batch = [1, 2, 5, 20, 80, 300, 900][rnd(if large { 4 } else { 7 }) as usize].min(runs.len());
+                let row = rnd(3) == 0;
+                let from = rnd((runs.len() - batch) as u64 + 1) as usize;
+                for _ in 0..batch {
+                    let i = if row { from } else { rnd(runs.len() as u64) as usize };
+                    let (lba, n) = runs.remove(i);
+                    if ag.groups.get(lba).is_some() {
+                        ag.set_group(lba, None);
+                    }
+                    ag.held.push((lba, n));
+                }
+                for _ in 0..rnd(4) {
+                    runs.extend(ag.alloc_raw(1).map(|lba| (lba, 1)));
+                }
+                let bound = ag.image_bound(0);
+                let mut trial = Vec::new();
+                core::mem::swap(&mut trial, &mut ag.held);
+                for &(lba, n) in &trial {
+                    ag.free_extent(lba, n);
+                }
+                let need = ag.flush_images().unwrap().len() as u64;
+                assert!(need <= bound, "seed {seed}: {need} образов, граница {bound}, освобождено {batch}");
+                let near = &mut tightest[usize::from(large)];
+                if need * near.1 > near.0 * bound {
+                    *near = (need, bound);
+                }
+            }
+        }
+        std::println!("ближе всего к границе: {tightest:?}");
+    }
+
+    /// Свободное место в крошках на весь гигабайтный AG, и столько же групп
+    /// с потерями: сколько образов нужно checkpoint после одной операции.
+    #[test]
+    fn one_operation_on_shredded_space_fits_the_smallest_log() {
+        let blocks = ag_default_blocks();
+        let segs = (0..blocks / 8).map(|i| (BASE + 8 * i + 1, 1 + i % 2)).collect();
+        let mut ag = AgAlloc::new_with_free(0, BASE, BASE + blocks, segs);
+        for i in 0..blocks / 8 {
+            ag.set_group(BASE + 8 * i + 4, Some(1));
+        }
+        ag.flush_images().unwrap();
+        // Перезапись страницы: новая группа, у прежней — страница и заголовок.
+        ag.alloc_raw(2).unwrap();
+        ag.set_group(BASE + 8 * 77 + 4, None);
+        ag.held.extend([(BASE + 8 * 77 + 4, 1), (BASE + 8 * 78 - 2, 1)]);
+        let bound = ag.image_bound(0);
+        for (lba, n) in core::mem::take(&mut ag.held) {
+            ag.free_extent(lba, n);
+        }
+        let need = ag.flush_images().unwrap().len();
+        std::println!("bound {bound}, needed {need}, nodes {} + {} + {}", ag.by_lba.live(), ag.by_size.live(), ag.groups.live());
+        assert!(need as u64 <= bound);
+        // Второй AG, головы, узлы карты и таблицы — ещё столько же.
+        assert!(2 * bound < JOURNAL_MIN_BLOCKS, "{bound}");
     }
 
     #[test]

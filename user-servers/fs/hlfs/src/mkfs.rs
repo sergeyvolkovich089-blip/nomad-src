@@ -9,7 +9,8 @@ use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
 use crate::format::cluster::{page_crc_of, Group, GroupEntry};
 use crate::format::dir::{pack_resident, DirEntryRec};
-use crate::format::head::{Extent, Head, Hlp1Block, MiniHead};
+use crate::format::extent::{Extent, Place as At};
+use crate::format::head::{Head, Hlp1Block, MiniHead};
 use crate::format::objects::{Hlt1Leaf, ObjEntry};
 use crate::format::superblock::Superblock;
 use crate::allocator::{Allocator, Place};
@@ -20,7 +21,8 @@ use alloc::vec::Vec;
 /// Параметры создания тома.
 pub struct MkfsOpts {
     pub vol_blocks: u64,
-    /// 0 = по умолчанию (min(64 МиБ, том/8)).
+    /// 0 = по умолчанию (min(64 МиБ, том/8), но не меньше
+    /// [`JOURNAL_MIN_BLOCKS`]); меньше просят только тесты.
     pub journal_len_blocks: u64,
     /// 0 = по умолчанию (1 ГиБ, но не больше половины данных).
     pub ag_size_blocks: u64,
@@ -46,7 +48,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
     // ---- геометрия ---------------------------------------------------------
     let vol = opts.vol_blocks;
     let jl = if opts.journal_len_blocks != 0 {
-        opts.journal_len_blocks.max(JOURNAL_MIN_BLOCKS)
+        opts.journal_len_blocks.max(JOURNAL_FLOOR_BLOCKS)
     } else {
         (vol / 8).min(JOURNAL_DEFAULT_BLOCKS).max(JOURNAL_MIN_BLOCKS)
     };
@@ -374,12 +376,11 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
             head.resident = area;
         } else {
             for g in &p.groups {
-                head.extents.push(Extent {
-                    lba: g.group_lba,
-                    count: g.clusters,
-                    last_len: g.last_len,
-                    flags: EXT_GROUPED,
-                });
+                let place = At::Group { lba: g.group_lba, first: 0, total: g.pages as u16 };
+                head.extents.push(Extent { pages: g.pages as u32, born: 1, place });
+            }
+            if head.extents.len() > FULL_EXTS {
+                return Err(HlfsError::Inval(alloc::format!("embed: {} больше, чем кладёт mkfs", p.name)));
             }
         }
         let mut hbuf = [0u8; BLK];
@@ -452,7 +453,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
 
     // 6. Суперблоки A → C → B.
     let sb = Superblock {
-        incompat: INCOMPAT_LOG,
+        incompat: INCOMPAT_LOG | INCOMPAT_PAGED,
         ro_compat: 0,
         compat: 0,
         uuid: opts.uuid,

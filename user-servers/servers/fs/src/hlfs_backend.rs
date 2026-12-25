@@ -801,7 +801,7 @@ mod tests {
         // the 96-block ask mkfs honestly refuses), filled until the
         // volume is full: the word is NoSpace (the volume is healthy)
         // — never Corrupt's Io.
-        let small = 1280u64;
+        let small = 1360u64;
         let mut dev = MemDevice::new(small);
         let opts = MkfsOpts {
             vol_blocks: small,

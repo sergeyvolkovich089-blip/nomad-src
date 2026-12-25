@@ -20,6 +20,7 @@ use common::{cut, Media, Recorder, Rng};
 use hlfs::block::BlockDevice;
 use hlfs::consts::*;
 use hlfs::err::HlfsResult;
+use hlfs::extents::MapLimits;
 use hlfs::fsck::fsck_level2;
 use hlfs::mkfs::{mkfs, MkfsOpts};
 use hlfs::volume::Volume;
@@ -40,6 +41,39 @@ type Tree = BTreeMap<String, Node>;
 struct Mark {
     at: usize,
     tree: Tree,
+    /// The operation that led here may be cut into several transactions.
+    parts: Option<Parts>,
+}
+
+/// What a cut inside such an operation leaves of the file.
+#[derive(Clone)]
+enum Parts {
+    /// Shrinks from the end, in whole pages.
+    Shrink(String),
+    /// Written from the start, up to a page's edge.
+    Write(String, usize, Vec<u8>),
+}
+
+impl Parts {
+    /// The states between `before` and `after`.
+    fn between(&self, got: &Tree, before: &Tree) -> bool {
+        let (Parts::Shrink(path) | Parts::Write(path, ..)) = self;
+        let (Some(Node::File(g, _)), Some(Node::File(old, _))) = (got.get(path), before.get(path)) else { return false };
+        let mut want = old.clone();
+        match self {
+            Parts::Shrink(_) => want.truncate(g.len()),
+            Parts::Write(_, off, data) => {
+                // The longest part that `got` has: up to a page's edge.
+                let end = (1..=data.len()).rev().filter(|n| (off + n) % BLK == 0).find(|n| g.get(*off..off + n) == Some(&data[..*n]));
+                let Some(n) = end else { return false };
+                want.resize(want.len().max(off + n), 0);
+                want[*off..off + n].copy_from_slice(&data[..n]);
+            }
+        }
+        let mut tree = before.clone();
+        tree.insert(path.clone(), Node::File(want.clone(), want.len()));
+        (g.len() % BLK == 0 || g.len() == old.len()) && fits(got, &tree)
+    }
 }
 
 struct Run {
@@ -51,6 +85,8 @@ struct Run {
     rng: Rng,
     clock: u64,
     log: Vec<String>,
+    /// Set by an operation that may go in parts.
+    parts: Option<Parts>,
 }
 
 fn split(path: &str) -> (&str, &str) {
@@ -91,7 +127,7 @@ impl Run {
         }
         let base = dev.media;
         let vol = Volume::mount(Recorder::new(base.clone())).unwrap();
-        let mut run = Self { vol, tree, marks: Vec::new(), synced: Vec::new(), rng: Rng(seed | 1), clock: 1, log: Vec::new() };
+        let mut run = Self { vol, tree, marks: Vec::new(), synced: Vec::new(), rng: Rng(seed | 1), clock: 1, log: Vec::new(), parts: None };
         run.mark();
         run.synced.push((0, 0));
         (run, base)
@@ -99,7 +135,7 @@ impl Run {
 
     fn mark(&mut self) {
         let at = self.vol.dev.events.len();
-        self.marks.push(Mark { at, tree: self.tree.clone() });
+        self.marks.push(Mark { at, tree: self.tree.clone(), parts: self.parts.take() });
     }
 
     fn oid(&mut self, path: &str) -> u64 {
@@ -352,14 +388,16 @@ fn short(t: &Tree) -> String {
         .join(" ")
 }
 
-fn sound(media: &Media, when: &str) {
+/// How many files without a name still hold their blocks.
+fn sound(media: &Media, when: &str) -> u64 {
     let rep = fsck_level2(Recorder::new(media.clone()));
     // A torn superblock copy is what the other two are for.
     let bad: Vec<_> = rep.issues.iter().filter(|i| !i.contains("superblock") && !i.contains("копий суперблока")).collect();
     assert!(bad.is_empty(), "{when}: {bad:?}");
+    rep.dying
 }
 
-fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) {
+fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> u64 {
     let media = cut(base, &run.vol.dev.events, at, rng);
     let when = format!("seed {seed}, cut at {at} of {}", run.vol.dev.events.len());
     let mut vol = Volume::mount(Recorder::new(media.clone())).unwrap_or_else(|e| panic!("{when}: mount: {e}"));
@@ -372,7 +410,10 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) {
     let newest = run.marks.iter().position(|m| m.at >= at).unwrap_or(run.marks.len() - 1);
     // Marks past `newest` at the same position saw no more requests.
     let newest = (newest..run.marks.len()).take_while(|&i| run.marks[i].at <= at.max(run.marks[newest].at)).last().unwrap_or(newest);
-    let hit = (oldest..=newest).rev().find(|&i| fits(&got, &run.marks[i].tree));
+    let hit = (oldest..=newest).rev().find(|&i| {
+        let parts = run.marks[i].parts.as_ref().filter(|_| i > 0);
+        fits(&got, &run.marks[i].tree) || parts.is_some_and(|p| p.between(&got, &run.marks[i - 1].tree))
+    });
     if hit.is_none() {
         panic!(
             "{when}: no state in {oldest}..={newest}\n got {}\n {}\n ops {:?}",
@@ -381,7 +422,7 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) {
             &run.log[oldest.saturating_sub(1)..newest.min(run.log.len())]
         );
     }
-    sound(&media, &when);
+    let dying = sound(&media, &when);
     assert!(vol.dev.events.is_empty(), "{when}: a mount writes nothing");
     // The recovered volume takes writes, and a cut in the middle of those
     // brings back the same tree, with the new file or without it.
@@ -389,7 +430,7 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) {
     let new = "/after-the-cut";
     vol.create(new, &[7; 9000]).unwrap_or_else(|e| panic!("{when}: create: {e}"));
     vol.commit().unwrap_or_else(|e| panic!("{when}: commit: {e}"));
-    sound(&vol.dev.media, &format!("{when}, after a write"));
+    assert_eq!(sound(&vol.dev.media, &format!("{when}, after a write")), 0, "{when}: blocks nobody frees");
     let at = rng.below(vol.dev.events.len() as u64 + 1) as usize;
     let again = cut(&media, &vol.dev.events, at, rng);
     let when = format!("{when}, again at {at} of {}", vol.dev.events.len());
@@ -403,6 +444,7 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) {
     second.create("/after-two", &[8; 5000]).unwrap_or_else(|e| panic!("{when}: create: {e}"));
     second.commit().unwrap_or_else(|e| panic!("{when}: commit: {e}"));
     sound(&second.dev.media, &format!("{when}, after a write"));
+    dying
 }
 
 fn env(name: &str, default: u64) -> u64 {
@@ -432,12 +474,15 @@ fn start(seed: u64, holes: usize) -> (Run, Media) {
     Run::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), [64, 128, 512][seed as usize % 3], holes)
 }
 
-fn cuts(run: &Run, base: &Media, seed: u64, default: u64) {
+/// Of the cuts, how many left files without a name.
+fn cuts(run: &Run, base: &Media, seed: u64, default: u64) -> u64 {
     let mut rng = Rng(seed + 77);
+    let mut dying = 0;
     for _ in 0..env("HLFS_CRASH_CUTS", default) {
         let at = rng.below(run.vol.dev.events.len() as u64 + 1) as usize;
-        check(run, base, at, &mut rng, seed);
+        dying += check(run, base, at, &mut rng, seed).min(1);
     }
+    dying
 }
 
 #[test]
@@ -467,11 +512,90 @@ fn a_cut_while_the_free_space_trees_change_shape() {
     });
 }
 
+/// Files with an extent to every page or two and the smallest log there has
+/// ever been: some operations do not fit one transaction. A name goes at
+/// once, a shrinking file is cut from its end, a large write lands in parts.
+#[test]
+fn a_cut_in_the_middle_of_a_long_change() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let (short, dying) = (AtomicU64::new(0), AtomicU64::new(0));
+    seeds(8, |seed| {
+        let mut rng = Rng(seed * 7919);
+        let (mut run, _) = Run::new(seed, 64, 0);
+        run.vol.map_limits = MapLimits { head: 4, leaf: 4 + seed as usize % 5, inner: 4 };
+        for (path, pages) in [("/a", 900), ("/b", 500), ("/c", 300)] {
+            let mut data = vec![seed as u8; pages * BLK];
+            let oid = run.vol.create(path, &data).unwrap();
+            for page in (0..pages).filter(|p| p % 2 == 0) {
+                data[page * BLK..(page + 1) * BLK].fill(page as u8);
+                run.vol.write(oid, (page * BLK) as u64, &data[page * BLK..(page + 1) * BLK]).unwrap();
+            }
+            let n = data.len();
+            run.tree.insert(path.into(), Node::File(data, n));
+        }
+        run.vol.commit().unwrap();
+        sound(&run.vol.dev.media, "the base");
+        let base = run.vol.dev.media.clone();
+        let limits = run.vol.map_limits;
+        run.vol = Volume::mount(Recorder::new(base.clone())).unwrap();
+        run.vol.map_limits = limits;
+        run.marks.clear();
+        run.mark();
+        for i in 0..14 {
+            let path = ["/a", "/b", "/c"][rng.below(3) as usize].to_string();
+            let Some(Node::File(old, _)) = run.tree.get(&path).cloned() else { continue };
+            let oid = run.oid(&path);
+            let what = match rng.below(8) {
+                0..=2 => {
+                    let size = rng.below(old.len() as u64 + 1) as usize;
+                    run.vol.truncate(oid, size as u64).unwrap();
+                    run.parts = Some(Parts::Shrink(path.clone()));
+                    run.tree.insert(path.clone(), Node::File(old[..size].to_vec(), size));
+                    format!("truncate {path} {size}")
+                }
+                3..=4 => {
+                    let off = rng.below(old.len() as u64 / 2 + 1) as usize;
+                    let data: Vec<u8> = (0..rng.below(1_500_000) + 1).map(|n| (n / 4096) as u8 ^ i).collect();
+                    run.vol.write(oid, off as u64, &data).unwrap();
+                    let mut new = old;
+                    new.resize(new.len().max(off + data.len()), 0);
+                    new[off..off + data.len()].copy_from_slice(&data);
+                    let (n, len) = (new.len(), data.len());
+                    run.parts = Some(Parts::Write(path.clone(), off, data));
+                    run.tree.insert(path.clone(), Node::File(new, n));
+                    format!("write {path} @{off}+{len}")
+                }
+                5 => {
+                    run.vol.remove(&path).unwrap();
+                    run.tree.remove(&path);
+                    format!("remove {path}")
+                }
+                6 => {
+                    run.vol.rename_in(OID_ROOT, path[1..].as_bytes(), OID_ROOT, b"c").unwrap();
+                    let node = run.tree.remove(&path).unwrap();
+                    run.tree.insert("/c".into(), node);
+                    format!("rename {path} /c")
+                }
+                _ => {
+                    run.barrier(rng.one_in(2)).unwrap();
+                    continue;
+                }
+            };
+            run.noted(what);
+        }
+        short.fetch_add(run.vol.log.info().short, Relaxed);
+        dying.fetch_add(cuts(&run, &base, seed, 14), Relaxed);
+    });
+    let (short, dying) = (short.into_inner(), dying.into_inner());
+    println!("operations in parts: {short}, cuts between a name and its blocks: {dying}");
+    assert!(short > 10 && dying > 0 || std::env::var("HLFS_CRASH_SEEDS").is_ok(), "{short}, {dying}");
+}
+
 /// A checkpoint cut between its transaction and the superblock can leave
 /// the ring with no room for another: the next mount finishes that one.
 #[test]
 fn a_ring_left_full_is_emptied() {
-    let (mut run, base) = Run::new(1, JOURNAL_MIN_BLOCKS, 0);
+    let (mut run, base) = Run::new(1, JOURNAL_FLOOR_BLOCKS, 0);
     let oids: Vec<u64> = (0..70).map(|i| run.vol.create(&format!("/{i}"), b"a").unwrap()).collect();
     for round in 0..4 {
         // The largest batch that still fits the ring.

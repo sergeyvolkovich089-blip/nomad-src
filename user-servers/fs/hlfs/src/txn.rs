@@ -32,6 +32,8 @@ pub(crate) struct Stage {
     freed: Vec<(u64, u64)>,
     /// Прежние записи таблицы в порядке правок.
     objects: Vec<(u64, Option<ObjEntry>)>,
+    /// Прежние счётчики живых страниц групп, тоже по порядку.
+    groups: Vec<(u64, Option<u64>)>,
     /// Прежний `oid_next`.
     oid_next: Option<u64>,
     data: bool,
@@ -46,6 +48,23 @@ impl<D: BlockDevice> Volume<D> {
         let lba = self.alloc.alloc_run(&Place::Near(hint), n, spare)?;
         self.stage.taken.push((lba, n));
         Ok(lba)
+    }
+
+    /// Прогон не длиннее `most` и не короче `least`: самый длинный из
+    /// возможных.
+    pub(crate) fn take_upto(&mut self, hint: u64, least: u64, most: u64) -> HlfsResult<(u64, u64)> {
+        let spare = self.table.growth(&self.objs, 1);
+        let run = self.alloc.alloc_upto(&Place::Near(hint), least, most, spare)?;
+        self.stage.taken.push(run);
+        Ok(run)
+    }
+
+    /// Группа потеряла `n` страниц; возвращает, сколько осталось.
+    pub(crate) fn lose_pages(&mut self, lba: u64, total: u64, n: u64) -> HlfsResult<u64> {
+        let old = self.alloc.group(lba);
+        let left = self.alloc.lose(lba, total, n)?;
+        self.stage.groups.push((lba, old));
+        Ok(left)
     }
 
     /// Прогон больше не нужен. Свободным он станет вместе с операцией.
@@ -101,9 +120,10 @@ impl<D: BlockDevice> Volume<D> {
     /// лежат его прежние образы — и места на второй может не быть.
     fn writable(&mut self) -> HlfsResult<()> {
         self.not_poisoned()?;
-        if self.log.legacy {
+        if self.log.legacy || self.sb.incompat & INCOMPAT_PAGED == 0 {
             self.upgrade()?;
-        } else if self.log.settled && self.log.used() > 0 {
+        }
+        if self.log.settled && self.log.used() > 0 {
             self.checkpoint(SB_DIRTY)?;
         }
         Ok(())
@@ -114,6 +134,7 @@ impl<D: BlockDevice> Volume<D> {
     /// операция пробует ещё раз. Отказ внутри группы откатывает всю группу.
     pub(crate) fn mutate<T>(&mut self, mut op: impl FnMut(&mut Self) -> HlfsResult<T>) -> HlfsResult<T> {
         self.writable()?;
+        self.bury();
         // Отказ закроет группу: повторять одну операцию из неё нельзя.
         let alone = !self.grouped;
         let mut r = self.attempt(&mut op);
@@ -128,8 +149,11 @@ impl<D: BlockDevice> Volume<D> {
 
     fn attempt<T>(&mut self, op: &mut impl FnMut(&mut Self) -> HlfsResult<T>) -> HlfsResult<T> {
         let was_grouped = self.grouped;
+        self.ring_short = false;
         let mut r = op(self);
         if !was_grouped && r.is_ok() && !self.fits() {
+            self.ring_short = true;
+            self.log.short += u64::from(self.log_is_empty());
             r = Err(HlfsError::NoSpace);
         }
         if r.is_err() {
@@ -155,6 +179,9 @@ impl<D: BlockDevice> Volume<D> {
         for (lba, n) in stage.taken {
             self.alloc.free_run(lba, n);
         }
+        for (lba, old) in stage.groups.into_iter().rev() {
+            self.alloc.set_group(lba, old);
+        }
         for (oid, old) in stage.objects.into_iter().rev() {
             put_object(&mut self.objs, oid, old);
         }
@@ -176,15 +203,15 @@ impl<D: BlockDevice> Volume<D> {
         }
         for (lba, n) in stage.freed {
             self.log.forget(lba, n);
-            if self.log.open.taken.get(&lba) == Some(&n) {
+            if self.log.open.give_back(lba, n) {
                 // Ни одна транзакция о нём не знает: свободен сразу.
-                self.log.open.taken.remove(&lba);
                 self.alloc.free_run(lba, n);
             } else {
                 self.log.open.freed.push((lba, n));
                 self.alloc.hold(lba, n);
             }
         }
+        self.log.open.groups.extend(stage.groups.iter().map(|g| g.0));
         for (oid, _) in stage.objects {
             self.table.touch(oid);
             self.log.open.objects.insert(oid);
@@ -206,7 +233,7 @@ impl<D: BlockDevice> Volume<D> {
     fn fits(&self) -> bool {
         let s = &self.stage;
         let images = s.blocks.len() + self.tree_images(&s.freed, s.objects.len());
-        let records = s.taken.len() + s.freed.len() + s.objects.len();
+        let records = s.taken.len() + s.freed.len() + s.objects.len() + s.groups.len();
         self.log.open.ring_blocks(images, records) <= self.log.free()
     }
 
@@ -344,13 +371,14 @@ impl<D: BlockDevice> Volume<D> {
             return self.checkpoint(SB_DIRTY);
         }
         let open = &self.log.open;
-        let mut records = Vec::with_capacity(open.objects.len() + open.taken.len() + open.freed.len());
+        let mut records = Vec::with_capacity(open.objects.len() + open.taken.len() + open.freed.len() + open.groups.len());
         records.extend(open.objects.iter().map(|&oid| match self.obj_index(oid) {
             Some(i) => Record::Object(self.objs[i].clone()),
             None => Record::Gone(oid),
         }));
         records.extend(open.taken.iter().map(|(&lba, &n)| Record::Taken { lba, n }));
         records.extend(open.freed.iter().map(|&(lba, n)| Record::Freed { lba, n }));
+        records.extend(open.groups.iter().map(|&lba| Record::Group { lba, live: self.alloc.group(lba).unwrap_or(0) as u16 }));
         let r = self.log.send(&mut self.dev, TxnKind::Changes, &records, self.sb.oid_next, self.table.root());
         self.poisoned |= r.is_err();
         r
@@ -433,23 +461,30 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
-    /// Том 0.4 — на журнал-лог. Доигранное ложится на места, пока старый
-    /// журнал ещё действует (обрыв — доиграется снова); новый суперблок —
-    /// во все копии до первой транзакции: прежняя версия не должна
-    /// смонтировать том, в чьём журнале она ничего не поймёт.
+    /// Том прежнего формата — на нынешний. Новый суперблок — во все копии
+    /// до первой транзакции: прежняя версия не должна смонтировать том, в
+    /// котором она ничего не поймёт. Том 0.5 на этом кончается: его журнал
+    /// остаётся, где был, а головы переводятся по одной, когда их правят.
+    /// У тома 0.4 сначала доигранное ложится на места, пока старый журнал
+    /// ещё действует (обрыв — доиграется снова).
     fn upgrade(&mut self) -> HlfsResult<()> {
+        let legacy = self.log.legacy;
         let r = (|| {
-            self.log.write_home(&mut self.dev)?;
-            self.dev.flush()?;
-            self.sb.incompat |= INCOMPAT_LOG;
+            if legacy {
+                self.log.write_home(&mut self.dev)?;
+                self.dev.flush()?;
+                self.log.mark_tail(&mut self.sb);
+            }
+            self.sb.incompat |= INCOMPAT_LOG | INCOMPAT_PAGED;
             self.sb.state = SB_DIRTY;
-            self.log.mark_tail(&mut self.sb);
             self.write_superblocks(3)
         })();
         self.poisoned |= r.is_err();
         r?;
-        self.log.retire();
-        self.log.legacy = false;
+        if legacy {
+            self.log.retire();
+            self.log.legacy = false;
+        }
         Ok(())
     }
 
@@ -488,7 +523,9 @@ impl<D: BlockDevice> Volume<D> {
         self.grouped = false;
         self.index_undo.clear();
         self.merge();
-        self.settle_log()
+        self.settle_log()?;
+        self.bury();
+        Ok(())
     }
 
     /// Закрыть группу откатом.

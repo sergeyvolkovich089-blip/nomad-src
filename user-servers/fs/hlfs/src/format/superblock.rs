@@ -254,8 +254,8 @@ pub mod journal_sb {
 
 /// Заголовок группы выделения `HLA1` (§4.8). Корни деревьев свободного
 /// места: `free_root` — B+tree по LBA (HLAL), `free_size_root` — B+tree по
-/// (размер, LBA) (HLAS); `refcount_root` — дерево счётчиков ссылок для
-/// SHARED (M3+, 0 = нет). M0-образы: все корни 0 — образ без аллокатора.
+/// (размер, LBA) (HLAS); `live_root` — дерево живых страниц групп
+/// (HLAC, 0 = пусто). M0-образы: все корни 0 — образ без аллокатора.
 pub mod ag_header {
     use super::*;
 
@@ -266,8 +266,8 @@ pub mod ag_header {
         pub free_root: u64,
         /// Корень B+tree по (размер, LBA) (HLAS).
         pub free_size_root: u64,
-        /// Корень дерева счётчиков ссылок SHARED (зарезервировано, M3+).
-        pub refcount_root: u64,
+        /// Корень дерева живых страниц групп (HLAC, 0.6); 0 — все целы.
+        pub live_root: u64,
     }
 
     impl AgHeader {
@@ -280,7 +280,7 @@ pub mod ag_header {
             put_u64(buf, 16, self.ag_base);
             put_u64(buf, 24, self.free_root);
             put_u64(buf, 32, self.free_size_root);
-            put_u64(buf, 40, self.refcount_root);
+            put_u64(buf, 40, self.live_root);
             seal_crc(buf);
         }
 
@@ -305,7 +305,7 @@ pub mod ag_header {
                 ag_base: get_u64(buf, 16),
                 free_root: get_u64(buf, 24),
                 free_size_root: get_u64(buf, 32),
-                refcount_root: get_u64(buf, 40),
+                live_root: get_u64(buf, 40),
             };
             if h.ag_base != at_lba {
                 return Err(HlfsError::Corrupt(alloc::format!(

@@ -30,6 +30,7 @@
 use crate::block::{write_retry, BlockDevice};
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
+use crate::format::extent::GROUP_PAGES_MAX;
 use crate::format::get_u32;
 use crate::format::log::{build, txn_blocks, Record, TxnHeader, TxnKind, RECORD_MAX};
 use crate::format::superblock::Superblock;
@@ -53,6 +54,8 @@ pub(crate) struct Open {
     /// Занятые прогоны: начало → длина.
     pub(crate) taken: BTreeMap<u64, u64>,
     pub(crate) freed: Vec<(u64, u64)>,
+    /// Группы, где изменилось число живых страниц.
+    pub(crate) groups: BTreeSet<u64>,
     /// Записаны данные, на которые транзакция ссылается.
     pub(crate) data: bool,
     /// Когда появилась первая правка (`wall_ns`; 0 — неизвестно).
@@ -61,14 +64,30 @@ pub(crate) struct Open {
 
 impl Open {
     pub(crate) fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.objects.is_empty() && self.taken.is_empty() && self.freed.is_empty()
+        self.blocks.is_empty() && self.objects.is_empty() && self.taken.is_empty() && self.freed.is_empty() && self.groups.is_empty()
+    }
+
+    /// Прогон занят этой же транзакцией: она его и забывает, целиком или
+    /// частью.
+    pub(crate) fn give_back(&mut self, lba: u64, n: u64) -> bool {
+        let Some((&start, &len)) = self.taken.range(..=lba).next_back().filter(|(&s, &len)| lba + n <= s + len) else {
+            return false;
+        };
+        self.taken.remove(&start);
+        if start < lba {
+            self.taken.insert(start, lba - start);
+        }
+        if lba + n < start + len {
+            self.taken.insert(lba + n, start + len - lba - n);
+        }
+        true
     }
 
     /// Блоков кольца под неё (верхняя граница); `more` — ещё столько
     /// образов и записей.
     pub(crate) fn ring_blocks(&self, images: usize, records: usize) -> u64 {
         let images = self.blocks.len() + images;
-        let records = self.objects.len() + self.taken.len() + self.freed.len() + images + records;
+        let records = self.objects.len() + self.taken.len() + self.freed.len() + self.groups.len() + images + records;
         txn_blocks(records * RECORD_MAX, images)
     }
 }
@@ -106,6 +125,8 @@ pub struct Log {
     pub(crate) cache: BTreeMap<u64, Block>,
     pub(crate) open: Open,
     sent: Option<Sent>,
+    /// Отказов операциям, которым не хватило и пустого кольца.
+    pub(crate) short: u64,
 }
 
 /// Состояние журнала для утилит.
@@ -118,6 +139,9 @@ pub struct LogInfo {
     pub free_blocks: u64,
     /// Блоков метаданных ждут checkpoint.
     pub cached_blocks: usize,
+    /// Сколько раз операции не хватило и пустого кольца: такая идёт по
+    /// частям (§4.9).
+    pub short: u64,
 }
 
 /// Что журнал помнит после хвоста: блоки новее мест и правки таблицы и
@@ -155,6 +179,7 @@ impl Log {
             cache: BTreeMap::new(),
             open: Open::default(),
             sent: None,
+            short: 0,
         }
     }
 
@@ -174,6 +199,7 @@ impl Log {
             used_blocks: self.used,
             free_blocks: self.free(),
             cached_blocks: self.cache.len(),
+            short: self.short,
         }
     }
 
@@ -396,6 +422,13 @@ impl Log {
                     Record::Freed { lba, n } => {
                         target_ok(sb, lba, n)?;
                         out.log.forget(lba, n);
+                        out.records.push(r);
+                    }
+                    Record::Group { lba, live } => {
+                        target_ok(sb, lba, 1)?;
+                        if usize::from(live) >= GROUP_PAGES_MAX {
+                            return Err(HlfsError::Corrupt(alloc::format!("log: group {lba} of {live} pages")));
+                        }
                         out.records.push(r);
                     }
                     r => out.records.push(r),

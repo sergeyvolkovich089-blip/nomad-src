@@ -5,6 +5,7 @@
 pub mod agtree;
 pub mod cluster;
 pub mod dir;
+pub mod extent;
 pub mod head;
 pub mod journal;
 pub mod log;

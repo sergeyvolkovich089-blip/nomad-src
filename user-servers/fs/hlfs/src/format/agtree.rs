@@ -1,6 +1,7 @@
-//! Деревья свободного места AG (§4.8, M2). В каждом AG их два:
-//! по LBA (магия `HLAL`, слияние соседей) и по (размер, LBA)
-//! (магия `HLAS`, best-fit). Узлы 4 КиБ; лист — записи (lba, len);
+//! Деревья AG (§4.8). Свободное место — в двух: по LBA (магия `HLAL`,
+//! слияние соседей) и по (размер, LBA) (магия `HLAS`, best-fit). Третье
+//! (`HLAC`, 0.6) — живые страницы групп, где что-то уже умерло: (заголовок
+//! группы, страниц). Узлы 4 КиБ; лист — записи (lba, len);
 //! внутренний — (ключ_поддерева, LBA потомка). Ключ листовой записи:
 //! по LBA → (lba, 0); по размеру → (len, lba).
 //!
@@ -24,11 +25,13 @@ pub const AGT_OFF_LEVEL: usize = 36;
 pub const AGT_OFF_NEXT: usize = 40;
 pub const AGT_OFF_RECS: usize = 48;
 
-/// Сортировка дерева: по LBA или по (размер, LBA).
+/// Сортировка дерева: по LBA или по (размер, LBA). `Live` — не отрезки, а
+/// счётчики: (LBA, число).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortMode {
     ByLba,
     BySize,
+    Live,
 }
 
 impl SortMode {
@@ -36,6 +39,7 @@ impl SortMode {
         match self {
             SortMode::ByLba => MAGIC_HLAL,
             SortMode::BySize => MAGIC_HLAS,
+            SortMode::Live => MAGIC_HLAC,
         }
     }
 }
@@ -44,7 +48,7 @@ impl SortMode {
 #[inline]
 pub fn key_of(mode: SortMode, lba: u64, len: u64) -> (u64, u64) {
     match mode {
-        SortMode::ByLba => (lba, 0),
+        SortMode::ByLba | SortMode::Live => (lba, 0),
         SortMode::BySize => (len, lba),
     }
 }

@@ -31,6 +31,10 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// The caller is about to read these `n` blocks one after another: a
+    /// cache may ask the device for them at once.
+    fn expect_blocks(&mut self, _lba: u64, _n: u64) {}
+
     /// Several consecutive blocks from `data` (a whole multiple of 4096
     /// bytes), without a barrier. The same single round trip.
     fn write_blocks(&mut self, lba: u64, data: &[u8]) -> HlfsResult<()> {

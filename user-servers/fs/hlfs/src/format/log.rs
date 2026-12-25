@@ -39,6 +39,7 @@
 //! | 3 прогон занят | lba:u64, n:u32 |
 //! | 4 прогон свободен | lba:u64, n:u32 |
 //! | 5 образ блока | lba:u64 |
+//! | 6 группа (0.6) | lba:u64, живых страниц:u16 (0 — записи о ней нет) |
 
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
@@ -67,6 +68,8 @@ pub enum Record {
     Taken { lba: u64, n: u64 },
     Freed { lba: u64, n: u64 },
     Image(u64),
+    /// Сколько страниц группы осталось живыми — само число, не разница.
+    Group { lba: u64, live: u16 },
 }
 
 /// Верхняя граница размера записи в потоке.
@@ -96,6 +99,11 @@ impl Record {
                 out.push(5);
                 out.extend_from_slice(&lba.to_le_bytes());
             }
+            Record::Group { lba, live } => {
+                out.push(6);
+                out.extend_from_slice(&lba.to_le_bytes());
+                out.extend_from_slice(&live.to_le_bytes());
+            }
         }
     }
 
@@ -111,6 +119,7 @@ impl Record {
             3 => (Record::Taken { lba: u64_at(1)?, n: u32_at(9)?.into() }, 13),
             4 => (Record::Freed { lba: u64_at(1)?, n: u32_at(9)?.into() }, 13),
             5 => (Record::Image(u64_at(1)?), 9),
+            6 => (Record::Group { lba: u64_at(1)?, live: buf.get(9..11).map(|b| get_u16(b, 0))? }, 11),
             _ => return None,
         })
     }
@@ -250,6 +259,7 @@ mod tests {
                 want.push(Record::Taken { lba: i, n: i + 1 });
                 want.push(Record::Freed { lba: i * 3, n: 1 });
                 want.push(Record::Gone(i));
+                want.push(Record::Group { lba: i * 7, live: i as u16 });
             }
             want.extend([Record::Image(40), Record::Image(41)]);
             let mut stream = Vec::new();

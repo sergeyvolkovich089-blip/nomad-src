@@ -20,6 +20,9 @@ struct Cost {
     data: u64,
     flushes: u64,
     fua: u64,
+    /// Read requests, and blocks in them.
+    asked: u64,
+    read: u64,
 }
 
 impl Cost {
@@ -39,11 +42,18 @@ impl BlockDevice for Meter {
         self.inner.nblocks()
     }
     fn read_block(&mut self, lba: u64, buf: &mut [u8; BLK]) -> HlfsResult<()> {
+        self.cost.asked += 1;
+        self.cost.read += 1;
         self.inner.read_block(lba, buf)
+    }
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> HlfsResult<()> {
+        self.cost.asked += 1;
+        self.cost.read += (buf.len() / BLK) as u64;
+        self.inner.read_blocks(lba, buf)
     }
     fn write_block(&mut self, lba: u64, buf: &[u8; BLK], fua: bool) -> HlfsResult<()> {
         let magic = u32::from_le_bytes(buf[..4].try_into().unwrap());
-        let meta = [MAGIC_HLFS, MAGIC_HLH1, MAGIC_HLP1, MAGIC_HLD1, MAGIC_HLT1, MAGIC_HLA1, MAGIC_HLAL, MAGIC_HLAS, MAGIC_HLX1];
+        let meta = [MAGIC_HLFS, MAGIC_HLH1, MAGIC_HLP1, MAGIC_HLD1, MAGIC_HLT1, MAGIC_HLA1, MAGIC_HLAL, MAGIC_HLAS, MAGIC_HLAC, MAGIC_HLX1];
         if self.journal.contains(&lba) {
             self.cost.ring += 1;
         } else if meta.contains(&magic) {
@@ -54,6 +64,9 @@ impl BlockDevice for Meter {
         self.cost.fua += u64::from(fua);
         self.cost.calls += 1;
         self.inner.write_block(lba, buf, fua)
+    }
+    fn max_transfer_blocks(&self) -> usize {
+        32
     }
     fn flush(&mut self) -> HlfsResult<()> {
         self.cost.flushes += 1;
@@ -175,8 +188,15 @@ fn an_operation_costs_what_it_changes() {
             x ^= x << 13; x ^= x >> 7; x ^= x << 17;
             b.vol.write(big, x % (8 << 10) * 4096, &[i as u8; 4096]).unwrap();
         });
-        // The extent around the rewritten cluster is copied whole.
-        row("4 KiB at random in a 32 MiB file", r, 180.0, 0.1);
+        // The page, its group's header, and a share of the map.
+        row("4 KiB at random in a 32 MiB file", r, 4.0, 0.1);
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            b.vol.write(big, x % (8 << 10) * 4096, &[i as u8; 4096]).unwrap();
+            b.vol.sync().unwrap();
+        });
+        row("4 KiB at random, fsync", r, 8.0, 2.1);
 
         let log = b.file("log", &[]);
         let r = b.measure(1024, |b| for i in 0..1024u64 {
@@ -206,4 +226,42 @@ fn an_operation_costs_what_it_changes() {
         let rep = fsck_level2(b.vol.into_device().inner);
         assert!(rep.healthy(), "{}", rep.summary());
     }
+}
+
+/// A 32 MiB file whose every page is rewritten twice at random: what a write
+/// costs then, how much space the file holds, how it is read.
+#[test]
+fn a_file_rewritten_at_random_stays_cheap() {
+    println!("{:<36} {:>9} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9}", "per operation", "blocks", "ring", "home", "data", "calls", "barrier", "us");
+    const PAGES: u64 = 8 << 10;
+    let mut b = Bench::new();
+    b.vol.commit().unwrap();
+    let empty = b.vol.df().free_blocks;
+    let big = b.file("big", &vec![5u8; PAGES as usize * BLK]);
+    let mut x = 88172645463325252u64;
+    let mut model = vec![5u8; PAGES as usize];
+    for quarter in 0..8u64 {
+        let r = b.measure(PAGES / 4, |b| for i in 0..PAGES / 4 {
+            b.tick();
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            let page = x % PAGES;
+            model[page as usize] = i as u8;
+            b.vol.write(big, page * 4096, &[i as u8; 4096]).unwrap();
+        });
+        row(&format!("4 KiB at random, {}% rewritten", (quarter + 1) * 25), r, 6.0, 0.1);
+        let held = empty - b.vol.df().free_blocks;
+        println!("    extents {}, space held {:.2} of the size", b.vol.extents_of(big).unwrap().len(), held as f64 / PAGES as f64);
+        assert!(held < PAGES * 5 / 2, "{held} blocks held");
+    }
+    // Read as srv-fs reads: through the block cache.
+    let mut vol = Volume::mount(hlfs::cache::CachedDevice::new(b.vol.into_device())).unwrap();
+    vol.dev.inner_mut().cost = Cost::default();
+    let at = std::time::Instant::now();
+    for page in (0..PAGES).step_by(16) {
+        let got = vol.read_to_vec(big, page * 4096, 16 * 4096).unwrap();
+        assert!(got.chunks(4096).zip(&model[page as usize..]).all(|(g, m)| g.iter().all(|b| b == m)), "page {page}");
+    }
+    let c = vol.dev.inner().cost;
+    println!("read in order by 64 KiB: {:.1} requests, {:.1} blocks a step, {} us", c.asked as f64 / (PAGES / 16) as f64, c.read as f64 / (PAGES / 16) as f64, at.elapsed().as_micros() / (PAGES / 16) as u128);
+    assert!(fsck_level2(vol.into_device().inner().inner.clone()).healthy());
 }

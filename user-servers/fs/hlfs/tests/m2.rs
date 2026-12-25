@@ -137,9 +137,9 @@ fn journal_wrap_forces_checkpoint() {
     // Наименьший журнал: барьеры гоняют кольцо по кругу, исчерпание
     // принудительно чекпойнтит (§4.9 «при исчерпании»).
     let mut dev = MemDevice::new(VOL_BLOCKS);
-    mkfs(&mut dev, &opts_with_journal(JOURNAL_MIN_BLOCKS)).expect("mkfs");
+    mkfs(&mut dev, &opts_with_journal(JOURNAL_FLOOR_BLOCKS)).expect("mkfs");
     let mut vol = Volume::mount(dev).expect("mount");
-    assert_eq!(vol.sb.journal_len, JOURNAL_MIN_BLOCKS);
+    assert_eq!(vol.sb.journal_len, JOURNAL_FLOOR_BLOCKS);
     for i in 0..60 {
         let name = format!("/f{}", i % 8);
         let data = pattern(50_000, i % 8 + 1);
@@ -740,10 +740,10 @@ fn mkdir_persistence_and_inode_forms() {
 /// малый create жив.
 #[test]
 fn nospace_rolls_back_and_volume_stays_healthy() {
-    // Маленький том — минимальный, который берёт mkfs (64 + округлённый
-    // журнал + 1024 сервисного запаса; 192 блока он честно не берёт): набиваем сотнями-
-    // килобайтными файлами до отказа, следующий большой — NoSpace.
-    let small = 1280u64; // 64 + round16(1280/8) + 1024 = 1248 < 1280 — минимум mkfs
+    // Маленький том — почти минимальный, который берёт mkfs (64 + журнал
+    // 256 + 1024 сервисного запаса): набиваем сотнями-килобайтными файлами
+    // до отказа, следующий большой — NoSpace.
+    let small = 1360u64;
     let mut dev = MemDevice::new(small);
     let mut o = opts(vec![], 0);
     o.vol_blocks = small;

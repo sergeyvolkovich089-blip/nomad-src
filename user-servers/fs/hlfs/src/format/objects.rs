@@ -26,7 +26,8 @@ pub struct ObjEntry {
     /// Слот мини-головы в блоке (у полной — 0).
     pub slot: u8,
     pub gen: u32,
-    /// 1 = FILE, 2 = DIR.
+    /// 1 = FILE, 2 = DIR, 3 = DYING: файл без имени, чьи блоки ещё
+    /// освобождаются (0.6, §4.3).
     pub kind: u8,
 }
 
@@ -45,7 +46,7 @@ impl ObjEntry {
             return Err(HlfsError::Corrupt("obj entry: reserved".into()));
         }
         let kind = buf[OBJE_OFF_KIND];
-        if kind as u16 != KIND_FILE && kind as u16 != KIND_DIR {
+        if !(KIND_FILE..=KIND_DYING).contains(&kind.into()) {
             return Err(HlfsError::Corrupt(alloc::format!(
                 "obj entry: kind {kind}"
             )));

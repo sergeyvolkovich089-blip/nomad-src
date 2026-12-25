@@ -20,6 +20,9 @@
 //!   miss anywhere else resets it to 1. The window rides one
 //!   multi-block device read ([`BlockDevice::read_blocks`]), so a
 //!   sequential walk pays one round trip per window, not per block.
+//!   A run asked for as one, or announced
+//!   ([`BlockDevice::expect_blocks`]), is not guessed at: its first miss
+//!   reads the rest of it.
 //!   Blocks already cached are not re-read over (they are the newer
 //!   truth only if a write raced, and writes go through this cache).
 
@@ -57,6 +60,8 @@ pub struct CachedDevice<D: BlockDevice> {
     /// The block right after the last request (the sequential test).
     next: u64,
     window: usize,
+    /// Blocks somebody is reading right now.
+    expected: core::ops::Range<u64>,
     /// Statistics: hits, misses, device reads.
     pub hits: u64,
     pub misses: u64,
@@ -77,6 +82,7 @@ impl<D: BlockDevice> CachedDevice<D> {
             hand: 0,
             next: u64::MAX,
             window: 1,
+            expected: 0..0,
             hits: 0,
             misses: 0,
             device_reads: 0,
@@ -160,12 +166,14 @@ impl<D: BlockDevice> CachedDevice<D> {
         }
     }
 
-    /// The miss path: `lba` plus the readahead window past it, in one
-    /// device read; stops before the first block already cached.
+    /// The miss path: `lba` plus the readahead window past it (or the rest
+    /// of the expected run, if that is longer), in one device read; stops before the first block already cached.
     fn fill(&mut self, lba: u64, buf: &mut [u8; BLK]) -> HlfsResult<()> {
         self.window = if lba == self.next { (self.window * 2).min(self.max_window()) } else { 1 };
+        let rest = if self.expected.contains(&lba) { self.expected.end - lba } else { 0 };
+        let reach = self.window.max(self.max_window().min(rest as usize));
         let mut n = 1usize;
-        while n < self.window
+        while n < reach
             && lba + (n as u64) < self.inner.nblocks()
             && !self.index.contains_key(&(lba + n as u64))
         {
@@ -216,11 +224,16 @@ impl<D: BlockDevice> BlockDevice for CachedDevice<D> {
     fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> HlfsResult<()> {
         // Block by block over the cache: hits copy, a miss fills its
         // window (which serves the following blocks of this call).
+        self.expect_blocks(lba, (buf.len() / BLK) as u64);
         for (i, chunk) in buf.chunks_exact_mut(BLK).enumerate() {
             let block: &mut [u8; BLK] = chunk.try_into().expect("exact chunk");
             self.read_block(lba + i as u64, block)?;
         }
         Ok(())
+    }
+
+    fn expect_blocks(&mut self, lba: u64, n: u64) {
+        self.expected = lba..lba.saturating_add(n);
     }
 
     fn max_transfer_blocks(&self) -> usize {
@@ -361,5 +374,24 @@ mod tests {
         // MemDevice reads one block per read_block, so count device reads
         // through the cache's own counter: far fewer than 64 round trips.
         assert!(c.device_reads < 16, "device reads: {}", c.device_reads);
+    }
+
+    #[test]
+    fn a_run_known_in_advance_is_one_device_read() {
+        let mut c = CachedDevice::new(dev(256));
+        let mut buf = [0u8; BLK];
+        // Announced, read block by block.
+        c.expect_blocks(100, 2);
+        c.read_block(100, &mut buf).unwrap();
+        c.read_block(101, &mut buf).unwrap();
+        assert_eq!((c.device_reads, buf[0]), (1, 101));
+        // Asked for as one, from where nobody read.
+        let mut run = vec![0u8; 16 * BLK];
+        c.read_blocks(200, &mut run).unwrap();
+        assert_eq!(c.device_reads, 2);
+        assert!(run.chunks_exact(BLK).zip(200u8..).all(|(b, n)| b[0] == n));
+        // Past the run nothing is guessed.
+        c.read_block(50, &mut buf).unwrap();
+        assert!(c.index.contains_key(&50) && !c.index.contains_key(&51));
     }
 }

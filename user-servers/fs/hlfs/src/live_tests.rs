@@ -313,6 +313,133 @@ fn an_aborted_group_leaves_no_map_behind() {
     }
 }
 
+/// Короткий кластер в середине файла (§4.3): так его оставлял рост файла в
+/// старом коде. Прочитать и удалить можно, править — нет.
+#[test]
+fn a_file_with_a_short_cluster_inside_is_read_and_removed() {
+    use crate::format::extent::Place;
+    let mut vol = blank();
+    vol.commit().unwrap();
+    let (free, cap) = (vol.df().free_blocks, u64::from(vol.sb.cluster_cap));
+    let oid = vol.create("/f", &[1; 10_000]).unwrap();
+    // Вторая группа называет байты сразу за первой, не кратные странице.
+    let gen = vol.stat(oid).unwrap().gen;
+    vol.mutate(|v| {
+        let mut head = v.head_for_write(oid)?;
+        let lba = v.take_run(head.self_lba, 3)?;
+        let entry = crate::format::cluster::GroupEntry { logical_off: 10_000, len: 5000, prev_lba: 0, prev_ver: 0, flags: 0 };
+        let mut buf = [0u8; BLK];
+        crate::format::cluster::Group::build(&mut buf, oid, gen, lba + 1, &[entry], 0)?;
+        for (i, len) in [(0, BLK), (1, 5000 - BLK)] {
+            let mut page = [0u8; BLK];
+            page[..len].fill(2);
+            crate::format::cluster::Group::set_page_crc_in_buf(&mut buf, 1, i, crate::format::cluster::page_crc_of(&page, len));
+            v.write_data(lba + 1 + i, &page)?;
+        }
+        crate::format::cluster::Group::seal(&mut buf);
+        v.write_data(lba, &buf)?;
+        let Place::Group { lba: first, .. } = head.extents[0].place else { panic!() };
+        head.extents.clear();
+        for (lba, len) in [(first, 10_000u32), (lba, 5000)] {
+            let mut rec = [0u8; 24];
+            crate::format::put_u64(&mut rec, 0, lba);
+            crate::format::put_u32(&mut rec, 8, 1);
+            crate::format::put_u32(&mut rec, 12, len);
+            crate::format::put_u32(&mut rec, 16, EXT_GROUPED);
+            head.crooked.push(crate::legacy::OldExtent::parse(&rec, cap as u32)?);
+        }
+        head.size = 15_000;
+        let gen = head.gen + 1;
+        v.save_content(&mut head, gen)
+    })
+    .unwrap();
+    vol.commit().unwrap();
+    let mut vol = Volume::mount(vol.into_device()).unwrap();
+    let want = [alloc::vec![1u8; 10_000], alloc::vec![2; 5000]].concat();
+    for (off, len) in [(0, 15_000), (9_990, 20), (10_000, 5000), (14_000, 1000), (4096, 4096)] {
+        assert_eq!(vol.read_to_vec(oid, off, len).unwrap(), want[off as usize..][..len as usize], "{off}+{len}");
+    }
+    assert_eq!(vol.verify_file(oid).unwrap().pages_ok, 5);
+    let report = fsck_level2(vol.dev.inner.clone());
+    assert!(report.issues.len() == 1 && report.issues[0].contains("короткий кластер"), "{:?}", report.issues);
+    assert!(matches!(vol.write(oid, 5, b"x"), Err(HlfsError::Corrupt(_))));
+    assert!(matches!(vol.truncate(oid, 5000), Err(HlfsError::Corrupt(_))));
+    vol.remove("/f").unwrap();
+    vol.commit().unwrap();
+    assert!(fsck_level2(vol.dev.inner.clone()).healthy());
+    assert!(free - vol.df().free_blocks < 8);
+}
+
+/// Дерево карты сжимается вместе с файлом: узлов — по числу экстентов, а
+/// короткая карта снова в голове.
+#[test]
+fn a_shrinking_map_gives_its_nodes_back() {
+    let mut vol = blank();
+    vol.map_limits = crate::extents::MapLimits { head: 8, leaf: 16, inner: 8 };
+    let oid = vol.create("/f", &alloc::vec![1; 1200 * BLK]).unwrap();
+    for page in (0..1200).step_by(2) {
+        vol.write(oid, page * BLK as u64, &[2; BLK]).unwrap();
+    }
+    let shape = |vol: &mut Volume<Weak>| {
+        let hr = vol.head_of(oid).unwrap();
+        let map = hr.map();
+        let found = vol.extents_in(&map, 0, map.pages).unwrap();
+        (found.extents.len(), found.nodes.len())
+    };
+    assert_eq!(shape(&mut vol).0, 1200);
+    // От каждого листа остаётся по паре экстентов: такие сливаются.
+    for page in (0..1200).step_by(16) {
+        vol.write(oid, page * BLK as u64, &alloc::vec![4; 15 * BLK]).unwrap();
+    }
+    let (extents, nodes) = shape(&mut vol);
+    assert!(extents <= 150 && nodes <= 4 + extents / 3, "{extents} экстентов, {nodes} узлов");
+    // Середина файла целиком — одним куском: листья под ней пустеют.
+    vol.write(oid, 50 * BLK as u64, &alloc::vec![3; 1000 * BLK]).unwrap();
+    let (extents, nodes) = shape(&mut vol);
+    assert!(extents < 40 && nodes <= 4 + extents / 3, "{extents} экстентов, {nodes} узлов");
+    vol.truncate(oid, 60 * BLK as u64).unwrap();
+    let (extents, nodes) = shape(&mut vol);
+    assert!(nodes <= 4 + extents / 3 && nodes > 0, "{extents} экстентов, {nodes} узлов");
+    vol.truncate(oid, 4 * BLK as u64).unwrap();
+    assert_eq!(shape(&mut vol), (1, 0));
+    vol.commit().unwrap();
+    assert!(fsck_level2(vol.dev.inner.clone()).healthy());
+}
+
+/// Узел карты не читается: файл всё равно удаляется, а его блоки не
+/// достаются никому и видны `fsck`.
+#[test]
+fn a_file_with_a_damaged_map_is_removed_by_name() {
+    let mut vol = blank();
+    vol.map_limits = crate::extents::MapLimits { head: 4, leaf: 8, inner: 8 };
+    let oid = vol.create("/f", &alloc::vec![1; 200 * BLK]).unwrap();
+    for page in (0..200).step_by(2) {
+        vol.write(oid, page * BLK as u64, &[2; BLK]).unwrap();
+    }
+    vol.commit().unwrap();
+    let nodes = {
+        let hr = vol.head_of(oid).unwrap();
+        let map = hr.map();
+        vol.extents_in(&map, 0, map.pages).unwrap().nodes
+    };
+    let mut dev = vol.into_device();
+    dev.inner.flip_bit(*nodes.last().unwrap() as usize * BLK + 100, 1);
+    let mut vol = Volume::mount(dev).unwrap();
+    assert_eq!(vol.read_to_vec(oid, 0, 10).unwrap(), [2; 10]);
+    assert!(vol.read_to_vec(oid, 199 * BLK as u64, 10).is_err());
+    vol.remove("/f").unwrap();
+    assert!(vol.resolve_path("/f").is_err() && vol.stat(oid).is_err());
+    vol.create("/g", b"next").unwrap();
+    vol.commit().unwrap();
+    let report = fsck_level2(vol.dev.inner.clone());
+    assert_eq!(report.dying, 1);
+    assert!(!report.issues.is_empty());
+    let mut vol = Volume::mount(vol.into_device()).unwrap();
+    vol.create("/h", b"and next").unwrap();
+    vol.commit().unwrap();
+    assert!(vol.resolve_path("/g").is_ok());
+}
+
 /// Поиск и правка в большом каталоге читают листья своего имени, а не всю
 /// цепочку.
 #[test]

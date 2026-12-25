@@ -286,7 +286,7 @@ fn corrupted_sector_poisons_one_page_only() {
         vol.dev.read_block(st.head_lba, &mut hbuf).expect("head");
         let head =
             hlfs::format::head::Head::parse(&hbuf, st.head_lba, oe.oid).expect("parse head");
-        let group_lba = head.extents[0].lba;
+        let group_lba = head.extents[0].lba();
         let mut gbuf = [0u8; BLK];
         vol.dev.read_block(group_lba, &mut gbuf).expect("group");
         let group = hlfs::format::cluster::Group::parse(&gbuf, group_lba, oe.oid)

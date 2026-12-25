@@ -8,9 +8,10 @@ use crate::block::BlockDevice;
 use crate::consts::*;
 use crate::dirmap::{self, DirMaps, LeafRef};
 use crate::err::{HlfsError, HlfsResult};
-use crate::format::cluster::{page_crc_of, Group as DiskGroup};
 use crate::format::dir::{visit_resident, DirEntryRec, DirEntryRef, Hld1Leaf};
-use crate::format::head::{Extent, Head, Hlp1Block, MiniHead};
+use crate::extents::{Map, MapLimits};
+use crate::format::extent::{pages_of, Extent};
+use crate::format::head::{Head, Hlp1Block, MiniHead};
 use crate::format::log::Record;
 use crate::format::objects::ObjEntry;
 use crate::format::superblock::Superblock;
@@ -78,10 +79,11 @@ impl HeadRef {
             HeadRef::Mini(m) => m.size,
         }
     }
-    fn cap(&self) -> u32 {
+    /// Где лежат страницы файла.
+    pub(crate) fn map(&self) -> Map<'_> {
         match self {
-            HeadRef::Full(h) => h.cap,
-            HeadRef::Mini(m) => m.cap,
+            HeadRef::Full(h) => h.map(),
+            HeadRef::Mini(m) => Map { oid: m.oid, pages: pages_of(m.size), extents: &m.extents, root: 0 },
         }
     }
 }
@@ -138,6 +140,14 @@ pub struct Volume<D: BlockDevice> {
     pub(crate) changes: u64,
     /// Барьеры делает владелец ([`Volume::set_tended`]).
     pub(crate) tended: bool,
+    /// Последней операции не хватило кольца, а не места на томе: по
+    /// частям она пройдёт.
+    pub(crate) ring_short: bool,
+    /// Файлы без имени, чьи блоки ещё не свободны ([`KIND_DYING`]).
+    pub(crate) dying: Vec<u64>,
+    /// Записей в голове и узлах карты файла (меньше предела — для тестов).
+    #[doc(hidden)]
+    pub map_limits: MapLimits,
     /// Кеш разобранных голов (план №12), LRU по ёмкости
     /// [`HEAD_CACHE_MAX`]: запись таблицы, по которой голова загружена, и
     /// сама голова. Другая запись таблицы — другая голова; новый образ
@@ -196,7 +206,7 @@ impl<D: BlockDevice> Volume<D> {
     pub fn mount(mut dev: D) -> HlfsResult<Volume<D>> {
         let device_blocks = dev.nblocks();
         let (mut sb, best_at) = read_best_sb(&mut dev, device_blocks)?;
-        if sb.incompat & !INCOMPAT_LOG != 0 {
+        if sb.incompat & !(INCOMPAT_LOG | INCOMPAT_PAGED) != 0 {
             return Err(HlfsError::Unsupported(
                 "incompat-флаги (COMPRESSION/DEDUP/ENC/COPIES/PARITY — не реализованы)",
             ));
@@ -236,6 +246,7 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 Record::Taken { lba, n } => alloc.take(lba, n)?,
                 Record::Freed { lba, n } => alloc.hold(lba, n),
+                Record::Group { lba, live } => alloc.set_group(lba, (live > 0).then_some(live.into())),
                 Record::Image(_) => {}
             }
         }
@@ -243,6 +254,7 @@ impl<D: BlockDevice> Volume<D> {
         // Правки после последнего checkpoint: зеркало индекса о них не
         // знает, что бы ни говорил суперблок.
         let replayed_changes = !replayed.log.cache.is_empty() || replayed.log.used() > 0;
+        let dying = objs.iter().filter(|e| e.kind == KIND_DYING as u8).map(|e| e.oid).collect();
         let mut vol = Volume {
             dev,
             sb,
@@ -259,6 +271,9 @@ impl<D: BlockDevice> Volume<D> {
             grouped: false,
             changes: 0,
             tended: false,
+            ring_short: false,
+            dying,
+            map_limits: MapLimits::default(),
             heads: Vec::new(),
             dirs: DirMaps::default(),
             tails: alloc::collections::BTreeMap::new(),
@@ -300,19 +315,8 @@ impl<D: BlockDevice> Volume<D> {
         self.settle(oid)?;
         let oe = self.entry_of(oid)?;
         let hr = self.load_head(&oe)?;
-        Ok(match &*hr {
-            HeadRef::Full(h) => h.extents.clone(),
-            HeadRef::Mini(m) => m.extents.clone(),
-        })
-    }
-
-    /// Блоков под экстентом: заголовок группы + страницы (fsck).
-    pub fn extent_blocks_pub(ext: &Extent, cap: u64) -> u64 {
-        let mut pages = 0u64;
-        for i in 0..ext.count as u64 {
-            pages += div_ceil(ext.cluster_len(i, cap), BLK as u64);
-        }
-        1 + pages
+        let map = hr.map();
+        Ok(self.extents_in(&map, 0, map.pages)?.extents.into_iter().map(|(_, e)| e).collect())
     }
 
     /// The object's position in the table. `objs` is sorted by OID at
@@ -326,6 +330,7 @@ impl<D: BlockDevice> Volume<D> {
     pub(crate) fn entry_of(&self, oid: u64) -> HlfsResult<ObjEntry> {
         self.obj_index(oid)
             .map(|i| self.objs[i].clone())
+            .filter(|e| e.kind != KIND_DYING as u8)
             .ok_or(HlfsError::Noent)
     }
 
@@ -367,15 +372,15 @@ impl<D: BlockDevice> Volume<D> {
                         oe.oid, h.gen, oe.gen
                     )));
                 }
-                if h.kind as u8 != oe.kind {
+                let kind = if oe.kind == KIND_DYING as u8 { KIND_FILE as u8 } else { oe.kind };
+                if h.kind as u8 != kind {
                     return Err(HlfsError::Corrupt(alloc::format!(
                         "obj {}: head kind != table kind",
                         oe.oid
                     )));
                 }
-                for e in &h.extents {
-                    e.validate(h.cap as u64, self.sb.vol_blocks)?;
-                }
+                let crooked = h.crooked.iter().flat_map(|e| e.in_pages(h.cap));
+                h.extents.iter().copied().chain(crooked).try_for_each(|e| e.validate(self.sb.vol_blocks))?;
                 Ok(HeadRef::Full(h))
             }
             MAGIC_HLP1 => {
@@ -403,9 +408,7 @@ impl<D: BlockDevice> Volume<D> {
                         oe.oid
                     )));
                 }
-                for e in &m.extents {
-                    e.validate(m.cap as u64, self.sb.vol_blocks)?;
-                }
+                m.extents.iter().try_for_each(|e| e.validate(self.sb.vol_blocks))?;
                 Ok(HeadRef::Mini(m))
             }
             _ => Err(HlfsError::Corrupt(alloc::format!(
@@ -647,12 +650,21 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(());
         }
         match &*hr {
-            HeadRef::Full(h) if h.flags & HEAD_RESIDENT != 0 => {
-                out.copy_from_slice(&h.resident[off as usize..off as usize + out.len()]);
-                Ok(())
-            }
-            _ => self.read_extents(&hr, off, out),
+            HeadRef::Full(h) => self.read_head(h, off, out),
+            HeadRef::Mini(_) => self.read_map(&hr.map(), off, out),
         }
+    }
+
+    /// Байты файла по голове в руках: весь диапазон — внутри файла.
+    pub(crate) fn read_head(&mut self, h: &Head, off: u64, out: &mut [u8]) -> HlfsResult<()> {
+        if h.flags & HEAD_RESIDENT != 0 {
+            out.copy_from_slice(&h.resident[off as usize..off as usize + out.len()]);
+            return Ok(());
+        }
+        if !h.crooked.is_empty() {
+            return self.read_crooked(h, off, out);
+        }
+        self.read_map(&h.map(), off, out)
     }
 
     /// Чтение в свежий Vec (удобнее для утилит).
@@ -660,132 +672,6 @@ impl<D: BlockDevice> Volume<D> {
         let mut v = alloc::vec![0u8; len as usize];
         self.read(oid, off, &mut v)?;
         Ok(v)
-    }
-
-    pub(crate) fn read_extents(&mut self, hr: &HeadRef, off: u64, out: &mut [u8]) -> HlfsResult<()> {
-        let cap = hr.cap() as u64;
-        let extents: &[Extent] = match hr {
-            HeadRef::Full(h) => &h.extents,
-            HeadRef::Mini(m) => &m.extents,
-        };
-        // Материализация logical_off накоплением (§4.3) + сверка с size.
-        let mut starts = Vec::with_capacity(extents.len());
-        let mut acc = 0u64;
-        for e in extents {
-            starts.push((acc, e));
-            acc += e.byte_len(cap);
-        }
-        let total = match hr {
-            HeadRef::Full(h) => h.size,
-            HeadRef::Mini(m) => m.size,
-        };
-        if acc != total {
-            return Err(HlfsError::Corrupt(alloc::format!(
-                "extents cover {acc} bytes, size says {total}"
-            )));
-        }
-
-        let mut pos = off;
-        let mut done = 0usize;
-        while done < out.len() {
-            let (start, ext) = starts
-                .iter()
-                .find(|(s, e)| pos >= *s && pos < *s + e.byte_len(cap))
-                .ok_or(HlfsError::Corrupt(alloc::format!("no extent covers {pos}")))?;
-            let start = *start;
-            if ext.flags & (EXT_HOLE | EXT_UNWRITTEN) != 0 {
-                // Нули без обращения к диску (§5).
-                let run = (ext.byte_len(cap) - (pos - start)).min((out.len() - done) as u64);
-                for i in 0..run as usize {
-                    out[done + i] = 0;
-                }
-                done += run as usize;
-                pos += run;
-                continue;
-            }
-            if ext.flags & EXT_REMOTE != 0 {
-                return Err(HlfsError::Unresolved); // M5: hlfs-fetch
-            }
-            if ext.flags & EXT_GROUPED == 0 {
-                return Err(HlfsError::Unsupported("HLC1 data clusters (M4/M5)"));
-            }
-            self.read_grouped(hr.oid(), ext, cap, start, &mut pos, out, &mut done)?;
-        }
-        Ok(())
-    }
-
-    /// Чтение из группы HLG1: постранично, с проверкой per-page CRC.
-    /// `pos` двигается синхронно с `done` (мультиэкстентные файлы, M2).
-    fn read_grouped(
-        &mut self,
-        oid: u64,
-        ext: &Extent,
-        cap: u64,
-        ext_start: u64,
-        pos: &mut u64,
-        out: &mut [u8],
-        done: &mut usize,
-    ) -> HlfsResult<()> {
-        let mut buf = [0u8; BLK];
-        self.dev.read_block(ext.lba, &mut buf)?;
-        let group = DiskGroup::parse(&buf, ext.lba, oid)?;
-        if group.entries.len() != ext.count as usize {
-            return Err(HlfsError::Corrupt(alloc::format!(
-                "group @{}: {} entries != extent count {}",
-                ext.lba,
-                group.entries.len(),
-                ext.count
-            )));
-        }
-
-        let mut local = *pos - ext_start;
-        while *done < out.len() && local < ext.byte_len(cap) {
-            let cidx = (local / cap) as usize;
-            let coff = local % cap;
-            let entry = group
-                .entries
-                .get(cidx)
-                .ok_or_else(|| HlfsError::Corrupt(alloc::format!("cluster {cidx} missing")))?;
-            // Самоописуемость: logical_off записи обязан совпадать (§4.4).
-            let expect_off = ext_start + cidx as u64 * cap;
-            if entry.logical_off != expect_off {
-                return Err(HlfsError::Corrupt(alloc::format!(
-                    "group entry {cidx}: logical_off {} != {expect_off}",
-                    entry.logical_off
-                )));
-            }
-            let clen = ext.cluster_len(cidx as u64, cap);
-            if entry.len as u64 != clen {
-                return Err(HlfsError::Corrupt(alloc::format!(
-                    "group entry {cidx}: len {} != {clen}",
-                    entry.len
-                )));
-            }
-            // Страница внутри кластера; глобальный индекс — со сдвигом группы.
-            let page_in_c = coff / BLK as u64;
-            let off_in_page = coff % BLK as u64;
-            let plen = (clen - page_in_c * BLK as u64).min(BLK as u64);
-            let avail = plen - off_in_page;
-            let n = avail.min((out.len() - *done) as u64);
-            let global_page = group.pages_before(cidx) + page_in_c;
-
-            let lba = group.payload_lba + global_page;
-            self.dev.read_block(lba, &mut buf)?;
-            let want = group.page_crc(global_page)?;
-            let have = page_crc_of(&buf, plen as usize);
-            if have != want {
-                let byte0 = ext_start + cidx as u64 * cap + page_in_c * BLK as u64 + off_in_page;
-                return Err(HlfsError::Corrupt(alloc::format!(
-                    "page @{lba}: CRC mismatch — байты {byte0}..{} повреждены (остальные страницы кластера читаемы)",
-                    byte0 + n
-                )));
-            }
-            out[*done..*done + n as usize].copy_from_slice(&buf[off_in_page as usize..(off_in_page + n) as usize]);
-            *done += n as usize;
-            local += n;
-            *pos += n;
-        }
-        Ok(())
     }
 
     /// Полная проверка целостности файла (scrub одной страницы нет, но для
@@ -797,46 +683,25 @@ impl<D: BlockDevice> Volume<D> {
         if hr.kind() != KIND_FILE {
             return Err(HlfsError::IsDir);
         }
-        let mut rep = VerifyReport {
-            pages_ok: 0,
-            pages_bad: Vec::new(),
+        let mut rep = VerifyReport { pages_ok: 0, pages_bad: Vec::new() };
+        let mut check = |v: &mut Self, at: Option<u64>, e: &Extent| -> HlfsResult<()> {
+            let bad = v.check_pages(oid, at, e)?;
+            if !e.is_hole() {
+                rep.pages_ok += u64::from(e.pages) - bad.len() as u64;
+            }
+            rep.pages_bad.extend(bad);
+            Ok(())
         };
-        let cap = hr.cap() as u64;
-        let extents: &[Extent] = match &*hr {
-            HeadRef::Full(h) => &h.extents,
-            HeadRef::Mini(m) => &m.extents,
-        };
-        let mut buf = [0u8; BLK];
-        for ext in extents {
-            if ext.flags & (EXT_HOLE | EXT_UNWRITTEN) != 0 {
-                continue; // не читается с диска
+        if let HeadRef::Full(h) = &*hr {
+            for e in h.crooked.iter().flat_map(|e| e.in_pages(h.cap)) {
+                check(self, None, &e)?;
             }
-            if ext.flags & EXT_REMOTE != 0 {
-                continue; // восстановимо из сети; не проверяем локально
-            }
-            if ext.flags & EXT_GROUPED == 0 {
-                return Err(HlfsError::Unsupported("HLC1 (M4/M5)"));
-            }
-            self.dev.read_block(ext.lba, &mut buf)?;
-            let group = DiskGroup::parse(&buf, ext.lba, 0)?;
-            let mut page = 0u64;
-            for cidx in 0..group.entries.len() {
-                let clen = ext.cluster_len(cidx as u64, cap);
-                let pages = crate::consts::div_ceil(clen, BLK as u64);
-                for p in 0..pages {
-                    let plen = (clen - p * BLK as u64).min(BLK as u64);
-                    let lba = group.payload_lba + page;
-                    self.dev.read_block(lba, &mut buf)?;
-                    let have = page_crc_of(&buf, plen as usize);
-                    if have == group.page_crc(page)? {
-                        rep.pages_ok += 1;
-                    } else {
-                        rep.pages_bad.push((lba, plen));
-                    }
-                    page += 1;
-                }
+            if !h.crooked.is_empty() {
+                return Ok(rep);
             }
         }
+        let map = hr.map();
+        self.each_extent(&map, |v, at, e| check(v, Some(at), e))?;
         Ok(rep)
     }
 }
