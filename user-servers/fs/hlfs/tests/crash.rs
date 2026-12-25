@@ -778,7 +778,9 @@ fn a_refused_write_stops_the_volume() {
         for n in (0..total).step_by(1 + total / 40) {
             let (mut run, _) = start(seed, 0);
             run.vol.dev.refuse_after = Some(n);
-            let failed = (0..60).find_map(|_| run.step().err()).unwrap_or_else(|| panic!("seed {seed}, {n} of {total}: no error"));
+            // Refused after the last operation was done: the barrier tells.
+            let failed = (0..60).find_map(|_| run.step().err()).or_else(|| run.vol.sync().err());
+            let failed = failed.unwrap_or_else(|| panic!("seed {seed}, {n} of {total}: no error"));
             assert!(matches!(failed, hlfs::err::HlfsError::Io(_)), "seed {seed}, {n}: {failed}");
             assert!(run.vol.poisoned, "seed {seed}, {n}: still writable");
             run.vol.dev.refuse_after = None;

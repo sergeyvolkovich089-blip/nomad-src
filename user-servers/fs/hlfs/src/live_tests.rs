@@ -1209,6 +1209,27 @@ fn settles_within_the_promise(vol: &mut Volume<Weak>, what: &str) {
     assert!(need(vol) <= promised, "{what}: образов {} вместо {promised}", need(vol));
 }
 
+/// Файл дорос внутри страницы, которая уже ждала: новых страниц нет, а место
+/// под слияние мелких групп в его конце обещают, как и записи в один приём.
+#[test]
+fn growth_inside_a_waiting_page_is_promised_too() {
+    let mut vol = blank();
+    let oid = vol.create("/log", b"").unwrap();
+    for page in 0..9 {
+        vol.write(oid, page * BLK as u64, &[page as u8; BLK]).unwrap();
+        vol.settle(oid).unwrap();
+    }
+    vol.write(oid, 9 * BLK as u64, &[9; 100]).unwrap();
+    vol.commit().unwrap();
+    assert!(vol.extents_of(oid).unwrap().len() > 5);
+    let mut at_once = Volume::mount(Weak { inner: vol.dev.inner.clone(), fail_in: None }).unwrap();
+    at_once.write(oid, 9 * BLK as u64, &[7; 200]).unwrap();
+    vol.write(oid, 9 * BLK as u64, &[7; 50]).unwrap();
+    vol.write(oid, 9 * BLK as u64 + 50, &[7; 150]).unwrap();
+    let promised = |vol: &Volume<Weak>| (vol.owed.blocks(&vol.map_limits), vol.owed.images(&vol.map_limits), vol.owed.records(&vol.map_limits));
+    assert_eq!(promised(&vol), promised(&at_once));
+}
+
 /// Том, заполненный файлами по странице, без тех, что `gone`: свободное —
 /// крошки по всему тому.
 fn crumbs(blocks: u64, ag: u64, gone: impl Fn(usize) -> bool) -> (Volume<Weak>, Vec<u64>) {

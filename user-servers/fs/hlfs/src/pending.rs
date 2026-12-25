@@ -424,7 +424,11 @@ impl<D: BlockDevice> Volume<D> {
                     self.read_stored(oid, range.start, edge)?;
                 }
             }
-            let more = self.more(oid, &hr, &missing, end > hr.size())?;
+        }
+        // Файл может дорасти и внутри страницы, которая уже ждёт.
+        let grows = end > hr.size();
+        if !missing.is_empty() || grows && self.pending.get(&oid).is_some_and(|p| !p.grows) {
+            let more = self.more(oid, &hr, &missing, grows)?;
             // Байтам из кольца место обещали до обрыва.
             if !self.charge(oid, size, more, matches!(source, Source::Ring { .. })) {
                 return Ok(Verdict::NoRoom);
@@ -433,7 +437,7 @@ impl<D: BlockDevice> Volume<D> {
         let p = self.pending.get_mut(&oid).expect("учтён");
         let bytes = p.bytes;
         p.put(off, data, &edges);
-        p.grows |= end > hr.size();
+        p.grows |= grows;
         self.pending_bytes += p.bytes - bytes;
         match source {
             Source::Write => {
