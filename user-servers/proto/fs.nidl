@@ -39,6 +39,11 @@ const FSCK_ALLOCATOR: u64 = 2;
 /// MediaRow.flags bits.
 const ROW_MOUNTED: u64 = 1;
 const ROW_READ_ONLY: u64 = 2;
+/// MEDIA_ARRIVE flags. MEDIA_WHOLE: all of the medium is the system's to
+/// write (a stick, a virtual machine's disk). Without it only the root
+/// volume's partition is, and it alone mounts by itself: the rest of a
+/// built-in disk belongs to other systems, and nothing of it changes.
+const MEDIA_WHOLE: u64 = 1;
 /// FORMAT engines.
 const FORMAT_HLFS: u64 = tag("HLFS");
 const FORMAT_FAT: u64 = tag("FAT");
@@ -140,6 +145,9 @@ struct PartitionFrame size 544 {
 /// so a USB driver can keep serving GIO while FS probes the medium.
 op MEDIA_ARRIVE = 180 {
     request {
+        a media_id: u64;
+        /// MEDIA_WHOLE or 0.
+        b flags: u64;
         /// The provider's GIO connect endpoint; FS keeps it on success.
         cap0 gio: cap;
         /// `name NUL`, read-only.
@@ -187,7 +195,8 @@ op FORMAT = 186 {
     }
 }
 
-/// Probe again and mount every unmounted volume.
+/// Probe again and mount every unmounted volume, without MEDIA_WHOLE
+/// read-only.
 op MEDIA_MOUNT = 188 {
     request {
         a media_id: u64;

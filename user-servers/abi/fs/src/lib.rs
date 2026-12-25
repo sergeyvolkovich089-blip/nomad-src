@@ -167,10 +167,15 @@ pub const FS_PAGE_SIZE: u64 = 4096;
 /// const grammar cannot express).
 pub const FS_VIRTIO_MEDIA_PREFIX: u64 = (u32::from_le_bytes(*b"vblk") as u64) << 32;
 
-/// Whether a media id is a VirtIO Block volume (the low 16 bits carry
-/// the BDF; ids with anything else below bit 16 are other planes).
-pub const fn is_virtio_media(id: u64) -> bool {
-    id & !0xffff == FS_VIRTIO_MEDIA_PREFIX
+/// Stable media IDs of SATA disks: this prefix, the port of the
+/// controller above bit 16, the controller's PCI BDF below it.
+pub const FS_SATA_MEDIA_PREFIX: u64 = (u32::from_le_bytes(*b"sata") as u64) << 32;
+
+/// Whether a media id names a place in the machine (a VirtIO Block
+/// function, a SATA port) and so comes back when its driver is restarted.
+/// The other providers count their media up.
+pub const fn is_fixed_media(id: u64) -> bool {
+    id & !0xffff == FS_VIRTIO_MEDIA_PREFIX || id & !0x1f_ffff == FS_SATA_MEDIA_PREFIX
 }
 
 /// The inline path capacity: two data slots, NUL-terminated

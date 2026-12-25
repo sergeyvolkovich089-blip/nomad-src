@@ -831,7 +831,7 @@ impl<K: KernelSeam> FsServer<K> {
         }
         let id = req.handle;
         let result = match req.opcode {
-            fs::FS_OP_MEDIA_ARRIVE if req.offset == 0 => {
+            fs::FS_OP_MEDIA_ARRIVE if req.offset & !fs::FS_MEDIA_WHOLE == 0 => {
                 if absent(inv.caps[0]) || absent(inv.caps[1]) {
                     return Reply::err(tag, FS_E_BOUNDS);
                 }
@@ -839,9 +839,9 @@ impl<K: KernelSeam> FsServer<K> {
                     Ok(name) => name,
                     Err(status) => return Reply::err(tag, status),
                 };
-                if fs::is_virtio_media(id) {
+                if fs::is_fixed_media(id) {
                     // The server-minted connection is the provider's lease
-                    // and orders successive incarnations of the same BDF.
+                    // and orders successive runs of the same disk's driver.
                     let Some(conn) = self.defer.map(|token| token.conn())
                         .filter(|&conn| nomad::wire::is_conn_badge(conn))
                     else {
@@ -858,12 +858,12 @@ impl<K: KernelSeam> FsServer<K> {
                 let Some(connect) = self.media_connect.as_mut() else {
                     return Reply::err(tag, fs::FS_E_UNSUPPORTED);
                 };
-                match self.media.arrive(&mut self.vfs, id, &name, |slot| connect(inv.caps[0], slot)) {
+                match self.media.arrive(&mut self.vfs, id, &name, req.offset, |slot| connect(inv.caps[0], slot)) {
                     Ok(mount) => return Reply::ok(tag, id, mount.err().unwrap_or(fs::FS_OK)),
                     Err(status) => Err(status),
                 }
             }
-            fs::FS_OP_MEDIA_REMOVE if req.offset == 0 && fs::is_virtio_media(id) => {
+            fs::FS_OP_MEDIA_REMOVE if req.offset == 0 && fs::is_fixed_media(id) => {
                 match self.defer.map(|token| token.conn()) {
                     Some(conn) if self.media_generations.get(&id) == Some(&conn) =>
                         self.retire_provider(id),
@@ -3351,7 +3351,7 @@ mod tests {
         let mut srv = world();
         image_connector(&mut srv, image);
         let usb = srv.kernel.frame(b"usb\0");
-        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, 0], [42, usb, VOID_CAP, VOID_CAP]);
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, fs::FS_MEDIA_WHOLE], [42, usb, VOID_CAP, VOID_CAP]);
         assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
         let volumes = |srv: &FsServer<FakeKernel>| srv.media.volumes(4);
         assert_eq!(volumes(&srv), [("usb.1".into(), true), ("usb.2".into(), true), ("usb.3".into(), false)]);
@@ -3430,6 +3430,150 @@ mod tests {
         assert_eq!(open_inline(&mut srv, 7, "/usb").status, fs::FS_E_NOT_FOUND);
     }
 
+    /// A disk that must not change outside `open`, the sectors of the
+    /// system's own partition.
+    struct Fenced {
+        disk: crate::disk::MemDisk,
+        open: core::ops::Range<u64>,
+    }
+
+    impl crate::disk::Sectors for Fenced {
+        fn sector_size(&self) -> u32 {
+            self.disk.sector_size()
+        }
+        fn sectors(&self) -> u64 {
+            self.disk.sectors()
+        }
+        fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), crate::disk::DiskError> {
+            self.disk.read(lba, buf)
+        }
+        fn write(&mut self, lba: u64, data: &[u8], fua: bool) -> Result<(), crate::disk::DiskError> {
+            let end = lba + data.len() as u64 / 512;
+            assert!(self.open.start <= lba && end <= self.open.end, "sectors {lba}..{end} are not the system's");
+            self.disk.write(lba, data, fua)
+        }
+        fn flush(&mut self) -> Result<(), crate::disk::DiskError> {
+            Ok(())
+        }
+    }
+
+    /// A built-in disk with other systems on it: an EFI partition, somebody's
+    /// HLFS with a journal to replay, the root volume, blank space.
+    #[test]
+    fn a_built_in_disk_changes_in_the_root_partition_only() {
+        use crate::disk::{MemDisk, Slice, shared};
+        use hadris_part::{DiskLayout, Guid, PartitionSpec as Spec, Size, gpt::types};
+        use hlfs::{mkfs::{MkfsOpts, mkfs}, volume::Volume};
+
+        let disk = shared(MemDisk::new(64 * 2048, 512));
+        let whole = Slice::whole(disk, false);
+        let layout = DiskLayout::gpt(Guid::from_bytes([5; 16]))
+            .partition(Spec::new(types::EFI_SYSTEM, Size::MiB(8)))
+            .partition(Spec::new(types::LINUX_FILESYSTEM, Size::MiB(16)))
+            .partition(Spec::new(types::LINUX_FILESYSTEM, Size::MiB(16)))
+            .partition(Spec::new(types::LINUX_FILESYSTEM, Size::Remaining));
+        let table = hadris_part::sync::create(&mut whole.clone(), &layout).unwrap();
+        let slice = |slot| {
+            let p = table.partition(slot).unwrap();
+            whole.sub(p.start(), p.len()).unwrap()
+        };
+        hadris_fat::sync::format(&mut slice(0), &hadris_fat::FatOptions::new()).unwrap();
+        for (slot, note) in [(1, "theirs"), (2, "ours")] {
+            mkfs(&mut slice(slot), &MkfsOpts {
+                vol_blocks: 16 * 256,
+                journal_len_blocks: 0,
+                ag_size_blocks: 0,
+                cluster_cap: 0,
+                uuid: [slot as u8; 16],
+                time_ns: 0,
+                embed: alloc::vec![(String::from("note"), note.as_bytes().to_vec())],
+            }).unwrap();
+            // Left as after a power cut.
+            let mut vol = Volume::mount(slice(slot)).unwrap();
+            vol.create("/late", b"in the journal").unwrap();
+            vol.sync().unwrap();
+        }
+        let mut image = alloc::vec![0; 64 << 20];
+        whole.read_sectors(0, &mut image).unwrap();
+        let guid = table.partition(2).unwrap().unique_guid().unwrap().to_bytes();
+        let (start, len) = (table.partition(2).unwrap().start(), table.partition(2).unwrap().len());
+        let mut swapped = guid;
+        swapped[..4].reverse();
+
+        let mut kind = [0; 16];
+        kind[0] = 0x0c;
+        let mut mbr = alloc::vec![0; 4096];
+        fs::PartitionFrame::new([3; 16], &[fs::PartitionSpec { kind, size: 0 }]).unwrap().encode_into(&mut mbr).unwrap();
+        // The right GUID, one with its bytes in another order, none; and the
+        // right one on a disk that refuses writes by itself.
+        for (root, read_only) in [(Some(guid), false), (Some(swapped), false), (None, false), (Some(guid), true)] {
+            let ours = root == Some(guid);
+            let open = if ours && !read_only { start..start + len } else { 0..0 };
+            let mut srv = world();
+            if let Some(root) = root {
+                srv.vfs.set_root_volume(root);
+            }
+            let bytes = image.clone();
+            srv.set_media_connector(move |_, _| {
+                let mut disk = MemDisk::new(0, 512);
+                disk.data = bytes.clone();
+                Ok(media::Device { disk: Box::new(Fenced { disk, open: open.clone() }), read_only })
+            });
+            let name = srv.kernel.frame(b"sata\0");
+            let caps = [42, name, VOID_CAP, VOID_CAP];
+            // A word nobody defined is refused, not taken for a permission.
+            assert_eq!(call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, 2], caps).status, fs::FS_E_BAD_PATH);
+            let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, 0], caps);
+            assert_eq!(arrive.status, fs::FS_OK);
+            assert_eq!(arrive.result1 == fs::FS_OK, ours, "{root:?}");
+            let state = |srv: &FsServer<FakeKernel>| srv.media.volumes(4).iter().map(|v| v.1).collect::<alloc::vec::Vec<_>>();
+            assert_eq!(state(&srv), [false, false, ours, false]);
+            if ours {
+                // What the journal holds is read without a write.
+                assert_eq!(read_all(&mut srv, "//note"), b"ours");
+                assert_eq!(read_all(&mut srv, "//late"), b"in the journal");
+                let root = open_inline(&mut srv, 7, "//").result0;
+                let new = srv.vfs.create(7, root, "new", u64::from(fs::FS_KIND_FILE), 1);
+                assert_eq!(new.is_err(), read_only);
+                if let Ok((file, _)) = new {
+                    srv.vfs.write(7, file, 0, &[7; 9000], 1).unwrap();
+                    srv.vfs.fsync(7, file).unwrap();
+                    srv.vfs.close(7, file).unwrap();
+                }
+                srv.vfs.close(7, root).unwrap();
+            }
+            for op in 0..2 {
+                // Asked for, the others mount as they are.
+                assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_MOUNT, 4, 0, &[]), fs::FS_OK);
+                assert_eq!(state(&srv), [true, true, true, false]);
+                assert_eq!(read_all(&mut srv, "/sata.2/late"), b"in the journal");
+                for volume in ["/sata.1", "/sata.2"] {
+                    let dir = open_inline(&mut srv, 7, volume).result0;
+                    let new = srv.vfs.create(7, dir, "x", u64::from(fs::FS_KIND_FILE), 1);
+                    assert_eq!(new.err(), Some(fs::FS_E_READ_ONLY), "{volume} {op}");
+                    srv.vfs.close(7, dir).unwrap();
+                }
+                assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_EJECT, 4, 0, &[]), fs::FS_OK);
+                assert_eq!(state(&srv), [false; 4]);
+                for level in 0..=2 {
+                    for part in 1..=4 {
+                        let out = srv.kernel.frame(&[]);
+                        call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_FSCK, 94, 4, level << 32 | part], [out, VOID_CAP, VOID_CAP, VOID_CAP]);
+                    }
+                }
+                for part in 0..=4 {
+                    for engine in [fs::FS_FORMAT_HLFS, fs::FS_FORMAT_FAT, fs::FS_FORMAT_EXFAT] {
+                        assert_eq!(media_op(&mut srv, fs::FS_OP_FORMAT, 4, engine, &format_frame(part, "X")), fs::FS_E_READ_ONLY);
+                    }
+                }
+                for (table, frame) in [(fs::FS_TABLE_MBR, &mbr), (fs::FS_TABLE_GPT, &mbr)] {
+                    assert_eq!(media_op(&mut srv, fs::FS_OP_PARTITION, 4, table, frame), fs::FS_E_READ_ONLY);
+                }
+            }
+            assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_REMOVE, 4, 0, &[]), fs::FS_OK);
+        }
+    }
+
     #[test]
     fn a_superfloppy_fat_stick_mounts_whole() {
         use crate::disk::{MemDisk, Slice, shared};
@@ -3441,20 +3585,25 @@ mod tests {
         let mut srv = world();
         image_connector(&mut srv, image);
         let name = srv.kernel.frame(b"flash\0");
-        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, 0], [42, name, VOID_CAP, VOID_CAP]);
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, fs::FS_MEDIA_WHOLE], [42, name, VOID_CAP, VOID_CAP]);
         assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
         assert_eq!(srv.media.volumes(4), [("flash".into(), true)]);
         assert_eq!(open_inline(&mut srv, 7, "/flash").status, fs::FS_OK);
     }
 
     #[test]
-    fn virtio_replacement_retires_old_handles_and_ignores_stale_events() {
+    fn a_restarted_disk_driver_replaces_its_disk_and_old_events_are_ignored() {
+        for id in [fs::FS_VIRTIO_MEDIA_PREFIX | 0x28, fs::FS_SATA_MEDIA_PREFIX | 5 << 16 | 0xa02] {
+            a_restarted_disk_driver(id);
+        }
+    }
+
+    fn a_restarted_disk_driver(id: u64) {
         use nomad::server::{Handler as _, ReplyToken};
         use hlfs::mkfs::{MkfsOpts, mkfs};
 
         let mut srv = world();
         let brand = fs::FS_MEDIA_BRAND;
-        let id = fs::FS_VIRTIO_MEDIA_PREFIX | 0x28;
         let name = srv.kernel.frame(b"vd0028\0");
         let old = nomad::wire::CONN_BADGE | 1;
         let new = nomad::wire::CONN_BADGE | 2;
@@ -3482,7 +3631,7 @@ mod tests {
 
         let arrive = |srv: &mut FsServer<FakeKernel>, conn, ep| {
             let reply = srv.request_token(ReplyToken::for_test(conn, 0), brand,
-                [fs::FS_OP_MEDIA_ARRIVE, id, id, 0], [ep, name, VOID_CAP, VOID_CAP]);
+                [fs::FS_OP_MEDIA_ARRIVE, id, id, fs::FS_MEDIA_WHOLE], [ep, name, VOID_CAP, VOID_CAP]);
             let nomad::server::Reply::Transfer { data, .. } = reply else { panic!("missing reply") };
             data
         };
@@ -3533,7 +3682,7 @@ mod tests {
         });
 
         let flash = srv.kernel.frame(b"flash\0");
-        let args = [fs::FS_OP_MEDIA_ARRIVE, 31, 4, 0];
+        let args = [fs::FS_OP_MEDIA_ARRIVE, 31, 4, fs::FS_MEDIA_WHOLE];
         let caps = [42, flash, VOID_CAP, VOID_CAP];
         assert_eq!(call(&mut srv, 7, args, caps).status, fs::FS_E_PERM);
         let result = call(&mut srv, supervisor, args, caps);
@@ -3558,7 +3707,7 @@ mod tests {
         assert_eq!(open_inline(&mut srv, 7, "/flash").status, fs::FS_E_NOT_FOUND);
 
         let usb = srv.kernel.frame(b"usb\0");
-        let arrive = [fs::FS_OP_MEDIA_ARRIVE, 37, 6, 0];
+        let arrive = [fs::FS_OP_MEDIA_ARRIVE, 37, 6, fs::FS_MEDIA_WHOLE];
         let caps = [42, usb, VOID_CAP, VOID_CAP];
         nomad::server::Handler::notify(&mut srv, 7, arrive, caps);
         assert_eq!(open_inline(&mut srv, 7, "/usb/note").status, FS_E_NOT_FOUND);
@@ -3576,7 +3725,7 @@ mod tests {
         assert_eq!(srv.vfs.stat(7, disk), Err(FS_E_BAD_HANDLE));
         assert_eq!(srv.vfs.close(7, watch), Err(FS_E_BAD_HANDLE));
 
-        let blank = call(&mut srv, supervisor, [fs::FS_OP_MEDIA_ARRIVE, 35, 5, 0], [43, flash, VOID_CAP, VOID_CAP]);
+        let blank = call(&mut srv, supervisor, [fs::FS_OP_MEDIA_ARRIVE, 35, 5, fs::FS_MEDIA_WHOLE], [43, flash, VOID_CAP, VOID_CAP]);
         assert_eq!((blank.status, blank.result1), (fs::FS_OK, FS_E_IO));
         assert_eq!(call(&mut srv, supervisor, [fs::FS_OP_FORMAT, 36, 5, fs::FS_FORMAT_HLFS], format_caps).status, fs::FS_E_READ_ONLY);
         assert_eq!(open_inline(&mut srv, 7, "/flash").status, fs::FS_E_NOT_FOUND);
@@ -3615,7 +3764,7 @@ mod tests {
             Ok(media::Device { disk, read_only: false })
         });
         let flash = srv.kernel.frame(b"flash\0");
-        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, 4, 0], [42, flash, VOID_CAP, VOID_CAP]);
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, 4, fs::FS_MEDIA_WHOLE], [42, flash, VOID_CAP, VOID_CAP]);
         assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
         srv
     }
@@ -3699,7 +3848,7 @@ mod tests {
         });
         let arrive = |srv: &mut FsServer<FakeKernel>, id: u64| {
             let name = srv.kernel.frame(alloc::format!("disk{id}\0").as_bytes());
-            call(srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, id, 0], [50 + id, name, VOID_CAP, VOID_CAP]).status
+            call(srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, id, fs::FS_MEDIA_WHOLE], [50 + id, name, VOID_CAP, VOID_CAP]).status
         };
         assert_eq!(arrive(&mut srv, 5), fs::FS_OK);
         lanes.run_all();
@@ -3823,7 +3972,7 @@ mod tests {
         assert!(matches!(r, nomad::server::Reply::Deferred));
         assert_eq!(call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_REMOVE, 5, 4, 0], [VOID_CAP; 4]).status, fs::FS_OK);
         let flash = srv.kernel.frame(b"flash\0");
-        let back = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 6, 4, 0], [42, flash, VOID_CAP, VOID_CAP]);
+        let back = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 6, 4, fs::FS_MEDIA_WHOLE], [42, flash, VOID_CAP, VOID_CAP]);
         assert_eq!(back.status, fs::FS_OK);
         let fresh = open_inline(&mut srv, 7, "/flash/note").result0;
         lanes.run_all();
@@ -4612,7 +4761,7 @@ mod tests {
             Ok(media::Device { disk, read_only: false })
         });
         let flash = srv.kernel.frame(b"flash\0");
-        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, 4, 0], [42, flash, VOID_CAP, VOID_CAP]);
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, 4, fs::FS_MEDIA_WHOLE], [42, flash, VOID_CAP, VOID_CAP]);
         assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
 
         let mount = |srv: &mut FsServer<FakeKernel>, op: u64, handle: u64, path: &str| {

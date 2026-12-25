@@ -68,8 +68,16 @@ struct Vol {
     cell: Option<BackendCell>,
 }
 
+/// A medium is either the system's as a whole ([`fs::FS_MEDIA_WHOLE`]) or
+/// protected: `whole` and all its slices refuse writes, except the root
+/// volume's partition, and that is the only one mounted unasked. A provider
+/// that says nothing, or a root GUID the disk does not have, leaves a disk
+/// nobody can write to.
 struct Medium {
     name: String,
+    protected: bool,
+    /// The device refuses writes by itself.
+    media_ro: bool,
     whole: Slice,
     slot: usize,
     volumes: Vec<Vol>,
@@ -207,7 +215,17 @@ impl Medium {
 
     /// Replaces the volumes from a fresh probe and mounts them.
     fn rescan(&mut self, vfs: &mut Vfs) -> Result<(), u64> {
-        let found = layout(&self.whole);
+        let mut found = layout(&self.whole);
+        let mut only = None;
+        if self.protected {
+            // The first match: a second partition with this GUID is a copy.
+            let root = found.iter_mut().find(|(_, guid, ..)| vfs.wants_root(*guid));
+            const NONE: u32 = u32::MAX;
+            only = Some(root.as_ref().map_or(NONE, |(part, ..)| *part));
+            if let Some((_, _, slice, _)) = root.filter(|_| !self.media_ro) {
+                *slice = slice.clone().unprotected();
+            }
+        }
         let mut opened = Vec::with_capacity(found.len());
         self.volumes = found
             .into_iter()
@@ -216,7 +234,7 @@ impl Medium {
                 Vol { name: self.volume_name(part), part, guid, slice, backend: None, cell: None }
             })
             .collect();
-        self.mount(vfs, opened, None)
+        self.mount(vfs, opened, only)
     }
 
     /// Mounts every unmounted volume (or only partition `only`).
@@ -246,8 +264,10 @@ impl Medium {
             }
         }
         match failure {
-            Some(status) if !self.mounted() => Err(status),
-            _ => Ok(()),
+            _ if self.mounted() => Ok(()),
+            Some(status) => Err(status),
+            None if self.protected => Err(fs::FS_E_NOT_FOUND),
+            None => Ok(()),
         }
     }
 
@@ -286,6 +306,7 @@ impl Media {
         vfs: &mut Vfs,
         id: u64,
         name: &str,
+        flags: u64,
         connect: impl FnOnce(usize) -> Result<Device, u64>,
     ) -> Result<Result<usize, u64>, u64> {
         let taken = |m: &Medium| m.name == name || m.volumes.iter().any(|v| v.name == name);
@@ -301,9 +322,12 @@ impl Media {
         let taken = |slot| self.entries.values().any(|m| m.slot == slot) || self.leaving.iter().any(|&(s, _)| s == slot);
         let slot = (0..).find(|&slot| !taken(slot)).ok_or(fs::FS_E_BUSY)?;
         let Device { disk, read_only } = connect(slot)?;
+        let protected = flags & fs::FS_MEDIA_WHOLE == 0;
         let mut medium = Medium {
             name: String::from(name),
-            whole: Slice::whole(Disk::shared(disk), read_only),
+            protected,
+            media_ro: read_only,
+            whole: Slice::whole(Disk::shared(disk), read_only || protected),
             slot,
             volumes: Vec::new(),
         };

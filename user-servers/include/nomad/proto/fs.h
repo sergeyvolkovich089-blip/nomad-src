@@ -57,6 +57,13 @@ extern "C" {
 #define NM_FS_ROW_MOUNTED UINT64_C(0x1)
 #define NM_FS_ROW_READ_ONLY UINT64_C(0x2)
 /*
+ * MEDIA_ARRIVE flags. MEDIA_WHOLE: all of the medium is the system's to
+ * write (a stick, a virtual machine's disk). Without it only the root
+ * volume's partition is, and it alone mounts by itself: the rest of a
+ * built-in disk belongs to other systems, and nothing of it changes.
+ */
+#define NM_FS_MEDIA_WHOLE UINT64_C(0x1)
+/*
  * FORMAT engines.
  */
 #define NM_FS_FORMAT_HLFS UINT64_C(0x53464c48) /* tag("HLFS") */
@@ -198,7 +205,8 @@ extern "C" {
  */
 #define NM_FS_OP_FORMAT UINT64_C(186)
 /*
- * Probe again and mount every unmounted volume.
+ * Probe again and mount every unmounted volume, without MEDIA_WHOLE
+ * read-only.
  */
 #define NM_FS_OP_MEDIA_MOUNT UINT64_C(188)
 /*
@@ -535,6 +543,11 @@ static inline bool nm_fs_fsck_frame_decode(struct nm_fs_fsck_frame *v, const uin
  */
 struct nm_fs_media_arrive_request {
     uint64_t tag;
+    uint64_t media_id;
+    /*
+     * MEDIA_WHOLE or 0.
+     */
+    uint64_t flags;
     /*
      * The provider's GIO connect endpoint; FS keeps it on success.
      * A capability.
@@ -550,8 +563,8 @@ struct nm_fs_media_arrive_request {
 static inline void nm_fs_media_arrive_request_encode(const struct nm_fs_media_arrive_request *m, uint64_t data[4], uint64_t caps[4]) {
     data[0] = NM_FS_OP_MEDIA_ARRIVE;
     data[1] = m->tag;
-    data[2] = 0;
-    data[3] = 0;
+    data[2] = m->media_id;
+    data[3] = m->flags;
     caps[0] = m->gio;
     caps[1] = m->name;
     caps[2] = NM_VOID_CAP;
@@ -561,6 +574,8 @@ static inline void nm_fs_media_arrive_request_encode(const struct nm_fs_media_ar
 static inline bool nm_fs_media_arrive_request_decode(struct nm_fs_media_arrive_request *m, const uint64_t data[4], const uint64_t caps[4]) {
     if (data[0] != NM_FS_OP_MEDIA_ARRIVE) return false;
     m->tag = data[1];
+    m->media_id = data[2];
+    m->flags = data[3];
     m->gio = caps[0];
     m->name = caps[1];
     return true;
@@ -760,7 +775,8 @@ static inline void nm_fs_format_reply_decode(struct nm_fs_format_reply *m, const
 }
 
 /*
- * Probe again and mount every unmounted volume.
+ * Probe again and mount every unmounted volume, without MEDIA_WHOLE
+ * read-only.
  */
 struct nm_fs_media_mount_request {
     uint64_t tag;

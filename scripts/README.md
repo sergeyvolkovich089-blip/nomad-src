@@ -82,6 +82,28 @@ python3 scripts/build.py usb --profile console --net-profile ./net.profile
 
 Действуют они на один запуск `build.py`.
 
+## Установка в раздел диска
+
+`scripts/install.py` ставит Nomad в готовый раздел рядом с другими системами. Он пишет только в этот раздел и в два каталога раздела EFI: `EFI/NOMAD` и `nomad`. Таблица разделов, порядок загрузки и чужие файлы остаются как есть. Весь раздел стирается.
+
+```sh
+lsblk -o NAME,SIZE,FSTYPE,PARTUUID                                       # найти раздел
+python3 scripts/install.py prepare --partition PARTUUID --profile installed-ro
+python3 scripts/install.py prepare --partition PARTUUID --profile installed
+python3 scripts/install.py write --profile installed-ro --check          # только проверки
+sudo python3 scripts/install.py write --profile installed-ro             # раздел и загрузчик
+sudo python3 scripts/install.py write --profile installed --boot-only    # разрешить запись
+```
+
+1. `installed-ro` запускает установленную систему без права записи на диск. Файлы в ней не сохраняются.
+2. `installed` пишет в свой раздел. Остальные разделы `srv-fs` открывает только для чтения.
+
+Перед записью установщик проверяет, что раздел не смонтирован и пуст, просит ввести его имя, а потом читает всё записанное обратно. Раздел с узнаваемой файловой системой он не тронет без `--overwrite`. Запись «Nomad» в прошивке срабатывает один раз, при следующем включении. Чтобы загрузиться снова, выберите её в меню прошивки или повторите `write --boot-only`. `write --image диск.img` делает то же самое с образом диска.
+
+Чтобы удалить систему, сотрите запись (`sudo efibootmgr -b НОМЕР -B`) и каталоги `EFI/NOMAD` и `nomad` в разделе EFI.
+
+Без загрузки том проверяется из Linux: `sudo out/common/cargo/user/release/hlfs-fsck /dev/disk/by-partuuid/PARTUUID --level 2`.
+
 ## QEMU и GDB
 
 Профиль `full` добавляет к консольному окружению утилиты обслуживания и

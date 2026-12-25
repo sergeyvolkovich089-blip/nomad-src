@@ -168,8 +168,9 @@ pub mod file {
             if !read_only {
                 opts.write(true);
             }
-            let f = opts.open(path)?;
-            let len = f.metadata()?.len();
+            let mut f = opts.open(path)?;
+            // Not the metadata's length: a partition has none.
+            let len = f.seek(SeekFrom::End(0))?;
             Ok(FileDevice {
                 f,
                 nblocks: len / BLK as u64,

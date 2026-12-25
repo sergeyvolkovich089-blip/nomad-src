@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<!-- ahci.drv for the binary that has no write command: a machine whose
+     disks must not change. Never beside ahci.drv in one image. The
+     driver polls, so no interrupt is asked for. -->
+<!-- class="block": the disks speak GIO-volume, to SRV.FS alone. The media
+     grant starts the driver by itself and gives it the way there. -->
+<driver class="block" name="ahci-ro" exec="ahci-ro.elf" rank="100">
+  <match bus="pci" class="010601"/>
+  <!-- 32 pages in one run for the controller, then the session with SRV.FS. -->
+  <dma pages="64" bits="64"/>
+  <memory pages="128"/>
+  <!-- GHC: interrupts off. The bus master bit, cleared before, has stopped
+       the DMA. AE stays on: the next driver reads CAP before it switches
+       AHCI mode on itself. -->
+  <quiesce bar="5" offset="4" size="4" value="80000000"/>
+  <grant service="media"/>
+</driver>

@@ -353,7 +353,8 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let mut vol_mounted = false;
     for &(id, ep) in &br.disks {
         let name = if id == 0 { String::from("disk") } else { format!("disk-{id:x}") };
-        let result = media.arrive(&mut vfs, id, &name, |slot| connect_disk(ep, br.pool, br.as_cap, slot));
+        // What Init hands over is the system's.
+        let result = media.arrive(&mut vfs, id, &name, fs::FS_MEDIA_WHOLE, |slot| connect_disk(ep, br.pool, br.as_cap, slot));
         match result {
             Ok(Ok(backend)) => {
                 vol_mounted = true;

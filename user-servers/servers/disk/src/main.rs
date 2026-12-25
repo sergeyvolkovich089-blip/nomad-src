@@ -35,13 +35,13 @@ extern crate alloc;
 use alloc::vec::Vec;
 use ioserver_disk::cache::BlockCache;
 use ioserver_disk::frame::FrameResolverReal;
+use ioserver_disk::media::{Lane, Medium};
 use ioserver_disk::server::Volume;
 use ioserver_disk::virtio::{EcamConfigAccess, VirtioBlkDevice};
 use ioserver_disk::shim::{DiskHandler, loop_exit};
 use nomad::cap::{CapHandle, CapKind, Rights};
 use nomad::server::{Handler, ServerLoop};
-use nomad::session::{ClientSession, SessionError};
-use nomad::wire::MsgRegs;
+use nomad::session::ClientSession;
 use nomad::SysResult;
 
 /// The heap: libmalloc (dlmalloc over `MEM_ANON`, 2026-12-08) — it
@@ -77,7 +77,7 @@ struct DeviceAuthority {
     device: Option<CapHandle>,
     ecam_fid: u16,
     ecam_slice: bool,
-    media: Option<(CapHandle, CapHandle)>,
+    media: Option<Lane>,
     /// `ROLE_MMIO` in loader order: [0] = the ECAM config slice.
     mmio: Vec<MmioSpan>,
 }
@@ -96,11 +96,8 @@ fn bring_up_tranche(tranche_va: usize) -> Option<DeviceAuthority> {
     let device = tranche
         .first(nomad::tranche::ROLE_DEVICE)
         .map(|e| CapHandle(e.handle as usize));
-    let media = tranche
-        .all(nomad::tranche::ROLE_SERVICE)
-        .find(|e| e.badge == fs::FS_MEDIA_BRAND)
-        .zip(tranche.first(nomad::tranche::ROLE_DOOR_MINT))
-        .map(|(fs, mint)| (CapHandle(fs.handle as usize), CapHandle(mint.handle as usize)));
+    let media = Lane::caps(&tranche)
+        .map(|(fs_door, door_mint)| Lane { fs_door, door_mint, pool, as_cap, ring_va: MEDIA_RING_VA });
     let first_mmio = tranche.first(nomad::tranche::ROLE_MMIO)?;
     let ecam_fid = first_mmio.ecam_function_id();
     let ecam_slice = first_mmio.ecam_is_slice();
@@ -154,83 +151,27 @@ const MMIO_BASE: u64 = 0x0000_0002_8000_0000;
 const CLIENT_FRAME_BASE: u64 = 0x0000_0003_1000_0000;
 const CLIENT_FRAME_CEILING: u64 = 0x0000_0003_2000_0000;
 const MEDIA_RING_VA: usize = 0x0000_0002_7800_0000;
-const MEDIA_NAME_VA: usize = MEDIA_RING_VA + 0x10000;
 
-fn announce(
-    auth: &DeviceAuthority,
-    bdf: usize,
-    server: &mut ServerLoop,
-    handler: &mut impl Handler,
-) -> Option<ClientSession> {
-    let (fs_door, door_mint) = auth.media?;
-    let mut session = ClientSession::connect_conveyed_with_progress(
-        fs_door, CapKind::Ref, auth.pool, auth.as_cap, MEDIA_RING_VA,
-        nomad::session::peer_progress(fs_door, CapKind::Ref),
-    ).ok()?;
-    if register(&mut session, auth, fs_door, door_mint, bdf, server, handler).is_some() {
-        Some(session)
-    } else {
-        session.disconnect(auth.as_cap, CapKind::Ref);
-        None
+/// Registers the disk with SRV.FS; the session must live as long as the
+/// driver.
+fn announce(lane: &Lane, bdf: usize, server: &mut ServerLoop, handler: &mut impl Handler) -> Option<ClientSession> {
+    let mut session = lane.connect()?;
+    let medium = Medium {
+        id: fs::FS_VIRTIO_MEDIA_PREFIX | bdf as u64,
+        name: &alloc::format!("vd{bdf:04x}"),
+        flags: fs::FS_MEDIA_WHOLE,
+        badge: 0,
+    };
+    match lane.arrive(&mut session, &medium, server, handler) {
+        Some(mounted) => {
+            nomad::log::log(if mounted { b"disk: medium mounted" } else { b"disk: medium registered" });
+            Some(session)
+        }
+        None => {
+            lane.disconnect(session);
+            None
+        }
     }
-}
-
-fn register(
-    session: &mut ClientSession,
-    auth: &DeviceAuthority,
-    fs_door: CapHandle,
-    door_mint: CapHandle,
-    bdf: usize,
-    server: &mut ServerLoop,
-    handler: &mut impl Handler,
-) -> Option<()> {
-    let frame = CapHandle(nomad::mem::mem_alloc_kind(auth.pool, CapKind::Ref, 0).ok()?);
-    let result = (|| {
-        nomad::mem::mem_map(
-            frame, CapKind::Owned, auth.as_cap, CapKind::Ref, MEDIA_NAME_VA,
-            Rights::READ.union(Rights::WRITE),
-        ).ok()?;
-        let name = alloc::format!("vd{bdf:04x}\0");
-        // SAFETY: the mapped frame belongs to this task and the name fits it.
-        unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), MEDIA_NAME_VA as *mut u8, name.len()) };
-        nomad::mem::mem_unmap_kind(auth.as_cap, CapKind::Ref, MEDIA_NAME_VA, 4096).ok()?;
-        let endpoint = CapHandle(nomad::cap::cap_mint(
-            door_mint, CapKind::Ref, Rights::WRITE.union(Rights::TRANSFER), 0,
-        ).ok()?);
-        let Some(label) = nomad::cap::cap_mint(
-            frame, CapKind::Owned, Rights::READ.union(Rights::MAP).union(Rights::TRANSFER), 0,
-        ).ok() else {
-            let _ = nomad::cap::cap_destroy(endpoint);
-            return None;
-        };
-        let label = CapHandle(label);
-        let id = fs::FS_VIRTIO_MEDIA_PREFIX | bdf as u64;
-        let void = CapHandle(fs::VOID_CAP as usize);
-        let caps = [endpoint, label, void, void];
-        let mut msg = MsgRegs::invocation(0, [fs::FS_OP_MEDIA_ARRIVE, id, id, 0], caps.map(|cap| cap.0 as u64));
-        let mut peer = nomad::session::peer_progress(fs_door, CapKind::Ref);
-        let response = session.call_with_progress(&mut msg, &caps, &mut [void; 4], || {
-            // The FS connects to GIO and probes the medium before replying.
-            server.poll_once(handler).map_err(|_| SessionError::Closed)?;
-            peer()
-        });
-        if response.is_err() {
-            let _ = nomad::cap::cap_destroy(endpoint);
-            let _ = nomad::cap::cap_destroy(label);
-            return None;
-        }
-        if msg.r[1] != id || msg.r[2] != fs::FS_OK || msg.r[3] != id {
-            return None;
-        }
-        if msg.r[4] == fs::FS_OK {
-            nomad::log::log(b"disk: medium mounted");
-        } else {
-            nomad::log::log(b"disk: medium registered");
-        }
-        Some(())
-    })();
-    let _ = nomad::cap::cap_destroy_owned(frame);
-    result
 }
 
 #[unsafe(no_mangle)]
@@ -306,13 +247,13 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let mut server = ServerLoop::bind_conveyed(auth.doorbell, auth.as_cap)
         .unwrap_or_else(|error| exit(loop_exit(error)));
     let mut handler = DiskHandler::new(&mut volume, &mut resolver);
-    let media = announce(&auth, bdf, &mut server, &mut handler);
+    let media = auth.media.as_ref().and_then(|lane| announce(lane, bdf, &mut server, &mut handler));
     if media.is_none() && auth.media.is_some() {
         nomad::log::log(b"disk: media registration failed");
     }
     let code = loop_exit(server.run(&mut handler));
-    if let Some(session) = media {
-        session.disconnect(auth.as_cap, CapKind::Ref);
+    if let Some((lane, session)) = auth.media.as_ref().zip(media) {
+        lane.disconnect(session);
     }
     nomad::log::log(b"disk: run returned an error");
     exit(code);

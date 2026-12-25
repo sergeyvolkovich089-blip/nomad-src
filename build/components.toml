@@ -12,6 +12,7 @@ smoke-auth = "srv-auth"
 drv-nic = "drv-net"
 drv-rng = "drv-net"
 drv-virtio-gpu = "drv-gpu"
+drv-ahci-ro = "drv-ahci"
 
 # PCI drivers SRV.Dev spawns: /system/drv/<name>.elf, the manifest is
 # the file's signed `nomad.driver` fork.
@@ -24,6 +25,7 @@ usb = { bin = "drv-usb", manifest = "drivers/usb/usb.drv" }
 gpu = { bin = "drv-virtio-gpu", manifest = "drivers/gpu/gpu.drv" }
 disk = { bin = "ioserver-disk", manifest = "servers/disk/disk.drv" }
 ahci = { bin = "drv-ahci", manifest = "drivers/ahci/ahci.drv" }
+ahci-ro = { bin = "drv-ahci-ro", manifest = "drivers/ahci/ahci-ro.drv" }
 
 # How a C source is compiled. The same source in two flavors is two objects.
 [flavor.smoke]

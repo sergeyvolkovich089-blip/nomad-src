@@ -1,33 +1,18 @@
-//! The two seams `ahci-driver` injects, Mimoza's answers.
+//! A DMA slab: page-sized slots over one range of frames, the `dma-api`
+//! answer for a driver crate that allocates per request.
 //!
-//! [`SlabSys`] is the kernel funnel shaped for the slab (the real
-//! wrapper rides the kit's birthright caps; the host tests ride the
-//! fake). [`DmaSlab`] is the `dma_api::DmaOp` answer — the pool's
-//! frames drawn once, recycled as page-sized slots across the CPU
-//! window (`SYS_MAP`) and the device's translations (`SYS_DMA_MAP`).
-//! [`BarOp`] is the `mmio_api::MmioOp` answer — the BAR frames'
-//! answer book, `ioremap` a lookup, `iounmap` nothing (a register
-//! file outlives every borrow the crate takes of it).
-//!
-//! ## Why a slab, not a pool draw per request
-//!
-//! Mimoza frames never return to their pool — the KeyKOS space-bank
-//! rule, refund only at task destroy. The `ahci-driver` core's data
-//! buffers (a `CpuDmaBuffer` per request, dropped through
-//! `CompletedDma`) would burn the manifest's `dma pages=` in the
-//! first dozen commands. The slab draws the pool's pages **once**,
-//! then recycles slots in its own books: the kernel's DMA surface
-//! stays bounded and launch-time, the churn stays ours.
+//! Frames do not return to their pool before the task ends, so the slab
+//! draws its range once, maps it for the CPU and for the device, and
+//! recycles slots in its own books. [`SlabSys`] is the kernel's side of
+//! it, with a fake in the tests.
 
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use dma_api::{DmaAddr, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle};
-use mmio_api::{MapError, MmioAddr, MmioRaw};
 
 /// The sync door's direction bits (the old kernel's own words —
 /// restated locally, the userspace's stable vocabulary: 1 = the
@@ -203,8 +188,7 @@ pub struct DmaSlab<S: SlabSys> {
 }
 
 // SAFETY: the driver is single-threaded (the books' own CAS discipline
-// is the atomic `free` word; the bounce ledger is reached only under
-// the mount's one-thread promise — the same shape `SlabMount` pins).
+// is the atomic `free` word; the bounce ledger has one thread).
 unsafe impl<S: SlabSys> Sync for DmaSlab<S> {}
 unsafe impl<S: SlabSys> Send for DmaSlab<S> {}
 
@@ -469,186 +453,6 @@ impl<S: SlabSys + 'static> dma_api::DmaOp for DmaSlab<S> {
 }
 
 // ---------------------------------------------------------------------------
-// The static mounts
-// ---------------------------------------------------------------------------
-
-/// The static mount for the slab: `dma-api` needs a `&'static dyn
-/// DmaOp`, the composition needs runtime construction. Written once
-/// at bring-up, read forever after — the single-threaded driver's
-/// lock-free contract.
-pub struct SlabMount<S: SlabSys>(UnsafeCell<MaybeUninit<DmaSlab<S>>>);
-
-// SAFETY: the slab is written once (`mount`, before any crate call)
-// and read-only after; the driver task is single-threaded.
-unsafe impl<S: SlabSys> Sync for SlabMount<S> {}
-unsafe impl<S: SlabSys> Send for SlabMount<S> {}
-
-impl<S: SlabSys> SlabMount<S> {
-    pub const fn unmounted() -> Self {
-        Self(UnsafeCell::new(MaybeUninit::uninit()))
-    }
-
-    /// Mounts the slab.
-    ///
-    /// # Safety
-    ///
-    /// Once, before any `DmaOp` call reaches this mount.
-    pub unsafe fn mount(&self, slab: DmaSlab<S>) {
-        // SAFETY: the mount's contract — one write, no readers yet.
-        unsafe { (*self.0.get()).write(slab) };
-    }
-
-    fn slab(&self) -> &DmaSlab<S> {
-        // SAFETY: mounted before use (the mount's contract).
-        unsafe { (*self.0.get()).assume_init_ref() }
-    }
-}
-
-impl<S: SlabSys + 'static> dma_api::DmaOp for SlabMount<S> {
-    fn page_size(&self) -> usize {
-        self.slab().page_size()
-    }
-
-    unsafe fn alloc_contiguous(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        // SAFETY: forwarded to the mounted slab's own contract.
-        unsafe { self.slab().alloc_contiguous(constraints, layout) }
-    }
-
-    unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
-        // SAFETY: forwarded to the mounted slab's own contract.
-        unsafe { self.slab().dealloc_contiguous(handle) }
-    }
-
-    unsafe fn alloc_coherent(
-        &self,
-        constraints: DmaConstraints,
-        layout: Layout,
-    ) -> Option<DmaAllocHandle> {
-        // SAFETY: forwarded to the mounted slab's own contract.
-        unsafe { self.slab().alloc_coherent(constraints, layout) }
-    }
-
-    unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-        // SAFETY: forwarded to the mounted slab's own contract.
-        unsafe { self.slab().dealloc_coherent(handle) }
-    }
-
-    unsafe fn map_streaming(
-        &self,
-        constraints: DmaConstraints,
-        addr: NonNull<u8>,
-        size: NonZeroUsize,
-        direction: DmaDirection,
-    ) -> Result<DmaMapHandle, DmaError> {
-        // SAFETY: forwarded to the mounted slab's own contract.
-        unsafe { self.slab().map_streaming(constraints, addr, size, direction) }
-    }
-
-    unsafe fn unmap_streaming(&self, handle: DmaMapHandle) {
-        // SAFETY: forwarded to the mounted slab's own contract.
-        unsafe { self.slab().unmap_streaming(handle) }
-    }
-
-    fn flush(&self, addr: NonNull<u8>, size: usize) {
-        self.slab().flush(addr, size);
-    }
-
-    fn invalidate(&self, addr: NonNull<u8>, size: usize) {
-        self.slab().invalidate(addr, size);
-    }
-
-    fn flush_invalidate(&self, addr: NonNull<u8>, size: usize) {
-        self.slab().flush_invalidate(addr, size);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The MMIO answer book
-// ---------------------------------------------------------------------------
-
-/// The BAR answer book's capacity: an AHCI card's register file is
-/// BAR5; the config slice is separate authority — 4 is generous.
-const MAX_BAR_WINDOWS: usize = 4;
-
-struct BarWindow {
-    /// The BAR's physical base (the frame grant's base).
-    base: u64,
-    /// The window's length in bytes.
-    len: u64,
-    /// The mapped window VA (the mapper's bump).
-    virt: u64,
-}
-
-/// The `mmio_api::MmioOp` answer: the BAR frames the kit discovered,
-/// mapped by libdrv's mapper into the window space. `ioremap` finds
-/// the covering entry and hands back the crate's raw window;
-/// `iounmap` is nothing — a register file outlives every borrow the
-/// crate takes of it. Windows are added once at bring-up, before the
-/// first `ioremap` can reach them.
-pub struct BarOp {
-    windows: UnsafeCell<[Option<BarWindow>; MAX_BAR_WINDOWS]>,
-}
-
-// SAFETY: the book is written once (bring-up, before the crate's
-// first ioremap) and read-only after; the driver task is
-// single-threaded.
-unsafe impl Sync for BarOp {}
-
-impl BarOp {
-    pub const fn new() -> Self {
-        Self {
-            windows: UnsafeCell::new([const { None }; MAX_BAR_WINDOWS]),
-        }
-    }
-
-    /// Records a mapped window.
-    ///
-    /// # Safety
-    ///
-    /// `[base, base+len)` must be mapped at `virt` for the driver's
-    /// lifetime before any crate call can `ioremap` into it; called
-    /// once per window, before the first `ioremap`.
-    pub unsafe fn add(&self, base: u64, len: u64, virt: u64) -> bool {
-        // SAFETY: the one-writer contract.
-        let windows = unsafe { &mut *self.windows.get() };
-        let Some(slot) = windows.iter_mut().find(|w| w.is_none()) else {
-            return false;
-        };
-        *slot = Some(BarWindow { base, len, virt });
-        true
-    }
-}
-
-impl mmio_api::MmioOp for BarOp {
-    fn ioremap(&self, addr: MmioAddr, size: usize) -> Result<MmioRaw, MapError> {
-        let (a, s) = (addr.as_usize() as u64, size as u64);
-        let windows = unsafe { &*self.windows.get() }; // SAFETY: read-only after bring-up
-        for w in windows.iter().flatten() {
-            let end = w.base + w.len;
-            if a >= w.base && a + s <= end {
-                let virt = w.virt + (a - w.base);
-                // SAFETY: the window's SYS_MAP mapping covers
-                // `[a, a+s)` for the driver's lifetime.
-                return Ok(unsafe {
-                    MmioRaw::new(addr, NonNull::new_unchecked(virt as *mut u8), size)
-                });
-            }
-        }
-        Err(MapError::Invalid)
-    }
-
-    fn iounmap(&self, _mmio: &MmioRaw) {
-        // The windows live for the driver's lifetime — unmapping a
-        // register file the crate still borrows would be the bug;
-        // there is nothing to return.
-    }
-}
-
-// ---------------------------------------------------------------------------
 // The host tests
 // ---------------------------------------------------------------------------
 
@@ -659,7 +463,6 @@ mod tests {
 
     use super::*;
     use dma_api::DmaOp;
-    use mmio_api::MmioOp;
 
     struct Grid {
         pool_allocs: Vec<u64>, // the orders asked
@@ -955,64 +758,5 @@ mod tests {
         let foreign = NonNull::new(&mut local as *mut u8).unwrap();
         slab.flush(foreign, 64);
         assert_eq!(slab.sys.grid().syncs.len(), 3);
-    }
-
-    #[test]
-    fn the_mount_delegates_every_method() {
-        let (window, off, arena) = aligned_window(2);
-        let mount = SlabMount::unmounted();
-        let sys = FakeSlabSys::new(2);
-        let slab = DmaSlab::new(sys, 2, DMA_ARENA, window).expect("2 pages draw");
-        // SAFETY: the test's own single write, before any read.
-        unsafe { mount.mount(slab) };
-
-        let h = unsafe {
-            SlabMount::alloc_contiguous(&mount, DmaConstraints::new(u64::MAX), layout(4096, 1))
-                .expect("the mount reaches the slab")
-        };
-        assert_eq!(h.as_ptr().as_ptr() as u64, window);
-        unsafe { SlabMount::dealloc_contiguous(&mount, h) };
-        assert_eq!(arena[off], 0, "nothing crashed along the way");
-    }
-
-    #[test]
-    fn barop_looks_up_the_covering_window() {
-        let mut backing = vec![0u8; 4096];
-        let virt = backing.as_mut_ptr() as u64;
-        let op = BarOp::new();
-        // SAFETY: the vec backs the window for the test's lifetime.
-        assert!(unsafe { op.add(0xF000_1000, 4096, virt) });
-
-        // The whole aperture.
-        let raw = op
-            .ioremap(MmioAddr::from(0xF000_1000u64), 4096)
-            .expect("the window covers itself");
-        assert_eq!(raw.as_ptr() as u64, virt);
-        // A sub-page span: the offset rides along.
-        let raw = op
-            .ioremap(MmioAddr::from(0xF000_1800u64), 16)
-            .expect("inside");
-        assert_eq!(raw.as_ptr() as u64, virt + 0x800);
-        // The raw window really reads the backing.
-        op.ioremap(MmioAddr::from(0xF000_1000u64), 4)
-            .expect("four bytes in")
-            .write::<u32>(0, 0xA5A5_5A5Au32);
-        assert_eq!(&backing[0..4], &0xA5A5_5A5Au32.to_le_bytes());
-        // Outside / oversized: the book refuses.
-        assert!(matches!(
-            op.ioremap(MmioAddr::from(0xF000_0000u64), 16),
-            Err(MapError::Invalid)
-        ));
-        assert!(matches!(
-            op.ioremap(MmioAddr::from(0xF000_1000u64), 8192),
-            Err(MapError::Invalid)
-        ));
-        // A second window, a full book: the add refuses.
-        let op2 = BarOp::new();
-        for _ in 0..MAX_BAR_WINDOWS {
-            // SAFETY: the book-filling contract.
-            unsafe { op2.add(0x1000, 4096, virt) };
-        }
-        assert!(!unsafe { op2.add(0x2000, 4096, virt) }, "the book is full");
     }
 }

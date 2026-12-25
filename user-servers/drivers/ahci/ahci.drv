@@ -1,22 +1,16 @@
 <?xml version="1.0"?>
-<!-- The AHCI SATA host controller (srv/drv-ahci).
-     The matches: SATA AHCI by the class triple (0106_01);
-     the vendor-exact rules land when a card's
-     quirks demand one. The driver polls the HBA status, so the
-     manifest does not depend on a board-specific interrupt route.
-     The DMA engine is 64-bit capable on every machine we boot (the
-     PRDT's addresses follow the controller's CAP.SAM/64A — the
-     driver's bring-up re-checks the crate's dma_mask). -->
-<!-- The serving class: "block" — the role this driver's service
-     contract speaks (GIO-volume); a CLAIM_CLASS(block) finds this
-     driver without ever knowing the slot. -->
+<!-- SATA disks behind an AHCI controller, matched by the PCI class. The
+     driver polls, so no interrupt is asked for. -->
+<!-- class="block": the disks speak GIO-volume, to SRV.FS alone. The media
+     grant starts the driver by itself and gives it the way there. -->
 <driver class="block" name="ahci" exec="ahci.elf" rank="100">
   <match bus="pci" class="010601"/>
+  <!-- 32 pages in one run for the controller, then the session with SRV.FS. -->
   <dma pages="64" bits="64"/>
-  <!-- The abort program (SRV.Dev runs it when the driver dies or is
-       released, through its own BAR-frame authority): GHC (BAR 5) with
-       IE=0 masks the interrupts; the bus master bit, cleared before,
-       has stopped the DMA. AE stays on: the next driver reads CAP before
-       it switches AHCI mode on itself. -->
+  <memory pages="128"/>
+  <!-- GHC: interrupts off. The bus master bit, cleared before, has stopped
+       the DMA. AE stays on: the next driver reads CAP before it switches
+       AHCI mode on itself. -->
   <quiesce bar="5" offset="4" size="4" value="80000000"/>
+  <grant service="media"/>
 </driver>

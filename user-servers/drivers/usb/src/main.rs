@@ -608,8 +608,8 @@ impl Handler for Driver {
     }
 }
 
-fn media_notice(fs: &mut ClientSession, op: u64, id: u64, caps: [u64; 4]) {
-    let msg = MsgRegs::invocation(0, [op, id, id, 0], caps);
+fn media_notice(fs: &mut ClientSession, op: u64, id: u64, flags: u64, caps: [u64; 4]) {
+    let msg = MsgRegs::invocation(0, [op, id, id, flags], caps);
     fs.send(&msg, &caps.map(|cap| CapHandle(cap as usize)))
         .unwrap_or_else(|_| fail("media notification"));
 }
@@ -646,7 +646,7 @@ impl Media {
         let endpoint = checked(cap_mint(self.door, CapKind::Owned,
             Rights::WRITE.union(Rights::TRANSFER), self.generation as usize), "mint GIO sender");
         let name = self.names.frame(slot);
-        media_notice(fs, fs::FS_OP_MEDIA_ARRIVE, self.generation,
+        media_notice(fs, fs::FS_OP_MEDIA_ARRIVE, self.generation, fs::FS_MEDIA_WHOLE,
             [endpoint as u64, name as u64, fs::VOID_CAP, fs::VOID_CAP]);
         log(format_args!("usb: medium {} announced (device {} LUN {}, {} blocks of {}{})",
             slot, lun.usb_id, lun.lun, volume.info().lba_count, volume.info().block_size,
@@ -656,7 +656,7 @@ impl Media {
 
     /// Withdraws a medium that left (or whose device left) from FS.
     fn withdraw(&mut self, fs: &mut ClientSession, medium: Medium) {
-        media_notice(fs, fs::FS_OP_MEDIA_REMOVE, medium.generation, [fs::VOID_CAP; 4]);
+        media_notice(fs, fs::FS_OP_MEDIA_REMOVE, medium.generation, 0, [fs::VOID_CAP; 4]);
         self.names.release(medium.slot);
         log(format_args!("usb: medium {} removed", medium.slot));
     }

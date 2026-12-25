@@ -43,6 +43,11 @@ pub const FS_FSCK_ALLOCATOR: u64 = 2;
 /// MediaRow.flags bits.
 pub const FS_ROW_MOUNTED: u64 = 1;
 pub const FS_ROW_READ_ONLY: u64 = 2;
+/// MEDIA_ARRIVE flags. MEDIA_WHOLE: all of the medium is the system's to
+/// write (a stick, a virtual machine's disk). Without it only the root
+/// volume's partition is, and it alone mounts by itself: the rest of a
+/// built-in disk belongs to other systems, and nothing of it changes.
+pub const FS_MEDIA_WHOLE: u64 = 1;
 /// FORMAT engines.
 pub const FS_FORMAT_HLFS: u64 = 0x5346_4c48; // tag("HLFS")
 pub const FS_FORMAT_FAT: u64 = 0x54_4146; // tag("FAT")
@@ -126,7 +131,8 @@ pub const FS_OP_MEDIA_EJECT: u64 = 184;
 /// Format one volume of a medium whose volumes are all unmounted, then
 /// mount it.
 pub const FS_OP_FORMAT: u64 = 186;
-/// Probe again and mount every unmounted volume.
+/// Probe again and mount every unmounted volume, without MEDIA_WHOLE
+/// read-only.
 pub const FS_OP_MEDIA_MOUNT: u64 = 188;
 /// Write a partition table (entries aligned to 1 MiB) over an
 /// unmounted medium and rescan it. A layout that does not fit fails
@@ -476,6 +482,9 @@ pub mod msg {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct MediaArriveRequest {
         pub tag: u64,
+        pub media_id: u64,
+        /// MEDIA_WHOLE or 0.
+        pub flags: u64,
         /// The provider's GIO connect endpoint; FS keeps it on success.
         /// A capability.
         pub gio: u64,
@@ -488,13 +497,13 @@ pub mod msg {
         pub const OPCODE: u64 = FS_OP_MEDIA_ARRIVE;
 
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
-            *data = [Self::OPCODE, self.tag, 0, 0];
+            *data = [Self::OPCODE, self.tag, self.media_id, self.flags];
             *caps = [self.gio, self.name, VOID_CAP, VOID_CAP];
         }
 
         /// `None` when the words carry another opcode.
         pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
-            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], gio: caps[0], name: caps[1] })
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], media_id: data[2], flags: data[3], gio: caps[0], name: caps[1] })
         }
     }
 
@@ -641,7 +650,8 @@ pub mod msg {
         }
     }
 
-    /// Probe again and mount every unmounted volume.
+    /// Probe again and mount every unmounted volume, without MEDIA_WHOLE
+    /// read-only.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct MediaMountRequest {
         pub tag: u64,

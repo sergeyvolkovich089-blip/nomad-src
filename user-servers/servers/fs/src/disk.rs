@@ -195,6 +195,12 @@ impl Slice {
         (len > 0 && end <= self.len).then(|| Self { start: self.start + start, len, haste: Arc::default(), ..self.clone() })
     }
 
+    /// The same window, open to writes: the one partition of a protected
+    /// medium the system owns ([`crate::media`]).
+    pub(crate) fn unprotected(self) -> Self {
+        Self { read_only: false, ..self }
+    }
+
     pub fn disk(&self) -> &SharedDisk {
         &self.disk
     }

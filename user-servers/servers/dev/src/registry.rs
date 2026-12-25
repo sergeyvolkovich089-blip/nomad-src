@@ -70,7 +70,7 @@ pub struct DeviceRecord {
     /// The function's live memory BARs (the boot decode; bridges and
     /// cap-less devices keep it empty — the spawn mints what it finds).
     pub bars: Vec<BarSpan>,
-    /// Driver records that declined this device at `probe()`
+    /// Drivers ([`DriverRecord::base`]) that declined this device at `probe()`
     /// (`DRV_EXIT_PROBE_DECLINED`): skipped by the matchers, so the
     /// next manifest by rank gets its turn and a declined driver is
     /// never respawned in a loop. Cleared by nothing — a re-walk that
@@ -85,6 +85,9 @@ pub struct DeviceRecord {
 #[derive(Clone, Debug)]
 pub struct DriverRecord {
     pub manifest: Manifest,
+    /// The record this manifest was installed as. A driver that runs on
+    /// several devices has a record for each, all with one `base`.
+    pub base: usize,
     /// The spawned task's id (`0` = not spawned — an installed
     /// manifest waiting for a device).
     pub task_id: u64,
@@ -99,8 +102,8 @@ pub struct DriverRecord {
 }
 
 impl DriverRecord {
-    fn installed(manifest: Manifest) -> Self {
-        Self { manifest, task_id: 0, proc_cap: 0, service_ep: 0, claims: 0 }
+    fn installed(manifest: Manifest, base: usize) -> Self {
+        Self { manifest, base, task_id: 0, proc_cap: 0, service_ep: 0, claims: 0 }
     }
 }
 
@@ -453,9 +456,16 @@ impl Registry {
         service_ep: u64,
     ) -> usize {
         let driver = if self.drivers[driver].task_id != 0 {
-            let manifest = self.drivers[driver].manifest.clone();
-            self.drivers.push(DriverRecord::installed(manifest));
-            self.drivers.len() - 1
+            // A record of the same driver whose device is gone serves again.
+            let DriverRecord { base, ref manifest, .. } = self.drivers[driver];
+            match self.drivers.iter().position(|d| d.base == base && d.task_id == 0) {
+                Some(free) => free,
+                None => {
+                    let record = DriverRecord::installed(manifest.clone(), base);
+                    self.drivers.push(record);
+                    self.drivers.len() - 1
+                }
+            }
         } else {
             driver
         };
@@ -509,8 +519,9 @@ impl Registry {
 
     /// Installs a parsed manifest as a driver record (its index).
     pub fn install(&mut self, manifest: Manifest) -> usize {
-        self.drivers.push(DriverRecord::installed(manifest));
-        self.drivers.len() - 1
+        let base = self.drivers.len();
+        self.drivers.push(DriverRecord::installed(manifest, base));
+        base
     }
 
     /// The device index of an ECAM id.
@@ -530,7 +541,7 @@ impl Registry {
         }
         let mut best: Option<(usize, u32)> = None;
         for (idx, rec) in self.drivers.iter().enumerate() {
-            if dev.declined.contains(&idx) {
+            if dev.declined.contains(&rec.base) {
                 continue;
             }
             if let Some(rank) = rec.manifest.effective_rank(&dev.info) {
@@ -553,7 +564,7 @@ impl Registry {
         }
         let mut best: Option<(usize, u32)> = None;
         for (idx, rec) in self.drivers.iter().enumerate() {
-            if rec.manifest.serving_class != class || dev.declined.contains(&idx) {
+            if rec.manifest.serving_class != class || dev.declined.contains(&rec.base) {
                 continue;
             }
             if let Some(rank) = rec.manifest.effective_rank(&dev.info) {
@@ -740,9 +751,10 @@ impl Registry {
         };
         let driver = self.devices[idx].driver;
         self.clear_driver_slot(driver);
+        let base = self.drivers.get(driver).map(|rec| rec.base);
         let dev = &mut self.devices[idx];
-        if driver != NO_DRIVER && !dev.declined.contains(&driver) {
-            dev.declined.push(driver);
+        if let Some(base) = base.filter(|base| !dev.declined.contains(base)) {
+            dev.declined.push(base);
         }
         dev.state = DevState::Present;
         dev.driver = NO_DRIVER;
@@ -1050,6 +1062,38 @@ mod tests {
         assert_eq!(best, by_class);
         assert_eq!(rank, 1 + crate::manifest::PENALTY_CLASS24);
         assert_ne!(best, exact);
+    }
+
+    /// Two controllers of one kind: the refusal of one must not touch the
+    /// other, whichever of them got the driver's first record.
+    #[test]
+    fn a_driver_that_declined_one_of_two_devices_is_not_asked_again() {
+        let ahci = |bus| FunctionInfo { bus, class_code: 0x0106_01, ..virtio_blk() };
+        for empty in 0..2 {
+            let mut r = Registry::from_enumeration(alloc::vec![ahci(1), ahci(2)], |_| Some(0x40), 3);
+            r.install(manifest(
+                "<driver class=\"block\" name=\"ahci\" exec=\"ahci.elf\"><match bus=\"pci\" class=\"010601\"/></driver>",
+            ));
+            for device in 0..2 {
+                let (driver, _) = r.best_match(device).unwrap();
+                r.mark_running(device, driver, 10 + device as u64, 0x50, 0x60);
+            }
+            let ids = [ahci(1).ecam_id(), ahci(2).ecam_id()];
+            assert_eq!(r.note_decline(ids[empty], 1), DeathOutcome::Declined);
+            assert_eq!(r.best_match(empty), None);
+            assert_eq!(r.best_match_of_class(empty, devabi::DEV_CLASS_BLOCK), None);
+            let other = 1 - empty;
+            assert_eq!(r.devices[other].state, DevState::Running);
+            assert_eq!(r.device_of_task(10 + other as u64), Some(ids[other]));
+            // Its restarts take the records there are.
+            for task in 20..30 {
+                assert_eq!(r.note_death_at(ids[other], task * Registry::FAILURE_WINDOW_NS * 2), DeathOutcome::Restartable);
+                let (driver, _) = r.best_match(other).unwrap();
+                r.mark_running(other, driver, task, 0x50, 0x60);
+                assert_eq!(r.device_of_task(task), Some(ids[other]));
+            }
+            assert_eq!(r.drivers.len(), 2);
+        }
     }
 
     #[test]
