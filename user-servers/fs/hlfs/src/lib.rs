@@ -35,6 +35,9 @@ pub mod format;
 pub mod allocator;
 pub mod fsck;
 pub mod index;
+pub mod kv;
+#[cfg(test)]
+mod kv_tests;
 pub mod legacy;
 #[cfg(test)]
 mod live_tests;
@@ -45,4 +48,7 @@ pub mod sip;
 pub mod table;
 pub mod pending;
 pub mod txn;
+pub mod versions;
+#[cfg(test)]
+mod versions_tests;
 pub mod volume;

@@ -406,7 +406,7 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> [u64; 
     assert_eq!(vol.log_damaged, None, "{when}: a cut is not damage");
     // What the log holds waits again, with its room, and is no news to the
     // volume's owner.
-    assert!(vol.promise_holds(), "{when}: no room for {:?}", vol.waiting_in_ring());
+    assert!(vol.promise_holds_after_a_cut(), "{when}: no room for {:?}", vol.waiting_in_ring());
     assert_eq!((vol.unsynced(), vol.losses), (None, 0), "{when}");
     let logged = vol.waiting_in_ring().0 as u64;
     let got = read_tree(&mut vol).unwrap_or_else(|e| panic!("{when}: {e}"));
@@ -461,7 +461,7 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> [u64; 
     let mut second = Volume::mount(Recorder::new(again.clone())).unwrap_or_else(|e| panic!("{when}: mount: {e}"));
     let tree = read_tree(&mut second).unwrap_or_else(|e| panic!("{when}: {e}"));
     assert!(trees.contains(&tree), "{when}: the second recovery differs\n {}\n {}", short(&got), short(&tree));
-    assert!(second.promise_holds(), "{when}: no room for {:?}", second.waiting_in_ring());
+    assert!(second.promise_holds_after_a_cut(), "{when}: no room for {:?}", second.waiting_in_ring());
     sound(&again, &when);
     second.create("/after-two", &[8; 5000]).unwrap_or_else(|e| panic!("{when}: create: {e}"));
     second.commit().unwrap_or_else(|e| panic!("{when}: commit: {e}"));
@@ -618,7 +618,7 @@ fn a_cut_in_the_middle_of_a_long_change() {
     seeds(8, |seed| {
         let mut rng = Rng(seed * 7919);
         let (mut run, _) = Run::new(seed, 64, 0);
-        run.vol.map_limits = MapLimits { head: 4, leaf: 4 + seed as usize % 5, inner: 4 };
+        run.vol.map_limits = MapLimits { head: 4, leaf: 4 + seed as usize % 5, inner: 4, ..Default::default() };
         for (path, pages) in [("/a", 900), ("/b", 500), ("/c", 300)] {
             let mut data = vec![seed as u8; pages * BLK];
             let oid = run.vol.create(path, &data).unwrap();

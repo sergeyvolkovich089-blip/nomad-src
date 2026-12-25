@@ -375,7 +375,7 @@ fn a_file_with_a_short_cluster_inside_is_read_and_removed() {
 #[test]
 fn a_shrinking_map_gives_its_nodes_back() {
     let mut vol = blank();
-    vol.map_limits = crate::extents::MapLimits { head: 8, leaf: 16, inner: 8 };
+    vol.map_limits = crate::extents::MapLimits { head: 8, leaf: 16, inner: 8, ..Default::default() };
     let oid = vol.create("/f", &alloc::vec![1; 1200 * BLK]).unwrap();
     for page in (0..1200).step_by(2) {
         vol.write(oid, page * BLK as u64, &[2; BLK]).unwrap();
@@ -412,7 +412,7 @@ fn a_shrinking_map_gives_its_nodes_back() {
 #[test]
 fn a_file_with_a_damaged_map_is_removed_by_name() {
     let mut vol = blank();
-    vol.map_limits = crate::extents::MapLimits { head: 4, leaf: 8, inner: 8 };
+    vol.map_limits = crate::extents::MapLimits { head: 4, leaf: 8, inner: 8, ..Default::default() };
     let oid = vol.create("/f", &alloc::vec![1; 200 * BLK]).unwrap();
     for page in (0..200).step_by(2) {
         vol.write(oid, page * BLK as u64, &[2; BLK]).unwrap();
@@ -424,7 +424,7 @@ fn a_file_with_a_damaged_map_is_removed_by_name() {
         vol.extents_in(&map, 0, map.pages).unwrap().nodes
     };
     let mut dev = vol.into_device();
-    dev.inner.flip_bit(*nodes.last().unwrap() as usize * BLK + 100, 1);
+    dev.inner.flip_bit(nodes.last().unwrap().0 as usize * BLK + 100, 1);
     let mut vol = Volume::mount(dev).unwrap();
     assert_eq!(vol.read_to_vec(oid, 0, 10).unwrap(), [2; 10]);
     assert!(vol.read_to_vec(oid, 199 * BLK as u64, 10).is_err());
@@ -593,7 +593,7 @@ fn a_page_of_a_scattered_group_is_where_both_say() {
 fn a_map_damaged_while_a_write_waits_is_told_once() {
     for (closed, by_barrier) in [(false, false), (false, true), (true, true)] {
         let mut vol = blank();
-        vol.map_limits = crate::extents::MapLimits { head: 4, leaf: 8, inner: 8 };
+        vol.map_limits = crate::extents::MapLimits { head: 4, leaf: 8, inner: 8, ..Default::default() };
         let oid = vol.create("/f", &alloc::vec![1; 200 * BLK]).unwrap();
         for page in (0..200).step_by(2) {
             vol.write(oid, page * BLK as u64, &[2; BLK]).unwrap();
@@ -608,7 +608,7 @@ fn a_map_damaged_while_a_write_waits_is_told_once() {
             vol.extents_in(&hr.map(), 100, 101).unwrap().nodes
         };
         assert_eq!(vol.pending.len(), 2);
-        vol.dev.inner.flip_bit(*nodes.last().unwrap() as usize * BLK + 100, 1);
+        vol.dev.inner.flip_bit(nodes.last().unwrap().0 as usize * BLK + 100, 1);
         if closed {
             vol.release(oid);
         }
@@ -862,7 +862,7 @@ fn closed_files_wait_together() {
 #[test]
 fn a_refused_flush_keeps_what_is_in_the_ring_and_what_is_not() {
     let mut vol = blank();
-    vol.map_limits = crate::extents::MapLimits { head: 4, leaf: 8, inner: 8 };
+    vol.map_limits = crate::extents::MapLimits { head: 4, leaf: 8, inner: 8, ..Default::default() };
     let oid = vol.create("/f", &alloc::vec![1; 200 * BLK]).unwrap();
     for page in (0..200).step_by(2) {
         vol.write(oid, page * BLK as u64, &[2; BLK]).unwrap();
@@ -888,7 +888,7 @@ fn a_refused_flush_keeps_what_is_in_the_ring_and_what_is_not() {
     // А порча карты — потеря: о ней сказано, и в кольце тех байт больше нет,
     // даже если карта снова читается.
     let hr = back.head_of(oid).unwrap();
-    let node = *back.extents_in(&hr.map(), 100, 101).unwrap().nodes.last().unwrap() as usize;
+    let node = back.extents_in(&hr.map(), 100, 101).unwrap().nodes.last().unwrap().0 as usize;
     back.dev.inner.flip_bit(node * BLK + 100, 1);
     assert!(matches!(back.settle(oid), Err(HlfsError::Corrupt(_))));
     back.dev.inner.flip_bit(node * BLK + 100, 1);
@@ -1011,16 +1011,19 @@ fn seeds(n: u64, odd: &'static [u64]) -> impl Iterator<Item = u64> {
 /// вместе не больше, чем до него. На этом стоит порядок фиксаций (НФТ-3).
 #[test]
 fn a_flush_takes_no_more_than_was_promised() {
-    let lanes: Vec<[f64; 4]> = std::thread::scope(|scope| {
-        let lanes: Vec<_> = (0..6u64).map(|lane| scope.spawn(move || promised(seeds(60, &[]).filter(move |seed| seed % 6 == lane)))).collect();
-        lanes.into_iter().map(|lane| lane.join().unwrap()).collect()
-    });
-    let nearest: [f64; 4] = core::array::from_fn(|i| lanes.iter().map(|l| l[i]).fold(0.0, f64::max));
-    std::println!("ушло от обещанного, самое большее: {nearest:.2?}");
-    assert!(nearest.iter().all(|&n| n > 0.3), "обещано с большим запасом: {nearest:.2?}");
+    for versioned in [false, true] {
+        let lanes: Vec<[f64; 4]> = std::thread::scope(|scope| {
+            let lane = |lane| move || promised(seeds(60, &[812]).filter(move |seed| seed % 6 == lane), versioned);
+            let lanes: Vec<_> = (0..6u64).map(|n| scope.spawn(lane(n))).collect();
+            lanes.into_iter().map(|lane| lane.join().unwrap()).collect()
+        });
+        let nearest: [f64; 4] = core::array::from_fn(|i| lanes.iter().map(|l| l[i]).fold(0.0, f64::max));
+        std::println!("версии: {versioned}; ушло от обещанного, самое большее: {nearest:.2?}");
+        assert!(nearest.iter().all(|&n| n > 0.3), "обещано с большим запасом: {nearest:.2?}");
+    }
 }
 
-fn promised(seeds: impl Iterator<Item = u64>) -> [f64; 4] {
+fn promised(seeds: impl Iterator<Item = u64>, versioned: bool) -> [f64; 4] {
     let mut nearest = [0f64; 4];
     for seed in seeds {
         let mut dev = MemDevice::new(16384);
@@ -1033,7 +1036,10 @@ fn promised(seeds: impl Iterator<Item = u64>) -> [f64; 4] {
         vol.set_tended(true);
         if seed % 5 > 0 {
             let leaf = 4 + seed as usize % 30;
-            vol.map_limits = crate::extents::MapLimits { head: 4 + seed as usize % (leaf - 3), leaf, inner: 4 };
+            vol.map_limits = crate::extents::MapLimits { head: 4 + seed as usize % (leaf - 3), leaf, inner: 4, ..Default::default() };
+        }
+        if versioned && seed % 7 > 0 {
+            vol.map_limits.dead = 1 + seed as usize % 6;
         }
         let mut x = seed * 0x9E37_79B9 | 1;
         let mut rnd = |n: u64| {
@@ -1051,7 +1057,12 @@ fn promised(seeds: impl Iterator<Item = u64>) -> [f64; 4] {
             vol.commit().unwrap();
         }
         let oids: Vec<u64> = (0..8).map(|i| vol.create(&format!("/{i}"), &alloc::vec![i as u8; rnd(500_000) as usize]).unwrap()).collect();
+        if versioned {
+            oids.iter().for_each(|&oid| vol.set_versioned(oid, true).unwrap());
+        }
         for round in 0..25 {
+            // Закрытый файл следующая запись сохранит.
+            oids.iter().filter(|_| versioned && rnd(3) == 0).for_each(|&oid| vol.release(oid));
             for _ in 0..1 + rnd(60) {
                 let oid = oids[rnd(8) as usize];
                 let size = vol.stat(oid).unwrap().size;

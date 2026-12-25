@@ -25,7 +25,7 @@ pub const MAGIC_HLJ1: u32 = magic(b"HLJ1"); // суперблок журнала
 pub const MAGIC_HLJD: u32 = magic(b"HLJD"); // дескриптор транзакции журнала 0.4
 pub const MAGIC_HLJC: u32 = magic(b"HLJC"); // коммит-блок транзакции журнала 0.4
 pub const MAGIC_HLX1: u32 = magic(b"HLX1"); // узел дерева экстентов (0.6, §4.3)
-pub const MAGIC_HLV1: u32 = magic(b"HLV1"); // узел версий (M3+)
+pub const MAGIC_HLK1: u32 = magic(b"HLK1"); // узел дерева истории (0.6, §4.6)
 pub const MAGIC_HLT1: u32 = magic(b"HLT1"); // узел таблицы объектов
 pub const MAGIC_HLA1: u32 = magic(b"HLA1"); // заголовок AG
 pub const MAGIC_HLAL: u32 = magic(b"HLAL"); // узел B+tree свободного места по LBA (M2, §4.8)
@@ -49,8 +49,17 @@ pub const KIND_REMOTE: u16 = 2; // HLC1
 pub const KIND_LINKS: u16 = 3; // HLC1
 pub const KIND_NODE_LEAF: u16 = 1;
 pub const KIND_NODE_INTERNAL: u16 = 2;
+/// Узел `HLX1` со списком того, что держат прежние версии (0.6, §4.6).
+pub const KIND_NODE_DEAD: u16 = 3;
 
 // ---- Флаги головы ----------------------------------------------------------
+
+/// Вид ключей дерева истории: версии файла (объект, номер).
+pub const KV_VERSION: u8 = b'V';
+/// Версию сохранили по просьбе.
+pub const VER_PINNED: u32 = 1 << 0;
+/// Версию удалили, а место ещё освобождается.
+pub const VER_DYING: u32 = 1 << 1;
 
 pub const HEAD_RESIDENT: u32 = 1 << 0;
 pub const HEAD_FRAGMENTED: u32 = 1 << 1;
@@ -73,6 +82,8 @@ pub const EXT_GROUPED: u32 = 1 << 5;
 /// Страницы экстента лежат не за заголовком группы: у записи другая
 /// раскладка, с двумя адресами (§4.3, 0.6).
 pub const EXT_APART: u32 = 1 << 6;
+/// Не страницы, а узел карты: только в списках прежних версий (0.6, §4.6).
+pub const EXT_NODE: u32 = 1 << 7;
 
 // ---- Флаги суперблока -------------------------------------------------------
 
@@ -87,6 +98,11 @@ pub const INCOMPAT_LOG: u32 = 1 << 5;
 /// Экстенты по страницам, `HLX1`, счётчики групп (0.6, §4.3, §4.8). Ставит
 /// первая запись.
 pub const INCOMPAT_PAGED: u32 = 1 << 6;
+/// На томе есть дерево истории, и файл может держать страницы прежних
+/// версий (0.6, §4.6). Ставит включение истории.
+pub const INCOMPAT_HISTORY: u32 = 1 << 7;
+/// Всё, что этот код понимает.
+pub const INCOMPAT_KNOWN: u32 = INCOMPAT_LOG | INCOMPAT_PAGED | INCOMPAT_HISTORY;
 /// Известные, но не реализованные incompat-флаги: том с ними не монтируется.
 pub const INCOMPAT_KNOWN_UNIMPL: u32 = INCOMPAT_COMPRESSION
     | INCOMPAT_DEDUP

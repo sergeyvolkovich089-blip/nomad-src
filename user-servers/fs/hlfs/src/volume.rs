@@ -86,6 +86,13 @@ impl HeadRef {
             HeadRef::Mini(m) => m.ver_cur,
         }
     }
+    /// Новейшая из версий, которые есть.
+    pub(crate) fn ver_last(&self) -> u32 {
+        match self {
+            HeadRef::Full(h) => h.ver_last,
+            HeadRef::Mini(_) => 0,
+        }
+    }
     /// Где лежат страницы файла.
     pub(crate) fn map(&self) -> Map<'_> {
         match self {
@@ -152,9 +159,18 @@ pub struct Volume<D: BlockDevice> {
     pub(crate) ring_short: bool,
     /// Файлы без имени, чьи блоки ещё не свободны ([`KIND_DYING`]).
     pub(crate) dying: Vec<u64>,
+    /// Файлы, которые правят, не закрывая: номер прошлой версии и время,
+    /// когда решали, нужна ли новая ([`crate::versions`]).
+    pub(crate) sessions: alloc::collections::BTreeMap<u64, (u32, u64)>,
+    /// Правок, перед которыми прежнее содержимое не сохранилось: история
+    /// испорчена.
+    pub unkept: u64,
     /// Записей в голове и узлах карты файла (меньше предела — для тестов).
     #[doc(hidden)]
     pub map_limits: MapLimits,
+    /// Байт в узле дерева истории (меньше — для тестов).
+    #[doc(hidden)]
+    pub kv_room: usize,
     /// Кеш разобранных голов (план №12), LRU по ёмкости
     /// [`HEAD_CACHE_MAX`]: запись таблицы, по которой голова загружена, и
     /// сама голова. Другая запись таблицы — другая голова; новый образ
@@ -233,7 +249,7 @@ impl<D: BlockDevice> Volume<D> {
     pub fn mount(mut dev: D) -> HlfsResult<Volume<D>> {
         let device_blocks = dev.nblocks();
         let (mut sb, best_at) = read_best_sb(&mut dev, device_blocks)?;
-        if sb.incompat & !(INCOMPAT_LOG | INCOMPAT_PAGED) != 0 {
+        if sb.incompat & !INCOMPAT_KNOWN != 0 {
             return Err(HlfsError::Unsupported(
                 "incompat-флаги (COMPRESSION/DEDUP/ENC/COPIES/PARITY — не реализованы)",
             ));
@@ -282,7 +298,7 @@ impl<D: BlockDevice> Volume<D> {
         // Правки после последнего checkpoint: зеркало индекса о них не
         // знает, что бы ни говорил суперблок.
         let replayed_changes = !replayed.log.cache.is_empty() || replayed.log.used() > 0;
-        let dying = objs.iter().filter(|e| e.kind == KIND_DYING as u8).map(|e| e.oid).collect();
+        let dying = objs.iter().filter(|e| e.kind == KIND_DYING as u8 || e.dropping).map(|e| e.oid).collect();
         let mut vol = Volume {
             dev,
             sb,
@@ -301,7 +317,10 @@ impl<D: BlockDevice> Volume<D> {
             tended: false,
             ring_short: false,
             dying,
+            sessions: Default::default(),
+            unkept: 0,
             map_limits: MapLimits::default(),
+            kv_room: crate::format::kv::KV_ROOM,
             heads: Vec::new(),
             groups: Groups::default(),
             dirs: DirMaps::default(),

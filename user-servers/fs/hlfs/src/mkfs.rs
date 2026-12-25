@@ -273,6 +273,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
         slot: 0,
         gen: 1,
         kind: KIND_DIR as u8,
+        dropping: false,
     });
     for (i, oid) in sys_oids.iter().enumerate() {
         entries.push(ObjEntry {
@@ -281,6 +282,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
             slot: i as u8,
             gen: 1,
             kind: KIND_FILE as u8,
+            dropping: false,
         });
     }
     // Зеркало индекса (OID 5): полная голова с сеяной сериализацией
@@ -291,6 +293,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
         slot: if index_resident { 0 } else { 3 },
         gen: 1,
         kind: KIND_FILE as u8,
+        dropping: false,
     });
     for p in &planned {
         entries.push(ObjEntry {
@@ -299,6 +302,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
             slot: 0,
             gen: 1,
             kind: KIND_FILE as u8,
+            dropping: false,
         });
     }
     entries.sort_by_key(|e| e.oid);

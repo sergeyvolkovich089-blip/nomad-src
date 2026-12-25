@@ -53,7 +53,7 @@ impl BlockDevice for Meter {
     }
     fn write_block(&mut self, lba: u64, buf: &[u8; BLK], fua: bool) -> HlfsResult<()> {
         let magic = u32::from_le_bytes(buf[..4].try_into().unwrap());
-        let meta = [MAGIC_HLFS, MAGIC_HLH1, MAGIC_HLP1, MAGIC_HLD1, MAGIC_HLT1, MAGIC_HLA1, MAGIC_HLAL, MAGIC_HLAS, MAGIC_HLAC, MAGIC_HLX1];
+        let meta = [MAGIC_HLFS, MAGIC_HLH1, MAGIC_HLP1, MAGIC_HLD1, MAGIC_HLT1, MAGIC_HLA1, MAGIC_HLAL, MAGIC_HLAS, MAGIC_HLAC, MAGIC_HLX1, MAGIC_HLK1];
         if self.journal.contains(&lba) {
             self.cost.ring += 1;
         } else if meta.contains(&magic) {
@@ -224,6 +224,34 @@ fn an_operation_costs_what_it_changes() {
             b.vol.sync().unwrap();
         });
         row("4 KiB at random, fsync", r, 4.0, 1.1);
+
+        // The same with the states before them kept.
+        let doc = b.file("doc", &[1; 6000]);
+        let save = |b: &mut Bench| for i in 0..n {
+            b.tick();
+            b.vol.truncate(doc, 0).unwrap();
+            b.vol.write(doc, 0, &[i as u8; 6000]).unwrap();
+            b.close(doc);
+        };
+        let r = b.measure(n, save);
+        row("save 6000 bytes in place", r, 3.7, 0.1);
+        b.vol.set_versioned(doc, true).unwrap();
+        // The old head stays where it is, and the new one is a block more.
+        let r = b.measure(n, save);
+        row("the same, each a version", r, 5.7, 0.1);
+        let held = b.vol.versions(doc).unwrap().len() as u64;
+        assert_eq!(held, n);
+        let r = b.measure(n, |b| (1..=n as u32).for_each(|no| b.vol.drop_version(doc, no).unwrap()));
+        row("drop such a version", r, 0.5, 0.1);
+        b.vol.set_versioned(big, true).unwrap();
+        b.close(big);
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            b.vol.write(big, x % (8 << 10) * 4096, &[i as u8; 4096]).unwrap();
+        });
+        row("4 KiB at random after a version", r, 4.0, 0.1);
+        b.vol.set_versioned(big, false).unwrap();
 
         let log = b.file("log", &[]);
         let r = b.measure(1024, |b| for i in 0..1024u64 {

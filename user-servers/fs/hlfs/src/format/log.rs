@@ -92,7 +92,7 @@ impl Record {
                 out.extend_from_slice(&e.oid.to_le_bytes());
                 out.extend_from_slice(&e.lba.to_le_bytes());
                 out.extend_from_slice(&e.gen.to_le_bytes());
-                out.extend_from_slice(&[e.kind, e.slot]);
+                out.extend_from_slice(&[e.kind_byte(), e.slot]);
             }
             Record::Gone(oid) => {
                 out.push(2);
@@ -132,7 +132,8 @@ impl Record {
         let u32_at = |at: usize| buf.get(at..at + 4).map(|b| get_u32(b, 0));
         Some(match *buf.first()? {
             1 => {
-                let e = ObjEntry { oid: u64_at(1)?, lba: u64_at(9)?, gen: u32_at(17)?, kind: *buf.get(21)?, slot: *buf.get(22)? };
+                let (kind, dropping) = ObjEntry::split_kind(*buf.get(21)?);
+                let e = ObjEntry { oid: u64_at(1)?, lba: u64_at(9)?, gen: u32_at(17)?, kind, dropping, slot: *buf.get(22)? };
                 (Record::Object(e), 23)
             }
             2 => (Record::Gone(u64_at(1)?), 9),
@@ -284,7 +285,7 @@ mod tests {
 
     #[test]
     fn records_of_any_length_come_back() {
-        let entry = ObjEntry { oid: 9, lba: 0x1234, slot: 3, gen: 5, kind: 1 };
+        let entry = ObjEntry { oid: 9, lba: 0x1234, slot: 3, gen: 5, kind: 1, dropping: true };
         for n in [0usize, 1, 170, 172, 400, 1000] {
             let mut want = Vec::new();
             for i in 0..n as u64 {

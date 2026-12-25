@@ -1,0 +1,471 @@
+//! Версии файла (§4.6, 0.6).
+//!
+//! Состояния файла идут по счёту; номер нынешнего — `ver_cur + 1`, и он
+//! записан в каждом экстенте и узле карты (`born`). Заморозка оставляет
+//! прежнюю голову на её месте — это и есть версия, — а таблица объектов
+//! показывает на новую, с той же картой. Поэтому прогон, которого нынешнее
+//! состояние лишилось, держит прежняя версия, если он записан не позже неё
+//! (`born <= ver_last`): он уходит в список `dead` этого состояния, а не в
+//! свободные. Удаление версии освобождает то, что держала она одна.
+
+use crate::block::BlockDevice;
+use crate::consts::*;
+use crate::err::{HlfsError, HlfsResult};
+use crate::format::dead::{Dead, DeadNode, DEAD_INLINE};
+use crate::format::extent::Extent;
+use crate::format::head::Head;
+use crate::format::kv::Key;
+use crate::format::objects::ObjEntry;
+use crate::format::version::VersionRec;
+use crate::volume::{HeadRef, Volume};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+/// Файл, который долго не закрывают, получает версию не чаще.
+pub const VERSION_EVERY_NS: u64 = 3600 * 1_000_000_000;
+
+/// Версия, какой её видит вызывающий.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    pub no: u32,
+    /// Когда её сменило следующее состояние (нс HLFS).
+    pub time: u64,
+    pub mtime: u64,
+    pub size: u64,
+    /// Сохранена по просьбе, а не сама.
+    pub pinned: bool,
+}
+
+fn key(oid: u64, no: u32) -> Key {
+    Key { kind: KV_VERSION, a: oid, seq: no.into() }
+}
+
+impl<D: BlockDevice> Volume<D> {
+    // ---- Что держат версии -------------------------------------------------------
+
+    /// Состояние `head` лишилось экстентов и узлов карты: своё — свободно,
+    /// а то, что есть и у версии, остаётся за ней.
+    pub(crate) fn retire(&mut self, head: &mut Head, gone: Vec<Extent>, nodes: Vec<(u64, u32)>) -> HlfsResult<()> {
+        let last = head.ver_last;
+        let (held, own): (Vec<Extent>, Vec<Extent>) = gone.into_iter().filter(|e| !e.is_hole()).partition(|e| e.born <= last);
+        self.lose(own)?;
+        let mut runs = Vec::new();
+        held.into_iter().for_each(|e| e.push(&mut runs));
+        let mut dead: Vec<Dead> = runs.into_iter().map(Dead::Pages).collect();
+        for (lba, born) in nodes {
+            match born <= last {
+                true => dead.push(Dead::Node { lba, born }),
+                false => self.drop_run(lba, 1),
+            }
+        }
+        self.note_dead(head, dead, None)?;
+        Ok(())
+    }
+
+    /// Дописать прогоны к списку состояния `head`. `spare` — блок, который
+    /// можно занять под узел; не понадобился — возвращается.
+    fn note_dead(&mut self, head: &mut Head, dead: Vec<Dead>, mut spare: Option<u64>) -> HlfsResult<Option<u64>> {
+        head.dead.extend(dead);
+        if head.dead.len() <= DEAD_INLINE {
+            return Ok(spare);
+        }
+        let cap = self.map_limits.dead;
+        let mut left = core::mem::take(&mut head.dead);
+        let mut top = self.top_node(head)?.filter(|n| n.list.len() < cap);
+        while !left.is_empty() {
+            let mut node = match (top.take(), spare) {
+                (Some(node), _) => node,
+                (None, Some(lba)) => {
+                    spare = None;
+                    DeadNode { self_lba: lba, oid: head.oid, next: head.dead_root, list: Vec::new() }
+                }
+                (None, None) => {
+                    let lba = self.take_run(head.self_lba, 1)?;
+                    DeadNode { self_lba: lba, oid: head.oid, next: head.dead_root, list: Vec::new() }
+                }
+            };
+            let n = left.len().min(cap - node.list.len());
+            node.list.extend(left.drain(..n));
+            head.dead_root = node.self_lba;
+            self.put_dead(&node);
+        }
+        Ok(spare)
+    }
+
+    /// Узел, в который можно дописать; нечитаемый — нет, но новый встанет
+    /// перед ним: испорченная история правке файла не помеха.
+    fn top_node(&mut self, head: &Head) -> HlfsResult<Option<DeadNode>> {
+        match self.dead_node(head.oid, head.dead_root) {
+            Err(HlfsError::Corrupt(_)) => Ok(None),
+            r => r,
+        }
+    }
+
+    fn dead_node(&mut self, oid: u64, lba: u64) -> HlfsResult<Option<DeadNode>> {
+        if lba == 0 {
+            return Ok(None);
+        }
+        if lba >= self.sb.vol_blocks {
+            return Err(HlfsError::Corrupt(alloc::format!("obj {oid}: список версии @{lba} вне тома")));
+        }
+        let mut buf = [0u8; BLK];
+        self.read_meta(lba, &mut buf)?;
+        DeadNode::parse(&buf, lba, oid, self.sb.vol_blocks).map(Some)
+    }
+
+    fn put_dead(&mut self, node: &DeadNode) {
+        let mut buf = Box::new([0u8; BLK]);
+        node.pack_into(&mut buf);
+        self.put_block(node.self_lba, buf);
+    }
+
+    /// Прогоны, которых больше никто не держит.
+    fn free_dead(&mut self, dead: Vec<Dead>) -> HlfsResult<()> {
+        let mut pages = Vec::with_capacity(dead.len());
+        for d in dead {
+            match d {
+                Dead::Pages(e) => pages.push(e),
+                Dead::Node { lba, .. } => self.drop_run(lba, 1),
+            }
+        }
+        self.lose(pages)
+    }
+
+    /// Голова, чьи экстенты уже на месте: правится только список и номера.
+    fn write_head(&mut self, head: &Head) {
+        let mut buf = Box::new([0u8; BLK]);
+        head.pack_into(&mut buf);
+        self.put_block(head.self_lba, buf);
+    }
+
+    // ---- Заморозка ---------------------------------------------------------------
+
+    /// Прежние состояния файла сохраняются при правке (`on`) или больше
+    /// нет; версии, которые уже есть, остаются. Первый такой файл заводит
+    /// на томе историю, а это — не в группе.
+    pub fn set_versioned(&mut self, oid: u64, on: bool) -> HlfsResult<()> {
+        self.guard_user_file(oid)?;
+        if on {
+            self.kv_create()?;
+        }
+        self.mutate(|v| {
+            let mut head = v.head_for_write(oid)?;
+            match on {
+                true => head.flags |= HEAD_VERSIONED,
+                false => head.flags &= !HEAD_VERSIONED,
+            }
+            v.put_head(&mut head)
+        })
+    }
+
+    /// Файл сейчас изменят. Если его прежнее содержимое пора сохранить, оно
+    /// становится версией: пора — когда файл после прошлой правки закрывали
+    /// или прошлой версии больше часа. Испорченная история файлу не помеха:
+    /// он меняется без версии.
+    pub(crate) fn keep_if_due(&mut self, oid: u64) -> HlfsResult<()> {
+        let oe = self.entry_of(oid)?;
+        let hr = self.load_head(&oe)?;
+        let HeadRef::Full(h) = &*hr else { return Ok(()) };
+        if h.flags & HEAD_VERSIONED == 0 || h.kind != KIND_FILE || !h.crooked.is_empty() {
+            return Ok(());
+        }
+        let now = self.wall_ns;
+        if self.sessions.get(&oid).is_some_and(|&(ver, time)| ver == h.ver_cur && now.saturating_sub(time) < VERSION_EVERY_NS) {
+            return Ok(());
+        }
+        let size = self.pending.get(&oid).map_or(h.size, |p| p.size);
+        let waits = self.pending.contains_key(&oid) || self.logged.contains(&oid);
+        let mut ver = h.ver_cur;
+        if size > 0 && (waits || h.gen != h.ver_gen) {
+            // Ждущее принадлежит состоянию, которое сохраняется.
+            if waits {
+                self.flush_noted(oid)?;
+            }
+            // Отказ внутри группы откатил бы её всю: порча — до правки.
+            let alone = !self.grouped;
+            let readable = match alone {
+                true => Ok(None),
+                false => self.kv_get(key(oid, ver.wrapping_add(1))),
+            };
+            match readable.and_then(|_| self.mutate(|v| v.freeze(oid, 0))) {
+                Ok(no) => ver = no,
+                Err(HlfsError::Corrupt(_)) if alone || self.grouped => self.unkept += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        self.sessions.insert(oid, (ver, now));
+        Ok(())
+    }
+
+    /// Нынешнее состояние — версия; возвращает её номер.
+    fn freeze(&mut self, oid: u64, flags: u32) -> HlfsResult<u32> {
+        let mut head = self.head_for_write(oid)?;
+        let no = head.ver_cur.checked_add(1).ok_or(HlfsError::Range)?;
+        let rec = VersionRec { time: self.wall_ns, mtime: head.mtime, size: head.size, lba: head.self_lba, gen: head.gen, flags };
+        self.kv_put(key(oid, no), &rec.pack())?;
+        head.self_lba = self.take_run(rec.lba, 1)?;
+        (head.ver_cur, head.ver_last, head.ver_gen) = (no, no, head.gen);
+        head.dead.clear();
+        head.dead_root = 0;
+        self.put_head(&mut head)?;
+        let oe = self.entry_of(oid)?;
+        self.set_object(oid, Some(ObjEntry { lba: head.self_lba, ..oe }));
+        Ok(no)
+    }
+
+    /// Сохранить нынешнее содержимое по просьбе. Не менялось с прошлой
+    /// версии — она и есть искомая.
+    pub fn keep(&mut self, oid: u64) -> HlfsResult<u32> {
+        self.guard_user_file(oid)?;
+        self.settle(oid)?;
+        self.kv_create()?;
+        self.mutate(|v| {
+            let head = v.head_for_write(oid)?;
+            if head.ver_last == 0 || head.gen != head.ver_gen {
+                return v.freeze(oid, VER_PINNED);
+            }
+            let mut rec = v.version_rec(oid, head.ver_last)?;
+            rec.flags |= VER_PINNED;
+            v.kv_put(key(oid, head.ver_last), &rec.pack())?;
+            Ok(head.ver_last)
+        })
+    }
+
+    // ---- Чтение ------------------------------------------------------------------
+
+    /// Записи о версиях файла, ранние первыми, — и о тех, что удаляются.
+    pub(crate) fn version_recs(&mut self, oid: u64) -> HlfsResult<Vec<(u32, VersionRec)>> {
+        self.kv_range(key(oid, 0), Some(key(oid + 1, 0)), usize::MAX)?
+            .into_iter()
+            .map(|(key, value)| Ok((u32::try_from(key.seq).map_err(|_| HlfsError::Range)?, VersionRec::parse(&value)?)))
+            .collect()
+    }
+
+    /// Версия, которую можно читать.
+    fn version_rec(&mut self, oid: u64, no: u32) -> HlfsResult<VersionRec> {
+        let value = self.kv_get(key(oid, no))?.ok_or(HlfsError::Noent)?;
+        Some(VersionRec::parse(&value)?).filter(|r| r.flags & VER_DYING == 0).ok_or(HlfsError::Noent)
+    }
+
+    /// Голова версии `no`.
+    pub(crate) fn version_head(&mut self, oid: u64, no: u32, rec: &VersionRec) -> HlfsResult<Head> {
+        let bad = || HlfsError::Corrupt(alloc::format!("obj {oid}: голова версии {no} @{} не её", rec.lba));
+        if rec.lba == 0 || rec.lba >= self.sb.vol_blocks {
+            return Err(bad());
+        }
+        let oe = ObjEntry { oid, lba: rec.lba, slot: 0, gen: rec.gen, kind: KIND_FILE as u8, dropping: false };
+        match &*self.load_head(&oe)? {
+            HeadRef::Full(h) if h.ver_cur + 1 == no && h.size == rec.size => Ok(h.clone()),
+            _ => Err(bad()),
+        }
+    }
+
+    /// Версии файла, ранние первыми.
+    pub fn versions(&mut self, oid: u64) -> HlfsResult<Vec<Version>> {
+        self.entry_of(oid)?;
+        let recs = self.version_recs(oid)?;
+        Ok(recs.into_iter().filter(|(_, r)| r.flags & VER_DYING == 0).map(|(no, r)| Version::new(no, &r)).collect())
+    }
+
+    pub fn stat_version(&mut self, oid: u64, no: u32) -> HlfsResult<Version> {
+        self.entry_of(oid)?;
+        Ok(Version::new(no, &self.version_rec(oid, no)?))
+    }
+
+    /// Байты версии; весь диапазон — внутри неё.
+    pub fn read_version(&mut self, oid: u64, no: u32, off: u64, out: &mut [u8]) -> HlfsResult<()> {
+        self.entry_of(oid)?;
+        let rec = self.version_rec(oid, no)?;
+        let head = self.version_head(oid, no, &rec)?;
+        if off.checked_add(out.len() as u64).is_none_or(|end| end > head.size) {
+            return Err(HlfsError::Range);
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.read_head(&head, off, out)
+    }
+
+    // ---- Удаление ----------------------------------------------------------------
+
+    /// Удалить версию. Её больше не видно сразу, а место освобождают шаги
+    /// [`Volume::bury`]; оборванные продолжит следующее монтирование.
+    pub fn drop_version(&mut self, oid: u64, no: u32) -> HlfsResult<()> {
+        self.condemn(oid, no)?;
+        self.dying.push(oid);
+        self.bury();
+        Ok(())
+    }
+
+    /// Пометить версию удалённой.
+    pub(crate) fn condemn(&mut self, oid: u64, no: u32) -> HlfsResult<()> {
+        self.mutate(|v| {
+            let mut head = v.head_for_write(oid)?;
+            let mut rec = v.version_rec(oid, no)?;
+            rec.flags |= VER_DYING;
+            v.kv_put(key(oid, no), &rec.pack())?;
+            if head.ver_last == no {
+                // Нынешнее содержимое теперь не сохранено ни в одной версии.
+                head.ver_gen = 0;
+                v.put_head(&mut head)?;
+            }
+            let oe = v.entry_of(oid)?;
+            v.set_object(oid, Some(ObjEntry { dropping: true, ..oe }));
+            Ok(())
+        })
+    }
+
+    /// Шаг удаления версий файла, самой ранней из удаляемых; `true` — таких
+    /// больше нет. Освобождает не больше `step` прогонов, а нового блока не
+    /// просит никогда: на полном томе удаляют, чтобы место появилось.
+    ///
+    /// Удаляется `v`, перед ней `u` (или никого), за ней `w` — версия или
+    /// нынешнее состояние. В списке `w` — то, что держит `v`: записанное
+    /// позже `u` — только она, остальное — и `u`. Собственный список `v` —
+    /// то, что держит `u`. Поэтому остаток первого копится во втором, и он
+    /// целиком достаётся `w`.
+    pub(crate) fn drop_part(&mut self, oe: &ObjEntry, step: usize) -> HlfsResult<bool> {
+        let oid = oe.oid;
+        let recs = self.version_recs(oid)?;
+        let Some(at) = recs.iter().position(|(_, r)| r.flags & VER_DYING != 0) else {
+            self.set_object(oid, Some(ObjEntry { dropping: false, ..oe.clone() }));
+            return Ok(true);
+        };
+        let (no, rec) = &recs[at];
+        let mut v = self.version_head(oid, *no, rec)?;
+        let mut w = match recs.get(at + 1) {
+            Some((next, rec)) => self.version_head(oid, *next, rec)?,
+            None => self.head_for_write(oid)?,
+        };
+        if w.ver_last != *no {
+            return Err(HlfsError::Corrupt(alloc::format!("obj {oid}: перед состоянием {} не версия {no}, а {}", w.ver_cur + 1, w.ver_last)));
+        }
+        let u = v.ver_last;
+        let only = |d: &Dead| d.born() > u;
+        if let Some(mut node) = self.dead_node(oid, w.dead_root)? {
+            let mut room = step;
+            let (free, rest): (Vec<Dead>, Vec<Dead>) = node.list.iter().copied().partition(|d| {
+                let now = only(d) && room > 0;
+                room -= usize::from(now);
+                now
+            });
+            self.free_dead(free)?;
+            node.list = rest;
+            if node.list.iter().any(only) {
+                self.put_dead(&node);
+                return Ok(false);
+            }
+            // Остаток — в узел `v`, а не помещается — узел целиком.
+            w.dead_root = node.next;
+            let top = self.top_node(&v)?.filter(|t| t.list.len() + node.list.len() <= self.map_limits.dead);
+            match top {
+                _ if node.list.is_empty() => self.drop_run(node.self_lba, 1),
+                Some(mut top) => {
+                    top.list.append(&mut node.list);
+                    self.put_dead(&top);
+                    self.drop_run(node.self_lba, 1);
+                }
+                None => {
+                    node.next = v.dead_root;
+                    v.dead_root = node.self_lba;
+                    self.put_dead(&node);
+                }
+            }
+            self.write_head(&v);
+            self.write_head(&w);
+            return Ok(false);
+        }
+        let (free, mut rest): (Vec<Dead>, Vec<Dead>) = core::mem::take(&mut w.dead).into_iter().partition(only);
+        self.free_dead(free)?;
+        rest.append(&mut v.dead);
+        w.dead_root = v.dead_root;
+        w.ver_last = v.ver_last;
+        // Узлу, если он нужен, — блок самой удалённой головы.
+        if let Some(lba) = self.note_dead(&mut w, rest, Some(v.self_lba))? {
+            self.drop_run(lba, 1);
+        }
+        self.write_head(&w);
+        self.kv_remove(key(oid, *no))?;
+        let more = recs[at + 1..].iter().any(|(_, r)| r.flags & VER_DYING != 0);
+        self.set_object(oid, Some(ObjEntry { dropping: more, ..self.entry_of(oid)? }));
+        Ok(!more)
+    }
+
+    /// Шаг удаления истории файла без имени; `true` — осталось только
+    /// нынешнее состояние. Каждый прогон — ровно в одном списке, и
+    /// разбираться, кто ещё его держит, незачем.
+    pub(crate) fn forget_part(&mut self, oe: &ObjEntry, step: usize) -> HlfsResult<bool> {
+        let hr = self.load_head(oe)?;
+        let HeadRef::Full(h) = &*hr else { return Ok(true) };
+        if h.ver_last == 0 {
+            return Ok(true);
+        }
+        let mut room = step;
+        for (at, value) in self.kv_range(key(oe.oid, 0), Some(key(oe.oid + 1, 0)), step)? {
+            let rec = VersionRec::parse(&value)?;
+            let mut head = self.version_head(oe.oid, at.seq as u32, &rec)?;
+            if !self.free_list(&mut head, &mut room)? {
+                self.write_head(&head);
+                return Ok(false);
+            }
+            self.drop_run(head.self_lba, 1);
+            self.kv_remove(at)?;
+        }
+        // Записей больше, чем прочли, — от `room` ничего не осталось: каждая
+        // берёт из него хоть единицу.
+        let mut head = h.clone();
+        let done = self.free_list(&mut head, &mut room)?;
+        if done {
+            (head.ver_last, head.ver_gen) = (0, 0);
+        }
+        self.write_head(&head);
+        Ok(done)
+    }
+
+    /// Освободить список состояния, не больше `room` прогонов (голова в
+    /// счёт тоже идёт); `true` — он пуст.
+    fn free_list(&mut self, head: &mut Head, room: &mut usize) -> HlfsResult<bool> {
+        while let Some(mut node) = self.dead_node(head.oid, head.dead_root)? {
+            let gone = node.list.split_off(node.list.len().saturating_sub(*room));
+            *room -= gone.len();
+            self.free_dead(gone)?;
+            if !node.list.is_empty() {
+                self.put_dead(&node);
+                return Ok(false);
+            }
+            head.dead_root = node.next;
+            self.drop_run(node.self_lba, 1);
+        }
+        let gone = head.dead.split_off(head.dead.len().saturating_sub(*room));
+        *room -= gone.len();
+        self.free_dead(gone)?;
+        if *room == 0 {
+            return Ok(false);
+        }
+        *room -= 1;
+        Ok(true)
+    }
+
+    /// Всё, что держит версия перед состоянием `head`, и блоки узлов этого
+    /// списка (`fsck`).
+    pub(crate) fn dead_of(&mut self, head: &Head) -> HlfsResult<(Vec<Dead>, Vec<u64>)> {
+        let (mut dead, mut blocks) = (head.dead.clone(), Vec::new());
+        let mut lba = head.dead_root;
+        while let Some(node) = self.dead_node(head.oid, lba)? {
+            if blocks.len() as u64 > self.sb.vol_blocks {
+                return Err(HlfsError::Corrupt(alloc::format!("obj {}: список версии @{lba} по кругу", head.oid)));
+            }
+            blocks.push(lba);
+            dead.extend(node.list);
+            lba = node.next;
+        }
+        dead.iter().try_for_each(|d| d.validate(self.sb.vol_blocks))?;
+        Ok((dead, blocks))
+    }
+}
+
+impl Version {
+    fn new(no: u32, rec: &VersionRec) -> Version {
+        Version { no, time: rec.time, mtime: rec.mtime, size: rec.size, pinned: rec.flags & VER_PINNED != 0 }
+    }
+}

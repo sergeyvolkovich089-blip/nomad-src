@@ -6,12 +6,16 @@
 
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
+use crate::format::dead::{Dead, DEAD_INLINE};
 use crate::format::extent::{Extent, EXT_LEN};
 use crate::format::{check_crc, check_zero, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, seal_crc};
 use crate::legacy::{self, OldExtent};
 use alloc::vec::Vec;
 
 // ---- Полная голова HLH1 -----------------------------------------------------
+
+/// Список `dead` в голове.
+const HEAD_DEAD: core::ops::Range<usize> = 176..176 + DEAD_INLINE * EXT_LEN;
 
 #[derive(Debug, Clone)]
 pub struct Head {
@@ -22,12 +26,23 @@ pub struct Head {
     pub self_lba: u64,
     pub size: u64,
     pub cap: u32,
+    /// Сколько версий у объекта было за всё время; это состояние —
+    /// следующее по счёту (§4.6).
     pub ver_cur: u32,
     pub mtime: u64,
     pub ctime: u64,
     pub type_id: u32,
     pub ext_tree: u64,
+    /// У корневого каталога — корень дерева истории тома (0.6, §4.6).
     pub vlog_root: u64,
+    /// Новейшая из версий, которые есть; 0 — ни одной (0.6).
+    pub ver_last: u32,
+    /// `gen`, при котором её создали: с тех пор не менялся — новой не надо.
+    pub ver_gen: u32,
+    /// Прогоны, которых у этого состояния нет, а версия перед ним держит:
+    /// последние — здесь, остальные — в цепочке ([`crate::format::dead`]).
+    pub dead: Vec<Dead>,
+    pub dead_root: u64,
     pub ident: [u8; 32],
     pub extents: Vec<Extent>,
     /// Экстенты кода до 14.12.2026 с коротким кластером в середине файла:
@@ -53,6 +68,10 @@ impl Head {
             type_id: 0,
             ext_tree: 0,
             vlog_root: 0,
+            ver_last: 0,
+            ver_gen: 0,
+            dead: Vec::new(),
+            dead_root: 0,
             ident: [0u8; 32],
             extents: Vec::new(),
             crooked: Vec::new(),
@@ -99,7 +118,12 @@ impl Head {
         put_u32(buf, 68, (self.extents.len() + self.crooked.len()) as u32);
         put_u64(buf, 72, self.ext_tree);
         put_u64(buf, 80, self.vlog_root);
+        put_u32(buf, 100, self.ver_last);
         buf[104..136].copy_from_slice(&self.ident);
+        put_u64(buf, 136, self.dead_root);
+        put_u32(buf, 148, self.ver_gen);
+        put_u16(buf, 152, self.dead.len() as u16);
+        self.dead.iter().zip(buf[HEAD_DEAD].chunks_exact_mut(EXT_LEN)).for_each(|(d, rec)| d.pack(rec));
         buf[256..256 + RESIDENT_MAX].copy_from_slice(&self.resident);
         if self.flags & HEAD_RESIDENT == 0 {
             let area = &mut buf[HEAD_AREA..];
@@ -144,8 +168,18 @@ impl Head {
                 "head @{at_lba}: oid {oid} != expected {expect_oid}"
             )));
         }
-        check_zero(&buf[88..104], "head rsv (ex key_ref)")?;
-        check_zero(&buf[136..256], "head reserve")?;
+        // 88 `line`, 96 `ver_base`, 144 `history`, 146 `history_limit`,
+        // 160 автор — этап В (§4.6): пока нули.
+        check_zero(&buf[88..100], "head rsv (line)")?;
+        check_zero(&buf[144..148], "head rsv (history)")?;
+        check_zero(&buf[154..HEAD_DEAD.start], "head rsv (author)")?;
+        let (ver_cur, ver_last, dead_root) = (get_u32(buf, 44), get_u32(buf, 100), get_u64(buf, 136));
+        let dead_n = usize::from(get_u16(buf, 152));
+        if dead_n > DEAD_INLINE || ver_last > ver_cur || (ver_last == 0 && (dead_n > 0 || dead_root != 0)) {
+            return Err(HlfsError::Corrupt(alloc::format!("head @{at_lba}: versions")));
+        }
+        let dead = buf[HEAD_DEAD].chunks_exact(EXT_LEN).take(dead_n).map(Dead::parse).collect::<HlfsResult<Vec<_>>>()?;
+        check_zero(&buf[HEAD_DEAD.start + dead_n * EXT_LEN..HEAD_AREA], "head reserve")?;
 
         let flags = get_u32(buf, 20);
         let unknown = flags
@@ -225,12 +259,16 @@ impl Head {
             self_lba,
             size,
             cap,
-            ver_cur: get_u32(buf, 44),
+            ver_cur,
             mtime: get_u64(buf, 48),
             ctime: get_u64(buf, 56),
             type_id: get_u32(buf, 64),
             ext_tree,
             vlog_root: get_u64(buf, 80),
+            ver_last,
+            ver_gen: get_u32(buf, 148),
+            dead,
+            dead_root,
             ident,
             extents,
             crooked,

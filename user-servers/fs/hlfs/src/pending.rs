@@ -35,6 +35,7 @@ use crate::block::BlockDevice;
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
 use crate::extents::{Map, MapLimits, Piece};
+use crate::format::dead::DEAD_INLINE;
 use crate::format::extent::{pages_of, Place};
 use crate::format::log::{poses, Record, BYTES_HDR};
 use crate::log::Open;
@@ -76,6 +77,11 @@ pub(crate) struct Owed {
     nodes: usize,
     /// Прежних экстентов, которые потеряют страницы.
     old: usize,
+    /// Файлов с версиями, их тронутых узлов и всего, что может остаться за
+    /// версиями ([`crate::versions`]).
+    kept: usize,
+    copied: usize,
+    held: usize,
 }
 
 impl Owed {
@@ -85,6 +91,9 @@ impl Owed {
         self.runs += o.runs;
         self.nodes += o.nodes;
         self.old += o.old;
+        self.kept += o.kept;
+        self.copied += o.copied;
+        self.held += o.held;
     }
 
     fn sub(&mut self, o: &Owed) {
@@ -93,6 +102,9 @@ impl Owed {
         self.runs -= o.runs;
         self.nodes -= o.nodes;
         self.old -= o.old;
+        self.kept -= o.kept;
+        self.copied -= o.copied;
+        self.held -= o.held;
     }
 
     /// Прогонов под данные: у почти полного тома они по странице, а
@@ -114,13 +126,24 @@ impl Owed {
         self.nodes + 2 * (2 * self.runs + self.pages).div_ceil(half) + 2 * self.files
     }
 
-    /// Образов в кольце, кроме деревьев AG и таблицы объектов.
+    /// Новых блоков ради версий: узел, который держит версия, не правится,
+    /// а переезжает, и сам остаётся в списке вместе со страницами. В голове
+    /// могли ждать ещё [`DEAD_INLINE`] прогонов.
+    pub(crate) fn apart(&self, limits: &MapLimits) -> usize {
+        match self.kept {
+            0 => 0,
+            kept => self.copied + (self.held + DEAD_INLINE * kept).div_ceil(limits.dead) + kept,
+        }
+    }
+
+    /// Образов в кольце, кроме деревьев AG и таблицы объектов; у файла с
+    /// версиями — и первый узел списка, который дополняется.
     pub(crate) fn images(&self, limits: &MapLimits) -> usize {
-        self.nodes + self.grown(limits) + self.files
+        self.nodes + self.grown(limits) + self.files + self.apart(limits) + self.kept
     }
 
     pub(crate) fn records(&self, limits: &MapLimits) -> usize {
-        self.takes() + self.grown(limits) + self.nodes + 3 * self.old + 2 * self.files
+        self.takes() + self.grown(limits) + self.nodes + 3 * self.old + 2 * self.files + self.apart(limits)
     }
 
     /// Свободных блоков, вместе с ростом запаса деревьев AG.
@@ -128,7 +151,7 @@ impl Owed {
         if self.files == 0 {
             return 0;
         }
-        let takes = self.takes() + self.grown(limits) + self.files;
+        let takes = self.takes() + self.grown(limits) + self.files + self.apart(limits);
         (takes + (3 * takes + 14 * self.old) / 64 + 2) as u64
     }
 }
@@ -351,6 +374,7 @@ impl<D: BlockDevice> Volume<D> {
         if data.is_empty() {
             return Ok(());
         }
+        self.keep_if_due(oid)?;
         if !self.accept(oid, off, data)? {
             self.settle(oid)?;
             return self.write_direct(oid, off, data);
@@ -404,7 +428,7 @@ impl<D: BlockDevice> Volume<D> {
         let odd = matches!(&*hr, HeadRef::Full(h) if !h.crooked.is_empty());
         let size = self.pending.get(&oid).map_or(hr.size(), |p| p.size);
         let end = off.saturating_add(data.len() as u64);
-        if hr.kind() != KIND_FILE || hr.ver_cur() != 0 || odd || off > size || end > MAX_FILE_BYTES {
+        if hr.kind() != KIND_FILE || odd || off > size || end > MAX_FILE_BYTES {
             return Ok(Verdict::Direct);
         }
         let (first, last) = (off / PAGE, pages_of(end));
@@ -481,6 +505,12 @@ impl<D: BlockDevice> Volume<D> {
         more.nodes.dedup();
         more.owed.nodes = more.nodes.len();
         more.owed.old = more.old.len();
+        if hr.ver_last() != 0 {
+            // Версию могут удалить раньше, чем это ляжет на диск: место
+            // обещано и на освобождение, и на список.
+            (more.owed.kept, more.owed.copied) = (more.owed.files, more.owed.nodes);
+            more.owed.held = more.owed.nodes + more.owed.old;
+        }
         Ok(more)
     }
 
@@ -491,7 +521,7 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(0);
         }
         let found = self.extents_in(map, a, b)?;
-        more.nodes.extend(found.nodes);
+        more.nodes.extend(found.nodes.iter().map(|n| n.0));
         for (page, e) in &found.extents {
             if let Place::Group { lba, at, total, .. } = e.place {
                 more.old.push(self.alloc.ag_of(at));
@@ -558,20 +588,25 @@ impl<D: BlockDevice> Volume<D> {
         while let Some((lba, total)) = self.pending.get_mut(&oid).and_then(|p| p.sparse.pop()) {
             let Ok(hr) = self.entry_of(oid).and_then(|oe| self.load_head(&oe)) else { return };
             let Ok(group) = self.known_group(oid, lba, total) else { continue };
+            let mut parts = Vec::new();
             for entry in &group.entries {
                 let a = entry.logical_off / PAGE;
                 let Ok(found) = self.extents_in(&hr.map(), a, a + entry.pages()) else { break };
-                for (page, e) in found.extents {
-                    if e.lba() != lba {
-                        continue;
-                    }
-                    let (from, to) = (page.max(a), (page + u64::from(e.pages)).min(a + entry.pages()));
-                    for (from, to) in self.pending[&oid].missing(from, to) {
-                        let mut bytes = alloc::vec![0; ((to * PAGE).min(hr.size()) - from * PAGE) as usize];
-                        let moved = self.read_stored(oid, from * PAGE, &mut bytes).and_then(|()| self.try_accept(oid, from * PAGE, &bytes, Source::Moved));
-                        if !matches!(moved, Ok(Verdict::Accepted)) {
-                            return;
-                        }
+                let here = found.extents.iter().filter(|(_, e)| e.lba() == lba && e.born > hr.ver_last());
+                parts.extend(here.map(|(page, e)| ((*page).max(a), (page + u64::from(e.pages)).min(a + entry.pages()))));
+            }
+            // Страницу, которую держит версия, переезд не освободит, а с
+            // нею останется и заголовок.
+            let live = self.alloc.group(lba).unwrap_or(total.into());
+            if hr.ver_last() != 0 && parts.iter().map(|(from, to)| to - from).sum::<u64>() < live {
+                continue;
+            }
+            for (from, to) in parts {
+                for (from, to) in self.pending[&oid].missing(from, to) {
+                    let mut bytes = alloc::vec![0; ((to * PAGE).min(hr.size()) - from * PAGE) as usize];
+                    let moved = self.read_stored(oid, from * PAGE, &mut bytes).and_then(|()| self.try_accept(oid, from * PAGE, &bytes, Source::Moved));
+                    if !matches!(moved, Ok(Verdict::Accepted)) {
+                        return;
                     }
                 }
             }
@@ -707,6 +742,7 @@ impl<D: BlockDevice> Volume<D> {
     /// закрытым: мелкие файлы с `fsync` лягут на места вместе, а временный
     /// или заменённый до того — никогда.
     pub fn release(&mut self, oid: u64) {
+        self.sessions.remove(&oid);
         if !self.pending.contains_key(&oid) {
             return;
         }
@@ -819,6 +855,13 @@ impl<D: BlockDevice> Volume<D> {
     #[doc(hidden)]
     pub fn promise_holds(&self) -> bool {
         self.owed.files == 0 || self.owed_fits()
+    }
+
+    /// То же после обрыва посреди операции: запаса [`Self::undo_room`] может
+    /// не быть, его и вернул бы checkpoint, до которого не дошло.
+    #[doc(hidden)]
+    pub fn promise_holds_after_a_cut(&self) -> bool {
+        self.owed_fits_beside((0, 0))
     }
 
     /// Байты, найденные в кольце при монтировании, снова ждут. На носитель

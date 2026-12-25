@@ -6,11 +6,14 @@
 
 use crate::block::BlockDevice;
 use crate::consts::*;
-use crate::format::extent::{pages_of, Place};
+use crate::extents::Found;
+use crate::format::dead::Dead;
+use crate::format::extent::{pages_of, Extent, Place};
+use crate::format::objects::ObjEntry;
 use crate::format::superblock::Superblock;
 use crate::err::{HlfsError, HlfsResult};
 use crate::volume::{HeadRef, Volume};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -56,7 +59,7 @@ impl FsckReport {
             ));
         }
         if self.dying > 0 {
-            s.push_str(&format!("удалённых файлов, чьё место освободит следующая запись: {}\n", self.dying));
+            s.push_str(&format!("удалённых файлов и версий, чьё место освободит следующая запись: {}\n", self.dying));
         }
         if self.issues.is_empty() {
             s.push_str("том цел\n");
@@ -185,6 +188,7 @@ fn check_mounted<D: BlockDevice>(vol: &mut Volume<D>, deep: bool, rep: &mut Fsck
     // Объекты: головы, каталоги, содержимое.
     let entries: Vec<(u64, u8)> = vol.obj_table().iter().map(|e| (e.oid, e.kind)).collect();
     rep.objects = entries.len();
+    rep.dying += vol.obj_table().iter().filter(|e| e.dropping).count() as u64;
     for &(oid, kind) in &entries {
         if kind as u16 == KIND_DYING {
             // Имени нет, данные никому не нужны; блоки освободит первая
@@ -284,6 +288,98 @@ fn check_end<D: BlockDevice>(vol: &mut Volume<D>, oid: u64) -> HlfsResult<()> {
     Ok(())
 }
 
+/// Версии объекта (§4.6): головы, списки и сами файлы. Версия — это
+/// состояние после неё без записанного позже и с тем, чего оно лишилось;
+/// карта её головы обязана дать те же блоки. Возвращает страницы, которые
+/// держат только версии.
+fn check_versions<D: BlockDevice>(
+    vol: &mut Volume<D>,
+    e: &ObjEntry,
+    now: &HeadRef,
+    found: &Found,
+    alloc_iv: &mut Vec<(u64, u64)>,
+    rep: &mut FsckReport,
+) -> HlfsResult<Vec<Extent>> {
+    let recs = vol.version_recs(e.oid)?;
+    if recs.is_empty() && now.ver_last() == 0 {
+        return Ok(Vec::new());
+    }
+    let bad = |what: String| Err(HlfsError::Corrupt(what));
+    let HeadRef::Full(now) = now else { return bad("у мини-головы".into()) };
+    // Файл без имени теряет их с самой ранней.
+    let gone = e.kind == KIND_DYING as u8;
+    let mut states = Vec::with_capacity(recs.len() + 1);
+    for (no, rec) in &recs {
+        states.push((rec.flags & VER_DYING != 0, vol.version_head(e.oid, *no, rec)?));
+        alloc_iv.push((rec.lba, 1));
+    }
+    if states.iter().any(|s| s.0) && !e.dropping && !gone {
+        return bad("удаляются, а запись таблицы об этом молчит".into());
+    }
+    states.push((false, now.clone()));
+    let mut held = Vec::new();
+    // Блоки состояния: начало, сколько, когда записаны.
+    let mut blocks: Vec<(u64, u64, u32)> = found.nodes.iter().map(|&(lba, born)| (lba, 1, born)).collect();
+    let run = |e: &Extent| match e.place {
+        Place::Group { at, .. } => Some((at, u64::from(e.pages), e.born)),
+        Place::Hole => None,
+    };
+    blocks.extend(found.extents.iter().filter_map(|(_, e)| run(e)));
+    for i in (0..states.len()).rev() {
+        let (dying, head) = &states[i];
+        let before = i.checked_sub(1).map_or(0, |i| recs[i].0);
+        if head.ver_last != before && !(gone && before == 0) {
+            return bad(format!("перед состоянием {} — {}, а не {before}", head.ver_cur + 1, head.ver_last));
+        }
+        if i + 1 < states.len() && !dying && !gone {
+            let map = head.map();
+            let own = vol.extents_in(&map, 0, map.pages)?;
+            let own = own.nodes.iter().map(|&(lba, born)| (lba, 1, born)).chain(own.extents.iter().filter_map(|(_, e)| run(e)));
+            if joined(own.collect()) != joined(blocks.clone()) {
+                return bad(format!("блоки версии {} — не те, что за ней числятся", recs[i].0));
+            }
+        }
+        let (dead, nodes) = vol.dead_of(head)?;
+        alloc_iv.extend(nodes.into_iter().map(|lba| (lba, 1)));
+        blocks.retain(|b| b.2 <= head.ver_last);
+        for d in dead {
+            if d.born() > head.ver_last {
+                return bad(format!("состояние {} держит за версией то, чего у неё не было: {d:?}", head.ver_cur + 1));
+            }
+            match d {
+                Dead::Node { lba, born } => {
+                    alloc_iv.push((lba, 1));
+                    blocks.push((lba, 1, born));
+                }
+                Dead::Pages(run_of) => {
+                    let wrong = vol.check_pages(e.oid, None, &run_of)?;
+                    rep.pages_ok += u64::from(run_of.pages) - wrong.len() as u64;
+                    rep.pages_bad += wrong.len() as u64;
+                    for (lba, len) in wrong {
+                        rep.issue(format!("объект {}: страница прежней версии @{lba} CRC не сходится ({len} байт) — E_CORRUPT", e.oid));
+                    }
+                    blocks.extend(run(&run_of));
+                    held.push(run_of);
+                }
+            }
+        }
+    }
+    Ok(held)
+}
+
+/// Прогоны по порядку, соседние — одним.
+fn joined(mut runs: Vec<(u64, u64, u32)>) -> Vec<(u64, u64)> {
+    runs.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+    for (lba, n, _) in runs {
+        match out.last_mut() {
+            Some((at, len)) if *at + *len == lba => *len += n,
+            _ => out.push((lba, n)),
+        }
+    }
+    out
+}
+
 /// Сверка аллокатора (I4), счётчиков групп (I8) и учёт блоков (уровень 2).
 fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
     let sb = vol.sb.clone();
@@ -305,6 +401,20 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
     // которому ещё не сделали checkpoint.
     let (mut free_iv, nodes) = vol.alloc.layout();
     alloc_iv.extend(nodes.into_iter().chain(vol.table.blocks()).map(|lba| (lba, 1)));
+
+    let mut kept = BTreeSet::new();
+    let walk = vol.kv_walk(|key, _| {
+        kept.insert((key.kind, key.a));
+    });
+    match walk {
+        Ok(blocks) => alloc_iv.extend(blocks.into_iter().map(|lba| (lba, 1))),
+        Err(e) => rep.issue(format!("дерево истории: {e}")),
+    }
+    for (kind, oid) in kept {
+        if kind != KV_VERSION || vol.obj_index(oid).is_none() {
+            rep.issue(format!("дерево истории: запись вида {kind} о {oid}, которого нет"));
+        }
+    }
 
     // Головы, HLD1, данные. Блок мини-голов и заголовок группы — на
     // нескольких владельцев: каждый такой считается один раз.
@@ -350,8 +460,12 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
             HeadRef::Full(h) if !h.crooked.is_empty() => extents.extend(h.crooked.iter().flat_map(|e| e.in_pages(h.cap))),
             _ => match vol.extents_in(&map, 0, map.pages) {
                 Ok(found) => {
-                    alloc_iv.extend(found.nodes.iter().map(|&lba| (lba, 1)));
+                    alloc_iv.extend(found.nodes.iter().map(|&(lba, _)| (lba, 1)));
                     extents.extend(found.extents.iter().map(|(_, e)| *e));
+                    match check_versions(vol, &e, &hr, &found, &mut alloc_iv, rep) {
+                        Ok(held) => extents.extend(held),
+                        Err(err) => rep.issue(format!("версии объекта {oid}: {err}")),
+                    }
                 }
                 Err(err) => rep.issue(format!("карта объекта {oid}: {err}")),
             },

@@ -436,8 +436,9 @@ pub trait FsBackend {
 
     /// Somebody will make the changes durable in time: the backing need
     /// not. `true`: it knows [`Self::fence`], a read that fails for want of
-    /// the disk leaves no trace, and [`Self::release`] only does early what
-    /// the next fence does anyway.
+    /// the disk leaves no trace, and [`Self::release`] may be skipped: it
+    /// only does early what the next fence does anyway. (Not quite, for a
+    /// file that keeps its versions: a close nobody told of costs one.)
     fn tend(&mut self) -> bool {
         false
     }

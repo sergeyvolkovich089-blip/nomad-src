@@ -142,7 +142,7 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
-    fn put_head(&mut self, head: &mut Head) -> HlfsResult<()> {
+    pub(crate) fn put_head(&mut self, head: &mut Head) -> HlfsResult<()> {
         self.unload_head(head)?;
         let mut buf = Box::new([0u8; BLK]);
         head.pack_into(&mut buf);
@@ -172,7 +172,8 @@ impl<D: BlockDevice> Volume<D> {
                 self.drop_run(oe.lba, 1);
             }
             HeadRef::Full(h) => {
-                self.drop_content(h)?;
+                debug_assert!(h.ver_last == 0, "версии уходят раньше файла");
+                self.drop_content(&mut h.clone())?;
                 self.drop_run(oe.lba, 1);
             }
             HeadRef::Mini(m) => {
@@ -185,15 +186,13 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Блоки содержимого файла и его карты больше не нужны.
-    fn drop_content(&mut self, h: &Head) -> HlfsResult<()> {
-        self.lose(h.crooked.iter().flat_map(|e| e.in_pages(h.cap)).collect())?;
-        if h.crooked.is_empty() {
-            let map = h.map();
-            let found = self.extents_in(&map, 0, map.pages)?;
-            found.nodes.iter().for_each(|&lba| self.drop_run(lba, 1));
-            self.lose(found.extents.into_iter().map(|(_, e)| e).collect())?;
+    fn drop_content(&mut self, h: &mut Head) -> HlfsResult<()> {
+        if !h.crooked.is_empty() {
+            return self.lose(h.crooked.iter().flat_map(|e| e.in_pages(h.cap)).collect());
         }
-        Ok(())
+        let map = h.map();
+        let found = self.extents_in(&map, 0, map.pages)?;
+        self.retire(h, found.extents.into_iter().map(|(_, e)| e).collect(), found.nodes)
     }
 
     // ---- Удаление по частям ------------------------------------------------------
@@ -218,9 +217,9 @@ impl<D: BlockDevice> Volume<D> {
             || match how {
                 Unlinked::Freed => {
                     let hr = self.load_head(oe)?;
-                    !self.map_is_long(&hr.map())?
+                    hr.ver_last() == 0 && !self.map_is_long(&hr.map())?
                 }
-                Unlinked::Dying => self.grouped && self.load_head(oe).is_ok_and(|hr| hr.map().root == 0),
+                Unlinked::Dying => self.grouped && self.load_head(oe).is_ok_and(|hr| hr.ver_last() == 0 && hr.map().root == 0),
             };
         if at_once {
             return self.drop_object(oe);
@@ -230,9 +229,10 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
-    /// Освободить блоки файлов без имени, по частям. Имени уже нет, и
-    /// отказ здесь — не отказ операции, которая его сняла: чему не хватило
-    /// кольца, дождётся следующей правки, а нечитаемая карта — `fsck`.
+    /// Освободить блоки файлов без имени и удалённых версий, по частям. Их
+    /// уже не видно, и отказ здесь — не отказ операции, которая их удалила:
+    /// чему не хватило кольца, дождётся следующей правки, а нечитаемая
+    /// карта — `fsck`.
     pub(crate) fn bury(&mut self) {
         if self.grouped || self.poisoned {
             return;
@@ -241,12 +241,9 @@ impl<D: BlockDevice> Volume<D> {
         // должны, иначе каждая пробовала бы их заново.
         let mut later = Vec::new();
         for oid in core::mem::take(&mut self.dying) {
-            // Группа, снявшая имя, могла откатиться.
-            let dying = self.obj_index(oid).map(|i| self.objs[i].clone()).filter(|e| e.kind == KIND_DYING as u8);
-            let Some(oe) = dying else { continue };
             let mut step = FREE_STEP;
             loop {
-                match self.mutate(|v| v.free_part(&oe, step)) {
+                match self.mutate(|v| v.bury_part(oid, step)) {
                     Ok(true) => break,
                     Ok(false) => {}
                     Err(HlfsError::NoSpace) if self.ring_short && step > 1 => step /= 2,
@@ -259,6 +256,17 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         self.dying.append(&mut later);
+    }
+
+    /// Шаг [`Self::bury`]: освободить не больше `step` прогонов объекта;
+    /// `true` — нечего.
+    pub(crate) fn bury_part(&mut self, oid: u64, step: usize) -> HlfsResult<bool> {
+        // Группа, снявшая имя или версию, могла откатиться.
+        let Some(oe) = self.obj_index(oid).map(|i| self.objs[i].clone()) else { return Ok(true) };
+        if oe.kind != KIND_DYING as u8 {
+            return if oe.dropping { self.drop_part(&oe, step) } else { Ok(true) };
+        }
+        Ok(self.forget_part(&oe, step)? && self.free_part(&oe, step)?)
     }
 
     /// Последние `step` экстентов файла без имени — свободны; `true` — не
@@ -536,7 +544,7 @@ impl<D: BlockDevice> Volume<D> {
         if kind == KIND_FILE {
             self.fill(&mut head, data, 1)?;
         }
-        self.set_object(oid, Some(ObjEntry { oid, lba: head.self_lba, slot: 0, gen: 1, kind: kind as u8 }));
+        self.set_object(oid, Some(ObjEntry { oid, lba: head.self_lba, slot: 0, gen: 1, kind: kind as u8, dropping: false }));
         self.put_head(&mut head)?;
         self.edit_dir(dir_oid, &[], Some(DirEntryRec::new(oid, kind as u8, name, &self.sb.uuid)?))?;
         Ok(oid)
@@ -544,7 +552,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Содержимое файла целиком — в голову или в группы; прежнее свободно.
     fn fill(&mut self, head: &mut Head, data: &[u8], gen: u32) -> HlfsResult<()> {
-        self.drop_content(&head.clone())?;
+        self.drop_content(head)?;
         head.size = data.len() as u64;
         head.resident = [0u8; RESIDENT_MAX];
         head.extents.clear();
@@ -636,9 +644,6 @@ impl<D: BlockDevice> Volume<D> {
         }
         self.guard_user_file(oid)?;
         let mut head = self.head_for_write(oid)?;
-        if head.ver_cur != 0 {
-            return Err(HlfsError::ReadonlyVersion);
-        }
         let size = head.size;
         let new_size = end.max(size);
         let gen = head.gen.wrapping_add(1);
@@ -764,7 +769,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Общий страж мутации файла: вид — FILE, OID — пользовательский
     /// (системные объекты и зеркало индекса — никогда).
-    fn guard_user_file(&self, oid: u64) -> HlfsResult<()> {
+    pub(crate) fn guard_user_file(&self, oid: u64) -> HlfsResult<()> {
         if self.entry_of(oid)?.kind != KIND_FILE as u8 {
             return Err(HlfsError::IsDir);
         }
@@ -777,8 +782,8 @@ impl<D: BlockDevice> Volume<D> {
     /// `truncate` (§5): сменить размер файла. Уменьшение освобождает
     /// страницы за границей, а граничную переписывает короче; увеличение —
     /// дыра до нового конца (§4.3). Resident-файл ≤ RESIDENT_MAX остаётся
-    /// resident, вырастая — уходит в группы. Версии (`;N`) — отказ. Хвост
-    /// дописывания сбрасывается до усечения.
+    /// resident, вырастая — уходит в группы. Хвост дописывания сбрасывается
+    /// до усечения.
     ///
     /// Уменьшение, которому не хватает кольца, идёт с конца по частям, а
     /// если негде переписать граничную страницу, сначала уходят те, что за
@@ -788,6 +793,9 @@ impl<D: BlockDevice> Volume<D> {
             return Err(HlfsError::Range);
         }
         self.settle(oid)?;
+        if self.stat_stored(oid)?.size != new_size {
+            self.keep_if_due(oid)?;
+        }
         let whole = pages_of(new_size) * BLK as u64;
         let alone = !self.grouped;
         let mut step = CUT_STEP;
@@ -814,9 +822,6 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(true);
         }
         let mut head = self.head_for_write(oid)?;
-        if head.ver_cur != 0 {
-            return Err(HlfsError::ReadonlyVersion);
-        }
         let size = head.size;
         let gen = head.gen.wrapping_add(1);
         let resident = head.flags & HEAD_RESIDENT != 0;
@@ -896,6 +901,7 @@ impl<D: BlockDevice> Volume<D> {
     /// обратный шаг помнит (родитель, имя, вид) — откат вернёт запись.
     fn forget_object(&mut self, removed: u64) {
         self.drop_pending(removed);
+        self.sessions.remove(&removed);
         if self.grouped {
             if let Some(doc) = self.index.docs.get(&removed) {
                 self.index_undo.push(IndexUndo::Create {
@@ -1035,7 +1041,7 @@ impl<D: BlockDevice> Volume<D> {
             head.mtime = v.wall_ns;
             head.ctime = v.wall_ns;
             v.put_head(&mut head)?;
-            let entry = ObjEntry { oid: OID_INDEX, lba: head.self_lba, slot: 0, gen: 1, kind: KIND_FILE as u8 };
+            let entry = ObjEntry { oid: OID_INDEX, lba: head.self_lba, slot: 0, gen: 1, kind: KIND_FILE as u8, dropping: false };
             v.set_object(OID_INDEX, Some(entry));
             if let Some(oe) = old {
                 let mut buf = [0u8; BLK];

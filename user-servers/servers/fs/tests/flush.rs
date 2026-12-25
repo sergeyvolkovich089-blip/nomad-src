@@ -412,7 +412,7 @@ fn a_lost_write_is_told_to_its_own_file() {
     SharedBackend(w.cell.clone()).unmount().unwrap();
     // A map in nodes of its own; no cache under the volume.
     let mut volume = Volume::mount(hlfs_slice(&w.disk)).unwrap();
-    volume.map_limits = MapLimits { head: 4, leaf: 8, inner: 8 };
+    volume.map_limits = MapLimits { head: 4, leaf: 8, inner: 8, ..Default::default() };
     let file = volume.create("/file", &[1; 200 * BLK]).unwrap();
     for page in (0..200).step_by(2) {
         volume.write(file, page * BLK as u64, &[2; BLK]).unwrap();

@@ -306,7 +306,8 @@ fn what_was_accepted_is_kept_whatever_the_room() {
         for _ in 0..8 {
             scope.spawn(|| {
                 while let Some(&seed) = seeds.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    model(seed);
+                    model(seed, false);
+                    model(seed, true);
                 }
             });
         }
@@ -318,7 +319,8 @@ fn whole(v: &mut Volume<MemDevice>, oid: u64) -> Vec<u8> {
     v.read_to_vec(oid, 0, size).unwrap()
 }
 
-fn model(seed: u64) {
+/// `versioned`: прежние состояния файлов остаются, пока на них есть место.
+fn model(seed: u64, versioned: bool) {
     let mut rng = Rng(seed * 0x9E37_79B9 | 1);
     let blocks = [1400, 2200, 4000, 9000][seed as usize % 4];
     let mut dev = MemDevice::new(blocks);
@@ -334,7 +336,7 @@ fn model(seed: u64) {
     mkfs(&mut dev, &opts).unwrap();
     let mut v = Volume::mount(dev).unwrap();
     if seed % 5 < 3 {
-        v.map_limits = MapLimits { head: 4, leaf: 4 + seed as usize % 9, inner: 4 };
+        v.map_limits = MapLimits { head: 4, leaf: 4 + seed as usize % 9, inner: 4, ..Default::default() };
     }
     v.set_tended(seed % 2 == 1);
     // Почти всё занято, и свободное — вразброс.
@@ -343,6 +345,8 @@ fn model(seed: u64) {
         v.remove(&format!("/ballast{i}")).unwrap();
     }
     let mut files: Vec<Option<(u64, Vec<u8>)>> = vec![None; 6];
+    let mut old: std::collections::BTreeMap<(u64, u32), Vec<u8>> = Default::default();
+    let mut kept = 0;
     let (mut full, mut clock) = (0, 1);
     for step in 0..3000u64 {
         clock += rng.below(40) * 1_000_000;
@@ -350,7 +354,12 @@ fn model(seed: u64) {
         let i = rng.below(files.len() as u64) as usize;
         let Some((oid, bytes)) = &mut files[i] else {
             match v.create(&format!("/{i}"), &vec![i as u8; rng.below(6000) as usize]) {
-                Ok(oid) => files[i] = Some((oid, whole(&mut v, oid))),
+                Ok(oid) => {
+                    files[i] = Some((oid, whole(&mut v, oid)));
+                    // Не нашлось места на историю — файл без версий.
+                    let on = if versioned { v.set_versioned(oid, true) } else { Ok(()) };
+                    assert!(matches!(on, Ok(()) | Err(HlfsError::NoSpace)), "seed {seed}, {step}: {on:?}");
+                }
                 Err(HlfsError::NoSpace) => full += 1,
                 Err(e) => panic!("seed {seed}, {step}: create {e}"),
             }
@@ -358,6 +367,8 @@ fn model(seed: u64) {
         };
         let (oid, size) = (*oid, bytes.len() as u64);
         let what = rng.below(100);
+        let before = (versioned && what < 85).then(|| (v.versions(oid).unwrap().last().map_or(0, |v| v.no), bytes.clone()));
+        let refused = full;
         match what {
             // Куски файла: страница, меньше неё, много страниц.
             0..=79 => {
@@ -426,11 +437,35 @@ fn model(seed: u64) {
                 assert_eq!(v.stat(oid).unwrap().size, size, "seed {seed}, {step}");
             }
         }
+        let Some((last, before)) = before else { continue };
+        if let Some(new) = v.versions(oid).unwrap().last().filter(|v| v.no > last) {
+            old.insert((oid, new.no), before);
+            kept += 1;
+        }
+        if rng.one_in(3) {
+            v.release(oid);
+        }
+        // Место кончилось — уходят прежние состояния, чьи попало.
+        let drop = if full > refused { 4 } else { u64::from(rng.one_in(12)) };
+        for _ in 0..drop.min(old.len() as u64) {
+            let at = *old.keys().nth(rng.below(old.len() as u64) as usize).unwrap();
+            old.remove(&at);
+            match v.drop_version(at.0, at.1) {
+                Ok(()) | Err(HlfsError::Noent) => {}
+                Err(e) => panic!("seed {seed}, {step}: drop {at:?}: {e}"),
+            }
+        }
+        assert!(v.promise_holds(), "seed {seed}, {step}");
     }
     let same = |v: &mut Volume<MemDevice>, when: &str| {
         for (oid, bytes) in files.iter().flatten() {
             assert_eq!(v.stat(*oid).unwrap().size, bytes.len() as u64, "seed {seed}, {when}");
             assert!(v.read_to_vec(*oid, 0, bytes.len() as u64).unwrap() == *bytes, "seed {seed}, {when}: other bytes");
+            for (&(_, no), bytes) in old.range((*oid, 0)..(*oid + 1, 0)) {
+                let mut got = vec![0; v.stat_version(*oid, no).unwrap().size as usize];
+                v.read_version(*oid, no, 0, &mut got).unwrap();
+                assert!(got == *bytes, "seed {seed}, {when}: version {no} of {oid}");
+            }
         }
     };
     same(&mut v, "at the end");
@@ -439,6 +474,7 @@ fn model(seed: u64) {
     same(&mut v, "after a mount");
     let rep = fsck_level2(v.into_device());
     assert!(rep.healthy(), "seed {seed}: {}", rep.summary());
-    println!("seed {seed}: {blocks} blocks, no room {full} times, unordered {unordered}");
+    println!("seed {seed}: {blocks} blocks, no room {full} times, unordered {unordered}, kept {kept}");
+    assert!(!versioned || kept > 0);
     assert_eq!(unordered, 0, "seed {seed}: committed before what waited");
 }

@@ -60,7 +60,7 @@ fn a_tree_of_any_shape_holds_the_file() {
     let shapes = [(4, 8, 4), (1, 4, 4), (8, 16, 8), (2, 5, 4), (159, 168, 252), (6, 8, 16)];
     std::thread::scope(|scope| {
         for (lane, &(head, leaf, inner)) in shapes.iter().enumerate() {
-            scope.spawn(move || shape(lane as u64, MapLimits { head, leaf, inner }));
+            scope.spawn(move || shape(lane as u64, MapLimits { head, leaf, inner, ..Default::default() }));
         }
     });
 }
@@ -133,7 +133,7 @@ fn shape(lane: u64, limits: MapLimits) {
 
 #[test]
 fn a_file_too_large_for_one_transaction_goes_in_parts() {
-    let limits = MapLimits { head: 4, leaf: 8, inner: 8 };
+    let limits = MapLimits { head: 4, leaf: 8, inner: 8, ..Default::default() };
     for (journal, remount) in [(64, false), (64, true), (256, false)] {
         let mut vol = volume(16_384, journal);
         vol.map_limits = limits;
@@ -176,7 +176,7 @@ fn a_file_too_large_for_one_transaction_goes_in_parts() {
 #[test]
 fn a_group_removes_a_large_file() {
     let mut vol = volume(16_384, 256);
-    vol.map_limits = MapLimits { head: 4, leaf: 8, inner: 8 };
+    vol.map_limits = MapLimits { head: 4, leaf: 8, inner: 8, ..Default::default() };
     let free = vol.df().free_blocks;
     let (oid, model) = shredded(&mut vol, "/f", 1500);
     vol.group_begin().unwrap();

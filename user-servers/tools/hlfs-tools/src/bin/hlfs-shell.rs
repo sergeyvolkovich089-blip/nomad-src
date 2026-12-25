@@ -6,11 +6,12 @@
 //!   hlfs-shell <image>                — интерактивно
 //!   hlfs-shell <image> "ls /" "..."   — разовые команды
 //!
-//! Команды: info, ls [path], stat <path>, cat <path>, hex <path> <off> <len>,
+//! Команды: info, ls [path], stat <path>, cat <path> [версия], hex <path> <off> <len>,
 //!           verify <path>, df, journal, index, search <термы...>,
 //!           create <path> <text|@file>, append <path> <text|@file>,
 //!           write <path> <off> <text|@file>, trunc <path> <size>,
-//!           mkdir <path>, rm <path>, commit, quit
+//!           mkdir <path>, rm <path>, versioned <path> on|off, versions <path>,
+//!           keep <path>, drop <path> <версия>, commit, quit
 
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
@@ -92,11 +93,52 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
         }
         "cat" => {
             if parts.len() < 2 {
-                eprintln!("cat <path>");
+                eprintln!("cat <path> [версия]");
                 return false;
             }
-            cat(vol, parts[1])
+            match parts.get(2).map(|no| no.parse()) {
+                None => cat(vol, parts[1], None),
+                Some(Ok(no)) => cat(vol, parts[1], Some(no)),
+                Some(Err(_)) => {
+                    eprintln!("cat: версия должна быть числом");
+                    false
+                }
+            }
         }
+        "versioned" => match parts[1..] {
+            [path, on @ ("on" | "off")] => on_file(vol, path, |vol, oid| vol.set_versioned(oid, on == "on")),
+            _ => {
+                eprintln!("versioned <path> on|off — сохранять ли прежние состояния файла");
+                false
+            }
+        },
+        "versions" => match parts[1..] {
+            [path] => on_file(vol, path, |vol, oid| {
+                for v in vol.versions(oid)? {
+                    let how = if v.pinned { ", по просьбе" } else { "" };
+                    println!("  {:>5}  {:>12} Б  изменён {}, сменён {}{how}", v.no, v.size, v.mtime, v.time);
+                }
+                Ok(())
+            }),
+            _ => {
+                eprintln!("versions <path>");
+                false
+            }
+        },
+        "keep" => match parts[1..] {
+            [path] => on_file(vol, path, |vol, oid| vol.keep(oid).map(|no| println!("версия {no}"))),
+            _ => {
+                eprintln!("keep <path> — сохранить нынешнее состояние");
+                false
+            }
+        },
+        "drop" => match (parts.get(1), parts.get(2).and_then(|no| no.parse().ok())) {
+            (Some(path), Some(no)) => on_file(vol, path, |vol, oid| vol.drop_version(oid, no)),
+            _ => {
+                eprintln!("drop <path> <версия>");
+                false
+            }
+        },
         "hex" => {
             if parts.len() < 4 {
                 eprintln!("hex <path> <off> <len>");
@@ -191,11 +233,12 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
             }
         }
         "help" | "?" => {
-            println!("команды: info | ls [path] | stat <path> | cat <path> | hex <path> <off> <len> |");
+            println!("команды: info | ls [path] | stat <path> | cat <path> [версия] | hex <path> <off> <len> |");
             println!("          verify <path> | df | journal | index | search <термы...> |");
             println!("          create <path> <text|@file> | append <path> <text|@file> |");
             println!("          write <path> <off> <text|@file> | trunc <path> <size> |");
-            println!("          mkdir <path> | rm <path> | commit | quit");
+            println!("          mkdir <path> | rm <path> | versioned <path> on|off | versions <path> |");
+            println!("          keep <path> | drop <path> <версия> | commit | quit");
             true
         }
         other => {
@@ -207,8 +250,12 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
 
 fn info(vol: &mut Volume<FileDevice>) -> bool {
     let sb = &vol.sb;
-    // The first write turns a volume of 0.4 into one of 0.5.
-    let version = if sb.incompat & hlfs::consts::INCOMPAT_LOG != 0 { "0.5" } else { "0.4" };
+    // The first write turns an older volume into one of 0.6.
+    let version = match sb.incompat {
+        bits if bits & hlfs::consts::INCOMPAT_PAGED != 0 => "0.6",
+        bits if bits & hlfs::consts::INCOMPAT_LOG != 0 => "0.5",
+        _ => "0.4",
+    };
     println!("HLFS {version}, том {} блоков ({} МиБ)", sb.vol_blocks, sb.vol_blocks / 256);
     println!("  UUID: {}", hex16(&sb.uuid));
     println!("  AG: {} x {} блоков; журнал: {} блоков @{}", sb.ag_count, sb.ag_size, sb.journal_len, sb.journal_off);
@@ -256,7 +303,7 @@ fn stat(vol: &mut Volume<FileDevice>, path: &str) -> bool {
     };
     let kind = if st.kind == 1 { "файл" } else { "каталог" };
     println!("{kind} oid={} gen={} head@{:#x}", st.oid, st.gen, st.head_lba);
-    println!("  size: {} Б; версия: {}", st.size, st.ver_cur);
+    println!("  size: {} Б; версий было: {}", st.size, st.ver_cur);
     println!("  ctime: {} (нс от 1601); mtime: {}", st.ctime, st.mtime);
     match st.ident {
         Some(id) => {
@@ -266,12 +313,19 @@ fn stat(vol: &mut Volume<FileDevice>, path: &str) -> bool {
             }
             println!("  ident: {s}... (SHA-256)");
         }
-        None => println!("  ident: — (версий нет)"),
+        None => println!("  ident: — (не посчитан)"),
     }
     true
 }
 
-fn cat(vol: &mut Volume<FileDevice>, path: &str) -> bool {
+fn on_file(vol: &mut Volume<FileDevice>, path: &str, what: impl FnOnce(&mut Volume<FileDevice>, u64) -> hlfs::err::HlfsResult<()>) -> bool {
+    match vol.resolve_path(path).and_then(|oe| what(vol, oe.oid)) {
+        Ok(()) => true,
+        Err(e) => fail(e),
+    }
+}
+
+fn cat(vol: &mut Volume<FileDevice>, path: &str, version: Option<u32>) -> bool {
     let oe = match vol.resolve_path(path) {
         Ok(e) => e,
         Err(e) => return fail(e),
@@ -284,7 +338,14 @@ fn cat(vol: &mut Volume<FileDevice>, path: &str) -> bool {
         eprintln!("это каталог");
         return false;
     }
-    let data = match vol.read_to_vec(oe.oid, 0, st.size) {
+    let data = match version {
+        None => vol.read_to_vec(oe.oid, 0, st.size),
+        Some(no) => vol.stat_version(oe.oid, no).and_then(|v| {
+            let mut data = vec![0; v.size as usize];
+            vol.read_version(oe.oid, no, 0, &mut data).map(|()| data)
+        }),
+    };
+    let data = match data {
         Ok(d) => d,
         Err(e) => return fail(e),
     };

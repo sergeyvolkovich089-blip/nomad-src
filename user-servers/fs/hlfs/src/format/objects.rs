@@ -29,14 +29,29 @@ pub struct ObjEntry {
     /// 1 = FILE, 2 = DIR, 3 = DYING: файл без имени, чьи блоки ещё
     /// освобождаются (0.6, §4.3).
     pub kind: u8,
+    /// Удаление какой-то версии начато и не кончено (0.6, §4.6): старший
+    /// бит байта `kind`.
+    pub dropping: bool,
 }
 
+/// Байт вида на диске и в журнале.
+const DROPPING: u8 = 1 << 7;
+
 impl ObjEntry {
+    pub(crate) fn kind_byte(&self) -> u8 {
+        self.kind | if self.dropping { DROPPING } else { 0 }
+    }
+
+    /// (вид, `dropping`) из [`Self::kind_byte`].
+    pub(crate) fn split_kind(byte: u8) -> (u8, bool) {
+        (byte & !DROPPING, byte & DROPPING != 0)
+    }
+
     pub fn pack(&self, buf: &mut [u8]) {
         put_u64(buf, OBJE_OFF_OID, self.oid);
         put_u64(buf, OBJE_OFF_LBA, self.lba);
         put_u32(buf, OBJE_OFF_GEN, self.gen);
-        buf[OBJE_OFF_KIND] = self.kind;
+        buf[OBJE_OFF_KIND] = self.kind_byte();
         buf[OBJE_OFF_SLOT] = self.slot + 1;
         buf[22..24].fill(0);
     }
@@ -45,7 +60,7 @@ impl ObjEntry {
         if buf[22..24].iter().any(|&x| x != 0) {
             return Err(HlfsError::Corrupt("obj entry: reserved".into()));
         }
-        let kind = buf[OBJE_OFF_KIND];
+        let (kind, dropping) = Self::split_kind(buf[OBJE_OFF_KIND]);
         if !(KIND_FILE..=KIND_DYING).contains(&kind.into()) {
             return Err(HlfsError::Corrupt(alloc::format!(
                 "obj entry: kind {kind}"
@@ -65,6 +80,7 @@ impl ObjEntry {
             slot,
             gen: get_u32(buf, OBJE_OFF_GEN),
             kind,
+            dropping,
         })
     }
 }

@@ -83,6 +83,55 @@ fn a_volume_filled_to_95_percent_is_rewritten_forever() {
     rewritten_forever(95);
 }
 
+/// Свободных блоков нет, а версии удаляются: каждая отдаёт то, что держала
+/// одна, и ни одного блока для этого не просит.
+#[test]
+fn a_full_volume_gets_room_from_old_versions() {
+    let mut vol = volume(6_000);
+    let page = |n: usize| [n as u8; 4096];
+    let mut states = vec![vec![0u8; 600 * 4096]];
+    let oid = vol.create("/a", &states[0]).unwrap();
+    vol.set_versioned(oid, true).unwrap();
+    for n in 1..6 {
+        // Страницы вразброс: в голове столько прогонов не поместится.
+        let mut now = states[n - 1].clone();
+        for p in (n % 2..600).step_by(2) {
+            now[p * 4096..(p + 1) * 4096].copy_from_slice(&page(n));
+            vol.write(oid, p as u64 * 4096, &page(n)).unwrap();
+        }
+        states.push(now);
+        vol.release(oid);
+    }
+    for (i, size) in [400_000, 40_000, 4096].into_iter().cycle().enumerate() {
+        match vol.create(&format!("/f{i}"), &vec![i as u8; size]) {
+            Ok(_) => {}
+            Err(HlfsError::NoSpace) if size == 4096 => break,
+            Err(HlfsError::NoSpace) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    vol.commit().unwrap();
+    healthy(&vol, "full");
+    assert_eq!(vol.write(oid, 0, &vec![7; 200 * 4096]), Err(HlfsError::NoSpace));
+    let mut left = vol.df().free_blocks;
+    for no in [3u32, 1, 5, 4, 2] {
+        vol.drop_version(oid, no).unwrap_or_else(|e| panic!("drop {no}: {e:?}"));
+        vol.commit().unwrap();
+        healthy(&vol, "a version less");
+        let free = vol.df().free_blocks;
+        println!("without {no}: {left} -> {free} blocks free");
+        assert!(free > left, "{no}: {left}, then {free}");
+        left = free;
+        for v in vol.versions(oid).unwrap() {
+            let mut bytes = vec![0; 600 * 4096];
+            vol.read_version(oid, v.no, 0, &mut bytes).unwrap();
+            assert!(bytes == states[v.no as usize - 1], "version {}", v.no);
+        }
+    }
+    assert!(vol.read_to_vec(oid, 0, 600 * 4096).unwrap() == states[5]);
+    vol.write(oid, 0, &vec![7; 200 * 4096]).unwrap();
+}
+
 /// Ни одного свободного блока — и всё же файл удаляется, а место приходит.
 #[test]
 fn a_full_volume_can_be_emptied() {

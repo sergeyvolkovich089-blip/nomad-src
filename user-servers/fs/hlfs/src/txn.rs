@@ -289,15 +289,20 @@ impl<D: BlockDevice> Volume<D> {
     fn tree_images(&self, freed: &[(u64, u64)], objects: usize) -> usize {
         let owed = &self.owed;
         let (leaves, moves) = self.table.bounds(&self.objs, objects + owed.files);
-        (leaves + self.alloc.image_bound(freed, moves + owed.heads() as u64, owed.takes() as u64)) as usize
+        let apart = owed.apart(&self.map_limits);
+        (leaves + self.alloc.image_bound(freed, moves + (owed.heads() + apart) as u64, (owed.takes() + apart) as u64)) as usize
     }
 
     /// После операции в кольце хватит места на checkpoint со всем, что
     /// ещё не записано и что ждёт. Держится всегда: место освобождает
     /// только он.
     pub(crate) fn fits(&self) -> bool {
+        self.fits_beside(self.undo_room().1)
+    }
+
+    fn fits_beside(&self, spare: u64) -> bool {
         let [images, trees, records] = self.coming();
-        self.log.open.ring_blocks(images + trees, records, 0) + self.undo_room().1 <= self.log.free()
+        self.log.open.ring_blocks(images + trees, records, 0) + spare <= self.log.free()
     }
 
     /// Что уйдёт в кольцо сверх открытой транзакции до конца ближайшего
@@ -312,8 +317,13 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Ждущему хватит и кольца, и свободных блоков.
     pub(crate) fn owed_fits(&self) -> bool {
-        let blocks = self.owed.blocks(&self.map_limits) + self.undo_room().0 + self.table.growth(&self.objs, 1);
-        self.alloc.data_blocks() >= blocks && self.fits()
+        self.owed_fits_beside(self.undo_room())
+    }
+
+    /// То же, а сверх этого — `spare` блоков и кольца.
+    pub(crate) fn owed_fits_beside(&self, spare: (u64, u64)) -> bool {
+        let blocks = self.owed.blocks(&self.map_limits) + spare.0 + self.table.growth(&self.objs, 1);
+        self.alloc.data_blocks() >= blocks && self.fits_beside(spare.1)
     }
 
     /// Нечего ни фиксировать, ни разносить по местам.
@@ -497,6 +507,7 @@ impl<D: BlockDevice> Volume<D> {
     pub fn commit(&mut self) -> HlfsResult<()> {
         self.barrier_allowed()?;
         self.settle_all()?;
+        self.bury();
         if let Err(e) = self.index_flush() {
             if self.poisoned {
                 return Err(e);
@@ -583,23 +594,28 @@ impl<D: BlockDevice> Volume<D> {
     /// ещё действует (обрыв — доиграется снова).
     fn upgrade(&mut self) -> HlfsResult<()> {
         let legacy = self.log.legacy;
-        let r = (|| {
-            if legacy {
-                self.log.write_home(&mut self.dev)?;
-                self.dev.flush()?;
-                self.log.mark_tail(&mut self.sb);
-            }
-            self.sb.incompat |= INCOMPAT_LOG | INCOMPAT_PAGED;
-            self.sb.state = SB_DIRTY;
-            self.write_superblocks(3)
-        })();
-        self.poisoned |= r.is_err();
-        r?;
+        if legacy {
+            let r = self.log.write_home(&mut self.dev).and_then(|()| self.dev.flush());
+            self.poisoned |= r.is_err();
+            r?;
+            self.log.mark_tail(&mut self.sb);
+        }
+        self.declare(INCOMPAT_LOG | INCOMPAT_PAGED)?;
         if legacy {
             self.log.retire();
             self.log.legacy = false;
         }
         Ok(())
+    }
+
+    /// Том теперь понимает не всякий код: признаки `bits` — во все копии
+    /// суперблока, раньше правок, которым они нужны.
+    pub(crate) fn declare(&mut self, bits: u32) -> HlfsResult<()> {
+        self.sb.incompat |= bits;
+        self.sb.state = SB_DIRTY;
+        let r = self.write_superblocks(3);
+        self.poisoned |= r.is_err();
+        r
     }
 
     // ---- Группа ----------------------------------------------------------------------

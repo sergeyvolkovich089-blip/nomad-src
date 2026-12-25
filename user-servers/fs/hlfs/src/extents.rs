@@ -13,6 +13,7 @@ use crate::block::BlockDevice;
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
 use crate::format::cluster::{page_crc_of, Group, GroupEntry, GRPE_LEN, GRP_APART, GRP_ENTRIES_OFF};
+use crate::format::dead::DEAD_MAX;
 use crate::format::extent::{pages_of, Body, ExtNode, Extent, Place, HLX1_INNER_MAX, HLX1_LEAF_MAX, HLX1_LEVEL_MAX};
 use crate::format::head::Head;
 use crate::volume::Volume;
@@ -50,11 +51,13 @@ pub struct MapLimits {
     pub head: usize,
     pub leaf: usize,
     pub inner: usize,
+    /// Прогонов в узле того, что держат версии ([`crate::versions`]).
+    pub dead: usize,
 }
 
 impl Default for MapLimits {
     fn default() -> Self {
-        MapLimits { head: FULL_EXTS, leaf: HLX1_LEAF_MAX, inner: HLX1_INNER_MAX }
+        MapLimits { head: FULL_EXTS, leaf: HLX1_LEAF_MAX, inner: HLX1_INNER_MAX, dead: DEAD_MAX }
     }
 }
 
@@ -74,8 +77,8 @@ pub(crate) struct Map<'a> {
 pub(crate) struct Found {
     /// (первая страница, экстент).
     pub(crate) extents: Vec<(u64, Extent)>,
-    /// Узлы дерева по пути.
-    pub(crate) nodes: Vec<u64>,
+    /// Узлы дерева по пути: блок и состояние, при котором записан.
+    pub(crate) nodes: Vec<(u64, u32)>,
 }
 
 /// Узел в руках родителя.
@@ -98,11 +101,15 @@ pub(crate) struct Edit {
 struct Splice<'a> {
     oid: u64,
     born: u32,
+    /// Записанное не позже этого состояния держит версия (§4.6): узел не
+    /// правится на месте, а переезжает.
+    ver_last: u32,
     /// Страниц в карте до правки.
     pages: u64,
     edits: &'a [Edit],
-    /// Экстенты, которых больше нет.
+    /// Экстенты и узлы, которых в карте больше нет.
     gone: Vec<Extent>,
+    nodes: Vec<(u64, u32)>,
 }
 
 /// Что из правок достаётся узлу: его страницы до `spill` забрал сосед
@@ -113,7 +120,11 @@ struct Share {
     own: Range<usize>,
 }
 
-impl Splice<'_> {
+impl<'a> Splice<'a> {
+    fn new(head: &Head, pages: u64, edits: &'a [Edit]) -> Self {
+        Splice { oid: head.oid, born: head.ver_cur + 1, ver_last: head.ver_last, pages, edits, gone: Vec::new(), nodes: Vec::new() }
+    }
+
     /// Список экстентов со страницы `first` после правки.
     fn apply(&mut self, old: &[Extent], first: u64, share: &Share) -> Vec<Extent> {
         let own = &self.edits[share.own.clone()];
@@ -321,7 +332,7 @@ impl<D: BlockDevice> Volume<D> {
 
     fn look(&mut self, oid: u64, lba: u64, level: Option<u16>, span: (u64, u64), want: (u64, u64), found: &mut Found) -> HlfsResult<()> {
         let node = self.load_node(oid, lba, level, span)?;
-        found.nodes.push(lba);
+        found.nodes.push((lba, node.born));
         let kids = match node.body {
             Body::Leaf(extents) => {
                 pick(&extents, span.0, want, &mut found.extents);
@@ -387,16 +398,16 @@ impl<D: BlockDevice> Volume<D> {
     /// файла — забота вызывающего.
     pub(crate) fn splice(&mut self, head: &mut Head, pages: u64, edits: &[Edit]) -> HlfsResult<()> {
         debug_assert!(edits.windows(2).all(|w| w[0].b <= w[1].a) && edits.iter().all(|e| e.a <= e.b && e.b <= pages));
-        let mut edit = Splice { oid: head.oid, born: head.ver_cur + 1, pages, edits, gone: Vec::new() };
+        let mut edit = Splice::new(head, pages, edits);
         let all = Share { spill: 0, own: 0..edits.len() };
         if head.ext_tree == 0 {
             head.extents = edit.apply(&head.extents, 0, &all);
         } else {
             let (level, kids) = self.splice_node(&mut edit, head.ext_tree, None, (0, pages), &all)?;
             let grows = edits.last().is_some_and(|e| e.b == pages);
-            self.plant(head, level, kids, grows)?;
+            self.plant(&mut edit, head, level, kids, grows)?;
         }
-        self.lose(edit.gone)
+        self.retire(head, edit.gone, edit.nodes)
     }
 
     /// Правка узла со страницами `[first, end)`; возвращает его уровень и
@@ -411,7 +422,7 @@ impl<D: BlockDevice> Volume<D> {
         let kids = match node.body {
             Body::Leaf(extents) => {
                 let list = edit.apply(&extents, first, share);
-                return Ok((0, self.put_nodes(edit, 0, Some(lba), start, Body::Leaf(list), grows)?));
+                return Ok((0, self.put_nodes(edit, 0, Some((lba, node.born)), start, Body::Leaf(list), grows)?));
             }
             Body::Inner(kids) => kids,
         };
@@ -438,12 +449,12 @@ impl<D: BlockDevice> Volume<D> {
             return Ok((node.level, alloc::vec![Kid { first, lba, count: list.len() }]));
         }
         let first = list.first().map_or(first, |k| k.0);
-        Ok((node.level, self.put_nodes(edit, node.level, Some(lba), first, Body::Inner(list), grows)?))
+        Ok((node.level, self.put_nodes(edit, node.level, Some((lba, node.born)), first, Body::Inner(list), grows)?))
     }
 
     /// Правленые узлы, заполненные меньше чем на четверть, — к соседу, если
     /// вместе они не заполнят его больше чем на три четверти.
-    fn join_sparse(&mut self, edit: &Splice<'_>, level: u16, kids: &mut Vec<Kid>, end: u64) -> HlfsResult<()> {
+    fn join_sparse(&mut self, edit: &mut Splice<'_>, level: u16, kids: &mut Vec<Kid>, end: u64) -> HlfsResult<()> {
         let cap = if level == 0 { self.map_limits.leaf } else { self.map_limits.inner };
         let mut at = 0;
         'kids: while at < kids.len() {
@@ -467,8 +478,8 @@ impl<D: BlockDevice> Volume<D> {
                     }
                     _ => continue,
                 };
-                self.drop_run(r.lba, 1);
-                let joined = self.put_nodes(edit, level, Some(l.lba), l.first, body, false)?;
+                edit.nodes.push((r.lba, from.born));
+                let joined = self.put_nodes(edit, level, Some((l.lba, into.born)), l.first, body, false)?;
                 kids.splice(left..left + 2, joined);
                 at = left;
                 continue 'kids;
@@ -478,17 +489,16 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
-    /// Записать узел уровня `level` в блок `lba` (`None` — в новый);
-    /// переполненный делится, пустого не остаётся.
-    fn put_nodes(&mut self, edit: &Splice<'_>, level: u16, lba: Option<u64>, first: u64, body: Body, grows: bool) -> HlfsResult<Vec<Kid>> {
+    /// Записать узел уровня `level` на место прежнего `old` (блок и
+    /// состояние) или в новый блок; переполненный делится, пустого не
+    /// остаётся.
+    fn put_nodes(&mut self, edit: &mut Splice<'_>, level: u16, old: Option<(u64, u32)>, first: u64, body: Body, grows: bool) -> HlfsResult<Vec<Kid>> {
         let (len, cap) = match &body {
             Body::Leaf(l) => (l.len(), self.map_limits.leaf),
             Body::Inner(k) => (k.len(), self.map_limits.inner),
         };
         if len == 0 {
-            if let Some(lba) = lba {
-                self.drop_run(lba, 1);
-            }
+            edit.nodes.extend(old);
             return Ok(Vec::new());
         }
         if level > HLX1_LEVEL_MAX {
@@ -509,10 +519,13 @@ impl<D: BlockDevice> Volume<D> {
             Body::Inner(list) => bodies.extend(list.chunks(size).map(|part| (part[0].0, Body::Inner(part.to_vec())))),
         }
         let mut out = Vec::with_capacity(bodies.len());
-        let mut lba = lba;
+        let mut own = old.filter(|&(_, born)| born > edit.ver_last).map(|(lba, _)| lba);
+        if own.is_none() {
+            edit.nodes.extend(old);
+        }
         for (first, body) in bodies {
-            let near = lba.unwrap_or_else(|| out.last().map_or(self.head_hint(edit.oid), |k: &Kid| k.lba));
-            let at = match lba.take() {
+            let near = out.last().map(|k: &Kid| k.lba).or(old.map(|(lba, _)| lba)).unwrap_or(self.head_hint(edit.oid));
+            let at = match own.take() {
                 Some(lba) => lba,
                 None => self.take_run(near, 1)?,
             };
@@ -531,12 +544,11 @@ impl<D: BlockDevice> Volume<D> {
     /// Корень над узлами `kids` уровня `level`: несколько — надстроить,
     /// один с единственным потомком — опустить, короткий лист — обратно в
     /// голову (с запасом, чтобы не ходить туда-сюда на границе).
-    fn plant(&mut self, head: &mut Head, mut level: u16, mut kids: Vec<Kid>, grows: bool) -> HlfsResult<()> {
-        let edit = Splice { oid: head.oid, born: head.ver_cur + 1, pages: 0, edits: &[], gone: Vec::new() };
+    fn plant(&mut self, edit: &mut Splice<'_>, head: &mut Head, mut level: u16, mut kids: Vec<Kid>, grows: bool) -> HlfsResult<()> {
         while kids.len() > 1 {
             level += 1;
             let list = kids.iter().map(|k| (k.first, k.lba)).collect();
-            kids = self.put_nodes(&edit, level, None, 0, Body::Inner(list), grows)?;
+            kids = self.put_nodes(edit, level, None, 0, Body::Inner(list), grows)?;
         }
         let Some(mut root) = kids.first().map(|k| (k.lba, k.count)) else {
             head.ext_tree = 0;
@@ -546,7 +558,7 @@ impl<D: BlockDevice> Volume<D> {
         while root.1 == 1 && level > 0 || level == 0 && root.1 <= self.map_limits.head / 2 {
             self.read_meta(root.0, &mut buf)?;
             let node = ExtNode::parse(&buf, root.0, head.oid, self.sb.vol_blocks)?;
-            self.drop_run(root.0, 1);
+            edit.nodes.push((root.0, node.born));
             match node.body {
                 Body::Leaf(extents) => {
                     head.extents = extents;
@@ -574,9 +586,9 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(());
         }
         let list = core::mem::take(&mut head.extents);
-        let edit = Splice { oid: head.oid, born: head.ver_cur + 1, pages: 0, edits: &[], gone: Vec::new() };
-        let kids = self.put_nodes(&edit, 0, None, 0, Body::Leaf(list), true)?;
-        self.plant(head, 0, kids, true)
+        let mut edit = Splice::new(head, 0, &[]);
+        let kids = self.put_nodes(&mut edit, 0, None, 0, Body::Leaf(list), true)?;
+        self.plant(&mut edit, head, 0, kids, true)
     }
 
     /// Страницы экстентов больше никому не нужны; вместе с последней
