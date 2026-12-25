@@ -480,6 +480,10 @@ fn journal_info(vol: &mut Volume<FileDevice>) -> bool {
         vol.sb.journal_off,
         vol.sb.journal_off + vol.sb.journal_len
     );
+    let (files, bytes) = vol.waiting_in_ring();
+    if files > 0 {
+        println!("в кольце ждут места {bytes} Б, файлов: {files}");
+    }
     true
 }
 

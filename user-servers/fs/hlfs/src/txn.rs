@@ -64,7 +64,7 @@ impl<D: BlockDevice> Volume<D> {
     /// сверх обещанного: если она не удастся, узлы деревьев, которые она
     /// разделила или изменила, всё равно пойдут в образы. Сброс ждущего
     /// берёт и этот запас.
-    fn undo_room(&self) -> (u64, u64) {
+    pub(crate) fn undo_room(&self) -> (u64, u64) {
         match self.settling || self.owed.files == 0 {
             true => (0, 0),
             false => (4, ((self.log.used() + self.log.free()) / 16).max(4)),
@@ -297,7 +297,7 @@ impl<D: BlockDevice> Volume<D> {
     /// только он.
     pub(crate) fn fits(&self) -> bool {
         let [images, trees, records] = self.coming();
-        self.log.open.ring_blocks(images + trees, records) + self.undo_room().1 <= self.log.free()
+        self.log.open.ring_blocks(images + trees, records, 0) + self.undo_room().1 <= self.log.free()
     }
 
     /// Что уйдёт в кольцо сверх открытой транзакции до конца ближайшего
@@ -333,11 +333,11 @@ impl<D: BlockDevice> Volume<D> {
             return self.checkpoint(SB_DIRTY);
         }
         let due = match self.tended {
-            true => self.log.open.ring_blocks(0, 0) > 4 * self.open_limit(),
+            true => self.log.open.ring_blocks(0, 0, 0) > 4 * self.open_limit(),
             false => self.pressed() || self.commit_due(),
         };
         if due {
-            self.settle_all()?;
+            self.make_ready()?;
             self.commit_open()?;
         }
         Ok(())
@@ -350,7 +350,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// В памяти столько правок, что ждать срока незачем.
     pub fn pressed(&self) -> bool {
-        self.log.open.ring_blocks(0, 0) > self.open_limit()
+        self.log.open.ring_blocks(0, 0, 0) > self.open_limit()
     }
 
     /// Барьеры тома делает его владелец ([`Self::fence`]): по сроку и когда
@@ -363,7 +363,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Первая из незафиксированных операций старше срока (по времени тома).
     fn commit_due(&self) -> bool {
         let due = |born: u64| born != 0 && self.wall_ns.saturating_sub(born) >= COMMIT_DEADLINE_NS;
-        !self.log.open.is_empty() && due(self.log.open.born_ns) || !self.pending.is_empty() && due(self.pending_born)
+        !self.log.open.is_empty() && due(self.log.open.born_ns) || !self.fresh.is_empty() && due(self.fresh_born)
     }
 
     // ---- Фиксация ------------------------------------------------------------------
@@ -396,7 +396,7 @@ impl<D: BlockDevice> Volume<D> {
     /// checkpoint уже отдал другой транзакции.
     pub fn fence(&mut self) -> HlfsResult<Option<u64>> {
         self.barrier_allowed()?;
-        self.settle_all()?;
+        self.make_ready()?;
         self.send_open()?;
         Ok(self.log.step())
     }
@@ -426,7 +426,7 @@ impl<D: BlockDevice> Volume<D> {
     /// позже срока. Отравленному тому барьер не поможет, а внутри группы он
     /// невозможен: владелец спросит снова после неё.
     pub fn unsynced(&self) -> Option<u64> {
-        let pending = !self.log.open.is_empty() || !self.pending.is_empty() || self.log.step().is_some();
+        let pending = !self.log.open.is_empty() || !self.fresh.is_empty() || self.log.step().is_some();
         (pending && !self.poisoned && !self.grouped).then_some(self.changes)
     }
 
@@ -452,25 +452,20 @@ impl<D: BlockDevice> Volume<D> {
         r
     }
 
-    /// Ещё не всё принятое — в открытой транзакции: файл, который сейчас
-    /// уходит на диск, в `pending` уже не числится.
-    fn waits(&self) -> bool {
-        self.settling || !self.pending.is_empty()
-    }
-
-    /// Записать открытую транзакцию в кольцо, если в ней что-то есть.
+    /// Записать открытую транзакцию в кольцо вместе с байтами, которые ждут
+    /// ([`Volume::make_ready`] оставил только то, что поместится).
     fn send_open(&mut self) -> HlfsResult<()> {
-        if self.log.open.is_empty() {
+        if self.log.open.is_empty() && self.fresh.is_empty() {
             return Ok(());
         }
-        let own = self.log.open.ring_blocks(0, 0);
+        let own = self.log.open.ring_blocks(0, 0, 0);
         let images = self.tree_images(&[], 0);
         if own + txn_blocks(images * crate::format::log::RECORD_MAX, images) > self.log.free() {
             return self.checkpoint(SB_DIRTY);
         }
-        self.unordered += u64::from(self.waits());
+        self.unordered += u64::from(self.settling);
         let open = &self.log.open;
-        let mut records = Vec::with_capacity(open.objects.len() + open.taken.len() + open.freed.len() + open.groups.len());
+        let mut records = Vec::with_capacity(open.records());
         records.extend(open.objects.iter().map(|&oid| match self.obj_index(oid) {
             Some(i) => Record::Object(self.objs[i].clone()),
             None => Record::Gone(oid),
@@ -478,9 +473,20 @@ impl<D: BlockDevice> Volume<D> {
         records.extend(open.taken.iter().map(|(&lba, &n)| Record::Taken { lba, n }));
         records.extend(open.freed.iter().map(|&(lba, n)| Record::Freed { lba, n }));
         records.extend(open.groups.iter().map(|&lba| Record::Group { lba, live: self.alloc.group(lba).unwrap_or(0) as u16 }));
-        let r = self.log.send(&mut self.dev, TxnKind::Changes, &records, self.sb.oid_next, self.table.root());
+        // Сначала — чьи байты из кольца уже не нужны, потом новые байты.
+        records.extend(open.settled.iter().map(|&oid| Record::Settled(oid)));
+        let mut stream = Vec::new();
+        records.iter().for_each(|r| r.pack(&mut stream));
+        self.pack_fresh(&mut stream);
+        if self.poses(&stream) {
+            self.settle_all()?;
+            return self.send_open();
+        }
+        let r = self.log.send(&mut self.dev, TxnKind::Changes, stream, self.sb.oid_next, self.table.root());
         self.poisoned |= r.is_err();
-        r
+        r?;
+        self.fresh_sent();
+        Ok(())
     }
 
     /// Checkpoint со снимком для монтирования: хвосты и зеркало индекса на
@@ -507,6 +513,13 @@ impl<D: BlockDevice> Volume<D> {
     /// Разнести журнал по местам и отдать кольцо и удержанные блоки. Ошибка
     /// — исход неизвестен: том только для чтения.
     pub(crate) fn checkpoint(&mut self, state: u32) -> HlfsResult<()> {
+        // Кольцо — единственное место, где лежат байты уже отвеченного
+        // `fsync`. Сюда приходят, отправив их по местам; не вышло — отказ, и
+        // они целы.
+        if !self.logged.is_empty() {
+            self.unordered += 1;
+            return Err(HlfsError::NoSpace);
+        }
         let r = self.checkpoint_inner(state);
         self.poisoned |= r.is_err();
         r
@@ -532,7 +545,8 @@ impl<D: BlockDevice> Volume<D> {
         // Их новые узлы могут лечь на удержанное место, поэтому идут через
         // кольцо, а не прямо домой.
         let bound = self.log.open.blocks.len() + self.tree_images(&[], 0);
-        self.unordered += u64::from(self.waits() && !self.log.open.is_empty());
+        // Файл, который сейчас уходит на диск, среди ждущих уже не числится.
+        self.unordered += u64::from((self.settling || !self.pending.is_empty()) && !self.log.open.is_empty());
         self.alloc.release();
         for (lba, image) in self.table.pack(&self.objs, &mut self.alloc)? {
             self.log.put(lba, image);
@@ -541,7 +555,7 @@ impl<D: BlockDevice> Volume<D> {
             self.log.put(lba, Box::new(image));
         }
         debug_assert!(self.log.open.blocks.len() <= bound, "{} образов, граница {bound}", self.log.open.blocks.len());
-        self.log.send(&mut self.dev, TxnKind::Checkpoint, &[], self.sb.oid_next, self.table.root())?;
+        self.log.send(&mut self.dev, TxnKind::Checkpoint, Vec::new(), self.sb.oid_next, self.table.root())?;
         self.log.settle(&mut self.dev)
     }
 

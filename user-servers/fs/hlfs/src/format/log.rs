@@ -40,6 +40,8 @@
 //! | 4 прогон свободен | lba:u64, n:u32 |
 //! | 5 образ блока | lba:u64 |
 //! | 6 группа (0.6) | lba:u64, живых страниц:u16 (0 — записи о ней нет) |
+//! | 7 байты файла (0.6) | oid:u64, off:u64, mtime:u64, записей:u32, n:u32, n байт |
+//! | 8 байты на месте (0.6) | oid:u64 — записи 7 о нём, что были раньше, не нужны |
 
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
@@ -70,10 +72,17 @@ pub enum Record {
     Image(u64),
     /// Сколько страниц группы осталось живыми — само число, не разница.
     Group { lba: u64, live: u16 },
+    /// Байты, которые записала программа: на своё место в файле они лягут
+    /// позже. `writes` — сколько записей ждёт у файла вместе с этой.
+    Bytes { oid: u64, off: u64, time: u64, writes: u32, data: Vec<u8> },
+    /// Всё, что записано в файл до этой транзакции, — на диске.
+    Settled(u64),
 }
 
-/// Верхняя граница размера записи в потоке.
+/// Верхняя граница размера записи в потоке, кроме [`Record::Bytes`].
 pub const RECORD_MAX: usize = 23;
+/// То же для неё, без самих байт.
+pub const BYTES_HDR: usize = 33;
 
 impl Record {
     pub fn pack(&self, out: &mut Vec<u8>) {
@@ -104,6 +113,17 @@ impl Record {
                 out.extend_from_slice(&lba.to_le_bytes());
                 out.extend_from_slice(&live.to_le_bytes());
             }
+            Record::Bytes { oid, off, time, writes, data } => {
+                out.push(7);
+                [oid, off, time].iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+                out.extend_from_slice(&writes.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(data);
+            }
+            Record::Settled(oid) => {
+                out.push(8);
+                out.extend_from_slice(&oid.to_le_bytes());
+            }
         }
     }
 
@@ -120,6 +140,13 @@ impl Record {
             4 => (Record::Freed { lba: u64_at(1)?, n: u32_at(9)?.into() }, 13),
             5 => (Record::Image(u64_at(1)?), 9),
             6 => (Record::Group { lba: u64_at(1)?, live: buf.get(9..11).map(|b| get_u16(b, 0))? }, 11),
+            7 => {
+                let (off, n) = (u64_at(9)?, u32_at(29)? as usize);
+                let data = buf.get(BYTES_HDR..BYTES_HDR.checked_add(n)?).filter(|d| !d.is_empty())?.to_vec();
+                off.checked_add(n as u64).filter(|&end| end <= MAX_FILE_BYTES)?;
+                (Record::Bytes { oid: u64_at(1)?, off, time: u64_at(17)?, writes: u32_at(25)?, data }, BYTES_HDR + n)
+            }
+            8 => (Record::Settled(u64_at(1)?), 9),
             _ => return None,
         })
     }
@@ -143,6 +170,12 @@ pub struct TxnHeader {
 /// Блоков транзакции с потоком и образами такого размера.
 pub fn txn_blocks(stream: usize, images: usize) -> u64 {
     (1 + stream.saturating_sub(LOG_FIRST).div_ceil(BLK) + images) as u64
+}
+
+/// Блок потока начинался бы с магии заголовка: в кольце, которое читают по
+/// блокам, байты программы не должны быть на неё похожи.
+pub fn poses(stream: &[u8]) -> bool {
+    stream.get(LOG_FIRST..).is_some_and(|rest| rest.chunks(BLK).any(|c| c.starts_with(&MAGIC_HLJT.to_le_bytes())))
 }
 
 /// Транзакция целиком, блок за блоком. `blocks`, `images`, `stream` и
@@ -260,6 +293,9 @@ mod tests {
                 want.push(Record::Freed { lba: i * 3, n: 1 });
                 want.push(Record::Gone(i));
                 want.push(Record::Group { lba: i * 7, live: i as u16 });
+                want.push(Record::Settled(i));
+                let data = alloc::vec![i as u8; 1 + i as usize * 37 % 5000];
+                want.push(Record::Bytes { oid: i, off: i * 11, time: i + 5, writes: i as u32, data });
             }
             want.extend([Record::Image(40), Record::Image(41)]);
             let mut stream = Vec::new();
@@ -272,6 +308,35 @@ mod tests {
             assert!(h.covers(&raw[BLK..]));
             assert_eq!(h.records(head, &raw[BLK..]).unwrap(), want);
             assert_eq!(raw[raw.len() - 1], 2, "образы — в конце");
+        }
+    }
+
+    /// Длина и место байт — в пределах потока и файла.
+    #[test]
+    fn bytes_past_the_end_are_refused() {
+        let mut raw = Vec::new();
+        Record::Bytes { oid: 9, off: 5, time: 1, writes: 1, data: alloc::vec![7; 10] }.pack(&mut raw);
+        assert_eq!(raw.len(), BYTES_HDR + 10);
+        assert!(Record::parse(&raw).is_some());
+        assert!(Record::parse(&raw[..raw.len() - 1]).is_none());
+        for (at, value) in [(9, MAX_FILE_BYTES - 9), (9, u64::MAX - 3)] {
+            let mut bad = raw.clone();
+            bad[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            assert!(Record::parse(&bad).is_none(), "{value:#x}");
+        }
+        raw[29..33].fill(0);
+        assert!(Record::parse(&raw).is_none(), "пустая запись");
+    }
+
+    /// Блок потока, похожий на заголовок, виден до записи в кольцо.
+    #[test]
+    fn a_block_that_begins_like_a_header_is_noticed() {
+        let mut stream = alloc::vec![0; LOG_FIRST + 3 * BLK];
+        assert!(!poses(&stream) && !poses(&stream[..100]));
+        for (at, seen) in [(LOG_FIRST + BLK, true), (LOG_FIRST, true), (LOG_FIRST + 1, false), (0, false)] {
+            stream[at..at + 4].copy_from_slice(&MAGIC_HLJT.to_le_bytes());
+            assert_eq!(poses(&stream), seen, "@{at}");
+            stream[at..at + 4].fill(0);
         }
     }
 

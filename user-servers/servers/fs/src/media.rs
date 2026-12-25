@@ -125,6 +125,9 @@ fn open_hlfs(slice: &Slice) -> Option<Backing> {
             if let Some(txn) = volume.log_damaged {
                 say(&format!("fs: hlfs journal damaged at {txn}: what came after is gone"));
             }
+            if volume.losses > 0 {
+                say(&format!("fs: hlfs: synced bytes of {} files have nowhere to go: a page or a map is damaged", volume.losses));
+            }
             Some(Box::new(HlfsBackend::with_read_only(volume, slice.read_only())))
         }
         Err(error) => {

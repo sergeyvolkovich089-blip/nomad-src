@@ -99,7 +99,7 @@ impl Bench {
     }
 
     fn close(&mut self, oid: u64) {
-        self.vol.settle(oid).unwrap();
+        self.vol.release(oid);
     }
 
     fn file(&mut self, name: &str, bytes: &[u8]) -> u64 {
@@ -174,12 +174,39 @@ fn an_operation_costs_what_it_changes() {
             b.vol.write(cfg, 0, &[i as u8; 1500]).unwrap();
             b.vol.sync().unwrap();
         });
-        row("rewrite 1500 bytes, fsync", r, 3.0, 1.2);
+        // One ring block and one barrier; the page goes home once.
+        row("rewrite 1500 bytes, fsync", r, 1.7, 1.1);
         let r = b.measure(n, |b| for i in 0..n {
             b.tick();
             b.vol.write(cfg, 0, &[i as u8; 1500]).unwrap();
         });
         row("rewrite 1500 bytes, no fsync", r, 0.6, 0.1);
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            b.vol.write(cfg, 0, &[i as u8; 1500]).unwrap();
+            b.vol.sync().unwrap();
+            b.close(cfg);
+        });
+        row("rewrite 1500 bytes, fsync, close", r, 1.7, 1.1);
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            let oid = b.vol.create_in(OID_ROOT, format!("n{i}").as_bytes(), KIND_FILE, &[]).unwrap();
+            b.vol.write(oid, 0, &[i as u8; 6000]).unwrap();
+            b.vol.sync().unwrap();
+            b.close(oid);
+        });
+        row("a new 6000-byte file, fsync, close", r, 10.0, 1.1);
+        // An editor: the new text beside the old one, then over it.
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            let oid = b.vol.create_in(OID_ROOT, b"cfg.new", KIND_FILE, &[]).unwrap();
+            b.vol.write(oid, 0, &[i as u8; 6000]).unwrap();
+            b.vol.sync().unwrap();
+            b.close(oid);
+            b.vol.rename_in(OID_ROOT, b"cfg.new", OID_ROOT, b"cfg").unwrap();
+        });
+        // The old text never went home.
+        row("the same, renamed over the old one", r, 7.0, 1.1);
 
         let big = b.file("big", &vec![5u8; 32 << 20]);
         let mut x = 88172645463325252u64;
@@ -196,7 +223,7 @@ fn an_operation_costs_what_it_changes() {
             b.vol.write(big, x % (8 << 10) * 4096, &[i as u8; 4096]).unwrap();
             b.vol.sync().unwrap();
         });
-        row("4 KiB at random, fsync", r, 8.0, 2.1);
+        row("4 KiB at random, fsync", r, 4.0, 1.1);
 
         let log = b.file("log", &[]);
         let r = b.measure(1024, |b| for i in 0..1024u64 {
@@ -210,7 +237,7 @@ fn an_operation_costs_what_it_changes() {
             b.vol.write(logs, i * 100, &[b'x'; 100]).unwrap();
             b.vol.sync().unwrap();
         });
-        row("append 100 bytes, fsync", r, 7.0, 2.1);
+        row("append 100 bytes, fsync", r, 1.8, 1.1);
 
         let r = b.measure(n, |b| for i in 0..n {
             b.tick();

@@ -419,7 +419,9 @@ fn a_lost_write_is_told_to_its_own_file() {
     }
     volume.commit().unwrap();
     let slice = hlfs_slice(&w.disk);
-    let volume = Volume::mount(slice.clone()).unwrap();
+    let mut volume = Volume::mount(slice.clone()).unwrap();
+    // Every fence sends the pages home, and needs the map for it.
+    volume.logged_max = 0;
     let w = World { cell: cell_on(Box::new(HlfsBackend::new(volume)), slice), ..w };
     let (file, note) = (file as NodeId, w.node("note"));
     let volumes = Lock::new(vec![Watched::new(w.cell.clone())]);
@@ -458,6 +460,26 @@ fn a_lost_write_is_told_to_its_own_file() {
     let after = w.after_power_cut();
     assert_eq!(after.read("note", 6), b"BEHIND");
     assert_eq!(after.read("file", 200 * BLK)[100 * BLK..][..3], [2; 3]);
+}
+
+/// An FSYNC of a few bytes costs one flush, the bytes are safe with it, and
+/// closing the file asks nothing more of the disk.
+#[test]
+fn a_small_fsync_is_one_flush() {
+    let w = World::new();
+    let note = w.node("note");
+    SharedBackend(w.cell.clone()).flush().unwrap();
+    for i in 0..5u8 {
+        w.cell.lock().write(note, 0, &[b'a' + i; 9], 1).unwrap();
+        let before = w.gate.flushes.load(SeqCst);
+        assert_eq!(w.job(1, note, Work::Fence).run(), Ok((0, 0)));
+        assert_eq!(w.gate.flushes.load(SeqCst) - before, 1);
+        w.cell.lock().release(note);
+        assert_eq!(w.cell.lock().unsynced(), None);
+        assert_eq!(w.after_power_cut().read("note", 9), [b'a' + i; 9]);
+    }
+    assert_eq!(SharedBackend(w.cell.clone()).unmount(), Ok(()));
+    assert_eq!(w.after_power_cut().read("note", 9), *b"eeeeeeeee");
 }
 
 /// The three threads of the server at once: files grow on the lane while the

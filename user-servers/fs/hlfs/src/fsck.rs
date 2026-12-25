@@ -158,6 +158,9 @@ fn check_mounted<D: BlockDevice>(vol: &mut Volume<D>, deep: bool, rep: &mut Fsck
             "журнал: зафиксированная транзакция {txn} испорчена — том в состоянии до неё"
         ));
     }
+    if vol.losses > 0 {
+        rep.issue(format!("журнал: записанное в {} файлов не на что наложить — страница или карта испорчена", vol.losses));
+    }
 
     // AG-заголовки.
     let ag0 = sb.journal_off + sb.journal_len;
@@ -270,7 +273,7 @@ fn check_end<D: BlockDevice>(vol: &mut Volume<D>, oid: u64) -> HlfsResult<()> {
         }
     }
     let map = hr.map();
-    let size = vol.stat(oid)?.size;
+    let size = hr.size();
     let last = vol.extents_in(&map, map.pages.saturating_sub(1), map.pages)?.extents.pop();
     if let Some((_, e)) = last {
         let len = vol.last_page_len(oid, &e)?;

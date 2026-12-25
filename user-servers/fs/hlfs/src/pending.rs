@@ -20,12 +20,24 @@
 //! кольцо ([`Owed`]): операция, которой рядом с ним тесно, сперва
 //! отправляет его, а запись, под которую места не обещать, идёт сразу. Тем
 //! же обещанием `ENOSPC` приходит той записи, которой не хватило места.
+//!
+//! **Мелкое с `fsync`.** Забрать — не значит разложить по местам. Байты,
+//! которых мало, фиксация кладёт в кольцо как есть
+//! ([`crate::format::log::Record::Bytes`]) вместе с метаданными: новых
+//! блоков данных в транзакции нет, и ей хватает одного `FLUSH`. Сами
+//! страницы ждут дальше и уходят на диск группой, как и без `fsync`. Файл,
+//! чьи байты в кольце ([`Volume::logged`]), с него снимает запись «байты на
+//! месте» — в той же транзакции, что и его новая карта; checkpoint
+//! освобождает кольцо, поэтому перед ним на места уходит всё.
+//! Монтирование кладёт байты из кольца обратно в память ([`Volume::recall`]).
 
 use crate::block::BlockDevice;
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
 use crate::extents::{Map, MapLimits, Piece};
 use crate::format::extent::{pages_of, Place};
+use crate::format::log::{poses, Record, BYTES_HDR};
+use crate::log::Open;
 use crate::volume::{HeadRef, Volume};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -37,6 +49,19 @@ pub const PENDING_BUDGET: usize = 16 << 20;
 /// прибавляет, а число ждущих — часть версии файла, и у `srv-fs` на него
 /// 24 бита.
 pub const WRITES_MAX: u32 = 1 << 16;
+
+/// Сколько байт одна фиксация кладёт в кольцо вместо мест. Они пишутся
+/// дважды, зато без второго `FLUSH`, а страницы собираются в полные группы.
+/// Измерено на случайных страницах: до 12 на `fsync` блоков пишется меньше,
+/// чем прямо на места, при 25 — на 8% больше, при 32 (это предел) — на 12%.
+pub const LOGGED_MAX: usize = 128 << 10;
+
+/// Сколько файлов с байтами в кольце ждут и закрытыми, прежде чем все они
+/// вместе уйдут на места.
+const LOGGED_FILES: usize = 256;
+
+/// Кусок длиннее идёт на место сразу: группу он заполняет и сам.
+const LOGGED_PIECE: u64 = 64 << 10;
 
 const PAGE: u64 = BLK as u64;
 
@@ -95,7 +120,7 @@ impl Owed {
     }
 
     pub(crate) fn records(&self, limits: &MapLimits) -> usize {
-        self.takes() + self.grown(limits) + self.nodes + 3 * self.old + self.files
+        self.takes() + self.grown(limits) + self.nodes + 3 * self.old + 2 * self.files
     }
 
     /// Свободных блоков, вместе с ростом запаса деревьев AG.
@@ -119,6 +144,11 @@ pub(crate) struct Pending {
     bytes: usize,
     /// Записей: каждая — видимое изменение версии.
     pub(crate) writes: u32,
+    /// Время последней: ждать страницы могут долго, а изменён файл тогда.
+    pub(crate) time: u64,
+    /// Байты, которых нет и в кольце: начало → конец. Соседние промежутки —
+    /// один.
+    fresh: BTreeMap<u64, u64>,
     /// Файл уже растёт: конец его карты учтён.
     grows: bool,
     owed: Owed,
@@ -141,6 +171,53 @@ struct More {
     old: Vec<usize>,
     /// Группа, страниц в ней всего и сколько из них она потеряет.
     hits: Vec<(u64, u16, u64)>,
+}
+
+/// Откуда байты, которым ждать.
+enum Source {
+    /// Запись программы.
+    Write,
+    /// Страницы самого файла переезжают в новую группу.
+    Moved,
+    /// Из кольца, при монтировании.
+    Ring { time: u64, writes: u32 },
+}
+
+/// Байты одного файла, найденные в кольце при монтировании: позднее — поверх
+/// раннего.
+#[derive(Default)]
+pub(crate) struct Logged {
+    /// Начало → байты. Промежутки не соприкасаются.
+    ranges: BTreeMap<u64, Vec<u8>>,
+    time: u64,
+    writes: u32,
+}
+
+impl Logged {
+    pub(crate) fn lay(&mut self, off: u64, data: Vec<u8>, time: u64, writes: u32) {
+        (self.time, self.writes) = (time, writes);
+        let end = off + data.len() as u64;
+        let mut start = off;
+        let mut all = data;
+        if let Some((&a, have)) = self.ranges.range_mut(..=off).next_back() {
+            let (at, len) = ((off - a) as usize, have.len());
+            if at + all.len() <= len {
+                have[at..at + all.len()].copy_from_slice(&all);
+                return;
+            }
+            if at <= len {
+                let mut joined = self.ranges.remove(&a).expect("прогон найден");
+                joined.truncate(at);
+                joined.append(&mut all);
+                (start, all) = (a, joined);
+            }
+        }
+        while let Some((&b, _)) = self.ranges.range(start..=end).next() {
+            let have = self.ranges.remove(&b).expect("прогон найден");
+            all.extend_from_slice(have.get((end - b) as usize..).unwrap_or(&[]));
+        }
+        self.ranges.insert(start, all);
+    }
 }
 
 /// Куда деться записи.
@@ -221,7 +298,37 @@ impl Pending {
             at = to;
         }
         self.size = self.size.max(end);
-        self.writes = self.writes.wrapping_add(1);
+    }
+
+    /// Байты `[a, b)` — только в памяти.
+    fn freshen(&mut self, mut a: u64, mut b: u64) {
+        while let Some((&from, &to)) = self.fresh.range(..=b).next_back().filter(|(_, &to)| to >= a) {
+            self.fresh.remove(&from);
+            (a, b) = (a.min(from), b.max(to));
+        }
+        self.fresh.insert(a, b);
+    }
+
+    fn fresh_bytes(&self) -> usize {
+        self.fresh.iter().map(|(a, b)| (b - a) as usize).sum()
+    }
+
+    /// Байты, которых нет в кольце, с их местом в файле.
+    fn fresh_pieces(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.fresh.iter().flat_map(move |(&a, &b)| {
+            let mut at = a;
+            core::iter::from_fn(move || {
+                let (&page, run) = self.runs.range(..=at / PAGE).next_back().filter(|_| at < b)?;
+                let (from, to) = (at, b.min(page * PAGE + run.len() as u64));
+                at = to;
+                Some((from, &run[(from - page * PAGE) as usize..(to - page * PAGE) as usize]))
+            })
+        })
+    }
+
+    /// Страница ждёт здесь.
+    pub(crate) fn holds(&self, page: u64) -> bool {
+        self.run_of(page).is_some()
     }
 
     /// Всё по порядку; соседние прогоны — одним.
@@ -274,13 +381,13 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(false);
         }
         self.writable()?;
-        let mut verdict = self.try_accept(oid, off, data)?;
+        let mut verdict = self.try_accept(oid, off, data, Source::Write)?;
         if matches!(verdict, Verdict::NoRoom) {
             self.settle_all()?;
             if self.worth_checkpoint() {
                 self.checkpoint(SB_DIRTY)?;
             }
-            verdict = self.try_accept(oid, off, data)?;
+            verdict = self.try_accept(oid, off, data, Source::Write)?;
         }
         Ok(matches!(verdict, Verdict::Accepted))
     }
@@ -292,7 +399,7 @@ impl<D: BlockDevice> Volume<D> {
         self.log.used() > ring / 4 || self.alloc.held_blocks() > (self.alloc.data_blocks() / 2).max(AG_RESERVE_BLOCKS)
     }
 
-    fn try_accept(&mut self, oid: u64, off: u64, data: &[u8]) -> HlfsResult<Verdict> {
+    fn try_accept(&mut self, oid: u64, off: u64, data: &[u8], source: Source) -> HlfsResult<Verdict> {
         let hr = self.load_head(&self.entry_of(oid)?)?;
         let odd = matches!(&*hr, HeadRef::Full(h) if !h.crooked.is_empty());
         let size = self.pending.get(&oid).map_or(hr.size(), |p| p.size);
@@ -318,7 +425,8 @@ impl<D: BlockDevice> Volume<D> {
                 }
             }
             let more = self.more(oid, &hr, &missing, end > hr.size())?;
-            if !self.charge(oid, size, more) {
+            // Байтам из кольца место обещали до обрыва.
+            if !self.charge(oid, size, more, matches!(source, Source::Ring { .. })) {
                 return Ok(Verdict::NoRoom);
             }
         }
@@ -327,6 +435,15 @@ impl<D: BlockDevice> Volume<D> {
         p.put(off, data, &edges);
         p.grows |= end > hr.size();
         self.pending_bytes += p.bytes - bytes;
+        match source {
+            Source::Write => {
+                (p.writes, p.time) = (p.writes.wrapping_add(1), self.wall_ns);
+                p.freshen(off, end);
+                self.note_fresh(oid, self.wall_ns);
+            }
+            Source::Moved => {}
+            Source::Ring { time, writes } => (p.writes, p.time) = (writes, time),
+        }
         Ok(Verdict::Accepted)
     }
 
@@ -380,17 +497,23 @@ impl<D: BlockDevice> Volume<D> {
         Ok(found.extents.len())
     }
 
-    /// Обещать место; `false` — его нет, и ничего не изменилось.
-    fn charge(&mut self, oid: u64, size: u64, more: More) -> bool {
+    /// У файла есть байты, которых нет в кольце; первые из них — с `born`.
+    fn note_fresh(&mut self, oid: u64, born: u64) {
+        if self.fresh.is_empty() {
+            self.fresh_born = born;
+        }
+        self.fresh.insert(oid);
+    }
+
+    /// Обещать место; `false` — его нет, и ничего не изменилось. `always` —
+    /// обещать и тогда.
+    fn charge(&mut self, oid: u64, size: u64, more: More, always: bool) -> bool {
         self.owed.add(&more.owed);
         more.old.iter().for_each(|&ag| self.alloc.owe(ag, 1));
-        if !self.owed_fits() {
+        if !always && !self.owed_fits() {
             self.owed.sub(&more.owed);
             more.old.iter().for_each(|&ag| self.alloc.owe(ag, -1));
             return false;
-        }
-        if self.pending.is_empty() {
-            self.pending_born = self.wall_ns;
         }
         let few = self.few_left();
         let p = self.pending.entry(oid).or_insert_with(|| Pending { size, ..Pending::default() });
@@ -441,7 +564,7 @@ impl<D: BlockDevice> Volume<D> {
                     let (from, to) = (page.max(a), (page + u64::from(e.pages)).min(a + entry.pages()));
                     for (from, to) in self.pending[&oid].missing(from, to) {
                         let mut bytes = alloc::vec![0; ((to * PAGE).min(hr.size()) - from * PAGE) as usize];
-                        let moved = self.read_stored(oid, from * PAGE, &mut bytes).and_then(|()| self.try_accept(oid, from * PAGE, &bytes));
+                        let moved = self.read_stored(oid, from * PAGE, &mut bytes).and_then(|()| self.try_accept(oid, from * PAGE, &bytes, Source::Moved));
                         if !matches!(moved, Ok(Verdict::Accepted)) {
                             return;
                         }
@@ -454,21 +577,47 @@ impl<D: BlockDevice> Volume<D> {
     /// Снять файл с ожидания вместе с обещанным ему местом.
     fn unpend(&mut self, oid: u64) -> Option<Pending> {
         let p = self.pending.remove(&oid)?;
+        self.fresh.remove(&oid);
         self.pending_bytes -= p.bytes;
         self.owed.sub(&p.owed);
         p.old.iter().for_each(|(&ag, &n)| self.alloc.owe(ag, -(n as isize)));
         Some(p)
     }
 
+    /// Байты файла в кольце больше не нужны: они на местах, или места им
+    /// уже не будет. Запись об этом — в той же транзакции, что и правка,
+    /// после которой это так.
+    fn unlog(&mut self, oid: u64) {
+        if self.logged.remove(&oid) {
+            let open = &mut self.log.open;
+            if open.is_empty() {
+                open.born_ns = self.wall_ns;
+            }
+            open.settled.insert(oid);
+        }
+    }
+
+    fn is_file(&self, oid: u64) -> bool {
+        self.obj_index(oid).is_some_and(|i| self.objs[i].kind == KIND_FILE as u8)
+    }
+
     /// Ждущее файла — в открытую транзакцию: целиком (`whole`) или без
     /// остатка дописываний за последней границей кластера.
     fn flush(&mut self, oid: u64, whole: bool) -> HlfsResult<()> {
-        let Some(p) = self.unpend(oid) else { return Ok(()) };
-        if !self.obj_index(oid).is_some_and(|i| self.objs[i].kind == KIND_FILE as u8) {
-            // Объекта больше нет: ждать нечему.
+        let born = self.fresh_born;
+        let p = self.unpend(oid).filter(|_| self.is_file(oid));
+        let Some(mut p) = p else {
+            // Объекта больше нет или байты из кольца не на что было наложить.
+            self.unlog(oid);
             return Ok(());
-        }
-        let (size, writes, grows) = (p.size, p.writes, p.grows);
+        };
+        // Для того, что вернётся в ожидание.
+        let mut again = Pending {
+            size: p.size, writes: p.writes, time: p.time, grows: true, owed: p.owed,
+            fresh: core::mem::take(&mut p.fresh), nodes: core::mem::take(&mut p.nodes), old: core::mem::take(&mut p.old),
+            ..Pending::default()
+        };
+        let (size, time, grows) = (p.size, p.time, p.grows);
         let mut runs = p.joined();
         let mut rest = None;
         let edge = size / u64::from(self.sb.cluster_cap) * (u64::from(self.sb.cluster_cap) / PAGE);
@@ -479,39 +628,56 @@ impl<D: BlockDevice> Volume<D> {
         // Фиксировать, пока файл на диске не весь, рано.
         let outer = core::mem::replace(&mut self.settling, true);
         let pieces: Vec<Piece<'_>> = runs.iter().map(|(page, run)| (*page, &run[..])).collect();
-        let r = self.write_pieces(oid, &pieces);
+        let r = self.write_pieces(oid, &pieces, time);
         self.settling = outer;
         let kept = match &r {
             Ok(()) => {
-                self.log.open.born_ns = match (self.log.open.born_ns, self.pending_born) {
-                    (0, born) | (born, 0) => born,
-                    (a, b) => a.min(b),
-                };
+                if !again.fresh.is_empty() {
+                    self.log.open.born_ns = match (self.log.open.born_ns, born) {
+                        (0, born) | (born, 0) => born,
+                        (a, b) => a.min(b),
+                    };
+                }
                 self.note_content(oid);
-                rest.map(|r| (alloc::vec![r], 0))
+                self.unlog(oid);
+                rest.map(|(page, run)| {
+                    // Остатка в кольце теперь тоже нет.
+                    again.fresh = BTreeMap::from([(page * PAGE, page * PAGE + run.len() as u64)]);
+                    again.writes = 0;
+                    alloc::vec![(page, run)]
+                })
             }
             // Карта файла испорчена: этих байт на диске не будет.
-            Err(HlfsError::Corrupt(_)) => None,
+            Err(HlfsError::Corrupt(_)) => {
+                self.unlog(oid);
+                None
+            }
             // Их уже приняли: ждут дальше.
-            Err(_) => Some((runs.into_iter().chain(rest).collect(), writes)),
+            Err(_) => Some(runs.into_iter().chain(rest).collect()),
         };
-        if let Some((runs, writes)) = kept {
-            self.pend_again(oid, size, runs, writes);
+        if let Some(runs) = kept {
+            if !again.fresh.is_empty() {
+                self.note_fresh(oid, born);
+            }
+            self.pend_again(oid, runs, again);
         }
         r
     }
 
-    /// Вернуть в ожидание то, что на диск не легло. Место ему уже обещали.
-    fn pend_again(&mut self, oid: u64, size: u64, runs: Vec<(u64, Vec<u8>)>, writes: u32) {
+    /// Вернуть в ожидание то, что на диск не легло. Место ему уже обещали:
+    /// сколько надо теперь, скажет карта, а не прочлась она — остаётся
+    /// прежнее обещание.
+    fn pend_again(&mut self, oid: u64, runs: Vec<(u64, Vec<u8>)>, mut p: Pending) {
         let ranges: Vec<(u64, u64)> = runs.iter().map(|(p, r)| (*p, p + pages_of(r.len() as u64))).collect();
         let hr = self.entry_of(oid).and_then(|oe| self.load_head(&oe));
-        // Не прочлась карта — скажет следующий сброс.
-        let more = hr.and_then(|hr| self.more(oid, &hr, &ranges, true)).unwrap_or_default();
-        self.owed.add(&more.owed);
-        more.old.iter().for_each(|&ag| self.alloc.owe(ag, 1));
-        let mut p = Pending { size, writes, grows: true, owed: more.owed, ..Pending::default() };
-        p.nodes.extend(more.nodes);
-        more.old.iter().for_each(|&ag| *p.old.entry(ag).or_default() += 1);
+        if let Ok(more) = hr.and_then(|hr| self.more(oid, &hr, &ranges, true)) {
+            p.owed = more.owed;
+            p.nodes = more.nodes.into_iter().collect();
+            p.old.clear();
+            more.old.iter().for_each(|&ag| *p.old.entry(ag).or_default() += 1);
+        }
+        self.owed.add(&p.owed);
+        p.old.iter().for_each(|(&ag, &n)| self.alloc.owe(ag, n as isize));
         p.bytes = runs.iter().map(|(_, r)| r.len()).sum();
         p.runs = runs.into_iter().collect();
         self.pending_bytes += p.bytes;
@@ -533,11 +699,19 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Последний дескриптор файла закрыт: ждущее — в открытую транзакцию. Об
     /// ошибке спросить уже некому: не лёгшее ждёт барьера в памяти, а
-    /// пропавшее записано в `lost`.
+    /// пропавшее записано в `lost`. Файл, чьи байты все уже в кольце, ждёт и
+    /// закрытым: мелкие файлы с `fsync` лягут на места вместе, а временный
+    /// или заменённый до того — никогда.
     pub fn release(&mut self, oid: u64) {
-        if self.pending.contains_key(&oid) {
-            let _ = self.flush_noted(oid).and_then(|()| self.settle_log());
+        if !self.pending.contains_key(&oid) {
+            return;
         }
+        let safe = self.logged.contains(&oid) && !self.fresh.contains(&oid);
+        if safe && self.logged.len() < LOGGED_FILES {
+            return;
+        }
+        let all: Vec<u64> = if safe { self.logged.iter().copied().collect() } else { alloc::vec![oid] };
+        let _ = all.into_iter().try_for_each(|oid| self.flush_noted(oid)).and_then(|()| self.settle_log());
     }
 
     /// Пропало ли принятое у файла (`None` — у любого): ошибка — один раз,
@@ -553,7 +727,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Ждущее одного файла — в открытую транзакцию (другая операция над
     /// ним); ошибка — ответ тому, кто её затеял.
     pub fn settle(&mut self, oid: u64) -> HlfsResult<()> {
-        if self.pending.contains_key(&oid) {
+        if self.pending.contains_key(&oid) || self.logged.contains(&oid) {
             self.flush(oid, true)?;
             self.settle_log()?;
         }
@@ -563,15 +737,139 @@ impl<D: BlockDevice> Volume<D> {
     /// Всё, что ждёт, — в открытую транзакцию.
     pub fn settle_all(&mut self) -> HlfsResult<()> {
         let outer = core::mem::replace(&mut self.settling, true);
-        let oids: Vec<u64> = self.pending.keys().copied().collect();
+        let oids: Vec<u64> = self.pending.keys().chain(&self.logged).copied().collect();
         let r = oids.into_iter().try_for_each(|oid| self.flush_noted(oid));
         self.settling = outer;
         r
     }
 
+    // ---- Байты в кольце --------------------------------------------------------
+
+    /// Перед фиксацией: крупное — на места, а мелкое останется ждать, и его
+    /// байты заберёт [`Volume::send_open`]. Обещанное место в кольце после
+    /// этого обязано остаться; не останется — на места уходит всё.
+    pub(crate) fn make_ready(&mut self) -> HlfsResult<()> {
+        let mut small = Vec::new();
+        for oid in self.fresh.iter().copied().collect::<Vec<_>>() {
+            let p = &self.pending[&oid];
+            if !self.is_file(oid) || p.fresh.iter().any(|(a, b)| b - a > LOGGED_PIECE) {
+                self.flush_noted(oid)?;
+            } else {
+                small.push((p.fresh_bytes(), oid));
+            }
+        }
+        small.sort_unstable();
+        let mut total: usize = small.iter().map(|s| s.0).sum();
+        while total > self.logged_max {
+            let (bytes, oid) = small.pop().expect("из них и сумма");
+            self.flush_noted(oid)?;
+            total -= bytes;
+        }
+        if !(self.pending.is_empty() && self.logged.is_empty() || self.sends()) {
+            self.settle_all()?;
+        }
+        Ok(())
+    }
+
+    /// Открытая транзакция с байтами ждущего поместится в кольцо, и после
+    /// неё там останется всё обещанное.
+    fn sends(&self) -> bool {
+        let bytes = self.fresh.iter().flat_map(|oid| self.pending[oid].fresh_pieces()).map(|(_, b)| BYTES_HDR + b.len()).sum();
+        let [images, trees, records] = self.coming();
+        let later = Open::default().ring_blocks(images + trees, records, 0) + self.undo_room().1;
+        self.log.open.ring_blocks(0, 0, bytes) + later <= self.log.free()
+    }
+
+    /// Байты, которых в кольце ещё нет, — в поток транзакции.
+    pub(crate) fn pack_fresh(&self, stream: &mut Vec<u8>) {
+        for &oid in &self.fresh {
+            let p = &self.pending[&oid];
+            for (off, data) in p.fresh_pieces() {
+                Record::Bytes { oid, off, time: p.time, writes: p.writes, data: data.to_vec() }.pack(stream);
+            }
+        }
+    }
+
+    /// Поток такой транзакции похож на заголовок другой.
+    pub(crate) fn poses(&self, stream: &[u8]) -> bool {
+        !self.fresh.is_empty() && poses(stream)
+    }
+
+    /// Транзакция с этими байтами записана в кольцо.
+    pub(crate) fn fresh_sent(&mut self) {
+        for oid in core::mem::take(&mut self.fresh) {
+            let p = self.pending.get_mut(&oid).expect("ждёт");
+            self.log.bytes += p.fresh_bytes() as u64;
+            p.fresh.clear();
+            self.logged.insert(oid);
+        }
+    }
+
+    /// Файлов, чьи байты лежат в кольце, а не на местах, и сколько байт у
+    /// них ждёт в памяти.
+    pub fn waiting_in_ring(&self) -> (usize, usize) {
+        (self.logged.len(), self.logged.iter().filter_map(|oid| self.pending.get(oid)).map(|p| p.bytes).sum())
+    }
+
+    /// Обещанное ждущим не больше того, что есть (для тестов).
+    #[doc(hidden)]
+    pub fn promise_holds(&self) -> bool {
+        self.owed.files == 0 || self.owed_fits()
+    }
+
+    /// Байты, найденные в кольце при монтировании, снова ждут. На носитель
+    /// ничего не пишется, но края страниц читаются с него: на испорченную
+    /// страницу или карту байты не наложить, и об этом узнает тот, кто
+    /// спросит о файле. Ошибка устройства — не порча: том не монтируется, и
+    /// байты остаются в кольце.
+    pub(crate) fn recall(&mut self, oid: u64, logged: Logged) -> HlfsResult<()> {
+        if !self.is_file(oid) {
+            return Ok(());
+        }
+        // Даже если наложить нечего: в кольце они есть, пока их не отменят.
+        self.logged.insert(oid);
+        let mut lost = None;
+        let time = match self.stat_stored(oid) {
+            Ok(st) => logged.time.max(st.mtime),
+            Err(HlfsError::Corrupt(_)) => logged.time,
+            Err(e) => return Err(e),
+        };
+        for (off, data) in &logged.ranges {
+            if let Err(e) = self.recall_range(oid, *off, data, time, logged.writes) {
+                if !matches!(e, HlfsError::Corrupt(_)) {
+                    return Err(e);
+                }
+                // Испорчена одна страница: остальные — на место.
+                let mut at = 0;
+                while at < data.len() {
+                    let n = (BLK - (*off as usize + at) % BLK).min(data.len() - at);
+                    match self.recall_range(oid, off + at as u64, &data[at..at + n], time, logged.writes) {
+                        Err(HlfsError::Corrupt(_)) | Ok(()) => at += n,
+                        r => return r,
+                    }
+                }
+                lost = lost.or(Some(e));
+            }
+        }
+        if let Some(e) = lost {
+            self.lost.insert(oid, e);
+            self.losses += 1;
+        }
+        self.index.note_write(oid);
+        Ok(())
+    }
+
+    fn recall_range(&mut self, oid: u64, off: u64, data: &[u8], time: u64, writes: u32) -> HlfsResult<()> {
+        match self.try_accept(oid, off, data, Source::Ring { time, writes })? {
+            Verdict::Accepted => Ok(()),
+            _ => Err(HlfsError::Corrupt(alloc::format!("obj {oid}: байты из журнала с {off} не на что наложить"))),
+        }
+    }
+
     /// Ждущее удалённого объекта больше никому не нужно.
     pub(crate) fn drop_pending(&mut self, oid: u64) {
         self.unpend(oid);
+        self.unlog(oid);
         self.lost.remove(&oid);
     }
 

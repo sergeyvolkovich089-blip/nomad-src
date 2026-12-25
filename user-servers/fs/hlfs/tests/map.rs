@@ -50,6 +50,7 @@ fn shredded(vol: &mut Volume<MemDevice>, path: &str, pages: usize) -> (u64, Vec<
         model[i * PAGE..(i + 1) * PAGE].fill(i as u8 | 2);
         vol.write(oid, (i * PAGE) as u64, &vec![i as u8 | 2; PAGE]).unwrap();
     }
+    vol.settle(oid).unwrap();
     assert!(vol.extents_of(oid).unwrap().len() >= pages - 1);
     (oid, model)
 }

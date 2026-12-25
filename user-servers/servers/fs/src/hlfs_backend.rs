@@ -265,7 +265,8 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
     }
 
     /// The last handle closed: what waits for the file leaves memory for
-    /// the volume's open transaction. Not a fence: that is FSYNC, or the
+    /// the volume's open transaction, unless an FSYNC has put it into the
+    /// journal: then it waits for company. Not a fence: that is FSYNC, or the
     /// server's timer (`unsynced`). An error has no one to answer to: it is
     /// this file's next FSYNC that hears of it (`lost`).
     fn release(&mut self, node: NodeId) {
@@ -730,9 +731,11 @@ mod tests {
         let again = b.stat(readme).expect("alive").version;
         assert!(again != waits && again != before, "every write moves it");
         assert!(fs::pack_qid(fs::FS_KIND_FILE, again).is_some(), "and it fits the wire");
-        // On the medium it is the head's generation alone: two writes that
-        // waited together are one.
+        // An FSYNC changes nothing a reader sees. At home it is the head's
+        // generation alone: two writes that waited together are one.
         b.flush().expect("fsync");
+        assert_eq!(b.stat(readme).expect("alive").version, again);
+        b.unmount().expect("unmount");
         assert_eq!(b.stat(readme).expect("alive").version, 2);
         assert!(b.validate(readme, generation));
     }

@@ -24,7 +24,10 @@
 //!    кольцо от прежнего хвоста не трогают, а после транзакции checkpoint
 //!    в него ничего не пишут: оборванный завершает следующее монтирование,
 //!    прежде чем принять первую операцию.
-//! 4. В кольце всегда есть место под транзакцию checkpoint
+//! 4. Байты мелких записей с `fsync` тоже лежат в кольце
+//!    ([`crate::pending`]), а на места попадают позже. Пока хоть одни из
+//!    них нужны, checkpoint невозможен: сначала они уходят по местам.
+//! 5. В кольце всегда есть место под транзакцию checkpoint
 //!    ([`crate::volume::Volume`] держит запас): место освобождает только он.
 
 use crate::block::{write_retry, BlockDevice};
@@ -33,6 +36,7 @@ use crate::err::{HlfsError, HlfsResult};
 use crate::format::extent::GROUP_PAGES_MAX;
 use crate::format::get_u32;
 use crate::format::log::{build, txn_blocks, Record, TxnHeader, TxnKind, RECORD_MAX};
+use crate::pending::Logged;
 use crate::format::superblock::Superblock;
 use crate::sip::siphash13;
 use alloc::boxed::Box;
@@ -56,6 +60,8 @@ pub(crate) struct Open {
     pub(crate) freed: Vec<(u64, u64)>,
     /// Группы, где изменилось число живых страниц.
     pub(crate) groups: BTreeSet<u64>,
+    /// Файлы, чьи байты из кольца уже на своих местах или никому не нужны.
+    pub(crate) settled: BTreeSet<u64>,
     /// Записаны данные, на которые транзакция ссылается.
     pub(crate) data: bool,
     /// Когда появилась первая правка (`wall_ns`; 0 — неизвестно).
@@ -64,7 +70,12 @@ pub(crate) struct Open {
 
 impl Open {
     pub(crate) fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.objects.is_empty() && self.taken.is_empty() && self.freed.is_empty() && self.groups.is_empty()
+        self.blocks.is_empty() && self.records() == 0
+    }
+
+    /// Записей без образов.
+    pub(crate) fn records(&self) -> usize {
+        self.objects.len() + self.taken.len() + self.freed.len() + self.groups.len() + self.settled.len()
     }
 
     /// Прогон занят этой же транзакцией: она его и забывает, целиком или
@@ -83,12 +94,11 @@ impl Open {
         true
     }
 
-    /// Блоков кольца под неё (верхняя граница); `more` — ещё столько
-    /// образов и записей.
-    pub(crate) fn ring_blocks(&self, images: usize, records: usize) -> u64 {
+    /// Блоков кольца под неё, если прибавятся образы, записи и `bytes`
+    /// байт потока (верхняя граница).
+    pub(crate) fn ring_blocks(&self, images: usize, records: usize, bytes: usize) -> u64 {
         let images = self.blocks.len() + images;
-        let records = self.objects.len() + self.taken.len() + self.freed.len() + self.groups.len() + images + records;
-        txn_blocks(records * RECORD_MAX, images)
+        txn_blocks((self.records() + images + records) * RECORD_MAX + bytes, images)
     }
 }
 
@@ -127,6 +137,8 @@ pub struct Log {
     sent: Option<Sent>,
     /// Отказов операциям, которым не хватило и пустого кольца.
     pub(crate) short: u64,
+    /// Байт файлов, записанных в кольцо.
+    pub(crate) bytes: u64,
 }
 
 /// Состояние журнала для утилит.
@@ -142,6 +154,8 @@ pub struct LogInfo {
     /// Сколько раз операции не хватило и пустого кольца: такая идёт по
     /// частям (§4.9).
     pub short: u64,
+    /// Сколько байт файлов ушло в кольцо с монтирования.
+    pub bytes: u64,
 }
 
 /// Что журнал помнит после хвоста: блоки новее мест и правки таблицы и
@@ -149,6 +163,8 @@ pub struct LogInfo {
 pub(crate) struct Replayed {
     pub(crate) log: Log,
     pub(crate) records: Vec<Record>,
+    /// Байты файлов, которых на своих местах ещё нет.
+    pub(crate) bytes: BTreeMap<u64, Logged>,
     /// Из последней транзакции.
     pub(crate) oid_next: Option<u64>,
     pub(crate) obj_root: Option<u64>,
@@ -158,7 +174,7 @@ pub(crate) struct Replayed {
 
 impl Replayed {
     pub(crate) fn empty(sb: &Superblock) -> Replayed {
-        Replayed { log: Log::empty(sb), records: Vec::new(), oid_next: None, obj_root: None, damaged: None }
+        Replayed { log: Log::empty(sb), records: Vec::new(), bytes: BTreeMap::new(), oid_next: None, obj_root: None, damaged: None }
     }
 }
 
@@ -180,6 +196,7 @@ impl Log {
             open: Open::default(),
             sent: None,
             short: 0,
+            bytes: 0,
         }
     }
 
@@ -200,6 +217,7 @@ impl Log {
             free_blocks: self.free(),
             cached_blocks: self.cache.len(),
             short: self.short,
+            bytes: self.bytes,
         }
     }
 
@@ -249,19 +267,17 @@ impl Log {
 
     /// Записать открытую транзакцию в кольцо. На носителе она после
     /// барьеров: [`Self::passed`] за каждым или [`Self::settle`] сразу.
-    /// `records` — её записи без образов. Место обязано быть
+    /// `stream` — её записи без образов. Место обязано быть
     /// (вызывающий держит запас); ошибка — исход неизвестен.
     pub(crate) fn send<D: BlockDevice>(
         &mut self,
         dev: &mut D,
         kind: TxnKind,
-        records: &[Record],
+        mut stream: Vec<u8>,
         oid_next: u64,
         obj_root: u64,
     ) -> HlfsResult<()> {
         self.settle(dev)?;
-        let mut stream = Vec::new();
-        records.iter().for_each(|r| r.pack(&mut stream));
         self.open.blocks.iter().for_each(|&lba| Record::Image(lba).pack(&mut stream));
         let mut images = Vec::with_capacity(self.open.blocks.len());
         for lba in &self.open.blocks {
@@ -406,6 +422,7 @@ impl Log {
             if h.kind == TxnKind::Checkpoint {
                 // Деревья и таблица в его образах уже учли всё прежнее.
                 out.records.clear();
+                out.bytes.clear();
             }
             let mut images = body[body.len() - h.images as usize * BLK..].chunks_exact(BLK);
             for r in records {
@@ -430,6 +447,10 @@ impl Log {
                             return Err(HlfsError::Corrupt(alloc::format!("log: group {lba} of {live} pages")));
                         }
                         out.records.push(r);
+                    }
+                    Record::Bytes { oid, off, time, writes, data } => out.bytes.entry(oid).or_default().lay(off, data, time, writes),
+                    Record::Settled(oid) => {
+                        out.bytes.remove(&oid);
                     }
                     r => out.records.push(r),
                 }

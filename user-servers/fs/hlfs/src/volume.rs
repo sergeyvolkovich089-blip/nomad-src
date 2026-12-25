@@ -10,7 +10,7 @@ use crate::dirmap::{self, DirMaps, LeafRef};
 use crate::err::{HlfsError, HlfsResult};
 use crate::format::dir::{visit_resident, DirEntryRec, DirEntryRef, Hld1Leaf};
 use crate::extents::{Groups, Map, MapLimits};
-use crate::format::extent::{pages_of, Extent};
+use crate::format::extent::{pages_of, Extent, Place};
 use crate::format::head::{Head, Hlp1Block, MiniHead};
 use crate::format::log::Record;
 use crate::format::objects::ObjEntry;
@@ -164,19 +164,27 @@ pub struct Volume<D: BlockDevice> {
     /// Карты листьев больших каталогов ([`crate::dirmap`]).
     pub(crate) dirs: DirMaps,
     /// Записи, которые ждут в памяти (§4.8; `crate::pending`), сколько в
-    /// них байт, когда принята первая и сколько места им обещано.
+    /// них байт и сколько места им обещано.
     pub(crate) pending: alloc::collections::BTreeMap<u64, Pending>,
     pub(crate) pending_bytes: usize,
-    pub(crate) pending_born: u64,
     pub(crate) owed: Owed,
+    /// Файлы, у которых есть байты только в памяти, и когда появились
+    /// первые из них.
+    pub(crate) fresh: alloc::collections::BTreeSet<u64>,
+    pub(crate) fresh_born: u64,
+    /// Файлы, чьи байты лежат в кольце, а не на своих местах.
+    pub(crate) logged: alloc::collections::BTreeSet<u64>,
+    /// [`crate::pending::LOGGED_MAX`] (другой — для тестов и замеров).
+    #[doc(hidden)]
+    pub logged_max: usize,
     /// Ждущее уходит на диск: фиксировать ещё рано.
     pub(crate) settling: bool,
     /// Файлы, чьё ждущее пропало (карту нельзя прочесть), а спросить о них
     /// ещё не спросили, и сколько таких случаев было всего.
     pub(crate) lost: alloc::collections::BTreeMap<u64, HlfsError>,
     pub losses: u64,
-    /// Сколько раз фиксация прошла раньше ждущего: обещанного места не
-    /// хватило.
+    /// Сколько раз обещанного места не хватило: фиксация прошла раньше
+    /// ждущего или checkpoint отказал, чтобы не потерять байты в кольце.
     pub unordered: u64,
     /// Термовый индекс (0.4, §13; `crate::index`): всегда точен в
     /// памяти, зеркало на носителе догоняет на барьерах.
@@ -266,7 +274,8 @@ impl<D: BlockDevice> Volume<D> {
                 Record::Taken { lba, n } => alloc.take(lba, n)?,
                 Record::Freed { lba, n } => alloc.hold(lba, n),
                 Record::Group { lba, live } => alloc.set_group(lba, (live > 0).then_some(live.into())),
-                Record::Image(_) => {}
+                // Образы и байты файлов журнал отдал отдельно.
+                Record::Image(_) | Record::Bytes { .. } | Record::Settled(_) => {}
             }
         }
         let mount_count = sb.mount_count.wrapping_add(1);
@@ -298,8 +307,11 @@ impl<D: BlockDevice> Volume<D> {
             dirs: DirMaps::default(),
             pending: alloc::collections::BTreeMap::new(),
             pending_bytes: 0,
-            pending_born: 0,
             owed: Owed::default(),
+            fresh: Default::default(),
+            fresh_born: 0,
+            logged: Default::default(),
+            logged_max: crate::pending::LOGGED_MAX,
             settling: false,
             lost: alloc::collections::BTreeMap::new(),
             losses: 0,
@@ -309,6 +321,9 @@ impl<D: BlockDevice> Volume<D> {
             index_repair: false,
         };
         vol.index = vol.index_load(replayed_changes);
+        for (oid, logged) in replayed.bytes {
+            vol.recall(oid, logged)?;
+        }
         Ok(vol)
     }
 
@@ -329,16 +344,14 @@ impl<D: BlockDevice> Volume<D> {
         &self.objs
     }
 
-    /// Голова объекта (fsck/утилиты).
+    /// Голова объекта, какая она на диске: ждущего в ней нет (fsck/утилиты).
     pub fn head_of(&mut self, oid: u64) -> HlfsResult<HeadRef> {
-        self.settle(oid)?;
         let oe = self.entry_of(oid)?;
         Ok(HeadRef::clone(&*self.load_head(&oe)?))
     }
 
-    /// Экстенты объекта (fsck/утилиты).
+    /// Экстенты объекта, какие они на диске (fsck/утилиты).
     pub fn extents_of(&mut self, oid: u64) -> HlfsResult<Vec<Extent>> {
-        self.settle(oid)?;
         let oe = self.entry_of(oid)?;
         let hr = self.load_head(&oe)?;
         let map = hr.map();
@@ -449,7 +462,7 @@ impl<D: BlockDevice> Volume<D> {
     pub fn stat(&mut self, oid: u64) -> HlfsResult<StatOut> {
         let mut st = self.stat_stored(oid)?;
         if let Some(p) = self.pending.get(&oid) {
-            (st.size, st.pending) = (p.size, p.writes);
+            (st.size, st.mtime, st.pending) = (p.size, p.time, p.writes);
         }
         Ok(st)
     }
@@ -697,9 +710,9 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Полная проверка целостности файла (scrub одной страницы нет, но для
-    /// утилит): все страницы payload по всем экстентам.
+    /// утилит): все страницы payload по всем экстентам. Ничего не пишет;
+    /// страница, поверх которой ждёт новая, никому не видна — и не порча.
     pub fn verify_file(&mut self, oid: u64) -> HlfsResult<VerifyReport> {
-        self.settle(oid)?;
         let oe = self.entry_of(oid)?;
         let hr = self.load_head(&oe)?;
         if hr.kind() != KIND_FILE {
@@ -707,9 +720,12 @@ impl<D: BlockDevice> Volume<D> {
         }
         let mut rep = VerifyReport { pages_ok: 0, pages_bad: Vec::new() };
         let mut check = |v: &mut Self, at: Option<u64>, e: &Extent| -> HlfsResult<()> {
-            let bad = v.check_pages(oid, at, e)?;
-            if !e.is_hole() {
+            let mut bad = v.check_pages(oid, at, e)?;
+            if let Place::Group { at: place, .. } = e.place {
                 rep.pages_ok += u64::from(e.pages) - bad.len() as u64;
+                if let (Some(page), Some(p)) = (at, v.pending.get(&oid)) {
+                    bad.retain(|(lba, _)| !p.holds(page + lba - place));
+                }
             }
             rep.pages_bad.extend(bad);
             Ok(())

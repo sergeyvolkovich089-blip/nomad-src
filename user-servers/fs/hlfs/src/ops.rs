@@ -589,20 +589,23 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Готовые страницы файла — на диск, одной операцией; не хватило кольца —
-    /// двумя половинами.
-    pub(crate) fn write_pieces(&mut self, oid: u64, pieces: &[Piece<'_>]) -> HlfsResult<()> {
+    /// двумя половинами. `time` — когда их записали.
+    pub(crate) fn write_pieces(&mut self, oid: u64, pieces: &[Piece<'_>], time: u64) -> HlfsResult<()> {
         let r = self.mutate(|v| {
             let mut head = v.head_for_write(oid)?;
             let gen = head.gen.wrapping_add(1);
-            v.put_pieces(&mut head, gen, pieces)
+            let now = core::mem::replace(&mut v.wall_ns, time);
+            let r = v.put_pieces(&mut head, gen, pieces);
+            v.wall_ns = now;
+            r
         });
         if !(matches!(r, Err(HlfsError::NoSpace)) && self.ring_short) {
             return r;
         }
         let (left, right) = pieces.split_at(pieces.len() / 2);
         if !left.is_empty() {
-            self.write_pieces(oid, left)?;
-            return self.write_pieces(oid, right);
+            self.write_pieces(oid, left, time)?;
+            return self.write_pieces(oid, right, time);
         }
         let (page, bytes) = right[0];
         let half = pages_of(bytes.len() as u64) / 2;
@@ -610,8 +613,8 @@ impl<D: BlockDevice> Volume<D> {
             return r;
         }
         let (left, right) = bytes.split_at(half as usize * BLK);
-        self.write_pieces(oid, &[(page, left)])?;
-        self.write_pieces(oid, &[(page + half, right)])
+        self.write_pieces(oid, &[(page, left)], time)?;
+        self.write_pieces(oid, &[(page + half, right)], time)
     }
 
     pub(crate) fn note_content(&mut self, oid: u64) {
@@ -944,6 +947,10 @@ impl<D: BlockDevice> Volume<D> {
         let (oid, replaced) = self.unlinking(|v, how| v.rename_inner((old_dir, old_name), (new_dir, new_name), how))?;
         if let Some(replaced) = replaced {
             self.forget_object(replaced);
+        }
+        // Время головы — и у того, что ещё ждёт.
+        if let Some(p) = self.pending.get_mut(&oid) {
+            p.time = self.wall_ns;
         }
         // Индекс: перенос записи — (родитель, имя); потомки каталога
         // не трогаются (пути собираются через OID переносимого).

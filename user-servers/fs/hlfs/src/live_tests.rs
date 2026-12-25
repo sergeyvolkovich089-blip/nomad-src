@@ -381,6 +381,7 @@ fn a_shrinking_map_gives_its_nodes_back() {
         vol.write(oid, page * BLK as u64, &[2; BLK]).unwrap();
     }
     let shape = |vol: &mut Volume<Weak>| {
+        vol.settle(oid).unwrap();
         let hr = vol.head_of(oid).unwrap();
         let map = hr.map();
         let found = vol.extents_in(&map, 0, map.pages).unwrap();
@@ -603,8 +604,7 @@ fn a_map_damaged_while_a_write_waits_is_told_once() {
         vol.write(oid, 100 * BLK as u64, &[4; BLK]).unwrap();
         vol.write(good, 0, &[5; BLK]).unwrap();
         let nodes = {
-            // Не `head_of`: он отправил бы ждущее на диск.
-            let hr = vol.entry_of(oid).and_then(|oe| vol.load_head(&oe)).unwrap();
+            let hr = vol.head_of(oid).unwrap();
             vol.extents_in(&hr.map(), 100, 101).unwrap().nodes
         };
         assert_eq!(vol.pending.len(), 2);
@@ -633,6 +633,367 @@ fn a_map_damaged_while_a_write_waits_is_told_once() {
         assert_eq!(vol.read_to_vec(good, 0, BLK as u64).unwrap(), [5; BLK]);
         assert_eq!(vol.read_to_vec(oid, 0, 10).unwrap(), [2; 10]);
         assert!(vol.resolve_path("/next").is_ok());
+    }
+}
+
+/// Том, каким его оставил бы обрыв сейчас.
+fn after_a_cut(vol: &Volume<Weak>) -> Volume<Weak> {
+    Volume::mount(Weak { inner: vol.dev.inner.clone(), fail_in: None }).unwrap()
+}
+
+/// Мелкая запись с `fsync` — в кольце: данных на местах ещё нет, а время и
+/// версия файла после обрыва те же, что видела программа.
+#[test]
+fn a_small_write_is_safe_in_the_ring() {
+    let mut vol = blank();
+    vol.set_time(100);
+    let oid = vol.create("/f", &alloc::vec![1; 40 * BLK]).unwrap();
+    vol.commit().unwrap();
+    let old = vol.extents_of(oid).unwrap();
+    for (time, off) in [(200, 5 * BLK as u64 + 7), (300, 9 * BLK as u64), (400, 5 * BLK as u64 + 50)] {
+        vol.set_time(time);
+        vol.write(oid, off, &[time as u8; 60]).unwrap();
+        vol.sync().unwrap();
+    }
+    vol.set_time(900);
+    vol.sync().unwrap();
+    assert_eq!((vol.extents_of(oid).unwrap(), vol.waiting_in_ring()), (old, (1, 2 * BLK)));
+    let (seen, bytes) = (vol.stat(oid).unwrap(), vol.read_to_vec(oid, 0, 40 * BLK as u64).unwrap());
+    assert_eq!((seen.mtime, seen.pending), (400, 3));
+    let mut back = after_a_cut(&vol);
+    let now = back.stat(oid).unwrap();
+    assert_eq!((now.gen, now.pending, now.mtime, now.size), (seen.gen, 3, 400, seen.size));
+    assert_eq!(back.read_to_vec(oid, 0, 40 * BLK as u64).unwrap(), bytes);
+    assert_eq!((back.waiting_in_ring(), back.unsynced()), ((1, 2 * BLK), None));
+    // На место ложатся со своим временем; `rename` ставит своё.
+    back.set_time(1000);
+    back.settle(oid).unwrap();
+    assert_eq!((back.stat(oid).unwrap().mtime, back.waiting_in_ring()), (400, (0, 0)));
+    vol.rename_in(OID_ROOT, b"f", OID_ROOT, b"g").unwrap();
+    assert_eq!(vol.stat(oid).unwrap().mtime, 900);
+    vol.sync().unwrap();
+    assert_eq!(after_a_cut(&vol).stat(oid).unwrap().mtime, 900);
+}
+
+/// Файл дописывают с `fsync`: группа ушла на место, а остаток за последней
+/// границей кластера ждёт дальше — и снова нужен в кольце.
+#[test]
+fn an_appended_tail_is_logged_again_after_its_group() {
+    let mut dev = MemDevice::new(16384);
+    let opts = MkfsOpts {
+        vol_blocks: 16384, journal_len_blocks: 0, ag_size_blocks: 0, cluster_cap: 16384, uuid: [9; 16], time_ns: 1, embed: Vec::new(),
+    };
+    mkfs(&mut dev, &opts).unwrap();
+    let mut vol = Volume::mount(Weak { inner: dev, fail_in: None }).unwrap();
+    let oid = vol.create("/log", b"").unwrap();
+    let byte = |i: usize| (i / 97) as u8 ^ (i >> 13) as u8;
+    let (mut len, mut kept) = (0, 0);
+    while len < 3 << 20 {
+        let gen = vol.stat(oid).unwrap().gen;
+        let more: Vec<u8> = (len..len + 9001).map(byte).collect();
+        vol.write(oid, len as u64, &more).unwrap();
+        len += more.len();
+        let group = vol.stat(oid).unwrap().gen != gen;
+        vol.sync().unwrap();
+        if group || len % 7 == 0 {
+            let mut back = after_a_cut(&vol);
+            assert_eq!(back.stat(oid).unwrap().size, len as u64);
+            assert!(back.read_to_vec(oid, 0, len as u64).unwrap().iter().enumerate().all(|(i, &b)| b == byte(i)), "{len}");
+            kept += usize::from(group && back.waiting_in_ring().1 > 0);
+        }
+    }
+    assert!(kept >= 2, "остаток ждал {kept} раз");
+}
+
+/// Носитель, который не ответил на одно чтение.
+struct Once(MemDevice, u32);
+
+impl BlockDevice for Once {
+    fn nblocks(&self) -> u64 {
+        self.0.nblocks()
+    }
+    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLK]) -> HlfsResult<()> {
+        self.1 = self.1.wrapping_sub(1);
+        if self.1 == u32::MAX {
+            return Err(HlfsError::Io("чтение отказало".into()));
+        }
+        self.0.read_block(lba, buf)
+    }
+    fn write_block(&mut self, lba: u64, buf: &[u8; BLK], fua: bool) -> HlfsResult<()> {
+        self.0.write_block(lba, buf, fua)
+    }
+    fn flush(&mut self) -> HlfsResult<()> {
+        self.0.flush()
+    }
+}
+
+/// Страница, край которой нужен записи из кольца, испортилась: этих байт
+/// уже не прочесть, остальные на месте, о потере скажут один раз. Прежние
+/// байты кольца не ложатся поверх того, что записали потом.
+#[test]
+fn what_the_ring_cannot_lay_is_told_and_does_not_return() {
+    let page = BLK as u64;
+    let start = || {
+        let mut vol = blank();
+        let oid = vol.create("/f", &alloc::vec![1; 40 * BLK]).unwrap();
+        vol.commit().unwrap();
+        let crate::format::extent::Place::Group { at, .. } = vol.extents_of(oid).unwrap()[0].place else { panic!() };
+        // Конец страницы 4 и вся 5-я — одним куском; 9-я — отдельно.
+        vol.write(oid, 5 * page - 100, &[2; 100 + BLK]).unwrap();
+        vol.write(oid, 9 * page, &[3; BLK]).unwrap();
+        vol.sync().unwrap();
+        (vol, oid, at)
+    };
+    let (mut vol, oid, at) = start();
+    // Носитель, который не отвечает, — не порча: тома нет, байты целы.
+    let whole = vol.dev.inner.clone();
+    let reads = (0..).find(|&n| Volume::mount(Weak { inner: whole.clone(), fail_in: Some(n) }).is_ok()).unwrap();
+    assert!(reads > 5);
+    // И когда он не ответил один раз: последнее чтение — край страницы 4.
+    let mut refused = 0;
+    for n in 0..reads {
+        match Volume::mount(Once(whole.clone(), n)) {
+            Ok(vol) => assert_eq!((vol.losses, vol.waiting_in_ring()), (0, (1, 3 * BLK)), "чтение {n}"),
+            Err(_) => refused += 1,
+        }
+    }
+    assert!(refused > 0 && Volume::mount(Once(whole, reads - 1)).is_err());
+    // Страница, поверх которой ждёт целая новая, никому не нужна.
+    vol.dev.inner.flip_bit((at as usize + 9) * BLK, 1);
+    let rep = fsck_level2(vol.dev.inner.clone());
+    assert!(rep.healthy(), "{}", rep.summary());
+    vol.dev.inner.flip_bit((at as usize + 4) * BLK, 1);
+    assert!(!fsck_level2(vol.dev.inner.clone()).healthy());
+    let mut back = after_a_cut(&vol);
+    assert_eq!((back.losses, back.unsynced()), (1, None));
+    assert_eq!(back.read_to_vec(oid, 5 * page, 10).unwrap(), [2; 10]);
+    assert_eq!(back.read_to_vec(oid, 9 * page, 10).unwrap(), [3; 10]);
+    assert!(back.read_to_vec(oid, 4 * page, 10).is_err());
+    // Новое — поверх, тоже через кольцо, и ещё раз обрыв.
+    back.write(oid, 5 * page, &[7; BLK]).unwrap();
+    assert!(matches!(back.sync(), Err(HlfsError::Corrupt(_))));
+    back.sync().unwrap();
+    let mut again = after_a_cut(&back);
+    assert_eq!(again.read_to_vec(oid, 5 * page, 10).unwrap(), [7; 10]);
+    // Всё, что было в файле, забыто вместе с ним усечённым.
+    assert!(again.truncate(oid, 0).is_err(), "о потере — тому, кто пришёл первым");
+    again.truncate(oid, 0).unwrap();
+    again.truncate(oid, 40 * page).unwrap();
+    again.sync().unwrap();
+    let mut last = after_a_cut(&again);
+    assert_eq!((last.losses, last.waiting_in_ring()), (0, (0, 0)));
+    assert!(last.read_to_vec(oid, 0, 40 * page).unwrap().iter().all(|&b| b == 0));
+    last.commit().unwrap();
+    assert!(fsck_level2(last.into_device().inner).healthy());
+
+    // Наложить нечего совсем: файл не ждёт, но кольцо о нём помнит.
+    let (mut vol, oid, _) = start();
+    vol.commit().unwrap();
+    let crate::format::extent::Place::Group { at, .. } = vol.extents_of(oid).unwrap()[0].place else { panic!() };
+    vol.write(oid, 10, &[8; 20]).unwrap();
+    vol.sync().unwrap();
+    vol.dev.inner.flip_bit(at as usize * BLK, 1);
+    let mut back = after_a_cut(&vol);
+    assert_eq!((back.losses, back.waiting_in_ring(), back.unsynced()), (1, (1, 0), None));
+    let mut copy = after_a_cut(&vol);
+    copy.commit().unwrap();
+    assert_eq!((copy.waiting_in_ring(), after_a_cut(&copy).losses), ((0, 0), 0));
+    back.set_tended(true);
+    assert!(back.truncate(oid, 0).is_err());
+    back.truncate(oid, 0).unwrap();
+    back.write(oid, 0, &[5; 6]).unwrap();
+    back.sync().unwrap();
+    let mut last = after_a_cut(&back);
+    assert_eq!((last.losses, last.stat(oid).unwrap().size, last.read_to_vec(oid, 0, 6).unwrap()), (0, 6, alloc::vec![5; 6]));
+    last.commit().unwrap();
+    assert!(fsck_level2(last.into_device().inner).healthy());
+}
+
+/// Мелкие файлы, записанные с `fsync` и закрытые, ждут вместе, но не без
+/// счёта; временный так и не попадает на место.
+#[test]
+fn closed_files_wait_together() {
+    let mut vol = blank();
+    vol.set_tended(true);
+    let mut files = Vec::new();
+    let (mut most, mut together) = (0, 0);
+    for i in 0..1500u64 {
+        let oid = vol.create(&format!("/{i}"), b"").unwrap();
+        vol.write(oid, 0, &alloc::vec![i as u8; 700]).unwrap();
+        if i % 100 == 7 {
+            // Без `fsync` закрытие отправляет его, как и раньше.
+            vol.release(oid);
+            assert!(!vol.pending.contains_key(&oid));
+        }
+        vol.sync().unwrap();
+        let waited = vol.waiting_in_ring().0;
+        vol.release(oid);
+        most = most.max(waited);
+        together += usize::from(waited > 1 && vol.waiting_in_ring().0 == 0);
+        files.push((oid, i));
+    }
+    assert!(most == 256 && together >= 4, "{most} файлов, вместе ушли {together} раз");
+    let mut back = after_a_cut(&vol);
+    assert_eq!((back.waiting_in_ring(), back.losses), (vol.waiting_in_ring(), 0));
+    for &(oid, i) in &files {
+        assert_eq!(back.read_to_vec(oid, 0, 700).unwrap(), [i as u8; 700]);
+    }
+    back.commit().unwrap();
+    assert!(fsck_level2(back.into_device().inner).healthy());
+
+    vol.commit().unwrap();
+    let free = vol.df().free_blocks;
+    for i in 0..50u8 {
+        let oid = vol.create("/tmp", b"").unwrap();
+        vol.write(oid, 0, &alloc::vec![i; 9 * BLK]).unwrap();
+        vol.sync().unwrap();
+        vol.release(oid);
+        vol.remove("/tmp").unwrap();
+    }
+    assert_eq!(vol.waiting_in_ring(), (0, 0));
+    vol.commit().unwrap();
+    assert_eq!(vol.df().free_blocks, free);
+    assert!(fsck_level2(vol.into_device().inner).healthy());
+    assert_eq!(files.len(), 1500);
+}
+
+/// Сброс, которому носитель отказал в чтении, ничего не теряет: ни байт в
+/// кольце, ни тех, которых там ещё нет. И кольцо с такими байтами не отдают.
+#[test]
+fn a_refused_flush_keeps_what_is_in_the_ring_and_what_is_not() {
+    let mut vol = blank();
+    vol.map_limits = crate::extents::MapLimits { head: 4, leaf: 8, inner: 8 };
+    let oid = vol.create("/f", &alloc::vec![1; 200 * BLK]).unwrap();
+    for page in (0..200).step_by(2) {
+        vol.write(oid, page * BLK as u64, &[2; BLK]).unwrap();
+    }
+    vol.commit().unwrap();
+    let mut vol = Volume::mount(vol.into_device()).unwrap();
+    vol.write(oid, 100 * BLK as u64, &[4; BLK]).unwrap();
+    vol.sync().unwrap();
+    vol.write(oid, 101 * BLK as u64, &[5; BLK]).unwrap();
+    let owed = vol.owed;
+    vol.dev.fail_in = Some(0);
+    assert!(matches!(vol.settle_all(), Err(HlfsError::Io(_))));
+    vol.dev.fail_in = None;
+    assert_eq!((vol.waiting_in_ring(), vol.owed, vol.unordered), ((1, 2 * BLK), owed, 0));
+    assert_eq!(after_a_cut(&vol).read_to_vec(oid, 100 * BLK as u64, 10).unwrap(), [4; 10]);
+    assert!(matches!(vol.checkpoint(SB_DIRTY), Err(HlfsError::NoSpace)));
+    assert!(!vol.poisoned && vol.unordered == 1);
+    vol.sync().unwrap();
+    assert_eq!(vol.waiting_in_ring(), (1, 2 * BLK));
+    let mut back = after_a_cut(&vol);
+    assert_eq!(back.read_to_vec(oid, 100 * BLK as u64, 10).unwrap(), [4; 10]);
+    assert_eq!(back.read_to_vec(oid, 101 * BLK as u64, 10).unwrap(), [5; 10]);
+    // А порча карты — потеря: о ней сказано, и в кольце тех байт больше нет,
+    // даже если карта снова читается.
+    let hr = back.head_of(oid).unwrap();
+    let node = *back.extents_in(&hr.map(), 100, 101).unwrap().nodes.last().unwrap() as usize;
+    back.dev.inner.flip_bit(node * BLK + 100, 1);
+    assert!(matches!(back.settle(oid), Err(HlfsError::Corrupt(_))));
+    back.dev.inner.flip_bit(node * BLK + 100, 1);
+    back.write(oid, 100 * BLK as u64, &[6; BLK]).unwrap();
+    back.settle(oid).unwrap();
+    back.sync().unwrap();
+    let mut back = after_a_cut(&back);
+    assert_eq!(back.read_to_vec(oid, 100 * BLK as u64, 10).unwrap(), [6; 10]);
+    assert_eq!(back.read_to_vec(oid, 101 * BLK as u64, 10).unwrap(), [1; 10]);
+    back.commit().unwrap();
+    assert!(fsck_level2(back.into_device().inner).healthy());
+}
+
+/// Удалённый файл не возвращается вместе с байтами, которые от него остались
+/// в кольце; место они не держат.
+#[test]
+fn bytes_of_a_removed_file_go_with_it() {
+    for (replaced, more) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut vol = blank();
+        let oid = vol.create("/f", &alloc::vec![1; 10 * BLK]).unwrap();
+        let other = vol.create("/g", b"other").unwrap();
+        vol.commit().unwrap();
+        vol.write(oid, 100, &[2; 100]).unwrap();
+        vol.sync().unwrap();
+        // Удаление фиксирует само себя раньше, чем о файле забудут.
+        vol.set_time(1);
+        if more {
+            vol.write(oid, 300, &[2; 100]).unwrap();
+        }
+        vol.create("/old", b"").unwrap();
+        vol.set_time(10 * COMMIT_DEADLINE_NS);
+        if replaced {
+            vol.rename_in(OID_ROOT, b"g", OID_ROOT, b"f").unwrap();
+        } else {
+            vol.remove("/f").unwrap();
+        }
+        assert_eq!((vol.waiting_in_ring(), vol.owed), ((0, 0), Default::default()));
+        for _ in 0..2 {
+            let mut back = after_a_cut(&vol);
+            assert_eq!((back.waiting_in_ring(), back.losses, back.unsynced()), ((0, 0), 0, None));
+            assert!(back.stat(oid).is_err());
+            assert_eq!(back.read_to_vec(other, 0, 5).unwrap(), b"other");
+            assert!(fsck_level2(back.dev.inner.clone()).healthy());
+            vol.sync().unwrap();
+        }
+        vol.commit().unwrap();
+        assert!(fsck_level2(vol.into_device().inner).healthy());
+    }
+}
+
+/// Блок кольца, который начинался бы с магии заголовка, программа записать
+/// не может, как ни сдвигай байты.
+#[test]
+fn a_program_cannot_forge_a_header_in_the_ring() {
+    let mut logged = 0;
+    for shift in 0..4 {
+        let mut vol = blank();
+        let oid = vol.create("/f", &alloc::vec![1; 40 * BLK]).unwrap();
+        vol.commit().unwrap();
+        let txn = vol.log.info().txn_next;
+        let forged: Vec<u8> = MAGIC_HLJT.to_le_bytes().into_iter().cycle().skip(shift).take(12 * BLK).collect();
+        vol.write(oid, 3 * BLK as u64, &forged).unwrap();
+        vol.sync().unwrap();
+        logged += usize::from(vol.waiting_in_ring().0 > 0);
+        let info = vol.log.info();
+        let (from, n) = (info.tail, info.used_blocks);
+        let mut buf = [0; BLK];
+        let heads = (from..from + n).filter(|&lba| {
+            vol.dev.inner.read_block(lba, &mut buf).unwrap();
+            buf.starts_with(&MAGIC_HLJT.to_le_bytes())
+        });
+        assert_eq!(heads.count() as u64, info.txn_next - txn, "сдвиг {shift}");
+        assert_eq!(after_a_cut(&vol).read_to_vec(oid, 3 * BLK as u64, forged.len() as u64).unwrap(), forged);
+    }
+    assert_eq!(logged, 3, "прямо на место уходит только похожее");
+}
+
+/// Срок фиксации считают от первой записи, которой в кольце ещё нет, а не от
+/// тех, что давно в нём ждут.
+#[test]
+fn what_is_in_the_ring_has_no_deadline() {
+    let mut vol = blank();
+    let step = COMMIT_DEADLINE_NS / 4;
+    vol.set_time(step);
+    let oid = vol.create("/f", &alloc::vec![1; 40 * BLK]).unwrap();
+    vol.write(oid, 0, &[2; 10]).unwrap();
+    vol.sync().unwrap();
+    for n in 0..9u64 {
+        let txn = vol.log.info().txn_next;
+        // Та же страница: места под неё уже не просят.
+        for k in 1..=5 {
+            vol.set_time((20 * (n + 1) + k) * step);
+            vol.write(oid, 10 * k, &[3; 10]).unwrap();
+            let sent = vol.log.info().txn_next - txn;
+            assert_eq!(sent, u64::from(k == 5), "круг {n}, четверть {k}");
+        }
+        assert_eq!(vol.unsynced(), None);
+        if n % 3 == 2 {
+            // Ушло на место в открытую транзакцию — и её срок с этого часа.
+            vol.settle(oid).unwrap();
+            assert_eq!(vol.log.info().txn_next, txn + 1);
+            vol.sync().unwrap();
+            vol.write(oid, 0, &[2; 10]).unwrap();
+            vol.sync().unwrap();
+        }
     }
 }
 
@@ -700,9 +1061,13 @@ fn promised(seeds: impl Iterator<Item = u64>) -> [f64; 4] {
                 let r = vol.write(oid, off, &alloc::vec![round; 1 + rnd(len) as usize]);
                 assert!(matches!(r, Ok(()) | Err(HlfsError::NoSpace)), "{r:?}");
             }
+            // Половина ждёт с байтами в кольце: сброс скажет ему об этом.
+            if rnd(2) == 0 {
+                vol.sync().unwrap();
+            }
             let left = |vol: &Volume<Weak>| {
                 let (open, [images, trees, records]) = (&vol.log.open, vol.coming());
-                let known = open.objects.len() + open.taken.len() + open.freed.len() + open.groups.len();
+                let known = open.records();
                 let blocks = vol.owed.blocks(&vol.map_limits) as i64 - vol.alloc.data_blocks() as i64;
                 [(open.blocks.len() + images + trees) as i64, trees as i64, (known + records) as i64, blocks]
             };
@@ -792,12 +1157,29 @@ fn kept(seed: u64) -> usize {
                 next += 1;
             }),
             5..=6 => vol.truncate(oid, rnd(size + 1)),
-            7 if rnd(10) == 0 => vol.sync(),
+            // На половине томов `fsync` — дело обычное: много ждёт в кольце.
+            7 if seed % 2 == 0 || rnd(10) == 0 => vol.sync(),
             _ => vol.write(oid, rnd(size / BLK as u64 + 1) * BLK as u64 % (size + 1), &alloc::vec![3; 1 + rnd(3 * BLK as u64) as usize]),
         };
         assert!(matches!(r, Ok(()) | Err(HlfsError::NoSpace)), "seed {seed}: {r:?}");
         promise_holds(&mut vol).unwrap_or_else(|e| panic!("seed {seed}, после {what}: {e}"));
         waited += usize::from(!vol.pending.is_empty());
+        // И после обрыва: байты из кольца снова ждут, место обещано им же.
+        if what == 7 && vol.unsynced().is_none() && rnd(15) == 0 {
+            let mut copy = Volume::mount(Weak { inner: vol.dev.inner.clone(), fail_in: None }).unwrap();
+            // Байт в памяти может быть меньше: переехавшие страницы целы и на
+            // прежнем месте.
+            assert_eq!(copy.waiting_in_ring().0, vol.waiting_in_ring().0, "seed {seed}");
+            assert_eq!((copy.unsynced(), copy.losses), (None, 0));
+            promise_holds(&mut copy).unwrap_or_else(|e| panic!("seed {seed}, после монтирования: {e}"));
+            for &(_, oid) in &names {
+                let (a, b) = (vol.stat(oid).unwrap(), copy.stat(oid).unwrap());
+                assert_eq!((a.size, a.gen, a.pending, a.mtime), (b.size, b.gen, b.pending, b.mtime), "seed {seed}");
+                assert_eq!(vol.read_to_vec(oid, 0, a.size).unwrap(), copy.read_to_vec(oid, 0, a.size).unwrap(), "seed {seed}");
+            }
+            copy.commit().unwrap();
+            assert!(fsck_level2(copy.into_device().inner).healthy(), "seed {seed}");
+        }
     }
     vol.commit().unwrap();
     assert!(fsck_level2(vol.into_device().inner).healthy(), "seed {seed}");

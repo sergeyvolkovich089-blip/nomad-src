@@ -321,6 +321,14 @@ impl Run {
             }
             n @ 1..=3 => return self.barrier(n == 3),
             4..=5 => return self.fence(),
+            6..=7 => {
+                // The last handle closed: what the log holds may wait on.
+                if let Some(path) = self.pick(false) {
+                    let oid = self.oid(&path);
+                    self.vol.release(oid);
+                }
+                return Ok(());
+            }
             _ => self.change()?,
         };
         self.noted(what);
@@ -361,21 +369,46 @@ fn short(t: &Tree) -> String {
         .join(" ")
 }
 
+/// The media as they are: a look at a volume must not change it.
+struct ReadOnly<'a>(&'a Media);
+
+impl BlockDevice for ReadOnly<'_> {
+    fn nblocks(&self) -> u64 {
+        self.0.len
+    }
+    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLK]) -> HlfsResult<()> {
+        *buf = self.0.get(lba);
+        Ok(())
+    }
+    fn write_block(&mut self, lba: u64, _: &[u8; BLK], _: bool) -> HlfsResult<()> {
+        panic!("a check writes block {lba}")
+    }
+    fn flush(&mut self) -> HlfsResult<()> {
+        panic!("a check flushes")
+    }
+}
+
 /// Files without a name that still hold their blocks, and extents that do not
 /// lie behind their group's header.
 fn sound(media: &Media, when: &str) -> [u64; 2] {
-    let rep = fsck_level2(Recorder::new(media.clone()));
+    let rep = fsck_level2(ReadOnly(media));
     // A torn superblock copy is what the other two are for.
     let bad: Vec<_> = rep.issues.iter().filter(|i| !i.contains("superblock") && !i.contains("копий суперблока")).collect();
     assert!(bad.is_empty(), "{when}: {bad:?}");
     [rep.dying, rep.apart]
 }
 
-fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> [u64; 2] {
+/// Also: how many files have bytes that only the log holds.
+fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> [u64; 3] {
     let media = cut(base, &run.vol.dev.events, at, rng);
     let when = format!("seed {seed}, cut at {at} of {}", run.vol.dev.events.len());
     let mut vol = Volume::mount(Recorder::new(media.clone())).unwrap_or_else(|e| panic!("{when}: mount: {e}"));
     assert_eq!(vol.log_damaged, None, "{when}: a cut is not damage");
+    // What the log holds waits again, with its room, and is no news to the
+    // volume's owner.
+    assert!(vol.promise_holds(), "{when}: no room for {:?}", vol.waiting_in_ring());
+    assert_eq!((vol.unsynced(), vol.losses), (None, 0), "{when}");
+    let logged = vol.waiting_in_ring().0 as u64;
     let got = read_tree(&mut vol).unwrap_or_else(|e| panic!("{when}: {e}"));
     // A forced write the cut fell on may have had no answer yet, and then
     // neither had the barrier that ends with it.
@@ -399,26 +432,41 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> [u64; 
     let found = sound(&media, &when);
     assert!(vol.dev.events.is_empty(), "{when}: a mount writes nothing");
     // The recovered volume takes writes, and a cut in the middle of those
-    // brings back the same tree, with the new file or without it.
+    // brings back the same tree, without them or with the first ones.
     vol.set_time(run.clock + 1);
     let new = "/after-the-cut";
+    let mut trees = vec![got.clone()];
     vol.create(new, &[7; 9000]).unwrap_or_else(|e| panic!("{when}: create: {e}"));
-    vol.commit().unwrap_or_else(|e| panic!("{when}: commit: {e}"));
+    let mut tree = got.clone();
+    tree.insert(new.into(), Node::File(vec![7; 9000]));
+    trees.push(tree.clone());
+    let files: Vec<_> = got.iter().filter_map(|(p, n)| matches!(n, Node::File(b) if !b.is_empty()).then_some(p)).collect();
+    if !files.is_empty() {
+        let path = files[rng.below(files.len() as u64) as usize];
+        let Some(Node::File(b)) = tree.get_mut(path) else { unreachable!() };
+        let off = rng.below(b.len() as u64) as usize;
+        let oid = vol.resolve_path(path).unwrap().oid;
+        vol.write(oid, off as u64, &[9; 300]).unwrap_or_else(|e| panic!("{when}: write: {e}"));
+        b.resize(b.len().max(off + 300), 0);
+        b[off..off + 300].fill(9);
+        trees.push(tree);
+    }
+    let small = rng.one_in(2);
+    if small { vol.sync() } else { vol.commit() }.unwrap_or_else(|e| panic!("{when}: commit: {e}"));
+    assert_eq!(vol.unordered, 0, "{when}");
     assert_eq!(sound(&vol.dev.media, &format!("{when}, after a write"))[0], 0, "{when}: blocks nobody frees");
     let at = rng.below(vol.dev.events.len() as u64 + 1) as usize;
     let again = cut(&media, &vol.dev.events, at, rng);
     let when = format!("{when}, again at {at} of {}", vol.dev.events.len());
     let mut second = Volume::mount(Recorder::new(again.clone())).unwrap_or_else(|e| panic!("{when}: mount: {e}"));
-    let mut tree = read_tree(&mut second).unwrap_or_else(|e| panic!("{when}: {e}"));
-    if let Some(node) = tree.remove(new) {
-        assert!(node == Node::File(vec![7; 9000]), "{when}: the new file");
-    }
-    assert!(tree == got, "{when}: the second recovery differs\n {}\n {}", short(&got), short(&tree));
+    let tree = read_tree(&mut second).unwrap_or_else(|e| panic!("{when}: {e}"));
+    assert!(trees.contains(&tree), "{when}: the second recovery differs\n {}\n {}", short(&got), short(&tree));
+    assert!(second.promise_holds(), "{when}: no room for {:?}", second.waiting_in_ring());
     sound(&again, &when);
     second.create("/after-two", &[8; 5000]).unwrap_or_else(|e| panic!("{when}: create: {e}"));
     second.commit().unwrap_or_else(|e| panic!("{when}: commit: {e}"));
     sound(&second.dev.media, &format!("{when}, after a write"));
-    found
+    [found[0], found[1], logged]
 }
 
 fn env(name: &str, default: u64) -> u64 {
@@ -448,20 +496,24 @@ fn start(seed: u64, holes: usize) -> (Run, Media) {
     Run::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), [64, 128, 512][seed as usize % 3], holes)
 }
 
-/// Of the cuts, how many left files without a name, and extents lying apart.
-fn cuts(run: &Run, base: &Media, seed: u64, default: u64) -> [u64; 2] {
+/// Of the cuts, how many left files without a name, extents lying apart, and
+/// how many left bytes in the log.
+fn cuts(run: &Run, base: &Media, seed: u64, default: u64) -> [u64; 3] {
+    assert_eq!(run.vol.unordered, 0, "seed {seed}: committed before what waited");
     let mut rng = Rng(seed + 77);
-    let mut found = [0; 2];
+    let mut found = [0; 3];
     for _ in 0..env("HLFS_CRASH_CUTS", default) {
         let at = rng.below(run.vol.dev.events.len() as u64 + 1) as usize;
         let after = check(run, base, at, &mut rng, seed);
-        found = [found[0] + after[0].min(1), found[1] + after[1]];
+        found = [found[0] + after[0].min(1), found[1] + after[1], found[2] + after[2].min(1)];
     }
     found
 }
 
 #[test]
 fn a_cut_at_any_request_leaves_a_state_the_program_has_seen() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let (all, logged) = (AtomicU64::new(0), AtomicU64::new(0));
     seeds(24, |seed| {
         let (mut run, base) = start(seed, 0);
         // Tries again are not seen in the log: the device ends the same.
@@ -470,8 +522,12 @@ fn a_cut_at_any_request_leaves_a_state_the_program_has_seen() {
         for _ in 0..120 {
             run.go(seed);
         }
-        cuts(&run, &base, seed, 40);
+        logged.fetch_add(cuts(&run, &base, seed, 40)[2], Relaxed);
+        all.fetch_add(env("HLFS_CRASH_CUTS", 40), Relaxed);
     });
+    let (all, logged) = (all.into_inner(), logged.into_inner());
+    println!("{logged} cuts of {all} left bytes in the log");
+    assert!(logged > all / 10);
 }
 
 /// The same with free space in hundreds of pieces: its trees have several
