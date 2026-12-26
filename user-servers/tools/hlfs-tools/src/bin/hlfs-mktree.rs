@@ -75,15 +75,18 @@ fn run(image: &Path, dir: &Path, size_mib: u64) -> Result<usize, String> {
         embed: Vec::new(),
     };
     {
-        let mut dev = FileDevice::create(image, size_bytes).map_err(|e| format!("create {}: {e}", image.display()))?;
+        let dev = FileDevice::create(image, size_bytes).map_err(|e| format!("create {}: {e}", image.display()))?;
+        // Nobody reads the image before it is done: one sync, at the end.
+        let mut dev = dev.without_barriers();
         mkfs(&mut dev, &opts).map_err(|e| format!("mkfs: {e}"))?;
     }
     let dev = FileDevice::open(image, false).map_err(|e| format!("open {}: {e}", image.display()))?;
-    let mut vol = Volume::mount(dev).map_err(|e| format!("mount: {e}"))?;
+    let mut vol = Volume::mount(dev.without_barriers()).map_err(|e| format!("mount: {e}"))?;
     vol.set_time(time_ns);
     let mut files = 0;
     copy_dir(&mut vol, dir, "", &mut files)?;
     vol.commit().map_err(|e| format!("commit: {e}"))?;
+    vol.dev.finish().map_err(|e| format!("sync {}: {e}", image.display()))?;
     Ok(files)
 }
 
