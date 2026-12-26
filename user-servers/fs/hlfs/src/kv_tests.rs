@@ -36,7 +36,7 @@ fn height(vol: &mut Vol) -> u16 {
 fn healthy(vol: &Vol) {
     // Записи здесь выдуманные, и объектов у них нет.
     let rep = fsck_level2(vol.dev.clone());
-    let bad: Vec<_> = rep.issues.iter().filter(|i| !i.contains("запись вида")).collect();
+    let bad: Vec<_> = rep.issues.iter().filter(|i| !i.contains("запись неизвестного вида")).collect();
     assert!(bad.is_empty(), "{bad:?}");
 }
 

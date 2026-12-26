@@ -18,7 +18,7 @@ use hlfs::extents::MapLimits;
 use hlfs::fsck::fsck_level2;
 use hlfs::mkfs::{mkfs, MkfsOpts};
 use hlfs::versions::VERSION_EVERY_NS;
-use hlfs::volume::{HeadRef, Volume};
+use hlfs::volume::Volume;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -31,30 +31,43 @@ struct File {
     old: BTreeMap<u32, (u64, Vec<u8>)>,
 }
 
-type Tree = BTreeMap<String, File>;
+/// The named files, and by object what was deleted, with its name.
+#[derive(Clone, PartialEq, Default)]
+struct Tree {
+    files: BTreeMap<String, File>,
+    trash: BTreeMap<u64, (String, File)>,
+}
 
-/// What decides whether the next change keeps the state before it.
+/// What decides whether the next change keeps the state before it, and what
+/// becomes of a file that loses its name.
 #[derive(Clone, Default)]
 struct Hidden {
-    on: bool,
+    rule: Option<bool>,
+    /// States the document had before this file, and that this file had.
+    base: u32,
     count: u32,
     changed: bool,
     session: Option<(u32, u64)>,
-    oid: u64,
+    /// The earlier files of the document: the number of the last state of
+    /// each and its own `base`.
+    line: Vec<(u32, u32)>,
+    in_line: bool,
 }
 
 struct Run {
     vol: Volume<Recorder>,
     tree: Tree,
-    hidden: BTreeMap<String, Hidden>,
+    hidden: BTreeMap<u64, Hidden>,
+    root: Option<bool>,
     /// Request log position and the state reached there.
     marks: Vec<(usize, Tree)>,
     synced: Vec<(usize, usize)>,
     rng: Rng,
     clock: u64,
     log: Vec<String>,
-    /// Kept by themselves, dropped, and changes that were not kept.
-    seen: [u64; 3],
+    /// Kept by themselves, dropped, changes that were not kept, files that
+    /// went on with a document, deleted ones kept and brought back.
+    seen: [u64; 6],
 }
 
 fn volume(blocks: u64, journal: u64) -> Media {
@@ -90,8 +103,8 @@ impl Run {
         let base = volume(6144, [64, 128, 512][seed as usize % 3]);
         let vol = mounted(base.clone(), seed);
         let mut run = Run {
-            vol, tree: Tree::new(), hidden: BTreeMap::new(), marks: Vec::new(), synced: vec![(0, 0)],
-            rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), clock: 1, log: Vec::new(), seen: [0; 3],
+            vol, tree: Tree::default(), hidden: BTreeMap::new(), root: None, marks: Vec::new(), synced: vec![(0, 0)],
+            rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), clock: 1, log: Vec::new(), seen: [0; 6],
         };
         run.mark("start".into());
         (run, base)
@@ -107,8 +120,12 @@ impl Run {
     }
 
     fn pick(&mut self) -> Option<String> {
-        let n = self.tree.len() as u64;
-        (n > 0).then(|| self.tree.keys().nth(self.rng.below(n) as usize).unwrap().clone())
+        let n = self.tree.files.len() as u64;
+        (n > 0).then(|| self.tree.files.keys().nth(self.rng.below(n) as usize).unwrap().clone())
+    }
+
+    fn kept(&self, oid: u64) -> bool {
+        self.hidden[&oid].rule.or(self.root).unwrap_or(false)
     }
 
     fn data(&mut self) -> Vec<u8> {
@@ -122,20 +139,58 @@ impl Run {
     }
 
     /// The model's rule: `true` — the state before this change is kept.
-    fn before(&mut self, name: &str) -> bool {
-        let (file, h) = (self.tree.get_mut(name).unwrap(), self.hidden.get_mut(name).unwrap());
-        if !h.on || h.session.is_some_and(|(count, time)| count == h.count && self.clock - time < VERSION_EVERY_NS) {
-            self.seen[2] += u64::from(h.on);
+    fn before(&mut self, name: &str, oid: u64) -> bool {
+        let on = self.kept(oid);
+        let (file, h) = (self.tree.files.get_mut(name).unwrap(), self.hidden.get_mut(&oid).unwrap());
+        if !on || h.session.is_some_and(|(count, time)| count == h.count && self.clock - time < VERSION_EVERY_NS) {
+            self.seen[2] += u64::from(on);
             return false;
         }
         let keep = !file.bytes.is_empty() && h.changed;
         if keep {
             h.count += 1;
-            file.old.insert(h.count, (self.clock, file.bytes.clone()));
+            file.old.insert(h.base + h.count, (self.clock, file.bytes.clone()));
             self.seen[0] += 1;
         }
         h.session = Some((h.count, self.clock));
         keep
+    }
+
+    /// The object loses its name: `true` — it stays in the trash.
+    fn unnamed(&mut self, name: &str, file: File, oid: u64) -> bool {
+        self.hidden.get_mut(&oid).unwrap().session = None;
+        let kept = self.kept(oid);
+        if kept {
+            self.tree.trash.insert(oid, (name.into(), file));
+            self.seen[4] += 1;
+        }
+        kept
+    }
+
+    /// `name` moves over the file `to`, if there is one.
+    fn moved(&mut self, name: &str, oid: u64, to: &str, over: Option<u64>) -> &'static str {
+        let mut file = self.tree.files.remove(name).unwrap();
+        let mut how = "";
+        if let (Some(old), Some(was)) = (over, self.tree.files.remove(to)) {
+            self.hidden.get_mut(&old).unwrap().session = None;
+            let o = self.hidden[&old].clone();
+            let own = was.old.keys().any(|&no| no > o.base);
+            if (self.kept(old) || own || o.in_line) && !self.hidden[&oid].in_line {
+                let no = o.base + o.count + 1;
+                let h = self.hidden.get_mut(&oid).unwrap();
+                h.line = o.line.iter().copied().chain([(no, o.base)]).collect();
+                (h.in_line, h.base, h.rule) = (true, no, h.rule.or(o.rule));
+                let since = core::mem::replace(&mut file.old, was.old);
+                file.old.insert(no, (self.clock, was.bytes));
+                file.old.extend(since.into_iter().map(|(n, state)| (no + n, state)));
+                self.seen[3] += 1;
+                how = ", the next of it";
+            } else if self.unnamed(to, was, old) {
+                how = ", it is in the trash";
+            }
+        }
+        self.tree.files.insert(to.into(), file);
+        how
     }
 
     /// A state between two requests of one operation.
@@ -147,20 +202,20 @@ impl Run {
     }
 
     fn change(&mut self, grouped: bool) -> HlfsResult<String> {
-        let what = self.rng.below(20);
-        if what < 3 || self.tree.is_empty() {
+        let what = self.rng.below(26);
+        if what < 3 || self.tree.files.is_empty() {
             let name = NAMES[self.rng.below(NAMES.len() as u64) as usize];
-            if self.tree.contains_key(name) {
+            if self.tree.files.contains_key(name) {
                 return Ok("busy".into());
             }
             let bytes = self.data();
             let on = !grouped && !self.rng.one_in(4);
             let oid = self.vol.create_in(OID_ROOT, name.as_bytes(), KIND_FILE, &bytes)?;
-            self.tree.insert(name.into(), File { bytes, old: BTreeMap::new() });
-            self.hidden.insert(name.into(), Hidden { on, changed: true, oid, session: None, count: 0 });
+            self.tree.files.insert(name.into(), File { bytes, old: BTreeMap::new() });
+            self.hidden.insert(oid, Hidden { rule: on.then_some(true), changed: true, ..Default::default() });
             self.between(grouped, on);
             if on {
-                self.vol.set_versioned(oid, true)?;
+                self.vol.set_history(oid, Some(true))?;
             }
             return Ok(format!("create {name}"));
         }
@@ -169,7 +224,7 @@ impl Run {
         Ok(match what {
             3..=9 => {
                 let data = self.data();
-                let len = self.tree[&name].bytes.len();
+                let len = self.tree.files[&name].bytes.len();
                 let at = match self.rng.below(3) {
                     0 => len,
                     _ => self.rng.below(len as u64 + 1) as usize,
@@ -177,50 +232,57 @@ impl Run {
                 if at + data.len() > 120_000 {
                     return Ok("large".into());
                 }
-                let kept = self.before(&name);
+                let kept = self.before(&name, oid);
                 self.between(grouped, kept);
                 self.vol.write(oid, at as u64, &data)?;
-                let b = &mut self.tree.get_mut(&name).unwrap().bytes;
+                let b = &mut self.tree.files.get_mut(&name).unwrap().bytes;
                 b.resize(len.max(at + data.len()), 0);
                 b[at..at + data.len()].copy_from_slice(&data);
-                self.hidden.get_mut(&name).unwrap().changed = true;
+                self.hidden.get_mut(&oid).unwrap().changed = true;
                 format!("write {name} @{at}+{}", data.len())
             }
             10..=11 => {
                 let size = if self.rng.one_in(3) { 0 } else { self.rng.below(50_000) as usize };
-                if size == self.tree[&name].bytes.len() {
+                if size == self.tree.files[&name].bytes.len() {
                     return Ok("same".into());
                 }
-                let kept = self.before(&name);
+                let kept = self.before(&name, oid);
                 self.between(grouped, kept);
                 self.vol.truncate(oid, size as u64)?;
-                self.tree.get_mut(&name).unwrap().bytes.resize(size, 0);
-                self.hidden.get_mut(&name).unwrap().changed = true;
+                self.tree.files.get_mut(&name).unwrap().bytes.resize(size, 0);
+                self.hidden.get_mut(&oid).unwrap().changed = true;
                 format!("truncate {name} {size}")
             }
             12..=13 => {
                 self.vol.release(oid);
-                self.hidden.get_mut(&name).unwrap().session = None;
+                self.hidden.get_mut(&oid).unwrap().session = None;
                 format!("close {name}")
             }
             14..=16 => {
-                let old: Vec<u32> = self.tree[&name].old.keys().copied().collect();
+                let old: Vec<u32> = self.tree.files[&name].old.keys().copied().collect();
                 if old.is_empty() {
                     return Ok("none".into());
                 }
                 let no = old[self.rng.below(old.len() as u64) as usize];
+                let h = self.hidden.get_mut(&oid).unwrap();
+                let whole = h.line.iter().find(|state| state.0 == no).copied();
+                if whole.is_some_and(|(_, base)| old.iter().any(|&n| n > base && n < no)) {
+                    assert!(matches!(self.vol.drop_version(oid, no), Err(HlfsError::Inval(_))), "drop {name};{no}");
+                    return Ok(format!("not yet {name};{no}"));
+                }
+                h.line.retain(|state| state.0 != no);
+                h.changed |= no > h.base && no == *old.last().unwrap();
                 self.vol.drop_version(oid, no)?;
-                self.tree.get_mut(&name).unwrap().old.remove(&no);
-                self.hidden.get_mut(&name).unwrap().changed |= no == *old.last().unwrap();
+                self.tree.files.get_mut(&name).unwrap().old.remove(&no);
                 self.seen[1] += 1;
                 format!("drop {name};{no}")
             }
             17 if !grouped => {
-                let (file, h) = (self.tree.get_mut(&name).unwrap(), self.hidden.get_mut(&name).unwrap());
-                let new = h.changed || file.old.is_empty();
+                let (file, h) = (self.tree.files.get_mut(&name).unwrap(), self.hidden.get_mut(&oid).unwrap());
+                let new = h.changed || file.old.keys().all(|&no| no <= h.base);
                 if new {
                     h.count += 1;
-                    file.old.insert(h.count, (self.clock, file.bytes.clone()));
+                    file.old.insert(h.base + h.count, (self.clock, file.bytes.clone()));
                     h.changed = false;
                 }
                 let want = *file.old.keys().last().unwrap();
@@ -228,27 +290,52 @@ impl Run {
                 format!("keep {name}")
             }
             18 if !grouped => {
-                let on = self.rng.one_in(2);
-                self.vol.set_versioned(oid, on)?;
-                self.hidden.get_mut(&name).unwrap().on = on;
-                format!("versioned {name} {on}")
+                let rule = [Some(true), Some(false), None][self.rng.below(3) as usize];
+                if self.rng.one_in(3) {
+                    self.vol.set_history(OID_ROOT, rule)?;
+                    self.root = rule;
+                    return Ok(format!("history / {rule:?}"));
+                }
+                self.vol.set_history(oid, rule)?;
+                self.hidden.get_mut(&oid).unwrap().rule = rule;
+                format!("history {name} {rule:?}")
             }
-            19 if self.rng.one_in(2) => {
+            19..=21 => {
                 let to = NAMES[self.rng.below(NAMES.len() as u64) as usize];
                 if to == name {
                     return Ok("same".into());
                 }
+                let over = self.tree.files.contains_key(to).then(|| self.oid(to));
                 self.vol.rename_in(OID_ROOT, name.as_bytes(), OID_ROOT, to.as_bytes())?;
-                let (file, h) = (self.tree.remove(&name).unwrap(), self.hidden.remove(&name).unwrap());
-                self.tree.insert(to.into(), file);
-                self.hidden.insert(to.into(), h);
-                format!("rename {name} {to}")
+                let how = self.moved(&name, oid, to, over);
+                format!("rename {name} {to}{how}")
+            }
+            22..=23 if !self.tree.trash.is_empty() => {
+                let nth = self.rng.below(self.tree.trash.len() as u64) as usize;
+                let (&gone, (was, _)) = self.tree.trash.iter().nth(nth).unwrap();
+                let was = was.clone();
+                if self.rng.one_in(3) {
+                    self.vol.purge(OID_ROOT, gone)?;
+                    self.tree.trash.remove(&gone);
+                    return Ok(format!("purge {was}"));
+                }
+                let to = NAMES[self.rng.below(NAMES.len() as u64) as usize];
+                let place = (to != was).then_some((OID_ROOT, to.as_bytes()));
+                if self.tree.files.contains_key(to) {
+                    assert!(matches!(self.vol.restore(OID_ROOT, gone, place), Err(HlfsError::Inval(_))), "restore {to}");
+                    return Ok("busy".into());
+                }
+                self.vol.restore(OID_ROOT, gone, place)?;
+                let (_, file) = self.tree.trash.remove(&gone).unwrap();
+                self.tree.files.insert(to.into(), file);
+                self.seen[5] += 1;
+                format!("restore {was} as {to}")
             }
             _ => {
                 self.vol.remove(&format!("/{name}"))?;
-                self.tree.remove(&name);
-                self.hidden.remove(&name);
-                format!("remove {name}")
+                let file = self.tree.files.remove(&name).unwrap();
+                let kept = self.unnamed(&name, file, oid);
+                format!("remove {name}, kept: {kept}")
             }
         })
     }
@@ -274,8 +361,8 @@ impl Run {
                     // was open is not.
                     let after = core::mem::replace(&mut self.hidden, before.1);
                     self.tree = before.0;
-                    for h in self.hidden.values_mut() {
-                        h.session = after.values().find(|a| a.oid == h.oid).and_then(|a| a.session);
+                    for (oid, h) in &mut self.hidden {
+                        h.session = after[oid].session;
                     }
                 }
                 format!("batch {} [{}]", n == 0, ops.join("; "))
@@ -296,31 +383,43 @@ impl Run {
     }
 }
 
+fn read_file<D: BlockDevice>(vol: &mut Volume<D>, oid: u64) -> HlfsResult<File> {
+    let size = vol.stat(oid)?.size;
+    let mut file = File { bytes: vol.read_to_vec(oid, 0, size)?, old: BTreeMap::new() };
+    for v in vol.versions(oid)? {
+        assert_eq!(vol.stat_version(oid, v.no)?, v);
+        let mut bytes = vec![0; v.size as usize];
+        vol.read_version(oid, v.no, 0, &mut bytes)?;
+        assert!(vol.read_version(oid, v.no, 1, &mut bytes).is_err());
+        file.old.insert(v.no, (v.time, bytes));
+    }
+    Ok(file)
+}
+
 fn read_tree<D: BlockDevice>(vol: &mut Volume<D>) -> HlfsResult<Tree> {
-    let mut out = Tree::new();
+    let mut out = Tree::default();
     for e in vol.readdir(OID_ROOT)? {
         let name = String::from_utf8(e.name).unwrap();
-        if !NAMES.contains(&name.as_str()) {
-            continue;
+        if NAMES.contains(&name.as_str()) {
+            out.files.insert(name, read_file(vol, e.oid)?);
         }
-        let size = vol.stat(e.oid)?.size;
-        let mut file = File { bytes: vol.read_to_vec(e.oid, 0, size)?, old: BTreeMap::new() };
-        for v in vol.versions(e.oid)? {
-            assert_eq!(vol.stat_version(e.oid, v.no)?, v);
-            let mut bytes = vec![0; v.size as usize];
-            vol.read_version(e.oid, v.no, 0, &mut bytes)?;
-            assert!(vol.read_version(e.oid, v.no, 1, &mut bytes).is_err());
-            file.old.insert(v.no, (v.time, bytes));
-        }
-        out.insert(name, file);
+    }
+    for gone in vol.trash(None)? {
+        assert!(vol.index.is_gone(gone.oid) && gone.dir == OID_ROOT);
+        assert_eq!(vol.write(gone.oid, 0, b"x"), Err(HlfsError::Noent));
+        out.trash.insert(gone.oid, (String::from_utf8(gone.name).unwrap(), read_file(vol, gone.oid)?));
     }
     Ok(out)
 }
 
 fn short(t: &Tree) -> String {
     let sum = |b: &[u8]| format!("{}/{:08x}", b.len(), hlfs::crc32c::crc32c(b));
-    let file = |f: &File| f.old.iter().map(|(no, (time, b))| format!(";{no}@{time}={}", sum(b))).collect::<String>();
-    t.iter().map(|(name, f)| format!("{name}:{}{}", sum(&f.bytes), file(f))).collect::<Vec<_>>().join(" ")
+    let file = |f: &File| {
+        let old = f.old.iter().map(|(no, (time, b))| format!(";{no}@{time}={}", sum(b)));
+        format!("{}{}", sum(&f.bytes), old.collect::<String>())
+    };
+    let files = t.files.iter().map(|(name, f)| format!("{name}:{}", file(f)));
+    files.chain(t.trash.iter().map(|(oid, (name, f))| format!("~{oid}={name}:{}", file(f)))).collect::<Vec<_>>().join(" ")
 }
 
 struct ReadOnly<'a>(&'a Media);
@@ -414,9 +513,9 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> [u64; 
     // The recovered volume goes on: every file changes, a version goes.
     vol.set_time(run.clock + 1);
     let mut want = got.clone();
-    for (name, file) in want.iter_mut() {
+    for (name, file) in want.files.iter_mut() {
         let oid = vol.resolve_path(&format!("/{name}")).unwrap().oid;
-        let on = matches!(vol.head_of(oid).unwrap(), HeadRef::Full(h) if h.flags & HEAD_VERSIONED != 0);
+        let on = vol.has_history(oid);
         let next = file.old.len();
         vol.write(oid, 0, b"after the cut").unwrap_or_else(|e| panic!("{when}: write {name}: {e}"));
         let now = vol.versions(oid).unwrap();
@@ -427,8 +526,22 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> [u64; 
         file.bytes.resize(file.bytes.len().max(13), 0);
         file.bytes[..13].copy_from_slice(b"after the cut");
         if let Some(&no) = file.old.keys().nth(rng.below(4) as usize) {
-            vol.drop_version(oid, no).unwrap_or_else(|e| panic!("{when}: drop {name};{no}: {e}"));
-            file.old.remove(&no);
+            match vol.drop_version(oid, no) {
+                Ok(()) => drop(file.old.remove(&no)),
+                // The last state of an earlier file goes after its others.
+                Err(HlfsError::Inval(_)) if file.old.range(..no).next().is_some() => {}
+                Err(e) => panic!("{when}: drop {name};{no}: {e}"),
+            }
+        }
+    }
+    let gone: Vec<u64> = want.trash.keys().copied().collect();
+    for (oid, free) in gone.into_iter().zip(NAMES) {
+        let (_, file) = want.trash.remove(&oid).unwrap();
+        if want.files.contains_key(free) {
+            vol.purge(OID_ROOT, oid).unwrap_or_else(|e| panic!("{when}: purge {oid}: {e}"));
+        } else {
+            vol.restore(OID_ROOT, oid, Some((OID_ROOT, free.as_bytes()))).unwrap_or_else(|e| panic!("{when}: restore {oid}: {e}"));
+            want.files.insert(free.into(), file);
         }
     }
     let clean = rng.one_in(2);
@@ -458,7 +571,8 @@ fn seeds(default: u64, each: impl Fn(u64) + Sync) {
 
 #[test]
 fn every_version_reads_back_after_a_cut() {
-    let [kept, dropped, same, dying, logged] = [(); 5].map(|_| AtomicU64::new(0));
+    let counts = [(); 8].map(|_| AtomicU64::new(0));
+    let [kept, dropped, same, joined, gone, back, dying, logged] = &counts;
     seeds(24, |seed| {
         let (mut run, base) = Run::new(seed);
         run.vol.set_tended(seed % 2 == 0);
@@ -472,9 +586,9 @@ fn every_version_reads_back_after_a_cut() {
             }
         }
         assert_eq!((run.vol.unordered, run.vol.unkept), (0, 0), "seed {seed}");
-        kept.fetch_add(run.seen[0], Relaxed);
-        dropped.fetch_add(run.seen[1], Relaxed);
-        same.fetch_add(run.seen[2], Relaxed);
+        for (count, seen) in [kept, dropped, same, joined, gone, back].into_iter().zip(run.seen) {
+            count.fetch_add(seen, Relaxed);
+        }
         let mut rng = Rng(seed + 77);
         for _ in 0..env("HLFS_VER_CUTS", 30) {
             let at = rng.below(run.vol.dev.events.len() as u64 + 1) as usize;
@@ -483,8 +597,9 @@ fn every_version_reads_back_after_a_cut() {
             logged.fetch_add(found[1].min(1), Relaxed);
         }
     });
-    let seen = [kept, dropped, same, dying, logged].map(AtomicU64::into_inner);
-    println!("kept {}, dropped {}, changed again {}; cuts: in the middle of a deletion {}, with bytes in the log {}", seen[0], seen[1], seen[2], seen[3], seen[4]);
+    let seen = counts.map(AtomicU64::into_inner);
+    println!("kept {}, dropped {}, changed again {}, saved over {}, deleted {}, restored {}", seen[0], seen[1], seen[2], seen[3], seen[4], seen[5]);
+    println!("cuts: in the middle of a deletion {}, with bytes in the log {}", seen[6], seen[7]);
     assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
 }
 
@@ -501,7 +616,7 @@ fn a_long_history_goes_in_steps() {
         vol.set_time(1);
         let mut file = File { bytes: vec![seed as u8; 500 * BLK], old: BTreeMap::new() };
         let oid = vol.create("/a", &file.bytes).unwrap();
-        vol.set_versioned(oid, true).unwrap();
+        vol.set_history(oid, Some(true)).unwrap();
         for no in 1..6 {
             file.old.insert(no, (1, file.bytes.clone()));
             for _ in 0..250 {
@@ -517,18 +632,22 @@ fn a_long_history_goes_in_steps() {
         let mut vol = Volume::mount(Recorder::new(base.clone())).unwrap();
         lay(&mut vol);
         let mut run = Run {
-            vol, tree: Tree::from([("a".into(), file)]), hidden: BTreeMap::new(), marks: Vec::new(), synced: vec![(0, 0)],
-            rng: Rng(seed), clock: 1, log: Vec::new(), seen: [0; 3],
+            vol, tree: Tree { files: BTreeMap::from([("a".into(), file)]), ..Default::default() }, hidden: BTreeMap::new(), root: None, marks: Vec::new(), synced: vec![(0, 0)],
+            rng: Rng(seed), clock: 1, log: Vec::new(), seen: [0; 6],
         };
         run.mark("start".into());
         for no in [2 + seed as u32 % 3, 5, 1] {
             run.vol.drop_version(oid, no).unwrap();
-            run.tree.get_mut("a").unwrap().old.remove(&no);
+            run.tree.files.get_mut("a").unwrap().old.remove(&no);
             run.mark(format!("drop {no}"));
         }
         run.vol.remove("/a").unwrap();
-        run.tree.clear();
+        let file = run.tree.files.remove("a").unwrap();
+        run.tree.trash.insert(oid, ("a".into(), file));
         run.mark("remove".into());
+        run.vol.purge(OID_ROOT, oid).unwrap();
+        run.tree.trash.clear();
+        run.mark("purge".into());
         run.vol.commit().unwrap();
         run.synced.push((run.vol.dev.events.len(), run.marks.len() - 1));
         assert_eq!(sound(&run.vol.dev.media, "the end"), 0, "seed {seed}");
@@ -548,7 +667,7 @@ fn one(bytes: &[u8]) -> (Volume<Recorder>, u64) {
     let mut vol = Volume::mount(Recorder::new(volume(2048, 128))).unwrap();
     vol.set_time(1);
     let oid = vol.create("/a", bytes).unwrap();
-    vol.set_versioned(oid, true).unwrap();
+    vol.set_history(oid, Some(true)).unwrap();
     (vol, oid)
 }
 
@@ -592,7 +711,7 @@ fn a_state_is_kept_once_between_closes_and_once_an_hour() {
     assert_eq!([vol.keep(oid).unwrap(), vol.keep(oid).unwrap()], [6, 6]);
     assert!(vol.stat_version(oid, 6).unwrap().pinned && !vol.stat_version(oid, 5).unwrap().pinned);
     // Off: what is kept stays, and stays what it was.
-    vol.set_versioned(oid, false).unwrap();
+    vol.set_history(oid, Some(false)).unwrap();
     vol.release(oid);
     vol.write(oid, 0, b"no more").unwrap();
     assert_eq!(text(&mut vol, oid, 6), "5hird");

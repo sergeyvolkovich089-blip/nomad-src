@@ -477,6 +477,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
         log_tail: JOURNAL_OFF + 1,
         log_txn: 1,
         log_prev: 0,
+        ledger: Default::default(),
     };
     let mut sbuf = [0u8; BLK];
     sb.pack_into(&mut sbuf);

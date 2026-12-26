@@ -35,7 +35,8 @@ use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
 use crate::format::extent::GROUP_PAGES_MAX;
 use crate::format::get_u32;
-use crate::format::log::{build, txn_blocks, Record, TxnHeader, TxnKind, RECORD_MAX};
+use crate::format::ledger::Ledger;
+use crate::format::log::{build, txn_blocks, Record, TxnHeader, TxnKind, LEDGER_REC, RECORD_MAX};
 use crate::pending::Logged;
 use crate::format::superblock::Superblock;
 use crate::sip::siphash13;
@@ -98,7 +99,7 @@ impl Open {
     /// байт потока (верхняя граница).
     pub(crate) fn ring_blocks(&self, images: usize, records: usize, bytes: usize) -> u64 {
         let images = self.blocks.len() + images;
-        txn_blocks((self.records() + images + records) * RECORD_MAX + bytes, images)
+        txn_blocks((self.records() + images + records) * RECORD_MAX + LEDGER_REC + bytes, images)
     }
 }
 
@@ -165,6 +166,7 @@ pub(crate) struct Replayed {
     pub(crate) records: Vec<Record>,
     /// Байты файлов, которых на своих местах ещё нет.
     pub(crate) bytes: BTreeMap<u64, Logged>,
+    pub(crate) ledger: Option<Ledger>,
     /// Из последней транзакции.
     pub(crate) oid_next: Option<u64>,
     pub(crate) obj_root: Option<u64>,
@@ -174,7 +176,7 @@ pub(crate) struct Replayed {
 
 impl Replayed {
     pub(crate) fn empty(sb: &Superblock) -> Replayed {
-        Replayed { log: Log::empty(sb), records: Vec::new(), bytes: BTreeMap::new(), oid_next: None, obj_root: None, damaged: None }
+        Replayed { log: Log::empty(sb), records: Vec::new(), bytes: BTreeMap::new(), ledger: None, oid_next: None, obj_root: None, damaged: None }
     }
 }
 
@@ -452,6 +454,7 @@ impl Log {
                     Record::Settled(oid) => {
                         out.bytes.remove(&oid);
                     }
+                    Record::Ledger(ledger) => out.ledger = Some(ledger),
                     r => out.records.push(r),
                 }
             }

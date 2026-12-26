@@ -16,7 +16,7 @@ use crate::block::{force_retry, write_retry, BlockDevice};
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
 use crate::extents::GROUP_ENTRIES_MAX;
-use crate::format::log::{txn_blocks, Record, TxnKind};
+use crate::format::log::{txn_blocks, Record, TxnKind, LEDGER_REC, RECORD_MAX};
 use crate::format::objects::ObjEntry;
 use crate::format::superblock::Superblock;
 use crate::log::Block;
@@ -35,6 +35,10 @@ pub(crate) struct Stage {
     objects: Vec<(u64, Option<ObjEntry>)>,
     /// Прежние счётчики живых страниц групп, тоже по порядку.
     groups: Vec<(u64, Option<u64>)>,
+    /// Прежние правила истории.
+    pub(crate) rules: Vec<(u64, Option<bool>)>,
+    /// Прежнее место истории.
+    pub(crate) kept: Option<u64>,
     /// Прежний `oid_next`.
     oid_next: Option<u64>,
     data: bool,
@@ -246,6 +250,15 @@ impl<D: BlockDevice> Volume<D> {
         });
         for (oid, old) in stage.objects.into_iter().rev() {
             put_object(&mut self.objs, oid, old);
+        }
+        for (oid, old) in stage.rules.into_iter().rev() {
+            match old {
+                Some(on) => self.rules.insert(oid, on),
+                None => self.rules.remove(&oid),
+            };
+        }
+        if let Some(kept) = stage.kept {
+            self.ledger.kept = kept;
         }
         if let Some(next) = stage.oid_next {
             self.sb.oid_next = next;
@@ -470,7 +483,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let own = self.log.open.ring_blocks(0, 0, 0);
         let images = self.tree_images(&[], 0);
-        if own + txn_blocks(images * crate::format::log::RECORD_MAX, images) > self.log.free() {
+        if own + txn_blocks(images * RECORD_MAX + LEDGER_REC, images) > self.log.free() {
             return self.checkpoint(SB_DIRTY);
         }
         self.unordered += u64::from(self.settling);
@@ -485,7 +498,7 @@ impl<D: BlockDevice> Volume<D> {
         records.extend(open.groups.iter().map(|&lba| Record::Group { lba, live: self.alloc.group(lba).unwrap_or(0) as u16 }));
         // Сначала — чьи байты из кольца уже не нужны, потом новые байты.
         records.extend(open.settled.iter().map(|&oid| Record::Settled(oid)));
-        let mut stream = Vec::new();
+        let mut stream = self.ledger_stream();
         records.iter().for_each(|r| r.pack(&mut stream));
         self.pack_fresh(&mut stream);
         if self.poses(&stream) {
@@ -543,6 +556,9 @@ impl<D: BlockDevice> Volume<D> {
         self.log.write_home(&mut self.dev)?;
         self.dev.flush()?;
         self.sb.state = state;
+        if self.sb.incompat & INCOMPAT_HISTORY != 0 {
+            self.sb.ledger = self.ledger;
+        }
         self.log.mark_tail(&mut self.sb);
         self.write_superblocks(if state == SB_CLEAN { 3 } else { 1 })?;
         self.log.retire();
@@ -566,8 +582,18 @@ impl<D: BlockDevice> Volume<D> {
             self.log.put(lba, Box::new(image));
         }
         debug_assert!(self.log.open.blocks.len() <= bound, "{} образов, граница {bound}", self.log.open.blocks.len());
-        self.log.send(&mut self.dev, TxnKind::Checkpoint, Vec::new(), self.sb.oid_next, self.table.root())?;
+        let stream = self.ledger_stream();
+        self.log.send(&mut self.dev, TxnKind::Checkpoint, stream, self.sb.oid_next, self.table.root())?;
         self.log.settle(&mut self.dev)
+    }
+
+    /// Начало потока транзакции: книга истории, если история на томе есть.
+    fn ledger_stream(&self) -> Vec<u8> {
+        let mut stream = Vec::new();
+        if self.sb.incompat & INCOMPAT_HISTORY != 0 {
+            Record::Ledger(self.ledger).pack(&mut stream);
+        }
+        stream
     }
 
     /// Следующие `n` копий суперблока, по одной (§4.2): порванная не

@@ -10,6 +10,7 @@ pub mod extent;
 pub mod head;
 pub mod journal;
 pub mod kv;
+pub mod ledger;
 pub mod log;
 pub mod objects;
 pub mod superblock;

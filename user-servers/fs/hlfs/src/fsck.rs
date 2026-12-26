@@ -9,8 +9,10 @@ use crate::consts::*;
 use crate::extents::Found;
 use crate::format::dead::Dead;
 use crate::format::extent::{pages_of, Extent, Place};
+use crate::format::kv::Key;
 use crate::format::objects::ObjEntry;
 use crate::format::superblock::Superblock;
+use crate::format::version::{GoneRec, LineRec};
 use crate::err::{HlfsError, HlfsResult};
 use crate::volume::{HeadRef, Volume};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -291,7 +293,7 @@ fn check_end<D: BlockDevice>(vol: &mut Volume<D>, oid: u64) -> HlfsResult<()> {
 /// Версии объекта (§4.6): головы, списки и сами файлы. Версия — это
 /// состояние после неё без записанного позже и с тем, чего оно лишилось;
 /// карта её головы обязана дать те же блоки. Возвращает страницы, которые
-/// держат только версии.
+/// держат только версии, и сколько у них всего блоков.
 fn check_versions<D: BlockDevice>(
     vol: &mut Volume<D>,
     e: &ObjEntry,
@@ -299,11 +301,12 @@ fn check_versions<D: BlockDevice>(
     found: &Found,
     alloc_iv: &mut Vec<(u64, u64)>,
     rep: &mut FsckReport,
-) -> HlfsResult<Vec<Extent>> {
+) -> HlfsResult<(Vec<Extent>, u64)> {
     let recs = vol.version_recs(e.oid)?;
     if recs.is_empty() && now.ver_last() == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
+    let mut kept = recs.len() as u64;
     let bad = |what: String| Err(HlfsError::Corrupt(what));
     let HeadRef::Full(now) = now else { return bad("у мини-головы".into()) };
     // Файл без имени теряет их с самой ранней.
@@ -343,6 +346,7 @@ fn check_versions<D: BlockDevice>(
         alloc_iv.extend(nodes.into_iter().map(|lba| (lba, 1)));
         blocks.retain(|b| b.2 <= head.ver_last);
         for d in dead {
+            kept += d.blocks();
             if d.born() > head.ver_last {
                 return bad(format!("состояние {} держит за версией то, чего у неё не было: {d:?}", head.ver_cur + 1));
             }
@@ -364,7 +368,7 @@ fn check_versions<D: BlockDevice>(
             }
         }
     }
-    Ok(held)
+    Ok((held, kept))
 }
 
 /// Прогоны по порядку, соседние — одним.
@@ -402,19 +406,14 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
     let (mut free_iv, nodes) = vol.alloc.layout();
     alloc_iv.extend(nodes.into_iter().chain(vol.table.blocks()).map(|lba| (lba, 1)));
 
-    let mut kept = BTreeSet::new();
-    let walk = vol.kv_walk(|key, _| {
-        kept.insert((key.kind, key.a));
-    });
+    let mut recs = Vec::new();
+    let walk = vol.kv_walk(|key, value| recs.push((key, value)));
     match walk {
         Ok(blocks) => alloc_iv.extend(blocks.into_iter().map(|lba| (lba, 1))),
         Err(e) => rep.issue(format!("дерево истории: {e}")),
     }
-    for (kind, oid) in kept {
-        if kind != KV_VERSION || vol.obj_index(oid).is_none() {
-            rep.issue(format!("дерево истории: запись вида {kind} о {oid}, которого нет"));
-        }
-    }
+    // Блоков, которые держит только история.
+    let mut kept = 0;
 
     // Головы, HLD1, данные. Блок мини-голов и заголовок группы — на
     // нескольких владельцев: каждый такой считается один раз.
@@ -463,7 +462,10 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
                     alloc_iv.extend(found.nodes.iter().map(|&(lba, _)| (lba, 1)));
                     extents.extend(found.extents.iter().map(|(_, e)| *e));
                     match check_versions(vol, &e, &hr, &found, &mut alloc_iv, rep) {
-                        Ok(held) => extents.extend(held),
+                        Ok((held, blocks)) => {
+                            extents.extend(held);
+                            kept += blocks;
+                        }
                         Err(err) => rep.issue(format!("версии объекта {oid}: {err}")),
                     }
                 }
@@ -562,5 +564,80 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
         if w[0] == w[1] {
             rep.issue(format!("объект {} под несколькими именами — I7", w[0]));
         }
+    }
+    check_history(vol, &recs, &links, kept, rep);
+}
+
+/// Записи истории (§4.6): у каждого объекта есть либо имя, либо ровно одна
+/// запись о том, чьё он прошлое; у линии — ровно один документ; книга знает
+/// всё место, которое история занимает.
+fn check_history<D: BlockDevice>(vol: &mut Volume<D>, recs: &[(Key, Vec<u8>)], named: &[u64], mut kept: u64, rep: &mut FsckReport) {
+    // Объект → запись о нём; линия → её файлы.
+    let mut nameless: BTreeMap<u64, Key> = BTreeMap::new();
+    let mut lines: BTreeSet<u64> = BTreeSet::new();
+    for (key, value) in recs {
+        let of = match key.kind {
+            KV_VERSION | KV_RULE => {
+                if vol.obj_index(key.a).is_none() {
+                    rep.issue(format!("дерево истории: {key:?}, а объекта нет"));
+                }
+                continue;
+            }
+            KV_GONE => GoneRec::parse(value).map(|r| (key.seq, r.kind, r.blocks)),
+            KV_LINE => {
+                lines.insert(key.a);
+                LineRec::parse(value).map(|r| (r.oid, KIND_FILE as u8, r.blocks))
+            }
+            _ => Err(HlfsError::Corrupt("запись неизвестного вида".into())),
+        };
+        let checked = of.and_then(|(oid, kind, blocks)| {
+            let bad = |what: String| Err(HlfsError::Corrupt(what));
+            kept += blocks;
+            if let Some(other) = nameless.insert(oid, *key) {
+                return bad(format!("об объекте {oid} есть и {other:?}"));
+            }
+            if named.binary_search(&oid).is_ok() {
+                return bad(format!("у объекта {oid} есть имя"));
+            }
+            let oe = vol.entry_of(oid)?;
+            let hr = vol.head_of(oid)?;
+            let now = vol.blocks_of(&oe)?;
+            if (oe.kind, now) != (kind, blocks) {
+                return bad(format!("объект {oid} вида {}, блоков {now}, а в записи — {kind} и {blocks}", oe.kind));
+            }
+            let line = hr.line_of(oid);
+            if key.kind == KV_LINE && (line, u64::from(hr.number()?)) != (key.a, key.seq) {
+                return bad(format!("объект {oid} — состояние {} линии {line}", hr.number()?));
+            }
+            Ok(())
+        });
+        if let Err(e) = checked {
+            rep.issue(format!("дерево истории: {key:?}: {e}"));
+        }
+    }
+    let mut documents: BTreeMap<u64, u64> = BTreeMap::new();
+    for e in vol.obj_table().to_vec() {
+        let dying = e.kind == KIND_DYING as u8;
+        let of_line = nameless.get(&e.oid).is_some_and(|key| key.kind == KV_LINE);
+        if e.oid > OID_INDEX && !dying && !nameless.contains_key(&e.oid) && named.binary_search(&e.oid).is_err() {
+            rep.issue(format!("объект {} без имени, и история о нём не знает", e.oid));
+        }
+        // Файл без имени отпускает линию, когда её записей не останется.
+        if !of_line && (!dying || e.dropping) {
+            if let Ok(hr) = vol.load_head(&e) {
+                if hr.line() != 0 {
+                    *documents.entry(hr.line()).or_default() += 1;
+                }
+            }
+        }
+    }
+    for (line, n) in documents.iter().filter(|(_, n)| **n > 1) {
+        rep.issue(format!("линию {line} продолжают {n} файла"));
+    }
+    for line in lines.iter().filter(|line| !documents.contains_key(line)) {
+        rep.issue(format!("у линии {line} нет документа"));
+    }
+    if vol.ledger.kept != kept {
+        rep.issue(format!("история держит блоков: {kept}, а в книге — {}", vol.ledger.kept));
     }
 }

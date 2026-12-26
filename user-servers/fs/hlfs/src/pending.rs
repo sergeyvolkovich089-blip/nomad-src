@@ -374,6 +374,7 @@ impl<D: BlockDevice> Volume<D> {
         if data.is_empty() {
             return Ok(());
         }
+        self.changeable(oid)?;
         self.keep_if_due(oid)?;
         if !self.accept(oid, off, data)? {
             self.settle(oid)?;

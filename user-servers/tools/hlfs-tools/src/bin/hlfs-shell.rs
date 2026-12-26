@@ -10,7 +10,7 @@
 //!           verify <path>, df, journal, index, search <термы...>,
 //!           create <path> <text|@file>, append <path> <text|@file>,
 //!           write <path> <off> <text|@file>, trunc <path> <size>,
-//!           mkdir <path>, rm <path>, versioned <path> on|off, versions <path>,
+//!           mkdir <path>, rm <path>, history <path> on|off|inherit, versions <path>,
 //!           keep <path>, drop <path> <версия>, commit, quit
 
 use std::io::{self, BufRead, Read, Write};
@@ -105,10 +105,12 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
                 }
             }
         }
-        "versioned" => match parts[1..] {
-            [path, on @ ("on" | "off")] => on_file(vol, path, |vol, oid| vol.set_versioned(oid, on == "on")),
+        "history" => match parts[1..] {
+            [path, rule @ ("on" | "off" | "inherit")] => {
+                on_file(vol, path, |vol, oid| vol.set_history(oid, (rule != "inherit").then_some(rule == "on")))
+            }
             _ => {
-                eprintln!("versioned <path> on|off — сохранять ли прежние состояния файла");
+                eprintln!("history <path> on|off|inherit — сохранять ли прежние состояния файла или всего под каталогом");
                 false
             }
         },
@@ -237,7 +239,7 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
             println!("          verify <path> | df | journal | index | search <термы...> |");
             println!("          create <path> <text|@file> | append <path> <text|@file> |");
             println!("          write <path> <off> <text|@file> | trunc <path> <size> |");
-            println!("          mkdir <path> | rm <path> | versioned <path> on|off | versions <path> |");
+            println!("          mkdir <path> | rm <path> | history <path> on|off|inherit | versions <path> |");
             println!("          keep <path> | drop <path> <версия> | commit | quit");
             true
         }

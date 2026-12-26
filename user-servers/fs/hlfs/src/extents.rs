@@ -18,7 +18,7 @@ use crate::format::extent::{pages_of, Body, ExtNode, Extent, Place, HLX1_INNER_M
 use crate::format::head::Head;
 use crate::volume::Volume;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -309,19 +309,32 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Все экстенты карты по порядку, в памяти — не больше окна.
     pub(crate) fn each_extent(&mut self, map: &Map<'_>, mut f: impl FnMut(&mut Self, u64, &Extent) -> HlfsResult<()>) -> HlfsResult<()> {
+        self.each_window(map, |v, found| found.extents.iter().try_for_each(|(page, e)| f(v, *page, e)))
+    }
+
+    fn each_window(&mut self, map: &Map<'_>, mut f: impl FnMut(&mut Self, &Found) -> HlfsResult<()>) -> HlfsResult<()> {
         const WINDOW: u64 = 1 << 14;
         let mut at = 0;
         while at < map.pages {
-            let found = self.extents_in(map, at, map.pages.min(at + WINDOW))?.extents;
-            if found.first().is_none_or(|(page, _)| *page != at) {
+            let found = self.extents_in(map, at, map.pages.min(at + WINDOW))?;
+            if found.extents.first().is_none_or(|(page, _)| *page != at) {
                 return Err(HlfsError::Corrupt(alloc::format!("obj {}: nothing maps page {at}", map.oid)));
             }
-            for (page, e) in found {
-                f(self, page, &e)?;
-                at = page + u64::from(e.pages);
-            }
+            f(self, &found)?;
+            at = found.extents.last().map_or(at, |(page, e)| page + u64::from(e.pages));
         }
         Ok(())
+    }
+
+    /// Блоков под страницами файла и узлами карты.
+    pub(crate) fn map_blocks(&mut self, map: &Map<'_>) -> HlfsResult<u64> {
+        let (mut pages, mut nodes) = (0, BTreeSet::new());
+        self.each_window(map, |_, found| {
+            pages += found.extents.iter().filter(|(_, e)| !e.is_hole()).map(|(_, e)| u64::from(e.pages)).sum::<u64>();
+            nodes.extend(found.nodes.iter().map(|n| n.0));
+            Ok(())
+        })?;
+        Ok(pages + nodes.len() as u64)
     }
 
     /// Карта, которую незачем читать целиком ради одной транзакции: дерево

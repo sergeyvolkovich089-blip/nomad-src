@@ -91,7 +91,7 @@ fn a_full_volume_gets_room_from_old_versions() {
     let page = |n: usize| [n as u8; 4096];
     let mut states = vec![vec![0u8; 600 * 4096]];
     let oid = vol.create("/a", &states[0]).unwrap();
-    vol.set_versioned(oid, true).unwrap();
+    vol.set_history(oid, Some(true)).unwrap();
     for n in 1..6 {
         // Страницы вразброс: в голове столько прогонов не поместится.
         let mut now = states[n - 1].clone();

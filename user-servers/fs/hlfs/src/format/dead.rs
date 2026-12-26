@@ -31,6 +31,13 @@ impl Dead {
         }
     }
 
+    pub fn blocks(&self) -> u64 {
+        match self {
+            Dead::Pages(e) => e.pages.into(),
+            Dead::Node { .. } => 1,
+        }
+    }
+
     pub fn pack(&self, buf: &mut [u8]) {
         match self {
             Dead::Pages(e) => e.pack(buf),

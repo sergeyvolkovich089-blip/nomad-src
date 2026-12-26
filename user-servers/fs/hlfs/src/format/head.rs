@@ -35,6 +35,11 @@ pub struct Head {
     pub ext_tree: u64,
     /// У корневого каталога — корень дерева истории тома (0.6, §4.6).
     pub vlog_root: u64,
+    /// Линия документа — OID первого из его файлов; 0 — этот и есть первый
+    /// (0.6). Её записи — прежние файлы документа.
+    pub line: u64,
+    /// Сколько состояний было у документа до этого файла.
+    pub ver_base: u32,
     /// Новейшая из версий, которые есть; 0 — ни одной (0.6).
     pub ver_last: u32,
     /// `gen`, при котором её создали: с тех пор не менялся — новой не надо.
@@ -68,6 +73,8 @@ impl Head {
             type_id: 0,
             ext_tree: 0,
             vlog_root: 0,
+            line: 0,
+            ver_base: 0,
             ver_last: 0,
             ver_gen: 0,
             dead: Vec::new(),
@@ -118,6 +125,8 @@ impl Head {
         put_u32(buf, 68, (self.extents.len() + self.crooked.len()) as u32);
         put_u64(buf, 72, self.ext_tree);
         put_u64(buf, 80, self.vlog_root);
+        put_u64(buf, 88, self.line);
+        put_u32(buf, 96, self.ver_base);
         put_u32(buf, 100, self.ver_last);
         buf[104..136].copy_from_slice(&self.ident);
         put_u64(buf, 136, self.dead_root);
@@ -168,10 +177,8 @@ impl Head {
                 "head @{at_lba}: oid {oid} != expected {expect_oid}"
             )));
         }
-        // 88 `line`, 96 `ver_base`, 144 `history`, 146 `history_limit`,
-        // 160 автор — этап В (§4.6): пока нули.
-        check_zero(&buf[88..100], "head rsv (line)")?;
-        check_zero(&buf[144..148], "head rsv (history)")?;
+        // 160 — автор, этап Г (§4.6): пока нули.
+        check_zero(&buf[144..148], "head rsv")?;
         check_zero(&buf[154..HEAD_DEAD.start], "head rsv (author)")?;
         let (ver_cur, ver_last, dead_root) = (get_u32(buf, 44), get_u32(buf, 100), get_u64(buf, 136));
         let dead_n = usize::from(get_u16(buf, 152));
@@ -183,8 +190,8 @@ impl Head {
 
         let flags = get_u32(buf, 20);
         let unknown = flags
-            & !(HEAD_RESIDENT | HEAD_FRAGMENTED | HEAD_VERSIONED | HEAD_AUTOCOMMIT_CLOSE
-                | HEAD_HOT | HEAD_REMOTE_CHUNKS | HEAD_IDENT_DOMAIN);
+            & !(HEAD_RESIDENT | HEAD_FRAGMENTED | HEAD_AUTOCOMMIT_CLOSE | HEAD_HOT
+                | HEAD_REMOTE_CHUNKS | HEAD_IDENT_DOMAIN);
         if unknown != 0 {
             return Err(HlfsError::Corrupt(alloc::format!(
                 "head: unknown flags {unknown:#x}"
@@ -265,6 +272,8 @@ impl Head {
             type_id: get_u32(buf, 64),
             ext_tree,
             vlog_root: get_u64(buf, 80),
+            line: get_u64(buf, 88),
+            ver_base: get_u32(buf, 96),
             ver_last,
             ver_gen: get_u32(buf, 148),
             dead,

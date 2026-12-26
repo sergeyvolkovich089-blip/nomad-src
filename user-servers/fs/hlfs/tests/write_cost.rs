@@ -235,7 +235,7 @@ fn an_operation_costs_what_it_changes() {
         };
         let r = b.measure(n, save);
         row("save 6000 bytes in place", r, 3.7, 0.1);
-        b.vol.set_versioned(doc, true).unwrap();
+        b.vol.set_history(doc, Some(true)).unwrap();
         // The old head stays where it is, and the new one is a block more.
         let r = b.measure(n, save);
         row("the same, each a version", r, 5.7, 0.1);
@@ -243,7 +243,7 @@ fn an_operation_costs_what_it_changes() {
         assert_eq!(held, n);
         let r = b.measure(n, |b| (1..=n as u32).for_each(|no| b.vol.drop_version(doc, no).unwrap()));
         row("drop such a version", r, 0.5, 0.1);
-        b.vol.set_versioned(big, true).unwrap();
+        b.vol.set_history(big, Some(true)).unwrap();
         b.close(big);
         let r = b.measure(n, |b| for i in 0..n {
             b.tick();
@@ -251,7 +251,7 @@ fn an_operation_costs_what_it_changes() {
             b.vol.write(big, x % (8 << 10) * 4096, &[i as u8; 4096]).unwrap();
         });
         row("4 KiB at random after a version", r, 4.0, 0.1);
-        b.vol.set_versioned(big, false).unwrap();
+        b.vol.set_history(big, Some(false)).unwrap();
 
         let log = b.file("log", &[]);
         let r = b.measure(1024, |b| for i in 0..1024u64 {
