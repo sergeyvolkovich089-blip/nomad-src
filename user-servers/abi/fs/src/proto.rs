@@ -16,12 +16,13 @@
 //! FS-level term index — HLFS 0.4 §13; both declared by hand in
 //! `abi/fs`, like the rest of the file plane), v11 SESSION_USER (195),
 //! v12 the advisory locks (LOCK 206, LOCK_MOVE 207 by hand in
-//! `abi/fs`; statuses 21-22).
+//! `abi/fs`; statuses 21-22), v13 the scoped clones (SCOPE_READ 210,
+//! SCOPE_FULL 211, by hand there too).
 //! An older server answers a newer opcode with E_BAD_OPCODE; there is
 //! no other negotiation.
 
 /// The protocol version this schema describes.
-pub const FS_VERSION: u64 = 12;
+pub const FS_VERSION: u64 = 13;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 

@@ -304,7 +304,12 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
         Self::set_time(&mut vol, now_ms);
         let oid = vol
             .create_in(dir as u64, name.as_bytes(), kind_word, &[])
-            .map_err(Self::hlfs_err)?;
+            .map_err(|e| match e {
+                // hlfs says Inval to a taken name too; clients rely on
+                // the distinct word ("mkdir unless it is there").
+                HlfsError::Inval(_) if vol.lookup(dir as u64, name.as_bytes()).is_ok() => FsError::Exists,
+                e => Self::hlfs_err(e),
+            })?;
         usize::try_from(oid).map_err(|_| FsError::Io)
     }
 
@@ -775,6 +780,10 @@ mod tests {
         assert!(g > 0);
         let d2 = b.create(root, "d2", Kind::Dir, "op", 11_001).expect("mkdir");
         assert_eq!(b.lookup(root, "d2"), Ok(d2));
+        // A taken name has its own word, for either kind.
+        assert_eq!(b.create(root, "d2", Kind::Dir, "op", 11_002), Err(FsError::Exists));
+        assert_eq!(b.create(root, "g", Kind::File, "op", 11_002), Err(FsError::Exists));
+        assert_eq!(b.create(root, "a;1", Kind::File, "op", 11_002), Err(FsError::BadPath));
         // A symlink is the missing feature, not an era.
         assert_eq!(
             b.create_symlink(root, "l", "target", "op", 1),
@@ -1179,11 +1188,11 @@ mod tests {
         let words = fs::batch_read_entry(bytes, 0).unwrap();
         assert_eq!(
             [words[0], words[1]],
-            [21, fs::FS_E_BAD_PATH],
+            [21, fs::FS_E_EXISTS],
             "the first entry answers the failure's word (atomic)"
         );
         let words = fs::batch_read_entry(bytes, 1).unwrap();
-        assert_eq!([words[0], words[1]], [22, fs::FS_E_BAD_PATH]);
+        assert_eq!([words[0], words[1]], [22, fs::FS_E_EXISTS]);
         // g3 never happened; g1/g2 untouched.
         assert_eq!(open_inline(&mut srv, 7, "/g3").status, fs::FS_E_NOT_FOUND);
         assert_eq!(open_inline(&mut srv, 7, "/g1").status, fs::FS_OK);

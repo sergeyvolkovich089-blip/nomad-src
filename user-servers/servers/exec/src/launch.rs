@@ -286,6 +286,14 @@ pub trait LaunchSeam {
         let _ = (source, target, handles);
         Ok(())
     }
+    /// v18: the session cloned under `target` sees only these directories
+    /// of `source` (srv-fs `SCOPE_READ`/`SCOPE_FULL`, on the source's own
+    /// cap). No default that lets them through: a child must never start
+    /// with more than its launcher asked for.
+    fn fs_scope(&mut self, source: u64, target: u64, dirs: &[(u64, bool)]) -> Result<(), u64> {
+        let _ = (source, target, dirs);
+        Err(u64::from(nomad::abi::code::CAP_NOT_FOUND))
+    }
     /// v13: one holder word to SRV.Net through the manager's door
     /// (`GIVE`/`CLONE`/`KEEP`/`DROP`, netsockabi v6). The default has no
     /// net plane.
@@ -586,6 +594,10 @@ pub struct Limits {
     /// A respawn (`execve`): the old session's advisory locks move to the
     /// new one (POSIX keeps them across exec).
     pub move_locks: bool,
+    /// v18: the only directories the child sees, as (handle in the FS
+    /// session the launch takes, to read only); none: all it shows.
+    pub scopes: [(u64, bool); permabi::PM_SCOPES_MAX],
+    pub nscopes: usize,
     /// v17: the door of the desktop the caller runs in, the source of the
     /// child's `wayland`; 0 outside a desktop.
     pub desk_door: u64,
@@ -620,6 +632,7 @@ impl Limits {
         ceiling: u64::MAX, withhold: 0, fd_grants: [None; FD_GRANTS_MAX],
         files: [0; permabi::PM_FILE_PASSES_MAX], nfiles: 0,
         socks: [0; permabi::PM_SOCK_PASSES_MAX], nsocks: 0, keep_socks: false, move_locks: false,
+        scopes: [(0, false); permabi::PM_SCOPES_MAX], nscopes: 0,
         desk_door: 0,
     };
 }
@@ -839,12 +852,19 @@ fn launch_with<S: LaunchSeam>(
                             return Err((permabi::PM_E_NO_AUTHORITY, e));
                         }
                     }
+                    let scopes = &limits.scopes[..limits.nscopes];
+                    if !scopes.is_empty()
+                        && let Err(e) = seam.fs_scope(*conveyed, cloned_brand, scopes)
+                    {
+                        rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
+                        return Err((permabi::PM_E_NO_AUTHORITY, e));
+                    }
                     if limits.move_locks {
                         lock_move = Some((*conveyed, cloned_brand));
                     }
                     (cloned_cap, word_brand(word))
                 }
-                Ok(None) if !manifest.posix_root => (*conveyed, word_brand(word)),
+                Ok(None) if !manifest.posix_root && limits.nscopes == 0 => (*conveyed, word_brand(word)),
                 Ok(None) => {
                     rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
                     return Err((permabi::PM_E_RESOURCES, 0));

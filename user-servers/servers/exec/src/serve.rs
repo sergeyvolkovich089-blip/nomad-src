@@ -165,6 +165,10 @@ pub struct LaunchAttrs {
     /// v14 `MEMFD_PASS`: shared memory objects the child holds too.
     pub memfds: [u64; permabi::PM_MEMFD_PASSES_MAX],
     pub nmemfds: usize,
+    /// v18 `SCOPE_READ`/`SCOPE_FULL`: the only directories the child sees,
+    /// as (FS handle, to read only).
+    pub scopes: [(u64, bool); permabi::PM_SCOPES_MAX],
+    pub nscopes: usize,
 }
 
 /// The most pipes one launch hands on (each takes three grants).
@@ -176,6 +180,7 @@ impl LaunchAttrs {
         files: [0; permabi::PM_FILE_PASSES_MAX], nfiles: 0,
         socks: [0; permabi::PM_SOCK_PASSES_MAX], nsocks: 0,
         memfds: [0; permabi::PM_MEMFD_PASSES_MAX], nmemfds: 0,
+        scopes: [(0, false); permabi::PM_SCOPES_MAX], nscopes: 0,
     };
 
     /// The shared memory objects the child gets.
@@ -268,12 +273,18 @@ impl ArgvStore {
     /// `LAUNCH_ATTR`: one attribute of the next launch of `brand`.
     /// `false` — another brand's launch is pending, or no such attribute.
     pub fn attr(&mut self, brand: u64, kind: u64, value: u64) -> bool {
-        if !matches!(kind, permabi::PM_ATTR_SIGNALS | permabi::PM_ATTR_PGROUP | permabi::PM_ATTR_SETSID)
+        let scope = matches!(kind, permabi::PM_ATTR_SCOPE_READ | permabi::PM_ATTR_SCOPE_FULL);
+        if !(scope || matches!(kind, permabi::PM_ATTR_SIGNALS | permabi::PM_ATTR_PGROUP | permabi::PM_ATTR_SETSID))
+            || scope && self.brand == brand && self.attrs.nscopes == permabi::PM_SCOPES_MAX
             || !self.claim(brand)
         {
             return false;
         }
         match kind {
+            _ if scope => {
+                self.attrs.scopes[self.attrs.nscopes] = (value, kind == permabi::PM_ATTR_SCOPE_READ);
+                self.attrs.nscopes += 1;
+            }
             permabi::PM_ATTR_SIGNALS => self.attrs.signals = Some(value),
             permabi::PM_ATTR_PGROUP => self.attrs.pgroup = Some(value),
             _ => self.attrs.setsid = true,
@@ -968,6 +979,9 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             // v12: the caller's files the child gets (srv-fs GIVE).
             limits.files = attrs.files;
             limits.nfiles = attrs.nfiles;
+            // v18: the only directories the child sees (srv-fs SCOPE).
+            limits.scopes = attrs.scopes;
+            limits.nscopes = attrs.nscopes;
             // v13: the caller's sockets the child gets (SRV.Net GIVE); a
             // net app's respawn keeps them instead (KEEP).
             limits.socks = attrs.socks;
@@ -1690,6 +1704,8 @@ mod tests {
         cloned_from: Vec<u64>,
         /// `fs_give` calls: (source, target brand, handles).
         gives: Vec<(u64, u64, Vec<u64>)>,
+        /// `fs_scope` calls: (source, target, directories).
+        scopes: Vec<(u64, u64, Vec<(u64, bool)>)>,
         lock_moves: Vec<(u64, u64, bool)>,
         give_refusal: Option<u64>,
         /// `net_word` calls: (door, op, a0, a1).
@@ -1737,6 +1753,7 @@ mod tests {
                 fs_clone: None,
                 cloned_from: Vec::new(),
                 gives: Vec::new(),
+                scopes: Vec::new(),
                 lock_moves: Vec::new(),
                 nets: Vec::new(),
                 memfd_frames: Vec::new(),
@@ -1822,6 +1839,14 @@ mod tests {
                 return Err(e);
             }
             self.gives.push((source, target, handles.to_vec()));
+            Ok(())
+        }
+
+        fn fs_scope(&mut self, source: u64, target: u64, dirs: &[(u64, bool)]) -> Result<(), u64> {
+            if let Some(e) = self.give_refusal {
+                return Err(e);
+            }
+            self.scopes.push((source, target, dirs.to_vec()));
             Ok(())
         }
         fn read_file(&mut self, handle: u64, out: &mut [u8]) -> Result<usize, u64> {
@@ -2286,6 +2311,39 @@ mod tests {
         assert_eq!((refused.status, refused.word0), (permabi::PM_E_NO_AUTHORITY, fs::FS_E_BAD_HANDLE));
         // Not a registered app: no files to pass.
         assert_eq!(serve(&mut perm, &mut seam_for(fs_only), pass(5), 0xDEAD).status, permabi::PM_E_NO_AUTHORITY);
+
+        // v18: the directories named are all the child sees; the words
+        // ride one launch.
+        let scope = |attr, h| Request { opcode: permabi::PM_OP_LAUNCH_ATTR, arg: attr, arg2: h, ..launch_req() };
+        let plain = || Request { caps: void, ..launch_req() };
+        for word in [scope(permabi::PM_ATTR_SCOPE_FULL, 5), scope(permabi::PM_ATTR_SCOPE_READ, 9)] {
+            assert_eq!(serve(&mut perm, &mut seam_for(fs_only), word, p).status, PM_OK);
+        }
+        let mut seam = seam_for(fs_only);
+        seam.fs_clone = Some(0x820);
+        assert_eq!(serve(&mut perm, &mut seam, plain(), p).status, PM_OK);
+        assert_eq!(seam.scopes, [(0x800, 0x821, alloc::vec![(5, false), (9, true)])]);
+        let mut seam = seam_for(fs_only);
+        assert_eq!(serve(&mut perm, &mut seam, plain(), p).status, PM_OK);
+        assert!(seam.scopes.is_empty());
+        // It never starts with more: a refusal of srv-fs, no session of
+        // its own to scope, or a word too many.
+        for i in 0..2 {
+            for word in [scope(permabi::PM_ATTR_SCOPE_FULL, 5), scope(permabi::PM_ATTR_SCOPE_READ, 9)] {
+                assert_eq!(serve(&mut perm, &mut seam_for(fs_only), word, p).status, PM_OK);
+            }
+            let mut seam = seam_for(fs_only);
+            if i == 0 {
+                seam.give_refusal = Some(fs::FS_E_NOT_DIR);
+            } else {
+                seam.fs_clone = None;
+            }
+            assert_ne!(serve(&mut perm, &mut seam, plain(), p).status, PM_OK);
+        }
+        for h in 0..permabi::PM_SCOPES_MAX as u64 {
+            assert_eq!(serve(&mut perm, &mut seam_for(fs_only), scope(permabi::PM_ATTR_SCOPE_READ, h), p).status, PM_OK);
+        }
+        assert_eq!(serve(&mut perm, &mut seam_for(fs_only), scope(permabi::PM_ATTR_SCOPE_READ, 99), p).status, PM_E_ARGS);
     }
 
     /// v13: a program hands its sockets to a child (SRV.Net GIVE from

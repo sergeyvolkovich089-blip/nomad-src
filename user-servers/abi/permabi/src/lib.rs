@@ -175,8 +175,9 @@
 /// memory objects (`MEMFD_*`). v15: cancel pending launch context.
 /// v16: pipe grants have a distinct tranche role (24, not library pins).
 /// v17: `LAUNCH_DESKTOP`; the `wayland` grant is the door of the desktop
-/// the app runs in.
-pub const PM_VERSION: u64 = 17;
+/// the app runs in. v18 (2026-12-26): the launch attributes `SCOPE_READ`
+/// and `SCOPE_FULL`, a child that sees only the directories named.
+pub const PM_VERSION: u64 = 18;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -291,7 +292,8 @@ pub const PM_OP_NARROW: u64 = 16;
 
 /// `LAUNCH_ATTR` (v10): a word for the NEXT `LAUNCH`/`RESPAWN` of this
 /// brand, like `NARROW`: `arg` = the attribute ([`PM_ATTR_SIGNALS`],
-/// [`PM_ATTR_PGROUP`], [`PM_ATTR_SETSID`]), `arg2` = its value. A launch
+/// [`PM_ATTR_PGROUP`], [`PM_ATTR_SETSID`], [`PM_ATTR_SCOPE_READ`],
+/// [`PM_ATTR_SCOPE_FULL`]), `arg2` = its value. A launch
 /// consumes them, success or refusal.
 pub const PM_OP_LAUNCH_ATTR: u64 = 17;
 /// `RUNTIME` (v10): the CALLING app's runtime reads control events from
@@ -467,6 +469,16 @@ pub const PM_ATTR_SIGNALS: u64 = 1;
 pub const PM_ATTR_PGROUP: u64 = 2;
 /// The child starts its own session (and group).
 pub const PM_ATTR_SETSID: u64 = 3;
+/// The value is a directory's handle in the FS session the launch takes
+/// (`caps[0]`, or the caller's own): the child, and all it starts, see
+/// that directory to read only, and nothing but the directories so named
+/// (srv-fs `SCOPE_READ`, before the child runs). Up to [`PM_SCOPES_MAX`]
+/// words add up. A handle srv-fs refuses refuses the launch.
+pub const PM_ATTR_SCOPE_READ: u64 = 4;
+/// The same with all the rights the caller has there.
+pub const PM_ATTR_SCOPE_FULL: u64 = 5;
+/// Directories one launch scopes its child to at most.
+pub const PM_SCOPES_MAX: usize = 16;
 
 /// `RUNTIME` dialects: what the runtime calls the events. The words on
 /// the door are the same for all (see [`PM_EV_INTERRUPT`]); a dialect
@@ -1263,7 +1275,7 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 2048);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 17, "a desktop per login session");
+        assert_eq!(PM_VERSION, 18, "a child scoped to directories");
         assert_eq!(PM_OP_LAUNCH_DESKTOP, 40);
         let (a, b) = memfd_map_words(0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000);
         assert_eq!(memfd_map_unpack(a, b), (0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000));

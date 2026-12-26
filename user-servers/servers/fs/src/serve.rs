@@ -675,6 +675,13 @@ impl<K: KernelSeam> FsServer<K> {
                 Ok(()) => Reply::ok(req.tag, 0, 0),
                 Err(e) => Reply::err(req.tag, e),
             },
+            fs::FS_OP_SCOPE_READ | fs::FS_OP_SCOPE_FULL => {
+                let read_only = req.opcode == fs::FS_OP_SCOPE_READ;
+                match self.vfs.scope(brand, req.handle, req.offset, read_only) {
+                    Ok(()) => Reply::ok(req.tag, 0, 0),
+                    Err(e) => Reply::err(req.tag, e),
+                }
+            }
             fs::FS_OP_LOCK => self.op_lock(req.tag, brand, req.handle, req.frame_cap),
             fs::FS_OP_LOCK_MOVE | fs::FS_OP_LOCK_MOVE_PREPARE | fs::FS_OP_LOCK_MOVE_COMMIT => {
                 let result = match req.opcode {
