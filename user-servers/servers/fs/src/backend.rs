@@ -196,6 +196,39 @@ pub struct NodeStat {
     pub mtime_ms: u64,
 }
 
+/// The bit of a [`NodeId`] that marks a view of an old state
+/// ([`FsBackend::view`]). No backing numbers anything else so high.
+pub const VIEW_NODE: NodeId = 1 << (NodeId::BITS - 1);
+
+/// One state of a file ([`FsBackend::states`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    pub no: u32,
+    pub kept: bool,
+    pub present: bool,
+    pub size: u64,
+    pub mtime_ms: u64,
+    /// When the next one took its place; 0 for the present one.
+    pub until_ms: u64,
+    /// Empty: none.
+    pub label: Vec<u8>,
+}
+
+/// Something removed from a directory ([`FsBackend::trash`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gone {
+    pub id: u64,
+    pub name: String,
+    pub kind: Kind,
+    pub time_ms: u64,
+    /// The room it takes; `None`: not counted yet.
+    pub bytes: Option<u64>,
+    pub kept: bool,
+    /// The label it was hidden by when it was removed; an unreadable one is
+    /// `Some` of nothing, which no session holds.
+    pub label: Option<Vec<u8>>,
+}
+
 /// Where a fence is ([`FsBackend::fence`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fence {
@@ -608,6 +641,84 @@ pub trait FsBackend {
     /// attribute (the empty list's own refusal).
     fn xattr_remove(&mut self, _node: NodeId, _name: &str, _now_ms: u64) -> Result<(), FsError> {
         Err(FsError::NoAttr)
+    }
+
+    // -- v14: the history plane (HLFS-spec §4.6) -------------------------
+    // Old states of files and what was removed. Default: `Unsupported`,
+    // the backing keeps no history. Whose right each word takes is the
+    // core's business (server.rs).
+
+    /// A read-only node for the state of `node` that `named` names (the word
+    /// after `;`: a number, `-K`, a label). Its id carries [`VIEW_NODE`] and
+    /// is never given twice; it lives until `release`.
+    fn view(&mut self, _node: NodeId, _named: &str) -> Result<NodeId, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// The states of a file, the oldest first, the present one last.
+    fn states(&self, _node: NodeId) -> Result<Vec<State>, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Keep the present state for good, under `label` unless it is empty.
+    /// Answers its number.
+    fn keep(&mut self, _node: NodeId, _label: &str, _now_ms: u64) -> Result<u32, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Let a kept state grow old again.
+    fn unkeep(&mut self, _node: NodeId, _no: u32, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Destroy one state, or with 0 all the old ones that are not kept, a
+    /// bounded number per call. Answers how many are left to destroy.
+    fn drop_state(&mut self, _node: NodeId, _no: u32, _now_ms: u64) -> Result<u64, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// What was removed from the directory `dir`, ids ascending.
+    fn trash(&self, _dir: NodeId) -> Result<Vec<Gone>, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Bring a removed entry of `dir` back as `name` in `to`. A taken name
+    /// is `Exists`.
+    fn restore(&mut self, _dir: NodeId, _id: u64, _to: NodeId, _name: &str, _now_ms: u64) -> Result<NodeId, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Destroy a removed entry of `dir`.
+    fn purge(&mut self, _dir: NodeId, _id: u64, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// The node's own rule, if it has one, and whether history is kept.
+    fn history(&self, _node: NodeId) -> Result<(Option<bool>, bool), FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Set the node's own rule or lift it.
+    fn set_history(&mut self, _node: NodeId, _rule: Option<bool>, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Unlink the directory `name` of `dir` with everything in it, at once.
+    fn remove_tree(&mut self, _dir: NodeId, _name: &str, _now_ms: u64) -> Result<NodeId, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// The values of the fork `fork` of everything that would go with the
+    /// directory `top`, itself not included: of what was removed from inside
+    /// it as well. One that cannot be read is an error. Removed directories
+    /// answer too ([`Gone::id`]).
+    fn forks_under(&self, _top: u64, _fork: &str) -> Result<Vec<Vec<u8>>, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Whether `node` is `top` or lies below it.
+    fn is_under(&self, node: NodeId, top: NodeId) -> bool {
+        node == top
     }
 
     // -- v10: the search plane (HLFS 0.4 §13) ---------------------------

@@ -1679,6 +1679,8 @@ mod tests {
         events: Vec<(u64, u64)>,
         /// The handle quotas the FS clones were asked for.
         fs_quotas: Vec<u32>,
+        /// And what else they were asked to be (`FS_CLONE_*`).
+        fs_flags: Vec<u64>,
         user_rights: Result<Option<u64>, u64>,
         /// Manifest `<lib name="..." pin="..."/>` rows forwarded to `load_suspended`.
         seen_libs: Vec<crate::manifest::LibPin>,
@@ -1730,6 +1732,7 @@ mod tests {
                 sinks: Vec::new(),
                 events: Vec::new(),
                 fs_quotas: Vec::new(),
+                fs_flags: Vec::new(),
                 user_rights: Ok(None),
                 seen_libs: Vec::new(),
                 app_pool: None,
@@ -1801,8 +1804,9 @@ mod tests {
         fn user_rights(&mut self, _fs_cap: u64, _auth_door: u64) -> Result<Option<(u64, u64)>, u64> {
             self.user_rights.map(|rights| rights.map(|r| (r, 7)))
         }
-        fn fs_clone_session(&mut self, fs_cap: u64, handles: u32, _posix_root: bool) -> Result<Option<(u64, u64)>, u64> {
+        fn fs_clone_session(&mut self, fs_cap: u64, handles: u32, flags: u64) -> Result<Option<(u64, u64)>, u64> {
             self.fs_quotas.push(handles);
+            self.fs_flags.push(flags);
             self.cloned_from.push(fs_cap);
             Ok(self.fs_clone.map(|cap| (cap, cap + 1)))
         }
@@ -2412,23 +2416,23 @@ mod tests {
     }
 
     #[test]
-    fn the_manifests_handle_quota_rides_the_fs_clone() {
+    fn the_manifests_fs_words_ride_the_fs_clone() {
         let mut apps = Apps::new();
         let mut pending = ArgvStore::new();
         let mut waits = PendingWaits::new();
         let mut perm = state(&mut apps, &mut pending, &mut waits);
         let mut seam = FakeSeam::new();
-        let text = b"<app name=\"hello\"><grant service=\"fs\" handles=\"300\"/></app>";
+        let text = b"<app name=\"hello\"><grant service=\"fs\" handles=\"300\" history=\"purge\"/></app>";
         seam.files.push((9, signed_sidecar(text, b"image bytes")));
         seam.images.push((7, image_digest(b"image bytes")));
         assert_eq!(serve(&mut perm, &mut seam, launch_req(), 0xAA).status, PM_OK);
-        assert_eq!(seam.fs_quotas, [300]);
-        // Without the word: 0, the launcher's own quota.
+        assert_eq!((&seam.fs_quotas[..], &seam.fs_flags[..]), (&[300][..], &[fs::FS_CLONE_PURGE][..]));
+        // Without the words: the launcher's own quota, and no old states.
         let mut seam = FakeSeam::new();
         seam.files.push((9, signed_sidecar(MANIFEST, b"image bytes")));
         seam.images.push((7, image_digest(b"image bytes")));
         assert_eq!(serve(&mut perm, &mut seam, launch_req(), 0xAA).status, PM_OK);
-        assert_eq!(seam.fs_quotas, [0]);
+        assert_eq!((&seam.fs_quotas[..], &seam.fs_flags[..]), (&[0][..], &[0][..]));
     }
 
     #[test]

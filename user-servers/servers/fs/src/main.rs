@@ -72,7 +72,7 @@ use srv_fs::disk::{DiskError, Sectors};
 use srv_fs::media::{Device, Media};
 use srv_fs::serve::{FsServer, Policy};
 use srv_fs::transport::{KernelSeam, RealKernel};
-use srv_fs::{heap, mounts, server::{R_ALL, R_READ, Vfs}};
+use srv_fs::{heap, mounts, server::{R_ALL, R_READ, R_USER, Vfs}};
 
 // The disk chain's adapters (INTEGRATION.md step 6 — the GIO client is
 // `boot`-gated exactly like this binary): the composition mounts the
@@ -401,7 +401,8 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     vfs.register_session(u32::from_le_bytes(*b"devf") as u64, "srv-dev", R_READ);
     // SRV.Auth: the whole tree, plus the entries labeled `auth` (the
     // user store) that no other session can see.
-    vfs.register_session(fs::FS_AUTH_BRAND, "srv-auth", R_ALL);
+    // It sets the homes up: their history on, their caches' off.
+    vfs.register_session(fs::FS_AUTH_BRAND, "srv-auth", R_USER);
     // `*`: srv-auth labels the users' homes (`u<uid>`) and keeps its
     // own store under `auth`.
     let _ = vfs.grant_labels(fs::FS_AUTH_BRAND, &[fs::FS_AUTH_LABEL, fs::FS_LABEL_ALL]);

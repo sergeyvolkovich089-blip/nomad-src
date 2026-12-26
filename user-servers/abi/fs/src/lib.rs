@@ -272,7 +272,14 @@ pub const FS_OP_CLONE_SESSION: u64 = 17;
 /// and bind the source session's `/home` at `/home` in the clone.
 pub const FS_CLONE_POSIX: u64 = 1;
 /// Clone live file handles with their existing numbers for a forked process.
+/// Alone: the copy is the same program and holds the same rights.
 pub const FS_CLONE_HANDLES: u64 = 2;
+/// The clone may read old states and what was removed, and restore it (v14).
+/// A clone that does not ask for a right does not get it, and none gets what
+/// its source does not hold.
+pub const FS_CLONE_HISTORY: u64 = 4;
+/// The clone may destroy history as well; implies [`FS_CLONE_HISTORY`].
+pub const FS_CLONE_PURGE: u64 = 8;
 /// SRV.Auth only (the `fsau` brand): a fresh connection for a logged-on
 /// user — user `u<uid>`, full rights, the one label `u<uid>` (the
 /// user's home is labeled so; nobody else sees it). The handle word
@@ -719,7 +726,13 @@ pub const FS_LINE_SYNC: u64 = 0xF6;
 /// Media opcodes. Generated in `proto.rs`, listed here for the
 /// dispatcher: every one of them needs the `FS_MEDIA_BRAND` badge.
 pub const fn is_media_opcode(opcode: u64) -> bool {
-    ops::known(opcode)
+    ops::known(opcode) && !is_history_opcode(opcode)
+}
+
+/// The history plane (v14, HLFS 0.6), generated too: file words, under the
+/// session's own rights.
+pub const fn is_history_opcode(opcode: u64) -> bool {
+    matches!(opcode, FS_OP_VERSIONS..=FS_OP_REMOVE_TREE)
 }
 
 const _: () = assert!(!is_media_opcode(FS_OP_WRITE_BUF));
@@ -1644,7 +1657,7 @@ impl Request {
 
     /// Whether the opcode is one this protocol defines.
     pub const fn known_opcode(&self) -> bool {
-        is_media_opcode(self.opcode) || matches!(
+        ops::known(self.opcode) || matches!(
             self.opcode,
             FS_OP_OPEN | FS_OP_READ | FS_OP_WRITE | FS_OP_WRITE_BUF | FS_OP_CLOSE | FS_OP_OPEN_BUF
                 | FS_OP_WALK | FS_OP_STAT | FS_OP_READDIR | FS_OP_CREATE | FS_OP_REMOVE | FS_OP_MOUNT | FS_OP_UMOUNT | FS_OP_LINK | FS_OP_APPEND | FS_OP_APPEND_BUF
@@ -1760,6 +1773,12 @@ impl Request {
             FS_OP_MEDIA_ARRIVE | FS_OP_MEDIA_REMOVE | FS_OP_MEDIA_EJECT
                 | FS_OP_FORMAT | FS_OP_MEDIA_MOUNT | FS_OP_PARTITION
                 | FS_OP_MEDIA_LIST | FS_OP_FSCK => Ok(()),
+            // v14: the history plane. The frames that may be absent (KEEP's
+            // label, RESTORE's other place) are the server's to look at.
+            FS_OP_VERSIONS | FS_OP_TRASH if self.frame_cap == VOID_CAP => Err(FS_E_BOUNDS),
+            FS_OP_HISTORY if self.offset > FS_HISTORY_INHERIT => Err(FS_E_BAD_PATH),
+            FS_OP_VERSIONS | FS_OP_KEEP | FS_OP_DROP | FS_OP_TRASH | FS_OP_RESTORE | FS_OP_PURGE | FS_OP_HISTORY
+                | FS_OP_REMOVE_TREE => Ok(()),
             FS_OP_CACHE_PAGE if decode_cache_page(self.offset).is_none() => Err(FS_E_BOUNDS),
             FS_OP_CLOSE | FS_OP_REMOVE | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE
                 | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_SESSION_USER | FS_OP_TRUNCATE | FS_OP_DUP
@@ -2167,7 +2186,7 @@ mod tests {
         // v11 adds SESSION_USER (195).
         // v12 adds the advisory locks (LOCK 206, LOCK_MOVE 207,
         // statuses 21-22).
-        assert_eq!((FS_VERSION, FS_OP_SESSION_USER), (12, 195));
+        assert_eq!((FS_VERSION, FS_OP_SESSION_USER), (14, 195));
         assert_eq!((FS_OP_LOCK, FS_OP_LOCK_MOVE, FS_E_LOCKED, FS_E_NOLCK), (206, 207, 21, 22));
         let rec = LockRec { cmd: 1, kind: 1, owner_kind: 0, start: 5, end: u64::MAX, pid: 9 };
         let mut b = [0u8; FS_LOCK_REC_FIXED];
@@ -2339,6 +2358,26 @@ mod tests {
         let mut lying = tbuf;
         lying[12..20].copy_from_slice(&1_000_000_001u64.to_le_bytes());
         assert!(TimeSet::decode(&lying).is_none(), "nsec past a second is a lie");
+    }
+
+    #[test]
+    fn the_history_ops_are_file_words_with_their_shapes() {
+        let request = |opcode, offset, frame_cap| Request { opcode, tag: 0, handle: 1, offset, path: [0, 0], frame_cap };
+        let ask = |opcode, offset, frame_cap| request(opcode, offset, frame_cap).validate();
+        for op in FS_OP_VERSIONS..=FS_OP_REMOVE_TREE {
+            assert!(request(op, 0, 1).known_opcode() && is_history_opcode(op) && !is_media_opcode(op), "{op}");
+            assert_eq!(ask(op, 0, 1), Ok(()), "{op}");
+            let listed = matches!(op, FS_OP_VERSIONS | FS_OP_TRASH);
+            assert_eq!(ask(op, 0, VOID_CAP), if listed { Err(FS_E_BOUNDS) } else { Ok(()) }, "{op}");
+        }
+        for op in [FS_OP_VERSIONS - 1, FS_OP_REMOVE_TREE + 1] {
+            assert!(!is_history_opcode(op), "{op}");
+        }
+        assert_eq!(ask(FS_OP_HISTORY, FS_HISTORY_INHERIT, VOID_CAP), Ok(()));
+        assert_eq!(ask(FS_OP_HISTORY, FS_HISTORY_INHERIT + 1, VOID_CAP), Err(FS_E_BAD_PATH));
+        // The clone's bits do not run into each other.
+        let bits = [FS_CLONE_POSIX, FS_CLONE_HANDLES, FS_CLONE_HISTORY, FS_CLONE_PURGE];
+        assert_eq!(bits.iter().fold(0, |all, bit| all ^ bit).count_ones(), 4);
     }
 
     #[test]

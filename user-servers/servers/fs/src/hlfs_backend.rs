@@ -73,6 +73,7 @@
 
 use core::cell::RefCell;
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -83,13 +84,23 @@ use hlfs::consts::{EPOCH_OFFSET_UNIX_NS, KIND_DIR, KIND_FILE};
 use hlfs::err::HlfsError;
 use hlfs::volume::{StatOut, Volume};
 
-use crate::backend::{Fence, FsBackend, FsError, Kind, NodeId, NodeStat};
+use crate::backend::{Fence, FsBackend, FsError, Gone, Kind, NodeId, NodeStat, State, VIEW_NODE};
+use crate::server::{LABEL_FORK, LABEL_MAX};
 
 /// One mounted HLFS volume as a file tree.
 pub struct HlfsBackend<D: BlockDevice> {
     vol: RefCell<Volume<D>>,
     read_only: bool,
+    /// Open views: the document and the number of the state. Only that: the
+    /// blocks of an evicted state are somebody else's by the next read, so
+    /// each read looks the state up again.
+    views: BTreeMap<NodeId, (u64, u32)>,
+    next_view: NodeId,
 }
+
+/// Old states one DROP destroys before it answers: the rest is the client's
+/// next call, and others get their turn between them.
+const DROP_STEP: usize = 64;
 
 impl<D: BlockDevice> HlfsBackend<D> {
     /// Mount an already-mounted volume (the composition root owns the
@@ -99,7 +110,7 @@ impl<D: BlockDevice> HlfsBackend<D> {
     }
 
     pub(crate) fn with_read_only(vol: Volume<D>, read_only: bool) -> Self {
-        Self { vol: RefCell::new(vol), read_only }
+        Self { vol: RefCell::new(vol), read_only, views: BTreeMap::new(), next_view: VIEW_NODE }
     }
 
     pub(crate) fn status(error: HlfsError) -> u64 {
@@ -168,6 +179,28 @@ impl<D: BlockDevice> HlfsBackend<D> {
         vol.set_time(ns);
     }
 
+    /// The state a view names, as a number still to look up, or `None` when
+    /// the file holds that very state now.
+    fn viewed(&self, vol: &mut Volume<D>, view: NodeId) -> Result<(u64, Option<u32>), FsError> {
+        let &(oid, no) = self.views.get(&view).ok_or(FsError::NoFile)?;
+        let now = vol.number(oid).map_err(Self::hlfs_err)?;
+        Ok((oid, Some(no).filter(|&no| no != now)))
+    }
+
+    /// Only files have states.
+    fn file(vol: &mut Volume<D>, node: NodeId) -> Result<u64, FsError> {
+        match vol.stat(node as u64).map_err(Self::hlfs_err)?.kind == KIND_FILE as u8 {
+            true => Ok(node as u64),
+            false => Err(FsError::NotFile),
+        }
+    }
+
+    /// The first bytes of a small file: a label.
+    fn small(vol: &mut Volume<D>, oid: u64, most: usize) -> Result<Vec<u8>, FsError> {
+        let size = vol.stat(oid).map_err(Self::hlfs_err)?.size.min(most as u64);
+        vol.read_to_vec(oid, 0, size).map_err(Self::hlfs_err)
+    }
+
     /// The nameless facts of one OID — the trait's `stat` body, shared
     /// with `readdir`'s per-child accounting. `None`: not alive, or a
     /// kind this wire cannot speak (fail-closed — the core reads it as
@@ -223,7 +256,29 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
     }
 
     fn stat(&self, node: NodeId) -> Option<NodeStat> {
-        Self::stat_vol(&mut self.vol.borrow_mut(), node as u64)
+        let mut vol = self.vol.borrow_mut();
+        if node & VIEW_NODE == 0 {
+            return Self::stat_vol(&mut vol, node as u64);
+        }
+        match self.viewed(&mut vol, node).ok()? {
+            (oid, None) => Self::stat_vol(&mut vol, oid),
+            (oid, Some(no)) => vol.stat_version(oid, no).ok().map(|state| NodeStat {
+                kind: Kind::File,
+                version: u64::from(no),
+                ident: [0; fs::FS_IDENT_SIZE],
+                size: state.size,
+                mtime_ms: Self::mtime_ms(state.mtime),
+            }),
+        }
+    }
+
+    /// An evicted state leaves its views open: they answer `NoFile`, as a
+    /// path to it would, and not "no such handle".
+    fn node_gen(&self, node: NodeId) -> Option<u64> {
+        match node & VIEW_NODE {
+            0 => self.stat_brief(node).map(|_| 0),
+            _ => self.views.get(&node).map(|_| 0),
+        }
     }
 
     fn readdir(&self, dir: NodeId) -> Result<Vec<(String, NodeStat)>, FsError> {
@@ -246,7 +301,21 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
 
     fn read(&self, node: NodeId, off: u64, out: &mut [u8]) -> Result<u32, FsError> {
         let mut vol = self.vol.borrow_mut();
-        let st = vol.stat(node as u64).map_err(Self::hlfs_err)?;
+        let oid = match node & VIEW_NODE {
+            0 => node as u64,
+            _ => match self.viewed(&mut vol, node)? {
+                (oid, None) => oid,
+                (oid, Some(no)) => {
+                    let size = vol.stat_version(oid, no).map_err(Self::hlfs_err)?.size;
+                    let want = size.saturating_sub(off).min(out.len() as u64) as usize;
+                    if want > 0 {
+                        vol.read_version(oid, no, off, &mut out[..want]).map_err(Self::hlfs_err)?;
+                    }
+                    return Ok(want as u32);
+                }
+            },
+        };
+        let st = vol.stat(oid).map_err(Self::hlfs_err)?;
         if st.kind != KIND_FILE as u8 {
             // hlfs answers IsDir for a directory read — the trait's
             // NotFile (the readlink plane does not exist here: hlfs
@@ -261,7 +330,7 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
         // The last page reads short, never errors: the ask clamps to
         // the file's tail before hlfs sees it.
         let want = (st.size - off).min(out.len() as u64) as usize;
-        vol.read(node as u64, off, &mut out[..want])
+        vol.read(oid, off, &mut out[..want])
             .map_err(Self::hlfs_err)?;
         Ok(want as u32)
     }
@@ -272,13 +341,15 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
     /// server's timer (`unsynced`). An error has no one to answer to: it is
     /// this file's next FSYNC that hears of it (`lost`).
     fn release(&mut self, node: NodeId) {
-        if !self.read_only {
+        if self.views.remove(&node).is_none() && !self.read_only {
             self.vol.borrow_mut().release(node as u64);
         }
     }
 
     fn closed(&mut self, node: NodeId) {
-        self.vol.borrow_mut().closed(node as u64);
+        if self.views.remove(&node).is_none() {
+            self.vol.borrow_mut().closed(node as u64);
+        }
     }
 
     fn write(&mut self, node: NodeId, off: u64, data: &[u8], now_ms: u64) -> Result<u32, FsError> {
@@ -355,7 +426,8 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
         // status; the check is read-only, the transaction follows).
         if let Ok(t) = vol.lookup(new_dir as u64, new_name.as_bytes()) {
             if t.kind == KIND_DIR as u8 {
-                if vol.dir_entry_count(t.oid).map_err(Self::hlfs_err)? != 0 {
+                let hidden = crate::server::FORK_DIR.as_bytes();
+                if vol.dir_entry_count_excluding(t.oid, hidden).map_err(Self::hlfs_err)? != 0 {
                     return Err(FsError::DirNotEmpty);
                 }
             }
@@ -512,6 +584,148 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
 
     fn carries_forks(&self) -> bool {
         true
+    }
+
+    fn view(&mut self, node: NodeId, named: &str) -> Result<NodeId, FsError> {
+        let (oid, no) = {
+            let mut vol = self.vol.borrow_mut();
+            let oid = Self::file(&mut vol, node)?;
+            let no = match vol.which(oid, named).map_err(Self::hlfs_err)? {
+                Some(no) => no,
+                None => vol.number(oid).map_err(Self::hlfs_err)?,
+            };
+            (oid, no)
+        };
+        let view = self.next_view;
+        self.next_view = view.checked_add(1).ok_or(FsError::Busy)?;
+        self.views.insert(view, (oid, no));
+        Ok(view)
+    }
+
+    fn states(&self, node: NodeId) -> Result<Vec<State>, FsError> {
+        let mut vol = self.vol.borrow_mut();
+        let oid = Self::file(&mut vol, node)?;
+        let old = vol.versions(oid).map_err(Self::hlfs_err)?;
+        let now = vol.stat(oid).map_err(Self::hlfs_err)?;
+        let present = State {
+            no: vol.number(oid).map_err(Self::hlfs_err)?,
+            kept: false,
+            present: true,
+            size: now.size,
+            mtime_ms: Self::mtime_ms(now.mtime),
+            until_ms: 0,
+            label: Vec::new(),
+        };
+        let row = |v: hlfs::versions::Version| State {
+            no: v.no,
+            kept: v.pinned,
+            present: false,
+            size: v.size,
+            mtime_ms: Self::mtime_ms(v.mtime),
+            until_ms: Self::mtime_ms(v.time),
+            label: v.label,
+        };
+        Ok(old.into_iter().map(row).chain([present]).collect())
+    }
+
+    fn keep(&mut self, node: NodeId, label: &str, now_ms: u64) -> Result<u32, FsError> {
+        self.require_writable()?;
+        let mut vol = self.vol.borrow_mut();
+        Self::set_time(&mut vol, now_ms);
+        let oid = Self::file(&mut vol, node)?;
+        vol.keep_as(oid, label.as_bytes()).map_err(Self::hlfs_err)
+    }
+
+    fn unkeep(&mut self, node: NodeId, no: u32, now_ms: u64) -> Result<(), FsError> {
+        self.require_writable()?;
+        let mut vol = self.vol.borrow_mut();
+        Self::set_time(&mut vol, now_ms);
+        let oid = Self::file(&mut vol, node)?;
+        vol.unkeep(oid, no).map_err(Self::hlfs_err)
+    }
+
+    fn drop_state(&mut self, node: NodeId, no: u32, now_ms: u64) -> Result<u64, FsError> {
+        self.require_writable()?;
+        let mut vol = self.vol.borrow_mut();
+        Self::set_time(&mut vol, now_ms);
+        let oid = Self::file(&mut vol, node)?;
+        match no {
+            0 => vol.forget(oid, DROP_STEP).map(|left| left as u64).map_err(Self::hlfs_err),
+            _ => vol.drop_version(oid, no).map(|()| 0).map_err(Self::hlfs_err),
+        }
+    }
+
+    fn trash(&self, dir: NodeId) -> Result<Vec<Gone>, FsError> {
+        let mut vol = self.vol.borrow_mut();
+        let gone = vol.trash(Some(dir as u64)).map_err(Self::hlfs_err)?;
+        let rows = gone.into_iter().map(|gone| {
+            // No forks: it carried no label.
+            let label = match gone.forks {
+                0 => None,
+                home => match vol.lookup(home, LABEL_FORK.as_bytes()) {
+                    Ok(fork) => Some(Self::small(&mut vol, fork.oid, LABEL_MAX).unwrap_or_default()),
+                    Err(HlfsError::Noent) => None,
+                    Err(_) => Some(Vec::new()),
+                },
+            };
+            Gone {
+                id: gone.oid,
+                name: String::from_utf8_lossy(&gone.name).into_owned(),
+                kind: if gone.kind == KIND_DIR as u8 { Kind::Dir } else { Kind::File },
+                time_ms: Self::mtime_ms(gone.time),
+                bytes: gone.blocks.map(|blocks| blocks * fs::FS_PAGE_SIZE),
+                kept: gone.held,
+                label,
+            }
+        });
+        Ok(rows.collect())
+    }
+
+    fn restore(&mut self, dir: NodeId, id: u64, to: NodeId, name: &str, now_ms: u64) -> Result<NodeId, FsError> {
+        self.require_writable()?;
+        Self::check_name(name)?;
+        let mut vol = self.vol.borrow_mut();
+        Self::set_time(&mut vol, now_ms);
+        vol.restore(dir as u64, id, Some((to as u64, name.as_bytes()))).map_err(Self::hlfs_err)?;
+        usize::try_from(id).map_err(|_| FsError::Io)
+    }
+
+    fn purge(&mut self, dir: NodeId, id: u64, now_ms: u64) -> Result<(), FsError> {
+        self.require_writable()?;
+        let mut vol = self.vol.borrow_mut();
+        Self::set_time(&mut vol, now_ms);
+        vol.purge(dir as u64, id).map_err(Self::hlfs_err)
+    }
+
+    fn history(&self, node: NodeId) -> Result<(Option<bool>, bool), FsError> {
+        let vol = self.vol.borrow();
+        Ok((vol.rule_of(node as u64), vol.has_history(node as u64)))
+    }
+
+    fn set_history(&mut self, node: NodeId, rule: Option<bool>, now_ms: u64) -> Result<(), FsError> {
+        self.require_writable()?;
+        let mut vol = self.vol.borrow_mut();
+        Self::set_time(&mut vol, now_ms);
+        vol.set_history(node as u64, rule).map_err(Self::hlfs_err)
+    }
+
+    fn remove_tree(&mut self, dir: NodeId, name: &str, now_ms: u64) -> Result<NodeId, FsError> {
+        self.require_writable()?;
+        Self::check_name(name)?;
+        let mut vol = self.vol.borrow_mut();
+        Self::set_time(&mut vol, now_ms);
+        let oid = vol.remove_tree_in(dir as u64, name.as_bytes()).map_err(Self::hlfs_err)?;
+        usize::try_from(oid).map_err(|_| FsError::Io)
+    }
+
+    fn forks_under(&self, top: u64, fork: &str) -> Result<Vec<Vec<u8>>, FsError> {
+        let mut vol = self.vol.borrow_mut();
+        let forks = vol.forks_under(top, fork.as_bytes()).map_err(Self::hlfs_err)?;
+        forks.into_iter().map(|oid| Self::small(&mut vol, oid, fs::FS_XATTR_MAX_VALUE)).collect()
+    }
+
+    fn is_under(&self, node: NodeId, top: NodeId) -> bool {
+        self.vol.borrow().index.is_under(node as u64, top as u64)
     }
 
     /// SEARCH (v10): the volume's term index (0.4 §13) — always exact
@@ -1553,5 +1767,109 @@ mod tests {
         assert_eq!(search_call(&mut srv, 7, root7, "note", 0).1.len(), 1);
         srv.vfs.mount(7, target, "/docs").unwrap();
         assert!(search_call(&mut srv, 7, root7, "note", 0).1.is_empty());
+    }
+
+    /// A view is the handle's: it ends with it, and its number is not given
+    /// to another. On a read-only volume the past is read and nothing else.
+    #[test]
+    fn views_end_with_their_handles_and_a_read_only_volume_keeps_its_past() {
+        let mut b = backend();
+        let root = root_of(&b);
+        b.set_history(root, Some(true), 1).unwrap();
+        let doc = b.create(root, "doc", Kind::File, "op", 1).unwrap();
+        for text in [b"one", b"two"] {
+            b.write(doc, 0, text, 2).unwrap();
+            b.release(doc);
+        }
+        b.remove(root, "tiny", 3).unwrap();
+        let (view, twin) = (b.view(doc, "-1").unwrap(), b.view(doc, "-1").unwrap());
+        assert!(view != twin && view & VIEW_NODE != 0);
+        let mut out = [0; 4];
+        assert_eq!(b.read(view, 0, &mut out), Ok(3));
+        assert_eq!(&out[..3], b"one");
+        b.release(view);
+        assert_eq!(b.read(view, 0, &mut out), Err(FsError::NoFile));
+        assert_eq!((b.node_gen(view), b.stat(view)), (None, None));
+        assert_eq!(b.read(twin, 0, &mut out), Ok(3));
+        b.closed(twin);
+        assert_eq!(b.node_gen(twin), None);
+        assert!(b.views.is_empty());
+        assert!(b.view(doc, "-1").unwrap() > twin);
+
+        b.read_only = true;
+        let gone = b.trash(root).unwrap()[0].id;
+        assert_eq!(b.states(doc).unwrap().len(), 2);
+        let ro = FsError::ReadOnly;
+        assert_eq!(b.keep(doc, "", 4), Err(ro));
+        assert_eq!(b.unkeep(doc, 1, 4), Err(ro));
+        assert_eq!(b.drop_state(doc, 0, 4), Err(ro));
+        assert_eq!(b.restore(root, gone, root, "tiny", 4), Err(ro));
+        assert_eq!(b.purge(root, gone, 4), Err(ro));
+        assert_eq!(b.set_history(root, None, 4), Err(ro));
+        assert_eq!(b.remove_tree(root, "docs", 4), Err(ro));
+    }
+
+    /// The volume moves an entry's forks along with it, in one transaction
+    /// (hlfs::tree); the core's own emulation keeps its hands off. Among them
+    /// is the label: an entry that lost it would be open to everybody.
+    #[test]
+    fn the_label_stays_with_its_file_on_the_disk() {
+        let mut srv = disk_world();
+        srv.vfs.register_session(8, "srv-auth", R_ALL);
+        srv.vfs.grant_labels(8, &["auth"]).unwrap();
+        let root = open_inline(&mut srv, 8, "/").result0;
+        let label = |srv: &mut FsServer<FakeKernel>, path: &str| {
+            let h = srv.vfs.open(8, path).unwrap().0;
+            let label = srv.vfs.xattr_get(8, h, fs::FS_LABEL_FORK);
+            srv.vfs.close(8, h).unwrap();
+            label
+        };
+        let make = |srv: &mut FsServer<FakeKernel>, name: &str, kind: u8, labeled: bool| {
+            let h = srv.vfs.create(8, root, name, kind as u64, 1).unwrap().0;
+            if labeled {
+                srv.vfs.xattr_set(8, h, fs::FS_LABEL_FORK, b"auth", 0, 1).unwrap();
+            }
+            srv.vfs.xattr_set(8, h, "user.of", name.as_bytes(), 0, 1).unwrap();
+            srv.vfs.close(8, h).unwrap();
+        };
+        for (kind, name) in [(FS_KIND_FILE, "file"), (FS_KIND_DIR, "dir")] {
+            make(&mut srv, name, kind, true);
+            srv.vfs.rename(8, root, root, name, "moved", 2).unwrap();
+            assert_eq!(label(&mut srv, "/moved").unwrap(), b"auth", "{name}: a new name");
+            assert_eq!(srv.vfs.open(7, "/moved"), Err(fs::FS_E_NOT_FOUND));
+            let docs = srv.vfs.open(8, "/docs").unwrap().0;
+            srv.vfs.rename(8, root, docs, "moved", "deeper", 2).unwrap();
+            assert_eq!(label(&mut srv, "/docs/deeper").unwrap(), b"auth", "{name}: another directory");
+            assert_eq!(srv.vfs.open(7, "/docs/deeper"), Err(fs::FS_E_NOT_FOUND));
+            // The target's own forks go with the target.
+            make(&mut srv, "target", kind, false);
+            srv.vfs.rename(8, docs, root, "deeper", "target", 3).unwrap();
+            assert_eq!(label(&mut srv, "/target").unwrap(), b"auth", "{name}: over another entry");
+            let h = srv.vfs.open(8, "/target").unwrap().0;
+            assert_eq!(srv.vfs.xattr_get(8, h, "user.of").unwrap(), name.as_bytes());
+            srv.vfs.remove(8, h, 4).unwrap();
+            // The next one of that name inherits nothing.
+            make(&mut srv, "target", kind, false);
+            assert_eq!(label(&mut srv, "/target"), Err(fs::FS_E_NOATTR));
+            let h = srv.vfs.open(8, "/target").unwrap().0;
+            srv.vfs.remove(8, h, 5).unwrap();
+        }
+        // A directory whose only content is the hidden homes is empty.
+        make(&mut srv, "full", FS_KIND_DIR, false);
+        let full = srv.vfs.open(8, "/full").unwrap().0;
+        let inner = srv.vfs.create(8, full, "inner", FS_KIND_FILE as u64, 6).unwrap().0;
+        srv.vfs.xattr_set(8, inner, "user.of", b"inner", 0, 6).unwrap();
+        assert_eq!(srv.vfs.remove(8, full, 7), Err(fs::FS_E_DIR_NOT_EMPTY));
+        srv.vfs.remove(8, inner, 7).unwrap();
+        // What an older build left behind: a home without its file.
+        {
+            let b = srv.vfs.backend_mut(0);
+            let dir = b.lookup(b.root(), "full").unwrap();
+            let forks = b.create(dir, crate::server::FORK_DIR, Kind::Dir, "fs", 8).unwrap();
+            let home = b.create(forks, "lost", Kind::Dir, "fs", 8).unwrap();
+            b.create(home, "user.of", Kind::File, "fs", 8).unwrap();
+        }
+        srv.vfs.remove(8, full, 9).unwrap();
+        assert_eq!(srv.vfs.open(8, "/full"), Err(fs::FS_E_NOT_FOUND));
     }
 }

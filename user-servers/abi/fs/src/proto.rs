@@ -2,9 +2,10 @@
 // change the schema and run `cargo run -p nidl`.
 
 //! SRV.FS, the file server. This schema covers the statuses, the media
-//! plane (opcodes 180 and up) and its frame records. The file plane's
-//! opcodes 1 to 178 are still declared by hand in `abi/fs` and move
-//! here next; SERVER-IPC.md describes them meanwhile.
+//! plane (opcodes 180 to 198), the history plane (212 to 219) and their
+//! frame records. The file plane's opcodes 1 to 178 are still declared by
+//! hand in `abi/fs` and move here next; SERVER-IPC.md describes them
+//! meanwhile.
 //!
 //! Versions only add: v1 is opcodes 1-5 and statuses 1-7, v2 opcodes
 //! 6-12 and statuses 8-13, v3 opcodes 150+ and status 14, v4 the
@@ -16,12 +17,13 @@
 //! FS-level term index — HLFS 0.4 §13; both declared by hand in
 //! `abi/fs`, like the rest of the file plane), v11 SESSION_USER (195),
 //! v12 the advisory locks (LOCK 206, LOCK_MOVE 207 by hand in
-//! `abi/fs`; statuses 21-22).
+//! `abi/fs`; statuses 21-22), v14 the history plane at 212+ (v13, 210 and
+//! 211 are the session scopes').
 //! An older server answers a newer opcode with E_BAD_OPCODE; there is
 //! no other negotiation.
 
 /// The protocol version this schema describes.
-pub const FS_VERSION: u64 = 12;
+pub const FS_VERSION: u64 = 14;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
@@ -57,6 +59,22 @@ pub const FS_TABLE_GPT: u64 = 0x54_5047; // tag("GPT")
 pub const FS_TABLE_MBR: u64 = 0x52_424d; // tag("MBR")
 /// Partitions one PARTITION request may lay out.
 pub const FS_PART_MAX: usize = 16;
+/// VersionRow.flags bits. VERSION_KEPT: it stays until somebody lets it
+/// go. VERSION_PRESENT: what the file holds now, the last row.
+pub const FS_VERSION_KEPT: u64 = 1;
+pub const FS_VERSION_PRESENT: u64 = 2;
+/// TrashRow.flags bits. TRASH_KEPT: a kept state is inside, so it does
+/// not give way when the volume runs short.
+pub const FS_TRASH_KEPT: u64 = 1;
+/// TrashRow.bytes of a tree whose size is not known yet.
+pub const FS_TRASH_UNCOUNTED: u64 = 0xffff_ffff_ffff_ffff;
+/// DROP's `what`: let the state go, but do not destroy it.
+pub const FS_DROP_UNKEEP: u64 = 0x1_0000_0000;
+/// HISTORY's `rule`, and what it answers as the node's own.
+pub const FS_HISTORY_ASK: u64 = 0;
+pub const FS_HISTORY_ON: u64 = 1;
+pub const FS_HISTORY_OFF: u64 = 2;
+pub const FS_HISTORY_INHERIT: u64 = 3;
 
 // Reply statuses: stable, append only.
 
@@ -147,13 +165,41 @@ pub const FS_OP_MEDIA_LIST: u64 = 196;
 /// mounts the volume itself, which replays its journal. `level` is
 /// one of FSCK_*, `partition` as in MediaRow.
 pub const FS_OP_FSCK: u64 = 198;
+/// The states of a file, the oldest first, as many rows as the frame
+/// holds. History right.
+pub const FS_OP_VERSIONS: u64 = 212;
+/// Keep what the file holds now as a state that does not grow old, with a
+/// label or without. E_EXISTS when another state has the label. History and
+/// write rights.
+pub const FS_OP_KEEP: u64 = 213;
+/// Destroy one state of a file, or with 0 all the old ones that are not
+/// kept, a part per request: ask again until nothing is left. E_BUSY: older states of the same former file go first. Purge right.
+pub const FS_OP_DROP: u64 = 214;
+/// What was removed from an open directory, as many rows as the frame
+/// holds. Entries the session could not have seen are left out. History
+/// right.
+pub const FS_OP_TRASH: u64 = 215;
+/// Bring something back with all its states, to where it was or to
+/// another place of the same file system (E_XDEV). A taken name is never
+/// replaced: E_EXISTS. History and create rights.
+pub const FS_OP_RESTORE: u64 = 216;
+/// Destroy something that was removed, with all its states. Purge right.
+pub const FS_OP_PURGE: u64 = 217;
+/// Whether the history of a file, or of everything under a directory, is
+/// kept. Asking takes the read right, switching on the history and write
+/// rights, switching off and back to the directory above the purge right.
+pub const FS_OP_HISTORY: u64 = 218;
+/// Remove a directory with everything in it, all at once. The handle closes
+/// as with REMOVE. E_DIR_NOT_EMPTY when something inside is not the
+/// session's to see. Remove right.
+pub const FS_OP_REMOVE_TREE: u64 = 219;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 8] = [super::FS_OP_MEDIA_ARRIVE, super::FS_OP_MEDIA_REMOVE, super::FS_OP_MEDIA_EJECT, super::FS_OP_FORMAT, super::FS_OP_MEDIA_MOUNT, super::FS_OP_PARTITION, super::FS_OP_MEDIA_LIST, super::FS_OP_FSCK];
+    pub const ALL: [u64; 16] = [super::FS_OP_MEDIA_ARRIVE, super::FS_OP_MEDIA_REMOVE, super::FS_OP_MEDIA_EJECT, super::FS_OP_FORMAT, super::FS_OP_MEDIA_MOUNT, super::FS_OP_PARTITION, super::FS_OP_MEDIA_LIST, super::FS_OP_FSCK, super::FS_OP_VERSIONS, super::FS_OP_KEEP, super::FS_OP_DROP, super::FS_OP_TRASH, super::FS_OP_RESTORE, super::FS_OP_PURGE, super::FS_OP_HISTORY, super::FS_OP_REMOVE_TREE];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::FS_OP_MEDIA_ARRIVE | super::FS_OP_MEDIA_REMOVE | super::FS_OP_MEDIA_EJECT | super::FS_OP_FORMAT | super::FS_OP_MEDIA_MOUNT | super::FS_OP_PARTITION | super::FS_OP_MEDIA_LIST | super::FS_OP_FSCK)
+        matches!(opcode, super::FS_OP_MEDIA_ARRIVE | super::FS_OP_MEDIA_REMOVE | super::FS_OP_MEDIA_EJECT | super::FS_OP_FORMAT | super::FS_OP_MEDIA_MOUNT | super::FS_OP_PARTITION | super::FS_OP_MEDIA_LIST | super::FS_OP_FSCK | super::FS_OP_VERSIONS | super::FS_OP_KEEP | super::FS_OP_DROP | super::FS_OP_TRASH | super::FS_OP_RESTORE | super::FS_OP_PURGE | super::FS_OP_HISTORY | super::FS_OP_REMOVE_TREE)
     }
 }
 
@@ -468,6 +514,253 @@ impl FsckFrame {
         value.pages_bad = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?);
         value.unaccounted_blocks = u64::from_le_bytes(bytes.get(32..40)?.try_into().ok()?);
         value.text.copy_from_slice(bytes.get(64..4096)?);
+        bytes.get(..Self::LEN)?;
+        Some(value)
+    }
+}
+
+/// The history plane (HLFS 0.6; every other backing answers
+/// E_UNSUPPORTED). Reading the past, and restoring it, takes the history
+/// right of the session; destroying it takes the purge right (HLFS-spec
+/// section 9). A session without the right is refused E_PERM. An old state
+/// is read like a file: `name;12`, `name;-1` and `name;label` open it
+/// read-only (OPEN, OPENAT and WALK, last component only).
+///
+/// One state of a file.
+///
+/// Wire layout, little-endian, 96 bytes; bytes no field covers are zero:
+/// `[0..4]` `no`
+/// `[4..8]` `flags`
+/// `[8..16]` `size`
+/// `[16..24]` `mtime_ms`
+/// `[24..32]` `until_ms`
+/// `[32..96]` `label`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionRow {
+    /// Its number in the document; never given twice.
+    pub no: u32,
+    /// VERSION_*.
+    pub flags: u32,
+    /// Bytes.
+    pub size: u64,
+    /// When this content was written, unix milliseconds.
+    pub mtime_ms: u64,
+    /// When the next state took its place; 0 for the present one.
+    pub until_ms: u64,
+    /// UTF-8, NUL-padded: a label of 64 bytes has no NUL. Empty: none.
+    pub label: [u8; 64],
+}
+
+impl Default for VersionRow {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl VersionRow {
+    pub const ZERO: Self = Self { no: 0, flags: 0, size: 0, mtime_ms: 0, until_ms: 0, label: [0; 64] };
+    /// The largest encoding.
+    pub const LEN: usize = 96;
+
+    /// The bytes this value encodes to.
+    pub fn encoded_len(&self) -> Option<usize> {
+        Some(Self::LEN)
+    }
+
+    /// Writes the encoding to the front of `out`; `None` if it does not fit
+    /// or a count is out of range.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let len = self.encoded_len()?;
+        let out = out.get_mut(..len)?;
+        out.fill(0);
+        out[0..4].copy_from_slice(&self.no.to_le_bytes());
+        out[4..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..16].copy_from_slice(&self.size.to_le_bytes());
+        out[16..24].copy_from_slice(&self.mtime_ms.to_le_bytes());
+        out[24..32].copy_from_slice(&self.until_ms.to_le_bytes());
+        out[32..96].copy_from_slice(&self.label);
+        Some(len)
+    }
+
+    /// Reads an encoding from the front of `bytes`; `None` when it is short
+    /// or a count is out of range.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut value = Self::ZERO;
+        value.no = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+        value.flags = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+        value.size = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
+        value.mtime_ms = u64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?);
+        value.until_ms = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?);
+        value.label.copy_from_slice(bytes.get(32..96)?);
+        bytes.get(..Self::LEN)?;
+        Some(value)
+    }
+}
+
+/// Something removed from a directory.
+///
+/// Wire layout, little-endian, 288 bytes; bytes no field covers are zero:
+/// `[0..8]` `id`
+/// `[8..16]` `time_ms`
+/// `[16..24]` `bytes`
+/// `[24..28]` `kind`
+/// `[28..32]` `flags`
+/// `[32..288]` `name`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrashRow {
+    /// Names it in RESTORE and PURGE.
+    pub id: u64,
+    /// When it was removed, unix milliseconds.
+    pub time_ms: u64,
+    /// The room it takes with everything inside; TRASH_UNCOUNTED.
+    pub bytes: u64,
+    /// KIND_FILE or KIND_DIR.
+    pub kind: u32,
+    /// TRASH_*.
+    pub flags: u32,
+    /// UTF-8, NUL-padded.
+    pub name: [u8; 256],
+}
+
+impl Default for TrashRow {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl TrashRow {
+    pub const ZERO: Self = Self { id: 0, time_ms: 0, bytes: 0, kind: 0, flags: 0, name: [0; 256] };
+    /// The largest encoding.
+    pub const LEN: usize = 288;
+
+    /// The bytes this value encodes to.
+    pub fn encoded_len(&self) -> Option<usize> {
+        Some(Self::LEN)
+    }
+
+    /// Writes the encoding to the front of `out`; `None` if it does not fit
+    /// or a count is out of range.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let len = self.encoded_len()?;
+        let out = out.get_mut(..len)?;
+        out.fill(0);
+        out[0..8].copy_from_slice(&self.id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.time_ms.to_le_bytes());
+        out[16..24].copy_from_slice(&self.bytes.to_le_bytes());
+        out[24..28].copy_from_slice(&self.kind.to_le_bytes());
+        out[28..32].copy_from_slice(&self.flags.to_le_bytes());
+        out[32..288].copy_from_slice(&self.name);
+        Some(len)
+    }
+
+    /// Reads an encoding from the front of `bytes`; `None` when it is short
+    /// or a count is out of range.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut value = Self::ZERO;
+        value.id = u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?);
+        value.time_ms = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
+        value.bytes = u64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?);
+        value.kind = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?);
+        value.flags = u32::from_le_bytes(bytes.get(28..32)?.try_into().ok()?);
+        value.name.copy_from_slice(bytes.get(32..288)?);
+        bytes.get(..Self::LEN)?;
+        Some(value)
+    }
+}
+
+/// KEEP's label.
+///
+/// Wire layout, little-endian, 64 bytes; bytes no field covers are zero:
+/// `[0..64]` `label`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LabelFrame {
+    /// UTF-8, NUL-padded. 1 to 64 bytes, not beginning with a digit, `-`,
+    /// `+` or `.`, without `;`, `/`, `*`, spaces and control characters.
+    pub label: [u8; 64],
+}
+
+impl Default for LabelFrame {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl LabelFrame {
+    pub const ZERO: Self = Self { label: [0; 64] };
+    /// The largest encoding.
+    pub const LEN: usize = 64;
+
+    /// The bytes this value encodes to.
+    pub fn encoded_len(&self) -> Option<usize> {
+        Some(Self::LEN)
+    }
+
+    /// Writes the encoding to the front of `out`; `None` if it does not fit
+    /// or a count is out of range.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let len = self.encoded_len()?;
+        let out = out.get_mut(..len)?;
+        out.fill(0);
+        out[0..64].copy_from_slice(&self.label);
+        Some(len)
+    }
+
+    /// Reads an encoding from the front of `bytes`; `None` when it is short
+    /// or a count is out of range.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut value = Self::ZERO;
+        value.label.copy_from_slice(bytes.get(0..64)?);
+        bytes.get(..Self::LEN)?;
+        Some(value)
+    }
+}
+
+/// RESTORE's other place.
+///
+/// Wire layout, little-endian, 264 bytes; bytes no field covers are zero:
+/// `[0..8]` `dir`
+/// `[8..264]` `name`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceFrame {
+    /// An open directory of the session, on the same volume.
+    pub dir: u64,
+    /// The name there, UTF-8, NUL-padded.
+    pub name: [u8; 256],
+}
+
+impl Default for PlaceFrame {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl PlaceFrame {
+    pub const ZERO: Self = Self { dir: 0, name: [0; 256] };
+    /// The largest encoding.
+    pub const LEN: usize = 264;
+
+    /// The bytes this value encodes to.
+    pub fn encoded_len(&self) -> Option<usize> {
+        Some(Self::LEN)
+    }
+
+    /// Writes the encoding to the front of `out`; `None` if it does not fit
+    /// or a count is out of range.
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let len = self.encoded_len()?;
+        let out = out.get_mut(..len)?;
+        out.fill(0);
+        out[0..8].copy_from_slice(&self.dir.to_le_bytes());
+        out[8..264].copy_from_slice(&self.name);
+        Some(len)
+    }
+
+    /// Reads an encoding from the front of `bytes`; `None` when it is short
+    /// or a count is out of range.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut value = Self::ZERO;
+        value.dir = u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?);
+        value.name.copy_from_slice(bytes.get(8..264)?);
         bytes.get(..Self::LEN)?;
         Some(value)
     }
@@ -821,6 +1114,356 @@ pub mod msg {
 
         pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
             Self { tag: data[0], status: data[1], media_id: data[2] }
+        }
+    }
+
+    /// The states of a file, the oldest first, as many rows as the frame
+    /// holds. History right.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct VersionsRequest {
+        pub tag: u64,
+        pub handle: u64,
+        /// The first number wanted; 0 begins at the oldest.
+        pub from: u64,
+        /// A frame capability carrying [`VersionRow`].
+        pub out: u64,
+    }
+
+    impl VersionsRequest {
+        pub const OPCODE: u64 = FS_OP_VERSIONS;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.handle, self.from];
+            *caps = [self.out, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], handle: data[2], from: data[3], out: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct VersionsReply {
+        pub tag: u64,
+        pub status: u64,
+        pub rows: u64,
+        /// `from` of the next page; 0 when this was the last.
+        pub next: u64,
+    }
+
+    impl VersionsReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.rows, self.next];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], rows: data[2], next: data[3] }
+        }
+    }
+
+    /// Keep what the file holds now as a state that does not grow old, with a
+    /// label or without. E_EXISTS when another state has the label. History and
+    /// write rights.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct KeepRequest {
+        pub tag: u64,
+        pub handle: u64,
+        /// No capability: no label.
+        /// A frame capability carrying [`LabelFrame`].
+        pub label: u64,
+    }
+
+    impl KeepRequest {
+        pub const OPCODE: u64 = FS_OP_KEEP;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.handle, 0];
+            *caps = [self.label, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], handle: data[2], label: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct KeepReply {
+        pub tag: u64,
+        pub status: u64,
+        pub no: u64,
+    }
+
+    impl KeepReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.no, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], no: data[2] }
+        }
+    }
+
+    /// Destroy one state of a file, or with 0 all the old ones that are not
+    /// kept, a part per request: ask again until nothing is left. E_BUSY: older states of the same former file go first. Purge right.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct DropRequest {
+        pub tag: u64,
+        pub handle: u64,
+        /// The number, or 0; DROP_UNKEEP on top.
+        pub what: u64,
+    }
+
+    impl DropRequest {
+        pub const OPCODE: u64 = FS_OP_DROP;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.handle, self.what];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], handle: data[2], what: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct DropReply {
+        pub tag: u64,
+        pub status: u64,
+        /// States still to destroy.
+        pub left: u64,
+    }
+
+    impl DropReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.left, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], left: data[2] }
+        }
+    }
+
+    /// What was removed from an open directory, as many rows as the frame
+    /// holds. Entries the session could not have seen are left out. History
+    /// right.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct TrashRequest {
+        pub tag: u64,
+        pub dir: u64,
+        /// The id of the last row of the page before; 0 begins.
+        pub after: u64,
+        /// A frame capability carrying [`TrashRow`].
+        pub out: u64,
+    }
+
+    impl TrashRequest {
+        pub const OPCODE: u64 = FS_OP_TRASH;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.dir, self.after];
+            *caps = [self.out, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], dir: data[2], after: data[3], out: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct TrashReply {
+        pub tag: u64,
+        pub status: u64,
+        pub rows: u64,
+        /// `after` of the next page; 0 when this was the last.
+        pub next: u64,
+    }
+
+    impl TrashReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.rows, self.next];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], rows: data[2], next: data[3] }
+        }
+    }
+
+    /// Bring something back with all its states, to where it was or to
+    /// another place of the same file system (E_XDEV). A taken name is never
+    /// replaced: E_EXISTS. History and create rights.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RestoreRequest {
+        pub tag: u64,
+        /// The directory it was removed from.
+        pub dir: u64,
+        pub id: u64,
+        /// No capability: under its own name, where it was.
+        /// A frame capability carrying [`PlaceFrame`].
+        pub to: u64,
+    }
+
+    impl RestoreRequest {
+        pub const OPCODE: u64 = FS_OP_RESTORE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.dir, self.id];
+            *caps = [self.to, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], dir: data[2], id: data[3], to: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RestoreReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl RestoreReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// Destroy something that was removed, with all its states. Purge right.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PurgeRequest {
+        pub tag: u64,
+        pub dir: u64,
+        pub id: u64,
+    }
+
+    impl PurgeRequest {
+        pub const OPCODE: u64 = FS_OP_PURGE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.dir, self.id];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], dir: data[2], id: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PurgeReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl PurgeReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// Whether the history of a file, or of everything under a directory, is
+    /// kept. Asking takes the read right, switching on the history and write
+    /// rights, switching off and back to the directory above the purge right.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct HistoryRequest {
+        pub tag: u64,
+        pub handle: u64,
+        /// HISTORY_*.
+        pub rule: u64,
+    }
+
+    impl HistoryRequest {
+        pub const OPCODE: u64 = FS_OP_HISTORY;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.handle, self.rule];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], handle: data[2], rule: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct HistoryReply {
+        pub tag: u64,
+        pub status: u64,
+        /// The node's own rule: HISTORY_ON, HISTORY_OFF or HISTORY_INHERIT.
+        pub own: u64,
+        /// 1 when history is kept here.
+        pub kept: u64,
+    }
+
+    impl HistoryReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.own, self.kept];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], own: data[2], kept: data[3] }
+        }
+    }
+
+    /// Remove a directory with everything in it, all at once. The handle closes
+    /// as with REMOVE. E_DIR_NOT_EMPTY when something inside is not the
+    /// session's to see. Remove right.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RemoveTreeRequest {
+        pub tag: u64,
+        pub handle: u64,
+    }
+
+    impl RemoveTreeRequest {
+        pub const OPCODE: u64 = FS_OP_REMOVE_TREE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.handle, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], handle: data[2] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RemoveTreeReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl RemoveTreeReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
         }
     }
 }
