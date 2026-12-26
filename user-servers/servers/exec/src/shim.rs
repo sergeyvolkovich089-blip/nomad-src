@@ -209,6 +209,7 @@ pub fn on_delivery<S: LaunchSeam>(
         }
         _ => {}
     }
+    world.registry.drop_orphans();
     // The keeper's delivery fans out now (never parked on a sink).
     flush_watches(world.watches, seam);
 }

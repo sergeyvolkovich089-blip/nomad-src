@@ -59,6 +59,7 @@ static struct shell S;
  * own; one is in front (the shell waits for it), the others run or
  * stand in the background, their console sessions out of sight. */
 #define JOBS_MAX 8
+#define SIG_HUP 1
 #define SIG_INT 2
 #define SIG_KILL 9
 #define SIG_CONT 18
@@ -328,16 +329,29 @@ static void end_job(struct job *j, int status) {
     *j = (struct job){0};
 }
 
+/* How long a program that heard SIGHUP may tidy up. */
+#define HANGUP_MS 1000u
+
+/* The console is gone, and the jobs go with it: SIGHUP (and SIGCONT, for
+ * a stopped one), and after HANGUP_MS whoever is left is killed. */
+static void hang_up(struct job *j) {
+    signal_job(j, SIG_HUP);
+    if (j->stopped)
+        signal_job(j, SIG_CONT);
+    j->stopped = false;
+}
+
 /* Waits for the job in front: its end (the status), or its stop (it goes
  * to the background; 128 + the signal). Ctrl+C on the console sends the
  * job SIGINT, a second one SIGKILL; Ctrl+Z sends SIGTSTP (a program that
- * cannot stop — no runtime — goes on). The wait parks on the console's
- * wake handle: srv-exec rings it at the death or stop, the console at a
- * key. */
+ * cannot stop — no runtime — goes on). A console that goes away ends the
+ * job. The wait parks on the console's wake handle: srv-exec rings it at
+ * the death or stop, the console at a key and at its end. */
 static int wait_job(struct job *j) {
     uint64_t wake = pad_console_wake(&S.out);
     uint32_t cancels = pad_console_cancels(&S.out), suspends = pad_console_suspends(&S.out);
     int hits = 0;
+    uint64_t hung = 0; /* when the job, hung up, is killed */
     struct nm_waiter w = {.sync = wake};
     for (int k = j->n - 1; k >= 0;) {
         if (j->done[k]) {
@@ -376,6 +390,15 @@ static int wait_job(struct job *j) {
             (void)nm_waiter_wait(&w, nm_deadline_ms(1000));
         else
             nm_sleep_ms(20);
+        if (pad_console_gone(&S.out)) {
+            if (!hung) {
+                hung = nm_deadline_ms(HANGUP_MS);
+                hang_up(j);
+            } else if ((uint64_t)nomad_time_now() >= hung) {
+                signal_job(j, SIG_KILL);
+            }
+            continue;
+        }
         uint32_t now = pad_console_cancels(&S.out);
         if (now != cancels) {
             cancels = now;
@@ -418,6 +441,26 @@ static void reap_jobs(void) {
         pad_text(&S.out, PAD_DIM, "[%d] done (%d)  %s", j->id, status, j->name);
         end_job(j, status);
     }
+}
+
+/* The shell ends: so do the jobs it leaves in the background. */
+static void end_jobs(void) {
+    bool any = false;
+    for (int i = 0; i < JOBS_MAX; i++)
+        if (jobs[i].used) {
+            hang_up(&jobs[i]);
+            any = true;
+        }
+    for (unsigned ms = 0; any && ms < HANGUP_MS; ms += 20) {
+        nm_sleep_ms(20);
+        reap_jobs();
+        any = false;
+        for (int i = 0; i < JOBS_MAX; i++)
+            any |= jobs[i].used;
+    }
+    for (int i = 0; i < JOBS_MAX; i++)
+        if (jobs[i].used)
+            signal_job(&jobs[i], SIG_KILL);
 }
 
 /* "%n", "n" or nothing (the newest job). */
@@ -761,6 +804,7 @@ int main(int argc, char **argv, char **envp) {
             break;
     }
     int status = S.sh.status;
+    end_jobs();
     (void)pad_close(&S.out);
     pad_console_close(&S.out);
     if (S.pm_up)

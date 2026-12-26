@@ -794,6 +794,7 @@ fn setpgid(registry: &mut Apps, me: App, pid: u64, group: u64) -> Result<u64, u6
 /// app's PM-session badge is its own pid, the manager's own mint).
 pub fn serve<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, brand: u64) -> Reply {
     let reply = serve_one(state, seam, req, brand);
+    state.registry.drop_orphans();
     // The watch plane's delivery rides every pass of the loop: an
     // event a request produced (a kill, an exec) leaves now, an event a
     // full sink held back retries (the keeper never parks on a sink).

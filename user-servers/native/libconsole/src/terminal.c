@@ -1,5 +1,5 @@
 #include "terminal.h"
-#include "login.h"
+#include "panel.h"
 
 #include <nomad.h>
 #include <nomad/gfx.h>

@@ -1,8 +1,8 @@
 /* The console's side of proto/pad.nidl: one pad session per program
  * the shell runs. The program's records land in the shell's own pad
  * (the transcript), drawn exactly like the shell's output. */
-#ifndef LWSYSLOGIN_PADHOST_H
-#define LWSYSLOGIN_PADHOST_H
+#ifndef LIBCONSOLE_PADHOST_H
+#define LIBCONSOLE_PADHOST_H
 
 #include <nomad/nm.h>
 #include <nomad/pad.h>
@@ -55,4 +55,4 @@ void lw_padhost_suspend(struct lw_padhost *h);
  * whether it goes to the front (else the background). */
 bool lw_padhost_child_show(struct lw_padhost *h, uint64_t *badge, bool *front);
 
-#endif /* LWSYSLOGIN_PADHOST_H */
+#endif /* LIBCONSOLE_PADHOST_H */

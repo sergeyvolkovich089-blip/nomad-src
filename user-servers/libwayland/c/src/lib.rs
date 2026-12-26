@@ -99,6 +99,9 @@ pub(crate) static BOOT: Global<Option<Boot>> = Global::new(None);
 /// The brand a spawner grants a compositor's public door under: the
 /// nomad counterpart of `WAYLAND_DISPLAY` (`"wayl"`).
 pub const PUBLIC_DOOR_BRAND: u64 = u32::from_le_bytes(*b"wayl") as u64;
+/// The tag of the badge srv-exec gives each app at that door
+/// (`permabi::WAYLAND_APP_TAG`, the pid below it).
+pub const PUBLIC_DOOR_TAG: u16 = u16::from_le_bytes(*b"wl");
 
 /// Records the tranche's pool, address space and public door. The C
 /// runtime's startup hook (`__nomad_link_startup` in libposix.a and
@@ -108,7 +111,7 @@ pub fn startup(tranche: &nomad::tranche::Tranche) {
     let (Some(pool), Some(aspace)) = (tranche.first(ROLE_POOL), tranche.first(ROLE_SELF_AS)) else {
         return;
     };
-    let door = tranche.all(ROLE_SERVICE).find(|e| e.badge == PUBLIC_DOOR_BRAND).map(|e| nomad::caps::Cap::from_word(e.handle));
+    let door = tranche.all(ROLE_SERVICE).find(|e| e.badge == PUBLIC_DOOR_BRAND || e.badge >> 48 == u64::from(PUBLIC_DOOR_TAG)).map(|e| nomad::caps::Cap::from_word(e.handle));
     let boot = Boot {
         pool: nomad::caps::Cap::from_word(pool.handle),
         aspace: nomad::caps::Cap::from_word(aspace.handle),

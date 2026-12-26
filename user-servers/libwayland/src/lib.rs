@@ -39,5 +39,24 @@ pub mod wire;
 /// Re-exported as a module so `crate::ring::*` paths keep resolving.
 pub use nomad::ring;
 
+/// The connection's schema (proto/stream.nidl), for the C side and other
+/// protocols over the same transport. The checks keep [`ring`] and
+/// [`link::door`] on it.
+#[allow(dead_code)]
+#[path = "stream_proto.rs"]
+pub mod stream;
+const _: () = {
+    use link::door;
+    use nomad::ring::{RingCtl, DATA_OFFSET, FRAME_MAGIC, FRAME_VERSION};
+    assert!(FRAME_MAGIC == stream::STREAM_MAGIC && FRAME_VERSION as u64 == stream::STREAM_FRAME_VERSION);
+    assert!(DATA_OFFSET == stream::STREAM_DATA_OFFSET && size_of::<RingCtl>() == 64);
+    assert!(core::mem::offset_of!(RingCtl, tail) == 8 && core::mem::offset_of!(RingCtl, notify) == 16);
+    assert!(core::mem::offset_of!(RingCtl, closed) == 20 && core::mem::offset_of!(RingCtl, want_space) == 24);
+    assert!(door::CONNECT == stream::STREAM_CONNECT && door::ACCEPT == stream::STREAM_ACCEPT);
+    assert!(door::FRAME == stream::STREAM_FRAME && door::KICK == stream::STREAM_KICK);
+    assert!(door::CAP == stream::STREAM_CAP && door::BYE == stream::STREAM_BYE);
+    assert!(door::REFUSE == stream::STREAM_REFUSE);
+};
+
 #[cfg(test)]
 mod tests;

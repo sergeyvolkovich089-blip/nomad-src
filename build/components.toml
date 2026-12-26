@@ -57,7 +57,7 @@ include = ["native/libnomad-c/include", "include"]
 
 [flavor.login]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
-include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+include = ["native/libconsole/include", "native/libconsole/src", "native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
 
 [flavor.utility]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
@@ -187,11 +187,14 @@ parts = [{ flavor = "login", sources = [
     "native/libpad/src/draw.c",
     "native/libnomad-c/src/nm.c",
     "native/libnomad-c/src/fsc.c",
+    "native/libnomad-c/src/launch.c",
+    "native/libconsole/src/console.c",
+    "native/libconsole/src/keymap.c",
+    "native/libconsole/src/padhost.c",
+    "native/libconsole/src/panel.c",
+    "native/libconsole/src/term.c",
+    "native/libconsole/src/terminal.c",
     "native/lwsyslogin/src/login.c",
-    "native/lwsyslogin/src/keymap.c",
-    "native/lwsyslogin/src/term.c",
-    "native/lwsyslogin/src/terminal.c",
-    "native/lwsyslogin/src/padhost.c",
     "native/lwsyslogin/src/main.c",
 ] }]
 

@@ -41,6 +41,11 @@ int64_t pad_console_child(struct pad *p, uint64_t kind, const char *name, uint64
  * drops its session. */
 void pad_console_child_end(struct pad *p, uint64_t session, int status);
 
+/* The console is gone, or there was none: nobody reads the output or
+ * answers. A shell looks while it waits for a child (the sleep handle
+ * below rings), and hangs its jobs up. */
+bool pad_console_gone(const struct pad *p);
+
 /* v2: the console's Ctrl+C count (pad children in front). A shell
  * compares it with the count it saw last. */
 uint32_t pad_console_cancels(const struct pad *p);

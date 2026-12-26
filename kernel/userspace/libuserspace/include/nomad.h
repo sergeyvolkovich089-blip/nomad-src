@@ -959,6 +959,11 @@ static inline int64_t nomad_mem_move(nomad_cap_t src,
                           dst, src_va, dst_va, len);
 }
 
+/* MEM_MAP, bit 34 of the rights word: the mapping outlives the frame
+ * owner's revoke or death (map a peer's frame with it, or a peer that
+ * takes its memory back faults you). */
+#define NOMAD_MAP_PIN (UINT64_C(1) << 34)
+
 /* MEM_MAP memory type: bits 32..34 of the rights word. */
 #define NOMAD_MAP_CACHE_SHIFT   32
 #define NOMAD_MAP_CACHE_DEFAULT 0u /* the range's own (pool: WB) */
@@ -1528,6 +1533,26 @@ static inline int64_t nomad_ipc_recv_buf(nomad_cap_t chan,
         : "=a"(rax), "=d"(rdx)
         : "a"((uint64_t)NOMAD_SYS_IPC_RECV), "D"(chan), "S"((uint64_t)kind),
           "d"(cap_buf), "r"(r10)
+        : "rcx", "r11", "memory");
+    *badge = rdx;
+    return (int64_t)rax;
+}
+
+/** `IPC_TRY_RECV(chan, kind, cap_buf, cap_buf_len, &badge) -> value` — то же
+ *  без ожидания: пустое кольцо — NOMAD_E_IPC_WOULD_BLOCK. */
+static inline int64_t nomad_ipc_try_recv_buf(nomad_cap_t chan,
+                                              enum nomad_cap_kind kind,
+                                              uint64_t cap_buf,
+                                              uint64_t cap_buf_len,
+                                              uint64_t *badge)
+{
+    register uint64_t r10 __asm__("r10") = cap_buf_len;
+    uint64_t rax, rdx;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(rax), "=d"(rdx)
+        : "a"((uint64_t)NOMAD_SYS_IPC_TRY_RECV), "D"(chan),
+          "S"((uint64_t)kind), "d"(cap_buf), "r"(r10)
         : "rcx", "r11", "memory");
     *badge = rdx;
     return (int64_t)rax;

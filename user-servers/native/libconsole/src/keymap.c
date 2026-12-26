@@ -1,6 +1,8 @@
 /* The US keyboard layout over HID keyboard usages (page 7). */
 #include "keymap.h"
 
+#include <nomad/console.h>
+
 #include <nomad/proto/term.h>
 
 static const char plain[0x39] = {
@@ -14,6 +16,10 @@ static const char shifted[0x39] = {
     'U', 'V', 'W', 'X', 'Y', 'Z', '!', '@', '#', '$', '%', '^', '&', '*', '(', ')',
     [0x2C] = ' ', '_', '+', '{', '}', '|', [0x33] = ':', '"', '~', '<', '>', '?',
 };
+
+uint32_t con_us_character(uint32_t key, bool shift) {
+    return key < sizeof plain ? (uint32_t)(unsigned char)(shift ? shifted[key] : plain[key]) : 0;
+}
 
 void lw_keys_init(struct lw_keys *k) { *k = (struct lw_keys){0}; }
 
@@ -46,12 +52,10 @@ uint32_t lw_keys_layout(struct lw_keys *k, uint32_t usage, int32_t value) {
     default:
         break;
     }
-    if (id >= sizeof plain || plain[id] == 0)
-        return 0;
     bool shift = k->lshift || k->rshift;
     if (k->caps && id >= 0x04 && id <= 0x1d)
         shift = !shift;
-    return (uint32_t)(unsigned char)(shift ? shifted[id] : plain[id]);
+    return con_us_character(id, shift);
 }
 
 enum lw_keycode lw_keys_feed(struct lw_keys *k, uint32_t usage, int32_t value, uint32_t *cp) {

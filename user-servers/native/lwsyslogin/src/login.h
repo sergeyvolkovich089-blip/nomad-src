@@ -98,11 +98,6 @@ enum lw_action lw_login_key(struct lw_login *l, enum lw_key key, uint32_t cp);
  * stay for USER_PASSWORD. */
 void lw_login_ask_new(struct lw_login *l, const char *why);
 
-/* Adds a code point to a NUL-terminated line of `*len` bytes (at most
- * `cap` without the NUL), or drops the last one. */
-bool lw_text_append(char *buf, size_t *len, size_t cap, uint32_t cp);
-void lw_text_erase(char *buf, size_t *len);
-
 /* After LW_SUBMIT the caller has copied the credentials out; this wipes
  * the passwords. Then call lw_login_result with LOGON's answer. */
 void lw_login_wipe(struct lw_login *l);
@@ -124,16 +119,6 @@ int lw_draw_header(struct gfx_surface *s, const struct lw_clock *c);
  * over the header only; returns the rows it touched in *lo..*hi. */
 void lw_draw_heartbeat(struct gfx_surface *s, unsigned phase, int *lo, int *hi);
 #define LW_HEARTBEAT_MS 250u
-
-/* The shell's input line, in the login panel's style at the bottom: the
- * prompt, the gray-underlined field with the text's tail, the cursor. */
-void lw_draw_prompt_panel(struct gfx_surface *s, const char *prompt, const char *text, size_t n);
-/* The first row of that panel (the transcript ends above it). */
-int lw_prompt_panel_top(const struct gfx_surface *s);
-
-/* The console's pad palette: tables as white panels with the green
- * shadow and gray rules, text in the screen's colors. */
-extern const struct pad_palette lw_console_palette;
 
 /* Plain mode (serial). The banner: rule, stamp line, rule. */
 void lw_plain_banner(struct pad_sink *out, const struct lw_clock *c);

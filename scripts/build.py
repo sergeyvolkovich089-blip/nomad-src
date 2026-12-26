@@ -125,7 +125,7 @@ def main():
     port = tasks.add_parser("port", help="отдельный порт", parents=[common])
     port.add_argument("name", nargs="+", help=f"имя из user-servers/ports ({', '.join(ports.names())})")
     for name, text in (("kernel", "ELF ядра с отладочными символами"), ("bootloader", "BOOTX64.efi"),
-                       ("sdk", "SDK для программ на C и Zig"), ("programs", "все программы на C"),
+                       ("sdk", "SDK целиком: C, C++, POSIX, Zig, окна рабочего стола"), ("programs", "все программы на C"),
                        ("test", "тесты user-servers на машине сборки"),
                        ("profiles", "показать профили"), ("fetch", "заранее скачать всё для сборки без сети"),
                        ("clean", "удалить out/")):
@@ -169,7 +169,7 @@ def main():
         configure()
         if args.task == "test":
             return run_tests(args)
-        targets = {"kernel": ["kernel-elf"], "bootloader": ["bootloader"], "sdk": ["sdk"], "programs": ["programs"],
+        targets = {"kernel": ["kernel-elf"], "bootloader": ["bootloader"], "sdk": ["sdk-full"], "programs": ["programs"],
                    "port": [f"port/{name}" for name in getattr(args, "name", ())]}
         ninja(targets.get(args.task) or [f"{args.profile}/{args.task}"], args)
         results = {
@@ -177,7 +177,7 @@ def main():
             "iso": [OUT / str(profile) / "nomad.iso"], "usb": [OUT / str(profile) / "usb.img"],
             "userspace": [OUT / str(profile) / "boot.pak"],
             "kernel": [COMMON / "cargo/kernel/x86_64-unknown-none/release/nomad_kernel"],
-            "bootloader": [COMMON / "bootloader/bin/BOOTX64.efi"], "sdk": [COMMON / "sdk"],
+            "bootloader": [COMMON / "bootloader/bin/BOOTX64.efi"], "sdk": [OUT / "sdk"],
             "programs": [COMMON / "programs"], "port": [COMMON / "ports" / n for n in getattr(args, "name", ())],
         }
         for path in results[args.task]:

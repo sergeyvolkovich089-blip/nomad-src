@@ -835,9 +835,22 @@ pub const fn media_app_brand(pid: u64) -> u64 {
 /// reads the `dv` tag (`devabi::DEV_VIEWER_TAG`) and refuses every
 /// acting word.
 pub const SERVICE_DEVICES: &str = "devices";
-/// The session compositor's public Wayland endpoint.
+/// The `wayland` service: the session compositor's public door — the
+/// Wayland clients' and the desktop's own (the CONNECT word says which,
+/// proto/stream.nidl). The manager holds the door from Init
+/// ([`PM_WAYLAND_BRAND`]) and mints each app its own badge
+/// ([`wayland_app_brand`]): the compositor knows the process behind a
+/// connection.
 pub const SERVICE_WAYLAND: &str = "wayland";
+/// The brand of the compositor's door Init grants the manager.
 pub const PM_WAYLAND_BRAND: u64 = u32::from_le_bytes(*b"wayl") as u64;
+/// The tag of an app's own badge at the compositor's door.
+pub const WAYLAND_APP_TAG: u16 = u16::from_le_bytes(*b"wl");
+
+/// An app's own badge at the compositor: the pid under the `wl` tag.
+pub const fn wayland_app_brand(pid: u64) -> u64 {
+    (WAYLAND_APP_TAG as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
 /// The brand of the SRV.Dev door Init grants the manager for `devices`.
 pub const PM_DEVICES_BRAND: u64 = u32::from_le_bytes(*b"dvpm") as u64;
 

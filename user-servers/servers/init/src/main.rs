@@ -691,7 +691,7 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             // The device manager re-derives its pool for every driver
             // it spawns (the load purse, the DMA fund): a delegable
             // grant. Every other child just draws.
-            kind: if matches!(role, BootRole::Dev | BootRole::Console | BootRole::SmokeAuth) {
+            kind: if matches!(role, BootRole::Dev | BootRole::Console | BootRole::Compositor | BootRole::SmokeAuth) {
                 tranche::ROLE_POOL | tranche::GRANT_DELEGATE
             } else {
                 tranche::ROLE_POOL
@@ -1071,6 +1071,16 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                     ..service_grant(net_door, permabi::PM_NET_BRAND, 0)
                 });
             }
+            // The compositor's door, delegable: the apps' `wayland`
+            // grants. It exists before the compositor does (`door_ahead`).
+            // Unbadged: the manager badges each app's grant (`wl` + pid),
+            // so the compositor knows who connects.
+            if let Some(desk_door) = door_of(world, BootRole::Compositor) {
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
+                    ..service_grant(desk_door, permabi::PM_WAYLAND_BRAND, 0)
+                });
+            }
         }
         BootRole::SrvAuth | BootRole::Authrem | BootRole::Kdcref => {
             // The remote round's servers: the config facts page plus
@@ -1261,9 +1271,18 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             push(&mut grants, &mut n, service_grant(display, master, 0));
             let input = door_of(world, BootRole::SrvInput)?;
             push(&mut grants, &mut n, service_grant(input, inputabi::INPUT_ROLE_OWNER, 0));
-            // Fonts, themes and settings.
+            // Fonts, themes and settings; delegable, since a launch hands
+            // srv-exec the file session the app is loaded from.
             let fs_door = door_of(world, BootRole::SrvFs)?;
-            push(&mut grants, &mut n, service_grant(fs_door, fs::FS_SERVICE_BRAND, 0));
+            let mut desk_fs = service_grant(fs_door, fs::FS_SERVICE_BRAND, 0);
+            desk_fs.kind |= tranche::GRANT_DELEGATE;
+            push(&mut grants, &mut n, desk_fs);
+            // Its apps, when the stand runs the loader. Until the desktop
+            // has a login they start in the system's file session, with no
+            // user's ceiling (DISPLAY.md §11).
+            if let Some(exec) = door_of(world, BootRole::SrvExec) {
+                push(&mut grants, &mut n, service_grant(exec, permabi::PM_SERVICE_BRAND, 0));
+            }
             if let Some(timer_door) = door_of(world, BootRole::Timer) {
                 push(&mut grants, &mut n, service_grant(timer_door, timerabi::TIMER_SERVICE_BRAND, 0));
             }
@@ -1909,6 +1928,17 @@ fn kill_module(world: &World, module: usize) {
     }
 }
 
+/// The compositor's door before the compositor: the loader hands it to
+/// the apps and starts first, because the compositor launches through the
+/// loader. The first raise then receives on it, as a restart would.
+fn door_ahead(world: &mut World) -> Option<usize> {
+    let index = plan().iter().position(|e| e.role == BootRole::Compositor)?;
+    plan().iter().position(|e| e.role == BootRole::SrvExec).filter(|exec| *exec < index)?;
+    let door = checked(ipc::ipc_channel_create(spawn::DOORBELL_CAPACITY)).ok()?;
+    *world.doors.get_mut(index)? = Some(CapHandle(door));
+    Some(index)
+}
+
 /// A server that will not run again (exited, out of restarts, restart
 /// refused): its door goes. A restart keeps the door (`raise_entry`), so
 /// clients only connect again; with no successor the revoke drains the
@@ -2184,8 +2214,11 @@ extern "C" fn _start(_arg0: usize, _arg1: usize) -> ! {
     hex_into(&mut tag[19..21], planned as u64);
     say(&tag);
     let fresh_budget = world.policy.fresh_budget();
+    let desk = door_ahead(&mut world);
     for index in 0..planned {
-        raise_entry(&mut world, index, fresh_budget);
+        if raise_entry(&mut world, index, fresh_budget).is_none() && desk == Some(index) {
+            retire_door(&mut world, index);
+        }
     }
 
     // ---- the service door (the coordinator round's, honestly) ----

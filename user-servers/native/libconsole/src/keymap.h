@@ -1,6 +1,6 @@
 /* The console's keyboard: HID usages to keys, US layout. */
-#ifndef LWSYSLOGIN_KEYMAP_H
-#define LWSYSLOGIN_KEYMAP_H
+#ifndef LIBCONSOLE_KEYMAP_H
+#define LIBCONSOLE_KEYMAP_H
 
 #include <stdint.h>
 
@@ -28,4 +28,4 @@ void lw_keys_init(struct lw_keys *k);
 /* One event: `usage` (page << 16 | id) and its value (1 down, 0 up). */
 enum lw_keycode lw_keys_feed(struct lw_keys *k, uint32_t usage, int32_t value, uint32_t *cp);
 
-#endif /* LWSYSLOGIN_KEYMAP_H */
+#endif /* LIBCONSOLE_KEYMAP_H */

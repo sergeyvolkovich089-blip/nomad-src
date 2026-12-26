@@ -444,7 +444,7 @@ fn fork_service(auth: &LaunchAuthority, name: &str, pid: u64) -> Option<(u64, u6
         SERVICE_MEDIA => (auth.media_door, media_app_brand(pid)),
         SERVICE_NET => (auth.net_door, net_app_brand(pid)),
         SERVICE_DEVICES => (auth.devices_door, devices_app_brand(pid)),
-        SERVICE_WAYLAND => (auth.wayland_door, PM_WAYLAND_BRAND),
+        SERVICE_WAYLAND => (auth.wayland_door, wayland_app_brand(pid)),
         _ => return None,
     };
     (cap != 0 && cap != VOID_CAP).then_some((cap, badge))
@@ -660,7 +660,7 @@ pub fn launch<S: LaunchSeam>(
 
     // 3. The grant plan: the manifest ∩ the conveyed caps (a
     //    declared-but-void slot refuses — the session cannot grant
-    //    what it does not hold).
+    //    what it does not hold), less what the parent withholds.
     let doors = crate::policy::Doors {
         auth: auth.auth_door,
         media: auth.media_door,
@@ -668,7 +668,7 @@ pub fn launch<S: LaunchSeam>(
         devices: auth.devices_door,
         wayland: auth.wayland_door,
     };
-    let mut plan = match GrantPlan::plan(&manifest, req, doors) {
+    let plan = match GrantPlan::plan(&manifest, req, doors, limits.withhold) {
         Ok(plan) => plan,
         Err(crate::policy::PlanError::NoService(word)) => {
             // The detail word names which service (the dictionary's
@@ -677,9 +677,7 @@ pub fn launch<S: LaunchSeam>(
         }
     };
 
-    // 3. (cont.) The parent's word: what it withholds goes, and what
-    //    is left may not exceed what the parent holds itself.
-    plan.withhold(limits.withhold);
+    // 3. (cont.) What is left may not exceed what the parent holds itself.
     let beyond = plan.mask & !limits.ceiling;
     if beyond != 0 {
         return Err((permabi::PM_E_NO_AUTHORITY, beyond));
@@ -799,6 +797,10 @@ pub fn launch<S: LaunchSeam>(
             // `devices`: each app its own viewer badge (SRV.Dev answers
             // the `dv` tag the read-only catalog words alone).
             (*conveyed, permabi::devices_app_brand(pid))
+        } else if word == permabi::SERVICE_WAYLAND {
+            // `wayland`: each app its own badge (the compositor learns
+            // which process connects).
+            (*conveyed, permabi::wayland_app_brand(pid))
         } else if word == permabi::SERVICE_NET && *conveyed == auth.net_door {
             // `net` off the manager's door: each app its own badge (SRV.Net
             // keys the sockets by it). v13: the caller's sockets the child
@@ -949,7 +951,6 @@ pub(crate) fn word_brand(word: &str) -> u64 {
         permabi::SERVICE_FS => u32::from_le_bytes(*b"fses") as u64,
         permabi::SERVICE_NET => u32::from_le_bytes(*b"nete") as u64,
         permabi::SERVICE_TIMER => u32::from_le_bytes(*b"tmep") as u64,
-        permabi::SERVICE_WAYLAND => permabi::PM_WAYLAND_BRAND,
         _ => 0,
     }
 }

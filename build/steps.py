@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import uuid
 
 sys.dont_write_bytecode = True
@@ -134,6 +135,10 @@ def sdk(args):
     tree(USER / "include/nomad", "include/nomad", skip=("session.h",))
     # The native client layer (lib/libnomad.a): doors, sessions, seat0.
     tree(USER / "native/libnomad-c/include", "include")
+    # A console for nsh and what it starts (lib/libconsole.a), with the
+    # drawing and the pad protocol it is made of.
+    for part in ("libconsole", "libgfx", "libpad"):
+        tree(USER / f"native/{part}/include", "include")
     tree(USER / "libwayland/c/include", "include")
     tree(USER / "libposix/include", "posix/include", skip=("README",))
     toolchain = USER / "tools/toolchain"
@@ -147,17 +152,42 @@ def sdk(args):
     for name in ("nomad.zig", "io.zig"):
         files[f"share/nomad/zig/{name}"] = toolchain / "zig" / name
     files["nomad-posix.cross"] = CROSS.encode()
+    files["share/cmake/nomad.cmake"] = USER / "sdk/nomad.cmake"
+    files["share/cmake/Platform/Nomad.cmake"] = USER / "sdk/Platform/Nomad.cmake"
     files |= wayland_metadata(args.protocols, args.protocols_version)
     files["lib/libc.exports"] = contents.shared_exports().encode()
     # Owned by the graph: kept.
     for name in ("crt1.o", "crt1-shared.o", "libc.a", "libc.so", "libmalloc.a", "libposix.a", "libposix.so", "libc++.a", "libc++.so",
-                 "libnomad.a"):
+                 "libnomad.a", "libpad.a", "libconsole.a"):
         if (lib := args.out / "lib" / name).is_file():
             files[f"lib/{name}"] = lib
     changed = sync_tree(args.out, files)
     for path in (args.out / "bin").iterdir():
         path.chmod(0o755)
     stamp(args.stamp, changed)
+
+
+def full_sdk(args):
+    """The SDK for another machine: the graph's own one, the tool that
+    writes manifests, the examples and what the ports add (`toolkit`).
+    Then the examples are built with nothing but it."""
+    source = USER / "sdk"
+    files = {str(path.relative_to(args.base)): path for path in sorted(args.base.rglob("*")) if path.is_file()}
+    files |= {f"share/{path.relative_to(source)}": path
+              for path in sorted((source / "examples").rglob("*")) if path.is_file()}
+    files["README.md"] = source / "README.md"
+    files["bin/nomad-bundle"] = args.bundle
+    files["share/zig-version"] = f"{args.zig_version}\n".encode()
+    for toolkit in args.toolkit:
+        with tarfile.open(toolkit) as tar:
+            files |= {member.name.removeprefix("./"): tar.extractfile(member).read() for member in tar if member.isfile()}
+    sync_tree(args.out, files)
+    with tempfile.TemporaryDirectory(dir=args.stamp.parent, prefix="sdk-examples-") as scratch:
+        done = subprocess.run(["sh", args.out / "share/examples/build.sh", scratch], env=clean_env(ZIG=args.zig),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if done.returncode:
+            raise BuildError(f"{done.stdout}\nпримеры SDK не собрались")
+    args.stamp.write_text("")
 
 
 def archive(args):
@@ -261,6 +291,8 @@ def main():
     step(bootloader, "prefix", zig={"required": True})
     step(libc_headers, "out")
     step(sdk, "out", "stamp", "libc_include", "protocols", "zig_lib", protocols_version={"required": True})
+    step(full_sdk, "out", "stamp", "base", "bundle", zig={"required": True}, zig_version={"required": True},
+         toolkit={"type": Path, "action": "append", "default": []})
     step(archive, "out", "base", zig={"required": True}, objects={**many, "type": Path})
     step(driver_key, "key")
     step(root_guid, "out", profile={"required": True}, inputs={**many, "type": Path})

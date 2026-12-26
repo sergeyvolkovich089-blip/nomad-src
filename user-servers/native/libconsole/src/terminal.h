@@ -1,5 +1,5 @@
-#ifndef LWSYSLOGIN_TERMINAL_H
-#define LWSYSLOGIN_TERMINAL_H
+#ifndef LIBCONSOLE_TERMINAL_H
+#define LIBCONSOLE_TERMINAL_H
 
 #include <stdint.h>
 

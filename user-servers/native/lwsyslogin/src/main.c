@@ -3,11 +3,10 @@
  * as a program, its records and its children's drawn on the screen. See login.h for the design. */
 #include "keymap.h"
 #include "login.h"
-#include "padhost.h"
-#include "term.h"
-#include "terminal.h"
+#include "panel.h"
 
 #include <nomad.h>
+#include <nomad/console.h>
 #include <nomad/gfx.h>
 #include <nomad/nm.h>
 #include <nomad/pad.h>
@@ -18,6 +17,7 @@
 #include <nomad/proto/users.h>
 #include <nomad/fsc.h>
 #include <nomad/fsfile.h>
+#include <nomad/launch.h>
 #include <nomad/proto/fs.h>
 #include <nomad/proto/display.h>
 #include <stdio.h>
@@ -433,76 +433,47 @@ static void forget_keys(struct keyboard *kbd) {
 static struct nm_fs user_fs;
 static uint64_t user_fs_door = NM_VOID_CAP;
 
-/* Each console session (a terminal or a pad) gets its own badge. */
-static uint64_t session_badge;
-
 /* --- The session after LOGON -------------------------------------------- */
 
 /* The shell is a program (2026-12-15): /system/binaries/nsh, a pad
- * client of this console. It asks for each line on the input panel and
- * starts the other commands as its own children; each child gets a
- * console session of its own (pad v2 CHILD). The sessions stack: the
- * shell at the bottom, the newest child on top, and the screen follows
- * the top — a terminal on the whole screen, a pad in the transcript. */
+ * client of this console (nomad/console.h), which draws it and the
+ * programs it starts on the screen below the header. */
 #define NSH_PATH "/system/binaries/nsh"
 /* What the shell's manifest asks for: the ceiling of what it starts.
  * The launch withholds what the account does not hold (PM NARROW). */
 #define NSH_RIGHTS (UINT64_C(1) | 2 | 8 | 16 | 32) /* fs net auth media devices */
-#define SESSIONS_MAX 8
-/* Each pad session's ring (64 KiB) in its own window. */
-#define SESSION_RING_VA UINT64_C(0x624000000000)
-#define SESSION_RING_STEP UINT64_C(0x100000)
-
-struct session {
-    struct lw_padhost *pad; /* a pad session, or */
-    struct lw_terminal *term; /* a terminal (at most one) */
-    uint64_t badge;
-    unsigned slot; /* the ring window (pad) */
-    char name[64];
-    bool held; /* a failed terminal child: its last screen stays until a key */
-};
 
 struct shell {
     struct screen *sc;
-    struct lw_term term;
-    struct pad pad;
+    struct con *con;
+    int header; /* its rows */
     const char *user;
     struct keyboard *kbd;
     bool logoff;
     bool ended; /* logoff, because the account's session was ended */
-    struct session st[SESSIONS_MAX];
-    int depth;
-    /* pad v3: background jobs' sessions (out of the stack, unseen), and
-     * the stack index of the session whose child each one is. */
-    struct session bg[SESSIONS_MAX];
-    int bg_parent[SESSIONS_MAX];
-    int bg_n;
     int64_t nsh_pid;
     struct nm_pm pm; /* srv-exec: the shell's launch, wait and stop */
     bool pm_up;
-    /* The input line the top session's question gets. */
-    char line[NM_PAD_ANSWER_MAX + 1];
-    size_t len;
-    const char *asked; /* the question on the panel (identity, not text) */
-    /* The terminal in front draws into its own pixels; the transcript's
-     * stay as they were. */
-    uint32_t *shell_pixels, *term_pixels;
-    bool term_shown;
-    bool panel_dirty;
 };
 
-static void shell_present(struct shell *s) {
-    int lo, hi;
-    if (lw_term_take_dirty(&s->term, &lo, &hi))
-        present(s->sc, lo, hi);
+static void console_present(void *ctx, int lo, int hi) {
+    struct shell *s = ctx;
+    present(s->sc, lo, hi);
+}
+
+static void console_front(void *ctx, const char *name, bool terminal) {
+    struct shell *s = ctx;
+    (void)name;
+    if (!terminal)
+        forget_keys(s->kbd);
 }
 
 static void shell_header(struct shell *s) {
     struct lw_clock c;
     now(&c);
-    gfx_fill(&s->sc->back, (struct gfx_rect){0, 0, s->sc->back.width, s->term.top}, 0x000000);
+    gfx_fill(&s->sc->back, (struct gfx_rect){0, 0, s->sc->back.width, s->header}, 0x000000);
     lw_draw_header(&s->sc->back, &c);
-    present(s->sc, 0, s->term.top);
+    present(s->sc, 0, s->header);
     beat_at = 0; /* the header was redrawn: put the dots back now */
     heartbeat(s->sc);
 }
@@ -523,251 +494,6 @@ static void check_session(struct shell *s) {
     stop_shell(s);
 }
 
-/* The input panel while a program other than the shell is in front: who
- * holds the console, or the program's question. Its name stands before
- * the question, so a program cannot pass for the system asking. */
-static void program_panel(struct shell *s, const char *name, const char *question, const char *text, size_t n) {
-    char line[PAD_PROMPT_MAX + 48];
-    if (question)
-        snprintf(line, sizeof line, "[%.40s] %s", name, question);
-    else
-        snprintf(line, sizeof line, "running %.40s - Ctrl+C stops", name);
-    lw_draw_prompt_panel(&s->sc->back, line, text, n);
-    present(s->sc, lw_prompt_panel_top(&s->sc->back), s->sc->back.height);
-}
-
-static struct session *top(struct shell *s) {
-    return &s->st[s->depth - 1];
-}
-
-/* The panel for the top pad session: the shell's own prompt as it is
- * (the console started that shell itself), anyone else's with its name. */
-static void draw_panel(struct shell *s) {
-    struct session *t = top(s);
-    if (t->term)
-        return;
-    bool secret = false;
-    const char *q = lw_padhost_asking(t->pad, &secret);
-    const char *text = secret ? "" : s->line;
-    size_t n = secret ? 0 : s->len;
-    if (s->depth == 1)
-        lw_draw_prompt_panel(&s->sc->back, q ? q : "", q ? text : "", q ? n : 0);
-    else
-        program_panel(s, t->name, q, text, n);
-    present(s->sc, lw_prompt_panel_top(&s->sc->back), s->sc->back.height);
-}
-
-static bool open_pad(struct shell *s, struct session *e, unsigned slot) {
-    e->slot = slot;
-    e->badge = ++session_badge;
-    e->pad = lw_padhost_create(e->badge, SESSION_RING_VA + slot * SESSION_RING_STEP);
-    if (!e->pad)
-        return false;
-    (void)lw_padhost_watch(e->pad, &s->kbd->waiter, WAKE_SESSION);
-    return true;
-}
-
-static void close_session(struct shell *s, struct session *e) {
-    if (e->pad)
-        lw_padhost_destroy(e->pad, &s->pad);
-    if (e->term)
-        lw_terminal_destroy(e->term);
-    *e = (struct session){0};
-}
-
-/* Drops the background session `k`. */
-static void drop_bg(struct shell *s, int k) {
-    close_session(s, &s->bg[k]);
-    s->bg_n--;
-    s->bg[k] = s->bg[s->bg_n];
-    s->bg_parent[k] = s->bg_parent[s->bg_n];
-    s->bg[s->bg_n] = (struct session){0};
-}
-
-/* Drops the sessions from index `i` up, and the background ones they own. */
-static void pop_to(struct shell *s, int i) {
-    for (int k = s->bg_n - 1; k >= 0; k--)
-        if (s->bg_parent[k] >= i)
-            drop_bg(s, k);
-    while (s->depth > i)
-        close_session(s, &s->st[--s->depth]);
-    s->asked = nullptr;
-    s->len = 0;
-    s->line[0] = 0;
-    s->panel_dirty = true;
-}
-
-static unsigned free_slot(struct shell *s) {
-    for (unsigned slot = 0; slot < SESSIONS_MAX; slot++) {
-        bool used = false;
-        for (int i = 0; i < s->depth; i++)
-            used |= s->st[i].pad && s->st[i].slot == slot;
-        for (int k = 0; k < s->bg_n; k++)
-            used |= s->bg[k].pad && s->bg[k].slot == slot;
-        if (!used)
-            return slot;
-    }
-    return 0;
-}
-
-/* CHILD from session `i`: a new session on top. Only the top asks (the
- * shell waits for its child; a child's child stacks above it). */
-static void child_request(struct shell *s, int i) {
-    uint64_t kind, reply;
-    char name[64];
-    if (!s->st[i].pad || !lw_padhost_child_request(s->st[i].pad, &kind, &reply, name))
-        return;
-    bool term_open = false;
-    for (int j = 0; j < s->depth; j++)
-        term_open |= s->st[j].term != nullptr;
-    for (int k = 0; k < s->bg_n; k++)
-        term_open |= s->bg[k].term != nullptr;
-    if (i != s->depth - 1 || s->depth == SESSIONS_MAX || (kind == NM_PAD_CHILD_TERMINAL && term_open) ||
-        kind > NM_PAD_CHILD_TERMINAL) {
-        lw_padhost_child_reply(reply, -1, 0);
-        return;
-    }
-    struct session *e = &s->st[s->depth];
-    *e = (struct session){0};
-    memcpy(e->name, name, sizeof e->name);
-    int64_t sender = -1;
-    if (kind == NM_PAD_CHILD_TERMINAL) {
-        e->badge = ++session_badge;
-        e->term = lw_terminal_create(&s->sc->back, e->badge);
-        if (e->term) {
-            sender = lw_terminal_sender(e->term);
-            (void)lw_terminal_watch(e->term, &s->kbd->waiter, WAKE_SESSION);
-        }
-    } else if (open_pad(s, e, free_slot(s))) {
-        sender = lw_padhost_sender(e->pad);
-    }
-    if (sender < 0) {
-        close_session(s, e);
-        lw_padhost_child_reply(reply, -1, 0);
-        return;
-    }
-    lw_padhost_child_reply(reply, sender, e->badge);
-    s->depth++;
-    s->asked = nullptr;
-    s->len = 0;
-    s->line[0] = 0;
-    s->panel_dirty = true;
-    nm_log("lwsyslogin: child started");
-}
-
-/* CHILD_END from session `i`: its child's session goes (and anything
- * stacked on it). A failed terminal child's last screen stays until a
- * key: its message is there. */
-static void child_ended(struct shell *s, int i) {
-    uint64_t badge;
-    int status;
-    while (s->st[i].pad && lw_padhost_child_ended(s->st[i].pad, &badge, &status)) {
-        bool was_bg = false;
-        for (int k = 0; k < s->bg_n && !was_bg; k++)
-            if (s->bg_parent[k] == i && (s->bg[k].badge & 0xFFFFFFFFu) == badge) {
-                drop_bg(s, k);
-                was_bg = true;
-            }
-        if (was_bg)
-            continue;
-        int j = i + 1;
-        if (j >= s->depth || (s->st[j].badge & 0xFFFFFFFFu) != badge)
-            continue;
-        if (status) {
-            char line[48];
-            snprintf(line, sizeof line, "lwsyslogin: child status=%d", status);
-            nm_log(line);
-        }
-        if (s->st[j].term && status && j == s->depth - 1) {
-            s->st[j].held = true;
-            continue;
-        }
-        pop_to(s, j);
-    }
-}
-
-/* CHILD_SHOW from session `i` (pad v3): its child's session leaves the
- * front for the background list, or comes back on top. Only the
- * child right above `i` leaves; one comes back only while `i` is on
- * top. */
-static void child_show(struct shell *s, int i) {
-    uint64_t badge;
-    bool front;
-    while (s->st[i].pad && lw_padhost_child_show(s->st[i].pad, &badge, &front)) {
-        if (!front) {
-            int j = i + 1;
-            if (j != s->depth - 1 || (s->st[j].badge & 0xFFFFFFFFu) != badge || s->bg_n == SESSIONS_MAX)
-                continue;
-            s->bg[s->bg_n] = s->st[j];
-            s->bg_parent[s->bg_n++] = i;
-            s->st[j] = (struct session){0};
-            s->depth--;
-        } else {
-            if (i != s->depth - 1 || s->depth == SESSIONS_MAX)
-                continue;
-            for (int k = 0; k < s->bg_n; k++) {
-                if (s->bg_parent[k] != i || (s->bg[k].badge & 0xFFFFFFFFu) != badge)
-                    continue;
-                s->st[s->depth++] = s->bg[k];
-                s->bg_n--;
-                s->bg[k] = s->bg[s->bg_n];
-                s->bg_parent[k] = s->bg_parent[s->bg_n];
-                s->bg[s->bg_n] = (struct session){0};
-                break;
-            }
-        }
-        s->asked = nullptr;
-        s->len = 0;
-        s->line[0] = 0;
-        s->panel_dirty = true;
-    }
-}
-
-/* Switches the screen to the top session's kind. */
-static void show_top(struct shell *s) {
-    struct session *t = top(s);
-    bool want_term = t->term != nullptr;
-    if (want_term && !s->term_shown) {
-        s->sc->back.base = s->term_pixels;
-        s->term_shown = true;
-        if (lw_terminal_draw(t->term, &s->sc->back))
-            present(s->sc, 0, s->sc->back.height);
-        else
-            present(s->sc, 0, s->sc->back.height);
-    } else if (!want_term && s->term_shown) {
-        s->sc->back.base = s->shell_pixels;
-        s->term_shown = false;
-        forget_keys(s->kbd);
-        present(s->sc, 0, s->sc->back.height);
-        s->panel_dirty = true;
-    }
-}
-
-static bool blob_put(char *blob, size_t *at, size_t cap, const char *word) {
-    size_t n = strlen(word) + 1;
-    if (*at + n > cap)
-        return false;
-    memcpy(blob + *at, word, n);
-    *at += n;
-    return true;
-}
-
-/* The birth blob srv-exec bakes: argv, envp, an empty fd section. */
-static size_t birth_blob(char *blob, size_t cap, char *const argv[], const char *const envp[]) {
-    size_t at = 0;
-    for (int i = 0; argv[i]; i++)
-        if (!blob_put(blob, &at, cap, argv[i]))
-            return 0;
-    if (!blob_put(blob, &at, cap, ""))
-        return 0;
-    for (int i = 0; envp[i]; i++)
-        if (!blob_put(blob, &at, cap, envp[i]))
-            return 0;
-    if (!blob_put(blob, &at, cap, "") || !blob_put(blob, &at, cap, ""))
-        return 0;
-    return at;
-}
-
 static bool user_dir(const char *path) {
     uint64_t h;
     if (nm_fs_open(&user_fs, nullptr, path, strlen(path), &h) != NM_FS_OK)
@@ -778,84 +504,28 @@ static bool user_dir(const char *path) {
     return dir;
 }
 
-/* srv-exec's LAUNCH_PAD for the shell: the image (and the manifest
- * beside it in a boot pack) opened in the user's file session, that
- * session and a purse of this console's pool conveyed, the pad sender.
- * The pid, or a negative PM status. */
-static int64_t launch_shell(struct shell *s, const char *blob, size_t len, int64_t sender) {
-    uint64_t image, sidecar, out[2];
-    if (nm_fs_open(&user_fs, nullptr, NSH_PATH, strlen(NSH_PATH), &image) != NM_FS_OK)
-        return -3; /* PM_E_BAD_HANDLE */
-    if (nm_fs_open(&user_fs, nullptr, NSH_PATH ".mf", strlen(NSH_PATH ".mf"), &sidecar) != NM_FS_OK)
-        sidecar = image;
-    int64_t result = -7; /* PM_E_RESOURCES */
-    const struct nm_entry *pool = nm_tranche_find(NM_ROLE_POOL, 0, 0);
-    int64_t fs = nomad_cap_mint(user_fs_door, NOMAD_CAP_REF, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, 0);
-    int64_t purse = pool ? nomad_cap_mint(pool->handle, NOMAD_CAP_REF,
-                                          NOMAD_RIGHT_ALLOC | NOMAD_RIGHT_MINT | NOMAD_RIGHT_TRANSFER, 0)
-                         : -1;
-    if (fs < 0 || purse < 0)
-        goto done;
-    for (size_t at = 0; at < len; at += 16) {
-        uint64_t w[2] = {0, 0};
-        memcpy(w, blob + at, len - at < 16 ? len - at : 16);
-        int64_t st = nm_pm_call(&s->pm, NM_PM_OP_ARGV, w[0], w[1], out);
-        if (st != 0) {
-            result = st > 0 ? -st : -7;
-            goto done;
-        }
-    }
-    const uint64_t caps[4] = {(uint64_t)fs, (uint64_t)purse, (uint64_t)sender, NM_VOID_CAP};
-    uint64_t proc = NM_VOID_CAP;
-    int64_t st = nm_pm_call_caps(&s->pm, NM_PM_OP_LAUNCH_PAD, image, sidecar, caps, out, &proc);
-    fs = purse = -1; /* conveyed: spent whatever the answer */
-    if (proc != NM_VOID_CAP)
-        (void)nomad_cap_destroy(proc);
-    result = st == 0 ? (int64_t)out[0] : st > 0 ? -st : -7;
-done:
-    if (fs >= 0)
-        (void)nomad_cap_destroy((uint64_t)fs);
-    if (purse >= 0)
-        (void)nomad_cap_destroy((uint64_t)purse);
-    if (sidecar != image)
-        nm_fs_close(&user_fs, sidecar);
-    nm_fs_close(&user_fs, image);
-    return result;
-}
-
 /* Starts the shell in session 0: as the user (in the user's file
  * session), with what the account does not hold withheld. */
 static int64_t start_shell(struct shell *s) {
-    struct session *e = &s->st[0];
-    *e = (struct session){0};
-    strcpy(e->name, "nsh");
-    if (!s->pm_up || !open_pad(s, e, 0))
+    if (!s->pm_up)
         return -7;
-    s->depth = 1;
-    int64_t sender = lw_padhost_sender(e->pad);
+    int64_t sender = con_shell_sender(s->con);
     if (sender < 0)
         return -7;
     uint64_t rights = 0;
     if (auth_call(s->kbd->auth, NM_AUTH_OP_SESSION_LIVE, s->kbd->session_id, NM_VOID_CAP, &rights) != 0)
         rights = 0;
-    uint64_t withheld = NSH_RIGHTS & ~rights, out[2];
-    if (withheld && nm_pm_call(&s->pm, NM_PM_OP_NARROW, withheld, 0, out) != 0) {
-        (void)nomad_cap_destroy((uint64_t)sender);
-        return -2; /* PM_E_NO_AUTHORITY: never wider than the account */
-    }
     char user[LW_LOGIN_MAX + 8], home[LW_LOGIN_MAX + 16], dir[LW_LOGIN_MAX + 8];
     snprintf(user, sizeof user, "USER=%s", s->user);
     snprintf(dir, sizeof dir, "/home/%s", s->user);
     snprintf(home, sizeof home, "HOME=%s", user_dir(dir) ? dir : "/tmp");
-    const char *env[] = {user, home, "PWD=/", nullptr};
-    char *argv[] = {"nsh", "-l", nullptr};
-    static char blob[1024];
-    size_t len = birth_blob(blob, sizeof blob, argv, env);
-    if (len == 0) {
-        (void)nomad_cap_destroy((uint64_t)sender);
-        return -11; /* PM_E_ARGS */
-    }
-    return launch_shell(s, blob, len, sender);
+    const char *const env[] = {user, home, "PWD=/", nullptr};
+    const char *const argv[] = {"nsh", "-l", nullptr};
+    const struct nm_launch_request shell = {
+        .image = NSH_PATH, .argv = argv, .envp = env, .op = NM_PM_OP_LAUNCH_PAD, .sender = (uint64_t)sender,
+        .withheld = NSH_RIGHTS & ~rights, /* never wider than the account */
+    };
+    return nm_launch(&s->pm, &user_fs, user_fs_door, &shell);
 }
 
 /* Whether the shell is gone. The first look parks a wake on the
@@ -948,7 +618,7 @@ static void lock_screen(struct shell *s) {
         present(s->sc, 0, back->height);
 }
 
-/* Keys for the top session. */
+/* Keys for the program in front. */
 static void session_keys(struct shell *s, struct key_event *ev, size_t n) {
     for (size_t i = 0; i < n && !s->logoff; ++i) {
         if (ev[i].raw.flags & 2u)
@@ -957,83 +627,33 @@ static void session_keys(struct shell *s, struct key_event *ev, size_t n) {
             s->logoff = secure_attention(s->kbd, &ev[i].raw);
             continue;
         }
-        struct session *t = top(s);
-        if (t->term) {
-            const struct nm_input_event *raw = &ev[i].raw;
-            uint32_t cp = lw_keys_layout(&s->kbd->keys, raw->usage, raw->value);
-            if (t->held) {
-                if ((raw->usage >> 16) == 7 && raw->value == 1)
-                    pop_to(s, s->depth - 1);
-                continue;
-            }
-            if ((raw->usage >> 16) == 7) {
-                const struct nm_term_term_event key = {
-                    .time_ns = raw->time_ns, .kind = NM_TERM_EVENT_KEY,
-                    .mods = lw_keys_modifiers(&s->kbd->keys), .usage = raw->usage,
-                    .codepoint = cp, .value = raw->value,
-                };
-                uint64_t group = 0;
-                int sig = lw_terminal_key(t->term, &key, &group);
-                if (sig && s->pm_up) {
-                    uint64_t out[2];
-                    (void)nm_pm_call(&s->pm, NM_PM_OP_SIGNAL, group, (uint64_t)sig | NM_PM_SIGNAL_GROUP, out);
-                }
-            }
+        const struct nm_input_event *raw = &ev[i].raw;
+        if (con_in_terminal(s->con)) {
+            const struct nm_term_term_event key = {
+                .time_ns = raw->time_ns, .kind = NM_TERM_EVENT_KEY, .usage = raw->usage,
+                .codepoint = lw_keys_layout(&s->kbd->keys, raw->usage, raw->value),
+                .mods = lw_keys_modifiers(&s->kbd->keys), .value = raw->value,
+            };
+            con_terminal_key(s->con, &key);
             continue;
         }
-        bool secret = false;
-        const char *q = lw_padhost_asking(t->pad, &secret);
+        static const enum con_key keys[] = {
+            [LW_K_CHAR] = CON_K_CHAR,           [LW_K_ENTER] = CON_K_ENTER,
+            [LW_K_BACKSPACE] = CON_K_BACKSPACE, [LW_K_ESCAPE] = CON_K_ESCAPE,
+            [LW_K_CANCEL] = CON_K_CANCEL,       [LW_K_SUSPEND] = CON_K_SUSPEND,
+            [LW_K_KILL_LINE] = CON_K_KILL_LINE, [LW_K_CLEAR] = CON_K_CLEAR,
+        };
         uint32_t cp;
-        enum lw_keycode key = lw_keys_feed(&s->kbd->keys, ev[i].raw.usage, ev[i].raw.value, &cp);
-        if (key == LW_K_CLEAR) {
-            lw_term_clear(&s->term);
+        enum lw_keycode key = lw_keys_feed(&s->kbd->keys, raw->usage, raw->value, &cp);
+        if (key == LW_K_NONE)
+            continue;
+        if (key == LW_K_ENTER && con_word_is(s->con, "lock")) {
+            /* The console's own word: the shell never sees it. */
+            con_take_word(s->con);
+            lock_screen(s);
             continue;
         }
-        /* Ctrl+C in front of a child: its parent stops it. At the
-         * shell's own prompt it clears the line. */
-        if (key == LW_K_CANCEL && s->depth > 1) {
-            if (s->st[s->depth - 2].pad)
-                lw_padhost_cancel(s->st[s->depth - 2].pad);
-            continue;
-        }
-        /* Ctrl+Z the same way (pad v3): its parent stops the job. */
-        if (key == LW_K_SUSPEND && s->depth > 1) {
-            if (s->st[s->depth - 2].pad)
-                lw_padhost_suspend(s->st[s->depth - 2].pad);
-            continue;
-        }
-        if (!q)
-            continue; /* nobody asks: keys typed now are dropped */
-        switch (key) {
-        case LW_K_CHAR:
-            (void)lw_text_append(s->line, &s->len, NM_PAD_ANSWER_MAX, cp);
-            break;
-        case LW_K_BACKSPACE:
-            lw_text_erase(s->line, &s->len);
-            break;
-        case LW_K_KILL_LINE:
-        case LW_K_CANCEL:
-            memset_explicit(s->line, 0, sizeof s->line);
-            s->len = 0;
-            break;
-        case LW_K_ENTER:
-        case LW_K_ESCAPE:
-            if (key == LW_K_ENTER && s->depth == 1 && !strcmp(s->line, "lock")) {
-                /* The console's own word: the shell never sees it. */
-                lw_term_text(&s->term, PAD_DIM, "lock");
-                shell_present(s);
-                lock_screen(s);
-            } else {
-                lw_padhost_answer(t->pad, &s->pad, key == LW_K_ENTER ? s->line : nullptr, s->len);
-                s->asked = nullptr;
-            }
-            memset_explicit(s->line, 0, sizeof s->line);
-            s->len = 0;
-            break;
-        default:
-            continue;
-        }
-        s->panel_dirty = true;
+        con_key(s->con, keys[key], cp);
     }
 }
 
@@ -1046,16 +666,14 @@ static bool run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
     gfx_fill(&sc->back, (struct gfx_rect){0, 0, sc->back.width, sc->back.height}, 0x000000);
     struct lw_clock c;
     now(&c);
-    int header = lw_draw_header(&sc->back, &c) + 8;
-    size_t pixels = (size_t)sc->back.width * (size_t)sc->back.height;
-    uint32_t *work = malloc((size_t)sc->back.width * (size_t)(sc->back.height - header) * sizeof(uint32_t));
-    s.term_pixels = malloc(pixels * sizeof(uint32_t));
-    if (!work || !s.term_pixels)
+    s.header = lw_draw_header(&sc->back, &c) + 8;
+    const struct con_config config = {
+        .surface = &sc->back, .top = s.header, .shell_name = "nsh", .waiter = &kbd->waiter, .wake = WAKE_SESSION,
+        .pm = &s.pm, .host = {.ctx = &s, .present = console_present, .front = console_front},
+    };
+    s.con = con_open(&config);
+    if (!s.con)
         die("lwsyslogin: no memory");
-    s.shell_pixels = sc->back.base;
-    lw_term_init(&s.term, &sc->back, work, header, lw_prompt_panel_top(&sc->back) - 8);
-    s.term.pal = &lw_console_palette;
-    pad_open_records(&s.pad, lw_term_records(&s.term));
     present(sc, 0, sc->back.height);
     beat_at = 0;
     heartbeat(sc);
@@ -1065,63 +683,24 @@ static bool run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
         char why[48];
         snprintf(why, sizeof why, "lwsyslogin: no shell (%d)", (int)-s.nsh_pid);
         nm_log(why);
-        pad_text(&s.pad, PAD_ERROR, "the shell (" NSH_PATH ") did not start: error %d", (int)-s.nsh_pid);
-        shell_present(&s);
+        char line[80];
+        snprintf(line, sizeof line, "the shell (" NSH_PATH ") did not start: error %d", (int)-s.nsh_pid);
+        con_print(s.con, PAD_ERROR, line);
     }
-    s.panel_dirty = true;
 
     int last_min = c.min;
     bool parked = false;
     struct key_event ev[2 * KEY_BATCH];
     while (!s.logoff) {
-        /* The sessions' words: records, questions, children. */
-        for (int i = 0; i < s.depth; i++) {
-            if (s.st[i].pad)
-                lw_padhost_service(s.st[i].pad, &s.pad);
-            else if (s.st[i].term)
-                lw_terminal_service(s.st[i].term);
-        }
-        /* Background jobs live on: their records reach the transcript. */
-        for (int k = 0; k < s.bg_n; k++) {
-            if (s.bg[k].pad)
-                lw_padhost_service(s.bg[k].pad, &s.pad);
-            else if (s.bg[k].term)
-                lw_terminal_service(s.bg[k].term);
-        }
-        for (int i = s.depth - 1; i >= 0; i--)
-            child_ended(&s, i);
-        for (int i = s.depth - 1; i >= 0; i--)
-            child_show(&s, i);
-        for (int i = 0; i < s.depth; i++)
-            child_request(&s, i);
-        show_top(&s);
-
-        struct session *t = top(&s);
-        if (t->term) {
-            if (lw_terminal_draw(t->term, &sc->back))
-                present(sc, 0, sc->back.height);
-        } else {
-            shell_present(&s);
-            bool secret;
-            const char *q = lw_padhost_asking(t->pad, &secret);
-            if (q != s.asked) {
-                s.asked = q;
-                s.panel_dirty = true;
-            }
-            if (s.panel_dirty) {
-                draw_panel(&s);
-                s.panel_dirty = false;
-            }
-        }
-
+        con_service(s.con);
         size_t n = poll_keys(kbd, ev);
         session_keys(&s, ev, n);
         check_session(&s);
         if (s.nsh_pid < 0 || shell_gone(&s, &parked))
             break; /* the shell ended: the session ends with it */
         if (n == 0) {
-            wait_events(kbd, t->term ? lw_terminal_next_ms(t->term) : IDLE_MS);
-            if (!top(&s)->term) {
+            wait_events(kbd, con_next_ms(s.con));
+            if (!con_in_terminal(s.con)) {
                 heartbeat(sc);
                 now(&c);
                 if (c.min != last_min) {
@@ -1143,12 +722,9 @@ static bool run_shell(struct screen *sc, struct keyboard *kbd, const char *user)
                 wait_events(kbd, IDLE_MS);
         }
     }
-    pop_to(&s, 0);
+    con_close(s.con);
     if (s.pm_up)
         nm_pm_close(&s.pm);
-    sc->back.base = s.shell_pixels;
-    free(s.term_pixels);
-    free(work);
     forget_keys(kbd);
     return s.ended;
 }

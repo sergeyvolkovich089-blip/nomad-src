@@ -13,6 +13,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct nm_fs {
     struct nm_session session;
     uint64_t va;
@@ -62,5 +66,9 @@ uint64_t nm_fs_kind(struct nm_fs *fs, uint64_t handle, unsigned *kind);
 
 /* One page at `offset` into the scratch page; *len its bytes. */
 uint64_t nm_fs_read_page(struct nm_fs *fs, uint64_t handle, uint64_t offset, size_t *len);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* NOMAD_FSC_H */

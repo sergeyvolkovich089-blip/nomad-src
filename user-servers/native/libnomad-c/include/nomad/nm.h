@@ -21,6 +21,7 @@ extern "C" {
 
 #define NM_ROLE_SELF_AS 1
 #define NM_ROLE_POOL 2
+#define NM_ROLE_DOORBELL 3 /* the channel a server receives on: handle = a READ reference */
 #define NM_ROLE_SERVICE 8
 #define NM_ROLE_DISPLAY 17
 #define NM_ROLE_LOG 21 /* the kernel log ring: handle = frame, aux = pages */
@@ -46,6 +47,9 @@ int64_t nm_frame_alloc(unsigned order);
 /* Maps a frame (owned when `owned`, else a reference) read-write at va
  * with the cache type NOMAD_MAP_CACHE_*. 0 or a negative kernel code. */
 int64_t nm_map(uint64_t frame, int owned, uint64_t va, unsigned cache);
+/* A peer's frame (a reference), read-write and pinned: it stays here when
+ * the peer takes it back or dies, where a plain mapping would fault. */
+int64_t nm_map_peer(uint64_t frame, uint64_t va);
 void nm_unmap(uint64_t va, uint64_t len);
 /* Maps a frame reference read-only at va. 0 or a negative kernel code. */
 int64_t nm_map_ro(uint64_t frame, uint64_t va);
@@ -190,6 +194,8 @@ int64_t nm_pm_call_caps(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t ar
 #define NM_PM_OP_LAUNCH_TERMINAL UINT64_C(12)
 #define NM_PM_OP_LAUNCH_PAD UINT64_C(13)
 #define NM_PM_OP_NARROW UINT64_C(16) /* arg = services withheld from the next launch */
+#define NM_PM_OP_ARGV_RESET UINT64_C(39) /* forget the pending launch of this caller */
+#define NM_PM_E_ARGS 11
 #define NM_PM_WAIT_NOHANG UINT64_C(1)
 #define NM_PM_WAIT_PARK UINT64_C(2)
 /* v10 (abi/permabi): job control. LAUNCH_ATTR sets a word of the next

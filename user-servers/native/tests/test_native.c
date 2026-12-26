@@ -4,9 +4,10 @@
 #include <nomad/padwire.h>
 #include <nomad/proto/pad.h>
 
-#include "../lwsyslogin/src/keymap.h"
+#include "../libconsole/src/keymap.h"
 #include "../lwsyslogin/src/login.h"
-#include "../lwsyslogin/src/term.h"
+#include "../libconsole/src/panel.h"
+#include "../libconsole/src/term.h"
 #include "../nsh/src/nsh.h"
 
 #include <limits.h>

@@ -239,8 +239,10 @@ class Build:
              "--protocols", protocols, "--protocols-version", pin["version"], "--zig-lib", self.lib_dir], "SDK",
             implicit=[headers, protocols, USER / "libc/contents.py", USER / "libc/iso-c.txt", USER / "libcxx/libcxx.py", *files_in(USER / "libcxx/include"), *files_in(USER / "libcxx/platform"), KERNEL / "userspace/libuserspace/include/nomad.h",
                       *files_in(USER / "include/nomad"), *files_in(USER / "native/libnomad-c/include"),
+                      *(p for n in ("libconsole", "libgfx", "libpad") for p in files_in(USER / f"native/{n}/include")),
                       *files_in(USER / "libwayland/c/include"),
-                      *files_in(USER / "libposix/include"), USER / "tools/toolchain",
+                      *files_in(USER / "libposix/include"), USER / "sdk/nomad.cmake", USER / "sdk/Platform/Nomad.cmake",
+                      USER / "tools/toolchain",
                       *sorted((USER / "tools/toolchain").glob("nomad-*")), *files_in(USER / "tools/toolchain/zig")])
         self.sdk_stamp = stamp
         lib = sdk / "lib"
@@ -278,7 +280,17 @@ class Build:
         # The system's own client layer for native programs built outside
         # this graph (ports). Programs of the tree compile it themselves.
         self.native = g.build(lib / "libnomad.a", "ar", [*self.flavored(
-            {"flavor": "client", "sources": ["native/libnomad-c/src/nm.c"]})], order_only=[stamp])
+            {"flavor": "client", "sources": [f"native/libnomad-c/src/{n}.c" for n in ("nm", "fsc", "launch", "stream")]})], order_only=[stamp])
+        # Text and tables in the shell's window.
+        self.pad = g.build(lib / "libpad.a", "ar", [*self.flavored(
+            {"flavor": "utility", "sources": [*(f"native/libpad/src/{n}.c" for n in ("pad", "wire", "console")),
+                                              "native/libgfx/src/gfx.c"]})], order_only=[stamp])
+        # The console of nsh and its children, for a terminal window.
+        self.console = g.build(lib / "libconsole.a", "ar", [*self.flavored(
+            {"flavor": "login", "sources": [
+                *(f"native/libconsole/src/{n}.c" for n in ("console", "keymap", "padhost", "panel", "term", "terminal")),
+                *(f"native/libpad/src/{n}.c" for n in ("pad", "wire", "draw")),
+                *(f"native/libgfx/src/{n}.c" for n in ("gfx", "font8x16"))]})], order_only=[stamp])
         # C++'s runtime: one archive, outside self.libc so that a C
         # program does not wait for it.
         sources = libcxx.objects(self.lib_dir, self.local)
@@ -289,7 +301,7 @@ class Build:
                                   mode=command("shared", "--soname", "libcxx.so", "--eh-frame-hdr",
                                                "--gc-sections"),
                                   libs=command("--no-as-needed", self.shared_libc), implicit=[self.shared_libc, stamp])
-        return stamp, [*self.libc, self.libcxx, self.native, self.shared_crt, self.shared_libc, self.shared_cxx]
+        return stamp, [*self.libc, self.libcxx, self.native, self.pad, self.console, self.shared_crt, self.shared_libc, self.shared_cxx]
 
     @staticmethod
     def local(flag):
@@ -411,13 +423,13 @@ class Build:
 
     def port_files(self, name):
         recipe, built = self.port(name)
-        binary, *data = recipe["files"]
+        binary, *_ = recipe["files"]
         scoped = recipe.get("posix_root", False)
         libs = [self.app("libposix.so")[0]] if scoped else []
         return (
             recipe["prefix"], binary, self.trimmed(binary, built[binary]),
             self.app_manifest(binary, recipe["grants"], libs, scoped, recipe.get("plugin_dirs", ())),
-            {f: built[f] for f in data}, libs,
+            libs,
         )
 
     def driver(self, name):
@@ -451,7 +463,7 @@ class Build:
         args = command("--dir", rel(place), "--sdk", rel(COMMON / "sdk"), "--zig", self.zig, "--name", name)
         prepared = self.g.build(place / "prepared.stamp", "port", implicit=[*own, *archives, stamp], order_only=libs,
                                 args=f"{args} --phase prepare", what=f"{name}: подготовка")
-        files = {f: rel(place / "files" / f) for f in recipe["files"]}
+        files = {f: rel(place / "files" / f) for f in ports.outputs(recipe)}
         # A working tree changes without a word: its own build system knows
         # what is out of date.
         always = ["always"] if "tree" in recipe else []
@@ -460,14 +472,44 @@ class Build:
         self.g.phony(f"port/{name}", *files.values())
         return recipe, files
 
+    def full_sdk(self, stamp, libs):
+        """out/sdk: the SDK to take away, with the parts of the ports."""
+        parts = []
+        for name in ports.names():
+            recipe = ports.load(name)
+            # A working tree that is not here leaves its part out.
+            if "toolkit" in recipe and (ports.tree(recipe) is None or ports.tree(recipe).is_dir()):
+                parts.append(self.port(name)[1][recipe["toolkit"]])
+        self.host_tool("build-bundle", "build-bundle")
+        self.sources += [p for p in (USER / "sdk", *(USER / "sdk").rglob("*")) if p.is_dir()]
+        done = COMMON / "sdk-full.stamp"
+        self.step(done, "full-sdk",
+                  ["--out", rel(OUT / "sdk"), "--stamp", rel(done), "--base", rel(COMMON / "sdk"),
+                   "--bundle", self.bundle, "--zig", self.zig, "--zig-version", toolchain.VERSIONS["zig"]["version"],
+                   *(w for part in parts for w in ("--toolkit", part))], "SDK целиком, с примерами",
+                  implicit=[stamp, *libs, self.bundle, *parts, *files_in(USER / "sdk")])
+        self.g.phony("sdk-full", done)
+
+    def port_apps(self, name):
+        """[(directory, file, manifest)]: the programs of a port's `[apps]`."""
+        recipe, built = self.port(name)
+        found = []
+        for app, grants in recipe.get("apps", {}).items():
+            file = Path(app)
+            found.append((str(Path(recipe["prefix"]) / file.parent), self.trimmed(file.name, built[app]),
+                          self.app_manifest(file.name, grants)))
+        return found
+
     def port_data(self, name):
-        """{path on the volume: file} of what a port takes from its tree as it is."""
-        recipe = ports.load(name)
+        """{path on the volume: file}: what a port's steps left beside its
+        program, and what it takes from its tree as it is."""
+        recipe, built = self.port(name)
         for source in recipe.get("data", {}).values():
             path = ports.tree(recipe) / source
             if path.is_dir():
                 self.sources += [path, *(p for p in sorted(path.rglob("*")) if p.is_dir())]
-        return {f"{recipe['prefix']}/{dest}": str(path) for dest, path in ports.data(recipe).items()}
+        return {f"{recipe['prefix']}/{f}": built[f] for f in recipe["files"][1:]} | {
+            f"{recipe['prefix']}/{dest}": str(path) for dest, path in ports.data(recipe).items()}
 
     # --- profiles ----------------------------------------------------------------
 
@@ -487,7 +529,7 @@ class Build:
                 served.append((Path(entry["path"]).name, entry["path"], entry["file"]))
                 continue
             if "port" in entry:
-                prefix, binary, file, manifest, _, _ = self.port_files(entry["port"])
+                prefix, binary, file, manifest, _ = self.port_files(entry["port"])
                 served.append((binary, f"/{prefix}/{binary}", file))
                 served.append((f"{binary}.mf", f"/{prefix}/{binary}.mf", manifest))
                 continue
@@ -599,14 +641,15 @@ class Build:
             for _, served, file in self.driver(driver):
                 files[served.lstrip("/")] = file
         for port in profile.get("ports", ()):
-            prefix, _, file, manifest, data, libs = self.port_files(port)
+            prefix, _, file, manifest, libs = self.port_files(port)
             app(prefix, file, manifest)
-            files |= {f"{prefix}/{name}": source for name, source in data.items()}
             files |= {f"system/posix/lib/{Path(lib).name}": lib for lib in libs}
         # A port may also be a boot image: its program rides in the boot pack.
         booted = [e["image"] for e in profile.get("boot", ()) if e["image"] in ports.names()]
         for port in dict.fromkeys([*profile.get("ports", ()), *booted]):
             files |= self.port_data(port)
+            for place, file, manifest in self.port_apps(port):
+                app(place, file, manifest)
         plan = self.written(out / "root.json", json.dumps({"dirs": sorted(dirs), "files": files}, indent=1, sort_keys=True))
         held = [files[k] for k in sorted(files)]
         stamp = self.step(out / "root.stamp", "root-tree",
@@ -628,6 +671,7 @@ class Build:
         g.phony("kernel-elf", *self.kernel())
         g.phony("bootloader", *self.bootloader())
         g.phony("programs", *(self.program(n)[0] for n in (*self.parts["utility"]["commands"], *self.parts["program"])))
+        self.full_sdk(stamp, libs)
         for name in ports.names():
             self.port(name)
             self.sources += [PORTS / name, PORTS / name / "recipe.toml"]

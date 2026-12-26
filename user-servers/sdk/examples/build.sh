@@ -1,0 +1,21 @@
+#!/bin/sh
+# Builds every example into a directory: sh build.sh DIR
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+sdk=$(CDPATH='' cd -- "$here/../.." && pwd)
+mkdir -p "${1:?usage: build.sh DIR}"
+out=$(CDPATH='' cd -- "$1" && pwd)
+clang=$sdk/bin/nomad-clang
+
+"$clang" compile -std=c23 -O2 -Wall -Wextra "$here/c/hello.c" -o "$out/hello.o"
+"$clang" link "$out/hello.o" "$sdk/lib/libpad.a" "$sdk/lib/libnomad.a" -o "$out/hello"
+"$clang" compile --cxx -O2 -Wall -Wextra "$here/cxx/hello.cxx" -o "$out/hello-cxx.o"
+"$clang" link --cxx "$out/hello-cxx.o" -o "$out/hello-cxx"
+"$sdk/bin/nomad-cc" -O2 -Wall -Wextra "$here/posix/list.c" -o "$out/list"
+if [ -d "$sdk/lib/cmake/Giraffa" ]; then
+    cmake -S "$here/window" -B "$out/window" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_TOOLCHAIN_FILE="$sdk/share/cmake/nomad.cmake"
+    cmake --build "$out/window"
+    "$sdk/bin/nomad-bundle" manifest "$out/hello-window.mf" hello_window --grant wayland
+fi
+"$sdk/bin/nomad-bundle" manifest "$out/hello.mf" hello --grant fs

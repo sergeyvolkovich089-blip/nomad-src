@@ -1,8 +1,8 @@
-/* The shell screen of lwsyslogin: a transcript of pad records drawn with
+/* The transcript: a screen of pad records drawn with
  * pixels (text lines in their styles, tables with real grid lines),
  * scrolling up as it fills, and the input line at its end. */
-#ifndef LWSYSLOGIN_TERM_H
-#define LWSYSLOGIN_TERM_H
+#ifndef LIBCONSOLE_TERM_H
+#define LIBCONSOLE_TERM_H
 
 #include <nomad/gfx.h>
 #include <nomad/pad.h>
@@ -35,4 +35,4 @@ bool lw_term_take_dirty(struct lw_term *t, int *lo, int *hi);
 /* A pad whose records land on this screen. */
 struct pad_records lw_term_records(struct lw_term *t);
 
-#endif /* LWSYSLOGIN_TERM_H */
+#endif /* LIBCONSOLE_TERM_H */

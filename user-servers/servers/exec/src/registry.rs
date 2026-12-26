@@ -143,11 +143,13 @@ pub struct Apps {
     /// An orphaned-group sweep is under way (its own deaths must not
     /// start another).
     pub sweeping: bool,
+    /// A program ended since [`Apps::drop_orphans`] looked.
+    ended: bool,
 }
 
 impl Apps {
     pub const fn new() -> Self {
-        Self { slots: [None; APPS_MAX], next_pid: permabi::PM_PID_FIRST, retired: [None; RETIRED_MAX], sweeping: false }
+        Self { slots: [None; APPS_MAX], next_pid: permabi::PM_PID_FIRST, retired: [None; RETIRED_MAX], sweeping: false, ended: false }
     }
 
     /// Whether group `pgid` is orphaned (POSIX): no living member has a
@@ -311,9 +313,26 @@ impl Apps {
     pub fn set_exit(&mut self, pid: u64, word: u64) -> bool {
         if let Some(a) = self.slots.iter_mut().flatten().find(|a| a.pid == pid) {
             a.exit = Some(word);
+            self.ended = true;
             true
         } else {
             false
+        }
+    }
+
+    /// Forgets the ended programs nobody can wait for: an app started
+    /// them and is itself gone. (A launcher outside the registry — the
+    /// console, the desktop — may always still ask.)
+    pub fn drop_orphans(&mut self) {
+        if !core::mem::take(&mut self.ended) {
+            return;
+        }
+        for i in 0..self.slots.len() {
+            let Some(brand) = self.slots[i].filter(|a| a.exit.is_some()).map(|a| a.brand) else { continue };
+            let app = brand != permabi::PM_SERVICE_BRAND && (permabi::PM_PID_FIRST..=permabi::PM_PID_MAX).contains(&brand);
+            if app && !self.by_pid(brand).is_some_and(|p| p.exit.is_none()) {
+                self.slots[i] = None;
+            }
         }
     }
 
@@ -482,6 +501,35 @@ mod tests {
         assert_eq!(apps.first_zombie(0xAA), None, "the replacement lives");
         // A set_exit on an unknown pid is the quiet refusal.
         assert!(!apps.set_exit(1234, 9));
+    }
+
+    #[test]
+    fn an_ended_program_goes_with_its_launcher() {
+        let (first, word) = (permabi::PM_PID_FIRST, 1 << 60);
+        let mut apps = Apps::new();
+        let mut add = |apps: &mut Apps, brand, pid| apps.add(App { task_id: pid, ..app(brand, pid) }).unwrap();
+        // The desktop starts a window, the window a shell, the shell a program.
+        add(&mut apps, permabi::PM_SERVICE_BRAND, first);
+        add(&mut apps, first, first + 1);
+        add(&mut apps, first + 1, first + 2);
+        apps.set_exit(first + 2, word);
+        apps.drop_orphans();
+        assert_eq!(apps.len(), 3, "the shell may still wait");
+        // The shell ends: its ended child goes, its own row waits for the window.
+        apps.set_exit(first + 1, word);
+        apps.drop_orphans();
+        assert!(apps.by_pid(first + 2).is_none() && apps.by_pid(first + 1).is_some());
+        // The window ends: only its row is left, for the desktop.
+        apps.set_exit(first, word);
+        apps.drop_orphans();
+        assert_eq!((apps.len(), apps.first_zombie(permabi::PM_SERVICE_BRAND).unwrap().pid), (1, first));
+        // A program that outlives its launcher goes at its own end.
+        add(&mut apps, first + 7, first + 8);
+        apps.drop_orphans();
+        assert!(apps.by_pid(first + 8).is_some());
+        apps.set_exit(first + 8, word);
+        apps.drop_orphans();
+        assert_eq!(apps.len(), 1);
     }
 
     #[test]
