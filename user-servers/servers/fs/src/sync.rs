@@ -57,6 +57,19 @@ pub fn now_ms() -> Option<u64> {
     }
 }
 
+/// Milliseconds since 1970, by the wall clock; `None`: nobody has set it.
+pub fn unix_ms() -> Option<u64> {
+    #[cfg(target_os = "none")]
+    {
+        nomad::time::time_realtime().ok().map(|ns| ns as u64 / 1_000_000)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.ok().map(|t| t.as_millis() as u64)
+    }
+}
+
 /// Give lower-priority work a chance to run while a worker holds the lock:
 /// a sleep of a millisecond.
 pub fn relax() {

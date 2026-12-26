@@ -36,6 +36,8 @@ pub struct DfStat {
     pub vol_blocks: u64,
     /// Вместе с удержанными до checkpoint: место уже ничьё.
     pub free_blocks: u64,
+    /// Сколько ещё можно записать: и то, что займёт история, но без её доли.
+    pub avail_blocks: u64,
     pub free_extents: u64,
     pub objects: u64,
     pub journal_used: u64,
@@ -265,6 +267,7 @@ impl<D: BlockDevice> Volume<D> {
         // Вложенные правки зовут `bury` снова: отложенных они видеть не
         // должны, иначе каждая пробовала бы их заново.
         let mut later = Vec::new();
+        let busy = core::mem::replace(&mut self.aging.busy, true);
         for oid in core::mem::take(&mut self.dying) {
             let mut step = FREE_STEP;
             loop {
@@ -286,6 +289,7 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         self.dying.append(&mut later);
+        self.aging.busy = busy;
     }
 
     /// Шаг [`Self::bury`]: освободить не больше `step` прогонов объекта;
@@ -568,6 +572,7 @@ impl<D: BlockDevice> Volume<D> {
             // Каталог не читается: есть ли там имя, неизвестно.
             Err(e) => return Err(e),
         }
+        self.grow(1 + if data.len() > RESIDENT_MAX { pages_of(data.len() as u64) } else { 0 })?;
         let oid = self.next_oid()?;
         let hint = self.head_hint(dir_oid);
         let mut head = if kind == KIND_DIR { Head::new_dir(oid, 1) } else { Head::new_file(oid, 1) };
@@ -745,6 +750,7 @@ impl<D: BlockDevice> Volume<D> {
                 *pieces.last_mut().expect("не пуст") = (start, &joined);
             }
         }
+        self.grow_over(head, pages, &pieces)?;
         head.flags &= !HEAD_RESIDENT;
         head.resident = [0u8; RESIDENT_MAX];
         let written = self.write_groups(head, gen, &pieces)?;
@@ -763,6 +769,25 @@ impl<D: BlockDevice> Volume<D> {
         }
         self.splice(head, old, &edits)?;
         self.save_content(head, gen)
+    }
+
+    /// [`Volume::grow`] для кусков поверх карты длиной `pages`: переписанные
+    /// страницы не прибавляются, если только прежние не закреплены.
+    fn grow_over(&mut self, head: &Head, pages: u64, pieces: &[Piece<'_>]) -> HlfsResult<()> {
+        let all = pieces.iter().map(|(_, bytes)| pages_of(bytes.len() as u64)).sum();
+        if self.settling || self.may_grow(all) {
+            return Ok(());
+        }
+        let map = Map { pages, ..head.map() };
+        let mut lost = 0;
+        for (a, bytes) in pieces.iter().filter(|_| !head.pinned()) {
+            let (a, b) = ((*a).min(pages), (a + pages_of(bytes.len() as u64)).min(pages));
+            if a < b {
+                let found = self.extents_in(&map, a, b)?.extents;
+                lost += found.iter().filter(|(_, e)| !e.is_hole()).map(|(at, e)| (at + u64::from(e.pages)).min(b) - (*at).max(a)).sum::<u64>();
+            }
+        }
+        self.grow(all - lost)
     }
 
     /// Файл, чью карту можно править.
@@ -874,6 +899,7 @@ impl<D: BlockDevice> Volume<D> {
         if new_size > size {
             let (mut new, mut known) = (Vec::new(), pages);
             if resident && size > 0 {
+                self.grow(1)?;
                 new = self.write_pages(&head, gen, 0, &head.resident[..size as usize])?;
                 known = 1;
             }
@@ -1080,8 +1106,9 @@ impl<D: BlockDevice> Volume<D> {
         // mtime без gen (fid'ы живут).
         let mut head = self.head_for_write(target.oid)?;
         head.mtime = self.wall_ns;
-        if let Some((line, base)) = joined {
+        if let Some((line, base, holds)) = joined {
             (head.line, head.ver_base) = (line, base);
+            head.flags |= if holds { HEAD_LINE_PINNED } else { 0 };
         }
         self.put_head(&mut head)?;
         Ok((target.oid, gone.map(|oid| (oid, kept))))
@@ -1120,6 +1147,7 @@ impl<D: BlockDevice> Volume<D> {
         DfStat {
             vol_blocks: self.sb.vol_blocks,
             free_blocks: self.alloc.free_blocks() + self.alloc.held_blocks(),
+            avail_blocks: self.avail().max(0) as u64,
             free_extents: self.alloc.free_extent_count(),
             objects: self.objs.len() as u64,
             journal_used: self.log.used(),

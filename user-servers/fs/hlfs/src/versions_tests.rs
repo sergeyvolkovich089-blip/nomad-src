@@ -125,9 +125,10 @@ fn a_drop_that_frees_nothing_needs_nothing() {
     let mut vol = volume();
     let mut now = alloc::vec![1u8; 9 * BLK];
     let oid = vol.create("/a", &now).unwrap();
-    vol.set_history(oid, Some(true)).unwrap();
     let mut states = Vec::new();
     for pages in [&[0usize][..], &[2, 4, 6]] {
+        // Закреплённые места не уступят, а без правила нет и доли.
+        vol.keep(oid).unwrap();
         states.push(now.clone());
         for &page in pages {
             now[page * BLK..(page + 1) * BLK].fill(2);
@@ -140,6 +141,7 @@ fn a_drop_that_frees_nothing_needs_nothing() {
     assert_eq!(full, Some(HlfsError::NoSpace));
     vol.commit().unwrap();
     assert!(vol.create("/one more", b"x").is_err());
+    assert!(vol.df().free_blocks < 12, "{:?}", vol.df());
     let HeadRef::Full(head) = vol.head_of(oid).unwrap() else { unreachable!() };
     assert_eq!((head.dead.len(), head.dead_root), (3, 0));
     let lba = vol.version_recs(oid).unwrap()[1].1.lba;

@@ -293,7 +293,8 @@ fn check_end<D: BlockDevice>(vol: &mut Volume<D>, oid: u64) -> HlfsResult<()> {
 /// Версии объекта (§4.6): головы, списки и сами файлы. Версия — это
 /// состояние после неё без записанного позже и с тем, чего оно лишилось;
 /// карта её головы обязана дать те же блоки. Возвращает страницы, которые
-/// держат только версии, и сколько у них всего блоков.
+/// держат только версии, сколько у них всего блоков и сколько из них
+/// закреплено.
 fn check_versions<D: BlockDevice>(
     vol: &mut Volume<D>,
     e: &ObjEntry,
@@ -301,10 +302,10 @@ fn check_versions<D: BlockDevice>(
     found: &Found,
     alloc_iv: &mut Vec<(u64, u64)>,
     rep: &mut FsckReport,
-) -> HlfsResult<(Vec<Extent>, u64)> {
+) -> HlfsResult<(Vec<Extent>, [u64; 2])> {
     let recs = vol.version_recs(e.oid)?;
     if recs.is_empty() && now.ver_last() == 0 {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), [0; 2]));
     }
     let mut kept = recs.len() as u64;
     let bad = |what: String| Err(HlfsError::Corrupt(what));
@@ -368,7 +369,12 @@ fn check_versions<D: BlockDevice>(
             }
         }
     }
-    Ok((held, kept))
+    // У файла без имени закреплённые версии уходят одна за другой.
+    let pinned = recs.iter().any(|(_, r)| r.flags & (VER_PINNED | VER_DYING) == VER_PINNED);
+    if now.ver_blocks != kept || now.pinned() != pinned && !gone {
+        return bad(format!("держат блоков: {kept}, а в голове — {}; закреплённые: {pinned}", now.ver_blocks));
+    }
+    Ok((held, [kept, if now.pinned() { kept } else { 0 }]))
 }
 
 /// Прогоны по порядку, соседние — одним.
@@ -413,7 +419,7 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
         Err(e) => rep.issue(format!("дерево истории: {e}")),
     }
     // Блоков, которые держит только история.
-    let mut kept = 0;
+    let mut kept = [0; 2];
 
     // Головы, HLD1, данные. Блок мини-голов и заголовок группы — на
     // нескольких владельцев: каждый такой считается один раз.
@@ -464,7 +470,7 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
                     match check_versions(vol, &e, &hr, &found, &mut alloc_iv, rep) {
                         Ok((held, blocks)) => {
                             extents.extend(held);
-                            kept += blocks;
+                            kept = [kept[0] + blocks[0], kept[1] + blocks[1]];
                         }
                         Err(err) => rep.issue(format!("версии объекта {oid}: {err}")),
                     }
@@ -571,11 +577,13 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
 /// Записи истории (§4.6): у каждого объекта есть либо имя, либо ровно одна
 /// запись о том, чьё он прошлое; у линии — ровно один документ; книга знает
 /// всё место, которое история занимает.
-fn check_history<D: BlockDevice>(vol: &mut Volume<D>, recs: &[(Key, Vec<u8>)], named: &[u64], mut kept: u64, rep: &mut FsckReport) {
+fn check_history<D: BlockDevice>(vol: &mut Volume<D>, recs: &[(Key, Vec<u8>)], named: &[u64], [mut kept, mut pinned]: [u64; 2], rep: &mut FsckReport) {
     // Объект → запись о нём; линия → её файлы.
     let mut nameless: BTreeMap<u64, Key> = BTreeMap::new();
     let mut lines: BTreeSet<u64> = BTreeSet::new();
+    let mut pinned_lines: BTreeSet<u64> = BTreeSet::new();
     for (key, value) in recs {
+        let mut held = false;
         let of = match key.kind {
             KV_VERSION | KV_RULE => {
                 if vol.obj_index(key.a).is_none() {
@@ -583,7 +591,10 @@ fn check_history<D: BlockDevice>(vol: &mut Volume<D>, recs: &[(Key, Vec<u8>)], n
                 }
                 continue;
             }
-            KV_GONE => GoneRec::parse(value).map(|r| (key.seq, r.kind, r.blocks)),
+            KV_GONE => GoneRec::parse(value).map(|r| {
+                held = r.held;
+                (key.seq, r.kind, r.blocks)
+            }),
             KV_LINE => {
                 lines.insert(key.a);
                 LineRec::parse(value).map(|r| (r.oid, KIND_FILE as u8, r.blocks))
@@ -601,6 +612,17 @@ fn check_history<D: BlockDevice>(vol: &mut Volume<D>, recs: &[(Key, Vec<u8>)], n
             }
             let oe = vol.entry_of(oid)?;
             let hr = vol.head_of(oid)?;
+            if key.kind == KV_LINE && hr.pinned() {
+                pinned += blocks;
+                pinned_lines.insert(key.a);
+            }
+            if key.kind == KV_GONE {
+                pinned += if held { blocks } else { 0 };
+                // Наоборот бывает: закреплённую версию удалили уже из корзины.
+                if hr.holds() && !held {
+                    return bad(format!("объект {oid} хранит закреплённое, а запись о нём не знает"));
+                }
+            }
             let now = vol.blocks_of(&oe)?;
             if (oe.kind, now) != (kind, blocks) {
                 return bad(format!("объект {oid} вида {}, блоков {now}, а в записи — {kind} и {blocks}", oe.kind));
@@ -627,6 +649,9 @@ fn check_history<D: BlockDevice>(vol: &mut Volume<D>, recs: &[(Key, Vec<u8>)], n
             if let Ok(hr) = vol.load_head(&e) {
                 if hr.line() != 0 {
                     *documents.entry(hr.line()).or_default() += 1;
+                    if pinned_lines.contains(&hr.line()) && !hr.holds() {
+                        rep.issue(format!("в линии {} есть закреплённое, а документ {} о нём не знает", hr.line(), e.oid));
+                    }
                 }
             }
         }
@@ -637,7 +662,7 @@ fn check_history<D: BlockDevice>(vol: &mut Volume<D>, recs: &[(Key, Vec<u8>)], n
     for line in lines.iter().filter(|line| !documents.contains_key(line)) {
         rep.issue(format!("у линии {line} нет документа"));
     }
-    if vol.ledger.kept != kept {
-        rep.issue(format!("история держит блоков: {kept}, а в книге — {}", vol.ledger.kept));
+    if (vol.ledger.kept, vol.ledger.pinned) != (kept, pinned) {
+        rep.issue(format!("история держит блоков: {kept}, закреплено {pinned}, а в книге — {} и {}", vol.ledger.kept, vol.ledger.pinned));
     }
 }

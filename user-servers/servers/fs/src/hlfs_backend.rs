@@ -402,7 +402,9 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
             // The device's block (hlfs BLK = 4096) is the frame page.
             block_size: fs::FS_PAGE_SIZE,
             blocks_total: df.vol_blocks,
-            blocks_free: df.free_blocks,
+            // What the files may still take: old history gives way to them,
+            // up to the share that is its own.
+            blocks_free: df.avail_blocks,
             nodes_total: df.objects,
             // Truth, not unaccounted: OIDs are never reused (§4.8),
             // nothing is ever free again.
@@ -461,6 +463,28 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
 
     fn losses(&self) -> u64 {
         self.vol.borrow().losses
+    }
+
+    fn tidy_due(&mut self, now_ms: Option<u64>) -> Option<u64> {
+        let mut vol = self.vol.borrow_mut();
+        vol.tidy_due().filter(|_| !self.read_only)?;
+        if let Some(now) = now_ms {
+            Self::set_time(&mut vol, now);
+        }
+        Some(vol.tidy_due()?.div_ceil(1_000_000))
+    }
+
+    fn tidy(&mut self) -> Result<(), FsError> {
+        let mut vol = self.vol.borrow_mut();
+        match vol.tidy() {
+            Err(HlfsError::Corrupt(_)) => vol.unkept += 1,
+            r => drop(r.map_err(Self::hlfs_err)?),
+        }
+        Ok(())
+    }
+
+    fn unkept(&self) -> u64 {
+        self.vol.borrow().unkept
     }
 
     fn unsynced(&self) -> Option<u64> {
@@ -742,6 +766,49 @@ mod tests {
         b.unmount().expect("unmount");
         assert_eq!(b.stat(readme).expect("alive").version, 2);
         assert!(b.validate(readme, generation));
+    }
+
+    /// The flusher's side of a volume that keeps history: how long it may
+    /// wait, by a clock that goes on while nobody asks for anything; what
+    /// `statvfs` calls free.
+    #[test]
+    fn history_grows_old_while_nobody_works() {
+        const HOUR: u64 = 3_600_000;
+        let mut b = backend();
+        let root = root_of(&b);
+        assert_eq!(b.tidy_due(Some(HOUR)), None, "no history: nothing to wait for");
+        let free = b.statvfs().unwrap().blocks_free;
+        b.vol.borrow_mut().set_history(root as u64, Some(true)).unwrap();
+        let share = free - b.statvfs().unwrap().blocks_free;
+        // A tenth of what is there for files: the journal is not.
+        assert!((VOL_BLOCKS / 12..VOL_BLOCKS / 10 + 2).contains(&share), "{share}");
+        let mut now = HOUR;
+        for i in 0..4 {
+            now += 1000;
+            let node = b.create(root, "note", Kind::File, "op", now).unwrap();
+            b.write(node, 0, &[i; 9000], now).unwrap();
+            b.remove(root, "note", now).unwrap();
+        }
+        let left = |b: &HlfsBackend<MemDevice>| b.vol.borrow_mut().trash(None).unwrap().len();
+        // What is in the trash gives way: for the files it is free.
+        assert!(b.statvfs().unwrap().blocks_free + share + 8 > free);
+        assert_eq!(b.tidy_due(Some(now)), Some(0), "nobody has looked since the mount");
+        b.tidy().unwrap();
+        assert_eq!((left(&b), b.tidy_due(Some(now))), (4, Some(24 * HOUR)));
+        // A month in which nothing happens but the server's looks.
+        for day in 1..=30 {
+            assert_eq!(b.tidy_due(Some(now + HOUR)), Some(23 * HOUR));
+            now += 24 * HOUR;
+            assert_eq!(b.tidy_due(Some(now)), Some(0));
+            b.tidy().unwrap();
+            assert_eq!(left(&b), if day < 30 { 4 } else { 0 }, "day {day}");
+        }
+        assert_eq!((b.tidy_due(Some(now)), b.unkept()), (None, 0));
+        assert!(b.unsynced().is_some(), "for the next fence");
+        // A volume that must not be written keeps what it has.
+        b.remove(root, "a.txt", now).ok();
+        b.read_only = true;
+        assert_eq!(b.tidy_due(Some(now)), None);
     }
 
     #[test]

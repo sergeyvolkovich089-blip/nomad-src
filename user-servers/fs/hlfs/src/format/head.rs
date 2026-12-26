@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 
 /// Список `dead` в голове.
 const HEAD_DEAD: core::ops::Range<usize> = 176..176 + DEAD_INLINE * EXT_LEN;
+const HEAD_VER_BLOCKS: usize = 248;
 
 #[derive(Debug, Clone)]
 pub struct Head {
@@ -48,6 +49,9 @@ pub struct Head {
     /// последние — здесь, остальные — в цепочке ([`crate::format::dead`]).
     pub dead: Vec<Dead>,
     pub dead_root: u64,
+    /// Блоков держат версии: их головы и всё, что в списках (0.6). Верно у
+    /// нынешнего состояния, а в головах самих версий — прежнее.
+    pub ver_blocks: u64,
     pub ident: [u8; 32],
     pub extents: Vec<Extent>,
     /// Экстенты кода до 14.12.2026 с коротким кластером в середине файла:
@@ -79,6 +83,7 @@ impl Head {
             ver_gen: 0,
             dead: Vec::new(),
             dead_root: 0,
+            ver_blocks: 0,
             ident: [0u8; 32],
             extents: Vec::new(),
             crooked: Vec::new(),
@@ -99,6 +104,16 @@ impl Head {
         h.resident[0] = 0;
         h.resident[1] = 0;
         h
+    }
+
+    /// У файла есть закреплённая версия.
+    pub fn pinned(&self) -> bool {
+        self.flags & HEAD_PINNED != 0
+    }
+
+    /// Документ хранит закреплённое: в этом файле или в одном из прежних.
+    pub fn holds(&self) -> bool {
+        self.flags & (HEAD_PINNED | HEAD_LINE_PINNED) != 0
     }
 
     pub fn is_dir(&self) -> bool {
@@ -133,6 +148,7 @@ impl Head {
         put_u32(buf, 148, self.ver_gen);
         put_u16(buf, 152, self.dead.len() as u16);
         self.dead.iter().zip(buf[HEAD_DEAD].chunks_exact_mut(EXT_LEN)).for_each(|(d, rec)| d.pack(rec));
+        put_u64(buf, HEAD_VER_BLOCKS, self.ver_blocks);
         buf[256..256 + RESIDENT_MAX].copy_from_slice(&self.resident);
         if self.flags & HEAD_RESIDENT == 0 {
             let area = &mut buf[HEAD_AREA..];
@@ -186,12 +202,12 @@ impl Head {
             return Err(HlfsError::Corrupt(alloc::format!("head @{at_lba}: versions")));
         }
         let dead = buf[HEAD_DEAD].chunks_exact(EXT_LEN).take(dead_n).map(Dead::parse).collect::<HlfsResult<Vec<_>>>()?;
-        check_zero(&buf[HEAD_DEAD.start + dead_n * EXT_LEN..HEAD_AREA], "head reserve")?;
+        check_zero(&buf[HEAD_DEAD.start + dead_n * EXT_LEN..HEAD_VER_BLOCKS], "head reserve")?;
 
         let flags = get_u32(buf, 20);
         let unknown = flags
             & !(HEAD_RESIDENT | HEAD_FRAGMENTED | HEAD_AUTOCOMMIT_CLOSE | HEAD_HOT
-                | HEAD_REMOTE_CHUNKS | HEAD_IDENT_DOMAIN);
+                | HEAD_REMOTE_CHUNKS | HEAD_IDENT_DOMAIN | HEAD_PINNED | HEAD_LINE_PINNED);
         if unknown != 0 {
             return Err(HlfsError::Corrupt(alloc::format!(
                 "head: unknown flags {unknown:#x}"
@@ -278,6 +294,7 @@ impl Head {
             ver_gen: get_u32(buf, 148),
             dead,
             dead_root,
+            ver_blocks: get_u64(buf, HEAD_VER_BLOCKS),
             ident,
             extents,
             crooked,

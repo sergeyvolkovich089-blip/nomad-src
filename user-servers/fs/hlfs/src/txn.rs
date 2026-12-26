@@ -30,15 +30,15 @@ use alloc::vec::Vec;
 pub(crate) struct Stage {
     pub(crate) blocks: BTreeMap<u64, Block>,
     taken: Vec<(u64, u64)>,
-    freed: Vec<(u64, u64)>,
+    pub(crate) freed: Vec<(u64, u64)>,
     /// Прежние записи таблицы в порядке правок.
     objects: Vec<(u64, Option<ObjEntry>)>,
     /// Прежние счётчики живых страниц групп, тоже по порядку.
     groups: Vec<(u64, Option<u64>)>,
     /// Прежние правила истории.
     pub(crate) rules: Vec<(u64, Option<bool>)>,
-    /// Прежнее место истории.
-    pub(crate) kept: Option<u64>,
+    /// Прежнее место истории и закреплённого в ней.
+    pub(crate) kept: Option<[u64; 2]>,
     /// Прежний `oid_next`.
     oid_next: Option<u64>,
     data: bool,
@@ -185,8 +185,9 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Выполнить операцию целиком или не выполнить вовсе. Не хватило
     /// места или кольца — всё, что ждёт, уходит в журнал, checkpoint отдаёт
-    /// удержанные блоки и кольцо, и операция пробует ещё раз. Отказ внутри
-    /// группы откатывает всю группу.
+    /// удержанные блоки и кольцо, и операция пробует ещё раз; потом место
+    /// отдаёт история ([`crate::aging`]). Отказ внутри группы откатывает всю
+    /// группу.
     pub(crate) fn mutate<T>(&mut self, mut op: impl FnMut(&mut Self) -> HlfsResult<T>) -> HlfsResult<T> {
         self.writable()?;
         // Место, обещанное файлу, который сейчас уходит на диск, — только ему.
@@ -197,12 +198,24 @@ impl<D: BlockDevice> Volume<D> {
         let alone = !self.grouped;
         let mut r = self.attempt(&mut op);
         let busy = !self.log_is_empty() || (!self.settling && !self.pending.is_empty());
-        if matches!(r, Err(HlfsError::NoSpace)) && alone && busy {
+        if matches!(r, Err(HlfsError::NoSpace)) && alone && busy && !self.share_short {
             if !self.settling {
                 self.settle_all()?;
             }
             self.checkpoint(SB_DIRTY)?;
             r = self.attempt(&mut op);
+        }
+        let mut round = 0;
+        while matches!(r, Err(HlfsError::NoSpace)) && self.may_evict() {
+            let found = self.evict(round)?;
+            (self.ring_short, self.share_short) = (false, false);
+            if !found {
+                break;
+            }
+            self.settle_all()?;
+            self.checkpoint(SB_DIRTY)?;
+            r = self.attempt(&mut op);
+            round += 1;
         }
         let out = r?;
         self.settle_log()?;
@@ -211,7 +224,7 @@ impl<D: BlockDevice> Volume<D> {
 
     fn attempt<T>(&mut self, op: &mut impl FnMut(&mut Self) -> HlfsResult<T>) -> HlfsResult<T> {
         let was_grouped = self.grouped;
-        self.ring_short = false;
+        (self.ring_short, self.share_short) = (false, false);
         if !was_grouped {
             self.alloc.begin();
         }
@@ -258,7 +271,7 @@ impl<D: BlockDevice> Volume<D> {
             };
         }
         if let Some(kept) = stage.kept {
-            self.ledger.kept = kept;
+            [self.ledger.kept, self.ledger.pinned] = kept;
         }
         if let Some(next) = stage.oid_next {
             self.sb.oid_next = next;
@@ -660,6 +673,11 @@ impl<D: BlockDevice> Volume<D> {
         let ring_low = self.log.used() > 0 && self.log.free() < GROUP_ROOM_BLOCKS.max(self.log.used());
         if ring_low || self.alloc.held_blocks() > self.alloc.free_blocks() {
             self.checkpoint(SB_DIRTY)?;
+        }
+        let mut round = 0;
+        while self.alloc.data_blocks() < GROUP_ROOM_BLOCKS && self.yielding() > 0 && self.evict(round)? {
+            self.checkpoint(SB_DIRTY)?;
+            round += 1;
         }
         self.index_undo.clear();
         self.alloc.begin();

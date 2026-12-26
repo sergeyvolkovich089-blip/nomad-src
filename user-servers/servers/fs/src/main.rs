@@ -495,7 +495,7 @@ mod workers {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use nomad::cap::{CapHandle, CapKind, Rights};
     use nomad::SysResult;
-    use srv_fs::lanes::{Done, Job, Lane, Lanes, Watched, look, round};
+    use srv_fs::lanes::{Done, Job, Lane, Lanes, News, Watched, look, round};
     use srv_fs::shared::BackendCell;
     use srv_fs::sync::{Lock, now_ms, relax};
 
@@ -555,6 +555,9 @@ mod workers {
                     let known = old.iter().position(|w| w.is(cell)).map(|i| old.swap_remove(i));
                     list.push(known.unwrap_or_else(|| Watched::new(cell.clone())));
                 }
+                drop(list);
+                // A new one may have old history to thin.
+                unsynced(lane, false);
             }
         }
 
@@ -632,8 +635,11 @@ mod workers {
                 &mut fences,
                 &mut || next(LANES + lane),
                 &mut |changed, done| finished(lane, changed, done),
-                &mut || look(&VOLUMES[lane], &now_ms, &mut |error| {
-                    let line = alloc::format!("fs: a volume does not take its writes ({})", error.status());
+                &mut || look(&VOLUMES[lane], &now_ms, &mut |news| {
+                    let line = match news {
+                        News::Refused(error) => alloc::format!("fs: a volume does not take its writes ({})", error.status()),
+                        News::Unkept(n) => alloc::format!("fs: the history of a volume is damaged: {n} earlier states of files were not kept"),
+                    };
                     nomad::log::log(line.as_bytes());
                 }),
             );

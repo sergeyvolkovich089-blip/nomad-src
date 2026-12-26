@@ -83,8 +83,12 @@ struct Bench {
 
 impl Bench {
     fn new() -> Self {
-        let mut dev = MemDevice::new(BLOCKS);
-        let opts = MkfsOpts { vol_blocks: BLOCKS, journal_len_blocks: 0, ag_size_blocks: 0, cluster_cap: 0, uuid: [7; 16], time_ns: 1, embed: vec![] };
+        Self::of(BLOCKS)
+    }
+
+    fn of(blocks: u64) -> Self {
+        let mut dev = MemDevice::new(blocks);
+        let opts = MkfsOpts { vol_blocks: blocks, journal_len_blocks: 0, ag_size_blocks: 0, cluster_cap: 0, uuid: [7; 16], time_ns: 1, embed: vec![] };
         mkfs(&mut dev, &opts).unwrap();
         let vol = Volume::mount(Meter { inner: dev, journal: 0..0, cost: Cost::default() }).unwrap();
         let mut b = Self { vol, clock: 1_000_000_000 };
@@ -281,6 +285,62 @@ fn an_operation_costs_what_it_changes() {
         let rep = fsck_level2(b.vol.into_device().inner);
         assert!(rep.healthy(), "{}", rep.summary());
     }
+}
+
+/// What the history of a whole volume costs, with room for it and without:
+/// then every operation makes an old state go, and pays its share of that.
+#[test]
+fn history_gives_way_cheaply() {
+    println!("{:<36} {:>9} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9}", "per operation", "blocks", "ring", "home", "data", "calls", "barrier", "us");
+    let mut b = Bench::of(1 << 15);
+    b.tick();
+    b.vol.set_history(OID_ROOT, Some(true)).unwrap();
+    let doc = b.file("doc", &[1; 6000]);
+    let big = b.file("big", &vec![5u8; 16 << 20]);
+    let mut x = 88172645463325252u64;
+    for (state, extra) in [("room", 0.0), ("full", 1.5)] {
+        println!("-- {state}: {:?}", b.vol.df());
+        let n = 1000u64;
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            b.vol.truncate(doc, 0).unwrap();
+            b.vol.write(doc, 0, &[i as u8; 6000]).unwrap();
+            b.close(doc);
+        });
+        row("save 6000 bytes in place", r, 5.7 + extra, 0.1 + extra / 10.0);
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            let oid = b.vol.create_in(OID_ROOT, b"text.new", KIND_FILE, &[]).unwrap();
+            b.vol.write(oid, 0, &[i as u8; 6000]).unwrap();
+            b.close(oid);
+            b.vol.rename_in(OID_ROOT, b"text.new", OID_ROOT, b"text").unwrap();
+        });
+        row("save beside, rename over", r, 6.0 + extra, 0.1 + extra / 10.0);
+        let r = b.measure(n, |b| for i in 0..n {
+            b.file("short", &[i as u8; 6000]);
+            b.vol.remove_in(OID_ROOT, b"short").unwrap();
+        });
+        row("create 6000 bytes, remove", r, 6.0 + extra, 0.1 + extra / 10.0);
+        b.close(big);
+        let r = b.measure(n, |b| for i in 0..n {
+            b.tick();
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            b.vol.write(big, x % (4 << 10) * 4096, &[i as u8; 4096]).unwrap();
+        });
+        row("4 KiB at random in a 16 MiB file", r, 4.0 + extra, 0.1 + extra / 10.0);
+        // Till the oldest states of just such saves have to go.
+        let mut saves = 0;
+        while b.vol.versions(doc).unwrap().first().is_some_and(|v| v.no == 1) {
+            b.tick();
+            b.vol.write(doc, 0, &[saves as u8; 6000]).unwrap();
+            b.close(doc);
+            saves += 1;
+        }
+        println!("    {saves} more saves filled it");
+    }
+    assert_eq!((b.vol.unordered, b.vol.unkept), (0, 0));
+    let rep = fsck_level2(b.vol.into_device().inner);
+    assert!(rep.healthy(), "{}", rep.summary());
 }
 
 /// A 32 MiB file whose every page is rewritten twice at random: what a write

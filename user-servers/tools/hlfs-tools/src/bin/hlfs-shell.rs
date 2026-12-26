@@ -218,6 +218,21 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
             }
             rm(vol, parts[1])
         }
+        "trash" => trash(vol, parts.get(1).copied()),
+        "restore" | "purge" => {
+            let Some(oid) = parts.get(1).and_then(|s| s.parse::<u64>().ok()) else {
+                eprintln!("{} <oid из trash>", parts[0]);
+                return false;
+            };
+            from_trash(vol, oid, parts[0] == "purge", parts.get(2).copied())
+        }
+        "tidy" => {
+            vol.set_time(now_ns());
+            match vol.tidy_whole() {
+                Ok(()) => synced(vol),
+                Err(e) => fail(e),
+            }
+        }
         "mkdir" => {
             if parts.len() < 2 {
                 eprintln!("mkdir <path>");
@@ -240,7 +255,8 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
             println!("          create <path> <text|@file> | append <path> <text|@file> |");
             println!("          write <path> <off> <text|@file> | trunc <path> <size> |");
             println!("          mkdir <path> | rm <path> | history <path> on|off|inherit | versions <path> |");
-            println!("          keep <path> | drop <path> <версия> | commit | quit");
+            println!("          keep <path> | drop <path> <версия> | trash [каталог] | restore <oid> [path] |");
+            println!("          purge <oid> | tidy | commit | quit");
             true
         }
         other => {
@@ -479,11 +495,48 @@ fn write_at(vol: &mut Volume<FileDevice>, path: &str, off: u64, arg: &str) -> bo
 
 fn rm(vol: &mut Volume<FileDevice>, path: &str) -> bool {
     vol.set_time(now_ns());
+    let target = vol.resolve_path(path);
     match vol.remove(path) {
         Ok(()) => {
-            println!("удалён {path} (блоки освобождены той же транзакцией)");
+            let oid = target.map_or(0, |oe| oe.oid);
+            match vol.index.is_gone(oid) {
+                true => println!("удалён {path}: в корзине, oid={oid}"),
+                false => println!("удалён {path}, место свободно"),
+            }
             true
         }
+        Err(e) => fail(e),
+    }
+}
+
+fn trash(vol: &mut Volume<FileDevice>, dir: Option<&str>) -> bool {
+    let list = dir.map(|dir| vol.resolve_path(dir).map(|oe| oe.oid)).transpose().and_then(|dir| vol.trash(dir));
+    let list = match list {
+        Ok(list) => list,
+        Err(e) => return fail(e),
+    };
+    println!("в корзине: {}", list.len());
+    for g in &list {
+        let kind = if g.kind == 1 { "file" } else { "dir " };
+        println!("  {kind}  {:<24} oid={:<6} из каталога {:<6} удалён {} (нс от 1601)", String::from_utf8_lossy(&g.name), g.oid, g.dir, g.time);
+    }
+    true
+}
+
+fn from_trash(vol: &mut Volume<FileDevice>, oid: u64, forever: bool, to: Option<&str>) -> bool {
+    vol.set_time(now_ns());
+    let r = vol.trash(None).and_then(|list| {
+        let gone = list.into_iter().find(|g| g.oid == oid).ok_or(hlfs::err::HlfsError::Noent)?;
+        if forever {
+            return vol.purge(gone.dir, oid);
+        }
+        let Some(path) = to else { return vol.restore(gone.dir, oid, None) };
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = vol.resolve_path(if dir.is_empty() { "/" } else { dir })?.oid;
+        vol.restore(gone.dir, oid, Some((dir, name.as_bytes())))
+    });
+    match r {
+        Ok(()) => true,
         Err(e) => fail(e),
     }
 }
@@ -522,6 +575,7 @@ fn df(vol: &mut Volume<FileDevice>) -> bool {
         d.free_blocks as f64 / d.vol_blocks as f64 * 100.0,
         d.free_extents
     );
+    println!("можно записать: {} блоков (история уступает место, но не всю свою долю)", d.avail_blocks);
     println!(
         "журнал: занято {} / свободно {} блоков",
         d.journal_used, d.journal_free

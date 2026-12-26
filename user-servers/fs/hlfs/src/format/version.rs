@@ -55,21 +55,28 @@ pub struct GoneRec {
     /// Блоков у содержимого ([`crate::volume::Volume::blocks_of`]).
     pub blocks: u64,
     pub kind: u8,
+    /// Среди прежних состояний есть закреплённое ([`Head::holds`]): объект ждёт
+    /// своего срока, а место не отдаёт.
+    ///
+    /// [`Head::holds`]: super::head::Head::holds
+    pub held: bool,
     pub name: Vec<u8>,
 }
 
 impl GoneRec {
     pub fn pack(&self) -> Vec<u8> {
-        words([self.time, self.age, self.blocks]).chain([self.kind]).chain(self.name.iter().copied()).collect()
+        words([self.time, self.age, self.blocks]).chain([self.kind, self.held.into()]).chain(self.name.iter().copied()).collect()
     }
 
     pub fn parse(buf: &[u8]) -> HlfsResult<GoneRec> {
-        match buf.split_at_checked(25) {
-            Some((head, name)) if (KIND_FILE..=KIND_DIR).contains(&head[24].into()) && (1..=MAX_NAME).contains(&name.len()) => {
-                Ok(GoneRec { time: get_u64(head, 0), age: get_u64(head, 8), blocks: get_u64(head, 16), kind: head[24], name: name.to_vec() })
-            }
-            _ => Err(HlfsError::Corrupt("запись корзины".into())),
+        let no = || HlfsError::Corrupt("запись корзины".into());
+        let (head, name) = buf.split_at_checked(26).ok_or_else(no)?;
+        let (kind, held) = (head[24], head[25]);
+        if !(KIND_FILE..=KIND_DIR).contains(&kind.into()) || held > 1 || !(1..=MAX_NAME).contains(&name.len()) {
+            return Err(no());
         }
+        let at = |i: usize| get_u64(head, i * 8);
+        Ok(GoneRec { time: at(0), age: at(1), blocks: at(2), kind, held: held == 1, name: name.to_vec() })
     }
 }
 
@@ -111,13 +118,15 @@ mod tests {
         odd[44] |= 1 << 7;
         assert!(VersionRec::parse(&odd).is_err());
 
-        let rec = GoneRec { time: 1, age: 2, blocks: 3, kind: KIND_DIR as u8, name: "звіт".into() };
+        let rec = GoneRec { time: 1, age: 2, blocks: 3, kind: KIND_DIR as u8, held: true, name: "звіт".into() };
         let buf = rec.pack();
         assert_eq!(GoneRec::parse(&buf).unwrap(), rec);
-        assert!(GoneRec::parse(&buf[..25]).is_err() && GoneRec::parse(&buf[..20]).is_err());
-        let mut odd = buf;
-        odd[24] = KIND_DYING as u8;
-        assert!(GoneRec::parse(&odd).is_err());
+        assert!(GoneRec::parse(&buf[..26]).is_err() && GoneRec::parse(&buf[..20]).is_err());
+        for (at, byte) in [(24, KIND_DYING as u8), (25, 2)] {
+            let mut odd = buf.clone();
+            odd[at] = byte;
+            assert!(GoneRec::parse(&odd).is_err());
+        }
 
         let rec = LineRec { oid: 1, time: 2, age: 3, blocks: 4 };
         assert_eq!(LineRec::parse(&rec.pack()).unwrap(), rec);

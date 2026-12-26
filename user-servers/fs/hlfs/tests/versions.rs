@@ -4,13 +4,16 @@
 //! or when the last version is an hour old. After every cut the volume shows
 //! some state the program has seen, not older than its last barrier: the
 //! files, all their versions and when each was superseded. `fsck` compares
-//! every version's own map with what the lists of the later states say.
+//! every version's own map with what the lists of the later states say. Now
+//! and then days pass and the history is thinned: the model does it by the
+//! rule, state by state.
 //!
 //! `HLFS_VER_SEEDS`, `HLFS_VER_CUTS`, `HLFS_VER_FIRST` — how long to look.
 
 mod common;
 
 use common::{cut, Media, Recorder, Rng};
+use hlfs::aging::KEEP_DAYS;
 use hlfs::block::BlockDevice;
 use hlfs::consts::*;
 use hlfs::err::{HlfsError, HlfsResult};
@@ -19,7 +22,7 @@ use hlfs::fsck::fsck_level2;
 use hlfs::mkfs::{mkfs, MkfsOpts};
 use hlfs::versions::VERSION_EVERY_NS;
 use hlfs::volume::Volume;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const NAMES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
@@ -52,6 +55,58 @@ struct Hidden {
     /// each and its own `base`.
     line: Vec<(u32, u32)>,
     in_line: bool,
+    /// The volume's age when each state was superseded, and when the file
+    /// was deleted; the states kept on request.
+    ages: BTreeMap<u32, u64>,
+    gone: u64,
+    pins: BTreeSet<u32>,
+}
+
+const HOUR: u64 = 3600 * 1_000_000_000;
+const DAY: u64 = 24 * HOUR;
+
+impl Hidden {
+    /// The states that thinning takes from the document at the age `now`.
+    fn thinned(&self, now: u64) -> BTreeSet<u32> {
+        let old = |no: u32, next: Option<u32>| {
+            let (age, next) = (self.ages[&no], next.map(|no| self.ages[&no]));
+            match now - age {
+                d if d < HOUR => false,
+                d if d < DAY => next.is_some_and(|n| n / HOUR == age / HOUR),
+                d if d < KEEP_DAYS * DAY => next.is_some_and(|n| n / DAY == age / DAY),
+                _ => true,
+            }
+        };
+        let mut out = BTreeSet::new();
+        let states: Vec<u32> = self.ages.keys().copied().collect();
+        // Versions first: an earlier file waits for its own ones.
+        for (i, &no) in states.iter().enumerate() {
+            let whole = self.line.iter().any(|l| l.0 == no);
+            // What follows the last state before the present file is not
+            // looked for.
+            let next = states.get(i + 1).copied().filter(|&next| !(whole && next > self.base));
+            if !whole && !self.pins.contains(&no) && old(no, next) {
+                out.insert(no);
+            }
+        }
+        for &(no, base) in &self.line {
+            // The next file was changed before it was put over this one: its
+            // first version may be older than this state, itself it is not.
+            let first = states.iter().copied().find(|&next| next > no).filter(|&next| next <= self.base);
+            let file = self.line.iter().map(|l| l.0).find(|&next| next > no);
+            if (old(no, first) || old(no, file)) && states.iter().all(|n| *n <= base || *n >= no || out.contains(n)) {
+                out.insert(no);
+            }
+        }
+        out
+    }
+
+    fn forget(&mut self, no: u32) {
+        self.changed |= no > self.base && Some(&no) == self.ages.keys().last();
+        self.ages.remove(&no);
+        self.pins.remove(&no);
+        self.line.retain(|state| state.0 != no);
+    }
 }
 
 struct Run {
@@ -64,10 +119,13 @@ struct Run {
     synced: Vec<(usize, usize)>,
     rng: Rng,
     clock: u64,
+    ticked: u64,
+    age: u64,
     log: Vec<String>,
     /// Kept by themselves, dropped, changes that were not kept, files that
-    /// went on with a document, deleted ones kept and brought back.
-    seen: [u64; 6],
+    /// went on with a document, deleted ones kept and brought back, states
+    /// and deleted files that grew old.
+    seen: [u64; 8],
 }
 
 fn volume(blocks: u64, journal: u64) -> Media {
@@ -98,13 +156,32 @@ fn mounted(media: Media, seed: u64) -> Volume<Recorder> {
     vol
 }
 
+/// How the log calls a thinning: each state goes on its own.
+const OLDER: &str = "older by ";
+
+/// `t` has everything `after` has and nothing `before` had not.
+fn between(before: &Tree, t: &Tree, after: &Tree) -> bool {
+    let file = |b: &File, t: &File, a: &File| {
+        b.bytes == t.bytes && a.bytes == t.bytes && t.old.iter().all(|s| b.old.get(s.0) == Some(s.1)) && a.old.iter().all(|s| t.old.get(s.0) == Some(s.1))
+    };
+    t.files.keys().eq(before.files.keys())
+        && t.files.iter().all(|(name, f)| file(&before.files[name], f, &after.files[name]))
+        && after.trash.keys().all(|oid| t.trash.contains_key(oid))
+        && t.trash.iter().all(|(oid, (_, f))| {
+            before.trash.get(oid).is_some_and(|(_, was)| {
+                let bare = File { bytes: was.bytes.clone(), old: BTreeMap::new() };
+                file(was, f, after.trash.get(oid).map_or(&bare, |a| &a.1))
+            })
+        })
+}
+
 impl Run {
     fn new(seed: u64) -> (Run, Media) {
         let base = volume(6144, [64, 128, 512][seed as usize % 3]);
         let vol = mounted(base.clone(), seed);
         let mut run = Run {
             vol, tree: Tree::default(), hidden: BTreeMap::new(), root: None, marks: Vec::new(), synced: vec![(0, 0)],
-            rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), clock: 1, log: Vec::new(), seen: [0; 6],
+            rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), clock: 1, ticked: 0, age: 0, log: Vec::new(), seen: [0; 8],
         };
         run.mark("start".into());
         (run, base)
@@ -150,6 +227,7 @@ impl Run {
         if keep {
             h.count += 1;
             file.old.insert(h.base + h.count, (self.clock, file.bytes.clone()));
+            h.ages.insert(h.base + h.count, self.age);
             self.seen[0] += 1;
         }
         h.session = Some((h.count, self.clock));
@@ -162,6 +240,7 @@ impl Run {
         let kept = self.kept(oid);
         if kept {
             self.tree.trash.insert(oid, (name.into(), file));
+            self.hidden.get_mut(&oid).unwrap().gone = self.age;
             self.seen[4] += 1;
         }
         kept
@@ -180,6 +259,9 @@ impl Run {
                 let h = self.hidden.get_mut(&oid).unwrap();
                 h.line = o.line.iter().copied().chain([(no, o.base)]).collect();
                 (h.in_line, h.base, h.rule) = (true, no, h.rule.or(o.rule));
+                let ages = core::mem::take(&mut h.ages).into_iter().map(|(n, age)| (no + n, age));
+                h.ages = o.ages.into_iter().chain([(no, self.age)]).chain(ages).collect();
+                h.pins = o.pins.into_iter().chain(h.pins.iter().map(|n| no + n)).collect();
                 let since = core::mem::replace(&mut file.old, was.old);
                 file.old.insert(no, (self.clock, was.bytes));
                 file.old.extend(since.into_iter().map(|(n, state)| (no + n, state)));
@@ -270,8 +352,7 @@ impl Run {
                     assert!(matches!(self.vol.drop_version(oid, no), Err(HlfsError::Inval(_))), "drop {name};{no}");
                     return Ok(format!("not yet {name};{no}"));
                 }
-                h.line.retain(|state| state.0 != no);
-                h.changed |= no > h.base && no == *old.last().unwrap();
+                h.forget(no);
                 self.vol.drop_version(oid, no)?;
                 self.tree.files.get_mut(&name).unwrap().old.remove(&no);
                 self.seen[1] += 1;
@@ -283,9 +364,11 @@ impl Run {
                 if new {
                     h.count += 1;
                     file.old.insert(h.base + h.count, (self.clock, file.bytes.clone()));
+                    h.ages.insert(h.base + h.count, self.age);
                     h.changed = false;
                 }
                 let want = *file.old.keys().last().unwrap();
+                h.pins.insert(want);
                 assert_eq!(self.vol.keep(oid)?, want, "keep {name}");
                 format!("keep {name}")
             }
@@ -340,14 +423,51 @@ impl Run {
         })
     }
 
+    fn tick(&mut self) {
+        self.age += (self.clock - self.ticked).min(DAY);
+        self.ticked = self.clock;
+        self.vol.set_time(self.clock);
+    }
+
+    /// Days pass, and the history is thinned.
+    fn grow_old(&mut self) -> HlfsResult<String> {
+        let days = [0, 0, 0, 1, 1, 2, 12, 31][self.rng.below(8) as usize];
+        for _ in 0..days {
+            // A clock that is set forward by months is a day at most.
+            self.clock += if self.rng.one_in(3) { 90 * DAY } else { DAY };
+            self.tick();
+        }
+        // An earlier file goes in the pass after its versions.
+        (0..3).try_for_each(|_| self.vol.tidy_whole())?;
+        let (mut states, was) = (0, self.tree.trash.len());
+        let hidden = &mut self.hidden;
+        self.tree.trash.retain(|oid, _| self.age - hidden[oid].gone < KEEP_DAYS * DAY);
+        let named = self.tree.files.iter_mut().map(|(name, file)| (self.vol.resolve_path(&format!("/{name}")).unwrap().oid, file));
+        let trash = self.tree.trash.iter_mut().map(|(&oid, (_, file))| (oid, file));
+        for (oid, file) in named.collect::<Vec<_>>().into_iter().chain(trash) {
+            let h = hidden.get_mut(&oid).unwrap();
+            let gone = h.thinned(self.age);
+            states += gone.len();
+            for no in gone.into_iter().rev() {
+                h.forget(no);
+                file.old.remove(&no);
+            }
+        }
+        let gone = was - self.tree.trash.len();
+        self.seen[6] += states as u64;
+        self.seen[7] += gone as u64;
+        Ok(format!("{OLDER}{days} days: {states} states, {gone} files"))
+    }
+
     fn step(&mut self) -> HlfsResult<()> {
         // Now and then more than an hour.
         self.clock += match self.rng.below(12) {
             0 => VERSION_EVERY_NS,
             _ => self.rng.below(900) * 1_000_000,
         };
-        self.vol.set_time(self.clock);
-        let what = match self.rng.below(13) {
+        self.tick();
+        let what = match self.rng.below(14) {
+            13 => self.grow_old()?,
             n @ (0 | 12) => {
                 let before = (self.tree.clone(), self.hidden.clone());
                 self.vol.group_begin()?;
@@ -505,7 +625,8 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> [u64; 
     let oldest = run.synced.iter().rev().find(|(pos, _)| *pos <= answered).unwrap().1;
     let newest = run.marks.iter().position(|m| m.0 >= at).unwrap_or(run.marks.len() - 1);
     let newest = (newest..run.marks.len()).take_while(|&i| run.marks[i].0 <= run.marks[newest].0).last().unwrap();
-    if !run.marks[oldest..=newest].iter().any(|m| m.1 == got) {
+    let thinning = |i: usize| i > oldest && run.log[i].starts_with(OLDER) && between(&run.marks[i - 1].1, &got, &run.marks[i].1);
+    if !(oldest..=newest).any(|i| run.marks[i].1 == got || thinning(i)) {
         let seen: Vec<_> = (oldest..=newest).map(|i| format!("{i} [{}]: {}", run.log[i], short(&run.marks[i].1))).collect();
         panic!("{when}: no state in {oldest}..={newest}\n got {}\n {}", short(&got), seen.join("\n "));
     }
@@ -551,6 +672,8 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> [u64; 
     assert!(tree == want, "{when}: after\n got {}\n want {}", short(&tree), short(&want));
     let left = sound(&vol.dev.media, &format!("{when}, after a write"));
     assert!(left == 0 || !clean, "{when}: blocks nobody frees");
+    vol.tidy_whole().and_then(|()| vol.commit()).unwrap_or_else(|e| panic!("{when}: thinning: {e}"));
+    assert_eq!(sound(&vol.dev.media, &format!("{when}, thinned")), 0, "{when}");
     [dying, logged]
 }
 
@@ -571,8 +694,8 @@ fn seeds(default: u64, each: impl Fn(u64) + Sync) {
 
 #[test]
 fn every_version_reads_back_after_a_cut() {
-    let counts = [(); 8].map(|_| AtomicU64::new(0));
-    let [kept, dropped, same, joined, gone, back, dying, logged] = &counts;
+    let counts = [(); 10].map(|_| AtomicU64::new(0));
+    let [kept, dropped, same, joined, gone, back, thinned, buried, dying, logged] = &counts;
     seeds(24, |seed| {
         let (mut run, base) = Run::new(seed);
         run.vol.set_tended(seed % 2 == 0);
@@ -586,7 +709,7 @@ fn every_version_reads_back_after_a_cut() {
             }
         }
         assert_eq!((run.vol.unordered, run.vol.unkept), (0, 0), "seed {seed}");
-        for (count, seen) in [kept, dropped, same, joined, gone, back].into_iter().zip(run.seen) {
+        for (count, seen) in [kept, dropped, same, joined, gone, back, thinned, buried].into_iter().zip(run.seen) {
             count.fetch_add(seen, Relaxed);
         }
         let mut rng = Rng(seed + 77);
@@ -599,7 +722,8 @@ fn every_version_reads_back_after_a_cut() {
     });
     let seen = counts.map(AtomicU64::into_inner);
     println!("kept {}, dropped {}, changed again {}, saved over {}, deleted {}, restored {}", seen[0], seen[1], seen[2], seen[3], seen[4], seen[5]);
-    println!("cuts: in the middle of a deletion {}, with bytes in the log {}", seen[6], seen[7]);
+    println!("grown old: states {}, deleted files {}", seen[6], seen[7]);
+    println!("cuts: in the middle of a deletion {}, with bytes in the log {}", seen[8], seen[9]);
     assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
 }
 
@@ -633,7 +757,7 @@ fn a_long_history_goes_in_steps() {
         lay(&mut vol);
         let mut run = Run {
             vol, tree: Tree { files: BTreeMap::from([("a".into(), file)]), ..Default::default() }, hidden: BTreeMap::new(), root: None, marks: Vec::new(), synced: vec![(0, 0)],
-            rng: Rng(seed), clock: 1, log: Vec::new(), seen: [0; 6],
+            rng: Rng(seed), clock: 1, ticked: 0, age: 0, log: Vec::new(), seen: [0; 8],
         };
         run.mark("start".into());
         for no in [2 + seed as u32 % 3, 5, 1] {

@@ -309,7 +309,7 @@ mod tests {
                 let data = alloc::vec![i as u8; 1 + i as usize * 37 % 5000];
                 want.push(Record::Bytes { oid: i, off: i * 11, time: i + 5, writes: i as u32, data });
             }
-            want.push(Record::Ledger(Ledger { age: 1, wall: 2, kept: 3 }));
+            want.push(Record::Ledger(Ledger { age: 1, wall: 2, kept: 3, pinned: 4 }));
             want.extend([Record::Image(40), Record::Image(41)]);
             let mut stream = Vec::new();
             want.iter().for_each(|r| r.pack(&mut stream));

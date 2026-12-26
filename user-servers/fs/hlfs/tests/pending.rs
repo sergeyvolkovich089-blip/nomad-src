@@ -319,11 +319,13 @@ fn whole(v: &mut Volume<MemDevice>, oid: u64) -> Vec<u8> {
     v.read_to_vec(oid, 0, size).unwrap()
 }
 
-/// Файл: байты и прежние состояния документа по номерам.
+/// Файл: байты и прежние состояния документа по номерам, с временем, когда
+/// каждое кончилось. У удалённого — ещё и когда удалили.
 struct Doc {
     oid: u64,
     bytes: Vec<u8>,
-    old: std::collections::BTreeMap<u32, Vec<u8>>,
+    old: std::collections::BTreeMap<u32, (u64, Vec<u8>)>,
+    gone: u64,
 }
 
 impl Doc {
@@ -331,12 +333,44 @@ impl Doc {
         let oid = self.oid;
         assert!(whole(v, oid) == self.bytes, "{when}: other bytes in {oid}");
         assert!(v.versions(oid).unwrap().iter().map(|v| v.no).eq(self.old.keys().copied()), "{when}: versions of {oid}");
-        for (&no, bytes) in &self.old {
+        for (&no, (_, bytes)) in &self.old {
             let mut got = vec![0; v.stat_version(oid, no).unwrap().size as usize];
             v.read_version(oid, no, 0, &mut got).unwrap();
             assert!(got == *bytes, "{when}: version {no} of {oid}");
         }
     }
+}
+
+/// Прежние состояния, которые том отдал сам, когда понадобилось место: старее
+/// любого оставшегося. Удалённый файл уходит последним из своих состояний.
+fn give_way(v: &mut Volume<MemDevice>, files: &mut [Option<Doc>], trash: &mut Vec<Doc>, when: &str) -> u64 {
+    let (mut went, mut last, mut oldest) = (0, 0, u64::MAX);
+    let binned = v.trash(None).unwrap();
+    trash.retain(|doc| {
+        let left = binned.iter().any(|g| g.oid == doc.oid);
+        if left {
+            oldest = oldest.min(doc.gone);
+        } else {
+            went += 1 + doc.old.len() as u64;
+            last = last.max(doc.gone);
+        }
+        left
+    });
+    for doc in files.iter_mut().flatten().chain(trash) {
+        let left: Vec<u32> = v.versions(doc.oid).unwrap().iter().map(|v| v.no).collect();
+        doc.old.retain(|no, (time, _)| {
+            let left = left.contains(no);
+            if left {
+                oldest = oldest.min(*time);
+            } else {
+                went += 1;
+                last = last.max(*time);
+            }
+            left
+        });
+    }
+    assert!(last <= oldest, "{when}: a state of {last} went before one of {oldest}");
+    went
 }
 
 /// `versioned`: прежние состояния файлов и удалённые файлы остаются, пока на
@@ -367,11 +401,15 @@ fn model(seed: u64, versioned: bool) {
     }
     let mut files: Vec<Option<Doc>> = (0..6).map(|_| None).collect();
     let mut trash: Vec<Doc> = Vec::new();
-    let (mut kept, mut joined, mut binned) = (0, 0, 0);
+    let (mut kept, mut joined, mut binned, mut evicted) = (0, 0, 0, 0);
     let (mut full, mut clock) = (0, 1);
     for step in 0..3000u64 {
-        clock += rng.below(40) * 1_000_000;
+        // Состояния одного мгновения — тоже по порядку.
+        clock += if versioned && rng.one_in(2) { 0 } else { rng.below(40) * 1_000_000 };
         v.set_time(clock);
+        if versioned {
+            evicted += give_way(&mut v, &mut files, &mut trash, &format!("seed {seed}, {step}"));
+        }
         let i = rng.below(files.len() as u64) as usize;
         if files[i].is_none() && !trash.is_empty() && rng.one_in(3) {
             let doc = trash.swap_remove(rng.below(trash.len() as u64) as usize);
@@ -384,7 +422,7 @@ fn model(seed: u64, versioned: bool) {
         let Some(Doc { oid, bytes, .. }) = &mut files[i] else {
             match v.create(&format!("/{i}"), &vec![i as u8; rng.below(6000) as usize]) {
                 Ok(oid) => {
-                    files[i] = Some(Doc { oid, bytes: whole(&mut v, oid), old: Default::default() });
+                    files[i] = Some(Doc { oid, bytes: whole(&mut v, oid), old: Default::default(), gone: 0 });
                     // Не нашлось места на историю — файл без версий.
                     let on = if versioned { v.set_history(oid, Some(true)) } else { Ok(()) };
                     assert!(matches!(on, Ok(()) | Err(HlfsError::NoSpace)), "seed {seed}, {step}: {on:?}");
@@ -447,25 +485,26 @@ fn model(seed: u64, versioned: bool) {
                 let doc = files[i].take().unwrap();
                 if v.trash(Some(1)).is_ok_and(|gone| gone.iter().any(|g| g.oid == oid)) {
                     binned += 1;
-                    trash.push(doc);
+                    trash.push(Doc { gone: clock, ..doc });
                 }
             }
             87..=88 => {
                 let to = rng.below(files.len() as u64) as usize;
                 let next = files[to].as_ref().map(|over| v.stat(over.oid).unwrap().ver_cur + 1);
+                let own = v.stat(oid).unwrap().ver_cur;
                 match v.rename_in(1, i.to_string().as_bytes(), 1, to.to_string().as_bytes()) {
                     Ok(_) if to != i => {
                         let mut doc = files[i].take().unwrap();
                         // Старый продолжен, лежит в корзине или его нет.
                         if let (Some(over), Some(no)) = (files[to].take(), next) {
-                            if v.versions(oid).unwrap().len() > doc.old.len() {
+                            if v.stat(oid).unwrap().ver_cur > own {
                                 joined += 1;
                                 let since = std::mem::replace(&mut doc.old, over.old);
-                                doc.old.insert(no, over.bytes);
-                                doc.old.extend(since.into_iter().map(|(n, bytes)| (no + n, bytes)));
+                                doc.old.insert(no, (clock, over.bytes));
+                                doc.old.extend(since.into_iter().map(|(n, state)| (no + n, state)));
                             } else if v.trash(Some(1)).is_ok_and(|gone| gone.iter().any(|g| g.oid == over.oid)) {
                                 binned += 1;
-                                trash.push(over);
+                                trash.push(Doc { gone: clock, ..over });
                             }
                         }
                         files[to] = Some(doc);
@@ -488,9 +527,10 @@ fn model(seed: u64, versioned: bool) {
         }
         let Some((last, before)) = before else { continue };
         if let Some(new) = v.versions(oid).unwrap().last().filter(|v| v.no > last) {
-            files[i].as_mut().unwrap().old.insert(new.no, before);
+            files[i].as_mut().unwrap().old.insert(new.no, (new.time, before));
             kept += 1;
         }
+        evicted += give_way(&mut v, &mut files, &mut trash, &format!("seed {seed}, {step}"));
         if rng.one_in(3) {
             v.release(oid);
         }
@@ -522,7 +562,7 @@ fn model(seed: u64, versioned: bool) {
     same(&mut v, "after a mount");
     let rep = fsck_level2(v.into_device());
     assert!(rep.healthy(), "seed {seed}: {}", rep.summary());
-    println!("seed {seed}: {blocks} blocks, no room {full} times, unordered {unordered}, kept {kept}, joined {joined}, in the trash {binned}");
+    println!("seed {seed}: {blocks} blocks, no room {full} times, unordered {unordered}, kept {kept}, joined {joined}, in the trash {binned}, evicted {evicted}");
     assert!(!versioned || kept > 0 && joined + binned > 0);
     assert_eq!(unordered, 0, "seed {seed}: committed before what waited");
 }

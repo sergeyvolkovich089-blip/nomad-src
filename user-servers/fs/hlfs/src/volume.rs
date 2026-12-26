@@ -12,6 +12,7 @@ use crate::format::dir::{visit_resident, DirEntryRec, DirEntryRef, Hld1Leaf};
 use crate::extents::{Groups, Map, MapLimits};
 use crate::format::extent::{pages_of, Extent, Place};
 use crate::format::head::{Head, Hlp1Block, MiniHead};
+use crate::aging::Aging;
 use crate::format::ledger::Ledger;
 use crate::format::log::Record;
 use crate::format::objects::ObjEntry;
@@ -93,6 +94,12 @@ impl HeadRef {
             HeadRef::Full(h) => h.ver_last,
             HeadRef::Mini(_) => 0,
         }
+    }
+    pub(crate) fn pinned(&self) -> bool {
+        matches!(self, HeadRef::Full(h) if h.pinned())
+    }
+    pub(crate) fn holds(&self) -> bool {
+        matches!(self, HeadRef::Full(h) if h.holds())
     }
     pub(crate) fn line(&self) -> u64 {
         match self {
@@ -182,6 +189,9 @@ pub struct Volume<D: BlockDevice> {
     /// Последней операции не хватило кольца, а не места на томе: по
     /// частям она пройдёт.
     pub(crate) ring_short: bool,
+    /// Последней операции не хватило места потому, что остальное — доля
+    /// истории: ни checkpoint, ни вытеснение тут не помогут.
+    pub(crate) share_short: bool,
     /// Файлы без имени, чьи блоки ещё не свободны ([`KIND_DYING`]).
     pub(crate) dying: Vec<u64>,
     /// Файлы, которые правят, не закрывая: номер прошлой версии и время,
@@ -189,6 +199,7 @@ pub struct Volume<D: BlockDevice> {
     pub(crate) sessions: alloc::collections::BTreeMap<u64, (u32, u64)>,
     /// Правила истории: объект → сохранять ли ([`crate::history`]).
     pub(crate) rules: alloc::collections::BTreeMap<u64, bool>,
+    pub(crate) aging: Aging,
     /// Возраст тома и место истории, вместе с незафиксированным.
     pub(crate) ledger: Ledger,
     /// Сколько раз прежнее содержимое не сохранилось: история испорчена.
@@ -345,9 +356,11 @@ impl<D: BlockDevice> Volume<D> {
             changes: 0,
             tended: false,
             ring_short: false,
+            share_short: false,
             dying,
             sessions: Default::default(),
             rules: Default::default(),
+            aging: Aging::default(),
             ledger,
             unkept: 0,
             map_limits: MapLimits::default(),

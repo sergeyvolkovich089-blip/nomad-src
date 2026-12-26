@@ -433,6 +433,26 @@ pub trait FsBackend {
         0
     }
 
+    /// The backing keeps earlier states of its files, and some of them grow
+    /// old: in how many milliseconds [`Self::tidy`] should have its turn.
+    /// `None`: there is nothing to thin out. `now_ms`: the wall clock, if
+    /// there is one; while nobody asks for anything, this is how the backing
+    /// learns that time goes on.
+    fn tidy_due(&mut self, _now_ms: Option<u64>) -> Option<u64> {
+        None
+    }
+
+    /// A bounded piece of that work, for a moment when the volume is quiet.
+    fn tidy(&mut self) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    /// Changes whose earlier state should have been kept and was not (the
+    /// history is damaged): for the log.
+    fn unkept(&self) -> u64 {
+        0
+    }
+
     /// Enough changes wait for a fence that it should not wait for its time.
     fn pressed(&self) -> bool {
         false

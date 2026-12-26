@@ -20,7 +20,9 @@ use crate::block::BlockDevice;
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
 use crate::format::dir::DirEntryRec;
+use crate::format::head::Head;
 use crate::format::kv::Key;
+use crate::format::ledger::Ledger;
 use crate::format::objects::ObjEntry;
 use crate::format::version::{GoneRec, LineRec};
 use crate::index::IndexUndo;
@@ -35,7 +37,7 @@ fn rule_key(oid: u64) -> Key {
     Key { kind: KV_RULE, a: oid, seq: 0 }
 }
 
-fn gone_key(dir: u64, oid: u64) -> Key {
+pub(crate) fn gone_key(dir: u64, oid: u64) -> Key {
     Key { kind: KV_GONE, a: dir, seq: oid }
 }
 
@@ -140,12 +142,93 @@ impl<D: BlockDevice> Volume<D> {
         }
     }
 
+    // ---- Место ----------------------------------------------------------------------
+
+    /// Блоков, которые живые данные не занимают: история, пока её ведут, не
+    /// должна зависеть от того, сколько на томе лежит.
+    fn share(&self) -> u64 {
+        match self.rules.values().any(|&on| on) {
+            true => (self.alloc.total_blocks() / SHARE_PART).min(SHARE_MAX_BLOCKS),
+            false => 0,
+        }
+    }
+
+    /// Столько блоков история отдаст, если понадобятся.
+    pub(crate) fn yielding(&self) -> u64 {
+        self.ledger.kept.saturating_sub(self.ledger.pinned)
+    }
+
+    /// На сколько блоков ещё могут вырасти живые данные: свободное и то, что
+    /// уступит история, без её доли и обещанного ждущим записям. Меньше нуля
+    /// — историю включили на почти полном томе: расти нельзя, переписывать
+    /// можно.
+    pub(crate) fn avail(&self) -> i64 {
+        let freed: u64 = self.stage.freed.iter().map(|run| run.1).sum();
+        let have = self.alloc.data_blocks() + self.alloc.held_blocks() + freed + self.yielding();
+        have as i64 - (self.share() + self.owed.growth()) as i64
+    }
+
+    pub(crate) fn may_grow(&self, blocks: u64) -> bool {
+        blocks == 0 || self.sb.incompat & INCOMPAT_HISTORY == 0 || blocks as i64 <= self.avail()
+    }
+
+    /// Живых данных станет на `blocks` больше. Спрашивают до первого
+    /// выделения: иначе запись, которой всё равно откажут, сначала вытеснила
+    /// бы историю. Ждущему место уже обещали.
+    pub(crate) fn grow(&mut self, blocks: u64) -> HlfsResult<()> {
+        if self.settling || self.may_grow(blocks) {
+            return Ok(());
+        }
+        self.share_short = true;
+        Err(HlfsError::NoSpace)
+    }
+
     // ---- Корзина и линии -----------------------------------------------------------
 
-    /// История держит на столько блоков больше и меньше.
-    pub(crate) fn note_kept(&mut self, more: u64, less: u64) {
-        self.stage.kept.get_or_insert(self.ledger.kept);
-        self.ledger.kept = (self.ledger.kept + more).saturating_sub(less);
+    /// История держит на столько блоков больше, и на столько — закреплено.
+    pub(crate) fn book(&mut self, kept: i64, pinned: i64) {
+        let Ledger { kept: was, pinned: fixed, .. } = &mut self.ledger;
+        self.stage.kept.get_or_insert([*was, *fixed]);
+        self.aging.grew |= kept > 0;
+        *was = was.saturating_add_signed(kept);
+        *fixed = fixed.saturating_add_signed(pinned);
+    }
+
+    /// Версии файла держат на столько блоков больше. `head` — его нынешнее
+    /// состояние.
+    pub(crate) fn hold(&mut self, head: &mut Head, blocks: i64) {
+        head.ver_blocks = head.ver_blocks.saturating_add_signed(blocks);
+        self.book(blocks, if head.pinned() { blocks } else { 0 });
+    }
+
+    /// Среди версий файла появилась закреплённая.
+    pub(crate) fn pin(&mut self, head: &mut Head) {
+        if !head.pinned() {
+            head.flags |= HEAD_PINNED;
+            self.book(0, head.ver_blocks as i64);
+        }
+    }
+
+    /// Последней закреплённой версии не стало. Прежний файл линии
+    /// освобождается тогда вместе со своим содержимым.
+    pub(crate) fn unpin(&mut self, head: &mut Head) -> HlfsResult<()> {
+        let whole = self.line_rec_of(head.oid)?.map_or(0, |rec| rec.blocks);
+        head.flags &= !HEAD_PINNED;
+        self.book(0, -((head.ver_blocks + whole) as i64));
+        Ok(())
+    }
+
+    /// Запись о прежнем файле документа, если `oid` — такой.
+    pub(crate) fn line_rec_of(&mut self, oid: u64) -> HlfsResult<Option<LineRec>> {
+        let hr = self.load_head(&self.entry_of(oid)?)?;
+        let rec = self.kv_get(line_key(hr.line_of(oid), hr.number()?))?.map(|value| LineRec::parse(&value)).transpose()?;
+        Ok(rec.filter(|rec| rec.oid == oid))
+    }
+
+    /// Прежнего файла в линии больше нет.
+    fn leave_line(&mut self, rec: &LineRec) {
+        let pinned = self.entry_of(rec.oid).and_then(|oe| self.load_head(&oe)).is_ok_and(|hr| hr.pinned());
+        self.book(-(rec.blocks as i64), if pinned { -(rec.blocks as i64) } else { 0 });
     }
 
     /// Блоков у нынешнего содержимого объекта. Блок мини-голов и заголовки
@@ -210,15 +293,17 @@ impl<D: BlockDevice> Volume<D> {
     /// Имени больше нет, а сам объект — в корзине.
     pub(crate) fn to_trash(&mut self, oe: &ObjEntry, dir: u64, name: &[u8]) -> HlfsResult<()> {
         let blocks = self.blocks_of(oe)?;
-        let rec = GoneRec { time: self.wall_ns, age: self.ledger.age, blocks, kind: oe.kind, name: name.to_vec() };
+        let held = self.load_head(oe)?.holds();
+        let rec = GoneRec { time: self.wall_ns, age: self.ledger.age, blocks, kind: oe.kind, held, name: name.to_vec() };
         self.kv_put(gone_key(dir, oe.oid), &rec.pack())?;
-        self.note_kept(blocks, 0);
+        self.book(blocks as i64, if held { blocks as i64 } else { 0 });
         Ok(())
     }
 
-    /// Файл `new` лёг поверх `old` и продолжает документ: возвращает линию и
-    /// число состояний до него. `None` — это не продолжение.
-    pub(crate) fn succeed(&mut self, old: &ObjEntry, new: &ObjEntry) -> HlfsResult<Option<(u64, u32)>> {
+    /// Файл `new` лёг поверх `old` и продолжает документ: возвращает линию,
+    /// число состояний до него и есть ли среди них закреплённое. `None` — это
+    /// не продолжение.
+    pub(crate) fn succeed(&mut self, old: &ObjEntry, new: &ObjEntry) -> HlfsResult<Option<(u64, u32, bool)>> {
         if [old.kind, new.kind] != [KIND_FILE as u8; 2] || self.load_head(new)?.line() != 0 {
             return Ok(None);
         }
@@ -228,14 +313,14 @@ impl<D: BlockDevice> Volume<D> {
         let blocks = self.blocks_of(old)?;
         let rec = LineRec { oid: old.oid, time: self.wall_ns, age: self.ledger.age, blocks };
         self.kv_put(line_key(line, no), &rec.pack())?;
-        self.note_kept(blocks, 0);
+        self.book(blocks as i64, if hr.pinned() { blocks as i64 } else { 0 });
         if let Some(rule) = self.rule_of(old.oid) {
             if self.rule_of(new.oid).is_none() {
                 self.put_rule(new.oid, Some(rule))?;
             }
             self.put_rule(old.oid, None)?;
         }
-        Ok(Some((line, no)))
+        Ok(Some((line, no, hr.holds())))
     }
 
     /// Объект потерял имя: `kept` — под каким именем его помнит история,
@@ -282,7 +367,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Убрать запись корзины: дальше объект — чей-то ещё.
     fn leave_trash(&mut self, dir: u64, oid: u64) -> HlfsResult<GoneRec> {
         let rec = GoneRec::parse(&self.kv_remove(gone_key(dir, oid))?.ok_or(HlfsError::Noent)?)?;
-        self.note_kept(0, rec.blocks);
+        self.book(-(rec.blocks as i64), if rec.held { -(rec.blocks as i64) } else { 0 });
         Ok(rec)
     }
 
@@ -303,11 +388,15 @@ impl<D: BlockDevice> Volume<D> {
             Ok(_) => return Err(HlfsError::Inval("имя уже занято".into())),
             Err(e) => return Err(e),
         }
-        self.mutate(|v| {
+        // Возвращая самое старое на полный том, его же и вытеснили бы.
+        self.aging.spared = oid;
+        let r = self.mutate(|v| {
             v.leave_trash(dir, oid)?;
             let entry = DirEntryRec::new(oid, rec.kind, name, &v.sb.uuid)?;
             v.edit_dir(to, &[], Some(entry))
-        })?;
+        });
+        self.aging.spared = 0;
+        r?;
         self.index_move(oid, to, name);
         Ok(())
     }
@@ -330,7 +419,7 @@ impl<D: BlockDevice> Volume<D> {
     pub(crate) fn purge_state(&mut self, line: u64, no: u32) -> HlfsResult<()> {
         let oid = self.unlinking(false, |v, how| {
             let rec = LineRec::parse(&v.kv_remove(line_key(line, no))?.ok_or(HlfsError::Noent)?)?;
-            v.note_kept(0, rec.blocks);
+            v.leave_line(&rec);
             let oe = v.entry_of(rec.oid)?;
             v.unlink_object(&oe, how, false)?;
             Ok(rec.oid)
@@ -352,7 +441,7 @@ impl<D: BlockDevice> Volume<D> {
         for (key, value) in recs {
             let rec = LineRec::parse(&value)?;
             self.kv_remove(key)?;
-            self.note_kept(0, rec.blocks);
+            self.leave_line(&rec);
             if let Ok(old) = self.entry_of(rec.oid) {
                 self.set_object(rec.oid, Some(ObjEntry { kind: KIND_DYING as u8, dropping: false, ..old }));
                 self.dying.push(rec.oid);
